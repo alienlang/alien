@@ -1,0 +1,228 @@
+;;; OpenGL ES 3 host. AGDL validation, tessellation and batch planning are
+;;; provided by the freestanding ag_agdl_s object.
+
+(module alien_game_gles3
+  (export renderer-size init-cpu destroy-cpu parse-agdl init-gl destroy-gl draw-gl)
+  (import macros :only (when))
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((dst c-ptr) (value i32) (n u64)) -> c-ptr)
+  (extern-c ag-parse "ag_agdl_parse_gles3"
+            ((dl c-ptr) (n i64) (state c-ptr) (state-size i64) (verts c-ptr) (verts-size i64)) -> i64)
+  (extern-c ag-plan "ag_agdl_batch_plan" ((state c-ptr) (n i64) (plan c-ptr) (cap i64)) -> i64)
+
+  (extern-c gl-create-shader "glCreateShader" ((kind u32)) -> u32)
+  (extern-c gl-shader-source "glShaderSource" ((id u32) (n i32) (sources c-ptr) (lengths c-ptr)) -> void)
+  (extern-c gl-compile-shader "glCompileShader" ((id u32)) -> void)
+  (extern-c gl-get-shader "glGetShaderiv" ((id u32) (kind u32) (out c-ptr)) -> void)
+  (extern-c gl-delete-shader "glDeleteShader" ((id u32)) -> void)
+  (extern-c gl-create-program "glCreateProgram" () -> u32)
+  (extern-c gl-attach-shader "glAttachShader" ((program u32) (shader u32)) -> void)
+  (extern-c gl-link-program "glLinkProgram" ((id u32)) -> void)
+  (extern-c gl-get-program "glGetProgramiv" ((id u32) (kind u32) (out c-ptr)) -> void)
+  (extern-c gl-delete-program "glDeleteProgram" ((id u32)) -> void)
+  (extern-c gl-uniform-location "glGetUniformLocation" ((id u32) (name c-str)) -> i32)
+  (extern-c gl-gen-vaos "glGenVertexArrays" ((n i32) (out c-ptr)) -> void)
+  (extern-c gl-gen-buffers "glGenBuffers" ((n i32) (out c-ptr)) -> void)
+  (extern-c gl-delete-vaos "glDeleteVertexArrays" ((n i32) (ids c-ptr)) -> void)
+  (extern-c gl-delete-buffers "glDeleteBuffers" ((n i32) (ids c-ptr)) -> void)
+  (extern-c gl-bind-vao "glBindVertexArray" ((id u32)) -> void)
+  (extern-c gl-bind-buffer "glBindBuffer" ((target u32) (id u32)) -> void)
+  (extern-c gl-buffer-data "glBufferData" ((target u32) (size i64) (data c-ptr) (usage u32)) -> void)
+  (extern-c gl-enable-attrib "glEnableVertexAttribArray" ((id u32)) -> void)
+  (extern-c gl-attrib "glVertexAttribPointer"
+            ((id u32) (n i32) (kind u32) (normalized bool) (stride i32) (offset c-ptr)) -> void)
+  (extern-c gl-viewport "glViewport" ((x i32) (y i32) (w i32) (h i32)) -> void)
+  (extern-c gl-clear-color "glClearColor" ((r f32) (g f32) (b f32) (a f32)) -> void)
+  (extern-c gl-clear-depth "glClearDepthf" ((depth f32)) -> void)
+  (extern-c gl-clear "glClear" ((mask u32)) -> void)
+  (extern-c gl-use-program "glUseProgram" ((id u32)) -> void)
+  (extern-c gl-enable "glEnable" ((kind u32)) -> void)
+  (extern-c gl-disable "glDisable" ((kind u32)) -> void)
+  (extern-c gl-depth-mask "glDepthMask" ((enabled bool)) -> void)
+  (extern-c gl-depth-func "glDepthFunc" ((kind u32)) -> void)
+  (extern-c gl-blend-func "glBlendFunc" ((src u32) (dst u32)) -> void)
+  (extern-c gl-uniform-1 "glUniform1f" ((loc i32) (x f32)) -> void)
+  (extern-c gl-uniform-2 "glUniform2f" ((loc i32) (x f32) (y f32)) -> void)
+  (extern-c gl-uniform-3 "glUniform3f" ((loc i32) (x f32) (y f32) (z f32)) -> void)
+  (extern-c gl-buffer-sub-data "glBufferSubData" ((target u32) (offset i64) (size i64) (data c-ptr)) -> void)
+  (extern-c gl-draw-arrays "glDrawArrays" ((mode u32) (first i32) (n i32)) -> void)
+
+  ;; LP64 layout keeps the 52-byte GlesSt prefix and vertex pointer at 56.
+  ;; Program/VAO/VBO and three GLint uniform locations occupy bytes 64..87.
+  (def renderer-size () -> int 88)
+
+  ;; Each depth, alpha and additive buffer holds 49152 packed 28-byte vertices.
+  (def- vertex-capacity () -> i64 (fx* 49152 28))
+
+  ;; Offset of the 160-byte parser and 24-byte plan scratch past the vertices.
+  (def- scratch-offset () -> i64 (fx* 3 (vertex-capacity)))
+
+  ;; Allocate vertex storage and zero the renderer so partial init can unwind.
+  (def init-cpu ((ren int)) -> i64 !ffi
+    (if (ffi-ptr-null? ren)
+      -1
+      (let ((verts (c-calloc 1 (fx+ (scratch-offset) 184))))
+        (c-memset ren 0 (renderer-size))
+        (ffi-write-ptr ren 56 verts)
+        (if (ffi-ptr-null? verts) -1 0))))
+
+  ;; Release CPU storage and reset the renderer for the next initialization.
+  (def destroy-cpu ((ren int)) -> i64 !ffi
+    (when (not (ffi-ptr-null? ren))
+      (c-free (ffi-read-ptr ren 56))
+      (c-memset ren 0 (renderer-size)))
+    0)
+
+  ;; Leave the last valid prefix intact when the freestanding parser rejects a packet.
+  (def parse-agdl ((ren int) (dl int) (n i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? ren) (ffi-ptr-null? dl))
+      -1
+      (let ((verts (ffi-read-ptr ren 56)))
+        (if (ffi-ptr-null? verts)
+          -1
+          (let* ((scratch (ffi-ptr-add verts (scratch-offset)))
+                 (rc (ag-parse dl n scratch 160 verts (scratch-offset))))
+            (when (fx>= rc 0) (c-memcpy ren scratch 52))
+            rc)))))
+
+  ;; The program takes NDC positions and applies the optional point light in the fragment stage.
+  (def- vertex-shader () -> str
+    "#version 300 es\nlayout(location=0) in vec3 aPos; layout(location=1) in vec4 aCol;\nout vec2 vNdc; out vec4 vCol;\nvoid main(){ gl_Position=vec4(aPos,1.0); vNdc=aPos.xy; vCol=aCol; }\n")
+
+  ;; Keep light strength, falloff and alpha identical to the renderer's other hosts.
+  (def- fragment-shader () -> str
+    "#version 300 es\nprecision mediump float;\nin vec2 vNdc; in vec4 vCol;\nuniform vec2 uLightPos; uniform vec3 uLightCol; uniform float uLightEn;\nout vec4 oCol;\nvoid main(){ vec3 c=vCol.rgb; if(uLightEn>0.5){ vec2 d=vNdc-uLightPos; c=min(vec3(1.0),c+uLightCol*(0.42/(1.0+3.2*dot(d,d)))); } oCol=vec4(c,vCol.a); }\n")
+
+  ;; Submit one NUL-terminated source string and discard a failed shader.
+  (def- compile-shader ((kind i64) (src str) (scratch int)) -> i64 !ffi
+    (let ((id (gl-create-shader kind)))
+      (if (fx= id 0)
+        0
+        (progn
+          (ffi-write-bytes (ffi-ptr-add scratch 8) (len src) src)
+          (ffi-write-u8 scratch (fx+ 8 (len src)) 0)
+          (ffi-write-ptr scratch 0 (ffi-ptr-add scratch 8))
+          (gl-shader-source id 1 scratch 0)
+          (gl-compile-shader id)
+          (ffi-write-i32 scratch 0 0)
+          (gl-get-shader id 35713 scratch)
+          (if (fx= (ffi-read-i32 scratch 0) 0)
+            (progn (gl-delete-shader id) 0)
+            id)))))
+
+  ;; Link both compiled shaders, consuming them on every path.
+  (def- link-program ((vs i64) (fs i64) (scratch int)) -> i64 !ffi
+    (let ((program (if (and (fx> vs 0) (fx> fs 0)) (gl-create-program) 0)))
+      (when (fx> program 0)
+        (gl-attach-shader program vs)
+        (gl-attach-shader program fs)
+        (gl-link-program program))
+      (when (fx> vs 0) (gl-delete-shader vs))
+      (when (fx> fs 0) (gl-delete-shader fs))
+      (if (fx= program 0)
+        0
+        (progn
+          (ffi-write-i32 scratch 0 0)
+          (gl-get-program program 35714 scratch)
+          (if (fx= (ffi-read-i32 scratch 0) 0)
+            (progn (gl-delete-program program) 0)
+            program)))))
+
+  ;; Set up program uniforms and packed position/color attributes on the GL thread.
+  (def- setup-gl ((ren int) (program i64)) -> i64 !ffi
+    (ffi-write-i32 ren 64 program)
+    (ffi-write-i32 ren 76 (gl-uniform-location program "uLightPos"))
+    (ffi-write-i32 ren 80 (gl-uniform-location program "uLightCol"))
+    (ffi-write-i32 ren 84 (gl-uniform-location program "uLightEn"))
+    (gl-gen-vaos 1 (ffi-ptr-add ren 68))
+    (gl-gen-buffers 1 (ffi-ptr-add ren 72))
+    (gl-bind-vao (ffi-read-u32 ren 68))
+    (gl-bind-buffer 34962 (ffi-read-u32 ren 72))
+    (gl-buffer-data 34962 (vertex-capacity) 0 35040)
+    (gl-enable-attrib 0)
+    (gl-attrib 0 3 5126 nil 28 0)
+    (gl-enable-attrib 1)
+    (gl-attrib 1 4 5126 nil 28 12)
+    (gl-bind-vao 0)
+    0)
+
+  ;; Allocate temporary shader-source storage only at GL initialization.
+  (def init-gl ((ren int)) -> i64 !ffi
+    (if (ffi-ptr-null? ren)
+      -1
+      (let* ((vs-src (vertex-shader))
+             (fs-src (fragment-shader))
+             (scratch (c-calloc 1 (fx+ 9 (if (fx> (len vs-src) (len fs-src)) (len vs-src) (len fs-src))))))
+        (if (ffi-ptr-null? scratch)
+          -1
+          (let* ((vs (compile-shader 35633 vs-src scratch))
+                 (fs (compile-shader 35632 fs-src scratch))
+                 (program (link-program vs fs scratch)))
+            (c-free scratch)
+            (if (fx= program 0) -1 (setup-gl ren program)))))))
+
+  ;; Delete only the GL resources that were created, while the owning context is current.
+  (def destroy-gl ((ren int)) -> i64 !ffi
+    (when (not (ffi-ptr-null? ren))
+      (let ((vbo (ffi-read-u32 ren 72)) (vao (ffi-read-u32 ren 68)) (program (ffi-read-u32 ren 64)))
+        (when (fx> vbo 0)
+          (gl-delete-buffers 1 (ffi-ptr-add ren 72))
+          (ffi-write-i32 ren 72 0))
+        (when (fx> vao 0)
+          (gl-delete-vaos 1 (ffi-ptr-add ren 68))
+          (ffi-write-i32 ren 68 0))
+        (when (fx> program 0)
+          (gl-delete-program program)
+          (ffi-write-i32 ren 64 0))))
+    0)
+
+  ;; Use depth and lighting on the opaque pass, and alpha or additive blending on the later passes.
+  (def- draw-pass ((ren int) (verts int) (pass i64) (offset i64) (n i64)) -> i64 !ffi
+    (let ((opaque (fx= pass 0)))
+      (if opaque
+        (progn
+          (gl-enable 2929)
+          (gl-depth-mask t)
+          (gl-depth-func 515)
+          (gl-disable 3042)
+          (gl-uniform-2 (ffi-read-i32 ren 76) (ffi-read-f32 ren 0) (ffi-read-f32 ren 4))
+          (gl-uniform-3 (ffi-read-i32 ren 80) (ffi-read-f32 ren 8) (ffi-read-f32 ren 12) (ffi-read-f32 ren 16)))
+        (progn
+          (gl-disable 2929)
+          (gl-enable 3042)
+          (gl-blend-func 770 (if (fx= pass 1) 771 1))))
+      (gl-uniform-1 (ffi-read-i32 ren 84) (if opaque (ffi-read-f32 ren 20) 0.0))
+      (gl-buffer-sub-data 34962 0 (fx* n 28) (ffi-ptr-add verts offset))
+      (gl-draw-arrays 4 0 n)
+      (when opaque (gl-disable 2929)))
+    0)
+
+  ;; Walk the up-to-three checked batch records; zero-length passes leave GL state alone.
+  (def- draw-passes ((ren int) (verts int) (plan int) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end)
+      0
+      (let* ((at (fx* i 8)) (n (ffi-read-u32 plan (fx+ at 4))))
+        (when (fx> n 0) (draw-pass ren verts i (ffi-read-u32 plan at) n))
+        (draw-passes ren verts plan (fx+ i 1) end))))
+
+  ;; Clear and bind the renderer once even when the planner returns no drawable batches.
+  (def draw-gl ((ren int) (w i64) (h i64)) -> i64 !ffi
+    (when (not (or (ffi-ptr-null? ren) (fx<= w 0) (fx<= h 0)))
+      (let ((program (ffi-read-u32 ren 64)) (verts (ffi-read-ptr ren 56)))
+        (when (not (or (fx= program 0) (ffi-ptr-null? verts)))
+          (let* ((plan (ffi-ptr-add verts (fx+ (scratch-offset) 160)))
+                 (passes (ag-plan ren 52 plan 24))
+                 (end (if (fx> passes 3) 3 passes)))
+            (gl-viewport 0 0 w h)
+            (gl-clear-color (ffi-read-f32 ren 24) (ffi-read-f32 ren 28) (ffi-read-f32 ren 32) 1.0)
+            (gl-clear-depth 1.0)
+            (gl-clear 16640)
+            (gl-use-program program)
+            (gl-bind-vao (ffi-read-u32 ren 68))
+            (gl-bind-buffer 34962 (ffi-read-u32 ren 72))
+            (draw-passes ren verts plan 0 end)
+            (gl-bind-vao 0)))))
+    0))

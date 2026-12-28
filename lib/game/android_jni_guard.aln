@@ -8,15 +8,15 @@
   (export g18-jni-agin-ok? g18-jni-agov-ok? g18-jni-agdl-retry-ok?
           g18-jni-pcm-len-ok? g18-jni-sfx-clamp g18-jni-sr-clamp)
 
-  ;; AGIN input buffer accepted by alien_game_jni.c: [64, 128] bytes.
+  ;; AGIN input buffer accepted by the JNI bridge: [64, 128] bytes.
   (def g18-jni-agin-ok? ((n i64)) -> i64
     (if (and (fx>= n 64) (fx<= n 128)) 1 0))
 
-  ;; Optional AGOV override buffer accepted by alien_game_jni.c: 0 (absent) or [16, 2320] bytes.
+  ;; Optional AGOV override buffer accepted by the JNI bridge: 0 (absent) or [16, 2320] bytes.
   (def g18-jni-agov-ok? ((n i64)) -> i64
     (if (or (fx= n 0) (and (fx>= n 16) (fx<= n 2320))) 1 0))
 
-  ;; AGDL heap-resize retry ceiling in alien_game_jni.c: [40, 524288] bytes.
+  ;; AGDL heap-resize retry ceiling in the JNI bridge: [40, 524288] bytes.
   (def g18-jni-agdl-retry-ok? ((need i64)) -> i64
     (if (and (fx>= need 40) (fx<= need 524288)) 1 0))
 

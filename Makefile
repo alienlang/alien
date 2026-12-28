@@ -2539,17 +2539,7 @@ test-browser-macos: build/alien-compiler build/alien build/alien-run
 # Run AlienGames SDK v0.1, Saucer Breaker, schema-hash drift, static site build, and Wasm32 E2E tests.
 test-game: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/game/run_game_tests.aln
-	@set -eu; OS=$$(uname -s); ARCH=$$(uname -m); \
-	if [ "$$OS" != "Linux" ]; then echo "[SKIP] test_android_jni_lifecycle: freestanding Typed Alien-S ELF link requires Linux host ($$OS/$$ARCH)"; exit 0; fi; \
-	if [ "$$ARCH" = "aarch64" ]; then FS_TGT=aarch64-none; H_TGT=aarch64-linux; \
-	elif [ "$$ARCH" = "x86_64" ]; then FS_TGT=x86-64-none; H_TGT=x86-64-linux; \
-	else echo "[SKIP] test_android_jni_lifecycle: unsupported Linux arch $$ARCH"; exit 0; fi; \
-	TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
-	build/alien --target "$$FS_TGT" -O2 --verify-ir --hidden --file ext/game/native/ag_agdl_s.aln --out-obj "$$TD/ag_agdl_s.o"; \
-	build/alien --target "$$FS_TGT" -O2 --verify-ir --file tests/game/ag_render_fixture_s.aln --out-obj "$$TD/ag_render_fixture_s.o"; \
-	build/alien --lib-dir lib -O2 --strict-types --verify-ir --caps ffi,io --target "$$H_TGT" --file tests/game/test_android_jni_lifecycle_driver.aln --out-obj "$$TD/jni_drv.o"; \
-	cc -std=c11 -Wall -Wextra -Werror -O2 -Itests/game/mock_jni -Iext/game/native "$$TD/jni_drv.o" "$$TD/ag_agdl_s.o" "$$TD/ag_render_fixture_s.o" ext/game/android/jni/alien_game_jni.c ext/game/android/jni/alien_game_gles3.c tests/game/test_android_jni_lifecycle.c -pthread -lm -o "$$TD/test_android_jni_lifecycle"; \
-	"$$TD/test_android_jni_lifecycle"
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/game/test_android_game.aln
 
 # Idempotently rebuild, E2E-gate (18 groups), and deploy ONLY gh-pages playground/ (skips when BUILD_SHA.txt matches;
 # pass DEPLOY_PLAYGROUND_ARGS=--force or --dry-run). check-oss-playground-drift exits 1 when the deployed playground is stale.

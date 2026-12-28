@@ -1,22 +1,11 @@
-;;; tests/game/native_host/nh_mutants.aln -- Planted faults for native_host_test.aln.
-;;;
-;;; Each one changes a unique piece of a shipped leaf or C file and names the driver that must notice.
-
 (module nh_mutants
-  (export mutants Mutant make-Mutant Mutant-name Mutant-drv Mutant-file Mutant-old Mutant-new)
+  (export Mutant Mutant-name Mutant-drv Mutant-file Mutant-old Mutant-new mutants)
 
   ;; A fault: name, driver, file, original text and replacement.
   (defstruct Mutant (name str) (drv str) (file str) (old str) (new str))
 
   ;; Fault in the length and frame checks.
   (def- agdl ((name str) (old str) (new str)) -> Mutant (make-Mutant name "leaf" "ext/game/native/ag_agdl_s.aln" old new))
-  ;; Fault in the draw planner.
-  (def- plan ((name str) (old str) (new str)) -> Mutant (make-Mutant name "leaf" "ext/game/native/ag_gles3_draw_s.aln" old new))
-  ;; Fault in the JNI bridge C.
-  (def- jni ((name str) (old str) (new str)) -> Mutant (make-Mutant name "android" "ext/game/android/jni/alien_game_jni.c" old new))
-  ;; Fault in the GLES3 renderer C.
-  (def- gles ((name str) (old str) (new str)) -> Mutant
-    (make-Mutant name "android" "ext/game/android/jni/alien_game_gles3.c" old new))
 
   ;; Faults in the Typed Alien-S leaves.
   (def- leaf-mutants () -> (list Mutant)
@@ -33,33 +22,7 @@
             "(!= (bit-and (field-get AgdlHdr ver_flags dl 0) 65535) 1)")
       (agdl "leaf frame capacity" "(> n (len out))" "(> n (+ (len out) 4))")
       (agdl "leaf frame maximum" "(> n 524288)" "(> n 524292)")
-      (agdl "leaf null frame" "(or (slice-null? out) (> n (len out)))" "(> n (len out))")
-      (plan "plan stream offset" "(* slot 1376256)" "(* slot 1376228)")
-      (plan "plan vertex size" "(* cnt 28)" "(* cnt 24)")
-      (plan "plan light on every pass" "(if (= slot 0) (load-u32 st 20) 0)" "(load-u32 st 20)")
-      (plan "plan alpha blend factor" "((= slot 1) 771)" "((= slot 1) 1)")
-      (plan "plan empty height" "(<= vh 0)" "(< vh 0)")
-      (plan "plan additive maximum" "(> (load-u32 st 44) 49152)" "(> (load-u32 st 44) 49153)")))
-
-  ;; Faults in the two Android C files.
-  (def- android-mutants () -> (list Mutant)
-    (list
-      (jni "jni input kind" "ag_jni_size_ok(AG_JNI_AGIN, inLen)" "ag_jni_size_ok(AG_JNI_AGOV, inLen)")
-      (jni "jni PCM kind" "ag_jni_size_ok(AG_JNI_PCM, n)" "ag_jni_size_ok(AG_JNI_AGDL, n)")
-      (jni "jni negative override length" "} else ovrLen = 0;" "}")
-      (jni "jni retry capacity" "        n = ag_render(out, cap);" "        n = ag_render(out, cap - 1);")
-      (jni "jni frame check" "ag_jni_frame_ok(out, cap, n) ?" "n > 0 && n <= cap ?")
-      (jni "jni frame leak" "    if (out != stackBuf) free(out);\n" "")
-      (jni "jni result exception" "return res && !(*env)->ExceptionCheck(env) ? res : NULL;" "return res;")
-      (jni "jni draw limit" "if (!ag_jni_size_ok(AG_JNI_AGDL, len)) return;" "if (len < 0) return;")
-      (gles "gl draw without a program" "!ren || !ren->prog || !ren->verts" "!ren || !ren->verts")
-      (gles "gl blend factor" "glBlendFunc(GL_SRC_ALPHA, p->blend_dst);" "glBlendFunc(GL_SRC_ALPHA, GL_ONE);")
-      (gles "gl depth test left on" "if (p->blend_dst == 0u) glDisable(GL_DEPTH_TEST);" "")
-      (gles "gl stream offset" "(const uint8_t *)ren->verts + p->offset" "(const uint8_t *)ren->verts")
-      (gles "gl empty viewport" "    if (n < 0) return;\n" "")
-      (gles "gl light" "glUniform1f(ren->u_light_en, p->light_en);" "glUniform1f(ren->u_light_en, ren->enabled);")
-      (gles "gl plan size" "(const uint8_t *)ren, 52, vw, vh" "(const uint8_t *)ren, 52, vh, vh")))
+      (agdl "leaf null frame" "(or (slice-null? out) (> n (len out)))" "(> n (len out))")))
 
   ;; Every planted fault.
-  (def mutants () -> (list Mutant) (append (leaf-mutants) (android-mutants)))
-)
+  (def mutants () -> (list Mutant) (leaf-mutants)))
