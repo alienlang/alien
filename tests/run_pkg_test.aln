@@ -750,7 +750,7 @@
 (def- run-sais-opt ((repo str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((fn-name "text.textidx_sais/fill-i32-loop")
          (fns "text.textidx_sais/build-phi,text.textidx_sais/classify-u8,text.textidx_sais/encode,text.textidx_sais/fill-i32-loop,text.textidx_sais/textidx-sort-positions")
-         (checked (run-opt-fallback-dual-pinned repo alien "text.textidx_sais (24 @opt-hot)" "lib/text/textidx_sais.aln"
+         (checked (run-opt-fallback-dual-pinned repo alien "text.textidx_sais (25 @opt-hot)" "lib/text/textidx_sais.aln"
                     fns fns "\"targets\":[\"text.textidx_sais/build-phi\",\"text.textidx_sais/classify-u8\"" tally))
          (rx (sh/exec-in-dir repo nil
                (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
@@ -5934,7 +5934,7 @@
     ;; Require strict pure builds, verified cross-target results and bounded edge-corpus memory.
     (sec "textidx" '((r run-catalog-count)
       (ra run-sais-opt)
-      (ra run-opt-fallback-dual-pinned "text.textidx_fm (14 @opt-hot)" "lib/text/textidx_fm.aln"
+      (ra run-opt-fallback-dual-pinned "text.textidx_fm (15 @opt-hot)" "lib/text/textidx_fm.aln"
         "text.textidx_fm/restore-cp"
         "text.textidx_fm/restore-cp" "\"targets\":[\"text.textidx_fm/boundaries\"")
       (rat run-pdf-compiles ("text.textidx_sais" "text.textidx_fm" "text.textidx_myers"))
