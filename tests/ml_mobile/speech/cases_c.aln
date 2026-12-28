@@ -85,7 +85,7 @@
                          c2))
                   (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
                               "ext/ml_mobile/ampk_cpu.c"
-                              "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
+                              "ext/ml_mobile/ampk_ops_text.c"
                               "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
                               (cp/probe "meta" dir)))
                   (e10r (if (fx= (at c2b 0) 0)
@@ -176,7 +176,7 @@
                             (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")))
+                            (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
                   (protocol (mwb/protocol-obj dir))
                   (co (wasm-speech-objs cl us dir nil))
                   (cerr (cdr co))

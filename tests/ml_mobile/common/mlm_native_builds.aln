@@ -11,7 +11,7 @@
           audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
-          build-metal-test-helpers build-fs-core-pair build-open-native-pair)
+          build-metal-test-helpers build-fs-core-pair build-open-native-pair run-defs with-run-obj)
 
   ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
   (def- open-leaf-spec ((tgt str)) -> (list str)
@@ -225,14 +225,20 @@
           (ma (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math_e10_native.o"))
           (vi (list "ext/ml_mobile/ampk_ops_vision_s.als" "" "ampk_ops_vision_s.o"))
           (sp (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "ampk_ops_speech_s.o"))
-          (tx (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ampk_ops_text_s.o")))
+          (tx (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ampk_ops_text_s.o"))
+          (fa (list "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" "" "ampk_ops_full_attn_s.o")))
       (cond
         ((equal prof "scalar") (list sc ma cpu))
         ((equal prof "rows") (list sc ma cpu tx))
         ((equal prof "text") (list sc ma sm cpu tx))
-        ((equal prof "vision") (list sc ma sm vi cpu tx))
-        ((equal prof "speech") (list sc ma sm sp cpu tx))
-        (t (list sc ma sm vi sp cpu tx)))))
+        ((equal prof "vision") (list sc ma sm vi cpu tx fa))
+        ((equal prof "speech") (list sc ma sm sp cpu tx fa))
+        (t (list sc ma sm vi sp cpu tx fa)))))
+
+  ;; Full attention is built for speed, with leaf frames bounded to 768 bytes.
+  (def- e10-opt-flags ((src str)) -> (list str)
+    (if (s/ends-with src "/ampk_ops_full_attn_s.als")
+      (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os")))
 
   ;; Compile one list of Wave E10 leaves into dir with filename prefix pfx; returns (rc-vec . objs).
   (def- build-e10-loop ((specs (list (list str))) (etgt str) (dir str) (pfx str) (acc (list str)))
@@ -246,8 +252,9 @@
              (qdef (nth 1 sp))
              (args (if (equal (car sp) "ext/ml_mobile/ampk_scalar_s.als")
                      (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" etgt out)
-                     (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden" "-Os"
+                     (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden"
                                    "--verify-ir" "--file" (car sp) "--out-obj" out)
+                             (e10-opt-flags (car sp))
                              (if (equal qdef "") nil (list "--quoted-def" qdef)))))
              (r (if (and (equal (car sp) "ext/ml_mobile/ampk_ops_vision_s.als") (pairp (open-leaf-spec etgt)))
                   (build-open-leaf-one (car sp) qdef etgt out)
@@ -275,13 +282,13 @@
   (def e10-shipping-objs ((dir str)) -> (list str)
     (e10-paths dir (e10-specs-for "shipping")))
 
-  ;; Shipping order: scalar, math, sample, vision, speech, CPU dispatch, text operators.
+  ;; Shipping order: scalar, math, sample, vision, speech, CPU dispatch, text operators, full attention.
   (def e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
     (cond
       ((equal prof "kernels") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 6 e10)))
       ((equal prof "text") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 6 e10)))
-      ((equal prof "vision") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10)))
-      ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10)))
+      ((equal prof "vision") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10) (nth 7 e10)))
+      ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10) (nth 7 e10)))
       (t e10)))
 
   ;; Match the AArch64 GNU/Linux Clang driver and size_report: one GNU symbol hash, not LLD's two tables.
@@ -289,6 +296,18 @@
     -> (vec any) (!io !fs-ro !exec)
     (let ((all (append fsc (append (e10-prof-objs e10 prof) objs))))
       (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) all)) "")))
+
+  ;; The defines that make ampk_run.c the core of a profile: "full", "speech", "vision" or "text". They select its weak
+  ;; stubs, the pool adapter of full attention and the shared encoder kernels. The audits compile the full one.
+  (def run-defs ((path str) (prof str)) -> (list str)
+    (if (not (s/contains path "ampk_run")) nil
+      (append (if (or (equal prof "full") (equal prof "speech")) (list "-DAMPK_SPEECH_STRONG=1") nil)
+              (if (or (equal prof "full") (equal prof "vision")) (list "-DAMPK_VISION_STRONG=1") nil))))
+
+  ;; The objects with obj in place of ampk_run.c.o.
+  (def with-run-obj ((objs (list str)) (obj str)) -> (list str)
+    (cond ((null objs) nil) ((s/ends-with (car objs) "ampk_run.c.o") (cons obj (cdr objs)))
+          (t (cons (car objs) (with-run-obj (cdr objs) obj)))))
 
   ;; Link one stripped Wasm32 footprint .wasm with exports, C objs, and Wave E10 profile objs.
   (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))

@@ -16,7 +16,7 @@
   (def- hosted-c-srcs () -> (list str)
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
+          "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
           "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
 

@@ -1,0 +1,22 @@
+;;; tests/ml_mobile/harness/rt_attn_stack.aln -- Measures the stack of the full attention callback, from its caller's stack
+;;; pointer to the lowest byte that fa_worker, the leaf and the leaf's own calls write, against AMPK_FA_STACK_BOUND. It
+;;; links the "attn" probe of mlm_c_probes.aln.
+
+(extern-c depth "hx_attn_depth" ((rows u32) (head-dim u32) (keys u32) (shift u32)) -> i32)
+
+;; AMPK_FA_STACK_BOUND and the scratch in fa_worker's frame, which no run can stay below. mlm_abi_pins.aln pins the bound.
+(def- bound () -> i64 12288)
+(def- scratch () -> i64 9296)
+
+;; The deepest run over (rows head_dim keys shift) lists, or -1 when a call fails.
+(def- deepest ((runs (list (list i64))) (acc i64)) -> i64 !ffi
+  (if (null runs) acc
+    (let* ((r (car runs)) (d (depth (car r) (nth 1 r) (nth 2 r) (nth 3 r))))
+      (if (fx< d (scratch)) -1 (deepest (cdr runs) (if (fx> d acc) d acc))))))
+
+;; Full and single query rows, an odd key, the smallest and the largest head, and both stack alignments.
+(def main () -> i64 (!io !ffi)
+  (let ((d (deepest (list (list 4 16 1 0) (list 1 64 8 1) (list 5 96 7 0) (list 16 256 16 0) (list 16 256 16 1)) 0)))
+    (cond ((fx< d 0) (print-err "[FAIL] attention stack: a call failed or left its scratch untouched") 1)
+          ((fx>= d (bound)) (print-err (cat "[FAIL] attention stack: " (str d) " B reach the bound of " (str (bound)) " B")) 1)
+          (t (print (cat "[PASS] attention stack: " (str d) " B below the caller, under the bound of " (str (bound)) " B")) 0))))

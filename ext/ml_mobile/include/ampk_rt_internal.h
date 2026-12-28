@@ -39,6 +39,8 @@ enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMP
 #define AMPK_VIS_MAX_EDGE 4096u
 #define AMPK_VIS_MAX_STRIDE 1048576u
 #define AMPK_POOL_PROBE 2u
+/* The most stack that the full attention callback uses in any build, with its scratch and its leaf. */
+#define AMPK_FA_STACK_BOUND 12288u
 typedef int (*ampk_par_task_fn)(void *ctx, uint32_t tid, uint32_t begin, uint32_t end);
 typedef int (*ampk_par_run_fn)(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx);
 typedef struct {
@@ -221,6 +223,10 @@ int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer,
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
 int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v, uint32_t v_out, uint32_t rows, float scale);
+#ifdef __cplusplus
+extern "C"
+#endif
+AMPK_INTERNAL int64_t ampk_full_attn_rows(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, AMPK_RW, AMPK_RW, int64_t begin, int64_t end, float);
 static inline int ampk_check_finite_f32(const float *x, size_t n) {
     for (size_t i = 0u; i < n; i++) if (!ampk_is_finite(x[i])) return AMPK_ERR_NONFINITE;
     return AMPK_OK;

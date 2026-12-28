@@ -123,7 +123,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
         reset admission, audio and VAD state, and the read-only accessors. `ampk_run.c` keeps the reader, token and
         Metal function pointers, the calls into C kernels and the FP environment, the weak profile stubs and the
         `ampk_err` message pointers. `test_abi_pins.aln` compares the leaves' view of `ampk_model` with the C struct.
-  - Hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
+  - Hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os` unless noted, `--verify-ir`):
     - `ampk_whisper_s.o` builds directly from `ext/ml_mobile/ampk_whisper_s.als` and implements META tail validation,
       the prompt grammar, and the `LOGIT_RULES` mask and timestamp preference. The runtime headers pin the offsets
       the leaf reads. `ampk_whisper_parse_meta` in `ampk_run.c` translates diagnostic indexes into the existing
@@ -131,6 +131,12 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
       Mach-O and Wasm32 define the table in `ampk_cpu.c`.
+    - `ampk_ops_full_attn_s.o` from `ext/ml_mobile/leaves/ampk_ops_full_attn_s.als` computes the full-mode F32
+      attention of the Whisper and vision encoders and the SigLIP pool: four query rows per pass, or one when it is
+      alone, 64-key tiles, an online softmax and no FMA. It takes head sizes that are multiples of 16, which META
+      guarantees, and it is built at `-O2`. The speech, vision and full profiles link the leaf. Its pool adapter in
+      `ampk_run.c` owns the worker scratch and records stack use. The adapter and the encoder kernels that speech and
+      vision share are only in builds with `AMPK_SPEECH_STRONG` or `AMPK_VISION_STRONG`.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
     - `ampk_ops_vision_s.o` from `ext/ml_mobile/ampk_ops_vision_s.als` checks image requests, drives the AMPK-RS1
       resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the row

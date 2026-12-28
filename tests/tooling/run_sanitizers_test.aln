@@ -139,7 +139,7 @@
   (append (mlm-validator-srcs wd)
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
+          "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c")))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
@@ -222,6 +222,7 @@
     (let* ((name (car names))
            (source (cond
                      ((equal name "speech") "ext/ml_mobile/ampk_ops_speech_s.als")
+                     ((equal name "full_attn") "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als")
                      ((equal name "text") "ext/ml_mobile/text/ampk_ops_text_s.als")
                      ((equal name "math") "ext/ml_mobile/ampk_math_e10_s.als")
                      (t "ext/ml_mobile/ampk_sample_s.als")))
@@ -231,8 +232,10 @@
            (args (if (equal name "scalar")
                    (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
                                  (car target) out) (cdr target))
-                   (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir" "--file")
-                           (list source "--out-obj" out "--target") target)))
+                   (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "--verify-ir")
+                           (if (equal name "full_attn")
+                             (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os"))
+                           (list "--file" source "--out-obj" out "--target") target)))
            (job (vec (cat "ml_mobile " name " FP/SIMD build") args nil nil 300)))
       (cons (if (equal name "vision")
               (mlm-fs-leaf-spec wd "ml_mobile vision ops" "ext/ml_mobile/ampk_ops_vision_s.als" "" "mlm_fp_vision.o")
@@ -244,9 +247,9 @@
   (if (null names) nil
     (cons (sh/path-join wd (cat "mlm_fp_" (car names) ".o")) (mlm-fp-objs wd (cdr names)))))
 
-;; Runtime harnesses include all six FP/SIMD leaves.
+;; Runtime harnesses include the full set of FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision" "speech" "text"))
+  (list "scalar" "math" "sample" "vision" "speech" "text" "full_attn"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
