@@ -5,6 +5,8 @@
 ;;;      on x86-64 & AArch64, all 4 revocation timing windows (pre-copy, mid-copy, publish-to-callback,
 ;;;      bounded single in-flight block), retry-exhaustion fail-closed mute, checked expiry overflow,
 ;;;      concurrent revoke-then-regrant litmus tests on x86-64 (pthreads) & AArch64 (`qemu-aarch64`).
+;;;      The runtime checks are Alien programs in tests/audio_rt/bridges/ (`os_media_gate_driver.aln`,
+;;;      `os_media_threads.aln`, `os_media_litmus_s.als`, `os_media_a64_entry.aln`) linked with the production objects.
 ;;;   2. AlienOS `os_media_bridge.aln`: opaque `OsMediaGateBroker` step-publish lifecycle, `os-media-permit-check`,
 ;;;      4-source stereo mixer (`latency = 0`), AEC+NS voice-capture (`max_frames = 960, latency = 608`) with
 ;;;      kernel-side defense-in-depth mute, 10-block 960-frame carry-over 0-ULP parity, AArch64 NEON & Wasm32 audits.
@@ -28,11 +30,13 @@
 (import audio_rt.a64_audit :as aa)
 (import audio_rt.os_media_bridge :as omb)
 (import browser.web_audio_dsp :as wad)
+(import audio_rt.obj_elf :as oe)
+(import bridges.os_media_a64_entry :as entry)
 (import audio_pcm :as pcm)
 (import wav :as wav)
 (import audio_rt_ref_helpers :only (noise-list f64v start near-abs played))
 (import audio_rt_test_helpers :only (fabs))
-(import audio_rt_host_helpers :only (repo-root tok-at first-defined-dynsym))
+(import audio_rt_host_helpers :only (repo-root find-qemu tok-at first-defined-dynsym))
 
 ;; Abort test immediately with diagnostic message if condition `ok` is false.
 (def- need ((ok bool) (msg str)) -> i64
@@ -64,381 +68,6 @@
 (def- find-bin ((names (list str))) -> (? str) (!fs-ro !exec)
   (if (null names) nil
     (if-some (p (sh/which (car names))) p (find-bin (cdr names)))))
-
-;; ---- Part 1: Native x86-64 C11 Gate, Revocation Windows, Carry-Over & Concurrent Litmus ----
-
-;; Emit C11 harness prelude: helpers, revoke hook, guaranteed-overlap seqlock litmus, and 50k SPSC ring stress.
-(def- x64-gate-harness-prelude-c () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <math.h>\n"
-    "#include <pthread.h>\n"
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include \"adsp_abi.h\"\n"
-    "#include \"adsp_os_media_gate.h\"\n"
-    "ADSP_DECLARE_KERNEL(adsp_os_media_mixer);\n"
-    "ADSP_DECLARE_KERNEL(adsp_os_media_voice_cap);\n"
-    "static uint32_t f32_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
-    "static uint32_t canon32(float f) { return (f == f) ? f32_bits(f) : 0x7FC00000u; }\n"
-    "static void die(const char *m) { fprintf(stderr, \"FAIL: %s\\n\", m); exit(1); }\n"
-    "#define CHK(c, m) do { if (!(c)) die(m); } while (0)\n"
-    "struct hook_ctx { struct adsp_permit_shm *shm; struct adsp_permit_tuple tup; uint64_t next_gen; int regrant; };\n"
-    "static void revoke_hook(void *p) {\n"
-    "  struct hook_ctx *h = (struct hook_ctx *)p;\n"
-    "  adsp_os_media_permit_publish(h->shm, &h->tup, 0ULL, h->next_gen, 0ULL, 0ULL);\n"
-    "  if (h->regrant) adsp_os_media_permit_publish(h->shm, &h->tup, 100000ULL, h->next_gen + 1ULL, 1ULL, 1ULL);\n"
-    "}\n"
-    "struct litmus_ctx { struct adsp_permit_shm shm; _Atomic int r_ready, w_ready, saw_mid, stop; _Atomic uint64_t bad; };\n"
-    "static void *litmus_writer(void *arg) {\n"
-    "  struct litmus_ctx *c = (struct litmus_ctx *)arg;\n"
-    "  atomic_store_explicit(&c->w_ready, 1, memory_order_release);\n"
-    "  while (atomic_load_explicit(&c->r_ready, memory_order_acquire) == 0) {}\n"
-    "  for (uint64_t k = 1; k <= 80000ULL; k += 2ULL) {\n"
-    "    struct adsp_permit_tuple t1 = { 7ULL, 4ULL, 1000ULL + k, 2000ULL + k, 3000ULL + k, 4000ULL + k };\n"
-    "    adsp_os_media_permit_publish(&c->shm, &t1, 50000ULL + k, k, 1ULL, 1ULL);\n"
-    "    struct adsp_permit_tuple t2 = { 7ULL, 4ULL, 1000ULL + k + 1ULL, 2000ULL + k + 1ULL, 3000ULL + k + 1ULL, 4000ULL + k + 1ULL };\n"
-    "    adsp_os_media_permit_publish(&c->shm, &t2, 0ULL, k + 1ULL, 0ULL, 0ULL);\n"
-    "    if (k + 1ULL == 40000ULL) { while (atomic_load_explicit(&c->saw_mid, memory_order_acquire) == 0) {} }\n"
-    "  }\n"
-    "  atomic_store_explicit(&c->stop, 1, memory_order_release);\n"
-    "  return NULL;\n"
-    "}\n"
-    "static void run_litmus(void) {\n"
-    "  void *raw = NULL;\n"
-    "  size_t sz = (sizeof(struct litmus_ctx) + 127u) & ~(size_t)127u;\n"
-    "  CHK(posix_memalign(&raw, 128u, sz) == 0 && raw != NULL && (((uintptr_t)raw % 128u) == 0u), \"align litmus\");\n"
-    "  struct litmus_ctx *c = (struct litmus_ctx *)raw; memset(c, 0, sizeof(*c));\n"
-    "  adsp_os_media_permit_init(&c->shm);\n"
-    "  struct adsp_permit_tuple t0 = { 7ULL, 4ULL, 1000ULL, 2000ULL, 3000ULL, 4000ULL };\n"
-    "  adsp_os_media_permit_publish(&c->shm, &t0, 0ULL, 0ULL, 0ULL, 0ULL);\n"
-    "  pthread_t th;\n"
-    "  CHK(pthread_create(&th, NULL, litmus_writer, c) == 0, \"pthread_create\");\n"
-    "  atomic_store_explicit(&c->r_ready, 1, memory_order_release);\n"
-    "  while (atomic_load_explicit(&c->w_ready, memory_order_acquire) == 0) {}\n"
-    "  uint64_t reads = 0, overlap_reads = 0;\n"
-    "  while (atomic_load_explicit(&c->stop, memory_order_acquire) == 0 || reads < 1000ULL) {\n"
-    "    int done_now = atomic_load_explicit(&c->stop, memory_order_acquire);\n"
-    "    struct adsp_permit_snapshot s;\n"
-    "    if (adsp_os_media_permit_read_snapshot(&c->shm, &s)) {\n"
-    "      uint64_t g = s.revocation_gen;\n"
-    "      int id_ok = (s.tuple.boot_id == 7ULL && s.tuple.sensor == 4ULL &&\n"
-    "                   s.tuple.sess_id == 1000ULL + g && s.tuple.sess_epoch == 2000ULL + g &&\n"
-    "                   s.tuple.power_epoch == 3000ULL + g && s.tuple.display_epoch == 4000ULL + g);\n"
-    "      int st_ok = ((g & 1ULL) == 1ULL)\n"
-    "                  ? (s.valid == 1ULL && s.rail_ok == 1ULL && s.expires_ms == 50000ULL + g)\n"
-    "                  : (s.valid == 0ULL && s.rail_ok == 0ULL && s.expires_ms == 0ULL);\n"
-    "      if (!id_ok || !st_ok) { atomic_fetch_add(&c->bad, 1ULL); atomic_store_explicit(&c->saw_mid, 1, memory_order_release); break; }\n"
-    "      reads++;\n"
-    "      if (!done_now && g > 0ULL && g < 80000ULL) {\n"
-    "        overlap_reads++;\n"
-    "        if (g <= 40000ULL) atomic_store_explicit(&c->saw_mid, 1, memory_order_release);\n"
-    "      }\n"
-    "    }\n"
-    "    if (atomic_load_explicit(&c->stop, memory_order_acquire) != 0 && reads >= 1000ULL) break;\n"
-    "  }\n"
-    "  pthread_join(th, NULL);\n"
-    "  CHK(atomic_load(&c->bad) == 0ULL, \"x86-64 seqlock torn/mixed-generation snapshot detected\");\n"
-    "  CHK(atomic_load(&c->saw_mid) != 0 && reads >= 1000ULL && overlap_reads > 0ULL, \"x86-64 litmus insufficient mid-pub overlap\");\n"
-    "  free(c);\n"
-    "}\n"
-    "struct ring_stress_ctx { struct adsp_permit_shm shm; struct adsp_os_media_ring ring; struct adsp_permit_tuple tup; _Atomic int go; };\n"
-    "static void *ring_stress_prod(void *arg) {\n"
-    "  struct ring_stress_ctx *c = (struct ring_stress_ctx *)arg;\n"
-    "  float buf[960]; memset(buf, 0, sizeof(buf));\n"
-    "  while (atomic_load_explicit(&c->go, memory_order_acquire) == 0) {}\n"
-    "  for (uint32_t seq = 0u; seq < 50000u; ++seq) {\n"
-    "    buf[0] = (float)(seq & 0xFFFFu); buf[480] = (float)((seq * 7u) & 0xFFFFu); buf[959] = (float)(seq >> 16);\n"
-    "    for (;;) {\n"
-    "      int rc = adsp_os_media_ring_produce(&c->ring, &c->tup, buf, 960u, 1000ULL, 20ULL);\n"
-    "      if (rc == ADSP_OS_MEDIA_OK) break;\n"
-    "      CHK(rc == ADSP_OS_MEDIA_DROPPED_FULL, \"ring_stress prod rc\");\n"
-    "    }\n"
-    "  }\n"
-    "  return NULL;\n"
-    "}\n"
-    "static void run_ring_stress(void) {\n"
-    "  void *raw = NULL;\n"
-    "  size_t sz = (sizeof(struct ring_stress_ctx) + 127u) & ~(size_t)127u;\n"
-    "  CHK(posix_memalign(&raw, 128u, sz) == 0 && raw != NULL && (((uintptr_t)raw % 128u) == 0u), \"align ring_stress\");\n"
-    "  struct ring_stress_ctx *c = (struct ring_stress_ctx *)raw; memset(c, 0, sizeof(*c));\n"
-    "  CHK((((uintptr_t)&c->ring % 128u) == 0u) && (((uintptr_t)&c->shm % 128u) == 0u), \"ring/shm 128B align\");\n"
-    "  c->tup = (struct adsp_permit_tuple){ 9ULL, 4ULL, 11ULL, 12ULL, 13ULL, 14ULL };\n"
-    "  adsp_os_media_permit_init(&c->shm);\n"
-    "  adsp_os_media_permit_publish(&c->shm, &c->tup, 999999ULL, 1ULL, 1ULL, 1ULL);\n"
-    "  CHK(adsp_os_media_ring_init(&c->ring, &c->shm) == ADSP_OS_MEDIA_OK, \"stress ring_init\");\n"
-    "  pthread_t th; CHK(pthread_create(&th, NULL, ring_stress_prod, c) == 0, \"stress pthread\");\n"
-    "  atomic_store_explicit(&c->go, 1, memory_order_release);\n"
-    "  float dst[960]; uint32_t nf = 0u, val = 0u, got = 0u;\n"
-    "  while (got < 50000u) {\n"
-    "    int rc = adsp_os_media_ring_consume(&c->ring, &c->tup, 1000ULL, 20ULL, dst, &nf, &val);\n"
-    "    if (rc == ADSP_OS_MEDIA_EMPTY) continue;\n"
-    "    CHK(rc == ADSP_OS_MEDIA_OK && nf == 960u && val == 1u, \"stress cons ok\");\n"
-    "    uint32_t seq = (uint32_t)dst[0] | ((uint32_t)dst[959] << 16);\n"
-    "    CHK(seq == got && dst[480] == (float)((got * 7u) & 0xFFFFu), \"stress fifo/data integrity\");\n"
-    "    got++;\n"
-    "  }\n"
-    "  pthread_join(th, NULL);\n"
-    "  CHK(adsp_os_media_ring_occupancy(&c->ring) == 0ULL, \"stress final empty\");\n"
-    "  free(c);\n"
-    "}\n"
-    "static void *alloc_slab(uint32_t sz, uint32_t al) {\n"
-    "  void *p = NULL; size_t a = al < 64u ? 64u : (size_t)al;\n"
-    "  size_t s = ((size_t)sz + a - 1u) & ~(a - 1u);\n"
-    "  CHK(posix_memalign(&p, a, s) == 0 && p != NULL, \"posix_memalign\");\n"
-    "  memset(p, 0, s); return p;\n"
-    "}\n"))
-
-;; Emit C11 harness body part 1: expiry, ring drop, UINT64_MAX rollover, and 4 revocation timing windows.
-(def- x64-gate-harness-ring-c () -> str
-  (cat
-    "int main(int argc, char **argv) {\n"
-    "  const char *dump_path = (argc > 1) ? argv[1] : NULL;\n"
-    "  struct adsp_permit_shm shm; struct adsp_os_media_ring ring;\n"
-    "  struct adsp_permit_tuple tup = { 1ULL, 4ULL, 10ULL, 1ULL, 2ULL, 1ULL };\n"
-    "  adsp_os_media_permit_init(&shm);\n"
-    "  CHK(adsp_os_media_ring_init(&ring, &shm) == ADSP_OS_MEDIA_OK, \"ring_init\");\n"
-    "  /* 1. Checked overflow-free expiry & retry exhaustion */\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, UINT64_MAX, 1ULL, 1ULL, 1ULL);\n"
-    "  CHK(adsp_os_media_permit_read_valid(&shm, &tup, UINT64_MAX - 10ULL, 20ULL, NULL) == 0, \"expiry overflow must reject\");\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 1000ULL, 2ULL, 1ULL, 1ULL);\n"
-    "  CHK(adsp_os_media_permit_read_valid(&shm, &tup, 980ULL, 20ULL, NULL) == 1, \"exact expiry boundary ok\");\n"
-    "  CHK(adsp_os_media_permit_read_valid(&shm, &tup, 981ULL, 20ULL, NULL) == 0, \"past expiry boundary reject\");\n"
-    "  atomic_store_explicit(&shm.seq, 1ULL, memory_order_relaxed);\n"
-    "  CHK(adsp_os_media_permit_read_valid(&shm, &tup, 100ULL, 20ULL, NULL) == 0, \"odd stalled seq must fail closed\");\n"
-    "  atomic_store_explicit(&shm.seq, 2ULL, memory_order_relaxed);\n"
-    "  /* 2. Paused-consumer across 4 publications + ring-full drop without overwrite */\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 100000ULL, 5ULL, 1ULL, 1ULL);\n"
-    "  float src[960], dst[960];\n"
-    "  for (int b = 0; b < 4; ++b) {\n"
-    "    for (int i = 0; i < 960; ++i) src[i] = 0.1f * (float)(b + 1);\n"
-    "    CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1000ULL + (uint64_t)(b * 20), 20ULL) == ADSP_OS_MEDIA_OK, \"prod 0..3\");\n"
-    "  }\n"
-    "  CHK(adsp_os_media_ring_occupancy(&ring) == 4ULL && adsp_os_media_ring_dropped(&ring) == 0ULL, \"occ 4\");\n"
-    "  for (int i = 0; i < 960; ++i) src[i] = 0.99f;\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1080ULL, 20ULL) == ADSP_OS_MEDIA_DROPPED_FULL, \"drop 5th\");\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1100ULL, 20ULL) == ADSP_OS_MEDIA_DROPPED_FULL, \"drop 6th\");\n"
-    "  CHK(adsp_os_media_ring_dropped(&ring) == 2ULL, \"dropped == 2\");\n"
-    "  for (int b = 0; b < 4; ++b) {\n"
-    "    uint32_t nf = 0, val = 0;\n"
-    "    CHK(adsp_os_media_ring_consume(&ring, &tup, 1000ULL, 20ULL, dst, &nf, &val) == ADSP_OS_MEDIA_OK, \"cons 0..3\");\n"
-    "    CHK(nf == 960u && val == 1u && fabsf(dst[0] - 0.1f * (float)(b + 1)) < 1e-6f && fabsf(dst[959] - 0.1f * (float)(b + 1)) < 1e-6f, \"fifo intact\");\n"
-    "  }\n"
-    "  uint32_t nf0 = 0, val0 = 0;\n"
-    "  CHK(adsp_os_media_ring_consume(&ring, &tup, 1000ULL, 20ULL, dst, &nf0, &val0) == ADSP_OS_MEDIA_EMPTY, \"empty\");\n"
-    "  /* 2b. UINT64_MAX modular wraparound occupancy check */\n"
-    "  atomic_store_explicit(&ring.head, UINT64_MAX, memory_order_relaxed);\n"
-    "  atomic_store_explicit(&ring.tail, UINT64_MAX, memory_order_relaxed);\n"
-    "  for (int i = 0; i < 960; ++i) src[i] = 0.42f;\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1000ULL, 20ULL) == ADSP_OS_MEDIA_OK, \"wrap prod 1\");\n"
-    "  CHK(adsp_os_media_ring_occupancy(&ring) == 1ULL, \"wrap occ == 1 when head=0, tail=UINT64_MAX\");\n"
-    "  CHK(adsp_os_media_ring_consume(&ring, &tup, 1000ULL, 20ULL, dst, &nf0, &val0) == ADSP_OS_MEDIA_OK && fabsf(dst[0] - 0.42f) < 1e-6f, \"wrap cons 1\");\n"
-    "  CHK(adsp_os_media_ring_occupancy(&ring) == 0ULL, \"wrap occ == 0 after drain\");\n"
-    "  /* 3. All 4 revocation timing windows */\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 0ULL, 6ULL, 0ULL, 0ULL);\n"
-    "  for (int i = 0; i < 960; ++i) src[i] = 0.5f;\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1000ULL, 20ULL) == ADSP_OS_MEDIA_MUTED_PRE, \"rev before copy\");\n"
-    "  CHK(adsp_os_media_ring_consume(&ring, &tup, 1000ULL, 20ULL, dst, &nf0, &val0) == ADSP_OS_MEDIA_MUTED_PRE && val0 == 0u && f32_bits(dst[0]) == 0u, \"pre muted zero\");\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 100000ULL, 10ULL, 1ULL, 1ULL);\n"
-    "  struct hook_ctx hmid = { &shm, tup, 11ULL, 1 };\n"
-    "  CHK(adsp_os_media_ring_produce_ex(&ring, &tup, src, 960u, 1000ULL, 20ULL, revoke_hook, &hmid) == ADSP_OS_MEDIA_MUTED_POST, \"rev mid-copy\");\n"
-    "  CHK(adsp_os_media_ring_consume(&ring, &tup, 1000ULL, 20ULL, dst, &nf0, &val0) == ADSP_OS_MEDIA_MUTED_PRE && val0 == 0u && f32_bits(dst[123]) == 0u, \"post muted zero\");\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 100000ULL, 20ULL, 1ULL, 1ULL);\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1000ULL, 20ULL) == ADSP_OS_MEDIA_OK, \"prod before cb rev\");\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 0ULL, 21ULL, 0ULL, 0ULL);\n"
-    "  float far[960], spk[960], snd[960];\n"
-    "  for (int i = 0; i < 960; ++i) far[i] = 0.25f;\n"
-    "  CHK(adsp_os_media_consume_and_process(&ring, &tup, 1000ULL, 20ULL, far, 960u, spk, snd, &nf0, NULL, NULL, NULL, NULL) == ADSP_OS_MEDIA_MUTED_PRE, \"cb-entry rev\");\n"
-    "  for (int i = 0; i < 960; ++i) CHK(f32_bits(snd[i]) == 0u && fabsf(spk[i] - 0.25f) < 1e-6f, \"cb-entry zero send\");\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 100000ULL, 30ULL, 1ULL, 1ULL);\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1000ULL, 20ULL) == ADSP_OS_MEDIA_OK, \"inflight prod 1\");\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 1020ULL, 20ULL) == ADSP_OS_MEDIA_OK, \"inflight prod 2\");\n"
-    "  struct hook_ctx hpost = { &shm, tup, 31ULL, 0 };\n"
-    "  CHK(adsp_os_media_consume_and_process(&ring, &tup, 1000ULL, 20ULL, far, 960u, spk, snd, &nf0, NULL, NULL, revoke_hook, &hpost) == ADSP_OS_MEDIA_OK, \"single inflight completes\");\n"
-    "  CHK(fabsf(snd[0] - 0.5f) < 1e-6f, \"inflight non-zero\");\n"
-    "  CHK(adsp_os_media_consume_and_process(&ring, &tup, 1020ULL, 20ULL, far, 960u, spk, snd, &nf0, NULL, NULL, NULL, NULL) == ADSP_OS_MEDIA_MUTED_PRE, \"next cb muted\");\n"
-    "  for (int i = 0; i < 960; ++i) CHK(f32_bits(snd[i]) == 0u, \"next cb exact zero\");\n"))
-
-;; Emit C11 harness body part 2: mixer, 10-block voice capture, hardening, seqlock litmus, and 50k ring stress.
-(def- x64-gate-harness-main-c () -> str
-  (cat
-    "  /* 4. 4-source stereo mixer (max_frames=960, latency=0) */\n"
-    "  CHK(adsp_os_media_mixer_max_frames() == 960u && adsp_os_media_mixer_latency_frames() == 0u, \"mixer abi\");\n"
-    "  void *mslab = alloc_slab(adsp_os_media_mixer_slab_bytes(), adsp_os_media_mixer_slab_align());\n"
-    "  CHK(adsp_os_media_mixer_init(mslab, 48000u) == ADSP_OK, \"mixer init\");\n"
-    "  float mch[8][960], mo0[960], mo1[960];\n"
-    "  for (int c = 0; c < 8; ++c) for (int i = 0; i < 960; ++i) mch[c][i] = (c & 1) ? -0.8f : 0.8f;\n"
-    "  const float *mins[8] = { mch[0], mch[1], mch[2], mch[3], mch[4], mch[5], mch[6], mch[7] };\n"
-    "  float *mouts[2] = { mo0, mo1 };\n"
-    "  CHK(adsp_os_media_mixer_process(mslab, mins, mouts, 960u) == ADSP_OK, \"mixer proc\");\n"
-    "  for (int i = 0; i < 960; ++i) CHK(fabsf(mo0[i]) <= 0.9501f && fabsf(mo1[i]) <= 0.9501f && fabsf(mo0[i]) > 0.90f, \"mixer limit\");\n"
-    "  free(mslab);\n"
-    "  /* 5. Voice capture 10-block 960-frame carry-over + kernel defense-in-depth mute */\n"
-    "  CHK(adsp_os_media_voice_cap_max_frames() == 960u && adsp_os_media_voice_cap_latency_frames() == 608u, \"vc abi\");\n"
-    "  void *vslab = alloc_slab(adsp_os_media_voice_cap_slab_bytes(), adsp_os_media_voice_cap_slab_align());\n"
-    "  CHK(adsp_os_media_voice_cap_init(vslab, 48000u) == ADSP_OK, \"vc init\");\n"
-    "  FILE *df = dump_path ? fopen(dump_path, \"w\") : NULL;\n"
-    "  float vc_cap[960], vc_far[960], vc_val[960], vc_spk[960], vc_snd[960];\n"
-    "  int nz_send = 0;\n"
-    "  for (int b = 0; b < 10; ++b) {\n"
-    "    for (int i = 0; i < 960; ++i) {\n"
-    "      int t = b * 960 + i;\n"
-    "      vc_far[i] = ((float)(t % 160) - 79.5f) / 320.0f;\n"
-    "      vc_cap[i] = ((float)(t % 68) - 33.5f) / 96.0f + 0.15f * vc_far[i];\n"
-    "      vc_val[i] = 1.0f;\n"
-    "    }\n"
-    "    const float *vins[3] = { vc_cap, vc_far, vc_val };\n"
-    "    float *vouts[2] = { vc_spk, vc_snd };\n"
-    "    CHK(adsp_os_media_voice_cap_process(vslab, vins, vouts, 960u) == ADSP_OK, \"vc proc 10blk\");\n"
-    "    for (int i = 0; i < 960; ++i) {\n"
-    "      CHK(vc_spk[i] == vc_spk[i] && vc_snd[i] == vc_snd[i], \"vc finite\");\n"
-    "      if (fabsf(vc_snd[i]) > 1e-4f) nz_send++;\n"
-    "    }\n"
-    "    if (df) fprintf(df, \"%08x %08x %08x %08x\\n\", canon32(vc_spk[0]), canon32(vc_snd[0]), canon32(vc_spk[959]), canon32(vc_snd[959]));\n"
-    "  }\n"
-    "  if (df) fclose(df);\n"
-    "  CHK(nz_send > 1000, \"vc 10blk produced non-zero denoised send\");\n"
-    "  for (int i = 0; i < 960; ++i) { vc_cap[i] = 0.7f; vc_far[i] = 0.3f; vc_val[i] = 0.0f; }\n"
-    "  const float *zins[3] = { vc_cap, vc_far, vc_val }; float *zouts[2] = { vc_spk, vc_snd };\n"
-    "  CHK(adsp_os_media_voice_cap_process(vslab, zins, zouts, 960u) == ADSP_OK, \"vc muted proc\");\n"
-    "  for (int i = 0; i < 960; ++i) CHK(f32_bits(vc_snd[i]) == 0u, \"kernel defense-in-depth exact zero send\");\n"
-    "  CHK(fabsf(vc_spk[959] - 0.3f) < 1e-5f, \"speaker unaffected by capture mute\");\n"
-    "  free(vslab);\n"
-    "  /* 6. Hardening, guaranteed-overlap seqlock litmus, and 50,000-handoff concurrent SPSC ring stress */\n"
-    "  uint32_t out_n = 0u;\n"
-    "  adsp_os_media_permit_publish(&shm, &tup, 100000ULL, 99ULL, 1ULL, 1ULL);\n"
-    "  CHK(adsp_os_media_permit_read_valid(&shm, &tup, 100ULL, 0ULL, NULL) == 0, \"block_ms==0 must fail closed\");\n"
-    "  CHK(adsp_os_media_consume_and_process(&ring, &tup, 100ULL, 20ULL, vc_far, 960u, vc_spk, vc_snd, &out_n, adsp_os_media_voice_cap_process, NULL, NULL, NULL) == ADSP_OS_MEDIA_ERR_ARG, \"process_fn with NULL slab must return ERR_ARG\");\n"
-    "  for (int i = 0; i < 960; ++i) src[i] = 0.75f;\n"
-    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 100ULL, 20ULL) == ADSP_OS_MEDIA_OK, \"produce scrub check\");\n"
-    "  uint64_t slot_idx = atomic_load_explicit(&ring.tail, memory_order_relaxed) & (uint64_t)ADSP_OS_MEDIA_RING_MASK;\n"
-    "  uint32_t sc_fr = 0u, sc_val = 0u;\n"
-    "  CHK(adsp_os_media_ring_consume(&ring, &tup, 100ULL, 20ULL, dst, &sc_fr, &sc_val) == ADSP_OS_MEDIA_OK && sc_val == 1u, \"consume scrub check\");\n"
-    "  CHK(ring.slots[slot_idx].pcm[0] == 0.0f && ring.slots[slot_idx].validity == 0u, \"consumed ring slot PCM must be scrubbed\");\n"
-    "  run_litmus();\n"
-    "  run_ring_stress();\n"
-    "  printf(\"X64_GATE_OK\\n\");\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Emit complete C11 test harness testing `adsp_os_media_gate.{h,c}`, kernels, and concurrency stress.
-(def- x64-gate-harness-c () -> str
-  (cat (x64-gate-harness-prelude-c) (x64-gate-harness-ring-c) (x64-gate-harness-main-c)))
-
-;; Emit a freestanding AArch64 multi-threaded concurrent revoke-then-regrant seqlock litmus harness
-;; using raw Linux AArch64 `clone` syscall (zero libc), compiled & run live under `qemu-aarch64`.
-(def- a64-litmus-c () -> str
-  (cat
-    "#include <stdatomic.h>\n"
-    "#include <stddef.h>\n"
-    "#include <stdint.h>\n"
-    "#include \"adsp_os_media_gate.h\"\n"
-    "static void sys_write(int fd, const void *buf, size_t n) {\n"
-    "  register long x0 __asm__(\"x0\") = fd;\n"
-    "  register long x1 __asm__(\"x1\") = (long)buf;\n"
-    "  register long x2 __asm__(\"x2\") = (long)n;\n"
-    "  register long x8 __asm__(\"x8\") = 64;\n"
-    "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\");\n"
-    "}\n"
-    "static void sys_exit_group(int code) {\n"
-    "  register long x0 __asm__(\"x0\") = code;\n"
-    "  register long x8 __asm__(\"x8\") = 94;\n"
-    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
-    "  __builtin_unreachable();\n"
-    "}\n"
-    "static void sys_exit_thread(int code) {\n"
-    "  register long x0 __asm__(\"x0\") = code;\n"
-    "  register long x8 __asm__(\"x8\") = 93;\n"
-    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
-    "  __builtin_unreachable();\n"
-    "}\n"
-    "static struct adsp_permit_shm g_shm;\n"
-    "static _Atomic int g_r_ready = 0, g_w_ready = 0, g_saw_mid = 0, g_done = 0;\n"
-    "static _Atomic uint64_t g_bad = 0;\n"
-    "static _Atomic uint64_t g_reads = 0;\n"
-    "static _Alignas(16) uint8_t g_child_stack[65536];\n"
-    "__attribute__((used)) static void child_writer(void) {\n"
-    "  atomic_store_explicit(&g_w_ready, 1, memory_order_release);\n"
-    "  while (atomic_load_explicit(&g_r_ready, memory_order_acquire) == 0) {}\n"
-    "  for (uint64_t k = 1ULL; k <= 25000ULL; k += 2ULL) {\n"
-    "    struct adsp_permit_tuple t1 = { 7ULL, 4ULL, 1000ULL + k, 2000ULL + k, 3000ULL + k, 4000ULL + k };\n"
-    "    adsp_os_media_permit_publish(&g_shm, &t1, 50000ULL + k, k, 1ULL, 1ULL);\n"
-    "    struct adsp_permit_tuple t2 = { 7ULL, 4ULL, 1000ULL + k + 1ULL, 2000ULL + k + 1ULL, 3000ULL + k + 1ULL, 4000ULL + k + 1ULL };\n"
-    "    adsp_os_media_permit_publish(&g_shm, &t2, 0ULL, k + 1ULL, 0ULL, 0ULL);\n"
-    "    if (k + 1ULL == 12500ULL) { while (atomic_load_explicit(&g_saw_mid, memory_order_acquire) == 0) {} }\n"
-    "  }\n"
-    "  atomic_store_explicit(&g_done, 1, memory_order_release);\n"
-    "  sys_exit_thread(0);\n"
-    "}\n"
-    "static int g_child_tid = 0;\n"
-    "static _Alignas(16) uint8_t g_child_tls[256];\n"
-    "static long spawn_writer(void *sp_top) {\n"
-    "  /* CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID */\n"
-    "  register long x0 __asm__(\"x0\") = 0x3D0F00L;\n"
-    "  register long x1 __asm__(\"x1\") = (long)sp_top;\n"
-    "  register long x2 __asm__(\"x2\") = (long)&g_child_tid;\n"
-    "  register long x3 __asm__(\"x3\") = (long)g_child_tls;\n"
-    "  register long x4 __asm__(\"x4\") = (long)&g_child_tid;\n"
-    "  register long x8 __asm__(\"x8\") = 220; /* __NR_clone */\n"
-    "  __asm__ volatile(\n"
-    "    \"svc #0\\n\"\n"
-    "    \"cbnz x0, 1f\\n\"\n"
-    "    \"bl child_writer\\n\"\n"
-    "    \"1:\\n\"\n"
-    "    : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), \"r\"(x8)\n"
-    "    : \"memory\", \"x30\");\n"
-    "  return x0;\n"
-    "}\n"
-    "void _start(void) {\n"
-    "  adsp_os_media_permit_init(&g_shm);\n"
-    "  struct adsp_permit_tuple t0 = { 7ULL, 4ULL, 1000ULL, 2000ULL, 3000ULL, 4000ULL };\n"
-    "  adsp_os_media_permit_publish(&g_shm, &t0, 0ULL, 0ULL, 0ULL, 0ULL);\n"
-    "  void *top = (void *)(((uintptr_t)(g_child_stack + sizeof(g_child_stack))) & ~(uintptr_t)15u);\n"
-    "  if (spawn_writer(top) < 0) {\n"
-    "    sys_write(2, \"A64_CLONE_FAIL\\n\", 15);\n"
-    "    sys_exit_group(2);\n"
-    "  }\n"
-    "  atomic_store_explicit(&g_r_ready, 1, memory_order_release);\n"
-    "  while (atomic_load_explicit(&g_w_ready, memory_order_acquire) == 0) {}\n"
-    "  uint64_t reads = 0, overlap = 0;\n"
-    "  while (atomic_load_explicit(&g_done, memory_order_acquire) == 0 || reads < 500ULL) {\n"
-    "    int done_now = atomic_load_explicit(&g_done, memory_order_acquire);\n"
-    "    struct adsp_permit_snapshot s;\n"
-    "    if (adsp_os_media_permit_read_snapshot(&g_shm, &s)) {\n"
-    "      uint64_t g = s.revocation_gen;\n"
-    "      int id_ok = (s.tuple.boot_id == 7ULL && s.tuple.sensor == 4ULL &&\n"
-    "                   s.tuple.sess_id == 1000ULL + g && s.tuple.sess_epoch == 2000ULL + g &&\n"
-    "                   s.tuple.power_epoch == 3000ULL + g && s.tuple.display_epoch == 4000ULL + g);\n"
-    "      int st_ok = ((g & 1ULL) == 1ULL)\n"
-    "                  ? (s.valid == 1ULL && s.rail_ok == 1ULL && s.expires_ms == 50000ULL + g)\n"
-    "                  : (s.valid == 0ULL && s.rail_ok == 0ULL && s.expires_ms == 0ULL);\n"
-    "      if (!id_ok || !st_ok) {\n"
-    "        atomic_store_explicit(&g_bad, 1ULL, memory_order_relaxed);\n"
-    "        atomic_store_explicit(&g_saw_mid, 1, memory_order_release);\n"
-    "        break;\n"
-    "      }\n"
-    "      reads++;\n"
-    "      if (!done_now && g > 0ULL && g < 25000ULL) {\n"
-    "        overlap++;\n"
-    "        if (g <= 12500ULL) atomic_store_explicit(&g_saw_mid, 1, memory_order_release);\n"
-    "      }\n"
-    "    }\n"
-    "    if (atomic_load_explicit(&g_done, memory_order_acquire) != 0 && reads >= 500ULL) break;\n"
-    "  }\n"
-    "  atomic_store_explicit(&g_reads, reads, memory_order_relaxed);\n"
-    "  if (atomic_load_explicit(&g_bad, memory_order_relaxed) != 0ULL) {\n"
-    "    sys_write(2, \"A64_LITMUS_TORN\\n\", 16);\n"
-    "    sys_exit_group(3);\n"
-    "  }\n"
-    "  if (atomic_load_explicit(&g_saw_mid, memory_order_acquire) == 0 || overlap == 0ULL) {\n"
-    "    sys_write(2, \"A64_LITMUS_NO_OVERLAP\\n\", 22);\n"
-    "    sys_exit_group(4);\n"
-    "  }\n"
-    "  sys_write(1, \"A64_LITMUS_OK\\n\", 14);\n"
-    "  sys_exit_group(0);\n"
-    "}\n"))
 
 ;; Node.js runner for 10-block 960-frame Wasm32 SIMD128 carry-over parity on `adsp_os_media_voice_cap`.
 (def- vc-wasm-runner-mjs () -> str
@@ -767,6 +396,41 @@
 (def- syms-present-p ((syms (list str)) (txt str)) -> bool
   (or (null syms) (and (contains-p txt (cat " T " (car syms))) (syms-present-p (cdr syms) txt))))
 
+;; Compile the Typed Alien-S litmus that both targets share. The permit exports it calls are its only externals.
+(def- compile-litmus-obj ((root str) (tgt str) (out-obj str)) -> i64 !exec
+  (let* ((allow "adsp_os_media_permit_init:1:gpr,adsp_os_media_permit_publish:6:gpr,adsp_os_media_permit_read_snapshot:2:gpr")
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--verify-ir" "--emit-leaf-sigs"
+                               "--allow-extern-leaf" allow
+                               "--file" (sh/path-join root "tests/audio_rt/bridges/os_media_litmus_s.als")
+                               "--out-obj" out-obj) "")))
+    (need (fx= (at r 0) 0) (cat "compile os_media_litmus_s (" tgt ") failed: " (at r 1) (at r 2)))))
+
+;; Compile one hosted x86-64 bridge module with strict types and IR verification.
+(def- compile-bridge-obj ((root str) (name str) (extra (list str)) (out-obj str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                      "--target" "x86-64-linux" "-O2" "--strict-types" "--verify-ir")
+                                (append extra (list "--file" (sh/path-join root (cat "tests/audio_rt/bridges/" name))
+                                                    "--out-obj" out-obj))) "")))
+    (need (fx= (at r 0) 0) (cat "compile " name " failed: " (at r 1) (at r 2)))))
+
+;; Link the gate driver and its second threads with the given production objects, run it, and return its output
+;; without the final marker, which leaves the voice-capture sample bits.
+(def- run-gate-driver ((cc str) (root str) (tmp str) (objs (list str))) -> str !exec
+  (let* ((drv-o (cat tmp "/os_media_gate_driver.o"))
+         (thr-o (cat tmp "/os_media_threads.o"))
+         (lit-o (cat tmp "/os_media_litmus_x64.o"))
+         (bin (cat tmp "/x64_gate_test"))
+         (_1 (compile-bridge-obj root "os_media_gate_driver.aln" (list "--caps" "ffi,io") drv-o))
+         (_2 (compile-bridge-obj root "os_media_threads.aln" (list "--lib" "--lib-prefix" "omt_" "--caps" "ffi") thr-o))
+         (_3 (compile-litmus-obj root "x86-64-linux" lit-o))
+         (rl (sh/exec-cmd (append (list cc drv-o thr-o lit-o) (append objs (list "-lm" "-lpthread" "-o" bin))) ""))
+         (_4 (need (fx= (at rl 0) 0) (cat "link x64 gate driver failed: " (at rl 2))))
+         (rr (sh/exec-cmd (list bin) ""))
+         (mark "X64_GATE_OK\n")
+         (_5 (need (and (fx= (at rr 0) 0) (s/ends-with (at rr 1) mark))
+                   (cat "x64 gate driver failed rc=" (str (at rr 0)) " err=" (at rr 1) (at rr 2)))))
+    (sub (at rr 1) 0 (fx- (len (at rr 1)) (len mark)))))
+
 ;; Run Test 1: C11 gate compile + symbol audit + x86-64 harness + 10-block Wasm32 carry-over parity.
 (def- test-os-media-c11-and-carryover ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cc (find-bin (list "cc" "gcc" "clang")))
@@ -801,17 +465,8 @@
          (_4a (need (fx= (at rc-m 0) 0) (cat "compile mixer c11 failed: " (at rc-m 2))))
          (rc-v (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-ffp-contract=off" "-I" inc-root "-c" vc-c "-o" vc-o) ""))
          (_4b (need (fx= (at rc-v 0) 0) (cat "compile voice_cap c11 failed: " (at rc-v 2))))
-         (h-c (cat tmp "/x64_gate_test.c"))
-         (h-bin (cat tmp "/x64_gate_test"))
-         (c11-dump (cat tmp "/vc_10blk_c11.txt"))
-         (_5 (write-file h-c (x64-gate-harness-c)))
-         (rc-b (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                  "-I" inc-root "-I" inc-nat h-c gate-o leaf-o gate-s-o state-o mix-o vc-o
-                                  "-lm" "-lpthread" "-o" h-bin) ""))
-         (_6 (need (fx= (at rc-b 0) 0) (cat "compile x64 harness failed: " (at rc-b 2))))
-         (rc-r (sh/exec-cmd (list h-bin c11-dump) ""))
-         (_7 (need (and (fx= (at rc-r 0) 0) (contains-p (at rc-r 1) "X64_GATE_OK"))
-                   (cat "x64 harness failed rc=" (str (at rc-r 0)) " err=" (at rc-r 2))))
+         (c11-out (run-gate-driver cc-bin root tmp (list gate-o leaf-o gate-s-o state-o mix-o vc-o)))
+         (_5 (need (fx= (len (s/split-lines (s/trim c11-out))) 10) "gate driver must print ten voice-capture lines"))
          ;; Now compare 10-block 960-frame carry-over outputs 0-ULP against Wasm32 SIMD128 in Node!
          (vc-wasm-bytes (unwrap-str "emit-wasm vc" (ew/emit-wasm p-vc-u nil)))
          (_8 (need (null (wa/audit-wasm p-vc-u nil vc-wasm-bytes)) "wasm_audit vc failed"))
@@ -822,56 +477,61 @@
          (_11 (if-some (node (sh/which "node"))
                 (let* ((rn (sh/exec-cmd (list node vc-mjs-path vc-wasm-path) ""))
                        (_a (need (fx= (at rn 0) 0) (cat "node vc 10blk failed: " (at rn 2))))
-                       (c11-out (read-file c11-dump))
                        (_b (need (equal (at rn 1) c11-out)
                                  (cat "10-block 960-frame carry-over parity mismatch!\nC11:\n" c11-out "\nWasm:\n" (at rn 1)))))
                   (progn (print "  [OK] 10-block 960-frame carry-over parity (C11 unfused == Wasm32 SIMD128 Node, 0-ULP)") 0))
                 (progn (print "  [SKIP] 10-block Wasm32 carry-over Node run: node not found") 0))))
     (progn (print "[PASS] Test 1: AlienOS C11 gate (4-slot drop, 4 revocation windows, x86-64 litmus, 10-blk carryover)") 0)))
 
+;; The AArch64 C compiler command, from clang or a GNU cross compiler, or nil when the host has neither.
+(def- a64-cc () -> (list str) (!fs-ro !exec)
+  (if-some (clang (sh/which "clang")) (list clang "--target=aarch64-linux-gnu")
+    (if-some (gcc (sh/which "aarch64-linux-gnu-gcc")) (list gcc) nil)))
+
+;; Compile the C callback boundary for AArch64 and check that it needs no atomic library calls. Returns the
+;; object for the litmus link, or nil when there is no compiler.
+(def- compile-a64-gate ((root str) (tmp str)) -> (list str) (!io !fs-ro !exec)
+  (let ((cc (a64-cc)))
+    (if (null cc)
+      (progn (print "  [SKIP] Test 2 AArch64 C gate compile: clang and aarch64-linux-gnu-gcc not found") nil)
+      (let* ((obj (cat tmp "/adsp_os_media_gate_a64.o"))
+             (r (sh/exec-cmd (append cc (list "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                              "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
+                                              "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") "-o" obj)) ""))
+             (_1 (need (fx= (at r 0) 0) (cat "compile a64 gate failed: " (at r 2))))
+             (_2 (audit-no-atomic-libcalls "adsp_os_media_gate AArch64" obj)))
+        (list obj)))))
+
+;; Read every object into memory for the static linker.
+(def- read-all ((paths (list str))) -> (list str) !fs-ro
+  (if (null paths) nil (cons (read-file (car paths)) (read-all (cdr paths)))))
+
 ;; Run Test 2: AArch64 freestanding compile + zero `__atomic_*` audit + live `qemu-aarch64` concurrent litmus.
+;; The litmus links with the production objects through Alien's own static linker, so it needs only qemu.
 (def- test-a64-seqlock-litmus ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((clang (sh/which "clang"))
-         (lld (sh/which "ld.lld"))
-         (qemu (sh/which "qemu-aarch64")))
-    (cond
-      ((null clang) (progn (print "[SKIP] Test 2 (AArch64 seqlock litmus): clang not found") 0))
-      (t
-       (let* ((cc (or clang "clang"))
-              (root (repo-root))
-              (gate-c (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c"))
-              (inc-nat (sh/path-join root "ext/audio_rt/native"))
-              (gate-s-a64-o (cat tmp "/adsp_os_media_gate_s_a64.o"))
-              (_gs (compile-gate-s-obj root "aarch64-linux" gate-s-a64-o))
-              (state-a64-o (cat tmp "/adsp_os_media_state_a64.o"))
-              (_st (compile-gate-state-obj root "aarch64-linux" state-a64-o))
-              (leaf-a64-o (cat tmp "/adsp_os_media_gate_leaf_a64.o"))
-              (_lf (compile-gate-leaf-obj root "aarch64-linux" leaf-a64-o))
-              (gate-a64-o (cat tmp "/adsp_os_media_gate_a64.o"))
-              (rc-g (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding"
-                                       "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                       "-I" inc-nat "-I" tmp "-c" gate-c "-o" gate-a64-o) ""))
-              (_1 (need (fx= (at rc-g 0) 0) (cat "clang a64 gate failed: " (at rc-g 2))))
-              (_2 (audit-no-atomic-libcalls "adsp_os_media_gate AArch64" gate-a64-o)))
-         (cond
-           ((null lld) (progn (print "[SKIP] Test 2 (qemu-aarch64 live run): ld.lld not found") 0))
-           ((null qemu) (progn (print "[SKIP] Test 2 (qemu-aarch64 live run): qemu-aarch64 not found") 0))
-           (t
-            (let* ((lit-c (cat tmp "/a64_litmus.c"))
-                   (lit-o (cat tmp "/a64_litmus.o"))
-                   (lit-elf (cat tmp "/a64_litmus.elf"))
-                   (_3 (write-file lit-c (a64-litmus-c)))
-                   (rc-c (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding"
-                                            "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                            "-I" inc-nat "-c" lit-c "-o" lit-o) ""))
-                   (_4 (need (fx= (at rc-c 0) 0) (cat "clang a64 litmus failed: " (at rc-c 2))))
-                   (rc-l (sh/exec-cmd (list (or lld "ld.lld") "-flavor" "gnu" "-static" "-nostdlib" "-e" "_start"
-                                            lit-o gate-a64-o leaf-a64-o gate-s-a64-o state-a64-o "-o" lit-elf) ""))
-                   (_5 (need (fx= (at rc-l 0) 0) (cat "ld.lld a64 litmus failed: " (at rc-l 2))))
-                   (rc-q (sh/exec-cmd (list (or qemu "qemu-aarch64") lit-elf) ""))
-                   (_6 (need (and (fx= (at rc-q 0) 0) (contains-p (at rc-q 1) "A64_LITMUS_OK"))
-                             (cat "qemu-aarch64 litmus failed rc=" (str (at rc-q 0)) " err=" (at rc-q 2)))))
-              (progn (print "[PASS] Test 2: AArch64 freestanding symbol audit + concurrent seqlock litmus on qemu-aarch64") 0)))))))))
+  (let* ((root (repo-root))
+         (gate-s-o (cat tmp "/adsp_os_media_gate_s_a64.o"))
+         (state-o (cat tmp "/adsp_os_media_state_a64.o"))
+         (leaf-o (cat tmp "/adsp_os_media_gate_leaf_a64.o"))
+         (lit-o (cat tmp "/os_media_litmus_a64.o"))
+         (elf (cat tmp "/a64_litmus.elf"))
+         (_1 (compile-gate-s-obj root "aarch64-linux" gate-s-o))
+         (_2 (compile-gate-state-obj root "aarch64-linux" state-o))
+         (_3 (compile-gate-leaf-obj root "aarch64-linux" leaf-o))
+         (_4 (compile-litmus-obj root "aarch64-linux" lit-o))
+         (objs (append (compile-a64-gate root tmp) (list leaf-o gate-s-o state-o lit-o)))
+         (_5 (write-file elf (unwrap-str "link a64 litmus" (oe/link-elf64-exec (cons (entry/entry-object) (read-all objs)) "_start"))))
+         (_6 (need (fx= (at (sh/exec-cmd (list "chmod" "+x" elf) "") 0) 0) "chmod a64 litmus failed")))
+    (if-some (qemu (find-qemu))
+      (let* ((r (sh/exec-timeout 120 nil (list qemu elf) ""))
+             (rc (at r 0))
+             (_7 (need (fx= rc (entry/pass-status))
+                       (cat "qemu-aarch64 litmus "
+                            (cond ((fx= rc (fx+ (entry/pass-status) 1)) "saw a torn or mixed-generation snapshot")
+                                  ((fx= rc (fx+ (entry/pass-status) 2)) "had too little overlap")
+                                  (t (cat "failed rc=" (str rc) " err=" (at r 2))))))))
+        (progn (print "[PASS] Test 2: AArch64 freestanding symbol audit + concurrent seqlock litmus on qemu-aarch64") 0))
+      (progn (print "[SKIP] Test 2 (qemu-aarch64 live run): qemu-aarch64 not found") 0))))
 
 (def- larger ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
 ;; Noise of n numbers for channel c of the mixer.

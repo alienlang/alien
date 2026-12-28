@@ -9,35 +9,34 @@
 #include "adsp_os_media_gate.h"
 #include "adsp_os_media_gate_leaf_s.h"
 
-/* Gate steps at or above this value ask the wrapper to run the kernel; smaller values are final. */
+/* A proc_prepare step >= this value runs the kernel; smaller ones are final. */
 #define OMG_CALL_KERNEL 10
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adsp_os_media_gate requires a little-endian target"
 #endif
 
-#define ABI_SIZE(t) (sizeof(struct t) == t##_SIZEOF)
-#define ABI_FIELD(t, f) (offsetof(struct t, f) == t##_OFF_##f)
-#define ABI_IDENTITY(t) (ABI_FIELD(t, boot_id) && ABI_FIELD(t, sensor) && ABI_FIELD(t, sess_id) && \
-                         ABI_FIELD(t, sess_epoch) && ABI_FIELD(t, power_epoch) && ABI_FIELD(t, display_epoch))
-#define ABI_PERMIT(t) (ABI_FIELD(t, seq) && ABI_FIELD(t, expires_ms) && ABI_FIELD(t, revocation_gen) && \
-                       ABI_FIELD(t, valid) && ABI_FIELD(t, rail_ok))
-
-_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
-               ABI_SIZE(adsp_permit_tuple) && ABI_IDENTITY(adsp_permit_tuple) &&
-               ABI_SIZE(adsp_permit_shm) && ABI_IDENTITY(adsp_permit_shm) && ABI_PERMIT(adsp_permit_shm) &&
-               ABI_SIZE(adsp_permit_snapshot) && ABI_FIELD(adsp_permit_snapshot, tuple) && ABI_PERMIT(adsp_permit_snapshot) &&
-               ABI_SIZE(adsp_os_media_block) && ABI_FIELD(adsp_os_media_block, rev_gen) &&
-               ABI_FIELD(adsp_os_media_block, capture_ms) && ABI_FIELD(adsp_os_media_block, frames) &&
-               ABI_FIELD(adsp_os_media_block, validity) && ABI_FIELD(adsp_os_media_block, pcm) &&
-               ABI_SIZE(adsp_os_media_ring) && _Alignof(struct adsp_os_media_ring) == 128 &&
-               ABI_FIELD(adsp_os_media_ring, head) && ABI_FIELD(adsp_os_media_ring, tail) &&
-               ABI_FIELD(adsp_os_media_ring, dropped_blocks) && ABI_FIELD(adsp_os_media_ring, permit_shm) &&
-               ABI_FIELD(adsp_os_media_ring, slots) && ADSP_OS_MEDIA_RING_SLOTS == 4u &&
-               ADSP_OS_MEDIA_MAX_FRAMES == 960u && ADSP_OS_MEDIA_SEQLOCK_RETRIES == 64u &&
-               ADSP_OS_MEDIA_ERR_ARG == -1 && ADSP_OS_MEDIA_OK == 0 && ADSP_OS_MEDIA_MUTED_PRE == 1 &&
-               ADSP_OS_MEDIA_MUTED_POST == 2 && ADSP_OS_MEDIA_DROPPED_FULL == 3 && ADSP_OS_MEDIA_EMPTY == 4,
-               "adsp_os_media_gate ABI layout/constant mismatch");
+/* Field f is at byte o in C and in the leaf header. ABI_IS also requires exact type T. */
+#define ABI_SIZE(t, n) (sizeof(struct adsp_##t) == n && adsp_##t##_SIZEOF == n)
+#define ABI_AT(t, f, o) (offsetof(struct adsp_##t, f) == o && adsp_##t##_OFF_##f == o)
+#define ABI_IS(t, f, o, T) (ABI_AT(t, f, o) && _Generic(&((struct adsp_##t *)0)->f, T *: 1, default: 0))
+#define ABI_ID(t, o, T) (ABI_IS(t, boot_id, o, T) && ABI_IS(t, sensor, o + 8, T) && ABI_IS(t, sess_id, o + 16, T) && \
+  ABI_IS(t, sess_epoch, o + 24, T) && ABI_IS(t, power_epoch, o + 32, T) && ABI_IS(t, display_epoch, o + 40, T))
+#define ABI_PERMIT(t, T) (ABI_SIZE(t, 88) && ABI_IS(t, seq, 0, T) && ABI_IS(t, expires_ms, 56, T) && \
+  ABI_IS(t, revocation_gen, 64, T) && ABI_IS(t, valid, 72, T) && ABI_IS(t, rail_ok, 80, T))
+#define ABI_VAL(n, v) (ADSP_OS_MEDIA_##n == v)
+_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ABI_SIZE(permit_tuple, 48) &&
+  ABI_ID(permit_tuple, 0, uint64_t) && ABI_PERMIT(permit_snapshot, uint64_t) &&
+  ABI_IS(permit_snapshot, tuple, 8, struct adsp_permit_tuple) &&
+  ABI_PERMIT(permit_shm, _Atomic uint64_t) && ABI_ID(permit_shm, 8, _Atomic uint64_t) &&
+  ABI_SIZE(os_media_block, 3864) && ABI_AT(os_media_block, rev_gen, 0) && ABI_AT(os_media_block, capture_ms, 8) &&
+  ABI_AT(os_media_block, frames, 16) && ABI_AT(os_media_block, validity, 20) && ABI_AT(os_media_block, pcm, 24) &&
+  ABI_SIZE(os_media_ring, 15744) && _Alignof(struct adsp_os_media_ring) == 128 &&
+  ABI_AT(os_media_ring, head, 0) && ABI_AT(os_media_ring, tail, 128) && ABI_AT(os_media_ring, dropped_blocks, 256) &&
+  ABI_AT(os_media_ring, permit_shm, 264) && ABI_AT(os_media_ring, slots, 272) &&
+  ABI_VAL(RING_SLOTS, 4u) && ABI_VAL(MAX_FRAMES, 960u) && ABI_VAL(SEQLOCK_RETRIES, 64u) && ABI_VAL(ERR_ARG, -1) &&
+  ABI_VAL(OK, 0) && ABI_VAL(MUTED_PRE, 1) && ABI_VAL(MUTED_POST, 2) && ABI_VAL(DROPPED_FULL, 3) && ABI_VAL(EMPTY, 4),
+  "adsp_os_media_gate ABI layout/constant mismatch");
 
 typedef uint64_t permit_scratch[adsp_permit_snapshot_SIZEOF / sizeof(uint64_t)];
 
@@ -77,7 +76,7 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring, const str
   float cap_buf[ADSP_OS_MEDIA_MAX_FRAMES], val_buf[ADSP_OS_MEDIA_MAX_FRAMES];
   permit_scratch scratch;
   uint32_t n = 0;
-  /* The leaf caps a local count and rejects a null out_frames, so publish the count once below. */
+  /* The leaf caps a local count and rejects a null out_frames, so publish it below. */
   int64_t step = adsp_s_omg_gate_proc_begin(
       (uint8_t *)ring, sizeof(*ring), (const uint64_t *)expected, (int64_t)now_ms, (int64_t)block_ms,
       far_end, frames_cap, out_speaker, out_send, out_frames ? &n : NULL,
