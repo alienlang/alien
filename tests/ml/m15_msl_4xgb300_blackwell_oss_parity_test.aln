@@ -72,11 +72,91 @@
         ((and (not (f64< a c)) (not (f64< b a))) a)
         (t b)))
 
-;; Computes SHA-256 hex digest of path via sha256sum.
-(def- file-sha256 ((p str)) -> str (!io !exec !try)
-  (let ((r (sh/exec-cmd (list "sha256sum" p) "")))
-    (check (cat "sha256sum " p) (fx= (at r 0) 0))
-    (sub (s/trim (at r 1)) 0 64)))
+;; Fails when a moved source keeps un-migrated text or loses migrated text.
+;; Checking this before any move undo keeps the undo from masking a regression.
+(def- msl-text! ((path str) (src str) (needle str) (want bool)) -> bool
+  (if (if want (s/contains src needle) (not (s/contains src needle)))
+    t
+    (error (cat "FAILED: moved source " path (if want " lacks migrated text " " keeps un-migrated text ") needle))))
+
+;; Returns the source with this move's location strings restored to the ones the
+;; archived results file recorded, so its hash allows the move and no other change.
+;; The msl-text! checks run first, because undoing the move would otherwise hide
+;; a source that had slipped back to its old path or repository-root depth.
+(def- recorded-bytes ((path str)) -> str !fs-ro
+  (let ((src (read-file path)))
+    (msl-text! path src "bench/ml/bench_msl_" nil)
+    (msl-text! path src "src.parents[2]" nil)
+    ;; The driver names no bench path at all; src.parents[3] is its only location text.
+    (if (equal path "bench/ml/msl/bench_msl_4xgb300_blackwell_oss.py")
+      (msl-text! path src "src.parents[3]" t)
+      (msl-text! path src "bench/ml/msl/bench_msl_" t))
+    (s/replace-all (s/replace-all src "bench/ml/msl/bench_msl_" "bench/ml/bench_msl_") "src.parents[3]" "src.parents[2]")))
+
+;; Computes a SHA-256 digest with sha256sum. Nil input hashes the file named
+;; in argv exactly as it sits on disk; string input hashes those bytes instead.
+(def- msl-sha256! ((label str) (argv (list str)) (input (? str))) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd argv input)))
+    (if (fx= (at r 0) 0)
+      (sub (s/trim (at r 1)) 0 64)
+      (error (cat "FAILED: sha256sum " label)))))
+
+;; Collects one key from each (historical key, current path) script entry.
+(def- msl-entry-keys ((entries (list (list str))) (i i64)) -> (list str)
+  (if (null entries) nil (cons (nth i (car entries)) (msl-entry-keys (cdr entries) i))))
+
+;; Returns t when every key appears in the script_sha256 map, whatever its value.
+(def- msl-keys-present ((shas any) (ks (list str))) -> bool
+  (cond ((null ks) t)
+        ((null (get-or shas (car ks) nil)) nil)
+        (t (msl-keys-present shas (cdr ks)))))
+
+;; Returns t when no key appears in the script_sha256 map, whatever its value.
+(def- msl-keys-absent ((shas any) (ks (list str))) -> bool
+  (cond ((null ks) t)
+        ((not (null (get-or shas (car ks) nil))) nil)
+        (t (msl-keys-absent shas (cdr ks)))))
+
+;; Verifies each script under its key-i key: raw bytes on disk for a fresh
+;; receipt, or the checked move undo for the archived historical receipt.
+(def- msl-verify-scripts! ((shas any) (entries (list (list str))) (key-i i64) (fresh bool)) -> bool (!io !fs-ro !exec !try)
+  (if (null entries)
+    t
+    (let* ((path (nth 1 (car entries)))
+           (key (nth key-i (car entries)))
+           (got (if fresh
+                  (msl-sha256! path (list "sha256sum" path) nil)
+                  (msl-sha256! path (list "sha256sum") (recorded-bytes path))))
+           (want (sj/jget-str shas key "")))
+      (if (equal got want)
+        (msl-verify-scripts! shas (cdr entries) key-i fresh)
+        (error (cat "FAILED: script_sha256 mismatch for " key ": " got " != " want))))))
+
+;; Checks the recorded test hash and returns fresh unchanged on a match.
+;; A fresh receipt must name the live test source; the archived one stays pinned.
+(def- msl-verify-test! ((shas any) (key str) (path str) (historical str) (fresh bool)) -> bool (!io !fs-ro !exec !try)
+  (let* ((recorded (sj/jget-str shas key ""))
+         (want (if fresh (msl-sha256! path (list "sha256sum" path) nil) historical)))
+    (if (equal recorded want)
+      fresh
+      (error (cat "FAILED: script_sha256 test mismatch for " key ": " recorded " != " want)))))
+
+;; Verifies script_sha256 as exactly one receipt, returning t when it's fresh.
+;; Each entry pairs a historical bench/ml/ key with the current bench/ml/msl/
+;; path, which a fresh --merge also uses as its key, so the keys alone pick
+;; the branch. A mixed, incomplete or padded key set fails before any hashing.
+(def- verify-msl-shas! ((shas any) (entries (list (list str))) (test-path str) (historical-test str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((old (msl-entry-keys entries 0))
+         (new (msl-entry-keys entries 1))
+         (shape (and (mapp shas)
+                     (fx= (map-len shas) (fx+ (len entries) 1))
+                     (msl-keys-present shas (list test-path))))
+         (fresh (cond
+                  ((and shape (msl-keys-present shas new) (msl-keys-absent shas old)) t)
+                  ((and shape (msl-keys-present shas old) (msl-keys-absent shas new)) nil)
+                  (t (error "FAILED: script_sha256 must hold exactly one full bench/ml/ or bench/ml/msl/ key set plus the test")))))
+    (msl-verify-scripts! shas entries (if fresh 1 0) fresh)
+    (msl-verify-test! shas test-path test-path historical-test fresh)))
 
 ;; Frees every handle in hs.
 (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
@@ -305,9 +385,9 @@
          (nat (sj/jget-map par "native" nil))
          (train (sj/jget-map par "train" nil))
          (res (sj/jget-map doc "results" nil))
-         (f1 "bench/ml/bench_msl_4xgb300_blackwell_oss.aln")
-         (f2 "bench/ml/bench_msl_4xgb300_blackwell_oss.py")
-         (f3 "bench/ml/bench_msl_4xgb300_blackwell_train.py")
+         (f1 "bench/ml/msl/bench_msl_4xgb300_blackwell_oss.aln")
+         (f2 "bench/ml/msl/bench_msl_4xgb300_blackwell_oss.py")
+         (f3 "bench/ml/msl/bench_msl_4xgb300_blackwell_train.py")
          (f4 "tests/ml/m15_msl_4xgb300_blackwell_oss_parity_test.aln"))
     (check "gpu B300 + Grace aarch64"
            (let ((gpu (sj/jget-str meta "gpu" "")))
@@ -317,10 +397,7 @@
     (check "compute_cap == 10.3" (equal (sj/jget-str meta "compute_cap" "") "10.3"))
     (check "alien_active_handles == 0" (fx= (sj/jget-int meta "alien_active_handles" -1) 0))
     (check "collective transport reported" (fx> (len (sj/jget-str meta "oneshot_transport" "")) 0))
-    (check "sha256 bench .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
-    (check "sha256 bench .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
-    (check "sha256 train .py" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
-    (check "sha256 test .aln" (equal (sj/jget-str shas f4 "") (file-sha256 f4)))
+    (verify-msl-shas! shas (list (list "bench/ml/bench_msl_4xgb300_blackwell_oss.aln" f1) (list "bench/ml/bench_msl_4xgb300_blackwell_oss.py" f2) (list "bench/ml/bench_msl_4xgb300_blackwell_train.py" f3)) f4 "867e9d3f988a0a1a2712c40876f6256a56f7016d70700d0f492d8f963582bba7")
     (check "bit-exact random fill and FP4 quantization"
            (and (sj/jget-bool par "fill_rand_bf16_bit_exact" nil)
                 (sj/jget-bool par "nvfp4_packed_values_bit_exact" nil)
