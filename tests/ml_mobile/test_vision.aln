@@ -25,6 +25,7 @@
 ;;; Usage: test_vision.aln [--fast|--full|--emit] SCRATCH_DIR
 
 (import sh :as sh)
+(import common.mlm_interpose :as ip)
 (import test_vision_vectors :as vv)
 (import str :as s)
 (import ml_mobile.ampk_check :as ac)
@@ -42,15 +43,13 @@
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness" (list "tests/ml_mobile/runtime/vision_harness.c"))
-        (cons "rt-vis" (list "tests/ml_mobile/runtime/rt_vision_e2e.aln"))
-        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+  (list (cons "rt-vis" (list "tests/ml_mobile/runtime/rt_vision_e2e.aln"))
+        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_vision_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-guard" (list "tests/ml_mobile/runtime/rt_ffi_guard.aln"))
@@ -668,12 +667,6 @@
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
         "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
 
-;; Linux --wrap flags of the zero-allocation hot-interval interposer.
-(def- wrap-ld-flags () -> (list str)
-  (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
-        "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap" "-Wl,--wrap=mprotect"
-            "-Wl,--wrap=pthread_create"))
-
 ;; The DotProd, I8MM and FP-environment objects every hosted build links, compiled with cc, opt and extra flags:
 ;; (dp i8 fenv) or nil after printing the compiler error.
 (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
@@ -799,18 +792,14 @@
 (def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (rt-obj str) (dir str) (tag str))
   -> (pair bool str) (!io !fs-ro !exec)
   (let* ((ebin (cat dir (cat "/vision_e2e_" tag)))
-         (wb-o (cat dir (cat "/vision_wb_" (cat tag ".o"))))
          (aux (aux-objs cc opt extra dir tag))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
-         (c-w (if (null aux) (vec 1 "" "auxiliary objects")
-                (sh/exec-cmd (cons cc (append base (append defs (list "-c" (input-of "harness") "-o" wb-o)))) "")))
-         (wsrc (if with-wrap (list (input-of "interpose")) nil))
-         (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
-         (c-e (if (fx= (at c-w 0) 0)
-                (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append wsrc (append
-                    (hosted-c-srcs) (append aux (append lflags (list "-o" ebin)))))))))) "")
-                c-w)))
+         (wsrc (if with-wrap (ip/wrap-inputs (input-of "interpose") dir) nil))
+         (lflags (append (tc/host-link-libs) (list "-lm")))
+         (c-e (if (null aux) (vec 1 "" "auxiliary objects")
+                (sh/exec-cmd (cons cc (append base defs (list rt-obj) wsrc (hosted-c-srcs)
+                                              aux lflags (list "-o" ebin))) ""))))
     (if (fx= (at c-e 0) 0)
       (cons t ebin)
       (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
@@ -843,20 +832,16 @@
     (!io !fs-ro !exec)
   (let* ((lib (cat dir (cat "/libampk_" (cat tag ".a"))))
          (bin (cat dir (cat "/vision_" tag)))
-         (wb-o (cat dir (cat "/vision_wb_" (cat tag ".o"))))
          (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
          (objs (vision-objs cc flags (if with-speech (hosted-c-srcs) (vision-c-srcs (hosted-c-srcs))) dir tag nil))
          (aux (if (null objs) nil (aux-objs cc "-O2" nil dir tag)))
          (a (if (or (null objs) (null aux))
               (vec 1 "" "compile failed")
               (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) "")))
-         (cw (if (fx= (at a 0) 0)
-               (sh/exec-cmd (cons cc (append flags (list "-c" (input-of "harness") "-o" wb-o))) "")
-               a))
-         (l (if (fx= (at cw 0) 0)
-              (sh/exec-cmd (cons cc (append flags (cons rt-obj (cons wb-o (cons lib (append (tc/host-link-libs) (list
-                  "-lm" "-o" bin))))))) "")
-              cw)))
+         (l (if (fx= (at a 0) 0)
+              (sh/exec-cmd (cons cc (append flags (list rt-obj lib) (tc/host-link-libs)
+                                            (list "-lm" "-o" bin))) "")
+              a)))
     (if (fx= (at l 0) 0) (cons t bin) (progn (print-err (cat "[FAIL] vision archive " (cat tag (cat ": " (at l 2)))))
         (cons nil "")))))
 
@@ -1163,7 +1148,7 @@
                             "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                            "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
+                            "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge")))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)

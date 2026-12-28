@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/runtime/rt_interpose.aln -- Typed Alien-S event counters of the allocation audits: the open-time
-;;; owned bound (Section 7.4) and the zero-allocation hot interval (Section 7.5). alloc_interpose.c reports every
+;;; owned bound (Section 7.4) and the zero-allocation hot interval (Section 7.5). alloc_interpose.als reports every
 ;;; wrapped libc call here before forwarding it. A build without those wrappers links this module alone and counts
 ;;; nothing. The leaves run inside malloc on any thread, so they are atomic and use no heap or GC.
 
@@ -18,7 +18,7 @@
 (static-i64 open-threads 0 :atomic)
 (static-i64 stack-sum 0 :atomic)
 
-;; Called by the constructor of alloc_interpose.c, so a query can tell zero events from no wrappers.
+;; Called by the constructor of alloc_interpose.als, so a query can tell zero events from no wrappers.
 (def mlm_ip_link () -> i64 (static-atomic-store! linked 1) (return 0))
 
 ;; int32_t (void): 1 when the --wrap entries are in this binary.

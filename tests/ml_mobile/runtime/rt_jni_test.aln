@@ -4,7 +4,7 @@
 ;;; Whisper/Silero VAD speech entry points, Vision imageEmbed, and bit-exact parity with direct ampk_* calls.
 ;;; --faults instead links the bridge against a model JVM, runtime and mutex (the jm_* exports below) and runs every entry
 ;;; point through each modelled success and failure. test_mobile.aln pins the resulting traces.
-;;; A model run also checks the leaf of examples/ml_mobile/ios/AmpkTimingHost.m, which has no other host test.
+;;; A model run also checks the leaf of examples/ml_mobile/ios/ampk_timing_host.aln, which has no other host test.
 ;;; Usage: rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
 
 (import jni_paths)

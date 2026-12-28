@@ -1,14 +1,15 @@
 ;;; tests/ml_mobile/runtime/rt_vision_diff.aln -- Pure-Alien Wave 6 vision single-op differential tester.
-;;; Replaces hosted diff-ops in tests/ml_mobile/runtime/vision_harness.c, executing all 8 vision op families
+;;; Executes all 8 vision op families
 ;;; through the white-box mini_env bridge against ref_vision.aln vectors.
 
 (module rt_vision_diff
   (import rt_ffi_common :as fc)
   (import rt_mini_diff :as md)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ref_vision :as rv)
   (export cmd-diff-ops)
 
   (extern-c c-exec-image "ampk_exec_image_encode" ((m c-ptr)) -> i32)
-  (extern-c c-vis-ws-size "ampk_wb_vis_ws_size" ((s u32)) -> u64)
   (extern-c c-vis-resize-raw "ampk_vis_resize"
             ((arch u32) (s u32) (ws c-ptr) (ws-sz u64) (row c-ptr) (ctx c-ptr)
              (w u32) (h u32) (out c-ptr)) -> i32)
@@ -17,12 +18,18 @@
   (def- vis-row-cb ((ctx int) (y i64) (scratch int)) -> int (!ffi)
     (ffi-ptr-add (ffi-read-ptr ctx 0) (fx* y (ffi-read-i64 ctx 8))))
 
+  ;; AMPK-RS1 workspace: x starts, x lengths, x and y coefficients, RGB ring, then one source row.
+  (def- vis-ws-size ((s i64)) -> i64
+    (let* ((km (rv/vis-kmax s)) (sk (fx* s km)) (axis (ad/align-up (fx* 4 s) 64)))
+      (fx+ (fx+ (fx* 2 axis) (ad/align-up (fx* 4 sk) 64))
+           (fx+ (ad/align-up (fx* 4 km) 64) (fx+ (ad/align-up (fx* 3 sk) 64) (fx* 3 4096))))))
+
   ;; Bounds-check and run ampk_vis_resize with Pure-Alien workspace and row callback.
   (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!ffi)
     (if (or (= rgb 0) (= out 0) (fx<= s 0) (fx> s 4096) (fx<= w 0) (fx<= h 0)
             (fx> w 4096) (fx> h 4096) (fx< stride (fx* 3 w)) (fx> stride 1048576))
       (md/k-err-arg)
-      (let ((wsz (c-vis-ws-size s)))
+      (let ((wsz (vis-ws-size s)))
         (if (<= wsz 0)
           (md/k-err-arg)
           (let ((ws (fc/xalloc wsz)) (ctx (fc/xalloc 16)))

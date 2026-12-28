@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/runtime/rt_vision_e2e.aln -- Pure-Alien hosted vision E2E & NaN-fault test binary.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2` and linked against libampk
-;;; plus the minimal white-box bridge (vision_harness.c) and optional `alloc_interpose.c`.
+;;; plus optional `alloc_interpose.als`.
 ;;; Replaces all hosted subcommands (`diff-ops`, `vision-e2e`, `vision-fault`).
 
 (import rt_ffi_common :as fc)

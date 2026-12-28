@@ -21,7 +21,7 @@
 ;;;      equality, failed encode (NaN PCM + mid-encode NaN fault) recovery, 7 malformed Whisper META tails,
 ;;;      zero hot-interval allocations on encode + decode, vad_step UNSUPPORTED, and tokenize/token_bytes.
 ;;;   4. Synthetic Silero VAD v5 E2E (biased & unbiased LSTM): 1,000 steps + reset repeatability,
-;;;      zero hot-interval allocations via alloc_interpose.c, and failed step (NaN + LSTM overflow)
+;;;      zero hot-interval allocations via alloc_interpose.als, and failed step (NaN + LSTM overflow)
 ;;;      leaving VAD_STATE unchanged.
 ;;;   5. AArch64 E2E parity under qemu-aarch64 -cpu max (scalar, neon, dotprod, i8mm) and
 ;;;      WebAssembly SIMD128 E2E parity under Node & Bun (0 memory.grow after open, plus the static
@@ -57,13 +57,12 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/runtime/speech_harness.c"))
         (cons "rt-speech" (list "tests/ml_mobile/runtime/rt_speech_e2e.aln"))
-        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_speech_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
@@ -78,7 +77,7 @@
 
 ;; Inputs the runner module needs, resolved where hygiene audits the table.
 (def- runner-inputs () -> (list (pair str (list str)))
-  (list (cons "a64-bridge" (list (input-of "a64-bridge"))) (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "nolibc" (list (input-of "nolibc"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))))
+  (list (cons "a64-bridge" (list (input-of "a64-bridge"))) (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))))
 
 (def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))

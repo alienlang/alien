@@ -28,8 +28,7 @@
 
 ;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via inputs-of).
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "fenv-hosted" (list "tests/ml_mobile/harness/fenv_hostile.c"))
-        (cons "fenv-main" (list "tests/ml_mobile/harness/fenv_hostile.c"))
+  (list (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "fenv-aln" (list "tests/ml_mobile/harness/rt_fenv_test.aln"))
         (cons "dispatch-main" (list "tests/ml_mobile/harness/dispatch_bridge.c"))
         (cons "dispatch-aln" (list "tests/ml_mobile/harness/rt_dispatch_test.aln"))
@@ -39,15 +38,11 @@
         (cons "short-write" (list "tests/ml_mobile/harness/rt_short_write.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness/harness_wasm.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))
         (cons "tok-fixtures" (list "tests/ml_mobile/test_tokenizer.aln"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
-
-;; The files of one input group; an unknown group is an error.
-(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; The one file of a single-file group; a group with any other count is an error.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -65,17 +60,16 @@
          (inventory (check-unit-lists))
          (shipped (run-shipped-audit dir (input-of "open-native") (input-of "metal-native") (input-of "out-aln")
                                     (input-of "short-write") (input-of "fenv-aln") (input-of "dispatch-aln")
-                                    (inputs-of "fenv-hosted") (inputs-of "dispatch-main")))
+                                    (input-of "fenv") (list (input-of "dispatch-main"))))
          (a64 (run-a64-audit opts dir))
          (x64 (run-x64-audit opts dir))
          (wasm (run-wasm dir (input-of "open-native") (input-of "wasm-harness") (input-of "mem")
                          (input-of "dispatch-main") (input-of "dispatch-wasm-aln") (input-of "wasm-driver")))
          (footprint (run-footprint dir (input-of "open-native") (input-of "metal-native")))
          (native (run-fenv-native dir (input-of "fenv-aln") (input-of "guard-aln") (input-of "dispatch-aln")
-                                  (inputs-of "fenv-hosted") (inputs-of "dispatch-main")))
-         (a64-runtime (run-a64-tests dir (input-of "fenv-aln") (input-of "fenv-main") (input-of "dispatch-aln")
-                                     (input-of "guard-aln") (input-of "dispatch-main") (input-of "mem") (input-of "io")
-                                     (input-of "nolibc")))
+                                  (input-of "fenv") (list (input-of "dispatch-main"))))
+         (a64-runtime (run-a64-tests dir (input-of "fenv-aln") (input-of "fenv") (input-of "dispatch-aln")
+                                     (input-of "guard-aln") (input-of "dispatch-main") (input-of "mem") (input-of "io")))
          (symbols (fp/audit dir))
          (tokenizer (wt/run dir full (input-of "tok-fixtures")))
          (total (fx+ (fx+ (fx+ (fx+ flags inventory) shipped) (fx+ a64 x64))

@@ -2,8 +2,8 @@
 # tools/scripts/check-test-hygiene.aln. The suites: line lists the runner's suite ids. Every other line
 # maps one file under tests/ml_mobile/ or lib/ml_mobile/ to the comma-separated suites that exercise it,
 # and every such file appears exactly once.
-# The runner validates source-checks entries for the Typed Alien-S files. The shared hygiene checker
-# validates the execution mappings below and only recognizes .aln for Alien fmt and size coverage.
+# The runner discovers .als files for fmt and size and validates the source-checks inventory.
+# The shared hygiene checker validates the execution mappings, where .als rows list execution suites only.
 # source-checks: tests/ml_mobile/msl/msl_ftz.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_barrier.als fmt,size
 suites: manifest pure fmt size abi kernels builds format plan runtime packer tokenizer mobile wasm metal_emu metal_host speech vision w7_kernels bench_protocol
@@ -54,8 +54,8 @@ tests/ml_mobile/harness/rt_dispatch_wasm.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_common.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_rg.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_test.aln builds,fmt,size
-tests/ml_mobile/harness/fenv_hostile.c kernels,builds,w7_kernels,size
-tests/ml_mobile/harness/harness_io.h kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,size
+tests/ml_mobile/harness/fenv_hostile.aln kernels,builds,w7_kernels,fmt,size
+tests/ml_mobile/harness/harness_io.h kernels,builds,format,plan,tokenizer,size
 tests/ml_mobile/harness/mlm_a64_bridge.c runtime,speech,vision,size
 tests/ml_mobile/harness/rt_a64_common.aln runtime,speech,vision,fmt,size
 tests/ml_mobile/harness/rt_runtime_a64.aln runtime,fmt,size
@@ -65,7 +65,6 @@ tests/ml_mobile/harness/rt_io.aln kernels,builds,format,plan,runtime,tokenizer,s
 tests/ml_mobile/harness/rt_out.aln kernels,builds,format,plan,tokenizer,fmt,size
 tests/ml_mobile/harness/rt_out_test.aln builds,fmt,size
 tests/ml_mobile/harness/rt_short_write.aln builds,fmt,size
-tests/ml_mobile/harness/nolibc_start.c kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,size
 tests/ml_mobile/harness/rt_freestanding_mem.aln kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_nolibc.aln kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/test_format.aln format,fmt,size
@@ -130,7 +129,6 @@ tests/ml_mobile/bench_fx/mlm_bench_fx_pairing.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_quality.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_cohorts.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_screens.aln bench_protocol,fmt,size
-tests/ml_mobile/runtime/vision_harness.c vision,size
 tests/ml_mobile/runtime/rt_vision_diff.aln vision,fmt,size
 tests/ml_mobile/runtime/rt_vision_e2e.aln vision,fmt,size
 tests/ml_mobile/vision_data/vision_hf_siglip_base_patch16_224.json vision
@@ -146,7 +144,9 @@ tests/ml_mobile/runtime/rt_runtime_state.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_hot_alloc.aln runtime,fmt,size
 tests/ml_mobile/runtime_harness.c runtime,size
 tests/ml_mobile/runtime/rt_pool_callbacks.aln runtime,fmt,size
-tests/ml_mobile/runtime/alloc_interpose.c runtime,tokenizer,speech,vision,size
+tests/ml_mobile/common/mlm_interpose.aln builds,runtime,tokenizer,speech,vision,fmt,size
+# source-checks: tests/ml_mobile/runtime/alloc_interpose.als fmt,size
+tests/ml_mobile/runtime/alloc_interpose.als runtime,tokenizer,speech,vision
 tests/ml_mobile/runtime/rt_interpose.aln runtime,tokenizer,speech,vision,fmt,size
 tests/ml_mobile/runtime/rt_ip_control.aln runtime,speech,vision,fmt,size
 tests/ml_mobile/harness/format_bridge.c format,plan,size

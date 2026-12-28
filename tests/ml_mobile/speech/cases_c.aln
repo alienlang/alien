@@ -86,7 +86,7 @@
                               "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
                               "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                               "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                              "ext/ml_mobile/ampk_whisper.c" (tc/input-from "a64-bridge" inputs) (tc/input-from "nolibc" inputs)))
+                              "ext/ml_mobile/ampk_whisper.c" (tc/input-from "a64-bridge" inputs)))
                   (e10r (if (fx= (at c2b 0) 0)
                           (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
                   (c3 (if (fx= (at (car e10r) 0) 0)

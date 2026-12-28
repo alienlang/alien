@@ -6,7 +6,7 @@
   (import str :as s)
   (import common.mlm_toolchain :as tc)
   (export build-open-leaf-one view-obj plan-obj nolibc-objs leaf-obj counters-obj counters-path
-          wasm-mem-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
+          wasm-mem-obj fenv-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
           build-metal-apple-e3-obj build-fs-core-pair build-open-native-pair)
@@ -62,16 +62,44 @@
                                          "--target" target "--file" src "--out-obj" out) flags) "")))
       (if (fx= (at r 0) 0) out (error (cat src " " target ": " (at r 1) (at r 2))))))
 
-  ;; The AArch64 startup shim needs byte operations and Linux I/O, in that order.
+  ;; Save the kernel's incoming SP before any prologue. The other entry points adapt C ABI names
+  ;; to leaves. The main trampoline carries the signature expected by hx_start (three GPRs in, one out).
+  (def- a64-entry-obj ((dir str)) -> str !exec
+    (let* ((out (sh/path-join dir "a64_entry.o"))
+           (cc (sh/which "clang"))
+           (code (bytes-concat
+                   (list ".text\n.globl _start\n.type _start,%function\n_start:\n  mov x0, sp\n  b hx_start\n"
+                         ".size _start, .-_start\n"
+                         ".globl hx_test_main\n.type hx_test_main,%function\nhx_test_main:\n  b main\n"
+                         ".size hx_test_main, .-hx_test_main\n"
+                         ".globl xa_leafsig_hx_test_main_e7a9e3f4df0a709a\n"
+                         ".hidden xa_leafsig_hx_test_main_e7a9e3f4df0a709a\n"
+                         ".set xa_leafsig_hx_test_main_e7a9e3f4df0a709a, hx_test_main\n"
+                         ".globl memset\n.type memset,%function\nmemset:\n  b hx_fill\n.size memset, .-memset\n"
+                         ".globl memcmp\n.type memcmp,%function\nmemcmp:\n  b hx_compare\n.size memcmp, .-memcmp\n"
+                         ".section .note.GNU-stack,\"\",%progbits\n")))
+           (r (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-x" "assembler" "-c" "-" "-o" out) code)))
+      (if (fx= (at r 0) 0) out (error (cat "AArch64 entry: " (at r 2))))))
+
+  ;; Link Linux entry, byte operations and libc support into the freestanding harnesses.
   (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) !exec
-    (list (harness-obj mem "aarch64-linux" dir nil)
-          (harness-obj io "aarch64-linux" dir (list "--allow-syscall" "--allow-static-mut"))))
+    (list (a64-entry-obj dir)
+          (harness-obj mem "aarch64-linux" dir nil)
+          (harness-obj io "aarch64-linux" dir
+                       (list "--allow-syscall" "--allow-static-mut" "--allow-extern-leaf" "hx_test_main:3"))))
 
   ;; One Typed Alien-S test leaf file with the authority flags it needs.
   (def leaf-obj ((src str) (tgt str) (dir str) (flags (list str))) -> str !exec (harness-obj src tgt dir flags))
 
+  ;; Select just the hostile FP definitions supported by the harness target.
+  (def fenv-obj ((src str) (tgt str) (dir str)) -> str !exec
+    (let* ((wasm (equal tgt "wasm32-none"))
+           (arch (cond (wasm "wasm") ((s/starts-with tgt "aarch64") "a64") (t "x64")))
+           (flags (list "--quoted-def" (cat "xa-mlm-hostile-fenv-" arch))))
+      (leaf-obj src tgt dir (if wasm flags (cons "--allow-fp-simd" flags)))))
+
   ;; The allocation-event counters keep module-level state. counters-path names a host build of them made earlier in dir.
-  (def counters-obj ((src str) (tgt str) (dir str)) -> str !exec (leaf-obj src tgt dir (list "--allow-static-mut")))
+  (def counters-obj ((src str) (tgt str) (dir str)) -> str !exec (leaf-obj src tgt dir (list "--allow-static-mut" "--emit-leaf-sigs")))
 
   (def counters-path ((dir str)) -> str (!io !exec) (cat dir "/rt_interpose.aln-" (tc/host-alien-target) ".o"))
 

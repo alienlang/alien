@@ -74,7 +74,7 @@
         (tc/skip "XXH64 native: clang or host target unavailable"))))
 
   ;; The same fixture crosses the sanitizer and freestanding AArch64 boundaries.
-  (def runtime ((dir str) (start str) (mem str) (io str)) -> i64 (!io !fs !fs-ro !exec)
+  (def runtime ((dir str) (mem str) (io str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (host (tc/host-alien-target))
           (cl (sh/which "clang")) (ld (tc/find-lld)) (q (sh/find-qemu-aarch64)))
       (fx+ (if (and (equal (car san) 'ok) (not (equal host "")))
@@ -84,7 +84,7 @@
              (replay dir "aarch64" "aarch64-linux" cl
                      ;; The pinned C oracle can lower a variable-size copy to an out-of-line memcpy.
                      (append (list "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-static"
-                                   "-fno-stack-protector" (cat "--ld-path=" ld) start)
+                                   "-fno-stack-protector" (cat "--ld-path=" ld))
                              (tc/nolibc-objs mem io dir)) (list q))
              (tc/skip "XXH64 AArch64: clang, ld.lld or qemu-aarch64 unavailable")))))
 

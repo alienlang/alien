@@ -32,7 +32,7 @@
   (list (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "format-nolibc" (list "tests/ml_mobile/harness/nolibc_start.c" "tests/ml_mobile/harness/rt_format_harness.aln"))
+        (cons "format-nolibc" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/harness_wasm.c"
                                   "tests/ml_mobile/harness/rt_format_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))

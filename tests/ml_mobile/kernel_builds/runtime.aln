@@ -51,20 +51,20 @@
 
   ;; Build and run Pure-Alien fenv_test, dispatch_test, and guard_test natively with every available compiler at -O2.
   (def run-fenv-native ((dir str) (fenv-src str) (guard-src str) (dispatch-src str)
-                         (fenv-hosted (list str)) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+                         (hostile-src str) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((fobj (cat dir "/rt-fenv-native.o")) (gobj (cat dir "/rt-guard-native.o"))
            (dobj (cat dir "/rt-dispatch-native.o")) (tgt (tc/host-alien-target))
            (e10s (if (equal tgt "") nil (cdr (tc/build-e10-leaves tgt "scalar" dir))))
            (fac (compile-alien-kobj tgt fenv-src fobj)) (gac (compile-alien-kobj tgt guard-src
                gobj))
            (dac (compile-alien-kobj tgt dispatch-src dobj)))
-      (fx+ (fenv-native-cc "clang" dir tgt e10s fobj fac gobj gac dobj dac fenv-hosted dispatch-main)
-           (fenv-native-cc "gcc" dir tgt e10s fobj fac gobj gac dobj dac fenv-hosted dispatch-main))))
+      (fx+ (fenv-native-cc "clang" dir tgt e10s fobj fac gobj gac dobj dac hostile-src dispatch-main)
+           (fenv-native-cc "gcc" dir tgt e10s fobj fac gobj gac dobj dac hostile-src dispatch-main))))
 
   ;; One native fenv_test, dispatch_test, and guard_test build and run, or a SKIP line.
   (def- fenv-native-cc ((name str) (dir str) (tgt str) (e10s (list str)) (fobj str) (fac (vec any))
                         (gobj str) (gac (vec any)) (dobj str) (dac (vec any))
-                        (fenv-hosted (list str)) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+                        (hostile-src str) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/sys-which name)))
       (cond
         ((null cc) (skip (cat "FP environment, dispatch and guard tests " (cat name (cat ": " (cat name " not found"))))))
@@ -83,7 +83,7 @@
                (has-al (not (equal tgt "")))
                (flink (append (append e10s (list dp i8 obj fobj)) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
                (c2 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at fac 0) 0)) fac)
-                     (t (sh/exec-cmd (cons cc (append base (append (native-units) (append fenv-hosted
+                     (t (sh/exec-cmd (cons cc (append base (append (native-units) (cons (tc/fenv-obj hostile-src tgt dir)
                          flink)))) ""))))
                (gbin (cat dir (cat "/guard-test-" name)))
                (glink (append (append e10s (list dp i8 obj gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
@@ -133,7 +133,7 @@
 
   ;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags and its Alien .o.
   (def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (aln-o str) (bin str)
-                             (mem-src str) (io-src str) (nolibc-src str)) -> (vec any)
+                             (mem-src str) (io-src str)) -> (vec any)
       (!io !fs-ro !exec)
     (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector")
         extra))
@@ -148,7 +148,7 @@
                "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c2))
            (e10a (cdr (tc/build-e10-leaves "aarch64-none" "scalar" (sh/dirname bin))))
            (tail (append e10a (tc/nolibc-objs mem-src io-src (sh/dirname bin))
-                         (list nolibc-src aln-o dp i8 fenv "-o" bin)))
+                         (list aln-o dp i8 fenv "-o" bin)))
            (srcs (append (cons "-nostdlib" (cons "-static" (cons (cat "--ld-path=" lld) (native-units))))
                          (cons main-src tail))))
       (if (not (fx= (at c3 0) 0)) c3
@@ -156,12 +156,12 @@
 
   ;; Link one freestanding AArch64 test program at -O2.
   (def- build-a64-test ((cl str) (lld str) (main-src str) (aln-o str) (bin str)
-                        (mem-src str) (io-src str) (nolibc-src str)) -> (vec any) (!io !fs-ro !exec)
-    (build-a64-test-flags cl lld main-src (list "-O2") aln-o bin mem-src io-src nolibc-src))
+                        (mem-src str) (io-src str)) -> (vec any) (!io !fs-ro !exec)
+    (build-a64-test-flags cl lld main-src (list "-O2") aln-o bin mem-src io-src))
 
   ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
-  (def run-a64-tests ((dir str) (fenv-src str) (fenv-main str) (dispatch-src str) (guard-src str)
-                        (dispatch-main str) (mem-src str) (io-src str) (nolibc-src str)) -> i64 (!io !fs !fs-ro !exec)
+  (def run-a64-tests ((dir str) (fenv-src str) (hostile-src str) (dispatch-src str) (guard-src str)
+                        (dispatch-main str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
@@ -170,17 +170,17 @@
         ((null qemu) (skip "FP environment, dispatch and guard tests AArch64: qemu-aarch64 not found"))
         (t (let* ((fa64 (cat dir "/rt-fenv-a64.o")) (fac (compile-alien-kobj "aarch64-linux" fenv-src fa64))
                   (fbin (cat dir "/fenv-test-a64"))
-                  (fc (if (fx= (at fac 0) 0) (build-a64-test cl lld fenv-main fa64 fbin mem-src io-src nolibc-src) fac))
+                  (fc (if (fx= (at fac 0) 0) (build-a64-test cl lld (tc/fenv-obj hostile-src "aarch64-linux" dir) fa64 fbin mem-src io-src) fac))
                   (da64 (cat dir "/rt-dispatch-a64.o")) (dac (compile-alien-kobj "aarch64-linux" dispatch-src
                       da64))
-                  (dbin (cat dir "/dispatch-test-a64")) (dc (if (fx= (at dac 0) 0) (build-a64-test cl lld dispatch-main da64 dbin mem-src io-src nolibc-src) dac))
+                  (dbin (cat dir "/dispatch-test-a64")) (dc (if (fx= (at dac 0) 0) (build-a64-test cl lld dispatch-main da64 dbin mem-src io-src) dac))
                   (ga64 (cat dir "/rt-guard-a64.o")) (gac (compile-alien-kobj "aarch64-linux" guard-src
                       ga64))
-                  (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld dispatch-main ga64 gbin mem-src io-src nolibc-src) gac))
+                  (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld dispatch-main ga64 gbin mem-src io-src) gac))
                   (gubin (cat dir "/guard-test-a64-ubsan"))
                   (ubf (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
                   (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld dispatch-main ubf ga64
-                      gubin mem-src io-src nolibc-src) gac)))
+                      gubin mem-src io-src) gac)))
              (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon"
                  "dotprod" "i8mm"))
                                  (guard-tiers "guard test aarch64 UBSan" guc (list qemu "-cpu" "max" gubin) (list "scalar"

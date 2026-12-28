@@ -1,6 +1,6 @@
 /* AArch64 primitives and static-function entries that the Pure-Alien E2E binaries rt_runtime_a64.aln,
  * rt_speech_a64.aln and rt_vision_a64.aln cannot express themselves. rt_a64_common.aln maps, binds and loads the
- * model. Linked with nolibc_start.c under qemu-aarch64. */
+ * model. Linked with rt_nolibc.aln under qemu-aarch64. */
 #include <stddef.h>
 #include <stdint.h>
 

@@ -2,7 +2,7 @@
 (module rt_fenv_bracket
   (export arch contract observe bytes enter leave reset set-env set-mode)
   (extern-c raw-arch "hx_arch" () -> i32)
-  (extern-c raw-set "hx_fenv_set" ((control u64) (status u64)) -> void)
+  (extern-c raw-set "hx_fenv_set" ((control u64) (status u64)) -> u64)
   (extern-c raw-read "ampk_fenv_read" ((control c-ptr) (status c-ptr)) -> void)
   (extern-c raw-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
   (extern-c raw-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
