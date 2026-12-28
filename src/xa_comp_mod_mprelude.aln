@@ -1455,6 +1455,14 @@
       m0
       (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0 nil) m0))))
 
+;; Label map `m` plus the entries of the originals that return-SROA replaced by the clones in `fns` and dropped: their function
+;; ids still name the frames of those clones, and of the originals' lambdas, in backtraces and `-g` symbols.
+(def xa-air-lbl-add-owners (fns cmod m)
+  (if (null fns) m
+    (let* ((nm (xa-air-fn-name (car fns))) (o (if (string-eq-at nm 0 "__ipa_ret_") (xa-air-ipa-origin-name (car fns)) nil)))
+      (xa-air-lbl-add-owners (cdr fns) cmod
+        (if (and (stringp o) (null (xa-sb-get o m))) (xa-air-build-fn-lbl-map-loop (list o) cmod m) m)))))
+
 ;; Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
 ;; `__xa_recg_*` the scan synthesizes, the dual-entry workers) a global label, so a parallel fused chunk never
 ;; mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.

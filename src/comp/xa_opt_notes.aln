@@ -282,7 +282,7 @@
                 (error "-g: internal error: the pipeline dropped the debug-info request")))) (if (not has-on) elf
       (progn (xa-on-write-raw on-p (xa-on-finalize-wire forms nil orig-path (at res 2) (at res 3) opt-str tgt-str route-str)) elf))))
 ;;; 5. Relocated Single-Implementation Near-Cap `-on` Cores
-;; (`xa-air-ipa-get-ret-spec-core` / `xa-air-ipa-get-ret-spec-on` live in `src/air/opt/xa_air_opt_b.aln`.)
+;; (`xa-air-ipa-get-ret-spec-on` lives in `src/air/opt/xa_air_opt_b.aln`.)
 ;; Emit `info` notes for called callees failing return-SROA size limit (`> 600` insts) or eligibility.
 (def- xa-on-ret-inelig-notes (ks fm specs ev) (if (null ks) ev (let* ((nm (car ks)) (fn (get fm nm)))
       (if (or (null fn) (pairp (get specs nm)) (not (xa-air-ipa-loop-opt-p fn))) (xa-on-ret-inelig-notes (cdr ks) fm specs ev)
@@ -315,14 +315,15 @@
           (if (not (xa-air-ipa-any-spec-p (map-keys specs) specs))
             (xa-on-ret funcs (if on-p (xa-on-ret-inelig-notes called fm specs nil) nil) on-p)
             (let* ((st0 (if on-p (list fm specs (map) 0 0 0 nil lcs (list (vec 'BATCH t))) (list fm specs (map) 0 0 0 nil lcs)))
-                   (p1 (xa-air-ipa-ret-sroa-loop-on funcs t st0 nil nil on-p)) (p2 (xa-air-ipa-ret-sroa-loop-on (nth 0 p1) nil (nth 1 p1) nil nil on-p))
+                   (fs0 (xa-air-ipa-ret-order funcs specs fm data-kinds)) (p1 (xa-air-ipa-ret-sroa-loop-on fs0 t st0 nil nil on-p)) (p2 (xa-air-ipa-ret-sroa-loop-on (nth 0 p1) nil (nth 1 p1) nil nil on-p))
                    (st2 (xa-air-ipa-st-new-fns-on (nth 1 p2) nil on-p)) (p3 (xa-air-ipa-ret-sroa-loop-on (reverse (nth 6 (nth 1 p2))) t st2 nil nil on-p))
                    (p4 (xa-air-ipa-ret-sroa-loop-on (nth 0 p3) nil (nth 1 p3) nil nil on-p))
                    (new-cl (if (or (nth 2 p1) (nth 2 p2)) (xa-append-fast (nth 0 p4) (reverse (nth 6 (nth 1 p4)))) nil))
-                   (out0 (if (pairp new-cl) (xa-append-fast (nth 0 p2) new-cl) funcs))
+                   (out0 (if (pairp new-cl) (xa-append-fast (xa-air-ipa-ret-reorder funcs fs0 (nth 0 p2)) new-cl) funcs))
                    (out (if (and (pairp new-cl) (not (and (mapp data-kinds) (get data-kinds 'wasm-compact))) (not (xa-air-opt-h-any-opt-size-p out0)))
                           (xa-air-ufp-run-ret-clones out0 new-cl data-kinds) out0)))
-              (xa-on-ret out (if on-p (cons (vec 'BATCH nil) (xa-on-cat (xa-on-ret-inelig-notes called fm specs nil) (nth 8 (nth 1 p4)))) nil) on-p))))))))
+              (xa-on-ret (if (and (pairp new-cl) (mapp data-kinds) (get data-kinds 'ret-shk)) (xa-air-ipa-ret-shake out (nth 2 (nth 1 p4)) (car (get data-kinds 'ret-data))) out)
+                (if on-p (cons (vec 'BATCH nil) (xa-on-cat (xa-on-ret-inelig-notes called fm specs nil) (nth 8 (nth 1 p4)))) nil) on-p))))))))
 ;; Relocated fixnum IPA tailcall step (`cap=256` at native `-O2`, `cap=64` on `tgt-wasm`/`opt-size`/`wasm-compact`/`ffi-lib`).
 (def xa-on-ipa-fix-tc-step (term caller-nm cn ent args attrs st)
   (let* ((cl-m (nth 0 st)) (fm (nth 1 st)) (clones (nth 2 st)) (cnt (nth 3 st)) (on-p (fx> (xa-list-len st) 4))
@@ -398,7 +399,8 @@
           (xa-on-ret hm (if on-p (xa-on-cat (xa-on-e sr on-p) (xa-on-wasm-compact-ipa-notes funcs nil)) nil) on-p))
         (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact")) (dk1 (if wc-p (put dk 'wasm-compact t) dk))
                (md (xa-air-opt-h-inline-mod-modes funcs mattrs allow-priv-p wc-p o2-opt))
-               (rc (xa-air-opt-h-inline-fns-core funcs dk1 nil (car md) on-p (cdr md))) (nfuns (xa-on-v rc on-p))
+               (dk2 (xa-air-ipa-ret-shk-dk dk1 (or (eq (car md) 'os) (eq (car md) 'o2-shk)) (xa-air-mod-data hmod)))
+               (rc (xa-air-opt-h-inline-fns-core funcs dk2 nil (car md) on-p (cdr md))) (nfuns (xa-on-v rc on-p))
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (xa-on-e rc on-p) on-p))))))
 ;; Module AIR-H inline core with explicit `allow-priv-p` control (`'auto` profile).
@@ -447,7 +449,8 @@
                        ((xa-tgt-a64-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-a64"))
                        ((xa-tgt-win64-abi-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-win64"))
                        (t (xa-obj-add-fn-attr-mod hmod2 "tgt-x64-sysv"))))
-         (hmod2c (if (and (xa-ffi-has-foreign-entry-p cmod0) (not (xa-tgt-wasm-p td))) (xa-obj-add-fn-attr-mod hmod2b "ffi-lib") hmod2b))
+         (hmod2l (if (and lib-p (not (xa-tgt-wasm-p td))) (xa-obj-add-fn-attr-mod hmod2b "lib-mode") hmod2b))
+         (hmod2c (if (and (xa-ffi-has-foreign-entry-p cmod0) (not (xa-tgt-wasm-p td))) (xa-obj-add-fn-attr-mod hmod2l "ffi-lib") hmod2l))
          (hmod3a (if (eq o2-real 'size) (let ((hm (xa-obj-add-fn-attr-mod hmod2c "opt-size")))
                                           (xa-air-mk-mod (xa-air-mod-name hm) (xa-air-mod-data hm) (xa-air-mod-funcs hm) (cons "opt-size" (xa-air-mod-attrs hm))))
                    hmod2c))

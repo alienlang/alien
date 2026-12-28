@@ -1325,7 +1325,7 @@
         rt_b_pmap_vec rt_b_recv rt_b_self rt_b_send rt_b_spawn) (map))
     (xa-air-ptw-cw-to-map (append own
       '(target-independent loop-opt mod-local closed-world crf-notrap sv-nomv sv-nomv-a64 h-final raw-f64-v2 raw-mv
-        ipa-owner effects loop-header cold bmask catch-result-count f64-zero fix61 k0 k1 mv-exact non-nil slen tag0
+        ipa-owner lam-of effects loop-header cold bmask catch-result-count f64-zero fix61 k0 k1 mv-exact non-nil slen tag0
         pure vfold)) (map))
     (car own)))
 ;; The policy of closed x86-64 programs.

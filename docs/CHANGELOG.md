@@ -171,6 +171,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Vector and scalar spill slots on one loop edge:** a loop that carried a 128-bit vector and a scalar across a call could
   overwrite one with the other when both moved between the same stack slots, at every optimization level. Edge copies now
   treat the 8-byte and 16-byte views of a slot as one location.
+- **Return-SROA no longer depends on unrelated code, and `-O2` programs shrink:** A caller without a loop could ask
+  for 256 or 64 clones depending on how many instructions earlier callers had already cloned, so five lines added to
+  `lib/crypto.aln` cost `ml.tp4_awq_engine/parse-cfg` its `sjson/decode` clone. The cap now follows the build
+  profile alone (64 for every `--lib` build, with or without an `export-c`), and a module over its budget spends it in
+  the order of source names, and clones of one function in the order of their code and metadata. Private originals that
+  nothing uses after their callers move to the clone leave the binary. `alien` shrinks by 2.6%, `.text` of the DW
+  benchmark by 2.1% and of the OS network benchmark by 1.6%.
+- **Closure forwarders are inlined outside the thin-inline budget:** `-O2` splices a wrapper that only hands its
+  arguments to one other function at the calls that pass it a closure created in the caller, before other
+  forwarders. A closure's opt-note no longer changes when unrelated code uses that budget up. A call qualifies when the
+  caller proves every argument check of the wrapper and at most 3 constants, repeated arguments or returned values stay
+  beside the call (none at `-Os`). One caller may keep at most 12 of them, so code growth stays bounded. All other calls
+  spend the budget as before.
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.
 - Typed Alien-S can export immutable dispatch tables with verified symbol-address relocations on ELF64,

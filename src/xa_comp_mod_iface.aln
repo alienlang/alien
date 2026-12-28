@@ -2661,7 +2661,7 @@
                      (cons (xa-air-ipa-plist-mod
                              (xa-air-hfx-cse-fns (xa-air-opt-h-mv-stamp-fns-dk (xa-air-m4b-o1-unbox-rmv-fns-opt (xa-air-opt-h-inline-mv-post-fns
                                (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-leaf-loops-fns (xa-air-ipa-spec-fixnum (car pr))
-                                 dk1) dk1) dk1) dk1 nil rmv-opt) dk1) nil) dk1)
+                                 dk1) (xa-air-ipa-ret-shk-dk dk1 (or (eq pmode 'os) (eq pmode 'o2-shk)) (xa-air-mod-data hmod))) dk1) dk1 nil rmv-opt) dk1) nil) dk1)
                            (cdr pr)))))
             (nfuns (car lpr)))
        (cons (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))

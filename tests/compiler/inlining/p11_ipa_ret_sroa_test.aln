@@ -29,13 +29,31 @@
 ;;;      `--verify-ir`, AArch64 -O2 and wasm32-wasi -O2.
 ;;;   8. Return-spec worklist Big-O: an -O2 compile of a 2000-hop tail-call forwarder chain
 ;;;      costs <= 6x the 500-hop one (perf instructions:u, wall-clock fallback); it prints 301.
+;;;   9. Module budgets: 100 callers outside loops, whose clones exceed 64 and 8000 instructions, all get one at -O2, and the
+;;;      replaced private originals leave the binary; a module over the 24000-instruction budget rejects the same callees
+;;;      whether its functions stand in one order or the reverse, also when the user names them like lifted lambdas; `--lib`
+;;;      stops at 64 clones without any `export-c`; -O1, -O2 and -O2 GC64K agree.
+;;;  10. Closure wrappers: with 20 and with 100 unrelated functions in front of it, and after 16 calls through an
+;;;      unrelated chain of 20 forwarders, a function that passes closures through thin forwarding wrappers has no
+;;;      fallback, and its code (objdump) calls no wrapper. 33 functions that create a closure and call 8 forwarding
+;;;      layers 12 times each without passing it stay within 6% of the `.text` of the same calls through a function that
+;;;      is never inlined, and so do 100 functions with 32 calls each that do pass one, also at -Os, with 3 constants
+;;;      beside each call, and at -Os with a returned constant. The limits of the splices outside the inline budget hold
+;;;      (docs/air.md): a call may leave 3 constants or returned values, behind 20 and behind 100 unrelated functions,
+;;;      and not 4; a caller may leave 12, and not 15. Checks that the caller proves do not count, and at -Os a check of
+;;;      another argument than the new closure keeps the call within the budget. 2000 calls that pass one to two
+;;;      forwarders which only call each other compile in at most twice the time of the same calls through such a
+;;;      function. The closures of a loop with 2000 parameters are found in at most 6 times the time of 500.
+;;;      `--fail-on-opt-fallback` still fails on every real closure fallback: a callee that calls the closure itself,
+;;;      wrappers that branch or work before they forward it, and an uninlinable wrapper.
 ;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...] \
 ;;;   ./tests/compiler/inlining/p11_ipa_ret_sroa_test.aln [work-dir]
 
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-(import compiler_test_util :only (join-path parse-alloc))
+(import compiler_test_util :only (join-path parse-alloc rd-u-loop))
+(import compiler_test_text :only (dis-fn))
 (import compiler_test_io :only (env-or report))
 (import compiler_test_check :only (alloc-delta allocating-hots))
 
@@ -732,17 +750,20 @@
   (let ((f (s/split-ws (s/replace-all ln "." ""))))
     (if (and (fx= (len f) 2) (s/digits-p (at f 0)) (s/digits-p (at f 1))) (fx* 10 (fx+ (int (at f 0)) (int (at f 1)))) -1)))
 
-;; One `-O2 --check-only` compile of `p` in ms: CPU time under GNU time `tm`, which waiting for a core on a busy host does
-;; not inflate, else wall-clock time; -1 on a failed compile.
-(def- chain-ms1 ((tm (? str)) (alien str) (p str)) -> i64 (!io !exec)
-  (let* ((cmd (list "timeout" "300" alien "-O2" "--check-only" "--file" p))
-         (t0 (sys-time-ns))
+;; One run of `cmd` in ms: CPU time under GNU time `tm`, which waiting for a core on a busy host does not inflate, else
+;; wall-clock time; -1 on a failed run.
+(def- cmd-ms ((tm (? str)) (cmd (list str))) -> i64 (!io !exec)
+  (let* ((t0 (sys-time-ns))
          (r (sh/exec-cmd (if (null tm) cmd (append (list tm "-q" "-f" "%U %S" "--") cmd)) ""))
          (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
     (cond
       ((not (fx= (at r 0) 0)) -1)
       ((null tm) ms)
       (t (cpu-ms (car (reverse (s/split-lines (s/rstrip-nl (at r 2))))))))))
+
+;; One `-O2 --check-only` compile of `p` in ms, or -1.
+(def- chain-ms1 ((tm (? str)) (alien str) (p str)) -> i64 (!io !exec)
+  (cmd-ms tm (list "timeout" "300" alien "-O2" "--check-only" "--file" p)))
 
 ;; Minimum ms `(m1 . m4)` over `k` alternating compiles of `p1` and `p4` (-1 for a program that failed to compile).
 (def- chain-ms ((tm (? str)) (alien str) (p1 str) (p4 str) (k i64) (m1 i64) (m4 i64)) -> (pair i64 i64) (!io !exec)
@@ -777,6 +798,403 @@
     (fx+ f1 (check-mode "bigo: -O2 forwarder chain N=500 prints 301"
                         (run-mode alien (list "-O2") nil nil p1 (join-path work "fwd500-x2"))
                         (list "301")))))
+
+;; `n` chained `let*` bindings `<v>1`..`<v>n`, each two fixnum operations on the one before and `y`.
+(def- bud-lets ((v str) (y str) (k i64) (n i64) (sb !strbuf)) -> str
+  (if (fx> k n) (strbuf-to-str sb)
+    (bud-lets v y (fx+ k 1) n
+      (strbuf-push-str! sb (cat " (" v (str k) " (fxxor (fx+ " v (str (fx- k 1)) " " (str k) ") " y "))")))))
+
+;; Definition `i` of the budget corpus: a cyclic pair returner too large to inline and its only caller `<c><i>`, which has no loop.
+(def- bud-pair ((c str) (i i64)) -> str
+  (let ((n (str i)))
+    (cat "(def- rs_" n " ((x i64) (y i64) (k i64)) -> (pair i64 i64)\n  (let* ((v0 (fx+ x " n "))" (bud-lets "v" "y" 1 75 (strbuf-new 4096))
+         ")\n    (if (fx> k 0) (rs_" n " v75 y (fx- k 1)) (cons v75 (fx- v75 x)))))\n"
+         "(def " c n " ((x i64)) -> i64\n  (let* ((w0 (fx+ x " n "))" (bud-lets "w" "x" 1 32 (strbuf-new 2048))
+         " (p (rs_" n " w32 (fx+ x " n ") 2))) (fx+ (car p) (cdr p))))\n")))
+
+;; Definitions `i`, `i + step`, .. of `n` in all.
+(def- bud-defs ((c str) (i i64) (step i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (bud-defs c (fx+ i step) step (fx- n 1) (strbuf-push-str! sb (bud-pair c i)))))
+
+;; Calls `(<f><i> <args>)` for `i` in `[i, n)`.
+(def- bud-calls ((f str) (args str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (bud-calls f args (fx+ i 1) n (strbuf-push-str! sb (cat " (" f (str i) " " args ")")))))
+
+;; Budget program of `n` definitions with callers `<c><i>` in ascending (`up`) or descending order, printing one checksum.
+(def- bud-src ((c str) (n i64) (up bool)) -> str
+  (cat (bud-defs c (if up 0 (fx- n 1)) (if up 1 -1) n (strbuf-new 65536))
+       "(def- tiny ((x i64)) -> i64 (fxxor (fx+ x 5) 3))\n"
+       "(def sum-list ((xs (list i64)) (a i64)) -> i64 (if (null xs) a (sum-list (cdr xs) (fxand (fx+ a (car xs)) 1048575))))\n"
+       "(print (sum-list (list" (bud-calls c "(tiny 9)" 0 n (strbuf-new 4096)) ") 0))\n"))
+
+;; Thin-wrapper program: `n` functions that spend the thin-inline budget, then `hot`, which passes lambdas through `lfor`.
+(def- wrap-pads ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (wrap-pads (fx+ i 1) n
+      (strbuf-push-str! sb (cat "(def pad_" (str i) " ((a i64) (b i64)) -> i64 (fx+ (tw a b) (fx+ (tw b " (str i) ") (fx+ (tw a 1) (tw (fx+ a b) 2)))))\n")))))
+(def- wrap-uses ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (wrap-uses (fx+ i 1) n
+      (strbuf-push-str! sb (cat "(def use_" (str i) " ((k i64)) -> (list i64) (lfor 3 (lambda ((i i64)) -> (list i64) (list (fxxor i (fx+ k " (str i) "))))))\n")))))
+;; Its wrappers add 2 constants and `k` more, and both guard `n`, which `hot` proves. `hot` has `m` calls of `lfor`.
+(def- wrap-src ((n i64) (k i64) (m i64)) -> str
+  (cat "(def lgo ((i i64) (n i64) (fn (fn (i64) (list i64))) (acc (list i64))" (wide-seq " (z" " i64)" 0 k (strbuf-new 256)) ") -> (list i64)\n"
+       "  (if (fx>= i n) (reverse acc) (lgo (fx+ i 1) n fn (append (funcall fn i) acc)" (wide-seq " z" "" 0 k (strbuf-new 256)) ")))\n"
+       "(def lrun ((n i64)" (wide-seq " (z" " i64)" 0 k (strbuf-new 256)) " (fn (fn (i64) (list i64)))) -> (list i64) (lgo 0 n fn nil" (wide-seq " z" "" 0 k (strbuf-new 256)) "))\n"
+       "(def- lfor ((n i64) (fn (fn (i64) (list i64)))) -> (list i64) (lrun n" (wide-seq " 5" "" 0 k (strbuf-new 256)) " fn))\n"
+       "(def- tw ((x i64) (y i64)) -> i64 (fxxor (fx+ (fxxor (fx+ x 3) y) (fx+ (fxand y 255) x)) (fx+ (fxxor y 9) (fxand x 127))))\n"
+       (wrap-pads 0 n (strbuf-new 8192)) (wrap-uses 0 6 (strbuf-new 1024))
+       "(def hot ((k i64)) -> (list i64)\n"
+       "  (append (lfor 4 (lambda ((i i64)) -> (list i64) (list (tw i k)))) (lfor 3 (lambda ((i i64)) -> (list i64) (list i (fx+ i k))))"
+       (wide-seq " (lfor 3 (lambda ((i i64)) -> (list i64) (list (fxxor i (fx+ k " ")))))" 2 m (strbuf-new 1024)) "))\n"
+       "(print (length (append (hot 7) (append" (bud-calls "use_" "1" 0 6 (strbuf-new 256)) " (list"
+       (bud-calls "pad_" "5 3" 0 n (strbuf-new 4096)) ")))))\n"))
+
+;; Forwarders `<f>0`..`<f><n-1>` with the parameters `ps` (`as` without types) and result `rt`: each calls the one before, the first `to`.
+(def- fwd-layers ((f str) (to str) (ps str) (as str) (rt str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (fwd-layers f to ps as rt (fx+ i 1) n
+      (strbuf-push-str! sb (cat "(def- " f (str i) " (" ps ") -> " rt " (" (if (fx= i 0) to (cat f (str (fx- i 1)))) " " as "))\n")))))
+
+;; `n` chained bindings `a1`..`a<n>`, each through the unrelated forwarder chain `fw_19`.
+(def- prefix-lets ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb)
+    (prefix-lets (fx+ i 1) n (strbuf-push-str! sb (cat " (a" (str i) " (fw_19 a" (str (fx- i 1)) " " (str i) "))")))))
+
+;; Unrelated-prefix program: `hot` calls a chain of 20 forwarders 16 times before it passes its closures through `lfor` and `depth`
+;; more wrappers `lfor_<i>` below it, in a module that has spent its thin-inline budget.
+(def- prefix-src ((depth i64)) -> str
+  (let ((ps "(n i64) (fn (fn (i64) (list i64)))"))
+    (cat "(def lgo ((i i64) (n i64) (fn (fn (i64) (list i64))) (acc (list i64))) -> (list i64)\n"
+         "  (if (fx>= i n) (reverse acc) (lgo (fx+ i 1) n fn (append (funcall fn i) acc))))\n"
+         "(def lrun ((n i64) (fn (fn (i64) (list i64)))) -> (list i64) (lgo 0 n fn nil))\n"
+         (fwd-layers "lfor_" "lrun" ps "n fn" "(list i64)" 0 depth (strbuf-new 1024))
+         "(def- lfor (" ps ") -> (list i64) (" (if (fx= depth 0) "lrun" (cat "lfor_" (str (fx- depth 1)))) " n fn))\n"
+         "(def- tw ((x i64) (y i64)) -> i64 (fxxor (fx+ (fxxor (fx+ x 3) y) (fx+ (fxand y 255) x)) (fx+ (fxxor y 9) (fxand x 127))))\n"
+         "(def big ((x i64) (d i64)) -> i64 (if (fx> d 0) (big (fxxor x d) (fx- d 1)) x))\n"
+         (fwd-layers "fw_" "big" "(x i64) (d i64)" "x d" "i64" 0 20 (strbuf-new 2048)) (wrap-pads 0 20 (strbuf-new 8192))
+         (wrap-uses 0 6 (strbuf-new 1024))
+         "(def hot ((k i64)) -> (list i64)\n  (let* ((a0 k)" (prefix-lets 1 16 (strbuf-new 512)) ")\n"
+         "    (append (lfor 4 (lambda ((i i64)) -> (list i64) (list (fxxor i k)))) (lfor 3 (lambda ((i i64)) -> (list i64) (list i (fx+ i a16)))))))\n"
+         "(print (append (hot 7) (append" (bud-calls "use_" "1" 0 6 (strbuf-new 256)) " (list" (bud-calls "pad_" "5 3" 0 20 (strbuf-new 1024)) "))))\n")))
+
+;; `n` copies of `s`.
+(def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Forwarding layers `fw_<i>`..`fw_7`, each passing its parameters `ps` minus the last and a literal to the one before, the first to `big`.
+(def- lit-layers ((ps str) (i i64) (sb !strbuf)) -> str
+  (if (fx> i 7) (strbuf-to-str sb)
+    (lit-layers (sub ps 0 (fx- (len ps) 2)) (fx+ i 1)
+      (strbuf-push-str! sb (cat "(def- fw_" (str i) " (" ps ") -> any (" (if (fx= i 0) "big" (cat "fw_" (str (fx- i 1)))) " " ps " \"s" (str i) "\"))\n")))))
+
+;; Functions `use_<i>`..`use_32`, each creating a closure and calling `f` 12 times without passing it.
+(def- growth-uses ((f str) (i i64) (sb !strbuf)) -> str
+  (if (fx> i 32) (strbuf-to-str sb)
+    (growth-uses f (fx+ i 1)
+      (strbuf-push-str! sb (cat "(def use_" (str i) " (k) -> any\n  (list (lrun 3 (lambda ((i i64)) -> (list i64) (list (fxxor i " (str i) "))))"
+                                (repeat-str (cat " (" f " k)") 12 (strbuf-new 128)) "))\n")))))
+
+;; Code-growth program: 33 closure-creating functions call the top of 8 forwarding layers (`f` = `fw_7`), or reach it through the
+;; recursive `stop`, which no inliner takes.
+(def- growth-src ((f str)) -> str
+  (cat "(def lgo ((i i64) (n i64) (fn (fn (i64) (list i64))) (acc (list i64))) -> (list i64)\n"
+       "  (if (fx>= i n) (reverse acc) (lgo (fx+ i 1) n fn (append (funcall fn i) acc))))\n"
+       "(def lrun ((n i64) (fn (fn (i64) (list i64)))) -> (list i64) (lgo 0 n fn nil))\n"
+       "(def big (x a b c d e f g h) -> any (if (null x) (list x a b c d e f g h) (big (cdr x) b c d e f g h a)))\n"
+       (lit-layers "x a b c d e f g" 0 (strbuf-new 1024))
+       "(def stop (x) -> any (if (null x) (fw_7 x) (stop (cdr x))))\n"
+       (growth-uses f 0 (strbuf-new 16384))
+       "(print (list" (bud-calls "use_" "nil" 0 33 (strbuf-new 1024)) "))\n"))
+
+;; Functions `use_<i>`..`use_99`, each passing a closure it creates to `f` 32 times.
+(def- pass-uses ((f str) (i i64) (sb !strbuf)) -> str
+  (if (fx> i 99) (strbuf-to-str sb)
+    (pass-uses f (fx+ i 1)
+      (strbuf-push-str! sb (cat "(def use_" (str i) " (k) -> any\n  (let* ((f (lambda () -> any (list k " (str i) "))))\n    (list f"
+                                (repeat-str (cat " (" f " k f)") 32 (strbuf-new 512)) ")))\n")))))
+
+;; Closure-passing growth program: 100 functions hand their closure through 8 forwarding layers (`f` = `fw_7`) at 32 calls each to a
+;; function that stores it, or reach the layers through the recursive `stop`, which no inliner takes.
+(def- pass-src ((f str)) -> str
+  (cat "(def big (x f a b c d e g h j) -> any (if (null x) (list f a b c d e g h j) (big (cdr x) f b c d e g h j a)))\n"
+       (lit-layers "x f a b c d e g h" 0 (strbuf-new 1024))
+       "(def stop (x f) -> any (if (null x) (fw_7 x f) (stop (cdr x) f)))\n"
+       (pass-uses f 0 (strbuf-new 65536))
+       "(def sizes (xs acc) -> any (if (null xs) acc (sizes (cdr xs) (cons (length (car xs)) acc))))\n"
+       "(print (sizes (list" (bud-calls "use_" "nil" 0 100 (strbuf-new 2048)) ") nil))\n"))
+
+;; Program whose `hot` passes 3 new closures through `lfor`, which checks each of them, behind `n` unrelated functions.
+(def- callbacks-src ((n i64)) -> str
+  (let* ((ps (wide-seq " (f" " (fn (i64) (list i64)))" 0 3 (strbuf-new 256))) (fs (wide-seq " f" "" 0 3 (strbuf-new 256)))
+         (ls (wide-seq " (lambda ((i i64)) -> (list i64) (list (fx+ i (fx+ k " "))))" 0 3 (strbuf-new 512))))
+    (cat "(def lgo ((i i64) (n i64)" ps " (acc (list i64))) -> (list i64)\n  (if (fx>= i n) (reverse acc) (lgo (fx+ i 1) n" fs " (append (funcall f0 i) acc))))\n"
+         "(def lrun ((n i64)" ps ") -> (list i64) (lgo 0 n" fs " nil))\n(def- lfor ((n i64)" ps ") -> (list i64) (lrun n" fs "))\n"
+         "(def- tw ((x i64) (y i64)) -> i64 (fxxor (fx+ (fxxor (fx+ x 3) y) (fx+ (fxand y 255) x)) (fx+ (fxxor y 9) (fxand x 127))))\n"
+         (wrap-pads 0 n (strbuf-new 8192)) (wide-seq "(def use_" (cat " ((k i64)) -> (list i64) (lfor 3" ls "))\n") 0 6 (strbuf-new 4096))
+         "(def hot ((k i64)) -> (list i64) (append (lfor 4" ls ") (lfor 3" ls ")))\n"
+         "(print (list (hot 7) (list" (bud-calls "use_" "1" 0 6 (strbuf-new 256)) ") (list" (bud-calls "pad_" "5 3" 0 n (strbuf-new 4096)) ")))\n")))
+
+;; 100 functions with `m` calls each that pass two new closures through 3 forwarders, which add `k` constants and return one more when `ret-p`
+;; (`f` = `fwb`), or reach them through the recursive `stop`, which no inliner takes.
+(def- sum-src ((f str) (m i64) (k i64) (ret-p bool)) -> str
+  (cat (let ((ps (wide-seq " a" "" 0 k (strbuf-new 64)))) (cat "(def big (q f g" ps ") -> any (if (null q) (list f g" ps ") (big (cdr q) f g" ps ")))\n"))
+       "(def- fw_0 (q f g) -> any " (if ret-p "(progn " "") "(big q f g" (wide-seq " \"s" "\"" 0 k (strbuf-new 64)) ")" (if ret-p " \"r\")" "") ")\n(def- fwa (q f g) -> any (fw_0 q g f))\n(def- fwb (q f g) -> any (fwa q g f))\n"
+       "(def stop (q f g) -> any (if (null q) (fwb q f g) (stop (cdr q) f g)))\n"
+       (wide-seq "(def use_" (cat " (q) -> any (let* ((f (lambda () -> any (list q 0))) (g (lambda () -> any (cons 1 q)))) (list f g" (repeat-str (cat " (" f " q f g)") m (strbuf-new 1024)) ")))\n")
+                 0 100 (strbuf-new 65536))
+       "(def sizes (xs acc) -> any (if (null xs) acc (sizes (cdr xs) (cons (length (car xs)) acc))))\n"
+       "(print (sizes (list" (bud-calls "use_" "nil" 0 100 (strbuf-new 2048)) ") nil))\n"))
+
+;; 100 functions with 32 calls each that pass a new closure `f` and a second one to `forward`, which checks only the second: `g`, new too, or
+;; one that the vector `v` holds.
+(def- other-guard-src ((new-p bool)) -> str
+  (cat "(def obtain ((n i64) f g) -> any (if (fx> n 0) (obtain (fx- n 1) f g) (list f g)))\n(def- forward (n f (g (fn () i64))) -> any (obtain n f g))\n"
+       "(def make ((n i64) (k i64)) -> any (if (fx> n 0) (make (fx- n 1) k) (lambda () -> i64 k)))\n"
+       (wide-seq "(def use_" (cat " ((k i64) v) -> any (let ((f (lambda () -> i64 (fxxor k 5))) (g (lambda () -> i64 (fx+ k 3)))) (list f g"
+                                  (if new-p (repeat-str " (forward 2 f g)" 32 (strbuf-new 1024)) (wide-seq " (forward 2 f (vec-ref v " "))" 0 32 (strbuf-new 2048))) ")))\n")
+                 0 100 (strbuf-new 65536))
+       "(def sizes (xs (a i64)) -> i64 (if (null xs) a (sizes (cdr xs) (fx+ a (length (car xs))))))\n"
+       "(def run (v) -> i64 (sizes (list" (bud-calls "use_" "1 v" 0 100 (strbuf-new 2048)) ") 0))\n(print (run (vec" (wide-seq " (make 2 " ")" 0 32 (strbuf-new 512)) ")))\n"))
+
+;; Functions `use_<i>`..`use_99`, each with 20 calls of `f` that pass a new closure, on a path which never runs.
+(def- cycle-uses ((f str) (i i64) (sb !strbuf)) -> str
+  (if (fx> i 99) (strbuf-to-str sb)
+    (cycle-uses f (fx+ i 1)
+      (strbuf-push-str! sb (cat "(def use_" (str i) " ((k i64)) -> any\n  (if (fx< k -999) (list"
+                                (repeat-str (cat " (" f " 2 (lambda ((i i64)) -> i64 (fx+ i (fx+ k " (str i) "))) 1 2)") 20 (strbuf-new 2048)) ") (list k)))\n")))))
+
+;; Cycle program: 2000 calls pass a new closure to two forwarders that only call each other, or reach them through `stop`.
+(def- cycle-src ((f str)) -> str
+  (cat "(def- fwa ((n i64) (fn (fn (i64) i64)) x y) -> any (fwb n fn \"a\" \"b\"))\n"
+       "(def- fwb ((n i64) (fn (fn (i64) i64)) x y) -> any (fwa n fn \"c\" \"d\"))\n"
+       "(def stop ((n i64) (fn (fn (i64) i64)) x y) -> any (if (fx< n 0) (stop (fx+ n 1) fn x y) (fwa n fn x y)))\n"
+       (cycle-uses f 0 (strbuf-new 262144))
+       "(print (use_0 7))\n"))
+
+;; `.text` bytes of the packed ELF `p`: the file size of its first load segment, the executable one.
+(def- text-bytes ((p str)) -> i64 !fs-ro (let ((b (read-file p))) (if (fx< (len b) 120) 0 (rd-u-loop b 96 0 8 0))))
+
+;; `hot` of the program `src` has no fallback and calls no wrapper named `<w>..`: it hands its closures to the wrapper's target. The
+;; opt-note cannot tell, since `closure_escapes` covers a closure that the target calls as well as one it keeps.
+(def- check-wrapper ((alien str) (work str) (tag str) (w str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((b (join-path work (cat "wrap-" (s/replace-all tag " " "-")))) (p (cat b ".aln")) (od (sh/which "objdump"))
+         (_w (write-file p src))
+         (n (notes-of alien (list "--opt-notes-fn" "hot" "--fail-on-opt-fallback") p))
+         (f0 (report (fx= (at n 0) 0) (cat "closure wrapper: no fallback " tag) (s/trunc (cat (at n 2) (at n 1)) 400 "...")))
+         (f1 (check-mode (cat "closure wrapper: -O2 == -O1 " tag) (run-mode alien (list "-O2" "-g") nil nil p b)
+                         (run-mode alien (list "-O1") nil nil p (cat b "-x1")))))
+    (fx+ (fx+ f0 f1)
+         (if (null od) (progn (print (cat "[SKIP] closure wrapper: code " tag ": objdump not found")) 0)
+           (let ((d (string-join (dis-fn (s/split-lines (at (sh/exec-cmd (list od "-d" b) "") 1)) "hot") "\n")))
+             (report (and (s/contains d "<lgo") (not (s/contains d (cat "<" w)))) (cat "closure wrapper: hot calls its target " tag) (s/trunc d 400 "...")))))))
+
+;; At `mode` the program `src-f` prints the same as `src-stop`, which hides its forwarders behind `stop`, in at most 6% more `.text`.
+(def- check-growth ((alien str) (work str) (tag str) (mode str) (src-f str) (src-stop str)) -> i64 (!io !fs !exec)
+  (let* ((b (join-path work (cat "grow" mode "-" (s/replace-all tag " " "-")))) (p (cat b ".aln")) (q (cat b "-d.aln")) (bp (cat b "-x")) (bq (cat b "-dx"))
+         (_w (progn (write-file p src-f) (write-file q src-stop)))
+         (rp (run-mode alien (list mode) nil nil p bp)) (rq (run-mode alien (list mode) nil nil q bq))
+         (f0 (check-mode (cat "forwarder growth: both programs agree at " mode ", " tag) rp (if (stringp rq) (list "?") rq)))
+         (tp (if (stringp rp) 0 (text-bytes bp))) (tq (if (stringp rq) 0 (text-bytes bq))))
+    (fx+ f0 (report (and (fx> tq 0) (fx> tp 0) (fx<= (fx* tp 100) (fx* tq 106))) (cat "forwarder growth: at most 6% at " mode ", " tag)
+                    (cat (str tp) " B of .text against " (str tq) " B")))))
+
+;; Forwarders keep to the thin-inline budget where they receive no closure, at 3200 calls that pass one down a costly chain, past the
+;; limit of a caller for calls that each cost no more than one may, and at `-Os` where they check another argument than the new closure.
+(def- check-growths ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let ((p (pass-src "fw_7")) (q (pass-src "stop")))
+    (fx+ (fx+ (check-growth alien work "8 layers called from 33 functions" "-O2" (growth-src "fw_7") (growth-src "stop"))
+         (fx+ (check-growth alien work "8 layers passing a closure at 3200 calls" "-O2" p q) (check-growth alien work "8 layers passing a closure at 3200 calls" "-Os" p q)))
+         (fx+ (check-growth alien work "3 constants beside each of 3200 calls" "-O2" (sum-src "fwb" 32 3 nil) (sum-src "stop" 32 3 nil))
+              (check-growth alien work "a returned constant at each of 3200 calls" "-Os" (sum-src "fwb" 32 0 t) (sum-src "stop" 32 0 t))))))
+
+;; Two forwarders that only call each other are not spliced into each other round after round: the compile costs at most twice
+;; that of the same calls behind `stop`.
+(def- check-cycle ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p (join-path work "cycle.aln")) (q (join-path work "cycle-d.aln"))
+         (_w (progn (write-file p (cycle-src "fwa")) (write-file q (cycle-src "stop"))))
+         (perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (iq (if (equal perf "") -1 (chain-insns perf alien q (join-path work "cycle-d.perf"))))
+         (ip (if (fx<= iq 0) -1 (chain-insns perf alien p (join-path work "cycle.perf"))))
+         (mm (if (fx> ip 0) (cons iq ip) (chain-ms (sh/find-gnu-time) alien q p 3 -1 -1))) (a (car mm)) (b (cdr mm)))
+    (fx+ (report (and (fx> a 0) (fx> b 0) (fx<= b (fx* a 2))) "forwarder cycle: 2000 calls passing a closure compile in at most twice the time without them"
+                 (cat (str b) " against " (str a) (if (fx> ip 0) " instructions" " ms")))
+         (check-mode "forwarder cycle: -O2 output" (run-mode alien (list "-O2") nil nil p (join-path work "cycle-x2")) (list "(7)")))))
+
+;; JSON opt-notes of an `-O2` check of `p` with `flags`; `#(rc stdout stderr)`.
+(def- notes-of ((alien str) (flags (list str)) (p str)) -> any !exec
+  (sh/exec-cmd (append (list alien "-O2" "--check-only" "--opt-notes" "--json") (append flags (list "--file" p))) ""))
+
+;; Sorted callee names that `ret_sroa_clone_budget` notes of the JSON `out` name.
+(def- budget-callees ((out str)) -> any
+  (map-keys (budget-callees-go out (string-find out "\"callee=rs_" 0) (map))))
+(def- budget-callees-go ((out str) (i i64) (m any)) -> any
+  (if (fx< i 0) m
+    (budget-callees-go out (string-find out "\"callee=rs_" (fx+ i 11)) (put m (sub out (fx+ i 8) (string-find out "," i)) t))))
+
+;; Repro 1: a wrapper the inliner cannot take (`any` result) hands the closure to a callee that calls it twice.
+(def- fb-masked-src () -> str
+  (cat "(def invoke-twice ((n i64) (f (fn (i64) any))) -> any\n"
+       "  (let* ((a (funcall f n)) (b (funcall f (fx+ n 1)))) (cons a b)))\n"
+       "(def- forward ((n i64) (f (fn (i64) any))) -> any (invoke-twice n f))\n"
+       "(def hot ((k i64)) -> any\n"
+       "  (let* ((f (lambda ((i i64)) -> any (fxxor i k))) (a (forward k f))) (cons k a)))\n"
+       "(print (hot 7))\n"))
+
+;; Repro 2: a small public callee calls its checked closure itself and forwards it nowhere.
+(def- fb-direct-src () -> str
+  (cat "(def apply1 ((x i64) (fn (fn (i64) i64))) -> i64 (funcall fn (fx+ x 1)))\n"
+       "(def hot ((k i64)) -> i64 (fx+ 1 (apply1 4 (lambda ((i i64)) -> i64 (fx+ i k)))))\n"
+       "(print (hot 7))\n"))
+
+;; Repro 3: a thin wrapper that computes before it forwards, in a module that has spent its thin-inline budget.
+(def- fb-worker-uses ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (fb-worker-uses (fx+ i 1) n
+      (strbuf-push-str! sb (cat "(def use_" (str i) " ((k i64)) -> i64 (lfor 3 (lambda ((i i64)) -> i64 (fxxor i (fx+ k " (str i) ")))))\n")))))
+(def- fb-worker-src () -> str
+  (cat "(def my-apply ((x i64) fn) -> i64\n"
+       "  (let* ((a (fx+ x 1)) (b (fxxor a 7)) (c (fx+ b 3)) (d (fxxor c 11)) (r1 (funcall fn d)) (r2 (funcall fn (fx+ d 1))))\n"
+       "    (if (fx> r1 r2) r1 r2)))\n"
+       "(def- lfor ((x i64) fn) -> i64 (let* ((a (fx+ x 1)) (b (fxxor a 3)) (c (fx+ b 5))) (my-apply c fn)))\n"
+       "(def- tw ((x i64) (y i64)) -> i64 (fxxor (fx+ (fxxor (fx+ x 3) y) (fx+ (fxand y 255) x)) (fx+ (fxxor y 9) (fxand x 127))))\n"
+       (wrap-pads 0 20 (strbuf-new 8192)) (fb-worker-uses 0 6 (strbuf-new 1024))
+       "(def hot ((k i64)) -> i64\n"
+       "  (fx+ (lfor 4 (lambda ((i i64)) -> i64 (fx+ i k))) (lfor 3 (lambda ((i i64)) -> i64 (fxxor i k)))))\n"
+       "(print (fx+ (hot 7) (fx+ (length (list" (bud-calls "use_" "1" 0 6 (strbuf-new 256)) ")) (length (list"
+       (bud-calls "pad_" "5 3" 0 20 (strbuf-new 1024)) ")))))\n"))
+
+;; Repro 4: one closure passed to a public HOF that calls it and to a wrapper that loops on itself, in either order.
+(def- fb-pub-others ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (fb-pub-others (fx+ i 1) n
+      (strbuf-push-str! sb (cat "(def other" (str i) " ((k i64)) -> i64 (fold-range (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx+ x (fx+ k " (str i)
+                                ")))) 0 k 0))\n")))))
+(def- fb-pub-src ((hof-first bool)) -> str
+  (let ((h "(fold-range f 0 (fx+ k 1000) 0)") (w "(lfor k (fx+ k 100) f)"))
+    (cat "(def lgo ((i i64) (n i64) (fn (fn (i64 i64) i64)) (acc i64)) -> i64\n"
+         "  (if (fx>= i n) acc (lgo (fx+ i 1) n fn (funcall fn acc i))))\n"
+         "(def lrun ((n i64) (fn (fn (i64 i64) i64))) -> i64 (lgo 0 n fn 0))\n"
+         "(def- lfor ((d i64) (n i64) (fn (fn (i64 i64) i64))) -> i64 (if (fx> d 0) (lfor (fx- d 1) n fn) (lrun n fn)))\n"
+         "(def fold-range ((f (fn (i64 i64) i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+         "  (let* ((a1 (fxxor acc i)) (a2 (fx+ a1 3)) (a3 (fxxor a2 (fxand acc 255))) (a4 (fx+ a3 i)) (a5 (fxxor a4 9))\n"
+         "         (a6 (fxand a5 1023)) (a7 (fx+ a6 acc)) (a8 (fxxor a7 i)))\n"
+         "    (if (fx< i n) (fold-range f (fx+ i 1) n (funcall f (fxand a8 1048575) i)) acc)))\n"
+         (fb-pub-others 0 6 (strbuf-new 1024))
+         "(def hot ((k i64)) -> i64\n"
+         "  (let* ((k2 (fx+ k 1)) (k3 (fx+ k 2)) (k4 (fx+ k 3)) (k5 (fx+ k 4)) (k6 (fx+ k 5))\n"
+         "         (f (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx+ (fx* x k) (fx+ k2 (fx+ k3 (fx+ k4 (fx+ k5 k6)))))))))\n"
+         "    (fx+ " (if hof-first h w) " " (if hof-first w h) ")))\n"
+         "(print (fx+ (hot 7) (length (list" (bud-calls "other" "3" 0 6 (strbuf-new 256)) "))))\n")))
+
+;; Program `src` must fail `--fail-on-opt-fallback` on `hot` with exit code 2 and a `closure_rewrite_rolled_back` fallback.
+(def- check-fallback ((alien str) (work str) (tag str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((p (join-path work (cat "fb-" tag ".aln"))) (_w (write-file p src))
+         (r (notes-of alien (list "--opt-notes-fn" "hot" "--fail-on-opt-fallback") p)))
+    (report (and (fx= (at r 0) 2) (s/contains (at r 1) "closure_rewrite_rolled_back")) (cat "closure fallback fails the gate: " tag)
+            (cat "rc=" (str (at r 0)) " " (s/trunc (cat (at r 2) (at r 1)) 400 "...")))))
+
+;; Least ms of `k` runs of the self-test function `f`, `m` so far, or -1 when one does not print `want`.
+(def- selftest-ms ((tm (? str)) (comp str) (f str) (want str) (k i64) (m i64)) -> i64 (!io !exec)
+  (if (fx<= k 0) m
+    (let ((cmd (list "timeout" "300" comp "--call" f)))
+      (if (not (equal (s/rstrip-nl (at (sh/exec-cmd cmd "") 1)) want)) -1
+        (let ((a (cmd-ms tm cmd)))
+          (if (fx< a 0) -1 (selftest-ms tm comp f want (fx- k 1) (if (or (fx< m 0) (fx< a m)) a m))))))))
+
+;; The closure value set of a loop that shifts a closure through 2000 parameters, one per iteration, takes at most 6 times as long
+;; as through 500 (rescanning the loop per iteration took 20 times as long). The program that has such a loop still computes the same at -O2 as at -O1.
+(def- check-wide ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((comp (tk/resolve-selftest-compiler)) (tm (sh/find-gnu-time)) (p (join-path work "wide.aln")) (_w (write-file p (wide-src 60)))
+         (a (selftest-ms tm comp "xa-air-clo-vals-wide-500" "501" 3 -1)) (b (selftest-ms tm comp "xa-air-clo-vals-wide-2000" "2001" 3 -1)))
+    (fx+ (report (and (fx>= a 0) (fx>= b 0) (fx<= b (fx* (if (fx> a 50) a 50) 6))) "bigo: closure values of a loop with 2000 parameters cost at most 6x those with 500"
+                 (cat (str b) " against " (str a) " ms"))
+         (check-mode "bigo: a loop that shifts closures through 60 parameters, -O2 == -O1" (run-mode alien (list "-O2") nil nil p (join-path work "wide-x2"))
+                     (run-mode alien (list "-O1") nil nil p (join-path work "wide-x1"))))))
+
+;; `wide` passes a new closure to the last of its `n` closure parameters at each iteration and shifts the others down by one; the first
+;; one goes through the forwarder `lfor`.
+(def- wide-src ((n i64)) -> str
+  (cat "(def lgo ((i i64) (n i64) (fn (fn (i64) i64)) (acc i64)) -> i64\n  (if (fx>= i n) acc (lgo (fx+ i 1) n fn (fxxor (fx+ acc acc) (funcall fn i)))))\n"
+       "(def lrun ((n i64) (fn (fn (i64) i64))) -> i64 (lgo 0 n fn 0))\n(def- lfor ((n i64) (fn (fn (i64) i64))) -> i64 (lrun n fn))\n"
+       "(def wide ((n i64)" (wide-seq " (p" " (fn (i64) i64))" 0 n (strbuf-new 4096)) ") -> i64\n  (if (fx<= n 0) (fx+ 1 (lfor 5 p0))\n"
+       "    (wide (fx- n 1)" (wide-seq " p" "" 1 n (strbuf-new 1024)) " (lambda ((i i64)) -> i64 (fx+ i n)))))\n"
+       "(def id0 ((i i64)) -> i64 i)\n(print (wide " (str (fx+ n 7)) (repeat-str " id0" n (strbuf-new 1024)) "))\n"))
+
+;; `<a><i><b>` for `i` in `[i, n)`.
+(def- wide-seq ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (wide-seq a b (fx+ i 1) n (strbuf-push-str! sb (cat a (str i) b)))))
+
+;; Every real closure fallback next to a thin wrapper keeps its fallback note.
+(def- check-fallbacks ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (fx+ (fx+ (check-fallback alien work "uninlinable-wrapper" (fb-masked-src)) (check-fallback alien work "direct-call" (fb-direct-src)))
+       (fx+ (check-fallback alien work "working-wrapper" (fb-worker-src))
+            (fx+ (check-fallback alien work "hof-then-loop" (fb-pub-src t)) (check-fallback alien work "loop-then-hof" (fb-pub-src nil))))))
+
+;; Callers named like lifted lambdas in two orders, and the 64-clone budget of `--lib` for the 100-caller program `p1`.
+(def- check-budget-profile ((alien str) (work str) (p1 str)) -> i64 (!io !fs !exec)
+  (let* ((pa (join-path work "budlam.aln")) (pd (join-path work "budlamr.aln"))
+         (_w (progn (write-file pa (bud-src "__air_lam_same_" 170 t)) (write-file pd (bud-src "__air_lam_same_" 170 nil))))
+         (ka (budget-callees (at (notes-of alien nil pa) 1))) (kd (budget-callees (at (notes-of alien nil pd) 1)))
+         (rl (notes-of alien (list "--lib") p1)) (kl (budget-callees (at rl 1))))
+    (fx+ (report (and (pairp ka) (equal ka kd)) "budget: user functions named __air_lam_same_<n> reject the same callees in either order"
+                 (cat (format-sexp ka) " against " (format-sexp kd)))
+         (report (and (fx= (at rl 0) 0) (fx= (length kl) 36) (s/contains (at rl 1) "clones=65/64"))
+                 "budget: --lib without export-c gives 64 of 100 callers a clone" (cat (at rl 2) (format-sexp kl))))))
+
+;; Cold callers past 64 clones, the replaced originals, and an over-budget module in two orders.
+(def- check-budgets ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p1 (join-path work "bud100.aln")) (pa (join-path work "bud170.aln")) (pd (join-path work "bud170r.aln"))
+         (b2 (join-path work "bud100-x2")) (bn (join-path work "bud100-ns"))
+         (_w (progn (write-file p1 (bud-src "c_" 100 t)) (write-file pa (bud-src "c_" 170 t)) (write-file pd (bud-src "c_" 170 nil))))
+         (r1 (notes-of alien nil p1)) (ra (notes-of alien nil pa)) (rd (notes-of alien nil pd))
+         (ka (budget-callees (at ra 1))) (kd (budget-callees (at rd 1)))
+         (want (run-mode alien (list "-O1") nil nil p1 (join-path work "bud100-x1")))
+         (f0 (report (and (fx= (at r1 0) 0) (null (budget-callees (at r1 1)))) "budget: 100 callers without a loop all get a return-SROA clone"
+                     (cat (at r1 2) (format-sexp (budget-callees (at r1 1))))))
+         (f1 (check-mode "budget: x86-64 -O2 == -O1" (run-mode alien (list "-O2") nil nil p1 b2) want))
+         (f2 (check-mode "budget: x86-64 -O2 GC64K == -O1" (run-mode alien (list "-O2") t nil p1 b2) want))
+         (f3 (check-mode "budget: x86-64 -O2 --no-shake == -O1" (run-mode alien (list "-O2" "--no-shake") nil nil p1 bn) want))
+         (z2 (sh/file-size b2)) (zn (sh/file-size bn))
+         (f4 (report (and (numberp z2) (numberp zn) (fx<= (fx+ z2 40000) zn)) "budget: replaced private originals leave the -O2 binary"
+                     (cat (str z2) " B against " (str zn) " B with --no-shake")))
+         (f5 (report (and (pairp ka) (equal ka kd)) "budget: an over-budget module rejects the same callees in either function order"
+                     (cat (format-sexp ka) " against " (format-sexp kd))))
+         (f6 (check-mode "budget: x86-64 -O2 agrees across function orders"
+                         (run-mode alien (list "-O2") nil nil pa (join-path work "bud170-x2")) (run-mode alien (list "-O2") nil nil pd (join-path work "bud170r-x2")))))
+    (fx+ (fx+ (fx+ (fx+ f0 (fx+ f1 f2)) (fx+ f3 f4)) (fx+ f5 f6))
+         (check-budget-profile alien work p1))))
+
+;; Number of calls of `name`, or of its worker, in the disassembled `lines`.
+(def- calls-of ((lines (list str)) (name str) (n i64)) -> i64
+  (if (null lines) n
+    (calls-of (cdr lines) name
+      (if (and (s/contains (car lines) "call") (or (s/contains (car lines) (cat "<" name ">")) (s/contains (car lines) (cat "<" name ".")))) (fx+ n 1) n))))
+
+;; At `mode` the program `src` prints the same as at -O1, and `use_5` calls the target `to` of its forwarders `want` times, all others the ordinary way.
+(def- check-direct ((alien str) (work str) (tag str) (mode str) (to str) (want i64) (src str)) -> i64 (!io !fs !exec)
+  (let* ((b (join-path work (cat "direct" mode "-" (s/replace-all tag " " "-")))) (p (cat b ".aln")) (od (sh/which "objdump")) (_w (write-file p src))
+         (f0 (check-mode (cat "forwarder limit: " mode " == -O1, " tag) (run-mode alien (list mode "-g") nil nil p b) (run-mode alien (list "-O1") nil nil p (cat b "-x1")))))
+    (if (null od) (progn (print (cat "[SKIP] forwarder limit: code, " tag ": objdump not found")) f0)
+      (let ((n (calls-of (dis-fn (s/split-lines (at (sh/exec-cmd (list od "-d" b) "") 1)) "use_5") to 0)))
+        (fx+ f0 (report (fx= n want) (cat "forwarder limit: " (str want) " direct calls at " mode ", " tag) (str n)))))))
+
+;; The limits of the exempt splices, met behind 20 and behind 100 unrelated functions and passed by one: constants beside one call, and all
+;; those of one caller. Of 32 calls in one caller the ordinary budget takes at most 16. The checks of the wrappers do not count where the caller proves them: `n`, and each new closure, but no other argument.
+(def- check-limits ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (fx+ (fx+ (fx+ (check-wrapper alien work "3 constants behind 20 functions" "lfor" (wrap-src 20 1 2)) (check-wrapper alien work "3 constants behind 100 functions" "lfor" (wrap-src 100 1 2)))
+            (fx+ (check-fallback alien work "4-constants" (wrap-src 100 2 2)) (check-wrapper alien work "3 callbacks behind 100 functions" "lfor" (callbacks-src 100))))
+       (fx+ (fx+ (fx+ (check-direct alien work "4 calls with 3 constants" "-O2" "big" 4 (sum-src "fwb" 4 3 nil)) (check-direct alien work "5 calls with 3 constants" "-O2" "big" 4 (sum-src "fwb" 5 3 nil)))
+            (fx+ (check-direct alien work "a check of a new closure" "-Os" "obtain" 32 (other-guard-src t)) (check-direct alien work "a check of another argument" "-Os" "obtain" 16 (other-guard-src nil))))
+            (fx+ (fx+ (check-direct alien work "2 constants and a returned one" "-O2" "big" 20 (sum-src "fwb" 32 2 t)) (check-direct alien work "3 constants and a returned one" "-O2" "big" 16 (sum-src "fwb" 32 3 t)))
+                 (fx+ (check-direct alien work "nothing beside the call" "-Os" "big" 32 (sum-src "fwb" 32 0 nil)) (check-direct alien work "a returned constant" "-Os" "big" 16 (sum-src "fwb" 32 0 t)))))))
+
+;; Closure wrappers behind unrelated code, the forwarders that receive no closure, and the real closure fallbacks.
+(def- check-wrappers ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (fx+ (fx+ (check-wrapper alien work "behind 20 functions" "lfor" (wrap-src 20 0 2)) (check-wrapper alien work "behind 100 functions" "lfor" (wrap-src 100 0 2)))
+       (fx+ (fx+ (check-wrapper alien work "behind 16 forwarder chains" "lfor" (prefix-src 0)) (check-wrapper alien work "20 wrappers deep" "lfor" (prefix-src 19)))
+            (fx+ (fx+ (check-growths alien work) (fx+ (check-cycle alien work) (check-wide alien work))) (fx+ (check-limits alien work) (check-fallbacks alien work))))))
 
 ;; Entry point: runs every check and exits non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
@@ -817,7 +1235,7 @@
          (ff (fx+ (fx+ (check-f64-runs alien ev qemu node fsrc work) (check-ttconst alien qemu tsrc work))
                   (fx+ (fx+ (check-f64-alloc alien qemu fasrc xsrc work) (check-f64-ir alien irv fsrc work))
                        (fx+ (check-loop-header alien isrc work) (check-chain alien qemu node csrc work)))))
-         (fb (check-fwd-chain alien work))
+         (fb (fx+ (check-fwd-chain alien work) (fx+ (check-budgets alien work) (check-wrappers alien work))))
          (fails (fx+ (fx+ (fx+ f0 (fx+ ff fb)) (check-runs alien qemu node src wcorp work))
                      (fx+ (fx+ (check-alloc alien qemu asrc work) (check-ir alien irv src work))
                           (fx+ (check-backtraces alien work) (check-bench alien qemu node wsrc work))))))

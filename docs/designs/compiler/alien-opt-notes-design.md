@@ -94,6 +94,16 @@ Uniform rule: `"fallback"` requires a real, witnessed optimization loss on an ad
 ### 1. `sroa` ([`src/air/opt/xa_air_opt_sroa.aln`](../../../src/air/opt/xa_air_opt_sroa.aln))
 - `fallback`: `sroa_fuel_exhausted` (6-round cap + real post-cap alias/escape witness), `closure_fuel_exhausted` (8-step cap + witness), `closure_rewrite_rolled_back`.
 - `info`: `alloc_layout_ineligible`, `aggregate_escapes`, `closure_lambda_ineligible`, `closure_escapes`, `sroa_fuel_cap_reached`.
+- `closure_rewrite_rolled_back` is never downgraded. A thin wrapper that only forwards its arguments is spliced outside the
+  module's thin-inline budget at calls that pass a closure created in the caller, so unrelated code cannot turn its note into a
+  fallback. A wrapper that branches or computes first still spends the budget, and keeps the fallback once that runs out. So does
+  a call where a check of the wrapper stays, or that is over the limit of a call or of its caller
+  ([Closure forwarders](../../air.md#closure-forwarders)).
+- `closure_escapes` describes what the closure pass saw, not what remains after later passes: the function handed the closure on
+  to code that was not specialized for it. It does not say that the closure outlives the call: a loop that merely calls it
+  (`(funcall fn i)` in a recursive helper that was not specialized) gets the same note as one that stores it. The note is `info`,
+  so `--fail-on-opt-fallback` passes. To rule out the allocation, check the emitted
+  code or measure `--gc-stats`.
 
 <a id="2-ipa-srcxa_comp_mod_m4b_baln-srcxa_air_opt_ipaaln-srcxa_air_opt_ipa_retaln-srcxa_air_opt_airhaln"></a>
 ### 2. `ipa` ([`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln), [`src/air/opt/xa_air_opt_ipa.aln`](../../../src/air/opt/xa_air_opt_ipa.aln), [`src/air/opt/xa_air_opt_ipa_ret.aln`](../../../src/air/opt/xa_air_opt_ipa_ret.aln), [`src/air/opt/xa_air_opt_airh.aln`](../../../src/air/opt/xa_air_opt_airh.aln))

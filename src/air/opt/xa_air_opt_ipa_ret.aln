@@ -813,7 +813,7 @@
            (sp (if (null ss) nil (nth 1 ss)))
            (ok (and (not (null sp))
                     (or (eq (car sp) 'mv) (xa-air-ipa-agg-site-ok-p sp (xa-air-v-dst-name (car (vec-ref ins 1))) cx))))
-           (sr (if ok (xa-air-ipa-get-ret-spec-core (nth 0 ss) (xa-air-fn-name (nth 0 cx)) (xa-air-fn-attrs (nth 0 cx)) (nth 6 cx) st on-p) nil)))
+           (sr (if ok (xa-air-ipa-get-ret-spec-on (nth 0 ss) (xa-air-fn-name (nth 0 cx)) (xa-air-fn-attrs (nth 0 cx)) st on-p) nil)))
       (if (or (null sr) (null (car sr)))
         (xa-air-ipa-rc-insts-on insts (fx+ i 1) n blk cx (xa-air-ipa-rc-push cur ins) out (if (pairp sr) (cdr sr) st) used cnt chg on-p)
         (let ((r (xa-air-ipa-rc-site ins (car sr) sp cur out
@@ -852,15 +852,15 @@
 (def- xa-air-ipa-blk-names (blocks (b i64) (nb i64) used)
   (if (fx>= b nb) used (xa-air-ipa-blk-names blocks (fx+ b 1) nb (put used (xa-air-blk-name (vec-ref blocks b)) t))))
 
-;; Applies return-value rewriting to the call sites of one `-O2` (`loop-opt`) caller (`loops` = caller has loop).
-(def- xa-air-ipa-ret-caller-on (fn loops st on-p)
+;; Applies return-value rewriting to the call sites of one `-O2` (`loop-opt`) caller.
+(def- xa-air-ipa-ret-caller-on (fn st on-p)
   (if (not (xa-air-ipa-loop-opt-p fn))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
            (vt (xa-air-fn-valtbl fn))
            (ccaps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
-           (cx (list fn ccaps blocks nb vt (xa-air-ipa-split-ok-p blocks 0 nb) loops))
+           (cx (list fn ccaps blocks nb vt (xa-air-ipa-split-ok-p blocks 0 nb)))
            (used (xa-air-ipa-blk-names blocks 0 nb (if (mapp vt) vt (map))))
            (r (xa-air-ipa-rc-blks-on blocks 0 nb cx st used 0 nil nil on-p)))
       (if (nth 4 r)
@@ -880,7 +880,7 @@
     (list (reverse acc) st chg)
     (let* ((fn (car fs))
            (blks (xa-air-fn-blocks fn))
-           (r (if (eq loops (xa-air-ipa-loop-fn-p blks 0 (vec-len blks))) (xa-air-ipa-ret-caller-on fn loops st on-p) (cons fn st)))
+           (r (if (eq loops (xa-air-ipa-loop-fn-p blks 0 (vec-len blks))) (xa-air-ipa-ret-caller-on fn st on-p) (cons fn st)))
            (nfn (car r)))
       (xa-air-ipa-ret-sroa-loop-on (cdr fs) loops (cdr r) (cons nfn acc) (or chg (not (eq nfn fn))) on-p))))
 

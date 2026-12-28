@@ -2101,7 +2101,7 @@
   (if (xa-acr-seal-attr-p attr)
     (xa-obj-add-fn-attr-fns (xa-acr-p-seal-hooks fns (car (cdr attr)) (cdr (cdr attr)) nil) "tgt-win64" nil)
     (xa-obj-add-fn-attr-fns fns attr nil)))
-;; `xa-obj-add-fn-attr-mod` over a function list, preserving order (`attr` may be one string or a `(a1 . a2)` pair).
+;; `xa-obj-add-fn-attr-mod` over a function list, preserving order (`attr` may be one string or a list of them).
 (def xa-obj-add-fn-attr-fns (fns attr acc)
   (if (null fns)
     (reverse acc)
@@ -2109,7 +2109,7 @@
       (xa-obj-add-fn-attr-fns (cdr fns) attr
         (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f)
                 (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
-                (if (pairp attr) (cons (car attr) (cons (cdr attr) (xa-air-fn-attrs f))) (cons attr (xa-air-fn-attrs f))))
+                (if (pairp attr) (xa-append-fast attr (xa-air-fn-attrs f)) (cons attr (xa-air-fn-attrs f))))
               acc)))))
 ;; Canonical AIR function target attribute for target descriptor `td` (`"tgt-wasm"`, `"tgt-a64"`, `"tgt-win64"`, or `"tgt-x64-sysv"`).
 (def xa-tgt-air-attr (td)
