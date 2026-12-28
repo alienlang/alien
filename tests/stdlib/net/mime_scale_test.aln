@@ -95,12 +95,44 @@
 (def- headers ((n i64) (acc (list str))) -> str
   (if (fx= n 0) (string-join acc "") (headers (fx- n 1) (cons (cat "X-" (str n) ": v\r\n") acc))))
 
+;; True when s encodes to exactly 64 MiB and one more letter is refused, so an output-size precheck that is off by a
+;; single byte in either direction fails.
+(def- qp-exact-fit? ((s str)) -> bool
+  (and (match (m/qp-encode s) ((res/Ok e) (fx= (len e) 67108864)) (_ nil))
+       (match (m/qp-encode (cat s "x")) ((res/Err e) (equal e "mime: encoded output exceeds 67108864 bytes")) (_ nil))))
+
+;; Lines of 25 escaped bytes that take a soft break (78 bytes with it), and lines whose 26th byte, a letter before the
+;; CRLF, still fits in column 76 (also 78 bytes): the precheck may skip a whole line only in the first case.
+(def- qp-boundary? () -> bool
+  (let ((ff (rep (bytes-byte 255) 25)))
+    (and (qp-exact-fit? (cat (rep ff 860369) (rep "x" 79)))
+         (qp-exact-fit? (cat (rep (cat ff "b\r\n") 860370) "xxxx"))
+         ;; Input that ends with a full line: no 26th byte to look at and no final soft break.
+         (match (m/qp-encode (rep ff 860370)) ((res/Ok e) (fx= (len e) 67108857)) (_ nil)))))
+
+;; n columns of letters in lines that need no soft break, counting each CRLF as two.
+(def- letters ((n i64)) -> str (if (fx< n 76) (rep "x" n) (cat (rep "x" 74) "\r\n" (letters (fx- n 76)))))
+
+;; Repeats a line up to an encoded size of 64 MiB less a short unbroken rest, for lines whose soft breaks depend on the
+;; exact column at which a run of escapes starts and ends. A precheck that skips 25 bytes away from column 0, or 8 bytes
+;; past column 75, loses a soft break on every line and accepts too much.
+(def- qp-columns? ((lines (list str))) -> bool
+  (or (null lines)
+      (let* ((l (car lines)) (e (match (m/qp-encode l) ((res/Ok x) (len x)) (_ 1))) (n (fx/ 67108864 e)))
+        (and (qp-exact-fit? (cat (rep l n) (letters (fxmod 67108864 e)))) (qp-columns? (cdr lines))))))
+
 ;; The exact output-size precheck is linear: 22 MiB of 0xFF (66 MiB encoded) is refused before allocating.
 (def- ceilings? () -> bool !io
   (let* ((bin (rep (bytes-byte 255) 23068672))
          (start (sys-time-ns)) (r (m/qp-encode bin)) (ns (fx- (sys-time-ns) start))
          (fit (rep "x" 67108864)))
     (and (match r ((res/Err e) (fx>= (string-find e "encoded output exceeds" 0) 0)) (_ nil))
+         (qp-boundary?)
+         (let ((ff (rep (bytes-byte 255) 26)))
+           (qp-columns? (list (cat "a" ff (rep "x" 73) "\r\n") (cat "abc" ff (rep "x" 73) "\r\n")
+                              (cat (rep "x" 52) (rep (bytes-byte 255) 8) (rep "x" 74) "\r\n")
+                              ;; Escapes among letters, and blanks that end a line with and without room for the escape.
+                              (cat "=x" (bytes-byte 127) "=\ty \r\n" (rep "x" 74) "\t\r\n"))))
          (report "22 MiB QP output-size precheck" ns 2000000000)
          (report "32 MiB whitespace run decoded in linear time" (ws-run-ns (cat (rep " " 33554432) "x")) 2000000000)
          (report "64 offers x 1,000 parameters negotiated" (wide-negotiation-ns) 500000000)
