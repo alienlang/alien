@@ -14,6 +14,7 @@
 ;;;   ./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_edit.aln \
 ;;;       --out /tmp/edit_probe.json [--work DIR] [--bin-dir DIR] \
 ;;;       [--workload pulse_feed|alienpic|all] [--reps N]
+;;;   bench/touch/bench_clean_aot_edit.aln --self-check | --self-check-live [DIR] | --reload-check [DIR]
 
 (import sh :as sh)
 (import touch.inc_compile :as ic)
@@ -1160,10 +1161,17 @@
 
 ;; Exercise the actual C11 engine on both live edits and negative witnesses without requiring Gradle/SDK.
 (def- live-self-check ((dir str)) -> i64 (!exec !fs !fs-ro !io)
-  (let* ((env-cc (sh/getenv-or "CLANG" ""))
-         (clang (if (> (len env-cc) 0)
+  (let* ((env-opt (sh/getenv "CLANG"))
+         (env-cc (if (null env-opt) "" env-opt))
+         (explicit (if (null env-opt) nil (> (len env-cc) 0)))
+         (clang (if explicit
                   (if (= (byte env-cc 0) 47) (if (sh/exec-p env-cc) env-cc nil) (sh/which env-cc))
                   (sh/which "clang"))))
+    (if explicit
+      (if (null clang)
+        (error (cat "bench_clean_aot_edit: CLANG env var is explicitly set to a nonexistent or unexecutable path: " env-cc))
+        0)
+      nil)
     (if (null clang) (progn (print "[SKIP] live edit verifier: clang not found") 0)
       (let* ((_ (must-exec-to 15 (list "mkdir" "-p" dir) "prepare live edit check directory"))
              (bin (build-reload-verifier clang dir))
@@ -1173,13 +1181,19 @@
              (d-p (cat dir "/pulse_feed_delta.amdp")))
         (probe-amdp (car ws) dir bin t)
         (probe-amdp (cadr ws) dir bin t)
-        ;; Negative witnesses: wrong baseline text, wrong edited text, and corrupted target must fail closed.
+        ;; Negative witnesses: wrong baseline, wrong edited, stale original text, and same-length flipped-byte target must fail closed.
         (if (= (execresult-status (run-exec-to 20 (list bin b-p t-p d-p "wrong baseline" "PulseEdit 0" "--full-poison"))) 7) 0
           (error "bench_clean_aot_edit: reload host accepted wrong baseline witness"))
         (if (= (execresult-status (run-exec-to 20 (list bin b-p t-p d-p "Pulse 0" "wrong edited" "--full-poison"))) 12) 0
           (error "bench_clean_aot_edit: reload host accepted wrong edited witness"))
-        (if (= (execresult-status (run-exec-to 20 (list bin b-p b-p d-p "Pulse 0" "PulseEdit 0" "--full-poison"))) 4) 0
-          (error "bench_clean_aot_edit: reload host accepted mismatched target bytecode"))
+        (if (= (execresult-status (run-exec-to 20 (list bin b-p t-p d-p "Pulse" "Edit" "--full-poison"))) 12) 0
+          (error "bench_clean_aot_edit: reload host accepted stale original text witness"))
+        (let* ((t-txt (read-file t-p))
+               (bad-t-p (cat dir "/pulse_feed_target_flipped.ambc"))
+               (_ (write-file bad-t-p
+                    (cat (if (= (byte t-txt 0) 88) "Y" "X") (sub t-txt 1 (len t-txt))))))
+          (if (= (execresult-status (run-exec-to 20 (list bin b-p bad-t-p d-p "Pulse 0" "PulseEdit 0" "--full-poison"))) 4) 0
+            (error "bench_clean_aot_edit: reload host accepted same-length flipped-byte target witness")))
         (print "[PASS] live edit verifier: PulseFeed and AlienPic")
         0))))
 
@@ -1195,5 +1209,5 @@
        (live-self-check (cadr args)))
       (t (let ((opts (parse-cli args (make-probeopts "" "" "" "all" 5 180 90))))
            (if (equal (probeopts-out-path opts) "")
-             (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N] or --self-check[-live]") 2)
+             (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N] or --self-check or --self-check-live [DIR] or --reload-check [DIR]") 2)
              (run-edit-probe opts)))))))

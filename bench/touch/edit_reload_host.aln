@@ -116,7 +116,7 @@
 (def- has ((s str) (needle str)) -> bool
   (and (> (len needle) 0) (>= (string-find s needle 0) 0)))
 
-;; Ignore occurrences of original text inside the edited literal ("Europa Live" contains "Europa").
+;; Ignore an occurrence of original text only when it starts an occurrence of the edited literal ("Europa Live" starts with "Europa"), skipping past that literal; any other occurrence is stale.
 (def- stale-text? ((s str) (orig str) (edit str) (pos i64)) -> bool
   (if (= (len orig) 0) nil
     (let ((i (string-find s orig pos)))
@@ -134,6 +134,19 @@
     (and (= (apply-delta (Input-ptr b) (Input-size b) (Input-ptr d) (Input-size d) out 4194304 n) 0)
          (= (ffi-read-u64 n 0) (len target))
          (equal (ffi-read-str out (len target)) target))))
+
+;; Check every byte of the 64-byte guard past the target kept its poison; any write past the target end fails.
+(def- guard-intact-loop ((out int) (n i64) (i i64) (count-val i64)) -> bool !ffi
+  (cond
+    ((>= i count-val) t)
+    ((= (ffi-read-u8 out (+ n i)) 255)
+     (guard-intact-loop out n (+ i 1) count-val))
+    (t nil)))
+
+;; Guard span is the 64 bytes past the target end, clipped to the 4 MiB scratch capacity.
+(def- guard-intact? ((out int) (n i64)) -> bool !ffi
+  (let ((avail (if (> n 4194304) 0 (- 4194304 n))))
+    (guard-intact-loop out n 0 (if (> avail 64) 64 avail))))
 
 ;; Run a diff reload, including its synchronous measure rounds.
 (def- reload ((w Work) (app int) (bc int) (n i64)) -> i64 !ffi
@@ -193,6 +206,8 @@
            ((not (= (reload w app out (ffi-read-i64-fx len-out 0)) 2)) 10)
            ((not (= (commit w app) 0)) 11)
            ((not (= (clock-read clock end) 0)) 13)
+           ;; Guard bytes sit outside the clock window: any overrun write past the target end fails here with 14.
+           ((not (guard-intact? out (len (Work-target w)))) 14)
            ((not (and (valid-ts? a) (valid-ts? mid) (valid-ts? end))) 13)
            ((let ((patch (patch-text w)))
               (or (not (equal (ffi-read-str out (len (Work-target w))) (Work-target w)))

@@ -119,12 +119,16 @@
          (live-fx (sh/exec-cmd (list "timeout" "--kill-after=5" "180" "./build/alien-run" "--no-cache" "--lib-dir" "lib" "--strict-types"
                                      "bench/touch/bench_clean_aot_edit.aln" "--self-check-live") ""))
          (_ (if (> (len (at live-fx 1)) 0) (print (at live-fx 1)) nil))
-         (_ (if (> (len (at live-fx 2)) 0) (print-err (at live-fx 2)) nil)))
+         (_ (if (> (len (at live-fx 2)) 0) (print-err (at live-fx 2)) nil))
+         (live-skipped (>= (string-find (at live-fx 1) "[SKIP] live edit verifier: clang not found" 0) 0)))
     (if (and ok-svgs ok-canon ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0)
              (= (at fixtures 0) 0) (= (at merge-fx 0) 0) (= (at edit-fx 0) 0) (= (at live-fx 0) 0)
              (or (>= (string-find (at live-fx 1) "[PASS] live edit verifier: PulseFeed and AlienPic" 0) 0)
-                 (>= (string-find (at live-fx 1) "[SKIP] live edit verifier: clang not found" 0) 0)))
-      (progn (print "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475), clean-AOT fixtures and live host/prototype checks OK") 0)
+                 live-skipped))
+      (progn (print (if live-skipped
+                      "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475), clean-AOT fixtures and live host/prototype checks SKIPPED (no clang)"
+                      "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475), clean-AOT fixtures and live host/prototype checks OK"))
+             0)
       (progn (print-err (cat "[FAIL] test_touch_bench_charts: svgs=" (str ok-svgs)
                              " canon=" (str ok-canon)
                              " no_stale=" (str ok-no-stale) " th475=" (str ok-th) " fp=" (str ok-fp)
