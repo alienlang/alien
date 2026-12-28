@@ -1600,6 +1600,12 @@
       "tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_cmap.aln"
       "tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_roundtrip.aln"
       "tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_synthetic.aln"
+      "tests/media/exif/preview_mods/progressive_budgets_work_borders.aln"
+      "tests/media/exif/preview_mods/progressive_budgets_work_preview.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/restart_markers_entropy.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/restart_markers_headers.aln"
+      "tests/media/png_rows_mods/formats_streams_formats.aln"
+      "tests/media/png_rows_mods/formats_streams_streams.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

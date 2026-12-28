@@ -1,0 +1,46 @@
+;;; tests/media/png_rows_mods/formats_streams_streams.aln -- Long IDAT streams, far matches, and small-window decoder coverage.
+
+(module png_rows_mods.formats_streams_streams
+  (import result :as res)
+  (import deflate :as defl)
+  (import png_rows :as pr)
+  (import media_mutant_helpers :as mh)
+  (import png_rows_mods.support
+    :only (check err-text each chunk png-of raw-of rep stored wide-il full same all-turns least))
+  (export test-streams)
+
+  ;; One RGB image of 517 pixels per row from stream z, turned by a half.
+  (def- one-stream ((z str) (h i64) (cut i64) (tag str)) -> i64 (!io)
+    (let ((p (png-of 517 h 8 2 nil z cut nil))) (same p (full p tag) 64 37 3 tag)))
+
+  ;; Rows of 16,001 bytes that repeat the noise of two rows before, 32,002 bytes back; every filter byte is 0.
+  (def- far-rows ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len v)) v
+      (far-rows (u8-vec-set v i (cond ((fx= (fxmod i 16001) 0) 0) ((fx>= i 32002) (u8-vec-ref v (fx- i 32002))) (t (fxand (fxshr (mh/lcg (fx* i 7919)) 11) 255)))) (fx+ i 1))))
+
+  ;; Streams longer than the window, in IDAT chunks of many sizes, with every block type and compression level.
+  (def test-streams () -> i64 (!io)
+    (let* ((w 517) (h 301) (raw (raw-of w h 8 2 0 nil 255)) (hd (cat (bytes-byte 120) (bytes-byte 156))))
+      (check (fx> (len raw) 400000) "the stream is longer than three windows")
+      (each '(1 6 9) (lambda ((lv i64)) -> i64 (progn (each '(0 13 61 64 65 127 600 4096 65536) (lambda ((cut i64)) -> i64 (progn (one-stream (defl/zlib-compress-level raw lv) h cut (cat "level " (str lv) " cut " (str cut)))))))))
+      (each '(1000 32768 65535) (lambda ((k i64)) -> i64 (progn (each '(0 5 4096 70000) (lambda ((cut i64)) -> i64 (progn (one-stream (stored raw k hd) h cut (cat "stored " (str k) " cut " (str cut)))))))))
+      ;; Matches from nearly a whole window back.
+      (let* ((g (bytes-from-tvec (far-rows (u8-vec-make (fx* 40 16001) 0) 0) 0 (fx* 40 16001))) (p (png-of 16000 40 8 0 nil (defl/zlib-compress g) 4096 nil)))
+        (check (fx< (len p) 60000) "the far matches are used") (same p (full p "far matches") 50 40 1 "far matches")
+        ;; The window reaches back that far, so the fast decoder reads it all: the bytes and one dynamic block.
+        (let ((k (least (lambda ((n i64)) -> bool (res/ok-p (pr/png-rows-thumb p (wide-il) 50 40 1 n))) 0 100000000)))
+          (check (fx<= (fx- k (len g)) 60928) (cat "far matches cost one block, " (str (fx- k (len g)))))))
+      ;; Empty chunks between the others.
+      (let* ((z (defl/zlib-compress raw)) (e (chunk "IDAT" "")) (p (png-of w h 8 2 (list e e (chunk "IDAT" (sub z 0 1)) e) (sub z 1 (len z)) 5000 (list e))))
+        (same p (full p "empty chunks") 64 37 3 "empty chunks"))
+      ;; A window smaller than the image goes to the standard decoder: stored blocks, then Huffman blocks with short distances.
+      (let ((small (cat (bytes-byte 8) (bytes-byte 29))) (flat (rep (cat (bytes-byte 0) (rep "abcdefg" 73 nil) "abcdef") 900 nil)))
+        (one-stream (stored raw 65535 small) h 4096 "small window, stored")
+        (let ((p (png-of 517 301 8 2 nil (stored (sub raw 0 (fx- (len raw) 1552)) 65535 small) 4096 nil)))
+          (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 100000000)) "png: decompressed scanline byte count mismatch") "small window, one row missing"))
+        (let* ((z (defl/zlib-compress flat)) (p (png-of 517 900 8 0 nil (cat (bytes-byte 88) (bytes-byte 9) (sub z 2 (len z))) 50 nil))) (same p (full p "8 KiB window") 60 60 8 "8 KiB window")))
+      ;; Rows longer than the window, and a single row, column and pixel.
+      (let* ((r (raw-of 20001 5 16 6 1 nil 255)) (p (png-of 20001 5 16 6 nil (defl/zlib-compress-level r 1) 4096 nil))) (same p (full p "wide") 300 3 1 "wide") (same p (full p "wide") 3 300 7 "wide"))
+      (each (list (cons 1 1) (cons 1 300) (cons 300 1)) (lambda ((d (pair i64 i64))) -> i64 (progn (let* ((a (car d)) (b (cdr d)) (p (png-of a b 8 6 nil (defl/zlib-compress (raw-of a b 8 6 0 nil 255)) 0 nil))) (all-turns p (full p "thin") 1 (cat "thin " (str a)))))))
+      0))
+)

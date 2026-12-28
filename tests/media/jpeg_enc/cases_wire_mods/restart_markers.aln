@@ -1,77 +1,19 @@
 ;;; tests/media/jpeg_enc/cases_wire_mods/restart_markers.aln -- JPEG segment order, byte stuffing, and restart-marker scanning.
 
 (module jpeg_enc.cases_wire_mods.restart_markers
-  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_wire_mods.restart_markers_headers :as headers)
+  (import jpeg_enc.cases_wire_mods.restart_markers_entropy :as entropy)
   (export be16 parse-headers scan-entropy)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Test 5: Dedicated marker parser & restart wire-contract tests
-  ;; ---------------------------------------------------------------------------
+  ;; Reads a big-endian 16-bit value.
+  (def be16 ((s str) (p i64)) -> i64 (headers/be16 s p))
 
-  ;; Reads big-endian 16-bit int from str s at offset p.
-  (def be16 ((s str) (p i64)) -> i64
-    (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
-
-  ;; Parses JPEG headers from pos=2 until SOS payload start, verifying SOI->APP0->DQT->SOF0->[DRI]->DHT->SOS order.
+  ;; Parses JPEG headers until SOS.
   (def parse-headers ((s str) (p i64) (n i64) (stage i64) (dri-val i64)) -> (values i64 i64)
-    (if (fx>= (fx+ p 2) n)
-      (error "parse-headers: truncated before SOS")
-      (let ((b0 (byte s p))
-            (mk (byte s (fx+ p 1))))
-        (h/chk (fx= b0 255) "expected 0xFF marker prefix")
-        (let ((seg-len (be16 s (fx+ p 2))))
-          (h/chk (fx>= seg-len 2) "segment length >= 2")
-          (cond
-            ((fx= mk 224)
-             (h/chk (fx= stage 0) "APP0 must follow SOI")
-             (parse-headers s (fx+ p (fx+ 2 seg-len)) n 1 dri-val))
-            ((fx= mk 219)
-             (h/chk (or (fx= stage 1) (fx= stage 2)) "DQT ordering")
-             (parse-headers s (fx+ p (fx+ 2 seg-len)) n 2 dri-val))
-            ((fx= mk 192)
-             (h/chk (fx= stage 2) "SOF0 must follow DQT")
-             (parse-headers s (fx+ p (fx+ 2 seg-len)) n 3 dri-val))
-            ((fx= mk 221)
-             (h/chk (fx= stage 3) "DRI must follow SOF0")
-             (parse-headers s (fx+ p (fx+ 2 seg-len)) n 4 (be16 s (fx+ p 4))))
-            ((fx= mk 196)
-             (h/chk (or (fx= stage 3) (fx= stage 4) (fx= stage 5)) "DHT ordering")
-             (parse-headers s (fx+ p (fx+ 2 seg-len)) n 5 dri-val))
-            ((fx= mk 218)
-             (h/chk (fx= stage 5) "SOS must follow DHT")
-             (values (fx+ p (fx+ 2 seg-len)) dri-val))
-            (t (error (cat "unexpected marker 0x" (str mk)))))))))
+    (headers/parse-headers s p n stage dri-val))
 
-  ;; Scans entropy data from sos-start to EOI, checking stuffing, RST0..RST7 mod-8 cycle, and FF 00 FF D0 witness.
-  ;; Returns (values rst-count saw-ff00ffd0 first-rst-pos).
-  (def scan-entropy ((s str) (p i64) (n i64) (rst-cnt i64) (exp-rst i64)
-                      (saw-w bool) (first-rst i64)) -> (values i64 bool i64)
-    (if (fx>= p n)
-      (error "scan-entropy: missing EOI")
-      (let ((b (byte s p)))
-        (cond
-          ((not (fx= b 255))
-           (scan-entropy s (fx+ p 1) n rst-cnt exp-rst saw-w first-rst))
-          ((fx>= (fx+ p 1) n) (error "scan-entropy: trailing bare 0xFF"))
-          (t
-           (let ((m (byte s (fx+ p 1))))
-             (cond
-               ((fx= m 0)
-                (let ((is-w (and (fx= rst-cnt 0) (fx<= (fx+ p 4) n)
-                                 (fx= (byte s (fx+ p 2)) 255) (fx= (byte s (fx+ p 3)) 208))))
-                  (scan-entropy s (fx+ p 2) n rst-cnt exp-rst (or saw-w is-w) first-rst)))
-               ((and (fx>= m 208) (fx<= m 215))
-                (h/chk (fx= m (fx+ 208 exp-rst)) "RST marker mod-8 sequence")
-                (let ((fr (if (fx< first-rst 0) p first-rst)))
-                  (scan-entropy s (fx+ p 2) n (fx+ rst-cnt 1) (fxand (fx+ exp-rst 1) 7) saw-w fr)))
-               ((fx= m 217)
-                (h/chk (fx= (fx+ p 2) n) "EOI must be final 2 bytes")
-                (if (fx>= p 2)
-                  (let ((pm (byte s (fx- p 1)))
-                        (pp (byte s (fx- p 2))))
-                    (h/chk (not (and (fx= pp 255) (fx>= pm 208) (fx<= pm 215))) "no trailing RST before EOI"))
-                  0)
-                (values rst-cnt saw-w first-rst))
-               (t (error (cat "unexpected marker inside entropy: " (str m)))))))))))
-
+  ;; Scans entropy data to EOI.
+  (def scan-entropy ((s str) (p i64) (n i64) (rst-cnt i64) (exp-rst i64) (saw-w bool) (first-rst i64))
+    -> (values i64 bool i64)
+    (entropy/scan-entropy s p n rst-cnt exp-rst saw-w first-rst))
 )

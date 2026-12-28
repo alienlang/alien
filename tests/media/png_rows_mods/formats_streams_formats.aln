@@ -1,0 +1,39 @@
+;;; tests/media/png_rows_mods/formats_streams_formats.aln -- Colour type, bit depth, tRNS, and palette edge coverage.
+
+(module png_rows_mods.formats_streams_formats
+  (import deflate :as defl)
+  (import png_geom :as pg)
+  (import media_decode_core :as mdc)
+  (import png_rows_mods.support
+    :only (check err-text each chunk png-of raw-of fill-str rep plte trns wide-ml full rows same all-turns))
+  (export test-formats)
+
+  ;; One w x 59 image of colour type ct and depth bd in every orientation.
+  (def- one-format ((ct i64) (bd i64) (pre (list str)) (cut i64)) -> i64 (!io)
+    (let* ((tag (cat "ct" (str ct) " bd" (str bd) (if (null pre) "" " +") " cut " (str cut))) (w (fx+ 67 bd)) (h 59)
+           (p (png-of w h bd ct pre (defl/zlib-compress-level (raw-of w h bd ct 1 nil 255) (fx+ 1 (fxmod cut 9))) cut nil)) (f (full p tag)))
+      (all-turns p f 1 tag) (same p f 4096 4096 1 tag) (same p f 4096 4096 6 tag)
+      ;; The first row has no row above it, whatever its filter type.
+      (each '(2 3 4)
+        (lambda ((f0 i64)) -> i64
+          (let ((q (png-of w 3 bd ct pre (defl/zlib-compress (raw-of w 3 bd ct f0 nil 255)) 0 nil)) (tag1 (cat tag " first filter " (str f0))))
+            (same q (full q tag1) 4096 4096 1 tag1))))))
+
+  ;; Every colour type and depth, with and without tRNS, in every orientation; IDAT chunk sizes and levels change along the way.
+  (def test-formats () -> i64 (!io)
+    (let* ((key (lambda ((n i64)) -> (list str) (list (chunk "tRNS" (rep (cat (bytes-byte 0) (bytes-byte 1)) n nil))))))
+      (each '(1 2 4 8 16) (lambda ((bd i64)) -> i64 (progn (one-format 0 bd nil (fx+ bd 60)) (one-format 0 bd (funcall key 1) 7))))
+      (each '(1 2 4 8) (lambda ((bd i64)) -> i64 (progn (one-format 3 bd (list (plte (fxshl 1 bd))) 97) (one-format 3 bd (list (plte (fxshl 1 bd)) (trns (fxshl 1 (fx- bd 1)))) 1))))
+      (each '(8 16) (lambda ((bd i64)) -> i64 (progn (one-format 2 bd nil 0) (one-format 2 bd (funcall key 3) 2) (one-format 4 bd nil 3) (one-format 6 bd nil 600))))
+      ;; A palette shorter than the depth allows: its last entry is fine, the next index is an error on both paths.
+      (each '(1 2 4 8) (lambda ((bd i64)) -> i64 (progn (let* ((n (if (fx= bd 1) 1 (fx- (fxshl 1 bd) 1))) (raw (fill-str (fx* 9 (fx+ 1 (pg/raw-row-bytes 21 3 bd))) 0))
+               (last (cat (sub raw 0 (fx- (len raw) 1)) (bytes-byte (fxshl (fx- n 1) (fx- 8 bd))))) (over (cat (sub raw 0 (fx- (len raw) 1)) (bytes-byte (fxshl n (fx- 8 bd)))))
+               (mk (lambda ((r str)) -> str (png-of (if (fx= bd 8) 21 (fx+ 1 (fx* (fx/ 20 (fx/ 8 bd)) (fx/ 8 bd)))) 9 bd 3 (list (plte n)) (defl/zlib-compress r) 0 nil)))
+               (raw1 (fx* 9 (fx+ 1 (pg/raw-row-bytes (if (fx= bd 8) 21 (fx+ 1 (fx* (fx/ 20 (fx/ 8 bd)) (fx/ 8 bd)))) 3 bd)))))
+          (check (fx= raw1 (len raw)) "palette edge row length")
+          (same (funcall mk last) (full (funcall mk last) "last index") 5 5 1 (cat "last index bd" (str bd)))
+          (check (equal (err-text (rows (funcall mk over) 5 5 1)) "png: palette index out of range") (cat "index past the palette bd" (str bd)))
+          (check (equal (err-text (mdc/decode-image-raster-limits-only (funcall mk over) (wide-ml))) "png: palette index out of range")
+                 (cat "index past the palette, full, bd" (str bd)))))))
+      0))
+)

@@ -1,0 +1,75 @@
+;;; tests/media/exif/preview_mods/progressive_budgets_work_preview.aln -- Work-budget sharing and preview admission slices.
+
+(module exif.preview_mods.progressive_budgets_work_preview
+  (export progressive-work-preview? progressive-preview-slice?)
+  (import result :as res)
+  (import media_tile :as mt)
+  (import exif.fixtures
+    :only (rep-byte unhex mk-tiff mk-jpeg-seg mk-exif-app1 mk-solid-jpeg mk-solid-progressive
+           mk-refined-progressive))
+  (import exif.preview_mods.fixtures :only (preview-tiff expects-primary? expects-preview?))
+  (import exif.preview_mods.progressive_budgets_admission :only (work-limits))
+
+  ;; A progressive primary can fit the memory now and still run out of work, so its worst case must not keep
+  ;; the whole budget from a good preview. The 48 MP photo has 36 scans and loses at the default limits.
+  ;; The smaller photo shows the preview at 12M and 16M units, where the primary alone loses at 16M, and it
+  ;; shows the primary again at 20M. At 19M the primary fits on its own but not beside the preview's slice,
+  ;; which is what stops the two decodes from spending the caller's budget twice. A missing preview costs
+  ;; only the header scan at that same limit, and a damaged one still leaves the primary its old result at 20M.
+  ;; A primary that fails the full admission on resize memory keeps that error too, rather than a work error.
+  (def progressive-work-preview? ((lim mt/TileLimits)) -> bool
+    (let* ((preview (mk-solid-jpeg 640 480 "" ""))
+           (main (mk-solid-progressive 4096 3072 (mk-exif-app1 (preview-tiff preview t 1 1))))
+           (sos (string-find preview (unhex "ffda") 0))
+           (bad (cat (sub preview 0 (fx+ sos 10)) (unhex "00ffd9")))
+           (hurt (mk-solid-progressive 4096 3072 (mk-exif-app1 (preview-tiff bad t 1 1))))
+           (big-preview (mk-solid-jpeg 1200 900 "" ""))
+           (big (mk-refined-progressive 8000 6000 (mk-exif-app1 (preview-tiff big-preview t 1 1))))
+           (wide (mk-solid-jpeg 900 675 "" ""))
+           (wide-sos (string-find wide (unhex "ffda") 0))
+           (tight (mk-solid-progressive 4000 3000 (mk-exif-app1 (preview-tiff (cat (sub wide 0 (fx+ wide-sos 10)) (unhex "00ffd9")) t 1 1)))))
+      (and (expects-preview? main preview 640 480 nil (work-limits 12000000))
+           (match (mt/media-decode-thumbnail-meta main 640 480 nil (work-limits 16000000))
+             ((res/Err e) (equal e "jpeg: work budget exceeded"))
+             ((res/Ok _) nil))
+           (expects-preview? main preview 640 480 nil (work-limits 16000000))
+           (res/ok-p (mt/media-decode-thumbnail-meta main 640 480 nil (work-limits 19000000)))
+           (expects-preview? main preview 640 480 nil (work-limits 19000000))
+           (expects-primary? main 640 480 nil t (work-limits 20000000))
+           (expects-primary? (mk-solid-progressive 4096 3072 "") 640 480 nil t (work-limits 19000000))
+           (expects-primary? hurt 640 480 nil t (work-limits 20000000))
+           (match (mt/media-decode-thumbnail-meta big 1200 900 nil lim)
+             ((res/Err e) (equal e "jpeg: work budget exceeded"))
+             ((res/Ok _) nil))
+           (expects-preview? big big-preview 1200 900 nil lim)
+           (expects-primary? tight 900 675 nil t (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 3000000 13000000 nil)))))
+
+  ;; True when the main image alone runs out of work, so only the preview's slice can answer the call.
+  (def- primary-work-error? ((data str) (w i64) (h i64) (turn bool) (lim mt/TileLimits)) -> bool
+    (match (mt/media-decode-thumbnail-meta data w h turn lim)
+      ((res/Err e) (equal e "jpeg: work budget exceeded"))
+      ((res/Ok _) nil)))
+
+  ;; Admission refuses the cut 16000x12000 preview before any slice is taken, so the default limits still
+  ;; show the main photo. The padded 320x240 photo puts framing exactly at the end of its share: because the
+  ;; probe doesn't fit beside it, 590,391 units can't do worse than 590,390. Dropping the resize or rotation
+  ;; term from the slice breaks the last two calls, whose previews then fail their own admission.
+  (def progressive-preview-slice? ((lim mt/TileLimits)) -> bool
+    (let* ((huge0 (mk-solid-jpeg 16000 12000 "" ""))
+           (hsos (string-find huge0 (unhex "ffda") 0))
+           (huge (cat (sub huge0 0 (fx+ hsos 10)) (unhex "00ffd9")))
+           (small (mk-solid-jpeg 320 240 (mk-jpeg-seg 254 (rep-byte 0 23000 (strbuf-new 23000))) ""))
+           (padded (mk-solid-progressive 320 240 (cat (rep-byte 255 98 (strbuf-new 98))
+                                                      (mk-exif-app1 (preview-tiff small t 1 1)))))
+           (preview (mk-solid-jpeg 1200 900 "" ""))
+           (big (mk-refined-progressive 8000 6000 (mk-exif-app1 (preview-tiff preview t 1 1))))
+           (rot (mk-refined-progressive 7000 5250 (mk-exif-app1 (preview-tiff preview t 6 6))))
+           (ref6 (mk-solid-jpeg 1200 900 (mk-exif-app1 (mk-tiff t 8 6 3 1)) "")))
+      (and (expects-primary? (mk-refined-progressive 3200 2400 (mk-exif-app1 (preview-tiff huge t 1 1))) 1500 1125 nil t lim)
+           (expects-primary? padded 320 240 nil t (work-limits 590390))
+           (expects-primary? padded 320 240 nil t (work-limits 590391))
+           (primary-work-error? big 1100 825 nil lim)
+           (expects-preview? big preview 1100 825 nil lim)
+           (primary-work-error? rot 1200 1200 t lim)
+           (expects-preview? rot ref6 1200 1200 t lim))))
+)

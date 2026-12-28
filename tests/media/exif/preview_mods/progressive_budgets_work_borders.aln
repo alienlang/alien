@@ -1,0 +1,28 @@
+;;; tests/media/exif/preview_mods/progressive_budgets_work_borders.aln -- Exact work-unit borders for preview attempts before slicing.
+
+(module exif.preview_mods.progressive_budgets_work_borders
+  (export progressive-budget-borders?)
+  (import result :as res)
+  (import media_tile :as mt)
+  (import exif.fixtures :only (unhex mk-exif-app1 mk-solid-jpeg mk-solid-progressive))
+  (import exif.preview_mods.fixtures :only (preview-tiff replace-at expects-primary?))
+  (import exif.preview_mods.progressive_budgets_admission :only (work-limits))
+
+  ;; One work unit below a border the thumbnail loses, and at the border the main image returns unchanged.
+  (def- progressive-border? ((data str) (work i64)) -> bool
+    (and (res/err-p (mt/media-decode-thumbnail-source data 640 480 nil t (work-limits (fx- work 1))))
+         (expects-primary? data 640 480 nil t (work-limits work))))
+
+  ;; Exact borders for the same 4096x3072 photo pin every charge that a preview attempt takes before its slice.
+  ;; Dropping any one of them moves its border down, so the call one unit below it would wrongly succeed:
+  ;; refused framing without an end marker, a failed probe at height zero, a good probe with the wrong
+  ;; shape, and the header span scan when there is no preview at all.
+  (def progressive-budget-borders? () -> bool
+    (let* ((preview (mk-solid-jpeg 640 480 "" ""))
+           (sof (string-find preview (unhex "ffc0") 0))
+           (with (lambda ((p str)) -> str (mk-solid-progressive 4096 3072 (mk-exif-app1 (preview-tiff p t 1 1))))))
+      (and (progressive-border? (funcall with (sub preview 0 (fx- (len preview) 2))) 18664810)
+           (progressive-border? (funcall with (replace-at preview (fx+ sof 5) (unhex "0000"))) 18933888)
+           (progressive-border? (funcall with (mk-solid-jpeg 800 480 "" "")) 18674374)
+           (progressive-border? (mk-solid-progressive 4096 3072 "") 18627058))))
+)
