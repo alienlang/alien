@@ -1,0 +1,320 @@
+;;; QUIC packet protection cases for win64_crypto_mac_kdf_parity_test.aln: AEAD, header protection, key schedule and packets.
+;;; The keys, masks and packets of RFC 9001 Appendix A.1, A.2 and A.5 are published. The other packets come from an AES, GCM,
+;;; ChaCha20-Poly1305 and HKDF written in Python for this suite, which reproduces those published ones. Every refused packet
+;;; is a valid one with a single change, and where the rule comes after the tag check, the tag is right for the changed packet.
+;;; The packet at number offset 0 was searched for: without the rule against that offset, its tag is right.
+
+(import acr_quic_crypto :as q)
+(import cmk_show :as w)
+
+;; Suite numbers of TLS 1.3, written out so that a wrong constant in the library shows.
+(def- aes128 () -> i64 4865)
+(def- aes256 () -> i64 4866)
+(def- chacha () -> i64 4867)
+
+;; Traffic secret of each suite: the client Initial secret of A.1, 48 pattern bytes, and the secret of A.5.
+(def- secret ((c i64)) -> str
+  (cond ((fx= c 4865) (w/raw "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")) ((fx= c 4866) (w/pat 48)) (t (w/raw "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"))))
+
+;; Key, nonce and header protection key of each suite.
+(def- key ((c i64)) -> str
+  (cond ((fx= c 4865) (w/raw "1f369613dd76d5467730efcbe3b1a22d")) ((fx= c 4866) (w/raw "95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68")) (t (w/raw "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"))))
+(def- iv ((c i64)) -> str
+  (cond ((fx= c 4865) (w/raw "fa044b2f42a3fd3b46fb255c")) ((fx= c 4866) (w/raw "a8d8316bf5bb0bbfa74cbf17")) (t (w/raw "e0459b3474bdd0e44a41c144"))))
+(def- hp ((c i64)) -> str
+  (cond ((fx= c 4865) (w/raw "9f50449e04a0e810283a1e9933adedd2")) ((fx= c 4866) (w/raw "307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5")) (t (w/raw "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"))))
+
+;; Connection numbers, the header protection sample of A.2, a message, and hex of a list of keys.
+(def- dcid () -> str (w/raw "8394c8f03e515708"))
+(def- scid () -> str (w/raw "f067a5502a4262b5"))
+(def- sample () -> str (w/raw "d1b1c98dd7689fb8ec11d242b123dc9b"))
+(def- msg () -> str "attack at dawn, or a little later")
+(def- joined ((ks (list str))) -> str (if (null (cdr ks)) (w/hex (car ks)) (cat (w/hex (car ks)) " " (joined (cdr ks)))))
+
+;; Results of calls that raise for a key, block or suite that they do not take.
+(def- ecb128 ((k str) (b str)) -> str !try (w/tried (lambda () -> str (q/aes128-ecb-block k b))))
+(def- ecb256 ((k str) (b str)) -> str !try (w/tried (lambda () -> str (q/aes256-ecb-block k b))))
+(def- mask-for ((c i64) (k str)) -> str !try (w/tried (lambda () -> str (q/quic-hp-mask-for c k (sample)))))
+(def- sealed ((c i64) (k str) (n str)) -> str !try (w/tried (lambda () -> str (q/quic-aead-seal c k n "aad" (msg)))))
+
+;; Single AES blocks of FIPS 197 Appendix C, header protection masks, and keys, blocks and suites that are refused.
+(def- block-cases () -> str !try
+  (let ((block (w/raw "00112233445566778899aabbccddeeff")) (k16 (w/raw "000102030405060708090a0b0c0d0e0f")) (k32 (w/raw "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+        (no128 "raised acr_quic_crypto: AES-128-ECB requires 16-byte key and block") (no256 "raised acr_quic_crypto: AES-256-ECB requires 32-byte key and 16-byte block"))
+    (cat
+      (w/check "aes-128 block" (ecb128 k16 block) "ok 69c4e0d86a7b0430d8cdb78070b4c55a")
+      (w/check "aes-128 key 15 bytes" (ecb128 (w/cut k16 1) block) no128)
+      (w/check "aes-128 key 17 bytes" (ecb128 (cat k16 "x") block) no128)
+      (w/check "aes-128 block 15 bytes" (ecb128 k16 (w/cut block 1)) no128)
+      (w/check "aes-128 block 17 bytes" (ecb128 k16 (cat block "x")) no128)
+      (w/check "aes-256 block" (ecb256 k32 block) "ok 8ea2b7ca516745bfeafc49904b496089")
+      (w/check "aes-256 key 31 bytes" (ecb256 (w/cut k32 1) block) no256)
+      (w/check "aes-256 key 33 bytes" (ecb256 (cat k32 "x") block) no256)
+      (w/check "aes-256 block 15 bytes" (ecb256 k32 (w/cut block 1)) no256)
+      (w/check "aes-256 block 17 bytes" (ecb256 k32 (cat block "x")) no256)
+      (w/check "mask aes-128 of RFC 9001 A.2" (w/hex (q/aes128-hp-mask (hp (aes128)) (sample))) "437b9aec36")
+      (w/check "mask aes-256" (w/hex (q/aes256-hp-mask (hp (aes256)) (sample))) "fc563c7612")
+      (w/check "mask by 16-byte key" (w/hex (q/quic-hp-mask (hp (aes128)) (sample))) "437b9aec36")
+      (w/check "mask by 32-byte key" (w/hex (q/quic-hp-mask (hp (chacha)) (sample))) "fef143a416")
+      (w/check "mask for suite aes-128" (mask-for (aes128) (hp (aes128))) "ok 437b9aec36")
+      (w/check "mask for suite aes-256" (mask-for (aes256) (hp (aes256))) "ok fc563c7612")
+      (w/check "mask for suite chacha20" (mask-for (chacha) (hp (chacha))) "ok fef143a416")
+      (w/check "mask for suite 0x1304" (mask-for 4868 (hp (chacha))) "raised acr_quic_crypto: unsupported header protection suite"))))
+
+;; Opened message, or nil. A change that makes a refusal raise is wrong, too.
+(def- open ((c i64) (k str) (n str) (aad str) (b str)) -> str !try (w/attempt (lambda () -> str (w/bytes-or-nil (q/quic-aead-open c k n aad b)))))
+
+;; What opening the sealed message of suite c gives when byte i of it, of the key, of the nonce or of the aad is changed.
+(def- open-cases ((name str) (c i64) (ct str)) -> str !try
+  (let ((nonce (w/pat 12)))
+    (cat
+      (w/check (cat name " open") (open c (key c) nonce "aad" ct) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check (cat name " open tag changed") (open c (key c) nonce "aad" (w/flip ct (fx- (len ct) 1))) "nil")
+      (w/check (cat name " open text changed") (open c (key c) nonce "aad" (w/flip ct 0)) "nil")
+      (w/check (cat name " open aad changed") (open c (key c) nonce "aae" ct) "nil")
+      (w/check (cat name " open nonce changed") (open c (key c) (w/flip nonce 11) "aad" ct) "nil")
+      (w/check (cat name " open key changed") (open c (w/flip (key c) 0) nonce "aad" ct) "nil")
+      (w/check (cat name " open 15 bytes") (open c (key c) nonce "aad" (w/rep 15 0)) "nil"))))
+
+;; The three packet AEADs with their limits of key and nonce.
+(def- aead-cases () -> str !try
+  (let ((nonce (w/pat 12)) (c128 "c8c56ca78982d681ddea8b61a1016bcbf2e2b6aebaa96dbaead897f247b2b427ccd7132cda8391b618f525b83fbd63481f") (c256 "9f8c4c767bea585da76b5de013c88e3a05e9c3fdea2572c8e14e674bb592945ba13eb5b0836447d4fe4312e877b0a3ecb0")
+        (cc "45ef599ea1ef47f625a0db2e65abdfeef54d02cf723247e8dd62ee13211fc119be5dd1e68aa296d54f7c9b75431732ac53") (no128 "raised AES-128-GCM requires a 16-byte key and a 12-byte nonce")
+        (no256 "raised acr_quic_crypto: unsupported AEAD suite or bad key/nonce length") (nocc "raised ChaCha20-Poly1305 requires a 32-byte key and a 12-byte nonce"))
+    (cat
+      (w/check "aes-128-gcm seal" (sealed (aes128) (key (aes128)) nonce) (cat "ok " c128))
+      (w/check "aes-256-gcm seal" (sealed (aes256) (key (aes256)) nonce) (cat "ok " c256))
+      (w/check "chacha20-poly1305 seal" (sealed (chacha) (key (chacha)) nonce) (cat "ok " cc))
+      (w/check "aes-128-gcm seal nothing" (w/hex (q/quic-aead-seal (aes128) (key (aes128)) nonce "" "")) "87034d3da68e30a3a982f016a9f339a3")
+      (w/check "aes-256-gcm seal nothing" (w/hex (q/quic-aead-seal (aes256) (key (aes256)) nonce "" "")) "480d66bfb50ef311e0391bd179f930a7")
+      (w/check "chacha20-poly1305 seal nothing" (w/hex (q/quic-aead-seal (chacha) (key (chacha)) nonce "" "")) "203d9dcd4f0115275407a3761e32a838")
+      (w/check "aes-128-gcm seal key 15 bytes" (sealed (aes128) (w/rep 15 1) nonce) no128)
+      (w/check "aes-128-gcm seal key 17 bytes" (sealed (aes128) (w/rep 17 1) nonce) no128)
+      (w/check "aes-128-gcm seal nonce 11 bytes" (sealed (aes128) (key (aes128)) (w/pat 11)) no128)
+      (w/check "aes-128-gcm seal nonce 13 bytes" (sealed (aes128) (key (aes128)) (w/pat 13)) no128)
+      (w/check "aes-256-gcm seal key 31 bytes" (sealed (aes256) (w/rep 31 1) nonce) no256)
+      (w/check "aes-256-gcm seal key 33 bytes" (sealed (aes256) (w/rep 33 1) nonce) no256)
+      (w/check "aes-256-gcm seal nonce 11 bytes" (sealed (aes256) (key (aes256)) (w/pat 11)) no256)
+      (w/check "aes-256-gcm seal nonce 13 bytes" (sealed (aes256) (key (aes256)) (w/pat 13)) no256)
+      (w/check "chacha20-poly1305 seal key 31 bytes" (sealed (chacha) (w/rep 31 1) nonce) nocc)
+      (w/check "chacha20-poly1305 seal key 33 bytes" (sealed (chacha) (w/rep 33 1) nonce) nocc)
+      (w/check "chacha20-poly1305 seal nonce 11 bytes" (sealed (chacha) (key (chacha)) (w/pat 11)) nocc)
+      (w/check "chacha20-poly1305 seal nonce 13 bytes" (sealed (chacha) (key (chacha)) (w/pat 13)) nocc)
+      (w/check "seal suite 0x1304" (sealed 4868 (key (aes256)) nonce) no256)
+      (open-cases "aes-128-gcm" (aes128) (w/raw c128)) (open-cases "aes-256-gcm" (aes256) (w/raw c256)) (open-cases "chacha20-poly1305" (chacha) (w/raw cc))
+      (w/check "aes-256-gcm open key 31 bytes" (open (aes256) (w/rep 31 1) nonce "aad" (w/raw c256)) "nil")
+      (w/check "aes-256-gcm open key 33 bytes" (open (aes256) (w/rep 33 1) nonce "aad" (w/raw c256)) "nil")
+      (w/check "aes-256-gcm open nonce 11 bytes" (open (aes256) (key (aes256)) (w/pat 11) "aad" (w/raw c256)) "nil")
+      (w/check "aes-256-gcm open nonce 13 bytes" (open (aes256) (key (aes256)) (w/pat 13) "aad" (w/raw c256)) "nil")
+      (w/check "aead open suite 0x1304" (open 4868 (key (aes256)) nonce "aad" (w/raw c256)) "nil")
+      (w/check "encrypt by 16-byte key" (w/hex (q/quic-aead-encrypt (key (aes128)) nonce "aad" (msg))) c128)
+      (w/check "encrypt by 32-byte key" (w/hex (q/quic-aead-encrypt (key (chacha)) nonce "aad" (msg))) cc)
+      (w/check "decrypt by 16-byte key" (w/bytes-or-nil (q/quic-aead-decrypt (key (aes128)) nonce "aad" (w/raw c128))) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "decrypt by 32-byte key" (w/bytes-or-nil (q/quic-aead-decrypt (key (chacha)) nonce "aad" (w/raw cc))) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "decrypt with the key of another suite" (w/bytes-or-nil (q/quic-aead-decrypt (key (aes256)) nonce "aad" (w/raw c256))) "nil"))))
+
+;; The key schedule under both hashes, key updates, and the numbers of each suite.
+(def- schedule-cases () -> str
+  (cat
+    (w/check "suite numbers" (w/nums (list (q/cipher-aes-128-gcm) (q/cipher-aes-256-gcm) (q/cipher-chacha20-poly1305))) "4865 4866 4867 ")
+    (w/check "keys of RFC 9001 A.1" (joined (q/quic-packet-keys (aes128) (secret (aes128)))) "1f369613dd76d5467730efcbe3b1a22d fa044b2f42a3fd3b46fb255c 9f50449e04a0e810283a1e9933adedd2")
+    (w/check "keys under SHA-384" (joined (q/quic-packet-keys (aes256) (secret (aes256)))) "95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68 a8d8316bf5bb0bbfa74cbf17 307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5")
+    (w/check "keys of RFC 9001 A.5" (joined (q/quic-packet-keys (chacha) (secret (chacha)))) "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8 e0459b3474bdd0e44a41c144 25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+    (w/check "label under SHA-256" (w/hex (q/quic-hkdf-label (secret (chacha)) "label" 50)) "a30e6634985c7f9aafdb85fafc27ad8f717f9754c813b594273a3075e495ba6b8dd893d4cf27f65316e29550f8e8dfd766ba")
+    (w/check "label under SHA-384" (w/hex (q/quic-hkdf-label (secret (aes256)) "label" 50)) "68b8b7cd3f282d38e0a3d01f6e42a068fe1fd9e23836b3b194d347f2f35d99a083ae389f4570b33e9249b21f278a2a2172a9")
+    (w/check "key update of RFC 9001 A.5" (w/hex (q/quic-ku-secret (secret (chacha)))) "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
+    (w/check "key update under SHA-384" (w/hex (q/quic-ku-secret (secret (aes256)))) "d21f524277390ba96b86484d9c687f850f1e4d1f997033bba06051129179a762a94067d065f3f715e83d65a7bf8c79b9")
+    (w/check "next application secret" (w/hex (q/quic-next-app-secret (secret (aes256)))) "d21f524277390ba96b86484d9c687f850f1e4d1f997033bba06051129179a762a94067d065f3f715e83d65a7bf8c79b9")
+    (w/check "transcript SHA-256" (w/hex (q/quic-transcript-hash (aes128) "abc")) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    (w/check "transcript SHA-384" (w/hex (q/quic-transcript-hash (aes256) "abc")) "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    (w/check "transcript of chacha20" (w/hex (q/quic-transcript-hash (chacha) "abc")) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    (w/check "key lengths" (w/nums (list (q/quic-key-len (aes128)) (q/quic-key-len (aes256)) (q/quic-key-len (chacha)))) "16 32 32 ")
+    (w/check "confidentiality limits" (w/nums (list (q/quic-aead-conf-limit (aes128)) (q/quic-aead-conf-limit (aes256)) (q/quic-aead-conf-limit (chacha)))) "8388608 8388608 9007199254740991 ")
+    (w/check "integrity limits" (w/nums (list (q/quic-aead-integ-limit (aes128)) (q/quic-aead-integ-limit (aes256)) (q/quic-aead-integ-limit (chacha)))) "4503599627370496 4503599627370496 68719476736 ")
+    (w/check "suite for a 16-byte key" (w/num (q/quic-suite-for-key (aes256) (w/rep 16 0))) "4865")
+    (w/check "suite for a 32-byte key under aes-256" (w/num (q/quic-suite-for-key (aes256) (w/rep 32 0))) "4866")
+    (w/check "suite for a 32-byte key under aes-128" (w/num (q/quic-suite-for-key (aes128) (w/rep 32 0))) "4867")
+    (w/check "secret 31 bytes" (w/flag (q/quic-secret-len-ok (w/rep 31 0))) "no")
+    (w/check "secret 32 bytes" (w/flag (q/quic-secret-len-ok (w/rep 32 0))) "yes")
+    (w/check "secret 33 bytes" (w/flag (q/quic-secret-len-ok (w/rep 33 0))) "no")
+    (w/check "secret 47 bytes" (w/flag (q/quic-secret-len-ok (w/rep 47 0))) "no")
+    (w/check "secret 48 bytes" (w/flag (q/quic-secret-len-ok (w/rep 48 0))) "yes")
+    (w/check "secret 49 bytes" (w/flag (q/quic-secret-len-ok (w/rep 49 0))) "no")))
+
+;; Protected packets of each suite, with packet numbers of one to four bytes, both key phases and both long headers.
+(def- protect-cases () -> str
+  (let ((short (lambda ((c i64) (phase i64) (pn i64) (acked i64) (pl str)) -> str (w/hex (q/protect-short-cipher c phase (dcid) pn acked pl (key c) (iv c) (hp c)))))
+        (long (lambda ((c i64) (ptype i64) (token str)) -> str (w/hex (q/protect-long-cipher c ptype (dcid) (scid) token 7 0 (msg) (key c) (iv c) (hp c))))))
+    (cat
+      (w/check "packet of RFC 9001 A.5" (w/hex (q/protect-short-cipher (chacha) 0 "" 654360564 654310000 (w/raw "01") (key (chacha)) (iv (chacha)) (hp (chacha)))) "4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+      (w/check "short aes-128 number of 1 byte" (short (aes128) 0 7 0 (msg)) "448394c8f03e51570822db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf47ba2433dabed89d732f9651d5bdd7281")
+      (w/check "short aes-128 number of 2 bytes" (short (aes128) 0 4660 0 (msg)) "4a8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b7db35ac620ce1b9fb3bc77769cdccfe4")
+      (w/check "short aes-128 number of 3 bytes" (short (aes128) 0 1193046 0 (msg)) "518394c8f03e51570841304a0fe270e2b0347ef36673a2d45bcd25f87ab8cb6a2bed87a501bcc8367a13f5b45abea01a4c21599a628327aa1cbf34fbea")
+      (w/check "short aes-128 number of 4 bytes" (short (aes128) 0 305419896 0 (msg)) "508394c8f03e515708e3ddda5d8749dd83fcf3c47abdd50527a7d8b8ef1dc74295a10e0a591eb8ee22044480e3dabe44dd3849031581e22ddf03f8e12459")
+      (w/check "short aes-128 pads an empty payload" (short (aes128) 0 7 0 "") "568394c8f03e515708cbba41713fb494a174354433671f7fd03e6fc8c8")
+      (w/check "short aes-128 key phase 1" (short (aes128) 1 4660 0 (msg)) "4e8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b40cb8292ab9b00152a7e41b09fbec53f")
+      (w/check "short aes-256" (short (aes256) 0 4660 0 (msg)) "598394c8f03e51570833a8f9fe3116dd0893556ca026ad3244eb4ed690c3291ece1e012867dc899fe5cc5611d42eacdcac54722e64d8dd348ce4d548")
+      (w/check "short chacha20" (short (chacha) 0 4660 0 (msg)) "458394c8f03e5157083414c214d64a5bd89f28fb245494ab67cbb6ca60bcb710906e3f41673832be646c448ab2b0b94939805dcf5fe8db57a8e046be")
+      (w/check "short by 16-byte key" (w/hex (q/protect-short-raw (dcid) 4660 0 (msg) (key (aes128)) (iv (aes128)) (hp (aes128)))) "4a8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b7db35ac620ce1b9fb3bc77769cdccfe4")
+      (w/check "short by 32-byte key" (w/hex (q/protect-short-raw (dcid) 4660 0 (msg) (key (chacha)) (iv (chacha)) (hp (chacha)))) "458394c8f03e5157083414c214d64a5bd89f28fb245494ab67cbb6ca60bcb710906e3f41673832be646c448ab2b0b94939805dcf5fe8db57a8e046be")
+      (w/check "initial with a token" (long (aes128) 0 (w/pat 70)) "c400000001088394c8f03e51570808f067a5502a4262b54046000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344453222db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf4c2459cf877899bf5fe92b0611ec5e562")
+      (w/check "initial without a token" (long (aes128) 0 "") "c400000001088394c8f03e51570808f067a5502a4262b5003222db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf40c1620832d2b6261d726e705a9ddad24")
+      (w/check "handshake aes-256" (long (aes256) 2 "") "e700000001088394c8f03e51570808f067a5502a4262b532e8ae82d62889a98a7c899bbd21a2cc92a20517630c14fc37d3f8e2fb43bdfbd33b807172f0ec77eb24e89503b641f8f1c29f")
+      (w/check "handshake chacha20" (long (chacha) 2 "") "ef00000001088394c8f03e51570808f067a5502a4262b532438ee89abd8ee121dac32a01722a529acfa51ce882605ebf4c0699eb59a8fda14abdd19bae01fea0a26ec8cf44f1fdd351c1")
+      (w/check "handshake by 16-byte key" (w/hex (q/protect-long-raw 2 (dcid) (scid) "" 7 0 (msg) (key (aes128)) (iv (aes128)) (hp (aes128)))) "e400000001088394c8f03e51570808f067a5502a4262b53222db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf42ee71c0ac22f957ac04b0c369f2dee09"))))
+
+;; Packet number, first byte and text of an opened packet, or nil.
+(def- shown ((r (? (pair i64 (pair str i64))))) -> str (if (null r) "nil" (cat "ok " (str (car r)) " " (str (cdr (cdr r))) " " (w/hex (car (cdr r))))))
+
+;; The four ways to open a packet, each with a number that follows packet 0. A change that makes one raise is wrong, too.
+(def- any ((b str) (off i64) (end i64) (long bool) (k str) (v str) (h str)) -> str !try (w/attempt (lambda () -> str (shown (q/unprotect-raw-any b off end long k v h 0)))))
+(def- strict ((b str) (off i64) (long bool)) -> str !try
+  (w/attempt (lambda () -> str (shown (q/unprotect-raw b off (len b) long (key (aes128)) (iv (aes128)) (hp (aes128)) 0)))))
+(def- with-suite ((c i64) (b str) (k str) (v str) (h str)) -> str !try (w/attempt (lambda () -> str (shown (q/unprotect-cipher c b 9 (len b) nil k v h 0)))))
+(def- negotiated ((c i64) (b str) (k str) (v str) (h str)) -> str !try (w/attempt (lambda () -> str (shown (q/unprotect-raw-any-for c b 9 (len b) nil k v h 0)))))
+
+;; Opened packets, and valid packets with one change or one wrong argument.
+(def- unprotect-cases () -> str !try
+  (let* ((k (key (aes128))) (v (iv (aes128))) (h (hp (aes128))) (pkt (w/raw "4a8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b7db35ac620ce1b9fb3bc77769cdccfe4")) (n (len pkt)) (long (w/raw "e400000001088394c8f03e51570808f067a5502a4262b53222db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf42ee71c0ac22f957ac04b0c369f2dee09")) (good "ok 4660 65 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+         (small (w/raw "568394c8f03e515708cbba41713fb494a174354433671f7fd03e6fc8c8")) (rsv (w/raw "428394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b0742ea6f36642c8a80381afa9a18da52")) (phase (w/raw "4e8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b40cb8292ab9b00152a7e41b09fbec53f")) (lrsv (w/raw "e000000001088394c8f03e51570808f067a5502a4262b53222db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf47eef2b5b7c39c1ed423ec69a55701b9a"))
+         (p256 (w/raw "598394c8f03e51570833a8f9fe3116dd0893556ca026ad3244eb4ed690c3291ece1e012867dc899fe5cc5611d42eacdcac54722e64d8dd348ce4d548")) (k256 (key (aes256))) (v256 (iv (aes256))) (h256 (hp (aes256))) (pcc (w/raw "458394c8f03e5157083414c214d64a5bd89f28fb245494ab67cbb6ca60bcb710906e3f41673832be646c448ab2b0b94939805dcf5fe8db57a8e046be")))
+    (cat
+      (w/check "open short" (any pkt 9 n nil k v h) good)
+      (w/check "open short near a large number" (shown (q/unprotect-raw-any pkt 9 n nil k v h 4700)) good)
+      (w/check "open smallest packet" (any small 9 (len small) nil k v h) "ok 7 64 000000")
+      (w/check "open past the smallest packet" (any small 10 (len small) nil k v h) "nil")
+      (w/check "open key 15 bytes" (any pkt 9 n nil (w/cut k 1) v h) "nil")
+      (w/check "open key 17 bytes" (any pkt 9 n nil (cat k "x") v h) "nil")
+      (w/check "open mask key 15 bytes" (any pkt 9 n nil k v (w/cut h 1)) "nil")
+      (w/check "open mask key 17 bytes" (any pkt 9 n nil k v (cat h "x")) "nil")
+      (w/check "open nonce 11 bytes" (any pkt 9 n nil k (w/cut v 1) h) "nil")
+      (w/check "open nonce 13 bytes" (any pkt 9 n nil k (cat v "x") h) "nil")
+      (w/check "open number offset 0" (any (w/raw "502e700233ad729499fad75b94c88199316bae4a5c332d423b09a04d79d998df8908b79470c1c92e0b3e08f864d13c6272eb80cd") 0 52 nil k v h) "nil")
+      (w/check "open end past the packet" (any pkt 9 (fx+ n 1) nil k v h) "nil")
+      (w/check "open short as long" (any pkt 9 n t k v h) "nil")
+      (w/check "open long as short" (any long 24 (len long) nil k v h) "nil")
+      (w/check "open tag changed" (any (w/flip pkt (fx- n 1)) 9 n nil k v h) "nil")
+      (w/check "open connection number changed" (any (w/flip pkt 1) 9 n nil k v h) "nil")
+      (w/check "open long" (any long 24 (len long) t k v h) "ok 7 224 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "open key phase 1 without update" (any phase 9 n nil k v h) "nil")
+      (w/check "open reserved bits unjudged" (any rsv 9 n nil k v h) "ok 4660 73 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "open strict" (strict pkt 9 nil) good)
+      (w/check "open strict reserved bits" (strict rsv 9 nil) "nil")
+      (w/check "open strict long" (strict long 24 t) "ok 7 224 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "open strict long reserved bits" (strict lrsv 24 t) "nil")
+      (w/check "open suite key phase 1" (with-suite (aes128) phase k v h) "ok 4660 69 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "open suite reserved bits" (with-suite (aes128) rsv k v h) "nil")
+      (w/check "open suite aes-256" (with-suite (aes256) p256 k256 v256 h256) good)
+      (w/check "open suite aes-256 key 31 bytes" (with-suite (aes256) p256 (w/cut k256 1) v256 h256) "nil")
+      (w/check "open suite aes-256 key 33 bytes" (with-suite (aes256) p256 (cat k256 "x") v256 h256) "nil")
+      (w/check "open suite chacha20" (with-suite (chacha) pcc (key (chacha)) (iv (chacha)) (hp (chacha))) good)
+      (w/check "packet open suite 0x1304" (with-suite 4868 pcc (key (chacha)) (iv (chacha)) (hp (chacha))) "nil")
+      (w/check "open negotiated aes-256" (negotiated (aes256) p256 k256 v256 h256) good)
+      (w/check "open negotiated key 31 bytes" (negotiated (aes256) p256 (w/cut k256 1) v256 h256) "nil")
+      (w/check "open negotiated key 33 bytes" (negotiated (aes256) p256 (cat k256 "x") v256 h256) "nil"))))
+
+;; Number, header, offset and first byte of an unmasked header, or nil.
+(def- unmasked ((u (? q/UnmaskedShort))) -> str
+  (if (null u) "nil" (cat "ok " (str (q/unmaskedshort-pn u)) " " (w/hex (q/unmaskedshort-hdr u)) " " (str (q/unmaskedshort-ct-off u)) " " (str (q/unmaskedshort-b0 u)))))
+
+;; A header unmasked with a plain key, or with a slot, and a packet opened afterwards with a plain key.
+(def- unmask ((c i64) (b str) (off i64) (end i64) (h str)) -> str !try (w/attempt (lambda () -> str (unmasked (q/unmask-short-cipher c b off end h 0)))))
+(def- slot-unmask ((c i64) (b str) (off i64) (end i64) (slot i64) (h str)) -> str !try (w/attempt (lambda () -> str (unmasked (q/unmask-short-slot-cipher c b off end slot h 0)))))
+(def- open-with ((c i64) (b str) (k str) (v str)) -> str !try
+  (w/attempt (lambda () -> str (let ((u (q/unmask-short-cipher c b 9 (len b) (hp c) 0))) (if (null u) "no header" (w/bytes-or-nil (q/open-short-unmasked c b u (len b) k v)))))))
+
+;; Unmasking a header once, then opening the packet with keys chosen afterwards, as a key update needs.
+(def- unmask-cases () -> str !try
+  (let* ((c (aes128)) (pkt (w/raw "4a8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b7db35ac620ce1b9fb3bc77769cdccfe4")) (n (len pkt)) (h (hp c)) (long (w/raw "e400000001088394c8f03e51570808f067a5502a4262b53222db3505be611fd87ed3e98eb90ecb0d79a9d8f460f690b5f18c33f196ecf1e7bdf42ee71c0ac22f957ac04b0c369f2dee09")) (small (w/raw "568394c8f03e515708cbba41713fb494a174354433671f7fd03e6fc8c8")))
+    (cat
+      (w/check "unmask" (unmask c pkt 9 n h) "ok 4660 418394c8f03e5157081234 11 65")
+      (w/check "unmask chacha20" (unmask (chacha) (w/raw "458394c8f03e5157083414c214d64a5bd89f28fb245494ab67cbb6ca60bcb710906e3f41673832be646c448ab2b0b94939805dcf5fe8db57a8e046be") 9 n (hp (chacha))) "ok 4660 418394c8f03e5157081234 11 65")
+      (w/check "unmask smallest packet" (unmask c small 9 (len small) h) "ok 7 408394c8f03e51570807 10 64")
+      (w/check "unmask past the smallest packet" (unmask c small 10 (len small) h) "nil")
+      (w/check "unmask suite 0x1304" (unmask 4868 (w/raw "458394c8f03e5157083414c214d64a5bd89f28fb245494ab67cbb6ca60bcb710906e3f41673832be646c448ab2b0b94939805dcf5fe8db57a8e046be") 9 n (hp (chacha))) "nil")
+      (w/check "unmask key 15 bytes" (unmask c pkt 9 n (w/cut h 1)) "nil")
+      (w/check "unmask key 17 bytes" (unmask c pkt 9 n (cat h "x")) "nil")
+      (w/check "unmask number offset 0" (unmask c pkt 0 n h) "nil")
+      (w/check "unmask end past the packet" (unmask c pkt 9 (fx+ n 1) h) "nil")
+      (w/check "unmask long header" (unmask c long 9 (len long) h) "nil")
+      (w/check "unmasked open" (open-with c pkt (key c) (iv c)) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+      (w/check "unmasked open other key" (open-with c pkt (w/flip (key c) 0) (iv c)) "nil")
+      (w/check "unmasked open key 15 bytes" (open-with c pkt (w/cut (key c) 1) (iv c)) "nil")
+      (w/check "unmasked open key 17 bytes" (open-with c pkt (cat (key c) "x") (iv c)) "nil")
+      (w/check "unmasked open nonce 11 bytes" (open-with c pkt (key c) (w/cut (iv c) 1)) "nil")
+      (w/check "unmasked open nonce 13 bytes" (open-with c pkt (key c) (cat (iv c) "x")) "nil"))))
+
+;; A packet protected with slots, and one opened with a slot after its header was unmasked with a plain key.
+(def- slot-protect ((c i64) (ks i64) (hs i64) (h str)) -> str !try (w/attempt (lambda () -> str (w/hex (q/protect-short-slot-cipher c 0 (dcid) 4660 0 (msg) ks (iv c) hs h)))))
+(def- slot-open ((c i64) (b str) (ks i64) (v str)) -> str !try
+  (w/attempt (lambda () -> str (let ((u (q/unmask-short-cipher c b 9 (len b) (hp c) 0))) (if (null u) "no header" (w/bytes-or-nil (q/open-short-slot-unmasked c b u (len b) ks v)))))))
+
+;; Keys that stay in secret slots: the same bytes as with plain keys, key updates, and no use after a wipe. `ct` and `pkt` belong
+;; to the first keys, `next-ct` and `next-pkt` to the updated ones, whose nonce is `next-iv`. `mask-key` is the plain mask key that
+;; goes in beside the live mask slot. It is empty for AES, so only the slot can give the mask. The library has no ChaCha20 mask
+;; from a slot and takes that key from the caller.
+(def- slot-cases ((name str) (c i64) (mask-key str) (ct str) (pkt str) (next-ct str) (next-pkt str) (next-iv str)) -> str !try
+  (let* ((sk (q/quic-slot-keys-from-secret c (secret c))) (nonce (w/pat 12)) (b (w/raw pkt)) (b2 (w/raw next-pkt)) (n (len b)) (ks (q/qslotkeys-key-slot sk)) (hs (q/qslotkeys-hp-slot sk)) (ss (q/qslotkeys-sec-slot sk))
+         (before
+           (cat
+             (w/check (cat name " slot nonce") (w/hex (q/qslotkeys-iv sk)) (w/hex (iv c)))
+             (w/check (cat name " slot seal") (w/hex (q/quic-slot-aead-seal sk nonce "aad" (msg))) ct)
+             (w/check (cat name " slot open") (w/bytes-or-nil (q/quic-slot-aead-open sk nonce "aad" (w/raw ct))) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+             (w/check (cat name " slot open tag changed") (w/bytes-or-nil (q/quic-slot-aead-open sk nonce "aad" (w/flip (w/raw ct) 48))) "nil")
+             (w/check (cat name " slot packet") (slot-protect c ks hs mask-key) pkt)
+             (w/check (cat name " slot packet without a mask key") (slot-protect c ks 0 "") "empty")
+             (w/check (cat name " slot unmask") (slot-unmask c b 9 n hs mask-key) "ok 4660 418394c8f03e5157081234 11 65")
+             (w/check (cat name " slot unmask number offset 0") (slot-unmask c b 0 n hs mask-key) "nil")
+             (w/check (cat name " slot unmask end past the packet") (slot-unmask c b 9 (fx+ n 1) hs mask-key) "nil")
+             (w/check (cat name " slot unmask cut sample") (slot-unmask c b 9 28 hs mask-key) "nil")
+             (w/check (cat name " slot unmask long header") (slot-unmask c (w/patch b 0 (bytes-byte (fxor (byte b 0) 128))) 9 n hs mask-key) "nil")
+             (w/check (cat name " slot packet open") (slot-open c b ks (iv c)) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+             (w/check (cat name " slot packet open nonce 11 bytes") (slot-open c b ks (w/cut (iv c) 1)) "nil")
+             (w/check (cat name " slot packet open nonce 13 bytes") (slot-open c b ks (cat (iv c) "x")) "nil")
+             (w/check (cat name " slot packet open slot 0") (slot-open c b 0 (iv c)) "nil")))
+         (new (q/quic-slot-ku-next! sk)) (ks2 (q/qslotkeys-key-slot new)) (ss2 (q/qslotkeys-sec-slot new))
+         (after
+           (cat
+             (w/check (cat name " update nonce") (w/hex (q/qslotkeys-iv new)) next-iv)
+             (w/check (cat name " update seal") (w/hex (q/quic-slot-aead-seal new nonce "aad" (msg))) next-ct)
+             (w/check (cat name " update packet open") (slot-open c b2 ks2 (w/raw next-iv)) "ok 61747461636b206174206461776e2c206f722061206c6974746c65206c61746572")
+             (w/check (cat name " update wipes the old key") (slot-open c b ks (iv c)) "nil")
+             (w/check (cat name " update wipes the old secret") (w/flag (secret-slot-live-p ss)) "no")))
+         (wiped (w/check (cat name " wipe") (w/flag (q/quic-slot-keys-wipe! new)) "yes")))
+    (cat before after wiped
+      (w/check (cat name " wiped key") (slot-open c b2 ks2 (w/raw next-iv)) "nil")
+      (w/check (cat name " wiped secret") (w/flag (secret-slot-live-p ss2)) "no")
+      (w/check (cat name " wiped mask key") (slot-unmask c b 9 n hs "") "nil"))))
+
+;; The slot cases of AES-128-GCM.
+(def- slots-aes128 () -> str !try
+  (slot-cases "aes-128-gcm" (aes128) "" "c8c56ca78982d681ddea8b61a1016bcbf2e2b6aebaa96dbaead897f247b2b427ccd7132cda8391b618f525b83fbd63481f" "4a8394c8f03e51570853e49eb9eae084b0fdc9ddd70480651b43562f426235578dffc0a079a8625e13cf983b7db35ac620ce1b9fb3bc77769cdccfe4"
+    "a20b176c16b36f64c6aaafee2f2ca90fa2abc7aa73eeab762c247f33f39b8b426c56a1ed1ce7c56c316bbc504570d5dee4" "4f8394c8f03e515708e2d399e3f1298233b94cbb119a6cb63e090a2466b044cf30fa958128a3b2887468f4e66cb36ae9f50c17e8d03d9f6074be9dcf" "994107a30fb5ed593e8976f2"))
+
+;; The slot cases of AES-256-GCM.
+(def- slots-aes256 () -> str !try
+  (slot-cases "aes-256-gcm" (aes256) "" "9f8c4c767bea585da76b5de013c88e3a05e9c3fdea2572c8e14e674bb592945ba13eb5b0836447d4fe4312e877b0a3ecb0" "598394c8f03e51570833a8f9fe3116dd0893556ca026ad3244eb4ed690c3291ece1e012867dc899fe5cc5611d42eacdcac54722e64d8dd348ce4d548"
+    "bbf2daac602a3933cbb00a17ef546a732c9f1e09401b522ff0d439ab2c3d0ab2e707714cf2ab463be5ec1d7402407c3d89" "5f8394c8f03e515708d2e6e002339fc8e64c2b83edd5038cec1fd8df283563a759a9c1a047231b7837a7e72f5f11d8392eb74266e38ebcc82eb797ca" "d710ad4869fa86124824cbb1"))
+
+;; The slot cases of ChaCha20-Poly1305.
+(def- slots-chacha () -> str !try
+  (slot-cases "chacha20-poly1305" (chacha) (hp (chacha)) "45ef599ea1ef47f625a0db2e65abdfeef54d02cf723247e8dd62ee13211fc119be5dd1e68aa296d54f7c9b75431732ac53" "458394c8f03e5157083414c214d64a5bd89f28fb245494ab67cbb6ca60bcb710906e3f41673832be646c448ab2b0b94939805dcf5fe8db57a8e046be"
+    "e9d260fbc2a8b0bdf952f1a96788f06174314ac2c7501e7409562aad8425b85fa655a92a4ba32da5c5ca396d7f298a860d" "438394c8f03e515708faeb71ad140f6c4f49a876c5757874d90a703d6c80dc89b378a8095a936668c9647219fe66d2dab99048055ede2dee9e248091" "4159d18afd0156a1e564d16c"))
+
+;; Header protection masks out of slots, in the three forms that the packet code uses.
+(def- slot-mask-cases () -> str
+  (let* ((s1 (q/quic-slot-keys-from-secret (aes128) (secret (aes128)))) (s2 (q/quic-slot-keys-from-secret (aes256) (secret (aes256)))) (smp (w/octets (sample)))
+         (cases
+           (cat
+             (w/check "slot mask aes-128" (w/hex (q/quic-slot-aes128-hp s1 (sample))) "437b9aec36")
+             (w/check "slot mask aes-256" (w/hex (q/quic-slot-aes256-hp s2 (sample))) "fc563c7612")
+             (w/check "slot mask as a number" (w/num (q/quic-slot-aes128-hp-mask5 s1 (cat "xyz" (sample)) 3)) "235897781059")
+             (w/check "slot mask aes-128 into bytes" (w/hex (bytes-from-tvec (q/quic-slot-aes128-hp-into s1 (u8-vec-make 6 9) smp) 0 6)) "437b9aec3609")
+             (w/check "slot mask aes-256 into bytes" (w/hex (bytes-from-tvec (q/quic-slot-aes256-hp-into s2 (u8-vec-make 6 9) smp) 0 6)) "fc563c761209"))))
+    (cat cases (w/check "slot masks wiped" (cat (w/flag (q/quic-slot-keys-wipe! s1)) (w/flag (q/quic-slot-keys-wipe! s2))) "yesyes"))))
+
+;; Print every case of this program.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish
+    (cat (w/group "blocks" block-cases) (w/group "aead" aead-cases) (w/group "schedule" schedule-cases) (w/group "protect" protect-cases) (w/group "unprotect" unprotect-cases)
+      (w/group "unmask" unmask-cases) (w/group "aes-128 slots" slots-aes128) (w/group "aes-256 slots" slots-aes256) (w/group "chacha20 slots" slots-chacha) (w/group "slot masks" slot-mask-cases))))

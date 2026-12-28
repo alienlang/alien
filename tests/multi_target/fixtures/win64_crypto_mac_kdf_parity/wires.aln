@@ -1,0 +1,411 @@
+;;; Wire frame cases for win64_crypto_mac_kdf_parity_test.aln: Roughtime draft-12, TPM 2.0 frames and vault relay frames.
+;;; The frames are built field by field in Python (struct, hashlib SHA-512 and an RFC 8032 Ed25519), not by the encoders here.
+;;; A refused frame differs from an accepted one in the named field only: its lengths, checksums and signatures are right for
+;;; its own bytes, unless that is the rule under test.
+
+(import cmk_show :as w)
+(import os.keystore_tpm_wire :as t)
+(import os.time_auth :as rt)
+(import os.vault_sync :as vs)
+(import os.vault_sync_relay :as ry)
+(import result :as res)
+
+;; Hex of the tags and values of a decoded message, or the exact refusal.
+(def- entries ((es (list (pair i64 str)))) -> str
+  (if (null es) "" (cat (str (car (car es))) ":" (w/hex (cdr (car es))) " " (entries (cdr es)))))
+(def- decoded ((r (res/Result (list (pair i64 str)) str))) -> str
+  (match r ((res/Err e) (cat "err " e)) ((res/Ok es) (cat "ok " (entries es)))))
+
+;; Calls with their exact refusal. A change that makes one raise instead is a wrong case under its own name.
+(def- enc ((es (list (pair i64 str)))) -> str !try (w/attempt (lambda () -> str (w/outcome (rt/rt-message-encode es)))))
+(def- dec ((b str)) -> str !try (w/attempt (lambda () -> str (decoded (rt/rt-message-decode b)))))
+(def- unframe ((b str)) -> str !try (w/attempt (lambda () -> str (w/outcome (rt/rt-frame-decode b)))))
+(def- root-of ((req str) (ix i64) (path str)) -> str !try (w/attempt (lambda () -> str (w/outcome (rt/rt-merkle-root req ix path)))))
+
+;; Tags of a decoded message with the length and digest of each value, for values too long to print, or the exact refusal.
+(def- measures ((es (list (pair i64 str)))) -> str
+  (if (null es) "" (cat (str (car (car es))) ":" (w/sum (cdr (car es))) " " (measures (cdr es)))))
+(def- dec-long ((b str)) -> str !try
+  (w/attempt (lambda () -> str (match (rt/rt-message-decode b) ((res/Err e) (cat "err " e)) ((res/Ok es) (cat "ok " (measures es)))))))
+
+;; Length and digest of a long result, or the exact refusal.
+(def- summed ((r (res/Result str str))) -> str (match r ((res/Err e) (cat "err " e)) ((res/Ok b) (cat "ok " (w/sum b)))))
+
+;; n tags 0 to n-1 without values, added in front of es.
+(def- empty-tags ((n i64) (es (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx<= n 0) es (empty-tags (fx- n 1) (cons (cons (fx- n 1) "") es))))
+
+;; The numbers i to n, each multiplied by m, as 4-byte words.
+(def- row ((i i64) (n i64) (m i64)) -> str (if (fx> i n) "" (cat (bytes-u32 (fx* i m)) (row (fx+ i 1) n m))))
+
+;; A message of n tags 7, 14, 21 and so on. The value of tag 7k is four bytes k, so no tag equals its place and no value is zero.
+(def- full-message ((n i64)) -> str (cat (bytes-u32 n) (row 1 (fx- n 1) 4) (row 1 n 7) (row 1 n 16843009)))
+
+;; The request that the answers below belong to, written out.
+(def- request () -> str (cat (w/raw "524f55474854494d00040000030000000400000024000000564552004e4f4e435a5a5a5a0c000080000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") (w/rep 964 0)))
+
+;; Roughtime numbers at the limits of their fields.
+(def- number ((read (fn (str i64) i64)) (b str) (off i64)) -> str !try (w/attempt (lambda () -> str (w/num (funcall read b off)))))
+(def- number-cases () -> str !try
+  (cat
+    (w/check "u32 encode" (w/hex (rt/rt-u32-le-enc 2147483660)) "0c000080")
+    (w/check "u64 encode" (w/hex (rt/rt-u64-le-enc 4503599627370495)) "ffffffffffff0f00")
+    (w/check "u32 decode" (number rt/rt-u32-le-dec (w/raw "00ffffffff") 1) "4294967295")
+    (w/check "u32 decode past the end" (number rt/rt-u32-le-dec (w/raw "00ffffffff") 2) "-1")
+    (w/check "u32 decode offset -1" (number rt/rt-u32-le-dec (w/raw "00ffffffff") -1) "-1")
+    (w/check "u64 decode 2^52-1" (number rt/rt-u64-le-dec (w/raw "ffffffffffff0f00") 0) "4503599627370495")
+    (w/check "u64 decode 2^52" (number rt/rt-u64-le-dec (w/raw "0000000000001000") 0) "-1")
+    (w/check "u64 decode past the end" (number rt/rt-u64-le-dec (w/raw "0100000000000000") 1) "-1")
+    (w/check "u64 decode offset -1" (number rt/rt-u64-le-dec (w/raw "0100000000000000") -1) "-1")))
+
+;; Roughtime messages: tag order, alignment, number of tags and total size, on both sides of each limit.
+(def- message-cases () -> str !try
+  (cat
+    (w/check "message encode none" (enc nil) "ok 00000000")
+    (w/check "message encode three" (enc (list (cons 1 "aaaa") (cons 2 "") (cons 4294967295 "bbbbcccc"))) "ok 0300000004000000040000000100000002000000ffffffff616161616262626263636363")
+    (w/check "message encode equal tags" (enc (list (cons 1 "aaaa") (cons 1 "bbbb"))) "err ERR_ARG")
+    (w/check "message encode tag 2^32" (enc (list (cons 4294967296 "aaaa"))) "err ERR_ARG")
+    (w/check "message encode 5-byte value" (enc (list (cons 1 "aaaaa"))) "err ERR_ARG")
+    (w/check "message encode 64 tags" (summed (rt/rt-message-encode (empty-tags 64 nil))) "ok 512:ca2758505114df3259797285c09e1faa1fca9b38329c47bdd4c478c6f253baac")
+    (w/check "message encode 65 tags" (summed (rt/rt-message-encode (empty-tags 65 nil))) "err ERR_ARG")
+    (w/check "message encode 65524 bytes" (summed (rt/rt-message-encode (list (cons 1 (w/rep 65516 1))))) "ok 65524:bd0eb0ceb2b618822b28c35f37304194a07b0249e172c28c928e0ee0aef68925")
+    (w/check "message encode 65528 bytes" (summed (rt/rt-message-encode (list (cons 1 (w/rep 65520 1))))) "err ERR_ARG")
+    (w/check "message decode none" (dec (w/raw "00000000")) "ok ")
+    (w/check "message decode three" (dec (w/raw "0300000004000000040000000100000002000000ffffffff616161616262626263636363")) "ok 1:61616161 2:empty 4294967295:6262626263636363 ")
+    (w/check "message decode 0 bytes" (dec "") "err ERR_CORRUPT")
+    (w/check "message decode none with a tail" (dec (w/raw "0000000000000000")) "err ERR_CORRUPT")
+    (w/check "message decode 13 bytes" (dec (w/raw "01000000010000006161616100")) "err ERR_CORRUPT")
+    (w/check "message decode falling tags" (dec (w/raw "020000000400000002000000010000006161616162626262")) "err ERR_CORRUPT")
+    (w/check "message decode equal tags" (dec (w/raw "020000000400000001000000010000006161616162626262")) "err ERR_CORRUPT")
+    (w/check "message decode falling offsets" (dec (w/raw "0300000008000000040000000100000002000000030000006161616162626262")) "err ERR_CORRUPT")
+    (w/check "message decode offset at the end" (dec (w/raw "020000000800000001000000020000006161616162626262")) "ok 1:6161616162626262 2:empty ")
+    (w/check "message decode offset past the end" (dec (w/raw "020000000c00000001000000020000006161616162626262")) "err ERR_CORRUPT")
+    (w/check "message decode offset 2" (dec (w/raw "020000000200000001000000020000006161616162626262")) "err ERR_CORRUPT")
+    (w/check "message decode 64 tags" (dec (full-message 64)) "ok 7:01010101 14:02020202 21:03030303 28:04040404 35:05050505 42:06060606 49:07070707 56:08080808 63:09090909 70:0a0a0a0a 77:0b0b0b0b 84:0c0c0c0c 91:0d0d0d0d 98:0e0e0e0e 105:0f0f0f0f 112:10101010 119:11111111 126:12121212 133:13131313 140:14141414 147:15151515 154:16161616 161:17171717 168:18181818 175:19191919 182:1a1a1a1a 189:1b1b1b1b 196:1c1c1c1c 203:1d1d1d1d 210:1e1e1e1e 217:1f1f1f1f 224:20202020 231:21212121 238:22222222 245:23232323 252:24242424 259:25252525 266:26262626 273:27272727 280:28282828 287:29292929 294:2a2a2a2a 301:2b2b2b2b 308:2c2c2c2c 315:2d2d2d2d 322:2e2e2e2e 329:2f2f2f2f 336:30303030 343:31313131 350:32323232 357:33333333 364:34343434 371:35353535 378:36363636 385:37373737 392:38383838 399:39393939 406:3a3a3a3a 413:3b3b3b3b 420:3c3c3c3c 427:3d3d3d3d 434:3e3e3e3e 441:3f3f3f3f 448:40404040 ")
+    (w/check "message decode 65 tags" (dec (full-message 65)) "err ERR_CORRUPT")
+    (w/check "message decode 65524 bytes" (dec-long (cat (w/raw "0100000001000000") (w/pat 65516))) "ok 1:65516:f7df6864d58c557ea90611cd6aaaa08f3ac2c6d5133e86f5c040cbbc085c9a8b ")
+    (w/check "message decode 65528 bytes" (dec-long (cat (w/raw "0100000001000000") (w/pat 65520))) "err ERR_CORRUPT")
+    (w/check "message decode short table" (dec (w/raw "020000000000000001000000")) "err ERR_CORRUPT")
+    (w/check "tag find" (match (rt/rt-tag-find (list (cons 1 "a") (cons 2 "b") (cons 2 "c")) 2) ((res/Some v) v) ((res/None) "none")) "b")
+    (w/check "tag find absent" (match (rt/rt-tag-find (list (cons 1 "a")) 2) ((res/Some v) v) ((res/None) "none")) "none")))
+
+;; Roughtime packets, the request, and the Merkle tree at each limit of its path.
+(def- packet-cases () -> str !try
+  (cat
+    (w/check "frame encode" (w/outcome (rt/rt-frame-encode "aaaa")) "ok 524f55474854494d0400000061616161")
+    (w/check "frame encode 0 bytes" (w/outcome (rt/rt-frame-encode "")) "err ERR_ARG")
+    (w/check "frame encode 5 bytes" (w/outcome (rt/rt-frame-encode "aaaaa")) "err ERR_ARG")
+    (w/check "frame encode 65524 bytes" (summed (rt/rt-frame-encode (w/rep 65524 1))) "ok 65536:694cb08b99889d030581486be210ab5adc6f1be5f060e29d7b5de504f598fd20")
+    (w/check "frame encode 65528 bytes" (summed (rt/rt-frame-encode (w/rep 65528 1))) "err ERR_ARG")
+    (w/check "frame decode" (unframe (w/raw "524f55474854494d0400000061616161")) "ok 61616161")
+    (w/check "frame decode empty message" (unframe (w/raw "524f55474854494d00000000")) "err ERR_CORRUPT")
+    (w/check "frame decode magic" (unframe (w/raw "524f55474854494e0400000061616161")) "err ERR_CORRUPT")
+    (w/check "frame decode length" (unframe (w/raw "524f55474854494d0800000061616161")) "err ERR_CORRUPT")
+    (w/check "frame decode 5-byte message" (unframe (w/raw "524f55474854494d050000006161616161")) "err ERR_CORRUPT")
+    (w/check "frame decode 65536 bytes" (summed (rt/rt-frame-decode (cat (w/raw "524f55474854494df4ff0000") (w/rep 65524 1)))) "ok 65524:1cb57e202563d352f3b062c56e904d2dc4563bbdd89100e2b0339824facec469")
+    (w/check "frame decode 65540 bytes" (summed (rt/rt-frame-decode (cat (w/raw "524f55474854494df8ff0000") (w/rep 65528 1)))) "err ERR_CORRUPT")
+    (w/check "packet encode" (w/outcome (rt/rt-packet-encode (list (cons 1 "aaaa")))) "ok 524f55474854494d0c000000010000000100000061616161")
+    (w/check "packet decode" (decoded (rt/rt-packet-decode (w/raw "524f55474854494d0c000000010000000100000061616161"))) "ok 1:61616161 ")
+    (w/check "request" (summed (rt/rt-build-request (w/pat 32))) "ok 1036:494e21d9f7fb0de45420b68a03a6c04dc0051d449a1e9b531ebf1c1bef3c89a1")
+    (w/check "request nonce 28 bytes" (summed (rt/rt-build-request (w/pat 28))) "err ERR_ARG")
+    (w/check "request nonce 36 bytes" (summed (rt/rt-build-request (w/pat 36))) "err ERR_ARG")
+    (w/check "merkle leaf" (w/hex (rt/rt-merkle-leaf (request))) "96824f771a7a638f5320d0855851236b8869ea92dd8ddadc6d2dcb92747b5676")
+    (w/check "merkle node" (w/hex (rt/rt-merkle-node (w/rep 32 1) (w/rep 32 2))) "2a784a847a5e92f9543ccca0b6132c7e53feacc2acb0abbbf141f7b7671883b8")
+    (w/check "merkle root of one" (root-of (request) 0 "") "ok 96824f771a7a638f5320d0855851236b8869ea92dd8ddadc6d2dcb92747b5676")
+    (w/check "merkle root third level" (root-of (request) 5 (cat (w/rep 32 48) (w/rep 32 49) (w/rep 32 50))) "ok 063d8edc951633a8648a81981d55ebed9f7c1bf4b10bc051da3822f5d2ef01ec")
+    (w/check "merkle root last index" (root-of (request) 7 (cat (w/rep 32 48) (w/rep 32 49) (w/rep 32 50))) "ok d92dd62753f20e8f7f0df4f53d8bc072c702adb23c73f2e5648f876512be4fee")
+    (w/check "merkle root index 8 of 8" (root-of (request) 8 (cat (w/rep 32 48) (w/rep 32 49) (w/rep 32 50))) "err ERR_CORRUPT")
+    (w/check "merkle root index -1" (root-of (request) -1 (w/rep 32 48)) "err ERR_CORRUPT")
+    (w/check "merkle root path 33 bytes" (root-of (request) 0 (w/rep 33 48)) "err ERR_CORRUPT")
+    (w/check "merkle root 32 levels" (root-of (request) 1 (w/rep 1024 48)) "ok 8542064afa632222b16dc2e006f4c9b048a386948f84973546b46e60cb647de0")
+    (w/check "merkle root 33 levels" (root-of (request) 1 (w/rep 1056 48)) "err ERR_CORRUPT")
+    (w/check "merkle root request 1035 bytes" (root-of (w/cut (request) 1) 0 "") "err ERR_ARG")))
+
+;; The widened interval of a sample as low, high, round trip and drift in milliseconds, at each limit of its inputs.
+(def- interval-cases () -> str
+  (let ((iv (lambda ((midp i64) (radi i64) (sent i64) (got i64) (err i64) (ppm i64)) -> str
+              (match (rt/rt-widen-rtt-interval midp radi sent got err ppm) ((res/Err e) (cat "err " e)) ((res/Ok v) (w/nums (list (at v 0) (at v 1) (at v 2) (at v 3))))))))
+    (cat
+      (w/check "interval" (iv 1766000000 2 1000 51000 500 200) "1765999998000 1766000002052 51 1 ")
+      (w/check "interval of no trip" (iv 1766000000 1 5 5 0 0) "1765999999000 1766000001000 0 0 ")
+      (w/check "interval largest error and drift" (iv 1766000000 1 0 3000000000 1000000 999) "1765999999000 1766003005001 3001000 3001 ")
+      (w/check "interval error 1000001" (iv 1766000000 1 0 3000000000 1000001 999) "err ERR_ARG")
+      (w/check "interval error -1" (iv 1766000000 1 5 5 -1 0) "err ERR_ARG")
+      (w/check "interval drift 1000" (iv 1766000000 1 0 3000000000 1000000 1000) "err ERR_ARG")
+      (w/check "interval drift -1" (iv 1766000000 1 5 5 0 -1) "err ERR_ARG")
+      (w/check "interval received before sent" (iv 1766000000 1 6 5 0 0) "err ERR_ARG")
+      (w/check "interval sent -1" (iv 1766000000 1 -1 5 0 0) "err ERR_ARG")
+      (w/check "interval radius 0" (iv 1766000000 0 5 5 0 0) "err ERR_ARG")
+      (w/check "interval starts at 0" (iv 7 7 5 5 0 0) "0 14000 0 0 ")
+      (w/check "interval starts below 0" (iv 7 8 5 5 0 0) "err ERR_LIMIT")
+      (w/check "interval last midpoint" (iv 4503599627369 1 5 5 0 0) "4503599627368000 4503599627370000 0 0 ")
+      (w/check "interval ends past 2^52" (iv 4503599627370 1 5 5 0 0) "err ERR_LIMIT")
+      (w/check "interval midpoint too large" (iv 4503599627371 1 5 5 0 0) "err ERR_ARG"))))
+
+;; A signed Roughtime answer from its pinned source, or the exact refusal.
+(def- sample ((src i64) (op i64) (dialect i64) (pub str) (req str) (answer str)) -> str
+  (match (rt/rt-verify-reply (rt/make-rtsource src op dialect pub) req answer 1000 51000 500 200)
+    ((res/Err e) (cat "err " e))
+    ((res/Ok s)
+     (w/nums (list (rt/rtsample-src-id s) (rt/rtsample-operator-id s) (rt/rtsample-recv-mono-us s) (rt/rtsample-lo-ms s) (rt/rtsample-hi-ms s) (rt/rtsample-midp-s s)
+               (rt/rtsample-radi-s s) (rt/rtsample-rtt-ms s) (rt/rtsample-drift-ms s))))))
+
+;; Verdict of `sample`, or the text of an error that it raises; `of` is the verdict on an answer from the pinned source.
+(def- judged ((src i64) (op i64) (dialect i64) (pub str) (req str) (answer str)) -> str !try (w/attempt (lambda () -> str (sample src op dialect pub req answer))))
+(def- of ((answer str)) -> str !try (judged 3 4 2147483660 (w/raw "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737") (request) answer))
+
+;; Signed answers. A damaged one is the good one with a patched field and a patched signature that is right for the change, so
+;; the signature is no reason to refuse it. For a missing field, its tag becomes the next number, which nobody reads.
+(def- answer-cases () -> str !try
+  (let* ((pub (w/raw "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737")) (good (w/raw "524f55474854494dec010000060000004000000060000000c000000020010000b8010000534947004e4f4e43504154485352455043455254494e4458558a58b358ab031f21e39605ad1c1ae90f63d9f2ef7f9b61455a45b975df3ab025223b6185f854e8638a6601f8a3e012cd9b0d046a77cf6459524776ba42f80c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f303030303030303030303030303030303030303030303030303030303030303031313131313131313131313131313131313131313131313131313131313131313232323232323232323232323232323232323232323232323232323232323232050000000400000008000000100000001800000056455200524144494d49445056455253524f4f540c000080020000008005436900000000070000800c000080063d8edc951633a8648a81981d55ebed9f7c1bf4b10bc051da3822f5d2ef01ec02000000400000005349470044454c4546735ef3c14f13471657c638ff4a65fa98b277f5096b58a3041280587f696a04d3a61090e15551a66389c426046293f32d6e1d060b42897faae1187c05ff4f030300000020000000280000005055424b4d494e544d415854a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f09801436900000000680943690000000005000000")))
+    (cat
+      (w/check "answer" (judged 3 4 2147483660 pub (request) good) "3 4 51000 1765999998000 1766000002052 1766000000 2 51 1 ")
+      (w/check "answer source 0" (judged 0 4 2147483660 pub (request) good) "err ERR_ARG")
+      (w/check "answer operator 0" (judged 3 0 2147483660 pub (request) good) "err ERR_ARG")
+      (w/check "answer other dialect" (judged 3 4 2147483659 pub (request) good) "err ERR_ARG")
+      (w/check "answer key 31 bytes" (judged 3 4 2147483660 (w/cut pub 1) (request) good) "err ERR_ARG")
+      (w/check "answer other key" (judged 3 4 2147483660 (w/raw "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0") (request) good) "err ERR_RIGHTS")
+      (w/check "answer other request" (judged 3 4 2147483660 pub (w/flip (request) 1035) good) "err ERR_RIGHTS")
+      (w/check "answer to a request of another version" (judged 3 4 2147483660 pub (w/patch (request) 36 (w/raw "0b")) good) "err ERR_ARG")
+      (w/check "answer to a request of 1020 bytes" (judged 3 4 2147483660 pub (w/patch (w/cut (request) 4) 8 (w/raw "fc03")) good) "err ERR_ARG")
+      (w/check "answer to a request with a 36-byte nonce" (judged 3 4 2147483660 pub (w/patch (request) 20 (w/raw "28")) good) "err ERR_ARG")
+      (w/check "answer other nonce" (of (w/patch good 125 (w/raw "00000000000000000000000000000000000000000000000000000000000000"))) "err ERR_RIGHTS")
+      (w/check "answer delegation signature" (of (w/patch good 404 (w/raw "62"))) "err ERR_RIGHTS")
+      (w/check "answer response signature" (of (w/patch good 60 (w/raw "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))) "err ERR_RIGHTS")
+      (w/check "answer version" (of (w/patch (w/patch good 60 (w/raw "e237ec19a44c7d18252d07c228e7c1dae55fa3aa7e36231705378c8b1daeb9741d1f6b22528b66687920ea9a70406a413890a7f7ee1b7e6baa31e87f251b2d06")) 292 (w/raw "0b"))) "err ERR_ARG")
+      (w/check "answer version list without ours" (of (w/patch (w/patch good 60 (w/raw "5c13b13865aeeb7508c9601c9340284dfb8d4c02ccfc880098246b3156f92a1490c08d20684f7f0a611d9c79d258478e4c35820393c826de9715586084c64103")) 312 (w/raw "0b"))) "err ERR_ARG")
+      (w/check "answer version list twice ours" (of (w/patch (w/patch good 60 (w/raw "885c64e2c33af09ca5fd72ec3fd105665e47d5446cb037f4129191cc7d0d33ca9f9bae88137e877fc4aa02852c060a950ef426c68a5b00b59203aa3744893c0f")) 308 (w/raw "0c"))) "err ERR_ARG")
+      (w/check "answer other root" (of (w/patch (w/patch good 60 (w/raw "1f6f76fbf42ab668262b3ea4abcfb545b1359fa9185efa33d70ec913d45c35b5ffb5f65071d247a92ae9f595adc5d12fb1006e1d66b71a654bd605da8a48600d")) 316 (w/raw "0000000000000000000000000000000000000000000000000000000000000000"))) "err ERR_RIGHTS")
+      (w/check "answer other index" (of (w/patch good 500 (w/raw "04"))) "err ERR_RIGHTS")
+      (w/check "answer radius 0" (of (w/patch (w/patch good 60 (w/raw "bfcf26d098aa45d853eab8019c4e97f87a8e31b770f874a469e650fb1f673da0ea1c0be62fe2bf8607a1316e38fe3b685d795ce7f94c1dcb8edcf31d54c5db03")) 296 (w/raw "00"))) "err ERR_CORRUPT")
+      (w/check "answer first valid second" (of (w/patch (w/patch good 364 (w/raw "833141a258050a0586bdb519f245c6ab2a0147004295e41e6603bf11f2d400f8ea05237919b2724848bd1edbda9f61654eeea986455efc0c606140278a936a04")) 484 (w/raw "8005"))) "3 4 51000 1765999998000 1766000002052 1766000000 2 51 1 ")
+      (w/check "answer before the first valid second" (of (w/patch (w/patch good 364 (w/raw "80a5bf741fa40f39bf1706bd7dbbb4d1389edf8d85f480ff9d3ebacc64ad6e97d440fd06fd13f3a256c5a8dbc192bf45917dbb6571a3d1f7506d45f4291fb7")) 484 (w/raw "8105"))) "err ERR_STALE")
+      (w/check "answer last valid second" (of (w/patch (w/patch good 364 (w/raw "b9d3b5192d98cfd3cc6aa7d80e59441f7a319b279f7d15465f71fec02db6234efd59d26aaee24fc6b993a3c45d9633ecefa67c39b93014e2883e9379a0277104")) 492 (w/raw "8005"))) "3 4 51000 1765999998000 1766000002052 1766000000 2 51 1 ")
+      (w/check "answer after the last valid second" (of (w/patch (w/patch good 364 (w/raw "4ea6b79727f177055f1b15ea59137b5ea0e6cf4c898bca64434a5ccd377989a599f004d7f2364eae9d0b9d5791acaea3b23d9adf442e2ae288a2d65a53b7e204")) 492 (w/raw "7f05"))) "err ERR_STALE")
+      (w/check "answer without NONC" (of (w/patch good 40 (w/raw "4f"))) "err ERR_CORRUPT")
+      (w/check "answer without CERT" (of (w/patch good 52 (w/raw "44"))) "err ERR_CORRUPT")
+      (w/check "answer without SREP" (of (w/patch good 48 (w/raw "54"))) "err ERR_CORRUPT")
+      (w/check "answer without SIG" (of (w/patch good 36 (w/raw "54"))) "err ERR_CORRUPT")
+      (w/check "answer without INDX" (of (w/patch good 56 (w/raw "4a"))) "err ERR_CORRUPT")
+      (w/check "answer without PATH" (of (w/patch good 44 (w/raw "51"))) "err ERR_CORRUPT")
+      (w/check "answer without ROOT" (of (w/patch (w/patch good 60 (w/raw "74d0a3664db62488228ef4a5b6a48ebc48e7cd2cba9cc678eb1a26bb9e0dd625dcef50378acec8937d331f3f5de7caa50d9bf745aad059c3f2e0a6c8ebcbf00b")) 288 (w/raw "53"))) "err ERR_CORRUPT"))))
+
+;; Interval covered by at least k of the intervals, and the rules for a list of sources.
+(def- quorum-cases () -> str
+  (let* ((ivs (list (cons 0 10) (cons 5 15) (cons 8 20))) (a (w/rep 32 1)) (b (w/rep 32 2))
+         (hull (lambda ((k i64)) -> str (match (rt/time-auth-k-hull ivs k) ((res/None) "none") ((res/Some p) (w/nums (list (car p) (cdr p)))))))
+         (pair-ok (lambda ((id i64) (op i64) (dialect i64) (pub str)) -> str (w/flag (rt/time-auth-sources-valid-p (list (rt/make-rtsource 1 1 2147483660 a) (rt/make-rtsource id op dialect pub)))))))
+    (cat
+      (w/check "hull of 1" (hull 1) "0 20 ")
+      (w/check "hull of 2" (hull 2) "5 15 ")
+      (w/check "hull of 3" (hull 3) "8 10 ")
+      (w/check "hull of 4" (hull 4) "none")
+      (w/check "hull of 0" (hull 0) "none")
+      (w/check "hull of a reversed interval" (match (rt/time-auth-k-hull (list (cons 0 10) (cons 3 2)) 1) ((res/None) "none") ((res/Some _) "some")) "none")
+      (w/check "sources" (pair-ok 2 2 2147483660 b) "yes")
+      (w/check "sources none" (w/flag (rt/time-auth-sources-valid-p nil)) "no")
+      (w/check "sources equal number" (pair-ok 1 2 2147483660 b) "no")
+      (w/check "sources equal operator" (pair-ok 2 1 2147483660 b) "no")
+      (w/check "sources equal key" (pair-ok 2 2 2147483660 a) "no")
+      (w/check "sources other dialect" (pair-ok 2 2 2147483659 b) "no")
+      (w/check "sources key 31 bytes" (pair-ok 2 2 2147483660 (w/rep 31 2)) "no"))))
+
+;; Fields of a parsed TPM answer and of its session part, or the exact refusal.
+(def- parsed ((b str)) -> str
+  (match (t/tpm-parse-rsp b) ((res/Err e) (cat "err " e)) ((res/Ok r) (cat "ok " (w/nums (list (t/tpmrsp-tag r) (t/tpmrsp-size r) (t/tpmrsp-rc r))) (w/hex (t/tpmrsp-body r))))))
+(def- session-parts ((n i64) (b str)) -> str
+  (match (t/tpm-split-session-rsp b n)
+    ((res/Err e) (cat "err " e))
+    ((res/Ok r) (cat "ok " (w/hex (t/tpmsessrsp-handles r)) " " (w/hex (t/tpmsessrsp-params r)) " " (w/hex (t/tpmsessrsp-nonce-tpm r)) " " (str (t/tpmsessrsp-attrs r)) " " (w/hex (t/tpmsessrsp-hmac r))))))
+
+;; The two views above, or the text of an error that they raise.
+(def- answered ((b str)) -> str !try (w/attempt (lambda () -> str (parsed b))))
+(def- split ((n i64) (b str)) -> str !try (w/attempt (lambda () -> str (session-parts n b))))
+
+;; TPM numbers, command frames and answers.
+(def- tpm-frame-cases () -> str !try
+  (cat
+    (w/check "tpm u8 u16 u32" (w/hex (cat (t/tpm-u8 171) (t/tpm-u16 258) (t/tpm-u32 4278255360))) "ab0102ff00ff00")
+    (w/check "tpm sized buffer" (w/hex (t/tpm-2b (w/pat 300))) "012c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30")
+    (w/check "tpm read u16" (number t/tpm-rd-u16 (w/raw "00fffe") 1) "65534")
+    (w/check "tpm read u16 past the end" (number t/tpm-rd-u16 (w/raw "00fffe") 2) "-1")
+    (w/check "tpm read u16 offset -1" (number t/tpm-rd-u16 (w/raw "00fffe") -1) "-1")
+    (w/check "tpm read u32" (number t/tpm-rd-u32 (w/raw "00fffefdfc") 1) "4294901244")
+    (w/check "tpm read u32 past the end" (number t/tpm-rd-u32 (w/raw "00fffefdfc") 2) "-1")
+    (w/check "tpm read u32 offset -1" (number t/tpm-rd-u32 (w/raw "00fffefdfc") -1) "-1")
+    (w/check "tpm read sized buffer" (let ((p (t/tpm-rd-2b (w/raw "000003616263") 1))) (cat (car p) " " (str (cdr p)))) "abc 6")
+    (w/check "tpm read sized buffer cut" (w/num (cdr (t/tpm-rd-2b (w/raw "0000036162") 1))) "-1")
+    (w/check "tpm command" (w/hex (t/tpm-cmd-frame 32769 379 "hhhh" "ignored" "pp")) "8001000000100000017b686868687070")
+    (w/check "tpm command with a session" (w/hex (t/tpm-cmd-frame 32770 311 "hhhh" "auth" "pp")) "800200000018000001376868686800000004617574687070")
+    (w/check "tpm command start session" (w/hex (t/tpm-cmd-start-auth-session 27373570 (w/pat 32) 1)) "80010000003b000001764000000701a1b0020020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000010010000b")
+    (w/check "tpm command define space" (w/hex (t/tpm-cmd-nv-define-space (w/pat 32) "public")) "8002000000450000012a40000001000000094000000900000000000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00067075626c6963")
+    (w/check "tpm command define space authorization 31 bytes" (w/hex (t/tpm-cmd-nv-define-space (w/pat 31) "public")) "empty")
+    (w/check "tpm command define space authorization 33 bytes" (w/hex (t/tpm-cmd-nv-define-space (w/pat 33) "public")) "empty")
+    (w/check "tpm command policy secret" (w/hex (t/tpm-cmd-policy-secret 27373568 50331648 "auth" (w/pat 16) (w/pat 32))) "8002000000540000015101a1b0000300000000000004617574680010000102030405060708090a0b0c0d0e0f0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000")
+    (w/check "tpm answer" (answered (w/raw "80010000000e00000000626f6479")) "ok 32769 14 0 626f6479")
+    (w/check "tpm answer with a session" (answered (w/raw "80020000000e00000922626f6479")) "ok 32770 14 2338 626f6479")
+    (w/check "tpm answer 10 bytes" (answered (w/raw "80010000000a00000000")) "ok 32769 10 0 empty")
+    (w/check "tpm answer 9 bytes" (answered (w/raw "800100000009000000")) "err TPM response truncated (< 10 bytes)")
+    (w/check "tpm answer tag" (answered (w/raw "80030000000e00000000626f6479")) "err TPM response invalid tag")
+    (w/check "tpm answer size" (answered (w/raw "80010000000f00000000626f6479")) "err TPM response size mismatch")
+    (w/check "tpm session answer" (split 1 (w/raw "8000000100000006706172616d730020808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")) "ok 80000001 706172616d73 808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f 1 c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")
+    (w/check "tpm session answer without handles" (split 0 (w/raw "00000006706172616d730020808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")) "ok empty 706172616d73 808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f 1 c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")
+    (w/check "tpm session answer -1 handles" (split -1 (w/raw "00000006706172616d730020808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")) "err TPM session response truncated before parameterSize")
+    (w/check "tpm session answer cut size" (split 1 (w/raw "80000001000000")) "err TPM session response truncated before parameterSize")
+    (w/check "tpm session answer parameter size" (split 1 (w/raw "80000001000000c8706172616d730020808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")) "err TPM session response parameterSize out of bounds")
+    (w/check "tpm session answer cut mac" (split 1 (w/raw "8000000100000006706172616d730020808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb51")) "err TPM session response auth section truncated")
+    (w/check "tpm session answer tail" (split 1 (w/raw "8000000100000006706172616d730020808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb510100")) "err TPM session response trailing bytes")))
+
+;; Verdicts on creation data, creation tickets, creation certificates, null tickets and public areas.
+(def- made ((b str)) -> str !try (w/attempt (lambda () -> str (w/flag (t/tpm-check-creation-data b (w/rep 32 68) (w/raw "000b3333333333333333333333333333333333333333333333333333333333333333"))))))
+(def- ticket ((b str) (n i64)) -> str !try (w/attempt (lambda () -> str (w/flag (t/tpm-check-creation-ticket b n)))))
+(def- certified ((b str)) -> str !try (w/attempt (lambda () -> str (w/flag (t/tpm-check-certify-creation-rsp b (w/raw "000b6666666666666666666666666666666666666666666666666666666666666666") (w/rep 32 119))))))
+(def- null-ticket ((b str)) -> str !try (w/attempt (lambda () -> str (w/flag (t/tpm-check-null-secret-ticket b)))))
+(def- public ((kind i64) (b str)) -> str !try (w/attempt (lambda () -> str (w/flag (t/tpm-check-obj-public-p b kind (w/rep 32 162) (w/rep 32 164) (w/rep 32 167))))))
+
+;; TPM objects that prove how the seed was made, each with one field changed.
+(def- tpm-proof-cases () -> str !try
+  (let* ((data (w/raw "00000001000b039410000020444444444444444444444444444444444444444444444444444444444444444401000b0022000b33333333333333333333333333333333333333333333333333333333333333330022000b60160fc5d9f19e597a7bed08430694304b6bbc69586833858b13bb118baf46400000")) (tk (w/raw "80214000000100205555555555555555555555555555555555555555555555555555555555555555")) (cert (w/raw "006dff544347801a0004400000070000000000000000000000000000000000000000000000000000000022000b6666666666666666666666666666666666666666666666666666666666666666002077777777777777777777777777777777777777777777777777777777777777770010")) (root (w/raw "0023000b0003047200000006008000430010000300100020010101010101010101010101010101010101010101010101010101010101010100200202020202020202020202020202020202020202020202020202020202020202")) (sealed (w/raw "0008000b0000049200200a228c737c2ca8fc5b584c24d3cbee359d23c74ba609e31ec3a07e5c24426b5c001000200303030303030303030303030303030303030303030303030303030303030303")))
+    (cat
+      (w/check "creation data" (made data) "yes")
+      (w/check "creation data selection" (made (w/patch data 7 (w/raw "95"))) "no")
+      (w/check "creation data digest" (made (w/patch data 43 (w/raw "45"))) "no")
+      (w/check "creation data locality" (made (w/patch data 44 (w/raw "02"))) "no")
+      (w/check "creation data algorithm" (made (w/patch data 46 (w/raw "0c"))) "no")
+      (w/check "creation data parent" (made (w/patch data 82 (w/raw "32"))) "no")
+      (w/check "creation data qualified parent" (made (w/patch data 87 (w/raw "3333333333333333333333333333333333333333333333333333333333333333"))) "no")
+      (w/check "creation data outside info" (made (cat (w/cut data 2) (w/raw "000178"))) "no")
+      (w/check "creation data tail" (made (cat data "x")) "no")
+      (w/check "creation data cut" (made (w/cut data 1)) "no")
+      (w/check "creation data 46 bytes" (made (sub data 0 46)) "no")
+      (w/check "ticket 32" (ticket tk 32) "yes")
+      (w/check "ticket 48" (ticket (w/raw "8021400000010030555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555") 48) "yes")
+      (w/check "ticket 64" (ticket (w/raw "802140000001004055555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555") 64) "yes")
+      (w/check "ticket 33" (ticket (w/raw "8021400000010021555555555555555555555555555555555555555555555555555555555555555555") 33) "no")
+      (w/check "ticket other length" (ticket (w/raw "8021400000010030555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555") 32) "no")
+      (w/check "ticket tag" (ticket (w/patch tk 1 (w/raw "23")) 32) "no")
+      (w/check "ticket hierarchy" (ticket (w/patch tk 5 (w/raw "07")) 32) "no")
+      (w/check "ticket tail" (ticket (cat tk "x") 32) "no")
+      (w/check "ticket 7 bytes" (ticket (sub tk 0 7) 32) "no")
+      (w/check "certificate" (certified cert) "yes")
+      (w/check "certificate magic" (certified (w/patch cert 5 (w/raw "46"))) "no")
+      (w/check "certificate type" (certified (w/patch cert 7 (w/raw "18"))) "no")
+      (w/check "certificate signer" (certified (w/patch cert 13 (w/raw "01"))) "no")
+      (w/check "certificate extra data" (certified (w/raw "006eff544347801a000440000007000178000000000000000000000000000000000000000000000000000022000b6666666666666666666666666666666666666666666666666666666666666666002077777777777777777777777777777777777777777777777777777777777777770010")) "no")
+      (w/check "certificate object" (certified (w/patch cert 76 (w/raw "67"))) "no")
+      (w/check "certificate creation hash" (certified (w/patch cert 79 (w/raw "76"))) "no")
+      (w/check "certificate signature scheme" (certified (w/patch cert 112 (w/raw "18"))) "no")
+      (w/check "certificate tail" (certified (cat cert "x")) "no")
+      (w/check "certificate inner tail" (certified (w/raw "006eff544347801a0004400000070000000000000000000000000000000000000000000000000000000022000b666666666666666666666666666666666666666666666666666666666666666600207777777777777777777777777777777777777777777777777777777777777777780010")) "no")
+      (w/check "certificate cut" (certified (w/cut cert 3)) "no")
+      (w/check "null ticket" (null-ticket (w/raw "8023400000070000")) "yes")
+      (w/check "null ticket tag" (null-ticket (w/raw "8021400000070000")) "no")
+      (w/check "null ticket hierarchy" (null-ticket (w/raw "8023400000010000")) "no")
+      (w/check "null ticket digest" (null-ticket (w/raw "8023400000070001")) "no")
+      (w/check "null ticket tail" (null-ticket (w/raw "802340000007000078")) "no")
+      (w/check "root key" (public 0 root) "yes")
+      (w/check "root key template" (public 0 (w/flip root 7)) "no")
+      (w/check "root key 31-byte x" (public 0 (w/raw "0023000b000304720000000600800043001000030010001f0101010101010101010101010101010101010101010101010101010101010100200202020202020202020202020202020202020202020202020202020202020202")) "no")
+      (w/check "root key 33-byte y" (public 0 (w/raw "0023000b000304720000000600800043001000030010002001010101010101010101010101010101010101010101010101010101010101010021020202020202020202020202020202020202020202020202020202020202020202")) "no")
+      (w/check "root key 21 bytes" (public 0 (sub root 0 21)) "no")
+      (w/check "root key tail" (public 0 (cat root "x")) "no")
+      (w/check "sealed seed" (public 1 sealed) "yes")
+      (w/check "sealed seed other policy" (public 1 (w/patch sealed 10 (w/raw "0b"))) "no")
+      (w/check "sealed seed 31-byte name" (public 1 (w/raw "0008000b0000049200200a228c737c2ca8fc5b584c24d3cbee359d23c74ba609e31ec3a07e5c24426b5c0010001f03030303030303030303030303030303030303030303030303030303030303")) "no")
+      (w/check "sealed seed tail" (public 1 (cat sealed "x")) "no")
+      (w/check "sealed seed 43 bytes" (public 1 (sub sealed 0 43)) "no")
+      (w/check "static seed 45 bytes" (public 2 (sub sealed 0 45)) "no")
+      (w/check "static seed 31-byte name" (public 2 (w/raw "0008000b0000049200200a228c737c2ca8fc5b584c24d3cbee359d23c74ba609e31ec3a07e5c24426b5c0010001f03030303030303030303030303030303030303030303030303030303030303")) "no")
+      (w/check "static seed any policy" (public 2 (w/patch sealed 10 (w/raw "0b"))) "yes")
+      (w/check "static seed attributes" (public 2 (w/patch sealed 7 (w/raw "93"))) "no")
+      (w/check "static seed scheme" (public 2 (w/patch sealed 43 (w/raw "11"))) "no")
+      (w/check "static seed tail" (public 2 (cat sealed "x")) "no"))))
+
+;; A relay frame with the given fields; every other field is fixed.
+(def- relay-frame ((uuid str) (dev str) (kid str) (prev str) (uid str) (nonce str) (sig str) (ct str)) -> vs/VaultSyncFrame
+  (vs/make-vaultsyncframe uuid 7 dev 9 kid prev uid 1 1766000000123 3 nonce ct sig))
+
+;; A relay frame whose field i has d bytes more than it should, and whose ciphertext is ct.
+(def- frame-with ((i i64) (d i64) (ct str)) -> vs/VaultSyncFrame
+  (let ((n (lambda ((k i64) (size i64)) -> i64 (if (fx= i k) (fx+ size d) size))))
+    (relay-frame (w/rep (n 0 16) 161) (w/rep (n 1 16) 178) (w/rep (n 2 32) 195) (w/rep (n 3 32) 212) (w/rep (n 4 16) 229) (w/rep (n 5 12) 246) (w/rep (n 6 64) 90) ct)))
+
+;; Every field of a decoded relay frame, or the exact refusal.
+(def- relay-fields ((b str)) -> str
+  (match (ry/vlt-relay-decode-frame b)
+    ((res/Err e) (cat "err " e))
+    ((res/Ok f)
+     (cat "ok " (w/nums (list (vs/vaultsyncframe-sync-epoch f) (vs/vaultsyncframe-dev-seq f) (vs/vaultsyncframe-op f) (vs/vaultsyncframe-hlc-ms f) (vs/vaultsyncframe-hlc-cnt f)))
+       (w/sum (cat (vs/vaultsyncframe-vault-uuid f) (vs/vaultsyncframe-sender-dev f) (vs/vaultsyncframe-epoch-key-id f) (vs/vaultsyncframe-prev-hash f)
+                (vs/vaultsyncframe-sync-uid f) (vs/vaultsyncframe-nonce12 f) (vs/vaultsyncframe-sig64 f) (vs/vaultsyncframe-ct f)))))))
+
+;; Fields of `relay-fields`, or the text of an error that it raises.
+(def- relayed ((b str)) -> str !try (w/attempt (lambda () -> str (relay-fields b))))
+
+;; Relay frames: each fixed field one byte too long, the ciphertext at both limits, and each header rule.
+(def- relay-cases () -> str !try
+  (let ((enc (lambda ((i i64) (d i64) (ct str)) -> str (summed (ry/vlt-relay-encode-frame (frame-with i d ct))))) (good (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")))
+    (cat
+      (w/check "relay encode" (w/outcome (ry/vlt-relay-encode-frame (frame-with -1 0 (w/pat 40)))) "ok 414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")
+      (w/check "relay encode ciphertext 16 bytes" (enc -1 0 (w/pat 16)) "ok 249:53e2f67bc8f77207397ddc9f42f07764b99361641638b793b9fce3d74fa46261")
+      (w/check "relay encode ciphertext 15 bytes" (enc -1 0 (w/pat 15)) "err ERR_SIZE: frame ciphertext out of bounds")
+      (w/check "relay encode ciphertext 8192 bytes" (enc -1 0 (w/pat 8192)) "ok 8425:fe0f687645b4612791d9dc961777281ad8bd79a91f9b3a3355bc6a24227120c7")
+      (w/check "relay encode ciphertext 8193 bytes" (enc -1 0 (w/pat 8193)) "err ERR_SIZE: frame ciphertext out of bounds")
+      (w/check "relay encode vault 17 bytes" (enc 0 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode device 17 bytes" (enc 1 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode key id 33 bytes" (enc 2 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode previous hash 33 bytes" (enc 3 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode entry 17 bytes" (enc 4 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode nonce 13 bytes" (enc 5 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode signature 65 bytes" (enc 6 1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay encode signature 63 bytes" (enc 6 -1 (w/pat 40)) "err ERR_FORMAT: VaultSyncFrame fixed field length mismatch")
+      (w/check "relay decode" (relayed good) "ok 7 9 1 1766000000123 3 228:d0fa47e0687a35bae9aa14919caeaf52c77631a62cf010c8464f3788e0c51cf0")
+      (w/check "relay decode 249 bytes" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a10000000000102030405060708090a0b0c0d0e0f")) "ok 7 9 1 1766000000123 3 204:62f1aadeece4d205012624fab81e3f4361e789f6c80fe0d4c3f7cdcb492d3abb")
+      (w/check "relay decode 248 bytes" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0f000000000102030405060708090a0b0c0d0e")) "err ERR_FORMAT: truncated AOSRLY1 frame")
+      (w/check "relay decode magic" (relayed (w/raw "414f53524c59320001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "err ERR_FORMAT: bad AOSRLY1 magic")
+      (w/check "relay decode version 2" (relayed (w/raw "414f53524c59310002000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "err ERR_FORMAT: bad AOSRLY1 version")
+      (w/check "relay decode ciphertext length" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a29000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "err ERR_CORRUPT: AOSRLY1 ct_len mismatch")
+      (w/check "relay decode ciphertext 8193 bytes" (relayed (cat (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a01200000") (w/pat 8193))) "err ERR_CORRUPT: AOSRLY1 ct_len mismatch")
+      (w/check "relay decode epoch 2^52-1" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1ffffffffffff0f00b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "ok 4503599627370495 9 1 1766000000123 3 228:d0fa47e0687a35bae9aa14919caeaf52c77631a62cf010c8464f3788e0c51cf0")
+      (w/check "relay decode epoch 2^52" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10000000000001000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "err ERR_CORRUPT: AOSRLY1 u64 exceeds 52-bit bound")
+      (w/check "relay decode sequence 2^52-1" (relayed (w/patch good 52 (w/raw "ffffffffffff0f00"))) "ok 7 4503599627370495 1 1766000000123 3 228:d0fa47e0687a35bae9aa14919caeaf52c77631a62cf010c8464f3788e0c51cf0")
+      (w/check "relay decode sequence 2^52" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20000000000001000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5017b7ccd2d9b01000003000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "err ERR_CORRUPT: AOSRLY1 u64 exceeds 52-bit bound")
+      (w/check "relay decode clock 2^52-1" (relayed (w/patch good 141 (w/raw "ffffffffffff0f00"))) "ok 7 9 1 4503599627370495 3 228:d0fa47e0687a35bae9aa14919caeaf52c77631a62cf010c8464f3788e0c51cf0")
+      (w/check "relay decode clock 2^52" (relayed (w/patch good 141 (w/raw "0000000000001000"))) "err ERR_CORRUPT: AOSRLY1 u64 exceeds 52-bit bound")
+      (w/check "relay decode clock 2^56" (relayed (w/raw "414f53524c59310001000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10700000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20900000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e501000000000000000103000000f6f6f6f6f6f6f6f6f6f6f6f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a28000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")) "err ERR_CORRUPT: AOSRLY1 u64 exceeds 52-bit bound"))))
+
+;; A relay that holds n blobs of size bytes.
+(def- holding ((r ry/VaultDumbRelay) (n i64) (size i64)) -> ry/VaultDumbRelay
+  (if (fx<= n 0) r (holding (ry/vlt-relay-push-raw r (w/rep size 7)) (fx- n 1) size)))
+
+;; Number of blobs, number of dropped blobs, and the digest of all blobs.
+(def- queue ((r ry/VaultDumbRelay)) -> str
+  (cat (w/nums (list (length (ry/vaultdumbrelay-blobs r)) (ry/vaultdumbrelay-dropped-count r))) (w/hex (sha256 (string-join (ry/vaultdumbrelay-blobs r) "|")))))
+
+;; The relay queue at its limits of blobs and bytes, and what an untrusted relay may do to it.
+(def- queue-cases () -> str
+  (let* ((none (ry/vlt-relay-empty)) (two (ry/vlt-relay-push-raw (ry/vlt-relay-push-raw none "first") "second")) (frame (frame-with -1 0 (w/pat 40)))
+         (push (lambda ((r ry/VaultDumbRelay)) -> str (match (ry/vlt-relay-push-frame r frame) ((res/Err e) (cat "err " e)) ((res/Ok q) (queue q))))))
+    (cat
+      (w/check "queue of two" (queue two) "2 0 24232540e742943d4adc551f1edb020a6a7ab21f4fc64f79cb67275223c3ded5")
+      (w/check "queue reversed" (queue (ry/vlt-relay-reverse-blobs two)) "2 0 4a0800b41de2cd024dd2c161d2d155d84a3d4c1e65055630534dc079deb369d5")
+      (w/check "queue doubled" (queue (ry/vlt-relay-duplicate-all two)) "4 0 86ec392810e4ad5e78e85ac6cd7b73a6fd3ee6e85dd6aa0ff046f0f8e7fafce1")
+      (w/check "queue doubled to 512" (queue (ry/vlt-relay-duplicate-all (holding none 300 1))) "512 0 70d0cbfd249419cacb8a44f12a8fe99794603c83b1334019ca7680da5b46e60a")
+      (w/check "queue pushes a frame" (push none) "1 0 cf4d173c426772a9dae266e4cab0509092389192cb7be6dd7e8f15be0678f8ea")
+      (w/check "queue takes frame 512" (push (holding none 511 1)) "512 0 2120077e06a88795da196970132ca3736222b8034caaaa7f0a81a80942084b6c")
+      (w/check "queue refuses frame 513" (push (holding none 512 1)) "err ERR_LIMIT: relay queue exceeds 512 frames")
+      (w/check "queue takes 4 MiB" (push (ry/vlt-relay-push-raw (holding none 255 16384) (w/rep 16111 7))) "257 0 0a715b1835df6161bee94322e4412d8e4e829d4a16cf038d237b489b3b29599f")
+      (w/check "queue refuses 4 MiB and a byte" (push (ry/vlt-relay-push-raw (holding none 255 16384) (w/rep 16112 7))) "err ERR_LIMIT: relay queue exceeds 4 MiB byte cap")
+      (w/check "queue takes a blob of 16384 bytes" (queue (holding none 1 16384)) "1 0 70986737435b5f89e119558ba7d29e5bb8768dd18c16beaaaa09298bf586b275")
+      (w/check "queue drops a blob of 16385 bytes" (queue (holding none 1 16385)) "0 1 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+      (w/check "queue drops blob 513" (queue (holding none 513 1)) "512 1 70d0cbfd249419cacb8a44f12a8fe99794603c83b1334019ca7680da5b46e60a")
+      (w/check "queue drops blob past 4 MiB" (queue (holding none 257 16384)) "256 1 750be3d242beaf002f10e0d005a7ce0d4d4fdc5fc994cee21775b92e3bc014af")
+      (w/check "queue tampers with a ciphertext" (queue (ry/vlt-relay-tamper-first-ct (ry/vlt-relay-push-raw two (w/pat 240)))) "3 0 09b0ccb7f8d3a1d1642e553fe80a8e05df6a010c184da56f1781462660a668c8")
+      (w/check "queue finds text" (w/flag (ry/vlt-relay-contains-plaintext-p two "irs")) "yes")
+      (w/check "queue finds no other text" (w/flag (ry/vlt-relay-contains-plaintext-p two "third")) "no"))))
+
+;; Print every case of this program.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish
+    (cat (w/group "numbers" number-cases) (w/group "messages" message-cases) (w/group "packets" packet-cases) (w/group "intervals" interval-cases) (w/group "answers" answer-cases)
+      (w/group "quorum" quorum-cases) (w/group "tpm frames" tpm-frame-cases) (w/group "tpm proofs" tpm-proof-cases) (w/group "relay" relay-cases) (w/group "queue" queue-cases))))
