@@ -736,6 +736,8 @@
          (rman (sl/seal-rekey-manifest kr1b kr2 0 old-m (seq-bytes 61 24) new-segs 4 "log-4.adml" (seq-bytes 71 24)))
          ;; Reject non-monotonic log seq on manifest rekey BEFORE wiping kr1b (SealBadHeader = 14).
          (rej-lseq (fx= (err-code (sl/seal-rekey-manifest kr1b kr2 0 old-m (seq-bytes 81 24) new-segs 3 "log-3.adml" (seq-bytes 91 24))) 14))
+         (rej-slot (and (fx= (err-code (sl/seal-rekey-manifest kr1b kr2 -1 old-m (seq-bytes 61 24) new-segs 4 "log-4.adml" (seq-bytes 71 24))) 14)
+                        (fx= (err-code (sl/seal-rekey-manifest kr1b kr2 2 old-m (seq-bytes 61 24) new-segs 4 "log-4.adml" (seq-bytes 71 24))) 14)))
          ;; Reject uncheckpointed WAL (`cut-lsn < durable-frontier`) on manifest rekey (SealBadHeader = 14).
          (unckpt-m (sl/make-sealedmanifest 5 1 2 16777216 did (seq-bytes 31 24) (seq-bytes 41 32) 1 100 105 3
                                            (list (sg/make-structentry 1 1 1 t))
@@ -786,7 +788,7 @@
                 (and (not (fx= (err-code (sl/check-sealed-higher-unlisted-log kr1b 4 lh)) 0))
                      (fx= (err-code (sl/check-sealed-higher-unlisted-log-rekey kr1b kr2c 4 lh)) 0))))
              (_ nil))))
-    (and rej-dup rej-did seg2-ok man-ok rej-lseq rej-unckpt ok-6b rej-cross-be rej-mixed rekey-unlisted-ok)))
+    (and rej-dup rej-did seg2-ok man-ok rej-lseq rej-slot rej-unckpt ok-6b rej-cross-be rej-mixed rekey-unlisted-ok)))
 
 ;; True iff be treats bad as holding no key: not live, and unequal to everything (itself included) without trapping.
 (def- no-key-p ((be sl/SealBackend) (good sl/SealKey) (bad sl/SealKey)) -> bool
@@ -909,7 +911,203 @@
          (mixed-inputs-p be6a nil nil) (mixed-inputs-p be6a t nil)
          (mixed-inputs-p be6b nil t) (mixed-inputs-p be6b t t))))
 
-;; Run all 13 test groups; returns 0 if all pass, else 1-based failing group index.
+;; Manifest with n row segments after the genesis one, so that its padded length grows by a 4 KiB page every 56 or 57.
+(def- mk-wide-manifest ((n i64) (msalt str)) -> sl/SealedManifest
+  (sl/make-sealedmanifest 5 1 2 16777216 (fx-db-id) msalt (fx-schema-fp) 1 10 12 2 nil
+    (cons (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0) (row-segs n nil))
+    (list (sl/make-sealedlogentry 2 "log-2.adml" (fx-log-salt) 11 0))))
+
+;; Row segment entries n, n-1, ... 1 in front of acc, in ascending order.
+(def- row-segs ((n i64) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+  (if (fx<= n 0) acc
+    (row-segs (fx- n 1) (cons (sg/make-segentry 2 (cat "seg-1-" (str n) ".adms") 4096 n 5 0 0) acc))))
+
+;; True iff the last 4 bytes of raw are the CRC32C of the rest, computed over the bytes themselves.
+(def- trailer-ok ((raw str)) -> bool
+  (let ((n (fx- (len raw) 4))) (fx= (bytes-crc32c raw 0 n) (bytes-u32-at raw n))))
+
+;; Error code of slot with byte pos set to 1 and its CRC repaired, or -1 when opening and selecting disagree.
+(def- pad-code ((kr sl/SealKeyRing) (slot str) (pos i64)) -> i64
+  (let* ((bad (reseal-crc (set-byte slot pos 1))) (c (err-code (sl/open-manifest kr bad 0))))
+    (if (fx= c (err-code (sl/seal-select-and-open-manifest kr bad "" 0))) c -1)))
+
+;; True iff a non-zero byte at pos, pos + 4096, ... and just before and after each of those is found up to offset 65532.
+(def- pad-bytes-checked ((kr sl/SealKeyRing) (slot str) (pos i64)) -> bool
+  (or (fx>= pos 65531)
+      (and (fx= (pad-code kr slot pos) 15) (fx= (pad-code kr slot (fx+ pos 1)) 15)
+           (fx= (pad-code kr slot (if (fx> (fx+ pos 4095) 65531) 65531 (fx+ pos 4095))) 15)
+           (pad-bytes-checked kr slot (fx+ pos 4096)))))
+
+;; Manifests with 0, 56, 112, ... 447 row segments: CRC of the padded slot, round trip, and every page of the padding.
+(def- padded-slots-ok ((kr sl/SealKeyRing) (n i64)) -> bool
+  (let* ((slot (ok-out (sl/seal-manifest kr (mk-wide-manifest n (idx-salt n))))) (end (fx+ 88 (bytes-u32-at slot 84))))
+    (and (fx= (len slot) 65536) (trailer-ok slot)
+         (match (sl/seal-select-and-open-manifest kr "" slot 5)
+           ((res/Ok p) (and (fx= (sl/sealedslotpick-slot p) 1)
+                            (fx= (len (sl/sealedmanifest-segs (sl/sealedslotpick-manifest p))) (fx+ n 1))))
+           ((res/Err _) nil))
+         (pad-bytes-checked kr slot end) (fx= (pad-code kr slot 65531) 15) (fx= (pad-code kr slot (fx- end 1)) 7)
+         (or (fx>= n 447) (padded-slots-ok kr (if (fx> (fx+ n 56) 447) 447 (fx+ n 56)))))))
+
+;; Code for an all-zero body whose ciphertext length field is n: the padding is then 65444 - n bytes long.
+(def- short-pad-code ((kr sl/SealKeyRing) (slot str) (n i64) (last i64)) -> i64
+  (err-code (sl/open-manifest kr (reseal-crc (cat (sub slot 0 84) (bytes-u32 n) (zeros 65443) (bytes-byte last) (zeros 4))) 0)))
+
+;; Group 14: zero padding of manifest slots, whose CRC32C is computed without reading it and which is compared by the page.
+(def- g14-slot-padding () -> bool
+  (let* ((kr (mk-kat-ring)) (slot (ok-out (sl/seal-manifest kr (mk-wide-manifest 0 (fx-man-salt))))) (bad (flip slot 65533)))
+    (and (padded-slots-ok kr 0)
+         ;; padding of 0, 1, 4095, 4096, 4097 and 65424 bytes; the last body byte is ciphertext only for the first
+         (fx= (short-pad-code kr slot 65444 1) 7) (fx= (short-pad-code kr slot 65443 1) 15) (fx= (short-pad-code kr slot 65443 0) 7)
+         (fx= (short-pad-code kr slot 61349 1) 15) (fx= (short-pad-code kr slot 61349 0) 7) (fx= (short-pad-code kr slot 61348 1) 15)
+         (fx= (short-pad-code kr slot 61347 1) 15) (fx= (short-pad-code kr slot 61347 0) 7) (fx= (short-pad-code kr slot 20 0) 7)
+         (fx= (short-pad-code kr slot 19 0) 9) (fx= (short-pad-code kr slot 65445 0) 9) (fx= (short-pad-code kr slot 4294967295 0) 9)
+         ;; a slot is only opened without a second CRC check after selection has done one
+         (fx= (err-code (sl/open-manifest kr bad 0)) 13)
+         (fx= (err-code (sl/seal-select-and-open-manifest kr bad "" 0)) 16)
+         (fx= (err-code (sl/seal-select-and-open-manifest kr bad slot 0)) 0)
+         (fx= (err-code (sl/seal-select-and-open-manifest kr slot slot -1)) 14))))
+
+;; True iff a salt that differs from the recorded one only in byte i is accepted, for i up to 23.
+(def- near-salts-ok ((kr sl/SealKeyRing) (i i64)) -> bool
+  (or (fx>= i 24)
+      (and (fx= (err-code (sl/seal-log-header kr 2 11 (flip (idx-salt 7) i))) 0)
+           (fx= (err-code (sl/seal-log-header kr 2 11 (set-byte (idx-salt 7) i (fxxor (byte (idx-salt 7) i) 128)))) 0)
+           (near-salts-ok kr (fx+ i 1)))))
+
+;; True iff each of the salts i, i+1, ... n-1 that kr has recorded is refused, wherever it is in the history.
+(def- repeats-refused ((kr sl/SealKeyRing) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (fx= (err-code (sl/seal-log-header kr 2 11 (idx-salt i))) 5) (repeats-refused kr (fx+ i 1) n))))
+
+;; Segments of n payload bytes in 4 KiB chunks: file CRC and round trip at the chunk boundaries in ns.
+(def- chunk-edges-ok ((kr sl/SealKeyRing) (ns (list i64))) -> bool
+  (or (null ns)
+      (let* ((pt (sub (grow-str (kat-seg-pt) 16384) 0 (car ns))) (env (ok-out (sl/seal-segment kr 2 "seg-9-0.adms" (idx-salt 3) 4096 pt))))
+        (and (trailer-ok env) (equal (ok-str (sl/open-segment kr 2 "seg-9-0.adms" env)) pt)
+             (fx= (err-code (sl/open-segment kr 2 "seg-9-0.adms" (reseal-crc (flip env (fx- (len env) 5))))) 7)
+             (chunk-edges-ok kr (cdr ns))))))
+
+;; Group 15: salt history compared by words, and segment files whose CRC32C is built up chunk by chunk.
+(def- g15-salts-and-chunks () -> bool
+  (match (sl/seal-log-header (mk-kat-ring) 2 11 (idx-salt 7))
+    ((res/Err _) nil)
+    ((res/Ok o) (and (fx= (err-code (sl/seal-log-header (sl/sealout-ring o) 2 11 (idx-salt 7))) 5)
+                     (near-salts-ok (sl/sealout-ring o) 0) (repeats-refused (seal-n-salts (mk-kat-ring) 0 5) 0 5)
+                     (chunk-edges-ok (mk-kat-ring) (list 0 1 4095 4096 4097 8192 8193 12288))))))
+
+;; n frame headers with ciphertext length cl and lsn, a valid salted CRC, and nothing behind them.
+(def- forged-headers ((cl i64) (lsn i64) (n i64)) -> str
+  (let ((h (cat (bytes-u32 cl) (bytes-u64 lsn))))
+    (sub (grow-str (cat h (bytes-u32 (crc32c-str (crc32c-str 0 (fx-log-salt) 0 24) h 0 12))) (fx* 16 n)) 0 (fx* 16 n))))
+
+;; Code of the unlisted-log check for a log of a valid header and body.
+(def- unlisted-code ((kr sl/SealKeyRing) (body str)) -> i64
+  (err-code (sl/check-sealed-higher-unlisted-log kr 2 (cat (ok-out (sl/seal-log-header kr 2 11 (fx-log-salt))) body))))
+
+;; True iff an authentic frame is found behind k, k+1, ... 20 bytes of junk, with and without bytes after it, but not when
+;; it was sealed for another offset or its header CRC is wrong.
+(def- embedded-found ((kr sl/SealKeyRing) (k i64)) -> bool
+  (let* ((junk (sub (kat-seg-pt) 0 k)) (fr (ok-str (sl/seal-log-frame kr 2 (fx-log-salt) (fx+ 100 k) 1 1 ""))))
+    (or (fx> k 20)
+        (and (fx= (unlisted-code kr (cat junk fr)) 22) (fx= (unlisted-code kr (cat junk fr "tail")) 22)
+             (fx= (unlisted-code kr (cat junk (flip fr 12))) 0) (fx= (unlisted-code kr (cat "x" junk fr)) 0)
+             (fx= (unlisted-code kr (cat junk (sub fr 0 39))) 0) (embedded-found kr (fx+ k 1))))))
+
+;; Group 16: the search for frames in an unlisted log, which looks at the header fields before the header CRC.
+(def- g16-unlisted-search () -> bool
+  (let ((kr (mk-kat-ring)))
+    (and (embedded-found kr 0)
+         ;; a candidate is a header with a valid length and LSN and 40 bytes left: 1,024 may fail, one more is too many
+         (fx= (unlisted-code kr (forged-headers 4 1 1026)) 0) (fx= (unlisted-code kr (forged-headers 4 1 1027)) 22)
+         (fx= (unlisted-code kr (forged-headers 3 1 2048)) 0) (fx= (unlisted-code kr (forged-headers 4 0 2048)) 0)
+         (fx= (unlisted-code kr (forged-headers 4 -1 2048)) 0)
+         ;; the cumulative byte budget
+         (fx= (unlisted-code kr (forged-headers 8000 1 1024)) 22)
+         ;; it is 4 bytes for each byte of the log: five frames of 16,384 bytes just fit in a log of 20,480 bytes
+         (fx= (unlisted-code kr (cat (forged-headers 16348 1 5) (zeros 20300))) 0)
+         (fx= (unlisted-code kr (cat (forged-headers 16348 1 5) (zeros 20299))) 22))))
+
+;; Code for sealing the KAT manifest with this cut LSN, active log and lists of segments and logs.
+(def- man-code ((cut i64) (aseq i64) (segs (list sg/SegEntry)) (logs (list sl/SealedLogEntry))) -> i64
+  (err-code (sl/seal-manifest (mk-kat-ring)
+              (sl/make-sealedmanifest 1 1 2 16777216 (fx-db-id) (fx-man-salt) (fx-schema-fp) 1 cut 1152921504606846975 aseq nil
+                segs logs))))
+
+;; Code for a manifest whose second segment has this kind, CRC, cut LSN, owner and definition version.
+(def- seg-code ((kind i64) (crc i64) (cut i64) (oid i64) (dv i64)) -> i64
+  (man-code 10 2 (list (genesis) (sg/make-segentry kind "seg-1-0.adms" 120 crc cut oid dv)) (list (log-entry 2 11 0))))
+
+;; The entry of the genesis segment.
+(def- genesis () -> sg/SegEntry (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 7 0 0 0))
+
+;; The entry of log seq with this first LSN and recorded end.
+(def- log-entry ((seq i64) (fl i64) (re i64)) -> sl/SealedLogEntry
+  (sl/make-sealedlogentry seq (cat "log-" (str seq) ".adml") (fx-log-salt) fl re))
+
+;; Code for a manifest with logs 2 and 3 with these first LSNs, recorded end of the first, and active log.
+(def- logs-code ((fl2 i64) (re2 i64) (fl3 i64) (aseq i64)) -> i64
+  (man-code 10 aseq (list (genesis)) (list (log-entry 2 fl2 re2) (log-entry 3 fl3 0))))
+
+;; Group 17: the limits of every segment and log entry field of a manifest, each with its error code.
+(def- g17-manifest-entries () -> bool
+  (and (fx= (seg-code 2 0 10 0 0) 0) (fx= (seg-code 2 4294967295 0 0 0) 0) (fx= (seg-code 2 4294967296 0 0 0) 14)
+       (fx= (seg-code 2 -1 0 0 0) 14) (fx= (seg-code 2 0 11 0 0) 14) (fx= (seg-code 2 0 -1 0 0) 14)
+       (fx= (seg-code 2 0 0 1 0) 14) (fx= (seg-code 2 0 0 0 1) 14) (fx= (seg-code 2 0 0 -1 0) 14)
+       (fx= (seg-code 4 0 0 1 4294967295) 0) (fx= (seg-code 5 0 0 4294967295 1) 0) (fx= (seg-code 6 0 0 1 1) 0)
+       (fx= (seg-code 4 0 0 0 1) 14) (fx= (seg-code 5 0 0 1 0) 14) (fx= (seg-code 6 0 0 4294967296 1) 14)
+       (fx= (seg-code 6 0 0 1 4294967296) 14) (fx= (seg-code 6 0 0 -1 1) 14)
+       (fx= (man-code 10 2 nil (list (log-entry 2 11 0))) 14)
+       (fx= (man-code 10 2 (list (genesis) (genesis)) (list (log-entry 2 11 0))) 14)
+       (fx= (man-code 10 2 (list (genesis)) nil) 14)
+       ;; the first log must start at or before the LSN after the cut
+       (fx= (man-code 10 2 (list (genesis)) (list (log-entry 2 12 0))) 14)
+       (fx= (man-code 10 2 (list (genesis)) (list (log-entry 2 1 0))) 0)
+       (fx= (man-code 10 2 (list (genesis)) (list (log-entry 2 0 0))) 14)
+       (fx= (man-code 10 2 (list (genesis)) (list (log-entry 2 11 11))) 14)
+       (fx= (man-code 10 3 (list (genesis)) (list (log-entry 2 11 0))) 14)
+       (fx= (logs-code 5 0 5 3) 0) (fx= (logs-code 5 0 4 3) 14) (fx= (logs-code 5 9 10 3) 0) (fx= (logs-code 5 9 11 3) 14)
+       (fx= (logs-code 5 4 5 3) 0) (fx= (logs-code 5 3 5 3) 14) (fx= (logs-code 5 -1 5 3) 14) (fx= (logs-code 5 0 5 2) 14)
+       (fx= (man-code 10 2 (list (genesis)) (list (log-entry 2 5 0) (log-entry 2 5 0))) 14)))
+
+;; Sealed slot whose authenticated inner manifest is padded, which seal-manifest may not produce.
+(def- forge-slot ((kr sl/SealKeyRing) (padded str)) -> str
+  (let* ((be (skw/seal-backend-wasm))
+         (hdr (cat "ADMN" (bytes-u32 1) (bytes-u64 1) (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 0) (bytes-u64 1)
+                   (fx-db-id) (fx-man-salt) (bytes-u32 (fx+ 16 (len padded)))))
+         (k ((sl/sealbackend-hkdf-expand-32 be) (sl/sealkeyring-prk-manifest kr)
+              (cat "adme-v1-man-key" (fx-db-id) (bytes-u64 1) (fx-man-salt))))
+         (ct ((sl/sealbackend-aead-seal be) k (zeros 12) (cat "ADME-v1-MAN" hdr) padded)))
+    (reseal-crc (cat hdr ct (zeros (fx- 65448 (len ct)))))))
+
+;; Inner manifest of one genesis segment and log 2, with r2 in the reserved field after the counts.
+(def- inner-body ((r2 i64)) -> str
+  (cat (fx-schema-fp) (bytes-u32 1) (bytes-u64 10) (bytes-u64 12) (bytes-u64 2) (bytes-u32 65536) (bytes-u32 (fx+ 1 (fx* 65536 r2)))
+       (bytes-u32 1) (bytes-byte 12) (bytes-byte 0) "genesis.adms" (zeros 20) (zeros 2) (bytes-u64 120) (bytes-u32 7) (zeros 20)
+       (bytes-u64 2) (fx-log-salt) (bytes-u64 11) (bytes-u64 0) (bytes-byte 10) (bytes-byte 0) "log-2.adml" (zeros 20)))
+
+;; Code for opening a slot with inner length field n, body, and zero padding to plen bytes.
+(def- inner-code ((n i64) (body str) (plen i64)) -> i64
+  (let ((kr (mk-kat-ring)) (p (cat (bytes-u32 n) body)))
+    (err-code (sl/open-manifest kr (forge-slot kr (sub (cat p (zeros plen)) 0 plen)) 0))))
+
+;; Group 18: malformed inner manifests that are authentic, and the lengths of keys, salts and identifiers.
+(def- g18-inner-and-lengths () -> bool
+  (let* ((b (inner-body 0)) (n (len b)) (be (skw/seal-backend-wasm)) (k33 (seq-bytes 1 33)) (kr (mk-kat-ring))
+         (ring-code (lambda ((did (? str)) (dek (? str)) (gid i64) (ks (? str))) -> i64
+                      (err-code (sl/seal-keyring-new be 1 did dek gid ks)))))
+    (and (fx= n 220) (fx= (inner-code n b 4096) 0) (fx= (inner-code n b 8192) 15) (fx= (inner-code n b 4095) 15)
+         (fx= (inner-code n (cat b "x") 4096) 15) (fx= (inner-code n (cat b (zeros 3871) "x") 4096) 15)
+         (fx= (inner-code n (inner-body 1) 4096) 15) (fx= (inner-code 67 b 4096) 9) (fx= (inner-code 4093 b 4096) 9)
+         (fx= (inner-code 221 b 4096) 9) (fx= (inner-code 219 (cat (sub b 0 219) "") 4096) 9) (fx= (inner-code n b 4) 9)
+         (fx= (inner-code 65424 b 65428) 9) (fx= (inner-code 65425 b 65428) 9)
+         (fx= (ring-code nil nil 42 nil) 3) (fx= (ring-code (fx-db-id) nil 42 nil) 3) (fx= (ring-code k33 (fx-dek) 42 nil) 6)
+         (fx= (ring-code (fx-db-id) k33 42 nil) 3) (fx= (ring-code nil nil 42 k33) 3) (fx= (ring-code nil nil 42 (fx-ksync)) 0)
+         (fx= (err-code (sl/seal-log-header kr 2 11 (seq-bytes 1 25))) 4) (fx= (err-code (sl/seal-log-header kr 2 11 "")) 4)
+         ;; a salt is all zero only if its last byte is too
+         (fx= (err-code (sl/seal-log-header kr 2 11 (cat (zeros 23) "x"))) 0)
+         (fx= (err-code (sl/seal-log-frame kr 2 (seq-bytes 1 25) 100 11 1 "p")) 4))))
+
+;; Run all 18 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -921,6 +1119,12 @@
     ((not (g7-sync-tamper)) 7)
     ((not (g8-rfc-vectors)) 8)
     ((not (g9-seg-edges-and-adms)) 9)
+    ((not (g14-slot-padding)) 14)
+    ((not (g15-salts-and-chunks)) 15)
+    ((not (g16-unlisted-search)) 16)
+    ((not (g17-manifest-entries)) 17)
+    ((not (g18-inner-and-lengths)) 18)
+    ;; Group 10 comes after 14 to 18: its 28 MiB log leaves a Wasm32 heap that later groups would not fit in.
     ((not (g10-edge-log-salt-sync)) 10)
     ((not (g11-rekey-and-wasm6b)) 11)
     ((not (g12-key-handles)) 12)
