@@ -290,7 +290,8 @@
 ;; blks tracks enclosing structured block opcodes (2=block, 3=loop, 4=if).
 ;; rst tracks stack-restore state:
 ;;   0 = frame live (reachable)
-;;   1 = exact +size restore emitted (only pure return-value ops + return / level-0 end)
+;;   1 = exact +size restore emitted (only pure return-value ops, then return, level-0 end or `unreachable`:
+;;       Typed Alien-S gives its frame back before it traps)
 ;;   2 = statically unreachable tail after return / unreachable / unconditional br/br_table
 ;;       (only end/else/unreachable allowed; loop-end stays 2 since br to loop jumps to head).
 (def- scan-body ((b str) (p i64) (id i64) (frame (tuple i64 i64 i64 i64))

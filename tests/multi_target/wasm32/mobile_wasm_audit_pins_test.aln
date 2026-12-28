@@ -4,7 +4,12 @@
 ;;;   tests/web/slice_w_wasm_test.aln) when a reviewed engine source no longer hashes to its `bound-sources` pin
 ;;;   ("wasm audit: re-audit recursion after changing <file>"). Only those Node/clang-driven builds ever read the pins, so
 ;;;   a core change once left them stale on main unnoticed; this check needs neither and fails on the drift itself.
+;;;   It also checks that the stack audit accepts, after the stack restore, nothing but pure result code with a return, a
+;;;   trap or the end behind it.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/wasm32/mobile_wasm_audit_pins_test.aln
+
+(import str :as s)
+(import sh :as sh)
 
 ;; The `(def- bound-sources () (list (tuple FILE SHA256) ...))` form of the parsed build script, or nil.
 (def- find-pins-form ((forms any)) -> any
@@ -55,13 +60,86 @@
                    (if ok "" (cat " (pinned " (cdr p) ", now " got "): re-audit its recursion, then update the pin"))))
        (check-pins (cdr pins) (if ok fails (fx+ fails 1)))))))
 
-;; Entry point: parse the build script, require at least one pin, and check every pinned source.
-(def xa-cli-main () -> i64 (!io !fs-ro)
+;; What the build script lets follow the restore, and the same list without the trap (0) and the three integer width
+;; conversions (167, 172, 173), which leave only a return and code that computes its value.
+(def- clause () -> str "'(0 15 32 65 66 69 70 71 113 114 116 118 167 172 173)")
+(def- strict-clause () -> str "'(15 32 65 66 69 70 71 113 114 116 118)")
+
+;; The text of src before the first `mark`, and an error if there is none.
+(def- before ((src str) (mark str)) -> str
+  (let ((parts (s/split-str src mark)))
+    (if (null (cdr parts)) (error (cat "build_wasm.aln has no " mark)) (car parts))))
+
+;; The program that compares both audits. Local 0 holds the base of a 16-byte frame, and function 0 is a callee. A body
+;; is a list of tokens in hex, last one first: the exact restore (0), a trap (1), a return (2), a read of local 1 (3), the
+;; width conversions (4 to 6) and then blocks, branches, a call, memory, a stray stack-pointer write, a clobbered base and
+;; a drop.
+(def- harness () -> str
+  "
+(def- tokens () -> (vec str)
+  (vec \"200041106a2400\" \"00\" \"0f\" \"2001\" \"a7\" \"ac\" \"ad\" \"0b\" \"05\" \"0240\" \"0340\" \"0440\"
+       \"0c00\" \"0d01\" \"1000\" \"360200\" \"2400\" \"2100\" \"1a\"))
+(def- body ((ts (list i64)) (toks (vec str)) (acc (list str))) -> str
+  (if (null ts) (s/join-nonempty acc \"\") (body (cdr ts) toks (cons (at toks (car ts)) acc))))
+(def- accepts ((strict bool) (hex str)) -> bool !try
+  (equal (str (at (xa-try (lambda ()
+    (let ((b (or (s/hex-to-bytes hex) \"\")) (types (vec (tuple \"\" \"\"))) (frame (tuple 16 0 0 1)))
+      (len (map-keys (if strict (strict-scan-body b 0 1 frame nil (map) types (vec 0 0) nil nil 0)
+                       (scan-body b 0 1 frame nil (map) types (vec 0 0) nil nil 0))))))) 0)) \"ok\"))
+;; Whether ts ends with a restore and only result code behind it.
+(def- restored ((ts (list i64))) -> bool
+  (cond ((null ts) nil) ((= (car ts) 0) t) ((and (>= (car ts) 3) (<= (car ts) 6)) (restored (cdr ts))) (t nil)))
+;; ts with, behind a restore, a return in place of each trap and a read of a local in place of each width conversion.
+(def- plain ((ts (list i64))) -> (list i64)
+  (cond ((null ts) ts)
+        ((or (< (car ts) 1) (> (car ts) 6) (not (restored (cdr ts)))) (cons (car ts) (plain (cdr ts))))
+        (t (cons (if (< (car ts) 3) 2 3) (plain (cdr ts))))))
+;; Try every body of n more tokens. Count bodies, those both accept, those only the new audit accepts, and failures.
+(def- go ((n i64) (ts (list i64)) (toks (vec str)) (k i64) (c (tuple i64 i64 i64 i64))) -> (tuple i64 i64 i64 i64) !try
+  (cond
+    ((= n 0)
+     (let* ((b (cat (body ts toks nil) \"0b\")) (new (accepts nil b)) (old (accepts t b)) (alt (plain ts))
+            (ok (if new (or old (and (not (equal alt ts)) (accepts t (cat (body alt toks nil) \"0b\")))) (not old))))
+       (tuple (+ (at c 0) 1) (+ (at c 1) (if old 1 0)) (+ (at c 2) (if (and new (not old)) 1 0))
+              (+ (at c 3) (if ok 0 1)))))
+    ((= k (len toks)) c)
+    (t (go n ts toks (+ k 1) (go (- n 1) (cons k ts) toks 0 c)))))
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((toks (tokens)) (c (go 4 nil toks 0 (go 3 nil toks 0 (go 2 nil toks 0 (go 1 nil toks 0 (tuple 0 0 0 0))))))
+         (ok (and (= (at c 3) 0) (> (at c 1) 0) (> (at c 2) 0))))
+    (print (cat (if ok \"  [PASS] \" \"  [FAIL] \") (str (at c 0)) \" bodies: both audits accept \" (str (at c 1))
+                \", only the new one \" (str (at c 2)) \", other differences \" (str (at c 3))))
+    (if ok 0 1)))
+")
+
+;; Typed Alien-S gives a stack frame back before it traps and before it widens or narrows its result, so the audit lets
+;; both follow the restore. Take them out of its list to get the strict audit, and run both on every function body of up to
+;; 4 instructions from a set that covers each rule. Whatever only the real audit accepts must have one of the two behind a
+;; restore, and must pass the strict audit once `return` takes the trap's place and a read of a local the conversion's.
+;; Return the number of failures.
+(def- check-restore-clause ((src str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((audit (before src "\n;; CLI uses the script location"))
+         (form (cat "(def- scan-body "
+                 (before (nth 1 (s/split-str audit "(def- scan-body ")) "\n;; A restore must write")))
+         (pieces (s/split-str form (clause))))
+    (if (or (null (cdr pieces)) (not (null (cdr (cdr pieces))))) (error "scan-body must list what may follow the restore once"))
+    (sh/with-temp-dir "wasm-stack-audit"
+      (lambda ((tmp str))
+        (let ((file (cat tmp "/audit.aln"))
+              (strict (s/replace-all (cat (car pieces) (strict-clause) (nth 1 pieces)) "scan-body" "strict-scan-body")))
+          (write-file file (cat audit "\n" strict (harness)))
+          (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" file) "")))
+            (print (cat "  " (s/trim (cat (at r 1) (at r 2)))))
+            (if (= (at r 0) 0) 0 1)))))))
+
+;; Entry point: parse the build script, require at least one pin, check every pinned source, then the audit itself.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((_h (print "=== Audited Wasm engine recursion pins (ext/touch/web/build_wasm.aln bound-sources) ==="))
          (form (find-pins-form (parse-lisp (read-file "ext/touch/web/build_wasm.aln"))))
          (body (if (null form) nil (nth (fx- (length form) 1) form)))
          (pins (if (and (pairp body) (equal (str (car body)) "list")) (pin-pairs (cdr body) nil) nil))
-         (fails (if (null pins) 1 (check-pins pins 0))))
+         (fails (+ (if (null pins) 1 (check-pins pins 0))
+                   (check-restore-clause (read-file "ext/touch/web/build_wasm.aln")))))
     (if (null pins) (print "  [FAIL] no bound-sources pins found in ext/touch/web/build_wasm.aln") nil)
     (print (cat "=== mobile_wasm_audit_pins_test: PINS=" (str (length pins)) " FAIL=" (str fails) " ==="))
     (if (fx= fails 0) 0 1)))
