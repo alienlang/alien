@@ -931,6 +931,68 @@
          (sw-sweep? "S <- [bx]*\n" 8 98 120 98 (vec 97 98 99 119 120 121 0 127 128 255))
          (sw-sweep? "S <- [\\x00-\\x00\\x7f-\\x7f]*\n" 8 0 127 0 (vec 0 1 126 127 128 255)))))
 
+;; Fills cap[i..clen) with EV_LEAF events for the same short leaf, preceded by one empty leaf.
+(def- small-cap ((cap !i64-vec) (i i64) (clen i64) (span i64)) -> !i64-vec
+  (if (fx>= i clen) cap
+    (small-cap (i64-vec-set cap i (if (fx= i 3) 0 (fxshl span 27))) (fx+ i 1) clen span)))
+
+;; One capture log of exactly clen lanes builds the same leaves whether or not interning skips its tables.
+;; max-d is 1 here, so a sign flag leaking into the depth field turns every leaf into a depth error.
+(def- small-flat? ((clen i64) (lr bool)) -> bool
+  (let* ((cap (small-cap (i64-vec-make clen 0) 3 clen (if lr 4 8)))
+         (res (pf/build-ast-flat64 (vec "w") "abcdefgh" cap clen 100000 1 1000000 'leaf lr)))
+    (match res
+      ((r/Ok bt)
+       (let ((roots (vec-ref bt 0)) (k (fx- clen 3)))
+         (and (fx= (vec-len roots) k) (fx= (vec-ref bt 1) k)
+              (equal (peg/pegnode-text (vec-ref roots 0)) "")
+              (equal (peg/pegnode-text (vec-ref roots 1)) (if lr "abcd" "abcdefgh"))
+              (equal (peg/pegnode-text (vec-ref roots (fx- k 1))) (if lr "abcd" "abcdefgh"))
+              (fx= (peg/pegnode-end (vec-ref roots (fx- k 1))) (if lr 4 8)))))
+      ((r/Err _) nil))))
+
+;; The FastPlan AST for src and inp equals the canonical AST, node for node and text for text.
+(def- small-canon? ((src str) (inp str)) -> bool
+  (match (peg/peg-parse (must-compile src) inp)
+    ((r/Ok a) (match (peg/peg-parse (must-canon src) inp) ((r/Ok b) (node-eq? a b)) ((r/Err _) nil)))
+    ((r/Err _) nil)))
+
+;; Chain length following first children, without native recursion on the nesting depth.
+(def- deep-len ((nd peg/PegNode) (k i64)) -> i64
+  (let ((ch (peg/pegnode-children nd)))
+    (if (fx= (vec-len ch) 0) k (deep-len (vec-ref ch 0) (fx+ k 1)))))
+
+;; Small logs skip the intern tables and every buffer starts small, so these checks straddle the 2048-lane
+;; threshold in both builders and force the VM stack, frame stack, and kid pool to grow well past their starts.
+(def- verify-small-logs? () -> bool
+  (let* ((words "S <- (<w: [a-z]+> ' ')+\n")
+         (rec "S <- (<r: <a: [a-z]+> ',' <b: [0-9]+> ',' <c: [a-z]+> ',' <d: [0-9]+> ',' <e: [a-z]+> ',' <f: [0-9]+> ',' <g: [a-z]+> ',' <h: [0-9]+> ';'>)+\n")
+         (deep "S <- <n: '(' S ')'> / <x: 'x'>\n")
+         (deep-inp (cat (rep-s "(" 300) "x" (rep-s ")" 300)))
+         (deep-g (must-compile deep))
+         (po (peg/default-parse-opts)))
+    (and (small-flat? 16 nil) (small-flat? 2047 nil) (small-flat? 2048 nil) (small-flat? 2049 nil)
+         (small-flat? 16 t) (small-flat? 2048 t) (small-flat? 2049 t)
+         ;; Empty leaves keep their empty text when no intern table exists to answer for them.
+         (small-canon? "S <- (<e: [a-z]*> ';')+\n" ";;abc;;d;")
+         (small-canon? words (rep-s "abcdefgh " 20))
+         (small-canon? words (rep-s "abcdefgh " 700))
+         ;; Eight-kid records and a long short-string run cross back into interning with the same AST.
+         (small-canon? rec (rep-s "abcdefgh,12345678,ijklmnop,87654321,qrstuvwx,13579024,yzabcdef,24680135;" 12))
+         (small-canon? rec (rep-s "abcdefgh,12345678,ijklmnop,87654321,qrstuvwx,13579024,yzabcdef,24680135;" 300))
+         (small-canon? (stmt-arith-src) (rep-s "1234 + 567 * (89 - 12) - -345;\n" 30))
+         ;; Nesting far deeper than the initial VM stack or frame stack still parses, and depth limits still bite.
+         (match (peg/peg-parse deep-g deep-inp)
+           ((r/Ok nd) (and (fx= (deep-len nd 1) 302) (fx= (peg/pegnode-end nd) 601)))
+           ((r/Err _) nil))
+         (match (peg/peg-parse-opts deep-g deep-inp
+                  (peg/pegparseopts-with-limits po (peg/peglimits-with-max-ast-depth (peg/default-peg-limits) 40)))
+           ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-ast-depth exceeded"))
+           ((r/Ok _) nil))
+         (match (peg/peg-parse-opts deep-g deep-inp
+                  (peg/pegparseopts-with-limits po (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) 64)))
+           ((r/Err _) t) ((r/Ok _) nil)))))
+
 ;; Entry point returning pass marker when all FastPlan optimization and security checks succeed.
 (def main () -> str
   (cond
@@ -942,4 +1004,5 @@
     ((not (verify-pair2-invariants?)) "FAIL: pair2-invariants")
     ((not (verify-mutant-killers?)) "FAIL: mutant-killers")
     ((not (verify-swar-spans?)) "FAIL: swar-spans")
+    ((not (verify-small-logs?)) "FAIL: small-logs")
     (t "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED")))

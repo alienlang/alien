@@ -675,14 +675,14 @@
            (pos (fxand pos-clen 134217727)) (clen (fxshr pos-clen 27))
            (caplen (i64-vec-len cap))
            (la (fx- caplen 9)) (lb (fx+ clen (fxshr rem 4)))
-           (lim0 (syn/min-i64 (if (fx< la lb) la lb) 16777215))
+           (lim0 (syn/min-i64 (syn/min-i64 la lb) 16777215))
            (md (fxshr (fx* (fx- mdep 4) 3) 2)))
       (if (or (fx< rem 256) (fx< md 4) (fx>= (fx+ clen 16) caplen) (fx<= lim0 clen))
         (fflat-exit cap pos clen 1)
         (let* ((m0 (i32-vec-ref luts cc)) (m1 (i32-vec-ref luts (fx+ cc 1)))
                (cch (i32-vec-ref luts (fx+ cc 2))) (lb0 (i32-vec-ref luts (fx+ cc 3)))
                (c0 (fxor m0 (fxor (fxshl m1 26) (fxshl cch 52))))
-               (flr0 (fx- (fx- caplen 1) md)) (flr (if (fx> flr0 8) flr0 8))
+               (flr0 (fx- (fx- caplen 1) md)) (flr (syn/max-i64 flr0 8))
                (c1 (fxor lb0 (fxor (fxshl sch 18) (fxshl flr 36))))
                (st0 (fx- caplen 3))
                ((c0v !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cap (fx- caplen 1) -1)
@@ -916,15 +916,9 @@
                 ((not is-p) (fflat-exit c2 ep cl1 0))
                 (t (fflat-exit (i64-vec-set c2 cl1 (mk-ev-close ep cc-id)) ep (fx+ cl1 1) 0)))))))))
 
-  ;; Builds a FastOut abort outcome with exact step count and error status.
-  (def- fabort ((ec i64) (pos i64) (rem i64) (aux FastAux) (cap !i64-vec)) -> FastOut
-    (let ((used (syn/min-i64 (syn/max-i64 1 (fx- (fastaux-max-steps aux) rem)) 2147483647)))
-      (make-fastout -1 0 ec pos used cap)))
-
-  ;; Builds a FastOut success outcome (clen includes 3-slot mailbox header).
-  (def- fok ((pos i64) (clen i64) (rem i64) (aux FastAux) (cap !i64-vec)) -> FastOut
-    (let ((used (syn/min-i64 (syn/max-i64 1 (fx- (fastaux-max-steps aux) rem)) 2147483647)))
-      (make-fastout pos clen 0 pos used cap)))
+  ;; Builds a FastOut exit outcome with exact step count (ec 0 with end=pos on success, end -1 on abort).
+  (def- fexit ((end i64) (clen i64) (ec i64) (pos i64) (rem i64) (aux FastAux) (cap !i64-vec)) -> FastOut
+    (make-fastout end clen ec pos (syn/clamp-i64 (fx- (fastaux-max-steps aux) rem) 1 2147483647) cap))
 
   ;; Single-exit fast return macro (pops 2-lane i64 call frame or exits via pc = -5 if stack empty).
   (defmacro fret-go! (code sets luts inp aux pos sp clen next-rem stk cap)
@@ -1009,7 +1003,7 @@
   ;; Unwinds 2-lane i64 stack frames on failure (expanded ONCE at pc == -1 in vm-fast-loop).
   (defmacro ffail-unwind! (code sets luts inp aux pos sp clen rem stk cap)
     `(if (fx< ,sp 2)
-       (fabort (if (fx< ,rem 0) 2 1) ,pos ,rem ,aux ,cap)
+       (fexit -1 0 (if (fx< ,rem 0) 2 1) ,pos ,rem ,aux ,cap)
        (let* ((fu-nsp (fx- ,sp 2))
               (fu-w0 (i64-vec-ref ,stk fu-nsp))
               (fu-tag (fxand fu-w0 7)))
@@ -1297,7 +1291,7 @@
                                                           (fxor (fxshl (fxand (fxshr rdb 15) 255) 24) (fxshl (fxand (fxshr rpk 8) 1) 32))))))
                                 (fxor (fxand rpk 255) (fxshl (fxand (fxshr rpk 8) 1) 32))))
                          (lim0 (syn/max-i64 (syn/min-i64 (syn/min-i64 (fx- (i64-vec-len ,cap) 8) (fx+ ,clen (fxshr ,rem 2))) 16777215) 0))
-                         (erem0 (syn/min-i64 (syn/max-i64 ,rem 0) 134217727))
+                         (erem0 (syn/clamp-i64 ,rem 0 134217727))
                          ((c0 !i64-vec) (i64-vec-set ,cap 2 (fxor (fxand (i64-vec-ref ,cap 2) 4294967295) (fxshl erem0 32))))
                          ((c1a !i64-vec) (fsep-drive! c0 ,code ,sets ,luts ,inp cfg (fxor chs (fxshl lim0 33)) ,pos ,clen))
                          (ep (i64-vec-ref c1a 0))
@@ -1329,7 +1323,7 @@
             (fpush2-go! ,code ,sets ,luts ,inp ,aux ca ,pos ,sp ,clen (fx- ,rem 1) (mk-stk-w0 4 rpc ,pos) ,clen ,stk ,cap)
             (let* ((sch (if (and (fx= cf 6) (not (fx= (fxand (fastaux-max-cap ,aux) 1073741824) 0))) (fxand (i32-vec-ref ,code (fx+ ,pc 7)) 255) 0))
                    (md0 (fx- (fastaux-max-stk ,aux) ,sp))
-                   (md1 (if (fx> md0 8192) 8192 (if (fx< md0 0) 0 md0)))
+                   (md1 (syn/clamp-i64 md0 0 8192))
                    ((c1v !i64-vec) (flr-enter! ,luts ,inp (fxor cc (fxor (fxshl md1 24) (fxshl sch 40)))
                                      (fxor ,pos (fxshl ,clen 27)) ,rem ,cap))
                    (ep (i64-vec-ref c1v 0)) (ecl (i64-vec-ref c1v 1)) (ek (fxand (i64-vec-ref c1v 2) 15)))
@@ -1347,14 +1341,14 @@
       ((fx< pc 0)
        (cond
          ((fx= pc -1) (ffail-unwind! code sets luts inp aux pos sp clen rem stk cap))
-         ((fx= pc -5) (fok pos clen rem aux cap))
-         (t (fabort (if (fx= pc -6) 1 (fx- 0 pc)) pos rem aux cap))))
-      ((fx<= rem 0) (fabort 2 pos rem aux cap))
+         ((fx= pc -5) (fexit pos clen 0 pos rem aux cap))
+         (t (fexit -1 0 (if (fx= pc -6) 1 (fx- 0 pc)) pos rem aux cap))))
+      ((fx<= rem 0) (fexit -1 0 2 pos rem aux cap))
       (t
        (let ((op (i32-vec-ref code pc))
              (n (string-length inp)))
          (case (fxand op 31)
-           (0 (fok pos clen rem aux cap))
+           (0 (fexit pos clen 0 pos rem aux cap))
            (1 (if (and (fx< pos n) (fx= (byte inp pos) (i32-vec-ref code (fx+ pc 1))))
                 (vm-fast-loop code sets luts inp aux (fx+ pc 4) (fx+ pos 1) sp clen (fx- rem 1) stk cap)
                 (vm-fast-loop code sets luts inp aux -1 pos sp clen (fx- rem 1) stk cap)))
@@ -1441,17 +1435,17 @@
 
   ;; Multi-mode cold validator range/PC predicate (mode 0: [0..lim); 1: 4-aligned PC in [8..lim); 2: (v-1) in [0..lim); 3: v<0 or PC in [8..lim)).
   (def- vchk ((v i64) (lim i64) (mode i64)) -> bool
-    (case mode (0 (and (fx>= v 0) (fx< v lim))) (1 (and (fx>= v 8) (fx< v lim) (fx= (fxand v 3) 0)))
-      (2 (and (fx> v 0) (fx<= v lim))) (else (or (fx< v 0) (and (fx>= v 8) (fx< v lim) (fx= (fxand v 3) 0))))))
+    (case mode (0 (and (fx>= v 0) (fx< v lim))) (2 (and (fx> v 0) (fx<= v lim)))
+      (else (or (and (not (fx= mode 1)) (fx< v 0)) (and (fx>= v 8) (fx< v lim) (fx= (fxand v 3) 0))))))
 
   ;; Reads code[idx] and checks vchk mode 1 (valid 4-aligned rule/target PC in [8..cl)).
   (def- fpc-at? ((code &i32-vec) (idx i64) (cl i64)) -> bool (and (vchk idx cl 0) (vchk (i32-vec-ref code idx) cl 1)))
 
-  ;; Unified BCE-clean i32-vec validator (mode 0: rpcs in [8..lim); 1: lut <0 or [8..lim); 2: lr-ops <0 or cid<lim & lvl<=1).
+  ;; Unified BCE-clean i32-vec validator (mode 1/3: vchk PCs; 4: lr-ops <0 or cid<lim & lvl<=1).
   (def- valid-ivec? ((v &i32-vec) (i i64) (end i64) (mode i64) (lim i64)) -> bool
     (if (or (fx< i 0) (fx>= i end) (fx>= i (i32-vec-len v))) (fx>= i end)
       (let ((x (i32-vec-ref v i)))
-        (if (if (fx<= mode 1) (vchk x lim (if (fx= mode 0) 1 3))
+        (if (if (fx< mode 4) (vchk x lim mode)
               (or (fx< x 0) (and (fx< (fxand x 4095) lim) (fx<= (fxshr x 12) 1))))
           (valid-ivec? v (fx+ i 1) end mode lim) nil))))
 
@@ -1460,7 +1454,7 @@
     (if (or (fx< base 0) (fx> (fx+ base 256) llen)) -1
       (let ((bit (if (and (fx= (fxand base 255) 0) (fx< (fxshr base 8) 56)) (fxshl 1 (fxshr base 8)) 0)))
         (cond ((and (not (fx= bit 0)) (not (fx= (fxand seen bit) 0))) seen)
-              ((valid-ivec? luts base (fx+ base 256) 1 cl) (fxor seen bit)) (t -1)))))
+              ((valid-ivec? luts base (fx+ base 256) 3 cl) (fxor seen bit)) (t -1)))))
 
   ;; Validates shared pair-separator target at code[p..p+16] (deduplicated across op=22 cf=2 and op=57).
   (def- valid-psep? ((code &i32-vec) (p i64) (cl i64) (nc i64) (nsets i64) (chk-ws bool)) -> bool
@@ -1505,7 +1499,7 @@
                         ((and (fx= hi 0) (fx= c 0)) (if (vchk a cl 1) -2 -1))
                         ((fx<= hi 4)
                          (let ((rtpc (if (fx= hi 2) (i32-vec-ref code (fx+ rpc 3)) rpc))
-                               (nc12 (if (fx< nc 4096) nc 4096)))
+                               (nc12 (syn/min-i64 nc 4096)))
                            (if (and (fx= (fxand a -262144) 0)
                                     (if (or (fx= hi 1) (fx= hi 3)) (vchk c cl 1) (vchk (fx- c 2) cl 3))
                                     (or (fx<= hi 1)
@@ -1520,7 +1514,7 @@
                                 (and (fx= (fxor (fxand (fxor m0 m1) -67108864)
                                             (fxor (fxand cch -256) (fxor (fxand lb0 -262144) (fxand c -16777216)))) 0)
                                      (fx<= (fx+ lb0 256) llen)
-                                     (valid-ivec? luts lb0 (fx+ lb0 256) 2 (if (fx< nc 2047) nc 2047))
+                                     (valid-ivec? luts lb0 (fx+ lb0 256) 4 (syn/min-i64 nc 2047))
                                      (fx< (fxand (fxshr m0 16) 1023) nc) (fx< (fxand (fxshr m1 8) 1023) nc)))
                               (or (fx= hi 5) (fx< (fx+ pc 8) cl))) -2) (t -1))))
                    (25
@@ -1592,7 +1586,7 @@
               (not (vchk (opt/fastplan-start-rule fp) nr 0))
               (let ((op0 (i32-vec-ref code 0))) (and (not (fx= op0 22)) (not (fx= op0 14))))
               (not (fx= (i32-vec-ref code 4) 0))
-              (fx>= nsets 262144) (fx>= nc 262144) (fx>= nlits 16777216) (not (valid-ivec? rpcs 0 nr 0 cl)))
+              (fx>= nsets 262144) (fx>= nc 262144) (fx>= nlits 16777216) (not (valid-ivec? rpcs 0 nr 1 cl)))
         -1
         (valid-fcode? code (opt/fastplan-luts fp) (fxor nsets (fxor (fxshl nc 18) (fxshl nlits 36))) 0 0))))
 
@@ -1602,10 +1596,11 @@
       (if (fx< vf 0) nil (MkSealedFastPlan fp (not (fx= (fxand vf 288230376151711744) 0))))))
 
   ;; Single shared vm-fast-loop launcher (keeps only ONE 12-arg vm-fast-loop call site across normal & p2 modes).
+  ;; The VM stack starts in proportion to the input instead of at 1024 lanes, since pushes already grow it.
   (def- run-vm-go ((fp opt/FastPlan) (code i32-vec) (inp str) (start-pos i64)
                    (max-stk i64) (max-cap i64) (msteps i64) (use-p2 bool)) -> FastOut
     (let* ((n (string-length inp))
-           (istk (syn/min-i64 max-stk (if use-p2 1024 (syn/min-i64 1024 (syn/max-i64 256 (fxshr max-cap 2))))))
+           (istk (syn/min-i64 max-stk (syn/min-i64 1024 (syn/max-i64 128 (fxshr (syn/min-i64 n max-cap) 1)))))
            (ic (syn/min-i64 (if use-p2 (fxshr max-cap 1) max-cap)
                  (syn/max-i64 128 (syn/min-i64 (fx+ (fxshr n 2) (fxshr n 3))
                                     (if (opt/fastplan-has-lr fp) 560000 400000))))))
@@ -1622,9 +1617,9 @@
            (saw-p2 (and (fx> clen-v 2) (not (fx= (fxand (i64-vec-ref clg 2) 2147483648) 0))))
            (cap-over (and saw-p2 (fx> (fx+ clen-v (syn/min-i64 clen-v (fxshr n 1))) max-cap)))
            (need-retry
-             (if (opt/fastplan-has-lr fp)
-               (or (fx= ec 2) (fx>= (fx* used 3) msteps) (and saw-p2 (fx= ec 4)) cap-over)
-               (or (fx= ec 2) (and saw-p2 (or (fx= ec 4) cap-over (fx>= (fx+ used (syn/min-i64 used n)) msteps)))))))
+             (or (fx= ec 2) cap-over (and saw-p2 (fx= ec 4))
+                 (if (opt/fastplan-has-lr fp) (fx>= (fx* used 3) msteps)
+                   (and saw-p2 (fx>= (fx+ used (syn/min-i64 used n)) msteps))))))
       (if need-retry (run-vm-go fp code inp start-pos max-stk max-cap msteps nil) out)))
 
   ;; Shared unboxed core for run-sealed-fast-vm (avoids duplicating match-lambda code across exported wrappers).
@@ -1654,23 +1649,21 @@
       (if (null sfp) (make-fastout -1 0 1 0 0 (i64-vec-make 0 0))
         (run-sealed-fast-vm sfp inp start-pos sidx lim0))))
 
-  ;; Copies count PegNode references from src[soff..] into dst[doff..].
-  (def- copy-node-slice ((dst (!vec syn/PegNode)) (doff i64) (src (&vec syn/PegNode)) (soff i64) (cnt i64)) -> (!vec syn/PegNode)
-    (if (fx<= cnt 0) dst (copy-node-slice (vec-set dst doff (vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
+  ;; Copies PegNode references src[i..n) into dst at the same indices.
+  (def- copy-node-slice ((dst (!vec syn/PegNode)) (src (&vec syn/PegNode)) (i i64) (n i64)) -> (!vec syn/PegNode)
+    (if (fx>= i n) dst (copy-node-slice (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
   ;; Cold kpool growth + write helper keeping kput! inline path tiny.
   (def- kput-grow ((kp (!vec syn/PegNode)) (idx i64) (nd syn/PegNode) (emp (vec syn/PegNode))) -> (!vec syn/PegNode)
     (let* ((cur (vec-len kp)) (nc (syn/max-i64 (if (fx> cur 0) (fxshl cur 1) 256) (fx+ idx 1)))
-           ((np (!vec syn/PegNode)) (copy-node-slice (vec-make nc (syn/make-pegnode "" 0 0 "" emp)) 0 kp 0 (syn/min-i64 idx cur))))
+           ((np (!vec syn/PegNode)) (copy-node-slice (vec-make nc (syn/make-pegnode "" 0 0 "" emp)) kp 0 (syn/min-i64 idx cur))))
       (vec-set np idx nd)))
-  ;; Extracts children kpool[kbase..kbase+nkids) for nkids >= 3 into a fresh immutable child vector (inline up to 8 kids).
+  ;; Extracts children kpool[kbase..kbase+nkids) for nkids >= 3 into a fresh immutable child vector (inline up to 6 kids).
   (def- take-kids-3p ((kp (&vec syn/PegNode)) (kbase i64) (nkids i64)) -> (vec syn/PegNode)
     (case nkids
       (3 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2))))
       (4 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))))
       (5 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4))))
       (6 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5))))
-      (7 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6))))
-      (8 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6)) (vec-ref kp (fx+ kbase 7))))
       (else (vec-sub kp kbase (fx+ kbase nkids)))))
   ;; Inline kpool write macro avoiding helper call overhead on every AST node.
   (defmacro kput! (kp idx nd emp) `(let ((kp-i ,idx) (kp-n ,nd)) (if (fx< kp-i (vec-len ,kp)) (vec-set ,kp kp-i kp-n) (kput-grow ,kp kp-i kp-n ,emp))))
@@ -1789,8 +1782,8 @@
   (def- build-leaf-nolr ((kpool (!vec syn/PegNode)) (cnames (vec str)) (emp (vec syn/PegNode)) (cap i64-vec)
                          (inp str) (cd i64) (idx i64) (fk i64) (fstk !i32-vec)
                          (sck !i64-vec) (sc (!vec str)) (dn i64)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
-    (let ((clen (fxand cd 268435455)) (max-d (fxshr cd 28))
-          (kdep (fxand fk 16777215)) (fsp (fxshr fk 24)) (inplen (string-length inp)))
+    (let ((clen (fxand cd 268435455)) (max-d (fxand (fxshr cd 28) 524287))
+          (kdep (fxand fk 16777215)) (fsp (fxshr fk 24)) (inplen (fxxor (string-length inp) (fxshr cd 47))))
       (if (fx>= idx clen) (r/Ok (vec (take-kids! kpool 0 kdep emp) (fxand dn 67108863) 0))
         (let* ((ev (i64-vec-ref cap idx)) (tag (fxshr ev 57)) (nx (fx+ idx 1)) (open-d (fxshr dn 26)))
           (cond
@@ -1872,7 +1865,7 @@
   (def- build-leaf-lr ((kpool (!vec syn/PegNode)) (cnames (vec str)) (emp (vec syn/PegNode)) (cap i64-vec)
                        (inp str) (cd i64) (idx i64) (fk i64) (fstk !i32-vec)
                        (hpool !i32-vec) (sck !i32-vec) (sc (!vec str)) (dn i64)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
-    (let ((clen (fxand cd 268435455)) (max-d (fxshr cd 28)) (kdep (fxand fk 16777215)) (fsp (fxshr fk 24)) (inplen (string-length inp)))
+    (let ((clen (fxand cd 268435455)) (max-d (fxand (fxshr cd 28) 524287)) (kdep (fxand fk 16777215)) (fsp (fxshr fk 24)) (inplen (fxxor (string-length inp) (fxshr cd 47))))
       (if (fx>= idx clen) (r/Ok (vec (take-kids! kpool 0 kdep emp) (fxand dn 67108863) 0))
         (let* ((ev (i64-vec-ref cap idx)) (tag (fxshr ev 57)) (nx (fx+ idx 1)) (open-d (fxshr dn 26)))
           (cond
@@ -1968,6 +1961,9 @@
             (t (r/Err "")))))))
 
   ;; Materializes a packed i64-vec FastPlan capture log into top-level root PegNodes (Err "" signals canonical fallback).
+  ;; Short logs skip leaf interning entirely: zeroing its tables costs more than the substrings it can save, so
+  ;; the builders get one-lane tables and a cd sign flag that turns their input length negative. Every intern
+  ;; probe then misses on its existing bounds check, and no probe ever touches the tables.
   (def build-ast-flat64 ((cnames (vec str)) (inp str) (cap i64-vec) (clen i64)
                          (max-n i64) (max-d i64) (max-tb i64) (tmode sym) (has-lr bool)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
     (cond
@@ -1975,13 +1971,13 @@
        (r/Err "peg: invalid capture log or limits"))
       ((fx<= clen 3) (r/Ok (vec (vec) 0 0)))
       ((and (eq tmode 'leaf) (fx<= (string-length inp) max-tb) (fx<= clen 16777215) (fx<= max-d 262144))
-       (let* ((emp (vec)) (dummy (syn/make-pegnode "" 0 0 "" emp)) (cd (fxor clen (fxshl max-d 28)))
-              (init-kp (syn/min-i64 (syn/max-i64 256 (fx+ (fxshr clen 6) (fxshr clen 8))) (syn/max-i64 256 max-n)))
+       (let* ((emp (vec)) (dummy (syn/make-pegnode "" 0 0 "" emp)) (cd (fxor (fxor clen (fxshl max-d 28)) (if (fx<= clen 2048) -140737488355328 0)))
+              (insz (if (fx<= clen 2048) 1 4096)) (init-kp (syn/min-i64 (syn/max-i64 32 (fx+ (fxshr clen 6) (fxshr clen 8))) (syn/max-i64 256 max-n)))
               (res (if has-lr
                      (build-leaf-lr (vec-make init-kp dummy) cnames emp cap inp cd 3 0 (i32-vec-make 64 0)
-                       (i32-vec-make init-kp 0) (i32-vec-make 4097 0) (vec-make 4096 "") 0)
+                       (i32-vec-make init-kp 0) (i32-vec-make (fx+ insz 1) 0) (vec-make insz "") 0)
                      (build-leaf-nolr (vec-make (syn/min-i64 init-kp 1024) dummy) cnames emp cap inp cd 3 0 (i32-vec-make 256 0)
-                       (i64-vec-make 12289 0) (vec-make 4096 "") 0))))
+                       (i64-vec-make (fx+ (fx* insz 3) 1) 0) (vec-make insz "") 0))))
          (match res ((r/Ok bt) (if (fx> (vec-ref bt 1) max-n) (r/Err "limit: max-nodes exceeded") res)) (_ res))))
       (t (r/Err ""))))
 
