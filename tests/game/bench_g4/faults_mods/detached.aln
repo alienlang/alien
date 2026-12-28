@@ -1,0 +1,70 @@
+;;; Detached processes and unreadable compiler programs.
+
+(module bench_g4.faults_mods.detached
+  (export detach pipes-free run-hidden check-detached)
+  (import bench_g4.support :only (Ctx Out chk ctx-elf ctx-fake fake has-text pass shell swap))
+  (import bench_g4.checkout :only (clean-p expect-fail expect-pass run-argv))
+  (import bench_g4.faults_mods.limits :only (leftovers run-deadline))
+
+  ;; ---- Detached processes ----
+
+  ;; Shell text that starts a command in a session of its own, waits until it is the program name, and adds its pid to
+  ;; the file pids.
+  (def detach ((command str) (name str)) -> str
+    (cat command " &\nuntil read -r is <\"/proc/$!/comm\" && [ \"$is\" = " name " ]; do sleep 0.01; done\n"
+         "echo $! >>\"$ROOT/pids\"\n"))
+
+  ;; A command that leaves a detached sleep with its own stdout and stderr, and then ends with end. The run must end with
+  ;; an error that holds want (none for "") long before the sleep, and leave neither it nor a scratch file.
+  (def pipes-free ((c Ctx) (label str) (end str) (limit i64) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((_old (sys-unlink (fake c "pids")))
+           (source (cat "PATH=/usr/bin:/bin; ROOT=$1\n" (detach "setsid sleep 40" "sleep") end))
+           (start (sys-time-ns))
+           (r (run-deadline c "1" (list "/bin/sh" "-c" source "_" (ctx-fake c))))
+           (ms (/ (- (sys-time-ns) start) 1000000))
+           (clean (clean-p c label))
+           (left (leftovers c)))
+      (and (chk (if (equal want "") (fx= (at r 0) 0) (and (not (fx= (at r 0) 0)) (has-text (at r 2) want)))
+                (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+           (chk (< ms limit) (cat label ": took " (str ms) " ms"))
+           (chk (equal left "1 processes\n") (cat label ": " left))
+           clean)))
+
+  ;; Run the benchmark with a compiler that detaches sleep under a name (hidden) that we may execute but not read, without
+  ;; environment and output, before it does its work or fails. It exits 9 when that of an earlier compilation still runs.
+  ;; stack is a stack limit in KiB. Return the run and what it left.
+  (def run-hidden ((c Ctx) (end str) (stack str)) -> (pair Out str) (!io !fs !fs-ro !exec)
+    (let* ((path (fake c "build/alien")) (saved (read-file path)) (_old (sys-unlink (fake c "pids")))
+           (hide (cat "for old in $(cat \"$ROOT/pids\" 2>/dev/null); do\n"
+                      "  if grep -q '^State:.[RSDT]' \"/proc/$old/status\" 2>/dev/null; then exit 9; fi\ndone\n"
+                      (detach "env -i setsid \"$ROOT/hidden\" 300 </dev/null >/dev/null 2>&1" "hidden")))
+           (_bug (write-file path (swap saved "printf abcdefghijklm >\"$out\"" (cat hide end))))
+           (r (run-argv c (ctx-fake c) nil
+                (list "/bin/sh" "-c"
+                      (cat "hard=$(ulimit -H -s); target=$1; "
+                           "case \"$hard\" in ''|*[!0-9]*) ;; *) [ \"$hard\" -lt \"$target\" ] && target=$hard ;; esac; "
+                           "ulimit -S -s \"$target\" && exec \"$2\"")
+                      "_" stack (ctx-elf c)))))
+      (write-file path saved)
+      (cons r (leftovers c))))
+
+  ;; Detached processes never hold up a run and never outlive it.
+  (def check-detached ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((_copy (shell "cp \"$(command -v sleep)\" \"$1\" && chmod 0111 \"$1\"" (list (fake c "hidden"))))
+           (work-text "printf abcdefghijklm >\"$out\"")
+           (good (run-hidden c work-text "8192"))
+           (good-ok (expect-pass c "detached unreadable program" (car good) t))
+           (small (run-hidden c work-text "512"))
+           (small-ok (expect-pass c "detached unreadable program, stack of 512 KiB" (car small) t))
+           (bad (run-hidden c "echo type error >&2; exit 3" "512"))
+           (bad-ok (expect-fail c "detached unreadable program of a failing compiler" (car bad) "exit 3 from"))
+           (_gone (shell "rm -f \"$1/hidden\" \"$1/pids\"" (list (ctx-fake c)))))
+      (and good-ok small-ok bad-ok
+           (chk (equal (cdr good) "10 processes\n") (cat "detached unreadable program: " (cdr good)))
+           (chk (equal (cdr small) "10 processes\n") (cat "the same with a stack of 512 KiB: " (cdr small)))
+           (chk (equal (cdr bad) "1 processes\n") (cat "the same with a failing compiler: " (cdr bad)))
+           (pipes-free c "detached process, exit 0" "exit 0" 3000 "")
+           (pipes-free c "detached process, exit 7" "exit 7" 3000 "exit 7 from")
+           (pipes-free c "detached process, time limit" "wait" 4000 "timed out after 1 s: ")
+           (pass "detached processes hold up no run and end with it, also when we may not read their program"))))
+)
