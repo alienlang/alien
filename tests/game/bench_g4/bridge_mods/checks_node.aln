@@ -1,0 +1,37 @@
+;;; tests/game/bench_g4/bridge_mods/checks_node.aln -- Node programs that measure gzip sizes and count open descriptors.
+
+(module bench_g4.bridge_mods.checks_node
+  (export closes-files gzip-source)
+  (import sh :as sh)
+  (import bench_g4.support :only (chk Ctx ctx-node has-text src StrList work))
+
+  ;; Node program that prints the raw and gzip-9 size of a file, and fails when the default level gives the same size.
+  (def gzip-source () -> str
+    (cat "const file = require('fs').readFileSync(process.argv[1]);"
+         "const size = (level) => require('zlib').gzipSync(file, { level }).byteLength;"
+         "if (size(9) === size(-1)) process.exit(1);"
+         "console.log(JSON.stringify([[file.byteLength, size(9)]]));"))
+
+  ;; Node module that reports at exit whether a descriptor is still open on $WATCHED.
+  (def- descriptor-source () -> str
+    (string-join
+      (list "const fs = require('fs');"
+            "process.on('exit', () => {"
+            "  const want = fs.realpathSync(process.env.WATCHED);"
+            "  let open = 0;"
+            "  for (const fd of fs.readdirSync('/proc/self/fd')) {"
+            "    try { open += fs.readlinkSync(`/proc/self/fd/${fd}`) === want; } catch {}"
+            "  }"
+            "  fs.writeSync(2, `descriptors left: ${open}\n`);"
+            "});\n")
+      "\n"))
+
+  ;; The bridge must end with status rc and no open descriptor on path.
+  (def closes-files ((c Ctx) (path str) (args StrList) (rc i64)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((hook (work c "descriptors.cjs"))
+           (_hook (write-file hook (descriptor-source)))
+           (r (sh/exec-timeout 60 (list (cons "WATCHED" path))
+                (append (list (ctx-node c) "--require" hook (src c "bench/games/bench_g4.mjs")) args) "")))
+      (chk (and (fx= (at r 0) rc) (has-text (at r 2) "descriptors left: 0\n"))
+           (cat "bridge " (string-join args " ") " left a file open: rc=" (str (at r 0)) " " (at r 2)))))
+)

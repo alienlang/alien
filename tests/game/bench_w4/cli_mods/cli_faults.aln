@@ -1,0 +1,46 @@
+;;; tests/game/bench_w4/cli_mods/cli_faults.aln -- Mock-worker faults that must fail and keep the old report.
+
+(module bench_w4.cli_mods.cli_faults
+  (export check-worker-faults)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root ctx-wasm ctx-worker
+          has-text in-root invoke make-ctx require))
+
+  ;; Runs a single planted mock-worker fault and asserts exit 1, preserved old --out-json, and zero temp files.
+  (def- mock-fault-case ((c Ctx) (odir str) (out-f str) (label str) (mode str) (raw str) (want-err str))
+    -> bool (!fs !fs-ro !exec)
+    (let* ((extra-env (list (cons "MOCK_W4_MODE" mode) (cons "MOCK_W4_RAW" raw)))
+           (c2 (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                 (ctx-cmd c) (append (ctx-env c) extra-env)))
+           (to-s (if (equal mode "sleep") "1" "15"))
+           (args (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                       "--out-json" out-f "--warmup" "0" "--ticks" "10" "--runs" "1" "--timeout-sec" to-s)))
+      (write-file out-f "untouched")
+      (let ((r (invoke c2 (in-root c "work") args)))
+        (require (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) want-err))
+          (cat "mock fault " label ": rc=" (str (at r 0)) " err=" (at r 2)))
+        (require (equal (read-file out-f) "untouched") (cat "mock fault " label " preserved out"))
+        (check-dir-entries odir (list "out.json") (cat "mock fault " label " zero temps")))))
+
+  ;; Plants each worker fault in turn, with its report file in fdir.
+  (def check-worker-faults ((c Ctx) (fdir str) (fout str)) -> bool (!fs !fs-ro !exec)
+    ;; Planted mock-worker faults (exit 1, timeout, malformed JSON, bad runtime, neg sample, bidirectional parity drift).
+    (mock-fault-case c fdir fout "exit1" "exit1" "" "exit 1 from ")
+    (mock-fault-case c fdir fout "timeout" "sleep" "" "timed out after 1 s")
+    (mock-fault-case c fdir fout "bad json" "raw" "{bad" "malformed JSON")
+    (mock-fault-case c fdir fout "dup key" "raw" "{\"runtime\":\"Node v1\",\"runtime\":\"Node v1\"}" "malformed JSON")
+    (mock-fault-case c fdir fout "bad runtime" "raw"
+      "{\"runtime\":\"Python 3\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[1]},\"js_g1\":{\"samples\":[1],\"checksums\":[1]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+      "invalid runtime")
+    (mock-fault-case c fdir fout "neg sample" "raw"
+      "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[-0.5],\"checksums\":[1]},\"js_g1\":{\"samples\":[1],\"checksums\":[1]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+      "samples[0]")
+    (mock-fault-case c fdir fout "G1 parity alien < js" "raw"
+      "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[100.0]},\"js_g1\":{\"samples\":[1],\"checksums\":[100.0001]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+      "G1 parity mismatch")
+    (mock-fault-case c fdir fout "G1 parity alien > js" "raw"
+      "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[100.0001]},\"js_g1\":{\"samples\":[1],\"checksums\":[100.0]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+      "G1 parity mismatch")
+    (mock-fault-case c fdir fout "G2A parity alien > js" "raw"
+      "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[1]},\"js_g1\":{\"samples\":[1],\"checksums\":[1]},\"alien_g2\":{\"samples\":[1],\"checksums\":[100.0001]},\"js_g2\":{\"samples\":[1],\"checksums\":[100.0]}}"
+      "G2A parity mismatch"))
+)

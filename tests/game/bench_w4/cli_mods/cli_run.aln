@@ -1,0 +1,26 @@
+;;; tests/game/bench_w4/cli_mods/cli_run.aln -- Every command line, report, timing and worker fault check in order.
+
+(module bench_w4.cli_mods.cli_run
+  (export check-cli-and-parity)
+  (import bench_w4.support :only (Ctx in-root tool!))
+  (import bench_w4.cli_mods.cli_flags :only (check-flags))
+  (import bench_w4.cli_mods.cli_reports :only (check-reports))
+  (import bench_w4.cli_mods.cli_timings :only (check-timings))
+  (import bench_w4.cli_mods.cli_faults :only (check-worker-faults))
+
+  ;; ---- Command line, report bytes and worker faults ----
+
+  ;; Exercises CLI validation, exact JSON parity, worker faults, timeout, and checkout discovery on ELF and alien-run.
+  (def check-cli-and-parity ((c Ctx) (want-json str) (tag str)) -> bool (!fs !fs-ro !exec)
+    (let* ((work (in-root c "work"))
+           (odir (in-root c (cat "out_" tag)))
+           (out-f (cat odir "/out.json"))
+           (fdir (in-root c (cat "flt_" tag)))
+           (fout (cat fdir "/out.json")))
+      (tool! (list "mkdir" "-p" "--" odir fdir))
+      (check-flags c work odir out-f tag)
+      (check-reports c work odir out-f want-json tag)
+      (check-timings c work tag)
+      (check-worker-faults c fdir fout)
+      (tool! (list "rm" "-rf" "--" odir fdir))))
+)

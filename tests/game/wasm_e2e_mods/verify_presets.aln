@@ -1,0 +1,38 @@
+;;; tests/game/wasm_e2e_mods/verify_presets.aln -- Determinism, restore and preset results of the four arcade games.
+
+(module wasm_e2e_mods.verify_presets
+  (export check-presets)
+  (import sjson :as j)
+  (import e2e_mods.e2e_support :only (check-all-true chk))
+
+  ;; Check Nebula Drop, Swarm of Gliese, Kepler Dash and Titan Defense, in this order.
+  (def check-presets ((nd any) (sg any) (kd any) (td any)) -> bool
+    ;; 2. Nebula Drop, Swarm of Gliese, Kepler Dash, Titan Defense
+    (chk (and (fx= (j/jget-int nd "imports" -1) 0) (equal (j/jget-str nd "id" "") "nebula_drop")
+              (fx> (j/jget-int nd "cmdCount" 0) 10) (j/jget-bool nd "snapEq" nil)
+              (fx= (j/jget-int nd "restoreRc" -1) 0) (j/jget-bool nd "restoreSnapEq" nil)
+              (f64> (f64 (at (j/jget-vec nd "tel" (vec)) 4)) 0.5)
+              (check-all-true (j/jget-vec nd "presetOk" (vec)) 0 "nd presets")
+              (fx= (j/jget-int nd "mutGen" 0) 11))
+         "nebula_drop determinism + restore + 5 presets")
+    (chk (and (fx= (j/jget-int sg "imports" -1) 0) (equal (j/jget-str sg "id" "") "swarm_gliese")
+              (fx> (j/jget-int sg "cmdCount" 0) 15) (j/jget-bool sg "snapEq" nil)
+              (fx= (j/jget-int sg "restoreRc" -1) 0) (j/jget-bool sg "restoreSnapEq" nil)
+              (f64> (f64 (at (j/jget-vec sg "tel" (vec)) 4)) 0.5)
+              (check-all-true (j/jget-vec sg "presetOk" (vec)) 0 "sg presets")
+              (fx= (j/jget-int sg "mutGen" 0) 21))
+         "swarm_gliese determinism + restore + 4 presets")
+    (chk (and (fx= (j/jget-int kd "imports" -1) 0) (equal (j/jget-str kd "id" "") "kepler_dash")
+              (fx> (j/jget-int kd "cmdCount" 0) 20) (j/jget-bool kd "snapEq" nil)
+              (fx= (j/jget-int kd "restoreRc" -1) 0) (j/jget-bool kd "restoreSnapEq" nil)
+              (check-all-true (j/jget-vec kd "presetOk" (vec)) 0 "kd presets")
+              (fx= (j/jget-int kd "mutGen" 0) 31)
+              (fx> (j/jget-int kd "bigTouchCmds" 0) 20) (fx= (j/jget-int kd "bigTouchRec" -1) 0)
+              (fx= (j/jget-int kd "bigTouchTick" -1) (fx+ (j/jget-int kd "mutTick" -99) 1)))
+         "kepler_dash determinism + restore + 4 presets + huge touch")
+    (chk (and (fx= (j/jget-int td "imports" -1) 0) (j/jget-bool td "frameEq" nil)
+              (fx> (j/jget-int td "rawSnapRc" 0) 0)
+              (fx= (j/jget-int td "restoreRc" -1) 0) (j/jget-bool td "restoreFrameEq" nil)
+              (check-all-true (j/jget-vec td "presetOk" (vec)) 0 "td presets"))
+         "titan_defense determinism + raw ag_snapshot/ag_restore + 4 presets"))
+)

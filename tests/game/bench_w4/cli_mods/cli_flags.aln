@@ -1,0 +1,32 @@
+;;; tests/game/bench_w4/cli_mods/cli_flags.aln -- Help text and refused command lines of bench_w4.aln.
+
+(module bench_w4.cli_mods.cli_flags
+  (export check-flags)
+  (import bench_w4.support :only (Ctx has-text invoke require))
+
+  ;; Checks both help flags, then command lines that must fail with exit 2 before any run.
+  (def check-flags ((c Ctx) (work str) (odir str) (out-f str) (tag str)) -> bool !exec
+    ;; --help and -h exit 0.
+    (let ((rh1 (invoke c work (list "--help")))
+          (rh2 (invoke c work (list "-h"))))
+      (require (and (fx= (at rh1 0) 0) (has-text (at rh1 1) "usage: bench_w4.aln ") (equal (at rh1 2) ""))
+        (cat tag ": --help"))
+      (require (and (fx= (at rh2 0) 0) (equal (at rh2 1) (at rh1 1))) (cat tag ": -h")))
+    ;; Invalid flags/values/paths fail BEFORE --help with exit 2.
+    (let ((r1 (invoke c work (list "--bogus" "--help")))
+          (r2 (invoke c work (list "--ticks=0" "--help")))
+          (r3 (invoke c work (list "--out-json" (cat odir "/") "--help")))
+          (r4 (invoke c work (list "--out-json" (cat odir "/..") "--help")))
+          (r5 (invoke c work (list "--out-json" (cat odir "/a\nb"))))
+          (r6 (invoke c work (list "--runs" "3" "--runs" "5")))
+          (r7 (invoke c work (list "--out" out-f "--out-json" out-f)))
+          (r8 (invoke c work (list "extra_pos"))))
+      (require (and (fx= (at r1 0) 2) (equal (at r1 1) "")) (cat tag ": --bogus --help exit 2"))
+      (require (and (fx= (at r2 0) 2) (equal (at r2 1) "")) (cat tag ": --ticks=0 --help exit 2"))
+      (require (and (fx= (at r3 0) 2) (equal (at r3 1) "")) (cat tag ": trailing / --help exit 2"))
+      (require (and (fx= (at r4 0) 2) (equal (at r4 1) "")) (cat tag ": dotdot --help exit 2"))
+      (require (and (fx= (at r5 0) 2) (equal (at r5 1) "")) (cat tag ": LF path exit 2"))
+      (require (and (fx= (at r6 0) 2) (equal (at r6 1) "")) (cat tag ": repeated --runs exit 2"))
+      (require (and (fx= (at r7 0) 2) (equal (at r7 1) "")) (cat tag ": --out/--out-json conflict exit 2"))
+      (require (and (fx= (at r8 0) 2) (equal (at r8 1) "")) (cat tag ": positional exit 2"))))
+)

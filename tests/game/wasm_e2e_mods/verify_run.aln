@@ -1,0 +1,24 @@
+;;; tests/game/wasm_e2e_mods/verify_run.aln -- Result checks of all nine games in order.
+
+(module wasm_e2e_mods.verify_run
+  (export verify-all-games)
+  (import wasm_e2e_mods.verify_saucer :only (check-saucer))
+  (import wasm_e2e_mods.verify_presets :only (check-presets))
+  (import wasm_e2e_mods.verify_flagships :only (check-flagships))
+  (import wasm_e2e_mods.verify_lockstep :only (check-cross-isa verify-lock45-results))
+
+  ;; Assert Saucer Breaker, Nebula Drop, Swarm of Gliese, Kepler Dash, Titan Defense, Flagship 2D/3D, Void Sentinel, Aether Drift, cross-ISA, and 9-game lockstep.
+  (def verify-all-games ((res (vec any)) (xisa (pair str str))) -> bool !io
+    (let* ((sb (at res 0)) (nd (at res 1)) (sg (at res 2)) (kd (at res 3)) (td (at res 4))
+           (pr (at res 5)) (h3 (at res 6)) (vs (at res 7)) (ad (at res 8))
+           (xpr (at res 9)) (xh3 (at res 10)))
+      (check-saucer sb)
+      (check-presets nd sg kd td)
+      (check-flagships pr h3 vs ad)
+      (check-cross-isa xpr xh3 xisa)
+      ;; 5. All 9 games 45-tick dual-instance lockstep + Void Sentinel Z-buffered 3D triangles
+      (verify-lock45-results res 11 0)
+      (print (cat "[PASS] 9-games-wasm: all 9 games 0-import determinism/restore/presets/ghost + cross-ISA x86-64==Wasm32 (pr="
+                  (car xisa) ", h3=" (cdr xisa) ")"))
+      t))
+)

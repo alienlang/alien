@@ -1,0 +1,43 @@
+;;; tests/game/games_wasm_ops_a_mods/hotreload_part2_revert.aln -- Refused AGDL records, a revert that fails, and the boot checkpoint.
+
+(module games_wasm_ops_a_mods.hotreload_part2_revert
+  (export revert-steps)
+  (import game_bridge :as b)
+
+  ;; Steps for negative AGDL sizes, a corrupt cached module at revert, and a fault right after boot.
+  (def revert-steps () -> (list any)
+    (list
+      ;; Negative AGDL quad/ring + fatal revert catch + boot checkpoint
+      (b/s-let "mkBad" (b/jfn (list "sz" "op" "v52")
+        (list (b/s-new "ab" "ArrayBuffer" (list (b/r "sz"))) (b/s-new "d" "DataView" (list (b/r "ab")))
+              (b/s-call0 (list "d" "setUint32") (list 0 1279543105 (b/jt))) (b/s-call0 (list "d" "setUint16") (list 4 1 (b/jt)))
+              (b/s-call0 (list "d" "setUint32") (list 8 1 (b/jt))) (b/s-call0 (list "d" "setUint32") (list 12 (b/r "sz") (b/jt)))
+              (b/s-call0 (list "d" "setUint32") (list 16 360 (b/jt))) (b/s-call0 (list "d" "setUint32") (list 20 640 (b/jt)))
+              (b/s-call0 (list "d" "setUint32") (list 28 1 (b/jt))) (b/s-call0 (list "d" "setUint32") (list 40 (b/r "op") (b/jt)))
+              (b/s-call0 (list "d" "setFloat32") (list 44 100 (b/jt))) (b/s-call0 (list "d" "setFloat32") (list 48 100 (b/jt)))
+              (b/s-call0 (list "d" "setFloat32") (list 52 (b/r "v52") (b/jt))) (b/s-call0 (list "d" "setFloat32") (list 56 20 (b/jt)))
+              (b/s-new "u" "Uint8Array" (list (b/r "ab")))
+              (b/s-call "v" (list "gh" "validateAgdl") (list (b/r "u"))))
+        (b/jisnull (b/r "v"))))
+      (b/s-call "bq" "mkBad" (list 76 9 -10)) (b/s-call "br" "mkBad" (list 68 8 -5))
+      (b/s-set "o" "badQuadRej" (b/r "bq")) (b/s-set "o" "badRingRej" (b/r "br"))
+      (b/s-call0 (list "host" "hotReload") (list (b/r "gameBytes") "sb-revert-catch"))
+      (b/s-call "v2c" (list "host" "wasmCache" "get") (list "sb-v2"))
+      (b/s-set "v2c" "bytes" (b/u8 (b/jlist (list 0 1 2 3))))
+      (b/s-set "host" "ex" (b/jspread (list (b/rp (list "host" "ex")) (b/jmap (list (cons "ag_step" (b/jfn nil nil -1)))))))
+      (b/s-call0 (list "host" "stepAndRender") (list (b/r "ag") 16667))
+      (b/s-set "o" "revertCatchHalted" (b/jand (list (b/jeq (b/rp (list "host" "lifecycleState")) "halted")
+                                                     (b/jisnull (b/rp (list "host" "activeExecCid")))
+                                                     (b/jeq (b/rp (list "v2c" "refCount")) 1))))
+      (b/s-call0 (list "host" "destroy") nil)
+      (b/s-set "o" "hostCacheZero" (b/jeq (b/rp (list "host" "wasmCache" "size")) 0))
+      (b/s-new "h2" (list "gh" "AlienGameHost") (list (b/jmap (list (cons "seed" 20261210) (cons "vw" 360) (cons "vh" 640)))))
+      (b/s-call0 (list "h2" "boot") (list (b/r "gameBytes") "sb-boot-cp"))
+      (b/s-let "bp0" (b/rp (list "h2" "params" 0)))
+      (b/s-call0 (list "h2" "setParam") (list 0 (b/jadd (b/r "bp0") 55.0)))
+      (b/s-set "h2" "ex" (b/jspread (list (b/rp (list "h2" "ex")) (b/jmap (list (cons "ag_step" (b/jfn nil nil -1)))))))
+      (b/s-call0 (list "h2" "stepAndRender") (list (b/r "ag") 16667))
+      (b/s-set "o" "bootCpOk" (b/jand (list (b/jeq (b/rp (list "h2" "lifecycleState")) "running") (b/jeq (b/rp (list "h2" "params" 0)) (b/r "bp0")))))
+      (b/s-call0 (list "h2" "destroy") nil)
+      (b/s-out-merge (b/r "o"))))
+)

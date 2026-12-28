@@ -1,0 +1,36 @@
+;;; tests/game/games_wasm_ops_a_mods/hotreload_part2_livec.aln -- Livec results at output, memory, AGOV length and magic limits.
+
+(module games_wasm_ops_a_mods.hotreload_part2_livec
+  (export livec-steps)
+  (import game_bridge :as b)
+
+  ;; Steps that swap in fake livec instances and record the error code of each.
+  (def livec-steps () -> (list any)
+    (list
+      ;; Livec boundary pins
+      (b/s-let "savedEx" (b/rp (list "livec" "ex")))
+      (b/s-set "livec" "ex" (b/jspread (list (b/r "savedEx") (b/jmap (list (cons "agmp_livec_compile" (b/jfn nil nil (b/jadd (b/rp (list "livec" "outCap")) 1))))))))
+      (b/s-call "ovRes" (list "livec" "compileSource") (list "(set-param 0 1.0)"))
+      (b/s-set "o" "oversizeCode" (b/rp (list "ovRes" "code")))
+      (b/s-set "livec" "ex" (b/r "savedEx"))
+      (b/s-let "savedMut" (b/rp (list "livec" "activeMutInst")))
+      (b/s-let "agovHdr" (b/jfn (list "buf")
+        (list (b/s-new "d" "DataView" (list (b/r "buf")))
+              (b/s-call0 (list "d" "setUint32") (list 1024 1448036161 (b/jt)))
+              (b/s-call0 (list "d" "setUint16") (list 1028 1 (b/jt))))
+        (b/r "buf")))
+      (b/s-new "t64" "Float64Array" (list 64)) (b/s-new "p64" "Float64Array" (list 64))
+      (b/s-new "ab4k" "ArrayBuffer" (list 4096)) (b/s-call "ab4k" "agovHdr" (list (b/r "ab4k")))
+      (b/s-set "livec" "activeMutInst" (b/jmap (list (cons "exports" (b/jmap (list (cons "memory" (b/jmap (list (cons "buffer" (b/r "ab4k"))))) (cons "agmp_mutate" (b/jfn nil nil 528))))))))
+      (b/s-call "tmR" (list "livec" "runActive") (list (b/r "t64") (b/r "p64") 13))
+      (b/s-set "o" "tinyMemCode" (b/rp (list "tmR" "code")))
+      (b/s-new "ab8k" "ArrayBuffer" (list 8192)) (b/s-call "ab8k" "agovHdr" (list (b/r "ab8k")))
+      (b/s-set "livec" "activeMutInst" (b/jmap (list (cons "exports" (b/jmap (list (cons "memory" (b/jmap (list (cons "buffer" (b/r "ab8k"))))) (cons "agmp_mutate" (b/jfn nil nil 16))))))))
+      (b/s-call "saR" (list "livec" "runActive") (list (b/r "t64") (b/r "p64") 14))
+      (b/s-set "o" "shortAgovCode" (b/rp (list "saR" "code")))
+      (b/s-new "ab8b" "ArrayBuffer" (list 8192))
+      (b/s-set "livec" "activeMutInst" (b/jmap (list (cons "exports" (b/jmap (list (cons "memory" (b/jmap (list (cons "buffer" (b/r "ab8b"))))) (cons "agmp_mutate" (b/jfn nil nil 528))))))))
+      (b/s-call "bmR" (list "livec" "runActive") (list (b/r "t64") (b/r "p64") 15))
+      (b/s-set "o" "badMagicCode" (b/rp (list "bmR" "code")))
+      (b/s-set "livec" "activeMutInst" (b/r "savedMut"))))
+)

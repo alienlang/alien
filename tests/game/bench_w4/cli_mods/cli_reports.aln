@@ -1,0 +1,26 @@
+;;; tests/game/bench_w4/cli_mods/cli_reports.aln -- Report bytes on stdout and in --out-json, also when stdout fails.
+
+(module bench_w4.cli_mods.cli_reports
+  (export check-reports)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-mock-worker ctx-node ctx-wasm has-text invoke require under))
+
+  ;; Compares the report with the Node oracle, and checks that a stdout failure keeps the published file.
+  (def check-reports ((c Ctx) (work str) (odir str) (out-f str) (want-json str) (tag str)) -> bool (!fs-ro !exec)
+    ;; Exact byte-for-byte JSON parity with the Node oracle on stdout AND --out-json!
+    (let ((rm (invoke c work (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                                   "--worker-script" (ctx-mock-worker c) "--out-json" out-f))))
+      (require (and (fx= (at rm 0) 0) (equal (at rm 1) want-json) (equal (read-file out-f) want-json) (equal (at rm 2) ""))
+        (cat tag ": exact JSON parity mismatch:\ngot=" (at rm 1) "\nwant=" want-json "\nerr=" (at rm 2)))
+      (check-dir-entries odir (list "out.json") (cat tag ": exact parity zero temps")))
+    ;; Stdout failure AFTER atomic --out-json publish notes --out-json already written in stderr.
+    (let* ((after-f (cat odir "/after_pub.json"))
+           (rafter (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" >/dev/full" "sh")) work
+                     (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                           "--worker-script" (ctx-mock-worker c) "--out-json" after-f))))
+      (require (and (fx= (at rafter 0) 1) (equal (read-file after-f) want-json)
+                    (if (equal tag "elf")
+                      (has-text (at rafter 2) "--out-json already written")
+                      (or (has-text (at rafter 2) "--out-json already written")
+                          (has-text (at rafter 2) "Cannot write to stdout"))))
+        (cat tag ": stdout fail after publish: rc=" (str (at rafter 0)) " err=" (at rafter 2)))))
+)

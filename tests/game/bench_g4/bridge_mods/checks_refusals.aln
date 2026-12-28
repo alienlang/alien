@@ -1,0 +1,47 @@
+;;; tests/game/bench_g4/bridge_mods/checks_refusals.aln -- Runs of the bridge, and the arguments and files it must refuse.
+
+(module bench_g4.bridge_mods.checks_refusals
+  (export bad-calls bad-calls-refused bridge impostors impostors-refused)
+  (import sh :as sh)
+  (import bench_g4.support :only (chk Ctx ctx-node has-text Out shell src StrList work))
+
+  ;; Run the bridge.
+  (def bridge ((c Ctx) (args StrList)) -> Out (!fs-ro !exec)
+    (sh/exec-timeout 20 nil (append (list (ctx-node c) (src c "bench/games/bench_g4.mjs")) args) ""))
+
+  ;; The bridge must fail with a message, print nothing and not hang.
+  (def- bridge-refuses ((c Ctx) (args StrList) (want str)) -> bool (!io !fs-ro !exec)
+    (let ((r (bridge c args)))
+      (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) want))
+           (cat "bridge " (string-join args " ") ": want '" want "', got rc=" (str (at r 0)) " " (at r 1) (at r 2)))))
+
+  ;; Argument lists that are no operation.
+  (def bad-calls ((game str) (livec str)) -> (list StrList)
+    (list nil (list "") (list "sizes") (list "sizes" game livec) (list "g4b") (list "g4b" game livec)
+          (list "g4b" game livec "1" "x") (list "g4b" game livec "0") (list "g4b" game livec "-1")
+          (list "g4b" game livec "+1") (list "g4b" game livec "1.5") (list "g4b" game livec "1e2")
+          (list "g4b" game livec "0x10") (list "g4b" game livec " 1") (list "g4b" game livec "1\n")
+          (list "g4b" game livec "") (list "g4b" game livec "10001") (list "g4b" game livec "99999999999999999999")
+          (list "g4b" game livec "NaN") (list "G4B" game livec "1") (list "constructor" game) (list "--no-write")))
+
+  ;; Refuse each argument list.
+  (def bad-calls-refused ((c Ctx) (calls (list StrList))) -> bool (!io !fs-ro !exec)
+    (or (null calls) (and (bridge-refuses c (car calls) "usage: bench_g4.mjs") (bad-calls-refused c (cdr calls)))))
+
+  ;; Commands that put something other than a regular file at $1, and what the bridge says about it.
+  (def impostors () -> (list (pair str str))
+    (list (cons "mkfifo \"$1\"" "not a regular file") (cons "mkdir \"$1\"" "not a regular file")
+          (cons "ln -s \"$2\" \"$1\"" "ELOOP") (cons "ln -s /dev/zero \"$1\"" "ELOOP")
+          (cons "ln -s \"$1\" \"$1\"" "ELOOP")
+          (cons ":" "ENOENT")))
+
+  ;; Refuse each impostor in place of every file argument.
+  (def impostors-refused ((c Ctx) (good str) (kinds (list (pair str str)))) -> bool (!io !fs-ro !exec)
+    (or (null kinds)
+        (let ((bad (work c "impostor")) (want (cdr (car kinds))))
+          (and (shell (cat "rm -rf \"$1\"; " (car (car kinds))) (list bad good))
+               (bridge-refuses c (list "sizes" bad) want)
+               (bridge-refuses c (list "g4b" bad good "1") want)
+               (bridge-refuses c (list "g4b" good bad "1") want)
+               (impostors-refused c good (cdr kinds))))))
+)

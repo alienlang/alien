@@ -1,0 +1,27 @@
+;;; tests/game/wasm_e2e_mods/verify_lockstep.aln -- Cross-ISA state hashes and the 45-tick lockstep of all nine games.
+
+(module wasm_e2e_mods.verify_lockstep
+  (export check-cross-isa verify-lock45-results)
+  (import sjson :as j)
+  (import e2e_mods.e2e_support :only (chk))
+
+  ;; Compare the Wasm32 state hashes with the native x86-64 hashes in xisa.
+  (def check-cross-isa ((xpr any) (xh3 any) (xisa (pair str str))) -> bool
+    ;; 4. Cross-ISA x86-64 == Wasm32 lockstep parity
+    (chk (equal (j/jget-str xpr "snapFnv" "") (car xisa))
+         (cat "cross-ISA plasma_rift mismatch: wasm=" (j/jget-str xpr "snapFnv" "") " x64=" (car xisa)))
+    (chk (equal (j/jget-str xh3 "snapFnv" "") (cdr xisa))
+         (cat "cross-ISA hyperion_3d mismatch: wasm=" (j/jget-str xh3 "snapFnv" "") " x64=" (cdr xisa))))
+
+  ;; Verify 45-tick lockstep results at indices 11..19 (including Void Sentinel z16 >= 32 at index 14).
+  (def verify-lock45-results ((res (vec any)) (base i64) (k i64)) -> bool
+    (if (fx>= k 9)
+      t
+      (let ((r (at res (fx+ base k))))
+        (chk (and (fx> (j/jget-int r "snapLen" 0) 64) (j/jget-bool r "snapEq" nil))
+             (cat "9-game lockstep failed idx=" (str k)))
+        (if (fx= k 3)
+          (chk (fx>= (j/jget-int (get-or r "ops" nil) "z16" 0) 32) "void_sentinel_3d must emit >= 32 z16>0 tris")
+          t)
+        (verify-lock45-results res base (fx+ k 1)))))
+)
