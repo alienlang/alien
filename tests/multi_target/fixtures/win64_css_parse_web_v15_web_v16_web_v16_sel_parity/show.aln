@@ -1,0 +1,47 @@
+;;; Named checks print the text computed by the library, then compare it with an independent vector.
+;;; Every mismatch is reported under its own label, so one fault cannot hide another label.
+(module show
+  (export Check check ints bits words pick finish)
+
+  ;; One named result: computed text and independently derived text.
+  (struct Check (label str) (got str) (want str))
+  (def check ((label str) (got str) (want str)) -> Check (make-check label got want))
+
+  ;; Join words with one comma.
+  (def words ((xs (list str))) -> str
+    (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (cat (car xs) "," (words (cdr xs))))))
+
+  ;; Decimal integers joined with commas.
+  (def ints ((xs (list i64))) -> str
+    (if (null xs) "" (words (map-str xs))))
+
+  ;; Decimal text of each integer.
+  (def- map-str ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (map-str (cdr xs)))))
+
+  ;; One digit for each decision, in input order.
+  (def bits ((xs (list bool))) -> str
+    (if (null xs) "" (cat (if (car xs) "1" "0") (bits (cdr xs)))))
+
+  ;; Names of the candidates that the library accepted.
+  (def pick ((ask (fn (str) bool)) (xs (list str))) -> str
+    (words (accepted ask xs)))
+
+  ;; Accepted candidates in input order.
+  (def- accepted ((ask (fn (str) bool)) (xs (list str))) -> (list str)
+    (cond ((null xs) nil)
+      ((funcall ask (car xs)) (cons (car xs) (accepted ask (cdr xs))))
+      (t (accepted ask (cdr xs)))))
+
+  ;; Print each check; returns how many failed.
+  (def- report ((cs (list Check)) (bad i64)) -> i64 !io
+    (if (null cs) bad
+      (let* ((c (car cs)) (ok (equal (check-got c) (check-want c))))
+        (progn
+          (print (if ok (cat (check-label c) "=" (check-got c))
+                   (cat "assertion " (check-label c) ": got " (check-got c) "; want " (check-want c))))
+          (report (cdr cs) (if ok bad (fx+ bad 1)))))))
+
+  ;; Only a run without a mismatch ends with the completion marker of the shared harness.
+  (def finish ((cs (list Check))) -> i64 !io
+    (if (fx= (report cs 0) 0) (progn (print "complete") 0) 1)))

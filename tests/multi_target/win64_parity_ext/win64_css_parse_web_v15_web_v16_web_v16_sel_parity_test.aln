@@ -1,0 +1,131 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Known-answer and byte parity of browser.css_parse, browser.web_v15, browser.web_v16 and browser.web_v16_sel.
+;;; Vectors come from independent CSS, geometry, grid, variable and selector models. Each limit has its last accepted and
+;;; first refused input, and each refusal differs from an accepted input in one rule. Known gaps: cell x, y and width have no
+;;; exported accessor, and the refusals of facade functions partly run rules of web_v16_sc, web_v17, css_core and verify_sec.
+;;; Run at the repo root; --no-skip requires Wine and the Win64 linker. Exact scope by export:
+;;;   browser.css_parse selected (15): CssDecl cssdecl-prop cssdecl-val cssdecl-important CssRule cssrule-selector CssSheet
+;;;     css-parse-stylesheet-forgiving css-parse-inline-decls css-cascade-decls-for-elem css-compile-sheet-selectors
+;;;     css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node css-match-html-node
+;;;   browser.css_parse omitted (39): make-cssdecl cssdecl-p make-cssrule cssrule-p cssrule-specificity cssrule-decls
+;;;     cssrule-order make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index CompiledRule compiledrule-rule
+;;;     css-parse-stylesheet css-specificity-of css-color-rgba css-len-px css-len-none css-box-sides css-grid-template
+;;;     css-resolve-var css-rule-bucket-key css-index-rules css-compile-sheet-selectors-sc css-wrap-sheet-rules
+;;;     css-match-html-node-ctx css-apply-rules-decls css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli
+;;;     css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls
+;;;   browser.web_v15 selected (15): v15-sanitize-pseudo-content v15-pseudo-prop-allowed? v15-parse-aspect-ratio
+;;;     v15-aspect-ratio-resolve v15-object-fit-rects v15-budget-empty PresentedAction make-presentedaction
+;;;     v15-presented-action-eq? StreamEntry v15-stream-add-cov v15-stream-add-marker v15-trans-floor-step v15-hit-test
+;;;     v15-hit-test-marker-info
+;;;   browser.web_v15 omitted (51): v15-div255-exact v15-blend-channel v15-eff-opacity v15-parse-opacity
+;;;     v15-parse-letter-spacing CssGradStop cssgradstop-rgba at-gs CssGradient make-cssgradient cssgradient-stops
+;;;     v15-parse-gradient v15-grad-sample v15-gradient-str-opaque? v15-gradient-alpha-at v15-bgclip v15-surf-alpha-at
+;;;     v15-rrect-row-inset v15-subst-cc-fg v15-eval-bg-decl v15-paint-gradient-clip! v15-paint-gradient-rrect-bg! CssShadow
+;;;     make-cssshadow cssshadow-ox cssshadow-oy cssshadow-blur cssshadow-spread cssshadow-inset v15-parse-box-shadow
+;;;     v15-parse-box-shadows v15-canon-shadows v15-shadow-flags v15-parse-nth-child v15-match-nth-child? v15-match-simple-sel?
+;;;     FrameBudget framebudget-fx-px framebudget-raster-px framebudget-fx-hit framebudget-raster-hit v15-budget-any-hit?
+;;;     v15-budget-charge-raster v15-budget-charge-fx v15-paint-shadow-clip! v15-paint-shadows-hollow! v15-paint-shadows-mode!
+;;;     v15-paint-inset-rrect! v15-shadow-work-px SEMarker SECov
+;;;   browser.web_v16 selected (20): gridv16spec-rows gridv16spec-col-widths GridV16Cell gridv16cell-row gridv16cell-h
+;;;     gridv16cell-admitted GridItemReq make-griditemreq v16-parse-grid-tracks v16-parse-grid-span v16-solve-grid-2d
+;;;     make-scrollboxv16 scrollboxv16-sx scrollboxv16-sy ScrollDims make-scrolldims v16-clamp-scroll-box v16-clamp-scroll-map
+;;;     v16-sticky-scrollport-dy v16-resolve-var-nested
+;;;   browser.web_v16 omitted (38): h5-matches-selector? v16-selector-valid? SelNode make-selnode selnode-p selnode-dom-id
+;;;     selnode-uid selnode-tag selnode-attrs selnode-parent selnode-children selnode-inert SelDoc make-seldoc seldoc-p
+;;;     seldoc-nodes seldoc-dom-to-uid seldoc-root-id seldoc-quirks seldoc-from-legacy seldoc-uid-of sel-matches-selector?
+;;;     GridV16Spec ScrollBoxV16 ScrollStepRes make-scrollstepres scrollstepres-p scrollstepres-ok scrollstepres-sx
+;;;     scrollstepres-sy scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y v16-norm2-128-le?
+;;;     v16-scroll-step-admit v16-media-query-matches? v16-supports-matches?
+;;;   browser.web_v16_sel selected (30): CompiledSel v16-selector-valid? v16-compile-selector h5-matches-compiled? h5-query-all
+;;;     selnode-tag selnode-parent selnode-children selnode-inert SelDoc make-seldoc seldoc-nodes seldoc-dom-to-uid
+;;;     seldoc-root-id seldoc-from-legacy seldoc-uid-of sel-matches-selector? ScrollStepRes scrollstepres-ok scrollstepres-sx
+;;;     scrollstepres-sy scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y v16-norm2-128-le?
+;;;     v16-scroll-step-admit v16-media-query-matches? v16-media-query-matches-wh? v16-supports-matches?
+;;;   browser.web_v16_sel omitted (31): SibCache empty-sibcache sibcache-next-sid sibcache-ecnt sibcache-hcnt MRes make-mres
+;;;     mres-ok mres-rem mres-sc h5-intern-sel h5-strip-sel h5-sel-needs-tix? h5-make-tix h5-matches-selector?
+;;;     h5-matches-compiled-ctx? h5-query-all-metered css-prematch-html-rules v16-nth-matches? v16-match-compound-elem? SelNode
+;;;     make-selnode selnode-p selnode-dom-id selnode-uid selnode-attrs seldoc-p seldoc-quirks _seldoc-to-sc make-scrollstepres
+;;;     scrollstepres-p
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; One program for each module, named after it.
+(def- programs () -> (list str) (list "css_parse" "web_v15" "web_v16" "web_v16_sel"))
+
+;; Imported DLL names in lowercase, sorted, with duplicates kept.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; The harness has already ruled out other machines and delayed imports; this pins the two runtime DLLs.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (import-names (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+         (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Check the imports of each linked program before Wine starts any.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; One bounded job for each program.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Every build passes its own named checks with no error output, and its transcript is sensitive to tampering.
+(def- accept ((st (list i64)) (b h/Build) (r h/Run)) -> (list i64) !io
+  (let ((st1 (h/check-run st (cat (h/label b) " gives complete known answers") r)))
+    (tally3-check
+      (tally3-check st1 (cat (h/label b) " has empty stderr") (equal (at r 2) ""))
+      (cat (h/label b) " refuses all transcript tampering") (h/tampering-refused? (at r 1)))))
+
+;; Only a complete and accepted Linux -O1 transcript becomes the reference of its title.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (st1 (accept st b (car rs))))
+      (references st1 (cdr bs) (cdr rs) (if (fx= (nth 1 st1) (nth 1 st)) (put out (h/title b) (at (car rs) 1)) out)))))
+
+;; Every other build passes the same checks and prints the reference byte for byte.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)))
+      (compare (tally3-check (accept st b r) (cat (h/label b) " gives byte-identical complete output")
+                 (h/same? (get-or refs (h/title b) "") (at r 1)))
+        (cdr bs) (cdr rs) refs))))
+
+;; Link, check the images, then run them; Wine starts one program at a time in the private prefix.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (not (equal (h/tools-no-linker tools) "")) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (compare linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compilers are shared as ALIEN_MT_JOBS asks, through `h/compile-all`.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 wins)) (fix "tests/multi_target/fixtures/win64_css_parse_web_v15_web_v16_web_v16_sel_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map)))
+             (native (compare (car ref) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; A given prefix could be in use, so the suite insists on one that the harness makes and removes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_css_parse_web_v15_web_v16_web_v16_sel_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_css_parse_web_v15_web_v16_web_v16_sel_parity: unset WINEPREFIX for private Wine cleanup") 1)))

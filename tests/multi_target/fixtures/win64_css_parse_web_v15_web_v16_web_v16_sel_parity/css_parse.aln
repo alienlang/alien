@@ -1,0 +1,186 @@
+;;; browser.css_parse: rule matching, cascade, computed boxes, variables, compiled selectors and work limits, then the
+;;; matchers of browser.web_v16_sel for parsed documents.
+;;; Vectors come from an independent reading of CSS Cascade, CSS Box and Selectors, not from library output.
+(import browser.css_parse :as cp)
+(import browser.aml_ast :as ast)
+(import browser.limits :as lim)
+(import browser.web_v16_sel :as q)
+(import html5 :as h5)
+(import result :as res)
+(import show :as w)
+
+;; Four rules match the lead paragraph; the others exercise variables, visibility and layout.
+(def- sheet () -> cp/CssSheet
+  (cp/css-parse-stylesheet-forgiving
+    (cat "p{color:#102030;padding:3px 5px 7px 9px;margin:2px 4px 6px}"
+      ".warm{color:#405060!important;background-color:#a1b2c3;font-weight:700}"
+      "#lead{color:#708090;width:137px;border-radius:11px;opacity:40%}"
+      "p.warm{background-color:#d4e5f6;margin-left:13px;font-size:21px}"
+      "em{--gap:19px;--deep:var(--gap);padding:var(--deep) 4px;margin:var(--none,6px) 8px}"
+      "ins{display:block}.gone{display:none}"
+      "aside{min-width:23px;border-width:3px;border-color:#0b1c2d;gap:17px;flex-wrap:wrap;position:sticky;"
+      "grid-template-columns:repeat(7,1fr);overflow:hidden}")
+    733 nil (lim/browser-default-limits)))
+
+;; Computed style and visibility of one element, or the refusal as an error.
+(def- style-of ((tag str) (id str) (classes (list str)) (inline str)) -> (pair ast/ComputedStyle bool)
+  (match (cp/css-resolve-style-for-elem (sheet) tag id classes (car (cp/css-parse-inline-decls inline)) (lim/browser-default-limits))
+    ((res/Ok x) x)
+    ((res/Err e) (error e))))
+
+;; The lead paragraph with an inline height, maximum width and a colour that `!important` must beat.
+(def- lead () -> ast/ComputedStyle
+  (car (style-of "P" "lead" (list "cold" "warm") "height:83px;max-width:211px;color:#0f0e0d")))
+
+;; Padding then margin, each top, right, bottom, left, in sixteenths of a pixel.
+(def- box ((s ast/ComputedStyle)) -> str
+  (w/ints (list (ast/computedstyle-pad-t-q4 s) (ast/computedstyle-pad-r-q4 s) (ast/computedstyle-pad-b-q4 s) (ast/computedstyle-pad-l-q4 s)
+            (ast/computedstyle-margin-t-q4 s) (ast/computedstyle-margin-r-q4 s) (ast/computedstyle-margin-b-q4 s) (ast/computedstyle-margin-l-q4 s))))
+
+;; Width, height, minimum and maximum width.
+(def- size ((s ast/ComputedStyle)) -> str
+  (w/ints (list (ast/computedstyle-w-q4 s) (ast/computedstyle-h-q4 s) (ast/computedstyle-min-w-q4 s) (ast/computedstyle-max-w-q4 s))))
+
+;; Text, background and border colours, then opacity.
+(def- paint ((s ast/ComputedStyle)) -> str
+  (w/ints (list (ast/computedstyle-fg-rgba s) (ast/computedstyle-bg-rgba s) (ast/computedstyle-border-rgba s) (ast/computedstyle-opacity-q8 s))))
+
+;; Font size, corner radius, border width, gap, text flags and grid columns.
+(def- detail ((s ast/ComputedStyle)) -> str
+  (w/ints (list (ast/computedstyle-font-size-q4 s) (ast/computedstyle-radius-q4 s) (ast/computedstyle-border-w-q4 s) (ast/computedstyle-gap-q4 s)
+            (ast/computedstyle-text-weight-flags s) (ast/computedstyle-grid-cols s))))
+
+;; The cascade is visible in every group of computed fields.
+(def- computed () -> (list w/Check)
+  (let ((s (lead)) (aside (car (style-of "aside" "note" (list "quiet") "width:29px"))))
+    (list
+      (w/check "css.computed.size" (size s) "2192,1328,-1,3376")
+      (w/check "css.computed.box" (box s) "48,80,112,144,32,64,96,208")
+      (w/check "css.computed.paint" (paint s) "1079009535,3571840767,0,102")
+      (w/check "css.computed.detail" (detail s) "336,176,0,0,4,0")
+      (w/check "css.layout.detail" (detail aside) "256,0,48,272,56,7")
+      (w/check "css.variable.box" (box (car (style-of "em" "note" (list "quiet") ""))) "304,64,304,64,96,128,96,128")
+      (w/check "css.display.none"
+        (w/pick (lambda ((c str)) -> bool (cdr (style-of "ins" "note" (list "quiet" c) ""))) (list "shown" "gone" "warm")) "gone"))))
+
+;; Selectors from the list that match <p id="Lead" class="cold Warm">.
+(def- matching ((sels (list str))) -> str
+  (w/pick (lambda ((s str)) -> bool (cp/css-selector-matches-elem? s "p" "Lead" (list "cold" "Warm"))) sels))
+
+;; Each refused selector differs from an accepted neighbour in exactly the named part.
+(def- selectors () -> (list w/Check)
+  (list
+    (w/check "css.match.forms" (matching (list "P.Warm" "p#Lead" ".cold" "#Lead" "*" "p")) "P.Warm,p#Lead,.cold,#Lead,*,p")
+    (w/check "css.match.class.case" (matching (list "p.Warm" "p.warm")) "p.Warm")
+    (w/check "css.match.id.case" (matching (list "p#Lead" "p#lead")) "p#Lead")
+    (w/check "css.match.tag" (matching (list "p.cold" "q.cold")) "p.cold")))
+
+;; Property, value and importance of each declaration, in cascade order.
+(def- decls ((ds (list cp/CssDecl))) -> (list str)
+  (if (null ds) nil
+    (let ((d (car ds)))
+      (cons (cat (cp/cssdecl-prop d) ":" (cp/cssdecl-val d) (if (cp/cssdecl-important d) "!" "")) (decls (cdr ds))))))
+
+;; Longhands only, so that the expected order needs no shorthand expansion.
+(def- cascade () -> str
+  (let ((sh (cp/css-parse-stylesheet-forgiving
+              ".warm{width:37px!important;height:41px}p{color:#102030;width:31px}" 733 nil (lim/browser-default-limits))))
+    (w/words (decls (cp/css-cascade-decls-for-elem sh "p" "lead" (list "warm" "cold")
+                      (car (cp/css-parse-inline-decls "color:#0a0b0c;height:5px")) (lim/browser-default-limits))))))
+
+;; Small document whose first warm paragraph is the third child and whose last one follows another element.
+(def- page () -> h5/HtmlDoc
+  (match (h5/html-parse "<!doctype html><section><h2>x</h2><p>a</p><p class=warm>b</p><em>c</em><p class=warm>d</p></section>")
+    ((res/Ok d) d)
+    ((res/Err e) (error e))))
+
+;; Handle of the element with a tag and class among ids.
+(def- node ((d h5/HtmlDoc) (tag str) (cls str) (ids (list i64))) -> i64
+  (cond ((null ids) (error "missing element"))
+    ((and (equal (h5/html-tag-name d (car ids)) tag)
+       (equal (match (h5/html-attr d (car ids) "class") ((res/Some x) x) ((res/None) "")) cls))
+     (car ids))
+    (t (node d tag cls (cdr ids)))))
+
+;; Selector text of each rule.
+(def- names ((rs (list cp/CssRule))) -> (list str)
+  (if (null rs) nil (cons (cp/cssrule-selector (car rs)) (names (cdr rs)))))
+
+;; Rules that a compiled sheet applies to the element, or the exact refusal.
+(def- applied ((css str) (tag str) (cls str) (work i64)) -> str
+  (let ((d (page)) (sh (cp/css-parse-stylesheet-forgiving css 733 nil (lim/browser-default-limits))))
+    (match (cp/css-match-html-node (cp/css-compile-sheet-selectors sh) d (node d tag cls (h5/html-elements d)) work)
+      ((res/Ok rs) (w/words (names rs)))
+      ((res/Err e) e))))
+
+;; Style of the warm paragraph after full selector matching in the parsed document.
+(def- html-style () -> str
+  (let* ((d (page))
+         (sh (cp/css-parse-stylesheet-forgiving "p+p{width:47px}section>p{width:43px;height:53px}h2~em{width:59px}" 733 nil (lim/browser-default-limits))))
+    (match (cp/css-resolve-style-for-html-node (cp/css-compile-sheet-selectors sh) d (node d "p" "warm" (h5/html-elements d))
+             (car (cp/css-parse-inline-decls "max-width:61px")) (lim/browser-default-limits))
+      ((res/Ok x) (size (car x)))
+      ((res/Err e) e))))
+
+;; n rules for the same tag, each with a different width.
+(def- many ((i i64) (n i64)) -> str
+  (if (fx> i n) "" (cat "p{width:" (str (fx+ i 200)) "px}" (many (fx+ i 1) n))))
+
+;; Copy slots i to 32 of the default limits; slot 29 is the selector work ceiling.
+(def- copied ((from &i64-vec) (v !i64-vec) (i i64) (work i64)) -> lim/BrowserLimits
+  (if (fx>= i 33) v
+    (copied from (i64-vec-set v i (if (fx= i 29) work (i64-vec-ref from i))) (fx+ i 1) work)))
+
+;; Default limits with another selector work ceiling.
+(def- limits ((work i64)) -> lim/BrowserLimits
+  (copied (lim/browser-default-limits) (i64-vec-make 33 0) 0 work))
+
+;; Width after n rules under a work ceiling of 103, or the exact refusal.
+(def- elem-work ((n i64)) -> str
+  (match (cp/css-resolve-style-for-elem (cp/css-parse-stylesheet-forgiving (many 1 n) 733 nil (lim/browser-default-limits))
+           "p" "lead" (list "warm") nil (limits 103))
+    ((res/Ok x) (str (ast/computedstyle-w-q4 (car x))))
+    ((res/Err e) e)))
+
+;; Three rules fit a budget of three; a fourth rule is the first that does not.
+(def- budgets () -> (list w/Check)
+  (let ((three "p+p{width:3px}h2+p{width:5px}section>.warm{width:7px}"))
+    (list
+      (w/check "css.html.rules" (applied (cat three "p:nth-child(3){width:9px}em{width:4px}") "p" "warm" 71) "p+p,section>.warm,p:nth-child(3)")
+      (w/check "css.html.style" (html-style) "688,848,-1,976")
+      (w/check "css.html.work.N" (applied three "p" "warm" 3) "p+p,section>.warm")
+      (w/check "css.html.work.N+1" (applied (cat three "p{width:9px}") "p" "warm" 3) "ERR_LIMIT: CSS selector work budget exceeded")
+      (w/check "css.elem.work.N" (elem-work 103) "4848")
+      (w/check "css.elem.work.N+1" (elem-work 104) "ERR_LIMIT: CSS selector work budget exceeded"))))
+
+;; Text of each selected node, so that the vector needs no node numbers.
+(def- texts ((d h5/HtmlDoc) (ids (list i64))) -> (list str)
+  (if (null ids) nil (cons (h5/html-text-content d (car ids)) (texts d (cdr ids)))))
+
+;; Query result as text, or the exact refusal.
+(def- queried ((sel str) (all? bool)) -> str
+  (let ((d (page)))
+    (match (q/h5-query-all d sel all?) ((res/Ok ids) (w/words (texts d ids))) ((res/Err e) e))))
+
+;; Text of the paragraphs that the compiled selector accepts.
+(def- compiled ((sel str)) -> str
+  (let* ((d (page)) (cs (q/v16-compile-selector sel)))
+    (if (null cs) "invalid"
+      (w/words (texts d (compiled-ids d cs (h5/html-elements d)))))))
+
+;; Elements that a compiled selector accepts.
+(def- compiled-ids ((d h5/HtmlDoc) (cs q/CompiledSel) (ids (list i64))) -> (list i64)
+  (cond ((null ids) nil)
+    ((q/h5-matches-compiled? d (car ids) cs) (cons (car ids) (compiled-ids d cs (cdr ids))))
+    (t (compiled-ids d cs (cdr ids)))))
+
+;; Matchers of browser.web_v16_sel on the same document.
+(def- queries () -> (list w/Check)
+  (list
+    (w/check "h5.query.all" (cat (queried "p.warm" t) "/" (queried "p.warm" nil)) "b,d/b")
+    (w/check "h5.query.refusal" (queried "p..warm" t) "ERR_CSS: invalid selector")
+    (w/check "h5.compiled" (cat (compiled "h2 ~ p.warm") "/" (compiled "em + p")) "b,d/d")))
+
+;; Every group reports all of its labels.
+(def xa-cli-main () -> i64 !io
+  (w/finish (append (computed) (selectors) (list (w/check "css.cascade.order" (cascade) "color:#102030,width:31px,height:41px,color:#0a0b0c,height:5px,width:37px!")) (budgets) (queries))))
