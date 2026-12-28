@@ -426,6 +426,10 @@ do {
 
 Storage lives strictly inside the app's private container at `Library/Application Support/AlienDB-Mobile-v1/` with backup exclusion applied through the Darwin extended attribute. [Typed Alien-S plist source](../ext/db_mobile/core/adm_apple_hooks_s.als)
 
+**Removed `adm_hc_*` helpers and `adm_put_le16` have no public replacement.** The six `adm_hc_*` wrappers (`adm_hc_classify_edition_state`, `adm_hc_seal_validate_key_cfg`, `adm_hc_seal_inspect`, `adm_hc_mv_skip`, `adm_hc_admr_header`, `adm_hc_admq_policy`) and the `adm_types.h` inline helper `adm_put_le16` were declared in the public header shipped by the XCFramework and have been removed with no supported public replacement for SDK users (this repository had no callers outside tests). Calling the underlying Typed Alien-S leaves directly is unsupported: in an XCFramework or SDK build their header is not shipped and their symbol names and visibility differ, even if a static link happens to resolve them.
+
+**Not all ABI constant checks are automatic in an SDK build.** A plain SDK build does not check these ABI constants automatically. Run [`adm_abi_check.aln`](../tests/db_mobile/c_core/adm_abi_check.aln) explicitly to check the table in [`adm_abi.aln`](../tests/db_mobile/c_core/adm_abi.aln). The check covers the host compiler and target only, and does not verify an Apple or Android cross-target build that might carry different values.
+
 ### 3.3 Android (Kotlin + JNI)
 
 Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 35 compliant) `libaliendb_mobile.so` with Android NDK:
@@ -446,6 +450,8 @@ or the library doesn't carry `DF_1_NODELETE`. The check also requires every JNI 
 function in an executable section (`STT_FUNC` in an `SHF_EXECINSTR` section), not merely a visible name: an undefined
 symbol or a data object with that name is refused, as is a missing `DF_1_NODELETE`. The refused library is beside it,
 with `.refused` added to the name.
+
+**Not all ABI constant checks are automatic in an SDK build; see the note in section 3.2 above.**
 
 Use `com.alien.dbmobile.AlienDB` from a Kotlin coroutine. As in the Swift
 example, provision `notes_app` with `create` and an encoded ADMQ create request
