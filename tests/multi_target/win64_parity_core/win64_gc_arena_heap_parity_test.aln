@@ -171,7 +171,7 @@
 (def- quoted ((words (list str))) -> str (if (null words) "" (cat "'" (s/replace-all (car words) "'" "'\\''") "' " (quoted (cdr words)))))
 
 ;; Link a compiled build through a wrapper that refuses anything but an object and a program, and then uses the real linker.
-(def- check-wrapper ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build)) -> (list i64) (!io !fs !fs-ro !exec !try)
+(def- check-wrapper ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((script (cat (h/env-dir env) "/wrapper")) (wrapper (h/make-tools "" "" (list "/bin/sh" script) nil "" "")) (copy (build (h/build-name b) "-by-wrapper" nil (h/build-opt b) t))
          (args (if (null (h/tools-libs tools)) "\"$1\" \"$2\"" (cat "/cetcompat \"/out:$2\" \"$1\" " (quoted (h/tools-libs tools))))))
     (write-file script (cat "[ $# -eq 2 ] || { echo \"$# arguments instead of 2: $*\" >&2; exit 77; }\nexec " (quoted (h/tools-linker tools)) args "\n"))

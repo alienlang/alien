@@ -12,8 +12,9 @@
 ;;; or on PATH; a given WINEPREFIX needs none. WARNING: it must be the server of that very runner. The harness cannot tell: another
 ;;; one finds no server of its own for the prefix and reports success while the real server still runs), WINEPREFIX (else a private one), WIN64_LINK (run as `$WIN64_LINK <obj> <exe>
 ;;; [<option>...]`), or LLD_LINK (else lld-link on PATH) with WIN64_IMPORT_LIBS (space-separated files), WIN64_LIBS (their
-;;; directory) or those of MinGW. TMPDIR is the parent of the scratch directory; its path may have no line feed. ALIEN_MT_JOBS
-;;; says how many suites run at once: the more there are, the fewer compilers each one runs. Paths may be relative. An empty
+;;; directory) or those of MinGW. TMPDIR is the parent of the scratch directory; its path may have no line feed. WIN64_PARITY_JOBS
+;;; names how many compilers and programs one suite runs at once, and a value that is no positive number gives one. ALIEN_MT_JOBS
+;;; says how many suites run at once: one suite alone gets four compilers, beside other suites two. Paths may be relative. An empty
 ;;; variable is unset. WIN64_RUN is not trimmed: whitespace alone is an invalid program name, not an unset variable.
 ;;; A variable that names nothing usable is an error, never a skip and never a reason to use another tool.
 ;;; Exit code: 0 when nothing failed, 1 after a failure, 2 for an unknown argument. With --no-skip, ALIEN_REQUIRE_WINE or CI=1,
@@ -274,14 +275,34 @@
   (def with-more ((bs (list Build)) (more More)) -> (list Build)
     (if (null bs) nil (let ((b (car bs))) (cons (make-build (build-name b) (build-opt b) (build-win b) more) (with-more (cdr bs) more)))))
 
-  ;; Compilers that one suite may run at once, for a value of ALIEN_MT_JOBS and a number of processors. ALIEN_MT_JOBS counts the
-  ;; suites that run beside each other, and they share four compilers: 4 for one suite, 2 for two, else 1, also for a bad value.
+  ;; True when s holds only ASCII digits.
+  (def- digits-only? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (digits-only? s (fx+ i 1))))))
+
+  ;; How many compilers a value of ALIEN_MT_JOBS asks for: four for one suite, two for beside others, and one for a value that
+  ;; is no positive number. More than nine digits is never parsed as a number, so no BigInt is ever read; it counts as several
+  ;; suites and so gets two. Empty means that one suite runs alone.
   (def job-count ((value str) (cores i64)) -> i64
-    (let* ((suites (if (equal value "") 1 (or (s/parse-pos-int value) 4))) (share (if (<= suites 4) (fx/ 4 suites) 1)))
+    (let ((share (cond ((equal value "") 4)
+                       ((not (digits-only? value 0)) 1)
+                       ((> (len value) 9) 2)
+                       (t (let ((n (s/parse-pos-int value)))
+                            (cond ((null n) 1) ((fx= n 1) 4) (t 2)))))))
       (cond ((fx< cores 1) 1) ((fx< cores share) cores) (t share))))
 
-  ;; `job-count` for this host.
-  (def compilers () -> i64 (!fs-ro !exec) (job-count (sh/getenv-or "ALIEN_MT_JOBS" "") (or (sh/nproc) 1)))
+  ;; `job-count` for this host. WIN64_PARITY_JOBS names the number outright when it is a short number, clamped to the
+  ;; processors. A longer number, which no fixnum needs to read, clamps to the processors too, and a value that is no positive
+  ;; number gives one.
+  (def compilers () -> i64 (!fs-ro !exec)
+    (let ((over (sh/getenv-or "WIN64_PARITY_JOBS" ""))
+          (cores (or (sh/nproc) 1)))
+      (cond
+        ((equal over "") (job-count (sh/getenv-or "ALIEN_MT_JOBS" "") cores))
+        ((not (digits-only? over 0)) 1)
+        ((> (len over) 9) cores)
+        (t (let ((n (s/parse-pos-int over)))
+             (cond ((null n) 1) ((fx< cores n) cores) (t n)))))))
 
   ;; Jobs that compile fix/<name>.aln for each build. One pool worker for each compiler writes the same bytes in half the memory.
   (def- compile-jobs ((env Env) (fix str) (bs (list Build))) -> (list any) (!fs-ro !try)
@@ -480,40 +501,136 @@
     (and (tampered-ok out) (same? out out)
          (progn (print "    planted changes, which the comparison must refuse:") (all-refused? out (tampered out)))))
 
+  ;; Run a built program below a runner, or none, as `run-file` runs it, with its own log files.
+  (def- run-of ((env Env) (b Build) (vars Vars) (runner (list str))) -> Run (!fs-ro !exec !try)
+    (run-file env (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 120 (file-of env b ".run")
+      (append runner (list (file-of env b ".exe")) (more-args (build-more b)))))
+
+  ;; The output of a run of the program of a build, if it is as it must, and the text that tells of it otherwise; a blog of
+  ;; the output, a note to print, or in the last case the text of `said`. That lets the programs of many builds run beside
+  ;; each other, and their outputs be decided one by one in the order of the builds, not in the order in which they ended.
+  (def- run-output ((b Build) (r Run)) -> (pair str str)
+    (let ((rc (more-rc (build-more b))))
+      (cond ((member rc (list 124 137)) (cons "" (cat "    exit code " (str rc) " cannot be expected: it means that the time was over")))
+            ((and (fx= rc 0) (fx= (at r 0) 0) (equal (at r 2) "")) (cons (at r 1) ""))
+            ((and (not (fx= rc 0)) (fx= (at r 0) rc)) (cons (cat (at r 1) "errors:\n" (at r 2) "\nexit code " (str rc) "\ncomplete\n") ""))
+            (t (cons "" (said r))))))
+
+  ;; A job that runs the program of a build, like `run-of` runs it.
+  (def- output-job ((env Env) (b Build) (vars Vars) (runner (list str))) -> Job
+    (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 120 (file-of env b ".run")
+      (append runner (list (file-of env b ".exe")) (more-args (build-more b)))))
+
+  ;; True when the program of a build can run: it is there, and the exit code that it must give does not name the time.
+  (def- runnable? ((env Env) (b Build)) -> bool (!fs-ro !try)
+    (and (not (member (more-rc (build-more b)) (list 124 137))) (sh/file-p (file-of env b ".exe"))))
+
+  ;; Jobs of the builds that can run, in their order.
+  (def- output-jobs ((env Env) (bs (list Build)) (vars Vars) (runner (list str)) (acc (list Job))) -> (list Job) (!fs-ro !try)
+    (if (null bs) (reverse acc)
+      (output-jobs env (cdr bs) vars runner
+        (if (runnable? env (car bs)) (cons (output-job env (car bs) vars runner) acc) acc))))
+
+  ;; Whether the program of each build can run, in build order, taken once before any program runs. Alignment later uses only
+  ;; this snapshot, never a list made after the runs: a program may remove its own file while it runs.
+  (def- outputs-on ((env Env) (bs (list Build)) (acc (list bool))) -> (list bool) (!fs-ro !try)
+    (if (null bs) (reverse acc)
+      (outputs-on env (cdr bs) (cons (runnable? env (car bs)) acc))))
+
+  ;; Outputs of the builds, one pair per build, in build order, by running the programs beside each other. Each program has
+  ;; its own log files. A private Wine prefix is not shared by programs that start at once, so Windows programs (a non-empty
+  ;; runner) go one at a time, and only Linux programs go together.
+  (def- outputs-of ((env Env) (bs (list Build)) (vars Vars)) -> (list (pair str str)) (!io !fs-ro !exec !actors !try)
+    (let* ((on (outputs-on env bs nil)) (rs (run-files env (compilers) (output-jobs env bs vars nil nil))))
+      (outputs-walk env bs on rs nil)))
+
+  ;; The pairs of `outputs-of` from the runs rs, one build after another, matched against the snapshot on.
+  (def- outputs-walk ((env Env) (bs (list Build)) (on (list bool)) (rs (list Run)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null bs) (reverse acc)
+      (let ((b (car bs)) (o (car on)))
+        (outputs-walk env (cdr bs) (cdr on) (if o (cdr rs) rs)
+          (cons (cond (o (run-output b (car rs))) ((member (more-rc (build-more b)) (list 124 137)) (run-output b (vec -1 "" "")))
+                      (t (cons "" ""))) acc)))))
+
   ;; Run a built program below a runner, or none; returns its output, or "" when it wrote an error or gave another exit code than
   ;; it must. Of a program that must fail, the errors and the exit code follow the output, and then the line `complete`, so that
   ;; both targets must agree on all of it. The exit codes 124 and 137 are refused before the program runs: `run-file` gives them
   ;; when the time is over, so an expected one would make a complete run of a program that was killed.
   (def output ((env Env) (b Build) (vars Vars) (runner (list str))) -> str (!io !fs-ro !exec !try)
-    (cond ((member (more-rc (build-more b)) (list 124 137)) (print (cat "    exit code " (str (more-rc (build-more b))) " cannot be expected: it means that the time was over")) "")
-      ((not (sh/file-p (file-of env b ".exe"))) "")
-      (t (let* ((r (run-file env (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 120 (file-of env b ".run")
-                  (append runner (list (file-of env b ".exe")) (more-args (build-more b)))))
-             (rc (more-rc (build-more b))))
-        (cond ((and (fx= rc 0) (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1))
-          ((and (not (fx= rc 0)) (fx= (at r 0) rc)) (cat (at r 1) "errors:\n" (at r 2) "\nexit code " (str rc) "\ncomplete\n"))
-          (t (print (said r)) ""))))))
+    (let ((p (cond ((member (more-rc (build-more b)) (list 124 137)) (run-output b (vec -1 "" "")))
+                   ((not (sh/file-p (file-of env b ".exe"))) (cons "" ""))
+                   (t (run-output b (run-of env b vars runner))))))
+      (if (equal (cdr p) "") nil (print (cdr p)))
+      (car p)))
 
   ;; Run the Linux -O1 programs, which check known answers and end with `complete`; returns the tally and the outputs by title.
-  (def references ((st (list i64)) (env Env) (bs (list Build)) (acc (map str str))) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
-    (if (null bs) (cons st acc)
-      (let* ((b (car bs)) (got (output env b nil nil)) (ok (same? got got)))
-        (references (tally3-check st (cat (label b) " gives the known answers") ok) env (cdr bs) (if ok (put acc (title b) got) acc)))))
+  ;; The programs run beside each other, and their checks are told in the order of the builds.
+  (def references ((st (list i64)) (env Env) (bs (list Build)) (acc (map str str))) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !actors !try)
+    (references-check st env bs (outputs-of env bs nil) acc))
 
-  ;; Run each build and compare it with the reference output of the same program, which `wants` maps by title.
-  (def check-outputs ((st (list i64)) (env Env) (bs (list Build)) (vars Vars) (runner (list str)) (wants (map str str))) -> (list i64) (!io !fs-ro !exec !try)
+  ;; The checks of `references`, one build after another, each note printed before its check line.
+  (def- references-check ((st (list i64)) (env Env) (bs (list Build)) (outs (list (pair str str))) (acc (map str str))) -> (pair (list i64) (map str str)) (!io !fs-ro !try)
+    (if (null bs) (cons st acc)
+      (let* ((b (car bs)) (out (car (car outs))) (note (cdr (car outs))) (_ (if (equal note "") nil (print note))) (ok (same? out out)))
+        (references-check (tally3-check st (cat (label b) " gives the known answers") ok) env (cdr bs) (cdr outs) (if ok (put acc (title b) out) acc)))))
+
+  ;; Run each build and compare it with the reference output of the same program, which `wants` maps by title. Linux builds are
+  ;; run beside each other, and their checks told in the order of the builds; a runner goes one at a time, as before.
+  (def check-outputs ((st (list i64)) (env Env) (bs (list Build)) (vars Vars) (runner (list str)) (wants (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (if (null runner) (check-outputs-of st env bs (outputs-of env bs vars) wants)
+      (check-outputs-run st env bs vars runner wants)))
+
+  ;; The comparisons of `check-outputs` for Linux builds, one build after another.
+  (def- check-outputs-of ((st (list i64)) (env Env) (bs (list Build)) (outs (list (pair str str))) (wants (map str str))) -> (list i64) !io
+    (if (null bs) st
+      (let* ((b (car bs)) (note (cdr (car outs))) (_ (if (equal note "") nil (print note))) (ok (same? (get-or wants (title b) "") (car (car outs)))))
+        (check-outputs-of (tally3-check st (cat (label b) " prints the same bytes") ok) env (cdr bs) (cdr outs) wants))))
+
+  ;; The comparisons of `check-outputs` below a runner, one at a time, as before.
+  (def- check-outputs-run ((st (list i64)) (env Env) (bs (list Build)) (vars Vars) (runner (list str)) (wants (map str str))) -> (list i64) (!io !fs-ro !exec !try)
     (if (null bs) st
       (let* ((b (car bs)) (ok (same? (get-or wants (title b) "") (output env b vars runner))))
-        (check-outputs (tally3-check st (cat (label b) " prints the same bytes") ok) env (cdr bs) vars runner wants))))
+        (check-outputs-run (tally3-check st (cat (label b) " prints the same bytes") ok) env (cdr bs) vars runner wants))))
 
-  ;; Link every compiled Windows object into a program that was not there before.
-  (def link-all ((st (list i64)) (env Env) (bs (list Build)) (tools Tools)) -> (list i64) (!io !fs-ro !exec !try)
+  ;; Files of a link of build b into out, as `link-all` links it.
+  (def- link-files ((env Env) (b Build) (tools Tools) (out str)) -> (list str)
+    (let* ((obj (file-of env b ".obj")) (more (more-linking (build-more b))))
+      (if (null (tools-libs tools)) (append (list obj out) more) (append more (list (cat "/out:" out) obj) (tools-libs tools)))))
+
+  ;; File that the link of build b and index i of `link-all` writes, and no other link writes it.
+  (def- link-out ((env Env) (b Build) (i i64)) -> str (cat (file-of env b ".exe") ".job" (str i)))
+
+  ;; One job that links build b into its own file.
+  (def- link-job ((env Env) (b Build) (tools Tools) (i i64)) -> Job
+    (vec nil 60 (file-of env b ".ld") (append (tools-linker tools) (link-files env b tools (link-out env b i)))))
+
+  ;; Jobs that link the builds, in their order, each into its own isolated file.
+  (def- link-jobs ((env Env) (bs (list Build)) (tools Tools) (i i64) (acc (list Job))) -> (list Job)
+    (if (null bs) (reverse acc)
+      (link-jobs env (cdr bs) tools (fx+ i 1) (cons (link-job env (car bs) tools i) acc))))
+
+  ;; Remove the isolated files of the builds, so that a link that writes nothing cannot pass on a file one it left.
+  (def- link-unlink ((env Env) (bs (list Build)) (i i64)) -> bool (!fs !fs-ro !exec !try)
+    (if (null bs) t (and (sh/rm-rf (link-out env (car bs) i)) (link-unlink env (cdr bs) (fx+ i 1)))))
+
+  ;; The checks of `link-all`, one build after another, of links that ran beside each other. Each check looks at the isolated
+  ;; file that only that build's link could have made, and only then is it moved to the program's own name.
+  (def- link-checks ((st (list i64)) (env Env) (bs (list Build)) (tools Tools) (rs (list Run)) (i i64)) -> (list i64) (!io !fs-ro !exec !try)
     (if (null bs) st
-      (let* ((b (car bs)) (obj (file-of env b ".obj")) (exe (file-of env b ".exe")) (new (null (sys-lstat exe)))
-             (more (more-linking (build-more b)))
-             (files (if (null (tools-libs tools)) (append (list obj exe) more) (append more (list (cat "/out:" exe) obj) (tools-libs tools))))
-             (st1 (check-run st (cat (label b) " links") (run-file env nil 60 (file-of env b ".ld") (append (tools-linker tools) files)))))
-        (link-all (tally3-check st1 (cat (label b) " is an AMD64 program") (and new (amd64-exe? (sh/read-file-or exe "")))) env (cdr bs) tools))))
+      (let* ((b (car bs)) (out (link-out env b i)) (body (sh/read-file-or out ""))
+             (st1 (check-run st (cat (label b) " links") (car rs)))
+             (st2 (tally3-check st1 (cat (label b) " is an AMD64 program") (amd64-exe? body)))
+             (_ (and (not (equal body "")) (sh/exec-cmd (list "/bin/sh" "-c" "mv -f -- \"$1\" \"$2\"" "sh" out (file-of env b ".exe")) ""))))
+        (link-checks st2 env (cdr bs) tools (cdr rs) (fx+ i 1)))))
+
+  ;; Link every compiled Windows object. The links run beside each other, each into its own isolated file, and only then is a
+  ;; good one moved into the program's own name, so a link that writes nothing can never pass on another link's output.
+  (def link-all ((st (list i64)) (env Env) (bs (list Build)) (tools Tools)) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (link-checks st env bs tools (run-files env (compilers) (run-link env bs tools)) 0))
+
+  ;; Jobs of link-all, its isolated files removed before the links run.
+  (def- run-link ((env Env) (bs (list Build)) (tools Tools)) -> (list Job) (!fs !fs-ro !exec !try)
+    (if (link-unlink env bs 0) (link-jobs env bs tools 0 nil) (error "win64_parity_harness: cannot remove the isolated files of links")))
 
   ;; ---- Supervisor ----
 

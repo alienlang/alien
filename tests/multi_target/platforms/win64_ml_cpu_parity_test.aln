@@ -28,7 +28,8 @@
 ;;; Without a linker or runner the Linux checks and the COFF builds still run, and the rest is skipped. A skip fails the run
 ;;; with --no-skip, with CI=1, and with ALIEN_NO_SKIP unless CI=true, because hosted Linux CI has no Wine. A [GAP] is a known
 ;;; library gap on Windows. It is not a skip: the case ran and failed with exactly the error that is listed below.
-;;; Programs run one at a time, because one compiler alone can use more than 4 GiB. The whole suite ends within 600 s.
+;;; Compilers, links and Linux programs run two at a time, each up to 240 seconds and never past the whole suite's 480 second
+;;; work budget, with a private log and pid file per command. Two compilers together use far less than a 16 GiB budget. The whole suite ends within 600 s.
 ;;; A small shell process in a session of its own supervises the suite. SIGTERM, SIGINT and SIGHUP are passed on to it, and
 ;;; with `ps` it notices when alien-run or this program dies, even when SIGKILL hits the whole process group of the caller. It
 ;;; then stops the suite, its running command and the private Wine server, and removes the scratch directory.
@@ -141,11 +142,9 @@
        ;; file `stop` is written here in every case, before the id of a command is read.
        "trap '' HUP INT TERM PIPE; kill \"$watcher\" 2>/dev/null\n"
        "chmod u+rwx \"$top\" 2>/dev/null; command : 2>/dev/null >\"$top/stop\" || :\n"
-       "if pid=$(cat \"$top/pid\" 2>/dev/null) && [ -n \"$pid\" ]; then\n"
-       "  kill -TERM \"$pid\" 2>/dev/null; n=0\n"
-       "  while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 7 ]; do sleep 1; n=$((n + 1)); done\n"
-       "  kill -s KILL -- \"-$pid\" 2>/dev/null\n"
-       "fi\n"
+       "pids=; for f in \"$top/pid\" \"$top\"/logs/c*/pid; do [ -e \"$f\" ] || continue; pid=$(cat \"$f\" 2>/dev/null); [ -n \"$pid\" ] || continue\n"
+       "  pids=\"$pids $pid\"; kill -TERM \"$pid\" 2>/dev/null; done\n"
+       "n=0; for pid in $pids; do while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 7 ]; do sleep 1; n=$((n + 1)); done; kill -s KILL -- \"-$pid\" 2>/dev/null; done\n"
        ;; `-k` exits with 1 when no server runs, and `-w` waits until it is gone.
        "if [ -n \"$server\" ] && [ -d \"$top/wine\" ]; then\n"
        "  export WINEPREFIX=\"$top/wine\"\n"
@@ -481,17 +480,76 @@
 (def sound ((path str) (problem str)) -> bool !io
   (or (equal problem "") (progn (print (cat "    " path ": " problem)) nil)))
 
-;; Compile one program. args names the source and the output.
-(def compile ((w Tools) (dir str) (opt str) (src str) (args (list str))) -> bool (!io !fs !fs-ro !exec)
+;; Args of one compilation of the source src in dir above the fixtures.
+(def- compile-args ((w Tools) (opt str) (src str) (args (list str))) -> (list str)
   (let ((f (cat (tools-repo w) "/tests/multi_target/fixtures/win64_ml")))
-    (ran (run w 240 dir (tool-env w)
-           (append (list (tools-alien w) "--lib-dir" (cat (tools-repo w) "/lib") "--lib-dir" f opt "--file" (cat f "/" src)) args)))))
+    (append (list (tools-alien w) "--lib-dir" (cat (tools-repo w) "/lib") "--lib-dir" f opt "--file" (cat f "/" src)) args)))
 
-;; Compile one Windows object and check it. sym is a function that it must define.
-(def compile-win ((w Tools) (dir str) (opt str) (what str) (src str) (obj str) (sym str) (args (list str)) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+;; Shell that writes its process group to $1/pid and, unless $5/stop says the suite is stopping, runs "$@" for at most
+;; $4 seconds. The limit is cut to 240 seconds in Alien from the suite deadline, using sys-time-ns, the same single clock as
+;; run, read in Alien right before the pair starts. No second clock is read here, so under unshare --boottime the two cannot
+;; skew. When no time is left when it starts, it exits 124 at once. The output goes to $2 and $3.
+(def- fanout-script () -> str
+  (cat "dir=$1 out=$2 err=$3 limit=$4 top=$5; shift 5\n"
+       "echo $$ >\"$dir/pid\" || exit 143\n"
+       "[ ! -e \"$top/stop\" ] || { rm -f \"$dir/pid\"; exit 143; }\n"
+       "[ \"$limit\" -gt 0 ] || { echo 'the suite has used up its time' >\"$err\"; rm -f \"$dir/pid\"; exit 124; }\n"
+       "exec timeout -k 5 \"$limit\" \"$@\" </dev/null >\"$out\" 2>\"$err\"\n"))
+
+;; Spec of fanout job i: the command below `fanout-script`, with its own log files and its own pid directory, for limit seconds.
+(def- fanout-spec ((w Tools) (dir str) (env (list (pair str str))) (limit i64) (i i64) (argv (list str))) -> any
+  (let ((stem (cat (tools-top w) "/logs/c" (str i))))
+    (vec i (append (list "/bin/sh" "-c" (fanout-script) "sh" stem (cat stem ".out") (cat stem ".err") (str limit) (tools-top w)) argv) env dir nil)))
+
+;; Specs of the commands argvs, numbered from i, for `sh/run-parallel`. It makes the pid directories first.
+(def- fanout-specs ((w Tools) (dir str) (env (list (pair str str))) (limit i64) (argvs (list (list str))) (i i64) (acc (list any))) -> (list any) (!fs !fs-ro !try)
+  (if (null argvs) (reverse acc)
+    (progn (sys-mkdir (cat (tools-top w) "/logs/c" (str i)))
+      (fanout-specs w dir env limit (cdr argvs) (fx+ i 1) (cons (fanout-spec w dir env limit i (car argvs)) acc)))))
+
+;; Results of the fanout in command order.
+(def- fanout-results ((w Tools) (rs (list any)) (i i64) (acc (list Result))) -> (list Result) (!io !fs !fs-ro !exec !try)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (stem (cat (tools-top w) "/logs/c" (str i))))
+      (progn (sh/exec-cmd (list "/bin/sh" "-c" (kill-script) "sh" (cat stem "/pid")) "")
+             (if (sh/file-p (cat stem "/pid")) (sys-unlink (cat stem "/pid")) nil)
+             (fanout-results w (cdr rs) (fx+ i 1)
+               (cons (vec (at r 1) (contents (cat stem ".out")) (cat (at r 3) (contents (cat stem ".err")))) acc))))))
+
+;; Seconds left for the next pair, cut to 240, from sys-time-ns only.
+(def- fanout-left ((w Tools)) -> i64 !io
+  (let ((left (fx/ (fx- (tools-end w) (sys-time-ns)) 1000000000)))
+    (cond ((fx< left 0) 0) ((fx> left 240) 240) (t left))))
+
+;; Run argvs two at a time, each pair with the time left when it starts. A pair with no time left never starts.
+(def- fanout-batch ((w Tools) (dir str) (env (list (pair str str))) (argvs (list (list str))) (i i64) (acc (list Result))) -> (list Result) (!io !fs !fs-ro !exec !actors !try)
+  (if (null argvs) (reverse acc)
+    (let* ((first (car argvs))
+           (second (if (null (cdr argvs)) nil (car (cdr argvs))))
+           (batch (if (null second) (list first) (list first second)))
+           (rest (if (null (cdr argvs)) nil (cdr (cdr argvs))))
+           (left (fanout-left w)))
+      (if (fx< left 1)
+        (fanout-batch w dir env rest (fx+ i (length batch))
+          (let ((skip (vec 124 "" "the suite has used up its time")))
+            (if (null (cdr batch)) (cons skip acc) (cons skip (cons skip acc)))))
+        (let* ((rs (fanout-results w (sh/run-parallel 2 (fanout-specs w dir env left batch i nil)) i nil))
+               (acc1 (cons (car rs) acc)))
+          (if (null (cdr rs)) (fanout-batch w dir env rest (fx+ i (length batch)) acc1)
+            (fanout-batch w dir env rest (fx+ i (length batch)) (cons (cadr rs) acc1))))))))
+
+;; Run the commands argvs in dir two at a time, each for 240 seconds at most and never past the suite's deadline, with their
+;; own logs, and return their results in the order of the commands. Each pair computes the time it has when it starts, from
+;; sys-time-ns only, so no command outlives the suite's total budget and no second clock can skew. Two compilers together use
+;; far less than a 16 GiB budget, so this is the bound under any number of suites beside each other. The commands are bounded
+;; by `timeout` as usual, and their groups are ended after, as in `run-for`.
+(def- fanout ((w Tools) (dir str) (env (list (pair str str))) (argvs (list (list str)))) -> (list Result) (!io !fs !fs-ro !exec !actors !try)
+  (fanout-batch w dir env argvs 0 nil))
+
+;; Check one Windows object of `build`, whose compilation has result r.
+(def- check-obj ((st Tally) (w Tools) (dir str) (opt str) (what str) (r Result) (obj str) (sym str)) -> Tally (!io !fs-ro !try)
   (check st (cat opt " Windows " what " compiles to an AMD64 object")
-    (and (compile w dir opt src (append (list "--target" "win64") (append args (list "--out-obj" obj))))
-         (sound obj (object-problem (contents (cat dir "/" obj)) sym)))))
+    (and (ran r) (sound obj (object-problem (contents (cat dir "/" obj)) sym)))))
 
 ;; Command that links obj into out.
 (def link-command ((k Linker) (obj str) (out str) (opts (list str))) -> (list str)
@@ -521,39 +579,50 @@
   (and (link w k dir "main.obj" "main.exe" nil (list "/stack:8388608")) (link w k dir "host.obj" "host.exe" nil (list "/stack:8388608"))
        (link w k dir "lib.obj" "ml.dll" t (append (list "/dll" "/entry:ml_alien_abi_version") (export-options (export-names) nil)))))
 
-;; Compile everything at one level, one program after the other, then link if there is a linker.
-(def build ((w Tools) (dir str) (opt str) (st Tally)) -> (pair Tally Built) (!io !fs !fs-ro !exec)
-  (let* ((k (tools-link w)) (main (cat dir "/main"))
-         (linux (and (compile w dir opt "win64_ml_main.aln" (list "--bin" "main")) (sh/exec-p main)))
-         (st1 (->> (check st (cat opt " Linux program compiles") linux)
-                (compile-win w dir opt "program" "win64_ml_main.aln" "main.obj" "main" nil)
-                (compile-win w dir opt "library" "win64_ml_lib.aln" "lib.obj" "ml_group" (list "--lib" "--lib-prefix" "ml_"))
-                (compile-win w dir opt "library host" "win64_ml_host.aln" "host.obj" "main" nil)))
-         (none (make-built dir main "" (cat dir "/l") (cat dir "/w"))) (name (cat opt " Windows programs link")))
+;; Compile everything at one level, two compilers at a time, then link if there is a linker.
+(def build ((w Tools) (dir str) (opt str) (st Tally)) -> (pair Tally Built) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((rs (fanout w dir (tool-env w)
+               (list (compile-args w opt "win64_ml_main.aln" (list "--bin" "main"))
+                     (compile-args w opt "win64_ml_main.aln" (list "--target" "win64" "--out-obj" "main.obj"))
+                     (compile-args w opt "win64_ml_lib.aln" (append (list "--target" "win64") (append (list "--lib" "--lib-prefix" "ml_") (list "--out-obj" "lib.obj"))))
+                     (compile-args w opt "win64_ml_host.aln" (list "--target" "win64" "--out-obj" "host.obj")))))
+         (st1 (check st (cat opt " Linux program compiles") (and (ran (car rs)) (sh/exec-p (cat dir "/main")))))
+         (st2 (check-obj st1 w dir opt "program" (nth 1 rs) "main.obj" "main"))
+         (st3 (check-obj st2 w dir opt "library" (nth 2 rs) "lib.obj" "ml_group"))
+         (st4 (check-obj st3 w dir opt "library host" (nth 3 rs) "host.obj" "main"))
+         (k (tools-link w)) (none (make-built dir (cat dir "/main") "" (cat dir "/l") (cat dir "/w"))) (name (cat opt " Windows programs link")))
     (cond
-      ((not (fx= (tally-fail st1) (tally-fail st))) (cons st1 none))
-      ((null k) (cons (skip st1 name "WIN64_LINK, win64-link and lld-link not found") none))
-      (t (let* ((ok (link-all w k dir)) (st2 (check st1 name ok)))
-           (cons st2 (if (and ok (not (equal (tools-run w) ""))) (make-built dir main (cat dir "/main.exe") (built-l none) (built-w none)) none)))))))
+      ((not (fx= (tally-fail st4) (tally-fail st))) (cons st4 none))
+      ((null k) (cons (skip st4 name "WIN64_LINK, win64-link and lld-link not found") none))
+      (t (let* ((ok (link-all w k dir)) (st5 (check st4 name ok)))
+           (cons st5 (if (and ok (not (equal (tools-run w) ""))) (make-built dir (cat dir "/main") (cat dir "/main.exe") (built-l none) (built-w none)) none)))))))
 
 ;; ---- Checks at one level ----
 
 ;; Skip a check that needs a Windows program.
 (def skip-run ((st Tally) (name str)) -> Tally !io (skip st name "no linker or no runner for Windows programs"))
 
-;; Run each result mode on Linux, require the bytes of the other level when there is one, and compare Windows with it.
-;; seen maps a mode to the Linux frames of an earlier level.
+;; Run each result mode on Linux, two at a time, require the bytes of the other level when there is one, and compare Windows
+;; with it. Windows programs run one at a time, as before. seen maps a mode to the Linux frames of an earlier level.
 (def check-modes ((w Tools) (b Built) (opt str) (modes (list str)) (seen (map str str)) (st Tally))
-    -> (pair Tally (map str str)) (!io !fs !fs-ro !exec)
+    -> (pair Tally (map str str)) (!io !fs !fs-ro !exec !actors !try)
+  (check-modes-run w b opt modes (fanout w (built-l b) nil (mode-argvs b modes)) seen st))
+
+;; Commands that run the Linux program in each mode in turn.
+(def- mode-argvs ((b Built) (modes (list str))) -> (list (list str))
+  (if (null modes) nil
+    (cons (list (built-linux b) "--" (car modes) (cat (car modes) ".frames")) (mode-argvs b (cdr modes)))))
+
+;; The checks of `check-modes`, one mode after another.
+(def- check-modes-run ((w Tools) (b Built) (opt str) (modes (list str)) (rs (list Result)) (seen (map str str)) (st Tally)) -> (pair Tally (map str str)) (!io !fs !fs-ro !exec !try)
   (if (null modes) (cons st seen)
-    (let* ((m (car modes)) (file (cat m ".frames")) (path (cat (built-l b) "/" file)) (args (list m file))
-           (st1 (check-frames (cat opt " Linux " m (if (map-has seen m) " results match the other level" " results"))
-                  (run-program w nil (built-linux b) (built-l b) args) path m (map-get-or seen m "") st))
+    (let* ((m (car modes)) (file (cat m ".frames")) (path (cat (built-l b) "/" file))
+           (st1 (check-frames (cat opt " Linux " m (if (map-has seen m) " results match the other level" " results")) (car rs) path m (map-get-or seen m "") st))
            (out (contents path))
            (st2 (if (equal (built-exe b) "") (skip-run st1 (cat opt " Windows " m))
                   (check-frames (cat opt " Windows " m " results match Linux bit for bit")
-                    (run-program w t (built-exe b) (built-w b) args) (cat (built-w b) "/" file) m (if (equal out "") "no Linux frames" out) st1))))
-      (check-modes w b opt (cdr modes) (map-put seen m out) st2))))
+                    (run-program w t (built-exe b) (built-w b) (list m file)) (cat (built-w b) "/" file) m (if (equal out "") "no Linux frames" out) st1))))
+      (check-modes-run w b opt (cdr modes) (cdr rs) (map-put seen m out) st2))))
 
 ;; Files that both targets must write with identical bytes.
 (def file-names () -> (list str)
@@ -721,7 +790,7 @@
                (check st2 (cat opt " Windows library host gives up on a hung call") hung))))))))
 
 ;; All checks at one level. Returns the counts and the Linux frames.
-(def check-level ((w Tools) (top str) (opt str) (seen (map str str)) (st Tally)) -> (pair Tally (map str str)) (!io !fs !fs-ro !exec)
+(def check-level ((w Tools) (top str) (opt str) (seen (map str str)) (st Tally)) -> (pair Tally (map str str)) (!io !fs !fs-ro !exec !actors !try)
   (let* ((dir (cat top "/o" (sub opt 2 3)))
          (_ (list (sys-mkdir dir) (sys-mkdir (cat dir "/l")) (sys-mkdir (cat dir "/w"))))
          (p (build w dir opt st))
@@ -881,6 +950,31 @@
          (r (run-for w 1 "/" nil (list "/bin/sh" "-c" (cat "(trap '' TERM; while :; do sleep 1; done) & echo $! >\"$1\"; " last) "sh" pid))))
     (and (fx= (at r 0) status) (not (equal (contents pid) "")) (ended-p pid))))
 
+;; One command by `fanout` with this deadline, and how many seconds it took.
+(def fanout-one ((w Tools) (dir str) (deadline-ns i64) (argv (list str))) -> (pair (list Result) i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (w2 (make-tools (tools-alien w) (tools-repo w) (tools-link w) (tools-run w) (tools-server w) (tools-prefix w) (tools-private w) (tools-top w) deadline-ns))
+         (rs (fanout w2 dir nil (list argv))))
+    (cons rs (fx/ (fx- (sys-time-ns) t0) 1000000000))))
+
+;; True when a fanout job only starts with time left: a past deadline and a stop file stop the command at once, a short
+;; deadline cuts the command there, and a command that exits with 0 leaves no background process either.
+(def fanout-control ((w Tools)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((top (tools-top w)) (dir (cat top "/control")) (_ (sys-mkdir dir)) (t0 (sys-time-ns))
+         (mark (cat dir "/marker")) (marker (list "/bin/sh" "-c" (cat ": >\"" mark "\"")))
+         (r1 (fanout-one w dir (fx- t0 5000000000) marker))
+         (_ (write-file (cat top "/stop") ""))
+         (r2 (fanout-one w dir (fx+ t0 100000000000) marker))
+         (_ (if (sh/file-p (cat top "/stop")) (sys-unlink (cat top "/stop")) nil))
+         (d3 (fx+ (sys-time-ns) 3000000000))
+         (r3 (fanout-one w dir d3 (list "/bin/sh" "-c" "sleep 20")))
+         (pid (cat dir "/child"))
+         (r4 (fanout-one w dir (fx+ t0 100000000000) (list "/bin/sh" "-c" (cat "sleep 80 >/dev/null 2>&1 & echo $! >\"" pid "\"; exit 0")))))
+    (and (fx= (at (car (car r1)) 0) 124) (not (sh/file-p mark))
+         (fx= (at (car (car r2)) 0) 143) (not (sh/file-p mark))
+         (fx= (at (car (car r3)) 0) 124) (fx>= (cdr r3) 2) (fx< (cdr r3) 10)
+         (fx= (at (car (car r4)) 0) 0) (not (equal (contents pid) "")) (ended-p pid))))
+
 ;; A stand-in for the suite, called as --in DIR LOG RUN-SCRIPT HOW. It starts a command and then ends the run in some way: a
 ;; signal to the supervisor, also when it cannot write DIR/stop, SIGINT to this process alone, or SIGKILL to the process that
 ;; started the launcher or to its whole group.
@@ -919,7 +1013,7 @@
   (list "/bin/sh" "-c" "\"$@\" & exec sleep 8" "sh" "/bin/sh" "-c" "\"$@\"; exit $?" "sh"))
 
 ;; Show that the checks and the cleanup of this suite notice what they are for.
-(def controls ((w Tools) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+(def controls ((w Tools) (st Tally)) -> Tally (!io !fs !fs-ro !exec !actors !try)
   (->> (check st "a cut, longer, wrong, missing, renamed or moved frame is refused" (frames-control))
     (check-that "only a canonical unsigned 64-bit scalar is taken" (scalar-control))
     (check-that "an object or image with only magic numbers is refused" (headers-control))
@@ -929,6 +1023,7 @@
     (check-that "links in paths and a runner without a server are noticed" (settings-control w))
     (check-that "a time limit ends all processes of a command" (children-control w "wait" 124))
     (check-that "a command that exits with 0 leaves no process" (children-control w "exit 0" 0))
+    (check-that "a fanout job only starts while time is left and leaves no process" (fanout-control w))
     (check-that "SIGTERM stops the suite, its command and its Wine server" (cleanup-control w "term" nil 143 ""))
     (check-that "SIGTERM does so when SHELLOPTS turns job control on" (cleanup-control w "monitor" (list "env" "SHELLOPTS=monitor") 143 ""))
     (check-that "SIGTERM does so when the scratch directory refuses the stop file" (cleanup-control w "blocked" nil 143 ""))
@@ -940,7 +1035,7 @@
 (def check-that ((name str) (ok bool) (st Tally)) -> Tally !io (check st name ok))
 
 ;; Run the controls and both levels.
-(def suite ((w Tools)) -> Tally (!io !fs !fs-ro !exec)
+(def suite ((w Tools)) -> Tally (!io !fs !fs-ro !exec !actors !try)
   (let* ((s0 (controls w (make-tally 0 0 0 0))) (st (if (fx> (tally-fail s0) 0) s0 (boot w s0))))
     (if (fx> (tally-fail st) 0) st
       (let ((a (check-level w (tools-top w) "-O1" (map) st))) (car (check-level w (tools-top w) "-O2" (cdr a) (car a)))))))
@@ -1028,7 +1123,7 @@
   (make-tools (tools-alien w) (tools-repo w) k (tools-run w) (tools-server w) (tools-prefix w) (tools-private w) (tools-top w) (tools-end w)))
 
 ;; Run the suite in directory top, which the supervisor made and will remove, and return the exit status.
-(def run-suite ((top str)) -> i64 (!io !fs !fs-ro !exec)
+(def run-suite ((top str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (list (sys-mkdir (cat top "/logs")) (sys-mkdir (cat top "/tmp")))) (w (find-tools top)) (k (find-linker w)) (problem (bad-setting (tools-repo w) k)))
     (if (not (equal problem "")) (progn (print (cat "[FAIL] " problem)) 1)
       (let* ((_ (print "=== Windows x64 CPU machine learning parity ===")) (st (suite (with-linker w k))) (strict (strict-p))
@@ -1047,7 +1142,7 @@
         (progn (write-stdout (at r 1)) (if (equal (at r 2) "") nil (print-err (at r 2))) (at r 0))))))
 
 ;; Entry point: exit 0 when nothing failed, 1 for a failure and 2 for wrong usage. The supervisor adds `--in DIR`.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond ((and (pairp args) (equal (car args) "--in") (pairp (cdr args))) (run-suite (car (cdr args))))
           ((or (null args) (equal args (list "--no-skip"))) (supervise args))
