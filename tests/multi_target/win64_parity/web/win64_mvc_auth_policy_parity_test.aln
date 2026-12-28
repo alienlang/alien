@@ -1,0 +1,52 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 against Linux for four pure web modules: mvc.params (request parameters), mvc.changeset (validation),
+;;; mvc.session (session cookies and CSRF) and browser.net_tab_access (decision kernel of the tab policy).
+;;; The fixtures compare each answer with references computed outside Alien: a separate form decoder, strict UTF-8, JSON,
+;;; HKDF, HMAC-SHA-256, ChaCha20-Poly1305 (RFC 8439), and policy frames of which each refused one breaks one rule.
+;;; A program stops at the first wrong answer and names it. Then -O1 and -O2 on both targets must print the same bytes.
+;;; win64_parity_harness.aln owns the DLL allowlist, the private Wine prefix, the skip policy, time limits and cleanup.
+;;; Run from the repository root: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity/web/win64_mvc_auth_policy_parity_test.aln [--no-skip]
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; One program for each module.
+(def- programs () -> (list str) (list "params" "session" "changeset" "tabpolicy"))
+
+;; Directory of the programs and their references.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_mvc_auth_policy_parity")
+
+;; Commands that run the built programs, below the runner for Windows, each with files of its own.
+(def- jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil
+    (let* ((b (car bs)) (exe (list (h/file-of env b ".exe"))))
+      (cons (if (h/build-win b) (vec (h/wine-vars env tools) 60 (h/file-of env b ".run") (cons (h/tools-runner tools) exe))
+              (vec nil 60 (h/file-of env b ".run") exe))
+        (jobs env tools (cdr bs))))))
+
+;; Check exit code, errors and bytes of every build, and that the comparison refuses each planted change of its output.
+;; Linux -O1 comes first. Its output becomes the reference only when the program passed all its own checks.
+(def- outputs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (out (at r 1)) (name (h/label b)) (known (get-or refs (h/title b) ""))
+           (first (and (equal known "") (not (h/build-win b)) (equal (h/build-opt b) "-O1") (fx= (at r 0) 0)))
+           (st1 (h/check-run st (cat name " gives the known answers") r))
+           (st2 (tally3-check st1 (cat name " writes no errors") (equal (at r 2) "")))
+           (st3 (tally3-check st2 (cat name " prints the reference bytes") (h/same? (if first out known) out)))
+           (st4 (tally3-check st3 (cat name " output with planted changes is refused") (h/tampering-refused? out))))
+      (outputs st4 (cdr bs) (cdr rs) (if first (put refs (h/title b) out) refs)))))
+
+;; Build every program for both targets at both levels, link the Windows ones when a linker exists, and run what can run.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (linux (append (h/builds names "-O1" nil) (h/builds names "-O2" nil)))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append linux wins))
+         (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (st2 (if (equal (h/tools-no-linker tools) "") (h/link-all st1 env wins tools) st1))
+         (runnable (if (equal (h/missing tools) "") all linux)))
+    (outputs st2 runnable (h/run-files env (h/compilers) (jobs env tools runnable)) (map))))
+
+;; The budget is that of the other parity suites; a run takes seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_mvc_auth_policy_parity" (cdr (sys-argv)) 520 suite))

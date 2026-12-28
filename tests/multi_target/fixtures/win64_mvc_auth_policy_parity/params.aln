@@ -1,0 +1,147 @@
+;;; Request parameter decoding of the MVC layer: query, form, multipart and JSON bodies, and singleton headers.
+;;; Every refused input breaks one rule. The multimaps come from an independent decoder of the documented grammar.
+(import mvc.core :as core)
+(import mvc.params :as p)
+(import mvc.types :as mvc)
+(import json :as json)
+(import params_vectors :as v)
+(import result :as res)
+(import w :as w)
+(import web.types :as wt)
+
+;; A multimap as its field count, then each key in byte order followed by its values.
+(def- shown ((raw core/RawParams) (ks (list str))) -> (list (list str))
+  (if (null ks) nil (cons (cons (w/show (car ks)) (w/show-all (core/rawparams-get-list raw (car ks)))) (shown raw (cdr ks)))))
+
+;; An error as code, field, message and HTTP status.
+(def- failed ((e core/ParamErr)) -> (pair i64 (list (list str)))
+  (cons (fx- 0 (p/params-error-status e)) (list (list (str (core/paramerr-code e)) (w/show (core/paramerr-field e)) (core/paramerr-msg e)))))
+
+;; Decoded fields with their count, or the error with its negative status.
+(def- state ((r (res/Result core/RawParams core/ParamErr))) -> (pair i64 (list (list str)))
+  (match r ((res/Ok raw) (cons (core/rawparams-raw-count raw) (shown raw (core/rawparams-keys raw)))) ((res/Err e) (failed e))))
+
+;; A request with one body and the given headers.
+(def- request ((hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/" "" "app.test" hs (vec) body "" "" 0 "r1"))
+
+;; Decode one reference input with the named entry point.
+(def- decoded ((kind str) (ct str) (s str)) -> (res/Result core/RawParams core/ParamErr)
+  (case kind
+    ("query" (p/params-parse-query s))
+    ("form" (p/params-parse-form s))
+    ("multipart" (p/params-parse-multipart ct s))
+    (else (p/params-parse-body (request (if (equal ct "") nil (list (cons "Content-Type" ct))) (wt/ReqBytes s))))))
+
+;; Compare every reference input.
+(def- cases ((xs (list v/Case))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat (at r 0) " " (at r 1)) (state (decoded (at r 0) (at r 2) (at r 3))) (cons (at r 4) (at r 5))) (cases (cdr xs))))))
+
+;; Error code of a query, or `ok`.
+(def- code ((r (res/Result core/RawParams core/ParamErr))) -> str
+  (match r ((res/Ok _) "ok") ((res/Err e) (str (core/paramerr-code e)))))
+
+;; Codes for a query of n bytes, all of it a name, with a stray byte at position q and at every later one.
+(def- lane ((n i64) (q i64)) -> (list str)
+  (if (fx>= q n) nil
+    (cons (code (p/params-parse-query (w/pad (w/pad "" "x" q (w/unhex "ff")) "x" (fx- n (fx+ q 1)) ""))) (lane n (fx+ q 1)))))
+
+;; The answer repeated for every position.
+(def- same ((n i64) (x str)) -> (list str) (if (fx<= n 0) nil (cons x (same (fx- n 1) x))))
+
+;; Queries of 1 to 36 bytes cross every width of the ASCII scan.
+(def- lanes ((n i64)) -> str
+  (if (fx> n 36) "" (cat (w/check (cat "stray byte in " (str n)) (lane n 0) (same n "bad-utf8")) (lanes (fx+ n 1)))))
+
+;; Fields f1=&f2=... up to n, so that only the number of fields reaches its limit.
+(def- many ((n i64) (sep str) (mk (fn (i64) str))) -> str
+  (if (fx= n 1) (funcall mk 1) (cat (many (fx- n 1) sep mk) sep (funcall mk n))))
+
+;; Count of accepted fields, or the error.
+(def- count ((r (res/Result core/RawParams core/ParamErr))) -> (list str)
+  (match r ((res/Ok raw) (list "ok" (str (core/rawparams-raw-count raw)) (str (len (core/rawparams-keys raw)))))
+    ((res/Err e) (list (str (core/paramerr-code e)) (str (p/params-error-status e)) (core/paramerr-msg e)))))
+
+;; One multipart text field.
+(def- part ((name str)) -> str (cat "--B\r\nContent-Disposition: form-data; name=\"" name "\"\r\n\r\n1\r\n"))
+
+;; Field counts and body sizes at their limits.
+(def- limits () -> str
+  (let ((q (lambda ((i i64)) -> str (cat "f" (str i) "="))) (j (lambda ((i i64)) -> str (cat "\"f" (str i) "\":1")))
+        (mp (lambda ((n i64)) -> str (cat (many n "" (lambda ((i i64)) -> str (part (cat "f" (str i))))) "--B--\r\n")))
+        (form (lambda ((n i64)) -> (list str) (count (p/params-parse-form (w/pad "a=" "x" (fx- n 2) "")))))
+        (js (lambda ((s str)) -> (list str) (count (p/params-parse-body (request (list (cons "content-type" "application/json")) (wt/ReqBytes s)))))))
+    (cat (w/check "query fields N" (count (p/params-parse-query (many 256 "&" q))) (list "ok" "256" "256"))
+      (w/check "query fields N+1" (count (p/params-parse-query (many 257 "&" q))) (list "param-limit" "400" "too many fields or key too long"))
+      (w/check "multipart fields N" (count (p/params-parse-multipart "multipart/form-data; boundary=B" (funcall mp 256))) (list "ok" "256" "256"))
+      (w/check "multipart fields N+1" (count (p/params-parse-multipart "multipart/form-data; boundary=B" (funcall mp 257)))
+        (list "too-large" "413" "multipart: part count exceeds max-parts"))
+      (w/check "json fields N" (funcall js (cat "{" (many 256 "," j) "}")) (list "ok" "256" "256"))
+      (w/check "json fields N+1" (funcall js (cat "{" (many 257 "," j) "}")) (list "param-limit" "400" "too many JSON fields"))
+      (w/check "form bytes N" (funcall form 1048576) (list "ok" "1" "1"))
+      (w/check "form bytes N+1" (funcall form 1048577) (list "too-large" "413" "form too large"))
+      (w/check "json bytes N" (funcall js (w/pad "{\"a\":1" " " 1048569 "}")) (list "ok" "1" "1"))
+      (w/check "json bytes N+1" (funcall js (w/pad "{\"a\":1" " " 1048570 "}")) (list "too-large" "413" "JSON too large"))
+      (w/check "public limits" (list (p/MAX-FORM-FIELDS) (p/MAX-KEY-BYTES)) (list 256 128)))))
+
+;; Parsed JSON written back, or the error.
+(def- jsons ((xs (list v/Json))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "json " (at r 0))
+             (match (p/params-parse-json (at r 1)) ((res/Ok x) (json/stringify x)) ((res/Err e) (cat (str (core/paramerr-code e)) ": " (core/paramerr-msg e))))
+             (at r 2))
+        (jsons (cdr xs))))))
+
+;; Body kinds by media type.
+(def- kinds ((xs (list v/Kind))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "kind " (at r 0)) (str (p/params-body-kind (request (at r 1) (wt/ReqEmpty)))) (at r 2)) (kinds (cdr xs))))))
+
+;; Header mask, or the repeated header with its error; the boolean check must agree.
+(def- headers ((xs (list v/Headers))) -> str
+  (if (null xs) ""
+    (let* ((r (car xs)) (req (request (at r 1) (wt/ReqEmpty)))
+           (text (lambda ((e core/ParamErr)) -> str (core/param-err-msg e))))
+      (cat (w/check (cat "headers " (at r 0))
+             (list (match (p/params-check-headers-mask req) ((res/Ok m) (str m)) ((res/Err e) (funcall text e)))
+               (match (p/params-check-headers req) ((res/Ok ok) (if ok "true" "false")) ((res/Err e) (funcall text e))))
+             (list (at r 2) (at r 3)))
+        (headers (cdr xs))))))
+
+;; Method overrides of a session form.
+(def- methods ((xs (list v/Method))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "method " (at r 0))
+             (match (p/params-effective-method (sym (at r 1)) (at r 2) (sym (at r 3)) (core/rawparams-from-pairs (at r 4)))
+               ((res/Ok m) m) ((res/Err e) (core/param-err-msg e)))
+             (at r 5))
+        (methods (cdr xs))))))
+
+;; Scalar as value, `absent` or error.
+(def- scalar ((r (res/Result (? str) core/ParamErr))) -> str
+  (match r ((res/Ok x) (if (null x) "absent" (cat "=" x))) ((res/Err e) (core/param-err-msg e))))
+
+;; Lookups in the query and in the body of a controller context never mix the two.
+(def- lookups () -> str
+  (let* ((q (core/rawparams-from-pairs (list (cons "a" "q1") (cons "d" "x") (cons "d" "y"))))
+         (b (core/rawparams-from-pairs (list (cons "a" "b1") (cons "b" "") (cons "e" "u") (cons "e" "v"))))
+         (ctx (mvc/make-mvcctx (request nil (wt/ReqEmpty)) (wt/make-reqenv 1 1000 "" nil "" "")
+                (w/must "entropy" (mvc/mvc-entropy-make "AAAAAAAAAAAAAAAAAAAAAA" "BBBBBBBBBBBBBBBBBBBBBA" (w/pad "" "m" 32 "")))
+                (w/must "route policy" (mvc/route-policy-make 1 'session 'html)) "POST" (map) q b (mvc/session-anonymous "s" 2) nil ""))
+         (two "ambiguous-key: d: ParamAmbiguousKey"))
+    (cat (w/check "scalar" (list (scalar (p/params-get-scalar q "a")) (scalar (p/params-get-scalar q "z")) (scalar (p/params-get-scalar q "d"))) (list "=q1" "absent" two))
+      (w/check "multi" (list (p/params-get-multi q "d") (p/params-get-multi q "z")) (list (list "x" "y") nil))
+      (w/check "query context" (list (scalar (p/ctx-query-param ctx "a")) (scalar (p/ctx-query-param ctx "b")) (scalar (p/ctx-query-param ctx "d"))) (list "=q1" "absent" two))
+      (w/check "body context" (list (scalar (p/ctx-body-param ctx "a")) (scalar (p/ctx-body-param ctx "b")) (scalar (p/ctx-body-param ctx "d"))) (list "=b1" "=" "absent"))
+      (w/check "context lists" (list (p/ctx-query-param-multi ctx "d") (p/ctx-body-param-multi ctx "d") (p/ctx-query-param-multi ctx "e") (p/ctx-body-param-multi ctx "e"))
+        (list (list "x" "y") nil nil (list "u" "v")))
+      (w/check "empty body" (state (p/params-parse-body (request (list (cons "content-type" "application/x-www-form-urlencoded")) (wt/ReqEmpty)))) (cons 0 nil)))))
+
+;; All groups, then the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (cases (v/cases)) (lanes 1) (limits) (jsons (v/jsons)) (kinds (v/kinds)) (headers (v/headers)) (methods (v/methods)) (lookups))))

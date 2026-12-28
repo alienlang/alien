@@ -1,0 +1,77 @@
+;;; Decision kernel of the browser tab policy: admission, capabilities, CORS reads, preflight, custody and IPC gates.
+;;; Every refused frame of tab_vectors.aln breaks one rule only, and each limit has its last good and first bad value.
+(import browser.net_tab_access :as p)
+(import tab_vectors :as v)
+(import w :as w)
+
+;; A decision as 0 or 1, so the transcript shows what the library answered.
+(def- bit ((x bool)) -> i64 (if x 1 0))
+
+;; Argument i of a frame.
+(def- arg ((xs (vec i64)) (i i64)) -> i64 (at xs i))
+
+;; Compare one function with the reference for every frame. The printed value holds the frame and the answer.
+(def- rows ((f (fn ((vec i64)) i64)) (xs (list v/Row))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (at r 0) (list (at r 1) (funcall f (at r 1))) (list (at r 1) (at r 2))) (rows f (cdr xs))))))
+
+;; Numeric domains and the split navigation token.
+(def- domains () -> str
+  (cat (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-flag-p (arg a 0)))) (v/flag))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-limb28-p (arg a 0)))) (v/limb28))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-id-p (arg a 0)))) (v/id))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-token-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3)))) (v/token))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/browser-tab-nav-token-limbs-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3)))) (v/nav-token))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-hdr-allowed-ok (arg a 0)))) (v/hdr-class))))
+
+;; Admission of a request and the capabilities of its resource kind.
+(def- admission () -> str
+  (cat (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-kind-cap-ok (arg a 0) (arg a 1) (arg a 2)))) (v/kind-cap))
+    (rows (lambda ((a (vec i64))) -> i64
+            (bit (p/browser-tab-admit-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3) (arg a 4) (arg a 5) (arg a 6) (arg a 7) (arg a 8))))
+      (v/admit))))
+
+;; Response classes, readable CORS responses and the sticky redirect taint.
+(def- responses () -> str
+  (cat (rows (lambda ((a (vec i64))) -> i64 (p/browser-tab-status-3xx-class (arg a 0))) (v/status))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-cors-expose-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3) (arg a 4)))) (v/expose))
+    (rows (lambda ((a (vec i64))) -> i64
+            (bit (p/browser-tab-cors-read-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3) (arg a 4) (arg a 5) (arg a 6) (arg a 7))))
+      (v/cors-read))
+    (rows (lambda ((a (vec i64))) -> i64 (p/tab-acc-redirect-taint (arg a 0) (arg a 1))) (v/taint))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/browser-tab-redirect-taint-ok (arg a 0) (arg a 1) (arg a 2)))) (v/taint-ok))))
+
+;; Requests that may skip a preflight, with both header byte limits.
+(def- preflight () -> str
+  (cat (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-wasm-preflight-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3)))) (v/wasm-preflight))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/browser-tab-nopreflight-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3) (arg a 4)))) (v/nopreflight))))
+
+;; Receipt custody, provenance of IPC data, the frame budget and the publication cut.
+(def- custody () -> str
+  (cat (rows (lambda ((a (vec i64))) -> i64
+               (bit (p/browser-tab-ticket-custody-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3) (arg a 4) (arg a 5) (arg a 6) (arg a 7))))
+         (v/custody))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-prov-ipc-ok (arg a 0) (arg a 1) (arg a 2)))) (v/prov-ipc))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/browser-tab-ipc-prov-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3)))) (v/ipc-prov))
+    (rows (lambda ((a (vec i64))) -> i64 (bit (p/tab-acc-ipc-budget-ok (arg a 0) (arg a 1)))) (v/budget))
+    (rows (lambda ((a (vec i64))) -> i64
+            (bit (p/browser-tab-publish-cut-ok (arg a 0) (arg a 1) (arg a 2) (arg a 3) (arg a 4) (arg a 5))))
+      (v/publish))))
+
+;; Public constants: other modules pass these codes across the IPC boundary as numbers.
+(def- constants () -> str
+  (cat (w/check "limits" (list (p/TAB-ACC-LIMB28-MAX) (p/TAB-ACC-MAX-ID) (p/TAB-ACC-HDR-SINGLE-MAX) (p/TAB-ACC-HDR-AGG-MAX) (p/TAB-ACC-IPC-FRAME-MAX))
+         (list 268435455 4503599627370495 128 1024 128))
+    (w/check "resource codes" (list (p/TAB-ACC-RES-DOC-NAV) (p/TAB-ACC-RES-FETCH-XHR) (p/TAB-ACC-RES-IMG) (p/TAB-ACC-RES-EMBED)) (list 0 1 2 3))
+    (w/check "mode codes" (list (p/TAB-ACC-MODE-SAME-ORIGIN) (p/TAB-ACC-MODE-NO-CORS) (p/TAB-ACC-MODE-CORS) (p/TAB-ACC-MODE-NAVIGATE)) (list 0 1 2 3))
+    (w/check "capability bits" (list (p/TAB-ACC-CAP-EMBED) (p/TAB-ACC-CAP-EXTERNAL-NAV) (p/TAB-ACC-CAP-ALL-VALID) (p/TAB-ACC-SINK-IPC-LOCAL)) (list 16 256 511 4))
+    (w/check "cause codes" (list (p/TAB-ACC-CAUSE-PRE-LOCAL) (p/TAB-ACC-CAUSE-POST-PEER)) (list 0 1))
+    (w/check "method codes" (list (p/TAB-ACC-METHOD-GET) (p/TAB-ACC-METHOD-HEAD) (p/TAB-ACC-METHOD-POST) (p/TAB-ACC-METHOD-OTHER)) (list 1 2 3 4))
+    (w/check "exit codes" (list (p/TAB-ACC-EXIT-ADMISSION-FAIL) (p/TAB-ACC-EXIT-PRE-BIND-CANCEL) (p/TAB-ACC-EXIT-CLOSE) (p/TAB-ACC-EXIT-CLOSE-RETIRE)) (list 1 2 3 4))
+    (w/check "receipt codes" (list (p/TAB-ACC-RECEIPT-ACTIVE) (p/TAB-ACC-RECEIPT-TIMED-OUT) (p/TAB-ACC-RECEIPT-RETIRED) (p/TAB-ACC-RECEIPT-CONSUMED)) (list 0 1 2 3))
+    (w/check "status codes" (list (p/TAB-ACC-STATUS-NON-3XX) (p/TAB-ACC-STATUS-REDIRECT-3XX) (p/TAB-ACC-STATUS-OTHER-3XX)) (list 0 1 2))))
+
+;; All groups, then the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (constants) (domains) (admission) (responses) (preflight) (custody))))
