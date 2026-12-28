@@ -154,8 +154,8 @@
   (if (null (cdr rvts))
     (xa-fs-wasm-emit-ret-1 (car targs) (car rvts) fx acc)
     (->> acc
-      (xa-fs-wasm-push-op-pub (nth 0 targs) (nth 0 rvts) fx)
-      (xa-fs-wasm-push-op-pub (nth 1 targs) (nth 1 rvts) fx)
+      (xa-fs-wasm-push-abi-op (nth 0 targs) (nth 0 rvts) fx)
+      (xa-fs-wasm-push-abi-op (nth 1 targs) (nth 1 rvts) fx)
       (xa-fs-wasm-restore-sp fx)
       xa-obj-wasm-return)))
 

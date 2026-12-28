@@ -821,10 +821,8 @@
 ;;; ============================================================================
 ;;; Freestanding Typed Alien-S `wasm32-none` Relocatable `.o` Backend & Emitter
 ;;; ============================================================================
-;;; Emits standard LLVM WebAssembly relocatable `.o` files (linking v2 + reloc.CODE,
-;;; 0 GC, 0 memory.grow, 0 TC, exact Clang wasm32 C-ABI: ptr=i32, slice=(i32,i64),
-;;; i64/u64=i64, opt-in --allow-fp-simd f32/f64/v128 SIMD128) directly linkable by
-;;; `wasm-ld --gc-sections`. Strictly O(N).
+;;; Emits LLVM Wasm32 relocatable `.o` files (linking v2 + reloc.CODE), directly
+;;; linkable by `wasm-ld --gc-sections`. C ABI: ptr=i32, slice=(i32,i64), i64/u64=i64.
 
 ;; Push a 5-byte padded unsigned LEB128 immediate (for relocated function/global/memarg offsets).
 (def- xa-fs-wasm-uleb5 (v acc)
@@ -1104,12 +1102,12 @@
                       (mr (xa-fs-wasm-cur-ub r-op fx))
                       (mt (if (and (not (null mr)) (<= mr (/ 9223372036854775807 sc))) (* mr sc) nil))
                       (a32 (if (xa-fs-wasm-u32-sum-ok-p (xa-fs-wasm-cur-ub base fx) mt max-ea)
-                             (cons 106 (xa-fs-wasm-push-scaled32 r-op sc fx (xa-fs-wasm-push-i32-op base fx acc)))
+                             (cons 106 (xa-fs-wasm-push-scaled32 r-op sc fx (xa-fs-wasm-push-low32 base fx acc)))
                              (xa-fs-wasm-chk-tos-u32-max (- 4294967296 nb) fx
                                (cons 124 (xa-fs-wasm-push-scaled64 r-op (list 'imm-i sc) fx (xa-fs-wasm-push-op base 126 fx acc)))))))
                  (cons (xa-fs-wasm-finish-ea wk a32) k))
                (let ((a32 (if (xa-fs-wasm-u32-sum-ok-p (xa-fs-wasm-cur-ub base fx) (xa-fs-wasm-cur-ub off fx) max-ea)
-                            (cons 106 (xa-fs-wasm-push-i32-op off fx (xa-fs-wasm-push-i32-op base fx acc)))
+                            (cons 106 (xa-fs-wasm-push-low32 off fx (xa-fs-wasm-push-low32 base fx acc)))
                             (let ((a1 (cons 124 (xa-fs-wasm-push-op off 126 fx (xa-fs-wasm-push-op base 126 fx acc)))))
                               (if (equal wk 0) (cons 167 a1) (xa-fs-wasm-chk-tos-u32-max (- 4294967296 nb) fx a1))))))
                  (cons (xa-fs-wasm-finish-ea wk a32) 0))))))))))
@@ -1137,7 +1135,7 @@
       ((or (equal wk 0)
            (and (not (null mb)) (<= mb (- 4294967296 ext)))
            (and (or (<= ext 1) (xa-fs-wasm-engine-oob-p fx)) (xa-fs-wasm-u32-op-p base fx)))
-       (if (null p32) (cons 167 (xa-fs-wasm-push-op base 126 fx acc)) (xa-fs-wasm-lget p32 acc)))
+       (if (null p32) (xa-fs-wasm-push-low32 base fx acc) (xa-fs-wasm-lget p32 acc)))
       ((not (null p32))
        (->> acc (xa-fs-wasm-lget p32) (xa-obj-wasm-i32-const (- 4294967296 ext)) (xa-obj-wasm-op 75)
          (xa-obj-wasm-if 64) (xa-fs-wasm-emit-trap fx) (xa-obj-wasm-end) (xa-fs-wasm-lget p32)))
@@ -1159,7 +1157,7 @@
              (max-ea (if (xa-fs-wasm-engine-oob-p fx) 4294967295 (- 4294967296 nb))))
         (if (xa-fs-wasm-addrx-u32-p base idx scale eff-disp max-ea fx)
           (let* ((sc (xa-air-v-op-arg1 scale)) (dk (xa-air-v-op-arg1 eff-disp))
-                 (a1 (cons 106 (xa-fs-wasm-push-scaled32 idx sc fx (xa-fs-wasm-push-i32-op base fx acc))))
+                 (a1 (cons 106 (xa-fs-wasm-push-scaled32 idx sc fx (xa-fs-wasm-push-low32 base fx acc))))
                  (a2 (if (= dk 0) a1 (cons 106 (xa-obj-wasm-i32-const dk a1)))))
             (cons (xa-fs-wasm-finish-ea wk a2) moff))
           (let* ((a3 (cons 124 (xa-fs-wasm-push-scaled64 idx scale fx (xa-fs-wasm-push-op base 126 fx acc))))
@@ -1779,7 +1777,8 @@
 (def- xa-fs-wasm-emit-inst-l (ins op args d0 dt afp fx acc)
   (case (if (fx> (len op) 2) (char-code-at op 2) 0)
     (97 (cond ((equal op "l.add") (xa-fs-wasm-emit-alu args d0 dt 124 106 fx acc))
-              ((equal op "l.and") (xa-fs-wasm-emit-alu args d0 dt 131 113 fx acc))
+              ((equal op "l.and") (let ((src (xa-fs-wasm-and32-src args dt fx)))
+                 (if src (xa-fs-wasm-set-dst d0 126 fx (cons 173 (xa-fs-wasm-push-low32 src fx acc))) (xa-fs-wasm-emit-alu args d0 dt 131 113 fx acc))))
               ((equal op "l.alloca")
                (let* ((off (get (get fx "aoffs") d0)) (sp (get fx "sp"))
                       (a0 (if (fx= off 0)
@@ -1952,7 +1951,7 @@
 
 ;; Return with the result on the operand stack while restoring the linear stack pointer.
 (def xa-fs-wasm-emit-ret-1 (val-op rvt fx acc)
-  (xa-obj-wasm-return (xa-fs-wasm-restore-sp fx (xa-fs-wasm-push-op val-op rvt fx acc))))
+  (xa-obj-wasm-return (xa-fs-wasm-restore-sp fx (xa-fs-wasm-push-abi-op val-op rvt fx acc))))
 
 ;; Emit single- or multi-value `ret` with `commit-sp` stack restoration.
 (def- xa-fs-wasm-emit-ret (targs fx acc)
@@ -2506,7 +2505,7 @@
          (bparams (if (null sk) bparams0 (nth 2 sk)))
          (preds (if (null sk) preds0 (nth 3 sk)))
          (cfg (if (null sk) cfg0 (nth 4 sk)))
-         (entry-p (null (get preds 0)))
+         (size-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")) (entry-p (null (get preds 0)))
          (stable0 (if entry-p (xa-fs-wasm-param-set fparams (map)) (map)))
          (alr (xa-fs-wasm-alias blks 0 nb (if (null cfg) nil (xa-fs-wasm-inloop 0 nb (nth 0 cfg) -1 (map)))
                 (nth 2 sr) (list stable0 (nth 1 sr) (map))))
@@ -2540,7 +2539,7 @@
          (sw (xa-fs-wasm-stk-blks blks 0 nb (car uc) (cdr uc) fxd (list (map) (map))))
          (fx1 (put (put fxd "stk" (nth 0 sw)) "swp" (nth 1 sw)))
          (fx2 (put fx1 "inv" (if (null cfg) (map) (xa-fs-wasm-inv-blks blks 0 nb cfg bidx (car uc) (cdr uc) (map)))))
-         (fx (if (and opt-p (not allow-at)) (put fx2 "leaf-diet" t) fx2))
+         (fx (put (if (and opt-p (not allow-at)) (put fx2 "leaf-diet" t) fx2) "size" size-p))
          (sp-loc (fx+ n0 5))
          (p0 (xa-fs-wasm-emit-i32p-pro (nth 6 pr) nil))
          (p1 (cond
@@ -2557,7 +2556,7 @@
                      (xa-fs-wasm-emit-body blks nb cfg p1 n0 (put fx "out-chk" nil))
                      body-rev0))
          (vts-rev (xa-fs-wasm-rep 127 n-ea (xa-fs-wasm-scratch-vts (nth 8 sr))))
-         (body (if (get fx "leaf-diet") (xa-fs-wasm-leaf-diet (reverse body-rev) p1 (xa-fs-wasm-emit-trap-inline fx nil)
+         (body (if (get fx "leaf-diet") (xa-fs-wasm-leaf-diet-sized np vts-rev dot-base size-p (reverse body-rev) p1 (xa-fs-wasm-emit-trap-inline fx nil)
                      (xa-fs-wasm-diet-ret-p blks nb cfg)) (reverse body-rev)))
          (rn (xa-fs-wasm-renum body np (xa-air-list-to-vec (reverse (if (null dot-base) vts-rev (cons 123 (cons 123 vts-rev)))))
                (nth 0 lf) (and opt-sz (not allow-at)))))
