@@ -1,0 +1,50 @@
+;;; Checked RGB24 encoding, offset canaries and bit-exact BMP decoder round trips.
+
+(module bmp_checked_mods.interop_roundtrip
+  (export roundtrip-one)
+  (import result :as res)
+  (import image :as img)
+  (import bmp :as bmp_rt)
+  (import bmp_checked :as bmp)
+  (import bmp_checked_mods.fixtures :only (u8-slice-to-str make-rgb-pattern))
+
+  ;; Compare every pixel of decoded lib/image_mods/bmp.aln Image (RGB or RGBA) against original RGB24 u8-vec.
+  (def- check-decoded-pixels ((dec u8-vec) (ch i64) (rgb u8-vec) (i i64) (npix i64)) -> bool
+    (if (fx>= i npix)
+      t
+      (let ((doff (fx* i ch))
+            (soff (fx* i 3)))
+        (and (fx= (u8-vec-ref dec doff) (u8-vec-ref rgb soff))
+             (fx= (u8-vec-ref dec (fx+ doff 1)) (u8-vec-ref rgb (fx+ soff 1)))
+             (fx= (u8-vec-ref dec (fx+ doff 2)) (u8-vec-ref rgb (fx+ soff 2)))
+             (or (fx= ch 3) (fx= (u8-vec-ref dec (fx+ doff 3)) 255))
+             (check-decoded-pixels dec ch rgb (fx+ i 1) npix)))))
+
+  ;; Encode (w x h) RGB24 into 0xAA-filled buffer at non-zero wp, validate with bmp_checked,
+  ;; AND decode bit-exact pixel-for-pixel with lib/image_mods/bmp.aln!
+  (def roundtrip-one ((w i64) (h i64) (wp i64)) -> bool
+    (let* ((rgb (make-rgb-pattern w h))
+           (sz (bmp/bmp-encode-rgb24-size w h))
+           (buf-len (fx+ (fx+ wp sz) 5))
+           (enc (bmp/bmp-encode-rgb24-into w h rgb 0 (u8-vec-make buf-len 170) wp))
+           ((m !i64-vec) (bmp/bmp-validate-into enc wp (fx+ wp sz) 2 16384 268435456 1073741824 (bmp/bmp-meta-new)))
+           (rc (bmp/bmp-meta-rc m))
+           (s (u8-slice-to-str enc wp sz))
+           (dec-r (bmp_rt/bmp-decode s)))
+      (and (fx= rc (fx+ wp sz))
+           (fx= (i64-vec-ref m 1) w)
+           (fx= (i64-vec-ref m 2) h)
+           (fx= (i64-vec-ref m 3) 24)
+           (fx= (i64-vec-ref m 4) 0)
+           (fx= (i64-vec-ref m 6) 54)
+           ;; Prefix and suffix 0xAA canaries untouched
+           (or (fx= wp 0) (and (fx= (u8-vec-ref enc 0) 170) (fx= (u8-vec-ref enc (fx- wp 1)) 170)))
+           (fx= (u8-vec-ref enc (fx+ wp sz)) 170)
+           (fx= (u8-vec-ref enc (fx- buf-len 1)) 170)
+           ;; Bit-exact pixel-for-pixel decode via lib/image_mods/bmp.aln
+           (match dec-r
+             ((res/Err _) nil)
+             ((res/Ok im)
+              (and (fx= (img/image-width im) w)
+                   (fx= (img/image-height im) h)
+                   (check-decoded-pixels (img/image-bytes im) (img/image-channels im) rgb 0 (fx* w h)))))))))

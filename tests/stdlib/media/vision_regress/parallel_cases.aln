@@ -1,0 +1,23 @@
+;;; Ordered strip-halo, oracle, edge-dimension, aspect-ratio and scale checks.
+
+(module vision_regress.parallel_cases
+  (export test-par-scale-parity)
+  (import vision_regress.parallel_mods.strip_halos :only (test-strip-halo-and-choice check-edge-dim))
+  (import vision_regress.parallel_mods.naive_oracles :only (test-independent-oracles))
+  (import vision_regress.parallel_dimensions :only (test-dimensions-and-errors))
+  (import vision_regress.parallel_scale :only (test-scale-kernels))
+
+  ;; Verifies 16-strip and 8-strip band-parallelized seq == par bit-exact parity across all kernels, wide-short/narrow-tall shapes, and errors.
+  (def test-par-scale-parity () -> bool
+    (test-strip-halo-and-choice)
+    (test-independent-oracles)
+    (check-edge-dim 1 1 11)
+    (check-edge-dim 1 64 13)
+    (check-edge-dim 64 1 17)
+    (check-edge-dim 2 2 19)
+    (check-edge-dim 3 3 23)
+    (check-edge-dim 17 19 29)
+    (check-edge-dim 31 33 31)
+    (check-edge-dim 64 64 37)
+    (test-dimensions-and-errors)
+    (test-scale-kernels)))

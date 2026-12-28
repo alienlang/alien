@@ -1,0 +1,49 @@
+;;; Original ordered silent and real-PCM encoder scenario construction.
+
+(module flac_checked_mods.encoder_cases
+  (export test-encoder-canary-and-interop)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import flac_checked :as flc)
+  (import flac_checked_mods.fixtures :only (u8-str u8-slice-str))
+  (import flac_checked_mods.encoder_canary :only (check-silent-canary))
+  (import flac_checked_mods.encoder_interop :only (mk-pcm-lanes check-reverse-interop))
+
+  ;; 4. Test silent encoder (`-1`/`-12`, 0xAA non-zero-wp canary) & bidirectional `lib/flac.aln` + `lib/flac_enc.aln` interop.
+  (def test-encoder-canary-and-interop () -> bool
+    (let* (;; Forward interop #1: mono 16-bit 44100 Hz, 256 samples at non-zero wp=7 with 0xAA canary
+           (sz1 (flc/flac-encode-silent-size 44100 1 16 256))
+           ((c1 !u8-vec) (flc/flac-encode-silent-into 44100 1 16 256 (u8-vec-make (fx+ sz1 15) 170) 7))
+           ((m1 !i64-vec) (flc/flac-validate-into c1 7 (fx+ 7 sz1) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+           (d1 (flac/flac-decode (u8-slice-str c1 7 sz1)))
+           ;; Forward interop #2: stereo 24-bit 48000 Hz, 512 samples
+           (sz2 (flc/flac-encode-silent-size 48000 2 24 512))
+           ((c2 !u8-vec) (flc/flac-encode-silent-into 48000 2 24 512 (u8-vec-make sz2 170) 0))
+           (d2 (flac/flac-decode (u8-slice-str c2 0 sz2)))
+           ;; Forward interop #3: 4ch 8-bit 16000 Hz, 192 samples
+           (sz3 (flc/flac-encode-silent-size 16000 4 8 192))
+           ((c3 !u8-vec) (flc/flac-encode-silent-into 16000 4 8 192 (u8-vec-make sz3 170) 0))
+           (d3 (flac/flac-decode (u8-slice-str c3 0 sz3)))
+           ;; Undersized dst (-12) & invalid args (-1) leave 0xAA dst completely untouched
+           ((small-dst !u8-vec) (flc/flac-encode-silent-into 44100 1 16 256 (u8-vec-make (fx- sz1 1) 170) 0))
+           ((badarg-dst !u8-vec) (flc/flac-encode-silent-into 0 1 16 256 (u8-vec-make 100 170) 0))
+           ;; Reverse interop #1: real 16-bit PCM -> lib/flac_enc.aln -> flac_checked PASS
+           (lanes (mk-pcm-lanes (i64-vec-make 2048 0) 0 2048))
+           (p-in (pcm/make-pcm 44100 2 16 (pcm/container-of 16) 1024 nil lanes (pcm/empty-f64) 0))
+           (enc-opts (fe/with-metadata (fe/with-blocksize (fe/enc-level 2) 512) 16 (list "ARTIST=Alien" "TITLE=Wave8N") 512))
+           (enc-res (fe/flac-encode-opts p-in enc-opts))
+           (enc-u8 (if (res/ok-p enc-res) (u8-str (res/ok-val enc-res)) (u8-vec-make 0 0)))
+           ((m-rev !i64-vec) (flc/flac-validate-into enc-u8 0 (u8-vec-len enc-u8) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+           ;; Reverse interop #2: real 32-bit PCM (RFC 9639 bp_code=7) -> lib/flac_enc.aln -> flac_checked -> lib/flac.aln
+           (lanes32 (mk-pcm-lanes (i64-vec-make 512 0) 0 512))
+           (p32-in (pcm/make-pcm 48000 2 32 (pcm/container-of 32) 256 nil lanes32 (pcm/empty-f64) 0))
+           (enc32-res (fe/flac-encode-opts p32-in (fe/with-blocksize (fe/enc-level 1) 256)))
+           (enc32-str (if (res/ok-p enc32-res) (res/ok-val enc32-res) ""))
+           (enc32-u8 (u8-str enc32-str))
+           ((m-rev32 !i64-vec)
+            (flc/flac-validate-into enc32-u8 0 (u8-vec-len enc32-u8) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+           (dec32-res (flac/flac-decode enc32-str)))
+      (and (check-silent-canary sz1 sz2 sz3 c1 small-dst badarg-dst m1 d1 d2 d3)
+           (check-reverse-interop enc-res m-rev enc32-res m-rev32 dec32-res)))))

@@ -1,0 +1,43 @@
+;;; Independent source-over, spread, gradient parameter and paint references.
+
+(module raster.sweep_gradient
+  (export ref-over ref-index ref-param ref-paint)
+  (import raster_math :as m)
+  (import raster_scan :as sc)
+  (import raster.sweep_geometry :only (to-even))
+
+  ;; Source-over of LUT word pw at alpha ea onto packed pixel dp, straight from the definition with one rounding per channel.
+  (def ref-over ((dp i64) (pw i64) (ea i64)) -> i64
+    (let* ((da (fxand (fxshr dp 24) 255))
+           (dw (fx/ (fx+ (fx* da (fx- 255 ea)) 127) 255))
+           (oa (fx+ ea dw))
+           (ch (lambda ((k i64)) -> i64
+                 (fxshl (fx/ (fx+ (fx+ (fx* (fxand (fxshr pw k) 255) ea) (fx* (fxand (fxshr dp k) 255) dw)) (fxshr oa 1)) oa) k))))
+      (if (fx= ea 0)
+        dp
+        (fx+ (fx+ (ch 0) (ch 8)) (fx+ (ch 16) (fxshl (fx- (fxxor oa 128) 128) 24))))))
+
+  ;; LUT index of gradient parameter tv under spread.
+  (def ref-index ((tv f64) (spread sym)) -> i64
+    (f64->int (f64+ 0.5 (f64* 255.0
+      (cond ((eq spread 'repeat) (f64- tv (m/f64-floor tv)))
+            ((eq spread 'reflect) (to-even tv))
+            (t (m/f64-clamp tv 0.0 1.0)))))))
+
+  ;; Gradient parameter at pixel center (px, py): kind 0 linear along (16, 16), 1 centered radial, 2 focal radial.
+  (def ref-param ((kind i64) (px f64) (py f64)) -> f64
+    (cond
+      ((fx= kind 0) (f64/ (f64+ (f64- px 20.0) (f64- py 9.0)) 32.0))
+      ((fx= kind 1) (f64/ (f64sqrt (f64+ (f64* (f64- px 24.5) (f64- px 24.5)) (f64* (f64- py 15.5) (f64- py 15.5)))) 8.0))
+      (t (let* ((dx (f64- px 26.5)) (dy (f64- py 14.5))
+                (a (f64+ (f64* dx dx) (f64* dy dy)))
+                (b (f64+ (f64* dx 2.0) (f64* dy -1.0)))
+                (disc (f64- (f64* b b) (f64* a -59.0))))
+           (if (f64= a 0.0) 0.0 (f64/ 1.0 (f64/ (f64+ (f64- 0.0 b) (f64sqrt disc)) a)))))))
+
+  ;; Paint of ref-param kind (3 = solid, first stop only) from stops.
+  (def ref-paint ((kind i64) (stops (list sc/GradStop)) (spread sym)) -> sc/Paint
+    (cond ((fx= kind 0) (sc/paint-linear 20.0 9.0 36.0 25.0 stops spread))
+          ((fx= kind 1) (sc/paint-radial 24.5 15.5 8.0 24.5 15.5 stops spread))
+          ((fx= kind 2) (sc/paint-radial 24.5 15.5 8.0 26.5 14.5 stops spread))
+          (t (sc/paint-solid (sc/gradstop-color (car stops)))))))

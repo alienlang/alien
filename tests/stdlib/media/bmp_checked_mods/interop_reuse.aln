@@ -1,0 +1,13 @@
+;;; Zero-allocation BMP encode and validation buffer reuse.
+
+(module bmp_checked_mods.interop_reuse
+  (export spin-zero-alloc)
+  (import bmp_checked :as bmp)
+
+  ;; Spin zero-alloc encode-into + validate-into reusing 0xAA-filled buffer and meta.
+  (def spin-zero-alloc ((i i64) (n i64) (rgb u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      meta
+      (let* (((b1 !u8-vec) (bmp/bmp-encode-rgb24-into 3 2 rgb 0 buf 0))
+             ((m1 !i64-vec) (bmp/bmp-validate-into b1 0 78 2 16384 268435456 1073741824 meta)))
+        (spin-zero-alloc (fx+ i 1) n rgb b1 m1)))))

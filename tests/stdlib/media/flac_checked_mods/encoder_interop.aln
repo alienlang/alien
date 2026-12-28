@@ -1,0 +1,38 @@
+;;; Deterministic PCM lanes and reverse FLAC encoder checked metadata interop.
+
+(module flac_checked_mods.encoder_interop
+  (export mk-pcm-lanes check-reverse-interop)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_checked :as flc)
+
+  ;; Build deterministic non-silent stereo 16-bit PCM lanes for `lib/flac_enc.aln` interop.
+  (def mk-pcm-lanes ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (let ((v (fx- (fxmod (fx* i 137) 4000) 2000)))
+        (mk-pcm-lanes (i64-vec-set out i v) (fx+ i 1) n))))
+
+  ;; Check real 16-bit and 32-bit encoder metadata and the 32-bit decoder round trip.
+  (def check-reverse-interop ((enc-res (res/Result str str)) (m-rev i64-vec) (enc32-res (res/Result str str)) (m-rev32 i64-vec) (dec32-res (res/Result pcm/Pcm str))) -> bool
+    (and
+        ;; Reverse interop: lib/flac_enc.aln output passes flac_checked with exact metadata!
+        (res/ok-p enc-res)
+        (fx> (flc/flac-meta-rc m-rev) 0)
+        (fx= (i64-vec-ref m-rev 1) 44100)
+        (fx= (i64-vec-ref m-rev 2) 2)
+        (fx= (i64-vec-ref m-rev 3) 16)
+        (fx= (i64-vec-ref m-rev 4) 1024)
+        (fx= (i64-vec-ref m-rev 7) 4)
+        (fx> (i64-vec-ref m-rev 8) 42)
+        (fx= (i64-vec-ref m-rev 9) 283)
+        ;; Reverse interop #2: 32-bit PCM (bp_code=7) round-trip lib/flac_enc.aln -> flac_checked -> lib/flac.aln!
+        (res/ok-p enc32-res)
+        (fx> (flc/flac-meta-rc m-rev32) 0)
+        (fx= (i64-vec-ref m-rev32 1) 48000)
+        (fx= (i64-vec-ref m-rev32 2) 2)
+        (fx= (i64-vec-ref m-rev32 3) 32)
+        (fx= (i64-vec-ref m-rev32 4) 256)
+        (res/ok-p dec32-res)
+        (fx= (pcm/pcm-bits (res/ok-val dec32-res)) 32)
+        (fx= (pcm/pcm-frames (res/ok-val dec32-res)) 256))))
