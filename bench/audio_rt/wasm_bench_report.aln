@@ -5,6 +5,7 @@
 (module wasm_bench_report
   (export fixed Summary summary-median summary-p99 summary-max summarize
           Timing timing-offset timing-size timings arm-text report)
+  (import audio_bench_data :as data)
   (import macros)
   (import result)
   (import browser.js_builtins :as js)
@@ -24,34 +25,13 @@
   ;; False for infinities and NaN.
   (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
-  ;; base^e as an exact integer.
-  (def- power ((base int) (e int) (acc int)) -> int (if (<= e 0) acc (power base (- e 1) (* acc base))))
-
-  ;; Finite x > 0 times 10^digits, rounded to the nearest integer from its exact binary value with ties up.
-  (def- scaled ((x f64) (digits i64)) -> int
-    (let* ((bits (f64->bits x))
-           (biased (/ bits 4503599627370496))
-           (frac (mod bits 4503599627370496))
-           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
-           (shift (- (if (= biased 0) 1 biased) 1075))
-           (num (* mant (power 10 digits 1))))
-      (if (>= shift 0)
-        (* num (power 2 shift 1))
-        (let ((den (power 2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
-
-  ;; n zero digits before text.
-  (def- zeros ((n i64) (text str)) -> str (if (fx<= n 0) text (zeros (fx- n 1) (cat "0" text))))
-
   ;; JSON text of Number(x.toFixed(digits)) for x >= 0 and 1 to 20 digits. Values that are not finite print null.
   (def fixed ((x f64) (digits i64)) -> str
     (cond
       ((not (finite-p x)) "null")
       ((not (f64> x 0.0)) "0")
       ((not (f64< x 1.0e21)) (js/js-num-to-str x))
-      (t (let* ((raw (str (scaled x digits)))
-                (text (zeros (fx- (fx+ digits 1) (len raw)) raw))
-                (cut (fx- (len text) digits)))
-           (js/js-num-to-str (f64 (cat (sub text 0 cut) "." (sub text cut (len text)))))))))
+      (t (js/js-num-to-str (f64 (data/fixed-magnitude (f64->bits x) digits nil))))))
 
   ;; ---- Statistics ----
 

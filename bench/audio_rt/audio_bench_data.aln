@@ -1,0 +1,92 @@
+;;; Shared input and timing shapes for the native and Wasm audio benchmarks.
+
+(module audio_bench_data
+  (import common_util :as u)
+  (export signal-left signal-right biquads svf-scales synth-phases synth-params comp-params
+          batch-calls round-batches synth-batch decimal-prefix fixed-magnitude)
+
+  ;; Build the deterministic 128-frame channel from its final sample back to the first.
+  (def- signal ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (signal mul add (fx- i 1)
+              (cons (f64* (f64- (f64 (fxmod (fx+ (fx* i mul) add) 16)) 7.5) 0.1) acc))))
+
+  ;; Stereo inputs avoid libm drift across the scheduler, native, and Wasm runners.
+  (def signal-left () -> (list f64) (signal 5 1 127 nil))
+  ;; Right input uses a distinct sequence of the same rational sample levels.
+  (def signal-right () -> (list f64) (signal 7 3 127 nil))
+
+  ;; W1 repeats one low-pass section in each of the eight bands.
+  (def biquads () -> (list f64)
+    (let* ((section (list 0.015505288 0.031010576 0.015505288 -1.6299355 0.69195665))
+           (two (append section section))
+           (four (append two two)))
+      (append four four)))
+
+  ;; W2's cutoff scales are in filter order.
+  (def svf-scales () -> (list f64)
+    (list 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875 0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0))
+
+  ;; Start phase of voices i down to 0.
+  (def- phases ((i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (phases (fx- i 1) (cons (f64/ (f64 i) 64.0) acc))))
+
+  ;; W3's initial phase per voice.
+  (def synth-phases () -> (list f64) (phases 63 nil))
+
+  ;; Phase increment for each voice, in four slightly detuned octaves.
+  (def- increments ((i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (let* ((octave (nth (fx/ i 16) (list 0.5 1.0 2.0 4.0)))
+             (step (f64+ 1.0 (f64* (f64 (fxmod i 16)) 0.0615)))
+             (detune (f64+ 1.0 (f64* (f64 i) 0.00037))))
+        (increments (fx- i 1) (cons (f64* (f64* (f64* 0.00229167 octave) step) detune) acc)))))
+
+  ;; Prepend one unit gate per voice.
+  (def- gates ((n i64) (tail (list f64))) -> (list f64)
+    (if (fx= n 0) tail (gates (fx- n 1) (cons 1.0 tail))))
+
+  ;; W3's increments, unit gates and envelope/filter settings.
+  (def synth-params () -> (list f64)
+    (append (increments 63 nil) (gates 64 (list 0.25 0.8 0.01 0.002 0.7 0.005))))
+
+  ;; W6's compressor and limiter settings.
+  (def comp-params () -> (list f64) (list 0.25 4.0 0.9 0.995 1.5 0.95 0.995))
+
+  ;; Short runs use smaller batches so the smoke tests still have several samples.
+  (def batch-calls ((iters i64)) -> i64 (if (fx< iters 1000) 10 64))
+  ;; Preserve at least ten batches in each round.
+  (def round-batches ((iters i64) (calls i64)) -> i64 (u/imax 10 (fx/ iters calls)))
+  ;; The slower synth runs at a quarter of the standard batch size.
+  (def synth-batch ((calls i64)) -> i64 (u/imax 2 (fx/ calls 4)))
+
+  ;; Scan a decimal prefix without overflow, retaining all values within the benchmark's CLI limits.
+  (def decimal-prefix ((text str) (i i64) (value i64)) -> (pair i64 i64)
+    (let ((digit (if (fx< i (len text)) (fx- (byte text i) 48) -1)))
+      (if (or (fx< digit 0) (fx> digit 9)) (cons value i)
+        (decimal-prefix text (fx+ i 1) (if (fx> value 100000000) value (fx+ (fx* value 10) digit))))))
+
+  ;; Compute base^e exactly for the decimal scale and binary denominator.
+  (def- power ((base int) (e int) (acc int)) -> int
+    (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Format a finite binary64 magnitude with a fixed decimal width.
+  ;; C rounds exact ties to even, while JavaScript's toFixed rounds magnitudes up.
+  (def fixed-magnitude ((bits int) (digits i64) (ties-even bool)) -> str
+    (let* ((biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (power 10 digits 1)))
+           (scaled (if (>= shift 0)
+                     (* num (power 2 shift 1))
+                     (let* ((den (power 2 (- 0 shift) 1)) (q (/ num den))
+                            (r (mod num den)) (half (/ den 2)))
+                       (if (or (> r half) (and (= r half) (or (not ties-even) (= (mod q 2) 1))))
+                         (+ q 1) q))))
+           (raw (str scaled))
+           (text (cat (sub "000000000000000000000" 0 (if (fx> (len raw) digits) 0 (fx- (fx+ digits 1) (len raw)))) raw))
+           (cut (fx- (len text) digits)))
+      (cat (sub text 0 cut) "." (sub text cut (len text))))))

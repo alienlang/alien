@@ -47,21 +47,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (vo (fetch/arg-value args "--verify-only" ""))
-         (dest (fetch/arg-value args "--dest" "/tmp/adsp_rnnoise_p3_a5ea"))
-         (src (cat "rnnoise-" (RNNOISE-COMMIT)))
-         (label "xiph/rnnoise v0.1.1")
-         (sha (RNNOISE-SHA256))
-         (entries (CLOSURE-SHA256))
-         (final-dir (sh/path-join dest src)))
-    (cond
-      ((not (equal vo ""))
-       (if (fetch/verified-tree-p vo sha entries t)
-         (progn (print (cat "[OK] " label " 18-file closure verified at " vo)) 0)
-         (progn (print-err (cat "[FAIL] unverified or tampered rnnoise tree at " vo)) 1)))
-      ((or (fetch/symlink-p dest) (fetch/symlink-p final-dir))
-       (progn (print-err (cat "[FAIL] refusing symlink destination: " dest)) 1))
-      (t
-       (if (fetch/verified-tree-p final-dir sha entries t)
-         (progn (print (cat "[OK] " label " verified at " final-dir)) 0)
-         (fetch/fetch-tree dest final-dir src ".rnnoise_stage.XXXXXX" "archive.tar.gz" (RNNOISE-URL) sha entries label
-                           "[FAIL] source closure SHA-256 mismatch" nil t))))))
+         (dest (fetch/arg-value args "--dest" "/tmp/adsp_rnnoise_p3_a5ea")))
+    (fetch/stage-source dest vo (cat "rnnoise-" (RNNOISE-COMMIT)) ".rnnoise_stage.XXXXXX" "archive.tar.gz"
+      (RNNOISE-URL) (RNNOISE-SHA256) (CLOSURE-SHA256) "xiph/rnnoise v0.1.1"
+      "[FAIL] unverified or tampered rnnoise tree at " "[FAIL] source closure SHA-256 mismatch" nil t)))

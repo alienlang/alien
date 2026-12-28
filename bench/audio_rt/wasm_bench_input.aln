@@ -5,7 +5,9 @@
   (export Run make-run run-engine run-spec run-iters run-warmup run-rounds
           Mode Help SelfTest Bench Refs
           Spec spec-object spec-refs spec-modules
-          usage parse-args parse-spec parse-refs parse-versions)
+          usage parse-args parse-spec parse-refs parse-versions module-keys)
+  (import audio_bench_data :as data)
+  (import common_util :as u)
   (import macros)
   (import result)
   (import browser.js_builtins :as js)
@@ -31,32 +33,16 @@
 
   ;; ---- Command line ----
 
-  ;; True when text is one or more decimal digits.
-  (def- digits-p ((text str)) -> bool (and (fx> (len text) 0) (digits-from text 0)))
-
-  ;; True when every byte of text from i is a decimal digit.
-  (def- digits-from ((text str) (i i64)) -> bool
-    (or (fx>= i (len text))
-        (and (fx>= (byte text i) 48) (fx<= (byte text i) 57) (digits-from text (fx+ i 1)))))
-
-  ;; Count argument i of pos, or its default when absent. Only decimal digits are accepted.
+  ;; Count argument i, with the original syntax and range errors kept distinct.
   (def- count-arg ((pos (list str)) (i i64) (default i64) (lo i64) (hi i64) (name str)) -> (Result i64 str)
     (if (fx>= i (len pos))
       (Ok default)
-      (let ((raw (nth i pos)))
-        (if (not (digits-p raw))
-          (Err (cat "invalid " name ": " raw))
-          (let ((n (digits-value raw 0 0)))
-            (if (or (fx< n lo) (fx> n hi))
-              (Err (cat "out-of-range " name ": " raw " (expected " (str lo) ".." (str hi) ")"))
-              (Ok n)))))))
-
-  ;; Value of decimal digits, held at one billion so that text of any length stays in range.
-  (def- digits-value ((text str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len text))
-      acc
-      (let ((n (fx+ (fx* acc 10) (fx- (byte text i) 48))))
-        (digits-value text (fx+ i 1) (if (fx> n 1000000000) 1000000000 n)))))
+      (let* ((raw (nth i pos)) (parsed (data/decimal-prefix raw 0 0)) (n (car parsed)))
+        (cond
+          ((or (equal raw "") (not (fx= (cdr parsed) (len raw)))) (Err (cat "invalid " name ": " raw)))
+          ((or (fx< n lo) (fx> n hi))
+           (Err (cat "out-of-range " name ": " raw " (expected " (str lo) ".." (str hi) ")")))
+          (t (Ok n))))))
 
   ;; Benchmark request from the positional arguments.
   (def- request ((engine str) (pos (list str))) -> (Result Mode str)
@@ -99,7 +85,7 @@
         (t (Err (cat what ": expected a JSON object"))))))
 
   ;; Keys of the Alien modules in job order.
-  (def- module-keys () -> (list str) (list "w1_u" "w1_s" "w2_u" "w2_s" "w3_u" "w3_s" "w6_u" "w6_s"))
+  (def module-keys () -> (list str) (list "w1_u" "w1_s" "w2_u" "w2_s" "w3_u" "w3_s" "w6_u" "w6_s"))
 
   ;; First key that a spec may not have, or nil. A misspelled refs_path must not turn the reference check off.
   (def- unknown-key ((keys (list str))) -> (? str)
@@ -157,28 +143,18 @@
         (reverse acc)
         (let ((stop (word-end text start end))) (words-of text stop end (cons (sub text start stop) acc))))))
 
-  ;; Value of a hexadecimal digit, or -1.
-  (def- hex-digit ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      (t -1)))
-
-  ;; Value of a word of eight hexadecimal digits, or -1.
+  ;; Decode one eight-digit word using the shared strict hexadecimal digit reader.
   (def- hex-word ((word str) (i i64) (acc i64)) -> i64
-    (cond
-      ((not (fx= (len word) 8)) -1)
-      ((fx= i 8) acc)
-      (t (let ((d (hex-digit (byte word i)))) (if (fx< d 0) -1 (hex-word word (fx+ i 1) (fx+ (fx* acc 16) d)))))))
+    (if (fx= i 8) acc
+      (let ((d (u/hex-val (byte word i))))
+        (if (fx< d 0) -1 (hex-word word (fx+ i 1) (fx+ (fxshl acc 4) d))))))
 
-  ;; Values of the words of one line.
+  ;; Values of the words of one reference line.
   (def- hex-words ((name str) (words (list str)) (acc (list i64))) -> (Result (list i64) str)
     (if (null words)
       (Ok (reverse acc))
-      (let ((n (hex-word (car words) 0 0)))
-        (if (fx< n 0)
-          (Err (cat "invalid hex word '" (car words) "' in ref line " name))
+      (let* ((word (car words)) (n (if (fx= (len word) 8) (hex-word word 0 0) -1)))
+        (if (fx< n 0) (Err (cat "invalid hex word '" word "' in ref line " name))
           (hex-words name (cdr words) (cons n acc))))))
 
   ;; Add every line of text from pos, a name and 128 words, to acc. A blank line has no words, so it is an error unless
