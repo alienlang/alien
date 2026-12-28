@@ -1,0 +1,875 @@
+;;; tests/ml/rt_aln/parity/test_simd_v512_tbe.aln -- Accuracy, safety and speed of cpu/simd_v512_tbe.als
+;;;
+;;; Compiles the Typed Alien-S kernels at -O1 and -O2 with --verify-ir and links each object into two shared libraries.
+;;; One is probed with the original environment and the other with ALIEN_NO_AVX512=1. The four arms are checked
+;;; against a hardware probe that ignores the environment. Every arm must pass:
+;;;   - Pooling of f32 and BF16 tables, sum and mean, with and without weights: every width from 1 to 70 and widths up
+;;;     to 300, equal to scalar references bit for bit
+;;;   - Adagrad with and without weight decay against f64 references, and scatter-add bit for bit, for the same widths
+;;;   - Tables that start at row 0 and at a later row, next to rows of NaN, and empty bags, repeated and unused indices
+;;;   - NaN, infinities, subnormals, overflow and underflow; no spurious FP exceptions from tails or zero gradients
+;;;   - Every invalid argument, for full and for empty calls, and every overlapping pair of operands. No rejected call
+;;;     may write.
+;;; Every operand touches an inaccessible page, at its end in one pass and at its start in the other.
+;;;
+;;; The benchmark then times both dispatch paths of the -O2 build on one and eight threads and prints the best of nine
+;;; rounds, which alternate the arm that goes first. Speed never fails the test. ALIEN_V512_TBE_BENCH=0 skips the timing
+;;; and the threads, for example under Valgrind, and ALIEN_V512_TBE_BENCH=1 runs larger tables.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; ---- Kernel library ----
+
+;; Entry points of one loaded library and its asserted dispatch path.
+(struct Arm (name str) (lib i64) (fwd i64) (bf16 i64) (ada i64) (scat i64) (ovl i64) (wide bool))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_tbe: " what))))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd_v512_tbe.als")
+
+;; Runs a build step and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Uses a freestanding target for the independent hardware probe so it cannot see ALIEN_NO_AVX512.
+(def- hardware-wide? ((alien str) (cc (list str)) (dir str)) -> bool (!exec !ffi !fs)
+  (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")) (so (cat dir "/probe.so")))
+    (write-file src "(def probe () -> i64 (return (if (cpu-has-avx512) 1 0)))\n")
+    (step! "compile hardware probe" (list alien "--file" src "--target" "x86-64-none" "--allow-fp-simd" "--verify-ir"
+                                         "--out-obj" obj))
+    (step! "link hardware probe" (append cc (list "-shared" "-o" so obj)))
+    (let ((lib (c-dlopen so 2)))
+      (must! (not (= lib 0)) "cannot load the hardware probe")
+      (let ((got (call-c-fn (c-fn () -> i64) (entry lib "probe"))))
+        (c-dlclose lib)
+        (must! (or (fx= got 0) (fx= got 1)) "invalid hardware probe result")
+        (fx= got 1)))))
+
+;; Loads a private library copy and asserts its cached dispatch choice, then restores the exact original environment.
+(def- load-arm ((so str) (level str) (off bool) (old (? str)) (wide bool)) -> Arm (!io !exec !ffi)
+  (let* ((lib (c-dlopen so 2)) (var "ALIEN_NO_AVX512") (mode (if off "forced off" "original env"))
+         (label (cat level " " mode)))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (must! (equal (sh/getenv var) old) (cat label ": original environment changed"))
+    (let ((probe (entry lib "v512_tbe_has_avx512")) (want (if wide 1 0)))
+      (if off (must! (fx= (c-setenv var "1" 1) 0) "cannot disable AVX-512") 0)
+      (let ((got (call-c-fn (c-fn () -> i64) probe)))
+        (if off
+          (must! (fx= (if (null old) (c-unsetenv var) (c-setenv var old 1)) 0) "cannot restore ALIEN_NO_AVX512")
+          0)
+        (must! (equal (sh/getenv var) old) (cat label ": ALIEN_NO_AVX512 was not restored"))
+        (must! (and (fx= got want) (fx= (call-c-fn (c-fn () -> i64) probe) want))
+               (cat label ": expected dispatch " (str want) ", got " (str got)))
+        (print (cat "[PASS] " label ": dispatch=" (if wide "AVX-512" "fallback")))
+        (make-arm (cat (if wide "avx512" "fallback") level) lib (entry lib "v512_tbe_fwd_f32")
+                  (entry lib "v512_tbe_fwd_bf16")
+                  (entry lib "v512_tbe_adagrad_bwd_f32") (entry lib "v512_scatter_add_f32")
+                  (entry lib "v512_tbe_check_overlap") wide)))))
+
+;; Calls a pooling kernel with (total base rows dim bags nidx mean out tab idx off psw).
+(def- fwd! ((f i64) (a (vec i64))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64)
+             f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9) (at a 10)
+             (at a 11)))
+
+;; Calls Adagrad with (total base rows dim n w acc grad idx).
+(def- ada! ((f i64) (a (vec i64)) (lr f64) (eps f64) (wd f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr f32 f32 f32) -> i64)
+             f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) lr eps wd))
+
+;; Calls scatter-add with (total base rows dim n dst src idx).
+(def- scat! ((f i64) (a (vec i64))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 c-ptr c-ptr c-ptr) -> i64)
+             f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)))
+
+;; Calls kernel f of kind 0 (pooling), 1 (Adagrad with lr 1e-4 and no decay) or 2 (scatter-add).
+(def- call! ((kind i64) (f i64) (a (vec i64))) -> i64 !ffi
+  (cond ((fx= kind 0) (fwd! f a)) ((fx= kind 1) (ada! f a 1.0e-4 1.0e-8 0.0)) (t (scat! f a))))
+
+;; ---- Guarded memory ----
+
+;; Six buffers of `body` bytes, each between two inaccessible pages. slots holds their addresses.
+(struct Mem (page i64) (body i64) (slots (vec i64)))
+
+;; Maps one buffer of body bytes between two PROT_NONE pages and returns its address.
+(def- map-guarded ((page i64) (body i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
+    (must! (fx> p 0) "mmap failed")
+    (must! (fx= (c-mprotect (fx+ p page) body 3) 0) "mprotect failed")
+    (fx+ p page)))
+
+;; Maps the six buffers. 30 is _SC_PAGESIZE.
+(def- open-mem () -> Mem !ffi
+  (let* ((page (c-sysconf 30)) (body (fx* page (fx/ (fx+ 65535 page) page))))
+    (must! (fx> page 0) "sysconf(_SC_PAGESIZE) failed")
+    (make-mem page body (vec (map-guarded page body) (map-guarded page body) (map-guarded page body)
+                             (map-guarded page body) (map-guarded page body) (map-guarded page body)))))
+
+;; Unmaps buffers [i, 6).
+(def- close-mem! ((m Mem) (i i64)) -> i64 !ffi
+  (if (fx= i 6) 0
+    (progn
+      (c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m))))
+      (close-mem! m (fx+ i 1)))))
+
+;; Address of n bytes in buffer i, touching the page after it (side 0) or the one before it (side 1).
+(def- place ((m Mem) (i i64) (n i64) (side i64)) -> i64
+  (must! (fx<= n (mem-body m)) "operand is larger than its buffer")
+  (fx+ (at (mem-slots m) i) (if (fx= side 0) (fx- (mem-body m) n) 0)))
+
+;; ---- Values and references ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads the bits of f32 element i.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+;; Reads i64 element i.
+(def- i64@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+;; Quiet NaN and infinity.
+(def- nan () -> f64 (f32-bits->f64 2143289344))
+(def- inf () -> f64 (f32-bits->f64 2139095040))
+;; True when v is NaN.
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two gaps. NaN in either one gives infinity, so a NaN cell never passes a limit.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond ((or (nan? a) (nan? b)) (inf))
+        ((f64> a b) a)
+        (t b)))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Fills f32 elements [i, n) with full-mantissa values in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (mix32 (fx+ i seed))) 2147483648.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Bit patterns of NaN, infinities, zeros, subnormals and values near the ends of the f32 range.
+(def- odd-bits () -> (vec i64)
+  #(2143289344 4290772992 2139095040 4286578688 0 2147483648 1 2147483649 8388607 8388608 2139095039 4286578687
+    1065353216 3212836864 2130706432 2143354880))
+
+;; Replaces about half of the f32 elements [i, n) with odd-bits.
+(def- fill-odd! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((h (mix32 (fx+ i seed))) (b (at (odd-bits) (fxand (fxshr h 8) 15))))
+      (if (fx= (fxand h 1) 0) (progn (ffi-write-i32 p (fx* i 4) (if (fx> b 2147483647) (fx- b 4294967296) b)) 0) 0)
+      (fill-odd! p (fx+ i 1) n seed))))
+
+;; Sets f32 elements [i, n) to v.
+(def- set-all! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i v) (set-all! p (fx+ i 1) n v))))
+
+;; Sets i64 elements [i, len xs) from a list.
+(def- put-i64s! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-i64 p (fx* i 8) (car xs)) (put-i64s! p (fx+ i 1) (cdr xs)))))
+
+;; Copies the top halves of f32 elements [i, n) of p to the BF16 array h.
+(def- to-bf16! ((h i64) (p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u16 h (fx* i 2) (ffi-read-u16 p (fx+ (fx* i 4) 2))) (to-bf16! h p (fx+ i 1) n))))
+
+;; Gap between f32 element i of got and want: 0 for equal bits, else relative to scale. exact also accepts any two NaNs;
+;; otherwise NaN in either cell gives NaN.
+(def- cell-gap ((got i64) (i i64) (want f64) (scale f64) (exact bool)) -> f64 !ffi
+  (let ((g (f32@ got i)))
+    (cond
+      ((and exact (nan? g) (nan? want)) 0.0)
+      ((or (nan? g) (nan? want)) (nan))
+      ((fx= (bits@ got i) (f64->f32-bits want)) 0.0)
+      (exact (inf))
+      ((f64= g want) 0.0)
+      (t (f64/ (absf (f64- g want)) scale)))))
+
+;; ---- Pooling ----
+
+;; Table layout of the accuracy cases: thirteen rows are under test and the others hold NaN. On side 0 they are the last
+;; ones of 24, so the last row ends at the inaccessible page. On side 1 they are the first of 29, so row 0 starts at it.
+;; Every case uses both its first and its last row.
+(def- total-of ((side i64)) -> i64 (if (fx= side 0) 24 29))
+(def- base-of ((side i64)) -> i64 (if (fx= side 0) 11 0))
+(def- ROWS () -> i64 13)
+
+;; Reads element i of a table as f64.
+(def- elem@ ((bf bool) (tab i64) (i i64)) -> f64 !ffi
+  (if bf (f32-bits->f64 (fxshl (ffi-read-u16 tab (fx* i 2)) 16)) (f32@ tab i)))
+
+;; Sum of column d over positions [k, e) with every product and sum rounded to f32.
+(def- sum-ref ((bf bool) (tab i64) (base i64) (dim i64) (idx i64) (psw i64) (k i64) (e i64) (d i64) (acc f64))
+    -> f64 !ffi
+  (if (fx>= k e) acc
+    (let ((v (elem@ bf tab (fx+ (fx* (fx+ base (i64@ idx k)) dim) d))) (w (if (= psw 0) 1.0 (f32@ psw k))))
+      (sum-ref bf tab base dim idx psw (fx+ k 1) e d (f32-round (f64+ acc (f32-round (f64* v w))))))))
+
+;; Worst gap over output cells [i, bags * dim).
+(def- pool-gap ((bf bool) (out i64) (tab i64) (base i64) (dim i64) (bags i64) (idx i64) (off i64) (psw i64) (mean bool)
+                (exact bool)
+                (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i (fx* bags dim)) err
+    (let* ((b (fx/ i dim)) (k (i64@ off b)) (e (i64@ off (fx+ b 1))) (n (fx- e k))
+           (sum (sum-ref bf tab base dim idx psw k e (fxmod i dim) 0.0))
+           (want (if (and mean (fx> n 1)) (f32-round (f64* sum (f32-round (f64/ 1.0 (f64 n))))) sum)))
+      (pool-gap bf out tab base dim bags idx off psw mean exact (fx+ i 1)
+                (worse err (cell-gap out i want (absf want) exact))))))
+
+;; Writes a CSR batch of nine bags of 0 to 17 indices. Positions 0, 1 and 35 to 37 belong to no bag and hold bad
+;; indices.
+(def- csr! ((idx i64) (off i64)) -> i64 !ffi
+  (put-i64s! off 0 (list 2 5 5 6 8 13 13 30 34 35))
+  (put-i64s! idx 0 (list -77 1152921504606846975 0 12 5 7 7 7 3 4 5 6 12 0 1 2 3 4 5 6 7 8 9 10 11 12 0 6 6 1 2 11 9 8
+                         12 -1 13
+                         99))
+  0)
+
+;; Runs one pooling call on fresh data and returns its worst gap. odd mixes in special values. The 64 bytes on each side
+;; of the output must keep their value.
+(def- pool-case ((arm Arm) (m Mem) (bf bool) (dim i64) (weighted bool) (mean bool) (side i64) (odd bool)) -> f64 !ffi
+  (let* ((total (total-of side)) (base (base-of side)) (n (fx* total dim)) (ob (fx* (fx* 9 dim) 4))
+         (src (place m 5 (fx* n 4) side))
+         (tab (if bf (place m 1 (fx* n 2) side) src)) (idx (place m 2 (fx* 38 8) side)) (off (place m 3 80 side))
+         (psw (if weighted (place m 4 (fx* 38 4) side) 0)) (out (place m 0 ob side))
+         (lo (fx* base dim)) (hi (fx* (fx+ base (ROWS)) dim)) (pad (if (fx= side 0) (fx- out 64) (fx+ out ob))))
+    (set-all! src 0 n (nan))
+    (fill! src lo hi (fx+ dim 17) -2.0 2.0)
+    (if odd (fill-odd! src lo hi (fx+ dim 5)) 0)
+    (if bf (to-bf16! tab src 0 n) 0)
+    (csr! idx off)
+    (if weighted (fill! psw 0 38 (fx+ dim 900) -1.0 1.0) 0)
+    (if (and weighted odd) (fill-odd! psw 0 38 dim) 0)
+    (ffi-memset out 165 ob)
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (fwd! (if bf (arm-bf16 arm) (arm-fwd arm))
+                        (vec total base (ROWS) dim 9 38 (if mean 1 0) out tab idx off psw)))
+           "pooling rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "pooling wrote outside its output")
+    (pool-gap bf out tab base dim 9 idx off psw mean odd 0 0.0)))
+
+;; Worst gap over both table types, weights, modes and buffer sides for every width in dims.
+(def- pool-sweep ((arm Arm) (m Mem) (odd bool) (dims (list i64)) (v i64) (err f64)) -> f64 !ffi
+  (cond
+    ((null dims) err)
+    ((fx= v 16) (pool-sweep arm m odd (cdr dims) 0 err))
+    (t (pool-sweep arm m odd dims (fx+ v 1)
+                   (worse err (pool-case arm m (fx= (fxand v 1) 1) (car dims) (fx= (fxand v 2) 2) (fx= (fxand v 4) 4)
+                                         (fxshr v 3) odd))))))
+
+;; ---- Adagrad ----
+
+;; Sum of squares of g + wd * w over columns [d, dim) in f64.
+(def- norm-ref ((g i64) (w i64) (wd f64) (d i64) (dim i64) (acc f64)) -> f64 !ffi
+  (if (fx>= d dim) acc
+    (let ((v (f64+ (f32@ g d) (if (f64= wd 0.0) 0.0 (f64* wd (f32@ w d))))))
+      (norm-ref g w wd (fx+ d 1) dim (f64+ acc (f64* v v))))))
+
+;; Worst gap of one updated row against w0 - lr * g' / (sqrt(acc) + eps), relative to |w0| + |update|.
+(def- row-gap ((w i64) (w0 i64) (g i64) (lr f64) (denom f64) (wd f64) (d i64) (dim i64) (err f64)) -> f64 !ffi
+  (if (fx>= d dim) err
+    (let* ((x (f32@ w0 d)) (v (f64+ (f32@ g d) (if (f64= wd 0.0) 0.0 (f64* wd x)))) (u (f64/ (f64* lr v) denom)))
+      (row-gap w w0 g lr denom wd (fx+ d 1) dim
+               (worse err (cell-gap w d (f64- x u) (f64+ (absf x) (absf u)) nil))))))
+
+;; Position of row r in a list of row numbers, or -1.
+(def- index-of ((r i64) (xs (list i64)) (i i64)) -> i64
+  (cond ((null xs) -1) ((fx= (car xs) r) i) (t (index-of r (cdr xs) (fx+ i 1)))))
+
+;; Worst gap over table rows [r, total): named rows must match the reference and all others must keep their bits. The
+;; gap of an accumulator counts at a quarter, so one limit serves both.
+(def- ada-gap ((dim i64) (w i64) (w0 i64) (acc i64) (acc0 i64) (g i64) (names (list i64)) (lr f64) (eps f64) (wd f64)
+               (total i64) (base i64) (r i64) (err f64)) -> f64 !ffi
+  (if (fx= r total) err
+    (let* ((k (index-of (fx- r base) names 0)) (at-r (fx* (fx* r dim) 4)) (wr (fx+ w at-r)) (xr (fx+ w0 at-r)))
+      (ada-gap dim w w0 acc acc0 g names lr eps wd total base (fx+ r 1)
+        (if (fx< k 0)
+          (if (and (ffi-memeq wr 0 xr 0 (fx* dim 4)) (fx= (bits@ acc r) (bits@ acc0 r))) err (inf))
+          (let* ((gr (fx+ g (fx* (fx* k dim) 4)))
+                 (a (f64+ (f32@ acc0 r) (f64/ (norm-ref gr xr wd 0 dim 0.0) (f64 dim)))))
+            (worse (f64* 0.25 (cell-gap acc r a a nil))
+                   (row-gap wr xr gr lr (f64+ (f64sqrt a) eps) wd 0 dim err))))))))
+
+;; Rows that the Adagrad cases update.
+(def- ada-names () -> (list i64) '(5 0 12 3 9 1 7))
+
+;; One Adagrad step on seven rows of a table next to rows of NaN. Returns the worst gap.
+(def- ada-case ((arm Arm) (m Mem) (dim i64) (wd f64) (side i64)) -> f64 !ffi
+  (let* ((total (total-of side)) (base (base-of side)) (n (fx* total dim)) (ab (fx* total 4))
+         (w (place m 0 (fx* n 4) side)) (w0 (place m 5 (fx* n 4) side)) (acc (place m 1 ab side))
+         (acc0 (place m 4 ab side)) (g (place m 2 (fx* (fx* 7 dim) 4) side)) (idx (place m 3 56 side)))
+    (set-all! w 0 n (nan))
+    (fill! w (fx* base dim) (fx* (fx+ base (ROWS)) dim) (fx+ dim 3) -2.0 2.0)
+    (set-all! acc 0 total (nan))
+    (fill! acc base (fx+ base (ROWS)) dim 0.0 0.5)
+    (fill! g 0 (fx* 7 dim) (fx+ dim 77) -0.5 0.5)
+    (put-i64s! idx 0 (ada-names))
+    (ffi-memcpy w0 w (fx* n 4))
+    (ffi-memcpy acc0 acc ab)
+    (must! (fx= 0 (ada! (arm-ada arm) (vec total base (ROWS) dim 7 w acc g idx) 0.05 1.0e-8 wd))
+           "Adagrad rejected a valid call")
+    (ada-gap dim w w0 acc acc0 g (ada-names) (f32-round 0.05) 1.0e-8 (f32-round wd) total base 0 0.0)))
+
+;; Worst Adagrad gap over decay, sides and widths.
+(def- ada-sweep ((arm Arm) (m Mem) (dims (list i64)) (err f64)) -> f64 !ffi
+  (if (null dims) err
+    (let ((d (car dims)))
+      (ada-sweep arm m (cdr dims)
+                 (worse (worse err (worse (ada-case arm m d 0.0 0) (ada-case arm m d 0.0 1)))
+                        (worse (ada-case arm m d 0.01 0) (ada-case arm m d 0.01 1)))))))
+
+;; True when f32 elements [i, n) all satisfy: NaN if v is NaN, else within 1e-6 of v relative.
+(def- all? ((p i64) (i i64) (n i64) (v f64)) -> bool !ffi
+  (or (fx>= i n)
+      (let ((x (f32@ p i)))
+        (and (if (nan? v) (nan? x) (or (f64= x v) (f64< (absf (f64- x v)) (f64* 1.0e-6 (absf v)))))
+             (all? p (fx+ i 1) n v)))))
+
+;; x86-64 Linux FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW. Inexact and underflow are not part of this check.
+(def- fp-exceptions () -> i64 13)
+
+;; An infinite weight on a positive row should give +Inf, without 0 * Inf in the unused lanes.
+(def- pool-fenv! ((arm Arm) (m Mem) (bf bool) (dim i64)) -> i64 !ffi
+  (let* ((n (fx* dim 4)) (out (place m 0 n 0)) (src (place m 5 n 0))
+         (tab (if bf (place m 1 (fx* dim 2) 0) src)) (idx (place m 2 8 0)) (off (place m 3 16 0))
+         (psw (place m 4 4 0)) (args (vec 1 0 1 dim 1 1 0 out tab idx off psw))
+         (f (if bf (arm-bf16 arm) (arm-fwd arm)))
+         (label (cat (arm-name arm) (if bf " BF16" " f32") " pooling width " (str dim))))
+    (set-all! src 0 dim 1.0)
+    (if bf (to-bf16! tab src 0 dim) 0)
+    (put-i64s! idx 0 '(0))
+    (put-i64s! off 0 '(0 1))
+    (f32! psw 0 (inf))
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let* ((rc (fwd! f args)) (flags (c-fetestexcept (fp-exceptions))))
+      (must! (fx= flags 0) (cat label ": fetestexcept=" (str flags)))
+      (must! (and (fx= rc 0) (all? out 0 dim (inf))) (cat label ": expected +Inf in every column")))))
+
+;; Checks both table types for every listed width, including the BF16 32-column block with one unused lane.
+(def- pool-fenv-sweep! ((arm Arm) (m Mem) (dims (list i64))) -> i64 !ffi
+  (if (null dims) 0
+    (progn
+      (pool-fenv! arm m nil (car dims))
+      (pool-fenv! arm m t (car dims))
+      (pool-fenv-sweep! arm m (cdr dims)))))
+
+;; A zero gradient must not divide lr by tiny eps or take sqrt of a negative accumulator. Check exact bits as well.
+(def- ada-zero-fenv! ((arm Arm) (m Mem) (dim i64) (a f64)) -> i64 !ffi
+  (let* ((n (fx* dim 4)) (w (place m 0 n 0)) (acc (place m 1 4 0)) (g (place m 2 n 0)) (idx (place m 3 8 0))
+         (args (vec 1 0 1 dim 1 w acc g idx)) (eps (f32-round 1.0e-40))
+         (label (cat (arm-name arm) " zero-gradient Adagrad width " (str dim) ", acc=" (str a))))
+    (set-all! w 0 dim 2.0)
+    (ffi-memcpy (place m 5 n 0) w n)
+    (f32! acc 0 a)
+    (set-all! g 0 dim 0.0)
+    (f32! g (fx- dim 1) -0.0)
+    (put-i64s! idx 0 '(0))
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let* ((rc (ada! (arm-ada arm) args 1.0 eps 0.0)) (flags (c-fetestexcept (fp-exceptions))))
+      (must! (fx= flags 0) (cat label ": fetestexcept=" (str flags)))
+      (must! (and (fx= rc 0) (fx= (bits@ acc 0) (f64->f32-bits a)) (ffi-memeq w 0 (place m 5 n 0) 0 n))
+             (cat label ": zero gradient must leave weight and accumulator unchanged")))))
+
+;; Verify live dispatch, not just the probe result. For g' = -1 + (1 + 2^-23) * (1 - 2^-23), SSE2 rounds the
+;; product to 1; AVX-512 fuses the operation and gets -2^-46. Choose eps = 2^-46, so the fused update adds 0.5.
+(def- ada-dispatch! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let ((w (place m 0 64 0)) (acc (place m 1 4 0)) (g (place m 2 64 0)) (idx (place m 3 8 0))
+        (x 1.00000011920928955078125) (wide (arm-wide arm)))
+    (set-all! w 0 16 x)
+    (f32! acc 0 0.0)
+    (set-all! g 0 16 -1.0)
+    (put-i64s! idx 0 '(0))
+    (must! (fx= 0 (ada! (arm-ada arm) (vec 1 0 1 16 1 w acc g idx) 1.0 (f32-bits->f64 679477248)
+                        0.99999988079071044921875))
+           "dispatch witness rejected a valid Adagrad call")
+    (must! (and (fx= (bits@ w 0) (if wide 1069547521 1065353217)) (fx= (bits@ acc 0) (if wide 293601280 0)))
+           (cat (arm-name arm) ": live Adagrad dispatch did not match the probe"))))
+
+;; Adagrad rows with special values: three rows of dim elements, a step on row 1 and then checks on all three.
+(def- ada-special! ((arm Arm) (m Mem) (dim i64)) -> i64 !ffi
+  (let* ((w (place m 0 (fx* 12 dim) 0)) (acc (place m 1 12 0)) (g (place m 2 (fx* 8 dim) 0)) (idx (place m 3 16 0))
+         (row (fx+ w (fx* 4 dim))) (last (fx- dim 1))
+         (go! (lambda ((n i64) (x f64) (a f64) (gv f64) (glast f64) (lr f64) (eps f64) (wd f64)) -> i64
+                (set-all! w 0 (fx* 3 dim) 3.0)
+                (set-all! row 0 dim x)
+                (set-all! acc 0 3 7.0)
+                (f32! acc 1 a)
+                (set-all! g 0 (fx* 2 dim) gv)
+                (f32! g last glast)
+                (put-i64s! idx 0 '(1 1))
+                (must! (fx= 0 (ada! (arm-ada arm) (vec 3 0 3 dim n w acc g idx) lr eps wd))
+                       "Adagrad rejected a valid call")
+                (must! (and (all? w 0 dim 3.0) (all? w (fx* 2 dim) (fx* 3 dim) 3.0) (f64= (f32@ acc 0) 7.0)
+                            (f64= (f32@ acc 2) 7.0))
+                       "Adagrad changed a row that it was not given"))))
+    (go! 1 -0.0 (nan) 0.0 -0.0 0.1 1.0e-8 0.0)
+    (must! (and (nan? (f32@ acc 1)) (fx= (bits@ row 0) 2147483648) (fx= (bits@ row last) 2147483648))
+           "a zero gradient must leave its row alone")
+    (go! 1 (inf) 1.0 0.5 0.5 0.1 1.0e-8 0.0)
+    (must! (and (all? row 0 dim (inf)) (all? acc 1 2 1.25)) "wd = 0 must not read an infinite weight as NaN")
+    (go! 1 2.0 1.0 0.5 (nan) 0.1 1.0e-8 0.0)
+    (must! (and (nan? (f32@ acc 1)) (all? row 0 dim (nan))) "NaN in the last column must reach its whole row")
+    (go! 1 2.0 1.0 0.5 (inf) 0.1 1.0e-8 0.0)
+    (must! (and (f64= (f32@ acc 1) (inf)) (all? row 0 last 2.0) (nan? (f32@ row last)))
+           "wrong step for an infinite gradient")
+    (go! 1 2.0 1.0 1.0e30 1.0e30 0.1 1.0e-8 0.0)
+    (must! (and (f64= (f32@ acc 1) (inf)) (all? row 0 dim 2.0)) "wrong step for squares that overflow")
+    ;; eps is 2^-132, so lr / eps is above the f32 range and the update is 1e-30 * 2^132.
+    (go! 1 2.0 0.0 1.0e-30 1.0e-30 1.0 1.8367099231598242e-40 0.0)
+    (must! (and (f64= (f32@ acc 1) 0.0) (all? row 0 dim -5444517870.735016)) "wrong step for squares that underflow")
+    (go! 1 2.0 0.0 0.0 0.0 1.0 1.0e-8 0.5)
+    (must! (and (all? acc 1 2 1.0) (all? row 0 dim 1.0)) "a decayed row must move without a gradient")
+    (go! 1 2.0 0.0 1.0 1.0 0.0 1.0e-8 0.0)
+    (must! (and (all? acc 1 2 1.0) (all? row 0 dim 2.0)) "lr = 0 must only update the accumulator")
+    (go! 2 2.0 0.0 1.0 1.0 1.0 1.0e-8 0.0)
+    (must! (and (all? acc 1 2 2.0) (all? row 0 dim 0.29289321881345254)) "a repeated row must take two steps")))
+
+;; ---- Scatter-add ----
+
+;; Rows that the scatter cases add to, with repeats.
+(def- scat-names () -> (list i64) '(12 0 5 5 3 12 5 1 0 9))
+
+;; Adds row k onwards of src to rows of dst in scalar code.
+(def- scat-ref! ((dst i64) (src i64) (base i64) (dim i64) (names (list i64)) (k i64) (d i64)) -> i64 !ffi
+  (cond
+    ((null names) 0)
+    ((fx= d dim) (scat-ref! dst src base dim (cdr names) (fx+ k 1) 0))
+    (t (let ((i (fx+ (fx* (fx+ base (car names)) dim) d)))
+         (f32! dst i (f64+ (f32@ dst i) (f32@ src (fx+ (fx* k dim) d))))
+         (scat-ref! dst src base dim names k (fx+ d 1))))))
+
+;; Worst exact gap between f32 elements [i, n).
+(def- same-gap ((got i64) (want i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err (same-gap got want (fx+ i 1) n (worse err (cell-gap got i (f32@ want i) 1.0 t)))))
+
+;; One scatter-add of ten rows into a table next to rows of NaN.
+(def- scat-case ((arm Arm) (m Mem) (dim i64) (side i64) (odd bool)) -> f64 !ffi
+  (let* ((total (total-of side)) (base (base-of side)) (lo (fx* base dim)) (hi (fx* (fx+ base (ROWS)) dim))
+         (n (fx* total dim)) (sn (fx* 10 dim)) (dst (place m 0 (fx* n 4) side)) (ref (place m 5 (fx* n 4) side))
+         (src (place m 1 (fx* sn 4) side)) (idx (place m 2 80 side)))
+    (set-all! dst 0 n (nan))
+    (fill! dst lo hi (fx+ dim 31) -2.0 2.0)
+    (fill! src 0 sn (fx+ dim 41) -2.0 2.0)
+    (if odd (progn (fill-odd! dst lo hi 3) (fill-odd! src 0 sn dim)) 0)
+    (put-i64s! idx 0 (scat-names))
+    (ffi-memcpy ref dst (fx* n 4))
+    (scat-ref! ref src base dim (scat-names) 0 0)
+    (must! (fx= 0 (scat! (arm-scat arm) (vec total base (ROWS) dim 10 dst src idx)))
+           "scatter-add rejected a valid call")
+    (must! (or odd (f64= 0.0 (worse 0.0 (f64- (f32@ dst lo) (f32@ ref lo)))))
+           "scatter-add gave NaN")
+    (same-gap dst ref 0 n 0.0)))
+
+;; Worst scatter-add gap over sides, special values and widths.
+(def- scat-sweep ((arm Arm) (m Mem) (dims (list i64)) (err f64)) -> f64 !ffi
+  (if (null dims) err
+    (let ((d (car dims)))
+      (scat-sweep arm m (cdr dims)
+                  (worse (worse err (worse (scat-case arm m d 0 nil) (scat-case arm m d 1 nil)))
+                         (worse (scat-case arm m d 0 t) (scat-case arm m d 1 t)))))))
+
+;; ---- Rejected and empty calls ----
+
+;; One argument change: position and new value.
+(type Edit (pair i64 i64))
+
+;; Requires that a kernel returns want for args with each edit applied, and that buffer m0 keeps the bytes saved in m5.
+(def- edits! ((label str) (m Mem) (kind i64) (f i64) (args (vec i64)) (want i64) (edits (list Edit))) -> i64 !ffi
+  (if (null edits) 0
+    (let* ((e (car edits)) (got (call! kind f (vec-set args (car e) (cdr e)))))
+      (must! (and (fx= got want) (ffi-memeq (at (mem-slots m) 0) 0 (at (mem-slots m) 5) 0 (mem-body m)))
+             (cat label ": argument " (str (car e)) " = " (str (cdr e)) " of " (str args) " gave " (str got)
+                  " or wrote memory"))
+      (edits! label m kind f args want (cdr edits)))))
+
+;; Edits of the shared leading arguments (total base rows dim count) that every kernel must refuse.
+(def- shape-edits () -> (list Edit)
+  '((0 . -1) (0 . 1073741825) (0 . 23) (1 . -1) (1 . 17) (1 . 1073741825) (2 . -1) (2 . 19) (2 . 1073741825) (3 . -1)
+    (3 . 1073741825) (4 . -1) (4 . 1073741825) (3 . 1152921504606846975) (4 . 1152921504606846975)))
+
+;; Byte offsets of the operands inside buffer 0 for the argument tests.
+(def- arena ((m Mem) (i i64)) -> i64 (fx+ (at (mem-slots m) 0) (fx* i 8192)))
+
+;; Overlap edits of output argument pos (nb bytes) against an operand of n bytes at p: 4 bytes shared at either end, and
+;; the same start.
+(def- overlaps ((pos i64) (nb i64) (p i64) (n i64)) -> (list Edit)
+  (list (cons pos p) (cons pos (fx+ p (fx- n 4))) (cons pos (fx- p (fx- nb 4)))))
+
+;; Fills buffer 0 with small values and saves it in buffer 5.
+(def- save-arena! ((m Mem)) -> i64 !ffi
+  (ffi-memcpy (at (mem-slots m) 5) (at (mem-slots m) 0) (mem-body m)))
+
+;; Writes v at index i of the i64 array p, requires that the kernel refuses args, and restores the value.
+(def- bad-data! ((label str) (m Mem) (kind i64) (f i64) (args (vec i64)) (p i64) (i i64) (v i64)) -> i64 !ffi
+  (let ((old (i64@ p i)))
+    (ffi-write-i64 p (fx* i 8) v)
+    (save-arena! m)
+    (edits! (cat label " data " (str i) " = " (str v)) m kind f args -1 '((0 . 29)))
+    (ffi-write-i64 p (fx* i 8) old)
+    (save-arena! m)
+    0))
+
+;; Pooling with every bad argument, with every operand pair that overlaps, and with empty dimensions.
+(def- pool-args! ((label str) (m Mem) (f i64) (esz i64)) -> i64 !ffi
+  (let* ((out (arena m 1)) (tab (arena m 3)) (idx (arena m 5)) (off (arena m 6)) (psw (arena m 7))
+         (ob (fx* (fx* 9 17) 4)) (tb (fx* (fx* 29 17) esz))
+         (args (vec 29 11 (ROWS) 17 9 38 1 out tab idx off psw))
+         (bad (append (shape-edits) '((5 . -1) (5 . 1073741825) (5 . 34) (6 . -1) (6 . 2) (7 . 0) (8 . 0) (9 . 0)
+                                      (10 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (csr! idx off)
+    (save-arena! m)
+    (edits! label m 0 f args -1 bad)
+    (edits! (cat label ", dim 0") m 0 f (vec-set args 3 0) -1
+            '((0 . 23) (1 . -1) (2 . -1) (4 . -1) (4 . 1073741825) (5 . -1) (5 . 34) (6 . 2) (7 . 0) (8 . 0) (9 . 0)
+              (10 . 0)))
+    (edits! (cat label ", empty") m 0 f args 0 '((3 . 0) (4 . 0)))
+    (edits! (cat label ", no bags") m 0 f (vec-set args 4 0) -1
+            '((0 . -1) (1 . -1) (2 . -1) (3 . -1) (3 . 1073741825) (5 . -1) (5 . 1) (6 . 2) (7 . 0) (8 . 0) (9 . 0)
+              (10 . 0)))
+    (edits! (cat label ", overlap") m 0 f args -1
+            (append (overlaps 7 ob tab tb)
+                    (append (overlaps 7 ob idx 304) (append (overlaps 7 ob off 80) (overlaps 7 ob psw 152)))))
+    (bad-data! label m 0 f args idx 2 -1)
+    (bad-data! label m 0 f args idx 34 13)
+    (bad-data! label m 0 f args idx 20 1152921504606846975)
+    (bad-data! label m 0 f (vec-set args 3 0) idx 34 13)
+    (bad-data! label m 0 f args off 0 -1)
+    (bad-data! label m 0 f args off 4 5)
+    (bad-data! label m 0 f args off 9 39)
+    (bad-data! label m 0 f (vec-set args 3 0) off 9 33)
+    ;; Adjacent operands are valid, and a NULL psw means no weights.
+    (must! (and (fx= 0 (call! 0 f (vec-set args 7 (fx- tab ob)))) (fx= 0 (call! 0 f (vec-set args 7 (fx+ tab tb))))
+                (fx= 0 (call! 0 f (vec-set args 11 0))))
+           (cat label " must accept adjacent operands and NULL weights"))))
+
+;; Adagrad with every bad argument, scalar and overlap, and with empty dimensions.
+(def- ada-args! ((m Mem) (f i64)) -> i64 !ffi
+  (let* ((w (arena m 1)) (acc (arena m 3)) (g (arena m 5)) (idx (arena m 7)) (wb (fx* (fx* 29 17) 4))
+         (gb (fx* (fx* 7 17) 4))
+         (args (vec 29 11 (ROWS) 17 7 w acc g idx))
+         (bad? (lambda ((lr f64) (eps f64) (wd f64)) -> bool
+                 (and (fx= -1 (ada! f args lr eps wd)) (fx= -1 (ada! f (vec-set args 3 0) lr eps wd))
+                      (fx= -1 (ada! f (vec-set args 4 0) lr eps wd)))))
+         (nulls '((5 . 0) (6 . 0) (7 . 0) (8 . 0))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (put-i64s! idx 0 (ada-names))
+    (save-arena! m)
+    (edits! "Adagrad" m 1 f args -1 (append (shape-edits) nulls))
+    (edits! "Adagrad, dim 0" m 1 f (vec-set args 3 0) -1 (append '((0 . 23) (1 . -1) (2 . -1) (4 . -1)) nulls))
+    (edits! "Adagrad, no rows" m 1 f (vec-set args 4 0) -1 (append '((0 . 23) (1 . -1) (2 . -1) (3 . -1)) nulls))
+    (edits! "Adagrad, empty" m 1 f args 0 '((3 . 0) (4 . 0)))
+    (edits! "Adagrad, overlap" m 1 f args -1
+            (append (append (overlaps 5 wb acc 116) (append (overlaps 5 wb g gb) (overlaps 5 wb idx 56)))
+                    (append (overlaps 6 116 g gb) (overlaps 6 116 idx 56))))
+    (must! (and (bad? -0.1 1.0e-8 0.0) (bad? (nan) 1.0e-8 0.0) (bad? (inf) 1.0e-8 0.0) (bad? 0.1 0.0 0.0)
+                (bad? 0.1 -1.0e-8 0.0) (bad? 0.1 (nan) 0.0) (bad? 0.1 (inf) 0.0) (bad? 0.1 1.0e-8 -0.1)
+                (bad? 0.1 1.0e-8 (nan)) (bad? 0.1 1.0e-8 (inf)))
+           "Adagrad must refuse a bad scalar")
+    (edits! "Adagrad after bad scalars" m 1 f args -1 '((0 . -1)))
+    (bad-data! "Adagrad" m 1 f args idx 0 -1)
+    (bad-data! "Adagrad" m 1 f args idx 6 13)
+    (bad-data! "Adagrad" m 1 f (vec-set args 3 0) idx 6 1152921504606846975)
+    (must! (fx= 0 (call! 1 f (vec-set args 5 (fx- acc wb)))) "Adagrad must accept adjacent operands")))
+
+;; Scatter-add with every bad argument and overlap, and with empty dimensions.
+(def- scat-args! ((m Mem) (f i64)) -> i64 !ffi
+  (let* ((dst (arena m 1)) (src (arena m 3)) (idx (arena m 5)) (db (fx* (fx* 29 17) 4)) (sb (fx* (fx* 10 17) 4))
+         (args (vec 29 11 (ROWS) 17 10 dst src idx))
+         (nulls '((5 . 0) (6 . 0) (7 . 0))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (put-i64s! idx 0 (scat-names))
+    (save-arena! m)
+    (edits! "scatter-add" m 2 f args -1 (append (shape-edits) nulls))
+    (edits! "scatter-add, dim 0" m 2 f (vec-set args 3 0) -1 (append '((0 . 23) (1 . -1) (2 . -1) (4 . -1)) nulls))
+    (edits! "scatter-add, no rows" m 2 f (vec-set args 4 0) -1 (append '((0 . 23) (1 . -1) (2 . -1) (3 . -1)) nulls))
+    (edits! "scatter-add, empty" m 2 f args 0 '((3 . 0) (4 . 0)))
+    (edits! "scatter-add, overlap" m 2 f args -1 (append (overlaps 5 db src sb) (overlaps 5 db idx 80)))
+    (bad-data! "scatter-add" m 2 f args idx 0 -1)
+    (bad-data! "scatter-add" m 2 f args idx 9 13)
+    (bad-data! "scatter-add" m 2 f (vec-set args 3 0) idx 9 1152921504606846975)
+    (must! (fx= 0 (call! 2 f (vec-set args 5 (fx- src db)))) "scatter-add must accept adjacent operands")))
+
+;; Asks the exported range test about [a, a + an) and [b, b + bn), as unsigned 64-bit values.
+(def- ovl! ((f i64) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) f a an b bn))
+
+;; True when every element of xs is v.
+(def- all-are? ((v i64) (xs (list i64))) -> bool (or (null xs) (and (fx= (car xs) v) (all-are? v (cdr xs)))))
+
+;; Checks the range test on nested, partial, adjacent, empty and wrapping ranges, also around 2^63.
+(def- check-ovl! ((f i64)) -> i64 !ffi
+  (must! (all-are? 1 (list
+           (ovl! f 100 11 110 10) (ovl! f 110 10 100 11) (ovl! f 100 10 100 10) (ovl! f 100 100 150 1)
+           (ovl! f 150 1 100 100) (ovl! f 9223372036854775800 16 9223372036854775808 8)
+           (ovl! f 18446744073709551600 17 100 8) (ovl! f 100 8 18446744073709551600 32)
+           (ovl! f 18446744073709551600 8 18446744073709551607 1) (ovl! f 100 18446744073709551615 50 10)))
+         "ranges that share a byte must overlap")
+  (must! (all-are? 0 (list
+           (ovl! f 100 10 110 10) (ovl! f 110 10 100 10) (ovl! f 100 0 100 10) (ovl! f 100 10 105 0) (ovl! f 0 0 0 0)
+           (ovl! f 9223372036854775800 8 9223372036854775808 8) (ovl! f 18446744073709551600 16 100 8)
+           (ovl! f 18446744073709551600 8 18446744073709551608 8) (ovl! f 16 8 9223372036854775824 8)))
+         "ranges that share no byte must not overlap"))
+
+;; ---- Threads ----
+
+;; Makes one call n times. Returns 1, or 0 as soon as one fails.
+(def- repeat ((kind i64) (f i64) (args (vec i64)) (n i64)) -> i64 !ffi
+  (cond ((fx= n 0) 1) ((fx= 0 (call! kind f args)) (repeat kind f args (fx- n 1))) (t 0)))
+
+;; Runs share [lo, hi) of the bags or rows of a benchmark call. job holds a kind, a function, a repeat count and the
+;; arguments of the whole call.
+(def- job-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (let* ((w (lambda ((i i64)) -> i64 (ffi-read-i64-fx job (fx* i 8)))) (kind (w 0)) (dim (w 6)) (n (fx- hi lo))
+         (step (fx* (fx* lo dim) 4)) (at8 (fx* lo 8))
+         (args (cond
+                 ((fx= kind 0) (vec (w 3) (w 4) (w 5) dim n (w 8) (w 9) (fx+ (w 10) step) (w 11) (w 12) (fx+ (w 13) at8)
+                                    (w 14)))
+                 ((fx= kind 1) (vec (w 3) (w 4) (w 5) dim n (w 8) (w 9) (fx+ (w 10) step) (fx+ (w 11) at8)))
+                 (t (vec (w 3) (w 4) (w 5) dim n (w 8) (fx+ (w 9) step) (fx+ (w 10) at8))))))
+    (repeat kind (w 1) args (w 2))))
+
+;; Runs a kernel split over a pool. Argument 4 is the number of bags or rows to split.
+(def- run-job! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pool)
+    (must! (fx= 1 (job-chunk 0 (i64@ job 7) job)) "benchmark kernel failed")
+    (let ((r (tp/cpu-parallel-for-c! pool (i64@ job 7) 1
+                                     (ffi-callback job-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) "benchmark kernel failed on a thread"))))
+
+;; Fills positions [i, n) of the i64 array p with random rows below rows.
+(def- fill-idx! ((p i64) (i i64) (n i64) (rows i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i64 p (fx* i 8) (fxmod (mix32 i) rows)) (fill-idx! p (fx+ i 1) n rows))))
+
+;; Writes a random permutation of [0, rows) that keeps every row in its own eighth, so that no two threads update rows
+;; in one cache line of accumulators. A constant stride would make the hardware prefetch lines that other threads write.
+(def- shuffle! ((p i64) (i i64) (rows i64)) -> i64 !ffi
+  (if (fx>= i rows) 0
+    (let* ((part (fx/ rows 8)) (lo (fx* (fx/ i part) part)) (j (fx+ lo (fxmod (mix32 i) (fx+ 1 (fx- i lo))))))
+      (ffi-write-i64 p (fx* i 8) i)
+      (ffi-write-i64 p (fx* i 8) (i64@ p j))
+      (ffi-write-i64 p (fx* j 8) i)
+      (shuffle! p (fx+ i 1) rows))))
+
+;; Fills offsets of bags of 20 indices.
+(def- fill-off! ((p i64) (i i64) (bags i64)) -> i64 !ffi
+  (if (fx> i bags) 0 (progn (ffi-write-i64 p (fx* i 8) (fx* i 20)) (fill-off! p (fx+ i 1) bags))))
+
+;; Maps n bytes of zeros for a benchmark operand.
+(def- big ((n i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (must! (fx> p 0) "out of memory") p))
+
+;; Times one call in nanoseconds.
+(def- time! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((t0 (sys-time-ns)))
+    (run-job! pool job)
+    (fx- (sys-time-ns) t0)))
+
+;; Best time of each job over rounds [i, 9). a goes first in even rounds and b in odd ones.
+(def- best2 ((pool (? tp/CpuPool)) (a i64) (b i64) (i i64) (x i64) (y i64)) -> (pair i64 i64)
+    (!io !actors !ffi !try !dyn)
+  (if (fx= i 9) (cons x y)
+    (let* ((odd (fx= (fxand i 1) 1)) (early (if odd (time! pool b) 0)) (p (time! pool a))
+           (q (if odd early (time! pool b))))
+      (best2 pool a b (fx+ i 1) (if (fx< p x) p x) (if (fx< q y) q y)))))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Times both arms on one and eight threads. bytes is the data read and written per call.
+(def- report! ((label str) (pool tp/CpuPool) (a i64) (b i64) (bytes i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((huge 1000000000000) (r (best2 nil a b 0 huge huge)) (q (best2 pool a b 0 huge huge))
+         (line (lambda ((n str) (p (pair i64 i64))) -> str
+                 (cat n " " (dec2 (f64/ (f64 bytes) (f64 (car p)))) " vs " (dec2 (f64/ (f64 bytes) (f64 (cdr p))))
+                      " GB/s ("
+                      (dec2 (f64/ (f64 (cdr p)) (f64 (car p)))) "x)"))))
+    (print (cat "[BENCH] " label ": " (line "1T" r) ", " (line "8T" q)))
+    0))
+
+;; Writes a job block for arm function f.
+(def- job! ((p i64) (kind i64) (f i64) (reps i64) (args (list i64))) -> i64 !ffi
+  (progn (put-i64s! p 0 (cons kind (cons f (cons reps args)))) p))
+
+;; Runs job on one thread and then on the pool, each from the bytes saved at init, and requires equal results.
+(def- same-on-threads! ((label str) (pool tp/CpuPool) (job i64) (out i64) (init i64) (ref i64) (n i64)) -> i64
+    (!actors !ffi !try !dyn)
+  (ffi-memcpy out init n)
+  (run-job! nil job)
+  (ffi-memcpy ref out n)
+  (ffi-memcpy out init n)
+  (run-job! pool job)
+  (must! (ffi-memeq out 0 ref 0 n) (cat label ": eight threads differ from one")))
+
+;; Pooling benchmark with 8,192 bags of 20 rows of 64 columns from a table of `rows` rows.
+(def- bench-pool! ((wide Arm) (base Arm) (pool tp/CpuPool) (rows i64) (note str)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((bags 8192) (n (fx* bags 20)) (tn (fx* rows 64)) (ob (fx* bags 256)) (tab (big (fx* tn 4)))
+         (tab16 (big (fx* tn 2)))
+         (idx (big (fx* n 8))) (off (big (fx* (fx+ bags 1) 8))) (psw (big (fx* n 4))) (out (big ob)) (ref (big ob))
+         (zero (big ob)) (ja (big 4096)) (jb (big 4096))
+         (go! (lambda ((label str) (bf bool) (w i64)) -> i64
+                (let ((args (list rows 0 rows 64 bags n 0 out (if bf tab16 tab) idx off w)))
+                  (job! ja 0 (if bf (arm-bf16 wide) (arm-fwd wide)) 1 args)
+                  (job! jb 0 (if bf (arm-bf16 base) (arm-fwd base)) 1 args)
+                  (same-on-threads! label pool ja out zero ref ob)
+                  (run-job! nil jb)
+                  (must! (ffi-memeq out 0 ref 0 ob) (cat label ": the two dispatch paths differ"))
+                  (report! (cat label note) pool ja jb (fx+ ob (fx* n (if bf 128 256))))))))
+    (fill! tab 0 tn 1 -1.0 1.0)
+    (to-bf16! tab16 tab 0 tn)
+    (fill! psw 0 n 2 0.0 1.0)
+    (fill-idx! idx 0 n rows)
+    (fill-off! off 0 bags)
+    (go! "pool f32 D=64" nil 0)
+    (go! "pool f32 D=64 weighted" nil psw)
+    (go! "pool bf16 D=64" t 0)
+    (unmap-all! (list tab (fx* tn 4) tab16 (fx* tn 2) idx (fx* n 8) off (fx* (fx+ bags 1) 8) psw (fx* n 4) out ob ref ob
+                      zero ob ja 4096 jb 4096))))
+
+;; Unmaps (address size) pairs of a flat list.
+(def- unmap-all! ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-munmap (car xs) (cadr xs)) (unmap-all! (cddr xs)))))
+
+;; Adagrad and scatter-add benchmark on every row of a table of `rows` rows of 64 columns, reps times per call.
+(def- bench-update! ((wide Arm) (base Arm) (pool tp/CpuPool) (rows i64) (reps i64) (note str)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (let* ((tn (fx* rows 64)) (tb (fx* tn 4)) (w (big tb)) (w0 (big tb)) (ref (big tb)) (g (big tb))
+         (acc (big (fx* rows 4)))
+         (idx (big (fx* rows 8))) (ja (big 4096)) (jb (big 4096)) (ada (list rows 0 rows 64 rows w acc g idx))
+         (scat (list rows 0 rows 64 rows w g idx)))
+    (fill! w0 0 tn 1 -1.0 1.0)
+    (fill! g 0 tn 2 -0.001 0.001)
+    (shuffle! idx 0 rows)
+    (same-on-threads! "scatter-add" pool (job! ja 2 (arm-scat wide) 1 scat) w w0 ref tb)
+    (job! ja 1 (arm-ada wide) reps ada)
+    (job! jb 1 (arm-ada base) reps ada)
+    (report! (cat "Adagrad D=64" note) pool ja jb (fx* reps (fx* rows 776)))
+    (job! ja 2 (arm-scat wide) reps scat)
+    (job! jb 2 (arm-scat base) reps scat)
+    (report! (cat "scatter-add D=64" note) pool ja jb (fx* reps (fx* rows 768)))
+    (unmap-all! (list w tb w0 tb ref tb g tb acc (fx* rows 4) idx (fx* rows 8) ja 4096 jb 4096))))
+
+;; Runs the benchmark on a pool of eight threads: tables that fit in the L2 cache, and tables that do not.
+(def- bench! ((wide Arm) (base Arm) (long bool)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 8)))
+    (must! (fx= (tp/cpu-pool-threads pool) 8) "could not start eight threads")
+    (print (cat "[BENCH] " (arm-name wide) " vs " (arm-name base)))
+    (bench-pool! wide base pool 2048 ", 512 KiB table")
+    (bench-pool! wide base pool (if long 2097152 262144) (if long ", 512 MiB table" ", 64 MiB table"))
+    (bench-update! wide base pool 1024 32 ", 256 KiB table")
+    (bench-update! wide base pool (if long 1048576 65536) 1 (if long ", 256 MiB table" ", 16 MiB table"))
+    (must! (fx= (tp/cpu-pool-destroy! pool) 7) "the pool did not join its threads")))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured gap, or stops if it is above the limit.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (or (f64= err limit) (f64< err limit)) (cat label ": gap " (str err) " is above " (str limit)))
+  (print (cat "[PASS] " label ": worst gap " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; Integers [i, n), then those in more.
+(def- upto ((i i64) (n i64) (more (list i64))) -> (list i64)
+  (if (fx>= n i) (upto i (fx- n 1) (cons n more)) more))
+
+;; Runs every accuracy and argument check on one arm.
+(def- check-arm! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let ((dims (upto 1 70 '(95 96 97 127 128 129 130 191 192 193 255 256 257 300))) (nm (arm-name arm)))
+    (ada-dispatch! arm m)
+    (print (cat "[PASS] " nm " live Adagrad dispatch witness"))
+    (pass! (cat nm " pooling, f32 and BF16") (pool-sweep arm m nil dims 0 0.0) 0.0)
+    (pass! (cat nm " pooling, special values") (pool-sweep arm m t dims 0 0.0) 0.0)
+    (pool-fenv-sweep! arm m dims)
+    (print (cat "[PASS] " nm " +Inf-weight f32 and BF16 pooling (widths 1..70 and larger): fetestexcept=0"))
+    (pass! (cat nm " Adagrad") (ada-sweep arm m dims 0.0) 3.0e-7)
+    (ada-zero-fenv! arm m 17 0.0)
+    (ada-zero-fenv! arm m 17 -1.0)
+    (print (cat "[PASS] " nm " zero-gradient Adagrad (eps=1e-40, acc=0 and -1): fetestexcept=0"))
+    (ada-special! arm m 1) (ada-special! arm m 2) (ada-special! arm m 15) (ada-special! arm m 16)
+    (ada-special! arm m 17) (ada-special! arm m 64) (ada-special! arm m 129)
+    (pass! (cat nm " scatter-add") (scat-sweep arm m dims 0.0) 0.0)
+    (pool-args! "f32 pooling" m (arm-fwd arm) 4)
+    (pool-args! "BF16 pooling" m (arm-bf16 arm) 2)
+    (ada-args! m (arm-ada arm))
+    (scat-args! m (arm-scat arm))
+    (check-ovl! (arm-ovl arm))
+    (print (cat "[PASS] " nm " special, empty, rejected and overlapping calls"))
+    0))
+
+;; Compiles the kernels at one level with the IR verifier on and links two copies of the library, one for each path.
+(def- build! ((alien str) (cc (list str)) (dir str) (level str) (old (? str)) (wide bool)) -> (list Arm)
+    (!io !exec !ffi)
+  (let* ((obj (cat dir "/tbe" level ".o")) (so (cat dir "/tbe" level ".so")) (so2 (cat dir "/tbe" level "-off.so")))
+    (step! (cat "compile " level)
+           (list alien "--file" (src-path) "--target" "x86-64-linux" level "--allow-fp-simd" "--verify-ir" "--out-obj"
+                 obj))
+    (step! "link" (append cc (list "-shared" "-o" so obj)))
+    (step! "link" (append cc (list "-shared" "-o" so2 obj)))
+    (print (cat "[PASS] " level " object passes the IR verifier"))
+    (list (load-arm so level nil old wide) (load-arm so2 level t old nil))))
+
+;; Checks each arm and unloads those of xs.
+(def- check-arms! ((xs (list Arm)) (m Mem)) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (check-arm! (car xs) m) (check-arms! (cdr xs) m))))
+
+;; Unloads each library.
+(def- close-arms! ((xs (list Arm))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-dlclose (arm-lib (car xs))) (close-arms! (cdr xs)))))
+
+;; Builds, checks and times the kernels in a scratch directory.
+(def- run-suite ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((old (sh/getenv "ALIEN_NO_AVX512")) (hw (hardware-wide? alien cc dir)) (wide (and hw (not (equal old "1"))))
+         (arms (append (build! alien cc dir "-O2" old wide) (build! alien cc dir "-O1" old wide))) (m (open-mem))
+         (mode (sh/getenv "ALIEN_V512_TBE_BENCH")))
+    (if (not wide)
+      (print (cat "[SKIP] simd_v512_tbe AVX-512 paths: " (if hw "ALIEN_NO_AVX512=1" "CPU or OS lacks AVX-512 support")))
+      0)
+    (check-arms! arms m)
+    (close-mem! m 0)
+    (cond ((equal mode "0") (print "benchmark off (ALIEN_V512_TBE_BENCH=0)"))
+          (wide (bench! (car arms) (cadr arms) (equal mode "1"))))
+    (close-arms! arms)
+    (print "[PASS] simd_v512_tbe")
+    0))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v512_tbe: needs an x86-64 host") 0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_v512_tbe: " alien " not found")) 0)
+      ((null cc) (print "[SKIP-SUITE] simd_v512_tbe: C linker not found") 0)
+      (t (sh/with-temp-dir "v5tbe" (lambda ((dir str)) -> i64 (run-suite alien cc dir)))))))
