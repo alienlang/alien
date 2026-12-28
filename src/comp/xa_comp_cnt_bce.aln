@@ -1383,9 +1383,9 @@
           ((equal sc 64) (cons 134 (xa-obj-wasm-i64-const 6 a1)))
           (t (cons 126 (xa-fs-wasm-push-op scale 126 fx a1))))))
 
-;; Push proven-u32 `idx * sc` directly as `i32`.
+;; Push the low 32 bits of `idx * sc`, after the caller has proved or checked the address.
 (def xa-fs-wasm-push-scaled32 (idx sc fx acc)
-  (let ((a1 (xa-fs-wasm-push-i32-op idx fx acc)))
+  (let ((a1 (xa-fs-wasm-push-low32 idx fx acc)))
     (cond ((equal sc 1) a1)
           ((equal sc 2) (cons 116 (xa-obj-wasm-i32-const 1 a1)))
           ((equal sc 4) (cons 116 (xa-obj-wasm-i32-const 2 a1)))
@@ -2618,6 +2618,9 @@
 (def- xa-fs-wasm-dse-fix (toks np fuel)
   (let ((r (xa-fs-wasm-dse toks (xa-fs-wasm-lreads toks (map)) np nil nil)))
     (if (and (cdr r) (fx> fuel 1)) (xa-fs-wasm-dse-fix (car r) np (fx- fuel 1)) (car r))))
+
+;; Remove dead local stores before computing interference in the freestanding size profile.
+(def xa-fs-wasm-dse-fix-pub (toks np) (xa-fs-wasm-dse-fix toks np 8))
 
 ;; Assign dense physical indices from `nxt` to referenced non-param locals of valtype `want` (first-use order).
 (def- xa-fs-wasm-lassign (toks np vts want m nxt)

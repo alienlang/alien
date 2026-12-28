@@ -2492,6 +2492,34 @@
                     (list (cdr r2) nil (xa-obj-wasm-i64-const (fxxor k1 k2) (cdr sk2))))
                    (t nil))))))
           (t nil))))))
+(def xa-fs-wasm-push-abi-op (op vt fx acc)
+  (if (and (fx= vt 127) (get fx "size")) (xa-fs-wasm-push-low32 op fx acc) (xa-fs-wasm-push-op op vt fx acc)))
+;; Emit the low bits of `op` in a context that needs only an i32 stack value.
+(def xa-fs-wasm-push-low32 (op fx acc)
+  (let ((df (if (and (get fx "size") (eq (xa-air-v-op-tag op) 'var)) (get (get fx "dfr") (xa-air-v-op-arg1 op)) nil)))
+    (or (and df (xa-fs-wasm-low32 df (xa-fs-wasm-op-aty op fx) fx acc))
+        (xa-fs-wasm-push-i32-op op fx acc))))
+
+;; Add/sub/mul/bitwise ops commute with truncation. Right shifts and variable i64 shift counts do not.
+(def- xa-fs-wasm-low32 (ins dt fx acc)
+  (if (not (xa-set-has dt " i32 i64 ptr ")) nil
+    (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (a (car as)) (b (cadr as))
+           (bin (cond ((or (equal op "l.add") (equal op "l.ptr.add")) 106) ((equal op "l.sub") 107)
+                      ((equal op "l.mul") 108) ((equal op "l.and") 113) ((equal op "l.or") 114) ((equal op "l.xor") 115)
+                      (t nil))))
+      (cond
+        ((and (eq bin 113) (equal b '(imm-i 4294967295))) (xa-fs-wasm-push-low32 a fx acc))
+        (bin (cons bin (xa-fs-wasm-push-low32 b fx (xa-fs-wasm-push-low32 a fx acc))))
+        ((and (equal op "l.shl") (eq (xa-air-v-op-tag b) 'imm-i))
+         (let ((k (mod (xa-air-v-op-arg1 b) (if (equal dt "i32") 32 64))))
+           (if (< k 32) (cons 116 (xa-obj-wasm-i32-const k (xa-fs-wasm-push-low32 a fx acc))) nil)))
+        ((xa-set-has op " l.copy l.i64.to.ptr l.ptr.to.i64 ") (xa-fs-wasm-push-low32 a fx acc))
+        ((or (and (equal op "l.trunc") (equal dt "i32"))
+             (and (xa-set-has op " l.zext l.sext ") (equal (xa-fs-wasm-op-aty b fx) "i32")))
+         (xa-fs-wasm-push-low32 b fx acc))
+        (t nil)))))
+
 ;; Extend interval end `e` past every loop `(ls . le)` entered from before `ls`.
 (def xa-be-wasm-clr-ext-loops2 (loops s e)
   (if (null loops)

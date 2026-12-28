@@ -1,0 +1,371 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Wasm32 -Os leaf inlining, live-local reuse, and checked address parity.
+(import sh :as sh)
+(import json :as json)
+(import binfmt_wire :as bf)
+(import result :as res)
+(import mt_test_helpers :only (no-skip-strict-mode-p))
+
+;; Exercise repeated small reads, a larger single caller, and a two-lane narrow return.
+(def fixture ()
+  '((def- first-byte ((p (ptr u8)) (i i64)) -> i64
+      (return (ptr-load-u8 p i)))
+    (def- tag-part ((a i64)) -> i64 (return (bit-and a 15)))
+    (def- header ((p (ptr u8)) (n i64)) -> i64
+      (if (< n 12) (return -1))
+      (let ((tag i64 (ptr-load-u8 p 0)) (kind i64 (ptr-load-u8 p 4)) (flags i64 (ptr-load-u8 p 8)))
+        (if (> flags 7) (return -2))
+        (return (+ tag (+ (* kind 256) (* flags 65536))))))
+    (def tag-forward ((a i64)) -> i64 (return (call-leaf tag-part a)))
+    (def- byte-pair ((origin i64) (delta i64)) -> (values (ptr u8) (ptr u8))
+      (return (values (+ origin 1) (+ origin delta))))
+    (def record ((p (ptr u8)) (n i64)) -> i64
+      (let ((top i64 (call-leaf header p n)))
+        (if (< top 0) (return top))
+        (let-mv ((a (ptr u8)) (b (ptr u8))) (call-leaf byte-pair (ptr-addr p) 6)
+          (return (+ top (+ (call-leaf first-byte a 0) (call-leaf first-byte b 1)))))))
+    (def entry-byte ((p (ptr u8)) (at-index i64)) -> i64
+      (return (call-leaf first-byte p at-index)))
+    (def tag-from-byte ((p (ptr u8)) (at-index i64)) -> i64
+      (return (call-leaf tag-part (call-leaf entry-byte p at-index))))
+    (def shift-low ((a i64) (b i64)) -> usize
+      (return (bit-xor (+ (shl a 9) (* b 11)) (shl b 40))))
+    (def sum-words ((p (ptr u32)) (n i64) (kind i64)) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i n)
+          (if (= kind 0)
+            (let ((a i64 (ptr-load-u32 p (+ (* i 3) 1))) (b i64 (ptr-load-u32 p (+ (* i 3) 2))))
+              (set! sum (+ sum (+ a b))))
+            (let ((a i64 (ptr-load-u32 p (* i 3))) (b i64 (ptr-load-u32 p (+ (* i 3) 2))))
+              (set! sum (+ sum (- a b)))))
+          (set! i (+ i 1)))
+        (return sum)))
+    ;; These calls have ABI or frame semantics that the inliner must not discard.
+    (def- take-u32 ((x usize)) -> i64 (return (+ x 1)))
+    (def check-u32 ((x i64)) -> i64 (return (call-leaf take-u32 x)))
+    (def- take-i32 ((x isize)) -> i64 (return (- x 1)))
+    (def check-i32 ((x i64)) -> i64 (return (call-leaf take-i32 x)))
+    (def- framed ((x i64)) -> i64
+      (local-buf bytes 8) (put-u64! bytes 0 x) (return (load-u64 bytes 0)))
+    (def keep-export ((x i64)) -> i64 (return (call-leaf framed x)))
+    (def- recur ((x i64) (depth i64)) -> i64 (attrs (max-depth 4))
+      (if (>= depth 4) (return -99))
+      (if (= x 0) (return 9))
+      (return (call-leaf recur (- x 1) (+ depth 1))))
+    (def start-recur ((x i64)) -> i64 (return (call-leaf recur x 0)))))
+
+;; Cross the narrow ABI in both directions, including constant calls and a trap in a live frame.
+(def- abi-fixture ()
+  '((def- take-u ((x usize)) -> i64 (return (+ x 1)))
+    (def- take-s ((x isize)) -> i64 (return (- x 1)))
+    (def- same-u ((x usize)) -> i64 (return (+ x 3)))
+    (def signed-to-unsigned ((x isize)) -> i64 (return (call-leaf take-u x)))
+    (def unsigned-to-signed ((x usize)) -> i64 (return (call-leaf take-s x)))
+    (def same-width ((x usize)) -> i64 (return (call-leaf same-u x)))
+    (def constant-neg-to-u () -> i64 (return (call-leaf take-u -1)))
+    (def constant-hi-to-s () -> i64 (return (call-leaf take-s 0x80000000)))
+    (def constant-below-s () -> i64 (return (call-leaf take-s -2147483649)))
+    (def constant-over-u () -> i64 (return (call-leaf take-u 0x100000000)))
+    (def constant-min-s () -> i64 (return (call-leaf take-s -2147483648)))
+    (def constant-neg-to-s () -> i64 (return (call-leaf take-s -1)))
+    (def constant-hi-to-u () -> i64 (return (call-leaf take-u 0x80000000)))
+    (def read-scratch ((bytes (slice u8))) -> i64
+      (return (load-u64 bytes 0)))
+    (def- framed-u ((x usize)) -> i64 (return (+ x 5)))
+    (def framed-call ((x usize) (keep i64)) -> i64
+      (local-buf bytes 8)
+      (put-u64! bytes 0 keep)
+      (let ((result i64 (call-leaf framed-u x)))
+        (return (+ result (call-leaf read-scratch bytes)))))
+    (def framed-trap ((x i64) (keep i64)) -> i64
+      (local-buf bytes 8)
+      (put-u64! bytes 0 keep)
+      (let ((result i64 (call-leaf take-u x)))
+        (return (+ result (call-leaf read-scratch bytes)))))
+    (def mask-low ((x i64)) -> i64 (return (bit-and x 0xffffffff)))
+    ;; Two successive 32-value live ranges force the large-local map to reuse slots.
+    (def wide-locals ((p (ptr u8)) (rounds i64)) -> i64
+      (let ((sum i64 0) (i i64 0))
+        (let ((a00 i64 (ptr-load-u8 p 0)) (a01 i64 (ptr-load-u8 p 1)) (a02 i64 (ptr-load-u8 p 2)) (a03 i64 (ptr-load-u8 p 3))
+              (a04 i64 (ptr-load-u8 p 4)) (a05 i64 (ptr-load-u8 p 5)) (a06 i64 (ptr-load-u8 p 6)) (a07 i64 (ptr-load-u8 p 7))
+              (a08 i64 (ptr-load-u8 p 8)) (a09 i64 (ptr-load-u8 p 9)) (a10 i64 (ptr-load-u8 p 10)) (a11 i64 (ptr-load-u8 p 11))
+              (a12 i64 (ptr-load-u8 p 12)) (a13 i64 (ptr-load-u8 p 13)) (a14 i64 (ptr-load-u8 p 14)) (a15 i64 (ptr-load-u8 p 15))
+              (a16 i64 (ptr-load-u8 p 16)) (a17 i64 (ptr-load-u8 p 17)) (a18 i64 (ptr-load-u8 p 18)) (a19 i64 (ptr-load-u8 p 19))
+              (a20 i64 (ptr-load-u8 p 20)) (a21 i64 (ptr-load-u8 p 21)) (a22 i64 (ptr-load-u8 p 22)) (a23 i64 (ptr-load-u8 p 23))
+              (a24 i64 (ptr-load-u8 p 24)) (a25 i64 (ptr-load-u8 p 25)) (a26 i64 (ptr-load-u8 p 26)) (a27 i64 (ptr-load-u8 p 27))
+              (a28 i64 (ptr-load-u8 p 28)) (a29 i64 (ptr-load-u8 p 29)) (a30 i64 (ptr-load-u8 p 30)) (a31 i64 (ptr-load-u8 p 31)))
+          (set! sum (+ (+ (+ (+ (+ a00 a01) (+ a02 a03)) (+ (+ a04 a05) (+ a06 a07)))
+                            (+ (+ (+ a08 a09) (+ a10 a11)) (+ (+ a12 a13) (+ a14 a15))))
+                         (+ (+ (+ (+ a16 a17) (+ a18 a19)) (+ (+ a20 a21) (+ a22 a23)))
+                            (+ (+ (+ a24 a25) (+ a26 a27)) (+ (+ a28 a29) (+ a30 a31)))))))
+        (let ((a32 i64 (ptr-load-u8 p 32)) (a33 i64 (ptr-load-u8 p 33)) (a34 i64 (ptr-load-u8 p 34)) (a35 i64 (ptr-load-u8 p 35))
+              (a36 i64 (ptr-load-u8 p 36)) (a37 i64 (ptr-load-u8 p 37)) (a38 i64 (ptr-load-u8 p 38)) (a39 i64 (ptr-load-u8 p 39))
+              (a40 i64 (ptr-load-u8 p 40)) (a41 i64 (ptr-load-u8 p 41)) (a42 i64 (ptr-load-u8 p 42)) (a43 i64 (ptr-load-u8 p 43))
+              (a44 i64 (ptr-load-u8 p 44)) (a45 i64 (ptr-load-u8 p 45)) (a46 i64 (ptr-load-u8 p 46)) (a47 i64 (ptr-load-u8 p 47))
+              (a48 i64 (ptr-load-u8 p 48)) (a49 i64 (ptr-load-u8 p 49)) (a50 i64 (ptr-load-u8 p 50)) (a51 i64 (ptr-load-u8 p 51))
+              (a52 i64 (ptr-load-u8 p 52)) (a53 i64 (ptr-load-u8 p 53)) (a54 i64 (ptr-load-u8 p 54)) (a55 i64 (ptr-load-u8 p 55))
+              (a56 i64 (ptr-load-u8 p 56)) (a57 i64 (ptr-load-u8 p 57)) (a58 i64 (ptr-load-u8 p 58)) (a59 i64 (ptr-load-u8 p 59))
+              (a60 i64 (ptr-load-u8 p 60)) (a61 i64 (ptr-load-u8 p 61)) (a62 i64 (ptr-load-u8 p 62)) (a63 i64 (ptr-load-u8 p 63)))
+          (set! sum (+ sum (+ (+ (+ (+ (+ a32 a33) (+ a34 a35)) (+ (+ a36 a37) (+ a38 a39)))
+                                   (+ (+ (+ a40 a41) (+ a42 a43)) (+ (+ a44 a45) (+ a46 a47))))
+                                (+ (+ (+ (+ a48 a49) (+ a50 a51)) (+ (+ a52 a53) (+ a54 a55)))
+                                   (+ (+ (+ a56 a57) (+ a58 a59)) (+ (+ a60 a61) (+ a62 a63))))))))
+        ;; High-index seed must survive the backedge even though its last read precedes the scratch load.
+        (let ((seed i64 (ptr-load-u8 p 64)))
+          (while (< i rounds)
+            (set! sum (+ sum seed))
+            (set! sum (+ sum (ptr-load-u8 p (+ 65 i))))
+            (set! i (+ i 1))))
+        (return sum)))))
+
+;; Isolate same-width calls without a caller frame, which deliberately blocks inlining.
+(def- inline-fixture ()
+  '((def- same-u ((x usize)) -> i64 (return (+ x 3)))
+    (def same-width ((x usize)) -> i64 (return (call-leaf same-u x)))
+    (def- framed-u ((x usize)) -> i64 (return (+ x 5)))
+    (def framed-call ((x usize) (keep i64)) -> i64
+      (return (+ (call-leaf framed-u x) keep)))))
+
+;; Run tools with both streams in any failure diagnostic.
+(def- run-tool ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (= (nth 0 r) 0) (nth 1 r) (error (cat (car args) ": " (nth 1 r) (nth 2 r))))))
+
+;; Check module validity, exact results, memory index wrap and trap recovery.
+(def- node-check () -> str
+  (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+       "for (const path of process.argv.slice(2)) {\n"
+       "  const bytes = fs.readFileSync(path);\n"
+       "  assert(WebAssembly.validate(bytes), path);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\n"
+       "  const u = new Uint8Array(e.memory.buffer), v = new DataView(e.memory.buffer);\n"
+       "  const p = 128; u[p] = 3; u[p+1] = 11; u[p+4] = 5; u[p+7] = 13; u[p+8] = 2;\n"
+       "  assert.equal(e.record(p, 12n), 3n + 1280n + 131072n + 24n);\n"
+       "  assert.equal(e.record(p, 11n), -1n); u[p+8] = 8; assert.equal(e.record(p, 12n), -2n);\n"
+       "  assert.equal(e['entry-byte'](p, 1n), 11n);\n"
+       "  assert.equal(e['tag-from-byte'](p, 1n), 11n); assert.equal(e['tag-forward'](127n), 15n);\n"
+       "  const traps = (f) => assert.throws(f, WebAssembly.RuntimeError);\n"
+       "  traps(() => e['entry-byte'](p, 0x100000001n)); traps(() => e['entry-byte'](-1, 1n));\n"
+       "  for (const [a, b] of [[-1n, 0x80000000n], [0xffffffffn, 5n], [7n, -40n]]) {\n"
+       "    assert.equal(e['shift-low'](a, b), Number(BigInt.asIntN(32, ((a << 9n) + b * 11n) ^ (b << 40n))));\n"
+       "  }\n"
+       "  for (let i = 0; i < 12; ++i) v.setUint32(p + 4*i, 0xf0000000 + i, true);\n"
+       "  assert.equal(e['sum-words'](p, 4n, 0n), 8n * 0xf0000000n + 48n);\n"
+       "  assert.equal(e['sum-words'](p, 4n, 1n), -8n);\n"
+       "  traps(() => e['sum-words'](-4, 1n, 0n));\n"
+       "  assert.equal(e['check-u32'](0xffffffffn), 0x100000000n);\n"
+       "  assert.equal(e['check-i32'](-2147483648n), -2147483649n);\n"
+       "  traps(() => e['check-u32'](0x100000000n)); traps(() => e['check-u32'](-1n));\n"
+       "  traps(() => e['check-i32'](0x80000000n)); traps(() => e['check-i32'](-2147483649n));\n"
+       "  assert.equal(e['keep-export'](-9n), -9n); assert.equal(e['start-recur'](2n), 9n);\n"
+       "  assert.equal(e['start-recur'](30n), -99n); assert.equal(e['start-recur'](2n), 9n);\n"
+       "}\n"))
+
+;; Check signedness and constant narrowing via the ABI, including a trap before a framed call.
+(def- abi-js () -> str
+  (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+       "for (const path of process.argv.slice(2)) {\n"
+       "  const bytes = fs.readFileSync(path);\n"
+       "  assert(WebAssembly.validate(bytes), path);\n"
+       "  let hits = 0;\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env:{trap(){\n"
+       "    ++hits; assert.equal(e.__stack_pointer.value, top, path + ': stack restored before handler');\n"
+       "  }}}).exports;\n"
+       "  const top = e.__stack_pointer.value;\n"
+       "  function trap(name, ...args) {\n"
+       "    const before = hits, label = path + ': ' + name + '(' + args.join(',') + ')';\n"
+       "    assert.throws(() => e[name](...args), WebAssembly.RuntimeError, label);\n"
+       "    assert.equal(hits, before + 1, label + ': trap handler called');\n"
+       "    assert.equal(e.__stack_pointer.value, top, label + ': stack restored after trap');\n"
+       "  }\n"
+       "  for (const x of [-1, 0x80000000]) { trap('signed-to-unsigned', x); trap('unsigned-to-signed', x); }\n"
+       "  assert.equal(e['signed-to-unsigned'](41), 42n); assert.equal(e['unsigned-to-signed'](41), 40n);\n"
+       "  assert.equal(e['same-width'](-1), 0x100000002n);\n"
+       "  assert.equal(e['constant-neg-to-s'](), -2n); assert.equal(e['constant-hi-to-u'](), 0x80000001n);\n"
+       "  assert.equal(e['constant-min-s'](), -2147483649n);\n"
+       "  for (const name of ['constant-neg-to-u', 'constant-hi-to-s', 'constant-below-s', 'constant-over-u']) trap(name);\n"
+       "  assert.equal(e['framed-call'](4, 37n), 46n);\n"
+       "  assert.equal(e['framed-call'](-1, 37n), 0x100000029n);\n"
+       "  for (const x of [-1n, 0x100000000n]) trap('framed-trap', x, 37n);\n"
+       "  assert.equal(e['framed-trap'](5n, -13n), -7n); assert.equal(e.__stack_pointer.value, top);\n"
+       "  assert.equal(e['mask-low'](0x180000002n), 0x80000002n);\n"
+       "  const mem = new Uint8Array(e.memory.buffer), p = 128;\n"
+       "  for (let i = 0; i < 68; ++i) mem[p+i] = i + 1;\n"
+       "  assert.equal(e['wide-locals'](p, 0n), 2080n, path + ': wide-locals disjoint batches');\n"
+       "  assert.equal(e['wide-locals'](p, 3n), 2476n, path + ': wide-locals seed survives the backedge');\n"
+       "}\n"))
+
+;; Visit every expected symbol; map constructs a hash map rather than traversing a list.
+(def- check-names ((contents str) (opt str) (names (list str)) (present bool)) -> i64
+  (if (null names) 0
+    (progn
+      (if (not (equal (>= (string-find contents (cat "\"" (car names) "\"") 0) 0) present))
+        (error (cat opt ": unexpected inline status for " (car names))) nil)
+      (check-names contents opt (cdr names) present))))
+
+;; Check the compiler's symbol map before the linker can remove any bodies.
+(def- check-leaves ((sym str) (opt str) (inline (list str)) (retain (list str))) -> i64 !fs-ro
+  (let ((contents (read-file sym)))
+    (check-names contents opt inline (not (equal opt "-Os")))
+    (check-names contents opt retain t)
+    0))
+
+;; Compile and verify both fixtures independently of any external tool.
+(def- compile-case ((dir str) (opt str) (name str)) -> str (!fs-ro !exec)
+  (let* ((abi (equal name "abi-fixture")) (prefix (cat dir "/" name opt))
+         (obj (cat prefix ".o")) (sym (cat prefix ".json")))
+    (run-tool (append (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--verify-ir" "--lib" "--freestanding")
+                (if abi '("--trap-mode" "sym:trap") '("--allow-bounded-recursion" "--max-stack-bytes" "4096"))
+                (list "--quoted-def" name "--file" "tests/multi_target/wasm32/wasm32_leaf_inline_test.aln"
+                      "--out-obj" obj "--emit-symmap" sym)))
+    (cond (abi (check-leaves sym opt nil '("take-u" "take-s" "framed-call" "read-scratch" "wide-locals")))
+          ((equal name "inline-fixture") (check-leaves sym opt '("same-u" "framed-u") '("same-width" "framed-call")))
+          (t (check-leaves sym opt '("header" "byte-pair" "tag-part")
+               '("take-u32" "take-i32" "framed" "recur" "keep-export" "entry-byte"))))
+    obj))
+
+;; Decode the Wasm sizes and counts using the shared bounded wire reader.
+(def- uleb ((bytes str) (p i64) (end i64)) -> (pair i64 i64)
+  (match (bf/read-uleb128-u32 bytes p end)
+    ((res/Ok v) v)
+    ((res/Err why) (error (cat "Wasm32 object: " why)))))
+
+;; Locate the code section payload, the origin of the compiler's symbol offsets.
+(def- code-range ((bytes str) (p i64)) -> (pair i64 i64)
+  (if (fx>= p (len bytes)) (error "missing Wasm32 code section")
+    (let* ((size (uleb bytes (fx+ p 1) (len bytes))) (end (fx+ (car size) (cdr size))))
+      (cond ((fx> end (len bytes)) (error "truncated Wasm32 section"))
+            ((fx= (byte bytes p) 10) (cons (cdr size) end))
+            (t (code-range bytes end))))))
+
+;; Find a leaf by symbol, ignoring the order of the function bodies.
+(def- leaf-info ((leaves (vec any)) (name str) (i i64)) -> (map str any)
+  (if (fx>= i (len leaves)) (error (cat "missing Wasm32 leaf: " name))
+    (let ((leaf (at leaves i)))
+      (if (equal (json/get-str leaf "symbol" "") name) leaf (leaf-info leaves name (fx+ i 1))))))
+
+;; Sum declared local multiplicities, not the count of declaration groups.
+(def- sum-locals ((bytes str) (p i64) (end i64) (groups i64) (total i64)) -> i64
+  (if (fx= groups 0) total
+    (let ((n (uleb bytes p end)))
+      (if (fx>= (cdr n) end) (error "truncated Wasm32 local declaration")
+        (sum-locals bytes (fx+ (cdr n) 1) end (fx- groups 1) (fx+ total (car n)))))))
+
+;; A stack-pointer relocation within this function proves it still has a frame.
+(def- has-frame ((relocs (vec any)) (lo i64) (hi i64) (i i64)) -> bool
+  (if (fx>= i (len relocs)) nil
+    (let* ((r (at relocs i)) (p (json/get-int r "r_offset" -1)))
+      (or (and (fx>= p lo) (fx< p hi) (equal (json/get-str r "target_sym" "") "__stack_pointer"))
+          (has-frame relocs lo hi (fx+ i 1))))))
+
+;; Check the frame in the object and count wide-locals declarations before the linker changes it.
+(def- object-locals ((dir str) (opt str)) -> i64 !fs-ro
+  (let* ((prefix (cat dir "/abi-fixture" opt)) (bytes (read-file (cat prefix ".o")))
+         (parsed (json/parse (read-file (cat prefix ".json"))))
+         (syms (if (car parsed) (cdr parsed) (error "invalid Wasm32 symbol map")))
+         (leaves (get syms "leaves")) (frame (leaf-info leaves "framed-call" 0))
+         (lo (json/get-int frame "offset" -1)) (hi (fx+ lo (json/get-int frame "size" 0)))
+         (wide (leaf-info leaves "wide-locals" 0)) (code (code-range bytes 8))
+         (body (uleb bytes (fx+ (car code) (json/get-int wide "offset" -1)) (cdr code)))
+         (end (fx+ (cdr body) (car body))) (g (uleb bytes (cdr body) end)))
+    (if (not (has-frame (get syms "relocations") lo hi 0))
+      (error (cat opt ": framed-call has no stack-pointer relocation")) nil)
+    (sum-locals bytes (cdr g) end (car g) 0)))
+
+;; Require reuse across an entire 32-value batch, not incidental local savings from other -Os passes.
+(def- check-local-reuse ((dir str)) -> i64 (!io !fs-ro)
+  (let* ((speed (object-locals dir "-O2")) (size (object-locals dir "-Os"))
+         (counts (cat "wide-locals Wasm local count: -O2=" (str speed) ", -Os=" (str size))))
+    (if (and (fx> speed 60) (fx>= (fx- speed size) 32)) (progn (print (cat "[PASS] " counts)) 0)
+      (error (cat counts "; expected >60 at -O2 and at least 32 fewer at -Os")))))
+
+;; Link the original size fixture unchanged; export the stack global only for the ABI fixture.
+(def- link-case ((ld str) (obj str) (name str)) -> str !exec
+  (let ((wasm (cat obj ".wasm"))
+        (abi (equal name "abi-fixture")))
+    (run-tool
+      (append
+        (list ld "--no-entry" "--strip-all" "--compress-relocations" "--stack-first")
+        (cond
+          (abi
+           '("--allow-undefined" "--export=__stack_pointer" "--export=signed-to-unsigned" "--export=unsigned-to-signed"
+             "--export=same-width" "--export=constant-neg-to-u" "--export=constant-hi-to-s" "--export=constant-over-u"
+             "--export=constant-below-s" "--export=constant-min-s" "--export=constant-neg-to-s" "--export=constant-hi-to-u"
+             "--export=framed-call" "--export=framed-trap" "--export=mask-low" "--export=wide-locals"))
+          ((equal name "inline-fixture")
+           '("--export=same-width" "--export=framed-call"))
+          (t
+           '("--export=record" "--export=entry-byte" "--export=shift-low" "--export=sum-words"
+             "--export=check-u32" "--export=check-i32" "--export=keep-export" "--export=start-recur"
+             "--export=tag-forward" "--export=tag-from-byte")))
+        (list obj "-o" wasm)))
+    wasm))
+
+;; Keep the pinned byte budget separate from the broader ABI fixture.
+(def- check-size ((ld str) (gzip str) (small str)) -> i64 (!io !fs-ro !exec)
+  (let* ((raw (len (read-file small))) (gz (len (run-tool (list gzip "-9nc" small))))
+         (counts (cat (str raw) "/" (str gz))))
+    ;; Pre-optimization -Os was 1298 B raw / 708 B gzip-9 with these tools.
+    (if (and (>= (string-find (run-tool (list ld "--version")) "LLD 23.1.3" 0) 0)
+             (>= (string-find (run-tool (list gzip "--version")) "gzip 1.13" 0) 0)
+             (or (> raw 1276) (> gz 701)))
+      (error (cat "Wasm32 inline fixture exceeds raw/gzip-9 budget 1276/701: " counts)) nil)
+    (print (cat "[PASS] -Os raw/gzip-9: " counts))
+    0))
+
+;; Report only the unavailable portion as a skip unless the runner requires every check.
+(def- missing-tool ((what str) (tool str)) -> i64 (!io !exec)
+  (let ((msg (cat "wasm32 leaf inline " what ": " tool " not found")))
+    (if (no-skip-strict-mode-p) (error (cat "[FAIL] " msg)) (progn (print (cat "[SKIP] " msg)) 0))))
+
+;; Compile each requested profile in order.
+(def- compile-all ((dir str) (opts (list str)) (name str) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null opts) (reverse acc)
+    (compile-all dir (cdr opts) name (cons (compile-case dir (car opts) name) acc))))
+
+;; Link each already-validated object in the same order.
+(def- link-all ((ld str) (objs (list str)) (name str) (acc (list str))) -> (list str) !exec
+  (if (null objs) (reverse acc)
+    (link-all ld (cdr objs) name (cons (link-case ld (car objs) name) acc))))
+
+;; Compile all objects and validate them before trying to link anything.
+(def- suite ((dir str) (ld (? str)) (node (? str)) (gzip (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((js (cat dir "/check.cjs")) (ajs (cat dir "/abi.cjs"))
+         (objs (compile-all dir '("-O1" "-O2" "-Os") "fixture" nil))
+         (abis (compile-all dir '("-O1" "-O2" "-Os") "abi-fixture" nil))
+         (inlines (compile-all dir '("-O1" "-O2" "-Os") "inline-fixture" nil)))
+    (print "[PASS] -O1/-O2/-Os: nine objects compiled with --verify-ir and symbol maps checked")
+    (check-local-reuse dir)
+    (if node
+      (progn
+        (run-tool (append (list node "-e" (cat "const fs = require('node:fs'), assert = require('node:assert/strict');"
+                          "for (const p of process.argv.slice(1)) assert(WebAssembly.validate(fs.readFileSync(p)), p);")) objs abis inlines))
+        (print "[PASS] WebAssembly.validate accepted all nine relocatable objects"))
+      (missing-tool "object validation and runtime" "node"))
+    (if ld
+      (let ((wasms (link-all ld objs "fixture" nil)) (links (link-all ld abis "abi-fixture" nil))
+            (inline-links (link-all ld inlines "inline-fixture" nil)))
+        (if node
+          (progn (write-file js (node-check)) (write-file ajs (abi-js))
+            (run-tool (cons node (cons js wasms)))
+            (run-tool (cons node (cons ajs links)))
+            (run-tool (append (list node "-e"
+              (cat "const fs=require('node:fs'), a=require('node:assert/strict');"
+                   "for(const p of process.argv.slice(1)){const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p))).exports;"
+                   "a.equal(e['same-width'](-1),0x100000002n);a.equal(e['same-width'](41),44n);"
+                   "a.equal(e['framed-call'](4,37n),46n);a.equal(e['framed-call'](-1,37n),0x100000029n);}")) inline-links))
+            (print "[PASS] linked Wasm32 leaves and ABI edge cases at -O1/-O2/-Os")) nil)
+        (if gzip (check-size ld gzip (nth 2 wasms)) (missing-tool "gzip byte budget" "gzip")))
+      (missing-tool "linked runtime and byte budget" "wasm-ld"))))
+
+;; Honor the explicit override, then check PATH and the two standard Homebrew LLVM prefixes.
+(def- wasm-linker () -> (? str) (!fs-ro !exec)
+  (let ((override (sh/getenv "WASM_LD")) (arm "/opt/homebrew/opt/llvm/bin/wasm-ld")
+        (x86 "/usr/local/opt/llvm/bin/wasm-ld"))
+    (cond ((sh/safe-exe-p override) override)
+          (t (or (sh/which "wasm-ld") (and (sh/safe-exe-p arm) arm) (and (sh/safe-exe-p x86) x86))))))
+
+;; Run under the regular multi-target runner, even without a Wasm linker.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (sh/which "node")) (ld (wasm-linker)) (gzip (sh/which "gzip")))
+    (sh/with-temp-dir "wasm32-leaf-inline" (lambda ((dir str)) (suite dir ld node gzip)))))

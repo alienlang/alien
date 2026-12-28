@@ -100,6 +100,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   (`linux-domain-suites`) by SHA-256, so any edit to that job needs a new pin; other jobs are not pinned. The `sql.js`
   comparison now runs even when another suite on its shard fails.
 
+- Typed Alien-S `wasm32-none -Os` can inline small private callees and larger single-site callees when the ABI
+  checks are redundant. It drops unreferenced bodies, computes low address bits in i32 after proving or checking
+  the full address, and reuses Wasm locals across control-flow scopes; traps of loads that are used stay.
 - Bound-proof gates now read fueled native bridge requests and every loop class emitted by `alien-lean`, restoring
   `make verify-acr` and `make verify-domains`. Fuel-dependent wrappers use the same native-claim rejection as loops;
   compiled representation bridges remain mandatory for other definitions. Unknown requests still fail closed, and

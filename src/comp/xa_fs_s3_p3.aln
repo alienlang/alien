@@ -1168,26 +1168,61 @@
          (xa-s3-v256-inline-ok-p caller-fn callee-fn)
          (or (not (xa-air-v-has-attr-p c-attrs "isr")) (xa-air-v-has-attr-p e-attrs "isr")))))
 
-;; True when any parameter in leaf metadata param list `ps` has a Wasm32 32-bit narrowed ABI type (`usize`/`isize`/`u32`/`i32`/`c-ptr`/`ptr`/`slice`).
-(def- xa-fs-p3-params-have-w32-narrow-p (ps)
-  (if (null ps)
-    nil
-    (let ((pk (nth 1 (car ps))))
-      (if (or (eq pk 'usize) (eq pk 'isize) (eq pk 'u32) (eq pk 'i32) (eq pk 'c-ptr)
-              (eq pk 'slice-ro) (eq pk 'slice-mut) (pairp pk))
-        t
-        (xa-fs-p3-params-have-w32-narrow-p (cdr ps))))))
+;; Classify result lanes whose AIR return already has the ABI's canonical bit pattern.
+(def- xa-fs-p3-inl-w32-rt-ok-p (rt)
+  (or (xa-fs-p3-narrows-p rt t) (eq rt 'i64) (eq rt 'u64) (eq rt 'f32) (eq rt 'f64)))
 
-;; Build set of leaves that have Wasm32 32-bit narrowed parameters (skipped by `-Os` inlining on Wasm32 to preserve call-boundary narrowing traps).
-(def- xa-fs-p3-w32-narrow-set (leaves m)
+;; Describe each Wasm boundary using the same flattened ABI as call lowering.
+(def- xa-fs-p3-inl-w32-abi (leaves m)
   (if (null leaves)
     m
-    (let ((lf (car leaves)))
-      (xa-fs-p3-w32-narrow-set (cdr leaves)
-        (if (xa-fs-p3-params-have-w32-narrow-p (nth 2 lf)) (put m (nth 0 lf) t) m)))))
+    (let* ((lf (car leaves)) (ps (nth 2 lf))
+           (ks (xa-fs-p3-inl-w32-kinds (xa-fs-wasm-abi-vts-pub ps t nil) (xa-be-wasm-p3-param-s32-flags ps nil) nil))
+           (rt (nth 6 lf))
+           (rok (if (xa-fs-p3-values-ty-p rt)
+                  (and (xa-fs-p3-inl-w32-rt-ok-p (nth 1 rt)) (xa-fs-p3-inl-w32-rt-ok-p (nth 2 rt)))
+                  (xa-fs-p3-inl-w32-rt-ok-p rt))))
+      (xa-fs-p3-inl-w32-abi (cdr leaves) (put m (nth 0 lf) (cons rok ks))))))
 
-;; Select eligible `def-` inlining candidates in O(V), enforcing `-Os` `(sites - 1) * callee_size <= sites * call_cost`.
-(def- xa-fs-p3-inl-pick-cands (nms fm cm sm priv-set addr-set rec-set skip-set opt-size cands)
+;; One range requirement per ABI word, including the full-width length of a slice.
+(def- xa-fs-p3-inl-w32-kinds (ts ss acc)
+  (if (null ts) (reverse acc)
+    (xa-fs-p3-inl-w32-kinds (cdr ts) (cdr ss)
+      (cons (if (fx= (car ts) 127) (if (car ss) 's32 'u32) nil) acc))))
+
+;; Entry arguments are canonical extensions of their Wasm ABI words.
+(def- xa-fs-p3-inl-w32-entry (ps ks m)
+  (if (or (null ps) (null ks)) m
+    (xa-fs-p3-inl-w32-entry (cdr ps) (cdr ks)
+      (if (car ks) (put m (xa-air-v-param-name (car ps)) (car ks)) m))))
+
+;; Do not erase a checked ABI boundary unless each narrowed bit pattern is already in range.
+(def- xa-fs-p3-inl-w32-args-ok-p (as ks widths)
+  (if (null ks) (null as)
+    (and (pairp as)
+         (let* ((k (car ks)) (a (car as)) (tag (xa-air-v-op-tag a)) (v (xa-air-v-op-arg1 a)))
+           (or (null k)
+               (and (eq tag 'var) (eq (get widths v) k))
+               (and (eq tag 'imm-i)
+                    (if (eq k 's32) (and (>= v -2147483648) (<= v 2147483647))
+                      (and (>= v 0) (<= v 4294967295))))))
+         (xa-fs-p3-inl-w32-args-ok-p (cdr as) (cdr ks) widths))))
+
+;; The cloned entry has no incoming phi arguments. Reject a Wasm entry with an internal predecessor.
+(def- xa-fs-p3-inl-entry-backedge-p (blks i n entry)
+  (if (fx>= i n) nil
+    (let* ((tm (xa-air-blk-term (vec-ref blks i))) (op (str (xa-air-term-op tm))) (as (xa-air-term-args tm)))
+      (or (and (equal op "jump") (equal (nth 1 (car as)) entry))
+          (and (equal op "br") (or (equal (nth 1 (nth 1 as)) entry) (equal (nth 1 (nth 2 as)) entry)))
+          (xa-fs-p3-inl-entry-backedge-p blks (fx+ i 1) n entry)))))
+
+;; Return whether the function's entry is reached only from its ABI boundary.
+(def- xa-fs-p3-inl-abi-entry-p (fn)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (not (xa-fs-p3-inl-entry-backedge-p blks 0 (vec-len blks) (xa-air-blk-name (vec-ref blks 0))))))
+
+;; Select eligible `def-` inlining candidates, using the call-cost and a Wasm single-site allowance.
+(def- xa-fs-p3-inl-pick-cands (nms fm cm sm priv-set addr-set rec-set wabi opt-size cands)
   (if (null nms)
     cands
     (let* ((nm (car nms)) (fn (get fm nm)) (st (get sm nm))
@@ -1197,12 +1232,19 @@
            (nr (xa-list-len (xa-air-fn-rets fn)))
            (callee-sz (fx+ (fx+ (fx* ni 4) (fx* nb 8)) (if has-c 12 4)))
            (call-cost (fx+ (fx+ 6 (fx* np 3)) (fx* nr 2)))
-           (os-ok (and opt-size (fx<= nb 8) (fx<= ni 64)
-                       (<= (* (fx- sites 1) callee-sz) (* sites call-cost))))
+           (abi (if wabi (get wabi nm) nil))
+           (os-ok (and opt-size
+                       (if wabi
+                         (and (car abi) (xa-fs-p3-inl-abi-entry-p fn)
+                              (if (fx= sites 1) (and (fx<= nb 16) (fx<= ni 96))
+                                (and (not has-c) (fx<= nb 4) (fx<= ni 12)
+                                     (<= (* (fx- sites 1) (fx+ (fx* ni 3) (fx* nb 4))) (* sites call-cost)))))
+                         (and (fx<= nb 8) (fx<= ni 64)
+                              (<= (* (fx- sites 1) callee-sz) (* sites call-cost))))))
            (ok (and (has priv-set nm) (not (has addr-set nm)) (not (has rec-set nm))
-                    (not (has skip-set nm)) (not has-al) (fx> sites 0) (fx<= nr 2) os-ok)))
-      (xa-fs-p3-inl-pick-cands (cdr nms) fm cm sm priv-set addr-set rec-set skip-set opt-size
-        (if ok (put cands nm (list fn ni callee-sz)) cands)))))
+                    (not has-al) (fx> sites 0) (fx<= nr 2) os-ok)))
+      (xa-fs-p3-inl-pick-cands (cdr nms) fm cm sm priv-set addr-set rec-set wabi opt-size
+        (if ok (put cands nm (list fn ni callee-sz (cdr abi))) cands)))))
 
 ;; Substitute variable operands using `sub-m` (for entry parameters) and prefix all other SSA vars with `pfx`.
 (def- xa-fs-p3-inl-ren-op (o sub-m pfx)
@@ -1275,7 +1317,7 @@
       (xa-fs-p3-inl-dsts-to-params (cdr ds) (cons (list (xa-air-v-dst-name d) (xa-air-v-param-type d)) acc)))))
 
 ;; Find first eligible `call.rt` index in `iv[i..n)` within `budget` and caller/callee compatibility, or `-1`.
-(def- xa-fs-p3-inl-find-site (caller-fn iv i n cands budget opt-size caller-nv)
+(def- xa-fs-p3-inl-find-site (caller-fn iv i n cands budget widths caller-nv)
   (if (fx>= i n)
     -1
     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
@@ -1285,11 +1327,13 @@
           (if (and (not (null ce)) (not (equal cn (xa-air-fn-name caller-fn)))
                    (fx<= (nth 1 ce) budget)
                    (xa-fs-p3-inl-compat-p caller-fn (nth 0 ce))
-                   ;; Spill-avoidance guard at -Os: avoid bloating already-high register pressure callers.
-                   (or (not opt-size) (fx<= (fx+ caller-nv (nth 1 ce)) 96)))
+                   (if widths
+                     (xa-fs-p3-inl-w32-args-ok-p (cdr (xa-air-inst-args ins)) (nth 3 ce) widths)
+                     ;; Native register-pressure guard; Wasm uses virtual locals and the byte-size gate.
+                     (fx<= (fx+ caller-nv (nth 1 ce)) 96)))
             i
-            (xa-fs-p3-inl-find-site caller-fn iv (fx+ i 1) n cands budget opt-size caller-nv)))
-        (xa-fs-p3-inl-find-site caller-fn iv (fx+ i 1) n cands budget opt-size caller-nv)))))
+            (xa-fs-p3-inl-find-site caller-fn iv (fx+ i 1) n cands budget widths caller-nv)))
+        (xa-fs-p3-inl-find-site caller-fn iv (fx+ i 1) n cands budget widths caller-nv)))))
 
 ;; Slice vector `iv[lo..hi)` into a new vector.
 (def- xa-fs-p3-vec-slice (iv lo hi acc)
@@ -1306,17 +1350,17 @@
 
 ;; Inline all eligible `call.rt` sites inside one block worklist `work` using O(M) `lo` index tracking (zero O(K*M) slicing).
 ;; Each worklist item is `(list blk-id blk-name blk-params iv lo term attrs)`.
-(def- xa-fs-p3-inl-blk-work (caller-fn work cands opt-size caller-nv next-id cnt budget blks-rev chg)
+(def- xa-fs-p3-inl-blk-work (caller-fn work cands widths caller-nv next-id cnt budget blks-rev chg)
   (if (null work)
     (list blks-rev next-id cnt budget chg)
     (let* ((it (car work)) (rest (cdr work))
            (bid (nth 0 it)) (bnm (nth 1 it)) (bps (nth 2 it)) (iv (nth 3 it))
            (lo (nth 4 it)) (tm (nth 5 it)) (attrs (nth 6 it))
            (ni (vec-len iv))
-           (idx (xa-fs-p3-inl-find-site caller-fn iv lo ni cands budget opt-size caller-nv)))
+           (idx (if (or (not widths) (fx> budget 0)) (xa-fs-p3-inl-find-site caller-fn iv lo ni cands budget widths caller-nv) -1)))
       (if (fx< idx 0)
         (let ((final-iv (if (fx= lo 0) iv (xa-fs-p3-vec-slice iv lo ni nil))))
-          (xa-fs-p3-inl-blk-work caller-fn rest cands opt-size caller-nv next-id cnt budget
+          (xa-fs-p3-inl-blk-work caller-fn rest cands widths caller-nv next-id cnt budget
             (cons (xa-air-mk-blk bid bnm bps final-iv tm attrs) blks-rev) chg))
         (let* ((ins (vec-ref iv idx))
                (args (xa-air-inst-args ins))
@@ -1340,8 +1384,8 @@
                (nid1 (cdr cr))
                (cont-item (list nid1 cont-nm (xa-fs-p3-inl-dsts-to-params ds nil)
                             iv (fx+ idx 1) tm (xa-fs-p3-strip-loop-hdr attrs nil))))
-          (xa-fs-p3-inl-blk-work caller-fn (cons cont-item rest) cands opt-size (fx+ caller-nv cni)
-            (fx+ nid1 1) (fx+ cnt 1) (fx- budget cni)
+          (xa-fs-p3-inl-blk-work caller-fn (cons cont-item rest) cands widths (fx+ caller-nv cni)
+            (fx+ nid1 1) (fx+ cnt 1) (fx- budget (if widths (fx+ cni (vec-len cblks)) cni))
             (xa-rev-prepend cloned (cons pre-blk blks-rev)) t))))))
 
 ;; Build initial O(M) inlining worklist from `blks[i..n)`.
@@ -1354,21 +1398,25 @@
                     (xa-air-blk-insts b) 0 (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
 ;; Apply cost-gated inlining across all blocks of one caller function `fn`, rebuilding valtbl/blkidx only on change.
-(def- xa-fs-p3-inl-one-fn (fn cands opt-size)
+(def- xa-fs-p3-inl-one-fn (fn cands widths)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
          (caller-nv (if (mapp (xa-air-fn-valtbl fn)) (map-len (xa-air-fn-valtbl fn)) 0))
          (work (xa-fs-p3-inl-init-work blks 0 nb nil))
-         (r (xa-fs-p3-inl-blk-work fn work cands opt-size caller-nv nb 0 512 nil nil)))
+         (r (xa-fs-p3-inl-blk-work fn work cands widths caller-nv nb 0 512 nil nil)))
     (if (not (nth 4 r))
       fn
       (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (reverse (nth 0 r)))))))
 
 ;; Apply `xa-fs-p3-inl-one-fn` across every function in `fns`.
-(def- xa-fs-p3-inl-fns (fns cands opt-size acc chg)
+(def- xa-fs-p3-inl-fns (fns cands wabi sm acc chg)
   (if (null fns)
     (cons (reverse acc) chg)
-    (let* ((f0 (car fns)) (f1 (xa-fs-p3-inl-one-fn f0 cands opt-size)))
-      (xa-fs-p3-inl-fns (cdr fns) cands opt-size (cons f1 acc) (or chg (not (eq f1 f0)))))))
+    (let* ((f0 (car fns)) (nm (xa-air-fn-name f0))
+           (widths (if wabi (if (xa-fs-p3-inl-abi-entry-p f0)
+                               (xa-fs-p3-inl-w32-entry (xa-air-fn-params f0) (cdr (get wabi nm)) (map)) (map)) nil))
+           ;; Removing a call can change whether the caller commits its Wasm shadow frame.
+           (f1 (if (and wabi (nth 2 (get sm nm))) f0 (xa-fs-p3-inl-one-fn f0 cands widths))))
+      (xa-fs-p3-inl-fns (cdr fns) cands wabi sm (cons f1 acc) (or chg (not (eq f1 f0)))))))
 
 ;; Return `(cons elem-sym mut-p)` when `ty` is `(ptr scalar [mut])` OR `(ptr S [mut])` for declared struct `S` in `stbl`.
 (def xa-fs-p3-ptr-ty-info-stbl (ty stbl)
@@ -1458,11 +1506,11 @@
              (fm (nth 0 ix)) (cm (nth 1 ix)) (em (nth 2 ix)) (sm (nth 3 ix)) (nms (nth 4 ix))
              (scc (xa-fs-p3-tarjan-scc nms em))
              (rec-set (xa-fs-p3-cyclic-node-set (nth 0 scc) em (map)))
-             (skip-set (if is-wasm (xa-fs-p3-w32-narrow-set leaves (map)) (map)))
-             (cands (xa-fs-p3-inl-pick-cands nms fm cm sm priv-set addr-set rec-set skip-set opt-size (map))))
+             (wabi (if is-wasm (xa-fs-p3-inl-w32-abi leaves (map)) nil))
+             (cands (xa-fs-p3-inl-pick-cands nms fm cm sm priv-set addr-set rec-set wabi opt-size (map))))
         (if (fx= (map-len cands) 0)
           (list lmod leaves nil)
-          (let ((ir (xa-fs-p3-inl-fns fns0 cands opt-size nil nil)))
+          (let ((ir (xa-fs-p3-inl-fns fns0 cands wabi sm nil nil)))
             (if (not (cdr ir))
               (list lmod leaves nil)
               (let* ((fns1 (car ir))

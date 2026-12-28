@@ -212,6 +212,7 @@
       "tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln"
       "tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln"
       "tests/multi_target/wasm32/wasm32_leaf_size_test.aln"
+      "tests/multi_target/wasm32/wasm32_leaf_inline_test.aln"
       "tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln"
       "tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln"
     ))

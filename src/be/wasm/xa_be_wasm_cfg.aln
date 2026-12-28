@@ -2743,6 +2743,47 @@
               (if (not (cdr asgn))
                 (cons body-rev nil)
                 (cons (xa-be-wasm-clr-rewrite body-rev np (car asgn) nil) (car asgn))))))))))
+;; Normalize freestanding tokens for the shared structured liveness scan only. Each relocation is
+;; a single LEB immediate; placeholder zero has the same extent in the token stream.
+(def- xa-fs-wasm-clr-view (xs acc)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)))
+      (cond ((not (pairp x)) (xa-fs-wasm-clr-view (cdr xs) (cons x acc)))
+            ((eq (car x) 'lc) (xa-fs-wasm-clr-view (cdr xs) (cons (cons 'loc (cdr x)) acc)))
+            ((member (car x) '(r-fn r-chk r-trap r-sp r-sp-root r-mem)) (xa-fs-wasm-clr-view (cdr xs) (cons 0 acc)))
+            (t nil)))))
+
+;; Apply colors only to virtual locals, leaving relocations and raw immediates untouched.
+(def- xa-fs-wasm-clr-rewrite (xs colors acc)
+  (if (null xs) (reverse acc)
+    (let* ((x (car xs)) (c (if (and (pairp x) (eq (car x) 'lc)) (get colors (nth 2 x)) nil)))
+      (xa-fs-wasm-clr-rewrite (cdr xs) colors (cons (if (null c) x (list 'lc (nth 1 x) c)) acc)))))
+
+;; Reuse same-type slots across structured branches and loops. Never color onto parameters.
+;; The virtual-local cap bounds interval and loop comparisons on unusually large bodies.
+(def- xa-fs-wasm-clr (toks np vts)
+  (let ((n (vec-len vts)))
+    (if (or (fx< n 2) (fx> n 256) (xa-stage0-p)) toks
+      (let ((xs (xa-fs-wasm-clr-view toks nil)) (d0 (if (fx<= n 60) 0 (map))))
+        (if (null xs) toks
+          (let* ((sc (xa-be-wasm-clr-scan-d xs np n 0 (list (list 0 -1 d0 nil 'top 'top nil)) d0 nil nil (i64-vec-make (fx* n 3) -1)))
+                 (by-vt (cdr (xa-be-wasm-clr-group-ivs-d (xa-air-opt-licm-vec-to-list vts (fx- n 1) nil) 0 np (cdr sc) (car sc) 0 (map))))
+                 (r (xa-be-wasm-clr-assign-aff '(126 127 124 125 123) by-vt nil (map) (map) (car sc) np (map) nil)))
+            (if (cdr r) (xa-fs-wasm-clr-rewrite toks (car r) nil) toks)))))))
+
+;; A zero extension is shorter than materializing a full-width mask and also consumes only i32.
+(def xa-fs-wasm-and32-src (args dt fx)
+  (and (get fx "size") (equal dt "i64")
+       (cond ((equal (nth 1 args) '(imm-i 4294967295)) (car args))
+             ((equal (car args) '(imm-i 4294967295)) (nth 1 args)) (t nil))))
+
+;; Resolve trap scopes before coloring: their late frame restores also read virtual locals.
+(def xa-fs-wasm-leaf-diet-sized (np vts-rev dot-base size-p xs prefix trap returns-p)
+  (let ((toks (xa-fs-wasm-leaf-diet xs prefix trap returns-p)))
+    (if (not size-p) toks
+      (xa-fs-wasm-clr (xa-fs-wasm-dse-fix-pub toks np) np
+        (xa-air-list-to-vec (reverse (if (null dot-base) vts-rev (cons 123 (cons 123 vts-rev)))))))))
+
 ;; Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
 (def- xa-be-wasm-clr-compose-lmap (cmap lmap np)
   (map-fold
