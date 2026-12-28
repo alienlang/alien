@@ -749,7 +749,7 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 ## 5. Frozen Native Host Adapters & Hot-Reload Security (`ext/touch/`)
 
 ### 5.1 iOS Host Adapter (`ext/touch/ios/`)
-- **`am_ios_reconciler.c`**: C11 host for the two-pass `AMBP v1` validator, whose tree logic is Typed Alien-S (`lib/touch/am_ios_leaf_s.aln`) (including paired `TEXT_FIELD` `(PROP_TEXT, PROP_TEXT_REV)` check) and shadow registry (main root, presentation-stack roots, parent/child pointers, cycles, depth `<= 256`).
+- **`am_ios_reconciler.c`**: C11 host for the two-pass `AMBP v1` validator, whose tree logic is Typed Alien-S (`lib/touch/am_ios_leaf_s.aln`) (including paired `TEXT_FIELD` `(PROP_TEXT, PROP_TEXT_REV)` check, shadow registry with main root, presentation-stack roots, parent/child pointers, cycles and depth `<= 256`, plus publication, discard, pass-2 op dispatch and array reserve bounds). C still owns allocation, the callback sequence and freeing the child arrays publication retires.
   - Includes stable `AmHandleRegistry[64]` with Pass 2 `apply_in_progress` / `deferred_destroy` guard and `AMUIKitOps` vtable dispatcher; executed live on Linux under `-Wall -Wextra -Werror -fsanitize=address,undefined` via `AMUIKitMockRuntime.c`.
 - **`AMUIKitHost.h` / `AMUIKitHost.m`** (`-fobjc-arc`): Thin UIKit implementation of `AMUIKitOps` (`#if defined(ALIEN_TOUCH_IOS_SHIM)` takes explicit precedence over `#elif defined(__APPLE__)`).
   - Cross-compiled on Linux with `clang --target=arm64-apple-ios17.0 -DALIEN_TOUCH_IOS_SHIM -fobjc-arc -c` to `Mach-O 64-bit arm64` `.o` (**shim-compiled, not Apple SDK-linked**).
