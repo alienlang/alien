@@ -1,0 +1,53 @@
+;;; tests/media/webp_vp8/golden_mods/budget_lpf_vp8_helpers.aln -- Partition 0, LPF wrap, golden, and tile check helpers for budget_lpf_vp8.
+
+(module webp_vp8.golden_mods.budget_lpf_vp8_helpers
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_tile :as vt)
+  (import webp_vp8.build :only (BoolEnc encode-mb-i16-mode check yuv-to-rgba-op))
+  (import webp_vp8.golden_mods.alph_blend :only (fnv32))
+  (export m2f-enc-mbs m2f-lpf-wrap-hash m2f-check-golden m2f-tile-ok?)
+
+  ;; Encodes n alternating I16x16 macroblock modes into a Partition 0 BoolEnc.
+  (def m2f-enc-mbs ((e BoolEnc) (n i64)) -> BoolEnc
+    (if (fx<= n 0) e (m2f-enc-mbs (encode-mb-i16-mode e (fxand n 3) (fxand (fxshr n 1) 3)) (fx- n 1))))
+
+  ;; Deterministic plane initializer for direct flt=20 mode=7 LPF wrap regression tests.
+  (def- m2f-lpf-fill-pat ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) v (m2f-lpf-fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) (fxshr i 4)) 255)) (fx+ i 1) n)))
+
+  ;; Deterministic 4-MB LPF metadata initializer for direct flt=20 mode=7 wrap regression tests.
+  (def- m2f-lpf-fill-meta ((v !u8-vec) (i i64) (n i64) (lvl i64) (il i64) (hev i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (m2f-lpf-fill-meta (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v i lvl) (fx+ i 1) il) (fx+ i 2) hev) (fx+ i 3) 0)
+                         (fx+ i 4) n lvl il hev)))
+
+  ;; Runs direct whole-plane LPF (flt=20 mode=7) on a 2x2 MB plane and returns FNV-32 hash.
+  (def m2f-lpf-wrap-hash ((is-y i64) (lvl i64) (il i64) (hev i64)) -> i64
+    (let* ((sz (if (fx= is-y 1) 1024 256))
+           ((pl0 !u8-vec) (m2f-lpf-fill-pat (u8-vec-make sz 0) 0 sz))
+           ((m0 u8-vec) (m2f-lpf-fill-meta (u8-vec-make 16 0) 0 16 lvl il hev))
+           ((pl1 !u8-vec) (u8-vec-png-unfilter-row 20 7 pl0 is-y m0 2 m0 2 0)))
+      (fnv32 pl1 0 sz 2166136261)))
+
+  ;; Helper: verifies webp-decode succeeds with exact dimensions, pinned libwebp FNV-32 hash, and YUV+RGBA parity.
+  (def m2f-check-golden ((wbytes str) (exp-w i64) (exp-h i64) (exp-hash i64) (label str)) -> i64 !io
+    (check (match (webp/webp-decode wbytes)
+             ((res/Ok im)
+              (let ((px (img/image-bytes im)))
+                (and (fx= (img/image-width im) exp-w) (fx= (img/image-height im) exp-h)
+                     (fx= (fnv32 px 0 (u8-vec-len px) 2166136261) exp-hash)
+                     (match (vd/vp8-decode-yuv-limits wbytes 20 (len wbytes) 16383 16383 8388608 33554432)
+                       ((res/Ok yuv) (u8-vec-eq-range px 0 (yuv-to-rgba-op yuv) 0 (u8-vec-len px)))
+                       ((res/Err _) nil)))))
+             ((res/Err _) nil))
+           label))
+
+  ;; Verifies vp8-decode-yuv-prefix tile path matches expected libwebp FNV-32 hash.
+  (def m2f-tile-ok? ((raw str) (end i64) (rows i64) (exp-hash i64)) -> bool
+    (match (vt/vp8-decode-yuv-prefix raw 20 end rows t 1000000)
+      ((res/Ok pr) (let ((rg (yuv-to-rgba-op (car pr)))) (fx= (fnv32 rg 0 (u8-vec-len rg) 2166136261) exp-hash)))
+      ((res/Err _) nil)))
+)

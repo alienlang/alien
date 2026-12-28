@@ -1,0 +1,38 @@
+;;; tests/media/exif/orientation_mods/parity_matrix.aln -- Shape, stride-aliasing, and exact-end D4 parity sweeps.
+
+(module exif.orientation_mods.parity_matrix
+  (export test-d4-exhaustive-parity)
+  (import exif.fixtures :only (mk-padded-frame mk-exact-end-frame))
+  (import exif.orientation_mods.parity_verify :only (test-d4-matrix-oris))
+
+  ;; Runs all 3 packed channel counts (1, 3, 4) for one shape (w, h) with both padded and tight buffers.
+  (def- test-d4-matrix-shape ((w i64) (h i64) (errs (list str))) -> (list str)
+    (let* ((e1 (test-d4-matrix-oris (mk-padded-frame w h 'gray8 1 13 11) w h 'gray8 1 "pad" 1 errs))
+           (e2 (test-d4-matrix-oris (mk-padded-frame w h 'rgb8 3 13 11) w h 'rgb8 3 "pad" 1 e1))
+           (e3 (test-d4-matrix-oris (mk-padded-frame w h 'rgba8 4 13 11) w h 'rgba8 4 "pad" 1 e2))
+           (e4 (test-d4-matrix-oris (mk-padded-frame w h 'gray8 1 0 0) w h 'gray8 1 "tight" 1 e3))
+           (e5 (test-d4-matrix-oris (mk-padded-frame w h 'rgb8 3 0 0) w h 'rgb8 3 "tight" 1 e4))
+           (e6 (test-d4-matrix-oris (mk-padded-frame w h 'rgba8 4 0 0) w h 'rgba8 4 "tight" 1 e5)))
+      e6))
+
+  ;; Runs exhaustive D4 parity across odd, tile-crossing, tight, padded, exact-end, and 1K-aliased-stride shapes.
+  (def test-d4-exhaustive-parity ((errs (list str))) -> (list str)
+    (let* ((e1 (test-d4-matrix-shape 1 1 errs))
+           (e2 (test-d4-matrix-shape 1 35 e1))
+           (e3 (test-d4-matrix-shape 35 1 e2))
+           (e4 (test-d4-matrix-shape 31 33 e3))
+           (e5 (test-d4-matrix-shape 32 32 e4))
+           (e6 (test-d4-matrix-shape 33 65 e5))
+           (e7 (test-d4-matrix-shape 65 33 e6))
+           (e8 (test-d4-matrix-shape 1 65 e7))
+           (e9 (test-d4-matrix-shape 65 1 e8))
+           ;; 1024-byte-aligned stride triggers the L1D-alias-avoidance tw=16 tile path.
+           (e10 (test-d4-matrix-oris (mk-padded-frame 19 17 'gray8 1 9 (fx- 1024 19)) 19 17 'gray8 1 "alias1k" 1 e9))
+           (e11 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgb8 3 9 (fx- 1024 57)) 19 17 'rgb8 3 "alias1k" 1 e10))
+           (e12 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgba8 4 9 (fx- 1024 76)) 19 17 'rgba8 4 "alias1k" 1 e11))
+           ;; Exact-end padded & offset buffers covering the ch=3 smax == slen-4 / slen-3 fencepost and 1K-alias tight end.
+           (e13 (test-d4-matrix-oris (mk-exact-end-frame 4 4 'rgb8 3 13 11 0) 4 4 'rgb8 3 "end0" 1 e12))
+           (e14 (test-d4-matrix-oris (mk-exact-end-frame 4 4 'rgb8 3 13 11 1) 4 4 'rgb8 3 "end1" 1 e13))
+           (e15 (test-d4-matrix-oris (mk-exact-end-frame 17 13 'rgb8 3 7 0 0) 17 13 'rgb8 3 "offtight" 1 e14))
+           (e16 (test-d4-matrix-oris (mk-exact-end-frame 19 17 'rgb8 3 9 (fx- 1024 57) 0) 19 17 'rgb8 3 "a1kend" 1 e15)))
+      e16)))

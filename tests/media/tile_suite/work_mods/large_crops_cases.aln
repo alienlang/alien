@@ -1,0 +1,58 @@
+;;; tests/media/tile_suite/work_mods/large_crops_cases.aln -- 48MP crop and scratch-cap checks for tile_suite.work.
+
+(module tile_suite.work_mods.large_crops_cases
+  (export test-48mp-and-scratch-caps)
+  (import deflate :as defl)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check check-err make-raw-png png-chunk repeat-byte unwrap-ok))
+  (import tile_suite.fixtures :only (build-custom-jpeg))
+  (import tile_suite.work_mods.large_crops_zlib :only (make-zero-zlib))
+
+  ;; Prepends k copies of chunk s onto acc.
+  (def- prepend-n ((s str) (k i64) (acc (list str))) -> (list str)
+    (if (fx<= k 0) acc (prepend-n s (fx- k 1) (cons s acc))))
+
+  ;; Tests 48MP (8000x6000) 512x512 crop for BOTH Baseline JPEG and PNG under 16 MiB scratch + near-cap/1-under + 16,384 IDATs.
+  (def test-48mp-and-scratch-caps () -> i64 (!io)
+    (let ((lim16 (mt/tile-default-limits)))
+      ;; 1. 48MP (8000x6000) Baseline 4:2:0 JPEG: 500x375 = 187,500 MCUs, 6 blocks/MCU, 12 zero bits/MCU = 281,250 B!
+      (let* ((ent48 (repeat-byte 0 281250))
+             (jpg48 (build-custom-jpeg 192 8000 6000 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                       0 nil -1 ent48 (cat (bytes-byte 255) (bytes-byte 217))))
+             (fr (unwrap-ok (mt/media-decode-region jpg48 3744 2744 512 512 lim16) "48MP JPEG 512x512"))
+             (exact-cap (mt/tile-jpeg-scratch-bytes 8000 2))
+             (lim-exact (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 exact-cap 536870912 nil))
+             (lim-under (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- exact-cap 1) 536870912 nil)))
+        (check (and (fx= (mf/frame-width fr) 512) (fx= (mf/frame-height fr) 512)
+                    (eq (mf/frame-format fr) 'rgb8)) "48MP JPEG dims/fmt")
+        (check (fx<= exact-cap 16777216) "48MP JPEG scratch <= 16 MiB")
+        (unwrap-ok (mt/media-decode-region jpg48 3744 2744 512 512 lim-exact) "48MP JPEG exact cap")
+        (check-err (mt/media-decode-region jpg48 3744 2744 512 512 lim-under) "48MP JPEG 1-under cap"))
+      ;; 2. 48MP (8000x6000) Gray8 PNG: 6000 * 8001 = 48,006,000 filtered zero bytes!
+      (let* ((z48 (make-zero-zlib 48006000))
+             (png48 (make-raw-png 8000 6000 8 0 0 (list (png-chunk "IDAT" z48))))
+             (fr (unwrap-ok (mt/media-decode-region png48 3744 2744 512 512 lim16) "48MP PNG 512x512"))
+             (exact-cap (mt/tile-png-scratch-bytes 8000 1 1))
+             (lim-exact (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 exact-cap 536870912 nil))
+             (lim-under (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- exact-cap 1) 536870912 nil)))
+        (check (and (fx= (mf/frame-width fr) 512) (fx= (mf/frame-height fr) 512)
+                    (eq (mf/frame-format fr) 'gray8)) "48MP PNG dims/fmt")
+        (check (fx= (u8-vec-ref (mf/frame-buffer fr 0) 0) 0) "48MP PNG pixel 0")
+        (check (fx<= exact-cap 16777216) "48MP PNG scratch <= 16 MiB")
+        (unwrap-ok (mt/media-decode-region png48 3744 2744 512 512 lim-exact) "48MP PNG exact cap")
+        (check-err (mt/media-decode-region png48 3744 2744 512 512 lim-under) "48MP PNG 1-under cap"))
+      ;; 3. 16,384-span fragmented IDAT near-cap acceptance, 1-under refusal, and 16,385-span refusal
+      (let* ((z1 (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 42)) 1))
+             (empty-idat (png-chunk "IDAT" ""))
+             (idats-16384 (cons (png-chunk "IDAT" z1) (prepend-n empty-idat 16383 nil)))
+             (p-16384 (make-raw-png 1 1 8 0 0 idats-16384))
+             (p-16385 (make-raw-png 1 1 8 0 0 (cons empty-idat idats-16384)))
+             (sc-cap (mt/tile-png-scratch-bytes 1 1 16384))
+             (lim-ok (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 sc-cap 536870912 nil))
+             (lim-bad (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- sc-cap 1) 536870912 nil)))
+        (unwrap-ok (mt/media-decode-region p-16384 0 0 1 1 lim-ok) "16384 IDAT exact cap")
+        (check-err (mt/media-decode-region p-16384 0 0 1 1 lim-bad) "16384 IDAT 1-under cap")
+        (check-err (mt/media-decode-region p-16385 0 0 1 1 lim16) "16385 IDAT rejected")))
+    0)
+)

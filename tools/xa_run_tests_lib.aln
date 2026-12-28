@@ -1367,6 +1367,14 @@
       "tests/media/wasm_parity/probes_mods/fixtures_images.aln"
       "tests/media/wasm_parity/simd_mods/parity_js.aln"
       "tests/media/wasm_parity/simd_mods/parity_run.aln"
+      "tests/media/exif/orientation_mods/parity_matrix.aln"
+      "tests/media/exif/orientation_mods/parity_verify.aln"
+      "tests/media/tile_suite/work_mods/large_crops_cases.aln"
+      "tests/media/tile_suite/work_mods/large_crops_zlib.aln"
+      "tests/media/webp_anim_enc_mods/boundaries_refusals_cum_dur.aln"
+      "tests/media/webp_anim_enc_mods/boundaries_refusals_refusals.aln"
+      "tests/media/webp_vp8/golden_mods/budget_lpf_vp8_cases.aln"
+      "tests/media/webp_vp8/golden_mods/budget_lpf_vp8_helpers.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

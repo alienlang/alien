@@ -1,0 +1,62 @@
+;;; tests/media/exif/orientation_mods/parity_verify.aln -- Exact D4 pixel comparison and single-orientation checks.
+
+(module exif.orientation_mods.parity_verify
+  (export test-d4-matrix-oris)
+  (import result :as res)
+  (import media_exif_geom :as eg)
+  (import media_frame :as mf)
+  (import exif.fixtures :only (chk))
+
+  ;; Compares ch bytes at sb[soff..] and db[doff..] with zero heap allocation.
+  (def- px-bytes-eq? ((sb u8-vec) (soff i64) (db u8-vec) (doff i64) (c i64) (ch i64)) -> bool
+    (cond
+      ((fx>= c ch) t)
+      ((fx= (u8-vec-ref sb (fx+ soff c)) (u8-vec-ref db (fx+ doff c)))
+       (px-bytes-eq? sb soff db doff (fx+ c 1) ch))
+      (t nil)))
+
+  ;; Verifies every pixel byte of dst against eg/d4-map-x and eg/d4-map-y over src with zero allocation.
+  (def- verify-d4-exact ((sb u8-vec) (soff i64) (sstride i64) (sw i64) (sh i64)
+                         (db u8-vec) (dstride i64) (dw i64) (dh i64)
+                         (ori i64) (ch i64) (dx i64) (dy i64)) -> bool
+    (cond
+      ((fx>= dy dh) t)
+      ((fx>= dx dw) (verify-d4-exact sb soff sstride sw sh db dstride dw dh ori ch 0 (fx+ dy 1)))
+      (t
+       (let* ((sx (eg/d4-map-x sw sh ori dx dy))
+              (sy (eg/d4-map-y sw sh ori dx dy))
+              (sp (fx+ soff (fx+ (fx* sy sstride) (fx* sx ch))))
+              (dp (fx+ (fx* dy dstride) (fx* dx ch))))
+         (if (px-bytes-eq? sb sp db dp 0 ch)
+           (verify-d4-exact sb soff sstride sw sh db dstride dw dh ori ch (fx+ dx 1) dy)
+           nil)))))
+
+  ;; Checks frame-orient across orientations 1..8 for one (w, h, fmt, ch, off, pad) against eg/d4-map-x/y.
+  (def test-d4-matrix-oris ((f mf/Frame) (w i64) (h i64) (fmt sym) (ch i64)
+                            (tag-pfx str) (ori i64) (errs (list str))) -> (list str)
+    (if (fx> ori 8)
+      errs
+      (let* ((fl (mf/frame-default-limits))
+             (pl (mf/pipeline-default-limits))
+             (dw (eg/d4-dst-w w h ori))
+             (dh (eg/d4-dst-h w h ori))
+             (dstride (fx* dw ch))
+             (tag (cat tag-pfx "-" (str fmt) "-" (str w) "x" (str h) "-o" (str ori)))
+             (e1 (match (mf/frame-orient f ori fl pl)
+                   ((res/Err m) (chk nil (cat tag ":" m) errs))
+                   ((res/Ok out)
+                    (let* ((sp0 (mf/frame-plane f 0))
+                           (op0 (mf/frame-plane out 0))
+                           (sb (mf/frame-buffer f (mf/plane-slot sp0)))
+                           (db (mf/frame-buffer out 0))
+                           (layout-ok (and (fx= (mf/frame-width out) dw)
+                                           (fx= (mf/frame-height out) dh)
+                                           (fx= (mf/plane-offset op0) 0)
+                                           (fx= (mf/plane-row-stride op0) dstride)
+                                           (fx= (u8-vec-len db) (fx* dstride dh))
+                                           (not (eq sb db))))
+                           (px-ok (and layout-ok
+                                       (verify-d4-exact sb (mf/plane-offset sp0) (mf/plane-row-stride sp0)
+                                                        w h db dstride dw dh ori ch 0 0))))
+                      (chk px-ok tag errs))))))
+        (test-d4-matrix-oris f w h fmt ch tag-pfx (fx+ ori 1) e1)))))
