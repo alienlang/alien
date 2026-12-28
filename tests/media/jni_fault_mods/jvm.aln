@@ -1,0 +1,104 @@
+;;; tests/media/jni_fault_mods/jvm.aln -- The JVM side of jni_fault_driver.aln: the 11 JNI
+;;; function table entries the bridge calls, each with every outcome it can produce, and the
+;;; code that installs them at their specification slots.
+
+(module jni_fault_mods.jvm
+  (import jni_paths)
+  (import mock_jni :as mj)
+  (import jni_fault_mods.support :only (o-pending o-unchecked o-live-refs o-exact o-data-len o-ints-len o-preview
+                                        arg-ints enter ref-slot ref-index live-ref-p need-ref need-range ref-result
+                                        void-result ints-text span-sum ctext fill-seq k-heap span-live-p))
+  (export jm-exception-check jm-find-class jm-throw-new jm-delete-local-ref jm-get-array-length jm-new-object-array
+          jm-set-object-array-element jm-new-byte-array jm-get-byte-array-region jm-set-byte-array-region
+          jm-set-int-array-region install)
+
+  ;; JNI table entries.
+  (def jm-exception-check ((c int)) -> i64 !ffi (progn (s! c (o-unchecked) 0) (g c (o-pending))))
+  (def jm-find-class ((c int) (name int)) -> int !ffi
+    (progn (enter c "FindClass") (tr c (cat " FindClass " (ctext name))) (ref-result c 0)))
+  (def jm-throw-new ((c int) (cls int) (msg int)) -> i64 !ffi
+    (progn
+      (enter c "ThrowNew") (s! c (o-unchecked) 2)
+      (need-ref c cls)
+      (if (and (fx>= (string-find (ctext msg) "must have length" 0) 0) (fx>= (g c (o-ints-len)) (g c (o-exact))))
+        (bad c "rejected an int array of sufficient length")
+        nil)
+      (tr c (cat " ThrowNew " (str cls) " \"" (ctext msg) "\""))
+      (let ((k (pick c 3)))
+        (if (fx= k 1) nil (s! c (o-pending) 1))
+        (tr c
+          (cat "->"
+            (cond
+              ((fx= k 0) "0")
+              ((fx= k 1) "-1")
+              (t "-1!"))
+            ";"))
+        (if (fx= k 0) 0 -1))))
+  (def jm-delete-local-ref ((c int) (r int)) -> i64 !ffi
+    (progn
+      (tr c (cat " DeleteLocalRef " (str r) ";"))
+      (if (and (fx>= (ref-index c r) 0) (live-ref-p c r))
+        (progn (s! c (ref-slot (ref-index c r)) 0) (add! c (o-live-refs) -1))
+        (bad c "DeleteLocalRef of a dead reference"))))
+  ;; Lengths of the output int array: exactly what AlienMedia.kt allocates, one short, and spare room. Lengths of the data
+  ;; array: ordinary, one byte, empty, negative and one above the limit. Either call can also raise an exception.
+  (def jm-get-array-length ((c int) (a int)) -> i64 !ffi
+    (progn
+      (enter c "GetArrayLength") (need-ref c a)
+      (let* ((ints (= a (arg-ints))) (full (if ints (g c (o-exact)) 5)) (k (pick c (if ints 7 6)))
+             (n (cond ((fx= k 1) 0) ((fx= k 2) -1) ((fx= k 3) 67108865)
+                      ((fx= k 4) (if ints (fx- full 1) 1)) ((fx= k 6) (fx+ full 1)) (t full))))
+        (if (fx= k 5) (s! c (o-pending) 1) (s! c (if ints (o-ints-len) (o-data-len)) n))
+        (tr c (cat " GetArrayLength " (str a) "->" (str n) (if (fx= k 5) "!" "") ";"))
+        n)))
+  (def jm-new-object-array ((c int) (n i64) (cls int) (init int)) -> int !ffi
+    (progn (enter c "NewObjectArray") (need-ref c cls)
+           (tr c (cat " NewObjectArray " (str n) "," (str cls) "," (str init))) (ref-result c n)))
+  (def jm-set-object-array-element ((c int) (a int) (i i64) (v int)) -> i64 !ffi
+    (progn (enter c "SetObjectArrayElement") (need-ref c a) (need-ref c v) (need-range c a i 1)
+           (tr c (cat " SetObjectArrayElement " (str a) "[" (str i) "]=" (str v))) (void-result c)))
+  (def jm-new-byte-array ((c int) (n i64)) -> int !ffi
+    (progn (enter c "NewByteArray") (tr c (cat " NewByteArray " (str n))) (ref-result c n)))
+  (def jm-get-byte-array-region ((c int) (a int) (off i64) (n i64) (buf int)) -> i64 !ffi
+    (progn
+      (enter c "GetByteArrayRegion") (need-ref c a) (need-range c a off n)
+      (tr c (cat " GetByteArrayRegion " (str a) "," (str off) "," (str n)))
+      (if (span-live-p c buf n (k-heap)) (fill-seq buf 0 (if (fx< n 64) n 64) 1) (bad c "copy into a dead buffer"))
+      (void-result c)))
+  (def jm-set-byte-array-region ((c int) (a int) (off i64) (n i64) (buf int)) -> i64 !ffi
+    (progn
+      (enter c "SetByteArrayRegion") (need-ref c a) (need-range c a off n)
+      (tr c (cat " SetByteArrayRegion " (str a) "," (str off) "," (str n) ",sum="
+                 (if (span-live-p c buf n 0) (str (span-sum buf 0 n 0)) "?")))
+      (if (span-live-p c buf n 0) nil (bad c "copy from a dead buffer"))
+      (void-result c)))
+  (def jm-set-int-array-region ((c int) (a int) (off i64) (n i64) (buf int)) -> i64 !ffi
+    (progn
+      (enter c "SetIntArrayRegion") (need-ref c a) (need-range c a off n)
+      (tr c (cat " SetIntArrayRegion " (str a) "," (str off) "," (str n) ",[" (ints-text buf 0 n "") "]"))
+      (if (and (fx>= (g c (o-preview)) 0)
+               (or (not (fx= n 7)) (not (fx= (ffi-read-u32 buf 24) (g c (o-preview))))))
+        (bad c "extended thumbnail source word") nil)
+      (void-result c)))
+
+  ;; Installs the 11 callbacks at their specification slots. Every other slot stays NULL, so an unexpected call crashes.
+  (def install ((c int)) -> i64 !ffi
+    (let ((v (ffi-ptr-add c 8192)))
+      (ffi-write-ptr c 0 v)
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "FindClass")) (ffi-callback jm-find-class ((c c-ptr) (n c-ptr)) -> c-ptr))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "ThrowNew")) (ffi-callback jm-throw-new ((c c-ptr) (k c-ptr) (m c-ptr)) -> i32))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "DeleteLocalRef")) (ffi-callback jm-delete-local-ref ((c c-ptr) (r c-ptr)) -> void))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "GetArrayLength")) (ffi-callback jm-get-array-length ((c c-ptr) (a c-ptr)) -> i32))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "NewObjectArray"))
+                     (ffi-callback jm-new-object-array ((c c-ptr) (n i32) (k c-ptr) (i c-ptr)) -> c-ptr))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "SetObjectArrayElement"))
+                     (ffi-callback jm-set-object-array-element ((c c-ptr) (a c-ptr) (i i32) (x c-ptr)) -> void))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "NewByteArray")) (ffi-callback jm-new-byte-array ((c c-ptr) (n i32)) -> c-ptr))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "GetByteArrayRegion"))
+                     (ffi-callback jm-get-byte-array-region ((c c-ptr) (a c-ptr) (o i32) (n i32) (b c-ptr)) -> void))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "SetByteArrayRegion"))
+                     (ffi-callback jm-set-byte-array-region ((c c-ptr) (a c-ptr) (o i32) (n i32) (b c-ptr)) -> void))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "SetIntArrayRegion"))
+                     (ffi-callback jm-set-int-array-region ((c c-ptr) (a c-ptr) (o i32) (n i32) (b c-ptr)) -> void))
+      (ffi-write-ptr v (fx* 8 (mj/jni-slot "ExceptionCheck")) (ffi-callback jm-exception-check ((c c-ptr)) -> u32))
+      0)))

@@ -1,0 +1,172 @@
+;;; tests/media/jni_fault_mods/sdk.aln -- The media core side of jni_fault_driver.aln: the heap
+;;; the bridge allocates through, every amm_* operation with each shape of result it can return,
+;;; and the record initializers and releases.
+
+(module jni_fault_mods.sdk
+  (import jni_paths)
+  (import media_ffi_common :as mc)
+  (import jni_fault_mods.support :only (o-blocks o-profile o-preview two31 span-sum fill-seq small k-image k-buffer
+                                        k-meta k-heap block-size track block-of span-live-p release))
+  (export jm-malloc jm-free jm-decode jm-region jm-thumb jm-encode jm-probe jm-extract-meta jm-exif jm-run
+          jm-image-init jm-probe-init jm-meta-init jm-image-free jm-buffer-free jm-meta-free jm-last-error jm-abi
+          jm-profile jm-shutdown)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c ctx-get "sdkb_ctx_ptr_get" () -> i64)
+
+  ;; malloc and free for media_jni.aln (jni_fault_test.aln renames its imports). A bad free is recorded and not carried out.
+  (def jm-malloc ((n int)) -> int !ffi
+    (let* ((c (ctx-get)) (k (pick c 2)))
+      (tr c (cat " malloc " (str n) (if (fx= k 0) ";" "->NULL;")))
+      (if (fx= k 0) (track c (c-malloc n) (small n) (k-heap)) 0)))
+  (def jm-free ((p int)) -> i64 !ffi
+    (if (ffi-ptr-null? p) 0 (progn (if (fx= (release (ctx-get) "free" p (k-heap)) 0) (c-free p) nil) 0)))
+
+  ;; An SDK result of n bytes with contents of its own. Buffers are 64 bytes apart, so no two of them touch.
+  (def- own! ((c int) (n i64) (kind i64)) -> int !ffi
+    (let* ((k (g c (o-blocks))) (p (ffi-ptr-add c (fx+ 12288 (fx* 64 k)))))
+      (fill-seq p 0 n (fx* 16 (fx+ k 1)))
+      (track c p n kind)))
+
+  ;; Frees an SDK result and overwrites it. Freeing NULL does nothing, so it is not traced.
+  (def- disown ((c int) (what str) (p int) (kind i64)) -> i64 !ffi
+    (if (ffi-ptr-null? p) 0
+      (let ((n (block-size c (block-of c p (fx- (g c (o-blocks)) 1)))))
+        (if (fx= (release c what p kind) 0) (progn (ffi-memset p 238 n) 0) 0))))
+
+  ;; Applies the SDK's own admission rule to an output record of `size` bytes: struct_size is set, and each of the `owned`
+  ;; pointers at +8, +24 and +40 is NULL.
+  (def- need-record ((c int) (p int) (size i64) (owned i64)) -> i64 !ffi
+    (progn
+      (if (fx= (ffi-read-i32 p 0) size) nil (bad c "output record not initialized"))
+      (if (or (and (fx>= owned 1) (not (ffi-ptr-null? (ffi-read-ptr p 8))))
+              (and (fx>= owned 3) (or (not (ffi-ptr-null? (ffi-read-ptr p 24))) (not (ffi-ptr-null? (ffi-read-ptr p 40))))))
+        (bad c "output record already owns a buffer")
+        0)))
+
+  ;; Logs an SDK call with its input and scalar arguments, then picks success (0..oks-1) or an error code. Calls that the
+  ;; decode-only profile disables can only fail. Returns the success variant, or -code.
+  (def- sdk-call ((c int) (name str) (in int) (n int) (args str) (oks i64) (full-only bool)) -> i64 !ffi
+    (let* ((none (ffi-ptr-null? in))
+           (good (and (not none) (fixnump n) (span-live-p c in (small n) (k-heap))))
+           (disabled (and full-only (fx= (g c (o-profile)) 0))))
+      (if (or good (and none disabled)) nil (bad c (cat name " input is not a live copy")))
+      (tr c (cat " " name "(" (str n) ",sum=" (if good (str (span-sum in 0 (small n) 0)) "-1") args ")"))
+      (let* ((k (pick c (fx+ (if disabled 0 oks) 3)))
+             (e (if disabled k (fx- k oks)))
+             (r (cond ((fx< e 0) k) ((fx= e 0) -7) ((fx= e 1) -4) (t -8))))
+        (tr c (cat "=" (str r) ";"))
+        r)))
+
+  ;; Shared scalar text for the limits record: default size, or a marker for NULL, and the auto_orient byte.
+  (def- lim-text ((lim int)) -> str !ffi
+    (if (ffi-ptr-null? lim) ",lim=NULL"
+      (cat ",lim=" (str (ffi-read-u32 lim 0)) "/" (str (ffi-read-u32 lim 40)) "/ao" (str (ffi-read-u8 lim 44)))))
+
+  ;; Clears an ABI record and stores its size word.
+  (def- init-rec ((p int) (n i64)) -> i64 !ffi (progn (ffi-memset p 0 n) (ffi-write-i32 p 0 n) 0))
+
+  ;; AmmImage outcomes: valid, width or pixel format above jint, output above 2 GiB, NULL with a length, empty, and height
+  ;; above jint.
+  (def- image-out ((c int) (r i64) (out int)) -> i64 !ffi
+    (if (fx< r 0) (fx- 0 r)
+      (progn
+        (if (or (fx= r 4) (fx= r 5)) nil (ffi-write-ptr out 8 (own! c 8 (k-image))))
+        (ffi-write-i64 out 16 (cond ((fx= r 3) (two31)) ((fx= r 5) 0) (t 8)))
+        (ffi-write-i32 out 24 (if (fx= r 1) (fx- 0 (two31)) 4))
+        (ffi-write-i32 out 28 (if (fx= r 6) (fx- 0 (two31)) 2)) (ffi-write-u8 out 32 1)
+        (ffi-write-i32 out 36 (if (fx= r 2) -1 1))
+        (ffi-write-u8 out 40 6) (ffi-write-u8 out 41 1) 0)))
+
+  (def jm-decode ((in int) (n int) (lim int) (out int)) -> i64 !ffi
+    (let ((c (ctx-get))) (need-record c out 48 1) (image-out c (sdk-call c "decode" in n (lim-text lim) 7 nil) out)))
+  (def jm-region ((in int) (n int) (x i64) (y i64) (w i64) (h i64) (lim int) (out int)) -> i64 !ffi
+    (let ((c (ctx-get)))
+      (need-record c out 48 1)
+      (image-out c (sdk-call c "region" in n (cat "," (str x) "," (str y) "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
+  (def jm-thumb ((in int) (n int) (w i64) (h i64) (lim int) (out int) (prefer i64)) -> i64 !ffi
+    (let* ((c (ctx-get)) (expected (g c (o-preview)))
+           (extended (and (fx>= expected 0) (fx= (g c (o-profile)) 1))))
+      (need-record c out 48 1)
+      (if (and extended (not (fx= prefer expected))) (bad c "extended thumbnail command flag") nil)
+      (let ((rc (image-out c (sdk-call c "thumb" in n (cat "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
+        (if (and extended (fx= rc 0)) (ffi-write-u8 out 42 expected) nil)
+        rc)))
+  (def jm-encode ((in int) (n int) (w i64) (h i64) (pf i64) (df i64) (q i64) (lim int) (ob int) (ol int)) -> i64 !ffi
+    (let* ((c (ctx-get))
+           (r (sdk-call c "encode" in n (cat "," (str w) "," (str h) "," (str pf) "," (str df) "," (str (fxand q 255)) (lim-text lim)) 4 t)))
+      (if (or (fx= r 2) (fx= r 3) (fx= r -7) (fx= (g c (o-profile)) 0)) nil (ffi-write-ptr ob 0 (own! c 8 (k-buffer))))
+      (ffi-write-i64 ol 0 (cond ((fx< r 0) 0) ((fx= r 1) (two31)) ((fx= r 3) 0) (t 8)))
+      (if (fx< r 0) (fx- 0 r) 0)))
+  (def jm-probe ((in int) (n int) (out int)) -> i64 !ffi
+    (let* ((c (ctx-get)) (_ (need-record c out 24 0)) (r (sdk-call c "probe" in n "" 4 t)))
+      (if (fx< r 0) (fx- 0 r)
+        (progn
+          (ffi-write-i32 out 4 (if (fx= r 1) -1 4)) (ffi-write-i32 out 8 (if (fx= r 2) -1 640))
+          (ffi-write-i32 out 12 (if (fx= r 3) -1 480)) (ffi-write-u8 out 16 3) (ffi-write-u8 out 17 8)
+          (ffi-write-u8 out 18 (if (fx= r 0) 1 0)) (ffi-write-u8 out 19 1) (ffi-write-u8 out 20 6) 0))))
+
+  ;; Stores one metadata span; a NULL or empty span is skipped by the bridge.
+  (def- meta-slot ((c int) (out int) (i i64) (has bool) (n i64)) -> i64 !ffi
+    (progn
+      (if has (ffi-write-ptr out (fx+ 8 (fx* 16 i)) (own! c 5 (k-meta))) nil)
+      (ffi-write-i64 out (fx+ 16 (fx* 16 i)) n) 0))
+  ;; AmmMeta outcomes: all spans, EXIF only, none, NULL with a length and empty with a pointer, and one span above 2 GiB.
+  (def jm-extract-meta ((in int) (n int) (out int)) -> i64 !ffi
+    (let* ((c (ctx-get)) (_ (need-record c out 56 3))
+           (r (sdk-call c "meta" in n "" 5 t)))
+      (if (or (fx= r 2) (fx= r -7) (fx= r -4) (fx= (g c (o-profile)) 0))
+        nil
+        (progn
+          (meta-slot c
+            out
+            0
+            (or (fx= r 0) (fx= r 4))
+            (cond
+              ((fx= r 1) 0)
+              ((fx= r 3) 5)
+              (t 3)))
+          (meta-slot c out 1 t (if (fx= r 3) 0 4))
+          (meta-slot c
+            out
+            2
+            (or (fx= r 0) (fx= r 4))
+            (cond
+              ((fx= r 4) (two31))
+              ((fx= r 0) 5)
+              (t 0)))))
+      (if (fx< r 0) (fx- 0 r) 0)))
+  (def jm-exif ((in int) (n int) (out int)) -> i64 !ffi
+    (let* ((c (ctx-get)) (r (sdk-call c "exif" in n "" 1 nil)))
+      (if (fx< r 0) (fx- 0 r) (progn (ffi-write-u8 out 0 6) 0))))
+  ;; Simulates the same public operations, unpacking the arguments the production JNI leaf sends.
+  (def jm-run ((op int) (cmd int) (lim int) (out int) (_size int) (olen int)) -> i64 !ffi
+    (let ((tag (mc/to-fx op)) (in (ffi-read-ptr cmd 0)) (n (ffi-read-i64 cmd 8)))
+      (cond
+        ((fx= tag 2) (jm-decode in n lim out))
+        ((fx= tag 3) (jm-encode in n (mc/to-fx (ffi-read-i64 cmd 16)) (mc/to-fx (ffi-read-i64 cmd 24))
+                               (mc/to-fx (ffi-read-i64 cmd 32)) (mc/to-fx (ffi-read-i64 cmd 40))
+                               (mc/to-fx (ffi-read-i64 cmd 48)) lim out olen))
+        ((fx= tag 6) (jm-probe in n out))
+        ((fx= tag 7) (jm-region in n (mc/to-fx (ffi-read-i64 cmd 56)) (mc/to-fx (ffi-read-i64 cmd 64))
+                               (mc/to-fx (ffi-read-i64 cmd 32)) (mc/to-fx (ffi-read-i64 cmd 40)) lim out))
+        ((fx= tag 8) (jm-extract-meta in n out))
+        ((fx= tag 9) (jm-thumb in n (mc/to-fx (ffi-read-i64 cmd 32)) (mc/to-fx (ffi-read-i64 cmd 40)) lim out
+                             (mc/to-fx (ffi-read-i64 cmd 48))))
+        (t 1))))
+
+  ;; Record initializers, releases, the diagnostic, and the two argument-free entry points.
+  (def jm-image-init ((p int)) -> i64 !ffi (init-rec p 48))
+  (def jm-probe-init ((p int)) -> i64 !ffi (init-rec p 24))
+  (def jm-meta-init ((p int)) -> i64 !ffi (init-rec p 56))
+  (def jm-image-free ((p int)) -> i64 !ffi (progn (disown (ctx-get) "image_free" (ffi-read-ptr p 8) (k-image)) (init-rec p 48)))
+  (def jm-buffer-free ((p int)) -> i64 !ffi (disown (ctx-get) "buffer_free" p (k-buffer)))
+  (def jm-meta-free ((p int)) -> i64 !ffi
+    (let ((c (ctx-get)))
+      (disown c "meta_free icc" (ffi-read-ptr p 8) (k-meta)) (disown c "meta_free exif" (ffi-read-ptr p 24) (k-meta))
+      (disown c "meta_free xmp" (ffi-read-ptr p 40) (k-meta)) (init-rec p 56)))
+  (def jm-last-error () -> int !ffi (progn (tr (ctx-get) " last_error;") (ffi-ptr-add (ctx-get) 12800)))
+  (def jm-abi () -> i64 1)
+  (def jm-profile () -> i64 !ffi (g (ctx-get) (o-profile)))
+  (def jm-shutdown () -> i64 !ffi (let* ((c (ctx-get)) (k (pick c 2))) (tr c " shutdown;") (fx* k 8))))

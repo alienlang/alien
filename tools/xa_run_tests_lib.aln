@@ -1135,7 +1135,10 @@
       "tests/stdlib/media/image_mods/core_resize.aln"
       "tests/stdlib/media/image_mods/fixtures.aln"
       "tests/stdlib/media/image_mods/ops_fast_paths.aln"
-      "tests/stdlib/media/image_mods/orientation.aln"))
+      "tests/stdlib/media/image_mods/orientation.aln"    "tests/media/jni_fault_mods/jvm.aln"
+    "tests/media/jni_fault_mods/sdk.aln"
+    "tests/media/jni_fault_mods/support.aln"
+))
 
   ;; Native auxiliary staged core modules and tests for formatter check.
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
