@@ -46,7 +46,8 @@
 #                             git-history checks on 13.
 #                             Suites that run extra Lean checks when `lean` is on PATH must stay off shard 12.
 #   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
-#   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite.
+#   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite, three units at
+#                             a time, then its timing-sensitive units one by one.
 #   linux-aarch64             native `ubuntu-24.04-arm`: static ELFs (stock + ACR), C99/C++ `--lib` link, and native
 #                             ARM64 execution of core ACR static ELFs (t01, t02, t07, t_r16, t72), plus
 #                             `make test-multicore` with the cross-built AArch64 Linux host tools.
@@ -1060,7 +1061,7 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/build:$PATH"
-          make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)" ACR_A64_ARGS="--shard ${{ matrix.shard }}/3"
+          make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)" ACR_A64_ARGS="--jobs 3 --shard ${{ matrix.shard }}/3"
 
   linux-perf-guard-opt-hot:
     name: Linux x86-64 Perf Guard quick & @opt-hot --fail-on-opt-fallback gate
