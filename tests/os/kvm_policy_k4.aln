@@ -1,0 +1,25 @@
+;;; Strict native test of the K4 host policy: links the VMM's own Typed Alien-S object kvm_host.o.
+(import kvm_policy_cases :as c)
+
+(extern-c io-policy "k4h_io_policy" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
+(extern-c payload-ok "k4h_io_payload_ok" ((map-size u64) (off u64) (size i64) (count i64)) -> i64)
+(extern-c path-ok "k4h_path_ok" ((s c-str) (n i64)) -> i64)
+(extern-c parse-dec "k4h_parse_dec" ((s c-str) (n i64) (lo i64) (hi i64)) -> i64)
+
+;; k4h_io_policy returns the message ids 401..403 for the three rejections.
+(def- classify ((p i64) (d i64) (sz i64) (n i64)) -> i64 !ffi
+  (let ((r (io-policy p d sz n))) (if (= r 0) 0 (- r 400))))
+
+(def- payload ((size int) (off int) (w int) (n int)) -> bool !ffi (= (payload-ok size off w n) 1))
+
+(def- path ((s str)) -> bool !ffi (= (path-ok s (len s)) 1))
+
+(def- number ((s str) (lo int) (hi int)) -> (? int) !ffi
+  (let ((v (parse-dec s (len s) lo hi))) (if (< v 0) nil v)))
+
+;; Never rely on assertions that a release build could remove.
+(def xa-cli-main () -> i64 (!ffi !io !dyn)
+  (c/verdict "K4"
+    (list (cons (c/io-policy classify 233) "I/O policy") (cons (c/payloads payload) "kvm_run payload bounds")
+          (cons (c/paths path nil) "path policy")
+          (cons (c/numbers number '((0 . 3) (1 . 3600) (0 . 281474976710656))) "decimal parser"))))

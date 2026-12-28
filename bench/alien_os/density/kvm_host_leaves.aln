@@ -1,8 +1,8 @@
 ;;; Pure Typed Alien-S leaves of the K4 KVM host: text, CLI words, port and mapping policy, ELF64 checks, statistics.
 ;;; kvm_build.aln concatenates kvm_host_leaves.aln, kvm_host_sys.aln and kvm_host_main.aln into one freestanding module
-;;; (--allow-syscall --allow-static-mut, strict-unpriv MIR and object verified); kvm_host.c is its process boundary.
+;;; (--allow-syscall --allow-static-mut, strict-unpriv MIR and object verified); kvm_host_entry.aln is its process boundary.
 ;;;
-;;; Constants mirror kvm_abi.h and the Linux UAPI; tests/os/run_os_density_test.aln pins every one of them in C:
+;;; Constants mirror kvm_abi.aln and the Linux UAPI; tests/os/run_os_density_test.aln pins every one of them in C:
 ;;;   RAM 0x2000000, SHARED 0x1000, PML4 0x2000, PDPT 0x3000, PD 0x4000, GDT 0x5000, DOMAIN_ROOTS 0x6000 (0x2000 bytes),
 ;;;   PT0 0x8000, ENTRY 0x10000, USER_CODE_PAGE 0x11000, SAMPLES 0x200000 and RESPONSES 0x280000 (0x62000 bytes each),
 ;;;   IRQ_TOP 0x3e0000, STACK_TOP 0x400000, FIRST_FREE 0x410000, heap 0x1770000 (density, storm) or 0x18000 (RPC).
@@ -53,6 +53,7 @@
 110 invalid host buffer sizes
 111 watchdog clock error: clock_gettime
 112 watchdog clock error: clock_nanosleep
+113 watchdog thread did not start within 10 seconds
 201 cannot open kernel ELF image
 202 kernel image is not a regular file of a plausible size
 204 read error on kernel ELF image

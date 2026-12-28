@@ -1,5 +1,3 @@
-#include "kvm_abi.h"
-
 .section .text.k4_start,"ax",@progbits
 .global k4_start
 .type k4_start,@function

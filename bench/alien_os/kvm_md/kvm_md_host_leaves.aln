@@ -1,6 +1,5 @@
 ;;; Typed Alien-S host of the K3 benchmark, part 2 of 6: text, argument words, port policy, ELF64 and offsets
-;;; validation. These leaves make no system calls. The k3_* policy leaves are compared with the C oracle
-;;; kvm_md_policy.h by tests/os/run_os_kvm_md_test.aln.
+;;; validation. These leaves make no system calls. tests/os/kvm_policy_k3.aln tests the k3_* policy leaves.
 
 ;; Workload names, operations per iteration, and iteration divisors.
 (const-table K3_WL (array u64 8)
@@ -362,8 +361,8 @@
 
 ;; 1 when metadata record l is a K3 layout of exactly the geometry and digests in want (an AosLayout record), else 0.
 (def k3_layout_ok ((l (slice u8)) (want (slice u8))) -> i64
-  (if (or (!= (len l) (sizeof AosLayout)) (!= (field-get AosLayout magic want 0) KMD_LAYOUT_MAGIC)
-          (!= (field-get AosLayout version want 0) KMD_LAYOUT_VERSION)
-          (!= (field-get AosLayout fn_count want 0) KMD_ROUTINES_COUNT))
+  (if (or (!= (len l) (sizeof AosLayout)) (!= (field-get AosLayout magic want 0) $layout-magic)
+          (!= (field-get AosLayout version want 0) $layout-version)
+          (!= (field-get AosLayout fn_count want 0) $routines))
     (return 0))
   (return (if (= (slice-memcmp l 0 want 0 (sizeof AosLayout)) 0) 1 0)))

@@ -219,7 +219,8 @@
        "--vmm-args \"$@\") || exit $?\neval \"exec \\\"\\$V\\\" $A\"\n"))
 
 ;; Compile `uk_vmm_leaves.aln` + `uk_vmm_sys.aln` + `uk_vmm_main.aln` (`--allow-syscall --allow-static-mut`, strict
-;; unpriv MIR + ELF object verified) and link the boundary shim `uk_vmm.c` + `uk_vmm_leaves.o` into `out/uk_vmm`.
+;; unpriv MIR + ELF object verified) and link them with the process boundary `uk_vmm_entry.aln`, which finds the leaves by
+;; name (-rdynamic), and the CPUID leaf `uk_vmm_cpuid.als` into `out/uk_vmm`.
 (def- build-vmm ((out str) (alien str) (irv str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((leaves-src (cat out "/uk_vmm_leaves_all.aln"))
          (leaves-obj (cat out "/uk_vmm_leaves.o"))
@@ -236,8 +237,14 @@
          (run-ok (list irv "--strict-unpriv" "--allow-syscall" "--allow-static-mut" "--target" "x86-64-linux"
                        "--air-file" leaves-mir "--obj-file" leaves-obj)
                  300)
-         (run-ok (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-I" out
-                       "bench/alien_os/uk_web/uk_vmm.c" leaves-obj "-o" (cat out "/uk_vmm"))
+         (run-ok (list alien "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--verify-ir"
+                       "--file" "bench/alien_os/uk_web/uk_vmm_cpuid.als" "--out-obj" (cat out "/uk_vmm_cpuid.o"))
+                 60)
+         (run-ok (list alien "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--verify-ir"
+                       "--file" "bench/alien_os/uk_web/uk_vmm_entry.aln" "--out-obj" (cat out "/uk_vmm_entry.o"))
+                 120)
+         (run-ok (list gcc "-pthread" "-rdynamic" "-Wl,--defsym=main=uk_vmm_main" (cat out "/uk_vmm_entry.o") leaves-obj
+                       (cat out "/uk_vmm_cpuid.o") "-ldl" "-o" (cat out "/uk_vmm"))
                  300)
          (progn (write-file (cat out "/uk_vmm_run") (launcher out (or (sh/cwd) ".")))
                 (sh/chmod "755" (cat out "/uk_vmm_run"))))))

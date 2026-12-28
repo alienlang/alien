@@ -874,7 +874,7 @@
         (k4 "bench/alien_os/density/kvm_guest.S")
         (k4-c "bench/alien_os/density/kvm_guest.c")
         (k4-g "bench/alien_os/density/kvm_guest_main.aln")
-        (k4-h "bench/alien_os/density/kvm_abi.h")
+        (k4-h "bench/alien_os/density/kvm_abi.aln")
         (boot "examples/alien_os/boot_x64/user_domain.als")
         (isa "examples/alien_os/boot_x64/user_domain_isa.als"))
     (list (vec k3 "lea -U_CODE(%rcx), %r9 cmp $8192, %r9 jae kmd_badret\\c")
@@ -954,9 +954,9 @@
           (vec k4 "mov %rsi, %rax shr $12, %rax mov $K4_USER_BASE_PFN, %ecx cmp %rcx, %rax jne k4_unexpected_trap")
           (vec k4 "mov %rdx, %rax shr $12, %rax mov $K4_USER_STACK_PFN, %ecx cmp %rcx, %rax jne k4_unexpected_trap")
           (vec k4 "mov $2, %r11d")
-          (vec k4-h "#define K4_USER_BASE_PFN (1 << 27)")
-          (vec k4-h "#define K4_USER_STACK_PFN (K4_USER_BASE_PFN + 2)")
-          (vec k4-h "#define K4_FMASK_VALUE UINT64_C(0x57700)")
+          (vec k4-h "(\"K4_USER_BASE_PFN\" . \"0x8000000\")")
+          (vec k4-h "(\"K4_USER_STACK_PFN\" . \"0x8000002\")")
+          (vec k4-h "(\"K4_FMASK_VALUE\" . \"0x57700\")")
           (vec k4-g (cat "(def- k4_syscall_msrs ((entry i64)) -> i64 (x64-wrmsr! 0xc0000081 0x0010000800000000) (x64-wrmsr! "
                          "0xc0000082 entry) (x64-wrmsr! 0xc0000083 0) (x64-wrmsr! 0xc0000084 0x57700) (x64-wrmsr! 0x174 0) "
                          "(x64-wrmsr! 0x175 0) (x64-wrmsr! 0x176 0) (return 0))"))
@@ -1268,7 +1268,7 @@
 ;; Pin T33's pre-KVM loader order and the checked alignment, span, and entry guards.
 (def- pre-kvm-elf-anchors () -> (list (vec str))
   (let ((k4 "bench/alien_os/density/kvm_host_leaves.aln") (main "bench/alien_os/density/kvm_host_main.aln")
-        (sys "bench/alien_os/density/kvm_host_sys.aln") (abi "bench/alien_os/density/kvm_abi.h")
+        (sys "bench/alien_os/density/kvm_host_sys.aln") (abi "bench/alien_os/density/kvm_abi.aln")
         (boot "examples/alien_os/boot_x64/boot_elf_s.als") (loader "examples/alien_os/boot_x64/kvm_boot_elf.aln"))
     (list (vec main "(let ((id i64 (call-leaf k4h_elf_validate img layout embedded image))) (if (!= id 0) (call-leaf k4h_bad_kernel io id)) (return (call-leaf k4h_session io ram run img)))")
           (vec main "(let ((mode i64 (field-get K4Host mode io 0)) (n i64 0)) (call-leaf k4h_open io ram run img)")
@@ -1336,9 +1336,9 @@
                        "(field-get Phdr paddr buf o))) (if (!= sc 0) (return sc)) (if (= (field-get Phdr flags buf o) 5) "
                        "(progn (set! rx (+ rx 1)) (if (and (u>= entry lo) (u< entry (+ lo (field-get Phdr filesz buf "
                        "o)))) (set! covered 1)))) (set! n (+ n 1))))) (set! i (+ i 1)))"))
-          (vec abi "#define K4_PAGE 4096 #define K4_RAM (32 * 1024 * 1024)")
-          (vec abi "#define K4_ENTRY 0x10000")
-          (vec abi "#define K4_SAMPLES 0x200000")
+          (vec abi "(\"K4_PAGE\" . \"4096\") (\"K4_RAM\" . \"33554432\")")
+          (vec abi "(\"K4_ENTRY\" . \"0x10000\")")
+          (vec abi "(\"K4_SAMPLES\" . \"0x200000\")")
           (vec k4 "((u< addr 4096) 224)")
           (vec k4 "((or (u>= addr 0x2000000) (u> memsz (- 0x2000000 addr))) 225)")
           (vec k4 "((u< addr 0x10000) 226)")
@@ -1366,10 +1366,10 @@
 ;; Pin T34's host read gate, configured FMASK, and common 32-vector stub prologue.
 (def- k4-io-entry-anchors () -> (list (vec str))
   (let ((policy "bench/alien_os/density/kvm_host_leaves.aln") (host "bench/alien_os/density/kvm_host_main.aln")
-        (abi "bench/alien_os/density/kvm_abi.h") (guest "bench/alien_os/density/kvm_guest_main.aln")
+        (abi "bench/alien_os/density/kvm_abi.aln") (guest "bench/alien_os/density/kvm_guest_main.aln")
         (guest-abi "bench/alien_os/density/kvm_guest_abi.aln") (asm "bench/alien_os/density/kvm_guest.S")
         (asm-c "bench/alien_os/density/kvm_guest.c"))
-    (list (vec abi "#define K4_PORT 0xe9")
+    (list (vec abi "(\"K4_PORT\" . \"0xe9\")")
           (vec host "(put! line p 41) (return (call-leaf k4h_die io (+ p 1) 1))")
           (vec policy (cat "(def k4h_io_policy ((port i64) (dir i64) (size i64) (count i64)) -> i64 (return (cond ((!= port "
                            "0xe9) 401) ((!= dir 1) 402) ((or (!= size 1) (!= count 1)) 403) (t 0))))"))
@@ -1391,7 +1391,7 @@
                          "line (call-leaf k4h_begin line) id))))"))
           (vec host (cat "(call-leaf k4h_enter io) (if (!= timed 0) (set! stop_ns (call-leaf k4h_now_ns io))) (set! status "
                          "(call-leaf k4h_status io ram run))"))
-          (vec abi "#define K4_FMASK_VALUE UINT64_C(0x57700)")
+          (vec abi "(\"K4_FMASK_VALUE\" . \"0x57700\")")
           (vec guest-abi (cat "(struct-layout K4Link (bss_start u64) (bss_end u64) (user_page u64) (syscall u64) (unexpected "
                               "u64) (vectors u64) (idt u64) (tss u64) (trap u64) (rip_leave u64) (rip_flag_syscall u64) (rip_ud2 "
                               "u64) (rip_df_ud2 u64) (rip_load u64) (rip_flag_load u64) (rip_sgdt u64))"))

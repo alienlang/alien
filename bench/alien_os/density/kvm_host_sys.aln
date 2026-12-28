@@ -1,8 +1,8 @@
 ;;; Typed Alien-S Linux and KVM half of the K4 host: exits, clocks, watchdog, kernel file, guest RAM, vCPU, prefault.
 ;;; Concatenated after kvm_host_leaves.aln by kvm_build.aln (same flags and verification).
 ;;;
-;;; A leaf cannot take the address of a buffer, so kvm_host.c passes the four buffer addresses to k4h_init. Guest RAM
-;;; and kvm_run are mapped with MAP_FIXED over C buffers of that extent: every access is a checked slice access.
+;;; A leaf cannot take the address of a buffer, so kvm_host_entry.aln passes the four buffer addresses to k4h_init. Guest
+;;; RAM and kvm_run are mapped with MAP_FIXED over buffers of that extent: every access is a checked slice access.
 ;;; k4h_stop, k4h_no_kvm, k4h_die and k4h_guest_fail end the process; a call in statement position never comes back.
 ;;;
 ;;; The host arena io (200,704 bytes) holds all state and is the only memory besides those buffers the kernel writes:
@@ -10,7 +10,7 @@
 ;;;   [4096..8192)    text line of the main thread    [8192..12288)   K4Image of the validated kernel
 ;;;   [12288..20480)  mincore vector                  [20480..28672)  frames claimed by the READY audit
 ;;;   [28672..32768)  smaps_rollup text               [32768..196616) kvm_cpuid2 with up to 4,096 entries
-;;; The watchdog thread writes only its own line, its timespec, timed_out and run_state.
+;;; The watchdog thread writes only its own line, its timespec, wd_started, timed_out and run_state.
 
 (struct-layout KvmSegment
   (base u64) (limit u32) (selector u16) (type u8) (present u8)
@@ -54,8 +54,9 @@
   (feats i64) (tsc_khz i64) (launch_ns i64)
   ;; Nested page table prefault: possible, state (0 unsupported, 1 on, 2 partial), bytes asked for and done.
   (can_prefault i64) (prefault i64) (pf_asked i64) (pf_done i64)
-  ;; Shared with the watchdog: thread to kick, timeout reached, kvm_run (0 not mapped, 1 mapped, 2 being written).
-  (main_tid i64) (timed_out u32) (run_state u32)
+  ;; Shared with the watchdog: thread to kick, timeout reached, kvm_run (0 not mapped, 1 mapped, 2 being written),
+  ;; watchdog running.
+  (main_tid i64) (timed_out u32) (run_state u32) (wd_started u32)
   ;; Guest range mappings and a copy of the guest's current request.
   (map K4Map) (gpa0 u64) (size0 u64) (gpa1 u64) (size1 u64) (gpa2 u64) (size2 u64) (gpa3 u64) (size3 u64)
   ;; System call records. zero is never written.
@@ -196,6 +197,8 @@
 ;; then SIGUSR1 to the main thread), so that main reports the timeout. A main thread that is stuck elsewhere one
 ;; second later is not waited for. When main finishes first, its exit_group ends this thread.
 (def k4h_watchdog ((io (slice u8 mut)) (run (slice u8 mut))) -> i64
+  (atomic-store-rel-u32! io (offsetof K4Host wd_started) 1)
+  (let ((_w i64 (linux-syscall 202 (call-leaf k4h_addr io (offsetof K4Host wd_started)) 129 1 0 0 0))) (set! _w 0))
   (call-leaf k4h_wd_sleep io (field-get K4Host timeout io 0))
   (atomic-store-rel-u32! io (offsetof K4Host timed_out) 1)
   (if (= (atomic-cas-u32! io (offsetof K4Host run_state) 1 2) 1)
@@ -205,6 +208,19 @@
   (let ((_k i64 (linux-syscall 234 (linux-syscall 39) (field-get K4Host main_tid io 0) 10))) (set! _k 0))
   (call-leaf k4h_wd_sleep io 1)
   (return (call-leaf k4h_wd_die io 104 0 124)))
+
+;; Waits up to 10 seconds, on an absolute CLOCK_MONOTONIC deadline, until the watchdog thread runs. pthread_create can
+;; succeed for a thread that never gets there, and without a watchdog a hung guest would never time out.
+(def- k4h_wd_await ((io (slice u8 mut))) -> i64
+  (let* ((ts i64 (offsetof K4Host now)) (addr i64 (call-leaf k4h_addr io ts))
+         (word i64 (call-leaf k4h_addr io (offsetof K4Host wd_started))) (r i64 (linux-syscall 228 1 addr)))
+    (call-leaf k4h_check io r 111)
+    (field-put! Timespec sec io ts (+ (field-get Timespec sec io ts) 10))
+    (while (= (atomic-load-acq-u32 io (offsetof K4Host wd_started)) 0)
+      (if (= r -110) (call-leaf k4h_stop io 113 0 1))
+      (set! r (linux-syscall 202 word 137 0 addr 0 0xffffffff))
+      (if (and (!= r 0) (!= r -4) (!= r -11) (!= r -110)) (call-leaf k4h_stop io 113 (call-leaf k4h_errno r) 1)))
+    (return 0)))
 
 ;; Hands the mapped kvm_run page to the watchdog; the locked cas orders that before the timeout check.
 (def- k4h_run_publish ((io (slice u8 mut)) (run (slice u8 mut))) -> i64
@@ -291,7 +307,7 @@
     (if (!= acc 0) (call-leaf k4h_stop io 321 0 1))
     (return 0)))
 
-;; Maps fresh private anonymous pages, which Linux backs with zeros, over the C buffer. Called once per process, so
+;; Maps fresh private anonymous pages, which Linux backs with zeros, over the buffer. Called once per process, so
 ;; guest RAM is never reused. Nothing is populated: density measures the working set at READY.
 (def- k4h_map_ram ((io (slice u8 mut))) -> i64
   (let ((addr i64 (field-get K4Host ram_addr io 0)))

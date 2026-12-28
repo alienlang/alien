@@ -180,7 +180,7 @@
   (return OP_REMAP))
 
 ;; Ends a mode that needs KVM without one: 1 under KMD_REQUIRE_KVM=1, "skip: ..." and 0 for a probe of the default
-;; device, else KMD_EXIT_NO_KVM.
+;; device, else $exit-no-kvm.
 (def- no_kvm ((io (slice u8 mut)) (may_skip i64)) -> i64
   (let ((why i64 (field-get K3 reason io 0)) (e i64 (field-get K3 open_errno io 0)))
     (if (= (call-leaf env_one io $env-require) 1) (call-leaf fail io why))
@@ -191,7 +191,7 @@
         (call-leaf quit io (if (= (call-leaf flush io 1) 0) 0 1))))
     (if (= e 0) (call-leaf say2 io (msg "kvm_md_bench: %s\n") why 0)
       (call-leaf say2 io (msg "kvm_md_bench: %s: %e\n") why e))
-    (return (call-leaf end io KMD_EXIT_NO_KVM))))
+    (return (call-leaf end io $exit-no-kvm))))
 
 ;; Starts vCPU 1's thread, with SIGALRM blocked so that the watchdog stays on this thread.
 (def- phase_thread ((io (slice u8 mut))) -> i64

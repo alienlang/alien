@@ -1,30 +1,32 @@
 ;;; Typed Alien-S control flow of the AlienOS KVM VMM: command line, boot sequence, thread roles, shutdown, error exit.
 ;;; Concatenated after uk_vmm_leaves.aln and uk_vmm_sys.aln by uk_web_build.aln (same flags and verification).
 ;;;
-;;; The control flow is a set of steps, one exported leaf each, all with the same signature. uk_vmm.c only runs them:
+;;; The control flow is a set of steps, one exported leaf each, all with the same signature. uk_vmm_entry.aln only runs them:
 ;;; every thread has a role id and calls step after step, giving each one the scratch arenas, the role's two memory
 ;;; windows (vmm_x_win) and the result r of the last request. A step returns
 ;;;   request << 8 | next step   request 0: none; 1: CPUID, r = leaf 1 ECX << 32 | leaf 0x80000007 EDX; 2: install
-;;;                              vmm_x_signal for SIGINT, SIGTERM and SIGUSR1; 3 + id: pthread_create of role id
+;;;                              vmm_x_on_signal for SIGINT, SIGTERM and SIGUSR1; 3 + id: pthread_create of role id
 ;;;   0                          the role is finished and its thread returns
-;;;   a negative error           C continues with step 2 (vmm_x_exit) and r = the error
+;;;   a negative error           the role continues with step 2 (vmm_x_exit) and r = the error
 ;;; A new step starts wherever a role needs fresh windows, a request, or a large callee tree: alien-ir-verify re-checks
 ;;; a tree in every calling context, so each one hangs directly under one step.
 ;;;
 ;;; Roles: 0..7 vCPU, 8..15 vhost preparation of queue id - 8, 16 TAP setup, 17 kernel image load, 18 main. Nobody
-;;; calls pthread_join: a role publishes a completion word (vmm_x_done) that vmm_x_join waits for.
+;;; calls pthread_join: a role publishes a completion word (vmm_x_done) that vmm_x_join waits for. Its first step publishes
+;;; a start word, because pthread_create can succeed for a thread that never runs a step.
 ;;;   vCPU threads  10 vcreate -> 19 vwait -> 11 vsetup -> 12 vrun <-> 13 vhost
 ;;;   main          3 boot -> 4 spawn (once per thread) -> 5 memory -> 6 meet -> 7 ready -> 8 kick -> 9 finish
 ;;;   main, 1 vCPU  3 boot -> 4 spawn -> 10 vcreate -> 5 memory -> 11 vsetup -> 7 ready -> 12 vrun <-> 13 vhost
 ;;;                 -> 9 finish
 ;;;   others        14 tap_open -> 15 tap_finish; 16 image_open -> 17 image_load [-> 18 image_whole]; 20 prepare
 ;;;
-;;; C lays the four arenas out back to back (io0 454656 B, io1 450560 B, io2 16384 B, io3 4096 B), so io0_addr locates
+;;; The entry lays the four arenas out back to back (io0 454656 B, io1 450560 B, io2 16384 B, io3 4096 B), so io0_addr locates
 ;;; all of them. They are separate parameters because a leaf may not receive two mutable slices of one buffer. Uses on
 ;;; top of the map in uk_vmm_sys.aln:
 ;;;   io0[348160..364544)  main: /proc/self/cmdline text (--kernel keeps pointing into it)
 ;;;   io0[364544..369408)  19 x 256 B per-role error line
 ;;;   io0[453632..453708)  19 x u32 completion futex words
+;;;   io0[453760..453836)  19 x u32 start futex words         io0[453840..453856)  main: deadline of vmm_x_started
 ;;;   io2[0..4096)         image role: kernel header       io2[4096..4144)   TAP role: link record
 ;;;   io2[8192..11264)     image role: page permissions    io2[0..16384)     main: finish text, after every join
 ;;;   io2[11264..13312)    8 x 256 B per-vCPU report input io3[1152..2176)   8 x 128 B per-vCPU report values
@@ -109,7 +111,7 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Memory windows C passes to a step of role id: which = 0 / 1 guest RAM address / length, 2 / 3 the role's own memory
+;; Memory windows passed to a step of role id: which = 0 / 1 guest RAM address / length, 2 / 3 the role's own memory
 ;; (kvm_run page of a vCPU, of vCPU g_x[8] for main; the g_x[16] buffer for the image role). A length is 0 until its
 ;; address is known. A role uses a window only in a step entered after the owner's barrier or join.
 (def vmm_x_win ((id i64) (which i64)) -> i64
@@ -135,13 +137,23 @@
 (def- vmm_x_single () -> i64
   (return (if (and (= (load-u64 g_cli 24) 1) (= (load-u64 g_cli 32) 1)) 1 0)))
 
-;; Signal handler body. SIGUSR1 only interrupts KVM_RUN. SIGINT and SIGTERM reach it only in single-vCPU mode, on the
-;; main thread that runs vCPU 0: request the stop and make the next KVM_RUN return at once.
-(def vmm_x_signal ((sig i64) (run (slice u8 mut))) -> i64
+;; Typed pointer to mapped address a; the caller has checked the extent.
+(def- vmm_x_ptr ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+
+;; Signal handler body, given the kvm_run page of vCPU 0 as address and length. SIGUSR1 only interrupts KVM_RUN. SIGINT
+;; and SIGTERM reach it only in single-vCPU mode, on the main thread that runs vCPU 0: request the stop and make the
+;; next KVM_RUN return at once (immediate_exit at 1).
+(def vmm_x_signal ((sig i64) (run i64) (run_len i64)) -> i64
   (if (= sig 10) (return 0))
   (call-leaf vmm_g_request_stop)
-  (if (>= (len run) 2) (put! run 1 1))
+  (if (>= run_len 2)
+    (let-mv ((p (ptr u8 mut)) (_z i64)) (call-leaf vmm_x_ptr run)
+      (ptr-put-u8! p 1 1)))
   (return 0))
+
+;; The handler itself. A C int leaves the upper half of its register undefined.
+(def vmm_x_on_signal ((sig i64)) -> i64
+  (return (call-leaf vmm_x_signal (bit-and sig 0xffffffff) (call-leaf vmm_x_win 0 2) (call-leaf vmm_x_win 0 3))))
 
 ;; Takes the three arguments after the program name in cmdline text c (NUL-terminated words) located at c_addr.
 ;; Returns 0, or -1 for an unterminated word, a bad argument or another number of them.
@@ -172,6 +184,30 @@
     (slice-sub c io0 348160 n)
     (return (call-leaf vmm_x_cli c (+ io0_addr 348160)))))
 
+;; Waits until role id ran its first step, at most until the absolute CLOCK_MONOTONIC deadline at io0[453840]. Returns 0 or
+;; vmm_err: a role that never starts never publishes its completion either.
+(def- vmm_x_started ((io0 (slice u8 mut)) (io0_addr i64) (id i64)) -> i64
+  (let ((off i64 (+ 453760 (shl id 2))) (r i64 0))
+    (while (= (atomic-load-acq-u32 io0 off) 0)
+      (if (and (!= r 0) (!= r -4) (!= r -11))
+        (return (call-leaf vmm_err (cond ((= id 16) 81) ((= id 17) 82) ((>= id 8) 83) (t 84)) 0)))
+      (set! r (linux-syscall 202 (+ io0_addr off) 137 0 (+ io0_addr 453840) 0 0xffffffff)))
+    (return 0)))
+
+;; Waits up to secs seconds in all until the TAP and image roles, nq preparation roles and ncpu vCPU roles started.
+;; Returns 0 or vmm_err.
+(def vmm_x_all_started ((io0 (slice u8 mut)) (io0_addr i64) (nq i64) (ncpu i64) (secs i64)) -> i64
+  (if (or (= io0_addr 0) (< (len io0) 454656) (< nq 1) (> nq 8) (< ncpu 0) (> ncpu 8)) (return (call-leaf vmm_err 63 22)))
+  (let ((now i64 (linux-syscall 228 1 (+ io0_addr 453840))) (id i64 0))
+    (if (< now 0) (return (call-leaf vmm_err 24 (- 0 now))))
+    (put-u64! io0 453840 (+ (load-u64 io0 453840) secs))
+    (while (< id 18)
+      (if (or (< id ncpu) (and (>= id 8) (or (< id (+ 8 nq)) (>= id 16))))
+        (let ((s i64 (call-leaf vmm_x_started io0 io0_addr id)))
+          (if (< s 0) (return s))))
+      (set! id (+ id 1)))
+    (return 0)))
+
 ;; Role to spawn after role `last` (-1 at the start): TAP, image, one preparation role per queue, then the vCPUs.
 ;; Returns -1 after the last preparation role and -2 after the last vCPU.
 (def vmm_x_next_role ((last i64) (nq i64) (ncpu i64)) -> i64
@@ -182,9 +218,12 @@
     ((>= last 8) (return (if (< (- last 7) nq) (+ last 1) -1)))
     (t (return (if (< (+ last 1) ncpu) (+ last 1) -2)))))
 
-;; Step 1: first step of role id.
+;; Step 1: first step of role id. Publishes that its thread runs.
 (def vmm_x_enter ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
                   (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((off i64 (+ 453760 (shl (bit-and id 31) 2))))
+    (atomic-store-rel-u32! io0 off 1)
+    (let ((_w i64 (linux-syscall 202 (+ io0_addr off) 129 1 0 0 0))) (set! _w 0)))
   (return (cond ((< id 8) 10) ((< id 16) 20) ((= id 16) 14) ((= id 17) 16) (t 3))))
 
 ;; Step 2: prints error r unless vmm_x_quit made it, restores a TAP link this VMM took down and ends the process. The
@@ -248,9 +287,13 @@
     (put-u64! g_x 0 next)
     (return (call-leaf vmm_x_request (+ next 3) 4))))
 
-;; Step 5 (main): waits for the image role, which mapped guest RAM, and registers it with KVM.
+;; Step 5 (main): checks that every spawned role runs, waits for the image role, which mapped guest RAM, and registers it
+;; with KVM. Main waits for other roles only from here on.
 (def vmm_x_memory ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
                    (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((s i64 (call-leaf vmm_x_all_started io0 io0_addr (load-u64 g_cli 32)
+                          (if (!= (call-leaf vmm_x_single) 0) 0 (load-u64 g_cli 24)) 10)))
+    (if (< s 0) (return s)))
   (call-leaf vmm_x_join io0 io0_addr 17)
   (let ((m i64 (call-leaf vmm_g_set_mem_region io0 io0_addr)))
     (if (< m 0) (return m)))

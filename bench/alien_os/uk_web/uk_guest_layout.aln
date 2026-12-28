@@ -2,7 +2,7 @@
 ;;; Per-vCPU region `q` (K-QLEN bytes at Q_GPA + k * K-QLEN, passed in rdi/rsi): boot parameters, driver state,
 ;;; statistics, both split virtqueues, the TCP connection hash, free stacks, the W4 row scratch, RX/TX DMA
 ;;; buffers, the connection table and the large (TSO) TX slots. Shared region `s` (rdx/rcx) holds the 10k-entry KV store. The virtio-mmio
-;;; register page of the vCPU's own device arrives in r8/r9. uk_vmm.c mirrors the boot block and region sizes.
+;;; register page of the vCPU's own device arrives in r8/r9. uk_vmm_leaves.aln mirrors the boot block and region sizes.
 
 ;; Constant table: (K-NAME value) pairs substituted before the Typed Alien-S expander runs.
 (def uk-consts () -> list
@@ -27,7 +27,7 @@
     ;; boot timeline (TSC at entry, KV store built, device live, ready). K-BP-SPIN is written by the VMM.
     (K-H-FEAT 1280) (K-H-BIGN 1288) (K-H-LIVE 1296) (K-BP-SPIN 1328) (K-H-SPIN 1336) (K-T-ENTRY 1344)
     (K-T-KV 1352) (K-T-VNET 1360) (K-T-READY 1368) (K-P-RXOK 1376) (K-P-FLEN 1384) (K-T-APP 1392) (K-T-BAR 1400)
-    ;; Second statistics block (8 u64 counters; order matches uk_vmm.c print_stats) and 256-bit OS ready bitmap.
+    ;; Second statistics block (8 u64 counters; order matches the VMM report) and 256-bit OS ready bitmap.
     (K-S-TSO 1408) (K-S-TXOFF 1416) (K-S-RXOFF 1424) (K-S-GSODROP 1432) (K-S-SPINHIT 1440) (K-S-SPINMISS 1448)
     (K-S-BIGFULL 1456) (K-S-TSOB 1464) (K-H-RDY 1472) (K-S-TXWRAP 1504)
     ;; Payloads longer than the MSS that left as one plain frame (tcp_one_frame); K-S-TSO counts only GSO segments.
@@ -45,7 +45,7 @@
     ;; none), K-Q u16 each, after the TSO slots; 64-byte per-connection TX header/checksum templates at K-CONN-TPL,
     ;; whose u16 at K-TPL-FMSS is the largest payload one unsegmented frame may carry (0 = template not valid).
     (K-ZCOWN 8192000) (K-ZCTAIL 8192512) (K-CONN-TPL 8200192) (K-TPL-FMSS 50)
-    ;; Statistics block (32 u64 counters; order matches uk_vmm.c print_stats).
+    ;; Statistics block (32 u64 counters; order matches the VMM report).
     (K-S-RX 256) (K-S-TX 264) (K-S-ARP 272) (K-S-HTTP 280) (K-S-OPEN 288) (K-S-CLOSE 296) (K-S-RSTTX 304)
     (K-S-RSTRX 312) (K-S-DCSUM 320) (K-S-DIP 328) (K-S-DTCP 336) (K-S-DETH 344) (K-S-HBAD 352) (K-S-RETX 360)
     (K-S-HALT 368) (K-S-KICK 376) (K-S-TXFULL 384) (K-S-CYCBUSY 392) (K-S-POLL 400) (K-S-DUPACK 408)
@@ -98,7 +98,7 @@
     (K-BC-Q0 3632) (K-BC-Q1 3656) (K-BC-MAGIC 1195787074)
     ;; Guest-to-VMM event and debug ports.
     (K-DBGPORT 233) (K-EVPORT 234) (K-EV-READY 256) (K-EV-FATAL 512)
-    ;; PAL_META layout (64 KiB at 0x10000; exact byte offsets mirrored by uk_vmm.c, plus u64 word indices K-PMW-*).
+    ;; PAL_META layout (64 KiB at 0x10000; exact byte offsets mirrored by the VMM, plus u64 word indices K-PMW-*).
     (K-PM-MAGIC-VAL 83843404222273)
     (K-PM-MAGIC 0) (K-PM-NCPU 8) (K-PM-STACK-BASE 16) (K-PM-STACK-SHIFT 24) (K-PM-TSC-KHZ 32)
     (K-PM-NS-Q20 40) (K-PM-TSC-BOOT 48) (K-PM-WALL-BOOT 56) (K-PM-MAX-NS 3968) (K-PM-HEAP-BASE 72)

@@ -1,0 +1,110 @@
+;;; Cases shared by the host policy probes of the K1, K3 and K4 KVM benchmarks (kvm_policy_k1.aln, kvm_policy_k3.aln and
+;;; kvm_policy_k4.aln). Each probe links the VMM's own Typed Alien-S object and passes its leaves as functions, so the
+;;; cases test the shipped decisions against the independent rules below. Exact integers keep unsigned offsets and
+;;; overflow controls intact beyond the fixnum range.
+
+(module kvm_policy_cases
+  (export umax run-size io-policy payloads paths numbers verdict)
+
+  ;; Largest u64, and sizeof(struct kvm_run).
+  (def umax () -> int 18446744073709551615)
+  (def run-size () -> i64 2352)
+
+  ;; Rejection class of an I/O exit when only a one-byte OUT to port is modeled: 0 none, 1 port, 2 direction, 3 shape.
+  (def- io-class ((port i64) (p i64) (d i64) (sz i64) (n i64)) -> i64
+    (cond ((not (fx= p port)) 1) ((not (fx= d 1)) 2) ((and (fx= sz 1) (fx= n 1)) 0) (t 3)))
+
+  ;; Compare one exit with the rule.
+  (def- io-case ((classify (fn (i64 i64 i64 i64) i64 !ffi)) (port i64) (p i64) (d i64) (sz i64) (n i64))
+    -> bool (!ffi !io !dyn)
+    (or (fx= (classify p d sz n) (io-class port p d sz n))
+        (progn (print-err (cat "I/O port/dir/width/count: " (str (list p d sz n)))) nil)))
+
+  ;; Every direction 0..2, width 0..2 and count 0..3 at port p, by index i.
+  (def- shapes-at ((classify (fn (i64 i64 i64 i64) i64 !ffi)) (port i64) (p i64) (i i64))
+    -> bool (!ffi !io !dyn)
+    (or (fx= i 36)
+        (and (io-case classify port p (fxmod i 3) (fxmod (fx/ i 3) 3) (fx/ i 9))
+             (shapes-at classify port p (fx+ i 1)))))
+
+  ;; Cover every port, adjacent boundaries included, with valid, near-valid and mixed transfer shapes.
+  (def- ports ((classify (fn (i64 i64 i64 i64) i64 !ffi)) (port i64) (p i64)) -> bool (!ffi !io !dyn)
+    (or (fx= p 65536)
+        (and (shapes-at classify port p 0) (io-case classify port p 0 4 7) (ports classify port (fx+ p 1)))))
+
+  ;; Direction and width are independent byte fields; include all encodings, not just IN and OUT.
+  (def- bytes-at ((classify (fn (i64 i64 i64 i64) i64 !ffi)) (port i64) (i i64)) -> bool (!ffi !io !dyn)
+    (or (fx= i 256)
+        (and (io-case classify port port i 1 1) (io-case classify port port 1 i 1)
+             (bytes-at classify port (fx+ i 1)))))
+
+  ;; The port rule and the order of its rejections: port, then direction, then shape, string I/O included.
+  (def io-policy ((classify (fn (i64 i64 i64 i64) i64 !ffi)) (port i64)) -> bool (!ffi !io !dyn)
+    (and (ports classify port 0) (bytes-at classify port 0) (io-case classify port 1540 1 2 1)
+         (io-case classify port port 0 2 3) (io-case classify port port 1 1 16)
+         (io-case classify port port 1 1 4294967295)))
+
+  ;; Compare the payload rule for a mapping of size bytes: size * count bytes at off, all behind struct kvm_run.
+  (def- payload-case ((ok (fn (int int int int) bool !ffi)) (size int) (off int) (w int) (n int)) -> bool (!ffi !io !dyn)
+    (let ((bytes (* w n)))
+      (or (eq (ok size off w n) (and (>= size (run-size)) (> bytes 0) (>= off (run-size)) (<= (+ off bytes) size)))
+          (progn (print-err (cat "payload size/off/width/count: " (str (list size off w n)))) nil))))
+
+  ;; Every combination of the four lists.
+  (def- payload-grid ((ok (fn (int int int int) bool !ffi)) (sizes (list int)) (offs (list int)) (ws (list int))
+                      (ns (list int))) -> bool (!ffi !io !dyn)
+    (every-p sizes (lambda ((size int)) -> bool
+      (every-p offs (lambda ((off int)) -> bool
+        (every-p ws (lambda ((w int)) -> bool
+          (every-p ns (lambda ((n int)) -> bool (payload-case ok size off w n))))))))))
+
+  ;; True when f holds for every member of xs.
+  (def- every-p ((xs (list int)) (f (fn (int) bool (!ffi !io !dyn)))) -> bool (!ffi !io !dyn)
+    (or (null xs) (and (f (car xs)) (every-p (cdr xs) f))))
+
+  ;; Exact ends, short maps, offset wrap, zero dimensions and products above UINT32_MAX.
+  (def payloads ((ok (fn (int int int int) bool !ffi))) -> bool (!ffi !io !dyn)
+    (payload-grid ok '(0 2351 2352 2353 2415 2416 4096 6448 8191 8192)
+      (append (list (umax) (- (umax) 1) 9223372036854775808) '(0 2351 2352 2353 2415 2416 4096 8191 8192))
+      '(0 1 2 4 255) '(0 1 2 16 63 64 2147483648 4294967295)))
+
+  ;; Path words: all forbid empty words and long options; K1 (dash) also forbids any leading dash.
+  (def paths ((valid (fn (str) bool !ffi)) (dash bool)) -> bool (!ffi !dyn)
+    (and (valid "aos.elf") (valid "kvm_guest.elf") (valid "/dev/kvm") (valid "./kvm_os_bench") (valid "a")
+         (not (valid "")) (eq (valid "-") (not dash)) (eq (valid "-x") (not dash))
+         (not (valid "--")) (not (valid "--kernel"))))
+
+  ;; True when text is one or more ASCII digits from i on.
+  (def- digits-p ((text str) (i i64)) -> bool
+    (if (fx= i (len text)) (fx> i 0)
+      (and (fx>= (byte text i) 48) (fx<= (byte text i) 57) (digits-p text (fx+ i 1)))))
+
+  ;; Compare the strict decimal parser with exact arithmetic; parse returns nil for a rejected word.
+  (def- number ((parse (fn (str int int) (? int) !ffi)) (text str) (lo int) (hi int))
+    -> bool (!ffi !io !dyn)
+    (let* ((v (if (digits-p text 0) (string-to-number text) -1)) (ok (and (>= v lo) (<= v hi)))
+           (got (parse text lo hi)))
+      (or (if ok (and (not (null got)) (= got v)) (null got))
+          (progn (print-err (cat "decimal input: [" text "] in " (str lo) ".." (str hi))) nil))))
+
+  ;; Every word of texts in the range lo..hi.
+  (def- number-row ((parse (fn (str int int) (? int) !ffi)) (texts (list str)) (lo int) (hi int))
+    -> bool (!ffi !io !dyn)
+    (or (null texts) (and (number parse (car texts) lo hi) (number-row parse (cdr texts) lo hi))))
+
+  ;; Invalid syntax, leading zeros, overflow after a long valid prefix, and both inclusive ends, in each of ranges.
+  (def numbers ((parse (fn (str int int) (? int) !ffi)) (ranges (list (pair int int)))) -> bool (!ffi !io !dyn)
+    (or (null ranges)
+        (and (number-row parse
+               '("" "0" "3" "4" "007" "100" "999" "1000" "1023" "1024" "3600" "3601" "50000000" "50000001" "-1"
+                 "+1" " 1" "1 " "1x" "/" ":" "1:" "0x10" "18446744073709551615" "18446744073709551616"
+                 "18446744073709551617" "99999999999999999999999" "-" "--" "a")
+               (car (car ranges)) (cdr (car ranges)))
+             (numbers parse (cdr ranges)))))
+
+  ;; Report the first failed group of checks ((ok . name) ...) by its name, or success, as the exit code.
+  (def verdict ((id str) (checks (list (pair bool str)))) -> i64 !io
+    (cond
+      ((null checks) (print (cat id "-POLICY-UNIT PASS ports=65536")) 0)
+      ((car (car checks)) (verdict id (cdr checks)))
+      (t (print-err (cat id " " (cdr (car checks)))) 1))))

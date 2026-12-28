@@ -1,0 +1,66 @@
+;;; Strict native test of the K3 host policy: links the VMM's own Typed Alien-S object kvm_md_host.o.
+(import kvm_policy_cases :as c)
+
+(extern-c io-policy "k3_io_policy" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
+(extern-c payload-ok "k3_io_payload_ok" ((map-size u64) (off u64) (size i64) (count i64)) -> i64)
+(extern-c parse-dec "k3_parse_dec" ((s c-str) (n i64) (lo i64) (hi i64)) -> i64)
+(extern-c fnv "k3_fnv" ((s c-str) (n i64) (h u64)) -> u64)
+(extern-c layout-ok "k3_layout_ok" ((l c-ptr) (n i64) (want c-ptr) (wn i64)) -> i64)
+
+(def- classify ((p i64) (d i64) (sz i64) (n i64)) -> i64 !ffi (io-policy p d sz n))
+
+(def- payload ((size int) (off int) (w int) (n int)) -> bool !ffi (= (payload-ok size off w n) 1))
+
+(def- number ((s str) (lo int) (hi int)) -> (? int) !ffi
+  (let ((v (parse-dec s (len s) lo hi))) (if (< v 0) nil v)))
+
+;; FNV-1a of s from the standard offset basis.
+(def- digest ((s str)) -> int !ffi (fnv s (len s) 14695981039346656037))
+
+;; Published FNV-1a 64 vectors, and a digest continued across two parts.
+(def- digests () -> bool !ffi
+  (and (= (digest "") 14695981039346656037) (= (digest "a") 12638187200555641996)
+       (= (digest "foobar") 9625390261332436968) (= (digest "Hello, AlienOS K3!") 4268009621150056365)
+       (= (fnv "bar" 3 (digest "foo")) (digest "foobar"))))
+
+;; Flip a different bit in each of the twelve words in turn; neither side may then match the pristine record.
+(def- mutants ((actual int) (expected int) (i i64)) -> bool (!ffi !io)
+  (if (fx= i 12) t
+    (let* ((bit (fx* 5 i)) (off (fx+ (fx* i 8) (fxshr bit 3))) (old (ffi-read-u8 expected off)))
+      (ffi-write-u8 actual off (fxxor old (fxshl 1 (fxand bit 7))))
+      (let ((ok (and (= (layout-ok actual 96 expected 96) 0) (= (layout-ok expected 96 actual 96) 0))))
+        (ffi-write-u8 actual off old)
+        (if ok (mutants actual expected (fx+ i 1))
+          (progn (print-err (cat "accepted layout mutation at word " (str i))) nil))))))
+
+;; Two equal records with a wrong magic, version or routine count (words 0, 1 and 9) must not match either.
+(def- wrong-headers ((a int) (b int) (words (list i64))) -> bool !ffi
+  (or (null words)
+      (let* ((off (fx* (car words) 8)) (old (ffi-read-u64 a off)))
+        (ffi-write-u64 a off (+ old 1))
+        (ffi-write-u64 b off (+ old 1))
+        (let ((r (layout-ok a 96 b 96)))
+          (ffi-write-u64 a off old)
+          (ffi-write-u64 b off old)
+          (and (= r 0) (wrong-headers a b (cdr words)))))))
+
+;; Store the words of ws at p.
+(def- put-words ((p int) (ws (list int))) -> int !ffi
+  (if (null ws) p (progn (ffi-write-u64 p 0 (car ws)) (put-words (ffi-ptr-add p 8) (cdr ws)))))
+
+;; K3's on-disk layout is exactly 12 little-endian u64 words: magic K3LAYOUT, version, entry, five segment bounds, file
+;; size, trap offset, routine count and two digests.
+(def- layout ((p int)) -> bool (!ffi !io)
+  (let ((copy (ffi-ptr-add p 96)) (h (digest "Hello, AlienOS K3!")))
+    (put-words p (list 5418758620211795284 1 4194496 4194304 7051 4202496 4202496 8192 7039 20 h (- h 1)))
+    (ffi-copy-at copy 0 p 0 96)
+    (and (= (layout-ok copy 96 p 96) 1) (= (layout-ok copy 88 p 96) 0) (mutants copy p 0)
+         (wrong-headers copy p '(0 1 9)))))
+
+;; Never rely on assertions that a release build could remove.
+(def xa-cli-main () -> i64 (!ffi !io !dyn)
+  (let ((p (ffi-alloc-buf 192)))
+    (c/verdict "K3"
+      (list (cons (c/io-policy classify 244) "I/O policy") (cons (c/payloads payload) "kvm_run payload bounds")
+            (cons (c/numbers number '((0 . 3) (1 . 3600) (1000 . 50000000) (0 . 1023))) "decimal parser")
+            (cons (digests) "digest") (cons (and (not (= p 0)) (layout p)) "layout")))))

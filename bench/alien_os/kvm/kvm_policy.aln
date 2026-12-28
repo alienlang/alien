@@ -1,6 +1,6 @@
 ;;; Typed Alien-S host policy of the K1 VMM: the fail-closed KVM_EXIT_IO port rules, overflow-safe kvm_run payload
 ;;; bounds, strict command-line values and page rounding. Linked into the VMM by kvm_build.aln (before kvm_vmm_*.aln)
-;;; and, through the C ABI in kvm_policy.h, into tests/os/kvm_policy_probe.aln.
+;;; and, as part of its object, into tests/os/kvm_policy_k1.aln.
 
 ;; Diagnostic of each I/O class, one line per class (the test suite matches these strings).
 (const-bytes K1_IO_REASONS "modeled diagnostic write
