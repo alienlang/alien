@@ -49,6 +49,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The compiler binary reserves 5.4% less `.bss` (357 KB). Runtime tables that only Windows and AlienOS builds read are
   now [packed at compile time](internals.md#init-prefix-and-static-quote-images) and rebuilt when one of those targets is
   selected. The objects it emits do not change.
+- **ACR appends to streams on Windows:** an ACR program can now append through a link to a named pipe, a mailslot
+  or NUL with a write-only `fd-open` or with `append-file`, and a disk append with truncation works for the first
+  time. The dirty-I/O open used to refuse every handle that wasn't a disk file, because the append bit means
+  `FILE_CREATE_PIPE_INSTANCE` on a pipe. It now asks for ordinary access, classifies the handle it got, reopens a
+  disk file for kernel appends before it cuts anything, reserves the descriptor before it opens anything so a full
+  table truncates nothing, asks for append access in an exclusive create itself, and records the access of the handle
+  the descriptor keeps, so `fd-pwrite` on an append descriptor appends at the end of the file as it does on Linux. Plain and readable
+  opens of a stream keep their old refusal on purpose, positional calls refuse a stream, and an append-only file
+  behind a link in the last component keeps its `-13`, since the handle check that doesn't take a refused pipe
+  in that case can't follow the link either. Device and namespace names themselves stay refused by the path policy.
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now
   takes the second one when the first is absent. A library that is there (if it can be seen to be there) but does not

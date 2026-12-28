@@ -1,0 +1,222 @@
+;;; tests/multi_target/fixtures/win64_acr_stream_append/server.aln -- the stock half of
+;;; win64_acr_stream_append_test.aln. ACR cannot call Win32, so this program serves the
+;;; single-instance named pipes and mailslots, makes the links the ACR client opens, and then
+;;; checks what arrived. One instance per server also rules out a repair that opens a pipe path
+;;; a second time, since closing a client leaves its instance busy until the server disconnects
+;;; it. The two programs meet through files in an empty directory: `ready` and `done` around
+;;; the whole run, plus a pair each for the pipe that talks both ways and the one that breaks.
+;;; A user who may not create symbolic links gets `skip` instead of links, and the client then
+;;; runs its disk checks alone.
+
+(import str :as s)
+
+(extern-c w-pipe "CreateNamedPipeA" ((name c-str) (open u32) (mode u32) (max u32) (out u32) (in u32) (ms u32) (sa i64)) -> i64)
+(extern-c w-ms "CreateMailslotA" ((name c-str) (max u32) (ms u32) (sa i64)) -> i64)
+(extern-c w-read "ReadFile" ((h i64) (buf i64) (n u32) (got i64) (ov i64)) -> i32)
+(extern-c w-write "WriteFile" ((h i64) (buf i64) (n u32) (got i64) (ov i64)) -> i32)
+(extern-c w-close "CloseHandle" ((h i64)) -> i32)
+(extern-c w-peek "PeekNamedPipe" ((h i64) (buf i64) (n u32) (got i64) (avail i64) (left i64)) -> i32)
+(extern-c w-msinfo "GetMailslotInfo" ((h i64) (a i64) (b i64) (c i64) (d i64)) -> i32)
+(extern-c w-err "GetLastError" () -> u32)
+(extern-c w-pid "GetCurrentProcessId" () -> u32)
+(extern-c w-link "CreateSymbolicLinkA" ((link c-str) (target c-str) (flags u32)) -> i32)
+(extern-c w-attrs "SetFileAttributesA" ((name c-str) (at u32)) -> i32)
+(extern-c w-sleep "Sleep" ((ms u32)) -> void)
+(extern-c w-create "CreateFileA" ((name c-str) (acc u32) (share u32) (sa i64) (disp u32) (flags u32) (t i64)) -> i64)
+
+;; Require got to equal want, counting a mismatch in bad so that one run reports every difference.
+(def- same ((bad int) (label str) (got any) (want any)) -> bool (!io !ffi)
+  (if (equal got want)
+    (progn (print (cat "ok " label)) t)
+    (progn (print-err (cat "FAIL " label ": got " (format-sexp got) ", want " (format-sexp want)))
+      (ffi-write-i64 bad 0 (fx+ 1 (ffi-read-i64 bad 0)))
+      nil)))
+
+;; Count a Win32 helper call that failed, so that it never passes for an answer of the runtime.
+(def- call-ok ((bad int) (what str) (ok bool)) -> bool (!io !ffi)
+  (if ok t
+    (let ((e (w-err)))
+      (print-err (cat "FAIL " what ": Win32 error " (str e)))
+      (ffi-write-i64 bad 0 (fx+ 1 (ffi-read-i64 bad 0)))
+      nil)))
+
+;; Create a symbolic link; returns 0 or the Win32 error. Flag 2 lets developer mode stand in for the
+;; privilege, and a Windows older than that flag refuses it with error 87, so ask once more without it.
+;; BOOLEAN fills one byte.
+(def- link-err ((link str) (target str) (flags i64)) -> i64 (!io !ffi)
+  (if (fx= (fxand (w-link link target flags) 255) 0)
+    (let ((e (w-err))) (if (and (fx= e 87) (fx= flags 2)) (link-err link target 0) e))
+    0))
+
+;; A link that must be made, once the first one proved this user may.
+(def- make-link ((bad int) (link str) (target str)) -> bool (!io !ffi)
+  (same bad (cat "link " link) (link-err link target 2) 0))
+
+;; A single-instance pipe server behind a link: open mode 3 serves both ways and 2 only writes,
+;; and mode 6 keeps messages apart.
+(def- serve-pipe ((bad int) (tok str) (link str) (open i64) (mode i64)) -> i64 (!io !ffi)
+  (let* ((name (cat "\\\\.\\pipe\\alien-acr-append-" tok "-" link))
+         (srv (w-pipe name open mode 1 65536 65536 0 0)))
+    (call-ok bad (cat "CreateNamedPipeA " link) (not (fx= srv -1)))
+    (make-link bad link name)
+    srv))
+
+;; A mailslot server behind a link. Wine fails GetFileType on one of these, which is the case
+;; that needs the file-pointer probe before the client may call it a stream.
+(def- serve-ms ((bad int) (tok str) (link str)) -> i64 (!io !ffi)
+  (let* ((name (cat "\\\\.\\mailslot\\alien-acr-append-" tok "-" link))
+         (srv (w-ms name 0 0 0)))
+    (call-ok bad (cat "CreateMailslotA " link) (not (fx= srv -1)))
+    (make-link bad link name)
+    srv))
+
+;; Bytes one read takes from a pipe server, or "" when it holds none. The client has closed its
+;; end by the time most of these run, and what it wrote stays buffered for the server.
+(def- drain ((bad int) (srv i64)) -> str (!io !ffi)
+  (let ((buf (ffi-alloc-buf 16384)))
+    (ffi-write-i64 buf 0 0)
+    (call-ok bad "PeekNamedPipe" (not (fx= (w-peek srv 0 0 0 buf 0) 0)))
+    (let* ((avail (ffi-read-u32 buf 0))
+           (text (if (fx> avail 0)
+                   (progn (ffi-write-i64 buf 8 0)
+                     (call-ok bad "ReadFile" (not (fx= (w-read srv (ffi-ptr-add buf 16) 16000 (ffi-ptr-add buf 8) 0) 0)))
+                     (ffi-read-str (ffi-ptr-add buf 16) (ffi-read-u32 buf 8)))
+                   "")))
+      (ffi-free-buf buf 16384)
+      text)))
+
+;; One queued mailslot message, or "" when none is queued.
+(def- drain-ms ((bad int) (srv i64)) -> str (!io !ffi)
+  (let ((buf (ffi-alloc-buf 512)))
+    (ffi-write-i64 buf 0 0)
+    (call-ok bad "GetMailslotInfo" (not (fx= (w-msinfo srv 0 (ffi-ptr-add buf 4) buf 0) 0)))
+    (let* ((cnt (ffi-read-u32 buf 0))
+           (text (if (and (fx> cnt 0) (fx< cnt 1000))
+                   (progn (ffi-write-i64 buf 8 0)
+                     (call-ok bad "ReadFile" (not (fx= (w-read srv (ffi-ptr-add buf 16) 400 (ffi-ptr-add buf 8) 0) 0)))
+                     (ffi-read-str (ffi-ptr-add buf 16) (ffi-read-u32 buf 8)))
+                   "")))
+      (ffi-free-buf buf 512)
+      text)))
+
+;; Write text from a pipe server; returns the byte count.
+(def- srv-write ((bad int) (srv i64) (text str)) -> i64 (!io !ffi)
+  (let ((buf (ffi-alloc-buf 128)))
+    (ffi-write-bytes (ffi-ptr-add buf 16) (len text) text)
+    (ffi-write-i64 buf 0 0)
+    (call-ok bad "WriteFile" (not (fx= (w-write srv (ffi-ptr-add buf 16) (len text) buf 0) 0)))
+    (let ((n (ffi-read-u32 buf 0))) (ffi-free-buf buf 128) n)))
+
+;; Close a server that was made.
+(def- stop ((bad int) (srv i64)) -> bool (!io !ffi)
+  (if (fx= srv -1) nil (call-ok bad "CloseHandle" (not (fx= (w-close srv) 0)))))
+
+;; Close every server in a list.
+(def- stop-all ((bad int) (srvs (list i64))) -> bool (!io !ffi)
+  (if (null srvs) t (progn (stop bad (car srvs)) (stop-all bad (cdr srvs)))))
+
+;; Wait, at 10 ms a step, for a file to appear.
+(def- wait-file ((name str) (n i64)) -> bool (!fs-ro !ffi)
+  (cond ((sys-stat name) t)
+        ((fx<= n 0) nil)
+        (t (w-sleep 10) (wait-file name (fx- n 1)))))
+
+;; Read back from a client handle, or "" when it holds nothing.
+(def- drain-client ((bad int) (h i64)) -> str (!io !ffi)
+  (let ((buf (ffi-alloc-buf 128)))
+    (ffi-write-i64 buf 0 0)
+    (call-ok bad "ReadFile client" (not (fx= (w-read h (ffi-ptr-add buf 16) 64 buf 0) 0)))
+    (let ((text (ffi-read-str (ffi-ptr-add buf 16) (ffi-read-u32 buf 0))))
+      (ffi-free-buf buf 128)
+      text)))
+
+;; The client was refused an append to this server-only pipe. Opening it for reading here and
+;; reading what the server writes proves the refusal consumed nothing: a second open that
+;; asked the path for FILE_APPEND_DATA would have connected, and closing that handle would
+;; have left the only instance broken until it was disconnected.
+(def- check-wonly ((bad int) (srv i64)) -> bool (!io !ffi)
+  (let ((h (w-create "pwonly" 2147483648 7 0 3 128 0)))
+    (same bad "a refused append leaves the server-only pipe for its reader"
+      (list (not (fx= h -1)) (if (fx= h -1) -999 (srv-write bad srv "srv!"))
+            (if (fx= h -1) "" (drain-client bad h)))
+      (list t 4 "srv!"))
+    (if (fx= h -1) t (call-ok bad "CloseHandle client" (not (fx= (w-close h) 0))))))
+
+;; Answer the cases whose order matters, then wait for the client to finish. The broken pipe
+;; loses its server between the client's open and its write, and the server-only pipe is read
+;; once the client says it was refused. `done` ends the wait either way, so a client that
+;; failed before either case cannot leave this program running.
+(def- wait-events ((bad int) (wonly i64) (broken i64) (wonly-done bool) (broken-done bool) (n i64)) -> bool (!io !fs !fs-ro !ffi)
+  (cond
+    ((sys-stat "done") t)
+    ((fx<= n 0) nil)
+    ((and (not wonly-done) (sys-stat "pwonly-done"))
+     (check-wonly bad wonly)
+     (wait-events bad wonly broken t broken-done n))
+    ((and (not broken-done) (sys-stat "broken-open"))
+     (stop bad broken)
+     (write-file "broken-go" "x")
+     (wait-events bad wonly broken wonly-done t n))
+    (t (w-sleep 10) (wait-events bad wonly broken wonly-done broken-done (fx- n 1)))))
+
+;; Every byte the client said it wrote, read back from the servers that took it.
+(def- check-servers ((bad int) (pipes (list i64)) (slots (list i64))) -> bool (!io !ffi)
+  (same bad "pipe append" (drain bad (nth 0 pipes)) "ABCde")
+  (same bad "pipe create append" (drain bad (nth 1 pipes)) "ABCde")
+  (same bad "pipe append truncate" (drain bad (nth 2 pipes)) "ABCde")
+  (same bad "pipe create append truncate" (drain bad (nth 3 pipes)) "ABCde")
+  (same bad "message pipe append keeps its messages"
+    (list (drain bad (nth 4 pipes)) (drain bad (nth 4 pipes))) (list "one" "two"))
+  (same bad "pipe append after refused positional calls" (drain bad (nth 5 pipes)) "ABCde")
+  (same bad "pipe append empty and large writes" (drain bad (nth 6 pipes)) (s/repeat "x" 8000))
+  (same bad "append-file to a pipe" (drain bad (nth 7 pipes)) "XYZ")
+  (same bad "mailslot append keeps its messages"
+    (list (drain-ms bad (nth 0 slots)) (drain-ms bad (nth 0 slots))) (list "ABC" "de"))
+  (same bad "mailslot create append" (drain-ms bad (nth 1 slots)) "ABC")
+  (same bad "mailslot append truncate" (drain-ms bad (nth 2 slots)) "ABC")
+  (same bad "mailslot create append truncate" (drain-ms bad (nth 3 slots)) "ABC"))
+
+;; Byte pipes behind each name, in order.
+(def- serve-pipes ((bad int) (tok str) (names (list str))) -> (list i64) (!io !ffi)
+  (if (null names) nil (cons (serve-pipe bad tok (car names) 3 0) (serve-pipes bad tok (cdr names)))))
+
+;; Mailslots behind each name, in order.
+(def- serve-slots ((bad int) (tok str) (names (list str))) -> (list i64) (!io !ffi)
+  (if (null names) nil (cons (serve-ms bad tok (car names)) (serve-slots bad tok (cdr names)))))
+
+;; Serve one run. The pipes a refusal needs come last in the list, after the ones
+;; check-servers reads, and each refusal gets its own: opening one at all takes its only
+;; instance, which is why the client may not learn anything by opening a path twice.
+(def- serve ((bad int) (tok str)) -> bool (!io !fs !fs-ro !ffi)
+  (let* ((appends (serve-pipes bad tok (list "p33" "p37" "p49" "p53")))
+         (msg (serve-pipe bad tok "pmsg" 3 6)) (pos (serve-pipe bad tok "ppos" 3 0))
+         (large (serve-pipe bad tok "plarge" 3 0)) (app (serve-pipe bad tok "papp" 3 0))
+         (refused (serve-pipes bad tok (list "p1" "pread" "prw" "prwapp" "proapp" "preadfile" "pwrite" "pexcl")))
+         (wonly (serve-pipe bad tok "pwonly" 2 0)) (broken (serve-pipe bad tok "pbroken" 3 0))
+         (pipes (append appends (list msg pos large app)))
+         (slots (serve-slots bad tok (list "m33" "m37" "m49" "m53")))
+         (plain-slot (serve-ms bad tok "m1")))
+    (make-link bad "disklink" "disk-target")
+    (make-link bad "danglink" "nowhere")
+    (write-file "ready" tok)
+    (same bad "the client finished" (wait-events bad wonly broken nil nil 18000) t)
+    (check-servers bad pipes slots)
+    (stop-all bad (append pipes (append slots (append refused (list plain-slot wonly)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((bad (ffi-alloc-buf 8)) (tok (cat (str (w-pid)) "-" (str (sys-time-ns)))))
+    (ffi-write-i64 bad 0 0)
+    (write-file "ro" "r")
+    (call-ok bad "SetFileAttributesA" (not (fx= (w-attrs "ro" 1) 0)))
+    (let ((e (link-err "nullink" "\\\\.\\NUL" 2)))
+      (cond
+        ((fx= e 1314)
+         (print "SKIP stream links: this user may not create symbolic links")
+         (write-file "skip" "x")
+         (write-file "ready" tok)
+         (same bad "the client finished" (wait-file "done" 18000) t))
+        (t (same bad "link nullink" e 0)
+           (serve bad tok))))
+    (let ((n (ffi-read-i64 bad 0)))
+      (if (fx= n 0) (progn (print "PASS stream append server") 0)
+        (progn (print-err (cat (str n) " failed server checks")) 1)))))

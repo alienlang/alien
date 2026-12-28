@@ -1117,6 +1117,11 @@ i64 (i64->ptr job) 56)))))))"))
 ;; Serialize the batch on the descriptor FIFO and stop at the first failed entry.
 (def- xa-acr-win-dio-ring-writer ()
   '((routine "rt_acr_win_dio_ring_write" ((r i64) (file i64) (h i64)) -> (i64) (attrs noguard)
+      ;; A ring writes at offsets, so a stream refuses one as it refuses fd-pwrite. Without
+      ;; this the shared transfer would reopen the pipe and write where it pleased.
+      (let ((d i64 (call "rt_acr_win_dio_disk" h)))
+        (if (< d 0) (ret d))
+        (if (== d 0) (ret -29)))
       (let* ((p ptr (i64->ptr r)) (owner i64 (load i64 (i64->ptr file) 16))
              (access i64 (load i64 (i64->ptr owner) 176)) (n i64 (load i64 p 40))
              (batch i64 (load i64 p 32)) (payload i64 (+ batch (shl n 4)))
@@ -1208,7 +1213,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_detach:iii:i rt_acr_win_dio_wait:iii: rt_acr_win_dio_submit:iii:i rt_acr_win_dio_complete:ii: "
       "rt_acr_win_dio_worker:i: rt_acr_win_dio_errno::i rt_acr_win_dio_bool:i:i rt_acr_win_dio_close:ii:i "
       "rt_acr_win_dio_disk:i:i rt_acr_win_dio_metadata:iii:i rt_acr_win_dio_read:iiii:i "
-      "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_std_write:iii:i rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
+      "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_std_write:iii:i rt_acr_win_dio_append_only:ii:i rt_acr_win_dio_withdraw:i: rt_acr_win_dio_delete_created:i: rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
       "rt_acr_win_dio_owned:i:i rt_acr_win_dio_xpause:iiii:i rt_acr_win_dio_xstep:iiiii:i rt_acr_win_dio_xend:ii: "
       "rt_acr_win_dio_xreap:i: rt_acr_win_dio_xgrow:i: "
       "rt_acr_win_dio_xclose:ii:i rt_acr_win_dio_xopen:i:i rt_acr_win_dio_xread:i:i rt_acr_win_dio_xfer:i:i "

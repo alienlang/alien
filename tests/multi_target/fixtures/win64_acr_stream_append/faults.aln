@@ -1,0 +1,122 @@
+;;; tests/multi_target/fixtures/win64_acr_stream_append/faults.aln -- the ACR half of the fault
+;;; checks in win64_acr_stream_append_test.aln, which builds it with --inject append-faults so
+;;; that six Win32 calls of its runtime answer by file name. Wine cannot make the cases that matter most on its own: it has no
+;;; append-only ACL, it will not fail GetFileType on a disk file, and a file does not become
+;;; read-only between two calls of one open unless something makes it. The stand-in keys on the
+;;; name of the file, so this program just opens the names and says what must come back.
+;;;
+;;; The loops are the leak check. The stand-in counts the handles of each name that are still
+;;; open and refuses a ninth with an error nothing here expects, so an open that keeps the
+;;; first HANDLE after reopening it, or keeps one on a path that failed, stops the loop long
+;;; before the loop ends. The runner makes the files that must exist first, because a name the stand-in denies
+;;; ordinary writing to could not be written from here either.
+
+;; Require got to equal want, naming both when they differ.
+(def- same ((label str) (got any) (want any)) -> bool !io
+  (if (equal got want) (progn (print (cat "ok " label)) t)
+    (error (cat "FAIL " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Write a whole string through a descriptor; returns the byte count.
+(def- put ((fd i64) (text str)) -> i64 (!io !fs)
+  (sys-fd-write-bytes fd text 0 (len text)))
+
+;; Open and close a name n times, keeping the first answer that wasn't want.
+(def- refuse-loop ((name str) (flags i64) (n i64) (want i64) (bad i64)) -> i64 (!io !fs)
+  (if (fx<= n 0) bad
+    (let ((fd (fd-open name flags 0)))
+      (refuse-loop name flags (fx- n 1) want
+        (if (or (fx= bad 0) (fx= fd want))
+          (if (fx= fd want) bad fd)
+          bad)))))
+
+;; Append one byte positionally through a fresh descriptor, n times. Returns the rounds done.
+(def- append-loop ((name str) (flags i64) (n i64) (done i64)) -> i64 (!io !fs)
+  (if (fx<= n 0) done
+    (let* ((fd (fd-open name flags 0))
+           (ok (and (fx>= fd 0) (fx= (fd-pwrite fd "x" 0) 1) (fx= (fd-close fd) 0))))
+      (append-loop name flags (fx- n 1) (if ok (fx+ done 1) done)))))
+
+;; Ordinary writing is denied with error 5, which is what an append-only ACL does. Only the
+;; second open can get these descriptors, and positional I/O has to see the append bit in what
+;; that open recorded. A sharing or lock violation maps to the same -13, and those names must
+;; not get a second open at all: the stand-in would let one through if it came.
+(def- check-second-open () -> bool (!io !fs)
+  (let ((fd (fd-open "only" 33 0)))
+    (same "an append-only file opens on the second try"
+      (list (fx>= fd 0) (fd-pwrite fd "XX" 0) (put fd "YY") (fd-close fd) (read-file "only"))
+      (list t 2 2 0 "0123XXYY")))
+  (let ((fd (fd-open "onlyrw" 34 0)))
+    (same "a read-write append-only file opens on the second try"
+      (list (fx>= fd 0) (fd-pread fd 2 1) (fd-pwrite fd "Z" 0) (fd-close fd) (read-file "onlyrw"))
+      (list t "12" 1 0 "0123Z")))
+  (same "a sharing or lock violation gets no second open"
+    (list (fd-open "err32" 33 0) (fd-open "err33" 33 0) (read-file "err32") (read-file "err33"))
+    (list -13 -13 "0123" "0123"))
+  ;; Ordinary writing and the append-only reopen are both denied here. Each round still has to
+  ;; close the access-0 handle whose reopen failed, and the loop can't finish if one stays
+  ;; behind, since the stand-in refuses a ninth handle with an error nothing here expects.
+  (same "a failed append-only reopen leaves no handle behind"
+    (list (refuse-loop "onlyreopen" 33 32 -13 0) (read-file "onlyreopen")) (list 0 "0123"))
+  ;; Nine rounds would already meet the stand-in's limit if the second open kept the
+  ;; access-0 handle it reopened, or the descriptor kept its positional one.
+  (same "append-only opens leave no handle behind"
+    (list (append-loop "only" 33 32 0) (append-loop "onlyrw" 34 32 0)
+          (len (read-file "only")) (len (read-file "onlyrw")))
+    (list 32 32 40 37)))
+
+;; ReOpenFile fails with error 5, as it does on a file another writer made read-only between
+;; the two calls. The open reopened first, so it never reached the truncation.
+(def- check-failed-reopen () -> bool (!io !fs)
+  (same "a truncated append whose reopen fails"
+    (list (refuse-loop "h1" 49 32 -13 0) (fd-open "h1" 53 420) (fd-open "h1" 33 0) (read-file "h1"))
+    (list 0 -13 -13 "ORIGINAL")))
+
+;; GetFileType fails on a disk file, once with a seek that works and once with a seek that
+;; fails for a reason other than having no file pointer. Neither may become a stream, which
+;; would write from offset zero and lose the file.
+(def- check-unknown-type () -> bool (!io !fs)
+  (same "a disk file of unknown type is refused"
+    (list (refuse-loop "gft" 33 32 -13 0) (refuse-loop "gftseek" 33 32 -13 0)
+          (refuse-loop "gft" 49 8 -13 0) (read-file "gft") (read-file "gftseek"))
+    (list 0 0 0 "ORIGINAL" "ORIGINAL")))
+
+;; The truncation itself fails after the reopen worked, and the overlapped reopen behind
+;; positional I/O fails on a descriptor that must then append through its own handle.
+(def- check-late-failures () -> bool (!io !fs)
+  (same "a truncation that fails keeps the file"
+    (list (refuse-loop "cutfail" 49 32 -28 0) (read-file "cutfail")) (list 0 "ORIGINAL"))
+  (let ((fd (fd-open "syncpos" 33 0)))
+    (same "positional appends through the descriptor's own handle"
+      (list (fx>= fd 0) (fd-pwrite fd "XX" 0) (put fd "YY") (fd-pwrite fd "Z" 0) (fd-close fd)
+            (read-file "syncpos"))
+      (list t 2 2 1 0 "0123XXYYZ"))))
+
+;; An exclusive create asks for append access itself, so a reopen denied outright cannot
+;; strand an empty file: there is no reopen. A type the runtime cannot learn still fails the
+;; open after the create, and that failure deletes the file through its handle, so the retry
+;; makes it rather than meeting -17. The stand-in makes that case compete, too. Right after the
+;; create it tries to open the new file without sharing deletion and it holds a reader that does
+;; share deletion, so the cleanup can't lean on reopening for DELETE or on the file being closed
+;; everywhere else.
+(def- check-exclusive () -> bool (!io !fs !fs-ro)
+  (let ((fd (fd-open "exclreopen" 45 420)))
+    (same "an exclusive append needs no reopen"
+      (list (fx>= fd 0) (fd-pwrite fd "XX" 0) (put fd "YY") (fd-close fd)
+            (read-file "exclreopen") (fd-open "exclreopen" 45 420))
+      (list t 2 2 0 "XXYY" -17)))
+  (same "a failed exclusive append leaves no file behind competing readers"
+    (list (fd-open "newgft" 45 420) (sys-stat "newgft")) (list -13 nil))
+  (let ((fd (fd-open "newgft" 45 420)))
+    (same "the retry makes the file"
+      (list (fx>= fd 0) (put fd "n") (fd-close fd) (read-file "newgft")) (list t 1 0 "n"))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (check-second-open)
+  (check-failed-reopen)
+  (check-unknown-type)
+  (check-late-failures)
+  (check-exclusive)
+  (same "a hundred appends leave no handle behind"
+    (list (append-loop "leak" 33 100 0) (len (read-file "leak"))) (list 100 104))
+  (print "PASS append faults")
+  0)
