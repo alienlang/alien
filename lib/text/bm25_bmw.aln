@@ -1021,7 +1021,7 @@
              (bmw2-one-dom pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 pos0
                            pp1 bb1 tmq1 ik11 pos1 hids hscs thrq
                            (dnorm-cut-tf1 ik10 thr) (dnorm-cut-tf1 (f64+ ik10 ik11) thr))))
-          ((and (fx< doc0 doc1) (fx>= tmq0 thrq))
+          ((fx< doc0 doc1)
            (let ((nb0 (fx+ b0 (fxshr (fx- pos0 p0) 6))))
              (cond
                ((and (fx> thrq 0) (fx< (i32-vec-ref bq nb0) thrq))
@@ -1059,26 +1059,20 @@
                        (ftf0 (f64 (i32-vec-ref ptfs pos0)))
                        (sc (f64/ (f64* ik10 ftf0) (f64+ ftf0 (f64-vec-ref dnorms doc0)))))
                   (bmw2-push! pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 nc0 pp1 bb1 tmq1 ik11 c1 hids hscs hlen doc0 sc))))))
-          ((or (fx>= doc1 (doc-sentinel)) (fx< (fx+ tmq0 tmq1) thrq))
-           (drain-loop hids hscs hlen nil))
+          ;; Here both cursors are at the same document: the arms above take every query with a term bound below thrq.
+          ((fx>= doc1 (doc-sentinel)) (drain-loop hids hscs hlen nil))
           (t
            (let* ((p1 (fxand pp1 134217727))
                   (p1e (fxshr pp1 27))
                   (b1 (fxand bb1 134217727))
                   (nb1 (fx+ b1 (fxshr (fx- pos1 p1) 6)))
-                  (blk0 (fx+ b0 (fxshr (fx- pos0 p0) 6)))
-                  (nb0 (if (fx= doc0 doc1) blk0 (blk-ge bdoc blk0 b0e doc1))))
+                  (nb0 (fx+ b0 (fxshr (fx- pos0 p0) 6))))
              (cond
-               ((fx>= nb0 b0e)
-                (if (fx< tmq1 thrq)
-                  (drain-loop hids hscs hlen nil)
-                  (bmw2-loop pdocs ptfs bdoc bq dnorms k pp1 bb1 tmq1 ik11 c1
-                             pp0 bb0 tmq0 ik10 (fxor (fxshl (doc-sentinel) 27) p0e) hids hscs hthr)))
                ((fx< (fx+ (i32-vec-ref bq nb0) (i32-vec-ref bq nb1)) thrq)
                 (let* ((bmd0 (i32-vec-ref bdoc nb0))
                        (bmd1 (i32-vec-ref bdoc nb1))
                        (se (if (fx< bmd0 bmd1) bmd0 bmd1))
-                       (tgt (if (fx< se (doc-sentinel)) (fx+ se 1) (doc-sentinel))))
+                       (tgt (fx+ se 1)))
                   (if (fx<= (fx- p0e pos0) (fx- p1e pos1))
                     (bmw2-loop pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10
                                (seek2-cur pdocs bdoc pp0 bb0 pos0 (fxor (fxshl nb0 27) tgt))
@@ -1107,32 +1101,52 @@
   ;; Term-at-a-time accumulator for many-term queries
   ;; ---------------------------------------------------------------------------
 
-  ;; Adds the scores of postings [p..p1), weighted by ik1, and then of every term in qts to the per-document sums acc.
-  ;; Terms go in order, so each sum is bit-identical to scoring document by document. Every score is positive, so 0.0
-  ;; marks a document without any of the terms.
-  (def- accum-terms ((acc !f64-vec) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (p1 i64) (ik1 f64)
-                     (idx core/Bm25Index) (qts (list (pair i64 i64)))) -> f64-vec
-    (cond
-      ((fx< p p1)
-       (let* ((d (i32-vec-ref pdocs p)) (ftf (f64 (i32-vec-ref ptfs p))))
-         (accum-terms (f64-vec-set acc d (f64+ (f64-vec-ref acc d) (f64/ (f64* ik1 ftf) (f64+ ftf (f64-vec-ref dnorms d)))))
-                      pdocs ptfs dnorms (fx+ p 1) p1 ik1 idx qts)))
-      ((null qts) acc)
-      (t (let* ((tid (car (car qts))) (po (core/bm25index-term-post-off idx)))
-           (accum-terms acc pdocs ptfs dnorms (i32-vec-ref po tid) (i32-vec-ref po (fx+ tid 1))
-                        (core/term-weight (core/bm25index-term-idf-k1 idx) tid (cdr (car qts))) idx (cdr qts))))))
+  ;; Documents that one pass of the windowed top-k accumulator covers above 16,384 docs (16 KiB in L1 data cache).
+  (defmacro accum-window () `2048)
 
-  ;; Per-document score sums of qts over all documents.
-  (def- score-sums ((idx core/Bm25Index) (qts (list (pair i64 i64)))) -> f64-vec
-    (accum-terms (lim/f64-vec-zeros (core/bm25index-num-docs idx)) (core/bm25index-post-docs idx) (core/bm25index-post-tfs idx)
-                 (core/bm25index-doc-norms idx) 0 0 0.0 idx qts))
+  ;; Adds the scores of postings [p..p1), packed as pp=(p1<<27)|p and weighted by ik1, to acc (lane 0 = doc base).
+  (def- add-postings ((acc !f64-vec) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (pp i64) (base i64) (ik1 f64)) -> !f64-vec
+    (let ((p (fxand pp 134217727)))
+      (if (fx>= p (fxshr pp 27)) acc
+        (let* ((d (i32-vec-ref pdocs p)) (i (fx- d base)) (ftf (f64 (i32-vec-ref ptfs p))))
+          (add-postings (f64-vec-set acc i (f64+ (f64-vec-ref acc i) (f64/ (f64* ik1 ftf) (f64+ ftf (f64-vec-ref dnorms d)))))
+                        pdocs ptfs dnorms (fx+ pp 1) base ik1)))))
 
-  ;; True iff the terms besides the most frequent one have at least num-docs / 24 postings together. One pass over a
-  ;; dense accumulator then costs less than keeping that many cursors ordered; below that, skipping blocks wins.
-  (def- accum-worth? ((idx core/Bm25Index) (qts (list (pair i64 i64))) (sum i64) (mx i64)) -> bool
-    (if (null qts) (fx>= (fx* (fx- sum mx) 24) (core/bm25index-num-docs idx))
-      (let ((df (core/bm25-term-df idx (car (car qts)))))
-        (accum-worth? idx (cdr qts) (fx+ sum df) (lim/max-i64 mx df)))))
+  ;; Adds the scores of every term in qts over [base .. base + len(acc)) to zeroed acc. Terms go in order, so each sum
+  ;; is bit-identical to scoring document by document. Every score is positive, so 0.0 marks a document without any term.
+  (def- score-sums ((acc !f64-vec) (base i64) (idx core/Bm25Index) (qts (list (pair i64 i64)))) -> !f64-vec
+    (if (null qts) acc
+      (let* ((tid (car (car qts))) (po (core/bm25index-term-post-off idx)) (pdocs (core/bm25index-post-docs idx))
+             (p0 (i32-vec-ref po tid)) (pe (i32-vec-ref po (fx+ tid 1)))
+             (p (if (fx<= base 0) p0 (bsearch-ge pdocs p0 pe base)))
+             (p1 (bsearch-ge pdocs p pe (fx+ base (f64-vec-len acc)))))
+        (score-sums (add-postings acc pdocs (core/bm25index-post-tfs idx) (core/bm25index-doc-norms idx)
+                                  (fxor (fxshl p1 27) p) base
+                                  (core/term-weight (core/bm25index-term-idf-k1 idx) tid (cdr (car qts))))
+                    base idx (cdr qts)))))
+
+  ;; Density gate: when nd < 0 (small-index mode, |nd| docs), true iff non-max terms total >= |nd| / 24 postings;
+  ;; when nd > 0 (windowed mode), true iff every term has df >= nd / 16, non-max terms total >= nd / 8, and Q14 score
+  ;; upper bounds (w * term-max-q) stay balanced (0 < min and max <= 3x min); dfp = (nm << 25) | mdf.
+  (def- dense-qts? ((po i32-vec) (tmq i32-vec) (nd i64) (qts (list (pair i64 i64)))
+                    (dfp i64) (mub i64) (min-ub i64)) -> bool
+    (if (null qts)
+      (let ((nm (fxshr dfp 25)))
+        (if (fx< nd 0)
+          (fx>= (fx* nm 24) (fx- 0 nd))
+          (and (fx>= (fxshl nm 3) nd) (fx> min-ub 0) (fx<= mub (fx* min-ub 3)))))
+      (let* ((p (car qts)) (tid (car p)) (w (cdr p))
+             (df (fx- (i32-vec-ref po (fx+ tid 1)) (i32-vec-ref po tid)))
+             (mdf (fxand dfp 33554431))
+             (nm (fx+ (fxshr dfp 25) (if (fx< df mdf) df mdf)))
+             (ndf (fxor (fxshl nm 25) (if (fx> df mdf) df mdf))))
+        (and (fx<= w 65536)
+             (if (fx< nd 0)
+               (dense-qts? po tmq nd (cdr qts) ndf 0 0)
+               (and (fx>= (fxshl df 4) nd)
+                    (let ((ub (fx* w (i32-vec-ref tmq tid))))
+                      (dense-qts? po tmq nd (cdr qts) ndf
+                                  (if (fx> ub mub) ub mub) (if (fx< ub min-ub) ub min-ub)))))))))
 
   ;; Lists the documents below i that have a sum, walking backward so the result needs no reverse.
   (def- accum-to-list ((sums f64-vec) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
@@ -1144,27 +1158,58 @@
   ;; up to three lists is as fast as a pass over all documents.
   (def accum-union ((idx core/Bm25Index) (qts (list (pair i64 i64)))) -> (list (pair i64 f64))
     (let ((nd (core/bm25index-num-docs idx)))
-      (if (and (fx<= nd 16384) (fx> (len qts) 3) (accum-worth? idx qts 0 0))
-        (accum-to-list (score-sums idx qts) nd nil) nil)))
+      (if (and (fx<= nd 16384) (fx> (len qts) 3)
+               (dense-qts? (core/bm25index-term-post-off idx) (core/bm25index-term-max-q idx) (fx- 0 nd) qts 0 0 0))
+        (accum-to-list (score-sums (lim/f64-vec-zeros nd) 0 idx qts) nd nil) nil)))
 
   ;; First document at or after d whose sum exceeds thr, or the length of acc.
-  (def- next-accum-above ((acc f64-vec) (d i64) (thr f64)) -> i64
+  (def- next-accum-above ((acc &f64-vec) (d i64) (thr f64)) -> i64
     (if (or (fx>= d (f64-vec-len acc)) (f64> (f64-vec-ref acc d) thr)) d (next-accum-above acc (fx+ d 1) thr)))
 
-  ;; Selects the top k documents of a filled accumulator. Documents come in ascending order, so a tie with the heap
-  ;; root always loses.
-  (def- rank-accum ((acc f64-vec) (d0 i64) (k i64) (filt (? (fn (i64) bool)))
-                    (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (let ((d (next-accum-above acc d0 (if (fx= hlen k) (f64-vec-ref hscs 0) 0.0))))
+  ;; Zeroes acc from i on.
+  (def- clear-accum ((acc !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len acc)) acc (clear-accum (f64-vec-set acc i 0.0) (fx+ i 1))))
+
+  ;; Maximum Q14 block upper bound across blocks [b..be) up to the first block reaching last-doc.
+  (def- blk-win-max ((bdoc i32-vec) (bq i32-vec) (b i64) (be i64) (last-doc i64) (mx i64)) -> i64
+    (if (fx>= b be) mx
+      (let* ((q (i32-vec-ref bq b)) (mx1 (if (fx> q mx) q mx)))
+        (if (fx>= (i32-vec-ref bdoc b) last-doc) mx1
+          (blk-win-max bdoc bq (fx+ b 1) be last-doc mx1)))))
+
+  ;; True iff the sum of per-term Q14 block bounds over [base..last-doc] falls strictly below need; win=(last-doc<<25)|base.
+  (def- win-skip? ((bo i32-vec) (bdoc i32-vec) (bq i32-vec) (qts (list (pair i64 i64))) (win i64) (need i64)) -> bool
+    (cond
+      ((fx<= need 0) nil)
+      ((null qts) t)
+      (t (let* ((p (car qts)) (tid (car p))
+                (be (i32-vec-ref bo (fx+ tid 1)))
+                (ba (bsearch-ge bdoc (i32-vec-ref bo tid) be (fxand win 33554431)))
+                (ub (fx* (cdr p) (blk-win-max bdoc bq ba be (fxshr win 25) 0))))
+           (win-skip? bo bdoc bq (cdr qts) win (fx- need ub))))))
+
+  ;; Selects the top k documents from windowed sums in acc, skipping windows whose block bounds cannot beat the heap root.
+  (def- rank-accum ((acc !f64-vec) (i0 i64) (k i64) (filt (? (fn (i64) bool))) (hids !i32-vec) (hscs !f64-vec) (hlen i64)
+                    (base i64) (idx core/Bm25Index) (qts (list (pair i64 i64)))) -> (list core/Bm25Hit)
+    (let* ((w (f64-vec-len acc))
+           (i (next-accum-above acc i0 (if (fx= hlen k) (f64-vec-ref hscs 0) 0.0)))
+           (d (fx+ base i)))
       (cond
-        ((fx>= d (f64-vec-len acc)) (drain-loop hids hscs hlen nil))
-        ((and (not (null filt)) (not (funcall filt d))) (rank-accum acc (fx+ d 1) k filt hids hscs hlen))
+        ((fx>= i w)
+         (if (fx>= d (core/bm25index-num-docs idx)) (drain-loop hids hscs hlen nil)
+           (let ((skip (and (fx= hlen k)
+                            (win-skip? (core/bm25index-term-blk-off idx) (core/bm25index-blk-max-doc idx)
+                                       (core/bm25index-blk-max-q idx) qts
+                                       (fxor (fxshl (fx- (fx+ d w) 1) 25) d) (thr-to-q14-root hscs)))))
+             (rank-accum (if skip acc (score-sums (clear-accum acc 0) d idx qts))
+                         (if skip w 0) k filt hids hscs hlen d idx qts))))
+        ((and (not (null filt)) (not (funcall filt d))) (rank-accum acc (fx+ i 1) k filt hids hscs hlen base idx qts))
         (t
-         (let* (((hs0 !f64-vec) (f64-vec-set hscs k (f64-vec-ref acc d)))
+         (let* (((hs0 !f64-vec) (f64-vec-set hscs k (f64-vec-ref acc i)))
                 (plan (heap-plan hids hs0 k hlen d))
                 ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan d))
                 ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan)))
-           (rank-accum acc (fx+ d 1) k filt hi1 hs1 (if (fx< hlen k) (fx+ hlen 1) hlen)))))))
+           (rank-accum acc (fx+ i 1) k filt hi1 hs1 (if (fx< hlen k) (fx+ hlen 1) hlen) base idx qts))))))
 
   ;; Runs Block-Max WAND over already-canonicalized sorted unique (tid . qtf) query terms.
   (def bm25-search-terms-bmw ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
@@ -1219,12 +1264,18 @@
              (fx> (core/bm25index-num-postings idx) 134217727)
              (fx> (i32-vec-len (core/bm25index-blk-max-doc idx)) 134217727))
          (exhaustive-search idx qts k filt))
-        ;; Bound the extra working set for small indexes. On large indexes, keep pruning unless the heap cannot fill
-        ;; before the last possible hit. Check density only when the query can use the accumulator.
-        ((and (fx> q 3) (or (and (fx<= nd 16384) (or (fx>= q 8) (fx>= keff 10))) (fx= keff nd))
-              (accum-worth? idx qts 0 0))
-         (rank-accum (score-sums idx qts) 0 keff filt
-                     (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0))
+        ;; Keep the single-window density rule up to 16,384 documents. Above that, sum in 2,048-document L1 windows
+        ;; (pruning cold windows via block bounds) only when every term is dense (>= nd / 16), companion terms total
+        ;; >= nd / 8, and Q14 score bounds stay balanced; selective or skewed queries stay on cursors.
+        ((let ((small (and (fx> q 3) (or (fx= keff nd) (and (fx<= nd 16384) (or (fx>= q 8) (fx>= keff 10)))))))
+           (and (or small
+                    (and (fx> nd 16384)
+                         (or (fx>= q 4) (and (fx>= keff 4) (or (fx= q 3) (not (null filt)))) (fx>= keff 10))))
+                (dense-qts? (core/bm25index-term-post-off idx) (core/bm25index-term-max-q idx)
+                            (if small (fx- 0 nd) nd) qts 0 0 1152921504606846975)))
+         (let ((w0 (if (fx<= nd 16384) nd (accum-window))))
+           (rank-accum (score-sums (lim/f64-vec-zeros w0) 0 idx qts) 0 keff filt
+                       (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0 0 idx qts)))
         (t
          (let* (((cs0 !i64-vec) (sort-cs (init-packed-cs idx qts 0 (i64-vec-make q 0)) q 1))
                 (cm (init-cmeta idx qts 0 (i32-vec-make (fxshl q 3) 0)))

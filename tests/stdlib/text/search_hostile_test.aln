@@ -11,6 +11,7 @@
 (import text.search_limits :as lim)
 (import text.bm25 :as bm25)
 (import text.bm25_core :as bm25c)
+(import text.bm25_bmw :as bmw)
 (import text.bm25_tok :as bt)
 (import ann.hnsw :as hnsw)
 (import text.search :as srch)
@@ -588,6 +589,250 @@
               (bm25-err? (patch32 wire (fx- (len wire) 4) 2147483648) "negative or oversized")
               (bm25-err? (patch32 wire (fx- (len wire) 400) 4294967295) "negative or oversized")))))))
 
+;; ---------------------------------------------------------------------------
+;; Top-k engines (cursors, windowed accumulator, one- and two-term loops) against the exhaustive engine
+;; ---------------------------------------------------------------------------
+
+;; Word drawn from octave o of the vocabulary: t1, then t2..t3, t4..t7 and so on. Higher octaves hold rarer words.
+(def- eng-word ((o i64) (x i64)) -> str (cat "t" (str (fx+ (fxshl 1 o) (fxand (fxshr x 9) (fx- (fxshl 1 o) 1)))) " "))
+
+;; Appends n words whose octaves are uniform in lo..hi, so that word frequencies fall off like 1/rank.
+(def- eng-text ((n i64) (lo i64) (hi i64) (x i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (let* ((y (next-rand x)) (z (next-rand (fx+ y n))))
+      (eng-text (fx- n 1) lo hi z (cat acc (eng-word (fx+ lo (pick (fxshr y 7) (fx+ 1 (fx- hi lo)))) z))))))
+
+;; Fills out with documents of 0 to 15 words. One in four repeats one of 37 texts, so that ties span blocks and windows.
+(def- eng-docs ((i i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i (len out)) out
+    (let ((x (next-rand (fx* 7919 (fx+ 1 (if (fx= (fxand i 3) 0) (fxmod i 37) i))))))
+      (eng-docs (fx+ i 1) (vec-set out i (eng-text (fxand (fxshr x 5) 15) 0 12 x ""))))))
+
+;; Compares every engine that query q can reach with the exhaustive one for each k, with and without a filter.
+(def- eng-same? ((idx bm25c/Bm25Index) (q str) (ks (list i64))) -> bool
+  (or (null ks)
+      (let ((qts (match (bmw/extract-query-terms idx q) ((res/Ok x) x) ((res/Err e) (error e)))) (k (car ks))
+            (third (lambda ((d i64)) -> bool (fx= (fxmod d 3) 1))))
+        (and (plan-eq? (bmw/bm25-search-terms-bmw idx qts k nil) (bmw/bm25-search-terms-exhaustive idx qts k nil))
+             (plan-eq? (bmw/bm25-search-terms-bmw idx qts k third) (bmw/bm25-search-terms-exhaustive idx qts k third))
+             (eng-same? idx q (cdr ks))))))
+
+;; Runs n random queries of 1 to 10 words. Half add a rare word to common ones, which cursors serve; common words alone
+;; use the accumulator. Words may repeat.
+(def- eng-queries? ((idx bm25c/Bm25Index) (n i64) (x i64) (ks (list i64))) -> bool
+  (or (fx<= n 0)
+      (let* ((y (next-rand x)) (z (next-rand (fx+ y n))) (rare (if (fx= (fxand n 1) 0) (eng-word (fx+ 8 (pick (fxshr y 4) 5)) z) ""))
+             (q (cat rare (eng-text (fx+ 1 (pick (fxshr z 6) 9)) 0 (if (fx= (fxand n 2) 0) 3 11) z ""))))
+        (and (eng-same? idx q ks) (eng-queries? idx (fx- n 1) z ks)))))
+
+;; One corpus of nd documents under k1 and b.
+(def- eng-corpus? ((nd i64) (k1 f64) (b f64) (n i64) (ks (list i64))) -> bool
+  (match (bm25/bm25-build-cfg (eng-docs 0 (vec-make nd "")) (bm25/bm25-config k1 b (bm25/default-tok-opts)))
+    ((res/Err _) nil)
+    ((res/Ok idx) (eng-queries? idx n (fx+ nd 11) ks))))
+
+;; True iff hs holds exactly the documents want, in order.
+(def- ids-eq? ((hs (list bm25/Bm25Hit)) (want (list i64))) -> bool
+  (if (or (null hs) (null want)) (and (null hs) (null want))
+    (and (fx= (bm25/bm25hit-id (car hs)) (car want)) (ids-eq? (cdr hs) (cdr want)))))
+
+;; True iff a search succeeded with exactly the documents want, in order.
+(def- hit-ids? ((got (res/Result (list bm25/Bm25Hit) str)) (want (list i64))) -> bool
+  (match got ((res/Err _) nil) ((res/Ok hs) (ids-eq? hs want))))
+
+;; Document i of a corpus where "xx" and "yy" fill aligned blocks: 0 and 1 hold one of them each, 2..199 both. The second
+;; blocks, up to 128, are too weak for the top hit, which is 129, the first document after them.
+(def- skip-doc ((i i64)) -> str
+  (cond ((fx= i 0) (rep-str "xx " 8)) ((fx= i 1) (rep-str "yy " 8)) ((fx= i 129) (rep-str "xx yy " 9))
+        ((fx< i 200) (cat "xx yy " (rep-str "pad " 30))) (t "zz")))
+
+;; Fills out with that corpus.
+(def- skip-docs ((i i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i (len out)) out (skip-docs (fx+ i 1) (vec-set out i (skip-doc i)))))
+
+;; The two-term loop must resume exactly after a skipped pair of blocks.
+(def- test-block-skip? () -> bool
+  (match (bm25/bm25-build (skip-docs 0 (vec-make 600 "")))
+    ((res/Err _) nil)
+    ((res/Ok idx) (and (hit-ids? (bm25/bm25-search idx "xx yy" 1) (list 129)) (eng-same? idx "xx yy" '(1 2 3 4 200))))))
+
+;; Sizes around the 2,048-document L1 top-k window and 16,384-document threshold, extreme k1 and b, and varied k.
+(def- test-engines? () -> bool
+  (and (eng-corpus? 1 1.2 0.75 8 '(0 1 2)) (eng-corpus? 63 1.2 0.75 24 '(-1 0 1 7 62 63 64 1152921504606846975))
+       (eng-corpus? 2048 1.2 0.75 8 '(1 4 10)) (eng-corpus? 2049 1.2 0.75 8 '(1 4 10))
+       (eng-corpus? 3000 1.2 0.75 48 '(1 3 10 100)) (eng-corpus? 3000 0.0 1.0 16 '(1 10 100)) (eng-corpus? 3000 1000000.0 1.0 16 '(1 10))
+       (eng-corpus? 3000 1.2 0.0 16 '(1 10 100)) (eng-corpus? 3000 1e-9 0.75 16 '(1 10))
+       (eng-corpus? 16384 1.2 0.75 6 '(1 10)) (eng-corpus? 16385 1.2 0.75 6 '(1 4 10 16385)) (eng-corpus? 33000 1.2 0.75 24 '(1 4 10 300))))
+
+;; Appends two-letter words [i..e) from "aa", "ab", ... (ten per initial letter).
+(def- two-letter-words ((i i64) (e i64) (acc str)) -> str
+  (if (fx>= i e) acc
+    (two-letter-words (fx+ i 1) e (cat acc (bytes-byte (fx+ 97 (fx/ i 10))) (bytes-byte (fx+ 97 (fxmod i 10))) " "))))
+
+;; Copies the first n lanes of src into dst.
+(def- copy-i32-prefix ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst (copy-i32-prefix src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+;; Round-trips idx through bm25-encode / bm25-decode after dropping the final single-term document so the last vocabulary
+;; term stays in the snapshot with df = 0.
+(def- zero-df-tail-snap ((idx bm25c/Bm25Index)) -> bm25c/Bm25Index
+  (let* ((nd1 (fx- (bm25c/bm25index-num-docs idx) 1))
+         (nt (bm25c/bm25index-num-terms idx))
+         (np1 (fx- (bm25c/bm25index-num-postings idx) 1))
+         (dl (copy-i32-prefix (bm25c/bm25index-doc-lens idx) 0 nd1 (i32-vec-make nd1 0)))
+         (po0 (copy-i32-prefix (bm25c/bm25index-term-post-off idx) 0 (fx+ nt 1) (i32-vec-make (fx+ nt 1) 0)))
+         (po (i32-vec-set po0 nt np1))
+         (pd (copy-i32-prefix (bm25c/bm25index-post-docs idx) 0 np1 (i32-vec-make np1 0)))
+         (pt (copy-i32-prefix (bm25c/bm25index-post-tfs idx) 0 np1 (i32-vec-make np1 0)))
+         (empty (i32-vec-make 0 0))
+         (raw (bm25c/build-derived-index (bm25c/bm25index-cfg idx) nd1 nt (fx- (bm25c/bm25index-total-tokens idx) 1)
+                                         dl (bm25c/bm25index-term-bytes idx) (bm25c/bm25index-term-offs idx)
+                                         po pd pt empty empty))
+         (wire (match (bm25/bm25-encode raw) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (match (bm25/bm25-decode wire) ((res/Ok s) s) ((res/Err e) (error e)))))
+
+;; True iff hit list hs contains document id target.
+(def- hits-have-id? ((hs (list bm25c/Bm25Hit)) (target i64)) -> bool
+  (and (pairp hs) (or (fx= (bm25/bm25hit-id (car hs)) target) (hits-have-id? (cdr hs) target))))
+
+;; Copies bq into dst, zeroing any block whose blk-max-doc equals target-doc.
+(def- zero-bq-at ((bdoc i32-vec) (bq i32-vec) (target-doc i64) (i i64) (dst !i32-vec)) -> i32-vec
+  (if (fx>= i (i32-vec-len bq)) dst
+    (zero-bq-at bdoc bq target-doc (fx+ i 1)
+                (i32-vec-set dst i (if (fx= (i32-vec-ref bdoc i) target-doc) 0 (i32-vec-ref bq i))))))
+
+;; Copy of idx with blk-max-q zeroed for every block ending at target-doc.
+(def- zero-block-q-at ((idx bm25c/Bm25Index) (target-doc i64)) -> bm25c/Bm25Index
+  (let ((bdoc (bm25c/bm25index-blk-max-doc idx))
+        (bq (bm25c/bm25index-blk-max-q idx)))
+    (bm25c/make-bm25index
+      (bm25c/bm25index-cfg idx) (bm25c/bm25index-num-docs idx) (bm25c/bm25index-num-terms idx)
+      (bm25c/bm25index-num-postings idx) (bm25c/bm25index-num-positions idx)
+      (bm25c/bm25index-total-tokens idx) (bm25c/bm25index-avg-dl idx)
+      (bm25c/bm25index-doc-lens idx) (bm25c/bm25index-doc-norms idx)
+      (bm25c/bm25index-term-bytes idx) (bm25c/bm25index-term-offs idx) (bm25c/bm25index-ht-slots idx)
+      (bm25c/bm25index-term-idf idx) (bm25c/bm25index-term-idf-k1 idx) (bm25c/bm25index-term-max-score idx)
+      (bm25c/bm25index-term-post-off idx) (bm25c/bm25index-post-docs idx) (bm25c/bm25index-post-tfs idx)
+      (bm25c/bm25index-post-pos-off idx) (bm25c/bm25index-post-pos idx)
+      (bm25c/bm25index-term-blk-off idx) bdoc (bm25c/bm25index-blk-max-tf idx)
+      (bm25c/bm25index-blk-max-score idx) (zero-bq-at bdoc bq target-doc 0 (i32-vec-make (i32-vec-len bq) 0))
+      (bm25c/bm25index-term-max-q idx))))
+
+;; Expansions must not lose a match: returns "" on pass, or a failure naming the broken repair.
+(def- expansion-bounds-err () -> str
+  (let* ((w (rep-str "a" 4095)) (w4096 (cat w "b"))
+         (long (bm25/bm25-config 1.2 0.75 (bm25/make-tokopts nil nil 1 4096)))
+         (few (bm25/bm25config-with-limits (bm25/default-bm25-config) (lim/searchlimits-with-max-query-terms (lim/default-search-limits) 3)))
+         (wide (bm25/bm25config-with-limits (bm25/default-bm25-config) (lim/searchlimits-with-max-query-terms (lim/default-search-limits) 100)))
+         (nopos (bm25/bm25config-with-store-positions (bm25/default-bm25-config) nil))
+         (build (lambda ((ds (vec str)) (c bm25/Bm25Config)) -> bm25c/Bm25Index (match (bm25/bm25-build-cfg ds c) ((res/Ok x) x) ((res/Err e) (error e)))))
+         (li (funcall build (vec w4096 "x" (sub w 0 257)) long))
+         (ui (funcall build (vec "café" "alp" "alpha" "x") (bm25/default-bm25-config)))
+         (words (vec (two-letter-words 0 100 "") "zz"))
+         (fi (funcall build words (bm25/default-bm25-config))) (f3 (funcall build words few))
+         (c63 (funcall build (vec (two-letter-words 0 62 "") (two-letter-words 62 63 "") "zz") wide))
+         (c64 (funcall build (vec (two-letter-words 0 63 "") (two-letter-words 63 64 "") "zz") wide))
+         (cin (funcall build (vec (cat "aa " (two-letter-words 2 63 "")) "ab" (two-letter-words 63 64 "") (two-letter-words 64 65 "")) wide))
+         (snap (zero-df-tail-snap (funcall build (vec (two-letter-words 0 63 "") (two-letter-words 63 64 "") "zz") nopos)))
+         (di (funcall build (vec "a b" "a c") (bm25/default-bm25-config))))
+    (cond
+      ((not (and (hit-ids? (bm25/bm25-search-prefix li w 5 9) (list 0))
+                 (hit-ids? (bm25/bm25-search-prefix li w4096 5 9) (list 0))
+                 (hit-ids? (bm25/bm25-query li (cat w4096 "*") 5) (list 0))
+                 (hit-ids? (bm25/bm25-query li (cat (sub w 0 257) "*") 5) (list 0 2))
+                 (hit-ids? (bm25/bm25-search-prefix li (cat w "bb") 5 9) nil)
+                 ;; Prefix stops after the first valid token, skips an overlong first token, and falls back on non-ASCII.
+                 (hit-ids? (bm25/bm25-search-prefix li (cat "x " (rep-str "y" 4097) " café") 5 9) (list 1))
+                 (hit-ids? (bm25/bm25-search-prefix li (cat (rep-str "y" 4097) " X") 5 9) (list 1))
+                 (hit-ids? (bm25/bm25-search-prefix ui "CAFÉ " 5 9) (list 0))
+                 (hit-ids? (bm25/bm25-search-prefix ui "alpé" 5 9) nil)
+                 (hit-ids? (bm25/bm25-search-prefix ui "   " 5 9) nil)))
+       "FAIL: prefix length")
+      ((not (and (hit-ids? (bm25/bm25-search-fuzzy fi "zz" 2 5) (list 0 1)) (hit-ids? (bm25/bm25-query fi "zz~2" 5) (list 0 1))
+                 ;; Cap 63 vs 64: 63 preceding terms keep doc 1 alongside "zz", while 64 preceding terms displace doc 1 for "zz".
+                 (hit-ids? (bm25/bm25-search-fuzzy c63 "zz" 2 5) (list 0 2 1))
+                 (hit-ids? (bm25/bm25-search-fuzzy c64 "zz" 2 5) (list 0 2))
+                 ;; An exact term already within the first 64 matches keeps its weight without evicting the 64th match (doc 2).
+                 (hit-ids? (bm25/bm25-search-fuzzy cin "ab" 2 5) (list 0 1 2))
+                 (match (bm25/bm25-search-fuzzy cin "ab" 2 5)
+                   ((res/Ok hs) (equal (bm25/bm25-score-doc cin "ab ab ab" 1) (res/Ok (bm25/bm25hit-score (car (cdr hs)))))) (_ nil))
+                 ;; Snapshot with df("zz") = 0 must not evict the 64th live fuzzy match in doc 1.
+                 (fx= (bm25/bm25-term-df snap (bm25/bm25-lookup-term snap "zz")) 0)
+                 (hit-ids? (bm25/bm25-search-fuzzy snap "zz" 2 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-query snap "zz~2" 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-search-fuzzy f3 "zz" 2 5) (list 1 0))
+                 ;; Three terms are allowed, so "zz" replaces "ac", and the first document scores for "aa" and "ab" only.
+                 (equal (bm25/bm25-search-fuzzy f3 "zz" 2 1) (bm25/bm25-search f3 "zz zz zz" 1))
+                 (match (bm25/bm25-search-fuzzy f3 "zz" 2 2)
+                   ((res/Ok hs) (equal (bm25/bm25-score-doc f3 "aa ab" 0) (res/Ok (bm25/bm25hit-score (car (cdr hs)))))) (_ nil))
+                 (hit-ids? (bm25/bm25-search-fuzzy fi "aa" 9 5) (list 0))
+                 (hit-ids? (bm25/bm25-search-fuzzy fi "zy" 0 5) nil) (hit-ids? (bm25/bm25-search-fuzzy fi "" 2 5) nil)))
+       "FAIL: fuzzy cap")
+      ((not (and (hit-ids? (bm25/bm25-query di "a - b" 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-query di (cat "a -" (bytes-byte 9) "b") 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-query di (cat "a -" (bytes-byte 10) "b") 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-query di (cat "a -" (bytes-byte 13) "b") 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-query di "a -" 5) (list 0 1))
+                 (hit-ids? (bm25/bm25-query di "a -b" 5) (list 1))))
+       "FAIL: dash parsing")
+      (t ""))))
+
+;; Fills out with a corpus where docs 0..9 fill any k<=10 heap above doc 10 in the same first 64-posting block; a..d appear
+;; in dense-lim documents (plus a late hot hit at 9,500 after cold 2,048-doc windows), m1..m4 in med-lim documents
+;; ([nd/32..nd/16)), u in ubiq-lim documents (skewed low IDF), and r1..r3 only in docs 0..10.
+(def- choice-docs ((i i64) (dense-lim i64) (med-lim i64) (ubiq-lim i64) (pad str) (out (!vec str))) -> (vec str)
+  (if (fx>= i (len out)) out
+    (let ((txt (cond ((fx< i 10) (rep-str "a b c d m1 m2 m3 m4 u r1 r2 r3 " 4))
+                     ((fx= i 10) (cat "a b c d m1 m2 m3 m4 u r1 r2 r3 " pad))
+                     ((fx< i med-lim) (cat "a b c d m1 m2 m3 m4 u " pad))
+                     ((fx< i dense-lim) (cat "a b c d u " pad))
+                     ((fx= i 9500) (rep-str "a b c d u " 5))
+                     ((fx< i ubiq-lim) (cat "u " pad))
+                     (t "z"))))
+      (choice-docs (fx+ i 1) dense-lim med-lim ubiq-lim pad (vec-set out i txt)))))
+
+;; True iff bm25-search-filter used the accumulator: cursors test the filter on doc 10 before scoring because block 0's
+;; upper bound exceeds the heap root, whereas the accumulator scores window 0 first and skips doc 10 below the root.
+(def- ran-accum? ((idx bm25c/Bm25Index) (q str) (k i64)) -> bool !try
+  (eq (at (xa-try (lambda () (bm25/bm25-search-filter idx q k (lambda ((d i64)) -> bool (if (fx= d 10) (error "cur") t))))) 0) 'ok))
+
+;; Verifies which engine runs across small and large indexes, plus exact parity after skipping cold 2,048-doc windows.
+(def- test-engine-choice? () -> bool !try
+  (let* ((pad (rep-str "p " 24))
+         (sidx (match (bm25/bm25-build (choice-docs 0 300 100 2000 pad (vec-make 2400 ""))) ((res/Ok x) x) ((res/Err e) (error e))))
+         (lidx (match (bm25/bm25-build (choice-docs 0 2250 700 16500 pad (vec-make 18000 ""))) ((res/Ok x) x) ((res/Err e) (error e))))
+         (zidx (zero-block-q-at lidx 9500))
+         (qts (lambda ((idx bm25c/Bm25Index) (q str)) -> (list (pair i64 i64))
+                (match (bmw/extract-query-terms idx q) ((res/Ok x) x) ((res/Err e) (error e))))))
+    (and (ran-accum? sidx "a b c d" 10)
+         (not (ran-accum? sidx "a b c d" 1))
+         (not (ran-accum? sidx "a b c" 10))
+         (not (ran-accum? sidx "a r1 r2 r3" 10))
+         (pairp (bmw/accum-union sidx (funcall qts sidx "a b c d")))
+         (null (bmw/accum-union sidx (funcall qts sidx "a r1 r2 r3")))
+         (ran-accum? lidx "a b c d" 1)
+         (ran-accum? lidx "a b c d" 10)
+         (ran-accum? lidx "a b c" 4)
+         (ran-accum? lidx "a b c" 10)
+         (ran-accum? lidx "a b" 4)
+         (ran-accum? lidx "a b" 10)
+         (not (ran-accum? lidx "a b c" 1))
+         (not (ran-accum? lidx "a b" 1))
+         (not (ran-accum? lidx "m1 m2 m3 m4" 10))
+         (not (ran-accum? lidx "u a b c" 10))
+         (not (ran-accum? lidx "a r1 r2" 1))
+         (not (ran-accum? lidx "a r1 r2" 10))
+         (not (ran-accum? lidx "a b c r1" 10))
+         (not (ran-accum? lidx (cat "a b c " (rep-str "d " 10)) 10))
+         (null (bmw/accum-union lidx (funcall qts lidx "a b c d")))
+         ;; Window 4 holds the #1 hit (doc 9500). Zeroing its block bound hides it iff rank-accum skips cold windows.
+         (match (bm25/bm25-search lidx "a b c d" 10) ((res/Ok hs) (hits-have-id? hs 9500)) (_ nil))
+         (ran-accum? zidx "a b c d" 10)
+         (match (bm25/bm25-search zidx "a b c d" 10) ((res/Ok hs) (not (hits-have-id? hs 9500))) (_ nil))
+         (eng-same? lidx "a b c d" '(1 4 10 11 50))
+         (eng-same? lidx "u a b c" '(1 10 50))
+         (eng-same? lidx "m1 m2 m3 m4" '(1 10 50)))))
+
 ;; Exact suffixes must still match after the last allowed edit. A second mismatch must be rejected.
 (def- test-fuzzy-budget? () -> bool
   (match (bm25/bm25-build (vec "abcdef xbcdef abxdef abcdf abxcdef abxyef xybcdef"))
@@ -624,6 +869,7 @@
          (n (if (pairp args) (int (car args)) 4000))
          (seed (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 20261206))
          (bound (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (int (car (cdr (cdr args)))) 25))
+         (exp-err (expansion-bounds-err))
          (bw (make-valid-bm25-wire))
          (hw (make-valid-hnsw-wire)))
     (cond
@@ -632,6 +878,10 @@
       ((not (test-hostile-api?)) "FAIL: hostile api")
       ((not (test-review-hostile-regressions?)) "FAIL: review hostile regressions (H2/H3/L1)")
       ((not (test-query-plans?)) "FAIL: query plans differ from the exhaustive engine")
+      ((not (test-engines?)) "FAIL: a top-k engine differs from the exhaustive engine")
+      ((not (test-engine-choice?)) "FAIL: unexpected top-k or union engine selected")
+      ((not (test-block-skip?)) "FAIL: two-term block skip")
+      ((not (equal exp-err "")) exp-err)
       ((not (test-fuzzy-budget?)) "FAIL: fuzzy edit budget")
       ((not (test-long-term-rehash?)) "FAIL: long term rehash")
       ((not (sweep-prefix bw nil (len bw))) "FAIL: bm25 truncation sweep")
