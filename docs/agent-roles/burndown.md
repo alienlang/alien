@@ -13,7 +13,7 @@ Apply the [root rules](../../AGENTS.md) everywhere. The goal is **only bootstrap
 ## Review Tier of a Burn-Down Batch
 
 - A commit takes the highest tier of all its paths. A batch that touches only files on the Tier 1 burn-down list needs one review from another family. One unlisted `ext/`, `tests/`, `lib/` or `tools/` file raises it to two reviews, and one Tier 3 path to three. The [review protocol](../agents/review.md) has all tiers.
-- **Tier 1 burn-down list:** [`tools/scripts/pre_push/tier1_burndown_allowlist.txt`](../../tools/scripts/pre_push/tier1_burndown_allowlist.txt) is the only list of the leaf files that one review can land, by exact path. It is Tier 3 itself and is read from `--trusted-ref`, so a new wave first lands one Tier 3 commit that adds its paths. The [review protocol](../agents/review.md) has the rules.
+- For the exact leaf-file allowlist ([`tier1_burndown_allowlist.txt`](../../tools/scripts/pre_push/tier1_burndown_allowlist.txt)) and how to add a wave's paths, see [the reviewer brief](reviewer.md#choose-the-gate).
 - **Tier 3 paths outside `lib/` and `src/` (any letter case):** `tests/crypto*`, `tests/security*`, `tests/ci/` and every `ext/` path that contains `crypt` or `security`.
 
 ## Reuse Before Rewriting
