@@ -1,0 +1,1218 @@
+;;; Pure-Alien geometry parity, span rejection, FP flags, dispatch, mutations and benchmarks.
+;;; run_ml_tests.aln rt_aln auto-discovers this compiled suite. No generated C source is used.
+;;; Standalone: build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file <this>
+;;;   --link-exe <test> --link-lib dl --link-lib pthread --link-lib m
+;;; ALIEN_V512_GEOM3D_BENCH=1 enables checked 1T/8T narrow, cache and DRAM timing.
+;;; ALIEN_GEOM3D_FAULTS=1 additionally builds and tests independent production-source mutants.
+(import ml.cabi_harness :as ch)
+(import cpu.thread_pool :as tp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c dlclose "dlclose" ((handle c-ptr)) -> i32)
+(extern-c getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c clear-except "feclearexcept" ((mask i32)) -> i32)
+(extern-c test-except "fetestexcept" ((mask i32)) -> i32)
+(extern-c get-affinity "sched_getaffinity" ((pid i32) (bytes u64) (mask c-ptr)) -> i32)
+(extern-c set-affinity "sched_setaffinity" ((pid i32) (bytes u64) (mask c-ptr)) -> i32)
+(extern-c compare-bytes "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; x86 Linux fenv.h: FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW.
+(def- checked-flags () -> i64 13)
+
+(struct Api (distance i64) (transform i64) (quaternion i64) (ray i64) (probe i64))
+(struct Fixture (frame i64) (buffers (list i64)) (counts (list i64)) (outputs i64))
+
+;; Reference-only ordered comparisons and arithmetic use ordinary Alien f64 primitives.
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+;; Preserve the arithmetic reference's positive magnitude without modifying production logic.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Use the compiler's scalar double square-root instruction for independent references.
+(def- f64-sqrt ((x f64)) -> f64 (f64sqrt x))
+;; Select the greater finite or infinite reference bound.
+(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+;; Select the lesser reference bound.
+(def- f64-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+;; Stop at a failed test only after its resources have been released by the owning boundary.
+(def- must ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "geom3d: " label))))
+
+;; Repository-relative source keeps fixtures portable and free of machine paths.
+(def- source () -> str "ext/ml/rt_aln/cpu/simd_v512_geom3d.als")
+
+;; Exact allocation, with one byte for empty buffers so null-vs-empty is tested separately.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (malloc (if (fx> n 0) n 1)))) (must (not (= p 0)) "allocation") p))
+
+;; Free every explicit allocation in a fixture with tail recursion.
+(def- free-list ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (free (car ps)) (free-list (cdr ps)))))
+
+;; Read and write raw f32 memory without a C adapter.
+(def- fget ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Store one f32 element.
+(def- fput ((p i64) (i i64) (x f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) x) 0))
+;; Access one descriptor's backing allocation.
+(def- buf ((x Fixture) (slot i64)) -> i64 (nth slot (fixture-buffers x)))
+;; Access one descriptor's value.
+(def- atf ((x Fixture) (slot i64) (i i64)) -> f64 !ffi (fget (buf x slot) i))
+
+;; Fill every element with reproducible, nonconstant values that exercise signs and all axes.
+(def- fill ((p i64) (count i64) (slot i64) (i i64)) -> i64 !ffi
+  (if (fx>= i count) 0
+    (progn
+      (fput p i (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* slot 19)) 127) 63)) 17.0))
+      (fill p count slot (fx+ i 1)))))
+
+;; Allocate separate exact-length buffers and populate the pair-of-u64 descriptor frame.
+(def- fixture-slots ((frame i64) (counts (list i64)) (slot i64) (ps (list i64))) -> (list i64) !ffi
+  (if (null counts) (reverse ps)
+    (let ((p (alloc (fx* (car counts) 4))))
+      (ffi-write-i64 frame (fx* slot 16) p)
+      (ffi-write-i64 frame (fx+ (fx* slot 16) 8) (car counts))
+      (fill p (car counts) slot 0)
+      (fixture-slots frame (cdr counts) (fx+ slot 1) (cons p ps)))))
+
+;; Construct one frame with all lengths explicitly declared.
+(def- fixture ((counts (list i64)) (outputs i64)) -> Fixture !ffi
+  (let ((frame (alloc (fx* (length counts) 16))))
+    (make-fixture frame (fixture-slots frame counts 0 nil) counts outputs)))
+
+;; Release both descriptor and operand buffers.
+(def- release ((x Fixture)) -> i64 !ffi
+  (free-list (fixture-buffers x)) (free (fixture-frame x)) 0)
+
+;; Resolve every public kernel and the runtime CPUID/XGETBV probe.
+(def- api ((h i64)) -> Api !ffi
+  (make-api (dlsym h "v512_cdist3d_f32") (dlsym h "v512_transform4x4_f32")
+            (dlsym h "v512_quat_rot_f32") (dlsym h "v512_ray_aabb_f32")
+            (dlsym h "v512_geom3d_has_avx512")))
+
+;; Invoke the compact descriptor ABI; successful return is the live SIMD block count.
+(def- invoke ((a Api) (kind i64) (n i64) (mode i64) (frame i64) (bytes i64)) -> i64 !ffi
+  (if (fx= kind 2)
+    (call-c-fn (c-fn (i64 c-ptr i64) -> i64) (api-quaternion a) n frame bytes)
+    (call-c-fn (c-fn (i64 i64 c-ptr i64) -> i64)
+      (cond ((fx= kind 0) (api-distance a)) ((fx= kind 1) (api-transform a)) (t (api-ray a)))
+      n mode frame bytes)))
+
+;; Invoke with the fixture's exact declared frame length.
+(def- run ((a Api) (kind i64) (n i64) (mode i64) (x Fixture)) -> i64 !ffi
+  (invoke a kind n mode (fixture-frame x) (fx* (length (fixture-counts x)) 16)))
+
+;; Rounded f32 comparison permits small vector rounding differences and exact infinity signs.
+(def- close ((got f64) (want f64)) -> bool
+  (let ((rounded (if (f64> (f64-abs want) 3.4028234663852886e38)
+                   (f32-bits->f64 (if (f64< want 0.0) 4286578688 2139095040))
+                   (f32-bits->f64 (f64->f32-bits want)))))
+    (or (f64= got rounded)
+        (and (f64= got got) (f64= rounded rounded) (f64< (f64-abs rounded) 1.0e300)
+             (f64<= (f64-abs (f64- got rounded)) (f64* 3.0e-6 (f64-max 1.0 (f64-abs rounded))))))))
+
+;; Independent f64 distance reference uses direct squares, not the SIMD scale algorithm.
+(def- distance-ref ((x Fixture) (i i64) (j i64)) -> f64 !ffi
+  (let ((dx (f64- (atf x 1 i) (atf x 4 j))) (dy (f64- (atf x 2 i) (atf x 5 j)))
+        (dz (f64- (atf x 3 i) (atf x 6 j))))
+    (f64-sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))))
+
+;; Independently evaluate one matrix row in f64.
+(def- row-ref ((x Fixture) (i i64) (r i64)) -> f64 !ffi
+  (let ((b (fx* r 4)))
+    (f64+ (f64+ (f64* (atf x 6 b) (atf x 3 i)) (f64* (atf x 6 (fx+ b 1)) (atf x 4 i)))
+          (f64+ (f64* (atf x 6 (fx+ b 2)) (atf x 5 i)) (atf x 6 (fx+ b 3))))))
+
+;; Quaternion reference expands a normalized quaternion to an independent 3x3 matrix.
+(def- quat-ref ((x Fixture) (i i64) (r i64)) -> f64 !ffi
+  (let* ((a (atf x 6 i)) (b (atf x 7 i)) (c (atf x 8 i)) (d (atf x 9 i))
+         (sq (f64+ (f64+ (f64* a a) (f64* b b)) (f64+ (f64* c c) (f64* d d))))
+         (den (if (f64= sq 0.0) 1.0 (f64-sqrt sq)))
+         (a (f64/ a den)) (b (f64/ b den)) (c (f64/ c den)) (d (f64/ d den))
+         (vx (atf x 3 i)) (vy (atf x 4 i)) (vz (atf x 5 i)))
+    (cond
+      ((fx= r 0)
+       (f64+ (f64+ (f64* (f64- 1.0 (f64* 2.0 (f64+ (f64* b b) (f64* c c)))) vx)
+                     (f64* (f64* 2.0 (f64- (f64* a b) (f64* c d))) vy))
+             (f64* (f64* 2.0 (f64+ (f64* a c) (f64* b d))) vz)))
+      ((fx= r 1)
+       (f64+ (f64+ (f64* (f64* 2.0 (f64+ (f64* a b) (f64* c d))) vx)
+                     (f64* (f64- 1.0 (f64* 2.0 (f64+ (f64* a a) (f64* c c)))) vy))
+             (f64* (f64* 2.0 (f64- (f64* b c) (f64* a d))) vz)))
+      (t
+       (f64+ (f64+ (f64* (f64* 2.0 (f64- (f64* a c) (f64* b d))) vx)
+                     (f64* (f64* 2.0 (f64+ (f64* b c) (f64* a d))) vy))
+             (f64* (f64- 1.0 (f64* 2.0 (f64+ (f64* a a) (f64* b b)))) vz))))))
+
+;; Bound quaternion error relative to the input vector, not a cancelling result component.
+(def- quat-close ((x Fixture) (i i64) (got f64) (want f64)) -> bool !ffi
+  (if (f64> (f64-abs want) 3.4028234663852886e38) (close got want)
+    (let ((size (f64-max (f64-abs (atf x 3 i))
+                   (f64-max (f64-abs (atf x 4 i)) (f64-abs (atf x 5 i))))))
+      (f64<= (f64-abs (f64- got (f32-bits->f64 (f64->f32-bits want)))) (f64* 1.0e-6 size)))))
+
+;; Independent scalar slab reference with explicitly guarded zero directions.
+(def- ray-ref-loop ((x Fixture) (ri i64) (bi i64) (axis i64) (enter f64) (leave f64)) -> f64 !ffi
+  (if (fx= axis 3) (if (f64< leave enter) -1.0 enter)
+    (let ((o (atf x (fx+ 1 axis) ri)) (d (atf x (fx+ 4 axis) ri))
+          (lo (atf x (fx+ 7 axis) bi)) (hi (atf x (fx+ 10 axis) bi)))
+      (cond
+        ((f64> lo hi) -1.0)
+        ((f64= d 0.0)
+         (if (or (f64< o lo) (f64> o hi)) -1.0 (ray-ref-loop x ri bi (fx+ axis 1) enter leave)))
+        (t (let ((a (f64/ (f64- lo o) d)) (b (f64/ (f64- hi o) d)))
+             (ray-ref-loop x ri bi (fx+ axis 1) (f64-max enter (f64-min a b)) (f64-min leave (f64-max a b)))))))))
+
+;; Compare every output against an independent f64 reference, not just sampled elements.
+(def- verify-output ((kind i64) (n i64) (mode i64) (x Fixture) (i i64) (r i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx>= r (if (fx= kind 0) mode (fixture-outputs x)))
+     (verify-output kind n mode x (fx+ i 1) 0))
+    (t
+     (let* ((want
+              (cond
+                ((fx= kind 0) (distance-ref x i r))
+                ((fx= kind 1) (let ((w (if (fx= mode 1) (row-ref x i 3) 1.0)))
+                                (if (f64= w 0.0) 0.0 (f64/ (row-ref x i r) w))))
+                ((fx= kind 2) (quat-ref x i r))
+                (t (ray-ref-loop x (if (fx= mode 0) i 0) (if (fx= mode 0) 0 i) 0 0.0 1.0e300))))
+            (got (atf x (if (fx= kind 0) 0 r) (if (fx= kind 0) (fx+ (fx* i mode) r) i))))
+       (and (if (fx= kind 2) (quat-close x i got want) (close got want))
+            (verify-output kind n mode x i (fx+ r 1)))))))
+
+;; Descriptor sizes depend on which side of a broadcast kernel is batched.
+(def- counts ((kind i64) (n i64) (mode i64)) -> (list i64)
+  (cond
+    ((fx= kind 0) (list (fx* n mode) n n n mode mode mode))
+    ((fx= kind 1) (list n n n n n n 16))
+    ((fx= kind 2) (list n n n n n n n n n n))
+    (t (let ((r (if (fx= mode 0) n 1)) (b (if (fx= mode 0) 1 n)))
+         (list n r r r r r r b b b b b b)))))
+
+;; Box fixtures include hits, misses, signed directions and boundary grazes.
+(def- boxes ((x Fixture) (axis i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= axis 3) 0)
+    ((fx>= i (nth (fx+ 7 axis) (fixture-counts x))) (boxes x (fx+ axis 1) 0))
+    (t (fput (buf x (fx+ 7 axis)) i -2.0)
+       (fput (buf x (fx+ 10 axis)) i 2.0)
+       (boxes x axis (fx+ i 1)))))
+
+;; Fill a matrix whose perspective row stays positive on ordinary fixture points.
+(def- matrix ((x Fixture) (i i64)) -> i64 !ffi
+  (if (fx>= i 16) 0
+    (progn
+      (fput (buf x 6) i (if (fx= i 15) 4.0 (f64/ (f64 (fx+ 1 i)) 19.0)))
+      (matrix x (fx+ i 1)))))
+
+;; Prepare one case without embedding any foreign source language.
+(def- prepare ((kind i64) (n i64) (mode i64)) -> Fixture !ffi
+  (let ((x (fixture (counts kind n mode) (if (or (fx= kind 1) (fx= kind 2)) 3 1))))
+    (if (fx= kind 1) (matrix x 0))
+    (if (fx= kind 3) (boxes x 0 0))
+    x))
+
+;; Poison outputs so omitted stores cannot masquerade as a correct result.
+(def- poison ((x Fixture) (r i64)) -> i64 !ffi
+  (if (fx>= r (fixture-outputs x)) 0
+    (progn (ffi-memset (buf x r) 255 (fx* (nth r (fixture-counts x)) 4)) (poison x (fx+ r 1)))))
+
+;; Run one whole-output and FP-flag check. Return false rather than throwing before cleanup.
+(def- case-ok ((a Api) (kind i64) (n i64) (mode i64) (x Fixture)) -> bool !ffi
+  (poison x 0)
+  (let* ((clear (clear-except (checked-flags))) (rc (run a kind n mode x))
+         (flags (test-except (checked-flags))))
+    (and (fx= clear 0) (fx>= rc 0) (fx= flags 0) (verify-output kind n mode x 0 0))))
+
+;; Exercise every length around 16-wide boundaries and all four kernels/modes.
+(def- sweep ((a Api) (ns (list i64)) (kind i64) (mode i64)) -> bool !ffi
+  (if (null ns) t
+    (let* ((n (car ns)) (x (prepare kind n mode)) (ok (case-ok a kind n mode x)))
+      (release x)
+      (and ok (sweep a (cdr ns) kind mode)))))
+
+;; Fill extreme operands using a tail loop rather than side-effectful map or escaping closures.
+(def- fill-edges ((x Fixture) (scale f64) (slot i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= slot (length (fixture-counts x))) 0)
+    ((fx>= i (nth slot (fixture-counts x))) (fill-edges x scale (fx+ slot 1) 0))
+    (t (fput (buf x slot) i (f64* scale (if (fx= (fxand i 1) 0) 1.0 -1.0)))
+       (fill-edges x scale slot (fx+ i 1)))))
+
+;; Extreme finite input cases include opposite coordinates, subnormals and zero quaternion/direction.
+(def- edge ((a Api) (kind i64) (mode i64) (scale f64)) -> bool !ffi
+  (let* ((n 33) (x (prepare kind n mode)))
+    (fill-edges x scale (fixture-outputs x) 0)
+    (if (fx= kind 1) (matrix x 0))
+    (if (fx= kind 3) (boxes x 0 0))
+    (let ((ok (case-ok a kind n mode x))) (release x) ok)))
+
+;; Asymmetric distance block repair on one axis: small a keeps the row limit idle while 64 huge b = 1e38
+;; require per-block repair (and overflow without the block limit); poisoned out catches early-end repair.
+(def- cdist-asym-axis ((a Api) (axis i64)) -> bool !ffi
+  (let ((x (prepare 0 1 64)))
+    (fput (buf x 1) 0 (if (fx= axis 0) 1.0 0.0))
+    (fput (buf x 2) 0 (if (fx= axis 1) 1.0 0.0))
+    (fput (buf x 3) 0 (if (fx= axis 2) 1.0 0.0))
+    (fill-constant (buf x 4) 64 (if (fx= axis 0) 1.0e38 0.0) 0)
+    (fill-constant (buf x 5) 64 (if (fx= axis 1) 1.0e38 0.0) 0)
+    (fill-constant (buf x 6) 64 (if (fx= axis 2) 1.0e38 0.0) 0)
+    (let ((ok (case-ok a 0 1 64 x))) (release x) ok)))
+
+;; Exercise every axis (x, y, z) independently for the per-block distance limit and repair loop.
+(def- cdist-asym-repair ((a Api)) -> bool !ffi
+  (and (cdist-asym-axis a 0) (cdist-asym-axis a 1) (cdist-asym-axis a 2)))
+
+;; Asymmetric distance row limit on one axis: huge a = 1e38 with zero b requires row-level fallback alone.
+(def- cdist-row-axis ((a Api) (axis i64)) -> bool !ffi
+  (let ((x (prepare 0 1 32)))
+    (fput (buf x 1) 0 (if (fx= axis 0) 1.0e38 0.0))
+    (fput (buf x 2) 0 (if (fx= axis 1) 1.0e38 0.0))
+    (fput (buf x 3) 0 (if (fx= axis 2) 1.0e38 0.0))
+    (fill-constant (buf x 4) 32 0.0 0) (fill-constant (buf x 5) 32 0.0 0) (fill-constant (buf x 6) 32 0.0 0)
+    (let ((ok (case-ok a 0 1 32 x))) (release x) ok)))
+
+;; Exercise every axis (x, y, z) independently for the row-level distance limit.
+(def- cdist-row-limit ((a Api)) -> bool !ffi
+  (and (cdist-row-axis a 0) (cdist-row-axis a 1) (cdist-row-axis a 2)))
+
+;; General non-permuting quaternion rotation at extreme point norms so cross products and subnormals matter.
+(def- quat-nonparallel-edge ((a Api) (scale f64)) -> bool !ffi
+  (let* ((n 33) (x (prepare 2 n 0)))
+    (fill-constant (buf x 3) n scale 0)
+    (fill-constant (buf x 4) n (f64* scale -0.5) 0)
+    (fill-constant (buf x 5) n (f64* scale 0.25) 0)
+    (fill-constant (buf x 6) n 0.5 0) (fill-constant (buf x 7) n 0.3 0)
+    (fill-constant (buf x 8) n -0.7 0) (fill-constant (buf x 9) n 0.4 0)
+    (let ((ok (case-ok a 2 n 0 x))) (release x) ok)))
+
+;; Reject malformed declared spans even with n=0, preserving every output byte.
+(def- rejection ((a Api) (kind i64) (mode i64) (slot i64) (variant i64)) -> bool !ffi
+  (let* ((x (prepare kind 33 mode)) (f (fixture-frame x)) (off (fx* slot 16))
+         (p (ffi-read-i64-fx f off)) (l (ffi-read-i64-fx f (fx+ off 8))))
+    (poison x 0)
+    (cond
+      ((fx= variant 0) (ffi-write-i64 f (fx+ off 8) -1))
+      ((fx= variant 1) (ffi-write-i64 f (fx+ off 8) 2305843009213693952))
+      ((fx= variant 2) (ffi-write-i64 f off -8) (ffi-write-i64 f (fx+ off 8) 4))
+      ((fx= variant 3) (ffi-write-i64 f off 0) (ffi-write-i64 f (fx+ off 8) 1))
+      (t (ffi-write-i64 f off (buf x 0)) (ffi-write-i64 f (fx+ off 8) 1)))
+    (let ((rc (run a kind 0 mode x)) (unchanged (fx= (ffi-read-u32 (buf x 0) 0) 4294967295)))
+      (ffi-write-i64 f off p) (ffi-write-i64 f (fx+ off 8) l)
+      (release x)
+      (and (fx= rc -1) unchanged))))
+
+;; Every declared slot is subjected to length, wrap and null faults; all input slots test overlap.
+(def- reject-sweep ((a Api) (kind i64) (mode i64) (slot i64) (v i64)) -> bool !ffi
+  (let ((slots (length (counts kind 33 mode))))
+    (cond
+      ((fx>= slot slots) t)
+      ((fx>= v (if (fx> slot 0) 5 4)) (reject-sweep a kind mode (fx+ slot 1) 0))
+      (t (and (rejection a kind mode slot v) (reject-sweep a kind mode slot (fx+ v 1)))))))
+
+;; Check every output element for the poison bit pattern without floating-point loads.
+(def- poisoned? ((x Fixture) (slot i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= slot (fixture-outputs x)) t)
+    ((fx>= i (nth slot (fixture-counts x))) (poisoned? x (fx+ slot 1) 0))
+    (t (and (fx= (ffi-read-u32 (buf x slot) (fx* i 4)) 4294967295)
+            (poisoned? x slot (fx+ i 1))))))
+
+;; Set a descriptor as a complete pair, not just a base address.
+(def- descriptor! ((f i64) (slot i64) (p i64) (n i64)) -> i64 !ffi
+  (let ((off (fx* slot 16)))
+    (ffi-write-i64 f off p) (ffi-write-i64 f (fx+ off 8) n) 0))
+
+;; Copy or compare each backing allocation, including read-only operands that alias mutants may write.
+(def- copy-buffers ((ps (list i64)) (sizes (list i64))) -> (list i64) !ffi
+  (if (null ps) nil
+    (let ((p (alloc (car sizes))))
+      (ffi-memcpy p (car ps) (car sizes))
+      (cons p (copy-buffers (cdr ps) (cdr sizes))))))
+
+;; A rejected invocation must leave every byte of the frame and all allocations unchanged.
+(def- unchanged? ((ps (list i64)) (copies (list i64)) (sizes (list i64))) -> bool !ffi
+  (or (null ps) (and (fx= (compare-bytes (car ps) (car copies) (car sizes)) 0)
+                    (unchanged? (cdr ps) (cdr copies) (cdr sizes)))))
+
+;; Convert declared element counts to the byte lengths of their backing allocations.
+(def- buffer-sizes ((counts (list i64))) -> (list i64)
+  (if (null counts) nil (cons (fx* (car counts) 4) (buffer-sizes (cdr counts)))))
+
+;; Keep allocations large enough that length/alias mutants can run without out-of-bounds access.
+(def- safety-case ((a Api) (label str) (kind i64) (mode i64) (slot i64)) -> bool !ffi
+  (let* ((n 1) (x (prepare kind n mode)) (f (fixture-frame x)) (lens (fixture-counts x))
+         (flen (fx* (length lens) 16)) (ps (cons f (fixture-buffers x)))
+         (sizes (cons flen (buffer-sizes lens)))
+         (arg-n (if (equal label "bad-n") -1 n))
+         (arg-mode (if (equal label "bad-mode") (if (fx= kind 0) -1 2) mode))
+         (arg-len (if (equal label "short-frame") (fx- flen 1) flen)))
+    (poison x 0)
+    (cond
+      ((equal label "short-buffer") (descriptor! f slot (buf x slot) (fx- (nth slot lens) 1)))
+      ((equal label "output-2/3") (descriptor! f 2 (buf x 1) 1))
+      ((equal label "output/frame") (descriptor! f 2 (fx+ f 8) 1))
+      ((equal label "output/matrix") (descriptor! f 1 (buf x 6) 1))
+      ((equal label "output/box") (descriptor! f 0 (buf x 12) 1)))
+    (let* ((snapshot (copy-buffers ps sizes))
+           (rc (invoke a kind arg-n arg-mode f arg-len))
+           (ok (and (fx= rc -1) (unchanged? ps snapshot sizes))))
+      (free-list snapshot) (release x) ok)))
+
+;; Exercise one shared final f32 in either interval order. The full multi-item call
+;; is safe even if a mutant permits the alias; all used memory is in the arena.
+(def- overlap-tail ((a Api) (kind i64) (mode i64) (source-first bool) (touch-only bool)) -> bool !ffi
+  (let* ((n 33) (x (prepare kind n mode)) (f (fixture-frame x))
+         (src (if (and (fx= kind 3) (fx= mode 1)) 7 (fixture-outputs x)))
+         (sn (nth src (fixture-counts x))) (dn (nth 0 (fixture-counts x)))
+         (p (alloc (fx* 4 (fx+ sn dn)))) (cut (if touch-only 0 1))
+         (dp (if source-first (fx+ p (fx* 4 (fx- sn cut))) p))
+         (sp (if source-first p (fx+ p (fx* 4 (fx- dn cut))))))
+    (ffi-memset p 0 (fx* 4 (fx+ sn dn)))
+    (poison x 0)
+    (descriptor! f 0 dp dn) (descriptor! f src sp sn)
+    (let* ((rc (run a kind n mode x))
+           (ok (and (poisoned? x 0 0) (fx= (ffi-read-u32 dp (fx* 4 (fx- dn 1))) 0))))
+      (free p) (release x)
+      (if touch-only (fx>= rc 0) (and (fx= rc -1) ok)))))
+
+;; Overlap just beyond the 4 GiB offset, in either direction. No page is needed:
+;; the empty call still validates declared spans, but never dereferences operands.
+(def- overlap-large ((a Api) (kind i64) (mode i64) (source-first bool)) -> bool !ffi
+  (let* ((x (prepare kind 33 mode)) (f (fixture-frame x)) (src (fixture-outputs x))
+         (early 4294967296) (late 8589934608) (long 1073741829) (short 33))
+    (poison x 0)
+    (descriptor! f 0 (if source-first late early) (if source-first short long))
+    (descriptor! f src (if source-first early late) (if source-first long short))
+    (let ((rc (run a kind 0 mode x)) (ok (poisoned? x 0 0)))
+      (release x) (and (fx= rc -1) ok))))
+
+;; Each public storage layout rejects an endpoint alias in either order and accepts adjacency.
+(def- overlaps ((a Api) (kind i64) (mode i64)) -> bool !ffi
+  (and (overlap-tail a kind mode t nil) (overlap-tail a kind mode nil nil)
+       (overlap-tail a kind mode t t) (overlap-tail a kind mode nil t)
+       (overlap-large a kind mode t) (overlap-large a kind mode nil)))
+
+;; Advance only the slots that move with n. The matrix, target set and broadcast side stay fixed.
+(def- split-frame! ((x Fixture) (kind i64) (mode i64) (off i64) (n i64) (slot i64)) -> i64 !ffi
+  (if (fx>= slot (length (fixture-counts x))) 0
+    (let* ((width (if (and (fx= kind 0) (fx= slot 0)) mode 1))
+           (moves (cond ((fx= kind 0) (fx< slot 4)) ((fx= kind 1) (fx< slot 6))
+                        ((fx= kind 2) t) (t (or (fx= slot 0) (if (fx= mode 0) (fx< slot 7) (fx>= slot 7)))))))
+      (descriptor! (fixture-frame x) slot
+        (fx+ (buf x slot) (if moves (fx* 4 (fx* off width)) 0))
+        (if moves (fx* n width) (nth slot (fixture-counts x))))
+      (split-frame! x kind mode off n (fx+ slot 1)))))
+
+;; Capture all outputs before a split, so the reference also sees omitted lanes or stores.
+(def- copy-outputs ((x Fixture) (slot i64)) -> (list i64) !ffi
+  (if (fx>= slot (fixture-outputs x)) nil
+    (let* ((n (fx* 4 (nth slot (fixture-counts x)))) (p (alloc n)))
+      (ffi-memcpy p (buf x slot) n) (cons p (copy-outputs x (fx+ slot 1))))))
+
+;; Compare the whole and split arms without converting any result twice.
+(def- same-outputs? ((x Fixture) (copies (list i64)) (slot i64) (i i64)) -> bool !ffi
+  (cond
+    ((null copies) t)
+    ((fx>= i (nth slot (fixture-counts x))) (same-outputs? x (cdr copies) (fx+ slot 1) 0))
+    (t (and (close (atf x slot i) (fget (car copies) i))
+            (same-outputs? x copies slot (fx+ i 1))))))
+
+;; Cover both sides of the threshold in one split; cdist also splits its target dimension.
+(def- split-ok ((a Api) (kind i64) (mode i64) (targets bool)) -> bool !ffi
+  (let* ((n (if targets 1 33)) (x (prepare kind n mode)) (f (fixture-frame x))
+         (ok (case-ok a kind n mode x)) (copy (copy-outputs x 0)))
+    (poison x 0)
+    (if targets
+      (progn (descriptor! f 0 (buf x 0) 15)
+             (descriptor! f 4 (buf x 4) 15) (descriptor! f 5 (buf x 5) 15) (descriptor! f 6 (buf x 6) 15))
+      (split-frame! x kind mode 0 15 0))
+    (let ((first (run a kind (if targets 1 15) (if targets 15 mode) x)))
+      (if targets
+        (progn (descriptor! f 0 (fx+ (buf x 0) 60) 18)
+               (descriptor! f 4 (fx+ (buf x 4) 60) 18)
+               (descriptor! f 5 (fx+ (buf x 5) 60) 18) (descriptor! f 6 (fx+ (buf x 6) 60) 18))
+        (split-frame! x kind mode 15 18 0))
+      (let* ((second (run a kind (if targets 1 18) (if targets 18 mode) x))
+             (same (same-outputs? x copy 0 0)) (verified (verify-output kind n mode x 0 0)))
+        (free-list copy) (release x)
+        (and ok (fx>= first 0) (fx>= second 0) (if (or targets (fx> kind 0)) (fx= first 0) t)
+             same verified)))))
+
+;; Check cancelling matrix rows that overflow if evaluated in f32, plus exact zero
+;; weights and numerators. A zero fixture must still return the normal SIMD block count.
+(def- matrix-edge ((a Api) (mode i64) (extreme bool) (has i64)) -> bool !ffi
+  (let* ((n 32) (x (prepare 1 n mode)) (m (buf x 6))
+         (big (if extreme 3.4028234663852886e38 1.0)))
+    (ffi-memset m 0 64)
+    (fput m 0 big) (fput m 1 (f64- 0.0 big)) (fput m 3 3.0)
+    (if (fx= mode 0) (fput m 7 -2.0))
+    (if extreme (fill-edges x 2.0 3 0))
+    (if extreme (progn (ffi-memset m 0 64) (fput m 0 big) (fput m 1 (f64- 0.0 big)) (fput m 3 3.0)))
+    (let* ((ok (case-ok a 1 n mode x)) (rc (run a 1 n mode x))
+           (exact (zero-outputs? x (if (fx= mode 1) 0 2) 0)))
+      (release x)
+      (and ok exact (if (or (not extreme) (fx= mode 1)) (fx= rc (fx* has 2)) t)))))
+
+;; Check an exact zero (not a tolerance) in every element of a fixture output.
+(def- zero-outputs? ((x Fixture) (r i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= r (fixture-outputs x)) t)
+    ((fx>= i (nth r (fixture-counts x))) (zero-outputs? x (fx+ r 1) 0))
+    (t (and (fx= (ffi-read-u32 (buf x r) (fx* i 4)) 0) (zero-outputs? x r (fx+ i 1))))))
+
+;; Check each element of one output against an exact f32 value.
+(def- exact-output? ((x Fixture) (slot i64) (want f64) (i i64)) -> bool !ffi
+  (or (fx>= i (nth slot (fixture-counts x)))
+      (and (f64= (atf x slot i) want) (exact-output? x slot want (fx+ i 1)))))
+
+;; Oversized points need f64 products even when the affine result is exactly (3, 0, 0).
+(def- affine-point-limit ((a Api)) -> bool !ffi
+  (let* ((n 16) (x (prepare 1 n 0)) (m (buf x 6)))
+    (fill-constant (buf x 3) n 3.0e38 0)
+    (fill-constant (buf x 4) n 3.0e38 0)
+    (fill-constant (buf x 5) n 0.0 0)
+    (ffi-memset m 0 64)
+    (fput m 0 2.0) (fput m 1 -2.0) (fput m 3 3.0)
+    (let ((ok (and (case-ok a 1 n 0 x) (exact-output? x 0 3.0 0) (zero-outputs? x 1 0))))
+      (release x) ok)))
+
+;; All-zero distances and zero quaternions must not be rejected by the SIMD guard.
+(def- zeros ((a Api) (kind i64) (mode i64) (has i64)) -> bool !ffi
+  (let* ((n 32) (x (prepare kind n mode)))
+    (fill-edges x 0.0 (if (fx= kind 2) 6 (fixture-outputs x)) 0)
+    (let* ((ok (case-ok a kind n mode x)) (rc (run a kind n mode x))
+           (exact (if (fx= kind 0) (zero-outputs? x 0 0) t)))
+      (release x) (and ok exact (fx= rc (fx* has (if (fx= kind 0) 64 2)))))))
+
+;; Alternate FLT_MAX, the smallest subnormal and a zero quaternion in a single block.
+(def- mixed-quat-fill ((x Fixture) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0
+    (let* ((lane (fxmod i 4))
+           (mag (cond ((fx= lane 0) 3.4028234663852886e38) ((fx= lane 1) 1.401298464324817e-45) (t 0.0))))
+      (fput (buf x 6) i mag) (fput (buf x 7) i (f64- 0.0 mag)) (fput (buf x 8) i 0.0) (fput (buf x 9) i mag)
+      (mixed-quat-fill x (fx+ i 1)))))
+
+;; Prove the packed quaternion path, not just f64 fallback, handles extreme finite norms.
+(def- mixed-quat ((a Api) (has i64)) -> bool !ffi
+  (let ((x (prepare 2 32 0)))
+    (mixed-quat-fill x 0)
+    (let* ((ok (case-ok a 2 32 0 x)) (rc (run a 2 32 0 x)))
+      (release x) (and ok (fx= rc (fx* has 2))))))
+
+;; Multiply an existing operand by a unit conversion, preserving signs and fixture variation.
+(def- scale-buffer! ((p i64) (n i64) (scale f64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (fput p i (f64* (fget p i) scale)) (scale-buffer! p n scale (fx+ i 1)))))
+
+;; The same nontrivial rotations must use every SIMD block regardless of point units.
+(def- scaled-quat ((a Api) (has i64) (scale f64)) -> bool !ffi
+  (let* ((n 32) (x (prepare 2 n 0)))
+    (scale-buffer! (buf x 3) n scale 0)
+    (scale-buffer! (buf x 4) n scale 0)
+    (scale-buffer! (buf x 5) n scale 0)
+    (let* ((ok (case-ok a 2 n 0 x)) (rc (run a 2 n 0 x)))
+      (release x) (and ok (fx= rc (fx* has 2))))))
+
+;; Tiny cancellation-dependent weights must agree with the widened oracle, not divide by rounded zero.
+(def- weight-edge ((a Api)) -> bool !ffi
+  (let* ((n 32) (x (prepare 1 n 1)) (m (buf x 6)))
+    (fill-constant (buf x 3) n 8388609.0 0)
+    (fill-constant (buf x 4) n 8388610.0 0)
+    (ffi-memset m 0 64)
+    (fput m 3 1.0) (fput m 12 1.00000011920928955078125) (fput m 13 -1.0)
+    (let ((ok (case-ok a 1 n 1 x))) (release x) ok)))
+
+;; A nonzero weight row can cancel exactly; nonzero numerators must not be divided by zero.
+(def- perspective-zero-weight ((a Api)) -> bool !ffi
+  (let* ((n 16) (x (prepare 1 n 1)) (m (buf x 6)))
+    (fill-constant (buf x 3) n 5.0 0)
+    (fill-constant (buf x 4) n 5.0 0)
+    (fill-constant (buf x 5) n 1.0 0)
+    (ffi-memset m 0 64)
+    (fput m 0 1.0) (fput m 5 1.0) (fput m 10 1.0)
+    (fput m 12 1.0) (fput m 13 -1.0)
+    (let ((ok (and (case-ok a 1 n 1 x) (zero-outputs? x 0 0))))
+      (release x) ok)))
+
+;; Fill one operand without touching unrelated members of the fixture.
+(def- fill-constant ((p i64) (n i64) (value f64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (fput p i value) (fill-constant p n value (fx+ i 1)))))
+
+;; Parallel rays on slab boundaries hit at exact zero; outside rays and inverted boxes miss.
+(def- parallel-rays ((a Api) (mode i64) (has i64)) -> bool !ffi
+  (let* ((n 32) (x (prepare 3 n mode)) (rays (if (fx= mode 0) n 1)))
+    (fill-constant (buf x 1) rays -2.0 0)
+    (fill-constant (buf x 2) rays 0.0 0)
+    (fill-constant (buf x 3) rays 0.0 0)
+    (fill-constant (buf x 4) rays -0.0 0)
+    (fill-constant (buf x 5) rays 0.0 0)
+    (fill-constant (buf x 6) rays 0.0 0)
+    (if (fx= mode 0) (fput (buf x 1) 31 -3.0)
+      (progn (fput (buf x 7) 30 -1.0) (fput (buf x 10) 31 -3.0)))
+    (let* ((ok (case-ok a 3 n mode x)) (rc (run a 3 n mode x))
+           (exact (and (fx= (ffi-read-u32 (buf x 0) 0) 0) (f64= (atf x 0 31) -1.0))))
+      (release x) (and ok exact (fx= rc (fx* has 2))))))
+
+;; Two rays graze an edge at t=1 in f32; one is a true miss in f64. Tiny
+;; directions require f64 before the quotient is formed; inverted slabs must miss.
+(def- guarded-ray ((a Api) (has i64) (label str)) -> bool !ffi
+  (let* ((n 16) (inverted (equal label "inverted")) (tiny (equal label "tiny-ray"))
+         (x (prepare 3 n 0)))
+    (fill-constant (buf x 1) n (if tiny -1.0e10 0.0) 0)
+    (fill-constant (buf x 2) n 0.0 0)
+    (fill-constant (buf x 3) n 0.0 0)
+    (fill-constant (buf x 4) n (if tiny 1.0e-30 1.0) 0)
+    (fill-constant (buf x 5) n (if (or tiny inverted) 0.0 1.0) 0)
+    (fill-constant (buf x 6) n 0.0 0)
+    (if (not tiny)
+      (progn (fput (buf x 7) 0 (if inverted 2.0 1.0))
+             (fput (buf x 10) 0 (if inverted 1.0 2.0))
+             (fput (buf x 11) 0 1.0)
+             (if (not inverted) (fput (buf x 2) 1 2.98023223876953125e-8))))
+    (poison x 0)
+    (clear-except (checked-flags))
+    (let* ((rc (run a 3 n 0 x)) (flags (test-except (checked-flags)))
+           (want (cond (tiny 2139095040) (inverted 3212836864) (t 1065353216)))
+           (ok (and (fx= flags 0) (fx= rc (if inverted has 0))
+                    (fx= (ffi-read-u32 (buf x 0) 0) want)
+                    (fx= (ffi-read-u32 (buf x 0) 4) (if (or tiny inverted) want 3212836864)))))
+      (release x) ok)))
+
+;; The x-slab differences exceed FLT_MAX, but dividing in f64 gives a finite hit near 4e28.
+(def- ray-size-limit ((a Api)) -> bool !ffi
+  (let* ((n 64) (x (prepare 3 n 0)))
+    (fill-constant (buf x 1) n -3.0e38 0)
+    (fill-constant (buf x 2) n 0.0 0) (fill-constant (buf x 3) n 0.0 0)
+    (fill-constant (buf x 4) n 1.0e10 0)
+    (fill-constant (buf x 5) n 0.0 0) (fill-constant (buf x 6) n 0.0 0)
+    (fput (buf x 7) 0 1.0e38) (fput (buf x 10) 0 2.0e38)
+    (fput (buf x 8) 0 -1.0) (fput (buf x 9) 0 -1.0)
+    (fput (buf x 11) 0 1.0) (fput (buf x 12) 0 1.0)
+    (let ((ok (case-ok a 3 n 0 x))) (release x) ok)))
+
+;; A lost product residual is 2048 ULPs here but below the general absolute tolerance.
+(def- compensated-transform ((a Api) (has i64)) -> bool !ffi
+  (let* ((n 16) (x (prepare 1 n 0)) (m (buf x 6)))
+    (fill-constant (buf x 3) n 1.000244140625 0)
+    (fill-constant (buf x 4) n 1.00048828125 0)
+    (ffi-memset m 0 64)
+    (fput m 0 1.000244140625) (fput m 1 -1.0) (fput m 3 0.000244140625)
+    (let* ((rc (run a 1 n 0 x)) (want (f64->f32-bits (row-ref x 0 0)))
+           (got (ffi-read-u32 (buf x 0) 0))
+           (ok (and (fx= rc has) (fx<= (fx- got want) 1) (fx<= (fx- want got) 1))))
+      (release x) ok)))
+
+;; Two nonzero axes distinguish the true distance from the max-axis norm even
+;; when the squares underflow in f32. Include zero and a subnormal difference.
+(def- tiny-distance ((a Api) (has i64)) -> bool !ffi
+  (let ((x (prepare 0 1 16)))
+    (fill-edges x 0.0 1 0)
+    (fput (buf x 4) 0 1.0e-25) (fput (buf x 5) 0 1.0e-25)
+    (fput (buf x 4) 1 1.0e-40) (fput (buf x 5) 1 1.0e-40)
+    (poison x 0)
+    (clear-except (checked-flags))
+    (let* ((rc (run a 0 1 16 x)) (flags (test-except (checked-flags)))
+           (a0 (ffi-read-u32 (buf x 0) 0)) (w0 (f64->f32-bits (distance-ref x 0 0)))
+           (a1 (ffi-read-u32 (buf x 0) 4)) (w1 (f64->f32-bits (distance-ref x 0 1)))
+           (ok (and (fx= rc has) (fx= flags 0) (fx= (ffi-read-u32 (buf x 0) 8) 0)
+                    (fx<= (fx- a0 w0) 2) (fx<= (fx- w0 a0) 2)
+                    (fx<= (fx- a1 w1) 1) (fx<= (fx- w1 a1) 1))))
+      (release x) ok)))
+
+;; Cover the full normalized sqrt interval [1,3] at several difference exponents.
+(def- distance-interval-fill! ((x Fixture) (i i64)) -> i64 !ffi
+  (if (fx>= i 4096) 0
+    (let* ((group (fx/ i 1024)) (scale (cond ((fx= group 0) 1.0e-25) ((fx= group 1) 1.0)
+                                           ((fx= group 2) 1000.0) (t 1.0e25)))
+           (ramp (f64* scale (f64/ (f64 (fxmod i 1024)) 1023.0))))
+      (fput (buf x 4) i scale) (fput (buf x 5) i ramp) (fput (buf x 6) i ramp)
+      (distance-interval-fill! x (fx+ i 1)))))
+
+;; Check relative error even below one, where the general absolute tolerance hides errors.
+(def- distance-interval? ((x Fixture) (i i64)) -> bool !ffi
+  (or (fx>= i 4096)
+      (let ((want (distance-ref x 0 i)) (got (atf x 0 i)))
+        (and (f64<= (f64-abs (f64- got want)) (f64* 1.0e-6 want))
+             (distance-interval? x (fx+ i 1))))))
+
+;; Ensure the interval sweep actually exercises the SIMD approximation when available.
+(def- distance-interval ((a Api) (has i64)) -> bool !ffi
+  (let ((x (prepare 0 1 4096)))
+    (fill-edges x 0.0 1 0)
+    (distance-interval-fill! x 0)
+    (poison x 0)
+    (let* ((rc (run a 0 1 4096 x)) (ok (and (fx= rc (fx* has 256)) (distance-interval? x 0))))
+      (release x) ok)))
+
+;; Exercise a short, otherwise valid descriptor at every slot in a nonempty call.
+(def- short-buffers ((a Api) (kind i64) (mode i64) (slot i64)) -> bool !ffi
+  (or (fx>= slot (length (counts kind 1 mode)))
+      (and (safety-case a "short-buffer" kind mode slot) (short-buffers a kind mode (fx+ slot 1)))))
+
+;; Select the exact safety witness each guard mutant must fail.
+(def- safety-checks ((a Api) (label str)) -> bool !ffi
+  (cond
+    ((equal label "short-buffer")
+     (and (short-buffers a 0 16 0) (short-buffers a 1 0 0) (short-buffers a 2 0 0)
+          (short-buffers a 3 0 0) (short-buffers a 3 1 0)))
+    ((equal label "output-2/3") (and (safety-case a label 1 0 0) (safety-case a label 2 0 0)))
+    ((equal label "output/frame") (and (safety-case a label 1 0 0) (safety-case a label 2 0 0)))
+    ((equal label "output/matrix") (safety-case a label 1 0 0))
+    ((equal label "output/box") (and (safety-case a label 3 0 0) (safety-case a label 3 1 0)))
+    ((equal label "bad-mode") (and (safety-case a label 1 0 0) (safety-case a label 3 0 0)))
+    (t (and (safety-case a label 0 16 0) (safety-case a label 1 0 0)
+            (safety-case a label 2 0 0) (safety-case a label 3 0 0)))))
+
+;; Main numerical/rejection checks are reusable by the production-source mutation gate.
+(def- checks ((a Api)) -> bool !ffi
+  (let ((ns '(0 1 2 7 15 16 17 31 32 33 47 64 65)))
+    (and (sweep a ns 0 33) (sweep a ns 1 0) (sweep a ns 1 1)
+         (sweep a ns 2 0) (sweep a ns 3 0) (sweep a ns 3 1)
+         (edge a 0 33 1.0e18) (edge a 0 33 1.0e38) (edge a 0 33 1.0e-38)
+         (edge a 1 1 1.0e38) (edge a 1 1 0.0)
+         (edge a 2 0 1.0e38) (edge a 2 0 1.0e-38) (edge a 2 0 0.0)
+         (cdist-asym-repair a) (cdist-row-limit a)
+         (quat-nonparallel-edge a 3.0e38) (quat-nonparallel-edge a 1.0e-38) (quat-nonparallel-edge a 1.0e-42)
+         (edge a 3 0 0.0) (edge a 3 1 0.0) (edge a 3 0 1.0e-38)
+         (edge a 3 0 3.4028234663852886e38) (edge a 3 1 3.4028234663852886e38)
+         (overlaps a 0 33) (overlaps a 1 0) (overlaps a 1 1) (overlaps a 2 0)
+         (overlaps a 3 0) (overlaps a 3 1)
+         (reject-sweep a 0 33 0 0) (reject-sweep a 1 1 0 0)
+         (reject-sweep a 2 0 0 0) (reject-sweep a 3 0 0 0) (reject-sweep a 3 1 0 0))))
+
+;; Commands fail closed with the original compiler/verifier diagnostics.
+(def- command ((args (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd args "")))
+    (must (fx= (at r 0) 0) (cat (string-join args " ") "\n" (at r 1) (at r 2)))))
+
+;; Compile a freestanding object and bind the independent strict verifier to its emitted MIR.
+(def- compile ((src str) (target str) (opt str) (out str)) -> i64 !exec
+  (command (list "build/alien" "--file" src "--target" target opt "--allow-fp-simd"
+                 "--verify-ir" "--out-obj" out "--emit-mir" (cat out ".mir")))
+  (command (list "build/alien-ir-verify" "--air-file" (cat out ".mir") "--obj-file" out
+                 "--target" target "--strict-unpriv" "--allow-fp-simd")))
+
+;; Link only the Alien object; a system linker boundary does not introduce C source.
+(def- link ((obj str) (so str)) -> i64 (!exec !fs-ro !try)
+  (let ((cc (ch/cc-command)))
+    (must (not (null cc)) "shared-library linker not found")
+    (command (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))))
+
+;; Read environment exactly, preserving the distinction between unset and an empty value.
+(def- env () -> (? str) !ffi (ffi-read-cstr (getenv "ALIEN_NO_AVX512") 1048576))
+
+;; Restore the saved environment on every exit path, including deliberate failure probes.
+(def- restore ((saved (? str))) -> i64 !ffi
+  (must (fx= (if (null saved) (unsetenv "ALIEN_NO_AVX512") (setenv "ALIEN_NO_AVX512" saved 1)) 0) "restore environment"))
+
+;; Reloading the library resets its private probe cache, proving each exact environment state.
+(def- env-check ((so str) (state (? str))) -> i64 (!io !ffi !try)
+  (let ((saved (env)))
+    (restore state)
+    (let* ((h (dlopen so 2))
+           (result (xa-try (lambda () -> i64
+             (must (not (= h 0)) "dlopen")
+             (let* ((a (api h)) (has (call-c-fn (c-fn () -> i64) (api-probe a)))
+                    (x (prepare 1 32 0)) (rc (run a 1 32 0 x)) (ok (checks a)))
+               (release x)
+               (must ok "numerical parity, rejects, or fetestexcept")
+               (must (if (equal state "1") (and (fx= has 0) (fx= rc 0))
+                         (if (fx= has 1) (fx= rc 2) (fx= rc 0))) "live dispatch")
+               (must (and (split-ok a 0 33 nil) (split-ok a 0 33 t) (split-ok a 1 0 nil)
+                          (split-ok a 1 1 nil) (split-ok a 2 0 nil) (split-ok a 3 0 nil) (split-ok a 3 1 nil))
+                 "split invariance")
+               (must (and (zeros a 0 33 has) (zeros a 2 0 has) (mixed-quat a has)
+                          (matrix-edge a 0 nil has) (matrix-edge a 1 nil has)
+                          (matrix-edge a 0 t has) (matrix-edge a 1 t has) (weight-edge a)
+                          (parallel-rays a 0 has) (parallel-rays a 1 has)) "finite extremes, exact zero or cancellation")
+               (must (distance-interval a has) "cdist normalized interval error")
+               (guard-checks a has '("short-buffer" "output-2/3" "output/frame" "output/matrix" "output/box"
+                                      "short-frame" "bad-n" "bad-mode" "bad-m" "grazing" "tiny-ray" "inverted"
+                                      "compensation" "tiny-distance" "quat-scale" "perspective-zero-weight"
+                                      "ray-size-limit" "affine-point-limit"))
+               (if (fx= has 1)
+                 (progn (live-modes a)
+                        (print "[PASS] quaternion scale=1,10,1000,1e5,1e6: 2/2 SIMD blocks each; normwise error <= 1e-6")))
+               (print (cat "[PASS] state=" (if (null state) "unset" (cat "\"" state "\""))
+                           " SIMD-blocks=" (str rc) " fetestexcept=0"))
+               has)))))
+      (if (not (= h 0)) (dlclose h))
+      (restore saved)
+      (must (equal (env) saved) "exact environment restore")
+      (must (eq (at result 0) 'ok) (cat "state test failed: " (format-sexp result)))
+      (at result 1))))
+
+;; Negative restore probe proves exception cleanup preserves all four environment states.
+(def- restore-failure ((states (list (? str)))) -> i64 (!ffi !try)
+  (if (null states) 0
+    (let ((saved (env)))
+      (restore (car states))
+      (let ((before (env)))
+        (xa-try (lambda () (restore "1") (error "deliberate environment failure")))
+        (restore before)
+        (must (equal (env) (car states)) "failure restore"))
+      (restore saved)
+      (restore-failure (cdr states)))))
+
+;; One target/optimization row, including the no-undefined-symbol freestanding gate.
+(def- matrix-build ((dir str) (targets (list str)) (opts (list str))) -> i64 (!io !exec)
+  (cond
+    ((null targets) 0)
+    ((null opts) (matrix-build dir (cdr targets) '("-O1" "-O2")))
+    (t (let ((out (cat dir "/" (car targets) (car opts) ".o")))
+         (compile (source) (car targets) (car opts) out)
+         (if (equal (car targets) "x86-64-none")
+           (let ((r (sh/exec-cmd (list "nm" "-u" out) "")))
+             (must (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) "undefined symbols")))
+         (print (cat "[PASS] strict-unpriv " (car targets) " " (car opts)))
+         (matrix-build dir targets (cdr opts))))))
+
+;; Require all six public modes to execute exactly the expected number of full SIMD blocks.
+(def- live ((a Api) (kind i64) (mode i64)) -> i64 !ffi
+  (let ((x (prepare kind 32 mode)))
+    (if (fx= kind 3)
+      (progn (fill-constant (buf x 4) (nth 4 (fixture-counts x)) 1.0 0)
+             (fill-constant (buf x 5) (nth 5 (fixture-counts x)) 1.0 0)
+             (fill-constant (buf x 6) (nth 6 (fixture-counts x)) 1.0 0)))
+    (let ((rc (run a kind 32 mode x)) (ok (verify-output kind 32 mode x 0 0)))
+      (release x)
+      (must (and ok (fx= rc (if (fx= kind 0) 64 2))) (cat "live kernel " (str kind) " mode " (str mode))))))
+
+;; Verify every public broadcast/transform mode uses complete SIMD blocks on ordinary data.
+(def- live-modes ((a Api)) -> i64 !ffi
+  (live a 0 33) (live a 1 0) (live a 1 1) (live a 2 0) (live a 3 0) (live a 3 1) 0)
+
+;; Mutate six scalar/SIMD arithmetic sites per kernel and four interval-bound checks.
+(def- faults () -> (list (pair str str))
+  (list
+    (cons "(ptr-load-f32 bx j)" "(ptr-load-f32 by j)")
+    (cons "(ptr-load-f32 by j)" "(ptr-load-f32 bz j)")
+    (cons "(ptr-load-f32 bz j)" "(ptr-load-f32 bx j)")
+    (cons "(v512-sub-f32 ax vx)" "(v512-add-f32 ax vx)")
+    (cons "(v512-sub-f32 ay vy)" "(v512-add-f32 ay vy)")
+    (cons "(v512-sub-f32 az vz)" "(v512-add-f32 az vz)")
+    (cons "(f64* (f32->f64 (ptr-load-f32 mat b)) x)" "(f64* (f32->f64 (ptr-load-f32 mat b)) y)")
+    (cons "(ptr-load-f32 mat (+ b 1))" "(ptr-load-f32 mat b)")
+    (cons "(ptr-load-f32 mat (+ b 3))" "(ptr-load-f32 mat (+ b 2))")
+    (cons "(v512-set1-i32 a)" "(v512-set1-i32 (bit-xor a 0x80000000))")
+    (cons "(v512-set1-i32 b)" "(v512-set1-i32 (bit-xor b 0x80000000))")
+    (cons "(ptr-load-u32 mat (+ k 3))" "(ptr-load-u32 mat (+ k 2))")
+    (cons "(f64- (f64* b z) (f64* c y))" "(f64+ (f64* b z) (f64* c y))")
+    (cons "(f64- (f64* c x) (f64* a z))" "(f64+ (f64* c x) (f64* a z))")
+    (cons "(f64- (f64* a y) (f64* b x))" "(f64+ (f64* a y) (f64* b x))")
+    (cons "(v512-sub-f32 (v512-mul-f32 b z) (v512-mul-f32 c y))"
+          "(v512-add-f32 (v512-mul-f32 b z) (v512-mul-f32 c y))")
+    (cons "(v512-sub-f32 (v512-mul-f32 c x) (v512-mul-f32 a z))"
+          "(v512-add-f32 (v512-mul-f32 c x) (v512-mul-f32 a z))")
+    (cons "(v512-sub-f32 (v512-mul-f32 a y) (v512-mul-f32 b x))"
+          "(v512-add-f32 (v512-mul-f32 a y) (v512-mul-f32 b x))")
+    (cons "(f64-lt o lo)" "(f64-gt o lo)")
+    (cons "(f64-max (f64-max 0.0 xl) yl)" "(f64-min (f64-max 0.0 xl) yl)")
+    (cons "(f64-min (f64-min xh yh) zh)" "(f64-max (f64-min xh yh) zh)")
+    (cons "(v512-sub-f32 lo o)" "(v512-add-f32 lo o)")
+    (cons "(v512-sub-f32 hi o)" "(v512-add-f32 hi o)")
+    (cons "(v512-sub-f32 hit one)" "(v512-sub-f32 one hit)")
+    (cons "(u< a (+ b bl))" "(u< a (- (+ b bl) 4))")
+    (cons "(u< b (+ a al))" "(u< b (- (+ a al) 4))")
+    (cons "(u< a (+ b bl))" "(u< a (+ b (bit-and bl 0xffffffff)))")
+    (cons "(u< b (+ a al))" "(u< b (+ a (bit-and al 0xffffffff)))")))
+
+;; Share the disposable-build loop with the arithmetic and interval mutants.
+(def- label-faults ((xs (list (pair str str)))) -> (list (list str))
+  (if (null xs) nil
+    (cons (list "arithmetic/interval" (car (car xs)) (cdr (car xs))) (label-faults (cdr xs)))))
+
+;; Target each deleted safeguard independently; duplicate labels use different mutants.
+(def- guard-faults () -> (list (list str))
+  (list
+    '("short-buffer" "(< (call-leaf g3-word f i 1) n)" "(< n 0)")
+    '("output-2/3" "(and (!= i j)" "(and (!= i j) (not (and (>= i 1) (<= i 2) (>= j 1) (<= j 2)))")
+    '("output/frame" "(= (call-leaf g3-overlap a al fa flen) 1)" "(= a 0)")
+    '("output/matrix" "(and (!= i j)" "(and (!= i j) (not (and (= outputs 3) (= slots 7) (= i 1) (= j 6)))")
+    '("output/box" "(and (!= i j)" "(and (!= i j) (not (and (= slots 13) (= j 12)))")
+    '("short-frame" "(< flen (* slots 16))" "(< flen 0)")
+    '("bad-n" "(< n 0) (> n 268435456)" "(> n 268435456)")
+    '("bad-mode" "(and (!= mode 0) (!= mode 1))" "(= 0 1)")
+    '("bad-m" "(< m 0) (> n 268435456)" "(> n 268435456)")
+    '("grazing" "(if (= (f32-ge (v512-reduce-max-f32 (v512-sub-f32 tol gs)) 0.0) 1) (return 0))" "")
+    '("tiny-ray" "(if (= (f32-gt (v512-reduce-max-f32 (v512-cast-i512->f32
+                             (v512-or-i512 (v512-xor-i512 tiny-sign sign) one-bits))) 0.0) 1)
+              (return 0))" "")
+    '("inverted" "(v512-sub-f32 lo hi)" "zero")
+    '("inverted" "(if (= (f64-gt lo hi) 1) (return (values 0.0 -1.0)))" "")
+    '("compensation" "(v512-add-f32 sum (v512-add-f32 (v512-add-f32 epq eud) es))" "sum")
+    '("tiny-distance" "(lift i64 (shl 24 23))" "(lift i64 0)")
+    '("tiny-distance" "(v512-max-f32 scale (v512-cast-i512->f32 (v512-set1-i32 0x01000000)))" "scale")
+    '("quat-scale" "(v512-reduce-max-f32 largest)) 0x58800000) (return 0))
+    (let* ((nonzero" "(v512-reduce-max-f32 largest)) 0x40800000) (return 0))
+    (let* ((nonzero")
+    '("cdist-repair" "(f32->f64 (bits->f32 cb)) bx by bz out base j (+ j 16))" "(f32->f64 (bits->f32 cb)) bx by bz out base j (+ j 15))")
+    '("cdist-repair" "(> (f32->bits (v512-reduce-max-f32 bound)) limit)" "(= 0 1)")
+    '("cdist-repair" "(bound f32x16 (v512-max-f32 bound (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 vz) abs-mask))))" "(bound f32x16 bound)")
+    '("cdist-row-limit" "(> (bit-and ab 0x7fffffff) limit)" "(= 0 1)")
+    '("cdist-row-limit" "(> (bit-and bb 0x7fffffff) limit)" "(= 0 1)")
+    '("cdist-row-limit" "(> (bit-and cb 0x7fffffff) limit)" "(= 0 1)")
+    '("quat-upper-limit" "(if (> (f32->bits (v512-reduce-max-f32 largest)) 0x58800000) (return 0))
+    (let* ((nonzero" "(let* ((nonzero")
+    '("quat-lower-limit" "(= (f32-gt (v512-reduce-max-f32 (v512-cast-i512->f32
+                       (v512-or-i512 (v512-xor-i512 tiny sign) (v512-set1-i32 0x3f800000)))) 0.0) 1)" "(= 0 1)")
+    '("perspective-zero-weight" "(if (= (f32-gt (v512-reduce-max-f32 (v512-sub-f32
+                               (v512-max-f32 (v512-mul-f32 largest (v512-cast-i512->f32 (v512-set1-i32 0x35800000))) (v512-cast-i512->f32 (v512-set1-i32 0x2b800000))) mag)) 0.0) 1)
+                (return 0))" "")
+    '("ray-size-limit" "(if (> (f32->bits (v512-reduce-max-f32 largest)) 0x58800000) (return 0))
+        (if (< (bit-and" "(if (< (bit-and")
+    '("affine-point-limit" "(if (> (f32->bits (v512-reduce-max-f32 bound)) 0x53800000) (return 0))" "")))
+
+;; A rejected safety case or a numerical error must identify its specific witness.
+(def- guard-ok? ((a Api) (has i64) (label str)) -> bool !ffi
+  (cond
+    ((or (equal label "grazing") (equal label "tiny-ray") (equal label "inverted")) (guarded-ray a has label))
+    ((equal label "compensation") (compensated-transform a has))
+    ((equal label "tiny-distance") (tiny-distance a has))
+    ((equal label "quat-scale")
+     (and (scaled-quat a has 1.0) (scaled-quat a has 10.0) (scaled-quat a has 1000.0)
+          (scaled-quat a has 1.0e5) (scaled-quat a has 1.0e6)))
+    ((equal label "cdist-repair") (cdist-asym-repair a))
+    ((equal label "cdist-row-limit") (cdist-row-limit a))
+    ((equal label "quat-upper-limit") (quat-nonparallel-edge a 3.0e38))
+    ((equal label "quat-lower-limit") (and (quat-nonparallel-edge a 1.0e-38) (quat-nonparallel-edge a 1.0e-42)))
+    ((equal label "perspective-zero-weight") (perspective-zero-weight a))
+    ((equal label "ray-size-limit") (ray-size-limit a))
+    ((equal label "affine-point-limit") (affine-point-limit a))
+    ((equal label "bad-m") (safety-case a "bad-mode" 0 16 0))
+    (t (safety-checks a label))))
+
+;; Fail with the witness label during ordinary parity runs as well as mutation runs.
+(def- guard-checks ((a Api) (has i64) (labels (list str))) -> i64 !ffi
+  (if (null labels) 0
+    (progn (must (guard-ok? a has (car labels)) (cat "guard " (car labels)))
+           (guard-checks a has (cdr labels)))))
+
+;; A mutant may affect only the forced scalar arm, even on a machine with wide support.
+(def- mutation-survives? ((so str) (state (? str)) (label str)) -> bool (!ffi !try)
+  (let ((saved (env)))
+    (restore state)
+    (let* ((h (dlopen so 2))
+           (result (xa-try (lambda () -> bool
+             (must (not (= h 0)) "fault dlopen")
+             (let ((a (api h)) (has (if (equal state "1") 0 1)))
+               (if (equal label "arithmetic/interval") (and (checks a) (parallel-rays a 0 has))
+                 (guard-ok? a has label)))))))
+      (if (not (= h 0)) (dlclose h))
+      (restore saved)
+      (must (eq (at result 0) 'ok) (format-sexp result))
+      (at result 1))))
+
+;; Each disposable mutant must build and load, then fail its unchanged test.
+(def- mutation-loop ((dir str) (original str) (xs (list (list str))) (i i64)) -> i64 (!io !exec !ffi !fs-ro !fs !try)
+  (if (null xs)
+    i
+    (let* ((label (car (car xs)))
+           (mutated (s/replace-all original (nth 1 (car xs)) (nth 2 (car xs))))
+           (stem (cat dir "/fault-" (str i)))
+           (src (cat stem ".als"))
+           (obj (cat stem ".o"))
+           (so (cat stem ".so")))
+      (must (not (equal original mutated)) (cat "stale fault pattern: " label))
+      (write-file src mutated)
+      (command (list "build/alien" "--file" src "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" obj))
+      (link obj so)
+      (let ((wide (mutation-survives? so nil label))
+            (scalar (mutation-survives? so "1" label)))
+        (must (not (and wide scalar)) (cat "surviving fault " (str (fx+ i 1)) " " label))
+        (print
+          (cat "[PASS] fault "
+            (str (fx+ i 1))
+            " "
+            label
+            " caught ("
+            (cond
+              (wide "scalar")
+              (scalar "auto")
+              (t "auto+scalar"))
+            ")")))
+      (mutation-loop dir original (cdr xs) (fx+ i 1)))))
+
+;; A fault gate cannot certify SIMD faults on a scalar-only machine.
+(def- mutation-gate ((dir str) (so str)) -> i64 (!io !exec !ffi !fs-ro !fs !try)
+  (let ((saved (env)))
+    (restore nil)
+    (let* ((h (dlopen so 2))
+           (result (xa-try (lambda () -> i64
+             (must (not (= h 0)) "mutation base dlopen")
+             (let ((a (api h)))
+               (must (fx= (call-c-fn (c-fn () -> i64) (api-probe a)) 1) "fault gate needs runtime AVX-512")
+               (must (checks a) "mutation base parity")
+               (live-modes a))
+             (let* ((all-faults (append (label-faults (faults)) (guard-faults)))
+                    (count (mutation-loop dir (read-file (source)) all-faults 0)))
+               (must (fx= count (length all-faults)) "fault count")
+               (print (cat "[PASS] faults=" (str count) "/" (str (length all-faults))
+                           ", including " (str (length (guard-faults))) " named guard mutants")) count)))))
+      (if (not (= h 0)) (dlclose h))
+      (restore saved)
+      (must (eq (at result 0) 'ok) (format-sexp result))
+      (at result 1))))
+
+;; Repeat a prebuilt descriptor call to amortize dispatch and clock overhead on short rows.
+(def- bench-invoke ((fn i64) (kind i64) (n i64) (mode i64) (frame i64) (bytes i64) (reps i64)) -> i64 !ffi
+  (let ((rc (if (fx= kind 2) (call-c-fn (c-fn (i64 c-ptr i64) -> i64) fn n frame bytes)
+              (call-c-fn (c-fn (i64 i64 c-ptr i64) -> i64) fn n mode frame bytes))))
+    (if (or (fx< rc 0) (fx<= reps 1)) rc (bench-invoke fn kind n mode frame bytes (fx- reps 1)))))
+
+;; Each worker owns disjoint frames. Only the untimed validation checks the FP flags.
+(def- bench-worker ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (if (fx>= lo hi) 1
+    (let* ((fn (ffi-read-i64-fx ctx 0)) (kind (ffi-read-i64-fx ctx 8)) (n (ffi-read-i64-fx ctx 16))
+           (mode (ffi-read-i64-fx ctx 24)) (slot (fx+ 32 (fx* lo 16)))
+           (frame (ffi-read-i64-fx ctx slot)) (bytes (ffi-read-i64-fx ctx (fx+ slot 8)))
+           (reps (ffi-read-i64-fx ctx 224)) (checking (fx= (ffi-read-i64-fx ctx 232) 1))
+           (clear (if checking (clear-except (checked-flags)) 0))
+           (rc (bench-invoke fn kind n mode frame bytes reps))
+           (flags (if checking (test-except (checked-flags)) 0)))
+      (ffi-write-i64 ctx (fx+ 160 (fx* lo 8)) rc)
+      (if (and (fx= clear 0) (fx>= rc 0) (fx= flags 0)) (bench-worker (fx+ lo 1) hi ctx) 0))))
+
+;; Scale spatial coordinates only, not directions, quaternion coefficients or matrix coefficients.
+(def- scale-spatial! ((x Fixture) (kind i64) (scale f64) (slot i64)) -> i64 !ffi
+  (if (fx>= slot (length (fixture-counts x))) 0
+    (progn
+      (if (cond ((fx= kind 0) (fx>= slot 1)) ((or (fx= kind 1) (fx= kind 2)) (and (fx>= slot 3) (fx< slot 6)))
+                (t (or (and (fx>= slot 1) (fx< slot 4)) (fx>= slot 7))))
+        (scale-buffer! (buf x slot) (nth slot (fixture-counts x)) scale 0))
+      (scale-spatial! x kind scale (fx+ slot 1)))))
+
+;; Build eight independent chunks. Their combined working set is the benchmark size reported below.
+(def- bench-fixtures ((kind i64) (n i64) (mode i64) (scale f64) (jobs i64)) -> (list Fixture) !ffi
+  (if (fx= jobs 0) nil
+    (let ((x (prepare kind n mode)))
+      (if (not (f64= scale 1.0)) (scale-spatial! x kind scale 0))
+      (cons x (bench-fixtures kind n mode scale (fx- jobs 1))))))
+
+;; Copy frame addresses, not heap closures, into the native worker context.
+(def- bench-frames ((ctx i64) (xs (list Fixture)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i64 ctx (fx+ 32 (fx* i 16)) (fixture-frame (car xs)))
+           (ffi-write-i64 ctx (fx+ 40 (fx* i 16)) (fx* (length (fixture-counts (car xs))) 16))
+           (bench-frames ctx (cdr xs) (fx+ i 1)))))
+
+;; Run the parked-thread path and insist on exactly the requested concurrency, never a silent 1T fallback.
+(def- bench-dispatch ((pool tp/CpuPool) (ctx i64)) -> i64 (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for-c! pool 8 1
+             (ffi-callback bench-worker ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx)))
+    (must (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) "benchmark chunks")))
+
+;; Validate the effective worker mask, not merely the return code of sched_setaffinity.
+;; The first 128 bytes save the caller mask; each worker owns a requested and an observed mask.
+(def- pin-worker ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (if (fx>= lo hi) 1
+    (let* ((want (if (fx= (ffi-read-i64-fx ctx 2176) 1) ctx (+ ctx (fx+ 128 (fx* 128 lo)))))
+           (seen (+ ctx (fx+ 1152 (fx* 128 lo))))
+           (ok (and (fx= (set-affinity 0 128 want) 0) (fx= (get-affinity 0 128 seen) 0)
+                    (fx= (compare-bytes want seen 128) 0))))
+      (ffi-write-i64 ctx (fx+ 2184 (fx* lo 8)) (if ok 1 0))
+      (pin-worker (fx+ lo 1) hi ctx))))
+
+;; Pick the first eight CPUs the caller is currently allowed to use, preserving its original mask.
+(def- pin-select ((ctx i64) (cpu i64) (slot i64)) -> i64 !ffi
+  (cond
+    ((fx= slot 8) 8)
+    ((fx= cpu 1024) slot)
+    (t (let* ((byte (fx/ cpu 8)) (bit (fxshl 1 (fxmod cpu 8))))
+         (if (fx= (fxand (ffi-read-u8 ctx byte) bit) 0) (pin-select ctx (fx+ cpu 1) slot)
+           (progn (ffi-write-u8 ctx (fx+ 128 (fx+ (fx* 128 slot) byte)) bit)
+                  (pin-select ctx (fx+ cpu 1) (fx+ slot 1))))))))
+
+;; All eight participants must confirm their requested mask or the whole comparison is unpinned.
+(def- pin-dispatch? ((pool tp/CpuPool) (ctx i64) (restoring bool)) -> bool (!actors !ffi !try !dyn)
+  (ffi-write-i64 ctx 2176 (if restoring 1 0))
+  (ffi-memset (+ ctx 2184) 0 64)
+  (let ((r (tp/cpu-parallel-for-c! pool 8 1
+             (ffi-callback pin-worker ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx)))
+    (and (eq (car r) 'ok) (equal (cdr r) 8) (pin-confirm? ctx 0))))
+
+;; Read one status per participant after joining the affinity callback.
+(def- pin-confirm? ((ctx i64) (slot i64)) -> bool !ffi
+  (or (fx= slot 8) (and (fx= (ffi-read-i64-fx ctx (fx+ 2184 (fx* slot 8))) 1)
+                        (pin-confirm? ctx (fx+ slot 1)))))
+
+;; A host may reject or silently ignore affinity. Fall back without skipping the checked benchmark.
+(def- bench-pin ((pool tp/CpuPool) (ctx i64)) -> bool (!actors !ffi !try !dyn)
+  (and (fx= (get-affinity 0 128 ctx) 0) (fx= (pin-select ctx 0 0) 8)
+       (if (pin-dispatch? pool ctx nil) t (progn (pin-dispatch? pool ctx t) nil))))
+
+;; Verify every output in every chunk against f64 before any arm is timed.
+(def- bench-verify ((xs (list Fixture)) (kind i64) (n i64) (mode i64)) -> i64 !ffi
+  (if (null xs) 0
+    (progn (must (verify-output kind n mode (car xs) 0 0) "benchmark f64 output")
+           (bench-verify (cdr xs) kind n mode))))
+
+;; Release all benchmark buffers after both dispatch arms and thread widths have completed.
+(def- bench-release ((xs (list Fixture))) -> i64 !ffi
+  (if (null xs) 0 (progn (release (car xs)) (bench-release (cdr xs)))))
+
+;; Sum logical bytes touched once per operation; this is not a hardware DRAM-counter measurement.
+(def- byte-sum ((counts (list i64))) -> i64
+  (if (null counts) 0 (fx+ (fx* (car counts) 4) (byte-sum (cdr counts)))))
+
+;; Sorted insertion into the five-sample distribution.
+(def- insert-time ((n i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= n (car xs))) (cons n xs)
+    (cons (car xs) (insert-time n (cdr xs)))))
+
+;; Alternate scalar/SIMD order to reduce monotonic warm-up bias. Retain the full median distribution.
+(def- bench-times ((pool tp/CpuPool) (ctx i64) (wide i64) (scalar i64) (i i64)
+                   (wt (list i64)) (st (list i64))) -> (pair (list i64) (list i64)) (!io !actors !ffi !try !dyn)
+  (if (fx>= i 10) (cons wt st)
+    (let* ((w (fx= (fxmod (fx+ i (fx/ i 2)) 2) 0)) (fn (if w wide scalar)))
+      (ffi-write-i64 ctx 0 fn)
+      (let ((start (sys-time-ns)))
+        (bench-dispatch pool ctx)
+        (let ((ns (fx- (sys-time-ns) start)))
+          (must (fx> ns 0) "benchmark clock")
+          (bench-times pool ctx wide scalar (fx+ i 1) (if w (insert-time ns wt) wt) (if w st (insert-time ns st))))))))
+
+;; Poison all outputs separately before each arm's pre-timing validation.
+(def- bench-poison ((xs (list Fixture))) -> i64 !ffi
+  (if (null xs) 0 (progn (poison (car xs) 0) (bench-poison (cdr xs)))))
+
+;; Check the exact block count in every chunk. Narrow controls must execute no SIMD blocks.
+(def- bench-paths? ((ctx i64) (i i64) (blocks i64)) -> bool !ffi
+  (or (fx= i 8)
+      (and (fx= (ffi-read-i64-fx ctx (fx+ 160 (fx* i 8))) blocks)
+           (bench-paths? ctx (fx+ i 1) blocks))))
+
+;; One 1T/8T row prints both median rates and the scalar-relative speedup.
+(def- bench-row ((pool tp/CpuPool) (ctx i64) (wide i64) (scalar i64) (xs (list Fixture))
+                 (kind i64) (n i64) (mode i64) (label str)) -> i64 (!io !actors !ffi !try !dyn)
+  (ffi-write-i64 ctx 224 1) (ffi-write-i64 ctx 232 1)
+  (bench-poison xs) (ffi-write-i64 ctx 0 scalar) (bench-dispatch pool ctx) (bench-verify xs kind n mode)
+  (must (bench-paths? ctx 0 0) "benchmark scalar dispatch")
+  (bench-poison xs) (ffi-write-i64 ctx 0 wide) (bench-dispatch pool ctx) (bench-verify xs kind n mode)
+  (let ((blocks (if (fx= kind 0) (fx* n (fx/ mode 16)) (fx/ n 16))))
+    (must (bench-paths? ctx 0 blocks) (cat "benchmark automatic dispatch: " label)))
+  (let* ((bytes (fx* 8 (byte-sum (counts kind n mode))))
+         (reps (cond ((fx< bytes 8192) 2048) ((fx< bytes 131072) 128) (t 1))))
+    (ffi-write-i64 ctx 224 reps) (ffi-write-i64 ctx 232 0)
+    (let* ((times (bench-times pool ctx wide scalar 0 nil nil))
+           (w (f64 (nth 2 (car times)))) (s (f64 (nth 2 (cdr times))))
+           (moved (f64 (fx* bytes reps)))
+           (items (f64 (fx* (fx* 8 (fx* reps n)) (if (fx= kind 0) mode 1))))
+         (flops (f64* items (cond ((fx= kind 0) 9.0) ((fx= kind 1) (if (fx= mode 1) 27.0 18.0))
+                                  ((fx= kind 2) 42.0) (t 24.0)))))
+      (print (cat "[BENCH] " label " " (str (tp/cpu-pool-threads pool)) "T -O2 n/chunk=" (str n) " mode/m=" (str mode)
+        " bytes=" (str bytes) " reps=" (str reps) " auto_GB/s=" (str (f64/ moved w))
+        " scalar_GB/s=" (str (f64/ moved s)) " auto_GFLOP/s=" (str (f64/ flops w))
+        " scalar_GFLOP/s=" (str (f64/ flops s)) " speedup=" (str (f64/ s w))
+        " auto_ns/item=" (str (f64/ w items)) " scalar_ns/item=" (str (f64/ s items))
+        " auto_ns=" (format-sexp (car times)) " scalar_ns=" (format-sexp (cdr times))))))
+  0)
+
+;; Benchmark the same eight chunks with caller-only and exactly eight parked threads.
+(def- bench-case ((a Api) (b Api) (one tp/CpuPool) (eight tp/CpuPool)
+                 (kind i64) (n i64) (mode i64) (scale f64) (label str)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((xs (bench-fixtures kind n mode scale 8)) (ctx (alloc 240))
+         (wide (cond ((fx= kind 0) (api-distance a)) ((fx= kind 1) (api-transform a)) ((fx= kind 2) (api-quaternion a)) (t (api-ray a))))
+         (scalar (cond ((fx= kind 0) (api-distance b)) ((fx= kind 1) (api-transform b)) ((fx= kind 2) (api-quaternion b)) (t (api-ray b)))))
+    (ffi-write-i64 ctx 8 kind) (ffi-write-i64 ctx 16 n) (ffi-write-i64 ctx 24 mode)
+    (bench-frames ctx xs 0)
+    (let ((result (xa-try (lambda () -> i64
+      (bench-row one ctx wide scalar xs kind n mode label)
+      (bench-row eight ctx wide scalar xs kind n mode label)))))
+      (bench-release xs) (free ctx)
+      (must (eq (at result 0) 'ok) (format-sexp result)))))
+
+;; Benchmark metadata comes from lscpu, never from a file-based runtime dispatch probe.
+(def- cpu-lines ((xs (list str))) -> i64 !io
+  (if (null xs) 0
+    (progn (if (or (s/starts-with (car xs) "Model name:") (s/starts-with (car xs) "Flags:")
+                    (s/starts-with (car xs) "L3 cache:")) (print (car xs))) (cpu-lines (cdr xs)))))
+
+;; Force independent scalar and SIMD probe caches in two RTLD_LOCAL library instances.
+(def- benchmark-gate ((dir str) (so str)) -> i64 (!io !exec !ffi !fs-ro !try !actors !dyn)
+  (let ((saved (env))
+        (scalar-so (cat dir "/scalar.so")))
+    (link (cat dir "/x86-64-linux-O2.o") scalar-so)
+    (restore "1")
+    (let* ((hs (dlopen scalar-so 2))
+           (off (if (= hs 0) -1 (call-c-fn (c-fn () -> i64) (api-probe (api hs))))))
+      (restore nil)
+      (let* ((hw (dlopen so 2))
+           (one (tp/cpu-pool-create 1)) (eight (tp/cpu-pool-create 8))
+           (affinity (alloc 2256))
+           (_ (ffi-memset affinity 0 2256))
+           (result (xa-try (lambda () -> i64
+             (must (and (not (= hs 0)) (not (= hw 0)) (fx= off 0)) "benchmark libraries or scalar probe")
+             (bench-runs (api hw) (api hs) one eight affinity)))))
+        (if (fx= (ffi-read-i64-fx affinity 2248) 1) (set-affinity 0 128 affinity))
+        (free affinity)
+        (tp/cpu-pool-destroy! eight) (tp/cpu-pool-destroy! one)
+        (if (not (= hw 0)) (dlclose hw)) (if (not (= hs 0)) (dlclose hs))
+        (restore saved)
+        (must (eq (at result 0) 'ok) (format-sexp result)))))
+  0)
+
+;; Compare matched kernels on one and eight verified CPU masks when available.
+(def- bench-runs ((a Api) (b Api) (one tp/CpuPool) (eight tp/CpuPool) (affinity i64)) -> i64
+    (!io !exec !ffi !try !actors !dyn)
+  (must (fx= (call-c-fn (c-fn () -> i64) (api-probe a)) 1) "benchmark SIMD probe")
+  (must (fx= (tp/cpu-pool-threads eight) 8) "benchmark needs 8 threads")
+  (let ((cpu (sh/exec-cmd '("lscpu") "")))
+    (must (fx= (at cpu 0) 0) "lscpu metadata") (cpu-lines (s/split-lines (at cpu 1))))
+  (let ((pinned (bench-pin eight affinity)))
+    (ffi-write-i64 affinity 2248 (if pinned 1 0))
+    (print (cat "[BENCH] " (if pinned "pinned (effective masks verified)"
+                             "unpinned (host did not enforce CPU affinity)")
+                "; 5 interleaved samples, median speedup; logical GB/s and GFLOP/s; setup and f64 checks excluded")))
+  (bench-case a b one eight 0 1 7 1.0 "cdist/narrow")
+  (bench-case a b one eight 1 7 1 1.0 "transform/narrow")
+  (bench-case a b one eight 2 7 0 1.0 "quaternion/narrow")
+  (bench-case a b one eight 3 7 0 1.0 "ray/narrow")
+  (bench-case a b one eight 0 1 256 1.0 "cdist/cache")
+  (bench-case a b one eight 0 32 65536 1.0 "cdist/DRAM")
+  (bench-case a b one eight 1 256 1 1.0 "transform/cache")
+  (bench-case a b one eight 1 524288 1 1.0 "transform/DRAM")
+  (bench-case a b one eight 2 256 0 1.0 "quaternion/cache")
+  (bench-case a b one eight 2 524288 0 1.0 "quaternion/DRAM")
+  (bench-case a b one eight 3 256 0 1.0 "ray/cache")
+  (bench-case a b one eight 3 524288 0 1.0 "ray/DRAM")
+  (let ((scale (f64/ 17000.0 63.0)))
+    (print "[BENCH] expanded rows: point/origin coordinates within [-1000,1000]; box endpoints scaled with origins")
+    (bench-case a b one eight 0 1 256 scale "cdist/cache-1000")
+    (bench-case a b one eight 0 32 65536 scale "cdist/DRAM-1000")
+    (bench-case a b one eight 1 256 1 scale "transform/cache-1000")
+    (bench-case a b one eight 1 524288 1 scale "transform/DRAM-1000")
+    (bench-case a b one eight 2 256 0 scale "quaternion/cache-1000")
+    (bench-case a b one eight 2 524288 0 scale "quaternion/DRAM-1000")
+    (bench-case a b one eight 3 256 0 scale "ray/cache-1000")
+    (bench-case a b one eight 3 524288 0 scale "ray/DRAM-1000"))
+  (bench-case a b one eight 2 256 0 10.0 "quaternion/cache-x10")
+  (bench-case a b one eight 2 256 0 1000.0 "quaternion/cache-x1000")
+  (bench-case a b one eight 2 256 0 1.0e5 "quaternion/cache-x1e5"))
+
+;; Suite boundary performs resource cleanup and leaves the caller's environment untouched.
+(def- suite ((dir str)) -> i64 (!io !exec !ffi !fs-ro !fs !try !actors !dyn)
+  (matrix-build dir '("x86-64-linux" "x86-64-none") '("-O1" "-O2"))
+  (let ((so (cat dir "/geom.so")) (o1 (cat dir "/geom-o1.so")))
+    (link (cat dir "/x86-64-linux-O1.o") o1)
+    (link (cat dir "/x86-64-linux-O2.o") so)
+    (restore-failure (list nil "" "0" "1"))
+    (if (fx= (env-check so nil) 0) (print "[SKIP] AVX-512 unavailable: runtime CPUID/XGETBV"))
+    (env-check so "") (env-check so "0") (env-check so "1")
+    (env-check o1 nil) (env-check o1 "1")
+    (print "[PASS] Linux -O1 and -O2 live parity, split and fenv checks")
+    (if (equal (ffi-read-cstr (getenv "ALIEN_GEOM3D_FAULTS") 16) "1") (mutation-gate dir so))
+    (if (equal (ffi-read-cstr (getenv "ALIEN_V512_GEOM3D_BENCH") 16) "1") (benchmark-gate dir so))
+    (print "[PASS] simd_v512_geom3d")
+    0))
+
+;; Standard compiled runner entry point; do not hide optional tools or failed subchecks as PASS.
+(def main () -> i64 (!io !exec !ffi !fs-ro !fs !try !actors !dyn)
+  (sh/with-temp-dir "geom3d" (lambda ((dir str)) -> i64 (suite dir))))
