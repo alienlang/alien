@@ -113,6 +113,23 @@
 ;; Group 1: ADMS v2 Envelope Boundaries, Disallowed Kinds, & ADMN-FEAT-ADMS-V2 Size Caps
 ;; ---------------------------------------------------------------------------
 
+;; Check the exact codec error expected from an invalid or corrupt payload.
+(def- (payload-error-p a) ((r (res/Result a cd/CodecErr))) -> bool
+  (match r ((res/Err (cd/CodecBadPayload)) t) (_ nil)))
+
+;; Every non-row segment header must fail v2 encoding with the exact header error.
+(def- reject-segment-kinds ((headers (list sg/SegHeader))) -> bool
+  (or (null headers)
+      (and (match (sg/adms-encode-v2 (car headers) "") ((res/Err (sg/SegBadHeader)) t) (_ nil))
+           (reject-segment-kinds (cdr headers)))))
+
+;; Individual header and footer edits must fail before a lazy view opens.
+(def- reject-envelope-flips ((seg str) (crc i64) (offsets (list i64))) -> bool
+  (or (null offsets)
+      (and (res/err-p (vv/vv-open-lazy (ext-bytes-from-str (flip-at seg (car offsets))) "s" crc
+                                      (vv/vv-cache-new 1)))
+           (reject-envelope-flips seg crc (cdr offsets)))))
+
 ;; Verify ADMS v2 empty envelope (100 B), disallowed kinds, ADMB/header flips, and feat-flags size cap gating.
 (def- g1-envelope-and-caps () -> bool
   (let* ((fp (fp32 65))
@@ -121,51 +138,33 @@
          (e100-ok (and (fx= (len e100) (sg/ADMS-V2-MIN-BYTES))
                        (match (sg/adms-decode e100) ((res/Ok s) (equal (sg/segment-payload s) "")) ((res/Err _) nil))
                        ;; Empty 100 B ADMS v2 rejected as non-ADRS v2 on RowSegView open!
-                       (match (rsv/row-seg-open-adms e100) ((res/Err _) t) ((res/Ok _) nil))))
+                       (res/err-p (rsv/row-seg-open-adms e100))))
          ;; Disallowed ADMS v2 kinds fail closed with SegBadHeader (5).
          (h-gen (sg/make-segheader (sg/SEG-KIND-GENESIS) fp 1 0 0 0 0 0))
          (h-reg (sg/make-segheader (sg/SEG-KIND-REGISTERS) fp 1 0 0 1 0 1))
          (h-src (sg/make-segheader (sg/SEG-KIND-SEARCH) fp 1 7 1 1 0 1))
          (h-sdel (sg/make-segheader (sg/SEG-KIND-SEARCH-DEL) fp 1 7 1 1 0 1))
          (h-vec (sg/make-segheader (sg/SEG-KIND-VECTOR) fp 1 9 1 1 0 1))
-         (kinds-rej (and (match (sg/adms-encode-v2 h-gen "") ((res/Err (sg/SegBadHeader)) t) (_ nil))
-                         (match (sg/adms-encode-v2 h-reg "") ((res/Err (sg/SegBadHeader)) t) (_ nil))
-                         (match (sg/adms-encode-v2 h-src "") ((res/Err (sg/SegBadHeader)) t) (_ nil))
-                         (match (sg/adms-encode-v2 h-sdel "") ((res/Err (sg/SegBadHeader)) t) (_ nil))
-                         (match (sg/adms-encode-v2 h-vec "") ((res/Err (sg/SegBadHeader)) t) (_ nil))))
+         (kinds-rej (reject-segment-kinds (list h-gen h-reg h-src h-sdel h-vec)))
          ;; Zero-row canonical ADRS v2 inside ADMS v2 round-trips eagerly and lazily.
          (mt (mk-table 1 (val/SyncLocal)))
          (zr-pr (mk-adms-v2-seg (list mt) 1 nil 1 1))
          (zr-eb (ext-bytes-from-str (car zr-pr)))
-         (zr-ok (and (match (rsv/row-seg-open-adms-ext-eager zr-eb (cdr zr-pr) nil) ((res/Ok _) t) (_ nil))
-                     (match (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy zr-eb "seg-1-0.adms" (cdr zr-pr) nil
-                                                                               (vv/vv-cache-new 1)))
-                       ((res/Ok _) t) (_ nil))))
+         (zr-ok (and (res/ok-p (rsv/row-seg-open-adms-ext-eager zr-eb (cdr zr-pr) nil))
+                     (res/ok-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy zr-eb "seg-1-0.adms" (cdr zr-pr) nil
+                                                                               (vv/vv-cache-new 1))))))
          ;; ADMB header & meta_crc32c flips fail vv-open-lazy immediately.
          (s0 (car zr-pr))
          (foff (fx- (len s0) 24))
-         (flips-ok (and (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 0)) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))
-                        (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 40)) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))
-                        (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 foff)) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))
-                        (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 (fx+ foff 4))) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))
-                        (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 (fx+ foff 12))) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))
-                        (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 (fx+ foff 16))) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))
-                        (match (vv/vv-open-lazy (ext-bytes-from-str (flip-at s0 (fx- (len s0) 1))) "s" (cdr zr-pr) (vv/vv-cache-new 1))
-                          ((res/Err _) t) (_ nil))))
+         (flips-ok (reject-envelope-flips s0 (cdr zr-pr)
+                     (list 0 40 foff (fx+ foff 4) (fx+ foff 12) (fx+ foff 16) (fx- (len s0) 1))))
          ;; ADMN-FEAT-ADMS-V2 size ceiling gating (67,113,060 allowed iff r1==1 && SEG-KIND-ROWS; 67,113,061 rejected).
          (gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 100 1 0 0 0))
          (l1 (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))
          (r-v2-max (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (sg/ADMS-V2-MAX-FILE-BYTES) 1 0 0 0))
          (r-v2-over (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (fx+ (sg/ADMS-V2-MAX-FILE-BYTES) 1) 1 0 0 0))
          (r-v1-over (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (fx+ (sg/ADMS-MAX-FILE-BYTES) 1) 1 0 0 0))
-         (caps-ok (and (match (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v2-max) (list l1) 1))
-                         ((res/Ok _) t) (_ nil))
+         (caps-ok (and (res/ok-p (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v2-max) (list l1) 1)))
                        (match (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v2-over) (list l1) 1))
                          ((res/Err (sg/SegBadSeg)) t) (_ nil))
                        (match (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v1-over) (list l1) 0))
@@ -203,16 +202,16 @@
          ;; Verify block 1 on vv-good -> vc-good1 now has bit 1 == 1 for the SAME VerifiedSegId!
          (rg1 (vv/vv-ensure-range vv-good vc-good0 70000 16))
          (vc-good1 (vv/vblkresult-vcache rg1))
-         (good-v1-ok (and (match (vv/vblkresult-val rg1) ((res/Ok _) t) (_ nil))
+         (good-v1-ok (and (res/ok-p (vv/vblkresult-val rg1))
                           (vv/vv-cache-block-verified-p vv-good vc-good1 1)))
          ;; Now pass vv-bad against vc-good1: MUST fail closed via identity-only `(equal entry-raw vv.raw)` with nil cid!
          (fork-vr (vv/vv-ensure-range vv-bad vc-good1 70000 16))
          (fork-rej (and (null (vv/vblkresult-corrupt-id fork-vr))
-                        (match (vv/vblkresult-val fork-vr) ((res/Err (cd/CodecBadPayload)) t) (_ nil))))
+                        (payload-error-p (vv/vblkresult-val fork-vr))))
          ;; Cross-owner rejection: vv-good (owner=42) against owner=99 cache fails closed with nil corrupt-id (Opus L10).
          (xown-vr (vv/vv-ensure-range vv-good (vv/vv-cache-new 99) 0 16))
          (xown-rej (and (null (vv/vblkresult-corrupt-id xown-vr))
-                        (match (vv/vblkresult-val xown-vr) ((res/Err (cd/CodecBadPayload)) t) (_ nil))))
+                        (payload-error-p (vv/vblkresult-val xown-vr))))
          ;; Sequential vv-open-lazy calls on linear cache mint distinct gen-tags and never alias!
          (open-seq (match (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc-good1)
                      ((res/Ok x) x) ((res/Err _) (error "open-seq"))))
@@ -220,12 +219,11 @@
          (vc-seq (cdr (cdr open-seq)))
          (seq-no-alias (and (not (equal (vv/vv-id vv-good) (vv/vv-id vv-bad2)))
                             (not (vv/vv-cache-block-verified-p vv-bad2 vc-seq 1))
-                            (match (vv/vblkresult-val (vv/vv-ensure-range vv-bad2 vc-seq 70000 16))
-                              ((res/Err (cd/CodecBadPayload)) t) (_ nil))))
+                            (payload-error-p (vv/vblkresult-val (vv/vv-ensure-range vv-bad2 vc-seq 70000 16)))))
          ;; Multi-block span [65000..70016] on vv-bad: block 0 succeeds, block 1 fails -> block 0 bit PRESERVED!
          (rpart (vv/vv-ensure-range vv-bad vc-bad0 65000 5016))
          (vc-part (vv/vblkresult-vcache rpart))
-         (part-ok (and (match (vv/vblkresult-val rpart) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
+         (part-ok (and (payload-error-p (vv/vblkresult-val rpart))
                        (vv/vblkresult-dirty rpart)
                        (equal (vv/vblkresult-corrupt-id rpart) (vv/vv-id vv-bad))
                        (vv/vv-cache-block-verified-p vv-bad vc-part 0)
@@ -233,13 +231,13 @@
          ;; Empty & invalid span prechecks (caller span errors NEVER set corrupt-id; Opus L10).
          (plen (vv/vv-payload-len vv-good))
          (inv-vr (vv/vv-ensure-range vv-good vc-good0 -1 4))
-         (spans-ok (and (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 0 0)) ((res/Ok _) t) (_ nil))
-                        (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 plen 0)) ((res/Ok _) t) (_ nil))
+         (spans-ok (and (res/ok-p (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 0 0)))
+                        (res/ok-p (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 plen 0)))
                         (not (vv/vv-cache-block-verified-p vv-good vc-good0 0))
                         (null (vv/vblkresult-corrupt-id inv-vr))
-                        (match (vv/vblkresult-val inv-vr) ((res/Err _) t) (_ nil))
-                        (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 0 -1)) ((res/Err _) t) (_ nil))
-                        (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 plen 1)) ((res/Err _) t) (_ nil))))
+                        (res/err-p (vv/vblkresult-val inv-vr))
+                        (res/err-p (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 0 -1)))
+                        (res/err-p (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 plen 1)))))
          ;; Eviction and clear drop entries cleanly.
          (vc-ev (vv/vv-evict-seg-key vc-seq "seg-1-0.adms"))
          (vc-cl (vv/vv-clear-cache vc-seq))
@@ -289,17 +287,14 @@
          (pay-len (bytes-u32-at seg-good 64))
          ;; 1. Block 0 flip fails open in BOTH full and lazy-block.
          (seg-b0 (flip-at seg-good (fx+ 80 12)))
-         (b0-ok (and (match (rsv/row-seg-open-adms-ext-eager (ext-bytes-from-str seg-b0) mcrc nil)
-                       ((res/Err _) t) (_ nil))
-                     (match (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-b0)
+         (b0-ok (and (res/err-p (rsv/row-seg-open-adms-ext-eager (ext-bytes-from-str seg-b0) mcrc nil))
+                     (res/err-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-b0)
                                                                                "seg-1-0.adms" mcrc nil
-                                                                               (vv/vv-cache-new 1)))
-                       ((res/Err _) t) (_ nil))))
+                                                                               (vv/vv-cache-new 1))))))
          ;; 2. Mid-block flip (inside block 2, payload offset 135000): full rejects on open, lazy opens,
          ;;    untouched early row (pk=1) succeeds, row in block 2 fails closed!
          (seg-mid (flip-at seg-good (fx+ 80 135000)))
-         (mid-full-rej (match (rsv/row-seg-open-adms-ext-eager (ext-bytes-from-str seg-mid) mcrc nil)
-                         ((res/Err _) t) (_ nil)))
+         (mid-full-rej (res/err-p (rsv/row-seg-open-adms-ext-eager (ext-bytes-from-str seg-mid) mcrc nil)))
          (rmid-open (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-mid) "seg-1-0.adms" mcrc nil
                                                     (vv/vv-cache-new 2)))
          (mid-lazy-ok
@@ -314,8 +309,8 @@
                      (g250 (rsv/row-seg-get-vcache vw 1 250 vc2))
                      (sw (rsv/row-seg-verify-all-blocks-and-mono vw vc2)))
                 (and (match (vv/vblkresult-val g1) ((res/Ok r) (and (not (null r)) (fx= (dbt/dbrow-pk r) 1))) (_ nil))
-                     (match (vv/vblkresult-val g250) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
-                     (match (vv/vblkresult-val sw) ((res/Err (cd/CodecBadPayload)) t) (_ nil)))))))
+                     (payload-error-p (vv/vblkresult-val g250))
+                     (payload-error-p (vv/vblkresult-val sw)))))))
          ;; 3. Tail partial block flip (exact last byte of payload, verifying blen = 1..5 via explicit ADMS v2 payload).
          (tail-ok (test-tail-blens 1))
          ;; 4. >64 KiB ADSC schema crossing block 0 -> block 1: clean opens, flip at byte 65600 fails lazy open!
@@ -325,14 +320,12 @@
          (big-crc (cdr big-pr))
          (big-pay-len (bytes-u32-at big-s 64))
          (big-ok (and (fx> big-pay-len 65536)
-                      (match (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str big-s)
+                      (res/ok-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str big-s)
                                                                                 "seg-1-0.adms" big-crc nil
-                                                                                (vv/vv-cache-new 3)))
-                        ((res/Ok _) t) (_ nil))
-                      (match (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy
+                                                                                (vv/vv-cache-new 3))))
+                      (payload-error-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy
                                                   (ext-bytes-from-str (flip-at big-s (fx+ 80 65600)))
-                                                  "seg-1-0.adms" big-crc nil (vv/vv-cache-new 4)))
-                        ((res/Err (cd/CodecBadPayload)) t) (_ nil)))))
+                                                  "seg-1-0.adms" big-crc nil (vv/vv-cache-new 4)))))))
     (and (fx> pay-len 196608) b0-ok mid-full-rej mid-lazy-ok tail-ok big-ok)))
 
 ;; Verify 1-bit flip in last partial block of exact size blen in {1, 2, 3, 4, 5} fails closed on read (tail-rec).
@@ -352,7 +345,7 @@
                          (r0 (vv/vv-u8-at v0 vc0 0))
                          (rt (vv/vv-u8-at v0 (vv/vblkresult-vcache r0) (fx- plen 1))))
                     (and (match (vv/vblkresult-val r0) ((res/Ok 122) t) (_ nil))
-                         (match (vv/vblkresult-val rt) ((res/Err (cd/CodecBadPayload)) t) (_ nil))))))))
+                         (payload-error-p (vv/vblkresult-val rt))))))))
       (and ok (test-tail-blens (fx+ blen 1))))))
 
 ;; ---------------------------------------------------------------------------
@@ -392,9 +385,9 @@
                      (g50 (rsv/row-seg-get-vcache vw 1 50 vc))
                      (r50 (rsv/row-seg-range-vcache vw 1 50 60 10 vc))
                      (sw (rsv/row-seg-verify-all-blocks-and-mono vw vc)))
-                (and (match (vv/vblkresult-val g50) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
-                     (match (vv/vblkresult-val r50) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
-                     (match (vv/vblkresult-val sw) ((res/Err (cd/CodecBadPayload)) t) (_ nil)))))))
+                (and (payload-error-p (vv/vblkresult-val g50))
+                     (payload-error-p (vv/vblkresult-val r50))
+                     (payload-error-p (vv/vblkresult-val sw)))))))
          ;; 2. Symmetric right-neighbor mirror: [0, 10, 40, 30, 50, 60, 70] query 10!
          (rows-r (list (funcall mk-row 0) (funcall mk-row 10) (funcall mk-row 30) (funcall mk-row 40)
                        (funcall mk-row 50) (funcall mk-row 60) (funcall mk-row 70)))
@@ -412,9 +405,9 @@
                      (g10 (rsv/row-seg-get-vcache vw 1 10 vc))
                      (r20 (rsv/row-seg-range-vcache vw 1 20 50 10 vc))
                      (r10 (rsv/row-seg-range-vcache vw 1 10 50 10 vc)))
-                (and (match (vv/vblkresult-val g10) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
-                     (match (vv/vblkresult-val r20) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
-                     (match (vv/vblkresult-val r10) ((res/Err (cd/CodecBadPayload)) t) (_ nil)))))))
+                (and (payload-error-p (vv/vblkresult-val g10))
+                     (payload-error-p (vv/vblkresult-val r20))
+                     (payload-error-p (vv/vblkresult-val r10)))))))
          ;; 3. Valid powers-of-two sizes (nrows = 1, 2, 4, 8, 16), last-key, and past-end checks.
          (p2-ok (and (check-p5-valid-size mt 1) (check-p5-valid-size mt 2)
                      (check-p5-valid-size mt 4) (check-p5-valid-size mt 8) (check-p5-valid-size mt 16))))
@@ -562,35 +555,47 @@
             (dir2 (match (rc/verify-segments-ext-v2 m-v1-r1 smap-v1 2) ((res/Err (rc/RecSegmentCorrupt)) t) (_ nil))))
        (and dir1 dir2)))))
 
+;; Construct the shared lazy-block writable reopen transcript through OPEN-END.
+(def- lazy-open-requests ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
+    -> (list pr/Msg)
+  (list
+    (mk-req (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man-b) (pr/MvBytes ""))))
+    (mk-req (pr/OP-OPEN-BEGIN)
+            (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt 0) (pr/MvInt 33554432)
+                            (pr/MvInt 0) (pr/MvInt hid) (pr/MvInt 2) (pr/MvInt 2))))
+    (mk-req (pr/OP-INSPECT)
+            (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
+                                            (pr/MvStr seg-nm) (pr/MvStr "log-1.adml")))
+                            (sc/mv-list-0) (pr/MvInt 64))))
+    (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil))))
+    (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr seg-nm) (pr/MvBytes seg-b) (pr/MvBool nil))))
+    (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log1-b) (pr/MvBool t))))
+    (mk-req (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes "SALT0002"))))))
+
+;; Replay open requests until OPEN-END, then publish its manifest generation.
+(def- (finish-lazy-open state out) ((o out) (remaining (list pr/Msg))
+                                  (step (fn (state pr/Msg) out)) (next-state (fn (out) state))
+                                  (response (fn (out) str))) -> state
+  (if (null remaining)
+    (let* ((body (sc/mv-as-list (admr-body (response o))))
+           (manifest (if (null body) "" (or (sc/mv-as-bytes (vec-ref body 3)) "")))
+           (generation (match (sg/admn-decode manifest) ((res/Ok m) (sg/manifest-generation m)) (_ 3))))
+      (next-state (step (next-state o) (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt generation)))))))
+    (finish-lazy-open (step (next-state o) (car remaining)) (cdr remaining) step next-state response)))
+
+;; Run the shared transcript through either production profile's step function.
+(def- (open-lazy-state state out) ((s state) (step (fn (state pr/Msg) out)) (next-state (fn (out) state))
+                                (response (fn (out) str)) (gen-b str) (log1-b str) (seg-b str)
+                                (seg-nm str) (man-b str) (hid i64)) -> state
+  (let ((requests (lazy-open-requests gen-b log1-b seg-b seg-nm man-b hid)))
+    (finish-lazy-open (step s (car requests)) (cdr requests) step next-state response)))
+
 ;; Open SearchState in lazy-block writable mode from (gen-b, log1-b, seg-b, seg-nm, man-b).
 (def- open-lazy-search-state ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
     -> sstep/SearchState
-  (let* ((s0 (sstep/search-state-new (sc/PROFILE-FULL) (pr/ADMP-MAX-HEAP-BYTES)))
-         (o1 (sstep/search-step-msg s0 (mk-req (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man-b) (pr/MvBytes ""))))))
-         (o2 (sstep/search-step-msg (sstep/searchstepout-state o1)
-               (mk-req (pr/OP-OPEN-BEGIN)
-                       (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt 0)
-                                       (pr/MvInt 33554432) (pr/MvInt 0) (pr/MvInt hid)
-                                       (pr/MvInt 2) (pr/MvInt 2))))))
-         (o3 (sstep/search-step-msg (sstep/searchstepout-state o2)
-               (mk-req (pr/OP-INSPECT)
-                       (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
-                                                       (pr/MvStr seg-nm) (pr/MvStr "log-1.adml")))
-                                       (pr/MvList (vec)) (pr/MvInt 64))))))
-         (o4 (sstep/search-step-msg (sstep/searchstepout-state o3)
-               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil))))))
-         (o5 (sstep/search-step-msg (sstep/searchstepout-state o4)
-               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr seg-nm) (pr/MvBytes seg-b) (pr/MvBool nil))))))
-         (o6 (sstep/search-step-msg (sstep/searchstepout-state o5)
-               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log1-b) (pr/MvBool t))))))
-         (o7 (sstep/search-step-msg (sstep/searchstepout-state o6)
-               (mk-req (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes "SALT0002"))))))
-         (e7l (sc/mv-as-list (admr-body (sstep/searchstepout-resp o7))))
-         (mb7 (if (null e7l) "" (let ((x (sc/mv-as-bytes (vec-ref e7l 3)))) (if (null x) "" x))))
-         (ng7 (match (sg/admn-decode mb7) ((res/Ok m) (sg/manifest-generation m)) (_ 3)))
-         (o8 (sstep/search-step-msg (sstep/searchstepout-state o7)
-               (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt ng7)))))))
-    (sstep/searchstepout-state o8)))
+  (open-lazy-state (sstep/search-state-new (sc/PROFILE-FULL) (pr/ADMP-MAX-HEAP-BYTES))
+    sstep/search-step-msg sstep/searchstepout-state sstep/searchstepout-resp
+    gen-b log1-b seg-b seg-nm man-b hid))
 
 ;; Reopen corrupted mid-block lazy-block -> untouched pk=1 ok -> corrupt pk=140 hits STATUS-CORRUPT (914) ->
 ;; degraded quarantine rejects writes, checkpoints, action 30, & search register (no partial register!) -> close clears cache!
@@ -684,32 +689,9 @@
 ;; Open FullState in lazy-block writable mode from (gen-b, log1-b, seg-b, seg-nm, man-b).
 (def- open-lazy-full-state ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
     -> fstep/FullState
-  (let* ((f0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
-         (o1 (fstep/full-step-msg f0 (mk-req (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man-b) (pr/MvBytes ""))))))
-         (o2 (fstep/full-step-msg (fstep/fullstepout-state o1)
-               (mk-req (pr/OP-OPEN-BEGIN)
-                       (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt 0)
-                                       (pr/MvInt 33554432) (pr/MvInt 0) (pr/MvInt hid)
-                                       (pr/MvInt 2) (pr/MvInt 2))))))
-         (o3 (fstep/full-step-msg (fstep/fullstepout-state o2)
-               (mk-req (pr/OP-INSPECT)
-                       (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
-                                                       (pr/MvStr seg-nm) (pr/MvStr "log-1.adml")))
-                                       (pr/MvList (vec)) (pr/MvInt 64))))))
-         (o4 (fstep/full-step-msg (fstep/fullstepout-state o3)
-               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil))))))
-         (o5 (fstep/full-step-msg (fstep/fullstepout-state o4)
-               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr seg-nm) (pr/MvBytes seg-b) (pr/MvBool nil))))))
-         (o6 (fstep/full-step-msg (fstep/fullstepout-state o5)
-               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log1-b) (pr/MvBool t))))))
-         (o7 (fstep/full-step-msg (fstep/fullstepout-state o6)
-               (mk-req (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes "SALT0002"))))))
-         (e7l (sc/mv-as-list (admr-body (fstep/fullstepout-resp o7))))
-         (mb7 (if (null e7l) "" (let ((x (sc/mv-as-bytes (vec-ref e7l 3)))) (if (null x) "" x))))
-         (ng7 (match (sg/admn-decode mb7) ((res/Ok m) (sg/manifest-generation m)) (_ 3)))
-         (o8 (fstep/full-step-msg (fstep/fullstepout-state o7)
-               (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt ng7)))))))
-    (fstep/fullstepout-state o8)))
+  (open-lazy-state (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES))
+    fstep/full-step-msg fstep/fullstepout-state fstep/fullstepout-resp
+    gen-b log1-b seg-b seg-nm man-b hid))
 
 ;; Regression checks sealing Sol #2/#3/#9/#12 and Opus H1/M3/M8/L10.
 (def- check-review-seal-regressions ((gen-b str) (log1-b str) (seg-ok str) (seg-bad str) (seg-nm str) (man-b str))
@@ -730,7 +712,7 @@
          (c4 (run-heap-ckpt-cycle st3b 13))
          (sol2-ok (and (car c1) (car c2) (car c3) (car c4)
                        (fx= (admr-status (sstep/searchstepout-resp g-after3)) 0)
-                       (match (cdr r-after3) ((res/Ok _) t) (_ nil))))
+                       (res/ok-p (cdr r-after3))))
          ;; Sol #12: eng-set-seg-format enforces reserve check on 2 -> 1 too (0 free_bytes fails with EngAdmitStorageFull).
          (a30-2to1 (sstep/search-step-msg st3 (mk-req (pr/OP-MAINTAIN)
                      (pr/MvList (vec (pr/MvInt 30) (pr/MvInt 1) (pr/MvInt 0))))))
@@ -986,10 +968,8 @@
                                          (fx= (sg/manifest-heap-budget m1) 4194304)
                                          (fx= (len (sg/manifest-segs m1)) 1)))
                        ((res/Err _) nil))
-                     (match (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1)))
-                       ((res/Err _) t) ((res/Ok _) nil))
-                     (match (sg/admn-decode-prefix (sub slot 0 (fx+ off-pad 1)))
-                       ((res/Err _) t) ((res/Ok _) nil)))))))
+                     (res/err-p (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1))))
+                     (res/err-p (sg/admn-decode-prefix (sub slot 0 (fx+ off-pad 1)))))))))
          ;; Oversized ASCII row (2 x 600 KiB text cols -> each < 1 MiB, total > MAX-ROW-BYTES): direct encoder MUST reject!
          (sc2 (dbt/make-tableschema 1 "wide" 1 "id"
                 (list (dbt/make-coldef "id" 'i64 nil "")
@@ -1011,10 +991,8 @@
               (let ((vw (cdr hvw)) (vc1 (vv/vblkresult-vcache ro-big)))
                 (bind (_i o0 o1 ok1 vc2 _d _c) (rsv/row-seg-prepare-get-vcache vw 1 1 vc1)
                   (and ok1
-                       (match (rsv/row-seg-encode-get-at-span vw 1 1 o0 o1 vc2)
-                         ((res/Err _) t) ((res/Ok _) nil))
-                       (match (rsv/row-seg-decode-at-span vw 1 1 o0 o1 vc2)
-                         ((res/Err _) t) ((res/Ok _) nil))))))))
+                       (res/err-p (rsv/row-seg-encode-get-at-span vw 1 1 o0 o1 vc2))
+                       (res/err-p (rsv/row-seg-decode-at-span vw 1 1 o0 o1 vc2))))))))
          ;; Legacy verify-segments-ext-v2-views with open-verify=2 MUST omit lazy ADMS v2 segments from eager view map!
          (adsc1 (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) (error "adsc1"))))
          (s-fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) (error "sfp"))))
@@ -1060,10 +1038,10 @@
        (let ((vw (cdr h)) (vc (vv/vblkresult-vcache op)))
          (if point
            (let ((r (rsv/row-seg-get-vcache vw 1 pk vc)))
-             (and (match (vv/vblkresult-val r) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
+             (and (payload-error-p (vv/vblkresult-val r))
                   (not (null (vv/vblkresult-corrupt-id r)))))
            (let ((r (rsv/row-seg-range-vcache vw 1 pk pk 10 vc)))
-             (and (match (vv/vblkresult-val r) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
+             (and (payload-error-p (vv/vblkresult-val r))
                   (not (null (vv/vblkresult-corrupt-id r)))))))))))
 
 ;; Group 9: segments with valid CRCs but out-of-order PKs fail closed. Swapped adjacent keys must not yield a row or a

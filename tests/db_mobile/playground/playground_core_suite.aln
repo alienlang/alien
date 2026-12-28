@@ -4,8 +4,7 @@
 ;;; BFPRT median (including the anti-median-of-3 killer), the layout and action-id contract, every live UI patch
 ;;; (results, chips, modes, notes, busy, boot, seal, SVG footprint bars, tamper, scale), manifest validation, and
 ;;; every controller step machine and UI action script driven with scripted op results (strict step shapes).
-;;; Pure (--caps none --strict-types); run by playground_pages_test.aln from a temp dir beside verbatim copies of
-;;; those modules (sibling import resolution), even when DB_MOBILE_NO_WASM=1. Prints 0 when every group passes,
+;;; Pure (--caps none --strict-types); run by playground_pages_test.aln with those modules on the import path, even when DB_MOBILE_NO_WASM=1. Prints 0 when every group passes,
 ;;; else the 1-based failing group index.
 
 (import json :as json)
@@ -39,16 +38,18 @@
     ((fx>= (string-find s (car needles) 0) 0) nil)
     (t (has-none s (cdr needles)))))
 
+;; Run formatter inputs against their exact strings, preserving rounding and overflow edge cases.
+(def- (formats-ok a) ((format (fn (a) str)) (cases (list (pair a str)))) -> bool
+  (or (null cases)
+      (and (equal (format (car (car cases))) (cdr (car cases)))
+           (formats-ok format (cdr cases)))))
+
 ;; Number formatters keep JS edge-for-edge parity (formatBytes, latency, toFixed(3), toLocaleString).
 (def- g-format () -> bool
-  (and (equal (format-bytes-str 1536.0) "1.5 KiB") (equal (format-bytes-str 1.0e15) "953674316.41 MiB")
-       (equal (format-latency-str 0.456) "456 us") (equal (format-latency-str 2.675) "2.67 ms")
-       (equal (format-latency-str 1.0e12) "1000000000000.0 ms") (equal (format-latency-str (f64-nan)) "--")
-       (equal (fixed3-str 1.0005) "1.000") (equal (fixed3-str 0.0005) "0.001") (equal (fixed3-str 2.0625) "2.063")
-       (equal (fixed3-str 1.2345) "1.234") (equal (fixed3-str 123.4565) "123.457")
-       (equal (fixed3-str -0.0001) "-0.000") (equal (fixed3-str (f64+ 0.1 0.2)) "0.300")
-       (equal (group3 12345) "12,345") (equal (group3 -1234) "-1,234")
-       (equal (group3 -1152921504606846976) "-1,152,921,504,606,846,976")))
+  (and (formats-ok format-bytes-str (list (cons 1536.0 "1.5 KiB") (cons 1.0e15 "953674316.41 MiB")))
+(formats-ok format-latency-str (list (cons 0.456 "456 us") (cons 2.675 "2.67 ms") (cons 1.0e12 "1000000000000.0 ms") (cons (f64-nan) "--")))
+(formats-ok fixed3-str (list (cons 1.0005 "1.000") (cons 0.0005 "0.001") (cons 2.0625 "2.063") (cons 1.2345 "1.234") (cons 123.4565 "123.457") (cons -0.0001 "-0.000") (cons (f64+ 0.1 0.2) "0.300")))
+(formats-ok group3 (list (cons 12345 "12,345") (cons -1234 "-1,234") (cons -1152921504606846976 "-1,152,921,504,606,846,976")))))
 
 ;; Catalog, seed, and schema JSON carry exact {"$bi": "<n>"} BigInt wrappers; PK lanes and sync policy fail closed.
 (def- g-data () -> bool
@@ -193,17 +194,20 @@
   (let ((pr (json/parse s)))
     (and (car pr) (valid-manifest-doc-p (cdr pr)))))
 
+;; Reject each invalid manifest without accepting any partial view.
+(def- manifests-refused ((cases (list str))) -> bool
+  (or (null cases) (and (not (manifest-ok (car cases))) (manifests-refused (cdr cases)))))
+
 ;; Manifest validation accepts the fixture and rejects a wrong schema, a missing core module, and a bad digest.
 (def- g-manifest () -> bool
   (let ((ok (manifest-json "400")))
     (and (manifest-ok ok)
-         (not (manifest-ok (s-replace ok "alien.db_mobile.playground.v1" "wrong")))
-         (not (manifest-ok (s-replace ok "\"playground_core\":" "\"other_core\":")))
-         (not
-           (manifest-ok
-             (s-replace ok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"profile_seal"
-                                      "AAAA\"},\"profile_seal")))
-         (not (manifest-ok "[]")))))
+         (manifests-refused
+           (list (s-replace ok "alien.db_mobile.playground.v1" "wrong")
+                 (s-replace ok "\"playground_core\":" "\"other_core\":")
+                 (s-replace ok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"profile_seal"
+                            "AAAA\"},\"profile_seal")
+                 "[]")))))
 
 ;; Replace the first occurrence of old in s with rep (s unchanged when absent).
 (def- s-replace ((s str) (old str) (rep str)) -> str
@@ -395,30 +399,33 @@
                   (list "\"code\":\"capacity-exceeded\""))
          (g-step-args))))
 
+;; A controller plan fixture with its scripted results and expected trace fragment.
+(struct PlanCase (plan str) (state str) (results (list str)) (contains str))
+
+;; Every fixture must produce its own expected trace fragment.
+(def- plan-cases-ok ((cases (list PlanCase))) -> bool
+  (or (null cases)
+      (let* ((c (car cases)) (trace (run-plan (PlanCase-plan c) (PlanCase-state c) (PlanCase-results c))))
+        (and (fx>= (string-find trace (PlanCase-contains c) 0) 0) (plan-cases-ok (cdr cases))))))
+
 ;; Strict integer arguments: booleans, fractions, objects (the bridge's invalid marker), negatives, and missing
 ;; clocks or counts fail closed instead of being coerced or defaulted.
 (def- g-step-args () -> bool
-  (and (has-all (run-plan "note" (note-init "A" "true" "\"100\"" "\"1\"") nil) (list "\"code\":\"bad-argument\""))
-       (has-all (run-plan "note" (note-init "A" "" "\"100\"" "{\"invalid\":true}") nil)
-                (list "\"code\":\"capacity-exceeded\""))
-       (has-all (run-plan "note" (note-init "A" "" "{\"invalid\":true}" "\"1\"") nil)
-                (list "\"code\":\"capacity-exceeded\""))
-       (has-all (run-plan "catalog" "{\"docs\":1.5,\"vec\":1}" nil) (list "\"code\":\"bad-argument\""))
-       (has-all (run-plan "catalog" "{\"docs\":-1,\"vec\":1}" nil) (list "\"code\":\"bad-argument\""))
-       (has-all (run-plan "scale" "{\"i\":0,\"to\":{\"invalid\":true}}" nil) (list "\"code\":\"bad-argument\""))
-       (has-all (run-plan "sync" "{\"pass\":\"1\",\"max\":1.5,\"budget\":16}" nil) (list "\"code\":\"bad-argument\""))
-       (has-all (run-plan "sync" "{\"pass\":\"0\",\"max\":8,\"budget\":16}" nil) (list "\"code\":\"bad-argument\""))
-       (has-all (run-plan "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}"
-                          (list "{\"n\":1,\"more\":true,\"last\":\"5\",\"next\":{\"invalid\":true}}"))
-                (list "\"code\":\"capacity-exceeded\""))
-       (has-all (run-plan "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}"
-                          (list "{\"n\":2,\"more\":true,\"last\":null}"))
-                (list "\"code\":\"capacity-exceeded\""))
-       (has-all (run-plan "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":1,\"more\":false}"))
-                (list "\"code\":\"capacity-exceeded\""))
-       (has-all (run-plan "note" (note-init "C" "" "\"100\"" "\"1\"") nil) (list "\"code\":\"bad-argument\""))
-       (has-none (run-plan "note" (note-init "C" "\"5\"" "\"100\"" "\"1\"") nil) (list "\"o\":\"write\""))
-       (g-step-bigint-args)))
+  (and (plan-cases-ok (list
+            (make-PlanCase "note" (note-init "A" "true" "\"100\"" "\"1\"") nil "\"code\":\"bad-argument\"")
+            (make-PlanCase "note" (note-init "A" "" "\"100\"" "{\"invalid\":true}") nil "\"code\":\"capacity-exceeded\"")
+            (make-PlanCase "note" (note-init "A" "" "{\"invalid\":true}" "\"1\"") nil "\"code\":\"capacity-exceeded\"")
+            (make-PlanCase "catalog" "{\"docs\":1.5,\"vec\":1}" nil "\"code\":\"bad-argument\"")
+            (make-PlanCase "catalog" "{\"docs\":-1,\"vec\":1}" nil "\"code\":\"bad-argument\"")
+            (make-PlanCase "scale" "{\"i\":0,\"to\":{\"invalid\":true}}" nil "\"code\":\"bad-argument\"")
+            (make-PlanCase "sync" "{\"pass\":\"1\",\"max\":1.5,\"budget\":16}" nil "\"code\":\"bad-argument\"")
+            (make-PlanCase "sync" "{\"pass\":\"0\",\"max\":8,\"budget\":16}" nil "\"code\":\"bad-argument\"")
+            (make-PlanCase "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":1,\"more\":true,\"last\":\"5\",\"next\":{\"invalid\":true}}") "\"code\":\"capacity-exceeded\"")
+            (make-PlanCase "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":2,\"more\":true,\"last\":null}") "\"code\":\"capacity-exceeded\"")
+            (make-PlanCase "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":1,\"more\":false}") "\"code\":\"capacity-exceeded\"")
+            (make-PlanCase "note" (note-init "C" "" "\"100\"" "\"1\"") nil "\"code\":\"bad-argument\"")))
+(has-none (run-plan "note" (note-init "C" "\"5\"" "\"100\"" "\"1\"") nil) (list "\"o\":\"write\""))
+(g-step-bigint-args)))
 
 ;; Validated BigInt-string counts ("40", "4", ...) drive the plans exactly like JSON integers (never defaulted).
 (def- g-step-bigint-args () -> bool
