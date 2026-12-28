@@ -167,9 +167,12 @@
                      (and (fx= (nth 0 ga) 0) (fx= (nth 0 ra) 0) (has-sub-p (nth 1 ra) "LIB_OTEL_OK cnt=11"))
                      (cat "g=" (nth 3 ga) " rc=" (str (nth 0 ra)) " r=" (nth 3 ra)) f2))
                  (progn (print "[SKIP] lib-otel-c-host-asan-ubsan: libasan/libubsan not found") f2))))
+      ;; Keep Memcheck local: an inherited debuginfod server that a container cannot reach makes Valgrind wait
+      ;; out network timeouts for optional debug symbols, and the suite can time out before the host even runs.
       (if (which-p "valgrind")
         (let ((rv (if (fx= (nth 0 gp) 0)
-                    (run-cmd (list "valgrind" "--error-exitcode=99" "--errors-for-leak-kinds=none" b-plain))
+                    (run-cmd (list "env" "-u" "DEBUGINFOD_URLS" "valgrind" "--error-exitcode=99"
+                                   "--errors-for-leak-kinds=none" b-plain))
                     '(-1 "" "" ""))))
           (check "lib-otel-c-host-valgrind"
             (and (fx= (nth 0 rv) 0) (has-sub-p (nth 1 rv) "LIB_OTEL_OK cnt=11"))
@@ -1057,9 +1060,15 @@
                       "  return 0;\n}\n")))
       (seccomp-host-check dir "rb_mm" asrc csrc nil "lib-init-rollback-munmap-restore" fails))))
 
-;; Verify that partial shard-unmap failure during `alien_lib_shutdown()` after cross-worker ACR span completion
-;; across 24 workers preserves `gp+480` (retired_active_spans), `gp+352` (hi_slots_used), and surviving `ready[i]`
-;; bytes so subsequent `alien_lib_init()` + `otel-provider-activate` succeeds and `otel-ring-drain` reclaims them.
+;; Verify recovery from a partial shard-unmap failure while a failed `alien_lib_init()` rolls back. The library host
+;; runs at most four workers (min(4, CPUs)), since the runtime does not pick up the host's `ALIEN_ACR_WORKERS=24`, and 96
+;; actors complete spans on those workers before the rollback. A later `alien_lib_init()` plus drain must succeed and
+;; reclaim the exact shard the rollback could not unmap. The test checks those observable outcomes; it does not read
+;; `gp+480`, `gp+352`, or ready bytes directly.
+;; The native thread emits one span of its own first, because shards are per worker and a scheduler confined to one
+;; CPU may complete every actor on a single worker. Its shard takes slot 0, so shutdown reaches it first and the host
+;; denies calls 2 and 18 instead of 1 and 17. That keeps the denied unmap on a worker shard, and the host proves it
+;; by finding worker span names in the denied mapping and then seeing that same address unmapped during recovery.
 (def- test-lib-partial-shard-unmap-recovery ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (if (not (which-p "gcc"))
     (progn (print "[SKIP] lib-shutdown-partial-shard-unmap-recovery: gcc not found") fails)
@@ -1080,11 +1089,12 @@
                       "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c))\n"
                       "         (a (otel-provider-activate cap 131072 67108864))\n"
                       "         (_s (otel-set-sampler-cfg cap 1 0)) (me (self))\n"
+                      "         (_m (with-span \"xw.main\" nil nil))\n"
                       "         (ps (sp-xw 0 96 me nil)) (_r (wt-n 96)) (_w (wk-xw ps)) (_d (wt-n 96))\n"
                       "         (dr (dr-all cap 0)) (_bs (otel-provider-begin-shutdown cap))\n"
                       "         (fs (otel-provider-finish-shutdown cap t (cdr a)))\n"
                       "         (_rl (otel-release-drain-cap cap)))\n"
-                      "    (if (and (car c) (car a) (fx= dr 96) (car fs)) 1 -1)))\n"
+                      "    (if (and (car c) (car a) (fx= dr 97) (car fs)) 1 -1)))\n"
                       "(if (fx= (host-fail-init) 1)\n"
                       "  (let ((r (ps_run_xworker))) (host-arm-deny) (if (fx= r 1) (blow_stk 100000000) (error \"xw\"))) 0)\n"
                       "(def ps_recover_and_drain () -> i64 (!trace !io)\n"
@@ -1098,7 +1108,15 @@
            (csrc (cat "#define _GNU_SOURCE\n#include <errno.h>\n#include <linux/audit.h>\n#include <linux/filter.h>\n"
                       "#include <linux/seccomp.h>\n#include <signal.h>\n#include <stddef.h>\n#include <stdint.h>\n"
                       "#include <stdlib.h>\n#include <sys/prctl.h>\n#include <sys/syscall.h>\n#include <ucontext.h>\n#include <unistd.h>\n"
-                      "static volatile sig_atomic_t g_deny_partial = 0, g_sh_calls = 0, g_sh_denied = 0, g_sh_reclaimed = 0;\n"
+                      "static volatile sig_atomic_t g_deny_partial = 0, g_sh_calls = 0, g_sh_denied = 0, g_sh_reclaimed = 0, g_recl_mask = 0;\n"
+                      "static volatile uintptr_t g_denied_addr[2] = {0, 0};\n"
+                      "static volatile size_t g_denied_len[2] = {0, 0};\n"
+                      "static int sh_has(uintptr_t a, size_t len, const char *t, size_t n) {\n"
+                      "  const unsigned char *p = (const unsigned char *)a;\n"
+                      "  for (size_t i = 0; i + n <= len; i++) { size_t j = 0;\n"
+                      "    while (j < n && p[i + j] == (unsigned char)t[j]) j++;\n"
+                      "    if (j == n) return 1; }\n"
+                      "  return 0;\n}\n"
                       "static int g_fail = 1;\nint64_t host_fail_init(void) { return g_fail; }\n"
                       "int64_t host_arm_deny(void) { g_deny_partial = 1; return 0; }\n"
                       "static void sigsys_h(int sig, siginfo_t *si, void *uctx) {\n"
@@ -1107,7 +1125,8 @@
                       "  size_t len = (size_t)uc->uc_mcontext.gregs[REG_RSI];\n"
                       "  if (len == 2101248 || len == 1576960 || len == 1052672 || len == 790528) {\n"
                       "    int n = ++g_sh_calls;\n"
-                      "    if (g_deny_partial && (n == 1 || n == 17)) {\n"
+                      "    if (g_deny_partial && (n == 2 || n == 18)) {\n"
+                      "      if (g_sh_denied < 2) { g_denied_addr[g_sh_denied] = addr; g_denied_len[g_sh_denied] = len; }\n"
                       "      g_sh_denied++; uc->uc_mcontext.gregs[REG_RAX] = -EPERM; return;\n"
                       "    }\n"
                       "    long rc = 0;\n"
@@ -1115,7 +1134,8 @@
                       "      size_t ch = (len - off > 65536) ? 65536 : (len - off);\n"
                       "      if (syscall(SYS_munmap, addr + off, ch) != 0) rc = -EPERM;\n"
                       "    }\n"
-                      "    if (rc == 0 && !g_deny_partial && g_sh_denied > 0) g_sh_reclaimed++;\n"
+                      "    if (rc == 0 && !g_deny_partial && g_sh_denied > 0) { g_sh_reclaimed++;\n"
+                      "      for (int i = 0; i < 2; i++) if (addr == g_denied_addr[i] && len == g_denied_len[i]) g_recl_mask |= (1 << i); }\n"
                       "    uc->uc_mcontext.gregs[REG_RAX] = rc; return;\n"
                       "  }\n"
                       (sigsys-enosys-bpf-prefix-c)
@@ -1136,11 +1156,14 @@
                       "  if (install_bpf() != 0) return 77;\n"
                       "  if (alien_lib_init() == 0) return 1;\n"
                       "  int denied = (int)g_sh_denied;\n"
-                      "  if (denied < 1 || (int)g_sh_calls < 2) return 2;\n"
+                      "  if (denied < 1 || denied > 2 || (int)g_sh_calls < 2) return 2;\n"
+                      "  for (int i = 0; i < denied; i++) {\n"
+                      "    if (!g_denied_addr[i] || !sh_has(g_denied_addr[i], g_denied_len[i], \"xw.s\", 4)) return 8;\n"
+                      "    if (sh_has(g_denied_addr[i], g_denied_len[i], \"xw.main\", 7)) return 9; }\n"
                       "  g_fail = 0; g_deny_partial = 0;\n"
                       "  if (alien_lib_init() != 0) return 3;\n"
                       "  if (ps_recover_and_drain() != 1) return 4;\n"
-                      "  if ((int)g_sh_reclaimed < denied) return 5;\n"
+                      "  if ((int)g_sh_reclaimed < denied || (int)g_recl_mask != ((1 << denied) - 1)) return 5;\n"
                       "  if (alien_lib_thread_detach() != 0) return 6;\n"
                       "  if (alien_lib_shutdown() != 0) return 7;\n"
                       "  return 0;\n}\n")))
