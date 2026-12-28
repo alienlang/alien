@@ -612,7 +612,7 @@ Capabilities (§5.6) are tracked as a separate mask.
 - The runtime `caps-mask` check is a plain bit subset (`and; cmp`; `fs-rw` does not include `fs-ro`). That is stricter than the static lattice, not a hole, so the two checks are not interchangeable.
 - [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt rt_b_xa_try` with a thunk. It saves and restores its TC slots and JIT state, and catches runtime traps. Effects: `hp`, `move`, `try` cap.
   - On AArch64, [`rt_b_xa_try`](../src/be/a64/xa_be_a64_prog_a.aln#L373) and the sandbox unwinder save and restore `rawsave` (`x23..x25`) and `fpsave` (`d8..d15`) in the frame's raw area alongside the 4 root registers in GC slots.
-- **Fuel and pre-fuel compile DoS:** in sandbox compiles, lowering inserts `h.fuel` at every function entry and loop back edge, and the per-iteration charge is identical at `-O1` and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod_b.aln#L568) runs **before fuel applies**, sandbox compiles skip the optimization passes and use the guaranteed `O(N)` single-pass allocator (Section 7.3), so hostile 10K-element CFGs cannot cause super-linear compile time.
+- **Fuel and pre-fuel compile DoS:** in sandbox compiles, lowering inserts `h.fuel` at every function entry and loop back edge, and the per-iteration charge is identical at `-O1` and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod_b.aln#L570) runs **before fuel applies**, sandbox compiles skip the optimization passes and use the guaranteed `O(N)` single-pass allocator (Section 7.3), so hostile 10K-element CFGs cannot cause super-linear compile time.
 
 ---
 

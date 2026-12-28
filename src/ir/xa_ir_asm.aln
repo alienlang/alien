@@ -2340,35 +2340,42 @@
            (fx>= (string-find lbl "_xstr_" 0) 0) (fx>= (string-find lbl "_xclo_" 0) 0)
            (fx>= (string-find lbl "_xclo:" 0) 0) (fx>= (string-find lbl "_xbx_db_" 0) 0)
            (fx>= (string-find lbl "_xbx_dr_" 0) 0))))
-;; Straight-line fail-closed check that RFLAGS are overwritten before any reader after a tagged `lea + add` pair.
-;; Skips zero-size `xdbg_*` debug labels without spending fuel so `-O2` and `-O2 -g` agree byte-for-byte.
-(def- xa-stream-flags-dead-p (xs fuel rk)
+;; Follow only flag-transparent instructions and proven unconditional edges to a complete overwrite or ABI exit.
+(def- xa-stream-lea-flags-dead-p (xs fuel rk lbls)
   (if (or (null xs) (fx<= fuel 0))
     nil
     (let* ((ins (car xs)) (op (car ins)))
       (if (xa-stream-xdbg-ins-p ins)
-        (xa-stream-flags-dead-p (cdr xs) fuel rk)
+        (xa-stream-lea-flags-dead-p (cdr xs) fuel rk lbls)
         (case op
           ((10 11 12 13 22 23 24 25 26 27 28 31 32 33 61 163 266 279 280 281 282 388 390 391 392) t)
           ((21 59) (not (null rk)))
-          ((7 9) (and (not (null rk)) (xa-stream-abi-callee-p (nth 1 ins)) (not (equal (nth 1 ins) rk))))
+          (0 (xa-stream-lea-flags-dead-p (cdr xs) (fx- fuel 1) rk lbls))
+          ((7 8 9)
+           (let* ((lbl (nth 1 ins)) (tail (if (null lbls) nil (get lbls lbl))))
+             (if (or (not (null tail)) (xa-stream-local-lbl-p lbl))
+               (and (not (fx= op 9)) (xa-stream-lea-flags-dead-p tail (fx- fuel 1) rk lbls))
+               (and (not (null rk)) (xa-stream-abi-callee-p lbl) (not (equal lbl rk))))))
           ((1 2 3 4 14 15 16 17 18 19 20 38 39 40 41 42 43 44 45 56 70 71 79 80 81 94 95 96 97 98
-              114 115 135 136 141 142 143 144 145 148 150 151 180 245 246 247 248 261 287 288 389 419 420)
-           (xa-stream-flags-dead-p (cdr xs) (fx- fuel 1) rk))
+              105 114 115 135 136 141 142 143 144 145 148 150 151 180 245 246 247 248 261 287 288 389 419 420)
+           (xa-stream-lea-flags-dead-p (cdr xs) (fx- fuel 1) rk lbls))
           (else nil))))))
-;; True when `(15 r lbl)` followed by `(11 r tag)` in a `'user`-mode ELF stream (never runtime templates or `.o`
-;; bundles, whose reloc consumers require zero addend) fuses safely into `lea r, [rip + lbl + tag]`.
-(def xa-stream-lea-tag-p (mode rk ins rest)
+;; Compute the signed addend for an already matched RIP-relative add/sub pair.
+(def xa-stream-lea-delta (adj) (if (fx= (car adj) 11) (nth 2 adj) (fx- 0 (nth 2 adj))))
+;; Fuse signed small adjustments of known static data in user ELF streams only. Object relocs stay unchanged.
+(def xa-stream-lea-tag-lt-p (mode rk ins rest lbls)
   (if (not (or (eq mode 'user) (eq mode 'user1)))
     nil
     (let ((r1 (xa-stream-skip-xdbg rest)))
       (and (pairp r1)
            (let ((nx (car r1)))
-             (and (pairp nx) (equal (car nx) 11) (fx= (nth 1 ins) (nth 1 nx))
-                  (let ((tag (nth 2 nx)))
-                    (and (numberp tag) (not (f64p tag)) (fx>= tag 1) (fx<= tag 6)))
+             (and (pairp nx) (or (equal (car nx) 11) (equal (car nx) 12)) (fx= (nth 1 ins) (nth 1 nx))
+                  (let ((imm (nth 2 nx)))
+                    (and (numberp imm) (not (f64p imm)) (>= imm -6) (<= imm 6) (not (equal imm 0))))
                   (xa-stream-static-tag-lbl-p (nth 2 ins))
-                  (xa-stream-flags-dead-p (cdr r1) 16 rk)))))))
+                  (xa-stream-lea-flags-dead-p (cdr r1) 16 rk lbls)))))))
+;; Test the straight-line case without a function label map.
+(def xa-stream-lea-tag-p (mode rk ins rest) (xa-stream-lea-tag-lt-p mode rk ins rest nil))
 ;; True when `(31 dst imm)` (`and r64, imm`) encodes identically as shorter 32-bit zero-extending `and r32, imm`
 ;; (`128 <= imm <= 2147483647` always; `0 <= imm <= 127` in `'user` mode so FPRE CPUID detector templates stay pinned).
 (def xa-stream-and32-ri-mode-p (mode ins)
@@ -2601,7 +2608,7 @@
                     (rk1 (if (and rk-ok
                                   (or (not (xa-stream-abi-callee-p tgt))
                                       (and self-p
-                                           (not (and user-p (xa-stream-flags-dead-p rest 16 elbl))))))
+                                           (not (and user-p (xa-stream-lea-flags-dead-p rest 16 elbl nil))))))
                            nil rk-ok)))
                (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c (or ej self-p) avx-c)))
           (59 (xa-stream-fenv-scan rest elbl user-p (if hasll nil rk-ok) t hasll r11-c cmp-c ej avx-c))
@@ -2875,7 +2882,7 @@
                (r11-c (at pre 1))
                (cmp-c (at pre 2))
                (avx-c (at pre 4))
-               (lbl-m (if (or r11-c cmp-c avx-c) (xa-stream-def-lbls insts (map)) nil))
+               (lbl-m (if (or r11-c cmp-c avx-c (eq mode 'user) (eq mode 'user1)) (xa-stream-def-lbls insts (map)) nil))
                (r11-env (if r11-c (vec lbl-m (xa-stream-no-lbl-r11-p insts lbl-m t rk) rk) nil))
                (cmpmi-env
                  (if (not cmp-c)
@@ -2892,7 +2899,7 @@
                           (km (if (not (null km0)) km0 (at (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t) 1))))
                          (vec lbl-m (at sc 0) km (at sc 2) rk ret-rd))))))
                (avx-env (if (and avx-c rk) (xa-stream-build-avx-env insts lbl-m) nil)))
-          (vec mode r11-env rk cmpmi-env avx-env))))))
+          (vec mode r11-env rk cmpmi-env avx-env lbl-m))))))
 ;; True when reg bit `rbit` is proven dead on entry to local label `lbl`: via global `dead-all`, the per-label mask in
 ;; `lbl-kill-m`, or (when `lbl-kill-m` maps labels to stream tails) an on-demand path walk.
 (def- xa-stream-cmpmi-lbl-dead-p (lbl rbit dead-all lbl-kill-m rk ret-rd)
@@ -2978,7 +2985,7 @@
        (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 15)
        (if (not (null cmpmi-env))
          (xa-stream-cmpmi-flags-dead-p rest 16 rk (at cmpmi-env 3) (at cmpmi-env 0))
-         (xa-stream-flags-dead-p rest 16 rk))))
+         (xa-stream-lea-flags-dead-p rest 16 rk nil))))
 ;; True when `(ld-op ...)` + `(10 r imm)`/`(28 r r)` fuses safely into `cmp [mem], imm` under `cmpmi-env`.
 (def xa-stream-cmp-mi-ok-p (ins rest cmpmi-env)
   (not (null (xa-stream-cmp-mi-ext-ok ins rest cmpmi-env))))

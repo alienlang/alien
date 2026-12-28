@@ -284,6 +284,62 @@
 (def xa-air-m4b-user-data-qs-live (mod qsd live-m)
   (xa-build-user-data-onto mod t 'btbl3 live-m qsd))
 
+;; The fused executable has custom startup, not the generic --call/REPL dispatcher. Preserve its one lookup,
+;; and the table rows for any closure whose address the program can get (used by rt_clo_name diagnostics).
+(def- xa-air-m4b-cli-export-rows (names mod live-m acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names)) (rec (cdr (xa-sb-get nm (xa-cmod-xcmfuns mod))))
+           (keep (or (equal nm "xa-cli-main") (xa-sb-has-p (xa-clo-lbl-of (car rec) nm mod) live-m))))
+      (xa-air-m4b-cli-export-rows (cdr names) mod live-m (if keep (cons nm acc) acc)))))
+
+;; Check for user references to the table and lookup entry points, stopping at the shared runtime tail.
+(def- xa-air-m4b-export-consumer-label-p (lbl)
+  (or (equal lbl "xa_exports_table") (equal lbl "rt_find_export")
+      (equal lbl "rt_cli_run_repl") (equal lbl "rt_cli_run_comp_daemon")
+      (equal lbl "rt_aot_jit_call") (equal lbl "rt_w2s_host_export_cached")
+      (equal lbl "rt_b_xa_jit_call") (equal lbl "rt_clo_xa_jit_call")))
+;; The fused path keeps user chunks as vectors of code and deferred relocations until ELF finalization.
+(def- xa-air-m4b-export-code-ref-p (xs rt-tail)
+  (if (or (eq xs rt-tail) (null xs))
+    nil
+    (let ((el (car xs)))
+      (or (and (vecp el) (xa-air-m4b-export-rel-ref-p (at el 2)))
+          (and (pairp el) (xa-air-m4b-export-consumer-label-p (car el)))
+          (xa-air-m4b-export-code-ref-p (cdr xs) rt-tail)))))
+;; Check only relocation targets; operands and encoded bytes cannot name the export table.
+(def- xa-air-m4b-export-rel-ref-p (rels)
+  (and (pairp rels)
+       (or (xa-air-m4b-export-consumer-label-p (cadr (car rels))) (xa-air-m4b-export-rel-ref-p (cdr rels)))))
+
+;; The runtime table proves even transitive or already-resolved JIT/daemon/REPL consumers are absent.
+(def- xa-air-m4b-implicit-cli-p (mod uses-jit-p rt)
+  (let ((ffi (xa-cmod-ffi mod)) (lbls (nth 1 rt)))
+    (and (xa-cmod-o2-p mod) (not uses-jit-p) (not (xa-cmod-sandbox-p mod))
+         (not (xa-cmod-compiler-host-p mod)) (not (xa-cmod-out-obj-p mod)) (not (xa-cmod-lib-mode-p mod))
+         (not (xa-cmod-no-shake-p mod)) (null (xa-cmod-xcmexports mod)) (or (null ffi) (null (cdr ffi)))
+         (xa-air-m4b-main-export-p mod) (not (xa-air-m4b-daemon-export-p mod)) (not (xa-air-m4b-export-runtime-ref-p lbls))
+         (not (xa-air-m4b-any-export-data-ref-p (xa-cmod-xcmdata mod))))))
+;; The custom startup cannot enter generic REPL/daemon dispatch; check for JIT consumers independently.
+(def- xa-air-m4b-export-runtime-ref-p (lbls)
+  (or (xa-lbl-get-val "rt_aot_jit_call" lbls) (xa-lbl-get-val "rt_w2s_host_export_cached" lbls)))
+;; Trim export rows/closures only in a shaken non-JIT executable with implicit CLI exports and no consumers.
+(def xa-air-m4b-user-data-standalone (mod qsd live-m uses-jit-p user-code rt top-chunk)
+  (let ((exps (xa-host-export-names-for mod)))
+    (xa-build-user-data-exports-onto mod t 'btbl3 live-m qsd
+      (if (and (xa-air-m4b-implicit-cli-p mod uses-jit-p rt)
+               (not (xa-air-m4b-export-code-ref-p user-code (nth 2 rt)))
+               (or (null top-chunk) (not (xa-air-m4b-export-rel-ref-p (nth 3 top-chunk)))))
+        (xa-air-m4b-cli-export-rows exps mod live-m nil) exps))))
+
+;; User data can also keep an address of the table or one of its consumers.
+(def- xa-air-m4b-any-export-data-ref-p (xs)
+  (and (pairp xs)
+       (let ((ins (car xs)))
+         (or (and (pairp ins) (or (equal (car ins) 47) (equal (car ins) "quad-label"))
+                  (xa-air-m4b-export-consumer-label-p (nth 1 ins)))
+             (xa-air-m4b-any-export-data-ref-p (cdr xs))))))
+
 ;; Build pooled relocatable-safe AOT data (`BTBL2`), then append the separately laid-out static quote images when present.
 (def xa-air-m4b-user-data-qs (mod qsd)
   (xa-build-user-data-onto mod t t nil qsd))

@@ -1,0 +1,73 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; Check which names have native export rows, independently of the BTBL3 backtrace names.
+
+(import sh :as sh)
+(import str :as s)
+(import compiler_test_io :only (env-or))
+
+;; Read little-endian ELF header words. The fixtures use the normal x86-64 executable base below 4 GiB.
+(def- u32 ((elf str) (off i64) (n i64) (val i64)) -> i64
+  (if (fx= n 0) val
+    (let ((i (fx- n 1)))
+      (u32 elf off i (fx+ (fxshl val 8) (char-code-at elf (fx+ off i)))))))
+
+;; Search only the file-backed writable LOAD and only up to the export-table terminator.
+(def- export-row-p ((elf str) (name str)) -> bool
+  (let* ((rw 120) (off (u32 elf (fx+ rw 8) 4 0)) (addr (u32 elf (fx+ rw 16) 4 0))
+         (end (fx+ off (u32 elf (fx+ rw 32) 4 0)))
+         (data (sub elf off end))
+         (term (string-find data (s/hex-to-bytes "000000000000000044415442000000000000000000000000") 0))
+         (name-off (string-find data (cat name (s/hex-to-bytes "00")) 0)))
+    (if (or (not (fx= (u32 elf rw 4 0) 1)) (not (fx= (u32 elf (fx+ rw 4) 4 0) 6))
+            (fx< term 0) (fx< name-off 0))
+      (error (cat "missing ELF LOAD, BTBL3 terminator or backtrace name: " name))
+      (let* ((va (fx+ addr name-off)) (buf (strbuf-push-u32! (strbuf-new 8) va))
+             (ptr (strbuf-to-str (strbuf-push-u32! buf 0))) (row (string-find data ptr 0)))
+        (and (fx>= row 0) (fx< row term))))))
+
+;; Run a command that must succeed and return its output.
+(def- run ((argv list)) -> str !exec
+  (let ((pr (sh/exec-cmd argv "")))
+    (if (fx= (at pr 0) 0) (at pr 1) (error (cat (str argv) ": " (at pr 2))))))
+
+;; Emit a native executable from a fixture with implicit or explicit consumers.
+(def- emit ((alien str) (src str) (bin str)) -> str !exec
+  (run (list alien "-Os" "--file" src "--out-elf" bin)))
+
+;; The function name must remain in standalone backtraces even when its name-dispatch row is gone.
+(def- test-export-rows () -> i64 (!fs !fs-ro !io !exec)
+  (let* ((alien (env-or "ALIEN" "build/alien")) (tmp (sh/mktemp-dir "standalone_exports"))
+         (src (sh/path-join tmp "fixture.aln")) (bin (sh/path-join tmp "fixture"))
+         (lib (sh/path-join tmp "fixture.o"))
+         (defs "(def marker-export-row () -> i64 42)\n")
+         (main "(def xa-cli-main () -> i64 0)\n"))
+    (write-file src (cat defs main))
+    (emit alien src bin)
+    (run (list bin))
+    (if (export-row-p (read-file bin) "marker-export-row") (error "unused CLI export row retained") nil)
+    (run (list alien "-Os" "--no-shake" "--file" src "--bin" bin))
+    (if (not (export-row-p (read-file bin) "marker-export-row")) (error "--no-shake export lost") nil)
+    (write-file src (cat defs main "(export xa-cli-main marker-export-row)\n"))
+    (emit alien src bin)
+    (if (not (export-row-p (read-file bin) "marker-export-row")) (error "explicit export lost") nil)
+    ;; Static --out-elf rejects export-c; its supported path is a relocatable object.
+    (write-file src (cat defs main "(export-c \"marker_c\" marker-export-row () -> i32)\n"))
+    (run (list alien "-Os" "--lib" "--out-obj" lib "--file" src))
+    (if (fx< (string-find (read-file lib) (cat "marker_c" (s/hex-to-bytes "00")) 0) 0)
+      (error "C ABI export lost from --lib") nil)
+    (write-file src defs)
+    (emit alien src bin)
+    (if (not (equal (s/trim (run (list bin "--call" "marker-export-row"))) "42")) (error "generic --call failed") nil)
+    (if (not (equal (s/trim (run (list alien "--jit-aln" src "--call" "marker-export-row"))) "42"))
+      (error "JIT export lookup failed") nil)
+    (if (not (equal (s/trim (run (list alien "--jit-aln" src "--sandbox" "--call" "marker-export-row"))) "42"))
+      (error "sandbox export lookup failed") nil)
+    (sh/rm-rf tmp)
+    (print "[PASS] standalone export rows, --call, export-c, --lib and sandbox")
+    0))
+
+;; This regression inspects the Linux x86-64 ELF layout, not the AArch64 or Mach-O emitters.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec)
+  (if (equal (s/trim (run (list "uname" "-sm"))) "Linux x86_64")
+    (test-export-rows)
+    (progn (print "[SKIP] standalone export rows need Linux x86-64") 0)))
