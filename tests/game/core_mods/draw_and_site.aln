@@ -3,13 +3,43 @@
 (module core_mods.draw_and_site
   (import core_mods.draw_and_site_core :as core)
   (import core_mods.draw_and_site_pages :as pages)
+  (import game.draw :as gdraw)
+  (import game.web_core :as gwc)
   (export check-draw-linear-and-bounds check-site-gen-pages check-web-core-and-site-gen)
 
   ;; Verify linear O(n) draw-list encoding order, 1,600-circle fidelity, 4,096-cmd cap, and persistent branching.
   (def check-draw-linear-and-bounds () -> i64 (core/check-draw-linear-and-bounds))
 
+  ;; Replace one wire slot so the fixture keeps the original float bits.
+  (def- agdl-with-slot ((frame str) (off i64) (bits i64)) -> str
+    (let ((word (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) bits))))
+      (cat (sub frame 0 off) (sub word 0 4) (sub frame (fx+ off 4) (len frame)))))
+
+  ;; Pin the string validator's float masks, cumulative star cap, and TEXT length.
+  (def- check-agdl-string-validator () -> i64
+    (let* ((db (gdraw/agdl-begin 360 640 0 1 1 0 256))
+           (circle (gdraw/agdl-finish (gdraw/agdl-circle db 0 -1.0 -2.0 3.0 0 0)))
+           (tri (gdraw/agdl-finish (gdraw/agdl-tri db 0 1.0 2.0 3.0 4.0 5.0 6.0 0)))
+           ;; The seed occupies unchecked slot 1 even when its bits encode a NaN.
+           (stars (gdraw/agdl-starfield db 0 1024 2143289344 1.0 0.5 0))
+           (at-cap (gdraw/agdl-finish (gdraw/agdl-starfield stars 0 1024 0 1.0 0.5 0)))
+           (over-cap (gdraw/agdl-finish (gdraw/agdl-starfield stars 0 1025 0 1.0 0.5 0)))
+           (text (gdraw/agdl-finish (gdraw/agdl-text db 1 1.0 2.0 3.0 0 "hello"))))
+      (cond
+        ((not (fx= (gwc/wc-validate-agdl (agdl-with-slot at-cap 48 2143289344)) 0)) 980)
+        ((not (fx= (gwc/wc-validate-agdl (agdl-with-slot circle 52 3212836864)) 0)) 981)
+        ((not (fx= (gwc/wc-validate-agdl (agdl-with-slot circle 52 2147483648)) 1)) 982)
+        ((not (fx= (gwc/wc-validate-agdl (agdl-with-slot tri 64 2143289344)) 0)) 983)
+        ((not (fx= (gwc/wc-validate-agdl at-cap) 1)) 984)
+        ((not (fx= (gwc/wc-validate-agdl over-cap) 0)) 985)
+        ((not (fx= (gwc/wc-validate-agdl text) 1)) 986)
+        (t 0))))
+
   ;; Verify Pure-Alien web_core (rollback, FNV-1a, AGDL validator, cues) and site_gen/site_gen_studio.
-  (def check-web-core-and-site-gen () -> i64 (core/check-web-core-and-site-gen))
+  (def check-web-core-and-site-gen () -> i64
+    (let ((r (core/check-web-core-and-site-gen))
+          (v (check-agdl-string-validator)))
+      (if (fx= r 0) v r)))
 
   ;; Verify Pure-Alien arcade/HDR/saucer/live-remote page generators keep CSP, handshake, and per-game hunks.
   (def check-site-gen-pages () -> i64 (pages/check-site-gen-pages)))

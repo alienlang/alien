@@ -66,16 +66,12 @@
       (and (fx< mag 2139095040)
            (or (not nonneg?) (fx= (fxand bits 2147483648) 0) (fx= mag 0)))))
 
-  ;; Check slots k=1..6 of an AGDL command record in string s against wc-agdl-cmd-mask.
-  (def- check-str-slots ((s str) (off i64) (mask i64) (k i64)) -> bool
-    (if (fx> k 6)
-      t
-      (let* ((bit (fxshl 1 k))
-             (need-fin (not (fx= (fxand mask bit) 0)))
-             (need-nn (not (fx= (fxand mask (fxshl bit 8)) 0))))
-        (if (and need-fin (not (wc-f32-bits-ok? (bytes-u32-at s (fx+ off (fxshl k 2))) need-nn)))
-          nil
-          (check-str-slots s off mask (fx+ k 1))))))
+  ;; Shift past each slot after checking its finite and sign bits.
+  (def- check-str-slots ((s str) (off i64) (slots i64) (signs i64)) -> bool
+    (or (fx= slots 0)
+        (and (or (fx= (fxand slots 1) 0)
+                 (wc-f32-bits-ok? (bytes-u32-at s off) (not (fx= (fxand signs 1) 0))))
+             (check-str-slots s (fx+ off 4) (fxshr slots 1) (fxshr signs 1)))))
 
   ;; Walk cmd-count AGDL v1 records in string s verifying exact length, star cap <= 2048, and float schema.
   (def- validate-cmds-loop ((s str) (off i64) (total i64) (rem i64) (stars i64)) -> bool
@@ -85,11 +81,12 @@
       (t
        (let* ((hdr (bytes-u32-at s off))
               (op (fxand hdr 255))
-              (rec (wc-agdl-rec-bytes hdr))
+              (aux (fxand (fxshr hdr 16) 65535))
+              (rec (af/agdl-record-bytes op aux))
               (mask (wc-agdl-cmd-mask op))
-              (nstars (if (fx= op 7) (fx+ stars (fxand (fxshr hdr 16) 65535)) stars)))
+              (nstars (if (fx= op 7) (fx+ stars aux) stars)))
          (if (or (fx<= rec 0) (fx< mask 0) (fx> (fx+ off rec) total) (fx> nstars 2048)
-                 (not (check-str-slots s off mask 1)))
+                 (not (check-str-slots s (fx+ off 4) (fxand (fxshr mask 1) 63) (fxshr mask 9))))
            nil
            (validate-cmds-loop s (fx+ off rec) total (fx- rem 1) nstars))))))
 
