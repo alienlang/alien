@@ -1,0 +1,19 @@
+;;; tests/media/tile_suite/work_mods/adversarial_png_fixture.aln -- Gray8 PNG fixtures with empty dynamic DEFLATE blocks.
+
+(module tile_suite.work_mods.adversarial_png_fixture
+  (import tile.helpers :only (adler32-zeros empty-dyn-block-bits make-raw-png pack-lsb-bits png-chunk
+    repeat-bits u32be))
+  (export make-empty-dyn-png)
+
+  ;; Adversarial work budgets and tail validation
+  ;; Builds a valid 1x1 Gray8 PNG whose zlib stream starts with k empty dynamic DEFLATE blocks.
+  (def make-empty-dyn-png ((k i64)) -> str
+    (let* ((dyn-bits (repeat-bits (empty-dyn-block-bits) k nil))
+           ;; Final fixed block emitting 2 zero bytes (0x00 filter, 0x00 pixel) + EOB
+           (fin-bits (list 1 1 0                          ;; bfinal=1, btype=01
+                           0 0 1 1 0 0 0 0                ;; lit 0 (rev of 0x30 = 0x0C: 0,0,1,1,0,0,0,0)
+                           0 0 1 1 0 0 0 0                ;; lit 0
+                           0 0 0 0 0 0 0))                ;; EOB
+           (body (pack-lsb-bits (append dyn-bits fin-bits) 0 0 (strbuf-new 1024)))
+           (z (cat (bytes-byte 120) (bytes-byte 156) body (u32be (adler32-zeros 2)))))
+      (make-raw-png 1 1 8 0 0 (list (png-chunk "IDAT" z))))))

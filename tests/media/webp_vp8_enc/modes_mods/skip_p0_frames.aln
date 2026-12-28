@@ -1,0 +1,42 @@
+;;; tests/media/webp_vp8_enc/modes_mods/skip_p0_frames.aln -- Skipped-I4x4 and strided Partition 0 Gray8 fixture loops.
+
+(module webp_vp8_enc.modes_mods.skip_p0_frames
+
+  (export make-skip-i4-y2-loop! make-strided-p0-loop!)
+
+  ;; Fills 128x128 Gray8 image forcing non-skipped I16x16 -> skipped I4x4 (mb_skip_coeff=1) -> non-skipped I16x16 (Sol L1).
+  (def make-skip-i4-y2-loop! ((buf !u8-vec) (y i64) (x i64)) -> !u8-vec
+    (cond
+      ((fx>= y 128) buf)
+      ((fx>= x 128) (make-skip-i4-y2-loop! buf (fx+ y 1) 0))
+      (t
+       (let* ((mx (fxshr x 4))
+              (my (fxshr y 4))
+              (lx (fxand x 15))
+              (ly (fxand y 15))
+              (v
+                (cond
+                  ((and (fx= my 0) (fx= mx 1)) (if (fx< lx 8) 24 232))
+                  ((and (fx= my 1) (fx= mx 0))
+                   (if (fx< ly 8) (fx+ 24 (fxshl (fx- 15 lx) 1)) (fx- 232 (fxshl (fx- 15 lx) 1))))
+                  ((and (fx= my 1) (fx= mx 1))
+                   (if (and (fx< ly 8) (fx< lx 8))
+                     24
+                     232))
+                  ((and (fx= my 1) (fx= mx 2)) 60)
+                  ((and (fx= my 2) (fx= mx 1)) 180)
+                  (t 128))))
+         (make-skip-i4-y2-loop! (u8-vec-set buf (fx+ (fx* y 128) x) v) y (fx+ x 1))))))
+
+  ;; Fills a 256x256 Gray8 frame with strided flat rows ((mb_y & 7) == 0) and high-contrast diagonal rows (P0 skip-prob guard).
+  (def make-strided-p0-loop! ((buf !u8-vec) (y i64) (x i64)) -> !u8-vec
+    (cond
+      ((fx>= y 256) buf)
+      ((fx>= x 256) (make-strided-p0-loop! buf (fx+ y 1) 0))
+      (t
+       (let ((v
+               (cond
+                 ((fx= (fxand (fxshr y 4) 7) 0) 128)
+                 ((fx< (fxand (fx+ x y) 7) 4) 24)
+                 (t 232))))
+         (make-strided-p0-loop! (u8-vec-set buf (fx+ (fx* y 256) x) v) y (fx+ x 1)))))))
