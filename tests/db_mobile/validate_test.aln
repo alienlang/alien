@@ -20,20 +20,23 @@
   (if (not (and (numberp code) (not (f64p code)) (fx> code 0))) (error "err=: expected a positive integer code")
     `(match ,result ((res/Err e#) (fx= (v/val-err-code e#) ,code)) (_ nil))))
 
-;; Check (input expected) rows, with :ok or a positive code for Results.
+;; Expand (input expected) rows in one pass into a flat, ordered conjunction.
+;; Reject empty or malformed tables during expansion, with :ok or positive Result codes.
 (defmacro check-cases (kind op &rest rows)
   (if (null rows) (error "check-cases: empty table")
-    (let ((row (car rows)))
-      (if (not (and (pairp row) (pairp (cdr row)) (null (cddr row)))) (error "check-cases: expected two fields")
-        (let* ((input (car row)) (want (cadr row))
-               (test (cond
-                       ((and (equal kind ':result) (equal want ':ok)) `(res/ok-p (,op ,input)))
-                       ((equal kind ':result) `(err= (,op ,input) ,want))
-                       ((equal kind ':value) `(fx= (,op ,input) ,want))
-                       ((and (equal kind ':code) (numberp want) (not (f64p want)) (fx> want 0))
-                        `(,op (,input) ,want))
-                       (t (error "check-cases: expected a positive integer code")))))
-          (if (null (cdr rows)) test `(and ,test (check-cases ,kind ,op ,@(cdr rows)))))))))
+    (let ((go (lambda (loop rs acc)
+                (cond ((null rs) (cons 'and (reverse acc)))
+                      ((not (and (pairp (car rs)) (pairp (cdar rs)) (null (cddr (car rs)))))
+                       (error "check-cases: expected two fields"))
+                      (t (let* ((input (caar rs)) (want (cadr (car rs)))
+                                (test (cond
+                                        ((and (equal kind ':result) (equal want ':ok)) `(res/ok-p (,op ,input)))
+                                        ((equal kind ':result) `(err= (,op ,input) ,want))
+                                        ((equal kind ':value) `(fx= (,op ,input) ,want))
+                                        ((and (equal kind ':code) (fixnump want) (fx> want 0)) `(,op (,input) ,want))
+                                        (t (error "check-cases: expected a positive integer code")))))
+                           (loop loop (cdr rs) (cons test acc))))))))
+      (go go rows nil))))
 
 ;; True iff a result succeeded with exactly the expected value.
 (def- (ok= a e) ((r (res/Result a e)) (want a)) -> bool (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
@@ -52,9 +55,7 @@
 (def- no-limit () -> v/ColLimit (v/col-limit-none))
 
 ;; A table with no indexes: id 1, version 1, primary key "id", over the given columns, ids and limits.
-(def- plain-table
-  ((name str) (cols (list dbt/ColDef)) (mode sym) (ids (vec i64)) (limits (vec v/ColLimit)) (sync v/SyncGran)) ->
-  v/MobileTable
+(def- plain-table ((name str) (cols (list dbt/ColDef)) (mode sym) (ids (vec i64)) (limits (vec v/ColLimit)) (sync v/SyncGran)) -> v/MobileTable
   (v/make-mobiletable (dbt/make-tableschema 1 name 1 "id" cols nil mode) ids limits sync nil 0))
 
 ;; Local fixture with explicit columns, ids and limits.
@@ -72,8 +73,7 @@
 (def- f64-hi32 ((x f64)) -> i64 (bytes-u32-at (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)) 4))
 
 ;; Build a standard local test table: id:i64, name:str, score:f64(null), flag:bool, raw:bytes(null).
-(def- local-tbl ((id i64) (name str) (midxs (list v/MobileIndex)) (ridxs (list dbt/IndexDef)) (extra i64)) ->
-  v/MobileTable
+(def- local-tbl ((id i64) (name str) (midxs (list v/MobileIndex)) (ridxs (list dbt/IndexDef)) (extra i64)) -> v/MobileTable
   (let ((sc (dbt/make-tableschema id name 1 "id"
               (list (id-col) (col "name" 'str nil) (col "score" 'f64 t) (col "flag" 'bool nil) (col "raw" 'bytes t))
               ridxs 'local)))
@@ -167,57 +167,29 @@
                        (vec 1) (vec (no-limit)) (v/SyncLocal) nil 0)))
          (cell (lambda ((name str) (limit i64)) -> v/MobileTable (sync-tbl 1 name (v/SyncCell) 'cell "id" limit)))
          (row (lambda ((name str) (limit i64)) -> v/MobileTable (sync-tbl 1 name (v/SyncRow) 'row "id" limit)))
-         (bad-chk (plain-local "t" (list (dbt/make-coldef "id" 'i64 nil "(> id 0)")) (vec 1) (vec (no-limit))))
-         (bad-pk-null (plain-local "t" (list (col "id" 'i64 t)) (vec 1) (vec (no-limit))))
-         (bad-pk-str (plain-local "t" (list (col "id" 'str nil)) (vec 1) (vec (v/col-limit-bytes 32))))
-         (bad-pk-miss (id-table 1 "missing"))
-         (sync-nolim-s
-           (plain-table "t" (list (id-col) (col "s" 'str t)) 'cell (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell)))
-         (sync-nolim-b
-           (plain-table "t" (list (id-col) (col "b" 'bytes t)) 'row (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncRow)))
-         ;; Exact 1 MiB boundaries: SyncCell (14+24+9+25+21+max_s=1048576 -> 1048483); SyncRow (-> 1048515)
-         (sync-cell-at (cell "ok1m" 1048483)) (sync-cell-over (cell "over1m" 1048484))
-         (sync-row-at (row "ok1mr" 1048515)) (sync-row-over (row "over1mr" 1048516))
-         (d-real-hash (dbt/make-indexdef "ih" "score" nil))
-         (t-real-hash (indexed-local "th" d-real-hash 1 0))
-         (d-su (dbt/make-indexdef "iu" "alt" t))
-         (t-sync-uniq (v/make-mobiletable
-                        (dbt/make-tableschema 1 "su" 1 "id" (list (id-col) (col "alt" 'i64 nil)) (list d-su) 'cell)
-                        (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell) (list (v/make-mobileindex d-su t 1)) 0))
-         (t-sync-mm (sync-tbl 1 "mm" (v/SyncCell) 'row "id" 10))
-         (t-bad-lim (plain-local "bl" (list (id-col)) (vec 1) (vec (v/col-limit-int-range 10 5))))
-         (t-bad-tid0 (bare-table 0 "t" 0)) (t-bad-tidhi (bare-table 2147483648 "t" 0))
-         (t-bad-ident (bare-table 1 "bad/name" 0))
-         (t-bad-ver0 (id-table 0 "id")) (t-bad-verhi (id-table 4294967296 "id"))
-         (t-nocols (plain-local "t" nil (vec) (vec)))
-         (t-dup-cname (plain-local "dc" (list (id-col) (id-col)) (vec 1 2) (vec (no-limit) (no-limit))))
-         (t-dup-cid (local-pair "dc" (col "b" 'bool nil) (vec 5 5)))
-         (t-bad-cid0 (local-id-table "bc" 0))
-         (t-bad-ctype (local-pair "bt" (col "j" 'json t) (vec 1 2)))
-         (d-ok (dbt/make-indexdef "ix" "name" nil)) (d-badcol (dbt/make-indexdef "ix" "nope" nil))
-         (t-bad-idx-col (indexed-local "t" d-badcol 1 0))
-         (t-bad-idx-mm (local-tbl 1 "t" (list (v/make-mobileindex d-ok nil 1)) nil 0))
-         (t-bad-idx-ver (indexed-local "t" d-ok 4294967296 0))
-         (t-idx-count-mm (local-tbl 1 "t" nil (list d-ok) 0))
-         (t-dup-iname
-           (local-tbl 1 "t" (list (v/make-mobileindex d-ok nil 1) (v/make-mobileindex d-ok nil 2)) (list d-ok d-ok) 0))
-         (t-cid-max (local-id-table "t" 2147483647)) (t-cid-over (local-id-table "t" 2147483648))
-         (t-short-cids (local-pair "t" (col "x" 'i64 nil) (vec 1)))
-         (t-short-lims (plain-local "t" (list (id-col) (col "x" 'i64 nil)) (vec 1 2) (vec (no-limit))))
-         ;; Fixnum wraparound regression: 1 index + extra = DB-I61-MAX (2^60 - 1) MUST fail with code 22!
-         (t-wrap-st (indexed-local "wrap" d-ok 1 1152921504606846975))
-         (t-1idx-63 (indexed-local "ok64i" d-ok 1 63)) (t-1idx-64 (indexed-local "over65i" d-ok 1 64))
-         (t-over-structs (bare-table 1 "s1" 65)))
+         (d-ok (dbt/make-indexdef "ix" "name" nil)) (d-su (dbt/make-indexdef "iu" "alt" t))
+         (t-wrap-st (indexed-local "wrap" d-ok 1 1152921504606846975)))
+    ;; Build single-use fixtures only at their check; keep every fixture argument and rejection in order.
     (and (check-cases :result v/validate-table
-           (t-bad-ident 2) (t-bad-tid0 6) (t-bad-tidhi 6) (t-nocols 8)
-           (t-bad-ctype 13) (bad-chk 14) (t-bad-lim 15) (t-short-lims 15)
-           (sync-nolim-s 17) (sync-nolim-b 17) (sync-cell-at :ok) (sync-cell-over 18)
-           (sync-row-at :ok) (sync-row-over 18) (t-1idx-63 :ok) (t-1idx-64 22)
-           (t-over-structs 22) (t-wrap-st 22) (t-sync-mm 23)
-           (t-bad-ver0 7) (t-bad-verhi 7) (t-bad-idx-ver 7)
+           ((bare-table 1 "bad/name" 0) 2) ((bare-table 0 "t" 0) 6) ((bare-table 2147483648 "t" 0) 6)
+           ((plain-local "t" nil (vec) (vec)) 8) ((local-pair "bt" (col "j" 'json t) (vec 1 2)) 13)
+           ((plain-local "t" (list (dbt/make-coldef "id" 'i64 nil "(> id 0)")) (vec 1) (vec (no-limit))) 14)
+           ((plain-local "bl" (list (id-col)) (vec 1) (vec (v/col-limit-int-range 10 5))) 15)
+           ((plain-local "t" (list (id-col) (col "x" 'i64 nil)) (vec 1 2) (vec (no-limit))) 15)
+           ((plain-table "t" (list (id-col) (col "s" 'str t)) 'cell (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell)) 17)
+           ((plain-table "t" (list (id-col) (col "b" 'bytes t)) 'row (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncRow)) 17)
+           ;; Exact 1 MiB boundaries: SyncCell 1048483; SyncRow 1048515, each followed by one byte over.
+           ((cell "ok1m" 1048483) :ok) ((cell "over1m" 1048484) 18)
+           ((row "ok1mr" 1048515) :ok) ((row "over1mr" 1048516) 18)
+           ((indexed-local "ok64i" d-ok 1 63) :ok) ((indexed-local "over65i" d-ok 1 64) 22)
+           ;; Fixnum wraparound: 1 index + extra = DB-I61-MAX (2^60 - 1) must fail with code 22.
+           ((bare-table 1 "s1" 65) 22) (t-wrap-st 22) ((sync-tbl 1 "mm" (v/SyncCell) 'row "id" 10) 23)
+           ((id-table 0 "id") 7) ((id-table 4294967296 "id") 7) ((indexed-local "t" d-ok 4294967296 0) 7)
            ((tbl-with-ncols 256) :ok) ((tbl-with-ncols 257) 9)
-           (t-dup-cname 10) (t-dup-cid 11) (t-bad-cid0 12) (t-cid-max :ok)
-           (t-cid-over 12) (t-short-cids 12))
+           ((plain-local "dc" (list (id-col) (id-col)) (vec 1 2) (vec (no-limit) (no-limit))) 10)
+           ((local-pair "dc" (col "b" 'bool nil) (vec 5 5)) 11) ((local-id-table "bc" 0) 12)
+           ((local-id-table "t" 2147483647) :ok) ((local-id-table "t" 2147483648) 12)
+           ((local-pair "t" (col "x" 'i64 nil) (vec 1)) 12))
          (check-cases :result v/validate-table
            ((mk-lim-t 'i64 (v/col-limit-bytes 8)) 15) ((mk-lim-t 'f64 (v/col-limit-bytes 8)) 15)
            ((mk-lim-t 'bool (v/col-limit-bytes 8)) 15) ((mk-lim-t 'str (v/col-limit-bytes -1)) 15)
@@ -225,8 +197,17 @@
          (all-of (list 'str 'f64 'bool)
            (lambda (ty) (err= (v/validate-table (mk-lim-t ty (v/col-limit-int-range 0 1))) 15)))
          (check-cases :result v/validate-table
-           (bad-pk-null 16) (bad-pk-str 16) (bad-pk-miss 16) (t-sync-uniq 19) (t-real-hash 20)
-           (t-bad-idx-col 21) (t-bad-idx-mm 21) (t-idx-count-mm 21) (t-dup-iname 21)
+           ((plain-local "t" (list (col "id" 'i64 t)) (vec 1) (vec (no-limit))) 16)
+           ((plain-local "t" (list (col "id" 'str nil)) (vec 1) (vec (v/col-limit-bytes 32))) 16)
+           ((id-table 1 "missing") 16)
+           ((v/make-mobiletable
+              (dbt/make-tableschema 1 "su" 1 "id" (list (id-col) (col "alt" 'i64 nil)) (list d-su) 'cell)
+              (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell) (list (v/make-mobileindex d-su t 1)) 0) 19)
+           ((indexed-local "th" (dbt/make-indexdef "ih" "score" nil) 1 0) 20)
+           ((indexed-local "t" (dbt/make-indexdef "ix" "nope" nil) 1 0) 21)
+           ((local-tbl 1 "t" (list (v/make-mobileindex d-ok nil 1)) nil 0) 21)
+           ((local-tbl 1 "t" nil (list d-ok) 0) 21)
+           ((local-tbl 1 "t" (list (v/make-mobileindex d-ok nil 1) (v/make-mobileindex d-ok nil 2)) (list d-ok d-ok) 0) 21)
            ((bare-table 1 "ok64" 64) :ok))
          (check-cases :result v/validate-schema
            ((list t-wrap-st) 22) ((list (bare-table 1 "a" 40) (bare-table 2 "b" 25)) 22)
