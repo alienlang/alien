@@ -912,5 +912,8 @@
         (xav-sd-self-loop (cdr cs) (fx+ n 1))
         (cons nil (cat "static-audit self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
 
-;; Entry point for the validator suite.
-(def xav-sd-selftest () -> (pair bool str) (xav-sd-self-loop (xav-sd-cases) 0))
+;; Entry point for the validator suite: the static audit cases, then the AVX-512 cases.
+(def xav-sd-selftest () -> (pair bool str)
+  (let ((r (xav-sd-self-loop (xav-sd-cases) 0)))
+    (if (not (car r)) r
+      (let ((v (xav-v5-selftest))) (cons (car v) (cat (cdr r) " " (cdr v)))))))

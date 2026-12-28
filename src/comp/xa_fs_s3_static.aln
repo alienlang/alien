@@ -509,7 +509,8 @@
                  (error "freestanding: (x64-fpu-probe!) requires --out-obj (writable .bss profile words; flat --out-bin/--out-elf images keep S3-6 inline CPUID)"))
                 (t t)))
          (has-prof (fx= np 1))
-         (has-st (or has-user-st has-prof))
+         (pmode (xa-s3-v512-probe-mode forms isa okind (xa-tgt-name td) (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6)))))
+         (has-st (or has-user-st has-prof (not (null pmode))))
          (_out (if (and has-user-st (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
                  (error "freestanding: static storage requires --out-obj (flat --out-elf/--out-bin images have no loader for .bss/.data/.tbss)")
                  t))
@@ -519,7 +520,10 @@
                 (xa-fs-s3-gate-all (car col) flags okind (xa-tgt-name td) (xa-tgt-android-p td) (xa-fs-s3-taken-names forms (map))
                   (xa-fs-s3-leaf-emits leaves (map)) (vec-ref cfg 14) (vec-ref cfg 11) nil)
                 nil))
-         (rs (if has-prof (xa-append-fast urs (xa-fs-s3-fpu-prof-recs (xa-list-len urs))) urs))
+         (rs0 (if has-prof (xa-append-fast urs (xa-fs-s3-fpu-prof-recs (xa-list-len urs))) urs))
+         (rs (if (null pmode) rs0
+               (xa-append-fast rs0 (xa-s3-v512-probe-recs pmode (xa-list-len rs0)
+                 (lambda (nm sec i) (xa-fs-s3-mk 'i64 nm sec 8 8 'i64 nil 'local nil nil 1 'cpu-prof i nil nil))))))
          (rm (xa-fs-s3-rec-map urs (map)))
          (_mg (xa-fs-s3-mod-gates rs cfg okind))
          (iso (if has-user-st (xa-fs-s3-isr-scan forms rm (map) (map)) nil))
@@ -532,7 +536,7 @@
     (vec rs rm is-wasm (not (null (vec-ref cfg 31))) has-st okind (vec-ref cfg 24) isa (vec-ref cfg 30)
          (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p
          (not (null (vec-ref cfg 17))) pts ptm eos eom allow-eo-m
-         (vec stbl hosted-p emit-sigs-p structs forms) has-prof ec)))
+         (vec stbl hosted-p emit-sigs-p structs forms) has-prof ec pmode)))
 (def xa-fs-s3-prepare (forms cfg leaves) (xa-fs-s3-prepare-ex forms cfg leaves nil nil))
 
 ;; True when `sctx` carries static storage, relocated pointer tables, or external objects requiring the S3 object writer.
@@ -540,6 +544,57 @@
   (and (vecp sctx)
        (or (vec-ref sctx 4)
            (and (fx> (vec-len sctx) 16) (or (pairp (vec-ref sctx 14)) (pairp (vec-ref sctx 16)))))))
+
+;; Environment mode of the module's CPU probe in static context `sctx`, or nil without one.
+(def xa-fs-s3-probe-mode (sctx) (if (and (vecp sctx) (fx> (vec-len sctx) 22)) (vec-ref sctx 22) nil))
+
+;; True when any exported (global) leaf in `leaves` emits object symbol `nm` (`def-` local symbols stay local).
+(def- xa-fs-s3-glob-leaf-emits-p (leaves nm)
+  (cond
+    ((null leaves) nil)
+    ((and (not (nth 5 (car leaves))) (equal (nth 1 (car leaves)) nm)) t)
+    (t (xa-fs-s3-glob-leaf-emits-p (cdr leaves) nm))))
+
+;; True when any exported (global) static record in `rs` emits object symbol `nm`.
+(def- xa-fs-s3-rs-emits-p (rs nm)
+  (cond
+    ((null rs) nil)
+    ((and (eq (at (car rs) 9) 'export) (equal (at (car rs) 13) nm)) t)
+    (t (xa-fs-s3-rs-emits-p (cdr rs) nm))))
+
+;; True when any exported (global) `const-ptr-table` in `pts` emits object symbol `nm`.
+(def- xa-fs-s3-pts-emits-p (pts nm)
+  (cond
+    ((null pts) nil)
+    ((and (eq (at (car pts) 3) 'export) (equal (at (car pts) 2) nm)) t)
+    (t (xa-fs-s3-pts-emits-p (cdr pts) nm))))
+
+;; True when any `extern-object` in `eos` links against symbol `nm`.
+(def- xa-fs-s3-eos-links-p (eos nm)
+  (cond
+    ((null eos) nil)
+    ((equal (at (car eos) 1) nm) t)
+    (t (xa-fs-s3-eos-links-p (cdr eos) nm))))
+
+;; When the Linux CPU probe is active (`pmode == 'env`), refuse any global non-`extern-data` definition or import of
+;; `environ` (exported `def`, `link-name`, `extern-leaf`, exported static/table, or `extern-object`) so the probe
+;; cannot read code or another symbol as the environment pointer. Local (`def-`, non-exported static/table) symbols stay
+;; local in the object and do not shadow libc's `environ`. Active trap-symbol collision is checked in `xa-fs-s3-static-obj-ex`.
+(def xa-fs-s3-chk-probe-environ (sctx leaves ext-set trap-mode trap-sym)
+  (if (not (eq (xa-fs-s3-probe-mode sctx) 'env))
+    t
+    (let* ((rs (vec-ref sctx 0))
+           (pts (if (fx> (vec-len sctx) 14) (vec-ref sctx 14) nil))
+           (eos (if (fx> (vec-len sctx) 16) (vec-ref sctx 16) nil))
+           (ex (if (mapp ext-set) (get ext-set "environ") nil)))
+      (cond
+        ((xa-fs-s3-glob-leaf-emits-p leaves "environ")
+         (error "Alien-S: module using Linux CPU probe cannot define or link-name a global leaf as 'environ' (only extern-data 'environ' is allowed)"))
+        ((and (not (null ex)) (not (eq ex 'ext-d)))
+         (error "Alien-S: module using Linux CPU probe cannot import 'environ' via extern-leaf (only extern-data 'environ' is allowed)"))
+        ((or (xa-fs-s3-rs-emits-p rs "environ") (xa-fs-s3-pts-emits-p pts "environ") (xa-fs-s3-eos-links-p eos "environ"))
+         (error "Alien-S: module using Linux CPU probe cannot export or import 'environ' as a static, table, or extern-object (only extern-data 'environ' is allowed)"))
+        (t t)))))
 
 ;; True when symbol `sym` occurs anywhere in `stk` (worklist over the source forms).
 (def- xa-fs-s3-mentions-p (stk sym)
@@ -1075,7 +1130,7 @@
            (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums
            (vec-ref sctx 11) (vec-ref sctx 12) (vec-ref sctx 13) (vec-ref sctx 14) (vec-ref sctx 15)
            (vec-ref sctx 16) (vec-ref sctx 17) (vec-ref sctx 18) (vec-ref sctx 19) (vec-ref sctx 20)
-           (if (fx> (vec-len sctx) 21) (vec-ref sctx 21) nil)))))
+           (if (fx> (vec-len sctx) 21) (vec-ref sctx 21) nil) (xa-fs-s3-probe-mode sctx)))))
 
 ;;; ============================================================================
 ;;; 4. Section planning, MIR `(sdata-table ...)`, TLS encode-time expansion, and object dispatch
@@ -1121,12 +1176,12 @@
            (lm (xa-fs-s3-lay-members (reverse (nth 1 e)) base al0 nil)))
       (xa-fs-s3-plan-secs (cdr names) m ro-len a64-p (cons (vec nm k (nth 2 lm) (nth 1 lm) (nth 0 lm)) acc)))))
 
-;; Extend `ro-off-m` (label -> `('sd mode)`, mode `'tls` or `'direct`) and `ro-set` with every static label.
+;; Extend `ro-off-m` (label -> `('sd mode)`, mode `'tls`, `'got` or `'direct`) and `ro-set` with every static label.
 (def- xa-fs-s3-ext-maps (rs om sm)
   (if (null rs)
     (cons om sm)
     (let ((r (car rs)))
-      (xa-fs-s3-ext-maps (cdr rs) (put om (at r 2) (list 'sd (if (at r 11) 'tls 'direct))) (put sm (at r 2) t)))))
+      (xa-fs-s3-ext-maps (cdr rs) (put om (at r 2) (list 'sd (cond ((at r 11) 'tls) ((xa-s3-v512-weak-rec-p r) 'got) (t 'direct)))) (put sm (at r 2) t)))))
 
 ;; Admit the linker-defined `__heap_base` in the wasm32-none AIR-L audit symbol set.
 (def- xa-fs-s3-wasm-set (set0) (put (if (mapp set0) set0 (map)) "__heap_base" t))
@@ -1155,7 +1210,7 @@
                     (eos (if (fx> (vec-len sctx) 16) (vec-ref sctx 16) nil))
                     (hosted-p (and (fx> (vec-len sctx) 19) (vec-ref (vec-ref sctx 19) 1)))
                     (ro-len (len (nth 0 ro-pack)))
-                    (g (xa-fs-s3-group rs (if (fx> ro-len 0) (list ".rodata") nil)
+                    (g (xa-fs-s3-group (xa-s3-v512-storage-recs rs nil) (if (fx> ro-len 0) (list ".rodata") nil)
                          (if (fx> ro-len 0) (put (map) ".rodata" (list 'ro nil)) (map))))
                     (secs0 (xa-fs-s3-plan-secs (nth 0 g) (nth 1 g) ro-len (equal (vec-ref sctx 7) "aarch64") nil))
                     (secs (if (null pts) secs0 (xa-append-fast secs0 (list (xa-fs-s3-plan-ptrs-sec pts hosted-p)))))
@@ -1173,7 +1228,7 @@
          (fl3 (if (at r 10) (cons "atomic" fl2) fl2))
          (fl4 (if (eq (at r 9) 'export) (cons "export" fl3) fl3))
          (fl5 (if (or (eq (at r 6) 'f32) (eq (at r 6) 'f64)) (cons (symbol-to-string (at r 6)) fl4) fl4))
-         (fl6 (if (eq (at r 14) 'fpu-prof) (cons "fpu-profile" fl5) fl5)))
+         (fl6 (cond ((eq (at r 14) 'fpu-prof) (cons "fpu-profile" fl5)) ((eq (at r 14) 'cpu-prof) (cons "cpu-profile" fl5)) (t fl5))))
     (bytes-concat (list "(" (xa-ir-sexp-esc (at r 2)) " " (xa-ir-sexp-esc sec) " " (str (at r 4)) " " (str (at r 5)) " ("
                         (xa-fs-s3-join-sp (reverse fl6) "") " (off " (str off) ") (sym " (xa-ir-sexp-esc (at r 13)) ")))"))))
 
@@ -1296,7 +1351,8 @@
            (raw (if (null (at r 7)) (xa-obj-elf-zeros-str (at r 4)) (at r 7))))
       (xa-fs-s3-wasm-ents (cdr rs) (cons (list (at r 2) (at r 5) raw (cat pfx (at r 13)) (if (eq (at r 9) 'local) 2 4) (at r 13)) acc)))))
 
-;; Build the static/ptr-table/extern-object relocatable object (ELF64 or Mach-O64), or nil when none exist.
+;; Build the static/ptr-table/extern-object relocatable object (ELF64 or Mach-O64), or nil when none exist. A CPU probe
+;; on Linux adds a weak reference to `environ`, unless the module declares it as `extern-data`, whose reference is strong.
 (def xa-fs-s3-static-obj-ex (cfg enc has-oob lay ro-pack leaves ext-leaves ext-set emit-sigs-p structs)
   (if (fx<= (xa-list-len ro-pack) 4)
     nil
@@ -1305,12 +1361,16 @@
            (trap-mode (vec-ref cfg 13))
            (trap-sym (vec-ref cfg 14))
            (ext-p (and has-oob (not (eq trap-mode 'inline))))
+           (_tenv (if (and ext-p (equal trap-sym "environ") (eq (xa-fs-s3-probe-mode (vec-ref (nth 4 ro-pack) 0)) 'env))
+                    (error "Alien-S: module using Linux CPU probe cannot emit a trap call to 'environ' (only extern-data 'environ' is allowed)") t))
            (tsan-exts (if (fx> (xa-list-len enc) 5) (nth 5 enc) nil))
+           (exts1 (if (and (eq (xa-fs-s3-probe-mode (vec-ref (nth 4 ro-pack) 0)) 'env)
+                           (not (and (mapp ext-set) (eq (get ext-set "environ") 'ext-d)))) (cons "environ" tsan-exts) tsan-exts))
            (ext-spec
              (cond
-               ((null tsan-exts) ext-p)
-               (ext-p (cons trap-sym tsan-exts))
-               (t tsan-exts)))
+               ((null exts1) ext-p)
+               (ext-p (cons trap-sym exts1))
+               (t exts1)))
            (sinfo (nth 4 ro-pack))
            (sctx (vec-ref sinfo 0))
            (secs (vec-ref sinfo 1))

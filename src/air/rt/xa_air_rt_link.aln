@@ -1951,15 +1951,15 @@
       (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop (if (= scale 4) 2 3))) st1)))
            (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
 
-;; Checked non-null 16-byte vector address on a Typed Alien-S `(ptr u8|f32|f64)` parameter.
-(def- xa-air-rt-s-ptr-v128-addr (scale ptr base idx st)
-  (let* ((max-idx (cond ((= scale 8) 1152921504606846974) ((= scale 4) 2305843009213693948) (t 9223372036854775791)))
+;; Checked non-null address of a whole `vty` vector on a Typed Alien-S pointer parameter with `scale`-byte elements.
+(def xa-air-rt-s-ptr-v128-addr (vty scale ptr base idx st)
+  (let* ((max-idx (xa-s3-vec-max-ix vty scale))
          (st1 (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.ugt" idx (xa-air-iop max-idx))) st)))
     (cond
       ((= scale 1) (xa-air-rt-s-addr ptr idx 0 st1))
       ((eq (xa-air-v-op-tag idx) 'imm-i)
        (xa-air-rt-s-addr ptr (xa-air-iop (* (xa-air-v-op-arg1 idx) scale)) 0 st1))
-      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop (if (= scale 8) 3 2))) st1)))
+      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop (cond ((= scale 8) 3) ((= scale 4) 2) (t 1)))) st1)))
            (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
 ;; Checked scalar `f32`/`f64` load and store helpers for Typed Alien-S slices and pointers.
 (def xa-air-rt-s-load-fp (mty scale mode ptr len idx st)
@@ -1976,18 +1976,18 @@
 (def xa-air-rt-s-ptr-put-fp (mty ptr base idx val st)
   (let ((ad (xa-air-rt-s-ptr-elem-addr (if (equal mty "f32") 4 8) ptr base idx nil st)))
     (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) val) (cdr ad))))
-;; Checked 16-byte `v128` load and store helpers for Typed Alien-S slices and pointers.
+;; Checked whole-vector load and store helpers (`v128` and `v512`) for Typed Alien-S slices and pointers.
 (def xa-air-rt-s-load-v128 (vty scale mode ptr len idx st)
-  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (cond ((= scale 8) 2) ((= scale 4) 4) (t 16)) mode ptr len idx st)))
+  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (xa-s3-vec-elems vty scale) mode ptr len idx st)))
     (xa-air-rt-emit1 "vl_" vty "v.load" (list (xa-air-top vty) (car (car ad)) (cdr (car ad))) (cdr ad))))
 (def xa-air-rt-s-put-v128 (vty scale mode ptr len idx val st)
-  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (cond ((= scale 8) 2) ((= scale 4) 4) (t 16)) mode ptr len idx st)))
+  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (xa-s3-vec-elems vty scale) mode ptr len idx st)))
     (xa-air-rt-emit0 "v.store" (list (xa-air-top vty) (car (car ad)) (cdr (car ad)) val) (cdr ad))))
 (def xa-air-rt-s-ptr-load-v128 (vty scale ptr base idx st)
-  (let ((ad (xa-air-rt-s-ptr-v128-addr scale ptr base idx st)))
+  (let ((ad (xa-air-rt-s-ptr-v128-addr vty scale ptr base idx st)))
     (xa-air-rt-emit1 "vl_" vty "v.load" (list (xa-air-top vty) (car (car ad)) (cdr (car ad))) (cdr ad))))
 (def xa-air-rt-s-ptr-put-v128 (vty scale ptr base idx val st)
-  (let ((ad (xa-air-rt-s-ptr-v128-addr scale ptr base idx st)))
+  (let ((ad (xa-air-rt-s-ptr-v128-addr vty scale ptr base idx st)))
     (xa-air-rt-emit0 "v.store" (list (xa-air-top vty) (car (car ad)) (cdr (car ad)) val) (cdr ad))))
 ;; Checked element load for typed `const-table` (`u16|u32|u64|i64`): single unsigned guard `u>= idx ecnt`, single eval of `idx`.
 (def xa-air-rt-s-tbl-load (ew ecnt ptr idx st)
@@ -2343,10 +2343,11 @@
         ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
          (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 2) nfregs))
         (t (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 1) nfregs))))))
-;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty [:borrowed]) ...) -> ret-ty)` with struct table `stbl` into
-;; `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params)`. Rejects `(attrs ...)` and bodies fail-closed; `w64` selects the Win64 parameter limits.
-(def xa-air-rt-s-parse-extern-leaf-stbl (f stbl w64)
-  (let* ((n (xa-list-len f))
+;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty [:borrowed]) ...) -> ret-ty [(attrs avx512 | avx512-vnni)])` with struct
+;; table `stbl` into `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params raw-ret-ty contract-bits)`. Rejects other `(attrs ...)`
+;; and bodies fail-closed; `w64` selects the Win64 parameter limits.
+(def xa-air-rt-s-parse-extern-leaf-stbl (f0 stbl w64)
+  (let* ((sp (xa-s3-v512-ext-split f0)) (f (car sp)) (n (xa-list-len f))
          (aliased (and (fx= n 6) (stringp (nth 2 f))))
          (_shape (if (or (fx= n 5) aliased) t
                    (error "Alien-S: expected (extern-leaf name [\"sym\"] (params...) -> i64|u64|f32|f64)")))
@@ -2363,7 +2364,7 @@
          (kinds (xa-air-rt-s-param-kinds-stbl-pub ps stbl w64))
          (ret-ty (if (eq rty-raw 'u64) 'i64 rty-raw))
          (cnts (xa-air-rt-s-kinds-abi-counts kinds 0 0)))
-    (list raw-nm link-sym ret-ty kinds (car cnts) (cdr cnts) ps rty-raw)))
+    (list raw-nm link-sym ret-ty kinds (car cnts) (cdr cnts) ps rty-raw (cdr sp))))
 ;; Backwards-compatible wrapper for `xa-air-rt-s-parse-extern-leaf`.
 ;; Reject any local `def`/`def-` name in `def-names` colliding with an `extern-leaf` link symbol in `ext-syms`.
 (def xa-air-rt-s-chk-ext-def-col (def-names ext-syms)

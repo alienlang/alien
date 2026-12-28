@@ -2730,10 +2730,11 @@
                                              (xa-be-x64-fpx-args-priv-p tas nil p))))))
            t (let ((nis (xa-air-blk-insts blk))) (if (vecp nis) (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis) p vt) t)))))))
 
-;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
+;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition. Typed Alien-S
+;; `v512` leaves pass through: `xa-s3-v512-audit-mod` proved their CPU guards, and they have no scalar FMA or F16C form.
 (def xa-be-x64-legalize-fpx (orig p runtime)
   (let ((bs0 (xa-air-fn-blocks orig)))
-    (if (and (null runtime) (vecp bs0) (not (xa-be-x64-fpx-user-needs-p bs0 0 (vec-len bs0) nil 0 0 p (xa-air-fn-valtbl orig))))
+    (if (or (xa-s3-v512-fn-p orig) (and (null runtime) (vecp bs0) (not (xa-be-x64-fpx-user-needs-p bs0 0 (vec-len bs0) nil 0 0 p (xa-air-fn-valtbl orig)))))
       orig
       (let* ((fn (xa-be-x64-fpx-fold orig))
              (bs (xa-air-fn-blocks fn))

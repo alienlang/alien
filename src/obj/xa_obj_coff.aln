@@ -2161,7 +2161,7 @@
       nil)))
 ;;; Typed Alien-S Cross-Module `extern-leaf` Helpers (ELF64 & Mach-O64)
 ;; Scan module forms for `(extern-leaf ...)` declarations with struct table `stbl`, enforcing `--allow-fp-simd` policy.
-;; Returns list of `(list raw-nm link-sym params-meta abi-words ret-ty ngpr nfregs)`.
+;; Returns list of `(list raw-nm link-sym params-meta abi-words ret-ty ngpr nfregs sig contract-bits)`.
 (def xa-fs-scan-ext-leaves-stbl (forms allow-fp stbl w64 acc)
   (if (null forms)
     (reverse acc)
@@ -2172,9 +2172,9 @@
                (raw-ps (nth 6 ex)) (rty (nth 7 ex))
                (_fp (xa-fs-check-leaf-fp raw-nm raw-ps rty nil nil allow-fp))
                (pm (xa-fs-p3-parse-params-meta-s raw-ps stbl nil 0))
-               (sig (xa-fs-leaf-sig-sym-stbl lsym (car pm) rty stbl)))
+               (sig (xa-fs-leaf-sig-sym-stbl lsym (car pm) (xa-s3-v512-sig-ret rty (nth 8 ex)) stbl)))
           (xa-fs-scan-ext-leaves-stbl (cdr forms) allow-fp stbl w64
-            (cons (list raw-nm lsym (car pm) (cdr pm) rty ngpr nfregs sig) acc)))
+            (cons (list raw-nm lsym (car pm) (cdr pm) rty ngpr nfregs sig (nth 8 ex)) acc)))
         (xa-fs-scan-ext-leaves-stbl (cdr forms) allow-fp stbl w64 acc)))))
 ;; Collect both raw and emitted symbol names of all defined leaves into `m` for collision checks.
 (def- xa-fs-def-sym-set (leaves m)
@@ -2250,9 +2250,10 @@
       (xa-fs-structs-to-stbl (cdr structs) (xa-sb-put snm (list sz al (map) dg) m)))))
 ;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI
 ;; Link-time signature companion of defined leaf `lf`, emitted as `emit`. An AArch64 state-transfer leaf overwrites `d8..d15`,
-;; so with `a64-p` its hash names that convention and an ordinary `extern-leaf` import of it cannot link.
+;; so with `a64-p` its hash names that convention and an ordinary `extern-leaf` import of it cannot link. The hash of an
+;; `(attrs avx512)` leaf names its contract the same way.
 (def xa-fs-leaf-def-sig (emit lf a64-p stbl)
-  (xa-fs-leaf-sig-sym-stbl emit (nth 2 lf) (if (and a64-p (eq (nth 4 lf) 'fpu-xfer)) "a64-fpu-xfer" (nth 6 lf)) stbl))
+  (xa-fs-leaf-sig-sym-stbl emit (nth 2 lf) (if (and a64-p (eq (nth 4 lf) 'fpu-xfer)) "a64-fpu-xfer" (xa-s3-v512-sig-ret (nth 6 lf) (xa-s3-v512-leaf-bits lf))) stbl))
 ;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI
 ;; companion symbols when `emit-sigs-p` is enabled: `.bss` offset 0 size 0 `STT_NOTYPE` `STV_HIDDEN` on ELF64, so they never
 ;; shadow `emit` in debuggers or `.dynsym` and link cleanly under GNU `ld.bfd` 2.35-2.41 `-fPIE -pie`/`-shared -z defs`, `gold`,
@@ -2416,7 +2417,7 @@
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         ((and (fx= rt 9) (fx= add -4) (mapp ext-set) (stringp sym) (eq (get ext-set sym) 'ext-d) (xa-fs-ec-x64-site-ok-p code off))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
-        ((and (fx= rt 23) (xa-fs-s3-x64-site-ok-p code rt off))
+        ((and (or (fx= rt 23) (and (fx= rt 9) (equal sym "environ") (fx= add -4))) (xa-fs-s3-x64-site-ok-p code rt off))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         (t (error "freestanding: x86-64 relocation site-opcode binding check failed"))))))
 ;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on AArch64 traps (`CALL26`+`brk`), extern leaves (`CALL26`), ABI sigs (`JUMP26`), and `.rodata`.

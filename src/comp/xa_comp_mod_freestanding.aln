@@ -374,7 +374,7 @@
                 (_fp (xa-fs-check-leaf-fp raw-nm (nth 2 f) ret-ty (nth 2 ap) isr-p allow-fp-simd))
                 (pm (xa-fs-p3-parse-params-meta-s (nth 2 f) stbl nil 0)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc
-             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv ret-ty) leaves-acc))))
+             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv ret-ty (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f))))))) leaves-acc))))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc leaves-acc))))))
 
 ;; True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
@@ -501,7 +501,7 @@
         ((equal op "l.isa")
          (let* ((ka (xa-air-v-get-attr attrs "isa"))
                 (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) ""))
-                (fpe-p (or (xa-fs-s3-fp-env-isa-p kind) (and fp-ok (not allow-priv-p) (equal kind "x64-mxcsr-mask"))))
+                (fpe-p (or (xa-fs-s3-fp-env-isa-p kind) (xa-s3-v512-isa-p kind) (and fp-ok (not allow-priv-p) (equal kind "x64-mxcsr-mask"))))
                 (want-arch (if (equal isa "x86-64") "x64" "a64"))
                 (_ok (cond
                        ((equal isa "wasm32") (xa-fs-s3-audit-wasm-isa ins fn-nm allow-grow))
@@ -613,8 +613,8 @@
 (def xa-fs-x64-mem-bd (ins)
   (let ((op (car ins)))
     (case op
-      ((2 14 38 81 95 97 114 135 143 245 261 388 391) (cons (nth 2 ins) (nth 3 ins)))
-      ((3 39 72 73 74 96 98 115 136 142 144 146 147 440 441 442 443 444 445 446 151 390 476 477) (cons (nth 1 ins) (nth 2 ins)))
+      ((2 14 38 81 95 97 114 135 143 245 261 388 391 291 294 306 309 326 342 344 465) (cons (nth 2 ins) (nth 3 ins)))
+      ((3 39 72 73 74 96 98 115 136 142 144 146 147 440 441 442 443 444 445 446 151 390 476 477 292 307 327 466) (cons (nth 1 ins) (nth 2 ins)))
       ((430 431 432 435 436 437 438) (cons (nth 1 ins) 0))
       ((40 42 44 120 187 246 247)
        (let ((b (nth 2 ins)) (d (xa-idx-disp ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
@@ -700,7 +700,7 @@
                 (if (and allow-fp (not isr-p)) t
                   (error (cat "freestanding MIR audit: x86-64 FP/SIMD op " (cat (str op) (cat " requires --allow-fp-simd (non-isr) in " fn-nm))))))
                ((xa-fs-x64-op-priv-p op)
-                (if allow-priv t
+                (if (or allow-priv (equal fn-nm (xa-s3-v512-probe-nm))) t
                   (error (cat "freestanding MIR audit: privileged x86-64 op " (cat (str op) (cat " requires --allow-priv-isa in " fn-nm))))))
                (t (error (cat "freestanding MIR audit: disallowed x86-64 opcode " (cat (str op) (cat " in " fn-nm)))))))
            (_tgt-ok
@@ -2107,7 +2107,8 @@
 
 ;; Compile AIR-L module `lmod` through the x86-64 or AArch64 backend, audit final MIR, layout, and encode.
 (def- xa-fs-compile-backend (lmod0 leaves priv-m cfg ro-pack ext-leaves ext-set)
-  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (if w64 (xa-w64-tag-mod lmod0 ext-leaves) lmod0)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
+  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (if w64 (xa-w64-tag-mod lmod0 ext-leaves) (xa-s3-v512-audit-mod lmod0 ext-leaves)))
+         (pmode (if (fx> (xa-list-len ro-pack) 4) (xa-fs-s3-probe-mode (vec-ref (nth 4 ro-pack) 0)) nil)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
          (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
@@ -2127,20 +2128,18 @@
                  (xa-be-x64-compile-mod-full-opts-fs lmod lmap cmod0 nil t nil t ext-trap-p t)
                  (xa-fs-a64-compile-fns (xa-air-mod-funcs lmod) lmap cmod0 (xa-air-ra-target-a64) nil)))
          (_cerr (if (xa-air-err-p cres) (error (cat "freestanding backend failed: " (str (cdr cres)))) t))
-         (raw-irs (nth 0 (cdr cres)))
+         (raw-irs (xa-s3-v512-flag-irs (nth 0 (cdr cres)) pmode nil))
          (cmod1 (nth 1 (cdr cres)))
          (_nd (if (null (xa-cmod-xcmdata cmod1)) t
                 (error "freestanding: generated constant/data pool is forbidden on freestanding targets")))
-         (smap-p (vec-ref cfg 41))
-         (prepped0 (if is-x64
+         (smap-p (vec-ref cfg 41)) (prepped0 (if is-x64
                      (xa-fs-x64-prep-leaves raw-irs leaves cmod1 o2-p opt-size ext-trap-p leaf-align smap-p
                        (fx+ (xa-fs-x64-max-lbl-all raw-irs 1000) 1) w64 nil)
                      (xa-fs-a64-prep-leaves raw-irs leaves nil)))
-         (is-macho (xa-tgt-apple-p (vec-ref cfg 0)))
-         (prepped1 (cond (w64 (xa-w64-canon-all prepped0 (xa-air-mod-funcs lmod) ext-trap-p))
+         (is-macho (xa-tgt-apple-p (vec-ref cfg 0))) (prepped1 (cond (w64 (xa-w64-canon-all prepped0 (xa-air-mod-funcs lmod) ext-trap-p))
                          (is-x64 (xa-fs-p3-x64-elide-all prepped0 leaves nil))
                          (t (xa-fs-p3-a64-elide-all prepped0 leaves (or ext-trap-p is-macho) leaf-align))))
-         (prepped (if w64 (xa-w64-relax-all (xa-fs-s3-scrub-w64 prepped1 leaves ro-pack nil) nil) (xa-fs-s3-scrub-rets prepped1 leaves call-m is-x64 ro-pack)))
+         (prepped (if w64 (xa-w64-relax-all (xa-fs-s3-scrub-w64 prepped1 leaves ro-pack nil) nil) (xa-s3-v512-probe-subst (xa-fs-s3-scrub-rets prepped1 leaves call-m is-x64 ro-pack) leaves pmode nil)))
          (audit-irs (if w64 (xa-w64-audit-all prepped ext-trap-p nil) (xa-air-opt-par-strip-idx prepped nil)))
          (_ma (xa-fs-audit-mir-ro-smap audit-irs leaves isa call-m ro-set allow-priv allow-fp hw (or w64 ext-trap-p)
                 (or is-macho (xa-tgt-android-p (vec-ref cfg 0))) smap-p))
@@ -2219,7 +2218,7 @@
                  (let ((mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) ro-pack)
                               (xa-fs-s3-mir-ex2 (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man stbl
                                                   (xa-fs-s3-aa-fn-set sctx structs leaves prepped is-x64)) ro-pack sctx structs leaves ext-leaves lay prepped))))
-                   (cons (cons emit-mir mir) outs)) outs))
+                   (cons (cons emit-mir (xa-s3-v512-mir mir leaves ext-leaves)) outs)) outs))
          (outs (if want-sym
                  (let* ((mo (if (and (stringp sobj) (xa-tgt-apple-p td)) sobj macho-obj))
                         (sym-pair (if (stringp mo) (xa-fs-macho-extract-symmap-info mo) (cons code-bytes (if w64 (xa-fs-coff-symmap-rels (cdr cobj) nil) r4s))))
@@ -2579,7 +2578,7 @@
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
          (qdefs (vec-ref cfg 18)) (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
          (raw-forms (xa-std-parse-lisp (read-file fpath)))
-         (forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)))
+         (forms (xa-s3-v512-gate-forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)) isa td allow-fp))
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm (vec-ref cfg 48) (map) nil nil))
          (structs (car meta))
          (leaves (cdr meta))
@@ -2596,13 +2595,15 @@
          (ro-res (xa-fs-s3-merge-blobs-ro forms (xa-air-rt-s-collect-rodata forms) (car blobs-pr) (cdr blobs-pr) leaves))
          (ro-raw (nth 0 ro-res))
          (sctx (xa-fs-s3-prepare-ex forms cfg leaves structs ro-res))
+         (pmode (xa-fs-s3-probe-mode sctx)) (leaves (xa-s3-v512-add-leaf leaves pmode))
          (_exst (if (and (xa-w64-td-p td) (pairp ext-leaves) (xa-fs-s3-has-p sctx)) (xa-fs-s3-w64-reject "static storage in a module with extern-leaf") t))
          (ro-pack (xa-fs-s3-ro-pack (xa-fs-pack-rodata ro-raw) sctx))
          (ext-set (xa-fs-ec-merge-ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym) sctx))
+         (_penv (xa-fs-s3-chk-probe-environ sctx leaves ext-set trap-mode trap-sym))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
          (exp-r (xa-air-rt-s-expand-mod-ro-st-p3 forms
                   (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil)) ro-res allow-br (cdr hw) sctx (xa-w64-td-p td)))
-         (routines (car exp-r)) (cg-info (cdr exp-r))
+         (routines (xa-s3-v512-add-probe (car exp-r) pmode)) (cg-info (cdr exp-r))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
          (lmod0 (xa-fs-opt-lmod m0 o2-p opt-size is-x64 is-wasm))

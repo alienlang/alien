@@ -17,7 +17,8 @@
 (def- xa-fs-s3-up (n a) (let ((r (mod n a))) (if (= r 0) n (+ n (- a r)))))
 
 ;; Encode one x86-64 static reference `(15 r lbl)` at code offset `pos` for mode `'direct` (`lea r, [rip+disp32]`,
-;; R_X86_64_PC32 addend -4) or `'tls` (flag-preserving `lea r, [r+disp32]`, R_X86_64_TPOFF32, after the expanded
+;; R_X86_64_PC32 addend -4), `'got` (`mov r, [rip+disp32]` through the GOT entry of weak `environ`, R_X86_64_GOTPCREL)
+;; or `'tls` (flag-preserving `lea r, [r+disp32]`, R_X86_64_TPOFF32, after the expanded
 ;; `mov r, fs:[0]`; for `r12` the REX byte lives in that prefix and the slot holds `8D A4 24 disp32`).
 ;; Returns `(list 7-byte-string treloc r4)`.
 (def xa-fs-s3-x64-enc (reg sym mode pos)
@@ -27,9 +28,9 @@
                ((eq mode 'tls)
                 (bytes-concat (list (bytes-byte (fxor 72 (fxor (fxshl hi 2) hi))) (bytes-byte 141)
                                     (bytes-byte (fxor 128 (fxor (fxshl lo 3) lo))) (bytes-u32 0))))
-               (t (bytes-concat (list (bytes-byte (fxor 72 (fxshl hi 2))) (bytes-byte 141) (bytes-byte (fxor 5 (fxshl lo 3))) (bytes-u32 0)))))))
+               (t (bytes-concat (list (bytes-byte (fxor 72 (fxshl hi 2))) (bytes-byte (if (eq mode 'got) 139 141)) (bytes-byte (fxor 5 (fxshl lo 3))) (bytes-u32 0)))))))
     (list bs (xa-obj-mk-treloc (fx+ pos 3) 'x64-pc32 'data sym 0 (fx+ pos 7))
-          (list (fx+ pos 3) (if (eq mode 'tls) 23 2) sym (if (eq mode 'tls) 0 -4)))))
+          (if (eq mode 'got) (list (fx+ pos 3) 9 "environ" -4) (list (fx+ pos 3) (if (eq mode 'tls) 23 2) sym (if (eq mode 'tls) 0 -4))))))
 
 ;; Encode one AArch64 static reference `(adr-lbl rd lbl)` at `pos`: `'direct` ADRP+ADD (ADR_PREL_PG_HI21 +
 ;; ADD_ABS_LO12_NC) or `'tls` ADD lsl#12 + ADD after the expanded `mrs rd, TPIDR_EL0` (TLSLE_ADD_TPREL_HI12 +
@@ -40,8 +41,10 @@
           (list pos (if tls-p 549 275) sym 0) (list (fx+ pos 4) (if tls-p 551 277) sym 0))))
 
 ;; True when x86-64 code `code` holds a Local-Exec TLS (rt 23) relocation site at `off`: `mov r, fs:[0]` immediately
-;; followed by `lea r, [r + disp32]` on the same register (SIB form for `r12`) with a zero displacement field.
+;; followed by `lea r, [r + disp32]` on the same register (SIB form for `r12`) with a zero displacement field, or the CPU
+;; probe's GOTPCREL (rt 9) load `mov rcx, [rip + 0]`.
 (def xa-fs-s3-x64-site-ok-p (code rt off)
+  (if (fx= rt 9) (and (fx>= off 3) (fx<= (fx+ off 4) (len code)) (equal (sub code (fx- off 3) (fx+ off 4)) (bytes-concat (list (bytes-byte 72) (bytes-byte 139) (bytes-byte 13) (bytes-u32 0)))))
   (and (fx= rt 23) (fx>= off 12) (fx<= (fx+ off 4) (len code))
        (equal (sub code off (fx+ off 4)) (bytes-u32 0))
        (let ((b3 (char-code-at code (fx- off 3))) (b2 (char-code-at code (fx- off 2))) (b1 (char-code-at code (fx- off 1))))
@@ -51,7 +54,7 @@
            ((and (fx= b2 141) (fx= (fxand b1 192) 128) (fx= (fxand (fxshr b1 3) 7) (fxand b1 7)) (not (fx= (fxand b1 7) 4))
                  (or (fx= b3 72) (fx= b3 77)))
             (equal (sub code (fx- off 12) (fx- off 3)) (xa-fs-s3-x64-fs0 (fxor (fxand b1 7) (if (fx= b3 77) 8 0)))))
-           (t nil)))))
+           (t nil))))))
 
 ;; True when AArch64 code `code` holds a Local-Exec TLS (549/551) relocation site at `off` (`mrs rd, TPIDR_EL0` then
 ;; `add rd, rd, #hi12, lsl #12` then `add rd, rd, #lo12`, all on the same register).
@@ -68,7 +71,7 @@
 ;;; 2. Shared symbol gathering
 ;;; ============================================================================
 ;;; A symbol entry is a vector: 0 name  1 section index (0 = undefined)  2 value (section offset)  3 size
-;;;   4 type ('func 'obj 'tls 'none)  5 global-p  6 hidden-p  7 static MIR label (nil for non-static symbols)
+;;;   4 type ('func 'obj 'tls 'none)  5 global-p (`'weak` for `environ`)  6 hidden-p  7 static MIR label (nil for non-static symbols)
 ;;; Static relocations resolve through the label -> symbol-index map, never through the flat name map, so a leaf,
 ;;; trap, or const-table symbol can never capture a static's relocation.
 
@@ -157,7 +160,7 @@
     (list sacc tacc soff)
     (let* ((s (car syms)) (nm (at s 0))
            (ty (case (at s 4) (func 2) (obj 1) (tls 6) (else 0)))
-           (info (fxor (if (at s 5) 16 0) ty)))
+           (info (fxor (cond ((eq (at s 5) 'weak) 32) ((at s 5) 16) (t 0)) ty)))
       (xa-fs-s3-elf-syms (cdr syms) (fx+ soff (fx+ (len nm) 1))
         (cons (xa-fs-s3-elf-sym soff info (if (at s 6) 2 0) (at s 1) (at s 2) (at s 3)) sacc)
         (cons (cat nm (bytes-byte 0)) tacc)))))
@@ -306,7 +309,7 @@
                                    (xa-fs-s3-le-bytes 64 2) (xa-fs-s3-le-bytes nsh 2) (xa-fs-s3-le-bytes shs-idx 2))))
          (obj (bytes-concat (list ehdr (bytes-concat (reverse (nth 0 l2))) (xa-fs-s3-z (fx- shoff (nth 2 l2)))
                                   (xa-fs-s3-elf-shdr 0 0 0 0 0 0 0 0 0) (bytes-concat (reverse (nth 1 l2)))))))
-    (xa-fs-s3-verify-elf-ex obj code-bytes rels pt-rels nsh (fx+ 2 nsec) (if has-pt-rela (fx+ 3 nsec) -1))))
+    (xa-fs-s3-verify-elf-ex obj code-bytes rels pt-rels nsh (fx+ 2 nsec) (if has-pt-rela (fx+ 3 nsec) -1) sym-sh symtab)))
 (def xa-fs-s3-build-elf (is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs)
   (xa-fs-s3-build-elf-ex is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs nil nil nil nil nil nil nil))
 
@@ -326,14 +329,18 @@
 ;; Accumulate bytes `s[off..i]` from the most significant end.
 (def- xa-fs-s3-rd-loop (s off i acc) (if (fx< i off) acc (xa-fs-s3-rd-loop s off (fx- i 1) (+ (* acc 256) (char-code-at s i)))))
 
-;; Read back the emitted ELF: header, W^X section flags, exact `.text` bytes, `.rela.text`, and optional `.rela.ptrs`.
-(def- xa-fs-s3-verify-elf-ex (obj code rels pt-rels nsh rela-sh pt-rela-sh)
+;; Read back the emitted ELF: header, W^X section flags, exact `.text` bytes, `.symtab` bytes (including bindings), `.rela.text`, and optional `.rela.ptrs`.
+(def- xa-fs-s3-verify-elf-ex (obj code rels pt-rels nsh rela-sh pt-rela-sh sym-sh symtab)
   (let* ((shoff (xa-fs-s3-rd obj 40 8))
          (_h (if (and (equal (sub obj 0 4) (cat (bytes-byte 127) "ELF")) (= (xa-fs-s3-rd obj 60 2) nsh)) t
                (error "freestanding: emitted static ELF header mismatch")))
          (_wx (xa-fs-s3-verify-wx obj shoff 1 nsh))
          (t-off (xa-fs-s3-rd obj (fx+ shoff 88) 8))
          (_tx (if (equal (sub obj t-off (fx+ t-off (len code))) code) t (error "freestanding: emitted static ELF .text diverged")))
+         (ssh (fx+ shoff (fx* 64 sym-sh)))
+         (s-off (xa-fs-s3-rd obj (fx+ ssh 24) 8)) (s-sz (xa-fs-s3-rd obj (fx+ ssh 32) 8))
+         (_sy (if (and (fx= s-sz (len symtab)) (equal (sub obj s-off (fx+ s-off s-sz)) symtab)) t
+                (error "freestanding: emitted static ELF .symtab diverged")))
          (rsh (fx+ shoff (fx* 64 rela-sh)))
          (r-off (xa-fs-s3-rd obj (fx+ rsh 24) 8)) (r-sz (xa-fs-s3-rd obj (fx+ rsh 32) 8))
          (got (xa-fs-s3-read-relas obj r-off (fx+ r-off r-sz) nil))
@@ -600,18 +607,19 @@
   (let* ((a1 (if (and emit-sigs-p (pairp leaves)) (xa-fs-s3-leaf-sig-globs lay leaves is-x64 stbl acc) acc)))
     (reverse (xa-fs-s3-static-dsig-secs secs emit-sigs-p a1))))
 
-;; Deduplicate `UND` symbol addition into `(cons und-list-rev seen-map)`.
-(def- xa-fs-s3-add-und (nm unds seen)
+;; Deduplicate `UND` symbol addition into `(cons und-list-rev seen-map)`; `bind` is `t` (global) or `'weak`.
+(def- xa-fs-s3-add-und (nm unds seen) (xa-fs-s3-add-und-as nm t unds seen))
+(def- xa-fs-s3-add-und-as (nm bind unds seen)
   (if (or (not (stringp nm)) (fx= (len nm) 0) (has seen nm))
     (cons unds seen)
-    (cons (cons (vec nm 0 0 0 'none t nil nil) unds) (put seen nm t))))
+    (cons (cons (vec nm 0 0 0 'none bind nil nil) unds) (put seen nm t))))
 
-;; Add `ext-p` (`t`, list of strings, or nil) into `(unds . seen)`.
+;; Add `ext-p` (`t`, list of strings, or nil) into `(unds . seen)`. The `environ` that a CPU probe reads is weak.
 (def- xa-fs-s3-add-und-spec (ext-p trap-sym unds seen)
   (cond
     ((null ext-p) (cons unds seen))
     ((eq ext-p t) (xa-fs-s3-add-und trap-sym unds seen))
-    (t (let ((r (xa-fs-s3-add-und (car ext-p) unds seen)))
+    (t (let ((r (xa-fs-s3-add-und-as (car ext-p) (if (equal (car ext-p) "environ") 'weak t) unds seen)))
          (xa-fs-s3-add-und-spec (cdr ext-p) trap-sym (car r) (cdr r))))))
 
 ;; Collect referenced `extern-leaf` symbols from `r4s` into `(list unds seen none-r4s)`. Only x86-64 gets a
@@ -625,7 +633,7 @@
       (cond
         ((pairp ex)
          (let* ((r1 (xa-fs-s3-add-und sym unds seen))
-                (sig (xa-fs-leaf-sig-sym-stbl sym (nth 2 ex) (nth 4 ex) stbl))
+                (sig (nth 7 ex))
                 (had-sig (has (cdr r1) sig))
                 (r2 (xa-fs-s3-add-und sig (car r1) (cdr r1))))
            (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r2) (cdr r2)

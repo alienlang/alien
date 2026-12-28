@@ -2293,8 +2293,9 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (< op 0) (> op 477) (and (> op 454) (< op 476)) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..454, 476..477 at #" (str idx)) errs))
+        ((or (< op 0) (> op 477) (and (> op 454) (< op 464)) (and (> op 468) (< op 476)) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..454, 464..468, 476..477 at #" (str idx)) errs))
+        ((xa-s3-v512-mir-op-p op) (if (xa-s3-v512-mir-shape-p ins) errs (cons (cat "invalid masked or VNNI EVEX operand at #" (str idx)) errs)))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)

@@ -1,0 +1,369 @@
+;;; tools/ir_verify/xa_irv_fs_v512.aln -- Independent AVX-512 rules for Typed Alien-S MIR dumps in `alien-ir-verify`.
+;;; Runs before the static-storage and Tier-B passes of an `x64-alien-s` dump. It checks the shape of the masked and VNNI
+;;; EVEX instructions, that `k1` holds a mask of the right width where one is used, that no 256- or 512-bit value stays in a
+;;; register across `vzeroupper` or a call, that the private CPU probe is exactly
+;;; the known instruction sequence and nothing else touches its words, and that every AVX, AVX-512 and VNNI instruction,
+;;; and every call of an `(attrs avx512)` leaf, runs only where a CPU check or the function's own contract proved the
+;;; feature. It then hands the later passes instructions they already model. Pure-by-default, xav-v5- namespace.
+
+;; MIR names of the probe and its private words.
+(def- xav-v5-probe-nm () -> str "xfn:xa_cpu_x64_probe")
+(def- xav-v5-has-lbl () -> str "xsd_xa_has_avx512")
+(def- xav-v5-vnni-lbl () -> str "xsd_xa_has_avx512_vnni")
+(def- xav-v5-ready-lbl () -> str "xsd_xa_cpu_ready")
+
+;; True when `lbl` belongs to the probe.
+(def xav-v5-lbl-p ((lbl any)) -> bool
+  (and (stringp lbl) (or (equal lbl (xav-v5-has-lbl)) (equal lbl (xav-v5-vnni-lbl)) (equal lbl (xav-v5-ready-lbl)) (equal lbl "xsd_xa_environ"))))
+
+;; True when an `sdata-table` row may carry the `cpu-profile` flag under label `lbl`.
+(def xav-v5-row-lbl-p ((lbl str)) -> bool (and (xav-v5-lbl-p lbl) (not (equal lbl "xsd_xa_environ"))))
+
+;; True when static table `rows` holds nothing but cpu-profile words.
+(def xav-v5-only-rows-p ((rows map)) -> bool (map-fold (lambda (a _k v) (and a (has (at v 4) "cpu-profile"))) t rows))
+
+;; Error of the cpu-profile rows in static table `rows`, or "". Only the known probe in the same `x64-alien-s` dump may write
+;; the flag words, so without it a flag could hold anything. `xav-v5-prelude` has already compared a present probe with its
+;; exact sequence.
+(def xav-v5-rows-err ((rows map) (mode any) (fents any)) -> str
+  (let ((lbl (map-fold (lambda (a k v) (if (has (at v 4) "cpu-profile") k a)) nil rows)))
+    (if (or (null lbl) (and (equal mode "x64-alien-s") (has (xav-v5-names fents (map)) (xav-v5-probe-nm)))) ""
+      (cat "cpu-profile static " (str lbl) " without the verified CPU probe " (xav-v5-probe-nm) " in the same dump"))))
+
+;; True when `ins` is an AVX or AVX-512 instruction that Typed Alien-S `v512` leaves may contain. The guard passes prove
+;; its CPU feature separately.
+(def xav-v5-mir-ok-p ((ins list)) -> bool
+  (case (car ins)
+    ((105 108 112 113 123 129 164 258 259 291 292 293 294 295 296 297 298 301 302 303 304 305 306 307 308 309 310 311 312 313 314
+      315 316 317 318 325 326 327 328 329 330 332 333 334 342 343 344 345 408 409) t)
+    ((210 211) (and (fx>= (xav-list-len ins) 7) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4) (fx<= (nth 6 ins) 6)))
+    (else nil)))
+
+;; True when `r` is a register number 0..15.
+(def- xav-v5-reg-p (r) -> bool (and (fixnump r) (fx>= r 0) (fx<= r 15)))
+
+;; True when `d` is a signed 32-bit displacement.
+(def- xav-v5-i32-p (d) -> bool (and (fixnump d) (fx>= d -2147483648) (fx<= d 2147483647)))
+
+;; Shape error of new instruction `ins` (464 kmov, 465 masked load, 466 masked store, 467 masked move, 468 vpdpbusd), or
+;; "". A memory base is never `rsp` or `rbp`: a masked store must not pass for a full write of a frame slot.
+(def- xav-v5-shape-err ((ins list)) -> str
+  (let* ((n (xav-list-len ins)) (op (car ins)) (w (if (fx> n 2) (nth (fx- n 1) ins) nil))
+         (w-ok (or (equal w 1) (equal w 4) (equal w 8)))
+         (base (lambda (b) -> bool (and (xav-v5-reg-p b) (not (equal b 4)) (not (equal b 5)))))
+         (ok (case op
+               (464 (and (fx= n 3) (xav-v5-reg-p (nth 1 ins)) w-ok))
+               (465 (and (fx= n 5) (xav-v5-reg-p (nth 1 ins)) (base (nth 2 ins)) (xav-v5-i32-p (nth 3 ins)) w-ok))
+               (466 (and (fx= n 5) (base (nth 1 ins)) (xav-v5-i32-p (nth 2 ins)) (xav-v5-reg-p (nth 3 ins)) w-ok))
+               (467 (and (fx= n 4) (xav-v5-reg-p (nth 1 ins)) (xav-v5-reg-p (nth 2 ins)) (equal w 4)))
+               (else (and (fx= n 4) (xav-v5-reg-p (nth 1 ins)) (xav-v5-reg-p (nth 2 ins)) (xav-v5-reg-p (nth 3 ins)))))))
+    (if ok "" (cat "malformed masked or VNNI EVEX instruction " (format-sexp ins)))))
+
+;; Rewrite the new instructions of one function to modeled ones with the same register and memory effects, checking every
+;; operand shape and that `k1` was set for its lane width in the same block. `k` is 0 (unset), 1 (`kmovq`) or 4 (`kmovw`).
+;; `kmov` becomes a broadcast into scratch `xmm15`, which nothing keeps live across it. Returns `(cons insts err)`.
+(def- xav-v5-norm ((insts list) (fn str) (i i64) (k i64) (acc list)) -> (pair list str)
+  (if (not (pairp insts)) (cons (reverse acc) "")
+    (let* ((ins (car insts)) (op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1)))
+      (if (not (and (fx>= op 464) (fx<= op 468)))
+        (let ((e (xav-s3-chk-one-shape ins fn i t t))) (if (not (null e)) (cons nil e) (xav-v5-norm (cdr insts) fn (fx+ i 1) (if (or (fx= op 0) (fx= op 9) (fx= op 379) (fx= op 380) (fx= op 399) (fx= op 400)) 0 k) (cons ins acc))))
+        (let* ((e (xav-v5-shape-err ins)) (w (if (or (fx= op 468) (not (equal e ""))) 0 (nth (fx- (xav-list-len ins) 1) ins)))
+               (need (cond ((fx= op 464) -1) ((fx= op 468) -1) ((fx= w 1) 1) (t 4))))
+          (cond
+            ((not (equal e "")) (cons nil (cat fn "@" (str i) ": " e)))
+            ((and (fx>= need 0) (not (fx= need k))) (cons nil (cat fn "@" (str i) ": masked instruction without a matching kmov to k1 in its block")))
+            (t (xav-v5-norm (cdr insts) fn (fx+ i 1) (if (fx= op 464) (if (fx= w 1) 1 4) k)
+                 (cons (case op
+                         (464 (list 343 15 (nth 1 ins))) (465 (list 306 (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+                         (466 (list 307 (nth 1 ins) (nth 2 ins) (nth 3 ins))) (467 (list 314 (nth 1 ins) (nth 2 ins))) (else (cons 317 (cdr ins))))
+                   acc)))))))))
+
+;;; ---- Upper lanes across `vzeroupper` and calls ----
+;;; `vzeroupper` clears bits 128 and up of registers 0..15, and a callee may run one. Forward may-analysis over one function:
+;;; state `(mask . slots)` says that on some path to this point register `r` (bit `r`) lost its upper lanes and was not written
+;;; since, and that the 64-byte frame slot at `rbp + d` (key `d`) holds a copy of such a register. An instruction that computes
+;;; with such a register, or stores it to other memory, at 256 or 512 bits had a wide value live across the clear. A whole
+;;; register copy only passes the state on, because the backend moves scalars and 128-bit values with 512-bit copies too.
+
+;; `(reads . writes)` register masks of `ins` for wide values: registers it reads at 256 or 512 bits, and registers it writes
+;; together with their upper lanes (every VEX or EVEX write). A legacy SSE write keeps the upper lanes, so it counts as neither.
+;; An AVX instruction outside the table reads every operand that could be a register.
+(def- xav-v5-wide-rw ((ins list)) -> (pair i64 i64)
+  (let* ((b (lambda ((i i64)) -> i64 (xav-v5-bit (if (fx< i (xav-list-len ins)) (nth i ins) nil))))
+         (k (if (fx>= (xav-list-len ins) 7) (nth 6 ins) 0)))
+    (case (car ins)
+      ;; Zero idiom `vpxor d, a, a`, then `op d, a, b`.
+      ((113 334) (cons (if (equal (nth 2 ins) (nth 3 ins)) 0 (fxor (b 2) (b 3))) (b 1)))
+      ((108 123 129 325 296 297 298 299 301 302 310 311 312 313 315 316 329 330 332 333) (cons (fxor (b 2) (b 3)) (b 1)))
+      ((303 304 317 318 408 409 468) (cons (fxor (b 1) (fxor (b 2) (b 3))) (b 1)))
+      ((300 305 314 345 467) (cons (b 2) (b 1)))
+      ((112 258) (cons (if (equal (nth 3 ins) 0) 0 (b 2)) (b 1)))
+      ((259 291 293 294 306 308 309 326 328 342 343 344 465) (cons 0 (b 1)))
+      ((292 307 327 466) (cons (b 3) 0))
+      (210 (cons 0 (if (and (fixnump k) (fx>= k 2) (fx<= k 8)) (b 1) 0)))
+      (211 (cons (if (and (fixnump k) (or (fx<= k 1) (fx>= k 8))) 0 (b 3)) 0))
+      (81 (cons 0 (if (and (fx>= (xav-list-len ins) 5) (equal (nth 4 ins) 1)) (b 1) 0)))
+      ((151 464) (cons 0 0))
+      (else (if (fx= (fxand (xav-amir-fpx-need ins) 9) 0) (cons 0 0) (cons (xav-v5-opnd-mask (cdr ins) 0) 0))))))
+
+;; Bit of operand `x` when it could be a vector register, else 0.
+(def- xav-v5-bit ((x any)) -> i64 (if (xav-v5-reg-p x) (fxshl 1 x) 0))
+
+;; Mask of the operands in `xs` that could be vector registers.
+(def- xav-v5-opnd-mask ((xs any) (m i64)) -> i64
+  (if (not (pairp xs)) m (xav-v5-opnd-mask (cdr xs) (fxor m (xav-v5-bit (car xs))))))
+
+;; State after an instruction that sets or clears the lost bit of register `d` (`lost`).
+(def- xav-v5-up-set ((st pair) d (lost bool)) -> pair
+  (let ((k (fxand (car st) (fxxor 65535 (xav-v5-bit d))))) (cons (if lost (fxor k (xav-v5-bit d)) k) (cdr st))))
+
+;; True when a slot of `sl` overlaps the 64 bytes at `rbp + d`.
+(def- xav-v5-slot-p ((sl map) (d i64)) -> bool (map-fold (lambda (a k _v) (or a (and (fx< k (fx+ d 64)) (fx< d (fx+ k 64))))) nil sl))
+
+;; State after `ins` from state `st`, or an error string when `ins` uses a wide value that was live across a clear.
+(def- xav-v5-up-step ((ins list) (st pair)) -> any
+  (let* ((op (car ins))
+         (sl (cdr st))
+         (lost (lambda (r) -> bool (not (fx= (fxand (car st) (xav-v5-bit r)) 0)))))
+    (cond
+      ((or (fx= op 105) (fx= op 9) (fx= op 59)) (cons 65535 sl))
+      ((or (fx= op 295) (fx= op 164)) (xav-v5-up-set st (nth 1 ins) (lost (nth 2 ins))))
+      ((and (or (fx= op 292) (fx= op 307) (fx= op 327)) (equal (nth 1 ins) 5) (fixnump (nth 2 ins)))
+       (cons (car st)
+         (cond
+           ((lost (nth 3 ins)) (put sl (nth 2 ins) t))
+           ((has sl (nth 2 ins)) (del sl (nth 2 ins)))
+           (t sl))))
+      ((and (or (fx= op 291) (fx= op 306) (fx= op 326)) (equal (nth 2 ins) 5) (fixnump (nth 3 ins)))
+       (xav-v5-up-set st (nth 1 ins) (xav-v5-slot-p sl (nth 3 ins))))
+      (t (let ((rw (xav-v5-wide-rw ins)))
+           (if (not (fx= (fxand (car st) (car rw)) 0)) (cat "512-bit vector live across vzeroupper or a call: " (format-sexp ins))
+             (cons (fxand (car st) (fxxor 65535 (cdr rw))) sl)))))))
+
+;; Join state `st` (nil when unreachable) into label key `k` of `m`; key "!" of `m` records a change.
+(def- xav-v5-up-join ((m map) k st) -> map
+  (let ((old (get-or m k nil)))
+    (cond ((null st) m) ((null old) (put (put m k st) "!" t))
+          (t (let ((mk (fxor (car old) (car st))) (sl (map-fold (lambda (a d _v) (put a d t)) (cdr old) (cdr st))))
+               (if (and (fx= mk (car old)) (fx= (map-len sl) (map-len (cdr old)))) m (put (put m k (cons mk sl)) "!" t)))))))
+
+;; One pass over `insts` from state `st` (nil where unreachable), joining into the label states `m`. An indirect jump reaches
+;; every label through key "*". Returns `(cons m err)`.
+(def- xav-v5-up-pass ((insts list) (fn str) (i i64) st (m map)) -> (pair map str)
+  (if (not (pairp insts)) (cons m "")
+    (let* ((ins (car insts)) (op (car ins)) (r1 (cdr insts)) (j (fx+ i 1)))
+      (cond
+        ((fx= op 0)
+         (let* ((k (xav-lbl-key (nth 1 ins))) (m1 (xav-v5-up-join (xav-v5-up-join m k st) k (get-or m "*" nil)))) (xav-v5-up-pass r1 fn j (get-or m1 k nil) m1)))
+        ((null st) (xav-v5-up-pass r1 fn j st m))
+        ((or (fx= op 5) (fx= op 6)) (xav-v5-up-pass r1 fn j st (xav-v5-up-join m (xav-lbl-key (nth 2 ins)) st)))
+        ((or (fx= op 7) (fx= op 8)) (xav-v5-up-pass r1 fn j nil (xav-v5-up-join m (xav-lbl-key (nth 1 ins)) st)))
+        ((fx= op 60) (xav-v5-up-pass r1 fn j nil (xav-v5-up-join m "*" st)))
+        ((fx= op 21) (xav-v5-up-pass r1 fn j nil m))
+        (t (let ((n (xav-v5-up-step ins st))) (if (stringp n) (cons m (cat fn "@" (str i) ": " n)) (xav-v5-up-pass r1 fn j n m))))))))
+
+;; Error when a wide vector of `insts` is live across `vzeroupper` or a call, or "": passes repeat until no label state changes.
+(def- xav-v5-up-err ((insts list) (fn str) (m map)) -> str
+  (let ((r (xav-v5-up-pass insts fn 0 (cons 0 (map)) m)))
+    (cond ((not (equal (cdr r) "")) (cdr r)) ((has (car r) "!") (xav-v5-up-err insts fn (del (car r) "!"))) (t ""))))
+
+;; True when staged-object relocation type `rt` against `sym` (`#(name info other shndx value size)`) with addend `add` at
+;; `off` of `code` is the probe's one external reference: `mov rcx, [rip + 0]` through the GOT entry of the undefined weak
+;; `environ`, in an object whose static rows `srows` (section to offset to row) hold the probe's ready word.
+(def xav-v5-environ-rela-p ((sym vec) rt add off (code str) (srows map)) -> bool
+  (and (= rt 9) (= add -4) (equal (at sym 0) "environ") (= (at sym 1) 32) (= (at sym 3) 0)
+       (>= off 3) (<= (+ off 4) (len code)) (fx= (at code (- off 3)) 72) (fx= (at code (- off 2)) 139) (fx= (at code (- off 1)) 13) (fx= (bytes-u32-at code off) 0)
+       (map-fold (lambda (a _k m) (or a (map-fold (lambda (b _o row) (or b (equal (at row 0) (xav-v5-ready-lbl)))) nil m))) nil srows)))
+
+;; The probe's environment search: `ALIEN_NO_AVX512=1` in `environ` skips detection.
+(def- xav-v5-probe-env () -> list
+  '((15 1 "xsd_xa_environ") (28 1 1) (6 "e" 4) (2 1 1 0) (28 1 1) (6 "e" 4)
+    (0 2) (2 6 1 0) (28 6 6) (6 "e" 4) (11 1 8) (4 2 5714609766954257473)
+    (0 5) (38 0 6 0) (27 0 2) (31 0 255) (6 "ne" 2) (11 6 1) (35 2 8) (6 "ne" 5) (4 2 4409641090334212447)
+    (0 6) (38 0 6 0) (27 0 2) (31 0 255) (6 "ne" 2) (11 6 1) (35 2 8) (6 "ne" 6)
+    (38 0 6 0) (10 0 49) (6 "ne" 2) (38 0 6 1) (28 0 0) (6 "ne" 2) (8 8)))
+
+;; The whole probe: it saves every register but `rax`, tests CPUID leaf 1 OSXSAVE, AVX and FMA, XCR0 0xE6, CPUID leaf 7
+;; AVX2, AVX512F, DQ, BW and VL, and records AVX-512 and VNNI (leaf 7 ECX bit 11) before the ready word.
+(def- xav-v5-probe-mir ((env bool)) -> list
+  (append (list (list 0 (xav-v5-probe-nm)) '(15 0 "xsd_xa_cpu_ready") '(2 0 0 0) '(28 0 0) '(6 "e" 1) '(21) '(0 1) '(18 1) '(18 2) '(18 3) '(18 6))
+    (append (if env (xav-v5-probe-env) nil)
+      '((0 4) (27 0 0) (103) (10 0 7) (6 "b" 8)
+        (4 0 1) (27 1 1) (103) (31 1 402657280) (10 1 402657280) (6 "ne" 8)
+        (27 1 1) (104) (31 0 230) (10 0 230) (6 "ne" 8)
+        (4 0 7) (27 1 1) (103) (4 2 3221422112) (26 3 2) (22 3 2) (6 "ne" 8)
+        (35 1 11) (31 1 1) (4 2 1)
+        (15 0 "xsd_xa_has_avx512") (3 0 0 2) (15 0 "xsd_xa_has_avx512_vnni") (3 0 0 1)
+        (0 8) (4 2 1) (15 0 "xsd_xa_cpu_ready") (3 0 0 2) (19 6) (19 3) (19 2) (19 1) (4 0 1) (21)))))
+
+;; What later passes see of a probe that matched: the same word references in order, and the same single clobber.
+(def- xav-v5-probe-stub () -> list
+  (list (list 0 (xav-v5-probe-nm)) '(15 0 "xsd_xa_cpu_ready") '(2 0 0 0) '(28 0 0) '(6 "e" 1) '(21) '(0 1)
+    '(15 0 "xsd_xa_has_avx512") '(142 0 0 1) '(15 0 "xsd_xa_has_avx512_vnni") '(142 0 0 1) '(15 0 "xsd_xa_cpu_ready") '(142 0 0 1) '(4 0 1) '(21)))
+
+;; True when string operand `x` names a CPU flag of the hosted runtime. The guard pass trusts those flags, but no Alien-S
+;; object defines one, so a dump that names one could prove a feature with an unknown word.
+(def- xav-v5-hosted-flag-p ((x any)) -> bool (and (stringp x) (fx>= (len x) 7) (equal (sub x 0 7) "rt_has_")))
+
+;; Reject any use of a hosted CPU flag, and any use of a probe word in an ordinary function except the pair
+;; `lea r, word; mov r, [r]` of the two answers.
+(def- xav-v5-word-err ((insts list) (fn str) (i i64)) -> str
+  (if (not (pairp insts)) ""
+    (let* ((ins (car insts)) (r1 (cdr insts)) (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((not (pairp ins)) (xav-v5-word-err r1 fn (fx+ i 1)))
+        ((xav-list-any-p xav-v5-hosted-flag-p (cdr ins)) (cat fn "@" (str i) ": hosted CPU flag in a Typed Alien-S dump"))
+        ((not (xav-list-any-p xav-v5-lbl-p (cdr ins))) (xav-v5-word-err r1 fn (fx+ i 1)))
+        ((and (equal op 15) (fx= (xav-list-len ins) 3) (or (equal (nth 2 ins) (xav-v5-has-lbl)) (equal (nth 2 ins) (xav-v5-vnni-lbl)))
+              (pairp r1) (equal (car r1) (list 2 (nth 1 ins) (nth 1 ins) 0)))
+         (xav-v5-word-err (cdr r1) fn (fx+ i 2)))
+        (t (cat fn "@" (str i) ": CPU probe word used outside a cached feature check"))))))
+
+;;; ---- Feature guards ----
+;;; The existing guard pass tracks one cached flag from its load through copies, spills and `test`/`cmp` to a branch.
+;;; Pass A shows it both answers as the AVX-512 flag (VNNI implies it). Pass B shows it only the VNNI answer, and hides
+;;; every other AVX instruction behind one with the same effect on spill slots. A call of a contract leaf counts as an
+;;; instruction that needs the leaf's feature.
+
+;; Stand-in for AVX instruction `ins` in pass B: a baseline instruction that writes memory exactly when `ins` does.
+(def- xav-v5-hide ((ins list)) -> list
+  (case (car ins)
+    ((107 122 128 292 307 327 340) (list 98 (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    ((210 211) (list (nth 0 ins) (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins) 1))
+    (else '(88 0 0))))
+
+;; Contract bits of the leaf that `ins` calls or jumps to, on a condition or not, or 0.
+(def- xav-v5-tgt-bits ((ins list) (reqs map)) -> i64
+  (let* ((op (car ins)) (l (cond ((or (equal op 9) (equal op 7) (equal op 8)) (nth 1 ins)) ((or (equal op 5) (equal op 6)) (nth 2 ins)) (t nil))))
+    (if (stringp l) (get-or reqs l 0) 0)))
+
+;; View of `insts` for pass A (`vnni` nil) or pass B, over original instructions; `reqs` maps contract leaves to bits. A
+;; conditional jump to a contract leaf goes through a landing block in `stubs`, at the end of the view, so that only its taken
+;; edge needs the feature.
+(def- xav-v5-view ((insts list) (vnni bool) (reqs map) (acc list) (stubs list)) -> list
+  (if (not (pairp insts)) (append (reverse acc) stubs)
+    (let* ((ins (car insts)) (r1 (cdr insts)) (op (car ins)) (l (if (equal op 15) (nth 2 ins) nil)))
+      (cond
+        ((and (xav-v5-lbl-p l) (pairp r1))
+         (xav-v5-view (cdr r1) vnni reqs
+           (cons '(51) (cons (if (or (not vnni) (equal l (xav-v5-vnni-lbl))) (list 16 (nth 1 ins) "rt_has_avx512vl_dq") (list 4 (nth 1 ins) 0)) acc)) stubs))
+        ((fx> (xav-v5-tgt-bits ins reqs) (if vnni 1 0))
+         (if (or (equal op 5) (equal op 6))
+           (let ((sl (cat "v5cj:" (str (xav-list-len stubs)))))
+             (xav-v5-view r1 vnni reqs (cons (list op (nth 1 ins) sl) acc) (cons (list 0 sl) (cons '(295 0 0) (cons (list 7 (nth 2 ins)) stubs)))))
+           (xav-v5-view r1 vnni reqs (cons ins (cons '(295 0 0) acc)) stubs)))
+        ((equal op 468) (xav-v5-view r1 vnni reqs (cons (cons 317 (cdr ins)) acc) stubs))
+        ((equal op 464) (xav-v5-view r1 vnni reqs (cons (if vnni '(88 0 0) (list 343 15 (nth 1 ins))) acc) stubs))
+        (t
+         (let* ((m (case op (465 (list 306 (nth 1 ins) (nth 2 ins) (nth 3 ins))) (466 (list 307 (nth 1 ins) (nth 2 ins) (nth 3 ins))) (467 (list 314 (nth 1 ins) (nth 2 ins))) (else ins)))
+                (need (xav-amir-fpx-need m)))
+           (xav-v5-view r1 vnni reqs (cons (if (and vnni (or (fx= need 1) (fx= need 8))) (xav-v5-hide m) m) acc) stubs)))))))
+
+;; True when `insts` needs pass B: a VNNI instruction, or a call of a VNNI contract leaf.
+(def- xav-v5-vnni-p ((insts list) (reqs map)) -> bool
+  (cond
+    ((not (pairp insts)) nil)
+    ((or (equal (car (car insts)) 468) (fx= (xav-v5-tgt-bits (car insts) reqs) 3)) t)
+    (t (xav-v5-vnni-p (cdr insts) reqs))))
+
+;; Guard error of function entry `fe`, or "". `init` holds the feature bits that hold in the whole dump (SSSE3, CRC32).
+(def- xav-v5-guard-err ((fe list) (reqs map) (init i64)) -> str
+  (let* ((fn (str (nth 0 fe))) (is (nth 4 fe)) (have (get-or reqs fn 0)) (jt (if (fx= (xav-list-len fe) 6) (nth 5 fe) nil))
+         (ea (xav-amir-fpx-guard-err-ex (xav-v5-view is nil reqs nil nil) fn jt (if (equal have 0) init (fxor init 9))))
+         (eb (if (and (null ea) (xav-v5-vnni-p is reqs)) (xav-amir-fpx-guard-err-ex (xav-v5-view is t reqs nil nil) fn jt (if (equal have 3) (fxor init 9) init)) nil)))
+    (cond ((not (null ea)) (cat "AVX or AVX-512 disallowed without a CPU guard: " ea)) ((not (null eb)) (cat "AVX-512 VNNI disallowed without a CPU guard: " eb)) (t ""))))
+
+;;; ---- Dump root ----
+
+;; True when root element `x` is `(cpu-req ...)`.
+(def- xav-v5-req-elem-p ((x any)) -> bool (and (pairp x) (symbolp (car x)) (equal (str (car x)) "cpu-req")))
+
+;; Split `(cpu-req (LABEL bits) ...)` off root `form`, where it is the last element or stands before a final ELF manifest;
+;; returns `(cons form rows)`.
+(def xav-v5-split ((form list)) -> (pair any any)
+  (let ((rv (reverse form)))
+    (cond
+      ((not (pairp rv)) (cons form nil))
+      ((xav-v5-req-elem-p (car rv)) (cons (reverse (cdr rv)) (cdr (car rv))))
+      ((and (pairp (cdr rv)) (xav-fs-elf-manifest-elem-p (car rv)) (xav-v5-req-elem-p (nth 1 rv)))
+       (cons (reverse (cons (car rv) (cdr (cdr rv)))) (cdr (nth 1 rv))))
+      (t (cons form nil)))))
+
+;; Map contract rows to feature bits; returns `(cons map err)`. Each row names a distinct function or imported leaf of `names`.
+(def- xav-v5-reqs ((rows any) (names map) (m map)) -> (pair map str)
+  (if (not (pairp rows)) (cons m "")
+    (let ((r (car rows)))
+      (if (not (and (pairp r) (fx= (xav-list-len r) 2) (stringp (nth 0 r)) (has names (nth 0 r)) (not (has m (nth 0 r)))
+                    (or (equal (nth 1 r) 1) (equal (nth 1 r) 3))))
+        (cons m (cat "malformed cpu-req row: " (format-sexp r)))
+        (xav-v5-reqs (cdr rows) names (put m (nth 0 r) (nth 1 r)))))))
+
+;; Set of the function names in `fents`.
+(def- xav-v5-names ((fents list) (m map)) -> map
+  (if (not (pairp fents)) m (xav-v5-names (cdr fents) (if (pairp (car fents)) (put m (str (car (car fents))) t) m))))
+
+;; Check and rewrite every function entry; returns `(cons fents err)`. `env` allows the probe's `environ` search.
+(def- xav-v5-fents ((fents list) (reqs map) (init i64) (env bool) (acc list)) -> (pair list str)
+  (if (not (pairp fents)) (cons (reverse acc) "")
+    (let* ((fe (car fents)))
+      (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (pairp (nth 4 fe)) (xav-list-all-p (lambda ((x any)) -> bool (and (pairp x) (fixnump (car x)))) (nth 4 fe))))
+        (xav-v5-fents (cdr fents) reqs init env (cons fe acc))
+        (let ((fn (str (nth 0 fe))) (is (nth 4 fe)))
+          (if (equal fn (xav-v5-probe-nm))
+            (if (or (equal is (xav-v5-probe-mir nil)) (and env (equal is (xav-v5-probe-mir t))))
+              (xav-v5-fents (cdr fents) reqs init env (cons (xav-v5-set4 fe (xav-v5-probe-stub)) acc))
+              (cons nil (cat fn ": CPU probe differs from the known instruction sequence for this target")))
+            (let* ((we (xav-v5-word-err is fn 0)) (nr (if (equal we "") (xav-v5-norm is fn 0 0 nil) (cons nil we)))
+                   (ue (if (equal (cdr nr) "") (xav-v5-up-err is fn (map)) (cdr nr))) (ge (if (equal ue "") (xav-v5-guard-err fe reqs init) ue)))
+              (if (equal ge "") (xav-v5-fents (cdr fents) reqs init env (cons (xav-v5-set4 fe (car nr)) acc)) (cons nil ge)))))))))
+
+;; Copy list `fe` with element 4 replaced by `v`.
+(def- xav-v5-set4 ((fe list) v) -> list
+  (cons (nth 0 fe) (cons (nth 1 fe) (cons (nth 2 fe) (cons (nth 3 fe) (cons v (cdr (cdr (cdr (cdr (cdr fe)))))))))))
+
+;; True when any instruction of `insts` is an AVX or AVX-512 instruction or names a probe word.
+(def- xav-v5-insts-p ((insts any)) -> bool
+  (cond
+    ((not (pairp insts)) nil)
+    ((let ((ins (car insts)))
+       (and (pairp ins) (fixnump (car ins))
+            (or (and (fx>= (car ins) 464) (fx<= (car ins) 468)) (xav-v5-mir-ok-p ins)
+                (and (fx>= (xav-list-len ins) 3) (xav-v5-lbl-p (nth 2 ins)))))) t)
+    (t (xav-v5-insts-p (cdr insts)))))
+
+;; True when a function of `fents` is the CPU probe or satisfies `xav-v5-insts-p`.
+(def- xav-v5-uses-p ((fents any)) -> bool
+  (cond
+    ((not (pairp fents)) nil)
+    ((let ((fe (car fents))) (and (pairp fe) (or (equal (str (car fe)) (xav-v5-probe-nm)) (and (fx>= (xav-list-len fe) 5) (xav-v5-insts-p (nth 4 fe)))))) t)
+    (t (xav-v5-uses-p (cdr fents)))))
+
+;; True when dump root `form` contains an AVX or AVX-512 instruction or a CPU probe.
+(def xav-v5-form-p ((form any)) -> bool (and (pairp form) (fx>= (xav-list-len form) 5) (xav-v5-uses-p (nth 4 form))))
+
+;; Marker in `rt-tbls` that `xav-v5-prelude` already proved every CPU guard of the dump, and its test.
+(def- xav-v5-mark () -> any 'v5-guarded)
+(def xav-v5-rt-p ((rt-tbls any)) -> bool (and (pairp rt-tbls) (xav-list-any-p (lambda ((x any)) -> bool (eq x (xav-v5-mark))) rt-tbls)))
+
+;; Feature bits that `rt-tbls` grants the whole dump: CRC32 and the SSSE3 baseline of `--allow-fp-simd`.
+(def xav-v5-init ((rt-tbls any)) -> i64 (fxor (if (xav-rt-allow-crc32-p rt-tbls) 32 0) (if (xav-rt-allow-fp-simd-p rt-tbls) 4 0)))
+
+;; Apply the AVX-512 rules to dump root `form` for `target`; returns `#(form' err marks)`, where `marks` extends `rt-tbls`.
+;; `exts` maps the authorized `extern-leaf` symbols, which may have contract rows too. Only an `x64-alien-s` MIR dump can
+;; carry contract rows or a probe; other roots pass through unchanged.
+(def xav-v5-prelude ((form any) (target any) (init i64) (exts any)) -> vec
+  (cond
+    ((not (and (pairp form) (fx>= (xav-list-len form) 5) (equal (str (nth 1 form)) "x64-alien-s") (pairp (nth 4 form))))
+     (vec form "" nil))
+    ((and (null (cdr (xav-v5-split form))) (not (xav-v5-uses-p (nth 4 form))))
+     (vec form "" nil))
+    (t
+     (let ((r (xav-v5-check form target init exts))) (vec (car r) (cdr r) (list (xav-v5-mark)))))))
+
+;; Check and rewrite dump root `form`, known to use the surface; returns `(cons form' err)`.
+(def- xav-v5-check ((form list) (target any) (init i64) (exts any)) -> (pair any str)
+  (let* ((sp (xav-v5-split form)) (core (car sp)) (fents (nth 4 core))
+         (rq (xav-v5-reqs (cdr sp) (xav-v5-names fents (if (mapp exts) (map-fold (lambda (m k _v) (put m k t)) (map) exts) (map))) (map))))
+    (if (not (equal (cdr rq) "")) (cons nil (cdr rq))
+      (let ((r (xav-v5-fents fents (car rq) init (or (not (stringp target)) (fx>= (string-find target "linux" 0) 0)) nil)))
+        (if (equal (cdr r) "") (cons (xav-v5-set4 core (car r)) "") (cons nil (cdr r)))))))

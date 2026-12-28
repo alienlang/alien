@@ -899,7 +899,7 @@ Instruction selection runs **before** register allocation and produces target MI
   most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2508)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
-  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1282)), leaving the caller-saved
+  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1284)), leaving the caller-saved
   registers to the raws. Elsewhere a `val` whose copy class has a raw member (an `l.val.bits` copy) takes
   only caller-saved register hints and is never relocated into a root register, so the raw copy keeps
   sharing its register.

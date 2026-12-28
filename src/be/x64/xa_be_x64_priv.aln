@@ -253,6 +253,7 @@
            (xa-be-x64-emit (list 2 11 5 t1))
            (xa-be-x64-store-gpr d3 11))))
       ((equal kind "x64-hlt") (xa-be-x64-emit '(237) st))
+      ((xa-s3-v512-isa-p kind) (xa-s3-v512-x64-isa kind dsts args loc-map vmap fr data-map st))
       (t (xa-be-x64-lower-isa-s3 kind dsts args loc-map vmap fr data-map st)))))
 
 ;; Scan AIR-L blocks `blks[i..n)` for `x64-cpuid` (bit 1) or Ring-3 transition `x64-iretq-enter`/`x64-sysretq-enter` (bit 2).

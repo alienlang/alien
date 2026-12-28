@@ -2725,15 +2725,16 @@
       (and (fx>= op 268) (fx<= op 278)) (and (fx>= op 289) (fx<= op 383)) (fx= op 387)
       (and (fx>= op 393) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419) (fx= op 420) (and (fx>= op 447) (fx<= op 454)) (fx= op 476) (fx= op 477)))
 
-;; True when x86-64 FP/SIMD MIR instruction `ins` is in the strict positive baseline SSE/SSE2/SSSE3 `--allow-fp-simd` allowlist.
+;; True when x86-64 FP/SIMD MIR instruction `ins` is in the strict positive `--allow-fp-simd` allowlist: baseline SSE/SSE2/
+;; SSSE3, or an AVX-512 form of a `v512` leaf, whose CPU guard `xav-v5-prelude` or the guard pass proves.
 (def xav-amir-x64-fs-sse2-ok-p ((ins list)) -> bool
   (case (car ins)
     ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119
       151 152 153 154 155 156 168 169 170 179 181 184 185 192 193 194 195 196 197 198 199 200 201 202 203 204 205
       206 208 209 217 218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418
       447 448 449 450 451 452 453 454 476 477) t)
-    ((210 211) (let ((k (if (fx>= (xav-list-len ins) 7) (nth 6 ins) -1))) (and (fixnump k) (or (fx= k 0) (fx= k 1) (and (fx= (car ins) 211) (or (fx= k 9) (fx= k 10)))))))
-    (else nil)))
+    ((210 211) (let ((k (if (fx>= (xav-list-len ins) 7) (nth 6 ins) -1))) (and (fixnump k) (or (fx= k 0) (fx= k 1) (and (fx= (car ins) 211) (or (fx= k 9) (fx= k 10))) (xav-v5-mir-ok-p ins)))))
+    (else (xav-v5-mir-ok-p ins))))
 
 ;; Scan one x86-64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `(attrs isr)`, and no FP pools.
 (def- xav-amir-check-fs-fp-insts ((insts list) (fn-name str) (idx i64) (allow-fp bool) (isr-p bool)) -> (? str)

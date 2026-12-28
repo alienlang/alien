@@ -996,7 +996,7 @@
        (error (cat prefix " expects a number and " (if (eq op 'x64-syscall0) "one to six arguments" "up to six arguments"))))
       (t (cons 'xa-s-raw-syscall (cons abi (cons (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)
            (xa-air-rt-s-syscall-args (cddr x) env fs (if a64 4 6) nil))))))))
-;; Infers type ('i64, 'f32, 'f64, 'v128-{f32,f64,u8,i16,i32,i64}, or 'bool) and expands a whitelisted typed Alien-S expression.
+;; Infers type ('i64, 'f32, 'f64, 'v128-{f32,f64,u8,i16,i32,i64}, 'v512-{f32,f64,int}, or 'bool) and expands a whitelisted typed Alien-S expression.
 (def- xa-air-rt-s-expr-type-want (x exp-ty env fs)
   (cond
     ((and (numberp x) (not (f64p x)))
@@ -1012,7 +1012,7 @@
     ((symbolp x)
      (let ((b (xa-air-rt-s-binding x env)))
        (cond
-         ((or (eq b 'i64) (xa-air-rt-s-fp-type-p b) (xa-air-rt-s-v128-ty-p b)) (cons b x))
+         ((or (eq b 'i64) (xa-air-rt-s-fp-type-p b) (xa-s3-vec-ty-p b)) (cons b x))
          ((xa-air-rt-s-ptr-b-p b)
           (error "Alien-S: a pointer isn't a scalar; use ptr-addr, ptr-null?, or ptr-load-*"))
          ((xa-air-rt-s-tbl-b-p b)
@@ -1389,7 +1389,7 @@
     (list (reverse acc) env fs names)
     (let* ((b (car bs))
            (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16 initializer)")))
+                    (error "Alien-S: expected (name i64|u64|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16|v512|f32x16 initializer)")))
            (nm (xa-air-rt-s-name (car b)))
            (e (nth 2 b))
            (ir (xa-air-rt-s-expand-let-init (nth 1 b) e env fs))
@@ -1412,7 +1412,7 @@
     (list (reverse acc) body-env fs names)
     (let* ((b (car bs))
            (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16 initializer)")))
+                    (error "Alien-S: expected (name i64|u64|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16|v512|f32x16 initializer)")))
            (nm (xa-air-rt-s-name (car b)))
            (dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate let binding " nm))))
            (e (nth 2 b))
@@ -1660,7 +1660,7 @@
                   (list (list 'set! v (cdr nr))
                         (if (car nr) (xa-air-rt-s-elim-shadow af (symbol-to-string v) env)
                           (xa-air-rt-s-assign af (symbol-to-string v) (nth 2 x) env)) nil brk)))
-               ((or (xa-air-rt-s-fp-type-p b) (xa-air-rt-s-v128-ty-p b))
+               ((or (xa-air-rt-s-fp-type-p b) (xa-s3-vec-ty-p b))
                 (list (list 'set! v (xa-air-rt-s-expr (nth 2 x) b env fs)) fs nil brk))
                ((xa-air-rt-s-ptr-b-p b) (error "Alien-S: pointer parameters cannot be assigned"))
                (t (error "Alien-S: slice parameters cannot be assigned"))))))
@@ -2691,7 +2691,7 @@
                   ((null ftbl) '(noguard))
                   (fs-stk '(noguard no-tc fs-stack))
                   (t '(noguard no-tc))))
-           (rattrs (cons 'attrs (if mv-p (xa-append-fast ra0 '(raw-mv)) ra0))))
+           (rattrs (cons 'attrs (append (if mv-p (xa-append-fast ra0 '(raw-mv)) ra0) (xa-s3-v512-leaf-attrs (cdr (cdr (cdr (cdr (cdr form))))) sctx)))))
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
       (append (list 'routine name (nth 1 p) '-> (xa-fs-p3-v2-ret-tys ret-ty) rattrs) stmts))))
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.

@@ -393,7 +393,7 @@
 
 ;; Strictly validate operand shapes of EVERY MIR opcode `0..454` BEFORE privileged CFG passes run so malformed
 ;; operands (including unlisted ops like `(285 "bad")` or `(63 "bad")`) ALWAYS return structured `IR-VERIFY FAIL`.
-(def- xav-s3-chk-one-shape (ins (fn-name str) (idx i64) (strict-p bool) (allow-priv bool)) -> (? str)
+(def xav-s3-chk-one-shape (ins (fn-name str) (idx i64) (strict-p bool) (allow-priv bool)) -> (? str)
   (xav-s3-chk-shape-opts ins fn-name idx strict-p (if allow-priv 2 0)))
 ;; The same check under the permission bits `bo` of `xav-amir-check-inst-bounds`.
 (def- xav-s3-chk-shape-opts (ins (fn-name str) (idx i64) (strict-p bool) (bo i64)) -> (? str)
@@ -2173,7 +2173,10 @@
       (and (xav-air-ty-in-p ety "float")
            (or (equal ty ety) (and (equal ty "f64") (not (xav-air-var-opnd-p x))))))))
 
-;; Check v128 operations and the shared v.broadcast (splat) instruction, including wider vectors.
+;; True when `ty` names a 64-byte vector type of the Typed Alien-S `v512` surface.
+(def- xav-v5-air-ty-p (ty) -> bool (or (equal ty "vec:i32:16") (equal ty "vec:f32:16") (equal ty "vec:f64:8")))
+
+;; Check v128 and v512 operations and the shared v.broadcast (splat) instruction, including wider vectors.
 (def xav-air-v128-typing-err ((dsts xai-str-pair-list) (op str) args mty rem d0 (val-ty xai-str-str-map)) -> (? str)
   (let* ((n (xav-list-len args)) (d1 (and (pairp dsts) (null (cdr dsts))))
          (t0 (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty))
@@ -2189,9 +2192,14 @@
              (st (xav-air-opnd-ty (xav-air-nth-opnd rem 0) val-ty)))
          (if (and d1 (fx= n 2) (pairp a0) (equal (xav-air-id (car a0)) "type")
                   (pairp (cdr a0)) (null (cdr (cdr a0)))
-                  (stringp mty) (equal d0 mty) (fx> (xav-air-vec16-lanes mty) 0)
-                  (fx= (xav-list-len rem) 1) (fx> (xav-air-vec16-lanes st) 0))
-           nil "v.bitcast expects leading (type vec16), matching vec16 dst, and vec16 src")))
+                  (stringp mty) (equal d0 mty) (fx= (xav-list-len rem) 1)
+                  (or (and (fx> (xav-air-vec16-lanes mty) 0) (fx> (xav-air-vec16-lanes st) 0)) (and (xav-v5-air-ty-p mty) (xav-v5-air-ty-p st))))
+           nil "v.bitcast expects leading (type T), matching dst, and src of the same 16- or 64-byte width")))
+      ((equal op "v.dpbusd")
+       (if (and d1 (fx= n 3) (equal d0 "vec:i32:16") (equal t0 d0) (equal t1 d0) (equal (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty) d0))
+         nil "v.dpbusd expects three (vec i32 16) operands and matching dst"))
+      ((equal op "v.maskz")
+       (if (and d1 (fx= n 2) (equal d0 "vec:f32:16") (equal t0 d0) (equal t1 "i64")) nil "v.maskz expects (vec f32 16) and an i64 mask"))
       ((equal op "v.duplane")
        (let* ((nl (xav-air-vec16-lanes d0))
               (k (xav-air-nth-opnd args 1)))

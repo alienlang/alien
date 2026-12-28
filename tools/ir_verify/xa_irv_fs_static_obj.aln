@@ -112,11 +112,17 @@
 
 ;; True when a section aligned to `al` keeps its data aligned to `need`: linkers lower an alignment that is no power of two.
 (def xav-sdo-align-ok-p (al need) -> bool (and (fixnump al) (>= al need) (fx= (fxand al (fx- al 1)) 0)))
+;; Keep only defined ELF symbol indices (`st_shndx != SHN_UNDEF`) so weak/extern refs (e.g. `environ`) do not shadow a local static.
+(def- xav-sdo-elf-def-hits ((syms vec) (hits list) (acc list)) -> list
+  (if (null hits) acc
+    (let ((i (car hits)))
+      (xav-sdo-elf-def-hits syms (cdr hits) (if (= (at (at syms i) 3) 0) acc (cons i acc))))))
+
 ;; Check one row against its ELF section and symbol in O(1) via vectors; returns "" or the reason.
 (def- xav-sdo-elf-row ((row vec) (secs vec) (nm map) (syms vec) (sm map) (a64 bool)) -> str
   (let* ((lbl (at row 0)) (sec (at row 1)) (fs (at row 4)) (tls (has fs "tls")) (zero (has fs "zero"))
          (si (get-or nm sec -1)) (h (if (fx>= si 0) (at secs si) nil))
-         (hits (get-or sm (at row 6) nil)) (sym (if (and (pairp hits) (null (cdr hits))) (at syms (car hits)) nil)))
+         (hits (xav-sdo-elf-def-hits syms (get-or sm (at row 6) nil) nil)) (sym (if (and (pairp hits) (null (cdr hits))) (at syms (car hits)) nil)))
     (cond
       ((null h) (cat "static " lbl " section " sec " is missing"))
       ((not (= (at h 1) (if zero 8 1))) (cat "static " lbl " section " sec " has the wrong type (zero-fill must be SHT_NOBITS, data SHT_PROGBITS)"))
@@ -298,7 +304,7 @@
       (cond
         ((null sym) (vec nil seen "relocation references an out-of-range symbol" nil))
         ((null om)
-         (if (xav-sdo-other-rela-ok-p sym rt off code x64 ci ro-idx pt-idx eo-sm)
+         (if (or (xav-sdo-other-rela-ok-p sym rt off code x64 ci ro-idx pt-idx eo-sm) (and x64 (xav-v5-environ-rela-p sym rt add off code srows)))
            (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64 ci ro-idx pt-idx eo-sm cnt seen hi-m lo-m sites)
            (vec nil seen (cat "unrecognized or unauthorized .rela.text relocation (r_type " (str rt) ", sym '" (at sym 0)
                               "', shndx " (str (at sym 3)) ") at offset " (str off)) nil)))

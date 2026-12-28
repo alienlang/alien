@@ -94,7 +94,7 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
   - Unboxed 64-bit two's-complement integer (wrapping arithmetic, no BigInt promotion); by default all local variables, intermediate expressions, and return values are `i64` (with `u64` parameter/local annotations for explicit unsigned intent).
   - Integer literals must fit within signed 64-bit range (`-2^63 .. 2^63 - 1`, or full unsigned 64-bit `0x...` hex literals).
 - **Opt-in unboxed FP and portable `v128` SIMD (`--allow-fp-simd`, non-ISR leaves only):**
-  - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, and portable 128-bit `v128`/`f32x4`/`f64x2`/`u8x16`/`i16x8`/`i32x4`/`i64x2` SIMD locals across x86-64 (SSE/SSE2/SSSE3), AArch64 (ARMv8 NEON), and `wasm32-none` (SIMD128); see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction).
+  - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, and portable 128-bit `v128`/`f32x4`/`f64x2`/`u8x16`/`i16x8`/`i32x4`/`i64x2` SIMD locals across x86-64 (SSE/SSE2/SSSE3), AArch64 (ARMv8 NEON), and `wasm32-none` (SIMD128); see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction). On x86-64 ELF targets it also enables 512-bit [`v512` SIMD](#x86-64-v512-simd-avx-512-and-vnni).
 - **Borrowed byte slices (`(slice u8)` and `(slice u8 mut)`):**
   - Valid in parameter positions only (never stored in locals or returned).
   - `(slice u8)` is read-only: any `put*!`, `field-put!`, `mmio-put-*!`, or mutating `atomic-*!` form on it is rejected at expansion time.
@@ -301,7 +301,8 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
   - `--hidden` applies only to defined globals of the module (`STV_HIDDEN` / `N_PEXT`), leaving external `UND`
     imports linkable across separately compiled `.o` objects or static archives (`ar`).
   - Conservatively propagates synchronization effects (`sync`), preserves full ABI caller-saved register
-    clobbers (never IPRA-narrowed), forbids `(attrs isr)` on `extern-leaf` and forbids `(attrs isr)` leaves
+    clobbers (never IPRA-narrowed), accepts no attribute on `extern-leaf` except an
+    [AVX-512 contract](#x86-64-v512-simd-avx-512-and-vnni), forbids `(attrs isr)` leaves
     from calling external leaves, requires strict C/linker identifiers `[A-Za-z][A-Za-z0-9_]*`, rejects
     reserved namespaces (`rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `xfn:`, `alien_`, `xbx_`, `xjtbl_`,
     `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) plus post-`--sym-prefix` `xa_leafsig_` collisions and
@@ -728,6 +729,69 @@ For freestanding OS kernels and bare-metal HALs, Typed Alien-S exposes architect
       (set! tries (+ tries 1)))
     (return 0)))
 ```
+
+### x86-64 `v512` SIMD (AVX-512 and VNNI)
+
+With `--allow-fp-simd`, leaves for ELF x86-64 targets (`x86-64-linux`, `x86-64-linux-android`, `x86-64-none`) can use
+512-bit vectors. Every other target rejects them, and so does an `(attrs isr)` leaf.
+
+```lisp
+;; Dot product: full vectors with FMA, then one masked step for the last 1 to 15 elements.
+(def dot_avx512 ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32
+  (attrs avx512)
+  (let* ((acc f32x16 (v512-setzero-f32)) (i i64 0))
+    (while (<= (+ i 16) n)
+      (set! acc (v512-fmadd-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i) acc))
+      (set! i (+ i 16)))
+    (if (< i n)
+      (let ((k i64 (- (shl 1 (- n i)) 1)))
+        (set! acc (v512-fmadd-f32 (v512-maskz-loadu-f32 k a i) (v512-maskz-loadu-f32 k b i) acc))))
+    (return (v512-reduce-add-f32 acc))))
+
+(def dot ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32
+  (if (cpu-has-avx512) (return (call-leaf dot_avx512 a b n)))
+  (return (call-leaf dot_scalar a b n)))
+```
+
+- **Types:** `f32x16`, `f64x8`, and one integer type written `i32x16`, `i8x64` or `u8x64`. `v512` takes the type of its
+  initializer. Vectors are locals only: they cross calls through memory, not as parameters or results. A lane mask
+  (`mmask16`, `mmask8`, or 64 bits for bytes) is an `i64`, and bits above the lane count are ignored.
+- **CPU checks:** `(cpu-has-avx512)` is true when the CPU has AVX-512F, BW, DQ and VL with AVX2 and FMA, and the OS saves
+  that state. `(cpu-has-avx512-vnni)` also needs VNNI. The first check runs `cpuid` and caches the answer in private
+  `.bss` words. On Linux and Android, `ALIEN_NO_AVX512=1` in the environment turns both off; any other value has no
+  effect. `x86-64-none` has no environment.
+- **Guards:** each `v512` operation must sit where a check proved the feature on every path, or in a leaf marked
+  `(attrs avx512)` or `(attrs avx512-vnni)`. Calls to a marked leaf need the same proof, and `--emit-header` states the
+  requirement for C callers, which must check the CPU themselves. Other targets, and compiles without `--allow-fp-simd`,
+  refuse the attribute even on a leaf that has no `v512` operation.
+- **Other modules:** an import of a marked leaf states the same contract, as in
+  `(extern-leaf dot_avx512 ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32 (attrs avx512))`, and its calls need the same proof.
+  The contract is part of the `xa_leafsig_*` companion that `--emit-leaf-sigs` writes, so GNU ld refuses an import that
+  leaves it out. LLD ignores the companion on x86-64.
+- **Memory:** `v512-{loadu,load}-{f32,f64,i512}` as `(op p [i])`, and `v512-{storeu,store}-{f32,f64,i512}!` as
+  `(op p [i] v)`. The index counts elements of a typed slice or pointer, and bytes of a `u8` one. Slice bounds and NULL
+  pointers trap. The aligned names compile to the unaligned instruction, so a misaligned address does not fault.
+- **Masked memory:** `(v512-maskz-loadu-{f32,f64} k p [i])`, `(v512-maskz-loadu-i8 k p [i])` and
+  `(v512-mask-storeu-{f32,f64}! k p [i] v)`. Only lanes with a set bit are read or written, so a tail may end at the last
+  element of a slice or a page. The bounds check covers lanes up to the highest set bit, and an index whose byte offset
+  would overflow traps.
+- **Arithmetic:** `v512-{add,sub,mul,div,max,min}-f32`, `v512-{add,sub,mul}-f64`, `v512-{add,sub}-i32`,
+  `v512-{and,or,xor}-i512`, and `v512-fmadd-{f32,f64}` (`a * b + c`, rounded once). `max` and `min` return the second
+  operand for a NaN or two zeros, as `vmaxps` does.
+- **Other operations:** `v512-set1-{f32,f64,i32}`, `v512-setzero-{f32,f64,i512}`, `(v512-maskz-mov-f32 k v)`, and bit casts
+  `v512-cast-{f32,f64}->i512` and `v512-cast-i512->{f32,f64}`. `(v512-dpbusd-i32 acc a b)` adds four products of
+  unsigned `a` bytes and signed `b` bytes to each lane, without saturation.
+- **Reductions:** `v512-reduce-add-{f32,f64,i32}` and `v512-reduce-max-f32`. The FP sums add upper and lower halves, the
+  same order as GCC and Clang `_mm512_reduce_add_ps`. The `i32` sum wraps and is sign-extended.
+- **Registers:** 15 vectors fit in registers. More live vectors move to the stack, which costs a load or a store per use.
+  So does each vector that is live across a `call-leaf`, because the caller runs `vzeroupper` first.
+- **Verification:** `--verify-ir` proves the guard on each AVX-512 instruction again from the machine IR, and rejects a
+  512-bit value that stays in a register across `vzeroupper` or a call. It compares the CPU probe with the exact expected
+  instructions, and rejects any other use of its flag words, a flag word without the probe, and a static with its name.
+
+[`als_v512_simd_test.aln`](../tests/multi_target/alien_s/als_v512_simd_test.aln) compares every operation with scalar C at
+`-O1`, `-O2` and `-Os`, including tails that end at an unmapped page. It also ports the inner tiles of two
+`ext/ml` kernels: [feature interaction](../ext/ml/rt_interact_ops.h) and [HSTU attention](../ext/ml/rt_hstu_ops.h).
 
 ### AArch64 Intrinsics
 
@@ -1267,6 +1331,7 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
       rejects the image for the missing `_start`. Forging the signature companion and teaching the linker to alias
       the entry would hide the missing compiler form behind two unchecked claims, so the build does not do either.
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
-  - Wider SIMD (`v256`/`v512`) and standalone scalar `f16`/`bf16` types.
+  - 256-bit `v256`, standalone scalar `f16`/`bf16` types, and `v512` compares, permutes, gathers, shifts and
+    lane-width conversions. 512-bit vectors cover x86-64 only (see [`v512`](#x86-64-v512-simd-avx-512-and-vnni)).
   - `const-ptr-table` and `extern-object` on Mach-O (`aarch64-apple-*`), Windows, and `wasm32-none` targets (rejected fail-closed).
     [Windows](#windows-x64-objects) also rejects struct pointers, `:borrowed`, and checked array access.

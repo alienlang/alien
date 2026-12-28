@@ -648,8 +648,10 @@
          (a512 (not (fx= (fxand dmask 1) 0)))
          (a256 (not (fx= (fxand dmask 2) 0)))
          (dual (not (fx= dmask 0)))
-         (r0a (if (and dual fast-ra-p) nil
+         (r0c (if (and dual fast-ra-p) nil
                 (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
+         (r0a (if (or (null r0c) (not (xa-s3-v512-fn-p air-fn00))) r0c
+                (xa-s3-v512-ra r0c (lambda (f) (xa-be-x64-ra-remat-core f fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)) 0)))
          (wc-bid0 (if (or dual (null r0a) (not (xa-air-opt-loop-enabled-p air-fn00))
                           (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc)))
                     nil (xa-be-x64-wc-guard-ent-bid air-fn00 (nth 0 r0a))))
@@ -1493,7 +1495,7 @@
                 (xa-air-fn-attrs fn)))))))))
 ;; Single RA (+ optional remat) pass returning `(list air-fn mir ra)`.
 (def xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)
-  (let* ((mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns fn-lbl-map) air-fn ipra-m))
+  (let* ((mir0 (xa-s3-v512-ra-clobbers (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns fn-lbl-map) air-fn ipra-m) air-fn))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts-pgo (nth 0 mir0) target check-p (xa-pgo-project-fn-pgo fn-pgo air-fn))))
@@ -1501,7 +1503,7 @@
          (fn1 (if (null fn1a) nil (xa-air-l-r1w-fn fn1a))))
     (if (null fn1)
       (list air-fn mir0 ra0)
-      (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn1 target nogc-fns fn-lbl-map) fn1 ipra-m))
+      (let* ((mir1 (xa-s3-v512-ra-clobbers (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn1 target nogc-fns fn-lbl-map) fn1 ipra-m) fn1))
              (ra1 (xa-air-ra-allocate-opts-pgo (nth 0 mir1) target check-p (xa-pgo-project-fn-pgo fn-pgo fn1))))
         (cond
           ((xa-air-ra-remat-must-take-p air-fn)
@@ -1509,7 +1511,7 @@
                   (fn2 (if (null fn2a) nil (xa-air-l-r1w-fn fn2a))))
              (if (null fn2)
                (list fn1 mir1 ra1)
-               (let* ((mir2 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn2 target nogc-fns fn-lbl-map) fn2 ipra-m))
+               (let* ((mir2 (xa-s3-v512-ra-clobbers (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn2 target nogc-fns fn-lbl-map) fn2 ipra-m) fn2))
                       (ra2 (xa-air-ra-allocate-opts-pgo (nth 0 mir2) target check-p (xa-pgo-project-fn-pgo fn-pgo fn2))))
                  (list fn2 mir2 ra2)))))
           ((xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1))
@@ -2486,7 +2488,7 @@
   (and (fx>= op 79)
        (case op
          ((79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 181 184 185 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
-           249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 388 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 447 448 449 450 451 452 453 454)
+           249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 388 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 447 448 449 450 451 452 453 454 465 466 467 468)
           t)
          (else nil))))
 ;; True when non-control-flow instruction `ins` preserves `r11`, `b`, and `i` of tracked `(148 11 b i sc d)`.
