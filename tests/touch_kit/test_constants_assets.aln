@@ -411,12 +411,46 @@
                                                            (fx+ (check-theme-wcag "hc-light" (th/theme-high-contrast-light))
                                                                 (check-theme-wcag "hc-dark" (th/theme-high-contrast-dark))))))))))))))))
 
+;; Build a contrast test theme from bg/fg plus dark, light, and chip tokens for the other pairs.
+(def- contrast-test-theme ((bg i64) (fg i64) (dk i64) (lt i64) (chip i64)) -> th/ThemeTokens
+  (th/make-themetokens nil nil bg lt lt chip fg dk dk lt dk lt dk 96 192 320 128 256 384 240 320 192))
+
+;; An unmasked AND of whole colors once rejected opaque themes whose RGB channels shared bits, so
+;; pin that case, packed alpha outside 0..255, bits above RGBA, and a first-pair-only failure.
+(def- test-contrast-regressions () -> i64 !io
+  (let* ((dk (k/rgba-pack 8 8 8 255))
+         (lt (k/rgba-pack 255 255 255 255))
+         (gray-bg (k/rgba-pack 240 240 240 255))
+         (gray-fg (k/rgba-pack 110 110 110 255))
+         (hi 4294967296))
+    (fx+ (chk (and (not (fx= (fxand dk lt) 255))
+                   (th/theme-contrast-ok? (contrast-test-theme lt dk dk lt lt)))
+              "opaque theme with shared RGB bits passes")
+         (fx+ (chk (th/theme-contrast-ok?
+                     (contrast-test-theme (k/rgba-pack 255 255 255 -1) (k/rgba-pack 8 8 8 511)
+                                          (k/rgba-pack 8 8 8 -1) (k/rgba-pack 255 255 255 511) lt))
+                   "alpha 511 and -1 pack to opaque 255")
+              (fx+ (chk (and (not (th/theme-contrast-ok? (contrast-test-theme lt dk dk lt (k/rgba-pack 255 255 255 254))))
+                             (not (th/theme-contrast-ok? (contrast-test-theme lt dk dk lt (k/rgba-pack 255 255 255 256))))
+                             (not (th/theme-contrast-ok? (contrast-test-theme lt dk dk lt (k/rgba-pack 255 255 255 -256))))
+                             (not (th/theme-contrast-ok? (contrast-test-theme lt dk dk lt (fx+ (k/rgba-pack 255 255 255 0) hi)))))
+                        "alpha 254, 256, -256, and high-bit translucent chip all fail")
+                   (fx+ (chk (th/theme-contrast-ok?
+                               (contrast-test-theme (fx+ lt hi) (fx- dk hi) (fx+ dk (fx* 2 hi)) (fx- lt hi) (fx+ lt hi)))
+                             "positive and negative bits above RGBA don't leak into alpha")
+                        (chk (and (fx< (k/wcag-contrast-q8 gray-fg gray-bg) 1168)
+                                  (fx>= (k/wcag-contrast-q8 gray-fg lt) 1168)
+                                  (fx>= (k/wcag-contrast-q8 dk gray-bg) 1168)
+                                  (not (th/theme-contrast-ok? (contrast-test-theme gray-bg gray-fg dk lt lt))))
+                             "first-pair-only AA failure still rejects the theme")))))))
+
 ;; Entrypoint executing all protocol, icon, chrome, slider, and WCAG checks.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let ((fails (fx+ (test-protocol-constants)
                     (fx+ (test-icons-cross-check)
                          (fx+ (test-chrome-roles)
-                              (fx+ (test-slider-snap) (test-wcag-and-themes)))))))
+                              (fx+ (test-slider-snap)
+                                   (fx+ (test-wcag-and-themes) (test-contrast-regressions))))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_constants_assets (protocol + 27 icons + 11 chrome + slider + WCAG Q8)") 0)
       (progn (print-err (cat "[FAIL] test_constants_assets: " (str fails) " failures")) 1))))

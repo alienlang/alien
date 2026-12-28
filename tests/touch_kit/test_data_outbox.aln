@@ -98,6 +98,40 @@
               ev-dup0 ev-keep1 ev-keep1024 ev-retry0 (fx= (kd/outbox-acked-count ev1) 1024))
          "pure OutboxState O(1) enqueue/ack, FIFO drain, 256 cap, 1024 eviction")))
 
+;; The empty-pending shortcut skips only a lookup that can't hit, so check a fresh queue, an empty
+;; queue that still remembers an ack, and empty states whose capacity or input must still reject.
+(def- test-empty-outbox-enqueue () -> i64 !io
+  (let* ((ob0 (kd/outbox-init))
+         (r1 (kd/outbox-enqueue ob0 "first" 7 42 "del" "payload"))
+         (fresh-ok (match r1
+                     ((kd/OutboxOk ob op)
+                      (and (fx= (kd/outboxop-seq op) 1) (fx= (kd/outboxop-table-id op) 7)
+                           (fx= (kd/outboxop-pk op) 42) (equal (kd/outboxop-op-kind op) "del")
+                           (fx= (kd/outboxstate-pend-head ob) 1) (fx= (kd/outboxstate-pend-tail ob) 1)
+                           (fx= (kd/outboxstate-next-seq ob) 2) (fx= (kd/outbox-pending-count ob) 1)
+                           (fx= (len (kd/outbox-drain ob)) 1)))
+                     (_ nil)))
+         (ob1 (match r1 ((kd/OutboxOk x _) x) (_ ob0)))
+         (empty-acked (match (kd/outbox-ack ob1 "first") ((kd/OutboxAckOk x _) x) (_ ob1)))
+         (dup-acked (match (kd/outbox-enqueue empty-acked "first" 7 42 "put" "x") ((kd/OutboxDup _) t) (_ nil)))
+         (after-ack-ok (match (kd/outbox-enqueue empty-acked "second" 7 43 "put" "y")
+                         ((kd/OutboxOk ob op)
+                          (and (fx= (kd/outboxop-seq op) 2) (fx= (kd/outboxstate-pend-head ob) 2)
+                               (fx= (kd/outboxstate-pend-tail ob) 2) (fx= (kd/outboxstate-next-seq ob) 3)
+                               (fx= (kd/outbox-acked-count ob) 1) (kd/outbox-is-acked? ob "first")))
+                         (_ nil)))
+         (no-cap (kd/make-outboxstate (map) (map) 0 0 1 0 (map) (map) 1 1 1024))
+         (tiny (kd/outbox-init-caps 0 0))
+         (tiny-ok (match (kd/outbox-enqueue tiny "only" 1 1 "put" "v")
+                    ((kd/OutboxOk ob _)
+                     (match (kd/outbox-enqueue ob "next" 1 2 "put" "v") ((kd/OutboxFull _) t) (_ nil)))
+                    (_ nil))))
+    (chk (and fresh-ok (fx= (kd/outbox-pending-count empty-acked) 0) dup-acked after-ack-ok tiny-ok
+              (match (kd/outbox-enqueue no-cap "" 1 1 "put" "v") ((kd/OutboxErr _ _) t) (_ nil))
+              (match (kd/outbox-enqueue no-cap "x" 1 1 "drop" "v") ((kd/OutboxErr _ _) t) (_ nil))
+              (match (kd/outbox-enqueue no-cap "x" 1 1 "put" "v") ((kd/OutboxFull _) t) (_ nil)))
+         "empty outbox enqueue keeps validation, acked dedup, capacity, and FIFO state")))
+
 ;; Run one n-churn scaling trial keeping live unacked anchor-0 and returning elapsed nanoseconds.
 (def- run-scale-trial ((n i64)) -> (pair bool i64) !io
   (let* ((t0 (sys-time-ns))
@@ -231,9 +265,10 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((fails (fx+ (test-pure-query)
                     (fx+ (test-pure-outbox)
-                         (fx+ (test-o1-scaling)
-                              (fx+ (test-out-of-order-ack-and-reopen)
-                                   (test-caps-boundary-and-data-demo)))))))
+                         (fx+ (test-empty-outbox-enqueue)
+                              (fx+ (test-o1-scaling)
+                                   (fx+ (test-out-of-order-ack-and-reopen)
+                                        (test-caps-boundary-and-data-demo))))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_data_outbox (pure --caps none + O(1) scaling + OOO ACK reopen + data_demo)") 0)
       (progn (print-err (cat "[FAIL] test_data_outbox: " (str fails) " failures")) 1))))

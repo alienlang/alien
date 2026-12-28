@@ -59,38 +59,33 @@
   ;; Strict core-compatible https:// validator delegating directly to touch_kit.kernel/kit-https-url-valid?.
   (def device-https-url-valid? ((s str)) -> bool (k/kit-https-url-valid? s))
 
-  ;; Validate a secure_store key matching [A-Za-z0-9._-]{1,64}.
+  ;; Validate a secure_store key matching [A-Za-z0-9._-]{1,64} (51-bit mask over [45..95] + [97..122]).
   (def- key-chars-ok? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
-        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
-                (and (fx>= b 97) (fx<= b 122)) (fx= b 46) (fx= b 95) (fx= b 45))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 45) (fx<= b 95) (not (fx= (fxand (fxshr 1196268649979899 (fx- b 45)) 1) 0))))
           (key-chars-ok? s (fx+ i 1) n) nil))))
 
   ;; Return true iff key conforms to [A-Za-z0-9._-]{1,64}.
   (def device-secure-key-valid? ((key str)) -> bool
     (let ((n (len key))) (and (fx>= n 1) (fx<= n 64) (key-chars-ok? key 0 n))))
 
-  ;; True iff byte b is a UTF-8 continuation byte (0x80..0xBF).
-  (def- utf8-cont? ((b i64)) -> bool (fx= (fxand b 192) 128))
-
   ;; Return byte length (2..4) of a valid RFC 3629 UTF-8 sequence at i, or 0 on overlong/surrogate/invalid bytes.
   (def- utf8-seq-len ((s str) (i i64) (n i64)) -> i64
-    (let ((b0 (byte s i)))
+    (let ((b0 (byte s i)) (rem (fx- n i)))
       (cond
-        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (utf8-cont? (byte s (fx+ i 1)))) 2)
-        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
-         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
-           (if (and (utf8-cont? b1) (utf8-cont? b2)
-                    (or (not (fx= b0 224)) (fx>= b1 160))
-                    (or (not (fx= b0 237)) (fx<= b1 159)))
-             3 0)))
-        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
-         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
-           (if (and (utf8-cont? b1) (utf8-cont? b2) (utf8-cont? b3)
-                    (or (not (fx= b0 240)) (fx>= b1 144))
-                    (or (not (fx= b0 244)) (fx<= b1 143)))
-             4 0)))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx>= rem 2) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) 2)
+        ((and (fx>= b0 224) (fx<= b0 239) (fx>= rem 3))
+         (let ((b1 (byte s (fx+ i 1))))
+           (if (and (fx= (fxor (fxand b1 192) (fxshl (fxand (byte s (fx+ i 2)) 192) 8)) 32896)
+                    (or (not (fx= b0 224)) (fx>= b1 160)) (or (not (fx= b0 237)) (fx<= b1 159))) 3 0)))
+        ((and (fx>= b0 240) (fx<= b0 244) (fx>= rem 4))
+         (let ((b1 (byte s (fx+ i 1))))
+           (if (and (fx= (fxor (fxand b1 192)
+                               (fxor (fxshl (fxand (byte s (fx+ i 2)) 192) 8)
+                                     (fxshl (fxand (byte s (fx+ i 3)) 192) 16))) 8421504)
+                    (or (not (fx= b0 240)) (fx>= b1 144)) (or (not (fx= b0 244)) (fx<= b1 143))) 4 0)))
         (t 0))))
 
   ;; Bulk-copy s[i..end) onto affine !strbuf without allocating a temporary slice.
@@ -111,11 +106,15 @@
              (strbuf-push-byte! (strbuf-push-byte! sb 92) (case b (9 116) (10 110) (13 114) (else b)))))
           (t nil)))))
 
-  ;; Return the first index at or after i holding a control, DEL, quote, backslash, or non-ASCII byte, else n.
+  ;; Return first index >= i holding control, DEL, quote, backslash, or non-ASCII (inline 4-byte SWAR).
   (def- plain-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((b (byte s i)))
-        (if (or (fx> (fxand (fx- b 32) 255) 94) (fx= b 34) (fx= b 92)) i (plain-end s (fx+ i 1) n)))))
+    (cond
+      ((fx>= i n) n)
+      ((and (fx<= (fx+ i 4) n)
+            (let* ((w (bytes-u32-at s i)) (m1 16843009) (x1 (fxxor w 572662306)) (x2 (fxxor w 1549556828)))
+              (fx= (fxand (fxor (fxor w (fx+ w m1)) (fxor (fxxor -1 (fx+ w 1616928864)) (fxor (fx- x1 m1) (fx- x2 m1)))) 2155905152) 0)))
+       (plain-end s (fx+ i 4) n))
+      (t (let ((b (byte s i))) (if (or (fx> (fxand (fx- b 32) 255) 94) (fx= b 34) (fx= b 92)) i (plain-end s (fx+ i 1) n))))))
 
   ;; Escape field s into a JSON string body (without outer quotes), s itself when plain, or nil on forbidden bytes.
   (def- esc-field ((s str) (multi bool)) -> (? str)
@@ -124,19 +123,25 @@
         (let (((sb !strbuf) (strbuf-new (fx+ n 16))))
           (if (fx< i 16) (esc-field-loop s 0 n multi sb) (esc-field-loop s i n multi (sb-push-run! sb s 0 i)))))))
 
-  ;; Return true iff string s contains a NUL byte (0x00).
+  ;; Return true iff string s contains a NUL byte (0x00) using 4-byte SWAR scan.
   (def- has-nul? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul? s (fx+ i 1) n))))
+    (cond
+      ((fx>= i n) nil)
+      ((and (fx<= (fx+ i 4) n) (let ((w (bytes-u32-at s i))) (fx= (fxand (fxand (fx- w 16843009) (fxxor -1 w)) 2155905152) 0)))
+       (has-nul? s (fx+ i 4) n))
+      ((fx= (byte s i) 0) t) (t (has-nul? s (fx+ i 1) n))))
 
   ;; Check post-escape JSON body against AM_NATIVE_EFF_BODY_MAX (8192 B) before emitting AM_EFF_NATIVE.
-  (def- emit-native ((svc str) (body str)) -> DeviceResult
-    (if (fx> (len body) (p/AM-NATIVE-EFF-BODY-MAX))
+  (def- emit-full ((full str) (hdr-len i64)) -> DeviceResult
+    (if (fx> (fx- (len full) hdr-len) (p/AM-NATIVE-EFF-BODY-MAX))
       (DeviceErr (PayloadTooLarge) (p/AM-ERR-PAYLOAD-TOO-LARGE) "native effect body exceeds 8192 bytes")
-      (DeviceOk (ui/make-effect 0 (p/AM-EFF-NATIVE) (cat svc "\n" body)))))
+      (DeviceOk (ui/make-effect 0 (p/AM-EFF-NATIVE) full))))
 
-  ;; Build a capability-denied or invalid-input DeviceErr.
-  (def- err-cap ((msg str)) -> DeviceResult (DeviceErr (CapDenied) (p/AM-ERR-CAP-DENIED) msg))
-  (def- err-inv ((msg str)) -> DeviceResult (DeviceErr (InvalidInput) (p/AM-ERR-INVALID) msg))
+  ;; Build a capability-denied or invalid-input DeviceErr (1 copy each at -Os).
+  (def- err-cap ((msg str)) -> DeviceResult
+    (if (fx< (len msg) 0) (err-cap msg) (DeviceErr (CapDenied) (p/AM-ERR-CAP-DENIED) msg)))
+  (def- err-inv ((msg str)) -> DeviceResult
+    (if (fx< (len msg) 0) (err-inv msg) (DeviceErr (InvalidInput) (p/AM-ERR-INVALID) msg)))
 
   ;; Append one JSON string key-value entry to sb with optional leading comma.
   (def- sb-kv! ((sb !strbuf) (key str) (val str) (comma bool)) -> !strbuf
@@ -154,23 +159,23 @@
 
   ;; Build a native.share effect omitting empty optional fields and requiring at least text or url.
   (def device-share ((caps KitCapSet) (title str) (text str) (url str)) -> DeviceResult
-    (let ((ht (fx> (len title) 0)) (hx (fx> (len text) 0)) (hu (fx> (len url) 0)))
+    (let* ((nt (len title)) (nx (len text)) (ht (fx> nt 0)) (hx (fx> nx 0)) (hu (fx> (len url) 0)))
       (cond
         ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-SHARE))) (err-cap "share cap denied"))
         ((and (not hx) (not hu)) (err-inv "share requires text or url"))
-        ((and ht (fx> (len title) 120)) (err-inv "share title exceeds 120 bytes"))
-        ((and hx (fx> (len text) 1024)) (err-inv "share text exceeds 1024 bytes"))
+        ((fx> nt 120) (err-inv "share title exceeds 120 bytes"))
+        ((fx> nx 1024) (err-inv "share text exceeds 1024 bytes"))
         ((and hu (not (device-https-url-valid? url))) (err-inv "invalid share url"))
         (t
          (let ((et (if ht (esc-field title nil) ""))
                (ex (if hx (esc-field text t) "")))
            (if (or (null et) (null ex))
              (err-inv "forbidden control byte in share field")
-             (let* (((s0 !strbuf) (strbuf-push-byte! (strbuf-new 256) 123))
+             (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "native.share\n{"))
                     ((s1 !strbuf) (if ht (sb-kv! s0 "title" et nil) s0))
                     ((s2 !strbuf) (if hx (sb-kv! s1 "text" ex ht) s1))
                     ((s3 !strbuf) (if hu (sb-kv! s2 "url" url (or ht hx)) s2)))
-               (emit-native "native.share" (strbuf-to-str (strbuf-push-byte! s3 125))))))))))
+               (emit-full (strbuf-to-str (strbuf-push-byte! s3 125)) 13))))))))
 
   ;; Build a native.clipboard effect with ONLY key "text" (1..7800 B decoded, <= 8192 B post-escape).
   (def device-clipboard-write ((caps KitCapSet) (text str)) -> DeviceResult
@@ -183,48 +188,48 @@
          (let ((ex (esc-field text t)))
            (if (null ex)
              (err-inv "forbidden control byte in clipboard text")
-             (emit-native "native.clipboard" (cat "{\"text\":\"" ex "\"}"))))))))
+             (emit-full (cat "native.clipboard\n{\"text\":\"" ex "\"}") 17)))))))
 
   ;; Build a native.open_url effect for a validated https:// URL (<= 2048 B).
   (def device-open-url ((caps KitCapSet) (url str)) -> DeviceResult
     (cond
       ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-OPEN-URL))) (err-cap "open_url cap denied"))
       ((not (device-https-url-valid? url)) (err-inv "invalid https url"))
-      (t (emit-native "native.open_url" (cat "{\"url\":\"" url "\"}")))))
+      (t (emit-full (cat "native.open_url\n{\"url\":\"" url "\"}") 16))))
 
   ;; Build a touch_kit.notify effect with string-valued title, body, and ASCII decimal delay_s (0..86400).
   (def device-notify ((caps KitCapSet) (title str) (body-text str) (delay-s i64)) -> DeviceResult
-    (cond
-      ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-NOTIFY))) (err-cap "notify cap denied"))
-      ((or (fx< (len title) 1) (fx> (len title) 96)) (err-inv "notify title must be 1..96 bytes"))
-      ((or (fx< (len body-text) 1) (fx> (len body-text) 256)) (err-inv "notify body must be 1..256 bytes"))
-      ((or (fx< delay-s 0) (fx> delay-s 86400)) (err-inv "notify delay_s must be 0..86400"))
-      (t
-       (let ((et (esc-field title nil)) (eb (esc-field body-text t)))
-         (if (or (null et) (null eb))
-           (err-inv "forbidden control byte in notify field")
-           (emit-native "touch_kit.notify"
-             (cat "{\"title\":\"" et "\",\"body\":\"" eb "\",\"delay_s\":\"" (str delay-s) "\"}")))))))
+    (let ((nt (len title)) (nb (len body-text)))
+      (cond
+        ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-NOTIFY))) (err-cap "notify cap denied"))
+        ((or (fx< nt 1) (fx> nt 96)) (err-inv "notify title must be 1..96 bytes"))
+        ((or (fx< nb 1) (fx> nb 256)) (err-inv "notify body must be 1..256 bytes"))
+        ((or (fx< delay-s 0) (fx> delay-s 86400)) (err-inv "notify delay_s must be 0..86400"))
+        (t
+         (let ((et (esc-field title nil)) (eb (esc-field body-text t)))
+           (if (or (null et) (null eb))
+             (err-inv "forbidden control byte in notify field")
+             (emit-full (cat "touch_kit.notify\n{\"title\":\"" et "\",\"body\":\"" eb "\",\"delay_s\":\"" (str delay-s) "\"}") 17)))))))
 
   ;; Build a write-only touch_kit.secure_store "set" effect (key [A-Za-z0-9._-]{1,64}, val 1..2048 B).
   (def device-secure-set ((caps KitCapSet) (key str) (val str)) -> DeviceResult
-    (cond
-      ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-SECURE-STORE))) (err-cap "secure_store cap denied"))
-      ((not (device-secure-key-valid? key)) (err-inv "invalid secure_store key"))
-      ((or (fx< (len val) 1) (fx> (len val) 2048)) (err-inv "secure_store val must be 1..2048 bytes"))
-      (t
-       (let ((ev (esc-field val t)))
-         (if (null ev)
-           (err-inv "forbidden control byte in secure_store val")
-           (emit-native "touch_kit.secure_store"
-             (cat "{\"op\":\"set\",\"key\":\"" key "\",\"val\":\"" ev "\"}")))))))
+    (let ((nv (len val)))
+      (cond
+        ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-SECURE-STORE))) (err-cap "secure_store cap denied"))
+        ((not (device-secure-key-valid? key)) (err-inv "invalid secure_store key"))
+        ((or (fx< nv 1) (fx> nv 2048)) (err-inv "secure_store val must be 1..2048 bytes"))
+        (t
+         (let ((ev (esc-field val t)))
+           (if (null ev)
+             (err-inv "forbidden control byte in secure_store val")
+             (emit-full (cat "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"" key "\",\"val\":\"" ev "\"}") 23)))))))
 
   ;; Build a touch_kit.secure_store key-only op ("exists" or "delete"; no plaintext "get").
   (def- secure-key-op ((caps KitCapSet) (op str) (key str)) -> DeviceResult
     (cond
       ((not (device-cap-allowed? caps (p/AM-CAP-NATIVE) (KIT-CAP-SECURE-STORE))) (err-cap "secure_store cap denied"))
       ((not (device-secure-key-valid? key)) (err-inv "invalid secure_store key"))
-      (t (emit-native "touch_kit.secure_store" (cat "{\"op\":\"" op "\",\"key\":\"" key "\"}")))))
+      (t (emit-full (cat "touch_kit.secure_store\n{\"op\":\"" op "\",\"key\":\"" key "\"}") 23))))
 
   ;; Build a touch_kit.secure_store "exists" effect (write-only / existence-checked vault).
   (def device-secure-exists ((caps KitCapSet) (key str)) -> DeviceResult (secure-key-op caps "exists" key))

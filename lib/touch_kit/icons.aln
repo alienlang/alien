@@ -4,6 +4,7 @@
 (module touch_kit.icons
   (import touch.proto_ids :as p)
   (import touch.ui :as ui)
+  (import result :as res)
   (export IconId
           IconAlbums IconBookmark IconCamera IconExpand IconFeed IconHeart IconHeartFill
           IconMoon IconPin IconRefresh IconShare IconSparkles IconStudio IconSun IconVerified IconWorlds
@@ -133,12 +134,15 @@
 
   ;; Build an icon node from an already validated wire asset ID.
   (def- icon-node ((key i64) (asset str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
-    (let* ((safe-sz (p/am-clamp-i64 size-q4 16 (p/AM-Q4-COORD-MAX)))
-           (st (ui/style-with-size (ui/default-style) safe-sz safe-sz))
-           (n0 (ui/vnode-set-i32 (ui/v-image key st asset) (p/AM-PROP-FG-RGBA) tint-rgba)))
-      (if (fx> (len a11y-label) 0)
-        (ui/vnode-set-str n0 (p/AM-PROP-A11Y-LABEL) a11y-label)
-        n0)))
+    (let* ((sz (p/am-clamp-i64 size-q4 16 (p/AM-Q4-COORD-MAX)))
+           (st (ui/make-style sz sz 0 0 (p/AM-Q4-COORD-MAX) (p/AM-Q4-COORD-MAX)
+                              0 1 -1 0 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START) 255))
+           (p0 (ui/make-propstr (p/AM-PROP-ASSET-ID) asset))
+           (ps (if (fx> (len a11y-label) 0)
+                 (list p0 (ui/make-propstr (p/AM-PROP-A11Y-LABEL) a11y-label))
+                 (list p0))))
+      (ui/make-vnode (p/AM-VIEW-IMAGE) key st (list (ui/make-propi32 (p/AM-PROP-FG-RGBA) tint-rgba))
+                     ps nil nil (res/None) (res/None))))
 
   ;; Build an AM_VIEW_IMAGE icon node carrying "icon:<name>" on AM_PROP_ASSET_ID.
   (def kit-icon-by-name ((key i64) (name str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode

@@ -261,75 +261,65 @@
   ;; Build a native top navigation bar carrying chrome:nav and AM_EV_TAP back/action buttons.
   (def kit-app-bar ((key i64) (th th/ThemeTokens) (title str) (back-hid i64)
                     (action-icon (res/Option ic/IconId)) (action-hid i64)) -> ui/VNode
-    (let* ((bar-st (ui/style-with-align (ui/style-with-justify
-                     (ui/style-with-pad (ui/style-with-size (ui/default-style) -1 832) 96 192 96 192)
-                     (p/AM-JUSTIFY-BETWEEN)) (p/AM-ALIGN-CENTER)))
-           (btn-st (ui/style-with-align (ui/style-with-justify (ui/style-with-size (ui/default-style) 704 704)
-                     (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER)))
-           (back-n (if (fx= back-hid 0) (ui/v-box (fx+ key 1) (ui/style-with-size (ui/default-style) 704 16) nil)
-                     (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-button (fx+ key 1) btn-st "Back" back-hid)
-                       (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)) (p/AM-PROP-FG-RGBA) (th/themetokens-fg th))
-                       (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN))))
+    (let* ((bar-st (th/kit-style -1 832 0 0 96 192 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-BETWEEN)))
+           (btn-st (th/kit-style 704 704 0 0 0 0 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-CENTER)))
+           (sp-st (th/kit-style 704 16 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)))
+           (back-n (if (fx= back-hid 0) (th/kit-vnode (p/AM-VIEW-BOX) (fx+ key 1) sp-st nil nil nil nil)
+                     (th/kit-vnode (p/AM-VIEW-BUTTON) (fx+ key 1) btn-st
+                       (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-chip th) (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-fg th) nil))
+                       (th/kit-ps (p/AM-PROP-TEXT) "Back" (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN) nil))
+                       (th/kit-eb (p/AM-EV-TAP) back-hid nil) nil)))
            (act-n (match action-icon
-                    ((res/None) (ui/v-box (fx+ key 3) (ui/style-with-size (ui/default-style) 704 16) nil))
+                    ((res/None) (th/kit-vnode (p/AM-VIEW-BOX) (fx+ key 3) sp-st nil nil nil nil))
                     ((res/Some ico)
-                     (ui/vnode-bind (ui/vnode-set-str (ui/vnode-set-i32
-                       (ui/v-box (fx+ key 3) btn-st (list (ic/kit-icon (fx+ key 4) ico 320 (th/themetokens-fg th) "")))
-                       (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)) (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN))
-                       (p/AM-EV-TAP) action-hid)))))
-      (ui/vnode-set-str (ui/vnode-set-i32
-        (ui/v-hstack key bar-st (list back-n (th/kit-text-title (fx+ key 2) th title) act-n))
-        (p/AM-PROP-BG-RGBA) (th/themetokens-surface th)) (p/AM-PROP-A11Y-ROLE) (th/CHROME-NAV))))
+                     (th/kit-vnode (p/AM-VIEW-BOX) (fx+ key 3) btn-st
+                       (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-chip th) nil)
+                       (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN) nil)
+                       (th/kit-eb (p/AM-EV-TAP) action-hid nil) (list (ic/kit-icon (fx+ key 4) ico 320 (th/themetokens-fg th) "")))))))
+      (th/kit-vnode (p/AM-VIEW-HSTACK) key bar-st (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-surface th) nil)
+        (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-NAV) nil) nil (list back-n (th/kit-text-title (fx+ key 2) th title) act-n))))
 
-  ;; Render TabItem descriptors into VNodes using chrome:tab_active on the selected tab.
-  (def- render-tabs ((th th/ThemeTokens) (items (list TabItem)) (acc (list ui/VNode))) -> (list ui/VNode)
+  ;; Render TabItem descriptors into VNodes sharing constant styles across all tabs.
+  (def- render-tabs ((th th/ThemeTokens) (items (list TabItem)) (pst ui/Style) (vst ui/Style) (dst ui/Style)
+                     (acc (list ui/VNode))) -> (list ui/VNode)
     (if (null items) (reverse acc)
       (let* ((it (car items)) (act (tabitem-active it)) (k0 (tabitem-key it))
              (fg (if act (th/themetokens-fg th) (th/themetokens-fg-muted th)))
-             (pst (ui/style-with-align (ui/style-with-justify (ui/style-with-size (ui/default-style) 896 448)
-                    (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER)))
-             (p0 (ui/v-box (fx+ k0 1) pst (list (ic/kit-icon (fx+ k0 2) (tabitem-icon it) 320 fg ""))))
-             (pill (if act (ui/vnode-set-str (ui/vnode-set-i32 p0 (p/AM-PROP-RADIUS-Q4) 224)
-                                             (p/AM-PROP-A11Y-ROLE) (th/CHROME-TAB-ACTIVE)) p0))
-             (lbl (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32
-                    (ui/v-text (fx+ k0 3) (ui/default-style) (tabitem-label it)) (p/AM-PROP-FG-RGBA) fg)
-                    (p/AM-PROP-FONT-SIZE-Q4) (th/themetokens-font-caption-q4 th))
-                    (p/AM-PROP-FONT-WEIGHT) (if act 700 500)))
-             (node (ui/vnode-bind (ui/v-vstack k0 (ui/style-with-align (ui/style-with-gap (ui/default-style) 48)
-                                                                       (p/AM-ALIGN-CENTER)) (list pill lbl))
-                                  (p/AM-EV-TAP) (tabitem-tap-hid it))))
-        (render-tabs th (cdr items) (cons node acc)))))
+             (pill (th/kit-vnode (p/AM-VIEW-BOX) (fx+ k0 1) pst (if act (th/kit-pi (p/AM-PROP-RADIUS-Q4) 224 nil) nil)
+                     (if act (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-TAB-ACTIVE) nil) nil)
+                     nil (list (ic/kit-icon (fx+ k0 2) (tabitem-icon it) 320 fg ""))))
+             (lbl (th/kit-vnode (p/AM-VIEW-TEXT) (fx+ k0 3) dst
+                    (th/kit-pi (p/AM-PROP-FG-RGBA) fg (th/kit-pi (p/AM-PROP-FONT-SIZE-Q4) (th/themetokens-font-caption-q4 th)
+                      (th/kit-pi (p/AM-PROP-FONT-WEIGHT) (if act 700 500) nil)))
+                    (th/kit-ps (p/AM-PROP-TEXT) (tabitem-label it) nil) nil nil))
+             (node (th/kit-vnode (p/AM-VIEW-VSTACK) k0 vst nil nil
+                     (th/kit-eb (p/AM-EV-TAP) (tabitem-tap-hid it) nil) (list pill lbl))))
+        (render-tabs th (cdr items) pst vst dst (cons node acc)))))
 
   ;; Build a native bottom tab bar carrying chrome:tabbar and chrome:tab_active on the selected tab.
   (def kit-tab-bar ((key i64) (th th/ThemeTokens) (items (list TabItem))) -> ui/VNode
-    (let ((st (ui/style-with-align (ui/style-with-justify
-                (ui/style-with-pad (ui/style-with-size (ui/default-style) -1 1024) 96 160 96 160)
-                (p/AM-JUSTIFY-AROUND)) (p/AM-ALIGN-CENTER))))
-      (ui/vnode-set-str (ui/vnode-set-i32 (ui/v-hstack key st (render-tabs th items nil))
-        (p/AM-PROP-BG-RGBA) (th/themetokens-surface th)) (p/AM-PROP-A11Y-ROLE) (th/CHROME-TABBAR))))
+    (th/kit-vnode (p/AM-VIEW-HSTACK) key (th/kit-style -1 1024 0 0 96 160 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-AROUND))
+      (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-surface th) nil) (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-TABBAR) nil) nil
+      (render-tabs th items (th/kit-style 896 448 0 0 0 0 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-CENTER))
+                   (th/kit-style -1 -1 0 48 0 0 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-START))
+                   (th/kit-style -1 -1 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)) nil)))
 
   ;; Build a screen container setting AM_PROP_NAV_TRANSITION (clamped 0..2) and themed chrome:root.
   (def kit-screen ((key i64) (th th/ThemeTokens) (transition i64) (children (list ui/VNode))) -> ui/VNode
-    (ui/vnode-set-i32 (th/kit-root-box key th children) (p/AM-PROP-NAV-TRANSITION) (p/am-clamp-i64 transition 0 2)))
+    (th/kit-vnode (p/AM-VIEW-VSTACK) key
+      (ui/make-style -1 -1 0 0 (p/AM-Q4-COORD-MAX) (p/AM-Q4-COORD-MAX) 1 1 -1 0 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START) 255)
+      (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-bg th)
+        (th/kit-pi (p/AM-PROP-CLIP) 1 (th/kit-pi (p/AM-PROP-NAV-TRANSITION) (p/am-clamp-i64 transition 0 2) nil)))
+      (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-ROOT) nil) nil children))
 
-  ;; Construct a bounded CollapseState via touch_kit.kernel/collapse-rebound.
+  ;; Collapsing header wrappers delegating directly to touch_kit.kernel.
   (def collapse-header-init ((exp-h i64) (col-h i64) (max-feed i64)) -> k/CollapseState
     (k/collapse-rebound (k/make-collapsestate 0 0 0 0 0 0 0) exp-h col-h max-feed))
-
-  ;; Step single-consumer collapsing header state directly via touch_kit.kernel/collapse-step.
   (def collapse-header-step ((st k/CollapseState) (delta-q4 i64)) -> k/CollapseStep (k/collapse-step st delta-q4))
-
-  ;; Rebound collapsing header geometry directly via touch_kit.kernel/collapse-rebound.
   (def collapse-header-rebound ((st k/CollapseState) (exp-h i64) (col-h i64) (max-feed i64)) -> k/CollapseState
     (k/collapse-rebound st exp-h col-h max-feed))
-
-  ;; Sync collapsing header state after a programmatic jump via touch_kit.kernel/collapse-sync-jump.
   (def collapse-header-sync-jump ((st k/CollapseState) (target-y i64) (expand bool)) -> k/CollapseState
     (k/collapse-sync-jump st target-y expand))
-
-  ;; Expand collapsing header explicitly via touch_kit.kernel/collapse-expand-explicit.
   (def collapse-header-expand ((st k/CollapseState)) -> k/CollapseState (k/collapse-expand-explicit st))
-
-  ;; Derive Mode-1 collapsing header offset from host scroll_y via touch_kit.kernel/collapse-from-scroll-y.
   (def collapse-header-from-scroll-y ((st k/CollapseState) (scroll-y i64)) -> k/CollapseState
     (k/collapse-from-scroll-y st scroll-y)))
