@@ -74,7 +74,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   request target, a missing asset, an unusable response from a handler and the like now give `HEAD` the status and fields
   of `GET` alone, over HTTP/1.1, HTTPS and HTTP/2, in MVC apps and in the development servers. Before, the text could be
   read as the start of the next HTTP/1.1 answer, and HTTP/2 clients gave up the stream. `acr_http`, refused `acr_ws`
-  upgrades and the HTTP endpoint of the warehouse no longer send a body for `HEAD` either.
+  upgrades and the HTTP endpoint of the warehouse no longer send a body for `HEAD` either. The warehouse and the Touch
+  DevTools server now also answer `HEAD` for a page with the status of `GET` instead of 404.
 - Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.
 - **ACR scheduler lock race fixed:** a worker that gave up its queue lock to drain its remote inbox went on without the
   lock when a thief had emptied the inbox first. It could then lose actors, damage its overflow list or release a lock
