@@ -2,43 +2,43 @@
 (module stats.sample
   (import result :as res)
   (import stats.num :as n)
-  (import ml.num :as ieee)
-  (export Moments moments-count moments-mean moments-m2 moments-m3 moments-m4 summarize merge-moments mean mean-m2
+  (export Moments moments-count moments-mean moments-m2 moments-m3 moments-m4 summarize merge-moments mean mean-m2 ordinary-m2
     variance stddev skewness kurtosis quantile percentile median pearson spearman sorted-sample rank-pairs sort-indices
     sort-indices-par spearman-par bootstrap-mean bootstrap-mean-par pearson-matrix pearson-matrix-par)
 
   ;; Stores a count, mean, and unnormalized second through fourth central moments.
   (struct Moments (count i64) (mean f64) (m2 f64) (m3 f64) (m4 f64))
 
-  ;; Computes the Welford/Pebay moment update using only the previous state.
-  (def- collect ((xs f64-vec) (i i64) (end i64) (mu f64) (s2 f64) (s3 f64) (s4 f64)) -> Moments
+  ;; Computes the Welford/Pebay moment update using only the previous state. k is i + 1 carried as a
+  ;; float, exact at any sample size a vector can hold, so no lane pays for a conversion.
+  (def- collect ((xs &f64-vec) (i i64) (end i64) (k f64) (mu f64) (s2 f64) (s3 f64) (s4 f64)) -> Moments
     (if (fx>= i end) (make-moments end mu s2 s3 s4)
-      (let* ((k (f64 (fx+ i 1))) (x (f64-vec-ref xs i))
-             (d (f64- x mu)) (u (f64/ d k)) (u2 (n/square u))
-             (w (f64* (f64* d u) (f64 i)))
+      (let* ((x (f64-vec-ref xs i))
+             (d (f64- x mu)) (u (f64/ d k)) (u2 (n/sq u))
+             (w (f64* (f64* d u) (f64- k 1.0)))
              (s4n (f64+ s4 (f64+ (f64* (f64* w u2) (f64+ (f64* k (f64- k 3.0)) 3.0))
                                  (f64- (f64* 6.0 (f64* u2 s2)) (f64* 4.0 (f64* u s3))))))
              (s3n (f64+ s3 (f64* u (f64- (f64* w (f64- k 2.0)) (f64* 3.0 s2))))))
-        (collect xs (fx+ i 1) end (f64+ mu u) (f64+ s2 w) s3n s4n))))
+        (collect xs (fx+ i 1) end (f64+ k 1.0) (f64+ mu u) (f64+ s2 w) s3n s4n))))
 
   ;; Rejects overflow or invalid user data before exposing accumulated moments.
   (def- checked-moments ((v Moments)) -> (res/Result Moments str)
-    (if (and (n/finite? (moments-mean v)) (n/finite? (moments-m2 v))
-             (n/finite? (moments-m3 v)) (n/finite? (moments-m4 v)))
+    (if (and (n/fin (moments-mean v)) (n/fin (moments-m2 v))
+             (n/fin (moments-m3 v)) (n/fin (moments-m4 v)))
       (res/Ok v) (res/Err "moments: non-finite input or central moment overflow")))
 
   ;; Scans the sample once. Start at the first observation to avoid 0 * overflow.
   (def summarize ((xs f64-vec)) -> (res/Result Moments str)
     (let ((size (f64-vec-len xs)))
       (if (fx= size 0) (res/Err "moments: empty sample")
-        (checked-moments (collect xs 1 size (f64-vec-ref xs 0) 0.0 0.0 0.0)))))
+        (checked-moments (collect xs 1 size 2.0 (f64-vec-ref xs 0) 0.0 0.0 0.0)))))
 
   ;; Verifies positive count, finite moments, and nonnegative even central moments to reject forged accumulators.
   (def- valid-moments? ((v Moments)) -> bool
-    (and (fx> (moments-count v) 0) (n/finite? (moments-mean v))
-         (n/finite? (moments-m2 v)) (not (f64< (moments-m2 v) 0.0))
-         (n/finite? (moments-m3 v))
-         (n/finite? (moments-m4 v)) (not (f64< (moments-m4 v) 0.0))))
+    (and (fx> (moments-count v) 0) (n/fin (moments-mean v))
+         (n/fin (moments-m2 v)) (not (f64< (moments-m2 v) 0.0))
+         (n/fin (moments-m3 v))
+         (n/fin (moments-m4 v)) (not (f64< (moments-m4 v) 0.0))))
 
   ;; Merges two validated accumulators, rejecting forged accumulators and counts outside the fixnum workspace.
   (def merge-moments ((a Moments) (b Moments)) -> (res/Result Moments str)
@@ -51,7 +51,7 @@
   (def- merge-checked ((a Moments) (b Moments)) -> (res/Result Moments str)
     (let* ((k (fx+ (moments-count a) (moments-count b))) (total (f64 k))
            (r (f64/ (f64 (moments-count a)) total)) (s (f64/ (f64 (moments-count b)) total))
-           (d (f64- (moments-mean b) (moments-mean a))) (d2 (n/square d))
+           (d (f64- (moments-mean b) (moments-mean a))) (d2 (n/sq d))
            (cross (f64* (f64 (moments-count a)) (f64* s d2)))
            (a2 (moments-m2 a)) (b2 (moments-m2 b)) (a3 (moments-m3 a)) (b3 (moments-m3 b))
            (m2 (f64+ (f64+ a2 b2) cross))
@@ -59,32 +59,32 @@
                                                 (f64* 3.0 (f64- (f64* r b2) (f64* s a2)))))))
            (m4 (f64+ (f64+ (moments-m4 a) (moments-m4 b))
                  (f64+ (f64* (f64* cross d2) (f64- 1.0 (f64* 3.0 (f64* r s))))
-                   (f64+ (f64* (f64* 6.0 d2) (f64+ (f64* (n/square r) b2) (f64* (n/square s) a2)))
+                   (f64+ (f64* (f64* 6.0 d2) (f64+ (f64* (n/sq r) b2) (f64* (n/sq s) a2)))
                      (f64* (f64* 4.0 d) (f64- (f64* r b3) (f64* s a3))))))))
       (checked-moments (make-moments k (f64+ (moments-mean a) (f64* s d)) m2 m3 m4))))
 
   ;; Accumulates just the mean, so a large fourth moment does not reject a finite average.
-  (def- mean-loop ((xs f64-vec) (i i64) (size i64) (mu f64)) -> f64
+  (def- mean-loop ((xs &f64-vec) (i i64) (size i64) (k f64) (mu f64)) -> f64
     (if (fx>= i size) mu
-      (let* ((x (f64-vec-ref xs i)) (k (f64 (fx+ i 1))) (d (f64- x mu))
-             (next (if (n/finite? d) (f64+ mu (f64/ d k))
+      (let* ((x (f64-vec-ref xs i)) (d (f64- x mu))
+             (next (if (n/fin d) (f64+ mu (f64/ d k))
                      (f64+ (f64* mu (f64- 1.0 (f64/ 1.0 k))) (f64/ x k)))))
-        (mean-loop xs (fx+ i 1) size next))))
+        (mean-loop xs (fx+ i 1) size (f64+ k 1.0) next))))
 
   ;; Returns the one-pass mean, rejecting empty or non-finite samples.
   (def mean ((xs f64-vec)) -> (res/Result f64 str)
     (if (fx= (f64-vec-len xs) 0) (res/Err "mean: empty sample")
-      (n/finite-result (mean-loop xs 1 (f64-vec-len xs) (f64-vec-ref xs 0)))))
+      (n/finite-result (mean-loop xs 1 (f64-vec-len xs) 2.0 (f64-vec-ref xs 0)))))
 
   ;; Accumulates Welford M2 without requiring higher moments to fit in f64.
-  (def- collect-m2 ((xs f64-vec) (i i64) (size i64) (mu f64) (m2 f64)) -> (pair f64 f64)
+  (def- collect-m2 ((xs &f64-vec) (i i64) (size i64) (mu f64) (m2 f64)) -> (pair f64 f64)
     (if (fx>= i size) (cons mu m2)
       (let* ((x (f64-vec-ref xs i)) (d (f64- x mu))
              (u (f64+ mu (f64/ d (f64 (fx+ i 1))))))
         (collect-m2 xs (fx+ i 1) size u (f64+ m2 (f64* d (f64- x u)))))))
 
   ;; Computes compensated two-pass sum of squared deviations 4-wide with zero divisions.
-  (def- sum-sq-dev ((xs f64-vec) (mu f64) (i i64) (size i64) (m2 f64) (corr f64)) -> (pair f64 f64)
+  (def- sum-sq-dev ((xs &f64-vec) (mu f64) (i i64) (size i64) (m2 f64) (corr f64)) -> (pair f64 f64)
     (cond
       ((fx<= (fx+ i 4) size)
        (let* ((d0 (f64- (f64-vec-ref xs i) mu)) (d1 (f64- (f64-vec-ref xs (fx+ i 1)) mu))
@@ -96,29 +96,45 @@
       (t (let ((d (f64- (f64-vec-ref xs i) mu)))
            (sum-sq-dev xs mu (fx+ i 1) size (f64+ m2 (f64* d d)) (f64+ corr d))))))
 
+  ;; The compensated mean and M2 of a sample of at least 16 lanes, or an empty error when the sum or
+  ;; the deviations leave the finite range. With ordinary set, those two numbers must also prove the
+  ;; largest lane lies between about 5e-91 and 2e90: no lane lies farther from the mean than the root
+  ;; of M2, and some lane lies at least the root of M2/n from it, so a mean and M2 well inside the
+  ;; range settle the question with orders of magnitude to spare over their rounding. That is ordinary
+  ;; data, and a first lane already outside the band skips the attempt, since the whole sample usually
+  ;; is. Extreme, tiny, constant-zero, and non-finite samples fail and keep their exact scan.
+  (def- mean-m2-fast ((xs f64-vec) (ordinary bool)) -> (res/Result (pair f64 f64) str)
+    (let* ((size (f64-vec-len xs))
+           (a (if (fx> size 0) (n/fmag (f64-vec-ref xs 0)) 0.0))
+           (s (if (and (fx>= size 16)
+                       (or (not ordinary) (and (f64< a 1e90) (or (f64= a 0.0) (f64> a 1e-90)))))
+                (f64-vec-sum xs) (f64/ 0.0 0.0))))
+      (if (not (n/fin s)) (res/Err "")
+        (let* ((dn (f64 size)) (mu0 (f64/ s dn))
+               (p (sum-sq-dev xs mu0 0 size 0.0 0.0))
+               (m2 (f64- (car p) (f64/ (f64* (cdr p) (cdr p)) dn)))
+               (mu (f64+ mu0 (f64/ (cdr p) dn))))
+          (if (and (n/fin mu) (n/fin m2) (not (f64< m2 0.0))
+                   (or (not ordinary)
+                       (and (f64< (n/fmag mu) 1e90) (f64< m2 1e180)
+                            (or (f64> (n/fmag mu) 1e-90) (f64> m2 (f64* dn 1e-180))))))
+            (res/Ok (cons mu m2)) (res/Err ""))))))
+
   ;; Returns just the central moments needed by variance and t-tests (internal kernel).
   (def mean-m2 ((xs f64-vec)) -> (res/Result (pair f64 f64) str)
     (let ((size (f64-vec-len xs)))
-      (cond
-        ((fx= size 0) (res/Err "moments: empty sample"))
-        ((fx>= size 16)
-         (let ((s (f64-vec-sum xs)))
-           (if (f64= (f64- s s) 0.0)
-             (let* ((dn (f64 size)) (mu0 (f64/ s dn))
-                    (p (sum-sq-dev xs mu0 0 size 0.0 0.0))
-                    (m2 (f64- (car p) (f64/ (f64* (cdr p) (cdr p)) dn)))
-                    (mu (f64+ mu0 (f64/ (cdr p) dn))))
-               (if (and (n/finite? mu) (n/finite? m2) (not (f64< m2 0.0)))
-                 (res/Ok (cons mu m2))
-                 (let ((v (collect-m2 xs 1 size (f64-vec-ref xs 0) 0.0)))
-                   (if (and (n/finite? (car v)) (n/finite? (cdr v))) (res/Ok v)
-                     (res/Err "moments: non-finite input or variance overflow")))))
-             (let ((v (collect-m2 xs 1 size (f64-vec-ref xs 0) 0.0)))
-               (if (and (n/finite? (car v)) (n/finite? (cdr v))) (res/Ok v)
-                 (res/Err "moments: non-finite input or variance overflow"))))))
-        (t (let ((v (collect-m2 xs 1 size (f64-vec-ref xs 0) 0.0)))
-             (if (and (n/finite? (car v)) (n/finite? (cdr v))) (res/Ok v)
-               (res/Err "moments: non-finite input or variance overflow")))))))
+      (if (fx= size 0) (res/Err "moments: empty sample")
+        (match (mean-m2-fast xs nil)
+          ((res/Ok v) (res/Ok v))
+          ((res/Err _)
+           (let ((v (collect-m2 xs 1 size (f64-vec-ref xs 0) 0.0)))
+             (if (and (n/fin (car v)) (n/fin (cdr v))) (res/Ok v)
+               (res/Err "moments: non-finite input or variance overflow"))))))))
+
+  ;; The compensated mean and M2 of ordinary data, as mean-m2-fast defines it, so a caller that would
+  ;; rescale by the largest lane can skip scanning for that lane (internal kernel).
+  (def ordinary-m2 ((xs f64-vec)) -> (res/Result (pair f64 f64) str)
+    (mean-m2-fast xs t))
 
   ;; Returns sample variance with a caller-selected degrees-of-freedom correction (0 or 1 typical).
   (def variance ((xs f64-vec) (ddof i64)) -> (res/Result f64 str)
@@ -131,7 +147,7 @@
   ;; Exact power-of-two scale keeping 4th central moments in range outside [1e-70, 1e70], else 1.0.
   (def- moment-scale ((m f64)) -> f64
     (cond
-      ((not (and (n/finite? m) (f64> m 0.0))) 1.0)
+      ((not (and (n/fin m) (f64> m 0.0))) 1.0)
       ((or (f64< m 1e-100) (f64> m 1e100)) (n/unit-scale m))
       ((or (f64< m 1e-70) (f64> m 1e70)) (n/scale2 1.0 (fx- 0 (n/pow2-exp m))))
       (t 1.0)))
@@ -140,12 +156,15 @@
   (def stddev ((xs f64-vec) (ddof i64)) -> (res/Result f64 str)
     (let ((size (f64-vec-len xs)))
       (if (or (fx< ddof 0) (fx<= size ddof)) (res/Err "variance: need 0 <= ddof < sample size")
-        (let ((s (n/unit-scale (n/max-abs xs))))
-          (if (f64= s 1.0)
-            (match (variance xs ddof) ((res/Ok x) (n/finite-result (f64sqrt x))) ((res/Err e) (res/Err e)))
-            (match (variance (f64-vec-scale xs s) ddof)
-              ((res/Ok x) (n/finite-result (f64/ (f64sqrt x) s)))
-              ((res/Err e) (res/Err e))))))))
+        (match (ordinary-m2 xs)
+          ((res/Ok p) (n/finite-result (f64sqrt (f64/ (cdr p) (f64 (fx- size ddof))))))
+          ((res/Err _)
+            (let ((s (n/unit-scale (n/max-abs xs))))
+              (if (f64= s 1.0)
+                (match (variance xs ddof) ((res/Ok x) (n/finite-result (f64sqrt x))) ((res/Err e) (res/Err e)))
+                (match (variance (f64-vec-scale xs s) ddof)
+                  ((res/Ok x) (n/finite-result (f64/ (f64sqrt x) s)))
+                  ((res/Err e) (res/Err e))))))))))
 
   ;; Returns the population standardized third moment (biased Fisher-Pearson skew).
   (def skewness ((xs f64-vec)) -> (res/Result f64 str)
@@ -205,7 +224,7 @@
 
   ;; Self-tail introselect engine: mode 0=dispatch, 1=Hoare 2-way partition, 2=3-way median-of-medians partition (O(1) stack).
   (def- select-go ((xs !f64-vec) (mode i64) (lo i64) (hi i64) (k i64) (budget i64)
-                   (pivot f64) (a i64) (i i64) (j i64) (held f64) (has-held bool)) -> !f64-vec
+                   (pivot f64) (a i64) (i i64) (j i64) (has-held bool)) -> !f64-vec
     (cond
       ((fx= mode 0)
        (let ((sz (fx- hi lo)))
@@ -213,12 +232,12 @@
            ((fx<= sz 16) (small-sort xs lo hi (fx+ lo 1)))
            ((fx> budget sz)
             (let ((p (med3 (f64-vec-ref xs lo) (f64-vec-ref xs (fx+ lo (fx/ sz 2))) (f64-vec-ref xs (fx- hi 1)))))
-              (select-go xs 1 lo hi k (fx- budget sz) p 0 lo (fx- hi 1) 0.0 nil)))
+              (select-go xs 1 lo hi k (fx- budget sz) p 0 lo (fx- hi 1) nil)))
            (t (let* ((groups (fx/ (fx+ sz 4) 5)) (mid (fx+ lo (fx/ groups 2)))
                      ((packed !f64-vec) (compact-medians xs lo hi lo))
-                     ((v !f64-vec) (select-go packed 0 lo (fx+ lo groups) mid 0 0.0 0 0 0 0.0 nil))
+                     ((v !f64-vec) (select-go packed 0 lo (fx+ lo groups) mid 0 0.0 0 0 0 nil))
                      (p (f64-vec-ref v mid)))
-                (select-go v 2 lo hi k 0 p lo lo hi 0.0 nil))))))
+                (select-go v 2 lo hi k 0 p lo lo hi nil))))))
       ((fx= mode 1)
        (cond
          ((fx>= i j)
@@ -226,34 +245,34 @@
                      ((fx= i lo) (fx+ lo 1))
                      ((and (not has-held) (not (f64> (f64-vec-ref xs i) pivot)) (fx< (fx+ i 1) hi)) (fx+ i 1))
                      (t i))))
-            (if (fx< k s) (select-go xs 0 lo s k budget 0.0 0 0 0 0.0 nil)
-              (select-go xs 0 s hi k budget 0.0 0 0 0 0.0 nil))))
+            (if (fx< k s) (select-go xs 0 lo s k budget 0.0 0 0 0 nil)
+              (select-go xs 0 s hi k budget 0.0 0 0 0 nil))))
          ((not has-held)
           (let ((x (f64-vec-ref xs i)))
-            (if (f64< x pivot) (select-go xs 1 lo hi k budget pivot 0 (fx+ i 1) j 0.0 nil)
+            (if (f64< x pivot) (select-go xs 1 lo hi k budget pivot 0 (fx+ i 1) j nil)
               (let ((y (f64-vec-ref xs j)))
-                (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) x t)
+                (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) t)
                   (select-go (f64-vec-set (f64-vec-set xs i y) j x)
-                    1 lo hi k budget pivot 0 (fx+ i 1) (fx- j 1) 0.0 nil))))))
+                    1 lo hi k budget pivot 0 (fx+ i 1) (fx- j 1) nil))))))
          (t
           (let ((y (f64-vec-ref xs j)))
-            (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) held t)
-              (let (((w !f64-vec) (f64-vec-set (f64-vec-set xs i y) j held)))
-                (select-go w 1 lo hi k budget pivot 0 (fx+ i 1) (fx- j 1) 0.0 nil)))))))
+            (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) t)
+              (let* ((x (f64-vec-ref xs i)) ((w !f64-vec) (f64-vec-set (f64-vec-set xs i y) j x)))
+                (select-go w 1 lo hi k budget pivot 0 (fx+ i 1) (fx- j 1) nil)))))))
       (t
        (if (fx>= i j)
-         (cond ((fx< k a) (select-go xs 0 lo a k 0 0.0 0 0 0 0.0 nil))
-           ((fx>= k j) (select-go xs 0 j hi k 0 0.0 0 0 0 0.0 nil))
+         (cond ((fx< k a) (select-go xs 0 lo a k 0 0.0 0 0 0 nil))
+           ((fx>= k j) (select-go xs 0 j hi k 0 0.0 0 0 0 nil))
            (t xs))
          (let ((x (f64-vec-ref xs i)))
            (cond
-             ((f64< x pivot) (select-go (swap-lane xs a i) 2 lo hi k 0 pivot (fx+ a 1) (fx+ i 1) j 0.0 nil))
-             ((f64> x pivot) (select-go (swap-lane xs i (fx- j 1)) 2 lo hi k 0 pivot a i (fx- j 1) 0.0 nil))
-             (t (select-go xs 2 lo hi k 0 pivot a (fx+ i 1) j 0.0 nil))))))))
+             ((f64< x pivot) (select-go (swap-lane xs a i) 2 lo hi k 0 pivot (fx+ a 1) (fx+ i 1) j nil))
+             ((f64> x pivot) (select-go (swap-lane xs i (fx- j 1)) 2 lo hi k 0 pivot a i (fx- j 1) nil))
+             (t (select-go xs 2 lo hi k 0 pivot a (fx+ i 1) j nil))))))))
 
   ;; Places the kth value via Hoare introselect with median-of-medians linear worst-case guarantee.
   (def- select ((xs !f64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !f64-vec
-    (select-go xs 0 lo hi k budget 0.0 0 0 0 0.0 nil))
+    (select-go xs 0 lo hi k budget 0.0 0 0 0 nil))
 
   ;; Scans the minimum of v[i..size) 4-wide (finds the k+1 order statistic with zero swaps after select k).
   (def- min-slice ((v f64-vec) (i i64) (size i64) (best f64)) -> f64
@@ -270,7 +289,7 @@
   ;; Computes the Hyndman-Fan type-7 quantile in a private copy of the sample.
   (def quantile ((xs f64-vec) (q f64)) -> (res/Result f64 str)
     (let ((size (f64-vec-len xs)))
-      (if (not (and (fx> size 0) (n/finite-vector? xs) (ieee/f64-ge q 0.0) (ieee/f64-le q 1.0)))
+      (if (not (and (fx> size 0) (n/finite-vector? xs) (n/fge q 0.0) (n/fle q 1.0)))
         (res/Err "quantile: need nonempty finite sample and q in [0,1]")
         (let* ((h (f64* q (f64 (fx- size 1)))) (k (f64->int h)) (frac (f64- h (f64 k)))
                ((copy !f64-vec) (f64-vec-scale xs 1.0))
@@ -281,7 +300,7 @@
 
   ;; Converts a percentile in [0,100] into a linearly interpolated quantile.
   (def percentile ((xs f64-vec) (pct f64)) -> (res/Result f64 str)
-    (if (and (ieee/f64-ge pct 0.0) (ieee/f64-le pct 100.0))
+    (if (and (n/fge pct 0.0) (n/fle pct 100.0))
       (quantile xs (f64/ pct 100.0)) (res/Err "percentile: need p in [0,100]")))
 
   ;; Returns the exact central order statistic or the midpoint of the central pair.
@@ -292,10 +311,10 @@
   (def- covariance ((xs f64-vec) (ys f64-vec) (i i64) (size i64)
                      (mx f64) (my f64) (vx f64) (vy f64) (xy f64)) -> f64
     (if (fx>= i size)
-      (if (and (f64> vx 0.0) (f64> vy 0.0) (n/finite? vx) (n/finite? vy))
+      (if (and (f64> vx 0.0) (f64> vy 0.0) (n/fin vx) (n/fin vy))
         (let ((r (f64/ (f64/ xy (f64sqrt vx)) (f64sqrt vy))))
-          (if (n/finite? r) (n/max-f -1.0 (n/min-f 1.0 r)) r))
-        (ieee/f64-nan))
+          (if (n/fin r) (n/fmax -1.0 (n/fmin 1.0 r)) r))
+        (f64/ 0.0 0.0))
       (let* ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i)) (dn (f64 (fx+ i 1)))
              (dx (f64- x mx)) (dy (f64- y my)) (ax (f64+ mx (f64/ dx dn))) (ay (f64+ my (f64/ dy dn))))
         (covariance xs ys (fx+ i 1) size ax ay (f64+ vx (f64* dx (f64- x ax)))
@@ -339,10 +358,10 @@
               (vxc (f64- vx (f64/ (f64* cx cx) dn)))
               (vyc (f64- vy (f64/ (f64* cy cy) dn)))
               (xyc (f64- xy (f64/ (f64* cx cy) dn))))
-         (if (and (f64> vxc 0.0) (f64> vyc 0.0) (n/finite? vxc) (n/finite? vyc))
+         (if (and (f64> vxc 0.0) (f64> vyc 0.0) (n/fin vxc) (n/fin vyc))
            (let ((r (f64/ (f64/ xyc (f64sqrt vxc)) (f64sqrt vyc))))
-             (if (n/finite? r) (n/max-f -1.0 (n/min-f 1.0 r)) r))
-           (ieee/f64-nan))))
+             (if (n/fin r) (n/fmax -1.0 (n/fmin 1.0 r)) r))
+           (f64/ 0.0 0.0))))
       (t (let ((dx (f64- (f64- (f64-vec-ref xs i) x0) mx)) (dy (f64- (f64- (f64-vec-ref ys i) y0) my)))
            (cov-fast xs ys x0 y0 mx my (fx+ i 1) size (f64+ vx (f64* dx dx)) (f64+ vy (f64* dy dy))
              (f64+ xy (f64* dx dy)) (f64+ cx dx) (f64+ cy dy))))))
@@ -355,7 +374,7 @@
 
   ;; Returns r clamped to [-1, 1] from the centered cross sum and both spreads.
   (defmacro spread-r (xy dx dy)
-    `(n/max-f -1.0 (n/min-f 1.0 (f64/ (f64/ ,xy ,dx) ,dy))))
+    `(n/fmax -1.0 (n/fmin 1.0 (f64/ (f64/ ,xy ,dx) ,dy))))
 
   ;; Returns Pearson's r; uses AVX2 dot/sum when finite, in-range, and well-conditioned,
   ;; falling back to power-of-two rescaling + shifted compensated pass for extreme, constant, or offset data.
@@ -371,9 +390,23 @@
           (pearson-scaled xs ys size))
         (res/Err "pearson: need equally sized samples of length at least two"))))
 
+  ;; The unit scale of a sample when its vectorized sum of squares already proves that scale is 1.0,
+  ;; and the exact maximum scan otherwise. The sum bounds the largest square from above and n times it
+  ;; from below, so a sum between n*1e-190 and 1e190 puts the largest lane five orders of magnitude
+  ;; inside [1e-100, 1e100], however the nonnegative sum is grouped. NaN, infinite, zero, tiny, and
+  ;; huge samples fail, and a first lane already outside the band skips the dot.
+  (def- unit-scale-vec ((v f64-vec)) -> f64
+    (let ((size (f64-vec-len v)))
+      (if (and (fx>= size 16)
+               (let ((q0 (n/sq (f64-vec-ref v 0))))
+                 (and (f64< q0 1e190) (or (f64= q0 0.0) (f64> q0 1e-190))))
+               (let ((q (f64-vec-dot v v)))
+                 (and (f64< q 1e190) (f64> q (f64/ (f64 size) 1e190)))))
+        1.0 (n/unit-scale (n/max-abs v)))))
+
   ;; Rescales each sample by an exact power of two so r stays defined for extreme, constant, or offset data.
   (def- pearson-scaled ((xs f64-vec) (ys f64-vec) (size i64)) -> (res/Result f64 str)
-    (let* ((sx (n/unit-scale (n/max-abs xs))) (sy (n/unit-scale (n/max-abs ys)))
+    (let* ((sx (unit-scale-vec xs)) (sy (unit-scale-vec ys))
            (x (if (f64= sx 1.0) xs (f64-vec-scale xs sx))) (y (if (f64= sy 1.0) ys (f64-vec-scale ys sy))))
       (if (fx>= size 16)
         (let* ((x0 (f64-vec-ref x 0)) (y0 (f64-vec-ref y 0))
@@ -578,11 +611,11 @@
       (order-breaks xs (fx+ i step) step cap (if (f64> (f64-vec-ref xs (fx- i 1)) (f64-vec-ref xs i)) (fx+ acc 1) acc))))
 
   ;; Returns a stable permutation of 0..len(xs)-1 ordered by xs[idx] (zero cons or boxed floats).
-  ;; From 8,192 lanes, about 64 sampled pairs decide whether xs looks ordered. If not, finite samples take the linear
+  ;; From 3,072 lanes, where the linear path starts to win, about 64 sampled pairs decide whether xs looks ordered. If not, finite samples take the linear
   ;; radix path. If so, a fully ordered sample returns at once. The rest merge (16-element insertion blocks, then
   ;; bottom-up passes), which is fast on nearly ordered runs and defines the order of small and non-finite samples.
   (def sort-indices ((xs &f64-vec)) -> i32-vec
-    (let* ((size (f64-vec-len xs)) (large (and (fx>= size 8192) (fx<= size 33554432)))
+    (let* ((size (f64-vec-len xs)) (large (and (fx>= size 3072) (fx<= size 33554432)))
            ((ord !i32-vec) (i32-vec-make size 0)))
       (cond
         ((and large (fx> (order-breaks xs 1 (fx/ size 64) 8 0) 8) (n/finite-vector? xs))
@@ -600,13 +633,19 @@
   (def- fill-rank ((ord i32-vec) (j i64) (end i64) (r f64) (v !f64-vec)) -> !f64-vec
     (if (fx= j end) v (fill-rank ord (fx+ j 1) end r (f64-vec-set v (i32-vec-ref ord j) r))))
 
-  ;; Scans tie runs over the sorted packed indices to produce midranks with zero list allocation.
+  ;; Scans tie runs over the sorted packed indices to produce midranks with zero list allocation. A value
+  ;; nobody ties with takes its own rank directly, which is most values in most samples, so the run
+  ;; machinery only runs where there is a run.
   (def- midranks ((xs &f64-vec) (ord i32-vec) (i i64) (size i64) (v !f64-vec)) -> f64-vec
-    (if (fx= i size) v
-      (let* ((val (f64-vec-ref xs (i32-vec-ref ord i)))
-             (end (tie-end xs ord val (fx+ i 1) size))
-             (r (f64+ (f64 (fx+ i 1)) (f64* 0.5 (f64 (fx- (fx- end i) 1))))))
-        (midranks xs ord end size (fill-rank ord i end r v)))))
+    (cond
+      ((fx= i size) v)
+      ((or (fx= (fx+ i 1) size)
+           (not (f64= (f64-vec-ref xs (i32-vec-ref ord (fx+ i 1))) (f64-vec-ref xs (i32-vec-ref ord i)))))
+       (midranks xs ord (fx+ i 1) size (f64-vec-set v (i32-vec-ref ord i) (f64 (fx+ i 1)))))
+      (t (let* ((val (f64-vec-ref xs (i32-vec-ref ord i)))
+                (end (tie-end xs ord val (fx+ i 1) size))
+                (r (f64+ (f64 (fx+ i 1)) (f64* 0.5 (f64 (fx- (fx- end i) 1))))))
+           (midranks xs ord end size (fill-rank ord i end r v))))))
 
   ;; Midranks of one sample: a stable index sort (merge or radix by size and order), then one tie-run scan.
   (def- ranks-of ((xs &f64-vec) (size i64)) -> f64-vec
@@ -750,7 +789,7 @@
   ;; Pass 1 for extreme-range xs: finds max |xs[draw]| across only this replicate's draws (never erases finite values).
   (def- boot-rep-max ((xs &f64-vec) (n0 i64) (lo i64) (hi i64) (c i64) (end i64) (mx f64)) -> f64
     (if (fx>= c end) mx
-      (let ((a (n/abs (f64-vec-ref xs (splitmix64-draw lo hi c n0)))))
+      (let ((a (n/fmag (f64-vec-ref xs (splitmix64-draw lo hi c n0)))))
         (boot-rep-max xs n0 lo hi (fx+ c 1) end (if (f64> a mx) a mx)))))
 
   ;; Pass 2 for extreme-range xs: sums this replicate scaled by its own exact power-of-two factor rsc.
@@ -851,24 +890,29 @@
              ((res/Err e) (res/Err e))
              ((res/Ok _) (pmat-check-cols cv st (fx+ j 1) cols)))))))
 
-  ;; Prepends the (sum, spread) pairs of columns j down to 0, the reductions pearson would otherwise redo for every
-  ;; pair that touches the column (identical calls, so identical bits). Below pearson's 16-lane fast path all spreads
-  ;; are zero.
-  (def- pmat-stats ((cv (vec f64-vec)) (rows i64) (j i64) (acc (list f64))) -> f64-vec
-    (cond
-      ((fx< rows 16) (n/fresh-f64 (fx+ (fx+ j j) 2)))
-      ((fx< j 0) (f64-vec-from-list acc))
-      (t (let* ((cj (vec-ref cv j)) (sj (f64-vec-sum cj)))
-           (pmat-stats cv rows (fx- j 1)
-             (cons sj (cons (dot-spread (f64-vec-dot cj cj) sj (f64/ sj (f64 rows))) acc)))))))
+  ;; Fills the (sum, spread) pairs of columns from j on, the reductions pearson would otherwise redo for every
+  ;; pair that touches the column (identical calls, so identical bits).
+  (def- pmat-stats-go ((cv (vec f64-vec)) (rows i64) (j i64) (cols i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j cols) out
+      (let* ((cj (vec-ref cv j)) (sj (f64-vec-sum cj))
+             ((w !f64-vec) (f64-vec-set out (fx+ j j) sj)))
+        (pmat-stats-go cv rows (fx+ j 1) cols
+          (f64-vec-set w (fx+ (fx+ j j) 1) (dot-spread (f64-vec-dot cj cj) sj (f64/ sj (f64 rows))))))))
 
-  ;; Computes upper-triangle correlations for column rows i in [ilo, ihi) into a flat f64-vec leaf.
-  ;; A pair whose columns both have a cached spread needs one cross dot; any other goes through pearson, with its
-  ;; error mapped to 0.0.
-  (def- pmat-pairs ((cv (vec f64-vec)) (st f64-vec) (cols i64) (i i64) (j i64) (ihi i64) (acc (list f64))) -> f64-vec
+  ;; The cached column reductions, or all zeros below pearson's 16-lane fast path, where every spread is zero.
+  (defmacro pmat-stats (cv rows cols)
+    `(let ((r# ,rows) (c# ,cols))
+       (if (fx< r# 16) (n/fresh-f64 (fx+ c# c#)) (pmat-stats-go ,cv r# 0 c# (n/fresh-f64 (fx+ c# c#))))))
+
+  ;; Computes upper-triangle correlations for column rows i in [ilo, ihi) straight into a flat buffer sized
+  ;; by the pair count, so a matrix of pairs never becomes a list of boxed floats. A pair whose columns
+  ;; both have a cached spread needs one cross dot; any other goes through pearson, with its error mapped
+  ;; to 0.0.
+  (def- pmat-pairs ((cv (vec f64-vec)) (st f64-vec) (cols i64) (i i64) (j i64) (ihi i64) (k i64) (out !f64-vec))
+    -> f64-vec
     (cond
-      ((fx>= i ihi) (f64-vec-from-list (reverse acc)))
-      ((fx>= j cols) (pmat-pairs cv st cols (fx+ i 1) (fx+ i 2) ihi acc))
+      ((fx>= i ihi) out)
+      ((fx>= j cols) (pmat-pairs cv st cols (fx+ i 1) (fx+ i 2) ihi k out))
       (t (let* ((x (vec-ref cv i)) (y (vec-ref cv j))
                 (dx (f64-vec-ref st (fx+ (fx+ i i) 1))) (dy (f64-vec-ref st (fx+ (fx+ j j) 1)))
                 (r (if (and (f64> dx 0.0) (f64> dy 0.0))
@@ -876,7 +920,7 @@
                                      (f64* (f64-vec-ref st (fx+ i i))
                                            (f64/ (f64-vec-ref st (fx+ j j)) (f64 (f64-vec-len x))))) dx dy)
                      (match (pearson x y) ((res/Ok v) v) ((res/Err _) 0.0)))))
-           (pmat-pairs cv st cols i (fx+ j 1) ihi (cons r acc))))))
+           (pmat-pairs cv st cols i (fx+ j 1) ihi (fx+ k 1) (f64-vec-set out k r))))))
 
   ;; Counts upper-triangle pairs (i, j) with ilo <= i < ihi and i < j < cols.
   (def- pmat-pair-count ((cols i64) (i i64) (ihi i64) (acc i64)) -> i64
@@ -903,11 +947,11 @@
                   (fx<= (f64-vec-len x) 16000000) (n/finite-vector? x)))
       (res/Err "pearson-matrix: need finite matrix with rows >= 2 and 1 <= cols <= 1024")
       (let* ((cv (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0))))
-             (st (pmat-stats cv rows (fx- cols 1) nil)))
+             (st (pmat-stats cv rows cols)))
         (match (pmat-check-cols cv st 0 cols)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (let ((pairs (pmat-pairs cv st cols 0 1 cols nil)))
+           (let ((pairs (pmat-pairs cv st cols 0 1 cols 0 (n/fresh-f64 (fx/ (fx* cols (fx- cols 1)) 2)))))
              (res/Ok (pmat-fill-sym pairs cols 0 0 0 (n/fresh-f64 (fx* cols cols))))))))))
 
   ;; Parallel pmap-vec Pearson correlation matrix (100% bit-exact with pearson-matrix across T=1/4/8/16).
@@ -923,7 +967,7 @@
                                    (pmat-extract-col x rows cols j 0 (n/fresh-f64 rows)))
                          (iota-vec-loop (vec-make cols 0) 0 cols))
                        (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0)))))
-                 (st (pmat-stats cv rows (fx- cols 1) nil)))
+                 (st (pmat-stats cv rows cols)))
             (match (pmat-check-cols cv st 0 cols)
               ((res/Err e) (res/Err e))
               ((res/Ok _)
@@ -936,7 +980,7 @@
                                                (pmat-split-row cols (fx/ (fx* (fx+ c 1) np) nc) 0 0)))
                                         (cnt (pmat-pair-count cols ilo ihi 0)))
                                    (if (fx<= cnt 0) (f64-vec-make 0 0.0)
-                                     (pmat-pairs cv st cols ilo (fx+ ilo 1) ihi nil))))
+                                     (pmat-pairs cv st cols ilo (fx+ ilo 1) ihi 0 (n/fresh-f64 cnt)))))
                                tids))
                       (pairs (concat-f64-chunks parts 0 nc 0 (n/fresh-f64 np))))
                  (res/Ok (pmat-fill-sym pairs cols 0 0 0 (n/fresh-f64 (fx* cols cols)))))))))))))

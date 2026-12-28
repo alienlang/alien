@@ -100,7 +100,7 @@
   (defmacro scaled-col (x rows p end penalty j)
     `(let* (((c0# !f64-vec) (extract-col ,x ,j ,p 0 ,rows (n/fresh-f64 ,end)))
            (v0# (f64-vec-ref c0# 0)) (flat# (col-const? c0# v0# 1 ,rows)) (ridge# (fx> ,end ,rows))
-           (sr# (n/unit-scale (if flat# (n/abs v0#) (col-max-range c0# 0 ,rows 0.0)))) (er# (n/pow2-exp sr#))
+           (sr# (n/unit-scale (if flat# (n/fmag v0#) (col-max-range c0# 0 ,rows 0.0)))) (er# (n/pow2-exp sr#))
            ((cr# !f64-vec) (if (fx= er# 0) c0# (scale-col c0# sr# 0 ,rows)))
            (ms# (if flat# (f64-vec-ref cr# 0) (compensated-mean cr# ,rows)))
            ((cc# !f64-vec) (if flat# (n/fresh-f64 ,end) (center-col cr# ms# 0 ,rows)))
@@ -153,7 +153,7 @@
   ;; @opt-hot Scans col[i..end) returning max |col[k]|, or -1.0 if any lane is non-finite (scalar f64 -> zero boxing, zero divsd).
   (def- col-max-range ((col &f64-vec) (i i64) (end i64) (best f64)) -> f64
     (if (fx>= i end) best
-      (let* ((v (f64-vec-ref col i)) (x (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (let* ((v (f64-vec-ref col i)) (x (n/fmag v)))
         (if (not (f64= (f64- x x) 0.0)) -1.0
           (col-max-range col (fx+ i 1) end (if (f64> x best) x best))))))
 
@@ -184,7 +184,7 @@
       (cond
         ((or (f64< full 0.0) (and raw (or (f64> full 1e100) (and (f64> full 0.0) (f64< full 1e-100))))) -1.0)
         ((not (f64> norm (f64* full (f64* 2.220446049250313e-16 (f64 rows))))) -2.0)
-        ((n/finite? norm) norm)
+        ((n/fin norm) norm)
         (t -1.0))))
 
   ;; @opt-hot Builds reflector vector v[j+1..rows) = (col[i] / scale) / dnorm when |head - diag| overflows DBL_MAX.
@@ -246,7 +246,7 @@
                (bs (f64- (f64-vec-ref mu p) (upper-dot-scaled mu cs exps emux 0 p 0.0)))
                (b (if (fx= ey 0) bs (n/scale2 bs (fx- 0 ey))))
                (coef (unscale-coef cs exps ey 0 p (n/fresh-f64 p))))
-          (if (and (n/finite? b) (n/finite-vector? coef)) (res/Ok (make-linearmodel b coef))
+          (if (and (n/fin b) (n/finite-vector? coef)) (res/Ok (make-linearmodel b coef))
             (res/Err "least squares: non-finite solution")))
         (let ((b (f64- (f64-vec-ref mu p) (upper-dot mu cs 0 p 0.0))))
           (if (and (f64= (f64- b b) 0.0) (coef-fast-ok? cs 0 p)) (res/Ok (make-linearmodel b cs)) (res/Err ""))))))
@@ -260,7 +260,7 @@
          ((f64> norm 0.0)
           (let* ((head (f64-vec-ref cj j)) (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
                  (den (f64- head diag)) ((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
-                 (v (if (n/finite? den) (build-reflector cj (fx+ j 1) rows den v0)
+                 (v (if (n/fin den) (build-reflector cj (fx+ j 1) rows den v0)
                       (build-reflector-scaled cj (fx+ j 1) rows norm
                         (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0)) v0)))
                  (slot (fx+ (fx+ p 1) j))
@@ -288,7 +288,7 @@
   (def ridge ((x f64-vec) (y f64-vec) (rows i64) (p i64) (lambda2 f64)) -> (res/Result LinearModel str)
     (cond
       ((not (and (shape-ok? x y rows p) (n/finite-vector? x) (n/finite-vector? y)
-                 (n/finite? lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
+                 (n/fin lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
       ((and (f64= lambda2 0.0) (fx<= rows p)) (res/Err "OLS: not enough rows for coefficients and intercept"))
       ((or (fx> p 1024) (fx> (f64-vec-len x) 16000000)) (res/Err "least squares: dense design exceeds workspace limit"))
       (t (let* ((end (if (f64= lambda2 0.0) rows (fx+ rows p)))
@@ -408,7 +408,7 @@
   (def ridge-par ((x f64-vec) (y f64-vec) (rows i64) (p i64) (lambda2 f64)) -> (res/Result LinearModel str)
     (cond
       ((not (and (shape-ok? x y rows p) (n/finite-vector? x) (n/finite-vector? y)
-                 (n/finite? lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
+                 (n/fin lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
       ((and (f64= lambda2 0.0) (fx<= rows p)) (res/Err "OLS: not enough rows for coefficients and intercept"))
       ((or (fx> p 1024) (fx> (f64-vec-len x) 16000000)) (res/Err "least squares: dense design exceeds workspace limit"))
       ((or (fx< p 8) (fx< (fx* rows p) 65536)) (ridge x y rows p lambda2))

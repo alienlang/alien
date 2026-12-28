@@ -13,37 +13,43 @@
 
   ;; Rejects indeterminate statistics instead of returning a successful NaN.
   (def- outcome ((x f64) (p f64) (df f64)) -> (res/Result Test str)
-    (if (and (n/finite? x) (n/finite? p) (n/finite? df))
-      (res/Ok (make-test x (n/min-f 1.0 (n/max-f 0.0 p)) df))
+    (if (and (n/fin x) (n/fin p) (n/fin df))
+      (res/Ok (make-test x (n/fmin 1.0 (n/fmax 0.0 p)) df))
       (res/Err "test: undefined statistic or numerical overflow")))
 
   ;; Finishes a t test from its variance of the mean difference and effective df.
   (def- t-outcome ((delta f64) (se2 f64) (df f64)) -> (res/Result Test str)
-    (if (not (and (f64> se2 0.0) (n/finite? se2) (f64> df 0.0) (n/finite? df)))
+    (if (not (and (f64> se2 0.0) (n/fin se2) (f64> df 0.0) (n/fin df)))
       (res/Err "t-test: invalid standard error or degrees of freedom")
       (let ((stat (f64/ delta (f64sqrt se2))))
-        (outcome stat (f64* 2.0 (d/student-tail (n/abs stat) df)) df))))
+        (outcome stat (f64* 2.0 (d/student-tail (n/fmag stat) df)) df))))
 
   ;; Returns the exponent e of the exact power-of-two rescale 2^e that moves one sample's largest lane near [1, 2).
   (def- sample-exp ((v f64-vec)) -> i64
     (n/pow2-exp (n/unit-scale (n/max-abs v))))
 
-  ;; Returns the mean and M2 of one sample rescaled by its own 2^e (exact, so only the unit changes).
-  (def- scaled-m2 ((v f64-vec) (e i64)) -> (res/Result (pair f64 f64) str)
-    (s/mean-m2 (if (fx= e 0) v (f64-vec-scale v (n/scale2 1.0 e)))))
+  ;; Returns the mean and M2 of one sample rescaled by its own 2^e (exact, so only the unit changes),
+  ;; along with that exponent. Ordinary data settles both at once, since its moments already prove the
+  ;; exponent is zero, and only the rest pays for a scan of every lane.
+  (def- scaled-m2 ((v f64-vec)) -> (values (res/Result (pair f64 f64) str) i64)
+    (let ((p (s/ordinary-m2 v)))
+      (if (res/ok-p p) (values p 0)
+        (let ((e (sample-exp v)))
+          (values (s/mean-m2 (if (fx= e 0) v (f64-vec-scale v (n/scale2 1.0 e)))) e)))))
 
   ;; Computes either a pooled equal-variance or Welch-Satterthwaite standard error. Each sample is rescaled by its
   ;; own exact power of two first, so one sample's magnitude can never push the other's M2 out of the f64 range.
   (def- two-sample ((x f64-vec) (y f64-vec) (pooled bool)) -> (res/Result Test str)
     (let ((nx (f64-vec-len x)) (ny (f64-vec-len y)))
       (if (or (fx< nx 2) (fx< ny 2)) (res/Err "t-test: each sample needs at least two observations")
-        (let ((ex (sample-exp x)) (ey (sample-exp y)))
-          (match (scaled-m2 x ex)
+        (bind (rx ex) (scaled-m2 x)
+          (match rx
             ((res/Err e) (res/Err e))
             ((res/Ok a)
-             (match (scaled-m2 y ey)
-               ((res/Err e) (res/Err e))
-               ((res/Ok b) (independent-t a b ex ey nx ny pooled)))))))))
+             (bind (ry ey) (scaled-m2 y)
+               (match ry
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok b) (independent-t a b ex ey nx ny pooled))))))))))
 
   ;; True when the variance part va * 4^-ex is nonzero and no smaller than vb * 4^-ey.
   (def- dominates? ((va f64) (ex i64) (vb f64) (ey i64)) -> bool
@@ -63,7 +69,7 @@
       (if pooled
         (t-outcome delta (f64* (f64+ u v) (f64+ (f64/ 1.0 i) (f64/ 1.0 j))) df)
         (let* ((se2 (f64+ u v))
-               (df2 (f64/ 1.0 (f64+ (f64/ (n/square (f64/ u se2)) i1) (f64/ (n/square (f64/ v se2)) j1)))))
+               (df2 (f64/ 1.0 (f64+ (f64/ (n/sq (f64/ u se2)) i1) (f64/ (n/sq (f64/ v se2)) j1)))))
           (t-outcome delta se2 df2)))))
 
   ;; Compares independent means without assuming equal population variances.
@@ -85,27 +91,47 @@
   (def paired-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str)
     (let ((size (f64-vec-len x)))
       (if (or (fx< size 2) (not (fx= size (f64-vec-len y)))) (res/Err "paired t-test: invalid sample lengths")
-        (let* ((d (pair-differences x y)) (sc (n/unit-scale (n/max-abs d))))
-          (match (s/mean-m2 (if (f64= sc 1.0) d (f64-vec-scale d sc)))
+        (let* ((d (pair-differences x y)) (p (s/ordinary-m2 d)))
+          (match (if (res/ok-p p) p
+                   (let ((sc (n/unit-scale (n/max-abs d))))
+                     (s/mean-m2 (if (f64= sc 1.0) d (f64-vec-scale d sc)))))
             ((res/Err e) (res/Err e))
             ((res/Ok a)
              (let ((df (f64 (fx- size 1))))
                (t-outcome (car a) (f64/ (cdr a) (f64* df (f64 size))) df))))))))
 
   ;; Adds one Pearson contribution without squaring a potentially large raw count difference.
-  (def- chi-term ((obs f64) (ex f64)) -> f64
-    (n/square (f64/ (f64- obs ex) (f64sqrt ex))))
+  (defmacro chi-term (obs ex)
+    `(let ((o# ,obs) (e# ,ex)) (n/sq (f64/ (f64- o# e#) (f64sqrt e#)))))
 
-  ;; Accumulates observed/expected totals and a Pearson statistic in a single pass.
-  (def- gof ((obs f64-vec) (ex f64-vec) (i i64) (size i64) (so f64) (se f64) (stat f64)) -> (res/Result Test str)
-    (if (fx= i size)
-      (if (and (n/finite? se) (n/finite? so) (not (f64> (n/abs (f64- se so)) (f64* se 1e-8))))
-        (let ((df (f64 (fx- size 1)))) (outcome stat (d/chi2-tail stat df) df))
-        (res/Err "chi-square gof: unequal totals"))
-      (let ((a (f64-vec-ref obs i)) (b (f64-vec-ref ex i)))
-        (if (and (n/finite? a) (n/finite? b) (not (f64< a 0.0)) (f64> b 0.0))
-          (gof obs ex (fx+ i 1) size (f64+ so a) (f64+ se b) (f64+ stat (chi-term a b)))
-          (res/Err "chi-square gof: observed counts must be nonnegative and expected counts positive")))))
+  ;; True when one observed and expected pair can enter the statistic.
+  (defmacro gof-ok? (a b)
+    `(let ((a# ,a) (b# ,b)) (and (n/fin a#) (n/fin b#) (not (f64< a# 0.0)) (f64> b# 0.0))))
+
+  ;; Accumulates observed/expected totals and a Pearson statistic in a single pass, two counts at a
+  ;; time where the sample allows it. The square roots and divisions of a group do not wait on each
+  ;; other, while every total still adds its counts in order, and a bad count anywhere in a group
+  ;; gives the same error the lane-at-a-time scan gave.
+  (def- gof ((obs &f64-vec) (ex &f64-vec) (i i64) (size i64) (so f64) (se f64) (stat f64)) -> (res/Result Test str)
+    (cond
+      ((fx= i size)
+       (if (and (n/fin se) (n/fin so) (not (f64> (n/fmag (f64- se so)) (f64* se 1e-8))))
+         (let ((df (f64 (fx- size 1)))) (outcome stat (d/chi2-tail stat df) df))
+         (res/Err "chi-square gof: unequal totals")))
+      ((fx<= (fx+ i 2) size)
+       (let ((a0 (f64-vec-ref obs i)) (b0 (f64-vec-ref ex i))
+             (a1 (f64-vec-ref obs (fx+ i 1))) (b1 (f64-vec-ref ex (fx+ i 1))))
+         (if (and (gof-ok? a0 b0) (gof-ok? a1 b1))
+           (let ((t0 (chi-term a0 b0)) (t1 (chi-term a1 b1)))
+             (gof obs ex (fx+ i 2) size
+               (f64+ (f64+ so a0) a1)
+               (f64+ (f64+ se b0) b1)
+               (f64+ (f64+ stat t0) t1)))
+           (res/Err "chi-square gof: observed counts must be nonnegative and expected counts positive"))))
+      (t (let ((a (f64-vec-ref obs i)) (b (f64-vec-ref ex i)))
+           (if (gof-ok? a b)
+             (gof obs ex (fx+ i 1) size (f64+ so a) (f64+ se b) (f64+ stat (chi-term a b)))
+             (res/Err "chi-square gof: observed counts must be nonnegative and expected counts positive"))))))
 
   ;; Tests a fully specified categorical expectation with matching total mass.
   (def chi-square-gof ((obs f64-vec) (ex f64-vec)) -> (res/Result Test str)
@@ -113,49 +139,55 @@
       (if (and (fx>= size 2) (fx= size (f64-vec-len ex))) (gof obs ex 0 size 0.0 0.0 0.0)
         (res/Err "chi-square gof: invalid sample lengths"))))
 
-  ;; Computes one row marginal and rejects negative and non-finite cells.
-  (def- marginal ((x f64-vec) (off i64) (k i64) (sum f64)) -> f64
-    (if (fx= k 0) sum
-      (let ((v (f64-vec-ref x off)))
-        (if (and (n/finite? v) (not (f64< v 0.0)))
-          (marginal x (fx+ off 1) (fx- k 1) (f64+ sum v)) (f64/ 0.0 0.0)))))
-
-  ;; Fills the row marginal vector.
-  (def- margins ((x f64-vec) (cols i64) (i i64) (rows i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i rows) out
-      (margins x cols (fx+ i 1) rows (f64-vec-set out i (marginal x (fx* i cols) cols 0.0)))))
-
-  ;; Accumulates column marginals in one row-major scan. Each column still adds its rows in order,
-  ;; so the bits match the strided version, and the row scan has already rejected invalid cells.
-  (def- col-margins ((x f64-vec) (cols i64) (size i64) (idx i64) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= idx size) out
-      (col-margins x cols size (fx+ idx 1) (if (fx= (fx+ j 1) cols) 0 (fx+ j 1))
-        (f64-vec-set out j (f64+ (f64-vec-ref out j) (f64-vec-ref x idx))))))
-
   ;; Sums Pearson's statistic with each row ratio computed once and the flat index carried along,
   ;; rejecting zero marginals with the original message.
-  (def- chi-table ((x f64-vec) (r f64-vec) (c f64-vec) (rows i64) (cols i64) (total f64)
+  (def- chi-table ((x &f64-vec) (r &f64-vec) (c &f64-vec) (rows i64) (cols i64) (total f64)
                    (i i64) (j i64) (idx i64) (ratio f64) (stat f64)) -> (res/Result Test str)
     (cond
       ((fx= i rows) (let ((df (f64* (f64 (fx- rows 1)) (f64 (fx- cols 1))))) (outcome stat (d/chi2-tail stat df) df)))
       ((fx= j cols)
        (chi-table x r c rows cols total (fx+ i 1) 0 idx
          (if (fx< (fx+ i 1) rows) (f64/ (f64-vec-ref r (fx+ i 1)) total) 0.0) stat))
+      ;; Two cells of a row at a time, for the same reason as gof: independent roots and divisions,
+      ;; with the statistic still adding its terms in order.
+      ((fx<= (fx+ j 2) cols)
+       (let ((e0 (f64* ratio (f64-vec-ref c j))) (e1 (f64* ratio (f64-vec-ref c (fx+ j 1)))))
+         (if (and (f64> e0 0.0) (f64> e1 0.0))
+           (let ((t0 (chi-term (f64-vec-ref x idx) e0)) (t1 (chi-term (f64-vec-ref x (fx+ idx 1)) e1)))
+             (chi-table x r c rows cols total i (fx+ j 2) (fx+ idx 2) ratio
+               (f64+ (f64+ stat t0) t1)))
+           (res/Err "chi-square independence: zero or invalid marginal"))))
       (t (let ((ex (f64* ratio (f64-vec-ref c j))))
            (if (f64> ex 0.0)
              (chi-table x r c rows cols total i (fx+ j 1) (fx+ idx 1) ratio
                (f64+ stat (chi-term (f64-vec-ref x idx) ex)))
              (res/Err "chi-square independence: zero or invalid marginal"))))))
 
+  ;; Finishes the test once both marginals are in hand.
+  (defmacro chi-finish (x rows cols rt ct)
+    `(let* ((rt# ,rt) (ct# ,ct) (total# (f64-vec-sum rt#)))
+       (if (and (n/fin total#) (f64> total# 0.0) (n/finite-vector? ct#))
+         (chi-table ,x rt# ct# ,rows ,cols total# 0 0 0 (f64/ (f64-vec-ref rt# 0) total#) 0.0)
+         (res/Err "chi-square independence: invalid counts"))))
+
+  ;; Accumulates the row and column marginals in one row-major scan, then sums the statistic. Each row
+  ;; still adds its cells in order and each column its rows in order, so every marginal matches the two
+  ;; separate scans bit for bit. A negative or non-finite cell turns its row into a NaN, which the total
+  ;; check at the end rejects with the usual message.
+  (def- chi-margins ((x &f64-vec) (rows i64) (cols i64) (i i64) (j i64) (idx i64) (sum f64)
+                     (rt !f64-vec) (ct !f64-vec)) -> (res/Result Test str)
+    (cond
+      ((fx= i rows) (chi-finish x rows cols rt ct))
+      ((fx= j cols) (chi-margins x rows cols (fx+ i 1) 0 idx 0.0 (f64-vec-set rt i sum) ct))
+      (t (let ((v (f64-vec-ref x idx)))
+           (chi-margins x rows cols i (fx+ j 1) (fx+ idx 1)
+             (if (and (n/fin v) (not (f64< v 0.0))) (f64+ sum v) (f64/ 0.0 0.0))
+             rt (f64-vec-set ct j (f64+ (f64-vec-ref ct j) v)))))))
+
   ;; Tests independence in a row-major contingency table without Yates correction.
   (def chi-square-independence ((x f64-vec) (rows i64) (cols i64)) -> (res/Result Test str)
     (if (and (fx>= rows 2) (fx>= cols 2) (n/matrix-shape? x rows cols))
-      (let* ((rt (margins x cols 0 rows (n/fresh-f64 rows))) (total (f64-vec-sum rt)))
-        (if (and (n/finite? total) (f64> total 0.0))
-          (let ((ct (col-margins x cols (f64-vec-len x) 0 0 (n/fresh-f64 cols))))
-            (if (n/finite-vector? ct) (chi-table x rt ct rows cols total 0 0 0 (f64/ (f64-vec-ref rt 0) total) 0.0)
-              (res/Err "chi-square independence: invalid counts")))
-          (res/Err "chi-square independence: invalid counts")))
+      (chi-margins x rows cols 0 0 0 0.0 (n/fresh-f64 rows) (n/fresh-f64 cols))
       (res/Err "chi-square independence: need a matrix with at least two rows and two columns")))
 
   ;; Copies src[0..n) into dst[off..off+n) (single-latch AVX2 copy).
@@ -200,7 +232,7 @@
 
   ;; Turns U_A and the tie correction of samples with i and j observations into the test result.
   (def- u-outcome ((u f64) (tie f64) (i i64) (j i64)) -> (res/Result Test str)
-    (let* ((tot (f64 (fx+ i j))) (prod (f64* (f64 i) (f64 j))) (tail (n/min-f u (f64- prod u)))
+    (let* ((tot (f64 (fx+ i j))) (prod (f64* (f64 i) (f64 j))) (tail (n/fmin u (f64- prod u)))
            (var (f64* (f64/ prod 12.0) (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
       (outcome u
         (cond
@@ -209,18 +241,25 @@
            (let* ((k (f64->int tail)) ((v !f64-vec) (f64-vec-make (fx* (fx+ j 1) (fx+ k 1)) 1.0)))
              (f64* 2.0 (u-dp v 1 1 i j k))))
           ((not (f64> var 0.0)) 1.0)
-          (t (f64* 2.0 (d/normal-tail (f64/ (n/max-f 0.0 (f64- (f64- (f64* 0.5 prod) tail) 0.5)) (f64sqrt var))))))
+          (t (f64* 2.0 (d/normal-tail (f64/ (n/fmax 0.0 (f64- (f64- (f64* 0.5 prod) tail) 0.5)) (f64sqrt var))))))
         0.0)))
 
   ;; Accumulates U_A and the tie correction over the sorted pool, whose first i observations belong to A.
   (def- u-test ((pool f64-vec) (ord i32-vec) (pos i64) (tot i64) (i i64) (prior-b i64) (u f64) (tie f64))
     -> (res/Result Test str)
-    (if (fx>= pos tot) (u-outcome u tie i (fx- tot i))
-      (let ((z (f64-vec-ref pool (i32-vec-ref ord pos))))
-        (bind (next a) (tie-run-idx pool ord pos tot z i 0)
-          (let* ((k (fx- next pos)) (b (fx- k a)) (v (f64 k))
-                 (extra (f64* (f64 a) (f64+ (f64 prior-b) (f64* 0.5 (f64 b))))))
-            (u-test pool ord next tot i (fx+ prior-b b) (f64+ u extra) (f64+ tie (f64* v (f64- (f64* v v) 1.0)))))))))
+    (cond
+      ((fx>= pos tot) (u-outcome u tie i (fx- tot i)))
+      ;; A value nobody ties with adds the B count before it, or nothing, and no tie correction.
+      ((or (fx= (fx+ pos 1) tot)
+           (not (f64= (f64-vec-ref pool (i32-vec-ref ord (fx+ pos 1))) (f64-vec-ref pool (i32-vec-ref ord pos)))))
+       (if (fx< (i32-vec-ref ord pos) i)
+         (u-test pool ord (fx+ pos 1) tot i prior-b (f64+ u (f64 prior-b)) tie)
+         (u-test pool ord (fx+ pos 1) tot i (fx+ prior-b 1) u tie)))
+      (t (let ((z (f64-vec-ref pool (i32-vec-ref ord pos))))
+           (bind (next a) (tie-run-idx pool ord pos tot z i 0)
+             (let* ((k (fx- next pos)) (b (fx- k a)) (v (f64 k))
+                    (extra (f64* (f64 a) (f64+ (f64 prior-b) (f64* 0.5 (f64 b))))))
+               (u-test pool ord next tot i (fx+ prior-b b) (f64+ u extra) (f64+ tie (f64* v (f64- (f64* v v) 1.0))))))))))
 
   ;; Tests equality of the two distributions. Uses an exact null for small untied samples,
   ;; otherwise a continuity-corrected normal approximation with midrank tie correction.
@@ -268,12 +307,12 @@
 
   ;; Sums the rapidly convergent alternating Kolmogorov tail series for lambda >= 1.
   (def- ks-tail ((z f64) (i i64) (sign f64) (sum f64)) -> f64
-    (let* ((p (m/exp (f64* -2.0 (n/square (f64* z (f64 i)))))) (next (f64+ sum (f64* sign p))))
+    (let* ((p (m/exp (f64* -2.0 (n/sq (f64* z (f64 i)))))) (next (f64+ sum (f64* sign p))))
       (if (f64< p 1e-17) (f64* 2.0 next) (ks-tail z (fx+ i 1) (f64- 0.0 sign) next))))
 
   ;; Uses the theta-transformed series to avoid cancellation for small lambda.
   (def- ks-theta ((z f64) (i i64) (sum f64)) -> f64
-    (let* ((q (f64/ (f64 (fx- (fx* i 2) 1)) z)) (p (m/exp (f64* -1.2337005501361698 (n/square q))))
+    (let* ((q (f64/ (f64 (fx- (fx* i 2) 1)) z)) (p (m/exp (f64* -1.2337005501361698 (n/sq q))))
            (next (f64+ sum p)))
       (if (f64< p 1e-17) (f64- 1.0 (f64* (f64/ 2.5066282746310005 z) next)) (ks-theta z (fx+ i 1) next))))
 
