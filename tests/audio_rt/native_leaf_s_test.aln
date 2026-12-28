@@ -2,27 +2,10 @@
 ;;; header parity gate, validation precedence checks, and ASan/UBSan concurrency regression suite for
 ;;; `lib/audio_rt/adsp_native_leaf_s.aln` (Wave 3C Typed Alien-S C11 retirement).
 
+(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target expose-i64-inlines
+           compile-sanitizer-main probe-sanitizer))
 (import sh :as sh)
 (import str :as s)
-
-;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or walking upward.
-(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
-  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
-
-;; Walk upward looking for `lib/audio_rt/adsp_native_leaf_s.aln`.
-(def- find-root-up ((dir (? str))) -> str (!fs-ro)
-  (cond
-    ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "lib/audio_rt/adsp_native_leaf_s.aln")) dir)
-    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
-
-;; Probe a host binary on PATH.
-(def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
-    (if (fx= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
 
 ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
 (def- rd-u16 ((bs str) (off i64)) -> i64
@@ -233,18 +216,6 @@
     (cat (if (fx= i 0) "" ", ") (leaf-c-type (car tys)) "a" (str i)
          (leaf-c-params (cdr tys) (fx+ i 1)))))
 
-;; Pass each wrapper argument through in C-ABI order.
-(def- leaf-c-args ((tys (list sym)) (i i64)) -> str
-  (if (null tys) ""
-    (cat (if (fx= i 0) "" ", ") "a" (str i) (leaf-c-args (cdr tys) (fx+ i 1)))))
-
-;; The Win32 implementations only exist in the C headers.
-(def- leaf-inline-thunks () -> str
-  (bytes-concat (map-list (lambda ((sig (list sym))) -> str
-    (let ((name (str (car sig))) (tys (cdr (cdr sig))))
-      (cat "int64_t leaf_test_" name "(" (leaf-c-params tys 0) ") { return adsp_s_" name
-           "(" (leaf-c-args tys 0) "); }\n"))) (leaf-ffi-signatures))))
-
 ;; Check the exact C declarations even for entry points called directly from Alien.
 (def- leaf-c-prototype-checks () -> str
   (bytes-concat (map-list (lambda ((sig (list sym))) -> str
@@ -259,10 +230,10 @@
          (leaf-ffi-args (cdr tys) (fx+ i 1)))))
 
 ;; Use the real object symbols on POSIX and the C header thunks for Win32 parity.
-(def- leaf-ffi-imports ((win32 bool)) -> (list str)
+(def- leaf-ffi-imports () -> (list str)
   (map-list (lambda ((sig (list sym))) -> str
     (let ((name (str (car sig))))
-      (cat "(extern-c " name " \"" (if win32 "leaf_test_" "adsp_s_") name
+      (cat "(extern-c " name " \"" "adsp_s_" name
            "\" (" (leaf-ffi-args (cdr (cdr sig)) 0) ") -> " (if (eq (cadr sig) 'bits) "u64" "i64") ")")))
     (leaf-ffi-signatures)))
 
@@ -561,10 +532,10 @@
     (export-c "leaf_test_clap_voices" test-voices ((vs c-ptr)) -> i32)
     (export-c "leaf_test_clap_events" test-events ((nm c-ptr) (nl i64) (ev c-ptr) (el i64) (vals c-ptr) (meta c-ptr)) -> i32)))
 
-;; Build the same Alien checks for both sets of genuine C ABI entry points.
-(def- build-leaf-driver ((root str) (wd str) (tgt str) (obj str) (win32 bool)) -> bool (!io !fs !exec)
+;; Build one Alien driver that links either the native leaves or the exposed C inlines.
+(def- build-leaf-driver ((root str) (tgt str) (obj str)) -> bool (!io !fs !exec)
   (let* ((src (cat obj ".aln"))
-         (_ (write-file src (s/join-nonempty (append (leaf-ffi-imports win32) (map-list (lambda (form) (format-sexp form)) (append (clap-driver-forms) (rack-driver-forms) (fifo-driver-forms) (leaf-driver-exports)))) "\n")))
+         (_ (write-file src (s/join-nonempty (append (leaf-ffi-imports) (map-list (lambda (form) (format-sexp form)) (append (clap-driver-forms) (rack-driver-forms) (fifo-driver-forms) (leaf-driver-exports)))) "\n")))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                "-O2" "--lib" "--lib-prefix" "nlt_" "--strict-types" "--verify-ir" "--caps" "ffi"
                                "--target" tgt "--file" src "--out-obj" obj) "")))
@@ -1154,7 +1125,6 @@
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"WIN32 FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n"
     "int32_t leaf_test_mask_early_exits(const uint8_t *, uint8_t *, uint64_t *);\n"
     "int32_t leaf_test_fifo_sign_bit(void *, int64_t, float *, int64_t *);\n"
-    (leaf-inline-thunks)
     (leaf-c-prototype-checks)
     (clap-leaf-tests-c)
     (rack-check-boundary)
@@ -1258,16 +1228,20 @@
     "  CHK(s50a == 1 && s50b == -6 && s50c == 0 && s50d == -6, 50);\n"))
 
 ;; Build and run the -D_WIN32 fallback harness under strict C11 -Wall -Wextra -Werror (+ UBSan when available).
-(def- run-win32-fallback-check ((cc str) (inc str) (wd str) (driver str)) -> i64 (!io !fs !exec)
+(def- run-win32-fallback-check ((cc str) (inc str) (wd str) (driver str) (probe str)) -> i64 (!io !fs !exec)
   (let* ((src (sh/path-join wd "win32_fallback_unit.c"))
          (bin (sh/path-join wd "win32_fallback_unit"))
          (_ (write-file src (win32-fallback-c-source)))
          (ub-fl (list "-g" "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-         (has-ub (probe-san cc wd ub-fl))
+         (has-ub (probe-sanitizer cc wd "win32" ub-fl probe))
          (flags (if has-ub ub-fl nil))
-         (cmd (append (list cc "-D_WIN32" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                      (append flags (list src driver "-lm" "-o" bin))))
-         (cr (sh/exec-cmd cmd "")))
+         (opts (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"))
+         (pp (sh/exec-cmd (append opts flags (list (cat "-I" inc) "-D_WIN32" "-E" src)) ""))
+         (names (map-list (lambda ((sig (list sym))) -> str (cat "adsp_s_" (str (car sig)))) (leaf-ffi-signatures)))
+         (source (if (fx= (at pp 0) 0) (expose-i64-inlines (at pp 1) names) nil))
+         (cr (if (null source)
+               (list 1 "" (cat "could not expose Win32 header functions: " (at pp 2)))
+               (sh/exec-cmd (append opts flags (list "-x" "cpp-output" "-" "-x" "none" driver "-lm" "-o" bin)) source))))
     (if (not (fx= (at cr 0) 0))
       (progn (print-err (cat "[FAIL] _WIN32 fallback build:\n" (at cr 2))) -1)
       (let ((er (sh/exec-cmd (list bin) "")))
@@ -1281,35 +1255,33 @@
           (progn (print-err (cat "[FAIL] _WIN32 fallback run:\n" (at er 1) (at er 2))) -1))))))
 
 ;; Compile one translation unit per public header with `cxx`, so a header that stops standing alone fails.
-(def- cxx-headers-ok-p ((cxx str) (flags (list str)) (inc str) (src str) (headers (list str))) -> bool (!io !fs !exec)
+(def- cxx-headers-ok-p ((cxx str) (flags (list str)) (inc str) (headers (list str))) -> bool (!io !exec)
   (if (null headers)
     t
-    (let* ((_ (write-file src (cat "#include \"" (car headers) "\"\nint main() { return 0; }\n")))
-           (r (sh/exec-cmd (append (list cxx "-std=c++17" "-D_WIN32=1" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" inc))
-                                   (append flags (list src))) "")))
+    (let ((r (sh/exec-cmd (append (list cxx "-std=c++17" "-D_WIN32=1" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" inc))
+                                 flags (list "-include" (car headers) "-x" "c++" "/dev/null")) "")))
       (if (fx= (at r 0) 0)
-        (cxx-headers-ok-p cxx flags inc src (cdr headers))
+        (cxx-headers-ok-p cxx flags inc (cdr headers))
         (progn (print-err (cat "[FAIL] public header as C++17 with _WIN32 (" (car headers) "):\n" (at r 2))) nil)))))
 
 ;; A plain _WIN32 include of every public header must stay clean C++17. Only a shim's own C file
 ;; defines ADSP_WIN32_INLINE_LEAVES, so the inline leaf copies never reach an embedder who includes one.
-(def- run-cxx-header-check ((inc str) (wd str)) -> i64 (!io !fs !exec)
+(def- run-cxx-header-check ((inc str)) -> i64 (!io !exec)
   (let* ((headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                         "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
                         "android/adsp_aaudio_duplex.h" "linux/adsp_rt_interpose.h"))
-         (src (sh/path-join wd "public_header.cc"))
          (g (find-tool "g++"))
          (c (find-tool "clang++"))
          (r-g
            (cond
              ((null g) 0)
-             ((cxx-headers-ok-p g (list "-Wold-style-cast") inc src headers)
+             ((cxx-headers-ok-p g (list "-Wold-style-cast") inc headers)
               0)
              (t -1)))
          (r-c
            (cond
              ((null c) 0)
-             ((cxx-headers-ok-p c (list "-Wold-style-cast" "-Wpedantic") inc src headers)
+             ((cxx-headers-ok-p c (list "-Wold-style-cast" "-Wpedantic") inc headers)
               0)
              (t -1))))
     (cond ((and (null g) (null c)) (progn (print "[SKIP] native_leaf_s_test (public headers as C++17): no C++ compiler found") 1))
@@ -1336,23 +1308,6 @@
                       -1))))
     (progn (print "[SKIP] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ): nm not found") 1)))
 
-;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
-(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
-  (let* ((src (sh/path-join wd "san_probe.c"))
-         (bin (sh/path-join wd "san_probe"))
-         (_ (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
-
-;; Determine canonical Alien host target for linking native unit checks, or "" when unsupported.
-(def- host-target () -> str !exec
-  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
-          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
-          (t ""))))
-
 ;; Run the mobile driver against the same compiled shim leaf object used by native builds.
 (def- run-mobile-leaf-check ((root str) (cc str) (wd str) (tgt str)) -> i64 (!io !exec)
   (let* ((alien (sh/path-join root "build/alien"))
@@ -1377,7 +1332,7 @@
 
 ;; Build and run C11 unit + ASan/UBSan + strict C99 generated-header checks; returns -1 on fail else skips (>=0).
 (def- run-unit-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((htgt (host-target)))
+  (let ((htgt (host-alien-target)))
     (if (equal htgt "")
       (progn (print "[SKIP] native_leaf_s_test (unit+ASan): unsupported host target") 1)
       (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
@@ -1399,9 +1354,8 @@
                                           "--file" (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
                                           "--out-obj" clap-obj "--emit-header" (sh/path-join wd "adsp_clap_leaf_s.h")) ""))
                (driver (sh/path-join wd "leaf_driver.o"))
-               (w-driver (sh/path-join wd "win32_driver.o"))
-               (driver-ok (build-leaf-driver root wd htgt driver nil))
-               (w-driver-ok (build-leaf-driver root wd htgt w-driver t))
+               (driver-ok (build-leaf-driver root htgt driver))
+               (probe (compile-sanitizer-main root htgt (sh/path-join wd "san_probe_main.o")))
                (cfiles (list src driver
                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
@@ -1413,17 +1367,19 @@
                                           (append cfiles (list "-pthread" "-lm" "-o" b-o2))) ""))
                (e-o2 (if (fx= (at r-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at r-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-               (r-san (if (probe-san cc wd san-fl)
-                        (let* ((b-s (sh/path-join wd "leaf_unit_asan"))
-                               (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd))
-                                                        (append san-fl (append cfiles (list "-pthread" "-lm" "-o" b-s)))) "")))
-                          (if (fx= (at cs 0) 0)
-                            (let ((es (sh/exec-cmd (list b-s) "")))
-                              (if (fx= (at es 0) 0)
-                                (progn (print "[OK] native_leaf_s_test (ASan + UBSan)") 0)
-                                (progn (print-err (cat "[FAIL] native_leaf_s_test ASan run:\n" (at es 1) (at es 2))) -1)))
-                            (progn (print-err (cat "[FAIL] native_leaf_s_test ASan build:\n" (at cs 2))) -1)))
-                        (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1)))
+               (r-san (cond
+                        ((null probe) -1)
+                        ((probe-sanitizer cc wd "native_leaf" san-fl probe)
+                         (let* ((b-s (sh/path-join wd "leaf_unit_asan"))
+                                (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd))
+                                                         (append san-fl (append cfiles (list "-pthread" "-lm" "-o" b-s)))) "")))
+                           (if (fx= (at cs 0) 0)
+                             (let ((es (sh/exec-cmd (list b-s) "")))
+                               (if (fx= (at es 0) 0)
+                                 (progn (print "[OK] native_leaf_s_test (ASan + UBSan)") 0)
+                                 (progn (print-err (cat "[FAIL] native_leaf_s_test ASan run:\n" (at es 1) (at es 2))) -1)))
+                             (progn (print-err (cat "[FAIL] native_leaf_s_test ASan build:\n" (at cs 2))) -1))))
+                        (t (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))))
                ;; Keep Memcheck local: fetching optional libc debug symbols can stall the suite before the binary runs.
                (r-vg (if-some (vg (find-tool "valgrind"))
                        (let ((vr (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil))
@@ -1433,8 +1389,8 @@
                            (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
                            (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))
                        (progn (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found") 1)))
-               (r-w32 (if w-driver-ok (run-win32-fallback-check cc inc wd w-driver) -1))
-               (r-cxx (run-cxx-header-check inc wd))
+               (r-w32 (if (and driver-ok probe) (run-win32-fallback-check cc inc wd driver probe) -1))
+               (r-cxx (run-cxx-header-check inc))
                (r-mobile (run-mobile-leaf-check root cc wd htgt))
                (r-coff (run-coff-switch-check root cc inc wd)))
           (cond
@@ -1450,7 +1406,7 @@
 
 ;; Entry point: compile & verify 9 targets (--verify-ir, 0 UND), audit atomics, and run unit + ASan/UBSan + Valgrind checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (find-root (sh/cwd)))
+  (let* ((root (find-root-at (sh/cwd) "lib/audio_rt/adsp_native_leaf_s.aln"))
          (alien (sh/path-join root "build/alien"))
          (src (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (nm (find-tool "nm"))

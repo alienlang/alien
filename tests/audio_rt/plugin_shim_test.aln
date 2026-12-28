@@ -19,7 +19,7 @@
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.kernels_w4 :as kw4)
 (import audio_rt.emit_c11 :as c11)
-(import audio_rt_host_helpers :only (find-tool))
+(import audio_rt_host_helpers :only (find-root-at find-tool expose-i64-inlines compile-driver-object))
 (import plugin_shim.native_checks :as native)
 (import plugin_shim.web_checks :as web)
 
@@ -34,18 +34,6 @@
     (match (lw/lower-graph g2)
       ((res/Ok p) p)
       ((res/Err m) (error m)))))
-
-;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or cwd.
-(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
-  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
-
-;; Walk upward looking for `ext/audio_rt/clap/adsp_clap_adapter.h`.
-(def- find-root-up ((dir (? str))) -> str (!fs-ro)
-  (cond
-    ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "ext/audio_rt/clap/adsp_clap_adapter.h")) dir)
-    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
 ;; Generate the real loadable CLAP v1.2 `.so` plugin C source wrapping W1, W3, and W5.
 (def- clap-so-source () -> str
@@ -158,21 +146,10 @@
             (t (progn (print "[OK] plugin_shim_test (adsp_auv3_render_c.o symbol audit: zero ObjC/ARC/Swift/heap/lock/__atomic_*)") 0))))
         (progn (print "[SKIP] plugin_shim_test (auv3 symbol audit): nm not found") 0)))))
 
-;; Compile Pure-Alien plugin_shim_driver.aln to a relocatable host object under --strict-types --verify-ir.
-(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
-  (let ((tgt (native/host-alien-target)))
-    (if (equal tgt "")
-      nil
-      (let* ((obj (sh/path-join tmp "plugin_shim_driver.o"))
-             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                   "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                                   "--target" tgt
-                                   "--file" (sh/path-join root "tests/audio_rt/plugin_shim_driver.aln")
-                                   "--out-obj" obj)
-                             "")))
-        (if (fx= (at r 0) 0)
-          obj
-          (progn (print-err (cat "[FAIL] compile plugin_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
+;; Compile the verified plugin test driver.
+(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !exec)
+  (compile-driver-object root (sh/path-join root "tests/audio_rt/plugin_shim_driver.aln") ""
+                         (sh/path-join tmp "plugin_shim_driver.o") nil))
 
 ;; The generated public-header boundary, compiled in every mode's clang invocation. It
 ;; holds only what Alien can't spell against the C headers: _Static_assert layout and
@@ -256,18 +233,28 @@
     "  return (k >= 0 && (size_t)k < sizeof(t) / sizeof(t[0])) ? t[k] : 0u;\n"
     "}\n"))
 
+;; Preprocess the shipped Win32 inlines and export them beside the Alien leaves.
+(def- write-win32-fallback ((clang str) (root str) (out str)) -> bool (!io !fs !exec)
+  (let* ((r (sh/exec-cmd (list clang "-E" "-x" "c" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1"
+                              "-Dadsp_s_plg_clap_ev_decode=w32_call_ev_decode" "-Dadsp_s_plg_clap_sr=w32_call_clap_sr"
+                              "-include" (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.h") "/dev/null") ""))
+         (source (if (fx= (at r 0) 0) (expose-i64-inlines (at r 1) '("w32_call_ev_decode" "w32_call_clap_sr")) nil)))
+    (if (null source)
+      (progn (print-err (cat "[FAIL] preprocess CLAP Win32 fallback:\n" (at r 2))) nil)
+      (progn (write-file out source) t))))
+
 ;; Compile the Pure-Alien bridge library and its Typed Alien-S atomics, then write
 ;; the generated header and Win32 boundaries.
-(def- compile-bridge-objs ((root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
+(def- compile-bridge-objs ((clang str) (root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
   (let ((tgt (native/host-alien-target)))
     (if (equal tgt "")
       nil
       (let* ((bridge (sh/path-join tmp "psb_bridge.o"))
              (atom (sh/path-join tmp "audio_bridge_atomic.o"))
              (hdr (sh/path-join tmp "psb_header_boundary.c"))
-             (w32 (sh/path-join tmp "plg_leaf_win32.c"))
+             (w32 (sh/path-join tmp "plg_leaf_win32.i"))
              (_ (write-file hdr (header-boundary-source)))
-             (_w (write-file w32 (native/plugin-leaf-win32-source)))
+             (w32-ok (write-win32-fallback clang root w32))
              (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                     "-O2" "--lib" "--lib-prefix" "psb_" "--strict-types" "--verify-ir" "--caps" "ffi"
                                     "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/plugin_shim_bridge.aln")
@@ -277,7 +264,7 @@
                                     "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
                                     "--out-obj" atom) ""))
              )
-        (if (and (fx= (at rb 0) 0) (fx= (at ra 0) 0))
+        (if (and w32-ok (fx= (at rb 0) 0) (fx= (at ra 0) 0))
           (list bridge atom hdr w32)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2))) nil))))))
 
@@ -356,7 +343,7 @@
 
 ;; Entry point: emit W1/W3/W5 C11, build RT interposer, audit AUv3 render symbols, run interposer/UBSan/Valgrind.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((root (find-root (sh/cwd)))
+  (let ((root (find-root-at (sh/cwd) "ext/audio_rt/clap/adsp_clap_adapter.h"))
         (tgt (native/host-alien-target)))
     (if (equal tgt "")
       (progn (print "[SKIP] plugin_shim_test: unsupported host target for --out-obj") 0)
@@ -396,7 +383,7 @@
                                 (clap-obj (native/compile-clap-leaf-s-obj root abs-tmp))
                                 (r-au (fx+ (compile-auv3-render-leaf root abs-tmp tgt) (compile-wasapi-leaf root abs-tmp tgt)))
                                 (r-sym (if (or (null plg-obj) (not (fx= r-au 0))) 1 (audit-auv3-render-symbols clang root abs-tmp)))
-                                (xtra (compile-bridge-objs root abs-tmp))
+                                (xtra (compile-bridge-objs clang root abs-tmp))
                                 (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
                                          (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so

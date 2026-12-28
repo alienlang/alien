@@ -8,53 +8,19 @@
 ;;;      constructor has to resolve every callback call before the first dispatch runs.
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.7, 8.1, 8.2, and 8.6). Prints `[SKIP]` when tools are absent.
 
-(import audio_rt_host_helpers :only (compile-aa-duplex-leaf))
+(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
+           compile-driver-object compile-alien-s-obj compile-shim-bridge compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
+           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type))
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
 
-;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or cwd.
-(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
-  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
-
-;; Walk upward looking for `ext/audio_rt/native/adsp_gate.h`.
-(def- find-root-up ((dir (? str))) -> str (!fs-ro)
-  (cond
-    ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "ext/audio_rt/native/adsp_gate.h")) dir)
-    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
-
-;; Probe a compiler binary on PATH (`clang` or `clang++`).
-(def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
-    (if (fx= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
-
-;; Determine canonical Alien host target for --out-obj, or "" when unsupported.
-(def- host-alien-target () -> str !exec
-  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
-          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
-          (t ""))))
-
-;; Compile a test entry point to a verified relocatable host object.
+;; Compile a driver with the native test cases on its import path.
 (def- compile-driver-input ((root str) (tmp str) (src str) (input str) (out str)) -> (? str) (!io !exec)
-  (let* ((obj (sh/path-join tmp out))
-         (r (sh/exec-cmd (list (sh/path-join root "build/alien")
-                               "--lib-dir" (sh/path-join root "lib")
-                               "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")
-                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                               "--target" (host-alien-target) "--file" src "--out-obj" obj)
-                         input)))
-    (if (fx= (at r 0) 0)
-      obj
-      (progn (print-err (cat "[FAIL] compile " out ":\n" (at r 1) (at r 2))) nil))))
+  (compile-driver-object root src input (sh/path-join tmp out)
+                         (list "--lib-dir" (sh/path-join root "tests/audio_rt/bridges"))))
 
 ;; Compile a checked-in Pure-Alien driver.
 (def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !exec)
@@ -93,30 +59,6 @@
             (progn (print-err (cat "[FAIL] host policy unit case group " (str (at r 0)) ":\n" (at r 2))) 1)))))
     1))
 
-;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
-;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
-;; compile against prototypes from the same compile that made the object they link.
-(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str) (extra (list str))) -> (? str) (!io !fs-ro !exec)
-  (let ((tgt (host-alien-target)))
-    (if (equal tgt "")
-      nil
-      (let* ((obj (sh/path-join tmp out-name))
-             (fp
-               (cond
-                 ((s/ends-with rel "adsp_shim_leaf_s.aln")
-                  (list "--allow-fp-simd" "--emit-leaf-sigs"))
-                 ((s/ends-with rel "adsp_native_core_leaf_s.aln")
-                  (list "--allow-fp-simd"))
-                 (t nil)))
-             (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                                     (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
-                                                       "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
-                                                 extra)))
-                             "")))
-        (if (fx= (at r 0) 0)
-          obj
-          (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
-
 ;; Compile `tests/audio_rt/audio_test_cb_s.aln` under `--alien-s --hidden --allow-fp-simd --verify-ir` with its
 ;; `--emit-header` (pinned by the Clang header audit, so prototype drift fails the build), and audit the object:
 ;; 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*` references.
@@ -143,14 +85,6 @@
            (progn (print "[OK] native_shim_test (audio_test_cb_s.o --allow-fp-simd: 0 UND, 0 .rodata, 0 __atomic_*)") obj)
            (progn (print-err (cat "[FAIL] audio_test_cb_s.o audit:\n" (at ru 1) (at ra 1) (at rs 1))) nil)))))))
 
-;; Compile and run a minimal program with the C sanitizer constructor and Alien entry.
-(def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool !exec
-  (let* ((bin (sh/path-join tmp (cat "san_probe_" tag)))
-         (main-obj (sh/path-join tmp "san_probe.o"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list "-x" "c" "/dev/null" "-x" "none" main-obj "-o" bin))) "")))
-    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
-
-
 ;; Supply headers directly to Clang so compiler-reported layout and prototype
 ;; data can be checked against the offsets and signatures used by Alien FFI.
 (def- header-flags ((root str) (tmp str)) -> (list str)
@@ -168,8 +102,6 @@
       ("ts_discontinuities" "56") ("frames_rendered" "72") ("restarts" "80") ("min_callback_frames" "88")
       ("max_callback_frames" "92") ("callbacks_admitted" "0") ("callbacks_rejected_closed" "16")
       ("gap_frames_marked" "64"))
-    ("adsp_spsc_fifo" ("sizeof" "384") ("cap_frames" "8") ("chans" "12") ("mask" "16") ("wr_idx" "128")
-      ("rd_idx" "256"))
     ("adsp_aa_duplex_ctx" ("sizeof" "400") ("gate" "0"))
     ("adsp_aa_duplex_account" ("sizeof" "112") ("discarded_resync_frames" "56"))
     ("adsp_ca_duplex_ctx" ("sizeof" "320") ("ts_baseline_valid" "292") ("last_frame0_valid" "296")
@@ -179,11 +111,6 @@
       ("xfade_samples_rendered" "472") ("process_errors" "488"))
     ("adsp_event" ("sizeof" "24") ("kind" "0") ("when" "8") ("value" "16"))
     ("adsp_aa_input_ops" ("sizeof" "32") ("get_xrun_count" "16") ("user" "0") ("read_nonblocking" "8"))
-    ("adsp_kernel_vtable" ("sizeof" "144") ("abi_version" "0") ("layout_hash" "8") ("slab_bytes" "16")
-      ("slab_align" "24") ("max_frames" "32") ("channels_in" "40") ("channels_out" "48")
-      ("latency_frames" "56") ("ring_capacity" "64") ("init" "72") ("param_set" "80") ("table_set" "88")
-      ("bank_set" "96") ("prefault" "104") ("position" "112") ("ring_push_n" "120") ("process" "128")
-      ("process_interleaved" "136"))
     ("adsp_ca_buffer" ("sizeof" "16") ("data" "8") ("num_channels" "0") ("data_byte_size" "4"))
     ("adsp_ca_buffer_list" ("sizeof" "16") ("buffers" "8") ("num_buffers" "0"))
     ("adsp_ca_manager" ("sizeof" "208") ("active_ctx" "136") ("retired_ctx" "152") ("slab" "160")
@@ -205,65 +132,6 @@
       ("sample_rate" "196") ("gate" "0") ("test_hook" "248") ("test_hook_user" "256"))
     ("adsp_gate" ("sizeof" "12"))
   ))
-
-;; Record each complete type, direct field, and nested stats field by name.
-(def- read-layouts ((lines (list str)) (record str) (parent str) (out (map str str))) -> (map str str)
-  (if (null lines)
-    out
-    (let* ((line (car lines))
-           (bar (string-find line "|" 0))
-           (entry (if (fx< bar 0) "" (sub line (fx+ bar 1) (len line))))
-           (col (s/trim-left entry))
-           (depth (fx- (len entry) (len col)))
-           (words (s/split-ws col))
-           (field (if (pairp words) (car (reverse words)) ""))
-           (off (if (fx< bar 0) "" (s/trim (sub line 0 bar))))
-           (rest (cdr lines)))
-      (cond
-        ((and (fx= depth 1) (s/starts-with col "struct adsp_"))
-         (read-layouts rest field "" out))
-        ((or (equal record "") (equal entry "")) (read-layouts rest "" "" out))
-        ((s/starts-with col "[sizeof=")
-         (read-layouts rest "" ""
-           (put out (cat record ".sizeof") (sub col 8 (string-find col "," 8)))))
-        ((fx= depth 3) (read-layouts rest record field (put out (cat record "." field) off)))
-        ((and (fx= depth 5) (equal parent "stats"))
-         (read-layouts rest record parent (put out (cat record ".stats." field) off)))
-        (t (read-layouts rest record parent out))))))
-
-;; Check exact field offsets and sizes, failing if a record or field is absent.
-(def- check-fields ((abi (map str str)) (record str) (pins (list (list str)))) -> bool !io
-  (cond
-    ((null pins) t)
-    (t (let* ((pin (car pins))
-              (key (cat record "." (car pin)))
-              (want (nth 1 pin))
-              (actual (get-or abi key "missing")))
-         (if (equal actual want)
-           (check-fields abi record (cdr pins))
-           (progn (print-err (cat "[FAIL] native shim layout " key " expected " want ", got " actual)) nil))))))
-
-;; Walk the pinned struct layouts.
-(def- check-records ((abi (map str str)) (pins (list (list any)))) -> bool !io
-  (or (null pins)
-      (and (check-fields abi (car (car pins)) (cdr (car pins)))
-           (check-records abi (cdr pins)))))
-
-;; Read the FunctionDecl type computed from the generated header by Clang.
-(def- header-type ((lines (list str)) (kind str) (name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((line (car lines))
-           (prefix (cat " " name " '"))
-           (pos (string-find line prefix 0))
-           (start (fx+ pos (len prefix))))
-      (if (and (fx>= pos 0) (s/contains line kind))
-        (let* ((end (string-find line "'" start))
-               (canonical (string-find line "':'" end)))
-          (if (and (equal kind "TypedefDecl ") (fx= canonical end))
-            (sub line (fx+ end 3) (string-find line "'" (fx+ end 3)))
-            (sub line start end)))
-        (header-type (cdr lines) kind name)))))
 
 ;; Check all native callback declarations, including pointer const and FP types.
 (def- callback-prototypes () -> (list (list str))
@@ -306,16 +174,6 @@
     ("atcb_val_spy" "int64_t (float *, uint32_t *, const float *, const float *, float *, float *, int64_t)")
     ("atcb_fill1" "int64_t (float *, int64_t, float)")
   ))
-
-;; Compare the pinned callback declarations with Clang's parsed prototypes.
-(def- check-prototypes ((ast (list str)) (pins (list (list str)))) -> bool !io
-  (if (null pins) t
-    (let* ((name (car (car pins)))
-           (actual (header-type ast "FunctionDecl " name))
-           (want (nth 1 (car pins))))
-      (if (equal actual want)
-        (check-prototypes ast (cdr pins))
-        (progn (print-err (cat "[FAIL] native shim prototype " name " expected " want ", got " actual)) nil)))))
 
 ;; Parse the literal and left-shift forms used by the public integer macros.
 (def- macro-int ((value str)) -> (? i64)
@@ -371,7 +229,7 @@
 
 ;; Check pthread_t's storage width from the typedef and Clang's target widths.
 (def- check-thread-width ((ast (list str)) (macros (map str str))) -> bool !io
-  (let* ((ty (header-type ast "TypedefDecl " "pthread_t"))
+  (let* ((ty (clang-header-type ast "TypedefDecl " "pthread_t"))
          (size (cond ((s/ends-with ty "*") "__SIZEOF_POINTER__")
                      ((s/contains ty "long long") "__SIZEOF_LONG_LONG__")
                      ((s/contains ty "long") "__SIZEOF_LONG__")
@@ -397,8 +255,8 @@
     (if (and (fx= (at dump 0) 0) (fx= (at defs 0) 0))
       (let ((lines (s/split-lines (at dump 1)))
             (macros (read-macros (s/split-lines (at defs 1)) (map))))
-        (and (check-records (read-layouts lines "" "" (map)) (layout-pins))
-             (check-prototypes lines (callback-prototypes))
+        (and (check-clang-layouts lines (append (layout-pins) (shim-common-layout-pins)))
+             (check-clang-prototypes lines (callback-prototypes))
              (check-constants macros (constant-pins))
              (check-thread-width lines macros)
              (check-byte-order macros)))
@@ -433,41 +291,11 @@
         (progn (print-err (cat "[FAIL] native shim header inlines (" tag "):\n" (at oc 2))) nil)))
     (progn (print-err "[FAIL] native shim header inlines: objcopy not found") nil)))
 
-;; Compile the bridge library and both plain and TSan-instrumented Typed Alien-S atomics.
-(def- compile-bridge-objs ((root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
-  (let ((tgt (host-alien-target)))
-    (if (equal tgt "")
-      nil
-      (let* ((bridge (sh/path-join tmp "nsb_bridge.o"))
-             (atom (sh/path-join tmp "audio_bridge_atomic.o"))
-             (atom-tsan (sh/path-join tmp "audio_bridge_atomic_tsan.o"))
-             (ca-leaf (compile-alien-s-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
-                                           "adsp_coreaudio_duplex_leaf_s.o" nil))
-             (ca-tsan (compile-alien-s-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
-                                           "adsp_coreaudio_duplex_leaf_s_tsan.o" (list "--tsan-atomics")))
-             (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                    "-O2" "--lib" "--lib-prefix" "nsb_" "--strict-types" "--verify-ir" "--caps" "ffi"
-                                    "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/native_shim_bridge.aln")
-                                    "--out-obj" bridge) ""))
-             (ra (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
-                                    "--verify-ir" "--target" tgt
-                                    "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
-                                    "--out-obj" atom) ""))
-             (rt (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
-                                    "--verify-ir" "--tsan-atomics" "--target" tgt
-                                    "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
-                                    "--out-obj" atom-tsan) ""))
-             )
-        (if (and (not (null ca-leaf)) (not (null ca-tsan))
-                 (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
-          (list bridge atom atom-tsan ca-leaf ca-tsan)
-          (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))))
-
 ;; Link the Alien driver, Typed Alien-S leaves, and native adapters in the requested mode.
 (def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (ca-obj str) (core-obj str) (cb-obj str) (xtra (list str))
                           (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((sanitized (or (equal tag "asan_ubsan") (equal tag "tsan"))))
-    (if (and sanitized (not (probe-sanitizer clang tmp tag extra-cc)))
+    (if (and sanitized (not (probe-sanitizer clang tmp tag extra-cc (sh/path-join tmp "san_probe.o"))))
     (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (if-some (inlines (compile-header-inlines clang root tmp tag (if (equal tag "rt_interpose") nil extra-cc)))
     (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
@@ -658,20 +486,25 @@
                                 ""))
              ;; Keep the actual C++ methods callable from Alien. Dead-strip the
              ;; original fixture entry and its dependencies from this executable.
+             ;; Compile it as main first so C++ supplies the implicit return 0.
              (r-cxx (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror"
                                        "-fno-inline-functions" "-ffunction-sections" "-fdata-sections"
-                                       "-Dmain=oboe_parity_main" "-Xclang" "-fdump-record-layouts"
+                                       "-Xclang" "-fdump-record-layouts"
                                        (cat "-I" inc) (cat "-I" tmp)
                                        "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" cxx-obj)
                                  ""))
              (size (oboe-callback-size (at r-cxx 1)))
-             (r-bin (if (and driver inlines (fx= (at r-so 0) 0) (fx= (at r-cxx 0) 0) (equal size "56"))
+             (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
+             (renamed (if (and objcopy (fx= (at r-cxx 0) 0))
+                         (sh/exec-cmd (list objcopy "--redefine-sym" "main=oboe_parity_main" cxx-obj) "")
+                         r-cxx))
+             (r-bin (if (and driver inlines (fx= (at r-so 0) 0) (fx= (at renamed 0) 0) (equal size "56"))
                       (sh/exec-cmd (list clangxx driver cxx-obj inlines oboe-obj
                                          (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-Wl,--gc-sections" "-o" bin)
                                    "")
                       (list 1 "" (cat "could not prepare lazy ELF link (C++ callback size " size ")")))))
         (if (not (fx= (at r-bin 0) 0))
-          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at r-cxx 2) (at r-bin 2))) 1)
+          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at renamed 2) (at r-bin 2))) 1)
           (fx+ (check-lazy-mode bin "0" "zero-frame closed gate")
                (fx+ (check-lazy-mode bin "c" "closed-gate zero-fill")
                     (check-lazy-mode bin "e" "render-error zero-fill"))))))))
@@ -941,7 +774,7 @@
 
 ;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((root (find-root (sh/cwd)))
+  (let ((root (find-root-at (sh/cwd) "ext/audio_rt/native/adsp_gate.h"))
         (tgt (host-alien-target)))
     (if (equal tgt "")
       (progn (print "[SKIP] native_shim_test: unsupported host target for --out-obj") 0)
@@ -956,7 +789,7 @@
                     (so-path (sh/path-join abs-tmp "libadsp_rt_interpose.so"))
                     ;; Exercise the real C11 kernel backend in every native build mode.
                     (_ (write-file kpath csrc))
-                    (san-probe (compile-driver-input root abs-tmp "/dev/stdin" "(def main () -> i64 0)\n" "san_probe.o"))
+                    (san-probe (compile-sanitizer-main root tgt (sh/path-join abs-tmp "san_probe.o")))
                     (ip-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o" nil))
                     (ip-leaf-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o" nil))
                     (iso (if (or (null ip-obj) (null ip-leaf-obj))
@@ -985,7 +818,7 @@
                         (core-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
                                                     "adsp_aaudio_core_leaf_s.o" nil))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
-                        (xtra (if (and cb-obj (audit-headers clang root abs-tmp)) (compile-bridge-objs root abs-tmp) nil))
+                        (xtra (if (and cb-obj (audit-headers clang root abs-tmp)) (compile-shim-bridge root abs-tmp "native_shim_bridge" "nsb_") nil))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
                         (r-cap (if (or (null leaf-obj) (null shim-obj) (null ca-obj)) 1
                                  (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj ca-obj)))

@@ -5,30 +5,21 @@
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (find-tool repo-root))
+(import audio_rt_host_helpers :only (find-tool repo-root host-alien-target expose-i64-inlines))
 
-(def- target () -> str !exec
-  (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
-    (cond ((equal h "Linux x86_64") "x86-64-linux") ((equal h "Linux aarch64") "aarch64-linux") ((equal h "Darwin arm64") "aarch64-apple-darwin") (t ""))))
 ;; Report build failures separately from reference disagreements.
 (def- build-ok ((r (tuple i64 str str))) -> bool !io
   (or (fx= (at r 0) 0) (progn (print-err (cat "[INVALID] native_plan_ref_test: does not build: " (at r 1) (at r 2))) nil)))
 (def- leaf ((root str) (dir str) (tgt str) (src str) (out str)) -> bool (!io !exec)
   (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out)) "")))
 
-;; Expose one Windows inline FIFO entry point to the driver, preserving the preprocessed body.
-(def- expose-fifo ((src str) (name str)) -> str
-  (let* ((prefix "\nstatic inline ") (decl (cat prefix "int64_t " name "(")) (at (string-find src decl 0)))
-    (if (or (fx< at 0) (fx>= (string-find src decl (fx+ at 1)) 0)) ""
-      (cat (sub src 0 (fx+ at 1)) (sub src (fx+ at (len prefix)) (len src))))))
-
 ;; Compile the shipped header's Windows fallback with just its two FIFO entry points made public.
 (def- windows-queue ((root str) (dir str)) -> bool (!io !exec)
   (let ((r (sh/exec-cmd (list "cc" "-std=gnu11" "-Wall" "-Werror" "-E" "-x" "c" "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES"
                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")) "")))
     (and (build-ok r)
-         (let ((src (expose-fifo (expose-fifo (at r 1) "adsp_s_fifo_init") "adsp_s_fifo_plan")))
-           (if (equal src "") (progn (print-err "[INVALID] native_plan_ref_test: missing or repeated Windows FIFO definition") nil)
+         (let ((src (expose-i64-inlines (at r 1) '("adsp_s_fifo_init" "adsp_s_fifo_plan"))))
+           (if (null src) (progn (print-err "[INVALID] native_plan_ref_test: missing or repeated Windows FIFO definition") nil)
              (build-ok (sh/exec-cmd (list "cc" "-std=gnu11" "-x" "cpp-output" "-O2" "-Wall" "-Werror" "-Wno-unused-function"
                                           "-c" "-" "-o" (sh/path-join dir "w.o")) src)))))))
 ;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as
@@ -51,6 +42,6 @@
 
 ;; Entry point: 0 on pass, 1 when a group disagrees, 2 when there is no answer.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((tgt (target)))
+  (let ((tgt (host-alien-target)))
     (if (or (equal tgt "") (null (find-tool "cc")) (null (find-tool "ar"))) (progn (print "[SKIP] native_plan_ref_test: no host linker") 0)
       (sh/with-temp-dir "adsp-plan" (lambda ((dir str)) -> i64 (run-in (repo-root) tgt dir))))))
