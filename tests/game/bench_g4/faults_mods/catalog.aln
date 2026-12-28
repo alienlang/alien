@@ -1,0 +1,102 @@
+;;; Fault catalog, bridge output faults, and the fault-running checks.
+
+(module bench_g4.faults_mods.catalog
+  (export Fault faults edits-json output-faults check-faults check-stuck-scratch)
+  (import bench_g4.support :only (Ctx chk ctx-fake fake has-text pass shell swap swap-all))
+  (import bench_g4.checkout :only (expect-fail run-elf run-unpriv-elf))
+
+  ;; ---- Faults ----
+
+  ;; One planted fault: a script of the stand-in checkout, text to replace, its replacement and the expected error.
+  (struct Fault (file str) (old str) (new str) (want str))
+
+  ;; Fault in the compiler after it wrote $out, and in Node before it runs.
+  (def- alien-fault ((command str) (want str)) -> Fault
+    (make-fault "build/alien" "printf abcdefghijklm >\"$out\"" command want))
+
+  (def- node-fault ((operation str) (command str) (want str)) -> Fault
+    (make-fault "bin/node" "if [" (cat "if [ \"$2\" = " operation " ]; then " command "; fi\nif [") want))
+
+  ;; Children that fail, are killed, print something else, or leave no regular file.
+  (def faults () -> (list Fault)
+    (let ((gone "missing or not a regular file: "))
+      (list (alien-fault "echo type error >&2; exit 3" "exit 3 from")
+            (alien-fault "echo type error >&2; exit 3" "\ntype error")
+            (alien-fault "kill -9 $$" "exit 137 from")
+            (alien-fault "exit 124" "timed out after 300 s: ")
+            (alien-fault ":" gone)
+            (alien-fault "[ \"$(wc -l <\"$ROOT/log\")\" -ge 3 ] || printf abc >\"$out\"" gone)
+            (alien-fault "mkfifo \"$out\"" gone)
+            (alien-fault "mkdir \"$out\"" gone)
+            (alien-fault "ln -s \"$ROOT/log\" \"$out\"" gone)
+            (alien-fault "ln -s \"$out\" \"$out\"" gone)
+            (alien-fault ": >\"$out\"" "invalid size of ")
+            (node-fault "sizes" "echo no zlib >&2; exit 5" "\nno zlib")
+            (node-fault "sizes" "echo '[[13]]'; exit" "invalid size of ")
+            (node-fault "sizes" "echo '[[13,9007199254740993]]'; exit" "invalid size of ")
+            (node-fault "sizes" "echo '[[13,1e300]]'; exit" "invalid size of ")
+            (node-fault "sizes" "echo '[[9007199254740993,33]]'; exit" "invalid size of ")
+            (node-fault "sizes" "echo '[[1e300,33]]'; exit" "invalid size of ")
+            (node-fault "sizes" "echo '[[13,33],[1,1]]'; exit" "bridge did not answer every size request")
+            (node-fault "sizes" "echo '[[13,'; exit" "malformed JSON from ")
+            (node-fault "sizes" "rm \"$ROOT/build/games/alien_games_livec.wasm\""
+                        (cat gone "build/games/alien_games_livec"))
+            (node-fault "g4b" "echo '{}'; exit 7" "exit 7 from")
+            (node-fault "g4b" "kill -9 $$" "exit 137 from")
+            (node-fault "g4b" "exit" "G4B malformed JSON: ")
+            (make-fault "bench/games/bench_g4.mjs" "const sizes" "const" "SyntaxError")
+            (make-fault "ext/game/web/alien_game_host.mjs" "log('destroy');" "throw new Error('lost context');"
+                        "lost context"))))
+
+  ;; Bridge output of 100 applied edits of 2 ms that compiled in 1 ms.
+  (def edits-json () -> str
+    (cat "{\"runtime\":\"Node v24.0.0\",\"submitted\":100,\"applied_durations\":[" (repeated 100 "2" "")
+         "],\"compile_only\":[" (repeated 100 "1" "") "],\"never_applied\":0,"
+         "\"livec_wasm_bytes\":20,\"livec_wasm_gzip9_bytes\":40}\n"))
+
+  ;; x repeated n times with commas.
+  (def- repeated ((n i64) (x str) (acc str)) -> str
+    (if (fx= n 0) acc (repeated (fx- n 1) x (if (equal acc "") x (cat acc "," x)))))
+
+  ;; Edits of that output that must be refused, with the expected error.
+  (def output-faults () -> (list Fault)
+    (list (make-fault "g4b.json" "[2," "[-2," "G4B invalid applied_durations[0]: -2")
+          (make-fault "g4b.json" "[2," "[250.001," "G4B invalid applied_durations[0]: 250.001")
+          (make-fault "g4b.json" "[2," "[null," "G4B invalid applied_durations[0]: null")
+          (make-fault "g4b.json" "[2," (cat "[1" (swap-all (repeated 350 "0" "") "," "" 0) ",") "overflows f64 range")
+          (make-fault "g4b.json" "[2," "[" "G4B counts differ: 99 applied and 0 never applied of 100")
+          (make-fault "g4b.json" "\"submitted\":100" "\"submitted\":99" "G4B invalid submitted: 99")
+          (make-fault "g4b.json" "Node v24" "Bun 1" "G4B invalid runtime: ")
+          (make-fault "g4b.json" "bytes\":40" "bytes\":0" "G4B invalid livec_wasm_gzip9_bytes: 0")
+          (make-fault "g4b.json" (repeated 100 "1" "") (repeated 100 "3" "") "G4B livec_compile_p50_ms exceeds p50_ms")
+          (make-fault "g4b.json" "}\n" "" "G4B malformed JSON: ")))
+
+  ;; Each planted fault must fail with its own error and leave the old report and no scratch file.
+  (def check-faults ((c Ctx) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null fs)
+      (pass (cat (str n) " faults in children and their output are refused"))
+      (let* ((f (car fs)) (path (fake c (fault-file f))) (saved (read-file path))
+             (_bug (write-file path (swap saved (fault-old f) (fault-new f))))
+             (r (run-elf c (ctx-fake c) nil nil)))
+        (write-file path saved)
+        (write-file (fake c "build/games/alien_games_livec.wasm") "abcdefghijklmnopqrst")
+        (and (expect-fail c (cat (fault-file f) " fault " (str n)) r (fault-want f))
+             (check-faults c (cdr fs) (fx+ n 1))))))
+
+  ;; A scratch directory that cannot be removed fails the run, also when that already failed for another reason.
+  (def check-stuck-scratch ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (fake c "build/alien")) (saved (read-file path)) (tmp (fake c "tmp"))
+           (lock "chmod 500 \"$ROOT/tmp\"")
+           (_a (write-file path (cat saved lock "\n")))
+           (late (run-unpriv-elf c (ctx-fake c) nil nil))
+           (_free (shell "chmod 700 \"$1\" && rm -r \"$1\"/*" (list tmp)))
+           (_b (write-file path (cat saved lock "; echo type error >&2; exit 3\n")))
+           (both (run-unpriv-elf c (ctx-fake c) nil nil))
+           (_free2 (shell "chmod 700 \"$1\" && rm -r \"$1\"/*" (list tmp))))
+      (write-file path saved)
+      (and (expect-fail c "scratch directory stuck" late "cannot remove the scratch directory ")
+           (expect-fail c "failed compiler and scratch directory stuck" both "exit 3 from")
+           (chk (has-text (at both 2) "cannot remove the scratch directory ")
+                (cat "stuck scratch directory not reported: " (at both 2)))
+           (pass "a scratch directory that cannot be removed fails the run"))))
+)

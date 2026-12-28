@@ -1,0 +1,92 @@
+;;; Animated WebP blend parity and chunk construction for the VP8L suite.
+
+(module gif_webp.vp8l_fast_mods.blend
+  (export m2h-ref-blend m2h-vp8l-chunk m2h-solid-vp8l m2h-check-blend-parity? m2h-enc-vp8l-body m2h-fill-solid! m2h-check-rect-eq? m2h-check-anim-blend)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import webp_encode_p0 :as wep)
+  (import webp_encode_huff :as weh)
+  (import webp :as wa)
+  (import gif_webp.common :only (all-calls? argb32 bits! budget-err? exact-sb-empty? m2h-anmf m2h-chunk mk-img ok
+            put-bits put-vp8l-hdr! revb rgb32 rgba rgba32 set-i32s! set-u32s! u32s-ok? vp8l-put-px! vp8l-px-bits
+            vp8l-raw-sub-hdr! vp8l-wrap webp-anim when-ok when-oks))
+  (import gif_webp.vp8l_w4b :only (argb->rgba-u32 fill-photo-rgba! find-fib-colliding))
+
+  ;; Reference libwebp BlendPixelNonPremult for one packed RGBA u32 pair.
+  (def m2h-ref-blend ((dst i64) (src i64)) -> i64
+    (let ((sa (fxshr src 24)))
+      (cond
+        ((fx= sa 0) dst)
+        ((fx= sa 255) src)
+        (t (let* ((da (fxshr dst 24)) (dfa (fxshr (fx* da (fx- 256 sa)) 8)) (ba (fx+ sa dfa))
+                  (sc (fx/ 16777216 ba))
+                  (r (fxshr (fx* (fx+ (fx* (fxand src 255) sa) (fx* (fxand dst 255) dfa)) sc) 24))
+                  (g (fxshr (fx* (fx+ (fx* (fxand (fxshr src 8) 255) sa) (fx* (fxand (fxshr dst 8) 255) dfa)) sc) 24))
+                  (b (fxshr (fx* (fx+ (fx* (fxand (fxshr src 16) 255) sa) (fx* (fxand (fxshr dst 16) 255) dfa)) sc) 24)))
+             (rgba32 r g b ba))))))
+
+  ;; Encodes raw RGBA u8-vec as a VP8L chunk body (without 20-byte RIFF/VP8L header).
+  (def m2h-enc-vp8l-body ((w i64) (h i64) (rgba u8-vec) (pal bool)) -> str
+    (let ((wb (ok (webp/webp-lossless-encode-with-opts (mk-img w h rgba)
+                    (webp/webp-encode-opts 0 pal t 0 0) (c/codec-default-limits)))))
+      (sub wb 20 (fx+ 20 (c/u32le wb 16)))))
+
+  ;; Wraps an encoded VP8L RGBA buffer in a RIFF "VP8L" chunk.
+  (def m2h-vp8l-chunk ((w i64) (h i64) (rgba u8-vec) (pal bool)) -> str
+    (m2h-chunk "VP8L" (m2h-enc-vp8l-body w h rgba pal)))
+
+  ;; Fills a solid packed RGBA u32 buffer of length n pixels.
+  (def m2h-fill-solid! ((i i64) (n i64) (px i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (m2h-fill-solid! (fx+ i 1) n px (u8-vec-set-u32 out (fxshl i 2) px))))
+
+  ;; Encodes a solid w x h RGBA color as a RIFF "VP8L" chunk.
+  (def m2h-solid-vp8l ((w i64) (h i64) (px i64) (pal bool)) -> str
+    (let ((n (fx* w h))) (m2h-vp8l-chunk w h (m2h-fill-solid! 0 n px (u8-vec-make (fxshl n 2) 0)) pal)))
+
+  ;; Verifies composited canvas sub-rect [fx..fx+fw) x [fy..fy+fh) against BlendPixelNonPremult(f0, f1).
+  (def m2h-check-blend-parity? ((got u8-vec) (f0 u8-vec) (f1 u8-vec) (cw i64) (fx i64) (fy i64)
+                                 (fw i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((y (fx/ i fw)) (x (fx- i (fx* y fw)))
+             (co (fxshl (fx+ (fx* (fx+ fy y) cw) (fx+ fx x)) 2)) (so (fxshl i 2)))
+        (and (fx= (u8-vec-u32-at got co) (m2h-ref-blend (u8-vec-u32-at f0 so) (u8-vec-u32-at f1 so)))
+             (m2h-check-blend-parity? got f0 f1 cw fx fy fw (fx+ i 1) n)))))
+
+  ;; Verifies composited canvas sub-rect [fx..fx+fw) x [fy..fy+fh) equals src pixel-for-pixel (overwrite mode).
+  (def m2h-check-rect-eq? ((got u8-vec) (src u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((y (fx/ i fw)) (x (fx- i (fx* y fw)))
+             (co (fxshl (fx+ (fx* (fx+ fy y) cw) (fx+ fx x)) 2)))
+        (and (fx= (u8-vec-u32-at got co) (u8-vec-u32-at src (fxshl i 2)))
+             (m2h-check-rect-eq? got src cw fx fy fw (fx+ i 1) n)))))
+
+  ;; Fills a (w x h) RGBA pair exercising da in {0, 1, 127, 254, 255} and sa across 0..255 (opaque & semi runs).
+  (def- m2h-fill-pair! ((f0 !u8-vec) (f1 !u8-vec) (w i64) (i i64) (n i64)) -> (pair u8-vec u8-vec)
+    (if (fx>= i n) (cons f0 f1)
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w))) (o (fxshl i 2)) (ym (fxmod y 5))
+             (da (cond ((fx= ym 0) 255) ((fx= ym 1) 0) ((fx= ym 2) 127) ((fx= ym 3) 254) (t 1)))
+             (sa (cond ((fx< x 6) 0) ((fx< x 12) 255) ((fx= x 12) 120) ((fx= x 13) 255)
+                       (t (fxand (fx+ x (fx* y 17)) 255))))
+             (dpx (rgba32 (fxand (fx* x 13) 255) (fxand (fx* y 23) 255) (fxand (fx+ x y) 255) da))
+             (spx (rgba32 (fxand (fx+ (fx* x 19) 5) 255) (fxand (fx+ (fx* y 31) 11) 255)
+                          (fxand (fx+ (fx* x 7) (fx* y 3)) 255) sa)))
+        (m2h-fill-pair! (u8-vec-set-u32 f0 o dpx) (u8-vec-set-u32 f1 o spx) w (fx+ i 1) n))))
+
+  ;; Verifies a 3-frame animation (blend=1/disp=0, blend=0/disp=1, full overwrite) against m2h-ref-blend.
+  (def m2h-check-anim-blend ((cw i64) (ch i64) (fx i64) (fy i64) (fw i64) (fh i64)) -> bool
+    (let* ((n (fx* fw fh))
+           (pr (m2h-fill-pair! (u8-vec-make (fxshl n 2) 0) (u8-vec-make (fxshl n 2) 0) fw 0 n))
+           (f0 (car pr)) (f1 (cdr pr))
+           (wb (webp-anim cw ch
+                 (m2h-anmf fx fy fw fh 40 1 0 (m2h-vp8l-chunk fw fh f0 nil))
+                 (m2h-anmf fx fy fw fh 40 0 1 (m2h-vp8l-chunk fw fh f1 nil))
+                 (m2h-anmf 0 0 cw ch 40 1 0 (m2h-vp8l-chunk cw ch (u8-vec-make (fxshl (fx* cw ch) 2) 255) t)))))
+      (when-ok (an (wa/webp-decode-anim wb (wa/webp-anim-default-limits)))
+        (let ((frs (wa/webpanimation-frames an)))
+          (and (fx= (len frs) 3)
+               (m2h-check-blend-parity? (img/image-bytes (wa/webpframe-image (nth 1 frs))) f0 f1 cw fx fy fw 0 n)
+               (fx= (u8-vec-u32-at (img/image-bytes (wa/webpframe-image (nth 2 frs))) 0) 4294967295))))))
+)

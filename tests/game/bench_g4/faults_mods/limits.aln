@@ -1,0 +1,101 @@
+;;; Time limits, process-group signals, and nested watchdog checks.
+
+(module bench_g4.faults_mods.limits
+  (export leftovers-source signal-source signals-clean deadline-source run-deadline leftovers deadline-cleans check-ends)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx Out StrList build chk ctx-elf ctx-fake fake has-text pass swap work))
+  (import bench_g4.checkout :only (clean-p run-argv run-env))
+
+  ;; ---- Time limit and signals ----
+
+  ;; Shell text that waits until neither the processes listed in pids nor a scratch directory is left, for at most 5 s. It
+  ;; prints what is, ends it, and prints how many processes there were.
+  (def leftovers-source () -> str
+    (string-join
+      (list "left() { ls -d tmp/alien-g4.* $(sed 's,^,/proc/,' pids) 2>/dev/null; }"
+            "n=0; while [ -n \"$(left)\" ] && [ $n -lt 100 ]; do sleep 0.05; n=$((n + 1)); done"
+            "[ -z \"$(left)\" ] || { left; kill -s KILL $(cat pids); }"
+            "echo \"$(wc -l <pids) processes\"")
+      "\n"))
+
+  ;; Shell program that starts the benchmark ($2) in the stand-in checkout $1 in a process group of its own, waits for the
+  ;; slow compiler, and sends signal $3 to the group. A shell starts background commands with SIGINT ignored, unlike a
+  ;; terminal.
+  (def signal-source () -> str
+    (string-join
+      (list "PATH=/usr/bin:/bin"
+            "cd \"$1\" && rm -f pids"
+            "env --default-signal=INT PATH=\"$1/bin\" \"$(command -v timeout)\" -k 5 -- 60 \"$2\" >/dev/null 2>&1 &"
+            "group=$!"
+            "n=0; until [ -s pids ] || [ $n -ge 600 ]; do sleep 0.05; n=$((n + 1)); done"
+            "ls -d tmp/alien-g4.* >/dev/null || echo 'no scratch directory'"
+            "kill -s \"$3\" -- \"-$group\"\n")
+      "\n"))
+
+  ;; A signal to the process group of the benchmark, even SIGKILL, ends the compiler with its child and removes the
+  ;; scratch directory.
+  (def signals-clean ((c Ctx) (signals StrList)) -> bool (!io !fs !fs-ro !exec)
+    (or (null signals)
+        (let ((r (sh/exec-timeout 90 (run-env c nil)
+                   (list "/bin/sh" "-c" (cat (signal-source) (leftovers-source)) "_" (ctx-fake c) (ctx-elf c)
+                         (car signals)) "")))
+          (and (chk (equal (at r 1) "2 processes\n") (cat "after SIG" (car signals) ": " (at r 1) (at r 2)))
+               (clean-p c (cat "SIG" (car signals)))
+               (signals-clean c (cdr signals))))))
+
+  ;; Program that runs a command in the checkout $1 with the scratch directory $2 for at most $3 seconds. The command
+  ;; follows. It is its own watchdog.
+  (def deadline-source () -> str
+    (string-join
+      (list "(import games_bench_host :as host)"
+            "(def run ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)"
+            "  (progn"
+            "    (host/guarded (car args) (nth 1 args)"
+            "      (lambda ((h host/Host)) -> str (host/checked h (int (nth 2 args)) nil (cdr (cddr args)))))"
+            "    0))"
+            "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)"
+            "  (or (host/watchdog-main (cdr (sys-argv))) (run (cdr (sys-argv)))))\n")
+      "\n"))
+
+  ;; Run a command with that program.
+  (def run-deadline ((c Ctx) (secs str) (argv StrList)) -> Out (!fs !exec)
+    (run-argv c (ctx-fake c) nil
+      (append (list (work c "deadline") (ctx-fake c) (fake c "tmp/alien-g4.deadline") secs) argv)))
+
+  ;; What is left of the processes in pids and of scratch directories, and how many processes there were.
+  (def leftovers ((c Ctx)) -> str (!fs-ro !exec)
+    (let ((r (sh/exec-timeout 60 nil (list "/bin/sh" "-c" (cat "cd \"$1\"\n" (leftovers-source)) "_" (ctx-fake c)) "")))
+      (cat (at r 1) (at r 2))))
+
+  ;; At the time limit of games_bench_host.aln, a command and what it started end within seconds. The scratch directory of
+  ;; a nested benchmark is gone when the outer program exits.
+  (def deadline-cleans ((c Ctx) (label str) (argv StrList)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((_old (sys-unlink (fake c "pids")))
+           (start (sys-time-ns))
+           (r (run-deadline c "3" argv))
+           (secs (/ (- (sys-time-ns) start) 1000000000))
+           (clean (clean-p c label))
+           (left (leftovers c)))
+      (and (chk (and (not (fx= (at r 0) 0)) (has-text (at r 2) "timed out after 3 s: "))
+                (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+           (chk (< secs 30) (cat label ": took " (str secs) " s"))
+           (chk (equal left "2 processes\n") (cat label ": " left))
+           clean)))
+
+  ;; Time limits and signals while a compiler waits for a slow child of its own.
+  (def check-ends ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (fake c "build/alien")) (saved (read-file path)) (probe (work c "deadline.aln"))
+           (slow (cat "sleep 300 &\nprintf '%s\\n' $$ $! >\"$ROOT/pids.new\"\n"
+                      "mv \"$ROOT/pids.new\" \"$ROOT/pids\"\nwait")))
+      (write-file probe (deadline-source))
+      (write-file path (swap saved "printf abcdefghijklm >\"$out\"" slow))
+      (let ((ok (and (build c probe (list "--out-elf" (work c "deadline")))
+                     (deadline-cleans c "time limit of a compiler" (list "build/alien" "x"))
+                     (deadline-cleans c "time limit of a benchmark" (list (ctx-elf c) "--no-write"))
+                     (deadline-cleans c "time limit of a benchmark whose stderr goes elsewhere"
+                                      (list "/bin/sh" "-c" "\"$1\" --no-write 2>/dev/null; exit" "_" (ctx-elf c)))
+                     (signals-clean c (list "TERM" "INT" "KILL")))))
+        (write-file path saved)
+        (sys-unlink (fake c "pids"))
+        (and ok (pass "time limits and signals end the compiler with its child and leave no scratch directory")))))
+)

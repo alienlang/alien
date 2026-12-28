@@ -1,0 +1,106 @@
+;;; Transcript checks for the studio page suite.
+
+(module studio_suite.page_mods.checks
+  (export text-at check-ui check-source check-downloads check-download)
+  (import sjson :as j)
+  (import str :as s)
+  (import studio_suite.support :only (native chk out eq-outs slice-vec native-bytes))
+  (import studio_suite.page_mods.dom_steps :only (readout-ids))
+
+  ;; Text i of output array k of o.
+  (def text-at ((o any) (k str) (i i64)) -> str
+    (let ((v (if (has o k) (get o k) (vec)))) (if (fx< i (len v)) (str (at v i)) "?")))
+
+  ;; Check every page transcript, where size is the total byte count of both Wasm modules.
+  (def check-ui ((o any) (size i64)) -> bool
+    (chk (equal (text-at o "ui-boot" 0) (cat "Wasm32 Ready (" (native-bytes size) ", 0 imports)"))
+         (cat "ui-boot status: " (out o "ui-boot")))
+    (chk (and (s/starts-with (text-at o "ui-boot" 6) "portrait-exif6.jpg (") (s/ends-with (text-at o "ui-boot" 6) " KiB)")
+              (equal (text-at o "ui-boot" 1) "Probe: JPEG 192x128 3ch EXIF-6") (equal (text-at o "ui-boot" 8) "128 x 192")
+              (equal (text-at o "ui-boot" 2) "Decode: 1.0 ms | Grade: 1.0 ms")
+              (equal (text-at o "ui-boot" 11) "Original (1.0 ms)")
+              (s/contains (text-at o "ui-boot" 20) "Alien Mobile Media Studio v2") (equal (text-at o "ui-boot" 29) "1.0 ms")
+              (s/ends-with (text-at o "ui-boot" 28) "x smaller") (equal (text-at o "ui-boot" 30) ""))
+         (cat "ui-boot texts: " (out o "ui-boot")))
+    (eq-outs o
+      (list
+        (cons "ui-fail-media" "[\"Wasm32 Load Failed\",\"pill pill-error\",\"HTTP 503 loading ./alien_media_full.wasm\",false,0]")
+        (cons "ui-fail-core" "[\"Wasm32 Load Failed\",\"pill pill-error\",\"HTTP 503 loading ./studio_core.wasm\",false,0]")
+        (cons "ui-boot-dl" "false") (cons "ui-boot-pill" "[\"pill pill-ready\",true]")
+        (cons "ui-size" "[128,192,[98304,128,192],[0,0]]")
+        (cons "ui-thumb" (cat "[\"Thumb 1/2\",\"Scale 1/2: 64x96 in 1.0 ms\",\"Crop: Full Frame\",\"6 (Rotate 90 CW) [Applied]\","
+                              "\"Thumb 1/2 (64x96): 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+        (cons "ui-thumb-on" "[false,true,true,true]")
+        (cons "ui-crop" (cat "[\"Top-Left 50% (Stored orientation)\",\"Scale: Full (1:1 native decode)\","
+                             "\"ROI (0, 0) 96x64 (Stored orientation) in 1.0 ms\",\"6 (Rotate 90 CW) (Stored orientation)\","
+                             "\"Crop (0,0 96x64): 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+        (cons "ui-crop-on" "[true,false,false,true]")
+        (cons "ui-crop-br" "[\"ROI (96, 64) 96x64 (Stored orientation) in 1.0 ms\"]")
+        (cons "ui-preset" "[\"3D LUT Cinema (1.0 ms)\",\"Crop (96,64 96x64): 1.0 ms | Grade: 1.0 ms\"]")
+        (cons "ui-preset-px" "[6,true]") (cons "ui-preset-on" "[false,false,false,false,false,true]")
+        (cons "ui-crop-off" "[\"Thumb 1/2\",\"Crop: Full Frame\"]")
+        (cons "ui-crop-off-on" "[true,true,false]") (cons "ui-raw" "[\"6 (Rotate 90 CW) [Raw]\",\"192 x 128\",\"Full\"]")
+        (cons "ui-oriented" "[\"6 (Rotate 90 CW) [Applied]\",\"128 x 192\"]")
+        (cons "ui-revoked" "[\"blob:1\",\"blob:2\",\"blob:3\"]")
+        (cons "ui-encode" "[\"1.0 ms\"]") (cons "ui-badfmt" "[\"Unsupported output format: 9\",\"--\",\"--\",\"--\"]")
+        (cons "ui-badfmt-dl" "true") (cons "ui-badfmt-links" "5")
+        (cons "ui-gif" (cat "[\"a \\\"b\\\".gif (36 B)\",\"Full (ROI N/A)\",\"Scale: Full (1:1 native decode)\","
+                            "\"Region decode supports JPEG/PNG/WebP; showing full frame\",\"1 (Normal) [Raw]\","
+                            "\"Decode: 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+        (cons "ui-gif-on" "[false]")
+        (cons "ui-gif-th" (cat "[\"Full (Thumb N/A)\",\"Thumbnail decode unsupported for this format; showing full frame\","
+                               "\"Crop: Full Frame\",\"1 (Normal) [Raw]\",\"Decode (Thumb N/A): 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+        (cons "ui-gif-full" (cat "[\"Full\",\"Scale: Full (1:1 native decode)\",\"Crop: Full Frame\",\"1 (Normal) [Raw]\","
+                                 "\"Decode: 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+        (cons "ui-bad" "[\"tile: unrecognized image format\",\"reset probe-badge\",\"reset enc-bytes\",\"reset meta-mode\"]")
+        (cons "ui-bad-dl" "[true,false,1,1]")
+        (cons "ui-empty" "[\"Selected file is empty (0 B).\",\"reset probe-badge\",\"reset enc-bytes\",\"reset meta-mode\"]")
+        (cons "ui-limit" "[\"\",\"limit (36 B)\"]")
+        (cons "ui-large" (cat "[\"File (16.00 MiB) exceeds 16.00 MiB limit.\",\"reset probe-badge\",\"reset enc-bytes\","
+                              "\"reset meta-mode\"]"))
+        (cons "ui-unnamed" "[\"uploaded-image (102 B)\",\"Probe: BMP 4x4 3ch EXIF-1\"]")
+        (cons "ui-unreadable" "[\"Failed to read file: disk gone\",\"reset probe-badge\",\"reset enc-bytes\",\"reset meta-mode\"]")
+        (cons "ui-drop" "[true,false,true,false,\"drop.gif (36 B)\"]") (cons "ui-webp-on" "[false,false,true]")
+        (cons "ui-code" "[\"Failed to read file: AMM error 7\"]")
+        (cons "ui-no-reason" "[\"Failed to read file: Unknown Wasm32 media error\"]")
+        (cons "ui-hide" "[1,true]") (cons "ui-trapped" "[\"Probe: WebP (VP8) 192x144 3ch EXIF-1\",\"\"]")
+        (cons "ui-disposed" "[\"Probe: PNG 160x160 4ch Alpha EXIF-1\",\"\"]") (cons "ui-renewed" "1")
+        (cons "ui-readout" (cat "[\"Metadata readout unavailable: injected trap\",\"reset "
+                                (string-join (readout-ids) "\",\"reset ") "\"]"))
+        (cons "ui-readout-page" "[[102400,160,160],\"Metadata readout unavailable: injected trap\",false,false,true,1]")))
+    (check-downloads o)
+    (check-source o "ui-webp" "gradient-photo.webp (" "Probe: WebP (VP8) 192x144 3ch EXIF-1")
+    (check-source o "ui-sticker" "alpha-sticker.png (" "Probe: PNG 160x160 4ch Alpha EXIF-1")
+    (check-source o "ui-readout-next" "alpha-sticker.png (" "Probe: PNG 160x160 4ch Alpha EXIF-1"))
+
+  ;; Check that output k of o names source text prefix name, shows probe badge probe, and has no error.
+  (def check-source ((o any) (k str) (name str) (probe str)) -> bool
+    (chk (and (s/starts-with (text-at o k 0) name) (equal (text-at o k 1) probe) (equal (text-at o k 2) ""))
+         (cat k ": " (out o k))))
+
+  ;; Check the encode texts and the download of every format against the size of the downloaded file, and that quality 10
+  ;; makes a smaller JPEG than quality 80.
+  (def check-downloads ((o any)) -> bool
+    (let ((dl (if (has o "ui-dl") (get o "ui-dl") (vec))))
+      (chk (fx= (len dl) 4) "ui-dl count")
+      (check-download dl 0
+        (list "[false,true,\"0.5\",\"image/png\",\"alien-studio-output.png\",\"A\",\"blob:1\",1,true]"
+              "[false,true,\"0.5\",\"image/webp\",\"alien-studio-output.webp\",\"A\",\"blob:2\",1,true]"
+              "[false,false,\"1\",\"image/webp\",\"alien-studio-output.webp\",\"A\",\"blob:3\",1,true]"
+              "[false,false,\"1\",\"image/jpeg\",\"alien-studio-output.jpg\",\"A\",\"blob:4\",1,true]"))
+      (let ((hi (at (at dl 3) 0)) (low (get o "ui-low")))
+        (chk (and (equal (text-at o "ui-quality" 0) "10") (equal (text-at o "ui-quality" 1) (native-bytes hi)) (fx< (at low 0) hi)
+                  (equal (at low 1) (native-bytes (at low 0))))
+             (cat "ui-low: " (out o "ui-low") " after " (out o "ui-quality"))))))
+
+  ;; Check download records dl[i..]: file size, the three encode texts for a 128x192 frame, then the rest as JSON.
+  (def check-download ((dl (vec any)) (i i64) (rests (list str))) -> bool
+    (if (null rests)
+      t
+      (let* ((x (at dl i))
+             (texts (cdr (j/decode (native "encode" (cat "{\"raw\":98304,\"enc\":" (str (at x 0)) ",\"ms\":1}"))))))
+        (chk (and (equal (at x 1) (j/jget-str texts "enc-bytes" "?")) (equal (at x 2) (j/jget-str texts "enc-ratio" "?"))
+                  (equal (at x 3) "1.0 ms") (equal (j/encode (slice-vec x 4 (len x) (vec))) (car rests)))
+             (cat "ui-dl " (str i) ": got " (j/encode x)))
+        (check-download dl (fx+ i 1) (cdr rests)))))
+)
