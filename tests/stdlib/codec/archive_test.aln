@@ -6,10 +6,12 @@
 ;;; fractional mtimes, GNU 'L', base-256, signed checksums), PKZIP stored/deflated round trips,
 ;;; 65535 B comments with decoy EOCD signatures, 12/16-byte Data Descriptors, CD/LFH cross-checks,
 ;;; polyglot gap blocking, encrypted/symlink/method rejection, overlapping zip-bomb rejection,
-;;; duplicate-path enforcement, resource caps, and 100 MiB tar.gz & zip bombs.
+;;; duplicate-path enforcement, resource caps, 100 MiB tar.gz & zip bombs, and Windows device names.
 
 (import codec_test_helpers :as th)
 (import compress.archive :as arc)
+(import tar_checked :as tc)
+(import zip_checked :as zc)
 (import deflate :as z)
 (import result :as res)
 
@@ -1687,6 +1689,183 @@
           (and (fx= (bytes-u16-at utf8-zip (fx+ l0 6)) 0) (fx= (bytes-u16-at utf8-zip (fx+ l1 6)) 2048)
                (fx= (bytes-u16-at utf8-zip (fx+ c0 8)) 0) (fx= (bytes-u16-at utf8-zip (fx+ c1 8)) 2048))))))
 
+;; ---------------------------------------------------------------------------
+;; Windows device names, refused on every host on both encode and decode
+;; ---------------------------------------------------------------------------
+
+;; Puts prefix before every string of xs, then appends rest.
+(def- prefix-all ((prefix str) (xs (list str)) (rest (list str))) -> (list str)
+  (if (null xs) rest (cons (cat prefix (car xs)) (prefix-all prefix (cdr xs) rest))))
+
+;; Every Windows device stem in lowercase: the fixed names plus COM and LPT with 0..9 and a superscript 1, 2 or 3.
+(def- device-stems () -> (list str)
+  (let ((ports (list "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" (th/unhex "c2b9") (th/unhex "c2b2") (th/unhex "c2b3"))))
+    (prefix-all "com" ports (prefix-all "lpt" ports (list "con" "prn" "aux" "nul" "conin$" "conout$" "clock$")))))
+
+;; Upper-cases the ASCII letters of s at positions i, i+step, ...
+(def- raise-case ((s str) (i i64) (step i64)) -> str
+  (cond
+    ((fx>= i (len s)) s)
+    ((and (fx>= (byte s i) 97) (fx<= (byte s i) 122)) (raise-case (set-byte s i (fx- (byte s i) 32)) (fx+ i step) step))
+    (t (raise-case s (fx+ i step) step))))
+
+;; Puts stem in every kind of place that still opens the device: alone, below or above a directory, before an
+;; extension or stream, and before trailing dots and spaces.
+(def- device-paths ((stem str)) -> (list str)
+  (list stem (cat "dir/" stem) (cat stem "/file.txt") (cat "dir/" stem "/file.txt") (cat "dir/" stem "/") (cat stem ".txt")
+        (cat "a/b/" stem ".tar.gz") (cat stem ".") (cat stem " ") (cat "x/" stem " . .") (cat stem "   .txt/y")
+        (cat stem ":stream") (cat "caf" (th/unhex "c3a9") "/" stem) (cat stem "/caf" (th/unhex "c3a9"))))
+
+;; Returns the first path that archive-validate-path does not refuse as a device name, or "".
+(def- first-device-missed ((ps (list str))) -> str
+  (cond
+    ((null ps) "")
+    ((and (not (arc/archive-safe-path? (car ps)))
+          (match (arc/archive-validate-path (car ps))
+            ((res/Ok _) nil)
+            ((res/Err m) (equal m (cat "archive: unsafe path: Windows device name: " (car ps))))))
+     (first-device-missed (cdr ps)))
+    (t (car ps))))
+
+;; Runs first-device-missed over all three letter cases of every stem.
+(def- device-stem-missed ((stems (list str))) -> str
+  (if (null stems) ""
+    (let* ((s (car stems))
+           (bad (first-device-missed (append (device-paths s) (append (device-paths (raise-case s 0 1))
+                                                                     (device-paths (raise-case s 0 2)))))))
+      (if (equal bad "") (device-stem-missed (cdr stems)) bad))))
+
+;; Copies s[i ..] into b.
+(def- str-u8s ((s str) (i i64) (b !u8-vec)) -> u8-vec
+  (if (fx>= i (len s)) b (str-u8s s (fx+ i 1) (u8-vec-set b i (byte s i)))))
+
+;; Returns the first path that is refused although it names no device, or "".
+(def- first-refused ((ps (list str))) -> str
+  (cond ((null ps) "") ((arc/archive-safe-path? (car ps)) (first-refused (cdr ps))) (t (car ps))))
+
+;; Names that only resemble a device. All of them are ordinary files on Windows.
+(def- device-near-misses () -> (list str)
+  (list "CONSOLE" "console.log" "co" "con_" "_con" "xcon" "con-1" "co n" "con x" "con x.txt" " con" ".con" "x.con" "a.nul/b"
+        "null" "nul0" "prn1" "aux1.c" "auxiliary/aux_/x" "print" "com" "com.txt" "com/1" "lpt" "lpt/9" "com10" "lpt10.txt" "coma"
+        "com-" "lpt!"
+        "com 1" "com1x" "com1 x" "com/port" "conin" "coninx" "clocks" "conouts" "conin$x" "conin$ x" "conout" "conou$" "conxx$" "clock" "clock$$" "clack$" "cloak$"
+        (cat "com" (th/unhex "c2b4")) (cat "com" (th/unhex "c2b9") "1") (cat "lpt" (th/unhex "e281b4"))
+        (cat "lpt" (th/unhex "c3b9")) (cat "nul" (th/unhex "c2a0"))))
+
+;; Returns the first path on which zip-path-safe?, tar-path-safe? and archive-safe-path? disagree, or "". The checked
+;; modules refuse every ':', which archive-safe-path? allows outside a drive prefix, so paths with a stream are left out.
+;; tar-path-safe? expects its caller to remove the trailing '/' of a directory.
+(def- first-disagreement ((ps (list str))) -> str
+  (if (null ps) ""
+    (let* ((p (car ps)) (n (len p)) (b (str-u8s p 0 (u8-vec-make n 0))) (want (arc/archive-safe-path? p))
+           (k (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (fx- n 1) n)))
+      (if (or (fx>= (bytes-find-byte p 0 58) 0)
+              (and (equal (zc/zip-path-safe? b 0 n) want) (equal (tc/tar-path-safe? b 0 k) want)))
+        (first-disagreement (cdr ps))
+        p))))
+
+;; Every place of every device stem.
+(def- all-device-paths ((stems (list str))) -> (list str)
+  (if (null stems) nil (append (device-paths (car stems)) (all-device-paths (cdr stems)))))
+
+;; Every place of COM and LPT before each single byte from b through 255 and before other bytes that are not valid UTF-8,
+;; such as the superscripts of code page 949, GB18030, Shift_JIS-2004 and EUC-JIS-2004. The superscripts of the
+;; single-byte code pages are among the single bytes.
+(def- non-utf8-paths ((b i64)) -> (list str)
+  (if (fx> b 255)
+    (let ((tails (unhex-all (list "a9f6" "a9f7" "a9f8" "81308535" "81308536" "81308631" "854b" "854c" "854f" "a9ac" "a9ad" "a9b0"
+                                  "b231" "20b2" "c2" "c0b2" "e282" "e09fbf" "eda080" "f08fbfbf" "f4908080" "f5808080"))))
+      (all-device-paths (prefix-all "com" tails (prefix-all "LPT" tails nil))))
+    (append (device-paths (cat "COM" (bytes-byte b))) (append (device-paths (cat "lpt" (bytes-byte b))) (non-utf8-paths (fx+ b 1))))))
+
+;; COM and LPT before valid UTF-8 that is no superscript 1, 2 or 3. DD98, DD99 and DD9A are the Johab superscripts, which
+;; UTF-8 reads as Arabic letters, so all three modules accept them.
+(def- utf8-port-names () -> (list str)
+  (let ((tails (unhex-all (list "c3a9" "dd98" "dd99" "dd9a" "dfbf" "e0a080" "e282ac" "ed9fbf" "ee8080" "f0908080" "f48fbfbf" "20c3a9"))))
+    (prefix-all "COM" tails (prefix-all "lpt" tails nil))))
+
+;; Decodes every hex string of hs.
+(def- unhex-all ((hs (list str))) -> (list str)
+  (if (null hs) nil (cons (th/unhex (car hs)) (unhex-all (cdr hs)))))
+
+;; One small file per path, with a time stamp that tar and zip both keep.
+(def- files-named ((ps (list str))) -> (list arc/ArchiveEntry)
+  (if (null ps) nil (cons (arc/archive-file-meta (car ps) "x" 420 315532800) (files-named (cdr ps)))))
+
+;; A tar archive with one empty member whose raw header name is name, of type tf.
+(def- raw-tar-1 ((name str) (tf i64)) -> str
+  (cat (raw-tar-hdr name 0 tf (cat "ustar" (bytes-byte 0)) "00") (zeros 1024)))
+
+;; A tar archive with one ordinary empty member after an extension header of type tf with this body.
+(def- raw-tar-ext ((tf i64) (body str)) -> str
+  (cat (raw-tar-hdr "ext" (len body) tf (cat "ustar" (bytes-byte 0)) "00") (pad-nul body 512) (raw-tar-1 "ok.txt" 48)))
+
+;; A stored zip archive with one empty member called name.
+(def- raw-zip-named ((name str)) -> str
+  (raw-zip-1 name name 0 0 0 0 0 0 0 0 0 0 "" "" 0 "" "" ""))
+
+;; Returns why tar-unpack-fold refuses raw, or "" if it does not.
+(def- fold-error ((raw str)) -> str
+  (match (arc/tar-unpack-fold raw 0 (lambda ((n i64) (_e arc/TarSliceEntry)) -> i64 (fx+ n 1)))
+    ((res/Ok _) "")
+    ((res/Err m) m)))
+
+;; Tests that every pack and unpack entry point refuses a device name, and that near misses still round-trip.
+(def- t-windows-device-names ((tl th/Tally)) -> th/Tally
+  (let* ((why "archive: unsafe path: Windows device name: ")
+         (nul-e (list (arc/archive-file "ok.txt" "") (arc/archive-file "dir/NUL.txt" "x")))
+         (near (files-named (device-near-misses)))
+         (opts (arc/default-unpack-opts))
+         (nul (bytes-byte 0))
+         (in-prefix (fix-tar-chksum (patch-str (raw-tar-hdr "f.txt" 0 48 (cat "ustar" nul) "00") 345 "dir/aux") nil))
+         (long-cut (list (arc/archive-file (cat (rep "d" 96) "/CONSOLE/" (rep "f" 200)) "x")))
+         (long-dir (list (arc/archive-dir (cat (rep "d" 95) "/CONSOLE/" (rep "f" 200))))))
+    (->> tl
+      (th/ck (cat "device: not refused: " (device-stem-missed (device-stems))) (equal (device-stem-missed (device-stems)) ""))
+      (th/ck (cat "device: near miss refused: " (first-refused (device-near-misses))) (equal (first-refused (device-near-misses)) ""))
+      (th/ck "device: zip_checked and tar_checked agree on device names and near misses"
+        (equal (first-disagreement (append (device-near-misses) (all-device-paths (device-stems)))) ""))
+      (th/ck "device: all three modules refuse COM and LPT before bytes that are not UTF-8"
+        (and (equal (first-accepted (non-utf8-paths 128)) "") (equal (first-disagreement (non-utf8-paths 128)) "")))
+      (th/ck "device: all three modules accept COM and LPT before other valid UTF-8"
+        (and (equal (first-refused (utf8-port-names)) "") (equal (first-disagreement (utf8-port-names)) "")))
+      (th/ck "device: superscripts of code pages 1252, 850, 437, 863 and 869"
+        (equal (first-accepted (prefix-all "COM" (list (th/unhex "b9") (th/unhex "b2") (th/unhex "b3") (th/unhex "fb") (th/unhex "fc")
+                                                       (th/unhex "fd") (th/unhex "a6") (th/unhex "99") (th/unhex "9a")) nil)) ""))
+      (ck-err-str "device: tar-pack" (cat why "dir/NUL.txt") (arc/tar-pack nul-e))
+      (ck-err-str "device: tar-pack dir" (cat why "Com1") (arc/tar-pack (list (arc/archive-dir "Com1"))))
+      (ck-err-str "device: tar-pack-slices" (cat why "a/CON") (arc/tar-pack-slices "x" (list (arc/tar-slice-file "a/CON" 0 1))))
+      (ck-err-str "device: targz-pack" (cat why "dir/NUL.txt") (arc/targz-pack nul-e))
+      (ck-err-str "device: zip-pack" (cat why "dir/NUL.txt") (arc/zip-pack nul-e))
+      (ck-err-str "device: zip-pack-par" (cat why "dir/NUL.txt") (arc/zip-pack-par nul-e 4))
+      (ck-err-ents "device: tar-unpack" (cat why "lpt1.txt") (arc/tar-unpack (raw-tar-1 "lpt1.txt" 48)))
+      (ck-err-ents "device: tar-unpack dir" (cat why "a/CON/") (arc/tar-unpack (raw-tar-1 "a/CON/" 53)))
+      (ck-err-ents "device: tar-unpack prefix" (cat why "dir/aux/f.txt") (arc/tar-unpack (cat in-prefix (zeros 1024))))
+      (ck-err-ents "device: tar-unpack PAX path" (cat why "a/nul") (arc/tar-unpack (raw-tar-ext 120 "14 path=a/nul\n")))
+      (ck-err-ents "device: tar-unpack GNU name" (cat why "PRN .x") (arc/tar-unpack (raw-tar-ext 76 (cat "PRN .x" nul))))
+      (th/ck "device: tar-unpack-slices"
+        (match (arc/tar-unpack-slices (raw-tar-1 "aux" 48)) ((res/Ok _) nil) ((res/Err m) (equal m (cat why "aux")))))
+      (th/ck "device: tar-unpack-fold" (equal (fold-error (raw-tar-1 "aux" 48)) (cat why "aux")))
+      (ck-err-ents "device: zip-unpack" (cat why "a/conout$.log") (arc/zip-unpack (raw-zip-named "a/conout$.log")))
+      (ck-err-ents "device: zip-unpack dir" (cat why "NUL/") (arc/zip-unpack (raw-zip-named "NUL/")))
+      (ck-err-ents "device: zip-unpack-par" (cat why "COM9") (arc/zip-unpack-opts-par (raw-zip-named "COM9") opts 4))
+      (ck-ok-ents "device: near misses round-trip through tar" near (arc/tar-unpack (unwrap-str (arc/tar-pack near))))
+      (ck-ok-ents "device: near misses round-trip through zip" near (arc/zip-unpack (unwrap-str (arc/zip-pack near))))
+      (th/ck "device: USTAR fallback name cut to .../CON becomes pax_entry"
+        (string-eq-at (unwrap-str (arc/tar-pack long-cut)) 1024 (cat "pax_entry" nul)))
+      (th/ck "device: USTAR fallback directory cut to .../CON/ becomes pax_entry/"
+        (string-eq-at (unwrap-str (arc/tar-pack long-dir)) 1024 (cat "pax_entry/" nul)))
+      (ck-ok-ents "device: entry with a cut fallback name round-trips"
+        (list (arc/archive-file-meta (cat (rep "d" 96) "/CONSOLE/" (rep "f" 200)) "x" 420 0))
+        (arc/tar-unpack (unwrap-str (arc/tar-pack long-cut))))
+      (th/ck "device: UNC, namespace, drive and backslash spellings stay refused"
+        (equal (first-accepted (list "\\\\srv\\share\\x" "//srv/share/x" "\\\\.\\NUL" "//./NUL" "\\\\?\\C:\\x" "C:NUL" "c:/con" "d:x"
+                                     "dir\\NUL.txt" "dir\\..\\..\\x" "a/..\\x" "NUL\\x")) "")))))
+
+;; Returns the first path that is accepted, or "".
+(def- first-accepted ((ps (list str))) -> str
+  (cond ((null ps) "") ((arc/archive-safe-path? (car ps)) (car ps)) (t (first-accepted (cdr ps)))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (th/make-tally 0 nil))
@@ -1712,7 +1891,8 @@
                (t-r5-swar-tail-octal-and-probe-pins)
                (t-r5-r2-audit-mutant-pins)
                (t-zip-par)
-               (t-span-and-header-pins))))
+               (t-span-and-header-pins)
+               (t-windows-device-names))))
     (if (null (th/tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n t1)))
       (cat "FAIL (" (str (length (th/tally-fails t1))) "/" (str (th/tally-n t1)) "): "

@@ -1,4 +1,4 @@
-;;; POSIX USTAR/PAX tar, tar.gz, PKZIP stored/deflate, tar_checked, and zip_checked parity fixture.
+;;; POSIX USTAR/PAX tar, tar.gz, PKZIP stored/deflate, tar_checked, zip_checked, and refused path parity fixture.
 
 (import result :as res)
 (import compress.archive :as arc)
@@ -136,6 +136,60 @@
        (check-unpack-path "foo\\..\\bar" "backslash in path")
        (check-unpack-path "C:evil.txt" "drive prefix")))
 
+;; A packer must refuse path as a Windows device name.
+(def- check-pack-refusal ((label str) (r (res/Result str str)) (path str)) -> str
+  (let ((want (cat "archive: unsafe path: Windows device name: " path)))
+    (match r
+      ((res/Ok _) (error (cat "[FAIL] " label ": unexpectedly packed " path)))
+      ((res/Err e) (if (equal e want) (g/line-kv label e) (error (cat "[FAIL] " label ": " e)))))))
+
+;; Refuse each Windows device path when unpacking, when packing and in both checked modules.
+(def- check-device-paths ((ps (list str))) -> str
+  (if (null ps) ""
+    (let* ((p (car ps)) (es (list (arc/archive-file p "x"))) (name (g/str->u8-vec p)) (n (len p)))
+      (g/verify (cat "zip_checked refuses " p)
+        (and (not (zipc/zip-path-safe? name 0 n))
+             (fx= (zipc/zip-encode-single-file-archive-check name 0 n name 0 0 -1 4096 0) -14)))
+      (g/verify (cat "tar_checked refuses " p)
+        (and (not (tarc/tar-path-safe? name 0 n)) (not (tarc/tar-link-safe? name 0 n 0 t))
+             (fx= (tarc/tar-encode-hdr-check name 0 n name 0 0 name 0 0 420 0 0 0 0 48 512 0) -14)))
+      (cat (check-unpack-path p "Windows device name")
+           (check-pack-refusal "tar-pack-device" (arc/tar-pack es) p)
+           (check-pack-refusal "zip-pack-device" (arc/zip-pack es) p)
+           (check-device-paths (cdr ps))))))
+
+;; Refuse COM before the bytes that another character set gives a superscript. Such names are not UTF-8.
+(def- check-non-utf8-devices ((tails (list str))) -> str
+  (if (null tails) ""
+    (let* ((p (cat "d/COM" (car tails) ".txt")) (name (g/str->u8-vec p)) (n (len p)))
+      (g/verify (cat "superscript that is not UTF-8, first byte " (str (byte (car tails) 0)))
+        (and (not (arc/archive-safe-path? p)) (not (zipc/zip-path-safe? name 0 n)) (not (tarc/tar-path-safe? name 0 n))))
+      (cat (g/line-kv "non-utf8-device" (str (byte (car tails) 0))) (check-non-utf8-devices (cdr tails))))))
+
+;; Names that only resemble a device are ordinary files and round-trip through tar and zip.
+(def- check-device-near-misses () -> str
+  (let ((es (list (arc/archive-file "console.log" "a") (arc/archive-file "dir/com10" "b") (arc/archive-file "null/x.con" "c")
+                  (arc/archive-file "aux1.c" "d") (arc/archive-file "lpt" "e")
+                  (arc/archive-file (cat "com" (bytes-byte 195) (bytes-byte 169)) "f"))))
+    (cat (check-entries "tar-near" (g/must "tar near" (arc/tar-unpack (g/must "tar near pack" (arc/tar-pack es)))) es t)
+         (check-entries "zip-near" (g/must "zip near" (arc/zip-unpack (g/must "zip near pack" (arc/zip-pack es)))) es nil))))
+
+;; Every way to reach a Windows device through an archive path, with controls.
+(def- check-devices () -> str
+  (cat (check-device-paths
+         (list "CON" "prn" "Aux" "NUL" "COM0" "com9.txt" "LPT1.tar.gz" "lpt9" "conin$" "CONOUT$.log" "Clock$" "dir/CON/file.txt"
+               "dir/nul.txt" "NUL." "con " "aux . ." "PRN  .txt" (cat "COM" (bytes-byte 194) (bytes-byte 185))
+               (cat "a/lpt" (bytes-byte 194) (bytes-byte 178) ".x") (cat "com" (bytes-byte 194) (bytes-byte 179))))
+       (check-non-utf8-devices
+         (list (bytes-byte 153) (bytes-byte 154) (bytes-byte 166) (bytes-byte 178) (bytes-byte 179) (bytes-byte 185) (bytes-byte 251)
+               (bytes-byte 252) (bytes-byte 253) (cat (bytes-byte 169) (bytes-byte 246)) (cat (bytes-byte 169) (bytes-byte 172))
+               (cat (bytes-byte 133) "K") (cat (bytes-byte 129) "0" (bytes-byte 133) "5")))
+       (check-unpack-path "NUL:stream" "Windows device name")
+       (check-unpack-path "dir\\NUL.txt" "backslash in path")
+       (check-unpack-path "\\\\srv\\share\\x" "leading slash or backslash")
+       (check-unpack-path "C:NUL" "drive prefix")
+       (check-device-near-misses)))
+
 ;; Two small files distinguish the per-entry, aggregate, and entry-count limits.
 (def- check-unpack-limits () -> str
   (let* ((entries (list (arc/archive-file "a.txt" "abcd") (arc/archive-file "b.txt" "efg")))
@@ -236,4 +290,4 @@
          d-st d-d6)))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (g/finish (cat (check-tar) (check-zip) (check-unpack-paths) (check-unpack-limits))))
+  (g/finish (cat (check-tar) (check-zip) (check-unpack-paths) (check-devices) (check-unpack-limits))))

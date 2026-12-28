@@ -438,6 +438,30 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   strictly verifies and ELF-audits x86-64 Linux, AArch64 Linux and Android arm64, runs 5,138 differential
   cases plus the real adapter, and kills 14 leaf and 10 C adapter mutants.
 
+- **Archives can no longer name a Windows device.** `compress.archive`, `zip_checked` and `tar_checked` accepted member
+  paths such as `CON`, `dir/nul.txt` or `COM1.tar.gz`, which Windows opens as a device instead of a file. They now refuse
+  a path when any component is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, or `COM` or `LPT` followed by
+  `0` to `9` or a superscript 1, 2 or 3, in any letter case and with any extension or trailing dots and spaces.
+  - The rule holds on every platform, when packing and when unpacking, so an archive from Linux that holds a file such as
+    `aux.c` is now refused as well. `compress.archive` reports `Windows device name: <path>`. The checked modules keep
+    their codes (`zip_checked` `-10` and `-14`, `tar_checked` `-7`, `-8`, `-9` and `-14`) and also apply the rule to link
+    targets.
+  - An archive may store its names in another character set, where a superscript 1, 2 or 3 has other bytes. The checked
+    modules therefore refuse `COM` or `LPT` before any bytes that are not valid UTF-8, without a list of character sets, and
+    no valid UTF-8 name is refused for it. `compress.archive` already refused every name that is not valid UTF-8.
+  - The rule covers character sets that keep ASCII letters and store superscripts as invalid UTF-8, such as code pages 437,
+    850, 949 and 1252, GB18030, Shift_JIS-2004 and EUC-JIS-2004. It does not cover EBCDIC (in code page 037, the bytes
+    `C3 D6 D5` read as `CON`), Johab (its superscripts `DD 98`, `DD 99` and `DD 9A` are valid UTF-8 for U+0758, U+0759 and
+    U+075A), UTF-7 or modified UTF-7 (both write the superscripts in ASCII). A caller that decodes names must check the
+    final decoded path.
+  - The tar packer no longer shortens a long path to a device name in the plain header that old readers use.
+  - In `compress.archive` the path check costs about 40 ns more for a path of five components. In an archive of 5-byte
+    files that is about 20% more time to pack or unpack tar and about 10% more to unpack zip; larger files dilute it. In
+    the checked modules, the check costs about 130 ns more for such a path.
+  - Lean theorems for `zip_checked` and `tar_checked` cover every device name in any letter case, at any position and with
+    any number of trailing spaces. The proof stops compiling when the code drops a name. Further theorems show that the
+    UTF-8 check is exact. All 114 new source faults are killed. A fault counts as killed when Lean no longer accepts the
+    proof of the theorem it names, which does not prove that the theorem is false for the faulty code.
 - **Zstandard compression is now a separate module:** `import zstd_compress` provides `compress`, `compress-level`, the
   reusable `CCtx` with its functions, and `zstd-compress-par` with its variants. `zstd` only decodes. Names, arguments and
   output bytes stay the same, so a caller that compresses adds the import and uses its alias. The levels 1 to 19 encoder

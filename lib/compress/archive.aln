@@ -7,8 +7,8 @@
 ;;;
 ;;; 100% pure (`--caps none --strict-types`).
 ;;; Security-first design: validates every path on both encode and decode against Zip-Slip
-;;; traversal, enforces entry count / entry size / total size budgets before allocation,
-;;; verifies tar octal/base-256 fields and unsigned/signed checksums, and cross-checks
+;;; traversal and Windows device names (on every host), enforces entry count / entry size / total size budgets before
+;;; allocation, verifies tar octal/base-256 fields and unsigned/signed checksums, and cross-checks
 ;;; ZIP Central Directory vs Local Headers, Data Descriptors, CRC-32, and entry overlap.
 
 (module compress.archive
@@ -38,7 +38,7 @@
   (import compress.tar_num :only (octal-word7 tar-parse-octal-strict parse-tar-num tar-parse-dec parse-pax-mtime
                                   dec-digits pax-rec-len pax-push-record! sum-i8-loop
                                   tar-find-split tar-ustar-split ascii-fallback-loop
-                                  tar-keys-push tar-ht-place tar-keys->pmap tar-secret-seed))
+                                  tar-keys-push tar-ht-place tar-keys->pmap tar-secret-seed win-device-seg? win-device-path?))
   (import internal_util :only (u64->fx))
 
   ;; --- Public data types and defaults ---
@@ -348,7 +348,8 @@
              (and (not (fx= b0 47)) (not (fx= b0 92))
                   (not (and (fx>= n 2) (ascii-alpha? b0) (fx= (byte path 1) 58)))
                   (or (and try-fast (not (fx= b0 46)) (path-ascii-fast? path 0 n 0))
-                      (and (path-ascii-safe? path 0 n) (path-segs-ok? path 0 n))))))))
+                      (and (path-ascii-safe? path 0 n) (path-segs-ok? path 0 n)))
+                  (not (win-device-path? path 0 n)))))))
 
   ;; Zero-alloc ASCII fast check for archive-validate-path; returns t iff path is guaranteed safe pure ASCII.
   (def- path-ascii-valid? ((path str)) -> bool (path-ascii-check? path t))
@@ -361,6 +362,7 @@
     (if (fx>= i n)
       (cond
         ((and (fx< seg-start n) (dot-segment? p seg-start n)) (unsafe-err (cat "traversal segment: " p)))
+        ((win-device-seg? p seg-start n) (unsafe-err (cat "Windows device name: " p)))
         ((or (not has-hi) (utf8-valid? p)) (res/Ok p))
         (t (unsafe-err "invalid UTF-8")))
       (let ((b (byte p i)))
@@ -371,11 +373,15 @@
            (cond
              ((fx= i seg-start) (unsafe-err (cat "empty path segment: " p)))
              ((dot-segment? p seg-start i) (unsafe-err (cat "traversal segment: " p)))
+             ((win-device-seg? p seg-start i) (unsafe-err (cat "Windows device name: " p)))
              (t (path-scan p (fx+ i 1) n (fx+ i 1) has-hi))))
           (t (path-scan p (fx+ i 1) n seg-start (or has-hi (fx>= b 128))))))))
 
   ;; Validates an archive member path, returning (Ok path) or (Err "archive: unsafe path: ...").
-  ;; Rejects empty/overlong paths, leading / or \, drive prefixes, backslashes, controls/NUL, //, ., .., and bad UTF-8.
+  ;; Rejects empty/overlong paths, leading / or \, drive prefixes, backslashes, controls/NUL, //, ., .., Windows
+  ;; device names, and bad UTF-8. The UTF-8 check also stops COM and LPT before a superscript 1, 2 or 3 in most other
+  ;; character sets. Not covered: Johab, whose superscripts DD 98, DD 99 and DD 9A are valid UTF-8 for U+0758, U+0759 and
+  ;; U+075A, and UTF-7, which writes them in ASCII.
   (def archive-validate-path ((path str)) -> (res/Result str str)
     (if (path-ascii-valid? path)
       (res/Ok path)
@@ -598,7 +604,8 @@
         (push-zeros! (push-padded-nul! (strbuf-push-slice! (strbuf-push-byte! s6 typeflag) (tar-tail-block 48) 1 189) prefix 155) 12))))
 
   ;; Builds a <= 100 B ASCII fallback name preserving trailing '/' for directories and guaranteed path-safe.
-  ;; Skips byte-by-byte strbuf copy and full segment rescan when wire-path is already pure ASCII.
+  ;; Skips byte-by-byte strbuf copy and full segment rescan when wire-path is already pure ASCII. The cut can leave
+  ;; a device name behind (CONSOLE -> CON), so the shortened name is checked for one.
   (def- tar-fallback-name ((wire-path str) (is-dir bool) (non-ascii bool)) -> str
     (let* ((n (len wire-path))
            (cand
@@ -612,7 +619,7 @@
            (cl (len cand))
            (min-cl (if is-dir 2 1))
            (last-b (if (fx>= cl min-cl) (byte cand (fx- cl min-cl)) 47)))
-      (if (and (not non-ascii) (not (fx= last-b 47)) (not (fx= last-b 46)))
+      (if (and (not non-ascii) (not (fx= last-b 47)) (not (fx= last-b 46)) (not (win-device-path? cand 0 cl)))
         cand
         (match (validate-entry-path cand (if is-dir 'dir 'file))
           ((res/Ok _) cand)
@@ -1009,7 +1016,8 @@
                       -1
                       (fxor (fxshl nlen 52) (tar-hash-mix (tar-hash-mix h wh) (u64 nlen)))))))))))))
 
-  ;; Entry point for single-pass TAR header filename scan: validates first 2 bytes then scans raw[pos..pos+96).
+  ;; Entry point for single-pass TAR header filename scan: validates first 2 bytes, scans raw[pos..pos+96), and sends
+  ;; Windows device names to the slow path, which reports them.
   (def- tar-scan-fast-name ((raw str) (pos i64) (seed i64)) -> i64
     (let* ((w0 (bytes-u64-at raw pos))
            (b0 (u64->fx (u64-and w0 255)))
@@ -1017,7 +1025,8 @@
       (if (or (fx< b0 32) (fx>= b0 127) (fx= b0 47) (fx= b0 92) (fx= b0 46)
               (and (fx= b1 58) (ascii-alpha? b0)))
         -1
-        (tar-scan-name-loop raw pos pos (fx+ pos 96) seed 0))))
+        (let ((nh (tar-scan-name-loop raw pos pos (fx+ pos 96) seed 0)))
+          (if (and (fx>= nh 0) (win-device-path? raw pos (fx+ pos (fxshr nh 52)))) -1 nh)))))
 
   ;; @opt-hot Zero-TLS-spill 6-arg linear probe over ht[3..3+mask] for canon (ml = (left << 32) | mask); returns slot >= 0, -1 on dup, or -2 on cap.
   (def- tar-ht-probe ((ht &i64-vec) (keys (&vec str)) (canon str) (h20 i64) (slot i64) (ml i64)) -> i64

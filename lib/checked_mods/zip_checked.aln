@@ -20,7 +20,8 @@
 ;;;   -7  CD vs LFH cross-validation mismatch (method, gpbf, crc32, comp/uncomp, data descriptor, or filename)
 ;;;   -8  forbidden GPBF flags (encrypted entry bits 0/6/13, or bit 3 data descriptor without FLAG-ALLOW-DATA-DESC)
 ;;;   -9  unsupported compression method (outside {0, 8} or != 0 with FLAG-STORED-ONLY) or STORED size mismatch
-;;;  -10  Zip-Slip (CVE-2018-1002200) unsafe path/symlink target, Info-ZIP 0x7075/0x6375 extra, >4096 B name, or non-zero-size dir
+;;;  -10  Zip-Slip (CVE-2018-1002200) or Windows device name in path/symlink target, Info-ZIP 0x7075/0x6375 extra,
+;;;       >4096 B name, or non-zero-size dir
 ;;;  -11  forbidden POSIX symlink (0xA000 without FLAG-ALLOW-SYMLINKS, or non-STORED symlink) or special/unknown mode (any host)
 ;;;  -12  overlapping or out-of-order LFH span (lfh_off < prev_lfh_end; zbsm.zip overlapping-LFH zip-bomb)
 ;;;  -13  zip-bomb cap exceeded (entries > max-entries, comp==0 & uncomp>0, uncomp > comp*max-ratio, total > max)
@@ -248,11 +249,76 @@
       (let ((nst (path-next-st (get-u8 buf i) st)))
         (if (< nst 0) nil (path-safe-loop buf (+ i 1) nst (- rem 1))))))
 
+  ;; True when packed lowercase name stem `key` is a Windows device: con/prn/aux/nul, conin$/conout$/clock$, or
+  ;; com/lpt plus one digit 0..9 or a superscript 1, 2 or 3 in UTF-8 (`C2 B9`, `C2 B2`, `C2 B3`).
+  (def- device-key? ((key i64)) -> bool
+    (let ((port (fxshr key 8)) (digit (fxand key 255)) (sup-port (fxshr key 16)) (sup (fxand key 65535)))
+      (or (= key 6516590) (= key 7369326) (= key 6387064) (= key 7239020)
+          (= key 109330244922916) (= key 27988542801409060) (= key 109317376404260)
+          (and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 57))
+          (and (or (= sup-port 6516589) (= sup-port 7106676)) (or (= sup 49849) (= sup 49842) (= sup 49843))))))
+
+  ;; Append byte `b`, ASCII-lowercased, to packed stem `key`. Yields `-1`, "not a device", after a gap of spaces
+  ;; or past the 7 bytes of the longest device name.
+  (def- device-key-step ((b i64) (key i64) (gap bool)) -> i64
+    (if (or gap (< key 0) (>= key 281474976710656))
+      -1
+      (+ (* key 256) (if (and (>= b 65) (<= b 90)) (+ b 32) b))))
+
+  ;; Next state of the UTF-8 check after byte `b`, or `-1` when `b` cannot come next. State 0 is between characters, 1
+  ;; to 3 await that many more bytes, and 4, 5, 6 and 7 follow a first byte of E0, ED, F0 and F4, which limit the second.
+  (def- utf8-next-st ((b i64) (st i64)) -> i64
+    (cond
+      ((= st 0)
+       (cond ((< b 128) 0) ((< b 194) -1) ((< b 224) 1) ((= b 224) 4) ((= b 237) 5) ((< b 240) 2) ((= b 240) 6)
+             ((< b 244) 3) ((= b 244) 7) (t -1)))
+      ((< b (cond ((= st 4) 160) ((= st 6) 144) (t 128))) -1)
+      ((> b (cond ((= st 5) 159) ((= st 7) 143) (t 191))) -1)
+      ((= st 1) 0)
+      ((or (= st 2) (= st 4) (= st 5)) 1)
+      (t 2)))
+
+  ;; True when the bytes from `i` up to the next `'.'`, `'/'` or the end of the next `rem` bytes are not valid UTF-8.
+  ;; Archives often leave the character set of a name open. Older ones store the superscripts 1, 2 and 3 as other bytes,
+  ;; such as `B2` in code page 1252, `85 4B` in Shift_JIS-2004 or `81 30 85 35` in GB18030, and these are not valid
+  ;; UTF-8. So `path-device-loop` refuses `COM` or `LPT` before any such bytes, and needs no list of character sets.
+  ;; Not covered: Johab, whose superscripts `DD 98`, `DD 99` and `DD 9A` are also valid UTF-8 for the Arabic letters
+  ;; U+0758, U+0759 and U+075A, and UTF-7, which writes them in ASCII.
+  (def- stem-not-utf8? ((buf &u8-vec) (i i64) (st i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (not (= st 0))
+      (let ((b (get-u8 buf i)))
+        (if (or (= b 47) (= b 46))
+          (not (= st 0))
+          (let ((nst (utf8-next-st b st)))
+            (or (< nst 0) (stem-not-utf8? buf (+ i 1) nst (- rem 1))))))))
+
+  ;; True when any `'/'`-separated component of the next `rem` bytes is a Windows device name, or `COM` or `LPT`
+  ;; before bytes that are not valid UTF-8. As Windows does, compares only the stem before the first `'.'`, without its
+  ;; trailing spaces.
+  (def- path-device-loop ((buf &u8-vec) (i i64) (key i64) (gap bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (device-key? key)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((and (or (= b 47) (= b 46)) (device-key? key)) t)
+          ((= b 47) (path-device-loop buf (+ i 1) 0 nil (- rem 1)))
+          ((= b 46) (path-device-loop buf (+ i 1) -1 nil (- rem 1)))
+          ((= b 32) (path-device-loop buf (+ i 1) key t (- rem 1)))
+          (t (let ((nkey (device-key-step b key gap)))
+               (or (and (or (= nkey 6516589) (= nkey 7106676)) (stem-not-utf8? buf (+ i 1) 0 (- rem 1)))
+                   (path-device-loop buf (+ i 1) nkey nil (- rem 1)))))))))
+
   ;; Pure CVE-2018-1002200 Zip-Slip path validator (`1..4096` B, no NUL/CTL/DEL/`\`/`:`, no leading `'/'`,
-  ;; no `'//'`, no `'.'`/`'..'` components; permits a single trailing `'/'` for directory paths).
+  ;; no `'//'`, no `'.'`/`'..'` or Windows device components; permits a single trailing `'/'` for directory paths).
   (def zip-path-safe? ((buf &u8-vec) (pos i64) (plen i64)) -> bool
     (cond
       ((or (<= plen 0) (> plen 4096) (not (check-span (u8-vec-len buf) pos plen))) nil)
+      ((path-device-loop buf pos 0 nil plen) nil)
       ((and (> plen 1) (= (get-u8 buf (+ pos (- plen 1))) 47))
        (path-safe-loop buf pos 0 (- plen 1)))
       (t (path-safe-loop buf pos 0 plen))))
