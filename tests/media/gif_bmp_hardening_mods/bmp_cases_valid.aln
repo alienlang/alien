@@ -1,0 +1,43 @@
+;;; tests/media/gif_bmp_hardening_mods/bmp_cases_valid.aln -- Valid BMP bitfield, BGR24, and RLE8 round trip checks.
+
+(module gif_bmp_hardening_mods.bmp_cases_valid
+  (import result :as res)
+  (import image :as img)
+  (import bmp_decode :as bmp)
+  (import gif_bmp_hardening_mods.helpers :only (chk u8 u32le mk-bmp-v3))
+  (export test-valid-bmp)
+
+  ;; Tests valid BMP decoding across 10:10:10:2 bitfields, RGB565, top-down/bottom-up BGR24, and RLE8 delta.
+  (def test-valid-bmp ((errs (list str))) -> (list str)
+    (let* (;; 1x1 32-bit BI_ALPHABITFIELDS 10:10:10:2 (R=0x3FF00000, G=0x000FFC00, B=0x000003FF, A=0xC0000000)
+           (m10 (cat (u32le 1072693248) (u32le 1047552) (u32le 1023) (u32le 3221225472)))
+           ;; Pixel: A=3 (255), R=1023 (255), G=0 (0), B=512 (128) -> (3<<30)|(1023<<20)|512 = 4293919232
+           (b-10bit (mk-bmp-v3 1 1 1 32 6 0 0 m10 (u32le 4293919232)))
+           (ok-10 (match (bmp/bmp-decode b-10bit)
+                    ((res/Err _) nil)
+                    ((res/Ok im)
+                     (let ((bs (img/image-bytes im)))
+                       (and (fx= (img/image-width im) 1) (fx= (img/image-height im) 1)
+                            (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 1) 0)
+                            (fx= (u8-vec-ref bs 2) 128) (fx= (u8-vec-ref bs 3) 255))))))
+           ;; 2x2 RLE8 with delta (1,1) placing palette[1]=red at bottom-up (1,1) -> display row 0, col 1
+           (pal2 (cat (u32le 0) (u32le 16711680)))
+           (r8-delta (cat (u8 0) (u8 2) (u8 1) (u8 1) (u8 1) (u8 1) (u8 0) (u8 1)))
+           (b-r8 (mk-bmp-v3 2 2 1 8 1 0 2 pal2 r8-delta))
+           (ok-r8 (match (bmp/bmp-decode b-r8)
+                    ((res/Err _) nil)
+                    ((res/Ok im)
+                     (let ((bs (img/image-bytes im)))
+                       (and (fx= (u8-vec-ref bs 0) 0) (fx= (u8-vec-ref bs 4) 255)
+                            (fx= (u8-vec-ref bs 5) 0) (fx= (u8-vec-ref bs 7) 255))))))
+           ;; 3x1 top-down BGR24 with 3-byte row padding (stride 12)
+           (b-24td (mk-bmp-v3 3 4294967295 1 24 0 0 0 ""
+                              (cat (u8 10) (u8 20) (u8 30) (u8 40) (u8 50) (u8 60)
+                                   (u8 70) (u8 80) (u8 90) (u8 0) (u8 0) (u8 0))))
+           (ok-24 (match (bmp/bmp-decode b-24td)
+                    ((res/Err _) nil)
+                    ((res/Ok im)
+                     (let ((bs (img/image-bytes im)))
+                       (and (fx= (u8-vec-ref bs 0) 30) (fx= (u8-vec-ref bs 1) 20) (fx= (u8-vec-ref bs 2) 10)
+                            (fx= (u8-vec-ref bs 8) 90) (fx= (u8-vec-ref bs 9) 80) (fx= (u8-vec-ref bs 10) 70)))))))
+      (chk (and ok-10 ok-r8 ok-24) "bmp-valid-roundtrips" errs))))

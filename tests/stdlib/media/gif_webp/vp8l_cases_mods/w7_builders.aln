@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_builders.aln -- Singleton, palette, and predictor VP8L stream builders.
+
+(module gif_webp.vp8l_cases_mods.w7_builders
+  (import gif_webp.common :only (bits! put-vp8l-hdr! vp8l-wrap))
+  (export mk-vp8l-solid mk-vp8l-1x1-pal2 mk-vp8l-pal17-oob)
+
+  ;; Builds a minimal singleton-pixel VP8L stream for arbitrary w x h (all pixels = (a, r, g, b)).
+  (def mk-vp8l-solid ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+    ;; bit 40..42=0 (no transforms, no cache, no meta), then 5 simple 1-sym trees: G, R, B, A, D(0) -> 91 bits total.
+    (vp8l-wrap (bits! (put-vp8l-hdr! 64 w h 1) 40 (0 3) (:sing g) (:sing r) (:sing b) (:sing a) (:sing0)) 91))
+
+  ;; Builds a 1x1 VP8L stream with a 2-entry color-indexing palette (tests palette cap 256 independent of output max-pixels=1).
+  (def mk-vp8l-1x1-pal2 () -> str
+    (vp8l-wrap
+      (bits! (put-vp8l-hdr! 64 1 1 1) 40
+        ;; bit 40=1 (has transform), bits 41..42=3 (color-indexing), bits 43..50=1 (pal_n = 2 -> bundle_bits=3)
+        ((fxor 1 (fxor (fxshl 3 1) (fxshl 1 3))) 11)
+        ;; Palette sub-image (2x1): no cache, simple 1-sym trees G=10, R=20, B=30, A=255, D=0 -> 48 bits
+        (0 1) (:sing 10) (:sing 20) (:sing 30) (:sing 255) (:sing0)
+        ;; No more transforms, no cache, no meta; main 1x1 bundled pixel G=0 (-> entry 0 = (20,10,30,255)), R=0, B=0, A=255, D=0
+        (0 3) (:sing0) (:sing0) (:sing0) (:sing 255) (:sing0))
+      130))
+
+  ;; Builds a 2x1 VP8L stream with 17-entry unbundled palette (bundle_bits=0) and pixel green indices 17 and 255 (both OOB -> 0x00000000).
+  (def mk-vp8l-pal17-oob () -> str
+    (vp8l-wrap
+      (bits! (put-vp8l-hdr! 64 2 1 1) 40
+        ;; bit 40=1 (transform), bits 41..42=3 (palette), bits 43..50=16 (pal_n=17 -> bundle_bits=0)
+        ((fxor 1 (fxor (fxshl 3 1) (fxshl 16 3))) 11)
+        ;; Palette 17x1: no cache (0), solid delta (1,2,3,255)
+        (0 1) (:sing 2) (:sing 1) (:sing 3) (:sing 255) (:sing0)
+        ;; End transforms (0), no cache (0), no meta (0); main 2x1: G 2-sym (17, 255), R=0, B=0, A=255, D=0, 2 px bits 10b=2
+        (0 3) (:sing2 17 255) (:sing0) (:sing0) (:sing 255) (:sing0) (2 2))
+      147))
+)

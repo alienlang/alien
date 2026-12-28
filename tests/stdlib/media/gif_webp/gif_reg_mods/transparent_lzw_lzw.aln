@@ -1,0 +1,52 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw_lzw.aln -- LZW out-of-range indices and missing EOI tolerance checks.
+
+(module gif_webp.gif_reg_mods.transparent_lzw_lzw
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_lzw :as lzw)
+  (import gif_webp.common :only (err? hex rasters-ok? when-ok))
+  (import gif_webp.bmp_gif :only (gif-hdr gif-img gif-lzw-blocks))
+  (export gif-lzw-out-of-range-indices gif-lzw-eoi-and-trailing)
+
+  ;; Verifies lzw-encode rejects out-of-range palette indices (>= clear) when min-bits < 8, and round-trips valid indices.
+  (def gif-lzw-out-of-range-indices () -> bool
+    (let* ((ok2-src (u8-vec-from-list (list 0 1 2 3 3 2 1 0)))
+           (ok2-raw (lzw/lzw-encode ok2-src 2))
+           (ok2-blk (cat (bytes-byte (len ok2-raw)) ok2-raw (bytes-byte 0))))
+      (and (fx= (len (lzw/lzw-encode (u8-vec-from-list (list 0 1 4 2)) 2)) 0)
+           (fx= (len (lzw/lzw-encode (u8-vec-from-list (list 0 15 16)) 4)) 0)
+           (fx= (len (lzw/lzw-encode (u8-vec-from-list (list 0 127 128)) 7)) 0)
+           (fx> (len ok2-raw) 0)
+           (when-ok (dec (lzw/lzw-decode ok2-blk 0 (len ok2-blk) 8 2))
+             (u8-vec-eq-range dec 0 ok2-src 0 8)))))
+
+  ;; Verifies missing-EOI and trailing-code/sub-block LZW tolerance while rejecting truncated, malformed, and OOB frames.
+  (def gif-lzw-eoi-and-trailing () -> bool
+    (let* ((gct (hex "000000ff000000ff000000ff"))
+           (hdr (gif-hdr 2 2 129 gct)) (hdr3 (gif-hdr 3 1 129 gct))
+           (hdr2c (gif-hdr 2 2 128 (hex "000000ffffff")))
+           (want (hex "ff0000ff00ff00ff0000ffffff0000ff")) (want3 (hex "ff0000ff00ff00ff0000ffff"))
+           (mk-raw (lambda ((h str) (w i64) (ht i64) (blk-hex str)) -> str
+                     (cat h (gif-img 0 0 w ht 0 (cat (bytes-byte 2) (hex blk-hex))) ";")))
+           ;; 3. Trailing garbage codes in same sub-block + extra trailing sub-block before 0x00 + valid frame 2.
+           (trail-f0 (gif-img 0 0 2 2 0 (cat (bytes-byte 2) (hex "048c16ffff0301020300"))))
+           (trail-f1 (gif-img 0 0 1 1 0 (gif-lzw-blocks (u8-vec-from-list (list 2)) 2))))
+      (and
+        ;; 1-2. Missing EOI ([4,1,2,3,1], padded [4,1,2,3]), and no initial CLEAR + missing EOI ([1,2,3,1]).
+        (rasters-ok?
+          ((gif/gif-decode (funcall mk-raw hdr 2 2 "028c1600")) 2 2 4 8 want)
+          ((gif/gif-decode (funcall mk-raw hdr3 3 1 "028cf600")) 3 1 4 8 want3)
+          ((gif/gif-decode (funcall mk-raw hdr 2 2 "02d10200")) 2 2 4 8 want))
+        (when-ok (an (gif/gif-decode-frames (cat hdr trail-f0 trail-f1 ";")))
+          (let ((fs (gif/gifanimation-frames an)))
+            (and (fx= (len fs) 2)
+                 (equal (c/u8-string (img/image-bytes (gif/gifframe-image (nth 0 fs)))) want)
+                 (fx= (img/image-sample-at (gif/gifframe-image (nth 1 fs)) 0 0 1) 255))))
+        ;; 4-8. Reject genuinely truncated, early EOI, code > next, overflowing single phrase, and OOB palette index.
+        (err? (gif/gif-decode (funcall mk-raw hdr 2 2 "018c00")))
+        (err? (gif/gif-decode (funcall mk-raw hdr 2 2 "028c5600")))
+        (err? (gif/gif-decode (funcall mk-raw hdr 2 2 "02cc0100")))
+        (err? (gif/gif-decode (funcall mk-raw hdr3 3 1 "024c0c00")))
+        (err? (gif/gif-decode (funcall mk-raw hdr2c 2 2 "028c1600"))))))
+)

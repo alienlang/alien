@@ -1,0 +1,74 @@
+;;; tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_checks.aln -- Rightmost predictor, cache zero reinsert, and fast match edge checks.
+
+(module gif_webp.vp8l_cases_mods.w7_checks
+  (import webp_huffman :as wh)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only (argb32 bits! clone-u8 hex i32s-ok? put-bits put-vp8l-hdr! px-eq?
+            rasters-ok? vp8l-hash1 vp8l-wrap when-ok))
+  (export check-rightmost-tr check-cache-zero-reinsert check-fast-match-edges)
+
+  ;; Builds a 3x2 VP8L stream with predictor transform (mode in 0..13) where (0,1)=(20,60,60,255) is distinct from (1,0)=(40,60,120,255),
+  ;; pinning x = w - 1 TR = out[y*w] = (0,1) on row 1 col 2.
+  (def check-rightmost-tr ((mode i64) (want-r i64) (want-g i64) (want-b i64)) -> bool
+    (let* (;; 6 pixels x 3 bits (g,r,b): px0..2=(1,1,1)=7, px3=(1,0,0)=1, px4..5=(0,0,0)=0
+           (bits18 (fxor 7 (fxor (fxshl 7 3) (fxor (fxshl 7 6) (fxshl 1 9)))))
+           (buf (bits! (put-vp8l-hdr! 128 3 2 1) 40
+                  ;; Transform: predictor (kind=0), size_bits=0 (shift=2 -> 1x1 tile), tile pixel = (0, 0, mode, 0)
+                  (1 6) (0 1) (:sing mode) (:sing0) (:sing0) (:sing0) (:sing0)
+                  ;; End transforms, no cache, no meta; main 3x2 residuals: G=(0,30), R=(0,20), B=(0,60), A=0, D=0
+                  (0 3) (:sing2 0 30) (:sing2 0 20) (:sing2 0 60) (:sing0) (:sing0) (bits18 18))))
+      (when-ok (im (webp/webp-lossless-decode (vp8l-wrap buf 160)))
+        (px-eq? im 2 1 want-r want-g want-b 255))))
+
+  ;; Tests RFC 9649 Section 3.6.2.3 color-cache zero-reinsertion: populate slot 0 with nonzero pixel, read untouched
+  ;; slot 1 (0x00000000), which reinserts 0 at hash(0)=0, then read slot 0 and verify it is now 0x00000000!
+  (def check-cache-zero-reinsert () -> bool
+    (let* (;; Pixel (r=1, g=12, b=0, a=0) hashes to 1-bit cache slot 0.
+           (slot0 (vp8l-hash1 (argb32 0 1 12 0)))
+           ;; 3x1 image, cache_bits=1 (sym 280=slot 0, sym 281=slot 1); normal G tree: sym 12 len 1, syms 280/281 len 2.
+           (cl-hdr (fxor (fxshl 1 3) (fxor (fxshl 3 6) (fxor (fxshl 3 9) (fxshl 2 12)))))
+           (rbad (fxor 9 (fxor (fxshl 1 4) (fxor (fxshl 1 8) (fxshl 1 12)))))
+           (v10 (bits! (put-vp8l-hdr! 128 3 1 1) 40
+                  ;; no transforms(0), cache(1), cb=1(4b), no meta(0); G normal(0)+k=1(4b), cl[0,1,3,3,2](15b), use_max=0(1b)
+                  (6 7) (2 5) (cl-hdr 15) (0 1)
+                  ;; 12 zeros, sym12=1(3b), 267 zeros (138+129), sym280=2(2b), sym281=2(2b), R=1/B=0/A=0/D=0 (16b)
+                  (2 8) (7 3) ((fxshl 127 1) 8) ((fxshl 118 1) 8) (1 2) (1 2) (rbad 16)
+                  ;; 3 pixels: sym12(0) -> cache[0], sym281(11b) -> cache[1]=0 reinserted at slot 0, sym280(01b) -> reads 0!
+                  (14 5)))
+           ;; Test BOTH tail path (120b) AND fast-path (padded with 256 extra trailing bits -> p <= end - 128)!
+           (want (hex "010c00000000000000000000")))
+      (and (fx= slot0 0)
+           (rasters-ok?
+             ((webp/webp-lossless-decode (vp8l-wrap v10 120)) 3 1 4 8 want)
+             ((webp/webp-lossless-decode (vp8l-wrap v10 384)) 3 1 4 8 want)))))
+
+  ;; Explicit hand-packed fast-path (padded with > 128 trailing bits -> p <= end - 128!) multi-group LZ77 edge tests:
+  ;; (a) 8x4 (exact 4x4 tile height multiple, shift=2, 2 groups) with dist=3 periodic overlap, exact tile boundary
+  ;;     landing (x=4), exact row landing (x=8), multi-row jump (len=18), and final-token match at i==32 (y==height)!
+  ;; (b) Fast-path invalid match rejections (dist > i and len > n - i) returning exact status -10 ("webp: invalid backward reference").
+  (def check-fast-match-edges () -> bool
+    (let* ((cl4 (fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 9))))
+           (d2sym (fxor 11 (fxshl 13 4)))
+           ;; Header + 2x1 entropy image + Group 0 (sym 11, sym 258[len=3]) + Group 1 (sym 22, sym 265[len=17..24]) + D=(1,13) -> 206 bits.
+           (v9 (bits! (u8-vec-make 160 0) 0
+                 (2 6) (19 12) ((fxor 4369 (fxshl 2 16)) 18)
+                 (0 5) (cl4 13) (0 8) (3 2) ((fxor 254 (fxshl 194 8)) 16) (3 2) (20 8)
+                 (:sing0) (:sing0) (:sing 255) (d2sym 12)
+                 (0 5) (cl4 13) (22 8) (3 2) ((fxor 254 (fxshl 184 8)) 16) (3 2) (8 8)
+                 (:sing0) (:sing0) (:sing 255) (d2sym 12)))
+           (dec-fn (lambda ((bv u8-vec)) -> i32-vec
+                     (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec bv 0 160) 1280) 0 8 4 t 512 4096 8388608)))
+           ;; Tokens for 8x4 = 32 pixels starting at bit 206 (with end=1280 -> 100% inside fast-lit-gonly + fast-match!):
+           (o-ok (funcall dec-fn (bits! (clone-u8 v9 160) 206 (2 8) (107 7) (855 10))))
+           ;; Invalid match inside fast-match: len 21 > n - i -> status == -10; dist=1 > i=0 -> status == -10!
+           (o-over (funcall dec-fn (bits! (clone-u8 v9 160) 206 (2 8) (107 7)
+                                          ((fxor 1 (fxor (fxshl 4 1) (fxor (fxshl 1 4) (fxshl 26 5)))) 10))))
+           (o-dist (funcall dec-fn (put-bits (clone-u8 v9 160) 206 1 2)))
+           (p11 (wp/signed32-pixel (wp/pack-argb 255 0 11 0)))
+           (p22 (wp/signed32-pixel (wp/pack-argb 255 0 22 0))))
+      (and (fx= (i32-vec-len o-ok) 35)
+           (i32s-ok? o-ok (32 0) (33 231) (0 p11) (3 p11) (4 p22) (8 p11) (9 p22) (11 p11) (31 p22))
+           (fx= (i32-vec-ref o-over 32) -10)
+           (fx= (i32-vec-ref o-dist 32) -10))))
+)
