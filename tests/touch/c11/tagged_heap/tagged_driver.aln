@@ -1,0 +1,77 @@
+;;; The Touch core on a heap whose addresses are negative as signed numbers. Each case runs twice in one process, first with
+;;; plain addresses and then with the top byte 0xb4 that Android 11 and later give on arm64, and must produce the same
+;;; bytes. A case fails by an error, a trap or a changed line. test_arm64_tagged_heap.aln links this file with every leaf
+;;; and C file of the engine. AArch64 ignores the top byte; on x86-64, tests/game/android_tbi_s.aln emulates that.
+
+(import touch_ffi_core :as fc)
+(import tagged_common :only (eq!))
+(import tagged_engine :only (case-values case-turns case-app case-reload case-migrate))
+(import tagged_leaves :only (case-codec case-layout case-varlist case-gestures case-native case-anim))
+
+;; The heap under test, and the C library that it hides.
+(extern-c real-malloc "__real_malloc" ((n u64)) -> c-ptr)
+(extern-c heap-open "tagged_heap_open" ((base c-ptr) (n i64) (top i64)) -> i64)
+(extern-c heap-live "tagged_heap_live" () -> i64)
+(extern-c c-exit "exit" ((status i32)) -> void)
+(extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+
+;; Bytes of one pool.
+(def- pool-bytes () -> i64 268435456)
+
+;; The bytes that a case produces.
+(def- run-case ((name str) (top i64) (module str)) -> str (!io !ffi)
+  (cond ((equal name "values") (case-values top)) ((equal name "turns") (case-turns)) ((equal name "app") (case-app module))
+        ((equal name "reload") (case-reload)) ((equal name "migrate") (case-migrate)) ((equal name "codec") (case-codec))
+        ((equal name "layout") (case-layout)) ((equal name "varlist") (case-varlist))
+        ((equal name "gestures") (case-gestures)) ((equal name "native") (case-native))
+        ((equal name "anim") (case-anim)) (t (error (cat "no case " name)))))
+
+;; Run every case on a heap with this top byte. A case must free all its blocks through the pointers it got. The name goes
+;; out first, because a trap in the engine ends the process.
+(def- run-all ((cases (list str)) (top i64) (module str)) -> (list str) (!io !ffi)
+  (if (null cases) nil
+    (let* ((_ (print (cat (if (fx= top 0) "plain " "tagged ") (car cases)))) (d (run-case (car cases) top module)))
+      (eq! (heap-live) 0 (cat (car cases) " blocks not freed"))
+      (cons d (run-all (cdr cases) top module)))))
+
+;; Both runs must have written the same bytes in every case.
+(def- same! ((cases (list str)) (plain (list str)) (tagged (list str))) -> i64 (!io !ffi)
+  (if (null cases) 0
+    (progn
+      (fc/require! (equal (car plain) (car tagged))
+                   (cat (car cases) " differs on tagged addresses\n" (car plain) "\n" (car tagged)))
+      (same! (cdr cases) (cdr plain) (cdr tagged)))))
+
+;; Open a new pool and run the cases on it.
+(def- on-heap ((cases (list str)) (top i64) (module str)) -> (list str) (!io !ffi)
+  (let ((pool (real-malloc (pool-bytes))))
+    (if (or (= pool 0) (not (= (mod pool 16) 0))) (error "no pool") nil)
+    (heap-open pool (pool-bytes) top)
+    (run-all cases top module)))
+
+;; Install the named handler where the x86-64 emulation is linked in. The struct is the 152-byte glibc sigaction, with
+;; SA_SIGINFO.
+(def- install ((sig i64) (name str)) -> bool !ffi
+  (let ((h (c-dlsym 0 name)))
+    (or (= h 0)
+        (let ((sa (real-malloc 152)))
+          (ffi-memset sa 0 152)
+          (ffi-write-ptr sa 0 h) (ffi-write-i32 sa 136 4)
+          (fx= (c-sigaction sig sa 0) 0)))))
+
+;; The lines of text, each of which ends with a newline.
+(def- lines ((text str)) -> (list str)
+  (let ((p (string-find text "\n" 0)))
+    (if (< p 0) nil (cons (sub text 0 p) (lines (sub text (+ p 1) (len text)))))))
+
+;; The working directory holds the bytecode of tagged_app.aln and the names of the cases to run, one per line.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((ok (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step")))
+        (module (read-file "tagged_app.ambc")) (cases (lines (read-file "cases"))))
+    (if (not ok) (error "sigaction") nil)
+    (let ((plain (on-heap cases 0 module)))
+      (same! cases plain (on-heap cases 180 module))
+      (print (cat "[PASS] tagged_driver: " (str (len plain)) " cases, " (str (fc/test-checks)) " checks on 0xb4 addresses"))
+      (c-exit 0)
+      0)))
