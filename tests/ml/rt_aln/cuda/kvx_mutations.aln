@@ -1,0 +1,341 @@
+#!/usr/bin/env alien-run
+;;; Manual fault check for cuda_kv_xfer_test.aln, not a test suite: the rt_aln runner discovers and
+;;; runs that suite, which holds every assertion used here. This script only shows that they fail
+;;; when the runtime is wrong. It edits private copies, so there is nothing to restore.
+;;; Compile isolated runtime mutants and require named assertions, not build failures or crashes.
+;;; Run from the repository root: build/alien-run tests/ml/rt_aln/cuda/kvx_mutations.aln
+;;; Test binaries run in a private PID namespace; no daemon, native driver or GPU is opened.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Each row changes one production expression exactly once. No test logic is mutated.
+;; Rows are (name module old new), and any named assertion may kill them.
+(def- mutants () -> (list (list str))
+  '(("page-round" "layout" "(/ (- n 1) 16)" "(/ (- n 1) 32)")
+    ("stage-max" "layout" "(> n 9223372036854771712)" "(>= n 9223372036854771712)")
+    ("stage-round" "layout" "(u64+ n 4095)" "(u64+ n 4094)")
+    ("local-stride" "layout" "(lb (umul cells (if (= local 0) 2 1)))" "(lb (umul cells 1))")
+    ("wire-stride" "layout" "(wb (umul cells (if (= wire 0) 2 1)))" "(wb (umul cells 2))")
+    ("scale-size" "layout" "(ws (if (= wire 0) 0 ls))" "(ws 0)")
+    ("layer-slots" "layout" "(mod i 4)" "(mod i 5)")
+    ("metadata-stride" "layout" "(off (umul l0 (* spl 8)))" "(off (umul l0 (* spl 4)))")
+    ("fp8-thread-grid" "layout" "(u64->i64 rows) 128)" "(u64->i64 rows) 256)")
+    ("fp8-tile-ceiling" "layout" "(smaller 32 (/ (+ (u64->i64 rows) 3) 4))" "(smaller 8 (/ (+ (u64->i64 rows) 3) 4))")
+    ("alias-end-exclusive" "layout" "(u64< (u64- b a) na)" "(u64<= (u64- b a) na)")
+    ("alias-input-output" "layout" "(overlap? cfg 64 o mb)" "(overlap? cfg 64 p mb)")
+    ("unsigned-wrap" "layout" "(if (u64< v a) nil v)" "v")
+    ("header-magic" "layout" "(cat (bytes-u32 1263949873)" "(cat (bytes-u32 1263949872)")
+    ("footer-magic" "layout" "(cat (bytes-u32 1263945265)" "(cat (bytes-u32 1263949873)")
+    ("header-block-count" "layout" "(not (= (bytes-u32-at h 8) (blocks-for (bytes-u32-at h 12))))" "nil")
+    ("header-vocab-bound" "layout" "(>= (bytes-u32-at h 16) (Shape-vocab m))" "(> (bytes-u32-at h 16) (Shape-vocab m))")
+    ("async-grace" "layout" "(>= now (+ es 1000))" "(>= now (+ es 1001))")
+    ("id-upper-inclusive" "backend" "(< x 1152921504606846976)" "(<= x 1152921504606846976)")
+    ("lost-fatal-709" "backend" "700 702 709 710" "700 702 708 710")
+    ("lost-fatal-range-end" "backend" "(<= n 719)" "(<= n 718)")
+    ("capture-code" "engine" "(fail ss \"ERR_INVALID_ARG\" 900)" "(fail ss \"ERR_INVALID_ARG\" 0)")
+    ("capture-bypass" "engine" "((Environment-capture e) (fail" "((and (Environment-capture e) nil) (fail")
+    ("device-free-before-unlist" "engine" "(cuda-ok (put-resource s key 0) (b/FreeDevice v)" "(cuda-ok s (b/FreeDevice v)")
+    ("event-destroy-before-unlist" "engine" "(cuda-ok (put-resource s key 0) (b/DestroyEvent ev)" "(cuda-ok s (b/DestroyEvent ev)")
+    ("first-status-overwritten" "engine" "(Outcome-code a) (Outcome-status a)" "(Outcome-code a) (Outcome-status z)")
+    ("missed-cuda-poison" "engine" "(if (b/fatal-cuda? cu) (mark-poison ss cu) ss)" "ss")
+    ("transport-poisons-cuda" "engine" "(funcall k (state-set s 'serial (+ seq 1)) r)"
+      "(funcall k (let ((x (state-set s 'serial (+ seq 1)))) (if (b/fatal-cuda? (b/Reply-status r)) (mark-poison x (b/Reply-status r)) x)) r)")
+    ("wait-query-cadence" "engine" "(mod it 64) 63" "(mod it 32) 31")
+    ("abort-drain-timeout" "engine" "(b/Drain ks 10000)" "(b/Drain ks 1000)")
+    ("event-create-flags" "engine" "(b/CreateEvent (Environment-context e) 2)" "(b/CreateEvent (Environment-context e) 0)")
+    ("header-allocation" "engine" "(if (eq (car keys) 'header) 64 2560)" "(if (eq (car keys) 'header) 32 2560)")
+    ("stream-create-flags" "engine" "(b/CreateStream ctx 1 priority)" "(b/CreateStream ctx 0 priority)")
+    ("handoff-group-test" "engine" "(or (< prior 0) (= prior id))" "(or (< prior 0) (not (= prior id)))")
+    ("pending-owner-lost" "engine" "(state-set s1 'pending (Group-id g)) op" "s1 op")
+    ("same-rank-allowed" "engine" "(= peer (Group-rank g))" "nil")
+    ("metadata-wait-flag" "runtime" "(b/WaitEvent (k/stream ss) ev 0)" "(b/WaitEvent (k/stream ss) ev 1)")
+    ("header-send-size" "runtime" "(k/p2p ss e pg peer ptr 32 nil)" "(k/p2p ss e pg peer ptr 31 nil)")
+    ("pack-unpack-mode-bit" "runtime" "(if recv? 1 0)" "(if recv? 0 1)")
+    ("recv-payload-direction" "runtime" "(body s1 e pg sh g peer nb wire (cdr gs) layer? t 0)" "(body s1 e pg sh g peer nb wire (cdr gs) layer? nil 0)")
+    ("commit-wire-agreement" "runtime" "(not (= (at posted 1) wire))" "nil")
+    ("commit-consumes-post" "runtime" "(k/group (k/state-set s 'async-pg -1) e id)" "(k/group s e id)")
+    ("commit-sync-stream" "runtime" "(b/SyncStream cs)" "(b/SyncStream (k/stream s3))")
+    ("prefill-preflight-op" "runtime" "(Prefill-tp pf) 74 seq" "(Prefill-tp pf) 75 seq")
+    ("prefill-last-valid-token" "runtime" "(token-row raw (- (at iv 4) 1) 0)" "(token-row raw (at iv 4) 0)")))
+
+;; The groups below use (name label edit ...). An edit is (module old new), and the first failed
+;; assertion must start with label, so an unrelated failure is not counted as a kill.
+
+;; Live model state: cached copies, lost updates, and updates made too early.
+(def- model-mutants () -> (list any)
+  '(("cached-input" "live/receive-1/tape"
+      ("runtime" "(k/state-set s 'model m)" "(k/state-set (k/state-set s 'model m) 'cached m)")
+      ("runtime" "(xs (Model-input m))" "(xs (Model-input (k/state-get s 'cached m)))"))
+    ("cached-run-counter" "live-prefill/router-ran/tape"
+      ("runtime" "(k/state-set s 'model m)" "(k/state-set (k/state-set s 'model m) 'cached m)")
+      ("runtime" "(seq (Prefill-next-run pf))" "(seq (Prefill-next-run (Model-prefill (k/state-get s 'cached m))))"))
+    ("update-not-published" "recv/layer-oracle-int8/decode-state"
+      ("runtime" "(k/state-set s 'model m)" "s"))
+    ("run-counter-lost" "prefill/next-run"
+      ("runtime" "(prefill-input (publish s2 next) next" "(prefill-input s2 next"))
+    ("image-before-upload" "live/failed-image-unchanged"
+      ("runtime" "(upload s (Model-token-buffer m) (words ts" "(upload (publish s (with-input m ts)) (Model-token-buffer m) (words ts"))
+    ("output-token-lost" "live-prefill/output-token"
+      ("runtime" "(if spec? ss (publish ss (with-input m (list first))))" "ss"))
+    ("old-step-repeated" "live/failed-step-unchanged"
+      ("runtime" "'(step model-ready have-logits control-due)" "nil"))))
+
+;; Session isolation and the TP schedule check.
+(def- session-mutants () -> (list any)
+  '(("poison-all-sessions" "session/other-info/code"
+      ("engine" "(state-set s 'session (Environment-session e))" "(state-set s 'session 0)"))
+    ("poison-blocks-other-close" "session/other-close/code"
+      ("runtime" "((k/poisoned? s) (k/fail s" "((k/state-get s 'poisons nil) (k/fail s"))
+    ("poison-blocks-cleanup" "teardown/poisoned-retry/code"
+      ("engine" "((poisoned? ss) (ok (reset-engine ss) nil))" "((poisoned? ss) (guard ss e))"))
+    ("poison-keeps-lane" "session/lane-released"
+      ("engine" "((poisoned? ss) (ok (reset-engine ss) nil))" "((poisoned? ss) (ok ss nil))"))
+    ("cleanup-heals-session" "teardown/still-poisoned/code"
+      ("engine" "'poisons (state-get s 'poisons (map)) 'aborted" "'poisons (map) 'aborted"))
+    ("reused-id-poisoned" "session/reused-id/code"
+      ("engine" "(state-set s 'poisons (del (state-get s 'poisons (map)) session))" "s"))
+    ("schedule-code" "schedule/mismatch/code"
+      ("runtime" "ERR_DIST_SCHEDULE_MISMATCH" "ERR_DIST_NCCL"))
+    ("schedule-ignored" "schedule/mismatch/tape"
+      ("runtime" "(if (u64= (b/Reply-word r) 0) (k/ok ss nil) (k/fail ss \"ERR_DIST_SCHED" "(if t (k/ok ss nil) (k/fail ss \"ERR_DIST_SCHED"))
+    ("schedule-no-abort" "schedule/mismatch/complete-tape"
+      ("runtime" "(abort-on-error\n      (k/transport" "(funcall (lambda ((f k/Flow) (g k/Group)) f)\n      (k/transport"))
+    ("capture-keeps-aborted" "group-reuse/new-group-usable"
+      ("engine" "(if (or (< id 0) (>= id 16) (and" "(if (or (Environment-capture e) (< id 0) (>= id 16) (and"))
+    ("capture-destroys-tail" "group-reuse/capture/tape"
+      ("engine" "(if (or (Environment-capture e) (poisoned? s3))" "(if (poisoned? s3)"))))
+
+;; Round 3 faults require their exact regression label, including each preflight failure kind.
+(def- regression-mutants () -> (list any)
+  '(("capture-cleanup-refused" "capture/cleanup-no-calls/code"
+      ("engine" "((Environment-capture e) (ok (reset-engine ss) nil))" "((Environment-capture e) (guard ss e))"))
+    ("capture-keeps-lane" "capture-recovery/lane-released"
+      ("engine" "((Environment-capture e) (ok (reset-engine ss) nil))" "((Environment-capture e) (ok ss nil))"))
+    ("capture-before-poison" "capture-recovery/poisoned-cleanup/code"
+      ("engine" "((poisoned? ss) (ok (reset-engine ss) nil))" "((and (Environment-capture e) (poisoned? ss)) (guard ss e))\n        ((poisoned? ss) (ok (reset-engine ss) nil))"))
+    ("preflight-timeout-collapsed" "preflight/missing-peer/code"
+      ("backend" "(1 \"ERR_DIST_TIMEOUT\")" "(1 \"ERR_DIST_NCCL\")"))
+    ("preflight-copy-collapsed" "preflight/copy-error/code"
+      ("backend" "(2 \"ERR_CUDA\")" "(2 \"ERR_DIST_NCCL\")"))
+    ("preflight-fatal-collapsed" "preflight/fatal-copy/code"
+      ("backend" "(if (preflight-fault? r) \"ERR_SESSION_POISONED\"" "(if nil \"ERR_SESSION_POISONED\""))
+    ("preflight-stream-fault-healthy" "preflight/stream-fault/code"
+      ("backend" "(or (u64= kind 3) (and" "(or nil (and"))
+    ("preflight-poison-lost" "preflight/fatal-copy/poison-recorded"
+      ("runtime" "(if (b/preflight-fault? r) (k/mark-poison ss rc) ss)" "ss"))
+    ("preflight-close-releases-model" "preflight/fatal-close/code"
+      ("runtime" "((k/poisoned? s) (k/fail s \"ERR_SESSION_POISONED\" (k/poison s)))" "((k/poisoned? s) (k/ok s nil))"))
+    ("poll-only-700-poisons" "poll/fault-701/poison-recorded"
+      ("runtime" "(k/mark-poison (k/state-set ss 'async-pg -1) rc)" "(let ((s2 (k/state-set ss 'async-pg -1))) (if (= rc 700) (k/mark-poison s2 rc) s2))"))
+    ("poison-overwrites-other-session" "poison/session-1-preserved"
+      ("engine" "(put (state-get s 'poisons (map)) (state-get s 'session 0) cu)" "(map (state-get s 'session 0) cu)"))
+    ("forget-clears-other-session" "forget/session-1-preserved"
+      ("engine" "(del (state-get s 'poisons (map)) session)" "(map)"))
+    ("reset-forgets-aborted-groups" "reset/aborted-groups-preserved"
+      ("engine" "'aborted (state-get s 'aborted (map))) (map)))" "'aborted (map)) (map)))"))
+    ("pipe-uses-header-token" "recv-pipe/oracle-int8/tape"
+      ("runtime" "(k/ok s3 (bytes-u32-at raw 4))" "(k/ok s3 first)"))
+    ("metadata-four-segments" "recv/bf16-two-layers/tape"
+      ("layout" "(off (umul l0 (* spl 8)))" "(off (umul l0 32))"))
+    ("chunk-offset-truncated" "chunk/huge-pool-offset"
+      ("layout" "(umul (mod i 4) (Geometry-layer-bytes g))" "(u64-and (u64* (mod i 4) (Geometry-layer-bytes g)) 2305843009213693951)"))))
+
+;; Header, footer, capacity, dtype, pool and launch limits.
+(def- wire-mutants () -> (list any)
+  '(("header-check-magic" "header/magic"
+      ("layout" "(not (= (bytes-u32-at h 0) 1263949873))" "nil"))
+    ("header-check-layers" "header/layers"
+      ("layout" "(not (= (bytes-u32-at h 4) (Shape-layers m)))" "nil"))
+    ("header-check-heads" "header/heads"
+      ("layout" "(not (= (bytes-u32-at h 24) (/ kv w)))" "nil"))
+    ("header-check-head-size" "header/head-size"
+      ("layout" "(not (= (bytes-u32-at h 28) (Shape-dh m)))" "nil"))
+    ("header-zero-tokens" "header/zero-tokens"
+      ("layout" "(< (bytes-u32-at h 12) 1)" "nil"))
+    ("header-capacity" "header/over-capacity"
+      ("layout" "(> (bytes-u32-at h 12) (Shape-capacity m))" "nil"))
+    ("header-blocks" "header/over-blocks"
+      ("layout" "(> (bytes-u32-at h 8) (Shape-blocks m))" "nil"))
+    ("header-dtype" "header/dtype"
+      ("layout" "((not (dtype? (bytes-u32-at h 20))) -5)" "(nil -5)"))
+    ("footer-check-magic" "footer/magic"
+      ("layout" "(= (bytes-u32-at f 0) 1263945265)" "t"))
+    ("footer-token-count" "footer/token-count"
+      ("layout" "(= (bytes-u32-at f 8) nt)" "t"))
+    ("footer-vocabulary" "footer/vocabulary"
+      ("layout" "(< (bytes-u32-at f 4) (Shape-vocab m))" "t"))
+    ("footer-length" "footer/short"
+      ("layout" "(>= (len f) 16)" "(>= (len f) 15)"))
+    ("footer-ignored" "wire/bad-footer/tape"
+      ("runtime" "(if (l/check-footer sh raw nt)" "(if t"))
+    ("receive-header-ignored" "wire/bad-header/tape"
+      ("runtime" "(if (not (= (l/check-header sh hdr pipe?) 0)) (invalid s)" "(if nil (invalid s)"))
+    ("commit-block-count" "wire/commit-block-count/tape"
+      ("runtime" "(not (= (car posted) nb))" "nil"))
+    ("token-capacity" "tokens/capacity"
+      ("layout" "(< nt 1) (> nt (Shape-capacity m)) (< first 0)" "(< nt 1) (< first 0)"))
+    ("token-sequence" "tokens/sequence"
+      ("layout" "(>= seq b)" "nil"))
+    ("send-capacity" "rpc/send-capacity/tape"
+      ("layout" "(list 0 63 1 cap 0 (- vocab 1))" "(list 0 63 1 2147483647 0 (- vocab 1))"))
+    ("async-capacity" "rpc/async-capacity/tape"
+      ("layout" "(list 1 cap 0 2)" "(list 1 2147483647 0 2)"))
+    ("prefill-capacity" "rpc/prefill-capacity/tape"
+      ("layout" "(- cap b) 1 b" "cap 1 b"))
+    ("block-capacity" "geometry/over-blocks"
+      ("layout" "(> nb (Shape-blocks m)) (<" "(<"))
+    ("layer-limit" "geometry/over-layers"
+      ("layout" "(< (Shape-layers m) 1) (> (Shape-layers m) 80)) -1)" "(< (Shape-layers m) 1)) -1)"))
+    ("local-dtype" "geometry/local-dtype"
+      ("layout" "(not (and (dtype? wire) (dtype? (Shape-dtype m))))" "(not (dtype? wire))"))
+    ("wire-dtype" "c-oracle/dtype-rejected"
+      ("layout" "(not (and (dtype? wire) (dtype? (Shape-dtype m))))" "(not (dtype? (Shape-dtype m)))"))
+    ("key-pool" "pool/keys"
+      ("layout" "(u64> e (at pools 0))" "nil"))
+    ("value-pool" "pool/values"
+      ("layout" "(u64> e (at pools 1))" "nil"))
+    ("key-scale-pool" "pool/key-scales"
+      ("layout" "(u64> e (at pools 2))" "nil"))
+    ("value-scale-pool" "pool/value-scales"
+      ("layout" "(u64> e (at pools 3))" "nil"))
+    ("payload-limit" "geometry/payload-overflow"
+      ("layout" "(u64<= payload 9223372036854771712)" "t"))
+    ("pipe-limit" "geometry/pipe-overflow"
+      ("layout" "(u64<= pipe 9223372036854771712)" "t"))
+    ("tiles-16-segments" "launch/16-segments"
+      ("layout" "((>= segs 16) 8)" "((>= segs 16) 32)"))
+    ("tiles-16-boundary" "launch/16-segments"
+      ("layout" "((>= segs 16) 8)" "((> segs 16) 8)"))
+    ("tiles-64-boundary" "launch/64-segments"
+      ("layout" "((>= segs 64) 2)" "((> segs 64) 2)"))))
+
+;; Drains before frees, aborts after errors, and every foreign-owner check.
+(def- safety-mutants () -> (list any)
+  '(("failed-drain-ignored" "drain/close/tape"
+      ("engine" "(if (= cu 0) (ok s2 nil)" "(if t (ok s2 nil)"))
+    ("grow-ignores-kv-sync" "drain/grow-kv-stream/tape"
+      ("engine" "(cuda-ok s (b/SyncStream (stream s)) \"ERR_CUDA\")" "(driver s (b/SyncStream (stream s)) (lambda ((x State) (r b/Reply)) (ok x nil)))"))
+    ("grow-ignores-compute-sync" "drain/grow-compute-stream/tape"
+      ("engine" "(cuda-ok s1 (b/SyncStream (Environment-compute e)) \"ERR_CUDA\")" "(driver s1 (b/SyncStream (Environment-compute e)) (lambda ((x State) (r b/Reply)) (ok x nil)))"))
+    ("no-abort-async-event" "abort/async-event/complete-tape"
+      ("runtime" "(lambda ((s4 k/State)) (k/abort-group s4 pg))" "(lambda ((s4 k/State)) (k/ok s4 nil))"))
+    ("no-abort-stream-fault" "abort/stream-fault/complete-tape"
+      ("engine" "\"ERR_SESSION_POISONED\" cu) (lambda ((s2 State)) (abort-group s2 g))" "\"ERR_SESSION_POISONED\" cu) (lambda ((s2 State)) (ok s2 nil))"))
+    ("no-abort-transfer" "net/first-error-is-not-cuda/complete-tape"
+      ("engine" "(first-then (Done out) (lambda ((s2 State)) (abort-group s2 g)))" "(Done out)"))
+    ("no-abort-prefill" "live-prefill/header-failure/complete-tape"
+      ("runtime" "(lambda ((ss k/State)) (k/abort-group ss g))" "(lambda ((ss k/State)) (if (= (k/Group-id g) 0) (k/ok ss nil) (k/abort-group ss g)))"))
+    ("foreign-engine" "owner/info/code"
+      ("engine" "(or (= owner 0) (= owner (Environment-session e)))" "t"))
+    ("foreign-init" "session/other-receive/tape"
+      ("engine" "((not (owns? s e)) (fail s \"ERR_BUSY\" 0))" "(nil (fail s \"ERR_BUSY\" 0))"))
+    ("foreign-info" "owner/info/code"
+      ("runtime" "((= vid 2) (if (k/owns? ss e)" "((= vid 2) (if t"))
+    ("foreign-poll" "foreign/poll/tape"
+      ("runtime" "((= vid 3) (if (k/owns? ss e)" "((= vid 3) (if t"))
+    ("foreign-commit" "foreign/commit/"
+      ("runtime" "((and (= vid 7) (not (k/owns? ss e)))" "((and (= vid 7) nil)"))
+    ("foreign-close" "foreign/close/tape"
+      ("runtime" "((or (not (k/owns? s e)) (k/Environment-capture e))" "((k/Environment-capture e)"))
+    ("foreign-handoff" "foreign/send/tape"
+      ("engine" "(if (owns? ss e) (handoff ss e id) (ok ss nil))" "(handoff ss e id)"))
+    ("foreign-release" "foreign/release-stage/tape"
+      ("engine" "(if (not (owns? s e)) (ok s nil)\n      (after-ok (guard s e)" "(if nil (ok s nil)\n      (after-ok (guard s e)"))
+    ("foreign-cleanup" "foreign/cleanup"
+      ("engine" "((not (owns? ss e)) (ok ss nil))" "(nil (ok ss nil))"))
+    ("foreign-group-closing" "foreign/group-closing/tape"
+      ("engine" "(if (not (owns? s1 e)) (ok s1 nil)" "(if nil (ok s1 nil)"))
+    ("foreign-group-close-owner" "foreign/other-group-closing"
+      ("engine" "(>= id 16) (and (not (= (Group-owner g) 0)) (not (= (Group-owner g) (Environment-session e)))))\n        (ok ss nil)" "(>= id 16))\n        (ok ss nil)"))
+    ("foreign-group-reset" "foreign/own-group-slot-reusable"
+      ("engine" "(if (not (owns? s1 e)) (ok s1 nil)" "(if (not (owns? s1 e)) (ok ss nil)"))
+    ("foreign-group-work" "foreign/group-work"
+      ("engine" "(or (not (owns? s e)) (u64= (resource s 'stream) 0) (< i 0)" "(or (u64= (resource s 'stream) 0) (< i 0)"))
+    ("foreign-group-lookup" "foreign/group/"
+      ("engine" "(not (= (Group-id g) id))\n                 (and (not (= (Group-owner g) 0)) (not (= (Group-owner g) (Environment-session e)))))" "(not (= (Group-id g) id)))"))
+    ("foreign-peer-query" "foreign/peer-busy/tape"
+      ("engine" "((not (owns? s e)) (ok s (or" "(nil (ok s (or"))
+    ("foreign-peer-tail" "foreign/peer-tail/reply"
+      ("engine" "(any-tail? s 100)" "nil"))))
+
+;; Give the first group the same row form with an empty label.
+(def- labelled ((rows (list (list str))) (acc (list any))) -> (list any)
+  (if (null rows) (reverse acc)
+    (let ((r (car rows))) (labelled (cdr rows) (cons (list (car r) "" (cdr r)) acc)))))
+
+(def- all-mutants () -> (list any)
+  (append (labelled (mutants) nil) (model-mutants) (session-mutants) (regression-mutants) (wire-mutants) (safety-mutants)))
+
+(def- module-name ((tag str)) -> str (cat "kvx_" tag ".aln"))
+
+(def- modules () -> (list str) '("backend" "layout" "engine" "runtime"))
+
+(def- source-dir () -> str "ext/ml/rt_aln/cuda_kv_xfer")
+
+(def- test-file () -> str "tests/ml/rt_aln/cuda/cuda_kv_xfer_test.aln")
+
+;; Fail on stale or ambiguous mutation anchors instead of claiming a no-op as a kill.
+(def- patch-once ((name str) (src str) (old str) (new str)) -> str
+  (let ((i (s/index-of src old)))
+    (if (or (fx< i 0) (equal old new)) (error (cat "Stale mutant: " name))
+      (let ((j (fx+ i (len old))))
+        (if (fx>= (s/index-of (sub src j (len src)) old) 0) (error (cat "Ambiguous mutant: " name))
+          (cat (sub src 0 i) new (sub src j (len src))))))))
+
+(def- fixture ((tmp str) (tags (list str))) -> bool (!fs !fs-ro)
+  (if (null tags) t
+    (let ((file (module-name (car tags))))
+      (write-file (sh/path-join tmp file) (read-file (sh/path-join (source-dir) file)))
+      (fixture tmp (cdr tags)))))
+
+;; Compile a new ELF for each mutant. A compile failure is an invalid mutation experiment.
+(def- build ((tmp str) (name str)) -> str !exec
+  (let* ((bin (sh/path-join tmp (cat name ".elf")))
+         (r (sh/exec-cmd (list "build/alien" "--file" (test-file) "--lib-dir" tmp "--out-elf" bin "-O1") "")))
+    (if (fx= (at r 0) 0) bin (error (cat "Build failed for " name "\n" (at r 1) (at r 2))))))
+
+(def- isolated ((unshare str) (tmo str) (elf str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list tmo "15s" unshare "--user" "--map-current-user" "--pid" "--fork" "--mount-proc" "--kill-child" "--" elf) ""))
+
+;; Apply each edit to the private copy of its module.
+(def- apply-edits ((tmp str) (name str) (edits (list any))) -> bool (!fs !fs-ro)
+  (if (null edits) t
+    (let* ((e (car edits)) (path (sh/path-join tmp (module-name (at e 0)))))
+      (write-file path (patch-once name (read-file path) (at e 1) (at e 2)))
+      (apply-edits tmp name (cdr edits)))))
+
+;; The label printed after the assertion prefix, up to the next space or newline; empty if absent.
+(def- assertion-label ((msg str)) -> str
+  (let ((off (s/index-of msg "KVX assertion: ")))
+    (if (fx< off 0) ""
+      (let* ((rest (sub msg (fx+ off (len "KVX assertion: ")) (len msg)))
+             (space (s/index-of rest " ")) (nl (s/index-of rest "\n"))
+             (end (if (or (fx< space 0) (and (fx>= nl 0) (fx< nl space))) nl space)))
+        (if (fx< end 0) rest (sub rest 0 end))))))
+
+;; Count only failures that reached the named runtime assertion (not timeout, compile failure, or signal).
+(def- kvx-kill-one ((tmp str) (unshare str) (tmo str) (row (list any))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((name (at row 0)) (want (at row 1)))
+    (apply-edits tmp name (cdr (cdr row)))
+    (let* ((result (isolated unshare tmo (build tmp name))) (msg (cat (at result 1) (at result 2))) (label (assertion-label msg)))
+      (fixture tmp (modules))
+      (if (and (fx= (at result 0) 1) (not (equal label "")) (s/starts-with label want))
+        (progn (print (cat "KILLED " name " " label)) 1)
+        (error (cat "Survived or failed outside its assertion: " name " (want " want ", rc=" (str (at result 0)) ")\n" msg))))))
+
+(def- all ((tmp str) (unshare str) (tmo str) (rows (list any)) (killed i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null rows) killed (all tmp unshare tmo (cdr rows) (fx+ killed (kvx-kill-one tmp unshare tmo (car rows))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((unshare (sh/which "unshare")) (tmo (sh/find-timeout)))
+    (if (not (and (stringp unshare) (stringp tmo))) (error "KVX mutations require unshare and timeout")
+      (sh/with-temp-dir "kvx-mutations"
+        (lambda ((tmp str)) -> i64
+          (if (not (fixture tmp (modules))) (error "Could not copy runtime modules")
+            (let ((base (isolated unshare tmo (build tmp "baseline"))))
+              (if (not (and (fx= (at base 0) 0) (s/starts-with (at base 1) "CUDA_KV_XFER_PASS ")))
+                (error (cat "Mutation baseline failed\n" (at base 1) (at base 2)))
+                (let ((count (all tmp unshare tmo (all-mutants) 0)))
+                  (if (not (fx= count (len (all-mutants)))) (error "Not every mutant was killed")
+                    (progn (print (cat "KVX_MUTATION_PASS " (str count) " compiled runtime mutants killed")) 0)))))))))))

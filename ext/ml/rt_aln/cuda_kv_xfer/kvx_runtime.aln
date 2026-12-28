@@ -1,0 +1,413 @@
+;;; Pure-Alien CUDA KV-cache transfer runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_kv_xfer.h stays in use until daemon wiring. This module implements all on-wire RPC verbs.
+
+(module kvx_runtime
+  (import kvx_layout :as l)
+  (import kvx_backend :as b)
+  (import kvx_engine :as k)
+  (export Model make-Model Model-input Model-prefill Prefill make-Prefill Prefill-next-run dispatch dispatch-flow)
+
+  ;; The router's live model. Its input tokens and next-run are read on every call and never cached;
+  ;; updates come back in Outcome-model. The step, model-ready, have-logits and control-due keys are
+  ;; present in Outcome-state only when this RPC changed them.
+  (struct Model (shape l/Shape) (ptrs (list l/Layer)) (pools (list int))
+          (token-buffer int) (input (list int)) (prefill Prefill))
+
+  ;; Device pointers and TP identity required by layer-pipelined prefill. The router resolves the
+  ;; logits handle, and the native adapter binds the Llama-3 kernel implementations to PrefillCompute.
+  (struct Prefill (tp int) (rank int) (dim int) (signature int) (next-run int)
+          (spec-broadcast int) (spec-output int) (logits-handle int) (logits int)
+          (x int) (attn int) (down int) (local-logits int) (gathered int))
+
+  (def- with-input ((m Model) (xs (list int))) -> Model
+    (make-Model (Model-shape m) (Model-ptrs m) (Model-pools m) (Model-token-buffer m) xs (Model-prefill m)))
+
+  (def- with-next-run ((m Model) (n int)) -> Model
+    (let ((p (Model-prefill m)))
+      (make-Model (Model-shape m) (Model-ptrs m) (Model-pools m) (Model-token-buffer m) (Model-input m)
+        (make-Prefill (Prefill-tp p) (Prefill-rank p) (Prefill-dim p) (Prefill-signature p) n
+          (Prefill-spec-broadcast p) (Prefill-spec-output p) (Prefill-logits-handle p) (Prefill-logits p)
+          (Prefill-x p) (Prefill-attn p) (Prefill-down p) (Prefill-local-logits p) (Prefill-gathered p)))))
+
+  ;; Queue a model update for k/finish, which returns it even if a later step fails.
+  (def- publish ((s k/State) (m Model)) -> k/State (k/state-set s 'model m))
+
+  ;; Pure sequencing: the only effectful interpreter is k/exec-flow, never a stored native closure.
+  (defmacro step (bindings call body)
+    `(k/after-ok ,call (lambda ((,(car bindings) k/State) (,(cadr bindings) any)) ,body)))
+
+  (def- invalid ((s k/State)) -> k/Flow (k/fail s "ERR_INVALID_ARG" 0))
+
+  ;; Keep protocol field uploads little-endian even when addresses were supplied as negative i64s.
+  (def- words ((xs (list int)) (wide? bool) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out)
+      (words (cdr xs) wide?
+        (if wide? (strbuf-push-u64! out (u64 (car xs))) (strbuf-push-str! out (bytes-u32 (car xs)))))))
+
+  (def- upload ((s k/State) (ptr int) (data str) (stream (? b/Stream)) (code str)) -> k/Flow
+    (k/cuda-ok s (b/CopyToDevice ptr data stream) code))
+
+  (def- download ((s k/State) (ptr int) (n int)) -> k/Flow
+    (step (ss r) (k/cuda-ok s (b/CopyFromDevice ptr n nil) "ERR_CUDA")
+      (k/ok ss (b/Reply-bytes r))))
+
+  ;; Upload metadata once, on the synchronous host path, in the same pointer/offset/length order.
+  (def- upload-tables ((s k/State) (m Model) (g l/Geometry) (wire int) (layer? bool)) -> k/Flow
+    (let ((tab (l/segment-tables (Model-shape m) (Model-ptrs m) g wire layer?)))
+      (if (not (pairp tab)) (invalid s)
+        (step (s1 _) (upload s (k/resource s 'ptrs) (words (at tab 1) t (strbuf-new 0)) nil "ERR_CUDA")
+          (step (s2 _) (upload s1 (k/resource s1 'offs) (words (at tab 2) t (strbuf-new 0)) nil "ERR_CUDA")
+            (step (s3 _) (upload s2 (k/resource s2 'lens) (words (at tab 3) t (strbuf-new 0)) nil "ERR_CUDA")
+              (k/ok s3 (car tab))))))))
+
+  ;; Geometry is checked before staging growth, and dtype conversion is checked before metadata upload.
+  (def- setup ((s k/State) (e k/Environment) (m Model) (seq int) (nb int) (wire int) (layer? bool)) -> k/Flow
+    (let ((g (l/geometry (Model-shape m) (Model-pools m) seq nb wire)))
+      (if (integerp g) (invalid s)
+        (step (s1 _) (k/ensure-stage s e (if layer? (l/Geometry-pipe g) (l/Geometry-payload g)))
+          (step (s2 spl) (upload-tables s1 m g wire layer?) (k/ok s2 (cons g spl)))))))
+
+  ;; Native copy and FP8 conversion differ in kernel, last two arguments and launch bounds.
+  (def- launch ((s k/State) (sh l/Shape) (g l/Geometry) (nb int) (wire int) (spl int) (ptr int)
+                (ks b/Stream) (l0 int) (nl int) (recv? bool)) -> k/Flow
+    (let ((p (l/launch-plan sh g nb wire spl l0 nl)))
+      (if (not (pairp p)) (invalid s)
+        (let* ((off (at p 1)) (p0 (l/address+ (k/resource s 'ptrs) off))
+               (p1 (l/address+ (k/resource s 'offs) off)) (p2 (l/address+ (k/resource s 'lens) off))
+               (native (= wire (l/Shape-dtype sh))) (n (at p 0))
+               (name (cond (native 'alien_kvx_copy_segs) (recv? 'alien_kvx_fp8_to_bf16) (t 'alien_kvx_bf16_to_fp8)))
+               (tail (if native (list n (if recv? 1 0)) (list n (at p 3) (l/Shape-dh sh)))))
+          (if (not (and p0 p1 p2 ptr)) (invalid s)
+            (step (ss _) (k/cuda-ok s (b/Launch (k/kernel s name) ks n (at p 2) (at p 4)
+                                         (append (list p0 p1 p2 ptr) tail)) "ERR_CUDA")
+              (k/ok (k/state-set ss 'launches (+ 1 (k/state-get ss 'launches 0))) nil)))))))
+
+  ;; Receive then unpack; pack then send. Four layer slots are reused only on the same FIFO stream.
+  (def- chunk ((s k/State) (e k/Environment) (pg k/Group) (sh l/Shape) (g l/Geometry) (peer int) (nb int)
+               (wire int) (spl int) (layer? bool) (recv? bool) (i int)) -> k/Flow
+    (let* ((p (l/chunk-plan sh g layer? i)) (ptr (l/address+ (k/resource s 'stage) (car p))) (ks (k/stream s)))
+      (cond
+        ((not ptr) (invalid s))
+        (recv? (step (ss _) (k/p2p s e pg peer ptr (at p 1) t) (launch ss sh g nb wire spl ptr ks (at p 2) (at p 3) t)))
+        (t (step (ss _) (launch s sh g nb wire spl ptr ks (at p 2) (at p 3) nil) (k/p2p ss e pg peer ptr (at p 1) nil))))))
+
+  (def- body ((s k/State) (e k/Environment) (pg k/Group) (sh l/Shape) (g l/Geometry) (peer int) (nb int)
+              (wire int) (spl int) (layer? bool) (recv? bool) (i int)) -> k/Flow
+    (if (= i (if layer? (l/Shape-layers sh) 1)) (k/ok s nil)
+      (step (ss _) (chunk s e pg sh g peer nb wire spl layer? recv? i)
+        (body ss e pg sh g peer nb wire spl layer? recv? (+ i 1)))))
+
+  ;; Every successful transfer updates telemetry once; failed prefixes never become counted transfers.
+  (def- account ((s k/State) (n int) (reply (list int))) -> k/Flow
+    (k/ok (k/state-set (k/state-set s 'count (u64+ 1 (k/state-get s 'count 0))) 'bytes (u64+ n (k/state-get s 'bytes 0))) reply))
+
+  (def- elapsed-account ((s k/State) (t0 int) (n int) (tail (list int))) -> k/Flow
+    (step (ss end) (k/now s) (account ss n (cons (- end t0) tail))))
+
+  ;; Dependency from model compute to the nonblocking KV stream.
+  (def- fence ((s k/State) (e k/Environment) (idx int)) -> k/Flow
+    (let ((ev (k/event s idx)))
+      (step (ss _) (k/cuda-ok s (b/RecordEvent ev (k/Environment-compute e)) "ERR_CUDA")
+        (k/cuda-ok ss (b/WaitEvent (k/stream ss) ev 0) "ERR_CUDA"))))
+
+  (def- send-header ((s k/State) (e k/Environment) (pg k/Group) (peer int) (hdr str) (code str)) -> k/Flow
+    (let ((ptr (k/resource s 'header)))
+      (if (not (= (len hdr) 32)) (k/fail s (if (equal code "ERR_CUDA") "ERR_INVALID_ARG" code) 0)
+        (step (ss _) (upload s ptr hdr (k/stream s) code) (k/p2p ss e pg peer ptr 32 nil)))))
+
+  (def- send-payload ((s k/State) (e k/Environment) (pg k/Group) (sh l/Shape) (iv (list int))
+                      (nb int) (wire int) (layer? bool) (g l/Geometry) (spl int)) -> k/Flow
+    (step (s1 _) (fence s e 0)
+      (step (s2 t0) (k/now s1)
+        (let* ((peer (at iv 1)) (n (+ (l/Geometry-payload g) 32)) (hdr (l/header sh nb (at iv 3) (at iv 4) wire)))
+          (step (s3 _) (send-header s2 e pg peer hdr "ERR_CUDA")
+            (step (s4 _) (body s3 e pg sh g peer nb wire spl layer? nil 0)
+              (step (s5 _) (k/wait-stream s4 e pg (k/stream s4))
+                (elapsed-account s5 t0 n (list n nb wire)))))))))
+
+  (def- send-rpc ((s k/State) (e k/Environment) (m Model) (iv (list int)) (mp int)) -> k/Flow
+    (let* ((sh (Model-shape m)) (nb (l/blocks-for (at iv 3))) (wire (mod mp 16)) (layer? (>= mp 16)))
+      (step (s1 pg) (k/xfer-group s e (car iv) (at iv 1))
+        (step (s2 _) (k/ensure-init s1 e)
+          (step (s3 gs) (setup s2 e m (at iv 2) nb wire layer?)
+            (send-payload s3 e pg sh iv nb wire layer? (car gs) (cdr gs)))))))
+
+  ;; Upload the live token image with one row replaced, then publish it and the success flags.
+  (def- replace-token ((xs (list int)) (idx int) (tok int)) -> (list int)
+    (if (= idx 0) (cons tok (cdr xs)) (cons (car xs) (replace-token (cdr xs) (- idx 1) tok))))
+
+  (def- apply-step ((s k/State) (m Model) (dst int) (nt int) (first int) (set? bool)) -> k/Flow
+    (if (not set?) (k/ok s nil)
+      (let* ((n (l/token-bytes (Model-shape m) dst nt first)) (xs (Model-input m)))
+        (if (or (< n 0) (not (= (* (len xs) 4) n)) (u64= (Model-token-buffer m) 0)) (invalid s)
+          (let ((ts (replace-token xs dst first)))
+            (step (s2 _) (upload s (Model-token-buffer m) (words ts nil (strbuf-new 0)) nil "ERR_CUDA")
+              (k/ok (k/state-set (k/state-set (k/state-set (k/state-set (publish s2 (with-input m ts)) 'step nt) 'model-ready t)
+                                   'have-logits nil) 'control-due nil) nil)))))))
+
+  ;; In the pipelined protocol the first token is not committed until the completion footer is read.
+  (def- recv-tail ((s k/State) (e k/Environment) (pg k/Group) (sh l/Shape) (peer int) (nt int) (first int) (pipe? bool)) -> k/Flow
+    (let* ((ks (k/stream s)) (f (if pipe? (l/address+ (k/resource s 'header) 32) nil)))
+      (cond
+        ((and pipe? (not f)) (invalid s))
+        (t (step (s1 _) (if pipe? (k/p2p s e pg peer f 16 t) (k/ok s nil))
+             (step (s2 _) (k/wait-stream s1 e pg ks)
+               (if (not pipe?) (k/ok s2 first)
+                 (step (s3 raw) (download s2 f 16)
+                   (if (l/check-footer sh raw nt) (k/ok s3 (bytes-u32-at raw 4)) (invalid s3))))))))))
+
+  (def- recv-payload ((s k/State) (e k/Environment) (pg k/Group) (m Model) (iv (list int))
+                      (hdr str) (layer? bool) (pipe? bool) (t0 int)) -> k/Flow
+    (let* ((sh (Model-shape m)) (peer (at iv 1)) (dst (at iv 2)))
+      (if (not (= (l/check-header sh hdr pipe?) 0)) (invalid s)
+        (let ((nt (bytes-u32-at hdr 12)) (nb (bytes-u32-at hdr 8)) (wire (bytes-u32-at hdr 20)))
+          (step (s1 gs) (setup s e m dst nb wire layer?)
+            (let* ((g (car gs)) (n (+ 32 (l/Geometry-payload g) (if pipe? 16 0))))
+              (step (s2 _) (body s1 e pg sh g peer nb wire (cdr gs) layer? t 0)
+                (step (s3 first) (recv-tail s2 e pg sh peer nt (bytes-u32-at hdr 16) pipe?)
+                  (step (s4 _) (apply-step s3 m dst nt first (= (at iv 3) 1))
+                    (elapsed-account s4 t0 n (list n nt first wire)))))))))))
+
+  (def- recv-rpc ((s k/State) (e k/Environment) (m Model) (iv (list int)) (layer? bool) (pipe? bool)) -> k/Flow
+    (step (s1 pg) (k/xfer-group s e (car iv) (at iv 1))
+      (step (s2 _) (k/ensure-init s1 e)
+        (step (s3 t0) (k/now s2)
+          (let ((ptr (k/resource s3 'header)) (ks (k/stream s3)))
+            (step (s4 _) (k/p2p s3 e pg (at iv 1) ptr 32 t)
+              (step (s5 _) (k/wait-stream s4 e pg ks)
+                (step (s6 hdr) (download s5 ptr 32) (recv-payload s6 e pg m iv hdr layer? pipe? t0)))))))))
+
+  ;; Posting does not upload tables and does not block. It publishes async state only after event record.
+  (def- post-async ((s k/State) (e k/Environment) (pg k/Group) (peer int) (nb int) (wire int) (bytes int)) -> k/Flow
+    (step (s1 t0) (k/now s)
+      (step (s2 _) (k/p2p s1 e pg peer (k/resource s1 'header) 32 t)
+        (step (s3 _) (k/p2p s2 e pg peer (k/resource s2 'stage) bytes t)
+          (k/driver s3 (b/RecordEvent (k/event s3 'async-event) (k/stream s3))
+            (lambda ((ss k/State) (r b/Reply))
+              (let ((n (+ bytes 32)) (rc (b/Reply-status r)))
+                (if (= rc 0)
+                  (k/ok (k/state-set (k/state-set ss 'async (list nb wire n t0 peer)) 'async-pg (k/Group-id pg)) (list n nb))
+                  (k/first-then (k/fail ss (if (k/poisoned? ss) "ERR_SESSION_POISONED" "ERR_DIST_NCCL") rc)
+                    (lambda ((s4 k/State)) (k/abort-group s4 pg)))))))))))
+
+  (def- async-rpc ((s k/State) (e k/Environment) (m Model) (iv (list int))) -> k/Flow
+    (step (s1 pg) (k/xfer-group s e (car iv) (at iv 1))
+      (step (s2 _) (k/ensure-init s1 e)
+        (let* ((nb (l/blocks-for (at iv 2))) (wire (at iv 3)) (g (l/geometry (Model-shape m) (Model-pools m) 0 nb wire)))
+          (if (integerp g) (invalid s2)
+            (let ((n (l/Geometry-payload g)))
+              (step (s3 _) (k/ensure-stage s2 e n) (post-async s3 e pg (at iv 1) nb wire n))))))))
+
+  (def- poll-rpc ((s k/State)) -> k/Flow
+    (if (< (k/state-get s 'async-pg -1) 0) (k/ok s '(0))
+      (k/driver s (b/QueryEvent (k/event s 'async-event))
+        (lambda ((ss k/State) (r b/Reply))
+          (case (b/Reply-status r)
+            (0 (k/ok ss '(1))) (600 (k/ok ss '(0)))
+            (else (let ((rc (b/Reply-status r)))
+                    (k/fail (k/mark-poison (k/state-set ss 'async-pg -1) rc) "ERR_SESSION_POISONED" rc))))))))
+
+  ;; Commit uses the posted payload only when its header agrees, then unpacks on compute stream.
+  (def- commit-payload ((s k/State) (e k/Environment) (m Model) (iv (list int)) (posted (list int)) (hdr str)) -> k/Flow
+    (let ((sh (Model-shape m)) (dst (car iv)))
+      (if (not (= (l/check-header sh hdr nil) 0)) (invalid s)
+        (let* ((nb (bytes-u32-at hdr 8)) (wire (bytes-u32-at hdr 20)) (nt (bytes-u32-at hdr 12)) (first (bytes-u32-at hdr 16)))
+          (if (or (not (= (car posted) nb)) (not (= (at posted 1) wire))) (invalid s)
+            (step (s1 u0) (k/now s)
+              (let ((g (l/geometry sh (Model-pools m) dst nb wire)) (cs (k/Environment-compute e)))
+                (if (integerp g) (invalid s1)
+                  (step (s2 spl) (upload-tables s1 m g wire nil)
+                    (step (s3 _) (launch s2 sh g nb wire spl (k/resource s2 'stage) cs 0 (l/Shape-layers sh) t)
+                      (step (s4 _) (k/cuda-ok s3 (b/SyncStream cs) "ERR_CUDA")
+                        (step (s5 u1) (k/now s4)
+                          (step (s6 _) (apply-step s5 m dst nt first (= (at iv 1) 1))
+                            (let ((n (at posted 2)))
+                              (elapsed-account s6 (at posted 3) n (list (- u1 u0) n nt first wire))))))))))))))))
+
+  (def- commit-rpc ((s k/State) (e k/Environment) (m Model) (iv (list int))) -> k/Flow
+    (let ((id (k/state-get s 'async-pg -1)) (posted (k/state-get s 'async nil)))
+      (step (s1 pg) (k/group (k/state-set s 'async-pg -1) e id)
+        (step (s2 _) (k/wait-stream s1 e pg (k/stream s1))
+          (step (s3 hdr) (download s2 (k/resource s2 'header) 32) (commit-payload s3 e m iv posted hdr))))))
+
+  ;; Phase commands use model-owned bindings; the KV engine owns their ordering and dependencies.
+  (def- compute ((s k/State) (e k/Environment) (phase sym) (i int) (args (list int))) -> k/Flow
+    (k/cuda-ok s (b/PrefillCompute phase i (k/Environment-compute e) args) "ERR_CUDA"))
+
+  ;; Algorithm 0: normal collective, 1: one-shot, 2: two-shot. Only native collective
+  ;; kernels report CUDA statuses, so NCCL/collective error values never poison the driver.
+  (def- exact-ar ((s k/State) (e k/Environment) (g k/Group) (ptr int) (width int)) -> k/Flow
+    (let ((c (k/comm-of g)))
+      (step (s1 r) (k/transport-ok s (b/OsEligible c ptr (* width 2)) "ERR_DIST_NCCL")
+        (case (b/Reply-word r)
+          (0 (k/transport-ok s1 (b/AllReduce c 0 ptr width (k/Environment-compute e)) "ERR_DIST_NCCL"))
+          (1 (compute (k/state-set s1 'used-os t) e 'one-shot -1 (list (b/Comm-id c) ptr width)))
+          (2 (compute (k/state-set s1 'used-os t) e 'two-shot -1 (list (b/Comm-id c) ptr (* width 2))))
+          (else (k/fail s1 "ERR_INTERNAL" 0))))))
+
+  ;; Attention, then event and layer send, then attention reduce/FFN/down reduce on compute stream.
+  (def- prefill-loop ((s k/State) (e k/Environment) (tp k/Group) (xp k/Group) (m Model) (iv (list int))
+                      (g l/Geometry) (spl int) (nb int) (width int) (i int)) -> k/Flow
+    (let ((sh (Model-shape m)) (pf (Model-prefill m)))
+      (if (= i (l/Shape-layers sh)) (k/ok s nil)
+        (step (s1 _) (compute s e 'attention i nil)
+          (step (s2 _) (fence s1 e i)
+            (step (s3 _) (chunk s2 e xp sh g (at iv 1) nb (l/Shape-dtype sh) spl t nil i)
+              (step (s4 _) (exact-ar s3 e tp (Prefill-attn pf) width)
+                (step (s5 _) (compute s4 e 'ffn i nil)
+                  (step (s6 _) (exact-ar s5 e tp (Prefill-down pf) width)
+                    (prefill-loop s6 e tp xp m iv g spl nb width (+ i 1)))))))))))
+
+  ;; Speculative prefill uses an f32 record containing position then input tokens.
+  (def- float-record ((xs (list int)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out)
+      (float-record (cdr xs) (strbuf-push-u32! out (f64->f32-bits (f64 (car xs)))))))
+
+  ;; Return the model to use for the rest of the prefill.
+  (def- prefill-input ((s k/State) (m Model) (p int) (toks (list int))) -> k/Flow
+    (if (= (l/Shape-spec (Model-shape m)) 0)
+      (step (ss _) (upload s (Model-token-buffer m) (bytes-u32 (car toks)) nil "ERR_CUDA")
+        (let ((live (with-input m toks))) (k/ok (publish ss live) live)))
+      (step (ss _) (upload s (Prefill-spec-broadcast (Model-prefill m))
+                     (float-record (cons p toks) (strbuf-new 0)) nil "ERR_CUDA")
+        (k/ok ss m))))
+
+  (def- prefill-final ((s k/State) (e k/Environment) (tp k/Group) (m Model) (rows int) (out int)) -> k/Flow
+    (let* ((sh (Model-shape m)) (pf (Model-prefill m)) (v (/ (l/Shape-vocab sh) (l/Shape-world sh))) (c (k/comm-of tp)))
+      (step (s1 _) (compute s e 'norm -1 nil)
+        (step (s2 _) (compute s1 e 'linear -1 nil)
+          (step (s3 _) (k/transport-ok s2 (b/AllGather c (Prefill-local-logits pf) (Prefill-gathered pf) (* rows v)
+                                          (k/Environment-compute e)) "ERR_DIST_NCCL")
+            (step (s4 _) (compute s3 e 'transpose -1 (list (Prefill-logits pf) (Prefill-gathered pf) (l/Shape-world sh) rows v))
+              (step (s5 _) (compute s4 e 'argmax -1 (list (Prefill-logits pf) out rows (l/Shape-vocab sh)))
+                (let ((os (k/state-get s5 'used-os nil)))
+                  (step (s6 _) (if os (compute s5 e 'one-shot-barrier -1 (list (b/Comm-id c))) (k/ok s5 nil))
+                    (step (s7 _) (k/wait-stream s6 e tp (k/Environment-compute e))
+                      (step (s8 r) (if os (k/transport-ok s7 (b/OsError c) "ERR_DIST_TIMEOUT") (k/ok s7 (b/make-Reply 0 0 "")))
+                        (if (u64= (b/Reply-word r) 0) (download s8 out (* rows 4)) (k/fail s8 "ERR_DIST_TIMEOUT" 0)))))))))))))
+
+  (def- prefill-footer ((s k/State) (e k/Environment) (xp k/Group) (peer int) (nt int) (first int)
+                         (n int) (t0 int) (tc int)) -> k/Flow
+    (let ((ptr (l/address+ (k/resource s 'header) 32)))
+      (if (or (not ptr) (> first 2147483647)) (k/fail s "ERR_DIST_NCCL" 0)
+        (step (s1 _) (upload s ptr (l/footer nt first) (k/stream s) "ERR_DIST_NCCL")
+          (step (s2 _) (k/p2p s1 e xp peer ptr 16 nil)
+            (step (s3 _) (k/wait-stream s2 e xp (k/stream s2))
+              (step (s4 td) (k/now s3)
+                (account s4 n (list (- td t0) (- tc t0) (if (> td tc) (- td tc) 0) n first)))))))))
+
+  ;; If a compute or CUDA failure follows header enqueue the peer must be unblocked by abort.
+  ;; p2p failures already mark the group aborted; abort-group is idempotent across both paths.
+  (def- abort-on-error ((flow k/Flow) (g k/Group)) -> k/Flow
+    (k/after-any flow (lambda ((o k/Outcome))
+      (if (equal (k/Outcome-code o) "") (k/ok (k/Outcome-state o) (k/Outcome-value o))
+        (k/first-then (k/fail (k/Outcome-state o) (k/Outcome-code o) (k/Outcome-status o))
+          (lambda ((ss k/State)) (k/abort-group ss g)))))))
+
+  ;; Select the last valid row, not a padding row in speculative prefill.
+  (def- token-row ((raw str) (row int) (off i64)) -> i64
+    (if (= row 0) (bytes-u32-at raw off) (token-row raw (- row 1) (fx+ off 4))))
+
+  (def- prefill-run ((s k/State) (e k/Environment) (tp k/Group) (xp k/Group) (m Model)
+                     (iv (list int)) (plan (list any)) (g l/Geometry) (spl int) (t0 int)) -> k/Flow
+    (let* ((sh (Model-shape m)) (pf (Model-prefill m)) (toks (at plan 3)) (rows (len toks)) (nt (car plan))
+           (nb (at plan 1)) (p (at iv 3)) (v (/ (l/Shape-vocab sh) (l/Shape-world sh))) (width (* rows (Prefill-dim pf)))
+           (spec? (not (= (l/Shape-spec sh) 0))) (out (if spec? (Prefill-spec-output pf) (Model-token-buffer m))))
+      (step (s1 _) (compute (k/state-set s 'used-os nil) e 'metadata -1 (list p))
+        (step (s2 _) (compute s1 e 'embed -1 (list (Prefill-x pf) (Model-token-buffer m) rows (Prefill-dim pf) v (* v (Prefill-rank pf))))
+          (step (s3 _) (exact-ar s2 e tp (Prefill-x pf) width)
+            (step (s4 _) (prefill-loop s3 e tp xp m iv g spl nb width 0)
+              (step (s5 raw) (prefill-final s4 e tp m rows out)
+                (if (not (= (len raw) (* rows 4))) (k/fail s5 "ERR_CUDA" 0)
+                  (step (s6 tc) (k/now s5)
+                    (let* ((first (token-row raw (- (at iv 4) 1) 0))
+                           (ss (k/state-set (k/state-set s6 'step nt) 'have-logits t))
+                           (s7 (if spec? ss (publish ss (with-input m (list first))))))
+                      (prefill-footer s7 e xp (at iv 1) nt first (+ 48 (l/Geometry-payload g)) t0 tc)))))))))))
+
+  ;; All TP ranks must agree before the prefill. Any failure aborts the TP group, so no rank can
+  ;; reuse a communicator whose peers saw a different schedule.
+  (def- preflight ((s k/State) (tp k/Group) (op b/TransportOp)) -> k/Flow
+    (abort-on-error
+      (k/transport s op (lambda ((ss k/State) (r b/Reply))
+        (let ((rc (b/Reply-status r)))
+          (if (= rc 0)
+            (if (u64= (b/Reply-word r) 0) (k/ok ss nil) (k/fail ss "ERR_DIST_SCHEDULE_MISMATCH" 0))
+            (k/fail (if (b/preflight-fault? r) (k/mark-poison ss rc) ss)
+              (b/preflight-code r) rc))))) tp))
+
+  (def- prefill-transfer ((s k/State) (e k/Environment) (tp k/Group) (xp k/Group) (m Model)
+                          (iv (list int)) (plan (list any))) -> k/Flow
+    (let* ((sh (Model-shape m)) (pf (Model-prefill m)) (nb (at plan 1)) (wire (l/Shape-dtype sh))
+           (toks (at plan 3)) (p (at iv 3)) (seq (Prefill-next-run pf)) (next (with-next-run m (+ seq 1))))
+      (step (s1 gs) (setup s e m (at iv 2) nb wire t)
+        (step (s2 _) (preflight s1 tp (b/Preflight (k/comm-of tp) (Prefill-tp pf) 74 seq (at plan 2) (len toks) p))
+          (step (s3 live) (prefill-input (publish s2 next) next p toks)
+            (step (s4 t0) (k/now s3)
+              (abort-on-error
+                (step (s5 _) (send-header s4 e xp (at iv 1) (l/header sh nb (car plan) 0 wire) "ERR_DIST_NCCL")
+                  (prefill-run s5 e tp xp live iv plan (car gs) (cdr gs) t0)) xp)))))))
+
+  (def- after-prefill-groups ((s k/State) (e k/Environment) (tp k/Group) (xp k/Group) (m Model)
+                              (iv (list int)) (plan (list any))) -> k/Flow
+    (let ((pf (Model-prefill m)) (sh (Model-shape m)))
+      (step (ss _) (k/ensure-init s e)
+        (cond
+          ((or (not (eq (k/Group-kind tp) 'nccl)) (not (= (k/Group-world tp) (l/Shape-world sh)))
+               (not (= (k/Group-rank tp) (Prefill-rank pf)))) (invalid ss))
+          ((or (not (b/valid-id? (Prefill-logits-handle pf))) (u64= (Prefill-logits pf) 0)) (k/fail ss "ERR_INTERNAL" 0))
+          (t (prefill-transfer ss e tp xp m iv plan))))))
+
+  (def- prefill-rpc ((s k/State) (e k/Environment) (m Model) (iv (list int)) (args (list str))) -> k/Flow
+    (let* ((pf (Model-prefill m)) (plan (l/pipe-plan (Model-shape m) (Prefill-signature pf) (at iv 3) (at iv 4) (cdr (cdr (cdr (cdr (cdr args))))))))
+      (if (not plan) (invalid s)
+        ;; C resolves both groups even when the TP lookup failed; the later error wins if both fail.
+        (k/after-any (k/group s e (Prefill-tp pf)) (lambda ((tr k/Outcome))
+          (step (ss xp) (k/xfer-group (k/Outcome-state tr) e (car iv) (at iv 1))
+            (if (equal (k/Outcome-code tr) "") (after-prefill-groups ss e (k/Outcome-value tr) xp m iv plan)
+              (k/fail ss (k/Outcome-code tr) (k/Outcome-status tr)))))))))
+
+  ;; LLAMA3_CLOSE drains only the stage before allowing the daemon's normal model release to run.
+  (def- close-rpc ((s k/State) (e k/Environment)) -> k/Flow
+    (cond
+      ((k/poisoned? s) (k/fail s "ERR_SESSION_POISONED" (k/poison s)))
+      ((or (not (k/owns? s e)) (k/Environment-capture e)) (k/ok s nil))
+      (t (step (ss _) (k/guard s e)
+           (let* ((id (k/state-get ss 'pending -1)) (g (get (k/Environment-groups e) id)))
+             (step (s1 _) (if g (k/wait-stream ss e g (k/stream ss)) (k/ok ss nil))
+               (step (s2 _) (k/release-staging s1 e) (k/ok s2 nil))))))))
+
+  (def- args-rpc ((s k/State) (e k/Environment) (m Model) (vid int) (args (list str))) -> k/Flow
+    (let* ((sh (Model-shape m)) (iv (l/parse-args vid sh (>= (k/state-get s 'async-pg -1) 0) args)))
+      (if (not (pairp iv)) (invalid s)
+        (case vid
+          (4 (let ((mp (l/mode-plan (at args 5) (l/Shape-dtype sh) t))) (if (< mp 0) (invalid s) (send-rpc s e m iv mp))))
+          (5 (let ((mp (l/mode-plan (at args 4) (l/Shape-dtype sh) nil))) (if (< mp 0) (invalid s) (recv-rpc s e m iv (>= mp 16) nil))))
+          (6 (async-rpc s e m iv))
+          (7 (commit-rpc s e m iv))
+          (8 (prefill-rpc s e m iv args))
+          (else (recv-rpc s e m iv t t))))))
+
+  (def- route ((s k/State) (e k/Environment) (m (? Model)) (verb str) (args (list str))) -> k/Flow
+    (let ((vid (l/classify verb (len args))))
+      (cond ((= vid 0) (k/ok s nil))
+            ((= vid 1) (close-rpc s e))
+            (t (step (ss _) (k/guard s e)
+                 (cond
+                   ((= vid 2) (if (k/owns? ss e) (k/ok ss (list (k/state-get ss 'count 0) (k/state-get ss 'bytes 0)
+                                               (k/state-get ss 'stage-cap 0) (if (>= (k/state-get ss 'async-pg -1) 0) 1 0)))
+                                (k/fail ss "ERR_BUSY" 0)))
+                   ((= vid 3) (if (k/owns? ss e) (poll-rpc ss) (k/fail ss "ERR_BUSY" 0)))
+                   ((or (not m) (< vid 0)) (invalid ss))
+                   ((and (= vid 7) (not (k/owns? ss e))) (k/fail ss "ERR_BUSY" 0))
+                   (t (args-rpc ss e m vid args))))))))
+
+  ;; Outcome-value nil means router fallthrough; handled RPCs return the exact integer reply fields.
+  (def dispatch-flow ((s k/State) (e k/Environment) (m (? Model)) (verb str) (args (list str))) -> k/Flow
+    (let ((ss (k/state-clear (k/for-session s e) '(step model-ready have-logits control-due))))
+      (k/finish (route ss e m verb args) m)))
+
+  ;; Statically specializes to the actual driver and transport effects at the router boundary.
+  (def (dispatch d a !de !te :where (b/Driver d !de) (b/Transport a !te))
+    ((drv d) (net a) (s k/State) (e k/Environment) (m (? Model)) (verb str) (args (list str))) -> k/Outcome (!de !te)
+    (k/exec-flow drv net (dispatch-flow s e m verb args))))

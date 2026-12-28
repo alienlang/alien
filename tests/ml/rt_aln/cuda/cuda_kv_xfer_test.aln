@@ -1,0 +1,840 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Ordered, GPU-free CUDA/NCCL parity test. Wire and table literals are from the C oracle:
+;;; compile ext/ml/alien_ml_rt.c (which includes rt_cuda_kv_xfer.h) with its normal leaf objects.
+;;; Call rt_kvx_geom, kv_as_kvx_build_tables and rt_kvx_xfer_body with recorded CUDA/NCCL hooks.
+;;; Direct run: build/alien-run --lib-dir ext/ml/rt_aln/cuda_kv_xfer <this file>.
+
+(import kvx_backend :as b)
+(import kvx_layout :as l)
+(import kvx_engine :as k)
+(import kvx_runtime :as x)
+
+;; Each check either contributes to the final count or aborts with its unique failure label.
+(def- check ((name str) (condition bool)) -> i64
+  (if condition 1 (error (cat "KVX assertion: " name))))
+
+;; The tape's expected op and reply are independent of the runtime request. The single serial
+;; spans typed CUDA and transport requests. A missing last call also fails the scenario.
+(struct Row (domain sym) (op any) (reply b/Reply))
+(struct Tape (name str) (base int) (rows (list Row)))
+
+(def- at-row ((xs (list Row)) (i int))
+  (cond
+    ((or (< i 0) (null xs)) nil)
+    ((= i 0) (car xs))
+    (t (at-row (cdr xs) (- i 1)))))
+
+(def- see ((tape Tape) (seq int) (domain sym) (op any)) -> b/Reply
+  (let* ((i (- seq (Tape-base tape))) (want (at-row (Tape-rows tape) i)) (name (cat (Tape-name tape) "/tape/" (str i))))
+    (cond
+      ((not want) (error (cat "KVX assertion: " name " unexpected call " (format-sexp op))))
+      ((or (not (eq domain (Row-domain want))) (not (equal op (Row-op want))))
+       (error (cat "KVX assertion: " name " expected " (format-sexp (Row-op want)) ", got " (format-sexp op))))
+      (t (Row-reply want)))))
+
+(impl (b/Driver Tape)
+  (def cuda-call ((tape Tape) (seq int) (op b/CudaOp)) -> b/Reply (see tape seq 'cuda op)))
+
+(impl (b/Transport Tape)
+  (def transport-call ((tape Tape) (seq int) (op b/TransportOp)) -> b/Reply (see tape seq 'transport op)))
+
+;; Construct fixture rows without conflating CUresult and NCCL status domains.
+(def- c ((op b/CudaOp)) -> Row (make-Row 'cuda op (b/make-Reply 0 0 "")))
+(def- cr ((op b/CudaOp) (rc int)) -> Row (make-Row 'cuda op (b/make-Reply rc 0 "")))
+(def- cw ((op b/CudaOp) (word int)) -> Row (make-Row 'cuda op (b/make-Reply 0 word "")))
+(def- cb ((op b/CudaOp) (bytes str)) -> Row (make-Row 'cuda op (b/make-Reply 0 0 bytes)))
+(def- n ((op b/TransportOp)) -> Row (make-Row 'transport op (b/make-Reply 0 0 "")))
+(def- nr ((op b/TransportOp) (rc int)) -> Row (make-Row 'transport op (b/make-Reply rc 0 "")))
+(def- nw ((op b/TransportOp) (word int)) -> Row (make-Row 'transport op (b/make-Reply 0 word "")))
+(def- clock ((us int)) -> Row (nw (b/Clock) us))
+
+;; Fixture addresses match the C oracle. Negative input encodes the unsigned top half.
+(def- ctx () -> b/Context (b/make-Context 9))
+(def- ks () -> b/Stream (b/make-Stream 7))
+(def- cs () -> b/Stream (b/make-Stream 8))
+(def- xp () -> b/Comm (b/make-Comm 31))
+(def- tp () -> b/Comm (b/make-Comm 32))
+(def- stg () -> int 9223372036855365632)
+(def- hdr-ptr () -> int 327680)
+(def- pg-of ((owner int) (i int)) -> k/Group (k/make-Group i owner 'nccl (if (= i 0) (xp) (tp)) 0 2 100 nil))
+(def- pg ((i int)) -> k/Group (pg-of 1 i))
+(def- env ((owner int) (cap bool) (ov str)) -> k/Environment
+  (k/make-Environment owner (ctx) (cs) cap t t t ov (map 0 (pg-of owner 0) 1 (pg-of owner 1))))
+(def- shape ((dtype int) (layers int) (batch int) (spec int)) -> l/Shape
+  (l/make-Shape spec batch 4 layers 2 4 128 dtype 64 1024))
+(def- pools () -> (list int) '(65536 65536 65536 65536))
+(def- layer-ptrs ((i int) (count int)) -> (list l/Layer)
+  (if (= i count) nil
+    (let ((v (+ -9223372036854710272 (* i 262144))))
+      (cons (l/make-Layer v (+ v 65536) (+ v 131072) (+ v 196608)) (layer-ptrs (+ i 1) count)))))
+
+;; The router's model with an explicit token image and run counter, as after its own decode steps.
+(def- live-model ((dtype int) (layers int) (batch int) (spec int) (input (list int)) (next-run int)) -> x/Model
+  (x/make-Model (shape dtype layers batch spec) (layer-ptrs 0 layers) (pools) 393216 input
+    (x/make-Prefill 1 0 16 11 next-run 393280 393344 101 393408 393472 393536 393600 393664 393728)))
+(def- model ((dtype int) (layers int) (batch int) (spec int)) -> x/Model
+  (live-model dtype layers batch spec (if (= batch 2) '(90 98) '(90)) 7))
+
+(def- layers-state ((s k/State) (i int) (count int)) -> k/State
+  (if (= i count) s (layers-state (k/put-resource s i (+ 100 i)) (+ i 1) count)))
+
+;; Reuse a warmed fixture for verb tapes; initialization and cleanup have their own full tape.
+(def- ready () -> k/State
+  (let* ((s0 (k/new-state)) (s1 (k/state-set (k/state-set (k/state-set s0 'owner 1) 'ready t) 'ctx 9))
+         (s2 (k/put-resource (k/put-resource (k/put-resource s1 'ptrs 131072) 'offs 196608) 'lens 262144))
+         (s3 (k/put-resource (k/put-resource (k/put-resource s2 'header (hdr-ptr)) 'stream 7) 'async-event 180))
+         (s4 (k/put-resource (k/put-resource (k/put-resource s3 'alien_kvx_copy_segs 21) 'alien_kvx_bf16_to_fp8 22)
+                 'alien_kvx_fp8_to_bf16 23)))
+    (layers-state s4 0 5)))
+
+(def- staged ((bytes int)) -> k/State
+  (k/put-resource (k/state-set (ready) 'stage-cap bytes) 'stage (stg)))
+
+;; Run a pure interpreter instance and report a named assertion if it didn't consume the whole tape.
+(def- run ((name str) (s k/State) (e k/Environment) (m (? x/Model)) (verb str) (args (list str)) (rows (list Row)))
+  (let* ((base (k/state-get s 'serial 0)) (tape (make-Tape name base rows)) (o (x/dispatch tape tape s e m verb args))
+         (count (+ (len rows) (check (cat name "/complete-tape") (= (k/state-get (k/Outcome-state o) 'serial 0) (+ base (len rows)))))))
+    (cons o count)))
+
+(def- run-flow ((name str) (s k/State) (flow k/Flow) (rows (list Row)))
+  (let* ((base (k/state-get s 'serial 0)) (tape (make-Tape name base rows)) (o (k/exec-flow tape tape flow))
+         (count (+ (len rows) (check (cat name "/complete-tape") (= (k/state-get (k/Outcome-state o) 'serial 0) (+ base (len rows)))))))
+    (cons o count)))
+
+(def- outcome ((name str) (run any) (code str) (status int) (reply any)) -> i64
+  (let ((o (car run)))
+    (+ (cdr run) (check (cat name "/code") (equal (k/Outcome-code o) code))
+       (check (cat name "/status") (= (k/Outcome-status o) status))
+       (check (cat name "/reply") (equal (k/Outcome-value o) reply)))))
+
+(def- state ((run any)) -> k/State (k/Outcome-state (car run)))
+(def- tokens ((run any)) -> (list int) (x/Model-input (k/Outcome-model (car run))))
+(def- next-run ((run any)) -> int (x/Prefill-next-run (x/Model-prefill (k/Outcome-model (car run)))))
+
+;; Golden C arrays (rt_kvx_geom and kv_as_kvx_build_tables, 5 layers, 2 pages, sequence 1).
+(def- fp-ps () -> (list int)
+  '(9223372036854874112 9223372036854939648 9223372036855136256 9223372036855201792 9223372036855398400
+    9223372036855463936 9223372036855660544 9223372036855726080 9223372036855922688 9223372036855988224))
+(def- fp-os () -> (list int) '(0 8192 16640 24832 33280 41472 49920 58112 66560 74752))
+(def- fp-ns () -> (list int) '(16384 16512 33024 33152 49664 49792 66304 66432 82944 83072))
+(def- q-ps () -> (list int)
+  '(9223372036854857728 9223372036854923264 9223372036854972672 9223372036855038208 9223372036855119872
+    9223372036855185408 9223372036855234816 9223372036855300352 9223372036855382016 9223372036855447552
+    9223372036855496960 9223372036855562496 9223372036855644160 9223372036855709696 9223372036855759104
+    9223372036855824640 9223372036855906304 9223372036855971840 9223372036856021248 9223372036856086784))
+(def- q-os () -> (list int) '(0 8192 16384 16512 0 8192 16384 16512 0 8192 16384 16512 0 8192 16384 16512 0 8192 16384 16512))
+(def- q-ns () -> (list int) '(8192 8192 128 128 8192 8192 128 128 8192 8192 128 128 8192 8192 128 128 8192 8192 128 128))
+(def- q-hdr () -> str
+  (cat (bytes-u32 1263949873) (bytes-u32 5) (bytes-u32 2) (bytes-u32 17) (bytes-u32 21) (bytes-u32 1) (bytes-u32 2) (bytes-u32 128)))
+(def- fp-hdr () -> str (cat (sub (q-hdr) 0 20) (bytes-u32 2) (sub (q-hdr) 24 32)))
+(def- q-ftr () -> str (cat (bytes-u32 1263945265) (bytes-u32 21) (bytes-u32 17) (bytes-u32 0)))
+
+(def- geom-row ((g l/Geometry)) -> (list int)
+  (list (l/Geometry-kv-off g) (l/Geometry-sc-off g) (l/Geometry-kv-bytes g) (l/Geometry-sc-bytes g)
+        (l/Geometry-layer-bytes g) (l/Geometry-payload g) (l/Geometry-pipe g)))
+
+(def- layout-tests () -> i64
+  (let* ((sh (shape 0 5 2 0)) (qh (shape 1 5 2 0)) (g (l/geometry sh (pools) 1 2 2)) (qg (l/geometry qh (pools) 1 2 1))
+         (f (l/segment-tables sh (layer-ptrs 0 5) g 2 nil)) (q (l/segment-tables qh (layer-ptrs 0 5) qg 1 t)))
+    (+ (check "c-oracle/fp8-geometry" (equal (geom-row g) '(32768 256 8192 128 16640 83200 66560)))
+       (check "c-oracle/int8-geometry" (equal (geom-row qg) '(16384 256 8192 128 16640 83200 66560)))
+       (check "c-oracle/fp8-tables" (equal f (list 2 (fp-ps) (fp-os) (fp-ns))))
+       (check "c-oracle/int8-tables" (equal q (list 4 (q-ps) (q-os) (q-ns))))
+       (check "c-oracle/header-bytes" (equal (l/header qh 2 17 21 1) (q-hdr)))
+       (check "c-oracle/footer-bytes" (equal (l/footer 17 21) (q-ftr)))
+       (check "c-oracle/seq-rejected" (equal (l/geometry sh (pools) 2 2 3) -1))
+       (check "c-oracle/dtype-rejected" (equal (l/geometry sh (pools) 1 2 3) -2))
+       (check "c-oracle/header-blocks" (= (l/check-header qh (cat (sub (q-hdr) 0 8) (bytes-u32 1) (sub (q-hdr) 12 32)) nil) -3))
+       (check "c-oracle/header-token" (= (l/check-header qh (cat (sub (q-hdr) 0 16) (bytes-u32 1024) (sub (q-hdr) 20 32)) nil) -4))
+       (check "c-oracle/table-alias" (not (l/table-ranges? 64 256 160 512 512 1024 160)))
+       (check "c-oracle/table-input-alias" (not (l/table-ranges? 64 256 160 512 128 1024 160)))
+       (check "c-oracle/table-config-alias" (not (l/table-ranges? 64 256 160 512 1 1024 160)))
+       (check "c-oracle/table-adjacent" (l/table-ranges? 64 256 160 512 672 832 160))
+       (check "c-oracle/high-bit-overlap" (l/overlap? -9223372036854775808 32 9223372036854775839 5))
+       (check "pointer-plus-overflow" (not (l/address+ -16 16)))
+       (check "largest-device-pointer" (u64= (l/address+ -1 0) 18446744073709551615))
+       (check "invalid-null-address" (not (l/address+ 0 1)))
+       (check "device-pointer-wide-overflow" (not (l/address+ 18446744073709551617 0)))
+       (check "device-pointer-signed-overflow" (not (l/address+ -9223372036854775809 0)))
+       (check "stage/page-max" (= (l/stage-align 9223372036854771712) 9223372036854771712))
+       (check "stage/page-overflow" (= (l/stage-align 9223372036854771713) -1))
+       (check "stage/page-round" (= (l/stage-align 4097) 8192))
+       (check "nblocks/round" (= (l/blocks-for 17) 2))
+       (check "nblocks/end" (= (l/blocks-for 16) 1))
+       (check "nblocks/zero" (= (l/blocks-for 0) -1)))))
+
+;; Encode golden 64-bit rows for the expected CUDA metadata copy operations.
+(def- wire64 ((xs (list int)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (wire64 (cdr xs) (strbuf-push-u64! sb (car xs)))))
+(def- tables ((ps (list int)) (os (list int)) (ns (list int))) -> (list Row)
+  (list (c (b/CopyToDevice 131072 (wire64 ps (strbuf-new 0)) nil))
+        (c (b/CopyToDevice 196608 (wire64 os (strbuf-new 0)) nil))
+        (c (b/CopyToDevice 262144 (wire64 ns (strbuf-new 0)) nil))))
+
+(def- group-rows ((recv? bool) (ptr int) (bytes int)) -> (list Row)
+  (list (n (b/GroupStart (xp)))
+        (n (if recv? (b/Recv (xp) 1 ptr bytes (ks)) (b/Send (xp) 1 ptr bytes (ks))))
+        (n (b/GroupEnd (xp)))))
+
+(def- fence-rows ((i int)) -> (list Row)
+  (let ((ev (b/make-Event (+ 100 i)))) (list (c (b/RecordEvent ev (cs))) (c (b/WaitEvent (ks) ev 0)))))
+
+(def- wait-rows ((us int) (stream b/Stream)) -> (list Row)
+  (list (clock us) (c (b/QueryStream stream))))
+
+(def- send-test () -> i64
+  (let* ((rows (append (list (cw (b/AllocDevice 86016) -9223372036854185984)) (tables (fp-ps) (fp-os) (fp-ns)) (fence-rows 0)
+                       (list (clock 120) (c (b/CopyToDevice (hdr-ptr) (fp-hdr) (ks))))
+                       (group-rows nil (hdr-ptr) 32)
+                       (list (c (b/Launch (b/make-Kernel 22) (ks) 10 16 128 (list 131072 196608 262144 (stg) 10 64 128))))
+                       (group-rows nil (stg) 83200) (wait-rows 130 (ks)) (list (clock 160))))
+         (r (run "send/oracle-bulk-fp8" (ready) (env 1 nil "") (model 0 5 2 0) "LLAMA3_KV_SEND" '("0" "1" "1" "17" "21" "bulk_fp8") rows))
+         (info (run "info/after-send" (state r) (env 1 nil "") nil "LLAMA3_KV_INFO" nil nil)))
+    (+ (outcome "send/bulk" r "" 0 '(40 83232 2 2)) (outcome "info/after-send" info "" 0 '(1 83232 86016 0))
+       (check "send/drained" (= (k/state-get (state r) 'pending -1) -1))
+       (check "send/launches" (= (k/state-get (state r) 'launches 0) 1)))))
+
+;; C receive tape: layer 4 reuses slot 0, but metadata advances past layer 3.
+(def- recv-chunks ((gold (list (list int)))) -> (list Row)
+  (if (null gold) nil
+    (let* ((row (car gold)) (ptr (+ (stg) (car row))) (off (at row 1)))
+      (append (group-rows t ptr 16640)
+              (list (c (b/Launch (b/make-Kernel 21) (ks) 4 2 256 (list (+ 131072 off) (+ 196608 off) (+ 262144 off) ptr 4 1))))
+              (recv-chunks (cdr gold))))))
+
+(def- recv-common () -> (list Row)
+  (append (list (clock 0)) (group-rows t (hdr-ptr) 32) (wait-rows 10 (ks))
+          (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (q-hdr)) (cw (b/AllocDevice 69632) (stg)))
+          (tables (q-ps) (q-os) (q-ns)) (recv-chunks '((0 0) (16640 32) (33280 64) (49920 96) (0 128)))))
+
+(def- recv-test ((pipe? bool)) -> i64
+  (let* ((name (if pipe? "recv-pipe/oracle-int8" "recv/layer-oracle-int8")) (first (if pipe? 37 21))
+         (rows (append (recv-common) (if pipe? (group-rows t (+ (hdr-ptr) 32) 16) nil) (wait-rows 40 (ks))
+                       (if pipe? (list (cb (b/CopyFromDevice (+ (hdr-ptr) 32) 16 nil) (with-u32 (q-ftr) 4 37))) nil)
+                       (list (c (b/CopyToDevice 393216 (cat (bytes-u32 90) (bytes-u32 first)) nil)) (clock 90))))
+         (r (run name (ready) (env 1 nil "") (model 1 5 2 0) (if pipe? "LLAMA3_KV_RECV_PIPE" "LLAMA3_KV_RECV")
+                 (if pipe? '("0" "1" "1" "1") '("0" "1" "1" "1" "layer")) rows))
+         (s (state r)))
+    (+ (outcome name r "" 0 (list 90 (if pipe? 83248 83232) 17 first 1))
+       (check (cat name "/decode-state") (and (= (k/state-get s 'step 0) 17) (k/state-get s 'model-ready nil)
+                                               (not (k/state-get s 'have-logits nil)) (not (k/state-get s 'control-due nil))
+                                               (equal (tokens r) (list 90 first)))))))
+
+;; BF16 has two metadata segments per layer, so layer 1 starts at byte 16, not 32.
+(def- bf16-layer-test () -> i64
+  (let* ((rows (append (list (clock 0)) (group-rows t (hdr-ptr) 32) (wait-rows 10 (ks))
+                       (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (with-u32 (one-layer-hdr 21) 4 2)))
+                       (tables '(9223372036854874112 9223372036854939648 9223372036855136256 9223372036855201792)
+                         '(0 16384 0 16384) '(16384 16384 16384 16384))
+                       (group-rows t (stg) 32768)
+                       (list (c (b/Launch (b/make-Kernel 21) (ks) 2 4 256 (list 131072 196608 262144 (stg) 2 1))))
+                       (group-rows t (+ (stg) 32768) 32768)
+                       (list (c (b/Launch (b/make-Kernel 21) (ks) 2 4 256 (list 131088 196624 262160 (+ (stg) 32768) 2 1))))
+                       (wait-rows 40 (ks)) (list (clock 90))))
+         (r (run "recv/bf16-two-layers" (staged 131072) (env 1 nil "") (model 0 2 2 0)
+                 "LLAMA3_KV_RECV" '("0" "1" "1" "0" "layer") rows)))
+    (+ (outcome "recv/bf16-two-layers" r "" 0 '(90 65568 17 21 0))
+       (check "recv/bf16-two-layers/launches" (= (k/state-get (state r) 'launches 0) 2)))))
+
+;; Async posts raw bytes; only the commit uploads metadata, then it uses the compute stream.
+(def- async-test () -> i64
+  (let* ((e (env 1 nil "")) (m (model 0 5 2 0))
+         (post (run "async/post" (staged 86016) e m "LLAMA3_KV_RECV_ASYNC" '("0" "1" "17" "2")
+                   (append (list (clock 100)) (group-rows t (hdr-ptr) 32) (group-rows t (stg) 83200)
+                           (list (c (b/RecordEvent (b/make-Event 180) (ks)))))))
+         (p0 (run "async/poll-not-ready" (state post) e nil "LLAMA3_KV_RECV_POLL" nil (list (cr (b/QueryEvent (b/make-Event 180)) 600))))
+         (p1 (run "async/poll-ready" (state p0) e nil "LLAMA3_KV_RECV_POLL" nil (list (c (b/QueryEvent (b/make-Event 180))))))
+         (busy (run "async/pending-send" (state p1) e m "LLAMA3_KV_SEND" '("0" "1" "0" "17" "1" "bulk") nil))
+         (r (run "async/commit" (state busy) e m "LLAMA3_KV_RECV_COMMIT" '("1" "0")
+                 (append (wait-rows 111 (ks)) (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (fp-hdr)) (clock 120))
+                         (tables (fp-ps) (fp-os) (fp-ns))
+                         (list (c (b/Launch (b/make-Kernel 23) (cs) 10 16 128 (list 131072 196608 262144 (stg) 10 64 128)))
+                               (c (b/SyncStream (cs))) (clock 170) (clock 190)))))
+         (idle (run "async/poll-idle" (state r) e nil "LLAMA3_KV_RECV_POLL" nil nil))
+         (bad (run "async/commit-mismatched-wire" (state p1) e m "LLAMA3_KV_RECV_COMMIT" '("1" "0")
+                   (append (wait-rows 122 (ks)) (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (q-hdr)))))))
+    (+ (outcome "async/post" post "" 0 '(83232 2)) (outcome "async/not-ready" p0 "" 0 '(0))
+       (outcome "async/ready" p1 "" 0 '(1)) (outcome "async/pending-send" busy "ERR_INVALID_ARG" 0 nil)
+       (outcome "async/commit" r "" 0 '(90 50 83232 17 21 2)) (outcome "async/idle" idle "" 0 '(0))
+       (outcome "async/commit-mismatch" bad "ERR_INVALID_ARG" 0 nil)
+       (check "async/failed-commit-consumes-post" (= (k/state-get (state bad) 'async-pg -1) -1)))))
+
+;; Everything before the TP check: one FP16 layer, two pages, sequence 0.
+(def- one-layer-tables ((seq int)) -> (list Row)
+  (let ((k (+ 9223372036854841344 (* seq 32768)))) (tables (list k (+ k 65536)) '(0 16384) '(16384 16384))))
+
+(def- one-layer-hdr ((first int)) -> str
+  (cat (bytes-u32 1263949873) (bytes-u32 1) (bytes-u32 2) (bytes-u32 17) (bytes-u32 first)
+       (bytes-u32 0) (bytes-u32 2) (bytes-u32 128)))
+
+;; TP check for run seq. The spec fingerprint is a C golden; the single-token one uses the same hash.
+(def- check-op ((spec? bool) (seq int)) -> b/TransportOp
+  (b/Preflight (tp) 1 74 seq (if spec? 6918470408011434847 (at (l/pipe-plan (shape 0 1 1 0) 11 16 1 '("11")) 2)) (if spec? 2 1) 16))
+
+(def- prefill-start ((spec? bool) (seq int)) -> (list Row)
+  (append (one-layer-tables 0)
+    (list (n (check-op spec? seq))
+          (c (if spec? (b/CopyToDevice 393280 (cat (bytes-u32 1098907648) (bytes-u32 1093664768) (bytes-u32 1102053376)) nil)
+               (b/CopyToDevice 393216 (bytes-u32 11) nil)))
+          (clock 10))))
+
+(def- prefill-header () -> (list Row)
+  (cons (c (b/CopyToDevice (hdr-ptr) (one-layer-hdr 0) (ks))) (group-rows nil (hdr-ptr) 32)))
+
+;; Full prefill with one valid row and layer 0; assert exact collective selection.
+(def- prefill-rows ((spec? bool) (seq int)) -> (list Row)
+  (let* ((rows (if spec? 2 1)) (width (* rows 16)) (bytes (* rows 32)) (out (if spec? 393344 393216)))
+    (append (prefill-start spec? seq) (prefill-header)
+            (list (c (b/PrefillCompute 'metadata -1 (cs) '(16)))
+                  (c (b/PrefillCompute 'embed -1 (cs) (list 393472 393216 rows 16 512 0)))
+                  (nw (b/OsEligible (tp) 393472 bytes) 1)
+                  (c (b/PrefillCompute 'one-shot -1 (cs) (list 32 393472 width)))
+                  (c (b/PrefillCompute 'attention 0 (cs) nil)))
+            (fence-rows 0)
+            (list (c (b/Launch (b/make-Kernel 21) (ks) 2 4 256 (list 131072 196608 262144 (stg) 2 0))))
+            (group-rows nil (stg) 32768)
+            (list (nw (b/OsEligible (tp) 393536 bytes) 2)
+                  (c (b/PrefillCompute 'two-shot -1 (cs) (list 32 393536 bytes)))
+                  (c (b/PrefillCompute 'ffn 0 (cs) nil))
+                  (n (b/OsEligible (tp) 393600 bytes))
+                  (n (b/AllReduce (tp) 0 393600 width (cs)))
+                  (c (b/PrefillCompute 'norm -1 (cs) nil))
+                  (c (b/PrefillCompute 'linear -1 (cs) nil))
+                  (n (b/AllGather (tp) 393664 393728 (* rows 512) (cs)))
+                  (c (b/PrefillCompute 'transpose -1 (cs) (list 393408 393728 2 rows 512)))
+                  (c (b/PrefillCompute 'argmax -1 (cs) (list 393408 out rows 1024)))
+                  (c (b/PrefillCompute 'one-shot-barrier -1 (cs) '(32))))
+            (wait-rows 30 (cs))
+            (list (n (b/OsError (tp)))
+                  (cb (b/CopyFromDevice out (* rows 4) nil) (if spec? (cat (bytes-u32 21) (bytes-u32 999)) (bytes-u32 21)))
+                  (clock 60) (c (b/CopyToDevice (+ (hdr-ptr) 32) (q-ftr) (ks))))
+            (group-rows nil (+ (hdr-ptr) 32) 16) (wait-rows 75 (ks)) (list (clock 90)))))
+
+(def- prefill-test () -> i64
+  (let* ((e (env 1 nil "")) (m (model 0 1 1 2)) (s (staged 131072)) (args '("0" "1" "0" "16" "1" "11" "22"))
+         (r (run "prefill/split-spec" s e m "LLAMA3_KV_PREFILL_PIPE" args (prefill-rows t 7)))
+         (f (run "prefill/arity-by-spec" s e m "LLAMA3_KV_PREFILL_PIPE" '("0" "1" "0" "16" "1" "11") nil))
+         (bad (run "prefill/invalid-padding-token" s e m "LLAMA3_KV_PREFILL_PIPE" '("0" "1" "0" "16" "1" "11" "1024") nil)))
+    (+ (outcome "prefill/split-spec" r "" 0 '(80 50 30 32816 21))
+       (outcome "prefill/arity-by-spec" f "ERR_INVALID_ARG" 0 nil)
+       (outcome "prefill/invalid-padding-token" bad "ERR_INVALID_ARG" 0 nil)
+       (check "prefill/model-step" (= (k/state-get (state r) 'step 0) 17))
+       (check "prefill/has-logits" (k/state-get (state r) 'have-logits nil))
+       (check "prefill/next-run" (= (next-run r) 8)))))
+
+;; The constructor order and sizes are checked as a complete startup tape, not just a call count.
+(def- create-events ((i int)) -> (list Row)
+  (if (= i 81) nil (cons (cw (b/CreateEvent (ctx) 2) (+ 100 i)) (create-events (+ i 1)))))
+
+(def- init-rows () -> (list Row)
+  (let ((im (b/make-Image 5)))
+    (append (list (cw (b/StreamPriority (ctx)) -2) (cw (b/LoadImage) 5)
+                  (cw (b/FindKernel im 'alien_kvx_copy_segs) 21) (cw (b/FindKernel im 'alien_kvx_bf16_to_fp8) 22)
+                  (cw (b/FindKernel im 'alien_kvx_fp8_to_bf16) 23) (cw (b/CreateStream (ctx) 1 -2) 7))
+            (create-events 0)
+            (list (cw (b/AllocDevice 2560) 131072) (cw (b/AllocDevice 2560) 196608) (cw (b/AllocDevice 2560) 262144)
+                  (cw (b/AllocDevice 64) (hdr-ptr))))))
+
+(def- destroy-events ((i int)) -> (list Row)
+  (if (= i 81) nil (cons (c (b/DestroyEvent (b/make-Event (+ 100 i)))) (destroy-events (+ i 1)))))
+
+(def- cleanup-test () -> i64
+  (let* ((e (env 1 nil "")) (s (k/new-state)) (r (run-flow "init/full" s (k/ensure-init s e) (init-rows)))
+         (s1 (k/put-resource (k/state-set (state r) 'stage-cap 4096) 'stage (stg)))
+         (c1 (run-flow "cleanup/first-error" s1 (k/cleanup s1 e)
+               (append (list (c (b/Drain (ks) 10000)) (cr (b/FreeDevice (stg)) 11) (cr (b/FreeDevice 131072) 12)
+                             (c (b/FreeDevice 196608)) (c (b/FreeDevice 262144)) (c (b/FreeDevice (hdr-ptr))))
+                       (destroy-events 0) (list (c (b/DestroyStream (ks))) (c (b/UnloadImage (b/make-Image 5)))))))
+         (c2 (run-flow "cleanup/retry-nothing" (state c1) (k/cleanup (state c1) e) nil))
+         (partial (run-flow "init/partial-cleanup" s (k/ensure-init s e)
+                    (list (cw (b/StreamPriority (ctx)) -2) (cw (b/LoadImage) 5)
+                          (cr (b/FindKernel (b/make-Image 5) 'alien_kvx_copy_segs) 1) (cr (b/UnloadImage (b/make-Image 5)) 2))))
+         (bad-id (run-flow "init/invalid-image-id" s (k/ensure-init s e)
+                   (list (cw (b/StreamPriority (ctx)) 0) (cw (b/LoadImage) 1152921504606846976)))))
+    (+ (outcome "init/full" r "" 0 nil)
+       (outcome "cleanup/first-error" c1 "ERR_CUDA" 11 nil) (outcome "cleanup/retry-nothing" c2 "" 0 nil)
+       (outcome "init/partial-cleanup" partial "ERR_CUDA" 1 nil) (outcome "init/invalid-id" bad-id "ERR_CUDA" 0 nil)
+       (check "init/issued-stream" (= (b/Stream-id (k/stream (state r))) 7))
+       (check "init/issued-last-layer-event" (= (b/Event-id (k/event (state r) 79)) 179))
+       (check "cleanup/freed-metadata" (u64= (k/resource (state c1) 'ptrs) 0)))))
+
+;; Group closing reports the failed destructor exactly once, while retaining an unrelated live stream.
+(def- handoff-test () -> i64
+  (let* ((e (env 1 nil "")) (s (k/state-set (staged 4096) 'pending 0)) (ev (b/make-Event 999))
+         (h (run-flow "handoff/pending-previous-group" s (k/handoff s e 1)
+              (list (cr (b/QueryStream (ks)) 600) (cw (b/CreateEvent (ctx) 2) 999) (c (b/RecordEvent ev (ks))))))
+         (f (run-flow "handoff/group-close-first" (state h) (k/group-closing (state h) e (pg 0))
+              (list (cr (b/DestroyEvent ev) 11))))
+         (r (run-flow "handoff/group-close-retry" (state f) (k/group-closing (state f) e (pg 0)) nil))
+         (q (run "close/drain-first" s e nil "LLAMA3_CLOSE" nil
+              (append (wait-rows 0 (ks)) (list (c (b/Drain (ks) 10000)) (c (b/FreeDevice (stg)))))))
+         (again (run "close/already-unlisted" (state q) e nil "LLAMA3_CLOSE" nil (list (c (b/Drain (ks) 10000))))))
+    (+ (outcome "handoff/pending-previous-group" h "" 0 nil) (outcome "handoff/group-close-first" f "ERR_CUDA" 11 nil)
+       (outcome "handoff/group-close-retry" r "" 0 nil) (outcome "close/drain-first" q "" 0 nil)
+       (outcome "close/already-unlisted" again "" 0 nil)
+       (check "handoff/current-group-stream" (equal (k/group-work s e (pg 0)) (list (ks) nil)))
+       (check "handoff/previous-group-tail" (equal (k/group-work (state h) e (pg 0)) (list (ks) ev)))
+       (check "handoff/destroyed-tail-unlisted" (not (k/group-work (state f) e (pg 0))))
+       (check "close/engine-survives" (k/state-get (state q) 'ready nil)))))
+
+;; Inject failures in both domains, then try the next real verb against the resulting state.
+(def- fatal-tests ((codes (list int)) (acc i64)) -> i64
+  (if (null codes) acc
+    (let* ((cu (car codes)) (e (env 1 nil "")) (s (ready)) (name (cat "fatal/" (str cu)))
+           (r (run-flow name s (k/cuda-ok (k/for-session s e) (b/SyncContext (ctx)) "ERR_CUDA") (list (cr (b/SyncContext (ctx)) cu))))
+           (next (run (cat name "/no-more-driver-calls") (state r) e (model 0 5 2 0) "LLAMA3_KV_SEND" '("0" "1" "1" "17" "21" "bulk") nil)))
+      (fatal-tests (cdr codes) (+ acc (outcome name r "ERR_SESSION_POISONED" cu nil)
+                                  (outcome (cat name "/sticky") next "ERR_SESSION_POISONED" cu nil))))))
+
+(def- failure-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 86016)) (m (model 0 5 2 0))
+         (r (run-flow "net/first-error-is-not-cuda" s (k/p2p s e (pg 0) 1 (stg) 128 nil)
+              (list (n (b/GroupStart (xp))) (nr (b/Send (xp) 1 (stg) 128 (ks)) 700)
+                    (nr (b/GroupEnd (xp)) 999) (nr (b/Abort (xp)) 702))))
+         (retry (run "net/aborted-group" (state r) e m "LLAMA3_KV_RECV_ASYNC" '("0" "1" "17" "2") nil))
+         (sync (run-flow "net/still-usable-cuda" (state r) (k/ensure-stage (state r) e 90000)
+                 (list (c (b/SyncStream (ks))) (c (b/SyncStream (cs))) (c (b/FreeDevice (stg))) (cw (b/AllocDevice 90112) -32))))
+         (cap (run "capture/send-no-calls" s (env 1 t "") m "LLAMA3_KV_SEND" '("0" "1" "1" "17" "21" "bulk") nil))
+         (cap2 (run "capture/before-info-arity" s (env 1 t "") nil "LLAMA3_KV_INFO" '("0") nil))
+         (cap3 (run-flow "capture/cleanup-no-calls" s (k/cleanup s (env 1 t "")) nil))
+         (cap4 (run-flow "capture/init-no-calls" s (k/ensure-init s (env 1 t "")) nil))
+         (cap5 (run-flow "capture/grow-no-calls" s (k/ensure-stage s (env 1 t "") 90000) nil))
+         (unknown (run "router/other-verb" s (env 1 t "") nil "OTHER" nil nil))
+         (same (run "peer/same-rank" s e m "LLAMA3_KV_SEND" '("0" "0" "1" "17" "21" "bulk") nil))
+         (own (run "owner/info" s (env 2 nil "") m "LLAMA3_KV_INFO" nil nil))
+         (bad (run "parse/positive-plus-rejected" s e m "LLAMA3_KV_SEND" '("0" "+1" "1" "17" "21" "bulk") nil)))
+    (+ (outcome "net/first-error" r "ERR_DIST_NCCL" 700 nil) (outcome "net/aborted-group" retry "ERR_DIST_GROUP_ABORTED" 0 nil)
+       (outcome "net/still-usable-cuda" sync "" 0 nil) (outcome "capture/send-no-calls" cap "ERR_INVALID_ARG" 900 nil)
+       (outcome "capture/before-info-arity" cap2 "ERR_INVALID_ARG" 900 nil) (outcome "capture/cleanup-no-calls" cap3 "" 0 nil)
+       (outcome "capture/init-no-calls" cap4 "ERR_INVALID_ARG" 900 nil) (outcome "capture/grow-no-calls" cap5 "ERR_INVALID_ARG" 900 nil)
+       (outcome "router/other-verb" unknown "" 0 nil) (outcome "peer/same-rank" same "ERR_INVALID_ARG" 0 nil)
+       (outcome "owner/info" own "ERR_BUSY" 0 nil) (outcome "parse/positive-plus-rejected" bad "ERR_INVALID_ARG" 0 nil)
+       (check "handle/max-excluded" (not (b/valid-id? 1152921504606846976)))
+       (check "handle/max-minus-1" (b/valid-id? 1152921504606846975))
+       (check "handle/zero-excluded" (not (b/valid-id? 0)))
+       (check "stage/signed-device-address" (u64= (k/resource (state sync) 'stage) 18446744073709551584))
+       (check "net/failed-prefix-still-owned" (equal (k/group-work (state r) e (pg 0)) (list (ks) nil)))
+       (fatal-tests '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) 0))))
+
+;; A failed stage destructor must not be retried, and a later fatal one suppresses every remaining call.
+(def- teardown-retry-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 4096))
+         (a (run-flow "grow/free-error" s (k/ensure-stage s e 4097)
+               (list (c (b/SyncStream (ks))) (c (b/SyncStream (cs))) (cr (b/FreeDevice (stg)) 19))))
+         (b (run-flow "grow/retry-no-double-free" (state a) (k/ensure-stage (state a) e 4097)
+               (list (cw (b/AllocDevice 8192) (stg)))))
+         (p (run-flow "teardown/stop-at-fatal" (state b) (k/cleanup (state b) e)
+               (list (c (b/Drain (ks) 10000)) (cr (b/FreeDevice (stg)) 17) (cr (b/FreeDevice 131072) 710))))
+         (q (run-flow "teardown/poisoned-retry" (state p) (k/cleanup (state p) e) nil))
+         (i (run "teardown/still-poisoned" (state q) e nil "LLAMA3_KV_INFO" nil nil)))
+    (+ (outcome "grow/free-error" a "ERR_CUDA" 19 nil) (outcome "grow/retry" b "" 0 nil)
+       (outcome "teardown/first-not-fatal" p "ERR_CUDA" 17 nil) (outcome "teardown/poisoned-retry" q "" 0 nil)
+       (outcome "teardown/still-poisoned" i "ERR_SESSION_POISONED" 710 nil)
+       (check "grow/unlisted-before-free" (u64= (k/resource (state a) 'stage) 0))
+       (check "teardown/fatal-unlisted" (u64= (k/resource (state p) 'ptrs) 0))
+       (check "teardown/abandoned-handles-unlisted" (u64= (k/resource (state p) 'offs) 0))
+       (check "teardown/lane-released" (= (k/state-get (state p) 'owner 0) 0)))))
+
+;; In the real bounded wait, asynchronous errors are sampled once per 64 queries.
+(def- busy-queries ((i int)) -> (list Row)
+  (if (= i 0) nil (cons (cr (b/QueryStream (ks)) 600) (busy-queries (- i 1)))))
+
+(def- wait-tests () -> i64
+  (let* ((s (k/state-set (ready) 'pending 0)) (deadline (env 1 nil " +5")) (grace (env 1 nil "0"))
+         (later (append (busy-queries 64) (list (nw (b/AsyncError (xp)) 700) (clock 1000))))
+         (a (run-flow "wait/async-grace" s (k/wait-stream s grace (pg 0) (ks))
+              (append (list (clock 0)) later (busy-queries 64)
+                      (list (nw (b/AsyncError (xp)) 700) (clock 1001000) (n (b/Abort (xp))) (c (b/Drain (ks) 10000))))))
+         (r (run-flow "wait/deadline-abort-drain" s (k/wait-stream s deadline (pg 0) (ks))
+              (append (list (clock 0)) (busy-queries 64)
+                      (list (n (b/AsyncError (xp))) (clock 5000) (n (b/Abort (xp))) (c (b/Drain (ks) 10000))))))
+         (p (run-flow "wait/drain-poison" s (k/wait-stream s deadline (pg 0) (ks))
+              (append (list (clock 0)) (busy-queries 64)
+                      (list (n (b/AsyncError (xp))) (clock 5000) (n (b/Abort (xp))) (cr (b/Drain (ks) 10000) 600))))))
+    (+ (outcome "wait/async-grace" a "ERR_DIST_NCCL" 0 nil) (outcome "wait/deadline-abort-drain" r "ERR_DIST_TIMEOUT" 0 nil)
+       (outcome "wait/drain-poison" p "ERR_SESSION_POISONED" 600 nil)
+       (check "wait/deadline-retired" (= (k/state-get (state r) 'pending -1) -1))
+       (check "wait/async-not-cuda-poison" (not (k/state-get (state a) 'poison nil)))
+       (check "wait/c-oracle-grace-before" (equal (l/wait-step t 999 9000 100 0) '(0 0)))
+       (check "wait/c-oracle-grace-boundary" (equal (l/wait-step t 1000 9000 100 0) '(1 0)))
+       (check "wait/c-oracle-expiry-precedes-grace" (equal (l/wait-step t 1000 1000 100 -1) '(1 1000)))
+       (check "wait/timeout-cap" (= (l/parse-timeout 100 "999999999999999999999") 2147483647))
+       (check "wait/timeout-trailing-space" (= (l/parse-timeout 100 "5 ") 100))
+       (check "wait/timeout-negative-zero" (= (l/parse-timeout 100 "-0") 0)))))
+
+;; Replace one little-endian u32 field of a wire record.
+(def- with-u32 ((h str) (off i64) (v int)) -> str (cat (sub h 0 off) (bytes-u32 v) (sub h (fx+ off 4) (len h))))
+
+;; Every rejected header field, with accepted values on the other side of each limit.
+(def- header-limit-tests () -> i64
+  (let* ((m (shape 1 5 2 0)) (h (q-hdr)) (wide (l/make-Shape 0 2 4 5 2 4 128 1 128 1024))
+         (rc (lambda ((off i64) (v int)) (l/check-header m (with-u32 h off v) nil))))
+    (+ (check "header/valid" (= (l/check-header m h nil) 0))
+       (check "header/magic" (= (funcall rc 0 1263949872) -1))
+       (check "header/layers" (= (funcall rc 4 4) -1))
+       (check "header/heads" (= (funcall rc 24 4) -1))
+       (check "header/head-size" (= (funcall rc 28 64) -1))
+       (check "header/zero-tokens" (= (l/check-header m (with-u32 (with-u32 h 12 0) 8 0) nil) -2))
+       (check "header/at-capacity" (= (l/check-header m (with-u32 (with-u32 h 12 64) 8 4) nil) 0))
+       (check "header/over-capacity" (= (l/check-header m (with-u32 (with-u32 h 12 65) 8 5) nil) -2))
+       (check "header/over-blocks" (= (l/check-header wide (with-u32 (with-u32 h 12 65) 8 5) nil) -3))
+       (check "header/last-dtype" (= (funcall rc 20 2) 0))
+       (check "header/dtype" (= (funcall rc 20 3) -5))
+       (check "header/short" (= (l/check-header m (sub h 0 31) nil) -6))
+       (check "header/pipe-token-deferred" (= (l/check-header m (with-u32 h 16 1024) t) 0))
+       (check "footer/valid" (l/check-footer m (q-ftr) 17))
+       (check "footer/magic" (not (l/check-footer m (with-u32 (q-ftr) 0 1263949873) 17)))
+       (check "footer/token-count" (not (l/check-footer m (q-ftr) 18)))
+       (check "footer/last-token" (l/check-footer m (with-u32 (q-ftr) 4 1023) 17))
+       (check "footer/vocabulary" (not (l/check-footer m (with-u32 (q-ftr) 4 1024) 17)))
+       (check "footer/short" (not (l/check-footer m (sub (q-ftr) 0 15) 17))))))
+
+;; Capacity, dtype and pool limits. Each pool is tested at its exact size and one byte below it.
+(def- geometry-limit-tests () -> i64
+  (let* ((m (shape 1 5 2 0)) (fit '(24576 24576 384 384)) (big '(4611686018427387904 4611686018427387904 4611686018427387904 4611686018427387904))
+         (rc (lambda ((ps (list int))) (l/geometry m ps 1 2 1)))
+         (dim (lambda ((layers int) (world int) (dtype int)) (l/geometry (l/make-Shape 0 2 4 layers world 4 128 dtype 64 1024) (pools) 0 1 1)))
+         (huge (lambda ((layers int) (dh int)) (l/geometry (l/make-Shape 0 1 4 layers 2 4 dh 1 64 1024) big 0 1 1)))
+         (hg (funcall huge 4 32425917317067571)) (hc (l/chunk-plan (shape 1 4 1 0) hg t 3)))
+    (+ (check "pool/exact-fit" (not (integerp (funcall rc fit))))
+       (check "pool/keys" (equal (funcall rc '(24575 24576 384 384)) -5))
+       (check "pool/values" (equal (funcall rc '(24576 24575 384 384)) -5))
+       (check "pool/key-scales" (equal (funcall rc '(24576 24576 383 384)) -6))
+       (check "pool/value-scales" (equal (funcall rc '(24576 24576 384 383)) -6))
+       (check "pool/count" (equal (funcall rc '(24576 24576 384)) -8))
+       (check "geometry/all-blocks" (not (integerp (l/geometry m (pools) 0 4 1))))
+       (check "geometry/over-blocks" (equal (l/geometry m (pools) 0 5 1) -1))
+       (check "geometry/no-blocks" (equal (l/geometry m (pools) 0 0 1) -1))
+       (check "geometry/max-layers" (not (integerp (funcall dim 80 2 1))))
+       (check "geometry/over-layers" (equal (funcall dim 81 2 1) -1))
+       (check "geometry/local-dtype" (equal (funcall dim 5 2 3) -2))
+       (check "geometry/uneven-heads" (equal (funcall dim 5 3 1) -3))
+       (check "geometry/pipe-overflow" (equal (funcall huge 1 36028797018963968) -7))
+       (check "geometry/payload-fits" (not (integerp (funcall huge 4 32425917317067571))))
+       (check "geometry/payload-overflow" (equal (funcall huge 5 32425917317067571) -7))
+       (check "chunk/huge-pool-offset" (equal hc '(6225776124876974016 2075258708292324672 3 1)))
+       (check "chunk/huge-address-overflow" (not (l/address+ -16 (car hc))))
+       (check "tables/unsupported-conversion" (equal (l/segment-tables m (layer-ptrs 0 5) (funcall rc fit) 2 nil) -1))
+       (check "tables/layer-count" (equal (l/segment-tables m (layer-ptrs 0 4) (funcall rc fit) 1 nil) -2))
+       (check "mode/int8-to-fp8" (= (l/mode-plan "bulk_fp8" 1 t) -2))
+       (check "tokens/full-batch" (= (l/token-bytes m 1 64 1023) 8))
+       (check "tokens/sequence" (= (l/token-bytes m 2 17 21) -1))
+       (check "tokens/capacity" (= (l/token-bytes m 1 65 21) -1))
+       (check "tokens/none" (= (l/token-bytes m 1 0 21) -1))
+       (check "tokens/vocabulary" (= (l/token-bytes m 1 17 1024) -1)))))
+
+;; More segments leave fewer tiles each. A wide head makes the tile limit, not the size, decide.
+(def- launch-limit-tests () -> i64
+  (let ((plan (lambda ((layers int) (l0 int) (nl int) (spl int))
+                (let ((m (l/make-Shape 0 1 4 layers 2 4 4096 1 64 1024)))
+                  (l/launch-plan m (l/geometry m '(1048576 1048576 1048576 1048576) 0 2 1) 2 1 spl l0 nl)))))
+    (+ (check "launch/12-segments" (equal (funcall plan 16 0 3 4) '(12 0 32 0 256)))
+       (check "launch/16-segments" (equal (funcall plan 16 0 4 4) '(16 0 8 0 256)))
+       (check "launch/60-segments" (equal (funcall plan 16 0 15 4) '(60 0 8 0 256)))
+       (check "launch/64-segments" (equal (funcall plan 16 0 16 4) '(64 0 2 0 256)))
+       (check "launch/last-layer-offset" (equal (funcall plan 80 79 1 4) '(4 2528 32 0 256)))
+       (check "launch/past-last-layer" (equal (funcall plan 16 15 2 4) -1))
+       (check "launch/segments-per-layer" (equal (funcall plan 16 0 1 3) -2)))))
+
+;; Capacity 60 ends inside page 4, so the page count alone cannot reject a 61-token request.
+(def- partial-page-model ((batch int)) -> x/Model
+  (let ((m (model 0 1 batch 0)))
+    (x/make-Model (l/make-Shape 0 batch 4 1 2 4 128 0 60 1024) (layer-ptrs 0 1) (pools) 393216 (x/Model-input m) (x/Model-prefill m))))
+
+;; RPC numbers are bounded before any group, driver or transport work.
+(def- rpc-limit-tests () -> i64
+  (let* ((e (env 1 nil "")) (m (partial-page-model 2)) (s (staged 131072))
+         (bad (lambda ((name str) (verb str) (args (list str)))
+                (outcome name (run name s e m verb args nil) "ERR_INVALID_ARG" 0 nil))))
+    (+ (funcall bad "rpc/send-capacity" "LLAMA3_KV_SEND" '("0" "1" "0" "61" "21" "bulk"))
+       (funcall bad "rpc/send-vocabulary" "LLAMA3_KV_SEND" '("0" "1" "0" "17" "1024" "bulk"))
+       (funcall bad "rpc/async-capacity" "LLAMA3_KV_RECV_ASYNC" '("0" "1" "61" "0"))
+       (funcall bad "rpc/async-dtype" "LLAMA3_KV_RECV_ASYNC" '("0" "1" "17" "3"))
+       (funcall bad "rpc/peer-past-world" "LLAMA3_KV_SEND" '("0" "2" "0" "17" "21" "bulk"))
+       (outcome "rpc/prefill-capacity"
+         (run "rpc/prefill-capacity" s e (partial-page-model 1) "LLAMA3_KV_PREFILL_PIPE" '("0" "1" "0" "60" "1" "11") nil)
+         "ERR_INVALID_ARG" 0 nil))))
+
+;; Bulk receive of one FP16 layer up to the point where the KV pages have landed.
+(def- receive-rows ((seq int) (first int)) -> (list Row)
+  (append (list (clock 0)) (group-rows t (hdr-ptr) 32) (wait-rows 10 (ks))
+          (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (one-layer-hdr first)))
+          (one-layer-tables seq) (group-rows t (stg) 32768)
+          (list (c (b/Launch (b/make-Kernel 21) (ks) 2 4 256 (list 131072 196608 262144 (stg) 2 1))))))
+
+(def- image-op ((xs (list int))) -> b/CudaOp (b/CopyToDevice 393216 (cat (bytes-u32 (car xs)) (bytes-u32 (at xs 1))) nil))
+
+(def- commit-rows ((image (list int))) -> (list Row) (append (wait-rows 20 (ks)) (list (c (image-op image)) (clock 30))))
+
+;; The router decodes between two receives. The second upload must keep its token for sequence 0.
+(def- live-input-tests () -> i64
+  (let* ((e (env 1 nil "")) (args '("0" "1" "1" "1" "bulk"))
+         (a (run "live/receive-0" (staged 131072) e (model 0 1 2 0) "LLAMA3_KV_RECV" '("0" "1" "0" "1" "bulk")
+              (append (receive-rows 0 21) (commit-rows '(21 98)))))
+         (info (run "live/info" (state a) e nil "LLAMA3_KV_INFO" nil nil))
+         (decoded (live-model 0 1 2 0 '(500 501) 12))
+         (z (run "live/receive-1" (state a) e decoded "LLAMA3_KV_RECV" args (append (receive-rows 1 22) (commit-rows '(500 22)))))
+         (f (run "live/failed-upload" (state a) e decoded "LLAMA3_KV_RECV" args
+              (append (receive-rows 1 22) (wait-rows 20 (ks)) (list (cr (image-op '(500 22)) 1))))))
+    (+ (outcome "live/receive-0" a "" 0 '(30 32800 17 21 0)) (outcome "live/receive-1" z "" 0 '(30 32800 17 22 0))
+       (outcome "live/info" info "" 0 '(1 32800 131072 0)) (outcome "live/failed-upload" f "ERR_CUDA" 1 nil)
+       (check "live/first-image" (equal (tokens a) '(21 98)))
+       (check "live/interleaved-image" (equal (tokens z) '(500 22)))
+       (check "live/run-counter-kept" (= (next-run z) 12))
+       (check "live/failed-image-unchanged" (equal (tokens f) '(500 501)))
+       (check "live/failed-step-unchanged" (= (k/state-get (state f) 'step -1) -1))
+       (check "live/old-step-not-repeated" (= (k/state-get (state info) 'step -1) -1)))))
+
+;; The run counter and input token also follow the router, and survive a failure after the TP check.
+(def- live-prefill-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 131072)) (args '("0" "1" "0" "16" "1" "11")) (verb "LLAMA3_KV_PREFILL_PIPE")
+         (a (run "live-prefill/first" s e (model 0 1 1 0) verb args (prefill-rows nil 7)))
+         (z (run "live-prefill/router-ran" (state a) e (live-model 0 1 1 0 '(500) 40) verb args (prefill-rows nil 40)))
+         (f (run "live-prefill/header-failure" s e (model 0 1 1 0) verb args
+              (append (prefill-start nil 7) (list (cr (b/CopyToDevice (hdr-ptr) (one-layer-hdr 0) (ks)) 1) (n (b/Abort (xp))))))))
+    (+ (outcome "live-prefill/first" a "" 0 '(80 50 30 32816 21)) (outcome "live-prefill/router-ran" z "" 0 '(80 50 30 32816 21))
+       (outcome "live-prefill/header-failure" f "ERR_DIST_NCCL" 1 nil)
+       (check "live-prefill/output-token" (equal (tokens a) '(21)))
+       (check "live-prefill/run-counter" (= (next-run a) 8))
+       (check "live-prefill/router-run-counter" (= (next-run z) 41))
+       (check "live-prefill/failed-input" (equal (tokens f) '(11)))
+       (check "live-prefill/failed-run-counter" (= (next-run f) 8)))))
+
+;; Rank disagreement aborts the TP group once. A retry must stop before using its communicator.
+(def- schedule-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 131072)) (m (model 0 1 1 0)) (args '("0" "1" "0" "16" "1" "11")) (verb "LLAMA3_KV_PREFILL_PIPE")
+         (r (run "schedule/mismatch" s e m verb args
+              (append (one-layer-tables 0) (list (nw (check-op nil 7) 2) (n (b/Abort (tp)))))))
+         (retry (run "schedule/retry" (state r) e m verb args nil))
+         (f (run "schedule/transport-failure" s e m verb args
+              (append (one-layer-tables 0) (list (nr (check-op nil 7) 700) (n (b/Abort (tp)))))))
+         (again (run "schedule/transport-retry" (state f) e m verb args nil))
+         (other (run-flow "schedule/transfer-group-usable" (state r) (k/xfer-group (state r) e 0 1) nil)))
+    (+ (outcome "schedule/mismatch" r "ERR_DIST_SCHEDULE_MISMATCH" 0 nil) (outcome "schedule/retry" retry "ERR_DIST_GROUP_ABORTED" 0 nil)
+       (outcome "schedule/transport-failure" f "ERR_DIST_NCCL" 700 nil) (outcome "schedule/transport-retry" again "ERR_DIST_GROUP_ABORTED" 0 nil)
+       (check "schedule/transfer-group-kept" (equal (k/Outcome-code (car other)) ""))
+       (check "schedule/run-counter-unchanged" (= (next-run r) 7))
+       (check "schedule/input-unchanged" (equal (tokens r) '(90))))))
+
+;; Preflight distinguishes missing peers, recoverable copies, fatal copies and unsafe streams.
+(def- preflight-failure-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 131072)) (m (model 0 1 1 0)) (args '("0" "1" "0" "16" "1" "11"))
+         (probe (lambda ((name str) (rc int) (kind int))
+                  (run name s e m "LLAMA3_KV_PREFILL_PIPE" args
+                    (append (one-layer-tables 0) (list (make-Row 'transport (check-op nil 7) (b/make-Reply rc kind ""))
+                                                       (n (b/Abort (tp))))))))
+         (missing (funcall probe "preflight/missing-peer" 600 1))
+         (copy (funcall probe "preflight/copy-error" 2 2))
+         (fatal (funcall probe "preflight/fatal-copy" 700 2))
+         (fault (funcall probe "preflight/stream-fault" 1 3))
+         (late (funcall probe "preflight/failed-drain" 600 3))
+         (n0 (+ (outcome "preflight/missing-peer" missing "ERR_DIST_TIMEOUT" 600 nil)
+                (outcome "preflight/copy-error" copy "ERR_CUDA" 2 nil)
+                (outcome "preflight/fatal-copy" fatal "ERR_SESSION_POISONED" 700 nil)
+                (outcome "preflight/stream-fault" fault "ERR_SESSION_POISONED" 1 nil)
+                (outcome "preflight/failed-drain" late "ERR_SESSION_POISONED" 600 nil)
+                (check "preflight/missing-peer/healthy" (not (k/poisoned? (state missing))))
+                (check "preflight/copy-error/healthy" (not (k/poisoned? (state copy))))
+                (check "preflight/fatal-copy/poison-recorded" (= (k/poison (state fatal)) 700))
+                (check "preflight/stream-fault/poison-recorded" (= (k/poison (state fault)) 1))
+                (check "preflight/failed-drain/poison-recorded" (= (k/poison (state late)) 600))))
+         (close (run "preflight/fatal-close" (state fatal) e m "LLAMA3_CLOSE" nil nil)))
+    (+ n0 (outcome "preflight/fatal-close" close "ERR_SESSION_POISONED" 700 nil)
+       (check "preflight/fatal-close/model-retained" (equal (k/Outcome-model (car close)) m))
+       (check "preflight/fatal-close/stage-retained" (u64= (k/resource (state close) 'stage) (stg))))))
+
+;; Nonfatal poll statuses still mean completion is unsafe and must poison the session.
+(def- poll-fault-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (k/state-set (staged 131072) 'async-pg 0))
+         (probe (lambda ((rc int))
+                  (let* ((name (cat "poll/fault-" (str rc)))
+                         (r (run name s e nil "LLAMA3_KV_RECV_POLL" nil (list (cr (b/QueryEvent (b/make-Event 180)) rc))))
+                         (n0 (+ (outcome name r "ERR_SESSION_POISONED" rc nil)
+                                (check (cat name "/poison-recorded") (= (k/poison (state r)) rc))
+                                (check (cat name "/post-cleared") (= (k/state-get (state r) 'async-pg -1) -1))))
+                         (close (run (cat name "/close") (state r) e nil "LLAMA3_CLOSE" nil nil)))
+                    (+ n0 (outcome (cat name "/close") close "ERR_SESSION_POISONED" rc nil))))))
+    (+ (funcall probe 701) (funcall probe 2))))
+
+;; Poisoning or forgetting session 2 must leave session 1's poison unchanged.
+(def- poison-isolation-tests () -> i64
+  (let* ((e1 (env 1 nil "")) (e2 (env 2 nil "")) (s (state (faulted)))
+         (p2 (k/mark-poison (k/for-session s e2) 701))
+         (n0 (+ (check "poison/session-2" (= (k/poison p2) 701))
+                (check "poison/session-1-preserved" (= (k/poison (k/for-session p2 e1)) 700))))
+         (f2 (k/forget-session p2 2)))
+    (+ n0 (check "forget/session-2-cleared" (not (k/poisoned? (k/for-session f2 e2))))
+       (check "forget/session-1-preserved" (= (k/poison (k/for-session f2 e1)) 700)))))
+
+;; Capture-stuck cleanup releases the lane even when poison and capture are both set.
+(def- capture-recovery-tests () -> i64
+  (let* ((e1 (env 1 t "")) (e2 (env 2 nil "")) (s (k/state-set (staged 131072) 'aborted (map 0 t)))
+         (clean (run-flow "capture-recovery/cleanup" s (k/cleanup s e1) nil))
+         (p (k/mark-poison (k/for-session s e1) 700))
+         (both (run-flow "capture-recovery/poisoned-cleanup" p (k/cleanup p e1) nil))
+         (n0 (+ (outcome "capture-recovery/cleanup" clean "" 0 nil)
+                (outcome "capture-recovery/poisoned-cleanup" both "" 0 nil)
+                (check "capture-recovery/lane-released" (= (k/state-get (state clean) 'owner 0) 0))
+                (check "capture-recovery/engine-unlisted" (and (not (k/state-get (state clean) 'ready nil))
+                                                             (u64= (k/resource (state clean) 'stream) 0)
+                                                             (u64= (k/resource (state clean) 'stage) 0)))
+                (check "reset/aborted-groups-preserved" (get (k/state-get (state clean) 'aborted (map)) 0))
+                (check "reset/poisoned-aborted-groups-preserved" (get (k/state-get (state both) 'aborted (map)) 0))))
+         (reused (k/forget-session (state both) 1))
+         (fresh (run "capture-recovery/reused-id" reused (env 1 nil "") nil "LLAMA3_KV_INFO" nil nil))
+         (acquire (run-flow "capture-recovery/session-2-acquires" reused (k/ensure-init reused e2) (init-rows))))
+    (+ n0 (outcome "capture-recovery/reused-id" fresh "" 0 '(0 0 0 0))
+       (outcome "capture-recovery/session-2-acquires" acquire "" 0 nil)
+       (check "capture-recovery/new-owner" (= (k/state-get (state acquire) 'owner 0) 2))
+       (check "capture-recovery/reused-id-not-owner" (not (k/owns? (state acquire) (env 1 nil "")))))))
+
+;; Session 1 owns the lane, has a receive pending, and is poisoned by CUDA error 700.
+(def- faulted ()
+  (run "session/fault" (k/state-set (staged 131072) 'async-pg 0) (env 1 nil "") nil "LLAMA3_KV_RECV_POLL" nil
+    (list (cr (b/QueryEvent (b/make-Event 180)) 700))))
+
+;; Until session 1 is torn down, session 2 sees a busy lane, not a poisoned one, and can still close.
+(def- session-fault-tests () -> i64
+  (let* ((e1 (env 1 nil "")) (e2 (env 2 nil "")) (m (model 0 1 2 0)) (p (faulted)) (s (state p)))
+    (+ (outcome "session/fault" p "ERR_SESSION_POISONED" 700 nil)
+       (outcome "session/other-info" (run "session/other-info" s e2 nil "LLAMA3_KV_INFO" nil nil) "ERR_BUSY" 0 nil)
+       (outcome "session/other-close" (run "session/other-close" s e2 m "LLAMA3_CLOSE" nil nil) "" 0 nil)
+       (outcome "session/other-receive" (run "session/other-receive" s e2 m "LLAMA3_KV_RECV" '("0" "1" "0" "1" "bulk") nil) "ERR_BUSY" 0 nil)
+       (outcome "session/owner-info" (run "session/owner-info" s e1 nil "LLAMA3_KV_INFO" nil nil) "ERR_SESSION_POISONED" 700 nil)
+       (outcome "session/owner-close" (run "session/owner-close" s e1 m "LLAMA3_CLOSE" nil nil) "ERR_SESSION_POISONED" 700 nil))))
+
+;; Tearing down session 1 needs no driver call. Session 2 then builds a new engine, uses it and closes.
+(def- session-recovery-tests () -> i64
+  (let* ((e1 (env 1 nil "")) (e2 (env 2 nil "")) (m (model 0 1 2 0)) (s (state (faulted)))
+         (free (run-flow "session/owner-cleanup" s (k/cleanup s e1) nil))
+         (n0 (+ (outcome "session/owner-cleanup" free "" 0 nil)
+                (check "session/lane-released" (= (k/state-get (state free) 'owner 0) 0))
+                (check "session/stream-unlisted" (= (b/Stream-id (k/stream (state free))) 0))
+                (check "session/stage-unlisted" (u64= (k/resource (state free) 'stage) 0))))
+         (r (run "session/other-reuses-lane" (state free) e2 m "LLAMA3_KV_RECV" '("0" "1" "0" "1" "bulk")
+              (append (init-rows) (list (clock 0)) (group-rows t (hdr-ptr) 32) (wait-rows 10 (ks))
+                      (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (one-layer-hdr 21)) (cw (b/AllocDevice 32768) (stg)))
+                      (one-layer-tables 0) (group-rows t (stg) 32768)
+                      (list (c (b/Launch (b/make-Kernel 21) (ks) 2 4 256 (list 131072 196608 262144 (stg) 2 1))))
+                      (commit-rows '(21 98)))))
+         (sticky (run "session/owner-stays-poisoned" (state r) e1 nil "LLAMA3_KV_INFO" nil nil))
+         (c2 (run "session/other-closes-lane" (state sticky) e2 m "LLAMA3_CLOSE" nil
+               (list (c (b/Drain (ks) 10000)) (c (b/FreeDevice (stg))))))
+         (fresh (run "session/reused-id" (k/forget-session (state free) 1) e1 nil "LLAMA3_KV_INFO" nil nil)))
+    (+ n0 (outcome "session/other-reuses-lane" r "" 0 '(30 32800 17 21 0))
+       (outcome "session/owner-stays-poisoned" sticky "ERR_SESSION_POISONED" 700 nil)
+       (outcome "session/other-closes-lane" c2 "" 0 nil) (outcome "session/reused-id" fresh "" 0 '(0 0 0 0))
+       (check "session/new-owner" (= (k/state-get (state r) 'owner 0) 2)))))
+
+;; Session 2 must neither use nor release anything while session 1 owns the lane.
+(def- foreign-owner-tests () -> i64
+  (let* ((e2 (env 2 nil "")) (m (model 0 1 1 0)) (tail (b/make-Event 999))
+         (s (k/put-resource (k/state-set (k/state-set (staged 131072) 'pending 0) 'async-pg 0) 100 999))
+         (idle (k/state-set (k/state-set s 'async-pg -1) 'pending 1))
+         (verb (lambda ((name str) (st k/State) (v str) (args (list str)) (code str))
+                 (outcome name (run name st e2 m v args nil) code 0 nil)))
+         (flow (lambda ((name str) (f k/Flow)) (run-flow name s f nil)))
+         (rel (funcall flow "foreign/release-stage" (k/release-staging s e2)))
+         (cln (funcall flow "foreign/cleanup" (k/cleanup s e2)))
+         (grp (funcall flow "foreign/group-closing" (k/group-closing s e2 (pg-of 2 0))))
+         (peer (funcall flow "foreign/peer-busy" (k/peer-busy s e2)))
+         (tails (k/state-set (k/state-set s 'pending -1) 'async-pg -1))
+         (peer2 (run-flow "foreign/peer-tail" tails (k/peer-busy tails e2) nil))
+         (stale (k/state-set s 'aborted (map 0 t)))
+         (g1 (run-flow "foreign/other-group-closing" stale (k/group-closing stale (env 1 nil "") (pg-of 2 0)) nil))
+         (g2 (run-flow "foreign/own-group-closing" stale (k/group-closing stale e2 (pg-of 2 0)) nil))
+         (mixed (k/make-Environment 1 (ctx) (cs) nil t t t "" (map 0 (pg-of 2 0))))
+         (grab (run "foreign/group" (staged 131072) mixed m "LLAMA3_KV_SEND" '("0" "1" "0" "17" "21" "bulk") nil)))
+    (+ (funcall verb "foreign/info" s "LLAMA3_KV_INFO" nil "ERR_BUSY") (funcall verb "foreign/poll" s "LLAMA3_KV_RECV_POLL" nil "ERR_BUSY")
+       (funcall verb "foreign/commit" s "LLAMA3_KV_RECV_COMMIT" '("0" "1") "ERR_BUSY")
+       (funcall verb "foreign/send" idle "LLAMA3_KV_SEND" '("0" "1" "0" "17" "21" "bulk") "ERR_BUSY")
+       (funcall verb "foreign/receive" idle "LLAMA3_KV_RECV" '("0" "1" "0" "1" "bulk") "ERR_BUSY")
+       (funcall verb "foreign/async" idle "LLAMA3_KV_RECV_ASYNC" '("0" "1" "17" "0") "ERR_BUSY")
+       (funcall verb "foreign/prefill" idle "LLAMA3_KV_PREFILL_PIPE" '("0" "1" "0" "16" "1" "11") "ERR_BUSY")
+       (funcall verb "foreign/close" s "LLAMA3_CLOSE" nil "")
+       (outcome "foreign/release-stage" rel "" 0 nil) (outcome "foreign/cleanup" cln "" 0 nil)
+       (outcome "foreign/peer-busy" peer "" 0 t) (outcome "foreign/peer-tail" peer2 "" 0 t)
+       (outcome "foreign/group" grab "ERR_INVALID_ARG" 0 nil)
+       (check "foreign/stage-kept" (= (k/state-get (state rel) 'stage-cap 0) 131072))
+       (check "foreign/engine-kept" (k/state-get (state cln) 'ready nil))
+       (check "foreign/tail-kept" (equal (k/event (state grp) 100) tail))
+       (check "foreign/pending-kept" (= (k/state-get (state grp) 'pending -1) 0))
+       (check "foreign/async-kept" (= (k/state-get (state grp) 'async-pg -1) 0))
+       (check "foreign/group-work" (not (k/group-work s e2 (pg-of 2 0))))
+       (check "foreign/group-work-owner" (not (k/group-work s (env 1 nil "") (pg-of 2 0))))
+       (check "foreign/other-group-stays-aborted" (get (k/state-get (state g1) 'aborted (map)) 0))
+       (check "foreign/own-group-slot-reusable" (not (get (k/state-get (state g2) 'aborted (map)) 0))))))
+
+;; A group closed during capture or after poison leaves nothing behind for the slot's next group.
+(def- group-reuse-tests () -> i64
+  (let* ((e (env 1 nil "")) (s0 (k/put-resource (k/state-set (k/state-set (staged 4096) 'pending 0) 'async-pg 0) 100 999))
+         (s (k/state-set s0 'aborted (map 0 t)))
+         (a (run-flow "group-reuse/capture" s (k/group-closing s (env 1 t "") (pg 0)) nil))
+         (g (run-flow "group-reuse/new-group" (state a) (k/xfer-group (state a) e 0 1) nil))
+         (bad (k/mark-poison (k/for-session s e) 700))
+         (z (run-flow "group-reuse/poisoned" bad (k/group-closing bad e (pg 0)) nil)))
+    (+ (outcome "group-reuse/capture" a "" 0 nil) (outcome "group-reuse/poisoned" z "" 0 nil)
+       (check "group-reuse/new-group-usable" (equal (k/Outcome-code (car g)) ""))
+       (check "group-reuse/work-unlisted" (not (k/group-work (state a) e (pg 0))))
+       (check "group-reuse/poisoned-slot" (not (get (k/state-get (state z) 'aborted (map)) 0))))))
+
+;; Memory that DMA may still use is never freed after a failed drain or synchronization.
+(def- drain-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 4096)) (late (list (cr (b/Drain (ks) 10000) 600)))
+         (a (run "drain/close" s e nil "LLAMA3_CLOSE" nil late))
+         (z (run-flow "drain/cleanup" s (k/cleanup s e) late))
+         (g1 (run-flow "drain/grow-kv-stream" s (k/ensure-stage s e 4097) (list (cr (b/SyncStream (ks)) 1))))
+         (g2 (run-flow "drain/grow-compute-stream" s (k/ensure-stage s e 4097) (list (c (b/SyncStream (ks))) (cr (b/SyncStream (cs)) 1)))))
+    (+ (outcome "drain/close" a "ERR_SESSION_POISONED" 600 nil) (outcome "drain/cleanup" z "ERR_SESSION_POISONED" 600 nil)
+       (outcome "drain/grow-kv-stream" g1 "ERR_CUDA" 1 nil) (outcome "drain/grow-compute-stream" g2 "ERR_CUDA" 1 nil)
+       (check "drain/close-keeps-stage" (u64= (k/resource (state a) 'stage) (stg)))
+       (check "drain/cleanup-releases-lane" (= (k/state-get (state z) 'owner 0) 0))
+       (check "drain/grow-keeps-stage" (u64= (k/resource (state g2) 'stage) (stg))))))
+
+;; Each failure after a peer may be waiting must abort its group exactly once.
+(def- abort-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 131072)) (m (model 0 1 1 0)) (stop (list (n (b/Abort (xp))))) (ev (b/make-Event 180))
+         (post (lambda ((name str) (rc int))
+                 (run name s e m "LLAMA3_KV_RECV_ASYNC" '("0" "1" "17" "0")
+                   (append (list (clock 0)) (group-rows t (hdr-ptr) 32) (group-rows t (stg) 32768) (list (cr (b/RecordEvent ev (ks)) rc)) stop))))
+         (p2p (lambda ((name str) (rows (list Row))) (run-flow name s (k/p2p s e (pg 0) 1 (stg) 128 nil) (append rows stop))))
+         (send (b/Send (xp) 1 (stg) 128 (ks)))
+         (a (funcall post "abort/async-event" 1)) (a2 (funcall post "abort/async-event-fatal" 700))
+         (w (run-flow "abort/stream-fault" s (k/wait-stream s e (pg 0) (ks)) (append (list (clock 0) (cr (b/QueryStream (ks)) 1)) stop)))
+         (g1 (funcall p2p "abort/group-start" (list (nr (b/GroupStart (xp)) 3))))
+         (g2 (funcall p2p "abort/group-end" (list (n (b/GroupStart (xp))) (n send) (nr (b/GroupEnd (xp)) 4))))
+         (f (run "abort/prefill-compute" s e m "LLAMA3_KV_PREFILL_PIPE" '("0" "1" "0" "16" "1" "11")
+              (append (prefill-start nil 7) (prefill-header) (list (cr (b/PrefillCompute 'metadata -1 (cs) '(16)) 1)) stop))))
+    (+ (outcome "abort/async-event" a "ERR_DIST_NCCL" 1 nil) (outcome "abort/async-event-fatal" a2 "ERR_SESSION_POISONED" 700 nil)
+       (outcome "abort/stream-fault" w "ERR_SESSION_POISONED" 1 nil) (outcome "abort/group-start" g1 "ERR_DIST_NCCL" 3 nil)
+       (outcome "abort/group-end" g2 "ERR_DIST_NCCL" 4 nil) (outcome "abort/prefill-compute" f "ERR_CUDA" 1 nil)
+       (check "abort/async-not-posted" (= (k/state-get (state a) 'async-pg -1) -1))
+       (check "abort/group-start-not-pending" (= (k/state-get (state g1) 'pending -1) -1)))))
+
+;; Bad wire data stops a receive before it uploads a token or changes the model.
+(def- rejected-wire-tests () -> i64
+  (let* ((e (env 1 nil "")) (s (staged 131072)) (m (model 0 1 2 0))
+         (hdr (append (list (clock 0)) (group-rows t (hdr-ptr) 32) (wait-rows 10 (ks))))
+         (h (run "wire/bad-header" s e m "LLAMA3_KV_RECV" '("0" "1" "0" "1" "bulk")
+              (append hdr (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (with-u32 (one-layer-hdr 21) 4 2))))))
+         (f (run "wire/bad-footer" s e m "LLAMA3_KV_RECV_PIPE" '("0" "1" "0" "1")
+              (append (receive-rows 0 0) (group-rows t (+ (hdr-ptr) 32) 16) (wait-rows 20 (ks))
+                      (list (cb (b/CopyFromDevice (+ (hdr-ptr) 32) 16 nil) (with-u32 (q-ftr) 8 18))))))
+         (posted (k/state-set (k/state-set s 'async-pg 0) 'async '(1 0 16416 0 1)))
+         (n1 (run "wire/commit-block-count" posted e m "LLAMA3_KV_RECV_COMMIT" '("0" "1")
+               (append (wait-rows 10 (ks)) (list (cb (b/CopyFromDevice (hdr-ptr) 32 nil) (one-layer-hdr 21)))))))
+    (+ (outcome "wire/bad-header" h "ERR_INVALID_ARG" 0 nil) (outcome "wire/bad-footer" f "ERR_INVALID_ARG" 0 nil)
+       (outcome "wire/commit-block-count" n1 "ERR_INVALID_ARG" 0 nil)
+       (check "wire/bad-footer-model" (equal (tokens f) '(90 98))))))
+
+;; One clean native entry produces the exact same stdout as alien-run's script entry.
+(def xa-cli-main () -> i64 !io
+  (let ((n (+ (layout-tests) (send-test) (recv-test nil) (recv-test t) (bf16-layer-test) (async-test)
+              (prefill-test) (cleanup-test) (handoff-test) (failure-tests) (teardown-retry-tests) (wait-tests)
+              (header-limit-tests) (geometry-limit-tests) (launch-limit-tests) (rpc-limit-tests) (live-input-tests)
+              (live-prefill-tests) (schedule-tests) (preflight-failure-tests) (poll-fault-tests) (session-fault-tests) (session-recovery-tests) (foreign-owner-tests) (group-reuse-tests)
+              (poison-isolation-tests) (capture-recovery-tests)
+              (drain-tests) (abort-tests) (rejected-wire-tests))))
+    (print (cat "CUDA_KV_XFER_PASS " (str n) " checks"))
+    0))
