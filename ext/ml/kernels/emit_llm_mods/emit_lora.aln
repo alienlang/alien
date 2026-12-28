@@ -63,6 +63,7 @@ Slh2,w+w+wlh1,wrskip,
 Slh3,w+w+wlh2,wrskip,]" ptr-e len-e stride-e))
 
   ;; Flags nonzero f32 values outside finite FP16 range in global retry word via atomic OR.
+  ;; Exact f32 constant built from IEEE binary32 bit pattern (folds to 0fHEX8 in ptx_emit_cabi).
   (def- f16-range-stmts ((val-e any)) -> (list any)
     (gt/g1 "[
 L__fr_m,f!fa%a

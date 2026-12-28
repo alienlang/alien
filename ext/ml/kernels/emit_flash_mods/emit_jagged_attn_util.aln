@@ -393,6 +393,7 @@ L__tf_r,f+f-f__tf_x,cfuu__tf_hi,%c]"
       (cg/c-mma 'm16n8k16 'bf16 'bf16 'f32 'f32 a-es (list b0 b1) cs ds)))
 
   ;; Emits Inf-safe 3xTF32 split mma.sync.aligned.m16n8k8 into reg-array c-ra at frag index nb.
+  ;; Returns 0u when bits is +-Inf in TF32, otherwise bits.
   (def c-mma3-tf32 ((c-ra str) (nb i64) (ah (list any)) (al (list any))
                     (bh0 any) (bh1 any) (bl0 any) (bl1 any)) -> (list any)
     (let* ((i0 (ra-idx nb 0)) (i1 (ra-idx nb 1)) (i2 (ra-idx nb 2)) (i3 (ra-idx nb 3))

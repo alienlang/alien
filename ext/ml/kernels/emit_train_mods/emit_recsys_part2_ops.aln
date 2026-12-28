@@ -185,6 +185,7 @@ B0
 ?+b&==uuty,U0bin_b,%c_]" ps batch-loop write-dbias)))
 
   ;; Builds alien_bce_logits_fwd_bwd_f32 (numerically stable weighted BCEWithLogits fwd+bwd).
+  ;; Returns exact f32 constant from raw IEEE-754 u32 bit pattern.
   (def- k-bce-logits-fwd-bwd () -> cg/CabiKernel
     (let* ((ps (gt/g "[klogits,klabels,kdlogits,kloss_out,jB,ijpos_weight,f]"))
            (sample-body

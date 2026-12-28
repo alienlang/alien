@@ -66,6 +66,7 @@ S%af+fMf%aqfFf%aU2U31U4294967295
 S%af+fMf%aqfFf%aU1U31U4294967295]" var))
 
   ;; Full-warp butterfly NaN-propagating max reduction into f32 variable var.
+  ;; Emits f32 NaN-propagating max.
   (def- omni-warp-max-nan ((var str)) -> any
     (gt/g1 "Q[
 S%af+fXf%aqfFf%aU16U31U4294967295
@@ -451,6 +452,7 @@ r%af%dafgfpt,%dfsc0,gf%a%d
 r%af%eafgfpt,%efsc1,gf%a%e]" (list acc-ra b (fx+ b 1) (fx+ b 2) (fx+ b 3)))))))))
 
   ;; Emits the epilogue for omni_moe_w4_gu_mma (is-gu=t) or omni_moe_w4_down_mma (is-gu=nil).
+  ;; Computes x / (1 + exp(-x)) using IEEE non-FTZ exp2.
   (def- omni-moe-w4-epilogue ((is-gu bool)) -> any
     (let ((inner
             (unroll-stmts 0 4

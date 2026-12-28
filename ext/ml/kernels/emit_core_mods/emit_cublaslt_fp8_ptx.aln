@@ -76,6 +76,7 @@ S%bu+u&Cuh%cU255]" src-e dst-var (cg/c-pack-e5m2x2 (c/vf "__e5_f") (c/vf "__e5_f
       (sw-f32-to-fp8-stmts src-e dst-var 112 2 21 2097151 1048576 947912704 110 134 123)))
 
   ;; Decodes OFP8 E4M3FN byte b-e (in u32) into f32 var dst-var (HW sm_89 or bit-exact SW sm_80).
+  ;; Exact f32 constant built from IEEE binary32 bit pattern (folds to 0fHEX8 in ptx_emit_cabi).
   (def- e4m3-to-f32-stmts ((is-sm89 bool) (b-e any) (dst-var str)) -> (list any)
     (if is-sm89
       (gt/g2 "[

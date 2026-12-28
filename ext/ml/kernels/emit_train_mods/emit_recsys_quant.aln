@@ -56,6 +56,7 @@
       (u32-or lo hi)))
 
   ;; Numerically stable sigmoid_f32(x) matching CUDA reference on finite, +-Inf, and NaN.
+  ;; Fast FTZ exp_f32(x) = ex2.approx.ftz.f32(x * log2(e)).
   (def- rq-sigmoid ((x any)) -> any
     (let* ((ge (gt/g1 "=]f%aF$0," x))
            (ex (gt/g2 "ME+f.Xf%a!fn%b%bF$1.4426950408889634," ge x))
@@ -165,6 +166,7 @@ T@f+u+z%d+uLU0U2Xfbpos_m,+f/F$127,fbmax,F$0,]]_]]"
               sm-red))))))
 
   ;; Reduces (lsum, lbad) across 256 threads via sm-red/sm-bad and writes inv_rms to sm-red[0].
+  ;; Returns u32 1 iff f32 expr x is NaN or +-Inf (0 when finite) via testp.finite.f32.
   (def- rq-block256-sum-bad ((sm-red str) (sm-bad str) (lsum str) (lbad str)) -> (list any)
     (flat-stmts
       (gt/gn "[%a%b[

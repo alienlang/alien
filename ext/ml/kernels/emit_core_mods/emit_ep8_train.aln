@@ -88,6 +88,7 @@ S%bw+wo+wLCwuu__ep_rk_ord,U32Cwu+u-U255%c]" x-e dst-var j-e))
     (cg/c-seq (unroll-go 0 n f nil)))
 
   ;; Emits softmax and top-K selection body for one token warp inside ep8t_route_fwd.
+  ;; Computes non-FTZ ex2.approx.f32(x * log2(e)) matching ep_expf.
   (def- route-fwd-token-body () -> (list any)
     (let* ((logits (cg/c-var 'u64 "logits"))
            (probs (cg/c-var 'u64 "probs"))
