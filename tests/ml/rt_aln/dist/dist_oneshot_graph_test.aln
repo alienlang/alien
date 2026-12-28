@@ -1,0 +1,1441 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;; CPU-only protocol and resource-lifetime checks for the real trait boundary.
+(import dist_oneshot_graph :as g)
+(import dist_oneshot_graph_state :as s)
+(import dist_oneshot_graph_channel :as ch)
+
+(struct Mock (strict bool))
+
+;; Driver memory/resource namespace. Values are {kind, extent or owner}.
+(def- objects ((c map)) -> map (map-get-or c 'objects (make-map)))
+
+;; Every attempt is logged, including rejected arguments and injected failures.
+(def- trace ((c map)) -> list (map-get-or c 'trace nil))
+
+;; A fixed pointer or handle can survive well above the fixnum and signed-i64 limits.
+(def- stream-id () -> int 9223372036854775850)
+(def- src () -> int 4611686018427392000)
+(def- dst () -> int 9223372036854779904)
+(def- module-id () -> int 9223372036854775900)
+(def- comm () -> int 4611686018427388500)
+(def- gid () -> int 9223372036854775910)
+
+;; Mock object constructors store exact int keys and byte extents.
+(def- add-object ((c map) (id int) (kind sym) (arg int)) -> map
+  (map-put c 'objects (map-put (objects c) id (vec kind arg))))
+
+;; Test fixture contains three communicators for declared-subgroup checks.
+(def- initial () -> map
+  (let* ((c (add-object (make-map) (src) 'mem 4096))
+         (c (add-object c (dst) 'mem 4096))
+         (c (add-object c (module-id) 'module 0))
+         (c (add-object c (comm) 'comm 0))
+         (c (add-object c (+ (comm) 1) 'comm 0)))
+    (add-object (add-object c (+ (comm) 2) 'comm 0) (+ (comm) 3) 'comm 0)))
+
+;; Exact resource identity, never signed conversion or inference from a numeric range.
+(def- kind? ((c map) (h any) (tag sym)) -> bool
+  (and (s/handle? h) (eq tag (vec-get-or (map-get-or (objects c) h (vec)) 0 nil))))
+
+;; This mock accepts only base-address accesses, and independently checks the byte range.
+(def- memory? ((c map) (h any) (n any)) -> bool
+  (let* ((o (map-get-or (objects c) h (vec))) (type (vec-get-or o 0 nil)))
+    (and (or (eq type 'mem) (eq type 'ipc) (eq type 'mapped))
+      (s/span? h n) (<= n (at o 1)))))
+
+;; The mock has exactly one compute stream; busy includes simulated comm-lane work.
+(def- active? ((c map)) -> bool (map-get-or c 'capture nil))
+(def- busy? ((c map)) -> bool (map-get-or c 'busy nil))
+(def- quiet? ((c map)) -> bool (not (or (active? c) (busy? c))))
+(def- stream? ((h any)) -> bool (equal h (stream-id)))
+
+;; Exact argument counts; unknown opcodes cannot reach the simulator.
+(def- arity ((op sym)) -> i64
+  (case op
+    ((alloc free host-alloc host-free host-device peer-capable peer-enable ipc-export ipc-close
+      capture-begin capture-abort capture-end capture-deps graph-instantiate graph-destroy exec-destroy
+      event-create event-destroy group-close group-abort module-unload transport-drop transport-unlink os-error os-abort) 1)
+    ((stream-drain graph-launch capture-deps-set os-final) 2)
+    ((zero event-record ipc-open peer-device multicast-add os-stage os-publish os-reduce os-republish os-consume os-retire) 3)
+    ((control-init transport-map) 4)
+    ((setup-vote collective-vote) 5)
+    (graph-wait 6)
+    ((transport-prepare graph-verify) 7)
+    (nccl-collective 10)
+    (else -1)))
+
+;; Per-driver allocation uses different full-width keys, monotonically increasing.
+(def- allocate ((c map) (kind sym) (arg int)) -> s/DriverReply
+  (let* ((p (map-get-or c 'next 9223372036855824384))
+         (next (map-put (add-object c p kind arg) 'next (+ p 10485760))))
+    (s/make-DriverReply 0 p next)))
+
+;; Remove a resource only after the caller proved both kinds of stream idle.
+(def- drop-object ((c map) (p int)) -> s/DriverReply
+  (let ((links (map-get-or c 'links (make-map))))
+    (s/make-DriverReply 0 nil (map-put (map-put c 'links (map-del links p)) 'objects
+      (remove-aliases (map-del (objects c) p) (map-get-or links p nil))))))
+
+;; Host aliases and transport maps are owned by their acquisition handle.
+(def- alias-object ((c map) (owner int) (id int)) -> map
+  (let ((links (map-get-or c 'links (make-map))))
+    (map-put c 'links (map-put links owner (cons id (map-get-or links owner nil))))))
+
+;; Releasing an owner also drops its mapped aliases, in the driver.
+(def- remove-aliases ((os map) (ids list)) -> map
+  (if (null ids) os (remove-aliases (map-del os (car ids)) (cdr ids))))
+
+;; Validation errors are observable, and unlike injected CUDA faults never mutate resources.
+(def- deny ((c map)) -> s/DriverReply (s/make-DriverReply -90 nil c))
+(def- ok ((c map)) -> s/DriverReply (s/make-DriverReply 0 nil c))
+
+;; Distinct synthetic 64-byte IPC handles. The mocked mapping address is unrelated.
+(def- token () -> str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+;; Loopback setup exchange, with independently generated records for remote ranks.
+(def- votes ((c map) (w i64) (phase int) (row vec) (i i64) (xs vec)) -> vec
+  (if (= i w) xs
+    (let* ((remote (not (= i (at row 1))))
+           (fail (and remote (= phase (map-get-or c 'no-phase 0)) (= (at row 2) (map-get-or c 'no-tr 0))))
+           (bad (if remote (map-get-or c 'bad-field -1) -1))
+           (bad-rank (or (= bad 1) (and remote (= phase (map-get-or c 'bad-vote 0)))))
+           (members (map-get-or c 'members (vec 10 11 12)))
+           (r (if remote (vec (if (= bad 0) 0 827544399) (if bad-rank (+ 1 i) i)
+                            (if (= bad 2) 17 (at row 2)) (if (= bad 3) 42 (at row 3)) (not fail)
+                            (if (= bad 5) 99 (at members i)) (if (= bad 6) "truncated" (token))) row)))
+      (votes c w phase row (fx+ i 1) (vec-push xs r)))))
+
+;; Each mock rank sees a uniform row set; the remote proposal may differ from its own.
+(def- collective-rows ((local vec) (peer vec) (w i64) (rank int) (i i64) (rows vec)) -> vec
+  (if (= w i) rows
+    (collective-rows local peer w rank (fx+ i 1) (vec-push rows (if (= i rank) local peer)))))
+
+;; Local project tests use power-of-two aligned allocations; validate the peer table independently.
+(def- peer-memory? ((c map) (ks list) (m map) (n int)) -> bool
+  (or (null ks) (and (memory? c (map-get m (car ks)) n) (peer-memory? c (cdr ks) m n))))
+
+;; Every phase carries the same exact driver arguments and uses the same device epoch.
+(def- oneshot ((c map) (op sym) (a vec)) -> s/DriverReply
+  (let* ((z (at a 1)) (pl (at a 2)) (previous (map-get-or c 'phase nil))
+         (phase (case op (os-stage 0) (os-publish 1) (os-reduce 2) (os-republish 3) (os-consume 4) (else 5)))
+         (mode (at pl 8)) (p2p (= 2 (at z 0))) (peers (at z 4))
+         (required (case op (os-stage nil) (os-publish 0) (os-reduce 1) (os-republish 2)
+                     (os-consume (if (= mode 2) 3 1)) (else 4))))
+    (if (and (stream? (at a 0)) (= 14 (len z)) (= 10 (len pl))
+          (memory? c (at z 1) (+ (at z 6) 1024)) (memory? c (at z 2) 256) (kind? c (at z 3) 'mapped)
+          (if (= (at z 0) 4) (memory? c (at z 13) (+ (at z 6) 1024)) (= (at z 13) 0))
+          (or (not p2p) (and (= (map-len peers) (at z 11))
+                            (peer-memory? c (map-keys peers) peers (+ (at z 6) 1024))))
+          (memory? c (at pl 1) (at pl 3)) (memory? c (at pl 2) (at pl 4))
+          (or (not (or (= phase 2) (= phase 3))) (= mode 2)) (equal required previous)
+          (or (= phase 0) (equal a (map-get-or c 'plan nil))))
+      (let* ((c (map-put (map-put (map-put c 'phase (if (= phase 5) nil phase)) 'plan a) 'busy (not (active? c))))
+             (done (and (= phase 5) (not (active? c))))
+             (wait (if (not (= (map-get-or c 'os-word 0) 0)) (/ (at z 12) 1000000) (map-get-or c 'peer-late-ms 0))))
+        ;; The simulated device completes normally and leaves a sticky error word.
+        (ok (if done (map-put c 'remaining-ms wait) c)))
+      (deny c))))
+
+;; Graph objects capture live event dependencies; the engine owns event lifetime.
+(def- graph-call ((c map) (op sym) (a vec)) -> s/DriverReply
+  (let ((x (at a 0)))
+    (case op
+      (capture-begin (if (and (stream? x) (quiet? c)) (ok (map-put c 'capture t)) (deny c)))
+      (capture-abort (if (and (stream? x) (active? c)) (ok (map-put (map-put c 'capture nil) 'phase nil)) (deny c)))
+      (capture-end (if (and (stream? x) (active? c) (null (map-get-or c 'phase nil)))
+                     (allocate (map-put c 'capture nil) 'raw 0) (deny c)))
+      (graph-instantiate (if (and (quiet? c) (kind? c x 'raw)) (allocate c 'exec x) (deny c)))
+      (graph-launch (if (and (kind? c x 'exec) (stream? (at a 1)) (not (active? c)))
+                      (ok (map-put (map-put c 'busy t) 'batch (+ 1 (map-get-or c 'batch 0)))) (deny c)))
+      (graph-wait (if (and (stream? x) (not (active? c)) (busy? c))
+                    (ok (map-put (map-put (map-put c 'busy nil) 'batch 0) 'batches
+                          (cons (map-get-or c 'batch 0) (map-get-or c 'batches nil)))) (deny c)))
+      (graph-verify
+        (let ((peer (map-get-or c 'peer-graph-header a)))
+          (cond
+            ((not (and (stream? x) (quiet? c) (kind? c (at a 1) 'comm) (member (at a 3) '(-1 20 21 22)))) (deny c))
+            ((or (= -1 (at a 3)) (= -1 (at peer 3))) (s/make-DriverReply 0 'ok-no c))
+            ((or (not (equal a peer)) (not (= (at a 5) (map-get-or c 'peer-graph-hash (at a 5)))))
+              (s/make-DriverReply -88 nil c))
+            (t (s/make-DriverReply 0 'ok-yes c)))))
+      (capture-deps (if (and (stream? x) (active? c))
+                      (let* ((i (map-get-or c 'dep-index 0)) (deps (map-get-or c 'deps (vec)))
+                             (next (map-put c 'dep-index (fx+ i 1))))
+                        (if (map-get-or c 'anchors nil)
+                          (s/make-DriverReply 0 (vec-get-or deps i (vec 9223372036854776140)) next)
+                          (s/make-DriverReply 801 nil next))) (deny c)))
+      (capture-deps-set (if (and (stream? x) (active? c) (tip-nodes? (at a 1) 0))
+                          (ok c) (deny c)))
+      (event-create (if (and (active? c) (= x 2)) (allocate c 'event 0) (deny c)))
+      (event-record (if (and (stream? x) (active? c) (kind? c (at a 1) 'event) (= 1 (at a 2))) (ok c) (deny c)))
+      (else (deny c)))))
+
+;; Independently validate dependency-edit handles, including a two-tip rejoin.
+(def- tip-nodes? ((xs any) (i i64)) -> bool
+  (and (vecp xs) (> (len xs) 0) (<= (len xs) 66)
+    (or (= i (len xs)) (and (s/handle? (at xs i)) (tip-nodes? xs (fx+ i 1))))))
+
+;; Model timeout and poll behavior without a wall clock or sleeps.
+(def- drain-call ((c map) (a vec)) -> s/DriverReply
+  (let ((wait (at a 1)))
+    (cond
+      ((not (and (stream? (at a 0)) (not (active? c)) (>= wait 0))) (deny c))
+      ((and (busy? c) (or (= wait 0) (< wait (map-get-or c 'remaining-ms 0)))) (s/make-DriverReply 600 nil c))
+      (t (ok (map-put (map-put c 'busy nil) 'remaining-ms 0))))))
+
+;; Model real ownership of separate unicast and multicast VAs.
+(def- map-transport ((c map) (a vec)) -> s/DriverReply
+  (let* ((h (at a 0)) (n (at a 2)) (nonce (at a 3))
+         (prep (map-get-or c 'prepared (make-map))) (record (map-get-or prep h (vec 0 0 0)))
+         (tr (at record 0)))
+    (if (not (and (quiet? c) (kind? c h 'transport) (equal (at a 1) (token))
+               (s/handle? n) (= n (at record 1)) (= nonce (at record 2)))) (deny c)
+      (let* ((x (allocate c 'mapped n)) (uc (s/driverreply-value x))
+             (next (alias-object (s/driverreply-cookie x) h uc)))
+        (if (not (= tr 4)) (s/make-DriverReply 0 (vec uc 0) next)
+          (let* ((y (allocate next 'mapped n)) (mc (s/driverreply-value y)))
+            (s/make-DriverReply 0 (vec uc mc) (alias-object (s/driverreply-cookie y) h mc))))))))
+
+;; CUDA, NCCL and transport primitives simulate resource and busy-stream semantics.
+(def- apply-op ((c map) (op sym) (a vec)) -> s/DriverReply
+  (let ((x (at a 0)))
+    (case op
+      ((capture-begin capture-abort capture-end capture-deps capture-deps-set graph-instantiate graph-launch graph-wait
+        graph-verify event-create event-record) (graph-call c op a))
+      ((os-stage os-publish os-reduce os-republish os-consume os-retire) (oneshot c op a))
+      ((free ipc-close host-free graph-destroy exec-destroy event-destroy module-unload group-close transport-drop)
+        (let ((tag (case op (free 'mem) (ipc-close 'ipc) (host-free 'host) (graph-destroy 'raw) (exec-destroy 'exec)
+                     (event-destroy 'event) (module-unload 'module) (group-close 'comm) (else 'transport))))
+          (if (and (quiet? c) (kind? c x tag)) (drop-object c x) (deny c))))
+      (group-abort (if (and (kind? c x 'comm) (not (active? c))) (drop-object (map-put c 'remaining-ms 0) x) (deny c)))
+      ((alloc host-alloc) (if (and (not (active? c)) (s/handle? x))
+                            (allocate c (if (eq op 'alloc) 'mem 'host) x) (deny c)))
+      (host-device (if (and (not (active? c)) (kind? c x 'host))
+                     (let* ((r (allocate c 'mapped 4096)) (p (s/driverreply-value r)))
+                       (s/make-DriverReply 0 p (alias-object (s/driverreply-cookie r) x p))) (deny c)))
+      (stream-drain (drain-call c a))
+      (os-error (if (and (quiet? c) (kind? c x 'host) (member (caar (cdr (trace c))) '(stream-drain graph-wait os-error)))
+                  (s/make-DriverReply 0 (map-get-or (map-get-or c 'os-words (make-map)) x (map-get-or c 'os-word 0)) c) (deny c)))
+      (os-abort (if (and (not (active? c)) (kind? c x 'host)) (ok (map-put c 'os-aborted t)) (deny c)))
+      ((zero control-init)
+        (if (and (stream? x) (not (active? c))
+              (if (eq op 'zero) (memory? c (at a 1) (at a 2))
+                (and (memory? c (at a 1) 256) (kind? c (at a 2) 'host) (= 1 (at a 3)))))
+          (ok (map-put c 'busy t)) (deny c)))
+      (ipc-export (if (and (quiet? c) (kind? c x 'mem)) (s/make-DriverReply 0 (token) c) (deny c)))
+      (ipc-open (if (and (quiet? c) (equal x (token)) (s/handle? (at a 1)) (= (at a 2) 1))
+                  (allocate c 'ipc (at a 1)) (deny c)))
+      (peer-device (let* ((i (at a 1)) (ms (map-get-or c 'members (vec 10 11 12))))
+                     (if (and (quiet? c) (kind? c x 'comm) (< i (len ms)) (= (at a 2) (at ms i)))
+                       (s/make-DriverReply 0 (map-get-or c 'ordinal (- 3 i)) c) (deny c))))
+      (peer-capable (if (and (quiet? c) (>= x 0) (< x 8))
+                      (s/make-DriverReply 0 (not (map-get-or c 'no-peer nil)) c) (deny c)))
+      (peer-enable (if (and (quiet? c) (>= x 0) (< x 8)) (s/make-DriverReply 704 nil c) (deny c)))
+      (setup-vote (let ((w (at a 2)) (phase (at a 3)) (row (at a 4)))
+                    (if (and (not (active? c)) (stream? x) (kind? c (at a 1) 'comm) (<= 2 w) (<= w 8)
+                          (<= 1 phase) (<= phase 3) (= 7 (len row)) (<= 0 (at row 1)) (< (at row 1) w))
+                      (s/make-DriverReply 0 (votes c w phase row 0 (vec)) (map-put c 'busy nil)) (deny c))))
+      (collective-vote
+        (let* ((w (at a 2)) (local (at a 4)) (peer (map-get-or c 'peer-proposal local)))
+          (if (and (quiet? c) (stream? x) (kind? c (at a 1) 'comm) (> w 1) (> (at a 3) 0) (vecp local))
+            (s/make-DriverReply 0 (collective-rows local peer w (map-get-or c 'rank 0) 0 (vec)) c) (deny c))))
+      (transport-prepare
+        (let ((n (at a 5)) (nonce (at a 6)))
+          (if (and (not (active? c)) (or (= x 1) (= x 4)) (s/handle? n)
+                (if (= x 1) (and (> nonce 0) (<= (+ nonce 8) n)) (= nonce 0)))
+            (let* ((r (allocate c 'transport n)) (h (s/driverreply-value r)) (next (s/driverreply-cookie r))
+                   (prep (map-get-or next 'prepared (make-map))))
+              (s/make-DriverReply 0 (vec h (token)) (map-put next 'prepared (map-put prep h (vec x n nonce))))) (deny c))))
+      ((transport-unlink multicast-add) (if (and (quiet? c) (kind? c x 'transport)) (ok c) (deny c)))
+      (transport-map (map-transport c a))
+      (os-final (if (and (stream? x) (active? c) (memory? c (at (at a 1) 1) 1)) (ok c) (deny c)))
+      (nccl-collective
+        (if (and (stream? x) (kind? c (at a 1) 'comm) (member (at a 2) '(1 2 3 4 8))
+              (memory? c (at a 3) (at a 5)) (memory? c (at a 4) (at a 6)) (> (at a 7) 0))
+          (ok (map-put (map-put c 'busy (not (active? c))) 'remaining-ms (map-get-or c 'peer-late-ms 0))) (deny c)))
+      (else (deny c)))))
+
+;; Scoped fault fires at an exact driver call, not at an engine command.
+(impl (s/DistOneshotGraphDriver Mock !pure)
+  (def driver-call ((m Mock) (cookie map) (op sym) (args vec)) -> s/DriverReply
+    (let* ((c (map-put cookie 'trace (cons (cons op args) (trace cookie))))
+           (fault (map-get-or c 'fault (vec))) (target (and (= (len fault) 3) (eq op (at fault 0)))))
+      (cond
+        ((or (not (Mock-strict m)) (map-get-or c 'poison nil) (not (= (arity op) (len args)))) (deny c))
+        ((and target (= 1 (at fault 1)))
+          (let* ((rc (at fault 2))
+                 (c (if (or (member rc '(3 4 46 201 214 700 709 710 714 715 719 803 810 911))
+                          (member op '(stream-drain graph-wait capture-abort))) (map-put c 'poison t) c)))
+            (s/make-DriverReply rc 0 (map-del c 'fault))))
+        (t (apply-op (if target (map-put c 'fault (vec op (- (at fault 1) 1) (at fault 2))) c) op args))))))
+
+;; Take a fixed prefix from the most recent driver calls.
+(def- take ((n i64) (xs list)) -> list
+  (if (or (= n 0) (null xs)) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+
+;; Project values from the ordered driver trace.
+(def- project ((f (fn (any) any)) (xs list)) -> list
+  (if (null xs) nil (cons (f (car xs)) (project f (cdr xs)))))
+
+;; Count an evaluated list of checks without widening individual results.
+(def- count-results ((xs (list i64)) (n i64)) -> i64
+  (if (null xs) n (count-results (cdr xs) (fx+ n (car xs)))))
+
+;; Each form is evaluated once; on failure the assertion prints its exact label.
+(defmacro count-checks (&rest forms)
+  `(count-results (list ,@forms) 0))
+
+;; All assertions give a named failure for mutation tests.
+(def- check ((name str) (good bool)) -> i64 !io
+  (if good 1 (error (cat "CHECK FAILED: " name))))
+
+;; Closed concrete fixture driver used through the effect-polymorphic API.
+(def- mock () -> (dyn (s/DistOneshotGraphDriver !pure))
+  (pack-dyn (s/DistOneshotGraphDriver !pure) (make-Mock t)))
+
+;; Scenario commands are checked immediately and return only the new state.
+(def- cmd ((st s/Engine) (op sym) (a vec)) -> s/Step (g/execute (mock) st op a))
+(def- go ((st s/Engine) (op sym) (a vec)) -> s/Engine
+  (let ((r (cmd st op a)))
+    (if (= 0 (s/step-rc r)) (s/step-state r)
+      (error (cat "command failed: " (str op) " rc=" (str (s/step-rc r)) " calls=" (str (trace (s/engine-cookie (s/step-state r)))))))))
+
+;; Stable baseline, optionally with a ready negotiated channel.
+(def- fixture ((mask int) (two int) (extra map)) -> s/Engine
+  (let* ((c (map-merge (initial) extra))
+         (st (s/open-engine (stream-id) c (map-get-or extra 'os-marks nil) (map-get-or extra 'launch-wait 1000))))
+    (if st
+      (let* ((st (go st 'group_attach (vec 0 (comm) (map-get-or extra 'rank 0) (map-get-or extra 'members (vec 10 11 12))
+                                       t 99 (map-get-or extra 'limit 65536) mask two (map-get-or extra 'timeout 3000))))
+             (st (go st 'buffer_attach (vec 101 (src) 4096 0 32)))
+             (st (go st 'buffer_attach (vec 102 (dst) 4096 0 32))))
+        (if (= mask 0) st (go st 'channel_setup (vec 0 (map-get-or extra 'prefer 1)))))
+      (error "test fixture failed to open"))))
+
+;; A recoverable fake driver failure can be installed without replacing engine state.
+(def- fault ((st s/Engine) (op sym) (n int) (rc int)) -> s/Engine
+  (s/engine-with-cookie st (map-put (s/engine-cookie st) 'fault (vec op n rc))))
+
+;; Count driver operations and inspect the exact vector without narrowing it.
+(def- calls ((st s/Engine) (op sym)) -> list
+  (select-calls (trace (s/engine-cookie st)) op nil))
+(def- select-calls ((xs list) (op sym) (acc list)) -> list
+  (if (null xs) acc (select-calls (cdr xs) op (if (eq (caar xs) op) (cons (cdar xs) acc) acc))))
+
+;; Normal capture, then verified replay/free with pins retained until destruction.
+(def- graph-fixture ((mask int) (two int) (extra map)) -> s/Engine
+  (let* ((st (fixture mask two extra)) (a (go st 'cgraph_begin (vec (gid) 0)))
+         (b (go a 'dist_allreduce (vec 0 17 101 102 'sum))))
+    (go b 'cgraph_end (vec))))
+
+;; Counts parity and teardown invariants on the NCCL path.
+(def- basic-checks () -> i64 !io
+  (let* ((st (graph-fixture 0 0 (make-map)))
+         (ng (map-get (s/engine-graphs st) (gid)))
+         (blocked (cmd st 'buffer_free (vec 101)))
+         (after (go st 'cgraph_run_many (vec (gid) 3 1)))
+         (free (go after 'cgraph_free (vec (gid))))
+         (off (go free 'buffer_free (vec 101)))
+         (x (car (calls after 'nccl-collective)))
+         (v (calls after 'graph-verify)))
+    (count-checks (check "both wide tensor pointers and communicator unchanged" (and (= (src) (at x 3)) (= (dst) (at x 4)) (= (comm) (at x 1))))
+      (check "graph handle and stream unchanged" (equal (car (calls after 'graph-launch)) (vec (s/graph-exec ng) (stream-id))))
+      (check "driver exec above 2^63" (> (s/graph-exec ng) 9223372036854775808))
+      (check "free blocked by graph pin" (and (= (s/step-rc blocked) (s/pinned)) (equal (trace (s/engine-cookie st)) (trace (s/engine-cookie (s/step-state blocked))))))
+      (check "three NCCL graph waits" (= 3 (len (calls after 'graph-wait))))
+      (check "capture run commit opcodes and sequences" (equal (project (lambda (v) (list (at v 3) (at v 4))) v) '((21 0) (20 1) (22 2))))
+      (check "destroy ordering" (equal (project (lambda (x) (car x)) (take 5 (trace (s/engine-cookie free))))
+                                   '(event-destroy event-destroy graph-destroy exec-destroy stream-drain)))
+      (check "confirmed destroy releases pins" (not (has (s/engine-buffers off) 101)))
+      (check "native schedule FNV vector" (= 791125182688970963 (s/hash-record 0 0 1 2 3 0 0 0 0 0))))))
+
+;; Cover each collective opcode, read/write shape and native slot/raw metadata path.
+(def- collective-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map)))
+         (st (go st 'buffer_attach (vec 103 (dst) 4096 0 96)))
+         (st (go st 'buffer_attach (vec 104 (src) 4096 0 96)))
+         (st (go st 'buffer_attach (vec 105 (dst) 4096 0 10)))
+         (gath (go st 'dist_allgather (vec 0 1 101 103)))
+         (scat (go gath 'dist_reducescatter (vec 0 2 104 102 'max)))
+         (bc (go scat 'dist_broadcast (vec 0 3 101 102 2)))
+         (raw (go bc 'dist_allgather_ptr (vec 0 4 (src) (dst) 32 0)))
+         (multi (go raw 'dist_allreduce_multi (vec 0 5 101 102 'sum (vec 12 19))))
+         (v (calls multi 'nccl-collective)))
+    (count-checks (check "all five enqueue opcodes" (equal (project (lambda (x) (at x 2)) v) '(2 3 4 2 8)))
+      (check "gather multiplies output and scatter divides count" (and (= (at (car v) 6) 384) (= (at (cadr v) 5) 384) (= (at (cadr v) 7) 32)))
+      (check "uneven reduce scatter refused" (= (s/step-rc (cmd st 'dist_reducescatter (vec 0 0 101 105 'sum))) (s/invalid)))
+      (check "wrong output shape refused" (= (s/step-rc (cmd st 'dist_allgather (vec 0 0 101 102))) (s/invalid)))
+      (check "bad root refused" (= (s/step-rc (cmd st 'dist_broadcast (vec 0 0 101 102 3))) (s/invalid)))
+      (check "bad reduction refused" (= (s/step-rc (cmd st 'dist_allreduce (vec 0 0 101 102 'min))) (s/invalid)))
+      (check "bad multi padding refused" (= (s/step-rc (cmd st 'dist_allreduce_multi (vec 0 0 101 102 'sum (vec 12 21)))) (s/invalid)))
+      (check "zero pointers and handles rejected" (and (not (s/open-engine 0 (make-map) nil 0))
+        (= (s/step-rc (cmd st 'buffer_attach (vec 0 (src) 4096 0 32))) (s/invalid))
+        (= (s/step-rc (cmd st 'dist_allreduce_ptr (vec 0 0 0 (dst) 1 0 0))) (s/invalid))))
+      (check "half open u64 range and non-wrapping raw pointers" (and (s/span? 18446744073709551615 1)
+        (not (s/span? 18446744073709551615 2))
+        (= (s/step-rc (cmd st 'dist_allgather_ptr (vec 0 0 (src) 18446744073709551608 3 0))) (s/invalid)))))))
+
+;; P2P setup order, shared bytes, and all three staged one-shot operations.
+(def- oneshot-checks () -> i64 !io
+  (let* ((st (fixture 2 0 (make-map)))
+         (channel (map-get (s/engine-channels st) 0))
+         (st (go st 'buffer_attach (vec 103 (dst) 4096 0 96)))
+         (st (go st 'buffer_attach (vec 104 (src) 4096 0 96)))
+         (reduce (go st 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (p (go reduce 'dist_allgather (vec 0 2 101 103)))
+         (p (go p 'dist_reducescatter (vec 0 3 104 102 'max)))
+         (os (graph-fixture 2 0 (map-put (make-map) 'anchors t)))
+         (os (go os 'cgraph_run_many (vec (gid) 33 1)))
+         (host (graph-fixture 1 64 (make-map)))
+         (mm (graph-fixture 4 0 (make-map)))
+         (fallback (fixture 3 0 (map-put (map-put (make-map) 'no-phase 3) 'no-tr 2)))
+         (closed (go p 'channel_close (vec 0))))
+    (count-checks (check "IPC maps keyed by rank, no open of self" (and (= 3 (map-len (s/channel-peers channel))) (= 2 (len (calls st 'ipc-open)))))
+      (check "704 accepted for both peer accesses" (and (= 2 (len (calls st 'peer-enable))) (= 0 (s/engine-cause st))))
+      (check "agreement, staging, drain and device status order" (equal (project (lambda (x) (car x)) (take 7 (trace (s/engine-cookie reduce))))
+        '(os-error stream-drain os-retire os-consume os-publish os-stage collective-vote)))
+      (check "only AllReduce stages; AllGather and ReduceScatter run NCCL with a ready channel"
+        (and (equal (project (lambda (v) (at (at v 2) 0)) (calls p 'os-stage)) '(1))
+          (equal (project (lambda (v) (at v 2)) (calls p 'nccl-collective)) '(2 3))))
+      (check "IPC and wide source reach the driver unchanged" (let ((a (car (calls p 'os-stage))))
+        (and (> (map-get (at (at a 1) 4) 1) 9223372036854775808) (= (at (at a 2) 1) (src)) (= (at (at a 2) 2) (dst)))))
+      (check "self-clocked replay batches to 32" (and (= 33 (len (calls os 'graph-launch))) (= 2 (len (calls os 'graph-wait)))))
+      (check "anchored final barrier" (and (= 1 (len (calls os 'os-final))) (= 2 (len (calls os 'capture-deps-set)))
+        (= 2 (len (calls os 'graph-verify)))))
+      (check "host two-shot second phase" (and (= 1 (len (calls host 'os-reduce))) (= 1 (len (calls host 'os-republish)))
+        (= 1 (len (calls host 'transport-unlink)))))
+      (check "multicast three vote phases" (and (equal (project (lambda (a) (at a 3)) (calls mm 'setup-vote)) '(1 2 3))
+        (= 1 (len (calls mm 'multicast-add))) (= 1 (len (calls mm 'transport-map)))))
+      (check "mapping rejection completes votes before fallback" (and (= 1 (s/channel-transport (map-get (s/engine-channels fallback) 0)))
+        (= 4 (len (calls fallback 'setup-vote))) (= 2 (len (calls fallback 'ipc-close)))))
+      (check "channel close disposes mapped peers once" (and (not (has (s/engine-channels closed) 0)) (= 2 (len (calls closed 'ipc-close))))))))
+
+;; Check faults in graph capture/instantiate/replay and in the drain itself.
+(def- failure-checks () -> i64 !io
+  (let* ((plain (fixture 0 0 (make-map)))
+         (cap (go plain 'cgraph_begin (vec (gid) 0)))
+         (rec (cmd (fault cap 'nccl-collective 1 1) 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (ab (s/step-state rec))
+         (mark-fail (cmd (fault cap 'event-record 2 2) 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (ended (cmd (s/step-state mark-fail) 'cgraph_end (vec)))
+         (recorded (go cap 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (ins (cmd (fault recorded 'graph-instantiate 1 2) 'cgraph_end (vec)))
+         (st (go recorded 'cgraph_end (vec)))
+         (second (cmd (fault st 'graph-launch 2 2) 'cgraph_run (vec (gid) 3)))
+         (dr (cmd (fault st 'stream-drain 1 2) 'cgraph_free (vec (gid))))
+         (join-result (cmd (fault st 'graph-wait 1 2) 'cgraph_run (vec (gid))))
+         (destroy (cmd (fault st 'graph-destroy 1 2) 'cgraph_free (vec (gid))))
+         (stuck (cmd (fault recorded 'capture-abort 1 2) 'cgraph_abort (vec)))
+         (next (s/step-state second))
+         (again (cmd next 'cgraph_free (vec (gid))))
+         (st1 (go plain 'buffer_alloc (vec 55 128 0 32)))
+         (st1 (go st1 'module_attach (vec (module-id))))
+         (st1 (fault st1 'stream-drain 1 2))
+         (bf (cmd st1 'buffer_free (vec 55)))
+         (ul (cmd (s/step-state bf) 'module_unload (vec (module-id)))))
+    (count-checks (check "failed enqueue has no post mark" (and (= 1 (s/step-rc rec)) (= 1 (len (calls ab 'event-record)))))
+      (check "captured NCCL enqueue error closes capture but preserves the group for END" (and (not (active? (s/engine-cookie ab)))
+        (equal (project (lambda (x) (car x)) (take 3 (trace (s/engine-cookie ab))))
+          '(event-destroy event-destroy capture-abort))
+        (s/engine-pending ab) (s/live-group ab 0) (= (s/rejected) (s/step-rc (cmd ab 'dist_allreduce (vec 0 2 101 102 'sum))))))
+      (check "aborted END votes no exactly once" (let* ((st (s/step-state ended)) (v (calls st 'graph-verify)))
+        (and (= (s/step-rc ended) (s/rejected)) (= 1 (len v)) (= -1 (at (car v) 3)) (not (s/engine-pending st)))))
+      (check "instantiate failure votes no and disposes raw" (and (= 2 (s/step-rc ins))
+        (= -1 (at (car (calls (s/step-state ins) 'graph-verify)) 3)) (= 1 (len (calls (s/step-state ins) 'graph-destroy)))))
+      (check "failed launch after a pass aborts and drains without poisoning" (and (= (s/step-rc second) 2) (= 0 (s/engine-cause next))
+        (= 2 (len (calls next 'graph-launch))) (eq (caar (trace (s/engine-cookie next))) 'stream-drain)))
+      (check "clean launch failure permits graph free after drain" (and (= (s/step-rc again) 0)
+        (= 1 (len (calls (s/step-state again) 'exec-destroy)))) )
+      (check "failed stream drain quarantines graph and pins" (and (= (s/step-rc dr) (s/poisoned))
+        (= 1 (s/buffer-pins (map-get (s/engine-buffers (s/step-state dr)) 101)))
+        (null (calls (s/step-state dr) 'exec-destroy))))
+      (check "failed replay join quarantines without abort teardown" (and (= (s/step-rc join-result) (s/poisoned))
+        (null (calls (s/step-state join-result) 'group-abort)) (null (calls (s/step-state join-result) 'exec-destroy))))
+      (check "raw graph destroy error retains pins and events" (and (= (s/step-rc destroy) (s/poisoned))
+        (= 1 (s/buffer-pins (map-get (s/engine-buffers (s/step-state destroy)) 101)))
+        (null (calls (s/step-state destroy) 'event-destroy))))
+      (check "failed capture abort quarantines while capturing" (and (= (s/step-rc stuck) (s/poisoned))
+        (= (gid) (s/engine-capture (s/step-state stuck))) (null (calls (s/step-state stuck) 'event-destroy))))
+      (check "no frees or unloads after drain failure" (and (= (s/step-rc bf) (s/poisoned)) (= (s/step-rc ul) (s/poisoned))
+        (null (calls (s/step-state ul) 'free)) (null (calls (s/step-state ul) 'module-unload)))))))
+
+;; All fatal codes flow through the same boundary and prevent cleanup, including mid-capture.
+(def- fatal-checks ((xs list)) -> i64 !io
+  (if (null xs) 0
+    (let* ((rc (car xs)) (base (fixture 0 0 (make-map)))
+           (cap (go base 'cgraph_begin (vec (gid) 0)))
+           (r (cmd (fault cap 'event-record 1 rc) 'dist_allreduce (vec 0 0 101 102 'sum)))
+           (st (s/step-state r)) (later (cmd st 'cgraph_abort (vec))))
+      (fx+ (check (cat "fatal driver status " (str rc)) (and (= (s/step-rc r) (s/poisoned)) (= rc (s/engine-cause st))
+             (= (s/step-rc later) (s/poisoned)) (eq (caar (trace (s/engine-cookie st))) 'event-record)
+             (equal (trace (s/engine-cookie st)) (trace (s/engine-cookie (s/step-state later))))))
+        (fatal-checks (cdr xs))))))
+
+;; Strict negative controls exercise the driver directly, not engine validation.
+(def- refuses? ((c map) (op sym) (args vec)) -> bool
+  (= -90 (s/driverreply-status (s/driver-call (mock) c op args))))
+
+;; Mock must catch each prohibited cleanup and invalid CUDA/NCCL call independently.
+(def- strict-checks () -> i64 !io
+  (let* ((c (initial)) (busy (map-put c 'busy t)) (cap (map-put c 'capture t))
+         (poison (map-put c 'poison t)) (edge (add-object c 18446744073709551608 'mem 16))
+         (r (s/driver-call (mock) c 'free (vec (src)))))
+    (count-checks (check "strict mock: unknown and wrong arity" (and (refuses? c 'something (vec)) (refuses? c 'free (vec (src) 0))))
+      (check "strict mock: zero and dead graph handles" (and (refuses? c 'free (vec 0)) (refuses? c 'graph-launch (vec (gid) (stream-id)))))
+      (check "strict mock: tensor overrun and wrapped device span" (and
+        (refuses? c 'nccl-collective (vec (stream-id) (comm) 1 (src) (dst) 4097 4 1 0 0))
+        (refuses? edge 'nccl-collective (vec (stream-id) (comm) 1 18446744073709551608 (dst) 12 4 1 0 0))))
+      (check "strict mock: free after poison or during capture" (and (refuses? poison 'free (vec (src))) (refuses? cap 'free (vec (src)))))
+      (check "strict mock: free and unload require idle" (and (refuses? busy 'free (vec (src))) (refuses? busy 'module-unload (vec (module-id)))))
+      (check "strict mock: double free refused" (and (= 0 (s/driverreply-status r)) (refuses? (s/driverreply-cookie r) 'free (vec (src))))))))
+
+;; Capture validates group containment, rejection rendezvous, and recycled generations.
+(def- group-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map)))
+         (st (go st 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100)))
+         (st (go st 'group_attach (vec 2 (+ (comm) 2) 0 (vec 10 13) t 99 0 0 0 200)))
+         (decl (go st 'cgraph_begin (vec (gid) 0)))
+         (sub (go decl 'dist_allreduce (vec 1 0 101 102 'sum)))
+         (sub (go sub 'cgraph_end (vec)))
+         (run (go sub 'cgraph_run (vec (gid))))
+         (limit (cmd sub 'cgraph_run (vec (gid) 4097)))
+         (async (cmd sub 'cgraph_run (vec (gid) 1 0)))
+         (bad-sub (cmd decl 'dist_allreduce (vec 2 0 101 102 'sum)))
+         (ind (go st 'cgraph_begin (vec (gid))))
+         (ind (go ind 'dist_allreduce (vec 0 0 101 102 'sum)))
+         (mixed (cmd ind 'dist_allreduce (vec 1 0 101 102 'sum)))
+         (closed (go sub 'group_close (vec 1)))
+         (closed (go closed 'group_attach (vec 1 (+ (comm) 3) 0 (vec 10 11) t 99 0 0 0 100)))
+         (stale (cmd closed 'cgraph_run (vec (gid))))
+         (first (cmd (fault sub 'graph-launch 1 2) 'cgraph_run (vec (gid))))
+         (reattach (cmd (s/step-state first) 'group_attach (vec 1 (+ (comm) 2) 0 (vec 10 11) t 99 0 0 0 100))))
+    (count-checks (check "subgroup capture verifies and commits only on containing group" (let ((xs (calls run 'graph-verify)))
+        (and (equal (project (lambda (x) (at x 3)) xs) '(21 20 22))
+             (equal (project (lambda (x) (at x 1)) xs) (list (comm) (comm) (comm))))))
+      (check "out-of-group capture refuses and aborts" (and (= (s/step-rc bad-sub) (s/invalid))
+        (= 1 (len (calls (s/step-state bad-sub) 'capture-abort))) (null (calls (s/step-state bad-sub) 'nccl-collective))))
+      (check "undeclared capture cannot mix groups" (and (= (s/step-rc mixed) (s/invalid))
+        (= 1 (len (calls (s/step-state mixed) 'nccl-collective)))))
+      (check "recycled group generation never launches stale graph" (and (= (s/step-rc stale) (s/rejected))
+        (null (calls (s/step-state stale) 'graph-launch))))
+      (check "repeat ceiling rejects before launch" (and (= (s/step-rc limit) (s/rejected)) (null (calls (s/step-state limit) 'graph-launch))))
+      (check "distributed async replay rejects before launch" (and (= (s/step-rc async) (s/rejected)) (null (calls (s/step-state async) 'graph-launch))))
+      (check "first failed launch aborts every participating group and drains" (and (= 2 (s/step-rc first))
+        (= 2 (len (calls (s/step-state first) 'group-abort))) (eq (caar (trace (s/engine-cookie (s/step-state first)))) 'stream-drain)))
+      (check "aborted group cannot be recycled without close" (= (s/step-rc reattach) (s/invalid))))))
+
+;; Replay marks, schedule mismatches, and resource-return faults are not happy-path defaults.
+(def- boundary-checks () -> i64 !io
+  (let* ((base (fixture 0 0 (map-put (make-map) 'anchors t)))
+         (cfg (go base 'dist_graph_marks (vec 0 2)))
+         (start (go cfg 'cgraph_begin (vec (gid) 0)))
+         (rec (go start 'dist_allreduce (vec 0 3 101 102 'sum)))
+         (sparse (go rec 'cgraph_end (vec)))
+         (reattach (cmd (fault rec 'capture-deps-set 2 2) 'cgraph_end (vec)))
+         (failed-end (cmd (fault rec 'capture-end 1 901) 'cgraph_end (vec)))
+         (mismatch (cmd (fault rec 'graph-verify 1 -88) 'cgraph_end (vec)))
+         (zero-alloc (cmd (fault base 'alloc 1 0) 'buffer_alloc (vec 55 128 0 32)))
+         (zero-exec (cmd (fault rec 'graph-instantiate 1 0) 'cgraph_end (vec)))
+         (during (cmd rec 'buffer_free (vec 101)))
+         (setup-during (cmd rec 'channel_setup (vec 0 1)))
+         (neg (go base 'group_agree (vec 0 0 t 99 65536 2 0)))
+         (neg (go neg 'dist_oneshot (vec 0 1 'host)))
+         (neg (go neg 'dist_twoshot (vec 0 1048577)))
+         (ng (s/live-group neg 0))
+         (st (fixture 0 0 (map-put (make-map) 'bad-vote 1)))
+         (st (go st 'group_agree (vec 0 0 t 99 65536 2 0)))
+         (invalid-vote (cmd st 'channel_setup (vec 0 1)))
+         (alloc-fail (cmd (fault neg 'alloc 1 2) 'channel_setup (vec 0 1))))
+    (count-checks (check "sparse only records the anchored tail" (and (= 1 (len (calls sparse 'event-record)))
+        (= 2 (len (calls sparse 'capture-deps-set))) (s/graph-sparse (map-get (s/engine-graphs sparse) (gid)))))
+      (check "failed branch rejoin aborts and votes no" (and (= 2 (s/step-rc reattach))
+        (= 1 (len (calls (s/step-state reattach) 'capture-abort)))
+        (= -1 (at (car (calls (s/step-state reattach) 'graph-verify)) 3))))
+      (check "failed capture END joins rejection in same command" (let ((calls (calls (s/step-state failed-end) 'graph-verify)))
+        (and (= 901 (s/step-rc failed-end)) (= 1 (len calls))
+          (= -1 (at (car calls) 3)) (not (s/engine-pending (s/step-state failed-end))))))
+      (check "schedule mismatch destroys both graph handles" (and (= -88 (s/step-rc mismatch))
+        (= 1 (len (calls (s/step-state mismatch) 'graph-destroy))) (= 1 (len (calls (s/step-state mismatch) 'exec-destroy)))
+        (not (has (s/engine-graphs (s/step-state mismatch)) (gid)))))
+      (check "successful allocator returning null quarantines" (and (= (s/step-rc zero-alloc) (s/poisoned))
+        (= (s/engine-cause (s/step-state zero-alloc)) (s/bad-driver))))
+      (check "successful instantiate returning null never destroys after poison" (and (= (s/step-rc zero-exec) (s/poisoned))
+        (null (calls (s/step-state zero-exec) 'graph-destroy))))
+      (check "free and channel setup refuse capture with no driver calls" (and (= (s/step-rc during) (s/capturing))
+        (= (s/step-rc setup-during) (s/capturing)) (null (calls (s/step-state setup-during) 'alloc)) (null (calls (s/step-state during) 'free))))
+      (check "local requests do not overwrite negotiated transport" (and ng (= 2 (s/group-mask ng)) (= 65536 (s/group-limit ng))
+        (equal (s/group-os-request ng) (vec 1 1)) (= 1048577 (s/group-two-request ng))))
+      (check "malformed setup records never open IPC mappings" (and (= (s/step-rc invalid-vote) (s/unsupported))
+        (null (calls (s/step-state invalid-vote) 'ipc-open)) (= 2 (len (calls (s/step-state invalid-vote) 'setup-vote)))))
+      (check "local setup allocation failure still votes twice" (and (= (s/step-rc alloc-fail) (s/unsupported))
+        (equal (project (lambda (x) (at (at x 4) 4)) (calls (s/step-state alloc-fail) 'setup-vote)) '(nil nil)))))))
+
+;; Independent graphs, prior successful replay, and failure within device phases.
+(def- ownership-checks () -> i64 !io
+  (let* ((st (graph-fixture 0 0 (make-map)))
+         (id2 (+ (gid) 1))
+         (rec (go st 'cgraph_begin (vec id2 0)))
+         (rec (go rec 'dist_allreduce (vec 0 2 101 102 'sum)))
+         (rec (go rec 'dist_allreduce (vec 0 3 101 102 'sum)))
+         (dag (go rec 'cgraph_end (vec)))
+         (free (go dag 'cgraph_free (vec id2)))
+         (past (go free 'cgraph_run (vec (gid))))
+         (r (cmd (fault past 'graph-launch 1 2) 'cgraph_run (vec (gid))))
+         (poison (s/step-state r))
+         (direct (s/call-driver (mock) poison 'stream-drain (vec (stream-id) 0)))
+         (control (cmd poison 'dist_ts_cap (vec 12)))
+         (cleanup (s/release (mock) rec (list (cons 'free (vec (src))))))
+         (os (fixture 2 0 (make-map)))
+         (os (go os 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11 12) t 99 65536 2 0 3000)))
+         (second (go os 'channel_setup (vec 1 1)))
+         (broken (cmd (fault second 'os-publish 1 2) 'dist_allreduce (vec 0 0 101 102 'sum)))
+         (bad (s/step-state broken))
+         (abort (go rec 'cgraph_abort (vec)))
+         (pending (cmd abort 'channel_setup (vec 0 1))))
+    (count-checks (check "pins deduplicate per graph but count across graphs" (and
+        (= 2 (s/buffer-pins (map-get (s/engine-buffers dag) 101)))
+        (= 1 (s/buffer-pins (map-get (s/engine-buffers free) 101)))))
+      (check "failed replay after previous successful command aborts the group" (and (= (s/step-rc r) 2)
+        (= 1 (len (calls poison 'group-abort))) (= 0 (s/engine-cause poison))))
+      (check "clean failure leaves central boundary usable" (= (s/step-rc direct) 0))
+      (check "clean failure leaves host-only settings usable" (and (= (s/step-rc control) 0)
+        (= (s/engine-cap (s/step-state control)) 12)))
+      (check "central release guard blocks capture" (and (= (s/step-rc cleanup) (s/capturing))
+        (equal (trace (s/engine-cookie rec)) (trace (s/engine-cookie (s/step-state cleanup))))))
+      (check "peer device access cached across groups" (and (= 2 (len (calls second 'peer-enable))) (= 4 (len (calls second 'ipc-open)))))
+      (check "a partial one-shot launch cannot consume or fall back to NCCL" (and (= (s/step-rc broken) (s/poisoned))
+        (= 1 (len (calls bad 'os-stage))) (null (calls bad 'os-consume)) (null (calls bad 'nccl-collective))
+        (eq (caar (trace (s/engine-cookie bad))) 'os-publish)))
+      (check "no setup traffic while capture rejection waits for END" (and (= (s/step-rc pending) (s/rejected))
+        (equal (trace (s/engine-cookie abort)) (trace (s/engine-cookie (s/step-state pending)))))))))
+
+;; Recent driver operations, newest first, for strict ordering assertions.
+(def- recent ((st s/Engine) (n i64)) -> list
+  (project car (take n (trace (s/engine-cookie st)))))
+
+;; A cleanly aborted group cannot enqueue again, but does not poison the session.
+(def- group-faulted? ((st s/Engine)) -> bool
+  (let* ((r (cmd st 'dist_allreduce (vec 0 9 101 102 'sum))) (next (s/step-state r)))
+    (and (= 0 (s/engine-cause st)) (not (s/live-group st 0)) (= (s/stale) (s/step-rc r))
+      (equal (s/engine-cookie st) (s/engine-cookie next)))))
+
+;; Leave a kernel timeout word despite successful stream completion, then test read failure separately.
+(def- eager-failure-checks () -> i64 !io
+  (let* ((a (vec 0 8 101 102 'sum)) (nc (fixture 0 0 (make-map)))
+         (os (fixture 2 0 (make-map)))
+         (dead-peer (cmd (fixture 2 0 (map-put (make-map) 'os-word 2)) 'dist_allreduce a))
+         (word (s/step-state dead-peer))
+         (read-fail (cmd (fault os 'os-error 1 29) 'dist_allreduce a))
+         (read-state (s/step-state read-fail))
+         (fatal-read (cmd (fault os 'os-error 1 700) 'dist_allreduce a))
+         (nk (cmd (fault nc 'nccl-collective 1 3000) 'dist_allreduce a))
+         (nk-state (s/step-state nk))
+         (other (go nk-state 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100)))
+         (other (go other 'dist_allreduce (vec 1 0 101 102 'sum)))
+         (timed (cmd (fixture 0 0 (map-put (make-map) 'peer-late-ms 15000)) 'dist_allreduce a))
+         (lost-vote (cmd (fault os 'collective-vote 1 3000) 'dist_allreduce a))
+         (ab-fail (cmd (fault (fixture 2 0 (map-put (make-map) 'os-word 2)) 'os-abort 1 29) 'dist_allreduce a))
+         (bad-word (cmd (fixture 2 0 (map-put (make-map) 'os-word -1)) 'dist_allreduce a))
+         (host (go (fixture 1 64 (make-map)) 'dist_allreduce a)))
+    (count-checks
+      (check "kernel timeout word survives successful drain and fails eager AllReduce"
+        (and (= (s/device-error) (s/step-rc dead-peer)) (= 2 (s/step-value dead-peer))
+          (equal (recent word 6) '(stream-drain group-abort os-abort os-error stream-drain os-retire))
+          (group-faulted? word) (map-get-or (s/engine-cookie word) 'os-aborted nil)))
+      (check "failed error-word read also aborts the group and channel"
+        (and (= 29 (s/step-rc read-fail)) (equal (recent read-state 4) '(stream-drain group-abort os-abort os-error))
+          (group-faulted? read-state)))
+      (check "invalid error-word value fails closed" (and (= (s/bad-driver) (s/step-rc bad-word)) (group-faulted? (s/step-state bad-word))))
+      (check "fatal error-word read makes no later driver call" (and (= (s/poisoned) (s/step-rc fatal-read))
+        (= 700 (s/engine-cause (s/step-state fatal-read))) (equal (recent (s/step-state fatal-read) 1) '(os-error))))
+      (check "ordinary NCCL enqueue error aborts before draining and blocks reuse"
+        (and (= 3000 (s/step-rc nk)) (group-faulted? nk-state)
+          (equal (recent nk-state 3) '(stream-drain group-abort nccl-collective)) (= 2 (len (calls other 'nccl-collective)))))
+      (check "NCCL completion timeout aborts and drains the affected group"
+        (and (= 600 (s/step-rc timed)) (group-faulted? (s/step-state timed))
+          (equal (recent (s/step-state timed) 4) '(stream-drain group-abort stream-drain nccl-collective))))
+      (check "failed eager exchange aborts without payload launch"
+        (and (= 3000 (s/step-rc lost-vote)) (group-faulted? (s/step-state lost-vote))
+          (null (calls (s/step-state lost-vote) 'os-stage)) (null (calls (s/step-state lost-vote) 'nccl-collective))))
+      (check "failed channel abort still retires NCCL and quarantines the session"
+        (and (= (s/poisoned) (s/step-rc ab-fail)) (= 29 (s/engine-cause (s/step-state ab-fail)))
+          (equal (recent (s/step-state ab-fail) 2) '(group-abort os-abort))))
+      (check "two-shot eager completion also reads the error word"
+        (equal (recent host 5) '(os-error stream-drain os-retire os-consume os-republish))))))
+
+;; Busy zero-wait is a query; configured group deadlines govern actual execution.
+(def- wait-checks () -> i64 !io
+  (let* ((a (vec 0 8 101 102 'sum)) (d (vec))
+         (plain (fixture 0 0 (make-map)))
+         (busy (s/engine-with-cookie plain (map-put (s/engine-cookie plain) 'busy t)))
+         (poll (cmd busy 'dist_graph_drain d)) (still (s/step-state poll))
+         (join (cmd still 'dist_graph_drain (vec 1)))
+         (then (cmd (s/step-state join) 'dist_allreduce a))
+         (fatal (cmd (fault busy 'stream-drain 1 700) 'dist_graph_drain (vec 0)))
+         (unready (s/engine-with-cookie busy (map-put (s/engine-cookie busy) 'remaining-ms 10)))
+         (expired (cmd unready 'dist_graph_drain (vec 1)))
+         (late (map-put (map-put (make-map) 'peer-late-ms 15000) 'timeout 60000))
+         (slow-nc (go (fixture 0 0 late) 'dist_allreduce a))
+         (slow-os (go (fixture 2 0 late) 'dist_allreduce a))
+         (default (map-put (make-map) 'timeout 0))
+         (st (go (fixture 0 0 default) 'dist_allreduce a))
+         (os (go (fixture 2 0 default) 'dist_allreduce a))
+         (cap (graph-fixture 0 0 default))
+         (marks (s/graph-marks (map-get (s/engine-graphs cap) (gid)))))
+    (count-checks
+      (check "zero-wait busy is nonfatal, does not claim readiness, and later work succeeds"
+        (and (= 0 (s/step-rc poll)) (= 1 (s/step-value poll)) (= 0 (s/engine-cause still)) (busy? (s/engine-cookie still))
+          (= 0 (s/step-rc join)) (= 0 (s/step-value join)) (= 0 (s/step-rc then))))
+      (check "fatal CUDA status is not a busy poll" (and (= (s/poisoned) (s/step-rc fatal)) (= 700 (s/engine-cause (s/step-state fatal)))))
+      (check "positive wait expiry reports healthy work as draining" (and (= 0 (s/step-rc expired)) (= 1 (s/step-value expired)) (= 0 (s/engine-cause (s/step-state expired)))))
+      (check "simulated 15s-late NCCL peer succeeds with 60s timeout" (and (= 60000 (at (car (calls slow-nc 'stream-drain)) 1))
+        (= 1 (len (calls slow-nc 'collective-vote))) (= 60000 (at (car (calls slow-nc 'collective-vote)) 3))))
+      (check "simulated 15s-late one-shot peer succeeds with 60s timeout and device grace"
+        (and (= 62000 (at (cadr (calls slow-os 'stream-drain)) 1)) (= 61000000000 (at (at (car (calls slow-os 'os-stage)) 1) 12))))
+      (check "native default is 5000ms, including replay marks and one-shot deadline input"
+        (and (= 5000 (at (car (calls st 'stream-drain)) 1)) (= 5000 (at (car marks) 4))
+          (= 6000000000 (at (at (car (calls os 'os-stage)) 1) 12)))))))
+
+;; Simulate different local ranks and replay the same gathered choices to both.
+(def- proposal ((seq int) (mode int) (transport int)) -> vec
+  (vec seq 1 32 0 0 (vec) mode transport 0))
+
+;; Only change remote vote inputs, retaining local allocations and state.
+(def- peer-votes ((st s/Engine) (p vec)) -> s/Engine
+  (s/engine-with-cookie st (map-put (s/engine-cookie st) 'peer-proposal p)))
+
+;; Divergence refuses without launching, and preserves the communicator for a matching retry.
+(def- refused-mode? ((r s/Step) (mode int) (tr int)) -> bool
+  (let* ((next (s/step-state r)) (v (calls next 'collective-vote)))
+    (and (= (s/rejected) (s/step-rc r)) (= 1 (len v)) (equal (at (car v) 4) (proposal 1 mode tr))
+      (s/live-group next 0) (null (calls next 'os-stage)) (null (calls next 'nccl-collective)))))
+
+;; Exercise alignment and close mismatches in both directions, including slot and raw paths.
+(def- agreement-checks () -> i64 !io
+  (let* ((ms (vec 10 11)) (base (map-put (make-map) 'members ms))
+         (rank0 (fixture 2 0 base)) (rank1 (fixture 2 0 (map-put base 'rank 1)))
+         ;; Raw reduction ABI puts reduction before raw count and dtype.
+         (aligned (vec 0 1 (src) (dst) 'sum 32 0))
+         (unaligned (vec 0 1 (+ (src) 8) (dst) 'sum 32 0))
+         (unaligned-out (vec 0 1 (src) (+ (dst) 8) 'sum 32 0))
+         (peer-nc (proposal 1 0 0)) (peer-os (proposal 1 1 2))
+         (short (cmd (peer-votes rank0 peer-nc) 'dist_allreduce_ptr aligned))
+         (odd-in (cmd (peer-votes rank1 peer-os) 'dist_allreduce_ptr unaligned))
+         (odd-out (cmd (peer-votes rank1 peer-os) 'dist_allreduce_ptr unaligned-out))
+         (closed (go rank1 'channel_close (vec 0)))
+         (miss (cmd (peer-votes closed peer-os) 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (retry (go (peer-votes (s/step-state short) peer-os) 'dist_allreduce_ptr aligned))
+         (nccl (go (peer-votes closed peer-nc) 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (mismatch (cmd (peer-votes rank0 (proposal 2 1 2)) 'dist_allreduce_ptr aligned))
+         (tr-split (cmd (peer-votes rank0 (proposal 1 1 4)) 'dist_allreduce_ptr aligned))
+         (neg (cmd (peer-votes rank0 (vec)) 'dist_allreduce_ptr aligned))
+         (invalid (cmd rank0 'dist_allreduce_ptr (vec 0 1 0 (dst) 'sum 32 0)))
+         (malformed (cmd (fault rank0 'collective-vote 1 0) 'dist_allreduce_ptr aligned)))
+    (count-checks
+      (check "unaligned source or destination and aligned peer both reject transport mismatch"
+        (and (refused-mode? short 1 2) (refused-mode? odd-in 0 0) (refused-mode? odd-out 0 0)))
+      (check "independently closed rank and ready peer both reject without launching"
+        (and (refused-mode? short 1 2) (refused-mode? miss 0 0)))
+      (check "unanimous one-shot and unanimous NCCL each run normally"
+        (and (= 1 (len (calls retry 'os-stage))) (= 1 (len (calls nccl 'nccl-collective)))
+          (null (calls retry 'nccl-collective)) (null (calls nccl 'os-stage))))
+      (check "wrong sequence and differing one-shot transport reject before payload"
+        (and (refused-mode? mismatch 1 2) (refused-mode? tr-split 1 2)))
+      (check "local invalid plan votes no and remote invalid plan rejects before launch"
+        (and (refused-mode? neg 1 2) (= (s/invalid) (s/step-rc invalid))
+          (equal (at (car (calls (s/step-state invalid) 'collective-vote)) 4) (vec))))
+      (check "malformed transport exchange does not authorize payload" (refused-mode? malformed 1 2)))))
+
+;; Begin/abort before a group is selected must not create a peer rendezvous.
+(def- capture-recovery-checks () -> i64 !io
+  (let* ((a (vec 0 3 101 102 'sum)) (st (fixture 0 0 (make-map)))
+         (bad (cmd st 'cgraph_begin (vec (gid) 15)))
+         (abort (cmd (s/step-state bad) 'cgraph_abort (vec)))
+         (after (cmd (s/step-state abort) 'dist_allreduce a))
+         (local (go st 'cgraph_begin (vec (gid))))
+         (local (go local 'cgraph_abort (vec)))
+         (begin-fail (cmd (fault st 'capture-begin 1 2) 'cgraph_begin (vec (gid))))
+         (decl-fail (cmd (fault st 'capture-begin 1 2) 'cgraph_begin (vec (gid) 0)))
+         (decl (s/step-state decl-fail)) (joined (cmd decl 'cgraph_end (vec)))
+         (marks (fixture 0 0 (map-put (make-map) 'os-marks t)))
+         (cfg (cmd marks 'dist_graph_marks (vec 0 2)))
+         (marks (go (s/step-state cfg) 'cgraph_begin (vec (gid) 0)))
+         (marks (go marks 'dist_allreduce a))
+         (disabled (fixture 0 0 (map-put (make-map) 'launch-wait 0))))
+    (count-checks
+      (check "nonexistent group begin refuses collectives without driver traffic"
+        (and (= (s/stale) (s/step-rc bad)) (equal (s/engine-cookie st) (s/engine-cookie (s/step-state bad)))
+          (= 0 (s/step-rc abort)) (s/engine-pending (s/step-state abort))
+          (= (s/rejected) (s/step-rc after)) (null (calls (s/step-state after) 'nccl-collective))))
+      (check "abort of empty local capture owes no END and accepts next collective"
+        (and (not (s/engine-pending local)) (= 0 (s/step-rc (cmd local 'dist_allreduce a)))))
+      (check "failed local capture-begin owes no END and accepts next collective"
+        (and (= 2 (s/step-rc begin-fail)) (not (s/engine-pending (s/step-state begin-fail)))
+          (= 0 (s/step-rc (cmd (s/step-state begin-fail) 'dist_allreduce a)))))
+      (check "driver failure on live declared begin still votes no at END"
+        (and (= 2 (s/step-rc decl-fail)) (equal (s/engine-pending decl) (vec 0 0))
+          (= (s/rejected) (s/step-rc joined)) (= -1 (at (car (calls (s/step-state joined) 'graph-verify)) 3))))
+      (check "one-shot debugging marks disable NCCL mark sparsification"
+        (and (= 1 (s/step-value cfg)) (= 2 (len (calls marks 'event-record)))
+          (not (s/graph-sparse (map-get (s/engine-graphs marks) (gid))))))
+      (check "disabled launch wait also forces effective mark stride to one"
+        (= 1 (s/step-value (cmd disabled 'dist_graph_marks (vec 0 3))))))))
+
+;; A closed group's recorded graph still owns the channel until the final destroy.
+(def- retirement-checks () -> i64 !io
+  (let* ((a (vec 0 17 101 102 'sum)) (st (graph-fixture 2 0 (make-map))) (id2 (+ (gid) 1))
+         (st (go st 'module_attach (vec (module-id))))
+         (over (go (go (go st 'cgraph_begin (vec id2 0)) 'dist_allreduce a) 'cgraph_end (vec)))
+         (ready (cmd over 'channel_close (vec 0)))
+         (closed (go over 'group_close (vec 0)))
+         (blocked (cmd closed 'module_unload (vec (module-id))))
+         (stale (cmd closed 'cgraph_run (vec id2)))
+         (args (vec 0 (+ (comm) 1) 0 (vec 10 11 12) t 99 65536 2 0 3000))
+         (one (go closed 'cgraph_free (vec (gid))))
+         (early (cmd one 'group_attach args))
+         (last (go one 'cgraph_free (vec id2)))
+         (new (go (go last 'group_attach args) 'channel_setup (vec 0 1)))
+         (nc (go (graph-fixture 0 0 (make-map)) 'group_close (vec 0)))
+         (nc (go (go nc 'group_attach args) 'channel_setup (vec 0 1)))
+         (nc-reclosed (go nc 'group_close (vec 0))))
+    (count-checks
+      (check "explicit channel close and module unload respect graph pins"
+        (and (= (s/pinned) (s/step-rc ready)) (= (s/pinned) (s/step-rc blocked))
+          (null (calls (s/step-state ready) 'ipc-close)) (null (calls (s/step-state blocked) 'module-unload))))
+      (check "group close invalidates replay without releasing graph-owned IPC"
+        (and (= (s/stale) (s/step-rc stale)) (null (calls (s/step-state stale) 'graph-launch))
+          (null (calls closed 'ipc-close)) (has (s/engine-channels closed) 0)))
+      (check "first of two frees retains deferred channel and group slot"
+        (and (= (s/invalid) (s/step-rc early)) (has (s/engine-channels one) 0) (null (calls one 'ipc-close))))
+      (check "last graph destroys executable before disposing channel and releases the id"
+        (and (= 2 (len (calls last 'ipc-close))) (not (has (s/engine-channels last) 0))
+          (equal (recent last 8) '(free host-free free ipc-close ipc-close stream-drain graph-destroy exec-destroy))
+          (= 1 (s/group-gen (map-get (s/engine-groups new) 0)))
+          (not (= (s/channel-host (map-get (s/engine-channels closed) 0))
+                  (s/channel-host (map-get (s/engine-channels new) 0))))))
+      (check "an old NCCL-only graph does not pin a recycled group's channel"
+        (and (has (s/engine-graphs nc-reclosed) (gid)) (not (has (s/engine-channels nc-reclosed) 0))
+          (= 2 (len (calls nc-reclosed 'ipc-close))))))))
+
+;; Exact C layout fields, including an input just past a 256-byte slot boundary.
+(def- descriptor-geometry ((st s/Engine)) -> vec
+  (let ((d (at (car (calls st 'os-stage)) 1)))
+    (vec (at d 0) (at d 5) (at d 6) (at d 7) (at d 8) (at d 9) (at d 10) (at d 11) (at d 12))))
+
+;; Check independently computed native layout and distinct mapping ownership.
+(def- geometry-checks () -> i64 !io
+  (let* ((x (map-put (make-map) 'limit 257)) (a (vec 0 0 101 102 'sum))
+         (h (go (fixture 1 64 x) 'dist_allreduce a))
+         (p (go (fixture 2 0 x) 'dist_allreduce a))
+         (mm (go (fixture 4 0 x) 'dist_allreduce a))
+         (hc (car (calls h 'transport-map))) (hp (car (calls h 'transport-prepare)))
+         (mc (map-get (s/engine-channels mm) 0)) (md (at (car (calls mm 'os-stage)) 1))
+         (pc (car (calls p 'ipc-open)))
+         (mm-free (go mm 'channel_close (vec 0)))
+         (b (map-put (s/engine-cookie p) 'busy t))
+         (p-free (go (s/engine-with-cookie p b) 'channel_close (vec 0))))
+    (count-checks
+      (check "exact host geometry: both parities, reduced chunks, flags and timeout"
+        (equal (descriptor-geometry h) (vec 1 512 3072 256 19456 20992 0 3 4000000000)))
+      (check "host prepare and map carry exact nonce offset and total extent"
+        (and (= 32768 (at hp 5)) (= 29184 (at hp 6)) (= 32768 (at hc 2)) (= 29184 (at hc 3))))
+      (check "exact P2P geometry and local peer ordinal translation"
+        (and (equal (descriptor-geometry p) (vec 2 512 3072 0 0 0 0 3 4000000000)) (= 19456 (at pc 1))
+          (equal (calls p 'peer-enable) (list (vec 2) (vec 1)))))
+      (check "exact multimem geometry, distinct unicast and multicast kernel addresses"
+        (and (equal (descriptor-geometry mm) (vec 4 512 1024 0 0 0 0 3 4000000000))
+          (= 2048 (at (car (calls mm 'transport-map)) 2)) (= 1024 (at (car (calls mm 'multicast-add)) 2))
+          (= (s/channel-region mc) (at md 1)) (= (s/channel-multicast mc) (at md 13))
+          (not (= (at md 1) (at md 13))) (not (has (objects (s/engine-cookie mm-free)) (at md 1)))
+          (not (has (objects (s/engine-cookie mm-free)) (at md 13)))))
+      (check "closing a busy channel joins before releasing IPC"
+        (and (not (busy? (s/engine-cookie p-free))) (equal (recent p-free 6)
+          '(free host-free free ipc-close ipc-close stream-drain)))))))
+
+;; Eligibility edge cases use the real selector, with exact raw addresses and bytes.
+(def- eligibility-checks () -> i64 !io
+  (let* ((p (fixture 2 0 (map-put (make-map) 'limit 256))) (m (fixture 4 0 (make-map)))
+         (h (fixture 1 64 (make-map))) (w2 (fixture 1 64 (map-put (make-map) 'members (vec 10 11))))
+         (none (fixture 0 0 (make-map))) (a (src)) (b (dst))
+         (packed (go p 'dist_allreduce_multi (vec 0 1 101 102 'sum (vec 12 19)))))
+    (count-checks
+      (check "size is positive, inclusive at channel limit and refused above it"
+        (and (= 0 (ch/channel-mode p 0 1 0 0 a b 0 3)) (= 1 (ch/channel-mode p 0 1 0 0 a b 256 3))
+          (= 0 (ch/channel-mode p 0 1 0 0 a b 257 3)) (= 0 (ch/channel-mode none 0 1 0 0 a b 128 3))))
+      (check "dtype gates allow f32/bf16 only and reject mean"
+        (and (= 1 (ch/channel-mode p 0 1 8 2 a b 128 3)) (= 0 (ch/channel-mode p 0 1 1 0 a b 128 3))
+          (= 0 (ch/channel-mode p 0 1 0 1 a b 128 3)) (= 2 (s/dtype-width 8))))
+      (check "multimem permits bf16 max and f32 sum but not f32 max"
+        (and (= 1 (ch/channel-mode m 0 1 8 2 a b 128 3)) (= 1 (ch/channel-mode m 0 1 0 0 a b 128 3))
+          (= 0 (ch/channel-mode m 0 1 0 2 a b 128 3))))
+      (check "host two-shot needs crossover, three ranks, and whole 16-byte vectors"
+        (and (= 1 (ch/channel-mode h 0 1 0 0 a b 63 3)) (= 2 (ch/channel-mode h 0 1 0 0 a b 64 3))
+          (= 1 (ch/channel-mode h 0 1 0 0 a b 68 3)) (= 1 (ch/channel-mode w2 0 1 0 0 a b 64 2))))
+      (check "packed multi uses the one-shot reduction kernel"
+        (and (= 1 (len (calls packed 'os-stage))) (null (calls packed 'nccl-collective)))))))
+
+;; One setup veto must not publish a region, including malformed magic/tag/identity.
+(def- bad-setup-checks ((fields list)) -> i64 !io
+  (if (null fields) 0
+    (let* ((field (car fields)) (p (fixture 0 0 (map-put (make-map) 'bad-field field)))
+           (p (go p 'group_agree (vec 0 0 t 99 65536 2 0)))
+           (r (cmd p 'channel_setup (vec 0 1))) (st (s/step-state r)))
+      (fx+ (check (cat "bad setup vote field " (str field) " never authorizes an IPC open")
+             (and (= (s/unsupported) (s/step-rc r)) (null (calls st 'ipc-open))
+               (equal (project (lambda (a) (at a 3)) (calls st 'setup-vote)) '(1 3))))
+        (bad-setup-checks (cdr fields))))))
+
+;; Check multicast rejection, fallback cap, setup constraints and device visibility.
+(def- setup-checks () -> i64 !io
+  (let* ((veto (map-put (map-put (map-put (make-map) 'limit 131072) 'no-phase 1) 'no-tr 4))
+         (h (fixture 5 0 veto))
+         (pref (fixture 3 0 (map-put (make-map) 'prefer 0))) (p (fixture 3 0 (make-map)))
+         (large (fixture 0 0 (map-put (make-map) 'members (vec 10 11 12 13 14 15 16 17 18))))
+         (large (go large 'group_agree (vec 0 0 t 99 65536 2 0)))
+         (too-many (cmd large 'channel_setup (vec 0 1)))
+         (no-peer (fixture 3 0 (map-put (make-map) 'no-peer t)))
+         (bad-ordinal (fixture 3 0 (map-put (make-map) 'ordinal -1)))
+         (remap (fixture 2 0 (map-put (make-map) 'members (vec 129 545 858))))
+         (rank1 (fixture 1 0 (map-put (make-map) 'rank 1))))
+    (count-checks
+      (check "multicast veto still joins phases 2 and 3 before fallback at 64KiB"
+        (and (equal (project (lambda (a) (at a 3)) (calls h 'setup-vote)) '(1 2 3 1 3))
+          (equal (ch/channel-info h 0) (vec 1 65536 0)) (null (calls h 'multicast-add))))
+      (check "negotiated preference orders host and P2P candidates"
+        (and (= 1 (at (ch/channel-info pref 0) 0)) (= 2 (at (ch/channel-info p 0) 0))))
+      (check "one-shot setup refuses groups above eight without adapter calls"
+        (and (= (s/unsupported) (s/step-rc too-many)) (null (calls (s/step-state too-many) 'alloc))))
+      (check "inaccessible or unmapped peer reliably vetoes P2P"
+        (and (= 1 (at (ch/channel-info no-peer 0) 0)) (= 1 (at (ch/channel-info bad-ordinal 0) 0))
+          (null (calls no-peer 'peer-enable)) (null (calls bad-ordinal 'peer-capable))))
+      (check "global IDs never reach CUDA device ordinal operations"
+        (and (equal (project (lambda (a) (at a 2)) (calls remap 'peer-device)) '(545 858))
+          (equal (calls remap 'peer-capable) (list (vec 2) (vec 1)))))
+      (check "host segment name is unlinked by rank zero only" (null (calls rank1 'transport-unlink)))
+      (bad-setup-checks '(0 1 2 3 5 6)))))
+
+;; Extract wire hashes for END and RUN without depending on graph resource IDs.
+(def- verify-hashes ((st s/Engine)) -> list
+  (project (lambda (a) (at a 5)) (calls st 'graph-verify)))
+
+;; Only the verification group's transport kind participates in the C record hash.
+(def- subgroup-hash ((enabled bool)) -> int
+  (let* ((st (fixture 0 0 (make-map)))
+         (st (go st 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11 12) t 99 65536 2 0 3000)))
+         (st (if enabled (go st 'channel_setup (vec 1 1)) st))
+         (st (go st 'cgraph_begin (vec (gid) 0)))
+         (st (go st 'dist_allreduce (vec 1 17 101 102 'sum))))
+    (car (verify-hashes (go st 'cgraph_end (vec))))))
+
+;; A schedule is exact wire bytes: kernel kind, two-shot cap, sizes and repeat count.
+(def- schedule-checks () -> i64 !io
+  (let* ((st (graph-fixture 2 0 (make-map))) (run (go st 'cgraph_run (vec (gid) 2)))
+         (h (go (fixture 1 64 (make-map)) 'dist_ts_cap (vec 12)))
+         (h (go (go (go h 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 0 17 101 102 'sum)) 'cgraph_end (vec)))
+         (base (go (fixture 0 0 (make-map)) 'cgraph_begin (vec (gid) 0)))
+         (m1 (go base 'dist_allreduce_multi (vec 0 17 101 102 'sum (vec 12 19))))
+         (m2 (go base 'dist_allreduce_multi (vec 0 17 101 102 'sum (vec 16 16))))
+         (wire1 (go m1 'cgraph_end (vec))) (wire2 (go m2 'cgraph_end (vec)))
+         (closed (go (fixture 2 0 (make-map)) 'channel_close (vec 0)))
+         (closed (s/engine-with-cookie closed (map-put (s/engine-cookie closed) 'peer-graph-hash (car (verify-hashes st)))))
+         (closed (go (go closed 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 0 17 101 102 'sum)))
+         (mismatch (cmd closed 'cgraph_end (vec))))
+    (count-checks
+      (check "exact one-shot final barrier and repeat hashes" (equal (verify-hashes run) '(8962637404219770586 4498006590284591768)))
+      (check "exact two-shot schedule includes block cap" (= 2562102135307599797 (car (verify-hashes h))))
+      (check "pack records hash distinct sizes even when flat count matches"
+        (and (= 1557105265844423330 (car (verify-hashes wire1))) (= 1282257356498124020 (car (verify-hashes wire2)))))
+      (check "a captured subgroup masks its transport kind exactly as C" (= (subgroup-hash t) (subgroup-hash nil)))
+      (check "capture END rejects a peer's different channel path without graph launch"
+        (and (= -88 (s/step-rc mismatch)) (null (calls (s/step-state mismatch) 'graph-launch))
+          (not (has (s/engine-graphs (s/step-state mismatch)) (gid))))))))
+
+;; A deadline kernel may join CUDA successfully but must never authorize RUN success.
+(def- r3-h1-checks () -> i64 !io
+  (let* ((st (graph-fixture 2 0 (map-put (make-map) 'os-word 2)))
+         (r (cmd st 'cgraph_run_many (vec (gid) 33))) (next (s/step-state r)))
+    (check "H1 replay checks the device error after wait before another chunk"
+      (and (= (s/device-error) (s/step-rc r)) (= 2 (s/step-value r))
+        (= 32 (len (calls next 'graph-launch))) (= 1 (len (calls next 'graph-wait)))
+        (= 1 (len (calls next 'os-error))) (= 1 (len (calls next 'os-abort)))
+        (= 1 (len (calls next 'group-abort))) (= 0 (s/engine-cause next))
+        (equal (recent next 5) '(stream-drain group-abort os-abort os-error graph-wait))
+        (has (s/engine-graphs next) (gid)) (null (calls next 'exec-destroy))))))
+
+;; Two views of one allocation transfer a deduplicated owner pin to each graph.
+(def- r3-h2-checks () -> i64 !io
+  (let* ((st (go (fixture 0 0 (make-map)) 'buffer_alloc (vec 55 256 0 64)))
+         (owner (map-get (s/engine-buffers st) 55)) (base (s/buffer-ptr owner)) (ptr (+ base 16))
+         (st (s/engine-with-cookie st (alias-object (add-object (s/engine-cookie st) ptr 'mapped 128) base ptr)))
+         (st (go st 'buffer_attach (vec 56 ptr 128 0 32)))
+         (st (go st 'buffer_attach (vec 57 ptr 128 0 32)))
+         (st (go (go (go st 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 0 0 56 57 'sum)) 'cgraph_end (vec)))
+         (id2 (+ (gid) 1))
+         (st (go (go (go st 'cgraph_begin (vec id2 0)) 'dist_allreduce (vec 0 1 56 57 'sum)) 'cgraph_end (vec)))
+         (blocked (cmd st 'buffer_free (vec 55)))
+         (one (go st 'cgraph_free (vec (gid)))) (again (cmd one 'buffer_free (vec 55)))
+         (last (go one 'cgraph_free (vec id2))) (done (cmd last 'buffer_free (vec 55))))
+    (check "H2 borrowed views pin the underlying owner once per graph"
+      (and (= (s/pinned) (s/step-rc blocked)) (= (s/pinned) (s/step-rc again))
+        (= 2 (s/buffer-pins (map-get (s/engine-buffers st) 55)))
+        (= 1 (s/buffer-pins (map-get (s/engine-buffers one) 55)))
+        (= 0 (s/step-rc done)) (null (calls (s/step-state blocked) 'free))
+        (= 1 (len (calls (s/step-state done) 'free)))))))
+
+;; Two subgroup lanes plus their verifier all participate in failure recovery.
+(def- multi-group-graph () -> s/Engine
+  (let* ((st (fixture 0 0 (make-map)))
+         (st (go st 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100)))
+         (st (go st 'group_attach (vec 2 (+ (comm) 2) 0 (vec 11 12) t 99 0 0 0 100)))
+         (st (go st 'cgraph_begin (vec (gid) 0)))
+         (st (go st 'dist_allreduce (vec 1 0 101 102 'sum)))
+         (st (go st 'dist_allreduce (vec 2 1 101 102 'sum))))
+    (go st 'cgraph_end (vec))))
+
+;; A nonfatal second launch error must abort peers, including after a prior RUN.
+(def- r3-h3-checks () -> i64 !io
+  (let* ((st (multi-group-graph)) (r (cmd (fault st 'graph-launch 2 29) 'cgraph_run (vec (gid) 3)))
+         (next (s/step-state r)) (past (go st 'cgraph_run (vec (gid))))
+         (late (cmd (fault past 'graph-launch 1 29) 'cgraph_run (vec (gid)))))
+    (check "H3 later launch failure aborts all three participants and drains"
+      (and (= 29 (s/step-rc r)) (= 0 (s/engine-cause next))
+        (= 3 (len (calls next 'group-abort))) (not (s/live-group next 0))
+        (not (s/live-group next 1)) (not (s/live-group next 2))
+        (= 2 (len (calls next 'graph-launch))) (equal (recent next 1) '(stream-drain))
+        (= 29 (s/step-rc late)) (= 3 (len (calls (s/step-state late) 'group-abort)))
+        (null (calls next 'exec-destroy))))))
+
+;; Failed headers and timeouts retire their verifier in END, pending END, RUN and COMMIT.
+(def- r3-m1-checks () -> i64 !io
+  (let* ((base (fixture 0 0 (make-map))) (cap (go base 'cgraph_begin (vec (gid) 0)))
+         (cap (go cap 'dist_allreduce (vec 0 0 101 102 'sum)))
+         (end (cmd (fault cap 'graph-verify 1 -88) 'cgraph_end (vec)))
+         (pending (go cap 'cgraph_abort (vec)))
+         (no (cmd (fault pending 'graph-verify 1 600) 'cgraph_end (vec)))
+         (st (go cap 'cgraph_end (vec)))
+         (run (cmd (fault st 'graph-verify 1 600) 'cgraph_run (vec (gid))))
+         (commit (cmd (fault st 'graph-verify 2 -88) 'cgraph_run (vec (gid)))))
+    (count-checks
+      (check "M1 failed END exchange aborts the verifier and cannot reuse it"
+        (and (= -88 (s/step-rc end)) (group-faulted? (s/step-state end))
+          (= 1 (len (calls (s/step-state end) 'group-abort)))))
+      (check "M1 pending END timeout aborts the group exactly once"
+        (and (= 600 (s/step-rc no)) (group-faulted? (s/step-state no))
+          (= 1 (len (calls (s/step-state no) 'graph-verify)))))
+      (check "M1 RUN header timeout cannot pair the next collective"
+        (and (= 600 (s/step-rc run)) (group-faulted? (s/step-state run))
+          (null (calls (s/step-state run) 'graph-launch))))
+      (check "M1 failed COMMIT aborts without advancing its sequence"
+        (and (= -88 (s/step-rc commit)) (group-faulted? (s/step-state commit))
+          (= 2 (s/group-sequence (map-get (s/engine-groups (s/step-state commit)) 0))))))))
+
+;; This exact C record uses seq=5, padded flat count=32, and sizes=(12 19).
+(def- r3-m2-checks () -> i64 !io
+  (let* ((base (go (fixture 0 0 (make-map)) 'cgraph_begin (vec (gid) 0)))
+         (st (go base 'dist_allreduce_multi (vec 0 5 101 102 'sum (vec 12 19))))
+         (mask (go base 'dist_allreduce_multi (vec 0 5 101 102 'sum (vec 4 28)))))
+    (count-checks
+      (check "M2 exact C multi-tensor record hash is 13593057383626265876"
+        (= 13593057383626265876 (s/graph-hash (map-get (s/engine-graphs st) (gid)))))
+      (check "M2 exact C multi-tensor metadata truncates to 29 bits"
+        (= 3195974751911006363 (s/graph-hash (map-get (s/engine-graphs mask) (gid))))))))
+
+;; Empty local graphs do not inherit distributed sync or repeat restrictions.
+(def- r3-m3-checks () -> i64 !io
+  (let* ((st (go (go (fixture 0 0 (make-map)) 'cgraph_begin (vec (gid))) 'cgraph_end (vec)))
+         (async (cmd st 'cgraph_run (vec (gid) 5000 0)))
+         (sync (cmd st 'cgraph_run_many (vec (gid) 5000 1))))
+    (check "M3 empty local graph runs async and 5000 synchronous repeats"
+      (and (= 0 (s/step-rc async)) (= 5000 (s/step-value async))
+        (= 5000 (len (calls (s/step-state async) 'graph-launch)))
+        (null (calls (s/step-state async) 'graph-wait))
+        (= 0 (s/step-rc sync)) (= 5000 (len (calls (s/step-state sync) 'graph-wait)))
+        (null (calls (s/step-state sync) 'graph-verify))))))
+
+;; First attempted group is remembered even when its capture negotiation is NO.
+(def- r3-m4-checks () -> i64 !io
+  (let* ((st (go (fixture 0 0 (make-map)) 'group_agree (vec 0 0 nil 99 0 0 0)))
+         (st (go st 'cgraph_begin (vec (gid))))
+         (r (cmd st 'dist_allreduce (vec 0 0 101 102 'sum)))
+         (end (cmd (s/step-state r) 'cgraph_end (vec))) (next (s/step-state end))
+         (vs (calls next 'graph-verify)))
+    (check "M4 capture-disabled first group still joins END with a negative vote"
+      (and (= (s/invalid) (s/step-rc r)) (= (s/rejected) (s/step-rc end))
+        (= 1 (len vs)) (= -1 (at (car vs) 3)) (= (comm) (at (car vs) 1))
+        (s/live-group next 0) (null (calls next 'nccl-collective))))))
+
+;; An anchored operation may only add a single new branch dependency, as in C.
+(def- r3-m5-checks () -> i64 !io
+  (let* ((node 9223372036854776140)
+         (extra (map-put (map-put (make-map) 'anchors t) 'deps
+                  (vec (vec node) (vec node) (vec node (+ node 1)))))
+         (st (go (fixture 0 0 extra) 'dist_graph_marks (vec 0 2)))
+         (st (go (go st 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 0 0 101 102 'sum)))
+         (r (cmd st 'cgraph_end (vec))) (next (s/step-state r)))
+    (check "M5 multiple anchored branch tips refuse without dropping a dependency"
+      (and (= (s/rejected) (s/step-rc r)) (= 1 (len (calls next 'capture-deps-set)))
+        (= 1 (len (calls next 'capture-abort)))
+        (= -1 (at (car (calls next 'graph-verify)) 3)) (null (calls next 'graph-instantiate))))))
+
+;; Generate the maximum supported subgroup without timing-sensitive measurements.
+(def- scale-members ((i i64) (n i64) (xs vec)) -> vec
+  (if (= i n) xs (scale-members (fx+ i 1) n (vec-push xs i))))
+
+;; Return a failed step instead of throwing, so a re-scan mutant reaches its assertion.
+(def- capture-many ((st s/Engine) (i int) (n int)) -> s/Step
+  (if (= i n) (s/make-Step st 0 nil)
+    (let ((r (cmd st 'dist_allreduce (vec 1 i 101 102 'sum))))
+      (if (= 0 (s/step-rc r)) (capture-many (s/step-state r) (+ i 1) n) r))))
+
+;; The first 65536-member check populates the per-group cache. Replacing the
+;; member vector with an out-of-parent sentinel proves later calls never read it.
+(def- r3-m6-checks () -> i64 !io
+  (let* ((ms (scale-members 0 65536 (vec)))
+         (st (fixture 0 0 (map-put (make-map) 'members ms)))
+         (st (go st 'group_attach (vec 1 (+ (comm) 1) 0 ms t 99 0 0 0 100)))
+         (st (go (go st 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 1 0 101 102 'sum)))
+         (group (map-get (s/engine-groups st) 1))
+         (short (s/make-Group (s/group-comm group) 0 0 0 (vec 65536) (s/group-member-set group)
+                  99 t 0 1 100 0 0 0 nil (vec -1 7) -1))
+         (r (capture-many (s/put-group st 1 short) 1 129)) (next (s/step-state r)))
+    (check "M6 65536-member subgroup checks once then 128 collectives use O(1) cache"
+      (and (= 0 (s/step-rc r)) (= 129 (s/graph-count (map-get (s/engine-graphs next) (gid))))
+        (= 1 (map-len (s/graph-used (map-get (s/engine-graphs next) (gid)))))
+        (= 129 (len (calls next 'nccl-collective)))))))
+
+;; Packed AllReduce retains surrounding marks but uses the same channel kernels.
+(def- r3-m7-checks () -> i64 !io
+  (let* ((p (fixture 2 0 (make-map))) (a (vec 0 5 101 102 'sum (vec 12 19)))
+         (e (go p 'dist_allreduce_multi a))
+         (cap (go p 'cgraph_begin (vec (gid) 0))) (cap (go cap 'dist_allreduce_multi a))
+         (st (go cap 'cgraph_end (vec))) (run (go st 'cgraph_run (vec (gid) 2)))
+         (h (go (fixture 1 64 (make-map)) 'dist_allreduce_multi a))
+         (mm (go (fixture 4 0 (make-map)) 'dist_allreduce_multi a)))
+    (check "M7 packed multi uses one-shot eagerly and in capture on ready channels"
+      (and (= 1 (len (calls e 'os-stage))) (= 1 (len (calls run 'os-stage)))
+        (= 2 (len (calls cap 'event-record))) (= 2 (len (calls run 'graph-wait)))
+        (= 1 (len (calls h 'os-reduce))) (= 1 (len (calls mm 'os-stage)))
+        (null (calls run 'nccl-collective)) (null (calls e 'nccl-collective))))))
+
+;; Two disjoint siblings are captured in the same order; only their ready channel differs.
+(def- sibling-graph ((ready int)) -> s/Engine
+  (let* ((st (fixture 0 0 (map-put (make-map) 'members (vec 10 11 12 13))))
+         (st (go st 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11) t 99 65536 2 0 100)))
+         (st (go st 'group_attach (vec 2 (+ (comm) 2) 0 (vec 12 13) t 99 65536 2 0 100)))
+         (st (if (or (= ready 1) (= ready 3)) (setup-sibling st 1 (vec 10 11)) st))
+         (st (if (or (= ready 2) (= ready 3)) (setup-sibling st 2 (vec 12 13)) st))
+         (st (go st 'cgraph_begin (vec (gid) 0)))
+         (st (go st 'dist_allreduce (vec 1 0 101 102 'sum)))
+         (st (go st 'dist_allreduce (vec 2 1 101 102 'sum))))
+    (go st 'cgraph_end (vec))))
+
+(def- setup-sibling ((st s/Engine) (pg int) (ms vec)) -> s/Engine
+  (go (s/engine-with-cookie st (map-put (s/engine-cookie st) 'members ms)) 'channel_setup (vec pg 1)))
+
+;; Opposite sibling channel assignments must produce identical C schedule hashes.
+(def- r3-m8-checks () -> i64 !io
+  (let* ((a (sibling-graph 1)) (b (sibling-graph 2))
+         (hash (car (verify-hashes a)))
+         (run-hash (cadr (verify-hashes (go a 'cgraph_run (vec (gid))))))
+         (peer (s/engine-with-cookie b (map-put (s/engine-cookie b) 'peer-graph-hash run-hash)))
+         (run (cmd peer 'cgraph_run (vec (gid)))))
+    (check "M8 sibling transports under a declared parent cannot mismatch END or RUN"
+      (and (= hash (car (verify-hashes b))) (= 0 (s/step-rc run))
+        (= (subgroup-hash t) (subgroup-hash nil))))))
+
+;; A nonfatal NCCL capture failure closes local capture, not its live communicator.
+(def- r3-m9-checks () -> i64 !io
+  (let* ((st (go (fixture 0 0 (make-map)) 'cgraph_begin (vec (gid))))
+         (r (cmd (fault st 'nccl-collective 1 3000) 'dist_allreduce (vec 0 0 101 102 'sum)))
+         (next (s/step-state r)) (end (cmd next 'cgraph_end (vec))) (joined (s/step-state end)))
+    (check "M9 nonfatal captured NCCL error keeps group alive and END votes NO"
+      (and (= 3000 (s/step-rc r)) (= 0 (s/engine-capture next)) (s/live-group next 0)
+        (s/engine-pending next) (null (calls next 'group-abort))
+        (= (s/rejected) (s/step-rc end)) (= 1 (len (calls joined 'graph-verify)))
+        (= -1 (at (car (calls joined 'graph-verify)) 3))
+        (= 0 (s/step-rc (cmd joined 'dist_allreduce (vec 0 1 101 102 'sum))))))))
+
+;; Positive healthy drain timeouts are status queries, not resource release proofs.
+(def- r3-m10-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map)))
+         (st (s/engine-with-cookie st (map-put (map-put (s/engine-cookie st) 'busy t) 'remaining-ms 100)))
+         (r (cmd st 'dist_graph_drain (vec 25))) (next (s/step-state r))
+         (done (cmd next 'dist_graph_drain (vec 100)))
+         (after (cmd (s/step-state done) 'dist_allreduce (vec 0 1 101 102 'sum))))
+    (check "M10 drain 25 returns draining=1 and does not poison healthy work"
+      (and (= 0 (s/step-rc r)) (= 1 (s/step-value r)) (= 0 (s/engine-cause next))
+        (busy? (s/engine-cookie next)) (= 0 (s/step-rc done)) (= 0 (s/step-value done))
+        (= 0 (s/step-rc after))))))
+
+;; Assert every boundary of the C replay batch cap, not just the number of waits.
+(def- r3-l1-batch-checks () -> i64 !io
+  (let* ((st (graph-fixture 2 0 (make-map)))
+         (a (go st 'cgraph_run (vec (gid) 31))) (b (go st 'cgraph_run (vec (gid) 32)))
+         (c (go st 'cgraph_run (vec (gid) 33))) (d (go st 'cgraph_run (vec (gid) 64)))
+         (e (go st 'cgraph_run (vec (gid) 65))))
+    (check "L1 exact replay batch boundaries 31 32 33 64 65"
+      (and (equal (reverse (map-get (s/engine-cookie a) 'batches)) '(31))
+        (equal (reverse (map-get (s/engine-cookie b) 'batches)) '(32))
+        (equal (reverse (map-get (s/engine-cookie c) 'batches)) '(32 1))
+        (equal (reverse (map-get (s/engine-cookie d) 'batches)) '(32 32))
+        (equal (reverse (map-get (s/engine-cookie e) 'batches)) '(32 32 1))))))
+
+;; A two-shot grid cap must be compared before either rank launches the payload.
+(def- r3-l1-cap-checks () -> i64 !io
+  (let* ((st (go (fixture 1 64 (make-map)) 'dist_ts_cap (vec 12)))
+         (p (vec 1 1 32 0 0 (vec) 2 1 13))
+         (r (cmd (peer-votes st p) 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (next (s/step-state r)) (vs (calls next 'collective-vote)))
+    (check "L1 eager proposal compares the two-shot cap before payload"
+      (and (= (s/rejected) (s/step-rc r)) (= 12 (at (at (car vs) 4) 8))
+        (null (calls next 'os-stage)) (not (null (s/live-group next 0)))))))
+
+;; A failed declared begin has no live verification group but still gates collectives.
+(def- r3-l2-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map)))
+         (bad (cmd st 'cgraph_begin (vec (gid) 15))) (next (s/step-state bad))
+         (r (cmd next 'dist_allreduce (vec 0 1 101 102 'sum)))
+         (again (cmd next 'cgraph_begin (vec (gid) 0)))
+         (graph (graph-fixture 0 0 (make-map)))
+         (aborted (cmd (fault graph 'graph-launch 1 29) 'cgraph_run (vec (gid))))
+         (dead (go (s/step-state aborted) 'group_attach (vec 1 (+ (comm) 1) 0 (vec 10 11 12) t 99 0 0 0 100)))
+         (decl (cmd dead 'cgraph_begin (vec (+ (gid) 1) 0)))
+         (live (cmd (s/step-state decl) 'dist_allreduce (vec 1 1 101 102 'sum)))
+         (restart (cmd (s/step-state decl) 'cgraph_begin (vec (+ (gid) 1) 1))))
+    (check "L2 dead declared group refuses collectives until the next begin"
+      (and (= (s/stale) (s/step-rc bad)) (= (s/rejected) (s/step-rc r))
+        (equal (s/engine-cookie next) (s/engine-cookie (s/step-state r)))
+        (= 0 (s/step-rc again)) (not (s/engine-pending (s/step-state again)))
+        (= (s/stale) (s/step-rc decl)) (= (s/rejected) (s/step-rc live))
+        (equal (s/engine-cookie (s/step-state decl)) (s/engine-cookie (s/step-state live)))
+        (= 0 (s/step-rc restart)) (not (s/engine-pending (s/step-state restart)))))))
+
+;; The documented peer-refusal and failed-wait rules are executable at the seam.
+(def- r3-l3-checks () -> i64 !io
+  (let* ((st (graph-fixture 0 0 (make-map)))
+         (wait (cmd (fault st 'graph-wait 1 29) 'cgraph_run (vec (gid))))
+         (next (s/step-state wait)) (after (cmd next 'cgraph_free (vec (gid))))
+         (peer (cmd (peer-votes (fixture 2 0 (make-map)) (vec)) 'dist_allreduce (vec 0 1 101 102 'sum))))
+    (count-checks
+      (check "L3 failed graph-wait quarantines without any subsequent driver call"
+        (and (= (s/poisoned) (s/step-rc wait)) (= 29 (s/engine-cause next))
+          (= (s/poisoned) (s/step-rc after)) (equal (recent next 1) '(graph-wait))
+          (equal (s/engine-cookie next) (s/engine-cookie (s/step-state after)))
+          (has (s/engine-graphs next) (gid))))
+      (check "L3 refused peer cannot authorize a payload or abort a joined exchange"
+        (and (= (s/rejected) (s/step-rc peer)) (s/live-group (s/step-state peer) 0)
+          (null (calls (s/step-state peer) 'os-stage)) (null (calls (s/step-state peer) 'group-abort)))))))
+
+;; Two IDs may not alias the same live or retired communicator handle.
+(def- r3-l4-checks () -> i64 !io
+  (let* ((st (fixture 0 0 (make-map)))
+         (r (cmd st 'group_attach (vec 1 (comm) 0 (vec 10 11 12) t 99 0 0 0 100))))
+    (check "L4 reject distinct groups sharing one communicator handle"
+      (and (= (s/invalid) (s/step-rc r)) (= 1 (map-len (s/engine-groups (s/step-state r))))
+        (equal (s/engine-cookie st) (s/engine-cookie (s/step-state r)))))))
+
+;; Replay both immutable mock states with the actual header emitted by the peer.
+;; The probe pass only collects each local vote; its state is never committed.
+(def- last-header ((r s/Step)) -> vec
+  (let ((headers (reverse (calls (s/step-state r) 'graph-verify))))
+    (if headers (car headers) (vec))))
+
+(def- first-new-header ((st s/Engine) (r s/Step)) -> vec
+  (let ((n (len (calls st 'graph-verify))) (headers (calls (s/step-state r) 'graph-verify)))
+    (if (< n (len headers)) (nth n headers) (vec))))
+
+(def- with-peer-header ((st s/Engine) (header vec)) -> s/Engine
+  (s/engine-with-cookie st (map-put (s/engine-cookie st) 'peer-graph-header header)))
+
+(def- clear-peer-header ((st s/Engine)) -> s/Engine
+  (s/engine-with-cookie st (map-del (s/engine-cookie st) 'peer-graph-header)))
+
+(def- pair-graph-vote ((left s/Engine) (right s/Engine) (op sym) (a vec) (b vec)) -> vec
+  (let ((pa (first-new-header left (cmd left op a))) (pb (first-new-header right (cmd right op b))))
+    ;; An absent pending END must not fabricate a vote. Only use new headers.
+    (if (or (< (len pa) 7) (< (len pb) 7)) (vec (cmd left op a) (cmd right op b))
+      (vec (cmd (with-peer-header left pb) op a) (cmd (with-peer-header right pa) op b)))))
+
+(def- rank-fixture ((rank int)) -> s/Engine
+  (fixture 0 0 (map-put (map-put (make-map) 'rank rank) 'members (vec 10 11))))
+
+(def- pending-graph ((st s/Engine)) -> s/Engine
+  (go (go st 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 0 0 101 102 'sum)))
+
+(def- group-usable? ((st s/Engine) (seq int)) -> bool
+  (let ((g (s/live-group st 0)))
+    (and g (= seq (s/group-sequence g)) (= 0 (s/engine-cause st)) (null (calls st 'group-abort))
+      (= 0 (s/step-rc (cmd (peer-votes st (proposal 1 0 0)) 'dist_allreduce (vec 0 1 101 102 'sum)))))))
+
+(def- refused-header? ((r s/Step) (op int) (seq int)) -> bool
+  (let ((st (s/step-state r)) (header (last-header r)))
+    (and (= (s/rejected) (s/step-rc r)) (= 7 (len header)) (= op (at header 3)) (= seq (at header 4))
+      (null (calls st 'graph-launch)) (group-usable? st seq))))
+
+(def- r4-consensus-checks () -> i64 !io
+  (let* ((a (pending-graph (rank-fixture 0))) (b (pending-graph (rank-fixture 1))) (empty (vec))
+         (ends (pair-graph-vote a (go b 'cgraph_abort empty) 'cgraph_end empty empty))
+         (e0 (at ends 0)) (e1 (at ends 1))
+         (ga (go a 'cgraph_end empty)) (gb (go b 'cgraph_end empty))
+         (runs (pair-graph-vote ga gb 'cgraph_run (vec (gid) 1 1) (vec (gid) 1 0)))
+         (r0 (at runs 0)) (r1 (at runs 1))
+         (broken0 (cmd (fault ga 'graph-verify 1 600) 'cgraph_run (vec (gid))))
+         (broken1 (cmd (fault gb 'graph-verify 1 600) 'cgraph_run (vec (gid) 1 0))))
+    (count-checks
+      (check "H1 one rank votes NO at END and both refuse without abort"
+        (and (refused-header? e0 21 0) (refused-header? e1 -1 0)
+          (not (has (s/engine-graphs (s/step-state e0)) (gid)))
+          (not (has (s/engine-graphs (s/step-state e1)) (gid)))
+          (= 1 (len (calls (s/step-state e0) 'exec-destroy)))))
+      (check "H1 one rank votes NO at RUN and both refuse without abort"
+        (and (refused-header? r0 20 1) (refused-header? r1 -1 1)
+          ;; Both ranks can retry successfully; the earlier refusal did not consume seq=1.
+          (= 0 (s/step-rc (cmd (clear-peer-header (s/step-state r0)) 'cgraph_run (vec (gid)))))
+          (= 0 (s/step-rc (cmd (clear-peer-header (s/step-state r1)) 'cgraph_run (vec (gid)))))))
+      (check "H1 failed exchange aborts and drains both mock ranks"
+        (and (failed-run-exchange? broken0) (failed-run-exchange? broken1))))))
+
+(def- failed-run-exchange? ((r s/Step)) -> bool
+  (let ((st (s/step-state r)))
+    (and (= 600 (s/step-rc r)) (group-faulted? st) (null (calls st 'graph-launch))
+      (equal (recent st 3) '(stream-drain group-abort graph-verify)))))
+
+;; Drive the public begin/end path for every graph so the limit test uses real executables.
+(def- fill-graphs ((st s/Engine) (i int) (n int)) -> s/Engine
+  (if (= i n) st
+    (fill-graphs (go (go st 'cgraph_begin (vec (+ (gid) i))) 'cgraph_end (vec)) (+ i 1) n)))
+
+(def- r4-capacity-checks () -> i64 !io
+  (let* ((full (fill-graphs (rank-fixture 1) 0 257))
+         (failed (cmd full 'cgraph_begin (vec (+ (gid) 257) 0))) (pending (s/step-state failed))
+         (votes (pair-graph-vote (pending-graph (rank-fixture 0)) pending 'cgraph_end (vec) (vec)))
+         (a (at votes 0)) (b (at votes 1)))
+    (check "M2 full BEGIN records pending and joins peer END with NO"
+      (and (= (s/invalid) (s/step-rc failed)) (= 257 (map-len (s/engine-graphs pending)))
+        (= 0 (s/engine-capture pending)) (equal (s/engine-pending pending) (vec 0 0))
+        (equal (s/engine-cookie full) (s/engine-cookie pending))
+        (refused-header? a 21 0) (refused-header? b -1 0) (not (s/engine-pending (s/step-state b)))
+        (= (s/stale) (s/step-rc (cmd (s/step-state b) 'cgraph_end (vec))))))))
+
+(def- r4-local-checks () -> i64 !io
+  (let* ((st (go (go (fixture 2 0 (make-map)) 'cgraph_begin (vec (gid) 0)) 'cgraph_end (vec)))
+         (baseline (calls st 'graph-verify))
+         (async (cmd st 'cgraph_run (vec (gid) 1 0))) (a (s/step-state async))
+         (sync (cmd st 'cgraph_run_many (vec (gid) 5000 1))) (b (s/step-state sync))
+         (closed (go st 'group_close (vec 0)))
+         (run (cmd closed 'cgraph_run (vec (gid)))) (c (s/step-state run)))
+    (count-checks
+      (check "M1 declared empty graph launches async without RUN votes"
+        (and (= 1 (len baseline)) (= 21 (at (car baseline) 3)) (= 0 (s/step-rc async))
+          (= 1 (len (calls a 'graph-launch))) (null (calls a 'graph-wait)) (equal baseline (calls a 'graph-verify))))
+      (check "M1 declared empty graph runs 5000 repeats without RUN votes"
+        (and (= 0 (s/step-rc sync)) (= 5000 (s/step-value sync)) (= 5000 (len (calls b 'graph-launch)))
+          (equal baseline (calls b 'graph-verify))))
+      (check "M1 declared empty graph survives group and channel close without RUN votes"
+        (and (not (s/live-group closed 0)) (not (has (s/engine-channels closed) 0))
+          (= 0 (s/step-rc run)) (= 1 (len (calls c 'graph-launch))) (equal baseline (calls c 'graph-verify)))))))
+
+(def- try-view ((st s/Engine) (in int) (out int)) -> s/Step
+  (cmd (go st 'cgraph_begin (vec (gid) 0)) 'dist_allreduce (vec 0 0 in out 'sum)))
+
+(def- invalid-view? ((r s/Step)) -> bool
+  (let ((st (s/step-state r)))
+    (and (= (s/invalid) (s/step-rc r)) (= 0 (s/engine-cause st)) (= 0 (s/engine-capture st))
+      (s/live-group st 0) (null (calls st 'nccl-collective)) (null (calls st 'event-create)))))
+
+(def- r4-view-checks () -> i64 !io
+  (let* ((st (go (rank-fixture 0) 'buffer_alloc (vec 55 256 0 64)))
+         (base (s/buffer-ptr (map-get (s/engine-buffers st) 55))) (ptr (+ base 16))
+         (st (go (go st 'buffer_attach (vec 56 ptr 128 0 32)) 'buffer_attach (vec 57 (+ base 128) 128 0 32)))
+         (old (map-get (s/engine-buffers st) 56)) (freed (go st 'buffer_free (vec 55)))
+         (r (try-view freed 56 102)) (joined (cmd (s/step-state r) 'cgraph_end (vec)))
+         (new (go (s/step-state joined) 'buffer_alloc (vec 55 256 0 64))) (reused (try-view new 101 56))
+         ;; Defense in depth: reinsert the old registration after ID reuse. Give
+         ;; its address valid mock memory so only the generation can reject it.
+         (with-old (s/engine-with-buffers new (map-put (s/engine-buffers new) 56 old)))
+         (with-old (s/engine-with-cookie with-old (add-object (s/engine-cookie with-old) ptr 'mapped 128)))
+         (guarded (try-view with-old 56 102)) (owner (map-get (s/engine-buffers (s/step-state guarded)) 55)))
+    (count-checks
+      (check "H2 owner free detaches every view and stale capture fails cleanly"
+        (and (= 1 (len (calls freed 'free))) (not (has (s/engine-buffers freed) 56))
+          (not (has (s/engine-buffers freed) 57)) (invalid-view? r) (= (s/rejected) (s/step-rc joined))))
+      (check "H2 reusing the owner ID cannot make a stale view pin the replacement"
+        (and (invalid-view? reused) (= 0 (s/buffer-pins (map-get (s/engine-buffers (s/step-state reused)) 55)))
+          (not (= base (s/buffer-ptr owner))) (> (s/buffer-gen owner) (s/buffer-gen (map-get (s/engine-buffers st) 55)))))
+      (check "H2 stale generation is rejected even if old view record is present"
+        (and (invalid-view? guarded) (not (s/live-buffer with-old 56)) (= 0 (s/buffer-pins owner)))))))
+
+(def- r4-span-checks () -> i64 !io
+  (let* ((st (go (rank-fixture 0) 'buffer_alloc (vec 55 256 0 64))) (ptr (s/buffer-ptr (map-get (s/engine-buffers st) 55)))
+         (a (go st 'buffer_attach (vec 56 (- ptr 4) 128 0 32)))
+         (b (go a 'buffer_attach (vec 57 (+ ptr 132) 128 0 32)))
+         (c (s/engine-buffers (go b 'buffer_attach (vec 58 ptr 256 0 64)))))
+    (count-checks
+      (check "L2 span owner enforces its lower bound" (= 0 (s/buffer-owner (map-get c 56))))
+      (check "L2 span owner enforces its upper bound" (= 0 (s/buffer-owner (map-get c 57))))
+      (check "L2 span owner includes exact endpoints" (= 55 (s/buffer-owner (map-get c 58)))))))
+
+(def- r4-broadcast-checks () -> i64 !io
+  (let* ((b (vec 0 1 101 102 0))
+         (left (cmd (peer-votes (rank-fixture 0) (vec)) 'dist_broadcast b))
+         (right (cmd (peer-votes (rank-fixture 1) (vec 1 4 32 0 0 (vec) 0 0 0)) 'dist_broadcast (vec 0 1 101 102 -1)))
+         (a (s/step-state left)) (z (s/step-state right)) (vs (calls z 'collective-vote)))
+    (check "L1 negative broadcast root joins the collective rejection"
+      (and (= (s/rejected) (s/step-rc left)) (= (s/invalid) (s/step-rc right))
+        (= 1 (len vs)) (equal (at (car vs) 4) (vec)) (null (calls a 'nccl-collective))
+        (null (calls z 'nccl-collective)) (group-usable? a 0) (group-usable? z 0)))))
+
+(def- all-groups-aborted? ((st s/Engine)) -> bool
+  (and (= 0 (s/engine-cause st)) (= 3 (len (calls st 'group-abort)))
+    (not (s/live-group st 0)) (not (s/live-group st 1)) (not (s/live-group st 2))))
+
+(def- r4-multi-group-checks () -> i64 !io
+  (let* ((st (sibling-graph 3)) (control (go st 'cgraph_run (vec (gid))))
+         (ids (map-keys (s/graph-used (map-get (s/engine-graphs st) (gid)))))
+         (second (s/channel-host (map-get (s/engine-channels st) (cadr ids))))
+         (reads (calls control 'os-error))
+         (with-word (s/engine-with-cookie st (map-put (s/engine-cookie st) 'os-words (map-put (make-map) second 2))))
+         (r (cmd with-word 'cgraph_run (vec (gid)))) (next (s/step-state r))
+         (fail (cmd (fault (multi-group-graph) 'graph-verify 2 -88) 'cgraph_run (vec (gid)))) (f (s/step-state fail)))
+    (count-checks
+      (check "L2 replay catches an error in the second channel after the first is clean"
+        (and (= 2 (len reads)) (not (= (at (car reads) 0) second)) (equal reads (calls next 'os-error))
+          (= (s/device-error) (s/step-rc r)) (= 2 (s/step-value r)) (all-groups-aborted? next)))
+      (check "L2 failed COMMIT aborts verifier and both captured subgroups"
+        (and (= -88 (s/step-rc fail)) (= 22 (at (last-header fail) 3)) (= 1 (len (calls f 'graph-launch)))
+          (all-groups-aborted? f) (null (calls f 'exec-destroy)))))))
+
+(def- r4-two-shot-checks () -> i64 !io
+  (let* ((extra (map-put (map-put (map-put (make-map) 'limit 131072) 'no-phase 1) 'no-tr 4))
+         (st (fixture 5 64 extra)) (bs (s/engine-channels st)) (h (map-get bs 0))
+         ;; Normal geometry is large enough that the byte limit masks the
+         ;; reduced-chunk capacity check. Isolate it with a smaller chunk.
+         (small (s/make-Channel (s/channel-gen h) 1 (s/channel-limit h) (s/channel-two h)
+                  (s/channel-slot h) (s/channel-flag h) 32 (s/channel-reduced h) (s/channel-flag2 h)
+                  (s/channel-region h) (s/channel-multicast h) (s/channel-ctl h) (s/channel-host h) (s/channel-hctl h)
+                  (s/channel-peers h) (s/channel-cleanup h)))
+         (limited (s/engine-with-channels st (map-put bs 0 small))))
+    (count-checks
+      (check "L2 two-shot respects the masked host fallback byte limit"
+        (and (equal (ch/channel-info st 0) (vec 1 65536 64))
+          (= 2 (ch/channel-mode st 0 1 0 0 (src) (dst) 65536 3))
+          (= 0 (ch/channel-mode st 0 1 0 0 (src) (dst) 65552 3))))
+      (check "L2 two-shot enforces chunk capacity independently of the byte limit"
+        (and (= 2 (ch/channel-mode limited 0 1 0 0 (src) (dst) 96 3))
+          (= 1 (ch/channel-mode limited 0 1 0 0 (src) (dst) 112 3)))))))
+
+;; Standalone discovery and direct ELF builds share the same check entry.
+(def xa-cli-main () !io
+  (let ((n (count-checks (basic-checks) (collective-checks) (oneshot-checks) (failure-checks)
+             (strict-checks) (group-checks) (boundary-checks) (ownership-checks)
+             (eager-failure-checks) (wait-checks) (agreement-checks) (capture-recovery-checks)
+             (retirement-checks) (geometry-checks) (eligibility-checks) (setup-checks) (schedule-checks)
+             (r3-h1-checks) (r3-h2-checks) (r3-h3-checks) (r3-m1-checks) (r3-m2-checks)
+             (r3-m3-checks) (r3-m4-checks) (r3-m5-checks) (r3-m6-checks) (r3-m7-checks)
+             (r3-m8-checks) (r3-m9-checks) (r3-m10-checks) (r3-l1-batch-checks) (r3-l1-cap-checks)
+             (r3-l2-checks) (r3-l3-checks) (r3-l4-checks)
+             (r4-consensus-checks) (r4-view-checks) (r4-local-checks) (r4-capacity-checks)
+             (r4-broadcast-checks) (r4-span-checks) (r4-multi-group-checks) (r4-two-shot-checks)
+             (fatal-checks '(3 4 46 201 214 700 709 710 714 715 719 803 810 911)))))
+    (print (cat "[PASS] dist_oneshot_graph: " (str n) " checks"))))

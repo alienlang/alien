@@ -1,0 +1,278 @@
+;; Shared data and the only CUDA/NCCL call boundary for the distributed graph engine.
+(module dist_oneshot_graph_state
+  (export DistOneshotGraphDriver driver-call DriverReply make-DriverReply driverreply-status driverreply-value driverreply-cookie
+    Group make-Group group-comm group-gen group-sequence group-rank group-members group-member-set
+    group-host group-graph-ok group-request group-stride group-timeout group-limit group-mask group-two group-dead
+    group-with-sequence group-with-stride group-with-request group-with-limit group-with-mask group-with-two group-with-dead
+    group-with-graph-ok group-with-host group-os-request group-with-os-request group-two-request group-with-two-request capture-enabled?
+    Buffer make-Buffer buffer-ptr buffer-bytes buffer-dtype buffer-elements buffer-owned buffer-pins buffer-owner buffer-gen
+    live-buffer forget-buffer
+    Channel make-Channel channel-gen channel-transport channel-limit channel-two channel-slot channel-flag channel-chunk
+    channel-reduced channel-flag2 channel-region channel-multicast channel-ctl channel-host channel-hctl channel-peers channel-cleanup
+    Graph make-Graph graph-stream graph-pg graph-gen graph-declared graph-raw graph-exec graph-hash graph-count
+    graph-used graph-pins graph-marks graph-resources graph-tail graph-sparse graph-tail-mark graph-one-sided
+    graph-all-os graph-commit graph-runs graph-os graph-barrier graph-with-os graph-with-barrier graph-with-pg graph-with-gen graph-with-raw graph-with-exec graph-with-hash
+    graph-with-count graph-with-used graph-with-marks graph-with-resources graph-with-tail graph-with-sparse
+    graph-with-tail-mark graph-with-one-sided graph-with-all-os graph-with-commit graph-with-runs
+    Engine engine-cookie engine-cause engine-stream engine-groups engine-epochs engine-buffers engine-graphs
+    engine-channels engine-modules engine-peers engine-capture engine-pending engine-cap engine-os-marks engine-launch-wait
+    engine-with-cookie engine-with-groups engine-with-epochs engine-with-buffers engine-with-channels engine-with-modules
+    engine-with-peers engine-with-capture engine-with-pending engine-with-cap engine-buffer-serial engine-with-buffer-serial
+    Step make-Step step-state step-rc step-value u64-end os-limit FNV-seed invalid stale pinned capturing
+    poisoned rejected bad-driver unsupported unknown device-error handle? span? open-engine fatal? poison call-driver
+    acquired drain poll-drain release live-group put-group put-graph pin forget-graph dtype-width shape hash-word hash-record xor-word
+    group-wait-ms mark-stride imin imax)
+
+  (def u64-end () -> int 18446744073709551616)
+  (def os-limit () -> int 1048576)
+  (def FNV-seed () -> int 1469598103934665603)
+  (def invalid () -> int -1)
+  (def stale () -> int -2)
+  (def pinned () -> int -3)
+  (def capturing () -> int -4)
+  (def poisoned () -> int -5)
+  (def rejected () -> int -6)
+  (def bad-driver () -> int -7)
+  (def unsupported () -> int -8)
+  (def unknown () -> int -9)
+  (def device-error () -> int -10)
+
+  ;; Driver inputs and results contain data only. Cookie is explicit adapter state, not a callback.
+  ;; stream-drain and graph-wait return 0 only after compute and comm streams join.
+  ;; stream-drain returns CUDA_NOT_READY (600) while healthy work remains at ANY
+  ;; requested wait bound. Only public poll-drain treats this as draining=1;
+  ;; destructive drain must still prove quiescence or quarantine all resources.
+  ;; graph-verify is a bounded, joined exchange. Opcode -1 is a local NO.
+  ;; Return status 0 and value 'ok-yes only for unanimous matching YES votes,
+  ;; or status 0 and 'ok-no if any rank refused. A NO at END or RUN leaves
+  ;; the group live. Nonzero status means exchange failure (including schedule
+  ;; mismatch) and requires group abort. Never retry the header.
+  ;; graph-wait must bound mark/epoch progress, join compute and comm lanes, and
+  ;; return a nonzero status on any failed join. The engine quarantines a failed
+  ;; wait (no teardown or subsequent driver call); success still requires os-error
+  ;; readback for participating channels before another launch or RUN success.
+  ;; capture-begin must leave no active capture on ordinary failure; capture-abort
+  ;; returns 0 only when no active capture or orphaned graph remains.
+  ;; group-abort must be bounded and returns 0 when the communicator is retired.
+  ;; NCCL-only errors use adapter status codes distinct from CUDA fatal codes.
+  ;; collective-vote(stream, comm, world, wait-ms, proposal) is a bounded allgather;
+  ;; every rank receives the same vector of proposals and the exchange is joined.
+  ;; os-error reads the uint32 error word at host control + 4 after a stream join;
+  ;; os-abort release-stores 1 at host control + 0 before communicator abort.
+  (struct DriverReply (status int) (value any) (cookie map))
+  (trait (DistOneshotGraphDriver d !e)
+    (driver-call ((driver d) (cookie map) (op sym) (args vec)) -> DriverReply !e))
+
+  ;; Communicator identity is separate from group ID and close generation.
+  (struct Group (comm int) (gen int) (sequence int) (rank i64) (members vec)
+    (member-set map) (host int) (graph-ok bool) (request int) (stride int) (timeout int)
+    (limit int) (mask int) (two int) (dead bool) (os-request vec) (two-request int))
+
+  ;; Match the native timeout default when the embedding did not supply one.
+  (def group-wait-ms ((g Group)) -> int
+    (if (> (group-timeout g) 0) (group-timeout g) 5000))
+
+  ;; A single rank needs no peer negotiation; multi-rank requests need consensus.
+  (def capture-enabled? ((g Group)) -> bool
+    (if (and (= (len (group-members g)) 1) (not (= 0 (group-request g))))
+      (> (group-request g) 0)
+      (group-graph-ok g)))
+
+  ;; Borrowed spans remember the owner ID (0 when external) and its generation.
+  ;; Graphs pin both handles; an external raw caller retains its own allocation.
+  (struct Buffer (ptr int) (bytes int) (dtype int) (elements int) (owned bool) (pins int)
+    (owner int) (gen int) (owner-gen int))
+
+  ;; Region is local (the unicast VA for multimem). Peers are read bases by rank.
+  ;; Host and hctl are the CPU control address and its GPU alias, respectively.
+  ;; Resource destructors are op/data pairs in reverse acquisition order.
+  (struct Channel (gen int) (transport int) (limit int) (two int) (slot int) (flag int) (chunk int)
+    (reduced int) (flag2 int) (region int) (multicast int) (ctl int) (host int) (hctl int) (peers map) (cleanup list))
+
+  ;; Marks are ordered separately from the resource list. Tail is a dependency snapshot.
+  (struct Graph (stream int) (pg int) (gen int) (declared bool) (raw int) (exec int)
+    (hash int) (count int) (used map) (pins map) (marks list) (resources list)
+    (tail vec) (sparse bool) (tail-mark int) (one-sided bool) (all-os bool) (commit bool) (runs int)
+    (os bool) (barrier bool))
+
+  ;; Retain tables on poison: freeing or unloading may enter a failed CUDA context.
+  (struct Engine (cookie map) (cause int) (stream int) (groups map) (epochs map)
+    (buffers map) (graphs map) (channels map) (modules map) (peers map)
+    (capture int) (pending (? vec)) (cap int) (os-marks bool) (launch-wait int) (buffer-serial int))
+
+  ;; Native debug marks or a disabled launch wait always force a dense stride.
+  (def mark-stride ((st Engine) (g Group)) -> int
+    (if (or (engine-os-marks st) (<= (engine-launch-wait st) 0)) 1 (group-stride g)))
+
+  ;; Engine operations always return the updated state, including errors.
+  (struct Step (state Engine) (rc int) (value any))
+
+  ;; Exact bounds for arithmetic on wide values, not fixnum-only min/max.
+  (def imin ((a int) (b int)) -> int (if (< a b) a b))
+  (def imax ((a int) (b int)) -> int (if (> a b) a b))
+
+  ;; Refuse the default stream and any handle not representable as nonzero uint64.
+  (def handle? ((v any)) -> bool
+    (match v
+      ((: x int) (and (> x 0) (< x (u64-end))))
+      (_ nil)))
+
+  ;; Exact half-open interval; an end equal to 2^64 is legal.
+  (def span? ((ptr any) (bytes any)) -> bool
+    (and (handle? ptr) (match bytes
+      ((: n int) (and (>= n 0) (< n (u64-end)) (<= (+ ptr n) (u64-end))))
+      (_ nil))))
+
+  ;; Create a session on a caller-owned stream. Zero is not a default-stream alias here.
+  (def open-engine ((stream int) (cookie map) (os-marks bool) (launch-wait int)) -> (? Engine)
+    (if (and (handle? stream) (>= launch-wait 0))
+      (make-Engine cookie 0 stream (make-map) (make-map) (make-map) (make-map) (make-map)
+        (make-map) (make-map) 0 nil 0 os-marks launch-wait 0)
+      nil))
+
+  ;; CUDA context-fatal errors, including NCCL adapters' underlying CUDA statuses.
+  (def fatal? ((rc int)) -> bool
+    (case rc
+      ((3 4 46 201 214 700 709 710 714 715 719 803 810 911) t)
+      (else nil)))
+
+  ;; Preserve the first cause. The state itself is the quarantine ledger.
+  (def poison ((st Engine) (rc int)) -> Step
+    (make-Step (if (= (engine-cause st) 0) (engine-with-cause st rc) st) (poisoned) nil))
+
+  ;; Refuse *all* adapter calls once poisoned, including metadata and cleanup calls.
+  (def (call-driver !e) ((driver (dyn (DistOneshotGraphDriver !e))) (st Engine) (op sym) (args vec)) -> Step !e
+    (if (not (= (engine-cause st) 0))
+      (make-Step st (poisoned) nil)
+      (let* ((reply (driver-call driver (engine-cookie st) op args))
+             (next (engine-with-cookie st (driverreply-cookie reply)))
+             (rc (driverreply-status reply)))
+        (cond
+          ((fatal? rc) (poison next rc))
+          ((and (eq op 'peer-enable) (= rc 704)) (make-Step next 0 nil))
+          (t (make-Step next rc (driverreply-value reply)))))))
+
+  ;; Allocation-like operations cannot publish null or narrowed results.
+  (def acquired ((s Step) (bytes int)) -> Step
+    (if (and (= (step-rc s) 0) (not (span? (step-value s) bytes)))
+      (poison (step-state s) (bad-driver))
+      s))
+
+  ;; A failed quiescence proof quarantines every resource; do not attempt cleanup.
+  (def (drain !e) ((driver (dyn (DistOneshotGraphDriver !e))) (st Engine) (wait-ms int)) -> Step !e
+    (let ((x (call-driver driver st 'stream-drain (vec (engine-stream st) wait-ms))))
+      (if (= (step-rc x) 0) x (poison (step-state x) (step-rc x)))))
+
+  ;; Public drain reports busy as data, never as proof that resources can be freed.
+  (def (poll-drain !e) ((driver (dyn (DistOneshotGraphDriver !e))) (st Engine) (wait-ms int)) -> Step !e
+    (let* ((r (call-driver driver st 'stream-drain (vec (engine-stream st) wait-ms)))
+           (rc (step-rc r)) (next (step-state r)))
+      (cond
+        ((= rc 0) (make-Step next 0 0))
+        ((= rc 600) (make-Step next 0 1))
+        (t (poison next rc)))))
+
+  ;; No destructor may run while recording, or after an unconfirmed prior destructor.
+  (def (release !e) ((driver (dyn (DistOneshotGraphDriver !e))) (st Engine) (resources list)) -> Step !e
+    (cond
+      ((not (= 0 (engine-cause st))) (make-Step st (poisoned) nil))
+      ((not (= 0 (engine-capture st))) (make-Step st (capturing) nil))
+      ((null resources) (make-Step st 0 nil))
+      (t (let* ((row (car resources)) (r (call-driver driver st (car row) (cdr row))))
+           (if (= (step-rc r) 0) (release driver (step-state r) (cdr resources))
+             (poison (step-state r) (step-rc r)))))))
+
+  ;; Live generation lookup distinguishes recycled group IDs from a prior capture.
+  (def live-group ((st Engine) (id int)) -> (? Group)
+    (let ((g (map-get-or (engine-groups st) id nil)))
+      (if (and g (not (group-dead g))) g nil)))
+
+  ;; Update one group without touching other entries.
+  (def put-group ((st Engine) (id int) (g Group)) -> Engine
+    (engine-with-groups st (map-put (engine-groups st) id g)))
+
+  ;; Graph state is always registered before issuing work that can fail.
+  (def put-graph ((st Engine) (id int) (g Graph)) -> Engine
+    (engine-with-graphs st (map-put (engine-graphs st) id g)))
+
+  ;; A view must never resolve through a recycled owner ID.
+  (def live-buffer ((st Engine) (id int)) -> (? Buffer)
+    (let* ((bs (engine-buffers st)) (b (map-get-or bs id nil)))
+      (cond
+        ((null b) nil)
+        ((= (buffer-owner b) 0) b)
+        (t (let ((owner (map-get-or bs (buffer-owner b) nil)))
+             (if (and owner (buffer-owned owner) (= (buffer-gen owner) (buffer-owner-gen b))) b nil))))))
+
+  ;; Drop every view of the freed allocation in the same state transition.
+  (def- forget-views ((bs map) (ids list) (id int) (gen int)) -> map
+    (if (null ids) bs
+      (let* ((key (car ids)) (b (map-get bs key)))
+        (forget-views (if (and (= id (buffer-owner b)) (= gen (buffer-owner-gen b))) (map-del bs key) bs)
+          (cdr ids) id gen))))
+
+  (def forget-buffer ((st Engine) (id int) (b Buffer)) -> Engine
+    (let ((bs (map-del (engine-buffers st) id)))
+      (engine-with-buffers st (if (buffer-owned b) (forget-views bs (map-keys bs) id (buffer-gen b)) bs))))
+
+  ;; Capture planning has checked both buffers and their owners in this state.
+  ;; Deduplicate per graph and pin the underlying owned allocation for every view.
+  (def pin ((st Engine) (id int) (buf int)) -> Engine
+    (let ((g (map-get (engine-graphs st) id)))
+      (if (has (graph-pins g) buf) st
+        (let* ((b (map-get (engine-buffers st) buf))
+               (next (put-graph (engine-with-buffers st
+                       (map-put (engine-buffers st) buf (buffer-with-pins b (+ 1 (buffer-pins b)))))
+                       id (graph-with-pins g (map-put (graph-pins g) buf t)))))
+          (if (= (buffer-owner b) 0) next (pin next id (buffer-owner b)))))))
+
+  ;; Decrement one reference per entry in the captured pin set.
+  (def- unpin ((bs map) (ks list)) -> map
+    (if (null ks) bs
+      (let* ((k (car ks)) (b (map-get bs k)))
+        (unpin (map-put bs k (buffer-with-pins b (- (buffer-pins b) 1))) (cdr ks)))))
+
+  ;; The caller has confirmed every graph destroy before dropping any pin.
+  (def forget-graph ((st Engine) (id int)) -> Engine
+    (let* ((g (map-get (engine-graphs st) id))
+           (bs (unpin (engine-buffers st) (map-keys (graph-pins g)))))
+      (engine-with-graphs (engine-with-buffers st bs) (map-del (engine-graphs st) id))))
+
+  ;; Pin ABI dtype sizes as accepted by the distributed CUDA tensor path.
+  (def dtype-width ((dt int)) -> int
+    (case dt
+      ((0 2 3) 4)
+      ((1 4 5) 8)
+      ((7 8) 2)
+      (9 1)
+      (else 0)))
+
+  ;; Compute {input elements, output elements, driver count}. Reject uneven capture shards.
+  (def shape ((op int) (n int) (w int)) -> (? vec)
+    (cond
+      ((or (< n 0) (<= w 0)) nil)
+      ((= op 2) (vec n (* n w) n))
+      ((= op 3) (if (= (mod n w) 0) (vec n (/ n w) (/ n w)) nil))
+      ((or (= op 1) (= op 4) (= op 8)) (vec n n n))
+      (t nil)))
+
+  ;; Exact wide XOR using byte-sized fixnums, without narrowing either input.
+  (def xor-word ((a int) (b int)) -> int
+    (if (and (= a 0) (= b 0)) 0
+      (+ (fxxor (mod a 256) (mod b 256)) (* 256 (xor-word (/ a 256) (/ b 256))))))
+
+  ;; Hash little-endian bytes with the native 64-bit FNV-1a recurrence.
+  (def hash-word ((h int) (v int) (n int)) -> int
+    (if (<= n 0) h
+      (let* ((w (mod v (u64-end))) (lo (mod h 256)) (byte (mod w 256))
+             (next (mod (* (+ (- h lo) (fxxor lo byte)) 1099511628211) (u64-end))))
+        (hash-word next (/ w 256) (- n 1)))))
+
+  ;; Hash the pinned 48-byte schedule record, never process-local handles.
+  (def hash-record ((prev int) (pg int) (op int) (seq int) (n int) (dt int) (meta int)
+                    (kind int) (count int) (aux int)) -> int
+    (let* ((h (if (= prev 0) (FNV-seed) prev)) (h (hash-word h pg 4))
+           (h (hash-word h op 4)) (h (hash-word h seq 8)) (h (hash-word h n 8))
+           (h (hash-word h dt 4)) (h (hash-word h meta 4)) (h (hash-word h kind 4))
+           (h (hash-word h count 4)))
+      (hash-word h aux 8))))
