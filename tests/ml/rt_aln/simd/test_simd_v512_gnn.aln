@@ -1,0 +1,392 @@
+;;; CSR parity at the C ABI. The ML runtime runner auto-discovers this suite.
+;;; Each dispatch arm uses its own copy of the object because the AVX-512 CPU probe caches its first result.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((address c-ptr) (bytes u64) (prot i32) (flags i32) (fd i32) (offset i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (bytes u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (bytes u64)) -> i32)
+(extern-c c-feclear "feclearexcept" ((excepts i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((excepts i32)) -> i32)
+
+;; Fails the suite at the first discrepancy.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "v512_gnn: " label))))
+
+;; Asserts build commands succeeded before relying on their artifacts.
+(def- step! ((args (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil args "")))
+    (must! (fx= (at r 0) 0) (cat (car args) ": " (at r 1) (at r 2)))))
+
+;; Resolves a required symbol in this arm's copy of the object.
+(def- sym! ((so i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym so name)))
+    (must! (not (= p 0)) (cat "missing " name))
+    p))
+
+;; Calls the shared prefix ABI, passing raw f32 weight bits only for the weighted leaf.
+(def- invoke ((op i64) (f i64) (r i64) (n i64) (d i64) (e i64) (rp i64) (ix i64) (w i64) (x i64) (o i64)) -> i64 !ffi
+  (if (fx= op 3)
+    (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) f r n d e rp ix w x o)
+    (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) f r n d e rp ix x o)))
+
+;; Allocates a buffer of n words, reserving a non-null dummy word for zero-sized operands.
+(def- buf! ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (fx* 4 (if (fx= n 0) 1 n)))))
+    (must! (not (= p 0)) "malloc")
+    p))
+
+;; Releases each owned test buffer.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Loads a raw CSR or f32 word.
+(def- word ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Stores a raw CSR or f32 word.
+(def- word! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* i 4) v)
+  0)
+
+;; Poisons every output lane so an omitted store cannot inherit an allocator's zero.
+(def- poison! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (word! p i 2143289345) (poison! p (fx+ i 1) n))))
+
+;; Converts a word without performing any floating-point arithmetic on it.
+(def- value ((p i64) (i i64)) -> f64 !ffi (f32-bits->f64 (word p i)))
+
+;; Writes a small fixture without discarding the result of a lazy traversal.
+(def- words! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (word! p i (car xs)) (words! p (fx+ i 1) (cdr xs)))))
+
+;; Fills finite features with different fractional values in every row and lane, including negatives.
+(def- features! ((x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (fx- (fxmod (fx+ (fx* 73 i) (fx/ (fx* i i) 11)) 151) 100)))
+      (word! x i (f64->f32-bits (f64/ (f64 v) 37.0)))
+      (features! x (fx+ i 1) n))))
+
+;; Independent f64 reduction of one finite feature, using a strict comparison for max.
+(def- oracle ((op i64) (x i64) (ix i64) (w i64) (d i64) (j i64) (e i64) (end i64) (acc f64)) -> f64 !ffi
+  (if (fx= e end) acc
+    (let ((v (value x (fx+ (fx* (word ix e) d) j))))
+      (oracle op x ix w d j (fx+ e 1) end
+        (cond ((fx= op 2) (if (f64> acc v) acc v))
+              ((fx= op 3) (f64+ acc (f64* (value w e) v)))
+              (t (f64+ acc v)))))))
+
+;; Checks every finite output lane, including bitwise +0 for empty segments. NaN must fail the tolerance gate.
+(def- worst-gap ((op i64) (r i64) (d i64) (i i64) (rp i64) (ix i64) (w i64) (x i64) (o i64) (worst f64)) -> f64 !ffi
+  (if (fx>= i (fx* r d)) worst
+    (let* ((row (fx/ i d)) (j (fxmod i d)) (start (word rp row)) (end (word rp (fx+ row 1)))
+           (seed (if (and (fx= op 2) (fx< start end)) (value x (fx+ (fx* (word ix start) d) j)) 0.0))
+           (total (oracle op x ix w d j start end seed))
+           (want (if (and (fx= op 1) (fx< start end)) (f64/ total (f64 (fx- end start))) total))
+           (got (value o i)) (delta (f64- got want)) (gap (if (f64< delta 0.0) (f64- 0.0 delta) delta)))
+      (must! (and (f64= gap gap) (f64< gap 1.0e-5)) (cat "oracle: op " (str op) " width " (str d) " lane " (str i)))
+      (must! (or (not (fx= start end)) (fx= (word o i) 0)) "empty segment must write +0")
+      (worst-gap op r d (fx+ i 1) rp ix w x o (if (f64> gap worst) gap worst)))))
+
+;; Exercises mixed degrees, repeated sources and empty interior segments around vector boundaries.
+(def- finite! ((op i64) (f i64) (d i64)) -> f64 !ffi
+  (let ((rp (buf! 7)) (ix (buf! 13)) (w (buf! 13)) (x (buf! (fx* 7 d))) (o (buf! (fx+ (fx* 6 d) 1))))
+    (words! rp 0 '(0 3 3 5 10 10 13))
+    (words! ix 0 '(0 4 0 6 1 5 2 0 5 1 2 0 6))
+    (words! w 0 '(1061158913 3205496835 2147483648 1067450368 0 1056964608 1052770304
+                  3212836864 1045779797 1067974656 3187671040 1065353216 3206545408))
+    (features! x 0 (fx* 7 d))
+    (poison! o 0 (fx* 6 d))
+    (word! o (fx* 6 d) 2143363909) ;; qNaN sentinel
+    (must! (fx= (invoke op f 6 7 d 13 rp ix w x o) 0) "finite fixture rejected")
+    (must! (fx= (word o (fx* 6 d)) 2143363909) "finite output overrun")
+    (let ((gap (worst-gap op 6 d 0 rp ix w x o 0.0)))
+      (free-all! (list rp ix w x o))
+      gap)))
+
+;; Walks the width fixtures and accumulates the largest checked absolute error.
+(def- finite-widths! ((op i64) (f i64) (dims (list i64)) (worst f64)) -> f64 !ffi
+  (if (null dims) worst
+    (let ((gap (finite! op f (car dims))))
+      (finite-widths! op f (cdr dims) (if (f64> gap worst) gap worst)))))
+
+;; Rejects malformed metadata without touching any output; width zero is not a validation bypass.
+(def- reject! ((op i64) (f i64) (r i64) (n i64) (d i64) (e i64) (rp i64) (ix i64) (w i64) (x i64) (o i64) (label str)) -> i64 !ffi
+  (must! (fx= (invoke op f r n d e rp ix w x o) -1) label))
+
+;; Checks dimensions, nulls, graph invariants (including a bad final edge), and overlap priorities.
+(def- invalid! ((op i64) (f i64)) -> i64 !ffi
+  (let ((rp (buf! 4)) (ix (buf! 3)) (w (buf! 3)) (x (buf! 4)) (o (buf! 4)))
+    (words! rp 0 '(0 2 3))
+    (words! ix 0 '(1 0 1))
+    (words! w 0 '(1065353216 0 1065353216))
+    (words! x 0 '(1056964608 1065353216 1073741824 1082130432))
+    (words! o 0 '(11 22 33 44))
+    (must! (fx= (invoke op f 2 2 2 3 rp ix w x o) 0) "negative-count control")
+    (words! o 0 '(11 22 33 44))
+    (reject! op f -1 2 2 3 rp ix w x o "negative rows")
+    (reject! op f -1 2 0 0 rp ix w x o "negative rows with zero work")
+    (reject! op f 2 -1 2 3 rp ix w x o "negative source count")
+    (reject! op f 2 2 -1 3 rp ix w x o "negative width")
+    (reject! op f 2 2 2 -1 rp ix w x o "negative edge count")
+    (reject! op f 1073741825 2 0 3 rp ix w x o "oversized rows")
+    (reject! op f 2 1073741825 0 3 rp ix w x o "oversized source count")
+    (reject! op f 0 2 1073741825 0 rp ix w x o "oversized width")
+    (reject! op f 2 2 0 1073741825 rp ix w x o "oversized edge count")
+    (reject! op f 2 2 0 3 0 ix w x o "null rowptr")
+    (reject! op f 2 2 0 3 rp 0 w x o "null indices")
+    (reject! op f 2 2 0 3 rp ix w 0 o "null source")
+    (reject! op f 2 2 0 3 rp ix w x 0 "null output")
+    (if (fx= op 3) (reject! op f 2 2 0 3 rp ix 0 x o "null weights") 0)
+    (word! rp 0 1)
+    (reject! op f 2 2 0 3 rp ix w x o "nonzero rowptr base")
+    (reject! op f 0 2 2 0 rp ix w x o "nonzero rowptr base at zero rows")
+    (word! rp 0 0)
+    (word! rp 1 4294967295)
+    (reject! op f 2 2 0 3 rp ix w x o "negative rowptr")
+    (word! rp 1 4)
+    (reject! op f 2 2 0 3 rp ix w x o "rowptr exceeds edge count")
+    (words! rp 0 '(0 2 1 3))
+    (reject! op f 3 2 0 3 rp ix w x o "descending rowptr with matching final offset")
+    (word! rp 2 3)
+    (reject! op f 1 2 0 3 rp ix w x o "last rowptr smaller than edge count")
+    (word! ix 2 2)
+    (reject! op f 2 2 2 3 rp ix w x o "last index equals source count")
+    (reject! op f 2 2 0 3 rp ix w x o "bad index with zero width")
+    (word! ix 2 4294967295)
+    (word! w 2 0)
+    (reject! op f 2 2 2 3 rp ix w x o "negative index even at zero weight")
+    (word! ix 2 1)
+    (reject! op f 2 2 1 3 rp ix w x (ffi-ptr-add x 4) "partial output/source overlap")
+    (reject! op f 2 2 1 3 rp ix w x rp "output/rowptr overlap")
+    (reject! op f 2 2 1 3 rp ix w x ix "output/index overlap")
+    (if (fx= op 3) (reject! op f 2 2 1 3 rp ix w x w "output/weight overlap") 0)
+    (must! (and (fx= (word o 0) 11) (fx= (word o 1) 22) (fx= (word o 2) 33) (fx= (word o 3) 44)) "invalid call wrote output")
+    (must! (and (fx= (word rp 1) 2) (fx= (word ix 0) 1) (fx= (word w 0) 1065353216)
+                (fx= (word x 1) 1065353216)) "overlap rejection wrote input")
+    (must! (fx= (invoke op f 0 0 1073741824 0 rp ix w x o) 0) "valid zero rows, width at cap")
+    (must! (fx= (invoke op f 2 1073741824 0 3 rp ix w x o) 0) "valid zero width, sources at cap")
+    (free-all! (list rp ix w x o))))
+
+;; Checks only the last input/output word intersects, then the exact adjacent neighbours, in a live arena.
+(def- alias-ranges! ((op i64) (f i64) (which i64) (side i64)) -> i64 !ffi
+  (cond
+    ((fx>= which (if (fx= op 3) 4 3)) 0)
+    ((fx>= side 4) (alias-ranges! op f (fx+ which 1) 0))
+    (t
+     (let* ((p (buf! 256)) (q (ffi-ptr-add p 512))
+            (rp (if (fx= which 0) q p))
+            (ix (if (fx= which 1) q (ffi-ptr-add p 128)))
+            (x (if (fx= which 2) q (ffi-ptr-add p 384)))
+            (w (if (fx= which 3) q (ffi-ptr-add p 256)))
+            (n (cond ((fx= which 0) 4) ((fx= which 2) 8) (t 5)))
+            (delta (cond ((fx= side 0) (fx- n 1)) ((fx= side 1) -5) ((fx= side 2) n) (t -6)))
+            (o (ffi-ptr-add q (fx* 4 delta)))
+            (label (cat "full-range alias input " (str which) " side " (str side))))
+       ;; Poison first, then restore immutable metadata, including when it occupies an output endpoint.
+       (poison! p 0 256)
+       (words! rp 0 '(0 2 3 5))
+       (words! ix 0 '(0 3 1 2 0))
+       (words! w 0 '(1065353216 1065353216 1065353216 1065353216 1065353216))
+       (features! x 0 8)
+       (must! (fx= (invoke op f 3 4 2 5 rp ix w x o) (if (fx< side 2) -1 0)) label)
+       (if (fx>= side 2) (worst-gap op 3 2 0 rp ix w x o 0.0) 0.0)
+       (c-free p)
+       (alias-ranges! op f which (fx+ side 1))))))
+
+;; Calls the range helper with raw u64 bit patterns passed in i64 ABI slots.
+(def- over ((f i64) (a int) (an i64) (b int) (bn i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) f a an b bn))
+
+;; Exercises unsigned addresses, adjacent and empty ranges, and wrap in either argument.
+(def- overlap! ((f i64)) -> i64 !ffi
+  (must! (fx= (over f 16 8 24 3) 0) "adjacent ranges")
+  (must! (fx= (over f 24 3 16 8) 0) "adjacent ranges reversed")
+  (must! (fx= (over f 16 8 23 1) 1) "one-byte intersection")
+  (must! (fx= (over f 16 0 8 16) 0) "first empty")
+  (must! (fx= (over f 8 16 16 0) 0) "second empty")
+  (must! (fx= (over f -4 4 0 1) 1) "first address wraps")
+  (must! (fx= (over f 0 1 -4 4) 1) "second address wraps")
+  (must! (fx= (over f -4 4 16 0) 1) "wrapping first with empty second")
+  (must! (fx= (over f 16 0 -4 4) 1) "empty first with wrapping second")
+  (must! (fx= (over f 0 8 -16 8) 0) "compare addresses as unsigned")
+  (must! (fx= (over f 9223372036854775806 5 -9223372036854775808 1) 1) "intersection across sign bit"))
+
+;; Runs the kernel between fenv operations. Linux x86-64 bits 1, 4 and 8 are invalid, divide-by-zero and overflow.
+(def- fenv-clean! ((op i64) (f i64) (d i64) (e i64) (rp i64) (ix i64) (w i64) (x i64) (o i64)) -> i64 !ffi
+  (poison! o 0 d)
+  (must! (fx= (c-feclear 13) 0) "feclearexcept")
+  (let* ((rc (invoke op f 1 2 d e rp ix w x o)) (flags (c-fetest 13)))
+    (must! (fx= rc 0) "fenv call failed")
+    (must! (fx= flags 0) (cat "unexpected fenv flags " (str flags)))))
+
+;; Guard pages immediately follow two tight source rows and a tight destination row, with no allocator slack.
+(def- guard! ((op i64) (f i64) (d i64)) -> i64 !ffi
+  (let* ((pg (c-sysconf 30)) ;; glibc _SC_PAGESIZE
+         (bytes (fx* pg 4)) (rp (buf! 2)) (ix (buf! 2)) (w (buf! 2)))
+    (must! (fx>= pg (fx* d 8)) "sysconf(_SC_PAGESIZE)")
+    ;; Linux MAP_PRIVATE | MAP_ANONYMOUS; both guard pages use PROT_NONE.
+    (let ((p (c-mmap 0 bytes 3 34 -1 0)))
+      (must! (not (or (= p -1) (= p 0))) "mmap guard pages")
+      (let* ((hi (ffi-ptr-add p pg)) (end (ffi-ptr-add hi (fx* pg 2)))
+             (x (ffi-ptr-add p (fx- pg (fx* d 8)))) (o (ffi-ptr-add p (fx- (fx* pg 3) (fx* d 4)))))
+        (must! (fx= (c-mprotect hi pg 0) 0) "protect source end")
+        (must! (fx= (c-mprotect end pg 0) 0) "protect destination end")
+        ;; Oversized counts must be rejected before even the first CSR read.
+        (reject! op f 1073741825 2 0 0 hi ix w x o "row cap before reading CSR")
+        (reject! op f 1 2 0 1073741825 hi ix w x o "edge cap before reading CSR")
+        (words! rp 0 '(0 2))
+        (words! ix 0 '(1 0))
+        (words! w 0 '(1056964608 3212836864))
+        (features! x 0 (fx* d 2))
+        (fenv-clean! op f d 2 rp ix w x o)
+        (worst-gap op 1 d 0 rp ix w x o 0.0)
+        (must! (fx= (c-munmap p bytes) 0) "munmap guard pages")))
+    (free-all! (list rp ix w))))
+
+;; Uses an exact bit comparison for signed zero, infinity and NaN payload policy.
+(def- check-bits! ((o i64) (i i64) (want (list i64)) (label str)) -> i64 !ffi
+  (if (null want) 0
+    (progn (must! (fx= (word o i) (car want)) (cat label " lane " (str i)))
+           (check-bits! o (fx+ i 1) (cdr want) label))))
+
+;; Tests Inf/NaN in real lanes and where an incorrect unmasked tail load would read them.
+(def- specials! ((op i64) (f i64)) -> i64 !ffi
+  (let ((rp (buf! 2)) (ix (buf! 2)) (w (buf! 2)) (x (buf! 34)) (o (buf! 17)))
+    (words! ix 0 '(0 1))
+    (words! rp 0 '(0 0))
+    (word! o 0 2143289345)
+    (fenv-clean! op f 1 0 rp ix w x o)
+    (check-bits! o 0 '(0) "empty output")
+    (words! rp 0 '(0 2))
+    (cond
+      ((fx= op 2)
+       ;; Both NaN argument orders, both signed-zero orders, and both infinities.
+       (words! x 0 '(2143289361 1077936128 0 2147483648 4286578688 2139095040
+                     1073741824 2143289378 2147483648 0 4286578688 1065353216))
+       (poison! o 0 6)
+       (must! (fx= (invoke op f 1 2 6 2 rp ix w x o) 0) "special max")
+       (check-bits! o 0 '(1073741824 2143289378 2147483648 0 4286578688 2139095040) "max NaN/tie order"))
+      ((fx= op 3)
+       ;; Either sign of zero must suppress +Inf, sNaN and -Inf in the source.
+       (words! x 0 '(2139095040 2141192209 4286578688 1077936128 3221225472 1065353216))
+       (words! w 0 '(2147483648 1065353216))
+       (fenv-clean! op f 3 2 rp ix w x o)
+       (check-bits! o 0 '(1077936128 3221225472 1065353216) "negative zero weight")
+       (word! w 0 0)
+       (fenv-clean! op f 3 2 rp ix w x o)
+       (check-bits! o 0 '(1077936128 3221225472 1065353216) "positive zero weight")
+       (words! rp 0 '(0 1))
+       (words! x 0 '(1077936128 3221225472 1065353216 0 2139095039 2141192209))
+       (word! w 0 2139095040)
+       (fenv-clean! op f 3 1 rp ix w x o)
+       (check-bits! o 0 '(2139095040 4286578688 2139095040) "infinite weight")
+       (word! w 0 2139095039)
+       (word! x 0 1065353216)
+       (word! x 1 3212836864)
+       (fenv-clean! op f 3 1 rp ix w x o)
+       (check-bits! o 0 '(2139095039 4286578687 2139095039) "finite weight with poisoned padding")
+       ;; (1 + 2^-23) * (1 - 2^-23) rounds to one before adding to -1; FMA would not give zero.
+       (words! rp 0 '(0 2))
+       (words! w 0 '(3212836864 1065353217))
+       (words! x 0 '(1065353216 1065353214))
+       (fenv-clean! op f 1 2 rp ix w x o)
+       (check-bits! o 0 '(0) "separately rounded multiply and add width 1")
+       (words! x 0 '(1065353216 1065353216 1065353214 1065353214))
+       (fenv-clean! op f 2 2 rp ix w x o)
+       (check-bits! o 0 '(0 0) "separately rounded multiply and add width 2")
+       (words! x 0 '(1065353216 1065353216 1065353216 1065353216 1065353216 1065353216 1065353216 1065353216
+                     1065353216 1065353216 1065353216 1065353216 1065353216 1065353216 1065353216 1065353216
+                     1065353216
+                     1065353214 1065353214 1065353214 1065353214 1065353214 1065353214 1065353214 1065353214
+                     1065353214 1065353214 1065353214 1065353214 1065353214 1065353214 1065353214 1065353214
+                     1065353214))
+       (fenv-clean! op f 17 2 rp ix w x o)
+       (check-bits! o 0 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) "separately rounded multiply and add width 17"))
+      (t
+       (words! x 0 '(2143289361 2139095040 4286578688 1077936128 1065353216 1065353216))
+       (poison! o 0 3)
+       (must! (fx= (invoke op f 1 2 3 2 rp ix w x o) 0) "special sum/mean")
+       (let ((v (value o 0))) (must! (not (f64= v v)) "sum/mean must preserve NaN"))
+       (check-bits! o 1 '(2139095040 4286578688) "sum/mean infinities")))
+    (free-all! (list rp ix w x o))))
+
+;; Checks every entry in one dispatch arm.
+(def- check-ops! ((so i64) (names (list str)) (op i64) (arm str)) -> i64 (!ffi !io)
+  (if (null names) 0
+    (let* ((name (car names)) (f (sym! so name)) (worst (finite-widths! op f '(0 1 2 15 16 17 31 32 33 64 257) 0.0)))
+      (invalid! op f)
+      (alias-ranges! op f 0 0)
+      (guard! op f 1)
+      (guard! op f 15)
+      (guard! op f 16)
+      (guard! op f 17)
+      (guard! op f 257)
+      (specials! op f)
+      (print (cat "[PASS] " arm " " name " worst absolute error " (str worst)))
+      (check-ops! so (cdr names) (fx+ op 1) arm))))
+
+;; Reads libc's actual environment, distinguishing unset from the empty string and preserving the entire value.
+(def- override-value () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512")))
+    (if (= p 0) nil (ffi-read-cstr p (fx+ 1 (c-strlen p))))))
+
+;; Puts back exactly the saved state, not just a boolean setting.
+(def- override! ((v (? str))) -> i64 !ffi
+  (must! (fx= (if (null v) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" v 1)) 0) "set AVX-512 override")
+  (must! (equal v (override-value)) "AVX-512 override differs from requested value"))
+
+;; Checks the same cached CPU guard used by the dispatcher and exercises each public kernel.
+(def- arm! ((so i64) (off bool)) -> i64 (!ffi !io)
+  (let* ((probe (sym! so "v512_gnn_has_avx512"))
+         (wide (call-c-fn (c-fn () -> i64) probe))
+         (arm (if (fx= wide 1) "AVX-512" "fallback")))
+    (must! (if off (fx= wide 0) (or (fx= wide 0) (fx= wide 1))) "unexpected dispatch feature state")
+    (if (and (not off) (fx= wide 0))
+      (progn (print "[SKIP] AVX-512 GNN parity: CPU or OS support unavailable") 0)
+      (progn
+        (overlap! (sym! so "v512_gnn_check_overlap"))
+        (check-ops! so '("v512_csr_segment_sum_f32" "v512_csr_segment_mean_f32" "v512_csr_segment_max_f32"
+                         "v512_csr_edge_weighted_agg_f32") 0 arm)))))
+
+;; Loads one independent image and verifies the expected arm.
+(def- load-arm! ((path str) (off bool)) -> i64 (!ffi !io)
+  (let ((so (c-dlopen path 2)))
+    (must! (not (= so 0)) "dlopen")
+    (arm! so off)
+    (must! (fx= (c-dlclose so) 0) "dlclose")))
+
+;; Builds verified machine code and loads fresh copies so environment changes precede each first probe.
+(def- suite! ((alien str) (cc (list str)) (dir str)) -> i64 (!ffi !exec !io !fs-ro)
+  (let* ((obj (cat dir "/gnn.o")) (wide (cat dir "/wide.so")) (off (cat dir "/fallback.so")) (saved (override-value)))
+    (step! (list alien "--file" (or (sh/getenv "ALIEN_GNN_SOURCE") "ext/ml/rt_aln/cpu/simd/simd_v512_gnn.als")
+                 "--target" "x86-64-linux" (or (sh/getenv "ALIEN_GNN_OPT") "-O2")
+                 "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! (append cc (list "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" "-o" wide obj)))
+    (step! (list "cp" wide off))
+    (override! "1")
+    (load-arm! off t)
+    (override! "0")
+    (load-arm! wide nil)
+    (override! saved)
+    (print "[PASS] v512_gnn CSR parity and exact environment restore")
+    0))
+
+;; Entry point for the standard compiled runtime parity runner.
+(def main () -> i64 (!ffi !io !exec !fs-ro !try)
+  (let ((cc (ch/cc-command)) (alien (or (sh/getenv "ALIEN") "build/alien")))
+    (cond ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] v512_gnn: requires Linux x86-64") 0)
+          ((null cc) (print "[SKIP-SUITE] v512_gnn: C linker not found") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] v512_gnn: alien not found") 0)
+          (t (sh/with-temp-dir "v512-gnn" (lambda ((dir str)) -> i64 (suite! alien cc dir)))))))
