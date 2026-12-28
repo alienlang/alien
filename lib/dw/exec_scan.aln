@@ -1084,6 +1084,20 @@
           (filter-valid-bm-loop val want-null in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
           (filter-valid-bm-loop val want-null in-idx in-len (fx+ i 1) out o)))))
 
+  ;; Enumerate set bits in row order, loading each validity word once and masking the last word's padding.
+  (def- filter-all-valid-bm ((bm i64-vec) (invert i64) (n i64) (base i64) (bits i64)
+                            (out !i32-vec) (o i64)) -> c/DwSelVec
+    (cond
+      ((not (fx= bits 0))
+       (filter-all-valid-bm bm invert n base (fxand bits (fx- bits 1))
+                            (i32-vec-set out o (fx+ base (i64-ctz bits))) (fx+ o 1)))
+      ((fx>= base (fx- n 56)) (c/make-dwselvec out o))
+      (t
+       (let* ((next (fx+ base 56)) (remaining (fx- n next))
+              (mask (if (fx>= remaining 56) 72057594037927935 (fx- (fxshl 1 remaining) 1)))
+              (word (i64-vec-ref bm (fx/ next 56))))
+         (filter-all-valid-bm bm invert n next (fxand (fxxor word invert) mask) out o)))))
+
   ;; Extract one row as (pvec DwVal) for general fallback predicate evaluation.
   (def- extract-chunk-row-loop ((sc s/DwSchema) (cols (pvec c/DwColChunk)) (r i64)
                                 (ci i64) (nc i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
@@ -1461,12 +1475,25 @@
       ((p/PredAnd l r) (peel-and-left l tot (cons (SfAndR r tot) ks)))
       (_ (cons pr ks))))
 
+  ;; Enumerate scalar validity bits for a whole chunk, falling back to the indexed scan for other inputs.
+  (def- filter-null-test ((sc s/DwSchema) (ch c/DwChunk) (pred p/DwPred) (col-idx i64)
+                          (want-null bool) (n i64)) -> (res/Result c/DwSelVec s/DwErr)
+    (let* ((cols (c/dwchunk-cols ch)) (col (if (col-ok-p cols col-idx) (pvec-ref cols col-idx) nil)))
+      (if (and (not (null col)) (scalar-col-chunk-p col) (fx>= n 0))
+        (let ((bm (c/dw-col-valid col)))
+          (if (null bm)
+            (res/Ok (if want-null (c/make-dwselvec (i32-vec-make 0 0) 0) (c/dw-sel-all n)))
+            (res/Ok (filter-all-valid-bm bm (if want-null 72057594037927935 0) n -56 0 (i32-vec-make n 0) 0))))
+        (dw-filter-chunk-sel sc ch pred (c/dw-sel-all n)))))
+
   ;; Filter all rows [0..nr) on one non-PredAnd leaf predicate without allocating an identity SelVec when specialized.
   (def- filter-chunk-all-leaf ((sc s/DwSchema) (ch c/DwChunk) (nr i64) (pred p/DwPred)) -> (res/Result c/DwSelVec s/DwErr)
     (let ((cols (c/dwchunk-cols ch)))
       (match pred
         (p/PredTrue (res/Ok (c/dw-sel-all nr)))
         (p/PredFalse (res/Ok (c/make-dwselvec (i32-vec-make 0 0) 0)))
+        ((p/PredIsNull (p/ExprCol c0)) (filter-null-test sc ch pred c0 t nr))
+        ((p/PredIsNotNull (p/ExprCol c0)) (filter-null-test sc ch pred c0 nil nr))
         ((p/PredOr (p/PredCmp p/CmpEq (p/ExprCol c1) (p/ExprLit v1))
                    (p/PredCmp p/CmpEq (p/ExprCol c2) (p/ExprLit v2)))
          (let ((k1 (match v1 ((s/DwValI32 x) x) ((s/DwValI64 x) x) (_ -999999999999)))
