@@ -1,0 +1,35 @@
+;;; Wine probe for win64_http_ws_live_parity_test.aln. A stock Win64 program, not an ACR one: cross-compile
+;;; with --target win64 and link without a CRT. It checks ntdll!wine_get_version inside the Windows
+;;; executable itself and prints wine on Wine alone or native on real Windows, so the suite can choose
+;;; one ACR worker on Wine and four elsewhere without trusting the runner's filename.
+
+(extern-c wal-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c wal-loaded "GetModuleHandleW" ((name c-ptr)) -> i64)
+(extern-c wal-export "GetProcAddress" ((image i64) (name c-str)) -> i64)
+
+;; Size of every shared scratch buffer: 32767 UTF-16 units and a terminator.
+(def- wide-bytes () -> i64 65536)
+
+;; Strict UTF-8 to UTF-16. An embedded NUL would silently truncate a path or command line.
+(def- to-wide ((s str) (dst int)) -> bool !ffi
+  (and (fx< (bytes-find-byte s 0 0) 0) (fx> (wal-mb 65001 8 s -1 dst 32767) 0)))
+
+;; Run f with s converted to UTF-16, always releasing the buffer. Unconvertible text is a runner error.
+(def- (with-wide a !e) ((s str) (f (fn (int) a !e))) -> a (!ffi !e)
+  (let ((w (ffi-alloc-buf (wide-bytes))))
+    (unwind-protect
+      (if (to-wide s w) (f w) (error (cat "cannot convert to UTF-16: " s)))
+      (ffi-free-buf w (wide-bytes)))))
+
+;; Address of an ntdll function, or 0.
+(def- ntdll-export ((name str)) -> i64 !ffi
+  (let ((image (with-wide "ntdll.dll" (lambda ((w int)) (wal-loaded w)))))
+    (if (fx= image 0) 0 (wal-export image name))))
+
+;; True on Wine alone, whose ntdll exports a function that Windows does not have.
+(def- wine-p () -> bool !ffi
+  (not (fx= (ntdll-export "wine_get_version") 0)))
+
+;; Print wine or native for the worker count decision, then complete.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (progn (write-stdout (if (wine-p) "wine\n" "native\n")) (write-stdout "complete\n") 0))
