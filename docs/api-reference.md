@@ -2044,7 +2044,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Cap:** `pure`
   - **Description:** NTT transform over `n` consecutive 256-coeff polynomials at offset `o` of `v` (modes `0`/`1`: FIPS 204 NTT/invNTT; `2`/`3`: FIPS 203 NTT/invNTT; updates `!i64-vec` in place, copies shared; bit-identical to [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) / [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln); outputs sign-extended from bit 60).
   - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf for each polynomial whose 256 input lanes are all in range; AArch64 Linux ASIMD 2-lane Montgomery leaf in standalone executables, with no range test; portable code elsewhere. An invalid mode or an out-of-bounds slice is fatal.
-  - **AVX2 input range:** Every lane `x` must satisfy `-2^30 <= x < 2^30` in mode `0`, `-2^29 <= x < 2^29` in mode `1`, `-2^15 <= x < 2^15` in mode `2` and `-2^13 <= x < 2^13` in mode `3`.
+  - **AVX2 input range:** Every lane `x` must satisfy `-2^30 <= x < 2^30` in mode `0`, `-2^29 <= x < 2^29` in mode `1`, `-2^15 <= x < 2^15` in mode `2` and `-2^13 <= x < 2^13` in mode `3`. For generated or checked keys, the inputs from `crypto_mldsa` (modes `0` and `1`) and `crypto_mlkem` (modes `2` and `3`) are inside.
   - **Outside the range:** The AVX2 code returns without writing and portable code computes the same result. Control flow, and so timing, can then depend on the input, so keep secret lanes in range. `--ct-check` [does not check the range](cryptography.md#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed).
   - **`ALIEN_NO_HW_PQC=1`:** Forces portable code in standalone Linux executables (`--bin`). x86-64 programs linked from an object file (`--lib`, `--out-obj`, `--link-exe`, `--link-shared`) do not read it. They can still use the AVX2 leaf when the CPU supports it. AArch64 programs linked from one always use portable code.
 - **[`i64-vec-pqmul`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L1204):**
@@ -2052,9 +2052,13 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Cap:** `pure`
   - **Description:** NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
   - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf when the selected input lanes are all in range; AArch64 Linux ASIMD 2-lane leaf in standalone executables, with no range test; portable code elsewhere. An invalid spec or an out-of-bounds index is fatal.
+  - **Library dispatch:** The library functions use this builtin only for calls that fit `spec`, and otherwise run their own coefficient loops, which do not test the range:
+    - `product-at` (modes `0` and `1`): when `count = 256` and each of the offsets `o`, `ai` and `bi` is a multiple of 256 in `[0, 65536)`.
+    - `basemul-acc-at` (mode `2`): when `1 <= k <= 4` and each of the offsets `o`, `ao` and `bo` and the stride `as` is a multiple of 256 in `[0, 65536)`.
   - **AVX2 input range:** Applies only to the polynomials that `spec` selects, not to other lanes of `d`, `a` or `b`:
     - Modes `0` and `1` (ML-DSA): `-2^29 <= x < 2^29` for every lane `x` of polynomial `ao` of `a` and polynomial `bo` of `b`. Mode `1` also tests the old contents of polynomial `o` of `d`, which it adds to.
-    - Mode `2` (ML-KEM): `-2^15 <= x < 2^15` for every lane `x` of polynomials `ao + j*as` of `a` and `bo + j` of `b`, for `0 <= j < k`.
+    - Mode `2` (ML-KEM): `-2^15 <= x < 2^15` for every lane `x` of polynomials `ao + j*as` of `a` and `bo + j` of `b`, for `0 <= j < k`. The old contents of `d` are not tested.
+    - For generated or checked keys, the operands from `crypto_mldsa` and `crypto_mlkem` are inside.
   - **Outside the range:** As for `i64-vec-ntt`: the AVX2 code returns without writing, portable code computes the same result, and control flow and timing can depend on the input.
   - **`ALIEN_NO_HW_PQC=1`:** Forces portable code in standalone Linux executables (`--bin`). x86-64 programs linked from an object file (`--lib`, `--out-obj`, `--link-exe`, `--link-shared`) do not read it. They can still use the AVX2 leaf when the CPU supports it. AArch64 programs linked from one always use portable code.
 - **[`i64-vec-ecc`](../src/air/rt/xa_air_rt_w1_data_modexp.aln#L1328):**
