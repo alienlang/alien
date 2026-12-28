@@ -388,7 +388,8 @@
       (let (((d1 !u8-vec) (orient-flat-row! src sw sh srow dw bpp ori dy 0 dst (fx* dy drow) step)))
         (orient-flat-rows! src sw sh srow dw dh drow bpp ori step (fx+ dy 1) d1))))
 
-  ;; Applies an EXIF orientation tag (1..8) to img; 0 or 1 returns img unchanged.
+  ;; Applies an EXIF orientation tag (1..8) to img; 0 or 1 returns img unchanged. The once-per-image source stride
+  ;; uses cond like media_exif_geom's D4 maps, since a dense case here would carry a writable jump table for 7 values.
   (def image-apply-orientation ((img Image) (orient i64)) -> Image
     (cond
       ((or (fx<= orient 1) (fx> orient 8)) img)
@@ -406,11 +407,10 @@
               ((out !u8-vec) (if (or (fx= bpp 1) (fx= bpp 3) (fx= bpp 4))
                                (d4/orient-buf! (image-bytes img) 0 srow sw sh orient bpp
                                                (u8-vec-make nbytes 0) dw dh drow nbytes)
-                               (let ((step (case orient
-                                             ((2 3) (fx- 0 bpp))
-                                             ((4) bpp)
-                                             ((5 8) srow)
-                                             (else (fx- 0 srow)))))
+                               (let ((step (cond ((or (fx= orient 2) (fx= orient 3)) (fx- 0 bpp))
+                                                 ((fx= orient 4) bpp)
+                                                 ((or (fx= orient 5) (fx= orient 8)) srow)
+                                                 (t (fx- 0 srow)))))
                                  (orient-flat-rows! (image-bytes img) sw sh srow dw dh drow bpp orient step 0
                                                     (u8-vec-make nbytes 0))))))
          (make-image dw dh ch depth (image-colorspace img) out (vec) 0)))
