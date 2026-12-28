@@ -1,0 +1,593 @@
+;;; Retained CPU-side PTX contracts from these original suites:
+;;; m15_tf32_plan_adamw_test.aln, m15_tf32_adamw_dlpack_cabi_test.aln,
+;;; m30_hopper_soc_cabi_test.aln, m15_hopper_blackwell_readiness_test.aln,
+;;; m13_gpu_plan_perf_test.aln, m15_ptx_diet_test.aln,
+;;; m18_dw_hash_ptx_exec_test.aln, and m9_cgraph_ptx_audit_test.aln.
+;;; Checks raw production output, not the runtime loader, driver, or assembler.
+;;; Runner: alien-run
+
+(import compress.codec_limits :as limits)
+(import compress.lzma :as lz)
+(import emit_8gpu_scale :as scale8)
+(import emit_ann :as ann)
+(import emit_awq_gptq :as awq)
+(import emit_conv1d_direct :as conv)
+(import emit_cuda_kernels :as half)
+(import emit_cuda_optim :as optim)
+(import emit_deepseek_mla :as ds)
+(import emit_deltanet :as dn)
+(import emit_dw_stream :as dw)
+(import emit_elastic_tbe :as etbe)
+(import emit_ep8_train :as ep8)
+(import emit_flash_attn :as fa)
+(import emit_flash_b128 :as fb128)
+(import emit_flash_bwd_v2 :as fbwd)
+(import emit_flash_fa4_cg2_sm100 :as cg2)
+(import emit_flash_fa4_sm100 :as fa4)
+(import emit_flux :as flux)
+(import emit_grammar :as gram)
+(import emit_hstu_fast :as hstu)
+(import emit_hstu_prefix :as hstup)
+(import emit_jagged_attn :as jag)
+(import emit_kimi_fp8 :as kimi)
+(import emit_llama3 :as l3)
+(import emit_llama3_argmax :as argmax)
+(import emit_llama4 :as l4)
+(import emit_mamba2 :as mamba)
+(import emit_mla_fp8 :as mla)
+(import emit_moe_w4_tc :as moe)
+(import emit_mxfp4 :as mx)
+(import emit_nvfp4 :as nv)
+(import emit_omni :as omni)
+(import emit_omni_talker :as talker)
+(import emit_p1b_util :as pu)
+(import emit_plan_ops :as plan)
+(import emit_pretrain :as pretrain)
+(import emit_quant_suite :as quant)
+(import emit_q3_bf16_moe :as q3bf)
+(import emit_quant_w4_turbo :as w4t)
+(import emit_qwen3_moe :as q3)
+(import emit_qwen3_tp8 :as ep)
+(import emit_qwen3_vl_tp8 :as qvl)
+(import emit_recsys :as rec)
+(import emit_recsys_e2e :as rse)
+(import emit_recsys_quant :as rq)
+(import emit_serve_ext :as serve)
+(import emit_shampoo :as shampoo)
+(import emit_sm90a_wgmma :as wgmma)
+(import emit_tbe_fast :as tbe)
+(import emit_topk_fast :as topk)
+(import emit_tts :as tts)
+(import emit_video_dit :as video)
+(import emit_vision_vit :as vision)
+(import emit_vit_fused :as vit)
+(import emit_vlm :as vlm)
+(import emit_w8a8 :as w8a8)
+(import emit_whisper :as whisper)
+(import f32_math :as fm)
+(import hopper_soc :as hopper)
+(import ml.num :as num)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ptx_emit_cabi :as ptxc)
+(import result :as res)
+(import str :as s)
+
+;; Stop at the first broken contract and give its label rather than a bare false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error label)))
+
+;; Count non-overlapping tokens without rebuilding suffixes of large modules.
+(def- occurrences ((text str) (token str) (start i64) (n i64)) -> i64
+  (let ((i (string-find text token start)))
+    (if (fx< i 0) n (occurrences text token (fx+ i (len token)) (fx+ n 1)))))
+
+;; Isolate one named entry so an opcode in a neighboring kernel cannot satisfy its check.
+(def- entry ((ptx str) (name str)) -> str
+  (let* ((start (string-find ptx (cat ".entry " name "(") 0))
+         (end (if (fx< start 0) -1 (string-find ptx "\n}" start))))
+    (check (cat name ": missing PTX entry body") (fx>= end 0))
+    (sub ptx start (fx+ end 2))))
+
+;; Share the target and exact entry-count checks across the two verification paths.
+(def- checked-entries ((label str) (target str) (count i64) (ptx str) (r (pair sym any))) -> i64
+  (check (cat label ": " (str (cdr r))) (eq (car r) 'ok))
+  (check (cat label ": malformed PTX header or wrong target (expected " target ")")
+    (and (s/starts-with ptx ".version ")
+         (s/contains ptx (cat "\n.target " target "\n"))
+         (s/contains ptx "\n.address_size 64\n")))
+  (check (cat label ": expected " (str count) " entries, got " (str (cdr r))) (fx= (cdr r) count))
+  (cdr r))
+
+;; Validate standard modules with full ISA and async ordering checks.
+(def- module-entries ((label str) (target str) (count i64) (ptx str)) -> i64
+  (checked-entries label target count ptx (ptxc/verify-cabi-ptx ptx)))
+
+;; These Hopper warpgroup modules need ISA validation without single-thread async CFG analysis.
+(def- hopper-entries ((label str) (count i64) (ptx str)) -> i64
+  (checked-entries label "sm_90a" count ptx (ptxc/verify-cabi-ptx-isa ptx)))
+
+;; Pin kernel-local instruction or ABI fragments without freezing whole PTX dumps.
+(def- requires-text ((label str) (text str) (tokens (list str))) -> bool
+  (if (null tokens) t
+    (progn
+      (check (cat label ": missing " (car tokens)) (s/contains text (car tokens)))
+      (requires-text label text (cdr tokens)))))
+
+;; Retain the 11-argument optimizer launch ABI and Hopper SoC entry contracts.
+(def- training-and-soc () -> i64
+  (let* ((adam (optim/emit-cuda-optim-ptx))
+         (rms (hopper/hopper-soc-rms-ptx))
+         (soc (hopper/hopper-soc-sm90a-ptx))
+         (f32 (entry adam "alien_optim_adamw_f32"))
+         (amp (entry adam "alien_optim_adamw_amp_bf16")))
+    (check-adamw-abi "AdamW f32" f32)
+    (check-adamw-abi "AdamW AMP" amp)
+    (requires-text "Hopper residual RMSNorm" rms
+      '(".entry alien_hopper_res_rmsnorm_bf16_d8192(" ".entry alien_hopper_res_rmsnorm_bf16_gen("))
+    (requires-text "Hopper grouped GEMM and FA3" soc
+      '(".entry alien_hopper_ggemm_bf16_c1(" ".entry alien_hopper_ggemm_fp8_c1("
+        ".entry alien_hopper_fa3_bf16_s2q2(" ".entry alien_hopper_fa3_fp8_bc128(" "wgmma.mma_async"))
+    (fx+ (module-entries "CUDA optimizer" "sm_80" 6 adam)
+         (fx+ (module-entries "Hopper RMSNorm" "sm_90a" 2 rms)
+              (hopper-entries "Hopper SoC GEMM/FA3" 4 soc)))))
+
+;; Keep the distinct target paths, kernel counts, and native versus fallback instructions.
+(def- readiness-modules () -> i64
+  (let* ((p90 (wgmma/emit-sm90a-wgmma-ptx)) (p89 (wgmma/emit-sm89-wgmma-fb-ptx))
+         (p80 (wgmma/emit-sm80-wgmma-fb-ptx)) (nvptx (nv/emit-nvfp4-ptx))
+         (fa4ptx (cg2/emit-flash-fa4-cg2-sm100-ptx)))
+    (requires-text "Hopper WGMMA" p90 '("wgmma.mma_async" "cp.async.bulk.tensor"))
+    (requires-text "Ada MMA fallback" p89 '("mma.sync.aligned"))
+    (requires-text "Ampere MMA fallback" p80 '("mma.sync.aligned"))
+    (check "no Hopper WGMMA instructions in fallback images"
+      (not (or (s/contains p89 "wgmma.mma_async") (s/contains p80 "wgmma.mma_async"))))
+    (requires-text "NVFP4 and Gemma-4" nvptx
+      '(".entry nvfp4_gemm_m16_bf16(" ".entry g4_qk_norm_rope_kv_d512_fp8(" ".entry g4_attn_prefill_d256_bf16("))
+    (requires-text "FA4 CG2" fa4ptx
+      '(".entry fa4_fwd_cg2_fp8_bhsd_d128(" ".entry fa4_fwd_cg2_bf16_bshd_d128("
+        ".entry fa4_fwd_cg2_bf16_bhsd_d128(" "tcgen05.mma"))
+    (fx+ (hopper-entries "Hopper WGMMA" 17 p90)
+         (fx+ (module-entries "Ada WGMMA fallback" "sm_89" 17 p89)
+              (fx+ (module-entries "Ampere WGMMA fallback" "sm_80" 17 p80)
+                   (fx+ (module-entries "NVFP4" "sm_80" 46 nvptx)
+                        (module-entries "FA4 CG2" "sm_100f" 3 fa4ptx)))))))
+
+;; Check the plan RecSys image and its TBE, HSTU and TOPK extensions as loaded together by the runtime.
+(def- plan-modules () -> i64
+  (let* ((ptx (cat (plan/emit-plan-recsys-ptx) "\n" (plan/emit-topk-f32-entries) "\n" (plan/emit-batch-copy-entries) "\n"
+                  (pu/strip-ptx-preamble (tbe/emit-tbe-fast-ptx)) (pu/strip-ptx-preamble (tbe/emit-tbe-sr-ptx))
+                  (pu/strip-ptx-preamble (hstu/emit-hstu-fast-ptx)) (topk/emit-topk-fast-body)))
+         (radix (entry ptx "alien_topk_f32_radix")))
+    (requires-text "plan TOPK radix" radix '(".param " "bar.sync" "st.global"))
+    (requires-text "plan RecSys image" ptx '(".entry alien_plan_batch_copy(" ".entry alien_pr_hstu_fwd(" ".entry alien_pr_tbe_adagrad("))
+    (check "plan RecSys image: a single PTX header" (fx= 1 (occurrences ptx ".version " 0 0)))
+    (fx+ (module-entries "plan RecSys image" "sm_80" 69 ptx)
+         (module-entries "base plan ops" "sm_80" 17 (plan/emit-plan-ops-ptx)))))
+
+;; Locate the last assignment by this opcode before the use; emitter temporaries can be reused.
+(def- last-before ((ptx str) (needle str) (pos i64) (limit i64) (last i64)) -> i64
+  (let ((i (string-find ptx needle pos)))
+    (if (or (fx< i 0) (fx>= i limit)) last (last-before ptx needle (fx+ i 1) limit i))))
+
+;; Return the substring following a token, or an empty string when its delimiter is missing.
+(def- between ((ptx str) (needle str) (end str) (pos i64)) -> str
+  (let* ((i (if (fx< pos 0) -1 (string-find ptx needle pos)))
+         (a (fx+ i (len needle))) (j (if (fx< i 0) -1 (string-find ptx end a))))
+    (if (fx< j 0) "" (sub ptx a j))))
+
+;; True when the first operand of any intervening instruction overwrites the lane register.
+(def- written? ((lines (list str)) (reg str)) -> bool
+  (if (null lines) nil
+    (let* ((ws (s/split-ws (s/trim (car lines))))
+           (inst (if (and (pairp ws) (s/starts-with (car ws) "@")) (cdr ws) ws))
+           (dest (if (pairp (cdr inst)) (cadr inst) "")))
+      (or (equal dest (cat reg ",")) (equal dest (cat reg ";")) (written? (cdr lines) reg)))))
+
+;; Track the guard's lane register through the emitted moves back to %tid.x.
+(def- lane-zero-source? ((ptx str) (reg str) (use i64)) -> bool
+  (let* ((mov-s (cat "mov.s32 " reg ", ")) (p (last-before ptx mov-s 0 use -1))
+         (mov-b (cat "mov.b32 " (between ptx mov-s ";" p) ", ")) (q (last-before ptx mov-b 0 p -1))
+         (mov-u (cat "mov.u32 " (between ptx mov-b ";" q) ", ")) (r (last-before ptx mov-u 0 q -1))
+         (e (if (fx< p 0) -1 (string-find ptx "\n" p))))
+    (and (fx>= r 0) (equal (between ptx mov-u ";" r) "%tid.x")
+         (fx>= e 0) (fx< e use) (not (written? (s/split-lines (sub ptx (fx+ e 1) use)) reg)))))
+
+;; Read the emitted predicate, thread register, and branch label without relying on register numbering.
+(def- adagrad-guard ((ptx str)) -> (list str)
+  (let* ((i (string-find ptx "setp.eq.s32 " 0)) (p (between ptx "setp.eq.s32 " "," i)))
+    (list p (between ptx (cat p ", ") ", 0;" i) (between ptx (cat "@!" p " bra ") ";" i))))
+
+;; Only lane 0 may update row_acc and publish the step; all shared reads follow the common barrier.
+(def- adagrad-ok? ((ptx str)) -> bool
+  (let* ((g (adagrad-guard ptx)) (p (nth 0 g)) (reg (nth 1 g)) (label (nth 2 g))
+         (eq-at (string-find ptx "setp.eq.s32 " 0))
+         (guard (cat "setp.eq.s32 " p ", " reg ", 0;\n@!" p " bra " label ";"))
+         (bra (string-find ptx guard 0))
+         (gl (if (fx< bra 0) -1 (string-find ptx "st.global.f32 " bra)))
+         (st (if (fx< gl 0) -1 (string-find ptx "s_step" gl)))
+         (ss (if (fx< st 0) -1 (string-find ptx "st.shared.f32 " st)))
+         (lab (if (fx< ss 0) -1 (string-find ptx (cat label ":\nbar.sync 0;") ss)))
+         (bar (if (fx< lab 0) -1 (fx+ lab (fx+ (len label) 2))))
+         (ld (if (fx< bar 0) -1 (string-find ptx "ld.shared.f32 " bar))))
+    (and (not (or (equal p "") (equal reg "") (equal label "")))
+         (fx>= ld 0) (fx= bra eq-at) (lane-zero-source? ptx reg eq-at)
+         (fx= (string-find ptx "ld.shared.f32 " 0) ld)
+         (fx= (string-find ptx "st.global.f32 " 0) gl)
+         (fx= (string-find ptx "bar.sync 0;" bra) bar))))
+
+;; Make a one-site control mutation without touching neighboring instructions.
+(def- replace-first ((text str) (old str) (new str)) -> str
+  (let ((i (s/index-of text old)))
+    (if (fx< i 0) text (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+;; Replay every M9 negative control and require each mutation to change the original entry.
+(def- adagrad-controls ((ptx str)) -> i64
+  (let* ((g (adagrad-guard ptx)) (p (nth 0 g)) (reg (nth 1 g)) (label (nth 2 g))
+         (setp (cat "setp.eq.s32 " p ", " reg ", 0;")) (bra (cat "@!" p " bra " label ";"))
+         (guard (cat setp "\n" bra)) (bar (cat label ":\nbar.sync 0;"))
+         (mutations (list (cons bra "") (cons bra (cat "@" p " bra " label ";"))
+                          (cons bar (cat "bar.sync 0;\n" label ":")) (cons bar (cat label ":"))
+                          (cons "%tid.x" "%ctaid.x") (cons bar (cat label ":\nld.shared.f32 %f0, [0];\nbar.sync 0;"))
+                          (cons "{\n" "{\nld.shared.f32 %f0, [0];\n")
+                          (cons guard (cat setp "\nsetp.eq.s32 " p ", " reg ", 1;\n" bra))
+                          (cons setp (cat "add.s32 " reg ", " reg ", 1;\n" setp))
+                          (cons setp (cat "st.global.f32 [0], %f0;\n" setp))))
+         (renamed (s/replace-all (s/replace-all (s/replace-all ptx label "L_adagrad_done") p "%adagrad_guard") reg "%adagrad_lane")))
+    (check "RowWiseAdagrad: lane-zero broadcast" (adagrad-ok? ptx))
+    (check "RowWiseAdagrad: independent of register and label names" (adagrad-ok? renamed))
+    (reject-adagrad-mutations ptx mutations 0)))
+
+;; Test each control independently to report its failing index.
+(def- reject-adagrad-mutations ((ptx str) (mutations (list (pair str str))) (i i64)) -> i64
+  (if (null mutations) i
+    (let* ((m (car mutations)) (bad (replace-first ptx (car m) (cdr m))))
+      (check (cat "RowWiseAdagrad: mutation " (str i) " not rejected")
+             (and (not (equal bad ptx)) (not (adagrad-ok? bad))))
+      (reject-adagrad-mutations ptx (cdr mutations) (fx+ i 1)))))
+
+;; Verify an ordered instruction chain inside one entry, returning its final opcode offset.
+(def- sequence-end ((text str) (tokens (list str)) (pos i64)) -> i64
+  (if (or (null tokens) (fx< pos 0)) pos
+    (let ((i (string-find text (car tokens) pos)))
+      (sequence-end text (cdr tokens) (if (fx< i 0) -1 (fx+ i (len (car tokens))))))))
+
+;; Pin the size and order of the parameters passed by ADAMW_MULTI_STEP.
+(def- check-adamw-abi ((label str) (ptx str)) -> bool
+  (let ((params (sub ptx 0 (s/index-of ptx ")"))))
+    (check (cat label ": eleven launch parameters") (fx= 11 (occurrences params ".param " 0 0)))
+    (check (cat label ": changed launch parameter order or type")
+      (fx>= (sequence-end params
+              '(".param .u64 p_blk," ".param .u64 p_tens," ".param .u64 p_chunk," ".param .u64 p_state,"
+                ".param .u32 p_nblocks," ".param .u32 p_flags," ".param .f64 p_lr," ".param .f64 p_beta1,"
+                ".param .f64 p_beta2," ".param .f64 p_eps," ".param .f64 p_wd") 0) 0))))
+
+;; Retain the 64-bit index and single-rounding checks alongside the Adagrad race audit.
+(def- graph-audit () -> (pair i64 i64)
+  (let* ((hp (half/emit-cuda-half-ptx)) (rp (rec/emit-recsys-ptx))
+         (bf (entry hp "alien_f64_to_bf16")))
+    (check "half and RecSys: no 32-bit global index" (not (or (s/contains hp "mad.lo.u32") (s/contains rp "mad.lo.u32"))))
+    (check "half: all fifteen 64-bit indices" (fx= 15 (occurrences hp "mad.lo.u64 " 0 0)))
+    (requires-text "f64 to f16" (entry hp "alien_f64_to_f16") '("cvt.rn.f16.f64 "))
+    (check "f64 to bf16: ordered round-to-odd before narrowing"
+      (fx>= (sequence-end bf '("cvt.rz.f32.f64 " "cvt.f64.f32 " "setp.neu.f64 " "or.b32 " ", 1;" "selp." "cvt.rn.bf16.f32 ") 0) 0))
+    (check "half: no double rounding" (not (s/contains hp "cvt.rn.f32.f64")))
+    (cons (fx+ (module-entries "half" "sm_80" 15 hp) (module-entries "RecSys" "sm_80" 22 rp))
+          (adagrad-controls (entry rp "alien_tbe_rowwise_adagrad_apply")))))
+
+;; Read hex independently of the emitter's constant helpers so swapped halves cannot agree by construction.
+(def- hex-int ((text str) (i i64) (v int)) -> int
+  (if (fx= i (len text)) v
+    (let ((d (s/index-of "0123456789ABCDEFabcdef" (sub text i (fx+ i 1)))))
+      (check "invalid PTX hex immediate" (fx>= d 0))
+      (hex-int text (fx+ i 1) (u64-or (u64-shl v 4) (if (fx> d 15) (fx- d 6) d))))))
+
+;; Normalize f64 bit literals and unsigned decimal operands greater than 32 bits into one representation.
+(def- wide-words ((ws (list str)) (acc (list int))) -> (list int)
+  (if (null ws) (reverse acc)
+    (let* ((w (car ws)) (n (len w))
+           (v (cond ((and (fx= n 18) (s/starts-with w "0d")) (hex-int (sub w 2 18) 0 0))
+                    ((fx>= n 10) (s/parse-int-strict w)) (t nil))))
+      (wide-words (cdr ws)
+        (if (and (not (null v))
+                 (if (s/starts-with w "0d") (not (= v 0)) (> v 4294967295)))
+          (cons v acc) acc)))))
+
+;; Convert the golden hex fixtures to the same integer representation as decoded operands.
+(def- hex-ints ((xs (list str)) (acc (list int))) -> (list int)
+  (if (null xs) (reverse acc) (hex-ints (cdr xs) (cons (hex-int (car xs) 0 0) acc))))
+
+;; Pin every wide operand in text order, not just the set of constants present.
+(def- constants ((ptx str) (name str) (hex (list str))) -> i64
+  (let* ((text (s/replace-all (entry ptx name) ";" " "))
+         (got (wide-words (s/split-ws text) nil))
+         (want (hex-ints hex nil)))
+    (check (cat name ": changed 64-bit operand sequence: " (str got) " instead of " (str want)) (equal got want))
+    (length hex)))
+
+;; Both public wide-literal builders must fail closed on noncanonical input.
+(def- reject-hex ((xs (list str)) (n i64)) -> i64 !try
+  (if (null xs) n
+    (let* ((x (car xs)) (a (xa-try (lambda () (pu/u64-hex x)))) (b (xa-try (lambda () (pu/f64-hex x)))))
+      (check (cat "u64-hex accepted '" x "'") (eq (at a 0) 'err))
+      (check (cat "f64-hex accepted '" x "'") (eq (at b 0) 'err))
+      (reject-hex (cdr xs) (fx+ n 2)))))
+
+;; Build arguments for the CPU interpreter without a driver or foreign-function bindings.
+(def- pvec-of ((xs (list any)) (out any)) -> any
+  (if (null xs) out (pvec-of (cdr xs) (pvec-push out (car xs)))))
+
+;; Wrap a typed buffer; simulated wide elements are (lo . hi) pairs.
+(def- buffer ((ty sym) (xs (list any))) -> (list any)
+  (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (pvec-of xs (pvec-empty)))))
+
+;; Preserve scalar width and type when binding an interpreter argument.
+(def- scalar ((ty sym) (value any)) -> (list any) (list 'sim-scalar ty value))
+
+;; Build repeated inputs without non-tail recursion.
+(def- repeat-n ((x any) (n i64) (acc (list any))) -> (list any)
+  (if (fx= n 0) acc (repeat-n x (fx- n 1) (cons x acc))))
+
+;; Collect an interpreter buffer in element order for exact comparisons.
+(def- pvec-list ((v any) (i i64) (acc (list any))) -> (list any)
+  (if (fx= i (pvec-len v)) (reverse acc) (pvec-list v (fx+ i 1) (cons (pvec-ref v i) acc))))
+
+;; Isolate a kernel from its module; the simulator otherwise infers a one-thread limit when absent.
+(def- sim-text ((ptx str) (name str)) -> str
+  (let* ((block (entry ptx name)) (i (s/index-of block "{")))
+    (cat ".version 7.8\n.target sm_80\n.address_size 64\n.visible " (sub block 0 i)
+         (if (s/contains block ".maxntid") "" ".maxntid 256, 1, 1\n")
+         (sub block i (len block)) "\n")))
+
+;; Launch one real emitted entry and read back the named output buffer.
+(def- simulate ((ptx str) (nx i64) (nt i64) (args (list any)) (out str)) -> (list any)
+  (let ((r (pi/ptx-launch ptx (list nx 1 1) (list nt 1 1) args 100000000)))
+    (check (cat "PTX interpreter: " (str (cdr r))) (eq (car r) 'ok))
+    (pvec-list (sim/simbuf-data (get (cadr (cdr r)) out)) 0 nil)))
+
+;; Convert nonnegative integer fixtures to the simulator's two-limb representation.
+(def- as-pairs ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)))
+      (as-pairs (cdr xs) (cons (cons (u64-and x 4294967295) (u64-shr x 32)) acc)))))
+
+;; Exercise seeded unsigned MurmurHash3 over 32- and 64-bit offsets, including an empty segment
+;; and a second block. Expected buckets are fixed fmix64 vectors, not read from a runtime leaf.
+(def- simulate-hash ((d str) (r str)) -> bool
+  (let* ((ids '(0 1 18446744073709551615 9223372036854775808 4294967296 4294967295
+                18446744069414584320 18446744073709551614 1311768469143599768))
+         (wide (as-pairs ids nil)) (xs (append wide (repeat-n (nth 8 wide) 256 nil)))
+         (ptx (sim-text d "dw_stream_jagged_hash_mod")) (offs '(0 2 4 4 6 8 265))
+         (rows (as-pairs '(1000003 7 12884901893) nil))
+         (want0 (as-pairs '(189618 824774 567992 203300 6 3 7389998652 3316453548 7913992528) nil))
+         (want (append want0 (repeat-n (nth 8 want0) 256 nil)))
+         (prefix (list (buffer 'i64 xs) (scalar 'i64 265)))
+         (rest (list (scalar 'i64 7) (buffer 'i64 rows) (scalar 'i64 3)
+                     (buffer 'i64 (repeat-n (cons 0 0) 265 nil)) (scalar 'i64 265)
+                     (scalar 'i64 2) (scalar 'i64 (cons 305419896 2596069104))))
+         (base32 (append prefix (list (buffer 'u32 offs)) rest (list (scalar 'u32 0) (scalar 'i64 0))))
+         (base64 (append prefix (list (buffer 'i64 (as-pairs offs nil))) rest (list (scalar 'u32 1) (scalar 'i64 0))))
+         (rs-args (list (buffer 'i64 wide) (buffer 'u32 (repeat-n 0 9 nil)) (scalar 'u32 9) (scalar 'u32 1000003))))
+    (check "DW hash: 32-bit offsets" (equal (simulate ptx 2 256 base32 "out") want))
+    (check "DW hash: 64-bit offsets" (equal (simulate ptx 2 256 base64 "out") want))
+    (check "RecSys hash: zero seed and all-ones missing ID"
+      (equal (simulate (sim-text r "rs_hash") 1 128 rs-args "y")
+             '(0 360607 4294967295 343483 487422 82526 89473 155357 814591)))))
+
+;; Unpack BF16 pairs, retaining the single tail lane when the input element count is odd.
+(def- unpack-bf16 ((words (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (cond ((fx= n 0) (reverse acc))
+        ((fx= n 1) (reverse (cons (fxand (car words) 65535) acc)))
+        (t (unpack-bf16 (cdr words) (fx- n 2)
+             (cons (fxshr (car words) 16) (cons (fxand (car words) 65535) acc))))))
+
+;; Bind the genuine dense entry with output space rounded up to whole BF16 pairs.
+(def- dense-values ((ptx str) (xs (list i64)) (means (list f64)) (scales (list f64))) -> (list i64)
+  (let* ((n (length xs)) (nn (scalar 'i64 n))
+         (nw (fxshr (fx+ n 1) 1))
+         (args (list (buffer 'u32 xs) nn (buffer 'f32 means) (scalar 'i64 (length means))
+                     (buffer 'f32 scales) (scalar 'i64 (length scales)) (buffer 'u32 (repeat-n 0 nw nil)) nn (scalar 'i64 0))))
+    (unpack-bf16 (simulate ptx 1 256 args "out") n nil)))
+
+;; Compute a BF16 tolerance against scalar log1p, cycling through distinct column parameters.
+(def- dense-close? ((xs (list i64)) (ys (list i64)) (means (list f64)) (scales (list f64)) (i i64)) -> bool
+  (if (null xs) (null ys)
+    (let* ((x (f32-bits->f64 (car xs)))
+           (clean (cond ((not (num/f64-finite-p x)) 0.0) ((f64< x 0.0) 0.0) ((f64> x 1.0e6) 1.0e6) (t x)))
+           (col (fxmod i 5))
+           (y (f64* (f64- (fm/log1pf clean) (nth col means)) (nth col scales)))
+           (want (cond ((f64< y -10.0) -10.0) ((f64> y 10.0) 10.0) (t y)))
+           (got (f32-bits->f64 (fxshl (car ys) 16))))
+      (and (f64< (num/f64-abs (f64- got want)) (f64+ 1.0e-6 (f64/ (num/f64-abs want) 128.0)))
+           (dense-close? (cdr xs) (cdr ys) means scales (fx+ i 1))))))
+
+;; Present values as floats but supply the interpreter with their exact f32 bit patterns.
+(def- f32-bits ((xs (list f64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (f32-bits (cdr xs) (cons (f64->f32-bits (car xs)) acc))))
+
+;; Produce reference means for cancellation, where a one-ULP error survives BF16 rounding.
+(def- log-means ((xs (list i64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (log-means (cdr xs) (cons (fm/log1pf (f32-bits->f64 (car xs))) acc))))
+
+;; Pin BF16 rounding and clamps as well as the scalar log1p reference and odd tail.
+(def- simulate-dense ((ptx str)) -> bool
+  (let* ((p (sim-text ptx "dw_stream_dense_preproc_bf16"))
+         (ordinary (f32-bits '(1.0e-30 1.0e-6 0.001 0.1 0.25 0.4999 0.5 0.75 0.9 1.0 1.5 1.9 2.0 3.0
+                              5.0 10.0 100.0 1234.5 99999.0 1.0e6) nil))
+         (xs (append (list 0) ordinary (f32-bits '(2.0e6 -0.5 -3.0) nil)
+                     '(2139095040 4286578688 2143289344 2147483648) (f32-bits '(100.0) nil)))
+         (exact (append ordinary '(1061391609 1055489883 1050259500 1048604548)))
+         (means '(0.0 0.5 -1.0 5.0 2.0)) (scales '(0.5 0.25 4.0 4.0 1.0)) (n (length exact))
+         (got (dense-values p xs means scales))
+         (want '(0 48640 16512 49440 49140 15844 48322 16564 49440 49070 16049 15829 16644 49440 48925
+                 16229 16115 16672 16648 16664 16605 16469 16512 49440 49152 0 48640 16512 49093)))
+    (check "DW dense: exact BF16 output words" (equal got want))
+    (check "DW dense: independent log1p and clamp reference" (dense-close? xs got means scales 0))
+    (check "DW dense: correctly rounded f32 before cancellation"
+      (equal (dense-values p exact (log-means exact nil) (repeat-n 33554432.0 n nil)) (repeat-n 0 n nil)))))
+
+;; The interpreter binds scalar parameters only. Split the 48-byte optimizer struct into its 12 fields.
+(def- split-opt-params ((ptx str) (i i64) (params (list str))) -> str
+  (if (fx= i 12) (s/replace-all ptx ".param .align 4 .b8 p_o[48]" (string-join (reverse params) ",\n"))
+    (let ((name (cat "p_o" (str i))))
+      (split-opt-params (s/replace-all ptx (cat "[p_o+" (str (fx* 4 i)) "]") (cat "[" name "]"))
+                        (fx+ i 1) (cons (cat ".param .f32 " name) params)))))
+
+;; Adapt max.f64 to the interpreter's supported operations, preserving non-NaN preference.
+(def- sim-max-line ((line str)) -> str
+  (if (not (s/starts-with line "max.f64 ")) line
+    (let* ((ops (s/split-str (sub line 8 (fx- (len line) 1)) ", "))
+           (d (nth 0 ops)) (a (nth 1 ops)) (b (nth 2 ops)))
+      (cat "setp.ge.f64 %mx0, " a ", " b ";\nsetp.nan.f64 %mx1, " b ", " b ";\n"
+           "or.pred %mx0, %mx0, %mx1;\nselp.f64 " d ", " a ", " b ", %mx0;"))))
+
+;; Expand only max.f64 and leave the rest of the emitted optimizer body unchanged.
+(def- sim-max-lines ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (sim-max-lines (cdr lines) (cons (sim-max-line (car lines)) acc))))
+
+;; Check the real max-step entry's zero, infinity, and NaN contracts after the binding adapter.
+(def- simulate-shampoo ((ptx str)) -> i64
+  (let* ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0))
+         (p (split-opt-params (sim-text ptx "sh_adam_tw_max") 0 nil))
+         (i (fx+ (s/index-of p "{") 1))
+         (body (cat (sub p 0 i) "\n.reg .pred %mx<2>;\n" (sim-max-lines (s/split-lines (sub p i (len p))) nil) "\n"))
+         (cases (list (vec '(1.0 -0.5 2.0) 1.0 0.25 0.0 4.0) (vec '(1.0 0.0 2.0) 1.0 0.25 0.0 inf)
+                      (vec '(1.0 0.5 2.0) 1.0 0.0 0.0 inf) (vec '(1.0 0.0 2.0) 1.0 0.25 0.5 1.0)
+                      (vec '(1.0 0.0 2.0) 0.0 0.25 0.0 0.0) (vec (cons nan (repeat-n 1.0 256 nil)) 1.0 0.25 0.0 nan)
+                      (vec '(1.0 0.5 2.0) nan 0.25 0.0 nan) (vec '(0.0 0.0) nan 0.25 0.0 nan))))
+    (shampoo-cases body cases 0)))
+
+;; Marshal the struct scalars after the buffer arguments and require the exact max ratio per case.
+(def- shampoo-cases ((ptx str) (cases (list (tuple (list f64) f64 f64 f64 f64))) (i i64)) -> i64
+  (if (null cases) i
+    (let* ((row (car cases)) (w (at row 0)) (n (length w)) (zero (buffer 'f32 (repeat-n 0.0 n nil)))
+           (args (list (buffer 'f32 w) (buffer 'f32 (repeat-n (at row 1) n nil)) zero zero (scalar 'i64 0)
+                       (buffer 'f64 '(-1.0)) (scalar 'u32 n) (scalar 'u32 0)))
+           (opts (scalar-list (list 0.5 0.5 0.5 0.5 0.5 0.5 1.0 1.0 0.0 1.0 (at row 2) (at row 3)) nil))
+           (got (car (simulate ptx 1 256 (append args opts) "output"))) (want (at row 4)))
+      (check (cat "Shampoo max-step case " (str i) ": " (str got) " instead of " (str want))
+        (or (f64= got want) (and (not (f64= got got)) (not (f64= want want)))))
+      (shampoo-cases ptx (cdr cases) (fx+ i 1)))))
+
+;; Keep the split struct fields in call-site order.
+(def- scalar-list ((xs (list f64)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (scalar-list (cdr xs) (cons (scalar 'f32 (car xs)) acc))))
+
+;; Retain the simulator cases, 27 wide-operand pins, and both helpers' malformed-hex controls.
+(def- dw-hash-contracts () -> (pair i64 i64) !try
+  (let* ((d (dw/emit-dw-stream-ptx)) (r (rse/emit-recsys-e2e-ptx)) (sh (shampoo/emit-shampoo-ptx))
+         (dense (constants d "dw_stream_dense_preproc_bf16"
+                  '("3FE0000000000000" "4000000000000000" "3FF0000000000000" "000FFFFFFFFFFFFF" "3FF0000000000000"
+                    "3FF6A09E667F3BCD" "3FE0000000000000" "3FF0000000000000" "3FF0000000000000" "3FAAF286BCA1AF28"
+                    "3FAE1E1E1E1E1E1E" "3FB1111111111111" "3FB3B13B13B13B14" "3FB745D1745D1746" "3FBC71C71C71C71C"
+                    "3FC2492492492492" "3FC999999999999A" "3FD5555555555555" "3FF0000000000000" "4000000000000000" "3FE62E42FEFA39EF")))
+         (hash (constants d "dw_stream_jagged_hash_mod" '("FF51AFD7ED558CCD" "C4CEB9FE1A85EC53")))
+         (rs (constants r "rs_hash" '("FFFFFFFFFFFFFFFF" "FF51AFD7ED558CCD" "C4CEB9FE1A85EC53")))
+         (max (constants sh "sh_adam_tw_max" '("7FF0000000000000")))
+         (bad (reject-hex '("" "3FF000000000000" "3FF00000000000000" "3ff0000000000000" "0x3FF00000000000"
+                            "3FF000000000000G" "G FF000000000000" "3FF0000-00000000") 0)))
+    (simulate-dense d)
+    (simulate-hash d r)
+    (check "Shampoo max-step: ran every case" (fx= 8 (simulate-shampoo sh)))
+    (cons (fx+ (module-entries "DW stream" "sm_80" 3 d)
+               (fx+ (module-entries "RecSys e2e" "sm_80" 10 r) (module-entries "Shampoo" "sm_80" 9 sh)))
+          (fx+ (fx+ dense hash) (fx+ (fx+ rs max) bad)))))
+
+;; Exercise the packer's LZMA codec on real PTX, independently of the native blob loader.
+(def- codec-roundtrip ((label str) (ptx str)) -> bool
+  (let* ((lim (limits/default-limits)) (enc (lz/lzma-encode-opts ptx 22 lim)))
+    (check (cat label ": LZMA encode") (res/ok-p enc))
+    (let* ((c (res/ok-val enc)) (dec (lz/lzma-decode c)))
+      (check (cat label ": LZMA shrinks PTX") (fx< (len c) (len ptx)))
+      (check (cat label ": LZMA round trip") (and (res/ok-p dec) (equal (res/ok-val dec) ptx)))
+      (check (cat label ": LZMA bytes are reproducible") (equal enc (lz/lzma-encode-opts ptx 22 lim))))))
+
+;; Check the exact inputs of the diet suite's mock PREPARE cases without loading a driver.
+(def- packed-mock-modules () -> i64
+  (let ((a (argmax/emit-llama3-argmax-ptx)) (g (gram/emit-grammar-ptx))
+        (p (pretrain/emit-pretrain-ptx)) (s8 (scale8/emit-8gpu-scale-ptx)))
+    (codec-roundtrip "L3_ARGMAX_PREPARE" a)
+    (codec-roundtrip "GRAMMAR_PREPARE" g)
+    (codec-roundtrip "PT_PREPARE" p)
+    (codec-roundtrip "SCALE8_PREPARE" s8)
+    (fx+ (module-entries "L3_ARGMAX_PREPARE" "sm_80" 2 a)
+         (fx+ (module-entries "GRAMMAR_PREPARE" "sm_80" 4 g)
+              (fx+ (module-entries "PT_PREPARE" "sm_80" 28 p)
+                   (module-entries "SCALE8_PREPARE" "sm_80" 8 s8))))))
+
+;; Pin a loader entry and the image size in entries for each PTX diet PREPARE path.
+(def- packed-live-modules () -> (list (tuple str str str i64 (fn () str)))
+  (list (vec "SV_PREPARE" "sm_80" "sv_prep" 19 serve/emit-serve-ext-ptx)
+        (vec "L3_PREPARE" "sm_80" "l3_w4_gemv_m1" 14 l3/emit-llama3-ptx)
+        (vec "AWQ_PREPARE" "sm_80" "awq_repack_qweight" 13 awq/emit-awq-gptq-ptx)
+        (vec "Q3_PREPARE" "sm_80" "q3_qknorm_rope_kv_write_bf16" 18 q3/emit-qwen3-moe-ptx)
+        (vec "Q3_EP_PREPARE" "sm_80" "q3ep_localize" 1 ep/emit-qwen3-tp8-ptx)
+        (vec "DSTC_PREPARE" "sm_80" "ds_moe_w4_tc_gu_n8" 9 moe/emit-moe-w4-tc-ptx)
+        (vec "ANN_PREPARE" "sm_80" "ann_qknorm_rope_split_bf16" 16 ann/emit-ann-ptx)
+        (vec "C1D_PREPARE" "sm_80" "c1d_splitk_epi" 15 conv/emit-conv1d-direct-ptx)
+        (vec "DN_PREPARE" "sm_80" "dn_add_zcrmsnorm_bf16" 28 dn/emit-deltanet-ptx)
+        (vec "DS_PREPARE" "sm_80" "ds_mla_prep" 9 ds/emit-deepseek-mla-ptx)
+        (vec "EP8T_PREPARE" "sm_80" "ep8t_route_fwd" 14 ep8/emit-ep8-train-ptx)
+        (vec "ETBE_PREPARE" "sm_80" "etbe_init_tables_bf16" 25 etbe/emit-elastic-tbe-ptx)
+        (vec "HSTUP_PREPARE" "sm_80" "hstup_layernorm_f32" 26 hstup/emit-hstu-prefix-ptx)
+        (vec "KIMI_PREPARE" "sm_80" "ds_fp8_to_bf16" 5 kimi/emit-kimi-fp8-ptx)
+        (vec "L4_PREPARE" "sm_80" "l4_qkv_prep" 4 l4/emit-llama4-ptx)
+        (vec "M2_PREPARE" "sm_80" "m2_conv1d_silu_prefill_z0" 13 mamba/emit-mamba2-ptx)
+        (vec "MLA_PREPARE" "sm_80" "mla8_prep" 10 mla/emit-mla-fp8-ptx)
+        (vec "MXFP4_PREPARE" "sm_80" "mxfp4_dequant_bf16" 24 mx/emit-mxfp4-ptx)
+        (vec "OMNI_PREPARE" "sm_80" "omni_mel_power" 13 omni/emit-omni-ptx)
+        (vec "OT_PREPARE" "sm_80" "ot_attn_dec" 12 talker/emit-omni-talker-ptx)
+        (vec "Q3VL_PREPARE" "sm_80" "q3vl_transpose_b16" 1 qvl/emit-qwen3-vl-tp8-ptx)
+        (vec "QS_PREPARE" "sm_80" "qs_accum_l2_sq_bf16" 30 quant/emit-quant-suite-ptx)
+        (vec "RQ_PREPARE" "sm_80" "rq_bias_act_quant_s8" 9 rq/emit-recsys-quant-ptx)
+        (vec "TTS_PREPARE" "sm_80" "tts_gemv_bf16_m1" 30 tts/emit-tts-ptx)
+        (vec "VD_PREPARE" "sm_80" "vd_ln_mod" 22 video/emit-video-dit-ptx)
+        (vec "VIT_PREPARE" "sm_80" "vit_patchify_bf16" 32 vit/emit-vit-fused-ptx)
+        (vec "VITF_PREPARE" "sm_80" "vitf_patchify_f16" 28 vision/emit-vision-vit-ptx)
+        (vec "VLM_PREPARE" "sm_80" "vlm_patchify_rgb_bf16" 9 vlm/emit-vlm-ptx)
+        (vec "VLM Flash D80" "sm_80" "vlm_flash_fwd_bf16_d80" 2 vlm/emit-vlm-flash-d80-ptx)
+        (vec "W4 Turbo" "sm_80" "w4t_pack" 6 w4t/emit-w4-turbo-ptx)
+        (vec "Q3 BF16 MoE" "sm_80" "q3_moe_bf16_gate_up_silu" 2 q3bf/emit-q3-bf16-moe-ptx)
+        (vec "W8A8_PREPARE" "sm_80" "w8a8_quant_weight_pc" 12 w8a8/emit-w8a8-ptx)
+        (vec "WHISPER_PREPARE" "sm_80" "whisper_audio_frame" 24 whisper/emit-whisper-ptx)
+        (vec "FLASH_ATTN_PREPARE" "sm_80" "flash_ieee_fwd_f32_d64" 37 fa/emit-flash-attn-ptx)
+        (vec "FlashAttention split-K" "sm_80" "flash_decode_splitk_bf16_d128_g1" 12 fa/emit-flash-splitk-ptx)
+        (vec "FlashAttention GQA8" "sm_80" "flash_decode_tc_gqa8_d128_bf16" 3 fa/emit-flash-tc-gqa8-ptx)
+        (vec "FlashAttention backward v2" "sm_80" "flash_train_bwd_bf16_d128_v2" 2 fbwd/emit-flash-bwd-v2-ptx)
+        (vec "FlashAttention B128 BF16" "sm_80" "flash_fwd_bf16_b128_d128" 4 fb128/emit-flash-b128-bf16-ptx)
+        (vec "FA4 SM100" "sm_100f" "fa4_fwd_bf16_bhsd_d128" 8 fa4/emit-flash-fa4-sm100-ptx)
+        (vec "FX_PREPARE" "sm_80" "fx_ln_mod" 18 flux/emit-flux-ptx)
+        (vec "Flux attention" "sm_80" "fx_flash_fwd_tok_bm128_d128" 2 flux/emit-flux-attn-ptx)))
+
+;; Emit one image at a time so the retained corpus does not accumulate in memory.
+(def- packed-live-entries ((mods (list (tuple str str str i64 (fn () str)))) (n i64)) -> i64
+  (if (null mods) n
+    (let* ((row (car mods)) (label (at row 0)) (ptx (funcall (at row 4)))
+           (entries (module-entries label (at row 1) (at row 3) ptx)))
+      (requires-text label ptx (list (cat ".entry " (at row 2) "(")))
+      (packed-live-entries (cdr mods) (fx+ n entries)))))
+
+;; Jagged attention loads separate groups; validate every group, not just its prepare-time probe.
+(def- jagged-entries ((counts (list i64)) (g i64) (n i64)) -> i64
+  (if (null counts) n
+    (let ((got (module-entries (cat "jagged attention group " (str g)) "sm_80" (car counts) (jag/emit-jagged-attn-group-ptx g))))
+      (jagged-entries (cdr counts) (fx+ g 1) (fx+ n got)))))
+
+;; Run all retained contracts; emit a pass marker only when the whole batch succeeds.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((training (training-and-soc)) (readiness (readiness-modules)) (plans (plan-modules))
+         (graph (graph-audit)) (dw (dw-hash-contracts))
+         (mock (packed-mock-modules)) (live-modules (packed-live-modules)) (live (packed-live-entries live-modules 0))
+         (jagged-counts '(22 2 4 2 4 2 5 2 5))
+         (jagged (jagged-entries jagged-counts 0 0))
+         ;; 19 named images are checked by the dedicated training, readiness, plan, graph, DW and mock groups.
+         (modules (fx+ 19 (fx+ (length live-modules) (length jagged-counts))))
+         (entries (+ training readiness plans (car graph) (car dw) mock live jagged)))
+    (check (cat "expected 69 PTX modules, got " (str modules)) (fx= modules 69))
+    (check (cat "expected 928 verified entries, got " (str entries)) (fx= entries 928))
+    (print (cat "[PASS] " (str modules) " PTX modules, " (str entries) " verified entries; "
+                (str (cdr graph)) " Adagrad mutations; " (str (cdr dw))
+                " wide-operand and hex checks; 13 interpreter cases; 4 reproducible codec round trips"))
+    (print "P1_EMITTER_COVERAGE_BATCH2_PASSED")
+    0))
