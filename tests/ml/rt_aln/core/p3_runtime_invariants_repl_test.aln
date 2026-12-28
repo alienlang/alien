@@ -1,0 +1,440 @@
+;;; Selected runtime leaf invariants, tested through landed Pure-Alien APIs, not copied leaf logic.
+;;; Auto-discovered by run_ml_tests.aln rt_aln. No C compilation, legacy imports or dynamic dispatch.
+;;;
+;;; Inventory at the cutover base has 31 .aln files (21 suites plus 10 helpers), not 28 suites.
+;;; Coverage below is deliberately partial, never a claim to replace every legacy assertion.
+;;; Paths in this inventory are relative to tests/ml/runtime_leaves/:
+;;; - m18_w6_rt_plan_fs_test.aln, m18_w10a_plan_p2_fs_test.aln:
+;;;   cpu.compat_plan_ops LT_GEMM transposes, bias, bounds, VIEW lifetime and gradient norm;
+;;;   core.exact_f32_parse supplies strict numeric parsing; raw CUDA graph patching stays legacy.
+;;; - m18_w7_cpu_fused_fs_test.aln: direct CPU_FUSED program and bad dimensions/instructions.
+;;; - m18_w7c_cpu_pr1_fs_test.aln: cpu.thread_pool chunk coverage and overflow-safe endpoints;
+;;;   not convolution, iSTFT, floating-point traps or thread-creation failure injection.
+;;; - m18_w7_dlpack_feat_fs_test.aln: io.dlpack invalid handles and cpu.featprep hashes/moments
+;;;   only; not interaction gradients or DLPack deleters.
+;;; - m18_w7_rt_daemon_fs_test.aln: cpu.rt_iface tensor metadata, stale/cross-session handles,
+;;;   io.wire_codec full-token parsing and CRC, io.wire_reply_v1 exact error replies.
+;;; - m18_w7_tbe_ann_fs_test.aln: cpu.tbe BF16 rounding/determinism only; no ANN index execution.
+;;; - m18_w7_postptx_cuda_fs_test.aln: no replacement of its CUDA elastic-TBE/optim/plan-ops leaf
+;;;   or #error guard checks here.
+;;; - m18_w10c_cuda_attn_opt_fs_test.aln: cpu.compat_plan_ops gradient nonfinite flag and cpu.fp8
+;;;   numeric codecs only; no CUDA attention/optimizer execution.
+;;; - m18_w8a_cublas_fs_test.aln: CPU LT_GEMM numerical counterpart, not cuBLAS workspace leases.
+;;; - m18_w8b_cuda_core_fs_test.aln: no replacement of its CUDA kernel/stream/graph leaf checks
+;;;   here (dist_nccl_plan pointer extents and submods_vk_core ABI/storage-buffer bounds are
+;;;   exercised independently as core host invariants).
+;;; - m18_w8c_dist_suite_fs_test.aln, m18_bd2_dma_ops_fs_test.aln:
+;;;   dist_nccl_plan shard geometry and dist_nccl_host reductions/quantization, not SHM DMA.
+;;; - m18_w8d_nccl_tp_ep_fs_test.aln: schedule records, collective refusal and slice pointers.
+;;; - m18_w8d_teardown_probes_test.aln: pure wait/grace decisions, not live teardown ownership.
+;;; - m18_w8e_io_ckpt_fs_test.aln, m18_io_steps_fs_test.aln:
+;;;   io.safetensors header tiling, io.bulk_io copy overlap/refused-write atomicity only;
+;;;   no checkpoint publication, async fences, SIGBUS or short-read fault injection.
+;;; - m18_w8f_shampoo_pretrain_fs_test.aln: CPU LT_GEMM numerical counterpart only; not Shampoo,
+;;;   swish-LN, skinny-GEMM, pretrain, or AWQ/GPTQ checks (cpu.bf16 codecs are tested independently).
+;;; - m18_w10b_path_cluster_fs_test.aln: io.path_guard lexical bounds only, not cluster migration.
+;;; - m18_ann_awq_load_steps_fs_test.aln and m18_w10d_cuda_shampoo_cg_fs_test.aln:
+;;;   no replacement of their ANN/AWQ loader or Shampoo/CUDA graph driver-call checks here.
+;;; Helpers with no standalone replacement: m18_w10a_abi_harness.aln, m18_w10a_obj_verify.aln,
+;;; m18_w8d_captured_replay_helpers.aln, m18_w8d_event_helpers.aln, m18_w8d_gap_helpers.aln,
+;;; m18_w8d_gap_policy_s.aln, m18_w8d_slice_helpers.aln, m18_w8d_slice_policy_s.aln,
+;;; m18_w8d_teardown_helpers.aln, ml_root_str_effect_helpers.aln.
+;;; All legacy object export/relocation/liveness audits, C ABI shims, sanitizer/guard-page probes,
+;;; physical-GPU parity and driver failure/lifetime checks remain legacy until Phase-3 cutover.
+;;; This host suite supplies no evidence that those checks are redundant or safe to delete.
+
+(import core.exact_f32_parse :as dec)
+(import cpu.rt_iface :as rt)
+(import cpu.compat_plan_ops :as cp)
+(import cpu.fast_lowbit_gemm :as lg)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.tbe :as tbe)
+(import cpu.featprep :as feat)
+(import cpu.thread_pool :as tp)
+(import io.bulk_io :as bulk)
+(import io.dlpack :as dl)
+(import io.path_guard :as path)
+(import io.safetensors :as st)
+(import io.wire_codec :as wire)
+(import io.wire_reply_v1 :as reply)
+(import dist_nccl_plan :as dp)
+(import dist_nccl_host :as dh)
+(import submods_vk_core :as vk)
+(import result :as r)
+
+;; Count a real equality check, failing with the label and both observations.
+(def- same ((label str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat label ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Consume fixed-size heterogeneous rows (label, actual, expected) in order.
+(def- rows ((xs (list any)) (n i64)) -> i64
+  (if (null xs) n (rows (cdr xs) (fx+ n (same (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs)))))))
+
+;; Refuse NaN, infinity and length mismatches as well as excessive numeric error.
+(def- near-loop ((label str) (got (list f64)) (want (list f64)) (tol f64)) -> i64
+  (cond ((and (null got) (null want)) 1)
+        ((or (null got) (null want)) (error (cat label ": numeric length mismatch")))
+        (t (let* ((delta (f64- (car got) (car want))) (d (if (f64< delta 0.0) (f64- 0.0 delta) delta)))
+             (if (or (f64< d tol) (f64= d tol)) (near-loop label (cdr got) (cdr want) tol)
+               (error (cat label ": numerical error " (str d))))))))
+
+;; Consume numerical rows (label, actual list, expected list, absolute tolerance).
+(def- near-rows ((xs (list any)) (n i64)) -> i64
+  (if (null xs) n
+    (let ((x (car xs))) (near-rows (cdr xs) (fx+ n (near-loop (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x)))))))
+
+;; Unwrap only tagged successes; unexpected refusals are test failures.
+(def- ok ((res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res) (error (cat "unexpected refusal: " (format-sexp res)))))
+
+;; Compare exact protocol codes, not merely the presence of an error.
+(def- code ((res (pair sym any))) -> str
+  (if (eq (car res) 'err) (rt/rterr-code (cdr res)) "ok"))
+
+;; The decimal module uses Result rather than the runtime's tagged-pair ABI.
+(def- decimal ((s str)) -> any
+  (match (dec/parse-f32-bits s) ((r/Ok b) b) ((r/Err msg) msg)))
+
+;; Pack independent hand values as f32 lanes for runtime inputs and reference bytes.
+(def- fbytes ((xs (list f64))) -> str (bytes-from-tvec (f32-vec-from-list xs) 0 (len xs)))
+
+;; Decode bounded f32 result bytes independently of the arithmetic kernel.
+(def- floats ((b str) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (len b)) (reverse acc) (floats b (fx+ i 4) (cons (bytes-f32-at b i) acc))))
+
+;; Two little-endian bytes of a known unsigned 16-bit reference word.
+(def- bytes-u16 ((v i64)) -> str (sub (bytes-u32 v) 0 2))
+
+;; Read the complete bounded result of a tensor call.
+(def- tensor-bytes ((s rt/TensorSlot)) -> str !ffi
+  (ffi-read-str (rt/tensorslot-host-ptr s) (rt/tensorslot-nbytes s)))
+
+;; Create fixture storage in the real tensor table, never an alternate table model.
+(def- tensor ((s rt/RtState) (dt i64) (shape (list int)) (b str)) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-alloc-from-bytes! s dt shape b)))
+
+;; Convert a successful plan result to its registered slot.
+(def- plan-slot ((s rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-get s (ok (cp/compat-plan-op-call s verb args)))))
+
+;; Return the exact bit/parse and hash checks, with finite numerical goldens below.
+(def- codecs () -> i64
+  (fx+ (rows (list
+    (list "decimal zero" (decimal "0") 0)
+    (list "decimal signed underflow" (decimal "-1e-100") 2147483648)
+    (list "decimal overflow" (decimal "1e100") 2139095040)
+    (list "decimal even tie" (decimal "1.000000059604644775390625") 1065353216)
+    (list "decimal odd tie" (decimal "1.000000178813934326171875") 1065353218)
+    (list "decimal empty" (decimal "") "invalid binary32 decimal")
+    (list "decimal NaN refused" (decimal "NaN") "invalid binary32 decimal")
+    (list "decimal suffix refused" (decimal "1.0x") "invalid binary32 decimal")
+    (list "bf16 even tie" (bf/f32-bits-to-bf16 1065385984) 16256)
+    (list "bf16 odd tie" (bf/f32-bits-to-bf16 1065451520) 16258)
+    (list "bf16 negative zero" (bf/f32-bits-to-bf16 2147483648) 32768)
+    (list "bf16 sNaN quieted" (bf/f32-bits-to-bf16 2139095041) 32704)
+    (list "bf16 subnormal widen" (bf/bf16-to-f32-bits 1) 65536)
+    (list "TBE RNE" (tbe/f32->bf16-bits 1.0) 16256)
+    (list "TBE SR lower neighbor" (tbe/f32->bf16-sr 1.003 0) 16256)
+    (list "TBE SR upper neighbor" (tbe/f32->bf16-sr 1.003 65535) 16257)
+    (list "TBE seeded rounding repeats" (tbe/f32->bf16-sr 1.003 1729) (tbe/f32->bf16-sr 1.003 1729))
+    (list "fp8 e4 RNE even" (fp8/encode-e4m3 1.0625) 56)
+    (list "fp8 e4 RNE odd" (fp8/encode-e4m3 1.1875) 58)
+    (list "fp8 e4 saturation" (fp8/encode-e4m3 1e300) 126)
+    (list "fp8 e5 infinity" (fp8/encode-e5m2 1e300) 124)
+    (list "fp8 NaN" (fp8/encode-e4m3 (f64 "nan")) 127)
+    (list "fp8 signed zero" (fp8/encode-e5m2 -0.0) 128)
+    (list "hash murmur32 all bits" (feat/murmur3-32-id 18446744073709551615 0) 1651860712)
+    (list "hash xxh64 wide seed" (feat/xxh64-id 0 18446744073709551615) 6969488659866480985)
+    (list "empty moments are NaN" (let ((x (feat/featprep-variance 0.0 0.0))) (f64= x x)) nil)) 0)
+    (near-rows (list
+      (list "fp8 e4 minimum subnormal" (list (fp8/decode-e4m3 1)) '(0.001953125) 0.0)
+      (list "fp8 e4 maximum" (list (fp8/decode-e4m3 126)) '(448.0) 0.0)
+      (list "variance/stddev" (list (feat/featprep-variance 4.0 20.0) (feat/featprep-stddev 4.0 16.0)) '(5.0 2.0) 1e-12)
+      (list "log1p tiny preserved" (list (feat/featprep-log1p 1e-20)) '(1e-20) 1e-35)
+      (list "log1p 3" (list (feat/featprep-log1p 3.0)) '(1.3862943611198906) 1e-12)) 0)))
+
+;; Integer endpoints and malformed tokens exercise the actual wire parser.
+(def- wire-checks () -> i64
+  (let* ((b (ok (wire/wire-encode-frame 305419896 18446744073709551615 "COPY" (cat "a" (bytes-byte 0) "b"))))
+         (d (ok (wire/wire-decode-frame b))))
+    (rows (list
+      (list "i64 minimum" (ok (wire/parse-i64-strict "-9223372036854775808")) -9223372036854775808)
+      (list "i64 maximum" (ok (wire/parse-i64-strict "9223372036854775807")) 9223372036854775807)
+      (list "u64 maximum hex" (ok (wire/parse-u64-strict "0xffffffffffffffff")) 18446744073709551615)
+      (list "signed overflow" (code (wire/parse-i64-strict "9223372036854775808")) "ERR_INVALID_ARG")
+      (list "unsigned overflow" (code (wire/parse-u64-strict "18446744073709551616")) "ERR_INVALID_ARG")
+      (list "unsigned minus" (code (wire/parse-u64-strict "-1")) "ERR_INVALID_ARG")
+      (list "empty integer" (code (wire/parse-i64-strict "")) "ERR_INVALID_ARG")
+      (list "integer suffix" (code (wire/parse-i64-strict "12x")) "ERR_INVALID_ARG")
+      (list "integer whitespace" (code (wire/parse-i64-strict " 12")) "ERR_INVALID_ARG")
+      (list "float hex exact" (f64->bits (ok (wire/parse-f64-strict "0x1.8p3"))) 4622945017495814144)
+      (list "float negative underflow" (f64->bits (ok (wire/parse-f64-strict "-1e-999"))) 9223372036854775808)
+      (list "float overflow" (code (wire/parse-f64-strict "1e999")) "ERR_INVALID_ARG")
+      (list "float suffix" (code (wire/parse-f64-strict "1.0junk")) "ERR_INVALID_ARG")
+      (list "wire permits NaN token" (let ((x (ok (wire/parse-f64-strict "nan")))) (f64= x x)) nil)
+      (list "false not an error" (wire/parse-bool-strict "false") '(ok))
+      (list "shape scalar" (ok (wire/parse-shape-strict "scalar")) nil)
+      (list "shape empty axis" (ok (wire/parse-shape-strict "2x0x3")) '(2 0 3))
+      (list "shape overflow" (code (wire/parse-shape-strict "1152921504606846975x2")) "ERR_SHAPE")
+      (list "shape rank cap" (code (wire/parse-shape-strict "1x1x1x1x1x1x1x1x1")) "ERR_SHAPE")
+      (list "shape negative" (code (wire/parse-shape-strict "0x-1")) "ERR_SHAPE")
+      (list "frame header ABI" (sub b 0 20) (cat (bytes-u32 305419896) (bytes-u64 18446744073709551615) (bytes-u32 4) (bytes-u32 3)))
+      (list "frame fields" (list (wire/wireframe-magic d) (wire/wireframe-seq d) (wire/wireframe-verb d) (wire/wireframe-payload d))
+            (list 305419896 18446744073709551615 "COPY" (cat "a" (bytes-byte 0) "b")))
+      (list "frame empty payload" (wire/wireframe-payload (ok (wire/wire-decode-frame (ok (wire/wire-encode-frame 0 0 "X" ""))))) "")
+      (list "frame truncated" (code (wire/wire-decode-frame (sub b 0 (fx- (len b) 1)))) "ERR_FRAME")
+      (list "frame corrupt payload" (code (wire/wire-decode-frame (cat (sub b 0 24) "z" (sub b 25 (len b))))) "ERR_CRC")
+      (list "frame invalid magic" (code (wire/wire-encode-frame 4294967296 0 "X" "")) "ERR_INVALID_ARG")
+      (list "frame empty verb" (code (wire/wire-encode-frame 0 0 "" "")) "ERR_INVALID_ARG")
+      (list "exact V1 error" (reply/format-v1-err 7 2 "ERR_INVALID_ARG" "bad value") "ERR 7 2 ERR_INVALID_ARG bad value\n")) 0)))
+
+;; Shape validation must inspect axes even after a zero, and retain exact products.
+(def- shape-and-scheduling () -> i64
+  (rows (list
+    (list "scalar count" (rt/shape-numel nil) 1)
+    (list "empty tensor count" (rt/shape-numel '(7 0 9)) 0)
+    (list "invalid after zero" (rt/shape-numel '(0 -1)) -1)
+    (list "oversized axis after zero" (rt/shape-numel '(0 18446744073709551615)) -1)
+    (list "shape max" (rt/shape-numel '(1152921504606846975)) 1152921504606846975)
+    (list "shape product overflow" (rt/shape-numel '(1152921504606846975 2)) -1)
+    (list "thread precedence" (tp/cpu-resolve-threads "3" "8" 12) 3)
+    (list "thread malformed fallback" (tp/cpu-resolve-threads "bad" "4,2" 12) 4)
+    (list "thread clamp" (tp/cpu-resolve-threads "99999999999999999999" nil 12) 64)
+    (list "chunk empty" (tp/cpu-chunk-count 8 0 1) 0)
+    (list "chunk grain" (tp/cpu-chunk-count 8 17 4) 4)
+    (list "chunk first" (tp/cpu-chunk-lo 17 4 0) 0)
+    (list "chunk boundaries" (list (tp/cpu-chunk-lo 17 4 1) (tp/cpu-chunk-lo 17 4 2) (tp/cpu-chunk-lo 17 4 3) (tp/cpu-chunk-lo 17 4 4)) '(5 9 13 17))
+    (list "chunk max endpoint" (tp/cpu-chunk-lo 1152921504606846975 64 64) 1152921504606846975)
+    (list "lowbit shape accepted" (code (lg/lowbit-gemm-check 2 2 3 2 0 0)) "ok")
+    (list "lowbit empty accepted" (code (lg/lowbit-gemm-check 0 2 3 2 0 0)) "ok")
+    (list "lowbit negative refused" (code (lg/lowbit-gemm-check -1 2 3 2 0 0)) "ERR_INVALID_ARG")
+    (list "lowbit byte overflow" (code (lg/lowbit-gemm-check 1152921504606846975 2 3 2 0 0)) "ERR_INVALID_ARG")
+    (list "lowbit insufficient scales" (code (lg/lowbit-gemm-check 1 1 129 1 1 1)) "ERR_INVALID_ARG")
+    (list "f32 ABI width" (rt/dtype-size 0) 4)
+    (list "bf16 ABI width" (rt/dtype-size 8) 2)
+    (list "invalid dtype width" (rt/dtype-size 99) -1)) 0))
+
+;; Four actual transpose combinations share one hand-computed product of nonsquare operands.
+(def- gemms ((s rt/RtState) (flags (list any)) (n i64)) -> i64 !ffi
+  (if (null flags) n
+    (let* ((ta (car (car flags))) (tb (cadr (car flags)))
+           (a (tensor s 0 '(6) (fbytes (if (fx= ta 0) '(1.0 -2.0 3.0 4.0 5.0 -6.0) '(1.0 4.0 -2.0 5.0 3.0 -6.0)))))
+           (b (tensor s 0 '(6) (fbytes (if (fx= tb 0) '(7.0 8.0 9.0 -10.0 11.0 12.0) '(7.0 9.0 11.0 8.0 -10.0 12.0)))))
+           (y (plan-slot s "LT_GEMM" (list "none" (str (rt/tensorslot-handle a)) (str (rt/tensorslot-handle b)) "none" "2" "2" "3" (str ta) (str tb))))
+           (ha (tensor s 8 '(6) (dh/narrow-half (tensor-bytes a) t)))
+           (hb (tensor s 8 '(6) (dh/narrow-half (tensor-bytes b) t)))
+           (hy (ok (rt/rt-tensor-alloc! s 0 '(4) nil))))
+      (ok (lg/fast-bf16-gemm! s (fx= ta 1) (fx= tb 1) 2 2 3 (rt/tensorslot-host-ptr ha) (rt/tensorslot-host-ptr hb) (rt/tensorslot-host-ptr hy)))
+      (gemms s (cdr flags) (fx+ n (near-rows (list
+        (list "LT_GEMM transpose" (floats (tensor-bytes y) 0 nil) '(22.0 64.0 7.0 -90.0) 1e-6)
+        (list "BF16 GEMM transpose" (floats (tensor-bytes hy) 0 nil) '(22.0 64.0 7.0 -90.0) 1e-6)) 0))))))
+
+;; Actual CPU kernels, table/VIEW lifetime and nonfinite gradient-state handling.
+(def- cpu-checks ((s rt/RtState)) -> i64 !ffi
+  (let* ((a (tensor s 0 '(6) (fbytes '(1.0 -2.0 3.0 4.0 5.0 -6.0))))
+         (b (tensor s 0 '(6) (fbytes '(7.0 8.0 9.0 -10.0 11.0 12.0))))
+         (bias (tensor s 0 '(2) (fbytes '(1.0 2.0))))
+         (ah (str (rt/tensorslot-handle a))) (bh (str (rt/tensorslot-handle b)))
+         (gargs (list "none" ah bh "none" "2" "2" "3" "0" "0"))
+         (y (plan-slot s "LT_GEMM" (list "relu_bias" ah bh (str (rt/tensorslot-handle bias)) "2" "2" "3" "0" "0")))
+         (view (plan-slot s "VIEW" (list ah "f32" "1" "2")))
+         (empty (tensor s 0 '(0) "")) (state (ok (rt/rt-tensor-alloc! s 0 '(64) nil)))
+         (grad (tensor s 0 '(2) (fbytes '(3.0 4.0))))
+         (_norm (plan-slot s "GRAD_NORM_MULTI" (list (str (rt/tensorslot-handle state)) "2.5" "0" "1" (str (rt/tensorslot-handle grad)))))
+         (p (rt/tensorslot-host-ptr state))
+         (math-count (near-rows (list
+           (list "bias relu" (floats (tensor-bytes y) 0 nil) '(23.0 66.0 8.0 0.0) 1e-6)
+           (list "fused actual program" (floats (tensor-bytes (plan-slot s "CPU_FUSED" (list "1" "6" "input:0:1" "relu:0:1" "--" ah))) 0 nil)
+                 '(1.0 0.0 3.0 4.0 5.0 0.0) 1e-6)
+           (list "norm and clip" (list (ffi-read-f32 p 16) (ffi-read-f32 p 24)) '(5.0 0.5) 1e-6)) 0))
+         (n (rows (list
+           (list "slot metadata" (list (rt/tensorslot-numel a) (rt/tensorslot-nbytes a) (rt/tensorslot-shape a)) '(6 24 (6)))
+           (list "empty metadata" (list (rt/tensorslot-numel empty) (tensor-bytes empty)) '(0 ""))
+           (list "unknown tensor" (code (rt/rt-tensor-get s 0)) "ERR_NOT_FOUND")
+           (list "bad dtype" (code (rt/rt-tensor-alloc! s 99 '(1) nil)) "ERR_DTYPE")
+           (list "bad bytes" (code (rt/rt-tensor-alloc-from-bytes! s 0 '(1) "x")) "ERR_INVALID_ARG")
+           (list "allocation cap" (code (rt/rt-tensor-alloc! s 0 '(17179869185) nil)) "ERR_OOM")
+           (list "borrowed null" (code (rt/rt-tensor-alloc-borrowed! s 0 '(1) 0)) "ERR_INVALID_ARG")
+           (list "GEMM stale" (code (cp/compat-plan-op-call s "LT_GEMM" (list "none" "0" bh "none" "2" "2" "3" "0" "0"))) "ERR_STALE_HANDLE")
+           (list "GEMM short input" (code (cp/compat-plan-op-call s "LT_GEMM" (list "none" ah bh "none" "3" "2" "3" "0" "0"))) "SHAPE_MISMATCH")
+           (list "GEMM invalid transpose" (code (cp/compat-plan-op-call s "LT_GEMM" (list "none" ah bh "none" "2" "2" "3" "2" "0"))) "ERR_PARSE")
+           (list "fused bad dimensions" (code (cp/compat-plan-op-call s "CPU_FUSED" '("2" "3" "const:1"))) "ERR_PARSE")
+           (list "fused bad instruction" (code (cp/compat-plan-op-call s "CPU_FUSED" '("1" "3" "unknown"))) "ERR_PARSE")
+           (list "VIEW out of range" (code (cp/compat-plan-op-call s "VIEW" (list ah "f32" "6" "1"))) "ERR_INVALID_ARG")
+           (list "VIEW read-only" (cp/compat-readonly-view? s (rt/tensorslot-handle view)) t)
+           (list "DLPack invalid release" (code (dl/dlpack-release! s 0)) "ERR_NOT_FOUND")
+           (list "DLPack invalid pointer" (code (dl/dlpack-export-pointer s 0)) "ERR_NOT_FOUND")
+           (list "norm accumulator reset" (list (ffi-read-f64 p 0) (ffi-read-u32 p 8)) '(0.0 0))
+           (list "GEMM deterministic bytes" (tensor-bytes (plan-slot s "LT_GEMM" gargs)) (tensor-bytes (plan-slot s "LT_GEMM" gargs)))) 0)))
+    (ffi-write-f32 (rt/tensorslot-host-ptr grad) 0 (f64 "nan"))
+    (plan-slot s "GRAD_NORM_MULTI" (list (str (rt/tensorslot-handle state)) "2.5" "0" "1" (str (rt/tensorslot-handle grad))))
+    (let* ((bad (same "nonfinite gradient flag" (ffi-read-f32 p 20) 1.0))
+           (freed (code (rt/rt-tensor-free! s (rt/tensorslot-handle a)))))
+      (fx+ (gemms s '((0 0) (0 1) (1 0) (1 1)) 0)
+        (fx+ math-count (fx+ n (fx+ bad (rows (list
+          (list "source free" freed "ok")
+          (list "source stays stale" (code (rt/rt-tensor-get s (rt/tensorslot-handle a))) "ERR_NOT_FOUND")
+          (list "view retains source bytes" (tensor-bytes view) (fbytes '(-2.0 3.0)))) 0))))))))
+
+;; Independent sessions, stale generations, empty K and poison gates use real runtime state.
+(def- lifetime-checks () -> i64 (!ffi !fs !fs-ro)
+  (let ((s (rt/rt-state-new 1)) (other (rt/rt-state-new 1)))
+    (unwind-protect
+      (let* ((a (tensor s 0 '(2) (fbytes '(9.0 9.0)))) (old (rt/tensorslot-handle a))
+             (b (tensor other 0 '(2) (fbytes '(1.0 2.0))))
+             (first (rows (list
+               (list "sessions do not share handles" (fx= old (rt/tensorslot-handle b)) nil)
+               (list "cross-session lookup refused" (code (rt/rt-tensor-get other old)) "ERR_NOT_FOUND")
+               (list "empty K kernel" (code (lg/fast-bf16-gemm! s nil nil 1 2 0 0 0 (rt/tensorslot-host-ptr a))) "ok")
+               (list "empty K writes zeros" (tensor-bytes a) (fbytes '(0.0 0.0)))
+               (list "free succeeds" (code (rt/rt-tensor-free! s old)) "ok")
+               (list "double free refused" (code (rt/rt-tensor-free! s old)) "ERR_NOT_FOUND")) 0))
+             (fresh (tensor s 0 '(2) (fbytes '(3.0 4.0))))
+             (generation (rows (list
+               (list "slot reuse gets fresh handle" (fx= old (rt/tensorslot-handle fresh)) nil)
+               (list "old handle stays dead after reuse" (code (rt/rt-tensor-get s old)) "ERR_NOT_FOUND")
+               (list "fresh slot data" (tensor-bytes fresh) (fbytes '(3.0 4.0)))) 0)))
+        (rt/rt-set-poisoned! s)
+        (fx+ first (fx+ generation (rows (list
+          (list "poison precedes bad plan arguments" (code (cp/compat-plan-op-call s "LT_GEMM" nil)) "ERR_SESSION_POISONED")
+          (list "poison exact message" (rt/rterr-msg (cdr (cp/compat-plan-op-call s "LT_GEMM" nil))) "session poisoned: LT_GEMM")
+          (list "poison bulk gate" (code (bulk/run-bulk-io! s (bulk/make-iocommand "BULK_COPY_SLOTS" nil))) "ERR_SESSION_POISONED")) 0))))
+      (rt/rt-state-destroy! other)
+      (rt/rt-state-destroy! s))))
+
+;; Refused bulk writes leave bytes untouched; overlapping copies have memmove semantics.
+(def- copy-checks ((s rt/RtState)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((a (tensor s 9 '(6) "abcdef")) (h (str (rt/tensorslot-handle a)))
+         (r (bulk/run-bulk-io! s (bulk/make-iocommand "BULK_COPY_SLOTS" (list h h "0" "1" "5"))))
+         (after (tensor-bytes a))
+         (bad (bulk/run-bulk-io! s (bulk/make-iocommand "BULK_COPY_SLOTS" (list h h "0" "5" "2")))))
+    (rows (list (list "bulk overlap count" (ok r) 5)
+                (list "bulk memmove bytes" after "aabcde")
+                (list "bulk range error" (code bad) "ERR_INVALID_ARG")
+                (list "bulk refusal leaves bytes" (tensor-bytes a) after)
+                (list "bulk invalid handle" (code (bulk/run-bulk-io! s (bulk/make-iocommand "BULK_COPY_SLOTS" '("0" "0")))) "ERR_NOT_FOUND")
+                (list "bulk overflow rejected before IO" (code (bulk/run-bulk-io! s (bulk/make-iocommand "BULK_FILE_READ" (list h "unused" "1152921504606846975" "0" "1")))) "ERR_INVALID_ARG")) 0)))
+
+;; Header bounds and lexical confinement are exercised without filesystem fixtures.
+(def- io-checks () -> i64
+  (let* ((good "{\"x\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}")
+         (x (car (ok (st/parse-st-header good 8)))))
+    (rows (list
+      (list "ST descriptor" (list (st/sttensor-name x) (st/sttensor-dtype x) (st/sttensor-numel x) (st/sttensor-nbytes x) (st/sttensor-begin x)) '("x" "F32" 2 8 0))
+      (list "ST empty" (ok (st/parse-st-header "{}" 0)) nil)
+      (list "ST zero axis" (st/sttensor-numel (car (ok (st/parse-st-header "{\"x\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}" 0)))) 0)
+      (list "ST tail refused" (code (st/parse-st-header good 9)) "ERR_INVALID_ARG")
+      (list "ST truncated extent" (code (st/parse-st-header good 7)) "ERR_INVALID_ARG")
+      (list "ST duplicate name" (code (st/parse-st-header "{\"x\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"x\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}" 0)) "ERR_INVALID_ARG")
+      (list "ST dimension overflow" (code (st/parse-st-header "{\"x\":{\"dtype\":\"F32\",\"shape\":[18446744073709551615],\"data_offsets\":[0,0]}}" 0)) "ERR_INVALID_ARG")
+      (list "ST shape/extent mismatch" (code (st/parse-st-header "{\"x\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}" 4)) "ERR_INVALID_ARG")
+      (list "ST overlap" (code (st/parse-st-header "{\"x\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"y\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[1,3]}}" 3)) "ERR_INVALID_ARG")
+      (list "path valid" (path/path-validate "models/weights.bin") t)
+      (list "path empty" (path/path-validate "") nil)
+      (list "path parent" (path/path-validate "models/../weights.bin") nil)
+      (list "path control" (path/path-validate (cat "a" (bytes-byte 0) "b")) nil)
+      (list "path directory" (path/path-validate "models/") nil)
+      (list "path dot suffix" (path/path-validate "models/.") nil)
+      (list "path component max" (path/path-validate (bytes-from-tvec (u8-vec-make 255 97) 0 255)) t)
+      (list "path component overflow" (path/path-validate (bytes-from-tvec (u8-vec-make 256 97) 0 256)) nil)) 0)))
+
+;; Numeric reduction goldens include wrapping, signed zero, NaN and finite-mean overflow avoidance.
+(def- reductions () -> i64
+  (let* ((a (fbytes '(1.0 -2.0 3.0))) (b (fbytes '(4.0 5.0 -6.0)))
+         (big (fbytes '(3e38))) (mean (dh/reduce-bytes (dh/premul-mean big 0 2) (dh/premul-mean big 0 2) 0 0))
+         (quant (or (dh/pack-quant (fbytes '(-1.0 0.0 1.0 2.0)) 3 4) (error "finite int8 row refused"))))
+    (fx+ (rows (list
+      (list "f32 sum" (dh/reduce-bytes a b 0 0) (fbytes '(5.0 3.0 -3.0)))
+      (list "f32 max" (dh/reduce-bytes a b 0 2) (fbytes '(4.0 5.0 3.0)))
+      (list "empty reduction" (dh/reduce-bytes "" "" 0 0) "")
+      (list "i32 wrap" (dh/reduce-bytes (bytes-u32 2147483647) (bytes-u32 1) 2 0) (bytes-u32 2147483648))
+      (list "i64 wrap" (dh/reduce-bytes (bytes-u64 9223372036854775807) (bytes-u64 1) 4 0) (bytes-u64 9223372036854775808))
+      (list "signed integer mean truncates" (dh/mean-ints (bytes-u32 4294967291) 2 2) (bytes-u32 4294967294))
+      (list "max NaN loses" (dh/reduce-bytes (bytes-u32 2143289344) (fbytes '(7.0)) 0 2) (fbytes '(7.0)))
+      (list "max positive zero wins" (dh/reduce-bytes (bytes-u32 2147483648) (bytes-u32 0) 0 2) (bytes-u32 0))
+      (list "finite mean avoids overflow" mean big)
+      (list "int8 NaN refused" (dh/pack-quant (bytes-u32 2143289344) 3 1) nil)
+      (list "int8 inf refused" (dh/pack-quant (bytes-u32 2139095040) 3 1) nil)
+      (list "int8 deterministic" quant (dh/pack-quant (fbytes '(-1.0 0.0 1.0 2.0)) 3 4))
+      (list "int8 row extent" (len quant) 12)
+      (list "BF16 known bytes" (dh/narrow-half (fbytes '(1.0 -2.0)) t) (cat (bytes-u16 16256) (bytes-u16 49152)))
+      (list "F16 minimum subnormal" (dh/widen-half (bytes-u16 1) nil) (fbytes '(0.000000059604644775390625)))
+      (list "host rank sum" (dh/reduce-many (list a b) nil 1) (fbytes '(5.0 3.0 -3.0)))) 0)
+      (near-rows (list (list "int8 decoded hand values" (floats (dh/unpack-quant quant 3 4) 0 nil) '(-1.0 0.0 1.0 2.0) 0.006)) 0))))
+
+;; Actual distributed planners: exact wire layout, topology and bounded waits, with no mock execution claim.
+(def- distributed () -> i64
+  (let* ((p (dp/make-pf 2 1 9 8 0 1)) (b (dp/pf-bytes p))
+         (in (dp/make-dsc 4096 8 32 0 t 0 1)) (out (dp/make-dsc 8192 8 32 0 t 0 2))
+         (ar (dp/ar-geometry 4097 3)) (stale (dp/coll-plan "allreduce" p 2 0 t 7 t 'stale)))
+    (rows (list
+      (list "schedule ABI bytes" b (cat (bytes-u32 2) (bytes-u32 1) (bytes-u64 9) (bytes-u64 8) (bytes-u32 0) (bytes-u32 1)))
+      (list "schedule roundtrip" (dp/pf-at b 0) p)
+      (list "schedule mismatch rank" (dp/pf-first-bad p (list p (dp/make-pf 2 1 10 8 0 1)) t 0) 1)
+      (list "schedule negative count refuses" (dp/pf-match p (dp/make-pf 2 1 9 -1 0 1) nil) nil)
+      (list "collective stale" (dp/dnerr-code stale) "ERR_STALE_HANDLE")
+      (list "collective wrong output" (dp/dnerr-code (dp/coll-plan "allreduce" p 2 0 t 7 t #(0 7 t nil nil))) "ERR_INVALID_ARG")
+      (list "collective plan" (let ((c (dp/coll-plan "allreduce" p 2 0 t 7 t nil)))
+        (list (dp/coll-nop c) (dp/coll-es c) (dp/coll-n c))) '(4 4 8))
+      (list "uneven reduce-scatter" (let ((c (dp/coll-plan "reducescatter" (dp/make-pf 2 3 9 10 0 0) 3 2 t 7 t nil)))
+        (list (dp/coll-n c) (dp/coll-uneven c))) '(4 t))
+      (list "slice offsets" (dp/slice-ptrs in out 2 3) '(4104 . 8200))
+      (list "slice empty endpoint" (dp/slice-ptrs in out 8 0) '(4128 . 8224))
+      (list "slice out of bounds" (dp/slice-ptrs in out 8 1) 'range)
+      (list "slice missing handle" (dp/slice-ptrs nil out 0 1) 'range)
+      (list "slice overlap" (dp/slice-ptrs in (dp/make-dsc 4100 8 32 0 t 0 3) 0 3) 'overlap)
+      (list "slice address overflow" (dp/slice-ptrs (dp/make-dsc 18446744073709551612 8 32 0 t 0 4) out 0 2) 'overflow)
+      (list "uneven shards" (list (dp/chunk-start 10 0 3) (dp/chunk-start 10 1 3) (dp/chunk-start 10 2 3) (dp/chunk-start 10 3 3)) '(0 3 6 10))
+      (list "arena geometry" (list (dp/argeom-max ar) (dp/argeom-cta ar) (dp/argeom-sender ar) (dp/argeom-total ar) (dp/argeom-shm ar)) '(4352 768 6144 40960 40960))
+      (list "scratch overflow" (dp/scratch-overflow 9223372036854775807 2 8 nil) t)
+      (list "quant incomplete row" (dp/quant-bytes 5 3 4) -1)
+      (list "quant row bytes" (dp/quant-bytes 8 3 4) 24)
+      (list "timeout boundary" (dp/wait-decision 10 10 -1 10 nil) 2)
+      (list "unbounded wait" (dp/wait-decision 1000 0 -1 1000 nil) 0)
+      (list "first async error" (dp/wait-decision 0 5000 -1 7 t) 1)
+      (list "async grace expires" (dp/wait-decision 1000 5000 0 1000 t) 3)
+      (list "poll completed" (dp/poll-step 0 100 100 0 nil) 'done)
+      (list "poll fault" (dp/poll-step 1 0 100 0 nil) 'fault)
+      (list "poll deadline" (dp/poll-step 600 100 100 0 nil) 'timeout)
+      (list "poll abort sleep" (dp/poll-step 600 0 100 0 t) 100)
+      (list "teardown tiny split" (dp/grace-ms 1 32) 0)
+      (list "teardown isolated cap" (dp/grace-ms 1000 40) 5)
+      (list "u64 distributed overflow" (dp/parse-u64 "18446744073709551616") nil)
+      (list "unsigned distributed sign refused" (dp/parse-u64 "-1") nil)
+      (list "touching ranges disjoint" (dp/ranges-overlap 4096 32 4128 32) nil)
+      (list "overlapping ranges" (dp/ranges-overlap 4096 33 4128 32) t)) 0)))
+
+;; Host-side ABI packing and extent refusals of the landed Vulkan/Metal submodule planner.
+(def- submodules () -> i64
+  (rows (list
+    (list "VkBufferCreateInfo ABI size" (vk/vk-size "VkBufferCreateInfo") 56)
+    (list "VkBufferCreateInfo size offset" (vk/vk-off "VkBufferCreateInfo" "size") 24)
+    (list "VkBufferCreateInfo usage offset" (vk/vk-off "VkBufferCreateInfo" "usage") 32)
+    (list "Vulkan empty buffer floor" (vk/vk-buf-size 0 16) 16)
+    (list "Vulkan alignment" (vk/vk-buf-size 17 32) 32)
+    (list "Vulkan negative refused" (vk/vk-buf-size -1 64) nil)
+    (list "Vulkan rounded bound refused" (vk/vk-buf-size 17 31) nil)
+    (list "Vulkan exact big extent" (vk/vk-buf-size 18446744073709551615 18446744073709551615) nil)
+    (list "Vulkan short limits refused" (vk/vk-check-limits "") nil)
+    (list "Vulkan stale handle status" (vk/vk-status-name -6) "bad or stale buffer handle")
+    (list "Metal allocation round" (vk/mtl-round-alloc 257) 512)) 0))
+
+;; One numbered group marker provides visible check counts, without printing volatile handles or addresses.
+(def- group ((name str) (n i64)) -> i64 !io (print (cat "[PASS] " name ": " (str n) " checks")) n)
+
+;; Run sequentially in bounded states; even a failed assertion destroys all fixture storage.
+(def main () -> i64 (!io !ffi !fs !fs-ro)
+  (let* ((a (group "codecs" (codecs))) (b (group "wire" (wire-checks)))
+         (c (group "shapes and scheduling" (shape-and-scheduling)))
+         (s (rt/rt-state-new 1))
+         (d (fx+ (unwind-protect (group "CPU runtime" (cpu-checks s)) (rt/rt-state-destroy! s))
+                 (group "runtime lifetime" (lifetime-checks))))
+         (u (rt/rt-state-new 1))
+         (e (unwind-protect (group "bulk copies" (copy-checks u)) (rt/rt-state-destroy! u)))
+         (f (group "IO headers and paths" (io-checks)))
+         (g (group "reductions" (reductions))) (h (group "distributed plans" (distributed)))
+         (i (group "submodule ABI" (submodules)))
+         (n (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g (fx+ h i))))))))))
+    (print (cat "P3_RUNTIME_LEAVES_REPL_PASSED checks=" (str n)))
+    0))
