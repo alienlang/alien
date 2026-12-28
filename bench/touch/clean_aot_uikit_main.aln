@@ -1,0 +1,67 @@
+;;; Standalone iPhoneOS benchmark entry point shared by Direct ARM64 and C11 lowering.
+
+(import objc_rt :as o)
+
+(extern-c c-vtable "app_get_vtable" () -> c-ptr)
+(extern-c s-slab "am_sdk_s_slab" ((i i64)) -> c-ptr)
+(extern-c c-app-main "UIApplicationMain" ((argc i32) (argv c-ptr) (principal c-ptr) (delegate c-ptr)) -> i32)
+
+;; Allocate a window sized to the main screen. ARM64 passes this CGRect as four doubles.
+(def- bounds-window ((win-class int)) -> int !ffi
+  (let* ((screen (o/msg (o/cls "UIScreen") "mainScreen" 0))
+         (b (ffi-alloc-buf 32)))
+    (o/fetch (o/getter screen "bounds") screen b)
+    (let ((x (ffi-read-f64 b 0)) (y (ffi-read-f64 b 8)) (w (ffi-read-f64 b 16)) (h (ffi-read-f64 b 24)))
+      (ffi-free-buf b 32)
+      (o/send-fp (o/msg win-class "alloc" 0) (o/sel "initWithFrame:") x y w h 0))))
+
+;; Install the app on the UI_V1 profile (2), with timer and haptic capabilities (1 | 4) and feed slabs.
+(def- launch ((self int)) -> i64 !ffi
+  (let* ((host-class (o/linked-cls "AMUIKitViewController"))
+         (win-class (o/linked-cls "UIWindow"))
+         (host (o/msg-4 (o/msg host-class "alloc" 0) "initWithProfile:policyMask:slabConfig:" 2 5 (s-slab 0) 0))
+         (window (if (= host 0) 0 (bounds-window win-class)))
+         (vtable (c-vtable))
+         (ok (and (not (= host 0)) (not (= window 0)) (not (= vtable 0))
+                  (= (o/i32-of (o/msg host "registerAotModule:" vtable)) 0))))
+    (if ok
+      (progn (o/set-ref! self "window" window)
+             (o/set-ref! self "hostVC" host)
+             (o/msg window "setRootViewController:" host)
+             (o/msg window "makeKeyAndVisible" 0))
+      0)
+    (o/release host)
+    (o/release window)
+    (if ok 1 0)))
+
+;; Fail launch without unwinding through UIKit if the host or module cannot be installed.
+(def- on-launch ((self int) (cmd int) (app int) (options int)) -> bool (!ffi !try)
+  (= (o/guarded "clean AOT launch" (lambda () -> i64 (launch self))) 1))
+
+;; UIKit's strong window property.
+(def- get-window ((self int) (cmd int)) -> int !ffi (o/ref self "window"))
+;; Keep the window alive until UIKit replaces it or releases the delegate.
+(def- set-window ((self int) (cmd int) (w int)) -> bool !ffi (o/set-ref! self "window" w))
+
+;; The delegate also owns the host, independently of the current root view controller.
+(def- get-host ((self int) (cmd int)) -> int !ffi (o/ref self "hostVC"))
+;; Match the window property's strong ownership for the host.
+(def- set-host ((self int) (cmd int) (host int)) -> bool !ffi (o/set-ref! self "hostVC" host))
+
+;; Register the benchmark delegate and enter UIKit from the process entry point.
+(def- app-main ((argc i64) (argv int)) -> i64 !ffi
+  (let* ((pool (o/pool-push))
+         (name "CleanAotAppDelegate")
+         (cls (o/new-class "UIResponder" name "UIApplicationDelegate")))
+    (o/add-method cls "application:didFinishLaunchingWithOptions:"
+      (ffi-callback on-launch ((self c-ptr) (cmd c-ptr) (app c-ptr) (options c-ptr)) -> bool) "B@:@@")
+    (o/add-method cls "window" (ffi-callback get-window ((self c-ptr) (cmd c-ptr)) -> c-ptr) "@@:")
+    (o/add-method cls "setWindow:" (ffi-callback set-window ((self c-ptr) (cmd c-ptr) (w c-ptr)) -> void) "v@:@")
+    (o/add-method cls "hostVC" (ffi-callback get-host ((self c-ptr) (cmd c-ptr)) -> c-ptr) "@@:")
+    (o/add-method cls "setHostVC:" (ffi-callback set-host ((self c-ptr) (cmd c-ptr) (h c-ptr)) -> void) "v@:@")
+    (o/register-class cls)
+    (let ((rc (c-app-main argc argv 0 (o/nsstr name))))
+      (o/pool-pop pool)
+      rc)))
+
+(export-c "am_clean_aot_uikit_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

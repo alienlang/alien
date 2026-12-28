@@ -26,13 +26,17 @@ SwiftUI binary links OS frameworks. In the iOS schema, `alien_direct_arm64_linke
 Link-time `-O2` and `-Os` are equivalent here; small timing differences are measurement noise.
 
 Fresh builds compile the archive's C and Objective-C with `-Oz -mno-outline`. The Direct ARM64 full size build uses the
-same flags. The full C11 `-O2` build remains an all-`-O2` comparison. The archived executable sizes were captured before
-this flag change. The linked PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose
+same flags. The full C11 `-O2` build remains an all-`-O2` comparison. Both iOS backends link the same Pure Alien UIKit
+entry point, which includes its own Alien FFI runtime. Prebuilt rows compile it before timing; full-build rows compile it
+within each trial. Archived executable sizes predate this entry point and the C/Objective-C size flag change. The linked
+PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose
 compile-time and footprint reductions remain `Active WIP`.
 
 ## Reproduce
 
 From the repository root, build `build/alien` and `build/alien-run`. On Linux, install Clang, Swift 6, Kotlin 2.1.21, JDK 21, and Android SDK 35 with build-tools 35.0.0. Put `$JAVA_HOME/bin` first on `PATH`. Set `SWIFTC`, `KOTLINC`, `KT_STDLIB`, `ANDROID_SDK_ROOT`, and `GRADLE` as needed for your installation. For Gradle, install Gradle 8.11.1 and populate its dependency cache before timing; the benchmark runs offline. Counter runs require working Linux `perf` access. The `--self-check` mode exercises parser regressions without a mobile SDK.
+On Linux, `--self-check-linux-hosts` checks the four C11 build configurations and requires byte-for-byte first-frame
+parity without Swift, Kotlin, Android SDK or perf.
 
 ```sh
 work=$(mktemp -d)

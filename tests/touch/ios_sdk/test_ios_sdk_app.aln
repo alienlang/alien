@@ -42,13 +42,16 @@
 ;; Compiles an app root with its modules from sdk and links it with the double.
 (def- build-app ((cc str) (tmp str) (sdk str) (root str) (exe str)) -> str !exec
   (let ((o (lambda ((n str)) -> str (cat tmp "/" n))) (probe (s/contains root "sdk_probe"))
-        (apic (s/contains root "alienpic_")))
+        (apic (s/contains root "alienpic_")) (clean (s/contains root "clean_aot_uikit_main")))
     (alien (append (app-flags)
              (append (if apic (list "--lib-dir" (sh/dirname root)) nil)
                (list "--lib-dir" sdk "--file" root "--out-obj" (cat exe ".o")))))
     (command (list "timeout" "60" cc (o "double.o") (o "data.o") (cat exe ".o") (o "symbols.o") (o "sim-symbols.o") (o "leaf.o") (o "node.o")
                    (cat (names (if probe "am_touch_sdk_main" "sdk_probe"))
-                        (if apic ",--defsym=am_touch_sdk_main=alienpic_ios_main" ""))
+                        (cond (apic ",--defsym=am_touch_sdk_main=alienpic_ios_main")
+                              (clean (cat ",--defsym=am_touch_sdk_main=am_clean_aot_uikit_main"
+                                          ",--defsym=app_get_vtable=alien_touch_aot_get_vtable"))
+                              (t "")))
                    "-lpthread" "-lm" "-o" exe))
     exe))
 
@@ -137,6 +140,18 @@
                     "launch returned 0" "window property missing" "hostController property missing"))
        (alienpic-properties)))
 
+;; Clean AOT benchmark: profile, capabilities, slab, registration and window lifetime on both launch paths.
+(def- clean-aot-run ((body (list str))) -> str
+  (cat (lines (list "CleanAotAppDelegate adopts UIApplicationDelegate"
+                    "CleanAotAppDelegate application:didFinishLaunchingWithOptions: B@:@@"
+                    "CleanAotAppDelegate window @@:" "CleanAotAppDelegate setWindow: v@:@"
+                    "CleanAotAppDelegate hostVC @@:" "CleanAotAppDelegate setHostVC: v@:@"
+                    "class CleanAotAppDelegate : UIResponder" "UIApplicationMain 2 777 0 CleanAotAppDelegate"
+                    "controller profile 2 mask 5 slab 1"))
+       (lines body)
+       (lines (list "window property replaced" "window property cleared" "hostVC property replaced"
+                    "hostVC property cleared" "leaked 0" "exit 3 pools 0"))))
+
 ;; A run: name, app root, scenario, process arguments and expected trace.
 (struct Case (name str) (root str) (scenario str) (args str) (want str))
 
@@ -186,7 +201,14 @@
     (make-Case "alienpic bad aot" "alienpic_aot" "bad-aot" ""
       (alienpic-run (list "register AOT module 4660" "log: AlienPic: module load failed with status -5")))
     (make-Case "alienpic null aot" "alienpic_aot" "bundle-alienpic null-aot" ""
-      (alienpic-run (list "register AOT module 0" "log: AlienPic: module load failed with status -5")))))
+      (alienpic-run (list "register AOT module 0" "log: AlienPic: module load failed with status -5")))
+    (make-Case "clean AOT UIKit launch" "clean_aot_uikit_main" "" ""
+      (clean-aot-run (list "register AOT module 4660" "root view controller set" "window key and visible"
+                           "launch returned 1" "window property set 0.0 0.0 390.0 844.0" "hostVC property set")))
+    (make-Case "clean AOT UIKit registration rejected" "clean_aot_uikit_main" "bad-aot" ""
+      (clean-aot-run (list "register AOT module 4660" "launch returned 0" "window property missing" "hostVC property missing")))
+    (make-Case "clean AOT UIKit null module" "clean_aot_uikit_main" "null-aot" ""
+      (clean-aot-run (list "launch returned 0" "window property missing" "hostVC property missing")))))
 
 ;; Path of a root in the sources at sdk or AlienPicApp.
 (def- root-file ((sdk str) (root str)) -> str
@@ -377,6 +399,31 @@
           (progn (print (cat "[OK] " target " link takes the host from a static library")) 0)
           (error "the static library link leaves the UIKit host out"))))))
 
+;; Cross-link the benchmark's entry from an archive against a real Direct ARM64 module, without an Apple SDK.
+(def- clean-aot-ios ((tmp str) (ld (? str))) -> i64 (!exec !fs-ro !io)
+  (let* ((ar (sh/which "llvm-ar")) (o (lambda ((n str)) -> str (cat tmp "/clean-aot-" n)))
+         (flags (ios-flags "aarch64-apple-ios")) (entry (o "entry.o")) (sdk (o "symbols.o"))
+         (host (o "host.o")) (module (o "module.o")) (lib (o "uikit.a")))
+    (alien (append flags (app-flags) (list "--function-sections" "--lib-dir" "ext/touch/ios/sdk"
+                       "--file" "bench/touch/clean_aot_uikit_main.aln" "--out-obj" entry)))
+    (if (or (null ld) (null ar))
+      (print (cat "[SKIP] clean AOT UIKit archive link: " (if (null ld) "ld64.lld" "llvm-ar") " not found"))
+      (progn
+        (alien (append flags (list "--allow-extern-c" "--hidden" "-Os" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" sdk)))
+        (alien (append flags (list "--file" "tests/touch/ios_sdk/host_member.als" "--out-obj" host)))
+        (command (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_arm64.aln"
+                       "bench/touch/workloads/w5_chat60.aln" module "app" "ios" "wave3"))
+        (command (list ar "rcs" lib entry sdk host))
+        (let ((out (command (list ld "-arch" "arm64" "-platform_version" "ios" "17.0" "17.0" "-undefined" "dynamic_lookup"
+                                  "-dead_strip" "-why_load" "-e" "_am_clean_aot_uikit_main" "-u" "_am_uikit_host_ops"
+                                  "-o" (o "app") module lib))))
+          (if (and (s/contains out "_am_clean_aot_uikit_main forced load")
+                   (s/contains out "_am_sdk_s_msg_send forced load")
+                   (s/contains out "_am_uikit_host_ops forced load"))
+            (print "[OK] clean AOT UIKit archive link takes entry, symbols and host")
+            (error (cat "clean AOT UIKit archive members missing: " out))))))
+    0))
+
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((cc (or (sh/which "clang") (sh/which "gcc"))) (ld (sh/which "ld64.lld")))
     (if (null cc) (progn (print "[SKIP] iOS SDK app double: clang or gcc not found") 0)
@@ -386,8 +433,10 @@
           (let ((app (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "ext/touch/ios/sdk" root) (cat tmp "/" root))))
                 (apic (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "examples/alienpic/ios/AlienPicApp" root) (cat tmp "/" root)))))
             (app "app_main") (app "app_aot") (app "sim_projection") (app "app_reset") (app "sdk_probe") (apic "alienpic_main") (apic "alienpic_aot"))
+          (build-app cc tmp "ext/touch/ios/sdk" "bench/touch/clean_aot_uikit_main.aln" (cat tmp "/clean_aot_uikit_main"))
           (ios-objects tmp "aarch64-apple-ios" "ios" ld)
           (ios-objects tmp "aarch64-apple-ios-sim" "ios-simulator" ld)
+          (clean-aot-ios tmp ld)
           (if (null ld) (print "[SKIP] iOS entry point link: ld64.lld not found") nil)
           (let ((failed (+ (pins) (+ (run-cases tmp (cases) 0) (run-mutants cc tmp (mutants) 0)))))
             (print "[SKIP] live UIKit run: needs a Mac with Xcode (ext/touch/ios/sdk/sim_smoke.aln)")
