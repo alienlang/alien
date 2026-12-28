@@ -8,16 +8,12 @@
   (import r80_m4_mods.diff_module)
   (export m5-tools)
 
-  ;; Run a preflighted build or emulator with stdin and surface diagnostics with the failing phase.
-  (def- m5-run-in ((label str) (argv (list str)) (in str)) -> bool (!io !exec)
-    (let* ((r (sh/exec-cmd argv in))
+  ;; Run a preflighted build or emulator and surface diagnostics with the failing phase.
+  (def- m5-run ((label str) (argv (list str))) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd argv ""))
            (rc (at r 0)))
       (if (= rc 0) t
         (progn (print (cat "[FAIL] M5/M7 " label " rc=" (str rc) ": " (at r 1) (at r 2))) nil))))
-
-  ;; Run a preflighted build or emulator and surface diagnostics with the failing phase.
-  (def- m5-run ((label str) (argv (list str))) -> bool (!io !exec)
-    (m5-run-in label argv ""))
 
   ;; Compile a Typed Alien-S source for AArch64 Linux.
   (def- m5-leaf ((limit str) (src str) (obj str)) -> bool (!io !exec)
@@ -49,13 +45,10 @@
                                         "--lib-dir" "lib" "--lib-dir" "tests/touch/aot" "--lib-dir" "tests/touch/c11"
                                         "--lib-dir" "tests/touch/leaf_s/pure_drivers/native"
                                         "--file" "tests/touch/aot/r80_m4_mods/native_cases.aln" "--out-obj" cases))
-                  ;; The size build's switches give the header's allocators external linkage; wrap static inline am_arena_init.
-                  (m5-run-in "arena allocators"
-                    (append cflags (list "-Wno-unused-function" "-DAM_WASM_AOT_ONLY" "-DAM_WASM_OUTLINE_HELPERS" "-DAM_WASM_OUTLINE_IMPL"
-                                         "-x" "c" "-c" "-" "-o" arena))
-                    (cat "#include \"am_arena.h\"\n"
-                         "void r80_arena_init(AmArena *a, uint8_t *base, uint64_t cap, uint32_t id);\n"
-                         "void r80_arena_init(AmArena *a, uint8_t *base, uint64_t cap, uint32_t id) { am_arena_init(a, base, (size_t)cap, (uint8_t)id); }\n"))
+                  ;; am_arena.h is its own source file here. Without static and inline, native_cases.aln can link its real
+                  ;; initializer and allocators.
+                  (m5-run "arena allocators"
+                    (append cflags (list "-Dstatic=" "-Dinline=" "-x" "c" "-c" "ext/touch/core/am_arena.h" "-o" arena)))
                   (m5-run "link"
                     (append cflags (list (cat "--ld-path=" ld) "-nostdlib" "-static" "-Wl,--gc-sections" "-Wl,-e,main"
                                          asm-obj cases support process arena leaf codec c-src

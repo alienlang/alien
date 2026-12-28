@@ -13,8 +13,8 @@
 (extern-c c11-vtable "r80_c11_get_vtable" () -> c-ptr)
 (extern-c c-seal-code "r80_seal_code" ((page c-ptr) (n i64)) -> i64)
 (extern-c c-random "r80_random_i59" ((seed c-ptr) (n i64)) -> i64)
-;; The allocators and initializer of am_arena.h, which native_run.aln compiles out of line.
-(extern-c c-arena-init "r80_arena_init" ((a c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
+;; The allocators and initializer of am_arena.h, which native_run.aln compiles with external linkage.
+(extern-c c-arena-init "am_arena_init" ((a c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
 (extern-c c-alloc-obj "am_arena_alloc_obj" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
 (extern-c c-alloc-obj-uninit "am_arena_alloc_obj_uninit" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
 
