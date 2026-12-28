@@ -3,72 +3,8 @@
 
 (module uikit_fixtures_c.presentation_write
   (import str :as s)
-  (export presentation-unit presentation-mutants uikit-control-checks uikit-write-checks uikit-write-pins
+  (export presentation-mutants uikit-control-checks uikit-write-checks uikit-write-pins
           uikit-write-mutants uikit-write-host-mutants)
-  ;; The reconciler must borrow exactly the title span, leave unused slots alone and publish only scalar root ids.
-  (def presentation-unit () -> str
-    (cat
-      "static int test_present(void) {\n"
-      "  uint8_t buf[1 + 8 * 11 + 65535] = {0};\n"
-      "  uint32_t roots[9] = {0}, node[80] = {0};\n"
-      "  AmIosPresentation e[9];\n"
-      "  uint32_t *out = (uint32_t *)(void *)e;\n"
-      "  memset(e, 0, sizeof(e));\n"
-      "  uint32_t ids[9] = {0, 11, 22, 33, 44, 55, 66, UINT32_MAX, 88};\n"
-      "  CHK(!am_ios_s_modal_tag(NULL, 1) && !am_ios_s_modal_tag(ids, INT64_MIN), 114);\n"
-      "  CHK(!am_ios_s_modal_tag(ids, 0) && !am_ios_s_modal_tag(ids, 9), 114);\n"
-      "  for (int i = 0; i < 8; i++)\n"
-      "    CHK(am_ios_s_modal_tag(ids, i + 1) == ((int64_t)ids[i] * 16 + i + 1), 115);\n"
-      "  CHK(am_ios_s_present(NULL, 1, roots, out) == -1 && am_ios_s_present(buf, 0, roots, out) == -1, 101);\n"
-      "  CHK(am_ios_s_present(buf, 1, NULL, out) == -1 && am_ios_s_present(buf, 1, roots, NULL) == -1, 101);\n"
-      "  CHK(am_ios_s_present(buf, 1, roots, out) == 0 && am_ios_s_present(buf, 2, roots, out) == -1, 101);\n"
-      "  buf[0] = 9;\n"
-      "  CHK(am_ios_s_present(buf, 1, roots, out) == -1, 101);\n"
-      "  size_t p = 1;\n"
-      "  for (unsigned i = 0; i < 8; ++i) {\n"
-      "    uint32_t screen = i ? UINT32_MAX - i : 0, root = 0x80402010U + i;\n"
-      "    uint16_t n = i == 1 ? UINT16_MAX : 0;\n"
-      "    buf[0] = (uint8_t)(i + 1);\n"
-      "    memcpy(buf + p, &screen, 4);\n"
-      "    memcpy(buf + p + 4, &root, 4);\n"
-      "    buf[p + 8] = (uint8_t)(1 + i % 3);\n"
-      "    memcpy(buf + p + 9, &n, 2);\n"
-      "    size_t end = p + 11 + n;\n"
-      "    roots[i + 1] = 42;\n"
-      "    e[i + 1].screen_id = 71;\n"
-      "    CHK(am_ios_s_present(buf, end, roots, out) == i + 1, 102);\n"
-      "    CHK(roots[i] == root && e[i].screen_id == screen && e[i].root_node_id == root, 103);\n"
-      "    CHK(e[i].pres_kind == 1 + i % 3 && e[i].title_len == n, 104);\n"
-      "    CHK(e[i].title_utf8 == (n ? buf + p + 11 : NULL), 105);\n"
-      "    CHK(roots[i + 1] == 42 && e[i + 1].screen_id == 71, 106);\n"
-      "    CHK(am_ios_s_check_present(roots, i + 1, root, 2) == 1, 107);\n"
-      "    CHK(am_ios_s_check_present(roots, i, root, 2) == 0, 107);\n"
-      "    CHK(am_ios_s_present(buf, end - 1, roots, out) == -1, 108);\n"
-      "    p = end;\n"
-      "  }\n"
-      "  buf[0] = 2;\n"
-      "  buf[9] = 4;\n"
-      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 109);\n"
-      "  buf[9] = 0;\n"
-      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 113);\n"
-      "  buf[9] = 1;\n"
-      "  memset(buf + 12, 0, 4);\n"
-      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
-      "  buf[12] = 1;\n"
-      "  memcpy(buf + 16, buf + 5, 4);\n"
-      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
-      "  memset(buf + 16, 0, 4);\n"
-      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
-      "  for (unsigned old = 0; old <= 4; ++old) for (unsigned role = 0; role <= 4; ++role) {\n"
-      "    for (unsigned parent = 0; parent < 2; ++parent) {\n"
-      "      node[1] = parent;\n"
-      "      node[4] = 0xffac0006U | (old << 8);\n"
-      "      int ok = !parent && (role == 1 || role == 3) && (old == 4 || old == role);\n"
-      "      CHK(am_ios_s_node_op(node, NULL, role, 7) == (ok ? 0 : -1), 111);\n"
-      "      CHK(node[4] == (0xffac0006U | ((ok ? role : old) << 8)), 112);\n"
-      "    }\n"
-      "  }\n"
-      "  return 0;\n}\n"))
 
   ;; Each change must reach the specified unit check, not just fail to link or crash.
   (def presentation-mutants () -> (list (vec str))

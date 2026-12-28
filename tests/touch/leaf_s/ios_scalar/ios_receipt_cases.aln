@@ -1,0 +1,36 @@
+;;; Receipt contract under injected turn results; the dispatch loop is lowered from AMUIKitHost.m.
+(module ios_receipt_cases
+  (import touch_ffi_core :as fc)
+  (import ios_patch_fixture :as p)
+  (import ios_receipt_host :as host)
+  (import ios_receipt_loop :as r)
+  (export run)
+
+  (extern-c c-exit "exit" ((code i32)) -> void)
+  (extern-c prop-default "am_prop_i32_default" ((prop u32)) -> i32)
+  (extern-c surface "am_lazy_phys_surface_q4" ((scale i64)) -> i64)
+
+  ;; The receipt checks share the original unit-check diagnostic and exit codes.
+  (def- ck ((id i64) (ok bool)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err (cat "IOS LEAF FAIL " (str id) " line " (str id))) (c-exit id) 1)))
+
+  ;; Try timer and result delivery under success, failure, epoch rollover and quarantine failure.
+  (def run () -> i64 (!io !ffi)
+    (ck 193 (= (prop-default 17) 0)) (ck 44 (= (surface 16) 67108864))
+    (let ((rmem (fc/xalloc 312)) (h (fc/alloc-bytes-from-str "x")))
+      (p/for-range mode 0 4
+        (p/for-range kind 8 10
+          (host/set-mock! rmem 10 mode kind)
+          (r/deliver rmem h kind 1 9 0 0 0 0 3) (ck 121 (= (host/calls rmem) 0))
+          (host/mock-epoch! rmem 9)
+          (r/deliver rmem h kind 2271560481 9 -5 h 1 0 3)
+          (ck 122 (and (not (host/bad? rmem)) (= (host/calls rmem) (if (= mode 3) 2 1))
+                       (= (host/retired rmem) (if (or (= mode 1) (= mode 3)) 1 0))))))
+      (p/for-range stale 0 2
+        (host/set-mock! rmem 9 4 9) (r/deliver rmem h 9 1 9 0 0 0 0 3)
+        (host/mock-epoch! rmem (+ 9 stale))
+        (p/for-range j 0 (if (= stale 1) 1 3)
+          (ck 123 (host/queued? rmem h 0 (- 2 j))) (host/next-turn rmem r/deliver))
+        (ck 124 (and (host/drained? rmem) (= (host/drains rmem) 0) (= (host/retired rmem) 0)
+                     (= (host/calls rmem) (if (= stale 1) 1 4)))))
+      (fc/xfree h) (fc/xfree rmem) 0)))

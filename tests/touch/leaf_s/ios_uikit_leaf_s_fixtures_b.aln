@@ -15,44 +15,11 @@
 
 (module ios_uikit_leaf_s_fixtures_b
   (import ios_uikit_parity_refs :as refs)
-  (import helpers.ios_uikit_leaf_s_parity_fixtures :as parity)
   (import uikit_fix_b.mock_mutants :as mock)
   (import uikit_fix_b.gesture_wire :as gesture)
-  (export uikit-drv-ref-1 uikit-drv-ref-2 uikit-drv-ref-19 uikit-drv-ref-20 uikit-drv-chk-16 uikit-drv-chk-17
-          uikit-drv-ref-21 uikit-drv-ref-22 uikit-drv-ref-23 uikit-drv-ref-24 uikit-drv-chk-18 uikit-w13e-pins
-          uikit-drv-ref-25 uikit-drv-chk-19 uikit-w13j-pins uikit-w13j-mutants uikit-node-mutants uikit-w13j-host-mutants
-          mock-c-src uikit-wire-args-c uikit-drv-ref-26 uikit-drv-chk-20 uikit-w13n-pins uikit-w13n-mutants
-          uikit-w13n-host-mutants uikit-mutant-specs uikit-host-mutant-specs mutant-run-raw mutant-killed-p
-          mutant-matcher-selftest mutant-fail-lines gesture-wire-check)
+  (export uikit-node-mutants mutant-run-raw mutant-killed-p mutant-matcher-selftest
+          mutant-fail-lines gesture-wire-check)
 
-  ;; am_uikit_s_* parity driver C source (Wave 13E removed / new node map mirrors and reserve, part 21).
-  (def uikit-drv-ref-21 () -> str (refs/uikit-drv-ref-21))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13E node map differential + node_index bounds, part 22).
-  (def uikit-drv-ref-22 () -> str (refs/uikit-drv-ref-22))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13E removed / new descendant color walks over tint_step, part 23).
-  (def uikit-drv-ref-23 () -> str (refs/uikit-drv-ref-23))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13E delta cap, guard, scroll snaps, refresh, clear tint, part 24).
-  (def uikit-drv-ref-24 () -> str (refs/uikit-drv-ref-24))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13E t_w13e checks 290..298, part 18).
-  (def uikit-drv-chk-18 () -> str (refs/uikit-drv-chk-18))
-
-  ;; Pin the Wave 13E reference and replacement anchors for the UIKit audits.
-  (def uikit-w13e-pins () -> (list (vec str)) (refs/uikit-w13e-pins))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13J removed / new node map growth, walk and deep-link route, part 25).
-  (def uikit-drv-ref-25 () -> str (refs/uikit-drv-ref-25))
-
-  ;; Wave 13J driver checks: node map part, then the deep-link route part and t_w13j.
-  (def uikit-drv-chk-19 () -> str (refs/uikit-drv-chk-19))
-
-  ;; Pin the Wave 13J class, node-map and route anchors for the UIKit audits.
-  (def uikit-w13j-pins () -> (list (vec str)) (refs/uikit-w13j-pins))
-
-  ;; Wave 13J leaf mutants (label, killing check id, old, new), appended to uikit-mutant-specs.
   ;; Faults for the standalone registry key leaf.
   (def uikit-node-mutants () -> (list (vec str))
     (append (refs/uikit-node-mutants)
@@ -72,79 +39,10 @@
           (vec "node_index key range" "291" "(<= a 4294967295)" "(<= a 4294967296)")
           (vec "node_index hole range" "291" "(< a cap)" "(<= a cap)"))))
 
-  (def uikit-w13j-mutants () -> (list (vec str)) (refs/uikit-w13j-mutants))
-
-  ;; Wave 13J host-model mutants of the parity driver source, appended to uikit-host-mutant-specs.
-  (def uikit-w13j-host-mutants () -> (list (vec str)) (refs/uikit-w13j-host-mutants))
-
-  ;; am_uikit_s_* parity driver C source (exact C transliterations of the replaced AMUIKitHost* math, part 1).
-  (def uikit-drv-ref-1 () -> str (refs/uikit-drv-ref-1))
-
-  ;; am_uikit_s_* parity driver C source (exact C transliterations of the replaced AMUIKitHost* math, part 2).
-  (def uikit-drv-ref-2 () -> str (refs/uikit-drv-ref-2))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13A removed ui_i32 switch, part 19).
-  (def uikit-drv-ref-19 () -> str
-    (parity/uikit-drv-ref-19))
-
-  ;; UIKit write log for the canonical property and focus plans, part 20.
-  (def uikit-drv-ref-20 () -> str
-    (parity/uikit-drv-ref-20))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13A role-shaped UTF-8 generators, part 16).
-  (def uikit-drv-chk-16 () -> str
-    (parity/uikit-drv-chk-16))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13A route differential, unset, role gates and deep link, part 17).
-  (def uikit-drv-chk-17 () -> str
-    (parity/uikit-drv-chk-17))
-
-  ;; AMEV record args {a0, a1, a2, a4} of one recognizer event from the arguments of its removed am_ios_host_send_*
-  ;; call, compiled by the parity driver (leaf output) and by the gesture wire program (sent bytes).
-  (def uikit-wire-args-c () -> str
-    (gesture/uikit-wire-args-c))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13N slot enums, removed / new chrome blur writes, part 26).
-  (def uikit-drv-ref-26 () -> str
-    (parity/uikit-drv-ref-26))
-
-  ;; am_uikit_s_* parity driver C source (Wave 13N t_w13n checks 311..314, part 20).
-  (def uikit-drv-chk-20 () -> str
-    (parity/uikit-drv-chk-20))
-
-  ;; (file, block) pins of the Wave 13N AMUIKitHost.m slot enums compiled verbatim by uikit-drv-ref-26.
-  (def uikit-w13n-pins () -> (list (vec str))
-    (parity/uikit-w13n-pins))
-
-  ;; Wave 13N leaf mutants (label, killing check id, old, new), appended to uikit-mutant-specs.
-  (def uikit-w13n-mutants () -> (list (vec str))
-    (parity/uikit-w13n-mutants))
-
-  ;; Wave 13N host-model mutants of the parity driver source, appended to uikit-host-mutant-specs.
-  (def uikit-w13n-host-mutants () -> (list (vec str))
-    (parity/uikit-w13n-host-mutants))
-
   ;; Gesture wire parity: build the core + mock objects once (`cc -r`), run the program (under ASan/UBSan when `san`),
   ;; then its am_ios_host_send_gesture mutants; 0 ok, -1 fail.
   (def gesture-wire-check ((cc str) (root str) (wd str) (srcs (list str)) (leaves (list str)) (san bool)) -> i64 (!io !fs !fs-ro !exec)
     (gesture/gesture-wire-check cc root wd srcs leaves san))
-
-  ;; C11 source for AMUIKitMockRuntime parity against the mock leaf, whose index and child arrays share no code with the reconciler.
-  (def mock-c-src () -> str
-    (mock/mock-c-src))
-
-  ;; Wave 11Q / 12A / 12M / 12Q / 12R / 12T / 13A / 13E mutants (one rewrite per migrated decision of
-  ;; am_uikit_leaf_s.aln): label, the exact parity check id that must kill it, old and new source text. Each must still
-  ;; compile yet fail parity with exactly that id.
-  (def uikit-mutant-specs () -> (list (vec str))
-    (mock/uikit-mutant-specs))
-
-  ;; Wave 12T AMUIKitHost.m ui_str (b, bl) mutants: rewrites of the uikit-img-bytes-c lines, which the parity driver
-  ;; compiles verbatim (sf-header-scan pins them in AMUIKitHost.m), then Wave 13A rewrites of the driver's focus model
-  ;; and t_w13a coverage draws, then Wave 13E rewrites of the pinned node map / delta cap lines and the walker, guard,
-  ;; scroll snap, refresh bind and clear tint models: label, killing check id, old and new text.
-  (def uikit-host-mutant-specs () -> (list (vec str))
-    (mock/uikit-host-mutant-specs))
 
   ;; Runs a mutant parity child via raw sys-exec (never sh/exec-cmd, whose norm-rc folds signal deaths into 128 + sig):
   ;; returns (raw-status stdout stderr) with normal exit >= 0 and signal death -sig < 0.

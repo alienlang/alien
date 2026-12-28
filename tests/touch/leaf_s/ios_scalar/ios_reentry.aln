@@ -1,0 +1,130 @@
+;;; Synchronous set-text callbacks exercise deep-link and receipt reentry on the live reconciler.
+(module ios_reentry
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (import touch_abi :only (abi-size abi-set abi-field))
+  (import ios_receipt_host :as host)
+  (import ios_patch_fixture :as p)
+  (import ios_receipt_loop :as r)
+  (export run)
+
+  (extern-c hot-live "am_ios_host_hot_reload_live" ((h c-ptr) (bc c-ptr) (n u64) (flags u32) (rep c-ptr)) -> i32)
+  (extern-c c-exit "exit" ((code i32)) -> void)
+  (extern-c abort "abort" () -> void)
+
+  ;; The checked-in allocation wrappers occupy the first 32 bytes of FFI state.
+  (def- state () -> int !ffi (ffi-ptr-add (ffi-state-get) 32))
+  (def- word ((p int) (i i64)) -> i64 !ffi (ffi-read-i64 p (* 8 i)))
+  (def- save ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-i64 p (* 8 i) v) 0)
+  (def- ck ((id i64) (ok bool)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err (cat "OOM FAIL " (str id))) (c-exit id) 1)))
+
+  ;; Construct the demo app's native effect with ABI-owned values.
+  (def- effect ((ctx int) (buf int) (err int)) -> int !ffi
+    (ffi-write-bytes buf 15 "native.share\n{}")
+    (ffi-write-u64 buf 0 (fc/c-rt-mk-effect ctx 6 (fc/c-rt-mk-str ctx buf 15 err) err))
+    (fc/c-rt-mk-vec ctx buf 1 err))
+
+  ;; App state is an i59 that counts turns.
+  (def- init ((ctx int) (out int)) -> i64 !ffi (ffi-write-u64 out 0 (fc/val-from-i59 0)) 0)
+
+  ;; Preserve event bytes in the stub, and generate effects only on the first and third deep links.
+  (def- upd ((ctx int) (st int) (ev int) (out int)) -> i64 !ffi
+    (let* ((s (state)) (err (ffi-ptr-add s 64)) (buf (ffi-ptr-add s 72))
+           (rt (ffi-ptr-add s 104)) (n (ffi-ptr-add s 96))
+           (_ (ffi-write-i32 err 0 0)) (kind (fxand (fc/c-rt-struct-tag-of ctx ev err) 65535))
+           (value (fc/val-from-i59 (+ 1 (fc/val-to-i59 st)))))
+      (cond ((= kind 9)
+             (save s 4 (+ 1 (word s 4)))
+             (if (not (= (word s 5) 0)) -1
+               (progn
+                 (if (not (and (= (fc/c-val-get-str ctx (fc/c-rt-struct-get ctx ev 7 err) buf n) 1)
+                               (= (ffi-read-u32 n 0) 2) (equal (ffi-read-str (ffi-read-ptr buf 0) 2) "ok")
+                               (= (fc/c-val-get-i64 (fc/c-rt-struct-get ctx ev 4 err) buf) 1)
+                               (= (ffi-read-i64 buf 0) -5))) (abort) nil)
+                 (ffi-write-u64 out 0 (fc/c-rt-mk-pair ctx value (fc/k-nil) err)) (ffi-read-i32 err 0))))
+            (t (let* ((count (word s 0))
+                      (eff (if (and (= kind 14) (or (= count 0) (= count 2))) (effect ctx buf err) (fc/k-nil))))
+                 (if (= kind 14)
+                   (progn (if (= (fc/c-val-get-str ctx (fc/c-rt-struct-get ctx ev 7 err) buf n) 1)
+                            (let* ((got (ffi-read-u32 n 0)) (len0 (if (< got 31) got 31)))
+                              (fc/c-memcpy rt (ffi-read-ptr buf 0) len0) (ffi-write-u8 rt len0 0)) nil)
+                          (save s 0 (+ count 1))) nil)
+                 (ffi-write-u64 out 0 (fc/c-rt-mk-pair ctx value eff err)) (ffi-read-i32 err 0))))))
+
+  ;; Render the counter as one ASCII digit so each committed turn changes the text property.
+  (def- view ((ctx int) (st int) (out int)) -> i64 !ffi
+    (let* ((s (state)) (err (ffi-ptr-add s 64)) (args (ffi-ptr-add s 136)) (style (ffi-ptr-add args 56))
+           (strp (ffi-ptr-add s 72)))
+      (ffi-write-i32 err 0 0) (ffi-write-u8 strp 0 (+ 48 (mod (fc/val-to-i59 st) 8)))
+      (ffi-write-u64 strp 0 (fc/c-rt-mk-pair ctx (fc/val-from-i59 100) (fc/c-rt-mk-str ctx strp 1 err) err))
+      (let ((prop (fc/c-rt-mk-vec ctx strp 1 err))
+            (defaults (vec -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255)))
+        (p/for-range i 0 (len defaults) (ffi-write-u64 style (* i 8) (fc/val-from-i59 (at defaults i))))
+        (let ((fields (vec (fc/val-from-i59 4) (fc/val-from-i59 1) prop (fc/k-nil) (fc/k-nil)
+                           (fc/c-rt-mk-vec ctx style 17 err) (fc/k-nil))))
+          (p/for-range i 0 (len fields) (ffi-write-u64 args (* i 8) (at fields i))))
+        (ffi-write-u64 out 0 (fc/c-rt-mk-vnode ctx args 7 err)) (ffi-read-i32 err 0))))
+
+  ;; Reenter while the outer patch holds its busy guard, then forward to the real mock.
+  (def- set-text ((m int) (id i64) (prop i64) (bytes int) (n i64)) -> i64 !ffi
+    (let* ((s (state)) (h (ffi-read-ptr s 16)) (id0 (word s 3)) (count (word s 0))
+           (box (ffi-read-ptr s 56)))
+      (cond ((and (= count 1) (= (word s 1) 0) (> h 0))
+             (save s 1 1) (ios/c-ios-enq-dl h (ffi-ptr-add s 328) 7))
+            ((and (= count 2) (> id0 0))
+             (save s 3 0) (r/deliver box h 9 id0 (host/epoch box h) -5 (ffi-ptr-add s 336) 2 0 3))
+            (t 0))
+      (ios/c-call-set-prop-str (ffi-read-ptr s 384) m id prop bytes n)))
+
+  ;; Register the three callbacks against an i59 state schema.
+  (def- register ((app int) (vt int) (schema int)) -> i64 !ffi
+    (ffi-write-u8 schema 2 2)
+    (abi-set "AmAotVTable" "abi_version" vt 1) (abi-set "AmAotVTable" "cap_mask" vt 32)
+    (abi-set "AmAotVTable" "schema_desc" vt schema) (abi-set "AmAotVTable" "schema_desc_len" vt 3)
+    (ffi-write-u64 vt 8 (fc/c-am-schema-hash schema 3))
+    (ffi-write-ptr vt 32 (ffi-callback init ((ctx c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 40 (ffi-callback upd ((ctx c-ptr) (st u64) (ev u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback view ((ctx c-ptr) (st u64) (out c-ptr)) -> i32))
+    (fc/c-am-reg-aot app vt))
+
+  ;; Verify non-admitted reload leaves the report untouched, while decode failure zeroes it.
+  (def- reload-cases ((h int) (rep int) (bad int)) -> i64 (!io !ffi)
+    (let ((n (abi-size "AmLiveReloadReport")))
+      (ffi-memset rep 90 n)
+      (ck 20 (and (= (hot-live h 0 0 0 rep) -1) (equal (ffi-read-str rep n) "ZZZZZZZZZZZZZZZZ")))
+      (ck 21 (and (not (= (hot-live h bad 4 0 rep) 0)) (= (ffi-read-i64 rep 0) 0) (= (ffi-read-i64 rep 8) 0)))))
+
+  ;; Feed the first link, deliver the nested link on the next drain, and retire both effect receipts.
+  (def run ((m int)) -> i64 (!io !ffi)
+    (let* ((s (state)) (box (fc/xalloc 312)) (vt (fc/xalloc (abi-size "AmAotVTable")))
+           (schema (ffi-ptr-add s 340)) (data (ffi-ptr-add s 344)) (route (ffi-ptr-add s 104)))
+      (ffi-write-ptr s 56 box) (ffi-write-bytes (ffi-ptr-add s 328) 7 "/second")
+      (ffi-write-bytes (ffi-ptr-add s 336) 2 "ok")
+      (ck 13 (> m 0)) (ios/c-mock-init m)
+      (let* ((cb (ffi-callback set-text ((m c-ptr) (id u32) (prop u32) (p c-ptr) (n u32)) -> i32))
+             (h (ios/c-ios-create-ops-ext 2 32 m (fc/c-slab-preset 1) 0 cb 0 0 (ffi-ptr-add s 376))))
+        (ck 14 (> h 0)) (ffi-write-ptr s 16 h)
+        (let ((app (ios/c-ios-app h)))
+          (ck 15 (= (register app vt schema) 0))
+          (ck 16 (= (ios/c-ios-send-vp-insets h 6240 12800 0 0 0 0 0 32 nil 10) 0))
+          (ffi-write-bytes data 6 "/first") (ck 17 (= (ios/c-ios-enq-dl h data 6) 0))
+          (ck 18 (and (= (ios/c-ios-drain-dl h 20) 0) (= (word s 0) 1) (= (word s 1) 1)
+                      (and (= (ffi-read-u8 route 6) 0) (equal (ffi-read-str route 6) "/first")) (= (ios/c-ios-pending-dl h) 1)))
+          (ck 22 (and (= (abi-field "AmApp" "pending_async_count" app) 1) (= (ios/c-ios-ack-eff h) 0)))
+          (save s 3 (abi-field "AmApp" "pending_async[0].id" app))
+          (ck 19 (and (= (ios/c-ios-drain-dl h 30) 0) (= (word s 0) 2) (and (= (ffi-read-u8 route 7) 0) (equal (ffi-read-str route 7) "/second"))
+                      (= (ios/c-ios-pending-dl h) 0)))
+          (ck 23 (and (host/queued? box h 0 2) (= (abi-field "AmApp" "pending_async_count" app) 1)))
+          (ck 24 (and (= (word s 4) 0) (= (host/drains box) 0) (= (word s 3) 0))) (host/next-turn box r/deliver)
+          (ck 25 (and (host/drained? box) (= (word s 4) 1) (= (host/drains box) 1)
+                      (= (abi-field "AmApp" "pending_async_count" app) 0)))
+          (ffi-write-bytes data 5 "/fail") (ck 26 (= (ios/c-ios-enq-dl h data 5) 0))
+          (ck 28 (and (= (ios/c-ios-drain-dl h 40) 0) (= (abi-field "AmApp" "pending_async_count" app) 1)))
+          (ck 29 (= (ios/c-ios-ack-eff h) 0)) (save s 5 1)
+          (r/deliver box h 9 (abi-field "AmApp" "pending_async[0].id" app) (host/epoch box h) 0 0 0 0 3)
+          (ck 27 (and (host/drained? box) (= (word s 4) 2) (= (host/drains box) 2)
+                      (= (abi-field "AmApp" "pending_async_count" app) 0))))
+        (print "[OK] test_ios_leaf_s (patch BUSY -> deferred result + failure quarantine, pending=0)")
+        (reload-cases h (ffi-ptr-add s 352) (ffi-ptr-add s 368)) (ios/c-ios-destroy h))
+      (fc/xfree vt) (fc/xfree box) 0)))

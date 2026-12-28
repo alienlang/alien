@@ -11,93 +11,6 @@
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (export wrapper-check)
 
-  ;; The mock on its own first, then patches that publish, reject and reset a tree through the real reconciler.
-  (def- wrapper-c () -> str
-    (cat
-      "#include <stdio.h>\n"
-      "#include <stdlib.h>\n"
-      "#include <string.h>\n"
-      "#include \"am_ios_reconciler.h\"\n"
-      "#include \"AMUIKitMockRuntime.h\"\n"
-      "#define CHK(c,k) do { if(!(c)) { fprintf(stderr,\"WRAPPER FAIL %d\\n\",(k)); return (k); } } while(0)\n"
-      "extern void __real_free(void *p);\n"
-      "static long frees;\n"
-      "void __wrap_free(void *p) { frees += p != NULL; __real_free(p); }\n"
-      "static AMUIKitOps base;\n"
-      "static uint32_t bind_gen, bind_jump; static uint64_t bind_inc; static int str_calls, i32_calls;\n"
-      "static int rec_bind(void *c,uint32_t id,uint8_t ev,uint32_t hd,uint32_t ep,uint64_t inc,uint32_t gen,uint32_t jump){\n"
-      "  bind_inc=inc; bind_gen=gen; bind_jump=jump; return base.bind_event(c,id,ev,hd,ep,inc,gen,jump);\n"
-      "}\n"
-      "static int rec_str(void *c,uint32_t id,uint16_t p,const uint8_t *s,uint16_t n){ str_calls++; return base.set_prop_str(c,id,p,s,n); }\n"
-      "static int rec_i32(void *c,uint32_t id,uint16_t p,int32_t v){ i32_calls++; return base.set_prop_i32(c,id,p,v); }\n"
-      "static uint8_t PB[8192]; static AmPw W;\n"
-      "static int apply(AmIosHost *h,uint16_t fl,uint32_t ep,uint32_t seq){\n"
-      "  am_pw_finish(&W,fl,ep,seq);\n"
-      "  AmPatchEnvelope e={0}; e.patch_bytes=PB; e.patch_len=W.len;\n"
-      "  return W.overflow ? -999 : am_ios_host_apply_patch(h,&e,NULL);\n"
-      "}\n"
-      "static void begin(void){ am_pw_begin(&W,PB,sizeof PB,false); }\n"
-      "static void add(uint32_t p,uint32_t id,uint8_t k,uint32_t at){\n"
-      "  am_pw_create(&W,id,k); am_pw_insert_child(&W,p,id,at); if(k==6) am_pw_set_i32(&W,id,16,(int32_t)id);\n"
-      "}\n"
-      "static int kids(const AmMockUIKit *m,uint32_t p,uint32_t n,uint32_t a,uint32_t b,uint32_t c,uint32_t d){\n"
-      "  const AmMockView *v=am_mock_uikit_find(m,p); uint32_t w[4]={a,b,c,d};\n"
-      "  if(!v||v->child_count!=n) return 0;\n"
-      "  for(uint32_t i=0;i<n;i++) if(v->children[i]!=w[i]) return 0;\n"
-      "  return 1;\n"
-      "}\n"
-      "int main(void){\n"
-      "  AmMockUIKit *m=(AmMockUIKit*)calloc(1,sizeof(*m)); CHK(m,100); am_mock_uikit_init(m);\n"
-      "  AMUIKitOps o=am_mock_uikit_ops();\n"
-      "  /* The mock vtable itself: order, tap alias, measurement bounds and move versus remove. */\n"
-      "  CHK(o.create_view(m,1,1)==0 && o.create_view(m,2,4)==0 && o.create_view(m,3,4)==0 && o.create_view(m,4,4)==0,101);\n"
-      "  CHK(o.insert_child(m,1,2,0)==0 && o.insert_child(m,1,3,1)==0 && o.insert_child(m,1,4,0)==0 && kids(m,1,3,4,2,3,0),101);\n"
-      "  CHK(o.bind_tap(m,2,41,3)==0 && am_mock_uikit_find(m,2)->tap_handler_id==41 && am_mock_uikit_find(m,2)->handlers[AM_EV_TAP]==41,102);\n"
-      "  int32_t ow=0,oh=0; const uint8_t txt[11]=\"aaaaaaaaaa\";\n"
-      "  CHK(o.measure_text(m,0,400,224,500,2,txt,10,&ow,&oh)==0 && ow==500 && oh==560,103);\n"
-      "  CHK(o.move_child(m,1,4,2)==0 && kids(m,1,3,2,3,4,0),104);\n"
-      "  CHK(o.remove_child(m,1,3)==0 && kids(m,1,2,2,4,0,0),104);\n"
-      "  CHK(o.set_prop_str(m,2,100,txt,5)==0 && am_mock_uikit_find(m,2)->text_len==5,105);\n"
-      "  CHK(o.set_frame(m,2,11,22,33,44)==0 && am_mock_uikit_find(m,2)->x_q4==11 && am_mock_uikit_find(m,2)->y_q4==22,106);\n"
-      "  /* A real host over the mock. */\n"
-      "  am_mock_uikit_init(m); base=am_mock_uikit_ops(); o=base;\n"
-      "  o.bind_event=rec_bind; o.set_prop_str=rec_str; o.set_prop_i32=rec_i32;\n"
-      "  AmIosHost *h=am_ios_host_create(0,&o,m); CHK(h,200);\n"
-      "  begin(); am_pw_create(&W,1,1); am_pw_set_root(&W,1);\n"
-      "  add(1,2,1,0); add(1,3,1,1); add(2,4,6,0); add(3,5,1,0); add(5,6,4,0);\n"
-      "  am_pw_set_str(&W,4,100,(const uint8_t*)\"hi\",2); am_pw_set_i32(&W,4,13,1);\n"
-      "  add(1,41,9,2); am_pw_frame(&W,41,0,0,100,640); am_pw_bind(&W,41,AM_EV_SCROLL,55);\n"
-      "  am_pw_list_window(&W,41,41,0,0,0,640,0,0,0,7,9);\n"
-      "  int rc=apply(h,AMBP_FLAG_FULL_RESET,1,1);\n"
-      "  CHK(rc==0 && am_ios_host_live_count(h)==7 && kids(m,1,3,2,3,41,0),201);\n"
-      "  CHK(am_mock_uikit_find(m,4)->text_len==2 && str_calls==1 && i32_calls==2,202);\n"
-      "  CHK(bind_inc!=0 && bind_gen==7 && bind_jump==9,203);\n"
-      "  long f0=frees;\n"
-      "  begin();\n"
-      "  for(uint32_t i=10;i<40;i++) add(3,i,4,i-9);\n"
-      "  am_pw_move_child(&W,1,3,0);\n"
-      "  am_pw_remove_child(&W,2,4); am_pw_destroy(&W,4); add(2,40,6,0);\n"
-      "  am_pw_remove_child(&W,5,6); am_pw_destroy(&W,6); am_pw_remove_child(&W,3,5); am_pw_destroy(&W,5);\n"
-      "  am_pw_set_str(&W,40,100,(const uint8_t*)\"yo\",2); am_pw_set_i32(&W,40,13,1);\n"
-      "  am_pw_frame(&W,41,0,0,100,640); am_pw_list_window(&W,41,41,0,0,0,640,0,0,0,8,10);\n"
-      "  rc=apply(h,0,1,2);\n"
-      "  CHK(rc==0 && am_ios_host_live_count(h)==35 && kids(m,1,3,3,2,41,0),204);\n"
-      "  CHK(am_mock_uikit_find(m,3)->child_count==30 && am_mock_uikit_find(m,3)->children[29]==39 && !am_mock_uikit_find(m,5),205);\n"
-      "  CHK(frees-f0==9,206);\n"
-      "  /* A rejected patch discards its stage, so the next valid one starts clean. */\n"
-      "  begin(); am_pw_create(&W,60,4); am_pw_destroy(&W,99);\n"
-      "  CHK(apply(h,0,1,3)==AM_ERR_INVALID && am_ios_host_live_count(h)==35,207);\n"
-      "  begin(); add(1,60,4,3); rc=apply(h,0,1,3);\n"
-      "  CHK(rc==0 && am_ios_host_live_count(h)==36,208);\n"
-      "  /* Full reset swaps the trees, and the stage it leaves behind has to work again. */\n"
-      "  f0=frees; begin(); am_pw_create(&W,1,1); am_pw_set_root(&W,1); add(1,2,4,0);\n"
-      "  rc=apply(h,AMBP_FLAG_FULL_RESET,2,1);\n"
-      "  CHK(rc==0 && am_ios_host_live_count(h)==2 && kids(m,1,1,2,0,0,0) && !am_mock_uikit_find(m,41),209);\n"
-      "  begin(); add(1,3,4,1); CHK(apply(h,0,2,2)==0 && am_ios_host_live_count(h)==3 && kids(m,1,2,2,3,0,0),210);\n"
-      "  am_ios_host_destroy(h); free(m);\n"
-      "  printf(\"[PASS] ios wrapper\\n\"); return 0;\n"
-      "}\n"))
-
   ;; Faults in the leaf's engine and the two C files: which file, a label, the check that must fail, and the old and new text.
   ;; Reserve faults that make an index too small hang rather than fail, so the leaf cases carry those bounds.
   (def- wrapper-mutants () -> (list (vec str))
@@ -130,9 +43,9 @@
                     -> (list any) (!fs !exec)
     (let* ((exe (sh/path-join wd (cat "ios_wrapper_" tag)))
            (inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
-           (srcs (list (sh/path-join wd "ios_wrapper.c") (sh/path-join dir "am_ios_reconciler.c")
+           (srcs (list (sh/path-join dir "am_ios_reconciler.c")
                        (sh/path-join dir "AMUIKitMockRuntime.c")))
-           (cr (sh/exec-cmd (cons cc (append flags (append (list "-Wl,--wrap=free") (append inc
+           (cr (sh/exec-cmd (cons cc (append flags (append (list "-Wl,--gc-sections,--wrap=free,--defsym=__wrap_free=touch_count_free") (append inc
                                      (append srcs (append objs (list "-lpthread" "-lm" "-o" exe))))))) "")))
       (if (fx= (at cr 0) 0) (ufxb/mutant-run-raw (list exe)) (list 0 "" (at cr 2)))))
 
@@ -158,7 +71,7 @@
              (_e (write-file (sh/path-join dir "am_ios_reconciler_events.h") ev))
              (lo (sh/path-join dir "leaf.o"))
              (lb (if (equal which "leaf") (leaf-build root dir (s/replace-all leaf old (at sp 4)) lo) nil))
-             (rr (wrapper-run cc root wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") dir (if lb (cons (car objs) (cons lo (cddr objs))) objs)))
+             (rr (wrapper-run cc root wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") dir (if lb (cons lo (cdr objs)) objs)))
              (ok (and once (fx= (at rr 0) id) (equal (s/trim (at rr 2)) (cat "WRAPPER FAIL " (str id)))
                       (not (s/contains (at rr 1) "[PASS]")))))
         (if ok
@@ -179,11 +92,18 @@
                                               "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
                                               "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
                (inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" ios)))
-               (cr (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib")
-                                                 (append inc (append srcs (list "-o" core))))) ""))
-               (objs (cons core (cons obj (cons (mockleaf/mock-leaf-obj root wd)
-                                                  (ensure-core-leaves root wd t)))))
-               (_w (write-file (sh/path-join wd "ios_wrapper.c") (wrapper-c)))
+               (drv (sh/path-join wd "ios_wrapper_host.o"))
+               (co (sh/exec-cmd (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" (host-target)
+                                      "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/touch/c11")
+                                      "--lib-dir" (sh/path-join root "tests/touch/leaf_s/ios_scalar") "--strict-types" "--caps" "ffi,io" "-O2" "--file"
+                                      (sh/path-join root "tests/touch/leaf_s/ios_publish/ios_publish_host_cases.aln")
+                                      "--out-obj" drv) ""))
+               (cr (if (fx= (at co 0) 0)
+                     (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib" "-ffunction-sections" "-fdata-sections"
+                                                        "-DAM_TEST_WITH_IOS" (sh/path-join root "tests/touch/touch_test_abi.c"))
+                                                   (append inc (append srcs (list "-o" core))))) "") co))
+               (objs (cons obj (cons drv (cons core (cons (mockleaf/mock-leaf-obj root wd)
+                                                          (ensure-core-leaves root wd t))))))
                (rr (if (fx= (at cr 0) 0)
                      (wrapper-run cc root wd "ok" (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror") ios objs)
                      (list 1 "" (at cr 2)))))

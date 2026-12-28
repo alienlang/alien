@@ -67,11 +67,11 @@
 (def- run-uikit-checks ((root str) (alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln"))
          (idx (sh/path-join root "ext/touch/ios/am_uikit_node_index.als"))
-         (idx-names (leaf-set (list "am_uikit_s_node_index" "am_uikit_s_map_cap") (map)))
+         (idx-names (list "am_uikit_s_node_index" "am_uikit_s_map_cap"))
          (idx-ok (leaf-targets alien idx wd (ios-targets) idx-names t))
          (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
          (specs (ios-targets))
-         (names (leaf-set (expected-uikit-names) (map)))
+         (names (expected-uikit-names))
          (s1 (if (or (fx< idx-ok 0) (fx< s0 0) (not (fx= (len names) 63))) -1 (leaf-targets alien src wd specs names t)))
          (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
          (cc (or (find-tool "clang") (find-tool "gcc")))
@@ -109,7 +109,7 @@
 ;; The joint header audit needs the reference header; the sheet and capacity drivers link the host object.
 (def- reconciler-inputs ((root str) (alien str) (wd str)) -> i64 (!io !fs-ro !exec)
   (let* ((specs (link-specs (ios-targets) (host-target)))
-         (names (leaf-set (expected-leaf-names) (map)))
+         (names (expected-leaf-names))
          (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln")))
     (if (fx= (len names) 30) (leaf-targets alien src wd specs names nil) -1)))
 

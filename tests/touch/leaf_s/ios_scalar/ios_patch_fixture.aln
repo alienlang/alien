@@ -1,0 +1,36 @@
+;;; Write patches with the production codec and apply them without a second allocation.
+(module ios_patch_fixture
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (import touch_abi :only (abi-set abi-field))
+  (export add cut root apply-written apply-pw each for-range)
+
+  ;; Iterate over a bounded ordinal range in order.
+  (def (each !e) ((i i64) (end i64) (step (fn (i64) i64 !e))) -> i64 !e
+    (if (>= i end) 0 (progn (funcall step i) (each (+ i 1) end step))))
+
+  ;; Preserve ordering for fixture writes and assertions.
+  (defmacro for-range (i lo hi &rest body)
+    `(ios_patch_fixture/each ,lo ,hi (lambda ((,i i64)) -> i64 (progn ,@body 0))))
+
+  ;; A text input must also own its field id.
+  (def add ((w int) (p i64) (id i64) (kind i64) (pos i64)) -> i64 !ffi
+    (fc/c-am-pw-create w id kind) (fc/c-am-pw-insert-child w p id pos)
+    (if (= kind 6) (fc/c-am-pw-set-i32 w id 16 id) 0))
+
+  ;; Remove the edge before destroying its node.
+  (def cut ((w int) (p i64) (id i64)) -> i64 !ffi
+    (fc/c-am-pw-remove-child w p id) (fc/c-am-pw-destroy w id))
+
+  ;; Common single-stack root for patches sent to a mock host.
+  (def root ((w int)) -> i64 !ffi (fc/c-am-pw-create w 1 1) (fc/c-am-pw-set-root w 1))
+
+  ;; Keep ownership of the wire buffer with the patch writer for exact retries.
+  (def apply-written ((h int) (w int) (env int) (reset int)) -> i64 !ffi
+    (abi-set "AmPatchEnvelope" "patch_bytes" env (ffi-read-ptr w 0))
+    (abi-set "AmPatchEnvelope" "patch_len" env (abi-field "AmPw" "len" w))
+    (if (= (abi-field "AmPw" "overflow" w) 0) (ios/c-ios-apply-patch h env reset) -999))
+
+  ;; Finalize just once before the first application.
+  (def apply-pw ((h int) (w int) (env int) (flags i64) (epoch i64) (seq i64)) -> i64 !ffi
+    (fc/c-am-pw-finish w flags epoch seq) (apply-written h w env 0)))

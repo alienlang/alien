@@ -1,0 +1,113 @@
+;;; Compare the live generic gesture sender to the seven legacy sends at the AMEV boundary.
+(module ios_gesture_wire
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (import touch_abi :only (abi-size))
+  (import ios_patch_fixture :as p)
+  (export run)
+
+  (extern-c gesture "am_ios_host_send_gesture" ((h c-ptr) (ev u32) (id u32) (hd u32) (ep u32) (a c-ptr) (ts u32)) -> i32)
+  (extern-c c-exit "exit" ((status i32)) -> void)
+
+  ;; Only this suite's reconciler object renames am_app_step to the recorder.
+  (def- record-step ((app int) (b int) (n int) (patch int) (measure int)) -> i64 !ffi
+    (let ((p (ffi-state-get)))
+      (ffi-write-i64 p 0 (if (and (fixnump n) (<= n 128)) (progn (fc/c-memcpy (ffi-ptr-add p 8) b n) n) -1))
+      -15))
+  (export-c "touch_wire_step" record-step ((app c-ptr) (b c-ptr) (n u64) (patch c-ptr) (measure c-ptr)) -> i32)
+
+  ;; The runner checks both the exact stdout line and the raw low-byte exit code.
+  (def- ck ((id i64) (ok bool)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print (cat "UIKIT PARITY FAIL " (str id))) (c-exit (fxand id 255)) 1)))
+
+  ;; Preserve the removed touchFired switch as calls to the seven real legacy APIs.
+  (def- legacy ((h int) (ev i64) (id i64) (hd i64) (ep i64) (a i64) (b i64) (c i64) (vx i64) (vy i64) (ph i64)) -> i64 !ffi
+    (case ev
+      (2 (ios/c-ios-send-tap h id hd ep 0))
+      (3 (ios/c-ios-send-lp h id hd ep 0))
+      (11 (ios/c-ios-send-swipe h id hd ep a (fxand c 4294967295) b 120 0))
+      (12 (ios/c-ios-send-refresh h id hd ep a 0))
+      (15 (ios/c-ios-send-pinch h id hd ep c a b ph 0))
+      (16 (ios/c-ios-send-pan h id hd ep a b vx vy ph 0))
+      (17 (ios/c-ios-send-dtap h id hd ep a b 0))
+      (else -1)))
+
+  ;; AMEV fields {a0, a1, a2, a4}; start/end phases suppress pan velocity.
+  (def- payload ((ev i64) (a i64) (b i64) (c i64) (vx i64) (vy i64) (ph i64)) -> (vec i64)
+    (case ev
+      ((2 3) (vec 0 0 0 0))
+      (11 (vec a c b 120))
+      (15 (vec c a b ph))
+      (16 (vec a (if (or (= ph 0) (= ph 3)) 0 (+ (* vx 65536) (fxand vy 65535))) b ph))
+      (17 (vec a 0 b 0))
+      (else (vec a 0 0 0))))
+
+  ;; Draw the same unsigned xorshift64 stream and truncate only at the ABI boundary.
+  (def- draw ((rng int)) -> i64 !ffi
+    (let* ((s (ffi-read-u64 rng 0)) (x (u64-xor s (u64-shl s 13))) (y (u64-xor x (u64-shr x 7)))
+           (z (u64-xor y (u64-shl y 17))))
+      (ffi-write-u64 rng 0 z)
+      (let ((word (u64-and (u64-shr z 16) 4294967295)))
+        (if (fixnump word) word (error "xorshift32 output exceeded its width")))))
+
+  ;; Reinterpret a sampled word at the requested width without overflowing the FFI writer.
+  (def- signed ((x i64) (bits i64)) -> i64
+    (let ((sign (fxshl 1 (- bits 1)))) (- (fxxor (fxand x (- (* 2 sign) 1)) sign) sign)))
+
+  ;; Compare the returned status and every emitted byte, including both rejected and stale input.
+  (def- compare-wire ((h int) (rec int) (args int) (rng int) (it i64) (sent i64)) -> i64 (!io !ffi)
+    (if (= it 60000) sent
+      (let* ((ev (fxmod it 21)) (id (+ 1 (fxmod (draw rng) 4)))
+             (a (signed (draw rng) 32)) (b (signed (draw rng) 32)) (c (signed (draw rng) 32))
+             (vx (signed (draw rng) 16)) (vy (signed (draw rng) 16)) (ph (fxmod (draw rng) 4))
+             (hd (+ 100 ev (if (= (fxmod (draw rng) 16) 0) 1 0))) (ep (if (= (fxmod (draw rng) 16) 0) 8 7))
+             (fields (payload ev a b c vx vy ph)) (bytes (ffi-ptr-add rec 8)))
+        (p/for-range i 0 4 (ffi-write-i32 args (* 4 i) (at fields i)))
+        (ffi-write-i64 rec 0 0)
+        (let* ((rc (legacy h ev id hd ep a b c vx vy ph)) (n (ffi-read-i64 rec 0)))
+          (ck 321 (and (<= 0 n) (<= n 128)))
+          (let ((want (ffi-read-str bytes n)))
+            (ffi-write-i64 rec 0 0)
+            (ck 320 (= (gesture h ev id hd ep args 0) rc))
+            (ck 321 (and (= (ffi-read-i64 rec 0) n) (equal (ffi-read-str bytes n) want))))
+          (compare-wire h rec args rng (+ it 1) (+ sent (if (= n 0) 0 1)))))))
+
+  ;; Seed the live tree using only public patches; frame 3 and epoch 7 go on the wire.
+  (def- seed ((h int)) -> i64 (!io !ffi)
+    (let ((buf (fc/xalloc 1024)) (w (fc/xalloc (abi-size "AmPw"))) (env (fc/xalloc (abi-size "AmPatchEnvelope")))
+          (kinds (vec 5 8 9 7)) (events (vec 2 3 6 11 12 15 16 17)))
+      (fc/c-am-pw-begin w buf 1024 0)
+      (p/for-range id 1 5 (fc/c-am-pw-create w id (at kinds (- id 1))))
+      (fc/c-am-pw-list-window w 3 1 0 0 0 640 0 0 0 1 0)
+      (p/for-range id 1 5
+        (p/for-range i 0 (len events)
+          (let ((ev (at events i))) (fc/c-am-pw-bind w id ev (+ 100 ev)))))
+      (ck 326 (= (p/apply-pw h w env 1 7 1) 0))
+      (p/for-range seq 2 4 (fc/c-am-pw-begin w buf 1024 0) (ck 326 (= (p/apply-pw h w env 0 7 seq) 0)))
+      (ck 326 (and (= (ios/c-ios-live-count h) 4) (= (ios/c-ios-ve h) 7) (= (ios/c-ios-fseq h) 3)))
+      (fc/xfree env) (fc/xfree w) (fc/xfree buf)))
+
+  ;; Sweep all invalid byte-sized event kinds after the randomized parity corpus.
+  (def run () -> i64 (!io !ffi)
+    (let ((m (fc/c-calloc 1 (ios/c-mock-sizeof))) (rec (fc/xalloc 136)) (args (fc/xalloc 16)) (rng (fc/xalloc 8)))
+      (ck 326 (> m 0)) (ios/c-mock-init m)
+      (let ((h (ios/c-ios-create-cfg 2 0 m (fc/c-slab-preset 1))))
+        (ck 326 (> h 0)) (seed h)
+        (ffi-state-set rec) (ffi-write-u64 rng 0 11400714819323198485)
+        (ck 322 (> (compare-wire h rec args rng 0 0) 10000))
+        (ffi-write-i64 rec 0 0) (ffi-memset args 0 16) (ffi-write-i32 args 0 2)
+        (ck 323 (and (= (gesture h 2 1 102 7 0 0) -1) (= (gesture 0 2 1 102 7 args 0) -1)))
+        (p/for-range ev 19 256 (ck 324 (= (gesture h ev 1 0 7 args 0) -1)))
+        (ck 325 (and (= (gesture h 6 2 106 7 args 0) -1) (= (ffi-read-i64 rec 0) 0)))
+        (p/for-range ph 0 4
+          (ffi-write-i32 args 0 5) (ffi-write-i32 args 4 458760) (ffi-write-i32 args 8 6) (ffi-write-i32 args 12 ph)
+          (ffi-write-i64 rec 0 0) (ffi-write-i32 (ffi-ptr-add rec 8) 44 -1)
+          (gesture h 16 1 116 7 args 0)
+          (ck 327 (and (>= (ffi-read-i64 rec 0) 48) (= (ffi-read-i32 (ffi-ptr-add rec 8) 44) 458760)))
+          (ffi-write-i64 rec 0 0) (ffi-write-i32 (ffi-ptr-add rec 8) 44 -1)
+          (ios/c-ios-send-pan h 1 116 7 5 6 7 8 ph 0)
+          (ck 328 (and (>= (ffi-read-i64 rec 0) 48)
+                       (= (ffi-read-i32 (ffi-ptr-add rec 8) 44) (if (= (fxmod ph 3) 0) 0 458760)))))
+        (ffi-state-set 0) (ios/c-ios-destroy h))
+      (fc/xfree rng) (fc/xfree args) (fc/xfree rec) (fc/xfree m)
+      (print "[PASS] gesture wire parity") 0)))

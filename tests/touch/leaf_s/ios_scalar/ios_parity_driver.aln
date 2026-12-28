@@ -1,0 +1,7 @@
+;;; Select the mock or gesture oracle in the native-linked parity driver.
+(import ios_mock_host :as mock)
+(import ios_gesture_wire :as wire)
+
+;; Wire is the default for the exact-status mutant runner.
+(def main () -> i64 (!io !ffi !actors)
+  (if (= (len (sys-argv)) 1) (wire/run) (mock/run)))

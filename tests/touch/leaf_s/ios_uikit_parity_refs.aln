@@ -6,13 +6,9 @@
   (import uikit_parity_mods.w13e_checks :as w13e-checks)
   (import uikit_parity_mods.w13j :as w13j)
   (import uikit_parity_mods.math :as math)
-  (export mock-null-host-c uikit-drv-ref-21 uikit-drv-ref-22 uikit-drv-ref-23 uikit-drv-ref-24 uikit-drv-chk-18
+  (export uikit-drv-ref-21 uikit-drv-ref-22 uikit-drv-ref-23 uikit-drv-ref-24 uikit-drv-chk-18
           uikit-w13e-pins uikit-drv-ref-25 uikit-drv-chk-19 uikit-w13j-pins uikit-w13j-mutants uikit-node-mutants
           uikit-w13j-host-mutants uikit-drv-ref-1 uikit-drv-ref-2)
-
-  ;; AMUIKitMockRuntime parity program part: NULL host / empty input / off-owner contracts of the am_ios_host_* API.
-  (def mock-null-host-c () -> str
-    (math/mock-null-host-c))
 
   ;; am_uikit_s_* parity driver C source (Wave 13E removed / new node map mirrors and reserve, part 21).
   (def uikit-drv-ref-21 () -> str

@@ -12,7 +12,7 @@
   (import uikit_fixtures_c.wave13t :as wave13t)
   (export uikit-drv-ref-27 uikit-drv-ref-28 uikit-drv-chk-21 uikit-w13t-pinned uikit-w13t-mutants
           uikit-w13t-host-mutants uikit-write-checks uikit-write-mutants uikit-write-host-mutants
-          uikit-write-pins uikit-control-checks presentation-unit presentation-mutants accessibility-checks
+          uikit-write-pins uikit-control-checks presentation-mutants accessibility-checks
           effect-capacity-c effect-capacity-mutant-specs)
 
   ;; Drive the production receipt loop and dispatchBatch head on a FIFO model of the main queue against the live
@@ -28,10 +28,6 @@
   ;; Objective-C accessors and UIKit constants; all grouping, trait and ancestor decisions come from production.
   (def accessibility-checks ((sync str) (bind str) (text str) (visibility str) (hosted str)) -> str
     (effects/accessibility-checks sync bind text visibility hosted))
-
-  ;; The reconciler must borrow exactly the title span, leave unused slots alone and publish only scalar root ids.
-  (def presentation-unit () -> str
-    (presentation/presentation-unit))
 
   ;; Each change must reach the specified unit check, not just fail to link or crash.
   (def presentation-mutants () -> (list (vec str))

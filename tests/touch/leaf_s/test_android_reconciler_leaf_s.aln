@@ -4,110 +4,6 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Emit a Typed Alien-S probe linked to the production leaves in the same module.
-(def- probe-source () -> str
-  "
-(static-buf ext 24 :align 8)
-(static-buf old 104 :align 8)
-(static-buf new 104 :align 8)
-(static-buf empty 1)
-(static-buf packet 42 :align 8)
-
-;; Check all static operand widths, including the invalid opcode boundaries.
-(const-table reco_widths (array u8 16) (0 5 4 1 8 4 12 12 10 8 6 9 20 56 16 16))
-(def reco_check_widths () -> i64
-  (if (or (!= (call-leaf am_and_s_op_need -1) 0)
-          (!= (call-leaf am_and_s_op_need 17) 0)
-          (!= (call-leaf am_and_s_op_need 256) 0)) (return 11))
-  (let ((op i64 0))
-    (while (< op 16)
-      (if (!= (call-leaf am_and_s_op_need op) (table-ref reco_widths op)) (return 11))
-      (set! op (+ op 1)))
-    (return 0)))
-
-;; Establish the exact staging size independently of the leaf's arithmetic order.
-(def reco_check_plan ((p (slice u8 mut)) (len0 i64) (cnt i64)) -> i64
-  (put-u32! p 16 cnt)
-  (let ((bytes_bound i64 (* 8 (+ 8 (sdiv len0 2))))
-        (ops_bound i64 (+ 32 (* 72 cnt))))
-    (let ((need i64 (if (< ops_bound bytes_bound) ops_bound bytes_bound)))
-      (put-u64! ext 0 77)
-      (if (> need 32)
-        (progn
-          (if (!= (call-leaf am_and_s_plan 18 p len0 (- need 8) 0 ext 0 16 0 0)
-                  (+ -2147483648 (sdiv need 8))) (return 12))
-          (if (!= (load-u64 ext 0) 77) (return 13))))
-      (if (!= (call-leaf am_and_s_plan 18 p len0 need 0 ext 0 16 0 0) 0) (return 14))
-      (if (or (!= (load-u64 ext 0) need) (!= (load-u64 ext 8) 0)
-              (!= (load-u64 ext 16) len0)) (return 15))))
-  (return 0))
-
-;; Invalid headers win over sizing and leave every stage extent alone.
-(def reco_check_rejects ((p (slice u8 mut))) -> i64
-  (put-u32! p 16 100)
-  (put-u64! ext 0 77)
-  (if (!= (call-leaf am_and_s_plan 18 p 320 32 0 ext 0 15 0 0) -1) (return 16))
-  (if (!= (call-leaf am_and_s_plan 18 p 320 32 0 ext 0 129 0 0) -1) (return 16))
-  (if (!= (call-leaf am_and_s_plan 18 p 320 32 0 ext 0 16 1 0) -7) (return 17))
-  (if (!= (call-leaf am_and_s_plan 18 p 219 32 0 ext 0 16 0 0) -6) (return 18))
-  (if (!= (call-leaf am_and_s_plan 18 p 320 31 0 ext 0 16 0 0) -9) (return 18))
-  (put-u16! p 6 0)
-  (put-u32! p 12 8)
-  (if (!= (call-leaf am_and_s_plan 18 p 320 32 0 ext 0 16 1 6) -8) (return 19))
-  (if (>= (call-leaf am_and_s_plan 18 p 320 32 0 ext 0 16 1 7) -100) (return 19))
-  (if (!= (load-u64 ext 0) 77) (return 13))
-  (put-u16! p 6 1)
-  (put-u32! p 12 1)
-  (return 0))
-
-;; Preserve the old selector's tape contents and error codes.
-(def reco_check_dispatch ((p (slice u8 mut))) -> i64
-  (put-u32! p 16 1)
-  (put! p 20 12)
-  (put-u32! p 21 2147483649)
-  (put-u32! p 25 0xffffffef)
-  (put-u32! p 29 27)
-  (put-u32! p 33 43)
-  (put-u32! p 37 53)
-  (slice-sub no_array empty 0 0)
-  (let ((n i64 20))
-    (while (<= n 42)
-      (slice-sub wire p 0 n)
-      (let ((a i64 (call-leaf am_and_s_call 2 wire old no_array n 0 16 0 0 0 0))
-            (b i64 (call-leaf am_and_s_call 18 wire new no_array n 0 16 0 0 0 0)))
-        (if (or (!= a b) (!= a (if (< n 22) -6 (if (< n 41) -10 (if (= n 41) 1 -281))))) (return 20))
-        (if (!= (slice-memcmp old 0 new 0 104) 0) (return 21)))
-      (set! n (+ n 1))))
-  (if (or (!= (load-u64 new 32) 0x800000010000000c)
-          (!= (load-u64 new 40) 0x1bffffffef)
-          (!= (load-u64 new 48) 0x350000002b)) (return 21))
-  (return 0))
-
-;; Exercise both sides of the minimum with a full range of legal AMBP counts.
-(def reconciler_leaf_probe () -> i64
-  (put-u32! packet 0 0x50424d41)
-  (put-u16! packet 4 1)
-  (put-u16! packet 6 1)
-  (put-u32! packet 8 1)
-  (put-u32! packet 12 1)
-  (slice-sub header packet 0 20)
-  (let ((rc i64 (call-leaf reco_check_widths)) (i i64 0) (seed i64 149))
-    (if (!= rc 0) (return rc))
-    (set! rc (call-leaf reco_check_rejects header))
-    (if (!= rc 0) (return rc))
-    (set! rc (call-leaf reco_check_plan header 20 0))
-    (if (!= rc 0) (return rc))
-    (set! rc (call-leaf reco_check_plan header 4194304 65536))
-    (if (!= rc 0) (return rc))
-    (while (< i 4096)
-      (set! seed (+ (* seed 1664525) 1013904223))
-      (let ((count i64 (bit-and (shr seed 16) 65535)))
-        (set! rc (call-leaf reco_check_plan header (+ 20 (+ (* 2 count) (bit-and seed 2097151))) count)))
-      (if (!= rc 0) (return rc))
-      (set! i (+ i 1)))
-    (return (call-leaf reco_check_dispatch packet))))
-")
-
 ;; Locate the production leaf from the runner's current directory.
 (def- suite-root ((dir str)) -> str !fs-ro
   (cond
@@ -120,15 +16,11 @@
   (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "90") cmd) "")))
     (if (= (at r 0) 0) 0 (error (cat "[FAIL] " (at r 1) (at r 2))))))
 
-;; Compile and verify the production leaf with the Typed Alien-S probe.
-(def- build-probe ((root str) (target str) (cc str) (wd str) (src str)) -> i64 (!fs !exec)
-  (let ((file (sh/path-join wd "probe.aln")) (obj (sh/path-join wd "probe.o"))
-        (exe (sh/path-join wd "probe")))
-    (write-file file (cat src (probe-source)))
-    (checked (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2"
-                   "--allow-static-mut"
-                   "--target" target "--file" file "--out-obj" obj))
-    (checked (list cc "-Wl,--defsym,main=reconciler_leaf_probe" obj "-o" exe))))
+;; Compile the production leaf and checked-in probe as one Typed Alien-S module.
+;; The production ABI does not declare :borrowed, so static fixture slices cannot cross an extern-leaf call.
+(def- compile-leaf ((root str) (target str) (file str) (obj str)) -> i64 !exec
+  (checked (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
+                 "--target" target "--file" file "--out-obj" obj)))
 
 ;; Every mutation changes one site and must exit through a named semantic assertion.
 (def- cases () -> (list (vec str))
@@ -145,42 +37,39 @@
     (vec "frame sequence check" "ambp_chk h alen s1 s2 s3 bc" "ambp_chk h alen s1 s2 0 bc" "19")
     (vec "decoder dispatch" "(return (call-leaf am_and_s_ambp a b s0 s1 s2 s3))" "(return 0)" "20")))
 
-;; Run each negative control in its own process group, bounded by timeout.
-(def- run-probe ((wd str)) -> i64 !exec
-  (let ((r (sh/exec-cmd (list "setsid" "--wait" "timeout" "-k" "5" "30" (sh/path-join wd "probe")) "")))
-    (at r 0)))
+;; Only a linked executable reaching its designated assertion kills a fault.
+(def- verify-case ((root str) (target str) (cc str) (wd str) (src str) (label str) (want str)) -> i64
+  (!fs !fs-ro !io !exec)
+  (let* ((file (sh/path-join wd "probe.als")) (obj (sh/path-join wd "probe.o")) (exe (sh/path-join wd "probe"))
+         (probe (read-file (sh/path-join root "tests/touch/leaf_s/android_cases/reconciler_probe.als"))))
+    (write-file file (cat src "\n" probe))
+    (compile-leaf root target file obj)
+    (checked (list cc "-Wl,--defsym,main=reconciler_leaf_probe" obj "-o" exe))
+    (let ((rc (at (sh/exec-cmd (list "setsid" "--wait" "timeout" "-k" "5" "30" exe) "") 0)))
+      (if (not (equal (str rc) want)) (error (cat "[FAIL] Android reconciler leaf " label " exited " (str rc))))
+      (if (not (equal want "0")) (print (cat "[OK] Android reconciler leaf mutant killed: " label)))
+      0)))
 
-;; Require a matching assertion exit from every successfully built mutant.
+;; Replace one unique source site in scratch; never edit the checked-out leaf.
 (def- check-mutations ((root str) (target str) (cc str) (wd str) (src str) (cs (list (vec str)))) -> i64
-  (!io !fs !exec)
-  (if (null cs)
-    0
-    (let* ((m (car cs)) (site (at m 1)) (after (at m 2)))
+  (!io !fs !fs-ro !exec)
+  (if (null cs) 0
+    (let* ((m (car cs)) (site (at m 1)))
       (if (not (= (len (s/split-str src site)) 2)) (error (cat "Mutation site is ambiguous for " (at m 0))))
-      (build-probe root target cc wd (s/replace-all src site after))
-      (let ((rc (run-probe wd)))
-        (if (not (equal (str rc) (at m 3)))
-          (error (cat "[FAIL] Android reconciler leaf mutant " (at m 0) " exited " (str rc))))
-        (print (cat "[OK] Android reconciler leaf mutant killed: " (at m 0))))
+      (verify-case root target cc wd (s/replace-all src site (at m 2)) (at m 0) (at m 3))
       (check-mutations root target cc wd src (cdr cs)))))
 
-;; Run the cross-boundary plan oracle and replay the planted faults from a clean scratch directory.
+;; Check the original leaf and each negative control in one private directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (suite-root (or (sh/cwd) "."))) (cc (sh/which "cc"))
          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (target (cond ((equal arch "x86_64") "x86-64-linux")
-                       ((equal arch "aarch64") "aarch64-linux")
-                       (t ""))))
-    (cond
-      ((or (null cc) (null (sh/which "setsid")) (null (sh/which "timeout")) (equal target ""))
-       (progn (print "[SKIP] Android reconciler leaf: requires cc, setsid and timeout on 64-bit Linux") 0))
-      (t
-       (let ((src (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln"))))
-         (sh/with-temp-dir "am-reconciler-leaf"
-           (lambda ((wd str)) -> i64
-             (build-probe root target cc wd src)
-             (let ((rc (run-probe wd)))
-               (if (not (= rc 0)) (error (cat "[FAIL] Android reconciler leaf baseline exited " (str rc)))))
-             (check-mutations root target cc wd src (cases))
-             (print "TOUCH_ANDROID_RECONCILER_LEAF_S_OK")
-             0)))))))
+         (target (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t ""))))
+    (if (or (null cc) (null (sh/which "setsid")) (null (sh/which "timeout")) (equal target ""))
+      (progn (print "[SKIP] Android reconciler leaf: requires cc, setsid and timeout on 64-bit Linux") 0)
+      (let ((src (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln"))))
+        (sh/with-temp-dir "am-reconciler-leaf"
+          (lambda ((wd str)) -> i64
+            (verify-case root target cc wd src "baseline" "0")
+            (check-mutations root target cc wd src (cases))
+            (print "TOUCH_ANDROID_RECONCILER_LEAF_S_OK")
+            0))))))

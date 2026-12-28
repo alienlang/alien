@@ -1,0 +1,2 @@
+;;; Minimal entry point for testing the C linker's sanitizer runtime startup.
+(def main () -> i64 0)
