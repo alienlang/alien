@@ -597,6 +597,7 @@
       (ck-gi-match "dotdot trailing segment names a directory" adir "a/b/.." nil 1 "a/" nil)
       (ck-gi-match "dotdot after // and ./" bdir "a//./../b/f" nil 1 "b/" nil)
       (ck-gi-match "dotdot with anchored globstar rule" docs "x/../docs/a/b.md" nil 1 "/docs/**/*.md" nil)
+      (ck-gi-match "anchored wildcard prefix before nonmatching tail" docs "docs/a/b.md/leaf.rst" nil 1 "/docs/**/*.md" nil)
       (ck-gi-match "dot-prefixed names are not dot segments" dots "a/..b" nil 1 "..b" nil)
       (ck-gi-match "three dots is a normal name" dots "a/..." nil 2 "..." nil)
       (ck "dotdot explain-direct resolves the path"
@@ -657,6 +658,11 @@
 (def- test-p24-fastpaths ((fails (list str))) -> (list str)
   (let ((nul (bytes-byte 0)))
     (->> fails
+      (ck-glob-direct "literal rejects a longer path" "a\\?bc" "a?bc/" nil)
+      (ck-glob-cases
+        (list (vec "two globstars retry at component boundary" "**/cache/**/f.txt" "oldcache/node/cache/f.txt" t)
+              (vec "two globstars reject partial component" "**/cache/**/f.txt" "oldcache/node/f.txt" nil)
+              (vec "two globstars require slash before suffix" "**/cache/**/f.txt" "cache/nof.txt" nil)))
       (ck-glob-direct "p24 mode9 max-p span=6 hit" "**/node_modules/**" "01234/node_modules/" t)
       (ck-glob-direct "p24 mode9 max-p span=7 hit" "**/node_modules/**" "012345/node_modules/" t)
       (ck-glob-direct "p24 mode9 max-p span=8 hit" "**/node_modules/**" "0123456/node_modules/" t)
@@ -807,6 +813,49 @@
                           (not (g/gitignore-ignored? gi "\\" nil)) (not (g/gitignore-ignored? gi "0" nil))))
           ((r/Err _e) nil))))))
 
+;; Exercises the high bit of each selected word through literal tokens, classes, and gitignore path masks.
+(def- ck-packed-byte ((b i64) (fails (list str))) -> (list str)
+  (let* ((ch (bytes-byte b)) (path (cat "a" ch "b")) (label (str b)))
+    (->> fails
+      (ck-glob-direct (cat "packed literal byte " label) (cat "a\\" ch "b") path t)
+      (ck-glob-direct (cat "packed class byte " label) (cat "a[" ch "]b") path t)
+      (ck (cat "gitignore packed path and tail byte " label)
+        (match (g/gitignore-parse (cat "**/*[ab]\\" ch "\n"))
+          ((r/Ok gi) (g/gitignore-ignored? gi (cat path ch) nil))
+          ((r/Err _) nil))))))
+
+;; Pins direct dispatch, bounded globstar tails, and gitignore frontier semantics.
+(def- test-packed-fastpaths ((fails (list str))) -> (list str)
+  (->> fails
+    (ck-glob-direct "empty direct literal" "" "" t)
+    (ck-glob-direct "equal-length literal mismatch" "main" "test" nil)
+    (ck-glob-direct "long literal same tail but different content" "docs/main.aln" "docs/test.aln" nil)
+    (ck-glob-direct "star cannot cross slash" "*" "a/b" nil)
+    (ck-glob-direct "star cannot cross slash before globstars" "*src/**/*" "/src/" nil)
+    (ck-glob-direct "two globstars with empty first and last spans" "**/x/**/" "x/" t)
+    (ck-glob-direct "two globstars after a prefix with empty tail" "a/**/b/**/" "a/x/b/" t)
+    (ck-glob-direct "two globstars cannot overlap the separator" "**//**//" "b//" nil)
+    (ck-glob-direct "brace suffix mask matches second branch" "*{ab,cd}" "xxcd" t)
+    (ck-glob-direct "packed class with question mark" "abcd[?_]*.txt" "abcd?more.txt" t)
+    (ck-glob-direct "packed class with underscore" "abcd[?_]*.txt" "abcd_more.txt" t)
+    (ck-glob-direct "packed class rejects a byte outside the mask" "abcd[?_]*.txt" "abcd~more.txt" nil)
+    (ck-packed-byte 31)
+    (ck-packed-byte 63)
+    (ck-packed-byte 95)
+    (ck-packed-byte 127)
+    (ck-packed-byte 255)
+    (ck "gitignore dir-only frontier and filter leave a file alone"
+      (match (g/gitignore-parse "a/**/dir/\n")
+        ((r/Ok gi) (and (not (g/gitignore-ignored? gi "a/x/dir" nil))
+                        (equal (g/gitignore-filter gi (list "a/x/dir" "a/x/dir/")) (list "a/x/dir"))))
+        ((r/Err _) nil)))
+    (ck "gitignore negated frontier keeps deeper directory"
+      (match (g/gitignore-parse "*\n!**/**/*/\n")
+        ((r/Ok gi) (match (g/gitignore-explain gi "b/b/" t)
+                     ((g/Matched 2 "!**/**/*/" t) (not (g/gitignore-ignored? gi "b/b/" t)))
+                     (_ nil)))
+        ((r/Err _) nil)))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -822,7 +871,8 @@
                  (test-globstar-segment-starts)
                  (test-p24-fastpaths)
                  (test-prefilters-and-restarts)
-                 (test-class-masks))))
+                 (test-class-masks)
+                 (test-packed-fastpaths))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))
