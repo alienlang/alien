@@ -694,7 +694,7 @@
                       (wasm str) (aw str) (fix str) (rslice (pair str str)) (want (list str))) -> i64 (!io !fs-ro !exec)
     (if (null eng)
       (tc/skip (bytes-concat (list suite " checkers wasm32 under " label ": " label " not found")))
-      (fx+ (tc/compare-verdicts suite (cat "wasm32 under " label) c (list eng drv "--dual" wasm aw fix) want)
+      (fx+ (tc/compare-verdicts-r suite (cat "wasm32 under " label) c (tc/wasm-exec (list eng drv "--dual" wasm aw fix)) want)
            (run-wasm-replay suite label eng drv wasm aw (car rslice) (cdr rslice)))))
 
   ;; Compact Pure-Alien 25/40/55 MiB heap sentinel probe verifying C buffers and scratch stay 100% intact.

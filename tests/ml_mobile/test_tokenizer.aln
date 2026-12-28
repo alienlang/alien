@@ -458,7 +458,7 @@
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] tokenizer " (cat label (cat " build: " (at c 2))))) 1)
     (let* ((t0 (sys-time-ns))
-           (r (sh/exec-cmd argv ""))
+           (r (if (tc/wasm-harness-argv-p argv) (tc/wasm-exec argv) (sh/exec-cmd argv "")))
            (ms (fx/ (- (sys-time-ns) t0) 1000000)))
       (cond
         ((not (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] tok_harness") (not (s/contains (at r 1) "[FAIL]"))))

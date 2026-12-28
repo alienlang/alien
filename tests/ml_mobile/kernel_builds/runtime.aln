@@ -121,7 +121,11 @@
   (def fenv-report-want ((label str) (c (vec any)) (argv (list str)) (extra str)) -> i64 (!io !fs-ro !exec)
     (if (not (fx= (at c 0) 0))
       (progn (print-err (cat "[FAIL] " (cat label (cat " compile: " (at c 2))))) 1)
-      (let* ((r (if (s/contains label "replay") (tc/wasm-replay argv 15 "") (sh/exec-cmd argv "")))
+      (let* ((r
+               (cond
+                 ((s/contains label "replay") (tc/wasm-replay argv 15 ""))
+                 ((tc/wasm-harness-argv-p argv) (tc/wasm-exec argv))
+                 (t (sh/exec-cmd argv ""))))
              (want (cond ((s/contains label "replay") "[PASS] wasm replay")
                          ((s/contains label "dispatch") "[PASS] dispatch")
                          ((s/contains label "guard") "[PASS] guard") (t "[PASS] fenv"))))

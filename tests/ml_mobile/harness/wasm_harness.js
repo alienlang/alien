@@ -1,51 +1,48 @@
 // Run a C bridge and Alien harness in disjoint regions of one Node/Bun Wasm memory.
+// Usage: --validate C, or C ALN IN INIT MAX with stdin ["run", arg] lines.
 'use strict';
 const fs = require('fs');
 const args = process.argv.slice(2);
-const [mode, cPath, aPath, input, extra, maxArg, expected, replayArg] = args;
+if (args[0] === '--validate') {
+  if (args.length !== 2) fail('usage: wasm_harness.js --validate C', 2);
+  process.exit(WebAssembly.validate(fs.readFileSync(args[1])) ? 0 : 3);
+}
+const [cPath, aPath, input, initPages, maxPages] = args;
+// Requests are ["run", arg] lines composed by the Alien caller; the host only runs them.
+const reqs = fs.readFileSync(0, 'utf8').split('\n').filter(l => l.trim()).map(l => JSON.parse(l)[1]);
+const memory = new WebAssembly.Memory({ initial: +initPages, maximum: +maxPages });
+const decoder = new TextDecoder();
+let stdout = '', stderr = '', fnBase = 0;
 function fail(message, code = 1) {
   console.error('[FAIL] wasm ' + message);
   process.exit(code);
 }
-if (mode === '--validate' && args.length === 2) process.exit(WebAssembly.validate(fs.readFileSync(cPath)) ? 0 : 3);
-const replay = mode === '--replay';
-if (replay ? args.length < 5 || args.length > 8 : mode !== '--dual' || args.length < 4) {
-  fail('usage: wasm_harness.js --dual|--replay C ALN IN [ARG|COUNT [MAX [- [ARG]]]]', 2);
-}
-const reps = replay ? Number(extra) : 1;
-const max = replay && maxArg !== undefined && maxArg !== '-' ? Number(maxArg) : 4096;
-if (!Number.isSafeInteger(reps) || reps < 1 || !Number.isSafeInteger(max) || max < 2048) {
-  fail('replay count (>= 1) or maxPages (>= 2048) invalid', 2);
-}
-if (replay && expected !== undefined && expected !== '-') fail('replay expected output belongs to the Alien caller', 2);
-const arg = new TextEncoder().encode(((replay ? replayArg : extra) || '') + '\0');
-if (arg.length > 256) fail('CLI argument exceeds 255 bytes', 2);
-const memory = new WebAssembly.Memory({ initial: replay ? max : 2048, maximum: max });
-const decoder = new TextDecoder();
-let stdout, stderr, fnBase = 0;
 function write(fd, ptr, len) {
   const text = decoder.decode(new Uint8Array(memory.buffer, ptr, Number(len)));
-  if (!replay) (fd === 2 ? process.stderr : process.stdout).write(text);
-  if (replay && fd === 2) stderr += text;
-  if (replay && fd !== 2) stdout += text;
+  if (fd === 2) stderr += text;
+  else stdout += text;
   return len;
 }
 function load(path, imports) {
   const mod = new WebAssembly.Module(fs.readFileSync(path));
-  return new WebAssembly.Instance(mod, { env: { memory, write, ...imports, hx_fn_base: () => fnBase } }).exports;
+  const env = { memory, write, ...imports, hx_fn_base: () => fnBase };
+  return new WebAssembly.Instance(mod, { env }).exports;
 }
-const c = load(cPath, {}), a = load(aPath, c);
-// Append C functions after Alien's entries; hx_fn_base reports the base. Null slots stay null.
+const c = load(cPath, {});
+const a = load(aPath, c);
 const ct = c.__indirect_function_table, at = a.__indirect_function_table;
 if (at && !ct) fail('harness: C module does not export its function table');
 if (at) {
   fnBase = at.length;
   at.grow(ct.length);
-  for (let i = 0; i < ct.length; i++) if (ct.get(i)) at.set(fnBase + i, ct.get(i));
+  for (let i = 0; i < ct.length; i++) {
+    if (ct.get(i)) at.set(fnBase + i, ct.get(i));
+  }
 }
 a.alien_lib_init();
 if (!(c.__stack_low instanceof WebAssembly.Global)) fail('harness: missing __stack_low export');
 if (typeof a.alien_wasm_alloc !== 'function') fail('harness: missing alien_wasm_alloc export');
+if (typeof a.wasm_alloc_live !== 'function') fail('harness: missing wasm_alloc_live export');
 const buf = c.hx_wasm_buffer() >>> 0, argPtr = c.hx_wasm_arg_buffer() >>> 0;
 const stack = c.__stack_low.value >>> 0, scratch = c.hx_scratch_base() >>> 0, cap = c.hx_scratch_cap() >>> 0;
 const low = Math.min(buf, argPtr, stack, scratch), end = Math.ceil((scratch + cap) / 65536) * 65536;
@@ -57,50 +54,35 @@ if (low < 67108864 || stack >= scratch || !cap || !base || next > 67108864 || en
 }
 if ((a.alien_wasm_alloc(end - next) >>> 0) !== next) fail(`harness: failed to pin C region [${low}, ${end})`);
 if (typeof a.alien_wasm_free === 'function') a.alien_wasm_free(base, probe);
-function symbols() { // Only numeric names are fallback proof.
-  if (!ct) fail('harness: C module does not export its function table');
-  const o = [], F = new Map(), N = new Map();
-  for (const [n, v] of Object.entries(c)) if (v instanceof WebAssembly.Global) o.push(n + ' ' + (v.value >>> 0)); else if (typeof v === 'function') { F.set(v, n); if (/^\d+$/.test(v.name)) N.set(v.name, n); }
-  for (let i = 0; i < ct.length; i++) { const f = ct.get(i), n = f && (F.get(f) || N.get(f.name || '')); if (n) o.push(n + ' ' + i); }
-  return Buffer.from(o.join('\n'));
+const data = input === '-' ? null : fs.readFileSync(input);
+if (data) {
+  if (data.length > c.hx_wasm_capacity()) fail('input file is larger than the wasm buffer', 2);
+  new Uint8Array(memory.buffer, buf, data.length).set(data);
 }
-const data = input === '-' ? null : input === '@symbols' ? symbols() : fs.readFileSync(input);
-if (data && data.length > c.hx_wasm_capacity()) fail('input file is larger than the wasm buffer', 2);
-if (data) new Uint8Array(memory.buffer, buf, data.length).set(data);
-new Uint8Array(memory.buffer, argPtr, arg.length).set(arg);
-const run = () => Number(a.aln_wasm_run_arg(argPtr, BigInt(data ? data.length : -1)));
-// lastError surfaces an Alien trap recorded in shared memory.
-function lastError() {
-  const ptr = typeof a.alien_last_error === 'function' ? a.alien_last_error() >>> 0 : 0;
-  if (!ptr) return '';
-  const bytes = new Uint8Array(memory.buffer), nul = bytes.indexOf(0, ptr);
-  return decoder.decode(bytes.subarray(ptr, Math.min(nul < 0 ? bytes.length : nul, ptr + 4096))).trim();
+function run(arg) {
+  const argBuf = new TextEncoder().encode((arg || '') + '\0');
+  if (argBuf.length > 256) fail('CLI argument exceeds 255 bytes', 2);
+  new Uint8Array(memory.buffer, argPtr, argBuf.length).set(argBuf);
+  stdout = stderr = '';
+  const rc = Number(a.aln_wasm_run_arg(argPtr, BigInt(data ? data.length : -1)));
+  const ptr = (typeof a.alien_last_error === 'function' ? a.alien_last_error() >>> 0 : 0);
+  const bytes = new Uint8Array(memory.buffer);
+  const nul = ptr ? bytes.indexOf(0, ptr) : -1;
+  const lastError = ptr
+    ? decoder.decode(bytes.subarray(ptr, Math.min(nul < 0 ? bytes.length : nul, ptr + 4096))).trim()
+    : '';
+  const live = Number(a.wasm_alloc_live());
+  return [rc, live, memory.buffer.byteLength, stdout, stderr, lastError];
 }
-if (!replay) {
-  process.exitCode = run();
-  const err = lastError();
-  if (err) { console.error('[FAIL] wasm harness: Alien recorded an uncaught error: ' + err); process.exitCode = 1; }
-} else {
-  if (typeof a.wasm_alloc_live !== 'function') fail('replay: missing wasm_alloc_live export');
-  // Raw calls only: [initial bytes, [exit, live, bytes, stdout, stderr]...]. Alien judges them.
-  // A failing call ends the set, because the instance may not be fit to call again.
-  const size = memory.buffer.byteLength, records = [];
-  for (let i = 0; i < reps; i++) {
-    stdout = stderr = '';
-    let rc;
-    try {
-      rc = run();
-      if (lastError()) throw new Error('Alien recorded an uncaught error: ' + lastError());
-    } catch (e) {
-      // Keep the evidence a trap would otherwise bury: this call's output, then the finished ones.
-      console.error('replay call ' + (i + 1) + ' stdout:\n' + stdout + 'replay call ' + (i + 1) + ' stderr:\n' + stderr);
-      console.error('replay finished records: ' + JSON.stringify([size, records]));
-      console.error('[FAIL] wasm replay call ' + (i + 1) + ' trapped: ' + (e && e.message ? e.message : e));
-      process.exitCode = 1;
-      break;
-    }
-    records.push([rc, Number(a.wasm_alloc_live()), memory.buffer.byteLength, stdout, stderr]);
-    if (rc !== 0) break;
+// One JSON line per stdin ["run", arg] request. Alien judges them.
+for (const arg of reqs) {
+  try {
+    const rec = run(arg);
+    console.log(JSON.stringify(rec));
+    if (rec[0] !== 0 || rec[5] !== '') break;
+  } catch (e) {
+    console.log(JSON.stringify(['trap', stdout, stderr, e && e.message ? e.message : String(e)]));
+    process.exitCode = 1;
+    break;
   }
-  if (!process.exitCode) console.log(JSON.stringify([size, records]));
 }

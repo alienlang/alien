@@ -110,7 +110,7 @@
   (def- dispatch-double-fault ((eng str) (drv str) (aw str) (l (vec any)) (dw str)) -> i64 (!io !fs !fs-ro !exec)
     (if (not (fx= (at l 0) 0))
       (progn (print-err (cat "[FAIL] dispatch double-fault canary compile: " (at l 2))) 1)
-      (let ((r (sh/exec-cmd (list eng drv "--dual" dw aw (sym/write-symbols dw) "wasm_simd128") "")))
+      (let ((r (tc/wasm-exec (list eng drv "--dual" dw aw (sym/write-symbols dw) "wasm_simd128"))))
         (if (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] dispatch forced mask:")
                  (s/contains (at r 2) "got wasm_simd128 want wasm_relaxed"))
           (progn (print "[PASS] dispatch double-fault canary: a relaxed artifact still faces the relaxed audit") 0)
