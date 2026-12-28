@@ -1,0 +1,195 @@
+;;; Guest transcript of the field VM and its GF(2^255 - 19) leaves for tests/crypto/a64_simd_crypto_test.aln.
+;;; The raw words of every result go into the transcript, so two runs agree only if their code gives the same bits, not just
+;;; the same values modulo p. Products, squares, sums and differences are also checked against exact integers, and the
+;;; public functions against RFC 7748 and RFC 8032 vectors.
+(import crypto :as c)
+(import crypto_ecc_vm :as vm)
+(import result :as r)
+
+;; 2^k and p = 2^255 - 19.
+(def- pow2 ((k i64)) -> int (if (fx= k 0) 1 (* 2 (pow2 (fx- k 1)))))
+(def- prime () -> int (- (pow2 255) 19))
+
+;; Write the 256-bit x into lanes o..o + 3, and read such a value.
+(def- put256 ((v i64-vec) (o i64) (x int)) -> i64-vec (put-words v o 4 x))
+(def- put-words ((v i64-vec) (o i64) (n i64) (x int)) -> i64-vec
+  (if (fx= n 0) v
+    (let ((w (mod x (pow2 64))))
+      (put-words (i64-vec-set v o (if (>= w (pow2 63)) (- w (pow2 64)) w)) (fx+ o 1) (fx- n 1) (/ x (pow2 64))))))
+(def- get256 ((v i64-vec) (o i64)) -> int (get-words v o 3 0))
+(def- get-words ((v i64-vec) (o i64) (i i64) (acc int)) -> int
+  (if (fx< i 0) acc
+    (let ((w (at v (fx+ o i)))) (get-words v o (fx- i 1) (+ (* acc (pow2 64)) (if (< w 0) (+ w (pow2 64)) w))))))
+
+;; Append lanes i..n - 1 of v.
+(def- push-lanes ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i n) sb (push-lanes v (fx+ i 1) n (strbuf-push-u64! sb (at v i)))))
+
+;; Pseudo-random 256-bit integer.
+(def- rnd ((tag str) (i i64)) -> int (be-int (sha256 (cat tag (str i))) 0 0))
+(def- be-int ((s str) (i i64) (acc int)) -> int (if (fx= i (len s)) acc (be-int s (fx+ i 1) (+ (* 256 acc) (byte s i)))))
+
+;; Values around the places where a result is folded, then pseudo-random ones.
+(def- edges () -> (list int)
+  (let ((p (prime)) (m (pow2 256)))
+    (append (list 0 1 2 19 37 38 39 (- p 1) p (+ p 1) (- (* 2 p) 1) (* 2 p) (+ (* 2 p) 1) (- m 1) (- m 2) (- m 45) (- m 49) (- m 52))
+            (list (pow2 255) (- (pow2 255) 1) (- (pow2 64) 1) (pow2 64) (- (pow2 192) 1) (- m (pow2 192)) (- m (pow2 64))
+                  (rnd "e" 0) (rnd "e" 1) (rnd "e" 2) (rnd "e" 3)))))
+
+;; Element i of xs.
+(def- pick ((xs (list int)) (i i64)) -> int (if (fx= i 0) (car xs) (pick (cdr xs) (fx- i 1))))
+
+;; Mul, add, sub, 1 and 5 squarings of a (lane 0) and b (lane 4), then in-place forms and a conditional negation.
+(def- arith-code () -> str
+  (vm/ecc-assemble
+    (list (cons 'p (list (vm/ecc-w 0 'mul 8 0 4 0 0) (vm/ecc-w 0 'add 12 0 4 0 0) (vm/ecc-w 0 'sub 16 0 4 0 0) (vm/ecc-w 0 'sqr 20 0 1 0 0)
+                         (vm/ecc-w 0 'sqr 24 0 5 0 0) (vm/ecc-w 0 'copy 28 0 0 1 0) (vm/ecc-w 0 'mul 28 28 4 0 0) (vm/ecc-w 0 'mul 28 28 28 0 0)
+                         (vm/ecc-w 0 'add 28 28 28 0 0) (vm/ecc-w 0 'sub 28 4 28 0 0) (vm/ecc-w 0 'sqr 28 28 2 0 0)
+                         (vm/ecc-w 0 'cneg 32 0 4 0 0))))
+    nil))
+
+;; Check one arithmetic state against exact integers modulo p.
+(def- arith-ok ((v i64-vec) (a int) (b int)) -> bool
+  (let* ((p (prime)) (same (lambda ((o i64) (x int)) -> bool (= (mod (get256 v o) p) (mod x p)))) (a2 (mod (* a a) p)) (a4 (mod (* a2 a2) p))
+         (a8 (mod (* a4 a4) p)) (a16 (mod (* a8 a8) p)) (ab2 (mod (* (* a b) (* a b)) p)) (e (mod (- b (* 2 ab2)) p)) (e2 (mod (* e e) p)))
+    (and (same 8 (* a b)) (same 12 (+ a b)) (same 16 (- a b)) (same 20 a2) (same 24 (* a16 a16)) (same 28 (* e2 e2))
+         (same 32 (if (= (mod b 2) 1) (- 0 a) a)))))
+
+;; Every pair of edge values: n * n states.
+(def- arith-all ((xs (list int)) (code str) (n i64) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i (fx* n n)) sb
+    (let* ((a (pick xs (fx/ i n))) (b (pick xs (fxmod i n))) (v (i64-vec-ecc (put256 (put256 (i64-vec-make 36 0) 0 a) 4 b) code 0 12)))
+      (if (arith-ok v a b) nil (error (cat "a64_ecc: arithmetic of pair " (str i))))
+      (arith-all xs code n (fx+ i 1) (push-lanes v 0 36 sb)))))
+
+;; A point-operation state: P in lanes 0..15, Q in 16..31, the sign in 32, guards from 33 on. Every third state has edge values.
+(def- point-state ((i i64) (neg int)) -> i64-vec (i64-vec-set (point-fill (i64-vec-make 36 -73310987654321) i 0) 32 neg))
+(def- point-fill ((v i64-vec) (i i64) (j i64)) -> i64-vec
+  (if (fx= j 8) v
+    (point-fill (put256 v (fx* 4 j) (if (fx= (fxmod i 3) 0) (pick (edges) (fxmod (fx+ (fx* 5 i) (fx* 7 j)) 29)) (rnd "p" (fx+ (fx* 8 i) j)))) i (fx+ j 1))))
+
+;; Run the single instruction w on v and append all lanes.
+(def- run1 ((v i64-vec) (w int) (sb !strbuf)) -> !strbuf
+  (push-lanes (i64-vec-ecc v (vm/ecc-assemble (list (cons 'p (list w))) nil) 0 1) 0 36 sb))
+
+;; Doublings: 1, 2, 4 and 7 in a row, with T and without.
+(def- dbl-all ((i i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i 48) sb
+    (dbl-all (fx+ i 1) (run1 (point-state i 0) (vm/ecc-w 0 'pdbl 0 0 (pick (list 1 2 4 7) (fxand i 3)) 0 (fxand (fxshr i 2) 1)) sb))))
+
+;; Additions: signs from a lane (only bit 0 counts) and as constants, the four flag values, and Q apart from P, equal to P, or 4
+;; lanes above it.
+(def- add-all ((i i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i 240) sb
+    (let* ((neg (pick (list 0 1 2 3 -1) (fxmod i 5))) (b (pick (list 32 32 32 8190 8191) (fxmod (fx/ i 5) 5)))
+           (q (pick (list 16 16 0 4) (fxand (fx/ i 4) 3))))
+      (add-all (fx+ i 1) (run1 (point-state i neg) (vm/ecc-w 0 'pmadd 0 q b 0 (fxand i 3)) sb)))))
+
+;; x squared n times, modulo p.
+(def- sqr-n ((x int) (n i64)) -> int (if (fx= n 0) (mod x (prime)) (sqr-n (mod (* x x) (prime)) (fx- n 1))))
+
+;; Mul, add, sub and 1 to 7 squarings into lanes 4..7, with a and b each -3 to 3 lanes away from the result: all 49 ways in which the
+;; operands overlap it, and mostly each other, by 1 to 4 lanes. Every way runs on one state of edge values and two pseudo-random ones.
+(def- field-overlaps ((i i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i 588) sb
+    (let* ((j (fxmod i 196)) (op (fxand j 3)) (a (fx+ 1 (fxmod (fx/ j 4) 7))) (b (fx+ 1 (fx/ j 28))) (v (point-state i 0))
+           (x (get256 v a)) (y (get256 v b))
+           (want (cond ((fx= op 0) (* x y)) ((fx= op 1) (+ x y)) ((fx= op 2) (- x y)) (t (sqr-n x b))))
+           (w (vm/ecc-w 0 (cond ((fx= op 0) 'mul) ((fx= op 1) 'add) ((fx= op 2) 'sub) (t 'sqr)) 4 a b 0 0))
+           (r (i64-vec-ecc v (vm/ecc-assemble (list (cons 'p (list w))) nil) 0 1)))
+      (if (= (mod (get256 r 4) (prime)) (mod want (prime))) nil (error (cat "a64_ecc: overlap " (str i))))
+      (field-overlaps (fx+ i 1) (push-lanes r 0 36 sb)))))
+
+;; Additions with P in lanes 4..19 and Q 1, 2 or 3 lanes below or above it, for both signs and the four flag values.
+;; Each combination runs on one state of edge values and two pseudo-random ones.
+(def- point-overlaps ((i i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i 144) sb
+    (point-overlaps (fx+ i 1)
+      (run1 (point-state (fx+ i (fx/ i 48)) (pick (list 0 1) (fxand (fx/ i 4) 1)))
+            (vm/ecc-w 0 'pmadd 4 (pick (list 1 2 3 5 6 7) (fxmod (fx/ i 8) 6)) 32 0 (fxand i 3)) sb))))
+
+;; The P-256 and P-384 instructions, whose AArch64 leaves are stubs: field operations, a conditional negation, a doubling and a
+;; mixed addition for P-256, then P-384 field operations.
+(def- nist-all ((i i64) (ws (list int)) (sb !strbuf)) -> !strbuf
+  (cond ((fx= i 8) sb) ((null ws) (nist-all (fx+ i 1) (nist-ops) sb))
+        (t (nist-all i (cdr ws) (run1 (point-state (fx+ 1 (fx* 3 i)) (pick (list 0 1) (fxand i 1))) (car ws) sb)))))
+(def- nist-ops () -> (list int)
+  (list (vm/ecc-w 1 'mul 0 4 8 0 0) (vm/ecc-w 1 'sqr 0 4 3 0 0) (vm/ecc-w 1 'add 0 4 8 0 0) (vm/ecc-w 1 'sub 0 4 8 0 0) (vm/ecc-w 1 'cneg 0 4 32 0 0)
+        (vm/ecc-w 1 'pdbl 0 0 2 0 0) (vm/ecc-w 1 'pmadd 0 16 32 33 0) (vm/ecc-w 0 'p384-mul 0 6 12 0 0) (vm/ecc-w 0 'p384-sqr 0 6 2 0 0)
+        (vm/ecc-w 0 'p384-add 0 6 12 0 0) (vm/ecc-w 0 'p384-sub 0 6 12 0 0)))
+
+;; n pseudo-random table slots.
+(def- slots ((n i64) (acc (list int))) -> (list int) (if (fx= n 0) acc (slots (fx- n 1) (cons (rnd "t" n) acc))))
+
+;; Look up every k of ks in a table of e entries of c slots; the destination lanes start with guard values.
+(def- lookups ((c i64) (e i64) (code str) (ks (list int)) (sb !strbuf)) -> !strbuf
+  (if (null ks) sb
+    (let ((v (i64-vec-ecc (i64-vec-set (i64-vec-make 20 -73310987654321) 18 (car ks)) code 0 1)))
+      (lookups c e code (cdr ks) (push-lanes v 0 20 sb)))))
+
+;; Table shapes, each with every valid index and with indices that are too large in one of their halves or negative.
+(def- lookup-all ((es (list i64)) (sb !strbuf)) -> !strbuf
+  (if (null es) sb
+    (let* ((e (car es)) (code (lambda ((c i64)) -> str
+                                (vm/ecc-assemble (list (cons 'p (list (vm/ecc-w 0 'lookup 4 0 18 c e)))) (list (cons 'tbl (slots (fx+ 1 (fx* c e)) nil))))))
+           (ks (append (list -1 -8 (pow2 32) (+ (pow2 32) 1) (- 0 (pow2 32)) (+ (pow2 62) 1) (- 0 (pow2 63)) (+ (- 0 (pow2 63)) 1) (- (pow2 63) 1))
+                       (upto (fx+ e 2) nil))))
+      (lookup-all (cdr es) (lookups 3 e (code 3) ks (lookups 2 e (code 2) ks sb))))))
+(def- upto ((n i64) (acc (list int))) -> (list int) (if (fx= n 0) acc (upto (fx- n 1) (cons (fx- n 1) acc))))
+
+;; Hex to bytes, and the value of a result.
+(def- hx ((s str)) -> str (match (c/hex-decode s) ((r/Ok b) b) ((r/Err e) (error e))))
+(def- ok ((x (r/Result str str))) -> str (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; n bytes b, the u-coordinate 9, and s with the bits `b` of byte i flipped.
+(def- fill ((b i64) (n i64)) -> str (if (fx= n 0) "" (cat (bytes-byte b) (fill b (fx- n 1)))))
+(def- nine () -> str (cat (bytes-byte 9) (fill 0 31)))
+(def- flip ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) b)) (sub s (fx+ i 1) (len s))))
+
+;; RFC 7748 Section 6.1 and RFC 8032 Section 7.1 tests 1 to 3.
+(def- kats-ok () -> bool
+  (let ((a (hx "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+        (b (hx "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"))
+        (pa (hx "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+        (pb (hx "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))
+        (k (hx "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")))
+    (and (equal (ok (c/x25519-base a)) pa) (equal (ok (c/x25519-base b)) pb) (equal (ok (c/x25519 a pb)) k) (equal (ok (c/x25519 b pa)) k)
+         (ed-kat "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60" "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" ""
+           "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+         (ed-kat "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb" "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c" "72"
+           "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+         (ed-kat "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7" "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025" "af82"
+           "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"))))
+(def- ed-kat ((seed str) (pub str) (msg str) (sig str)) -> bool
+  (and (equal (ok (c/ed25519-public-key (hx seed))) (hx pub)) (equal (ok (c/ed25519-sign (hx seed) (hx msg))) (hx sig))
+       (c/ed25519-verify (hx pub) (hx msg) (hx sig))))
+
+;; Scalar i: zero, ones, single high bits, repeated nibbles that recode to the table ends, then a hash chain.
+(def- scalar-at ((i i64)) -> str
+  (cond ((fx= i 0) (fill 0 32)) ((fx= i 1) (fill 255 32)) ((fx= i 2) (flip (fill 0 32) 31 128)) ((fx= i 3) (flip (fill 0 32) 31 64))
+        ((fx= i 4) (fill 136 32)) ((fx= i 5) (fill 119 32)) ((fx= i 6) (flip (fill 0 32) 0 7)) (t (sha256 (cat "scalar" (str i))))))
+
+;; Scalar i through every public function: the comb must match the ladder, a signature must verify and a changed one must not.
+(def- public-all ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i n) sb
+    (let* ((k (scalar-at i)) (u (ok (c/x25519-base k))) (pub (ok (c/ed25519-public-key k))) (msg (sub (cat k k) 0 (fxmod (fx* i 7) 65)))
+           (sig (ok (c/ed25519-sign k msg))) (j (fxmod (fx* i 5) 64)))
+      (if (and (equal u (ok (c/x25519 k (nine)))) (c/ed25519-verify pub msg sig) (not (c/ed25519-verify pub msg (flip sig j 4)))
+               (not (c/ed25519-verify pub (cat msg "x") sig)) (not (c/ed25519-verify (flip pub (fxmod i 32) 1) msg sig)))
+        nil (error (cat "a64_ecc: public functions at scalar " (str i))))
+      (public-all (fx+ i 1) n (strbuf-push-str! sb (cat u (cat pub sig)))))))
+
+;; First half of the SHA-256 of a finished part, in hex.
+(def- part ((sb !strbuf)) -> str (sub (c/hex-encode (sha256 (strbuf-to-str sb))) 0 32))
+
+;; Digest of every part, so that a mismatch names the leaf.
+(def transcript () -> str
+  (if (not (kats-ok)) (error "a64_ecc: RFC vectors")
+    (bytes-concat
+      (list "A64_ECC arith=" (part (arith-all (edges) (arith-code) 29 0 (strbuf-new 4096)))
+            " dbl=" (part (dbl-all 0 (strbuf-new 4096)))
+            " add=" (part (add-all 0 (strbuf-new 4096)))
+            " overlap=" (part (point-overlaps 0 (field-overlaps 0 (strbuf-new 4096))))
+            " lookup=" (part (lookup-all (list 0 1 2 7 8 9 16 17) (strbuf-new 4096)))
+            " nist=" (part (nist-all 0 (nist-ops) (strbuf-new 4096)))
+            " public=" (part (public-all 0 40 (strbuf-new 4096)))))))

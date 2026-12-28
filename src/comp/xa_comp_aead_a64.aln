@@ -1419,6 +1419,10 @@
 (def- xa-a64lad-st4 (acc r base off)
   (->> acc (xa-a64-c5 'stp-off r (+ r 1) base (/ off 8)) (xa-a64-c5 'stp-off (+ r 2) (+ r 3) base (+ 2 (/ off 8)))))
 
+;; Load (`lds`) or store (`sts`) the 32-byte slot `s`: an offset from sp, or (base-register . offset).
+(def- xa-a64lad-lds (acc r s) (if (pairp s) (xa-a64lad-ld4 acc r (car s) (cdr s)) (xa-a64lad-ld4 acc r 31 s)))
+(def- xa-a64lad-sts (acc r s) (if (pairp s) (xa-a64lad-st4 acc r (car s) (cdr s)) (xa-a64lad-st4 acc r 31 s)))
+
 ;; Emit `op d, n, m` for each (d n m) of `ts`: the first with `op0`, the last with `op2`, the others with `op1`.
 (def- xa-a64lad-chain (acc op0 op1 op2 ts)
   (cond
@@ -1438,17 +1442,17 @@
     (xa-a64lad-chain (xa-a64lad-muls a0 'umulh 0 '(4 5 6 7) bi) 'adds-r 'adcs 'adc
       (list (list t1 t1 0) (list t2 t2 1) (list t3 t3 2) (list t4 t4 3)))))
 
-;; t = [sp + a] * [sp + b].
-(def- xa-a64lad-prod (acc a b)
-  (let* ((a0 (->> (xa-a64lad-ld4 (xa-a64lad-ld4 acc 4 31 a) 8 31 b)
+;; t = (x4..x7) * (x8..x11).
+(def- xa-a64lad-prod (acc)
+  (let* ((a0 (->> acc
                (xa-a64-c4 'mul 12 4 8) (xa-a64-c4 'mul 13 5 8) (xa-a64-c4 'mul 14 6 8) (xa-a64-c4 'mul 15 7 8)))
          (a1 (xa-a64lad-chain (xa-a64lad-muls a0 'umulh 0 '(4 5 6 7) 8) 'adds-r 'adcs 'adc
                '((13 13 0) (14 14 1) (15 15 2) (16 3 31)))))
     (xa-a64lad-row (xa-a64lad-row (xa-a64lad-row a1 9 '(13 14 15 16 17)) 10 '(14 15 16 17 19)) 11 '(15 16 17 19 20))))
 
-;; t = [sp + a]^2: the six cross products, doubled, plus the four squares.
-(def- xa-a64lad-sqr (acc a)
-  (let* ((a0 (->> (xa-a64lad-ld4 acc 4 31 a)
+;; t = (x4..x7)^2: the six cross products, doubled, plus the four squares.
+(def- xa-a64lad-sqr (acc)
+  (let* ((a0 (->> acc
                (xa-a64-c4 'mul 13 4 5) (xa-a64-c4 'umulh 0 4 5) (xa-a64-c4 'mul 14 4 6) (xa-a64-c4 'umulh 1 4 6)
                (xa-a64-c4 'mul 15 4 7) (xa-a64-c4 'umulh 16 4 7)))
          (a1 (->> (xa-a64lad-chain a0 'adds-r 'adcs 'adc '((14 14 0) (15 15 1) (16 16 31)))
@@ -1462,66 +1466,66 @@
                (xa-a64-c4 'mul 3 6 6) (xa-a64-c4 'umulh 8 6 6) (xa-a64-c4 'mul 9 7 7) (xa-a64-c4 'umulh 10 7 7))))
     (xa-a64lad-chain a5 'adds-r 'adcs 'adc '((13 13 0) (14 14 1) (15 15 2) (16 16 3) (17 17 8) (19 19 9) (20 20 10)))))
 
-;; [sp + d] = x12..x15 + 38 x21, folded below 2^256.
-(def- xa-a64lad-fold (acc d)
+;; x12..x15 += 38 x21, folded below 2^256.
+(def- xa-a64lad-fold (acc)
   (let ((a0 (xa-a64lad-chain (xa-a64-c4 'mul 0 21 22 acc) 'adds-r 'adcs 'adcs '((12 12 0) (13 13 31) (14 14 31) (15 15 31)))))
-    (xa-a64lad-st4 (->> a0 (xa-a64-c5 'csel 0 22 31 "cs") (xa-a64-c4 'add-r 12 12 0)) 12 31 d)))
+    (->> a0 (xa-a64-c5 'csel 0 22 31 "cs") (xa-a64-c4 'add-r 12 12 0))))
 
-;; [sp + d] = t[0..4) + 38 t[4..8), folded below 2^256.
-(def- xa-a64lad-red (acc d)
+;; x12..x15 = t[0..4) + 38 t[4..8), folded below 2^256.
+(def- xa-a64lad-red (acc)
   (let* ((a0 (xa-a64lad-chain (xa-a64lad-muls acc 'mul 0 '(16 17 19 20) 22) 'adds-r 'adcs 'adc
                '((12 12 0) (13 13 1) (14 14 2) (15 15 3) (21 31 31))))
          (a1 (xa-a64lad-chain (xa-a64lad-muls a0 'umulh 0 '(16 17 19 20) 22) 'adds-r 'adcs 'adc
                '((13 13 0) (14 14 1) (15 15 2) (21 21 3)))))
-    (xa-a64lad-fold a1 d)))
+    (xa-a64lad-fold a1)))
 
-;; [sp + d] = 121665 * [sp + a] + [sp + b], folded below 2^256.
-(def- xa-a64lad-a24-add (acc d a b)
-  (let* ((a0 (->> (xa-a64lad-ld4 (xa-a64lad-ld4 acc 4 31 a) 8 31 b)
+;; x12..x15 = 121665 (x4..x7) + (x8..x11), folded below 2^256.
+(def- xa-a64lad-a24-add (acc)
+  (let* ((a0 (->> acc
                (xa-a64-c4 'mul 12 4 23) (xa-a64-c4 'mul 13 5 23) (xa-a64-c4 'mul 14 6 23) (xa-a64-c4 'mul 15 7 23)))
          (a1 (xa-a64lad-chain (xa-a64lad-muls a0 'umulh 0 '(4 5 6 7) 23) 'adds-r 'adcs 'adc
                '((13 13 0) (14 14 1) (15 15 2) (21 3 31)))))
-    (xa-a64lad-fold
-      (xa-a64lad-chain a1 'adds-r 'adcs 'adc '((12 12 8) (13 13 9) (14 14 10) (15 15 11) (21 21 31))) d)))
+    (xa-a64lad-fold (xa-a64lad-chain a1 'adds-r 'adcs 'adc '((12 12 8) (13 13 9) (14 14 10) (15 15 11) (21 21 31))))))
 
-;; [sp + d] = [sp + a] + [sp + b], folded twice.
-(def- xa-a64lad-add (acc d a b)
-  (let* ((a0 (xa-a64lad-chain (xa-a64lad-ld4 (xa-a64lad-ld4 acc 4 31 a) 8 31 b) 'adds-r 'adcs 'adcs
-               '((12 4 8) (13 5 9) (14 6 10) (15 7 11))))
-         (a1 (xa-a64lad-chain (xa-a64-c5 'csel 0 22 31 "cs" a0) 'adds-r 'adcs 'adcs
-               '((12 12 0) (13 13 31) (14 14 31) (15 15 31)))))
-    (xa-a64lad-st4 (->> a1 (xa-a64-c5 'csel 0 22 31 "cs") (xa-a64-c4 'add-r 12 12 0)) 12 31 d)))
+;; x12..x15 = the sum of the register pairs `ts` (word j into x(12 + j)), folded twice.
+(def- xa-a64lad-add (acc ts)
+  (let ((a1 (xa-a64lad-chain (xa-a64-c5 'csel 0 22 31 "cs" (xa-a64lad-chain acc 'adds-r 'adcs 'adcs ts)) 'adds-r 'adcs 'adcs
+              '((12 12 0) (13 13 31) (14 14 31) (15 15 31)))))
+    (->> a1 (xa-a64-c5 'csel 0 22 31 "cs") (xa-a64-c4 'add-r 12 12 0))))
 
-;; [sp + d] = [sp + a] - [sp + b], folded twice (carry clear = borrow).
-(def- xa-a64lad-sub (acc d a b)
-  (let* ((a0 (->> (xa-a64lad-ld4 (xa-a64lad-ld4 acc 4 31 a) 8 31 b)
-               (xa-a64-c3 'mvn-r 9 9) (xa-a64-c3 'mvn-r 10 10) (xa-a64-c3 'mvn-r 11 11)))
+;; x12..x15 = (x4..x7) - (x8..x11), folded twice (carry clear = borrow). x9..x11 are inverted.
+(def- xa-a64lad-sub (acc)
+  (let* ((a0 (->> acc (xa-a64-c3 'mvn-r 9 9) (xa-a64-c3 'mvn-r 10 10) (xa-a64-c3 'mvn-r 11 11)))
          (a1 (xa-a64lad-chain a0 'subs-r 'adcs 'adcs '((12 4 8) (13 5 9) (14 6 10) (15 7 11))))
          (a2 (xa-a64lad-chain (xa-a64-c5 'csel 0 22 31 "cc" a1) 'subs-r 'adcs 'adcs
                '((12 12 0) (13 13 26) (14 14 26) (15 15 26)))))
-    (xa-a64lad-st4 (->> a2 (xa-a64-c5 'csel 0 22 31 "cc") (xa-a64-c4 'sub-r 12 12 0)) 12 31 d)))
+    (->> a2 (xa-a64-c5 'csel 0 22 31 "cc") (xa-a64-c4 'sub-r 12 12 0))))
 
-;; Swap the slots [sp + a] and [sp + b] where the mask x0 is -1, keep them where it is 0.
+;; x12..x15 = operation `k` on x4..x7 and (not for sqr and dbl) x8..x11.
+(def- xa-a64lad-op (acc k)
+  (cond ((eq k 'mul) (xa-a64lad-red (xa-a64lad-prod acc)))
+        ((eq k 'sqr) (xa-a64lad-red (xa-a64lad-sqr acc)))
+        ((eq k 'add) (xa-a64lad-add acc '((12 4 8) (13 5 9) (14 6 10) (15 7 11))))
+        ((eq k 'dbl) (xa-a64lad-add acc '((12 4 4) (13 5 5) (14 6 6) (15 7 7))))
+        ((eq k 'sub) (xa-a64lad-sub acc))
+        (t (xa-a64lad-a24-add acc))))
+
+;; Swap the slots a and b where the mask x0 is -1, keep them where it is 0.
 (def- xa-a64lad-cswap (acc a b)
-  (let ((a0 (xa-a64lad-cswap-w (xa-a64lad-ld4 (xa-a64lad-ld4 acc 4 31 a) 8 31 b) 0)))
-    (xa-a64lad-st4 (xa-a64lad-st4 a0 4 31 a) 8 31 b)))
+  (let ((a0 (xa-a64lad-cswap-w (xa-a64lad-lds (xa-a64lad-lds acc 4 a) 8 b) 0)))
+    (xa-a64lad-sts (xa-a64lad-sts a0 4 a) 8 b)))
+;; Swap x4..x7 and x8..x11 under the mask x0, from word i on (x1 scratch).
 (def- xa-a64lad-cswap-w (acc i)
   (if (= i 4) acc
     (let ((x (+ 4 i)) (y (+ 8 i)))
       (xa-a64lad-cswap-w (->> acc (xa-a64-c4 'eor-r 1 x y) (xa-a64-c4 'and-r 1 1 0) (xa-a64-c4 'eor-r x x 1) (xa-a64-c4 'eor-r y y 1))
         (+ i 1)))))
 
-;; Emit field operations (mul d a b), (sqr d a), (add d a b), (sub d a b) and (a24 d a b) on stack slots.
+;; Emit field operations (mul d a b), (sqr d a), (add d a b), (sub d a b) and (a24 d a b) on slots.
 (def- xa-a64lad-seq (acc ops)
   (if (null ops) acc
-    (let* ((o (car ops)) (k (car o)) (d (nth 1 o)) (a (nth 2 o)))
-      (xa-a64lad-seq
-        (cond ((eq k 'mul) (xa-a64lad-red (xa-a64lad-prod acc a (nth 3 o)) d))
-              ((eq k 'sqr) (xa-a64lad-red (xa-a64lad-sqr acc a) d))
-              ((eq k 'add) (xa-a64lad-add acc d a (nth 3 o)))
-              ((eq k 'sub) (xa-a64lad-sub acc d a (nth 3 o)))
-              (t (xa-a64lad-a24-add acc d a (nth 3 o))))
-        (cdr ops)))))
+    (let* ((o (car ops)) (k (car o)) (a0 (xa-a64lad-lds acc 4 (nth 2 o))))
+      (xa-a64lad-seq (xa-a64lad-sts (xa-a64lad-op (if (eq k 'sqr) a0 (xa-a64lad-lds a0 8 (nth 3 o))) k) 12 (nth 1 o)) (cdr ops)))))
 
 ;; Copy (base-reg src dst-reg dst) 32-byte blocks through x4..x7.
 (def- xa-a64lad-copies (acc cs)
@@ -1529,12 +1533,25 @@
     (let ((c (car cs)))
       (xa-a64lad-copies (xa-a64lad-st4 (xa-a64lad-ld4 acc 4 (nth 0 c) (nth 1 c)) 4 (nth 2 c) (nth 3 c)) (cdr cs)))))
 
-;; Store or load (op) the callee-saved pairs x19..x28 at [sp + 0 .. 79].
-(def- xa-a64lad-saved (acc op r)
-  (if (> r 27) acc (xa-a64lad-saved (xa-cl5 op r (+ r 1) 31 (- r 19) acc) op (+ r 2))))
+;; Store or load (op) the callee-saved pairs xr .. x(last + 1), of x19..x28, at [sp + 8 (r - 19)] and up.
+(def- xa-a64lad-saved (acc op r last)
+  (if (> r last) acc (xa-a64lad-saved (xa-cl5 op r (+ r 1) 31 (- r 19) acc) op (+ r 2) last)))
 
-;; Zero the 32 pairs of stack words at [sp + 0 .. 511].
-(def- xa-a64lad-wipe (acc i) (if (= i 64) acc (xa-a64lad-wipe (xa-cl5 'stp-off 31 31 31 i acc) (+ i 2))))
+;; Zero the stack words i .. n - 1 (both even) at sp.
+(def- xa-a64lad-wipe (acc i n) (if (= i n) acc (xa-a64lad-wipe (xa-cl5 'stp-off 31 31 31 i acc) (+ i 2) n)))
+
+;; Save x19..x28 and reserve `fsz` bytes for slots.
+(def- xa-a64lad-enter (lbl fsz)
+  (xa-a64-c4 'sub-i 31 31 fsz (xa-a64lad-saved (xa-cl4 'sub-i 31 31 80 (list (list 'lbl lbl))) 'stp-off 19 27)))
+
+;; Zero x1..x17 and the flags, then set the result to 1.
+(def- xa-a64lad-scrub (acc)
+  (->> (xa-a64ae-zero-gprs '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17) acc) (xa-a64-c3 'cmp-r 31 31) (xa-a64-c4 'movz 0 1 0)))
+
+;; Undo `xa-a64lad-enter`: wipe the `fsz` bytes of slots, scrub, restore x19..x28 and return 1. Gives the finished leaf.
+(def- xa-a64lad-leave (acc fsz)
+  (let ((a0 (xa-a64-c4 'add-i 31 31 fsz (xa-a64lad-scrub (xa-a64lad-wipe acc 0 (/ fsz 8))))))
+    (reverse (->> (xa-a64lad-saved a0 'ldp-off 19 27) (xa-a64-c4 'add-i 31 31 80) (xa-a64-c1 'ret)))))
 
 ;; Shift the k slot left by one bit; x2 = the bit that falls out (bit 255, which X25519 ignores, before the first step).
 (def- xa-a64lad-shl1 (acc)
@@ -1544,8 +1561,7 @@
 ;; Slots: x2 0, z2 32, x3 64, z3 96, u 128, A 160, B 192, C 224, D 256, AA 288, BB 320, DA 352, CB 384, E 416,
 ;; 121665 E + AA 448, k 480.
 (def- xa-a64lad-ir (lbl)
-  (let* ((a0 (->> (xa-a64lad-saved (xa-cl4 'sub-i 31 31 80 (list (list 'lbl lbl))) 'stp-off 19) (xa-a64-c4 'sub-i 31 31 512)
-               (xa-a64-c3 'mov-rr 25 0)))
+  (let* ((a0 (xa-a64-c3 'mov-rr 25 0 (xa-a64lad-enter lbl 512)))
          (a1 (->> (xa-a64lad-copies a0 '((25 0 31 128) (25 32 31 0) (25 64 31 32) (25 96 31 64) (25 128 31 96) (1 0 31 480)))
                (xa-a64-c4 'movz 22 38 0) (xa-be-a64-emit-imm64-onto 23 121665) (xa-a64-c4 'movz 24 254 0)
                (xa-a64-c3 'mvn-r 26 31) (xa-a64-c4 'movz 27 0 0) (xa-a64lad-shl1) (xa-a64-c2 'lbl ".La_lad_lp")
@@ -1558,10 +1574,119 @@
          (a3 (->> a2 (xa-a64-c4 'subs-i 24 24 1) (xa-a64-c3 'bcond "pl" ".La_lad_lp") (xa-a64-c4 'sub-r 0 31 27)))
          (a4 (xa-a64lad-copies (xa-a64lad-cswap (xa-a64lad-cswap a3 0 64) 32 96)
                '((31 0 25 32) (31 32 25 64) (31 64 25 96) (31 96 25 128)))))
+    (xa-a64lad-leave a4 512)))
+
+;;; ----------------------------------------------------------------------------
+;;; 8c. GF(2^255 - 19), Edwards point and table lookup leaves on the base instruction set
+;;; ----------------------------------------------------------------------------
+;;; Same contracts and result bits as the x86-64 leaves in src/xa_comp_aead_x64.aln and as the portable routines
+;;; `rt_w1d_ecc_{mul,sqr,add,sub}` (field 0), `rt_w1d_ecc_ed_{dbl,add}_sw` and `rt_w1d_ecc_lookup`; all return 1.
+;;;   rt_fe25519_{mul,add,sub}_hw(x0 = d, x1 = a, x2 = b), rt_fe25519_sq_hw(x0 = d, x1 = a, x2 = n >= 1 squarings)
+;;;   rt_fe25519_ed_dbl_hw(x0 = P, x1 = count >= 1, x2 = want_t)
+;;;   rt_fe25519_ed_add_hw(x0 = P, x1 = Q, x2 = neg, x3 = flags): flag bit 0 = want_t, bit 1 = cached (else Niels) Q
+;;;   rt_ecc_lookup_hw(x0 = d, x1 = table, x2 = c, x3 = e, x4 = k): c = 2 or 3 slots of entry k of e, zeros if k >= e
+;;; They use the field arithmetic and registers of section 8b. Lengths, counts, flags and pointers are public; limbs,
+;;; `neg` (bit 0 counts) and `k` (all 64 bits count) are not, and select data through masks only. Scratch registers,
+;;; flags and stack slots are zeroed before `ret`. d, P and Q may overlap: every input word is read before it is written.
+
+;; Emit `lbl` = one product, or x2 squarings when `sq-p`. x23 = d, x24 = squarings left.
+(def- xa-a64fe-mul-ir (lbl sq-p)
+  (let* ((a0 (->> (xa-a64lad-saved (xa-cl4 'sub-i 31 31 48 (list (list 'lbl lbl))) 'stp-off 19 23)
+               (xa-a64-c3 'mov-rr 23 0) (xa-a64-c4 'movz 22 38 0)))
+         (a1 (if sq-p
+               (->> (xa-a64fe-mov4
+                      (xa-a64lad-op (xa-a64-c2 'lbl ".La_fesq_lp" (xa-a64lad-lds (xa-a64-c3 'mov-rr 24 2 a0) 4 '(1 . 0))) 'sqr) 4 12)
+                 (xa-a64-c4 'subs-i 24 24 1) (xa-a64-c3 'bcond "ne" ".La_fesq_lp"))
+               (xa-a64lad-op (xa-a64lad-lds (xa-a64lad-lds a0 4 '(1 . 0)) 8 '(2 . 0)) 'mul)))
+         (a2 (xa-a64lad-scrub (xa-a64lad-sts a1 12 '(23 . 0)))))
+    (reverse (->> (xa-a64lad-saved a2 'ldp-off 19 23) (xa-a64-c4 'add-i 31 31 48) (xa-a64-c1 'ret)))))
+
+;; Emit `lbl` = one sum, or one difference when `sub-p`. x3 = d.
+(def- xa-a64fe-addsub-ir (lbl sub-p)
+  (let ((a0 (->> (list (list 'lbl lbl)) (xa-a64-c4 'sub-i 31 31 16) (xa-a64-c5 'stp-off 22 26 31 0)
+              (xa-a64-c3 'mov-rr 3 0) (xa-a64-c4 'movz 22 38 0) (xa-a64-c3 'mvn-r 26 31))))
     (reverse
-      (->> (xa-a64ae-zero-gprs '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17) (xa-a64lad-wipe a4 0)) (xa-a64-c3 'cmp-r 31 31)
-        (xa-a64-c4 'movz 0 1 0) (xa-a64-c4 'add-i 31 31 512) (xa-a64lad-restore) (xa-a64-c4 'add-i 31 31 80) (xa-a64-c1 'ret)))))
-(def- xa-a64lad-restore (acc) (xa-a64lad-saved acc 'ldp-off 19))
+      (->> (xa-a64lad-scrub (xa-a64lad-seq a0 (if sub-p '((sub (3 . 0) (1 . 0) (2 . 0))) '((add (3 . 0) (1 . 0) (2 . 0))))))
+        (xa-a64-c5 'ldp-off 22 26 31 0) (xa-a64-c4 'add-i 31 31 16) (xa-a64-c1 'ret)))))
+
+;; xr..x(r + 3) = xq..x(q + 3).
+(def- xa-a64fe-mov4 (acc r q)
+  (->> acc (xa-a64-c3 'mov-rr r q) (xa-a64-c3 'mov-rr (+ r 1) (+ q 1)) (xa-a64-c3 'mov-rr (+ r 2) (+ q 2))
+    (xa-a64-c3 'mov-rr (+ r 3) (+ q 3))))
+
+;; Bring slot `s` into x(r).. unless `held`, the slot that these registers hold; copy it from x12..x15 if they hold it (`rc`).
+(def- xa-a64fe-want (acc r s held rc)
+  (cond ((equal s held) acc) ((equal s rc) (xa-a64fe-mov4 acc r 12)) (t (xa-a64lad-lds acc r s))))
+
+;; Field operations as in `xa-a64lad-seq`, and (dbl d a) = a + a, without loads of slots that are still in registers:
+;; ra, rb and rc are the slots held in x4..x7, x8..x11 and x12..x15, or nil. A result named `r` is not stored: it can be used
+;; only while one of these holds it.
+(def- xa-a64fe-seq (acc ops ra rb rc)
+  (if (null ops) acc
+    (let* ((o (car ops)) (k (car o)) (d (nth 1 o)) (a (nth 2 o)) (one-p (or (eq k 'sqr) (eq k 'dbl))) (b (if one-p nil (nth 3 o)))
+           (a0 (xa-a64fe-want acc 4 a ra rc))
+           (a1 (xa-a64lad-op (if one-p a0 (xa-a64fe-want a0 8 b rb rc)) k)))
+      (xa-a64fe-seq (if (eq d 'r) a1 (xa-a64lad-sts a1 12 d)) (cdr ops)
+        (if (equal a d) nil a) (if (or (eq k 'sub) (equal b d)) nil b) d))))
+
+;; Extended Edwards doublings of P = (X, Y, Z, T) at x25 = P; T = E H is computed after the last one if x27 = want_t is
+;; not 0. x24 = doublings left. Slots: A 0, C 32, E 64, F 96, G 128, H 160.
+(def- xa-a64fe-ed-dbl-ir (lbl)
+  (let* ((a0 (->> (xa-a64lad-enter lbl 192) (xa-a64-c3 'mov-rr 25 0) (xa-a64-c3 'mov-rr 24 1) (xa-a64-c3 'mov-rr 27 2)
+               (xa-a64-c4 'movz 22 38 0) (xa-a64-c3 'mvn-r 26 31) (xa-a64-c2 'lbl ".La_edd_lp")))
+         (a1 (xa-a64fe-seq a0
+               '((sqr r (25 . 64)) (dbl 32 r) (sqr 0 (25 . 0)) (sqr r (25 . 32)) (add 160 0 r) (sub 128 0 r) (add 96 32 128)
+                 (add r (25 . 0) (25 . 32)) (sqr r r) (sub 64 160 r) (mul (25 . 0) 64 96) (mul (25 . 64) 128 96)
+                 (mul (25 . 32) 128 160))
+               nil nil nil))
+         (a2 (->> a1 (xa-a64-c4 'subs-i 24 24 1) (xa-a64-c3 'bcond "ne" ".La_edd_lp") (xa-a64-c3 'cbz 27 ".La_edd_dn"))))
+    (xa-a64lad-leave (xa-a64-c2 'lbl ".La_edd_dn" (xa-a64fe-seq a2 '((mul (25 . 96) 64 160)) 128 160 nil)) 192)))
+
+;; Extended Edwards addition P += Q or P -= Q at x25 = P, x23 = Q. x24 = flags, x27 = -(neg & 1). A subtraction swaps
+;; (Y + X, Y - X) of Q, then F and G. Slots: A 0, B 32, C 64, E 96, G 128, H 160, Y + X 192, Y - X 224; D and F stay in
+;; registers.
+(def- xa-a64fe-ed-add-ir (lbl)
+  (let* ((a0 (->> (xa-a64lad-enter lbl 256) (xa-a64-c3 'mov-rr 25 0) (xa-a64-c3 'mov-rr 23 1) (xa-a64-c3 'mov-rr 24 3)
+               (xa-a64-c4 'movz 22 38 0) (xa-a64-c3 'mvn-r 26 31) (xa-a64-c5 'ubfm 2 2 0 0) (xa-a64-c4 'sub-r 27 31 2)
+               (xa-a64-c3 'mov-rr 0 27)))
+         (a1 (xa-a64lad-cswap-w (xa-a64lad-lds (xa-a64lad-lds a0 4 '(23 . 0)) 8 '(23 . 32)) 0))
+         (a2 (xa-a64fe-seq (xa-a64lad-sts (xa-a64lad-sts a1 4 192) 8 224)
+               '((add 32 (25 . 32) (25 . 0)) (sub r (25 . 32) (25 . 0)) (mul 0 r 224) (mul r 32 192) (add 160 r 0) (sub 96 r 0))
+               nil nil nil))
+         (a3 (xa-a64fe-seq (xa-a64-c4 'tbnz 24 1 ".La_eda_c" a2) '((mul 64 (25 . 96) (23 . 64)) (dbl r (25 . 64))) nil nil nil))
+         (a4 (xa-a64fe-seq (->> a3 (xa-a64-c2 'b ".La_eda_t") (xa-a64-c2 'lbl ".La_eda_c"))
+               '((mul 64 (25 . 96) (23 . 96)) (mul r (25 . 64) (23 . 64))) nil nil nil))
+         ;; Both ways leave D in x12..x15. Then x4..x7 = F, x8..x11 = G, exchanged for a subtraction.
+         (a5 (xa-a64fe-seq (xa-a64-c2 'lbl ".La_eda_t" a4) '((add 128 r 64) (sub r r 64)) nil nil 'r))
+         (a6 (xa-a64lad-cswap-w (xa-a64-c3 'mov-rr 0 27 (xa-a64lad-lds (xa-a64fe-mov4 a5 4 12) 8 128)) 0))
+         (a7 (xa-a64fe-seq (xa-a64lad-sts a6 8 128)
+               '((mul (25 . 64) f 128) (mul (25 . 0) f 96) (mul (25 . 32) 128 160)) 'f 128 nil))
+         (a8 (xa-a64fe-seq (xa-a64-c4 'tbz 24 0 ".La_eda_dn" a7) '((mul (25 . 96) 96 160)) 128 160 nil)))
+    (xa-a64lad-leave (xa-a64-c2 'lbl ".La_eda_dn" a8) 256)))
+
+;; Take the 2 `n` words of the entry at x1 into x6 .. x(5 + 2 n) if the flags say `eq`.
+(def- xa-a64fe-lkp-words (acc i n)
+  (if (= i n) acc
+    (let ((r (+ 6 (* 2 i))))
+      (xa-a64fe-lkp-words
+        (->> acc (xa-a64-c5 'ldp-off 2 5 1 (* 2 i)) (xa-a64-c5 'csel r 2 r "eq") (xa-a64-c5 'csel (+ r 1) 5 (+ r 1) "eq"))
+        (+ i 1) n))))
+
+;; Scan the x3 entries of `c` slots, all of them whatever k is, then store the chosen one, or zeros. x4 = k minus the entry
+;; index, x2 and x5 scratch.
+(def- xa-a64fe-lkp-scan (acc c lp st)
+  (let* ((a0 (xa-a64fe-lkp-words (->> acc (xa-a64-c3 'cbz 3 st) (xa-a64-c2 'lbl lp) (xa-a64-c3 'cmp-i 4 0)) 0 (* 2 c)))
+         (a1 (->> a0 (xa-a64-c4 'sub-i 4 4 1) (xa-a64-c4 'add-i 1 1 (* 32 c)) (xa-a64-c4 'subs-i 3 3 1) (xa-a64-c3 'bcond "ne" lp)
+               (xa-a64-c2 'lbl st)))
+         (a2 (xa-a64lad-sts (xa-a64lad-sts a1 6 '(0 . 0)) 10 '(0 . 32))))
+    (if (= c 3) (xa-a64lad-sts a2 14 '(0 . 64)) a2)))
+
+;; Emit the table scan for c = 2 and c = 3.
+(def- xa-a64fe-lookup-ir (lbl)
+  (let* ((a0 (->> (xa-a64ae-zero-gprs '(6 7 8 9 10 11 12 13 14 15 16 17) (list (list 'lbl lbl)))
+               (xa-a64-c3 'cmp-i 2 3) (xa-a64-c3 'bcond "eq" ".La_lkp_c3")))
+         (a1 (->> (xa-a64fe-lkp-scan a0 2 ".La_lkp_2" ".La_lkp_s2") (xa-a64-c2 'b ".La_lkp_dn") (xa-a64-c2 'lbl ".La_lkp_c3"))))
+    (reverse (xa-a64-c1 'ret (xa-a64lad-scrub (xa-a64-c2 'lbl ".La_lkp_dn" (xa-a64fe-lkp-scan a1 3 ".La_lkp_3" ".La_lkp_s3")))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 9. Backend entry
@@ -1583,9 +1708,16 @@
     ((equal fname "rt_aead_chacha20_avx2") (xa-a64cc-ir lbl))
     ((equal fname "rt_aead_chacha20_block_hw") (xa-a64cc-block-ir lbl))
     ((equal fname "rt_aead_chacha20_xor_hw") (xa-a64cc-xor-ir lbl))
-    ;; Mask 4 = the X25519 ladder; never mask 2, whose field and point leaves are stubs here. It needs no feature beyond
-    ;; ASIMD, which the probe builder tests as bit 1.
-    ((equal fname "rt_ecc_hw_probe") (xa-a64ae-cap-probe lbl "ALIEN_NO_HW_ECC=1" '((1 5))))
+    ;; Mask 4 = the X25519 ladder, 8 = the other GF(2^255 - 19) leaves and the lookup; never mask 2, whose P-256 and P-384
+    ;; leaves are stubs here. They need no optional feature; the probe builder tests ASIMD, bit 1, which is always there.
+    ((equal fname "rt_ecc_hw_probe") (xa-a64ae-cap-probe lbl "ALIEN_NO_HW_ECC=1" '((1 13))))
+    ((equal fname "rt_fe25519_mul_hw") (xa-a64fe-mul-ir lbl nil))
+    ((equal fname "rt_fe25519_sq_hw") (xa-a64fe-mul-ir lbl t))
+    ((equal fname "rt_fe25519_add_hw") (xa-a64fe-addsub-ir lbl nil))
+    ((equal fname "rt_fe25519_sub_hw") (xa-a64fe-addsub-ir lbl t))
+    ((equal fname "rt_fe25519_ed_dbl_hw") (xa-a64fe-ed-dbl-ir lbl))
+    ((equal fname "rt_fe25519_ed_add_hw") (xa-a64fe-ed-add-ir lbl))
+    ((equal fname "rt_ecc_lookup_hw") (xa-a64fe-lookup-ir lbl))
     ((equal fname "rt_x25519_ladder_hw") (xa-a64lad-ir lbl))
     ((equal fname "rt_sha512_hw_probe") (xa-a64ae-cap-probe lbl "ALIEN_NO_HW_SHA=1" '((21 3))))
     ((equal fname "rt_pqc_hw_probe") (xa-a64ae-cap-probe lbl "ALIEN_NO_HW_PQC=1" '((1 3) (17 7))))

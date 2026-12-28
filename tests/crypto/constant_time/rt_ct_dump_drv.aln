@@ -12,15 +12,17 @@
     ((has defined (nth 1 (car stubs))) (ct-rt-add-stubs forms (cdr stubs) defined))
     (t (ct-rt-add-stubs (xa-append-fast forms (list (car stubs))) (cdr stubs) defined))))
 
-;; Forms without the AArch64 X25519 leaf and its probe, so that both become stand-ins and the portable ladder is analyzed. The
-;; probe branches on the program's environment, which Level B counts as secret; --ct-leaf audits both as machine code.
-(def- ct-rt-drop-ladder-leaf (forms acc)
+;; Forms without the AArch64 field VM leaves and their probe, so that all become stand-ins and the portable code is analyzed. The
+;; probe branches on the program's environment, which Level B counts as secret; --ct-leaf audits them as machine code.
+(def- ct-rt-drop-ecc-leaves (forms acc)
   (cond
     ((null forms) (reverse acc))
     ((and (pairp (car forms)) (pairp (cdr (car forms)))
-          (not (null (member (nth 1 (car forms)) '("rt_ecc_hw_probe" "rt_x25519_ladder_hw")))))
-     (ct-rt-drop-ladder-leaf (cdr forms) acc))
-    (t (ct-rt-drop-ladder-leaf (cdr forms) (cons (car forms) acc)))))
+          (not (null (member (nth 1 (car forms))
+                       '("rt_ecc_hw_probe" "rt_x25519_ladder_hw" "rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
+                         "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw")))))
+     (ct-rt-drop-ecc-leaves (cdr forms) acc))
+    (t (ct-rt-drop-ecc-leaves (cdr forms) (cons (car forms) acc)))))
 
 ;; Map of the routine names defined by forms.
 (def- ct-rt-defined (forms acc)
@@ -86,7 +88,7 @@
          (o2-p (equal (cadr args) "-O2")) (out-path (nth 2 args)) (roots (cdr (cdr (cdr args))))
          (td (xa-tgt-lookup (car args)))
          (_t (if (or (null td) (null roots)) (error "ct-rt-dump: unknown target or no routine") t))
-         (forms0 (xa-append-fast (ct-rt-drop-ladder-leaf (xa-air-rt-full-merged-forms-for td) nil) (ct-rt-planted)))
+         (forms0 (xa-append-fast (ct-rt-drop-ecc-leaves (xa-air-rt-full-merged-forms-for td) nil) (ct-rt-planted)))
          (stubs (xa-append-fast (xa-air-rt-w1d-aead-nonx64-stubs) (xa-air-rt-w1d-modexp-nonx64-stubs)))
          (forms (ct-rt-add-stubs forms0 stubs (ct-rt-defined forms0 (map))))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))

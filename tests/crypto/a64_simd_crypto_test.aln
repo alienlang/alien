@@ -5,6 +5,9 @@
 ;;; On an x86-64 host the same guest first runs natively, also without QEMU, and must give the same transcript with automatic AEAD
 ;;; dispatch and with ALIEN_NO_HW_AEAD=1, 2, 3 and 4; its SecretSlot opens below 256 bytes reach rt_aead_aes128_gcm_fast_hw and
 ;;; rt_aead_aes256_gcm_fast_hw.
+;;; A second guest covers the field VM behind X25519 and Ed25519 in the same way: the raw words of its results must be the same for
+;;; the AArch64 leaves, the portable code (ALIEN_NO_HW_ECC=1) and both x86-64 paths, and the traces must show that each leaf ran, or
+;;; that none did, and that the P-256 and P-384 stubs never run.
 
 (import sh :as sh)
 
@@ -16,10 +19,10 @@
 
 ;; Set guest flags independently of the calling shell, which may already have overrides set.
 (def- guest ((qemu str) (cpu str) (bin str) (flags (list str)) (gc bool) (log str)) -> str !exec
-  (let ((r (run (append (list qemu "-cpu" cpu "-U" "ALIEN_NO_HW_AEAD,ALIEN_NO_HW_PQC,ALIEN_NO_HW_SHA")
+  (let ((r (run (append (list qemu "-cpu" cpu "-U" "ALIEN_NO_HW_AEAD,ALIEN_NO_HW_PQC,ALIEN_NO_HW_SHA,ALIEN_NO_HW_ECC")
                  flags (list "-d" "in_asm" "-D" log bin)
                  (if gc (list "--gc-size" "65536") nil) (list "--call" "transcript")))))
-    (if (fx>= (string-find r "A64_CRYPTO " 0) 0) r (error (cat "missing guest transcript: " r)))))
+    (if (or (fx>= (string-find r "A64_CRYPTO " 0) 0) (fx>= (string-find r "A64_ECC " 0) 0)) r (error (cat "missing guest transcript: " r)))))
 
 ;; QEMU labels translated blocks with ELF symbols even when built without a disassembler.
 (def- entered ((trace str) (symbol str)) -> bool
@@ -79,6 +82,55 @@
       (print "A64_SIMD_CRYPTO PASS: 7 matching transcripts and dispatch traces")
       0)))
 
+;; Transcript of the field VM guest, the same on every path.
+(def- ecc-pinned () -> str "\"A64_ECC arith=15bf71806ec25f83687dc0b2a16e35ce dbl=5336de2cdfc6a7436739c665d9dd0a0c add=e3178bc0ca9cae2f5be226266236cabd overlap=505de09ca02bf782250b995966644eb7 lookup=87ed39c4481f7b37a2fb27e7fed9f640 nist=f2e2273aca6867e1fd383dcf99ad4f0d public=a207adfc749e79fb8d12994e55bd6a72\"\n")
+
+;; The leaves of the field VM on AArch64, and the ones that exist only on x86-64.
+(def- ecc-leaves () -> (list str)
+  (list "rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw"
+        "rt_ecc_lookup_hw" "rt_x25519_ladder_hw"))
+(def- ecc-stubs () -> (list str)
+  (list "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw" "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_p384_mont_mul_hw"
+        "rt_p384_mont_sq_hw" "rt_p384_add_hw" "rt_p384_sub_hw" "rt_p384_lookup_hw"))
+
+;; True when every symbol of `syms` was entered (`want` = t), or none of them (nil).
+(def- all-entered ((trace str) (syms (list str)) (want bool)) -> bool
+  (or (null syms) (and (eq (entered trace (car syms)) want) (all-entered trace (cdr syms) want))))
+
+;; Run the field VM guest under QEMU and compare its transcript and the leaves that ran.
+(def- ecc-compare ((qemu str) (bin str) (dir str) (cpu str) (off bool) (gc bool)) -> bool (!fs-ro !exec !try)
+  (let* ((log (cat dir "/ecc_trace"))
+         (out (guest qemu cpu bin (if off (list "-E" "ALIEN_NO_HW_ECC=1") nil) gc log))
+         (trace (sh/read-file-or log "")))
+    (or (and (equal out (ecc-pinned)) (all-entered trace (ecc-leaves) (not off)) (all-entered trace (ecc-stubs) nil))
+      (error (cat "a64_simd_crypto: field VM parity or dispatch mismatch on " cpu " ALIEN_NO_HW_ECC=" (if off "1" "") " gc64k=" (str gc) " " bin "\n" out)))))
+
+;; Build the field VM guest for AArch64 at both levels and compare every path.
+(def- ecc-suite ((qemu str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((o1 (cat dir "/ecc1")) (o2 (cat dir "/ecc2"))
+         (cmd (list "./build/alien" "--strict-types" "--lib-dir" "lib" "--target" "aarch64-linux" "--file" "tests/crypto/fixtures/a64_ecc_guest.aln" "-g")))
+    (run (append cmd (list "-O1" "--bin" o1)))
+    (run (append cmd (list "-O2" "--bin" o2)))
+    (ecc-compare qemu o1 dir "max" nil nil)
+    (ecc-compare qemu o1 dir "max" t nil)
+    (ecc-compare qemu o2 dir "max" nil nil)
+    (ecc-compare qemu o2 dir "max" t nil)
+    (ecc-compare qemu o2 dir "cortex-a53" nil nil)
+    (ecc-compare qemu o2 dir "max" nil t)
+    (print "A64_ECC PASS: 6 matching transcripts and dispatch traces")
+    t))
+
+;; The x86-64 side of the field VM guest, on its leaves and without them.
+(def- ecc-native ((dir str)) -> str !exec
+  (if (not (equal (run (list "uname" "-sm")) "Linux x86_64\n"))
+    "[SKIP] a64_simd_crypto: native x86-64 field VM transcripts need a Linux x86-64 host"
+    (let ((bin (cat dir "/ecc_x64")))
+      (run (list "./build/alien" "--strict-types" "--lib-dir" "lib" "--file" "tests/crypto/fixtures/a64_ecc_guest.aln" "-O2" "--bin" bin))
+      (if (and (equal (ecc-pinned) (run (list "env" "-u" "ALIEN_NO_HW_ECC" bin "--call" "transcript")))
+               (equal (ecc-pinned) (run (list "env" "ALIEN_NO_HW_ECC=1" bin "--call" "transcript"))))
+        "[RUN] x86-64 field VM transcripts: automatic dispatch and ALIEN_NO_HW_ECC=1"
+        (error "a64_simd_crypto: x86-64 field VM transcript mismatch")))))
+
 ;; Name any missing tool before calling it, so lack of QEMU cannot look like verification success.
 (def- missing ((tools (list str))) -> (? str) (!fs-ro !exec)
   (cond ((null tools) nil) ((null (sh/sys-which (car tools))) (car tools)) (t (missing (cdr tools)))))
@@ -91,7 +143,7 @@
       ((not (null tool)) (progn (print (cat "[SKIP] a64_simd_crypto: " tool " not found")) 0))
       (t (sh/with-temp-dir "a64_simd_crypto"
            (lambda ((dir str)) -> i64
-             (let ((nat (native-suite dir)))
+             (let ((nat (cat (native-suite dir) (cat "\n" (ecc-native dir)))))
                ;; Without QEMU every line is a [SKIP] line, so that the run cannot look like a pass of the AArch64 part.
                (if (null qemu) (progn (print (cat "[SKIP] a64_simd_crypto: qemu-aarch64 not found; native part: " nat)) 0)
-                 (progn (print nat) (suite qemu dir))))))))))
+                 (progn (print nat) (ecc-suite qemu dir) (suite qemu dir))))))))))
