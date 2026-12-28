@@ -1,0 +1,144 @@
+#!/usr/bin/env alien-run
+;;; tests/os/hal/run_os_hal_all.aln -- parallel runner of the HW-HAL suites (make test-os-hal)
+;;;
+;;; Runs three stages from the repository root and stops at the first one with a failure:
+;;;   1. The pure --caps none build of every HAL module, hal_types.aln with --strict-types too.
+;;;   2. The independent HAL suites and the benchmark --check, longest first.
+;;;   3. The modularity suite, which runs its own pool of probe builds.
+;;; Stages 1 and 2 use one sh/run-parallel pool each. Every job is reported in list order with its exit status and
+;;; output, also after a timeout; a nonzero status or a missing result fails the run. The lists are fixed here, so no
+;;; variable can drop a check. Limits of 300 s, 900 s and 3600 s apply when a timeout tool exists.
+;;; Usage: run_os_hal_all.aln [--jobs N] [--require-a64-user] [--require-a64-link]
+;;; N (default $OS_HAL_JOBS, else 4) is a positive integer, clamped to 64 (sh/run-parallel uses at most 16 workers). The
+;;; --require flags go to the AArch64 capstone suite. Any other argument is an error.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Modules that must build with --caps none.
+(def- pure-modules () -> (list str)
+  (list "lib/os/hal_mods/hal_types.aln" "lib/os/hal_mods/hal_leaf.aln" "lib/os/hal_mods/hal_core.aln"
+        "lib/os/hal_mods/hal_uart.aln" "lib/os/hal_mods/hal_gpio.aln" "lib/os/hal_mods/hal_spi.aln"
+        "lib/os/hal_mods/hal_i2c.aln" "lib/os/hal_mods/hal_dma.aln" "lib/os/hal_mods/hal_spinor.aln"
+        "lib/os/hal_mods/hal_spinand.aln" "lib/os/hal_mods/hal_sim_bus.aln" "lib/os/hal_mods/hal_fdt.aln"
+        "lib/os/hal_mods/hal_acpi.aln" "lib/os/hal_mods/hal_pci.aln" "lib/os/hal_mods/hal_iommu.aln"
+        "lib/os/hal_mods/hal_sim_plat.aln" "lib/os/hal_mods/hal_gic.aln" "lib/os/hal_mods/hal_psci.aln"
+        "lib/os/hal_mods/hal_tpm.aln" "lib/os/hal_mods/hal_otp.aln" "lib/os/hal_mods/hal_stage1.aln"
+        "lib/os/hal_mods/hal_rot_drv.aln" "lib/os/time.aln" "lib/os/time_auth.aln" "lib/os/rng.aln" "lib/os/power.aln"
+        "lib/os/power_xn.aln" "lib/os/hal_mods/hal_flash_ro.aln" "lib/os/hal_mods/hal_flash.aln"
+        "lib/os/hal_mods/hal_sim_flash.aln" "lib/os/hal_mods/hal_nvme.aln" "lib/os/hal_mods/hal_sim_dev.aln"
+        "lib/os/hal_mods/hal_xhci.aln" "lib/os/hal_mods/hal_hid.aln" "lib/os/hal_mods/hal_inputd.aln"
+        "lib/os/hal_mods/hal_sensor.aln"))
+
+;; Independent suites, longest first, so the pool starts with the slow ones.
+(def- suites () -> (list str)
+  (list "tests/os/hal/run_alienhal_bus_test.aln" "tests/os/hal/run_os_hal_capstone_a64_test.aln"
+        "bench/alien_os/alienhal_bench.aln" "tests/os/hal/run_os_hal_leaf_test.aln"
+        "tests/os/hal/run_alienhal_brokers_test.aln" "tests/os/hal/run_alienhal_integration_test.aln"
+        "tests/os/hal/run_alienhal_auth_rng_test.aln" "tests/os/hal/run_alienhal_drivers_test.aln"
+        "tests/os/hal/run_alienhal_platform_test.aln" "tests/os/hal/run_alienhal_flash_test.aln"
+        "tests/os/hal/run_os_hal_freestanding_t0_test.aln" "tests/os/hal/run_alienhal_rot_test.aln"
+        "tests/os/hal/run_os_hal_core_test.aln"))
+
+;; The suite of stage 3.
+(def- modularity-suite () -> str
+  "tests/os/hal/run_os_hal_modularity_test.aln")
+
+;; Build command of pure module m writing binary out.
+(def- module-argv ((m str) (out str)) -> (list str)
+  (append (list "build/alien" "--caps" "none")
+          (if (equal m "lib/os/hal_mods/hal_types.aln") (list "--strict-types") nil)
+          (list "--lib-dir" "lib" "--file" m "--bin" out)))
+
+;; Run command of suite p; a64 holds the flags of the AArch64 capstone suite.
+(def- suite-argv ((p str) (a64 (list str))) -> (list str)
+  (let ((base (list "build/alien-run" "--lib-dir" "lib")))
+    (cond ((equal p "bench/alien_os/alienhal_bench.aln") (append base (list p "--check")))
+          ((or (equal p "tests/os/hal/run_os_hal_leaf_test.aln") (equal p "tests/os/hal/run_os_hal_core_test.aln"))
+           (append base (list p)))
+          ((equal p "tests/os/hal/run_os_hal_capstone_a64_test.aln") (append base (list "--lib-dir" "tests/os" p) a64))
+          (t (append base (list "--lib-dir" "tests/os" p))))))
+
+;; sh/run-parallel specs of stage 1, with the list index as id and one binary per index in tmp.
+(def- module-specs ((ms (list str)) (tmp str) (env (list any)) (secs any) (i i64) (acc (list any))) -> (list any)
+  (if (null ms) (reverse acc)
+    (module-specs (cdr ms) tmp env secs (fx+ i 1)
+                  (cons (vec i (module-argv (car ms) (sh/path-join tmp (cat "os_" (str i) ".bin"))) env nil secs) acc))))
+
+;; sh/run-parallel specs of stage 2, with the list index as id.
+(def- suite-specs ((ps (list str)) (a64 (list str)) (env (list any)) (secs any) (i i64) (acc (list any))) -> (list any)
+  (if (null ps) (reverse acc)
+    (suite-specs (cdr ps) a64 env secs (fx+ i 1) (cons (vec i (suite-argv (car ps) a64) env nil secs) acc))))
+
+;; Text x without its final newline, which print and print-err add back.
+(def- chomp ((x str)) -> str
+  (if (s/ends-with x "\n") (sub x 0 (fx- (len x) 1)) x))
+
+;; Report one job: its header and captured stdout go to stdout, its captured stderr to stderr. True iff rc is 0.
+(def- report-one ((path str) (rc str) (out str) (err str)) -> bool !io
+  (progn (print (cat "=== [test-os-hal] " path " (rc=" rc ") ==="))
+         (if (not (equal out "")) (print (chomp out)))
+         (if (not (equal err "")) (print-err (chomp err)))
+         (equal rc "0")))
+
+;; Pool results rs keyed by list index.
+(def- by-index ((rs (list any)) (m (map i64 any))) -> (map i64 any)
+  (if (null rs) m (by-index (cdr rs) (put m (at (car rs) 0) (car rs)))))
+
+;; Report every path from index i in list order; true iff each has a result with status 0.
+(def- report-all ((paths (list str)) (rs (map i64 any)) (i i64) (ok bool)) -> bool !io
+  (if (null paths) ok
+    (let ((good (if (has rs i)
+                  (let ((r (get rs i))) (report-one (car paths) (str (at r 1)) (at r 2) (at r 3)))
+                  (report-one (car paths) "missing" "" ""))))
+      (report-all (cdr paths) rs (fx+ i 1) (and ok good)))))
+
+;; Run stage 3 with jobs workers and report it.
+(def- run-modularity ((jobs i64) (timed bool)) -> bool (!io !fs-ro !exec)
+  (let* ((p (modularity-suite)) (argv (append (suite-argv p nil) (list "--jobs" (str jobs))))
+         (r (if timed (sh/exec-timeout 3600 nil argv "") (sh/exec-cmd argv ""))))
+    (report-one p (str (at r 0)) (at r 1) (at r 2))))
+
+;; Run the stages in order until one fails: "" when all pass, else which failed and which did not run. More than one job
+;; already fills the CPUs, so each compiler then runs single-threaded unless the caller sets ALIEN_POOL_MAX_WORKERS, even
+;; to an empty string.
+(def- run-stages ((jobs i64) (a64 (list str))) -> str (!io !fs-ro !exec !actors !try)
+  (let* ((timed (not (null (sh/find-timeout))))
+         (env (if (and (fx> jobs 1) (null (sh/getenv "ALIEN_POOL_MAX_WORKERS")))
+                (list (cons "ALIEN_POOL_MAX_WORKERS" "1"))
+                nil)))
+    (cond ((not (sh/with-temp-dir "alien-hal-pure"
+                  (lambda ((tmp str)) -> bool
+                    (let ((specs (module-specs (pure-modules) tmp env (if timed 300 nil) 0 nil)))
+                      (report-all (pure-modules) (by-index (sh/run-parallel jobs specs) (map)) 0 t)))))
+           "stage 1 (modules) failed; stages 2 (suites) and 3 (modularity) not run")
+          ((not (let ((specs (suite-specs (suites) a64 env (if timed 900 nil) 0 nil)))
+                  (report-all (suites) (by-index (sh/run-parallel jobs specs) (map)) 0 t)))
+           "stage 2 (suites) failed; stage 3 (modularity) not run")
+          ((not (run-modularity jobs timed)) "stage 3 (modularity) failed")
+          (t ""))))
+
+;; Parse args into (vec error jobs-text a64-flags), with error "" when every argument is known.
+(def- parse-args ((args (list str)) (jobs str) (a64 (list str))) -> (vec any)
+  (cond ((null args) (vec "" jobs (reverse a64)))
+        ((equal (car args) "--jobs")
+         (if (or (null (cdr args)) (null (s/parse-pos-int (car (cdr args)))))
+           (vec "--jobs needs a positive integer" "" nil)
+           (parse-args (cdr (cdr args)) (car (cdr args)) a64)))
+        ((or (equal (car args) "--require-a64-user") (equal (car args) "--require-a64-link"))
+         (parse-args (cdr args) jobs (cons (car args) a64)))
+        (t (vec (cat "unknown argument: " (car args)) "" nil))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((p (parse-args (cdr (sys-argv)) "" nil)) (env-jobs (sh/getenv-or "OS_HAL_JOBS" ""))
+         (text (cond ((not (equal (at p 1) "")) (at p 1)) ((equal env-jobs "") "4") (t env-jobs)))
+         (n (s/parse-pos-int text)))
+    (cond ((not (equal (at p 0) "")) (progn (print-err (cat "[FAIL] run_os_hal_all: " (at p 0))) 1))
+          ((null n) (progn (print-err "[FAIL] run_os_hal_all: OS_HAL_JOBS must be a positive integer") 1))
+          (t (let ((bad (run-stages (if (> n 64) 64 n) (at p 2))))
+               (if (equal bad "")
+                 (progn (print (cat "[PASS] run_os_hal_all: " (str (length (pure-modules))) " modules, "
+                                    (str (length (suites))) " suites and the modularity suite"))
+                        0)
+                 (progn (print-err (cat "[FAIL] run_os_hal_all: " bad)) 1)))))))

@@ -22,7 +22,8 @@
 ;;;   6. The zero-crypto-edit check against origin/main ([SKIP] without git or origin/main), auditing each commit
 ;;;      and the dirty tree separately, including discarded merge-parent changes and both rename endpoints.
 ;;;      Separate crypto commits rely on Tier-3 review in check_pre_push.aln. AlienFS also provides strict branch auditing.
-;;; Usage: run_os_hal_modularity_test.aln [--no-build] (skips the builds of item 5).
+;;; Usage: run_os_hal_modularity_test.aln [--no-build] [--jobs N]. --no-build skips the builds of item 5; at most N of
+;;; them run at a time (default $OS_HAL_JOBS, else 4; a positive integer, clamped to 64).
 
 (import devtools.mod_path :as mp)
 (import str :as s)
@@ -660,11 +661,11 @@
 ;; 5. Linked deltas (build_hal.aln) and 6. zero-crypto-edit check
 ;; ---------------------------------------------------------------------------
 
-;; Run build_hal.aln over every manifest and check its report.
-(def- test-build ((root str)) -> (list (pair str bool)) (!io !fs-ro !exec)
+;; Run build_hal.aln over every manifest with jobs workers and check its report.
+(def- test-build ((root str) (jobs i64)) -> (list (pair str bool)) (!io !fs-ro !exec)
   (let* ((ar (sh/path-join root "build/alien-run"))
          (r (sh/exec-cmd (list ar "--lib-dir" (sh/path-join root "lib") (sh/path-join root "examples/alien_os/hal/build_hal.aln")
-                               "--root" root)
+                               "--root" root "--jobs" (str jobs))
                          ""))
          (out (at r 1)))
     (print out)
@@ -809,21 +810,43 @@
          (copy-mods root lib (cdr ms)))
         (t nil)))
 
-;; Run build_hal on a scratch root: (vec exit stdout).
-(def- scratch-build ((root str) (dir str)) -> (vec any) (!exec)
-  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                              (sh/path-join root "examples/alien_os/hal/build_hal.aln") "--root" dir "--manifest"
-                              (sh/path-join dir "manifest.aln"))
-                        "")))
-    (vec (at r 0) (at r 1))))
+;; sh/run-parallel spec running build_hal with one job on scratch root dir, with id mode, environment env and time
+;; limit secs. Its temp files go under dir, so removing dir also cleans up after a run that was killed at the limit.
+(def- scratch-spec ((root str) (dir str) (mode i64) (env any) (secs any)) -> any
+  (vec mode
+       (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+             (sh/path-join root "examples/alien_os/hal/build_hal.aln") "--root" dir "--manifest"
+             (sh/path-join dir "manifest.aln") "--jobs" "1")
+       (cons (cons "TMPDIR" dir) env) nil secs))
 
-;; Build a fresh scratch root of mode and remove it: (vec exit stdout), or exit 0 and "" when it cannot be set up.
-(def- mode-build ((root str) (mode i64)) -> (vec any) (!fs !fs-ro !exec)
-  (let ((d (sh/mktemp-dir "alien-hal-sym")))
-    (if (null d) (vec 0 "")
-      (let ((r (if (scratch-root root d mode) (scratch-build root d) (vec 0 ""))))
-        (sh/rm-rf d)
-        r))))
+;; Prepare a scratch root for each mode with prep, run build_hal on them with at most jobs at a time and remove them all:
+;; (vec created prepared results), where results maps a mode to (vec exit stdout). A root that cannot be prepared is
+;; not run and has exit 0 and "", which satisfies no expected failure. More than one job already fills the CPUs, so each
+;; compiler then runs single-threaded unless the caller sets ALIEN_POOL_MAX_WORKERS.
+(def- scratch-builds ((root str) (jobs i64) (prefix str) (modes (list i64)) (prep (fn (str i64) bool (!fs !fs-ro !exec))))
+    -> (vec any) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((secs (if (null (sh/find-timeout)) nil 900))
+         (env (if (and (fx> jobs 1) (null (sh/getenv "ALIEN_POOL_MAX_WORKERS"))) (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) nil))
+         (r (xa-try (lambda ()
+              (sh/with-temp-dir prefix
+                (lambda ((tmp str))
+                  (let ((st (scratch-specs root tmp modes prep env secs t nil (map))))
+                    (vec t (at st 0) (scratch-results (sh/run-parallel jobs (at st 1)) (at st 2))))))))))
+    (if (eq (at r 0) 'ok) (at r 1)
+      (progn (print-err (cat "[FAIL] " prefix ": " (str (at r 1)))) (vec nil nil (map))))))
+
+;; Loop of scratch-builds over modes: (vec all-prepared specs default-results).
+(def- scratch-specs ((root str) (tmp str) (modes (list i64)) (prep (fn (str i64) bool (!fs !fs-ro !exec))) (env any)
+                     (secs any) (ok bool) (specs (list any)) (res (map i64 any)))
+    -> (vec any) (!fs !fs-ro !exec)
+  (if (null modes) (vec ok (reverse specs) res)
+    (let* ((mode (car modes)) (d (sh/path-join tmp (cat "m" (str mode)))) (good (and (sh/mkdir-p d) (funcall prep d mode))))
+      (scratch-specs root tmp (cdr modes) prep env secs (and ok good)
+                     (if good (cons (scratch-spec root d mode env secs) specs) specs) (put res mode (vec 0 ""))))))
+
+;; Record each pool result as (vec exit stdout) under its mode.
+(def- scratch-results ((rs (list any)) (res (map i64 any))) -> (map i64 any)
+  (if (null rs) res (scratch-results (cdr rs) (put res (at (car rs) 0) (vec (at (car rs) 1) (at (car rs) 2))))))
 
 ;; True iff scratch build r exited nonzero with exactly n failures.
 (def- failed-n ((r (vec any)) (n i64)) -> bool
@@ -848,22 +871,16 @@
 ;; Artifact audit fixture (review A M4): forbidden code inside an allowed module fails the build driver on native and
 ;; wasm32-web artifacts, a profile that builds natively but not for wasm32-web fails while the empty wasm probe
 ;; builds, and the same tree with a read-only module passes.
-(def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let ((d1 (sh/mktemp-dir "alien-hal-sym")) (d2 (sh/mktemp-dir "alien-hal-sym"))
-        (d3 (sh/mktemp-dir "alien-hal-sym")) (d4 (sh/mktemp-dir "alien-hal-sym"))
-        (d5 (sh/mktemp-dir "alien-hal-sym")) (d6 (sh/mktemp-dir "alien-hal-sym"))
-        (d7 (sh/mktemp-dir "alien-hal-sym")))
-    (if (or (null d1) (null d2) (null d3) (null d4) (null d5) (null d6) (null d7)) (list (ck "scratch dirs" nil))
-      (let* ((ok (and (scratch-root root d1 1) (scratch-root root d2 0) (scratch-root root d3 2)
-                      (scratch-root root d4 3) (scratch-root root d5 4) (scratch-root root d6 5)
-                      (scratch-root root d7 6)))
-             (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3))
-             (ms (scratch-build root d4)) (lam (scratch-build root d5)) (t1p (scratch-build root d6))
-             (aff (scratch-build root d7)) (o2s (mode-build root 7)) (wss (mode-build root 8)) (o1s (mode-build root 9))
-             (bs (mode-build root 10)) (part (mode-build root 11)) (oa (mode-build root 12)) (dn (mode-build root 13))
-             (o2f (mode-build root 14)) (o2t (mode-build root 15))
+(def- test-sym-audit ((root str) (jobs i64)) -> (list (pair str bool)) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((sb (scratch-builds root jobs "alien-hal-sym" (list 1 0 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+                             (lambda ((d str) (mode i64)) -> bool (scratch-root root d mode))))
+         (rs (at sb 2)))
+    (if (not (at sb 0)) (list (ck "scratch dirs" nil))
+      (let* ((ok (at sb 1))
+             (bad (get rs 1)) (good (get rs 0)) (wx (get rs 2)) (ms (get rs 3)) (lam (get rs 4)) (t1p (get rs 5))
+             (aff (get rs 6)) (o2s (get rs 7)) (wss (get rs 8)) (o1s (get rs 9)) (bs (get rs 10)) (part (get rs 11))
+             (oa (get rs 12)) (dn (get rs 13)) (o2f (get rs 14)) (o2t (get rs 15))
              (wasm-ok (s/contains (at good 1) "[SYMS] T0S wasm32-web probe")))
-        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5) (sh/rm-rf d6) (sh/rm-rf d7)
         (if (not wasm-ok) (print "[SKIP] symbol audit fixture wasm32-web legs: toolchain cannot build wasm32-web"))
         (list (ck "scratch roots" ok)
               (ck "erase inside an allowed module fails" (and (not (fx= (at bad 0) 0)) (s/contains (at bad 1) "native probe linked symbols: forbidden os.hal_spinor/flash-erase")))
@@ -1056,16 +1073,16 @@
          (fx= (at (sh/exec-cmd (list "chmod" "+x" fake) "") 0) 0))))
 
 ;; Verify build_hal fails cleanly (without OOB crashes or loops) on truncated ELF64 and truncated/overlong-LEB Wasm32.
-(def- test-malformed-artifacts ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let ((d1 (sh/mktemp-dir "alien-hal-mal")) (d2 (sh/mktemp-dir "alien-hal-mal")) (d3 (sh/mktemp-dir "alien-hal-mal")))
-    (if (or (null d1) (null d2) (null d3)) (list (ck "malformed artifact scratch dirs" nil))
-      (let* ((ok1 (mk-malformed-root root d1 (trunc-elf-oct) "\\000asm\\001\\000\\000\\000\\012\\200"))
-             (ok2 (mk-malformed-root root d2 (trunc-elf-oct)
-                                     "\\000asm\\001\\000\\000\\000\\012\\200\\200\\200\\200\\200\\200\\200\\200\\200\\001"))
-             (ok3 (mk-malformed-root root d3 (wrap-bss-elf-oct) "\\000asm\\001\\000\\000\\000\\012\\200"))
-             (r1 (scratch-build root d1)) (r2 (scratch-build root d2)) (r3 (scratch-build root d3)))
-        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3)
-        (list (ck "malformed artifact scratch fixtures" (and ok1 ok2 ok3))
+(def- test-malformed-artifacts ((root str) (jobs i64)) -> (list (pair str bool)) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((sb (scratch-builds root jobs "alien-hal-mal" (list 1 2 3)
+               (lambda ((d str) (mode i64)) -> bool
+                 (mk-malformed-root root d (if (fx= mode 3) (wrap-bss-elf-oct) (trunc-elf-oct))
+                                    (if (fx= mode 2) "\\000asm\\001\\000\\000\\000\\012\\200\\200\\200\\200\\200\\200\\200\\200\\200\\001"
+                                      "\\000asm\\001\\000\\000\\000\\012\\200")))))
+         (rs (at sb 2)))
+    (if (not (at sb 0)) (list (ck "malformed artifact scratch dirs" nil))
+      (let ((r1 (get rs 1)) (r2 (get rs 2)) (r3 (get rs 3)))
+        (list (ck "malformed artifact scratch fixtures" (at sb 1))
               (ck "ELF64 section-size sum past 2^60 - 1 fails closed"
                   (and (not (fx= (at r3 0) 0)) (s/contains (at r3 1) "[FAIL] T0M native probe: malformed ELF64 artifact")))
               (ck "truncated ELF64 fails cleanly without OOB crash"
@@ -1075,9 +1092,26 @@
               (ck "overlong Wasm LEB128 fails cleanly without wraparound"
                   (and (not (fx= (at r2 0) 0)) (s/contains (at r2 1) "[FAIL] T0M wasm32-web probe: malformed Wasm artifact"))))))))
 
-;; CLI entrypoint: --no-build skips the linked-delta builds.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+;; Element of args after the first flag, or "".
+(def- arg-after ((args (list any)) (flag str)) -> str
+  (cond ((or (null args) (null (cdr args))) "") ((equal (car args) flag) (car (cdr args))) (t (arg-after (cdr args) flag))))
+
+;; Worker count from --jobs, else OS_HAL_JOBS, else 4, clamped to 1..64; 0 unless it is a positive decimal integer.
+(def- jobs-arg ((args (list any))) -> i64 !exec
+  (let* ((x (if (mem "--jobs" args) (arg-after args "--jobs") (sh/getenv-or "OS_HAL_JOBS" "")))
+         (v (if (and (equal x "") (not (mem "--jobs" args))) 4 (s/parse-pos-int x))))
+    (cond ((null v) 0) ((> v 64) 64) (t v))))
+
+;; CLI entrypoint: rejects an invalid worker count, else runs every section.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (jobs (jobs-arg args)))
+    (if (fx< jobs 1)
+      (progn (print-err "[FAIL] run_os_hal_modularity_test: --jobs / OS_HAL_JOBS must be a positive integer") 1)
+      (run-sections args jobs))))
+
+;; Run and tally every section; --no-build skips the linked-delta builds.
+(def- run-sections ((args (list any)) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (src (load-sources root))
          (rs (list (section "manifest schema" (test-schema))
                    (section "module imports, caps and pending status" (test-modules root))
@@ -1085,11 +1119,11 @@
                    (section "profile closures" (test-closures src))
                    (section "forbidden-import probes" (test-probes src))
                    (if (mem "--no-build" args) (progn (print "[SKIP] linked deltas: --no-build") (vec 0 0))
-                     (section "linked deltas (build_hal)" (test-build root)))
+                     (section "linked deltas (build_hal)" (test-build root jobs)))
                    (if (mem "--no-build" args) (progn (print "[SKIP] symbol audit fixture: --no-build") (vec 0 0))
-                     (section "symbol audit fixture" (test-sym-audit root)))
+                     (section "symbol audit fixture" (test-sym-audit root jobs)))
                    (if (mem "--no-build" args) (progn (print "[SKIP] malformed artifact fixture: --no-build") (vec 0 0))
-                     (section "malformed artifact fixture" (test-malformed-artifacts root)))
+                     (section "malformed artifact fixture" (test-malformed-artifacts root jobs)))
                    (section "zero-crypto-edit" (test-crypto-edits root))))
          (n (sum-at rs 0 0)) (f (sum-at rs 1 0)))
     (print (cat "OS_HAL_MODULARITY_CHECKS=" (str n) " FAILURES=" (str f)))

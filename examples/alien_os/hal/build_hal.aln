@@ -19,7 +19,12 @@
 ;;; Roots owned by later tracks (or waiting for D4a) are pending and listed with [SKIP]; a profile with no root on
 ;;; disk is skipped. Worst-case stack has no static analyzer in the toolchain and is reported [SKIP].
 ;;; Each module track appends its emitter shard below the marker in the shared append window.
-;;; Usage: build_hal.aln [--root DIR] [--manifest FILE] [--profile NAME] [--no-wasm]
+;;; With N > 1 jobs the distinct probes are built up front by a bounded pool, in two phases because the system
+;;; baselines depend on what the profile probes link; the report pass then runs in manifest order from the same memo,
+;;; so its text does not depend on N. A probe that fails or times out in the pool is not kept: the report pass builds it
+;;; again without a time limit. Temp paths are mapped out of the debug info, so one tree always gives the same digests.
+;;; Usage: build_hal.aln [--root DIR] [--manifest FILE] [--profile NAME] [--no-wasm] [--jobs N]
+;;; N (default $OS_HAL_JOBS, else 4) is a positive integer, clamped to 64 (sh/run-parallel uses at most 16 workers).
 ;;; Exit status 0 iff every existing closure builds natively, wasm32-web profiles build where the toolchain works,
 ;;; and every artifact passes its audit.
 
@@ -350,19 +355,45 @@
         ((equal target "native -O2") (list "-O2" "-g" "--no-shake"))
         (t (list "--target" "wasm32-web" "--no-shake"))))
 
+;; Memo key of the probe build of source text src for target.
+(def- memo-key ((target str) (src str)) -> str
+  (cat target "\n" src))
+
+;; Probe file name of a memo key. It depends on the key alone, so compiler messages naming it are the same in every run.
+(def- probe-file ((key str)) -> str
+  (cat "probe_" (sub (hex (sha256 key)) 0 16) ".aln"))
+
+;; Artifact name of probe file f for target.
+(def- probe-out ((f str) (target str)) -> str
+  (cat f (if (s/starts-with target "native") ".o" ".wasm")))
+
+;; Compiler command building probe file f of the working directory for target; root must be absolute. Native debug info
+;; names the file "probe" and the directory ".". Both maps are relative, since a map splits at its first "=" and the
+;; temp path may hold one.
+(def- probe-argv ((root str) (f str) (target str)) -> (list any)
+  (append (list (sh/path-join root "build/alien"))
+          (target-flags target)
+          (if (s/starts-with target "native") (list "--debug-prefix-map" (cat f "=probe") "--debug-prefix-map" ".=.") nil)
+          (list "--no-macro-cache" "--lib-dir" (sh/path-join root "lib") "--file" f "--out-obj" (probe-out f target))))
+
+;; Memo value of a finished probe build: (vec ok artifact-bytes error-text).
+(def- probe-result ((rc i64) (out str) (msg str)) -> any !fs-ro
+  (if (and (fx= rc 0) (sh/file-p out)) (vec t (read-file out) "") (vec nil "" msg)))
+
+;; Environment of a probe build: TMPDIR made absolute when set, since the compiler runs in the probe directory.
+(def- probe-env () -> (list any) (!fs-ro !exec)
+  (let* ((d (sh/getenv-or "TMPDIR" "")) (abs (if (equal d "") nil (sh/abs-path d))))
+    (if (null abs) nil (list (cons "TMPDIR" abs)))))
+
 ;; Build probe source text src for target ("native", "native -O2" or "wasm32-web") in dir, memoized in memo by
 ;; target and text: (vec (vec ok artifact-bytes error-text) memo').
 (def- build ((root str) (dir str) (src str) (target str) (memo (map str any))) -> (vec any) (!fs-ro !fs !exec)
-  (let ((key (cat target "\n" src)))
+  (let ((key (memo-key target src)))
     (if (has memo key) (vec (get memo key) memo)
-      (let* ((f (cat dir "/probe" (str (len memo)) ".aln"))
-             (out (cat f (if (s/starts-with target "native") ".o" ".wasm")))
-             (_ (write-file f src))
-             (argv (append (list (sh/path-join root "build/alien"))
-                           (target-flags target)
-                           (list "--no-macro-cache" "--lib-dir" (sh/path-join root "lib") "--file" f "--out-obj" out)))
-             (r (sh/exec-cmd argv ""))
-             (v (if (and (fx= (at r 0) 0) (sh/file-p out)) (vec t (read-file out) "") (vec nil "" (cat (at r 1) (at r 2))))))
+      (let* ((f (probe-file key))
+             (_ (write-file (sh/path-join dir f) src))
+             (r (sh/exec-in-dir dir (probe-env) (probe-argv root f target) ""))
+             (v (probe-result (at r 0) (sh/path-join dir (probe-out f target)) (cat (at r 1) (at r 2)))))
         (vec v (put memo key v))))))
 
 ;; Signed delta string of a over b.
@@ -430,7 +461,7 @@
                   (allow (list any)) (deny (list any)) (syms (list any)) (memo (map str any)))
     -> (vec any) (!io !fs-ro !fs !exec)
   (let* ((r2 (build root dir (probe-src have) "native" memo)) (b2 (at r2 0))
-         (names (if (at b2 0) (elf-syms (at b2 1)) nil)) (reached (non-hal (keep-in (modules-of names (map) nil) (seen-set sys (map)) nil) nil))
+         (names (if (at b2 0) (elf-syms (at b2 1)) nil)) (reached (reached-sys names sys))
          (r1 (build root dir (probe-src reached) "native" (at r2 1))) (b1 (at r1 0))
          (r0 (build root dir (probe-src nil) "native" (at r1 1))) (b0 (at r0 0)) (m3 (at r0 1)))
     (if (not (and (at b0 0) (at b1 0) (at b2 0)))
@@ -448,6 +479,10 @@
                         " | artifact sha256=" (hex (sha256 (at b2 1)))))
             (print (cat "[SKIP] " name " native worst-case stack: no static stack analyzer in the toolchain"))
             (vec (fx+ (if (and clean base) 0 1) (at o2 0)) (at o2 1) reached)))))))
+
+;; The non-HAL modules of sys that own a symbol of names.
+(def- reached-sys ((names (list any)) (sys (list any))) -> (list any)
+  (non-hal (keep-in (modules-of names (map) nil) (seen-set sys (map)) nil) nil))
 
 ;; Members of ms that are not HW-HAL modules (os.hal_* and os.dev*), the system part of a closure.
 (def- non-hal ((ms (list any)) (acc (list any))) -> (list any)
@@ -528,30 +563,120 @@
         (t (let ((r (run-profile root ps (car (car xs)) wasm dir memo)))
              (run-all root ps (cdr xs) only wasm dir (at r 1) (fx+ fails (at r 0)))))))
 
+;; ---------------------------------------------------------------------------
+;; Parallel pre-warm of the probe memo
+;; ---------------------------------------------------------------------------
+
+;; Probe inputs (vec have sys wasm) of every selected profile with a root on disk, last manifest row first (the later
+;; rows have the larger closures, so the pool starts with them).
+(def- warm-plans ((root str) (ps (list any)) (xs (list any)) (only str) (wasm bool) (acc (list any))) -> (list any) (!fs-ro !exec)
+  (if (null xs) acc
+    (let* ((name (car (car xs)))
+           (have (if (or (equal only "") (equal only name)) (on-disk root (eff name ps 4 0) t nil) nil)))
+      (warm-plans root ps (cdr xs) only wasm
+                  (if (null have) acc
+                    (cons (vec have (eff name ps 5 0) (and wasm (mem "wasm32-web" (at-l (car xs) 9)))) acc))))))
+
+;; Add the probe of modules ms for target to st = (vec seen-keys reversed-probes) unless its key was seen.
+(def- add-probe ((st (vec any)) (target str) (ms (list any))) -> (vec any)
+  (let* ((src (probe-src ms)) (key (memo-key target src)))
+    (if (has (at st 0) key) st (vec (put (at st 0) key t) (cons (vec target src) (at st 1))))))
+
+;; add-probe over the profile probes of plans for target (wasm32-web only where the profile builds it).
+(def- add-have ((st (vec any)) (plans (list any)) (target str)) -> (vec any)
+  (cond ((null plans) st)
+        ((and (equal target "wasm32-web") (not (at (car plans) 2))) (add-have st (cdr plans) target))
+        (t (add-have (add-probe st target (at (car plans) 0)) (cdr plans) target))))
+
+;; True iff some plan builds for wasm32-web.
+(def- any-wasm ((plans (list any))) -> bool
+  (cond ((null plans) nil) ((at (car plans) 2) t) (t (any-wasm (cdr plans)))))
+
+;; Phase 1 probes: every profile probe (slowest target first) and the empty probe of each target.
+(def- phase1 ((plans (list any))) -> (list any)
+  (let* ((st (add-have (add-have (add-have (vec (map) nil) plans "native -O2") plans "wasm32-web") plans "native"))
+         (st (if (null plans) st (add-probe st "native" nil)))
+         (st (if (any-wasm plans) (add-probe st "wasm32-web" nil) st)))
+    (reverse (at st 1))))
+
+;; Phase 2 probes: the system baselines of the modules each native profile probe in memo links, as in native-leg.
+(def- phase2 ((plans (list any)) (memo (map str any)) (st (vec any))) -> (list any)
+  (if (null plans) (reverse (at st 1))
+    (let* ((p (car plans)) (b (get-or memo (memo-key "native" (probe-src (at p 0))) (vec nil "" ""))))
+      (phase2 (cdr plans) memo
+              (if (not (at b 0)) st
+                (let* ((ms (reached-sys (elf-syms (at b 1)) (at p 1))) (st1 (add-probe st "native" ms)))
+                  (if (at p 2) (add-probe st1 "wasm32-web" ms) st1)))))))
+
+;; Write each probe to its own file in dir: the sh/run-parallel specs, which run in dir with environment env, with id
+;; (vec key artifact-path).
+(def- probe-specs ((root str) (dir str) (probes (list any)) (env (list any)) (secs any) (acc (list any))) -> (list any) !fs
+  (if (null probes) (reverse acc)
+    (let* ((target (at (car probes) 0)) (src (at (car probes) 1)) (key (memo-key target src)) (f (probe-file key))
+           (_ (write-file (sh/path-join dir f) src)))
+      (probe-specs root dir (cdr probes) env secs
+                   (cons (vec (vec key (sh/path-join dir (probe-out f target))) (probe-argv root f target) env dir secs)
+                         acc)))))
+
+;; Add the successful pool results of rs to memo. A failed or timed out probe stays out, so the report pass builds it
+;; again exactly as with one job: a pool timeout can neither fail a probe nor turn a wasm32-web audit into [SKIP].
+(def- absorb ((rs (list any)) (memo (map str any))) -> (map str any) !fs-ro
+  (if (null rs) memo
+    (let* ((r (car rs)) (id (at r 0)) (v (probe-result (at r 1) (at id 1) "")))
+      (absorb (cdr rs) (if (at v 0) (put memo (at id 0) v) memo)))))
+
+;; Build probes in dir with at most jobs at a time into memo; each is limited to 300 s when a timeout tool exists. The
+;; pool already fills the CPUs, so each compiler runs single-threaded (same bytes, less CPU and memory) unless the
+;; caller sets ALIEN_POOL_MAX_WORKERS.
+(def- warm ((root str) (dir str) (jobs i64) (probes (list any)) (memo (map str any))) -> (map str any)
+    (!io !fs-ro !fs !exec !actors !try)
+  (let ((env (append (if (null (sh/getenv "ALIEN_POOL_MAX_WORKERS")) (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) nil)
+                     (probe-env))))
+    (absorb (sh/run-parallel jobs (probe-specs root dir probes env (if (null (sh/find-timeout)) nil 300) nil)) memo)))
+
+;; Probe memo for the selected profiles: empty with one job (the report pass then builds in order), else both phases,
+;; in a directory of their own so that no file is shared with the report pass.
+(def- warm-memo ((root str) (ps (list any)) (only str) (wasm bool) (dir str) (jobs i64)) -> (map str any)
+    (!io !fs-ro !fs !exec !actors !try)
+  (let ((pool (sh/path-join dir "pool")))
+    (if (or (fx<= jobs 1) (not (sh/mkdir-p pool))) (map)
+      (let* ((plans (warm-plans root ps ps only wasm nil)) (m1 (warm root pool jobs (phase1 plans) (map))))
+        (warm root pool jobs (phase2 plans m1 (vec m1 nil)) m1)))))
+
 ;; Value following flag in args, or default.
 (def- arg-val ((args (list any)) (flag str) (default str)) -> str
   (cond ((or (null args) (null (cdr args))) default)
         ((equal (car args) flag) (car (cdr args)))
         (t (arg-val (cdr args) flag default))))
 
+;; Worker count of text x clamped to 1..64, or 0 unless x is a positive decimal integer.
+(def- parse-jobs ((x str)) -> i64
+  (let ((v (s/parse-pos-int x))) (cond ((null v) 0) ((> v 64) 64) (t v))))
+
+;; Worker count from --jobs, else OS_HAL_JOBS, else 4; 0 when the value given is invalid.
+(def- jobs-arg ((args (list any))) -> i64 !exec
+  (if (mem "--jobs" args) (parse-jobs (arg-val args "--jobs" ""))
+    (let ((e (sh/getenv-or "OS_HAL_JOBS" ""))) (if (equal e "") 4 (parse-jobs e)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Emitter shards (shared append window: ahal-3 hal_emit_bus, ahal-5 hal_emit_plat, ahal-6 hal_emit_drv)
 ;; ---------------------------------------------------------------------------
 
 ;; CLI entrypoint.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (cwd0 (sh/cwd))
-         (root (arg-val args "--root" (if (null cwd0) "." cwd0)))
+         (root0 (arg-val args "--root" (if (null cwd0) "." cwd0))) (abs (sh/abs-path root0)) (root (if (null abs) root0 abs))
          (mf (arg-val args "--manifest" (sh/path-join root "tests/os/hal/run_os_hal_modularity_test.aln")))
-         (only (arg-val args "--profile" "")) (wasm (not (mem "--no-wasm" args)))
+         (only (arg-val args "--profile" "")) (wasm (not (mem "--no-wasm" args))) (jobs (jobs-arg args))
          (ps (if (sh/file-p mf) (manifest-data (read-file mf) "hal-profiles") nil)))
-    (cond ((not (sh/file-p (sh/path-join root "build/alien")))
+    (cond ((fx< jobs 1) (progn (print-err "[FAIL] build_hal: --jobs / OS_HAL_JOBS must be a positive integer") 1))
+          ((not (sh/file-p (sh/path-join root "build/alien")))
            (progn (print-err (cat "[FAIL] build_hal: " root "/build/alien not found (run make first)")) 1))
           ((null ps) (progn (print-err (cat "[FAIL] build_hal: no hal-profiles manifest in " mf)) 1))
           ((and (not (equal only "")) (null (profile-row only ps)))
            (progn (print-err (cat "[FAIL] build_hal: unknown profile " only)) 1))
           (t (sh/with-temp-dir "alien-hal-build"
                (lambda ((tmp str)) -> i64
-                 (let ((f (run-all root ps ps only wasm tmp (map) 0)))
+                 (let ((f (run-all root ps ps only wasm tmp (warm-memo root ps only wasm tmp jobs) 0)))
                    (print (cat (if (fx= f 0) "[PASS]" "[FAIL]") " build_hal: " (str (length ps)) " manifests, " (str f) " failures"))
                    (if (fx= f 0) 0 1))))))))
