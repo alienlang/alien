@@ -3,12 +3,23 @@
 ;;; Every hot numeric inner loop of ext/ml/rt_aln lives behind this module, so a wider tier (v256 / v512) can
 ;;; replace a loop body here without touching a caller. The current tier is portable -O2 Alien.
 ;;;
+;;; -O2 vectorizes loops over packed vectors but not over raw addresses. GEMM and the exponential kernels therefore
+;;; move a block of operands into packed f64 vectors, compute there, and store the block back. Every element sees the
+;;; operations of the scalar loops in the same order, so the bits do not depend on the vector width or the path taken.
+;;;
 ;;; Calling convention:
 ;;;   - Buffers are raw host addresses (i64); n counts elements. No alignment is required.
 ;;;   - Destination first, then sources, then lengths (as rt-memcpy). GEMM and GEMV use the CBLAS order instead.
 ;;;   - n <= 0 touches no memory. Kernels never read or write past the n elements they were given.
-;;;   - Writers return 0. GEMM and GEMV return KERR-ARG (-1) for bad dimensions and KERR-OOM (-2) for a failed
-;;;     workspace allocation, in both cases before writing any output.
+;;;   - Writers return 0. GEMM and GEMV return KERR-ARG (-1) for bad dimensions before writing any output.
+;;;   - The GEMM workspace comes from malloc and is freed before the call returns. When malloc fails, GEMM computes the
+;;;     same bits without one, only slower.
+;;;   - Packed vectors live on the Alien heap: at most 12 KiB for a GEMM, 3.1 KiB for an exponential kernel and 4 KiB
+;;;     for the weight table of a long quantized dot. They sit in a with-arena scope, so a call leaves no garbage
+;;;     behind, and a kernel takes them all before it calls malloc or writes any output.
+;;;   - When ALIEN_MAX_HEAP caps the heap, no kernel makes a vector. The scalar loops give the same bits at the speed
+;;;     they always had, and a full heap can't stop them. No other cap can reach these kernels: --gc-max-heap doesn't
+;;;     apply to programs that call C.
 ;;;   - dst may equal a source for elementwise kernels. Partial overlap is not supported.
 ;;;
 ;;; Numerics: f32 inputs widen exactly to f64, arithmetic runs in f64, and each stored f32 is rounded once unless a
@@ -26,13 +37,21 @@
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
 
   ;; Names the active kernel tier; a wider tier changes only this string and the loop bodies below.
   (def simd-isa-caps () -> str "portable-o2")
   ;; Status for dimensions or strides that do not describe a valid operand.
   (def KERR-ARG () -> i64 -1)
-  ;; Status for a failed workspace allocation.
+  ;; Status for a failed workspace allocation. No kernel here returns it, since each can run without a workspace.
   (def KERR-OOM () -> i64 -2)
+
+  ;; True when ALIEN_MAX_HEAP is unset or 0. A program can fill a capped heap to its last bytes, and an error from a
+  ;; failed collection cannot be caught and survived, so only an uncapped heap may hold packed vectors. The lookup scans
+  ;; the environment, so callers test sizes first.
+  (def- heap-open? () -> bool !ffi
+    (let ((p (c-getenv "ALIEN_MAX_HEAP")))
+      (or (= p 0) (and (fx= (ffi-read-u8 p 0) 48) (fx= (ffi-read-u8 p 1) 0)))))
 
   ;; ---- Element access and loop generators ----
 
@@ -43,6 +62,9 @@
   (def- f32@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f32 p (fx+ (fx* i 4) (fx* k 4))))
   ;; Writes v to f32 element i + k of p, rounded to nearest even.
   (def- f32! ((p i64) (i i64) (k i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx+ (fx* i 4) (fx* k 4)) v) 0))
+  ;; Reads the f32 k elements past byte offset o of p. A loop that steps o itself needs one address per iteration, not
+  ;; one per lane.
+  (def- f32+ ((p i64) (o i64) (k i64)) -> f64 !ffi (ffi-read-f32 p (fx+ o (fx* k 4))))
   ;; Reads f64 element i + k of p.
   (def- f64@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f64 p (fx+ (fx* i 8) (fx* k 8))))
   ;; Writes v to f64 element i + k of p.
@@ -55,6 +77,10 @@
   (def- i32@ ((p i64) (i i64) (k i64)) -> i64 !ffi (ffi-read-i32 p (fx+ (fx* i 4) (fx* k 4))))
   ;; Writes v to signed 32-bit element i + k of p.
   (def- i32! ((p i64) (i i64) (k i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p (fx+ (fx* i 4) (fx* k 4)) v) 0))
+  ;; Reads eight bytes at byte offset o of p as f64 bits. No arithmetic touches the value, so any pattern survives.
+  (def- word@ ((p i64) (o i64)) -> f64 !ffi (ffi-read-f64 p o))
+  ;; Writes the eight bytes of v at byte offset o of p.
+  (def- word! ((p i64) (o i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p o v) 0))
   ;; Smaller of two i64 values.
   (def- fxmin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   ;; Narrows a masked u64 to i64 (the mask keeps it in fixnum range).
@@ -84,7 +110,7 @@
 
   ;; Defines (name params.. n) -> f64, the sum over n elements of a * b with fused steps: eight interleaved
   ;; accumulators reduced as ((0+1)+(2+3))+((4+5)+(6+7)), then the remaining terms in order. a and b name their
-  ;; element as in def-map.
+  ;; element as f32 lane k past byte offset o.
   (defmacro def-fold (name params a b)
     (let* ((names (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps))))))
            (args (names names params))
@@ -96,24 +122,24 @@
                             (t e))))
            (step (lambda (l acc) `(f64-fma ,(at-lane at-lane a l) ,(at-lane at-lane b l) ,acc))))
       `(progn
-         (def- ,tail (,@params (i i64) (n i64) (s f64)) -> f64 !ffi
-           (if (fx>= i n) s (,tail ,@args (fx+ i 1) n ,(step 0 's))))
-         (def- ,wide (,@params (i i64) (e i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+         (def- ,tail (,@params (o i64) (e i64) (s f64)) -> f64 !ffi
+           (if (fx>= o e) s (,tail ,@args (fx+ o 4) e ,(step 0 's))))
+         (def- ,wide (,@params (o i64) (e i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
                       (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64 !ffi
-           (if (fx>= i e)
+           (if (fx>= o e)
              (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
-             (,wide ,@args (fx+ i 8) e
+             (,wide ,@args (fx+ o 32) e
                     ,(step 0 's0) ,(step 1 's1) ,(step 2 's2) ,(step 3 's3)
                     ,(step 4 's4) ,(step 5 's5) ,(step 6 's6) ,(step 7 's7))))
          (def- ,name (,@params (n i64)) -> f64 !ffi
            (if (fx<= n 0) 0.0
-             (let ((e (fxand n -8)))
-               (,tail ,@args e n (,wide ,@args 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))))))
+             (let ((e (fx* (fxand n -8) 4)))
+               (,tail ,@args e (fx* n 4) (,wide ,@args 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))))))
 
   ;; ---- Level-1 kernels ----
 
   ;; f32 dot product loop, shared by GEMV and RMSNorm.
-  (def-fold dot-f32 ((x i64) (y i64)) (f32@ x i k) (f32@ y i k))
+  (def-fold dot-f32 ((x i64) (y i64)) (f32+ x o k) (f32+ y o k))
   ;; Dot product of two f32 vectors, accumulated in f64 and returned unrounded.
   (def simd-dot-f32 ((x i64) (y i64) (n i64)) -> f64 !ffi
     (dot-f32 x y n))
@@ -147,26 +173,47 @@
   (def simd-scale-f32 ((dst i64) (a f64) (x i64) (n i64)) -> i64 !ffi
     (scale-f32 dst a x n))
 
-  ;; f32 fill loop.
-  (def-map fill-f32 8 ((dst i64) (v f64)) (f32! dst i k v))
+  ;; f32 fill loop for the first elements.
+  (def-map fill-head 8 ((dst i64) (v f64)) (f32! dst i k v))
+  ;; Repeats the h filled bytes at dst until n are filled, copying from the first 4 KiB while they are still cached.
+  (def- fill-more ((dst i64) (h i64) (n i64)) -> i64 !ffi
+    (if (fx>= h n) 0
+      (let ((c (fxmin2 (fxmin2 h 4096) (fx- n h))))
+        (ffi-memcpy (fx+ dst h) dst c)
+        (fill-more dst (fx+ h c) n))))
+  ;; f32 fill, shared with BLAS beta 0.
+  (def- fill-f32 ((dst i64) (v f64) (n i64)) -> i64 !ffi
+    (let ((h (fxmin2 n 16)))
+      (fill-head dst v h)
+      (fill-more dst (fx* h 4) (fx* n 4))))
   ;; dst[i] = v rounded to f32.
   (def simd-fill-f32 ((dst i64) (v f64) (n i64)) -> i64 !ffi
     (fill-f32 dst v n))
 
   ;; ---- GEMM and GEMV ----
 
-  ;; Cache block edge shared by rows, columns and depth: each packed f64 panel and the accumulator tile is 128 KiB.
+  ;; Cache block edge of the register-block path, shared by rows, columns and depth: each packed f64 panel and the
+  ;; accumulator tile is 128 KiB.
   (def- GEMM-BLOCK () -> i64 128)
 
-  ;; One GEMM call. Element (i, p) of op(A) is a[i*ars + p*acs], element (p, j) of op(B) is b[p*brs + j*bcs].
-  ;; ap, bp and tp are the packed operands and the f64 accumulator tiles.
+  ;; One GEMM call. Element (i, p) of op(A) is a[i*ars + p*acs], element (p, j) of op(B) is b[p*brs + j*bcs]. The
+  ;; workspace is not in it, so the record exists before malloc and a full heap cannot leak the block.
   (struct Gemm
     (m i64) (n i64) (k i64) (alpha f64) (beta f64)
-    (a i64) (ars i64) (acs i64) (b i64) (brs i64) (bcs i64) (c i64) (ldc i64)
-    (ap i64) (bp i64) (tp i64))
+    (a i64) (ars i64) (acs i64) (b i64) (brs i64) (bcs i64) (c i64) (ldc i64))
 
+  ;; n rounded up to whole eight-lane vectors, so that the padded loops need no scalar tail.
+  (def- pad8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
   ;; Rounds a count up to whole four-lane panels.
   (def- panel-lanes ((n i64)) -> i64 (fxand (fx+ n 3) -4))
+
+  ;; Bytes of packed panels for one cache block of an operand with n lanes, also the offset of what follows them.
+  (def- block-bytes ((n i64) (k i64)) -> i64
+    (fx* (fx* (panel-lanes (fxmin2 n (GEMM-BLOCK))) (fxmin2 k (GEMM-BLOCK))) 8))
+  ;; Start of packed B in the workspace at ws, after packed A.
+  (def- ws-b ((g Gemm) (ws i64)) -> i64 (fx+ ws (block-bytes (gemm-m g) (gemm-k g))))
+  ;; Start of the accumulator tiles in the workspace at ws, after packed B.
+  (def- ws-tiles ((g Gemm) (ws i64)) -> i64 (fx+ (ws-b g ws) (block-bytes (gemm-n g) (gemm-k g))))
 
   ;; Packs k depth steps, ss elements apart, of the four source lanes at s0..s3 into an f64 panel.
   (def- pack-panel4 ((d i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (ss i64) (q i64) (p i64) (k i64)) -> i64 !ffi
@@ -178,24 +225,13 @@
         (f64! d (fx* p 4) 3 (f32@ s3 q 0))
         (pack-panel4 d s0 s1 s2 s3 ss (fx+ q ss) (fx+ p 1) k))))
 
-  ;; Packs one lane of a partial panel, or zero padding when live is false.
-  (def- pack-lane ((d i64) (s i64) (ss i64) (live bool) (p i64) (k i64)) -> i64 !ffi
-    (if (fx>= p k) 0
-      (progn
-        (f64! d (fx* p 4) 0 (if live (f32@ s (fx* p ss) 0) 0.0))
-        (pack-lane d s ss live (fx+ p 1) k))))
-
-  ;; Packs lanes [j, n) into consecutive four-lane panels, zero padding the last one.
+  ;; Packs lanes [j, n) into consecutive four-lane panels. Padding repeats the last live lane, so it cannot raise an
+  ;; IEEE exception that no element of C raised, as infinity times a zero would.
   (def- pack-panels ((d i64) (s i64) (ls i64) (ss i64) (k i64) (j i64) (n i64)) -> i64 !ffi
     (if (fx>= j n) 0
-      (let ((dp (fx+ d (fx* (fx* j k) 8))) (sp (fx+ s (fx* (fx* j ls) 4))) (left (fx- n j)))
-        (if (fx>= left 4)
-          (pack-panel4 dp sp (fx+ sp (fx* ls 4)) (fx+ sp (fx* ls 8)) (fx+ sp (fx* ls 12)) ss 0 0 k)
-          (progn
-            (pack-lane dp sp ss t 0 k)
-            (pack-lane (fx+ dp 8) (fx+ sp (fx* ls 4)) ss (fx> left 1) 0 k)
-            (pack-lane (fx+ dp 16) (fx+ sp (fx* ls 8)) ss (fx> left 2) 0 k)
-            (pack-lane (fx+ dp 24) sp ss nil 0 k)))
+      (let* ((sp (fx+ s (fx* (fx* j ls) 4))) (left (fx- n j)) (l1 (fx* ls 4))
+             (s1 (if (fx> left 1) (fx+ sp l1) sp)) (s2 (if (fx> left 2) (fx+ s1 l1) s1)))
+        (pack-panel4 (fx+ d (fx* (fx* j k) 8)) sp s1 s2 (if (fx> left 3) (fx+ s2 l1) s2) ss 0 0 k)
         (pack-panels d s ls ss k (fx+ j 4) n))))
 
   ;; Half of the 4x4 register block: adds the depth-k product of a four-row panel and two columns of a four-column
@@ -237,14 +273,15 @@
         (gemm-panels ap bp tp kc mc mp (fx+ j 4) nc))))
 
   ;; Accumulates op(A) * op(B) over the whole depth for the block at (ic, jc) into the f64 tiles.
-  (def- gemm-depth ((g Gemm) (ic i64) (mc i64) (jc i64) (nc i64) (pc i64)) -> i64 !ffi
+  (def- gemm-depth ((g Gemm) (ws i64) (ic i64) (mc i64) (jc i64) (nc i64) (pc i64)) -> i64 !ffi
     (let ((left (fx- (gemm-k g) pc)))
       (if (fx<= left 0) 0
-        (let ((kc (fxmin2 left (GEMM-BLOCK))) (ars (gemm-ars g)) (acs (gemm-acs g)) (brs (gemm-brs g)) (bcs (gemm-bcs g)))
-          (pack-panels (gemm-ap g) (fx+ (gemm-a g) (fx* (fx+ (fx* ic ars) (fx* pc acs)) 4)) ars acs kc 0 mc)
-          (pack-panels (gemm-bp g) (fx+ (gemm-b g) (fx* (fx+ (fx* pc brs) (fx* jc bcs)) 4)) bcs brs kc 0 nc)
-          (gemm-panels (gemm-ap g) (gemm-bp g) (gemm-tp g) kc mc (panel-lanes mc) 0 nc)
-          (gemm-depth g ic mc jc nc (fx+ pc kc))))))
+        (let ((kc (fxmin2 left (GEMM-BLOCK))) (ars (gemm-ars g)) (acs (gemm-acs g)) (brs (gemm-brs g)) (bcs (gemm-bcs g))
+              (bp (ws-b g ws)))
+          (pack-panels ws (fx+ (gemm-a g) (fx* (fx+ (fx* ic ars) (fx* pc acs)) 4)) ars acs kc 0 mc)
+          (pack-panels bp (fx+ (gemm-b g) (fx* (fx+ (fx* pc brs) (fx* jc bcs)) 4)) bcs brs kc 0 nc)
+          (gemm-panels ws bp (ws-tiles g ws) kc mc (panel-lanes mc) 0 nc)
+          (gemm-depth g ws ic mc jc nc (fx+ pc kc))))))
 
   ;; Writes one accumulator row back as c[j] = alpha * tile + beta * c[j], never reading c when beta is zero. s walks
   ;; the row inside its tile; consecutive column tiles are ts elements apart.
@@ -254,32 +291,205 @@
         (f32! c j 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ c j 0) v)))
         (gemm-store-row c s ts alpha beta (fx+ j 1) n))))
 
-  ;; Writes rows [i, mc) of the finished block at c.
-  (def- gemm-store ((g Gemm) (c i64) (i i64) (mc i64) (nc i64)) -> i64 !ffi
+  ;; Writes rows [i, mc) of the finished block at c from the tiles at tp.
+  (def- gemm-store ((g Gemm) (tp i64) (c i64) (i i64) (mc i64) (nc i64)) -> i64 !ffi
     (if (fx>= i mc) 0
       (progn
         (gemm-store-row (fx+ c (fx* (fx* i (gemm-ldc g)) 4))
-                        (fx+ (gemm-tp g) (fx* (fx+ (fx* (fxshr i 2) 16) (fx* (fxand i 3) 4)) 8))
+                        (fx+ tp (fx* (fx+ (fx* (fxshr i 2) 16) (fx* (fxand i 3) 4)) 8))
                         (fx* (panel-lanes mc) 4) (gemm-alpha g) (gemm-beta g) 0 nc)
-        (gemm-store g c (fx+ i 1) mc nc))))
+        (gemm-store g tp c (fx+ i 1) mc nc))))
 
   ;; Computes the column blocks [jc, n) of the row block at ic.
-  (def- gemm-cols ((g Gemm) (ic i64) (mc i64) (jc i64)) -> i64 !ffi
+  (def- gemm-cols ((g Gemm) (ws i64) (ic i64) (mc i64) (jc i64)) -> i64 !ffi
     (let ((left (fx- (gemm-n g) jc)))
       (if (fx<= left 0) 0
         (let ((nc (fxmin2 left (GEMM-BLOCK))))
-          (ffi-memset (gemm-tp g) 0 (fx* (fx* (panel-lanes mc) (panel-lanes nc)) 8))
-          (gemm-depth g ic mc jc nc 0)
-          (gemm-store g (fx+ (gemm-c g) (fx* (fx+ (fx* ic (gemm-ldc g)) jc) 4)) 0 mc nc)
-          (gemm-cols g ic mc (fx+ jc nc))))))
+          (ffi-memset (ws-tiles g ws) 0 (fx* (fx* (panel-lanes mc) (panel-lanes nc)) 8))
+          (gemm-depth g ws ic mc jc nc 0)
+          (gemm-store g (ws-tiles g ws) (fx+ (gemm-c g) (fx* (fx+ (fx* ic (gemm-ldc g)) jc) 4)) 0 mc nc)
+          (gemm-cols g ws ic mc (fx+ jc nc))))))
 
   ;; Computes the row blocks [ic, m).
-  (def- gemm-rows ((g Gemm) (ic i64)) -> i64 !ffi
+  (def- gemm-rows ((g Gemm) (ws i64) (ic i64)) -> i64 !ffi
     (let ((left (fx- (gemm-m g) ic)))
       (if (fx<= left 0) 0
         (let ((mc (fxmin2 left (GEMM-BLOCK))))
-          (gemm-cols g ic mc 0)
-          (gemm-rows g (fx+ ic mc))))))
+          (gemm-cols g ws ic mc 0)
+          (gemm-rows g ws (fx+ ic mc))))))
+
+  ;; ---- GEMM over packed vectors ----
+
+  ;; Most columns in one panel of B, and lanes per packed depth step. A slab, eight depth steps of a panel, and an
+  ;; accumulator tile are the only packed vectors, so a product holds at most 12 KiB of the Alien heap, whatever its
+  ;; size.
+  (def- PANEL () -> i64 64)
+  ;; Rows of one accumulator tile. More rows would reuse each slab more often, but the tile grows with them.
+  (def- TILE-ROWS () -> i64 16)
+  ;; f64 lanes of a slab.
+  (def- SLAB () -> i64 512)
+
+  ;; True when a product repays packing B: from one whole tile of three quarters of a panel on, the packed path is well
+  ;; ahead at -O2 and about even at -O1, where nothing vectorizes. Smaller products are faster in register blocks. The
+  ;; depth limit keeps a packed panel within 2 MiB.
+  (def- vec-worth? ((m i64) (n i64) (k i64)) -> bool
+    (and (fx>= m (TILE-ROWS)) (fx>= n 48) (fx>= k 4) (fx<= k 4096)))
+
+  ;; Clears lanes [i, n) of v.
+  (def- vec-clear ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (vec-clear (f64-vec-set v i 0.0) (fx+ i 1) n)))
+
+  ;; Packs depth step q of nc columns of B, bcs apart, into lanes [0, w) at d. Padding repeats the last live column.
+  (def- panel-line ((d i64) (s i64) (q i64) (bcs i64) (j i64) (nc i64) (w i64)) -> i64 !ffi
+    (cond ((fx< j nc) (progn (f64! d j 0 (f32@ s q 0)) (panel-line d s (fx+ q bcs) bcs (fx+ j 1) nc w)))
+          ((fx< j w) (progn (f64! d j 0 (f64@ d (fx- nc 1) 0)) (panel-line d s q bcs (fx+ j 1) nc w)))
+          (t 0)))
+  ;; Packs depth steps [p, k) of one panel of op(B) at s, and zeros up to step kp, which completes the last slab.
+  (def- panel-pack ((d i64) (s i64) (brs i64) (bcs i64) (p i64) (k i64) (kp i64) (nc i64) (w i64)) -> i64 !ffi
+    (let ((row (fx+ d (fx* (fx* p (PANEL)) 8))))
+      (cond ((fx< p k)
+             (progn (panel-line row s (fx* p brs) bcs 0 nc w) (panel-pack d s brs bcs (fx+ p 1) k kp nc w)))
+            ((fx< p kp)
+             (progn (ffi-memset row 0 (fx* (PANEL) 8)) (panel-pack d s brs bcs (fx+ p 1) k kp nc w)))
+            (t 0))))
+
+  ;; s + x0 * b[i] + x1 * b[i + 64] + x2 * b[i + 128] + x3 * b[i + 192], fused in that order. The four loads come first,
+  ;; so that one check of the CPU covers all four steps where -O1 leaves it in the loop.
+  (defmacro four-steps (s b i x0 x1 x2 x3)
+    `(let* ((i# ,i) (b0# (f64-vec-ref ,b i#)) (b1# (f64-vec-ref ,b (fx+ i# 64)))
+            (b2# (f64-vec-ref ,b (fx+ i# 128))) (b3# (f64-vec-ref ,b (fx+ i# 192))))
+       (f64-fma ,x3 b3# (f64-fma ,x2 b2# (f64-fma ,x1 b1# (f64-fma ,x0 b0# ,s))))))
+
+  ;; Adds eight depth steps to the accumulator row at lane o: acc[o + j] += a0 * b[0, j], then a1 * b[1, j] and so on.
+  ;; One load and one store carry eight fused steps. A turn takes two columns, and w is a multiple of eight.
+  ;; @opt-hot
+  (def- slab-add8 ((acc !f64-vec) (b &f64-vec) (o i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+                   (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (let* ((q (fx+ o j)) (c (f64-vec-ref acc q)) (d (f64-vec-ref acc (fx+ q 1)))
+             (s (four-steps c b j a0 a1 a2 a3))
+             (u (four-steps d b (fx+ j 1) a0 a1 a2 a3))
+             (s (four-steps s b (fx+ j 256) a4 a5 a6 a7))
+             (u (four-steps u b (fx+ j 257) a4 a5 a6 a7)))
+        (slab-add8 (f64-vec-set (f64-vec-set acc q s) (fx+ q 1) u) b o a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 2) w))))
+  ;; The first four of those steps alone.
+  ;; @opt-hot
+  (def- slab-add4 ((acc !f64-vec) (b &f64-vec) (o i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (let* ((q (fx+ o j)) (c (f64-vec-ref acc q)) (d (f64-vec-ref acc (fx+ q 1)))
+             (s (four-steps c b j a0 a1 a2 a3))
+             (u (four-steps d b (fx+ j 1) a0 a1 a2 a3)))
+        (slab-add4 (f64-vec-set (f64-vec-set acc q s) (fx+ q 1) u) b o a0 a1 a2 a3 (fx+ j 2) w))))
+  ;; The first of those steps alone.
+  ;; @opt-hot
+  (def- slab-add1 ((acc !f64-vec) (b &f64-vec) (o i64) (a0 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (slab-add1 (f64-vec-set acc (fx+ o j) (f64-fma a0 (f64-vec-ref b j) (f64-vec-ref acc (fx+ o j))))
+                 b o a0 (fx+ j 1) w)))
+
+  ;; Element p of the row of op(A) at a, or zero past the live depth. Accumulators start at +0.0 and so never hold -0.0,
+  ;; which makes a zero step exact.
+  (def- live-coef ((a i64) (acs i64) (p i64) (kc i64)) -> f64 !ffi
+    (if (fx< p kc) (f32@ a (fx* p acs) 0) 0.0))
+
+  ;; Adds the kc live steps of a slab to the tile row at lane o, for the row of op(A) at a. The depth of a product rarely
+  ;; ends on a whole slab, and one or four steps are cheaper than padding it to eight.
+  (def- slab-row ((acc !f64-vec) (b &f64-vec) (o i64) (a i64) (acs i64) (kc i64) (w i64)) -> !f64-vec !ffi
+    (let ((a0 (f32@ a 0 0)))
+      (if (fx= kc 1) (slab-add1 acc b o a0 0 w)
+        (let ((a1 (f32@ a acs 0)) (a2 (live-coef a acs 2 kc)) (a3 (live-coef a acs 3 kc)))
+          (if (fx<= kc 4) (slab-add4 acc b o a0 a1 a2 a3 0 w)
+            (slab-add8 acc b o a0 a1 a2 a3 (live-coef a acs 4 kc) (live-coef a acs 5 kc)
+                       (live-coef a acs 6 kc) (live-coef a acs 7 kc) 0 w))))))
+
+  ;; Adds one slab to rows [i, mc) of the tile, which are w lanes apart.
+  (def- slab-rows ((acc !f64-vec) (b &f64-vec) (a i64) (ars i64) (acs i64) (kc i64) (w i64) (i i64) (mc i64))
+      -> !f64-vec !ffi
+    (if (fx>= i mc) acc
+      (slab-rows (slab-row acc b (fx* i w) (fx+ a (fx* (fx* i ars) 4)) acs kc w) b a ars acs kc w (fx+ i 1) mc)))
+
+  ;; c[j] = alpha * acc[o + j] + beta * c[j], never reading c when beta is zero.
+  (def- blend-row ((c i64) (acc &f64-vec) (o i64) (alpha f64) (beta f64) (j i64) (nc i64)) -> i64 !ffi
+    (if (fx>= j nc) 0
+      (let ((v (f64* alpha (f64-vec-ref acc (fx+ o j)))))
+        (f32! c j 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ c j 0) v)))
+        (blend-row c acc o alpha beta (fx+ j 1) nc))))
+
+  ;; Blends rows [i, mc) of the finished tile into the block at c.
+  (def- blend-tile ((g Gemm) (c i64) (acc &f64-vec) (w i64) (i i64) (mc i64) (nc i64)) -> i64 !ffi
+    (if (fx>= i mc) 0
+      (progn
+        (blend-row (fx+ c (fx* (fx* i (gemm-ldc g)) 4)) acc (fx* i w) (gemm-alpha g) (gemm-beta g) 0 nc)
+        (blend-tile g c acc w (fx+ i 1) mc nc))))
+
+  ;; Tiles of the panel at column jc from row ic on, each over the depth steps from p on. The panel is packed at bp, and
+  ;; its slabs pass through b one at a time.
+  (def- vec-tiles ((g Gemm) (bp i64) (acc !f64-vec) (b !f64-vec) (ic i64) (jc i64) (nc i64) (p i64)) -> i64 !ffi
+    (let* ((mc (fxmin2 (TILE-ROWS) (fx- (gemm-m g) ic))) (w (pad8 nc)) (kc (fxmin2 8 (fx- (gemm-k g) p))))
+      (cond
+        ((fx<= mc 0) (vec-panels g bp acc b (fx+ jc nc)))
+        ((fx<= kc 0)
+         (progn
+           (blend-tile g (fx+ (gemm-c g) (fx* (fx+ (fx* ic (gemm-ldc g)) jc) 4)) acc w 0 mc nc)
+           (vec-tiles g bp (vec-clear acc 0 (fx* mc w)) b (fx+ ic mc) jc nc 0)))
+        (t
+         (let* ((ars (gemm-ars g)) (acs (gemm-acs g))
+                ((b !f64-vec) (ffi-read-f64-vec-into! b (fx+ bp (fx* (fx* p (PANEL)) 8)) (SLAB)))
+                (ap (fx+ (gemm-a g) (fx* (fx+ (fx* ic ars) (fx* p acs)) 4)))
+                ((acc !f64-vec) (slab-rows acc b ap ars acs kc w 0 mc)))
+           (vec-tiles g bp acc b ic jc nc (fx+ p kc)))))))
+
+  ;; Column panels from jc on, each packed at bp. acc is a cleared tile and b holds a slab.
+  (def- vec-panels ((g Gemm) (bp i64) (acc !f64-vec) (b !f64-vec) (jc i64)) -> i64 !ffi
+    (let ((nc (fxmin2 (PANEL) (fx- (gemm-n g) jc))) (k (gemm-k g)))
+      (if (fx<= nc 0) 0
+        (progn
+          (panel-pack bp (fx+ (gemm-b g) (fx* (fx* jc (gemm-bcs g)) 4)) (gemm-brs g) (gemm-bcs g)
+                      0 k (pad8 k) nc (pad8 nc))
+          (vec-tiles g bp acc b 0 jc nc 0)))))
+
+  ;; The whole product through packed vectors, or KERR-OOM before any write when malloc fails. The vectors come first, so
+  ;; an error from the heap holds no block. Nothing allocates on the heap between malloc and free.
+  (def- vec-gemm ((g Gemm)) -> i64 !ffi
+    (with-arena
+      (let* ((w (pad8 (fxmin2 (gemm-n g) (PANEL))))
+             ((acc !f64-vec) (f64-vec-make (fx* (fxmin2 (gemm-m g) (TILE-ROWS)) w) 0.0))
+             ((b !f64-vec) (f64-vec-make (SLAB) 0.0))
+             (bp (c-malloc (fx* (fx* (pad8 (gemm-k g)) (PANEL)) 8))))
+        (if (= bp 0) (KERR-OOM)
+          (progn (vec-panels g bp acc b 0) (c-free bp) 0)))))
+
+  ;; ---- GEMM without a workspace ----
+
+  ;; y[i] = alpha * s + beta * y[i], never reading y when beta is zero.
+  (def- blend! ((y i64) (i i64) (alpha f64) (s f64) (beta f64)) -> i64 !ffi
+    (let ((v (f64* alpha s)))
+      (f32! y i 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ y i 0) v)))))
+
+  ;; Sum over p in [p, k) of a[p * acs] * b[p * brs], fused in order from +0.0 like the accumulator tiles.
+  (def- raw-sum ((a i64) (acs i64) (b i64) (brs i64) (p i64) (k i64) (s f64)) -> f64 !ffi
+    (if (fx>= p k) s
+      (raw-sum a acs b brs (fx+ p 1) k (f64-fma (f32@ a (fx* p acs) 0) (f32@ b (fx* p brs) 0) s))))
+
+  ;; Computes the elements from (i, j) on, one sum each, with the bits of the faster paths. It serves a failed malloc.
+  (def- raw-gemm ((g Gemm) (i i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= i (gemm-m g)) 0)
+      ((fx>= j (gemm-n g)) (raw-gemm g (fx+ i 1) 0))
+      (t
+       (progn
+         (blend! (gemm-c g) (fx+ (fx* i (gemm-ldc g)) j) (gemm-alpha g)
+                 (raw-sum (fx+ (gemm-a g) (fx* (fx* i (gemm-ars g)) 4)) (gemm-acs g)
+                          (fx+ (gemm-b g) (fx* (fx* j (gemm-bcs g)) 4)) (gemm-brs g) 0 (gemm-k g) 0.0)
+                 (gemm-beta g))
+         (raw-gemm g i (fx+ j 1))))))
+
+  ;; The whole product through the register blocks, or without a workspace when malloc fails.
+  (def- block-gemm ((g Gemm)) -> i64 !ffi
+    (let* ((m (gemm-m g)) (n (gemm-n g))
+           (ws (c-malloc (fx+ (ws-tiles g 0) (block-bytes m (panel-lanes (fxmin2 n (GEMM-BLOCK))))))))
+      (if (= ws 0) (raw-gemm g 0 0)
+        (progn (gemm-rows g ws 0) (c-free ws) 0))))
 
   ;; c = beta * c for one output row: zero fill (without reading c) at beta 0 and no write at beta 1.
   (def- scale-output ((c i64) (n i64) (beta f64)) -> i64 !ffi
@@ -306,23 +516,9 @@
       ((or (fx= m 0) (fx= n 0)) 0)
       ((or (fx= k 0) (f64= alpha 0.0)) (scale-output-rows c ldc 0 m n beta))
       (t
-       (let* ((mp (panel-lanes (fxmin2 m (GEMM-BLOCK)))) (np (panel-lanes (fxmin2 n (GEMM-BLOCK))))
-              (kc (fxmin2 k (GEMM-BLOCK)))
-              (a-bytes (fx* (fx* mp kc) 8)) (b-bytes (fx* (fx* np kc) 8))
-              (ws (c-malloc (fx+ (fx+ a-bytes b-bytes) (fx* (fx* mp np) 8)))))
-         (if (= ws 0) (KERR-OOM)
-           (progn
-             (gemm-rows (make-gemm m n k alpha beta
-                                   a (if trans-a 1 lda) (if trans-a lda 1)
-                                   b (if trans-b 1 ldb) (if trans-b ldb 1)
-                                   c ldc ws (fx+ ws a-bytes) (fx+ ws (fx+ a-bytes b-bytes))) 0)
-             (c-free ws)
-             0))))))
-
-  ;; y[i] = alpha * s + beta * y[i], never reading y when beta is zero.
-  (def- blend! ((y i64) (i i64) (alpha f64) (s f64) (beta f64)) -> i64 !ffi
-    (let ((v (f64* alpha s)))
-      (f32! y i 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ y i 0) v)))))
+       (let ((g (make-gemm m n k alpha beta
+                           a (if trans-a 1 lda) (if trans-a lda 1) b (if trans-b 1 ldb) (if trans-b ldb 1) c ldc)))
+         (if (and (vec-worth? m n k) (heap-open?) (fx= (vec-gemm g) 0)) 0 (block-gemm g))))))
 
   ;; Untransposed GEMV rows [i, m): one row dot product per output.
   (def- gemv-rows ((n i64) (alpha f64) (a i64) (lda i64) (x i64) (beta f64) (y i64) (i i64) (m i64)) -> i64 !ffi
@@ -347,7 +543,7 @@
                     (f64-fma v (f32@ a r 6) s6) (f64-fma v (f32@ a r 7) s7)))))
 
   ;; Dot product of one column of A (stride lda) with x.
-  (def-fold dot-col-f32 ((a i64) (lda i64) (x i64)) (f32@ a (fx* (fx+ i k) lda) 0) (f32@ x i k))
+  (def-fold dot-col-f32 ((a i64) (lda i64) (x i64)) (f32+ a (fx* (fx+ o (fx* k 4)) lda) 0) (f32+ x o k))
 
   ;; Transposed GEMV outputs [j, n): blocks of eight columns, then single columns.
   (def- gemv-cols ((m i64) (alpha f64) (a i64) (lda i64) (x i64) (beta f64) (y i64) (j i64) (n i64)) -> i64 !ffi
@@ -398,17 +594,48 @@
         (t (fxor s 31744)))))
 
   ;; Shifts sign-extended bf16 bits into the high half of an f32.
-  (def-map bf16-to-f32 8 ((dst i64) (src i64))
+  (def-map bf16-widen 1 ((dst i64) (src i64))
     (i32! dst i k (fx* (fx- (fxxor (u16@ src i k) 32768) 32768) 65536)))
+  ;; Two f32 patterns from the bf16 patterns in bits 0-15 and 16-31 of w.
+  (defmacro bf16-pair (w) `(let ((w# ,w)) (u64-or (u64-shl (u64-and w# 65535) 16) (u64-shl (u64-shr w# 16) 48))))
+  ;; Widens four bf16 per eight-byte read, for source byte offsets [o, e).
+  ;; @opt-hot
+  (def- bf16-widen4 ((dst i64) (src i64) (o i64) (e i64)) -> i64 !ffi
+    (if (fx>= o e) 0
+      (let ((w (f64->bits (word@ src o))) (q (fx* o 2)))
+        (word! dst q (bits->f64 (bf16-pair (u64-and w 4294967295))))
+        (word! dst (fx+ q 8) (bits->f64 (bf16-pair (u64-shr w 32))))
+        (bf16-widen4 dst src (fx+ o 8) e))))
   ;; Widens bf16 to f32 exactly, bit for bit (NaN payloads included).
   (def simd-bf16-to-f32 ((dst i64) (src i64) (n i64)) -> i64 !ffi
-    (bf16-to-f32 dst src n))
+    (if (fx<= n 0) 0
+      (let ((e (fxand n -4)))
+        (bf16-widen4 dst src 0 (fx* e 2))
+        (bf16-widen (fx+ dst (fx* e 4)) (fx+ src (fx* e 2)) (fx- n e)))))
 
   ;; bf16 narrowing loop.
-  (def-map f32-to-bf16 4 ((dst i64) (src i64)) (u16! dst i k (bf16-rne (f32-bits@ src i k))))
+  (def-map bf16-narrow 1 ((dst i64) (src i64)) (u16! dst i k (bf16-rne (f32-bits@ src i k))))
+  ;; Bits 31 and 63 are set where the low or high f32 pattern of w is NaN: only then does its magnitude carry over.
+  (defmacro nan-mark (w) `(u64+ (u64-and ,w 9223372034707292159) 36028792732385279))
+  ;; bf16-rne on both f32 patterns of w, packed into bits 0-31. Without NaN, no carry leaves a half.
+  (defmacro bf16-rne2 (w)
+    `(let* ((w# ,w) (r# (u64+ (u64+ w# 140733193420799) (u64-and (u64-shr w# 16) 4294967297))))
+       (u64-or (u64-and (u64-shr r# 16) 65535) (u64-and (u64-shr r# 32) 4294901760))))
+  ;; Narrows four f32 per eight-byte write, for source byte offsets [o, e). Groups with a NaN take the scalar loop.
+  ;; @opt-hot
+  (def- bf16-narrow4 ((dst i64) (src i64) (o i64) (e i64)) -> i64 !ffi
+    (if (fx>= o e) 0
+      (let ((a (f64->bits (word@ src o))) (b (f64->bits (word@ src (fx+ o 8)))))
+        (if (= (u64-and (u64-or (nan-mark a) (nan-mark b)) 9223372039002259456) 0)
+          (word! dst (fxshr o 1) (bits->f64 (u64-or (bf16-rne2 a) (u64-shl (bf16-rne2 b) 32))))
+          (bf16-narrow (fx+ dst (fxshr o 1)) (fx+ src o) 4))
+        (bf16-narrow4 dst src (fx+ o 16) e))))
   ;; Narrows f32 to bf16, rounding to nearest even. Subnormals are kept and overflow gives infinity.
   (def simd-f32-to-bf16-rne ((dst i64) (src i64) (n i64)) -> i64 !ffi
-    (f32-to-bf16 dst src n))
+    (if (fx<= n 0) 0
+      (let ((e (fxand n -4)))
+        (bf16-narrow4 dst src 0 (fx* e 4))
+        (bf16-narrow (fx+ dst (fx* e 2)) (fx+ src (fx* e 4)) (fx- n e)))))
 
   ;; f16 widening loop.
   (def-map f16-to-f32 8 ((dst i64) (src i64)) (f32! dst i k (f16-bits->f32 (u16@ src i k))))
@@ -433,9 +660,9 @@
         (if (= w 0) (scale-f32 dst inv x n) (scale2-f32 dst inv x w n)))))
 
   ;; Sum of x.
-  (def-fold sum-f32 ((x i64)) 1.0 (f32@ x i k))
+  (def-fold sum-f32 ((x i64)) 1.0 (f32+ x o k))
   ;; Sum of (x - mu)^2.
-  (def-fold sum-sq-centered ((x i64) (mu f64)) (f64- (f32@ x i k) mu) (f64- (f32@ x i k) mu))
+  (def-fold sum-sq-centered ((x i64) (mu f64)) (f64- (f32+ x o k) mu) (f64- (f32+ x o k) mu))
   ;; dst = (x - mu) * r.
   (def-map center-scale 4 ((dst i64) (x i64) (mu f64) (r f64)) (f32! dst i k (f64* (f64- (f32@ x i k) mu) r)))
   ;; dst = (x - mu) * r * w.
@@ -473,11 +700,12 @@
                         (if (null (cdr ys)) (car ys) `(let ((,nv (f64* ,v ,v))) ,(self self nv (fx+ d 1) ys))))))))
       `(let ((estrin-x0 ,x)) ,(level level 'estrin-x0 1 cs))))
 
-  ;; The kernels below expand their arithmetic as macros: one element is already a long run of independent operations,
-  ;; so unrolling by hand gains nothing, while a call per element would.
+  ;; The scalar kernels expand their arithmetic as macros: one element is already a long run of independent operations,
+  ;; so unrolling by hand gains nothing, while a call per element would. They serve short rows and the ends of long
+  ;; ones, and define the bits that the packed blocks reproduce.
 
   ;; e^x for x in [-708, 709] with relative error below 2^-46: x = k ln2 + r, |r| <= ln2 / 2, a degree-11 polynomial
-  ;; in r and an exact 2^k scale. NaN stays NaN. There is no table, so it vectorizes lane by lane.
+  ;; in r and an exact 2^k scale. NaN stays NaN. There is no table, so the packed form below can run lane by lane.
   (defmacro exp-core (x)
     `(let* ((x# ,x)
             (t# (f64+ (f64* x# 1.4426950408889634) 6755399441055744.0))
@@ -488,14 +716,74 @@
                      0.001388888888888889 0.0001984126984126984 2.48015873015873e-5 2.7557319223985893e-6
                      2.755731922398589e-7 2.505210838544172e-8))))
 
+  ;; ---- Exponentials over packed blocks ----
+
+  ;; exp-core split into loops that -O2 vectorizes. Each loop keeps its constants in registers and only exp-power, an
+  ;; integer step, stays scalar. Loops run over whole vectors: lanes past the live ones hold stale but valid numbers.
+
+  ;; Elements per block; the vectors of one block fit the first-level cache.
+  (def- EXP-BLOCK () -> i64 64)
+  ;; Remainders shorter than this are left to the scalar loops.
+  (def- EXP-MIN () -> i64 24)
+  ;; True when a row of n elements is long enough to repay heap-open? and its vectors, and the heap may hold them.
+  (def- exp-pack? ((n i64)) -> bool !ffi (and (fx>= n 96) (heap-open?)))
+  ;; A block vector for a row of n elements.
+  (defmacro exp-lanes (n) `(f64-vec-make (pad8 (fxmin2 ,n (EXP-BLOCK))) 0.0))
+
+  ;; q = a / ln2 + 1.5 * 2^52, which leaves the rounded exponent in the low bits.
+  (def- exp-shift ((q !f64-vec) (a &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) q
+      (exp-shift (f64-vec-set q i (f64+ (f64* (f64-vec-ref a i) 1.4426950408889634) 6755399441055744.0)) a (fx+ i 1) w)))
+  ;; a = a - k ln2 for the exponent k held in q.
+  (def- exp-reduce ((a !f64-vec) (q &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) a
+      (let ((k (f64- (f64-vec-ref q i) 6755399441055744.0)))
+        (exp-reduce (f64-vec-set a i (f64- (f64- (f64-vec-ref a i) (f64* k 0.6931471803691238))
+                                           (f64* k 1.9082149292705877e-10)))
+                    q (fx+ i 1) w))))
+  ;; q = 2^k.
+  (def- exp-power ((q !f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) q
+      (exp-power (f64-vec-set q i (bits->f64 (u64-shl (u64+ (f64->bits (f64-vec-ref q i)) 1023) 52))) (fx+ i 1) w)))
+  ;; h = the last four terms of the polynomial of exp-core at r, over r^8.
+  (def- exp-high ((h !f64-vec) (r &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) h
+      (exp-high (f64-vec-set h i (estrin (f64-vec-ref r i) 2.48015873015873e-5 2.7557319223985893e-6
+                                         2.755731922398589e-7 2.505210838544172e-8))
+                r (fx+ i 1) w)))
+  ;; lo + x^8 * hi for the polynomial lo with eight coefficients cs.
+  (defmacro estrin-join (x hi &rest cs)
+    `(let* ((j1 ,x) (j2 (f64* j1 j1)) (j4 (f64* j2 j2)) (j8 (f64* j4 j4))) (f64-fma j8 ,hi (estrin j1 ,@cs))))
+  ;; e^a in lane i, from the four vectors that with-exp leaves behind.
+  (defmacro exp-lane (q r h i)
+    `(f64* (f64-vec-ref ,q ,i)
+           (estrin-join (f64-vec-ref ,r ,i) (f64-vec-ref ,h ,i)
+                        1.0 1.0 0.5 0.16666666666666666 0.041666666666666664 0.008333333333333333
+                        0.001388888888888889 0.0001984126984126984)))
+  ;; Runs body once lanes [0, w) of a hold the reduced argument, q the power of two and h the high terms of e^a.
+  (defmacro with-exp (a q h w body)
+    `(let* (((,q !f64-vec) (exp-shift ,q ,a 0 ,w)) ((,a !f64-vec) (exp-reduce ,a ,q 0 ,w))
+            ((,q !f64-vec) (exp-power ,q 0 ,w)) ((,h !f64-vec) (exp-high ,h ,a 0 ,w)))
+       ,body))
+
+  ;; dst[i] = z[i] for the live lanes.
+  (def- lanes-store ((dst i64) (z &f64-vec) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! dst i 0 (f64-vec-ref z i)) (lanes-store dst z (fx+ i 1) n))))
+
   ;; x raised to at least lo. NaN passes through.
   (defmacro floor-at (x lo) `(let ((v# ,x)) (if (f64< v# ,lo) ,lo v#)))
 
+  ;; Larger of m and v, keeping m when v is NaN.
+  (defmacro top-of (v m) `(let ((v# ,v) (m# ,m)) (if (f64> v# m#) v# m#)))
   ;; Largest element of x[i..n) and m, ignoring NaN.
-  (def- max-f32 ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
-    (if (fx>= i n) m
-      (let ((v (f32@ x i 0)))
-        (max-f32 x (fx+ i 1) n (if (f64> v m) v m)))))
+  (def- max-tail ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+    (if (fx>= i n) m (max-tail x (fx+ i 1) n (top-of (f32@ x i 0) m))))
+  ;; The same in four independent chains while whole groups last. Which zero wins does not change e^(x - top).
+  (def- max-f32 ((x i64) (i i64) (n i64) (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> f64 !ffi
+    (if (fx> (fx+ i 4) n)
+      (max-tail x i n (top-of (top-of m3 m2) (top-of m1 m0)))
+      (max-f32 x (fx+ i 4) n (top-of (f32@ x i 0) m0) (top-of (f32@ x i 1) m1)
+               (top-of (f32@ x i 2) m2) (top-of (f32@ x i 3) m3))))
 
   ;; Stores e^(x[i] - top) for i in [i, n) and returns the f64 sum of the unrounded values.
   (def- softmax-exp ((dst i64) (x i64) (top f64) (i i64) (n i64) (sum f64)) -> f64 !ffi
@@ -504,11 +792,33 @@
         (f32! dst i 0 e)
         (softmax-exp dst x top (fx+ i 1) n (f64+ sum e)))))
 
+  ;; a[i] = max(x[i] - top, -708).
+  (def- softmax-load ((a !f64-vec) (x i64) (top f64) (i i64) (n i64)) -> !f64-vec !ffi
+    (if (fx>= i n) a (softmax-load (f64-vec-set a i (floor-at (f64- (f32@ x i 0) top) -708.0)) x top (fx+ i 1) n)))
+  ;; a = e^a after with-exp.
+  (def- exp-finish ((a !f64-vec) (q &f64-vec) (h &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) a (exp-finish (f64-vec-set a i (exp-lane q a h i)) q h (fx+ i 1) w)))
+  ;; Stores the live lanes and adds them to sum in order.
+  (def- softmax-store ((dst i64) (a &f64-vec) (i i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx>= i n) sum
+      (let ((e (f64-vec-ref a i))) (f32! dst i 0 e) (softmax-store dst a (fx+ i 1) n (f64+ sum e)))))
+  ;; softmax-exp a block at a time.
+  (def- softmax-blocks ((a !f64-vec) (q !f64-vec) (h !f64-vec) (dst i64) (x i64) (top f64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx< n (EXP-MIN)) (softmax-exp dst x top 0 n sum)
+      (let* ((m (fxmin2 n (EXP-BLOCK))) (w (pad8 m)) ((a !f64-vec) (softmax-load a x top 0 m)))
+        (with-exp a q h w
+          (let* (((a !f64-vec) (exp-finish a q h 0 w)) (sum (softmax-store dst a 0 m sum)))
+            (softmax-blocks a q h (fx+ dst (fx* m 4)) (fx+ x (fx* m 4)) top (fx- n m) sum))))))
+
   ;; One softmax row. Exponentials are stored as f32 and then normalized in place, so an output carries two roundings.
-  ;; A row holding NaN or +inf, or only -inf, becomes all NaN; -inf in any other row gives exactly 0.
+  ;; A row holding NaN or +inf, or only -inf, becomes all NaN; -inf in any other row gives exactly 0. low is -inf by its
+  ;; bits, 0xFFF0000000000000: computing it as -1 / 0 would raise FE_DIVBYZERO.
   (def simd-softmax-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
     (if (fx<= n 0) 0
-      (let ((sum (softmax-exp dst x (max-f32 x 0 n (bits->f64 18442240474082181120)) 0 n 0.0)))
+      (let* ((low (bits->f64 18442240474082181120)) (top (max-f32 x 0 n low low low low))
+             (sum (if (exp-pack? n)
+                    (with-arena (softmax-blocks (exp-lanes n) (exp-lanes n) (exp-lanes n) dst x top n 0.0))
+                    (softmax-exp dst x top 0 n 0.0))))
         (scale-f32 dst (f64/ 1.0 sum) dst n))))
 
   ;; x * sigmoid(x) = x / (1 + e^-x) in f64. Inputs below -708 act as -708, which rounds to -0.0 in f32, so -inf gives
@@ -523,9 +833,6 @@
       (progn
         (f32! dst i 0 (silu-core (f32@ x i 0)))
         (silu-loop dst x (fx+ i 1) n))))
-  ;; dst[i] = x[i] / (1 + e^-x[i]).
-  (def simd-silu-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
-    (silu-loop dst x 0 n))
 
   ;; dst[i] = silu(gate[i]) * up[i] for i in [i, n).
   (def- swiglu-loop ((dst i64) (gate i64) (up i64) (i i64) (n i64)) -> i64 !ffi
@@ -533,9 +840,43 @@
       (progn
         (f32! dst i 0 (f64* (silu-core (f32@ gate i 0)) (f32@ up i 0)))
         (swiglu-loop dst gate up (fx+ i 1) n))))
+
+  ;; z[i] = max(x[i], lo).
+  (def- floor-load ((z !f64-vec) (x i64) (lo f64) (i i64) (n i64)) -> !f64-vec !ffi
+    (if (fx>= i n) z (floor-load (f64-vec-set z i (floor-at (f32@ x i 0) lo)) x lo (fx+ i 1) n)))
+  ;; a = max(-z, -708).
+  (def- silu-arg ((a !f64-vec) (z &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) a (silu-arg (f64-vec-set a i (floor-at (f64- 0.0 (f64-vec-ref z i)) -708.0)) z (fx+ i 1) w)))
+  ;; z = z / (1 + e^a) after with-exp.
+  (def- silu-finish ((z !f64-vec) (a &f64-vec) (q &f64-vec) (h &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) z
+      (silu-finish (f64-vec-set z i (f64/ (f64-vec-ref z i) (f64+ 1.0 (exp-lane q a h i)))) a q h (fx+ i 1) w)))
+  ;; dst[i] = z[i] * up[i] for the live lanes.
+  (def- lanes-store-by ((dst i64) (z &f64-vec) (up i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (f32! dst i 0 (f64* (f64-vec-ref z i) (f32@ up i 0))) (lanes-store-by dst z up (fx+ i 1) n))))
+  ;; silu-loop, or swiglu-loop when gated, a block at a time. A block is read in full before dst is written.
+  (def- silu-blocks ((z !f64-vec) (a !f64-vec) (q !f64-vec) (h !f64-vec) (gated bool) (dst i64) (x i64) (up i64) (n i64))
+      -> i64 !ffi
+    (if (fx< n (EXP-MIN))
+      (if gated (swiglu-loop dst x up 0 n) (silu-loop dst x 0 n))
+      (let* ((m (fxmin2 n (EXP-BLOCK))) (w (pad8 m)) (step (fx* m 4))
+             ((z !f64-vec) (floor-load z x -708.0 0 m)) ((a !f64-vec) (silu-arg a z 0 w)))
+        (with-exp a q h w
+          (let (((z !f64-vec) (silu-finish z a q h 0 w)))
+            (if gated (lanes-store-by dst z up 0 m) (lanes-store dst z 0 m))
+            (silu-blocks z a q h gated (fx+ dst step) (fx+ x step) (fx+ up step) (fx- n m)))))))
+
+  ;; dst[i] = x[i] / (1 + e^-x[i]).
+  (def simd-silu-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
+    (if (exp-pack? n)
+      (with-arena (silu-blocks (exp-lanes n) (exp-lanes n) (exp-lanes n) (exp-lanes n) nil dst x 0 n))
+      (silu-loop dst x 0 n)))
   ;; dst[i] = silu(gate[i]) * up[i], rounded once.
   (def simd-swiglu-f32 ((dst i64) (gate i64) (up i64) (n i64)) -> i64 !ffi
-    (swiglu-loop dst gate up 0 n))
+    (if (exp-pack? n)
+      (with-arena (silu-blocks (exp-lanes n) (exp-lanes n) (exp-lanes n) (exp-lanes n) t dst gate up n))
+      (swiglu-loop dst gate up 0 n)))
 
   ;; Exact (erf) GELU in f64: max(x, 0) - a * Q(a) with a = |x| and Q the normal upper tail, which has no
   ;; cancellation on either side. Q(a) = e^(-a^2/2) * P(u), u = (a - 4.75) / (a + 4.75), with P a degree-15 Chebyshev
@@ -560,9 +901,62 @@
       (progn
         (f32! dst i 0 (gelu-core (f32@ x i 0)))
         (gelu-loop dst x (fx+ i 1) n))))
+
+  ;; m = min(|z|, 14.5), or 14.5 for NaN.
+  (def- gelu-mag ((m !f64-vec) (z &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) m
+      (let ((v (floor-at (f64-vec-ref z i) (f64- 0.0 (f64-vec-ref z i)))))
+        (gelu-mag (f64-vec-set m i (if (f64< v 14.5) v 14.5)) z (fx+ i 1) w))))
+  ;; a = -m^2 / 2.
+  (def- gelu-arg ((a !f64-vec) (m &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) a
+      (gelu-arg (f64-vec-set a i (f64* -0.5 (f64* (f64-vec-ref m i) (f64-vec-ref m i)))) m (fx+ i 1) w)))
+  ;; u = (m - 4.75) / (m + 4.75).
+  (def- gelu-ratio ((u !f64-vec) (m &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) u
+      (gelu-ratio (f64-vec-set u i (f64/ (f64- (f64-vec-ref m i) 4.75) (f64+ (f64-vec-ref m i) 4.75))) m (fx+ i 1) w)))
+  ;; p = the last eight terms of the polynomial of gelu-core at u, over u^8.
+  (def- gelu-high ((p !f64-vec) (u &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) p
+      (gelu-high (f64-vec-set p i (estrin (f64-vec-ref u i) -0.00013094443693064195 0.0001508048889811993
+                                          -2.420405869265447e-05 -1.1983620390493728e-05 4.9389652497290185e-06
+                                          1.0274627748693893e-06 -7.206152432434636e-07 -2.1088579745763422e-07))
+                 u (fx+ i 1) w)))
+  ;; u = the whole polynomial at u.
+  (def- gelu-poly ((u !f64-vec) (p &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) u
+      (gelu-poly (f64-vec-set u i (estrin-join (f64-vec-ref u i) (f64-vec-ref p i)
+                                               0.08067539917255157 -0.1494742761522679 0.11848975582154637
+                                               -0.07960503883881477 0.044453673397191 -0.019867284972691645
+                                               0.006532049241522726 -0.0011930903946086593))
+                 p (fx+ i 1) w)))
+  ;; a = e^a * u after with-exp.
+  (def- gelu-tail ((a !f64-vec) (u &f64-vec) (q &f64-vec) (h &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) a (gelu-tail (f64-vec-set a i (f64* (exp-lane q a h i) (f64-vec-ref u i))) u q h (fx+ i 1) w)))
+  ;; z = (z + |z|) / 2 - m * a.
+  (def- gelu-finish ((z !f64-vec) (m &f64-vec) (a &f64-vec) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) z
+      (let ((v (floor-at (f64-vec-ref z i) (f64- 0.0 (f64-vec-ref z i)))))
+        (gelu-finish (f64-vec-set z i (f64- (f64* 0.5 (f64+ (f64-vec-ref z i) v))
+                                            (f64* (f64-vec-ref m i) (f64-vec-ref a i))))
+                     m a (fx+ i 1) w))))
+  ;; gelu-loop a block at a time.
+  (def- gelu-blocks ((z !f64-vec) (m !f64-vec) (a !f64-vec) (q !f64-vec) (h !f64-vec) (u !f64-vec) (dst i64) (x i64) (n i64))
+      -> i64 !ffi
+    (if (fx< n (EXP-MIN)) (gelu-loop dst x 0 n)
+      (let* ((c (fxmin2 n (EXP-BLOCK))) (w (pad8 c)) ((z !f64-vec) (floor-load z x -14.5 0 c))
+             ((m !f64-vec) (gelu-mag m z 0 w)) ((u !f64-vec) (gelu-ratio u m 0 w))
+             ((h !f64-vec) (gelu-high h u 0 w)) ((u !f64-vec) (gelu-poly u h 0 w)) ((a !f64-vec) (gelu-arg a m 0 w)))
+        (with-exp a q h w
+          (let* (((a !f64-vec) (gelu-tail a u q h 0 w)) ((z !f64-vec) (gelu-finish z m a 0 w)))
+            (lanes-store dst z 0 c)
+            (gelu-blocks z m a q h u (fx+ dst (fx* c 4)) (fx+ x (fx* c 4)) (fx- n c)))))))
   ;; dst[i] = x[i] * Phi(x[i]), the exact erf form of GELU (not the tanh approximation).
   (def simd-gelu-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
-    (gelu-loop dst x 0 n))
+    (if (exp-pack? n)
+      (with-arena
+        (gelu-blocks (exp-lanes n) (exp-lanes n) (exp-lanes n) (exp-lanes n) (exp-lanes n) (exp-lanes n) dst x n))
+      (gelu-loop dst x 0 n)))
 
   ;; ---- Rotary embedding and transpose ----
 
@@ -578,15 +972,31 @@
       (let ((h (fxshr d 1)))
         (rope-f32 dst (fx+ dst (fx* h 4)) x (fx+ x (fx* h 4)) co si h))))
 
-  ;; Moves columns [c, ce) of four source rows into four adjacent lanes of consecutive output rows.
-  (def- transpose-rows4 ((d i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
-    (if (fx>= c ce) 0
-      (let ((o (fx* c rows)))
-        (i32! d o 0 (i32@ s0 c 0))
-        (i32! d o 1 (i32@ s1 c 0))
-        (i32! d o 2 (i32@ s2 c 0))
-        (i32! d o 3 (i32@ s3 c 0))
-        (transpose-rows4 d s0 s1 s2 s3 rows (fx+ c 1) ce))))
+  ;; The f32 patterns in the low, or high, halves of two eight-byte words, as one word.
+  (defmacro low-halves (a b) `(bits->f64 (u64-or (u64-and ,a 4294967295) (u64-shl ,b 32))))
+  (defmacro high-halves (a b) `(bits->f64 (u64-or (u64-shr ,a 32) (u64-and ,b 18446744069414584320))))
+  ;; Moves columns [c, ce) of the four source rows from s on, w bytes apart, into four adjacent lanes of consecutive
+  ;; output rows, two columns at a time while they last.
+  ;; @opt-hot
+  (def- transpose-rows4 ((d i64) (s i64) (w i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
+    (let ((o (fx* c 4)) (q (fx* (fx* c rows) 4)) (s2 (fx+ s (fx* w 2))))
+      (cond
+        ((fx<= (fx+ c 2) ce)
+         (let ((x0 (f64->bits (word@ s o))) (x1 (f64->bits (word@ s (fx+ o w))))
+               (x2 (f64->bits (word@ s2 o))) (x3 (f64->bits (word@ s2 (fx+ o w)))) (r (fx+ q (fx* rows 4))))
+           (word! d q (low-halves x0 x1))
+           (word! d (fx+ q 8) (low-halves x2 x3))
+           (word! d r (high-halves x0 x1))
+           (word! d (fx+ r 8) (high-halves x2 x3))
+           (transpose-rows4 d s w rows (fx+ c 2) ce)))
+        ((fx< c ce)
+         (progn
+           (i32! d (fx* c rows) 0 (i32@ s c 0))
+           (i32! d (fx* c rows) 1 (i32@ (fx+ s w) c 0))
+           (i32! d (fx* c rows) 2 (i32@ s2 c 0))
+           (i32! d (fx* c rows) 3 (i32@ (fx+ s2 w) c 0))
+           0))
+        (t 0))))
   ;; Moves columns [c, ce) of one source row into one lane of consecutive output rows.
   (def- transpose-row ((d i64) (s i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
     (if (fx>= c ce) 0
@@ -600,21 +1010,22 @@
         ((fx>= r rows) 0)
         ((fx>= (fx- rows r) 4)
          (progn
-           (transpose-rows4 d s (fx+ s w) (fx+ s (fx* w 2)) (fx+ s (fx* w 3)) rows c ce)
+           (transpose-rows4 d s w rows c ce)
            (transpose-tile dst src rows cols (fx+ r 4) c ce)))
         (t
          (progn
            (transpose-row d s rows c ce)
            (transpose-tile dst src rows cols (fx+ r 1) c ce))))))
-  ;; Transposes in tiles of 64 columns, so the output lines being filled stay in the first-level cache.
-  (def- transpose-tiles ((dst i64) (src i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+  ;; Transposes in tiles of w columns, which keep the output lines being filled in the first-level cache.
+  (def- transpose-tiles ((dst i64) (src i64) (rows i64) (cols i64) (w i64) (c i64)) -> i64 !ffi
     (if (fx>= c cols) 0
       (progn
-        (transpose-tile dst src rows cols 0 c (fxmin2 cols (fx+ c 64)))
-        (transpose-tiles dst src rows cols (fx+ c 64)))))
+        (transpose-tile dst src rows cols 0 c (fxmin2 cols (fx+ c w)))
+        (transpose-tiles dst src rows cols w (fx+ c w)))))
   ;; Writes the cols x rows transpose of the row-major rows x cols matrix src, bit for bit. dst must not overlap src.
   (def simd-transpose-2d-f32 ((dst i64) (src i64) (rows i64) (cols i64)) -> i64 !ffi
-    (if (fx<= rows 0) 0 (transpose-tiles dst src rows cols 0)))
+    ;; Row lengths near a power of two map the lines of a tile to a few sets, so tiles are narrow unless rows are few.
+    (if (fx<= rows 0) 0 (transpose-tiles dst src rows cols (if (fx< rows 4) 64 16) 0)))
 
   ;; ---- Block-quantized dot products ----
 
@@ -640,38 +1051,65 @@
   ;; Element k of the b-th run of 32 f32 values.
   (def- x32@ ((x i64) (b i64) (k i64)) -> f64 !ffi (ffi-read-f32 x (fx+ (fx* b 128) (fx* k 4))))
 
+  ;; Byte k of the weights of block b in each format.
+  (def- q8-0-byte ((q i64) (b i64) (k i64)) -> i64 !ffi (ffi-read-u8 q (fx+ (fx* b 34) (fx+ k 2))))
+  (def- q4-0-byte ((q i64) (b i64) (k i64)) -> i64 !ffi (ffi-read-u8 q (fx+ (fx* b 18) (fx+ k 2))))
+  (def- q4-g32-byte ((q i64) (b i64) (k i64)) -> i64 !ffi (ffi-read-u8 q (fx+ (fx* b 16) k)))
+  ;; Lane of weight k in the tables below, for a constant k.
+  (defmacro q8-0-slot (q b k) `(q8-0-byte ,q ,b ,k))
+  (defmacro q4-0-slot (q b k) (if (fx< k 16) `(q4-0-byte ,q ,b ,k) `(fx+ (q4-0-byte ,q ,b ,(fx- k 16)) 256)))
+  (defmacro q4-g32-slot (q b k)
+    (if (fx= (fxand k 1) 0) `(q4-g32-byte ,q ,b ,(fxshr k 1)) `(fx+ (q4-g32-byte ,q ,b ,(fxshr k 1)) 256)))
+  ;; Weights of every byte value: int8 in lanes 0-255.
+  (def- q8-table ((v !f64-vec) (i i64)) -> !f64-vec
+    (if (fx= i 256) v (q8-table (f64-vec-set v i (f64 (fx- (fxxor i 128) 128))) (fx+ i 1))))
+  ;; The low nibble less 8 in lanes 0-255 and the high nibble less 8 in lanes 256-511.
+  (def- q4-table ((v !f64-vec) (i i64)) -> !f64-vec
+    (if (fx= i 256) v
+      (let (((v !f64-vec) (f64-vec-set v i (f64 (fx- (fxand i 15) 8)))))
+        (q4-table (f64-vec-set v (fx+ i 256) (f64 (fx- (fxshr i 4) 8))) (fx+ i 1)))))
+
   ;; Defines (name q scales x n) -> f64 = sum over blocks of scale * (weights . x). Each full block runs 32 constant
   ;; lanes in eight interleaved sums, so address checks happen once per call. A partial last block uses its leading
-  ;; weights in order.
-  (defmacro def-quant-dot (name scale weight)
+  ;; weights in order. Rows of at least least elements read their weights, which are exact either way, from a table.
+  (defmacro def-quant-dot (name scale weight slot table lanes least)
     (let* ((partial (sym (cat (str name) "-partial")))
            (blocks (sym (cat (str name) "-blocks")))
-           (term (lambda (k) `(,weight q b ,k)))
-           (sum4 (lambda (k)
+           (looked (sym (cat (str name) "-looked")))
+           (direct (lambda (k) `(,weight q b ,k)))
+           (lookup (lambda (k) `(f64-vec-ref tab (,slot q b ,k))))
+           (sum4 (lambda (term k)
                    `(f64-fma ,(term (fx+ k 24)) (x32@ x b ,(fx+ k 24))
                              (f64-fma ,(term (fx+ k 16)) (x32@ x b ,(fx+ k 16))
                                       (f64-fma ,(term (fx+ k 8)) (x32@ x b ,(fx+ k 8))
-                                               (f64* ,(term k) (x32@ x b ,k))))))))
+                                               (f64* ,(term k) (x32@ x b ,k)))))))
+           (loop (lambda (fname extra term)
+                   `(def- ,fname (,@(if extra '((tab &f64-vec)) nil) (q i64) (scales i64) (x i64) (b i64) (e i64) (acc f64))
+                        -> f64 !ffi
+                      (if (fx>= b e) acc
+                        (let* ((s0 (f64+ ,(sum4 term 0) ,(sum4 term 1))) (s1 (f64+ ,(sum4 term 2) ,(sum4 term 3)))
+                               (s2 (f64+ ,(sum4 term 4) ,(sum4 term 5))) (s3 (f64+ ,(sum4 term 6) ,(sum4 term 7))))
+                          (,fname ,@(if extra '(tab) nil) q scales x (fx+ b 1) e
+                                  (f64-fma (,scale scales b) (f64+ (f64+ s0 s1) (f64+ s2 s3)) acc))))))))
       `(progn
          (def- ,partial ((q i64) (x i64) (b i64) (k i64) (n i64) (s f64)) -> f64 !ffi
            (if (fx>= k n) s
-             (,partial q x b (fx+ k 1) n (f64-fma ,(term 'k) (x32@ x b k) s))))
-         (def- ,blocks ((q i64) (scales i64) (x i64) (b i64) (e i64) (acc f64)) -> f64 !ffi
-           (if (fx>= b e) acc
-             (let* ((s0 (f64+ ,(sum4 0) ,(sum4 1))) (s1 (f64+ ,(sum4 2) ,(sum4 3)))
-                    (s2 (f64+ ,(sum4 4) ,(sum4 5))) (s3 (f64+ ,(sum4 6) ,(sum4 7))))
-               (,blocks q scales x (fx+ b 1) e
-                        (f64-fma (,scale scales b) (f64+ (f64+ s0 s1) (f64+ s2 s3)) acc)))))
+             (,partial q x b (fx+ k 1) n (f64-fma (,weight q b k) (x32@ x b k) s))))
+         ,(loop blocks nil direct)
+         ,(loop looked t lookup)
          (def- ,name ((q i64) (scales i64) (x i64) (n i64)) -> f64 !ffi
            (if (fx<= n 0) 0.0
-             (let* ((e (fxshr n 5)) (left (fxand n 31)) (acc (,blocks q scales x 0 e 0.0)))
+             (let* ((e (fxshr n 5)) (left (fxand n 31))
+                    (acc (if (and (fx>= n ,least) (heap-open?))
+                           (with-arena (,looked (,table (f64-vec-make ,lanes 0.0) 0) q scales x 0 e 0.0))
+                           (,blocks q scales x 0 e 0.0))))
                (if (fx= left 0) acc
                  (f64-fma (,scale scales e) (,partial q x e 0 left 0.0) acc))))))))
 
   ;; Block loops of the three weight formats.
-  (def-quant-dot q8-0-dot q8-0-scale q8-0-weight)
-  (def-quant-dot q4-0-dot q4-0-scale q4-0-weight)
-  (def-quant-dot q4-g32-dot q4-g32-scale q4-g32-weight)
+  (def-quant-dot q8-0-dot q8-0-scale q8-0-weight q8-0-slot q8-table 256 1024)
+  (def-quant-dot q4-0-dot q4-0-scale q4-0-weight q4-0-slot q4-table 512 1024)
+  (def-quant-dot q4-g32-dot q4-g32-scale q4-g32-weight q4-g32-slot q4-table 512 1024)
 
   ;; Dot product of a GGML Q8_0 row (34-byte blocks: f16 scale, 32 int8 weights) with n f32 values. If n is not a
   ;; multiple of 32, only the leading weights of the last block are used.

@@ -2,13 +2,23 @@
 ;;;
 ;;; Every buffer ends exactly at an inaccessible page, so one element read or written past the end faults. References
 ;;; are plain in-order f64 loops, exhaustive encodings, or ml.math_pure. Prints one line per group and exits 1 on any
-;;; mismatch.
+;;; mismatch. The last group builds this program again at -O1 and -O2 with --gc-size 65536, since only a build sets the
+;;; nursery, and runs parts of it on small and full heaps. It needs build/alien (or ALIEN_BIN) and the repository root.
 
 (import cpu.simd_kernels :as sk)
 (import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
 
 (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getrlimit "getrlimit" ((what i32) (out c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((what i32) (in c-ptr)) -> i32)
 
 ;; ---- Buffers and comparisons ----
 
@@ -62,7 +72,7 @@
 (def- sum-over ((f (fn (i64) i64 (!io !ffi !dyn))) (xs (list i64)) (acc i64)) -> i64 (!io !ffi !dyn)
   (if (null xs) acc (sum-over f (cdr xs) (fx+ acc (f (car xs))))))
 ;; Vector lengths around every unroll width.
-(def- lengths () -> (list i64) '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 100 129))
+(def- lengths () -> (list i64) '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 95 96 100 129 153))
 
 ;; Next state of a 31-bit linear congruential generator.
 (def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
@@ -182,6 +192,74 @@
       (sk/simd-gemm-f32 nil nil 19 7 13 1.0 (fx+ a 572) 13 b 7 0.0 (fx+ parts 308) 7)
       (fx+ (fx+ (fx+ r1 r2) (fx+ r3 r4))
            (fx+ (fx+ r5 r6) (bad "gemm row split" (lambda (i) (fx= (rb whole i) (rb parts i))) 0 210))))))
+
+;; Writes a depth sequence along row or vector p of length k whose in-order f64 sum is 0 after each period: 1, 2^53,
+;; zeros and -2^53 over 8 steps, or 1, 2^53, -2^53 and 0 over 4.
+(def- fill-cancel ((p i64) (i i64) (k i64) (period i64)) -> i64 !ffi
+  (if (fx>= i k) 0
+    (let ((r (mod i period)))
+      (wf p i (cond ((fx= r 0) 1.0) ((fx= r 1) 9007199254740992.0)
+                    ((fx= r (if (fx= period 8) 7 2)) -9007199254740992.0) (t 0.0)))
+      (fill-cancel p (fx+ i 1) k period))))
+;; fill-cancel on rows [i, m) of the row-major m x k matrix at p.
+(def- fill-cancel-rows ((p i64) (i i64) (m i64) (k i64) (period i64)) -> i64 !ffi
+  (if (fx>= i m) 0
+    (progn (fill-cancel (fx+ p (fx* (fx* i k) 4)) 0 k period) (fill-cancel-rows p (fx+ i 1) m k period))))
+
+;; Checks the addition order of one GEMM by raw bits, with either form of B. In-order f64 accumulation yields +0.0 (bits
+;; 0), or 1.0 (bits 1065353216) when one step follows the last period. Swapping two steps of a period changes the sum.
+(def- gemm-order ((m i64) (n i64) (k i64) (period i64)) -> i64 (!io !ffi !dyn)
+  (let* ((a (buf (fx* (fx* m k) 4))) (b (buf (fx* (fx* k n) 4))) (c (buf (fx* (fx* m n) 4)))
+         (want (if (fx= (mod k period) 1) 1065353216 0))
+         (run (lambda (tb)
+                (sk/simd-fill-f32 c (qnan) (fx* m n))
+                (let ((rc (sk/simd-gemm-f32 nil tb m n k 1.0 a k b (if tb k n) 0.0 c n)))
+                  (fx+ (chk "gemm order status" (fx= rc 0))
+                       (bad (cat "gemm addition order " (str (list tb m n k)))
+                            (lambda (q) (fx= (rb c q) want)) 0 (fx* m n)))))))
+    (fill-cancel-rows a 0 m k period)
+    (sk/simd-fill-f32 b 1.0 (fx* k n))
+    (fx+ (run nil) (run t))))
+;; gemm-order in register blocks (4 rows) and through packed vectors in slabs of eight, four and one steps, then the
+;; same for transposed GEMV with its column tail.
+(def- order-edges () -> i64 (!io !ffi !dyn)
+  (let* ((gm 32) (gn 51) (x (buf (fx* gm 4))) (ga (buf (fx* (fx* gm gn) 4))) (y (buf (fx* gn 4))))
+    (fill-cancel x 0 gm 8)
+    (sk/simd-fill-f32 ga 1.0 (fx* gm gn))
+    (sk/simd-fill-f32 y (qnan) gn)
+    (let ((rg (fx+ (fx+ (gemm-order 4 16 8 8) (gemm-order 32 64 8 8))
+                   (fx+ (gemm-order 32 64 12 4) (gemm-order 32 64 9 8))))
+          (rc (sk/simd-gemv-f32 t gm gn 1.0 ga gn x 0.0 y)))
+      (fx+ rg (fx+ (chk "gemv addition order status" (fx= rc 0))
+                   (bad "gemv addition order T" (lambda (j) (fx= (rb y j) 0)) 0 gn))))))
+
+;; Sets elements i, i + st, .. below n of p to v.
+(def- put-every ((p i64) (i i64) (n i64) (st i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (wf p i v) (put-every p (fx+ i st) n st v))))
+;; One 16 x n x k product of ones, with infinity in column 1 of A or in the first row of B, may not raise FE_INVALID
+;; (bit 0): infinity would meet a zero only in padding.
+(def- gemm-flag ((tb bool) (in-a bool) (n i64) (k i64)) -> i64 (!io !ffi !dyn)
+  (let ((a (buf (fx* k 64))) (b (buf (fx* (fx* k n) 4))) (c (buf (fx* n 64))))
+    (sk/simd-fill-f32 a 1.0 (fx* 16 k))
+    (sk/simd-fill-f32 b 1.0 (fx* k n))
+    (cond (in-a (put-every a 1 (fx* 16 k) k (inf)))
+          (tb (put-every b 0 (fx* k n) k (inf)))
+          (t (put-every b 0 n 1 (inf))))
+    (c-feclearexcept 1)
+    (sk/simd-gemm-f32 nil tb 16 n k 1.0 a k b (if tb k n) 0.0 c n)
+    (let ((raised (fxand (c-fetestexcept 1) 1)))
+      (fx+ (chk (cat "gemm padding flags " (str (list tb in-a n k))) (fx= raised 0))
+           (bad "gemm infinity" (lambda (i) (fx= (rb c i) 2139095040)) 0 (fx* 16 n))))))
+;; gemm-flag on widths and depths that leave padding in register blocks (n below 48) and in packed vectors. Skipped under
+;; Valgrind, which preloads a library and does not model the flags.
+(def- gemm-flags () -> i64 (!io !ffi !dyn)
+  (if (not (= (c-getenv "LD_PRELOAD") 0))
+    (progn (print "[SKIP] gemm padding flags: LD_PRELOAD is set") 0)
+    (let ((shape (lambda (n k)
+                   (fx+ (fx+ (gemm-flag nil t n k) (gemm-flag nil nil n k))
+                        (fx+ (gemm-flag t t n k) (gemm-flag t nil n k))))))
+      (fx+ (fx+ (shape 35 4) (shape 17 8))
+           (fx+ (fx+ (shape 52 6) (shape 49 7)) (fx+ (shape 259 11) (shape 61 9)))))))
 
 ;; One GEMV in one mode: exact on integer data, within one ulp on random data.
 (def- gemv-case ((tr bool) (m i64) (n i64) (beta f64)) -> i64 (!io !ffi !dyn)
@@ -356,6 +434,31 @@
     (sk/simd-softmax-f32 d x n)
     (bad label (lambda (i) (fx= (ulps d i (nth i want)) 0)) 0 n)))
 
+;; Lowers three of every seven elements to -inf, far below or just below the reach of e^x.
+(def- dent ((x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) x
+    (let ((r (mod i 7)))
+      (cond ((fx= r 3) (wf x i (-inf))) ((fx= r 5) (wf x i -1e30)) ((fx= r 6) (wf x i -710.0)) (t 0))
+      (dent x (fx+ i 1) n))))
+;; e^(x[i] - top), reading as 0 where the f32 result would underflow.
+(def- exp-term ((x i64) (top f64) (i i64)) -> f64 !ffi
+  (let ((v (f64- (rf x i) top))) (if (f64< v -200.0) 0.0 (mp/exp v))))
+;; Sum of exp-term.
+(def- exp-terms ((x i64) (top f64) (i i64) (n i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n) s (exp-terms x top (fx+ i 1) n (f64+ s (exp-term x top i)))))
+;; Softmax of a dented row, long enough for the packed blocks.
+(def- softmax-dented ((n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((x (dent (rand-buf n 59) 0 n)) (d (buf (fx* n 4))) (top (ref-max x 0 n (-inf))) (s (exp-terms x top 0 n 0.0)))
+    (sk/simd-softmax-f32 d x n)
+    (bad "softmax dented" (lambda (i) (fx<= (ulps d i (f64/ (exp-term x top i) s)) 1)) 0 n)))
+;; One NaN or +inf at the end of a long row makes every output NaN.
+(def- softmax-poison ((n i64)) -> i64 (!io !ffi !dyn)
+  (let ((x (rand-buf n 59)) (d (buf (fx* n 4))))
+    (wf x (fx- n 1) (qnan)) (sk/simd-softmax-f32 d x n)
+    (let ((r (bad "softmax long NaN" (lambda (i) (nan? (rf d i))) 0 n)))
+      (wf x (fx- n 1) (inf)) (sk/simd-softmax-f32 d x n)
+      (fx+ r (bad "softmax long +inf" (lambda (i) (nan? (rf d i))) 0 n)))))
+
 ;; Large offsets, masked entries and non-finite rows.
 (def- softmax-edges () -> i64 (!io !ffi !dyn)
   (let ((q (qnan)))
@@ -366,11 +469,68 @@
               (fx+ (softmax-row "softmax +inf" (list 1.0 (inf)) (list q q))
                    (softmax-row "softmax NaN" (list q 1.0 2.0) (list q q q)))))))
 
-;; Checks one activation on a list against expected values, bit for bit in f32 (NaN matches NaN).
+;; No softmax row may raise FE_DIVBYZERO: -inf is a constant, not -1 / 0. A real division by zero first finds the flag,
+;; which is bit 2 on x86-64 and bit 1 on AArch64, and shows that this host reports it. Valgrind does not.
+(def- softmax-flags () -> i64 (!io !ffi !dyn)
+  (let ((d (buf 1200)) (z (buf 4)))
+    (c-feclearexcept 6)
+    (wf d 0 (f64/ 1.0 (rf z 0)))
+    (let ((flag (fxand (c-fetestexcept 6) 6)))
+      (if (fx= flag 0) (progn (print "[SKIP] softmax flags: this host does not report FE_DIVBYZERO") 0)
+        (sum-over (lambda (n)
+                    (let ((x (dent (rand-buf n 59) 0 n)) (low (buf (fx* n 4))))
+                      (put-every low 0 n 1 (-inf))
+                      (c-feclearexcept 6)
+                      (sk/simd-softmax-f32 d x n) (sk/simd-softmax-f32 d low n)
+                      (wf x (fx- n 1) (inf)) (sk/simd-softmax-f32 d x n)
+                      (wf x (fx- n 1) (qnan)) (sk/simd-softmax-f32 d x n)
+                      (chk (cat "softmax FE_DIVBYZERO n=" (str n)) (fx= (fxand (c-fetestexcept 6) flag) 0))))
+                  '(1 5 95 96 300) 0)))))
+
+;; Checks one activation on a list against expected values, bit for bit in f32 (NaN matches NaN), then on the list
+;; repeated twelve times, which reaches the packed blocks.
 (def- act-row ((label str) (gelu bool) (xs (list f64)) (want (list f64))) -> i64 (!io !ffi !dyn)
-  (let* ((n (length xs)) (x (list-buf xs)) (d (buf (fx* n 4))))
-    (if gelu (sk/simd-gelu-f32 d x n) (sk/simd-silu-f32 d x n))
-    (bad label (lambda (i) (fx= (ulps d i (nth i want)) 0)) 0 n)))
+  (let* ((c (length xs)) (x (list-buf xs)) (long (fx* c 12)) (y (buf (fx* long 4))) (d (buf (fx* long 4)))
+         (tile (lambda (self i) (if (fx>= i long) 0 (progn (wf y i (rf x (mod i c))) (self self (fx+ i 1))))))
+         (run (lambda (src n)
+                (if gelu (sk/simd-gelu-f32 d src n) (sk/simd-silu-f32 d src n))
+                (bad label (lambda (i) (fx= (ulps d i (nth (mod i c) want)) 0)) 0 n))))
+    (tile tile 0)
+    (fx+ (run x c) (run y long))))
+
+;; Checks raw IEEE-754 f32 bits (not ulps) for +0.0, -0.0, -inf, and distinct NaN payloads through packed activations.
+(def- act-bits () -> i64 (!io !ffi !dyn)
+  (let* ((pats '(0 2147483648 4286578688 2143289345 2143289410 4290773041))
+         (c (length pats))
+         (fill (lambda (self p i n)
+                 (if (fx>= i n) 0 (progn (wb p i (nth (mod i c) pats)) (self self p (fx+ i 1) n)))))
+         (check-op (lambda (label kind want-nz)
+                     (let* ((n1 96) (n2 132)
+                            (xs (buf (fx* c 4))) (us (buf (fx* c 4))) (ds (buf (fx* c 4)))
+                            (xp (buf (fx* n2 4))) (up (buf (fx* n2 4))) (dp (buf (fx* n2 4)))
+                            (exec (lambda (dst src u n)
+                                    (cond ((fx= kind 0) (sk/simd-silu-f32 dst src n))
+                                          ((fx= kind 1) (sk/simd-swiglu-f32 dst src u n))
+                                          (t (sk/simd-gelu-f32 dst src n)))))
+                            (run-len (lambda (n)
+                                       (exec dp xp up n)
+                                       (fx+ (bad (cat label " bits n=" (str n))
+                                                 (lambda (i) (fx= (rb dp i) (rb ds (mod i c)))) 0 n)
+                                            (chk (cat label " sign+nan n=" (str n))
+                                                 (and (fx= (rb dp 0) 0)
+                                                      (fx= (rb dp 1) want-nz)
+                                                      (fx= (rb dp 2) 2147483648)
+                                                      (fx= (rb dp 3) 2143289345)
+                                                      (fx= (rb dp 4) 2143289410)
+                                                      (fx= (rb dp 5) 4290773041)
+                                                      (not (fx= (rb dp 3) (rb dp 4)))))))))
+                       (fill fill xs 0 c) (sk/simd-fill-f32 us 1.0 c)
+                       (fill fill xp 0 n2) (sk/simd-fill-f32 up 1.0 n2)
+                       (exec ds xs us c)
+                       (fx+ (run-len n1) (run-len n2))))))
+    (fx+ (check-op "silu" 0 2147483648)
+         (fx+ (check-op "swiglu" 1 2147483648)
+              (check-op "gelu" 2 0)))))
 
 ;; Golden values computed outside Alien, tails and special values.
 (def- act-golden () -> i64 (!io !ffi !dyn)
@@ -489,6 +649,147 @@
          (fx+ (chk "q4 lo 0 hi 15, scale -1" (f64= (sk/simd-q4-0-dot-f32 q4 x 32) 16.0))
               (chk "q4_g32 lo 15 hi 0, scale 2" (f64= (sk/simd-q4-g32-dot-f32 g one x 32) -32.0))))))
 
+;; ---- Small and full heaps ----
+
+;; A list of the integers 1 to n, held as live data.
+(def- ballast ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (ballast (fx- n 1) (cons n acc))))
+;; Sum of a list. Reading the whole ballast after the kernels keeps it live while they run.
+(def- weigh ((xs (list i64)) (s i64)) -> i64 (if (null xs) s (weigh (cdr xs) (fx+ s (car xs)))))
+;; Runs packed kernel k into d. x and y hold 90000 random values, and q one stamped row per format, 8 KiB apart.
+(def- packed-op ((k i64) (d i64) (x i64) (y i64) (q i64) (scales i64)) -> i64 !ffi
+  (cond ((fx= k 0) (sk/simd-gemm-f32 nil nil 256 256 9 1.0 x 9 y 256 0.0 d 256))
+        ((fx= k 1) (sk/simd-gemm-f32 nil t 32 64 32 1.0 x 32 y 32 0.0 d 64))
+        ((fx= k 2) (sk/simd-gemv-f32 t 300 300 1.0 x 300 y 0.0 d))
+        ((fx= k 3) (sk/simd-softmax-f32 d x 4096))
+        ((fx= k 4) (sk/simd-silu-f32 d x 4096))
+        ((fx= k 5) (sk/simd-swiglu-f32 d x y 4096))
+        ((fx= k 6) (sk/simd-gelu-f32 d x 4096))
+        (t (wf d 0 (quant-dot (fx- k 7) (fx+ q (fx* (fx- k 7) 8192)) scales x 4096)))))
+;; Runs packed kernels [k, 10), each into d.
+(def- packed-ops ((k i64) (d i64) (x i64) (y i64) (q i64) (scales i64)) -> i64 !ffi
+  (if (fx= k 10) 0 (fx+ (packed-op k d x y q scales) (packed-ops (fx+ k 1) d x y q scales))))
+;; Repeats a kernel, so that vectors it left behind would fill the heap.
+(def- packed-rep ((k i64) (d i64) (x i64) (y i64) (q i64) (scales i64) (left i64)) -> i64 !ffi
+  (if (fx= left 0) 0 (fx+ (packed-op k d x y q scales) (packed-rep k d x y q scales (fx- left 1)))))
+;; True when elements [i, n) hold the same bits. It allocates nothing.
+(def- same-bits? ((p i64) (q i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t) ((fx= (rb p i) (rb q i)) (same-bits? p q (fx+ i 1) n)) (t nil)))
+;; Compares kernels [k, 10) with a run made before the live data existed. Outputs are 256 KiB apart in first and again.
+(def- packed-again ((k i64) (first i64) (again i64) (x i64) (y i64) (q i64) (scales i64) (acc i64)) -> i64 (!io !ffi)
+  (if (fx= k 10) acc
+    (let* ((o (fx* k 262144)) (rc (packed-rep k (fx+ again o) x y q scales 50)))
+      (packed-again (fx+ k 1) first again x y q scales
+                    (fx+ acc (chk "small heap kernel"
+                                  (and (fx= rc 0) (same-bits? (fx+ first o) (fx+ again o) 0 65536))))))))
+;; Large kernels in a 64 KiB nursery: against the references on an empty heap, then again with 40 KB of live data.
+(def- small-heap-child () -> i64 (!io !ffi !dyn)
+  (let* ((x (rand-buf 90000 81)) (y (rand-buf 90000 83)) (scales (stamp-f32 (buf 512) 0 128))
+         (q (fill-bytes (buf 24576) 0 24576 85)) (first (buf 2621440)) (again (buf 2621440))
+         (once (lambda (self k)
+                 (if (fx= k 10) 0 (fx+ (packed-op k (fx+ first (fx* k 262144)) x y q scales) (self self (fx+ k 1)))))))
+    (stamp q 34 0 128)
+    (stamp (fx+ q 8192) 18 0 128)
+    (let* ((refs (fx+ (fx+ (gemm-shape 260 264 9) (gemv-shape 300 300))
+                      (fx+ (fx+ (softmax-dented 4096) (act-lengths 4096))
+                           (sum-over (lambda (fmt) (quant-len fmt 1024)) '(0 1 2) 0))))
+           (rc (once once 0)) (live (ballast 2500 nil))
+           (bad-count (packed-again 0 first again x y q scales 0)))
+      (fx+ (fx+ refs bad-count) (chk "live data" (and (fx= rc 0) (fx= (weigh live 0) 3126250)))))))
+;; Twenty 256 x 256 x 5 products.
+(def- gemm-rep ((left i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (if (fx= left 0) 0
+    (fx+ (sk/simd-gemm-f32 nil nil 256 256 5 1.0 a 5 b 256 0.0 c 256) (gemm-rep (fx- left 1) a b c))))
+;; Holds n live cells, and beside them runs gemm-rep and every other packed kernel once unless idle.
+(def- live-child ((n i64) (idle bool)) -> i64 (!io !ffi)
+  (let* ((x (rand-buf 90000 87)) (y (rand-buf 90000 89)) (scales (buf 512)) (q (buf 24576)) (d (buf 262144))
+         (live (ballast n nil))
+         (rc (if idle 0 (fx+ (gemm-rep 20 x y d) (packed-ops 3 d x y q scales)))))
+    (chk "kernels beside live data" (and (fx= rc 0) (fx= (weigh live 0) (fx/ (fx* n (fx+ n 1)) 2))))))
+;; Runs a child of exe with kib KiB of address space and no cap on the heap.
+(def- limited ((exe str) (kib i64) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "/bin/sh" "-c" "ulimit -v \"$1\" && shift && ALIEN_MAX_HEAP=0 exec \"$0\" \"$@\"" exe (str kib))
+                       args) ""))
+;; Least of kib, kib + 100, .. up to 40000 KiB in which the idle child passes beside 100000 cells.
+(def- least-space ((exe str) (kib i64)) -> i64 !exec
+  (if (or (fx> kib 40000) (fx= (at (limited exe kib '("--idle" "100000")) 0) 0)) kib (least-space exe (fx+ kib 100))))
+;; Runs every child of one build. Under a 64 KiB cap, the first collection beside 2800 live cells fails, and 5100 cells
+;; leave no room for a vector at all, but the scalar loops still finish. The 6000 cells of the control can't fit, which
+;; shows that both the cap and the small nursery are in force. The kernels can't see a limit on the address space, so
+;; there they must leave no dead vectors: they get 200 KiB more than a child that runs none of them.
+(def- heap-children ((opt str) (exe str)) -> i64 (!io !exec)
+  (let* ((run (lambda (cap args) (sh/exec-cmd (append (list "/usr/bin/env" cap exe) args) "")))
+         (child (lambda (label r)
+                  (chk (cat label " " opt ": " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (equal (at r 1) "PASS child\n")))))
+         (cap "ALIEN_MAX_HEAP=65536") (open "ALIEN_MAX_HEAP=0") (full (run cap '("--live" "6000"))))
+    (fx+ (fx+ (fx+ (child "small heap" (run cap '("--small" "0"))) (child "small nursery" (run open '("--small" "0"))))
+              (fx+ (child "2800 live cells" (run cap '("--live" "2800"))) (child "5100 live cells" (run cap '("--live" "5100")))))
+         (fx+ (chk (cat "control: 6000 live cells do not fit " opt)
+                   (and (not (fx= (at full 0) 0)) (s/contains (at full 2) "Out of memory")))
+              (child "limited address space" (limited exe (fx+ (least-space exe 6000) 200) '("--live" "100000")))))))
+;; Builds this file at one level with a 64 KiB nursery and runs the children.
+(def- heap-build ((alien str) (dir str) (opt str)) -> i64 (!io !exec)
+  (let* ((exe (cat dir "/boundary" opt))
+         (r (sh/exec-cmd (list alien opt "--gc-size" "65536" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+                               "--file" "tests/ml/rt_aln/cpu/test_cpu_simd_boundary.aln" "--link-exe" exe "--link-lib" "m") "")))
+    (if (fx= (at r 0) 0) (heap-children opt exe) (chk (cat "child build " opt ": " (at r 1) (at r 2)) nil))))
+;; Every child at both levels.
+(def- heaps () -> i64 (!io !fs-ro !exec !try)
+  (let ((alien (or (sh/getenv "ALIEN_BIN") "build/alien")))
+    (if (not (sh/exec-p alien)) (progn (print (cat "[SKIP] small and full heaps: " alien " not found")) 0)
+      (sh/with-temp-dir "simd-boundary"
+        (lambda ((dir str)) -> i64 (fx+ (heap-build alien dir "-O1") (heap-build alien dir "-O2")))))))
+
+;; ---- Failed allocation ----
+
+;; Takes at most left blocks of 2 KiB, or fewer when malloc fails first, linking each to the one before.
+(def- drain ((last i64) (left i64)) -> i64 !ffi
+  (let ((p (if (fx<= left 0) 0 (c-malloc 2048))))
+    (if (= p 0) last (progn (ffi-write-i64 p 0 last) (drain p (fx- left 1))))))
+;; Frees the chain made by drain.
+(def- refill ((p i64)) -> i64 !ffi (if (= p 0) 0 (let ((next (ffi-read-i64 p 0))) (c-free p) (refill next))))
+;; True when malloc can't give even one more block.
+(def- dry? () -> bool !ffi (let ((p (c-malloc 2048))) (if (= p 0) t (progn (c-free p) nil))))
+;; Runs one 40 x 56 GEMM per transpose mode and beta, at depths 9 to 16, into consecutive outputs at d.
+(def- oom-ops ((i i64) (d i64) (x i64) (y i64)) -> i64 !ffi
+  (if (fx= i 8) 0
+    (fx+ (sk/simd-gemm-f32 (fx> (fxand i 1) 0) (fx> (fxand i 2) 0) 40 56 (fx+ i 9) 1.5 x 40 y 56 (if (fx> i 3) -0.5 0.0)
+                           (fx+ d (fx* i 8960)) 56)
+         (oom-ops (fx+ i 1) d x y))))
+;; oom-ops into d1 as usual and into d2 without malloc, with the address space limited to the 4 KiB in new. Restores the
+;; limit in old. At most 64 MiB is taken to use up what malloc holds already.
+(def- oom-compare ((old i64) (new i64) (x i64) (y i64)) -> i64 (!io !ffi !dyn)
+  (let* ((d1 (rand-buf 17920 97)) (d2 (rand-buf 17920 97)) (rc1 (oom-ops 0 d1 x y)))
+    (if (not (fx= (c-setrlimit 9 new) 0)) (chk "setrlimit for the failed malloc" nil)
+      (let* ((held (drain 0 32768)) (dry (dry?)) (rc2 (if dry (oom-ops 0 d2 x y) 0)))
+        (refill held)
+        (fx+ (fx+ (chk "limit restored" (fx= (c-setrlimit 9 old) 0)) (chk "malloc fails within 64 MiB" dry))
+             (fx+ (chk "failed malloc" (and (fx= rc1 0) (fx= rc2 0)))
+                  (bad "failed malloc bits" (lambda (i) (fx= (rb d1 i) (rb d2 i))) 0 17920)))))))
+
+;; Repeats one m x n x 9 product.
+(def- leak-rep ((left i64) (m i64) (n i64) (x i64) (y i64) (d i64)) -> i64 !ffi
+  (if (fx= left 0) 0 (fx+ (sk/simd-gemm-f32 nil nil m n 9 1.0 x 9 y n 0.0 d n) (leak-rep (fx- left 1) m n x y d))))
+;; Pages of address space in use.
+(def- pages-used () -> i64 !fs-ro (string-to-number (car (s/split-ws (read-file "/proc/self/statm")))))
+;; 20000 products may not use 32 MiB more address space than one. A workspace is 8 to 9 KiB, so leaking them takes 160 MB
+;; or more, well past what malloc may have had in reserve.
+(def- leak-check ((label str) (m i64) (n i64) (x i64) (y i64)) -> i64 (!io !fs-ro !ffi)
+  (let* ((d (buf (fx* (fx* m n) 4))) (r1 (leak-rep 1 m n x y d)) (before (pages-used)) (r2 (leak-rep 20000 m n x y d))
+         (grown (fx- (pages-used) before)))
+    (chk (cat label " frees its workspace, pages grown: " (str grown)) (and (fx= (fx+ r1 r2) 0) (fx< grown 8192)))))
+
+;; GEMM leaks nothing in packed vectors (32 x 64) or register blocks (15 x 40), and gives the same bits without malloc.
+;; Valgrind keeps freed blocks and could not work under a limit on the address space.
+(def- mallocs () -> i64 (!io !fs-ro !ffi !dyn)
+  (let ((x (rand-buf 4096 91)) (y (rand-buf 4096 93)) (old (buf 16)) (new (buf 16)))
+    (if (or (not (= (c-getenv "LD_PRELOAD") 0)) (not (fx= (c-getrlimit 9 old) 0)))
+      (progn (print "[SKIP] failed malloc and leaks: LD_PRELOAD is set or there is no RLIMIT_AS") 0)
+      (progn
+        (ffi-write-i64 new 0 4096)
+        (ffi-memcpy (fx+ new 8) (fx+ old 8) 8)
+        (let* ((r1 (leak-check "packed gemm" 32 64 x y)) (r2 (leak-check "register gemm" 15 40 x y)))
+          (fx+ (fx+ r1 r2) (oom-compare old new x y)))))))
+
 ;; ---- Runner ----
 
 ;; Prints one group result and passes its failure count on.
@@ -496,32 +797,52 @@
   (progn (print (cat (if (fx= fails 0) "PASS " "FAIL ") name)) fails))
 
 ;; Runs every group; the exit status is 0 only when none failed.
-(def main () -> i64 (!io !ffi !dyn)
+(def- run-all () -> i64 (!io !fs-ro !ffi !exec !try !dyn)
   (let* ((lens (lengths))
          (a (group "isa caps" (chk "caps" (equal (sk/simd-isa-caps) "portable-o2"))))
          (b (group "dot axpy scale fill" (sum-over level1 lens 0)))
          (c (group "gemm shapes, 4 transpose modes"
-                   (fx+ (fx+ (fx+ (gemm-shape 1 1 1) (gemm-shape 3 5 7)) (fx+ (gemm-shape 4 4 4) (gemm-shape 5 3 17)))
+                   (fx+ (fx+ (fx+ (fx+ (gemm-shape 1 1 1) (gemm-shape 3 5 7)) (fx+ (gemm-shape 4 4 4) (gemm-shape 5 3 17)))
                         (fx+ (fx+ (gemm-shape 8 8 1) (gemm-shape 17 65 3))
-                             (fx+ (gemm-shape 131 9 130) (gemm-shape 6 133 257))))))
-         (d (group "gemm edges" (gemm-edges)))
-         (e (group "gemv" (fx+ (fx+ (gemv-shape 1 1) (gemv-shape 3 17)) (fx+ (gemv-shape 17 3) (gemv-shape 65 40)))))
+                             (fx+ (gemm-shape 131 9 130) (gemm-shape 6 133 257))))
+                        ;; Packed vectors: the smallest shape, then partial tiles, panels and slabs.
+                        (fx+ (fx+ (gemm-shape 16 48 4) (gemm-shape 17 300 11)) (fx+ (gemm-shape 270 50 9) (gemm-shape 33 65 134))))))
+         (d (group "gemm edges" (fx+ (gemm-edges) (fx+ (order-edges) (gemm-flags)))))
+         (e (group "gemv" (fx+ (fx+ (fx+ (gemv-shape 1 1) (gemv-shape 3 17)) (fx+ (gemv-shape 17 3) (gemv-shape 65 40)))
+                               (fx+ (gemv-shape 37 61) (gemv-shape 41 271)))))
          (f (group "bf16 exhaustive" (bf16-test)))
          (g (group "f16 exhaustive" (f16-test)))
          (h (group "narrowing edges" (fx+ (narrow-edges) (sum-over convert-lengths lens 0))))
          (i (group "rmsnorm layernorm" (fx+ (norm-golden) (sum-over norms (cdr lens) 0))))
-         (j (group "softmax" (fx+ (softmax-edges) (sum-over softmax-len lens 0))))
+         (j (group "softmax" (fx+ (fx+ (softmax-edges) (sum-over softmax-len lens 0))
+                                      (fx+ (fx+ (softmax-flags) (sum-over softmax-dented '(95 96 153 300) 0))
+                                           (sum-over softmax-poison '(95 96 153 300) 0)))))
          (k (group "silu swiglu gelu"
-                   (fx+ (fx+ (act-golden) (sum-over act-lengths lens 0))
-                        (fx+ (act-sweep -110.0 0.0137 16000) (act-sweep -16.0 0.0021 16000)))))
+                   (fx+ (fx+ (act-golden) (act-bits))
+                        (fx+ (sum-over act-lengths lens 0)
+                             (fx+ (act-sweep -110.0 0.0137 16000) (act-sweep -16.0 0.0021 16000))))))
          (l (group "rope" (fx+ (rope-golden) (sum-over rope-len lens 0))))
          (m (group "transpose"
                    (fx+ (fx+ (transpose-case 1 1) (transpose-case 1 17)) (fx+ (fx+ (transpose-case 17 1) (transpose-case 5 7))
                         (fx+ (transpose-case 64 64) (transpose-case 67 131))))))
+         ;; Rows of 1024 or more elements read their weights from a table.
+         (rows (append lens '(1023 1024 1067)))
          (n (group "q8_0 q4_0 q4_g32"
                    (fx+ (quant-extremes)
-                        (fx+ (sum-over (lambda (z) (quant-len 0 z)) lens 0)
-                             (fx+ (sum-over (lambda (z) (quant-len 1 z)) lens 0) (sum-over (lambda (z) (quant-len 2 z)) lens 0))))))
-         (bad-count (fx+ (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h))) (fx+ (fx+ (fx+ i j) (fx+ k l)) (fx+ m n)))))
+                        (fx+ (sum-over (lambda (z) (quant-len 0 z)) rows 0)
+                             (fx+ (sum-over (lambda (z) (quant-len 1 z)) rows 0) (sum-over (lambda (z) (quant-len 2 z)) rows 0))))))
+         (o (group "failed malloc, leaks" (mallocs)))
+         (r (group "small and full heaps" (heaps)))
+         (bad-count (fx+ (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))
+                         (fx+ (fx+ (fx+ i j) (fx+ k l)) (fx+ (fx+ m n) (fx+ o r))))))
     (print (if (fx= bad-count 0) "test_cpu_simd_boundary: ALL PASS" (cat "test_cpu_simd_boundary: FAILURES " (str bad-count))))
     (if (fx= bad-count 0) 0 1)))
+
+;; Runs the suite, or only the child that the last two arguments describe.
+(def main () -> i64 (!io !fs-ro !ffi !exec !try !dyn)
+  (let* ((args (reverse (sys-argv))) (mode (if (fx= (len args) 3) (nth 1 args) "")))
+    (cond
+      ((equal mode "--small") (if (fx= (group "child" (small-heap-child)) 0) 0 1))
+      ((or (equal mode "--live") (equal mode "--idle"))
+       (if (fx= (group "child" (live-child (string-to-number (car args)) (equal mode "--idle"))) 0) 0 1))
+      (t (run-all)))))
