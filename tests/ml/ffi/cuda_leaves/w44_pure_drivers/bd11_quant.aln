@@ -1,0 +1,432 @@
+;;; Quantized matmul part of the BD11 driver: ext/ml/rt_cuda_quant.h and its planner in rt_quant_suite_leaves.aln.
+
+(module w44_pure_drivers.bd11_quant
+  (import w44_pure_drivers.bd11_kit)
+  (import w44_pure_drivers.bd11_mocks)
+  (export test-quant pin-quant pin-quant-spans pin-quant-launch)
+
+  (extern-c qs-classify "qs_as_quant_classify_verb" ((verb c-ptr) (n i64)) -> i64)
+  (extern-c qs-plan "qs_as_quant_plan" ((req c-ptr) (rn i64) (slots c-ptr) (sn i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; ---- Planner inputs: a request, seven tensor descriptions, the plan, and the kernel table of the runtime ----
+
+  (struct Case (req int) (slots int) (plan int) (specs int))
+  (def- new-case () -> Case !ffi (make-Case (raw 64) (raw 224) (raw 160) (symbol "bd11_qmma_specs")))
+  (def- plan ((c Case)) -> i64 !ffi (qs-plan (case-req c) 64 (case-slots c) 224 (case-plan c) 160))
+  ;; op, M, N, K and group of a request without a symmetric flag.
+  (def- req! ((c Case) (op i64) (m int) (n int) (k int) (group i64)) -> bool !ffi
+    (put-words! (case-req c) 0 (list op 1 m n k group 0 0)) t)
+  ;; Tensor i. Flags 3 mean present and on the device.
+  (def- slot-at! ((c Case) (i i64) (dev int) (n int) (dt int) (flags int)) -> bool !ffi
+    (put-words! (case-slots c) (fx* 4 i) (list dev n dt flags)) t)
+  (def- set-dev! ((c Case) (i i64) (dev int)) -> bool !ffi (word! (case-slots c) (fx* 4 i) dev))
+  (def- dev-of ((c Case) (i i64)) -> int !ffi (word (case-slots c) (fx* 4 i)))
+  (def- set-numel! ((c Case) (i i64) (n int)) -> bool !ffi (word! (case-slots c) (fx+ (fx* 4 i) 1) n))
+  (def- set-dtype! ((c Case) (i i64) (dt i64)) -> bool !ffi (word! (case-slots c) (fx+ (fx* 4 i) 2) dt))
+  (def- set-flags! ((c Case) (i i64) (flags i64)) -> bool !ffi (word! (case-slots c) (fx+ (fx* 4 i) 3) flags))
+  ;; Words of a plan.
+  (def- P-KIND () -> i64 0)
+  (def- P-GX () -> i64 3)
+  (def- P-ARGS () -> i64 7)
+  (def- planned ((c Case) (i i64)) -> int !ffi (word (case-plan c) i))
+
+  ;; ---- Reference of the kernel choice ----
+
+  ;; Member of row kid in the table specs of the runtime.
+  (def- spec ((specs int) (kid i64) (field str)) -> int !ffi
+    (get (+ specs (fx* kid (size "RtQmmaSpec"))) (cat "RtQmmaSpec." field)))
+  (def- ceil ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+  ;; Number of the tensor core kernel for M x N x K: W8 wide, mid, m32, skinny; W4 wide, mid, skinny; W8 and W4 vectors
+  ;; t1, t2.
+  (def- kernel-id ((w4 bool) (m i64) (n i64) (k i64) (group i64)) -> i64
+    (cond
+      ((and (fx<= m 16) (fx= (mod k 128) 0) (or (not w4) (fx= group 128))) (fx+ (if w4 9 7) (if (fx<= m 8) 0 1)))
+      (w4 (cond ((fx<= m 32) 6) ((and (fx>= m 256) (fx>= n 5120) (fx<= k 4096)) 4) (t 5)))
+      ((fx<= m 32) (if (and (fx>= n 4096) (fx= (mod k 128) 0)) 2 3))
+      (t (if (or (fx< m 256) (fx<= n 2048)) 1 0))))
+  ;; (kernel gx gy bx smem) of a tensor core launch, or nil when the shape, type or alignment rules it out.
+  (def- tensor-core ((specs int) (w4 bool) (dt i64) (m i64) (n i64) (k i64) (group i64) (x int) (w int)) -> (list int)
+    !ffi
+    (if (or (fx= dt (DT-F32)) (fx< m 2) (not (fx= (mod k 32) 0)) (not (= (mod x 16) 0)) (not (= (mod w 16) 0))
+            (and w4 (> (* n (ceil k group)) 4294967295)))
+      nil
+      (let* ((id (kernel-id w4 m n k group)) (gm (ceil m (spec specs id "bm"))) (gn (ceil n (spec specs id "bn")))
+             (warps (imax 1 (imin 8 (fx/ k 256))))
+             (decode (= (spec specs id "threads") 0))
+             (grid (if decode (list gn gm (fx* 32 warps) (* warps (* 512 (/ (spec specs id "bm") 8))))
+                       (list gm gn (spec specs id "threads") (spec specs id "smem")))))
+        (if (or (> (nth 1 grid) 65535) (not (= (mod k (spec specs id "bk")) 0))) nil (cons id grid)))))
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; What to plan for op 2 or 3 (vector) or 4 or 5 (matrix): the bits that the kernel sets in the set of kernels seen,
+  ;; where 11 and 12 are the vector kernels without an exact shape of 128 and 256 threads, then kind, kernel, f16, gx,
+  ;; gy, bx and smem.
+  (def- want-plan ((specs int) (op i64) (w4 bool) (dt i64) (m i64) (n i64) (k i64) (group i64) (x int) (w int)) ->
+    (list int) !ffi
+    (let ((tc (tensor-core specs w4 dt m n k group x w)) (vector (fx< op 4)))
+      (cond
+        (tc (cons (fxshl 1 (fix (car tc))) (cons 1 (cons (car tc) (cons (if (fx= dt (DT-F16)) 1 0) (cdr tc))))))
+        ((and vector (fx> m 1) (not (fx= dt (DT-F32))) (fx= (mod k 128) 0) (or (not w4) (fx= group 128)))
+         (let ((bx (if (and (fx> k 4096) (fx<= n 4096)) 256 128)))
+           (cons (if (fx= bx 256) 6144 2048)
+                 (list 0 (if w4 6 7) 0 (ceil n 16) 1 bx (* (/ bx 32) (+ (* 16 (if w4 80 144)) 512))))))
+        (vector (cons 0 (list 0 op 0 (ceil n 4) m 128 0)))
+        (t (cons 0 (list 0 op 0 (* (ceil n 32) (ceil m 16)) 1 256 0))))))
+
+  ;; Plans one shape and checks grid and all 13 arguments. mi, ni and ki are the positions of M, N and K in their lists.
+  (def- check-shape ((c Case) (dt i64) (w4 bool) (mi i64) (ni i64) (ki i64)) -> bool !ffi
+    (let* ((m (nth mi '(1 2 4 8 9 16 17 32 33 64 255 256 512))) (n (nth ni '(64 2048 4096 5119 5120 8192)))
+           (k (nth ki '(32 64 96 128 256 1024 4096 4224)))
+           (group (if w4 (nth (mod (fx+ mi (fx+ ni ki)) 3) '(32 64 128)) 0))
+           (op (fx+ (if (and (fx<= m 8) (fx= (mod (fx+ mi ki) 2) 1)) 2 4) (if w4 1 0)))
+           (groups (if w4 (ceil k group) 0)) (shift (if w4 (nth (mod (fx+ mi (fx+ ni ki)) 3) '(5 6 7)) 0))
+           (x (if (or (and (fx= mi 2) (or (fx= ni 0) (fx= ni 2))) (and (fx= mi 3) (fx= ni 2))) (dv "10008")
+                  (dv "10000")))
+           (w (dv "100000000")) (scale (dv "200000000")) (zero (if w4 (dv "300000000") 0)) (y (dv "400000000"))
+           (scales (if w4 (* n groups) n)))
+      (req! c op m n k group)
+      (clear! (case-slots c) 224)
+      (clear! (case-plan c) 160)
+      (slot-at! c 0 x (* m k) dt 3)
+      (slot-at! c 1 w (if w4 (/ (* n k) 8) (* n k)) (if w4 (DT-U32) (DT-U8)) 3)
+      (slot-at! c 2 scale scales (DT-F32) 3)
+      (if w4 (slot-at! c 3 zero scales (DT-F32) 3) nil)
+      (slot-at! c 4 y (* m n) (DT-F32) 3)
+      (ck "a linear plan is accepted" (fx= (plan c) 0))
+      (let ((want (want-plan (case-specs c) op w4 dt m n k group x w)))
+        (var! "seen" (fxor (fix (var "seen")) (fix (car want))))
+        (ck "kernel, grid and shared memory of a linear plan"
+          (same-words? (case-plan c) 0 (cdr want))))
+      (ck "all 13 arguments of a linear plan"
+          (same-words? (case-plan c) (P-ARGS) (list x w scale zero y 0 0 m n k groups shift dt)))))
+
+  (def- check-verbs () -> bool !ffi
+    (let ((verbs (list "QUANT_PACK_W8" "QUANT_PACK_W4" "QUANT_W8A16_GEMV" "QUANT_W4A16_GEMV" "QUANT_W8A16_GEMM"
+                       "QUANT_W4A16_GEMM" "QUANT_WARMUP")))
+      (times (i 7) (ck "verb number" (fx= (qs-classify (cstr (nth i verbs)) (len (nth i verbs))) i)))
+      (ck "QUANT_MATMUL is no verb" (fx= (qs-classify (cstr "QUANT_MATMUL") 12) -1))
+      (ck "QUANT_PACK_W2 is no verb" (fx= (qs-classify (cstr "QUANT_PACK_W2") 13) -1))
+      (ck "a null verb" (fx= (qs-classify 0 12) -1))
+      (ck "a verb of negative length" (fx= (qs-classify (cstr "QUANT_WARMUP") -1) -1))
+      (ck "a null verb of the least length" (fx= (qs-classify 0 -9223372036854775808) -1))))
+
+  (def- check-oracle () -> bool !ffi
+    (let ((c (new-case)))
+      (check-verbs)
+      (var! "seen" 0)
+      (each (dt (list (DT-F32) (DT-BF16) (DT-F16)))
+        (each (w4 (list nil t)) (times (mi 13) (times (ni 6) (times (ki 8) (check-shape c dt w4 mi ni ki))))))
+      (ck "every tensor core kernel and both vector blocks were planned" (= (var "seen") 8191))))
+
+  ;; ---- Hostile planner inputs ----
+
+  ;; Residual and bias: absent ones pass 0, the residual may be Y itself, and no other overlap with Y is allowed.
+  (def- check-overlaps ((c Case)) -> bool !ffi
+    (req! c 5 4 64 128 128)
+    (put-words! (case-slots c) 0
+      (list (dv "10000") 512 (DT-BF16) 3 (dv "20000") 1024 (DT-U32) 3 (dv "30000") 64 (DT-F32) 3 (dv "40000") 64
+            (DT-F32) 3 (dv "50000") 256 (DT-F32) 3 (dv "dead00") 64 (DT-F32) 0 (dv "beef00") 256 (DT-F32) 0))
+    (ck "plan without bias and residual" (fx= (plan c) 0))
+    (ck "addresses of absent tensors are 0" (same-words? (case-plan c) (fx+ (P-ARGS) 5) (list 0 0)))
+    (slot-at! c 5 (dv "10000") 64 (DT-F32) 3)
+    (slot-at! c 6 (dv "50000") 256 (DT-F32) 3)
+    (ck "bias may overlap X, and the residual may be Y" (fx= (plan c) 0))
+    (ck "addresses of bias and residual" (same-words? (case-plan c) (fx+ (P-ARGS) 5) (list (dv "10000") (dv "50000"))))
+    (set-dev! c 5 (dv "50000"))
+    (ck "bias overlaps Y" (fx= (plan c) -2))
+    (set-dev! c 5 (dv "60000"))
+    (set-dev! c 0 (dv "50000"))
+    (ck "X overlaps Y" (fx= (plan c) -2))
+    (set-dev! c 0 (dv "10000"))
+    (set-dev! c 6 (dv "50004"))
+    (ck "residual overlaps part of Y" (and (fx= (plan c) -2) (= (planned c (P-GX)) 0)))
+    (set-dev! c 6 (hx "fffffffffffffff7"))
+    (ck "residual past the end of the address space" (fx= (plan c) -2)))
+
+  ;; N of the grid limit tests, and the four tensors of QUANT_PACK_W4 for it with K and groups of 32.
+  (def- big-n () -> int 1073741825)
+  (def- pack-tensors ((k int)) -> (list (list int))
+    (let ((nk (* (big-n) k)))
+      (list (list (dv "1000000") nk (DT-BF16)) (list (dv "400000000000") (/ nk 8) (DT-U32))
+            (list (dv "600000000000") (/ nk 32) (DT-F32)) (list (dv "700000000000") (/ nk 32) (DT-F32)))))
+  (def- check-pack-limit ((c Case) (k int)) -> bool !ffi
+    (req! c 1 0 (big-n) k 32)
+    (clear! (case-slots c) 224)
+    (times (i 4) (let ((x (nth i (pack-tensors k)))) (slot-at! c i (nth 0 x) (nth 1 x) (nth 2 x) 3)))
+    (ck "a pack grid past 2^31 - 1" (fx= (plan c) -3)))
+
+  (def- check-hostile () -> bool !ffi
+    (let ((c (new-case)))
+      (req! c 4 2 64 64 0)
+      (clear! (case-slots c) 224)
+      (ffi-memset (case-plan c) 165 160)
+      (ck "no request" (fx= (qs-plan 0 64 (case-slots c) 224 (case-plan c) 160) -4))
+      (ck "tensors of negative length" (fx= (qs-plan (case-req c) 64 (case-slots c) -1 (case-plan c) 160) -4))
+      (ck "a plan of 159 bytes" (fx= (qs-plan (case-req c) 64 (case-slots c) 224 (case-plan c) 159) -4))
+      (word! (case-req c) 0 6)
+      (ck "operation 6 clears the plan" (and (fx= (plan c) -4) (= (planned c (P-GX)) 0)))
+      (check-overlaps c)
+      ;; Grids of 2^33 + 8, which 32 bits would cut to 8, and of 2^31 + 2.
+      (check-pack-limit c 1024)
+      (check-pack-limit c 256)))
+
+  ;; ---- Requests ----
+
+  (def- epoch-of ((i i64)) -> int !ffi (get (slot-ptr i) "RtSlot.last_use_epoch"))
+  ;; Tensors X, packed, scale, zero and Y of QUANT_W4A16_* with M = 4, N = 64, K = 128, and a bias.
+  (def- w4-tensors! () -> (list int) !ffi
+    (list (slot! 1 (DT-F16) 512 (dv "10000")) (slot! 2 (DT-U32) 1024 (dv "20000")) (slot! 3 (DT-F32) 64 (dv "30000"))
+          (slot! 4 (DT-F32) 64 (dv "40000")) (slot! 5 (DT-F32) 256 (dv "50000")) (slot! 12 (DT-F32) 64 (dv "90000"))))
+  (def- first-five ((xs (list int))) -> (list int) (list (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs)))
+
+  (def- check-w4-vector ((ts (list int))) -> bool !ffi
+    (let ((xs (first-five ts)) (y (nth 4 ts)) (bias (nth 5 ts)))
+      (ck "nine rows in a vector product"
+        (and (refused? (quant! "QUANT_W4A16_GEMV" (append xs (list 9 64 128 128 0 0))) "ERR_INVALID_ARG"
+                       "expects X packed scale zero Y") (= (epoch-of 1) 0)))
+      (ck "a bias that is no number"
+        (and (refused? (quant! "QUANT_W4A16_GEMV" (append xs (list 4 64 128 128 "notanint" 0))) "ERR_INVALID_ARG"
+                       "no output alias except residual")
+             (= (epoch-of 1) 0)))
+      (ck "an unknown residual"
+        (and (refused? (quant! "QUANT_W4A16_GEMV" (append xs (list 4 64 128 128 0 999999))) "ERR_INVALID_ARG" "")
+             (= (epoch-of 1) 0)))
+      (reset-calls!)
+      (ck "vector product with W4 weights" (fx= (quant! "QUANT_W4A16_GEMV" (append xs (list 4 64 128 128 bias y))) 1))
+      (ck "its launch"
+        (and (= (var "nrec") 1) (= (epoch-of 1) 42)
+             (launched? 0 (kernel "qmmv_w4_t1_f16") (list 4 1 1 32 512)
+               (list (dv "10000") (dv "20000") (dv "30000") (dv "40000") (dv "50000") (dv "90000") (dv "50000") 4 64 128
+                     1 7 (DT-F16)))))))
+
+  (def- check-w8 () -> bool !ffi
+    (let ((xs (list (slot! 13 (DT-F32) 32 (dv "a0000")) (slot! 14 (DT-U8) 512 (dv "b0000"))
+                    (slot! 15 (DT-F32) 16 (dv "c0000")) (slot! 16 (DT-F32) 16 (dv "d0000"))))
+          (args (list (dv "a0000") (dv "b0000") (dv "c0000") 0 (dv "d0000") 0 0 1 16 32 0 0 (DT-F32))))
+      (reset-calls!)
+      (ck "vector product with W8 weights" (fx= (quant! "QUANT_W8A16_GEMV" (append xs (list 1 16 32 0 0))) 1))
+      (ck "its launch" (and (= (var "nrec") 1)
+                            (launched? 0 (word (st-cell "cu.quant_fn" 2) 0) (list 4 1 1 128 0) args)))
+      (reset-calls!)
+      (ck "matrix product with W8 weights" (fx= (quant! "QUANT_W8A16_GEMM" (append xs (list 1 16 32 0 0))) 1))
+      (ck "its launch" (and (= (var "nrec") 1)
+                            (launched? 0 (word (st-cell "cu.quant_fn" 4) 0) (list 1 1 1 256 0) args)))))
+
+  (def- check-w4-matrix ((ts (list int))) -> bool !ffi
+    (reset-calls!)
+    (ck "matrix product with W4 weights"
+        (fx= (quant! "QUANT_W4A16_GEMM" (append (first-five ts) (list 4 64 128 128 0 0))) 1))
+    (ck "its launch without bias and residual"
+        (and (= (var "nrec") 1) (= (launch-word 0 "fn") (kernel "qmmv_w4_t1_f16")) (args? 0 5 (list 0 0)))))
+
+  (def- check-pack () -> bool !ffi
+    (let ((w8 (list (slot! 6 (DT-BF16) 512 (dv "60000")) (slot! 7 (DT-U8) 512 (dv "70000"))
+                    (slot! 8 (DT-F32) 16 (dv "80000")))))
+      (reset-calls!)
+      (ck "pack to W8" (fx= (quant! "QUANT_PACK_W8" (append w8 (list 16 32))) 1))
+      (ck "its launch"
+        (and (= (var "nrec") 1)
+             (launched? 0 (word (st-cell "cu.quant_fn" 0) 0) (list 16 1 1 128 0)
+                        (list (dv "60000") (dv "70000") (dv "80000") 16 32 (DT-BF16))))))
+    (let* ((w (slot! 9 (DT-BF16) 2048 (dv "110000"))) (p (slot! 10 (DT-U32) 256 (dv "120000")))
+           (s (slot! 11 (DT-F32) 32 (dv "130000")))
+           (z (slot! 17 (DT-F32) 32 (dv "140000"))) (z-in-s (slot! 18 (DT-F32) 32 (dv "130010"))) (xs (list w p s z)))
+      (reset-calls!)
+      (ck "pack to W4" (fx= (quant! "QUANT_PACK_W4" (append xs (list 16 128 64 1))) 1))
+      (ck "its launch"
+        (and (= (var "nrec") 1)
+             (launched? 0 (word (st-cell "cu.quant_fn" 1) 0) (list 8 1 1 128 0)
+               (list (dv "110000") (dv "120000") (dv "130000") (dv "140000") 16 128 64 1 (DT-BF16)))))
+      (ck "symmetric flag 2"
+          (refused? (quant! "QUANT_PACK_W4" (append xs (list 16 128 64 2))) "ERR_INVALID_ARG" "symmetric(0|1)"))
+      (ck "K of 12" (refused? (quant! "QUANT_PACK_W4" (append xs (list 16 12 64 0))) "ERR_INVALID_ARG"
+                              "divisible by eight"))
+      (ck "zero points inside the scales"
+        (refused? (quant! "QUANT_PACK_W4" (list w p s z-in-s 16 128 64 0)) "ERR_INVALID_ARG" "distinct CUDA slots"))))
+
+  ;; The two grids of check-pack-limit as requests, on slots from number i on.
+  (def- check-pack-request ((i i64) (k i64)) -> bool !ffi
+    (let ((x (pack-tensors k)))
+      (ck "a request whose grid is too large"
+        (refused=? (quant! "QUANT_PACK_W4"
+                           (list (big-slot! i (nth 0 x)) (big-slot! (fx+ i 1) (nth 1 x)) (big-slot! (fx+ i 2) (nth 2 x))
+                                                 (big-slot! (fx+ i 3) (nth 3 x)) (big-n) k 32 0))
+                   "ERR_INVALID_ARG" "QUANT_PACK_W4 grid exceeds CUDA grid limits"))))
+  (def- big-slot! ((i i64) (x (list int))) -> int !ffi (slot! i (fix (nth 2 x)) (nth 1 x) (nth 0 x)))
+
+  (def test-quant () -> bool !ffi
+    (check-oracle)
+    (check-hostile)
+    (mock-state!)
+    (ck "an unknown verb is left to others" (fx= (quant! "QUANT_MATMUL" nil) 0))
+    (ck "warm-up with an argument"
+        (refused? (quant! "QUANT_WARMUP" (list "bad")) "ERR_PARSE" "QUANT_WARMUP takes no args"))
+    (let ((ts (w4-tensors!)))
+      (check-w4-vector ts)
+      (check-w8)
+      (check-w4-matrix ts))
+    (check-pack)
+    (check-pack-request 19 1024)
+    (check-pack-request 23 256))
+
+  ;; ---- Planner pins with addresses 2^56 apart ----
+
+  (def- top ((i i64)) -> int (* i 72057594037927936))
+  ;; Request and tensors of operation op. Only operations 2 to 5 have X and Y.
+  (def- shape! ((c Case) (n int) (m int) (k int) (group int) (op i64)) -> bool !ffi
+    (let* ((w4 (fx= (mod op 2) 1)) (pack (fx< op 2)) (w (* n k)) (metas (if w4 (* n (ceil k group)) n))
+           (numels (list (if pack w (* m k)) (if w4 (/ w 8) w) metas (if w4 metas 0) (* m n)))
+           (dtypes (list (DT-BF16) (if w4 (DT-U32) (DT-U8)) (DT-F32) (DT-F32) (DT-F32))))
+      (put-words! (case-req c) 0 (list op 1 m n k (if w4 group 0) 0 0))
+      (clear! (case-slots c) 224)
+      (times (i 5) (if (> (nth i numels) 0) (slot-at! c i (top (fx+ i 1)) (nth i numels) (nth i dtypes) 3) nil))
+      t))
+
+  (def- check-pairs ((c Case)) -> bool !ffi
+    ;; Operation, and the tensor that moves 4 bytes into another one.
+    (each (x '((1 1 0) (1 2 0) (1 1 2) (1 3 0) (1 3 1) (1 3 2) (5 4 0) (5 4 1) (5 4 2) (5 4 3)))
+      (shape! c 64 4 128 128 (nth 0 x))
+      (ck "tensors apart" (fx= (plan c) 0))
+      (set-dev! c (nth 1 x) (+ (dev-of c (nth 2 x)) 4))
+      (ck "two tensors overlap" (fx= (plan c) -2)))
+    ;; Every tensor must have its exact size, both flags and its type.
+    (each (x '((1 4) (5 5)))
+      (times (i (nth 1 x))
+        (shape! c 64 4 128 128 (nth 0 x))
+        (let ((n (word (case-slots c) (fx+ (fx* 4 i) 1))))
+          (set-numel! c i (+ n 1))
+          (ck "one element too many" (fx= (plan c) -2))
+          (set-numel! c i n))
+        (set-flags! c i 1)
+        (ck "a tensor on the host" (fx= (plan c) -2))
+        (set-flags! c i 7)
+        (ck "a tensor with an unknown flag" (fx= (plan c) -2))
+        (set-flags! c i 3)
+        (set-dtype! c i (DT-I64))
+        (ck "a tensor of 64-bit integers" (fx= (plan c) -2)))))
+
+  (def- check-limits ((c Case)) -> bool !ffi
+    (shape! c 64 4 128 48 5)
+    (ck "groups of 48" (fx= (plan c) -1))
+    (shape! c 2097152 33 128 32 4)
+    (ck "a matrix grid of 3 * 65536 tiles"
+        (and (fx= (plan c) 0) (= (planned c (P-KIND)) 0) (= (planned c (P-GX)) 196608)))
+    (shape! c 134217728 4 8192 128 5)
+    (ck "a grid of 2^22 tiles" (and (fx= (plan c) 0) (= (planned c (P-KIND)) 0) (= (planned c (P-GX)) 4194304)))
+    (shape! c 134217728 1048576 8 32 4)
+    (set-dtype! c 0 (DT-F32))
+    (ck "a grid that is too large" (fx= (plan c) -3))
+    (shape! c 64 4 128 128 5)
+    (set-dtype! c 1 (DT-I32))
+    (ck "packed weights may be signed" (fx= (plan c) 0))
+    (slot-at! c 5 (top 6) 64 (DT-BF16) 3)
+    (ck "a bf16 bias" (fx= (plan c) -2))
+    (slot-at! c 5 (top 6) 65 (DT-F32) 3)
+    (ck "a bias of 65 elements" (fx= (plan c) -2))
+    (set-numel! c 5 64)
+    (slot-at! c 6 (top 7) 256 (DT-BF16) 3)
+    (ck "a bf16 residual" (fx= (plan c) -2))
+    (slot-at! c 6 (top 7) 255 (DT-F32) 3)
+    (ck "a residual of 255 elements" (fx= (plan c) -2))
+    (set-numel! c 6 256)
+    (ck "a bias and a residual" (fx= (plan c) 0)))
+
+  (def pin-quant () -> bool !ffi
+    (let ((c (new-case)))
+      (check-pairs c)
+      (check-limits c))
+    (mock-state!)
+    (let* ((x (slot! 1 (DT-F16) 512 (dv "10000"))) (w (slot! 2 (DT-U8) 8192 (dv "20000")))
+           (s (slot! 3 (DT-F32) 64 (dv "30000")))
+           (y (slot! 4 (DT-F32) 256 (dv "50000"))) (args (list x w s y 4 64 128 0 0)))
+      (reset-calls!)
+      (var! "fail-at" 0)
+      (ck "a failed tensor core launch"
+        (refused=? (quant! "QUANT_W8A16_GEMV" args) "" "QUANT_W8A16_GEMV tensor-core launch failed: 1"))
+      (reset-calls!)
+      (put! (slot-ptr 4) "RtSlot.is_cuda" 0)
+      (ck "an output on the host" (and (fx= (quant! "QUANT_W8A16_GEMV" args) -1) (= (var "nrec") 0)))
+      (put! (slot-ptr 4) "RtSlot.is_cuda" 1)
+      (let ((x1 (slot! 5 (DT-F32) 128 (dv "60000"))) (y1 (slot! 6 (DT-F32) 64 (dv "70000"))))
+        (reset-calls!)
+        (var! "fail-at" 0)
+        (st! "comp_epoch" 0)
+        (ck "a failed launch of the plain kernel in epoch 0"
+          (and (refused=? (quant! "QUANT_W8A16_GEMV" (list x1 w s y1 1 64 128 0 0)) ""
+                          "QUANT_W8A16_GEMV launch failed: 1") (= (epoch-of 5) 1))))
+      (ck "warm-up" (fx= (quant! "QUANT_WARMUP" nil) 1))
+      (st! "cu.is_mock" 1)
+      (ck "a request on the mock device" (refused? (quant! "QUANT_W8A16_GEMV" args) "ERR_UNSUPPORTED" ""))))
+
+  ;; Tensors that touch without an overlap, N of 2^31, and the launch count of the session.
+  (def pin-quant-spans () -> bool !ffi
+    (let ((c (new-case)))
+      (req! c 0 0 2147483648 1 0)
+      (clear! (case-slots c) 224)
+      (slot-at! c 0 (top 1) 2147483648 (DT-F32) 3)
+      (slot-at! c 1 (top 2) 2147483648 (DT-U8) 3)
+      (slot-at! c 2 (top 3) 2147483648 (DT-F32) 3)
+      (ck "N of 2^31" (fx= (plan c) -1))
+      (req! c 0 0 64 64 0)
+      (set-numel! c 0 4096)
+      (set-numel! c 1 4096)
+      (set-numel! c 2 64)
+      (set-dev! c 1 (- (top 1) 4096))
+      (ck "the packed weights end where W starts" (fx= (plan c) 0))
+      (set-dev! c 1 (- (top 1) 4095))
+      (ck "they overlap by one byte" (fx= (plan c) -2))
+      (req! c 4 1 64 64 0)
+      (set-numel! c 0 64)
+      (set-dev! c 1 (top 2))
+      (slot-at! c 4 (top 4) 64 (DT-F32) 3)
+      (slot-at! c 5 (- (top 4) 256) 64 (DT-F32) 3)
+      (ck "the bias ends where Y starts" (fx= (plan c) 0))
+      (set-dev! c 5 (- (top 4) 252))
+      (ck "the bias overlaps Y by 4 bytes" (fx= (plan c) -2)))
+    (mock-state!)
+    (let ((xs (list (slot! 1 (DT-F32) 128 (dv "10000")) (slot! 2 (DT-U8) 8192 (dv "20000"))
+                    (slot! 3 (DT-F32) 64 (dv "30000")) (slot! 4 (DT-F32) 64 (dv "50000")))))
+      (reset-calls!)
+      (ck "a launch counts once"
+          (and (fx= (quant! "QUANT_W8A16_GEMV" (append xs (list 1 64 128 0 0))) 1) (= (st "cuda_launches") 1)))))
+
+  ;; ---- Launch block and stream, use of every tensor, and module load ----
+
+  ;; Puts tensors of these types and sizes into the slots from i on, 0x10000 bytes apart.
+  (def- handles! ((i i64) (dts (list i64)) (ns (list int))) -> (list int) !ffi
+    (if (null dts) nil (cons (slot! i (car dts) (car ns) (+ (dv "0") (* 65536 i)))
+                             (handles! (fx+ i 1) (cdr dts) (cdr ns)))))
+  (def pin-quant-launch () -> bool !ffi
+    (mock-state!)
+    (reset-calls!)
+    (let* ((dts (list (DT-F16) (DT-U8) (DT-F32) (DT-F32) (DT-F32) (DT-F32))) (ns (list 512 8192 64 256 64 256))
+           (hs (handles! 1 dts ns))
+           (args (append (list (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) 4 64 128) (cdr (cdr (cdr (cdr hs))))))
+           (c (new-case)))
+      (ck "a product with bias and residual" (and (fx= (quant! "QUANT_W8A16_GEMV" args) 1) (one-stream? 1)))
+      (times (i 6) (ck "each tensor was used in this epoch" (= (epoch-of (fx+ i 1)) 42)))
+      (req! c 2 4 64 128 0)
+      (clear! (case-slots c) 224)
+      (times (i 4) (slot-at! c (if (fx< i 3) i 4) (+ (dv "0") (* (fx+ i 1) (hx "10000000000"))) (nth i ns) (nth i dts)
+                             3))
+      (ck "aligned weights use a tensor core kernel" (and (fx= (plan c) 0) (= (planned c (P-KIND)) 1)))
+      (set-dev! c 1 (+ (dev-of c 1) 8))
+      (ck "misaligned weights don't" (and (fx= (plan c) 0) (= (planned c (P-KIND)) 0)))
+      (word! (case-req c) 2 0)
+      (ck "M of 0" (fx= (plan c) -1))
+      (st! "cu.quant_mod" 0)
+      (st! "cu.is_capturing" 1)
+      (ck "warm-up in a capture" (refused? (quant! "QUANT_WARMUP" nil) "" "before CUDA Graph capture"))
+      (st! "cu.is_capturing" 0)
+      (st! "cu.dl_handle" (dv "1"))
+      (var! "nattr" 0)
+      (var! "attr-on" 1)
+      (ck "warm-up loads the module" (and (fx= (quant! "QUANT_WARMUP" nil) 1) (= (st "cu.quant_mod") (dv "2222"))))
+      (var! "attr-on" 0)
+      (let ((names (list "quant_pack_w8" "quant_pack_w4" "quant_w8a16_gemv" "quant_w4a16_gemv" "quant_w8a16_gemm"
+                         "quant_w4a16_gemm" "quant_w4a16_mma" "quant_w8a16_mma")))
+        (times (i 8) (ck "kernel of this name" (= (word (st-cell "cu.quant_fn" i) 0) (kernel (nth i names))))))
+      (ck "two kernels opt in to more shared memory" (and (= (var "nattr") 2) (attr-is? 0 nil 8 81920)))
+      (st! "cu.loaded" 0)
+      (ck "a request without a driver" (refused? (quant! "QUANT_W8A16_GEMV" args) "ERR_UNSUPPORTED" "")))))

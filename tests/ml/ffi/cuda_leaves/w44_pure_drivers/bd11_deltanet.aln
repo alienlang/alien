@@ -1,0 +1,445 @@
+;;; DeltaNet and mixture-of-experts part of the BD11 driver: ext/ml/rt_cuda_deltanet.h and rt_deltanet_leaves.aln.
+
+(module w44_pure_drivers.bd11_deltanet
+  (import w44_pure_drivers.bd11_kit)
+  (import w44_pure_drivers.bd11_mocks)
+  (export test-deltanet pin-deltanet pin-deltanet-gpu pin-deltanet-requests pin-deltanet-module pin-deltanet-launch)
+
+  (extern-c classify "dn_as_classify_verb" ((verb c-ptr) (n i64) (ntoks i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c pack-launches "dn_as_pack_launches"
+            ((req c-ptr) (rn i64) (plan c-ptr) (pn i64) (bits i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c expert-plan "dn_as_moe_expert_plan" ((in c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c err-detail "bd11_dn_err_detail" ((status i64)) -> c-ptr)
+  (extern-c packed-words "bd11_w4t_packed_words" ((n u32) (k u32)) -> u64)
+  (extern-c st-state "bd11_st_state" ((st c-ptr)) -> c-ptr)
+  (extern-c st-table "bd11_st_tbl_op" ((s c-ptr) (writer bool) (tok c-ptr) (op i64) (slot i64) (gen u32)) -> i64)
+  (extern-c st-side-take "bd11_st_side_take" ((st c-ptr)) -> c-ptr)
+  (extern-c c-mkstemp "mkstemp" ((template c-ptr)) -> i32)
+  (extern-c c-unlink "unlink" ((path c-ptr)) -> i32)
+  (extern-c c-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+  (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (at-n i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+  ;; ---- Packing of launches ----
+
+  ;; Request, plan and room for two launches of 23 words: kernel, grid x and y, block, number of arguments, 18
+  ;; arguments.
+  (struct Pack (req int) (plan int) (out int))
+  ;; A request whose tensors 0 to 9 are at 0x10000, 0x11000, ... with dimensions 100 to 107, and an empty plan.
+  (def- new-pack () -> Pack !ffi
+    (let ((p (make-Pack (zeros 472) (zeros 128) (raw 368))))
+      (times (i 10) (word! (pack-req p) (fx+ (fx+ 9 (fx* 5 i)) 1) (slot-dev i))
+        (word! (pack-req p) (fx+ (fx+ 9 (fx* 5 i)) 4) 8))
+      (times (i 8) (word! (pack-req p) (fx+ i 1) (dim i)))
+      p))
+  (def- slot-dev ((i i64)) -> int (+ (dv "10000") (* 4096 i)))
+  (def- dim ((i i64)) -> int (fx+ 100 i))
+  (def- pack! ((p Pack) (verb i64) (bits int)) -> i64 !ffi
+    (word! (pack-req p) 0 verb)
+    (pack-launches (pack-req p) 472 (pack-plan p) 128 bits (pack-out p) 368))
+  ;; The plan: launches and the second kernel's flag or count aux, then kernel, grid and block of both launches.
+  (def- plan! ((p Pack) (launches i64) (aux i64) (first (list int)) (second (list int))) -> bool !ffi
+    (put-words! (pack-plan p) 0 (list 0 launches))
+    (put-words! (pack-plan p) 2 (append first second))
+    (word! (pack-plan p) 10 aux))
+  ;; Arguments written as text: p3 is tensor 3, d4 is dimension 4, b the float bits and a the word aux.
+  (def- arg-of ((x str) (bits int) (aux i64)) -> int
+    (cond ((equal x "b") bits) ((equal x "a") aux) ((fx= (byte x 0) 112) (slot-dev (fx- (byte x 1) 48)))
+          (t (dim (fx- (byte x 1) 48)))))
+  (def- args-of ((xs (list any)) (bits int) (aux i64)) -> (list int)
+    (if (null xs) nil (cons (arg-of (car xs) bits aux) (args-of (cdr xs) bits aux))))
+  ;; Whether launch i has exactly these arguments.
+  (def- packed? ((p Pack) (i i64) (xs (list any)) (bits int) (aux i64)) -> bool !ffi
+    (same-words? (pack-out p) (fx+ (fx* 23 i) 4) (cons (len xs) (args-of xs bits aux))))
+  (def- letters ((c str) (n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (letters c (fx- n 1) (cons (cat c (str (fx- n 1))) acc))))
+
+  ;; Verbs with one launch: verb, tensors, dimensions, and what follows them.
+  (def- check-single ((p Pack) (bits int)) -> bool !ffi
+    (plan! p 1 77 (list 5 4 3 128) (list 16 6 2 256))
+    (each (row '((1 5 2 "b") (2 8 2 "b") (3 5 6) (4 4 8) (5 7 7 "a") (6 4 5 "b" "a") (7 9 6 "a" "b") (8 9 7 "a" "b")
+                 (10 6 7 "a" "b") (11 3 3 "a") (12 3 4) (13 3 3)))
+      (ck "one launch" (fx= (pack! p (nth 0 row) bits) 1))
+      (ck "its kernel and grid" (same-words? (pack-out p) 0 (list 5 4 3 128)))
+      (ck "its arguments" (packed? p 0 (append (letters "p" (nth 1 row) nil)
+                                               (append (letters "d" (nth 2 row) nil) (cdr (cdr (cdr row))))) bits 77))))
+
+  ;; Verbs 9, 14 and 15 launch twice, the last two only when the experts' tokens are grouped (aux is 1).
+  (def- check-double ((p Pack) (bits int)) -> bool !ffi
+    (plan! p 2 77 (list 14 4 3 128) (list 16 6 2 256))
+    (ck "paged attention: two launches" (fx= (pack! p 9 bits) 2))
+    (ck "paged attention: parts of the sequence"
+      (packed? p 0 '("p0" "p2" "p3" "p4" "p5" "p6" "p7" "p8" "d0" "d1" "d2" "d3" "d4" "d5" "d6" "a" "b") bits 77))
+    (ck "paged attention: merge" (packed? p 1 '("p6" "p7" "p8" "p1" "p9" "d0" "d1" "d2" "d3" "d6") bits 77))
+    (plan! p 1 0 (list 22 4 3 128) (list 16 6 2 256))
+    (ck "gate and up projection in one launch"
+        (and (fx= (pack! p 14 0) 1) (packed? p 0 '("p0" "p1" "p2" "p3" "p6" "d0" "d1" "d2" "d3" "d4") 0 0)))
+    (plan! p 2 1 (list 21 4 3 128) (list 24 6 2 256))
+    (ck "gate and up projection of grouped tokens"
+      (and (fx= (pack! p 14 0) 2) (packed? p 0 '("p3" "p4" "p5" "d0" "d3" "d4") 0 0)
+           (packed? p 1 '("p0" "p1" "p2" "p4" "p5" "p6" "d0" "d1" "d2" "d3" "d4") 0 0)))
+    (plan! p 1 0 (list 23 4 3 128) (list 24 6 2 256))
+    (ck "down projection in one launch"
+        (and (fx= (pack! p 15 0) 1) (packed? p 0 '("p0" "p1" "p2" "p3" "p4" "p8" "d0" "d1" "d2" "d3" "d4") 0 0)))
+    (plan! p 2 1 (list 25 4 3 128) (list 26 6 2 256))
+    (ck "down projection of grouped tokens"
+      (and (fx= (pack! p 15 0) 2) (packed? p 0 '("p0" "p1" "p2" "p4" "p5" "p6" "p7" "d0" "d1" "d2" "d3" "d4") 0 0)
+           (packed? p 1 '("p7" "p8" "d0" "d1" "d4") 0 0)))
+    (ck "no request" (fx= (pack-launches 0 472 (pack-plan p) 128 0 (pack-out p) 368) -1))
+    (word! (pack-plan p) 2 28)
+    (ck "kernel 28 of 28" (fx= (pack! p 15 0) -1)))
+
+  ;; ---- Verbs ----
+
+  (def- check-verbs () -> bool !ffi
+    (let ((spec (raw 40)) (i-cell (zeros 8)))
+      ;; Arguments, tensors, integers, set of optional tensors, and kind of float.
+      (each (row '(("DN_PREPARE" 0 0 0 0 0) ("DN_ADD_ZCRMSNORM_BF16" 8 5 2 10 1)
+                   ("DN_ADD_GATED_SHARED_ZCRMSNORM_BF16" 11 8 2 92 1) ("DN_CONV1D_SILU_DECODE" 11 5 6 16 0)
+                   ("DN_CONV1D_SILU_PREFILL" 12 4 8 0 0) ("DN_RECURRENCE_STEP" 14 7 7 64 0)
+                   ("DN_GATED_RMSNORM_BF16" 10 4 5 0 1) ("DN_GATED_QKNORM_PROPE_KV_DECODE" 16 9 6 0 1)
+                   ("DN_GATED_QKNORM_PROPE_KV_PREFILL" 17 9 7 0 1) ("DN_PAGED_ATTN_GATED_DECODE" 18 10 7 2 2)
+                   ("DN_CAUSAL_ATTN_GATED_PREFILL" 14 6 7 2 2) ("DN_MOE_ROUTER_GEMV_BF16" 6 3 3 0 0)
+                   ("DN_MOE_ROUTE_TOPK" 7 3 4 0 0) ("DN_MOE_GROUP" 6 3 3 0 0) ("DN_MOE_W4_GATE_UP_SILU" 12 7 5 48 0)
+                   ("DN_MOE_W4_DOWN_ACC" 14 9 5 224 0) ("DN_LOAD_MOE_LAYER_W4" 9 4 4 0 0)))
+        (let ((name (car row)) (nargs (nth 1 row)))
+          (word! i-cell 0 (+ (word i-cell 0) 1))
+          (ck "number and shape of a verb"
+            (and (= (classify (cstr name) (len name) (fx+ 3 nargs) spec 40) (word i-cell 0))
+                 (same-words? spec 0 (cdr row))))
+          (ck "a verb with an argument too few"
+              (fx= (classify (cstr name) (len name) (fx+ 2 nargs) spec 40) (fx- -10 nargs)))))
+      (each (x '(("OTHER" 0) ("DN" 0) ("DN_" -1) ("DN_NOPE" -1)))
+        (ck "a verb of others, or an unknown one" (fx= (classify (cstr (car x)) (len (car x)) 3 spec 40) (nth 1 x))))
+      (ck "a null verb" (fx= (classify 0 5 3 spec 40) -2))
+      (ck "a verb of negative length" (fx= (classify (cstr "DN_GROUP") -1 3 spec 40) -2))))
+
+  ;; ---- Plan of one expert ----
+
+  ;; Expert e of 8 with 128 x 256 projections: rank, two sizes and type of the gate, up and down tensors, then the four
+  ;; bases, and words and scales per expert.
+  (def- expert ((e i64)) -> int !ffi
+    (words (list e 8 128 256 2 128 256 0 2 128 256 0 2 256 128 0 (dv "100000") (dv "200000") (dv "300000") (dv "400000")
+                 1024 512 64 32)))
+  (def- plan-expert ((in int) (out int)) -> i64 !ffi (expert-plan in 192 out 48))
+  (def- check-expert () -> bool !ffi
+    (let ((in (expert 3)) (out (zeros 48)))
+      (ck "plan of expert 3"
+        (and (fx= (plan-expert in out) 0)
+             (same-words? out 0 (list (+ (dv "100000") 12288) (+ (dv "200000") 768) (+ (dv "300000") 6144)
+                                      (+ (dv "400000") 384) 8192 8192))))
+      (word! in 14 256)
+      (ck "a down projection of the wrong shape" (and (fx= (plan-expert in out) -1) (= (word out 0) 0)))
+      (word! in 14 128)
+      (word! in 16 (hx "fffffffffffffffb"))
+      (ck "an expert past the end of the address space" (fx= (plan-expert in out) -1))))
+
+  ;; ---- Load of a layer of experts from a file ----
+
+  (def- LAYER () -> str "DN_LOAD_MOE_LAYER_W4")
+  (def- file-bytes () -> i64 131072)
+  ;; A file of zeros without a name, mapped into memory.
+  (struct Shard (fd i64) (map int) (rec int))
+  (def- open-shard! () -> Shard !ffi
+    (let* ((env (c-getenv "TMPDIR")) (dir (if (= env 0) "" (lit env)))
+           (path (cstr (cat (if (equal dir "") "/tmp" dir) "/bd11_st_XXXXXX")))
+           (fd (c-mkstemp path)))
+      (ck "temporary file" (and (fx>= fd 0) (fx= (c-unlink path) 0) (fx= (c-ftruncate fd (file-bytes)) 0)))
+      (let ((m (c-mmap 0 (file-bytes) 1 2 fd 0)) (rec (zeros (size "RtStShard"))))
+        (ck "map of the file" (not (= m (hx "ffffffffffffffff"))))
+        (put! rec "RtStShard.fd" fd)
+        (put! rec "RtStShard.map" m)
+        (put! rec "RtStShard.map_len" (file-bytes))
+        (put! rec "RtStShard.data_len" (file-bytes))
+        (make-Shard fd m rec))))
+  ;; Gate, up and down projections of 2 experts, of file types 11 (f32), 8 (bf16) and 7 (f16). All start at byte 0.
+  (def- tensors! () -> int !ffi
+    (let* ((n (size "RtStTensor")) (ts (zeros (fx* 6 n))))
+      (times (i 6)
+        (let* ((kind (mod i 3)) (down (fx= kind 2)) (p (+ ts (fx* i n)))
+               (name (cat "model.layers.0.mlp.experts." (str (fx/ i 3))
+                          (nth kind (list ".gate_proj" ".up_proj" ".down_proj")) ".weight")))
+          (put! p "RtStTensor.name" (cstr name))
+          (put! p "RtStTensor.name_len" (len name))
+          (put! p "RtStTensor.dtype" (nth kind '(11 8 7)))
+          (put! p "RtStTensor.rank" 2)
+          (put! p "RtStTensor.numel" 32768)
+          (put! p "RtStTensor.end" (if (fx= kind 0) (file-bytes) (fx/ (file-bytes) 2)))
+          (word! (cell p "RtStTensor.shape" 0) 0 (if down 256 128))
+          (word! (cell p "RtStTensor.shape" 1) 0 (if down 128 256))))
+      ts))
+
+  ;; Loads layer 0 with 2 experts of 128 x 256. x is the file and the four outputs. ec and copy counters start anew.
+  (def- load! ((x (list any))) -> i64 !ffi
+    (var! "nsync" 0)
+    (var! "dtoh-seen" 0)
+    (var! "dtoh-synced" 0)
+    (var! "dtoh-pending" 0)
+    (deltanet! (LAYER) (append (list (car x) 0 2 128 256) (cdr x))))
+  ;; Whether readbacks were asked for and synchronized this often, with none left over.
+  (def- readbacks? ((seen i64) (synced i64)) -> bool !ffi
+    (and (= (var "dtoh-pending") 0) (= (var "dtoh-seen") seen) (= (var "dtoh-synced") synced)))
+  (def- poisoned? () -> bool !ffi (let ((v (st "poisoned"))) (st! "poisoned" 0) (= v 1)))
+
+  ;; Launches of a load: for each expert quantize gate, up, pack them, quantize down, pack it. gw, dw, gs and ds are
+  ;; words and scales per expert of the wide and the narrow outputs.
+  (def- check-layer-launches ((gw int) (dw int) (gs int) (ds int)) -> bool !ffi
+    (let ((raw-buf (word (launch-args 0) 0)) (work (word (launch-args 0) 2)) (flag (word (launch-args 0) 8)))
+      (ck "error flag of the layer" (and (not (= flag 0)) (not (= flag raw-buf))))
+      (times (e 2)
+        (let ((at-gw (+ (dv "1000000") (* e (* 4 gw)))) (at-gs (+ (dv "2000000") (* e (* 4 gs))))
+              (at-dw (+ (dv "3000000") (* e (* 4 dw))))
+              (at-ds (+ (dv "4000000") (* e (* 4 ds)))) (i (fx* 5 e)))
+          (ck "gate projection"
+              (launched? i (dv "8001") (list 32 1 1 256 0) (list raw-buf 0 work at-gs 128 256 128 0 flag)))
+          (ck "up projection behind it"
+              (launched? (fx+ i 1) (dv "8001") (list 32 1 1 256 0) (list raw-buf 1 work at-gs 128 256 128 128 flag)))
+          (ck "pack both" (launched? (fx+ i 2) (dv "8002") (list (/ (+ gw 255) 256) 1 1 256 0)
+                                     (list work at-gw 256 256 256)))
+          (ck "down projection"
+              (launched? (fx+ i 3) (dv "8001") (list 32 1 1 256 0) (list raw-buf 2 work at-ds 256 128 128 0 flag)))
+          (ck "pack it" (launched? (fx+ i 4) (dv "8002") (list (/ (+ dw 255) 256) 1 1 256 0)
+                                   (list work at-dw 256 128 128)))))))
+
+  (def- check-load ((s int) (x (list any)) (gw int) (dw int) (gs int) (ds int)) -> bool !ffi
+    (let ((before (st "cuda_launches")))
+      (var! "dtoh-val" 0)
+      (reset-calls!)
+      (st! "cu_pool_len" 0)
+      (arm-alloc! -1)
+      (ck "load of a layer" (and (fx= (load! x) 1) (= (var "nrec") 10) (= (- (st "cuda_launches") before) 10)
+                                 (= (get s "RtStState.tensors_loaded") 6)))
+      (ck "its error flag was read after a synchronization" (readbacks? 1 1))
+      (ck "its temporary buffers go back to the pool"
+        (and (= (var "nal") 3) (= (alloc-bytes 0) (file-bytes)) (= (alloc-bytes 1) 32768) (= (st "cu_pool_len") 3)
+             (= (word (rec-at 1 0 4) 1) 0)))
+      (check-layer-launches gw dw gs ds)))
+
+  ;; Every failure after the first allocation synchronizes, unless the session is poisoned, and frees the buffers.
+  (def- check-load-failures ((x (list any))) -> bool !ffi
+    (st! "cu_pool_len" 0)
+    (reset-calls!)
+    (var! "fail-mem" 0)
+    (ck "a failed clear of the error flag"
+        (and (refused? (load! x) "ERR_CUDA" "") (= (var "nsync") 1) (= (st "cu_pool_len") 3)))
+    (var! "fail-mem" -1)
+    (st! "cu_pool_len" 0)
+    (arm-alloc! 1)
+    (ck "no memory for the second buffer"
+        (and (refused? (load! x) "ERR_OOM" "") (= (var "nsync") 1) (= (st "cu_pool_len") 1)))
+    (arm-alloc! -1)
+    (var! "dtoh-val" 1)
+    (ck "weights that aren't finite" (and (refused? (load! x) "ERR_INVALID_ARG" "") (readbacks? 1 1)))
+    (var! "dtoh-val" 0)
+    (var! "sync-fail" 1)
+    (ck "a failed synchronization poisons the session"
+        (and (refused? (load! x) "ERR_SESSION_POISONED" "") (poisoned?) (readbacks? 1 0)))
+    (var! "sync-fail" 0)
+    (st! "cu.is_capturing" 1)
+    (ck "a load in a capture" (refused? (load! x) "ERR_CAPTURE" ""))
+    (st! "cu.is_capturing" 0)
+    (let ((readback (st "cu.cuMemcpyDtoHAsync_v2")))
+      (st! "cu.cuMemcpyDtoHAsync_v2" 0)
+      (ck "a driver without asynchronous readback" (and (refused? (load! x) "ERR_SESSION_POISONED" "") (poisoned?)))
+      (st! "cu.cuMemcpyDtoHAsync_v2" readback)))
+
+  (def- check-layer () -> bool !ffi
+    (st! "cu.w4t_mod" (dv "8888"))
+    (st! "cu.fn_w4t_pack" (dv "8002"))
+    (let* ((s (st-state (var "st"))) (_s (ck "safetensors state" (= (adopt! s) s))) (shard (open-shard!))
+           (f (cell s "RtStState.files" 0))
+           (gw (packed-words 256 256)) (dw (packed-words 256 128)))
+      (put! s "RtStState.mod" (dv "8889"))
+      (put! s "RtStState.fn_quant" (dv "8001"))
+      (put! s "RtStState.pinned_tried" 1)
+      (clear! f (size "RtStFile"))
+      (put! f "RtStFile.in_use" 1)
+      (put! f "RtStFile.gen" 1)
+      (put! f "RtStFile.shards" (shard-rec shard))
+      (put! f "RtStFile.nshards" 1)
+      (put! f "RtStFile.tensors" (tensors!))
+      (put! f "RtStFile.n" 6)
+      (let ((id (st-table s nil 0 3 0 1)))
+        (ck "number of the file" (fx> id 0))
+        (let ((x (list id (slot! 20 (DT-U32) (* 2 gw) (dv "1000000")) (slot! 21 (DT-F32) 1024 (dv "2000000"))
+                       (slot! 22 (DT-U32) (* 2 dw) (dv "3000000")) (slot! 23 (DT-F32) 512 (dv "4000000")))))
+          (check-load s x gw dw 512 256)
+          (check-load-failures x)))
+      (clear! f (size "RtStFile"))
+      (ck "the session gives the state back" (= (st-side-take (var "st")) s))
+      (ck "unmap and close"
+          (and (fx= (c-munmap (shard-map shard) (file-bytes)) 0) (fx= (c-close (shard-fd shard)) 0)))))
+
+  ;; ---- Requests ----
+
+  (def- check-paged-attention () -> bool !ffi
+    (let* ((h (list (slot! 1 (DT-BF16) 128 (dv "10000")) 0 (slot! 2 (DT-BF16) 2048 (dv "20000"))
+                    (slot! 3 (DT-BF16) 2048 (dv "30000")) (slot! 4 (DT-I32) 4 (dv "40000"))
+                    (slot! 5 (DT-I32) 1 (dv "50000")) (slot! 6 (DT-F32) 256 (dv "60000"))
+                    (slot! 7 (DT-F32) 2 (dv "70000")) (slot! 8 (DT-F32) 2 (dv "80000"))
+                    (slot! 9 (DT-BF16) 128 (dv "90000"))))
+           (dims (list 1 1 1 128 16 4 2))
+           (_z (ck "a scale of 0"
+                   (fx= (deltanet! "DN_PAGED_ATTN_GATED_DECODE" (append h (append dims (list "0.0")))) -1)))
+           (before (st "cuda_launches")))
+      (reset-calls!)
+      (ck "paged attention" (fx= (deltanet! "DN_PAGED_ATTN_GATED_DECODE" (append h (append dims (list "0.125")))) 1))
+      (ck "two launches" (and (= (- (st "cuda_launches") before) 2) (= (var "nrec") 2)))
+      (ck "the launch for parts of the sequence"
+        (launched? 0 (word (st-cell "cu.dn_fn" (enum "RT_DN_FN_PA_SPLIT_D128")) 0) (list 2 1 1 128 0)
+          (list (dv "10000") (dv "20000") (dv "30000") (dv "40000") (dv "50000") (dv "60000") (dv "70000") (dv "80000")
+                1 1 1 128 16 4 2 1 (f64->f32-bits 0.125))))
+      (ck "the launch that merges them"
+        (launched? 1 (word (st-cell "cu.dn_fn" (enum "RT_DN_FN_PA_REDUCE_GATE")) 0) (list 1 1 1 128 0)
+          (list (dv "60000") (dv "70000") (dv "80000") 0 (dv "90000") 1 1 1 128 2)))))
+
+  (def test-deltanet () -> bool !ffi
+    (check-verbs)
+    (let ((p (new-pack)) (bits (f64->f32-bits 0.75)))
+      (check-single p bits)
+      (check-double p bits))
+    (check-expert)
+    (mock-state!)
+    (ck "a verb with one argument of 10"
+      (refused=? (deltanet! "DN_GATED_RMSNORM_BF16" (list 1)) "ERR_PARSE" "DN_GATED_RMSNORM_BF16 expects 10 arguments"))
+    (check-paged-attention)
+    (check-layer))
+
+  ;; ---- Pins of the leaves ----
+
+  ;; Expert e with v as word i of its description is refused.
+  (def- refused-expert ((e i64) (i i64) (v int)) -> bool !ffi
+    (let ((in (expert e))) (word! in i v) (ck "an expert out of range" (fx= (plan-expert in (raw 48)) -1))))
+  (def pin-deltanet () -> bool !ffi
+    (ck "expert 3 of 8" (fx= (plan-expert (expert 3) (raw 48)) 0))
+    (refused-expert 3 0 8)
+    (let ((in (expert 3))) (word! in 1 512) (ck "512 experts" (fx= (plan-expert in (raw 48)) 0)))
+    (refused-expert 3 1 513)
+    ;; Rank 3, a size that is 128 too large and an unknown type of each tensor.
+    (times (i 12) (let ((k (fx+ i 4)) (part (mod i 4)))
+                    (refused-expert 3 k (cond ((fx= part 3) -1) ((fx= part 0) 3) (t (+ (word (expert 3) k) 128))))))
+    (let ((p (new-pack)))
+      (clear! (pack-req p) 472)
+      (each (verb '(9 14 15))
+        (plan! p 2 1 (list 1 2 3 4) (list 5 6 7 8))
+        (ck "kernels, grids and blocks of two launches"
+          (and (fx= (pack! p verb 0) 2) (same-words? (pack-out p) 0 (list 1 2 3 4))
+               (same-words? (pack-out p) 23 (list 5 6 7 8)))))))
+
+  ;; The session of the grammar pins as an sm_70 device.
+  (def pin-deltanet-gpu () -> bool !ffi
+    (text! (st-cell "sm_arch" 0) "sm_70")
+    (ck "DeltaNet on an old GPU" (refused? (deltanet! "DN_PREPARE" nil) "ERR_UNSUPPORTED" "")))
+
+  ;; ---- Arguments of a request ----
+
+  (def- NORM () -> str "DN_ADD_ZCRMSNORM_BF16")
+  ;; Inputs at 0x10000 and 0x20000 and the output at 0x30000, for 1 row of 128, with the text of epsilon.
+  (def- norm! ((x any) (y any) (out any) (rows any) (eps str)) -> i64 !ffi
+    (deltanet! (NORM) (list x 0 y 0 out rows 128 eps)))
+  (def- norm-slot! ((i i64)) -> int !ffi (slot! i (DT-BF16) 128 (+ (dv "0") (* 65536 i))))
+
+  (def pin-deltanet-requests () -> bool !ffi
+    (st! "cu.l3_mod" (dv "5556"))
+    (st! "cu.w4t_mod" (dv "5557"))
+    (ck "prepare" (fx= (deltanet! "DN_PREPARE" nil) 1))
+    (ck "an unknown verb" (refused? (deltanet! "DN_NOPE" nil) "ERR_PARSE" ""))
+    (ck "a verb of others" (fx= (deltanet! "OTHER_OP" nil) 0))
+    (let ((x (norm-slot! 1)) (y (norm-slot! 2)) (out (norm-slot! 3)) (out4 (norm-slot! 4)))
+      (ck "an unknown tensor" (refused? (norm! 999999 y out 1 "0.0") "" "invalid slot argument 0"))
+      (ck "a row count of letters" (refused? (norm! x y out "abc" "0.0") "" "invalid integer argument"))
+      (ck "a negative epsilon" (fx= (norm! x y out 1 "-0.1") -1))
+      (ck "an epsilon of 0" (fx= (norm! x y out4 1 "0.0") 1))))
+
+  ;; ---- Load of the module ----
+
+  (def- kernel-names () -> (list str)
+    (list "dn_add_zcrmsnorm_bf16" "dn_add_gated_shared_zcrmsnorm_bf16" "dn_conv1d_silu_decode" "dn_conv1d_silu_prefill"
+          "dn_recurrence_k128_bf16" "dn_recurrence_k128_f32" "dn_recurrence_k64_bf16" "dn_recurrence_k64_f32"
+          "dn_recurrence_k32_bf16" "dn_recurrence_k32_f32" "dn_gated_rmsnorm_bf16" "dn_gated_qknorm_prope_kv_decode"
+          "dn_gated_qknorm_prope_kv_prefill" "dn_pa_split_d256" "dn_pa_split_d128" "dn_pa_split_d64"
+          "dn_pa_reduce_gate_bf16" "dn_causal_prefill_d256" "dn_causal_prefill_d128" "dn_causal_prefill_d64"
+          "dn_moe_route_topk_f32" "dn_moe_group_tokens" "dn_moe_w4_gate_up_silu_direct" "dn_moe_w4_down_acc_direct"
+          "dn_moe_w4_gate_up_silu_grouped" "dn_moe_w4_down_grouped" "dn_moe_reduce_topk_bf16" "dn_moe_router_gemv"))
+
+  (def- prepare-refused? ((code str)) -> bool !ffi
+    (and (refused? (deltanet! "DN_PREPARE" nil) code "") (= (st "cu.dn_mod") 0)))
+  (def- check-module () -> bool !ffi
+    (st! "cu.dn_mod" 0)
+    (clear! (st-cell "cu.dn_fn" 0) (fx* 8 (enum "RT_DN_FN_COUNT")))
+    (st! "cu.is_capturing" 1)
+    (var! "nmod-load" 0)
+    (ck "prepare in a capture" (and (prepare-refused? "ERR_INVALID_ARG") (= (var "nmod-load") 0)))
+    (st! "cu.is_capturing" 0)
+    (var! "mod-load-fail" 1)
+    (ck "a module that doesn't load" (and (prepare-refused? "ERR_CUDA") (= (var "nmod-load") 1)))
+    (var! "mod-load-fail" 0)
+    (var! "getfn-fail" 1)
+    (var! "nmod-unload" 0)
+    (ck "a module without its kernels is unloaded" (and (prepare-refused? "ERR_CUDA") (= (var "nmod-unload") 1)))
+    (var! "getfn-fail" 0)
+    (var! "nmod-load" 0)
+    (ck "prepare" (and (fx= (deltanet! "DN_PREPARE" nil) 1) (= (var "nmod-load") 1) (= (st "cu.dn_mod") (dv "2222"))))
+    (ck "28 kernels" (and (fx= (enum "RT_DN_FN_COUNT") 28) (fx= (len (kernel-names)) 28)))
+    (times (i 28) (ck "kernel of this name" (= (word (st-cell "cu.dn_fn" i) 0) (kernel (nth i (kernel-names)))))))
+
+  (def pin-deltanet-module () -> bool !ffi
+    (let ((p (new-pack)))
+      (clear! (pack-req p) 472)
+      (plan! p 1 0 (list 0 1 1 1) (list 0 0 0 0))
+      (ck "a plan" (fx= (pack! p 13 0) 1))
+      (word! (pack-plan p) 0 -2)
+      (ck "a plan that failed" (fx= (pack! p 13 0) -1)))
+    (times (i 4) (refused-expert 1 (fx+ i 16) -8))
+    (times (i 4) (refused-expert 1 (fx+ i 20) 4611686018427387904))
+    (let ((in (expert 1)))
+      (each (i '(3 6 10 13)) (word! in i 192))
+      (ck "a width of 192" (fx= (plan-expert in (raw 48)) -1)))
+    (ck "texts of errors"
+      (and (equal (lit (err-detail -3)) "output aliasing error")
+           (equal (lit (err-detail -5)) "invalid grouped workspace")))
+    (mock-state!)
+    (st! "cu.l3_mod" (dv "5556"))
+    (st! "cu.w4t_mod" (dv "5557"))
+    (check-module)
+    ;; A request loads the module too, but not in a capture.
+    (let ((x (norm-slot! 1)) (y (norm-slot! 2)) (out (norm-slot! 3)))
+      (st! "cu.dn_mod" 0)
+      (st! "cu.is_capturing" 1)
+      (var! "nmod-load" 0)
+      (ck "a request without the module in a capture"
+          (and (refused? (norm! x y out 1 "0.0") "ERR_INVALID_ARG" "") (= (var "nmod-load") 0)))
+      (st! "cu.is_capturing" 0)
+      (reset-calls!)
+      (ck "a request without the module"
+        (and (fx= (norm! x y out 1 "0.0") 1) (= (var "nmod-load") 1) (= (st "cu.dn_mod") (dv "2222"))
+             (= (launch-word 0 "fn") (kernel "dn_add_zcrmsnorm_bf16"))))))
+
+  ;; ---- Launch blocks, epsilon texts and argument counts ----
+
+  (def- unset-word? ((p int) (i i64) (n i64)) -> bool !ffi
+    (and (fx< i n) (or (= (word p i) (hx "eeeeeeeeeeeeeeee")) (unset-word? p (fx+ i 1) n))))
+  (def pin-deltanet-launch () -> bool !ffi
+    (mock-state!)
+    (reset-calls!)
+    (let ((x (norm-slot! 1)) (y (norm-slot! 2)) (out (norm-slot! 3)))
+      (ck "one launch on one row" (and (fx= (norm! x y out 1 "0.0") 1) (one-stream? 1)))
+      (each (eps (list "0.5x" "inf")) (ck "an epsilon that is no finite number" (fx= (norm! x y out 1 eps) -1))))
+    (let ((p (new-pack)) (counts '(8 11 11 12 15 11 17 18 17 15 7 7 6 10 11)))
+      (times (i 10) (put-words! (pack-req p) (fx+ (fx* 5 i) 10) (list (+ (dv "1000") i) 0 0 0)))
+      (times (i 15)
+        (let ((verb (fx+ i 1)) (launches (if (fx= i 8) 2 1)))
+          (plan! p launches 0 (list 0 1 1 1) (list 0 1 1 1))
+          (ffi-memset (pack-out p) 238 368)
+          (ck "launches and arguments of a verb"
+              (and (fx= (pack! p verb 5) launches) (= (word (pack-out p) 4) (nth i counts))))
+          (ck "every argument is set" (not (unset-word? (pack-out p) 5 (fx+ 5 (nth i counts))))))))
+    (st! "cu.is_capturing" 1)
+    (st! "cu.w4t_mod" (dv "1"))
+    (st! "cu.l3_mod" 0)
+    (ck "prepare without the attention module in a capture" (fx= (deltanet! "DN_PREPARE" nil) -1))
+    (st! "cu.l3_mod" (dv "1"))
+    (st! "cu.w4t_mod" 0)
+    (ck "prepare without the packing module in a capture" (fx= (deltanet! "DN_PREPARE" nil) -1))))

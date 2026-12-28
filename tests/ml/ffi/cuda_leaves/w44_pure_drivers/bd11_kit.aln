@@ -1,0 +1,149 @@
+;;; What the parts of the BD11 driver share: checks, memory blocks of exact size, C records by member name and loops.
+;;; Numbers that C holds in 64 bits are unsigned here, so that a device address may have its top bit set.
+
+(module w44_pure_drivers.bd11_kit
+  (import bd11_layout :as l)
+  (import str :as s)
+  (export hex hx dv fix word word! var-at var-at! bump-at! var var! bump! rec-at ck hook-ck fail! checks-made each
+          each-of times count-up with-blocks blocks drop-to!
+          adopt! raw zeros words put-words! clear! same-words? text! cstr lit cell get put! off size enum symbol setenv!
+          unsetenv! f32s)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+  (extern-c c-exit "exit" ((status i32)) -> void)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+  (extern-c c-setenv "setenv" ((name c-str) (v c-str) (overwrite i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+  (extern-c state "bd11_state" () -> c-ptr)
+
+  ;; ---- Numbers ----
+
+  (def- hex-from ((x str) (i i64) (acc int)) -> int
+    (if (fx= i (len x)) acc (hex-from x (fx+ i 1) (+ (* acc 16) (fx- (byte x i) (if (fx< (byte x i) 58) 48 87))))))
+  ;; A number in hexadecimal.
+  (def hex ((x str)) -> int (hex-from x 0 0))
+  ;; (hx "3f400000"): the same at compile time. (dv "10000"): a device address or a handle, with the tag byte 0xb4 on
+  ;; top.
+  (defmacro hx (x) (hex x))
+  (defmacro dv (x) (+ (hex "b400000000000000") (hex x)))
+  ;; Two C floats in one word, the first one in the low half.
+  (def f32s ((lo f64) (hi f64)) -> int (+ (f64->f32-bits lo) (* 4294967296 (f64->f32-bits hi))))
+
+  ;; v as a fixnum, which it must fit.
+  (def fix ((v any)) -> i64 (fx+ v 0))
+
+  ;; ---- Words and driver variables ----
+
+  ;; 64-bit word i of p. Storing a negative number stores its two's complement.
+  (def word ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+  (def word! ((p int) (i i64) (v int)) -> bool !ffi
+    (ffi-write-u64 p (fx* 8 i) (if (< v 0) (+ v 18446744073709551616) v)) t)
+
+  ;; Words of the shared state by name. Those up to seen are described in bd11_mocks.aln.
+  (def- var-names () -> (list str)
+    '("nrec" "mark" "fail-at" "fail-fn" "nmem" "fail-mem" "nsync" "nal" "al-fail-at" "bump" "nmod-load" "nmod-unload"
+      "mod-load-fail" "getfn-fail" "dtoh-val" "dtoh-dst" "dtoh-pending" "dtoh-seen" "dtoh-synced" "sync-fail"
+      "htod-last" "htod-cnt" "ncopy" "nattr" "attr-on" "attr-fail" "dev-attr" "seen" "st" "st2" "ec" "eb" "pay" "checks"
+      "nblocks"))
+  (def- var-index ((name str) (xs (list str)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "no variable " name))) ((equal (car xs) name) i)
+          (t (var-index name (cdr xs) (fx+ i 1)))))
+  (def var-at ((i i64)) -> int !ffi (word (state) i))
+  (def var-at! ((i i64) (v int)) -> bool !ffi (word! (state) i v))
+  (def bump-at! ((i i64)) -> int !ffi (let ((v (var-at i))) (var-at! i (+ v 1)) v))
+  (defmacro var (name) `(var-at ,(var-index name (var-names) 0)))
+  (defmacro var! (name v) `(var-at! ,(var-index name (var-names) 0) ,v))
+  ;; Adds 1 and returns what was there.
+  (defmacro bump! (name) `(bump-at! ,(var-index name (var-names) 0)))
+  ;; Address of record i of n words in area k. The areas of 2,560 words follow the variables, then the table of blocks.
+  (def rec-at ((k i64) (i i64) (n i64)) -> int !ffi (+ (state) (fx* 8 (fx+ (fx+ 64 (fx* 2560 k)) (fx* i n)))))
+  (def- block-cell ((i i64)) -> int !ffi (rec-at 4 i 1))
+
+  ;; ---- Checks ----
+
+  ;; Ends the program with status 1 after it freed every block, as the leak check counts what is left.
+  (def fail! ((what str)) -> bool !ffi
+    (let ((line (cat "FAIL: " what " (check " (str (var "checks")) ")\n")))
+      (c-write 2 line (len line))
+      (drop-to! 0)
+      (c-exit 1)
+      nil))
+  (def ck ((what str) (ok bool)) -> bool !ffi (bump! "checks") (if ok t (fail! what)))
+  ;; A check inside a fake CUDA function. It isn't counted.
+  (def hook-ck ((what str) (ok bool)) -> bool !ffi (if ok t (fail! what)))
+  (def checks-made () -> int !ffi (var "checks"))
+
+  ;; ---- Loops ----
+
+  (def each-of ((f (fn (any) any !ffi)) (xs (list any))) -> bool !ffi
+    (if (null xs) t (progn (f (car xs)) (each-of f (cdr xs)))))
+  (def count-up ((f (fn (i64) any !ffi)) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n) t (progn (f i) (count-up f (fx+ i 1) n))))
+  ;; (each (x xs) body ...) runs the body for every element of xs, (times (i n) body ...) for i from 0 to n - 1.
+  (defmacro each (bind &rest body) `(each-of (lambda (,(car bind)) ,@body) ,(car (cdr bind))))
+  (defmacro times (bind &rest body) `(count-up (lambda ((,(car bind) i64)) -> any ,@body) 0 ,(car (cdr bind))))
+
+  ;; ---- Blocks ----
+
+  (def blocks () -> i64 !ffi (fix (var "nblocks")))
+  (def drop-to! ((n i64)) -> bool !ffi
+    (if (fx<= (blocks) n) t
+      (progn (var! "nblocks" (fx- (blocks) 1)) (c-free (word (block-cell (blocks)) 0)) (drop-to! n))))
+  ;; (with-blocks body ...) frees the blocks that the body made.
+  (defmacro with-blocks (&rest body) `(let ((mark# (blocks))) ,@body (drop-to! mark#)))
+  ;; Takes over a block that came from malloc.
+  (def adopt! ((p int)) -> int !ffi
+    (if (or (= p 0) (fx>= (blocks) 8192)) (error "bd11_kit: out of memory or blocks") nil)
+    (word! (block-cell (blocks)) 0 p)
+    (bump! "nblocks")
+    p)
+  ;; A block of n bytes with undefined contents, and one of zeros.
+  (def raw ((n i64)) -> int !ffi (adopt! (c-malloc n)))
+  (def zeros ((n i64)) -> int !ffi (adopt! (c-calloc 1 n)))
+  (def clear! ((p int) (n i64)) -> int !ffi (ffi-memset p 0 n) p)
+  ;; Stores vs from word i on. words makes a block of exactly these words.
+  (def put-words! ((p int) (i i64) (vs (list any))) -> int !ffi
+    (if (null vs) p (progn (word! p i (car vs)) (put-words! p (fx+ i 1) (cdr vs)))))
+  (def words ((vs (list any))) -> int !ffi (put-words! (raw (fx* 8 (len vs))) 0 vs))
+  ;; Whether the words from i on are vs.
+  (def same-words? ((p int) (i i64) (vs (list any))) -> bool !ffi
+    (or (null vs) (and (= (word p i) (if (< (car vs) 0) (+ (car vs) 18446744073709551616) (car vs)))
+                       (same-words? p (fx+ i 1) (cdr vs)))))
+  ;; Copies x with its terminator to p, or to a block of its own.
+  (def text! ((p int) (x str)) -> int !ffi
+    (if (fx> (len x) 0) (ffi-write-bytes p (len x) x) nil)
+    (ffi-write-u8 p (len x) 0)
+    p)
+  (def cstr ((x str)) -> int !ffi (text! (raw (fx+ (len x) 1)) x))
+  ;; The C string at p.
+  (def lit ((p int)) -> str !ffi (str (or (ffi-read-cstr p 4096) "")))
+
+  ;; ---- C records ----
+
+  (def off ((q str)) -> i64 (car (l/row q)))
+  (def size ((q str)) -> i64 (cdr (l/row q)))
+  (def enum ((q str)) -> i64 (car (l/row q)))
+  ;; Address of element i of the array member q.
+  (def cell ((p int) (q str) (i i64)) -> int (let ((r (l/row q))) (+ p (fx+ (car r) (fx* i (cdr r))))))
+  ;; Reads or writes the member "Type.name" of the record at p.
+  (def get ((p int) (q str)) -> int !ffi
+    (let* ((r (l/row q)) (o (car r)))
+      (case (cdr r) ((1) (ffi-read-u8 p o)) ((4) (ffi-read-u32 p o)) ((8) (ffi-read-u64 p o))
+            (else (error (cat "bd11_kit: size of " q))))))
+  (def put! ((p int) (q str) (v int)) -> bool !ffi
+    (let* ((r (l/row q)) (o (car r)))
+      (case (cdr r)
+        ((1) (ffi-write-u8 p o v))
+        ((4) (ffi-write-i32 p o v))
+        ((8) (word! (+ p o) 0 v))
+        (else (error (cat "bd11_kit: size of " q))))
+      t))
+  ;; Address of a data object of the runtime.
+  (def symbol ((name str)) -> int !ffi
+    (let ((p (c-dlsym 0 (cstr name)))) (if (= p 0) (error (cat "bd11_kit: no symbol " name)) p)))
+
+  (def setenv! ((name str) (v str)) -> bool !ffi (if (fx= (c-setenv name v 1) 0) t (error "setenv")))
+  (def unsetenv! ((name str)) -> bool !ffi (if (fx= (c-unsetenv name) 0) t (error "unsetenv"))))

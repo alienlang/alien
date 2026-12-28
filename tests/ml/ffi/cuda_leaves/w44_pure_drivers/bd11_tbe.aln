@@ -1,0 +1,572 @@
+;;; Embedding table part of the BD11 driver: ext/ml/rt_cuda_tbe_fast.h and its planner and launch schedule in
+;;; rt_cuda_recsys_fast_leaves.aln.
+
+(module w44_pure_drivers.bd11_tbe
+  (import str :as s)
+  (import w44_pure_drivers.bd11_kit)
+  (import w44_pure_drivers.bd11_mocks)
+  (export test-tbe pin-tbe pin-tbe-modes pin-tbe-kernels pin-tbe-launch)
+
+  (extern-c fwd-plan "rcf_as_tbe_fwd_plan" ((req c-ptr) (rn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c bwd-plan "rcf_as_tbe_bwd_plan" ((req c-ptr) (rn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c silu-plan "rcf_as_silu_plan" ((x u64) (n i64) (dt i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c bwd-schedule "rcf_as_tbe_bwd_schedule" ((lo c-ptr) (ln i64) (in c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c tbe-bind "bd11_tbe_fast_bind" ((st c-ptr) (m c-ptr) (out c-ptr)) -> bool)
+  (extern-c tbe-unbind "bd11_tbe_fast_unbind" ((st c-ptr)) -> void)
+  (extern-c tbe-lookup "bd11_tbe_fast_lookup" ((st c-ptr) (out c-ptr)) -> bool)
+  (extern-c tbe-fwd "bd11_tbe_fast_fwd"
+    ((st c-ptr) (w c-ptr) (ro c-ptr) (ix c-ptr) (bo c-ptr) (psw c-ptr) (b i64) (t i64) (d i64) (mode i32) (out u64)
+     (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+  (extern-c tbe-bwd "bd11_tbe_fast_bwd"
+            ((st c-ptr) (a c-ptr) (ps c-ptr) (cnt c-ptr) (mut c-ptr) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+  (extern-c tbe-launch "bd11_tbe_fast_bwd_launch"
+    ((st c-ptr) (f c-ptr) (lo c-ptr) (a c-ptr) (base u64) (cnt u64) (mut c-ptr) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+  (extern-c silu-inplace "bd11_cr8_silu_inplace" ((st c-ptr) (x u64) (n i64) (dt i32) (ec c-ptr) (eb c-ptr) (ebsz u64))
+            -> bool)
+  (extern-c lookup-handle "bd11_lookup_handle" ((st c-ptr) (h u64)) -> c-ptr)
+
+  ;; ---- Cache of kernels ----
+
+  (def- ENTRIES () -> i64 16)
+  (def- table () -> int !ffi (symbol "bd11_g_tbe_fast"))
+  (def- next-entry () -> int !ffi (ffi-read-u32 (symbol "bd11_g_tbe_fast_next") 0))
+  (def- entry ((i i64)) -> int !ffi (+ (table) (fx* i (size "RtTbeFastEnt"))))
+  (def- entry! ((i i64) (s int) (fns int)) -> bool !ffi
+    (put-words! (entry i) 0 (list s (st "cu.ctx") (st "cu.plan_recsys_mod")))
+    (ffi-memcpy (cell (entry i) "RtTbeFastEnt.fn" 0) fns (size "RtTbeFastFns"))
+    t)
+  (def- fns-cell ((f int) (q str) (i i64)) -> int (cell f (cat "RtTbeFastFns." q) i))
+  (def- fns-get ((f int) (q str)) -> int !ffi (get f (cat "RtTbeFastFns." q)))
+  (def- fns-put! ((f int) (q str) (v int)) -> bool !ffi (put! f (cat "RtTbeFastFns." q) v))
+  ;; Sets a member of the cached kernels of this session.
+  (def- cached-put! ((q str) (v int)) -> bool !ffi
+    (times (i (ENTRIES)) (if (= (word (entry i) 0) (var "st")) (fns-put! (cell (entry i) "RtTbeFastEnt.fn" 0) q v)
+                             nil)))
+  (def- new-fns () -> int !ffi (raw (size "RtTbeFastFns")))
+  (def- bind! ((f int)) -> bool !ffi (tbe-bind (var "st") (st "cu.plan_recsys_mod") f))
+
+  ;; ---- Calls with the session ----
+
+  (def- COUNT () -> i64 256)
+  ;; Tensors of a pass over a table of 512 rows: table, squared sums, output gradient, row offsets, indices, bag
+  ;; offsets.
+  (struct Bags (w int) (acc int) (d int) (ro int) (ix int) (bo int))
+  (def- bags! ((w-type i64) (width i64) (l i64) (ro-type i64) (ix-type i64) (bo-type i64)) -> Bags !ffi
+    (make-Bags (tensor w-type (fx* 512 width) (dv "100000")) (tensor (DT-F32) 0 (dv "200000"))
+               (tensor (DT-F32) 0 (dv "300000"))
+               (tensor ro-type 0 (dv "400000")) (tensor ix-type l (dv "500000")) (tensor bo-type 0 (dv "600000"))))
+  (def- set-type! ((slot int) (dt i64)) -> bool !ffi (put! slot "RtSlot.dtype" dt))
+  ;; A forward pass of 3 bags of 5 tables into 0x700000. psw are the weights per sample, or 0.
+  (def- fwd ((b Bags) (psw int) (width i64) (mode i64)) -> i64 !ffi
+    (clear-texts!)
+    (tbe-fwd (var "st") (bags-w b) (bags-ro b) (bags-ix b) (bags-bo b) psw 3 5 width mode (dv "700000") (ec) (eb) 256))
+  ;; Arguments of a backward pass: rates holds learning rate, epsilon, weight decay and 1/D, and k0 and k1 are the
+  ;; rounding keys.
+  (def- bwd-args ((b Bags) (psw int) (width i64) (rates (list f64)) (mode i64) (sr i64) (k0 i64) (k1 i64)) -> int !ffi
+    (words (list (bags-w b) (bags-acc b) (bags-d b) (bags-ro b) (bags-ix b) (bags-bo b) psw 3 5 width 512
+                 (f32s (nth 0 rates) (nth 1 rates)) (f32s (nth 2 rates) (nth 3 rates)) (+ mode (* 4294967296 sr))
+                 (+ k0 (* 4294967296 k1)))))
+  (def- sr-mode! ((a int) (sr i64)) -> bool !ffi (put! a "RtTbeFastBwdArgs.sr_mode" sr))
+  ;; Rates of 1, no mode, and the keys 7 and 8.
+  (def- unit-args ((b Bags) (sr i64)) -> int !ffi (bwd-args b 0 64 (list 1.0 1.0 1.0 1.0) 0 sr 7 8))
+  (def- bwd ((a int) (scratch int) (cnt int) (mut int)) -> i64 !ffi (clear-texts!)
+    (tbe-bwd (var "st") a scratch cnt mut (ec) (eb) 256))
+  (def- launch ((f int) (lo int) (a int) (base int) (cnt int) (mut int)) -> bool !ffi
+    (clear-texts!)
+    (tbe-launch (var "st") f lo a base cnt mut (ec) (eb) 256))
+  (def- silu ((x int) (n i64) (dt i64)) -> bool !ffi (clear-texts!) (silu-inplace (var "st") x n dt (ec) (eb) 256))
+
+  ;; Words of the plan of a backward pass.
+  (def- plan-names () -> (list str)
+    '("hi" "lg" "empty" "kern_sel" "key_a" "key_b" "val_a" "val_b" "heads" "hist" "lng" "cnt" "total" "ipt" "ntiles"
+      "passes" "nhist" "gb" "gh" "ctas" "stage_s" "lctas"))
+  (def- plan-index ((name str) (xs (list str)) (i i64)) -> i64
+    (if (equal (car xs) name) i (plan-index name (cdr xs) (fx+ i 1))))
+  ;; (lo-word p "gh"): that word of plan p. (lo-word! p "gh" v) sets it.
+  (defmacro lo-word (p name) `(word ,p ,(plan-index name (plan-names) 0)))
+  (defmacro lo-word! (p name v) `(word! ,p ,(plan-index name (plan-names) 0) ,v))
+  ;; The plan for a table of numel elements at w, a gradient at d and l indices into 512 rows, unless rows says
+  ;; otherwise.
+  (def- plan-of ((dt i64) (numel int) (w int) (d int) (width i64) (l i64) (rows i64)) -> int !ffi
+    (let ((lo (zeros 176)))
+      (ck "a backward plan" (fx= (bwd-plan (words (list 0 dt numel w d 3 5 width l rows)) 80 lo 176) 1))
+      lo))
+  (def- half-plan () -> int !ffi (plan-of (DT-BF16) 0 (dv "100000") (dv "300000") 64 256 512))
+  (def- schedule ((lo int) (in int) (out int)) -> i64 !ffi (bwd-schedule lo 176 in 168 out 3496))
+
+  ;; ---- Cache eviction ----
+
+  (def- check-cache ((f int)) -> bool !ffi
+    (let ((s (var "st")) (s2 (var "st2")))
+      (ffi-write-i32 (symbol "bd11_g_tbe_fast_next") 0 0)
+      (times (i (ENTRIES)) (entry! i (+ (dv "b000") i) f))
+      (ck "a bind evicts the next entry" (and (bind! 0) (= (next-entry) 1) (= (word (entry 0) 0) s)))
+      (var! "getfn-fail" 1)
+      (ffi-memcpy s2 s (size "RtState"))
+      (ck "a failed bind of a session without an entry" (not (tbe-bind s2 (st "cu.plan_recsys_mod") 0)))
+      (ck "it leaves the entries alone" (and (= (word (entry 0) 0) s) (= (next-entry) 1)))
+      (ck "a failed bind clears the entry of its session" (and (not (bind! 0)) (= (word (entry 0) 0) 0)))
+      (var! "getfn-fail" 0)
+      (clear! (table) (fx* (ENTRIES) (size "RtTbeFastEnt")))
+      t))
+
+  ;; ---- Backward launches ----
+
+  ;; Handles of the kernels of the launch tests.
+  (def- test-fns () -> int !ffi
+    (let ((f (zeros (size "RtTbeFastFns"))) (names (list "owner" "keys" "hist" "scan" "scatter" "heads")))
+      (times (i 6) (fns-put! f (nth i names) (+ (dv "7000") i)))
+      (each (x (list (cons "upd4" (dv "7010")) (cons "upd4h" (dv "7012")) (cons "upd4hsr" (dv "7022"))
+                     (cons "long4" (dv "7030")) (cons "long4h" (dv "7032")) (cons "long4hsr" (dv "7042"))))
+        (word! (fns-cell f (car x) 0) 0 (cdr x)))
+      f))
+  (def- fn? ((i i64) (f int) (q str)) -> bool !ffi (= (launch-word i "fn") (word (fns-cell f q 0) 0)))
+  (def- launched-as? ((i i64) (f int) (q str) (args (list any))) -> bool !ffi
+    (and (fn? i f q) (= (launch-word i "argc") (len args)) (args? i 0 args)))
+
+  (def- BASE () -> int (dv "100000"))
+  (def- COUNTS () -> int (dv "200000"))
+
+  ;; The 11 launches with stochastic rounding: owners, keys, two radix passes of 3 launches, heads, update and long
+  ;; runs.
+  (def- check-rounded ((f int) (lo int)) -> bool !ffi
+    (let ((key-a (+ (BASE) (lo-word lo "key_a"))) (key-b (+ (BASE) (lo-word lo "key_b")))
+          (val-a (+ (BASE) (lo-word lo "val_a")))
+          (val-b (+ (BASE) (lo-word lo "val_b"))) (hist (+ (BASE) (lo-word lo "hist")))
+          (heads (+ (BASE) (lo-word lo "heads")))
+          (lng (+ (BASE) (lo-word lo "lng"))) (nlong (+ (BASE) (+ (lo-word lo "cnt") 8))) (nhist (lo-word lo "nhist")))
+      (ck "owners start at 0 and keys at the skip key"
+        (and (= (var "nmem") 2) (memset-is? 0 key-b 0 256 4) (memset-is? 1 key-a 4294967295 256 4)))
+      (ck "11 launches" (= (var "nrec") 11))
+      (ck "owner launch" (launched-as? 0 f "owner" (list (dv "40000") (dv "60000") key-b 3 5 256 512 1 0)))
+      (ck "key launch"
+        (launched-as? 1 f "keys"
+                      (list (dv "40000") (dv "50000") (dv "60000") (dv "70000") key-b key-a val-a 3 5 256 512 1 0 1 0)))
+      (ck "first radix pass"
+        (and (launched-as? 2 f "hist" (list key-a hist 256 0 8)) (launched-as? 3 f "scan" (list hist nhist))
+             (launched-as? 4 f "scatter" (list key-a val-a key-b val-b hist 256 0 8))))
+      (ck "second radix pass, back to the first buffers"
+        (and (launched-as? 5 f "hist" (list key-b hist 256 8 8)) (launched-as? 6 f "scan" (list hist nhist))
+             (launched-as? 7 f "scatter" (list key-b val-b key-a val-a hist 256 8 8))))
+      (ck "head launch" (launched-as? 8 f "heads" (list key-a heads (COUNTS) 256 512)))
+      (ck "update launch"
+        (launched-as? 9 f "upd4hsr"
+          (list (dv "10000") (dv "20000") key-a val-a heads (COUNTS) (dv "30000") 256 64 (hx "3e800000") (hx "3f000000")
+                (hx "3e000000") (hx "3c800000") (lo-word lo "lg") lng nlong (hx "11223344") (hx "55667788"))))
+      (ck "long run launch"
+        (and (fn? 10 f "long4hsr") (= (launch-word 10 "argc") 17) (args? 10 0 (list (dv "10000")))
+             (args? 10 4 (list lng nlong))
+             (args? 10 14 (list (lo-word lo "stage_s") (hx "11223344") (hx "55667788")))))))
+
+  ;; A failed update leaves the table as it was. After it, a failure is reported with the table changed.
+  (def- check-failures ((f int) (lo int) (a int) (mut int)) -> bool !ffi
+    (each (x (list (cons "upd4hsr" 0) (cons "long4hsr" 1)))
+      (reset-calls!)
+      (ffi-write-u8 mut 0 0)
+      (var! "fail-fn" (word (fns-cell f (car x) 0) 0))
+      (ck "failure of the update or of the long runs"
+          (and (not (launch f lo a (BASE) (COUNTS) mut)) (fx= (ffi-read-u8 mut 0) (cdr x))))))
+
+  (def- check-hostile-schedule ((lo int)) -> bool !ffi
+    (let ((in (zeros 168)) (out (raw 3496)))
+      (ck "no plan" (fx= (bwd-schedule 0 176 in 168 out 3496) -1))
+      (word! in 7 (hx "fffffffffffffffb"))
+      (ck "a workspace past the end of the address space" (and (fx= (schedule lo in out) -1) (= (word out 0) 0)))
+      (word! in 7 (BASE))
+      (let ((lo4 (plan-of (DT-BF16) 0 (dv "10000") (dv "30000") 64 256 16777217)))
+        (ck "2^24 + 1 rows take 4 radix passes" (and (= (lo-word lo4 "passes") 4) (fx= (schedule lo4 in out) 19)))
+        (lo-word! lo4 "passes" 5)
+        (ck "5 radix passes" (fx= (schedule lo4 in out) -1)))))
+
+  (def test-tbe () -> bool !ffi
+    (mock-state!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (let* ((f (test-fns)) (_c (check-cache f)) (lo (plan-of (DT-BF16) 0 (dv "10000") (dv "30000") 64 256 512))
+           (mut (zeros 1))
+           (b (make-Bags (tensor (DT-BF16) 0 (dv "10000")) (tensor (DT-F32) 0 (dv "20000"))
+                         (tensor (DT-F32) 0 (dv "30000")) (tensor (DT-I64) 0 (dv "40000"))
+                         (tensor (DT-I32) (COUNT) (dv "50000")) (tensor (DT-I32) 0 (dv "60000"))))
+           (a (bwd-args b (tensor (DT-F32) 0 (dv "70000")) 64 (list 0.25 0.5 0.125 0.015625) 1 1 (hx "11223344")
+                        (hx "55667788"))))
+      (ck "backward plan" (and (= (lo-word lo "passes") 2) (= (lo-word lo "kern_sel") 2) (= (lo-word lo "lctas") 2)))
+      (reset-calls!)
+      (ck "backward launches with stochastic rounding"
+          (and (launch f lo a (BASE) (COUNTS) mut) (fx= (ffi-read-u8 mut 0) 1)))
+      (check-rounded f lo)
+      (sr-mode! a 0)
+      (set-type! (bags-ix b) (DT-I64))
+      (set-type! (bags-ro b) (DT-I32))
+      (set-type! (bags-bo b) (DT-I64))
+      (reset-calls!)
+      (ffi-write-u8 mut 0 0)
+      (ck "backward launches without rounding" (and (launch f lo a (BASE) (COUNTS) mut) (fx= (ffi-read-u8 mut 0) 1)))
+      (ck "widths of the offsets and indices, and the plain bf16 kernels"
+        (and (= (var "nrec") 11) (args? 0 7 (list 0 1)) (args? 1 12 (list 1)) (fn? 9 f "upd4h") (fn? 10 f "long4h")))
+      (let ((lo32 (plan-of (DT-F32) 0 (dv "10000") (dv "30000") 64 64 200)))
+        (ck "plan for 200 rows" (and (= (lo-word lo32 "passes") 1) (= (lo-word lo32 "lctas") 0)))
+        (set-type! (bags-w b) (DT-F32))
+        (put! (bags-ix b) "RtSlot.numel" 64)
+        (reset-calls!)
+        (ffi-write-u8 mut 0 0)
+        (ck "backward launches of an f32 table" (and (launch f lo32 a (BASE) (COUNTS) mut) (fx= (ffi-read-u8 mut 0) 1)))
+        (ck "one radix pass and no long runs"
+          (and (= (var "nrec") 7) (fn? 6 f "upd4") (args? 5 0 (list (+ (BASE) (lo-word lo32 "key_b")))))))
+      (set-type! (bags-w b) (DT-BF16))
+      (put! (bags-ix b) "RtSlot.numel" (COUNT))
+      (sr-mode! a 1)
+      (check-failures f lo a mut)
+      (check-hostile-schedule lo)))
+
+  ;; ---- Pins of the schedule: every word of every step ----
+
+  (def- count-from ((v int) (n i64)) -> (list int) (if (fx= n 0) nil (cons v (count-from (+ v 1) (fx- n 1)))))
+  ;; Address k bytes into the workspace.
+  (def- at-b ((k i64)) -> int (+ (dv "10000000000") k))
+  (def- step? ((out int) (i i64) (vals (list any))) -> bool !ffi (same-words? out (fx* 23 i) vals))
+  (def- pin-schedule () -> bool !ffi
+    (let ((lo (words (count-from 5000 22))) (in (words (count-from 6000 21))) (out (raw 3496)))
+      (lo-word! lo "kern_sel" 3)
+      (lo-word! lo "passes" 1)
+      (word! in 7 (at-b 0))
+      (put-words! in 14 (list 8))
+      (put-words! in 16 (list 5 (hx "2222222211111111") (hx "4444444433333333") 1 (hx "6666666655555555")))
+      (ck "schedule with one pass" (fx= (schedule lo in out) 10))
+      (each (gb (list 1 5017)) (lo-word! lo "gb" gb) (ck "the same with another grid" (fx= (schedule lo in out) 10)))
+      (ck "memsets" (and (step? out 0 (list 1 0 0 0 0 (at-b 5005) 0 6011))
+                         (step? out 1 (list 1 0 0 0 0 (at-b 5004) 4294967295 6011))))
+      (ck "owner step" (step? out 2 (list 2 0 5017 256 0 6003 6005 (at-b 5005) 6009 6010 6011 6012 0 1)))
+      (ck "key step"
+        (step? out 3 (list 3 1 5017 256 0 6003 6004 6005 6006 (at-b 5005) (at-b 5004) (at-b 5006) 6009 6010 6011 6012
+                           6015 1 0 1)))
+      (ck "radix steps"
+        (and (step? out 4 (list 4 2 5014 256 0 (at-b 5004) (at-b 5009) 6011 0 5013))
+             (step? out 5 (list 5 3 1 1024 0 (at-b 5009) 5016))
+             (step? out 6 (list 6 4 5014 256 0 (at-b 5004) (at-b 5006) (at-b 5005) (at-b 5007) (at-b 5009) 6011 0
+                                5013))))
+      (ck "head step" (step? out 7 (list 7 5 5018 256 0 (at-b 5005) (at-b 5008) 6008 6011 6012)))
+      (ck "update step"
+        (step? out 8 (append (list 8 13 5019 128 1 6000 6001 (at-b 5005) (at-b 5007) (at-b 5008) 6008)
+                             (append (rate-words) (list 5001 (at-b 5010) (at-b 5019) (hx "55555555")
+                                                        (hx "66666666"))))))
+      (ck "long run step"
+        (step? out 9 (append (list 9 23 5021 256 0 6000 6001 (at-b 5005) (at-b 5007) (at-b 5010) (at-b 5019))
+                             (append (rate-words) (list 5001 5020 (hx "55555555") (hx "66666666"))))))))
+  ;; Gradient, L, D and the four rates in the last two steps.
+  (def- rate-words () -> (list int)
+    (list 6002 6011 6013 (hx "11111111") (hx "22222222") (hx "33333333") (hx "44444444")))
+
+  ;; ---- Forward and backward passes ----
+
+  ;; Grids of the launches follow the plan. The workspace is the caller's, or one that lives until the stream has
+  ;; synchronized.
+  (def- pin-backward ((b Bags) (scratch int)) -> bool !ffi
+    (let* ((a (unit-args b 1)) (mut (zeros 1)) (cnt (zeros 8)))
+      (var! "nsync" 0)
+      (reset-calls!)
+      (ck "backward pass in the caller's workspace"
+        (and (fx= (bwd a scratch 0 mut) 1) (fx= (ffi-read-u8 mut 0) 1) (= (get scratch "RtCudaScratch.dirty") 1)
+             (not (= (get scratch "RtCudaScratch.ptr") 0)) (= (var "nsync") 0) (= (var "nrec") 11)))
+      (let ((lo (plan-of (DT-BF16) 32768 (dv "100000") (dv "300000") 64 256 512)))
+        (ck "grids of the plan"
+          (and (= (launch-word 0 "gx") (lo-word lo "gb")) (= (launch-word 0 "bx") 256)
+               (= (launch-word 2 "gx") (lo-word lo "ntiles"))
+               (= (launch-word 3 "bx") 1024) (= (launch-word 8 "gx") (lo-word lo "gh"))
+               (= (launch-word 9 "gx") (lo-word lo "ctas"))
+               (= (launch-word 9 "bx") 128) (= (launch-word 10 "gx") (lo-word lo "lctas")))))
+      (ck "backward pass in its own workspace"
+          (and (fx= (bwd a 0 cnt mut) 1) (not (= (word cnt 0) 0)) (= (var "nsync") 1)))
+      (st! "cu_pool_len" 0)
+      (arm-alloc! 1)
+      (var! "nsync" 0)
+      (ck "no memory for the count: the stream synchronizes before the workspace goes"
+        (and (refused? (bwd a 0 cnt mut) "ERR_OOM" "") (= (var "nsync") 1)))
+      (arm-alloc! -1)
+      (st! "plan_warmup_dry" 1)
+      (reset-calls!)
+      (ffi-write-u8 mut 0 0)
+      (ck "a dry run launches nothing"
+          (and (fx= (bwd a scratch 0 mut) 1) (= (var "nrec") 0) (fx= (ffi-read-u8 mut 0) 0)))
+      (st! "plan_warmup_dry" 0)
+      (st! "cu_pool_len" 0)
+      (arm-alloc! 0)
+      (ck "no memory for the count in the caller's workspace" (refused? (bwd a scratch cnt mut) "ERR_OOM" ""))
+      (arm-alloc! -1)
+      (reset-calls!)
+      (var! "fail-at" 0)
+      (word! cnt 0 9)
+      (ck "a failed launch clears the handle" (and (fx= (bwd a scratch cnt mut) -1) (= (word cnt 0) 0)))
+      (cached-put! "half_sr" 0)
+      (st! "cu.cuModuleGetFunction" 0)
+      (ck "without rounding kernels the pass is left to others" (fx= (bwd a scratch 0 mut) 0))))
+
+  (def pin-tbe () -> bool !ffi
+    (pin-schedule)
+    (mock-state!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (unsetenv! "ALIEN_ML_TBE_FAST")
+    (let ((f (new-fns)) (getfn (st "cu.cuModuleGetFunction")) (scratch (zeros (size "RtCudaScratch"))))
+      (ck "bind finds the half-precision kernels" (and (bind! f) (= (fns-get f "half") 1) (= (fns-get f "half_sr") 1)))
+      (reset-calls!)
+      (ck "forward pass of width 192" (fx= (fwd (bags! (DT-F32) 192 256 (DT-I32) (DT-I32) (DT-I32)) 0 192 0) 1))
+      (ck "its launch" (and (= (var "nrec") 1) (fn? 0 f "fwd8") (= (launch-word 0 "bx") 256)))
+      (pin-backward (bags! (DT-BF16) 64 256 (DT-I32) (DT-I32) (DT-I32)) scratch)
+      (st! "cu.cuModuleGetFunction" getfn)
+      (reset-calls!)
+      (ck "SiLU over a million elements" (silu (dv "10000") 1000000 (DT-BF16)))
+      (ck "its launch" (and (= (var "nrec") 1) (fn? 0 f "silu") (= (launch-word 0 "gx") 489)))
+      (tbe-unbind (var "st"))
+      (ck "an ended session has no kernels" (not (tbe-lookup (var "st") f)))))
+
+  ;; ---- Table types, empty batches, captures and the environment ----
+
+  (def- pin-forward-types ((b Bags) (f int)) -> bool !ffi
+    (cached-put! "fwd4" (dv "7060"))
+    (reset-calls!)
+    (ck "forward pass of width 64" (fx= (fwd b 0 64 1) 1))
+    (ck "its launch"
+      (and (= (var "nrec") 1) (= (launch-word 0 "fn") (dv "7060")) (= (launch-word 0 "argc") 16)
+           (args? 0 0 (list (dv "100000")))
+           (args? 0 5 (list (dv "700000") 3 5 64 64 512 1))))
+    (each (x (list (cons (DT-BF16) 0) (cons (DT-F16) 1)))
+      (set-type! (bags-w b) (car x))
+      (reset-calls!)
+      (ck "forward pass of a half-precision table"
+          (and (fx= (fwd b 0 64 0) 1) (= (launch-word 0 "fn") (word (fns-cell f "fwdh" (cdr x)) 0))))))
+
+  (def pin-tbe-modes () -> bool !ffi
+    (mock-state!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (let* ((f (new-fns)) (_b (ck "bind" (bind! f))) (b (bags! (DT-F32) 64 64 (DT-I32) (DT-I32) (DT-I32)))
+           (mut (zeros 1)) (cnt (zeros 8)) (getfn (st "cu.cuModuleGetFunction")))
+      (pin-forward-types b f)
+      (put! (bags-ix b) "RtSlot.numel" 0)
+      (let ((a (bwd-args b 0 64 (list 1.0 1.0 1.0 1.0) 0 0 0 0)))
+        (reset-calls!)
+        (ck "backward pass without indices"
+          (and (fx= (bwd a 0 cnt mut) 1) (= (var "nrec") 0) (fx= (ffi-read-u8 mut 0) 0) (not (= (word cnt 0) 0))))
+        (put! (bags-ix b) "RtSlot.numel" 64)
+        (st! "cu.is_capturing" 1)
+        (var! "nsync" 0)
+        (ck "a capture doesn't synchronize" (and (fx= (bwd a 0 0 mut) 1) (= (var "nsync") 0)))
+        (st! "cu.is_capturing" 0))
+      (reset-calls!)
+      (ck "SiLU over nothing" (and (silu (dv "10000") 0 (DT-BF16)) (= (var "nrec") 0)))
+      (ck "SiLU at a misaligned address" (and (not (silu (dv "10004") 16 (DT-BF16))) (eb-has? "16-byte aligned")))
+      (setenv! "ALIEN_ML_TBE_FAST" "0")
+      (ck "fast kernels turned off" (fx= (fwd b 0 64 0) 0))
+      (setenv! "ALIEN_ML_TBE_FAST" "2")
+      (tbe-unbind (var "st"))
+      (st! "cu.cuModuleGetFunction" 0)
+      (ck "fast kernels demanded but missing" (refused? (fwd b 0 64 0) "" "fast TBE kernels unavailable"))
+      (st! "cu.cuModuleGetFunction" getfn)
+      (unsetenv! "ALIEN_ML_TBE_FAST")))
+
+  ;; ---- Pins of the kernel table ----
+
+  ;; Arrays of half-precision backward kernels, each with bf16 and f16, in the order of their names.
+  (def- half-arrays () -> (list str) (list "upd4h" "upd8h" "long4h" "long8h" "upd4hsr" "upd8hsr" "long4hsr" "long8hsr"))
+  (def- check-names ((f int)) -> bool !ffi
+    (each (x '(("fwd4" . "alien_tbe_fwd_v4") ("fwd8" . "alien_tbe_fwd_v8") ("owner" . "alien_tbe_bwd_owner")
+               ("keys" . "alien_tbe_bwd_keys") ("hist" . "alien_tbe_rs_hist") ("scan" . "alien_tbe_rs_scan")
+               ("scatter" . "alien_tbe_rs_scatter") ("heads" . "alien_tbe_bwd_heads")
+               ("upd4" . "alien_tbe_bwd_update_v4") ("upd8" . "alien_tbe_bwd_update_v8")
+               ("long4" . "alien_tbe_bwd_long_v4") ("long8" . "alien_tbe_bwd_long_v8") ("fwdh" . "alien_tbe_fwd_bf16")
+               ("pr_sr" . "alien_pr_tbe_adagrad_sr") ("silu" . "alien_cr8_silu_ip")))
+      (ck "kernel of this name" (= (word (fns-cell f (car x) 0) 0) (kernel (cdr x)))))
+    (ck "f16 forward kernel" (= (word (fns-cell f "fwdh" 1) 0) (kernel "alien_tbe_fwd_f16")))
+    (times (i 16)
+      (let ((name (cat "alien_tbe_bwd_" (nth (mod (fx/ i 2) 4) (list "update_v4" "update_v8" "long_v4" "long_v8"))
+                       (if (fx= (mod i 2) 1) "_f16" "_bf16")
+                       (if (fx>= i 8) "_sr" ""))))
+        (ck "half-precision kernel of this name"
+            (= (word (fns-cell f (nth (fx/ i 2) (half-arrays)) (mod i 2)) 0) (kernel name))))))
+
+  ;; The kernels for update and long runs that selection k means: width 4 or 8 for f32, bf16 and f16 tables.
+  (def- selected ((f int) (long bool) (k i64) (sr i64)) -> int !ffi
+    (let ((base (cat (if long "long" "upd") (if (fx= (mod k 2) 1) "8" "4"))) (half (fx- (fx/ k 2) 1)))
+      (if (fx< k 2) (fns-get f base) (word (fns-cell f (cat base (if (fx= sr 1) "hsr" "h")) half) 0))))
+  (def- check-selection ((f int) (b Bags)) -> bool !ffi
+    (times (k 6) (times (sr 2)
+      (set-type! (bags-w b) (nth (fx/ k 2) (list (DT-F32) (DT-BF16) (DT-F16))))
+      (let ((lo (half-plan)) (mut (zeros 1)))
+        (lo-word! lo "kern_sel" k)
+        (reset-calls!)
+        (ck "backward launches of this selection"
+          (and (launch f lo (unit-args b sr) (dv "1000000") (dv "2000000") mut) (= (var "nrec") 11)))
+        (ck "its kernels" (and (= (launch-word 9 "fn") (selected f nil k sr))
+                               (= (launch-word 10 "fn") (selected f t k sr))))))))
+
+  ;; Which of indices, row offsets and bag offsets have 64 bits: only the last (4) or only the first (1).
+  (def- check-widths () -> bool !ffi
+    (each (flags (list 4 1))
+      (let ((in (zeros 168)) (out (raw 3496)) (ix (if (= flags 1) 1 0)) (bo (if (= flags 4) 1 0)))
+        (put-words! in 9 (list 3 5 256 512 64))
+        (word! in 16 flags)
+        (ck "schedule for these widths" (fx= (schedule (half-plan) in out) 13))
+        (ck "widths in the owner and key steps"
+            (and (same-words? out 58 (list 0 bo)) (same-words? out 86 (list ix 0 bo)))))))
+
+  (def- check-tags ((f int) (b Bags)) -> bool !ffi
+    (set-type! (bags-w b) (DT-BF16))
+    (let ((tags (list "owner" "keys" "hist" "scan" "scatter" "hist" "scan" "scatter" "heads" "update" "long runs")))
+      (times (i 11)
+        (reset-calls!)
+        (var! "fail-at" i)
+        (ck "a failed launch names its kernel"
+          (and (not (launch f (half-plan) (unit-args b 0) (dv "1000000") (dv "2000000") 0))
+               (eb=? (cat "TBE_BWD fast " (nth i tags) " launch failed: 1")))))))
+
+  (def- same ((i i64) (k i64)) -> i64 (if (fx= i k) 1 0))
+  ;; All 16 arguments of the forward kernel, where one of indices, row offsets and bag offsets has 64 bits.
+  (def- check-forward-args ((b Bags)) -> bool !ffi
+    (cached-put! "fwd4" (dv "90000000"))
+    (cached-put! "silu" (dv "90000001"))
+    (set-type! (bags-w b) (DT-F32))
+    (times (i 3)
+      (let ((plan (raw 40)))
+        (set-type! (bags-ix b) (if (fx= i 0) (DT-I64) (DT-I32)))
+        (set-type! (bags-ro b) (if (fx= i 1) (DT-I64) (DT-I32)))
+        (set-type! (bags-bo b) (if (fx= i 2) (DT-I64) (DT-I32)))
+        (ck "forward plan" (fx= (fwd-plan (words (list 0 (DT-F32) 32768 (dv "100000") (dv "700000") 3 5 64 0 0)) 80 plan
+                                          40) 1))
+        (reset-calls!)
+        (ck "forward pass with weights per sample" (fx= (fwd b (tensor (DT-F32) 0 (dv "800000")) 64 1) 1))
+        (ck "its launch"
+          (launched? 0 (dv "90000000") (list (word plan 3) 1 1 256 0)
+            (list (dv "100000") (dv "400000") (dv "500000") (dv "600000") (dv "800000") (dv "700000") 3 5 64 256 512 1
+                  (same i 0) (same i 1) (same i 2) (word plan 2))))
+        (ck "log2 of its rows" (not (= (word plan 2) 0))))))
+
+  (def- check-silu () -> bool !ffi
+    (times (i 3)
+      (let ((dt (nth i (list (DT-F32) (DT-BF16) (DT-F16)))) (plan (raw 16)))
+        (reset-calls!)
+        (ck "SiLU over 1,000 elements" (silu (dv "10000") 1000 dt))
+        (ck "SiLU plan" (and (fx= (silu-plan (dv "10000") 1000 dt plan 16) 1) (= (word plan 0) i)))
+        (ck "its launch" (launched? 0 (dv "90000001") (list (word plan 1) 1 1 256 0) (list (dv "10000") 1000 i)))))
+    (ck "SiLU over integers" (and (not (silu (dv "10000") 16 (DT-I32))) (eb=? "SiLU epilogue needs f32 / bf16 / f16"))))
+
+  (def- check-lookup () -> bool !ffi
+    (let ((z (zeros (size "RtTbeFastFns"))) (found (new-fns)) (s2 (var "st2")))
+      (fns-put! z "fwd4" (dv "90000009"))
+      (entry! 5 s2 z)
+      (put! s2 "RtState.cu.ctx" (st "cu.ctx"))
+      (put! s2 "RtState.cu.plan_recsys_mod" (st "cu.plan_recsys_mod"))
+      (ck "a lookup returns the entry of its session"
+          (and (tbe-lookup s2 found) (= (fns-get found "fwd4") (dv "90000009"))))
+      (tbe-unbind s2)
+      (ck "an ended session has no entry" (not (tbe-lookup s2 found)))))
+
+  ;; Counters start at 0, and a pass leaves only the slot of its count, or none when it fails.
+  (def- check-slots ((b Bags)) -> bool !ffi
+    (set-type! (bags-w b) (DT-BF16))
+    (let ((a (unit-args b 0)) (cnt (zeros 8)) (mut (zeros 1)) (slots (live-slots)))
+      (reset-calls!)
+      (ck "backward pass with a count" (fx= (bwd a 0 cnt mut) 1))
+      (ck "it clears both counters and the count"
+        (and (= (var "nmem") 4) (same-words? (rec-at 1 0 4) 1 (list 0 4)) (same-words? (rec-at 1 1 4) 1 (list 0 2))
+             (fx= (live-slots) (fx+ slots 1))))
+      (reset-calls!)
+      (var! "fail-at" 0)
+      (ck "a failed pass leaves no slot" (and (fx= (bwd a 0 cnt mut) -1) (fx= (live-slots) (fx+ slots 1))))
+      ;; A table of f32 has no use for the kernels that round to half precision.
+      (let ((getfn (st "cu.cuModuleGetFunction")))
+        (cached-put! "half_sr" 0)
+        (st! "cu.cuModuleGetFunction" 0)
+        (set-type! (bags-w b) (DT-F32))
+        (sr-mode! a 1)
+        (ck "backward pass of an f32 table without them" (fx= (bwd a 0 0 mut) 1))
+        (st! "cu.cuModuleGetFunction" getfn)
+        t)))
+
+  (def- check-schedule-limits () -> bool !ffi
+    (let* ((lo (plan-of (DT-F32) 0 (dv "100000") (dv "300000") 64 256 512)) (in (zeros 168)) (out (raw 3496))
+           (passes (lo-word lo "passes")) (tiles (lo-word lo "ntiles")))
+      (word! in 11 256)
+      (ck "a schedule" (fx> (schedule lo in out) 0))
+      (lo-word! lo "passes" 5)
+      (ck "5 radix passes" (fx= (schedule lo in out) -1))
+      (lo-word! lo "passes" passes)
+      (lo-word! lo "ntiles" 0)
+      (ck "no radix tiles" (fx= (schedule lo in out) -1))
+      (lo-word! lo "ntiles" tiles)
+      (word! in 14 8)
+      (word! in 19 1)
+      (ck "rounding with an f32 plan" (fx= (schedule lo in out) -1))
+      (word! in 19 0)
+      (let ((small (zeros 176)))
+        (lo-word! small "gb" 1)
+        (lo-word! small "gh" 1)
+        (lo-word! small "ctas" 1)
+        (lo-word! small "cnt" 8)
+        (word! in 7 (hx "fffffffffffffff3"))
+        (ck "counters past the end of the address space" (fx= (schedule small in out) -1)))))
+
+  (def pin-tbe-kernels () -> bool !ffi
+    (mock-state!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (let* ((f (new-fns)) (_b (ck "bind" (bind! f))) (b (bags! (DT-F32) 64 256 (DT-I64) (DT-I32) (DT-I32))))
+      (check-names f)
+      (check-selection f b)
+      (check-widths)
+      (check-tags f b)
+      (check-forward-args b)
+      (check-silu)
+      (check-lookup)
+      (check-slots b)
+      (tbe-unbind (var "st"))
+      (check-schedule-limits)))
+
+  ;; ---- Launch blocks, allocations and missing kernels ----
+
+  (def- gy-one? ((i i64) (n i64)) -> bool !ffi (or (fx= i n) (and (= (launch-word i "gy") 1) (gy-one? (fx+ i 1) n))))
+  (def- pin-allocations ((b Bags) (lo int)) -> bool !ffi
+    (let ((a (unit-args b 0)) (cnt (zeros 8)) (mut (zeros 1)) (scratch (zeros (size "RtCudaScratch")))
+          (total (lo-word lo "total")))
+      (cached-put! "heads" (dv "7005"))
+      (reset-calls!)
+      (st! "cu_pool_len" 0)
+      (arm-alloc! -1)
+      (ck "a pass allocates workspace and count"
+          (and (fx= (bwd a 0 cnt mut) 1) (= (var "nal") 2) (>= (alloc-bytes 0) total)))
+      (let ((s (lookup-handle (var "st") (word cnt 0))))
+        (ck "the count is what the head kernel writes"
+          (and (not (= s 0)) (= (get s "RtSlot.dtype") (DT-I64)) (args? 8 2 (list (get s "RtSlot.dev_ptr"))))))
+      (ck "11 launches of one row" (and (gy-one? 0 11) (one-stream? 11)))
+      (st! "cu_pool_len" 0)
+      (arm-alloc! -1)
+      (ck "a pass allocates the caller's workspace"
+          (and (fx= (bwd a scratch 0 mut) 1) (= (var "nal") 1) (>= (alloc-bytes 0) total)))
+      (st! "cu_pool_len" 0)
+      (arm-alloc! 0)
+      (ck "no memory for the workspace" (refused? (bwd a 0 0 mut) "ERR_OOM" ""))
+      (arm-alloc! -1)
+      (st! "cu.is_mock" 1)
+      (ck "no fast kernels on the mock device" (fx= (bwd a scratch 0 mut) 0))
+      (st! "cu.is_mock" 0)
+      ;; A table with one element less than its rows is handled exactly when the planner accepts it.
+      (put! (bags-w b) "RtSlot.numel" 32767)
+      (let ((rc (bwd-plan (words (list 0 (DT-BF16) 32767 (dv "100000") (dv "300000") 3 5 64 256 512)) 80 (raw 176)
+                          176)))
+        (ck "a table of 32,767 elements" (fx= (bwd a scratch 0 mut) (if (fx= rc 1) 1 0))))
+      (put! (bags-w b) "RtSlot.numel" 32768)))
+
+  ;; Starts the last session of the suite, which pin-hstu-launch shares.
+  (def pin-tbe-launch () -> bool !ffi
+    (mock-state!)
+    (reset-calls!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (unsetenv! "ALIEN_ML_TBE_FAST")
+    (ck "bind" (bind! (new-fns)))
+    (let ((b (bags! (DT-BF16) 64 256 (DT-I32) (DT-I32) (DT-I32))))
+      (cached-put! "silu" (dv "90000001"))
+      (ck "forward pass on one row" (and (fx= (fwd b 0 64 0) 1) (= (launch-word 0 "gy") 1) (one-stream? 1)))
+      (ck "SiLU on one row" (and (silu (dv "10000") 1000 (DT-BF16)) (= (launch-word 1 "gy") 1) (one-stream? 1)))
+      (pin-allocations b (plan-of (DT-BF16) 32768 (dv "100000") (dv "300000") 64 256 512))
+      (tbe-unbind (var "st"))
+      (var! "getfn-fail" 2)
+      (ck "a bf16 table without half-precision kernels is left to others" (fx= (fwd b 0 64 0) 0))
+      (ck "SiLU without its kernel"
+          (and (not (silu (dv "10000") 1000 (DT-BF16))) (eb-has? "SiLU epilogue kernel unavailable")))
+      (var! "getfn-fail" 0)
+      (tbe-unbind (var "st")))))

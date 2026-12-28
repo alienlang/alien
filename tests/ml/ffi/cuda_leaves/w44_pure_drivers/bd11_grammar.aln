@@ -1,0 +1,282 @@
+;;; Constrained decoding part of the BD11 driver: ext/ml/rt_cuda_grammar.h and its leaves in rt_dist_llm_leaves.aln.
+
+(module w44_pure_drivers.bd11_grammar
+  (import w44_pure_drivers.bd11_kit)
+  (import w44_pure_drivers.bd11_mocks)
+  (export test-grammar pin-grammar pin-grammar-bounds pin-grammar-launch)
+
+  (extern-c slot-reqs "dllm_as_gr_op_slot_reqs"
+    ((op i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (plan c-ptr) (pn i64) (reqs c-ptr) (rn i64)) -> i64)
+  (extern-c build-launch "dllm_as_gr_build_launch"
+    ((op i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (plan c-ptr) (pn i64) (args c-ptr) (an i64) (out c-ptr) (on i64)) ->
+    i64)
+
+  ;; Operations 0 to 3 and their verbs.
+  (def- verb ((op i64)) -> str
+    (nth op (list "GRAMMAR_APPLY_MASK_F32" "GRAMMAR_APPLY_MASK_BF16" "GRAMMAR_ADVANCE_STATE" "GRAMMAR_DECODE_FEED")))
+  (def- kernel-of ((op i64)) -> int !ffi (word (st-cell "cu.grammar_fn" op) 0))
+
+  ;; ---- Leaves ----
+
+  ;; Plan of 5 words, 5 tensor requirements of 5 words, 5 tensor descriptions of 3 words, and launch of 14 words.
+  (struct Room (plan int) (reqs int) (args int) (launch int))
+  (def- new-room () -> Room !ffi (make-Room (raw 40) (raw 200) (raw 120) (raw 112)))
+  ;; dims are batch B, vocabulary V, states and sequences; for the feed only B and steps.
+  (def- requirements ((r Room) (op i64) (dims (list i64))) -> i64 !ffi
+    (slot-reqs op (nth 0 dims) (nth 1 dims) (nth 2 dims) (nth 3 dims) (room-plan r) 40 (room-reqs r) 200))
+  (def- build ((r Room) (op i64) (dims (list i64)) (plan int)) -> i64 !ffi
+    (build-launch op (nth 0 dims) (nth 1 dims) (nth 2 dims) (nth 3 dims) plan 40 (room-args r) 120 (room-launch r) 112))
+  (def- requires! ((r Room) (op i64) (dims (list i64))) -> bool !ffi
+    (ck "tensor requirements" (fx= (requirements r op dims) 0)))
+
+  ;; The words of each requirement are: optional, two types, elements, and position of its token.
+  (def- check-requirements ((r Room)) -> bool !ffi
+    (each (op (list 0 1))
+      (requires! r op (list 4 32 8 4))
+      (ck "logits and vector path of a mask"
+        (and (same-words? (room-reqs r) 1 (list (if (= op 1) (DT-BF16) (DT-F32)))) (= (word (room-reqs r) 3) 128)
+             (= (word (room-plan r) 4) 1)
+             (= (word (room-reqs r) 24) 8))))
+    (requires! r 2 (list 3 32 8 5))
+    (ck "tensors of an advance"
+      (and (= (word (room-reqs r) 3) 5) (= (word (room-reqs r) 8) 3) (= (word (room-reqs r) 13) 256)
+           (= (word (room-reqs r) 11) (DT-I32))))
+    (requires! r 3 (list 4 16 0 0))
+    (ck "tensors of a feed" (and (= (word (room-reqs r) 18) 64) (= (word (room-reqs r) 24) 4)))
+    (ck "no plan" (fx= (slot-reqs 0 4 32 8 4 0 40 (room-reqs r) 200) -3))
+    (ck "operation 4" (fx= (requirements r 4 (list 4 32 8 4)) -3)))
+
+  (def- check-leaves () -> bool !ffi
+    (let ((r (new-room)) (dims (list 4 32 8 4)))
+      (check-requirements r)
+      (put-words! (room-args r) 0 (list 1 (dv "10000") 512 1 (dv "20000") 16 1 (dv "30000") 32 0 0 0 1 (dv "40000") 4))
+      (requires! r 0 dims)
+      (ck "launch of a mask"
+        (and (fx= (build r 0 dims (room-plan r)) 0)
+             (same-words? (room-launch r) 0
+                          (list 0 1 4 10 (dv "10000") (dv "20000") (dv "30000") 0 4 32 1 8 4 (dv "40000")))))
+      (ck "no plan for a launch" (fx= (build r 0 dims 0) -6))))
+
+  ;; ---- Requests ----
+
+  ;; Tensors of the requests: f32 and bf16 logits, states, mask, error flag, misaligned logits, tokens and transitions.
+  (struct Slots (f32 int) (bf16 int) (states int) (mask int) (err int) (odd int) (tokens int) (next int))
+  (def- slots! () -> Slots !ffi
+    (make-Slots (slot! 1 (DT-F32) 128 (dv "10000")) (slot! 9 (DT-BF16) 128 (dv "18000"))
+                (slot! 2 (DT-I32) 5 (dv "20000")) (slot! 3 (DT-U32) 8 (dv "30000"))
+                (slot! 4 (DT-U32) 1 (dv "40000")) (slot! 5 (DT-F32) 128 (dv "10004")) (slot! 10 (DT-I32) 3 (dv "48000"))
+                (slot! 11 (DT-I32) 256 (dv "4c000"))))
+
+  (def- check-masks ((s Slots)) -> bool !ffi
+    (let ((tail (list (slots-states s) (slots-mask s) 0 4 32 8 4 (slots-err s))))
+      (each (op (list 0 1))
+        (reset-calls!)
+        (ck "mask request" (fx= (grammar! (verb op) (cons (if (= op 1) (slots-bf16 s) (slots-f32 s)) tail)) 1))
+        (ck "its launch"
+          (and (= (var "nrec") 1)
+               (launched? 0 (kernel-of op) (list 1 4 1 256 0)
+                 (list (if (= op 1) (dv "18000") (dv "10000")) (dv "20000") (dv "30000") 0 4 32 1 8 4 (dv "40000")))))
+        (if (= op 0)
+          (ck "logits off a 16-byte boundary"
+              (refused? (grammar! (verb 0) (cons (slots-odd s) tail)) "ERR_INVALID_ARG" "16-byte aligned"))
+          (ck "f32 logits for a bf16 mask"
+              (refused? (grammar! (verb 1) (cons (slots-f32 s) tail)) "ERR_INVALID_ARG" "invalid logits tensor"))))))
+
+  ;; An advance of b rows with room for seqs sequences.
+  (def- advance! ((s Slots) (tokens int) (b i64) (seqs i64)) -> i64 !ffi
+    (grammar! (verb 2) (list (slots-states s) tokens (slots-next s) 0 b 32 8 seqs (slots-err s))))
+  (def- check-advance ((s Slots)) -> bool !ffi
+    (let ((tokens (slots-tokens s)))
+      (reset-calls!)
+      (ck "advance request" (fx= (advance! s tokens 3 5) 1))
+      (ck "its launch"
+        (and (= (var "nrec") 1)
+             (launched? 0 (kernel-of 2) (list 1 1 1 256 0)
+                        (list (dv "20000") (dv "48000") (dv "4c000") 0 3 32 8 5 (dv "40000")))))
+      (ck "states as tokens" (refused? (advance! s (slots-states s) 3 5) "" "state_ids aliases input/err buffer"))
+      (ck "a batch of 0" (refused=? (advance! s tokens 0 5) "" "GRAMMAR_ADVANCE_STATE: bad scalar bounds"))
+      (ck "fewer sequences than rows" (refused? (advance! s tokens 3 2) "" "max_seqs must be >= B"))))
+
+  (def- check-feed () -> bool !ffi
+    (let ((sampled (slot! 6 (DT-I32) 4 (dv "50000"))) (ids (slot! 7 (DT-I32) 4 (dv "60000")))
+          (pos (slot! 8 (DT-I32) 4 (dv "70000")))
+          (history (slot! 12 (DT-I32) 64 (dv "80000"))) (step (slot! 13 (DT-U32) 1 (dv "90000"))))
+      (reset-calls!)
+      (ck "feed request" (fx= (grammar! (verb 3) (list sampled ids pos history step 4 16)) 1))
+      (ck "its launch"
+        (and (= (var "nrec") 1)
+             (launched? 0 (kernel-of 3) (list 1 1 1 256 0)
+                        (list (dv "50000") (dv "60000") (dv "70000") (dv "80000") (dv "90000") 4 16))))
+      (ck "one tensor for two" (refused=? (grammar! (verb 3) (list sampled sampled pos history step 4 16)) ""
+                                          "GRAMMAR_DECODE_FEED: overlapping buffers"))
+      (ck "a batch of 257" (refused? (grammar! (verb 3) (list sampled ids pos 0 0 257 16)) "" "1 <= B <= 256"))))
+
+  ;; The error flag is read, and cleared when it was set. States are written from the host.
+  (def- check-host-copies ((s Slots)) -> bool !ffi
+    (var! "dtoh-val" 5)
+    (var! "htod-last" 99)
+    (var! "htod-cnt" 0)
+    (ck "a set error flag" (refused? (grammar! "GRAMMAR_CHECK_ERR" (list (slots-err s))) "" "invalid_transition"))
+    (ck "it is cleared" (and (= (var "htod-cnt") 4) (= (var "htod-last") 0)))
+    (var! "htod-cnt" 0)
+    (ck "states from the host" (fx= (grammar! "GRAMMAR_SET_STATES" (list (slots-states s) "3,1,2,0" 8)) 1))
+    (ck "16 bytes, the first state first" (and (= (var "htod-cnt") 16) (= (var "htod-last") 3))))
+
+  (def test-grammar () -> bool !ffi
+    (check-leaves)
+    (mock-state!)
+    (let ((s (slots!)))
+      (check-masks s)
+      (check-advance s)
+      (check-feed)
+      (check-host-copies s)))
+
+  ;; ---- Pins of the leaves: every word ----
+
+  (def- pin-requirements ((r Room)) -> bool !ffi
+    ;; First five words differ between the operations, and so do sizes. -1 is no second type.
+    (each (row (list (vec 0 (list 3 100 8 5) (list 0 0 -1 300 0 0 2 -1 5 1 0 3 2 32 2 1 2 -1 3 3 1 2 3 1 8))
+                     (vec 1 (list 3 100 8 5) (list 0 8 -1 300 0 0 2 -1 5 1 0 3 2 32 2 1 2 -1 3 3 1 2 3 1 8))
+                     (vec 2 (list 3 100 8 5) (list 0 2 -1 5 0 0 2 -1 3 1 0 2 -1 800 2 1 2 -1 3 3 1 2 3 1 8))
+                     (vec 3 (list 3 100 0 0) (list 0 2 -1 3 0 0 2 -1 3 1 0 2 -1 3 2 1 2 -1 300 3 1 3 2 1 4))))
+      (requires! r (at row 0) (at row 1))
+      (ck "all requirements" (same-words? (room-reqs r) 0 (at row 2)))))
+
+  (def- pin-launches ((r Room)) -> bool !ffi
+    (let ((a (dv "10000")) (b (dv "20000")) (c (dv "30000")) (d (dv "40000")) (e (dv "50000")))
+      (put-words! (room-args r) 0 (list 1 a 64 1 b 64 1 c 64 1 d 64 1 e 64))
+      (each (row (list (vec 0 (list 600 100001 9 700) (list 0 128 600 10 a b c d 600 100001 3126 9 700 e))
+                       (vec 1 (list 600 100001 9 700) (list 1 128 600 10 a b c d 600 100001 3126 9 700 e))
+                       (vec 2 (list 600 100001 9 700) (list 2 3 1 9 a b c d 600 100001 9 700 e 0))
+                       (vec 3 (list 200 1000 0 0) (list 3 1 1 7 a b c d e 200 1000 0 0 0))))
+        (requires! r (at row 0) (at row 1))
+        (ck "the whole launch"
+          (and (fx= (build r (at row 0) (at row 1) (room-plan r)) 0) (same-words? (room-launch r) 0 (at row 2)))))))
+
+  ;; ---- Pins of refusals ----
+
+  (def- mask! ((states int) (mask int) (map-slot int) (seqs i64) (err int) (logits int)) -> i64 !ffi
+    (grammar! (verb 0) (list logits states mask map-slot 4 32 8 seqs err)))
+  (def- mask-text ((x str)) -> str (cat "GRAMMAR_APPLY_MASK: " x))
+
+  (def pin-grammar () -> bool !ffi
+    (let ((r (new-room))) (pin-requirements r) (pin-launches r))
+    (mock-state!)
+    (let ((logits (slot! 1 (DT-F32) 128 (dv "10000"))) (odd (slot! 2 (DT-I32) 8 (dv "20002")))
+          (mask (slot! 3 (DT-I32) 8 (dv "30000")))
+          (states (slot! 4 (DT-I32) 8 (dv "20000"))) (_history (slot! 5 (DT-I32) 256 (dv "40000")))
+          (rows (slot! 6 (DT-I32) 4 (dv "50000")))
+          (in-logits (slot! 7 (DT-I32) 8 (dv "10000"))))
+      (ck "misaligned states" (refused=? (mask! odd mask 0 4 0 logits) "" (mask-text "misaligned auxiliary buffer")))
+      (ck "the mask as error flag"
+          (refused=? (mask! states mask 0 4 mask logits) "" (mask-text "err_out aliases input buffer")))
+      (ck "fewer sequences than rows"
+          (refused=? (mask! states mask 0 3 0 logits) "" (mask-text "max_seqs must be >= B when row_map is 0")))
+      (reset-calls!)
+      (ck "a row map allows that"
+        (and (fx= (mask! states mask rows 3 0 logits) 1) (= (var "nrec") 1) (args? 0 3 (list (dv "50000")))
+             (args? 0 8 (list 3))))
+      (ck "states inside the logits"
+          (refused=? (mask! in-logits mask 0 4 0 logits) "" (mask-text "logits aliases auxiliary buffer")))
+      (reset-calls!)
+      (var! "fail-at" 0)
+      (ck "a failed launch" (refused? (mask! states mask 0 4 0 logits) "ERR_CUDA" "launch failed (1)"))
+      (ck "prepare" (fx= (grammar! "GRAMMAR_PREPARE" nil) 1))
+      (ck "an unknown verb" (refused? (grammar! "GRAMMAR_NOPE" nil) "ERR_PARSE" ""))))
+
+  ;; ---- Texts for every tensor, and exact bounds ----
+
+  ;; Tensors of the bounds tests: logits or states, states or tokens, mask or transitions, row map, and error flag.
+  (def- bound-slots! () -> (list int) !ffi
+    (list (slot! 1 (DT-F32) 192 (dv "10000")) (slot! 2 (DT-I32) 8 (dv "20000")) (slot! 3 (DT-I32) 256 (dv "30000"))
+          (slot! 4 (DT-I32) 8 (dv "40000")) (slot! 5 (DT-I32) 1 (dv "50000"))))
+
+  ;; xs with v in place of element i.
+  (def- replaced ((xs (list any)) (i i64) (v any)) -> (list any)
+    (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (replaced (cdr xs) (fx- i 1) v))))
+  (def- bad-tensor-texts ((op i64)) -> (list str)
+    (if (fx= op 2)
+      (list "GRAMMAR_ADVANCE_STATE: invalid state_ids tensor" "GRAMMAR_ADVANCE_STATE: invalid sampled_tok tensor"
+            "GRAMMAR_ADVANCE_STATE: invalid next_state tensor" "GRAMMAR_ADVANCE_STATE: invalid row_map tensor"
+            "GRAMMAR_ADVANCE_STATE: invalid err_out tensor")
+      (list (mask-text "invalid logits tensor or bounds") (mask-text "invalid state_ids tensor or bounds")
+            (mask-text "invalid bitmask tensor or bounds") (mask-text "invalid row_map tensor or bounds")
+            (mask-text "invalid err_out tensor"))))
+  (def- check-texts ((xs (list int))) -> bool !ffi
+    (times (op 3)
+      (put! (slot-ptr 1) "RtSlot.dtype" (nth op (list (DT-F32) (DT-BF16) (DT-I32))))
+      (times (i 5)
+        (let ((args (list (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) 4 32 8 4 (nth 4 xs))))
+          (ck "the refusal names the bad tensor"
+            (refused=? (grammar! (verb op) (replaced args (if (fx= i 4) 8 i) "bad")) ""
+                       (nth i (bad-tensor-texts op))))))))
+
+  (def- check-bounds ((xs (list int))) -> bool !ffi
+    (let ((r (new-room)))
+      (times (op 3)
+        (ck "the largest shape" (fx= (requirements r op (list 65535 16777216 1048576 65536)) 0))
+        (each (dims (list (list 65536 32 8 65536) (list 4 16777217 8 4) (list 4 32 1048577 4) (list 4 32 8 65537)))
+          (ck "one more than the largest" (fx= (requirements r op dims) -1)))
+        (ck "a request past the bounds"
+          (refused=? (grammar! (verb op) (list (nth 0 xs) (nth 1 xs) (nth 2 xs) 0 65536 32 8 65536 0)) ""
+                     (if (fx= op 2) "GRAMMAR_ADVANCE_STATE: bad scalar bounds"
+                         (mask-text "bad scalar bounds (B, V, num_states, max_seqs)")))))))
+
+  (def- set-states! ((states int) (csv str) (n i64)) -> i64 !ffi (grammar! "GRAMMAR_SET_STATES" (list states csv n)))
+
+  (def pin-grammar-bounds () -> bool !ffi
+    (mock-state!)
+    (let* ((xs (bound-slots!)) (states (nth 1 xs)))
+      (reset-calls!)
+      (ck "logits from element 64 on"
+        (fx= (grammar! (verb 0) (list (cat (str (nth 0 xs)) "+64") states (nth 2 xs) (nth 3 xs) 4 32 8 4 (nth 4 xs)))
+             1))
+      (ck "their address, and one launch" (and (args? 0 0 (list (dv "10100"))) (= (st "cuda_launches") 1)))
+      (check-texts xs)
+      (check-bounds xs)
+      (ck "2^20 + 1 states" (refused=? (set-states! states "0" 1048577) "" "GRAMMAR_SET_STATES: invalid num_states"))
+      (ck "an empty number" (refused=? (set-states! states "1,,2" 8) "" "GRAMMAR_SET_STATES: malformed integer"))
+      (st! "cu.is_capturing" 1)
+      (ck "states from the host in a capture" (refused? (set-states! states "1" 8) "" "Graph capture"))
+      (st! "cu.is_capturing" 0)
+      (var! "dtoh-val" 2)
+      (ck "the flag for a bad token"
+        (and (refused? (grammar! "GRAMMAR_CHECK_ERR" (list (nth 4 xs))) "" "oob_token ") (not (eb-has? "oob_state"))))
+      (var! "dtoh-val" 0)))
+
+  ;; ---- Launch block, addresses of host copies, and load of the module ----
+
+  (def pin-grammar-launch () -> bool !ffi
+    (mock-state!)
+    (reset-calls!)
+    (let* ((logits (slot! 1 (DT-F32) 32 (dv "10000"))) (states (slot! 2 (DT-I32) 4 (dv "20000")))
+           (mask (slot! 3 (DT-U32) 8 (dv "30000")))
+           (err (slot! 4 (DT-I32) 1 (dv "40000"))) (args (list logits states mask 0 1 32 8 1 0)) (syncs (var "nsync")))
+      (ck "one launch on one layer" (and (fx= (grammar! (verb 0) args) 1) (= (launch-word 0 "smem") 0) (one-stream? 1)))
+      (put! (slot-ptr 1) "RtSlot.is_cuda" 0)
+      (ck "logits on the host" (fx= (grammar! (verb 0) args) -1))
+      (put! (slot-ptr 1) "RtSlot.is_cuda" 1)
+      (var! "ncopy" 0)
+      (ck "states from the host, after a synchronization"
+        (and (fx= (set-states! states "1,2" 8) 1) (= (var "ncopy") 1) (= (copy-addr 0) (dv "20000"))
+             (= (var "nsync") (+ syncs 1))))
+      (ck "five states for four elements" (refused? (set-states! states "1,2,3,4,5" 8) "" "insufficient capacity"))
+      (ck "state 9 of 8" (refused? (set-states! states "1,9" 8) "" "state_id 9 out of range"))
+      (var! "ncopy" 0)
+      (ck "a clear error flag"
+          (and (fx= (grammar! "GRAMMAR_CHECK_ERR" (list err)) 1) (= (var "ncopy") 1) (= (copy-addr 0) (dv "40000"))))
+      (st! "cu.grammar_mod" 0)
+      (st! "cu.is_capturing" 1)
+      (ck "a request without the module in a capture" (refused? (grammar! (verb 0) args) "ERR_CUDA" ""))
+      (st! "cu.is_capturing" 0)
+      (var! "getfn-fail" 1)
+      (var! "nmod-unload" 0)
+      (ck "a module without its kernels is unloaded"
+          (and (fx= (grammar! "GRAMMAR_PREPARE" nil) -1) (= (var "nmod-unload") 1)))
+      (var! "getfn-fail" 0)
+      (ck "prepare" (fx= (grammar! "GRAMMAR_PREPARE" nil) 1))
+      (let ((names (list "grammar_apply_mask_f32" "grammar_apply_mask_bf16" "grammar_advance_state"
+                         "grammar_decode_feed")))
+        (times (i 4) (ck "kernel of this name" (= (kernel-of i) (kernel (nth i names))))))
+      (st! "cu.loaded" 0)
+      (ck "a request without a driver" (refused? (grammar! (verb 0) args) "ERR_UNSUPPORTED" "")))))

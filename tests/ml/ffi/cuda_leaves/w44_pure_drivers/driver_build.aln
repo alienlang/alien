@@ -1,0 +1,104 @@
+;;; Builds the BD11 driver and links it with the unmodified C runtime. The driver reaches static functions and data of
+;;; the runtime under global names that objcopy adds, and its dlsym through a compiler flag.
+
+(module w44_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import w44_pure_drivers.c_layout :as cl)
+  (export host-target run! compile-runtime! compile-driver! link-argv)
+
+  (def- root () -> str "tests/ml/ffi/cuda_leaves")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error.
+  (def run! ((argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+          (error (cat "rc=" (str (at r 0)) " " (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+  ;; The compiler target of this host, or nil for a host without one.
+  (def host-target () -> (? str) !exec
+    (let ((host (s/trim (run! (list "uname" "-sm")))))
+      (cond
+        ((equal host "Linux x86_64") "x86-64-linux")
+        ((equal host "Linux aarch64") "aarch64-linux")
+        ((equal host "Darwin arm64") "aarch64-apple-darwin")
+        (t nil))))
+  (def- target () -> str !exec (str (or (host-target) (error "BD11: no compiler target for this host"))))
+
+  ;; ---- The C runtime ----
+
+  ;; Functions and data that are static in the runtime. The driver has bd11_NAME for rt_NAME and bd11_g_NAME for
+  ;; g_rt_NAME.
+  (def- statics () -> (list str)
+    (list "make_handle" "dtype_size" "lookup_handle" "qmma_specs" "cuda_quant_try_dispatch" "cuda_deltanet_try_dispatch"
+          "cuda_grammar_try_dispatch" "hstu_fast_bind" "hstu_fast_unbind" "hstu_fast_lookup" "hstu_fast_fwd"
+          "hstu_fast_bwd" "hstu_fast_run_sched" "tbe_fast_bind" "tbe_fast_unbind" "tbe_fast_lookup" "tbe_fast_fwd"
+          "tbe_fast_bwd" "tbe_fast_bwd_launch" "cr8_silu_inplace" "dn_err_detail" "w4t_packed_words" "st_state"
+          "st_tbl_op" "st_side_take"))
+  (def- renames ((names (list str)) (from str) (to str)) -> (list str)
+    (if (null names) nil
+      (append (list "--redefine-sym" (cat from (car names) "=" to (car names))
+                    (cat "--globalize-symbol=" to (car names))) (renames (cdr names) from to))))
+
+  ;; Compiles src, a copy of ext/ml/alien_ml_rt.c, with cc to obj. Without optimization the static functions keep the C
+  ;; calling convention.
+  (def compile-runtime! ((cc (list str)) (cflags (list str)) (src str) (obj str)) -> str !exec
+    (run! (append cc (append (list "-c" "-g" "-D_GNU_SOURCE=" "-Dmain=bd11_daemon_main" "-Ddlsym=bd11_dlsym")
+                             (append cflags (list src "-o" obj)))))
+    (run! (append (list "objcopy")
+                  (append (renames (statics) "rt_" "bd11_")
+                          (append (renames (list "hstu_fast" "hstu_fast_next" "tbe_fast" "tbe_fast_next") "g_rt_"
+                                           "bd11_g_") (list obj)))))
+    obj)
+
+  ;; ---- The driver ----
+
+  ;; C records and the members that the driver uses.
+  (def- records () -> (list (list str))
+    (list
+      (list "RtState" "is_cuda" "sm_arch" "slots" "comp_epoch" "cuda_launches" "active_bytes" "poisoned"
+            "plan_warmup_dry" "cu_pool_len" "cu.loaded" "cu.is_mock" "cu.is_capturing" "cu.ctx" "cu.stream"
+            "cu.dl_handle" "cu.quant_mod" "cu.quant_fn" "cu.dn_mod" "cu.dn_fn" "cu.grammar_mod" "cu.grammar_fn"
+            "cu.plan_recsys_mod" "cu.l3_mod" "cu.w4t_mod" "cu.fn_w4t_pack" "cu.cuLaunchKernel" "cu.cuMemsetD32Async"
+            "cu.cuMemsetD8Async" "cu.cuModuleGetFunction" "cu.cuStreamSynchronize" "cu.cuMemcpyHtoD_v2"
+            "cu.cuMemcpyHtoDAsync_v2" "cu.cuMemcpyDtoH_v2" "cu.cuMemcpyDtoHAsync_v2" "cu.cuMemAlloc_v2"
+            "cu.cuMemFree_v2" "cu.cuModuleLoadDataEx" "cu.cuModuleUnload" "cu.cuDeviceGetAttribute")
+      (list "RtSlot" "in_use" "is_cuda" "dtype" "numel" "nbytes" "dev_ptr" "gen" "last_use_epoch")
+      (list "RtQmmaSpec" "bm" "bn" "bk" "threads" "smem")
+      (list "RtHstuFastFns" "fwd" "dq" "dkv" "tfwd" "tdq" "tdkv" "dbrel" "dbdense" "prep" "vmask" "tmask" "sms"
+            "smem_sm")
+      (list "RtHstuFastEnt" "fn")
+      (list "RtHstuFastArgs" "bias" "g" "scale" "causal")
+      (list "RtPrHstuGeo" "bmode" "biasH" "dBb" "dHb" "bias_numel" "n_qkv")
+      (list "RtTbeFastFns" "fwd4" "fwd8" "owner" "keys" "hist" "scan" "scatter" "heads" "upd4" "upd8" "long4" "long8"
+            "fwdh" "upd4h" "upd8h" "long4h" "long8h" "upd4hsr" "upd8hsr" "long4hsr" "long8hsr" "pr_sr" "half" "half_sr"
+            "silu")
+      (list "RtTbeFastEnt" "fn")
+      (list "RtTbeFastBwdArgs" "psw" "R" "lr" "wd" "mode" "sr_mode" "sr_k1")
+      (list "RtCudaScratch" "ptr" "dirty")
+      (list "RtStState" "files" "mod" "fn_quant" "pinned_tried" "tensors_loaded")
+      (list "RtStFile" "in_use" "gen" "shards" "nshards" "tensors" "n")
+      (list "RtStShard" "fd" "map" "map_len" "data_len")
+      (list "RtStTensor" "name" "name_len" "dtype" "rank" "shape" "numel" "end")))
+  (def- enums () -> (list str)
+    (list "DT_F32" "DT_I32" "DT_U32" "DT_I64" "DT_F16" "DT_BF16" "DT_U8" "RT_DN_FN_COUNT" "RT_DN_FN_PA_SPLIT_D128"
+          "RT_DN_FN_PA_REDUCE_GATE" "RT_GR_FN_COUNT"))
+
+  ;; The compiler that ALIEN_BIN names, or the one built in this tree.
+  (def- alien () -> str !exec (let ((bin (sh/getenv-or "ALIEN_BIN" ""))) (if (equal bin "") "build/alien" bin)))
+
+  ;; Compiles the driver for the record layouts of the runtime object rt and returns its objects in dir.
+  (def compile-driver! ((readelf str) (dir str) (rt str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((driver (sh/path-join dir "bd11_driver.o")) (state (sh/path-join dir "bd11_state.o"))
+          (src (sh/path-join (root) "w44_pure_drivers")))
+      (write-file (sh/path-join dir "bd11_layout.aln") (cl/layout-module (cl/debug-info! readelf rt) (records) (enums)))
+      (run! (list (alien) "--target" (target) "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" (root) "--lib-dir" dir
+                  "--file" (sh/path-join src "bd11_driver.aln") "--out-obj" driver))
+      (run! (list (alien) "--target" (target) "-O2" "--verify-ir" "--allow-static-mut" "--file"
+                  (sh/path-join src "bd11_state.als") "--out-obj" state))
+      (list driver state)))
+
+  ;; Command that links the driver with the runtime object rt and its leaf objects. dlsym finds the data of the runtime
+  ;; by name.
+  (def link-argv ((cc (list str)) (driver (list str)) (rt str) (objs (list str)) (bin str)) -> (list str)
+    (append cc (append driver (cons rt (append objs (list "-rdynamic" "-ldl" "-lm" "-pthread" "-o" bin)))))))
