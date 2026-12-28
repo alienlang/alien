@@ -1,0 +1,102 @@
+;;; Parallel FLAC stream parity, false sync handling, and exact errors.
+
+(module audio.flac_par_mods.stream_parity
+  (export test-flac-par-parity test-flac-par-false-sync-and-errors)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import audio.fixtures :only (gen flip flac-first-frame-off))
+
+  ;; Checks bit-exact T=1, 2, 3, 4, 8, 16 encode and decode parity against scalar baseline for one PCM + options pair.
+  (def- flac-par-check-one ((p pcm/Pcm) (o fe/FlacEncOpts) (ths (list i64)) (want-enc str)) -> bool
+    (if (null ths)
+      t
+      (let ((th (car ths)))
+        (and (match (fe/flac-encode-opts-par p o th)
+               ((res/Err _) nil)
+               ((res/Ok s) (equal s want-enc)))
+             (match (flac/flac-decode-par want-enc th)
+               ((res/Err _) nil)
+               ((res/Ok d) (pcm/pcm-equal d p)))
+             (match (flac/flac-decode-opts-par want-enc (flac/flac-opts (pcm/default-limits) nil th) th)
+               ((res/Err _) nil)
+               ((res/Ok d) (pcm/pcm-equal d p)))
+             (flac-par-check-one p o (cdr ths) want-enc)))))
+
+  ;; Bit-exact T1..T16 parity across stereo 16-bit (>64 KiB parallel scan + non-4096 tail), mono 8-bit, stereo 24-bit,
+  ;; variable blocksize + SEEKTABLE + PADDING + VORBIS_COMMENT.
+  (def test-flac-par-parity () -> bool
+    (let* ((ths (list 1 2 3 4 8 16))
+           (p16 (gen 4 49289 2 16 44100))
+           (p8 (gen 5 10123 1 8 22050))
+           (p24 (gen 3 9101 2 24 48000))
+           (o5 (fe/enc-level 5))
+           (ovar (fe/with-metadata (fe/with-blocksizes (fe/enc-level 4) (list 1152 2048)) 64 (list "ARTIST=Par") 2048))
+           (chk (lambda ((p pcm/Pcm) (o fe/FlacEncOpts)) -> bool
+                  (match (fe/flac-encode-opts p o)
+                    ((res/Err _) nil)
+                    ((res/Ok s0)
+                     (and (flac-par-check-one p o ths s0)
+                          (match (flac/flac-decode-full-par s0 (flac/default-flac-opts) 8)
+                            ((res/Err _) nil)
+                            ((res/Ok fd) (pcm/pcm-equal (flac/flacdecoded-pcm fd) p)))))))))
+      (and (funcall chk p16 o5)
+           (funcall chk p8 o5)
+           (funcall chk p24 o5)
+           (funcall chk p16 ovar)
+           (match (fe/flac-encode p16)
+             ((res/Err _) nil)
+             ((res/Ok s0)
+              (and (fx> (len s0) 65536)
+                   (match (fe/flac-encode-par p16 3) ((res/Ok s3) (equal s3 s0)) ((res/Err _) nil))
+                   (match (fe/flac-encode-par p16 16) ((res/Ok s16) (equal s16 s0)) ((res/Err _) nil))))))))
+
+  ;; Builds a 16-bit stereo PCM buffer whose verbatim bytes repeatedly embed 0xFF 0xF8 and 0xFF 0xF9 false sync codes.
+  (def- fill-false-sync ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      v
+      (let ((val
+              (cond
+                ((fx= (fxand i 3) 0) -8)
+                ((fx= (fxand i 3) 1) -7)
+                (t (fx- (fxmod (fx* i 97) 5000) 2500)))))
+        (fill-false-sync (i64-vec-set v i val) (fx+ i 1) n))))
+
+  ;; Verifies false 0xFFF8/0xFFF9 sync payload survival, exact scalar error parity, ID3v1 fallback, and limits across T=1..16.
+  (def test-flac-par-false-sync-and-errors () -> bool
+    (let* ((ths (list 1 2 3 4 8 16))
+           (v (fill-false-sync (i64-vec-make 80000 0) 0 80000))
+           (pfs (match (pcm/pcm-int 44100 2 16 v) ((res/Ok x) x) ((res/Err _) (gen 0 16 2 16 44100))))
+           (overb (fe/with-subframes (fe/with-blocksize (fe/enc-level 0) 2048) 1))
+           (chk-err (lambda ((bad str) (opts flac/FlacOpts)) -> bool
+                      (let ((e0 (match (flac/flac-decode-opts bad opts) ((res/Err e) e) ((res/Ok _) ""))))
+                        (and (fx> (len e0) 0)
+                             (match (flac/flac-decode-opts-par bad opts 2) ((res/Err e) (equal e e0)) ((res/Ok _) nil))
+                             (match (flac/flac-decode-opts-par bad opts 3) ((res/Err e) (equal e e0)) ((res/Ok _) nil))
+                             (match (flac/flac-decode-opts-par bad opts 8) ((res/Err e) (equal e e0)) ((res/Ok _) nil))
+                             (match (flac/flac-decode-opts-par bad opts 16) ((res/Err e) (equal e e0)) ((res/Ok _) nil)))))))
+      (match (fe/flac-encode-opts pfs overb)
+        ((res/Err _) nil)
+        ((res/Ok f)
+         (let* ((n (len f))
+                (off (flac-first-frame-off f 4))
+                (bad-crc16 (flip f (fx- n 1)))
+                (bad-hdr (flip f (fx+ off 3)))
+                (bad-md5 (flip f 30))
+                (trunc (sub f 0 (fx- n 5)))
+                (with-id3 (cat f "TAG" (sub (cat f f) 0 125)))
+                (lim-small (flac/flac-opts (pcm/make-audiolimits 8 1000 100000 65535) t 1))
+                (bad-pcm (pcm/make-pcm 44100 2 8 8 4096 nil (i64-vec-make 8192 999) (pcm/empty-f64) 0))
+                (e-enc0 (match (fe/flac-encode bad-pcm) ((res/Err e) e) ((res/Ok _) ""))))
+           (and (fx> n 65536)
+                (flac-par-check-one pfs overb ths f)
+                (funcall chk-err bad-crc16 (flac/default-flac-opts))
+                (funcall chk-err bad-hdr (flac/default-flac-opts))
+                (funcall chk-err bad-md5 (flac/default-flac-opts))
+                (funcall chk-err trunc (flac/default-flac-opts))
+                (funcall chk-err f lim-small)
+                (funcall chk-err "" (flac/default-flac-opts))
+                (match (flac/flac-decode-par with-id3 4) ((res/Ok d) (pcm/pcm-equal d pfs)) ((res/Err _) nil))
+                (fx> (len e-enc0) 0)
+                (match (fe/flac-encode-par bad-pcm 4) ((res/Err e) (equal e e-enc0)) ((res/Ok _) nil)))))))))
