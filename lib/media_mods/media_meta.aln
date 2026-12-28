@@ -12,9 +12,11 @@
           media-extract-meta media-inject-meta)
 
   (import result :as res)
-  (import deflate_enc :as denc)
   (import png_zlib :as pz)
   (import media_meta_geom :as geom)
+  (import media_meta_build :only (enc-u16be opt-len join-checked jpeg-build-meta-segs png-build-meta-chunks))
+  (import media_meta_orient :only (apply-orient-policy))
+  (import media_meta_webp :only (with-webp-chunk webp-inject-meta))
 
   ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
   (def- (err-r a) ((msg str)) -> (res/Result a str)
@@ -61,42 +63,9 @@
   (def- u32be-at ((s str) (p i64)) -> i64
     (bytes-u32be-at s p))
 
-  ;; Reads unsigned 16-bit little-endian integer from s at offset p.
-  (def- u16le-at ((s str) (p i64)) -> i64
-    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
-
-  ;; Reads unsigned 24-bit little-endian integer from s at offset p.
-  (def- u24le-at ((s str) (p i64)) -> i64
-    (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
-          (fxshl (byte s (fx+ p 2)) 16)))
-
   ;; Reads unsigned 32-bit little-endian integer from s at offset p.
   (def- u32le-at ((s str) (p i64)) -> i64
     (bytes-u32-at s p))
-
-  ;; Encodes unsigned 16-bit integer as 2 big-endian bytes.
-  (def- enc-u16be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
-
-  ;; Encodes unsigned 32-bit integer as 4 big-endian bytes.
-  (def- enc-u32be ((v i64)) -> str
-    (cat (enc-u16be (fxand (fxshr v 16) 65535)) (enc-u16be (fxand v 65535))))
-
-  ;; Encodes unsigned 32-bit integer as 4 little-endian bytes.
-  (def- enc-u32le ((v i64)) -> str
-    (bytes-u32 (fxand v 4294967295)))
-
-  ;; Encodes unsigned 24-bit integer as 3 little-endian bytes.
-  (def- enc-u24le ((v i64)) -> str
-    (sub (enc-u32le v) 0 3))
-
-  ;; Reads 16-bit integer in little-endian (is-le=t) or big-endian order.
-  (def- rd16 ((s str) (p i64) (is-le bool)) -> i64
-    (if is-le (u16le-at s p) (u16be-at s p)))
-
-  ;; Reads 32-bit integer in little-endian (is-le=t) or big-endian order.
-  (def- rd32 ((s str) (p i64) (is-le bool)) -> i64
-    (if is-le (u32le-at s p) (u32be-at s p)))
 
   ;; Offset of the first NUL in s[off..end), or -1 if absent.
   (def- nul-at ((s str) (off i64) (end i64)) -> i64
@@ -104,22 +73,6 @@
       ((fx>= off end) -1)
       ((fx= (byte s off) 0) off)
       (t (nul-at s (fx+ off 1) end))))
-
-  ;; Returns optional string byte length, or 0 when nil.
-  (def- opt-len ((s (? str))) -> i64
-    (if (null s) 0 (len s)))
-
-  ;; String of n NUL bytes.
-  (def- nuls ((n i64)) -> str
-    (bytes-from-tvec (u8-vec-make n 0) 0 n))
-
-  ;; 6-byte JPEG/WebP EXIF header prefix "Exif\0\0".
-  (def- exif-hdr () -> str
-    (cat "Exif" (nuls 2)))
-
-  ;; 29-byte JPEG APP1 standard XMP prefix "http://ns.adobe.com/xap/1.0/\0".
-  (def- xmp-hdr () -> str
-    (cat "http://ns.adobe.com/xap/1.0/" (nuls 1)))
 
   ;; True iff the n payload bytes at data[p..] start with ASCII tag followed by z (1 or 2) NUL bytes.
   (def- hdr-at? ((data str) (p i64) (n i64) (tag str) (z i64)) -> bool
@@ -132,22 +85,6 @@
   ;; Bytes (6 or 0) of an optional "Exif\0\0" prefix on the n-byte raw EXIF payload at data[p..].
   (def- exif-skip ((data str) (p i64) (n i64)) -> i64
     (if (hdr-at? data p n "Exif" 2) 6 0))
-
-  ;; Computes total byte length of a list of string pieces without allocating.
-  (def- list-str-len ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (list-str-len (cdr xs) (fx+ acc (len (car xs))))))
-
-  ;; Appends all string pieces in xs into sb.
-  (def- push-pieces! ((xs (list str)) (sb !strbuf)) -> !strbuf
-    (if (null xs) sb (push-pieces! (cdr xs) (strbuf-push-str! sb (car xs)))))
-
-  ;; Joins string pieces after checking total byte length against lim.max-output-bytes <= 64 MiB.
-  (def- join-checked ((pieces (list str)) (lim MetaLimits)) -> (res/Result str str)
-    (let ((total (list-str-len pieces 0))
-          (cap (metalimits-max-output-bytes lim)))
-      (if (or (fx> total cap) (fx> total 67108864))
-        (err-r "meta: output exceeds max-output-bytes")
-        (res/Ok (strbuf-to-str (push-pieces! pieces (strbuf-new total)))))))
 
   ;; Limits validation and strict NUL-free RFC 3629 UTF-8 validation
 
@@ -194,57 +131,6 @@
     (utf8-loop s 0 (len s)))
 
   ;; Private bounded IFD0 tag 0x0112 locator for 'normalize-to-1
-
-  ;; Scans all IFD0 entries for tag 0x0112, rejecting duplicates or non-SHORT/non-1 count. Returns Ok -1 when absent, Ok value-offset when unique and valid, or Err on malformed tag.
-  (def- locate-orient-ifd0 ((exif str) (base i64) (i i64) (cnt i64) (is-le bool) (found i64)) -> (res/Result i64 str)
-    (if (fx>= i cnt)
-      (res/Ok found)
-      (let* ((p (fx+ base (fx* i 12)))
-             (tag (rd16 exif p is-le)))
-        (if (fx= tag 274)
-          (if (fx>= found 0)
-            (err-r "meta: duplicate EXIF orientation tag")
-            (let ((ty (rd16 exif (fx+ p 2) is-le))
-                  (vcnt (rd32 exif (fx+ p 4) is-le)))
-              (if (and (fx= ty 3) (fx= vcnt 1))
-                (locate-orient-ifd0 exif base (fx+ i 1) cnt is-le (fx+ p 8))
-                (err-r "meta: invalid EXIF orientation tag type or count"))))
-          (locate-orient-ifd0 exif base (fx+ i 1) cnt is-le found)))))
-
-  ;; Validates raw TIFF EXIF and patches IFD0 tag 0x0112 inline value to 1 (no-op if absent).
-  (def- normalize-exif-to-1 ((exif str)) -> (res/Result str str)
-    (let ((elen (len exif)))
-      (if (fx< elen 8)
-        (err-r "meta: malformed TIFF EXIF header")
-        (let* ((bom (u16be-at exif 0))
-               (is-le (fx= bom 18761))
-               (ifd0-off (rd32 exif 4 is-le)))
-          (cond
-            ((not (or is-le (fx= bom 19789))) (err-r "meta: malformed TIFF byte order"))
-            ((not (fx= (rd16 exif 2 is-le) 42)) (err-r "meta: malformed TIFF magic"))
-            ((not (in-range? ifd0-off 8 (fx- elen 2))) (err-r "meta: malformed TIFF IFD0 offset"))
-            (t
-             (let ((cnt (rd16 exif ifd0-off is-le)))
-               (if (or (fx> cnt 1024) (fx> (fx+ 6 (fx* 12 cnt)) (fx- elen ifd0-off)))
-                 (err-r "meta: malformed TIFF IFD0 entry bounds")
-                 (let ((vr (locate-orient-ifd0 exif (fx+ ifd0-off 2) 0 cnt is-le -1)))
-                   (if (res/err-p vr) (re-err vr)
-                     (let ((voff (ok-get vr)))
-                       (res/Ok (if (fx< voff 0) exif
-                                 (cat (sub exif 0 voff)
-                                      (cat (if is-le (sub (enc-u32le 1) 0 2) (enc-u16be 1))
-                                           (sub exif (fx+ voff 2) elen))))))))))))))))
-
-  ;; Resolves effective EXIF bytes according to orient-policy ('verbatim, 'normalize-to-1, 'strip-exif).
-  (def- apply-orient-policy ((exif (? str)) (policy sym)) -> (res/Result (? str) str)
-    (cond
-      ((eq policy 'verbatim) (res/Ok exif))
-      ((eq policy 'strip-exif) (res/Ok nil))
-      ((eq policy 'normalize-to-1)
-       (if (null exif) (res/Ok nil)
-         (let ((nr (normalize-exif-to-1 exif)))
-           (if (res/err-p nr) (re-err nr) (res/Ok (ok-get nr))))))
-      (t (err-r "meta: invalid orient-policy"))))
 
   ;; Extraction state and payload admission shared by JPEG, PNG and WebP
 
@@ -434,34 +320,6 @@
            (hdr-at? data pstart plen "http://ns.adobe.com/xmp/extension/" 1)))
       (t (and (fx= mk 226) (hdr-at? data pstart plen "ICC_PROFILE" 1)))))
 
-  ;; Builds one JPEG APPn segment: marker mk, 16-bit length, identifier hdr, payload.
-  (def- jpeg-app-seg ((mk i64) (hdr str) (payload str)) -> str
-    (cat (enc-u16be (fxor 65280 mk))
-         (cat (enc-u16be (fx+ 2 (fx+ (len hdr) (len payload)))) (cat hdr payload))))
-
-  ;; Prepends the ICC profile, split into cnt JPEG APP2 segments of up to 65,519 payload bytes, to acc (last first).
-  (def- jpeg-build-icc-segs ((icc str) (seq i64) (cnt i64) (acc (list str))) -> (list str)
-    (if (fx< seq 1)
-      acc
-      (let* ((off (fx* 65519 (fx- seq 1)))
-             (end (if (fx= seq cnt) (len icc) (fx+ off 65519)))
-             (hdr (cat "ICC_PROFILE" (cat (nuls 1) (enc-u16be (fxor (fxshl seq 8) cnt))))))
-        (jpeg-build-icc-segs icc (fx- seq 1) cnt (cons (jpeg-app-seg 226 hdr (sub icc off end)) acc)))))
-
-  ;; Builds new JPEG metadata segments (EXIF, XMP, ICC) in canonical order.
-  (def- jpeg-build-meta-segs ((icc (? str)) (exif (? str)) (xmp (? str))) -> (res/Result (list str) str)
-    (let ((icc-cnt (cond
-                     ((null icc) 0)
-                     ((fx= (len icc) 0) 1)
-                     (t (fx/ (fx+ (len icc) 65518) 65519)))))
-      (cond
-        ((not (geom/meta-jpeg-seg-len-ok? (opt-len exif) 6)) (err-r "meta: JPEG EXIF exceeds APP1 65527-byte cap"))
-        ((not (geom/meta-jpeg-seg-len-ok? (opt-len xmp) 29)) (err-r "meta: JPEG XMP exceeds APP1 65504-byte cap"))
-        ((fx> icc-cnt 255) (err-r "meta: JPEG ICC exceeds 255 APP2 segments"))
-        (t (let* ((s-icc (if (null icc) nil (jpeg-build-icc-segs icc icc-cnt icc-cnt nil)))
-                  (s-xmp (if (null xmp) s-icc (cons (jpeg-app-seg 225 (xmp-hdr) xmp) s-icc))))
-             (res/Ok (if (null exif) s-xmp (cons (jpeg-app-seg 225 (exif-hdr) exif) s-xmp))))))))
-
   ;; Walks pre-SOS JPEG segments for injection, separating leading APP0 JFIF, kept pre-SOS, and tail.
   (def- jpeg-inj-walk ((data str) (pos i64) (n i64) (first bool) (lead (? str))
                        (kept (list str))) -> (res/Result (pair (? str) (list str)) str)
@@ -492,7 +350,8 @@
               (let* ((parsed (ok-get pr))
                      (lead (car parsed))
                      (segs (append (ok-get mr) (cdr parsed))))
-                (join-checked (cons (enc-u16be 65496) (if (null lead) segs (cons lead segs))) lim))))))))
+                (join-checked (cons (enc-u16be 65496) (if (null lead) segs (cons lead segs)))
+                              (metalimits-max-output-bytes lim)))))))))
 
   ;; PNG metadata extraction and injection
 
@@ -501,12 +360,6 @@
     (let ((expected (u32be-at data (fx+ (fx+ ctype-off 4) clen)))
           (actual (crc32-ieee-str 0 data ctype-off (fx+ 4 clen))))
       (fx= actual expected)))
-
-  ;; Builds a framed PNG chunk (4-byte length + 4-byte type + payload + 4-byte CRC-32).
-  (def- png-make-chunk ((ctype str) (payload str)) -> str
-    (let* ((body (cat ctype payload))
-           (crc (crc32-ieee-str 0 body 0 (len body))))
-      (cat (enc-u32be (len payload)) (cat body (enc-u32be crc)))))
 
   ;; Error for a PNG chunk length above the bytes left.
   (def- png-len-err ((clen i64)) -> str
@@ -619,16 +472,6 @@
   (def- png-itxt-is-xmp? ((data str) (poff i64) (clen i64)) -> bool
     (hdr-at? data poff clen "XML:com.adobe.xmp" 1))
 
-  ;; Validates ICC header (>= 128 B) and color-space bytes 16..19 against PNG IHDR color type.
-  (def- png-icc-matches-ct? ((icc str) (ct i64)) -> (res/Result bool str)
-    (cond
-      ((fx< (len icc) 128) (err-r "meta: ICC profile shorter than 128-byte header"))
-      ((or (fx= ct 0) (fx= ct 4))
-       (if (fx= (u32be-at icc 16) 1196573017) (res/Ok t) (err-r "meta: ICC color space does not match grayscale PNG")))
-      ((or (fx= ct 2) (fx= ct 3) (fx= ct 6))
-       (if (fx= (u32be-at icc 16) 1380401696) (res/Ok t) (err-r "meta: ICC color space does not match RGB PNG")))
-      (t (err-r "meta: unsupported PNG IHDR color type"))))
-
   ;; True iff the destination PNG chunk (tag, clen) at pos is replaced by injected metadata and must be dropped.
   (def- png-inj-drop? ((data str) (pos i64) (tag i64) (clen i64) (has-icc bool)) -> bool
     (or (and has-icc (fx= tag 1934772034)) (fx= tag 1766015824) (fx= tag 1700284774)
@@ -648,36 +491,6 @@
             (png-inj-walk data nxt n has-icc
                           (if (png-inj-drop? data pos tag clen has-icc) kept (cons (sub data pos nxt) kept))))))))
 
-  ;; Builds optional eXIf and iTXt XMP PNG chunks after memory and work budgets have been admitted.
-  (def- png-build-ex-xmp ((exif (? str)) (xmp (? str))) -> (list str)
-    (let ((tail (if (null xmp) nil (list (png-make-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (nuls 5) xmp)))))))
-      (if (null exif) tail (cons (png-make-chunk "eXIf" exif) tail))))
-
-  ;; Builds new PNG metadata chunks (iCCP with level-1 zlib, eXIf, uncompressed iTXt) with upfront budget checks.
-  (def- png-build-meta-chunks ((icc (? str)) (exif (? str)) (xmp (? str)) (ihdr-ct i64)
-                               (lim MetaLimits) (rem-work i64)) -> (res/Result (list str) str)
-    (let ((icc-len (opt-len icc))
-          (exif-len (opt-len exif))
-          (xmp-len (opt-len xmp)))
-      (cond
-        ((not (or (fx= ihdr-ct 0) (fx= ihdr-ct 2) (fx= ihdr-ct 3) (fx= ihdr-ct 4) (fx= ihdr-ct 6)))
-         (err-r "meta: invalid PNG IHDR color type"))
-        ((null icc)
-         (if (fx> (fx+ exif-len xmp-len) (metalimits-max-working-bytes lim))
-           (err-r "meta: working memory budget exceeded")
-           (res/Ok (png-build-ex-xmp exif xmp))))
-        (t (let ((cr (png-icc-matches-ct? icc ihdr-ct)))
-             (if (res/err-p cr) (re-err cr)
-               (let ((scratch (fx+ (fx* 4 icc-len) (fx+ (fx+ exif-len xmp-len) 524288)))
-                     (cwork (fx+ (fx* icc-len 320) 65536)))
-                 (cond
-                   ((fx> scratch (metalimits-max-working-bytes lim)) (err-r "meta: working memory budget exceeded"))
-                   ((fx> cwork rem-work) (err-r "meta: work budget exceeded"))
-                   (t (let* ((ad (if (fx= icc-len 0) 1 (adler32-update 1 icc 0 icc-len)))
-                             (ziccp (denc/deflate-compress-framed icc 1 (enc-u16be 30721) (enc-u32be ad)))
-                             (iccp-chunk (png-make-chunk "iCCP" (cat "ICC" (cat (nuls 2) ziccp)))))
-                        (res/Ok (cons iccp-chunk (png-build-ex-xmp exif xmp)))))))))))))
-
   ;; Injects metadata into a PNG byte stream strictly after IHDR and before PLTE/IDAT.
   (def- png-inject-meta ((data str) (icc (? str)) (exif (? str)) (xmp (? str))
                          (lim MetaLimits) (rem-work i64)) -> (res/Result str str)
@@ -687,27 +500,13 @@
                  (png-inj-walk data 33 n (not (null icc)) (list (sub data 8 33))))))
       (if (res/err-p pr) (re-err pr)
         (let* ((chunks (ok-get pr))
-               (mr (png-build-meta-chunks icc exif xmp (byte (car chunks) 17) lim rem-work)))
+               (mr (png-build-meta-chunks icc exif xmp (byte (car chunks) 17)
+                                          (metalimits-max-working-bytes lim) rem-work)))
           (if (res/err-p mr) (re-err mr)
-            (join-checked (cons (sub data 0 8) (cons (car chunks) (append (ok-get mr) (cdr chunks)))) lim))))))
+            (join-checked (cons (sub data 0 8) (cons (car chunks) (append (ok-get mr) (cdr chunks))))
+                          (metalimits-max-output-bytes lim)))))))
 
   ;; WebP independent RIFF metadata extraction and injection
-
-  ;; Binds the tag, length and end offset of WebP RIFF chunk number cnt at pos around body after checking the 65,536-chunk
-  ;; cap, its bounds and that VP8X is a 10-byte first chunk; otherwise gives an Err Result.
-  (defmacro with-webp-chunk (data pos rend cnt tag clen nxt body)
-    `(cond
-       ((fx>= ,cnt 65536) (err-r "meta: WebP chunk count exceeds 65536"))
-       ((fx> (fx+ ,pos 8) ,rend) (err-r "meta: truncated WebP chunk header"))
-       (t
-        (let* ((,tag (u32be-at ,data ,pos))
-               (,clen (u32le-at ,data (fx+ ,pos 4)))
-               (,nxt (fx+ (fx+ ,pos 8) (fx+ ,clen (fxand ,clen 1)))))
-          (cond
-            ((fx> ,nxt ,rend) (err-r "meta: truncated WebP chunk payload"))
-            ((and (fx= ,tag 1448097880) (not (and (fx= ,pos 12) (fx= ,clen 10))))
-             (err-r "meta: invalid or misplaced WebP VP8X chunk"))
-            (t ,body))))))
 
   ;; Walks WebP RIFF chunks and extracts the first ICCP, EXIF, and XMP.
   (def- webp-ext-walk ((data str) (pos i64) (rend i64) (cnt i64) (lim MetaLimits)
@@ -721,9 +520,8 @@
           (let* ((kind (cond ((fx= tag 1229144912) 0) ((fx= tag 1163413830) 1) (t 2)))
                  (poff (fx+ pos 8))
                  (skip (if (fx= kind 1) (exif-skip data poff clen) 0)))
-            (match (ext-take st kind data (fx+ poff skip) (fx- clen skip) lim)
-              ((res/Err e) (err-r e))
-              ((res/Ok st1) (webp-ext-walk data nxt rend (fx+ cnt 1) lim st1))))
+            (let ((r (ext-take st kind data (fx+ poff skip) (fx- clen skip) lim)))
+              (if (res/err-p r) (re-err r) (webp-ext-walk data nxt rend (fx+ cnt 1) lim (ok-get r)))))
           (webp-ext-walk data nxt rend (fx+ cnt 1) lim st)))))
 
   ;; Extracts metadata from a WebP RIFF byte stream (at least 12 bytes) with rw work units left.
@@ -732,106 +530,6 @@
       (if (in-range? rend 12 (len data))
         (webp-ext-walk data 12 rend 0 lim (ext-new rw))
         (err-r "meta: invalid WebP RIFF size"))))
-
-  ;; Classified WebP chunks collected during RIFF remuxing (newest first). hdr packs the canvas header
-  ;; (w-1) | (h-1) << 24 | flags << 48 | kind << 56, kind 1 = simple VP8/VP8L or 2 = VP8X; 0 before either is seen.
-  (struct WebpInjSt
-    (hdr i64)
-    (img-chunks (list str))
-    (unk-chunks (list str)))
-
-  ;; True iff tag is a WebP frame-data chunk (VP8 , VP8L, or ANMF).
-  (def- webp-frame-tag? ((tag i64)) -> bool
-    (or (fx= tag 1448097824) (fx= tag 1448097868) (fx= tag 1095650630)))
-
-  ;; True iff tag is a WebP image/animation chunk (frame data, ALPH, or ANIM).
-  (def- webp-img-tag? ((tag i64)) -> bool
-    (or (webp-frame-tag? tag) (fx= tag 1095520328) (fx= tag 1095649613)))
-
-  ;; True iff any preserved WebP image/animation chunk carries frame data.
-  (def- webp-has-image? ((cs (list str))) -> bool
-    (and (not (null cs)) (or (webp-frame-tag? (u32be-at (car cs) 0)) (webp-has-image? (cdr cs)))))
-
-  ;; Validates a VP8L signature and version, and derives hdr from the first simple VP8/VP8L chunk when hdr is still 0.
-  (def- webp-simple-hdr ((data str) (tag i64) (poff i64) (clen i64) (hdr i64)) -> (res/Result i64 str)
-    (cond
-      ((fx= tag 1448097868)
-       (if (or (fx< clen 5) (not (fx= (byte data poff) 47)))
-         (err-r "meta: invalid simple VP8L header")
-         (let ((bits (u32le-at data (fx+ poff 1))))
-           (cond
-             ((not (fx= (fxshr bits 29) 0)) (err-r "meta: unsupported VP8L version"))
-             ((not (fx= hdr 0)) (res/Ok hdr))
-             (t (res/Ok (webp-pack-hdr 1 (fxand (fxshr bits 24) 16) (fxand bits 16383) (fxand (fxshr bits 14) 16383))))))))
-      ((or (not (fx= hdr 0)) (not (fx= tag 1448097824))) (res/Ok hdr))
-      ((or (fx< clen 10) (not (fx= (fxand (byte data poff) 1) 0)) (not (fx= (u24le-at data (fx+ poff 3)) 2752925)))
-       (err-r "meta: invalid simple VP8 keyframe header"))
-      (t
-       (let ((w (fxand (u16le-at data (fx+ poff 6)) 16383))
-             (h (fxand (u16le-at data (fx+ poff 8)) 16383)))
-         (if (or (fx< w 1) (fx< h 1))
-           (err-r "meta: invalid VP8 dimensions")
-           (res/Ok (webp-pack-hdr 1 0 (fx- w 1) (fx- h 1))))))))
-
-  ;; Packs a WebpInjSt canvas header.
-  (def- webp-pack-hdr ((kind i64) (flags i64) (wm1 i64) (hm1 i64)) -> i64
-    (fxor wm1 (fxor (fxshl hm1 24) (fxor (fxshl flags 48) (fxshl kind 56)))))
-
-  ;; Walks WebP RIFF chunks for injection, preserving image/animation and unknown chunks verbatim.
-  (def- webp-inj-walk ((data str) (pos i64) (rend i64) (cnt i64) (hdr i64)
-                       (imgs (list str)) (unks (list str))) -> (res/Result WebpInjSt str)
-    (if (fx>= pos rend)
-      (res/Ok (make-webpinjst hdr imgs unks))
-      (with-webp-chunk data pos rend cnt tag clen nxt
-        (let ((poff (fx+ pos 8))
-              (ncnt (fx+ cnt 1)))
-          (cond
-            ((fx= tag 1448097880)
-             (webp-inj-walk data nxt rend ncnt
-                            (webp-pack-hdr 2 (byte data poff) (u24le-at data (fx+ poff 4)) (u24le-at data (fx+ poff 7)))
-                            imgs unks))
-            ((or (fx= tag 1229144912) (fx= tag 1163413830) (fx= tag 1481461792))
-             (webp-inj-walk data nxt rend ncnt hdr imgs unks))
-            ((webp-img-tag? tag)
-             (let ((hr (webp-simple-hdr data tag poff clen hdr)))
-               (if (res/err-p hr) (re-err hr)
-                 (webp-inj-walk data nxt rend ncnt (ok-get hr) (cons (sub data pos nxt) imgs) unks))))
-            (t (webp-inj-walk data nxt rend ncnt hdr imgs (cons (sub data pos nxt) unks))))))))
-
-  ;; Builds a padded WebP RIFF chunk (4-byte FourCC + u32le length + payload + optional 0x00 pad).
-  (def- webp-make-chunk ((fcc str) (payload str)) -> str
-    (let ((n (len payload)))
-      (cat fcc (cat (enc-u32le n) (if (fx= (fxand n 1) 1) (cat payload (nuls 1)) payload)))))
-
-  ;; Injects metadata into a WebP RIFF byte stream, promoting simple VP8/VP8L to VP8X when needed.
-  (def- webp-inject-meta ((data str) (icc (? str)) (exif (? str)) (xmp (? str))
-                          (lim MetaLimits)) -> (res/Result str str)
-    (let ((rend (fx+ 8 (u32le-at data 4))))
-      (cond
-        ((not (in-range? rend 12 (len data))) (err-r "meta: invalid WebP RIFF size"))
-        ((fx> (fx+ (opt-len icc) (fx+ (opt-len exif) (opt-len xmp))) (metalimits-max-working-bytes lim))
-         (err-r "meta: working memory budget exceeded"))
-        (t
-         (let ((wr (webp-inj-walk data 12 rend 0 0 nil nil)))
-           (if (res/err-p wr) (re-err wr)
-             (let* ((st (ok-get wr))
-                    (hdr (webpinjst-hdr st))
-                    (imgs (reverse (webpinjst-img-chunks st)))
-                    (new-f (fxor (if (null icc) 0 32) (fxor (if (null exif) 0 8) (if (null xmp) 0 4))))
-                    (need-vp8x (or (fx> new-f 0) (fx= (fxshr hdr 56) 2))))
-               (cond
-                 ((and need-vp8x (fx= hdr 0)) (err-r "meta: cannot promote WebP without VP8/VP8L header"))
-                 ((not (webp-has-image? imgs)) (err-r "meta: WebP missing image chunk"))
-                 (t
-                  (let* ((tail1 (if (null xmp) nil (list (webp-make-chunk "XMP " xmp))))
-                         (tail2 (if (null exif) tail1 (cons (webp-make-chunk "EXIF" exif) tail1)))
-                         (mid (append imgs (append (reverse (webpinjst-unk-chunks st)) tail2)))
-                         (with-icc (if (null icc) mid (cons (webp-make-chunk "ICCP" icc) mid)))
-                         (vp8x (cat (enc-u32le (fxor new-f (fxand (fxshr hdr 48) 18)))
-                                    (cat (enc-u24le hdr) (enc-u24le (fxshr hdr 24)))))
-                         (body (if need-vp8x (cons (webp-make-chunk "VP8X" vp8x) with-icc) with-icc))
-                         (riff-hdr (cat "RIFF" (cat (enc-u32le (fx+ 4 (list-str-len body 0))) "WEBP"))))
-                    (join-checked (cons riff-hdr body) lim)))))))))))
 
   ;; Public unified entrypoints
 
@@ -885,5 +583,6 @@
                  (cond
                    ((fx= fm 1) (jpeg-inject-meta encoded eff-icc eff-exif eff-xmp lim))
                    ((fx= fm 2) (png-inject-meta encoded eff-icc eff-exif eff-xmp lim rw))
-                   ((fx= fm 3) (webp-inject-meta encoded eff-icc eff-exif eff-xmp lim))
+                   ((fx= fm 3) (webp-inject-meta encoded eff-icc eff-exif eff-xmp
+                                                (metalimits-max-working-bytes lim) (metalimits-max-output-bytes lim)))
                    (t (err-r "meta: unsupported image format")))))))))))

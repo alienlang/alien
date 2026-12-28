@@ -5,8 +5,8 @@
 ;;; The checks live by topic under tests/stdlib/media/png/. This file only runs them in the original order.
 
 (import png.filters :only (test-enc-filter-oracle test-w9a-filter-matrix test-wide-enc-filter-oracle))
-(import png.decode_validation :only (test-adam7 test-encode-roundtrips test-review-regressions
-          test-security-rejections test-subbyte-trns-meta test-w2-kernels test-w2-validation))
+(import png.decode_validation :only (test-adam7 test-encode-roundtrips test-flat-args test-pngspec-match test-review-regressions
+          test-security-rejections test-subbyte-trns-meta test-unpack-negative-start test-w2-kernels test-w2-validation))
 (import png.unfilter_pal8 :only (test-pal8-fast-path test-w4b-unfilter-u8 test-wide-row-64k))
 (import png.zlib_streaming :only (test-chunked-inflate-stack-safe test-empty-and-dup-trns
           test-png-decode-u8-over-64m test-png-pal8-and-dyn-prealloc-bombs test-png-tiny-idat-bomb
@@ -31,6 +31,9 @@
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
     ((not (test-w2-validation)) "FAIL: test-w2-validation")
     ((not (test-w2-kernels)) "FAIL: test-w2-kernels")
+    ((not (test-pngspec-match)) "FAIL: test-pngspec-match")
+    ((not (test-flat-args)) "FAIL: test-flat-args")
+    ((not (test-unpack-negative-start)) "FAIL: test-unpack-negative-start")
     ((not (test-enc-filter-oracle)) "FAIL: test-enc-filter-oracle")
     ((not (test-wide-enc-filter-oracle)) "FAIL: test-wide-enc-filter-oracle")
     ((not (test-w9a-filter-matrix)) "FAIL: test-w9a-filter-matrix")

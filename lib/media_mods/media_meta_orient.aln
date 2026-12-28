@@ -1,0 +1,99 @@
+;;; lib/media_mods/media_meta_orient.aln -- EXIF orientation policy: keep verbatim, normalize IFD0 tag 0x0112 to 1, or strip.
+;;; Pure internal shard of media_meta; compiles with --caps none --strict-types.
+
+(module media_meta_orient
+  (export apply-orient-policy)
+
+  (import result :as res)
+
+  ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
+  (def- (err-r a) ((msg str)) -> (res/Result a str)
+    (let ((r (res/Err msg)))
+      (if (fx< (len msg) 0) (err-r msg) r)))
+
+  ;; Non-acyclic Err propagator for already-checked Err Results (zero err-err .rodata string; ret-sroa-opaque).
+  (def- (re-err a b) ((r (res/Result a str))) -> (res/Result b str)
+    (match r ((res/Err e) (err-r e)) ((res/Ok _) (re-err r))))
+
+  ;; Non-acyclic Ok unwrapper for already-checked Results (zero ok-val .rodata string; prevents -Os inlining).
+  (def- (ok-get a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (ok-get r))))
+
+  ;; True iff lo <= x <= hi.
+  (def- in-range? ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; Reads unsigned 16-bit big-endian integer from s at offset p.
+  (def- u16be-at ((s str) (p i64)) -> i64
+    (bytes-u16be-at s p))
+
+  ;; Reads unsigned 32-bit big-endian integer from s at offset p.
+  (def- u32be-at ((s str) (p i64)) -> i64
+    (bytes-u32be-at s p))
+
+  ;; Reads unsigned 16-bit little-endian integer from s at offset p.
+  (def- u16le-at ((s str) (p i64)) -> i64
+    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Reads unsigned 32-bit little-endian integer from s at offset p.
+  (def- u32le-at ((s str) (p i64)) -> i64
+    (bytes-u32-at s p))
+
+  ;; Reads 16-bit integer in little-endian (is-le=t) or big-endian order.
+  (def- rd16 ((s str) (p i64) (is-le bool)) -> i64
+    (if is-le (u16le-at s p) (u16be-at s p)))
+
+  ;; Reads 32-bit integer in little-endian (is-le=t) or big-endian order.
+  (def- rd32 ((s str) (p i64) (is-le bool)) -> i64
+    (if is-le (u32le-at s p) (u32be-at s p)))
+
+  ;; Scans all IFD0 entries for tag 0x0112, rejecting duplicates or non-SHORT/non-1 count. Returns Ok -1 when absent, Ok value-offset when unique and valid, or Err on malformed tag.
+  (def- locate-orient-ifd0 ((exif str) (base i64) (i i64) (cnt i64) (is-le bool) (found i64)) -> (res/Result i64 str)
+    (if (fx>= i cnt)
+      (res/Ok found)
+      (let* ((p (fx+ base (fx* i 12)))
+             (tag (rd16 exif p is-le)))
+        (if (fx= tag 274)
+          (if (fx>= found 0)
+            (err-r "meta: duplicate EXIF orientation tag")
+            (let ((ty (rd16 exif (fx+ p 2) is-le))
+                  (vcnt (rd32 exif (fx+ p 4) is-le)))
+              (if (and (fx= ty 3) (fx= vcnt 1))
+                (locate-orient-ifd0 exif base (fx+ i 1) cnt is-le (fx+ p 8))
+                (err-r "meta: invalid EXIF orientation tag type or count"))))
+          (locate-orient-ifd0 exif base (fx+ i 1) cnt is-le found)))))
+
+  ;; Validates raw TIFF EXIF and patches IFD0 tag 0x0112 inline value to 1 (no-op if absent).
+  (def- normalize-exif-to-1 ((exif str)) -> (res/Result str str)
+    (let ((elen (len exif)))
+      (if (fx< elen 8)
+        (err-r "meta: malformed TIFF EXIF header")
+        (let* ((bom (u16be-at exif 0))
+               (is-le (fx= bom 18761))
+               (ifd0-off (rd32 exif 4 is-le)))
+          (cond
+            ((not (or is-le (fx= bom 19789))) (err-r "meta: malformed TIFF byte order"))
+            ((not (fx= (rd16 exif 2 is-le) 42)) (err-r "meta: malformed TIFF magic"))
+            ((not (in-range? ifd0-off 8 (fx- elen 2))) (err-r "meta: malformed TIFF IFD0 offset"))
+            (t
+             (let ((cnt (rd16 exif ifd0-off is-le)))
+               (if (or (fx> cnt 1024) (fx> (fx+ 6 (fx* 12 cnt)) (fx- elen ifd0-off)))
+                 (err-r "meta: malformed TIFF IFD0 entry bounds")
+                 (let ((vr (locate-orient-ifd0 exif (fx+ ifd0-off 2) 0 cnt is-le -1)))
+                   (if (res/err-p vr) (re-err vr)
+                     (let ((voff (ok-get vr)))
+                       (res/Ok (if (fx< voff 0) exif
+                                 (cat (sub exif 0 voff)
+                                      (cat (cat (bytes-byte (if is-le 1 0)) (bytes-byte (if is-le 0 1)))
+                                           (sub exif (fx+ voff 2) elen))))))))))))))))
+
+  ;; Resolves effective EXIF bytes according to orient-policy ('verbatim, 'normalize-to-1, 'strip-exif).
+  (def apply-orient-policy ((exif (? str)) (policy sym)) -> (res/Result (? str) str)
+    (cond
+      ((eq policy 'verbatim) (res/Ok exif))
+      ((eq policy 'strip-exif) (res/Ok nil))
+      ((eq policy 'normalize-to-1)
+       (if (null exif) (res/Ok nil)
+         (let ((nr (normalize-exif-to-1 exif)))
+           (if (res/err-p nr) (re-err nr) (res/Ok (ok-get nr))))))
+      (t (err-r "meta: invalid orient-policy")))))
