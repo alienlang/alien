@@ -1972,19 +1972,19 @@
       (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/inlining/ipa_ub_bmi2_select_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "f16c-licm-bce-ipa-f64" ""
       (vec repo need-cd "f16cbce" (xrt-aln-script repo "tests/multi_target/optimizer/f16c_licm_bce_ipa_f64_test.aln" nil) env-s))))
-
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
   (append (xrt-wave1-dwarf-jobs repo need-cd env-s)
-  (append
-    (list
+  (append (list
       (xrt-cmd-job "alien-runner summary-selftest" "" (list self-exe "summary-selftest")
         (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
       (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
       (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/tooling/t2_cli_flags.aln" nil) env-s wd nil)
       (xrt-cmd-job "lib-dir-search-order" "" (xrt-aln-script repo "tests/tooling/lib_dir_search_test.aln" nil) env-s wd nil)
-      (xrt-cmd-job "topic-folders" "" (xrt-aln-script repo "tests/tooling/topic_folders_test.aln" nil) env-s wd nil) (xrt-cmd-job "pkg-exclude" "" (xrt-aln-script repo "tests/tooling/pkg_exclude_test.aln" nil) env-s wd 600)
+      (xrt-cmd-job "topic-folders" "" (xrt-aln-script repo "tests/tooling/topic_folders_test.aln" nil) env-s wd nil)
+      (xrt-cmd-job "pkg-exclude" "" (xrt-aln-script repo "tests/tooling/pkg_exclude_test.aln" nil) env-s wd 600)
+      (xrt-cmd-job "pkg-selection" "" (xrt-aln-script repo "tests/tooling/pkg_test_selection_test.aln" nil) env-s wd 120)
       (xrt-cmd-job "test-tree-listing" ""
         (append (list (sh/path-join repo "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media")
                 (list "tests/tooling/test_tree_test.aln")) env-s wd 180)

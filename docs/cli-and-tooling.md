@@ -125,6 +125,16 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
 - **`make test-lib` / `test-lib-fast`:**
   - Runs the [`lib/`](../lib/) package, scripting, and cross-library suites ([`./tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) `all`: full mode runs `-O1`, `-O2`, and 64 KiB heap; `test-lib-fast` runs parallel `--fast` omitting `-O1` duplicates; pass `--shard K N` with `0 <= K < N <= 64` for deterministic round-robin section sharding, longest suites first), plus Lean 4 extraction of [`path`](api-reference.md#path-libpathaln).
+  - Use `--list-sections` to print the resolved section names, one per line.
+    Repeat `--exclude SECTION` to omit matching rows. Each exclusion must match
+    at least one remaining row in the unsharded selection. The runner assigns
+    sections to shards before filtering, so the remaining sections stay on
+    their original shards.
+  - For example, inspect the first of six shards without the DW sections.
+
+    ```sh
+    ./tests/run_pkg_test.aln --list-sections --shard 0 6 --exclude dw
+    ```
   - The opt-in ML suites have their own [test runner](../tests/ml/run_ml_tests.aln).
 - **`make test-web`:** Runs the AlienWeb test suite (`tests/web/run_web_tests.aln $(WEB_TEST_ARGS)`).
 - **`make test-mvc` / `test-mvc-fast`:** Runs the AlienMVC core, full-stack, and `alien-mvc` CLI test suites ([`tests/mvc/run_mvc_tests.aln`](../tests/mvc/run_mvc_tests.aln); `test-mvc-fast` runs the parallel `--fast` tier).
@@ -1427,6 +1437,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-repo-template`:** Runs [`tests/repo_template/repo_template_test.aln`](../tests/repo_template/repo_template_test.aln): provisions a fresh temporary Git repo and bare `origin` remote, copies [`tools/repo-template/`](../tools/repo-template/), installs the immutable trusted hook snapshot via `make install-hooks`, verifies valid commit/push and `make check`/`test`, and verifies fail-closed rejection on IP/privacy/email/SHA/UUID leaks, bad `alien-fmt`, missing/malformed `Reviewed-By:`, `> 3,000` LOC, `> 50` files/dir, em dashes/tables, unallowlisted non-`.aln` files (plus `.alien-repo.sexp` allowlisting), and snapshot tampering.
 - **`make check-test-hygiene`:** Runs [`tools/scripts/check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (v2, `< 1 s`): a fast static test-wiring check (zero subprocesses) across compiler/web/browser/touch/mvc/audio_rt/multi_target/multicore/`ml_mobile`, all Lean proofs across `bench/verify/**` and `lib/**`, `Makefile` `verify:` prerequisites, the pinned `test-multicore` recipe and suite manifest, and byte-identical `multi-target.yml` CI copies.
 - **`make check-ci-coverage`:** Runs [`tools/ci/check_ci_coverage.aln`](../tools/ci/check_ci_coverage.aln) (`--self-test` + live repo audit, `< 1 s`, engine in [`tools/ci/ci_coverage.aln`](../tools/ci/ci_coverage.aln), also run from the trusted ref by `check_pre_push.aln` and live in CI `core-and-mt`): fails closed on workflow mirror drift between `.github/workflows/multi-target.yml` and [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml), any `Makefile` `test-*` target neither invoked in CI nor audited in [`tools/ci/ci_test_allowlist.sexp`](../tools/ci/ci_test_allowlist.sexp), or any `tests/<domain>/` directory with `.aln` tests not exercised by a `Makefile` `test-*` target.
+  - All library shards must agree on exclusions. The accepted order is
+    `--shard K N`, followed by `--exclude audio_rt` when media coverage rests on
+    `test-lib`, and then by `--exclude dw` when CI runs DW separately.
+    The checker requires the covering targets to run their full recipes from
+    reachable arms of the `linux-domain-suites` shard case.
 - **`make check-perf-guard-coverage`:** Runs [`tools/scripts/check_perf_guard_coverage.aln`](../tools/scripts/check_perf_guard_coverage.aln) (also enforced from the trusted ref by `check_pre_push.aln` on `--staged` and `<base>..<head>` whenever any file is deleted or moved, or `bench/**`, shared workload sources outside `bench/`, `catalog.aln`, `perf_guard_verdict.aln`, or coverage-gate files change, with Tier-3 review required on manifest/gate edits): fails closed when a `bench/<suite>/` directory has no verified binding in [`coverage_manifest.sexp`](../bench/perf_guard/coverage_manifest.sexp). See the [coverage gate](../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage).
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full

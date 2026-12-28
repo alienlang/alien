@@ -2,7 +2,8 @@
 ;;; tests/run_pkg_test.aln -- Test runner for the lib library package tier
 ;;; Usage: tests/run_pkg_test.aln [all|<section> ...]  (default: all)
 ;;;   Leading flags include --jobs N, --shard K N and repeatable --exclude SECTION. Exclusions apply
-;;;   after sharding and select the same expanded sections at every job count.
+;;;   after sharding and select the same expanded sections at every job count. Use --list-sections
+;;;   to print the resulting section names, one per line, without running tests.
 ;;;   Run 'tests/run_pkg_test.aln --help' or see valid-sections for all core sections.
 ;;;   (default: all)
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
@@ -7079,8 +7080,30 @@
          (sections-with-rows (cdr xs) idx bad (cons (car xs) acc)))
         (t (sections-with-rows (cdr xs) idx bad acc))))
 
-(def- remove-excluded ((xs (list str)) (excl (list str)) idx) -> (list str)
-  (sections-with-rows xs idx (str-set excl (map)) nil))
+;; Rows addressed by the expanded section names, in any order for exclusion validation.
+(def- section-rows-for-selectors ((sections (list str)) idx acc)
+  (if (null sections)
+    acc
+    (section-rows-for-selectors (cdr sections) idx (append (get-or idx (car sections) nil) acc))))
+
+;; True when this selector adds an exclusion for at least one still-selected row.
+(def- new-exclusion-p (rows (bad (map str bool)) (more (map str bool))) -> bool
+  (and (pairp rows)
+       (or (and (not (row-excluded-p (car rows) bad)) (row-excluded-p (car rows) more))
+           (new-exclusion-p (cdr rows) bad more))))
+
+;; Validate each exclusion across the unsharded selection. Every shard of a CI run uses the same
+;; exclusions, even when the rows covered by a particular selector belong to a different shard.
+(def- resolve-exclusions ((selectors (list str)) rows (bad (map str bool)) (acc (list str)))
+    -> (pair (list str) str)
+  (if (null selectors)
+    (cons (reverse acc) "")
+    (let* ((selector (car selectors))
+           (names (expand-sections-loop (list selector) (map) nil)))
+      (if (new-exclusion-p rows bad (str-set names (map)))
+        (resolve-exclusions (cdr selectors) rows (str-set names bad) (append (reverse names) acc))
+        (cons nil (cat "--exclude " selector " matches no remaining selected sections"))))))
+
 ;; Leading --exclude flags of an inner worker's arguments, as (exclusions . sections), or nil when a
 ;; flag has no section after it.
 (def- inner-excludes ((args (list str)) (acc (list str))) -> (? (pair (list str) (list str)))
@@ -7098,34 +7121,35 @@
     (let ((v (s/parse-uint s)))
       (if (and (not (null v)) (fx>= v lo) (fx<= v hi)) v nil))))
 
-;; Parse leading --fast, --full, --jobs N / -j N, --shard K N and repeatable --exclude SECTION flags.
-;; Returns #(jobs fast shard-k shard-n sections excludes err), with excludes reversed while parsing.
-(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool) (sk i64) (sn i64) (excl (list str)))
-    -> (tuple i64 bool i64 i64 (list str) (list str) str)
+;; Parse leading --fast, --full, --jobs N / -j N, --shard K N and repeatable --exclude SECTION and --list-sections.
+;; Returns #(jobs fast shard-k shard-n sections excludes listing err), with excludes reversed while parsing.
+(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool) (sk i64) (sn i64) (excl (list str)) (listing bool))
+    -> (tuple i64 bool i64 i64 (list str) (list str) bool str)
   (cond
-    ((null args) (vec jobs fast sk sn nil (reverse excl) ""))
-    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t sk sn excl))
-    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil sk sn excl))
+    ((null args) (vec jobs fast sk sn nil (reverse excl) listing ""))
+    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t sk sn excl listing))
+    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil sk sn excl listing))
     ((or (equal (car args) "--jobs") (equal (car args) "-j"))
      (if (null (cdr args))
-       (vec jobs fast sk sn nil (reverse excl) "missing integer argument for --jobs")
+       (vec jobs fast sk sn nil (reverse excl) listing "missing integer argument for --jobs")
        (let ((n (parse-small-uint (cadr args) 1 64)))
          (if (null n)
-           (vec jobs fast sk sn nil (reverse excl) "invalid --jobs value (expected 1..64)")
-           (parse-pkg-flags (cddr args) n fast sk sn excl)))))
+           (vec jobs fast sk sn nil (reverse excl) listing "invalid --jobs value (expected 1..64)")
+           (parse-pkg-flags (cddr args) n fast sk sn excl listing)))))
     ((equal (car args) "--shard")
      (if (or (null (cdr args)) (null (cddr args)))
-       (vec jobs fast sk sn nil (reverse excl) "missing K N integer arguments for --shard")
+       (vec jobs fast sk sn nil (reverse excl) listing "missing K N integer arguments for --shard")
        (let ((nv (parse-small-uint (nth 2 args) 1 64))
              (kv (parse-small-uint (cadr args) 0 63)))
          (if (or (null nv) (null kv) (fx>= kv nv))
-           (vec jobs fast sk sn nil (reverse excl) "invalid --shard K N (expected 1 <= N <= 64 and 0 <= K < N)")
-           (parse-pkg-flags (cdr (cddr args)) jobs fast kv nv excl)))))
+           (vec jobs fast sk sn nil (reverse excl) listing "invalid --shard K N (expected 1 <= N <= 64 and 0 <= K < N)")
+           (parse-pkg-flags (cdr (cddr args)) jobs fast kv nv excl listing)))))
     ((equal (car args) "--exclude")
      (if (null (cdr args))
-       (vec jobs fast sk sn nil (reverse excl) "missing section argument for --exclude")
-       (parse-pkg-flags (cddr args) jobs fast sk sn (cons (cadr args) excl))))
-    (t (vec jobs fast sk sn args (reverse excl) ""))))
+       (vec jobs fast sk sn nil (reverse excl) listing "missing section argument for --exclude")
+       (parse-pkg-flags (cddr args) jobs fast sk sn (cons (cadr args) excl) listing)))
+    ((equal (car args) "--list-sections") (parse-pkg-flags (cdr args) jobs fast sk sn excl t))
+    (t (vec jobs fast sk sn args (reverse excl) listing ""))))
 
 ;; Parse "=== Test Summary: P passed, F failed ===" from captured output, returning (pass . fail) or (-1 . 1).
 (def- parse-summary-counts ((lines (list str)) (res (pair i64 i64))) -> (pair i64 i64)
@@ -7343,14 +7367,15 @@
          (env-jobs-v (parse-small-uint env-jobs-s 1 64))
          (def-jobs (if (null env-jobs-v) 1 env-jobs-v))
          (def-fast (equal (or (sh/getenv "PKG_TEST_FAST") "") "1"))
-         (parsed (parse-pkg-flags argv def-jobs def-fast 0 1 nil))
+         (parsed (parse-pkg-flags argv def-jobs def-fast 0 1 nil nil))
          (jobs (at parsed 0))
          (fast (at parsed 1))
          (sk (at parsed 2))
          (sn (at parsed 3))
          (secs0 (at parsed 4))
          (excl0 (at parsed 5))
-         (err (at parsed 6))
+         (listing (at parsed 6))
+         (err (at parsed 7))
          (secs-raw (if (pairp secs0) secs0 (list "all"))))
     (if (not (equal err ""))
       (progn (print-err (cat "Error: " err)) 2)
@@ -7359,24 +7384,26 @@
              (cmap (cdr indexed))
              (valid-raw (valid-sections-in-idx-p secs-raw idx t))
              (valid-excl (valid-sections-in-idx-p excl0 idx t))
-             (sharded (if (and valid-raw (fx> sn 1))
-                        (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
-                        secs-raw))
-             ;; An exclusion always runs the expanded individual sections, whichever job count the
-             ;; caller asked for. Sequential "all" would otherwise scan the section table directly,
-             ;; and that scan has no place to drop a section the parallel path had already dropped.
-             (excl (expand-sections-loop excl0 (map) nil))
-             (secs (if (and valid-raw valid-excl (pairp excl0))
-                     (remove-excluded (expand-sections-loop sharded (map) nil) excl idx)
-                     sharded)))
+             (expanded (if (and valid-raw (or listing (fx> sn 1) (pairp excl0)))
+                         (expand-sections-loop secs-raw (map) nil)
+                         secs-raw))
+             (sharded (if (and valid-raw (fx> sn 1)) (shard-sections-loop expanded 0 sk sn nil) expanded))
+             (resolved (if (and valid-raw valid-excl (pairp excl0))
+                         (resolve-exclusions excl0 (section-rows-for-selectors expanded idx nil) (map) nil)
+                         (cons nil "")))
+             (excl (car resolved))
+             (secs (if (pairp excl) (sections-with-rows sharded idx (str-set excl (map)) nil) sharded)))
         (cond
           ((not valid-raw) (run-inner secs-raw 0))
           ((not valid-excl)
            (progn (print-err "Error: --exclude names a section that doesn't exist") 2))
+          ((not (equal (cdr resolved) ""))
+           (progn (print-err (cat "Error: " (cdr resolved))) 2))
           ((null secs)
            (progn (print-err (if (pairp excl0)
                                "Error: --exclude removed every selected section"
                                (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections"))) 2))
+          (listing (progn (print (string-join secs "\n")) 0))
           ((fx> jobs 1)
            (let ((exp (expand-sections-loop secs (map) nil)))
              (if (or (fx> sn 1) (fx> (len secs) 1) (fx> (len exp) 1))
@@ -7415,7 +7442,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn

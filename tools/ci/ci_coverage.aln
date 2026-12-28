@@ -18,6 +18,8 @@
 ;;;   6. The sharded suites run whole: the reachable `make test-lib` runs are exactly `--shard 0 N .. N-1 N`, once each for
 ;;;      one N, with PKG_TEST_HAL=1 on shard 0 only, and the reachable `make test-ml-cpu` runs are exactly
 ;;;      ML_TEST_SUITE=cpu_a .. cpu_e, once each, with ML_TEST_TAIL=1 on cpu_e only.
+;;;      Every test-lib shard uses the same exclusions. DW and audio replacements, and test-lib when it
+;;;      covers test-media, must run their full recipes from reachable arms of the pinned shard case.
 ;;;   7. The job that runs them is written in one strict form: only known job, matrix and step keys, and a shard `case` whose
 ;;;      every line is on an allowlist. PKG_TEST_* and ML_TEST_* appear nowhere else in the workflow, comments included.
 ;;;   8. Every line of the job `linux-domain-suites` matches a SHA-256 pin, because its other steps, its `needs:` or its
@@ -271,47 +273,61 @@
            (body (sub ln s0 n)))
       (strip-shell-comment-loop body 0 (len body) 0 t)))
 
+  ;; Update nesting for a Make directive. An else-if is still part of the same conditional.
+  (def- mk-conditional-depth ((tr str) (depth i64)) -> i64
+    (cond ((equal tr "endif") (fx- depth 1))
+          ((s/starts-with tr "else") depth)
+          (t (fx+ depth 1))))
+
+  ;; Record every target whose parsed rule can be skipped or whose recipe failure can be ignored.
+  (def- mk-recipe-context ((targets (list str)) (ignored bool) (ctx (pair i64 (map str bool))))
+      -> (pair i64 (map str bool))
+    (if (or ignored (fx> (car ctx) 0))
+      (cons (car ctx) (add-strs-to-map targets (cdr ctx)))
+      ctx))
+
   ;; Scan logical Makefile lines in O(N), preserving rule association across blank lines and Make conditionals
-  ;; while ignoring `define ... endef` macro bodies.
+  ;; while ignoring `define ... endef` macro bodies. ctx holds the conditional depth and the set of affected targets.
   (def- scan-mk-lines ((ls (list str)) (cur-tgts (list str)) (in-def bool) (tset (map str bool))
-                       (rm (map str (list str))) (irv-rev (list str))) -> (vec any)
+                       (rm (map str (list str))) (irv-rev (list str)) (ctx (pair i64 (map str bool)))) -> (vec any)
     (if (null ls)
-      (vec (sort-uniq (map-keys tset)) tset rm (strbuf-to-str (push-lines-sb (reverse irv-rev) (strbuf-new 256))))
+      (vec (sort-uniq (map-keys tset)) tset rm (strbuf-to-str (push-lines-sb (reverse irv-rev) (strbuf-new 256))) (cdr ctx))
       (let* ((ln (car ls))
              (n (len ln)))
         (cond
           (in-def
            (let ((tr (s/trim (strip-unquoted-comment ln))))
-             (scan-mk-lines (cdr ls) cur-tgts (not (equal tr "endef")) tset rm irv-rev)))
-          ((fx= n 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
+             (scan-mk-lines (cdr ls) cur-tgts (not (equal tr "endef")) tset rm irv-rev ctx)))
+          ((fx= n 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev ctx))
           ((fx= (at ln 0) 9)
-           (let ((rm1 (if (null cur-tgts) rm (push-recipe-line cur-tgts (clean-mk-recipe-line ln) rm))))
-             (scan-mk-lines (cdr ls) cur-tgts nil tset rm1 irv-rev)))
+           (let* ((rm1 (push-recipe-line cur-tgts (clean-mk-recipe-line ln) rm))
+                  (ignored (s/contains (sub ln 0 (strip-mk-recipe-prefix-loop ln 0 n)) "-")))
+             (scan-mk-lines (cdr ls) cur-tgts nil tset rm1 irv-rev (mk-recipe-context cur-tgts ignored ctx))))
           (t
            (let* ((clean (strip-unquoted-comment ln))
                   (tr (s/trim clean)))
              (cond
-               ((fx= (len tr) 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
-               ((mk-define-start-p tr) (scan-mk-lines (cdr ls) nil t tset rm irv-rev))
-               ((mk-directive-line-p tr) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
+               ((fx= (len tr) 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev ctx))
+               ((mk-define-start-p tr) (scan-mk-lines (cdr ls) nil t tset rm irv-rev ctx))
+               ((mk-directive-line-p tr) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev (cons (mk-conditional-depth tr (car ctx)) (cdr ctx))))
                ((s/starts-with tr "IR_VERIFY_MODULES")
-                (scan-mk-lines (cdr ls) nil nil tset rm (cons tr irv-rev)))
+                (scan-mk-lines (cdr ls) nil nil tset rm (cons tr irv-rev) ctx))
                (t
                 (let ((co (find-mk-rule-colon clean 0 (len clean))))
                   (if (fx<= co 0)
-                    (scan-mk-lines (cdr ls) nil nil tset rm irv-rev)
+                    (scan-mk-lines (cdr ls) nil nil tset rm irv-rev ctx)
                     (let* ((lhs-toks (split-hws (strip-grouped-amp (sub clean 0 co))))
                            (ttgts (if (mk-lhs-static-rule-p lhs-toks) (keep-valid-test-targets lhs-toks nil) nil)))
                       (if (null ttgts)
-                        (scan-mk-lines (cdr ls) nil nil tset rm irv-rev)
+                        (scan-mk-lines (cdr ls) nil nil tset rm irv-rev ctx)
                         (let* ((tset1 (add-strs-to-map ttgts tset))
                                (rm1 (push-recipe-line ttgts clean rm)))
-                          (scan-mk-lines (cdr ls) ttgts nil tset1 rm1 irv-rev))))))))))))))
+                          (scan-mk-lines (cdr ls) ttgts nil tset1 rm1 irv-rev (mk-recipe-context ttgts nil ctx)))))))))))))))
 
-  ;; Parse Makefile text -> `#(sorted-targets target-set recipes-rev-map ir-verify-modules-text)`.
+  ;; Parse Makefile text -> `#(sorted-targets target-set recipes-rev-map ir-verify-modules-text unsafe-recipe-targets)`.
   (def parse-makefile-test-targets ((mk-text str)) -> (vec any)
     (let ((logical (join-mk-cont-loop (s/split-lines mk-text) nil nil nil)))
-      (scan-mk-lines logical nil nil (map) (map) nil)))
+      (scan-mk-lines logical nil nil (map) (map) nil (cons 0 (map)))))
 
   ;; ===========================================================================
   ;; 2. Strict GitHub Actions YAML Structure & Shell `make` Command Parser
@@ -1082,9 +1098,8 @@
             (scan-job-blocks (cdr blocks) sum-active sum-needs sum-res-m jdis-m jsh-m
               (scan-step-lines logical shards (map) 0 "" nil nil 0 nil 0 nil 0 (matrix-jobs shards) m)))))))
 
-  ;; Parse `.github/workflows/multi-target.yml` -> map of `test-*` targets directly invoked by active, `ci-summary`-required jobs,
-  ;; each with the words of every `make` command that runs it (one entry per matrix job that reaches the command).
-  (def parse-ci-invoked-targets ((yml-text str)) -> (map str (list (list str)))
+  ;; Return the invocation map and whether the pinned job is required by an active ci-summary.
+  (def- parse-ci-workflow ((yml-text str)) -> (pair (map str (list (list str))) bool)
     (let* ((init-st (wf-st 0 -1 nil -1 "" -1 nil -1 -1 nil nil 0 -1 nil (map) (map) (map) nil))
            (w (scan-workflow-yaml (s/split-lines yml-text) init-st))
            (blocks (at w 0))
@@ -1094,7 +1109,13 @@
            (jsh-m (at w 4))
            (sum-active (and has-sum (not (has jdis-m "ci-summary"))))
            (sum-res-m (if sum-active (collect-summary-result-map blocks (map)) (map))))
-      (scan-job-blocks blocks sum-active sum-needs sum-res-m jdis-m jsh-m (map))))
+      (cons (scan-job-blocks blocks sum-active sum-needs sum-res-m jdis-m jsh-m (map))
+            (and sum-active (not (has jdis-m "linux-domain-suites"))
+                 (has sum-needs "linux-domain-suites") (has sum-res-m "linux-domain-suites")))))
+
+  ;; Every direct make invocation in a required job, once per matrix job that reaches it.
+  (def parse-ci-invoked-targets ((yml-text str)) -> (map str (list (list str)))
+    (car (parse-ci-workflow yml-text)))
 
   ;; ===========================================================================
   ;; 3. Fail-Closed S-Expression Allowlist Parser (`tools/ci/ci_test_allowlist.sexp`)
@@ -1591,18 +1612,16 @@
   (def- small-uint ((w str)) -> i64
     (let ((v (if (fx<= (len w) 2) (s/parse-uint w) nil))) (if (fixnump v) v -1)))
 
-  ;; `(K . N)` of the one argument string for the workflow's state, or `(-1 . 0)`. Once test-media
-  ;; rests on test-lib, every shard also excludes audio_rt and nothing else; before that, it excludes
-  ;; nothing, so the two states can't be mixed shard by shard.
-  (def- parse-shard-args ((args str) (dedup bool)) -> (pair i64 i64)
+  ;; `#(K N excludes-dw)` for an exact shard argument list, or `#(-1 0 nil)`.
+  (def- parse-shard-args ((args str) (dedup bool)) -> (tuple i64 i64 bool)
     (let* ((ws (split-hws args))
-           (shape (and (pairp ws) (equal (car ws) "--shard")
-                       (if dedup
-                         (and (proper-len-p ws 5) (equal (nth 3 ws) "--exclude") (equal (nth 4 ws) "audio_rt"))
-                         (proper-len-p ws 3))))
+           (tail (if (fx>= (len ws) 3) (cdr (cddr ws)) nil))
+           (base (if dedup (list "--exclude" "audio_rt") nil))
+           (dw (equal tail (append base (list "--exclude" "dw"))))
+           (shape (and (fx>= (len ws) 3) (equal (car ws) "--shard") (or dw (equal tail base))))
            (k (if shape (small-uint (nth 1 ws)) -1))
            (n (if shape (small-uint (nth 2 ws)) -1)))
-      (if (and (fx>= k 0) (fx< k n) (fx<= n 64)) (cons k n) (cons -1 0))))
+      (if (and (fx>= k 0) (fx< k n) (fx<= n 64)) (vec k n dw) (vec -1 0 nil))))
 
   ;; `"0/N" .. "N-1/N"` for shards `k..n-1`.
   (def- shard-labels ((k i64) (n i64)) -> (list str)
@@ -1624,16 +1643,18 @@
         errs
         (cons (cat tgt " run must set " name " once to a positive number, digits only, got '" v "'") errs))))
 
-  ;; Check each `make test-lib` run -> `#(errs counts-by-"K/N" first-N)`.
-  (def- check-lib-runs ((runs (list (list str))) (dedup bool) (n0 i64) (got (map str i64)) (errs (list str))) -> (vec any)
+  ;; Count the library runs and require one N and one DW exclusion policy across all shards.
+  (def- check-lib-runs ((runs (list (list str))) (dedup bool) (n0 i64) (dw0 bool) (got (map str i64)) (errs (list str)))
+      -> (tuple (list str) (map str i64) i64 bool)
     (if (null runs)
-      (vec errs got n0)
+      (vec errs got n0 dw0)
       (let* ((ws (car runs))
              (stray (stray-setting ws (list "ALIEN_STRICT_CI" "PKG_TEST_JOBS" "PKG_TEST_HAL" "PKG_TEST_ARGS")))
              (args (one-setting ws "PKG_TEST_ARGS"))
              (kn (parse-shard-args args dedup))
-             (k (car kn))
-             (n (cdr kn))
+             (k (at kn 0))
+             (n (at kn 1))
+             (dw (at kn 2))
              (lbl (cat (str k) "/" (str n)))
              (hal (if (fx= k 0) "1" "0"))
              (e0 (check-jobs-setting "test-lib" ws "PKG_TEST_JOBS" errs))
@@ -1644,13 +1665,16 @@
                            "test-lib run must set ALIEN_STRICT_CI=1 once while test-media rests on its media sections"
                            "test-lib run sets ALIEN_STRICT_CI before test-media rests on its media sections") e1a))))
         (if (fx< k 0)
-          (check-lib-runs (cdr runs) dedup n0 got
-            (cons (cat "test-lib run needs one PKG_TEST_ARGS=\"--shard K N\" (0 <= K < N <= 64) and nothing else in it, got '" args "'") e1))
+          (check-lib-runs (cdr runs) dedup n0 dw0 got
+            (cons (cat "test-lib run needs one PKG_TEST_ARGS with --shard K N (0 <= K < N <= 64) and the expected exclusions, got '" args "'") e1))
           (let* ((e2 (if (equal (one-setting ws "PKG_TEST_HAL") hal) e1
                        (cons (cat "test-lib shard " lbl " must set PKG_TEST_HAL=" hal " once (the HAL gate runs on shard 0 only)") e1)))
                  (e3 (if (or (fx= n0 0) (fx= n n0)) e2
-                       (cons (cat "test-lib shard " lbl " disagrees with the other shards on N=" (str n0)) e2))))
-            (check-lib-runs (cdr runs) dedup (if (fx= n0 0) n n0) (count-strs (list lbl) got) e3))))))
+                       (cons (cat "test-lib shard " lbl " disagrees with the other shards on N=" (str n0)) e2)))
+                 (e4 (if (or (fx= n0 0) (equal dw0 dw)) e3
+                       (cons (cat "test-lib shard " lbl " disagrees on --exclude dw: all shards must exclude dw or none may") e3))))
+            (check-lib-runs (cdr runs) dedup (if (fx= n0 0) n n0) (if (fx= n0 0) dw dw0)
+                            (count-strs (list lbl) got) e4))))))
 
   ;; The parts of `make test-ml-cpu`, in order. The last one also runs the trailing checks.
   (def- ml-cpu-parts () -> (list str) (list "cpu_a" "cpu_b" "cpu_c" "cpu_d" "cpu_e"))
@@ -1689,17 +1713,59 @@
                  (if (equal stray "") e0
                    (cons (cat "test-audio-rt run has the setting '" stray "', which could narrow the suites") e0)))))))
 
-  ;; Check that the CI runs of the sharded suites in the Makefile add up to each whole suite exactly once.
-  (def- check-sharded-suites ((mk-m (map str bool)) (ci-m (map str (list (list str)))) (dedup bool) (errs (list str))) -> (list str)
-    (let* ((errs (check-audio-run mk-m ci-m errs))
-           (lib (check-lib-runs (reverse (get-or ci-m "test-lib" nil)) dedup 0 (map) errs))
+  ;; Literal recipe prefix that sets up the cache and selects the checkout's Alien tools.
+  (def- suite-recipe-prefix () -> str "set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" ")
+
+  ;; Closed recipe bodies for the covering targets. Each line is checked as a whole command.
+  (def- full-suite-recipe-p ((target str) (rm (map str (list str))) (unsafe (map str bool))) -> bool
+    (let* ((lines (reverse (get-or rm target nil)))
+           (body (cdr lines))
+           (pre (suite-recipe-prefix)))
+      (and (not (has unsafe target))
+           (not (s/contains (or (car lines) "") ";"))
+           (cond
+             ((equal target "test-dw")
+              (or (equal body (list "./tests/run_pkg_test.aln dw"))
+                  (equal body (list "$(DW_JOBS_GUARD)"
+                    (cat pre "PKG_TEST_SECTION_TIMEOUT=2400 PKG_TEST_LIST_CHECKS=1 ./tests/run_pkg_test.aln --jobs \"$(DW_JOBS)\" dw")
+                    (cat pre "build/alien-run --lib-dir lib bench/dw/test_w7d_open_interop.aln")))))
+             ((equal target "test-audio-rt")
+              (equal body (list (cat pre "build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)"))))
+             (t
+              (equal body (list
+                (cat pre "./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) $(PKG_TEST_SECTIONS)")
+                (cat "if [ \"$(PKG_TEST_HAL)\" = \"1\" ]; then " pre
+                     "build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln; fi"))))))))
+
+  ;; Every credited invocation must come from the strict, required shard case, and the recipe must run whole.
+  (def- check-covering-suite ((target str) (ci-m (map str (list (list str)))) (strict (map str i64)) (required bool)
+                              (mk-r (vec any)) (errs (list str))) -> (list str)
+    (let* ((n (get-or strict target 0))
+           (seen (len (get-or ci-m target nil)))
+           (e1 (cond
+                 ((not required) (cons (cat target " coverage requires linux-domain-suites in the active ci-summary rollup") errs))
+                 ((and (fx> n 0) (fx= n seen)) errs)
+                 (t (cons (cat target " coverage requires every invocation to be a reachable make " target
+                               " in a strict linux-domain-suites shard case arm") errs)))))
+      (if (full-suite-recipe-p target (at mk-r 2) (at mk-r 4)) e1
+        (cons (cat target " recipe must run the full suite unconditionally") e1))))
+
+  ;; Check that CI runs add up to each full sharded suite and verify its replacement coverage.
+  (def- check-sharded-suites ((mk-r (vec any)) (ci-m (map str (list (list str)))) (dedup bool)
+                              (strict (map str i64)) (required bool)) -> (list str)
+    (let* ((mk-m (at mk-r 1))
+           (errs (check-audio-run mk-m ci-m nil))
+           (lib (check-lib-runs (reverse (get-or ci-m "test-lib" nil)) dedup 0 nil (map) errs))
            (n (at lib 2))
            (e1 (cond
                  ((not (has mk-m "test-lib")) errs)
                  ((fx= n 0) (cons "no reachable CI shard runs make test-lib with --shard K N" (at lib 0)))
                  (t (check-parts-once "test-lib" (shard-labels 0 n) (at lib 1) (at lib 0)))))
-           (ml (check-ml-runs (reverse (get-or ci-m "test-ml-cpu" nil)) (map) e1)))
-      (if (has mk-m "test-ml-cpu") (check-parts-once "test-ml-cpu" (ml-cpu-parts) (cdr ml) (car ml)) e1)))
+           (e2 (if (at lib 3) (check-covering-suite "test-dw" ci-m strict required mk-r e1) e1))
+           (e3 (if dedup (check-covering-suite "test-audio-rt" ci-m strict required mk-r
+                           (check-covering-suite "test-lib" ci-m strict required mk-r e2)) e2))
+           (ml (check-ml-runs (reverse (get-or ci-m "test-ml-cpu" nil)) (map) e3)))
+      (if (has mk-m "test-ml-cpu") (check-parts-once "test-ml-cpu" (ml-cpu-parts) (cdr ml) (car ml)) e3)))
 
   ;; Prefix every message with the workflow copy it is about.
   (def- prefix-errs ((path str) (xs (list str)) (acc (list str))) -> (list str)
@@ -1781,27 +1847,35 @@
           nil
           (let* ((quoted (fx= (at s v) 34))
                  (v0 (if quoted (fx+ v 1) v))
-                 (v1 (byte-pos s v0 (if quoted 34 32))))
+                 (v1 (byte-pos s v0 (if quoted 34 32)))
+                 (value (sub s v0 v1)))
             (and (or (not quoted) (fx< v1 (len s)))
-                 (plain-text-p (sub s v0 v1) (if quoted " ./" "./"))
+                 (plain-text-p value (if quoted " ./" "./"))
+                 (or (not (s/contains (sub s i v1) "--exclude"))
+                     (and (equal (sub s (fx+ i 1) e) "PKG_TEST_ARGS")
+                          (or (fx>= (at (parse-shard-args value nil) 0) 0)
+                              (fx>= (at (parse-shard-args value t) 0) 0))))
                  (make-settings-p s (if quoted (fx+ v1 1) v1))))))))
 
-  ;; True when `ct` is `if ! make TARGET NAME=value ...; then FAILED+=("..."); fi` with one test target and no make option.
-  (def- arm-make-line-p ((ct str)) -> bool
+  ;; Target when `ct` is `if ! make TARGET NAME=value ...; then FAILED+=("..."); fi` with one test target and no make option, else "".
+  (def- arm-make-target ((ct str)) -> str
     (let* ((pre (if (s/starts-with ct "if ! ALIEN_STRICT_CI=1 make test-lib ") "if ! ALIEN_STRICT_CI=1 make " "if ! make "))
            (mid "; then FAILED+=(\"") (end "\"); fi")
            (p (s/index-of ct mid))
            (l0 (fx+ p (len mid)))
            (l1 (fx- (len ct) (len end))))
       (if (not (and (s/starts-with ct pre) (s/ends-with ct end) (fx>= p (len pre)) (fx< l0 l1)))
-        nil
+        ""
         (let* ((cmd (sub ct (len pre) p))
                (sp (byte-pos cmd 0 32))
                (tgt (sub cmd 0 sp)))
-          (and (valid-test-target-p tgt)
+          (if (and (valid-test-target-p tgt)
                (make-settings-p cmd sp)
+               (not (s/contains (sub ct l0 l1) "--exclude"))
                (plain-text-p (sub ct l0 l1) "")
-               (or (not (names-suite-setting-p cmd)) (equal tgt "test-lib") (equal tgt "test-ml-cpu")))))))
+               (or (not (names-suite-setting-p cmd)) (equal tgt "test-lib") (equal tgt "test-ml-cpu")))
+            tgt
+            "")))))
 
   ;; True when `ct` opens or closes a log group and expands nothing.
   (def- arm-echo-line-p ((ct str)) -> bool
@@ -1838,34 +1912,45 @@
   (def- line-err ((nl (pair i64 str)) (why str)) -> (list str)
     (list (cat "line " (str (car nl)) ": '" (s/trim (cdr nl)) "'" (if (s/contains (cdr nl) "\r") " with a carriage return" "") " is not allowed " why)))
 
-  ;; Check the `run:` lines `ls` of the sharded step -> errors, at most one. `want` holds lines that must come next in this
-  ;; order, `n` is the number of shards and `place` is 0 between arms, 1 inside an arm and 2 after the `*)` label.
-  (def- check-shard-run ((ls (list (pair i64 str))) (want (list str)) (place i64) (n i64)) -> (list str)
+  ;; Check a shard script and count each strict make target in the matrix instances that reach it.
+  ;; `place` is 0 between arms, 1 inside an arm and 2 after the default label.
+  (def- check-shard-run ((ls (list (pair i64 str))) (want (list str)) (place i64) (n i64)
+                         (left (map str i64)) (reachable i64) (runs (map str i64)))
+      -> (pair (list str) (map str i64))
     (if (null ls)
-      (cond ((pairp want) (list (cat "the sharded suite step ends without its line '" (car want) "'")))
-            ((fx= place 2) nil)
-            (t (list "the sharded suite step ends inside its case, without the '*)' arm")))
-      (let* ((nl (car ls)) (ct (drop-indent (cdr nl))))
+      (cons (cond ((pairp want) (list (cat "the sharded suite step ends without its line '" (car want) "'")))
+                  ((fx= place 2) nil)
+                  (t (list "the sharded suite step ends inside its case, without the '*)' arm")))
+            runs)
+      (let* ((nl (car ls)) (ct (drop-indent (cdr nl))) (rest (cdr ls)))
         (cond
-          ((inert-line-p (cdr nl)) (check-shard-run (cdr ls) want place n))
+          ((inert-line-p (cdr nl)) (check-shard-run rest want place n left reachable runs))
           ((pairp want)
            (if (equal ct (car want))
-             (check-shard-run (cdr ls) (cdr want) place n)
-             (line-err nl (cat "in the sharded suite step, which must have '" (car want) "' here"))))
-          ((fx= place 2) (line-err nl "after the end of the sharded suite step"))
+             (check-shard-run rest (cdr want) place n left reachable runs)
+             (cons (line-err nl (cat "in the sharded suite step, which must have '" (car want) "' here")) runs)))
+          ((fx= place 2) (cons (line-err nl "after the end of the sharded suite step") runs))
           ((fx= place 0)
-           (cond ((arm-label-p ct) (check-shard-run (cdr ls) nil 1 n))
-                 ((equal ct "*)") (check-shard-run (cdr ls) (shard-epilogue n) 2 n))
-                 (t (line-err nl "between the arms of the shard case: only a label 'N)' with a plain number, or '*)'"))))
-          ((equal ct ";;") (check-shard-run (cdr ls) nil 0 n))
-          ((or (arm-echo-line-p ct) (arm-make-line-p ct)) (check-shard-run (cdr ls) nil 1 n))
+           (cond ((arm-label-p ct)
+                  (let ((taken (take-arm-shards (list (sub ct 0 (fx- (len ct) 1))) left 0)))
+                    (check-shard-run rest nil 1 n (cdr taken) (car taken) runs)))
+                 ((equal ct "*)") (check-shard-run rest (shard-epilogue n) 2 n left 0 runs))
+                 (t (cons (line-err nl "between the arms of the shard case: only a label 'N)' with a plain number, or '*)'") runs))))
+          ((equal ct ";;") (check-shard-run rest nil 0 n left 0 runs))
+          ((arm-echo-line-p ct) (check-shard-run rest nil 1 n left reachable runs))
           (t
-           (let ((blk (arm-block-rest ct (arm-extra-blocks))))
-             (if (car blk)
-               (check-shard-run (cdr ls) (cdr blk) 1 n)
-               (line-err nl (cat "in an arm of the shard case: only echo \"::group::make ...\", echo \"::endgroup::\", "
-                                 "if ! make TARGET NAME=value ...; then FAILED+=(\"...\"); fi (one test target, NAME with TEST_ in it, plain or quoted values, "
-                                 "no make option, no $ and no other command), the fixed test-web and test-touch lines, and ;; at the end")))))))))
+           (let ((tgt (arm-make-target ct)) (blk (arm-block-rest ct (arm-extra-blocks))))
+             (cond
+               ((not (equal tgt ""))
+                (check-shard-run rest nil 1 n left reachable
+                  (if (and (fx> reachable 0)
+                           (or (not (equal tgt "test-dw")) (s/starts-with ct "if ! make test-dw;")))
+                    (put runs tgt (fx+ (get-or runs tgt 0) reachable))
+                    runs)))
+               ((car blk) (check-shard-run rest (cdr blk) 1 n left reachable runs))
+               (t (cons (line-err nl (cat "in an arm of the shard case: only echo \"::group::make ...\", echo \"::endgroup::\", "
+                                         "if ! make TARGET NAME=value ...; then FAILED+=(\"...\"); fi (one test target, NAME with TEST_ in it, plain or quoted values, "
+                                         "no make option, no $ and no other command), the fixed test-web and test-touch lines, and ;; at the end")) runs)))))))))
 
   ;; True when `ln` starts a YAML entry at exactly `ind` spaces.
   (def- entry-at-p ((ln str) (ind i64)) -> bool
@@ -1906,41 +1991,48 @@
       (check-no-more-lines (cdr ls) why (if (yaml-blank-p (cdr (car ls))) errs (append (line-err (car ls) why) errs)))))
 
   ;; Check the step that holds the shard case: `- name:`, `shell: bash`, `run: |` and nothing else, then its script.
-  (def- check-shard-step ((ls (list (pair i64 str))) (want (list str)) (n i64)) -> (list str)
+  (def- check-shard-step ((ls (list (pair i64 str))) (want (list str)) (shards (list str)) (runs (map str i64))) -> (pair (list str) (map str i64))
     (cond
-      ((null ls) (list "the sharded suite step has no script"))
+      ((null ls) (cons (list "the sharded suite step has no script") runs))
       ((null want)
        (let ((keys (cut-entries ls 8 nil nil)))
          (if (null (cdr keys))
-           (check-shard-run ls (shard-prologue) 0 n)
-           (line-err (car (car (cdr keys))) "in the sharded suite step: only the keys name, shell and run"))))
-      ((yaml-blank-p (cdr (car ls))) (check-shard-step (cdr ls) want n))
-      ((equal (cdr (car ls)) (car want)) (check-shard-step (cdr ls) (cdr want) n))
-      (t (line-err (car ls) (cat "in the sharded suite step, which must have '" (s/trim (car want)) "' here")))))
+           (check-shard-run ls (shard-prologue) 0 (len shards) (count-strs shards (map)) 0 runs)
+           (cons (line-err (car (car (cdr keys))) "in the sharded suite step: only the keys name, shell and run") runs))))
+      ((yaml-blank-p (cdr (car ls))) (check-shard-step (cdr ls) want shards runs))
+      ((equal (cdr (car ls)) (car want)) (check-shard-step (cdr ls) (cdr want) shards runs))
+      (t (cons (line-err (car ls) (cat "in the sharded suite step, which must have '" (s/trim (car want)) "' here")) runs))))
 
   ;; Check every step of the sharded job.
-  (def- check-job-steps ((steps (list (list (pair i64 str)))) (n i64) (errs (list str))) -> (list str)
+  (def- check-job-steps ((steps (list (list (pair i64 str)))) (shards (list str)) (form (pair (list str) (map str i64))))
+      -> (pair (list str) (map str i64))
     (if (null steps)
-      errs
+      form
       (let* ((st (car steps))
-             (h (if (pairp st) (cdr (car st)) "")))
-        (check-job-steps (cdr steps) n
-          (cond
-            ((not (has-shard-case-p st)) (check-outside-lines st t errs))
-            ((and (s/starts-with h "      - name: ") (not (names-suite-setting-p h)))
-             (append (check-shard-step (cdr st) (list "        shell: bash" "        run: |") n) errs))
-            (t (append (line-err (car st) "as the first line of the sharded suite step: it must be '- name: ...'") errs)))))))
+             (h (if (pairp st) (cdr (car st)) ""))
+             (result (cond
+                       ((not (has-shard-case-p st)) (cons (check-outside-lines st t nil) (cdr form)))
+                       ((and (s/starts-with h "      - name: ") (not (names-suite-setting-p h)))
+                        (check-shard-step (cdr st) (list "        shell: bash" "        run: |") shards (cdr form)))
+                       (t (cons (line-err (car st) "as the first line of the sharded suite step: it must be '- name: ...'") (cdr form))))))
+        (check-job-steps (cdr steps) shards (cons (append (car result) (car form)) (cdr result))))))
 
-  ;; Number of shards in a line `        shard: [0, 1, ...]` of plain numbers, or 0 for any other line.
-  (def- shard-list-size ((ln str)) -> i64
+  ;; Values of a line `        shard: [0, 1, ...]` of plain numbers, or nil for any other line.
+  (def- shard-list-values ((ln str)) -> (list str)
     (let ((pre "        shard: [") (e (fx- (len ln) 1)))
       (if (and (s/starts-with ln pre) (fx> e (len pre)) (fx= (at ln e) 93) (s/digits-p (s/replace-all (sub ln (len pre) e) ", " "")))
-        (len (s/split-char (sub ln (len pre) e) 44))
-        0)))
+        (s/split-str (sub ln (len pre) e) ", ")
+        nil)))
 
-  ;; Shard count of the first shard list in `ls`, or 0.
-  (def- job-shard-count ((ls (list (pair i64 str)))) -> i64
-    (if (null ls) 0 (let ((n (shard-list-size (cdr (car ls))))) (if (fx> n 0) n (job-shard-count (cdr ls))))))
+  ;; Find the shard values in the job's strategy.
+  (def- strategy-shards ((lines (list (pair i64 str)))) -> (list str)
+    (if (null lines) nil (or (shard-list-values (cdr (car lines))) (strategy-shards (cdr lines)))))
+
+  ;; Read matrix values from the strategy key, never from a script line that happens to look like a shard list.
+  (def- job-shards ((keys (list (list (pair i64 str))))) -> (list str)
+    (cond ((null keys) nil)
+          ((equal (cdr (car (car keys))) "    strategy:") (strategy-shards (cdr (car keys))))
+          (t (job-shards (cdr keys)))))
 
   ;; Check the lines under `strategy:`: `fail-fast: false` and a matrix whose only key is the shard list.
   (def- check-strategy ((ls (list (pair i64 str))) (errs (list str))) -> (list str)
@@ -1948,7 +2040,7 @@
       errs
       (let ((ln (cdr (car ls))))
         (check-strategy (cdr ls)
-          (if (or (yaml-blank-p ln) (equal ln "      fail-fast: false") (equal ln "      matrix:") (fx> (shard-list-size ln) 0))
+          (if (or (yaml-blank-p ln) (equal ln "      fail-fast: false") (equal ln "      matrix:") (pairp (shard-list-values ln)))
             errs
             (append (line-err (car ls) "in the strategy of the sharded suite job: only fail-fast: false and a matrix with one key, shard: [0, 1, ...]") errs))))))
 
@@ -1957,53 +2049,69 @@
     (cond ((null keys) nil) ((s/starts-with ln (cat (car keys) " ")) t) (t (starts-with-key-p ln (cdr keys)))))
 
   ;; Check every key of the sharded job. A key such as `env`, `if`, `defaults` or `container` could skip or narrow a suite.
-  (def- check-job-keys ((keys (list (list (pair i64 str)))) (n i64) (errs (list str))) -> (list str)
+  (def- check-job-keys ((keys (list (list (pair i64 str)))) (shards (list str)) (form (pair (list str) (map str i64))))
+      -> (pair (list str) (map str i64))
     (if (null keys)
-      errs
-      (let* ((k (car keys)) (h (cdr (car k))))
-        (check-job-keys (cdr keys) n
+      form
+      (let* ((k (car keys)) (h (cdr (car k))) (errs (car form)) (runs (cdr form)))
+        (check-job-keys (cdr keys) shards
           (cond
-            ((equal h "    strategy:") (check-strategy (cdr k) errs))
+            ((equal h "    strategy:") (cons (check-strategy (cdr k) errs) runs))
             ((equal h "    steps:")
              (let ((steps (cut-entries (cdr k) 6 nil nil)))
-               (check-job-steps (cdr steps) n (check-no-more-lines (car steps) "before the first step" errs))))
+               (check-job-steps (cdr steps) shards (cons (check-no-more-lines (car steps) "before the first step" errs) runs))))
             ((starts-with-key-p h (list "    name:" "    runs-on:" "    needs:" "    timeout-minutes:"))
-             (check-no-more-lines (cdr k) "in the sharded suite job" (check-outside-lines (list (car k)) nil errs)))
-            (t (append (line-err (car k) "in the sharded suite job: only the keys name, runs-on, needs, timeout-minutes, strategy and steps") errs)))))))
+             (cons (check-no-more-lines (cdr k) "in the sharded suite job" (check-outside-lines (list (car k)) nil errs)) runs))
+            (t (cons (append (line-err (car k) "in the sharded suite job: only the keys name, runs-on, needs, timeout-minutes, strategy and steps") errs) runs)))))))
 
-  ;; Check every job: the one with the shard case strictly, the others only for suite settings.
-  (def- check-job-forms ((jobs (list (list (pair i64 str)))) (errs (list str))) -> (list str)
+  ;; Check the pinned job's shard case strictly and forbid suite settings in other jobs.
+  (def- check-job-forms ((jobs (list (list (pair i64 str)))) (form (pair (list str) (map str i64)))) -> (pair (list str) (map str i64))
     (if (null jobs)
-      errs
+      form
       (let ((j (car jobs)))
         (check-job-forms (cdr jobs)
-          (if (has-shard-case-p j)
+          (if (and (equal (cdr (car j)) "  linux-domain-suites:") (has-shard-case-p j))
             (let ((keys (cut-entries (cdr j) 4 nil nil)))
-              (check-job-keys (cdr keys) (job-shard-count j) (check-no-more-lines (car keys) "before the first key of the sharded suite job" errs)))
-            (check-outside-lines j nil errs))))))
+              (check-job-keys (cdr keys) (job-shards (cdr keys))
+                (cons (check-no-more-lines (car keys) "before the first key of the sharded suite job" (car form)) (cdr form))))
+            (cons (check-outside-lines j nil (car form)) (cdr form)))))))
 
   ;; Check every top-level key. `env` and `defaults` reach the sharded job from outside it, so no such key may exist.
-  (def- check-top-keys ((tops (list (list (pair i64 str)))) (errs (list str))) -> (list str)
+  (def- check-top-keys ((tops (list (list (pair i64 str)))) (form (pair (list str) (map str i64)))) -> (pair (list str) (map str i64))
     (if (null tops)
-      errs
-      (let* ((k (car tops)) (h (cdr (car k))))
+      form
+      (let* ((k (car tops)) (h (cdr (car k))) (errs (car form)) (runs (cdr form)))
         (check-top-keys (cdr tops)
           (cond
             ((equal h "jobs:")
              (let ((jobs (cut-entries (cdr k) 2 nil nil)))
-               (check-job-forms (cdr jobs) (check-no-more-lines (car jobs) "before the first job" errs))))
-            ((starts-with-key-p (cat h " ") (list "name:" "run-name:" "on:" "concurrency:" "permissions:")) (check-outside-lines k nil errs))
-            (t (append (line-err (car k) "at the top level of the workflow: only name, run-name, on, concurrency, permissions and jobs") errs)))))))
+               (check-job-forms (cdr jobs) (cons (check-no-more-lines (car jobs) "before the first job" errs) runs))))
+            ((starts-with-key-p (cat h " ") (list "name:" "run-name:" "on:" "concurrency:" "permissions:"))
+             (cons (check-outside-lines k nil errs) runs))
+            (t (cons (append (line-err (car k) "at the top level of the workflow: only name, run-name, on, concurrency, permissions and jobs") errs) runs)))))))
 
-  ;; Check that a workflow can run the sharded suites only in the one strict form, in O(N) -> errors.
-  (def- check-shard-form ((yml str)) -> (list str)
-    (let ((tops (cut-entries (number-lines (s/split-char yml 10) 1 nil) 0 nil nil)))
-      (check-top-keys (cdr tops) (check-outside-lines (car tops) nil nil))))
+  ;; Only a strict test-lib command may contain an exclusion. Its position in the case is checked separately.
+  (def- check-exclusion-lines ((lines (list (pair i64 str))) (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((line (car lines)) (text (drop-indent (cdr line))))
+        (check-exclusion-lines (cdr lines)
+          (if (and (s/contains text "--exclude") (not (equal (arm-make-target text) "test-lib")))
+            (append (line-err line "with --exclude outside the allowed test-lib PKG_TEST_ARGS") errs)
+            errs)))))
+
+  ;; Check strict form in O(N) and return its errors and reachable invocation counts.
+  (def- check-shard-form ((yml str)) -> (pair (list str) (map str i64))
+    (let* ((lines (number-lines (s/split-char yml 10) 1 nil))
+           (tops (cut-entries lines 0 nil nil))
+           (errs (check-outside-lines (car tops) nil (check-exclusion-lines lines nil))))
+      (check-top-keys (cdr tops) (cons errs (map)))))
 
   ;; Accepted SHA-256 digests of the whole job `linux-domain-suites`, comments included. The pre-push gate judges a commit
   ;; with the pins of `origin/main`, so land a new pin next to the old one first, then change the job and drop the old pin.
   (def- shard-job-pins () -> (list str)
-    (list "4b1d053f1c7596378f3a6a966644a815a3f8bd8353f7432175cb772579946aec"))
+    (list "4b1d053f1c7596378f3a6a966644a815a3f8bd8353f7432175cb772579946aec"
+          "27c8198fd717839b53cc4e18b88ec9c8132ffa93b332e68c606b833121640c8a"))
 
   ;; The lines `ls` without their numbers, each ended by a line feed.
   (def- line-texts ((ls (list (pair i64 str))) (sb !strbuf)) -> str
@@ -2050,10 +2158,13 @@
 
   ;; Check the sharded suites of one workflow copy, prefixing its `path` to every error. A workflow that names the pinned job
   ;; is checked even when the Makefile has neither suite, so renaming both targets cannot switch the pin off.
-  (def- check-workflow-copy ((path str) (yml str) (mk-m (map str bool)) (ci-m (map str (list (list str))))
+  (def- check-workflow-copy ((path str) (yml str) (mk-r (vec any)) (ci (pair (map str (list (list str))) bool))
                               (pins (list str)) (dedup bool) (errs (list str))) -> (list str)
-    (let ((e1 (check-sharded-suites mk-m ci-m dedup nil))
-          (e2 (if (or (has mk-m "test-lib") (has mk-m "test-ml-cpu") (s/contains yml "linux-domain-suites")) (append (check-shard-form yml) (check-job-pin yml pins)) nil)))
+    (let* ((mk-m (at mk-r 1))
+           (check (or (has mk-m "test-lib") (has mk-m "test-ml-cpu") (s/contains yml "linux-domain-suites")))
+           (form (if check (check-shard-form yml) (cons nil (map))))
+           (e1 (check-sharded-suites mk-r (car ci) dedup (cdr form) (cdr ci)))
+           (e2 (if check (append (car form) (check-job-pin yml pins)) nil)))
       (append (prefix-errs path (append e1 e2) nil) errs)))
 
   ;; Pure fail-closed O(N) CI coverage audit -> `#(ok-bool summary-str errs-list)`.
@@ -2075,16 +2186,17 @@
            (rm (at mk-r 2))
            (irv-mods (at mk-r 3))
            (e1 (if (null tgts) (cons "Makefile contains zero test-* targets (fail-closed)" e0) e0))
-           (ci-m (parse-ci-invoked-targets yml-text))
+           (ci (parse-ci-workflow yml-text))
+           (ci-m (car ci))
            (al-r (parse-allowlist allow-text))
            (al-ents (at al-r 1))
            (al-m (at al-r 2))
            (e2 (append (reverse (at al-r 3)) e1))
            (e3 (check-targets-covered tgts ci-m al-m e2))
            (e4a (check-allowlist-entries al-ents mk-m ci-m e3))
-           (e4b (check-workflow-copy ".github/workflows/multi-target.yml" yml-text mk-m ci-m pins (media-covered-p al-ents) e4a))
+           (e4b (check-workflow-copy ".github/workflows/multi-target.yml" yml-text mk-r ci pins (media-covered-p al-ents) e4a))
            (e4 (if (equal yml-text mirror-yml-text) e4b
-                 (check-workflow-copy "tools/ci/multi-target.yml" mirror-yml-text mk-m (parse-ci-invoked-targets mirror-yml-text) pins (media-covered-p al-ents) e4b)))
+                 (check-workflow-copy "tools/ci/multi-target.yml" mirror-yml-text mk-r (parse-ci-workflow mirror-yml-text) pins (media-covered-p al-ents) e4b)))
            (all-rec (join-makefile-recipes tgts rm))
            (refs0 (extract-recipe-script-refs all-rec))
            (refs1 (if (and (s/contains all-rec "build/alien-test")
@@ -2197,7 +2309,7 @@
       (if (fx= f46 0)
         (print "[PASS] ci_coverage self-test: 46/46 positive & negative mutant checks passed")
         (print-err (cat "[FAIL] ci_coverage self-test: " (str f46) " failure(s)")))
-      (fx+ f46 (run-self-test-shards))))
+      (fx+ f46 (fx+ (run-self-test-shards) (run-self-test-covering-suites)))))
 
   ;; One `case` arm of the sharded-suite fixture: matrix value `m` runs `cmd` the way the real workflow does.
   (def- st-arm ((m str) (cmd str)) -> str
@@ -2361,19 +2473,161 @@
   (def- st-shard-audit ((yml str) (mirror str)) -> (list str) !try
     (st-audit-with yml mirror (list (crypto/sha256-hex (shard-job-text (st-shard-yml))))))
 
-  ;; The fixture after deduplication: strict test-lib shards, audio_rt excluded, and audio run once.
+  ;; Package shard arming after audio and media deduplication, in landed argument order.
   (def- st-dedup-yml ((yml str)) -> str
     (st-swap (s/replace-all (s/replace-all yml "if ! make test-lib" "if ! ALIEN_STRICT_CI=1 make test-lib")
                             " 3\"; then FAILED+=(\"x\")" " 3 --exclude audio_rt\"; then FAILED+=(\"x\")")
              "              if ! make test-ml-cpu"
-             "              if ! make test-audio-rt AUDIO_RT_TEST_JOBS=4; then FAILED+=(\"x\"); fi\n              if ! make test-ml-cpu"))
+             "              if ! make test-audio-rt AUDIO_RT_TEST_JOBS=4; then FAILED+=(\"audio\"); fi\n              if ! make test-ml-cpu"))
 
-  ;; Errors for the deduplicated fixture, with test-media resting on test-lib in the allowlist.
-  (def- st-dedup-audit ((yml str)) -> (list str) !try
-    (at (audit-with-pins
-          "test-lib:\n\t./tests/run_pkg_test.aln tests/dw/a.aln\ntest-ml-cpu:\n\t./tests/ml/run_ml_tests.aln\ntest-media:\n\tbuild/alien-run tests/dw/a.aln\ntest-audio-rt:\n\tbuild/alien-run tests/dw/a.aln\n"
-          yml yml "(ci-test-allowlist (version 1) (targets (target \"test-media\" subset-covered-by:test-lib \"media sections\")))"
-          (list "tests/dw/a.aln" "tests/ml/b.aln") (map) (list (crypto/sha256-hex (shard-job-text (st-dedup-yml (st-shard-yml)))))) 2))
+  ;; Add the production DW invocation, and optionally append the exclusion to all library shards.
+  (def- st-dw-yml ((yml str) (exclude bool)) -> str
+    (let ((with-dw (st-swap yml "            4)\n"
+                     "            4)\n              if ! make test-dw; then FAILED+=(\"dw\"); fi\n")))
+      (if exclude (s/replace-all (s/replace-all with-dw " 3\"" " 3 --exclude dw\"")
+                    " 3 --exclude audio_rt\"" " 3 --exclude audio_rt --exclude dw\"") with-dw)))
+
+  ;; Literal Makefile fixture with the runner commands whose coverage the workflow claims.
+  (def- st-suite-makefile ((dedup bool)) -> str
+    (cat "test-lib:\n\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" ./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) $(PKG_TEST_SECTIONS)\n"
+         "\t@if [ \"$(PKG_TEST_HAL)\" = \"1\" ]; then set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln; fi\n"
+         "test-ml-cpu:\n\t./tests/ml/run_ml_tests.aln\ntest-dw:\n\t$(DW_JOBS_GUARD)\n"
+         "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" PKG_TEST_SECTION_TIMEOUT=2400 PKG_TEST_LIST_CHECKS=1 ./tests/run_pkg_test.aln --jobs \"$(DW_JOBS)\" dw\n"
+         "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib bench/dw/test_w7d_open_interop.aln\n"
+         (if dedup (cat "test-media:\n\tbuild/alien-run tests/media/run_media_tests.aln\n"
+                        "test-audio-rt:\n\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)\n")
+           "")))
+
+  ;; Audit with the fixture's own digest, so a matching pin cannot make a structural fault pass.
+  (def- st-suite-audit ((mk str) (yml str) (dedup bool)) -> (list str) !try
+    (let ((allow (if dedup "(target \"test-media\" subset-covered-by:test-lib \"media sections\")" "")))
+      (at (audit-with-pins mk yml yml (cat "(ci-test-allowlist (version 1) (targets " allow "))")
+            (list "tests/ml/b.aln") (map) (list (crypto/sha256-hex (shard-job-text yml)))) 2)))
+
+  ;; Require the diagnostic for each re-pinned workflow or recipe edit.
+  (def- st-suite-faults ((faults (list (list str))) (mk str) (yml str) (dedup bool) (recipe bool) (fails i64)) -> i64 (!io !try)
+    (if (null faults)
+      fails
+      (let* ((row (car faults)) (from (car row)) (to (cadr row)) (want (nth 2 row))
+             (src (if recipe mk yml)) (bad (st-swap src from to))
+             (errors (if recipe (st-suite-audit bad yml dedup) (st-suite-audit mk bad dedup))))
+        (st-suite-faults (cdr faults) mk yml dedup recipe
+          (st-assert (and (not (equal bad src)) (any-contains-p errors want))
+            (cat "re-pinned edit near '" (sub from 0 (if (fx> (len from) 80) 80 (len from))) "' must report " want ", got " (str errors)) fails)))))
+
+  ;; The full line for a covering command in the strict case fixture.
+  (def- st-covering-line ((args str) (label str)) -> str
+    (cat "              if ! " args "; then FAILED+=(\"" label "\"); fi\n"))
+
+  ;; Move one invocation to a different required job with its own strict shard case.
+  (def- st-other-case ((yml str) (line str)) -> str
+    (st-swap yml (st-sum "linux-domain-suites")
+      (cat "  other:\n    strategy:\n      fail-fast: false\n      matrix:\n        shard: [0]\n"
+           "    steps:\n      - name: Run\n        shell: bash\n        run: |\n"
+           (st-script-lines (shard-prologue) "          ") "            0)\n" line "              ;;\n            *)\n"
+           (st-script-lines (shard-epilogue 1) "          ")
+           "  ci-summary:\n    needs: [linux-domain-suites, other]\n    steps:\n      - run: |\n"
+           "          test \"${{ needs.linux-domain-suites.result }}\" = success\n"
+           "          test \"${{ needs.other.result }}\" = success\n")))
+
+  ;; Move a covering command out of its arm, or retain it under a form that could skip tests.
+  (def- st-covering-run-faults ((yml str) (target str) (args str) (label str) (extra str)) -> (list (list str))
+    (let* ((line (st-covering-line args label))
+           (without (st-swap yml line "")) (step "      - name: Run\n")
+           (move "      - name: Moved suite\n")
+           (run (cat "        run: " args "\n" step))
+           (tail "            *)\n")
+           (want (cat target " coverage requires every invocation to be a reachable make " target))
+           (missing (if (equal target "test-lib") "test-lib part 0/3 runs 0 times" want)))
+      (list (list line "" missing)
+            (list line (cat "              # " (s/trim-left line)) missing)
+            (list yml (st-other-case without line) want)
+            (list yml (st-swap without step (cat move "        if: github.event_name == 'schedule'\n" run)) want)
+            (list yml (st-swap without step (cat move "        if: failure()\n" run)) want)
+            (list step (cat "      - run: " args "\n" step) want)
+            (list yml (st-swap without step (cat move "        continue-on-error: ${{ always() }}\n" run)) want)
+            (list yml (st-swap without step (cat move "        env:\n          MAKEFLAGS: -n\n" run)) want)
+            (list line (st-covering-line (cat "MAKEFLAGS=-n " args) label) want)
+            (list line (cat "              if false; then\n" line "              fi\n") want)
+            (list line (cat "              " args " || echo ok\n") want)
+            (list line (st-covering-line (cat args " " extra) label)
+              (if (equal target "test-dw") want (cat target " run has the setting")))
+            (list yml (st-swap without tail (cat "            8)\n" line "              ;;\n" tail)) missing)
+            (list yml (st-swap without tail (cat "            7)\n" line "              ;;\n" tail)) missing)
+            (list yml (st-other-case (st-swap without tail (cat "            8)\n" line "              ;;\n" tail)) line) want)
+            (list yml (st-other-case (st-swap without tail (cat "            7)\n" line "              ;;\n" tail)) line) want))))
+
+  ;; Find the fixture recipe line containing the runner whose command we mutate.
+  (def- st-recipe-line ((lines (list str)) (invocation str)) -> str
+    (cond ((null lines) "") ((s/contains (car lines) invocation) (car lines))
+          (t (st-recipe-line (cdr lines) invocation))))
+
+  ;; Append each narrowing option to the fixture runner invocation.
+  (def- st-recipe-args ((args (list str)) (invocation str) (want str)) -> (list (list str))
+    (if (null args) nil
+      (cons (list invocation (cat invocation " " (car args)) want) (st-recipe-args (cdr args) invocation want))))
+
+  ;; Use independently written mutations of the three full recipes, with the workflow pin unchanged.
+  (def- st-covering-recipe-faults ((target str) (invocation str) (bad-args (list str))) -> (list (list str))
+    (let* ((header (cat target ":\n"))
+           (line (st-recipe-line (s/split-lines (st-suite-makefile t)) invocation))
+           (want (cat target " recipe must run the full suite unconditionally")))
+      (append (st-recipe-args bad-args invocation want)
+        (list (list invocation "true" want)
+              (list invocation (cat "true || " invocation) want)
+              (list invocation (cat invocation " || true") want)
+              (list line (st-swap line "\t@" "\t-@") want)
+              (list header (cat "ifeq (0,1)\n" header "endif\n") want)
+              (list line (cat "ifeq (0,1)\n" line "\nendif") want)
+              (list header (cat target ": ; true\n") want)))))
+
+  ;; Positive states and re-pinned negative rows for the closed exclusion list and all replacements.
+  (def- run-self-test-covering-suites () -> i64 (!io !try)
+    (let* ((base (st-shard-yml))
+           (audio (st-dw-yml (st-dedup-yml base) nil))
+           (dw (st-dw-yml base t))
+           (both (st-dw-yml (st-dedup-yml base) t))
+           (mk (st-suite-makefile t)) (dw-mk (st-suite-makefile nil))
+           (f0 (st-assert (and (null (st-suite-audit dw-mk dw nil)) (null (st-suite-audit mk audio t))
+                               (null (st-suite-audit mk both t))) "DW, audio/media, and combined workflow states pass" 0))
+           (suffix "--exclude audio_rt --exclude dw")
+           (args "test-lib run needs one PKG_TEST_ARGS")
+           (exclusions (list (list suffix "--exclude audio_rt" "all shards must exclude dw or none may")
+                         (list suffix "--exclude dw" args) (list suffix "--exclude audio_rt --exclude pkg" args)
+                         (list suffix "--exclude audio_rt --exclude dw --exclude dw" args)
+                         (list suffix "--exclude audio_rt --exclude audio_rt" args)
+                         (list suffix "--exclude dw --exclude audio_rt" args)
+                         (list suffix "--exclude=audio_rt --exclude dw" "with --exclude outside the allowed test-lib PKG_TEST_ARGS")
+                         (list "PKG_TEST_HAL=1 PKG_TEST_ARGS=" "PKG_TEST_HAL=1 PKG_TEST_EXTRA=\"--shard 0 3 --exclude dw\" PKG_TEST_ARGS="
+                           "with --exclude outside the allowed test-lib PKG_TEST_ARGS")
+                         (list (cat suffix "\"; then FAILED+=(\"x") (cat suffix "\"; then FAILED+=(\"--exclude")
+                           "with --exclude outside the allowed test-lib PKG_TEST_ARGS")
+                         (list "# Tools" "# Tools --exclude dw" "with --exclude outside the allowed test-lib PKG_TEST_ARGS")
+                         (list (st-sum "linux-domain-suites") (st-sum "other")
+                           "test-audio-rt coverage requires linux-domain-suites in the active ci-summary rollup")))
+           (f1 (st-suite-faults exclusions mk both t nil f0))
+           (steps (append (st-covering-run-faults both "test-dw" "make test-dw" "dw" "DW_TEST_JOBS=1")
+                          (append (st-covering-run-faults both "test-audio-rt" "make test-audio-rt AUDIO_RT_TEST_JOBS=4" "audio" "AUDIO_RT_TEST_EXTRA=1")
+                            (st-covering-run-faults both "test-lib"
+                              (cat "ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS=\"--shard 0 3 " suffix "\"")
+                              "x" "PKG_TEST_FAST=1"))))
+           (f2 (st-suite-faults steps mk both t nil f1))
+           (recipes (append (st-covering-recipe-faults "test-dw" "./tests/run_pkg_test.aln --jobs \"$(DW_JOBS)\" dw"
+                             '("--fast" "--shard 0 2" "--exclude dw_codec" "$(PKG_TEST_ARGS)"))
+                      (append (st-covering-recipe-faults "test-audio-rt"
+                               "tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)" '("--filter f32" "--fast"))
+                        (st-covering-recipe-faults "test-lib" "./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) $(PKG_TEST_SECTIONS)"
+                          '("--fast" "semver")))))
+           (f3 (st-suite-faults recipes mk both t t f2))
+           (f4 (st-suite-faults '(("PKG_TEST_LIST_CHECKS=1" "PKG_TEST_FAST=1" "test-dw recipe must run the full suite unconditionally")
+                                  ("$(PKG_TEST_ARGS) $(PKG_TEST_SECTIONS)" "semver" "test-lib recipe must run the full suite unconditionally")
+                                  ("$(DW_JOBS_GUARD)" "exit 0" "test-dw recipe must run the full suite unconditionally"))
+                   mk both t t f3))
+           (count (fx+ 4 (fx+ (len exclusions) (fx+ (len steps) (len recipes))))))
+      (if (fx= f4 0)
+        (print (cat "[PASS] ci_coverage covering-suite self-test: " (str count) " checks passed (DW, audio_rt, media)"))
+        (print-err (cat "[FAIL] ci_coverage covering-suite self-test: " (str f4) " failure(s)")))
+      f4))
 
   ;; Plant each fault of `faults` in the valid fixture `yml`. The pin alone must report it, in either copy, and the pin that
   ;; the error gives must accept the new job.
@@ -2452,18 +2706,19 @@
            (f2h (st-assert (null (st-shard-audit noted noted)) "YAML comments with an expression pass outside the pinned job" f2g))
            (pin-faults (st-pin-faults))
            (n-faults (fx+ (fx+ (len faults) (len hidden)) (len pin-faults)))
-           (dedup (st-dedup-yml yml))
-           (f2i (st-assert (null (st-dedup-audit dedup)) "strict deduplicated shards and one audio run pass" f2h))
-           (f2j (st-assert (any-contains-p (st-dedup-audit (st-swap dedup "ALIEN_STRICT_CI=1 " ""))
+           (dedup (st-dw-yml (st-dedup-yml yml) nil))
+           (mk (st-suite-makefile t))
+           (f2i (st-assert (null (st-suite-audit mk dedup t)) "strict deduplicated shards and one audio run pass" f2h))
+           (f2j (st-assert (any-contains-p (st-suite-audit mk (st-swap dedup "ALIEN_STRICT_CI=1 " "") t)
                                            "must set ALIEN_STRICT_CI=1 once")
                            "one shard without strict CI fails after deduplication" f2i))
-           (f2k (st-assert (any-contains-p (st-dedup-audit (st-swap dedup "--exclude audio_rt" "--exclude audio_rt --exclude pkg"))
+           (f2k (st-assert (any-contains-p (st-suite-audit mk (st-swap dedup "--exclude audio_rt" "--exclude audio_rt --exclude pkg") t)
                                            "test-lib run needs one PKG_TEST_ARGS")
                            "a second exclusion fails after deduplication" f2j))
-           (f2l (st-assert (any-contains-p (st-dedup-audit (st-swap dedup "AUDIO_RT_TEST_JOBS=4" "AUDIO_RT_TEST_JOBS=\"4 --filter f32_exact_test\""))
+           (f2l (st-assert (any-contains-p (st-suite-audit mk (st-swap dedup "AUDIO_RT_TEST_JOBS=4" "AUDIO_RT_TEST_JOBS=\"4 --filter f32_exact_test\"") t)
                                            "AUDIO_RT_TEST_JOBS once to a positive number")
                            "a filter hidden in audio jobs fails" f2k))
-           (f2m (st-assert (any-contains-p (st-dedup-audit (st-swap dedup "AUDIO_RT_TEST_JOBS=4" "AUDIO_RT_TEST_JOBS=65"))
+           (f2m (st-assert (any-contains-p (st-suite-audit mk (st-swap dedup "AUDIO_RT_TEST_JOBS=4" "AUDIO_RT_TEST_JOBS=65") t)
                                            "AUDIO_RT_TEST_JOBS once to a positive number")
                            "audio jobs above 64 fail" f2l))
            (f3 (st-pin-fault-loop pin-faults yml (st-shard-fault-loop faults yml f2m))))
