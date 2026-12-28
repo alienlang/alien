@@ -1,0 +1,1339 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist
+;;; tests/ml/rt_aln/dist_nccl_core_test.aln -- Multi-rank tests of the distributed runtime on a pure mock driver.
+;;;
+;;; Every rank runs the real dispatcher against one shared board: NCCL calls that meet there, TCP streams and shared
+;;; memory. A rank that has to wait stops with return-val and is run again later. The results of operations that saw the
+;;; board are logged, so a rerun repeats them exactly and continues where it stopped. When no rank can move, the clock
+;;; jumps, which is how timeouts are reached. Kernels are emulated from the parameters the runtime passes them.
+;;;
+;;; The driver raises, which fails the test, on an operation it does not know, a wrong argument count, an optional operation
+;;; the rank does not have, and a handle or address that is zero, already released, out of range or of another kind.
+
+(import dist_nccl_core :as d)
+(import dist_nccl_plan :as p)
+(import dist_nccl_host :as h)
+
+;;; ---- Paged memory ----
+
+;; Memory is a map of 1 MiB pages, each a string that grows as it is written.
+(def- page-size () -> i64 1048576)
+(def- zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+(def- page-get ((pg str) (o i64) (n i64)) -> str
+  (let ((k (len pg)))
+    (cond ((fx>= k (fx+ o n)) (sub pg o (fx+ o n)))
+          ((fx<= k o) (zeros n))
+          (t (cat (sub pg o k) (zeros (fx- (fx+ o n) k)))))))
+(def- mem-get ((m map) (a i64) (n i64)) -> str
+  (let* ((o (fxmod a (page-size))) (k (fx- (page-size) o)) (pg (get-or m (fx/ a (page-size)) "")))
+    (if (fx<= n k) (page-get pg o n) (cat (page-get pg o k) (mem-get m (fx+ a k) (fx- n k))))))
+(def- page-put ((pg str) (o i64) (b str)) -> str
+  (let* ((e (fx+ o (len b))) (head (page-get pg 0 o)) (tail (if (fx> (len pg) e) (sub pg e (len pg)) ""))) (cat head b tail)))
+(def- mem-put ((m map) (a i64) (b str)) -> map
+  (let* ((o (fxmod a (page-size))) (k (fx- (page-size) o)) (i (fx/ a (page-size))))
+    (if (fx<= (len b) k)
+      (put m i (page-put (get-or m i "") o b))
+      (mem-put (put m i (page-put (get-or m i "") o (sub b 0 k))) (fx+ a k) (sub b k (len b))))))
+
+;;; ---- Shared board ----
+
+;; Board keys are symbols and lists alike, so updates go through an untyped helper.
+(def- bput ((b any) (k any) (v any)) -> any (put b k v))
+(def- bget ((b any) (k any) (dflt any)) -> any (get-or b k dflt))
+(def- bget1 ((b any) (k any)) -> any (get b k))
+(def- bhas ((b any) (k any)) -> bool (has b k))
+
+;; Addresses from here up are shared segments.
+(def- shm-base () -> i64 4398046511104)
+;; Runs f on the board as this rank's next logged operation. f takes the board and whether time ran out since the first try. It
+;; returns (value . board), or nil to wait for other ranks.
+(def- shared ((rt map) (f any)) -> any
+  (let* ((k (get rt ':ops)) (log (get rt ':log)) (jumps (bget (get rt ':board) ':jumps 0)))
+    (if (bhas log k)
+      (cons (bget1 log k) (put rt ':ops (fx+ k 1)))
+      (let ((r (f (get rt ':board) (fx> jumps (bget log (list k) jumps)))))
+        (if (null r)
+          (return-val (vec 'blocked (get rt ':board) (if (bhas log (list k)) log (bput log (list k) jumps)) (car (get rt ':trace))))
+          (cons (car r) (put (put (put rt ':board (cdr r)) ':log (bput log k (car r))) ':ops (fx+ k 1))))))))
+;; Like shared, but g first changes the board even when the operation then has to wait.
+(def- shared2 ((rt map) (g any) (f any)) -> any
+  (if (bhas (get rt ':log) (get rt ':ops)) (shared rt f) (shared (put rt ':board (g (get rt ':board))) f)))
+
+
+;;; ---- Live handles and memory ----
+
+(def- refuse ((why str) (x any)) -> any (error (cat "mock driver: " why " " (clip x))))
+;; Live streams, events, modules, functions and opened peer memory by handle.
+(def- hold ((rt map) (h any) (kind sym)) -> map (put rt ':objs (put (get rt ':objs) h kind)))
+(def- let-go ((rt map) (h any)) -> map (put rt ':objs (del (get rt ':objs) h)))
+;; Every page of a live allocation maps to its #(address bytes kind).
+(def- cover ((m map) (i i64) (e i64) (v any)) -> map (if (fx> i e) m (cover (put m i v) (fx+ i 1) e v)))
+(def- uncover ((m map) (i i64) (e i64)) -> map (if (fx> i e) m (uncover (del m i) (fx+ i 1) e)))
+(def- block-of ((rt map) (a i64)) -> any (get (get rt ':blocks) (fx/ a (page-size))))
+(def- release-block ((rt map) (a i64) (kind sym)) -> map
+  (let ((b (block-of rt a)))
+    (if (and (vecp b) (fx= (at b 0) a) (eq (at b 2) kind))
+      (put rt ':blocks (uncover (get rt ':blocks) (fx/ a (page-size)) (fx/ (fx+ a (at b 1)) (page-size))))
+      (refuse (cat "releases what is not live " (format-sexp kind) " memory:") a))))
+;; First address of the shared segment around a.
+(def- segment-of ((a i64)) -> i64 (fx- a (fxmod a 1099511627776)))
+;; Raises unless [a, a+n) lies in one live allocation or mapping.
+(def- in-memory ((rt map) (a i64) (n i64)) -> bool
+  (let* ((shm (fx>= a (shm-base))) (base (if shm (segment-of a) 0)) (b (cond (shm (get (get rt ':maps) base)) ((fx> a 0) (block-of rt a)) (t nil))))
+    (cond ((null b) (refuse "address is not live:" a))
+          ((fx> (fx+ a n) (if shm (fx+ base b) (fx+ (at b 0) (at b 1)))) (refuse "access past the end of a block:" (list a n)))
+          (t t))))
+
+(def- read-mem ((rt map) (a i64) (n i64)) -> any
+  (cond ((fx= n 0) (cons "" rt))
+        ((not (in-memory rt a n)) nil)
+        ((fx>= a (shm-base)) (shared rt (lambda (b _late) (cons (mem-get (bget1 b ':shm) a n) b))))
+        (t (cons (mem-get (get rt ':mem) a n) rt))))
+(def- write-mem ((rt map) (a i64) (s str)) -> any
+  (cond ((fx= (len s) 0) (cons t rt))
+        ((not (in-memory rt a (len s))) nil)
+        ((fx>= a (shm-base)) (shared rt (lambda (b _late) (cons t (bput b ':shm (mem-put (bget1 b ':shm) a s))))))
+        (t (cons t (put rt ':mem (mem-put (get rt ':mem) a s))))))
+(def- copy-mem ((rt map) (dst i64) (src i64) (n i64)) -> map
+  (let ((r (read-mem rt src n))) (cdr (write-mem (cdr r) dst (car r)))))
+
+;;; ---- Bookkeeping ----
+
+(def- bump ((rt map) (k any)) -> map (put rt k (fx+ 1 (get-or rt k 0))))
+(def- fresh ((rt map) (n i64) (kind sym)) -> any
+  (let* ((a (get rt ':next)) (i (fx/ a (page-size))) (e (fx+ i (fx/ n (page-size)))))
+    (cons a (put (put rt ':next (fx* (page-size) (fx+ e 1))) ':blocks (cover (get rt ':blocks) i e (vec a n kind))))))
+(def- note ((rt map) (what any)) -> map (put rt ':trace (cons what (get rt ':trace))))
+;; The result code a test injects for op, given as (op . code) or (op code skip) to spare the first calls.
+(def- injected ((rt map) (op sym)) -> any
+  (let ((x (get (get rt ':fail) op)))
+    (cond ((null x) (cons 0 rt))
+          ((not (pairp x)) (cons x rt))
+          ((fx> (cadr x) 0) (cons 0 (put rt ':fail (put (get rt ':fail) op (list (car x) (fx- (cadr x) 1))))))
+          (t (cons (car x) rt)))))
+
+(def- m-tensor ((op sym) (a any) (rt map)) -> any
+  (let ((slots (get rt ':slots)))
+    (case op
+      ((lookup) (cons (get slots (car a)) rt))
+      ((mmap?) (cons (= (car a) 77) rt))
+      ((free) (cons t (put (release-block (note rt (list 'free (car a))) (loose (d/slot-ptr (get slots (car a)))) 'tensor) ':slots (del slots (car a)))))
+      (else
+       (let ((f (injected rt 'alloc)))
+         (if (not (fx= (car f) 0))
+           (cons "mock allocator is empty" (cdr f))
+           (let* ((x (fresh (cdr f) (fx* (cadr a) (p/dtype-size (car a))) 'tensor)) (h (get rt ':next-h)) (nb (fx* (cadr a) (p/dtype-size (car a)))))
+             (cons (d/make-slot h (car a) (cadr a) nb (get rt ':cuda) (car x) nil nil nil)
+                   (put (put (cdr x) ':slots (put slots h (d/make-slot h (car a) (cadr a) nb (get rt ':cuda) (car x) nil nil nil))) ':next-h (fx+ h 1))))))))))
+
+;;; ---- NCCL ----
+
+(def- join-ranks ((m map) (r i64) (w i64) (acc (list str))) -> any
+  (cond ((fx= r w) (reverse acc)) ((has m r) (join-ranks m (fx+ r 1) w (cons (get m r) acc))) (t nil)))
+;; A peer that never came leaves the stream busy until the communicator is aborted. When a peer aborted it, NCCL also
+;; reports a remote error.
+(def- hung ((r any) (stand-in any)) -> any
+  (case (car r) ((hung) (cons stand-in (put (cdr r) ':busy 600))) ((dead) (cons stand-in (put (put (cdr r) ':busy 600) ':async 6))) (else r)))
+(def- copies ((x any) (n i64) (acc (list any))) -> (list any) (if (fx= n 0) acc (copies x (fx- n 1) (cons x acc))))
+;; Posts this rank's bytes to the next collective of comm and waits for the others. Returns every rank's bytes.
+(def- meet ((rt0 map) (comm i64) (b str)) -> any
+  (let* ((cm (get (get rt0 ':comms) comm)) (n (get-or (get rt0 ':coll-n) comm 0)) (rt (put rt0 ':coll-n (put (get rt0 ':coll-n) comm (fx+ n 1))))
+         (key (list 'coll (car cm) n)))
+    (hung (shared2 rt (lambda (bd) (bput bd key (put (bget bd key (map)) (nth 2 cm) b)))
+                   (lambda (bd late) (let ((xs (join-ranks (bget1 bd key) 0 (cadr cm) nil))) (cond ((not (null xs)) (cons xs bd)) ((bhas bd (list 'dead (car cm))) (cons 'dead bd)) (late (cons 'hung bd)) (t nil)))))
+          (copies b (cadr cm) nil))))
+(def- nccl-size ((ty i64)) -> i64 (case ty ((1 0) 1) ((2 3 7) 4) ((4 5 8) 8) (else 2)))
+(def- nccl-dt ((ty i64)) -> i64 (case ty (7 0) (8 1) (2 2) (4 4) (6 7) (9 8) (else 9)))
+(def- fold-ranks ((xs (list str)) (dt i64) (op i64)) -> str
+  (if (null (cdr xs)) (car xs) (fold-ranks (cons (h/reduce-bytes (car xs) (cadr xs) dt op) (cddr xs)) dt op)))
+(def- map-list ((f any) (xs (list any)) (acc (list any))) -> (list any) (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (f (car xs)) acc))))
+;; nop 0 sum, 2 max, 4 mean.
+(def- reduce-ranks ((xs (list str)) (ty i64) (nop i64)) -> str
+  (let* ((dt (nccl-dt ty)) (w (length xs)) (half (or (fx= dt 7) (fx= dt 8))) (mean (fx= nop 4)) (op (if (fx= nop 2) 2 0)))
+    (cond (half (let* ((ys (map-list (lambda (s) (h/widen-half s (fx= dt 8))) xs nil)) (zs (if mean (map-list (lambda (s) (h/premul-mean s 0 w)) ys nil) ys)))
+                  (h/narrow-half (fold-ranks zs 0 op) (fx= dt 8))))
+          (mean (h/mean-ints (fold-ranks (map-list (lambda (s) (h/premul-mean s dt w)) xs nil) dt 0) dt w))
+          (t (fold-ranks xs dt op)))))
+(def- comm-rank ((rt map) (comm i64)) -> i64 (nth 2 (get (get rt ':comms) comm)))
+;; The k-th message between two ranks of a communicator.
+(def- pair-key ((rt map) (comm i64) (src i64) (dst i64) (sent bool)) -> any
+  (let ((c (get (get rt ':comms) comm))) (list 'p2p (car c) src dst (get-or (get rt ':pair-n) (list comm src dst sent) 0))))
+(def- pair-next ((rt map) (comm i64) (src i64) (dst i64) (sent bool)) -> map
+  (let ((k (list comm src dst sent))) (put rt ':pair-n (put (get rt ':pair-n) k (fx+ 1 (get-or (get rt ':pair-n) k 0))))))
+
+(def- receive ((rt map) (a any)) -> map
+  (let* ((comm (nth 4 a)) (me (comm-rank rt comm)) (key (pair-key rt comm (nth 3 a) me nil))
+         (r (hung (shared (pair-next rt comm (nth 3 a) me nil) (lambda (b late) (cond ((bhas b key) (cons (bget1 b key) b)) ((bhas b (list 'dead (cadr key))) (cons 'dead b)) (late (cons 'hung b)) (t nil)))) "")))
+    (cdr (write-mem (cdr r) (car a) (car r)))))
+;; Receives of a group only need their sends by the time the group ends.
+(def- receive-all ((rt map) (xs (list any))) -> map (if (null xs) rt (receive-all (receive rt (car xs)) (cdr xs))))
+(def- m-nccl-run ((op sym) (a any) (rt map)) -> any
+  (case op
+    ((load) (cons (if (equal (car a) "missing.so") "no such file" (get rt ':nccl-syms)) rt))
+    ((version) (cons (cons 0 22203) rt))
+    ((unique-id)
+     (let ((r (shared rt (lambda (b _late) (let ((n (bget b ':uid 1))) (cons (cat "uid" (str n) (zeros (fx- 125 (len (str n))))) (bput b ':uid (fx+ n 1)))))))) (cons (cons 0 (car r)) (cdr r))))
+    ((comm-init) (let ((c (get rt ':next-comm))) (cons (cons 0 c) (put (put rt ':comms (put (get rt ':comms) c (list (cadr a) (car a) (nth 2 a)))) ':next-comm (fx+ c 1)))))
+    ((async-error) (cons (cons 0 (get-or rt ':async 0)) rt))
+    ((all-gather)
+     (let* ((n (fx* (nth 2 a) (nccl-size (nth 3 a)))) (x (read-mem rt (car a) n)) (r (meet (cdr x) (nth 4 a) (car x)))) (cons 0 (cdr (write-mem (cdr r) (cadr a) (bytes-concat (car r)))))))
+    ((all-reduce)
+     (let* ((n (fx* (nth 2 a) (nccl-size (nth 3 a)))) (x (read-mem rt (car a) n)) (r (meet (cdr x) (nth 5 a) (car x))))
+       (cons 0 (cdr (write-mem (cdr r) (cadr a) (reduce-ranks (car r) (nth 3 a) (nth 4 a)))))))
+    ((reduce-scatter)
+     (let* ((n (fx* (nth 2 a) (nccl-size (nth 3 a)))) (w (cadr (get (get rt ':comms) (nth 5 a)))) (me (comm-rank rt (nth 5 a))) (x (read-mem rt (car a) (fx* n w))) (r (meet (cdr x) (nth 5 a) (car x))))
+       (cons 0 (cdr (write-mem (cdr r) (cadr a) (sub (reduce-ranks (car r) (nth 3 a) (nth 4 a)) (fx* n me) (fx* n (fx+ me 1))))))))
+    ((broadcast)
+     (let* ((n (fx* (nth 2 a) (nccl-size (nth 3 a)))) (x (read-mem rt (car a) n)) (r (meet (cdr x) (nth 5 a) (car x)))) (cons 0 (cdr (write-mem (cdr r) (cadr a) (nth (nth 4 a) (car r)))))))
+    ((reduce)
+     (let* ((n (fx* (nth 2 a) (nccl-size (nth 3 a)))) (x (read-mem rt (car a) n)) (r (meet (cdr x) (nth 6 a) (car x))))
+       (cons 0 (if (fx= (nth 5 a) (comm-rank rt (nth 6 a))) (cdr (write-mem (cdr r) (cadr a) (reduce-ranks (car r) (nth 3 a) (nth 4 a)))) (cdr r)))))
+    ((send)
+     (let* ((comm (nth 4 a)) (me (comm-rank rt comm)) (x (read-mem rt (car a) (fx* (cadr a) (nccl-size (nth 2 a))))) (key (pair-key rt comm me (nth 3 a) t)))
+       (cons 0 (cdr (shared (pair-next (cdr x) comm me (nth 3 a) t) (lambda (b _late) (cons t (bput b key (car x)))))))))
+    ((recv) (if (null (get rt ':grp)) (cons 0 (receive rt a)) (cons 0 (put rt ':grp (cons a (get rt ':grp))))))
+    ((group-start) (if (null (get rt ':grp)) (cons 0 (put rt ':grp '(open))) (refuse "nested group" op)))
+    ((group-end) (cons 0 (receive-all (put rt ':grp nil) (cdr (reverse (if (null (get rt ':grp)) (refuse "no open group" op) (get rt ':grp)))))))
+    ((comm-abort)
+     (let* ((uid (car (get (get rt ':comms) (car a)))) (r (shared rt (lambda (b _late) (cons t (bput b (list 'dead uid) t))))))
+       (cons 0 (put (put (put (cdr r) ':busy 0) ':async 0) ':comms (del (get rt ':comms) (car a))))))
+    ((comm-destroy) (cons 0 (put rt ':comms (del (get rt ':comms) (car a)))))
+    ((unload) (cons 0 rt))
+    (else (refuse "unknown nccl operation" op))))
+(def- m-nccl ((op sym) (a any) (rt map)) -> any
+  (let ((f (injected (note rt (cons op a)) op)))
+    (if (fx= (car f) 0) (m-nccl-run op a (cdr f)) (cons (if (member op '(unique-id comm-init version)) (cons (car f) 0) (car f)) (cdr f)))))
+
+;;; ---- CUDA ----
+
+;; Addresses fit a fixnum here, although the runtime types them as wider integers.
+(def- loose ((x any)) -> any x)
+(def- word ((s str) (i i64)) -> any (bytes-u64-at s (fx* 8 i)))
+(def- u32p ((xs any) (i i64)) -> i64 (int (mod (nth i xs) 4294967296)))
+;; The device-side check: no result is written unless every gathered header agrees with this rank's.
+(def- gate-loop ((s str) (o i64) (r i64) (st i64) (offs (list i64))) -> bool
+  (or (null offs) (and (fx= (bytes-u32-at s (fx+ (fx* r st) (car offs))) (bytes-u32-at s (fx+ (fx* o st) (car offs)))) (gate-loop s o r st (cdr offs)))))
+(def- gate ((s str) (j i64) (r i64) (w i64) (st i64)) -> bool
+  (or (fx= j w) (and (gate-loop s j r st (quote (0 8 12 16 20 24 28 32 36 40 44 48 52 56 68 72 76))) (gate s (fx+ j 1) r w st))))
+(def- blocks ((s str) (o i64) (n i64) (st i64) (j i64) (w i64) (acc (list str))) -> (list str)
+  (if (fx= j w) (reverse acc) (blocks s o n st (fx+ j 1) w (cons (sub s (fx+ o (fx* j st)) (fx+ (fx+ o (fx* j st)) n)) acc))))
+(def- k-reduce ((rt map) (nm str) (a any)) -> map
+  (let* ((st (nth 2 a)) (w (nth 3 a)) (n (nth 4 a)) (op (nth 5 a)) (x (read-mem rt (nth 8 a) (fx* st w))) (s (car x))
+         (ty (cond ((equal nm "alien_fx_reduce_f32") 7) ((equal nm "alien_fx_reduce_f64") 8) ((equal nm "alien_fx_reduce_i32") 2) ((equal nm "alien_fx_reduce_i64") 4) (t (if (fx= (nth 6 a) 1) 9 6))))
+         (xs (blocks s 128 (fx* n (nccl-size ty)) st 0 w nil))
+         (r1 (if (gate s 0 (nth 10 a) w st) (cdr (write-mem (cdr x) (car a) (reduce-ranks xs ty (p/redop-nccl op)))) (cdr x))))
+    (if (= (nth 9 a) 0) r1 (cdr (write-mem r1 (nth 9 a) (bytes-concat (blocks s 0 128 st 0 w nil)))))))
+(def- k-pick ((rt map) (a any)) -> map
+  (let* ((st (nth 2 a)) (w (nth 3 a)) (x (read-mem rt (nth 5 a) (fx* st w)))) (cdr (write-mem (cdr x) (nth 6 a) (bytes-concat (blocks (car x) 0 128 st 0 w nil))))))
+(def- k-audit ((rt map) (a any)) -> map
+  (let* ((w (cadr a)) (r (nth 2 a)) (x (read-mem rt (car a) (fx* 128 w))) (s (car x)) (u (lambda (j o) (bytes-u32-at s (fx+ (fx* 128 j) o)))) (q (lambda (j) (bytes-u64-at s (fx+ (fx* 128 j) 72))))
+         (bad (first-bad u q r 0 w)))
+    (if (fx< bad 0)
+      (cdr x)
+      (cdr (write-mem (cdr x) (nth 3 a) (cat (bytes-u32 (fx+ bad 1)) (bytes-u32 (nth 4 a)) (bytes-u32 (nth 5 a)) (bytes-u32 (u bad 68)) (bytes-u64 (q bad)) (bytes-u32 (u r 68)) (bytes-u32 0) (bytes-u64 (q r))))))))
+(def- first-bad ((u any) (q any) (r i64) (j i64) (w i64)) -> i64
+  (cond ((fx= j w) -1) ((or (not (fx= (u j 68) (u r 68))) (not (= (q j) (q r)))) j) (t (first-bad u q r (fx+ j 1) w))))
+(def- k-copy ((rt map) (tb i64) (i i64) (nd i64)) -> map
+  (if (fx= i nd)
+    rt
+    (let* ((x (read-mem rt (fx+ tb (fx* 32 i)) 32)) (s (car x)) (m (copy-mem (cdr x) (word s 0) (word s 1) (word s 2))))
+      (k-copy (if (= (word s 3) 0) m (cdr (write-mem m (fx+ (word s 0) (word s 2)) (zeros (word s 3))))) tb (fx+ i 1) nd))))
+;; The one-shot kernels meet on the board. Their unit count sits at a different place in each variant.
+(def- k-arena ((rt map) (nm str) (a any)) -> map
+  (let* ((gen (fx>= (string-find nm "generic" 0) 0)) (shm (fx>= (string-find nm "_shm_" 0) 0)) (bf (fx>= (string-find nm "bf16" 0) 0))
+         (ui (cond (shm 5) (gen 12) ((fx>= (string-find nm "_w2_" 0) 0) 6) (t 8))) (units (nth ui a)) (n (fx* units (if gen (if bf 2 4) 16)))
+         (op (if gen (nth (fx+ ui 3) a) 0)) (x (read-mem rt (car a) n)) (r (meet (cdr x) 1 (car x))))
+    (cdr (write-mem (cdr r) (cadr a) (reduce-ranks (car r) (if bf 9 7) (p/redop-nccl op))))))
+(def- run-kernel ((rt map) (nm str) (gy i64) (a any)) -> map
+  (cond
+    ((equal nm "alien_fx_stage")
+     (let* ((hd (bytes-concat (map-list (lambda (v) (bytes-u64 v)) (cddr (cdr a)) nil))) (r (cdr (write-mem rt (car a) hd)))) (if (= (nth 2 a) 0) r (copy-mem r (fx+ (car a) 128) (cadr a) (nth 2 a)))))
+    ((fx>= (string-find nm "alien_fx_reduce" 0) 0) (k-reduce rt nm a))
+    ((equal nm "alien_fx_pick") (k-pick rt a))
+    ((equal nm "alien_fx_audit") (k-audit rt a))
+    ((equal nm "alien_multi_copy") (k-copy rt (car a) 0 gy))
+    ((equal nm "alien_dist_f32_to_bf16") (let ((x (read-mem rt (car a) (fx* 4 (nth 2 a))))) (cdr (write-mem (cdr x) (cadr a) (h/narrow-half (car x) t)))))
+    ((equal nm "alien_dist_bf16_to_f32") (let ((x (read-mem rt (car a) (fx* 2 (nth 2 a))))) (cdr (write-mem (cdr x) (cadr a) (h/widen-half (car x) t)))))
+    ((fx>= (string-find nm "rmsnorm" 0) 0) rt)
+    (t (k-arena rt nm a))))
+
+(def- handle ((rt map) (kind sym)) -> any (let ((n (get rt ':next-obj))) (cons (cons 0 n) (hold (put rt ':next-obj (fx+ n 1)) n kind))))
+;; Entry points of each module the kernel emitters provide.
+(def- kernels () -> (list any)
+  '((fx "alien_fx_reduce_f32" "alien_fx_reduce_f64" "alien_fx_reduce_half" "alien_fx_reduce_i32" "alien_fx_reduce_i64" "alien_fx_stage" "alien_fx_pick" "alien_fx_audit")
+    (p2p-ar "alien_p2p_ar_shm_f32_w2_v4" "alien_p2p_ar_shm_f32_w4_v4" "alien_p2p_ar_shm_bf16_w2_v4" "alien_p2p_ar_shm_bf16_w4_v4" "alien_p2p_ar_shm_f32_generic" "alien_p2p_ar_shm_bf16_generic"
+      "alien_p2p_ar_f32_w2_v4" "alien_p2p_ar_f32_w4_v4" "alien_p2p_ar_bf16_w2_v4" "alien_p2p_ar_bf16_w4_v4" "alien_p2p_ar_f32_generic" "alien_p2p_ar_bf16_generic")
+    (p2p-rmsnorm "alien_p2p_ar_rmsnorm_bf16_w2_v4") (bf16-cast "alien_dist_f32_to_bf16" "alien_dist_bf16_to_f32") (multi-copy "alien_multi_copy")))
+(def- entry-of ((xs (list any)) (k sym)) -> any (cond ((null xs) nil) ((eq (caar xs) k) (cdar xs)) (t (entry-of (cdr xs) k))))
+(def- m-cuda-run ((op sym) (a any) (rt map)) -> any
+  (case op
+    ((capture-state) (cons (cond ((get rt ':capture-fault) -1) ((get rt ':capturing) 1) (t 0)) rt))
+    ((stream-query event-query) (cons (get-or rt ':busy 0) rt))
+    ((stream-create stream-create-prio) (handle rt 'stream))
+    ((event-create) (handle rt 'event))
+    ((stream-destroy event-destroy ipc-close) (cons 0 (let-go rt (car a))))
+    ((prio-range) (cons (cons 0 (cons 0 -5)) rt))
+    ((mem-alloc graph-alloc host-alloc) (let ((x (fresh rt (car a) (case op ((mem-alloc) 'device) ((graph-alloc) 'graph) (else 'pinned))))) (cons (cons 0 (car x)) (cdr x))))
+    ((mem-free) (cons 0 (release-block rt (car a) 'device)))
+    ((host-free) (cons 0 (release-block rt (car a) 'pinned)))
+    ((host-register) (if (has (get rt ':regs) (car a)) (refuse "registered twice:" (car a)) (cons 0 (put rt ':regs (put (get rt ':regs) (car a) (cadr a))))))
+    ((host-unregister) (if (has (get rt ':regs) (car a)) (cons 0 (put rt ':regs (del (get rt ':regs) (car a)))) (refuse "not registered:" (car a))))
+    ((host-devptr) (cons (cons 0 (car a)) rt))
+    ((memset-d32) (cons 0 (cdr (write-mem rt (car a) (bytes-concat (fill-u32 (cadr a) (nth 2 a) nil))))))
+    ((htod htod-ordered) (cons 0 (cdr (write-mem rt (car a) (cadr a)))))
+    ((dtoh) (let ((x (read-mem rt (car a) (cadr a)))) (cons (cons 0 (car x)) (cdr x))))
+    ((htod-async dtoh-async dtod-async dtod) (cons 0 (copy-mem rt (car a) (cadr a) (nth 2 a))))
+    ((write64) (cons 0 (cdr (write-mem rt (cadr a) (bytes-u64 (nth 2 a))))))
+    ((copy-2d) (cons 0 (copy-rows rt a 0)))
+    ((module-load)
+     (let ((x (handle rt 'module)) (fns (entry-of (kernels) (car a))))
+       (if (null fns) (refuse "unknown module" (car a)) (cons (car x) (put (note (cdr x) (list 'module (car a))) ':mods (put (get rt ':mods) (cdar x) fns))))))
+    ((module-fn)
+     (let ((x (handle rt 'function)))
+       (if (null (member (cadr a) (get (get rt ':mods) (car a)))) (refuse "unknown entry point" (cadr a)) (cons (car x) (put (cdr x) ':fns (put (get rt ':fns) (cdar x) (cadr a)))))))
+    ((module-unload) (cons 0 (let-go rt (car a))))
+    ((launch) (if (fx< (min-of (list-part a 1 7)) 1) (refuse "empty launch" a) nil)
+     (let ((nm (get (get rt ':fns) (car a)))) (cons 0 (run-kernel (note rt (list 'kernel nm (cadr a) (nth 2 a) (nth 4 a))) nm (nth 2 a) (nth 8 a)))))
+    ((device-get) (cons (cons 0 (fx+ 10 (car a))) rt))
+    ((can-access) (cons (cons 0 (get-or rt ':peer-access 1)) rt))
+    ((p2p-attr) (cons (cons 0 (get-or rt ':native 1)) rt))
+    ((ipc-get) (cons (cons 0 (cat (bytes-u64 (car a)) (zeros 56))) rt))
+    ((ipc-open) (if (fx= (len (car a)) 64) (let ((q (fx+ 500 (int (bytes-u64-at (car a) 0))))) (cons (cons 0 q) (hold rt q 'peer-memory))) (refuse "bad handle bytes" (len (car a)))))
+    ((pci-bus-id) (cons "0000:3B:00.0" rt))
+    ((relaxed-capture) (cons t rt))
+    ((sync set-ctx stream-sync event-sync stream-wait-event event-record graph-pin) (cons 0 rt))
+    (else (refuse "unknown cuda operation" op))))
+(def- min-of ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (let ((m (min-of (cdr xs)))) (if (fx< (car xs) m) (car xs) m))))
+(def- list-part ((xs (list any)) (i i64) (n i64)) -> (list any) (sub-list xs i (fx+ i (fx- n 1))))
+(def- fill-u32 ((v int) (n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (fill-u32 v (fx- n 1) (cons (bytes-u32 v) acc))))
+(def- copy-rows ((rt map) (a any) (j i64)) -> map
+  (if (fx= j (nth 5 a)) rt (copy-rows (copy-mem rt (fx+ (car a) (fx* j (cadr a))) (fx+ (nth 2 a) (fx* j (nth 3 a))) (nth 4 a)) a (fx+ j 1))))
+(def- m-cuda ((op sym) (a any) (rt map)) -> any
+  (let* ((quiet (member op '(capture-state stream-query event-query launch module-load))) (f (injected (if (null quiet) (note rt (cons op a)) rt) op)))
+    (if (fx= (car f) 0)
+      (m-cuda-run op a (cdr f))
+      (cons (if (member op '(mem-alloc graph-alloc host-alloc host-devptr stream-create stream-create-prio event-create module-load module-fn device-get can-access p2p-attr ipc-get ipc-open dtoh prio-range))
+              (cons (car f) 0)
+              (car f))
+            (cdr f)))))
+
+;;; ---- Host and sockets ----
+
+;; Each call takes 20 ms. A board-wide deadlock adds an hour, which expires every timeout.
+(def- clock ((rt map)) -> any (let ((r (shared rt (lambda (b _late) (cons (fx* 3600000 (bget b ':jumps 0)) b))))) (cons (fx+ (car r) (fx* 20 (get (cdr r) ':ticks))) (bump (cdr r) ':ticks))))
+(def- take-bytes ((b any) (k any) (n i64)) -> any (let ((s (bget b k ""))) (if (fx<= (len s) n) (cons s (bput b k "")) (cons (sub s 0 n) (bput b k (sub s n (len s)))))))
+(def- fd-of ((rt map) (fd i64)) -> any (let ((x (get (get rt ':fds) fd))) (if (null x) (refuse "descriptor is not open:" fd) x)))
+(def- new-fd ((rt map) (v any)) -> any (let ((n (get rt ':next-fd))) (cons n (put (put rt ':fds (put (get rt ':fds) n v)) ':next-fd (fx+ n 1)))))
+(def- readable ((b any) (x any)) -> bool
+  (if (eq (car x) 'listen)
+    (not (null (bget1 b (list 'backlog (cadr x)))))
+    (or (fx> (len (bget b (nth 2 x) "")) 0) (bhas b (list 'closed (nth 2 x))))))
+;; Reports readiness per descriptor, waiting for other ranks when nothing is ready and time has not run out.
+(def- poll-events ((b any) (rt map) (fds any) (acc (list i64))) -> (list i64)
+  (if (null fds)
+    (reverse acc)
+    (let ((x (fd-of rt (caar fds))))
+      (poll-events b
+        rt
+        (cdr fds)
+        (cons
+          (cond
+            ((fx= (cadr (car fds)) 4) 4)
+            ((readable b x) 1)
+            (t 0))
+          acc)))))
+(def- all-idle ((xs (list i64))) -> bool (or (null xs) (and (fx= (car xs) 0) (all-idle (cdr xs)))))
+(def- m-poll ((rt map) (fds any)) -> any
+  (shared rt (lambda (b late) (let ((ev (poll-events b rt fds nil))) (cond ((not (all-idle ev)) (cons ev b)) (late (cons nil b)) (t nil))))))
+(def- m-connect ((rt map) (fd i64) (port i64)) -> any
+  (let* ((r
+           (shared rt
+             (lambda (b late)
+               (cond
+                 ((bhas b (list 'listening port))
+                  (let* ((n (bget b ':conn 0)) (k (list 'conn n))) (cons n (bput (bput b ':conn (fx+ n 1)) (list 'backlog port) (append (bget1 b (list 'backlog port)) (list n))))))
+                 (late (cons -1 b))
+                 (t nil))))))
+    (if (fx< (car r) 0) (cons 'fail (cdr r)) (cons 'ok (put (cdr r) ':fds (put (get rt ':fds) fd (list 'conn (list 'c2s (car r)) (list 's2c (car r)))))))))
+(def- shm-word ((b any) (ptr i64)) -> any (bytes-u64-at (mem-get (bget1 b ':shm) ptr 8) 0))
+(def- unchanged ((b any) (seen map) (ks (list any))) -> bool (or (null ks) (and (= (shm-word b (car ks)) (get seen (car ks))) (unchanged b seen (cdr ks)))))
+(def- m-host ((op sym) (a any) (rt map)) -> any
+  (case op
+    ((env) (cons (get (get rt ':env) (car a)) rt))
+    ((now-ms) (clock rt))
+    ((now-ns) (let ((r (clock rt))) (cons (fx* 1000000 (car r)) (cdr r))))
+    ((entropy) (cons (fx+ 4242 (get rt ':rank)) rt))
+    ((pid) (cons 99 rt))
+    ((cpu-count) (cons 32 rt))
+    ((malloc) (fresh rt (car a) 'heap))
+    ((free) (cons t (release-block rt (car a) 'heap)))
+    ((mem-read) (read-mem rt (car a) (cadr a)))
+    ((mem-write) (write-mem rt (car a) (cadr a)))
+    ((mem-zero) (write-mem rt (car a) (if (fx> (cadr a) (page-size)) "" (zeros (cadr a)))))
+    ((load-u32) (let ((x (read-mem rt (car a) 4))) (cons (bytes-u32-at (car x) 0) (cdr x))))
+    ((store-u32) (write-mem rt (car a) (bytes-u32 (cadr a))))
+    ((store-u64) (write-mem rt (car a) (bytes-u64 (cadr a))))
+    ((load-u64)
+     (if (fx< (car a) (shm-base))
+       (let ((x (read-mem rt (car a) 8))) (cons (bytes-u64-at (car x) 0) (cdr x)))
+       ;; Reading words again and again while none of them changes means spinning. After four such reads let other ranks run,
+       ;; and once time ran out keep running.
+       (let* ((ptr (car a)) (old (get-or rt ':spun (map))) (new (and (get rt ':tired) (not (has old ptr)))) (seen (if new (map) old)) (again (if new 0 (get-or rt ':again 0))) (free (or (fx< again 4) (get rt ':tired)))
+              (r (shared rt (lambda (b late) (let ((v (shm-word b ptr)) (still (unchanged b seen (map-keys seen))))
+                                               (cond ((or free (not (has seen ptr)) (not still)) (cons (vec v still nil) b)) (late (cons (vec v still t) b)) (t nil))))))
+              (x (car r)) (still (at x 1)))
+         (cons (at x 0) (map-merge (cdr r) (map ':tired (or (at x 2) (and still (not new) (get rt ':tired))) ':again (if still (if (has seen ptr) (fx+ again 1) again) 0) ':spun (put (if still seen (map)) ptr (at x 0))))))))
+    ((resolve) (cons (cond ((equal (car a) "nohost") (cons -2 nil)) ((and (fx= (nth 3 a) 4) (stringp (car a)) (fx< (string-find "0.0.0.0 127.0.0.1" (car a) 0) 0)) (cons -2 nil))
+                           (t (cons 0 (list (cons (if (fx= (nth 2 a) 10) 10 2) (cons (if (equal (car a) "0.0.0.0") (zeros 4) (bytes-u32 16777343)) (string-to-number (or-text (cadr a) "0")))))))) rt))
+    ((resolve-error) (cons "Name or service not known" rt))
+    ((error-text) (cons "Address already in use" rt))
+    ((socket) (if (and (get rt ':no-ipv6) (fx= (car a) 10)) (cons -97 rt) (new-fd (note rt (list 'socket (car a))) (list 'idle))))
+    ((bind-listen)
+     (let* ((want (cadr a)) (r (shared rt (lambda (b _late) (let ((pt (if (fx= want 0) (bget b ':port 40000) want))) (if (bhas b (list 'listening pt)) (cons -1 b) (cons pt (bput (bput b ':port (fx+ 1 (bget b ':port 40000))) (list 'listening pt) t))))))))
+       (if (fx< (car r) 0) (cons 98 (cdr r)) (cons 0 (put (cdr r) ':fds (put (get rt ':fds) (car a) (list 'listen (car r))))))))
+    ((sock-port) (cons (cadr (fd-of rt (car a))) rt))
+    ((accept)
+     (let* ((pt (cadr (fd-of rt (car a)))) (r (shared rt (lambda (b _late) (let ((q (bget1 b (list 'backlog pt)))) (cons (car q) (bput b (list 'backlog pt) (cdr q))))))))
+       (new-fd (cdr r) (list 'conn (list 's2c (car r)) (list 'c2s (car r))))))
+    ((connect) (m-connect rt (car a) (cadr a)))
+    ((poll) (if (and (get rt ':hangup) (fx= (cadr (caar a)) 4)) (cons (copies 12 (length (car a)) nil) rt) (m-poll rt (car a))))
+    ((send) (let* ((x (fd-of rt (car a))) (s (cadr a)) (o (nth 2 a)) (r (shared rt (lambda (b _late) (cons t (bput b (cadr x) (cat (bget b (cadr x) "") (sub s o (len s))))))))) (cons (fx- (len s) o) (cdr r))))
+    ((recv) (let ((x (fd-of rt (car a)))) (shared rt (lambda (b _late) (take-bytes b (nth 2 x) (cadr a))))))
+    ((close)
+      (let* ((x (fd-of rt (car a))) (up (put rt ':fds (del (get rt ':fds) (car a)))))
+        (cond
+          ((eq (car x) 'conn)
+           (shared up (lambda (b _late) (cons t (bput b (list 'closed (cadr x)) t)))))
+          ((eq (car x) 'listen)
+           (shared up (lambda (b _late) (cons t (del b (list 'listening (cadr x)))))))
+          (t (cons t up)))))
+    ((mmap) (let ((m (cadr (fd-of rt (car a))))) (cons m (put (note rt '(mmap)) ':maps (put (get rt ':maps) m (cadr a))))))
+    ((munmap)
+     (cond ((has (get rt ':regs) (car a)) (refuse "unmaps registered memory:" (car a)))
+           ((not (equal (get (get rt ':maps) (car a)) (cadr a))) (refuse "not mapped:" a))
+           (t (cons t (put (note rt (cons op a)) ':maps (del (get rt ':maps) (car a)))))))
+    ((shm-unlink warn defer) (cons t (note rt (cons op a))))
+    ((affinity) (cons '(0 1 2 3 4 5 6 7) rt))
+    ((read-file) (cons (if (fx>= (string-find (car a) "numa_node" 0) 0) "0\n" "0-3\n") rt))
+    ((fallocate) (cons (get-or rt ':fallocate 0) rt))
+    ((connect-result) (cons 0 rt))
+    ((sleep-us no-delay set-blocking bind-memory set-affinity) (cons t rt))
+    (else (refuse "unknown host operation" op))))
+(def- or-text ((s any) (dflt str)) -> str (if (stringp s) s dflt))
+
+;;; ---- Other runtime modules ----
+
+(def- m-peer ((op sym) (a any) (rt map)) -> any
+  (case op
+    ((graph-req os-req-bytes os-req-mask os-host os-req-two) (cons 0 rt))
+    ((os-pg-info) (cons " oneshot=0" rt))
+    ((prefer-p2p dma-ready model-group? streams-shared peer-busy) (cons (get (get rt ':peer) op) rt))
+    ((dma-reduce) (cons t rt))
+    ((channels-owned) (cons (not (get (get rt ':peer) 'foreign)) rt))
+    ((track-prepare) (cons 0 rt))
+    ((create-events) (let* ((x (handle rt 'event)) (y (handle (cdr x) 'event))) (cons (list (cdar x) (cdar y)) (cdr y))))
+    ((capture-allreduce capture-reducescatter capture-allgather capture-broadcast) (cons 555 (note rt (cons op a))))
+    ((graph-marks) (let* ((x (handle rt 'event)) (y (handle (cdr x) 'event))) (cons (cons (cdar x) (cdar y)) (cdr y))))
+    ((graph-reduce)
+     (let* ((n (fx* (nth 3 a) (nccl-size (nth 4 a)))) (x (read-mem (note rt (cons op a)) (cadr a) n)) (r (meet (cdr x) 1 (car x))))
+       (cons 0 (cdr (write-mem (cdr r) (nth 2 a) (reduce-ranks (car r) (nth 4 a) (p/redop-nccl (nth 6 a))))))))
+    ((graph-commit track-stream track-done drain-group) (cons t (note rt (cons op a))))
+    ((shm-create)
+     (let* ((nm (cat (car a) (str (cadr a)) "-" (str (nth 2 a)))) (r (shared rt (lambda (b _late) (let ((n (bget b ':seg 0))) (cons t (bput (bput b ':seg (fx+ n 1)) (list 'seg nm) (fx+ (shm-base) (fx* n 1099511627776)))))))))
+       (cons (vec (not (get (get rt ':peer) 'no-shm)) nm t) (cdr r))))
+    ((shm-open) (let ((r (shared rt (lambda (b _late) (cons (bget b (list 'seg (car a)) -1) b))))) (if (fx< (car r) 0) (cons -1 (cdr r)) (new-fd (cdr r) (list 'seg (car r))))))
+    ((shm-name-ok) (cons (string-eq-at (car a) 0 (cadr a)) rt))
+    ((os-after-exchange) (cons (if (get (get rt ':peer) 'no-one-shot) (p/fail "ERR_OOM" "one-shot setup failed") t) rt))
+    ((os-closing dma-ensure dma-closing rmsnorm-ready kvx-closing track-commit track-close sync-handle graph-prologue graph-mark capture-allreduce-ptr) (cons t rt))
+    (else (refuse "unknown peer operation" op))))
+
+;; Per area: (operation argument-count (index kind) ...). The kinds say which arguments must be live and of what sort. A
+;; client may name any handle, so only lookup takes a dead one.
+(def- contract () -> (list any)
+  '((tensor (lookup 1) (alloc 3) (free 1 (0 tensor)) (mmap? 1 (0 nonzero)))
+    (nccl (load 1) (unload 0) (version 0) (unique-id 0) (comm-init 3) (comm-destroy 1 (0 comm)) (comm-abort 1 (0 comm)) (async-error 1 (0 comm)) (all-reduce 7 (0 memory) (1 memory) (5 comm) (6 stream))
+      (all-gather 6 (0 memory) (1 memory) (4 comm) (5 stream)) (reduce-scatter 7 (0 memory) (1 memory) (5 comm) (6 stream)) (broadcast 7 (0 memory) (1 memory) (5 comm) (6 stream))
+      (reduce 8 (0 memory) (1 memory) (6 comm) (7 stream)) (send 6 (0 memory) (4 comm) (5 stream)) (recv 6 (0 memory) (4 comm) (5 stream)) (group-start 0) (group-end 0))
+    (cuda (capture-state 0) (sync 0) (set-ctx 0) (stream-query 1 (0 stream)) (stream-sync 1 (0 stream)) (stream-destroy 1 (0 stream)) (event-query 1 (0 event)) (event-sync 1 (0 event)) (event-destroy 1 (0 event))
+      (stream-wait-event 2 (0 stream) (1 event)) (event-record 2 (0 event) (1 stream)) (stream-create 1) (stream-create-prio 2) (event-create 1) (prio-range 0) (mem-alloc 1 (0 nonzero)) (graph-alloc 1 (0 nonzero))
+      (mem-free 1 (0 memory)) (graph-pin 3 (1 memory)) (memset-d32 4 (0 memory) (3 stream)) (htod 2 (0 memory)) (dtoh 2 (0 memory)) (htod-async 4 (0 memory) (1 memory) (3 stream)) (htod-ordered 3 (0 memory) (2 stream))
+      (pci-bus-id 1) (dtoh-async 4 (0 memory) (1 memory) (3 stream)) (dtod 3 (0 memory) (1 memory)) (dtod-async 4 (0 memory) (1 memory) (3 stream)) (write64 3 (0 stream) (1 memory))
+      (copy-2d 8 (0 memory) (2 memory) (7 stream)) (host-alloc 2 (0 nonzero)) (host-free 1 (0 memory)) (host-devptr 1 (0 memory)) (host-register 3 (0 memory)) (host-unregister 1 (0 memory)) (module-load 1)
+      (module-fn 2 (0 module)) (module-unload 1 (0 module)) (launch 9 (0 function) (7 stream)) (device-get 1) (can-access 2 (0 nonzero) (1 nonzero)) (p2p-attr 3 (1 nonzero) (2 nonzero)) (ipc-get 1 (0 memory)) (ipc-open 2)
+      (ipc-close 1 (0 peer-memory)) (relaxed-capture 1))
+    (host (env 1) (now-ms 0) (now-ns 0) (sleep-us 1) (warn 1) (defer 1 (0 nonzero)) (entropy 0) (pid 0) (malloc 1 (0 nonzero)) (free 1 (0 memory)) (mem-read 2 (0 memory)) (mem-write 2 (0 memory)) (mem-zero 2 (0 memory))
+      (load-u32 1 (0 memory)) (load-u64 1 (0 memory)) (store-u32 2 (0 memory)) (store-u64 2 (0 memory)) (resolve 4) (resolve-error 1) (error-text 1) (socket 2) (bind-listen 4 (0 socket)) (sock-port 1 (0 socket))
+      (accept 1 (0 socket)) (connect 2 (0 socket)) (connect-result 1 (0 socket)) (set-blocking 2 (0 socket)) (no-delay 1 (0 socket)) (close 1 (0 socket)) (poll 2) (send 3 (0 socket)) (recv 2 (0 socket)) (read-file 1)
+      (cpu-count 0) (mmap 2 (0 socket)) (munmap 2 (0 memory)) (shm-unlink 1) (fallocate 3 (0 socket)) (bind-memory 1) (affinity 0) (set-affinity 1))
+    (peer (track-prepare 2 (1 stream)) (track-commit 3 (1 stream)) (track-stream 2 (1 stream)) (track-done 1 (0 stream)) (track-close 1) (drain-group 1) (streams-shared 2 (1 stream)) (peer-busy 1) (sync-handle 1 (0 stream))
+      (create-events 1) (capture-allreduce 5 (3 nonzero)) (capture-reducescatter 5 (3 nonzero)) (capture-allgather 4 (2 nonzero)) (capture-broadcast 5 (3 nonzero)) (capture-allreduce-ptr 7 (3 memory) (4 memory)) (graph-req 1)
+      (graph-prologue 2) (graph-marks 0) (graph-mark 2 (0 event) (1 stream)) (graph-reduce 8 (1 memory) (2 memory) (7 stream)) (graph-commit 9) (os-req-bytes 1) (os-req-mask 1) (os-req-two 1) (os-host 0) (os-closing 1)
+      (os-after-exchange 2) (os-pg-info 1) (prefer-p2p 0) (dma-ensure 1) (dma-ready 1) (dma-reduce 5 (4 stream)) (dma-closing 1) (channels-owned 1) (rmsnorm-ready 0) (shm-name-ok 2) (shm-create 5) (shm-open 3) (kvx-closing 1)
+      (model-group? 1))))
+(def- live-arg ((rt map) (kind sym) (x any)) -> bool
+  (case kind
+    ((nonzero) (not (= x 0)))
+    ((tensor) (has (get rt ':slots) x))
+    ((comm) (has (get rt ':comms) x))
+    ((socket) (has (get rt ':fds) x))
+    ((memory) (in-memory rt x 0))
+    ;; Without devices there is no stream, and NCCL gets a null one.
+    ((stream) (if (get rt ':cuda) (eq (get (get rt ':objs) x) 'stream) (= x 0)))
+    (else (eq (get (get rt ':objs) x) kind))))
+(def- args-live ((rt map) (op sym) (a (list any)) (ks (list any))) -> bool
+  (cond ((null ks) t) ((live-arg rt (cadr (car ks)) (nth (caar ks) a)) (args-live rt op a (cdr ks))) (t (refuse (cat (format-sexp op) " needs a live " (format-sexp (cadr (car ks))) ", got") a))))
+;; True when the rank has the operation. Those in the two lists below are optional.
+(def- provided ((area sym) (op sym) (rt map)) -> bool
+  (case area
+    ((cuda) (and (or (get rt ':cuda) (eq op 'capture-state)) (or (null (member op (all-cuda))) (has (get rt ':cu-syms) op))))
+    ((nccl) (or (null (member op (all-nccl))) (has (get rt ':nccl-syms) op)))
+    (else t)))
+(def- driver ((area sym) (op sym) (a any) (rt map)) -> any
+  (let ((k (entry-of (entry-of (contract) area) op)))
+    (cond
+      ((null k) (refuse "unknown operation" (list area op)))
+      ((not (fx= (length a) (car k))) (refuse "wrong argument count for" (cons op a)))
+      ((not (provided area op rt)) (refuse "this rank has no" (list area op)))
+      ((not (args-live rt op a (cdr k))) nil)
+      (t (case area ((tensor) (m-tensor op a rt)) ((nccl) (m-nccl op a rt)) ((cuda) (m-cuda op a rt)) ((host) (m-host op a rt)) (else (m-peer op a rt)))))))
+
+;;; ---- Running ranks ----
+
+(def- set-of ((xs (list sym)) (acc map)) -> map (if (null xs) acc (set-of (cdr xs) (put acc (car xs) t))))
+(def- all-cuda () -> (list sym)
+  '(stream-query stream-sync stream-destroy event-query event-sync event-destroy stream-wait-event event-record stream-create stream-create-prio event-create prio-range
+    mem-alloc mem-free memset-d32 htod-async dtoh-async dtod dtod-async write64 host-alloc host-free host-devptr host-register host-unregister module-load module-fn
+    module-unload launch device-get can-access p2p-attr ipc-get ipc-open ipc-close))
+(def- all-nccl () -> (list sym)
+  '(unique-id comm-init all-reduce all-gather reduce-scatter broadcast comm-destroy group-start group-end send recv reduce comm-abort async-error version))
+;; A rank before its first verb. over replaces entries, so each test states only what differs.
+(def- fresh-rank ((r i64) (over map)) -> map
+  (map-merge
+    (map ':rank r ':cuda t ':loaded t ':mock nil ':capturing nil ':capture-stuck nil ':capture-gid 3 ':stream 7 ':device r ':owner nil ':session 1 ':epoch 1 ':poisoned nil
+         ':graphs (map 3 (map ':mask 0 ':gen (map))) ':cu-syms (set-of (all-cuda) (map)) ':nccl-syms (set-of (all-nccl) (map)) ':env (map) ':fail (map) ':peer (map)
+         ':objs (map 7 'stream 8 'stream 9 'stream) ':blocks (map) ':maps (map) ':regs (map) ':mods (map) ':slots (map) ':mem (map) ':next 1099511627776 ':next-h 1000 ':next-comm 1 ':next-obj 50 ':next-fd 3 ':fds (map) ':fns (map) ':comms (map) ':coll-n (map) ':pair-n (map)
+         ':ticks 1 ':trace nil)
+    over))
+(def- add-tensor ((rt map) (h i64) (dt i64) (b str)) -> map
+  (let* ((n (fx/ (len b) (p/dtype-size dt))) (x (fresh rt (len b) 'tensor)) (cu (get rt ':cuda)))
+    (cdr (write-mem (put (cdr x) ':slots (put (get rt ':slots) h (d/make-slot h dt n (len b) cu (car x) nil nil nil))) (car x) b))))
+(def- add-tensors ((rt map) (ts (list any))) -> map (if (null ts) rt (add-tensors (add-tensor rt (caar ts) (cadr (car ts)) (nth 2 (car ts))) (cdr ts))))
+
+(def- words ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((e (bytes-find-byte s i 32))) (if (fx< e 0) (reverse (cons (sub s i (len s)) acc)) (words s (fx+ e 1) (cons (sub s i e) acc)))))
+;; A step is a verb line, or a function of the state that returns a new state or (reply . state). $ stands for the previous reply.
+(def- fill-in ((xs (list str)) (last str) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (fill-in (cdr xs) last (cons (if (equal (car xs) "$") last (car xs)) acc))))
+(def- show ((r any)) -> str (cond ((null r) "none") ((eq (at r 0) 'ok) (at r 1)) (t (cat (at r 1) ": " (at r 2)))))
+(def- show-step ((v any)) -> str
+  (cond ((p/dnerr-p v) (cat (p/dnerr-code v) ": " (p/dnerr-msg v))) ((stringp v) v) (t (format-sexp v))))
+(def- run-steps ((rt map) (steps (list any)) (last str) (acc (list str))) -> any
+  (cond ((null steps) (vec 'done (get rt ':board) (reverse acc) rt))
+        ((functionp (car steps))
+         (let ((x ((car steps) rt))) (if (pairp x) (let ((v (show-step (car x)))) (run-steps (cdr x) (cdr steps) v (cons v acc))) (run-steps x (cdr steps) last acc))))
+        (t (let* ((ws (fill-in (words (car steps) 0 nil) last nil)) (r (d/dist-nccl-try-dispatch driver rt (car ws) (cdr ws))) (s (show (car r)))) (run-steps (cdr r) (cdr steps) s (cons s acc))))))
+(def- start ((rt map) (board map) (log map)) -> map (put (put (put rt ':board board) ':log log) ':ops 0))
+
+;; Runs every rank until it finishes or has to wait. states holds #(done replies rt) or #(blocked log).
+(def- round ((mk any) (r i64) (w i64) (board map) (states (list any)) (acc (list any))) -> any
+  (if (fx= r w)
+    (cons board (reverse acc))
+    (let ((st (car states)))
+      (if (eq (at st 0) 'done)
+        (round mk (fx+ r 1) w board (cdr states) (cons st acc))
+        (let* ((x (mk r)) (out (catch-return (run-steps (start (add-tensors (car x) (cadr x)) board (at st 1)) (nth 2 x) "" nil))))
+          (round mk (fx+ r 1) w (at out 1) (cdr states) (cons (if (eq (at out 0) 'done) (vec 'done (at out 2) (at out 3)) (vec 'blocked (at out 2) (at out 3))) acc)))))))
+(def- all-done ((xs (list any))) -> bool (or (null xs) (and (eq (at (car xs) 0) 'done) (all-done (cdr xs)))))
+(def- progress ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (progress (cdr xs) (cons (if (eq (at (car xs) 0) 'done) -1 (len (at (car xs) 1))) acc))))
+(def- rounds ((mk any) (w i64) (board map) (states (list any))) -> (list any)
+  (if (fx> (get-or board ':jumps 0) 50)
+    (error (cat "ranks wait forever after: " (clip (map-list (lambda (x) (if (eq (at x 0) 'done) 'done (at x 2))) states nil))))
+    (let* ((r (round mk 0 w board states nil)) (now (cdr r)))
+      (cond ((all-done now) now)
+            ((equal (progress now nil) (progress states nil)) (rounds mk w (put (car r) ':jumps (fx+ 1 (get-or (car r) ':jumps 0))) now))
+            (t (rounds mk w (car r) now))))))
+(def- blank-states ((w i64) (acc (list any))) -> (list any) (if (fx= w 0) acc (blank-states (fx- w 1) (cons (vec 'blocked (map) nil) acc))))
+;; Runs w ranks. mk maps a rank to (state tensors steps), a tensor being (handle dtype bytes).
+(def- sim ((w i64) (mk any)) -> (list any) (rounds mk w (map ':shm (map)) (blank-states w nil)))
+(def- replies ((out (list any)) (r i64)) -> (list str) (at (nth r out) 1))
+(def- state-of ((out (list any)) (r i64)) -> map (at (nth r out) 2))
+;; Final bytes of a tensor.
+(def- tensor-bytes ((out (list any)) (r i64) (h i64)) -> str
+  (let* ((rt (state-of out r)) (s (get (get rt ':slots) h))) (if (null s) "gone" (car (read-mem rt (loose (d/slot-ptr s)) (loose (d/slot-nb s)))))))
+(def- ops-of ((out (list any)) (r i64) (names (list sym))) -> (list sym) (ops-loop (get (state-of out r) ':trace) names nil))
+(def- ops-loop ((tr (list any)) (names (list sym)) (acc (list sym))) -> (list sym) (if (null tr) acc (ops-loop (cdr tr) names (if (member (caar tr) names) (cons (caar tr) acc) acc))))
+(def- traced ((out (list any)) (r i64) (op sym)) -> (list any) (trace-loop (get (state-of out r) ':trace) op nil))
+(def- trace-loop ((tr (list any)) (op sym) (acc (list any))) -> (list any) (if (null tr) acc (trace-loop (cdr tr) op (if (eq (caar tr) op) (cons (cdar tr) acc) acc))))
+
+;;; ---- Checks ----
+
+(def- f32s ((xs (list any))) -> str (bytes-from-tvec (f32-vec-from-list xs) 0 (length xs)))
+(def- i32s ((xs (list int))) -> str (bytes-concat (map-list (lambda (v) (bytes-u32 v)) xs nil)))
+(def- i64s ((xs (list int))) -> str (bytes-concat (map-list (lambda (v) (bytes-u64 v)) xs nil)))
+(def- bf16s ((xs (list any))) -> str (h/narrow-half (f32s xs) t))
+(def- ramp ((n i64) (a i64) (b i64) (acc (list any))) -> (list any) (if (fx= n 0) acc (ramp (fx- n 1) a b (cons (f64 (fx+ a (fx* b (fx- n 1)))) acc))))
+(def- same ((what str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "FAIL " what "\n  got  " (clip got) "\n  want " (clip want)))))
+(def- clip ((x any)) -> str (let ((s (format-sexp x))) (if (fx> (len s) 1500) (sub s 0 1500) s)))
+(def- each-rank ((what str) (out (list any)) (r i64) (w i64) (want any)) -> i64
+  (if (fx= r w) 0 (fx+ (same (cat what " rank " (str r)) (replies out r) (want r)) (each-rank what out (fx+ r 1) w want))))
+(def- all-tensors ((what str) (out (list any)) (h i64) (r i64) (w i64) (want any)) -> i64
+  (if (fx= r w) 0 (fx+ (same (cat what " data rank " (str r)) (tensor-bytes out r h) (want r)) (all-tensors what out h (fx+ r 1) w want))))
+(def- init ((r i64) (w i64) (backend str)) -> str (cat "DIST_INIT 0 " (str r) " " (str w) " " backend " 127.0.0.1 29500 token 5000"))
+(def- cpu () -> map (map ':cuda nil ':loaded nil ':stream 0))
+(def- set-key ((k any) (v any)) -> any (lambda (rt) (put rt k v)))
+
+;; Bytes of the tensor whose handle is reply i.
+(def- reply-data ((out (list any)) (r i64) (i i64)) -> str (tensor-bytes out r (string-to-number (nth i (replies out r)))))
+(def- check-data ((what str) (out (list any)) (i i64) (r i64) (w i64) (want any)) -> i64
+  (if (fx= r w) 0 (fx+ (same (cat what " data rank " (str r)) (reply-data out r i) (want r)) (check-data what out i (fx+ r 1) w want))))
+;; Reply i of every rank. want is a text, or a function of the rank.
+(def- check-reply ((what str) (out (list any)) (i i64) (r i64) (w i64) (want any)) -> i64
+  (if (fx= r w)
+    0
+    (fx+ (same (cat what " reply rank " (str r)) (nth i (replies out r)) (if (functionp want) (want r) want)) (check-reply what out i (fx+ r 1) w want))))
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+(def- sum-to ((w i64) (f any)) -> any (sum-loop f 0 w 0))
+(def- sum-loop ((f any) (r i64) (w i64) (acc any)) -> any (if (fx= r w) acc (sum-loop f (fx+ r 1) w (+ acc (f r)))))
+(def- num ((x any)) -> any x)
+(def- copies-of ((x any) (n i64)) -> (list any) (copies x n nil))
+(def- steps-from ((w i64) (f any) (r i64)) -> (list any) (if (fx= r w) nil (append (f r) (steps-from w f (fx+ r 1)))))
+
+;;; ---- TCP groups ----
+
+(def- tcp-sim ((w i64) (tensors any) (steps any)) -> (list any)
+  (sim w (lambda (r) (list (fresh-rank r (cpu)) (tensors r) (cons (init r w "tcp") (steps r))))))
+;; Elements a+rank+i of a dtype, encoded, and the same list as numbers.
+(def- encode ((dt i64) (xs (list any))) -> str
+  (case dt (0 (f32s (map-list (lambda (v) (f64 v)) xs nil))) (1 (bytes-from-tvec (f64-vec-from-list (map-list (lambda (v) (f64 v)) xs nil)) 0 (length xs)))
+        ((2 3) (i32s xs)) ((4 5) (i64s xs)) (7 (h/narrow-half (encode 0 xs) nil)) (8 (h/narrow-half (encode 0 xs) t)) (else (bytes-concat (map-list (lambda (v) (bytes-byte v)) xs nil)))))
+(def- seq ((n i64) (a i64) (b i64)) -> (list any) (if (fx= n 0) nil (cons a (seq (fx- n 1) (fx+ a b) b))))
+(def- reduce-case ((backend str) (over any) (w i64) (dt i64) (n i64) (op str)) -> i64
+  (let* ((in (lambda (r) (seq n (fx* 4 (fx- r 1)) (fx+ r 1)))) (tri (fx/ (fx* w (fx+ w 1)) 2)) (base (fx* 4 (fx- (fx/ (fx* w (fx- w 1)) 2) w)))
+         (want (cond ((equal op "max") (map-list (lambda (i) (fx+ (fx* 4 (fx- w 2)) (fx* i w))) (seq n 0 1) nil))
+                     ((equal op "sum") (seq n base tri))
+                     (t nil)))
+         (out (sim w (lambda (r) (list (fresh-rank r over) (list (list 100 dt (encode dt (in r)))) (list (init r w backend) (cat "DIST_ALLREDUCE 0 1 " op " 100"))))))
+         (tag (cat backend " allreduce " op " w=" (str w) " dt=" (str dt) " n=" (str n))))
+    (check-data tag out 1 0 w (lambda (r) (if (null want) (mean-of dt n w in) (encode dt want))))))
+;; A mean scales floats before adding and divides integers afterwards, truncating toward zero.
+(def- mean-of ((dt i64) (n i64) (w i64) (in any)) -> str
+  (let ((k (f64 w)) (s (lambda (i) (sum-to w (lambda (r) (nth i (in r)))))))
+    (if (or (fx= dt 2) (fx= dt 4))
+      (encode dt (map-list (lambda (i) (let ((v (s i))) (if (< v 0) (- 0 (/ (- 0 v) w)) (/ v w)))) (seq n 0 1) nil))
+      (encode dt (map-list (lambda (i) (/ (f64 (s i)) k)) (seq n 0 1) nil)))))
+(def- all-reductions ((backend str) (over any) (w i64) (n i64) (dts (list i64)) (ops (list str))) -> i64
+  (total (map-list (lambda (dt) (total (map-list (lambda (op) (reduce-case backend over w dt n op)) ops nil))) dts nil)))
+
+(def- t-tcp-allreduce () -> i64
+  (total (list (all-reductions "tcp" (cpu) 4 9 '(0 1 2 4 7 8) '("sum" "mean" "max")) (all-reductions "tcp" (cpu) 1 5 '(0 2) '("sum" "mean")) (all-reductions "tcp" (cpu) 2 1 '(0 4 8) '("sum" "mean"))
+               (all-reductions "tcp" (cpu) 3 2 '(0 2 7) '("sum" "max")))))
+(def- chunk ((n i64) (r i64) (w i64)) -> i64 (fx/ (fx* n r) w))
+(def- floor-shard ((xs (list any)) (r i64) (w i64)) -> (list any)
+  (let ((n (length xs))) (sub-list xs (loose (p/chunk-start n r w)) (loose (p/chunk-start n (fx+ r 1) w)))))
+(def- sub-list ((xs (list any)) (a i64) (b i64)) -> (list any) (cond ((fx>= a b) nil) ((fx> a 0) (sub-list (cdr xs) (fx- a 1) (fx- b 1))) (t (cons (car xs) (sub-list (cdr xs) 0 (fx- b 1))))))
+(def- t-tcp-moves () -> i64
+  (let* ((w 3) (in (lambda (r) (seq 8 (fx* 10 r) 1)))
+         (rs (tcp-sim w (lambda (r) (list (list 100 2 (encode 2 (in r))) (list 101 0 (encode 0 (seq 8 (fx* 30 r) 3))))) (lambda (r) (list "DIST_REDUCESCATTER 0 1 sum 100" "DIST_REDUCESCATTER 0 2 mean 101"))))
+         (ag (tcp-sim w (lambda (r) (list (list 100 9 (encode 9 (seq (fx+ r 2) (fx* 10 r) 1))))) (lambda (r) (list "DIST_ALLGATHER 0 1 100" "DIST_BARRIER 0 2"))))
+         (bc (tcp-sim w (lambda (r) (list (list 100 3 (encode 3 (in r))))) (lambda (r) (list "DIST_BROADCAST 0 1 0 100" "DIST_BROADCAST 0 2 1 100" "DIST_BROADCAST 0 3 2 100 100"))))
+         (aa (tcp-sim w (lambda (r) (list (list 100 2 (encode 2 (seq 6 (fx* 10 r) 1))))) (lambda (r) (list "DIST_ALL_TO_ALL 0 1 100"))))
+         (sums (seq 8 30 3)))
+    (total (list
+             (check-data "tcp reducescatter" rs 1 0 w (lambda (r) (encode 2 (floor-shard sums r w))))
+             (check-data "tcp reducescatter mean" rs 2 0 w (lambda (r) (encode 0 (floor-shard sums r w))))
+             (check-data "tcp allgather" ag 1 0 w (lambda (r) (encode 9 '(0 1 10 11 12 20 21 22 23))))
+             (check-reply "tcp barrier" ag 2 0 w "")
+             (check-data "tcp broadcast 0" bc 1 0 w (lambda (r) (encode 3 (in 0))))
+             (check-data "tcp broadcast 1" bc 2 0 w (lambda (r) (encode 3 (in 1))))
+             (check-reply "tcp broadcast into" bc 3 0 w "100")
+             (check-data "tcp broadcast into" bc 3 0 w (lambda (r) (encode 3 (in 2))))
+             (check-data "tcp all-to-all" aa 1 0 w (lambda (r) (encode 2 (steps-from 3 (lambda (q) (list (fx+ (fx* 10 q) (fx* 2 r)) (fx+ (fx* 10 q) (fx+ 1 (fx* 2 r))))) 0))))))))
+
+;; Rank r sends r+q+1 elements to rank q, each worth 100r+10q+i, so every shard has its own size and content.
+(def- v-part ((r i64) (q i64)) -> (list any) (seq (fx+ (fx+ r q) 1) (fx+ (fx* 100 r) (fx* 10 q)) 1))
+(def- v-in ((w i64) (r i64)) -> (list any) (steps-from w (lambda (q) (v-part r q)) 0))
+(def- v-out ((w i64) (r i64)) -> (list any) (steps-from w (lambda (q) (v-part q r)) 0))
+(def- v-splits ((w i64) (r i64)) -> str (string-join (map-list (lambda (q) (str (fx+ (fx+ r q) 1))) (append (seq w 0 1) (seq w 0 1)) nil) " "))
+(def- t-tcp-splits () -> i64
+  (let* ((w 3) (out (tcp-sim w (lambda (r) (list (list 100 2 (encode 2 (v-in w r))) (list 101 0 (encode 0 (v-in w r)))))
+                      (lambda (r) (list (cat "DIST_ALL_TO_ALL_V 0 1 100 3 " (v-splits w r)) (cat "DIST_ALLTOALLV_QUANT 0 2 101 bf16 1 3 " (v-splits w r))
+                                        (cat "DIST_ALLTOALLV_QUANT 0 3 101 f16 1 3 " (v-splits w r)) (cat "DIST_ALLTOALLV_QUANT 0 4 101 f32 1 3 " (v-splits w r))))))
+         (sent (lambda (r) (fx- (length (v-in w r)) (fx+ (fx* 2 r) 1)))) (first (lambda (s) (sub s 0 (bytes-find-byte s 0 32)))))
+    (total (list
+             (check-data "tcp all-to-all-v" out 1 0 w (lambda (r) (encode 2 (v-out w r))))
+             (total (map-list (lambda (i)
+                                (total (map-list (lambda (r)
+                                                   (let ((s (nth i (replies out r))))
+                                                     (fx+ (same "quant data" (tensor-bytes out r (string-to-number (first s))) (encode 0 (v-out w r)))
+                                                          (same "quant wire" (sub s (bytes-find-byte s 0 32) (len s)) (cat " " (str (fx* (if (fx= i 4) 4 2) (sent r))))))))
+                                                 (seq w 0 1) nil))) '(2 3 4) nil))))))
+(def- t-tcp-int8 () -> i64
+  (let* ((row '(-1.0 0.0 1.0 0.5)) (bad (list 1.0 (/ 0.0 (num 0.0)) 2.0 3.0))
+         (mk (lambda (x) (tcp-sim 2 (lambda (r) (list (list 100 0 (f32s (append row (if (and x (fx= r 1)) bad row)))) (list 101 0 (f32s (append row row)))))
+                           (lambda (r) (list "DIST_ALLTOALLV_QUANT 0 1 100 int8 4 2 4 4 4 4" "DIST_ALL_TO_ALL 0 2 101")))))
+         (good (mk nil)) (out (tcp-sim 2 (lambda (r) (list (list 100 0 (f32s (if (fx= r 1) (append bad row) (append row row)))))) (lambda (r) (list "DIST_ALLTOALLV_QUANT 0 1 100 int8 4 2 4 4 4 4" "DIST_BARRIER 0 2"))))
+         (v (bytes-to-f32-vec (tensor-bytes good 0 1000) 0 8)) (near (lambda (i) (let ((d (- (f32-vec-ref v i) (nth i (append row row))))) (and (< d 0.005) (> d -0.005))))))
+    (total (list (check-reply "int8 reply" good 1 0 2 "1000 12") (same "int8 decodes" (map-list near (seq 8 0 1) nil) (copies-of t 8))
+                 (same "int8 own part is exact" (sub (tensor-bytes good 0 1000) 0 16) (f32s row))
+                 ;; The bad value is in rank 1's part for rank 0, and both ranks fail while the ring stays usable.
+                 (check-reply "int8 not finite" out 1 0 2 (lambda (r) (if (fx= r 1) "ERR_INVALID_ARG: all_to_all_v_quant non-finite value in int8 input" "ERR_INVALID_ARG: all_to_all_v_quant peer non-finite value in int8 input")))
+                 (check-reply "ring survives" out 2 0 2 "")))))
+
+(def- t-tcp-faults () -> i64
+  (let* ((one (lambda (r) (list (list 100 0 (f32s '(1.0 2.0))))))
+         (mis (tcp-sim 2 one (lambda (r) (list (if (fx= r 0) "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 2 sum 100") "DIST_BARRIER 0 3"))))
+         (gone (tcp-sim 2 one (lambda (r) (if (fx= r 0) (list "DIST_BARRIER 0 1") (list "DIST_DESTROY 0" "DIST_BARRIER 0 1")))))
+         (alone (tcp-sim 2 one (lambda (r) (if (fx= r 0) (list "DIST_BARRIER 0 1") nil))))
+         (auth (sim 2 (lambda (r) (list (fresh-rank r (cpu)) nil (list (cat "DIST_INIT 0 " (str r) " 2 tcp 127.0.0.1 29500 " (if (fx= r 0) "good" "evil") " 5000"))))))
+         (late (sim 2 (lambda (r) (list (fresh-rank r (cpu)) nil (if (fx= r 0) (list (init 0 2 "tcp")) nil)))))
+         (lost (sim 2 (lambda (r) (list (fresh-rank r (cpu)) nil (if (fx= r 1) (list (init 1 2 "tcp") "DIST_INIT 1 1 2 tcp nohost 29500 token 5000" "DIST_INIT 1 1 2 tcp 0.0.0.0 29500 token 5000") nil)))))
+         (busy (sim 1 (lambda (r) (list (fresh-rank 0 (map-merge (cpu) (map ':fail (map)))) nil (list "DIST_INIT 0 0 2 tcp 127.0.0.1 29500 token 5000"))))))
+    (total (list
+             (check-reply "schedule mismatch" mis 1 0 2 (lambda (r) (cat "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch (seq=" (if (fx= r 0) "1 vs 2" "2 vs 1") ", op=1 vs 1)")))
+             (check-reply "aborted afterwards" mis 2 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")
+             (same "peer closed" (nth 1 (replies gone 0)) "ERR_DIST_GROUP_ABORTED: preflight ring exchange failed")
+             (same "destroyed group" (cdr (replies gone 1)) '("" "ERR_INVALID_ARG: invalid or inactive pg_id 0"))
+             (same "peer silent" (nth 1 (replies alone 0)) "ERR_DIST_TIMEOUT: preflight ring exchange failed")
+             (check-reply "wrong token" auth 0 0 2 (lambda (r) (if (fx= r 0) "ERR_DIST_AUTH: bootstrap auth/rank/pg_id verification failed" "ERR_DIST_AUTH: bootstrap rejected by master")))
+             (same "rank missing" (replies late 0) '("ERR_DIST_TIMEOUT: bootstrap accept failed"))
+             (same "master missing" (replies lost 1) '("ERR_DIST_TIMEOUT: bootstrap connect failed" "ERR_IO: bootstrap connect failed" "ERR_IO: bootstrap connect failed"))
+             (same "alone" (replies busy 0) '("ERR_DIST_TIMEOUT: bootstrap accept failed"))))))
+
+;;; ---- NCCL groups ----
+
+;; w ranks in one NCCL group. over gives each rank's state changes; reply 0 is DIST_INIT's.
+(def- nccl-sim ((w i64) (over any) (tensors any) (steps any)) -> (list any)
+  (sim w (lambda (r) (list (fresh-rank r (over r)) (tensors r) (cons (init r w "nccl") (steps r))))))
+(def- gpu ((r i64)) -> map (map))
+(def- env-of ((k str) (v str)) -> any (lambda (r) (map ':env (map k v))))
+;; Without devices the runtime needs an explicit opt-in to use NCCL.
+(def- host-nccl () -> map (map-merge (cpu) (map ':env (map "ALIEN_ML_ALLOW_MOCK" "1"))))
+(def- without ((ops (list sym))) -> any (lambda (r) (map ':cu-syms (drop-keys (set-of (all-cuda) (map)) ops))))
+(def- drop-keys ((m map) (ks (list sym))) -> map (if (null ks) m (drop-keys (del m (car ks)) (cdr ks))))
+;; Names of the calls a rank made, kernels by entry name, starting after the first occurrence of mark.
+(def- call-names ((tr (list any)) (acc (list any))) -> (list any)
+  (if (null tr) acc (call-names (cdr tr) (cons (if (eq (caar tr) 'kernel) (cadr (car tr)) (caar tr)) acc))))
+(def- marked ((rt map)) -> map (put rt ':trace nil))
+(def- calls ((out (list any)) (r i64)) -> (list any) (call-names (get (state-of out r) ':trace) nil))
+
+(def- t-nccl-reductions () -> i64
+  (total (list (all-reductions "nccl" (host-nccl) 3 5 '(0 1 2 4 7 8) '("sum" "max")) (all-reductions "nccl" (host-nccl) 4 5 '(0 1 2 4 7 8) '("mean"))
+               (all-reductions "nccl" (map) 3 5 '(0 1 2 4 7 8) '("sum" "max")) (all-reductions "nccl" (map) 4 5 '(0 1 2 4 7 8) '("mean"))
+               (all-reductions "nccl" (map) 1 3 '(0 2) '("sum")))))
+
+;; Three allreduces of one tensor: the first exchange learns the size, so the next one carries the payload itself.
+(def- t-exchange () -> i64
+  (let* ((w 2) (one (lambda (r) (list (list 100 0 (f32s (ramp 64 r 1 nil)))))) (want (lambda (r) (f32s (ramp 64 1 2 nil)))) (stp (list "DIST_ALLREDUCE 0 1 sum 100" marked "DIST_ALLREDUCE 0 2 sum 100"))
+         (fast (nccl-sim w gpu one (lambda (r) stp))) (plain (nccl-sim w (without '(host-devptr copy-2d)) one (lambda (r) stp)))
+         (off (nccl-sim w (env-of "ALIEN_ML_DIST_FAST_EXCHANGE" "0") one (lambda (r) stp)))
+         (trust (nccl-sim w (env-of "ALIEN_ML_DIST_TRUSTED_BYTES" "4096") one (lambda (r) (append stp (list "DIST_BARRIER 0 3")))))
+         (torn (nccl-sim w (env-of "ALIEN_ML_DIST_TRUSTED_BYTES" "4096") one (lambda (r) (list "DIST_BARRIER 0 1" (cat "DIST_ALLREDUCE 0 " (str (fx+ 2 r)) " sum 100") "DIST_BARRIER 0 4"))))
+         (bad (nccl-sim w gpu one (lambda (r) (list (if (fx= r 0) "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 1 max 100") "DIST_BARRIER 0 2"))))
+         (mixed (nccl-sim w (lambda (r) (if (fx= r 0) (map ':cu-syms (drop-keys (set-of (all-cuda) (map)) '(module-load))) (map))) one (lambda (r) stp))))
+    (total (list
+             (check-data "inline" fast 2 0 w want) (same "inline calls" (calls fast 0) '("alien_fx_stage" all-gather "alien_fx_reduce_f32"))
+             (check-data "unmapped staging" plain 2 0 w want)
+             (same "unmapped calls" (calls plain 0) '(htod-async dtod-async all-gather "alien_fx_reduce_f32" dtoh-async dtoh-async))
+             (check-data "C1 check" off 2 0 w want) (same "C1 calls" (calls off 0) '(htod all-gather dtoh free all-reduce))
+             (check-data "trusted" trust 2 0 w want) (same "trusted calls" (calls trust 0) '(all-reduce "alien_fx_stage" all-gather "alien_fx_pick" memset-d32 all-reduce free))
+             (check-reply "trusted barrier" trust 3 0 w "")
+             (check-reply "trusted divergence is found later" torn 3 0 w
+               (lambda (r) (let* ((hx (lambda (n) (hex (p/fnv64 (p/pf-bytes (p/make-pf 0 1 n 64 0 0)) 0 32 1469598103934665603)))) (j (fx- 1 r)) (bad-rank 1))
+                             (cat "ERR_DIST_SCHEDULE_MISMATCH: trusted fast-path schedule diverged: rank " (str (if (fx= r 0) bad-rank 0)) " ran 1 trusted collectives (hash "
+                                  (hx (fx+ 2 j)) ") vs 1 (" (hx (fx+ 2 r)) ") here since the last verified exchange"))))
+             (check-reply "reduction differs" bad 1 0 w
+               (lambda (r) (cat "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch with rank " (str (fx- 1 r)) " (seq=1 vs 1, op=1 vs 1, numel=64 vs 64, dtype=0 vs 0, arg="
+                                (if (fx= r 0) "0 vs 2" "2 vs 0") ")")))
+             (check-reply "aborted" bad 2 0 w "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")
+             ;; One rank without kernels turns the inline path off for all of them.
+             (check-data "no kernels on one rank" mixed 2 0 w want) (same "header only" (member "alien_fx_reduce_f32" (calls mixed 1)) nil)))))
+(def- hex ((v int)) -> str (hex-loop v 16 ""))
+(def- hex-loop ((v int) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (let ((k (loose (mod v 16)))) (hex-loop (/ v 16) (fx- n 1) (cat (sub "0123456789abcdef" k (fx+ k 1)) acc)))))
+
+(def- t-nccl-moves () -> i64
+  (let* ((w 3) (in (lambda (r) (seq 8 (fx* 10 r) 1))) (sums (seq 8 30 3))
+         (run (lambda (over)
+                (nccl-sim w over (lambda (r) (list (list 100 2 (encode 2 (in r))) (list 101 9 (encode 9 (seq (fx+ r 2) (fx* 10 r) 1))) (list 102 2 (encode 2 (seq 6 (fx* 10 r) 1))) (list 103 2 (encode 2 (v-in w r)))
+                                                   (list 104 2 (zeros 72)) (list 105 2 (encode 2 '(1 1)))))
+                  (lambda (r) (list "DIST_REDUCESCATTER 0 1 sum 100" "DIST_REDUCESCATTER 0 2 sum 102" "DIST_ALLGATHER 0 3 101" (if (get (over r) ':env) "DIST_BARRIER 0 4" "DIST_ALLGATHER 0 4 102 104") "DIST_BROADCAST 0 5 1 100" "DIST_ALL_TO_ALL 0 6 102"
+                                    (cat "DIST_ALL_TO_ALL_V 0 7 103 3 " (v-splits w r)) "DIST_ALLGATHER 0 8 101 104")))))
+         (checks (lambda (tag out)
+                   (total (list
+                            (check-data (cat tag "uneven reducescatter") out 1 0 w (lambda (r) (encode 2 (floor-shard sums r w))))
+                            (check-data (cat tag "reducescatter") out 2 0 w (lambda (r) (encode 2 (floor-shard (seq 6 30 3) r w))))
+                            (check-data (cat tag "uneven allgather") out 3 0 w (lambda (r) (encode 9 '(0 1 10 11 12 20 21 22 23))))
+                            (check-data (cat tag "broadcast") out 5 0 w (lambda (r) (encode 2 (in 1))))
+                            (check-data (cat tag "all-to-all") out 6 0 w (lambda (r) (encode 2 (steps-from 3 (lambda (q) (list (fx+ (fx* 10 q) (fx* 2 r)) (fx+ (fx* 10 q) (fx+ 1 (fx* 2 r))))) 0))))
+                            (check-data (cat tag "all-to-all-v") out 7 0 w (lambda (r) (encode 2 (v-out w r))))
+                            (check-reply (cat tag "into needs equal counts") out 8 0 w "ERR_INVALID_ARG: DIST_ALLGATHER into requires equal counts")))))
+         (dev (run gpu)) (cpu-out (run (lambda (r) (host-nccl))))
+         (slice (nccl-sim 2 gpu (lambda (r) (list (list 100 2 (encode 2 (seq 8 r 1))) (list 101 2 (zeros 32))))
+                  (lambda (r) (list "DIST_ALLREDUCE_SLICE 0 1 sum 100 101 2 3" "DIST_ALLREDUCE_SLICE 0 2 min 100 101 0 1" "DIST_ALLREDUCE_SLICE 0 3 sum 100 101 7 2" "DIST_ALLREDUCE_SLICE 0 4 sum 100 9 0 1")))))
+    (total (list (checks "device " dev) (checks "host " cpu-out)
+                 (check-reply "allgather into" dev 4 0 w "104") (check-data "allgather into" dev 4 0 w (lambda (r) (encode 2 (append (seq 6 0 1) (append (seq 6 10 1) (seq 6 20 1))))))
+                 (check-reply "slice" slice 1 0 2 "101") (all-tensors "slice" slice 101 0 2 (lambda (r) (encode 2 '(0 0 5 7 9 0 0 0))))
+                 (check-reply "slice op" slice 2 0 2 "ERR_INVALID_ARG: unsupported DIST_ALLREDUCE_SLICE op")
+                 (check-reply "slice range" slice 3 0 2 "ERR_INVALID_ARG: invalid DIST_ALLREDUCE_SLICE slots or range")
+                 (check-reply "slice handle" slice 4 0 2 "ERR_INVALID_ARG: invalid DIST_ALLREDUCE_SLICE slots or range")))))
+
+(def- t-p2p () -> i64
+  (let* ((w 3) (own (lambda (r) (list (list 100 2 (encode 2 (seq 6 (fx* 10 r) 1))) (list 101 2 (zeros 24)))))
+         (ring (nccl-sim w gpu own (lambda (r) (list (cat "DIST_SENDRECV 0 1 " (str (fxmod (fx+ r 1) 3)) " 100 " (str (fxmod (fx+ r 2) 3)) " i32 6") "DIST_ALLTOALL 0 2 100" "DIST_ALLTOALL 0 3 100 101"
+                                                     (cat "DIST_SENDRECV 0 4 " (str r) " 100 " (str r) " i32 6") "DIST_ALLTOALL 0 5 100 100"))))
+         (line (nccl-sim 2 gpu own (lambda (r) (if (fx= r 0) (list "DIST_SEND 0 1 1 100" "DIST_SEND 0 2 1 9") (list "DIST_RECV 0 1 0 i32 6" "DIST_RECV 0 2 0 bool 6")))))
+         (aa (lambda (r) (encode 2 (steps-from 3 (lambda (q) (list (fx+ (fx* 10 q) (fx* 2 r)) (fx+ (fx* 10 q) (fx+ 1 (fx* 2 r))))) 0))))
+         ;; Ranks 0 and 2 form one group, ordered by key, so rank 2 comes first. Rank 1 stays out.
+         (sp (nccl-sim w gpu own (lambda (r) (list (cat "DIST_SPLIT 0 1 " (if (fx= r 1) "-1" "5") " " (str (fx- 9 r))) (if (fx= r 1) "DIST_PG_INFO 0" "DIST_BROADCAST 1 1 0 100") "DIST_SPLIT 0 1 0 0"))))
+         (flt (nccl-sim 2 gpu own (lambda (r) (list (if (fx= r 1) "DIST_FAULT uid_drop:1" "DIST_FAULT none") "DIST_SPLIT 0 1 0 0" (if (fx= r 0) "DIST_FAULT go_skip" "DIST_FAULT none") "DIST_SPLIT 0 1 0 0"))))
+         (far (sim 2 (lambda (r) (list (fresh-rank r (map)) nil (list (init r 2 "nccl") (cat "DIST_SPLIT 0 " (if (fx= r 0) "99" "1") " 0 0")))))))
+    (total (list
+             (check-data "sendrecv" ring 1 0 w (lambda (r) (encode 2 (seq 6 (fx* 10 (fxmod (fx+ r 2) 3)) 1)))) (check-data "alltoall" ring 2 0 w aa)
+             (check-reply "alltoall into" ring 3 0 w "101") (all-tensors "alltoall into" ring 101 0 w aa)
+             (check-reply "send to itself" ring 4 0 w (lambda (r) (cat "ERR_INVALID_ARG: invalid P2P peers send=" (str r) " recv=" (str r) " (rank " (str r) " of 3)")))
+             (check-reply "alltoall onto itself" ring 5 0 w "ERR_INVALID_ARG: invalid all-to-all dtype, shape, device, or overlap")
+             (same "send reply" (cdr (replies line 0)) '("0" "ERR_STALE_HANDLE: stale send handle")) (same "recv data" (reply-data line 1 1) (encode 2 (seq 6 0 1)))
+             (same "recv type" (nth 2 (replies line 1)) "ERR_INVALID_ARG: unsupported NCCL P2P dtype or negative recv numel")
+             (check-reply "split" sp 1 0 w (lambda (r) (case r (0 "1 1 2") (1 "-1 -1 0") (else "1 0 2")))) (same "split broadcast" (reply-data sp 0 2) (encode 2 (seq 6 20 1)))
+             (check-reply "split again" sp 3 0 w (lambda (r) (if (fx= r 1) "ERR_DIST_SCHEDULE_MISMATCH: parent rank 2 rejected DIST_SPLIT" "ERR_INVALID_ARG: split new_pg 1 already active")))
+             (check-reply "uid lost" flt 2 0 2 (lambda (r) (if (fx= r 1) "ERR_DIST_FAULT_INJECTED: fault injected (uid_drop): parent rank 1 dropped its sub-group uid"
+                                                             "ERR_DIST_PEER_REJECTED: parent rank 1 did not confirm its sub-group uid; DIST_SPLIT aborted cleanly")))
+             (same "split skipped" (nth 4 (replies flt 0)) "ERR_DIST_FAULT_INJECTED: fault injected (go_skip): parent rank 0 skipped split ncclCommInitRank")
+             (check-reply "split target" far 1 0 2 (lambda (r) (if (fx= r 0) "ERR_INVALID_ARG: split new_pg 99 out of range or equal to parent" "ERR_DIST_SCHEDULE_MISMATCH: parent rank 0 rejected DIST_SPLIT")))))))
+
+;;; ---- One-shot arena ----
+
+(def- t-arena () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 64 (fx* 2 r) 1 nil))) (list 101 0 (zeros 256)) (list 102 8 (bf16s (ramp 24 r 1 nil))) (list 103 8 (zeros 48)) (list 104 2 (zeros 256)))))
+         (stp (lambda (r) (list "DIST_P2P_AR_INIT 0 8192" "DIST_P2P_AR_INFO 0" marked "DIST_P2P_ALLREDUCE 0 100 101 sum" "DIST_P2P_ALLREDUCE 0 102 103 mean" "DIST_P2P_AR_INIT 0 8192" "DIST_P2P_ALLREDUCE 0 104 104 sum"
+                                "DIST_P2P_AR_FREE 0" "DIST_P2P_ALLREDUCE 0 100 101 max")))
+         (ipc (nccl-sim 2 gpu own stp)) (shm (nccl-sim 4 (lambda (r) (map ':native 0)) own stp)) (none (nccl-sim 2 (lambda (r) (map ':peer-access 0)) own stp))
+         (hidden (nccl-sim 3 (lambda (r) (map ':native 0 ':peer-access 0 ':peer (map 'no-shm t))) own (lambda (r) (list "DIST_P2P_AR_INIT 0"))))
+         (odd (nccl-sim 2 gpu own (lambda (r) (list (if (fx= r 0) "DIST_P2P_AR_INIT 0 8192" "DIST_P2P_AR_INIT 0 65536")))))
+         (solo (nccl-sim 1 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" "DIST_P2P_ALLREDUCE 0 100 101 sum" "DIST_P2P_ALLREDUCE 0 100 100 sum"))))
+         (hung (nccl-sim 2 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" (lambda (rt) (cdr (write-mem rt (fx+ 4 (loose (at (get (get (get rt ':dist) ':ctrl) 0) 0))) (bytes-u32 1)))) "DIST_P2P_ALLREDUCE 0 100 101 sum")))))
+    (total (list
+             (check-reply "ipc init" ipc 1 0 2 "p2p=1 mode=ipc world=2 max_bytes=8192 ctas=8 nvlink=1")
+             (check-reply "ipc info" ipc 2 0 2 (lambda (r) (cat "p2p=1 mode=ipc world=2 rank=" (str r) " max_bytes=8192 ctas=8 timeout_hit=0 stale_replays=0")))
+             (check-reply "ipc sum" ipc 3 0 2 "p2p") (all-tensors "one-shot mean" ipc 103 0 2 (lambda (r) (bf16s (map-list (lambda (i) (+ (f64 i) 0.5)) (seq 24 0 1) nil))))
+             (check-reply "second init" ipc 5 0 2 "p2p=1 mode=ipc world=2 max_bytes=8192 ctas=8 nvlink=1") (check-reply "type the kernels lack" ipc 6 0 2 "nccl")
+             (check-reply "free" ipc 7 0 2 "0") (check-reply "after free" ipc 8 0 2 "nccl") (all-tensors "after free" ipc 101 0 2 (lambda (r) (f32s (ramp 64 2 1 nil))))
+             (check-reply "shm init" shm 1 0 4 "p2p=1 mode=shm world=4 max_bytes=8192 ctas=8 nvlink=0") (check-reply "shm sum" shm 3 0 4 "p2p")
+             (all-tensors "shm mean" shm 103 0 4 (lambda (r) (bf16s (map-list (lambda (i) (+ (f64 i) 1.5)) (seq 24 0 1) nil))))
+             (same "shm kernels" (list (nth 0 (calls shm 0)) (nth 2 (calls shm 0))) '("alien_p2p_ar_shm_f32_w4_v4" "alien_p2p_ar_shm_bf16_generic"))
+             (check-reply "no peer access falls back to shm" none 1 0 2 "p2p=1 mode=shm world=2 max_bytes=8192 ctas=8 nvlink=0")
+             (check-reply "no transport" hidden 1 0 3 "p2p=0 world=3 max_bytes=0 fallback=nccl")
+             (check-reply "sizes differ" odd 1 0 2 "ERR_DIST_SCHEDULE_MISMATCH: DIST_P2P_AR_INIT max_bytes mismatch across ranks (rank 1)")
+             (same "one rank" (cdr (replies solo 0)) '("p2p=0 world=1 max_bytes=0 fallback=nccl" "local" "local")) (same "local copy" (tensor-bytes solo 0 101) (f32s (ramp 64 0 1 nil)))
+             (check-reply "watchdog" hung 2 0 2 "ERR_DIST_TIMEOUT: P2P one-shot AllReduce GPU watchdog timed out on pg 0 (peer absent or stalled)")))))
+
+;;; ---- Dedicated comm stream ----
+
+(def- t-async () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 8 r 1 nil))) (list 101 0 (zeros 32)) (list 102 2 (encode 2 (seq 4 (fx* 10 r) 1))) (list 103 2 (zeros 16)))))
+         (out (nccl-sim 2 gpu own (lambda (r) (list "DIST_COMM_STREAM_INIT 0" "DIST_ALLREDUCE_ASYNC 0 sum 100 101" "DIST_COMM_WAIT 0" "DIST_COMM_SYNC 0" "DIST_ALLREDUCE_ASYNC 0 avg 100 101 bf16 3" "DIST_COMM_WAIT 0 3"
+                                                    "DIST_ALLTOALL_ASYNC 0 102 103 native 1" "DIST_COMM_WAIT 0 2" "DIST_COMM_WAIT 0 8" "DIST_ALLTOALL_ASYNC 0 102 103 bf16" "DIST_ALLTOALL_ASYNC 0 102 9" "DIST_ALLREDUCE_ASYNC 0 sum 100 103"
+                                                    "DIST_ALLREDUCE_ASYNC 0 sum 100 101 f64" "DIST_ALLREDUCE_ASYNC 0 min 100 101" "DIST_PG_INFO 0" "DIST_ALLREDUCE_ASYNC 0 sum 100 101 bf16 3" "DIST_DESTROY 0"))))
+         (nocast (nccl-sim 2 (lambda (r) (if (fx= r 1) (map ':fail (map 'module-load 1)) (map))) own (lambda (r) (list "DIST_COMM_STREAM_INIT 0" "DIST_ALLREDUCE_ASYNC 0 sum 100 101 bf16"))))
+         (vary (nccl-sim 2 gpu (lambda (r) (list (list 100 2 (encode 2 (v-in 2 r))) (list 101 2 (zeros (fx* 4 (length (v-out 2 r)))))))
+                 (lambda (r) (list (lambda (rt) (d/dist-comm-alltoallv driver rt 0 100 101 (list (fx+ r 1) (fx+ r 2)) (list (fx+ r 1) (fx+ r 2)) nil 0)) (lambda (rt) (d/dist-comm-alltoallv driver rt 0 100 101 '(1) '(1) nil 0))))))
+         (broken (nccl-sim 2 (lambda (r) (map ':fail (map 'all-reduce 6))) own (lambda (r) (list "DIST_ALLREDUCE_ASYNC 0 sum 100 101" "DIST_COMM_SYNC 0")))))
+    (total (list
+             (check-reply "stream init" out 1 0 2 "ready=1 bf16=1") (check-reply "async allreduce" out 2 0 2 "0") (check-reply "wait" out 3 0 2 "0") (check-reply "sync" out 4 0 2 "0")
+             (check-reply "bf16 wire" out 5 0 2 "0") (check-reply "slot 3" out 6 0 2 "0") (check-reply "async alltoall" out 7 0 2 "0")
+             (all-tensors "async alltoall" out 103 0 2 (lambda (r) (encode 2 (list (fx* 2 r) (fx+ 1 (fx* 2 r)) (fx+ 10 (fx* 2 r)) (fx+ 11 (fx* 2 r))))))
+             (all-tensors "bf16 reuse of a waited slot" out 101 0 2 (lambda (r) (f32s (ramp 8 1 2 nil))))
+             (check-reply "empty slot" out 8 0 2 "ERR_INVALID_ARG: DIST_COMM_WAIT: event slot 2 has no recorded async op") (check-reply "bad slot" out 9 0 2 "ERR_INVALID_ARG: ev_slot 8 out of range [0, 8)")
+             (check-reply "bf16 needs floats" out 10 0 2 "ERR_INVALID_ARG: DIST_ALLTOALL_ASYNC validation failed (-14)") (check-reply "stale" out 11 0 2 "ERR_STALE_HANDLE: DIST_ALLTOALL_ASYNC validation failed (-1)")
+             (check-reply "shape" out 12 0 2 "ERR_SHAPE: DIST_ALLREDUCE_ASYNC validation failed (-11)") (check-reply "precision" out 13 0 2 "ERR_INVALID_ARG: invalid wire precision 'f64' (expected f32, native, or bf16)")
+             (check-reply "async op" out 14 0 2 "ERR_INVALID_ARG: DIST_ALLREDUCE_ASYNC invalid op 'min'")
+             (check-reply "info" out 15 0 2 (lambda (r) (cat "rank=" (str r) " world=2 backend=nccl aborted=0 nccl_version=22203 p2p=1 live_groups=1 comm_stream=1 graph_ok=0 oneshot=0"))) (check-reply "destroy" out 17 0 2 "")
+             (check-reply "one rank without casts" nocast 1 0 2 "ready=1 bf16=0") (check-reply "bf16 refused everywhere" nocast 2 0 2 "ERR_NO_CUDA: BF16 wire cast unavailable on one or more ranks in process group")
+             (check-reply "variable async" vary 1 0 2 "t") (all-tensors "variable async" vary 101 0 2 (lambda (r) (encode 2 (v-out 2 r))))
+             (check-reply "split count" vary 2 0 2 "ERR_INVALID_ARG: DIST_ALLTOALLV_ASYNC invalid world_size or NULL splits")
+             (check-reply "launch fails" broken 1 0 2 "ERR_DIST_NCCL: DIST_ALLREDUCE_ASYNC ncclAllReduce failed") (check-reply "group is gone" broken 2 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")))))
+
+;;; ---- Fused allreduce ----
+
+(def- t-multi () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 3 r 1 nil))) (list 101 0 (f32s (ramp 5 (fx* 10 r) 1 nil))) (list 102 0 "") (list 103 0 (zeros 12)) (list 104 0 (zeros 20)) (list 105 2 (encode 2 '(1 2 3))) (list 106 9 (encode 9 '(1 2 3))))))
+         (stp (lambda (r) (list "DIST_ALLREDUCE_MULTI 0 1 sum 3 100,102,101 103,102,104" marked "DIST_ALLREDUCE_MULTI 0 2 max 2 100,101" "DIST_ALLREDUCE_MULTI 0 3 sum 1 102" "DIST_ALLREDUCE_MULTI 0 4 sum 2 100,9"
+                                "DIST_ALLREDUCE_MULTI 0 5 sum 2 100,105" "DIST_ALLREDUCE_MULTI 0 6 sum 3 100,101,100" "DIST_ALLREDUCE_MULTI 0 7 min 1 100" "DIST_ALLREDUCE_MULTI 0 8 sum 2 100" "DIST_ALLREDUCE_MULTI 0 9 sum 0 100"
+                                "DIST_ALLREDUCE_MULTI 0 x sum 1 100")))
+         (dev (nccl-sim 2 gpu own stp)) (plain (nccl-sim 2 (env-of "ALIEN_ML_MULTI_PACK_KERNEL" "0") own stp)) (hst (nccl-sim 2 (lambda (r) (host-nccl)) own stp))
+         (diff (nccl-sim 2 gpu own (lambda (r) (list (if (fx= r 0) "DIST_ALLREDUCE_MULTI 0 1 sum 2 100,101" "DIST_ALLREDUCE_MULTI 0 1 sum 2 101,100")))))
+         (cap (nccl-sim 2 (lambda (r) (map ':graphs (map 3 (map ':mask 0 ':gen (map))))) own (lambda (r) (list (set-key ':capturing t) marked "DIST_ALLREDUCE_MULTI 0 1 sum 2 100,101 103,104" "DIST_ALLREDUCE 0 2 sum 100" "DIST_BARRIER 0 3"))))
+         (both (lambda (tag out)
+                 (total (list (check-reply (cat tag " multi") out 1 0 2 "3") (all-tensors (cat tag " first") out 103 0 2 (lambda (r) (f32s '(1.0 3.0 5.0)))) (all-tensors (cat tag " second") out 104 0 2 (lambda (r) (f32s '(10.0 12.0 14.0 16.0 18.0))))
+                              (all-tensors (cat tag " in place") out 101 0 2 (lambda (r) (f32s (ramp 5 10 1 nil)))) (check-reply (cat tag " empty") out 3 0 2 "1")
+                              (check-reply (cat tag " stale") out 4 0 2 "ERR_STALE_HANDLE: stale handle at multi index 1")
+                              (check-reply (cat tag " types") out 5 0 2 "ERR_INVALID_ARG: multi index 1: every input/output must share one dtype, device and numel pairing")
+                              (check-reply (cat tag " alias") out 6 0 2 "ERR_INVALID_ARG: multi destinations 0 and 2 alias the same tensor") (check-reply (cat tag " op") out 7 0 2 "ERR_INVALID_ARG: unsupported allreduce op: min")
+                              (check-reply (cat tag " csv") out 8 0 2 "ERR_PARSE: invalid bucket handle CSV") (check-reply (cat tag " count") out 9 0 2 "ERR_INVALID_ARG: tensor count 0 out of range 1..512")
+                              (check-reply (cat tag " parse") out 10 0 2 "ERR_PARSE: DIST_ALLREDUCE_MULTI expects pg seq op n in_csv [out_csv]"))))))
+    (total (list (both "kernel" dev) (both "copies" plain) (both "host" hst)
+                 (same "kernel calls" (take-list (calls dev 0) 7) '("alien_fx_stage" all-gather "alien_fx_pick" htod-async "alien_multi_copy" all-reduce "alien_multi_copy"))
+                 (check-reply "layouts differ" diff 1 0 2 (lambda (r) (starts (nth 1 (replies diff r)) "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch with rank ")))
+                 (check-reply "captured" cap 1 0 2 "2") (check-reply "captured allreduce goes to the graph module" cap 2 0 2 "555") (check-reply "no barrier in a capture" cap 3 0 2 "ERR_CAPTURE: dist operations cannot run during CUDA Graph capture")
+                 (all-tensors "captured data" cap 104 0 2 (lambda (r) (f32s '(10.0 12.0 14.0 16.0 18.0)))) (same "graph record" (take-list (car (traced cap 0 'graph-commit)) 5) '(0 8 1 12 0)) (same "graph calls" (member 'graph-reduce (calls cap 0)) '(graph-reduce "alien_multi_copy" graph-commit capture-allreduce))))))
+(def- take-list ((xs (list any)) (n i64)) -> (list any) (sub-list xs 0 n))
+;; s itself when it starts with pre, so a longer reply can be compared by its start.
+(def- starts ((s str) (pre str)) -> str (if (string-eq-at s 0 pre) s pre))
+
+;;; ---- Host-reduced allreduce ----
+
+(def- t-hostred () -> i64
+  (let* ((w 3) (n 65536) (own (lambda (r) (list (list 100 0 (f32s (ramp n r 1 nil))) (list 101 8 (bf16s (copies-of (f64 (fx+ r 1)) 64))) (list 102 0 (f32s '(1.0 2.0))))))
+         (stp (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 100" marked "DIST_ALLREDUCE 0 2 sum 101" "DIST_ALLREDUCE 0 3 mean 100" "DIST_ALLREDUCE 0 4 sum 102" "DIST_HOSTRED 0 -1" "DIST_HOSTRED 0 3000000000" "DIST_HOSTRED 1 5"
+                                "DIST_DESTROY 0")))
+         (ok (nccl-sim w gpu own stp)) (nospace (nccl-sim w (lambda (r) (if (fx= r 2) (map ':fallocate 28) (map))) own (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101" marked "DIST_ALLREDUCE 0 2 sum 101"))))
+         (torn (nccl-sim w gpu own (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101" (cat "DIST_ALLREDUCE 0 " (if (fx= r 2) "9" "2") " sum 101") "DIST_BARRIER 0 10"))))
+         (hung (nccl-sim w gpu own (lambda (r) (append (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101") (if (fx= r 1) nil (list "DIST_ALLREDUCE 0 2 sum 101"))))))
+         (early (nccl-sim 2 gpu own (lambda (r) (append (if (fx= r 0) (list "DIST_HOSTRED 0 128") (list "DIST_HOSTRED 0 0")) (list "DIST_ALLREDUCE 0 1 sum 101"))))))
+    (total (list
+             (check-reply "threshold" ok 1 0 w "hostred_bytes=128") (check-data "host sum" ok 2 0 w (lambda (r) (f32s (ramp n 3 3 nil)))) (check-data "host bf16 sum" ok 3 0 w (lambda (r) (bf16s (copies-of 6.0 64))))
+             (check-data "host mean" ok 4 0 w (lambda (r) (h/reduce-many (list (f32s (ramp n 0 1 nil)) (f32s (ramp n 1 1 nil)) (f32s (ramp n 2 1 nil))) nil 3))) (check-data "small stays on NCCL" ok 5 0 w (lambda (r) (f32s '(3.0 6.0))))
+             (same "pipeline" (take-list (calls ok 0) 6) '(dtoh-async write64 htod-async write64 event-record stream-wait-event))
+             (check-reply "follow the environment" ok 6 0 w "hostred_bytes=0") (check-reply "threshold range" ok 7 0 w "ERR_PARSE: DIST_HOSTRED expects pg bytes|-1") (check-reply "threshold group" ok 8 0 w "ERR_INVALID_ARG: invalid or inactive pg_id 1")
+             (check-reply "teardown" ok 9 0 w "") (check-data "full tmpfs uses NCCL" nospace 2 0 w (lambda (r) (bf16s (copies-of 6.0 64)))) (same "and is not retried" (member 'write64 (calls nospace 0)) nil)
+             (same "host schedule mismatch" (nth 3 (replies torn 0)) "ERR_DIST_SCHEDULE_MISMATCH: host-reduce schedule mismatch with rank 2 (op=81 vs 81, seq=2 vs 9, numel=64 vs 64)") (check-reply "and the group is gone" torn 4 0 w "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")
+             (same "host peer silent" (nth 3 (replies hung 0)) "ERR_DIST_TIMEOUT: host-reduce preflight timed out waiting for rank 1")
+             (check-reply "thresholds differ" early 2 0 2 (lambda (r) (cat "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch with rank " (str (fx- 1 r)) " (seq=1 vs 1, op=" (if (fx= r 0) "81 vs 1" "1 vs 81") ", numel=64 vs 64, dtype=8 vs 8, arg=0 vs 0)")))))))
+
+;;; ---- Lane audits ----
+
+(def- audit ((n int)) -> any (lambda (rt) (d/dist-audit-async driver rt 0 8 (list 0 257 n 0 0 0))))
+(def- prepare-audit ((rt map)) -> any (d/dist-audit-prepare driver rt 0))
+(def- lane-check ((rt map)) -> any (d/dist-lane-check driver rt -1 t))
+(def- t-lanes () -> i64
+  (let* ((none (lambda (r) nil)) (every (env-of "ALIEN_ML_DIST_ASYNC_AUDIT" "2"))
+         (good (nccl-sim 2 every none (lambda (r) (list "DIST_BARRIER 0 1" prepare-audit (audit 5) (audit 6) lane-check "DIST_BARRIER 0 2"))))
+         (bad (nccl-sim 2 every none (lambda (r) (list "DIST_BARRIER 0 1" prepare-audit (audit 5) (audit (fx+ 6 r)) lane-check lane-check "DIST_BARRIER 0 2"))))
+         (late (nccl-sim 2 gpu none (lambda (r) (list prepare-audit (audit (fx+ 5 r)) "DIST_BARRIER 0 1")))))
+    (total (list (check-reply "audit agrees" good 5 0 2 "t") (check-reply "barrier follows" good 6 0 2 "")
+                 (check-reply "audit differs" bad 5 0 2 (lambda (r) (starts (nth 5 (replies bad r)) (cat "ERR_DIST_SCHEDULE_MISMATCH: async collective schedule diverged on group 0 (lane audit #0): rank " (str (fx- 1 r)) " had enqueued 2 async collectives (hash "))))
+                 (check-reply "reported once" bad 6 0 2 "t") (check-reply "group aborted" bad 7 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")
+                 (check-reply "next exchange compares" late 3 0 2 (lambda (r) (starts (nth 3 (replies late r)) (cat "ERR_DIST_SCHEDULE_MISMATCH: async collective schedule diverged: rank " (str (fx- 1 r)) " enqueued 1 async collectives (hash "))))))))
+
+;;; ---- Refusals and driver failures ----
+
+;; Runs lines on one rank after a one-rank DIST_INIT and compares the replies.
+(def- table ((what str) (over map) (backend str) (rows (list any))) -> i64
+  (let ((out (sim 1 (lambda (r) (list (fresh-rank 0 over) (list (list 100 0 (f32s '(1.0 2.0 3.0))) (list 101 0 (zeros 12)) (list 102 6 (encode 9 '(1 0 1)))) (cons (init 0 1 backend) (map-list (lambda (x) (car x)) rows nil)))))))
+    (same what (cdr (replies out 0)) (map-list (lambda (x) (cadr x)) rows nil))))
+(def- parse-errors () -> (list any)
+  (map-list (lambda (v) (list v "ERR_PARSE: bad DIST_* args"))
+    '("DIST_ALL_TO_ALL 0 1" "DIST_INIT 1 0 1 tcp h 1 tok" "DIST_ALLREDUCE_SLICE 0 1 sum 100 101 -1 2" "DIST_ALLREDUCE 0 1 sum" "DIST_ALLREDUCE 0 +1 sum 100" "DIST_ALLGATHER 0 1 x" "DIST_REDUCESCATTER 0 1 sum 100 1 2" "DIST_BROADCAST 0 1 z 100"
+      "DIST_BARRIER 0" "DIST_DESTROY 9999999999") nil))
+(def- p2p-parse-errors () -> (list any)
+  (map-list (lambda (v) (list v (cat "ERR_PARSE: " (sub v 0 (bytes-find-byte v 0 32)) " invalid argument count or format")))
+    '("DIST_SEND 0 1 -1 100" "DIST_RECV 0 1 0 f99 4" "DIST_SENDRECV 0 1 0 100 1 f32" "DIST_ALLTOALL 0 1 100 0" "DIST_SPLIT 0 1 2" "DIST_P2P_AR_INIT 0 x" "DIST_P2P_AR_INFO 0 1" "DIST_P2P_ALLREDUCE 0 100 101" "DIST_P2P_AR_FREE x" "DIST_FAULT a b"
+      "DIST_COMM_STREAM_INIT 0 1" "DIST_ALLTOALL_ASYNC 0 100" "DIST_ALLREDUCE_ASYNC 0 sum 100" "DIST_COMM_WAIT 0 x" "DIST_COMM_SYNC 0 1" "DIST_PG_INFO 00000000000000000000000000000000") nil))
+(def- t-refusals () -> i64
+  (total (list
+    (table "core parsing" (cpu) "tcp" (parse-errors)) (table "p2p parsing" (cpu) "tcp" (p2p-parse-errors))
+    (table "init" (cpu) "tcp"
+      '(("DIST_INIT 16 0 1 tcp h 1 tok 0" "ERR_INVALID_ARG: pg_id out of range") ("DIST_INIT 0 0 1 tcp h 1 tok 0" "ERR_INVALID_ARG: pg_id already active") ("DIST_INIT 1 2 2 tcp h 1 tok 0" "ERR_INVALID_ARG: invalid rank/world_size")
+        ("DIST_INIT 1 0 2 tcp h 0 tok 0" "ERR_INVALID_ARG: invalid master_port (must be 1..65535)") ("DIST_INIT 1 0 1 mpi h 1 tok 0" "ERR_INVALID_ARG: unknown dist backend: mpi") ("DIST_INIT 1 0 1 nccl h 1 tok 0" "ERR_NO_CUDA: nccl transport requires --backend cuda")
+        ("DIST_INIT 1 0 2 tcp [bad 7 tok 0" "ERR_IO: invalid listen host/port: [bad:7") ("DIST_INIT 1 0 2 tcp nohost 7 tok 0" "ERR_IO: getaddrinfo(nohost:7) failed: Name or service not known") ("DIST_INIT 3 0 1 tcp h 1 tok 0" "3")))
+    (table "tcp groups refuse p2p" (cpu) "tcp"
+      '(("DIST_ALLREDUCE 0 1 min 100" "ERR_INVALID_ARG: DIST_ALLREDUCE: invalid op or src_rank") ("DIST_REDUCESCATTER 0 1 max 100" "ERR_INVALID_ARG: DIST_REDUCESCATTER: invalid op or src_rank") ("DIST_ALLREDUCE 0 1 sum 102" "ERR_INVALID_ARG: DIST_ALLREDUCE: unsupported dtype")
+        ("DIST_ALLREDUCE 0 1 sum 100 9" "ERR_STALE_HANDLE: DIST_ALLREDUCE: stale into handle") ("DIST_ALLREDUCE 0 1 sum 100 102" "ERR_INVALID_ARG: DIST_ALLREDUCE: bad into handle") ("DIST_ALLREDUCE 0 1 sum 100 101" "101") ("DIST_BROADCAST 0 1 1 100" "ERR_INVALID_ARG: invalid src_rank 1")
+        ("DIST_ALLGATHER 0 1 9" "ERR_STALE_HANDLE: stale input handle") ("DIST_ALLREDUCE 0 1 sum 0" "ERR_STALE_HANDLE: stale input handle") ("DIST_ALLGATHER 5 1 100" "ERR_INVALID_ARG: invalid or inactive pg_id 5") ("DIST_ALLREDUCE 0 1 sum 77" "ERR_INVALID_ARG: mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+        ("DIST_SEND 0 1 0 77" "ERR_INVALID_ARG: mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD") ("DIST_SEND 0 1 0 100" "ERR_UNSUPPORTED: P2P/all-to-all/split require a nccl process group (pg 0 is tcp)") ("DIST_P2P_AR_INIT 0" "p2p=0 world=1 max_bytes=0 fallback=tcp")
+        ("DIST_P2P_ALLREDUCE 0 100 101 sum" "ERR_UNSUPPORTED: DIST_P2P_ALLREDUCE requires an active nccl process group") ("DIST_ALLREDUCE_MULTI 0 1 sum 1 100" "ERR_UNSUPPORTED: DIST_ALLREDUCE_MULTI requires a live nccl process group") ("DIST_COMM_STREAM_INIT 0" "ERR_INVALID_ARG: dedicated NCCL comm stream requires a CUDA NCCL process group")
+        ("DIST_PG_INFO 0" "rank=0 world=1 backend=tcp aborted=0 nccl_version=0 p2p=0 live_groups=1 comm_stream=0 graph_ok=0 oneshot=0") ("DIST_PG_INFO 4" "ERR_INVALID_ARG: invalid or inactive pg_id 4") ("DIST_FAULT graph_skip:3" "armed=graph_skip:3") ("DIST_FAULT graph_skip:999" "ERR_PARSE: DIST_FAULT expects valid fault spec")
+        ("DIST_ALLREDUCEX 0" "none") ("SYNC" "none")))
+    (table "all-to-all-v" (cpu) "tcp"
+      '(("DIST_ALL_TO_ALL_V 0 1 100" "ERR_PARSE: bad DIST_ALL_TO_ALL_V args") ("DIST_ALL_TO_ALL_V 0 1 100 2 1 2 1 2" "ERR_INVALID_ARG: split count does not match world_size") ("DIST_ALL_TO_ALL_V 0 1 100 1 2 2" "ERR_INVALID_ARG: all_to_all_v: send_splits sum != input numel")
+        ("DIST_ALL_TO_ALL_V 0 1 100 1 -3 3" "ERR_INVALID_ARG: all_to_all_v: negative split") ("DIST_ALL_TO_ALL_V 0 1 100 1 3 2" "ERR_INVALID_ARG: all_to_all_v: self send_split != self recv_split") ("DIST_ALLTOALLV_QUANT 0 1 100 int4 3 1 3 3" "ERR_PARSE: bad DIST_ALLTOALLV_QUANT args")
+        ("DIST_ALLTOALLV_QUANT 0 1 100 int8 2 1 3 3" "ERR_INVALID_ARG: all_to_all_v_quant: int8 requires row_dim >= 3") ("DIST_ALLTOALLV_QUANT 0 1 102 bf16 1 1 3 3" "ERR_INVALID_ARG: all_to_all_v_quant: unsupported dtype") ("DIST_ALL_TO_ALL_V 0 1 9 1 3 3" "ERR_STALE_HANDLE: invalid input handle")))
+    (table "nccl refusals" (map) "nccl"
+      '(("DIST_ALLTOALLV_QUANT 0 1 100 bf16 1 1 3 3" "ERR_INVALID_ARG: all_to_all_v_quant is supported on TCP process groups") ("DIST_ALLREDUCE 0 1 sum 102" "ERR_INVALID_ARG: DIST_ALLREDUCE: unsupported dtype") ("DIST_P2P_ALLREDUCE 0 100 102 sum" "ERR_INVALID_ARG: DIST_P2P_ALLREDUCE requires matching CUDA slots")
+        ("DIST_P2P_ALLREDUCE 0 100 9 sum" "ERR_STALE_HANDLE: stale handle in DIST_P2P_ALLREDUCE") ("DIST_P2P_ALLREDUCE 0 100 101 min" "ERR_INVALID_ARG: unsupported P2P allreduce op: min") ("DIST_ALLTOALL 0 1 9" "ERR_STALE_HANDLE: stale all-to-all handle") ("DIST_ALLTOALLV_QUANT 0 1 100 f32 1 1 3 3" "1000 0"))))))
+
+(def- fail-with ((op sym) (rc any)) -> any (lambda (r) (map ':fail (map op rc))))
+(def- t-failures () -> i64
+  (let* ((one (lambda (r) (list (list 100 0 (f32s '(1.0 2.0))) (list 101 0 (zeros 8))))) (first (lambda (over stp) (nth 1 (replies (nccl-sim 1 over one (lambda (r) stp)) 0))))
+         (init-only (lambda (over) (car (replies (nccl-sim 1 over one (lambda (r) nil)) 0)))) (pair (lambda (over stp) (nth 1 (replies (nccl-sim 2 over one (lambda (r) stp)) 0))))
+         (off (lambda (m) (lambda (r) (map-merge (map ':env (map "ALIEN_ML_DIST_FAST_EXCHANGE" "0")) m)))) (wait-late (lambda (rt) (put rt ':busy 600))) (wait-bad (lambda (rt) (put rt ':busy 700)))
+         (poisoned (nccl-sim 1 gpu one (lambda (r) (list wait-bad "DIST_ALLREDUCE 0 1 sum 100" (lambda (rt) (cons (get rt ':poisoned) rt)) "DIST_DESTROY 0")))))
+    (total (list
+             (same "no library" (init-only (lambda (r) (map ':env (map "ALIEN_ML_ALLOW_MOCK" "1" "ALIEN_ML_NCCL_LIB" "missing.so")))) "ERR_DIST_NCCL: dlopen(missing.so) failed: no such file")
+             (same "short library" (init-only (lambda (r) (map ':nccl-syms (set-of '(unique-id all-reduce) (map))))) "ERR_DIST_NCCL: missing required NCCL symbols in libnccl.so.2")
+             (same "no id" (init-only (fail-with 'unique-id 3)) "ERR_DIST_NCCL: ncclGetUniqueId failed") (same "no communicator" (init-only (fail-with 'comm-init 3)) "ERR_DIST_NCCL: ncclCommInitRank failed")
+             (same "no context" (init-only (fail-with 'set-ctx 1)) "ERR_CUDA: cuCtxSetCurrent failed before ncclCommInitRank")
+             (same "out of memory" (first (fail-with 'alloc 2) '("DIST_ALLREDUCE 0 1 sum 100")) "ERR_OOM: mock allocator is empty") (same "collective fails" (first (fail-with 'all-reduce 3) '("DIST_ALLREDUCE 0 1 sum 100")) "ERR_DIST_NCCL: ncclAllReduce failed")
+             (same "barrier buffer" (first (fail-with 'memset-d32 1) '("DIST_BARRIER 0 1")) "ERR_CUDA: failed to zero CUDA barrier buffer")
+             (same "exchange gather" (pair (fail-with 'all-gather 3) '("DIST_ALLREDUCE 0 1 sum 100")) "ERR_DIST_NCCL: NCCL schedule exchange all-gather failed") (same "check gather" (pair (off (map ':fail (map 'all-gather 3))) '("DIST_BARRIER 0 1")) "ERR_DIST_NCCL: NCCL preflight all-gather failed")
+             (same "check upload" (pair (off (map ':fail (map 'htod 1))) '("DIST_BARRIER 0 1")) "ERR_CUDA: cuMemcpyHtoD_v2 failed for NCCL preflight") (same "grouped send" (pair (fail-with 'send '(3 1)) '("DIST_ALLTOALL 0 1 100")) "ERR_DIST_NCCL: grouped all-to-all ncclSend/ncclRecv failed")
+             (same "peer never matched" (starts (first gpu (list wait-late "DIST_ALLREDUCE 0 1 sum 100")) "ERR_DIST_TIMEOUT: NCCL schedule exchange timed out (peer never matched) after ")
+                   (first gpu (list wait-late "DIST_ALLREDUCE 0 1 sum 100")))
+             (same "async error" (starts (first gpu (list wait-late (set-key ':async 6) "DIST_ALLREDUCE 0 1 sum 100")) "ERR_DIST_NCCL: NCCL schedule exchange hit an NCCL async error after ") (first gpu (list wait-late (set-key ':async 6) "DIST_ALLREDUCE 0 1 sum 100")))
+             (same "stream fault" (cdr (replies poisoned 0)) '("ERR_SESSION_POISONED: CUDA stream fault (700) during NCCL schedule exchange" "t" "ERR_SESSION_POISONED: session is poisoned"))
+             (same "capture" (first gpu (list (set-key ':capturing t) "DIST_DESTROY 0")) "ERR_CAPTURE: dist operations cannot run during CUDA Graph capture") (same "capture fault" (first gpu (list (set-key ':capture-fault t) "DIST_BARRIER 0 1")) "ERR_SESSION_POISONED: CUDA stream fault detected during capture query")
+             (same "model still open" (first (lambda (r) (map ':peer (map 'model-group? t))) '("DIST_DESTROY 0")) "ERR_INVALID_ARG: close the Llama-3 model before destroying its group")
+             (same "destroy fails" (first (fail-with 'comm-destroy 5) '("DIST_DESTROY 0")) "ERR_DIST_NCCL: ncclCommDestroy failed (5)")))))
+
+;;; ---- Poisoned sessions ----
+
+;; One accepted request per verb, in the order of dist-nccl-verb-names.
+(def- requests () -> (list any)
+  '("DIST_INIT 1 0 1 tcp h 1 tok 0" "DIST_DESTROY 0" "DIST_BARRIER 0 1" "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE_SLICE 0 1 sum 100 101 0 1" "DIST_ALLREDUCE_MULTI 0 1 sum 1 100" "DIST_ALLGATHER 0 1 100" "DIST_REDUCESCATTER 0 1 sum 100"
+    "DIST_BROADCAST 0 1 0 100" "DIST_ALL_TO_ALL 0 1 100" "DIST_ALL_TO_ALL_V 0 1 100 1 2 2" "DIST_ALLTOALLV_QUANT 0 1 100 f32 1 1 2 2" "DIST_SEND 0 1 0 100" "DIST_RECV 0 1 0 f32 2" "DIST_SENDRECV 0 1 0 100 0 f32 2" "DIST_ALLTOALL 0 1 100"
+    "DIST_SPLIT 0 1 0 0" "DIST_PG_INFO 0" "DIST_FAULT none" "DIST_P2P_AR_INIT 0" "DIST_P2P_AR_INFO 0" "DIST_P2P_AR_FREE 0" "DIST_P2P_ALLREDUCE 0 100 101 sum" "DIST_COMM_STREAM_INIT 0" "DIST_ALLREDUCE_ASYNC 0 sum 100 101"
+    "DIST_ALLTOALL_ASYNC 0 100 101" "DIST_COMM_WAIT 0" "DIST_COMM_SYNC 0" "DIST_HOSTRED 0 -1"))
+(def- trace-size ((rt map)) -> any (cons (length (get rt ':trace)) rt))
+(def- live-now ((rt map)) -> any (cons (d/dist-group-live rt 0) rt))
+(def- cleanup-owner ((rt map)) -> any (d/dist-nccl-cleanup-owner driver rt))
+(def- t-poison () -> i64
+  (let* ((one (lambda (r) (list (list 100 0 (f32s '(1.0 2.0))) (list 101 0 (zeros 8))))) (no "ERR_SESSION_POISONED: session is poisoned") (names (d/dist-nccl-verb-names))
+         (shut (lambda (backend over) (sim 1 (lambda (r) (list (fresh-rank 0 over) (one r) (append (list (init 0 1 backend) (set-key ':poisoned t) marked) (append (requests) (append names (list "DIST_ONESHOT 0 1" trace-size live-now cleanup-owner live-now)))))))))
+         (want (append (list "0") (append (copies-of no 58) (list "none" "0" "t" "t" "nil"))))
+         (lost (lambda (over) (sim 1 (lambda (r) (list (fresh-rank 0 over) (one r) (list (init 0 1 "tcp") "DIST_ALLREDUCE 0 1 sum 100" "DIST_PG_INFO 0" "DIST_DESTROY 0"))))))
+         (nccl (shut "nccl" (map))))
+    (total (list (same "one request per verb" (map-list (lambda (x) (car (words x 0 nil))) (requests) nil) names)
+                 (same "every verb is refused" (replies nccl 0) want) (same "on a tcp group too" (replies (shut "tcp" (cpu)) 0) want)
+                 ;; The driver is not touched before the cleanup, which must not join a faulted device.
+                 (same "cleanup aborts" (calls nccl 0) '(comm-abort))
+                 (same "a failed join poisons the session" (replies (lost (map ':fail (map 'sync 1))) 0) (list "0" "ERR_SESSION_POISONED: cuStreamSynchronize failed before dist read" no no))
+                 (same "a failed copy does not" (replies (lost (map ':fail (map 'dtoh 1))) 0)
+                   '("0" "ERR_CUDA: CUDA dist host copy failed" "rank=0 world=1 backend=tcp aborted=1 nccl_version=0 p2p=0 live_groups=1 comm_stream=0 graph_ok=0 oneshot=0" ""))
+                 (same "a group of one survives a failed quantized read" (replies (sim 1 (lambda (r) (list (fresh-rank 0 (map ':fail (map 'dtoh 1))) (one r) (list (init 0 1 "tcp") "DIST_ALLTOALLV_QUANT 0 1 100 bf16 1 1 2 2" (group-value ':aborted))))) 0)
+                   '("0" "ERR_CUDA: CUDA dist host copy failed" "nil"))))))
+
+;;; ---- One rank fails ----
+
+;; How often the clock had to jump because no rank could move. Zero means that nobody waited for a timeout.
+(def- jumps ((out (list any))) -> i64 (jump-loop out 0))
+(def- jump-loop ((xs (list any)) (m i64)) -> i64
+  (if (null xs) m (let ((j (bget (get (at (car xs) 2) ':board) ':jumps 0))) (jump-loop (cdr xs) (if (fx> j m) j m)))))
+;; Rank 1 failed step i with own. The others must fail in the same step with a text that starts with theirs, nobody may have
+;; waited for a timeout, and the group is gone everywhere.
+(def- stranded ((what str) (out (list any)) (w i64) (i i64) (own str) (theirs str)) -> i64
+  (total (list (check-reply what out i 0 w (lambda (r) (if (fx= r 1) own (starts (nth i (replies out r)) theirs)))) (same (cat what " nobody waited") (jumps out) 0)
+               (check-reply (cat what " group") out (fx+ i 1) 0 w "ERR_DIST_GROUP_ABORTED: process group 0 is aborted"))))
+(def- async-error ((what str)) -> str (cat "ERR_DIST_NCCL: " what " hit an NCCL async error after "))
+;; The state changes over for rank 1 only.
+(def- only-1 ((m map)) -> any (lambda (r) (if (fx= r 1) m (map))))
+
+;; As in the C server, a rank that refuses a collective over its own arguments or memory says so to its client only. It calls
+;; nothing its peer could see and keeps the group, and the peer times out.
+(def- refusal-case ((tag str) (backend str) (over any) (late str) (good str) (bad str) (why str)) -> i64
+  (let* ((out (sim 2 (lambda (r) (list (fresh-rank r (over r)) (list (list 100 0 (f32s (ramp 6 r 1 nil))) (list 101 0 (zeros 24))) (list (init r 2 backend) marked (if (fx= r 1) bad good) (group-value ':aborted))))))
+         (peer (nth 1 (replies out 0))))
+    (total (list (same (cat tag bad) (cdr (replies out 1)) (list why "nil")) (same (cat tag "peer of " bad) (starts peer late) peer)
+                 (same (cat tag "calls of " bad) (ops-of out 1 '(all-gather all-reduce send recv comm-abort store-u64 close)) nil)))))
+(def- refusal-rows () -> (list any)
+  '(("DIST_ALLREDUCE 0 5 sum 100" "DIST_ALLREDUCE 0 5 sum 9" "ERR_STALE_HANDLE: stale input handle") ("DIST_ALLREDUCE 0 5 sum 100" "DIST_ALLREDUCE 0 5 min 100" "ERR_INVALID_ARG: DIST_ALLREDUCE: invalid op or src_rank")
+    ("DIST_ALLREDUCE 0 5 sum 100" "DIST_ALLREDUCE 0 5 sum 77" "ERR_INVALID_ARG: mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD") ("DIST_ALLGATHER 0 5 100" "DIST_ALLGATHER 0 5 9" "ERR_STALE_HANDLE: stale input handle")
+    ("DIST_REDUCESCATTER 0 5 sum 100" "DIST_REDUCESCATTER 0 5 sum 100 9" "ERR_STALE_HANDLE: DIST_REDUCESCATTER: stale into handle") ("DIST_BROADCAST 0 5 0 100" "DIST_BROADCAST 0 5 7 100" "ERR_INVALID_ARG: invalid src_rank 7")
+    ("DIST_ALL_TO_ALL 0 5 100" "DIST_ALL_TO_ALL 0 5 9" "ERR_STALE_HANDLE: invalid input handle") ("DIST_ALL_TO_ALL_V 0 5 100 2 3 3 3 3" "DIST_ALL_TO_ALL_V 0 5 100 2 3 2 3 2" "ERR_INVALID_ARG: all_to_all_v: send_splits sum != input numel")
+    ("DIST_ALL_TO_ALL_V 0 5 100 2 3 3 3 3" "DIST_ALL_TO_ALL_V 0 5 100 1 6 6" "ERR_INVALID_ARG: split count does not match world_size")))
+(def- nccl-rows () -> (list any)
+  '(("DIST_ALLREDUCE_SLICE 0 5 sum 100 101 0 2" "DIST_ALLREDUCE_SLICE 0 5 sum 100 101 5 2" "ERR_INVALID_ARG: invalid DIST_ALLREDUCE_SLICE slots or range") ("DIST_ALLREDUCE_MULTI 0 5 sum 1 101" "DIST_ALLREDUCE_MULTI 0 5 sum 1 9" "ERR_STALE_HANDLE: stale handle at multi index 0")
+    ("DIST_ALLTOALL 0 5 100" "DIST_ALLTOALL 0 5 9" "ERR_STALE_HANDLE: stale all-to-all handle")))
+(def- refusal-table ((tag str) (backend str) (over any) (late str) (rows (list any))) -> i64
+  (total (map-list (lambda (x) (refusal-case tag backend over late (car x) (cadr x) (nth 2 x))) rows nil)))
+;; A record with a negative operation, as the graph module sends it for a capture that failed on rank 1.
+(def- failed-capture ((r i64)) -> any (lambda (rt) (d/dist-preflight driver rt 0 (p/make-pf 0 (if (fx= r 1) -1 258) 5 0 0 0) t)))
+(def- t-refused () -> i64
+  (let* ((c1 (env-of "ALIEN_ML_DIST_FAST_EXCHANGE" "0")) (tcp (lambda (r) (cpu))) (one (lambda (r) (list (list 100 0 (f32s (ramp 6 r 1 nil))))))
+         (full (nccl-sim 2 (only-1 (map ':fail (map 'alloc '(1 1)))) one (lambda (r) (list "DIST_ALLREDUCE 0 5 sum 100" (group-value ':aborted)))))
+         (all-bad (lambda (backend over) (sim 2 (lambda (r) (list (fresh-rank r over) (one r) (list (init r 2 backend) (if (fx= r 0) "DIST_ALLREDUCE 0 5 min 100" "DIST_ALLREDUCE 0 5 sum 9") "DIST_BARRIER 0 6"))))))
+         (each (lambda (r) (list "0" (if (fx= r 0) "ERR_INVALID_ARG: DIST_ALLREDUCE: invalid op or src_rank" "ERR_STALE_HANDLE: stale input handle") "")))
+         (graph (lambda (over) (nccl-sim 2 over one (lambda (r) (list (failed-capture r) "DIST_BARRIER 0 6"))))) (seen (graph gpu)) (seen-c1 (graph c1)))
+    (total (list
+             (refusal-table "exchange " "nccl" gpu "ERR_DIST_TIMEOUT: NCCL schedule exchange timed out (peer never matched) after " (append (refusal-rows) (nccl-rows)))
+             (refusal-table "C1 " "nccl" c1 "ERR_DIST_TIMEOUT: NCCL preflight timed out (peer never matched) after " (append (refusal-rows) (nccl-rows))) (refusal-table "tcp " "tcp" tcp "ERR_DIST_TIMEOUT: preflight ring exchange failed" (refusal-rows))
+             (same "no memory" (cdr (replies full 1)) '("ERR_OOM: mock allocator is empty" "nil"))
+             (each-rank "all refuse" (all-bad "nccl" (map)) 0 2 each) (each-rank "all refuse on C1" (all-bad "nccl" (host-nccl)) 0 2 each) (each-rank "all refuse on tcp" (all-bad "tcp" (cpu)) 0 2 each)
+             ;; The exchange names the rank and keeps the group. The older check knows no such record, so there it is a mismatch.
+             (check-reply "failed capture" seen 1 0 2 "ERR_DIST_PEER_REJECTED: rank 1 rejected collective seq=5 locally (bad argument or local failure); group stays healthy") (check-reply "group stays" seen 2 0 2 "")
+             (check-reply "failed capture on C1" seen-c1 1 0 2 (lambda (r) (cat "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch with rank " (str (fx- 1 r)) " (seq=5 vs 5, op=" (if (fx= r 0) "258 vs -1" "-1 vs 258") ", numel=0 vs 0)")))
+             (check-reply "group is gone" seen-c1 2 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")))))
+
+;; The check without the one-call exchange. Rank 2 of 3 runs bad while the others run good. Every rank must name the first rank
+;; that differs from it, start no data transfer and give up the group.
+(def- slow-case ((tag str) (over any) (good str) (bad str) (mine str) (yours str)) -> i64
+  (let* ((w 3) (out (nccl-sim w over (lambda (r) (list (list 100 0 (f32s (ramp 6 r 1 nil))) (list 101 0 (f32s '(1.0 2.0 3.0))) (list 102 2 (encode 2 (seq 6 r 1))))) (lambda (r) (list marked (if (fx= r 2) bad good) "DIST_BARRIER 0 9"))))
+         (what (cat tag good " against " bad)) (both (lambda (a b) (words (cat a " " b) 0 nil))) (tell (lambda (xs) (cat "(seq=" (nth 0 xs) " vs " (nth 3 xs) ", op=" (nth 1 xs) " vs " (nth 4 xs) ", numel=" (nth 2 xs) " vs " (nth 5 xs) ")"))))
+    (total (list (check-reply what out 1 0 w (lambda (r) (cat "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch with rank " (if (fx= r 2) "0 " "2 ") (tell (if (fx= r 2) (both yours mine) (both mine yours))))))
+                 (check-reply (cat what " group") out 2 0 w "ERR_DIST_GROUP_ABORTED: process group 0 is aborted") (same (cat what " nobody waited") (jumps out) 0)
+                 (total (map-list (lambda (r) (same (cat what " calls") (ops-of out r '(all-gather all-reduce broadcast comm-abort)) '(all-gather comm-abort))) '(0 1 2) nil))))))
+(def- t-slow-check () -> i64
+  (let ((rows (lambda (tag over)
+                (total (list (slow-case tag over "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 2 sum 100" "1 1 6" "2 1 6") (slow-case tag over "DIST_ALLREDUCE 0 1 sum 100" "DIST_BROADCAST 0 1 0 100" "1 1 6" "1 4 6")
+                             (slow-case tag over "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 1 sum 101" "1 1 6" "1 1 3") (slow-case tag over "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 1 max 100" "1 1 6" "1 1 6")
+                             (slow-case tag over "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 1 sum 102" "1 1 6" "1 1 6") (slow-case tag over "DIST_ALLGATHER 0 1 100" "DIST_ALLGATHER 0 1 102" "1 2 6" "1 2 6")
+                             (slow-case tag over "DIST_ALLGATHER 0 1 100" "DIST_BARRIER 0 1" "1 2 6" "1 5 0"))))))
+    (fx+ (rows "device " (env-of "ALIEN_ML_DIST_FAST_EXCHANGE" "0")) (rows "host " (lambda (r) (host-nccl))))))
+
+;; DIST_ALLGATHER into a named tensor. The check passes for unequal counts and says nothing about who named one, so a rank that
+;; then cannot go on must stop the ranks that already gather.
+(def- t-into () -> i64
+  (let* ((w 3) (own (lambda (uneven) (lambda (r) (list (list 100 0 (f32s (ramp (if (and uneven (fx= r 2)) 4 6) r 1 nil))) (list 101 0 (zeros 24)) (list 104 0 (zeros 72))))))
+         (c1 (env-of "ALIEN_ML_DIST_FAST_EXCHANGE" "0")) (run (lambda (over uneven good bad) (nccl-sim w over (own uneven) (lambda (r) (list (if (fx= r 1) bad good) "DIST_BARRIER 0 6")))))
+         (cases (lambda (tag over)
+                  (total (list (stranded (cat tag "unequal counts") (run over t "DIST_ALLGATHER 0 5 100" "DIST_ALLGATHER 0 5 100 104") w 1 "ERR_INVALID_ARG: DIST_ALLGATHER into requires equal counts" (async-error "uneven allgather"))
+                               (stranded (cat tag "stale destination") (run over nil "DIST_ALLGATHER 0 5 100 104" "DIST_ALLGATHER 0 5 100 9") w 1 "ERR_STALE_HANDLE: bad DIST_ALLGATHER into handle" (async-error "ncclAllGather"))
+                               (stranded (cat tag "short destination") (run over nil "DIST_ALLGATHER 0 5 100" "DIST_ALLGATHER 0 5 100 101") w 1 "ERR_INVALID_ARG: bad DIST_ALLGATHER into handle" (async-error "ncclAllGather"))))))
+         (hst (run (lambda (r) (host-nccl)) nil "DIST_ALLGATHER 0 5 100 104" "DIST_ALLGATHER 0 5 100 104")) (alone (nccl-sim 1 gpu (own nil) (lambda (r) (list "DIST_ALLGATHER 0 5 100 9" "DIST_ALLGATHER 0 6 100 101")))))
+    (total (list (cases "exchange " gpu) (cases "C1 " c1) (check-reply "destination in host memory" hst 1 0 w "ERR_INVALID_ARG: bad DIST_ALLGATHER into handle")
+                 (same "one rank keeps its group" (cdr (replies alone 0)) '("ERR_STALE_HANDLE: bad DIST_ALLGATHER into handle" "101"))))))
+
+;; Two ranks run steps, and the last one fails on rank 1, whose state differs by over. Its peer must see the communicator fail,
+;; not wait for the timeout.
+(def- midway-case ((what str) (env map) (over map) (steps (list any)) (own str) (peer str)) -> i64
+  (let ((out (nccl-sim 2 (lambda (r) (map-merge (map ':env env) (if (fx= r 1) over (map)))) (lambda (r) (list (list 100 0 (f32s (ramp 6 r 1 nil))) (list 101 0 (zeros 24)) (list 102 0 (f32s (ramp 5 r 1 nil))))) (lambda (r) (append steps (list "DIST_BARRIER 0 9"))))))
+    (fx+ (stranded what out 2 (length steps) own (async-error peer)) (same (cat what " aborts") (not (null (member 'comm-abort (calls out 1)))) t))))
+(def- t-midway () -> i64
+  (let* ((none (map)) (one (lambda (r) (list (list 100 0 (f32s (ramp 6 r 1 nil)))))) (trust (map "ALIEN_ML_DIST_TRUSTED_BYTES" "4096")) (c1 (map "ALIEN_ML_DIST_FAST_EXCHANGE" "0"))
+         (fail-1 (lambda ((op any) (rc any)) -> any (lambda (rt) (if (fx= (get rt ':rank) 1) (put rt ':fail (map op rc)) rt))))
+         (c1-fault (nccl-sim 2 (env-of "ALIEN_ML_DIST_FAST_EXCHANGE" "0") one (lambda (r) (list (fail-1 'stream-query 700) "DIST_ALLREDUCE 0 2 sum 100"))))
+         (comm-fault (nccl-sim 2 gpu one (lambda (r) (list "DIST_ALLREDUCE_ASYNC 0 sum 100 100" marked (fail-1 'stream-query 700) "DIST_COMM_SYNC 0"))))
+         (order (nccl-sim 2 gpu one (lambda (r) (list "DIST_ALLREDUCE_ASYNC 0 sum 100 100" (fail-1 'stream-wait-event 1) "DIST_ALLREDUCE 0 2 sum 100"))))
+         (lane (nccl-sim 2 (env-of "ALIEN_ML_DIST_ASYNC_AUDIT" "1") one (lambda (r) (list "DIST_BARRIER 0 1" prepare-audit (fail-1 'all-gather 3) (audit 5) "DIST_BARRIER 0 2"))))
+         (fault (nccl-sim 2 gpu one (lambda (r) (list "DIST_BARRIER 0 1" (lambda (rt) (if (fx= r 1) (put rt ':fail (map 'stream-query 700)) rt)) "DIST_ALLREDUCE 0 2 sum 100"))))
+         (async (nccl-sim 2 (only-1 (map ':fail (map 'all-reduce 3))) one (lambda (r) (list (lambda (rt) (let ((x (d/slot-ptr (slot-at rt 100)))) (d/dist-launch-on-stream driver rt 0 1 x x 6 7 0 0 7))) (lambda (rt) (d/dist-wait driver rt 0 "async op")))))))
+    (total (list
+             (midway-case "failed allreduce" none (map ':fail (map 'all-reduce 3)) '("DIST_ALLREDUCE 0 1 sum 100") "ERR_DIST_NCCL: ncclAllReduce failed" "ncclAllReduce")
+             (midway-case "failed trusted allreduce" trust (map ':fail (map 'all-reduce '(3 1))) '("DIST_BARRIER 0 1" "DIST_ALLREDUCE 0 2 sum 100") "ERR_DIST_NCCL: ncclAllReduce (trusted fast path) launch failed" "ncclAllReduce")
+             (midway-case "failed reducescatter" none (map ':fail (map 'reduce-scatter 3)) '("DIST_REDUCESCATTER 0 1 sum 100") "ERR_DIST_NCCL: ncclReduceScatter failed" "ncclReduceScatter")
+             (midway-case "failed broadcast" none (map ':fail (map 'broadcast 3)) '("DIST_BROADCAST 0 1 0 100") "ERR_DIST_NCCL: ncclBroadcast failed" "ncclBroadcast")
+             (midway-case "failed allgather" none (map ':fail (map 'all-gather '(3 1))) '("DIST_ALLGATHER 0 1 100") "ERR_DIST_NCCL: ncclAllGather failed" "ncclAllGather")
+             (midway-case "failed send" none (map ':fail (map 'send '(3 1))) '("DIST_ALLTOALL 0 1 100") "ERR_DIST_NCCL: grouped all-to-all ncclSend/ncclRecv failed" "all-to-all")
+             (midway-case "no exchange buffers" none (map ':fail (map 'mem-alloc 2)) '("DIST_BARRIER 0 1") "ERR_OOM: schedule exchange device blocks (296064 B) allocation failed" "NCCL schedule exchange")
+             (midway-case "failed exchange" none (map ':fail (map 'all-gather 3)) '("DIST_BARRIER 0 1") "ERR_DIST_NCCL: NCCL schedule exchange all-gather failed" "NCCL schedule exchange")
+             (midway-case "failed copy after a check" (map "ALIEN_ML_DIST_FAST_EXCHANGE" "0") (map ':fail (map 'dtoh 1)) '("DIST_SPLIT 0 1 0 0") "ERR_CUDA: cuMemcpyDtoH_v2 failed for NCCL scratch" "ncclAllGather metadata exchange")
+             (midway-case "slice" none (map ':fail (map 'all-reduce 3)) (list "DIST_ALLREDUCE_SLICE 0 1 sum 100 101 0 2") "ERR_DIST_NCCL: DIST_ALLREDUCE_SLICE ncclAllReduce failed" "ncclAllReduce")
+             (midway-case "fused allreduce" none (map ':fail (map 'all-reduce 3)) (list "DIST_ALLREDUCE_MULTI 0 1 sum 1 100") "ERR_DIST_NCCL: fused multi all-reduce launch failed" "fused multi all-reduce")
+             (midway-case "own part of an all-to-all" none (map ':fail (map 'dtod-async 1)) (list "DIST_ALLTOALL 0 1 100") "ERR_CUDA: all-to-all self-chunk copy failed: 1" "all-to-all")
+             (midway-case "no memory for an all-to-all" none (map ':fail (map 'alloc '(1 1))) (list "DIST_ALLTOALL 0 1 100") "ERR_OOM: mock allocator is empty" "all-to-all")
+             (midway-case "no memory for an allgather" none (map ':fail (map 'alloc '(1 1))) (list "DIST_ALLGATHER 0 1 100") "ERR_OOM: mock allocator is empty" "ncclAllGather")
+             (midway-case "all-to-all-v" none (map ':fail (map 'send '(3 1))) (list "DIST_ALL_TO_ALL_V 0 1 100 2 3 3 3 3") "ERR_DIST_NCCL: NCCL all_to_all_v failed" "NCCL all_to_all_v")
+             (midway-case "uneven reducescatter" none (map ':fail (map 'reduce 3)) (list "DIST_REDUCESCATTER 0 1 sum 102") "ERR_DIST_NCCL: grouped ncclReduce reducescatter failed" "uneven reducescatter")
+             (midway-case "no grouped reduction" none (map ':nccl-syms (drop-keys (set-of (all-nccl) (map)) '(reduce))) (list "DIST_REDUCESCATTER 0 1 sum 102") "ERR_INVALID_ARG: NCCL reducescatter with numel % world_size != 0 needs ncclReduce + groups" "uneven reducescatter")
+             (midway-case "barrier buffer" none (map ':fail (map 'memset-d32 1)) (list "DIST_BARRIER 0 1") "ERR_CUDA: failed to zero CUDA barrier buffer" "NCCL barrier")
+             (midway-case "exchange staging" none (map ':fail (map 'launch 1)) (list "DIST_BARRIER 0 1") "ERR_CUDA: schedule exchange staging copy failed" "NCCL schedule exchange")
+             (midway-case "exchange result" none (map ':fail (map 'launch '(1 1))) (list "DIST_BARRIER 0 1") "ERR_CUDA: schedule exchange post-op launch failed" "NCCL barrier")
+             (midway-case "one-shot setup after the exchange" none (map ':peer (map 'no-one-shot t)) (list "DIST_BARRIER 0 1") "ERR_OOM: one-shot setup failed" "NCCL barrier")
+             (midway-case "C1 check upload" c1 (map ':fail (map 'htod 1)) (list "DIST_BARRIER 0 1") "ERR_CUDA: cuMemcpyHtoD_v2 failed for NCCL preflight" "NCCL preflight")
+             (midway-case "C1 check result" c1 (map ':fail (map 'dtoh 1)) (list "DIST_BARRIER 0 1") "ERR_CUDA: cuMemcpyDtoH_v2 failed for NCCL preflight" "NCCL barrier")
+             (same "stream fault" (list (nth 2 (replies fault 1)) (starts (nth 2 (replies fault 0)) "ERR_DIST_NCCL: ")  (jumps fault)) (list "ERR_SESSION_POISONED: CUDA stream fault (700) during NCCL schedule exchange" (nth 2 (replies fault 0)) 0))
+             (same "stream fault in the C1 check" (list (nth 1 (replies c1-fault 1)) (jumps c1-fault)) '("ERR_SESSION_POISONED: CUDA stream fault (700) during NCCL preflight" 0))
+             (same "comm stream fault" (list (nth 2 (replies comm-fault 1)) (ops-of comm-fault 1 '(comm-abort))) '("ERR_SESSION_POISONED: nccl_comm_stream drain fault or missing query (700)" (comm-abort)))
+             (same "a rank that cannot join aborts" (list (nth 2 (replies order 1)) (starts (nth 2 (replies order 0)) "ERR_DIST_NCCL: NCCL schedule exchange hit an NCCL async error after ") (jumps order)) (list "ERR_CUDA: cuStreamWaitEvent on comm_done[0] failed (1)" (nth 2 (replies order 0)) 0))
+             (same "lane audit launch" (list (nth 3 (replies lane 1)) (starts (nth 4 (replies lane 0)) "ERR_DIST_NCCL: ") (jumps lane)) (list "ERR_DIST_NCCL: async schedule lane audit launch failed on group 0" (nth 4 (replies lane 0)) 0))
+             (same "launch on a lent stream" (nth 1 (replies async 1)) "ERR_DIST_NCCL: async NCCL op 1 failed: 3") (same "its peer" (list (nth 1 (replies async 0)) (starts (nth 2 (replies async 0)) "ERR_DIST_NCCL: async op hit an NCCL async error after ") (jumps async)) (list "t" (nth 2 (replies async 0)) 0))))))
+
+;; The operation already succeeded on rank 0 when rank 1 fails. The replies differ then, but no later call may: rank 0 learns of it
+;; from its next one, step i + 1, without waiting.
+(def- uneven-end ((what str) (out (list any)) (i i64) (own str) (next str)) -> i64
+  (total (list (same what (list (nth i (replies out 1)) (nth (fx+ i 1) (replies out 1))) (list own "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")) (same (cat what " succeeds on rank 0") (fx>= (string-find (nth i (replies out 0)) "ERR_" 0) 0) nil)
+               (same (cat what " then") (nth (fx+ i 1) (replies out 0)) (starts (nth (fx+ i 1) (replies out 0)) next)) (same (cat what " nobody waited") (jumps out) 0))))
+(def- on-1 ((k any) (v any)) -> any (lambda (rt) (if (fx= (get rt ':rank) 1) (put rt k v) rt)))
+(def- t-late-failure () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 6 r 1 nil))) (list 101 0 (f32s (ramp 6 r 1 nil))))))
+         (inline (nccl-sim 2 gpu own (lambda (r) (list "DIST_ALLREDUCE 0 1 sum 100" (on-1 ':peer (map 'no-one-shot t)) "DIST_ALLREDUCE 0 2 sum 100" "DIST_ALLREDUCE 0 3 sum 100"))))
+         (tcp (lambda (fail line) (sim 2 (lambda (r) (list (fresh-rank r (if (fx= r 1) (map ':fail fail) (map))) (own r) (list (init r 2 "tcp") line "DIST_BARRIER 0 3"))))))
+         (up "ERR_CUDA: CUDA dist host copy failed") (closed "ERR_DIST_GROUP_ABORTED: preflight ring exchange failed") (sick (tcp (map 'sync 1) "DIST_ALLTOALLV_QUANT 0 5 100 bf16 1 2 3 3 3 3")) (torn (tcp (map 'dtoh 1) "DIST_ALLTOALLV_QUANT 0 5 100 bf16 1 2 3 3 3 3")))
+    (total (list (uneven-end "one-shot setup after an inline allreduce" inline 2 "ERR_OOM: one-shot setup failed" (async-error "NCCL schedule exchange")) (check-data "one-shot setup after an inline allreduce" inline 2 0 1 (lambda (r) (f32s (ramp 6 1 2 nil))))
+                 (uneven-end "tcp allreduce result" (tcp (map 'htod 1) "DIST_ALLREDUCE 0 1 sum 100") 1 up closed) (uneven-end "tcp allgather result" (tcp (map 'htod 1) "DIST_ALLGATHER 0 1 100") 1 up closed)
+                 (uneven-end "tcp broadcast result" (tcp (map 'htod 1) "DIST_BROADCAST 0 1 0 100") 1 up closed) (uneven-end "tcp all-to-all result" (tcp (map 'htod 1) "DIST_ALL_TO_ALL 0 1 100") 1 up closed)
+                 (stranded "tcp input" torn 2 1 up closed)
+                 (same "a poisoned rank" (list (nth 1 (replies sick 1)) (nth 1 (replies sick 0)) (jumps sick)) (list "ERR_SESSION_POISONED: cuStreamSynchronize failed before dist read" closed 0))))))
+
+;; Waits until the others ran into a timeout.
+(def- come-late ((rt map)) -> any (shared rt (lambda (b late) (if late (cons "late" b) nil))))
+;; Ranks of a ready host channel wait in shared memory, where no NCCL error reaches them. Rank 1 fails the third step.
+(def- t-hostred-abort () -> i64
+  (let* ((w 3) (own (lambda (r) (list (list 100 0 (f32s (ramp 65536 r 1 nil))) (list 101 8 (bf16s (copies-of (f64 (fx+ r 1)) 64))) (list 102 0 (f32s '(1.0 2.0)))))) (gone "ERR_DIST_GROUP_ABORTED: rank 1 aborted the group during a host-reduced allreduce")
+         (run (lambda (change h) (nccl-sim w gpu own (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101" change (cat "DIST_ALLREDUCE 0 2 sum " h) "DIST_ALLREDUCE 0 3 sum 101")))))
+         (fail (lambda (op rc h) (run (on-1 ':fail (map op rc)) h))) (last (fail 'htod-async 1 "101"))
+         (order (nccl-sim w gpu own (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101" "DIST_ALLREDUCE_ASYNC 0 sum 101 101" (on-1 ':fail (map 'stream-wait-event 1)) "DIST_ALLREDUCE 0 2 sum 101" "DIST_BARRIER 0 3"))))
+         ;; Rank 1 finds the records of ranks that gave up on it. They agree with its own, so it goes on to NCCL.
+         (late (nccl-sim w gpu own (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101" (if (fx= r 1) come-late "DIST_HOSTRED 0 128") "DIST_ALLREDUCE 0 2 sum 102"))))
+         (elsewhere (nccl-sim w gpu own (lambda (r) (list "DIST_HOSTRED 0 128" "DIST_ALLREDUCE 0 1 sum 101" (lambda (rt) (if (fx= r 1) (d/dist-abort-comm driver rt 0) (cons nil rt))) "DIST_ALLREDUCE 0 2 sum 101" "DIST_BARRIER 0 3")))))
+    (total (list (stranded "first upload" (fail 'dtoh-async 1 "101") w 3 "ERR_CUDA: host-reduce initial D2H enqueue failed" gone) (stranded "first counter" (fail 'write64 1 "101") w 3 "ERR_CUDA: host-reduce initial D2H enqueue failed" gone)
+                 (stranded "third upload" (fail 'dtoh-async '(1 2) "100") w 3 "ERR_CUDA: host-reduce initial D2H enqueue failed" gone) (stranded "first download of four" (fail 'htod-async 1 "100") w 3 "ERR_CUDA: host-reduce H2D enqueue failed on chunk 0" gone)
+                 ;; After the last chunk the peers have their sum. They learn of the failure when they compare the next schedule.
+                 (check-reply "last download" last 3 1 2 "ERR_CUDA: host-reduce H2D enqueue failed on chunk 0") (same "last download data" (list (reply-data last 0 3) (reply-data last 2 3)) (copies-of (bf16s (copies-of 6.0 64)) 2))
+                 (check-reply "next schedule" last 4 0 w (lambda (r) (if (fx= r 1) "ERR_DIST_GROUP_ABORTED: process group 0 is aborted" gone))) (same "nobody waited for it" (jumps last) 0)
+                 (same "NCCL is told too" (ops-of last 1 '(comm-abort)) '(comm-abort)) (same "a late rank is told by NCCL" (nth 4 (replies late 1)) (starts (nth 4 (replies late 1)) (async-error "NCCL schedule exchange")))
+                 (same "the others timed out once" (list (nth 4 (replies late 0)) (jumps late)) '("ERR_DIST_TIMEOUT: host-reduce preflight timed out waiting for rank 1" 1))
+                 (stranded "order after async work" order w 4 "ERR_CUDA: cuStreamWaitEvent on comm_done[0] failed (1)" gone)
+                 (stranded "aborted elsewhere" elsewhere w 4 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted" gone)))))
+
+;; A group aborted by a verdict every rank shares destroys its communicator. Any other abort aborts it.
+(def- t-close () -> i64
+  (let* ((one (lambda (r) (list (list 100 0 (f32s (ramp 6 r 1 nil)))))) (ends (lambda ((out (list any))) -> any (ops-of out 0 '(comm-destroy comm-abort))))
+         (closing (lambda ((over any) (steps any)) -> (list any) (nccl-sim 2 over one (lambda (r) (append (steps r) (list "DIST_DESTROY 0")))))) (differ (lambda (r) (list (if (fx= r 0) "DIST_ALLREDUCE 0 1 sum 100" "DIST_ALLREDUCE 0 1 max 100"))))
+         (every (env-of "ALIEN_ML_DIST_ASYNC_AUDIT" "1")) (lane (lambda (drained) (lambda (r) (list "DIST_BARRIER 0 1" prepare-audit (audit (fx+ 5 r)) (lambda (rt) (d/dist-lane-check driver rt -1 drained))))))
+         (healthy (closing gpu (lambda (r) nil))) (shared-verdict (closing gpu differ)) (alone (closing gpu (lambda (r) (list (lambda (rt) (d/dist-abort-group driver rt 0))))))
+         (busy (closing (lambda (r) (map ':peer (map 'peer-busy t))) differ)) (both (closing gpu (lambda (r) (append (differ r) (list (lambda (rt) (d/dist-abort-group driver rt 0))))))) (with-lane (closing gpu (lambda (r) (append (list "DIST_COMM_STREAM_INIT 0") (differ r))))))
+    (total (list (same "healthy" (ends healthy) '(comm-destroy)) (same "graceful" (ends shared-verdict) '(comm-destroy)) (check-reply "graceful reply" shared-verdict 2 0 2 "") (same "not graceful" (ends alone) '(comm-abort)) (check-reply "not graceful reply" alone 2 0 2 "")
+                 (same "graceful but busy" (ends busy) '(comm-abort)) (same "a later abort is not graceful" (ends both) '(comm-abort)) (same "graceful with a comm stream" (ends with-lane) '(comm-destroy))
+                 (same "drained lane verdict" (ends (closing every (lane t))) '(comm-destroy)) (same "undrained lane verdict" (ends (closing every (lane nil))) '(comm-abort))))))
+
+;;; ---- Tags ----
+
+(def- t-tags () -> i64
+  (let* ((names (d/dist-nccl-verb-names)) (reg (d/dist-nccl-register-tags! (map "SHM_X" 'shm))))
+    (total (list (same "names" (list (length names) (len (map-from-pairs (map-list (lambda (n) (cons n t)) names nil)))) '(29 29)) (same "owned" (map-list d/dist-nccl-verb-owner names nil) (copies-of 'nccl 29))
+                 (same "not claimed" (map-list d/dist-nccl-verb-owner '("" "DIST_" "DIST" "DIST_ALLREDUCEX" "DIST_ALLREDUC" "dist_barrier" "DIST_ONESHOT" "DIST_GRAPH_ENABLE" "NCCL_ALLREDUCE_ASYNC" "SHM_X") nil) (copies-of nil 10))
+                 (same "registered" (list (len reg) (get reg "SHM_X") (map-list (lambda (n) (get reg n)) names nil)) (list 30 'shm (copies-of 'nccl 29)))))))
+
+;; What f raises, or "" when it returns.
+(def- raised ((f any)) -> str !try (let ((r (xa-try f))) (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+(def- raises ((what str) (f any) (want str)) -> i64 !try (let ((e (raised f))) (same what (if (fx>= (string-find e want 0) 0) want e) want)))
+;; A second registration fails closed, and the mock driver refuses what a real one could not survive.
+(def- t-strict () -> i64 !try
+  (let* ((rt (add-tensor (start (fresh-rank 0 (map)) (map ':shm (map)) (map)) 100 0 (f32s '(1.0)))) (x (loose (d/slot-ptr (slot-at rt 100)))) (go (lambda (area op a) (lambda () -> any (driver area op a rt)))))
+    (total (list
+             (raises "registered twice" (lambda () -> any (d/dist-nccl-register-tags! (d/dist-nccl-register-tags! (map)))) "verb registered twice: DIST_INIT")
+             (raises "one name taken" (lambda () -> any (d/dist-nccl-register-tags! (map "DIST_HOSTRED" 'other))) "verb registered twice: DIST_HOSTRED")
+             (raises "unknown cuda op" (go 'cuda 'stream-frob nil) "unknown operation") (raises "unknown nccl op" (go 'nccl 'all-to-all nil) "unknown operation") (raises "unknown host op" (go 'host 'exec '("x")) "unknown operation")
+             (raises "unknown peer op" (go 'peer 'dma-frob '(0)) "unknown operation") (raises "unknown area" (go 'disk 'read nil) "unknown operation") (raises "argument count" (go 'cuda 'stream-query nil) "wrong argument count")
+             (raises "zero stream" (go 'cuda 'stream-query '(0)) "needs a live stream") (raises "zero event" (go 'cuda 'event-record '(0 7)) "needs a live event") (raises "event as stream" (go 'cuda 'stream-wait-event '(7 8)) "needs a live event")
+             (raises "zero communicator" (go 'nccl 'comm-destroy '(0)) "needs a live comm") (raises "zero module" (go 'cuda 'module-fn '(0 "alien_multi_copy")) "needs a live module") (raises "unknown module" (go 'cuda 'module-load '(frob)) "unknown module")
+             (raises "zero function" (go 'cuda 'launch '(0 1 1 1 1 1 1 7 nil)) "needs a live function") (raises "zero address" (go 'cuda 'mem-free '(0)) "address is not live") (raises "zero handle" (go 'tensor 'free '(0)) "needs a live tensor")
+             (raises "free as another kind" (go 'cuda 'mem-free (list x)) "releases what is not live") (raises "past the end" (go 'cuda 'dtoh (list x 5)) "past the end") (raises "closed descriptor" (go 'host 'close '(3)) "needs a live socket")
+             (raises "missing optional op" (lambda () -> any (driver 'cuda 'write64 (list 7 x 1) (put rt ':cu-syms (map)))) "this rank has no") (raises "a live call" (go 'cuda 'dtoh (list x 4)) "")))))
+
+;;; ---- Lifetime and exports ----
+
+(def- t-lifetime () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 64 r 1 nil))) (list 101 0 (zeros 256)))))
+         (reuse (nccl-sim 2 gpu own (lambda (r) (list "DIST_DESTROY 0" (init r 2 "nccl") "DIST_ALLREDUCE 0 1 sum 100"))))
+         (all (nccl-sim 2 gpu own (lambda (r) (list "DIST_HOSTRED 0 16" "DIST_ALLREDUCE 0 1 sum 100" "DIST_P2P_AR_INIT 0" "DIST_ALLREDUCE_MULTI 0 2 sum 1 100" marked (lambda (rt) (d/dist-nccl-hostred-cleanup driver rt)) (lambda (rt) (d/dist-nccl-pack-shutdown driver rt))
+                                                    (lambda (rt) (d/dist-nccl-cleanup-all driver rt)) "DIST_BARRIER 0 3"))))
+         (owned (sim 1 (lambda (r) (list (fresh-rank 0 (map ':owner 1)) nil (list (init 0 1 "nccl") (set-key ':owner 2) "DIST_BARRIER 0 1" (lambda (rt) (d/dist-nccl-cleanup-owner driver rt)) (set-key ':owner 1) "DIST_BARRIER 0 1" (lambda (rt) (d/dist-nccl-cleanup-owner driver rt)) "DIST_BARRIER 0 2")))))
+         (graph (nccl-sim 2 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" (set-key ':capturing t) "DIST_P2P_ALLREDUCE 0 100 101 sum" (lambda (rt) (cons (get (get rt ':graphs) 3) rt)) (set-key ':capturing nil) "DIST_P2P_AR_FREE 0" (lambda (rt) (cons (get (get (get rt ':graphs) 3) ':gen) rt))))))
+         (free-calls (calls all 0)))
+    (total (list (check-reply "group slot is reusable" reuse 2 0 2 "0") (check-data "after reuse" reuse 3 0 2 (lambda (r) (f32s (ramp 64 1 2 nil))))
+                 (same "everything is released" (map-list (lambda (op) (null (member op free-calls))) '(host-unregister munmap event-destroy ipc-close comm-destroy module-unload host-free mem-free stream-destroy) nil) (copies-of nil 9))
+                 (check-reply "after cleanup" all 8 0 2 "ERR_INVALID_ARG: invalid or inactive pg_id 0")
+                 (same "owners" (replies owned 0) '("0" "ERR_INVALID_ARG: invalid or inactive pg_id 0" "t" "" "t" "ERR_INVALID_ARG: invalid or inactive pg_id 0"))
+                 (check-reply "captured launch" graph 2 0 2 "p2p") (check-reply "graph is revoked" graph 5 0 2 "#<map:1>")
+                 (same "nothing leaks" (leaks (state-of all 0)) '(module)) (same "no mapping is left" (list (len (get (state-of all 0) ':maps)) (len (get (state-of all 0) ':regs))) '(0 0))
+                 (same "no driver memory is left" (let ((bs (get (state-of all 0) ':blocks))) (kinds-left (map-list (lambda (k) (get bs k)) (map-keys bs) nil) nil)) nil)))))
+;; Kinds of the handles a rank still holds. The session unloads the bf16 casts itself, and functions go with their module.
+(def- leaks ((rt map)) -> (list any) (leak-loop (map-keys (get rt ':objs)) (get rt ':objs) nil))
+(def- leak-loop ((ks (list any)) (m map) (acc (list any))) -> (list any)
+  (cond ((null ks) acc) ((or (not (null (member (car ks) '(7 8 9)))) (eq (get m (car ks)) 'function)) (leak-loop (cdr ks) m acc)) (t (leak-loop (cdr ks) m (cons (get m (car ks)) acc)))))
+;; Kinds of live memory except the tensors a client still owns.
+(def- kinds-left ((bs (list any)) (acc (list any))) -> (list any)
+  (cond ((null bs) acc) ((eq (at (car bs) 2) 'tensor) (kinds-left (cdr bs) acc)) (t (kinds-left (cdr bs) (cons (at (car bs) 2) acc)))))
+
+;;; ---- Ordering and state that replies do not show ----
+
+(def- group-value ((k any)) -> any (lambda (rt) (cons (get (d/dist-group rt 0) k) rt)))
+(def- control-word ((w i64)) -> any (lambda (rt) (let ((a (loose (at (get (get (get rt ':dist) ':ctrl) 0) 0)))) (cons (bytes-u32-at (mem-get (get rt ':mem) (fx+ a (fx* 4 w)) 4) 0) rt))))
+(def- set-word1 ((rt map)) -> map (cdr (write-mem rt (fx+ 4 (loose (at (get (get (get rt ':dist) ':ctrl) 0) 0))) (bytes-u32 1))))
+(def- set-group ((k any) (v any)) -> any (lambda (rt) (d/dist-group-set rt 0 (put (d/dist-group rt 0) k v))))
+(def- t-ordering () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 60 r 1 nil))) (list 101 0 (zeros 240)))))
+         (ring (nccl-sim 5 gpu own (lambda (r) (list marked "DIST_ALLTOALL 0 1 100")))) (peers (lambda (op i) (map-list (lambda (x) (nth i x)) (traced ring 1 op) nil)))
+         (after (nccl-sim 2 gpu own (lambda (r) (list "DIST_ALLREDUCE_ASYNC 0 sum 100 101" marked "DIST_ALLREDUCE 0 1 sum 100"))))
+         (trust (nccl-sim 2 (env-of "ALIEN_ML_DIST_TRUSTED_BYTES" "4096") own (lambda (r) (list "DIST_BARRIER 0 1" "DIST_ALLREDUCE 0 2 sum 100" (group-value ':trust-n) "DIST_BARRIER 0 3" (group-value ':trust-n)))))
+         (again (nccl-sim 2 gpu own (lambda (r) (list "DIST_HOSTRED 0 16" "DIST_DESTROY 0" (init r 2 "nccl") marked "DIST_ALLREDUCE 0 1 sum 100"))))
+         (hung (nccl-sim 2 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" set-word1 "DIST_DESTROY 0" (init r 2 "nccl") (lambda (rt) (d/dist-check-poison driver rt)) (lambda (rt) (cons (get (get rt ':dist) ':deadline) rt))))))
+         (wake (nccl-sim 2 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" (control-word 0) (set-key ':busy 600) (lambda (rt) (d/dist-bounded-wait driver rt 0 7 0 100 3 "arena")) (control-word 0)))))
+         (moved (lambda (steps) (nccl-sim 2 gpu own (lambda (r) (append (list "DIST_P2P_AR_INIT 0" "DIST_P2P_ALLREDUCE 0 100 101 sum" (set-key ':stream 8)) (append steps (list marked "DIST_P2P_ALLREDUCE 0 100 101 sum")))))))
+         (stuck (moved (list (set-group ':fb-bad t)))) (work (map 0 (map ':stream 7 ':pre 1 ':done 77 ':spare 78))) (next (moved (list (lambda (rt) (hold rt 77 'event)) (set-group ':fb work) (set-group ':fb-live 1))))
+         (plain (nccl-sim 2 gpu own (lambda (r) (list marked "DIST_P2P_ALLREDUCE 0 100 101 sum")))))
+    (total (list
+             (same "ring sends ahead" (peers 'send 3) '(2 3 4 0)) (same "ring receives from behind" (peers 'recv 3) '(0 4 3 2)) (check-reply "ring" ring 1 0 5 (lambda (r) (nth 1 (replies ring 0))))
+             (same "a sync collective follows async work" (car (calls after 0)) 'stream-wait-event)
+             (same "trusted count" (cdr (cdr (cdr (replies trust 0)))) '("1" "" "0")) (check-reply "threshold ends with the group" again 4 0 2 (lambda (r) (nth 4 (replies again 0)))) (same "so NCCL runs" (member 'write64 (calls again 0)) nil)
+             (same "watchdog does not outlive its group" (nth 4 (replies hung 0)) "t") (same "no deadline is left" (nth 5 (replies hung 0)) "0")
+             (same "an aborted wait stops arena kernels" (list (nth 2 (replies wake 0)) (nth 4 (replies wake 0))) '("1" "0"))
+             (check-reply "unfenced stream" stuck 3 0 2 "ERR_CUDA: prior P2P stream could not be fenced") (check-reply "moved stream" next 3 0 2 "p2p")
+             (same "waits for the last launch" (car (traced next 0 'stream-wait-event)) '(8 77)) (same "tracked" (calls plain 0) '(track-stream all-reduce track-done))))))
+
+;; Entry points only other runtime modules call.
+(def- slot-at ((rt map) (h i64)) -> any (get (get rt ':slots) h))
+(def- t-exports () -> i64
+  (let* ((own (lambda (r) (list (list 100 8 (bf16s (ramp 64 r 1 nil))) (list 101 8 (zeros 128)))))
+         (norm (lambda (cols) (lambda (rt) (let ((x (slot-at rt 100))) (d/dist-p2p-rmsnorm driver rt 0 x nil x (slot-at rt 101) 1 cols 0.00001 7)))))
+         (out (nccl-sim 2 (env-of "ALIEN_ML_NCCL_LAUNCH_WAIT_MS" "250") own
+                (lambda (r) (list "DIST_P2P_AR_INIT 0" "DIST_P2P_ALLREDUCE 0 100 101 sum" (lambda (rt) (d/dist-order-before-graph driver rt 7)) (lambda (rt) (d/dist-order-before-graph driver rt 9)) (norm 64) (norm 60)
+                                  (lambda (rt) (d/dist-launch-on-stream driver rt 0 1 (d/slot-ptr (slot-at rt 100)) (d/slot-ptr (slot-at rt 101)) 64 9 0 0 7)) "DIST_ALLREDUCE_ASYNC 0 max 100 101" (lambda (rt) (d/dist-sync-comm-streams driver rt t t))
+                                  "DIST_COMM_WAIT 0" (group-value ':waited) (lambda (rt) (d/dist-sync-comm-streams driver rt t t)) (group-value ':waited) (lambda (rt) (d/dist-sync-comm-streams driver rt t nil))
+                                  (lambda (rt) (d/dist-launch-wait-ms driver rt)) (lambda (rt) (d/dist-abort-drain driver rt 0)) "DIST_BARRIER 0 1"))))
+         (lost (nccl-sim 2 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" "DIST_P2P_ALLREDUCE 0 100 101 sum" (set-group ':order-ev 0) (set-key ':cu-syms (set-of '(stream-query) (map))) (lambda (rt) (d/dist-order-before-graph driver rt 9)))))))
+    (total (list (check-reply "exports" out 0 0 2 "0")
+                 (same "export replies" (cdr (cdr (cdr (replies out 0)))) '("t" "t" "t" "nil" "t" "0" "t" "0" "#<map:1>" "t" "#<map:0>" "t" "250" "t" "ERR_DIST_GROUP_ABORTED: process group 0 is aborted"))
+                 (same "fused kernel" (not (null (member "alien_p2p_ar_rmsnorm_bf16_w2_v4" (calls out 0)))) t)
+                 (check-reply "no way to order a graph" lost 3 0 2 "ERR_NO_CUDA: CUDA event wait unavailable to order prior P2P stream")))))
+
+;; Smaller failures: what is released, aborted or kept when one step of a longer operation goes wrong.
+(def- t-cleanups () -> i64
+  (let* ((own (lambda (r) (list (list 100 0 (f32s (ramp 60 r 1 nil))) (list 101 0 (zeros 240)))))
+         (any-host (lambda (over) (car (replies (sim 1 (lambda (r) (list (fresh-rank 0 (map-merge (cpu) over)) nil (list "DIST_INIT 0 0 2 tcp * 7 tok 1000")))) 0))))
+         (cut (sim 2 (lambda (r) (list (fresh-rank r (cpu)) (own r) (list (init r 2 "tcp") (set-key ':hangup (fx= r 0)) "DIST_ALLREDUCE 0 1 sum 100")))))
+         (sr (nccl-sim 2 (fail-with 'send '(3 1)) own (lambda (r) (list (cat "DIST_SENDRECV 0 1 " (str (fx- 1 r)) " 100 " (str (fx- 1 r)) " f32 60") "DIST_BARRIER 0 2"))))
+         (full (nccl-sim 2 (fail-with 'alloc '(1 2)) own (lambda (r) (list "DIST_BARRIER 0 1" "DIST_ALLTOALL 0 2 100" "DIST_BARRIER 0 3"))))
+         (reuse (nccl-sim 2 gpu own (lambda (r) (list "DIST_ALLREDUCE_ASYNC 0 sum 100 101" "DIST_COMM_WAIT 0" "DIST_ALLREDUCE_ASYNC 0 sum 100 101" (group-value ':waited) "DIST_COMM_WAIT 0" (group-value ':waited)))))
+         (sick (nccl-sim 2 gpu own (lambda (r) (list "DIST_BARRIER 0 1" marked (set-key ':busy 700) "DIST_ALLREDUCE 0 2 sum 100" (lambda (rt) (cons (length (trace-loop (get rt ':trace) 'defer nil)) rt))))))
+         (closed (nccl-sim 2 gpu own (lambda (r) (list "DIST_P2P_AR_INIT 0" set-word1 (lambda (rt) (d/dist-nccl-cleanup-owner driver rt)) (init r 2 "nccl") (lambda (rt) (d/dist-check-poison driver rt))))))
+         (top (f32-bits->f64 2139095039)) (near-top (lambda (m) (h/all-finite (h/unpack-quant (loose (h/pack-quant (f32s (list (f32-bits->f64 m) top top)) 3 3)) 3 3))))
+         (neg-zero (loose (h/pack-quant (f32s (list (* -1.0 0.0) 0.0 1.0)) 3 3))))
+    (total (list
+             (same "wildcard" (any-host (map)) "ERR_DIST_TIMEOUT: bootstrap accept failed") (same "wildcard without IPv6" (any-host (map ':no-ipv6 t)) "ERR_DIST_TIMEOUT: bootstrap accept failed")
+             (same "hangup" (nth 1 (replies cut 0)) "ERR_DIST_GROUP_ABORTED: preflight ring exchange failed")
+             (check-reply "failed send" sr 1 0 2 "ERR_DIST_NCCL: grouped ncclSend/ncclRecv failed") (check-reply "aborts the group" sr 2 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")
+             (check-reply "no memory" full 2 0 2 "ERR_OOM: mock allocator is empty") (check-reply "must not strand the peer" full 3 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")
+             (check-reply "a reused slot has no waiters" reuse 4 0 2 "#<map:0>") (check-reply "until it is waited on" reuse 6 0 2 "#<map:1>")
+             (check-reply "memory of a hung exchange is set aside" sick 3 0 2 "2") (same "owner cleanup clears the watchdog" (nth 4 (replies closed 0)) "t")
+             (same "pre-connection words" (p/xfers-ops (p/connect-xfers 1000 3 1)) '((2 1000 1 0 1004 1) (0 1000 1 2 1012 1)))
+             (same "codes near the largest f32 stay finite" (map-list near-top '(2034018344 4126767320 4099206481 4261412864) nil) '(t t t t)) (same "minimum has no sign when zero" (bytes-u32-at neg-zero 4) 0) (same "largest f32" (> top 3.4e38) t)))))
+
+(def- header ((r i64) (cfg any)) -> str (p/fx-header (p/make-pf 0 5 1 0 0 0) (apply vec (cons r cfg))))
+;; cap flags trust-hash trust-n inline-req trust-req audit-n audit-hash audit-req graph-req os-bytes os-mask host os-two
+(def- verify2 ((a any) (b any)) -> any (p/fx-verify (cat (header 0 a) (header 1 b)) (header 0 a) 2 32768 t nil 1024))
+(def- t-exchange-rules () -> i64
+  (let* ((cfg (lambda (inl tr au gr ob om hs two) (list 1024 0 0 0 inl tr 0 0 au gr ob om hs two))) (a (cfg 32768 500 16 1 4096 3 9 100)) (lim (lambda (v k) (get (at v 2) k))) (ks '(:inline-max :trust-cap :lane-every :graph-ok :os-bytes :os-mask :os-two :mode-cap))
+         (all (lambda (v) (map-list (lambda (k) (lim v k)) ks nil))) (pf (lambda (op n dt m3) (p/make-pf 0 op 1 n dt m3))) (e (lambda (bits half) (bytes-u16-at (h/narrow-half (bytes-u32 bits) half) 0)))
+         (mx (lambda (x y) (bytes-u32-at (h/reduce-bytes (bytes-u32 x) (bytes-u32 y) 0 2) 0))) (mxd (lambda (x y) (bytes-u64-at (h/reduce-bytes (bytes-u64 x) (bytes-u64 y) 1 2) 0))) (minus 2147483648) (qnan 2143289344))
+    (total (list
+             (same "limits take the least" (all (verify2 a (cfg 1000 700 4 1 8192 1 9 300))) '(768 500 4 1 4096 1 300 768)) (same "one host only" (all (verify2 a (cfg 32768 500 16 0 4096 3 8 100))) '(32768 500 16 0 0 0 0 1024))
+             (same "two-shot needs host memory" (lim (verify2 a (cfg 32768 500 16 1 4096 2 9 300)) ':os-two) 0) (same "two-shot off on one rank" (lim (verify2 a (cfg 32768 500 16 1 4096 3 9 0)) ':os-two) 0)
+             (same "damaged header" (at (p/fx-verify (cat (header 0 a) (sub (header 1 a) 0 127) "?") (header 0 a) 2 32768 t nil 1024) 0) 1) (same "wrong capacity" (at (p/fx-verify (cat (header 0 a) (header 1 a)) (header 0 a) 2 32768 t nil 512) 0) 1)
+             (same "local rejection" (let ((bad (p/fx-header (p/make-pf 0 -1 1 0 0 0) (apply vec (cons 1 a))))) (at (p/fx-verify (cat (header 0 a) bad) (header 0 a) 2 32768 t nil 1024) 0)) 4)
+             (same "trusted runs are bounded" (map-list (lambda (n) (p/fx-trusted-ok (pf 1 8 0 0) 2 64 n nil)) '(0 63 64) nil) '(t t nil)) (same "trusted size" (map-list (lambda (n) (p/fx-trusted-ok (pf 1 n 0 0) 2 64 0 nil)) '(16 17) nil) '(t nil))
+             (same "forced checks" (p/fx-trusted-ok (pf 1 8 0 0) 2 64 0 t) nil) (same "inline kinds" (map-list (lambda (x) (p/fx-inline-ok x 2 64)) (list (pf 1 16 0 2) (pf 1 17 0 2) (pf 1 8 0 3) (pf 1 8 9 0) (pf 7 3 0 0) (pf 4 4 0 2) (pf 3 4 0 0) (pf 2 4 6 0)) nil) '(t nil nil nil nil nil nil nil))
+             (same "a rejecting rank never matches" (list (p/pf-match (pf 1 4 0 0) (pf 1 -4 0 0) nil) (p/pf-match (pf 1 4 0 0) (pf 1 5 0 0) nil) (p/pf-match (pf 1 4 0 0) (pf 1 5 0 0) t)) '(nil t nil))
+             (same "error text is bounded" (len (p/dnerr-msg (p/fail "E" (zeros 300)))) 255)
+             (same "f16 rounding" (map-list (lambda (b) (e b nil)) '(1065357312 1065365504 1199570944 864026624 855638016 855638017 2139095041) nil) '(15360 15362 31744 1 0 1 32256))
+             (same "bf16 rounding" (map-list (lambda (b) (e b t)) '(1065385984 1065451520 2139095039 2139095041 32768 98304) nil) '(16256 16258 32640 32704 0 2))
+             (same "max of zeros and NaN" (list (mx minus 0) (mx 0 minus) (mx qnan 5) (mx 5 qnan) (mxd 9223372036854775808 0) (mxd 0 9223372036854775808)) '(0 0 5 5 0 0))))))
+
+;;; ---- Pure planners ----
+
+(def- t-planners () -> i64
+  (total (list
+    (same "u64" (map-list (lambda (s) (p/parse-u64 s)) '("18446744073709551615" "18446744073709551616" "007" "" "+1" "-1" "1 ") nil) '(18446744073709551615 nil 7 nil nil nil nil))
+    (same "i64" (map-list (lambda (s) (p/parse-i64 s)) '("-9223372036854775808" "9223372036854775808" "-" "-0") nil) '(-9223372036854775808 nil nil 0))
+    (same "timeout" (map-list (lambda (s) (p/env-timeout-ms s 7)) '("0" " 12" "-0" "-3" "9223372036854775808" "1x" "") nil) '(0 12 0 7 7 7 7)) (same "launch wait" (p/env-launch-wait "9999999999999999999" 7) 9223372036854775807)
+    (same "bytes" (map-list (lambda (s) (p/env-u32 s 7 100)) '("50" "500" "-1" "+1" " +9" " -1" "x") nil) '(50 100 7 7 9 100 7)) (same "threads" (list (p/thread-want nil 8 64) (p/thread-want nil 8 8) (p/thread-want "99" 8 64) (p/thread-want "-2" 8 64)) '(7 1 15 0))
+    (same "host" (map-list (lambda (s) (p/normalize-host s)) '("" "a" "[::1]" "[x]" "[::1" "a]") nil) '(("") ("a") ("::1" . t) nil nil nil))
+    (same "faults" (map-list (lambda (s) (p/fault-parse s)) '("" "none" "go_late" "oneshot_setup_skip:0" "boot_transient:255" "go_late:256" "go_late:" "what") nil) '((0 . -1) (0 . -1) (3 . -1) (9 . 0) (10 . 255) nil nil nil))
+    (same "relay order" (p/ring-shards 10 1 4) '((2 . 3) (0 . 2) (7 . 3) (5 . 2) (2 . 3))) (same "sizes" (p/ar-geometry 5000 2) (p/make-argeom 5120 768 6144 28672 28672))
+    (same "kernels" (list (p/ar-launch t 2 0 0 64 256 4096 0 16) (p/ar-launch nil 4 8 0 64 128 4096 0 16) (p/ar-launch nil 3 8 0 64 128 4096 0 16) (p/ar-launch t 2 0 0 64 256 4096 8 16)) '((0 1 128 0 16 nil) (9 8 256 0 8 nil) (11 8 256 0 64 t) nil))
+    (same "waits" (list (p/wait-decision 10 5000 -1 10 nil) (p/wait-decision 10 5000 -1 10 t) (p/wait-decision 1200 5000 10 1200 t) (p/wait-decision 5000 5000 -1 5000 nil) (p/wait-decision 5000 0 -1 5000 nil)) '(0 1 3 2 0))
+    (same "cpu lists" (map-list (lambda (s) (p/hr-cpulist s 64)) '("0-2,8\n" "5" "3-1" "1,x" "62-70") nil) '((0 1 2 8) (5) nil (1) (62 63))) (same "chunks" (map-list (lambda (n) (p/hr-chunk n)) '(16 1048576 2097152 2097168 99999999) nil) '(65536 262144 524288 327680 1048576))
+    (same "bytes in names" (map-list (lambda (b) (p/hr-name-ok (cat "/alien-hr-1" (bytes-byte b) "2"))) '(0 9 10 27 31 32 33 126 127 128 200 255) nil) '(nil nil nil nil nil nil t t nil nil nil nil))
+    (same "blanks and bytes from 128 in names" (map-list (lambda (s) (p/hr-name-ok s)) (list "/alien-hr- 1" "/alien-hr-1 " (cat "/alien-hr-1" (bytes-byte 195) (bytes-byte 169)) "/alien-hr-0-18446744073709551615-9") nil) '(nil nil nil t))
+    (same "a negative operation is a mismatch on the ring" (list (p/relay-vote (p/make-pf 0 1 1 4 0 0) (p/make-pf 0 -1 1 0 0 0) 0 1 3 0 t) (p/relay-vote (p/make-pf 0 -1 1 0 0 0) (p/make-pf 0 1 1 4 0 0) 4 1 3 0 t)) '(nil nil))
+    (same "the abort word lies between the records and the slots" (list (p/hr-offset 'abort 0 0) (fx+ 64 (loose (p/hr-offset 'record 3 7))) (p/hr-offset 'slot 0 0)) '(2560 2560 4096))
+    (same "shares cover the chunk" (map-list (lambda (i) (p/hr-part 0 1000 2 i)) '(0 1 2) nil) '((0 . 384) (384 . 704) (704 . 1000))) (same "names" (map-list (lambda (s) (p/hr-name-ok s)) '("/alien-hr-1" "/alien-hr-" "/alien-hr-a/b" "/other") nil) '(t nil nil nil)))))
+
+(def- run () (!io !try)
+  (print (cat "DIST_NCCL_CORE_TEST_PASS "
+              (str (total (list (t-planners) (t-tcp-allreduce) (t-tcp-moves) (t-tcp-splits) (t-tcp-int8) (t-tcp-faults) (t-nccl-reductions) (t-exchange) (t-nccl-moves) (t-p2p) (t-arena) (t-async) (t-multi)
+                                (t-hostred) (t-lanes) (t-refusals) (t-failures) (t-poison) (t-refused) (t-slow-check) (t-into) (t-midway) (t-late-failure) (t-hostred-abort) (t-close) (t-tags) (t-strict) (t-lifetime) (t-ordering) (t-exports) (t-cleanups) (t-exchange-rules))))
+              " checks")))
+(run)

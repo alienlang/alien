@@ -1,0 +1,195 @@
+;;; ext/ml/rt_aln/dist/dist_nccl_host.aln -- Pure host arithmetic for the distributed runtime (--caps none).
+;;;
+;;; TCP reductions, half-precision and int8 wire codecs, and the host-reduced allreduce. Tensors are packed
+;;; little-endian byte strings. Every f32 step rounds once, so ranks, hosts and GPUs agree bit for bit.
+
+(module dist_nccl_host
+  (export reduce-bytes premul-mean mean-ints widen-half narrow-half all-finite pack-quant unpack-quant reduce-many)
+
+  (def- f32-of ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  (def- finite-bits ((u i64)) -> bool (not (fx= (fxand u 2139095040) 2139095040)))
+  ;; True when bit s, the sign, is set in a and clear in b.
+  (def- neg-over-pos ((a int) (b int) (s int)) -> bool (and (= (u64-and a s) s) (= (u64-and b s) 0)))
+
+  ;;; ---- Reductions ----
+
+  ;; fmax: a NaN loses to a number. A tie keeps a, except that +0 beats -0.
+  (def- max-f32-loop ((a str) (b str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let* ((x (bytes-u32-at a i)) (y (bytes-u32-at b i)) (fx (f32-bits->f64 x)) (fy (f32-bits->f64 y))
+             (keep (cond ((not (= fx fx)) nil) ((not (= fy fy)) t) ((> fx fy) t)
+                         ((= fx fy) (not (neg-over-pos x y 2147483648))) (t nil))))
+        (max-f32-loop a b (fx+ i 4) n (strbuf-push-u32! out (if keep x y))))))
+  (def- max-f64-loop ((a str) (b str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let* ((x (bytes-u64-at a i)) (y (bytes-u64-at b i)) (fx (bytes-f64-at a i)) (fy (bytes-f64-at b i))
+             (keep (cond ((not (= fx fx)) nil) ((not (= fy fy)) t) ((> fx fy) t)
+                         ((= fx fy) (not (neg-over-pos x y 9223372036854775808))) (t nil))))
+        (max-f64-loop a b (fx+ i 8) n (strbuf-push-u64! out (if keep x y))))))
+
+  (def- sext32 ((v i64)) -> i64 (if (fx>= v 2147483648) (fx- v 4294967296) v))
+  ;; Integer sums wrap at their width, as in NCCL.
+  (def- i32-loop ((a str) (b str) (i i64) (n i64) (mx bool) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((x (sext32 (bytes-u32-at a i))) (y (sext32 (bytes-u32-at b i))))
+        (i32-loop a b (fx+ i 4) n mx (strbuf-push-u32! out (if mx (if (fx> y x) y x) (fx+ x y)))))))
+  (def- i64-loop ((a str) (b str) (i i64) (n i64) (mx bool) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((x (bytes-i64-at a i)) (y (bytes-i64-at b i)))
+        (i64-loop a b (fx+ i 8) n mx (strbuf-push-u64! out (if mx (if (> y x) y x) (u64+ x y)))))))
+
+  ;; Element-wise a op b for f32, f64, i32 or i64. op 2 is max, everything else sums.
+  (def reduce-bytes ((a str) (b str) (dt i64) (op i64)) -> str
+    (let ((n (len a)) (mx (fx= op 2)))
+      (case dt
+        (0 (if mx
+             (max-f32-loop a b 0 n (strbuf-new n))
+             (let ((c (fx/ n 4))) (bytes-from-tvec (f32-vec-add (bytes-to-f32-vec a 0 c) (bytes-to-f32-vec b 0 c)) 0 c))))
+        (1 (if mx
+             (max-f64-loop a b 0 n (strbuf-new n))
+             (let ((c (fx/ n 8))) (bytes-from-tvec (f64-vec-add (bytes-to-f64-vec a 0 c) (bytes-to-f64-vec b 0 c)) 0 c))))
+        (2 (i32-loop a b 0 n mx (strbuf-new n)))
+        (else (i64-loop a b 0 n mx (strbuf-new n))))))
+
+  (def- scale-f32 ((s str) (k f64)) -> str
+    (let ((c (fx/ (len s) 4))) (bytes-from-tvec (f32-vec-scale (bytes-to-f32-vec s 0 c) k) 0 c)))
+  ;; Floating means scale before summing: dividing afterwards would overflow finite inputs near the type maximum.
+  (def premul-mean ((s str) (dt i64) (w i64)) -> str
+    (cond ((fx<= w 1) s)
+          ((fx= dt 0) (scale-f32 s (f32-of (/ 1.0 (f64 w)))))
+          ((fx= dt 1)
+           (let ((c (fx/ (len s) 8))) (bytes-from-tvec (f64-vec-scale (bytes-to-f64-vec s 0 c) (/ 1.0 (f64 w))) 0 c)))
+          (t s)))
+
+  (def- trunc-div ((v int) (w i64)) -> int (if (< v 0) (- 0 (/ (- 0 v) w)) (/ v w)))
+  (def- mean-loop ((s str) (i i64) (n i64) (w i64) (wide bool) (out !strbuf)) -> str
+    (cond ((fx>= i n) (strbuf-to-str out))
+          (wide (mean-loop s (fx+ i 8) n w wide (strbuf-push-u64! out (trunc-div (bytes-i64-at s i) w))))
+          (t (mean-loop s (fx+ i 4) n w wide (strbuf-push-u32! out (trunc-div (sext32 (bytes-u32-at s i)) w))))))
+  ;; Integer means divide the wrapped sum, truncating toward zero.
+  (def mean-ints ((s str) (dt i64) (w i64)) -> str
+    (if (or (fx<= w 1) (not (or (fx= dt 2) (fx= dt 4)))) s (mean-loop s 0 (len s) w (fx= dt 4) (strbuf-new (len s)))))
+
+  ;;; ---- Half precision ----
+
+  (def- f16-to-f32 ((h i64)) -> i64
+    (let ((sign (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (cond ((fx= e 31) (fxor sign (if (fx= m 0) 2139095040 (fxor 2143289344 (fxshl m 13)))))
+            ((fx= e 0) (fxor sign (f64->f32-bits (* (f64 m) 0.000000059604644775390625))))
+            (t (fxor sign (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+  ;; Drops k low bits of v, rounding halves to even.
+  (def- round-shift ((v i64) (k i64)) -> i64
+    (let* ((q (fxshr v k)) (rem (fx- v (fxshl q k))) (half (fxshl 1 (fx- k 1))))
+      (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+  ;; Rounding may carry into the exponent field, which is exactly the next representable value or infinity.
+  (def- f32-to-f16 ((u i64)) -> i64
+    (let* ((sign (fxand (fxshr u 16) 32768)) (x (fxand (fxshr u 23) 255)) (m (fxand u 8388607)) (e (fx- x 127)))
+      (cond ((fx= x 255) (fxor sign (if (fx= m 0) 31744 (fxor 32256 (fxshr m 13)))))
+            ((or (fx= x 0) (fx< e -25)) sign)
+            ((fx> e 15) (fxor sign 31744))
+            ((fx>= e -14) (fxor sign (fx+ (fxshl (fx+ e 14) 10) (round-shift (fxor 8388608 m) 13))))
+            (t (fxor sign (round-shift (fxor 8388608 m) (fx- -1 e)))))))
+  (def- f32-to-bf16 ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxshr u 16) 64)
+      (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+
+  (def- widen-loop ((s str) (i i64) (e i64) (bf bool) (out !strbuf)) -> str
+    (if (fx>= i e)
+      (strbuf-to-str out)
+      (let ((h (bytes-u16-at s i)))
+        (widen-loop s (fx+ i 2) e bf (strbuf-push-u32! out (if bf (fxshl h 16) (f16-to-f32 h)))))))
+  ;; f16 or bf16 bytes as f32 bytes.
+  (def widen-half ((s str) (bf bool)) -> str (widen-loop s 0 (len s) bf (strbuf-new (fx* 2 (len s)))))
+  (def- narrow-loop ((s str) (i i64) (e i64) (bf bool) (out !strbuf)) -> str
+    (if (fx>= i e)
+      (strbuf-to-str out)
+      (let ((u (bytes-u32-at s i)))
+        (narrow-loop s (fx+ i 4) e bf (strbuf-push-u16! out (if bf (f32-to-bf16 u) (f32-to-f16 u)))))))
+  ;; f32 bytes rounded to f16 or bf16, halves to even.
+  (def narrow-half ((s str) (bf bool)) -> str (narrow-loop s 0 (len s) bf (strbuf-new (fx/ (len s) 2))))
+
+  ;;; ---- Quantized wire format ----
+
+  ;; Checks exponent bits only, so a signalling NaN never raises.
+  (def- finite-loop ((s str) (i i64) (e i64)) -> bool
+    (cond ((fx>= i e) t) ((finite-bits (bytes-u32-at s i)) (finite-loop s (fx+ i 4) e)) (t nil)))
+  (def all-finite ((s str)) -> bool (finite-loop s 0 (len s)))
+
+  (def- row-min ((s str) (i i64) (e i64) (m f64)) -> f64
+    (if (fx>= i e) m (let ((v (bytes-f32-at s i))) (row-min s (fx+ i 4) e (if (< v m) v m)))))
+  (def- row-max ((s str) (i i64) (e i64) (m f64)) -> f64
+    (if (fx>= i e) m (let ((v (bytes-f32-at s i))) (row-max s (fx+ i 4) e (if (> v m) v m)))))
+
+  ;; Largest f32, and the first f64 that no longer rounds to it.
+  (def- f32-top () -> f64 340282346638528859811704183484516925440.0)
+  (def- f32-edge () -> f64 (bits->f64 5183643170566569984))
+  ;; Lowers a rounded scale until 255 steps from the minimum still decode to a finite f32.
+  (def- safe-scale ((bits i64) (mn f64)) -> i64
+    (if (or (fx<= bits 0) (fx>= bits 2139095040))
+      bits
+      (let* ((p (* (f32-bits->f64 bits) 255.0)) (q (if (> p (f32-top)) p (f32-of p))))
+        (if (< (+ q mn) (f32-edge)) bits (safe-scale (fx- bits 1) mn)))))
+
+  (def- clamp-code ((q f64)) -> i64 (cond ((not (> q 0.0)) 0) ((> q 255.0) 255) (t (f64->int q))))
+  (def- codes-fast ((s str) (i i64) (e i64) (mn f64) (inv f64) (out !strbuf)) -> !strbuf
+    (if (fx>= i e)
+      out
+      (let ((q (f32-of (+ (f32-of (* (f32-of (- (bytes-f32-at s i) mn)) inv)) 0.5))))
+        (codes-fast s (fx+ i 4) e mn inv (strbuf-push-byte! out (clamp-code q))))))
+  (def- codes-wide ((s str) (i i64) (e i64) (mn f64) (sc f64) (out !strbuf)) -> !strbuf
+    (if (fx>= i e)
+      out
+      (codes-wide s (fx+ i 4) e mn sc
+                  (strbuf-push-byte! out (clamp-code (f64-floor (+ (/ (- (bytes-f32-at s i) mn) sc) 0.5)))))))
+  (def- codes-zero ((n i64) (out !strbuf)) -> !strbuf (if (fx= n 0) out (codes-zero (fx- n 1) (strbuf-push-byte! out 0))))
+
+  ;; One int8 row is its f32 scale and minimum, then one code per element. Extreme ranges use f64 throughout.
+  (def- pack-row ((s str) (i i64) (e i64) (out !strbuf)) -> !strbuf
+    (let* ((v0 (bytes-f32-at s i)) (m (row-min s i e v0)) (mn (if (= m 0.0) 0.0 m)) (mx (row-max s i e v0))
+           (range (- mx mn)) (sc (if (> range 0.0) (/ range 255.0) 0.0)) (b0 (f64->f32-bits sc))
+           (bits (if (> mx (/ (f32-top) 2.0)) (safe-scale b0 mn) b0)) (sf (f32-bits->f64 bits))
+           ((o1 !strbuf) (strbuf-push-u32! out bits)) ((o2 !strbuf) (strbuf-push-u32! o1 (f64->f32-bits mn))))
+      (cond ((= sf 0.0) (codes-zero (fx/ (fx- e i) 4) o2))
+            ((and (> sf (f32-of 0.000000000000000000000000000001)) (< range 1000000000000000000000000000000.0))
+             (codes-fast s i e mn (f32-of (/ 1.0 sc)) o2))
+            (t (codes-wide s i e mn sc o2)))))
+  (def- pack-rows ((s str) (i i64) (rb i64) (out !strbuf)) -> str
+    (if (fx>= i (len s)) (strbuf-to-str out) (pack-rows s (fx+ i rb) rb (pack-row s i (fx+ i rb) out))))
+  ;; Encodes f32 bytes for the wire: mode 1 bf16, 2 f16, 3 int8 rows of row elements; nil if an int8 input is not finite.
+  (def pack-quant ((s str) (qm i64) (row any)) -> (? str)
+    (cond ((not (fx= qm 3)) (narrow-half s (fx= qm 1)))
+          ((not (all-finite s)) nil)
+          (t (pack-rows s 0 (fx* row 4) (strbuf-new (fx+ (len s) 64))))))
+
+  (def- unpack-loop ((s str) (i i64) (e i64) (sc f64) (bias f64) (wide bool) (out !strbuf)) -> !strbuf
+    (if (fx>= i e)
+      out
+      (let* ((q (f64 (byte s i))) (p (* q sc)) (v (+ (if wide p (f32-of p)) bias)))
+        (unpack-loop s (fx+ i 1) e sc bias wide (strbuf-push-u32! out (f64->f32-bits v))))))
+  (def- unpack-rows ((s str) (i i64) (rb i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str out)
+      (let* ((sc (bytes-f32-at s i)) (bias (bytes-f32-at s (fx+ i 4))) (p (* 255.0 sc)) (top (f32-top))
+             (wide (or (not (= p p)) (> p top) (< p (- 0.0 top)))))
+        (unpack-rows s (fx+ i rb) rb (unpack-loop s (fx+ i 8) (fx+ i rb) sc bias wide out)))))
+  ;; Decodes a packed split back to f32 bytes.
+  (def unpack-quant ((s str) (qm i64) (row any)) -> str
+    (if (fx= qm 3) (unpack-rows s 0 (fx+ row 8) (strbuf-new (fx* 4 (len s)))) (widen-half s (fx= qm 1))))
+
+  ;;; ---- Host-reduced allreduce ----
+
+  (def- sum-lanes ((acc f32-vec) (xs (list str)) (n i64) (bf bool)) -> f32-vec
+    (if (null xs)
+      acc
+      (sum-lanes (f32-vec-add acc (bytes-to-f32-vec (if bf (widen-half (car xs) t) (car xs)) 0 n)) (cdr xs) n bf)))
+  ;; Sums equal f32 or bf16 buffers in rank order in f32 and scales once, matching the GPU's rounding.
+  (def reduce-many ((xs (list str)) (bf bool) (w i64)) -> str
+    (let* ((x0 (car xs)) (n (fx/ (len x0) (if bf 2 4)))
+           (sum (sum-lanes (bytes-to-f32-vec (if bf (widen-half x0 t) x0) 0 n) (cdr xs) n bf))
+           (out (bytes-from-tvec (if (fx> w 1) (f32-vec-scale sum (f32-of (/ 1.0 (f64 w)))) sum) 0 n)))
+      (if bf (narrow-half out t) out))))
