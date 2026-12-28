@@ -1,0 +1,93 @@
+(module lean_mutant.driver_mods.pipeline
+  (export run-with find-lean)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (Case Case-id Suite Suite-tag Ctx make-Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-jobs
+                              Ctx-sources Ctx-proof Results ext-rel proof-rel control-case all-cases first-text slot-files suite-error))
+  (import lean_mutant.claims :only (tactics-source forgeries claims-source blank-twins self-check))
+  (import lean_mutant.jobs :only (read-rel read-contract read-sources put-file start-proof finish-proof file-job
+                              run-jobs target-thms first-failure compile-base clean-extraction contract-thms full-proof-error
+                              slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices
+                              checker-batch compile-batch verdict-batch audit-batch))
+  (import lean_mutant.driver_mods.judgment :only (distinct-error control-error summarize))
+
+  ;; ---- Driver ----
+
+  (def- fail ((ctx Ctx) (why str)) -> i64 !io (progn (print (cat "[FAIL] " (Suite-tag (Ctx-suite ctx)) " lean mutants: " why)) 1))
+
+  ;; Write every input: base modules, the clean extraction, mutant snapshots, slices and claims. "" or a diagnostic.
+  (def- prepare-all ((ctx Ctx) (thms (list str)) (cs (list Case))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((base (cat (Ctx-tmp ctx) "/base"))
+           (mods (append (list "AlienPrelude" "AlienTypedPrelude") (if (member "import AlienSimp" (Ctx-proof ctx)) (list "AlienSimp") nil)))
+           (e (compile-base ctx (sh/path-join (Ctx-root ctx) "bench/verify") mods))
+           (e0 (cond ((not (equal e "")) e)
+                     ((put-file base "LeanMutantTactics.lean" (tactics-source)) (compile-base ctx base (list "LeanMutantTactics")))
+                     (t "cannot write shared tactics")))
+           (e1 (if (equal e0 "") (clean-extraction ctx "clean" (Ctx-sources ctx)) e0))
+           (e2 (if (equal e1 "") (first-text (list (prepare ctx cs) (prepare-twins ctx (blank-twins (car cs))))) e1)))
+      (cond ((not (equal e2 "")) e2)
+            ((and (write-slices ctx thms) (put-file (cat (Ctx-tmp ctx) "/clean") "Claims.lean" (claims-source ctx thms ""))
+                  (put-controls ctx))
+             "")
+            (t "cannot write generated Lean files"))))
+
+  ;; Run every stage; the whole clean proof takes one worker in the background. Returns the results and the first problem that
+  ;; voids all verdicts: a repeated extraction, which skips the later stages, or a bad clean baseline.
+  (def- run-stages ((ctx Ctx) (thms (list str)) (cs (list Case))) -> (values Results str) (!io !fs-ro !exec !actors !try)
+    (let* ((serial (fx= (Ctx-jobs ctx) 1)) (n (if serial 1 (fx- (Ctx-jobs ctx) 1)))
+           (h (start-proof ctx)) (r0 (if serial (finish-proof ctx h (make-map)) (make-map)))
+           (r1 (run-jobs n (checker-batch ctx cs) r0)) (dup (distinct-error ctx r1 cs))
+           (r2 (if (equal dup "") (run-verdicts ctx thms cs n r1) r1)) (r3 (if serial r2 (finish-proof ctx h r2))))
+      (if (not (equal dup "")) (values r3 dup)
+        (let* ((clean (cat (Ctx-tmp ctx) "/clean")) (r4 (run-jobs n (list (file-job ctx "frozen claims" clean (cat clean "/Claims.lean"))) r3))
+               (why (first-text (list (full-proof-error ctx r4 "clean proof") (first-failure r4 (list "frozen claims"))
+                                      (slice-error ctx r4 thms) (clean-refute-error r4 cs)))))
+          (values r4 (if (equal why "") "" (cat "clean control: " why)))))))
+
+  ;; Compile the mutated extractions, then check and audit every generated proof on them.
+  (def- run-verdicts ((ctx Ctx) (thms (list str)) (cs (list Case)) (n i64) (r1 Results)) -> Results (!io !fs-ro !exec !actors !try)
+    (let* ((r2 (run-jobs n (compile-batch ctx thms cs) r1)) (rv (run-jobs n (verdict-batch ctx cs) r2)))
+      (run-jobs n (audit-batch ctx rv cs) rv)))
+
+  ;; Judge the finished stages, then replay the clean baseline.
+  (def- judge ((ctx Ctx) (rs Results) (thms (list str)) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((su (Ctx-suite ctx)) (e1 (control-error ctx rs)) (rc (summarize ctx rs))
+           (e2 (if (equal e1 "") (replay-error ctx thms) "")))
+      (cond ((not (equal e1 "")) (fail ctx e1))
+            ((not (equal e2 "")) (fail ctx (cat "clean replay: " e2)))
+            (t (print (cat "[PASS] negative control: " (Case-id (control-case su)) " broke the frozen script and is INVALID (0 kills); "
+                           "TargetClaim still proved; unrelated refutation and " (str (len (forgeries (control-case su)))) " forged proofs rejected"))
+               (print (cat "[PASS] clean replay after mutation: inputs unchanged, " (str (len thms)) " target theorems proved; elapsed_ms="
+                           (str (fx/ (fx- (sys-time-ns) t0) 1000000))))
+               (if (fx= rc 0) (print (cat (Suite-tag su) "_LEAN_MUTANTS_OK")) nil)
+               rc))))
+
+  ;; Run the whole gate in temporary directory ctx.tmp.
+  (def- run-in ((ctx Ctx) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((su (Ctx-suite ctx)) (cs (all-cases su)) (thms (target-thms cs nil)) (bad (suite-error su (Ctx-sources ctx)))
+           (e0 (if (equal bad "") (self-check ctx) bad))
+           (e1 (if (and (equal e0 "") (sh/mkdir-p (cat (Ctx-tmp ctx) "/base"))) (prepare-all ctx thms cs) e0)))
+      (if (not (equal e1 "")) (fail ctx e1)
+        (bind ((rs Results) (e2 str)) (run-stages ctx thms cs)
+          (if (not (equal e2 "")) (fail ctx e2)
+            (progn
+              (print (cat "[PASS] clean control: checker, byte-identical re-extraction, " (str (len (contract-thms ctx))) " contract theorems, "
+                          (str (len thms)) " frozen claims bound, " (str (len cs)) " refutations rejected"))
+              (print (cat "[PASS] distinct extractions: " (str (len cs)) " cases differ from each other and from the clean file; "
+                          (str (len (blank-twins (car cs)))) " blank twins rejected"))
+              (judge ctx rs thms t0)))))))
+
+  ;; Load frozen inputs and run in an auto-cleaned temporary directory.
+  (def run-with ((su Suite) (root str) (lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((t0 (sys-time-ns)) (ext (read-rel root (ext-rel su))) (proof (s/split-lines (read-rel root (proof-rel su)))))
+      (sh/with-temp-dir "alien-lean-mutants"
+        (lambda ((tmp str)) -> i64
+          (run-in (make-Ctx su root tmp lean jobs (read-sources root (slot-files su) nil) ext proof (vm/index-thm-col-spans proof) (read-contract root su)
+                            (vm/extract-lean-def-sigs ext)) t0)))))
+
+  ;; Pinned Lean 4.36.0 from --lean, the usual install locations, or the standard archive directory under $HOME.
+  (def find-lean ((opt str)) -> (values bool str str) (!fs-ro !exec !try)
+    (bind ((ok bool) (bin str) (ver str)) (vm/discover-lean opt "4.36.0")
+      (let ((cand (sh/path-join (sh/getenv-or "HOME" "/") ".local/opt/lean-4.36.0-linux/bin/lean")))
+        (if (or ok (not (equal opt "")) (not (sh/exec-p cand))) (values ok bin ver) (vm/discover-lean cand "4.36.0"))))))

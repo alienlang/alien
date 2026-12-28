@@ -1,0 +1,106 @@
+(module lean_mutant.driver_mods.judgment
+  (export distinct-error control-error summarize)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (Case Case-id Case-thm Case-def-name Suite-tag Suite-slots Suite-cases
+                              Ctx Ctx-suite Ctx-ext Ctx-proof Ctx-sigs Evidence make-Evidence JobResult Results join-path
+                              ext-rel out-of control-case brief slot-keys extract-error))
+  (import lean_mutant.claims :only (forgeries classify blank-twins))
+  (import lean_mutant.jobs :only (slice-path case-dir result-of audited))
+
+  ;; True iff line declares the generated definition name.
+  (def- def-line? ((ln str) (name str)) -> bool
+    (let ((b (if (s/starts-with ln "@[simp] ") (sub ln 8 (len ln)) ln))) (s/starts-with b (cat "def " name " "))))
+
+  ;; Generated definition `name` up to its blank separator line, or "".
+  (def- def-block ((lines (list str)) (name str) (acc (list str))) -> str
+    (cond ((and (null acc) (null lines)) "")
+          ((null acc) (def-block (cdr lines) name (if (def-line? (car lines) name) (list (car lines)) nil)))
+          ((or (null lines) (equal (car lines) "")) (string-join (reverse acc) "\n"))
+          (t (def-block (cdr lines) name (cons (car lines) acc)))))
+
+  ;; Regenerated extraction of c, or "".
+  (def- read-regen ((ctx Ctx) (c Case)) -> str (!fs-ro !try)
+    (sh/read-file-or (join-path (list (case-dir ctx c) "regen" (ext-rel (Ctx-suite ctx)))) ""))
+
+  ;; (id . extraction) of every case that re-extracted. A failed re-extraction leaves the clean file behind and is INVALID.
+  (def- read-extracts ((ctx Ctx) (rs Results) (cs (list Case)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+    (cond ((null cs) (reverse acc))
+          ((not (fx= (at (result-of rs (cat "regen:" (Case-id (car cs)))) 1) 0)) (read-extracts ctx rs (cdr cs) acc))
+          (t (read-extracts ctx rs (cdr cs) (cons (cons (Case-id (car cs)) (read-regen ctx (car cs))) acc)))))
+
+  ;; First blank twin of c that extract-error does not reject as a repeat of c, or "".
+  (def- twins-error ((ctx Ctx) (rs Results) (c Case) (twins (list Case))) -> str (!fs-ro !try)
+    (if (null twins) ""
+      (let ((why (extract-error (read-extracts ctx rs (list c (car twins)) nil) (ext-rel (Ctx-suite ctx)) (make-map))) (id (Case-id (car twins))))
+        (if (s/starts-with why (cat "duplicate extracted mutation: " (Case-id c) " and " id " ")) (twins-error ctx rs c (cdr twins))
+          (cat "self-check: " id " was not rejected as a duplicate of " (Case-id c) ": " (brief (result-of rs (cat "regen:" id))))))))
+
+  ;; Require every case, the control included, to extract to its own Lean file, none equal to the clean one; then require the
+  ;; same check to reject the real extractions of the blank twins.
+  (def distinct-error ((ctx Ctx) (rs Results) (cs (list Case))) -> str (!fs-ro !try)
+    (let ((why (extract-error (read-extracts ctx rs cs nil) (ext-rel (Ctx-suite ctx)) (put (make-map) (Ctx-ext ctx) "the clean extraction"))))
+      (if (equal why "") (twins-error ctx rs (car cs) (blank-twins (car cs))) why)))
+
+  ;; Collect the evidence of case c, taking the refutation result from generated proof `ref-id`.
+  (def- evidence-of ((ctx Ctx) (rs Results) (c Case) (ref-id str)) -> Evidence (!fs-ro !try)
+    (let* ((id (Case-id c)) (new (read-regen ctx c))
+           (pick (lambda ((k str)) -> JobResult (result-of rs (cat k ":" id)))))
+      (make-Evidence (funcall pick "stale") (funcall pick "regen") (funcall pick "olean") (funcall pick "proof") (audited rs ref-id)
+        (def-block (s/split-lines (Ctx-ext ctx)) (Case-def-name c) nil) (def-block (s/split-lines new) (Case-def-name c) nil)
+        (vm/diff-extracted-sigs-for-proof (Ctx-sigs ctx) (vm/extract-lean-def-sigs new) (list (string-join (Ctx-proof ctx) "\n"))))))
+
+  ;; Classify and print every case, returning (values killed survived invalid).
+  (def- tally-mutants ((ctx Ctx) (rs Results) (cs (list Case)) (k i64) (sv i64) (inv i64)) -> (values i64 i64 i64) (!io !fs-ro !try)
+    (if (null cs) (values k sv inv)
+      (let ((c (car cs)))
+        (bind ((v str) (why str)) (classify ctx c (slice-path ctx (Case-thm c)) (evidence-of ctx rs c (cat "refute:" (Case-id c))))
+          (print (cat "[" v "] " (Case-id c) " -> " (Case-thm c)
+                      (if (equal v "KILLED") (cat " (" (Case-def-name c) " changed, proof broke, Not TargetClaim proved)") (cat ": " why))))
+          (cond ((equal v "KILLED") (tally-mutants ctx rs (cdr cs) (fx+ k 1) sv inv))
+                ((equal v "SURVIVED") (tally-mutants ctx rs (cdr cs) k (fx+ sv 1) inv))
+                (t (tally-mutants ctx rs (cdr cs) k sv (fx+ inv 1))))))))
+
+  ;; First forgery that did not compile, or that the audit did not reject for the expected reason, or "".
+  (def- forgery-error ((ctx Ctx) (rs Results) (c Case) (fs (list (tuple str str str)))) -> str (!fs-ro !try)
+    (if (null fs) ""
+      (let* ((id (at (car fs) 0)) (made (result-of rs id)))
+        (bind ((v str) (why str)) (classify ctx c (slice-path ctx (Case-thm c)) (evidence-of ctx rs c id))
+          (cond ((not (fx= (at made 1) 0)) (cat id " did not compile, so it tests nothing: " (brief made)))
+                ((not (and (equal v "INVALID") (s/starts-with why "Not TargetClaim is unproved: exit 1:")
+                           (s/contains (out-of (audited rs id)) (at (car fs) 2)))) (cat id " was not rejected by the audit: " v ": " why))
+                (t (forgery-error ctx rs c (cdr fs))))))))
+
+  ;; The refactor must break the frozen script and still be INVALID, both with a real mutant's refutation script (whose
+  ;; counterexample Lean evaluates and finds false) and with a true refutation of another claim. The audit must reject every
+  ;; forged refutation that Lean accepts, while Lean proves that the frozen claim survives the refactor.
+  (def control-error ((ctx Ctx) (rs Results)) -> str (!io !fs-ro !try)
+    (let* ((c (control-case (Ctx-suite ctx))) (slice (slice-path ctx (Case-thm c))) (p (audited rs "preserved")) (forged (forgery-error ctx rs c (forgeries c)))
+           (id (cat "refute:" (Case-id c)))
+           (rejected (lambda ((v str) (why str) (job str) (reason str)) -> bool
+                       (and (equal v "INVALID") (s/starts-with why "Not TargetClaim is unproved: exit 1:")
+                            (s/contains (out-of (audited rs job)) reason)))))
+      (bind ((k i64) (sv i64) (inv i64)) (tally-mutants ctx rs (list c) 0 0 0)
+        (bind ((v1 str) (w1 str)) (classify ctx c slice (evidence-of ctx rs c id))
+          (bind ((v2 str) (w2 str)) (classify ctx c slice (evidence-of ctx rs c "decoy"))
+            (cond ((not (and (fx= k 0) (fx= sv 0) (fx= inv 1) (funcall rejected v1 w1 id "is false")))
+                   (cat "refactor control: " v1 ": " w1))
+                  ((not (funcall rejected v2 w2 "decoy" "ype mismatch")) (cat "unrelated-claim control: " v2 ": " w2))
+                  ((not (equal forged "")) forged)
+                  ((not (and (fx= (at p 1) 0) (vm/check-refute-axioms-ok? (out-of p) (list "LeanMutant.preserved"))))
+                   (cat "refactor control does not preserve the claim: " (brief p)))
+                  (t "")))))))
+
+  ;; Documented definitions in the committed extraction, the honest denominator for probed definitions.
+  (def- count-docs ((lines (list str)) (n i64)) -> i64
+    (if (null lines) n (count-docs (cdr lines) (if (s/starts-with (car lines) "/-- Alien type:") (fx+ n 1) n))))
+
+  ;; Print the tally; 0 only when every mutant is killed.
+  (def summarize ((ctx Ctx) (rs Results)) -> i64 (!io !fs-ro !try)
+    (let* ((su (Ctx-suite ctx)) (total (len (Suite-cases su))))
+      (bind ((k i64) (sv i64) (inv i64)) (tally-mutants ctx rs (Suite-cases su) 0 0 0)
+        (print (cat (Suite-tag su) "_LEAN_MUTANTS_SUMMARY modules=" (str (len (Suite-slots su))) " roots_probed="
+                    (str (len (slot-keys (Suite-slots su)))) " extracted_defs=" (str (count-docs (s/split-lines (Ctx-ext ctx)) 0))
+                    " total_mutants=" (str total) " killed=" (str k) " survived=" (str sv) " invalid=" (str inv)))
+        (if (and (fx> total 0) (fx= k total) (fx= sv 0) (fx= inv 0)) 0 1)))))

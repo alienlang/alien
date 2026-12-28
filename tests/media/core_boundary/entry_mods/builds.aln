@@ -1,0 +1,71 @@
+(module entry_mods.builds
+  (export need targets compile-leaf check-targets build-bin run-modes emit-native-hdr)
+  (import sh :as sh)
+
+  ;; Stop the suite with a useful message when a check fails.
+  (def need ((ok bool) (msg str)) -> i64
+    (if ok 0 (error (cat "core_boundary_test: " msg))))
+
+  ;; Run a command that must succeed, keeping its output around for the failure message.
+  (def- must ((label str) (cmd (list str))) -> str !exec
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat "core_boundary_test: " label " failed:\n" (at r 1) (at r 2))))))
+
+  ;; Leaf targets whose emitted MIR gets verified against the object, with the flags each one needs.
+  (def targets () -> (list (vec any))
+    (list (vec "x86-64-linux" nil) (vec "aarch64-linux" nil)
+          (vec "aarch64-linux-android" (list "--android-api" "35"))
+          (vec "aarch64-apple-ios" (list "--minos" "16.0"))
+          (vec "aarch64-apple-darwin" (list "--minos" "13.0"))))
+
+  ;; Compile one leaf source with --verify-ir, then replay the strict verifier against its MIR and object.
+  (def compile-leaf ((root str) (tmp str) (src str) (target str) (extra (list str)) (name str) (header bool)) -> str !exec
+    (let* ((obj (cat tmp "/" name ".o")) (mir (cat tmp "/" name ".mir"))
+           (hdr (if header (list "--emit-header" (cat tmp "/amm_leaf_s.h")) nil))
+           (_1 (must (cat "leaf " name " for " target)
+                     (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2"
+                                   "--verify-ir" "--caps" "none" "--emit-mir" mir)
+                             (append extra (append hdr (list "--file" src "--out-obj" obj))))))
+           (_2 (must (cat "IR verification " name " for " target)
+                     (append (list (cat root "/build/alien-ir-verify") "--strict-unpriv" "--target" target)
+                             (append extra (list "--air-file" mir "--obj-file" obj))))))
+      obj))
+
+  ;; Verify the clean leaf for every target; the host object gets rebuilt with the header the C code includes.
+  (def check-targets ((root str) (tmp str) (src str) (xs (list (vec any)))) -> i64 (!io !exec)
+    (if (null xs)
+      0
+      (let* ((t (at (car xs) 0)) (_ (compile-leaf root tmp src t (at (car xs) 1) (cat "leaf-" t) nil)))
+        (print (cat "[OK] core_boundary_test leaf verified for " t))
+        (check-targets root tmp src (cdr xs)))))
+
+  ;; Build the harness against one leaf object and one C wrapper source. The wrapper alone gets its
+  ;; heap calls renamed, which is what makes its leaks and double frees visible to the harness.
+  (def build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
+    (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
+           (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                        (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
+                        (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
+           (_1 (must (cat "C wrapper " name)
+                     (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
+           (_2 (must (cat "harness " name) (append flags (list (cat tmp "/harness.c") core-o leaf-o "-lpthread" "-o" bin)))))
+      bin))
+
+  ;; Run scenarios until one fails; returns its exit code and everything the scenarios printed.
+  (def run-modes ((bin str) (ms (list str)) (acc str)) -> (vec any) !exec
+    (if (null ms)
+      (vec 0 acc)
+      (let* ((r (sh/exec-timeout 60 nil (list bin (car ms)) ""))
+             (out (cat acc (at r 1) (at r 2))))
+        (if (fx= (at r 0) 0) (run-modes bin (cdr ms) out) (vec (at r 0) out)))))
+
+  ;; The native prototypes come from the real generated header, so the scripted replies can't drift
+  ;; from the library the wrapper ships with.
+  (def emit-native-hdr ((root str) (tmp str)) -> i64 !exec
+    (let ((_ (must "native header"
+                   (list (cat root "/build/alien") "--lib-dir" (cat root "/lib") "--lib" "--strict-types"
+                         "--strict-c-abi" "--lib-prefix" "amm_" "--emit-header" (cat tmp "/amm_native.h")
+                         "--file" (cat root "/lib/media_mods/media_ffi_full_native.aln")
+                         "--out-obj" (cat tmp "/amm_native.o")))))
+      0)))

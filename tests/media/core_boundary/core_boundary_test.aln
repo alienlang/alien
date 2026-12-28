@@ -15,152 +15,21 @@
 ;;; against the object for Linux, Android, iOS, and macOS targets. It doesn't replace a real
 ;;; Android NDK or Xcode build, which the SDK packager tests also leave to those hosts.
 ;;; Run from the repository root. The last line is CORE_BOUNDARY_TEST_OK.
-;;; The C harness text lives by topic under tests/media/core_boundary/mods/; this file keeps every
-;;; build, scenario, and planted-fault invocation.
+;;; The C harness text lives under tests/media/core_boundary/mods/, and the build, scenario, and
+;;; planted-fault helpers live under tests/media/core_boundary/entry_mods/.
 
 (import sh :as sh)
 (import str :as s)
 (import mods.harness_model :only (harness-c-1 harness-c-2))
 (import mods.harness_scenarios :only (harness-c-3a harness-c-3 harness-c-4))
-
-;; Stop the suite with a useful message when a check fails.
-(def- need ((ok bool) (msg str)) -> i64
-  (if ok 0 (error (cat "core_boundary_test: " msg))))
-
-;; Run a command that must succeed, keeping its output around for the failure message.
-(def- must ((label str) (cmd (list str))) -> str !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0) (at r 1)
-      (error (cat "core_boundary_test: " label " failed:\n" (at r 1) (at r 2))))))
+(import entry_mods.builds :only (need targets compile-leaf check-targets build-bin run-modes emit-native-hdr))
+(import entry_mods.mutants :only (modes leaf-mutants core-mutants run-mutants))
 
 ;; Alien target name of this host, or "" when the SDK has no native build for it.
 (def- host-target () -> str !exec
   (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux")
           ((equal u "Darwin arm64") "aarch64-apple-darwin") (t ""))))
-
-;; Leaf targets whose emitted MIR gets verified against the object, with the flags each one needs.
-(def- targets () -> (list (vec any))
-  (list (vec "x86-64-linux" nil) (vec "aarch64-linux" nil)
-        (vec "aarch64-linux-android" (list "--android-api" "35"))
-        (vec "aarch64-apple-ios" (list "--minos" "16.0"))
-        (vec "aarch64-apple-darwin" (list "--minos" "13.0"))))
-
-;; Compile one leaf source with --verify-ir, then replay the strict verifier against its MIR and object.
-(def- compile-leaf ((root str) (tmp str) (src str) (target str) (extra (list str)) (name str) (header bool)) -> str !exec
-  (let* ((obj (cat tmp "/" name ".o")) (mir (cat tmp "/" name ".mir"))
-         (hdr (if header (list "--emit-header" (cat tmp "/amm_leaf_s.h")) nil))
-         (_1 (must (cat "leaf " name " for " target)
-                   (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2"
-                                 "--verify-ir" "--caps" "none" "--emit-mir" mir)
-                           (append extra (append hdr (list "--file" src "--out-obj" obj))))))
-         (_2 (must (cat "IR verification " name " for " target)
-                   (append (list (cat root "/build/alien-ir-verify") "--strict-unpriv" "--target" target)
-                           (append extra (list "--air-file" mir "--obj-file" obj))))))
-    obj))
-
-;; Verify the clean leaf for every target; the host object gets rebuilt with the header the C code includes.
-(def- check-targets ((root str) (tmp str) (src str) (xs (list (vec any)))) -> i64 (!io !exec)
-  (if (null xs)
-    0
-    (let* ((t (at (car xs) 0)) (_ (compile-leaf root tmp src t (at (car xs) 1) (cat "leaf-" t) nil)))
-      (print (cat "[OK] core_boundary_test leaf verified for " t))
-      (check-targets root tmp src (cdr xs)))))
-
-;; Build the harness against one leaf object and one C wrapper source. The wrapper alone gets its
-;; heap calls renamed, which is what makes its leaks and double frees visible to the harness.
-(def- build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
-  (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
-         (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                      (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
-                      (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
-         (_1 (must (cat "C wrapper " name)
-                   (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
-         (_2 (must (cat "harness " name) (append flags (list (cat tmp "/harness.c") core-o leaf-o "-lpthread" "-o" bin)))))
-    bin))
-
-;; Scenarios of a full-profile binary, cheapest and most decisive first. A lifecycle fault that
-;; would deadlock the worker first fails the direct comparison, so no mutant has to time out.
-(def- modes () -> (list str) (list "direct" "wrap" "trap" "contract" "teardown" "failstart" "spawnfail"))
-
-;; Run scenarios until one fails; returns its exit code and everything the scenarios printed.
-(def- run-modes ((bin str) (ms (list str)) (acc str)) -> (vec any) !exec
-  (if (null ms)
-    (vec 0 acc)
-    (let* ((r (sh/exec-timeout 60 nil (list bin (car ms)) ""))
-           (out (cat acc (at r 1) (at r 2))))
-      (if (fx= (at r 0) 0) (run-modes bin (cdr ms) out) (vec (at r 0) out)))))
-
-;; Count non-overlapping occurrences, so a mutant can't drift onto a second matching site.
-(def- count-of ((text str) (needle str) (pos i64)) -> i64
-  (let ((i (string-find text needle pos)))
-    (if (fx< i 0) 0 (fx+ 1 (count-of text needle (fx+ i (len needle)))))))
-
-;; Plant one fault in a source whose matching site hasn't moved.
-(def- plant ((src str) (m (vec str))) -> str
-  (if (fx= (count-of src (at m 1) 0) 1) (s/replace-all src (at m 1) (at m 2))
-    (error (cat "core_boundary_test: mutant site drifted: " (at m 0)))))
-
-;; Faults in the leaf decisions. Verification alone can't catch these, which is the point.
-(def- leaf-mutants () -> (list (vec str))
-  (list (vec "empty alloc size" "(return (if (= nbytes 0) 1 nbytes)))" "(return (if (= nbytes 0) 2 nbytes)))")
-        (vec "alloc length offset" "(+ (shr (len own) 1) (shl slot 3))" "(+ (shr (len own) 2) (shl slot 3))")
-        (vec "metadata owned slots" "(return (if (= kind 8) 3 1)))" "(return (if (= kind 8) 2 1)))")
-        (vec "wake mask" "(bit-and (shr fx 16) 15)" "(bit-and (shr fx 17) 15)")
-        (vec "state width" "(bit-and fx 511)" "(bit-and fx 255)")
-        (vec "handback result" "(call-leaf amm_s_copy_cstr err req_err)\n  (return rc))"
-             "(call-leaf amm_s_copy_cstr err req_err)\n  (return 0))")
-        (vec "teardown precedence" "(and (= detach_rc 0) (= shut_rc 0))" "(= detach_rc 0)")
-        (vec "null struct" "(or (slice-null? dst) (< n 4)" "(or (< n 4)")
-        (vec "null TIFF" "(or (slice-null? tiff) (< n 8))" "(< n 8)")
-        (vec "preview option range" "(u> (ptr-load-i64 args 6) 1)" "(u> (ptr-load-i64 args 6) 2)")
-        (vec "thumbnail source bit" "(bit-and (shr ori_word 16) 1)" "(bit-and (shr ori_word 17) 1)")))
-
-;; Faults in the C wrapper that performs those decisions, including its argument vectors and native dispatch.
-(def- core-mutants () -> (list (vec str))
-  (list (vec "recorded length" "(int64_t)(uintptr_t)p, nbytes)" "(int64_t)(uintptr_t)p, want)")
-        (vec "discard count" "amm_s_owned_slots(r->kind)" "amm_s_owned_slots(2)")
-        (vec "teardown order" "amm_s_shutdown_outcome(why, detach_rc, shut_rc"
-             "amm_s_shutdown_outcome(why, shut_rc, detach_rc")
-        (vec "TIFF clamp" "len > 65536u ? 65536" "len > 4096u ? 4096")
-        (vec "image init size" "amm_s_zero_struct(AMM_BYTES(img))" "amm_s_zero_struct((uint8_t *)img, 24)")
-        (vec "metadata free slot" "free(m->exif_data); free(m->xmp_data);" "free(m->exif_data);")
-        (vec "trap discard" "if (rc != 0) amm_discard(r);" "if (rc > 0) amm_discard(r);")
-        (vec "region order" "w, h, 4, x, y" "w, h, 4, y, x")
-        (vec "handback refusal" "amm_s_handback(why, r.rc" "amm_s_handback(0, r.rc")
-        (vec "preview dropped" "w, h, prefer_preview }" "w, h, prefer_preview & 0 }")
-        (vec "plain thumbnail preview" "amm_decode_thumbnail_ex(in, n, w, h, 0, lim, out)"
-             "amm_decode_thumbnail_ex(in, n, w, h, 1, lim, out)")
-        (vec "read output size" "amm_run(kind, a, NULL, out, sz, NULL)" "amm_run(kind, a, NULL, out, sz ? 1 : 1, NULL)")
-        (vec "read argument order" "{ AMM_ADDR(in), (int64_t)n, AMM_ADDR(out) }"
-             "{ AMM_ADDR(in), AMM_ADDR(out), (int64_t)n }")
-        (vec "native command kind" "amm_native_execute(r->kind," "amm_native_execute(r->kind == 9 ? 2 : r->kind,")
-        (vec "native extent" "(uintptr_t)r->args, r->extent, r->limits" "(uintptr_t)r->args, 0, r->limits")))
-
-;; Rebuild one mutant at a time and require a scenario to reject it. Leaf mutants keep the clean
-;; wrapper and wrapper mutants keep the clean leaf, so a kill says which side the check covers.
-(def- run-mutants ((cc str) (root str) (tmp str) (target str) (leaf-src str) (core-src str) (leaf-o str)
-                   (leaf-side bool) (xs (list (vec str))) (killed i64)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null xs)
-    killed
-    (let* ((m (car xs)) (src (cat tmp (if leaf-side "/mutant.aln" "/mutant.c")))
-           (_1 (write-file src (plant (read-file (if leaf-side leaf-src core-src)) m)))
-           (obj (if leaf-side (compile-leaf root tmp src target nil "mutant" nil) leaf-o))
-           (bin (build-bin cc root tmp obj (if leaf-side core-src src) "1" "mutant-bin"))
-           (r (run-modes bin (modes) ""))
-           (_2 (need (not (fx= (at r 0) 0)) (cat "mutant survived: " (at m 0) "\n" (at r 1)))))
-      (print (cat "  [OK] mutant killed: " (at m 0)))
-      (run-mutants cc root tmp target leaf-src core-src leaf-o leaf-side (cdr xs) (fx+ killed 1)))))
-
-;; The native prototypes come from the real generated header, so the scripted replies can't drift
-;; from the library the wrapper ships with.
-(def- emit-native-hdr ((root str) (tmp str)) -> i64 !exec
-  (let ((_ (must "native header"
-                 (list (cat root "/build/alien") "--lib-dir" (cat root "/lib") "--lib" "--strict-types"
-                       "--strict-c-abi" "--lib-prefix" "amm_" "--emit-header" (cat tmp "/amm_native.h")
-                       "--file" (cat root "/lib/media_mods/media_ffi_full_native.aln")
-                       "--out-obj" (cat tmp "/amm_native.o")))))
-    0))
 
 ;; Verify the targets, run both profiles clean, then kill every planted fault.
 (def- run-all ((root str) (tmp str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
