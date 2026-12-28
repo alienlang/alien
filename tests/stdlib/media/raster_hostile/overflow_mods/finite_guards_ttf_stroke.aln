@@ -1,0 +1,76 @@
+;;; tests/stdlib/media/raster_hostile/overflow_mods/finite_guards_ttf_stroke.aln -- TTF UTF-8/px-size, arc scaling, PArc storm, and stroke miter overflow guards.
+
+(module raster_hostile.overflow_mods.finite_guards_ttf_stroke
+  (export finite-guards-ttf-stroke)
+  (import result :as res)
+  (import raster_math :as rm)
+  (import raster_path :as rp)
+  (import raster_stroke :as rst)
+  (import ttf :as ttf)
+  (import raster_hostile.fixtures :only (seed-ttf no-raise! is-err?))
+
+  ;; Appends k zero-length PArc commands onto p to verify max-segments enforcement.
+  (def- push-zero-arcs ((p rp/Path) (k i64)) -> rp/Path
+    (if (fx<= k 0) p (push-zero-arcs (rp/path-arc-to p 10.0 10.0 0.0 nil nil 0.0 0.0) (fx- k 1))))
+
+  ;; TTF UTF-8/px-size, subnormal/huge arc radii, zero-length PArc storm, and stroke miter overflow guards.
+  (def finite-guards-ttf-stroke ((lim rp/RasterLimits)) -> bool (!io !try)
+    (and
+      (no-raise! "ttf rejects overlong/surrogate UTF-8 and extreme px-size cleanly"
+        (lambda () -> bool
+          (match (ttf/ttf-parse (seed-ttf))
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (let* ((ov3 (cat (bytes-byte 224) (bytes-byte 129) (bytes-byte 129)))
+                    (ov4 (cat (bytes-byte 240) (bytes-byte 128) (bytes-byte 129) (bytes-byte 129)))
+                    (sur (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+                    (hi4 (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+                    (pa (ttf/ttf-text-path f "A" 0.0 10.0 12.0))
+                    (p3 (ttf/ttf-text-path f ov3 0.0 10.0 12.0))
+                    (p4 (ttf/ttf-text-path f ov4 0.0 10.0 12.0))
+                    (ps (ttf/ttf-text-path f sur 0.0 10.0 12.0))
+                    (ph (ttf/ttf-text-path f hi4 0.0 10.0 12.0)))
+               (and (res/ok-p pa) (res/ok-p p3) (res/ok-p p4) (res/ok-p ps) (res/ok-p ph)
+                    ;; Overlong sequences decode as 3/4 U+FFFD bytes, not single ASCII 'A' (so command counts differ or 0-gid).
+                    (not (equal (ttf/ttf-measure-text f ov3 12.0) (ttf/ttf-measure-text f "A" 12.0)))
+                    (not (equal (ttf/ttf-measure-text f ov4 12.0) (ttf/ttf-measure-text f "A" 12.0)))
+                    (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 1.0e308))
+                    (is-err? (ttf/ttf-text-path-bounded f "A" 0.0 0.0 1.0e308 1000))))))))
+      (no-raise! "path-arc-to tiny/subnormal radii scale cleanly without NaN or endpoint corruption"
+        (lambda () -> bool
+          (let ((p1 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-200 1.0e-200 0.0 nil nil 10.0 0.0))
+                (p2 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-310 2.0e-310 30.0 nil nil 10.0 10.0)))
+            (and (match (rp/path-flatten-edges p1 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (f64= (rp/edges-min-x e) 0.0) (f64= (rp/edges-max-x e) 10.0)))
+                   ((res/Err _) nil))
+                 (match (rp/path-flatten-edges p2 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                   ((res/Err _) nil))))))
+      (no-raise! "path-arc-to huge finite radii 1e80/1e160 stay finite without r^4 overflow"
+        (lambda () -> bool
+          (let ((p1 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e80 1.0e80 0.0 nil nil 10.0 10.0))
+                (p2 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e160 1.0e160 0.0 nil nil 10.0 10.0)))
+            (and (match (rp/path-flatten-edges p1 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                   ((res/Err _) nil))
+                 (match (rp/path-flatten-edges p2 0.25 lim)
+                   ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                   ((res/Err _) nil))))))
+      (no-raise! "zero-length PArc storm honors max-segments cap"
+        (lambda () -> bool
+          (is-err? (rp/path-flatten-edges (push-zero-arcs (rp/path-move-to (rp/path-empty) 0.0 0.0) 200)
+                                          0.25 (rp/raster-limits 64 64 4096 10 10)))))
+      (no-raise! "stroke miter overflow falls back cleanly to finite bevel"
+        (lambda () -> bool
+          (let ((p0 (rp/path-line-to (rp/path-line-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 10.0 0.0) 0.0 1.0))
+                (st (rst/stroke-style 1.0e308 'butt 'miter 4.0 nil 0.0)))
+            (and (match (rst/stroke-path-edges p0 st lim)
+                   ((res/Ok e) (and (rm/f64-finite? (rp/edges-min-x e)) (rm/f64-finite? (rp/edges-max-x e))
+                                    (rm/f64-finite? (rp/edges-min-y e)) (rm/f64-finite? (rp/edges-max-y e))))
+                   ((res/Err _) nil))
+                 (match (rst/stroke-path p0 st lim)
+                   ((res/Ok sp) (match (rp/path-flatten-edges sp 0.25 lim)
+                                  ((res/Ok e) (fx> (rp/edges-count e) 0))
+                                  ((res/Err _) nil)))
+                   ((res/Err _) nil))))))))
+)

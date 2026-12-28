@@ -1,0 +1,65 @@
+;;; tests/game/wasm_ops_b_mods/slab_canvas_slab_share.aln -- Imports, SlabRegistry, _readExportBytes, and share URL steps for slab_canvas.
+
+(module wasm_ops_b_mods.slab_canvas_slab_share
+  (import game_bridge :as b)
+  (export slab-canvas-slab-share-steps)
+
+  ;; Module imports, SlabRegistry, _readExportBytes, and replay/AGMP share URL steps.
+  (def slab-canvas-slab-share-steps ((noop (map str any))) -> (list any)
+    (list
+      (b/s-imp "gh" "ext/game/web/alien_game_host.mjs")
+      (b/s-imp "gs" "ext/game/web/game_share.mjs")
+      (b/s-imp "mw" "ext/game/web/game_mutator_worker.mjs")
+      (b/s-imp "ga" "ext/game/web/game_audio.mjs")
+      (b/s-imp "stM" "ext/game/web/game_store.mjs")
+      (b/s-imp "gl" "ext/game/web/game_render_gl.mjs")
+      (b/s-imp "rs" "ext/game/web/game_remote_stream.mjs")
+      (b/s-let "out" (b/jmap nil))
+      ;; SlabRegistry + _readExportBytes
+      (b/s-wasm-mem "smallMem" (b/jmap (list (cons "initial" 1))))
+      (b/s-new "badSlabs" (list "gh" "SlabRegistry") (list (b/jmap (list
+        (cons "memory" (b/r "smallMem"))
+        (cons "alien_wasm_alloc" (b/jfn (list "cap") nil
+          (b/jcond (b/jeq (b/r "cap") 32) (b/jsub (b/rp (list "smallMem" "buffer" "byteLength")) 8) -2147483648)))
+        (cons "alien_wasm_free" noop)))))
+      (b/s-try "tNeg" (list "badSlabs" "alloc") (list "neg" -1))
+      (b/s-try "tOob" (list "badSlabs" "alloc") (list "oob" 32))
+      (b/s-try "tHi" (list "badSlabs" "alloc") (list "hiptr" 16))
+      (b/s-set "out" "slabThrows" (b/jand (list
+        (b/jnot (b/rp (list "tNeg" "ok"))) (b/jinc (b/rp (list "tNeg" "err")) "invalid size")
+        (b/jnot (b/rp (list "tOob" "ok"))) (b/jinc (b/rp (list "tOob" "err")) "alloc failed")
+        (b/jnot (b/rp (list "tHi" "ok"))) (b/jinc (b/rp (list "tHi" "err")) "alloc failed"))))
+      (b/s-new "okSlabs" (list "gh" "SlabRegistry") (list (b/jmap (list
+        (cons "memory" (b/r "smallMem")) (cons "alien_wasm_alloc" (b/jfn nil nil 64)) (cons "alien_wasm_free" noop)))))
+      (b/s-call0 (list "okSlabs" "alloc") (list "meta" 32))
+      (b/s-new "tmpH" (list "gh" "AlienGameHost") nil)
+      (b/s-call "overRes" (list "tmpH" "_readExportBytes")
+        (list (b/jmap (list (cons "memory" (b/r "smallMem")))) (b/r "okSlabs") "meta" (b/jfn nil nil 128) 256))
+      (b/s-set "out" "overRc" (b/rp (list "overRes" "rc")))
+      (b/s-set "out" "overNull" (b/jisnull (b/rp (list "overRes" "bytes"))))
+      ;; Share URLs
+      (b/s-call "su" (list "gs" "encodeReplayShareUrl")
+        (list "https://example.com/" 42 (b/jlist (list (b/jlist (list 0 0 10 20 (b/jnan)))))))
+      (b/s-new "suU" "URL" (list (b/r "su")))
+      (b/s-call "suD" (list "gs" "decodeReplayFromLocation") (list (b/rp (list "suU" "search"))))
+      (b/s-set "out" "nanDt" (b/rp (list "suD" "inputs" 0 "dtUs")))
+      (b/s-call "rUrl" (list "gs" "encodeReplayShareUrl")
+        (list "https://alienlang.github.io/alien/games/titan_defense/" 1337
+              (b/jlist (list (b/jlist (list 0 16 144 258 16670)) (b/jlist (list 1 0 180 320 16670))))))
+      (b/s-new "rUrlU" "URL" (list (b/r "rUrl")))
+      (b/s-call "rDec" (list "gs" "decodeReplayFromLocation") (list (b/rp (list "rUrlU" "search"))))
+      (b/s-set "out" "repRoundTrip" (b/jand (list (b/jeq (b/rp (list "rDec" "seed")) 1337)
+                                                  (b/jeq (b/jlen (b/rp (list "rDec" "inputs"))) 2)
+                                                  (b/jeq (b/rp (list "rDec" "inputs" 0 "keysPressed")) 16))))
+      (b/s-let "mSample" "(agmp-mutator 1 (set-param 0 1.45) (set-param 1 1.65))")
+      (b/s-let "tdSample" "(progn (set-param 0 6.5) (set-param 1 210.0) (set-param 4 5.0) (set-param 8 2.2))")
+      (b/s-call "aU1" (list "gh" "encodeAgmpShareUrl") (list "https://alienlang.github.io/alien/games/studio/?game=hyperion_3d" (b/r "mSample")))
+      (b/s-new "aU1o" "URL" (list (b/r "aU1"))) (b/s-call "aD1" (list "gh" "decodeAgmpFromLocation") (list (b/rp (list "aU1o" "search"))))
+      (b/s-call "aU2" (list "gh" "encodeAgmpShareUrl") (list "https://alienlang.github.io/alien/games/titan_defense/" (b/r "tdSample")))
+      (b/s-new "aU2o" "URL" (list (b/r "aU2"))) (b/s-call "aD2" (list "gh" "decodeAgmpFromLocation") (list (b/rp (list "aU2o" "search"))))
+      (b/s-call "aU3" (list "gh" "encodeAgmpShareUrl") (list "https://alienlang.github.io/alien/games/hyperion_3d/" (b/r "mSample")))
+      (b/s-new "aU3o" "URL" (list (b/r "aU3"))) (b/s-call "aD3" (list "gh" "decodeAgmpFromLocation") (list (b/rp (list "aU3o" "search"))))
+      (b/s-set "out" "agmpRoundTrip" (b/jeq (b/r "aD1") (b/r "mSample")))
+      (b/s-set "out" "titanAgmpRoundTrip" (b/jeq (b/r "aD2") (b/r "tdSample")))
+      (b/s-set "out" "hyperionAgmpRoundTrip" (b/jeq (b/r "aD3") (b/r "mSample")))))
+)
