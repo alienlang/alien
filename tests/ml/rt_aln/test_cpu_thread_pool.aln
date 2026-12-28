@@ -1,0 +1,609 @@
+;;; Standalone compiled test for cpu.thread_pool: link with --lib-dir lib --lib-dir
+;;; ext/ml/rt_aln and --link-lib dl --link-lib pthread --link-lib m, then run the binary.
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-sched-yield "sched_yield" () -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Report the exact comparison that failed.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Reduce a runtime result to comparable data: the value, or the error code.
+(def- outcome ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (list 'ok (cdr r)) (list 'err (rt/rterr-code (cdr r)))))
+
+;; ---- Thread count and chunk arithmetic ----
+
+;; Cover precedence, malformed values and both clamps.
+(def- test-resolve () -> i64
+  (progn
+    (check-eq "hardware" 12 (tp/cpu-resolve-threads nil nil 12))
+    (check-eq "hardware low" 1 (tp/cpu-resolve-threads nil nil 0))
+    (check-eq "hardware high" 64 (tp/cpu-resolve-threads nil nil 192))
+    (check-eq "omp" 6 (tp/cpu-resolve-threads nil "6" 12))
+    (check-eq "omp list" 6 (tp/cpu-resolve-threads nil "6,2" 12))
+    (check-eq "ml wins" 3 (tp/cpu-resolve-threads "3" "6" 12))
+    (check-eq "ml zero falls through" 6 (tp/cpu-resolve-threads "0" "6" 12))
+    (check-eq "ml junk falls through" 6 (tp/cpu-resolve-threads "4x" "6" 12))
+    (check-eq "negative falls through" 12 (tp/cpu-resolve-threads "-4" "" 12))
+    (check-eq "huge" 64 (tp/cpu-resolve-threads "99999999999999999999999999" nil 12))))
+
+;; Check that the process environment reaches the resolver.
+(def- test-env () -> i64 !ffi
+  (progn
+    (c-unsetenv "ALIEN_ML_NUM_THREADS")
+    (c-setenv "OMP_NUM_THREADS" "5" 1)
+    (check-eq "OMP_NUM_THREADS" 5 (tp/cpu-num-threads))
+    (c-setenv "ALIEN_ML_NUM_THREADS" "7" 1)
+    (check-eq "ALIEN_ML_NUM_THREADS" 7 (tp/cpu-num-threads))
+    (c-unsetenv "ALIEN_ML_NUM_THREADS")
+    (c-unsetenv "OMP_NUM_THREADS")
+    (check-eq "usable CPUs" (tp/cpu-resolve-threads nil nil (tp/cpu-hw-threads)) (tp/cpu-num-threads))))
+
+;; Chunks must tile [0, total), respect the grain, and differ by at most one item.
+(def- check-tiling ((total i64) (grain i64) (k i64) (i i64) (at-lo i64)) -> i64
+  (if (fx>= i k)
+    (check-eq "tiling end" total at-lo)
+    (let* ((lo (tp/cpu-chunk-lo total k i))
+           (hi (tp/cpu-chunk-lo total k (fx+ i 1)))
+           (n (fx- hi lo))
+           (q (fx/ total k)))
+      (check-eq "tiling start" at-lo lo)
+      (check-eq "tiling balance" t (or (fx= n q) (fx= n (fx+ q 1))))
+      (check-eq "tiling grain" t (or (fx= k 1) (fx>= n grain)))
+      (check-tiling total grain k (fx+ i 1) hi))))
+
+;; Try every width up to 9 for each total below the limit.
+(def- sweep-tiling ((total i64) (limit i64) (threads i64) (grain i64)) -> i64
+  (cond
+    ((fx>= total limit) 0)
+    ((fx> threads 9) (sweep-tiling (fx+ total 1) limit 1 grain))
+    (t
+     (let ((k (tp/cpu-chunk-count threads total grain)))
+       (check-eq "chunk count" t (and (fx<= k threads) (or (fx> k 0) (fx= total 0))))
+       (check-tiling total grain k 0 0)
+       (sweep-tiling total limit (fx+ threads 1) grain)))))
+
+;; Small ranges exhaustively, then the largest i64 range.
+(def- test-chunks () -> i64
+  (let ((big 1152921504606846975))
+    (sweep-tiling 0 200 1 1)
+    (sweep-tiling 0 200 1 7)
+    (check-tiling big 1 64 0 0)
+    (check-eq "total equal to grain" 1 (tp/cpu-chunk-count 8 100 100))
+    (check-eq "total below two grains" 1 (tp/cpu-chunk-count 8 199 100))
+    (check-eq "two grains" 2 (tp/cpu-chunk-count 8 200 100))
+    (check-eq "grain below one" 8 (tp/cpu-chunk-count 8 100 -3))))
+
+;; ---- Exact coverage ----
+
+;; Add one to every i64 counter in [lo, hi) without atomics, so an overlap also loses counts.
+(def- bump-range ((p int) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi) 0
+    (progn
+      (ffi-write-i64 p (fx* lo 8) (fx+ (ffi-read-i64-fx p (fx* lo 8)) 1))
+      (bump-range p (fx+ lo 1) hi))))
+
+;; The same kernel in the C-callable form.
+(def- bump-kernel ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (progn (bump-range ctx lo hi) 1))
+
+;; Every counter in [0, n) must equal want, and the guard word after it must be untouched.
+(def- check-counters ((label str) (p int) (i i64) (n i64) (want i64)) -> i64 !ffi
+  (cond
+    ((fx= i n) (check-eq (cat label " guard") -1 (ffi-read-i64-fx p (fx* n 8))))
+    ((fx= (ffi-read-i64-fx p (fx* i 8)) want) (check-counters label p (fx+ i 1) n want))
+    (t (error (cat label ": index " (str i) " ran " (str (ffi-read-i64-fx p (fx* i 8)))
+                   " times, expected " (str want))))))
+
+;; Dispatch `rounds` times through one path and require the expected chunk count each time.
+(def- repeat-dispatch ((c-path bool) (pool tp/CpuPool) (p int) (total i64) (grain i64) (rounds i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= rounds 0) 0
+    (let ((r (if c-path
+               (tp/cpu-parallel-for-c! pool total grain
+                 (ffi-callback bump-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)
+               (tp/cpu-parallel-for! pool total grain
+                 (lambda ((lo i64) (hi i64)) (bump-range p lo hi))))))
+      (check-eq "chunks run"
+                (list 'ok (tp/cpu-chunk-count (tp/cpu-pool-threads pool) total grain)) (outcome r))
+      (repeat-dispatch c-path pool p total grain (fx- rounds 1)))))
+
+;; Stress one range size, then verify every counter. Returns the number of dispatches.
+(def- cover-case ((c-path bool) (pool tp/CpuPool) (total i64) (grain i64) (rounds i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((p (c-malloc (fx* (fx+ total 1) 8)))
+         (label (cat (if c-path "kernel" "closure") " w=" (str (tp/cpu-pool-threads pool))
+                     " n=" (str total) " g=" (str grain))))
+    (ffi-memset p 0 (fx* total 8))
+    (ffi-write-i64 p (fx* total 8) -1)
+    (repeat-dispatch c-path pool p total grain rounds)
+    (check-counters label p 0 total rounds)
+    (c-free p)
+    rounds))
+
+;; Zero, tiny, prime, odd and large ranges, for one path.
+(def- cover-sizes ((c-path bool) (pool tp/CpuPool) (rounds i64)) -> i64 (!actors !ffi !try !dyn)
+  (fx+ (cover-case c-path pool 0 1 rounds)
+  (fx+ (cover-case c-path pool 1 1 rounds)
+  (fx+ (cover-case c-path pool 2 1 rounds)
+  (fx+ (cover-case c-path pool 7 1 rounds)
+  (fx+ (cover-case c-path pool 97 10 rounds)
+  (fx+ (cover-case c-path pool 1009 1 rounds)
+       (cover-case c-path pool 100003 1024 rounds))))))))
+
+;; Run both paths at each width and join the workers. Returns the number of dispatches.
+(def- cover-widths ((widths (list i64)) (acc i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (if (null widths) acc
+    (let* ((w (car widths))
+           (pool (tp/cpu-pool-create w))
+           (_ (check-eq "pool width" w (tp/cpu-pool-threads pool)))
+           (a (cover-sizes nil pool 50))
+           (b (cover-sizes t pool 200)))
+      (check-eq "workers joined" (fx- w 1) (tp/cpu-pool-destroy! pool))
+      (print (cat "  width " (str w) ": " (str a) " closure and " (str b) " kernel dispatches"))
+      (cover-widths (cdr widths) (fx+ acc (fx+ a b))))))
+
+;; ---- Real concurrency ----
+
+;; Wait until n threads have arrived, or fail after 20 seconds.
+(def- await-arrivals ((p int) (n i64) (deadline i64)) -> i64 (!ffi !io)
+  (cond
+    ((>= (ffi-atomic-load-acq-i64 p 0) n) 0)
+    ((> (sys-time-ns) deadline) (error "chunks did not run at the same time"))
+    (t (progn (c-sched-yield) (await-arrivals p n deadline)))))
+
+;; Meet at a barrier: only chunks that are all running together can pass it.
+(def- barrier-kernel ((_lo i64) (_hi i64) (ctx int)) -> i64 (!ffi !io)
+  (progn
+    (ffi-atomic-xadd-i64! ctx 0 1)
+    (await-arrivals ctx 4 (+ (sys-time-ns) 20000000000))
+    1))
+
+;; Pass the barrier on both paths; serial execution cannot.
+(def- test-concurrent ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn !io)
+  (let ((p (c-malloc 8)))
+    (ffi-write-i64 p 0 0)
+    (check-eq "closure barrier" '(ok 4)
+      (outcome (tp/cpu-parallel-for! pool 4 1 (lambda ((lo i64) (hi i64)) (barrier-kernel lo hi p)))))
+    (ffi-write-i64 p 0 0)
+    (check-eq "kernel barrier" '(ok 4)
+      (outcome (tp/cpu-parallel-for-c! pool 4 1
+                 (ffi-callback barrier-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+    (c-free p)
+    0))
+
+;; ---- Collector safety ----
+
+;; Allocate garbage and keep a live list, so each worker's own collector runs many times.
+(def- churn ((i i64) (live (list str)) (total i64)) -> i64
+  (if (fx= i 0)
+    (fx+ total (len (car live)))
+    (churn (fx- i 1) (if (fx= (fxand i 1023) 0) (list (str i)) (cons (str i) live))
+           (fx+ total (len (car live))))))
+
+;; Chunks that capture heap data and collect must all agree with a serial run.
+(def- test-gc ((pool tp/CpuPool) (rounds i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= rounds 0) 0
+    (let* ((p (c-malloc 64))
+           (names (list "alpha" "beta" (str rounds)))
+           (scale (lambda ((x i64)) (fx+ (fx* x 3) (length names))))
+           (r (tp/cpu-parallel-for! pool 8 1
+                (lambda ((lo i64) (hi i64))
+                  (ffi-write-i64 p (fx* lo 8)
+                    (fx+ (scale lo) (fx+ (len (nth 2 names)) (churn 200000 names 0))))))))
+      (check-eq "gc dispatch" 'ok (car r))
+      (check-gc-slots p 0 (fx+ 3 (len (str rounds))) (churn 200000 names 0))
+      (c-free p)
+      (test-gc pool (fx- rounds 1)))))
+
+;; Compare each slot with the value computed on this thread.
+(def- check-gc-slots ((p int) (i i64) (extra i64) (base i64)) -> i64 !ffi
+  (if (fx= i 8) 0
+    (progn
+      (check-eq "gc slot" (fx+ (fx* i 3) (fx+ extra base)) (ffi-read-i64-fx p (fx* i 8)))
+      (check-gc-slots p (fx+ i 1) extra base))))
+
+;; ---- Errors ----
+
+;; Overflow the worker stack.
+(def- dive ((n i64)) -> i64
+  (if (fx= n 0) 0 (fx+ 1 (dive (fx- n 1)))))
+
+;; Fail the chunk that holds index 3 and count the others.
+(def- trap-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 !ffi
+  (if (fx= lo 3) (error "kernel trap")
+    (progn (ffi-atomic-xadd-i64! ctx 0 1) 1)))
+
+;; Error text for a dispatch that must fail.
+(def- failure ((r (pair sym any))) -> any
+  (if (eq (car r) 'err) (list (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r))) 'no-error))
+
+;; One failing chunk must not stop the others, and the pool must stay usable after it.
+(def- error-round ((pool tp/CpuPool) (p int)) -> i64 (!actors !ffi !try !dyn)
+  (progn
+    (ffi-write-i64 p 0 0)
+    (check-eq "trap in worker" (list "ERR_WORKER" "parallel-for chunk [2, 3): boom 2")
+      (failure (tp/cpu-parallel-for! pool 4 1
+                 (lambda ((lo i64) (hi i64))
+                   (if (fx>= lo 2) (error (cat "boom " (str lo)))
+                     (ffi-atomic-xadd-i64! p 0 1))))))
+    (check-eq "other chunks ran" 2 (ffi-read-i64 p 0))
+    (check-eq "trap on caller" (list "ERR_WORKER" "parallel-for chunk [0, 1): first")
+      (failure (tp/cpu-parallel-for! pool 4 1
+                 (lambda ((lo i64) (hi i64)) (if (fx= lo 0) (error "first") 0)))))
+    (check-eq "body error pair" (list "ERR_SHAPE" "bad row")
+      (failure (tp/cpu-parallel-for! pool 4 1
+                 (lambda ((lo i64) (hi i64)) (if (fx= lo 1) (rt/err-val "ERR_SHAPE" "bad row") 0)))))
+    (ffi-write-i64 p 0 0)
+    (check-eq "kernel trap" (list "ERR_WORKER" "parallel-for chunk [3, 4): kernel failed")
+      (failure (tp/cpu-parallel-for-c! pool 4 1
+                 (ffi-callback trap-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+    (check-eq "other kernel chunks ran" 3 (ffi-read-i64 p 0))
+    0))
+
+;; Repeat the recoverable errors; a lost reply would hang here.
+(def- error-rounds ((pool tp/CpuPool) (p int) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= n 0) 0 (progn (error-round pool p) (error-rounds pool p (fx- n 1)))))
+
+;; Cover repeated failures, stack overflow in a worker, bad arguments and mailbox hygiene.
+(def- test-errors ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let ((p (c-malloc 8)))
+    (send (self) 'unrelated)
+    (error-rounds pool p 25)
+    (check-eq "stack overflow"
+      (list "ERR_WORKER" "parallel-for chunk [3, 4): Stack overflow")
+      (failure (tp/cpu-parallel-for! pool 4 1
+                 (lambda ((lo i64) (hi i64)) (if (fx= lo 3) (dive 100000000) 0)))))
+    (check-eq "negative total" '(err "ERR_INVALID_ARG")
+      (outcome (tp/cpu-parallel-for! pool -1 1 (lambda ((lo i64) (hi i64)) 0))))
+    (check-eq "null kernel" '(err "ERR_WORKER") (outcome (tp/cpu-parallel-for-c! pool 4 1 0 0)))
+    (check-eq "unrelated message kept" '(ok . unrelated) (recv-timeout 0))
+    (check-eq "mailbox empty" nil (recv-timeout 0))
+    (c-free p)
+    0))
+
+;; A body may dispatch again: replies for the two levels must not be confused.
+(def- test-nested ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((p (c-malloc (fx* 65 8))) (inner (tp/cpu-pool-threads pool)))
+    (ffi-memset p 0 (fx* 64 8))
+    (ffi-write-i64 p (fx* 64 8) -1)
+    (check-eq "nested dispatch" '(ok 4)
+      (outcome (tp/cpu-parallel-for! pool 4 1
+                 (lambda ((lo i64) (hi i64))
+                   (progn
+                     (check-eq "inner closure" (list 'ok inner)
+                       (outcome (tp/cpu-parallel-for! pool 16 1
+                                  (lambda ((a i64) (b i64))
+                                    (bump-range (ffi-ptr-add p (fx* lo 128)) a b)))))
+                     (tp/cpu-parallel-for-c! pool 16 1
+                       (ffi-callback bump-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64)
+                       (ffi-ptr-add p (fx* lo 128))))))))
+    (check-counters "nested" p 0 64 2)
+    (c-free p)
+    0))
+
+;; Outer workers fail and reply while the caller's chunk is still busy. Its inner dispatch must
+;; wait for its own workers and not take those replies.
+(def- test-nested-replies ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (check-eq "outer error" (list "ERR_WORKER" "parallel-for chunk [1, 2): outer 1")
+    (failure
+      (tp/cpu-parallel-for! pool 4 1
+        (lambda ((lo i64) (hi i64))
+          (if (fx> lo 0)
+            (error (cat "outer " (str lo)))
+            (progn
+              (c-usleep 50000)
+              (check-eq "inner result" '(ok 4)
+                (outcome (tp/cpu-parallel-for! pool 4 1 (lambda ((a i64) (b i64)) 0)))))))))))
+
+;; ---- Nesting on the parked workers ----
+
+;; A kernel receives only an integer, so it asks this actor for the pool and for the pid of the dispatching thread.
+(def- broker ((pool tp/CpuPool) (caller pid)) -> any (!actors !ffi)
+  (recv-match
+    ((list 'who from) (progn (send from (list 'context pool caller)) (broker pool caller)))
+    ('quit 'done)))
+
+;; The integer id of a local pid, which prints as #<pid:0.id>.
+(def- pid-id ((p pid)) -> i64
+  (let ((s (format-sexp p))) (int (sub s 8 (fx- (len s) 1)))))
+
+;; Fetch (pool caller) from the broker whose id is the first word of ctx.
+(def- context ((ctx int)) -> (list any) (!actors !ffi !net)
+  (progn
+    (send (make-pid 0 (ffi-read-i64-fx ctx 0)) (list 'who (self)))
+    (recv-match ((list 'context pool caller) (list pool caller)) ((:after 20000) (error "no broker")))))
+
+;; Run f with a context block whose words from +64 on are 64 zero counters and a guard, then stop the broker.
+(def- with-broker ((pool tp/CpuPool) (f any)) -> i64 (!actors !ffi !try !dyn)
+  (let ((p (c-malloc (fx* 73 8))) (b (spawn broker (list pool (self)))))
+    (ffi-memset p 0 (fx* 72 8))
+    (ffi-write-i64 p (fx* 72 8) -1)
+    (ffi-write-i64 p 0 (pid-id b))
+    (f p)
+    (send b 'quit)
+    (c-free p)
+    0))
+
+;; C-callable form of the counter kernel.
+(def- bump-fn () -> int !ffi (ffi-callback bump-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64))
+
+;; Dispatch again on the pool that runs this chunk. A worker that queued a job for itself would wait forever.
+(def- nested-kernel ((lo i64) (hi i64) (ctx int)) -> i64 (!actors !ffi !try !dyn !net)
+  (let ((pool (car (context ctx))))
+    (check-eq "nested call runs inline" '(ok 1)
+      (outcome (tp/cpu-parallel-for-c! pool 16 1 (bump-fn) (ffi-ptr-add ctx (fx+ 64 (fx* lo 128))))))
+    (check-eq "one chunk each" 1 (fx- hi lo))
+    1))
+
+;; Workers fail at once while the caller's chunk still nests a dispatch, whose result must not be their replies.
+(def- early-fail-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 (!actors !ffi !try !dyn !net)
+  (if (fx> lo 0) (error "outer worker")
+    (progn (c-usleep 20000) (nested-kernel lo (fx+ lo 1) ctx))))
+
+;; Send the dispatcher a reply that names no live job before the real one.
+(def- forged-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 (!actors !ffi !try !dyn !net)
+  (progn
+    (if (fx> lo 0)
+      (send (nth 1 (context ctx)) (list 'cpu-pool-done 0 (self) (cons "ERR_STALE" "stale reply")))
+      0)
+    1))
+
+;; Close the pool from inside its last chunk, which a parked worker runs. The two other workers are joined.
+(def- closing-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 (!actors !ffi !try !dyn !net)
+  (if (fx< lo 3) 1
+    (progn (check-eq "close from a worker" 2 (tp/cpu-pool-destroy! (car (context ctx)))) 1)))
+
+;; Drop n forged replies left in the mailbox.
+(def- drain-forged ((n i64)) -> i64 !actors
+  (if (fx= n 0) 0
+    (recv-match ((list 'cpu-pool-done 0 _p _s) (drain-forged (fx- n 1))) ((:after 0) (error "forged reply was used")))))
+
+;; Repeat every nested form; a self-wait or a swapped reply would hang or fail here.
+(def- nest-rounds ((pool tp/CpuPool) (p int) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= n 0) 0
+    (progn
+      (check-eq "nested kernels" '(ok 4)
+        (outcome (tp/cpu-parallel-for-c! pool 4 1
+                   (ffi-callback nested-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+      (check-eq "forged replies are ignored" '(ok 4)
+        (outcome (tp/cpu-parallel-for-c! pool 4 1
+                   (ffi-callback forged-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+      (drain-forged 3)
+      (nest-rounds pool p (fx- n 1)))))
+
+;; Nested dispatches from workers and from the caller, forged replies, and a pool closed by its own worker.
+(def- test-nested-parked () -> i64 (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 4)))
+    (with-broker pool
+      (lambda ((p int))
+        (progn
+          (nest-rounds pool p 25)
+          (check-counters "nested kernels" (ffi-ptr-add p 64) 0 64 25)
+          (check-eq "outer failure" (list "ERR_WORKER" "parallel-for chunk [1, 2): kernel failed")
+            (failure (tp/cpu-parallel-for-c! pool 4 1
+                       (ffi-callback early-fail-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+          (check-eq "close inside a dispatch" '(ok 4)
+            (outcome (tp/cpu-parallel-for-c! pool 4 1
+                       (ffi-callback closing-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+          (check-eq "closed by its worker" '(err "ERR_POOL_CLOSED")
+            (outcome (tp/cpu-parallel-for-c! pool 4 1 (bump-fn) (ffi-ptr-add p 64)))))))
+    (check-eq "already closed" 0 (tp/cpu-pool-destroy! pool))
+    (check-eq "nested mailbox empty" nil (recv-timeout 0))))
+
+;; ---- Closing against submitting ----
+
+;; Dispatch until the pool closes, then report the number of completed dispatches, or the first surprise.
+(def- submit-until-closed ((pool tp/CpuPool) (p int) (parent pid) (done i64)) -> any (!actors !ffi !try !dyn)
+  (let ((r (outcome (tp/cpu-parallel-for-c! pool 8 1 (bump-fn) p))))
+    (if (eq (car r) 'ok)
+      (submit-until-closed pool p parent (fx+ done 1))
+      (send parent (list 'submitted (self) p done r)))))
+
+;; Start n submitters, each with its own guarded counters.
+(def- start-submitters ((pool tp/CpuPool) (n i64) (acc (list pid))) -> (list pid) (!actors !ffi !try !dyn)
+  (if (fx= n 0) acc
+    (let ((p (c-malloc (fx* 9 8))))
+      (ffi-memset p 0 64)
+      (ffi-write-i64 p 64 -1)
+      (start-submitters pool (fx- n 1) (cons (spawn submit-until-closed (list pool p (self) 0)) acc)))))
+
+;; Every submitter must return: its successes ran each index exactly once, and its last call saw the closed pool.
+(def- collect-submitters ((ws (list pid)) (total i64)) -> i64 (!actors !ffi)
+  (if (null ws) total
+    (let ((w (car ws)))
+      (recv-match
+        ((list 'submitted from p done r) :when (equal from w)
+         (progn
+           (check-eq "last submit" '(err "ERR_POOL_CLOSED") r)
+           (check-counters "raced dispatches" p 0 8 done)
+           (c-free p)
+           (collect-submitters (cdr ws) (fx+ total done))))
+        ((:after 20000) (error "a submitter hung on a closing pool"))))))
+
+;; Close a pool that three threads are using, from two threads at once. Exactly one closer joins the workers.
+(def- close-race ((rounds i64) (total i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= rounds 0) total
+    (let* ((pool (tp/cpu-pool-create 4)) (ws (start-submitters pool 3 nil)) (me (self)))
+      (if (fx> (fxand rounds 3) 0) (c-usleep (fx* 40 (fxand rounds 15))) 0)
+      (spawn (lambda () (send me (list 'joined (tp/cpu-pool-destroy! pool)))) nil)
+      (let* ((a (tp/cpu-pool-destroy! pool))
+             (b (recv-match ((list 'joined n) n) ((:after 20000) (error "a closer hung"))))
+             (done (collect-submitters ws 0)))
+        (check-eq "one closer joins" 3 (fx+ a b))
+        (close-race (fx- rounds 1) (fx+ total done))))))
+
+;; ---- Lifecycle ----
+
+;; Create, use and join a pool n times.
+(def- cycle-pools ((n i64) (p int)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= n 0) 0
+    (let ((pool (tp/cpu-pool-create 4)))
+      (repeat-dispatch t pool p 64 1 1)
+      (check-eq "cycle join" 3 (tp/cpu-pool-destroy! pool))
+      (cycle-pools (fx- n 1) p))))
+
+;; Clamping, repeated destroy, use after destroy, and pool churn.
+(def- test-lifecycle () -> i64 (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 3))
+        (one (tp/cpu-pool-create -5))
+        (wide (tp/cpu-pool-create 1000))
+        (p (c-malloc (fx* 65 8))))
+    (check-eq "low clamp" 1 (tp/cpu-pool-threads one))
+    (check-eq "nothing to join" 0 (tp/cpu-pool-destroy! one))
+    (check-eq "high clamp" 64 (tp/cpu-pool-threads wide))
+    (check-eq "wide join" 63 (tp/cpu-pool-destroy! wide))
+    (check-eq "open" t (tp/cpu-pool-open? pool))
+    (check-eq "join" 2 (tp/cpu-pool-destroy! pool))
+    (check-eq "closed" nil (tp/cpu-pool-open? pool))
+    (check-eq "second destroy" 0 (tp/cpu-pool-destroy! pool))
+    (check-eq "closure on closed pool" '(err "ERR_POOL_CLOSED")
+      (outcome (tp/cpu-parallel-for! pool 9 1 (lambda ((lo i64) (hi i64)) 0))))
+    (check-eq "kernel on closed pool" '(err "ERR_POOL_CLOSED")
+      (outcome (tp/cpu-parallel-for-c! pool 9 1 1 0)))
+    (cycle-pools 50 p)
+    (check-eq "no stray notices" nil (recv-timeout 0))
+    (c-free p)
+    0))
+
+;; ---- Verbs ----
+
+;; Set, get and describe the thread count, and size a pool from the runtime state.
+(def- test-verbs () -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 2))
+         (reg (tp/register-thread-pool-verbs! (rt/verb-registry-new)))
+         (run (lambda ((verb str) (args (list str))) (outcome (rt/verb-dispatch reg st verb args)))))
+    (check-eq "verb count" 3 (length (rt/verb-names reg)))
+    (check-eq "initial threads" '(ok 2) (run "CPU_GET_THREADS" nil))
+    (check-eq "set" '(ok 4) (run "CPU_SET_THREADS" (list "4")))
+    (check-eq "get" '(ok 4) (run "CPU_GET_THREADS" nil))
+    (check-eq "state sees it" 4 (rt/rt-num-threads st))
+    (check-eq "info"
+      (list 'ok (cat "threads=4 default=" (str (tp/cpu-num-threads)) " cpus="
+                     (str (tp/cpu-hw-threads)) " max=64"))
+      (run "CPU_POOL_INFO" nil))
+    (check-eq "set zero" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" (list "0")))
+    (check-eq "set text" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" (list "many")))
+    (check-eq "set missing" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" nil))
+    (check-eq "errors change nothing" '(ok 4) (run "CPU_GET_THREADS" nil))
+    (check-eq "set high" '(ok 64) (run "CPU_SET_THREADS" (list "100000")))
+    (run "CPU_SET_THREADS" (list "4"))
+    (let ((pool (tp/cpu-pool-for-state st)))
+      (check-eq "state pool width" 4 (tp/cpu-pool-threads pool))
+      (cover-case nil pool 1009 1 20)
+      (cover-case t pool 1009 1 20)
+      (check-eq "state pool owns nothing" 0 (tp/cpu-pool-destroy! pool)))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Every verb of the registry must refuse a poisoned session, even a call with no arguments.
+(def- all-poisoned ((reg rt/VerbRegistry) (st rt/RtState) (names (list str)) (want str)) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (let ((r (rt/verb-dispatch reg st (car names) nil)))
+      (check-eq (cat (car names) " on a poisoned session") want
+        (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+      (all-poisoned reg st (cdr names) want))))
+
+;; Poison a session and try every verb.
+(def- test-poisoned ((reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (ffi-write-i64 (rt/rtstate-raw st) 32 4)
+    (all-poisoned reg st (rt/verb-names reg) "ERR_SESSION_POISONED")
+    (rt/rt-state-destroy! st)))
+
+;; ---- Speed ----
+
+;; y[i] += a * x[i] over f32, repeated so that compute outweighs memory bandwidth.
+(def- axpy-range ((x int) (y int) (lo i64) (i i64) (hi i64) (reps i64)) -> i64 !ffi
+  (cond
+    ((fx< i hi)
+     (progn
+       (ffi-write-f32 y (fx* i 4)
+         (f64+ (ffi-read-f32 y (fx* i 4)) (f64* 0.5 (ffi-read-f32 x (fx* i 4)))))
+       (axpy-range x y lo (fx+ i 1) hi reps)))
+    ((fx> reps 1) (axpy-range x y lo lo hi (fx- reps 1)))
+    (t 0)))
+
+;; Fill an f32 range with a constant.
+(def- fill-range ((p int) (i i64) (hi i64) (v f64)) -> i64 !ffi
+  (if (fx>= i hi) 0 (progn (ffi-write-f32 p (fx* i 4) v) (fill-range p (fx+ i 1) hi v))))
+
+;; Every element must hold the exact result.
+(def- check-f32 ((p int) (i i64) (n i64) (want f64)) -> i64 !ffi
+  (cond
+    ((fx= i n) 0)
+    ((f64= (ffi-read-f32 p (fx* i 4)) want) (check-f32 p (fx+ i 1) n want))
+    (t (error (cat "axpy: wrong value at " (str i))))))
+
+;; Best time in microseconds of `tries` runs, checking the output of each.
+(def- time-axpy ((pool tp/CpuPool) (x int) (y int) (n i64) (tries i64) (best i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (if (fx= tries 0) best
+    (progn
+      (check-eq "fill" 'ok
+        (car (tp/cpu-parallel-for! pool n 4096 (lambda ((lo i64) (hi i64)) (fill-range y lo hi 1.0)))))
+      (let* ((t0 (sys-time-ns))
+             (r (tp/cpu-parallel-for! pool n 4096
+                  (lambda ((lo i64) (hi i64)) (axpy-range x y lo lo hi 8))))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (check-eq "axpy" 'ok (car r))
+        (check-f32 y 0 n 9.0)
+        (time-axpy pool x y n (fx- tries 1) (if (fx< us best) us best))))))
+
+;; Average cost in microseconds of an empty dispatch through one path.
+(def- time-empty ((c-path bool) (pool tp/CpuPool) (p int) (n i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((t0 (sys-time-ns)) (_ (repeat-dispatch c-path pool p 8 1 n)))
+    (fx/ (fx- (sys-time-ns) t0) (fx* n 1000))))
+
+;; Require a clear gain from 8 threads where the host has them, and report the figures.
+(def- test-speed () -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((n 4000000)
+         (x (c-malloc (fx* n 4)))
+         (y (c-malloc (fx* n 4)))
+         (p1 (tp/cpu-pool-create 1))
+         (p8 (tp/cpu-pool-create 8)))
+    (fill-range x 0 n 2.0)
+    (let* ((us1 (time-axpy p1 x y n 5 1000000000))
+           (us8 (time-axpy p8 x y n 5 1000000000)))
+      (print (cat "  axpy 4M f32 x8: 1 thread " (str us1) " us, 8 threads " (str us8) " us, gain x100 = "
+                  (str (fx/ (fx* us1 100) us8))))
+      (if (fx< (tp/cpu-hw-threads) 8)
+        (print "[SKIP] speedup check: fewer than 8 usable CPUs")
+        (check-eq "8 threads at least 2x faster" t (fx>= us1 (fx* us8 2)))))
+    (ffi-memset y 0 64)
+    (print (cat "  empty dispatch, 8 threads: closure " (str (time-empty nil p8 y 200))
+                " us, kernel " (str (time-empty t p8 y 2000)) " us"))
+    (tp/cpu-pool-destroy! p1)
+    (tp/cpu-pool-destroy! p8)
+    (c-free x)
+    (c-free y)
+    0))
+
+;; Run every group; a failed check raises and exits nonzero.
+(def main () -> i64 (!actors !ffi !try !dyn !io)
+  (let ((pool (tp/cpu-pool-create 4))
+        (pool8 (tp/cpu-pool-create 8)))
+    (test-resolve)
+    (test-env)
+    (test-chunks)
+    (print (cat "  coverage dispatches: " (str (cover-widths (list 1 2 4 8) 0))))
+    (test-concurrent pool)
+    (test-gc pool8 5)
+    (check-eq "gc pool joined" 7 (tp/cpu-pool-destroy! pool8))
+    (test-errors pool)
+    (test-nested pool)
+    (test-nested-replies pool)
+    (test-nested-parked)
+    (print (cat "  dispatches completed while racing 300 closes: " (str (close-race 300 0))))
+    (check-eq "main pool joined" 3 (tp/cpu-pool-destroy! pool))
+    (test-lifecycle)
+    (test-verbs)
+    (test-poisoned (tp/register-thread-pool-verbs! (rt/verb-registry-new)))
+    (test-speed)
+    (print "CPU_THREAD_POOL_ALL_PASSED")
+    0))

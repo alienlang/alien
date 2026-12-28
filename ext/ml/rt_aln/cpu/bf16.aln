@@ -1,0 +1,407 @@
+;;; Portable CPU BF16 verbs. Arguments are tensor handles unless noted:
+;;;   GEMM a b [trans-a trans-b] -> bf16; transpose flags are 0 or 1.
+;;;   WPACK weights[N,K] -> u8 pack; accepts f32 or bf16 weights.
+;;;   GEMM_PACKED a[M,K] pack -> f32; accepts f32 or bf16 activations.
+;;;   CAST_TO_F32 x, CAST_FROM_F32 x, COPY x -> tensors of the same shape.
+;;;   TRANSPOSE x -> rank-2 bf16 with the axes swapped.
+;;;   ATTN q[M,D] k[N,D] v[N,V] [causal] -> bf16[M,V]; causal is 0 or 1.
+;;; Success returns the new handle. The runtime owns all output tensors and scratch.
+
+(module cpu.bf16
+  (import cpu.rt_iface :as rt)
+  (import f32_math :as math)
+  (import macros :as m)
+  (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits)
+
+  ;; Narrow binary32, preserving sign and surviving NaN payload bits while quieting NaNs.
+  (def f32-bits-to-bf16 ((bits i64)) -> i64
+    (ensures (and (fx>= result 0) (fx<= result 65535)))
+    (let* ((word (fxand bits 4294967295))
+           (high (fxshr word 16))
+           (low (fxand word 65535)))
+      (cond
+        ((fx> (fxand word 2147483647) 2139095040) (if (fx= (fxand high 64) 0) (fx+ high 64) high))
+        ((or (fx> low 32768) (and (fx= low 32768) (fx= (fxand high 1) 1))) (fx+ high 1))
+        (t high))))
+
+  ;; Bitwise widening is exact, even for signed zeros, subnormals and signaling NaNs.
+  (def bf16-to-f32-bits ((bits i64)) -> i64
+    (ensures (and (fx>= result 0) (fx<= result 4294901760)))
+    (fxshl (fxand bits 65535) 16))
+
+  ;; Keep binary32 rounding at each arithmetic operation, not just each store.
+  (defmacro r32 (x) `(f32-round ,x))
+
+  ;; Each product and addition is independently rounded; never contract or reorder.
+  (defmacro mac32 (acc x y) `(r32 (f64+ ,acc (r32 (f64* ,x ,y)))))
+
+  ;; Read a BF16 element into a widened scalar for arithmetic.
+  (def- load-bf16 ((ptr i64) (i i64)) -> f64 !ffi
+    (f32-bits->f64 (bf16-to-f32-bits (ffi-read-u16 ptr (fx* i 2)))))
+
+  ;; Pick a tile end without rounding up a dimension.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Refuse unsupported runtime states and extra arguments before touching tensor memory.
+  (defmacro cpu-call (st arity-ok &rest body)
+    `(cond
+       ((rt/rt-poisoned? ,st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned"))
+       ((rt/rt-is-cuda ,st) (rt/err-val "ERR_NO_CUDA" "BF16 verb requires a CPU runtime"))
+       ((not ,arity-ok) (rt/err-val "ERR_INVALID_ARG" "wrong number of BF16 verb arguments"))
+       (t ,@body)))
+
+  ;; Parse an optional flag with the same integer grammar as tensor handles.
+  (def- flag-at ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (if (fx>= i (length args))
+      (rt/ok-val nil)
+      (m/let-ok ((value (rt/arg-i64 args i name)))
+        (cond
+          ((fx= value 0) (rt/ok-val nil))
+          ((fx= value 1) (rt/ok-val t))
+          (t (rt/err-val "ERR_INVALID_ARG" (cat name " must be 0 or 1")))))))
+
+  ;; Check storage before taking any raw pointer from a protocol argument.
+  (def- host-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args i name)))
+      (cond
+        ((rt/tensorslot-is-cuda x) (rt/err-val "ERR_NO_CUDA" (cat name " must be on the CPU")))
+        ((fx= (rt/tensorslot-host-ptr x) 0) (rt/err-val "ERR_INVALID_ARG" (cat name " has no host storage")))
+        (t (rt/ok-val x)))))
+
+  ;; Validate the dtype once at the boundary, before entering the typed kernels.
+  (def- tensor-arg ((st rt/RtState) (args (list str)) (i i64) (name str) (dtype i64)) -> (pair sym any) !ffi
+    (m/let-ok ((x (host-arg st args i name)))
+      (if (fx= (rt/tensorslot-dtype x) dtype)
+        (rt/ok-val x)
+        (rt/err-val "ERR_DTYPE" (cat name " must have dtype " (rt/dtype-to-str dtype))))))
+
+  ;; Dense two-axis layout; pack rank and payload are checked separately.
+  (def- matrix? ((x rt/TensorSlot)) -> bool
+    (fx= (length (rt/tensorslot-shape x)) 2))
+
+  ;; Round or widen in integer space so raw NaN payloads survive the conversion.
+  (def- convert! ((src i64) (dst i64) (i i64) (n i64) (narrow bool)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (if narrow
+          (ffi-write-u16 dst (fx* i 2) (f32-bits-to-bf16 (ffi-read-u32 src (fx* i 4))))
+          (ffi-write-i32 dst (fx* i 4) (bf16-to-f32-bits (ffi-read-u16 src (fx* i 2)))))
+        (convert! src dst (fx+ i 1) n narrow))))
+
+  ;; Cast or copy to a fresh tensor with the original shape, including scalars and empties.
+  (def- transfer ((st rt/RtState) (args (list str)) (from i64) (to i64)) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 1)
+      (m/let-ok ((src (tensor-arg st args 0 "x" from))
+                 (dst (rt/rt-tensor-alloc! st to (rt/tensorslot-shape src) nil)))
+        (let ((sp (rt/tensorslot-host-ptr src)) (dp (rt/tensorslot-host-ptr dst)))
+          (if (fx= from to)
+            (rt/rt-memcpy dp sp (rt/tensorslot-nbytes src))
+            (convert! sp dp 0 (rt/tensorslot-numel src) (fx= to (rt/DT-BF16))))
+          (rt/ok-val (rt/tensorslot-handle dst))))))
+
+  ;; BF16 to binary32 without arithmetic conversion of the stored bits.
+  (def- cast-to-f32 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (transfer st args (rt/DT-BF16) (rt/DT-F32)))
+
+  ;; Binary32 to BF16 using RNE, not truncation.
+  (def- cast-from-f32 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (transfer st args (rt/DT-F32) (rt/DT-BF16)))
+
+  ;; Preserve all stored bits, including signaling NaNs, in a distinct tensor.
+  (def- copy-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (transfer st args (rt/DT-BF16) (rt/DT-BF16)))
+
+  ;; Copy a strided source column into its contiguous destination row.
+  (def- transpose-col! ((src i64) (dst i64) (r i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+    (if (fx>= r rows) 0
+      (progn
+        (ffi-write-u16 dst (fx* r 2) (ffi-read-u16 src (fx* (fx+ (fx* r cols) c) 2)))
+        (transpose-col! src dst (fx+ r 1) rows cols c))))
+
+  ;; Traverse output rows contiguously while swapping the two source axes.
+  (def- transpose! ((src i64) (dst i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+    (if (or (fx= rows 0) (fx>= c cols)) 0
+      (progn
+        (transpose-col! src (fx+ dst (fx* (fx* c rows) 2)) 0 rows cols c)
+        (transpose! src dst rows cols (fx+ c 1)))))
+
+  ;; A transpose changes shape, not dtype or any element bits.
+  (def- transpose-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 1)
+      (m/let-ok ((src (tensor-arg st args 0 "x" (rt/DT-BF16))))
+        (if (not (matrix? src))
+          (rt/err-val "ERR_SHAPE" "transpose requires a rank-2 tensor")
+          (let* ((shape (rt/tensorslot-shape src)) (rows (car shape)) (cols (cadr shape)))
+            (m/let-ok ((dst (rt/rt-tensor-alloc! st (rt/DT-BF16) (list cols rows) nil)))
+              (transpose! (rt/tensorslot-host-ptr src) (rt/tensorslot-host-ptr dst) rows cols 0)
+              (rt/ok-val (rt/tensorslot-handle dst))))))))
+
+  ;; Accumulate a strided pair in increasing reduction order, with +0 for K=0.
+  (def- dot ((a i64) (b i64) (ai i64) (bi i64) (sa i64) (sb i64) (k i64) (sum f64)) -> f64 !ffi
+    (if (fx= k 0) sum
+      (dot a b (fx+ ai sa) (fx+ bi sb) sa sb (fx- k 1) (mac32 sum (load-bf16 a ai) (load-bf16 b bi)))))
+
+  ;; Write exactly a column shard of one row, including explicit zero stores for K=0.
+  (def- gemm-row-shard! ((a i64) (b i64) (c i64) (ai i64) (j i64) (j1 i64)
+                        (sa i64) (n i64) (k i64) (tb bool)) -> i64 !ffi
+    (if (fx>= j j1) 0
+      (let* ((bi (if tb (fx* j k) j)) (sb (if tb 1 n)) (sum (dot a b ai bi sa sb k 0.0)))
+        (ffi-write-u16 c (fx* j 2) (f32-bits-to-bf16 (f64->f32-bits sum)))
+        (gemm-row-shard! a b c ai (fx+ j 1) j1 sa n k tb))))
+
+  ;; Complete the current shard before moving on to the next group of columns.
+  (def- gemm-shard! ((a i64) (b i64) (c i64) (r i64) (rows i64) (j i64) (end i64)
+                    (n i64) (k i64) (ta bool) (tb bool)) -> i64 !ffi
+    (if (fx>= r rows) 0
+      (progn
+        (gemm-row-shard! a b (fx+ c (fx* (fx* r n) 2)) (if ta r (fx* r k)) j end (if ta rows 1) n k tb)
+        (gemm-shard! a b c (fx+ r 1) rows j end n k ta tb))))
+
+  ;; Visit bounded column shards; each output sees the same ascending K sequence.
+  (def- gemm! ((a i64) (b i64) (c i64) (rows i64) (n i64) (k i64) (ta bool) (tb bool) (j i64)) -> i64 !ffi
+    (if (or (fx= rows 0) (fx>= j n)) 0
+      (let ((end (imin n (fx+ j 32))))
+        (gemm-shard! a b c 0 rows j end n k ta tb)
+        (gemm! a b c rows n k ta tb end))))
+
+  ;; Infer M/N/K from the physical shapes and transpose flags before allocating output.
+  (def- dense-product ((st rt/RtState) (a rt/TensorSlot) (b rt/TensorSlot) (ta bool) (tb bool)) -> (pair sym any) !ffi
+    (if (not (and (matrix? a) (matrix? b)))
+      (rt/err-val "ERR_SHAPE" "GEMM requires rank-2 operands")
+      (let* ((as (rt/tensorslot-shape a)) (bs (rt/tensorslot-shape b))
+             (rows (if ta (cadr as) (car as))) (k (if ta (car as) (cadr as)))
+             (bk (if tb (cadr bs) (car bs))) (n (if tb (car bs) (cadr bs))))
+        (if (not (fx= k bk))
+          (rt/err-val "ERR_SHAPE" "GEMM reduction dimensions differ")
+          (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-BF16) (list rows n) nil)))
+            (gemm! (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b) (rt/tensorslot-host-ptr out) rows n k ta tb 0)
+            (rt/ok-val (rt/tensorslot-handle out)))))))
+
+  ;; Default to NN; when supplied, both transpose flags must be present.
+  (def- gemm-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (or (fx= (length args) 2) (fx= (length args) 4))
+      (m/let-ok ((a (tensor-arg st args 0 "a" (rt/DT-BF16)))
+                 (b (tensor-arg st args 1 "b" (rt/DT-BF16)))
+                 (ta (flag-at args 2 "trans-a"))
+                 (tb (flag-at args 3 "trans-b")))
+        (dense-product st a b ta tb))))
+
+  ;; Round a nonnegative size up in units of 2^shift without an overflowing add.
+  (def- ceil-units ((n i64) (shift i64)) -> i64
+    (if (fx= n 0) 0 (fx+ (fxshr (fx- n 1) shift) 1)))
+
+  ;; The 24-byte versioned header (magic, N, K) precedes [panel][pair][32][2] BF16.
+  ;; N and K are unpadded; the header distinguishes shapes with the same padded extent.
+  (def- pack-bytes ((n i64) (k i64)) -> i64
+    (let ((panels (ceil-units n 5)) (pairs (ceil-units k 1)))
+      (cond
+        ((or (fx= panels 0) (fx= pairs 0)) 24)
+        ((fx> panels (fx/ 9007199254740991 pairs)) -1)
+        (t (fx+ 24 (fx* 128 (fx* panels pairs)))))))
+
+  ;; Version marker for the CPU BF16 packed tensor representation (hex 42463136575001).
+  (def- pack-magic () -> i64 18654525641936897)
+
+  ;; Both representations feed the same BF16 product and share the same narrowing rule.
+  (def- float-input? ((slot rt/TensorSlot)) -> bool
+    (let ((dtype (rt/tensorslot-dtype slot)))
+      (or (fx= dtype (rt/DT-BF16)) (fx= dtype (rt/DT-F32)))))
+
+  ;; Gather one K lane along the columns, narrowing f32 weights at pack time.
+  (def- pack-lanes! ((src i64) (dst i64) (i i64) (j i64) (width i64) (k i64) (narrow bool)) -> i64 !ffi
+    (if (fx>= j width) 0
+      (let ((bits (if narrow (f32-bits-to-bf16 (ffi-read-u32 src (fx* i 4))) (ffi-read-u16 src (fx* i 2)))))
+        (ffi-write-u16 dst (fx* j 4) bits)
+        (pack-lanes! src dst (fx+ i k) (fx+ j 1) width k narrow))))
+
+  ;; Write valid lanes only; the owning runtime allocation zeroes odd K and N padding.
+  (def- pack-panel! ((src i64) (dst i64) (j0 i64) (width i64) (k i64) (narrow bool) (p i64)) -> i64 !ffi
+    (if (fx>= p k) 0
+      (let ((off (fx+ (fx* (fxshr p 1) 128) (fx* (fxand p 1) 2))))
+        (pack-lanes! src (fx+ dst off) (fx+ (fx* j0 k) p) 0 width k narrow)
+        (pack-panel! src dst j0 width k narrow (fx+ p 1)))))
+
+  ;; Advance by the full padded panel size, including on the final partial panel.
+  (def- pack-panels! ((src i64) (dst i64) (n i64) (k i64) (narrow bool) (j i64) (stride i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (progn
+        (pack-panel! src dst j (imin 32 (fx- n j)) k narrow 0)
+        (pack-panels! src (fx+ dst stride) n k narrow (fx+ j 32) stride))))
+
+  ;; The packed slot is self-contained and remains usable after the source is freed.
+  (def- pack! ((src rt/TensorSlot) (dst i64) (n i64) (k i64)) -> i64 !ffi
+    (ffi-write-i64 dst 0 (pack-magic))
+    (ffi-write-i64 dst 8 n)
+    (ffi-write-i64 dst 16 k)
+    (if (or (fx= n 0) (fx= k 0)) 0
+      (pack-panels! (rt/tensorslot-host-ptr src) (fx+ dst 24) n k (fx= (rt/tensorslot-dtype src) (rt/DT-F32))
+                    0 (fx* (ceil-units k 1) 128))))
+
+  ;; Shape the opaque byte tensor from a checked padded payload size.
+  (def- wpack-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 1)
+      (m/let-ok ((src (host-arg st args 0 "weights")))
+        (cond
+          ((not (float-input? src)) (rt/err-val "ERR_DTYPE" "weights must be f32 or bf16"))
+          ((not (matrix? src)) (rt/err-val "ERR_SHAPE" "weights must have shape [N,K]"))
+          (t
+           (let* ((shape (rt/tensorslot-shape src)) (n (car shape)) (k (cadr shape)) (bytes (pack-bytes n k)))
+             (if (fx< bytes 0)
+               (rt/err-val "ERR_SHAPE" "packed weights size overflow")
+               (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-U8) (list bytes) nil)))
+                 (pack! src (rt/tensorslot-host-ptr out) n k)
+                 (rt/ok-val (rt/tensorslot-handle out))))))))))
+
+  ;; Read a pack header only after validating its span, then check the entire payload extent.
+  (def- pack-dims ((pack rt/TensorSlot)) -> (pair sym any) !ffi
+    (let ((bytes (rt/tensorslot-nbytes pack)) (ptr (rt/tensorslot-host-ptr pack)))
+      (if (or (not (fx= (length (rt/tensorslot-shape pack)) 1)) (fx< bytes 24))
+        (rt/err-val "ERR_SHAPE" "packed weights header is missing")
+        (let ((magic (ffi-read-i64 ptr 0)) (n (ffi-read-i64 ptr 8)) (k (ffi-read-i64 ptr 16)))
+          (if (and (= magic (pack-magic)) (fixnump n) (fixnump k) (fx>= n 0) (fx>= k 0)
+                   (fx= bytes (pack-bytes n k)))
+            (rt/ok-val (cons n k))
+            (rt/err-val "ERR_SHAPE" "invalid packed weights header or length"))))))
+
+  ;; Reuse the activation across the panel's consecutive output lanes.
+  (def- packed-lanes! ((w i64) (wi i64) (out i64) (j i64) (width i64) (x f64)) -> i64 !ffi
+    (if (fx>= j width) 0
+      (let ((off (fx* j 4)) (y (load-bf16 w (fx+ wi (fx* 2 j)))))
+        (ffi-write-f32 out off (mac32 (ffi-read-f32 out off) x y))
+        (packed-lanes! w wi out (fx+ j 1) width x))))
+
+  ;; Decode one weight panel against one row, streaming adjacent columns across each K pair.
+  (def- packed-row! ((a i64) (w i64) (out i64) (width i64) (k i64) (p i64)) -> i64 !ffi
+    (if (fx>= p k) 0
+      (let ((wi (fx+ (fx* (fxshr p 1) 64) (fxand p 1))))
+        (packed-lanes! w wi out 0 width (load-bf16 a p))
+        (packed-row! a w out width k (fx+ p 1)))))
+
+  ;; Keep the panel hot across multiple activation rows in prefill.
+  (def- packed-rows! ((a i64) (w i64) (out i64) (rows i64) (width i64) (n i64) (k i64)) -> i64 !ffi
+    (if (fx= rows 0) 0
+      (progn
+        (packed-row! a w out width k 0)
+        (packed-rows! (fx+ a (fx* k 2)) w (fx+ out (fx* n 4)) (fx- rows 1) width n k))))
+
+  ;; The fresh f32 output is zero-initialized, including the K=0 case.
+  (def- packed-gemm! ((a i64) (w i64) (out i64) (rows i64) (n i64) (k i64) (j i64)) -> i64 !ffi
+    (if (or (fx= k 0) (fx= rows 0) (fx>= j n)) 0
+      (progn
+        (packed-rows! a w (fx+ out (fx* j 4)) rows (imin 32 (fx- n j)) n k)
+        (packed-gemm! a (fx+ w (fx* (ceil-units k 1) 128)) out rows n k (fx+ j 32)))))
+
+  ;; Widened activations use runtime scratch so their BF16 rounding happens once per call.
+  (def- packed-product ((st rt/RtState) (a rt/TensorSlot) (pack rt/TensorSlot) (n i64) (k i64)) -> (pair sym any) !ffi
+    (let* ((shape (rt/tensorslot-shape a)) (rows (car shape))
+           (src (rt/tensorslot-host-ptr a)) (count (rt/tensorslot-numel a))
+           (stage (and (fx> count 0) (fx> n 0) (fx= (rt/tensorslot-dtype a) (rt/DT-F32)))))
+      (if (not (fx= (cadr shape) k))
+        (rt/err-val "ERR_SHAPE" "activation width differs from packed K")
+        (m/let-ok ((ap (if stage (rt/rt-host-ws! st (fx* count 2)) (rt/ok-val src)))
+                   (out (rt/rt-tensor-alloc! st (rt/DT-F32) (list rows n) nil)))
+          (if stage (convert! src ap 0 count t) 0)
+          (packed-gemm! ap (fx+ (rt/tensorslot-host-ptr pack) 24) (rt/tensorslot-host-ptr out) rows n k 0)
+          (rt/ok-val (rt/tensorslot-handle out))))))
+
+  ;; A handle to the pack is sufficient; no dependency on the original weight tensor.
+  (def- gemm-packed-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 2)
+      (m/let-ok ((a (host-arg st args 0 "a")) (pack (tensor-arg st args 1 "pack" (rt/DT-U8))))
+        (cond
+          ((not (float-input? a)) (rt/err-val "ERR_DTYPE" "activations must be f32 or bf16"))
+          ((not (matrix? a)) (rt/err-val "ERR_SHAPE" "activations must have shape [M,K]"))
+          (t (m/let-ok ((dims (pack-dims pack))) (packed-product st a pack (car dims) (cdr dims))))))))
+
+  ;; Score the live part of a key tile and carry the maximum into the next tile.
+  (def- qk-tile! ((q i64) (k i64) (scratch i64) (d i64) (j i64) (end i64) (scale f64) (peak f64)) -> f64 !ffi
+    (if (fx>= j end) peak
+      (let ((score (r32 (f64* scale (dot q k 0 (fx* j d) 1 1 d 0.0)))))
+        (ffi-write-f32 scratch (fx* j 4) score)
+        (qk-tile! q k scratch d (fx+ j 1) end scale (if (f64> score peak) score peak)))))
+
+  ;; Score this query row in key tiles. Causal attention never reads a masked key.
+  (def- qk-row! ((q i64) (k i64) (scratch i64) (d i64) (j i64) (n i64) (scale f64) (peak f64)) -> f64 !ffi
+    (if (fx>= j n) peak
+      (let ((end (imin n (fx+ j 32))))
+        (qk-row! q k scratch d end n scale (qk-tile! q k scratch d j end scale peak)))))
+
+  ;; Max subtraction stabilizes softmax; all intermediates are binary32.
+  (def- softmax-exp! ((scratch i64) (j i64) (n i64) (peak f64) (total f64)) -> f64 !ffi
+    (if (fx>= j n) total
+      (let* ((off (fx* j 4)) (e (math/expf (r32 (f64- (ffi-read-f32 scratch off) peak)))))
+        (ffi-write-f32 scratch off e)
+        (softmax-exp! scratch (fx+ j 1) n peak (r32 (f64+ total e))))))
+
+  ;; Normalize all visible weights using their shared denominator.
+  (def- softmax-normalize! ((scratch i64) (j i64) (n i64) (total f64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (let ((off (fx* j 4)))
+        (ffi-write-f32 scratch off (r32 (f64/ (ffi-read-f32 scratch off) total)))
+        (softmax-normalize! scratch (fx+ j 1) n total))))
+
+  ;; Reduce one output lane over the visible keys only. Keep softmax weights in f32.
+  (def- wv-dot ((w i64) (v i64) (col i64) (width i64) (j i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx>= j n) sum
+      (wv-dot w v col width (fx+ j 1) n
+              (mac32 sum (ffi-read-f32 w (fx* j 4)) (load-bf16 v (fx+ (fx* j width) col))))))
+
+  ;; Narrow once after the full WV reduction.
+  (def- wv-row! ((scratch i64) (v i64) (out i64) (col i64) (width i64) (live i64)) -> i64 !ffi
+    (if (fx>= col width) 0
+      (let ((sum (wv-dot scratch v col width 0 live 0.0)))
+        (ffi-write-u16 out (fx* col 2) (f32-bits-to-bf16 (f64->f32-bits sum)))
+        (wv-row! scratch v out (fx+ col 1) width live))))
+
+  ;; One reusable score row avoids materializing the M x N attention matrix.
+  (def- attention! ((q i64) (k i64) (v i64) (out i64) (scratch i64) (i i64)
+                    (m i64) (n i64) (d i64) (width i64) (causal bool) (scale f64)) -> i64 !ffi
+    (if (or (fx= width 0) (fx= n 0) (fx>= i m)) 0
+      (let* ((live (if causal (imin n (fx+ i 1)) n))
+             (peak (qk-row! q k scratch d 0 live scale (f32-bits->f64 4286578688)))
+             (total (softmax-exp! scratch 0 live peak 0.0)))
+        (softmax-normalize! scratch 0 live total)
+        (wv-row! scratch v out 0 width live)
+        (attention! (fx+ q (fx* d 2)) k v (fx+ out (fx* width 2)) scratch
+                    (fx+ i 1) m n d width causal scale))))
+
+  ;; Compute scaled dot-product attention; a zero-key row has the zero output.
+  (def- attention-product ((st rt/RtState) (q rt/TensorSlot) (k rt/TensorSlot) (v rt/TensorSlot) (causal bool)) -> (pair sym any) !ffi
+    (if (not (and (matrix? q) (matrix? k) (matrix? v)))
+      (rt/err-val "ERR_SHAPE" "attention requires rank-2 q, k and v")
+      (let* ((qs (rt/tensorslot-shape q)) (ks (rt/tensorslot-shape k)) (vs (rt/tensorslot-shape v))
+             (rows (car qs)) (d (cadr qs)) (n (car ks)) (width (cadr vs))
+             (live (if causal (imin rows n) n)))
+        (cond
+          ((not (and (fx= d (cadr ks)) (fx= n (car vs)))) (rt/err-val "ERR_SHAPE" "attention dimensions differ"))
+          ((and (fx> rows 0) (fx> width 0) (fx> live 288230376151711743))
+           (rt/err-val "ERR_SHAPE" "attention scratch size overflow"))
+          (t
+           (m/let-ok ((scratch (if (and (fx> rows 0) (fx> width 0) (fx> live 0))
+                                 (rt/rt-host-ws! st (fx* live 4)) (rt/ok-val 0)))
+                      (out (rt/rt-tensor-alloc! st (rt/DT-BF16) (list rows width) nil)))
+             (attention! (rt/tensorslot-host-ptr q) (rt/tensorslot-host-ptr k) (rt/tensorslot-host-ptr v)
+                         (rt/tensorslot-host-ptr out) scratch 0 rows n d width causal
+                         (if (fx= d 0) 1.0 (r32 (f64/ 1.0 (f64sqrt (f64 d))))))
+             (rt/ok-val (rt/tensorslot-handle out))))))))
+
+  ;; Default to non-causal attention; causal self-attention includes the diagonal.
+  (def- attention-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (or (fx= (length args) 3) (fx= (length args) 4))
+      (m/let-ok ((q (tensor-arg st args 0 "q" (rt/DT-BF16)))
+                 (k (tensor-arg st args 1 "k" (rt/DT-BF16)))
+                 (v (tensor-arg st args 2 "v" (rt/DT-BF16)))
+                 (causal (flag-at args 3 "causal")))
+        (attention-product st q k v causal))))
+
+  ;; The registry is persistent: return the registry with all eight handlers installed.
+  (def register-bf16-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "CPU_BF16_GEMM" gemm-bf16))
+           (reg (rt/verb-register! reg "CPU_BF16_WPACK" wpack-bf16))
+           (reg (rt/verb-register! reg "CPU_BF16_GEMM_PACKED" gemm-packed-bf16))
+           (reg (rt/verb-register! reg "CPU_BF16_CAST_TO_F32" cast-to-f32))
+           (reg (rt/verb-register! reg "CPU_BF16_CAST_FROM_F32" cast-from-f32))
+           (reg (rt/verb-register! reg "CPU_BF16_COPY" copy-bf16))
+           (reg (rt/verb-register! reg "CPU_BF16_TRANSPOSE" transpose-bf16)))
+      (rt/verb-register! reg "CPU_BF16_ATTN" attention-bf16))))

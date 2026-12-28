@@ -1,0 +1,612 @@
+;;; Standalone compiled test for cpu.mt_accel: link with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; and --link-lib dl --link-lib pthread --link-lib m, then run the binary.
+;;;
+;;; Every kernel is compared byte for byte with its single-threaded counterpart at widths 1, 3 and 8. Chunk counts
+;;; are checked too, so a kernel that silently ran on one thread fails. Timings are printed, not asserted.
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import cpu.simd_kernels :as sk)
+(import cpu.bf16 :as bf)
+(import cpu.tbe :as tbe)
+(import cpu.mt_accel :as mt)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; ---- Helpers ----
+
+;; Report the exact comparison that failed.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Reduce a runtime result to comparable data: the value, or the error code.
+(def- outcome ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (list 'ok (cdr r)) (list 'err (rt/rterr-code (cdr r)))))
+
+;; Extract the value from a successful runtime call.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Require n identical bytes.
+(def- check-bytes ((label str) (want i64) (got i64) (n i64)) -> i64 !ffi
+  (check-eq (cat label " bytes") 0 (if (fx> n 0) (c-memcmp want got n) 0)))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fill n f32 with full-mantissa values in [-4, 4).
+(def- put-rand-f32 ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn
+      (ffi-write-f32 p (fx* i 4) (f64/ (f64 (fx- s 1073741824)) 268435456.0))
+      (put-rand-f32 p (fx+ i 1) n (lcg s)))))
+
+;; Fill n bf16 with values of ordinary size, or with every finite magnitude when wild. Wild inputs reach product
+;; underflow, overflow to infinity, and NaN from opposite infinities.
+(def- fill-bf16 ((p i64) (i i64) (n i64) (s i64) (wild bool)) -> i64 !ffi
+  (if (fx>= i n) p
+    (let ((r (fxshr s 8)))
+      (ffi-write-u16 p (fx* i 2)
+        (if wild (fx+ (fx* (fxand r 1) 32768) (fxmod (fxshr r 1) 32640))
+          (fx+ (fx* (fxand r 1) 32768) (fx+ 15744 (fxand (fxshr r 1) 1023)))))
+      (fill-bf16 p (fx+ i 1) n (lcg s) wild))))
+
+;; Fresh random f32 buffer of n elements.
+(def- rand-f32 ((n i64) (seed i64)) -> i64 !ffi
+  (put-rand-f32 (c-malloc (fx+ 4 (fx* n 4))) 0 n (lcg seed)))
+
+;; Smaller of two i64 values.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; ---- f32 GEMM ----
+
+;; One GEMM shape, transpose mode and scaling against simd-gemm-f32. Strides leave gaps that must stay untouched.
+(def- gemm-case ((pool tp/CpuPool) (ta bool) (tb bool) (m i64) (n i64) (k i64) (alpha f64) (beta f64)) -> i64
+    (!actors !ffi !try !dyn)
+  (let* ((lda (fx+ (if ta m k) 3)) (ldb (fx+ (if tb k n) 1)) (ldc (fx+ n 2)) (cn (fx* m ldc))
+         (a (rand-f32 (fx* (if ta k m) lda) 3)) (b (rand-f32 (fx* (if tb n k) ldb) 5))
+         (want (rand-f32 cn 7)) (got (rand-f32 cn 7))
+         (label (cat "gemm " (format-sexp (list (tp/cpu-pool-threads pool) ta tb m n k alpha beta)))))
+    (check-eq label 0 (sk/simd-gemm-f32 ta tb m n k alpha a lda b ldb beta want ldc))
+    (let ((chunks (ok label (mt/mt-gemm-f32 pool ta tb m n k alpha a lda b ldb beta got ldc))))
+      (check-bytes label want got (fx* cn 4))
+      (c-free a) (c-free b) (c-free want) (c-free got)
+      chunks)))
+
+;; All four transpose modes for each scaling of one shape.
+(def- gemm-modes ((pool tp/CpuPool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (progn
+    (gemm-case pool nil nil m n k 1.0 0.0) (gemm-case pool nil t m n k 1.0 0.0)
+    (gemm-case pool t nil m n k 1.0 0.0) (gemm-case pool t t m n k 1.0 0.0)
+    (gemm-case pool nil nil m n k -0.75 1.0) (gemm-case pool nil t m n k -0.75 0.5)
+    (gemm-case pool t nil m n k 0.3 -1.5) (gemm-case pool t t m n k 0.3 0.5)
+    (gemm-case pool nil nil m n k 0.0 0.5)
+    9))
+
+;; Shapes with empty, single, odd and prime sizes, fewer rows than threads, and more than one cache block.
+(def- shapes () -> (list (list i64))
+  '((0 5 7) (5 0 7) (5 7 0) (1 1 1) (2 3 5) (13 17 19) (1 257 331) (3 257 131) (7 129 127) (29 131 67)
+    (61 53 97) (131 67 129) (257 31 37)))
+
+;; Run f on every shape and add up the case counts.
+(def- each-shape ((f any) (xs (list (list i64))) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null xs) acc
+    (let ((s (car xs))) (each-shape f (cdr xs) (fx+ acc (f (nth 0 s) (nth 1 s) (nth 2 s)))))))
+
+;; Parity over all shapes, then chunk counts and rejected arguments.
+(def- test-gemm ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool))
+           (n (each-shape (lambda ((m i64) (n i64) (k i64)) (gemm-modes pool m n k)) (shapes) 0)))
+      (check-eq "gemm chunks, m < threads" (imin w 3) (gemm-case pool nil nil 3 509 331 1.0 0.0))
+      (check-eq "gemm chunks, large" w (gemm-case pool t t 131 129 131 1.0 0.0))
+      (check-eq "gemm chunks, tiny" 1 (gemm-case pool nil nil 13 5 7 1.0 0.0))
+      (check-eq "gemm negative m" '(err "ERR_INVALID_ARG")
+        (outcome (mt/mt-gemm-f32 pool nil nil -1 2 2 1.0 0 2 0 2 0.0 0 2)))
+      (check-eq "gemm short lda" '(err "ERR_INVALID_ARG")
+        (outcome (mt/mt-gemm-f32 pool t nil 4 2 2 1.0 0 3 0 2 0.0 0 2)))
+      (check-eq "gemm short ldc" '(err "ERR_INVALID_ARG")
+        (outcome (mt/mt-gemm-f32 pool nil nil 4 2 2 1.0 0 2 0 2 0.0 0 1)))
+      (test-gemm (cdr pools) (fx+ acc n)))))
+
+;; ---- Runtime-table helpers ----
+
+;; Allocate a host tensor.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (ok "alloc" (rt/rt-tensor-alloc! st dt shape nil)))
+
+;; Decimal handle of a slot.
+(def- handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Run a verb that must succeed and look up its result.
+(def- run ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot (!ffi !dyn)
+  (ok verb (rt/rt-tensor-get st (ok verb (rt/verb-dispatch reg st verb args)))))
+
+;; Live tensors in a runtime state.
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; ---- bf16 GEMM ----
+
+;; One bf16 product against the CPU_BF16_GEMM verb, for the raw kernel and for the MT verb.
+(def- bf16-case ((pool tp/CpuPool) (reg rt/VerbRegistry) (ta bool) (tb bool) (m i64) (n i64) (k i64) (wild bool)) -> i64
+    (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new (tp/cpu-pool-threads pool)))
+         (a (alloc st (rt/DT-BF16) (if ta (list k m) (list m k))))
+         (b (alloc st (rt/DT-BF16) (if tb (list n k) (list k n))))
+         (args (list (handle a) (handle b) (if ta "1" "0") (if tb "1" "0")))
+         (label (cat "bf16 " (format-sexp (list (tp/cpu-pool-threads pool) ta tb m n k wild)))))
+    (fill-bf16 (rt/tensorslot-host-ptr a) 0 (fx* m k) 11 wild)
+    (fill-bf16 (rt/tensorslot-host-ptr b) 0 (fx* k n) 13 wild)
+    (let* ((want (run reg st "CPU_BF16_GEMM" args)) (got (run reg st "CPU_MT_BF16_GEMM" args))
+           (nb (fx* (fx* m n) 2)) (raw (c-malloc (fx+ nb 2))))
+      (ffi-write-u16 raw nb 4660)
+      (let ((chunks (ok label (mt/mt-bf16-gemm-f32 pool ta tb m n k
+                                (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b) raw))))
+        (check-bytes label (rt/tensorslot-host-ptr want) raw nb)
+        (check-bytes (cat label " verb") (rt/tensorslot-host-ptr want) (rt/tensorslot-host-ptr got) nb)
+        (check-eq (cat label " shape") (list m n) (rt/tensorslot-shape got))
+        (check-eq (cat label " guard") 4660 (ffi-read-u16 raw nb))
+        (c-free raw)
+        (rt/rt-state-destroy! st)
+        chunks))))
+
+;; All four transpose modes with ordinary and extreme values.
+(def- bf16-modes ((pool tp/CpuPool) (reg rt/VerbRegistry) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (progn
+    (bf16-case pool reg nil nil m n k nil) (bf16-case pool reg nil t m n k nil)
+    (bf16-case pool reg t nil m n k nil) (bf16-case pool reg t t m n k nil)
+    (bf16-case pool reg nil nil m n k t) (bf16-case pool reg t t m n k t)
+    6))
+
+;; Parity over all shapes, then chunk counts and a rejected argument.
+(def- test-bf16 ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool))
+           (reg (mt/register-mt-accel-verbs-on! (bf/register-bf16-verbs! (rt/verb-registry-new)) pool))
+           (n (each-shape (lambda ((m i64) (n i64) (k i64)) (bf16-modes pool reg m n k)) (shapes) 0)))
+      (check-eq "bf16 chunks, one row" w (bf16-case pool reg nil nil 1 257 331 nil))
+      (check-eq "bf16 chunks, large" w (bf16-case pool reg nil nil 131 67 129 nil))
+      (check-eq "bf16 negative k" '(err "ERR_INVALID_ARG")
+        (outcome (mt/mt-bf16-gemm-f32 pool nil nil 2 2 -1 0 0 0)))
+      (test-bf16 (cdr pools) (fx+ acc n)))))
+
+;; ---- Elementwise ----
+
+;; Reference sum, one element at a time.
+(def- ref-add ((dst i64) (a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-f32 dst (fx* i 4) (f64+ (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))))
+      (ref-add dst a b (fx+ i 1) n))))
+
+;; Add and SiLU at one length, out of place and in place. The word after the output must survive.
+(def- ew-case ((pool tp/CpuPool) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((a (rand-f32 n 17)) (b (rand-f32 n 19)) (want (rand-f32 (fx+ n 1) 23)) (got (rand-f32 (fx+ n 1) 23))
+         (nb (fx* (fx+ n 1) 4)) (label (cat "w=" (str (tp/cpu-pool-threads pool)) " n=" (str n))))
+    (ref-add want a b 0 n)
+    (ok "add" (mt/mt-ew-add-f32 pool got a b n))
+    (check-bytes (cat "add " label) want got nb)
+    (sk/simd-silu-f32 want a n)
+    (let ((chunks (ok "silu" (mt/mt-ew-silu-f32 pool got a n))))
+      (check-bytes (cat "silu " label) want got nb)
+      (ok "silu in place" (mt/mt-ew-silu-f32 pool a a n))
+      (check-bytes (cat "silu in place " label) want a (fx* n 4))
+      (ref-add want a b 0 n)
+      (ok "add in place" (mt/mt-ew-add-f32 pool a a b n))
+      (check-bytes (cat "add in place " label) want a (fx* n 4))
+      (c-free a) (c-free b) (c-free want) (c-free got)
+      chunks)))
+
+;; Lengths around the unroll width, primes, and lengths that use every thread.
+(def- test-ew ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (ns '(0 1 2 3 4 5 7 8 9 31 1009 8209 65537)))
+      (check-eq "silu chunks" w (ew-case pool 100003))
+      (check-eq "add chunks" w (ok "add" (let ((p (rand-f32 400009 1))) (mt/mt-ew-add-f32 pool p p p 400009))))
+      (check-eq "add negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-ew-add-f32 pool 0 0 0 -1)))
+      (check-eq "silu negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-ew-silu-f32 pool 0 0 -1)))
+      (each-shape (lambda ((n i64) (_a i64) (_b i64)) (ew-case pool n))
+                  (map-list (lambda ((n i64)) (list n 0 0)) ns) 0)
+      (test-ew (cdr pools) (fx+ acc (fx* 4 (fx+ 1 (length ns))))))))
+
+;; Apply f to every element.
+(def- map-list ((f any) (xs (list i64))) -> (list any) !dyn
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+;; ---- Table-batched embedding ----
+
+;; Write index v at position i of an i64 or i32 tensor.
+(def- put-index ((x rt/TensorSlot) (i i64) (v i64)) -> i64 !ffi
+  (progn
+    (if (fx= (rt/tensorslot-dtype x) (rt/DT-I64))
+      (ffi-write-i64 (rt/tensorslot-host-ptr x) (fx* i 8) v)
+      (ffi-write-i32 (rt/tensorslot-host-ptr x) (fx* i 4) v))
+    0))
+
+;; Offsets of bags whose lengths cycle through 0..6, so empty bags are common.
+(def- fill-offsets ((x rt/TensorSlot) (i i64) (n i64) (at-i i64)) -> i64 !ffi
+  (progn
+    (put-index x i at-i)
+    (if (fx>= i n) at-i (fill-offsets x (fx+ i 1) n (fx+ at-i (fxmod (fx* i 3) 7))))))
+
+;; Total length of the first n such bags.
+(def- bags-length ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (bags-length (fx+ i 1) n (fx+ acc (fxmod (fx* i 3) 7)))))
+
+;; Fill n positions with random rows below `rows`.
+(def- fill-indices ((x rt/TensorSlot) (i i64) (n i64) (rows i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (put-index x i (fxmod (fxshr s 6) rows)) (fill-indices x (fx+ i 1) n rows (lcg s)))))
+
+;; One pooled batch against TBE_FWD, through the MT verb and, for i64 indices, the raw kernel.
+(def- tbe-case ((pool tp/CpuPool) (reg rt/VerbRegistry) (bags i64) (dim i64) (dt i64) (weighted bool) (mean bool)) -> i64
+    (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new (tp/cpu-pool-threads pool))) (rows 211) (n (bags-length 0 bags 0))
+         (w (alloc st (rt/DT-F32) (list rows dim))) (ro (alloc st dt (list 2)))
+         (off (alloc st dt (list (fx+ bags 1)))) (idx (alloc st dt (list n))) (psw (alloc st (rt/DT-F32) (list n)))
+         (ptok (if weighted (handle psw) "none")) (mtok (if mean "1" "0")) (nb (fx* (fx* bags dim) 4))
+         (label (cat "tbe " (format-sexp (list (tp/cpu-pool-threads pool) bags dim dt weighted mean)))))
+    (put-rand-f32 (rt/tensorslot-host-ptr w) 0 (fx* rows dim) 29)
+    (put-rand-f32 (rt/tensorslot-host-ptr psw) 0 n 31)
+    (put-index ro 1 rows)
+    (check-eq "offsets" n (fill-offsets off 0 bags 0))
+    (fill-indices idx 0 n rows 37)
+    (let* ((want (run reg st "TBE_FWD" (list (handle w) (handle ro) (handle idx) (handle off) ptok
+                                             (str bags) "1" (str dim) mtok)))
+           (got (run reg st "CPU_MT_TBE_FWD" (list (handle w) (handle off) (handle idx) ptok mtok)))
+           (raw (rand-f32 (fx* bags dim) 41)))
+      (check-eq (cat label " shape") (list bags dim) (rt/tensorslot-shape got))
+      (check-bytes (cat label " verb") (rt/tensorslot-host-ptr want) (rt/tensorslot-host-ptr got) nb)
+      (let ((chunks (if (fx= dt (rt/DT-I32)) 0
+                      (ok label (mt/mt-tbe-fwd-f32 pool (rt/tensorslot-host-ptr w) (rt/tensorslot-host-ptr off)
+                                  (rt/tensorslot-host-ptr idx) (if weighted (rt/tensorslot-host-ptr psw) 0)
+                                  raw bags dim mean)))))
+        (if (fx= dt (rt/DT-I32)) 0 (check-bytes label (rt/tensorslot-host-ptr want) raw nb))
+        (c-free raw)
+        (rt/rt-state-destroy! st)
+        chunks))))
+
+;; Both index types, weights and pooling modes of one batch shape.
+(def- tbe-modes ((pool tp/CpuPool) (reg rt/VerbRegistry) (bags i64) (dim i64)) -> i64 (!actors !ffi !try !dyn)
+  (progn
+    (tbe-case pool reg bags dim (rt/DT-I64) nil nil) (tbe-case pool reg bags dim (rt/DT-I64) nil t)
+    (tbe-case pool reg bags dim (rt/DT-I64) t nil) (tbe-case pool reg bags dim (rt/DT-I64) t t)
+    (tbe-case pool reg bags dim (rt/DT-I32) nil t) (tbe-case pool reg bags dim (rt/DT-I32) t nil)
+    6))
+
+;; A bad offset or index must be reported from any chunk, and the verb must not leak its output.
+(def- tbe-errors ((pool tp/CpuPool) (reg rt/VerbRegistry)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (bags 4001) (dim 16)
+         (w (alloc st (rt/DT-F32) (list 10 dim))) (off (alloc st (rt/DT-I64) (list (fx+ bags 1))))
+         (idx (alloc st (rt/DT-I64) (list bags))) (short (alloc st (rt/DT-F32) (list 3)))
+         (args (list (handle w) (handle off) (handle idx) "none" "0"))
+         (call (lambda () (outcome (rt/verb-dispatch reg st "CPU_MT_TBE_FWD" args))))
+         (raw (c-malloc (fx* (fx* bags dim) 4))) (range '(err "ERR_RANGE")))
+    (fill-steps off 0 bags)
+    (check-eq "good batch" 'ok (car (call)))
+    (let ((before (live st)))
+      (put-index idx 3999 10) (check-eq "index past the table" range (call))
+      (put-index idx 3999 -1) (check-eq "negative index" range (call))
+      (ffi-write-i32 (rt/tensorslot-host-ptr idx) (fx+ (fx* 3999 8) 4) 536870912)
+      (check-eq "index past 2^59" range (call))
+      (check-eq "raw negative index" range
+        (progn (put-index idx 3999 -1)
+               (outcome (mt/mt-tbe-fwd-f32 pool (rt/tensorslot-host-ptr w) (rt/tensorslot-host-ptr off)
+                          (rt/tensorslot-host-ptr idx) 0 raw bags dim nil))))
+      (put-index idx 3999 0)
+      (put-index off 2000 1990) (check-eq "decreasing offsets" range (call))
+      (put-index off 2000 2000)
+      (put-index off bags 4002) (check-eq "offset past the indices" range (call))
+      (put-index off bags bags)
+      (check-eq "short psw" '(err "ERR_SHAPE")
+        (outcome (rt/verb-dispatch reg st "CPU_MT_TBE_FWD"
+                   (list (handle w) (handle off) (handle idx) (handle short) "0"))))
+      (check-eq "float indices" '(err "ERR_DTYPE")
+        (outcome (rt/verb-dispatch reg st "CPU_MT_TBE_FWD"
+                   (list (handle w) (handle short) (handle short) "none" "0"))))
+      (check-eq "errors leak nothing" before (live st)))
+    (check-eq "negative bags" '(err "ERR_INVALID_ARG") (outcome (mt/mt-tbe-fwd-f32 pool 0 0 0 0 0 -1 4 nil)))
+    (check-eq "pool still works" 'ok (car (call)))
+    (c-free raw)
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Offsets of one-element bags.
+(def- fill-steps ((x rt/TensorSlot) (i i64) (n i64)) -> i64 !ffi
+  (if (fx> i n) 0 (progn (put-index x i i) (fill-steps x (fx+ i 1) n))))
+
+;; Parity over batch shapes, then chunk counts and errors.
+(def- test-tbe ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool))
+           (reg (mt/register-mt-accel-verbs-on! (tbe/register-tbe-verbs! (rt/verb-registry-new)) pool))
+           (n (each-shape (lambda ((bags i64) (dim i64) (_k i64)) (tbe-modes pool reg bags dim))
+                '((0 8 0) (1 1 0) (2 3 0) (5 0 0) (7 13 0) (101 17 0) (1009 31 0) (4099 64 0)) 0)))
+      (check-eq "tbe chunks" w (tbe-case pool reg 4099 64 (rt/DT-I64) nil nil))
+      (tbe-errors pool reg)
+      (test-tbe (cdr pools) (fx+ acc n)))))
+
+;; ---- Verbs and pool state ----
+
+;; The remaining verbs, their argument checks, and the runtime thread count.
+(def- test-verbs ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (mt/register-mt-accel-verbs-on! (rt/verb-registry-new) pool))
+         (a (alloc st (rt/DT-F32) '(67 131))) (b (alloc st (rt/DT-F32) '(67 131))) (h (alloc st (rt/DT-BF16) '(3 3)))
+         (ha (handle a)) (hb (handle b)) (pa (rt/tensorslot-host-ptr a)) (pb (rt/tensorslot-host-ptr b))
+         (n (fx* 67 131)) (want (c-malloc (fx* n 4)))
+         (fail (lambda ((verb str) (args (list str))) (outcome (rt/verb-dispatch reg st verb args)))))
+    (check-eq "verb count" 5 (length (rt/verb-names reg)))
+    (put-rand-f32 pa 0 n 43)
+    (put-rand-f32 pb 0 n 47)
+    (ref-add want pa pb 0 n)
+    (let ((sum (run reg st "CPU_MT_ADD_F32" (list ha hb))))
+      (check-eq "add shape" '(67 131) (rt/tensorslot-shape sum))
+      (check-bytes "add verb" want (rt/tensorslot-host-ptr sum) (fx* n 4)))
+    (sk/simd-silu-f32 want pa n)
+    (check-bytes "silu verb" want (rt/tensorslot-host-ptr (run reg st "CPU_MT_SILU_F32" (list ha))) (fx* n 4))
+    (ffi-write-i64 (rt/rtstate-raw st) 24 8)
+    (sk/simd-gemm-f32 nil t 67 67 131 1.0 pa 131 pb 131 0.0 want 67)
+    (check-bytes "gemm verb NT" want
+      (rt/tensorslot-host-ptr (run reg st "CPU_MT_GEMM_F32" (list ha hb "0" "1"))) (fx* (fx* 67 67) 4))
+    (let* ((sq (run reg st "CPU_MT_GEMM_F32" (list ha hb "1" "0")))
+           (wide (c-malloc (fx* (fx* 131 131) 4))))
+      (sk/simd-gemm-f32 t nil 131 131 67 1.0 pa 131 pb 131 0.0 wide 131)
+      (check-eq "gemm shape" '(131 131) (rt/tensorslot-shape sq))
+      (check-bytes "gemm verb TN" wide (rt/tensorslot-host-ptr sq) (fx* (fx* 131 131) 4))
+      (c-free wide))
+    (let ((before (live st)))
+      (check-eq "gemm mismatch" '(err "ERR_SHAPE") (fail "CPU_MT_GEMM_F32" (list ha hb)))
+      (check-eq "gemm arity" '(err "ERR_INVALID_ARG") (fail "CPU_MT_GEMM_F32" (list ha hb "0")))
+      (check-eq "gemm flag" '(err "ERR_INVALID_ARG") (fail "CPU_MT_GEMM_F32" (list ha hb "0" "2")))
+      (check-eq "gemm dtype" '(err "ERR_DTYPE") (fail "CPU_MT_GEMM_F32" (list (handle h) hb)))
+      (check-eq "bf16 dtype" '(err "ERR_DTYPE") (fail "CPU_MT_BF16_GEMM" (list ha hb)))
+      (check-eq "add shape" '(err "ERR_SHAPE")
+        (let* ((c (alloc st (rt/DT-F32) '(131 67))) (r (fail "CPU_MT_ADD_F32" (list ha (handle c)))))
+          (rt/rt-tensor-free! st (rt/tensorslot-handle c))
+          r))
+      (check-eq "silu handle" '(err "ERR_NOT_FOUND") (fail "CPU_MT_SILU_F32" (list "999")))
+      (check-eq "errors leak nothing" before (live st)))
+    (c-free want)
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Sizes whose byte counts wrap a 61-bit i64 must be refused before any address or allocation is computed from them.
+(def- test-huge ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((bad '(err "ERR_INVALID_ARG")) (oom '(err "ERR_OOM"))
+         (p56 72057594037927936) (p59 576460752303423488) (top 1152921504606846975)
+         (gemm (lambda ((m i64) (n i64) (k i64) (lda i64) (ldb i64) (ldc i64))
+                 (outcome (mt/mt-gemm-f32 pool nil nil m n k 1.0 0 lda 0 ldb 0.0 0 ldc))))
+         (bf (lambda ((m i64) (n i64) (k i64)) (outcome (mt/mt-bf16-gemm-f32 pool nil nil m n k 0 0 0))))
+         (tbe (lambda ((bags i64) (dim i64)) (outcome (mt/mt-tbe-fwd-f32 pool 0 0 0 0 0 bags dim nil))))
+         (z (c-malloc 64)) (out (c-malloc 64)))
+    (check-eq "bf16 operand" bad (bf 4 4 p56))
+    ;; Two panels of 2^55 steps need 2^60 bytes, which wraps negative although each operand still fits.
+    (check-eq "bf16 workspace alone too big" oom (bf 1 1 (fxshr p56 1)))
+    (check-eq "bf16 output" bad (bf p59 p59 1))
+    (check-eq "bf16 empty depth" bad (bf p59 4 0))
+    (check-eq "bf16 largest m" bad (bf top 1 1))
+    (check-eq "gemm output" bad (gemm p59 4 0 1 4 4))
+    (check-eq "gemm a" bad (gemm 4 1 p59 p59 1 1))
+    (check-eq "gemm largest m" bad (gemm top 1 1 1 1 1))
+    (check-eq "gemm stride" bad (gemm 2 1 1 1 1 top))
+    (check-eq "add" bad (outcome (mt/mt-ew-add-f32 pool 0 0 0 p59)))
+    (check-eq "silu" bad (outcome (mt/mt-ew-silu-f32 pool 0 0 top)))
+    (check-eq "tbe output" bad (tbe 4 p59))
+    (check-eq "tbe offsets" bad (tbe p59 0))
+    ;; Row 2^56 of a table with 16 columns starts at byte 2^62, which wraps to the table itself.
+    (ffi-memset z 0 64)
+    (ffi-write-i64 z 8 1)
+    (ffi-write-i64 z 16 p56)
+    (check-eq "tbe row address" '(err "ERR_RANGE")
+      (outcome (mt/mt-tbe-fwd-f32 pool z z (fx+ z 16) 0 out 1 16 nil)))
+    (ffi-write-i64 z 0 p59)
+    (ffi-write-i64 z 8 p59)
+    (check-eq "tbe offset address" '(err "ERR_RANGE")
+      (outcome (mt/mt-tbe-fwd-f32 pool z z z 0 out 1 1 nil)))
+    (c-free z)
+    (c-free out)
+    0))
+
+;; Every verb of the registry must refuse a poisoned session, even a call with no arguments.
+(def- all-poisoned ((reg rt/VerbRegistry) (st rt/RtState) (names (list str)) (want str)) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (let ((r (rt/verb-dispatch reg st (car names) nil)))
+      (check-eq (cat (car names) " on a poisoned session") want
+        (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+      (all-poisoned reg st (cdr names) want))))
+
+;; Poison a session and try every verb.
+(def- test-poisoned ((reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (ffi-write-i64 (rt/rtstate-raw st) 32 4)
+    (all-poisoned reg st (rt/verb-names reg) "ERR_SESSION_POISONED")
+    (rt/rt-state-destroy! st)))
+
+;; Registration with its own default pool, whose parked workers must not keep the process from exiting.
+(def- test-default-pool () -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 4)) (reg (mt/register-mt-accel-verbs! (rt/verb-registry-new)))
+         (x (alloc st (rt/DT-F32) '(300 211))) (n (fx* 300 211)) (want (rand-f32 n 1)))
+    (check-eq "default verb names" 5 (length (rt/verb-names reg)))
+    (put-rand-f32 (rt/tensorslot-host-ptr x) 0 n 53)
+    (sk/simd-silu-f32 want (rt/tensorslot-host-ptr x) n)
+    (check-bytes "default pool silu" want
+      (rt/tensorslot-host-ptr (run reg st "CPU_MT_SILU_F32" (list (handle x)))) (fx* n 4))
+    (c-free want)
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Every kernel must refuse a destroyed pool, even for empty work.
+(def- test-closed () -> i64 (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 3)) (closed '(err "ERR_POOL_CLOSED")) (p (rand-f32 64 1)))
+    (check-eq "join" 2 (tp/cpu-pool-destroy! pool))
+    (check-eq "closed gemm" closed (outcome (mt/mt-gemm-f32 pool nil nil 2 2 2 1.0 p 2 p 2 0.0 (fx+ p 64) 2)))
+    (check-eq "closed bf16" closed (outcome (mt/mt-bf16-gemm-f32 pool nil nil 2 2 2 p p (fx+ p 64))))
+    (check-eq "closed bf16 empty" closed (outcome (mt/mt-bf16-gemm-f32 pool nil nil 0 2 2 p p p)))
+    (check-eq "closed add" closed (outcome (mt/mt-ew-add-f32 pool p p p 8)))
+    (check-eq "closed silu" closed (outcome (mt/mt-ew-silu-f32 pool p p 0)))
+    (c-free p)
+    0))
+
+;; ---- Impossible dimensions ----
+
+;; Require that n f32 values still hold the sentinel 9.0.
+(def- check-kept ((label str) (p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (check-eq (cat label " wrote element " (str i)) 9.0 (ffi-read-f32 p (fx* i 4)))
+      (check-kept label p (fx+ i 1) n))))
+
+;; Run one call with impossible dimensions: it must give the error code and leave the 64 values at c alone.
+(def- refuse ((label str) (code str) (c i64) (r (pair sym any))) -> i64 !ffi
+  (progn (check-eq label (list 'err code) (outcome r)) (check-kept label c 0 64)))
+
+;; Dimensions whose item counts or byte offsets wrap around 2^61. Before these were checked, a wrapped count
+;; returned (ok . 0) with the output unwritten, and a wrapped workspace size ended in a wild write. The addresses
+;; are real but tiny.
+(def- test-bounds ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) 0
+    (let* ((pool (car pools)) (bad "ERR_INVALID_ARG") (oom "ERR_OOM") (top 1152921504606846975)
+           (p (rand-f32 64 1)) (c (rand-f32 64 1)) (one (rand-f32 1 1)) (z (rand-f32 4 1))
+           (gemm (lambda ((m i64) (n i64) (k i64) (lda i64) (ldb i64) (ldc i64))
+                   (mt/mt-gemm-f32 pool nil nil m n k 1.0 p lda p ldb 0.0 c ldc)))
+           (bf16 (lambda ((m i64) (n i64) (k i64)) (mt/mt-bf16-gemm-f32 pool nil nil m n k p p c)))
+           (tbe (lambda ((bags i64) (dim i64)) (mt/mt-tbe-fwd-f32 pool p z z 0 c bags dim nil))))
+      (sk/simd-fill-f32 c 9.0 64)
+      (ffi-memset z 0 16)
+      (refuse "bf16 k = 2^57" bad c (bf16 1 1 (fxshl 1 57)))
+      (refuse "bf16 k = 2^55, workspace too large" oom c (bf16 1 1 (fxshl 1 55)))
+      (refuse "bf16 k = 2^50, malloc fails" oom c (bf16 1 1 (fxshl 1 50)))
+      (refuse "bf16 m = 2^60 - 1, k = 0" bad c (bf16 top 1 0))
+      (refuse "bf16 n = 2^60 - 1, k = 0" bad c (bf16 1 top 0))
+      (refuse "bf16 m n = 2^60, k = 0" bad c (bf16 (fxshl 1 30) (fxshl 1 30) 0))
+      (refuse "bf16 only m k too large" bad c (bf16 8 1 (fxshl 1 54)))
+      (refuse "bf16 only n k too large" bad c (bf16 1 8 (fxshl 1 54)))
+      (refuse "gemm m = 2^60 - 1, k = 0" bad c (gemm top 1 0 0 1 1))
+      (refuse "gemm m = 2^59" bad c (gemm (fxshl 1 59) 1 1 1 1 1))
+      (refuse "gemm k = 2^59" bad c (gemm 1 1 (fxshl 1 59) (fxshl 1 59) 1 1))
+      (refuse "gemm lda = 2^58" bad c (gemm 9 1 1 (fxshl 1 58) 1 1))
+      (refuse "gemm ldb = 2^58" bad c (gemm 1 1 9 9 (fxshl 1 58) 1))
+      (refuse "gemm ldc = 2^58" bad c (gemm 9 1 1 1 1 (fxshl 1 58)))
+      (refuse "add n = 2^59" bad c (mt/mt-ew-add-f32 pool c p p (fxshl 1 59)))
+      (refuse "silu n = 2^60 - 1" bad c (mt/mt-ew-silu-f32 pool c p top))
+      (refuse "tbe bags = 2^58" bad c (tbe (fxshl 1 58) 0))
+      (refuse "tbe dim = 2^59" bad c (tbe 1 (fxshl 1 59)))
+      ;; Huge numbers that describe no memory stay legal: empty outputs, and the stride of a single row.
+      (check-eq "bf16 empty output" '(ok 0) (outcome (bf16 top 0 top)))
+      (check-eq "gemm empty output" '(ok 0) (outcome (gemm top 0 top top 0 0)))
+      (check-kept "empty outputs" c 0 64)
+      (sk/simd-gemm-f32 nil nil 1 1 1 1.0 p 1 p 1 0.0 one 1)
+      (check-eq "gemm single row, huge strides" '(ok 1) (outcome (gemm 1 1 1 top top top)))
+      (check-bytes "gemm single row, huge strides" one c 4)
+      (check-kept "gemm single row, huge strides" (fx+ c 4) 0 63)
+      (c-free p) (c-free c) (c-free one) (c-free z)
+      (test-bounds (cdr pools)))))
+
+;; ---- Speed ----
+
+;; Nanoseconds taken by one successful call.
+(def- time-once ((f any)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((t0 (sys-time-ns)) (r (f)))
+    (ok "timed call" r)
+    (fx- (sys-time-ns) t0)))
+
+;; Best times of the reference, 1 thread and 8 threads, interleaved so that host noise hits all three alike.
+(def- race ((ref any) (one any) (eight any) (n i64) (r i64) (a i64) (b i64)) -> (list i64) (!actors !ffi !try !dyn !io)
+  (if (fx= n 0) (list r a b)
+    (race ref one eight (fx- n 1) (imin r (time-once ref)) (imin a (time-once one)) (imin b (time-once eight)))))
+
+;; Ratio with two decimals.
+(def- ratio ((a i64) (b i64)) -> str
+  (let ((h (fx/ (fx* a 100) b)))
+    (cat (str (fx/ h 100)) "." (if (fx< (fxmod h 100) 10) "0" "") (str (fxmod h 100)) "x")))
+
+;; Print one comparison in microseconds.
+(def- report ((name str) (times (list i64))) -> any !io
+  (let ((r (nth 0 times)) (a (nth 1 times)) (b (nth 2 times)))
+    (print (cat "  " name ": reference " (str (fx/ r 1000)) " us, 1T " (str (fx/ a 1000)) " us, 8T "
+                (str (fx/ b 1000)) " us, 1T/8T " (ratio a b) ", reference/8T " (ratio r b)))))
+
+;; 256^3 f32 and bf16 products.
+(def- speed-gemm ((p1 tp/CpuPool) (p8 tp/CpuPool)) -> any (!actors !ffi !try !dyn !io)
+  (let* ((n 256) (nn (fx* n n)) (big 1000000000000)
+         (st (rt/rt-state-new 1)) (reg (bf/register-bf16-verbs! (rt/verb-registry-new)))
+         (a (rand-f32 nn 3)) (b (rand-f32 nn 5)) (c (rand-f32 nn 7))
+         (ha (alloc st (rt/DT-BF16) (list n n))) (hb (alloc st (rt/DT-BF16) (list n n)))
+         (ba (fill-bf16 (rt/tensorslot-host-ptr ha) 0 nn 11 nil))
+         (bb (fill-bf16 (rt/tensorslot-host-ptr hb) 0 nn 13 nil))
+         (f32 (lambda ((pool tp/CpuPool))
+                (lambda () (mt/mt-gemm-f32 pool nil nil n n n 1.0 a n b n 0.0 c n))))
+         (bf16 (lambda ((pool tp/CpuPool)) (lambda () (mt/mt-bf16-gemm-f32 pool nil nil n n n ba bb c)))))
+    (report "GEMM f32 256x256x256"
+      (race (lambda () (rt/ok-val (sk/simd-gemm-f32 nil nil n n n 1.0 a n b n 0.0 c n)))
+            (f32 p1) (f32 p8) 15 big big big))
+    (report "GEMM bf16 256x256x256"
+      (race (lambda ()
+              (let ((r (rt/verb-dispatch reg st "CPU_BF16_GEMM" (list (handle ha) (handle hb)))))
+                (rt/rt-tensor-free! st (ok "bf16" r))
+                r))
+            (bf16 p1) (bf16 p8) 7 big big big))
+    (rt/rt-state-destroy! st)
+    (c-free a) (c-free b) (c-free c)
+    0))
+
+;; 4096 bags of 32 random rows from a 64 MB table, and 1M-element elementwise kernels.
+(def- speed-rest ((p1 tp/CpuPool) (p8 tp/CpuPool)) -> any (!actors !ffi !try !dyn !io)
+  (let* ((bags 4096) (dim 64) (per 32) (rows 262144) (n (fx* bags per)) (big 1000000000000) (m 1048576)
+         (st (rt/rt-state-new 1)) (reg (tbe/register-tbe-verbs! (rt/verb-registry-new)))
+         (w (alloc st (rt/DT-F32) (list rows dim))) (ro (alloc st (rt/DT-I64) '(2)))
+         (off (alloc st (rt/DT-I64) (list (fx+ bags 1)))) (idx (alloc st (rt/DT-I64) (list n)))
+         (wp (put-rand-f32 (rt/tensorslot-host-ptr w) 0 (fx* rows dim) 29))
+         (out (rand-f32 (fx* bags dim) 1)) (x (rand-f32 m 3)) (y (rand-f32 m 5)) (z (rand-f32 m 7))
+         (tbe-on (lambda ((pool tp/CpuPool))
+                   (lambda () (mt/mt-tbe-fwd-f32 pool wp (rt/tensorslot-host-ptr off) (rt/tensorslot-host-ptr idx) 0
+                                out bags dim nil))))
+         (add-on (lambda ((pool tp/CpuPool)) (lambda () (mt/mt-ew-add-f32 pool z x y m))))
+         (silu-on (lambda ((pool tp/CpuPool)) (lambda () (mt/mt-ew-silu-f32 pool z x m)))))
+    (put-index ro 1 rows)
+    (fill-strides off 0 bags per)
+    (fill-indices idx 0 n rows 37)
+    (report "TBE f32 4096 bags x 32 x D64"
+      (race (lambda ()
+              (let ((r (rt/verb-dispatch reg st "TBE_FWD"
+                         (list (handle w) (handle ro) (handle idx) (handle off) "none" (str bags) "1" (str dim) "0"))))
+                (rt/rt-tensor-free! st (ok "tbe" r))
+                r))
+            (tbe-on p1) (tbe-on p8) 15 big big big))
+    (report "ADD f32 1M" (race (lambda () (progn (ref-add z x y 0 m) (rt/ok-val 0))) (add-on p1) (add-on p8) 15 big big big))
+    (report "SILU f32 1M"
+      (race (lambda () (rt/ok-val (sk/simd-silu-f32 z x m))) (silu-on p1) (silu-on p8) 15 big big big))
+    (rt/rt-state-destroy! st)
+    (c-free out) (c-free x) (c-free y) (c-free z)
+    0))
+
+;; Offsets of bags with `per` indices each.
+(def- fill-strides ((x rt/TensorSlot) (i i64) (n i64) (per i64)) -> i64 !ffi
+  (if (fx> i n) 0 (progn (put-index x i (fx* i per)) (fill-strides x (fx+ i 1) n per))))
+
+;; Run every group; a failed check raises and exits nonzero.
+(def main () -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((p1 (tp/cpu-pool-create 1)) (p3 (tp/cpu-pool-create 3)) (p8 (tp/cpu-pool-create 8))
+         (pools (list p1 p3 p8)))
+    (check-eq "pool width" 8 (tp/cpu-pool-threads p8))
+    (print (cat "  f32 GEMM bit-exact cases: " (str (test-gemm pools 0))))
+    (print (cat "  bf16 GEMM bit-exact cases: " (str (test-bf16 pools 0))))
+    (print (cat "  elementwise bit-exact cases: " (str (test-ew pools 0))))
+    (print (cat "  TBE bit-exact cases: " (str (test-tbe pools 0))))
+    (test-bounds pools)
+    (print "  impossible dimensions refused at every width")
+    (test-verbs p8)
+    (test-huge p1)
+    (test-huge p8)
+    (test-poisoned (mt/register-mt-accel-verbs-on! (rt/verb-registry-new) p1))
+    (test-default-pool)
+    (test-closed)
+    (print "  best-of-N wall clock on an unpinned host:")
+    (speed-gemm p1 p8)
+    (speed-rest p1 p8)
+    (check-eq "workers joined" '(0 2 7) (list (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p3) (tp/cpu-pool-destroy! p8)))
+    (print "CPU_MT_ACCEL_ALL_PASSED")
+    0))

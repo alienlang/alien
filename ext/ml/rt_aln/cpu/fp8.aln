@@ -1,0 +1,386 @@
+;;; OCP FP8 byte codecs and host tensor verbs. FP8 payloads use the U8 dtype.
+;;;
+;;; All results are new tensor handles:
+;;;   FP8_AMAX_SCALE src e4m3|e5m2 [tensor|row|block128]
+;;;   FP8_QUANTIZE_E4M3 src [scale-h [tensor|row|block128]]
+;;;   FP8_QUANTIZE_E5M2 src [scale-h [tensor|row|block128]]
+;;;   FP8_DEQUANTIZE_E4M3 src [scale-h [tensor|row|block128]]
+;;;   FP8_DEQUANTIZE_E5M2 src [scale-h [tensor|row|block128]]
+;;;   FP8_GEMM_CPU a b scale-a scale-b m n k [NN|NT|TN|TT [f32|bf16]]
+;;; Quantize divides by the scale (1 if omitted); dequantize multiplies by it.
+;;; Scale tensors are F32: scalar (or [1]), [rows], or [rows, ceil(cols/128)].
+;;; Row and block modes accept a vector (one row) or a row-major matrix.
+;;; GEMM scales are independently scalar or blocked, indexed by logical row of
+;;; A or logical column of B, then by the K block, regardless of storage layout.
+
+(module cpu.fp8
+  (export encode-e4m3 decode-e4m3 encode-e5m2 decode-e5m2 register-fp8-verbs!)
+  (import cpu.rt_iface :as rt)
+  (import ml.bin_codec :as bc)
+
+  ;; Round an unsigned binary significand after dropping shift low bits.
+  (def- round-rne ((sig i64) (shift i64)) -> i64
+    (requires (and (>= sig 0) (>= shift 1) (<= shift 53)))
+    (let* ((hi (fxshr sig shift))
+           (low (fx- sig (fxshl hi shift)))
+           (half (fxshl 1 (fx- shift 1))))
+      (if (or (fx> low half) (and (fx= low half) (fx= (fxand hi 1) 1)))
+        (fx+ hi 1)
+        hi)))
+
+  ;; Masked binary64 fields fit in a fixnum; narrow them for fx arithmetic.
+  (def- small-field ((bits int)) -> i64
+    (if (fixnump bits) bits 0))
+
+  ;; Round directly from binary64, avoiding an intermediate binary32 tie.
+  (def- encode-fp8 ((x f64) (e5 bool)) -> i64
+    (let* ((bits (f64->bits x))
+           (sign (if (u64= (u64-shr bits 63) 0) 0 128))
+           (exp (small-field (u64-and (u64-shr bits 52) 2047)))
+           (frac (small-field (u64-and bits 4503599627370495)))
+           (m (if e5 2 3))
+           (e (fx- exp (if e5 1008 1016)))
+           (limit (if e5 124 126))
+           (mag
+             (cond
+               ((fx= exp 2047)
+                (cond
+                  ((fx= frac 0) limit)
+                  (e5 126)
+                  (t 127)))
+               ((fx< e (fx- 0 m)) 0)
+               ((fx> e (if e5 30 16)) limit)
+               (t
+                (let* ((sig (fx+ 4503599627370496 frac))
+                       (shift (fx- 52 m))
+                       (code (if (fx< e 1)
+                               (round-rne sig (fx+ shift (fx- 1 e)))
+                               (fx+ (fxshl (fx- e 1) m) (round-rne sig shift)))))
+                  (if (fx> code limit) limit code))))))
+      (fx+ sign mag)))
+
+  ;; Widen normal codes by rebiasing the exponent; subnormals lie on a dyadic grid.
+  (def- decode-fp8 ((code i64) (e5 bool)) -> f64
+    (let* ((sign (fxshl (fxand code 128) 24))
+           (mag (fxand code 127))
+           (bits (cond
+                   ((and e5 (fx>= mag 124)) (if (fx= mag 124) 2139095040 2143289344))
+                   ((and (not e5) (fx= mag 127)) 2143289344)
+                   ((fx< mag (if e5 4 8))
+                    (f64->f32-bits (f64* (f64 mag) (if e5 0.0000152587890625 0.001953125))))
+                   (e5 (fxshl (fx+ mag 448) 21))
+                   (t (fxshl (fx+ mag 960) 20)))))
+      (f32-bits->f64 (fxor sign bits))))
+
+  ;; Encode E4M3FN with signed NaN and saturation at +/-448, including infinities.
+  (def encode-e4m3 ((x f64)) -> i64 (encode-fp8 x nil))
+
+  ;; Decode an E4M3FN byte, preserving both zero and NaN signs.
+  (def decode-e4m3 ((code i64)) -> f64 (decode-fp8 code nil))
+
+  ;; Encode E5M2 with IEEE overflow to infinity and signed canonical quiet NaN.
+  (def encode-e5m2 ((x f64)) -> i64 (encode-fp8 x t))
+
+  ;; Decode an E5M2 byte, canonicalizing NaN payloads but preserving sign.
+  (def decode-e5m2 ((code i64)) -> f64 (decode-fp8 code t))
+
+  ;; Unwrap the frozen pair result, returning the original error on failure.
+  (defmacro with-ok (binding &rest body)
+    `(let ((res# ,(cadr binding)))
+       (if (eq (car res#) 'ok) (let ((,(car binding) (cdr res#))) ,@body) res#)))
+
+  ;; Host kernels must not dereference device tensor pointers.
+  (def- host-tensor ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (if (rt/rt-is-cuda st)
+      (rt/err-val "ERR_NO_CUDA" "FP8 CPU verbs require a CPU state")
+      (with-ok (slot (rt/arg-tensor st args i name))
+        (if (rt/tensorslot-is-cuda slot)
+          (rt/err-val "ERR_NO_CUDA" "FP8 CPU verbs require host tensors")
+          (rt/ok-val slot)))))
+
+  ;; Identify the float dtypes accepted by amax and quantization.
+  (def- float-input? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-BF16))))
+
+  ;; Widen a validated F32 or BF16 host value without changing its bits.
+  (def- load-float ((ptr i64) (i i64) (bf16 bool)) -> f64 !ffi
+    (if bf16
+      (f32-bits->f64 (fxshl (ffi-read-u16 ptr (fx* i 2)) 16))
+      (ffi-read-f32 ptr (fx* i 4))))
+
+  ;; Ceiling division without adding 127 to a potentially large extent.
+  (def- blocks128 ((n i64)) -> i64
+    (requires (>= n 0))
+    (fx+ (fxshr n 7) (if (fx= (fxand n 127) 0) 0 1)))
+
+  ;; Flat group ids enumerate the scale tensor in row-major order.
+  (struct ScaleLayout (shape (list i64)) (cols i64) (groups i64) (width i64) (count i64))
+
+  ;; Share the geometry across amax, quantize, and dequantize, including tails.
+  (def- scale-layout ((src rt/TensorSlot) (mode str)) -> (pair sym any)
+    (let* ((shape (rt/tensorslot-shape src))
+           (rank (len shape))
+           (numel (rt/tensorslot-numel src)))
+      (cond
+        ((equal mode "tensor") (rt/ok-val (make-scalelayout (list) numel 1 numel 1)))
+        ((not (or (equal mode "row") (equal mode "block128")))
+         (rt/err-val "ERR_INVALID_ARG" "scale mode must be tensor, row, or block128"))
+        ((not (or (fx= rank 1) (fx= rank 2)))
+         (rt/err-val "ERR_SHAPE" "row and block128 scaling require a vector or matrix"))
+        (t
+         (let* ((rows (if (fx= rank 1) 1 (car shape)))
+                (cols (if (fx= rank 1) (car shape) (cadr shape)))
+                (blocks (blocks128 cols)))
+           (if (equal mode "row")
+             (rt/ok-val (make-scalelayout (list rows) cols 1 cols rows))
+             (rt/ok-val (make-scalelayout (list rows blocks) cols blocks 128 (fx* rows blocks)))))))))
+
+  ;; Locate a scale group's first element. Call only for a nonempty group list.
+  (def- group-start ((layout ScaleLayout) (g i64)) -> i64
+    (let ((groups (scalelayout-groups layout)))
+      (fx+ (fx* (fx/ g groups) (scalelayout-cols layout))
+           (fx* (fxmod g groups) (scalelayout-width layout)))))
+
+  ;; Bound the last block by the row end, not the end of the tensor.
+  (def- group-size ((layout ScaleLayout) (g i64)) -> i64
+    (let* ((width (scalelayout-width layout))
+           (left (fx- (scalelayout-cols layout) (fx* (fxmod g (scalelayout-groups layout)) width))))
+      (if (fx< left width) left width)))
+
+  ;; Ignore NaN/Inf for amax; their codec behavior is independent of the scale.
+  (def- amax-range ((p i64) (bf16 bool) (i i64) (end i64) (acc f64)) -> f64 !ffi
+    (if (fx= i end)
+      acc
+      (let* ((x (load-float p i bf16))
+             (mag (bits->f64 (u64-and (f64->bits x) 9223372036854775807))))
+        (amax-range p bf16 (fx+ i 1) end
+          (if (and (f64< mag (bits->f64 9218868437227405312)) (f64> mag acc)) mag acc)))))
+
+  ;; Ensure the stored scale remains positive even if amax/max rounds to zero.
+  (def- scale-from-amax ((amax f64) (e5 bool)) -> f64
+    (if (f64= amax 0.0)
+      1.0
+      (let ((scale (f64/ amax (if e5 57344.0 448.0))))
+        (if (fx= (f64->f32-bits scale) 0) (f32-bits->f64 1) scale))))
+
+  ;; Produce one dequantization multiplier per group.
+  (def- write-scales! ((dst i64) (src i64) (bf16 bool) (layout ScaleLayout) (e5 bool) (g i64)) -> i64 !ffi
+    (if (fx= g (scalelayout-count layout))
+      0
+      (let* ((start (group-start layout g))
+             (amax (amax-range src bf16 start (fx+ start (group-size layout g)) 0.0)))
+        (ffi-write-f32 dst (fx* g 4) (scale-from-amax amax e5))
+        (write-scales! dst src bf16 layout e5 (fx+ g 1)))))
+
+  ;; Validate amax options before allocating the scale tensor.
+  (def- h-amax ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (or (fx< (len args) 2) (fx> (len args) 3))
+      (rt/err-val "ERR_INVALID_ARG" "FP8_AMAX_SCALE expects src, format, and optional mode")
+      (with-ok (src (host-tensor st args 0 "src"))
+        (let* ((dt (rt/tensorslot-dtype src))
+               (fmt (cadr args))
+               (mode (if (fx= (len args) 3) (nth 2 args) "tensor")))
+          (cond
+            ((not (float-input? dt)) (rt/err-val "ERR_DTYPE" "FP8 amax expects F32 or BF16"))
+            ((not (or (equal fmt "e4m3") (equal fmt "e5m2")))
+             (rt/err-val "ERR_INVALID_ARG" "FP8 format must be e4m3 or e5m2"))
+            (t
+             (with-ok (layout (scale-layout src mode))
+               (with-ok (out (rt/rt-tensor-alloc! st (rt/DT-F32) (scalelayout-shape layout) nil))
+                 (write-scales! (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr src)
+                                (fx= dt (rt/DT-BF16)) layout (equal fmt "e5m2") 0)
+                 (rt/ok-val (rt/tensorslot-handle out))))))))))
+
+  ;; Scalar scales may be represented as rank zero or a singleton vector.
+  (def- scalar-shape? ((shape (list i64))) -> bool
+    (or (null shape) (equal shape (list 1))))
+
+  ;; Reject invalid multipliers before allocating any result.
+  (def- valid-scales? ((p i64) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n)
+      t
+      (let ((s (ffi-read-f32 p (fx* i 4))))
+        (and (f64> s 0.0) (f64< s (bits->f64 9218868437227405312))
+             (valid-scales? p (fx+ i 1) n)))))
+
+  ;; Check scale layout and dtype equally for elementwise conversion and GEMM.
+  (def- check-scale ((slot rt/TensorSlot) (shape (list i64)) (scalar bool)) -> (pair sym any) !ffi
+    (let ((actual (rt/tensorslot-shape slot))
+          (p (rt/tensorslot-host-ptr slot)))
+      (cond
+        ((not (fx= (rt/tensorslot-dtype slot) (rt/DT-F32))) (rt/err-val "ERR_DTYPE" "FP8 scales must be F32"))
+        ((not (if scalar (scalar-shape? actual) (equal actual shape))) (rt/err-val "ERR_SHAPE" "invalid FP8 scale shape"))
+        ((not (valid-scales? p 0 (rt/tensorslot-numel slot))) (rt/err-val "ERR_INVALID_ARG" "FP8 scales must be finite and positive"))
+        (t (rt/ok-val p)))))
+
+  ;; Apply a single validated multiplier across a contiguous tensor span.
+  (def- convert-range! ((dst i64) (src i64) (i i64) (end i64) (scale f64) (encode bool) (e5 bool) (bf16 bool)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (progn
+        (if encode
+          (ffi-write-u8 dst i (encode-fp8 (f64/ (load-float src i bf16) scale) e5))
+          (ffi-write-f32 dst (fx* i 4) (f64* (decode-fp8 (ffi-read-u8 src i) e5) scale)))
+        (convert-range! dst src (fx+ i 1) end scale encode e5 bf16))))
+
+  ;; Fetch each group scale once and reuse it within that group.
+  (def- convert-groups! ((dst i64) (src i64) (sc i64) (layout ScaleLayout) (encode bool) (e5 bool) (bf16 bool) (g i64)) -> i64 !ffi
+    (if (fx= g (scalelayout-count layout))
+      0
+      (let ((base (group-start layout g))
+            (scale (if (fx= sc 0) 1.0 (ffi-read-f32 sc (fx* g 4)))))
+        (convert-range! dst src base (fx+ base (group-size layout g)) scale encode e5 bf16)
+        (convert-groups! dst src sc layout encode e5 bf16 (fx+ g 1)))))
+
+  ;; Allocate the converted tensor only after all inputs have been checked.
+  (def- convert! ((st rt/RtState) (src rt/TensorSlot) (layout ScaleLayout) (scale i64) (encode bool) (e5 bool)) -> (pair sym any) !ffi
+    (with-ok (out (rt/rt-tensor-alloc! st (if encode (rt/DT-U8) (rt/DT-F32)) (rt/tensorslot-shape src) nil))
+      (convert-groups! (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr src) scale layout encode e5
+                       (fx= (rt/tensorslot-dtype src) (rt/DT-BF16)) 0)
+      (rt/ok-val (rt/tensorslot-handle out))))
+
+  ;; Parse the common quantize/dequantize protocol and preserve the input shape.
+  (def- h-convert ((st rt/RtState) (args (list str)) (encode bool) (e5 bool)) -> (pair sym any) !ffi
+    (let ((argc (len args)))
+      (if (or (fx< argc 1) (fx> argc 3))
+        (rt/err-val "ERR_INVALID_ARG" "FP8 conversion expects src and optional scale handle and mode")
+        (with-ok (src (host-tensor st args 0 "src"))
+          (let ((dt (rt/tensorslot-dtype src))
+                (mode (if (fx= argc 3) (nth 2 args) "tensor")))
+            (if (not (if encode (float-input? dt) (fx= dt (rt/DT-U8))))
+              (rt/err-val "ERR_DTYPE" (if encode "FP8 quantize expects F32 or BF16" "FP8 dequantize expects U8"))
+              (with-ok (layout (scale-layout src mode))
+                (if (fx= argc 1)
+                  (convert! st src layout 0 encode e5)
+                  (with-ok (sc (host-tensor st args 1 "scale"))
+                    (with-ok (p (check-scale sc (scalelayout-shape layout) (equal mode "tensor")))
+                      (convert! st src layout p encode e5)))))))))))
+
+  ;; Handler for E4M3FN F32/BF16 to U8.
+  (def- h-quantize-e4m3 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-convert st args t nil))
+
+  ;; Handler for E5M2 F32/BF16 to U8.
+  (def- h-quantize-e5m2 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-convert st args t t))
+
+  ;; Handler for E4M3FN U8 to F32.
+  (def- h-dequantize-e4m3 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-convert st args nil nil))
+
+  ;; Handler for E5M2 U8 to F32.
+  (def- h-dequantize-e5m2 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-convert st args nil t))
+
+  ;; Each operand reads one logical K vector using independent data and scale strides.
+  (struct GemmInput (ptr i64) (outer-step i64) (k-step i64) (scale i64) (blocks i64))
+
+  ;; Prepare the operand after validating the scale grid in logical coordinates.
+  (def- gemm-input ((src rt/TensorSlot) (sc rt/TensorSlot) (outer i64) (k i64) (k-unit bool)) -> (pair sym any) !ffi
+    (let ((scalar (scalar-shape? (rt/tensorslot-shape sc)))
+          (blocks (blocks128 k)))
+      (with-ok (p (check-scale sc (list outer blocks) scalar))
+        (rt/ok-val (make-gemminput (rt/tensorslot-host-ptr src) (if k-unit k 1) (if k-unit 1 outer)
+                                  p (if scalar 0 blocks))))))
+
+  ;; E4M3FN products and every 128-term unscaled partial sum fit exactly in F64.
+  (def- dot-range ((ap i64) (bp i64) (ai i64) (bi i64) (as i64) (bs i64) (left i64) (sum f64)) -> f64 !ffi
+    (if (fx= left 0)
+      sum
+      (let ((a (decode-fp8 (ffi-read-u8 ap ai) nil))
+            (b (decode-fp8 (ffi-read-u8 bp bi) nil)))
+        (dot-range ap bp (fx+ ai as) (fx+ bi bs) as bs (fx- left 1) (f64+ sum (f64* a b))))))
+
+  ;; Load the block multiplier (or the one tensor-wide multiplier).
+  (def- gemm-scale ((a GemmInput) (outer i64) (block i64)) -> f64 !ffi
+    (let* ((blocks (gemminput-blocks a))
+           (i (if (fx= blocks 0) 0 (fx+ (fx* outer blocks) block))))
+      (ffi-read-f32 (gemminput-scale a) (fx* i 4))))
+
+  ;; Scale each K partial separately and accumulate in ascending K-block order.
+  (def- dot-blocks ((a GemmInput) (b GemmInput) (r i64) (c i64) (k i64) (begin i64) (sum f64)) -> f64 !ffi
+    (if (fx= begin k)
+      sum
+      (let* ((as (gemminput-k-step a))
+             (bs (gemminput-k-step b))
+             (ai (fx+ (fx* r (gemminput-outer-step a)) (fx* begin as)))
+             (bi (fx+ (fx* c (gemminput-outer-step b)) (fx* begin bs)))
+             (left (fx- k begin))
+             (n (if (fx< left 128) left 128))
+             (block (fxshr begin 7))
+             (partial (dot-range (gemminput-ptr a) (gemminput-ptr b) ai bi as bs n 0.0))
+             (scale (f64* (gemm-scale a r block) (gemm-scale b c block))))
+        (dot-blocks a b r c k (fx+ begin n) (f64+ sum (f64* partial scale))))))
+
+  ;; Walk C row-major and round the widened dot once to the output dtype.
+  (def- gemm! ((dst i64) (a GemmInput) (b GemmInput) (n i64) (k i64) (ij i64) (end i64) (bf16 bool)) -> i64 !ffi
+    (if (fx= ij end)
+      0
+      (let ((v (dot-blocks a b (fx/ ij n) (fxmod ij n) k 0 0.0)))
+        (if bf16
+          (ffi-write-u16 dst (fx* ij 2) (bc/bf16-to-bits v))
+          (ffi-write-f32 dst (fx* ij 4) v))
+        (gemm! dst a b n k (fx+ ij 1) end bf16))))
+
+  ;; Check physical dimensions before the validated kernel computes any offsets.
+  (def- run-gemm ((st rt/RtState) (args (list str)) (m i64) (n i64) (k i64) (layout str) (dt i64)) -> (pair sym any) !ffi
+    (with-ok (a (host-tensor st args 0 "a"))
+      (with-ok (b (host-tensor st args 1 "b"))
+        (let* ((at (fx= (byte layout 0) 84))
+               (bt (fx= (byte layout 1) 84))
+               (ash (if at (list k m) (list m k)))
+               (bsh (if bt (list n k) (list k n))))
+          (cond
+            ((not (and (fx= (rt/tensorslot-dtype a) (rt/DT-U8)) (fx= (rt/tensorslot-dtype b) (rt/DT-U8))))
+             (rt/err-val "ERR_DTYPE" "FP8 GEMM expects U8 E4M3 inputs"))
+            ((not (and (equal (rt/tensorslot-shape a) ash) (equal (rt/tensorslot-shape b) bsh)))
+             (rt/err-val "ERR_SHAPE" "FP8 GEMM input shapes do not match dimensions and layout"))
+            (t
+             (with-ok (sa (host-tensor st args 2 "scale-a"))
+               (with-ok (sb (host-tensor st args 3 "scale-b"))
+                 (with-ok (av (gemm-input a sa m k (not at)))
+                   (with-ok (bv (gemm-input b sb n k bt))
+                     (with-ok (out (rt/rt-tensor-alloc! st dt (list m n) nil))
+                       (gemm! (rt/tensorslot-host-ptr out) av bv n k 0 (rt/tensorslot-numel out) (fx= dt (rt/DT-BF16)))
+                       (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; Parse dimensions and layout, defaulting to NN and F32.
+  (def- h-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (len args)))
+      (if (or (fx< argc 7) (fx> argc 9))
+        (rt/err-val "ERR_INVALID_ARG" "FP8_GEMM_CPU expects a, b, scale-a, scale-b, m, n, k, and optional layout and dtype")
+        (with-ok (m (rt/arg-i64 args 4 "m"))
+          (with-ok (n (rt/arg-i64 args 5 "n"))
+            (with-ok (k (rt/arg-i64 args 6 "k"))
+              (let* ((layout (if (fx>= argc 8) (nth 7 args) "NN"))
+                     (dt (if (fx= argc 9) (rt/dtype-from-str (nth 8 args)) (rt/DT-F32))))
+                (cond
+                  ((or (fx<= m 0) (fx<= n 0) (fx<= k 0))
+                   (rt/err-val "ERR_INVALID_ARG" "FP8 GEMM dimensions must be positive"))
+                  ((not (or (equal layout "NN") (equal layout "NT") (equal layout "TN") (equal layout "TT")))
+                   (rt/err-val "ERR_INVALID_ARG" "FP8 GEMM layout must be NN, NT, TN, or TT"))
+                  ((not (float-input? dt)) (rt/err-val "ERR_DTYPE" "FP8 GEMM output must be F32 or BF16"))
+                  ((or (fx< (rt/shape-numel (list m k)) 0) (fx< (rt/shape-numel (list k n)) 0)
+                       (fx< (rt/shape-numel (list m n)) 0))
+                   (rt/err-val "ERR_SHAPE" "FP8 GEMM dimensions overflow"))
+                  (t (run-gemm st args m n k layout dt))))))))))
+
+  ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
+  (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
+
+  ;; Registers a verb that refuses a poisoned session before it reads any argument.
+  (def- verb! ((reg rt/VerbRegistry) (name str) (h Handler)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register! reg name
+      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+        (if (rt/rt-poisoned? st)
+          (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+          (h st args)))))
+
+  ;; Add the six exact FP8 CPU handlers without replacing other registry entries.
+  (def register-fp8-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (verb! reg "FP8_QUANTIZE_E4M3" h-quantize-e4m3))
+           (reg (verb! reg "FP8_DEQUANTIZE_E4M3" h-dequantize-e4m3))
+           (reg (verb! reg "FP8_QUANTIZE_E5M2" h-quantize-e5m2))
+           (reg (verb! reg "FP8_DEQUANTIZE_E5M2" h-dequantize-e5m2))
+           (reg (verb! reg "FP8_AMAX_SCALE" h-amax)))
+      (verb! reg "FP8_GEMM_CPU" h-gemm))))

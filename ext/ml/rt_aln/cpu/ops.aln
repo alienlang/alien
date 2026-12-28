@@ -1,0 +1,1688 @@
+;;; Portable CPU tensor operations over the runtime tensor table. Handles are decimal strings, shapes and
+;;; integer lists are comma separated ("scalar" is rank 0), and a scalar value is a decimal, inf, nan, or a
+;;; float's own bits in fixed-width hex. Success returns the new handle; SPLIT returns a list of handles.
+;;;
+;;; Creation:   ZEROS dt shape | ONES dt shape | FULL dt shape v | FILL dt n v | ARANGE dt n
+;;;             ARANGE dt start stop [step] | LINSPACE dt start stop n | EYE dt n [m]
+;;;             RAND dt shape seed | RANDN dt shape seed | FILL_RAND dt n seed scale | CLONE x | CAST dt x
+;;; Unary:      NEG ABS EXP LOG SQRT RSQRT SIN COS TANH RELU SIGMOID SILU GELU x | EW_UNARY op x
+;;;             CLAMP x lo hi (either bound may be none)
+;;; Binary:     ADD SUB MUL DIV POW MAXIMUM MINIMUM EQ NE LT LE GT GE a b (broadcasting)
+;;;             <OP>_SCALAR a v | EW_BINARY op a b (equal element counts, or one single element)
+;;; Ternary:    WHERE cond a b (broadcasting) | EW_TERNARY where cond a b (equal element counts, or one element)
+;;; Reductions: SUM PROD MAX MIN MEAN ARGMAX ARGMIN x [axis|all [keepdim]]
+;;;             VAR x [axis|all [keepdim [correction=1]]] | NORM x [axis|all [keepdim [p=2]]]
+;;;             REDUCE_AXIS sum|max x outer axis-len inner
+;;; Shape:      RESHAPE x shape | TRANSPOSE x [d0 d1] | PERMUTE x dims | SLICE x axis start stop [step]
+;;;             CAT axis x.. (or CONCAT) | STACK axis x.. | SPLIT x axis size|sizes
+;;;             CONCAT2 a b rows a-cols b-cols
+;;;             COPY_STRIDED x rank in-off shape in-strides out-n out-off out-strides
+;;; Indexing:   INDEX_SELECT x axis idx | EMBEDDING table idx | GATHER table idx rows cols
+;;;             SCATTER_ADD rows cols idx src | GATHER_AXIS x axis idx | SCATTER_ADD_AXIS x axis idx src
+;;;
+;;; Integers wrap modulo their width, division truncates, and float to integer conversion saturates (NaN is 0).
+;;; Float reductions accumulate in f64 and round once, so results do not depend on the host's vector width.
+;;; Failures carry ERR_PARSE, BAD_ARG, BAD_OP, BAD_DTYPE, SHAPE_MISMATCH, OOB or DIV_ZERO, or a code from the
+;;; argument and allocation helpers of cpu.rt_iface, and leave no tensor behind.
+
+(module cpu.ops
+  (import cpu.rt_iface :as rt)
+  (import macros :as m)
+  (import ml.math_pure :as mp)
+  (import ml.philox :as ph)
+  (import str :as s)
+  (export register-ops-verbs!)
+
+  ;; ---- Scalars: one load and one store per element class, over every dtype ----
+
+  ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
+  (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
+
+  ;; Narrows an already masked u64 to a fixnum.
+  (defmacro u64->fx (v) `(let ((v# ,v)) (if (fixnump v#) v# 0)))
+
+  ;; Fails a verb with a structured error.
+  (defmacro fail (code &rest msg) `(rt/err-val ,code (cat ,@msg)))
+
+  ;; The four float dtypes; every other one holds integers.
+  (def- float-dt? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)) (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))))
+
+  ;; True only for NaN.
+  (def- nan? ((x f64)) -> bool (not (f64= x x)))
+
+  ;; The canonical quiet NaN, whatever payload an operand carried.
+  (def- quiet-nan () -> f64 (bits->f64 9221120237041090560))
+
+  ;; Magnitude, with +0.0 for both zeros.
+  (def- fabs ((x f64)) -> f64 (if (f64> x 0.0) x (f64- 0.0 x)))
+
+  ;; Exact 2^k for a normal exponent.
+  (def- pow2 ((k i64)) -> f64 (bits->f64 (u64-shl (fx+ k 1023) 52)))
+
+  ;; Rounds once, ties to even, to a 16-bit format with mbits of fraction, minimum exponent emin and infinity
+  ;; encoding inf. A rounding carry moves into the exponent field by itself; NaNs keep their top payload bits.
+  (def- f64->half ((x f64) (mbits i64) (emin i64) (inf i64)) -> i64
+    (let* ((hi (u64->fx (u64-shr (f64->bits x) 32)))
+           (sign (fxshl (fxshr hi 31) 15))
+           (e (fx- (fxand (fxshr hi 20) 2047) 1023)))
+      (cond
+        ((nan? x)
+         (fxor (fxor sign inf) (fxor (fxshl 1 (fx- mbits 1)) (fxshr (fxand hi 1048575) (fx- 20 mbits)))))
+        ((fx= e 1024) (fxor sign inf))
+        (t (let* ((ex (if (fx< e emin) emin e))
+                  (scaled (f64* (fabs x) (pow2 (fx- mbits ex))))
+                  (r (f64->int (f64- (f64+ scaled 4503599627370496.0) 4503599627370496.0)))
+                  (bits (fx+ r (fxshl (fx- ex emin) mbits))))
+             (fxor sign (if (fx> bits inf) inf bits)))))))
+
+  ;; Truncates toward zero into [lo, hi], given as floats and as integers; NaN becomes 0.
+  (def- saturate ((x f64) (flo f64) (fhi f64) (lo int) (hi int)) -> int
+    (cond
+      ((nan? x) 0)
+      ((not (f64< x fhi)) hi)
+      ((not (f64> x flo)) lo)
+      ((f64< x 9223372036854775808.0) (f64->int x))
+      (t (+ (f64->int (f64- x 9223372036854775808.0)) 9223372036854775808))))
+
+  ;; Signed 64-bit saturation.
+  (def- f64->i64 ((x f64)) -> int
+    (saturate x -9223372036854775808.0 9223372036854775808.0 -9223372036854775808 9223372036854775807))
+
+  ;; Unsigned 64-bit saturation.
+  (def- f64->u64 ((x f64)) -> int (saturate x 0.0 18446744073709551616.0 0 18446744073709551615))
+
+  ;; The exact value of an integer element. Booleans read as 0 or 1 whatever byte is stored.
+  (def- load-i ((dt i64) (p i64)) -> int !ffi
+    (cond
+      ((fx= dt (rt/DT-I64)) (ffi-read-i64 p 0))
+      ((fx= dt (rt/DT-I32)) (ffi-read-i32 p 0))
+      ((fx= dt (rt/DT-U8)) (ffi-read-u8 p 0))
+      ((fx= dt (rt/DT-BOOL)) (if (fx= (ffi-read-u8 p 0) 0) 0 1))
+      ((fx= dt (rt/DT-U32)) (ffi-read-u32 p 0))
+      (t (ffi-read-u64 p 0))))
+
+  ;; An element of any dtype as f64: exact except for 64-bit integers beyond 2^53, which round to even.
+  (def- load-f ((dt i64) (p i64)) -> f64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (ffi-read-f32 p 0))
+      ((fx= dt (rt/DT-F64)) (ffi-read-f64 p 0))
+      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 p 0) 16)))
+      ((fx= dt (rt/DT-F16)) (f16-bits->f32 (ffi-read-u16 p 0)))
+      (t (f64 (load-i dt p)))))
+
+  ;; The low bits of an exact integer selected by a mask below 2^60.
+  (def- low-bits ((v int) (mask i64)) -> i64
+    (if (fixnump v) (fxand v mask) (u64->fx (u64-and v mask))))
+
+  ;; Stores an f64 into any dtype with a single rounding or a saturating truncation.
+  (def- store-f! ((dt i64) (p i64) (x f64)) -> i64 !ffi
+    (progn
+      (cond
+        ((fx= dt (rt/DT-F32)) (ffi-write-f32 p 0 x))
+        ((fx= dt (rt/DT-F64)) (ffi-write-f64 p 0 x))
+        ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p 0 (f64->half x 7 -126 32640)))
+        ((fx= dt (rt/DT-F16)) (ffi-write-u16 p 0 (f64->half x 10 -14 31744)))
+        ((fx= dt (rt/DT-I64)) (ffi-write-i64 p 0 (f64->i64 x)))
+        ((fx= dt (rt/DT-U64)) (ffi-write-u64 p 0 (f64->u64 x)))
+        ((fx= dt (rt/DT-I32))
+         (ffi-write-i32 p 0 (saturate x -2147483648.0 2147483647.0 -2147483648 2147483647)))
+        ((fx= dt (rt/DT-U32)) (ffi-write-i32 p 0 (saturate x 0.0 4294967295.0 0 4294967295)))
+        ((fx= dt (rt/DT-U8)) (ffi-write-u8 p 0 (saturate x 0.0 255.0 0 255)))
+        (t (ffi-write-u8 p 0 (if (f64= x 0.0) 0 1))))
+      0))
+
+  ;; Stores an exact integer into any dtype: modulo the width for integers, rounded once for f32 and f64.
+  (def- store-i! ((dt i64) (p i64) (v int)) -> i64 !ffi
+    (progn
+      (cond
+        ((fx= dt (rt/DT-I64)) (ffi-write-i64 p 0 (if (fixnump v) v (u64->i64 v))))
+        ((or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-U32))) (ffi-write-i32 p 0 (low-bits v 4294967295)))
+        ((fx= dt (rt/DT-U8)) (ffi-write-u8 p 0 (low-bits v 255)))
+        ((fx= dt (rt/DT-BOOL)) (ffi-write-u8 p 0 (if (= v 0) 0 1)))
+        ((fx= dt (rt/DT-U64)) (ffi-write-u64 p 0 (u64 v)))
+        ((fx= dt (rt/DT-F32)) (ffi-write-f32 p 0 v))
+        (t (store-f! dt p (f64 v))))
+      0))
+
+  ;; Stores a parsed scalar, which is an f64 for float dtypes and an exact integer otherwise.
+  (def- store-num! ((dt i64) (p i64) (v num)) -> i64 !ffi
+    (if (f64p v) (store-f! dt p v) (store-i! dt p v)))
+
+  ;; Zero test used by WHERE and by the integer division check; NaN is not zero.
+  (def- zero-at? ((dt i64) (p i64)) -> bool !ffi
+    (if (float-dt? dt) (f64= (load-f dt p) 0.0) (= (load-i dt p) 0)))
+
+  ;; Moves n bytes, avoiding a foreign call for one element. The f64 move is bit preserving and never boxes.
+  (def- copy-bytes! ((d i64) (s i64) (n i64)) -> i64 !ffi
+    (progn
+      (cond
+        ((fx= n 4) (ffi-write-i32 d 0 (ffi-read-u32 s 0)))
+        ((fx= n 8) (ffi-write-f64 d 0 (ffi-read-f64 s 0)))
+        ((fx= n 2) (ffi-write-u16 d 0 (ffi-read-u16 s 0)))
+        ((fx= n 1) (ffi-write-u8 d 0 (ffi-read-u8 s 0)))
+        (t (rt/rt-memcpy d s n)))
+      0))
+
+  ;; ---- Loop generators: each kernel becomes an f32, an f64 and an any-dtype loop ----
+
+  ;; Named element accesses: macro output may call these but not the foreign memory builtins themselves.
+  (def- f32@ ((p i64)) -> f64 !ffi (ffi-read-f32 p 0))
+  (def- f64@ ((p i64)) -> f64 !ffi (ffi-read-f64 p 0))
+  (def- f32! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p 0 v) 0))
+  (def- f64! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p 0 v) 0))
+  (def- flag! ((p i64) (v bool)) -> i64 !ffi (progn (ffi-write-u8 p 0 (if v 1 0)) 0))
+
+  ;; Reads an operand in the loop's own representation.
+  (defmacro kind-load (kind dt p)
+    (cond ((eq kind 'f32) `(f32@ ,p)) ((eq kind 'f64) `(f64@ ,p)) (t `(load-f ,dt ,p))))
+
+  ;; Writes a result in the loop's own representation; bool results are bytes in every loop.
+  (defmacro kind-store (kind dt p v)
+    (cond ((eq kind 'bool) `(flag! ,p ,v))
+          ((eq kind 'f32) `(f32! ,p ,v))
+          ((eq kind 'f64) `(f64! ,p ,v))
+          (t `(store-f! ,dt ,p ,v))))
+
+  ;; Macro-time name builder.
+  (def- join-sym (prefix v) (sym (cat prefix (str v))))
+
+  ;; Macro-time: the names of a typed parameter list.
+  (def- param-names (ps) (if (null ps) nil (cons (car (car ps)) (param-names (cdr ps)))))
+
+  ;; Macro-time: a pointer and a byte stride parameter for each operand.
+  (def- operand-params (vs)
+    (if (null vs) nil
+      (cons (list (join-sym "p-" (car vs)) 'i64)
+            (cons (list (join-sym "s-" (car vs)) 'i64) (operand-params (cdr vs))))))
+
+  ;; Macro-time: the operand arguments of the next iteration, each pointer advanced by its stride.
+  (def- operand-steps (vs)
+    (if (null vs) nil
+      (let ((p (join-sym "p-" (car vs))) (s (join-sym "s-" (car vs))))
+        (cons (list 'fx+ p s) (cons s (operand-steps (cdr vs)))))))
+
+  ;; Macro-time: let bindings from each operand to its element.
+  (def- operand-loads (vs kind)
+    (if (null vs) nil
+      (cons (list (car vs) (list 'kind-load kind 'dt (join-sym "p-" (car vs))))
+            (operand-loads (cdr vs) kind))))
+
+  ;; Macro-time: the dispatcher shared by both generators, picking the loop for dt.
+  (def- dispatcher (name sig ret)
+    (let ((call (lambda (kind) (cons (join-sym (cat (str name) "-") kind) (param-names sig)))))
+      `(def- ,name ,sig -> ,ret !ffi
+         (cond
+           ((fx= dt (rt/DT-F32)) ,(call 'f32))
+           ((fx= dt (rt/DT-F64)) ,(call 'f64))
+           (t ,(call 'any))))))
+
+  ;; Defines (name dt w n o [p-in s-in].. extra..), storing expr over n elements. w is the output width; each
+  ;; input is a pointer and a byte stride, bound to its element inside expr. out is float or bool.
+  (defmacro def-map (name ins extra out expr)
+    (let* ((sig (append '((dt i64) (w i64) (n i64) (o i64)) (append (operand-params ins) extra)))
+           (loop (lambda (kind)
+                   (let ((nm (join-sym (cat (str name) "-") kind)))
+                     `(def- ,nm ,sig -> i64 !ffi
+                        (if (fx<= n 0) 0
+                          (let ,(operand-loads ins kind)
+                            (kind-store ,(if (eq out 'bool) 'bool kind) dt o ,expr)
+                            (,nm dt w (fx- n 1) (fx+ o w) ,@(operand-steps ins) ,@(param-names extra)))))))))
+      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'any) ,(dispatcher name sig 'i64))))
+
+  ;; Defines (name dt p stride n acc extra..) -> f64, folding expr over acc and the element x.
+  (defmacro def-fold (name extra expr)
+    (let* ((sig (append '((dt i64) (p i64) (stride i64) (n i64) (acc f64)) extra))
+           (loop (lambda (kind)
+                   (let ((nm (join-sym (cat (str name) "-") kind)))
+                     `(def- ,nm ,sig -> f64 !ffi
+                        (if (fx<= n 0) acc
+                          (,nm dt (fx+ p stride) stride (fx- n 1)
+                            (let ((x (kind-load ,kind dt p))) ,expr) ,@(param-names extra))))))))
+      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'any) ,(dispatcher name sig 'f64))))
+
+  ;; ---- Float kernels ----
+
+  ;; Larger operand: NaN if either is NaN, and +0.0 above -0.0.
+  (def- fmax ((x f64) (y f64)) -> f64
+    (cond
+      ((or (nan? x) (nan? y)) (quiet-nan))
+      ((f64> y x) y)
+      ((and (f64= x 0.0) (f64= y 0.0)) (f64+ x y))
+      (t x)))
+
+  ;; Smaller operand: NaN if either is NaN, and -0.0 below +0.0.
+  (def- fmin ((x f64) (y f64)) -> f64
+    (f64* -1.0 (fmax (f64* -1.0 x) (f64* -1.0 y))))
+
+  ;; max(x, 0) with +0.0 for every x <= 0 and NaN passed through.
+  (def- relu ((x f64)) -> f64 (if (or (f64> x 0.0) (nan? x)) x 0.0))
+
+  ;; Unary maps. The f32 loop computes in f64 and rounds once, except RSQRT, which also rounds its root.
+  (def-map map-exp (x) () float (mp/exp x))
+  (def-map map-log (x) () float (mp/log x))
+  (def-map map-sqrt (x) () float (f64sqrt x))
+  (def-map map-rsqrt (x) () float (f64/ 1.0 (if (fx= dt (rt/DT-F32)) (f32-round (f64sqrt x)) (f64sqrt x))))
+  (def-map map-sin (x) () float (mp/sin x))
+  (def-map map-cos (x) () float (mp/cos x))
+  (def-map map-tanh (x) () float (mp/tanh x))
+  (def-map map-relu (x) () float (relu x))
+  (def-map map-sigmoid (x) () float (mp/sigmoid x))
+  (def-map map-silu (x) () float (mp/silu x))
+  (def-map map-gelu (x) () float (mp/gelu-exact x))
+  (def-map map-clamp (x) ((lo f64) (hi f64)) float (let ((y (if (f64< x lo) lo x))) (if (f64> y hi) hi y)))
+
+  ;; Binary maps and quiet IEEE comparisons.
+  (def-map map-add (x y) () float (f64+ x y))
+  (def-map map-sub (x y) () float (f64- x y))
+  (def-map map-mul (x y) () float (f64* x y))
+  (def-map map-div (x y) () float (f64/ x y))
+  (def-map map-pow (x y) () float (mp/pow x y))
+  (def-map map-max (x y) () float (fmax x y))
+  (def-map map-min (x y) () float (fmin x y))
+  (def-map map-eq (x y) () bool (f64= x y))
+  (def-map map-ne (x y) () bool (not (f64= x y)))
+  (def-map map-lt (x y) () bool (f64< x y))
+  (def-map map-le (x y) () bool (or (f64< x y) (f64= x y)))
+  (def-map map-gt (x y) () bool (f64> x y))
+  (def-map map-ge (x y) () bool (or (f64> x y) (f64= x y)))
+
+  ;; Reduction folds, all accumulating in f64.
+  (def-fold fold-sum () (f64+ acc x))
+  (def-fold fold-prod () (f64* acc x))
+  (def-fold fold-max () (fmax acc x))
+  (def-fold fold-min () (fmin acc x))
+  (def-fold fold-sqdev ((mu f64)) (let ((d (f64- x mu))) (f64+ acc (f64* d d))))
+  (def-fold fold-abs-sum () (f64+ acc (fabs x)))
+  (def-fold fold-abs-max () (fmax acc (fabs x)))
+  (def-fold fold-abs-pow ((q f64)) (f64+ acc (mp/pow (fabs x) q)))
+  (def-fold fold-nonzero () (if (f64= x 0.0) acc (f64+ acc 1.0)))
+
+  ;; ---- Row kernels: one contiguous or broadcast row, dispatched once per row ----
+
+  ;; Applies a float unary op, reading other dtypes through f64 and storing back in the same dtype.
+  (def- unary-row! ((op sym) (dt i64) (w i64) (n i64) (o i64) (p i64)) -> i64 !ffi
+    (case op
+      (exp (map-exp dt w n o p w))
+      (log (map-log dt w n o p w))
+      (sqrt (map-sqrt dt w n o p w))
+      (rsqrt (map-rsqrt dt w n o p w))
+      (sin (map-sin dt w n o p w))
+      (cos (map-cos dt w n o p w))
+      (tanh (map-tanh dt w n o p w))
+      (relu (map-relu dt w n o p w))
+      (sigmoid (map-sigmoid dt w n o p w))
+      (silu (map-silu dt w n o p w))
+      (else (map-gelu dt w n o p w))))
+
+  ;; NEG, ABS and RELU of an exact integer.
+  (def- int-unary ((op sym) (x int)) -> int
+    (case op
+      (neg (- 0 x))
+      (abs (if (< x 0) (- 0 x) x))
+      (else (if (< x 0) 0 x))))
+
+  ;; Integer NEG, ABS and RELU without a lossy trip through f64.
+  (def- int-unary-row! ((op sym) (dt i64) (w i64) (n i64) (o i64) (p i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (progn
+        (store-i! dt o (int-unary op (load-i dt p)))
+        (int-unary-row! op dt w (fx- n 1) (fx+ o w) (fx+ p w)))))
+
+  ;; Flips or clears the sign bit, held by the last byte of each float, so NaNs and zeros behave as IEEE asks.
+  (def- sign-row! ((flip bool) (w i64) (n i64) (last i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((b (ffi-read-u8 last 0)))
+        (ffi-write-u8 last 0 (if flip (fxxor b 128) (fxand b 127)))
+        (sign-row! flip w (fx- n 1) (fx+ last w)))))
+
+  ;; Applies a float binary op or comparison to one row; w is the output width.
+  (def- float-binary-row! ((op sym) (dt i64) (w i64) (n i64) (o i64) (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
+    (case op
+      (add (map-add dt w n o a sa b sb))
+      (sub (map-sub dt w n o a sa b sb))
+      (mul (map-mul dt w n o a sa b sb))
+      (div (map-div dt w n o a sa b sb))
+      (pow (map-pow dt w n o a sa b sb))
+      (max (map-max dt w n o a sa b sb))
+      (min (map-min dt w n o a sa b sb))
+      (eq (map-eq dt w n o a sa b sb))
+      (ne (map-ne dt w n o a sa b sb))
+      (lt (map-lt dt w n o a sa b sb))
+      (le (map-le dt w n o a sa b sb))
+      (gt (map-gt dt w n o a sa b sb))
+      (else (map-ge dt w n o a sa b sb))))
+
+  ;; Exact quotient truncated toward zero, unlike the flooring built-in; y is not 0.
+  (def- quotient ((x int) (y int)) -> int
+    (let ((q (/ (if (< x 0) (- 0 x) x) (if (< y 0) (- 0 y) y))))
+      (if (eq (< x 0) (< y 0)) q (- 0 q))))
+
+  ;; An exact integer result; the store wraps it. POW goes through f64 and saturates at 64 bits.
+  (def- int-binary ((op sym) (dt i64) (x int) (y int)) -> int
+    (case op
+      (add (+ x y))
+      (sub (- x y))
+      (mul (* x y))
+      (div (quotient x y))
+      (pow (let ((r (mp/pow (f64 x) (f64 y))))
+             (if (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64))) (f64->i64 r) (f64->u64 r))))
+      (max (if (< x y) y x))
+      (else (if (< y x) y x))))
+
+  ;; Exact integer comparison.
+  (def- int-compare ((op sym) (x int) (y int)) -> bool
+    (case op
+      (eq (= x y))
+      (ne (not (= x y)))
+      (lt (< x y))
+      (le (<= x y))
+      (gt (> x y))
+      (else (>= x y))))
+
+  ;; Applies an integer binary op or comparison to one row.
+  (def- int-binary-row! ((op sym) (cmp bool) (dt i64) (w i64) (n i64) (o i64)
+                         (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((x (load-i dt a)) (y (load-i dt b)))
+        (if cmp
+          (ffi-write-u8 o 0 (if (int-compare op x y) 1 0))
+          (store-i! dt o (int-binary op dt x y)))
+        (int-binary-row! op cmp dt w (fx- n 1) (fx+ o w) (fx+ a sa) sa (fx+ b sb) sb))))
+
+  ;; Copies n elements of w bytes, as one block when both sides are contiguous.
+  (def- copy-row! ((w i64) (n i64) (o i64) (so i64) (p i64) (sp i64)) -> i64 !ffi
+    (cond
+      ((fx<= n 0) 0)
+      ((and (fx= so w) (fx= sp w)) (copy-bytes! o p (fx* n w)))
+      (t (copy-bytes! o p w)
+         (copy-row! w (fx- n 1) (fx+ o so) so (fx+ p sp) sp))))
+
+  ;; ---- Strided iteration over up to three inputs and one output ----
+
+  ;; One loop level: its extent and the byte stride of each operand.
+  (struct Dim (n i64) (a i64) (b i64) (c i64) (o i64))
+
+  ;; Runs a kernel on one innermost row given its level and four base pointers.
+  (type RowFn (fn (Dim i64 i64 i64 i64) i64 !ffi))
+
+  ;; Pairs each extent with its operand strides, outermost first.
+  (def- zip-dims ((shape (list i64)) (as (list i64)) (bs (list i64)) (cs (list i64)) (os (list i64))) -> (list Dim)
+    (if (null shape) nil
+      (cons (make-dim (car shape) (car as) (car bs) (car cs) (car os))
+            (zip-dims (cdr shape) (cdr as) (cdr bs) (cdr cs) (cdr os)))))
+
+  ;; True when stepping d once equals stepping e through its whole extent, for every operand.
+  (def- mergeable? ((d Dim) (e Dim)) -> bool
+    (let ((n (dim-n e)))
+      (and (fx= (dim-a d) (fx* n (dim-a e))) (fx= (dim-b d) (fx* n (dim-b e)))
+           (fx= (dim-c d) (fx* n (dim-c e))) (fx= (dim-o d) (fx* n (dim-o e))))))
+
+  ;; Drops unit levels and fuses contiguous ones, so rows are as long as the layout allows. Depth is the rank.
+  (def- merge-dims ((ds (list Dim))) -> (list Dim)
+    (if (or (null ds) (null (cdr ds))) ds
+      (let* ((d (car ds)) (rest (merge-dims (cdr ds))) (e (car rest)))
+        (cond
+          ((fx= (dim-n d) 1) rest)
+          ((fx= (dim-n e) 1) (cons d (cdr rest)))
+          ((mergeable? d e) (cons (dim-with-n e (fx* (dim-n d) (dim-n e))) (cdr rest)))
+          (t (cons d rest))))))
+
+  ;; Steps the outermost level k times, running the levels below it.
+  (def- walk-level! ((k i64) (d Dim) (rest (list Dim)) (a i64) (b i64) (c i64) (o i64) (f RowFn)) -> i64 !ffi
+    (if (fx<= k 0) 0
+      (progn
+        (if (null (cdr rest)) (f (car rest) a b c o)
+          (walk-level! (dim-n (car rest)) (car rest) (cdr rest) a b c o f))
+        (walk-level! (fx- k 1) d rest (fx+ a (dim-a d)) (fx+ b (dim-b d)) (fx+ c (dim-c d)) (fx+ o (dim-o d)) f))))
+
+  ;; Visits every row of the strided space once; an empty space visits nothing. An input the kernel ignores
+  ;; repeats the strides of one it reads, which keeps the levels as mergeable.
+  (def- walk! ((shape (list i64)) (as (list i64)) (bs (list i64)) (cs (list i64)) (os (list i64))
+               (a i64) (b i64) (c i64) (o i64) (f RowFn)) -> i64 !ffi
+    (let ((ds (merge-dims (zip-dims shape as bs cs os))))
+      (cond
+        ((fx= (rt/shape-numel shape) 0) 0)
+        ((null ds) (f (make-dim 1 0 0 0 0) a b c o))
+        ((null (cdr ds)) (f (car ds) a b c o))
+        (t (walk-level! (dim-n (car ds)) (car ds) (cdr ds) a b c o f)))))
+
+  ;; ---- Shapes ----
+
+  ;; Prepends n copies of v.
+  (def- pad ((n i64) (v i64) (xs (list i64))) -> (list i64)
+    (if (fx<= n 0) xs (pad (fx- n 1) v (cons v xs))))
+
+  ;; Row-major byte strides for elements of w bytes.
+  (def- strides ((shape (list i64)) (w i64)) -> (list i64)
+    (if (null shape) nil
+      (cons (fx* w (rt/shape-numel (cdr shape))) (strides (cdr shape) w))))
+
+  ;; Zeroes the stride of every extent of 1.
+  (def- still-units ((shape (list i64)) (ss (list i64))) -> (list i64)
+    (if (null shape) nil
+      (cons (if (fx= (car shape) 1) 0 (car ss)) (still-units (cdr shape) (cdr ss)))))
+
+  ;; Row-major byte strides with 0 wherever an extent of 1 is stretched, aligned to the right of rank levels.
+  (def- broadcast-strides ((shape (list i64)) (w i64) (rank i64)) -> (list i64)
+    (pad (fx- rank (length shape)) 0 (still-units shape (strides shape w))))
+
+  ;; Joins two reversed shapes under right-aligned broadcasting, or gives -1 as an extent on a mismatch.
+  (def- join-reversed ((xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((and (null xs) (null ys)) acc)
+      ((null xs) (join-reversed nil (cdr ys) (cons (car ys) acc)))
+      ((null ys) (join-reversed (cdr xs) nil (cons (car xs) acc)))
+      (t (let ((x (car xs)) (y (car ys)))
+           (join-reversed (cdr xs) (cdr ys)
+                          (cons (cond ((fx= x y) x) ((fx= x 1) y) ((fx= y 1) x) (t -1)) acc))))))
+
+  ;; The broadcast of two shapes.
+  (def- broadcast-shape ((xs (list i64)) (ys (list i64))) -> (pair sym any)
+    (let ((r (join-reversed (reverse xs) (reverse ys) nil)))
+      (if (member -1 r)
+        (fail "SHAPE_MISMATCH" "cannot broadcast " (format-sexp xs) " with " (format-sexp ys))
+        (rt/ok-val r))))
+
+  ;; The first n entries.
+  (def- take ((n i64) (xs (list i64))) -> (list i64)
+    (if (fx<= n 0) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+
+  ;; All but the first n entries.
+  (def- drop ((n i64) (xs (list i64))) -> (list i64)
+    (if (fx<= n 0) xs (drop (fx- n 1) (cdr xs))))
+
+  ;; Entry i replaced by the entries of v, which may be none, one or several.
+  (def- splice ((xs (list i64)) (i i64) (v (list i64))) -> (list i64)
+    (append (take i xs) (append v (drop (fx+ i 1) xs))))
+
+  ;; Element count before an axis, its extent, and the element count after it.
+  (def- around ((shape (list i64)) (axis i64)) -> (values i64 i64 i64)
+    (values (rt/shape-numel (take axis shape)) (nth axis shape) (rt/shape-numel (drop (fx+ axis 1) shape))))
+
+  ;; ---- Arguments ----
+
+  ;; Element width of a tensor in bytes.
+  (def- width ((x rt/TensorSlot)) -> i64 (rt/dtype-size (rt/tensorslot-dtype x)))
+
+  ;; Reads an optional argument, or gives its default when absent.
+  (defmacro opt-arg (args i default form) `(if (fx> (length ,args) ,i) ,form (rt/ok-val ,default)))
+
+  ;; Allocates an output tensor, runs body to fill it, and answers with its handle.
+  (defmacro with-out (binding &rest body)
+    `(m/let-ok ((,(car binding) (rt/rt-tensor-alloc! ,@(cdr binding) nil)))
+       ,@body
+       (rt/ok-val (rt/tensorslot-handle ,(car binding)))))
+
+  ;; Parses a comma-separated integer list; unlike a shape it may hold negative entries.
+  (def- parse-ints ((toks (list str)) (name str) (acc (list i64))) -> (pair sym any)
+    (if (null toks) (rt/ok-val (reverse acc))
+      (let ((v (s/parse-int-strict (car toks))))
+        (if (fixnump v) (parse-ints (cdr toks) name (cons v acc))
+          (fail "ERR_PARSE" "invalid integer list for " name)))))
+
+  ;; An integer list argument of at most 4096 entries, the same bound as the pieces of a split.
+  (def- ints-arg ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (m/let-ok ((tok (rt/arg-str args i name)))
+      (if (or (equal tok "") (equal tok "scalar")) (rt/ok-val nil)
+        (let ((toks (s/split-char tok ",")))
+          (if (fx> (length toks) 4096) (fail "ERR_PARSE" "too many entries in " name) (parse-ints toks name nil))))))
+
+  ;; A non-negative count argument.
+  (def- count-arg ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (m/let-ok ((v (rt/arg-i64 args i name)))
+      (if (fx< v 0) (fail "BAD_ARG" name " must not be negative") (rt/ok-val v))))
+
+  ;; A 0 or 1 argument.
+  (def- flag-arg ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (m/let-ok ((v (rt/arg-i64 args i name)))
+      (if (or (fx= v 0) (fx= v 1)) (rt/ok-val (fx= v 1)) (fail "BAD_ARG" name " must be 0 or 1"))))
+
+  ;; Counts an axis from the end when negative.
+  (def- resolve-axis ((axis i64) (rank i64)) -> (pair sym any)
+    (let ((a (if (fx< axis 0) (fx+ axis rank) axis)))
+      (if (and (fx>= a 0) (fx< a rank)) (rt/ok-val a)
+        (fail "BAD_ARG" "axis " (str axis) " is out of range for rank " (str rank)))))
+
+  ;; An axis argument of a tensor with the given rank.
+  (def- axis-arg ((args (list str)) (i i64) (rank i64)) -> (pair sym any)
+    (m/let-ok ((axis (rt/arg-i64 args i "axis"))) (resolve-axis axis rank)))
+
+  ;; Reads the tensors named by args[i..].
+  (def- tensor-args ((st rt/RtState) (args (list str)) (i i64) (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (if (fx>= i (length args)) (rt/ok-val (reverse acc))
+      (m/let-ok ((x (rt/arg-tensor st args i "x")))
+        (tensor-args st args (fx+ i 1) (cons x acc)))))
+
+  ;; An index tensor; only signed integer dtypes can index.
+  (def- index-arg ((st rt/RtState) (args (list str)) (i i64)) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args i "idx")))
+      (let ((dt (rt/tensorslot-dtype x)))
+        (if (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64))) (rt/ok-val x)
+          (fail "BAD_ARG" "index tensor must be i32 or i64, got " (rt/dtype-to-str dt))))))
+
+  ;; A float dtype argument.
+  (def- float-dtype-arg ((args (list str)) (i i64)) -> (pair sym any)
+    (m/let-ok ((dt (rt/arg-dtype args i "dtype")))
+      (if (float-dt? dt) (rt/ok-val dt) (fail "BAD_DTYPE" "expected a float dtype, got " (rt/dtype-to-str dt)))))
+
+  ;; Index of the first byte at or after i that is not a decimal digit.
+  (def- skip-digits ((tok str) (i i64)) -> i64
+    (if (and (fx< i (len tok)) (fx>= (byte tok i) 48) (fx<= (byte tok i) 57)) (skip-digits tok (fx+ i 1)) i))
+
+  ;; Index after an optional sign at i.
+  (def- skip-sign ((tok str) (i i64)) -> i64
+    (if (and (fx< i (len tok)) (or (fx= (byte tok i) 43) (fx= (byte tok i) 45))) (fx+ i 1) i))
+
+  ;; True when tok[i..] is a complete exponent, or empty.
+  (def- exponent-tail? ((tok str) (i i64)) -> bool
+    (if (fx= i (len tok)) t
+      (let ((d (skip-sign tok (fx+ i 1))))
+        (and (or (fx= (byte tok i) 101) (fx= (byte tok i) 69))
+             (fx> (skip-digits tok d) d) (fx= (skip-digits tok d) (len tok))))))
+
+  ;; True for a complete decimal float: digits on at least one side of the point, then an optional exponent.
+  (def- decimal? ((tok str)) -> bool
+    (let* ((a (skip-sign tok 0))
+           (b (skip-digits tok a))
+           (dot (and (fx< b (len tok)) (fx= (byte tok b) 46)))
+           (e (if dot (skip-digits tok (fx+ b 1)) b))
+           (digits (fx- (fx- e a) (if dot 1 0))))
+      (and (fx> digits 0) (exponent-tail? tok e))))
+
+  ;; Value of the hex digits tok[i..], or nil.
+  (def- hex-value ((tok str) (i i64) (acc int)) -> (? int)
+    (if (fx>= i (len tok)) acc
+      (let* ((c (byte tok i))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                      (t -1))))
+        (if (fx< d 0) nil (hex-value tok (fx+ i 1) (+ (* acc 16) d))))))
+
+  ;; Decodes the bits of a float dtype.
+  (def- bits->float ((dt i64) (bits int)) -> f64
+    (cond
+      ((fx= dt (rt/DT-F64)) (bits->f64 bits))
+      ((fx= dt (rt/DT-F32)) (f32-bits->f64 bits))
+      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (* bits 65536)))
+      (t (f16-bits->f32 bits))))
+
+  ;; Parses a float token, or gives nil. Hex tokens hold raw bits and must have the dtype's exact width; finite
+  ;; decimals beyond the f32 or f64 range are refused rather than becoming infinite.
+  (def- parse-float ((dt i64) (tok str)) -> (? f64)
+    (let* ((low (string-downcase tok))
+           (body (sub low (skip-sign low 0) (len low))))
+      (cond
+        ((s/starts-with low "0x")
+         (let ((bits (if (fx= (len low) (fx+ 2 (fx* 2 (rt/dtype-size dt)))) (hex-value low 2 0) nil)))
+           (if (null bits) nil (bits->float dt bits))))
+        ((or (equal body "inf") (equal body "infinity"))
+         (if (fx= (byte low 0) 45) (f64 "-inf") (f64 "inf")))
+        ((equal body "nan") (quiet-nan))
+        ((decimal? low)
+         (let* ((v (f64 low)) (r (if (fx= dt (rt/DT-F32)) (f32-round v) v)))
+           (if (f64= (f64- r r) 0.0) v nil)))
+        (t nil))))
+
+  ;; Smallest and largest value of an integer dtype; any integer is a valid boolean.
+  (def- int-range ((dt i64)) -> (pair int int)
+    (cond
+      ((fx= dt (rt/DT-I32)) (cons -2147483648 2147483647))
+      ((fx= dt (rt/DT-U32)) (cons 0 4294967295))
+      ((fx= dt (rt/DT-U64)) (cons 0 18446744073709551615))
+      ((fx= dt (rt/DT-U8)) (cons 0 255))
+      (t (cons -9223372036854775808 9223372036854775807))))
+
+  ;; A scalar of dtype dt: an f64 for float dtypes, else an exact integer within the dtype's range.
+  (def- scalar-arg ((args (list str)) (i i64) (dt i64) (name str)) -> (pair sym any)
+    (m/let-ok ((tok (rt/arg-str args i name)))
+      (let ((v (if (float-dt? dt) (parse-float dt tok) (s/parse-int-strict tok)))
+            (range (int-range dt)))
+        (if (or (null v) (and (not (f64p v)) (or (< v (car range)) (> v (cdr range)))))
+          (fail "ERR_PARSE" "invalid " (rt/dtype-to-str dt) " scalar for " name ": " tok)
+          (rt/ok-val v)))))
+
+  ;; ---- Creation ----
+
+  ;; Repeats the first `have` bytes until `total` are filled, doubling the block each time.
+  (def- replicate! ((p i64) (have i64) (total i64)) -> i64 !ffi
+    (if (fx>= have total) 0
+      (let ((k (if (fx< have (fx- total have)) have (fx- total have))))
+        (rt/rt-memcpy (fx+ p have) p k)
+        (replicate! p (fx+ have k) total))))
+
+  ;; A new tensor with every element equal to v.
+  (def- filled ((st rt/RtState) (dt i64) (shape (list i64)) (v num)) -> (pair sym any) !ffi
+    (with-out (out st dt shape)
+      (if (fx> (rt/tensorslot-numel out) 0)
+        (progn (store-num! dt (rt/tensorslot-host-ptr out) v)
+               (replicate! (rt/tensorslot-host-ptr out) (width out) (rt/tensorslot-nbytes out)))
+        0)))
+
+  ;; ZEROS and ONES.
+  (def- constant ((st rt/RtState) (args (list str)) (v i64)) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype"))
+               (shape (rt/arg-shape args 1 "shape")))
+      (filled st dt shape v)))
+
+  ;; FULL dtype shape value.
+  (def- full ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype"))
+               (shape (rt/arg-shape args 1 "shape"))
+               (v (scalar-arg args 2 dt "value")))
+      (filled st dt shape v)))
+
+  ;; FILL dtype numel value.
+  (def- fill ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype"))
+               (n (count-arg args 1 "numel"))
+               (v (scalar-arg args 2 dt "value")))
+      (filled st dt (list n) v)))
+
+  ;; Writes start + i * step in f64, without accumulating rounding error.
+  (def- iota-float! ((dt i64) (w i64) (p i64) (i i64) (n i64) (start f64) (step f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (store-f! dt (fx+ p (fx* i w)) (f64+ start (f64* (f64 i) step)))
+        (iota-float! dt w p (fx+ i 1) n start step))))
+
+  ;; Writes v, v + step and so on exactly.
+  (def- iota-int! ((dt i64) (w i64) (p i64) (n i64) (v int) (step int)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (progn (store-i! dt p v) (iota-int! dt w (fx+ p w) (fx- n 1) (+ v step) step))))
+
+  ;; Rounds a step count up to an exact length: 0 when stop is already behind start, nil when unbounded.
+  (def- float-steps ((q f64)) -> (? i64)
+    (cond ((not (f64< q 1152921504606846976.0)) nil) ((f64> q 0.0) (f64->int (f64-ceil q))) (t 0)))
+
+  ;; ARANGE over floats; start and step stay in f64 until each element is stored.
+  (def- arange-float ((st rt/RtState) (dt i64) (start f64) (stop f64) (step f64)) -> (pair sym any) !ffi
+    (let ((n (float-steps (f64/ (f64- stop start) step))))
+      (if (or (null n) (f64= step 0.0)) (fail "BAD_ARG" "arange step must be nonzero and give a bounded length")
+        (with-out (out st dt (list n))
+          (iota-float! dt (width out) (rt/tensorslot-host-ptr out) 0 n start step)))))
+
+  ;; ARANGE over exact integers.
+  (def- arange-int ((st rt/RtState) (dt i64) (start int) (stop int) (step int)) -> (pair sym any) !ffi
+    (let ((n (if (= step 0) nil (- 0 (/ (- start stop) step)))))
+      (if (not (fixnump n)) (fail "BAD_ARG" "arange step must be nonzero and give a bounded length")
+        (with-out (out st dt (list (if (fx< n 0) 0 n)))
+          (iota-int! dt (width out) (rt/tensorslot-host-ptr out) n start step)))))
+
+  ;; An ARANGE bound or step: an f64 for float dtypes, any i64 for integer ones, and up to 2^64 - 1 for u64.
+  (def- arange-num ((args (list str)) (i i64) (dt i64) (name str)) -> (pair sym any)
+    (let ((r (scalar-arg args i (if (float-dt? dt) (rt/DT-F64) (rt/DT-I64)) name)))
+      (if (and (eq (car r) 'err) (fx= dt (rt/DT-U64))) (scalar-arg args i dt name) r)))
+
+  ;; ARANGE dtype n, or ARANGE dtype start stop [step] with stop excluded.
+  (def- arange ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype")))
+      (let ((float (float-dt? dt)))
+        (if (fx= (length args) 2)
+          (m/let-ok ((n (count-arg args 1 "n"))) (arange-int st dt 0 n 1))
+          (m/let-ok ((start (arange-num args 1 dt "start"))
+                     (stop (arange-num args 2 dt "stop"))
+                     (step (opt-arg args 3 (if float 1.0 1) (arange-num args 3 dt "step"))))
+            (if float (arange-float st dt start stop step) (arange-int st dt start stop step)))))))
+
+  ;; Fills [i, n) from the nearer end, so both endpoints are exact.
+  (def- linspace! ((dt i64) (w i64) (p i64) (i i64) (n i64) (lo f64) (hi f64) (step f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (store-f! dt (fx+ p (fx* i w))
+                  (if (or (fx< i (fx- n i)) (fx= n 1)) (f64+ lo (f64* (f64 i) step))
+                    (f64- hi (f64* (f64 (fx- (fx- n 1) i)) step))))
+        (linspace! dt w p (fx+ i 1) n lo hi step))))
+
+  ;; LINSPACE dtype start stop n, both ends included.
+  (def- linspace ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (float-dtype-arg args 0))
+               (lo (scalar-arg args 1 (rt/DT-F64) "start"))
+               (hi (scalar-arg args 2 (rt/DT-F64) "stop"))
+               (n (count-arg args 3 "n")))
+      (with-out (out st dt (list n))
+        (linspace! dt (width out) (rt/tensorslot-host-ptr out) 0 n lo hi
+                   (if (fx> n 1) (f64/ (f64- hi lo) (f64 (fx- n 1))) 0.0)))))
+
+  ;; Sets k diagonal entries, step bytes apart.
+  (def- diagonal! ((dt i64) (p i64) (step i64) (k i64)) -> i64 !ffi
+    (if (fx<= k 0) 0
+      (progn (store-i! dt p 1) (diagonal! dt (fx+ p step) step (fx- k 1)))))
+
+  ;; EYE dtype n [m].
+  (def- eye ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype"))
+               (n (count-arg args 1 "n"))
+               (m (opt-arg args 2 n (count-arg args 2 "m"))))
+      (with-out (out st dt (list n m))
+        (diagonal! dt (rt/tensorslot-host-ptr out) (fx* (fx+ m 1) (width out)) (if (fx< n m) n m)))))
+
+  ;; Uniform in [0, 1) from the top `bits` bits of a word, so a narrow format never rounds up to 1.
+  (def- unit ((r i64) (bits i64)) -> f64 (f64/ (f64 (fxshr r (fx- 32 bits))) (pow2 bits)))
+
+  ;; Uniform in [0, 1) with 53 random bits.
+  (def- unit53 ((hi i64) (lo i64)) -> f64
+    (f64/ (f64 (fx+ (fx* (fxshr hi 5) 67108864) (fxshr lo 6))) 9007199254740992.0))
+
+  ;; Two standard normals from two uniforms (Box-Muller); 1 - u keeps the logarithm finite.
+  (def- gaussian ((u f64) (v f64)) -> (list f64)
+    (let* ((r (f64sqrt (fmax 0.0 (f64* -2.0 (mp/log (f64- 1.0 u))))))
+           (theta (f64* 6.2831853071795865 v)))
+      (mp/with-sincos-m c s theta (list (f64* r c) (f64* r s)))))
+
+  ;; Turns one block of four random words into samples: four, or two where f64 needs twice the bits.
+  (def- samples ((dt i64) (normal bool) (words (list i64))) -> (list f64)
+    (let ((a (nth 0 words)) (b (nth 1 words)) (c (nth 2 words)) (d (nth 3 words)))
+      (cond
+        ((and normal (fx= dt (rt/DT-F64))) (gaussian (unit53 a b) (unit53 c d)))
+        (normal (append (gaussian (unit a 24) (unit b 24)) (gaussian (unit c 24) (unit d 24))))
+        ((fx= dt (rt/DT-F64)) (list (unit53 a b) (unit53 c d)))
+        (t (let ((bits (cond ((fx= dt (rt/DT-F16)) 11) ((fx= dt (rt/DT-BF16)) 8) (t 24))))
+             (list (unit a bits) (unit b bits) (unit c bits) (unit d bits)))))))
+
+  ;; Fills n elements from the counter-based stream: samples is what remains of block - 1. The f32 streams are
+  ;; those of ml.philox, whose normals use counter word 2.
+  (def- random! ((dt i64) (w i64) (p i64) (n i64) (normal bool) (key (pair i64 i64))
+                 (block i64) (left (list f64))) -> i64 !ffi
+    (cond
+      ((fx<= n 0) 0)
+      ((null left)
+       (random! dt w p n normal key (fx+ block 1)
+                (samples dt normal
+                         (ph/philox-4x32-10 (list (fxand block 4294967295) (fxshr block 32) (if normal 1 0) 0) key))))
+      (t (store-f! dt p (car left))
+         (random! dt w (fx+ p w) (fx- n 1) normal key block (cdr left)))))
+
+  ;; RAND and RANDN dtype shape seed.
+  (def- random ((st rt/RtState) (args (list str)) (normal bool)) -> (pair sym any) !ffi
+    (m/let-ok ((dt (float-dtype-arg args 0))
+               (shape (rt/arg-shape args 1 "shape"))
+               (seed (rt/arg-i64 args 2 "seed")))
+      (with-out (out st dt shape)
+        (random! dt (width out) (rt/tensorslot-host-ptr out) (rt/tensorslot-numel out) normal
+                 (ph/rng-key-from-int seed) 0 nil))))
+
+  ;; Low 32 bits of a product.
+  (def- mul32 ((a i64) (b i64)) -> i64 (fxand (fx* a b) 4294967295))
+
+  ;; The 32-bit hash behind FILL_RAND: a word that depends only on the element index and the seed.
+  (def- hash32 ((i i64) (s1 i64) (s2 i64)) -> i64
+    (let* ((a (mul32 (fxand (fx+ i s1) 4294967295) 2654435761))
+           (b (mul32 (fxxor a (fxshr a 16)) 2246822507))
+           (c (mul32 (fxxor (fxxor b (fxshr b 13)) s2) 3266489909)))
+      (fxxor c (fxshr c 16))))
+
+  ;; Fills with raw words, or with signed words scaled in binary32.
+  (def- hashed! ((dt i64) (w i64) (p i64) (i i64) (n i64) (s1 i64) (s2 i64) (scale f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((h (hash32 i s1 s2)))
+        (if (fx= dt (rt/DT-U32)) (store-i! dt p h)
+          (store-f! dt p (f32-round (f64* (f32-round (f64 (if (fx> h 2147483647) (fx- h 4294967296) h))) scale))))
+        (hashed! dt w (fx+ p w) (fx+ i 1) n s1 s2 scale))))
+
+  ;; FILL_RAND f32|bf16|u32 numel seed scale: uniform in (-scale, scale), or raw words for u32.
+  (def- fill-rand ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype"))
+               (n (count-arg args 1 "numel"))
+               (seed (rt/arg-i64 args 2 "seed"))
+               (scale (scalar-arg args 3 (rt/DT-F32) "scale")))
+      (if (not (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-BF16)) (fx= dt (rt/DT-U32))))
+        (fail "ERR_PARSE" "FILL_RAND supports f32, bf16 and u32")
+        (let ((s (fxand seed 4294967295)))
+          (with-out (out st dt (list n))
+            (hashed! dt (width out) (rt/tensorslot-host-ptr out) 0 n (mul32 s 2654435769) (mul32 s 3266489909)
+                     (f32-round (f64* (f32-round scale) (f32-round 4.656612873077393e-10)))))))))
+
+  ;; Converts n elements, through an exact integer when the source is one and through f64 otherwise.
+  (def- cast! ((from i64) (fw i64) (p i64) (to i64) (tw i64) (o i64) (n i64) (ints bool)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (progn
+        (if ints (store-i! to o (load-i from p)) (store-f! to o (load-f from p)))
+        (cast! from fw (fx+ p fw) to tw (fx+ o tw) (fx- n 1) ints))))
+
+  ;; A copy of x with its elements converted to dt; the same dtype keeps every bit.
+  (def- converted ((st rt/RtState) (dt i64) (x rt/TensorSlot)) -> (pair sym any) !ffi
+    (let ((from (rt/tensorslot-dtype x)))
+      (with-out (out st dt (rt/tensorslot-shape x))
+        (if (fx= dt from)
+          (rt/rt-memcpy (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))
+          (cast! from (width x) (rt/tensorslot-host-ptr x) dt (width out) (rt/tensorslot-host-ptr out)
+                 (rt/tensorslot-numel x) (not (float-dt? from)))))))
+
+  ;; CAST dtype x.
+  (def- cast ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((dt (rt/arg-dtype args 0 "dtype"))
+               (x (rt/arg-tensor st args 1 "x")))
+      (converted st dt x)))
+
+  ;; CLONE x.
+  (def- clone ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))) (converted st (rt/tensorslot-dtype x) x)))
+
+  ;; ---- Elementwise ----
+
+  ;; Applies a unary op, keeping the dtype and shape.
+  (def- map-unary ((st rt/RtState) (op sym) (x rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((dt (rt/tensorslot-dtype x)) (w (width x)) (n (rt/tensorslot-numel x)) (p (rt/tensorslot-host-ptr x)))
+      (with-out (out st dt (rt/tensorslot-shape x))
+        (let ((o (rt/tensorslot-host-ptr out)))
+          (cond
+            ((and (float-dt? dt) (or (eq op 'neg) (eq op 'abs)))
+             (rt/rt-memcpy o p (rt/tensorslot-nbytes x))
+             (sign-row! (eq op 'neg) w n (fx+ o (fx- w 1))))
+            ((and (not (float-dt? dt)) (member op '(neg abs relu))) (int-unary-row! op dt w n o p))
+            (t (unary-row! op dt w n o p)))))))
+
+  ;; A scalar bound, or its default for none.
+  (def- bound-arg ((args (list str)) (i i64) (dt i64) (name str) (default num)) -> (pair sym any)
+    (if (equal (nth i args) "none") (rt/ok-val default) (scalar-arg args i dt name)))
+
+  ;; CLAMP x lo hi; NaN elements stay NaN, and hi wins if the bounds cross.
+  (def- clamp ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x")))
+      (let* ((dt (rt/tensorslot-dtype x)) (range (int-range dt)) (w (width x)) (n (rt/tensorslot-numel x))
+             (p (rt/tensorslot-host-ptr x)))
+        (m/let-ok ((lo (bound-arg args 1 dt "lo" (if (float-dt? dt) (f64 "-inf") (car range))))
+                   (hi (bound-arg args 2 dt "hi" (if (float-dt? dt) (f64 "inf") (cdr range)))))
+          (if (and (f64p lo) (or (nan? lo) (nan? hi))) (fail "BAD_ARG" "clamp bounds must not be NaN")
+            (with-out (out st dt (rt/tensorslot-shape x))
+              (if (f64p lo) (map-clamp dt w n (rt/tensorslot-host-ptr out) p w lo hi)
+                (int-clamp-row! dt w n (rt/tensorslot-host-ptr out) p lo hi))))))))
+
+  ;; Clamps exact integers.
+  (def- int-clamp-row! ((dt i64) (w i64) (n i64) (o i64) (p i64) (lo int) (hi int)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let* ((x (load-i dt p)) (y (if (< x lo) lo x)))
+        (store-i! dt o (if (> y hi) hi y))
+        (int-clamp-row! dt w (fx- n 1) (fx+ o w) (fx+ p w) lo hi))))
+
+  ;; True if any of n elements is zero.
+  (def- any-zero? ((dt i64) (w i64) (p i64) (n i64)) -> bool !ffi
+    (cond ((fx<= n 0) nil) ((zero-at? dt p) t) (t (any-zero? dt w (fx+ p w) (fx- n 1)))))
+
+  ;; Applies a binary op over an agreed output shape, given each operand's byte strides.
+  (def- binary-over ((st rt/RtState) (op sym) (a rt/TensorSlot) (as (list i64)) (b rt/TensorSlot) (bs (list i64))
+                     (shape (list i64))) -> (pair sym any) !ffi
+    (let* ((dt (rt/tensorslot-dtype a))
+           (cmp (if (member op '(eq ne lt le gt ge)) t nil))
+           (float (float-dt? dt))
+           (odt (if cmp (rt/DT-BOOL) dt)))
+      (if (and (eq op 'div) (not float) (fx> (rt/shape-numel shape) 0)
+               (any-zero? dt (width b) (rt/tensorslot-host-ptr b) (rt/tensorslot-numel b)))
+        (fail "DIV_ZERO" "integer division by zero")
+        (with-out (out st odt shape)
+          (let ((w (width out)))
+            (walk! shape as bs bs (strides shape w)
+                   (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b) 0 (rt/tensorslot-host-ptr out)
+                   (lambda ((d Dim) (pa i64) (pb i64) (_pc i64) (o i64)) -> i64
+                     (if float (float-binary-row! op dt w (dim-n d) o pa (dim-a d) pb (dim-b d))
+                       (int-binary-row! op cmp dt w (dim-n d) o pa (dim-a d) pb (dim-b d))))))))))
+
+  ;; Refuses operands whose dtypes differ; there is no implicit promotion.
+  (def- same-dtype ((a rt/TensorSlot) (b rt/TensorSlot)) -> (pair sym any)
+    (if (fx= (rt/tensorslot-dtype a) (rt/tensorslot-dtype b)) (rt/ok-val t)
+      (fail "BAD_DTYPE" "operand dtypes differ: " (rt/dtype-to-str (rt/tensorslot-dtype a)) " and "
+            (rt/dtype-to-str (rt/tensorslot-dtype b)))))
+
+  ;; Broadcasts two tensors by shape and applies op.
+  (def- map-binary ((st rt/RtState) (op sym) (a rt/TensorSlot) (b rt/TensorSlot)) -> (pair sym any) !ffi
+    (m/let-ok ((_same (same-dtype a b))
+               (shape (broadcast-shape (rt/tensorslot-shape a) (rt/tensorslot-shape b))))
+      (let ((rank (length shape)))
+        (binary-over st op a (broadcast-strides (rt/tensorslot-shape a) (width a) rank)
+                     b (broadcast-strides (rt/tensorslot-shape b) (width b) rank) shape))))
+
+  ;; Strides that lay x's elements over shape in order, or repeat its only element.
+  (def- flat-strides ((x rt/TensorSlot) (shape (list i64))) -> (list i64)
+    (if (fx= (rt/tensorslot-numel x) 1) (pad (length shape) 0 nil) (strides shape (width x))))
+
+  ;; Pairs two tensors by element order alone: equal counts, or one single element against a nonempty tensor.
+  (def- flat-binary ((st rt/RtState) (op sym) (a rt/TensorSlot) (b rt/TensorSlot)) -> (pair sym any) !ffi
+    (m/let-ok ((_same (same-dtype a b)))
+      (let* ((na (rt/tensorslot-numel a)) (nb (rt/tensorslot-numel b))
+             (shape (rt/tensorslot-shape (if (fx> nb na) b a))))
+        (if (or (fx= na nb) (and (fx= na 1) (fx> nb 0)) (and (fx= nb 1) (fx> na 0)))
+          (binary-over st op a (flat-strides a shape) b (flat-strides b shape) shape)
+          (fail "SHAPE_MISMATCH" "binary element counts differ: " (str na) " and " (str nb))))))
+
+  ;; <OP>_SCALAR x v: the scalar takes the tensor's dtype and becomes a temporary rank-0 operand.
+  (def- binary-scalar ((st rt/RtState) (op sym) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (v (scalar-arg args 1 (rt/tensorslot-dtype x) "value"))
+               (h (filled st (rt/tensorslot-dtype x) nil v))
+               (c (rt/rt-tensor-get st h)))
+      (let ((r (map-binary st op x c)))
+        (rt/rt-tensor-free! st h)
+        r)))
+
+  ;; Copies x or y, whichever the condition selects, for one row.
+  (def- where-row! ((cdt i64) (w i64) (n i64) (o i64) (c i64) (sc i64) (x i64) (sx i64) (y i64) (sy i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (progn
+        (copy-bytes! o (if (zero-at? cdt c) y x) w)
+        (where-row! cdt w (fx- n 1) (fx+ o w) (fx+ c sc) sc (fx+ x sx) sx (fx+ y sy) sy))))
+
+  ;; Selects from a or b over an agreed output shape, given each operand's byte strides. Any nonzero condition,
+  ;; NaN included, selects a.
+  (def- where-over ((st rt/RtState) (c rt/TensorSlot) (cs (list i64)) (a rt/TensorSlot) (as (list i64))
+                    (b rt/TensorSlot) (bs (list i64)) (shape (list i64))) -> (pair sym any) !ffi
+    (let ((w (width a)) (cdt (rt/tensorslot-dtype c)))
+      (with-out (out st (rt/tensorslot-dtype a) shape)
+        (walk! shape cs as bs (strides shape w)
+               (rt/tensorslot-host-ptr c) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
+               (rt/tensorslot-host-ptr out)
+               (lambda ((d Dim) (pc i64) (pa i64) (pb i64) (o i64)) -> i64
+                 (where-row! cdt w (dim-n d) o pc (dim-a d) pa (dim-b d) pb (dim-c d)))))))
+
+  ;; WHERE cond a b, all three broadcast together.
+  (def- where ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((c (rt/arg-tensor st args 0 "cond"))
+               (a (rt/arg-tensor st args 1 "a"))
+               (b (rt/arg-tensor st args 2 "b"))
+               (_same (same-dtype a b))
+               (ab (broadcast-shape (rt/tensorslot-shape a) (rt/tensorslot-shape b)))
+               (shape (broadcast-shape (rt/tensorslot-shape c) ab)))
+      (let ((rank (length shape)))
+        (where-over st c (broadcast-strides (rt/tensorslot-shape c) (width c) rank)
+                    a (broadcast-strides (rt/tensorslot-shape a) (width a) rank)
+                    b (broadcast-strides (rt/tensorslot-shape b) (width b) rank) shape))))
+
+  ;; The operand with more elements; x when they tie.
+  (def- larger ((x rt/TensorSlot) (y rt/TensorSlot)) -> rt/TensorSlot
+    (if (fx> (rt/tensorslot-numel y) (rt/tensorslot-numel x)) y x))
+
+  ;; EW_TERNARY where: pairs the operands by element order alone. Each has the largest element count or a single
+  ;; element, and the result takes the shape of the first operand with that count.
+  (def- flat-where ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((c (rt/arg-tensor st args 1 "cond"))
+               (a (rt/arg-tensor st args 2 "a"))
+               (b (rt/arg-tensor st args 3 "b"))
+               (_same (same-dtype a b)))
+      (let* ((big (larger (larger c a) b)) (shape (rt/tensorslot-shape big)) (n (rt/tensorslot-numel big))
+             (fits (lambda ((x rt/TensorSlot)) -> bool
+                     (or (fx= (rt/tensorslot-numel x) n) (fx= (rt/tensorslot-numel x) 1)))))
+        (if (and (fits c) (and (fits a) (fits b)))
+          (where-over st c (flat-strides c shape) a (flat-strides a shape) b (flat-strides b shape) shape)
+          (fail "SHAPE_MISMATCH" "where element counts differ: " (str (rt/tensorslot-numel c)) ", "
+                (str (rt/tensorslot-numel a)) " and " (str (rt/tensorslot-numel b)))))))
+
+  ;; ---- Reductions ----
+
+  ;; Reduces one strided lane of a float tensor. arg is the correction of VAR or the order of NORM.
+  (def- reduce-float ((op sym) (dt i64) (p i64) (s i64) (n i64) (arg f64)) -> f64 !ffi
+    (case op
+      (sum (fold-sum dt p s n 0.0))
+      (prod (fold-prod dt p s n 1.0))
+      (max (fold-max dt (fx+ p s) s (fx- n 1) (load-f dt p)))
+      (min (fold-min dt (fx+ p s) s (fx- n 1) (load-f dt p)))
+      (mean (f64/ (fold-sum dt p s n 0.0) (f64 n)))
+      (var (let ((mu (f64/ (fold-sum dt p s n 0.0) (f64 n))))
+             (f64/ (fold-sqdev dt p s n 0.0 mu) (fmax 0.0 (f64- (f64 n) arg)))))
+      (else
+        (cond
+          ((f64= arg 2.0) (f64sqrt (fold-sqdev dt p s n 0.0 0.0)))
+          ((f64= arg 1.0) (fold-abs-sum dt p s n 0.0))
+          ((f64= arg 0.0) (fold-nonzero dt p s n 0.0))
+          ((f64= arg (f64 "inf")) (fold-abs-max dt p s n 0.0))
+          (t (mp/pow (fold-abs-pow dt p s n 0.0 arg) (f64/ 1.0 arg)))))))
+
+  ;; Reduces one strided lane of integers. PROD keeps only 64 bits, which is all any store can use.
+  (def- reduce-int ((op sym) (dt i64) (p i64) (s i64) (n i64) (acc int)) -> int !ffi
+    (if (fx<= n 0) acc
+      (let ((x (load-i dt p)))
+        (reduce-int op dt (fx+ p s) s (fx- n 1)
+                    (case op
+                      (sum (+ acc x))
+                      (prod (let ((v (* acc x))) (if (fixnump v) v (u64->i64 v))))
+                      (max (if (> x acc) x acc))
+                      (else (if (< x acc) x acc)))))))
+
+  ;; Position of the first extreme float; the first NaN wins outright.
+  (def- arg-float ((max bool) (dt i64) (p i64) (s i64) (i i64) (n i64) (best f64) (at-i i64)) -> i64 !ffi
+    (if (or (fx>= i n) (nan? best)) at-i
+      (let ((x (load-f dt p)))
+        (if (or (nan? x) (if max (f64> x best) (f64< x best)))
+          (arg-float max dt (fx+ p s) s (fx+ i 1) n x i)
+          (arg-float max dt (fx+ p s) s (fx+ i 1) n best at-i)))))
+
+  ;; Position of the first extreme integer.
+  (def- arg-int ((max bool) (dt i64) (p i64) (s i64) (i i64) (n i64) (best int) (at-i i64)) -> i64 !ffi
+    (if (fx>= i n) at-i
+      (let ((x (load-i dt p)))
+        (if (if max (> x best) (< x best))
+          (arg-int max dt (fx+ p s) s (fx+ i 1) n x i)
+          (arg-int max dt (fx+ p s) s (fx+ i 1) n best at-i)))))
+
+  ;; Reduces the lane at p and stores the result at o. MAX, MIN and the ARG ops have n > 0.
+  (def- reduce-lane! ((op sym) (dt i64) (p i64) (s i64) (n i64) (o i64) (arg f64)) -> i64 !ffi
+    (let ((float (float-dt? dt)))
+      (cond
+        ((or (eq op 'argmax) (eq op 'argmin))
+         (store-i! (rt/DT-I64) o
+                   (if float (arg-float (eq op 'argmax) dt (fx+ p s) s 1 n (load-f dt p) 0)
+                     (arg-int (eq op 'argmax) dt (fx+ p s) s 1 n (load-i dt p) 0))))
+        (float (store-f! dt o (reduce-float op dt p s n arg)))
+        (t (store-i! dt o
+                     (case op
+                       (sum (reduce-int op dt p s n 0))
+                       (prod (reduce-int op dt p s n 1))
+                       (else (reduce-int op dt (fx+ p s) s (fx- n 1) (load-i dt p)))))))))
+
+  ;; Reduces the middle level of an outer x n x inner layout into the given output shape.
+  (def- reduce-over ((st rt/RtState) (op sym) (x rt/TensorSlot) (outer i64) (n i64) (inner i64)
+                     (shape (list i64)) (arg f64)) -> (pair sym any) !ffi
+    (let* ((dt (rt/tensorslot-dtype x)) (w (width x)) (lane (fx* inner w))
+           (odt (if (member op '(argmax argmin)) (rt/DT-I64) dt)))
+      (cond
+        ((and (fx= n 0) (member op '(max min argmax argmin)))
+         (fail "BAD_ARG" (str op) " needs a nonempty axis"))
+        ((and (not (float-dt? dt)) (member op '(mean var norm)))
+         (fail "BAD_DTYPE" (str op) " needs a float tensor, got " (rt/dtype-to-str dt)))
+        (t
+         (with-out (out st odt shape)
+           (let ((ow (width out)))
+             (walk! (list outer inner) (list (fx* n lane) w) (list 0 0) (list 0 0) (list (fx* inner ow) ow)
+                    (rt/tensorslot-host-ptr x) 0 0 (rt/tensorslot-host-ptr out)
+                    (lambda ((d Dim) (p i64) (_b i64) (_c i64) (o i64)) -> i64
+                      (reduce-row! op dt (dim-n d) p (dim-a d) lane n o ow arg)))))))))
+
+  ;; Reduces k neighbouring lanes.
+  (def- reduce-row! ((op sym) (dt i64) (k i64) (p i64) (sp i64) (lane i64) (n i64)
+                     (o i64) (ow i64) (arg f64)) -> i64 !ffi
+    (if (fx<= k 0) 0
+      (progn
+        (reduce-lane! op dt p lane n o arg)
+        (reduce-row! op dt (fx- k 1) (fx+ p sp) sp lane n (fx+ o ow) ow arg))))
+
+  ;; Reduces every element, or one axis, keeping reduced extents as 1 on request.
+  (def- reduce ((st rt/RtState) (op sym) (args (list str)) (arg f64)) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (keep (opt-arg args 2 nil (flag-arg args 2 "keepdim"))))
+      (let* ((shape (rt/tensorslot-shape x)) (rank (length shape)))
+        (if (or (fx= (length args) 1) (equal (nth 1 args) "all"))
+          (reduce-over st op x 1 (rt/tensorslot-numel x) 1 (if keep (pad rank 1 nil) nil) arg)
+          (m/let-ok ((axis (axis-arg args 1 rank)))
+            (bind (outer n inner) (around shape axis)
+              (reduce-over st op x outer n inner (splice shape axis (if keep (list 1) nil)) arg)))))))
+
+  ;; VAR x [axis|all [keepdim [correction]]].
+  (def- variance ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((c (opt-arg args 3 1 (count-arg args 3 "correction")))) (reduce st 'var args (f64 c))))
+
+  ;; NORM x [axis|all [keepdim [p]]].
+  (def- norm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((p (opt-arg args 3 2.0 (scalar-arg args 3 (rt/DT-F64) "p"))))
+      (if (or (nan? p) (f64= p (f64 "-inf"))) (fail "BAD_ARG" "norm order must be finite or inf")
+        (reduce st 'norm args p))))
+
+  ;; REDUCE_AXIS sum|max x outer axis-len inner, ignoring the tensor's own shape.
+  (def- reduce-axis ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((name (rt/arg-str args 0 "op"))
+               (x (rt/arg-tensor st args 1 "x"))
+               (outer (count-arg args 2 "outer"))
+               (n (count-arg args 3 "axis-len"))
+               (inner (count-arg args 4 "inner")))
+      (cond
+        ((not (member name '("sum" "max"))) (fail "BAD_OP" "reduce_axis op must be sum or max"))
+        ((not (= (* outer (* n inner)) (rt/tensorslot-numel x)))
+         (fail "SHAPE_MISMATCH" "reduce_axis numel mismatch"))
+        (t (reduce-over st (sym name) x outer n inner (list outer inner) 0.0)))))
+
+  ;; ---- Shape ----
+
+  ;; Copies a strided view of x, starting at byte offset off, into a new dense tensor.
+  (def- view-copy ((st rt/RtState) (x rt/TensorSlot) (shape (list i64)) (ss (list i64))
+                   (off i64)) -> (pair sym any) !ffi
+    (let ((w (width x)))
+      (with-out (out st (rt/tensorslot-dtype x) shape)
+        (walk! shape ss ss ss (strides shape w) (fx+ (rt/tensorslot-host-ptr x) off) 0 0
+               (rt/tensorslot-host-ptr out)
+               (lambda ((d Dim) (p i64) (_b i64) (_c i64) (o i64)) -> i64
+                 (copy-row! w (dim-n d) o (dim-o d) p (dim-a d)))))))
+
+  ;; RESHAPE x shape, where one extent may be -1 and is inferred.
+  (def- reshape ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (want (ints-arg args 1 "shape")))
+      (let* ((n (rt/tensorslot-numel x))
+             (hole (position -1 want 0))
+             (rest (rt/shape-numel (if (fx< hole 0) want (splice want hole nil))))
+             (shape (if (or (fx< hole 0) (fx< rest 1)) want (splice want hole (list (fx/ n rest))))))
+        (if (not (fx= (rt/shape-numel shape) n))
+          (fail "SHAPE_MISMATCH" "cannot reshape " (str n) " elements to " (format-sexp want))
+          (with-out (out st (rt/tensorslot-dtype x) shape)
+            (rt/rt-memcpy (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x)))))))
+
+  ;; Index of the first entry equal to v, or -1.
+  (def- position ((v i64) (xs (list i64)) (i i64)) -> i64
+    (cond ((null xs) -1) ((fx= (car xs) v) i) (t (position v (cdr xs) (fx+ i 1)))))
+
+  ;; Resolves negative dims and refuses anything that is not a permutation of 0..rank-1.
+  (def- resolve-dims ((dims (list i64)) (rank i64) (acc (list i64))) -> (pair sym any)
+    (if (null dims)
+      (if (fx= (length acc) rank) (rt/ok-val (reverse acc))
+        (fail "BAD_ARG" "expected " (str rank) " dims, got " (str (length acc))))
+      (m/let-ok ((d (resolve-axis (car dims) rank)))
+        (if (member d acc) (fail "BAD_ARG" "repeated dim " (str d))
+          (resolve-dims (cdr dims) rank (cons d acc))))))
+
+  ;; The entries of xs in the order given by dims.
+  (def- pick ((xs (list i64)) (dims (list i64))) -> (list i64)
+    (if (null dims) nil (cons (nth (car dims) xs) (pick xs (cdr dims)))))
+
+  ;; Reorders axes: output axis i is input axis dims[i].
+  (def- permuted ((st rt/RtState) (x rt/TensorSlot) (dims (list i64))) -> (pair sym any) !ffi
+    (let ((shape (rt/tensorslot-shape x)))
+      (view-copy st x (pick shape dims) (pick (strides shape (width x)) dims) 0)))
+
+  ;; PERMUTE x dims.
+  (def- permute ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (want (ints-arg args 1 "dims"))
+               (dims (resolve-dims want (length (rt/tensorslot-shape x)) nil)))
+      (permuted st x dims)))
+
+  ;; The integers i..n-1.
+  (def- range-list ((i i64) (n i64)) -> (list i64)
+    (if (fx>= i n) nil (cons i (range-list (fx+ i 1) n))))
+
+  ;; TRANSPOSE x [d0 d1], swapping the last two axes by default.
+  (def- transpose ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx= (length args) 2) (fail "ERR_PARSE" "TRANSPOSE takes both axes or neither")
+      (m/let-ok ((x (rt/arg-tensor st args 0 "x")))
+        (let ((rank (length (rt/tensorslot-shape x))))
+          (m/let-ok ((i (opt-arg args 1 -2 (rt/arg-i64 args 1 "d0")))
+                     (j (opt-arg args 2 -1 (rt/arg-i64 args 2 "d1")))
+                     (a (resolve-axis i rank))
+                     (b (resolve-axis j rank)))
+            (permuted st x (splice (splice (range-list 0 rank) a (list b)) b (list a))))))))
+
+  ;; Clamps a possibly negative position to [0, n].
+  (def- clip-index ((i i64) (n i64)) -> i64
+    (let ((k (if (fx< i 0) (fx+ i n) i)))
+      (cond ((fx< k 0) 0) ((fx> k n) n) (t k))))
+
+  ;; SLICE x axis start stop [step]; negative positions count from the end and out-of-range ones are clipped.
+  (def- slice-axis ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (axis (axis-arg args 1 (length (rt/tensorslot-shape x))))
+               (start (rt/arg-i64 args 2 "start"))
+               (stop (rt/arg-i64 args 3 "stop"))
+               (step (opt-arg args 4 1 (rt/arg-i64 args 4 "step"))))
+      (if (fx< step 1) (fail "BAD_ARG" "slice step must be positive")
+        (let* ((shape (rt/tensorslot-shape x)) (ss (strides shape (width x)))
+               (n (nth axis shape)) (s (nth axis ss))
+               (lo (clip-index start n)) (hi (clip-index stop n))
+               (k (if (fx< lo hi) (fx+ 1 (fx/ (fx- (fx- hi lo) 1) step)) 0)))
+          (view-copy st x (splice shape axis (list k))
+                     (splice ss axis (list (fx* s step))) (fx* lo s))))))
+
+  ;; Copies `rows` blocks of n bytes between two layouts with their own row strides.
+  (def- copy-blocks! ((rows i64) (n i64) (o i64) (so i64) (p i64) (sp i64)) -> i64 !ffi
+    (if (or (fx<= rows 0) (fx= n 0)) 0
+      (progn
+        (copy-bytes! o p n)
+        (copy-blocks! (fx- rows 1) n (fx+ o so) so (fx+ p sp) sp))))
+
+  ;; Lays each tensor's rows side by side; a tensor holds an equal share of bytes in each of the rows.
+  (def- join-rows! ((xs (list rt/TensorSlot)) (rows i64) (o i64) (so i64)) -> i64 !ffi
+    (if (or (null xs) (fx= rows 0)) 0
+      (let ((n (fx/ (rt/tensorslot-nbytes (car xs)) rows)))
+        (copy-blocks! rows n o so (rt/tensorslot-host-ptr (car xs)) n)
+        (join-rows! (cdr xs) rows (fx+ o n) so))))
+
+  ;; A new tensor of the given shape made by joining xs row by row.
+  (def- joined ((st rt/RtState) (xs (list rt/TensorSlot)) (rows i64) (shape (list i64))) -> (pair sym any) !ffi
+    (with-out (out st (rt/tensorslot-dtype (car xs)) shape)
+      (if (fx= rows 0) 0
+        (join-rows! xs rows (rt/tensorslot-host-ptr out) (fx/ (rt/tensorslot-nbytes out) rows)))))
+
+  ;; Adds two extents, refusing a sum beyond the largest i64. Empty tensors can have extents that large.
+  (def- extent+ ((x i64) (y i64)) -> (pair sym any)
+    (if (fx> y (fx- 1152921504606846975 x)) (fail "ERR_SHAPE" "joined extent overflows")
+      (rt/ok-val (fx+ x y))))
+
+  ;; Sums the extents along axis (-1 compares whole shapes) after checking that everything else agrees.
+  (def- joint-extent ((xs (list rt/TensorSlot)) (axis i64) (first rt/TensorSlot) (acc i64)) -> (pair sym any)
+    (if (null xs) (rt/ok-val acc)
+      (let ((a (rt/tensorslot-shape first)) (b (rt/tensorslot-shape (car xs))))
+        (m/let-ok ((_same (same-dtype first (car xs))))
+          (cond
+            ((fx< axis 0)
+             (if (equal a b) (joint-extent (cdr xs) axis first (fx+ acc 1))
+               (fail "SHAPE_MISMATCH" "stack shapes differ: " (format-sexp a) " and " (format-sexp b))))
+            ((and (fx= (length a) (length b)) (equal (splice a axis nil) (splice b axis nil)))
+             (m/let-ok ((sum (extent+ acc (nth axis b)))) (joint-extent (cdr xs) axis first sum)))
+            (t (fail "SHAPE_MISMATCH" "cat shapes differ off the axis: " (format-sexp a) " and "
+                     (format-sexp b))))))))
+
+  ;; CAT axis x..
+  (def- concat ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((xs (tensor-args st args 1 nil)))
+      (let ((shape (rt/tensorslot-shape (car xs))))
+        (m/let-ok ((axis (axis-arg args 0 (length shape)))
+                   (n (joint-extent xs axis (car xs) 0)))
+          (joined st xs (rt/shape-numel (take axis shape)) (splice shape axis (list n)))))))
+
+  ;; STACK axis x.., joining along a new axis.
+  (def- stack ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((xs (tensor-args st args 1 nil)))
+      (let ((shape (rt/tensorslot-shape (car xs))))
+        (m/let-ok ((axis (axis-arg args 0 (fx+ (length shape) 1)))
+                   (n (joint-extent xs -1 (car xs) 0)))
+          (joined st xs (rt/shape-numel (take axis shape))
+                  (append (take axis shape) (cons n (drop axis shape))))))))
+
+  ;; CONCAT2 a b rows a-cols b-cols, ignoring the tensors' own shapes.
+  (def- concat2 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((a (rt/arg-tensor st args 0 "a"))
+               (b (rt/arg-tensor st args 1 "b"))
+               (rows (count-arg args 2 "rows"))
+               (ac (count-arg args 3 "a-cols"))
+               (bc (count-arg args 4 "b-cols")))
+      (cond
+        ((not (fx= (rt/tensorslot-dtype a) (rt/tensorslot-dtype b))) (fail "BAD_ARG" "invalid concat2 args"))
+        ((not (and (= (* rows ac) (rt/tensorslot-numel a)) (= (* rows bc) (rt/tensorslot-numel b))))
+         (fail "SHAPE_MISMATCH" "concat2 numel mismatch"))
+        (t (m/let-ok ((cols (extent+ ac bc))) (joined st (list a b) rows (list rows cols)))))))
+
+  ;; Most pieces one split may make, which also bounds its reply. The tensor table itself grows far beyond this.
+  (def- MAX-PIECES () -> i64 4096)
+
+  ;; Chunk sizes for an extent of n: the last chunk may be short.
+  (def- chunks ((n i64) (size i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n size) (reverse (cons n acc)) (chunks (fx- n size) size (cons size acc))))
+
+  ;; Frees tensors already produced by a verb that then failed.
+  (def- free-all! ((st rt/RtState) (hs (list i64))) -> i64 !ffi
+    (if (null hs) 0 (progn (rt/rt-tensor-free! st (car hs)) (free-all! st (cdr hs)))))
+
+  ;; Copies consecutive pieces of x along axis, or frees them all if one cannot be allocated.
+  (def- split-pieces ((st rt/RtState) (x rt/TensorSlot) (axis i64) (sizes (list i64)) (off i64)
+                      (acc (list i64))) -> (pair sym any) !ffi
+    (if (null sizes) (rt/ok-val (reverse acc))
+      (let* ((shape (rt/tensorslot-shape x)) (ss (strides shape (width x)))
+             (r (view-copy st x (splice shape axis (list (car sizes))) ss off)))
+        (if (eq (car r) 'err) (progn (free-all! st acc) r)
+          (split-pieces st x axis (cdr sizes) (fx+ off (fx* (car sizes) (nth axis ss))) (cons (cdr r) acc))))))
+
+  ;; SPLIT x axis size|sizes: equal chunks of one size, or pieces that must cover the axis exactly.
+  (def- split ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (axis (axis-arg args 1 (length (rt/tensorslot-shape x))))
+               (want (ints-arg args 2 "sizes")))
+      (let ((n (nth axis (rt/tensorslot-shape x))))
+        (cond
+          ((or (null want) (exists-below? want 0) (equal want '(0)))
+           (fail "BAD_ARG" "split sizes must be positive"))
+          ((and (null (cdr want)) (fx>= (fx/ (fx- n 1) (car want)) (MAX-PIECES)))
+           (fail "ERR_OOM" "split makes more than " (str (MAX-PIECES)) " pieces"))
+          ((null (cdr want)) (split-pieces st x axis (chunks n (car want) nil) 0 nil))
+          ((not (= (sum-list want 0) n)) (fail "SHAPE_MISMATCH" "split sizes must add up to " (str n)))
+          (t (split-pieces st x axis want 0 nil))))))
+
+  ;; True if any entry is below lo.
+  (def- exists-below? ((xs (list i64)) (lo i64)) -> bool
+    (cond ((null xs) nil) ((fx< (car xs) lo) t) (t (exists-below? (cdr xs) lo))))
+
+  ;; Exact sum.
+  (def- sum-list ((xs (list i64)) (acc int)) -> int (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))
+
+  ;; Lowest and highest element index a strided view can touch, starting from off.
+  (def- index-span ((shape (list i64)) (ss (list i64)) (lo int) (hi int)) -> (pair int int)
+    (if (null shape) (cons lo hi)
+      (let ((reach (* (- (car shape) 1) (car ss))))
+        (if (< reach 0) (index-span (cdr shape) (cdr ss) (+ lo reach) hi)
+          (index-span (cdr shape) (cdr ss) lo (+ hi reach))))))
+
+  ;; True if every index of the view lies in [0, n).
+  (def- view-fits? ((shape (list i64)) (ss (list i64)) (off i64) (n i64)) -> bool
+    (let ((span (index-span shape ss off off)))
+      (and (>= (car span) 0) (< (cdr span) n))))
+
+  ;; Byte strides from element strides. One that is too large to scale belongs to an extent of 1, which walk! drops.
+  (def- byte-strides ((ss (list i64)) (w i64)) -> (list i64)
+    (if (null ss) nil
+      (cons (fx* w (car ss)) (byte-strides (cdr ss) w))))
+
+  ;; COPY_STRIDED x rank in-off shape in-strides out-n out-off out-strides: copies one strided view into another
+  ;; over a zeroed rank-1 output. Strides count elements and may be negative; both views are checked up front.
+  (def- copy-strided ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (rank (rt/arg-i64 args 1 "rank"))
+               (in-off (rt/arg-i64 args 2 "in-off"))
+               (shape (ints-arg args 3 "shape"))
+               (is (ints-arg args 4 "in-strides"))
+               (out-n (count-arg args 5 "out-numel"))
+               (out-off (rt/arg-i64 args 6 "out-off"))
+               (os (ints-arg args 7 "out-strides")))
+      (let ((total (rt/shape-numel shape)) (w (width x)))
+        (cond
+          ((or (fx< rank 1) (fx> rank 8) (not (fx= (length shape) rank)) (not (fx= (length is) rank))
+               (not (fx= (length os) rank)))
+           (fail "ERR_PARSE" "copy_strided needs rank 1 to 8 and matching lists"))
+          ((exists-below? shape 0) (fail "BAD_ARG" "negative shape dim"))
+          ((or (fx< total 0) (fx> total out-n)) (fail "BAD_ARG" "copy_strided shape exceeds out_numel"))
+          ((and (fx> total 0) (not (and (view-fits? shape is in-off (rt/tensorslot-numel x))
+                                        (view-fits? shape os out-off out-n))))
+           (fail "OOB" "copy_strided index out of bounds"))
+          (t
+           (with-out (out st (rt/tensorslot-dtype x) (list out-n))
+             (let ((bs (byte-strides is w)))
+               (walk! shape bs bs bs (byte-strides os w)
+                      (fx+ (rt/tensorslot-host-ptr x) (fx* w in-off)) 0 0
+                      (fx+ (rt/tensorslot-host-ptr out) (fx* w out-off))
+                      (lambda ((d Dim) (p i64) (_b i64) (_c i64) (o i64)) -> i64
+                        (copy-row! w (dim-n d) o (dim-o d) p (dim-a d)))))))))))
+
+  ;; ---- Indexing ----
+
+  ;; Checks that n indices all lie in [0, limit), so the copy loops need no checks and nothing is half written.
+  (def- indices-ok? ((dt i64) (w i64) (p i64) (n i64) (limit i64)) -> bool !ffi
+    (if (fx<= n 0) t
+      (let ((k (load-i dt p)))
+        (if (or (< k 0) (>= k limit)) nil (indices-ok? dt w (fx+ p w) (fx- n 1) limit)))))
+
+  ;; Fails with OOB unless every index is in range.
+  (def- check-indices ((idx rt/TensorSlot) (limit i64) (verb str)) -> (pair sym any) !ffi
+    (if (indices-ok? (rt/tensorslot-dtype idx) (width idx) (rt/tensorslot-host-ptr idx) (rt/tensorslot-numel idx) limit)
+      (rt/ok-val t)
+      (fail "OOB" verb " index out of bounds")))
+
+  ;; Reads an index that has already been checked, so it fits a fixnum.
+  (def- index-at ((dt i64) (p i64)) -> i64 !ffi
+    (if (fx= dt (rt/DT-I32)) (ffi-read-i32 p 0) (ffi-read-i64-fx p 0)))
+
+  ;; Copies the n-byte rows of base chosen by k indices.
+  (def- take-rows! ((o i64) (base i64) (n i64) (idt i64) (iw i64) (ip i64) (k i64)) -> i64 !ffi
+    (if (fx<= k 0) 0
+      (progn
+        (copy-bytes! o (fx+ base (fx* n (index-at idt ip))) n)
+        (take-rows! (fx+ o n) base n idt iw (fx+ ip iw) (fx- k 1)))))
+
+  ;; Repeats a row selection for each of the outer blocks of rows x n bytes.
+  (def- take-blocks! ((outer i64) (o i64) (base i64) (rows i64) (n i64) (idt i64) (iw i64) (ip i64) (k i64)) -> i64 !ffi
+    (if (fx<= outer 0) 0
+      (progn
+        (take-rows! o base n idt iw ip k)
+        (take-blocks! (fx- outer 1) (fx+ o (fx* k n)) (fx+ base (fx* rows n)) rows n idt iw ip k))))
+
+  ;; Selects rows of an outer x rows x inner layout by a whole index tensor.
+  (def- selected ((st rt/RtState) (x rt/TensorSlot) (idx rt/TensorSlot) (outer i64) (rows i64) (inner i64)
+                  (shape (list i64)) (verb str)) -> (pair sym any) !ffi
+    (m/let-ok ((_ok (check-indices idx rows verb)))
+      (with-out (out st (rt/tensorslot-dtype x) shape)
+        (if (fx= (rt/tensorslot-numel out) 0) 0
+          (take-blocks! outer (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr x) rows (fx* inner (width x))
+                        (rt/tensorslot-dtype idx) (width idx) (rt/tensorslot-host-ptr idx)
+                        (rt/tensorslot-numel idx))))))
+
+  ;; INDEX_SELECT x axis idx with a rank-1 index.
+  (def- index-select ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (axis (axis-arg args 1 (length (rt/tensorslot-shape x))))
+               (idx (index-arg st args 2)))
+      (if (not (fx= (length (rt/tensorslot-shape idx)) 1)) (fail "SHAPE_MISMATCH" "index_select needs a rank-1 index")
+        (bind (outer rows inner) (around (rt/tensorslot-shape x) axis)
+          (selected st x idx outer rows inner
+                    (splice (rt/tensorslot-shape x) axis (list (rt/tensorslot-numel idx))) "index_select")))))
+
+  ;; EMBEDDING table idx: a row of the rank-2 table for every index, in the index's shape.
+  (def- embedding ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "table"))
+               (idx (index-arg st args 1)))
+      (let ((shape (rt/tensorslot-shape x)))
+        (if (not (fx= (length shape) 2)) (fail "SHAPE_MISMATCH" "embedding needs a rank-2 table")
+          (selected st x idx 1 (car shape) (cadr shape)
+                    (append (rt/tensorslot-shape idx) (cdr shape)) "embedding")))))
+
+  ;; GATHER table idx rows cols: EMBEDDING over a table whose layout is given instead of read from its shape.
+  (def- gather ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "table"))
+               (idx (index-arg st args 1))
+               (rows (count-arg args 2 "rows"))
+               (cols (count-arg args 3 "cols")))
+      (if (> (* rows cols) (rt/tensorslot-numel x)) (fail "BAD_ARG" "gather table is smaller than rows x cols")
+        (selected st x idx 1 rows cols (append (rt/tensorslot-shape idx) (list cols)) "gather"))))
+
+  ;; True if the index fits inside x on every axis but one, as the per-element forms require.
+  (def- index-fits? ((is (list i64)) (xs (list i64)) (axis i64)) -> bool
+    (cond
+      ((or (null is) (null xs)) (and (null is) (null xs)))
+      ((and (not (fx= axis 0)) (fx> (car is) (car xs))) nil)
+      (t (index-fits? (cdr is) (cdr xs) (fx- axis 1)))))
+
+  ;; Copies n elements, each from p plus its index times the axis stride.
+  (def- gather-row! ((w i64) (n i64) (o i64) (p i64) (sp i64) (idt i64) (ip i64) (si i64) (along i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (progn
+        (copy-bytes! o (fx+ p (fx* along (index-at idt ip))) w)
+        (gather-row! w (fx- n 1) (fx+ o w) (fx+ p sp) sp idt (fx+ ip si) si along))))
+
+  ;; GATHER_AXIS x axis idx: out[..i..] = x[..idx[..i..]..], with the index's shape.
+  (def- gather-axis ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (axis (axis-arg args 1 (length (rt/tensorslot-shape x))))
+               (idx (index-arg st args 2)))
+      (let* ((shape (rt/tensorslot-shape idx)) (w (width x)) (idt (rt/tensorslot-dtype idx))
+             (xs (strides (rt/tensorslot-shape x) w)) (is (strides shape (width idx))) (along (nth axis xs)))
+        (if (not (index-fits? shape (rt/tensorslot-shape x) axis))
+          (fail "SHAPE_MISMATCH" "gather index does not fit the tensor off the axis")
+          (m/let-ok ((_ok (check-indices idx (nth axis (rt/tensorslot-shape x)) "gather")))
+            (with-out (out st (rt/tensorslot-dtype x) shape)
+              (walk! shape (splice xs axis (list 0)) is is (strides shape w)
+                     (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr idx) 0 (rt/tensorslot-host-ptr out)
+                     (lambda ((d Dim) (p i64) (ip i64) (_c i64) (o i64)) -> i64
+                       (gather-row! w (dim-n d) o p (dim-a d) idt ip (dim-b d) along)))))))))
+
+  ;; Adds n source elements, each into o plus its index times the axis stride. The two dtypes differ only when
+  ;; 16-bit floats accumulate in f32.
+  (def- scatter-row! ((dt i64) (n i64) (o i64) (so i64) (sdt i64) (p i64) (sp i64)
+                      (idt i64) (ip i64) (si i64) (along i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((q (fx+ o (fx* along (index-at idt ip)))))
+        (if (float-dt? dt) (store-f! dt q (f64+ (load-f dt q) (load-f sdt p)))
+          (store-i! dt q (+ (load-i dt q) (load-i sdt p))))
+        (scatter-row! dt (fx- n 1) (fx+ o so) so sdt (fx+ p sp) sp idt (fx+ ip si) si along))))
+
+  ;; Adds src into acc: shape is the iteration space, os and along address acc, ss and is address src and idx.
+  (def- scatter! ((acc rt/TensorSlot) (src rt/TensorSlot) (idx rt/TensorSlot) (shape (list i64))
+                  (os (list i64)) (along i64) (ss (list i64)) (is (list i64))) -> i64 !ffi
+    (let ((dt (rt/tensorslot-dtype acc)) (sdt (rt/tensorslot-dtype src)) (idt (rt/tensorslot-dtype idx)))
+      (walk! shape ss is is os (rt/tensorslot-host-ptr src) (rt/tensorslot-host-ptr idx) 0
+             (rt/tensorslot-host-ptr acc)
+             (lambda ((d Dim) (p i64) (ip i64) (_c i64) (o i64)) -> i64
+               (scatter-row! dt (dim-n d) o (dim-o d) sdt p (dim-a d) idt ip (dim-b d) along)))))
+
+  ;; The dtype that sums accumulate in: f32 for the 16-bit floats, else the tensor's own.
+  (def- sum-dtype ((dt i64)) -> i64
+    (if (or (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))) (rt/DT-F32) dt))
+
+  ;; Hands back an accumulator in dtype dt, replacing it if it was a wider temporary.
+  (def- narrowed ((st rt/RtState) (acc rt/TensorSlot) (dt i64)) -> (pair sym any) !ffi
+    (if (fx= (rt/tensorslot-dtype acc) dt) (rt/ok-val (rt/tensorslot-handle acc))
+      (let ((r (converted st dt acc)))
+        (rt/rt-tensor-free! st (rt/tensorslot-handle acc))
+        r)))
+
+  ;; SCATTER_ADD rows cols idx src: adds row i of src into row idx[i] of a zeroed rows x cols tensor.
+  (def- scatter-add ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((rows (count-arg args 0 "rows"))
+               (cols (count-arg args 1 "cols"))
+               (idx (index-arg st args 2))
+               (src (rt/arg-tensor st args 3 "src")))
+      (let* ((dt (rt/tensorslot-dtype src)) (k (rt/tensorslot-numel idx)) (w (rt/dtype-size (sum-dtype dt))))
+        (if (or (not (float-dt? dt)) (not (= (* k cols) (rt/tensorslot-numel src))))
+          (fail "BAD_ARG" "scatter_add needs a float source with one row per index")
+          (m/let-ok ((_ok (check-indices idx rows "scatter_add"))
+                     (acc (rt/rt-tensor-alloc! st (sum-dtype dt) (list rows cols) nil)))
+            (scatter! acc src idx (list k cols) (list 0 w) (fx* cols w) (strides (list k cols) (width src))
+                      (list (width idx) 0))
+            (narrowed st acc dt))))))
+
+  ;; SCATTER_ADD_AXIS x axis idx src: a copy of x with out[..idx[..i..]..] += src[..i..].
+  (def- scatter-add-axis ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))
+               (axis (axis-arg args 1 (length (rt/tensorslot-shape x))))
+               (idx (index-arg st args 2))
+               (src (rt/arg-tensor st args 3 "src"))
+               (_same (same-dtype x src)))
+      (let ((shape (rt/tensorslot-shape idx)) (dt (rt/tensorslot-dtype x)))
+        (if (not (and (index-fits? shape (rt/tensorslot-shape x) axis)
+                      (index-fits? shape (rt/tensorslot-shape src) -1)))
+          (fail "SHAPE_MISMATCH" "scatter_add index does not fit the tensor or the source")
+          (m/let-ok ((_ok (check-indices idx (nth axis (rt/tensorslot-shape x)) "scatter_add"))
+                     (h (converted st (sum-dtype dt) x))
+                     (acc (rt/rt-tensor-get st h)))
+            (let ((os (strides (rt/tensorslot-shape x) (width acc))))
+              (scatter! acc src idx shape (splice os axis (list 0)) (nth axis os)
+                        (strides (rt/tensorslot-shape src) (width src)) (strides shape (width idx)))
+              (narrowed st acc dt)))))))
+
+  ;; ---- Registration ----
+
+  ;; Unary verbs and the ops they name on the EW_UNARY wire form.
+  (def- UNARY () -> (list (pair str sym))
+    (list (cons "NEG" 'neg) (cons "ABS" 'abs) (cons "EXP" 'exp) (cons "LOG" 'log) (cons "SQRT" 'sqrt)
+      (cons "RSQRT" 'rsqrt) (cons "SIN" 'sin) (cons "COS" 'cos) (cons "TANH" 'tanh) (cons "RELU" 'relu)
+      (cons "SIGMOID" 'sigmoid) (cons "SILU" 'silu) (cons "GELU" 'gelu)))
+
+  ;; Binary verbs and the ops they name on the EW_BINARY wire form; plain MAX and MIN are reductions.
+  (def- BINARY () -> (list (pair str sym))
+    (list (cons "ADD" 'add) (cons "SUB" 'sub) (cons "MUL" 'mul) (cons "DIV" 'div) (cons "POW" 'pow)
+      (cons "MAXIMUM" 'max) (cons "MINIMUM" 'min) (cons "EQ" 'eq) (cons "NE" 'ne) (cons "LT" 'lt)
+      (cons "LE" 'le) (cons "GT" 'gt) (cons "GE" 'ge)))
+
+  ;; Reductions that take only an axis and keepdim.
+  (def- REDUCTIONS () -> (list (pair str sym))
+    (list (cons "SUM" 'sum) (cons "PROD" 'prod) (cons "MAX" 'max) (cons "MIN" 'min)
+      (cons "MEAN" 'mean) (cons "ARGMAX" 'argmax) (cons "ARGMIN" 'argmin)))
+
+  ;; Finds an op by its lowercase wire name.
+  (def- op-arg ((name str) (ops (list (pair str sym)))) -> (pair sym any)
+    (cond
+      ((null ops) (fail "BAD_OP" "unknown op: " name))
+      ((equal name (str (cdr (car ops)))) (rt/ok-val (cdr (car ops))))
+      (t (op-arg name (cdr ops)))))
+
+  ;; EW_UNARY op x.
+  (def- ew-unary ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((op (op-arg (car args) (UNARY)))
+               (x (rt/arg-tensor st args 1 "x")))
+      (map-unary st op x)))
+
+  ;; EW_BINARY op a b.
+  (def- ew-binary ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((op (op-arg (car args) (BINARY)))
+               (a (rt/arg-tensor st args 1 "a"))
+               (b (rt/arg-tensor st args 2 "b")))
+      (flat-binary st op a b)))
+
+  ;; EW_TERNARY where cond a b.
+  (def- ew-ternary ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (equal (car args) "where") (flat-where st args) (fail "ERR_PARSE" "ternary op must be where")))
+
+  ;; Registers a verb taking lo to hi arguments (hi < 0 is unbounded), behind the checks every verb shares.
+  (def- verb! ((reg rt/VerbRegistry) (name str) (lo i64) (hi i64) (h Handler)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register! reg name
+      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+        (let ((n (length args)))
+          (cond
+            ((rt/rt-poisoned? st) (fail "ERR_SESSION_POISONED" "runtime state is poisoned"))
+            ((rt/rt-is-cuda st) (fail "ERR_NO_CUDA" name " is CPU-only"))
+            ((or (fx< n lo) (and (fx>= hi 0) (fx> n hi)))
+             (fail "ERR_PARSE" "wrong number of " name " args: " (str n)))
+            (t (h st args)))))))
+
+  ;; NEG x and its siblings.
+  (def- unary-verb ((st rt/RtState) (op sym) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args 0 "x"))) (map-unary st op x)))
+
+  ;; ADD a b and its siblings.
+  (def- binary-verb ((st rt/RtState) (op sym) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((a (rt/arg-tensor st args 0 "a"))
+               (b (rt/arg-tensor st args 1 "b")))
+      (map-binary st op a b)))
+
+  ;; One verb per unary op.
+  (def- unary-verbs! ((reg rt/VerbRegistry) (ops (list (pair str sym)))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null ops) reg
+      (let ((op (cdr (car ops))))
+        (unary-verbs!
+          (verb! reg (car (car ops)) 1 1
+                 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (unary-verb st op args)))
+          (cdr ops)))))
+
+  ;; One tensor verb and one scalar verb per binary op.
+  (def- binary-verbs! ((reg rt/VerbRegistry) (ops (list (pair str sym)))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null ops) reg
+      (let* ((op (cdr (car ops)))
+             (name (car (car ops)))
+             (r1 (verb! reg name 2 2
+                        (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (binary-verb st op args))))
+             (r2 (verb! r1 (cat name "_SCALAR") 2 2
+                        (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (binary-scalar st op args)))))
+        (binary-verbs! r2 (cdr ops)))))
+
+  ;; One verb per plain reduction.
+  (def- reduction-verbs! ((reg rt/VerbRegistry) (ops (list (pair str sym)))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null ops) reg
+      (let ((op (cdr (car ops))))
+        (reduction-verbs!
+          (verb! reg (car (car ops)) 1 3
+                 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (reduce st op args 0.0)))
+          (cdr ops)))))
+
+  ;; Creation verbs.
+  (def- creation-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (m/-> reg
+      (verb! "ZEROS" 2 2 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (constant st args 0)))
+      (verb! "ONES" 2 2 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (constant st args 1)))
+      (verb! "FULL" 3 3 full)
+      (verb! "FILL" 3 3 fill)
+      (verb! "ARANGE" 2 4 arange)
+      (verb! "LINSPACE" 4 4 linspace)
+      (verb! "EYE" 2 3 eye)
+      (verb! "RAND" 3 3 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (random st args nil)))
+      (verb! "RANDN" 3 3 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (random st args t)))
+      (verb! "FILL_RAND" 4 4 fill-rand)
+      (verb! "CLONE" 1 1 clone)
+      (verb! "CAST" 2 2 cast)))
+
+  ;; Shape and indexing verbs.
+  (def- layout-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (m/-> reg
+      (verb! "RESHAPE" 2 2 reshape)
+      (verb! "TRANSPOSE" 1 3 transpose)
+      (verb! "PERMUTE" 2 2 permute)
+      (verb! "SLICE" 4 5 slice-axis)
+      (verb! "CAT" 2 -1 concat)
+      (verb! "CONCAT" 2 -1 concat)
+      (verb! "CONCAT2" 5 5 concat2)
+      (verb! "STACK" 2 -1 stack)
+      (verb! "SPLIT" 3 3 split)
+      (verb! "COPY_STRIDED" 8 8 copy-strided)
+      (verb! "INDEX_SELECT" 3 3 index-select)
+      (verb! "EMBEDDING" 2 2 embedding)
+      (verb! "GATHER" 4 4 gather)
+      (verb! "GATHER_AXIS" 3 3 gather-axis)
+      (verb! "SCATTER_ADD" 4 4 scatter-add)
+      (verb! "SCATTER_ADD_AXIS" 4 4 scatter-add-axis)))
+
+  ;; The registry is persistent: returns reg with every verb of this module installed.
+  (def register-ops-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (m/-> reg
+      (creation-verbs!)
+      (unary-verbs! (UNARY))
+      (binary-verbs! (BINARY))
+      (reduction-verbs! (REDUCTIONS))
+      (layout-verbs!)
+      (verb! "VAR" 1 4 variance)
+      (verb! "NORM" 1 4 norm)
+      (verb! "REDUCE_AXIS" 5 5 reduce-axis)
+      (verb! "CLAMP" 3 3 clamp)
+      (verb! "WHERE" 3 3 where)
+      (verb! "EW_UNARY" 2 2 ew-unary)
+      (verb! "EW_BINARY" 3 3 ew-binary)
+      (verb! "EW_TERNARY" 4 4 ew-ternary))))

@@ -1,0 +1,405 @@
+;;; Standalone executable suite for cpu.fp8 and the frozen verb registry.
+;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_fp8.aln
+;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
+
+(import cpu.fp8 :as fp8)
+(import cpu.rt_iface :as rt)
+(import ml.bin_codec :as bc)
+
+;; Fail the executable on the first mismatch, with the case in the error text.
+(def- check ((pass bool) (label str)) -> bool
+  (if pass t (error (cat "FP8 test failed: " label))))
+
+;; An independent dyadic reference evaluates the format formula by multiplication.
+(def- pow2 ((e i64) (acc f64)) -> f64
+  (cond
+    ((fx= e 0) acc)
+    ((fx< e 0) (pow2 (fx+ e 1) (f64* acc 0.5)))
+    (t (pow2 (fx- e 1) (f64* acc 2.0)))))
+
+;; Evaluate finite positive codes without the production bit rebias or rounding.
+(def- reference-magnitude ((mag i64) (e5 bool)) -> f64
+  (let* ((radix (if e5 4 8))
+         (bias (if e5 15 7))
+         (exp (fx/ mag radix))
+         (mantissa (f64/ (f64 (fxmod mag radix)) (f64 radix))))
+    (if (fx= exp 0)
+      (pow2 (fx- 1 bias) mantissa)
+      (pow2 (fx- exp bias) (f64+ 1.0 mantissa)))))
+
+;; Select a scalar API without dispatch so codec comparisons stay pure.
+(def- encode ((x f64) (e5 bool)) -> i64
+  (if e5 (fp8/encode-e5m2 x) (fp8/encode-e4m3 x)))
+
+;; Select a scalar decoder for the format under test.
+(def- decode ((code i64) (e5 bool)) -> f64
+  (if e5 (fp8/decode-e5m2 code) (fp8/decode-e4m3 code)))
+
+;; Inject the sign bit, including for zero, Infinity, and NaN.
+(def- signed ((x f64) (neg bool)) -> f64
+  (if neg (bits->f64 (u64-or (f64->bits x) 9223372036854775808)) x))
+
+;; Cover all finite bytes and classify every nonfinite encoding, including sign.
+(def- check-codes ((i i64) (e5 bool)) -> bool
+  (if (fx= i 256)
+    t
+    (let* ((mag (fxand i 127))
+           (neg (fx>= i 128))
+           (nan (fx> mag (if e5 124 126)))
+           (inf (and e5 (fx= mag 124)))
+           (x (decode i e5))
+           (expected (if (and e5 nan) (if neg 254 126) i))
+           (where (cat (if e5 "E5M2 byte " "E4M3FN byte ") (str i))))
+      (check (u64= (u64-shr (f64->bits x) 63) (if neg 1 0)) (cat where " sign"))
+      (check (cond
+               (nan (not (f64= x x)))
+               (inf (u64= (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+               (t (f64= x (signed (reference-magnitude mag e5) neg))))
+             (cat where " decode"))
+      (check (fx= (encode x e5) expected) (cat where " round trip"))
+      (check-codes (fx+ i 1) e5))))
+
+;; Probe the exact F64 midpoint and both neighboring F64 values, with both signs.
+(def- check-boundary ((lower i64) (mid f64) (e5 bool) (neg bool)) -> bool
+  (let* ((sign (if neg 128 0))
+         (lo (fx+ sign lower))
+         (hi (fx+ lo 1))
+         (bits (f64->bits mid))
+         (where (cat (if e5 "E5M2 " "E4M3FN ") "boundary " (str lo))))
+    (check (fx= (encode (signed (bits->f64 (u64- bits 1)) neg) e5) lo) (cat where " below"))
+    (check (fx= (encode (signed mid neg) e5) (if (fx= (fxand lower 1) 0) lo hi)) (cat where " tie"))
+    (check (fx= (encode (signed (bits->f64 (u64+ bits 1)) neg) e5) hi) (cat where " above"))))
+
+;; Include the zero/subnormal and subnormal/normal carries in the midpoint sweep.
+(def- check-midpoints ((i i64) (max-code i64) (e5 bool)) -> bool
+  (if (fx= i max-code)
+    t
+    (let ((mid (f64* 0.5 (f64+ (reference-magnitude i e5) (reference-magnitude (fx+ i 1) e5)))))
+      (check-boundary i mid e5 nil)
+      (check-boundary i mid e5 t)
+      (check-midpoints (fx+ i 1) max-code e5))))
+
+;; Check overflow policy and values much smaller than the FP8 subnormal domain.
+(def- check-extremes ((neg bool)) -> bool
+  (let* ((sign (if neg 128 0))
+         (huge (signed (bits->f64 9218868437227405311) neg))
+         (inf (signed (bits->f64 9218868437227405312) neg))
+         (tiny (signed (bits->f64 1) neg)))
+    (check (and (fx= (encode huge nil) (fx+ sign 126)) (fx= (encode inf nil) (fx+ sign 126))) "E4M3FN saturates huge finite and infinite values")
+    (check (fx= (encode (signed 464.0 neg) nil) (fx+ sign 126)) "E4M3FN finite saturation near NaN code")
+    (check (and (fx= (encode huge t) (fx+ sign 124)) (fx= (encode inf t) (fx+ sign 124))) "E5M2 IEEE overflow and infinity")
+    (check-boundary 123 61440.0 t neg)
+    (check (and (fx= (encode tiny nil) sign) (fx= (encode tiny t) sign)) "F64 subnormals preserve zero sign")))
+
+;; Report both the expected operation and the returned error code on failure.
+(def- require-ok ((r (pair sym any)) (where str)) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat where ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Create a host slot with checked allocation and caller-controlled contents.
+(def- tensor ((st rt/RtState) (dtype i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (require-ok (rt/rt-tensor-alloc! st dtype shape nil) "allocate test tensor"))
+
+;; Use actual tensor handles in dispatch, not direct calls into the handlers.
+(def- handle ((s rt/TensorSlot)) -> str (str (rt/tensorslot-handle s)))
+
+;; Resolve the new tensor handle returned by a successful FP8 verb.
+(def- call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot (!ffi !dyn)
+  (let ((h (require-ok (rt/verb-dispatch reg st verb args) verb)))
+    (require-ok (rt/rt-tensor-get st h) "read result tensor")))
+
+;; Check result metadata as well as payloads.
+(def- check-type ((s rt/TensorSlot) (dt i64) (shape (list i64)) (label str)) -> bool
+  (check (and (fx= (rt/tensorslot-dtype s) dt) (equal (rt/tensorslot-shape s) shape)) label))
+
+;; Write an F32 tensor from a small list of exact values.
+(def- write-values! ((ptr i64) (i i64) (values (list f64))) -> i64 !ffi
+  (if (null values)
+    0
+    (progn
+      (ffi-write-f32 ptr (fx* i 4) (car values))
+      (write-values! ptr (fx+ i 1) (cdr values)))))
+
+;; Check every expected multiplier in row-major order.
+(def- check-values ((ptr i64) (i i64) (values (list f64))) -> bool !ffi
+  (if (null values)
+    t
+    (progn
+      (check (f64= (ffi-read-f32 ptr (fx* i 4)) (car values)) (cat "F32 payload index " (str i)))
+      (check-values ptr (fx+ i 1) (cdr values)))))
+
+;; Use a distinct dyadic scale in each row/block, with the peak on its final item.
+(def- scale-input ((i i64) (max-val f64)) -> f64
+  (let* ((r (fx/ i 131))
+         (c (fxmod i 131))
+         (s (f64 (fxshl 1 (fx+ (fx* r 2) (fxshr c 7))))))
+    (cond
+      ((or (fx= c 127) (fx= c 130)) (f64* max-val (f64- 0.0 s)))
+      ((fx= (fxmod c 3) 0) (signed 0.0 t))
+      ((fx= (fxmod c 3) 1) s)
+      (t (f64* s 1.5)))))
+
+;; Fill the odd-width fixture without using the codec or amax logic under test.
+(def- fill-scale-input! ((p i64) (i i64) (max-val f64)) -> i64 !ffi
+  (if (fx= i 262)
+    0
+    (progn
+      (ffi-write-f32 p (fx* i 4) (scale-input i max-val))
+      (fill-scale-input! p (fx+ i 1) max-val))))
+
+;; Fixture values are exactly representable with all three scale layouts.
+(def- check-reconstruction ((p i64) (i i64) (max-val f64)) -> bool !ffi
+  (if (fx= i 262)
+    t
+    (progn
+      (check (u64= (f64->bits (ffi-read-f32 p (fx* i 4))) (f64->bits (scale-input i max-val)))
+             (cat "scale reconstruction index " (str i)))
+      (check-reconstruction p (fx+ i 1) max-val))))
+
+;; Exercise amax and both conversion verbs using the returned scale tensor.
+(def- check-scale-mode ((reg rt/VerbRegistry) (st rt/RtState) (src rt/TensorSlot) (e5 bool) (mode str) (shape (list i64)) (expected (list f64))) -> bool (!ffi !dyn)
+  (let* ((fmt (if e5 "e5m2" "e4m3"))
+         (max-val (if e5 57344.0 448.0))
+         (scale (call reg st "FP8_AMAX_SCALE" (if (equal mode "tensor") (list (handle src) fmt) (list (handle src) fmt mode))))
+         (q (call reg st (if e5 "FP8_QUANTIZE_E5M2" "FP8_QUANTIZE_E4M3") (list (handle src) (handle scale) mode)))
+         (x (call reg st (if e5 "FP8_DEQUANTIZE_E5M2" "FP8_DEQUANTIZE_E4M3") (list (handle q) (handle scale) mode))))
+    (check-type scale (rt/DT-F32) shape "amax metadata")
+    (check-values (rt/tensorslot-host-ptr scale) 0 expected)
+    (check-type q (rt/DT-U8) (list 2 131) "quantize metadata")
+    (check-type x (rt/DT-F32) (list 2 131) "dequantize metadata")
+    (if (equal mode "block128")
+      (let ((p (rt/tensorslot-host-ptr q)) (code (if e5 251 254)))
+        (check (and (fx= (ffi-read-u8 p 127) code) (fx= (ffi-read-u8 p 130) code)
+                    (fx= (ffi-read-u8 p 258) code) (fx= (ffi-read-u8 p 261) code))
+               "each block independently reaches the max finite code"))
+      t)
+    (check-reconstruction (rt/tensorslot-host-ptr x) 0 max-val)))
+
+;; Reuse one tensor per format across all scale modes.
+(def- check-scale-modes ((reg rt/VerbRegistry) (st rt/RtState) (e5 bool)) -> bool (!ffi !dyn)
+  (let ((src (tensor st (rt/DT-F32) (list 2 131))))
+    (fill-scale-input! (rt/tensorslot-host-ptr src) 0 (if e5 57344.0 448.0))
+    (check-scale-mode reg st src e5 "tensor" (list) (list 8.0))
+    (check-scale-mode reg st src e5 "row" (list 2) (list 2.0 8.0))
+    (check-scale-mode reg st src e5 "block128" (list 2 2) (list 1.0 2.0 4.0 8.0))))
+
+;; Verify BF16 input, unscaled conversion, empty rows, special inputs, and scale underflow.
+(def- check-scale-edges ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((bf (tensor st (rt/DT-BF16) (list 3)))
+         (bp (rt/tensorslot-host-ptr bf))
+         (empty (tensor st (rt/DT-F32) (list 2 0)))
+         (special (tensor st (rt/DT-F32) (list 3)))
+         (sp (rt/tensorslot-host-ptr special)))
+    (ffi-write-u16 bp 0 16320) ;; 1.5
+    (ffi-write-u16 bp 2 32768) ;; -0
+    (ffi-write-u16 bp 4 50144) ;; -448
+    (ffi-write-i32 sp 0 1)
+    (ffi-write-i32 sp 4 2139095040)
+    (ffi-write-i32 sp 8 2143289344)
+    (let* ((bs (call reg st "FP8_AMAX_SCALE" (list (handle bf) "e4m3" "row")))
+           (q (call reg st "FP8_QUANTIZE_E4M3" (list (handle bf))))
+           (x (call reg st "FP8_DEQUANTIZE_E4M3" (list (handle q))))
+           (er (call reg st "FP8_AMAX_SCALE" (list (handle empty) "e4m3" "row")))
+           (eb (call reg st "FP8_AMAX_SCALE" (list (handle empty) "e4m3" "block128")))
+           (eqt (call reg st "FP8_QUANTIZE_E4M3" (list (handle empty) (handle eb) "block128")))
+           (ss (call reg st "FP8_AMAX_SCALE" (list (handle special) "e5m2")))
+           (sq (call reg st "FP8_QUANTIZE_E5M2" (list (handle special) (handle ss))))
+           (sx (call reg st "FP8_DEQUANTIZE_E5M2" (list (handle sq) (handle ss))))
+           (qp (rt/tensorslot-host-ptr sq)))
+      (check-values (rt/tensorslot-host-ptr bs) 0 (list 1.0))
+      (check-values (rt/tensorslot-host-ptr x) 0 (list 1.5 0.0 -448.0))
+      (check (fx= (ffi-read-u32 (rt/tensorslot-host-ptr x) 4) 2147483648) "unscaled BF16 negative zero")
+      (check-values (rt/tensorslot-host-ptr er) 0 (list 1.0 1.0))
+      (check-type eb (rt/DT-F32) (list 2 0) "empty block scale")
+      (check-type eqt (rt/DT-U8) (list 2 0) "empty block quantize")
+      (check (fx= (ffi-read-u32 (rt/tensorslot-host-ptr ss) 0) 1) "positive scale despite F32 underflow")
+      (check (and (fx= (ffi-read-u8 qp 0) 60) (fx= (ffi-read-u8 qp 1) 124) (fx= (ffi-read-u8 qp 2) 126)) "E5M2 special quantization")
+      (check (fx= (ffi-read-u32 (rt/tensorslot-host-ptr sx) 4) 2139095040) "E5M2 dequantize infinity")
+      (let ((nan (ffi-read-f32 (rt/tensorslot-host-ptr sx) 8)))
+        (check (not (f64= nan nan)) "E5M2 dequantize NaN")))))
+
+;; The logical matrices produce different values along the outer and K axes.
+(def- sample ((outer i64) (k i64) (b bool)) -> i64
+  (fxmod (fx+ (fx* outer (if b 5 3)) (fx+ (fx* k (if b 3 5)) (fx/ k 7))) 8))
+
+;; List exact E4M3 codes for [0, .5, -1, 1.5, -.25, 2, -3, .125].
+(def- sample-code ((i i64)) -> i64
+  (nth i '(0 48 184 60 168 64 196 32)))
+
+;; The F32 oracle does not decode bytes through the implementation.
+(def- sample-value ((i i64)) -> f64
+  (nth i '(0.0 0.5 -1.0 1.5 -0.25 2.0 -3.0 0.125)))
+
+;; Lay out an operand either as contiguous K-vectors or as their transpose.
+(def- fill-operand! ((p i64) (outer i64) (k i64) (i i64) (b bool) (k-unit bool)) -> i64 !ffi
+  (if (fx= i (fx* outer k))
+    0
+    (let ((r (fx/ i k)) (j (fxmod i k)))
+      (ffi-write-u8 p (if k-unit i (fx+ (fx* j outer) r)) (sample-code (sample r j b)))
+      (fill-operand! p outer k (fx+ i 1) b k-unit))))
+
+;; Use positive powers of two so a widened dot can be compared bit-for-bit with F32.
+(def- matrix-scale ((outer i64) (b128 i64) (blocked bool) (b bool)) -> f64
+  (cond
+    (blocked
+     (pow2 (fx- (fxmod (fx+ (fx* outer (if b 2 1)) (fx* b128 (if b 1 2))) 5) 2) 1.0))
+    (b 0.5)
+    (t 2.0)))
+
+;; Fill the 3 K blocks of the 259-wide fixture in logical outer order.
+(def- fill-matrix-scales! ((p i64) (i i64) (end i64) (blocked bool) (b bool)) -> i64 !ffi
+  (if (fx= i end)
+    0
+    (progn
+      (ffi-write-f32 p (fx* i 4) (matrix-scale (fx/ i 3) (fxmod i 3) blocked b))
+      (fill-matrix-scales! p (fx+ i 1) end blocked b))))
+
+;; Round each scaled product and add in F32 K order, not by 128-wide partials.
+(def- f32-dot ((r i64) (c i64) (k i64) (a-blocked bool) (b-blocked bool) (acc f64)) -> f64
+  (if (fx= k 259)
+    acc
+    (let* ((block (fx/ k 128))
+           (a (f64* (sample-value (sample r k nil)) (matrix-scale r block a-blocked nil)))
+           (b (f64* (sample-value (sample c k t)) (matrix-scale c block b-blocked t)))
+           (ab (f32-bits->f64 (f64->f32-bits (f64* a b)))))
+      (f32-dot r c (fx+ k 1) a-blocked b-blocked (f32-bits->f64 (f64->f32-bits (f64+ acc ab)))))))
+
+;; Compare every output cell in both storage dtypes.
+(def- check-gemm-cells ((f i64) (bf i64) (i i64) (ab bool) (bb bool) (layout str)) -> bool !ffi
+  (if (fx= i 15)
+    t
+    (let* ((v (f32-dot (fx/ i 5) (fxmod i 5) 0 ab bb 0.0))
+           (label (cat layout " cell " (str i))))
+      (check (fx= (ffi-read-u32 f (fx* i 4)) (f64->f32-bits v)) (cat label " F32 parity"))
+      (check (fx= (ffi-read-u16 bf (fx* i 2)) (bc/bf16-to-bits v)) (cat label " BF16 parity"))
+      (check-gemm-cells f bf (fx+ i 1) ab bb layout))))
+
+;; Exercise one combination of independently scalar or block-128 operand scales.
+(def- check-gemm-scales ((reg rt/VerbRegistry) (st rt/RtState) (a rt/TensorSlot) (b rt/TensorSlot) (layout str) (ab bool) (bb bool)) -> bool (!ffi !dyn)
+  (let ((sa (tensor st (rt/DT-F32) (if ab (list 3 3) (list))))
+        (sb (tensor st (rt/DT-F32) (if bb (list 5 3) (list 1)))))
+    (fill-matrix-scales! (rt/tensorslot-host-ptr sa) 0 (rt/tensorslot-numel sa) ab nil)
+    (fill-matrix-scales! (rt/tensorslot-host-ptr sb) 0 (rt/tensorslot-numel sb) bb t)
+    (let* ((args (list (handle a) (handle b) (handle sa) (handle sb) "3" "5" "259" layout))
+           (f (call reg st "FP8_GEMM_CPU" args))
+           (bf (call reg st "FP8_GEMM_CPU" (append args (list "bf16")))))
+      (check-type f (rt/DT-F32) (list 3 5) "GEMM F32 metadata")
+      (check-type bf (rt/DT-BF16) (list 3 5) "GEMM BF16 metadata")
+      (check-gemm-cells (rt/tensorslot-host-ptr f) (rt/tensorslot-host-ptr bf) 0 ab bb layout))))
+
+;; Build physically distinct operands for every transpose mode.
+(def- check-gemm-layout ((reg rt/VerbRegistry) (st rt/RtState) (layout str)) -> bool (!ffi !dyn)
+  (let* ((ak (fx= (byte layout 0) 78))
+         (bk (fx= (byte layout 1) 84))
+         (a (tensor st (rt/DT-U8) (if ak (list 3 259) (list 259 3))))
+         (b (tensor st (rt/DT-U8) (if bk (list 5 259) (list 259 5)))))
+    (fill-operand! (rt/tensorslot-host-ptr a) 3 259 0 nil ak)
+    (fill-operand! (rt/tensorslot-host-ptr b) 5 259 0 t bk)
+    (check-gemm-scales reg st a b layout nil nil)
+    (check-gemm-scales reg st a b layout t nil)
+    (check-gemm-scales reg st a b layout nil t)
+    (check-gemm-scales reg st a b layout t t)))
+
+;; Check both directions of BF16 round-to-even using independently known words.
+(def- check-gemm-ties ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((a (tensor st (rt/DT-U8) (list 1 2)))
+         (b (tensor st (rt/DT-U8) (list 2 2)))
+         (s (tensor st (rt/DT-F32) (list)))
+         (ap (rt/tensorslot-host-ptr a))
+         (bp (rt/tensorslot-host-ptr b)))
+    (ffi-write-u8 ap 0 56) (ffi-write-u8 ap 1 56)
+    (ffi-write-u8 bp 0 56) (ffi-write-u8 bp 1 56)
+    (ffi-write-u8 bp 2 2) (ffi-write-u8 bp 3 6)
+    (ffi-write-f32 (rt/tensorslot-host-ptr s) 0 1.0)
+    (let* ((args (list (handle a) (handle b) (handle s) (handle s) "1" "2" "2"))
+           (f (call reg st "FP8_GEMM_CPU" args))
+           (bf (call reg st "FP8_GEMM_CPU" (append args (list "NN" "bf16"))))
+           (bp (rt/tensorslot-host-ptr bf)))
+      (check-values (rt/tensorslot-host-ptr f) 0 (list 1.00390625 1.01171875))
+      (check (and (fx= (ffi-read-u16 bp 0) 16256) (fx= (ffi-read-u16 bp 2) 16258)) "GEMM BF16 ties-to-even"))))
+
+;; Assert errors at the protocol boundary, preserving the runtime's exact code.
+(def- expect-error ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (code str)) -> bool (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)) (cat verb " expected " code))))
+
+;; Cover malformed calls, wrong geometry, invalid scales and stale handles.
+(def- check-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((x (tensor st (rt/DT-F32) (list 1 1)))
+         (q (tensor st (rt/DT-U8) (list 1 1)))
+         (s (tensor st (rt/DT-F32) (list)))
+         (qargs (list (handle q) (handle q) (handle s) (handle s)))
+         (next (fx+ 1 (rt/tensorslot-handle s))))
+    (expect-error reg st "FP8_NOT_A_VERB" (list) "ERR_UNKNOWN_VERB")
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list) "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list "broken") "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list "999999") "ERR_NOT_FOUND")
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list (handle q)) "ERR_DTYPE")
+    (expect-error reg st "FP8_DEQUANTIZE_E5M2" (list (handle x)) "ERR_DTYPE")
+    (expect-error reg st "FP8_AMAX_SCALE" (list (handle q) "e4m3") "ERR_DTYPE")
+    (expect-error reg st "FP8_AMAX_SCALE" (list (handle x) "e3m4") "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_AMAX_SCALE" (list (handle x) "e4m3" "tile") "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_AMAX_SCALE" (list (handle s) "e4m3" "row") "ERR_SHAPE")
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list (handle x) (handle q)) "ERR_DTYPE")
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list (handle x) (handle x)) "ERR_SHAPE")
+    (expect-error reg st "FP8_QUANTIZE_E5M2" (list (handle x) (handle s)) "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_DEQUANTIZE_E4M3" (list (handle q) (handle s) "block128") "ERR_SHAPE")
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "0" "1" "1")) "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "1" "1" "1" "XY")) "ERR_INVALID_ARG")
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "1" "1" "1" "NN" "i32")) "ERR_DTYPE")
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "2" "1" "1")) "ERR_SHAPE")
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "1152921504606846975" "1" "2")) "ERR_SHAPE")
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "1" "1" "1")) "ERR_INVALID_ARG")
+    (ffi-write-i32 (rt/tensorslot-host-ptr s) 0 2139095040)
+    (expect-error reg st "FP8_GEMM_CPU" (append qargs (list "1" "1" "1")) "ERR_INVALID_ARG")
+    (ffi-write-i32 (rt/tensorslot-host-ptr s) 0 2143289344)
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list (handle x) (handle s)) "ERR_INVALID_ARG")
+    (ffi-write-f32 (rt/tensorslot-host-ptr s) 0 -1.0)
+    (expect-error reg st "FP8_QUANTIZE_E4M3" (list (handle x) (handle s)) "ERR_INVALID_ARG")
+    (require-ok (rt/rt-tensor-free! st (rt/tensorslot-handle q)) "free stale handle")
+    (expect-error reg st "FP8_DEQUANTIZE_E4M3" (list (handle q)) "ERR_NOT_FOUND")
+    (check (fx= (rt/tensorslot-handle (tensor st (rt/DT-U8) (list))) next) "failed verbs never allocate output")))
+
+;; Every verb of the registry must refuse a poisoned session, even a call with no arguments.
+(def- all-poisoned ((reg rt/VerbRegistry) (st rt/RtState) (names (list str)) (want str)) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (let ((r (rt/verb-dispatch reg st (car names) nil)))
+      (check (equal want (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+        (cat (car names) " on a poisoned session"))
+      (all-poisoned reg st (cdr names) want))))
+
+;; Poison a session and try every verb.
+(def- test-poisoned ((reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (ffi-write-i64 (rt/rtstate-raw st) 32 4)
+    (all-poisoned reg st (rt/verb-names reg) "ERR_SESSION_POISONED")
+    (rt/rt-state-destroy! st)))
+
+;; Run scalar checks before checking the same runtime through actual verb dispatch.
+(def main () -> i64 (!io !ffi !dyn)
+  (check-codes 0 nil)
+  (check-codes 0 t)
+  (check-midpoints 0 126 nil)
+  (check-midpoints 0 123 t)
+  (check-extremes nil)
+  (check-extremes t)
+  (print "[PASS] 512 FP8 encodings and 500 signed rounding boundaries")
+  (let* ((reg (fp8/register-fp8-verbs! (rt/verb-registry-new)))
+         (st (rt/rt-state-new 1)))
+    (check (fx= (len (rt/verb-names reg)) 6) "registered verb count")
+    (check-scale-modes reg st nil)
+    (check-scale-modes reg st t)
+    (check-scale-edges reg st)
+    (print "[PASS] FP8 tensor, row, and block-128 scale and conversion")
+    (check-gemm-layout reg st "NN")
+    (check-gemm-layout reg st "NT")
+    (check-gemm-layout reg st "TN")
+    (check-gemm-layout reg st "TT")
+    (check-gemm-ties reg st)
+    (print "[PASS] FP8 GEMM F32 reference and BF16 output, 4 layouts x 4 scale pairs")
+    (check-errors reg st)
+    (test-poisoned reg)
+    (print "[PASS] FP8 dispatch errors and no allocation on failure")
+    (rt/rt-state-destroy! st))
+  0)

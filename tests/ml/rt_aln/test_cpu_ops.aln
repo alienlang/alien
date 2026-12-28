@@ -1,0 +1,903 @@
+;;; Standalone compiled test of the CPU tensor verbs: link with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; and --link-lib dl --link-lib pthread --link-lib m, then execute the binary.
+(import cpu.rt_iface :as rt)
+(import cpu.ops :as ops)
+(import ml.philox :as ph)
+
+;; One runtime with the verbs installed, as a session would hold them.
+(struct Rig (st rt/RtState) (reg rt/VerbRegistry))
+
+;; ---- Fixtures: raw memory is read and written here without using the module under test ----
+
+;; Reports the exact comparison that failed; NaNs compare by spelling.
+(def- check ((label str) (want any) (got any)) -> i64
+  (if (equal (format-sexp want) (format-sexp got)) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Writes one element. 16-bit floats are given as raw bits, other floats and integers as values.
+(def- poke! ((dt i64) (p i64) (v any)) -> i64 !ffi
+  (progn
+    (case dt
+      (0 (ffi-write-f32 p 0 v))
+      (1 (ffi-write-f64 p 0 v))
+      ((2 3) (ffi-write-i32 p 0 v))
+      (4 (ffi-write-i64 p 0 v))
+      (5 (ffi-write-u64 p 0 v))
+      ((7 8) (ffi-write-u16 p 0 v))
+      (else (ffi-write-u8 p 0 v)))
+    0))
+
+;; Reads one element in the same convention.
+(def- peek ((dt i64) (p i64)) -> any !ffi
+  (case dt
+    (0 (ffi-read-f32 p 0))
+    (1 (ffi-read-f64 p 0))
+    (2 (ffi-read-i32 p 0))
+    (3 (ffi-read-u32 p 0))
+    (4 (ffi-read-i64 p 0))
+    (5 (ffi-read-u64 p 0))
+    ((7 8) (ffi-read-u16 p 0))
+    (else (ffi-read-u8 p 0))))
+
+;; Writes a list of elements.
+(def- poke-all! ((dt i64) (p i64) (vs (list any))) -> i64 !ffi
+  (if (null vs) 0
+    (progn (poke! dt p (car vs)) (poke-all! dt (fx+ p (rt/dtype-size dt)) (cdr vs)))))
+
+;; Reads n elements.
+(def- peek-all ((dt i64) (p i64) (n i64) (acc (list any))) -> (list any) !ffi
+  (if (fx= n 0) (reverse acc)
+    (peek-all dt (fx+ p (rt/dtype-size dt)) (fx- n 1) (cons (peek dt p) acc))))
+
+;; Unwraps a successful result.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Allocates a tensor and gives its handle in wire form.
+(def- tensor ((r Rig) (dt i64) (shape (list i64)) (vs (list any))) -> str !ffi
+  (let ((x (ok "alloc" (rt/rt-tensor-alloc! (rig-st r) dt shape nil))))
+    (check "fixture size" (rt/tensorslot-numel x) (length vs))
+    (poke-all! dt (rt/tensorslot-host-ptr x) vs)
+    (str (rt/tensorslot-handle x))))
+
+;; Looks a tensor up by wire handle.
+(def- slot ((r Rig) (h str)) -> rt/TensorSlot !ffi (ok "lookup" (rt/rt-tensor-get (rig-st r) (int h))))
+
+;; Dispatches a verb given as one wire line.
+(def- send ((r Rig) (line str)) -> (pair sym any) (!ffi !dyn)
+  (let ((toks (words line 0 0 nil)))
+    (rt/verb-dispatch (rig-reg r) (rig-st r) (car toks) (cdr toks))))
+
+;; Splits on single spaces.
+(def- words ((s str) (from i64) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx= i (len s)) (reverse (cons (sub s from i) acc)))
+    ((fx= (byte s i) 32) (words s (fx+ i 1) (fx+ i 1) (cons (sub s from i) acc)))
+    (t (words s from (fx+ i 1) acc))))
+
+;; Runs a verb that must succeed and gives the new handle.
+(def- run ((r Rig) (line str)) -> str (!ffi !dyn) (str (ok line (send r line))))
+
+;; Frees a wire handle.
+(def- free! ((r Rig) (h str)) -> i64 !ffi (progn (ok "free" (rt/rt-tensor-free! (rig-st r) (int h))) 0))
+
+;; Checks dtype, shape and every element of a tensor.
+(def- check-tensor ((r Rig) (label str) (h str) (dt i64) (shape (list i64)) (vs (list any))) -> i64 !ffi
+  (let ((x (slot r h)))
+    (check (cat label " dtype") (rt/dtype-to-str dt) (rt/dtype-to-str (rt/tensorslot-dtype x)))
+    (check (cat label " shape") shape (rt/tensorslot-shape x))
+    (check label vs (peek-all dt (rt/tensorslot-host-ptr x) (rt/tensorslot-numel x) nil))))
+
+;; Runs a verb and checks its whole result.
+(def- expect ((r Rig) (line str) (dt i64) (shape (list i64)) (vs (list any))) -> i64 (!ffi !dyn)
+  (let ((h (run r line)))
+    (check-tensor r line h dt shape vs)
+    (free! r h)))
+
+;; Number of live tensors.
+(def- live ((r Rig)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw (rig-st r)) 8))
+
+;; Runs a verb that must fail with a code, and must not leave any tensor behind.
+(def- expect-err ((r Rig) (line str) (code str)) -> i64 (!ffi !dyn)
+  (let* ((before (live r)) (res (send r line)))
+    (if (eq (car res) 'ok) (error (cat line ": expected " code ", got ok")) 0)
+    (check (cat line " (" (rt/rterr-msg (cdr res)) ")") code (rt/rterr-code (cdr res)))
+    (check (cat line " leaves no tensor") before (live r))))
+
+;; The integers from i to n - 1.
+(def- iota ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (iota (fx+ i 1) n))))
+
+;; The same integers as floats.
+(def- fiota ((i i64) (n i64)) -> (list f64) (if (fx>= i n) nil (cons (f64 i) (fiota (fx+ i 1) n))))
+
+;; Every float a list holds, within a relative tolerance of the expected value.
+(def- close-all ((label str) (want (list f64)) (got (list any)) (tol f64)) -> i64
+  (cond
+    ((and (null want) (null got)) 0)
+    ((or (null want) (null got)) (error (cat label ": length mismatch")))
+    (t (let* ((w (car want)) (d (f64- (car got) w)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+              (aw (if (f64< w 0.0) (f64- 0.0 w) w)))
+         (if (f64> ad (f64* tol aw)) (check label w (car got)) (close-all label (cdr want) (cdr got) tol))))))
+
+;; ---- Creation ----
+
+;; Every fill form, scalar spelling and range check.
+(def- test-fill ((r Rig)) -> i64 (!ffi !dyn)
+  (progn
+    (expect r "ZEROS f32 2,3" 0 '(2 3) '(0.0 0.0 0.0 0.0 0.0 0.0))
+    (expect r "ZEROS i64 0,3" 4 '(0 3) nil)
+    (expect r "ONES bf16 3" 8 '(3) '(16256 16256 16256))
+    (expect r "ONES f16 scalar" 7 nil '(15360))
+    (expect r "ONES bool 2" 6 '(2) '(1 1))
+    (expect r "FULL f64 1,5 -2.5e-1" 1 '(1 5) '(-0.25 -0.25 -0.25 -0.25 -0.25))
+    (expect r "FULL f32 2 .5" 0 '(2) '(0.5 0.5))
+    (expect r "FULL f32 2 0x3fc00000" 0 '(2) '(1.5 1.5))
+    (expect r "FULL f64 1 0xBFF0000000000000" 1 '(1) '(-1.0))
+    (expect r "FULL bf16 1 0x4049" 8 '(1) '(16457))
+    (expect r "FULL f16 1 0x3c01" 7 '(1) '(15361))
+    (expect r "FULL f16 3 65520" 7 '(3) '(31744 31744 31744))
+    (expect r "FULL f16 1 65519.99" 7 '(1) '(31743))
+    (expect r "FULL f32 1 -Inf" 0 '(1) (list (f64 "-inf")))
+    (expect r "FULL f32 1 nan" 0 '(1) (list (f64 "nan")))
+    (expect r "FULL u64 2 18446744073709551615" 5 '(2) '(18446744073709551615 18446744073709551615))
+    (expect r "FULL i64 1 -9223372036854775808" 4 '(1) '(-9223372036854775808))
+    (expect r "FULL i32 5 -7" 2 '(5) '(-7 -7 -7 -7 -7))
+    (expect r "FULL bool 1 -9" 6 '(1) '(1))
+    (expect r "FILL u8 4 255" 9 '(4) '(255 255 255 255))
+    (expect r "FILL u32 3 4294967295" 3 '(3) '(4294967295 4294967295 4294967295))
+    (expect-err r "FULL u8 1 256" "ERR_PARSE")
+    (expect-err r "FULL u32 1 -1" "ERR_PARSE")
+    (expect-err r "FULL i32 1 2147483648" "ERR_PARSE")
+    (expect-err r "FULL u64 1 18446744073709551616" "ERR_PARSE")
+    (expect-err r "FULL i32 1 1.5" "ERR_PARSE")
+    (expect-err r "FULL f32 1 1e39" "ERR_PARSE")
+    (expect-err r "FULL f64 1 1e999" "ERR_PARSE")
+    (expect-err r "FULL f32 1 0x3fc0" "ERR_PARSE")
+    (expect-err r "FULL f32 1 0x3fc0000g" "ERR_PARSE")
+    (expect-err r "FULL f32 1 1.5x" "ERR_PARSE")
+    (expect-err r "FULL f32 1 ." "ERR_PARSE")
+    (expect-err r "FULL f32 1 1e" "ERR_PARSE")
+    (expect-err r "FULL f32 1 -" "ERR_PARSE")
+    (expect-err r "FULL q8 1 1" "ERR_DTYPE")
+    (expect-err r "FULL f32 2,-1 1" "ERR_SHAPE")
+    (expect-err r "FILL f32 -1 1" "BAD_ARG")))
+
+;; Ranges and identity matrices.
+(def- test-ranges ((r Rig)) -> i64 (!ffi !dyn)
+  (progn
+    (expect r "ARANGE f32 4" 0 '(4) '(0.0 1.0 2.0 3.0))
+    (expect r "ARANGE bool 3" 6 '(3) '(0 1 1))
+    (expect r "ARANGE bf16 3" 8 '(3) '(0 16256 16384))
+    (expect r "ARANGE i64 0" 4 '(0) nil)
+    (expect r "ARANGE i32 5 -4 -3" 2 '(3) '(5 2 -1))
+    (expect r "ARANGE i32 5 2" 2 '(0) nil)
+    (expect r "ARANGE u8 254 258" 9 '(4) '(254 255 0 1))
+    (expect r "ARANGE i64 9223372036854775800 9223372036854775807 3" 4 '(3)
+            '(9223372036854775800 9223372036854775803 9223372036854775806))
+    (expect r "ARANGE u64 18446744073709551610 18446744073709551615 2" 5 '(3)
+            '(18446744073709551610 18446744073709551612 18446744073709551614))
+    (expect r "ARANGE u64 9223372036854775809 9223372036854775806 -1" 5 '(3)
+            '(9223372036854775809 9223372036854775808 9223372036854775807))
+    (expect r "ARANGE u64 0 18446744073709551615 18446744073709551614" 5 '(2) '(0 18446744073709551614))
+    (expect r "ARANGE u64 -1 1" 5 '(2) '(18446744073709551615 0))
+    (expect-err r "ARANGE u64 0 18446744073709551616" "ERR_PARSE")
+    (expect-err r "ARANGE i64 0 9223372036854775808" "ERR_PARSE")
+    (expect-err r "ARANGE u64 0 18446744073709551615" "BAD_ARG")
+    (expect r "ARANGE f64 0 1 0.25" 1 '(4) '(0.0 0.25 0.5 0.75))
+    (expect r "ARANGE f64 1 0 -0.4" 1 '(3) (list 1.0 (f64+ 1.0 (f64* 1.0 -0.4)) (f64+ 1.0 (f64* 2.0 -0.4))))
+    (expect-err r "ARANGE i32 0 5 0" "BAD_ARG")
+    (expect-err r "ARANGE f32 0 5 0" "BAD_ARG")
+    (expect-err r "ARANGE f32 0 inf" "BAD_ARG")
+    (expect-err r "ARANGE f32 -1" "BAD_ARG")
+    (expect r "LINSPACE f64 0 1 5" 1 '(5) '(0.0 0.25 0.5 0.75 1.0))
+    (expect r "LINSPACE f64 -0.1 0.7 2" 1 '(2) '(-0.1 0.7))
+    (check "exact last point" 1.0 (nth 49 (values-of r "LINSPACE f64 0 1 50")))
+    (expect r "LINSPACE f32 3 9 1" 0 '(1) '(3.0))
+    (expect r "LINSPACE f32 3 9 0" 0 '(0) nil)
+    (expect-err r "LINSPACE i32 0 1 2" "BAD_DTYPE")
+    (expect r "EYE i32 3" 2 '(3 3) '(1 0 0 0 1 0 0 0 1))
+    (expect r "EYE f32 2 3" 0 '(2 3) '(1.0 0.0 0.0 0.0 1.0 0.0))
+    (expect r "EYE u8 3 2" 9 '(3 2) '(1 0 0 1 0 0))
+    (expect r "EYE f16 0" 7 '(0 0) nil)))
+
+;; Sum of a list of floats.
+(def- fsum ((xs (list any)) (acc f64)) -> f64 (if (null xs) acc (fsum (cdr xs) (f64+ acc (car xs)))))
+
+;; Sum of squares of a list of floats.
+(def- fsumsq ((xs (list any)) (acc f64)) -> f64
+  (if (null xs) acc (fsumsq (cdr xs) (f64+ acc (f64* (car xs) (car xs))))))
+
+;; True if every value lies in [0, below).
+(def- all-in? ((xs (list any)) (below any)) -> bool
+  (cond ((null xs) t) ((or (< (car xs) (if (f64p below) 0.0 0)) (not (< (car xs) below))) nil)
+        (t (all-in? (cdr xs) below))))
+
+;; The elements of a fresh tensor, which is then freed.
+(def- values-of ((r Rig) (line str)) -> (list any) (!ffi !dyn)
+  (let* ((h (run r line)) (x (slot r h)) (dt (rt/tensorslot-dtype x))
+         (vs (peek-all dt (rt/tensorslot-host-ptr x) (rt/tensorslot-numel x) nil)))
+    (free! r h)
+    vs))
+
+;; The f32 streams must be those of the library generator; the others must be deterministic, in range and
+;; have the right moments. FILL_RAND words come from an independent C evaluation of its hash.
+(def- test-random ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((key (ph/rng-key-from-int -42)))
+    (check "RAND stream" (f32-vec->list (ph/rng-uniform-f32-vec key 11) 0) (values-of r "RAND f32 11 -42"))
+    (check "RANDN stream" (f32-vec->list (ph/rng-normal-f32-vec key 11) 0) (values-of r "RANDN f32 11 -42"))
+    (check "RAND prefix" (values-of r "RAND f64 5 7") (firsts 5 (values-of r "RAND f64 3,3 7")))
+    (check "seeds differ" nil (equal (values-of r "RAND f64 5 7") (values-of r "RAND f64 5 8")))
+    (check "f64 range" t (all-in? (values-of r "RAND f64 4000 1") 1.0))
+    (check "f16 stays below one" t (all-in? (values-of r "RAND f16 9000 1") 15360))
+    (check "bf16 stays below one" t (all-in? (values-of r "RAND bf16 4000 1") 16256))
+    (check "uniform mean" t (near? (f64/ (fsum (values-of r "RAND f64 8000 3") 0.0) 8000.0) 0.5 0.015))
+    (let ((xs (values-of r "RANDN f64 8000 3")))
+      (check "normal mean" t (near? (f64/ (fsum xs 0.0) 8000.0) 0.0 0.05))
+      (check "normal variance" t (near? (f64/ (fsumsq xs 0.0) 8000.0) 1.0 0.06)))
+    (expect-err r "RAND i32 4 1" "BAD_DTYPE")
+    (expect r "RAND f32 0 1" 0 '(0) nil)
+    (check "FILL_RAND words" '(2558727586 3884737525 2527106773 3651102562) (values-of r "FILL_RAND u32 4 -7 0.5"))
+    (check "FILL_RAND floats" (list (f32-bits->f64 3201235413) (f32-bits->f64 3183713504)
+                                     (f32-bits->f64 3201482450) (f32-bits->f64 3189342818))
+           (values-of r "FILL_RAND f32 4 -7 0.5"))
+    (expect-err r "FILL_RAND f64 4 1 1" "ERR_PARSE")))
+
+;; True within an absolute tolerance.
+(def- near? ((x f64) (want f64) (tol f64)) -> bool
+  (and (f64< (f64- x want) tol) (f64< (f64- want x) tol)))
+
+;; The first n entries.
+(def- firsts ((n i64) (xs (list any))) -> (list any) (if (fx= n 0) nil (cons (car xs) (firsts (fx- n 1) (cdr xs)))))
+
+;; Elements of a packed f32 vector.
+(def- f32-vec->list ((v f32-vec) (i i64)) -> (list any)
+  (if (fx= i (f32-vec-len v)) nil (cons (f32-vec-ref v i) (f32-vec->list v (fx+ i 1)))))
+
+;; ---- Casts ----
+
+;; Spellings of 0, 1, 3 and 100 as stored elements of each dtype.
+(def- small-values ((dt i64)) -> (list any)
+  (case dt
+    ((0 1) '(0.0 1.0 3.0 100.0))
+    (7 '(0 15360 16896 22080))
+    (8 '(0 16256 16448 17096))
+    (6 '(0 1 1 1))
+    (else '(0 1 3 100))))
+
+;; Casts between every pair of dtypes; a boolean on either side keeps only truth.
+(def- test-cast-pairs ((r Rig) (from i64) (to i64)) -> i64 (!ffi !dyn)
+  (cond
+    ((fx= from 10) 0)
+    ((fx= to 10) (test-cast-pairs r (fx+ from 1) 0))
+    (t (let ((h (tensor r from '(2 2) (small-values from))))
+         (expect r (cat "CAST " (rt/dtype-to-str to) " " h) to '(2 2)
+                 (if (fx= from 6) (let ((v (small-values to))) (list (nth 0 v) (nth 1 v) (nth 1 v) (nth 1 v)))
+                   (small-values to)))
+         (free! r h)
+         (test-cast-pairs r from (fx+ to 1))))))
+
+;; Casts one list of values and checks the stored result.
+(def- cast-case ((r Rig) (from i64) (vs (list any)) (to i64) (want (list any))) -> i64 (!ffi !dyn)
+  (let ((h (tensor r from (list (length vs)) vs)))
+    (expect r (cat "CAST " (rt/dtype-to-str to) " " h) to (list (length vs)) want)
+    (free! r h)))
+
+;; Saturation, wrapping, and single rounding where a detour through another format would round twice.
+(def- test-cast-edges ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((inf (f64 "inf")) (ninf (f64 "-inf")) (nan (f64 "nan")))
+    (cast-case r 1 (list nan inf ninf -1.9 1.9 3e9) 2 '(0 2147483647 -2147483648 -1 1 2147483647))
+    (cast-case r 1 (list nan inf ninf -1.9 4294967294.9) 3 '(0 4294967295 0 0 4294967294))
+    (cast-case r 1 (list nan inf ninf 9223372036854774784.0 -9223372036854775808.0) 4
+               '(0 9223372036854775807 -9223372036854775808 9223372036854774784 -9223372036854775808))
+    (cast-case r 0 (list nan inf ninf 9223372036854775808.0 0.5) 5
+               '(0 18446744073709551615 0 9223372036854775808 0))
+    (cast-case r 1 (list nan 255.9 -3.0 300.0 254.99) 9 '(0 255 0 255 254))
+    (cast-case r 1 (list nan 0.0 -0.0 0.25) 6 '(1 0 0 1))
+    ;; A signaling NaN whose payload sits below the narrow formats must not turn into infinity.
+    (cast-case r 1 (list (bits->f64 9218868437227405313)) 8 '(32704))
+    (cast-case r 1 (list (bits->f64 9218868437227405313)) 7 '(32256))
+    ;; Any nonzero byte is a true boolean, and reads as 1.
+    (cast-case r 6 '(2 0 255) 2 '(1 0 1))
+    (cast-case r 2 '(-1 256 65537) 9 '(255 0 1))
+    (cast-case r 2 '(-1 -2147483648) 5 '(18446744073709551615 18446744071562067968))
+    (cast-case r 5 '(18446744073709551615 9223372036854775808) 4 '(-1 -9223372036854775808))
+    (cast-case r 4 '(4294967296 -4294967297) 2 '(0 -1))
+    (cast-case r 2 '(256 0 -1) 6 '(1 0 1))
+    ;; 2^60 + 2^36 + 1 rounds up in f32 but would tie down after rounding to f64 first.
+    (cast-case r 4 '(1152921573326323713 9007199254740993) 0 '(1152921642045800448.0 9007199254740992.0))
+    (cast-case r 5 '(18446744073709551615) 0 '(18446744073709551616.0))
+    ;; 1 + 2^-11 + 2^-40 and 1 + 2^-8 + 2^-40 are just above ties that f32 cannot see.
+    (cast-case r 1 (list 1.0004882812509095 1.00048828125 1.00146484375) 7 '(15361 15360 15362))
+    (cast-case r 1 (list 1.0039062500009095 1.00390625 1.01171875) 8 '(16257 16256 16258))
+    (cast-case r 1 (list -0.0 6e-8 2.9e-8 65520.0 -65519.9 6.097e-5 inf ninf) 7
+               '(32768 1 0 31744 64511 1023 31744 64512))
+    (cast-case r 1 (list 1e-40 4.6e-41 4.5e-41 3.4e38 3.39e38) 8 '(1 1 0 32640 32639))
+    (cast-case r 7 '(1 1023 31743 64512 32768) 1
+               '(5.960464477539063e-8 6.097555160522461e-5 65504.0 -inf -0.0))
+    0))
+
+;; Widening then narrowing must reproduce all 65536 encodings, except that signaling NaNs become quiet.
+(def- test-half-roundtrip ((r Rig) (dt i64) (inf i64) (quiet i64)) -> i64 (!ffi !dyn)
+  (let* ((bits (iota-tail 65535 nil))
+         (h (tensor r dt '(256 256) bits))
+         (wide (run r (cat "CAST f32 " h)))
+         (back (run r (cat "CAST " (rt/dtype-to-str dt) " " wide))))
+    (check-half (peek-all dt (rt/tensorslot-host-ptr (slot r back)) 65536 nil) 0 inf quiet)
+    (free! r h)
+    (free! r wide)
+    (free! r back)))
+
+;; Descending construction keeps the list tail recursive.
+(def- iota-tail ((i i64) (acc (list i64))) -> (list i64) (if (fx< i 0) acc (iota-tail (fx- i 1) (cons i acc))))
+
+;; Compares encodings i, i + 1, .. with their expected round trip.
+(def- check-half ((xs (list any)) (i i64) (inf i64) (quiet i64)) -> i64
+  (if (null xs) 0
+    (let ((want (if (fx> (fxand i 32767) inf) (fxor i quiet) i)))
+      (if (fx= want (car xs)) (check-half (cdr xs) (fx+ i 1) inf quiet) (check "half round trip" want (car xs))))))
+
+;; ---- Elementwise ----
+
+;; Unary verbs at points whose images are known to 17 digits, in f64 and rounded in f32.
+(def- test-unary-values ((r Rig) (cases (list any))) -> i64 (!ffi !dyn)
+  (if (null cases) 0
+    (let* ((verb (car (car cases))) (xs '(-2.0 -0.5 0.5 1.0 3.0))
+           (h (tensor r 1 '(5) xs)) (h32 (tensor r 0 '(5) xs)))
+      (close-all verb (cdr (car cases)) (values-of r (cat verb " " h)) 1.0e-15)
+      (close-all (cat verb " f32") (cdr (car cases)) (values-of r (cat verb " " h32)) 6.0e-8)
+      (check (cat verb " wire form") (values-of r (cat verb " " h))
+             (values-of r (cat "EW_UNARY " (string-downcase verb) " " h)))
+      (free! r h)
+      (free! r h32)
+      (test-unary-values r (cdr cases)))))
+
+;; Applies one verb to one list of values.
+(def- unary-case ((r Rig) (verb str) (dt i64) (vs (list any)) (want (list any))) -> i64 (!ffi !dyn)
+  (let ((h (tensor r dt (list (length vs)) vs)))
+    (expect r (cat verb " " h) dt (list (length vs)) want)
+    (free! r h)))
+
+;; Reference images, limits at infinity, signed zeros, and integers that f64 could not hold.
+(def- test-unary ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((inf (f64 "inf")) (ninf (f64 "-inf")) (nan (f64 "nan")))
+    (test-unary-values r
+      '(("EXP" 0.1353352832366127 0.6065306597126334 1.6487212707001282 2.718281828459045 20.085536923187668)
+        ("SIN" -0.9092974268256817 -0.479425538604203 0.479425538604203 0.8414709848078965 0.1411200080598672)
+        ("COS" -0.4161468365471424 0.8775825618903728 0.8775825618903728 0.5403023058681398 -0.9899924966004454)
+        ("TANH" -0.9640275800758169 -0.46211715726000973 0.46211715726000973 0.7615941559557649 0.9950547536867305)
+        ("SIGMOID" 0.11920292202211755 0.3775406687981454 0.6224593312018546 0.7310585786300049 0.9525741268224334)
+        ("SILU" -0.2384058440442351 -0.1887703343990727 0.3112296656009273 0.7310585786300049 2.8577223804673)
+        ("GELU" -0.04550026389635842 -0.15426876936299344 0.34573123063700656 0.8413447460685429 2.99595030590511)
+        ("RELU" 0.0 0.0 0.5 1.0 3.0)
+        ("NEG" 2.0 0.5 -0.5 -1.0 -3.0)
+        ("ABS" 2.0 0.5 0.5 1.0 3.0)))
+    (unary-case r "LOG" 1 (list 1.0 2.0 0.0 -1.0 inf) (list 0.0 0.6931471805599453 ninf nan inf))
+    (unary-case r "SQRT" 0 (list 4.0 2.0 -1.0 0.0) (list 2.0 1.4142135381698608 nan 0.0))
+    (unary-case r "RSQRT" 0 (list 4.0 0.0 inf) (list 0.5 inf 0.0))
+    (unary-case r "EXP" 0 (list 89.0 -110.0 ninf nan) (list inf 0.0 0.0 nan))
+    (unary-case r "SIGMOID" 1 (list ninf inf nan) (list 0.0 1.0 nan))
+    (unary-case r "TANH" 1 (list ninf inf nan) (list -1.0 1.0 nan))
+    (unary-case r "SILU" 1 (list ninf inf nan) (list 0.0 inf nan))
+    (unary-case r "GELU" 1 (list ninf inf nan) (list 0.0 inf nan))
+    (let ((tail (tensor r 1 '(2) '(-10.0 -5.0))))
+      (close-all "GELU tail" '(-7.619853024160593e-23 -1.4332578593959731e-6) (values-of r (cat "GELU " tail)) 1.0e-12))
+    (unary-case r "RELU" 1 (list -0.0 ninf inf nan) (list 0.0 0.0 inf nan))
+    (unary-case r "NEG" 1 (list 0.0 -0.0 inf) (list -0.0 0.0 ninf))
+    (unary-case r "ABS" 0 (list -0.0 ninf -1.5) (list 0.0 inf 1.5))
+    (unary-case r "NEG" 7 '(0 15360 32256) '(32768 48128 65024))
+    (unary-case r "ABS" 8 '(65472 49024) '(32704 16256))
+    (unary-case r "SQRT" 8 '(16512 16384) '(16384 16309))
+    (unary-case r "EXP" 7 '(0 15360) '(15360 16752))
+    (unary-case r "NEG" 2 '(5 -2147483648) '(-5 -2147483648))
+    (unary-case r "NEG" 9 '(5 0) '(251 0))
+    (unary-case r "NEG" 6 '(1 0) '(1 0))
+    (unary-case r "NEG" 5 '(1) '(18446744073709551615))
+    (unary-case r "ABS" 4 '(-9223372036854775807 -9223372036854775808) '(9223372036854775807 -9223372036854775808))
+    (unary-case r "RELU" 4 '(-3 9007199254740993) '(0 9007199254740993))
+    (unary-case r "RELU" 5 '(18446744073709551615) '(18446744073709551615))
+    (unary-case r "SQRT" 2 '(16 -4 10) '(4 0 3))
+    (unary-case r "SIN" 1 nil nil)
+    (expect-err r "NEG 999999" "ERR_NOT_FOUND")
+    (expect-err r "NEG x" "ERR_INVALID_ARG")
+    (expect-err r "EW_UNARY erf 1" "BAD_OP")))
+
+;; Applies a binary verb to two shaped operands.
+(def- binary-case ((r Rig) (verb str) (dt i64) (sa (list i64)) (va (list any)) (sb (list i64)) (vb (list any))
+                   (odt i64) (so (list i64)) (want (list any))) -> i64 (!ffi !dyn)
+  (let ((a (tensor r dt sa va)) (b (tensor r dt sb vb)))
+    (expect r (cat verb " " a " " b) odt so want)
+    (free! r a)
+    (free! r b)))
+
+;; Float arithmetic, IEEE special cases and all six comparisons.
+(def- test-binary-float ((r Rig)) -> i64 (!ffi !dyn)
+  (let* ((inf (f64 "inf")) (nan (f64 "nan"))
+         (go (lambda ((verb str) (want (list any))) -> i64
+               (binary-case r verb 0 '(4) '(1.0 -2.0 8.0 0.5) '(4) '(4.0 3.0 2.0 -1.0) 0 '(4) want)))
+         (cmp (lambda ((verb str) (want (list any))) -> i64
+                (binary-case r verb 1 '(5) (list 1.0 2.0 0.0 nan 3.0) '(5) (list 2.0 2.0 -0.0 nan nan) 6 '(5) want))))
+    (go "ADD" '(5.0 1.0 10.0 -0.5))
+    (go "SUB" '(-3.0 -5.0 6.0 1.5))
+    (go "MUL" '(4.0 -6.0 16.0 -0.5))
+    (go "DIV" (list 0.25 -0.6666666865348816 4.0 -0.5))
+    (go "POW" '(1.0 -8.0 64.0 2.0))
+    (go "MAXIMUM" '(4.0 3.0 8.0 0.5))
+    (go "MINIMUM" '(1.0 -2.0 2.0 -1.0))
+    (cmp "EQ" '(0 1 1 0 0))
+    (cmp "NE" '(1 0 0 1 1))
+    (cmp "LT" '(1 0 0 0 0))
+    (cmp "LE" '(1 1 1 0 0))
+    (cmp "GT" '(0 0 0 0 0))
+    (cmp "GE" '(0 1 1 0 0))
+    (binary-case r "MAXIMUM" 1 '(4) (list -0.0 0.0 nan 1.0) '(4) (list 0.0 -0.0 1.0 nan) 1 '(4) (list 0.0 0.0 nan nan))
+    (binary-case r "MINIMUM" 1 '(4) (list -0.0 0.0 nan 1.0) '(4) (list 0.0 -0.0 1.0 nan)
+                 1 '(4) (list -0.0 -0.0 nan nan))
+    (binary-case r "DIV" 1 '(3) '(1.0 -1.0 0.0) '(3) '(0.0 0.0 0.0) 1 '(3) (list inf (f64 "-inf") nan))
+    (binary-case r "ADD" 7 '(2) '(15360 31743) '(2) '(15360 31743) 7 '(2) '(16384 31744))
+    (binary-case r "MUL" 8 '(2) '(16448 16256) '(1) '(16448) 8 '(2) '(16656 16448))
+    (binary-case r "LT" 8 '(2) '(16256 16448) '(2) '(16384 16384) 6 '(2) '(1 0))
+    0))
+
+;; Broadcasting over every kind of stretched axis, and the count-based wire form.
+(def- test-broadcast ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((m '(2 3)) (v6 '(1 2 3 4 5 6)))
+    (binary-case r "ADD" 2 m v6 '(3) '(10 20 30) 2 m '(11 22 33 14 25 36))
+    (binary-case r "SUB" 2 m v6 '(2 1) '(1 2) 2 m '(0 1 2 2 3 4))
+    (binary-case r "SUB" 2 '(2 1) '(1 2) m v6 2 m '(0 -1 -2 -2 -3 -4))
+    (binary-case r "MUL" 2 '(3 1) '(1 2 3) '(1 2) '(10 100) 2 '(3 2) '(10 100 20 200 30 300))
+    (binary-case r "MUL" 0 '(2 1 2) '(1.0 2.0 3.0 4.0) '(3 1) '(1.0 10.0 100.0) 0 '(2 3 2)
+                 '(1.0 2.0 10.0 20.0 100.0 200.0 3.0 4.0 30.0 40.0 300.0 400.0))
+    (binary-case r "GT" 2 nil '(3) m v6 6 m '(1 1 0 0 0 0))
+    (binary-case r "ADD" 0 nil '(1.5) nil '(2.0) 0 nil '(3.5))
+    (binary-case r "ADD" 0 '(0 3) nil '(3) '(1.0 2.0 3.0) 0 '(0 3) nil)
+    (let ((a (tensor r 2 m v6)) (b (tensor r 2 '(6) v6)) (c (tensor r 2 '(1) '(7))) (z (tensor r 2 '(0) nil))
+          (f (tensor r 0 m (fiota 0 6))))
+      (expect r (cat "EW_BINARY add " a " " b) 2 m '(2 4 6 8 10 12))
+      (expect r (cat "EW_BINARY sub " c " " a) 2 m '(6 5 4 3 2 1))
+      (expect r (cat "EW_BINARY max " a " " c) 2 m '(7 7 7 7 7 7))
+      (expect r (cat "SUB_SCALAR " a " 1") 2 m '(0 1 2 3 4 5))
+      (expect r (cat "GE_SCALAR " a " 4") 6 m '(0 0 0 1 1 1))
+      (expect r (cat "POW_SCALAR " f " 2") 0 m '(0.0 1.0 4.0 9.0 16.0 25.0))
+      (expect-err r (cat "ADD_SCALAR " a " 1.5") "ERR_PARSE")
+      (expect-err r (cat "DIV_SCALAR " a " 0") "DIV_ZERO")
+      (expect-err r (cat "EW_BINARY add " c " " z) "SHAPE_MISMATCH")
+      (expect-err r (cat "EW_BINARY mod " a " " b) "BAD_OP")
+      (expect-err r (cat "ADD " a " " b) "SHAPE_MISMATCH")
+      (expect-err r (cat "ADD " a " " f) "BAD_DTYPE")
+      (expect-err r (cat "ADD " a) "ERR_PARSE"))))
+
+;; Exact wrapping arithmetic at every width.
+(def- test-binary-int ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((go (lambda ((verb str) (dt i64) (va (list any)) (vb (list any)) (want (list any))) -> i64
+              (let ((n (list (length va)))) (binary-case r verb dt n va n vb dt n want)))))
+    (go "ADD" 2 '(2147483647 -5) '(1 3) '(-2147483648 -2))
+    (go "MUL" 2 '(65536 123456789) '(65536 987654321) '(0 -67153019))
+    (go "MUL" 3 '(4294967295) '(4294967295) '(1))
+    (go "SUB" 9 '(3 200) '(5 100) '(254 100))
+    (go "ADD" 4 '(9223372036854775807) '(1) '(-9223372036854775808))
+    (go "MUL" 4 '(6148914691236517205 -3) '(3 5) '(-1 -15))
+    (go "MUL" 5 '(18446744073709551615) '(2) '(18446744073709551614))
+    (go "DIV" 2 '(-7 7 -7 7 -2147483648) '(2 -2 -2 2 -1) '(-3 -3 3 3 -2147483648))
+    (go "DIV" 4 '(-9223372036854775808) '(-1) '(-9223372036854775808))
+    (go "DIV" 5 '(18446744073709551615) '(2) '(9223372036854775807))
+    (go "POW" 2 '(3 -2 2) '(4 3 -1) '(81 -8 0))
+    (go "MAXIMUM" 5 '(9223372036854775808 1) '(1 2) '(9223372036854775808 2))
+    (go "MINIMUM" 4 '(-1 4) '(1 -9223372036854775808) '(-1 -9223372036854775808))
+    (go "ADD" 6 '(1 1 0) '(1 0 0) '(1 1 0))
+    (go "MUL" 6 '(1 1) '(1 0) '(1 0))
+    (binary-case r "LT" 5 '(1) '(9223372036854775808) '(1) '(1) 6 '(1) '(0))
+    (binary-case r "LT" 4 '(1) '(-9223372036854775808) '(1) '(1) 6 '(1) '(1))
+    (binary-case r "NE" 4 '(1) '(9007199254740993) '(1) '(9007199254740992) 6 '(1) '(1))
+    (binary-case r "DIV" 2 '(0) nil '(1) '(0) 2 '(0) nil)
+    0))
+
+;; EW_TERNARY where pairs by element count, not by shape, and does not broadcast.
+(def- test-flat-where ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((c23 (tensor r 6 '(2 3) '(1 0 1 0 1 0))) (c6 (tensor r 6 '(6) '(1 0 1 0 1 0))) (yes (tensor r 6 '(1) '(1)))
+        (a23 (tensor r 0 '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0))) (b6 (tensor r 0 '(6) '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0)))
+        (b32 (tensor r 0 '(3 2) '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0))) (one (tensor r 0 nil '(9.0)))
+        (row (tensor r 0 '(3) '(7.0 8.0 9.0))) (z (tensor r 0 '(0) nil)) (zc (tensor r 6 '(0 4) nil))
+        (mix '(1.0 -2.0 3.0 -4.0 5.0 -6.0)))
+    (expect r (cat "EW_TERNARY where " c23 " " a23 " " b6) 0 '(2 3) mix)
+    (expect r (cat "EW_TERNARY where " c6 " " a23 " " b32) 0 '(6) mix)
+    (expect r (cat "EW_TERNARY where " yes " " a23 " " b6) 0 '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0))
+    (expect r (cat "EW_TERNARY where " c6 " " one " " b32) 0 '(6) '(9.0 -2.0 9.0 -4.0 9.0 -6.0))
+    (expect r (cat "EW_TERNARY where " zc " " z " " z) 0 '(0 4) nil)
+    (expect-err r (cat "EW_TERNARY where " c23 " " a23 " " row) "SHAPE_MISMATCH")
+    (expect-err r (cat "EW_TERNARY where " yes " " z " " z) "SHAPE_MISMATCH")
+    (expect-err r (cat "EW_TERNARY where " c23 " " a23 " " c23) "BAD_DTYPE")
+    (expect-err r (cat "WHERE " c23 " " a23 " " b6) "SHAPE_MISMATCH")))
+
+;; Selection and clamping.
+(def- test-where-clamp ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((c (tensor r 6 '(2 1) '(1 0))) (a (tensor r 0 '(3) '(1.0 2.0 3.0))) (b (tensor r 0 nil '(-1.0)))
+        (fc (tensor r 0 '(3) (list 0.0 (f64 "nan") -0.0))) (i (tensor r 2 '(3) '(-5 0 9)))
+        (big (tensor r 4 '(2) '(9218868437227405313 -4503599627370497))) (tt (tensor r 6 nil '(1)))
+        (u (tensor r 5 '(2) '(0 18446744073709551615))) (x (tensor r 0 '(4) (list -5.0 0.25 7.0 (f64 "nan")))))
+    (expect r (cat "WHERE " c " " a " " b) 0 '(2 3) '(1.0 2.0 3.0 -1.0 -1.0 -1.0))
+    (expect r (cat "EW_TERNARY where " fc " " a " " b) 0 '(3) '(-1.0 2.0 -1.0))
+    (test-flat-where r)
+    (expect r (cat "WHERE " tt " " big " " big) 4 '(2) '(9218868437227405313 -4503599627370497))
+    (expect-err r (cat "WHERE " c " " a " " i) "BAD_DTYPE")
+    (expect-err r (cat "WHERE " big " " a " " b) "SHAPE_MISMATCH")
+    (expect-err r (cat "EW_TERNARY lerp " c " " a " " b) "ERR_PARSE")
+    (expect r (cat "CLAMP " x " -1 1") 0 '(4) (list -1.0 0.25 1.0 (f64 "nan")))
+    (expect r (cat "CLAMP " x " none 1") 0 '(4) (list -5.0 0.25 1.0 (f64 "nan")))
+    (expect r (cat "CLAMP " i " 0 none") 2 '(3) '(0 0 9))
+    (expect r (cat "CLAMP " i " 3 1") 2 '(3) '(1 1 1))
+    (expect r (cat "CLAMP " u " 1 18446744073709551614") 5 '(2) '(1 18446744073709551614))
+    (expect-err r (cat "CLAMP " x " nan 1") "BAD_ARG")
+    (expect-err r (cat "CLAMP " i " 0.5 1") "ERR_PARSE")))
+
+;; ---- Reductions ----
+
+;; Full and per-axis reductions of one small tensor with known answers.
+(def- test-reduce ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 0 '(2 3) '(1.0 5.0 3.0 4.0 2.0 6.0))) (i (tensor r 2 '(2 2 2) '(1 2 3 4 5 6 7 8)))
+        (nan (f64 "nan")))
+    (expect r (cat "SUM " x) 0 nil '(21.0))
+    (expect r (cat "SUM " x " all 1") 0 '(1 1) '(21.0))
+    (expect r (cat "SUM " x " 0") 0 '(3) '(5.0 7.0 9.0))
+    (expect r (cat "SUM " x " -1 1") 0 '(2 1) '(9.0 12.0))
+    (expect r (cat "PROD " x " 1") 0 '(2) '(15.0 48.0))
+    (expect r (cat "MEAN " x " 0 1") 0 '(1 3) '(2.5 3.5 4.5))
+    (expect r (cat "MAX " x " 0") 0 '(3) '(4.0 5.0 6.0))
+    (expect r (cat "MIN " x " 1") 0 '(2) '(1.0 2.0))
+    (expect r (cat "ARGMAX " x) 4 nil '(5))
+    (expect r (cat "ARGMAX " x " 1 1") 4 '(2 1) '(1 2))
+    (expect r (cat "ARGMIN " x " 0") 4 '(3) '(0 1 0))
+    (expect r (cat "VAR " x) 0 nil '(3.5))
+    (expect r (cat "VAR " x " 1 0 0") 0 '(2) '(2.6666667461395264 2.6666667461395264))
+    (expect r (cat "NORM " x " 0") 0 '(3) '(4.123105525970459 5.385164737701416 6.7082037925720215))
+    (expect r (cat "NORM " x " all 0 1") 0 nil '(21.0))
+    (expect r (cat "NORM " x " all 0 inf") 0 nil '(6.0))
+    (expect r (cat "NORM " x " all 0 0") 0 nil '(6.0))
+    (expect r (cat "NORM " x " all 0 3") 0 nil '(7.6116623878479))
+    (expect r (cat "SUM " i " 1") 2 '(2 2) '(4 6 12 14))
+    (expect r (cat "MAX " i " 2") 2 '(2 2) '(2 4 6 8))
+    (expect r (cat "PROD " i) 2 nil '(40320))
+    (expect r (cat "ARGMIN " i " 0") 4 '(2 2) '(0 0 0 0))
+    (expect r (cat "REDUCE_AXIS sum " x " 1 2 3") 0 '(1 3) '(5.0 7.0 9.0))
+    (expect r (cat "REDUCE_AXIS max " x " 3 2 1") 0 '(3 1) '(5.0 4.0 6.0))
+    (expect r (cat "REDUCE_AXIS max " i " 1 8 1") 2 '(1 1) '(8))
+    (expect-err r (cat "REDUCE_AXIS min " x " 1 2 3") "BAD_OP")
+    (expect-err r (cat "REDUCE_AXIS sum " x " 1 2 4") "SHAPE_MISMATCH")
+    (expect-err r (cat "REDUCE_AXIS sum " x " 1 -2 -3") "BAD_ARG")
+    (expect-err r (cat "SUM " x " 2") "BAD_ARG")
+    (expect-err r (cat "SUM " x " -3") "BAD_ARG")
+    (expect-err r (cat "SUM " x " 0 2") "BAD_ARG")
+    (expect-err r (cat "MEAN " i) "BAD_DTYPE")
+    (expect-err r (cat "NORM " x " all 0 nan") "BAD_ARG")
+    (expect-err r (cat "NORM " x " all 0 -inf") "BAD_ARG")
+    (expect-err r (cat "VAR " x " all 0 -1") "BAD_ARG")
+    (check "one-element variance" (list nan) (values-of r (cat "VAR " (tensor r 1 '(1) '(3.0)))))))
+
+;; Reduces one list with a full reduction.
+(def- fold-case ((r Rig) (verb str) (dt i64) (vs (list any)) (odt i64) (want any)) -> i64 (!ffi !dyn)
+  (let ((h (tensor r dt (list (length vs)) vs)))
+    (expect r (cat verb " " h) odt nil (list want))
+    (free! r h)))
+
+;; Ties, NaN, signed zeros, wrapping, empty axes, and accumulation beyond the element's own precision.
+(def- test-reduce-edges ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((nan (f64 "nan")) (inf (f64 "inf")) (e (tensor r 0 '(2 0) nil)) (none (tensor r 0 '(0 2) nil)))
+    (fold-case r "ARGMAX" 0 '(1.0 7.0 7.0 7.0) 4 1)
+    (fold-case r "ARGMIN" 0 '(3.0 1.0 1.0 2.0) 4 1)
+    (fold-case r "ARGMAX" 1 (list 1.0 nan 9.0 nan) 4 1)
+    (fold-case r "ARGMIN" 1 (list nan -9.0) 4 0)
+    (fold-case r "ARGMAX" 1 '(-0.0 0.0) 4 0)
+    (fold-case r "ARGMAX" 4 '(9007199254740992 9007199254740993 9007199254740993) 4 1)
+    (fold-case r "ARGMAX" 5 '(1 18446744073709551615) 4 1)
+    (fold-case r "ARGMIN" 2 '(4 -1 -1) 4 1)
+    (fold-case r "MAX" 0 (list 1.0 nan 9.0) 0 nan)
+    (fold-case r "MIN" 0 (list nan 1.0) 0 nan)
+    (fold-case r "MAX" 1 '(-0.0 0.0 -0.0) 1 0.0)
+    (fold-case r "MIN" 1 '(0.0 -0.0 0.0) 1 -0.0)
+    (fold-case r "MAX" 1 (list (f64 "-inf") (f64 "-inf")) 1 (f64 "-inf"))
+    (fold-case r "MIN" 4 '(5 -9223372036854775808) 4 -9223372036854775808)
+    (fold-case r "MAX" 8 '(16256 49024 16448) 8 16448)
+    (fold-case r "SUM" 2 '(2147483647 1) 2 -2147483648)
+    (fold-case r "SUM" 9 '(200 100) 9 44)
+    (fold-case r "SUM" 6 '(1 1) 6 1)
+    (fold-case r "SUM" 5 '(18446744073709551615 3) 5 2)
+    (fold-case r "PROD" 4 '(4611686018427387905 4 3) 4 12)
+    (fold-case r "PROD" 5 '(18446744073709551615 18446744073709551615 7) 5 7)
+    (fold-case r "SUM" 0 (list 16777216.0 1.0 1.0 -16777216.0) 0 2.0)
+    (fold-case r "SUM" 7 '(31743 31743 64511) 7 31743)
+    (fold-case r "MEAN" 7 '(31743 31743) 7 31743)
+    (fold-case r "NORM" 0 (list 3e30 4e30) 0 (f32-round 5e30))
+    (fold-case r "NORM" 1 (list 1.0 nan) 1 nan)
+    (check "zeros do not count" '(2.0) (values-of r (cat "NORM " (tensor r 1 '(4) '(0.0 2.0 -0.0 3.0)) " all 0 0")))
+    (check "negative norm order" '(0.0) (values-of r (cat "NORM " (tensor r 1 '(2) '(-0.0 1.0)) " all 0 -1")))
+    (fold-case r "SUM" 1 (list inf (f64 "-inf")) 1 nan)
+    (expect r (cat "SUM " e " 1") 0 '(2) '(0.0 0.0))
+    (expect r (cat "PROD " e " 1") 0 '(2) '(1.0 1.0))
+    (expect r (cat "MEAN " e " 1") 0 '(2) (list nan nan))
+    (expect r (cat "MAX " none " 1") 0 '(0) nil)
+    (expect r (cat "SUM " e) 0 nil '(0.0))
+    (expect-err r (cat "MAX " e " 1") "BAD_ARG")
+    (expect-err r (cat "ARGMIN " e) "BAD_ARG")
+    (expect-err r (cat "SUM " (tensor r 0 nil '(1.0)) " 0") "BAD_ARG")))
+
+;; ---- Layout: each result is compared with a model that computes source positions one element at a time ----
+
+;; Row-major strides counted in elements.
+(def- steps ((shape (list i64))) -> (list i64)
+  (if (null shape) nil (cons (rt/shape-numel (cdr shape)) (steps (cdr shape)))))
+
+;; Every flat position visited by a strided space, in row-major order.
+(def- positions ((shape (list i64)) (ss (list i64)) (off i64)) -> (list i64)
+  (if (null shape) (list off) (level 0 (car shape) (cdr shape) ss off)))
+
+;; The positions below step i of the outermost axis onward.
+(def- level ((i i64) (n i64) (rest (list i64)) (ss (list i64)) (off i64)) -> (list i64)
+  (if (fx= i n) nil
+    (append (positions rest (cdr ss) (fx+ off (fx* i (car ss)))) (level (fx+ i 1) n rest ss off))))
+
+;; Entries of xs selected by dims.
+(def- choose ((xs (list i64)) (dims (list i64))) -> (list i64)
+  (if (null dims) nil (cons (nth (car dims) xs) (choose xs (cdr dims)))))
+
+;; Comma-separated wire form.
+(def- csv ((xs (list i64))) -> str (string-join (strs xs) ","))
+
+;; Decimal spelling of each entry.
+(def- strs ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+
+;; All orders of the given axes.
+(def- orders ((left (list i64)) (done (list i64))) -> (list (list i64))
+  (if (null left) (list (reverse done)) (orders-from left left done)))
+
+;; The orders that continue with one of the axes in try.
+(def- orders-from ((try (list i64)) (left (list i64)) (done (list i64))) -> (list (list i64))
+  (if (null try) nil
+    (append (orders (without (car try) left) (cons (car try) done)) (orders-from (cdr try) left done))))
+
+;; The list without v.
+(def- without ((v i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) nil) ((fx= v (car xs)) (cdr xs)) (t (cons (car xs) (without v (cdr xs))))))
+
+;; Permutes a tensor holding 0, 1, 2, .. so that each element names its own source position.
+(def- test-orders ((r Rig) (h str) (shape (list i64)) (dims (list (list i64)))) -> i64 (!ffi !dyn)
+  (if (null dims) 0
+    (let ((out (choose shape (car dims))))
+      (expect r (cat "PERMUTE " h " " (csv (car dims))) 4 out (positions out (choose (steps shape) (car dims)) 0))
+      (test-orders r h shape (cdr dims)))))
+
+;; Every permutation of a rank-4 shape with a unit axis, then the remaining rearrangements.
+(def- test-permute ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 4 '(2 3 1 4) (iota 0 24))) (m (tensor r 9 '(2 3) '(1 2 3 4 5 6)))
+        (v (tensor r 0 '(3) '(1.0 2.0 3.0)))
+        (h (tensor r 7 '(2 2) '(1 32256 3 4))) (e (tensor r 0 '(0 3) nil)) (s (tensor r 1 nil '(2.5))))
+    (test-orders r x '(2 3 1 4) (orders '(0 1 2 3) nil))
+    (expect r (cat "TRANSPOSE " m) 9 '(3 2) '(1 4 2 5 3 6))
+    (expect r (cat "TRANSPOSE " h) 7 '(2 2) '(1 3 32256 4))
+    (expect r (cat "TRANSPOSE " x " 0 -1") 4 '(4 3 1 2) (positions '(4 3 1 2) '(1 4 4 12) 0))
+    (expect r (cat "TRANSPOSE " m " 1 1") 9 '(2 3) '(1 2 3 4 5 6))
+    (expect r (cat "TRANSPOSE " e) 0 '(3 0) nil)
+    (expect r (cat "PERMUTE " s " scalar") 1 nil '(2.5))
+    (expect-err r (cat "TRANSPOSE " v) "BAD_ARG")
+    (expect-err r (cat "TRANSPOSE " m " 0") "ERR_PARSE")
+    (expect-err r (cat "PERMUTE " m " 0,0") "BAD_ARG")
+    (expect-err r (cat "PERMUTE " m " 0") "BAD_ARG")
+    (expect-err r (cat "PERMUTE " m " 0,2") "BAD_ARG")
+    (expect-err r (cat "PERMUTE " m " 0,") "ERR_PARSE")
+    (expect r (cat "RESHAPE " m " 3,2") 9 '(3 2) '(1 2 3 4 5 6))
+    (expect r (cat "RESHAPE " m " -1") 9 '(6) '(1 2 3 4 5 6))
+    (expect r (cat "RESHAPE " m " 1,-1,3") 9 '(1 2 3) '(1 2 3 4 5 6))
+    (expect r (cat "RESHAPE " s " 1,1") 1 '(1 1) '(2.5))
+    (expect r (cat "RESHAPE " e " 5,0") 0 '(5 0) nil)
+    (expect-err r (cat "RESHAPE " m " 4,-1") "SHAPE_MISMATCH")
+    (expect-err r (cat "RESHAPE " m " -1,-1") "SHAPE_MISMATCH")
+    (expect-err r (cat "RESHAPE " m " 7") "SHAPE_MISMATCH")
+    (expect-err r (cat "RESHAPE " e " -1,0") "SHAPE_MISMATCH")
+    (expect r (cat "CLONE " h) 7 '(2 2) '(1 32256 3 4))))
+
+;; Slices along each axis, joins and splits.
+(def- test-slice-join ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 2 '(2 3 4) (iota 0 24))) (a (tensor r 2 '(2 1) '(1 2))) (b (tensor r 2 '(2 3) '(3 4 5 6 7 8)))
+        (e (tensor r 2 '(2 0) nil)) (f (tensor r 0 '(2 1) '(1.0 2.0))) (s (tensor r 2 nil '(9))))
+    (expect r (cat "SLICE " x " 1 1 3") 2 '(2 2 4) (positions '(2 2 4) '(12 4 1) 4))
+    (expect r (cat "SLICE " x " 2 0 4 2") 2 '(2 3 2) (positions '(2 3 2) '(12 4 2) 0))
+    (expect r (cat "SLICE " x " 2 -1 99 1000000000000000000") 2 '(2 3 1) (positions '(2 3 1) '(12 4 1) 3))
+    (expect r (cat "SLICE " x " 0 -1 2") 2 '(1 3 4) (iota 12 24))
+    (expect r (cat "SLICE " x " 1 2 1") 2 '(2 0 4) nil)
+    (expect-err r (cat "SLICE " x " 1 0 2 0") "BAD_ARG")
+    (expect-err r (cat "SLICE " x " 3 0 2") "BAD_ARG")
+    (expect r (cat "CAT 1 " a " " b " " e " " a) 2 '(2 5) '(1 3 4 5 1 2 6 7 8 2))
+    (expect r (cat "CONCAT 0 " a " " a) 2 '(4 1) '(1 2 1 2))
+    (expect r (cat "CAT -1 " b) 2 '(2 3) '(3 4 5 6 7 8))
+    (expect-err r (cat "CAT 0 " a " " b) "SHAPE_MISMATCH")
+    (expect-err r (cat "CAT 0 " a " " s) "SHAPE_MISMATCH")
+    (expect-err r (cat "CAT 0 " a " " f) "BAD_DTYPE")
+    (expect-err r (cat "CAT 0 " s) "BAD_ARG")
+    (expect-err r "CAT 0" "ERR_PARSE")
+    (expect r (cat "CONCAT2 " a " " b " 2 1 3") 2 '(2 4) '(1 3 4 5 2 6 7 8))
+    (expect r (cat "CONCAT2 " e " " e " 0 5 7") 2 '(0 12) nil)
+    (expect-err r (cat "CONCAT2 " a " " b " 2 1 2") "SHAPE_MISMATCH")
+    (expect-err r (cat "CONCAT2 " a " " f " 2 1 1") "BAD_ARG")
+    (expect r (cat "STACK 0 " b " " b) 2 '(2 2 3) '(3 4 5 6 7 8 3 4 5 6 7 8))
+    (expect r (cat "STACK -1 " a " " a) 2 '(2 1 2) '(1 1 2 2))
+    (expect r (cat "STACK 1 " b " " b) 2 '(2 2 3) '(3 4 5 3 4 5 6 7 8 6 7 8))
+    (expect r (cat "STACK 0 " s " " s " " s) 2 '(3) '(9 9 9))
+    (expect-err r (cat "STACK 0 " a " " b) "SHAPE_MISMATCH")
+    (expect-err r (cat "STACK 3 " a " " a) "BAD_ARG")
+    (check-split r (cat "SPLIT " x " 2 3") '((2 3 3) (2 3 1)) '(12 4 1) '(0 3))
+    (check-split r (cat "SPLIT " x " 1 1,0,2") '((2 1 4) (2 0 4) (2 2 4)) '(12 4 1) '(0 4 4))
+    (expect-err r (cat "SPLIT " (run r "ZEROS bool 200000") " 0 1") "ERR_OOM")
+    (expect-err r (cat "PERMUTE " x " " (string-join (repeat 5000 "0") ",")) "ERR_PARSE")
+    (check-split r (cat "SPLIT " x " 0 5") '((2 3 4)) '(12 4 1) '(0))
+    (expect-err r (cat "SPLIT " x " 1 1,1") "SHAPE_MISMATCH")
+    (expect-err r (cat "SPLIT " x " 1 0") "BAD_ARG")
+    (expect-err r (cat "SPLIT " x " 1 -1,4") "BAD_ARG")))
+
+;; Empty tensors may have huge extents. Joined ones must not wrap, and a split must count its pieces first.
+(def- test-huge-extents ((r Rig)) -> i64 (!ffi !dyn)
+  (let* ((big 576460752303423488) (e (run r "ZEROS f32 0,576460752303423488"))
+         (top (run r "ZEROS f32 0,576460752303423487")) (wide (run r "ZEROS f32 0,144115188075855872"))
+         (many (run r "ZEROS f32 0,4097")))
+    (expect r (cat "CAT 1 " e " " top) 0 '(0 1152921504606846975) nil)
+    (expect-err r (cat "CAT 1 " e " " e) "ERR_SHAPE")
+    (expect-err r (cat "CAT 1 " e " " e " " e " " e) "ERR_SHAPE")
+    (expect-err r (cat "CAT 1 " e " " e " " e " " e " " e) "ERR_SHAPE")
+    (expect r (cat "CONCAT2 " e " " e " 0 " (str big) " " (str (fx- big 1))) 0 '(0 1152921504606846975) nil)
+    (expect-err r (cat "CONCAT2 " e " " e " 0 " (str big) " " (str big)) "ERR_SHAPE")
+    (expect-err r (cat "SPLIT " wide " 1 1") "ERR_OOM")
+    (expect-err r (cat "SPLIT " many " 1 1") "ERR_OOM")
+    (expect-err r (cat "SPLIT " (run r "ZEROS f32 0,8193") " 1 2") "ERR_OOM")
+    (check "a split into large chunks" 2
+           (length (ok "split" (send r (cat "SPLIT " wide " 1 72057594037927936")))))))
+
+;; Checks each piece of a split of 0, 1, 2, .. against its offset.
+(def- check-split ((r Rig) (line str) (shapes (list (list i64))) (ss (list i64)) (offs (list i64))) -> i64 (!ffi !dyn)
+  (check-pieces r line (ok line (send r line)) shapes ss offs))
+
+;; Walks the handles and expectations together.
+(def- check-pieces ((r Rig) (line str) (hs (list i64)) (shapes (list (list i64))) (ss (list i64))
+                    (offs (list i64))) -> i64 !ffi
+  (if (and (null hs) (null shapes)) 0
+    (let ((h (str (car hs))))
+      (check-tensor r line h 2 (car shapes) (positions (car shapes) ss (car offs)))
+      (free! r h)
+      (check-pieces r line (cdr hs) (cdr shapes) ss (cdr offs)))))
+
+;; Strided copies: gathers, scattered writes over zeros, reversal, and exact bounds on both sides.
+(def- test-copy-strided ((r Rig)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor r 0 '(6) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (go (lambda ((tail str) (n i64) (want (list any))) -> i64
+               (expect r (cat "COPY_STRIDED " x tail) 0 (list n) want)))
+         (bad (lambda ((tail str) (code str)) -> i64 (expect-err r (cat "COPY_STRIDED " x tail) code))))
+    (go " 2 0 3,2 1,3 6 0 2,1" 6 '(1.0 4.0 2.0 5.0 3.0 6.0))
+    (go " 1 5 6 -1 6 0 1" 6 '(6.0 5.0 4.0 3.0 2.0 1.0))
+    (go " 1 1 2 2 5 1 3" 5 '(0.0 2.0 0.0 0.0 4.0))
+    (go " 1 0 3 0 3 2 -1" 3 '(1.0 1.0 1.0))
+    (go " 2 2 1,1 99,-99 2 1 77,-77" 2 '(0.0 3.0))
+    (go " 2 0 0,3 1,1 2 0 1,1" 2 '(0.0 0.0))
+    (bad " 1 1 6 1 6 0 1" "OOB")
+    (bad " 1 0 2 -1 2 0 1" "OOB")
+    (bad " 1 0 2 1 2 1 1" "OOB")
+    (bad " 1 0 2 1152921504606846975 2 0 1" "OOB")
+    (bad " 1 0 7 0 6 0 0" "BAD_ARG")
+    (bad " 1 0 -1 1 6 0 1" "BAD_ARG")
+    (bad " 2 0 3 1 6 0 1" "ERR_PARSE")
+    (bad " 0 0 scalar scalar 6 0 scalar" "ERR_PARSE")))
+
+;; ---- Indexing ----
+
+;; Row and element selection with both index dtypes, duplicates and out-of-range indices.
+(def- test-gather ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 0 '(3 2) (fiota 0 6))) (i (tensor r 2 '(2 2) '(2 0 0 1))) (j (tensor r 4 '(3) '(1 1 0)))
+        (hi (tensor r 2 '(1) '(3))) (neg (tensor r 4 '(1) '(-1))) (far (tensor r 4 '(1) '(9223372036854775807)))
+        (none (tensor r 4 '(0) nil)) (fi (tensor r 0 '(1) '(0.0)))
+        (k (tensor r 4 '(2 2) '(0 1 1 0))) (h (tensor r 8 '(2 3) '(1 2 3 4 5 6))))
+    (expect r (cat "EMBEDDING " x " " i) 0 '(2 2 2) '(4.0 5.0 0.0 1.0 0.0 1.0 2.0 3.0))
+    (expect r (cat "EMBEDDING " x " " none) 0 '(0 2) nil)
+    (expect r (cat "INDEX_SELECT " x " 0 " j) 0 '(3 2) '(2.0 3.0 2.0 3.0 0.0 1.0))
+    (expect r (cat "INDEX_SELECT " x " -1 " j) 0 '(3 3) '(1.0 1.0 0.0 3.0 3.0 2.0 5.0 5.0 4.0))
+    (expect r (cat "INDEX_SELECT " h " 1 " j) 8 '(2 3) '(2 2 1 5 5 4))
+    (expect r (cat "GATHER " x " " j " 2 3") 0 '(3 3) '(3.0 4.0 5.0 3.0 4.0 5.0 0.0 1.0 2.0))
+    (expect r (cat "GATHER " x " " j " 2 0") 0 '(3 0) nil)
+    (expect r (cat "GATHER_AXIS " x " 1 " k) 0 '(2 2) '(0.0 1.0 3.0 2.0))
+    (expect r (cat "GATHER_AXIS " x " 0 " i) 0 '(2 2) '(4.0 1.0 0.0 3.0))
+    (expect-err r (cat "EMBEDDING " x " " hi) "OOB")
+    (expect-err r (cat "EMBEDDING " x " " neg) "OOB")
+    (expect-err r (cat "GATHER " x " " far " 3 2") "OOB")
+    (expect-err r (cat "GATHER " x " " j " 4 2") "BAD_ARG")
+    (expect-err r (cat "GATHER " x " " fi " 3 2") "BAD_ARG")
+    (expect-err r (cat "EMBEDDING " j " " j) "SHAPE_MISMATCH")
+    (expect-err r (cat "INDEX_SELECT " x " 0 " i) "SHAPE_MISMATCH")
+    (expect-err r (cat "INDEX_SELECT " x " 1 " i) "SHAPE_MISMATCH")
+    (expect-err r (cat "GATHER_AXIS " x " 1 " i) "OOB")
+    (expect-err r (cat "GATHER_AXIS " x " 1 " j) "SHAPE_MISMATCH")
+    (expect-err r (cat "GATHER_AXIS " h " 1 " (tensor r 2 '(3 1) '(0 0 0))) "SHAPE_MISMATCH")))
+
+;; Accumulation into zeroed rows and into a copy, with 16-bit floats summed in f32.
+(def- test-scatter ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((i (tensor r 2 '(3) '(2 0 2))) (src (tensor r 0 '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+        (x (tensor r 4 '(2 3) '(10 20 30 40 50 60))) (k (tensor r 4 '(2 2) '(0 0 2 1)))
+        (add (tensor r 4 '(2 2) '(1 2 3 4))) (z (tensor r 2 '(257) (repeat 257 0)))
+        (h (tensor r 8 '(257) (cons 17280 (repeat 256 16256)))) (hb (tensor r 8 '(1) '(17280)))
+        (ints (tensor r 2 '(3) '(1 2 3))))
+    (expect r (cat "SCATTER_ADD 3 2 " i " " src) 0 '(3 2) '(3.0 4.0 0.0 0.0 6.0 8.0))
+    (expect r (cat "SCATTER_ADD 4 0 " i " " (tensor r 1 '(0) nil)) 1 '(4 0) nil)
+    ;; 256 ones are each half an ulp of a bf16 256, so adding them one by one in bf16 would lose them all.
+    (expect r (cat "SCATTER_ADD 1 1 " z " " h) 8 '(1 1) '(17408))
+    (expect r (cat "SCATTER_ADD_AXIS " hb " 0 " z " " h) 8 '(1) '(17472))
+    (expect r (cat "SCATTER_ADD_AXIS " x " 1 " k " " add) 4 '(2 3) '(13 20 30 40 54 63))
+    (check "scatter leaves its input alone" '(10 20 30 40 50 60)
+           (peek-all 4 (rt/tensorslot-host-ptr (slot r x)) 6 nil))
+    (expect-err r (cat "SCATTER_ADD 2 2 " i " " src) "OOB")
+    (expect-err r (cat "SCATTER_ADD 3 3 " i " " src) "BAD_ARG")
+    (expect-err r (cat "SCATTER_ADD 3 1 " i " " ints) "BAD_ARG")
+    (expect-err r (cat "SCATTER_ADD_AXIS " x " 1 " k " " src) "BAD_DTYPE")
+    (expect-err r (cat "SCATTER_ADD_AXIS " x " 0 " k " " add) "OOB")
+    (expect-err r (cat "SCATTER_ADD_AXIS " add " 0 " x " " x) "SHAPE_MISMATCH")))
+
+;; n copies of v.
+(def- repeat ((n i64) (v any)) -> (list any) (if (fx<= n 0) nil (cons v (repeat (fx- n 1) v))))
+
+;; ---- State ----
+
+;; Leaves one free slot in a full table, so that the second piece of a split, or the output a verb allocates after its
+;; scalar, can't be allocated. Header words: +96 heads the free list, +104 is the high-water mark (limit 1,048,576).
+(def- test-table-full ((r Rig) (raw int) (x str)) -> i64 (!ffi !dyn)
+  (let ((free (ffi-read-i64-fx raw 96)))
+    (ffi-write-i64 raw 96 -1)
+    (free! r (tensor r 0 '(1) '(0.0)))
+    (let ((used (ffi-read-i64-fx raw 104)))
+      (ffi-write-i64 raw 104 1048576)
+      (expect-err r (cat "SPLIT " x " 0 1") "ERR_OOM")
+      (expect-err r (cat "ADD_SCALAR " x " 1") "ERR_OOM")
+      (ffi-write-i64 raw 104 used)
+      (ffi-write-i64 raw 96 free)
+      0)))
+
+;; Verbs shared by the whole registry: names, arity, and refusal of states no CPU verb may touch.
+(def- test-state ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((raw (rt/rtstate-raw (rig-st r))) (x (tensor r 0 '(2) '(1.0 2.0))))
+    (check "verb count" 82 (length (rt/verb-names (rig-reg r))))
+    (expect-err r "RESHAPED 1 2" "ERR_UNKNOWN_VERB")
+    (expect-err r "ZEROS f32" "ERR_PARSE")
+    (expect-err r "ZEROS f32 2 2" "ERR_PARSE")
+    (expect-err r "ZEROS f32 1000000000000,1000000000000" "ERR_SHAPE")
+    (expect-err r "ZEROS f32 1,1,1,1,1,1,1,1,1" "ERR_SHAPE")
+    (ffi-write-i64 raw 32 4)
+    (expect-err r (cat "NEG " x) "ERR_SESSION_POISONED")
+    (ffi-write-i64 raw 32 1)
+    (expect-err r (cat "NEG " x) "ERR_NO_CUDA")
+    (ffi-write-i64 raw 32 0)
+    (test-table-full r raw x)))
+
+;; Runs one group on a fresh runtime, so that each starts with an empty tensor table.
+(def- group ((reg rt/VerbRegistry) (f (fn (Rig) i64 (!ffi !dyn)))) -> i64 (!ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (f (make-rig st reg))
+    (rt/rt-state-destroy! st)))
+
+;; Compile and link this entry point; any failed check exits nonzero.
+(def main () -> i64 (!io !ffi !dyn)
+  (let ((reg (ops/register-ops-verbs! (rt/verb-registry-new))))
+    (group reg test-fill)
+    (group reg test-ranges)
+    (group reg test-random)
+    (group reg (lambda ((r Rig)) -> i64 (test-cast-pairs r 0 0)))
+    (group reg test-cast-edges)
+    (group reg (lambda ((r Rig)) -> i64 (test-half-roundtrip r 7 31744 512)))
+    (group reg (lambda ((r Rig)) -> i64 (test-half-roundtrip r 8 32640 64)))
+    (group reg test-unary)
+    (group reg test-binary-float)
+    (group reg test-broadcast)
+    (group reg test-binary-int)
+    (group reg test-where-clamp)
+    (group reg test-reduce)
+    (group reg test-reduce-edges)
+    (group reg test-permute)
+    (group reg test-slice-join)
+    (group reg test-huge-extents)
+    (group reg test-copy-strided)
+    (group reg test-gather)
+    (group reg test-scatter)
+    (group reg test-state)
+    (print "CPU_OPS_ALL_PASSED")
+    0))

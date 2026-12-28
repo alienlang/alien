@@ -1,0 +1,429 @@
+;;; ext/ml/rt_aln/cpu/thread_pool.aln -- Pure-Alien CPU parallel dispatcher
+;;;
+;;; Threads are stock Alien OS-thread actors. Each has a private heap and collector, so a
+;;; worker can collect garbage at any time without stopping or moving another thread's
+;;; objects. Completion uses actor mailboxes, whose futex protocol has no lost wakeups.
+;;;
+;;; Two dispatch paths share one chunking rule and one error rule:
+;;;   - cpu-parallel-for-c! takes a C-callable kernel and a context pointer. Both are plain
+;;;     integers, so the workers parked by cpu-pool-create run it with no thread startup.
+;;;     Use it for anything called repeatedly.
+;;;   - cpu-parallel-for! takes any closure. A closure lives in its caller's heap, so a
+;;;     running worker cannot receive one. Each dispatch starts one short-lived actor per
+;;;     extra chunk, and `spawn` deep-copies the closure and its captures into it. Use it
+;;;     for coarse, occasional work: the stock runtime also keeps about 4 KiB resident
+;;;     (32 KiB of address space) for every actor that has ever exited.
+;;;
+;;; Only one cpu-parallel-for-c! owns the parked workers at a time. A call that finds them busy, because it is
+;;; nested in a running kernel or comes from another thread, runs its whole range on the calling thread. No
+;;; dispatch therefore waits for a worker that waits for it, and closing a pool never strands a dispatch.
+;;;
+;;; For the same reason, create one pool per process and keep it, not one per operation.
+;;; Capture raw host pointers and scalars in a body, not large lists or vectors, which would
+;;; be copied for every worker. A body must not call `recv`: replies share the mailbox.
+
+(module cpu.thread_pool
+  (export CPU-MAX-THREADS
+          cpu-hw-threads cpu-resolve-threads cpu-num-threads
+          CpuPool cpu-pool-create cpu-pool-for-state cpu-pool-destroy! cpu-pool-threads
+          cpu-pool-open?
+          cpu-chunk-count cpu-chunk-lo
+          cpu-parallel-for! cpu-parallel-for-c!
+          register-thread-pool-verbs!)
+  (import cpu.rt_iface :as rt)
+
+  (extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+
+  ;; Upper bound on the width of any pool, whatever the host or the environment says.
+  (def CPU-MAX-THREADS () -> i64 64)
+
+  ;; Linux value of _SC_NPROCESSORS_ONLN.
+  (def- SC-NPROCESSORS-ONLN () -> i64 84)
+
+  ;; Longest environment value read before the lookup traps; the kernel limit is 128 KiB.
+  (def- ENV-MAX-BYTES () -> i64 1048576)
+
+  ;; Phase of a pool. Closing takes it from idle or running to closed for good, and only the dispatch that moved
+  ;; it to sending moves it on. A closer waits out the sending phase, so its stop request follows every queued job.
+  (def- CLOSED () -> i64 0)
+  (def- IDLE () -> i64 1)
+  (def- SENDING () -> i64 2)
+  (def- RUNNING () -> i64 3)
+
+  ;; `state` points to two i64 words, the phase and the last job id, or is 0 for a pool with no parked workers.
+  (struct CpuPool
+    (threads i64)
+    (workers (list pid))
+    (state i64))
+
+  ;; ---- Thread count ----
+
+  ;; Force a requested width into [1, CPU-MAX-THREADS].
+  (def- clamp-threads ((n i64)) -> i64
+    (cond
+      ((fx< n 1) 1)
+      ((fx> n (CPU-MAX-THREADS)) (CPU-MAX-THREADS))
+      (t n)))
+
+  ;; Read digits up to the end or a comma (OMP allows "8,2"). Anything else is 0, "not set".
+  (def- parse-threads-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 44) acc)
+          ((or (fx< c 48) (fx> c 57)) 0)
+          (t (let ((v (fx+ (fx* acc 10) (fx- c 48))))
+               (parse-threads-loop s (fx+ i 1) n (if (fx> v 1000000) 1000000 v))))))))
+
+  ;; An absent, malformed or zero setting yields 0 so that the next source decides.
+  (def- parse-threads ((s (? str))) -> i64
+    (if (null s) 0 (parse-threads-loop s 0 (len s) 0)))
+
+  ;; Pick the width from ALIEN_ML_NUM_THREADS, then OMP_NUM_THREADS, then the CPU count `hw`.
+  (def cpu-resolve-threads ((ml (? str)) (omp (? str)) (hw i64)) -> i64
+    (let ((a (parse-threads ml))
+          (b (parse-threads omp)))
+      (clamp-threads
+        (cond
+          ((fx> a 0) a)
+          ((fx> b 0) b)
+          (t hw)))))
+
+  ;; Count the set bits of n bytes at p.
+  (def- count-bits ((p int) (i i64) (n i64) (cur i64) (acc i64)) -> i64 !ffi
+    (cond
+      ((fx> cur 0) (count-bits p i n (fxand cur (fx- cur 1)) (fx+ acc 1)))
+      ((fx>= i n) acc)
+      (t (count-bits p (fx+ i 1) n (ffi-read-u8 p i) acc))))
+
+  ;; CPUs in this process's affinity mask, which taskset and cgroup cpusets shrink, or 0 when
+  ;; unknown. The lookup is by name because only Linux has the call; elsewhere it finds nothing.
+  (def- affinity-count () -> i64 !ffi
+    (let ((f (c-dlsym 0 "sched_getaffinity"))
+          (mask (c-calloc 1 128)))
+      (if (or (= f 0) (= mask 0))
+        (progn (c-free mask) 0)
+        (let* ((rc (call-c-fn (c-fn (i32 u64 c-ptr) -> i32) f 0 128 mask))
+               (n (if (fx= rc 0) (count-bits mask 0 128 0 0) 0)))
+          (c-free mask)
+          n))))
+
+  ;; CPUs this process may use, before any clamp: the online count, or the affinity mask when
+  ;; that is smaller. Returns 1 when the host cannot say.
+  (def cpu-hw-threads () -> i64 !ffi
+    (let* ((online (c-sysconf (SC-NPROCESSORS-ONLN)))
+           (allowed (affinity-count))
+           (n (if (and (fx> allowed 0) (or (fx< online 1) (fx< allowed online))) allowed online)))
+      (if (fx< n 1) 1 n)))
+
+  ;; Copy an environment value, or nil when it is unset.
+  (def- env-str ((name str)) -> (? str) !ffi
+    (ffi-read-cstr (c-getenv name) (ENV-MAX-BYTES)))
+
+  ;; Default pool width for this process, in [1, CPU-MAX-THREADS].
+  (def cpu-num-threads () -> i64 !ffi
+    (cpu-resolve-threads (env-str "ALIEN_ML_NUM_THREADS") (env-str "OMP_NUM_THREADS")
+                         (cpu-hw-threads)))
+
+  ;; ---- Chunking ----
+
+  ;; Number of chunks: at most `threads`, and few enough that each holds `grain` items.
+  (def cpu-chunk-count ((threads i64) (total i64) (grain i64)) -> i64
+    (let ((by-grain (fx/ total (if (fx< grain 1) 1 grain))))
+      (cond
+        ((fx< total 1) 0)
+        ((or (fx< threads 2) (fx< by-grain 2)) 1)
+        ((fx< by-grain threads) by-grain)
+        (t threads))))
+
+  ;; Start of chunk i of k; chunk i ends where i+1 starts. Sizes differ by at most one item,
+  ;; and no product exceeds `total`, so a large range cannot overflow.
+  (def cpu-chunk-lo ((total i64) (k i64) (i i64)) -> i64
+    (let* ((q (fx/ total k))
+           (r (fx- total (fx* q k))))
+      (fx+ (fx* i q) (if (fx< i r) i r))))
+
+  ;; ---- Running one chunk ----
+
+  ;; Drop the newline that runtime traps append to their text.
+  (def- trim-newline ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+  ;; A body may return an rt error pair. Reduce it to strings, which can cross threads.
+  (def- body-status ((r any)) -> any
+    (if (and (pairp r) (eq (car r) 'err))
+      (cons (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))
+      nil))
+
+  ;; Run body on [lo, hi). Returns nil, or (code . message). Never traps: xa-try also catches
+  ;; stack overflow and heap exhaustion, so every worker reaches its reply.
+  (def- run-chunk ((body any) (lo i64) (hi i64)) -> any (!try !dyn)
+    (let ((r (xa-try (lambda () (body-status (body lo hi))))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (cons "ERR_WORKER"
+              (cat "parallel-for chunk [" (str lo) ", " (str hi) "): " (trim-newline (at r 1)))))))
+
+  ;; Run chunk i of k.
+  (def- run-nth ((body any) (total i64) (k i64) (i i64)) -> any (!try !dyn)
+    (run-chunk body (cpu-chunk-lo total k i) (cpu-chunk-lo total k (fx+ i 1))))
+
+  ;; Wrap a C-callable kernel as a body. An Alien ffi-callback that traps returns 0 to its
+  ;; caller, so 0 has to mean failure and a kernel returns nonzero when it is done.
+  (def- kernel-body ((kernel int) (ctx int)) -> any (!ffi !dyn)
+    (lambda ((lo i64) (hi i64)) -> any
+      (if (= (call-c-fn (c-fn (i64 i64 c-ptr) -> i64) kernel lo hi ctx) 0)
+        (error "kernel failed")
+        0)))
+
+  ;; ---- Workers ----
+
+  ;; Send this worker's result. The job id and the pid tell dispatches that share one mailbox apart.
+  (def- reply! ((parent pid) (job int) (status any)) -> any !actors
+    (send parent (list 'cpu-pool-done job (self) status)))
+
+  ;; Parked worker: block in the mailbox, run integer-only jobs, and leave on request.
+  (def- parked-loop () -> any (!actors !ffi !try !dyn)
+    (recv-match
+      ((list 'cpu-pool-job parent job kernel ctx lo hi)
+       (progn
+         (reply! parent job (run-chunk (kernel-body kernel ctx) lo hi))
+         (parked-loop)))
+      ('cpu-pool-stop 'stopped)))
+
+  ;; Start an actor, or return nil when the host refuses another thread.
+  (def- try-spawn ((f any)) -> any (!actors !try !dyn)
+    (let ((r (xa-try (lambda () (spawn f nil)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Park up to n workers, stopping early when the host refuses another thread.
+  (def- spawn-parked ((n i64) (acc (list pid))) -> (list pid) (!actors !ffi !try !dyn)
+    (if (fx< n 1)
+      acc
+      (let ((w (try-spawn parked-loop)))
+        (if (null w) acc (spawn-parked (fx- n 1) (cons w acc))))))
+
+  ;; ---- Pool lifecycle ----
+
+  ;; Create a pool of nthreads (clamped to [1, 64]): the caller plus nthreads-1 parked workers.
+  ;; The width shrinks if the host refuses threads. Pair with cpu-pool-destroy!.
+  (def cpu-pool-create ((nthreads i64)) -> CpuPool (!actors !ffi !try !dyn)
+    (let* ((n (clamp-threads nthreads))
+           (state (if (fx= n 1) 0 (c-calloc 2 8))))
+      (if (= state 0)
+        (make-cpupool 1 nil 0)
+        (let ((ws (spawn-parked (fx- n 1) nil)))
+          (ffi-atomic-store-rel-i64! state 0 (IDLE))
+          (make-cpupool (fx+ (length ws) 1) ws state)))))
+
+  ;; Pool as wide as the runtime's configured thread count, with no parked workers. It owns
+  ;; nothing and needs no destroy, but every dispatch on it starts threads.
+  (def cpu-pool-for-state ((st rt/RtState)) -> CpuPool !ffi
+    (make-cpupool (clamp-threads (rt/rt-num-threads st)) nil 0))
+
+  ;; Number of threads a dispatch may use, counting the caller.
+  (def cpu-pool-threads ((pool CpuPool)) -> i64
+    (cpupool-threads pool))
+
+  ;; False once the pool has been destroyed.
+  (def cpu-pool-open? ((pool CpuPool)) -> bool !ffi
+    (let ((state (cpupool-state pool)))
+      (or (= state 0) (not (= (ffi-atomic-load-acq-i64 state 0) (CLOSED))))))
+
+  ;; Close the pool for good; false if it was closed already. The sending phase only queues messages, so the wait
+  ;; for it is short, and it cannot be the caller's own.
+  (def- close! ((state int)) -> bool !ffi
+    (let ((phase (ffi-atomic-load-acq-i64 state 0)))
+      (cond
+        ((= phase (CLOSED)) nil)
+        ((= phase (SENDING)) (progn (c-sched-yield) (close! state)))
+        ((= (ffi-atomic-cas-i64! state 0 phase (CLOSED)) phase) t)
+        (t (close! state)))))
+
+  ;; Ask each worker to stop. The monitor goes first so that its exit notice is certain.
+  (def- stop-workers! ((ws (list pid))) -> i64 !actors
+    (if (null ws)
+      0
+      (progn
+        (monitor (car ws))
+        (send (car ws) 'cpu-pool-stop)
+        (stop-workers! (cdr ws)))))
+
+  ;; Wait until every worker has exited, and count them.
+  (def- join-workers! ((ws (list pid)) (n i64)) -> i64 !actors
+    (if (null ws)
+      n
+      (let ((w (car ws)))
+        (recv-match
+          ((list 'down p _reason) :when (equal p w) (join-workers! (cdr ws) (fx+ n 1)))))))
+
+  ;; The workers other than this thread.
+  (def- others ((ws (list pid)) (me pid)) -> (list pid)
+    (cond
+      ((null ws) nil)
+      ((equal (car ws) me) (cdr ws))
+      (t (cons (car ws) (others (cdr ws) me)))))
+
+  ;; Stop and join the parked workers; returns how many exited (0 for a repeated call). Queued jobs finish first,
+  ;; and a dispatch on another thread either completes or gets ERR_POOL_CLOSED. A kernel may close its own pool:
+  ;; its worker cannot join itself, so it stops after the kernel returns and is not counted. The state words are
+  ;; kept for the life of the process, so using a destroyed pool is a clean error and not a read of freed memory.
+  (def cpu-pool-destroy! ((pool CpuPool)) -> i64 (!actors !ffi)
+    (let ((state (cpupool-state pool)))
+      (if (or (= state 0) (not (close! state)))
+        0
+        (let* ((me (self)) (ws (cpupool-workers pool)) (rest (others ws me)))
+          (stop-workers! rest)
+          (if (fx< (length rest) (length ws)) (send me 'cpu-pool-stop) 0)
+          (join-workers! rest 0)))))
+
+  ;; ---- Dispatch ----
+
+  ;; Next job id of a pool, counting from 1. A pool with no state only starts actors, whose pids are unique by
+  ;; themselves, and uses 0.
+  (def- next-job! ((state int)) -> int !ffi
+    (if (= state 0) 0 (+ (ffi-atomic-xadd-i64! state 8 1) 1)))
+
+  ;; Start one actor for each of chunks i..k-1. A nil entry marks a chunk with no thread.
+  (def- spawn-chunks! ((job int) (body any) (total i64) (k i64) (i i64) (me pid) (acc (list any))) -> (list any) (!actors !try !dyn)
+    (if (fx>= i k)
+      (reverse acc)
+      (let ((w (try-spawn (lambda () (reply! me job (run-nth body total k i))))))
+        (spawn-chunks! job body total k (fx+ i 1) me (cons w acc)))))
+
+  ;; Send a message, or return nil when it cannot be allocated.
+  (def- try-send ((w pid) (msg any)) -> any (!actors !try !dyn)
+    (let ((r (xa-try (lambda () (progn (send w msg) t)))))
+      (if (eq (at r 0) 'ok) w nil)))
+
+  ;; Queue chunks i..k-1 on the parked workers, one each. There are at least k-1 of them. A nil entry marks a
+  ;; chunk that was not queued.
+  (def- send-chunks! ((ws (list pid)) (job int) (kernel int) (ctx int) (total i64) (k i64) (i i64) (me pid)
+                      (acc (list any))) -> (list any) (!actors !try !dyn)
+    (if (fx>= i k)
+      (reverse acc)
+      (let ((w (try-send (car ws)
+                         (list 'cpu-pool-job me job kernel ctx
+                               (cpu-chunk-lo total k i) (cpu-chunk-lo total k (fx+ i 1))))))
+        (send-chunks! (cdr ws) job kernel ctx total k (fx+ i 1) me (cons w acc)))))
+
+  ;; Wait for one worker's reply to this job and leave every other message in the mailbox.
+  (def- await-reply ((job int) (w any)) -> any !actors
+    (recv-match
+      ((list 'cpu-pool-done j p status) :when (and (equal j job) (equal p w)) status)))
+
+  ;; Collect chunks i..k-1, running here any that got no thread. Every reply is consumed even
+  ;; after a failure, so no worker still touches the caller's buffers once this returns.
+  (def- collect-chunks! ((job int) (ws (list any)) (body any) (total i64) (k i64) (i i64) (first-err any)) -> any (!actors !try !dyn)
+    (if (null ws)
+      first-err
+      (let* ((w (car ws))
+             (s (if (null w) (run-nth body total k i) (await-reply job w))))
+        (collect-chunks! job (cdr ws) body total k (fx+ i 1) (if (null first-err) s first-err)))))
+
+  ;; Turn the first failure, by chunk order, into an rt error; otherwise return ok with k.
+  (def- finish ((k i64) (err any)) -> (pair sym any)
+    (if (null err) (rt/ok-val k) (rt/err-val (car err) (cdr err))))
+
+  ;; Error of a dispatch on a destroyed pool.
+  (def- pool-closed () -> any (cons "ERR_POOL_CLOSED" "thread pool was destroyed"))
+
+  ;; Reject a closed pool or a negative range; nil when the dispatch may go ahead.
+  (def- dispatch-error ((pool CpuPool) (total i64)) -> any !ffi
+    (cond
+      ((not (cpu-pool-open? pool)) (pool-closed))
+      ((fx< total 0) (cons "ERR_INVALID_ARG" "parallel-for total is negative"))
+      (t nil)))
+
+  ;; Call (body lo hi) over balanced chunks that cover [0, total) exactly once. One chunk runs
+  ;; on the caller. Returns (ok . chunks) after all chunks end, or the first chunk's error:
+  ;; the body's own rt error, or ERR_WORKER for a trap.
+  (def cpu-parallel-for! ((pool CpuPool) (total i64) (grain i64) (body any)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((bad (dispatch-error pool total))
+          (k (cpu-chunk-count (cpupool-threads pool) total grain)))
+      (cond
+        ((not (null bad)) (finish 0 bad))
+        ((fx= k 0) (finish 0 nil))
+        ((fx= k 1) (finish 1 (run-chunk body 0 total)))
+        (t
+         (let* ((job (next-job! (cpupool-state pool)))
+                (ws (spawn-chunks! job body total k 1 (self) nil))
+                (s0 (run-nth body total k 0)))
+           (finish k (collect-chunks! job ws body total k 1 s0)))))))
+
+  ;; Run k chunks on the parked workers, which this thread owns because it moved the pool to sending, then hand
+  ;; the workers back unless the pool was closed meanwhile.
+  (def- run-on-parked ((pool CpuPool) (kernel int) (ctx int) (body any) (total i64) (k i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let* ((state (cpupool-state pool))
+           (job (next-job! state))
+           (ws (send-chunks! (cpupool-workers pool) job kernel ctx total k 1 (self) nil)))
+      (ffi-atomic-store-rel-i64! state 0 (RUNNING))
+      (let* ((s0 (run-nth body total k 0))
+             (err (collect-chunks! job ws body total k 1 s0)))
+        (ffi-atomic-cas-i64! state 0 (RUNNING) (IDLE))
+        (finish k err))))
+
+  ;; As cpu-parallel-for!, for a C-callable kernel (i64 lo, i64 hi, void* ctx) -> i64 that
+  ;; returns nonzero on success, such as (ffi-callback f ...). The parked workers run it, so
+  ;; it suits small kernels. While they are busy, as in a nested call, the whole range runs here as one chunk.
+  ;; A pool with no parked workers starts threads instead.
+  (def cpu-parallel-for-c! ((pool CpuPool) (total i64) (grain i64) (kernel int) (ctx int)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((body (kernel-body kernel ctx))
+          (k (cpu-chunk-count (cpupool-threads pool) total grain)))
+      (if (or (fx< k 2) (null (cpupool-workers pool)))
+        (cpu-parallel-for! pool total grain body)
+        (let ((phase (ffi-atomic-cas-i64! (cpupool-state pool) 0 (IDLE) (SENDING))))
+          (cond
+            ((= phase (IDLE)) (run-on-parked pool kernel ctx body total k))
+            ((= phase (CLOSED)) (finish 0 (pool-closed)))
+            (t (finish 1 (run-chunk body 0 total))))))))
+
+  ;; ---- Verbs ----
+
+  ;; CPU_SET_THREADS n: set the runtime's thread count (capped at 64) and return it. The count
+  ;; is the num_threads word at +24 of the RtState header, which rt-num-threads reads.
+  (def- verb-set-threads ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (rt/arg-i64 args 0 "threads")))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx< (cdr r) 1) (rt/err-val "ERR_INVALID_ARG" "threads must be at least 1"))
+        (t
+         (let ((n (clamp-threads (cdr r))))
+           (ffi-write-i64 (rt/rtstate-raw st) 24 n)
+           (rt/ok-val n))))))
+
+  ;; CPU_GET_THREADS: the width that cpu-pool-for-state would use.
+  (def- verb-get-threads ((st rt/RtState) (_args (list str))) -> (pair sym any) !ffi
+    (rt/ok-val (clamp-threads (rt/rt-num-threads st))))
+
+  ;; CPU_POOL_INFO: configured, default, usable and maximum thread counts as key=value text.
+  (def- verb-pool-info ((st rt/RtState) (_args (list str))) -> (pair sym any) !ffi
+    (rt/ok-val
+      (cat "threads=" (str (clamp-threads (rt/rt-num-threads st)))
+           " default=" (str (cpu-num-threads))
+           " cpus=" (str (cpu-hw-threads))
+           " max=" (str (CPU-MAX-THREADS)))))
+
+  ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
+  (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
+
+  ;; Registers a verb that refuses a poisoned session before it reads any argument.
+  (def- verb! ((reg rt/VerbRegistry) (name str) (h Handler)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register! reg name
+      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+        (if (rt/rt-poisoned? st)
+          (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+          (h st args)))))
+
+  ;; Add the thread configuration verbs and return the extended registry.
+  (def register-thread-pool-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (verb! reg "CPU_SET_THREADS" verb-set-threads))
+           (reg (verb! reg "CPU_GET_THREADS" verb-get-threads)))
+      (verb! reg "CPU_POOL_INFO" verb-pool-info))))
