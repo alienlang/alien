@@ -1,0 +1,8 @@
+test(pre-push): cover evil-push policy tamper in gate-test
+
+Assert that a pushed commit cannot weaken check-review-tier or
+review-tier-for-path in tools/scripts/perf_guard_tradeoff.aln, nor
+bypass the check on a subsequent commit in the same push.
+
+Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>
+Reviewed-By: gemini-4-neon, gpt-6.2-sol, muse (0C/0H/0M)
