@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_recsys_ext
 ;;; tests/ml/rt_aln/cuda/cuda_recsys_ext_test.aln -- Verbs and planners of the CUDA RecSys extension, without a GPU.
 ;;;
 ;;; Every verb runs on a session value. The test compares each planned launch with the entry that the Pure-Alien emitter
@@ -8,7 +8,7 @@
 ;;; compared with values worked out by hand from the C runtime. Not checked: what a kernel computes.
 ;;;
 ;;; Run from the repository root:
-;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda/cuda_recsys_ext_test.aln
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_recsys_ext tests/ml/rt_aln/cuda/cuda_recsys_ext_test.aln
 
 (import cuda_recsys_ext_ctx :as c)
 (import cuda_recsys_ext :as x)
