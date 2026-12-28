@@ -1,0 +1,57 @@
+;;; ext/touch/ios/ios_mock_lib.aln -- touch.ios_mock as a C library, for the C programs that host the iOS reconciler on it:
+;;; the N-API benchmark addon and the leaf suites. Build it with --lib; --emit-header writes the declarations.
+;;;
+;;; A program opens a mock, fills its AMUIKitOps, passes both to am_ios_host_create, and closes the mock after the host.
+
+(import touch.ios_mock :as mk)
+(import touch.ios_mock_ffi :as mf)
+(import touch.proto_ids :as p)
+
+(extern-c c-abort "abort" () -> void)
+
+;; A void export can't report an Alien error to C, so a poisoned mock stops the program instead of looking closed.
+(def- or-abort ((ctx int) (run (fn () i64 !ffi))) -> i64 !ffi
+  (if (= (ffi-handle-valid-p ctx) -1) (progn (c-abort) 0) (run)))
+
+;; The entry points themselves, as this file's own names, which export-c needs.
+(def- open () -> int !ffi (mf/mock-open))
+(def- fill-ops ((ops int)) -> i64 !ffi (mf/mock-ops! ops))
+(def- close ((ctx int)) -> i64 !ffi (or-abort ctx (lambda () -> i64 (mf/mock-close ctx))))
+(def- close-poisoned ((ctx int)) -> i64 !ffi (mf/mock-close-poisoned! ctx))
+
+;; Start over with an empty mock. A poisoned one aborts, for the same reason close does.
+(def- restart ((ctx int)) -> i64 !ffi
+  (or-abort ctx (lambda () -> i64 (mf/mock-set-state! ctx (mk/mock-new)))))
+
+;; Mutations counted so far.
+(def- calls ((ctx int)) -> i64 !ffi (mk/mockstats-mutations (mk/mockruntime-stats (mf/mock-state ctx))))
+
+;; A view that must be live: its child count, its child at position i and the length of its text.
+(def- view ((ctx int) (id i64)) -> mk/MockView !ffi
+  (if-some (v (mk/mock-find (mf/mock-state ctx) id))
+    v
+    (error (cat "ios_mock_lib: no view " (str id)))))
+(def- children ((ctx int) (id i64)) -> i64 !ffi (len (mk/mockview-children (view ctx id))))
+(def- child ((ctx int) (id i64) (i i64)) -> i64 !ffi (at (mk/mockview-children (view ctx id)) i))
+(def- text-len ((ctx int) (id i64)) -> i64 !ffi (len (mk/mock-str (view ctx id) (p/AM-PROP-TEXT))))
+
+;; Read view presence, handler and frame back through the same mock that the vtable updates. Presence is 1 or 0, with
+;; -1 for a mock that can't be read, so a caller compares against 0 and a poisoned mock never looks present.
+(def- has-view ((ctx int) (id i64)) -> i64 !ffi (if (null (mk/mock-find (mf/mock-state ctx) id)) 0 1))
+(def- handler ((ctx int) (id i64) (event i64)) -> i64 !ffi
+  (if-some (b (mk/mock-bound (view ctx id) event)) (mk/mockbind-handler b) 0))
+(def- frame-pos ((ctx int) (id i64) (y bool)) -> i64 !ffi
+  (let ((f (mk/mockview-frame (view ctx id)))) (if y (mk/mockframe-y f) (mk/mockframe-x f))))
+
+(export-c "am_ios_mock_open" open () -> c-ptr)
+(export-c "am_ios_mock_ops" fill-ops ((ops c-ptr)) -> void)
+(export-c "am_ios_mock_close" close ((ctx c-ptr)) -> void)
+(export-c "am_ios_mock_close_poisoned" close-poisoned ((ctx c-ptr)) -> void)
+(export-c "am_ios_mock_restart" restart ((ctx c-ptr)) -> void)
+(export-c "am_ios_mock_calls" calls ((ctx c-ptr)) -> i64 :on-error -1)
+(export-c "am_ios_mock_children" children ((ctx c-ptr) (id u32)) -> i64 :on-error -1)
+(export-c "am_ios_mock_child" child ((ctx c-ptr) (id u32) (i u32)) -> i64 :on-error -1)
+(export-c "am_ios_mock_text_len" text-len ((ctx c-ptr) (id u32)) -> i64 :on-error -1)
+(export-c "am_ios_mock_has_view" has-view ((ctx c-ptr) (id u32)) -> i32 :on-error -1)
+(export-c "am_ios_mock_handler" handler ((ctx c-ptr) (id u32) (event u32)) -> i64 :on-error -1)
+(export-c "am_ios_mock_frame_pos" frame-pos ((ctx c-ptr) (id u32) (y bool)) -> i64 :on-error -1)

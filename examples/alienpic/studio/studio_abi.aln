@@ -9,38 +9,16 @@
 (module studio_abi
   (export abi-rows abi-off abi-size fpcr-clear-mask ampk-fn-types mock-enum-constants mock-macro-constants)
 
-  ;; Rows (struct size "offset C-type member" ...), listing the members that Studio uses. The mock rows list every
-  ;; member instead, because Studio links the mock leaves without AMUIKitMockRuntime.c and has to gate their whole leaf
-  ;; contract on its own: every field that file asserts is here, mutation_calls, reset_calls and fail_on_mutation_n
-  ;; included. A member's text is its line in clang's dump.
+  ;; Rows (struct size "offset C-type member" ...), listing the members that Studio uses. A member's text is its
+  ;; line in clang's dump. The mock UIKit is an Alien value, so it has no C layout to pin here.
   (def abi-rows () -> (list (list str))
-    '(("AmMockView" "3696"
-       "0 _Bool alive" "4 uint32_t node_id" "8 AmViewKind kind" "12 uint32_t parent_id" "16 uint32_t[256] children"
-       "1040 uint32_t child_count" "1044 int32_t x_q4" "1048 int32_t y_q4" "1052 int32_t w_q4" "1056 int32_t h_q4"
-       "1060 int32_t[33] props" "1192 int32_t bg_rgba" "1196 int32_t fg_rgba" "1200 int32_t font_size_q4"
-       "1204 int32_t enabled" "1208 uint8_t[1024] text" "2232 uint8_t[1024] placeholder" "3256 uint16_t text_len"
-       "3258 uint16_t placeholder_len" "3260 uint8_t[65] native_kind" "3326 uint16_t native_kind_len"
-       "3328 uint8_t[128] native_config" "3456 uint16_t native_config_len" "3460 uint32_t[19] handlers"
-       "3536 uint32_t[19] handler_epoch" "3612 uint32_t tap_handler_id" "3616 uint32_t tap_view_epoch"
-       "3620 uint32_t list_id" "3624 uint32_t total" "3628 uint32_t first" "3632 uint32_t end" "3636 uint32_t scroll_gen"
-       "3640 uint32_t jump_seq" "3648 uint64_t bind_incarnation" "3656 int32_t item_h_q4" "3664 int64_t content_h_q4"
-       "3672 int64_t logical_base_y_q4" "3680 int64_t window_origin_y_q4" "3688 int64_t scroll_y_q4")
-      ("AmMockUIKit" "1911104"
-       "0 AmMockView[512] views" "1892352 AmIosIndexEntry[1024] ids" "1900544 uint32_t[512] free_slots"
-       "1902592 uint32_t free_count" "1902596 uint32_t next_slot" "1902600 uint32_t live_count" "1902604 uint32_t root_id"
-       "1902608 uint32_t mutation_calls" "1902612 uint32_t reset_calls" "1902616 uint32_t measure_calls"
-       "1902620 uint32_t last_insert_order" "1902624 uint32_t last_frame_order" "1902628 uint32_t present_order"
-       "1902632 AmIosPresentation[8] presentation" "1902888 uint8_t[8][1024] presentation_titles"
-       "1911080 uint8_t presentation_depth" "1911084 uint32_t fail_on_mutation_n"
-       "1911088 _Bool destroy_host_on_next_set_frame" "1911096 AmIosHost * host_for_reentrant_destroy")
-      ("AmIosPresentation" "32"
+    '(("AmIosPresentation" "32"
        "0 uint32_t screen_id" "4 uint32_t root_node_id" "8 uint8_t pres_kind" "16 const uint8_t * title_utf8"
        "24 uint16_t title_len")
       ("AmIosListWindow" "72"
        "0 uint32_t list_id" "4 uint32_t total_items" "8 uint32_t first_idx" "12 uint32_t end_idx" "16 int32_t item_h_q4"
        "24 int64_t content_h_q4" "32 int64_t logical_base_y_q4" "40 int64_t window_origin_y_q4"
        "48 int64_t restore_scroll_y_q4" "56 uint32_t scroll_gen" "60 uint32_t jump_seq" "64 uint64_t bind_incarnation")
-      ("AmIosIndexEntry" "8" "0 uint32_t key" "4 uint32_t value")
       ("AMUIKitOps" "136"
        "0 int (*)(void *) reset_all"
        "8 int (*)(void *, uint32_t, AmViewKind) create_view"
@@ -86,8 +64,8 @@
       ("ampk_dot_qa8_fn" "float (*)(const uint8_t *, const uint8_t *, size_t)")
       ("ampk_dot_f32_fn" "float (*)(const float *, const float *, size_t)")))
 
-  ;; Enum constants of the mock leaf contract, as (name value): every one AMUIKitMockRuntime.c asserts, plus the two view
-  ;; kinds that studio_uikit_check.aln tells apart by number.
+  ;; Enum constants the mock callbacks rely on, as (name value), including the view kinds that
+  ;; studio_uikit_check.aln tells apart by number.
   (def mock-enum-constants () -> (list (list str))
     '(("AM_OK" "0") ("AM_ERR_INVALID" "-1") ("AM_ERR_OOM" "-7") ("AM_VIEW_BOX" "0") ("AM_VIEW_TEXT" "4")
       ("AM_VIEW_SCROLL_VIEW" "8") ("AM_VIEW_LAZY_LIST" "9") ("AM_VIEW_NATIVE" "12") ("AM_VIEW_KIND_COUNT_UI" "13")
@@ -98,11 +76,10 @@
       ("AM_EV_REFRESH" "12") ("AM_EV_PINCH" "15") ("AM_EV_DOUBLE_TAP" "17") ("AM_EV_NATIVE_EVENT" "18")
       ("AM_EV_KIND_MAX_UI" "18")))
 
-  ;; Macro constants of the same contract, as (name value), with the pointer width the leaves assume. The native_config
-  ;; size that the C file also asserts is the uint8_t[128] member type in the AmMockView row.
+  ;; Macro constants of the same contract, as (name value), with the pointer width the callbacks assume. The mock's own
+  ;; view, child and text caps live in touch.ios_mock and its unit test pins them.
   (def mock-macro-constants () -> (list (list str))
-    '(("__SIZEOF_POINTER__" "8") ("AM_MOCK_MAX_VIEWS" "512") ("AM_MOCK_MAX_CHILDREN" "256")
-      ("AM_MOCK_MAX_TEXT" "1024") ("AM_IOS_ERR_HOST_APPLY" "-101") ("AM_NATIVE_KIND_MAX_BYTES" "64")
+    '(("__SIZEOF_POINTER__" "8") ("AM_IOS_ERR_HOST_APPLY" "-101") ("AM_NATIVE_KIND_MAX_BYTES" "64")
       ("AM_IOS_MAX_PRESENT_DEPTH" "8") ("AM_Q4_COORD_MAX" "536870911")))
 
   ;; The members of struct s after its size, and the size. An unknown name is a compile error where a macro uses it.

@@ -7,6 +7,11 @@
   (export run)
 
   (extern-c gesture "am_ios_host_send_gesture" ((h c-ptr) (ev u32) (id u32) (hd u32) (ep u32) (a c-ptr) (ts u32)) -> i32)
+  (extern-c mock-open "am_ios_mock_open" () -> c-ptr)
+  (extern-c mock-ops "am_ios_mock_ops" ((o c-ptr)) -> void)
+  (extern-c mock-close "am_ios_mock_close" ((m c-ptr)) -> void)
+  (extern-c host-create-cfg "am_ios_host_create_with_config_profile"
+    ((prof u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
   (extern-c c-exit "exit" ((status i32)) -> void)
 
   ;; Only this suite's reconciler object renames am_app_step to the recorder.
@@ -89,9 +94,9 @@
 
   ;; Sweep all invalid byte-sized event kinds after the randomized parity corpus.
   (def run () -> i64 (!io !ffi)
-    (let ((m (fc/c-calloc 1 (ios/c-mock-sizeof))) (rec (fc/xalloc 136)) (args (fc/xalloc 16)) (rng (fc/xalloc 8)))
-      (ck 326 (> m 0)) (ios/c-mock-init m)
-      (let ((h (ios/c-ios-create-cfg 2 0 m (fc/c-slab-preset 1))))
+    (let ((m (mock-open)) (o (fc/xalloc (abi-size "AMUIKitOps"))) (rec (fc/xalloc 136)) (args (fc/xalloc 16)) (rng (fc/xalloc 8)))
+      (ck 326 (> m 0)) (mock-ops o)
+      (let ((h (host-create-cfg 2 0 o m (fc/c-slab-preset 1))))
         (ck 326 (> h 0)) (seed h)
         (ffi-state-set rec) (ffi-write-u64 rng 0 11400714819323198485)
         (ck 322 (> (compare-wire h rec args rng 0 0) 10000))
@@ -109,5 +114,5 @@
           (ck 328 (and (>= (ffi-read-i64 rec 0) 48)
                        (= (ffi-read-i32 (ffi-ptr-add rec 8) 44) (if (= (fxmod ph 3) 0) 0 458760)))))
         (ffi-state-set 0) (ios/c-ios-destroy h))
-      (fc/xfree rng) (fc/xfree args) (fc/xfree rec) (fc/xfree m)
+      (fc/xfree rng) (fc/xfree args) (fc/xfree rec) (fc/xfree o) (mock-close m)
       (print "[PASS] gesture wire parity") 0)))

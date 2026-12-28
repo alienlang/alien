@@ -5,7 +5,7 @@
   (import leaf_obj_audit :as oa)
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (export find-root-up find-tool expected-leaf-names ios-targets host-target probe-san ensure-core-leaves
-          mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop leaf-mutant-loop-with
+          mock-lib-obj mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop leaf-mutant-loop-with
           check-elf-hi-bit-reject receipt-loop dead-strip-flag)
 
   ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
@@ -109,11 +109,24 @@
                       (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" (list "-Os"))
                       (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" (list "-O2"))) nil))))
 
-  ;; AMUIKitMockRuntime plus the am_app_* runtime sources it needs; callers add (or include) am_ios_reconciler.c.
+  ;; touch.ios_mock as a host object, with its header am_ios_mock.h beside it, built once into `wd`. The path comes back
+  ;; whether or not that worked, so the link that needs it reports the failure.
+  (def mock-lib-obj ((root str) (wd str)) -> str (!io !exec !fs-ro)
+    (let ((o (sh/path-join wd "am_ios_mock.o")))
+      (if (sh/file-p o) nil
+        (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib" "--hidden" "--target" (host-target)
+                                    "--lib-dir" (sh/path-join root "lib") "--strict-types" "--caps" "ffi,try" "-O2"
+                                    "--emit-header" (sh/path-join wd "am_ios_mock.h")
+                                    "--file" (sh/path-join root "ext/touch/ios/ios_mock_lib.aln") "--out-obj" o)
+                              "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] mock UIKit library build:\n" (at r 1) (at r 2))) nil)))
+      o))
+
+  ;; The am_app_* runtime sources that am_ios_reconciler.c needs; callers add (or include) that file.
   (def mock-host-srcs () -> (list str)
     (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
           "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Prefix every relative path in `ps` with `root`.
   (def prefix-paths ((root str) (ps (list str))) -> (list str)

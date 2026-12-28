@@ -1,5 +1,5 @@
 ;;; examples/alienpic/studio/studio_ml_host.aln -- Pure-Alien Wave 13E / Studio v11 End-to-End Host:
-;;; Wires AlienTouch (ext/touch/core + am_ios_reconciler + mock UIKit leaves) to REAL ext/ml_mobile
+;;; Wires AlienTouch (ext/touch/core + am_ios_reconciler + touch.ios_mock) to REAL ext/ml_mobile
 ;;; bit-exact AMPK quantization & dot-product kernels (ampk_select_tier -> quant_a8_32 + dot_q8_0 + dot_f32),
 ;;; AMPK PLAN/MEMPLAN/TENSORS validation + tamper guard, streaming XXH64 hash verification, 3 live text
 ;;; LLM families (Llama 3.2, Qwen3, SmolLM2 sparse-byte BPE + KV reset replay), Metal qual-table inspection,
@@ -877,7 +877,7 @@
       (let* ((tier (c-tier-select (c-cpu-detect)))
              (_tr (need! (not (= tier 0)) "select ml_mobile tier"))
              (tier-nm (let ((s (ffi-read-cstr (ffi-read-ptr tier (abi-off "ampk_tier" "name")) 64))) (if (null s) "unknown" s)))
-             ;; 2. Boot AlienPic Studio UI over the mock UIKit leaves with AM_CAP_NATIVE enabled.
+             ;; 2. Boot AlienPic Studio UI over the mock UIKit with AM_CAP_NATIVE enabled.
              (bc-str (read-file-bounded bc-path 1 16384 "read studio_app.ambc"))
              (bc-buf (alloc-bytes bc-str))
              (fault (uikit-ops-fault))
@@ -890,14 +890,13 @@
         (ffi-free-buf bc-buf (len bc-str))
         (need! (fx= (c-host-viewport h 6240 13504 0 0 16) 0) "mount studio viewport")
         (let* ((root (ui/uikit-find m (ui/uikit-root m)))
-               (_rc (need! (and (not (= root 0)) (fx= (ui/view-child-count root) 2)) "studio tree mounted"))
+               (_rc (need! (fx= (ui/view-child-count root) 2) "studio tree mounted"))
                (lbl-id (ui/view-child root 0))
                (btn-id (ui/view-child root 1))
                (lbl0 (ui/uikit-find m lbl-id))
                (btn (ui/uikit-find m btn-id)))
-          (need! (and (not (= lbl0 0)) (equal (ui/view-text lbl0) "AlienPic Studio Tag: Untagged"))
+          (need! (equal (ui/view-text lbl0) "AlienPic Studio Tag: Untagged")
                  "initial Untagged label")
-          (need! (not (= btn 0)) "button node")
           ;; 3. Tap Auto-Tag button -> verify AM_EFF_NATIVE targeting touch.bridge.ml.v1\n.
           (need! (fx= (c-host-tap h btn-id (ui/view-tap-handler btn) (ui/view-tap-epoch btn) 100) 0)
                  "tap auto-tag")
@@ -945,7 +944,7 @@
                        "deliver AM_EV_EFFECT_RESULT")
                 (ffi-free-buf tag-p (len tag))
                 (let ((lbl1 (ui/uikit-find m lbl-id)))
-                  (need! (and (not (= lbl1 0)) (equal (ui/view-text lbl1) "AlienPic Studio Tag: Mars"))
+                  (need! (equal (ui/view-text lbl1) "AlienPic Studio Tag: Mars")
                          "AlienTouch UI updated atomically to Mars")
                   (ui/uikit-destroy m h)
                   (print (cat "[PASS] AlienPic Studio v11 E2E (ml_mobile tier=" tier-nm

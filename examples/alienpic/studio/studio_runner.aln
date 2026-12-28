@@ -57,8 +57,7 @@
         (ao (cat dir "/am_core_aot_leaf_s.o")) (ro (cat dir "/am_core_reload_leaf_s.o"))
         (lo (cat dir "/am_layout_leaf_s.o")) (delta (cat dir "/am_reload_leaf_s.o"))
         (rec (cat dir "/am_reconcile_leaf_s.o"))
-        (vo (cat dir "/am_vm_leaf_s.o")) (codec (cat dir "/am_codec_leaf_s.o"))
-        (mock (cat dir "/am_mock_leaf_s.o")))
+        (vo (cat dir "/am_vm_leaf_s.o")) (codec (cat dir "/am_codec_leaf_s.o")))
     (if (sh/file-p o)
       nil
       (run "Compile iOS Typed Alien-S leaf"
@@ -101,12 +100,7 @@
       (run "Compile codec Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
               "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)))
-    (if (sh/file-p mock) nil
-      (run "Compile mock UIKit Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
-              "--file" "ext/touch/ios/am_mock_leaf_s.aln" "--out-obj" mock)))
-    (list "ext/touch/ios/am_ios_reconciler.c" o co ao ro lo rec delta vo codec
-          mock)))
+    (list "ext/touch/ios/am_ios_reconciler.c" o co ao ro lo rec delta vo codec)))
 
 ;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
 (def- compile-ml-wasm-objs ((clang str) (opt str) (srcs (list str)) (dir str) (acc (list str)))

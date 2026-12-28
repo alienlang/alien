@@ -7,6 +7,7 @@
   (import diff_reload_common :as dr)
   (import diff_reload_mods :as dm)
   (import diff_reload_mods.support)
+  (import touch_ios_ffi :only (c-mock-new c-mock-free c-mock-get c-ios-create))
   (export test-suite-1 test-suite-2 test-suite-3 test-suite-4)
 
   ;; Dev-only hot-reload, AMDP, AmDevTape, and iOS host FFI declarations this module calls.
@@ -14,8 +15,6 @@
     ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (pe c-ptr) (me c-ptr)) -> i32)
   (extern-c c-reload-diff "am_app_hot_reload_diff"
     ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (pe c-ptr) (me c-ptr)) -> i32)
-  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-  (extern-c c-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
   (extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
   (extern-c c-ios-load "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
   (extern-c c-ios-vp "am_ios_host_send_viewport"
@@ -353,9 +352,7 @@
            (rng (fc/rng-new 2703126540 1441800706)))
       (fuzz-core-profile 0 rng mp ml)
       (fuzz-core-profile 2 rng mp ml)
-      (let* ((mock (fc/c-calloc 1 (c-mock-sizeof)))
-             (_ (fc/require! (not (= mock 0)) "s4 mock"))
-             (_ (c-mock-init mock))
+      (let* ((mock (c-mock-new))
              (host (c-ios-create 0 mock)))
         (fc/require! (and (not (= host 0)) (fx= (c-ios-load host (at mp 0) (at ml 0)) 0)
                           (fx= (c-ios-vp host 6240 13440 0 0 16) 0))
@@ -374,7 +371,7 @@
         (fc/check-eq! (c-ios-live host) 1 "s4 ios v3 live 1")
         (fc/check-eq! (c-ios-reload-diff host (at mp 0) (at ml 0) 0 0) 0 "s4 ios v1")
         (fc/check-eq! (c-ios-live host) 4 "s4 ios v1 live 4")
-        (c-ios-destroy host) (fc/xfree mock))
+        (c-ios-destroy host) (c-mock-free mock))
       (fc/rng-free rng)
       (fc/xfree (car m6)) (fc/xfree (car m5)) (fc/xfree (car m4))
       (fc/xfree (car m3)) (fc/xfree (car m2)) (fc/xfree (car m1)) (fc/xfree (car m0))

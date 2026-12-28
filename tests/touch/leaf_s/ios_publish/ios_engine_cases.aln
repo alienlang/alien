@@ -2,7 +2,7 @@
 ;;; trace, the final status and the host words with the ones written out below. A view callback prints its number and
 ;;; arguments, "p" for an address. "+" is an allocation, "-" a free, H the patch header, D a decode, C commit, A abort, P
 ;;; provide measures, S step and R record. The memory left must be exact, so a lost or repeated free fails as well. A failed
-;;; check exits with its id. ios_mock_leaf_common.aln builds, links and mutates it.
+;;; check exits with its id. ios_nsv_leaf_common.aln builds, links and mutates it.
 
 (extern-c c-run "am_ios_s_run" ((w c-ptr) (f c-ptr)) -> i64)
 (extern-c c-state "am_ios_s_scroll_state" ((w c-ptr) (id i64) (out c-ptr)) -> i64)

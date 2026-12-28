@@ -1,0 +1,25 @@
+;;; tests/touch/c11/ios_smoke_mods/ios_mock_refs.aln -- References to the views of a live touch.ios_mock, for the iOS host tests.
+;;;
+;;; A reference is one integer: the mock's context times 2^32 plus the node ID, or 0 for no view. Reading through it looks
+;;; the view up again, so a test sees what the host did since it took the reference.
+
+(module ios_smoke_mods.ios_mock_refs
+  (import touch.ios_mock :as mk)
+  (import touch.ios_mock_ffi :as mf)
+  (export view-ref ref-view stats screen-at)
+
+  ;; Reference to view id of mock m, or 0 when it is not live; and the view it stands for, or nil.
+  (def view-ref ((m int) (id i64)) -> int !ffi
+    (if (null (mk/mock-find (mf/mock-state m) id)) 0 (+ (* m 4294967296) id)))
+  (def ref-view ((v int)) -> (? mk/MockView) !ffi
+    (if (= v 0)
+      nil
+      (let ((id (mod v 4294967296)))
+        (mk/mock-find (mf/mock-state (/ v 4294967296)) (if (fixnump id) id 0)))))
+
+  ;; Call counters of mock m.
+  (def stats ((m int)) -> mk/MockStats !ffi (mk/mockruntime-stats (mf/mock-state m)))
+
+  ;; Screen i of the navigation stack of mock m, or nil past its end.
+  (def screen-at ((m int) (i i64)) -> (? mk/MockPresentation) !ffi
+    (let ((es (mk/mockruntime-presented (mf/mock-state m)))) (if (and (>= i 0) (< i (len es))) (nth i es) nil))))

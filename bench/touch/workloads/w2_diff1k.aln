@@ -3,7 +3,7 @@
 ;;; one slot per frame, forcing the keyed LIS move emitter across all 5
 ;;; subcontainers to produce a non-trivial diff. Sized at 5 x 100 + a header
 ;;; button + 5 inner stack headers + 1 root VSTACK = 507 nodes to fit the
-;;; mock iOS host's AM_MOCK_MAX_VIEWS=512 end-to-end apply cap. Historical
+;;; mock iOS host's MOCK-MAX-VIEWS=512 end-to-end apply cap. Historical
 ;;; name "tree-diff-1000" is kept for backward-compatible metric labels.
 (struct State (tick i64))
 

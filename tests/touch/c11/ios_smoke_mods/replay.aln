@@ -6,7 +6,6 @@
 
   ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
   ;; repeats the ones it calls, with the original signatures unchanged.
-  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
   (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
   (extern-c c-host-fseq "am_ios_host_frame_seq" ((h c-ptr)) -> u32)
   (extern-c c-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co bool)) -> void)

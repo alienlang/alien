@@ -8,9 +8,8 @@
 ;;; isKindOfClass: walk, the text / pool class casts and the NULL host contracts the trimmed ObjC wrappers rely on.
 ;;; Wave 13N adds the AMEV args of am_uikit_s_gesture_fire_v2 and the bytes am_ios_host_send_gesture sends vs the
 ;;; removed touchFired switch, the glass pill blur radius, the AML_* / AMG_* slot enums and the off-owner empty input
-;;; codes; it also takes the AMUIKitMockRuntime parity program, the mutant spec tables and the mutant-kill matcher from
-;;; test_ios_leaf_s.aln. The math and Wave 13E/13J reference programs live in ios_uikit_parity_refs.aln.
-;;; The gesture wire program and the mock and mutant harness live under tests/touch/leaf_s/uikit_fix_b/; this
+;;; codes. The math and Wave 13E/13J reference programs live in ios_uikit_parity_refs.aln.
+;;; The gesture wire program and mutant matcher live under tests/touch/leaf_s/uikit_fix_b/; this
 ;;; facade keeps the original module name and exports for existing callers.
 
 (module ios_uikit_leaf_s_fixtures_b

@@ -21,6 +21,7 @@
 ;;; An <ambc-path> of "-" skips the AMBC image, which only the AOT arm without a host can do.
 
 (import engine_ffi :as e)
+(import engine.engine_host :as h)
 (import engine_stats :as st)
 
 ;; One workload. `scroll` drives frames by scrolling lazy list 42 instead of tapping the bound button.
@@ -138,10 +139,10 @@
 ;; One run on a fresh engine and, when requested, one mock host that keeps its view tree across frames.
 (def- run-once ((p Plan)) -> Run (!ffi)
   (let* ((app (e/app-open (Plan-bc p) (Plan-bc-len p) (Plan-aot p)))
-         (host (if (Plan-end-to-end p) (e/host-open (Plan-ws p) (Plan-bc p) (Plan-bc-len p)) 0))
+         (host (if (Plan-end-to-end p) (h/host-open (Plan-bc p) (Plan-bc-len p)) 0))
          (_ (e/trace-reset! (Plan-ws p)))
          (r (run-turns p app host 0 (make-Targets 0 0 0) nil 0 0)))
-    (if (= host 0) 0 (e/host-free host))
+    (if (= host 0) 0 (h/host-free host))
     (e/app-destroy app)
     r))
 

@@ -4,7 +4,16 @@
 (import touch_abi :only (abi-size abi-off call-member extern-abi))
 (import ios_patch_fixture :as p)
 
-(extern-c mock-ops "am_t_mock_ops" ((out c-ptr)) -> void)
+(extern-c mock-open "am_ios_mock_open" () -> c-ptr)
+(extern-c mock-ops "am_ios_mock_ops" ((out c-ptr)) -> void)
+(extern-c mock-restart "am_ios_mock_restart" ((m c-ptr)) -> void)
+(extern-c mock-close "am_ios_mock_close" ((m c-ptr)) -> void)
+(extern-c mock-children "am_ios_mock_children" ((m c-ptr) (id u32)) -> i64)
+(extern-c mock-child "am_ios_mock_child" ((m c-ptr) (id u32) (at u32)) -> i64)
+(extern-c mock-text-len "am_ios_mock_text_len" ((m c-ptr) (id u32)) -> i64)
+(extern-c mock-has-view "am_ios_mock_has_view" ((m c-ptr) (id u32)) -> i32)
+(extern-c mock-handler "am_ios_mock_handler" ((m c-ptr) (id u32) (ev u32)) -> i64)
+(extern-c mock-frame-pos "am_ios_mock_frame_pos" ((m c-ptr) (id u32) (y bool)) -> i64)
 (extern-c real-free "__real_free" ((ptr c-ptr)) -> void)
 (extern-c c-exit "exit" ((code i32)) -> void)
 (extern-abi host-create "am_ios_host_create")
@@ -58,11 +67,10 @@
     (ffi-write-ptr o i (ffi-callback rec-i32 ((m c-ptr) (id u32) (p u32) (v i32)) -> i32)) 0))
 
 ;; A child list must have exactly the expected count, identities and order.
-(def- children-match ((v int) (xs (list i64)) (i i64)) -> bool !ffi
-  (or (null xs) (and (= (ios/c-mock-view-child v i) (car xs)) (children-match v (cdr xs) (+ i 1)))))
+(def- children-match ((m int) (id i64) (xs (list i64)) (i i64)) -> bool !ffi
+  (or (null xs) (and (= (mock-child m id i) (car xs)) (children-match m id (cdr xs) (+ i 1)))))
 (def- kids ((m int) (id i64) (xs (list i64))) -> bool !ffi
-  (let ((v (ios/c-mock-find m id)))
-    (and (not (= v 0)) (= (ios/c-mock-view-get v 4) (len xs)) (children-match v xs 0))))
+  (and (= (mock-has-view m id) 1) (= (mock-children m id) (len xs)) (children-match m id xs 0)))
 
 ;; Exercise the raw mock vtable independently from the host's patch machinery.
 (def- mock-cases ((m int) (o int) (txt int) (out int)) -> i64 (!io !ffi)
@@ -73,9 +81,9 @@
                  (= (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) ins m 1 2 0) 0)
                  (= (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) ins m 1 3 1) 0)
                  (= (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) ins m 1 4 0) 0) (kids m 1 (list 4 2 3))))
-    (let ((child (ios/c-mock-find m 2)))
+    (progn
       (ck 102 (and (= (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (ffi-read-ptr o (tap-slot)) m 2 41 3) 0)
-                   (= (ios/c-mock-view-get child 12) 41) (= (ios/c-mock-view-handler child 2) 41)))
+                   (= (mock-handler m 2 2) 41)))
       (ck 103 (and (= (ios/c-call-measure-text (ffi-read-ptr o (abi-off "AMUIKitOps" "measure_text"))
                         m 0 400 224 500 2 txt 10 out v) 0) (= (ffi-read-i32 out 0) 500) (= (ffi-read-i32 v 0) 560)))
       (ck 104 (and (= (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (ffi-read-ptr o (move-slot)) m 1 4 2) 0)
@@ -83,9 +91,9 @@
                    (= (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (ffi-read-ptr o (remove-slot)) m 1 3) 0)
                    (kids m 1 (list 2 4))))
       (ck 105 (and (= (ios/c-call-set-prop-str (ffi-read-ptr o (abi-off "AMUIKitOps" "set_prop_str")) m 2 100 txt 5) 0)
-                   (= (ios/c-mock-view-get child 9) 5)))
+                   (= (mock-text-len m 2) 5)))
       (ck 106 (and (= (ios/c-call-set-frame (ffi-read-ptr o (abi-off "AMUIKitOps" "set_frame")) m 2 11 22 33 44) 0)
-                   (= (ios/c-mock-view-get child 5) 11) (= (ios/c-mock-view-get child 6) 22))))))
+                   (= (mock-frame-pos m 2 nil) 11) (= (mock-frame-pos m 2 t) 22))))))
 
 ;; Reuse the envelope so the counted window contains only frees by the reconciler.
 (def- apply-pw ((h int) (w int) (env int) (flags i64) (epoch i64) (seq i64)) -> i64 !ffi
@@ -100,7 +108,7 @@
   (p/add w 1 41 9 2) (fc/c-am-pw-frame w 41 0 0 100 640) (fc/c-am-pw-bind w 41 6 55)
   (fc/c-am-pw-list-window w 41 41 0 0 0 640 0 0 0 7 9)
   (ck 201 (and (= (apply-pw h w env 1 1 1) 0) (= (ios/c-ios-live-count h) 7) (kids m 1 (list 2 3 41))))
-  (ck 202 (and (= (ios/c-mock-view-get (ios/c-mock-find m 4) 9) 2) (= (ffi-read-i64 obs 56) 1) (= (ffi-read-i64 obs 64) 2)))
+  (ck 202 (and (= (mock-text-len m 4) 2) (= (ffi-read-i64 obs 56) 1) (= (ffi-read-i64 obs 64) 2)))
   (ck 203 (and (not (= (ffi-read-i64 obs 8) 0)) (= (ffi-read-i64 obs 16) 7) (= (ffi-read-i64 obs 24) 9)))
   (let ((before (ffi-read-i64 obs 0)))
     (fc/c-am-pw-begin w buf 8192 0)
@@ -109,27 +117,26 @@
     (ffi-write-bytes txt 2 "yo") (fc/c-am-pw-set-str w 40 100 txt 2) (fc/c-am-pw-set-i32 w 40 13 1)
     (fc/c-am-pw-frame w 41 0 0 100 640) (fc/c-am-pw-list-window w 41 41 0 0 0 640 0 0 0 8 10)
     (ck 204 (and (= (apply-pw h w env 0 1 2) 0) (= (ios/c-ios-live-count h) 35) (kids m 1 (list 3 2 41))))
-    (let ((v (ios/c-mock-find m 3)))
-      (ck 205 (and (= (ios/c-mock-view-get v 4) 30) (= (ios/c-mock-view-child v 29) 39) (= (ios/c-mock-find m 5) 0))))
+    (ck 205 (and (= (mock-children m 3) 30) (= (mock-child m 3 29) 39) (= (mock-has-view m 5) 0)))
     (ck 206 (= (- (ffi-read-i64 obs 0) before) 9)))
   (fc/c-am-pw-begin w buf 8192 0) (fc/c-am-pw-create w 60 4) (fc/c-am-pw-destroy w 99)
   (ck 207 (and (= (apply-pw h w env 0 1 3) -1) (= (ios/c-ios-live-count h) 35)))
   (fc/c-am-pw-begin w buf 8192 0) (p/add w 1 60 4 3)
   (ck 208 (and (= (apply-pw h w env 0 1 3) 0) (= (ios/c-ios-live-count h) 36)))
   (fc/c-am-pw-begin w buf 8192 0) (p/root w) (p/add w 1 2 4 0)
-  (ck 209 (and (= (apply-pw h w env 1 2 1) 0) (= (ios/c-ios-live-count h) 2) (kids m 1 (list 2)) (= (ios/c-mock-find m 41) 0)))
+  (ck 209 (and (= (apply-pw h w env 1 2 1) 0) (= (ios/c-ios-live-count h) 2) (kids m 1 (list 2)) (= (mock-has-view m 41) 0)))
   (fc/c-am-pw-begin w buf 8192 0) (p/add w 1 3 4 1)
   (ck 210 (and (= (apply-pw h w env 0 2 2) 0) (= (ios/c-ios-live-count h) 3) (kids m 1 (list 2 3)))))
 
 ;; Allocate all fixture storage before setting up the wrapper callbacks.
 (def main () -> i64 (!io !ffi)
-  (let ((m (fc/c-calloc 1 (ios/c-mock-sizeof))) (o (fc/xalloc (abi-size "AMUIKitOps")))
+  (let ((m (mock-open)) (o (fc/xalloc (abi-size "AMUIKitOps")))
         (w (fc/xalloc (abi-size "AmPw"))) (env (fc/xalloc (abi-size "AmPatchEnvelope")))
         (buf (fc/xalloc 8192)) (txt (fc/alloc-bytes-from-str "aaaaaaaaaa")) (obs (fc/xalloc 72)))
-    (ck 100 (not (= m 0))) (ios/c-mock-init m) (mock-ops o)
+    (ck 100 (not (= m 0))) (mock-ops o)
     (mock-cases m o txt obs) (ffi-memset obs 0 72)
-    (ios/c-mock-init m) (mock-ops o) (ffi-state-set obs) (record-ops o obs)
+    (mock-restart m) (mock-ops o) (ffi-state-set obs) (record-ops o obs)
     (let ((h (host-create 0 o m)))
       (ck 200 (not (= h 0))) (publish-cases m h w env buf txt obs) (ios/c-ios-destroy h))
     (ffi-state-set 0) (fc/xfree obs) (fc/xfree txt) (fc/xfree buf) (fc/xfree env)
-    (fc/xfree w) (fc/xfree o) (fc/xfree m) (print "[PASS] ios wrapper") 0))
+    (fc/xfree w) (fc/xfree o) (mock-close m) (print "[PASS] ios wrapper") 0))

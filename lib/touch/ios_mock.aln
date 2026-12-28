@@ -1,0 +1,401 @@
+;;; lib/touch/ios_mock.aln -- An in-memory UIKit: the mock iOS host as an immutable value.
+;;;
+;;; Each operation of the iOS host adapter (create, insert, set a frame, present and so on) takes a MockRuntime and
+;;; returns a MockStep, which holds the host status code and the next runtime. A rejected operation still counts as a
+;;; call, so a test can check both the refusal and the untouched tree. Tests can make any chosen call fail and can ask
+;;; for the host to be destroyed in the middle of a frame update, as an app that tears itself down in a callback does.
+;;;
+;;; Pure (--caps none), --strict-types, 0 !dyn. touch.ios_mock_ffi serves it to the C reconciler as AMUIKitOps, and the
+;;; iOS smoke, browser, Studio and benchmark programs all run on it.
+
+(module touch.ios_mock
+  (import touch.proto_ids :as p)
+  (export
+    MOCK-ERR-HOST-APPLY MOCK-MAX-VIEWS MOCK-MAX-CHILDREN MOCK-MAX-TEXT MOCK-MAX-CONFIG
+    MockFrame make-mockframe mockframe-x mockframe-y mockframe-w mockframe-h
+    MockBind make-mockbind mockbind-handler mockbind-epoch
+    MockOrigin make-mockorigin mockorigin-incarnation mockorigin-scroll-gen mockorigin-jump-seq
+    MockWindow make-mockwindow mockwindow-list-id mockwindow-total mockwindow-first mockwindow-end
+    mockwindow-item-h mockwindow-content-h mockwindow-base-y mockwindow-origin-y
+    MockView mockview-id mockview-kind mockview-parent mockview-children mockview-frame mockview-window
+    mockview-scroll-y mockview-origin
+    MockPresentation make-mockpresentation mockpresentation-screen-id mockpresentation-root
+    mockpresentation-kind mockpresentation-title
+    MockStats mockstats-mutations mockstats-resets mockstats-measures mockstats-last-insert mockstats-last-frame
+    mockstats-last-present
+    MockSize mocksize-w mocksize-h
+    mockstats-creates
+    mockstats-with-mutations MockRuntime mockruntime-root mockruntime-presented mockruntime-stats mockruntime-with-stats
+    MockStep mockstep-status mockstep-mock
+    mock-new mock-fail-on mock-take-planted mock-destroy-on-frame mock-doomed-host
+    mock-find mock-first mock-live-count mock-prop mock-str mock-bound mock-string-cap mock-reject-mutation
+    mock-reset mock-create mock-destroy mock-set-root mock-insert mock-remove mock-move mock-set-frame
+    mock-set-i32 mock-set-str mock-unset mock-bind mock-present mock-list-window mock-scroll-to mock-measure)
+
+  ;; Status of a call that the test asked to fail, as AM_IOS_ERR_HOST_APPLY.
+  (def MOCK-ERR-HOST-APPLY () -> i64 -101)
+  ;; Live views before create reports AM-ERR-OOM.
+  (def MOCK-MAX-VIEWS () -> i64 512)
+  ;; Children one view may hold.
+  (def MOCK-MAX-CHILDREN () -> i64 256)
+  ;; Bytes kept of a text, placeholder or screen title.
+  (def MOCK-MAX-TEXT () -> i64 1024)
+  ;; Bytes kept of a native view's configuration.
+  (def MOCK-MAX-CONFIG () -> i64 128)
+  ;; Largest node ID the wire format can carry.
+  (def- MAX-ID () -> i64 4294967295)
+
+  ;; Position and size in Q4 units, relative to the parent.
+  (struct MockFrame (x i64) (y i64) (w i64) (h i64))
+
+  ;; Handler bound to one event, and the view epoch it was bound in.
+  (struct MockBind (handler i64) (epoch i64))
+
+  ;; Which bind and scroll generation a scroll position belongs to, so a late scroll event can be told apart. The
+  ;; incarnation is a uint64_t in C, as heights and offsets below are int64_t, so all of them are int here.
+  (struct MockOrigin (incarnation int) (scroll-gen i64) (jump-seq i64))
+
+  ;; Rows a lazy list has materialized, with its item and content heights in Q4 units.
+  (struct MockWindow
+    (list-id i64) (total i64) (first i64) (end i64)
+    (item-h i64) (content-h int) (base-y int) (origin-y int))
+
+  ;; One live view. Properties at their default value and strings never set are absent from the maps.
+  (struct MockView
+    (id i64)
+    (kind i64)
+    (parent i64)
+    (children (vec i64))
+    (frame MockFrame)
+    (props (map i64 i64))
+    (strings (map i64 str))
+    (binds (map i64 MockBind))
+    (window (? MockWindow))
+    (scroll-y int)
+    (origin MockOrigin))
+
+  ;; One screen of the navigation stack.
+  (struct MockPresentation (screen-id i64) (root i64) (kind i64) (title str))
+
+  ;; Calls so far, and the views created. The last-* fields hold the mutation number of the latest insert, frame and
+  ;; present.
+  (struct MockStats
+    (mutations i64) (resets i64) (measures i64) (creates i64) (last-insert i64) (last-frame i64) (last-present i64))
+
+  ;; Measured text extent in Q4 units.
+  (struct MockSize (w i64) (h i64))
+
+  ;; The whole host: its views by node ID, the root, the screens and what the test has planted.
+  (struct MockRuntime
+    (views (map i64 MockView))
+    (root i64)
+    (presented (list MockPresentation))
+    (stats MockStats)
+    (fail-on i64)
+    (doomed-host int))
+
+  ;; Outcome of one host call.
+  (struct MockStep (status i64) (mock MockRuntime))
+
+  ;; An empty host with no planted failure.
+  (def mock-new () -> MockRuntime
+    (make-mockruntime (map) 0 nil (make-mockstats 0 0 0 0 0 0 0) 0 0))
+
+  ;; Fail the nth mutation from now with MOCK-ERR-HOST-APPLY, before it changes anything; 0 plants no failure.
+  (def mock-fail-on ((m MockRuntime) (nth i64)) -> MockRuntime
+    (mockruntime-with-fail-on m
+      (if (= nth 0) 0 (+ (mockstats-mutations (mockruntime-stats m)) nth))))
+
+  ;; Ask for a host, given by its address, to be destroyed inside the next frame update that succeeds; 0 asks for none.
+  ;; The adapter that owns the address does it, after it reads the request back with mock-doomed-host.
+  (def mock-destroy-on-frame ((m MockRuntime) (host int)) -> MockRuntime (mockruntime-with-doomed-host m host))
+  (def mock-doomed-host ((m MockRuntime)) -> int (mockruntime-doomed-host m))
+
+  ;; Live view with this node ID, or nil.
+  (def mock-find ((m MockRuntime) (id i64)) -> (? MockView)
+    (get (mockruntime-views m) id))
+
+  ;; Live view with the lowest node ID among those for which hit? is true, or nil.
+  (def mock-first ((m MockRuntime) (hit? (fn (MockView) bool))) -> (? MockView)
+    (map-fold (lambda ((best (? MockView)) (id i64) (v MockView)) -> (? MockView)
+                (if (and (or (null best) (< id (mockview-id best))) (hit? v)) v best))
+              nil (mockruntime-views m)))
+
+  ;; Number of live views.
+  (def mock-live-count ((m MockRuntime)) -> i64 (len (mockruntime-views m)))
+
+  ;; Value a view shows for an i32 property nobody has set.
+  (def- prop-default ((prop i64)) -> i64
+    (cond ((= prop (p/AM-PROP-FG-RGBA)) 255)
+          ((= prop (p/AM-PROP-FONT-SIZE-Q4)) 224)
+          ((= prop (p/AM-PROP-FONT-WEIGHT)) 400)
+          ((= prop (p/AM-PROP-OPACITY-Q8)) 255)
+          ((= prop (p/AM-PROP-ENABLED)) 1)
+          ((= prop (p/AM-PROP-SCALE-Q8)) 256)
+          (t 0)))
+
+  ;; Current value of an i32 property.
+  (def mock-prop ((v MockView) (prop i64)) -> i64
+    (get-or (mockview-props v) prop (prop-default prop)))
+
+  ;; Bytes kept of a string property, or "" when it is unset or not one the host keeps.
+  (def mock-str ((v MockView) (prop i64)) -> str (get-or (mockview-strings v) prop ""))
+
+  ;; Handler bound to an event, or nil.
+  (def mock-bound ((v MockView) (ev i64)) -> (? MockBind) (get (mockview-binds v) ev))
+
+  ;; True for the i32 properties of the UI profile.
+  (def- i32-prop? ((prop i64)) -> bool
+    (and (>= prop (p/AM-PROP-BG-RGBA)) (<= prop (p/AM-PROP-FOCUSED))))
+
+  ;; True for the string properties of the UI profile.
+  (def- str-prop? ((prop i64)) -> bool
+    (and (>= prop (p/AM-PROP-TEXT)) (<= prop (p/AM-PROP-NATIVE-CONFIG))))
+
+  ;; Bytes the host keeps of a string property, or 0 for one it accepts and drops.
+  (def mock-string-cap ((prop i64)) -> i64
+    (cond ((or (= prop (p/AM-PROP-TEXT)) (= prop (p/AM-PROP-PLACEHOLDER))) (MOCK-MAX-TEXT))
+          ((= prop (p/AM-PROP-NATIVE-KIND)) (p/AM-NATIVE-KIND-MAX-BYTES))
+          ((= prop (p/AM-PROP-NATIVE-CONFIG)) (MOCK-MAX-CONFIG))
+          (t 0)))
+
+  ;; True when the UI profile lets a view of this kind bind this event. Only a native view has native events.
+  (def- bindable? ((kind i64) (ev i64)) -> bool
+    (or (and (>= ev (p/AM-EV-TAP)) (<= ev (p/AM-EV-SCROLL)))
+        (= ev (p/AM-EV-SWIPE))
+        (= ev (p/AM-EV-REFRESH))
+        (and (>= ev (p/AM-EV-PINCH)) (<= ev (p/AM-EV-DOUBLE-TAP)))
+        (and (= ev (p/AM-EV-NATIVE-EVENT)) (= kind (p/AM-VIEW-NATIVE)))))
+
+  ;; First n bytes of s, or all of it when it is shorter.
+  (def- cap-str ((s str) (n i64)) -> str (if (> (len s) n) (sub s 0 n) s))
+
+  ;; x limited to [0, hi], where a negative hi leaves only 0. x is an int so an extreme font size can't overflow a
+  ;; fixnum before it gets bounded here.
+  (def- clamp0 ((x int) (hi i64)) -> (i64 (>= result 0))
+    (cond ((or (< x 0) (< hi 0)) 0) ((> x hi) hi) ((fixnump x) x) (t hi)))
+
+  ;; Successful step.
+  (def- done ((m MockRuntime)) -> MockStep (make-mockstep (p/AM-OK) m))
+  ;; Step that refuses an invalid request and leaves the tree alone.
+  (def- reject ((m MockRuntime)) -> MockStep (make-mockstep (p/AM-ERR-INVALID) m))
+
+  ;; Replace the stored view that has v's node ID.
+  (def- put-view ((m MockRuntime) (v MockView)) -> MockRuntime
+    (mockruntime-with-views m (put (mockruntime-views m) (mockview-id v) v)))
+
+  ;; m with one more mutation counted.
+  (def- counted ((m MockRuntime)) -> MockRuntime
+    (let ((st (mockruntime-stats m)))
+      (mockruntime-with-stats m (mockstats-with-mutations st (+ (mockstats-mutations st) 1)))))
+
+  ;; True when the call just counted is the one the test planted a failure on.
+  (def- planted? ((m MockRuntime)) -> bool (= (mockstats-mutations (mockruntime-stats m)) (mockruntime-fail-on m)))
+
+  ;; Count a mutation as m1, then give the step unless the test planted a failure on this call.
+  (defmacro mutate (m1 m step)
+    `(let ((,m1 (counted ,m)))
+       (if (planted? ,m1) (make-mockstep (MOCK-ERR-HOST-APPLY) ,m1) ,step)))
+
+  ;; Count and return the planted failure if armed on the next mutation, or nil without advancing otherwise.
+  ;; Adapters call this before reading borrowed memory so a planted failure never faults on a borrowed pointer.
+  (def mock-take-planted ((m MockRuntime)) -> (? MockStep)
+    (let ((m1 (counted m)))
+      (if (planted? m1) (make-mockstep (MOCK-ERR-HOST-APPLY) m1) nil)))
+
+  ;; Count a mutation the adapter can't even describe, such as one with a null string or too many screens. A planted
+  ;; failure still wins, and otherwise the call is refused without touching the tree.
+  (def mock-reject-mutation ((m MockRuntime)) -> MockStep (mutate m1 m (reject m1)))
+
+  ;; The same for a call on the live view id, as v; an unknown node ID is refused.
+  (defmacro mutate-view (m1 v m id step)
+    `(mutate ,m1 ,m (if-some (,v (mock-find ,m1 ,id)) ,step (reject ,m1))))
+
+  ;; Position of id in xs from i on, or -1.
+  (def- index-from ((xs (vec i64)) (id i64) (i i64)) -> i64
+    (cond ((>= i (len xs)) -1) ((= (at xs i) id) i) (t (index-from xs id (+ i 1)))))
+
+  ;; xs with id inserted before position i.
+  (def- insert-at ((xs (vec i64)) (i i64) (id i64)) -> (vec i64)
+    (vec-append (vec-push (vec-take xs i) id) (vec-drop xs i)))
+
+  ;; xs without the element at position i.
+  (def- remove-at ((xs (vec i64)) (i i64)) -> (vec i64)
+    (vec-append (vec-take xs i) (vec-drop xs (+ i 1))))
+
+  ;; Store a parent's new children, then set the parent of view id. It is read back after the first store because a view
+  ;; may be its own parent here; the reconciler rejects cycles before it calls a host.
+  (def- relink ((m MockRuntime) (pv MockView) (kids (vec i64)) (id i64) (parent i64)) -> MockRuntime
+    (let ((m1 (put-view m (mockview-with-children pv kids))))
+      (if-some (v (mock-find m1 id))
+        (put-view m1 (mockview-with-parent v parent))
+        m1)))
+
+  ;; Drop every view, the root and the screens. The call counters and planted failures stay.
+  (def mock-reset ((m MockRuntime)) -> MockStep
+    (let ((st (mockruntime-stats m)))
+      (done (make-mockruntime (map) 0 nil (mockstats-with-resets st (+ (mockstats-resets st) 1))
+                              (mockruntime-fail-on m) (mockruntime-doomed-host m)))))
+
+  ;; Create a detached view with default properties. The node ID must be new.
+  (def mock-create ((m MockRuntime) (id i64) (kind i64)) -> MockStep
+    (mutate m1 m
+      (cond
+        ((or (< id 1) (> id (MAX-ID)) (< kind 0) (>= kind (p/AM-VIEW-KIND-COUNT-UI))
+             (has (mockruntime-views m1) id))
+         (reject m1))
+        ((>= (mock-live-count m1) (MOCK-MAX-VIEWS)) (make-mockstep (p/AM-ERR-OOM) m1))
+        (t
+         (let ((st (mockruntime-stats m1)))
+           (done (put-view (mockruntime-with-stats m1 (mockstats-with-creates st (+ (mockstats-creates st) 1)))
+                           (make-mockview id kind 0 (vec) (make-mockframe 0 0 0 0) (map) (map) (map) nil 0
+                                          (make-mockorigin 0 0 0)))))))))
+
+  ;; Destroy a view that is detached, childless and not the root.
+  (def mock-destroy ((m MockRuntime) (id i64)) -> MockStep
+    (mutate-view m1 v m id
+      (if (or (> (len (mockview-children v)) 0) (not (= (mockview-parent v) 0)) (= (mockruntime-root m1) id))
+        (reject m1)
+        (done (mockruntime-with-views m1 (del (mockruntime-views m1) id))))))
+
+  ;; Make a live view the root, or clear the root with 0.
+  (def mock-set-root ((m MockRuntime) (id i64)) -> MockStep
+    (mutate m1 m
+      (if (or (= id 0) (has (mockruntime-views m1) id)) (done (mockruntime-with-root m1 id)) (reject m1))))
+
+  ;; Insert a detached view under a parent at position i. The insert order is recorded even for a refused insert, so a
+  ;; test can prove that frames arrive after structure.
+  (def mock-insert ((m MockRuntime) (parent i64) (id i64) (i i64)) -> MockStep
+    (mutate m0 m
+      (let* ((st (mockruntime-stats m0))
+             (m1 (mockruntime-with-stats m0 (mockstats-with-last-insert st (mockstats-mutations st))))
+             (pv (mock-find m1 parent))
+             (v (mock-find m1 id)))
+        (if (or (null pv) (null v))
+          (reject m1)
+          (let* ((kids (mockview-children pv)) (n (len kids)))
+            (if (or (not (= (mockview-parent v) 0)) (>= n (MOCK-MAX-CHILDREN)) (< i 0) (> i n))
+              (reject m1)
+              (done (relink m1 pv (insert-at kids i id) id parent))))))))
+
+  ;; Detach a view from its parent.
+  (def mock-remove ((m MockRuntime) (parent i64) (id i64)) -> MockStep
+    (mutate-view m1 pv m parent
+      (let* ((kids (mockview-children pv)) (i (index-from kids id 0)))
+        (if (< i 0) (reject m1) (done (relink m1 pv (remove-at kids i) id 0))))))
+
+  ;; Move a child to position `to` among its siblings.
+  (def mock-move ((m MockRuntime) (parent i64) (id i64) (to i64)) -> MockStep
+    (mutate-view m1 pv m parent
+      (let* ((kids (mockview-children pv)) (i (index-from kids id 0)))
+        (if (or (< i 0) (< to 0) (>= to (len kids)))
+          (reject m1)
+          (done (put-view m1 (mockview-with-children pv (insert-at (remove-at kids i) to id))))))))
+
+  ;; Store a frame.
+  (def mock-set-frame ((m MockRuntime) (id i64) (frame MockFrame)) -> MockStep
+    (mutate-view m1 v m id
+      (let ((st (mockruntime-stats m1)))
+        (done (put-view (mockruntime-with-stats m1 (mockstats-with-last-frame st (mockstats-mutations st)))
+                        (mockview-with-frame v frame))))))
+
+  ;; Set an i32 property of the UI profile.
+  (def mock-set-i32 ((m MockRuntime) (id i64) (prop i64) (x i64)) -> MockStep
+    (mutate-view m1 v m id
+      (if (i32-prop? prop)
+        (done (put-view m1 (mockview-with-props v (put (mockview-props v) prop x))))
+        (reject m1))))
+
+  ;; Set a string property, cut to the bytes the host keeps. Other string properties are accepted and dropped, as the
+  ;; real host accepts strings it does not retain.
+  (def mock-set-str ((m MockRuntime) (id i64) (prop i64) (s str)) -> MockStep
+    (mutate-view m1 v m id
+      (let ((cap (mock-string-cap prop)))
+        (if (= cap 0)
+          (done m1)
+          (done (put-view m1 (mockview-with-strings v (put (mockview-strings v) prop (cap-str s cap)))))))))
+
+  ;; Return a property to its default. A native view keeps its kind, which is part of its identity.
+  (def mock-unset ((m MockRuntime) (id i64) (prop i64)) -> MockStep
+    (mutate-view m1 v m id
+      (cond
+        ((= prop (p/AM-PROP-NATIVE-KIND)) (done m1))
+        ((i32-prop? prop) (done (put-view m1 (mockview-with-props v (del (mockview-props v) prop)))))
+        ((str-prop? prop) (done (put-view m1 (mockview-with-strings v (del (mockview-strings v) prop)))))
+        (t (reject m1)))))
+
+  ;; Bind a handler to an event the view may have. A scroll bind also starts a new scroll origin.
+  (def mock-bind ((m MockRuntime) (id i64) (ev i64) (bind MockBind) (origin MockOrigin)) -> MockStep
+    (mutate-view m1 v m id
+      (if (bindable? (mockview-kind v) ev)
+        (let ((v1 (mockview-with-binds v (put (mockview-binds v) ev bind))))
+          (done (put-view m1 (if (= ev (p/AM-EV-SCROLL)) (mockview-with-origin v1 origin) v1))))
+        (reject m1))))
+
+  ;; True when every screen has a live root.
+  (def- roots-live? ((m MockRuntime) (es (list MockPresentation))) -> bool
+    (or (null es)
+        (and (has (mockruntime-views m) (mockpresentation-root (car es))) (roots-live? m (cdr es)))))
+
+  ;; The screens with their titles cut to the bytes the host keeps.
+  (def- cap-titles ((es (list MockPresentation))) -> (list MockPresentation)
+    (if (null es)
+      nil
+      (cons (mockpresentation-with-title (car es) (cap-str (mockpresentation-title (car es)) (MOCK-MAX-TEXT)))
+            (cap-titles (cdr es)))))
+
+  ;; Replace the navigation stack. Every screen is checked before anything changes.
+  (def mock-present ((m MockRuntime) (es (list MockPresentation))) -> MockStep
+    (mutate m1 m
+      (if (and (<= (len es) (p/AM-MAX-PRESENT-DEPTH)) (roots-live? m1 es))
+        (let ((st (mockruntime-stats m1)))
+          (done (mockruntime-with-presented
+                  (mockruntime-with-stats m1 (mockstats-with-last-present st (mockstats-mutations st)))
+                  (cap-titles es))))
+        (reject m1))))
+
+  ;; Give a lazy list its rows, together with the scroll position and origin to restore.
+  (def mock-list-window ((m MockRuntime) (id i64) (w MockWindow) (scroll-y int) (origin MockOrigin)) -> MockStep
+    (mutate-view m1 v m id
+      (if (= (mockview-kind v) (p/AM-VIEW-LAZY-LIST))
+        (done (put-view m1
+                (mockview-with-origin (mockview-with-scroll-y (mockview-with-window v w) scroll-y) origin)))
+        (reject m1))))
+
+  ;; Content height of a view that scrolls, or nil for any other kind.
+  (def- content-height ((v MockView)) -> (? int)
+    (cond ((= (mockview-kind v) (p/AM-VIEW-SCROLL-VIEW)) (mock-prop v (p/AM-PROP-SCROLL-CONTENT-H)))
+          ((= (mockview-kind v) (p/AM-VIEW-LAZY-LIST))
+           (if-some (w (mockview-window v)) (mockwindow-content-h w) 0))
+          (t nil)))
+
+  ;; Scroll a list or scroll view to y, limited to its content.
+  (def mock-scroll-to ((m MockRuntime) (id i64) (y int) (jump-seq i64) (incarnation int)) -> MockStep
+    (mutate-view m1 v m id
+      (if-some (h (content-height v))
+        (let ((end (- h (mockframe-h (mockview-frame v)))))
+          (done (put-view m1
+                  (mockview-with-origin
+                    (mockview-with-scroll-y v (cond ((or (< y 0) (< end 0)) 0) ((> y end) end) (t y)))
+                    (make-mockorigin incarnation (mockorigin-scroll-gen (mockview-origin v)) jump-seq)))))
+        (reject m1))))
+
+  ;; Code points in s from byte i on, counting every byte that does not continue a UTF-8 sequence.
+  (def- code-points ((s str) (i i64) (n i64)) -> i64
+    (if (>= i (len s)) n (code-points s (+ i 1) (if (= (fxand (byte s i) 192) 128) n (+ n 1)))))
+
+  ;; Measure text with a fixed-pitch font: half the font size per code point, wrapped at max-w and cut to max-lines,
+  ;; where 0 means no limit. A font size of 0 selects the default font. Both factors of the height are limited before they
+  ;; are multiplied, so no input overflows.
+  (def mock-measure ((m MockRuntime) (font-size i64) (max-w i64) (max-lines i64) (s str))
+    -> (pair MockSize MockRuntime)
+    (let* ((st (mockruntime-stats m))
+           (fs (if (> font-size 0) font-size (prop-default (p/AM-PROP-FONT-SIZE-Q4))))
+           (w (* (code-points s 0 0) (/ fs 2)))
+           (wrap (and (> max-w 0) (> w max-w)))
+           (rows (if wrap (/ (+ w (- max-w 1)) max-w) 1))
+           (lines (if (and (> max-lines 0) (> rows max-lines)) max-lines rows))
+           (hi (p/AM-Q4-COORD-MAX)))
+      (cons (make-mocksize (clamp0 (if wrap max-w w) hi)
+                           (clamp0 (* (clamp0 lines hi) (clamp0 (/ (* fs 5) 4) hi)) hi))
+            (mockruntime-with-stats m (mockstats-with-measures st (+ (mockstats-measures st) 1)))))))

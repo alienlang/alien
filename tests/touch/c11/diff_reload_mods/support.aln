@@ -6,7 +6,7 @@
   (import diff_reload_common :as dr)
   (import diff_reload_mods :as dm)
   (import touch_abi :only (abi-const abi-field abi-off abi-set abi-size))
-  (export c-tape-sizeof c-tape-get c-tape-set c-mock-sizeof c-mock-get diff-reload-run tap-n-times u64-hex16
+  (export c-tape-sizeof c-tape-get c-tape-set diff-reload-run tap-n-times u64-hex16
          fill-xs-bytes live-reload-and-commit refused empty-report refused-at-entry one-turn-tape
          replay-migrates list-len nested-i59 record-taps)
 
@@ -42,13 +42,6 @@
             ((fx= id 4) (ffi-write-u8 tape (abi-off "AmDevTape" "ckpt_amst[0]") (fxxor (abi-field "AmDevTape" "ckpt_amst[0]" tape) (fxand w 255))))
             (t (error (cat "c-tape-set: no field " (str id)))))
       0))
-
-  (def c-mock-sizeof () -> i64 (abi-size "AmMockUIKit"))
-
-  (def c-mock-get ((m int) (id i64)) -> i64 !ffi
-    (cond ((fx= id 0) (abi-field "AmMockUIKit" "mutation_calls" m)) ((fx= id 1) (abi-field "AmMockUIKit" "reset_calls" m))
-          ((fx= id 2) (abi-field "AmMockUIKit" "next_slot" m)) ((fx= id 3) (abi-field "AmMockUIKit" "root_id" m))
-          (t (error (cat "c-mock-get: no field " (str id))))))
 
   ;; Drive differential reload through measure rounds and optionally inspect patch into sum28.
   (def diff-reload-run ((app int) (bc-buf int) (bl i64) (vp int) (vl i64) (pe int) (sum int)) -> i64 (!io !ffi)

@@ -4,15 +4,9 @@
 
 (import touch_ffi_core :as fc)
 (import touch_bc_builder :as bc)
-(import touch_abi :only (abi-field abi-size))
-
-;; Mock size and mutation count by the shared ABI table.
-(def- c-mock-sizeof () -> i64 (abi-size "AmMockUIKit"))
-(def- c-mock-mutations ((m int)) -> i64 !ffi (abi-field "AmMockUIKit" "mutation_calls" m))
+(import touch_ios_ffi :only (c-mock-new c-mock-free c-mock-init c-mock-get c-mock-find c-mock-view-str c-ios-create))
 
 ;; iOS mock host FFI bindings (linked with ext/touch/ios/*.c + -DAM_TEST_WITH_IOS).
-(extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-(extern-c c-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
 (extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
 (extern-c c-ios-apply "am_ios_host_apply_patch" ((h c-ptr) (pe c-ptr) (onr c-ptr)) -> i32)
 (extern-c c-ios-env-gen "am_ios_host_measure_env_gen" ((h c-ptr)) -> u32)
@@ -313,9 +307,9 @@
 (def- ambp-trunc-loop ((host int) (mock int) (seed int) (cut i64) (wlen i64)) -> i64 (!io !ffi)
   (if (fx>= cut wlen)
     0
-    (let* ((before (c-mock-mutations mock))
+    (let* ((before (c-mock-get mock 0))
            (r (apply-patch-raw host seed cut)))
-      (req! (and (fx< (car r) 0) (fx= (cdr r) 0) (fx= (c-mock-mutations mock) before)) "trunc AMBP 0 muts")
+      (req! (and (fx< (car r) 0) (fx= (cdr r) 0) (fx= (c-mock-get mock 0) before)) "trunc AMBP 0 muts")
       (ambp-trunc-loop host mock seed (fx+ cut 1) wlen))))
 
 ;; Decode up to opc ops from AMBP packet mut[0..cur).
@@ -393,12 +387,11 @@
          (w (fc/xalloc 24))
          (hello (fc/alloc-bytes-from-str "hello"))
          (edit (fc/alloc-bytes-from-str "edit"))
-         (mock (fc/c-malloc (c-mock-sizeof)))
+         (mock (c-mock-new))
          (hdr (fc/xalloc 16))
          (posp (fc/xalloc 8))
          (op (fc/xalloc 136))
          (rng (fc/rng-new 2654435769 2135587861)))
-    (req! (not (= mock 0)) "alloc mock")
     (fc/c-am-pw-begin w seed 1024 0)
     (fc/c-am-pw-create w 1 1) (fc/c-am-pw-create w 2 4) (fc/c-am-pw-create w 3 6)
     (fc/c-am-pw-set-root w 1) (fc/c-am-pw-insert-child w 1 2 0) (fc/c-am-pw-insert-child w 1 3 1)
@@ -409,14 +402,21 @@
     (let ((wlen (fc/rd-u32 w 12)))
       (req! (and (fx= (fc/rd-u8 w 21) 0) (fx> wlen 25)) "seed AMBP ok")
       (req! (fx>= (find-hello seed 20 wlen hello) 0) "seed AMBP contains hello")
-      (c-mock-init mock)
+      ;; The seed itself commits, with its ordinary text intact. Without this, a reconciler that handed the mock a
+      ;; null string would only show as fewer fuzz checks, since every mutated packet may fail either way.
+      (let* ((m2 (c-mock-new)) (h2 (c-ios-create 0 m2)) (r (apply-patch-raw h2 seed wlen)))
+        (req! (and (not (= h2 0)) (fx= (car r) 0) (fx= (cdr r) 0) (fx= (c-ios-live h2) 3)
+                   (equal (c-mock-view-str (c-mock-find m2 2) 0) "hello"))
+              "seed AMBP commits its text")
+        (c-ios-destroy h2)
+        (c-mock-free m2))
       (let ((host (c-ios-create 0 mock)))
         (req! (not (= host 0)) "host")
         (ambp-trunc-loop host mock seed 0 wlen)
         (let ((hfin (ambp-fuzz-loop host mock seed wlen mut hdr posp op hello rng 0)))
           (c-ios-destroy hfin))))
     (fc/rng-free rng) (fc/xfree op) (fc/xfree posp) (fc/xfree hdr)
-    (fc/c-free mock) (fc/xfree edit) (fc/xfree hello) (fc/xfree w) (fc/xfree mut) (fc/xfree seed)
+    (c-mock-free mock) (fc/xfree edit) (fc/xfree hello) (fc/xfree w) (fc/xfree mut) (fc/xfree seed)
     (print "[PASS] 2. malformed AMBP fuzzing (700+ truncated/mutated/random packets)")
     0))
 
@@ -777,9 +777,7 @@
 
 ;; Test 6: nested PRESENT_STACK (depth 0..8) + LAZY_LIST deep rebase + TEXT_FIELD stress.
 (def- test-nested-present-lazy-textfield-stress () -> i64 (!io !ffi)
-  (let* ((mock (fc/c-malloc (c-mock-sizeof)))
-         (_ (req! (not (= mock 0)) "mock"))
-         (_ (c-mock-init mock))
+  (let* ((mock (c-mock-new))
          (host (c-ios-create 0 mock))
          (_ (req! (not (= host 0)) "host"))
          (pbuf (fc/xalloc 65536))
@@ -795,7 +793,7 @@
     (stress-cycles-loop host w pbuf mroots mtfs sids mkinds titles main-s rev-s txt-s 0 100)
     (fc/xfree txt-s) (fc/xfree rev-s) (fc/xfree main-s)
     (fc/xfree mkinds) (fc/xfree sids) (fc/xfree mtfs) (fc/xfree mroots) (fc/xfree w) (fc/xfree pbuf)
-    (c-ios-destroy host) (fc/c-free mock)
+    (c-ios-destroy host) (c-mock-free mock)
     (print "[PASS] 6. nested PRESENT_STACK (depth 0..8) + LAZY_LIST deep rebase + TEXT_FIELD stress")
     0))
 

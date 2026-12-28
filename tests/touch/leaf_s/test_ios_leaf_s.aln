@@ -2,24 +2,24 @@
 ;;; tests/touch/leaf_s/test_ios_leaf_s.aln -- 7-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
 ;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
 ;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C),
-;;; plus the staged-tree cases of ios_tree_cases.aln with their mutants, AMUIKitMockRuntime leaf-parity (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
-;;; The checks live in tests/touch/leaf_s/ios_leaf_cases/: unit_c.aln (the C unit program), oom.aln
-;;; (realloc-OOM injection and retry), mutants.aln (pending and tree production mutants) and
-;;; host_checks.aln (shared-library visibility, mock parity, AArch64 cross-compile and GCC levels).
+;;; plus the staged-tree cases of ios_tree_cases.aln with their mutants, the host contracts over touch.ios_mock (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
+;;; The Alien drivers in ios_scalar/ cover host contracts and allocation-failure retries.
+;;; ios_leaf_cases/ contains the pending and tree mutants and the host checks for shared-library
+;;; visibility, mock parity, AArch64 cross-compile and GCC levels.
 ;;; This file keeps the staged-tree check, because that check compiles ios_tree_cases.aln itself, and
 ;;; it runs the suite.
 
 (import sh :as sh)
 (import str :as s)
 (import ios_leaf_s_common)
-(import ios_mock_leaf_common :as mockleaf)
+(import ios_nsv_leaf_common :as nsv)
 (import ios_leaf_cases.mutants :only (tree-mutants))
 (import ios_leaf_cases.host_checks :only (run-host-checks gcc-check))
 
 ;; Replay each tree mutant against the same driver used for the baseline and Memcheck.
 (def- tree-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (mockleaf/cases-check root wd "ios_tree_cases" (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o"))
-                        "lib/touch/am_ios_leaf_s.aln" (tree-mutants) 100))
+  (nsv/cases-check root wd "ios_tree_cases" (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o"))
+                   "lib/touch/am_ios_leaf_s.aln" (tree-mutants) 100))
 
 ;; Run the reconciler ABI, host, sanitizer and compiler checks in a private directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -39,13 +39,13 @@
                      -1))
                (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1))
                (s3b (if (fx>= s3 0) (tree-cases-check root wd) -1))
-               (s3c (if (fx>= s3b 0) (mockleaf/leaf-cases-check root wd) -1))
+               (s3c (if (fx>= s3b 0) (nsv/nsv-cases-check root wd) -1))
                (s4 (if (fx>= s3c 0) (gcc-check root wd) -1)))
           (cond
             ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s3b 0) (fx< s3c 0) (fx< s4 0)) 1)
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 (fx+ s3b (fx+ s3c s4)))))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 30 hidden, 0 x18/x28,"
-                                " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11 + GCC)"))
+                                " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + host contracts + publish faults + AArch64 C11 + GCC)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (7 targets; see [SKIP] lines above)")
                       (print "TOUCH_IOS_LEAF_S_OK") 0))))))))

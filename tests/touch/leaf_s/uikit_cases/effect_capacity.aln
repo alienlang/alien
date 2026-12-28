@@ -5,7 +5,6 @@
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (import ios_uikit_leaf_s_fixtures_c :as ufxc)
   (import ios_leaf_s_common)
-  (import ios_mock_leaf_common :as mockleaf)
   (export effect-capacity-check)
 
   ;; Compose the capacity harness from the shipped receipt loop and the shipped head of dispatchBatch.
@@ -22,7 +21,7 @@
            (_ (write-file src (effect-capacity-src host)))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" (if (equal tag "base") "-Werror" "-w")
                                           (cat "-I" (sh/path-join root "ext/touch/core"))
-                                          (cat "-I" (sh/path-join root "ext/touch/ios")) src)
+                                          (cat "-I" (sh/path-join root "ext/touch/ios")) (cat "-I" wd) src)
                                     (append objs (list "-lpthread" "-lm" "-o" bin)))
                             "")))
       (if (fx= (at cr 0) 0) (ufxb/mutant-run-raw (list bin)) (list -1 "" (at cr 2)))))
@@ -76,7 +75,7 @@
                                             (list "-o" core)))
                             ""))
            (objs (append (list core (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o"))
-                                       (mockleaf/mock-leaf-obj root wd))
+                                       (mock-lib-obj root wd))
                          (ensure-core-leaves root wd t)))
            (leaf (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
            (rr (if (fx= (at cr 0) 0)

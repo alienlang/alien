@@ -3,7 +3,6 @@
   (import sh :as sh)
   (import str :as s)
   (import ios_leaf_s_common)
-  (import ios_mock_leaf_common :as mockleaf)
   (import ios_scalar.receipt_lowering :as receipt)
   (export compile-driver compile-parity host-driver run-oom-check)
 
@@ -11,7 +10,7 @@
   (def compile-driver ((root str) (src str) (obj str) (dirs (list str))) -> (tuple i64 str str) !exec
     (sh/exec-cmd
       (append (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" (host-target)
-                    "--lib-dir" (sh/path-join root "lib") "--strict-types" "--caps" "ffi,io" "-O2")
+                    "--lib-dir" (sh/path-join root "lib") "--strict-types" "--caps" "ffi,io,try" "-O2")
               dirs (list "--file" src "--out-obj" obj)) ""))
 
   ;; Both parity modes use the existing host ABI bridge, and mock mode spawns an off-owner check.
@@ -19,7 +18,7 @@
     (sh/exec-cmd
       (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" (host-target)
             "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/touch/c11")
-            "--strict-types" "--caps" "ffi,io,actors" "-O2"
+            "--strict-types" "--caps" "ffi,io,actors,try" "-O2"
             "--file" (sh/path-join root "tests/touch/leaf_s/ios_scalar/ios_parity_driver.aln") "--out-obj" obj) ""))
 
   ;; Compile addressable definitions directly from the freestanding protocol header without emitted C or objcopy.
@@ -43,7 +42,7 @@
            (oom (and linux (null san)))
            (ios (sh/path-join root "ext/touch/ios"))
            (protocol (cat bin "-protocol.o"))
-           (objects (append (list obj (mockleaf/mock-leaf-obj root wd)) (ensure-core-leaves root wd t)))
+           (objects (append (list obj (mock-lib-obj root wd)) (ensure-core-leaves root wd t)))
            (sources (prefix-paths root (cons "tests/touch/touch_test_abi.c"
                        (cons "ext/touch/ios/am_ios_reconciler.c" (mock-host-srcs)))))
            (driver (cat bin ".aln")) (drv (cat bin ".o")))
@@ -59,7 +58,7 @@
         (if (not (= (at c 0) 0)) c
           (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffunction-sections"
                                      "-fdata-sections" "-DAM_TEST_WITH_IOS" (cat "-I" ios)
-                                     (cat "-I" (sh/path-join root "ext/touch/core")))
+                                     (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" wd))
                                san (wraps linux oom) (list drv protocol) sources objects (list "-lpthread" "-lm" "-o" bin)) "")))))
 
   ;; Run the same OOM driver under Memcheck so failed-patch cleanup is observable.

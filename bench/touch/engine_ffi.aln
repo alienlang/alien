@@ -12,7 +12,7 @@
   (import engine_stats :as st)
   (export fail check rc-text load-file count-arg
           app-open app-destroy step commit elapsed ffi-ns-per-call
-          host-open host-free apply-patch reload reload-stage ws-new
+          apply-patch reload reload-stage ws-new
           send-viewport! send-tap! send-scroll!
           patch-len patch-begin! patch-seq patch-next! patch-left op-u32 stats! stats-u32
           trace-reset! trace-patch! trace-hex)
@@ -44,10 +44,6 @@
     ((buf c-ptr) (n u64) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (ops c-ptr)) -> i32)
   (extern-c c-ambp-next "am_ambp_next_op" ((buf c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
   (extern-c c-vtable "am_bench_aot_get_vtable" () -> c-ptr)
-  (extern-c c-mock-init "am_mock_uikit_init" ((mock c-ptr)) -> void)
-  (extern-c c-host-new "am_t_ios_host_create" ((mask u32) (mock c-ptr)) -> c-ptr)
-  (extern-c c-host-free "am_ios_host_destroy" ((host c-ptr)) -> void)
-  (extern-c c-host-load "am_ios_host_load_bytecode" ((host c-ptr) (bc c-ptr) (n u64)) -> i32)
   (extern-c c-host-apply "am_ios_host_apply_patch" ((host c-ptr) (pe c-ptr) (reset c-ptr)) -> i32)
   (extern-c c-fnv1a "bench_fnv1a" ((acc c-ptr) (acc-n i64) (buf c-ptr) (n i64)) -> i64)
 
@@ -73,12 +69,9 @@
   ;; An AMMR header and 512 replies of 12 bytes.
   (def- reply-cap () -> i64 6168)
 
-  ;; Start the mock on a 16-byte boundary after the reply; check-engine verifies its C size.
-  (def- mock-offset () -> i64 6816)
-
   ;; Allocate the zeroed workspace. It lives until the process exits.
   (def ws-new () -> int !ffi
-    (let ((ws (ffi-alloc-buf (fx+ (mock-offset) 1911104))))
+    (let ((ws (ffi-alloc-buf 6816)))
       (ffi-write-i32 ws 592 (c-clock-id))
       ws))
 
@@ -131,19 +124,6 @@
 
   ;; Release an engine instance.
   (def app-destroy ((app int)) -> i64 !ffi (progn (c-destroy app) 0))
-
-  ;; Create the mock iOS host, loading the AMBC image when there is one. Every host of a workspace uses the same mock, so only
-  ;; one may exist at a time.
-  (def host-open ((ws int) (bc int) (n i64)) -> int !ffi
-    (let* ((mock (ffi-ptr-add ws (mock-offset)))
-           (_ (c-mock-init mock))
-           (host (c-host-new 0 mock))
-           (_ (check (not (= host 0)) "am_ios_host_create")))
-      (if (fx> n 0) (check-ok (c-host-load host bc n) "am_ios_host_load_bytecode") 0)
-      host))
-
-  ;; Release the mock iOS host.
-  (def host-free ((host int)) -> i64 !ffi (progn (c-host-free host) 0))
 
   ;; Encode the AMEV packet for the filled event record against the committed view `epoch`.
   (def- encode-event! ((ws int) (app int) (epoch i64)) -> i64 !ffi

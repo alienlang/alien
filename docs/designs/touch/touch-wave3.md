@@ -24,7 +24,7 @@ Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`
 
 ### A.3 AMBP properties and bindings
 
-Profile-gated predicates (`am_prop_is_{i32,str}_for_profile`) preserve `legacy-v1` (`1..17`, `100..105`) and add 7 Wave 3 props (zero new AMBP opcodes; [`AMUIKitMockRuntime.h`](../../../ext/touch/ios/AMUIKitMockRuntime.h)/[`.c`](../../../ext/touch/ios/AMUIKitMockRuntime.c) sized accordingly):
+Profile-gated predicates (`am_prop_is_{i32,str}_for_profile`) preserve `legacy-v1` (`1..17`, `100..105`) and add 7 Wave 3 props (zero new AMBP opcodes; the mock UIKit, [`touch.ios_mock`](../../../lib/touch/ios_mock.aln), takes the same range):
 
 - `AM_PROP_IMAGE_FIT` (`18`, i32, IMAGE: `0=contain`, `1=cover`, `2=stretch`); `AM_PROP_IMAGE_ASPECT_Q4` (`19`, i32, IMAGE: `0` or `1..256`).
 - `AM_PROP_REFRESHING` (`20`, i32, SCROLL_VIEW/LAZY_LIST: `0/1`, requires REFRESH binding); `AM_PROP_NAV_TRANSITION` (`21`, i32, NAV root: `0=none`, `1=fade`, `2=slide` default on `PRES_NAV`); `AM_PROP_A11Y_TRAITS` (`22`, i32, mask `0x01=heading`, `0x02=selected`, `0x04=hidden`).

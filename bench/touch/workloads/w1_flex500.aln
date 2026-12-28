@@ -51,7 +51,7 @@
 
 ;; Build 9 TEXT cells for one row (5 cards x 10 rows x 9 = 450 leaf cells +
 ;; 56 containers + 1 button + 1 root = 508 nodes, fits the mock host's
-;; AM_MOCK_MAX_VIEWS=512 limit for the end-to-end apply arm).
+;; MOCK-MAX-VIEWS=512 limit for the end-to-end apply arm).
 (def- build-cells ((tick i64) (row i64) (col i64) (acc (vec VNode))) -> (vec VNode)
   (if (>= col 9)
     acc
@@ -98,7 +98,7 @@
 
 ;; View: 1 BUTTON header + 5 nested feed cards x 10 rows x 9 cells
 ;; (450 leaf TEXT nodes plus 56 containers plus the button plus the root
-;; VSTACK = 508 total nodes, fits AM_MOCK_MAX_VIEWS=512 for end-to-end
+;; VSTACK = 508 total nodes, fits MOCK-MAX-VIEWS=512 for end-to-end
 ;; apply). The button is a stable tap target for every driver event.
 (def view ((s State))
   (v-vstack 1 (root-style)

@@ -16,7 +16,7 @@
            (e (s/replace-all d "\n      });" "")))
       (cat
         "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-        "#include \"am_ios_reconciler.h\"\n#include \"AMUIKitMockRuntime.h\"\n#include \"am_ios_leaf_s.h\"\n"
+        "#include \"am_ios_reconciler.h\"\n#include \"am_ios_mock.h\"\n#include \"am_ios_leaf_s.h\"\n"
         "#define nil NULL\n"
         receipts
         "static struct Post { int kind; uint32_t id, ep; int32_t status; } posts[8];\n"
@@ -98,12 +98,12 @@
       "    deliverReceipt(h, posts[i].kind, posts[i].id, posts[i].ep, posts[i].status, NULL, 0, 0, 3);\n"
       "    if (queued.h) nextTurn();\n  }\n}\n"
       "int main(void) {\n"
-      "  static AmMockUIKit mock; am_mock_uikit_init(&mock); AMUIKitOps ops = am_mock_uikit_ops();\n"
+      "  void *mock = am_ios_mock_open(); if (!mock) abort(); AMUIKitOps ops; am_ios_mock_ops(&ops);\n"
       "  AmAotVTable vt = {0}; vt.abi_version = 1U; vt.schema_desc = SCHEMA; vt.schema_desc_len = 3U;\n"
       "  vt.schema_hash = am_schema_hash(SCHEMA, 3U); vt.cap_mask = 0x3FU;\n"
       "  vt.fn_init = fx_init; vt.fn_update = fx_update; vt.fn_view = fx_view;\n"
       "  for (mode = 0; mode < 3; ++mode) {\n"
-      "    AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0x3FU, &ops, &mock,\n"
+      "    AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0x3FU, &ops, mock,\n"
       "                                                          &AM_SLAB_COMPACT);\n"
       "    if (!h || am_app_register_aot(am_ios_host_app(h), &vt) != AM_OK ||\n"
       "        am_ios_host_send_viewport_insets(h, 6240, 12800, 0, 0, 0, 0, 0, 32, false, 10) != AM_OK) abort();\n"
@@ -116,7 +116,7 @@
       "    am_ios_host_destroy(h);\n  }\n"
       "  puts(\"[OK] test_ios_leaf_s effect capacity (257 HTTP + 257 storage turns and a mixed batch: \"\n"
       "       \"pending=0, 0 AM_ERR_EFFECT_CAP)\");\n"
-      "  return 0;\n}\n"))
+      "  am_ios_mock_close(mock);\n  return 0;\n}\n"))
 
   ;; Each mutant restores one way to leak or misreport a denied receipt: (label, assertion, file, old, new).
   (def effect-capacity-mutant-specs () -> (list (vec str))

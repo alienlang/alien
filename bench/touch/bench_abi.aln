@@ -57,13 +57,13 @@
 
   ;; Check both the release and development engine layouts as they are built.
   (def check-engine ((cc str) (target str) (release bool)) -> bool (!exec !io)
-    (check cc "AMUIKitMockRuntime.h"
+    (check cc "am_ios_reconciler.h"
       (append (envelopes) (wire) (clock-facts target)
         '(("AmBpOp" "op" "0" "1") ("AmBpOp" "node_id" "4" "4") ("AmBpOp" "a" "8" "4") ("AmBpOp" "b" "12" "4")
           ("AmBpOp" "list_id" "60" "4") ("AmBpOp" "total" "64" "4") ("AmBpOp" "first" "68" "4") ("AmBpOp" "end" "72" "4")
           ("AmBpOp" "scroll_gen" "76" "4") ("AmBpOp" "item_h" "84" "4") ("sizeof(AmBpOp)" "<= 192")
           ("AmAppStats" "state_bytes_copied" "0" "4") ("AmAppStats" "tree_bytes_copied" "4" "4")
-          ("AmAppStats" "frame_arena_peak" "8" "4") ("sizeof(AmAppStats)" "== 32") ("sizeof(AmMockUIKit)" "== 1911104")
+          ("AmAppStats" "frame_arena_peak" "8" "4") ("sizeof(AmAppStats)" "== 32") ("sizeof(AMUIKitOps)" "== 136")
           ("AM_EV_TAP" "== 2") ("AM_EV_SCROLL" "== 6") ("AM_BP_BIND_EVENT" "== 11") ("AM_BP_LIST_WINDOW" "== 13")
           ("AM_BC_MAX_BYTES" "== 4194304"))
         (if release nil '(("sizeof(AmReloadAuth)" "<= 64") ("AM_RELOAD_KEY_BYTES" "== 32")

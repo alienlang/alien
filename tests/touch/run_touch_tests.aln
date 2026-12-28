@@ -22,7 +22,7 @@
         "aot_native_common" "aot_native_features" "aot_direct_native" "aot_swift_rt" "aot_swift_wire" "aot_swift_ui_min" "aot_swift_ui" "aot_swift_views" "aot_swift"
         "aot_kotlin_rt" "aot_kotlin_wire" "aot_kotlin_ui_min" "aot_kotlin_ui" "aot_kotlin_compose" "aot_kotlin" "native_project"
         "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools"
-        "web_bundle_lex" "web_bundle" "desktop_host"))
+        "web_bundle_lex" "web_bundle" "desktop_host" "ios_mock"))
 
 ;; Wave 1C verifies lib/touch/verify_touch_theorems.pins (positional manifest arg) and runs
 ;; test_wave1c_verify.aln (exit 77 + explicit [SKIP] line only when optional Lean is absent).
@@ -130,7 +130,7 @@
 ;; Compile the Alien smoke tests and use the shared tracked ABI bridge in every native build.
 (def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec)
   (let* ((obj (cat dir "/test_ios_smoke.o"))
-         (rc (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)))
+         (rc (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro,try" obj)))
     (cons rc (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD" obj "tests/touch/touch_test_abi.c"))))
 
 ;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
@@ -162,7 +162,7 @@
                        (cat assets "/pulse_feed.ambc")))
                1))
          (counter-o (cat dir "/counter_ios_mock.o"))
-         (f4a (build-aln-obj "iOS checked-counter mock" "tests/touch/c11/test_counter_ios_mock.aln" "ffi,io,fs-ro" counter-o))
+         (f4a (build-aln-obj "iOS checked-counter mock" "tests/touch/c11/test_counter_ios_mock.aln" "ffi,io,fs-ro,try" counter-o))
          (f4 (if (= f4a 0)
                (run "iOS checked-counter mock compile"
                  (append common
@@ -181,7 +181,7 @@
          (ap-o (cat dir "/alienpic_ios_host.o"))
          (ap-bin (cat dir "/ios-alienpic"))
          (ap-bc (cat dir "/consumer-alienpic-ios.ambc"))
-         (f6a (+ (build-aln-obj "AlienPic iOS host" "tests/touch/c11/test_alienpic_ios_host.aln" "ffi,io,fs-ro" ap-o)
+         (f6a (+ (build-aln-obj "AlienPic iOS host" "tests/touch/c11/test_alienpic_ios_host.aln" "ffi,io,fs-ro,try" ap-o)
                  (run "emit consumer alienpic.ambc for iOS host"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                          "examples/touch/emit_bytecode.aln" "examples/alienpic/alienpic.aln" ap-bc))))
@@ -217,7 +217,7 @@
                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                 1))
          (r15-o (cat dir "/r15_regress_asan.o"))
-         (f8d (if (= (build-aln-obj "R15 iOS regressions ASan" "tests/touch/c11/test_r15_regress.aln" "ffi,io,fs-ro" r15-o) 0)
+         (f8d (if (= (build-aln-obj "R15 iOS regressions ASan" "tests/touch/c11/test_r15_regress.aln" "ffi,io,fs-ro,try" r15-o) 0)
                 (ios-asan "R15 iOS regressions" (cat dir "/r15-asan")
                   (cons "-DAM_TEST_WITH_IOS" (cons r15-o (cons "tests/touch/touch_test_abi.c" (append (core-link dir) adapter))))
                   (list (cat assets "/r15_textfield.ambc")))
@@ -230,7 +230,7 @@
                "-DALIEN_TOUCH_IOS_SHIM" nil cross-srcs cross-dir 0 0))
          (host-obj (cat cross-dir "/AMUIKitHost.o"))
          (f10 (run "iOS arm64 Objective-C host cross-compile"
-                (list "clang" "--target=arm64-apple-ios17.0"
+                (list clang "--target=arm64-apple-ios17.0"
                       "-DALIEN_TOUCH_IOS_SHIM" "-fobjc-arc" "-Wall"
                       "-Wextra" "-Werror" "-O2" "-c"
                       "ext/touch/ios/AMUIKitHost.m" "-o" host-obj)))
@@ -678,6 +678,7 @@
       "tests/touch/unit/test_touch_mvc_sync.aln"
       "tests/touch/unit/test_touch_offline_sync.aln"
       "tests/touch/unit/test_touch_anim.aln"
+      "tests/touch/unit/test_ios_mock.aln"
       "tests/touch/tooling/test_touch_bench_charts.aln"
       "tests/touch/tooling/test_app_host_frame.aln"
       "tests/touch/tooling/render_iter_mods/cli_cases.aln"
@@ -831,6 +832,7 @@
       "tests/touch/leaf_s/ios_scalar/ios_scalar_cases.aln"
       "tests/touch/leaf_s/ios_scalar/receipt_lowering.aln"
       "tests/touch/leaf_s/ios_nsv_c_cases.aln"
+      "tests/touch/leaf_s/ios_nsv_leaf_common.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
       "tests/touch/leaf_s/uikit_fix_a/chrome_anim.aln"
@@ -853,7 +855,9 @@
     "tests/touch/c11/ios_smoke_mods/crafted.aln"
     "tests/touch/c11/ios_smoke_mods/indexed.aln"
     "tests/touch/c11/ios_smoke_mods/replay.aln"
+    "tests/touch/c11/ios_smoke_mods/callbacks.aln"
     "tests/touch/c11/ios_smoke_mods/slabs.aln"
+    "tests/touch/c11/ios_smoke_mods/ios_mock_refs.aln"
     "tests/touch/unit/wave2a_mods/support.aln"
     "tests/touch/unit/wave2a_mods/r15.aln"
     "tests/touch/unit/wave2a_mods/plf.aln"
@@ -1010,7 +1014,10 @@
       "bench/touch/anim_bench.aln"
       "bench/touch/anim_probe.aln"
       "bench/touch/engine_fake_clock.als"
+      "lib/touch/host_mods/ios_mock_ffi.aln"
+      "ext/touch/ios/ios_mock_lib.aln"
       "bench/touch/engine_ffi.aln"
+      "bench/touch/engine/engine_host.aln"
       "bench/touch/engine_leaf_s.als"
       "bench/touch/engine_leaf_test.aln"
       "bench/touch/engine_probe.aln"
@@ -1143,7 +1150,7 @@
                      (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                    1))
              (r15-o (cat dir "/r15_regress.o"))
-             (f3a (build-aln-obj "R15 iOS regressions" "tests/touch/c11/test_r15_regress.aln" "ffi,io,fs-ro" r15-o))
+             (f3a (build-aln-obj "R15 iOS regressions" "tests/touch/c11/test_r15_regress.aln" "ffi,io,fs-ro,try" r15-o))
              (r15-srcs (cons r15-o (cons "tests/touch/touch_test_abi.c" (append (core-link dir) adapter))))
              (f3 (if (= f3a 0)
                    (ubsan-valgrind clang-opt "R15 iOS regressions" (cat dir "/r15-ubsan")
@@ -1158,7 +1165,7 @@
                    1))
              (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1))
              (adv-o (cat dir "/adv_fuzz.o"))
-             (f6a (build-aln-obj "Adversarial wire-packet fuzz" "tests/touch/c11/test_adversarial_fuzz.aln" "ffi,io,fs-ro" adv-o))
+             (f6a (build-aln-obj "Adversarial wire-packet fuzz" "tests/touch/c11/test_adversarial_fuzz.aln" "ffi,io,fs-ro,try" adv-o))
              (f6 (if (= f6a 0)
                    (ubsan-valgrind clang-opt "Adversarial wire-packet fuzz"
                      (cat dir "/adv-fuzz-ubsan")
@@ -1369,7 +1376,7 @@
                    1))
              (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1))
              (ios-u1-o (cat dir "/ios_ui_v1.o"))
-             (f6a (build-aln-obj "UI v1 iOS host" "tests/touch/c11/test_ios_ui_v1.aln" "ffi,io" ios-u1-o))
+             (f6a (build-aln-obj "UI v1 iOS host" "tests/touch/c11/test_ios_ui_v1.aln" "ffi,io,try" ios-u1-o))
              (ios-srcs (append (cons ios-u1-o (cons "tests/touch/touch_test_abi.c" (ios-adapter dir))) (core-link dir)))
              (f6 (if (= f6a 0)
                    (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
@@ -1418,7 +1425,7 @@
                    1))
              (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1))
              (ios-w3-o (cat dir "/ios_wave3.o"))
-             (f6a (build-aln-obj "Wave 3 iOS host" "tests/touch/c11/test_ios_wave3.aln" "ffi,io,fs-ro" ios-w3-o))
+             (f6a (build-aln-obj "Wave 3 iOS host" "tests/touch/c11/test_ios_wave3.aln" "ffi,io,fs-ro,try" ios-w3-o))
              (ios-srcs (append (cons ios-w3-o (cons "tests/touch/touch_test_abi.c" (ios-adapter dir))) (core-link dir)))
              ;; Pass counter.ambc so the w6 bulk_update_in_progress reset
              ;; regression tests (hot_reload UAF guard + flag-reset proofs)
@@ -1472,7 +1479,7 @@
       (let* ((adapter (ios-adapter dir))
              (drf-o (cat dir "/diff_reload_fuzz.o"))
              (drr-o (cat dir "/diff_reload_rel.o"))
-             (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/c11/test_diff_reload_fuzz.aln" "ffi,io" drf-o))
+             (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/c11/test_diff_reload_fuzz.aln" "ffi,io,try" drf-o))
              (core (counted-reload-link dir (core-link dir)))
              (srcs (cons drf-o (cons "tests/touch/touch_test_abi.c" (append core adapter))))
              (f1 (if (= f1a 0)
@@ -1581,7 +1588,7 @@
         (run "Pure touch primitives" (primitives-alien)))
       (let* ((bin (cat dir "/test-touch-primitives"))
              (pr-o (cat dir "/touch_primitives_c.o"))
-             (f0 (build-aln-obj "Touch primitives C11" "tests/touch/c11/test_touch_primitives_c.aln" "ffi,io,fs-ro,fs" pr-o))
+             (f0 (build-aln-obj "Touch primitives C11" "tests/touch/c11/test_touch_primitives_c.aln" "ffi,io,fs-ro,fs,try" pr-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list pr-o "tests/touch/touch_test_abi.c"))))
              (compile (if (= f0 0)
@@ -1709,7 +1716,7 @@
              (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
              (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
              (lv2e-o (cat dir "/layout_v2_e2e.o"))
-             (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/c11/test_layout_v2_e2e.aln" "ffi,io,fs-ro" lv2e-o))
+             (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/c11/test_layout_v2_e2e.aln" "ffi,io,fs-ro,try" lv2e-o))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list lv2e-o "tests/touch/touch_test_abi.c"))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
              (cmp (if (= e7 0)
@@ -1754,7 +1761,7 @@
          (aln-os (cat dir "/ambp_stream_os.o"))
          (c-aln (run "Compile -Os AOT-only Alien caller object"
                   (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
-                        "--caps" "ffi,io" "-Os" "--file" "tests/touch/c11/test_ambp_stream_c.aln"
+                        "--lib-dir" "lib" "--caps" "ffi,io" "-Os" "--file" "tests/touch/c11/test_ambp_stream_c.aln"
                         "--out-obj" aln-os)))
          (abi-os (cat dir "/touch_test_abi_aot_os.o"))
          (c-abi (run "Compile -Os AOT-only ABI bridge"
@@ -1816,7 +1823,7 @@
         (run "Pure touch ambp_stream" (ambp-stream-alien)))
       (let* ((bin (cat dir "/test-ambp-stream-aot-only"))
              (ambs-o (cat dir "/ambp_stream_c.o"))
-             (f0 (build-aln-obj "Touch ambp_stream AOT-only" "tests/touch/c11/test_ambp_stream_c.aln" "ffi,io" ambs-o))
+             (f0 (build-aln-obj "Touch ambp_stream AOT-only" "tests/touch/c11/test_ambp_stream_c.aln" "ffi,io,try" ambs-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS"
                         "-Iext/touch/core" "-Iext/touch/ios"))
@@ -1852,7 +1859,7 @@
       (progn (print "[SKIP] Touch Wave 14C VarList+Primitives host E2E: clang/cc not found") 0)
       (let* ((bin (cat dir "/test-varlist-prim-e2e"))
              (vlp-o (cat dir "/varlist_prim_e2e.o"))
-             (f0 (build-aln-obj "Wave 14C VarList+Primitives" "tests/touch/c11/test_varlist_prim_e2e.aln" "ffi,io" vlp-o))
+             (f0 (build-aln-obj "Wave 14C VarList+Primitives" "tests/touch/c11/test_varlist_prim_e2e.aln" "ffi,io,try" vlp-o))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list vlp-o "tests/touch/touch_test_abi.c"))))
              (defs (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD"))
              (cpp (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2")
@@ -2202,7 +2209,8 @@
          ;; R60: construction -> lay_build_roots/lay_fill -> layout order across roots and lazy rows.
          (f22 (r60-order-suite r48))
          (f25 (+ (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "unit/test_touch_mvc")
-                 (mvc-sync-and-charts-suite r48)))
+                 (+ (alien-regress r48 "In-memory iOS host (touch.ios_mock)" "unit/test_ios_mock")
+                    (mvc-sync-and-charts-suite r48))))
          ;; R101: direct ARM64 AOT div-zero traps AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
          (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "aot/test_r101_aot_arm64_arith_regress"))
          (f29 (run "Incremental function compiler, AMDP, and VM parity"

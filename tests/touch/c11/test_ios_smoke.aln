@@ -1,19 +1,21 @@
 ;;; tests/touch/c11/test_ios_smoke.aln -- Full Pure-Alien Linux smoke suite for the AMBP v1
-;;; iOS adapter (ext/touch/ios/am_ios_reconciler.c) and mock UIKit runtime
-;;; (ext/touch/ios/AMUIKitMockRuntime.c). Retires ext/touch/ios/test_ios_smoke.c.
+;;; iOS adapter (ext/touch/ios/am_ios_reconciler.c) over the mock UIKit (touch.ios_mock), which it also calls directly
+;;; through each AMUIKitOps callback. Retires ext/touch/ios/test_ios_smoke.c.
 ;;; The checks live in ios_smoke_mods/*.aln; this file keeps the sequencing and the entry point.
 
 ;; The shared test ABI checks the offsets, sizes, constants and signatures from touch_abi.aln
 ;; against the same headers and build flags as the engine.
 
+(import touch.ios_mock_ffi :as mf)
 (import ios_smoke_mods.support)
 (import ios_smoke_mods.apps)
 (import ios_smoke_mods.crafted)
 (import ios_smoke_mods.indexed)
 (import ios_smoke_mods.replay)
+(import ios_smoke_mods.callbacks)
 (import ios_smoke_mods.slabs)
 
-;; Run all 9 iOS smoke suites sequentially, short-circuiting on the first failure.
+;; Run all 10 iOS smoke suites sequentially, short-circuiting on the first failure.
 (def- run-all-ios-smoke ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
   (let ((e1 (test-counter m counter-path)))
     (if (not (equal e1 ""))
@@ -39,18 +41,18 @@
                               (let ((e8 (test-text-replay-incarnations m)))
                                 (if (not (equal e8 ""))
                                   e8
-                                  (test-compact-slab-tiers m counter-path pulse-path))))))))))))))))))
+                                  (let ((e9 (test-mock-callbacks m)))
+                                    (if (not (equal e9 ""))
+                                      e9
+                                      (test-compact-slab-tiers m counter-path pulse-path))))))))))))))))))))
 
 ;; CLI entrypoint: test_ios_smoke COUNTER.ambc PULSE_FEED.ambc.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
   (let ((args (sys-argv)))
     (if (not (fx= (len args) 3))
       (progn (print-err "iOS smoke: usage: test_ios_smoke counter.ambc pulse_feed.ambc") 1)
-      (let ((m (c-mock-alloc)))
-        (if (= m 0)
-          (progn (print-err "iOS smoke: mock alloc") 1)
-          (let ((err (run-all-ios-smoke m (nth 1 args) (nth 2 args))))
-            (c-mock-free m)
-            (if (equal err "")
-              (progn (print "[PASS] full iOS host-adapter smoke suite") 0)
-              (progn (print-err (cat "iOS smoke: " err)) 1))))))))
+      (let* ((m (mf/mock-open)) (err (run-all-ios-smoke m (nth 1 args) (nth 2 args))))
+        (mf/mock-close m)
+        (if (equal err "")
+          (progn (print "[PASS] full iOS host-adapter smoke suite") 0)
+          (progn (print-err (cat "iOS smoke: " err)) 1))))))
