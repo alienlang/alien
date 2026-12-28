@@ -1,0 +1,72 @@
+;;; Hex and digest conversion, Result unwrapping and decoded-image checks for jpeg.fixtures.
+
+(module jpeg.fixtures_mods.decode_checks
+  (export unhex img-adler ok-jdec jerr? check-jpeg strip-eoi ok-img hex32-loop)
+  (import result :as res)
+  (import png_zlib :as pz)
+  (import image :as img)
+  (import jpeg :as jpeg)
+
+  ;; Value of one lowercase hex digit.
+  (def- hex-val ((b i64)) -> i64
+    (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+  ;; Decodes a lowercase hex string into raw bytes via affine strbuf.
+  (def- unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= (fx+ i 1) n)
+      (strbuf-to-str sb)
+      (let ((b (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))))
+        (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+  ;; Converts a lowercase hex string into a binary str.
+  (def unhex ((h str)) -> str
+    (unhex-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+  ;; Computes Adler-32 of an Image's contiguous pixel bytes.
+  (def img-adler ((im img/Image)) -> i64
+    (let ((bv (img/image-bytes im)))
+      (pz/adler32-update-u8 1 bv (u8-vec-len bv))))
+
+  ;; Unwraps Ok JpegDecoded or raises.
+  (def ok-jdec ((r (res/Result jpeg/JpegDecoded str)) (tag str)) -> jpeg/JpegDecoded
+    (match r ((res/Ok d) d) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; True iff JPEG decode returns Err.
+  (def jerr? ((r (res/Result jpeg/JpegDecoded str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; Verifies one JPEG bitstream matches expected (w, h, ch, adler, ori, prog, sub).
+  (def check-jpeg ((raw str) (w i64) (h i64) (ch i64) (adler i64) (ori i64) (prog bool) (sub sym)) -> bool
+    (match (jpeg/jpeg-decode raw)
+      ((res/Err _) nil)
+      ((res/Ok d)
+       (let ((im (jpeg/jpegdecoded-image d)))
+         (and (fx= (img/image-width im) w)
+              (fx= (img/image-height im) h)
+              (fx= (img/image-channels im) ch)
+              (fx= (img/image-depth im) 8)
+              (fx= (img-adler im) adler)
+              (fx= (jpeg/jpegdecoded-orientation d) ori)
+              (eq (jpeg/jpegdecoded-progressive d) prog)
+              (eq (jpeg/jpegdecoded-subsampling d) sub))))))
+
+  ;; Strips trailing 2-byte EOI (0xFF 0xD9) from a valid JPEG fixture.
+  (def strip-eoi ((j str)) -> str (sub j 0 (fx- (len j) 2)))
+
+  ;; Unwraps (Result Image str), raising on Err.
+  (def ok-img ((r (res/Result img/Image str)) (lbl str)) -> img/Image
+    (match r
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat lbl ": " e)))))
+
+  ;; Returns ASCII code for one lowercase hex nibble.
+  (def- hex-nib-ch ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Encodes a 32-byte binary SHA-256 digest as 64 lowercase hex characters.
+  (def hex32-loop ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 32)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib-ch (fxshr b 4)))))
+        (hex32-loop s (fx+ i 1) (strbuf-push-byte! s1 (hex-nib-ch (fxand b 15))))))))

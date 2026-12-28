@@ -1,0 +1,10 @@
+;;; Named-check and text-equality failures for bench_g4_core_checks.aln.
+
+(module bench_g4_core_mods.harness
+  (export ok same)
+
+  ;; Raise with the name of the first check that fails.
+  (def ok ((what str) (good bool)) -> bool (or good (error (cat "FAIL bench_g4_core_checks: " what))))
+
+  ;; Require one text and show both on failure.
+  (def same ((what str) (got str) (want str)) -> bool (ok (cat what ": got " got ", want " want) (equal got want))))

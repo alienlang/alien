@@ -1,0 +1,45 @@
+;;; G4A compile-time records and selection orders for bench_g4_core_checks.aln.
+
+(module bench_g4_core_mods.compile_times
+  (export check-compile check-orders)
+  (import bench_g4_core :as core)
+  (import games_bench_checks :as ck)
+  (import bench_g4_core_mods.harness :only (same))
+  (import bench_g4_core_mods.records :only (record-text))
+
+  (type Times (list f64))
+
+  ;; Values of a G4A record.
+  (def- compiled ((xs Times)) -> str (record-text (core/compile-json "-O1" xs (ck/make-size 100.0 40.0)) 0))
+
+  ;; Compile times: the upper median, both ends and rounding to 2 digits.
+  (def check-compile () -> bool
+    (progn
+      (same "one run" (compiled (list 7.0)) "\"-O1\" 1 7 7 7 100 40")
+      (same "odd count" (compiled (list 5.0 1.0 4.0 2.0 3.0)) "\"-O1\" 5 3 1 5 100 40")
+      (same "even count" (compiled (list 4.0 1.0 3.0 2.0)) "\"-O1\" 4 3 1 4 100 40")
+      (same "ties" (compiled (list 2.0 2.0 1.0 2.0 1.0)) "\"-O1\" 5 2 1 2 100 40")
+      (same "rounding" (compiled (list 1.005 0.125 592.9549999)) "\"-O1\" 3 1 0.13 592.95 100 40")))
+
+  ;; ---- Selection ----
+
+  ;; n-1 down to 0 before acc, each multiplied by step modulo n.
+  (def- sweep ((i i64) (n i64) (step i64) (acc Times)) -> Times
+    (if (fx= i n) acc (sweep (fx+ i 1) n step (cons (f64 (fxmod (fx* i step) n)) acc))))
+
+  ;; The same value n times.
+  (def- equal-times ((n i64) (acc Times)) -> Times (if (fx= n 0) acc (equal-times (fx- n 1) (cons 5.0 acc))))
+
+  ;; 0 1 2 ... up to the middle and down again, which defeats a middle or median-of-three pivot.
+  (def- organ-pipe ((i i64) (n i64) (acc Times)) -> Times
+    (if (fx= i n) acc (organ-pipe (fx+ i 1) n (cons (f64 (if (fx< (fx* 2 i) n) i (fx- n i))) acc))))
+
+  ;; Orders that make a naive selection quadratic. This one takes a second or two for all of them. A quadratic one needs
+  ;; minutes, so the 60 s limit of bench_g4_test.aln would end it.
+  (def check-orders () -> bool
+    (let ((n 200000) (tail "0 199999 100 40"))
+      (same "descending" (compiled (sweep 0 n 1 nil)) (cat "\"-O1\" 200000 100000 " tail))
+      (same "ascending" (compiled (reverse (sweep 0 n 1 nil))) (cat "\"-O1\" 200000 100000 " tail))
+      (same "scattered" (compiled (sweep 0 n 77777 nil)) (cat "\"-O1\" 200000 100000 " tail))
+      (same "equal" (compiled (equal-times n nil)) "\"-O1\" 200000 5 5 5 100 40")
+      (same "organ pipe" (compiled (organ-pipe 0 n nil)) "\"-O1\" 200000 50000 0 100000 100 40"))))

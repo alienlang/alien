@@ -1,0 +1,141 @@
+;;; Buffer-size overflow and finite-value regressions for raster_hostile.overflow_deep.
+
+(module raster_hostile.overflow_mods.finite_guards
+  (export test-overflow-and-finite-regressions)
+  (import result :as res)
+  (import raster :as r)
+  (import raster_math :as rm)
+  (import raster_path :as rp)
+  (import raster_scan :as rs)
+  (import raster_stroke :as rst)
+  (import ttf :as ttf)
+  (import svg_parse :as sp)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (rep-str))
+  (import raster_hostile.fixtures :only (seed-ttf no-raise! is-err?))
+
+  ;; Appends k zero-length PArc commands onto p to verify max-segments enforcement.
+  (def- push-zero-arcs ((p rp/Path) (k i64)) -> rp/Path
+    (if (fx<= k 0) p (push-zero-arcs (rp/path-arc-to p 10.0 10.0 0.0 nil nil 0.0 0.0) (fx- k 1))))
+
+  ;; Tests fixnum buffer-size overflows, non-finite matrix/length/transform/viewBox guards, dash overflow, and nested <tspan>.
+  (def test-overflow-and-finite-regressions () -> bool (!io !try)
+    (let* ((lim (rp/raster-default-limits))
+           (rect (rp/path-rect (rp/path-empty) 0.0 0.0 10.0 10.0))
+           (ed (match (rp/path-flatten-edges rect 0.25 lim)
+                 ((res/Ok e) e)
+                 ((res/Err _) (rp/make-edges (f64-vec-make 0 0.0) 0 0.0 0.0 0.0 0.0))))
+           (cl (rs/clip-full 16 16))
+           (red (r/paint-solid (r/rgba 255 0 0 255)))
+           (nest-svg (cat "<svg width=\"16\" height=\"16\"><text x=\"1\" y=\"12\">"
+                          (cat (rep-str "<tspan>" 64)
+                               (cat "hi" (cat (rep-str "</tspan>" 64) "</text></svg>"))))))
+      (and
+        (no-raise! "px32-make huge overflowing dims returns empty"
+          (lambda () -> bool (fx= (i32-vec-len (rs/px32-make 2147483648 1073741824 (r/rgba 255 0 0 255))) 0)))
+        (no-raise! "px32-fill-edges huge overflowing dims safe no-op"
+          (lambda () -> bool
+            (let ((out (rs/px32-fill-edges (i32-vec-make 16 0) 2147483648 1073741824 cl ed 'nonzero red)))
+              (fx= (i32-vec-len out) 16))))
+        (no-raise! "raster-fill-edges-buf huge overflowing dims safe no-op"
+          (lambda () -> bool
+            (let ((out (rs/raster-fill-edges-buf (u8-vec-make 16 0) 1073741824 1073741824 cl ed 'nonzero red)))
+              (fx= (u8-vec-len out) 16))))
+        (no-raise! "ttf-draw-text-buf huge overflowing dims safe no-op"
+          (lambda () -> bool
+            (match (ttf/ttf-parse (seed-ttf))
+              ((res/Err _) nil)
+              ((res/Ok f)
+               (let ((out (ttf/ttf-draw-text-buf (u8-vec-make 16 0) 1073741824 1073741824 cl lim f "A" 0.0 8.0 8.0 red)))
+                 (fx= (u8-vec-len out) 16))))))
+        (no-raise! "mat-invert rejects non-finite translation inverse"
+          (lambda () -> bool (null (rm/mat-invert (rm/make-matrix 1.0e-7 0.0 0.0 1.0e-7 1.0e305 1.0e305)))))
+        (no-raise! "stroke-path-edges odd dash cycle overflow renders solid"
+          (lambda () -> bool
+            (match (rst/stroke-path-edges rect (rst/make-strokestyle 2.0 'butt 'miter 4.0 (list 1.0e308) 0.0) lim)
+              ((res/Ok e) (fx> (rp/edges-count e) 0))
+              ((res/Err _) nil))))
+        (no-raise! "stroke-path-edges extreme dash offset stays finite"
+          (lambda () -> bool
+            (match (rst/stroke-path-edges rect (rst/make-strokestyle 2.0 'butt 'miter 4.0 (list 2.0 2.0) 1.0e308) lim)
+              ((res/Ok e) (fx> (rp/edges-count e) 0))
+              ((res/Err _) nil))))
+        (no-raise! "svg-parse-length unit overflow falls back to finite default"
+          (lambda () -> bool (rm/f64-finite? (sp/svg-parse-length "1e308in" 100.0 0.0))))
+        (no-raise! "svg-parse-transform chained scale overflow stays finite"
+          (lambda () -> bool (rm/mat-finite? (sp/svg-parse-transform "scale(1e200) scale(1e200)"))))
+        (no-raise! "svg-render tiny viewBox non-finite viewport returns Err"
+          (lambda () -> bool
+            (is-err? (svg/svg-render "<svg width=\"16\" height=\"16\" viewBox=\"0 0 1e-308 1e-308\"><rect width=\"1\" height=\"1\" fill=\"red\"/></svg>"))))
+        (no-raise! "svg-render nested tspan single-pass collect-text"
+          (lambda () -> bool
+            (match (ttf/ttf-parse (seed-ttf))
+              ((res/Err _) nil)
+              ((res/Ok f)
+               (match (svg/svg-render-opts nest-svg 16 16 (svg/svg-default-limits) f)
+                 ((res/Ok _) t)
+                 ((res/Err _) nil))))))
+        (no-raise! "raster_path extreme finite arc radii stay finite (no rx^2*ry^2 NaN)"
+          (lambda () -> bool
+            (let* ((lim (rp/raster-default-limits))
+                   (p-tiny (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-160 1.0e-160 0.0 nil t 10.0 0.0))
+                   (p-huge (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e100 1.0e100 0.0 nil t 10.0 0.0)))
+              (and (res/ok-p (rp/path-flatten-edges p-tiny 0.5 lim))
+                   (res/ok-p (rp/path-flatten-edges p-huge 0.5 lim))))))
+        (no-raise! "ttf rejects overlong/surrogate UTF-8 and extreme px-size cleanly"
+          (lambda () -> bool
+            (match (ttf/ttf-parse (seed-ttf))
+              ((res/Err _) nil)
+              ((res/Ok f)
+               (let* ((ov3 (cat (bytes-byte 224) (bytes-byte 129) (bytes-byte 129)))
+                      (ov4 (cat (bytes-byte 240) (bytes-byte 128) (bytes-byte 129) (bytes-byte 129)))
+                      (sur (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+                      (hi4 (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+                      (pa (ttf/ttf-text-path f "A" 0.0 10.0 12.0))
+                      (p3 (ttf/ttf-text-path f ov3 0.0 10.0 12.0))
+                      (p4 (ttf/ttf-text-path f ov4 0.0 10.0 12.0))
+                      (ps (ttf/ttf-text-path f sur 0.0 10.0 12.0))
+                      (ph (ttf/ttf-text-path f hi4 0.0 10.0 12.0)))
+                 (and (res/ok-p pa) (res/ok-p p3) (res/ok-p p4) (res/ok-p ps) (res/ok-p ph)
+                      ;; Overlong sequences decode as 3/4 U+FFFD bytes, not single ASCII 'A' (so command counts differ or 0-gid).
+                      (not (equal (ttf/ttf-measure-text f ov3 12.0) (ttf/ttf-measure-text f "A" 12.0)))
+                      (not (equal (ttf/ttf-measure-text f ov4 12.0) (ttf/ttf-measure-text f "A" 12.0)))
+                      (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 1.0e308))
+                      (is-err? (ttf/ttf-text-path-bounded f "A" 0.0 0.0 1.0e308 1000))))))))
+        (no-raise! "path-arc-to tiny/subnormal radii scale cleanly without NaN or endpoint corruption"
+          (lambda () -> bool
+            (let ((p1 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-200 1.0e-200 0.0 nil nil 10.0 0.0))
+                  (p2 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-310 2.0e-310 30.0 nil nil 10.0 10.0)))
+              (and (match (rp/path-flatten-edges p1 0.25 lim)
+                     ((res/Ok e) (and (fx> (rp/edges-count e) 0) (f64= (rp/edges-min-x e) 0.0) (f64= (rp/edges-max-x e) 10.0)))
+                     ((res/Err _) nil))
+                   (match (rp/path-flatten-edges p2 0.25 lim)
+                     ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                     ((res/Err _) nil))))))
+        (no-raise! "path-arc-to huge finite radii 1e80/1e160 stay finite without r^4 overflow"
+          (lambda () -> bool
+            (let ((p1 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e80 1.0e80 0.0 nil nil 10.0 10.0))
+                  (p2 (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e160 1.0e160 0.0 nil nil 10.0 10.0)))
+              (and (match (rp/path-flatten-edges p1 0.25 lim)
+                     ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                     ((res/Err _) nil))
+                   (match (rp/path-flatten-edges p2 0.25 lim)
+                     ((res/Ok e) (and (fx> (rp/edges-count e) 0) (rm/f64-finite? (rp/edges-max-x e))))
+                     ((res/Err _) nil))))))
+        (no-raise! "zero-length PArc storm honors max-segments cap"
+          (lambda () -> bool
+            (is-err? (rp/path-flatten-edges (push-zero-arcs (rp/path-move-to (rp/path-empty) 0.0 0.0) 200)
+                                            0.25 (rp/raster-limits 64 64 4096 10 10)))))
+        (no-raise! "stroke miter overflow falls back cleanly to finite bevel"
+          (lambda () -> bool
+            (let ((p0 (rp/path-line-to (rp/path-line-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 10.0 0.0) 0.0 1.0))
+                  (st (rst/stroke-style 1.0e308 'butt 'miter 4.0 nil 0.0)))
+              (and (match (rst/stroke-path-edges p0 st lim)
+                     ((res/Ok e) (and (rm/f64-finite? (rp/edges-min-x e)) (rm/f64-finite? (rp/edges-max-x e))
+                                      (rm/f64-finite? (rp/edges-min-y e)) (rm/f64-finite? (rp/edges-max-y e))))
+                     ((res/Err _) nil))
+                   (match (rst/stroke-path p0 st lim)
+                     ((res/Ok sp) (match (rp/path-flatten-edges sp 0.25 lim)
+                                    ((res/Ok e) (fx> (rp/edges-count e) 0))
+                                    ((res/Err _) nil)))
+                     ((res/Err _) nil))))))))))
