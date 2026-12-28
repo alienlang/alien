@@ -7,6 +7,12 @@
   (import jpeg :as jpeg)
   (import jpeg.fixtures :only (unhex jerr? fx-odd-3x19 rep-s fx-prog-420-10scan-al2 strip-eoi))
 
+  ;; Work left from a budget of 100000 after a lenient decode, or -1 when the decode fails.
+  (def- work-left ((data str) (lopts jpeg/JpegOpts)) -> i64
+    (match (jpeg/jpeg-decode-image-opts-work data lopts 100000)
+      ((res/Err _) -1)
+      ((res/Ok pr) (cdr pr))))
+
   ;; Helper: verifies progressive truncation, malformed post-scan tables, 0xC8, and MPF trailer parity under lenient mode.
   (def test-lenient-audit-regressions () -> bool
     (let* ((lim (img/image-default-limits))
@@ -37,16 +43,14 @@
            (mpf-ok (match (jpeg/jpeg-decode-lenient mpf-p420)
                      ((res/Err _) nil)
                      ((res/Ok d) (equal (img/image-bytes (jpeg/jpegdecoded-image d)) (img/image-bytes im-p420)))))
-           ;; 6. Exact work debit on truncated trailing COM segment (40 trailing bytes charged against max-work).
-           (tcom40 (cat b420-no (unhex "fffe0080") (rep-s "X" 40)))
-           (p-base (jpeg/jpeg-decode-image-opts-work b420-no lopts 100000))
-           (p-com (jpeg/jpeg-decode-image-opts-work tcom40 lopts 100000))
-           (debit-ok (match p-base
-                       ((res/Err _) nil)
-                       ((res/Ok bpr)
-                        (match p-com
-                          ((res/Err _) nil)
-                          ((res/Ok cpr) (fx>= (fx- (cdr bpr) (cdr cpr)) 42)))))))
+           ;; 6. Exact work debit of a truncated trailing COM segment. Each input dispatches one COM marker, so the flat marker
+           ;; charge cancels out. The truncated segment costs its 42 bytes (length and 40 of data) more than a bare marker.
+           ;; A complete empty COM never takes the truncated path and costs its 2 length bytes more, so the bare marker
+           ;; itself is charged nothing extra.
+           (com-bare (work-left (cat b420-no (unhex "fffe")) lopts))
+           (com-empty (work-left (cat b420-no (unhex "fffe0002")) lopts))
+           (com-trunc40 (work-left (cat b420-no (unhex "fffe0080") (rep-s "X" 40)) lopts))
+           (debit-ok (and (fx> com-trunc40 0) (fx= (fx- com-bare com-trunc40) 42) (fx= (fx- com-bare com-empty) 2))))
       (and (fx> s2-off 0) (fx> s10-off s2-off)
            (jerr? (jpeg/jpeg-decode-lenient prog-dc-only))
            (not (jerr? (jpeg/jpeg-decode prog-dc-eoi)))

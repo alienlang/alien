@@ -4,10 +4,11 @@
 ;;; of its own, which a short-lived thread starts by entering nativeAbiVersion. The main thread has then never attached to
 ;;; it, so its first call must map memory. It caps the address space, calls all 10 exports, and lifts the cap. This
 ;;; program's own runtime was mapped at startup, so nothing here needs a new mapping while the cap is in place.
+;;; It then counts the JNI calls of one accepted call, which shows that the count of 0 under the cap is real.
 ;;; The program then shows that the refused nativeShutdown stopped nothing, and that a real one lasts when the library is
 ;;; closed and loaded again.
 
-(import attach_mods.layout :only (o-table block-bytes must))
+(import attach_mods.layout :only (o-calls o-table block-bytes must))
 (import attach_mods.jni :only (jni-other jni-find-class jni-array-length jni-throw-new jni-copy-in fill-table slot! fill-arrays changed))
 (import attach_mods.load :only (load call exif-error start call-capped show))
 
@@ -29,7 +30,9 @@
       (show b 0)
       (print (cat "no memory: JNI calls=" (str calls) ", changed words=" (str (changed b 0 0)))))
     (print (cat "memory back: AbiVersion=" (str (call b 0))))
+    (ffi-write-i64 b (o-calls) 0)
     (print (cat "not shut down: " (exif-error b)))
+    (print (cat "not shut down: JNI calls=" (str (ffi-read-i64-fx b (o-calls)))))
     (print (cat "Shutdown=" (str (call b 1))))
     (print (cat "shut down: " (exif-error b)))
     (must (fx= (c-dlclose lib) 0) "dlclose")
