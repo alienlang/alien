@@ -6,7 +6,8 @@
   (import db_mobile.registers :as rg)
   (import db_mobile.sync :as sy)
   (import sync_fixtures :as f)
-  (import sync_test_replicas :only (TBLS row1 row2 status items tombs replicas-roots-eq-p))
+  (import sync_test_replicas :only (TBLS row1 row2 status items tombs err-code table-of gran cell
+                                    replicas-roots-eq-p))
   (export g-merge-changed-stamps g-cell-insert-and-join g-row-version-ties g-push-ack-order
           g-cell-quarantine-sources g-at-skew-limit g-zero-accepted-stamp g-skew-limit-overflow)
 
@@ -95,8 +96,17 @@
            (del (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegDeleted))))
            (first (merge-test-request rep (list (sy/ReqPush 2 (list a))) 0))
            (tie (merge-test-request (sy/respondresult-replica first) (list (sy/ReqPush 2 (list z))) 0))
-           (dead (merge-test-request (sy/respondresult-replica tie) (list (sy/ReqPush 2 (list del))) 0)))
-      (and (merge-test-visible-p first 2 1 (row2 1 "aaa"))
+           (dead (merge-test-request (sy/respondresult-replica tie) (list (sy/ReqPush 2 (list del))) 0))
+           (padded (f/gran-row 2 ver (vec (dbt/DbNull))))
+           (trimmed (merge-test-request rep (list (sy/ReqPush 2 (list padded))) 0)))
+      (and (merge-test-clock-p first nil 20 1)
+           (f/chk "non-null row keeps its register payload"
+                  (equal (gran (sy/respondresult-replica first) 2 1) a))
+           (merge-test-clock-p trimmed nil 20 1)
+           (f/chk "trailing null row is stored in canonical form"
+                  (equal (gran (sy/respondresult-replica trimmed) 2 2) (f/gran-row 2 ver (vec))))
+           (merge-test-visible-p trimmed 2 2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbNull))))
+           (merge-test-visible-p first 2 1 (row2 1 "aaa"))
            (merge-test-clock-p tie nil 20 2) (merge-test-visible-p tie 2 1 (row2 1 "zzz"))
            (merge-test-clock-p dead nil 20 3) (merge-test-visible-p dead 2 1 nil))))
 
@@ -107,8 +117,16 @@
            (b (merge-test-cell 2 20 (rg/LiveAlive) (map)))
            (its (list (sy/ReqPush 2 (tombs 100000 3)) (sy/ReqPush 1 (list a b))
                       (sy/ReqPush 1 (list a)) (sy/ReqRoots)))
-           (reply (merge-test-request rep its 100)))
-      (and (fx= (status reply) 0)
+           (reply (merge-test-request rep its 100))
+           (writable (sy/sync-replica-merge-rows rep 1 (list a) 100))
+           (readonly (sy/sync-replica-merge-rows (sy/sync-set-read-only rep t) 1 (list a) 100)))
+      (and (f/want "writable restore merges" 0 (err-code writable))
+           (f/chk "writable restore publishes the exact cell row"
+                  (let ((after (sy/syncmergeresult-replica (f/must "restore" writable))))
+                    (and (has (sy/synctable-cell-rows (table-of after 1)) 1)
+                         (equal (cell after 1) a))))
+           (f/want "read-only restore is SyncReadOnly" 5 (err-code readonly))
+           (fx= (status reply) 0)
            (match (items reply)
              ((cons (sy/AnsPushOk 2 3)
                     (cons (sy/AnsPushOk 1 2) (cons (sy/AnsPushOk 1 1) (cons (sy/AnsRoots _) rest))))

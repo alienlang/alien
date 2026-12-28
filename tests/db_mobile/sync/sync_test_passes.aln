@@ -2,12 +2,34 @@
 ;;; the final roots.
 
 (module sync_test_passes
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
   (import db_mobile.sync :as sy)
   (import sync_fixtures :as f)
-  (import sync_test_replicas :only (peer put1 put2 del1 put-range err-code))
+  (import sync_test_replicas :only (peer put1 put2 del1 put-range err-code cell))
   (import sync_test_requester :only (start asks make-end end-a end-b end-st drive drive-paused converged trips
-                                     mgr-start))
+                                     mgr-start reply failed roots sum))
   (export g-reconcile g-paused g-manager g-final-roots)
+
+  ;; A pulled tombstone still travels through peer clock admission, unlike a restored log record.
+  (def- g-pull-clock () -> bool
+    (let* ((a (peer 1003))
+           (tomb (lambda ((ms i64)) -> sy/SyncRow
+                   (f/cell-row 1 (f/version ms 1004) (rg/LiveDeleted) (map))))
+           (normal (tomb 5000)) (ceiling (tomb (fx- (rg/HLC-CEILING-MS) 1)))
+           (pull (reply a (start a 5) (roots (sum 1 1 1))))
+           (page (lambda ((row sy/SyncRow)) -> sy/PassStep
+                   (reply a pull (list (sy/AnsRows 1 (ft/prefix-root) (list row) nil)))))
+           (ok (page normal)) (bad (page ceiling)))
+      (and (f/chk "ordinary pulled tombstone is stored before fresh roots"
+                  (match ok
+                    ((sy/PassSendReq _ rq rep nil)
+                     (and (equal (sy/syncreq-items rq) (list (sy/ReqRoots)))
+                          (equal (cell rep 1) normal)))
+                    (_ nil)))
+           (f/want "pulled ceiling tombstone is SyncClockSkew" 7 (failed bad))
+           (f/chk "refused pull leaves replica unchanged"
+                  (match bad ((sy/PassFailed _ _ rep) (equal rep a)) (_ nil))))))
 
   ;; Group 2: identical replicas in one round trip, a paged pull, slices with at most two rows per answer, a multi-level
   ;; diff of 150 rows with a delete, and two replicas that share an id.
@@ -18,7 +40,8 @@
            (a2 (put2 (del1 (put-range a0 1 90 "a" 6000) 60 6500) 2 1 "a1" 6500))
            (deep (drive a2 (put2 (put-range b0 50 150 "b" 6100) 2 1 "b1" 6600) (start a2 200) 7000 16 200))
            (c1 (put1 a0 200 "aaa" 1.0 7000)))
-      (and (converged "empty replicas" same) (f/want "empty replicas: round trips" 1 (trips same))
+      (and (g-pull-clock)
+           (converged "empty replicas" same) (f/want "empty replicas: round trips" 1 (trips same))
            (converged "paged pull" (drive a0 full (start a0 50) 5001 3 50))
            (converged "two rows per answer" part) (f/chk "two rows per answer: several slices" (fx>= (trips part) 4))
            (converged "150 rows" deep)
@@ -35,7 +58,18 @@
   ;; Group 4a: passes of one round trip per session finish, as a push of 80 rows and as a diff of 80 against 81.
   (def g-paused () -> bool
     (let* ((a (put-range (peer 4001) 1 80 "a" 8000)) (b (peer 4002)) (st (start a 1)))
-      (and (converged "push, one round trip at a time" (drive-paused (make-end a b st) 64 40))
+      (and (match st
+             ((sy/PassSendReq p rq _ _)
+              (let ((again (f/must "positive resume" (sy/sync-pass-resume a p 1))))
+                (and (f/chk "positive budget resends the exact request"
+                            (equal (asks again) (sy/syncreq-items rq)))
+                     (f/want "positive resume advances request sequence" 2
+                       (match again ((sy/PassSendReq _ q _ _)
+                                     (sy/syncmsghdr-req-seq (sy/syncreq-hdr q))) (_ -1)))
+                     (f/want "zero resume budget is SyncBadArg" 1
+                             (err-code (sy/sync-pass-resume a p 0))))))
+             (_ nil))
+           (converged "push, one round trip at a time" (drive-paused (make-end a b st) 64 40))
            (converged "diff, one round trip at a time" (drive-paused (make-end a (put-range b 40 120 "b" 8100) st) 32 80)))))
 
   ;; Group 4b: a fifth peer is refused while four passes run; once p1 and then p2 pause, it replaces p1, also when a stray
@@ -47,12 +81,36 @@
            (d1 (sy/sync-mgr-on-resp m4 a "p1" (answer-to b (cdr r1)) 9000))
            (d2 (sy/sync-mgr-on-resp (car d1) a "p2" (answer-to b (cdr r2)) 9000))
            (stray (sy/sync-mgr-on-resp (car d2) a "p1" (answer-to b (cdr r1)) 9000))
-           (m5 (car (mgr-start (car stray) a "p5" 5 5))))
-      (and (f/want "a fifth running pass" 12 (err-code (sy/sync-mgr-start-or-resume m4 a "p5" 5 5)))
+           (m5 (car (mgr-start (car stray) a "p5" 5 5)))
+           (fresh (mgr-start (sy/sync-mgr-empty) a "done" 8 5))
+           (running (sy/sync-mgr-on-resp (car fresh) a "done" (answer-to b (cdr fresh)) 9000))
+           (done (sy/sync-mgr-on-resp (car fresh) a "done" (answer-to a (cdr fresh)) 9000)))
+      (and (f/want "unfinished managed pass is retained" 1 (sy/sync-mgr-count (car running)))
+           (f/chk "unfinished managed pass sends its first pull"
+                  (match (cdr running)
+                    ((sy/PassSendReq p rq rep nil)
+                     (and (fx= (sy/syncpass-pass-id p) 8) (equal rep a)
+                          (equal (sy/syncreq-items rq)
+                                 (list (sy/ReqRows 1 (ft/prefix-root) nil
+                                                   (rg/make-mixedkey 0 0))))))
+                    (_ nil)))
+           (f/want "completed managed pass is removed" 0 (sy/sync-mgr-count (car done)))
+           (f/chk "completed managed pass returns exact Done state"
+                  (match (cdr done)
+                    ((sy/PassDone p rep nil)
+                     (and (fx= (sy/syncpass-round-trips p) 1) (equal rep a)))
+                    (_ nil)))
+           (f/want "a fifth running pass" 12 (err-code (sy/sync-mgr-start-or-resume m4 a "p5" 5 5)))
            (f/chk "a stray answer is ignored" (null (cdr stray)))
            (f/want "passes after the replacement" 4 (sy/sync-mgr-count m5))
            (f/want "p2 goes on with its pass" 2
                    (match (cdr (mgr-start m5 a "p2" 999 5)) ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1)))
+           (f/want "running p4 keeps its original pass" 4
+                   (match (cdr (mgr-start m5 a "p4" 999 5))
+                     ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1)))
+           (f/want "evicted paused p1 starts a new pass" 999
+                   (match (cdr (mgr-start m5 a "p1" 999 5))
+                     ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1)))
            (f/want "passes after an abort" 3 (sy/sync-mgr-count (sy/sync-mgr-abort m5 "p3"))))))
 
   ;; Group 7b: a pass ends with fresh roots, so a write that reaches the responder just before them is still pulled.
