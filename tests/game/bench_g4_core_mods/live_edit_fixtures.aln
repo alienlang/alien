@@ -1,0 +1,31 @@
+;;; tests/game/bench_g4_core_mods/live_edit_fixtures.aln -- Live-edit bridge output builders and refusal assertion helper.
+
+(module bench_g4_core_mods.live_edit_fixtures
+  (export output sample edited digits refused)
+  (import bench_g4_core :as core)
+  (import result :as res)
+  (import bench_g4_core_mods.harness :only (ok))
+
+  ;; ---- Live-edit output ----
+
+  ;; Output of the bridge with the given member texts.
+  (def output ((all str) (applied str) (compiled str) (never str)) -> str
+    (cat "{\"runtime\":\"Node v24.0.0\",\"submitted\":" all ",\"applied_durations\":[" applied "],\"compile_only\":["
+         compiled "],\"never_applied\":" never ",\"livec_wasm_bytes\":800,\"livec_wasm_gzip9_bytes\":290}\n"))
+
+  ;; Three edits, of which two were applied.
+  (def sample () -> str (output "3" "1.5,2.5" "0.5,0.25,0.75" "1"))
+
+  ;; Copy of the sample with one text replaced, which it must hold.
+  (def edited ((old str) (new str)) -> str
+    (let* ((s (sample)) (hit (string-find s old 0)))
+      (if (fx< hit 0) (error (cat "sample lacks " old)) (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+  ;; n digits d.
+  (def digits ((d str) (n i64) (acc str)) -> str (if (fx= n 0) acc (digits d (fx- n 1) (cat acc d))))
+
+  ;; Require that the output of 3 edits is refused with an error that starts with want.
+  (def refused ((text str) (want str)) -> bool
+    (match (core/parse-observation 3 text)
+      ((res/Ok _) (ok (cat "accepted, want error " want " for " text) nil))
+      ((res/Err e) (ok (cat "got error " e ", want " want) (string-eq-at e 0 want))))))

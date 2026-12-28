@@ -1,0 +1,38 @@
+;;; tests/game/core_mods/draw_and_site_pages_generators.aln -- Pure-Alien arcade, HDR, saucer, and live-remote page checks.
+
+(module core_mods.draw_and_site_pages_generators
+  (import core_mods.draw_and_site_pages_csp :only (page-ok?))
+  (import game.site_gen_arcade :as gsar)
+  (import game.site_gen_hdr :as gshdr)
+  (import game.site_gen_saucer :as gssb)
+  (import game.site_gen_remote :as gsrm)
+  (export check-site-gen-pages)
+
+  ;; Verify Pure-Alien arcade/HDR/saucer/live-remote page generators keep CSP, handshake, and per-game hunks.
+  (def check-site-gen-pages () -> i64
+    (let ((kd (gsar/gen-kepler-dash-html))
+          (nd (gsar/gen-nebula-drop-html))
+          (sg (gsar/gen-swarm-gliese-html))
+          (pr (gshdr/gen-plasma-rift-html))
+          (td (gshdr/gen-titan-defense-html))
+          (h3 (gshdr/gen-hyperion-3d-html))
+          (sb (gssb/gen-saucer-breaker-html))
+          (rm (gsrm/gen-live-remote-html))
+          (strict "connect-src 'self'"))
+      (cond
+        ((not (page-ok? kd "Kepler Dash - AlienGames" strict)) 870)
+        ((not (page-ok? nd "Nebula Drop - AlienGames" strict)) 871)
+        ((not (page-ok? sg "Swarm of Gliese - AlienGames" strict)) 872)
+        ((not (page-ok? pr "Plasma Rift (2D) -- AlienGames" strict)) 873)
+        ((not (page-ok? td "Titan Defense - AlienGames" strict)) 874)
+        ((not (page-ok? h3 "Hyperion 3D -- AlienGames" strict)) 875)
+        ((not (page-ok? sb "Saucer Breaker -- AlienGames Wasm Showcase" strict)) 876)
+        ((not (page-ok? rm "Live Remote &amp; AI Mutator Runner - AlienGames" "connect-src 'self' https: wss:")) 877)
+        ((or (fx>= (string-find kd "Nebula Drop" 0) 0) (fx>= (string-find nd "Kepler Dash" 0) 0)
+             (fx>= (string-find td "Plasma Rift" 0) 0) (fx>= (string-find h3 "Titan Defense" 0) 0)) 878)
+        ((or (fx< (string-find kd "./kepler_dash.wasm" 0) 0) (fx< (string-find nd "./nebula_drop.wasm" 0) 0)
+             (fx< (string-find sg "./swarm_gliese.wasm" 0) 0) (fx< (string-find pr "./plasma_rift.wasm" 0) 0)
+             (fx< (string-find td "./titan_defense.wasm" 0) 0) (fx< (string-find h3 "./hyperion_3d.wasm" 0) 0)) 879)
+        ((or (fx< (string-find rm "mutWatchdog" 0) 0) (fx< (string-find sb "curWorker.onerror" 0) 0)) 880)
+        (t 0))))
+)

@@ -1434,6 +1434,14 @@
       "tests/stdlib/media/png/zlib_stream_mods/stack_bounds_builders.aln"
       "tests/stdlib/media/png/zlib_stream_mods/stack_bounds_chunked.aln"
       "tests/stdlib/media/png/zlib_stream_mods/stack_bounds_r5.aln"
+      "tests/game/bench_g4_core_mods/live_edit_fixtures.aln"
+      "tests/game/bench_g4_core_mods/live_edit_refusals.aln"
+      "tests/game/bench_w4_core_mods/numeric_rounding.aln"
+      "tests/game/bench_w4_core_mods/numeric_select.aln"
+      "tests/game/core_mods/draw_and_site_pages_csp.aln"
+      "tests/game/core_mods/draw_and_site_pages_generators.aln"
+      "tests/game/core_mods/oracles_edges_math3d_shade.aln"
+      "tests/game/core_mods/oracles_edges_seed_path.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
