@@ -22,7 +22,7 @@
   (extern-c c-load "am_app_load_bytecode" ((app c-ptr) (bc c-ptr) (n u64)) -> i32)
   (extern-c c-register-aot "am_app_register_aot" ((app c-ptr) (vtable c-ptr)) -> i32)
   (extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
-  (extern-c c-clock-id "bench_abi_clock_id" () -> i32)
+  (extern-c c-clock-id "bench_abi_clock_id" () -> i64)
   (extern-c c-step "am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
   (extern-c c-measures "am_app_provide_measures"
     ((app c-ptr) (tok u64) (buf c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
@@ -44,11 +44,8 @@
     ((buf c-ptr) (n u64) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (ops c-ptr)) -> i32)
   (extern-c c-ambp-next "am_ambp_next_op" ((buf c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
   (extern-c c-vtable "am_bench_aot_get_vtable" () -> c-ptr)
-  (extern-c c-mock-bytes "bench_abi_mock_bytes" () -> i64)
-  (extern-c c-mock-ops-bytes "bench_abi_mock_ops_bytes" () -> i64)
-  (extern-c c-mock-ops "bench_abi_mock_ops" ((out c-ptr)) -> void)
   (extern-c c-mock-init "am_mock_uikit_init" ((mock c-ptr)) -> void)
-  (extern-c c-host-new "am_ios_host_create" ((mask u32) (ops c-ptr) (mock c-ptr)) -> c-ptr)
+  (extern-c c-host-new "am_t_ios_host_create" ((mask u32) (mock c-ptr)) -> c-ptr)
   (extern-c c-host-free "am_ios_host_destroy" ((host c-ptr)) -> void)
   (extern-c c-host-load "am_ios_host_load_bytecode" ((host c-ptr) (bc c-ptr) (n u64)) -> i32)
   (extern-c c-host-apply "am_ios_host_apply_patch" ((host c-ptr) (pe c-ptr) (reset c-ptr)) -> i32)
@@ -76,13 +73,12 @@
   ;; An AMMR header and 512 replies of 12 bytes.
   (def- reply-cap () -> i64 6168)
 
-  ;; The callback table of the mock iOS host, then the mock itself, whose sizes only the C boundary knows.
-  (def- ws-ops ((ws int)) -> int !ffi (ffi-ptr-add ws 6816))
-  (def- mock-offset () -> i64 !ffi (fx+ 6816 (fxand (fx+ (c-mock-ops-bytes) 15) -16)))
+  ;; Start the mock on a 16-byte boundary after the reply; check-engine verifies its C size.
+  (def- mock-offset () -> i64 6816)
 
   ;; Allocate the zeroed workspace. It lives until the process exits.
   (def ws-new () -> int !ffi
-    (let ((ws (ffi-alloc-buf (fx+ (mock-offset) (c-mock-bytes)))))
+    (let ((ws (ffi-alloc-buf (fx+ (mock-offset) 1911104))))
       (ffi-write-i32 ws 592 (c-clock-id))
       ws))
 
@@ -140,9 +136,8 @@
   ;; one may exist at a time.
   (def host-open ((ws int) (bc int) (n i64)) -> int !ffi
     (let* ((mock (ffi-ptr-add ws (mock-offset)))
-           (ops (ws-ops ws))
-           (_ (progn (c-mock-init mock) (c-mock-ops ops)))
-           (host (c-host-new 0 ops mock))
+           (_ (c-mock-init mock))
+           (host (c-host-new 0 mock))
            (_ (check (not (= host 0)) "am_ios_host_create")))
       (if (fx> n 0) (check-ok (c-host-load host bc n) "am_ios_host_load_bytecode") 0)
       host))

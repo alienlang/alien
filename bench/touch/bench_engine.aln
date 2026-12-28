@@ -12,7 +12,7 @@
 ;;; six with one, and four more for each batch of text measures. The engine step, the commit and the host apply each take
 ;;; one call plus the two halves of the clock reads around it. ffi_ns_per_call reports the cost of one on this host.
 ;;;
-;;; run_touch_bench.aln compiles this file with --out-obj and links it with the C file of bench_abi.aln, engine_leaf_s.als, the
+;;; run_touch_bench.aln compiles this file with --out-obj and links it with the ABI adapter, engine_leaf_s.als, the
 ;;; engine objects and, for the AOT arm, the C file from emit_aot.aln.
 ;;;
 ;;; Usage:

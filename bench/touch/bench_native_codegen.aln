@@ -267,10 +267,10 @@
          ;; their rows must not measure a parity driver; the oracle and the Swift
          ;; parity main build separately, untimed, and verify Stage 3. Kotlin keeps
          ;; its parity driver in the timer, so its rows aren't comparable. The C11 driver is
-         ;; app_turns.aln, compiled beforehand, so c11_cc_o2 covers the generated C and the engine.
+         ;; app_turns.aln and the slab-address object are prebuilt; c11_cc_o2 compiles the generated C and engine and links them.
          (c11-cc-us (time-cmd-us
                       (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core"
-                                    (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.c") (cat d "/app.c"))
+                                    (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.o") (cat d "/app.c"))
                               (append (core-srcs) (reverse (cdr (reverse leaves)))
                                       (list "-o" (cat d "/app_c11"))))
                       (cat label " cc")))
@@ -437,12 +437,16 @@
                       (append (core-srcs) leaves (list "-pthread" "-o" oracle-ambc)))
               "build oracle_ambc"))
          ;; The Alien turn driver of the bytecode and C11 rows, compiled once outside every timer.
-         (_ (write-file (cat work-dir "/app_abi.c") (abi/app-abi-c)))
+         (_ (if (abi/check-app "cc" nil) nil (error "app host ABI check failed")))
+         (_ (time-cmd-us (abi/slab-argv "build/alien" "x86-64-linux" (cat work-dir "/app_abi.o")) "build slab ABI"))
+         (fallback (cat work-dir "/app_no_aot.o"))
+         (_ (if (abi/no-aot-obj "build/alien" "x86-64-linux" fallback "app_get_vtable") nil
+              (error "build VM fallback failed")))
          (_ (time-cmd-us (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro" "--target" "x86-64-linux"
                                "-O2" "--verify-ir" "--file" "bench/touch/app_turns.aln" "--out-obj" (cat work-dir "/app_turns.o"))
                          "build app_turns"))
          (_ (time-cmd-us
-              (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.c"))
+              (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.o") fallback)
                       (append (core-srcs) (reverse (cdr (reverse leaves))) (list "-o" driver-ambc)))
               "build driver_ambc"))
          (home (sh/getenv-or "HOME" ""))
@@ -479,7 +483,7 @@
          (json (cat "{\n"
                     "  \"schema\": \"alien.touch.native_codegen_bench.v4\",\n"
                     "  \"host\": \"linux-x86_64\",\n"
-                    "  \"note\": \"Same-host separated compile stages (the C and Swift compile and runtime rows run app-only turn drivers of equal scope: each reads the shared ATSC script, boots the module, steps and commits every turn, skips the sample requests, and serializes nothing; the bytecode and C11 driver is Alien and compiled beforehand, so c11_cc_o2 covers the generated C and the engine only, while the oracle and the Swift parity main build untimed and verify the same script once; the Kotlin rows still run the parity driver and its step encodes AMST state inside the timer by design, so they are not comparable with the others; earlier C and Swift rows timed parity drivers, so any change there is a change of method, not a code gain) and parity-verified 21-turn process wall time (5 warmup + 20 timed runs, reporting conventional even-count median, p95, and IQR; includes process/JVM startup). Every TAP workload asserts committed AMST state mutation on turn 1 (including AlienPic Dark/Light button wireId=6, handlerId=1); W3 drives AM_EV_SCROLL on root lazy-list wireId=1 (listId=42, handlerId=10, scrollGen=0) with 20 sampled rows (0..19 on mount, sliding window t..t+19 on scroll turn t=1..20 covering 19 visible rows plus 1 overscan row in the 12,016 Q4 viewport) and W4 samples 20 rows (0..19 on listId=77). Target mobile SDK release sizes below are a separate recorded snapshot (excluding demo assets).\",\n"
+                    "  \"note\": \"Same-host separated compile stages (the C and Swift compile and runtime rows run app-only turn drivers of equal scope: each reads the shared ATSC script, boots the module, steps and commits every turn, skips the sample requests, and serializes nothing; the bytecode and C11 driver is Alien and compiled beforehand, so c11_cc_o2 compiles the generated C and engine and links the prebuilt driver and slab-address object, while the oracle and the Swift parity main build untimed and verify the same script once; the Kotlin rows still run the parity driver and its step encodes AMST state inside the timer by design, so they are not comparable with the others; earlier C and Swift rows timed parity drivers, so any change there is a change of method, not a code gain) and parity-verified 21-turn process wall time (5 warmup + 20 timed runs, reporting conventional even-count median, p95, and IQR; includes process/JVM startup). Every TAP workload asserts committed AMST state mutation on turn 1 (including AlienPic Dark/Light button wireId=6, handlerId=1); W3 drives AM_EV_SCROLL on root lazy-list wireId=1 (listId=42, handlerId=10, scrollGen=0) with 20 sampled rows (0..19 on mount, sliding window t..t+19 on scroll turn t=1..20 covering 19 visible rows plus 1 overscan row in the 12,016 Q4 viewport) and W4 samples 20 rows (0..19 on listId=77). Target mobile SDK release sizes below are a separate recorded snapshot (excluding demo assets).\",\n"
                     "  \"workloads\": [\n"
                     r1 ",\n" r2 ",\n" r3 ",\n" r4 ",\n" r5 ",\n" r6 "\n"
                     "  ],\n"

@@ -1,0 +1,186 @@
+;;; Live edit timing and parity oracle. The benchmark links this host to the real C11 runtime.
+
+(import engine_stats :as stats)
+
+(extern-c slab-feed "app_abi_slab_feed" () -> c-ptr)
+(extern-c app-create "am_app_create_with_config_profile" ((profile u32) (policy u32) (slab c-ptr)) -> c-ptr)
+(extern-c app-load "am_app_load_bytecode" ((app c-ptr) (bc c-ptr) (n u64)) -> i32)
+(extern-c app-destroy "am_app_destroy" ((app c-ptr)) -> void)
+(extern-c app-step "am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(extern-c app-provide "am_app_provide_measures" ((app c-ptr) (token u64) (reply c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(extern-c app-commit "am_app_commit" ((app c-ptr) (token u64)) -> i32)
+(extern-c app-reload "am_app_hot_reload_live"
+  ((app c-ptr) (bc c-ptr) (n u64) (vp c-ptr) (vp-n u64) (flags u32) (pe c-ptr) (me c-ptr) (report c-ptr)) -> i32)
+(extern-c apply-delta "am_bc_apply_delta"
+  ((bc c-ptr) (n u64) (delta c-ptr) (dn u64) (out c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c apply-unverified "am_bc_apply_delta_unverified"
+  ((bc c-ptr) (n u64) (delta c-ptr) (dn u64) (out c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c amev-header-ptr "app_abi_amev_header" () -> c-ptr)
+(extern-c amev-record "am_amev_write_record" ((buf c-ptr) (cap u64) (event c-ptr)) -> i32)
+(extern-c ammr-header-ptr "app_abi_ammr_header" () -> c-ptr)
+(extern-c clock-read "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+(extern-c clock-id "bench_abi_clock_id" () -> i64)
+
+;; Direct extern-c lacks u16; the indirect call keeps the header's exact unsigned width.
+(def- amev-header ((buf int) (cap int) (flags i64) (epoch i64) (seq i64) (count i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u16 u32 u32 u32) -> i32) (amev-header-ptr) buf cap flags epoch seq count))
+
+;; AMMR rounds are also uint16_t, not the register-sized u32 accepted by direct extern-c.
+(def- ammr-header ((buf int) (cap int) (round i64) (token int) (gen i64) (count i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u16 u64 u32 u32) -> i32) (ammr-header-ptr) buf cap round token gen count))
+
+;; Keep each input's foreign buffer alive for all 15 trials.
+(struct Input (ptr int) (size i64))
+
+;; Reused foreign slots: all layout assumptions are checked before linking by bench_abi.aln.
+(struct Work (base Input) (delta Input) (rebuilt int) (rebuilt-n int) (patch int) (measure int) (reply int)
+             (report int) (times int) (clock i64) (target str) (full-poison bool))
+
+;; One sample of each interval, before converting to microseconds at the median.
+(struct Sample (delta-ns i64) (reload-ns i64) (total-ns i64))
+
+;; Copy bytes for the engine (including zero-length inputs, which the engine must reject).
+(def- input ((s str)) -> Input !ffi
+  (let* ((n (len s)) (p (ffi-alloc-buf (if (> n 0) n 1))))
+    (if (> n 0) (ffi-write-bytes p n s) 0)
+    (make-Input p n)))
+
+;; Scratch for C11's original 4 MiB AMBC and 64 KiB AMMR capacity, and the timed call outputs.
+(def- workspace ((base str) (delta str) (target str) (full-poison bool)) -> Work !ffi
+  (make-Work (input base) (input delta) (ffi-alloc-buf 4194304) (ffi-alloc-buf 8)
+    (ffi-alloc-buf 128) (ffi-alloc-buf 32) (ffi-alloc-buf 65536) (ffi-alloc-buf 16) (ffi-alloc-buf 48) (clock-id)
+    target full-poison))
+
+;; Encode the same single 390x844 viewport event as the original edit oracle.
+(def- viewport! ((buf int)) -> i64 !ffi
+  (let ((ev (ffi-alloc-buf 64)))
+    (ffi-write-u8 ev 0 1)
+    (ffi-write-i64 ev 16 16)
+    (ffi-write-i32 ev 24 6240)
+    (ffi-write-i32 ev 28 13504)
+    (ffi-write-i32 ev 52 1)
+    (let ((h (amev-header buf 256 0 0 0 1)))
+      (if (< h 0) h
+        (let ((n (amev-record (ffi-ptr-add buf h) (- 256 h) ev)))
+          (if (< n 0) n (+ h n)))))))
+
+;; Fill the 12-byte replies using text-byte width and the requested font height, with both span checks.
+(def- replies! ((q int) (n i64) (pos i64) (reply int) (off i64) (left i64)) -> i64 !ffi
+  (cond
+    ((= left 0) off)
+    ((or (> (+ pos 20) n) (> (+ off 12) 65536)) -1)
+    (t (let* ((r (ffi-ptr-add q pos)) (tl (ffi-read-u16 r 18)) (next (+ pos 20 tl)))
+         (if (> next n) -1
+           (let ((out (ffi-ptr-add reply off)) (font (ffi-read-i32 r 8)))
+             (ffi-memcpy out r 4)
+             (ffi-write-i32 out 4 (* tl 128))
+             (ffi-write-i32 out 8 (if (> font 0) font 224))
+             (replies! q n next reply (+ off 12) (- left 1))))))))
+
+;; Resolve at most four measurement rounds and pass through every other status.
+(def- drain ((w Work) (app int) (rc i64) (rounds i64)) -> i64 !ffi
+  (if (or (not (= rc 1)) (= rounds 0)) rc
+    (let* ((m (Work-measure w)) (q (ffi-read-ptr m 16)) (qn (ffi-read-u32 m 24)) (token (ffi-read-u64 m 0))
+           (reply (Work-reply w)))
+      (if (or (= q 0) (< qn 24)) -1
+        (let* ((count (ffi-read-u32 q 20))
+               (h (ammr-header reply 65536 (ffi-read-u16 q 4) token (ffi-read-u32 m 8) count))
+               (n (if (< h 0) h (replies! q qn 24 reply h count))))
+          (if (< n 0) n
+            (drain w app (app-provide app token reply n (Work-patch w) m) (- rounds 1))))))))
+
+;; The staged patch bytes must be inspected before the next turn reuses the workspace.
+(def- patch-text ((w Work)) -> str !ffi
+  (ffi-read-str (ffi-read-ptr (Work-patch w) 16) (ffi-read-u32 (Work-patch w) 24)))
+
+;; Apply exactly the same empty-needle rule as the old binary substring check.
+(def- has ((s str) (needle str)) -> bool
+  (and (> (len needle) 0) (>= (string-find s needle 0) 0)))
+
+;; A checked AMDP apply must rebuild the target byte for byte before any timed sample.
+(def- exact? ((w Work) (target str)) -> bool !ffi
+  (let ((b (Work-base w)) (d (Work-delta w)) (out (Work-rebuilt w)) (n (Work-rebuilt-n w)))
+    (and (= (apply-delta (Input-ptr b) (Input-size b) (Input-ptr d) (Input-size d) out 4194304 n) 0)
+         (= (ffi-read-u64 n 0) (len target))
+         (equal (ffi-read-str out (len target)) target))))
+
+;; Run a diff reload, including its synchronous measure rounds.
+(def- reload ((w Work) (app int) (bc int) (n i64)) -> i64 !ffi
+  (drain w app (app-reload app bc n 0 0 1 (Work-patch w) (Work-measure w) (Work-report w)) 4))
+
+;; Commit the pending token in the current patch envelope.
+(def- commit ((w Work) (app int)) -> i64 !ffi
+  (app-commit app (ffi-read-u64 (Work-patch w) 0)))
+
+;; Nanoseconds between clock samples, read after the timed calls finish.
+(def- elapsed ((a int) (b int)) -> i64 !ffi
+  (+ (* (- (ffi-read-i64 b 0) (ffi-read-i64 a 0)) 1000000000)
+     (- (ffi-read-i64 b 8) (ffi-read-i64 a 8))))
+
+;; Select the middle of 15 samples, converting to microseconds only after sorting.
+(def- median ((project (fn (Sample) i64)) (xs (list Sample)) (acc (list i64))) -> i64
+  (if (null xs) (/ (at (stats/sorted acc) 7) 1000)
+    (median project (cdr xs) (cons (funcall project (car xs)) acc))))
+
+;; Report the independent medians of the three intervals, plus the last diff patch size.
+(def- report ((w Work) (xs (list Sample))) -> i64 (!io !ffi)
+  (print (cat (str (median Sample-delta-ns xs nil)) "," (str (median Sample-reload-ns xs nil)) ","
+              (str (median Sample-total-ns xs nil)) "," (str (ffi-read-u32 (Work-patch w) 24))))
+  0)
+
+;; Time unchecked delta apply, then diff reload and commit, on the same app for all 15 trials.
+(def- trials ((w Work) (app int) (edit str) (left i64) (acc (list Sample))) -> i64 (!ffi !io)
+  (if (= left 0) (report w acc)
+    (let* ((b (Work-base w)) (d (Work-delta w)) (out (Work-rebuilt w)) (len-out (Work-rebuilt-n w))
+           (a (Work-times w)) (mid (ffi-ptr-add a 16)) (end (ffi-ptr-add a 32)) (clock (Work-clock w)))
+      (if (= (reload w app (Input-ptr b) (Input-size b)) 2) (commit w app) 0)
+      ;; Poison the active target plus a small guard, not the unused capacity that would evict the app's cache.
+      ;; Live self-checks retain full-capacity poisoning to exercise missing writes independently of timing.
+      (ffi-memset (Work-report w) 255 16)
+      (ffi-memset len-out 255 8)
+      (ffi-memset out 255
+        (let ((active (+ (len (Work-target w)) 64)))
+          (if (or (Work-full-poison w) (> active 4194304)) 4194304 active)))
+      (cond
+        ((not (= (clock-read clock a) 0)) 13)
+        ((not (= (apply-unverified (Input-ptr b) (Input-size b) (Input-ptr d) (Input-size d) out 4194304 len-out) 0)) 9)
+        ((not (= (clock-read clock mid) 0)) 13)
+        ((or (<= (ffi-read-i64-fx len-out 0) 0) (not (= (ffi-read-i64-fx len-out 0) (len (Work-target w))))) 9)
+        ((not (= (reload w app out (ffi-read-i64-fx len-out 0)) 2)) 10)
+        ((not (= (commit w app) 0)) 11)
+        ((not (= (clock-read clock end) 0)) 13)
+        ((or (not (equal (ffi-read-str out (len (Work-target w))) (Work-target w)))
+             (not (has (patch-text w) edit)) (not (= (ffi-read-u32 (Work-report w) 0) 0))
+             (not (= (ffi-read-u32 (Work-report w) 12) 0))) 12)
+        (t (let ((dn (elapsed a mid)) (rn (elapsed mid end)))
+             (if (or (< dn 0) (< rn 0)) 13
+               (trials w app edit (- left 1) (cons (make-Sample dn rn (+ dn rn)) acc)))))))))
+
+;; Stage and commit the initial frame, checking both positive and negative text witnesses.
+(def- initial ((w Work) (app int) (orig str) (edit str)) -> i64 (!ffi !io)
+  (let* ((b (Work-base w)) (vp (ffi-alloc-buf 256)) (n (viewport! vp)))
+    (cond
+      ((not (= (app-load app (Input-ptr b) (Input-size b)) 0)) 5)
+      ((or (< n 0) (not (= (drain w app (app-step app vp n (Work-patch w) (Work-measure w)) 4) 2))) 6)
+      ((let ((patch (patch-text w))) (or (not (has patch orig)) (has patch edit))) 7)
+      ((not (= (commit w app) 0)) 8)
+      (t (trials w app edit 15 nil)))))
+
+;; Preserve the distinction between an empty file and a failed read.
+(def- slurp ((path str)) -> (? str) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Match the original CLI exit codes and report.
+(def xa-cli-main () -> i64 (!ffi !io !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (not (or (= (len args) 5) (and (= (len args) 6) (equal (nth 5 args) "--full-poison")))) 2
+      (let ((base (slurp (nth 0 args))) (target (slurp (nth 1 args))) (delta (slurp (nth 2 args))))
+        (if (or (null base) (null target) (null delta)) 3
+          (let ((w (workspace base delta target (= (len args) 6))))
+            (if (not (exact? w target)) 4
+              (let ((app (app-create 2 63 (slab-feed))))
+                (if (= app 0) 5
+                  (let ((status (initial w app (nth 3 args) (nth 4 args))))
+                    (app-destroy app)
+                    status))))))))))

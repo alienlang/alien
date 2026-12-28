@@ -851,9 +851,9 @@
           (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/am_" stem "_leaf_s.aln") "--out-obj" out)))
 
 ;; What a C11 link adds to the module and its engine: nothing but linker roots for the measured program, or the Alien host
-;; and its C boundary for the program that shows the same inputs commit a frame.
+;; and its slab-address leaf for the program that shows the same inputs commit a frame.
 (def- host-args ((work-dir str) (hosted bool)) -> (list str)
-  (if hosted (list (cat work-dir "/app_first_frame.o") (cat work-dir "/app_abi.c")) (rooted-link-flags)))
+  (if hosted (list (cat work-dir "/app_first_frame.o") (cat work-dir "/app_abi.o")) (rooted-link-flags)))
 
 ;; Flags of one C11 configuration.
 (def- c11-flags ((release bool)) -> (list str)
@@ -897,8 +897,9 @@
                  (list (linux-full-link clang work-dir d c-file bin release nil))))))
 
 ;; Compile the Alien host that every configuration is checked with.
-(def- build-app-host ((work-dir str)) -> i64 (!exec !fs !io)
-  (write-file (cat work-dir "/app_abi.c") (abi/app-abi-c))
+(def- build-app-host ((work-dir str) (clang str)) -> i64 (!exec !io)
+  (if (and (abi/check-app clang nil) (abi/check-app clang t)) nil (error "app host ABI check failed"))
+  (must-exec (abi/slab-argv "build/alien" (linux-host-target) (cat work-dir "/app_abi.o")) "alien app slab ABI")
   (must-exec (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" (linux-host-target) "-O2"
                    "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" (cat work-dir "/app_first_frame.o"))
              "alien app_first_frame")
@@ -938,7 +939,7 @@
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_vm_leaf_s.aln" o5) "alien-s am_vm_leaf_s linux"))
          (dbg-srcs (core-app-dbg-srcs))
          (rel-srcs (core-app-aot-srcs)))
-    (build-app-host work-dir)
+    (build-app-host work-dir clang)
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
     (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)

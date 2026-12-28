@@ -193,14 +193,11 @@
 ;; The checkout's compiler, or the installed one.
 (def- host-alien () -> str !fs-ro (if (sh/file-p "build/alien") "build/alien" "alien"))
 
-;; Link inputs of one Alien driver, <src-dir>/<name>.aln: the C boundary of bench_abi.aln, the driver object and its
-;; leaves. Returns nil with a diagnostic when a compile fails.
-(def- driver-objs ((out-dir str) (src-dir str) (name str)) -> (list str) (!io !exec !fs !fs-ro)
+;; Compile a driver and its Typed Alien-S leaves; return nil on failure.
+(def- driver-objs ((out-dir str) (src-dir str) (name str)) -> (list str) (!io !exec !fs-ro)
   (let* ((tgt (host-target))
          (leaf (cat out-dir "/engine_leaf_s.o"))
          (obj (cat out-dir "/" name ".o"))
-         (boundary (cat out-dir "/engine_abi.c"))
-         (_ (write-file boundary (abi/engine-abi-c)))
          (r1 (if (equal tgt "")
                (vec 1 "" "unsupported host")
                (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
@@ -210,65 +207,27 @@
                                   "-O2" "--verify-ir" "--file" (cat src-dir "/" name ".aln") "--out-obj" obj) nil)
                r1)))
     (if (= (at r2 0) 0)
-      (list boundary obj leaf)
+      (list obj leaf)
       (progn (print-err (cat "[driver] FAILED " name " (rc=" (str (at r2 0)) "): " (at r2 1) (at r2 2))) nil))))
 
-;; Build all host leaves alongside the iOS adapter; stop at the first failed compile.
+;; Build the iOS adapter's dependencies with their original optimization levels.
+(def- build-ios-leaves ((alien str) (tgt str) (dir str) (rows (list (list str)))) -> bool (!io !exec)
+  (if (null rows) t
+    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (or (equal stem "am_reload") (equal stem "am_codec")) ".als" ".aln"))))
+      (and (sc-anim-build src (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
+                                   "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o")))
+           (build-ios-leaves alien tgt dir (cdr rows))))))
+
+;; Return the iOS leaf object only after all the adapter's dependencies build.
 (def- ios-leaf-obj ((out-dir str)) -> (? str) (!io !exec !fs-ro)
-  (let* ((o (cat out-dir "/am_ios_leaf_s.o"))
-         (tgt (host-target))
-         (alien (host-alien)))
-    (if (equal tgt "")
-      nil
-      (let* ((co (cat out-dir "/am_core_leaf_s.o"))
-             (ao (cat out-dir "/am_core_aot_leaf_s.o"))
-             (ro (cat out-dir "/am_core_reload_leaf_s.o"))
-             (lo (cat out-dir "/am_layout_leaf_s.o"))
-             (delta (cat out-dir "/am_reload_leaf_s.o"))
-             (vo (cat out-dir "/am_vm_leaf_s.o"))
-             (codec (cat out-dir "/am_codec_leaf_s.o"))
-             (mock (cat out-dir "/am_mock_leaf_s.o"))
-             (res (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                     "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o) ""))
-             (rc2 (if (= (at res 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                       "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" co) "")
-                    res))
-             (rc3 (if (= (at rc2 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                       "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" ao) "")
-                    rc2))
-             (rc4 (if (= (at rc3 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                       "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" ro) "")
-                     rc3))
-             (rc5 (if (= (at rc4 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                       "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lo) "")
-                    rc4))
-             (rec (cat out-dir "/am_reconcile_leaf_s.o"))
-             (rc6 (if (= (at rc5 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                       "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec) "")
-                    rc5))
-             (rc7 (if (= (at rc6 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                       "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta) "")
-                    rc6))
-             (rc8 (if (= (at rc7 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                       "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vo) "")
-                    rc7))
-             (rc9 (if (= (at rc8 0) 0)
-                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec) "")
-                    rc8))
-             (rc10 (if (= (at rc9 0) 0)
-                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                        "--file" "ext/touch/ios/am_mock_leaf_s.aln" "--out-obj" mock) "")
-                     rc9)))
-        (if (= (at rc10 0) 0) o
-          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc10 0)) "): " (at rc10 2))) nil))))))
+  (let ((tgt (host-target)))
+    (if (and (not (equal tgt ""))
+             (build-ios-leaves (host-alien) tgt out-dir
+               '(("am_ios" "lib/touch" "-O2") ("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2")
+                 ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
+                 ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
+                 ("am_mock" "ext/touch/ios" "-O2"))))
+      (cat out-dir "/am_ios_leaf_s.o") nil)))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
@@ -320,34 +279,45 @@
   (let ((clang-bin (Pre-clang p)))
     (if (null clang-bin)
       (progn (print "[engine] SKIP: clang not found") nil)
-      (let ((leaf-o (ios-leaf-obj out-dir)))
-        (cond
-          ((null leaf-o) nil)
-          (release (compile-srcs clang-bin out-dir "rel" (list "-DALIEN_TOUCH_RELEASE") (core-c-srcs leaf-o) nil))
-          (t (compile-srcs clang-bin out-dir "dev" nil (core-c-srcs-dev leaf-o) nil)))))))
+      (let* ((target (host-target))
+             (leaf-o (if (abi/check-engine clang-bin target release) (ios-leaf-obj out-dir) nil))
+             (nsv (cat out-dir "/am_native_service.o"))
+             (defs (if release (list "-DAM_TEST_WITH_IOS" "-DALIEN_TOUCH_RELEASE") (list "-DAM_TEST_WITH_IOS"))))
+        ;; The shared ABI adapter also references native-service helpers; keep them out of the Node addon link.
+        (if (or (null leaf-o)
+                (not (sc-anim-build "ABI native service leaf"
+                       (list (host-alien) "--hidden" "--target" target "-O2" "--verify-ir"
+                             "--file" "ext/touch/core/am_native_service.als" "--out-obj" nsv)))) nil
+          (compile-srcs clang-bin out-dir (if release "rel" "dev") defs
+            (cons "tests/touch/touch_test_abi.c" (cons nsv (if release (core-c-srcs leaf-o) (core-c-srcs-dev leaf-o)))) nil))))))
 
-;; Link the Alien driver <src-dir>/<name>.aln with the `engine` objects as `bin`. `extra` holds flags for the C boundary
-;; and more inputs. Returns the path, or nil when an input is missing or the link fails.
-(def- link-driver ((p Pre) (out-dir str) (src-dir str) (name str) (bin str) (extra (list str)) (engine (list str)))
+;; Link a driver with the engine and the real AOT getter or the explicit VM-only fallback.
+(def- link-driver ((p Pre) (out-dir str) (src-dir str) (name str) (bin str) (extra (list str)) (engine (list str)) (aot bool))
   -> (? str) (!io !exec !fs !fs-ro)
   (let ((clang-bin (Pre-clang p)))
     (if (or (null clang-bin) (null engine))
       nil
       (let* ((objs (driver-objs out-dir src-dir name))
-             (cmd (append (cons clang-bin (engine-cflags)) (append extra (append objs (append engine (list "-o" bin))))))
-             (res (if (null objs) (vec 1 "" "driver compile") (sh/exec-cmd cmd nil))))
+             (target (host-target))
+             (clock (cat out-dir "/bench_clock.o"))
+             (fallback (cat out-dir "/engine_no_aot.o"))
+             (ok (and (not (null objs)) (abi/clock-obj (host-alien) target clock)
+                      (or aot (abi/no-aot-obj (host-alien) target fallback "am_bench_aot_get_vtable"))))
+             (cmd (append (cons clang-bin (engine-cflags)) extra objs (list clock)
+                          (if aot nil (list fallback)) engine (list "-o" bin)))
+             (res (if ok (sh/exec-cmd cmd nil) (vec 1 "" "driver compile"))))
         (if (= (at res 0) 0)
           (progn (print (cat "[" name "] built " bin)) bin)
           (progn (print (cat "[" name "] FAILED " bin ": " (at res 2))) nil))))))
 
 ;; The dev bench-engine: bench_engine.aln over the dev engine.
 (def- build-bench-engine ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs !fs-ro)
-  (link-driver p out-dir "bench/touch" "bench_engine" (cat out-dir "/bench-engine") nil dev))
+  (link-driver p out-dir "bench/touch" "bench_engine" (cat out-dir "/bench-engine") nil dev nil))
 
 ;; One bench-aot-<wid> binary: bench_engine.aln plus <wid>_aot.c over the release engine.
 (def- build-bench-aot ((p Pre) (out-dir str) (wid str) (rel (list str))) -> (? str) (!io !exec !fs !fs-ro)
   (link-driver p out-dir "bench/touch" "bench_engine" (cat out-dir "/bench-aot-" wid)
-    (list "-DALIEN_TOUCH_RELEASE" (cat out-dir "/" wid "_aot.c")) rel))
+    (list "-DALIEN_TOUCH_RELEASE" (cat out-dir "/" wid "_aot.c")) rel t))
 
 ;; Compile the addon's error-message leaves. Returns nil with a diagnostic when the compile fails.
 (def- napi-leaf-obj ((out-dir str)) -> (? str) (!io !exec !fs-ro)
@@ -385,7 +355,7 @@
 
 ;; The bench_reload_iter.aln driver for the C3 hot-reload iteration measure.
 (def- build-reload-iter ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs !fs-ro)
-  (link-driver p out-dir "bench/touch" "bench_reload_iter" (cat out-dir "/bench-reload-iter") nil dev))
+  (link-driver p out-dir "bench/touch" "bench_reload_iter" (cat out-dir "/bench-reload-iter") nil dev nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime arm invokers
@@ -2201,7 +2171,7 @@
 (def- sc-leaves ((clang str) (out-dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((bin (cat out-dir "/engine-leaf-test"))
          (objs (driver-objs out-dir "bench/touch" "engine_leaf_test"))
-         (r1 (if (null objs) (vec 1 "" "compile failed") (sh/exec-cmd (append (cons clang (cdr objs)) (list "-o" bin)) nil)))
+         (r1 (if (null objs) (vec 1 "" "compile failed") (sh/exec-cmd (append (cons clang objs) (list "-o" bin)) nil)))
          (r2 (if (= (at r1 0) 0) (sh/exec-cmd (list bin) nil) r1)))
     (if (= (at r2 0) 0) nil (print-err (at r2 2)))
     (sc (and (= (at r2 0) 0) (s/contains (at r2 1) "[PASS] engine_leaf_s")) "zero-GC leaves")))
@@ -2308,8 +2278,8 @@
 (def- sc-probe ((pre Pre) (out-dir str) (dev (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((in (probe-inputs out-dir))
          (src (probe-sources! out-dir))
-         (engine (if (null in) nil (link-driver pre out-dir src "bench_engine" (cat out-dir "/probe-engine") in dev)))
-         (reload (if (null engine) nil (link-driver pre out-dir src "bench_reload_iter" (cat out-dir "/probe-reload") in dev)))
+         (engine (if (null in) nil (link-driver pre out-dir src "bench_engine" (cat out-dir "/probe-engine") in dev nil)))
+         (reload (if (null engine) nil (link-driver pre out-dir src "bench_reload_iter" (cat out-dir "/probe-reload") in dev nil)))
          (w1 (cat out-dir "/w1.ambc"))
          (w3 (cat out-dir "/w3.ambc")))
     (if (or (null engine) (null reload))
@@ -2681,14 +2651,13 @@
          (leaf (cat out-dir "/anim-leaf.o"))
          (driver (cat out-dir "/anim-bench.o"))
          (probe-driver (cat out-dir "/anim-bench-probe.o"))
-         (boundary (cat out-dir "/anim_abi.c"))
-         (_ (write-file boundary (abi/anim-abi-c)))
+         (clock (cat out-dir "/anim-clock.o"))
          (fake (cat out-dir "/anim-fake-clock.o"))
          (probe-o (cat out-dir "/anim-probe.o"))
          (real (cat out-dir "/bench-anim-120hz"))
          (probe (cat out-dir "/bench-anim-probe"))
-         (engine (list leaf boundary))
-         (built (and (not (equal tgt ""))
+         (engine (list leaf clock))
+         (built (and (not (equal tgt "")) (abi/check-anim clang tgt) (abi/clock-obj alien tgt clock)
                      (sc-anim-build "am_anim engine"
                        (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
                              "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" leaf))
@@ -2795,8 +2764,9 @@
 (def- sc-app-hosts ((clang str) (emit-aot (? str)) (out-dir str) (dev (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((app (cat out-dir "/app_w5.c"))
          (pic (cat out-dir "/app_pic.c"))
-         (boundary (cat out-dir "/app_abi.c"))
-         (_ (write-file boundary (abi/app-abi-c)))
+         (boundary (cat out-dir "/app_abi.o"))
+         (fallback (cat out-dir "/app_no_aot.o"))
+         (target (host-target))
          (frame-o (cat out-dir "/app_first_frame.o"))
          (turns-o (cat out-dir "/app_turns.o"))
          (frame (cat out-dir "/app-first-frame"))
@@ -2805,7 +2775,10 @@
          (turns-vm (cat out-dir "/app-turns-vm"))
          (c (cons clang (engine-cflags)))
          (w5 (cat out-dir "/w5.ambc"))
-         (built (and (emit-aot-c emit-aot "bench/touch/workloads/w5_chat60.aln" app "app")
+         (built (and (abi/check-app clang nil)
+                     (sc-anim-build "app ABI" (abi/slab-argv (host-alien) target boundary))
+                     (abi/no-aot-obj (host-alien) target fallback "app_get_vtable")
+                     (emit-aot-c emit-aot "bench/touch/workloads/w5_chat60.aln" app "app")
                      (emit-aot-c emit-aot "examples/alienpic/alienpic.aln" pic "app")
                      (sc-anim-build "app_first_frame.aln" (app-host-argv "app_first_frame" frame-o))
                      (sc-anim-build "app_turns.aln" (app-host-argv "app_turns" turns-o))
@@ -2813,7 +2786,7 @@
                      (sc-anim-build "app-first-frame-alienpic"
                        (append c (append (list frame-o boundary pic) (append dev (list "-o" pic-frame)))))
                      (sc-anim-build "app-turns-aot" (append c (append (list turns-o boundary app) (append dev (list "-o" turns-aot)))))
-                     (sc-anim-build "app-turns-vm" (append c (append (list turns-o boundary) (append dev (list "-o" turns-vm))))))))
+                     (sc-anim-build "app-turns-vm" (append c (append (list turns-o boundary fallback) (append dev (list "-o" turns-vm))))))))
     (if (not built)
       (sc nil "app host builds")
       (let ((r1 (sh/exec-cmd (list frame) nil)) (r2 (sh/exec-cmd (list frame "--check") nil))

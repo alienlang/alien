@@ -3,7 +3,7 @@
 ;;; different frame or measures text differently would time different work than the parity rows verified, so there is one
 ;;; copy here, and app_first_frame.aln --check compares its frame with an independent one.
 ;;;
-;;; Hosts link the C file of bench_abi.aln, which checks the offsets below.
+;;; bench_abi.aln checks the offsets against the engine headers before linking.
 
 (module app_host
   (export ws-new ws-patch ws-measure boot aot-vtable destroy mount-bytes mount-packet! run-turn patch-ptr patch-len)

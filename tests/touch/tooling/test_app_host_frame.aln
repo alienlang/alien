@@ -169,13 +169,17 @@
                                "--lib-dir" "bench/touch" prog) "")))
     (if (= (at r 0) 0) (at r 1) "")))
 
-;; Write the host's C boundary to `out` in a child program, for the same reason.
-(def- write-boundary ((dir str) (out str)) -> i64 (!exec !fs !io)
-  (let* ((prog (cat dir "/emit_app_abi.aln"))
+;; Check the live app layout before compiling the Alien slab-address boundary.
+(def- build-boundary ((dir str) (out str) (target str)) -> i64 (!exec !fs !io)
+  (let* ((prog (cat dir "/build_app_abi.aln"))
          (_ (write-file prog
-              (cat "(import bench_abi :only (app-abi-c))\n(def xa-cli-main () -> i64 (!io !fs)"
-                   " (progn (write-file (cadr (sys-argv)) (app-abi-c)) 0))\n"))))
-    (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog out) "emit app_abi.c")))
+              (cat "(import bench_abi :as abi)\n"
+                   "(import sh :as sh)\n"
+                   "(def xa-cli-main () -> i64 (!io !exec !fs-ro)\n"
+                   "  (if (abi/check-app \"cc\" nil)\n"
+                   "    (at (sh/exec-cmd (abi/slab-argv \"build/alien\" (nth 2 (sys-argv)) (cadr (sys-argv))) \"\") 0) 1))\n"))))
+    (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog out target)
+      "check app ABI and compile app_abi.o")))
 
 (def main () -> i64 (!fs !fs-ro !io !exec !try)
   (sh/with-temp-dir "app-host-frame"
@@ -190,8 +194,8 @@
              (ls (build-leaves dir (leaves) tgt nil 0))
              (bin (cat dir "/frame_test"))
              (host (cat dir "/app_first_frame.o"))
-             (abi (cat dir "/app_abi.c"))
-             (h (+ (write-boundary dir abi)
+             (abi (cat dir "/app_abi.o"))
+             (h (+ (build-boundary dir abi tgt)
                    (ok! (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt "-O2"
                               "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" host)
                         "compile app_first_frame.aln")))

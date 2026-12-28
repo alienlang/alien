@@ -1,98 +1,219 @@
-;;; bench/touch/bench_abi.aln -- The C ABI boundary of the Alien bench drivers, written next to their objects at build time.
-;;;
-;;; The drivers call the ext/touch C engine directly. Each function here returns one short C file holding only what needs
-;;; a C compiler: compile-time checks of every struct field and wire constant that the drivers hard-code, C structs passed
-;;; or returned by value, the addresses of const data, and weak defaults for symbols that only some links define.
-;;; Loops, clock reads, arithmetic, decisions and entry points all belong to the drivers.
+;;; Build helpers for the Alien drivers. The C frontend only checks declarations against the live headers;
+;;; no driver code is sent to it. The aggregate calls use the shared, checked-in C ABI adapter.
 
 (module bench_abi
-  (export engine-abi-c anim-abi-c app-abi-c)
+  (import sh :as sh)
+  (export check-app check-engine check-anim check-edit slab-argv clock-obj no-aot-obj)
 
-  ;; Join C lines, each ending in a line feed.
-  (def- c-lines ((xs (list str))) -> str (cat (string-join xs "\n") "\n"))
+  ;; Compiler predicates for the envelope slots shared by the hosted drivers.
+  (def- envelopes () -> (list (list str))
+    '(("AmPatchEnvelope" "pending_token" "0" "8") ("AmPatchEnvelope" "patch_bytes" "16" "8")
+      ("AmPatchEnvelope" "patch_len" "24" "4") ("AmMeasureEnvelope" "pending_token" "0" "8")
+      ("AmMeasureEnvelope" "measure_env_gen" "8" "4") ("AmMeasureEnvelope" "round" "12" "2")
+      ("AmMeasureEnvelope" "ammq_bytes" "16" "8") ("AmMeasureEnvelope" "ammq_len" "24" "4")
+      ("AmEvRec" "kind" "0" "1") ("AmEvRec" "target_node_id" "4" "4") ("AmEvRec" "handler_id" "8" "4")
+      ("AmEvRec" "timestamp_ms" "12" "4") ("AmEvRec" "arg0" "16" "8") ("AmEvRec" "arg1" "24" "4")
+      ("AmEvRec" "arg2" "28" "4") ("AmEvRec" "arg3" "32" "4") ("AmEvRec" "arg4" "36" "4")
+      ("AmEvRec" "aux_seq" "52" "4")))
 
-  ;; AT checks the offset and width of one struct field.
-  (def- at-macro () -> (list str)
-    (list "#include <stddef.h>"
-          "#define AT(T, f, off, width) \\"
-          "    _Static_assert(offsetof(T, f) == (off) && sizeof(((T *)0)->f) == (width), #T \".\" #f)"))
+  ;; The wire sizes and statuses that the driver buffers and loops use.
+  (def- wire () -> (list (list str))
+    '(("sizeof(AmPatchEnvelope)" "<= 128") ("sizeof(AmMeasureEnvelope)" "<= 32") ("sizeof(AmEvRec)" "<= 64")
+      ("sizeof(bool)" "== 1") ("AM_OK" "== 0") ("AM_STATUS_MEASURE_PENDING" "== 1") ("AM_STATUS_PATCH_PENDING" "== 2")
+      ("AM_AMEV_HDR_SIZE" "== 20") ("AM_AMEV_REC_HDR_SIZE" "== 44") ("AM_AMBP_HDR_SIZE" "== 20")
+      ("AM_AMMQ_HDR_SIZE" "== 24") ("AM_AMMR_HDR_SIZE" "== 24") ("AM_MAX_MEASURE_BATCH" "== 512")
+      ("AM_MAGIC_AMMQ" "== 1364020545") ("AM_EV_VIEWPORT" "== 1")))
 
-  ;; The envelope fields that every engine driver reads.
-  (def- envelope-checks () -> (list str)
-    (list "AT(AmPatchEnvelope, pending_token, 0, 8); AT(AmPatchEnvelope, patch_bytes, 16, 8);"
-          "AT(AmPatchEnvelope, patch_len, 24, 4);"
-          "AT(AmMeasureEnvelope, pending_token, 0, 8); AT(AmMeasureEnvelope, measure_env_gen, 8, 4);"
-          "AT(AmMeasureEnvelope, round, 12, 2); AT(AmMeasureEnvelope, ammq_bytes, 16, 8);"
-          "AT(AmMeasureEnvelope, ammq_len, 24, 4);"
-          "AT(AmEvRec, kind, 0, 1); AT(AmEvRec, target_node_id, 4, 4); AT(AmEvRec, handler_id, 8, 4);"
-          "AT(AmEvRec, timestamp_ms, 12, 4); AT(AmEvRec, arg0, 16, 8); AT(AmEvRec, arg1, 24, 4);"
-          "AT(AmEvRec, arg2, 28, 4); AT(AmEvRec, arg3, 32, 4); AT(AmEvRec, arg4, 36, 4); AT(AmEvRec, aux_seq, 52, 4);"
-          "_Static_assert(sizeof(AmPatchEnvelope) <= 128 && sizeof(AmMeasureEnvelope) <= 32 && sizeof(AmEvRec) <= 64 &&"
-          "               sizeof(bool) == 1, \"envelope slots\");"
-          "_Static_assert(AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&"
-          "               AM_AMEV_HDR_SIZE == 20 && AM_AMEV_REC_HDR_SIZE == 44 && AM_AMBP_HDR_SIZE == 20 &&"
-          "               AM_AMMQ_HDR_SIZE == 24 && AM_AMMR_HDR_SIZE == 24 && AM_MAX_MEASURE_BATCH == 512, \"wire sizes\");"))
+  ;; POSIX reads use the two native 64-bit fields; the clock number is OS-specific.
+  (def- clock-id ((target str)) -> i64 (if (equal target "aarch64-apple-darwin") 6 1))
 
-  ;; The clock that the timed drivers read, whose number differs between Linux and macOS.
-  (def- clock-checks () -> (list str)
-    (list "#include <time.h>"
-          "AT(struct timespec, tv_sec, 0, 8); AT(struct timespec, tv_nsec, 8, 8);"
-          "int32_t bench_abi_clock_id(void) { return (int32_t)CLOCK_MONOTONIC; }"))
+  ;; Render a single declarative ABI check, with a diagnostic naming the offending member or constant.
+  (def- assertion ((row (list str))) -> str
+    (let ((name (car row)) (arg (cadr row)))
+      (if (= (len row) 2)
+        (cat "_Static_assert(" name " " arg ", \"" name "\");\n")
+        (cat "_Static_assert(offsetof(" name ", " arg ") == " (nth 2 row)
+             " && sizeof(((" name " *)0)->" arg ") == " (nth 3 row) ", \"" name "." arg "\");\n"))))
 
-  ;; Boundary of engine_ffi.aln: am_mock_uikit_ops returns AMUIKitOps by value, sizeof(AmMockUIKit) is not in any table,
-  ;; and only the AOT links define the vtable getter of emit_aot.aln.
-  (def engine-abi-c () -> str
-    (c-lines
-      (append (list "#define _POSIX_C_SOURCE 200809L" "#include \"AMUIKitMockRuntime.h\"")
-        (append (at-macro)
-          (append (envelope-checks)
-            (append (clock-checks)
-              (list "AT(AmBpOp, op, 0, 1); AT(AmBpOp, node_id, 4, 4); AT(AmBpOp, a, 8, 4); AT(AmBpOp, b, 12, 4);"
-                    "AT(AmBpOp, list_id, 60, 4); AT(AmBpOp, total, 64, 4); AT(AmBpOp, first, 68, 4); AT(AmBpOp, end, 72, 4);"
-                    "AT(AmBpOp, scroll_gen, 76, 4); AT(AmBpOp, item_h, 84, 4);"
-                    "AT(AmAppStats, state_bytes_copied, 0, 4); AT(AmAppStats, tree_bytes_copied, 4, 4);"
-                    "AT(AmAppStats, frame_arena_peak, 8, 4);"
-                    "_Static_assert(sizeof(AmBpOp) <= 192 && sizeof(AmAppStats) == 32, \"engine_ffi.aln workspace slots\");"
-                    "_Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_TAP == 2 && AM_EV_SCROLL == 6 && AM_BP_BIND_EVENT == 11 &&"
-                    "               AM_BP_LIST_WINDOW == 13 && AM_BC_MAX_BYTES == 4194304, \"driver constants\");"
-                    "_Static_assert(AM_MAGIC_AMMQ == 1364020545, \"engine_leaf_s.als constants\");"
-                    "#ifndef ALIEN_TOUCH_RELEASE"
-                    "_Static_assert(sizeof(AmReloadAuth) <= 64 && AM_RELOAD_KEY_BYTES == 32 && AM_RELOAD_NONCE_BYTES == 16 &&"
-                    "               AM_RELOAD_REQ_HDR == 60, \"bench_reload_iter.aln blocks\");"
-                    "#endif"
-                    "const AmAotVTable *am_bench_aot_get_vtable(void) __attribute__((weak));"
-                    "const AmAotVTable *am_bench_aot_get_vtable(void) { return NULL; }"
-                    "int64_t bench_abi_mock_bytes(void) { return (int64_t)sizeof(AmMockUIKit); }"
-                    "void bench_abi_mock_ops(AMUIKitOps *out) { *out = am_mock_uikit_ops(); }"
-                    "int64_t bench_abi_mock_ops_bytes(void) { return (int64_t)sizeof(AMUIKitOps); }")))))))
+  ;; Render all assertions independently so the compiler diagnoses each failed row.
+  (def- assertions ((rows (list (list str))) (acc (list str))) -> str
+    (if (null rows) (string-join (reverse acc) "")
+      (assertions (cdr rows) (cons (assertion (car rows)) acc))))
 
-  ;; Boundary of anim_bench.aln, which calls am_anim_abi.als directly: only layouts, constants and the clock.
-  (def anim-abi-c () -> str
-    (c-lines
-      (append (list "#define _POSIX_C_SOURCE 200809L" "#include \"am_anim.h\"")
-        (append (at-macro)
-          (append (clock-checks)
-            (list "AT(AmSpringConfig, pos_eps, 24, 8); AT(AmSpringConfig, vel_eps, 32, 8);"
-                  "AT(AmDecayConfig, min_bound, 16, 8); AT(AmDecayConfig, max_bound, 24, 8);"
-                  "AT(AmDecayConfig, has_bounds, 48, 1); AT(AmDecayConfig, bounce_back, 49, 1);"
-                  "AT(AmHeroRect, x, 0, 4); AT(AmHeroRect, y, 4, 4); AT(AmHeroRect, w, 8, 4); AT(AmHeroRect, h, 12, 4);"
-                  "AT(AmHeroRect, radius, 16, 4); AT(AmHeroRect, opacity, 20, 4); AT(AmAnimOut, value, 8, 4);"
-                  "_Static_assert(sizeof(AmAnimEngine) == 7192 && sizeof(AmAnimOut) == 12 && AM_ANIM_MAX_SLOTS == 64 &&"
-                  "               sizeof(AmSpringConfig) == 40 && sizeof(AmDecayConfig) == 56 && sizeof(AmHeroRect) == 24 &&"
-                  "               sizeof(AmAnimHandle) == 4, \"anim_bench.aln record sizes\");"
-                  "_Static_assert(AM_SPRING_SNAPPY == 0 && AM_ANIM_FMT_Q4 == 0 && AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 &&"
-                  "               AM_ANIM_PROP_SCROLL_Y_Q4 == 31, \"anim_bench.aln constants\");"
-                  "_Static_assert(AM_ANIM_DECEL_FAST == 0.990 && AM_ANIM_DECEL_NORMAL == 0.998 &&"
-                  "               AM_ANIM_HERO_POS_EPS == 0.001 && AM_ANIM_HERO_VEL_EPS == 0.001, \"anim_bench.aln config values\");"))))))
+  ;; Read the live C declarations in the selected configuration, without compiling a C translation unit to an object.
+  (def- check ((cc str) (header str) (rows (list (list str))) (release bool)) -> bool (!exec !io)
+    (let ((r (sh/exec-cmd
+               (append (list cc "-std=c11" "-fsyntax-only" "-D_POSIX_C_SOURCE=200809L" "-Iext/touch/core" "-Iext/touch/ios"
+                             "-include" "stddef.h" "-include" "stdlib.h" "-include" "time.h" "-include" header)
+                       (if release (list "-DALIEN_TOUCH_RELEASE") nil) (list "-x" "c" "-"))
+               (assertions rows nil))))
+      (if (= (at r 0) 0) t
+        (progn (print-err (cat "[FAIL] Touch bench ABI: " (at r 2))) nil))))
 
-  ;; Boundary of app_host.aln: the address of the slab preset, and a weak getter for the links that carry no AOT module.
-  (def app-abi-c () -> str
-    (c-lines
-      (append (list "#include \"am_runtime.h\"" "#include \"am_aot_rt.h\"")
-        (append (at-macro)
-          (append (envelope-checks)
-            (list "_Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_INSETS == 13 && AM_PROFILE_UI_V1 == 2 && AM_ERR_INVALID == -1 &&"
-                  "               AM_MAGIC_AMMQ == 1364020545, \"app_host.aln constants\");"
-                  "const AmAotVTable *app_get_vtable(void) __attribute__((weak));"
-                  "const AmAotVTable *app_get_vtable(void) { return NULL; }"
-                  "const AmSlabConfig *app_abi_slab_max(void) { return &AM_SLAB_MAX; }")))))))
+  ;; Verify the fixed layout and clock ID together so the actual clock cannot drift from the driver.
+  (def- clock-facts ((target str)) -> (list (list str))
+    (cons (list "CLOCK_MONOTONIC" (cat "== " (str (clock-id target))))
+      '(("struct timespec" "tv_sec" "0" "8") ("struct timespec" "tv_nsec" "8" "8"))))
+
+  ;; Check both the release and development engine layouts as they are built.
+  (def check-engine ((cc str) (target str) (release bool)) -> bool (!exec !io)
+    (check cc "AMUIKitMockRuntime.h"
+      (append (envelopes) (wire) (clock-facts target)
+        '(("AmBpOp" "op" "0" "1") ("AmBpOp" "node_id" "4" "4") ("AmBpOp" "a" "8" "4") ("AmBpOp" "b" "12" "4")
+          ("AmBpOp" "list_id" "60" "4") ("AmBpOp" "total" "64" "4") ("AmBpOp" "first" "68" "4") ("AmBpOp" "end" "72" "4")
+          ("AmBpOp" "scroll_gen" "76" "4") ("AmBpOp" "item_h" "84" "4") ("sizeof(AmBpOp)" "<= 192")
+          ("AmAppStats" "state_bytes_copied" "0" "4") ("AmAppStats" "tree_bytes_copied" "4" "4")
+          ("AmAppStats" "frame_arena_peak" "8" "4") ("sizeof(AmAppStats)" "== 32") ("sizeof(AmMockUIKit)" "== 1911104")
+          ("AM_EV_TAP" "== 2") ("AM_EV_SCROLL" "== 6") ("AM_BP_BIND_EVENT" "== 11") ("AM_BP_LIST_WINDOW" "== 13")
+          ("AM_BC_MAX_BYTES" "== 4194304"))
+        (if release nil '(("sizeof(AmReloadAuth)" "<= 64") ("AM_RELOAD_KEY_BYTES" "== 32")
+                          ("AM_RELOAD_NONCE_BYTES" "== 16") ("AM_RELOAD_REQ_HDR" "== 60")))) release))
+
+  ;; Confirm the animation storage, seed values and command constants against C before any link.
+  (def check-anim ((cc str) (target str)) -> bool (!exec !io !fs-ro)
+    (check cc "am_anim.h"
+      (append (clock-facts target)
+        (host-prototypes (source-forms "bench/touch/anim_bench.aln") (anim-slots) 12 nil nil)
+        '(("AmSpringConfig" "pos_eps" "24" "8") ("AmSpringConfig" "vel_eps" "32" "8")
+          ("AmDecayConfig" "min_bound" "16" "8") ("AmDecayConfig" "max_bound" "24" "8")
+          ("AmDecayConfig" "has_bounds" "48" "1") ("AmDecayConfig" "bounce_back" "49" "1")
+          ("AmHeroRect" "x" "0" "4") ("AmHeroRect" "y" "4" "4") ("AmHeroRect" "w" "8" "4") ("AmHeroRect" "h" "12" "4")
+          ("AmHeroRect" "radius" "16" "4") ("AmHeroRect" "opacity" "20" "4") ("AmAnimOut" "value" "8" "4")
+          ("sizeof(AmAnimEngine)" "== 7192") ("sizeof(AmAnimOut)" "== 12") ("AM_ANIM_MAX_SLOTS" "== 64")
+          ("sizeof(AmAnimHandle)" "== 4") ("AmAnimHandle" "slot" "0" "2") ("AmAnimHandle" "generation" "2" "2")
+          ("sizeof(AmSpringConfig)" "== 40") ("sizeof(AmDecayConfig)" "== 56") ("sizeof(AmHeroRect)" "== 24")
+          ("AM_SPRING_SNAPPY" "== 0") ("AM_ANIM_FMT_Q4" "== 0") ("AM_ANIM_PROP_TRANSLATE_Y_Q4" "== 25")
+          ("AM_ANIM_PROP_SCROLL_Y_Q4" "== 31") ("AM_ANIM_DECEL_FAST" "== 0.990") ("AM_ANIM_DECEL_NORMAL" "== 0.998")
+          ("AM_ANIM_HERO_POS_EPS" "== 0.001") ("AM_ANIM_HERO_VEL_EPS" "== 0.001"))) nil))
+
+  ;; The frame and turn hosts share the same wire assumptions in debug and release.
+  (def check-app ((cc str) (release bool)) -> bool (!exec !io)
+    (check cc "am_runtime.h"
+      (append (envelopes) (wire) '(("AM_EV_INSETS" "== 13") ("AM_PROFILE_UI_V1" "== 2") ("AM_ERR_INVALID" "== -1"))) release))
+
+  ;; Each slot names its C header type, including size_t and Darwin's enum clockid_t.
+  (def- edit-slots () -> (list (list str))
+    '(("am_app_create_with_config_profile" "AmApp *" "uint32_t" "uint32_t" "const AmSlabConfig *")
+      ("am_app_load_bytecode" "int" "AmApp *" "const uint8_t *" "size_t")
+      ("am_app_destroy" "void" "AmApp *")
+      ("am_app_step" "int" "AmApp *" "const uint8_t *" "size_t" "AmPatchEnvelope *" "AmMeasureEnvelope *")
+      ("am_app_provide_measures" "int" "AmApp *" "uint64_t" "const uint8_t *" "size_t" "AmPatchEnvelope *" "AmMeasureEnvelope *")
+      ("am_app_commit" "int" "AmApp *" "uint64_t")
+      ("am_app_hot_reload_live" "int" "AmApp *" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint32_t"
+        "AmPatchEnvelope *" "AmMeasureEnvelope *" "AmLiveReloadReport *")
+      ("am_bc_apply_delta" "int" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint8_t *" "size_t" "size_t *")
+      ("am_bc_apply_delta_unverified" "int" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint8_t *" "size_t" "size_t *")
+      ("am_amev_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint32_t" "uint32_t" "uint32_t")
+      ("am_amev_write_record" "int" "uint8_t *" "size_t" "const AmEvRec *")
+      ("am_ammr_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint64_t" "uint32_t" "uint32_t")
+      ("clock_gettime" "int" "clockid_t" "struct timespec *")))
+
+  ;; The animation driver calls the length-checked Alien engine entry points directly.
+  (def- anim-slots () -> (list (list str))
+    '(("malloc" "void *" "size_t") ("free" "void" "void *") ("clock_gettime" "int" "clockid_t" "struct timespec *")
+      ("am_anim_s_init" "int64_t" "AmAnimEngine *" "int64_t")
+      ("am_anim_s_tick" "int64_t" "AmAnimEngine *" "int64_t" "int64_t" "AmAnimOut *" "int64_t")
+      ("am_anim_s_spring_preset" "int64_t" "int64_t" "AmSpringConfig *" "int64_t")
+      ("am_anim_s_decay_default" "int64_t" "double" "AmDecayConfig *" "int64_t")
+      ("am_anim_s_spring_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "double" "const AmSpringConfig *" "int64_t")
+      ("am_anim_s_decay_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "const AmDecayConfig *" "int64_t")
+      ("am_anim_s_snap_detent" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "double" "const double *" "int64_t" "const AmSpringConfig *" "int64_t" "uint32_t *")
+      ("am_anim_s_hero_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "const AmHeroRect *" "int64_t"
+        "const AmHeroRect *" "int64_t" "double" "double" "double" "const AmSpringConfig *" "int64_t")))
+
+  ;; An unknown symbol cannot silently escape the declaration gate.
+  (def- pointer-row ((name str) (rows (list (list str)))) -> (list str)
+    (cond ((null rows) (error (cat "unchecked host extern: " name)))
+          ((equal name (car (car rows))) (car rows))
+          (t (pointer-row name (cdr rows)))))
+
+  ;; Check the Alien register representation while retaining the exact C typedef in the assertion.
+  (def- c-type ((ty str) (header str)) -> str
+    (if (cond ((equal ty "c-ptr") (>= (string-find header "*" 0) 0))
+              ((equal ty "u16") (equal header "uint16_t"))
+              ((equal ty "u32") (member header '("uint32_t" "AmAnimHandle")))
+              ((equal ty "u64") (member header '("uint64_t" "size_t")))
+              ((equal ty "i32") (member header '("int32_t" "int" "clockid_t")))
+              ((equal ty "i64") (equal header "int64_t"))
+              ((equal ty "f64") (equal header "double"))
+              ((equal ty "void") (equal header "void")) (t nil))
+      header (error (cat "host ABI type mismatch: " ty " / " header))))
+
+  ;; Collect normalized strings in linear time from constant-time indexed reads.
+  (def- collect-source ((n i64) (read-at (fn (i64) str)) (acc (list str))) -> (list str)
+    (if (= n 0) acc (collect-source (- n 1) read-at (cons (funcall read-at (- n 1)) acc))))
+
+  ;; Normalize parsed argument syntax once; the ABI renderer consumes only concrete strings.
+  (def- source-args ((text str)) -> (list str)
+    (let ((v (apply vec (car (parse-lisp text)))))
+      (collect-source (len v)
+        (lambda ((i i64)) -> str (let ((arg (at v i))) (str (if (pairp arg) (cadr arg) arg)))) nil)))
+
+  ;; Keep heterogeneous parser values at the read boundary, not in typed helper parameters.
+  (def- source-forms ((path str)) -> (list str) !fs-ro
+    (let ((v (apply vec (parse-lisp (read-file path)))))
+      (collect-source (len v) (lambda ((i i64)) -> str (str (at v i))) nil)))
+
+  ;; Pair every source argument with exactly one header slot; reject arity drift before invoking C.
+  (def- c-args ((args (list str)) (slots (list str)) (acc (list str))) -> str
+    (cond ((and (null args) (null slots)) (if (null acc) "void" (string-join (reverse acc) ", ")))
+          ((or (null args) (null slots)) (error "host extern argument count changed"))
+          (t (c-args (cdr args) (cdr slots) (cons (c-type (car args) (car slots)) acc)))))
+
+  ;; Derive function-pointer assertions from the actual host, including the two Alien-owned link leaves.
+  (def- host-prototypes ((forms (list str)) (slots (list (list str))) (count i64)
+                        (seen (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null forms)
+      (if (= (len seen) count) (reverse acc) (error "host extern coverage changed"))
+      (let ((f (car (parse-lisp (car forms)))))
+        (cond
+          ((and (pairp f) (equal (car f) 'def-) (member (cadr f) '(amev-header ammr-header)))
+           (let* ((body (nth (- (len f) 1) f)) (cf (nth 1 body))
+                  (name (if (equal (cadr f) 'amev-header) "am_amev_write_header" "am_ammr_write_header"))
+                  (decl (list 'extern-c (cadr f) name (nth 1 cf) '-> (nth 3 cf))))
+             (if (and (equal (car body) 'call-c-fn) (equal (car cf) 'c-fn))
+               (host-prototypes (cons (str decl) (cdr forms)) slots count seen acc) (error "edit codec call shape changed"))))
+          ((not (and (pairp f) (equal (car f) 'extern-c))) (host-prototypes (cdr forms) slots count seen acc))
+          (t (let ((name (nth 2 f)) (args (nth 3 f)) (ret (nth 5 f)))
+               (if (member name seen) (error (cat "duplicate host extern: " name)) nil)
+               (if (member name '("app_abi_slab_feed" "bench_abi_clock_id" "app_abi_amev_header" "app_abi_ammr_header"))
+                 (if (and (null args) (equal ret (if (equal name "bench_abi_clock_id") 'i64 'c-ptr)))
+                   (host-prototypes (cdr forms) slots count (cons name seen) acc)
+                   (error (cat "Alien link leaf prototype changed: " name)))
+                 (let* ((row (pointer-row name slots))
+                        (sig (cat (c-type (str ret) (cadr row)) " (*)(" (c-args (source-args (str args)) (cddr row) nil) ")")))
+                   (host-prototypes (cdr forms) slots count (cons name seen)
+                     (cons (list (cat "_Generic(&" name ", " sig ": 1, default: 0)") "== 1") acc))))))))))
+
+  ;; Check every host declaration and the report fields before linking the live-edit verifier.
+  (def check-edit ((cc str) (target str)) -> bool (!exec !io !fs-ro)
+    (check cc "am_runtime.h"
+      (append (envelopes) (wire) (clock-facts target)
+        (host-prototypes (source-forms "bench/touch/edit_reload_host.aln") (edit-slots) 17 nil nil)
+        '(("AmLiveReloadReport" "mode" "0" "4") ("AmLiveReloadReport" "was_full_reset" "12" "4")
+          ("sizeof(AmLiveReloadReport)" "== 16") ("sizeof(size_t)" "== 8") ("sizeof(clockid_t)" "== 4")
+          ("AM_RELOAD_FLAG_DIFF" "== 1") ("AM_RELOAD_MODE_SAME_SCHEMA" "== 0")
+          ("AM_PROFILE_UI_V1" "== 2") ("AM_Q4_UNIT" "== 16") ("AM_BC_MAX_BYTES" "== 4194304"))) nil))
+
+  ;; Compile the data-address leaf (C data imports deliberately do not claim IR verification).
+  (def slab-argv ((alien str) (target str) (obj str)) -> (list str)
+    (list alien "--allow-extern-c" "--hidden" "--target" target "-O2" "--file" "bench/touch/bench_abi_s.als" "--out-obj" obj))
+
+  ;; Compile a tiny Typed Alien-S leaf with a build-selected constant or symbol.
+  (def- scalar-obj ((alien str) (target str) (obj str) (symbol str) (ty str) (value i64)) -> bool (!fs !exec !io)
+    (let ((src (cat obj ".als")))
+      (write-file src (cat "(def " symbol " () -> " ty " (return " (str value) "))\n"))
+      (let ((r (sh/exec-cmd (list alien "--target" target "--hidden" "-O2" "--verify-ir" "--file" src "--out-obj" obj) "")))
+        (if (= (at r 0) 0) t
+          (progn (print-err (cat "[FAIL] Touch bench ABI leaf: " (at r 1) (at r 2))) nil)))))
+
+  ;; Keep clock selection out of the timed calls and use the same ID that the declaration gate checked.
+  (def clock-obj ((alien str) (target str) (obj str)) -> bool (!fs !exec !io)
+    (scalar-obj alien target obj "bench_abi_clock_id" "i64" (clock-id target)))
+
+  ;; VM-only binaries link this explicit fallback; AOT links must supply the real emitted getter.
+  (def no-aot-obj ((alien str) (target str) (obj str) (symbol str)) -> bool (!fs !exec !io)
+    (scalar-obj alien target obj symbol "c-ptr" 0)))

@@ -2,8 +2,8 @@
 ;;;
 ;;; Runs 1, 16 and 64 simultaneous slots in bursts of 20 ticks at 8333 us, reseeding before every
 ;;; burst so the slots stay active, and prints ns and us per frame with the share of the 8.333 ms
-;;; frame budget as JSON. The clock covers 20 ticks and their checksums and nothing else. The C file
-;;; of bench_abi.aln checks the record layouts; engine_stats.aln has the sorting and percentiles that
+;;; frame budget as JSON. The clock covers 20 ticks and their checksums and nothing else.
+;;; bench_abi.aln checks the header layouts and prototypes; engine_stats.aln has the sorting and percentiles that
 ;;; the engine benches share.
 ;;;
 ;;; Every tick crosses the C ABI inside the timed loop, and every number includes that.
@@ -24,7 +24,7 @@
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
-(extern-c c-clock-id "bench_abi_clock_id" () -> i32)
+(extern-c c-clock-id "bench_abi_clock_id" () -> i64)
 (extern-c c-init "am_anim_s_init" ((eng c-ptr) (eng-len i64)) -> i64)
 (extern-c c-tick "am_anim_s_tick" ((eng c-ptr) (eng-len i64) (dt i64) (out c-ptr) (out-len i64)) -> i64)
 (extern-c c-preset "am_anim_s_spring_preset" ((preset i64) (cfg c-ptr) (cfg-len i64)) -> i64)
@@ -42,7 +42,7 @@
   ((eng c-ptr) (eng-len i64) (id i64) (from c-ptr) (from-len i64) (to c-ptr) (to-len i64)
    (progress f64) (vel f64) (target f64) (cfg c-ptr) (cfg-len i64)) -> u32)
 
-;; Engine capacity and the sizes of the records, which the C file of bench_abi.aln checks.
+;; Engine capacity and record sizes, checked against the live headers by bench_abi.aln.
 (def- max-slots () -> i64 64)
 (def- engine-bytes () -> i64 7192)
 (def- out-bytes () -> i64 768)
