@@ -4,10 +4,10 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (export source run flags engine split gc-flag object-paths objects skip linker)
+  (export source run flags triple records engine split gc-flag object-paths objects skip linker)
 
   ;; Production paths and object naming follow the shared audit's convention.
-  (def source () -> str "ext/touch/core/am_reconcile_leaf_s.aln")
+  (def source () -> str "ext/touch/core/am_reconcile_leaf_s.als")
 
   ;; Demand exact statuses, including for negative tests. A crash is never a semantic kill.
   (def run ((argv (list str)) (want i64)) -> str !exec
@@ -20,6 +20,23 @@
   (def flags ((cc (list str)) (opt str) (dir str) (tgt str)) -> (list str)
     (append cc (list opt "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
           "-include" (cat dir "/am_reconcile_leaf_s_" tgt ".h"))))
+
+  ;; Clang's name for a target of the leaf.
+  (def triple ((tgt str)) -> str
+    (cond ((equal tgt "x86-64-linux") "x86_64-linux-gnu") ((equal tgt "aarch64-linux") "aarch64-linux-gnu")
+          ((equal tgt "x86-64-linux-android") "x86_64-linux-android28")
+          ((equal tgt "aarch64-linux-android") "aarch64-linux-android28")
+          ((equal tgt "aarch64-apple-ios") "arm64-apple-ios17.0")
+          ((equal tgt "aarch64-apple-ios-sim") "arm64-apple-ios17.0-simulator")
+          ((equal tgt "aarch64-apple-darwin") "arm64-apple-macos14.0") ((equal tgt "wasm32-none") "wasm32")
+          (t (error (cat "no triple for " tgt)))))
+
+  ;; What compiles the comparison of all records in `src` for a target, without libc, with the runtime in `core` and the
+  ;; emitted header `h`.
+  (def records ((cc (list str)) (tgt str) (core str) (h str) (src str)) -> (list str)
+    (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
+                     "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-ffreestanding" "-fsyntax-only" (cat "-I" core)
+                     "-include" h src)))
 
   ;; Production C around the AMBS leaves. Section GC drops the codec entry points that need other leaves.
   (def engine () -> (list str) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"))

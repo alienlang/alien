@@ -735,7 +735,7 @@
       "ext/touch/core/am_anim_abi.als"
       "ext/touch/core/am_codec_leaf_s.als"
       "ext/touch/core/am_layout_leaf_s.aln"
-      "ext/touch/core/am_reconcile_leaf_s.aln"
+      "ext/touch/core/am_reconcile_leaf_s.als"
       "ext/touch/core/am_vm_leaf_s.als"
       "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
@@ -885,6 +885,8 @@
       "tests/touch/leaf_s/reconcile_cases/oracles.aln"
       "tests/touch/leaf_s/reconcile_cases/checks.aln"
       "tests/touch/leaf_s/reconcile_cases/mutants.aln"
+      "tests/touch/leaf_s/reconcile_cases/mutant_table.aln"
+      "tests/touch/leaf_s/reconcile_cases/run_cases.aln"
       "tests/touch/leaf_s/ios_leaf_cases/mutants.aln"
       "tests/touch/leaf_s/ios_leaf_cases/host_checks.aln"
       "tests/touch/leaf_s/android_cases/reconciler_probe.als"
@@ -1839,7 +1841,7 @@
              ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
              (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                                     "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                                     "ext/touch/core/am_layout.c"
                                      "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c")
                                (append (core-leaf-objs dir) (ios-adapter dir))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))

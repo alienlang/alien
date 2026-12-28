@@ -46,6 +46,9 @@ int64_t am_core_s_turn_finish(IO, IO);
 int64_t am_core_s_scroll_candidate(IN, IN, int64_t, int64_t, int64_t);
 int64_t am_core_s_scroll_window(IN, IN, int64_t, int64_t, int64_t *);
 int64_t am_core_s_event_route(IN, IN, int64_t);
+int64_t am_rec_s_run(IO, uint32_t *);
+int64_t am_rec_s_window(IO, int64_t, int64_t, int64_t, int64_t);
+int64_t am_rec_s_header(IO, int64_t, int64_t, int64_t, int64_t, int64_t);
 #undef IN
 #undef IO
 #pragma GCC visibility pop
@@ -125,6 +128,38 @@ _Static_assert(AM_TURN_IDLE == 0 && AM_TURN_MEASURE == 1 && AM_TURN_PATCH == 2 &
                AM_EV_INSETS == 13 && AM_EV_KIND_MAX_WAVE3 == 14 && AM_EV_DEEP_LINK == 14 && AM_EV_LIFECYCLE == 19 &&
                AM_EV_FLAG_REQUEST_RESET == 1 && AM_EV_FLAG_QUARANTINE_ASYNC == 2 && AM_VIEW_SCROLL_VIEW == 8 &&
                AM_VIEW_LAZY_LIST == 9 && AM_TN_NEW_JUMP == 4, "runtime leaf constants");
+_Static_assert(_Alignof(AmTreeHdr) == 4 && _Alignof(AmTNode) == 8 && AT(AmTreeHdr, U32, magic, 0) &&
+               AT(AmTreeHdr, U32, measure_env_gen, 32) && AT(AmTreeHdr, I32, vp_w, 36) && AT(AmTreeHdr, I32, vp_h, 40) &&
+               AT(AmTreeHdr, I32, vp_safe_top, 44) && AT(AmTreeHdr, I32, vp_safe_bot, 48) &&
+               AT(AmTreeHdr, I32, display_scale, 52) && AT(AmTreeHdr, U32, env_off, 56) && AT(AmTreeHdr, U32, _pad, 60) &&
+               AT(AmTNode, uint16_t, base_ov, 76) && AT(AmTNode, uint16_t, max_ov, 78) &&
+               AT(AmTreeHdr, U32, next_node_id, 8) && AT(AmTreeHdr, U32, main_root, 12) &&
+               AT(AmTreeHdr, U32, present_count, 16) && AT(AmTreeHdr, U32, present_off, 20) &&
+               AT(AmTreeHdr, U32, back_bytes, 24) && AT(AmTreeHdr, U32, cap, 28) && AT(AmTNode, int64_t, key, 0) &&
+               AT(AmTNode, U32, parent, 12) && AT(AmTNode, U32, first_child, 16) && AT(AmTNode, U32, child_count, 20) &&
+               AT(AmTNode, U32, extra_off, 24) && AT(AmTNode, uint16_t, prop_count, 28) &&
+               AT(AmTNode, uint16_t, bind_count, 30) && AT(AmTNode, uint16_t, depth, 34) && AT(AmTNode, U32, field_id, 36) &&
+               AT(AmTNode, I32, x, 44) && AT(AmTNode, I32, y, 48) && AT(AmTNode, I32, w, 52) && AT(AmTNode, U32, text_rev, 60) &&
+               AT(AmTNode, U32, last_host_rev, 64) && AT(AmTNode, U32, first_idx, 80) && AT(AmTNode, U32, end_idx, 84) &&
+               AT(AmTNode, int64_t, content_h, 120) && AT(AmTNode, int64_t, req_jump_target, 128) &&
+               AT(AmTNode, U32, match, 140), "reconcile tree layout");
+_Static_assert(AT(AmTProp, uint16_t, prop_id, 0) && AT(AmTProp, uint8_t, is_str, 2) && AT(AmTProp, I32, i32, 4) &&
+               AT(AmTProp, U32, str_off, 8) && AT(AmTProp, U32, str_len, 12) && AT(AmTBind, uint8_t, ev_kind, 0) &&
+               AT(AmTBind, U32, handler_id, 4) && AT(AmTPresent, U32, screen_id, 0) && AT(AmTPresent, U32, root, 4) &&
+               AT(AmTPresent, uint8_t, pres_kind, 8) && AT(AmTPresent, uint16_t, title_len, 10) &&
+               AT(AmTPresent, U32, title_off, 12) && sizeof(AmStagedSv) == 16 && AT(AmStagedSv, U32, old_node_id, 0) &&
+               AT(AmStagedSv, int64_t, scroll_y, 8) && sizeof(AmStagedEdit) == 24 && AT(AmStagedEdit, U32, field_id, 0) &&
+               AT(AmStagedEdit, U32, old_node_id, 4) && AT(AmStagedEdit, U32, rev, 8) && AT(AmStagedEdit, AmVal, text, 16) &&
+               AT(AmObjHdr, U32, payload_len, 4), "reconcile record layouts");
+_Static_assert(AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_NATIVE == 12 && AM_PROP_TEXT_REV == 13 && AM_PROP_TEXT == 100 &&
+               AM_PROP_NATIVE_KIND == 108 && AM_TN_EMIT_TEXT == 1 && AM_TN_GEN_BUMP == 2 && AM_ERR_INVALID == -1 &&
+               AM_ERR_FUEL == -5 && AM_ERR_OOM == -7 && AM_ERR_FRAME_LIMIT == -8 && AM_ERR_DUP_KEY == -13 && AM_ERR_EPOCH_EXHAUSTED == -18 &&
+               AM_MAX_PATCH_OPS == 65536 && AM_MAX_WORK_UNITS <= UINT32_MAX && AM_MAGIC_AMBP == 0x50424D41U &&
+               AM_PROTO_VERSION == 1 && AMBP_FLAG_FULL_RESET == 1 && AM_AMBP_HDR_SIZE == 20 && AM_BP_CREATE == 1 &&
+               AM_BP_SET_ROOT == 2 && AM_BP_PRESENT_STACK == 3 && AM_BP_REMOVE_CHILD == 4 && AM_BP_DESTROY == 5 &&
+               AM_BP_MOVE_CHILD == 6 && AM_BP_INSERT_CHILD == 7 && AM_BP_SET_PROP_I32 == 8 && AM_BP_SET_PROP_STR == 9 &&
+               AM_BP_UNSET_PROP == 10 && AM_BP_BIND_EVENT == 11 && AM_BP_SET_FRAME == 12 && AM_BP_LIST_WINDOW == 13 &&
+               AM_BP_SCROLL_TO == 14 && AM_BP_SCROLL_RESTORE == 15, "reconcile constants");
 #undef TURN
 #undef APP
 #undef AT
@@ -603,6 +638,69 @@ static int turn_stage_patch(AmApp *app, uint32_t patch_len, AmPatchEnvelope *out
     out->committed_scroll_ack_count = t->scroll_ack_count; out->committed_scroll_acks = app->scroll_acks;
     return AM_STATUS_PATCH_PENDING;
 }
+
+/* The whole slab, which starts with the app. */
+#define AM_SLAB(app) (uint8_t *)(app), (int64_t)(app)->slab_bytes
+
+/* Write the header of an incremental patch, which slab tiers always have room for. */
+static void patch_header(AmApp *app, uint32_t epoch, uint32_t seq, uint32_t ops) {
+    (void)am_rec_s_header(AM_SLAB(app), app->patch_buf - (uint8_t *)app, 0, epoch, seq, ops);
+}
+
+/* The words of a run in am_reconcile_leaf_s.als, in the order of its Rec: what it reads, mostly byte offsets into the
+ * slab, then what it also hands back. The rest is its own. test_reconcile_leaf_s.aln compares every field of both. */
+typedef struct {
+    uint32_t base, old, fresh, mem, mem_end, patch, cap, scrolls, scrolls_end, views, views_end, edits, edits_end, staged, ui;
+    uint32_t work, epoch, next_epoch, seq, full, ops;
+    uint32_t inverse, table, mask, matched, moved, scrolling, order, list, listed, at, end, sink;
+} AmRec;
+#define WORD_OF(f, i) (offsetof(AmRec, f) == 4 * (i) && _Generic(((AmRec *)0)->f, uint32_t: 1, default: 0))
+_Static_assert(WORD_OF(base, 0) && WORD_OF(old, 1) && WORD_OF(fresh, 2) && WORD_OF(mem, 3) && WORD_OF(mem_end, 4) &&
+               WORD_OF(patch, 5) && WORD_OF(cap, 6) && WORD_OF(scrolls, 7) && WORD_OF(scrolls_end, 8) && WORD_OF(views, 9) &&
+               WORD_OF(views_end, 10) && WORD_OF(edits, 11) && WORD_OF(edits_end, 12) && WORD_OF(staged, 13) && WORD_OF(ui, 14) &&
+               WORD_OF(work, 15) && WORD_OF(epoch, 16) && WORD_OF(next_epoch, 17) && WORD_OF(seq, 18) && WORD_OF(full, 19) &&
+               WORD_OF(ops, 20) && WORD_OF(inverse, 21) && WORD_OF(table, 22) && WORD_OF(mask, 23) && WORD_OF(matched, 24) &&
+               WORD_OF(moved, 25) && WORD_OF(scrolling, 26) && WORD_OF(order, 27) && WORD_OF(list, 28) && WORD_OF(listed, 29) &&
+               WORD_OF(at, 30) && WORD_OF(end, 31) && WORD_OF(sink, 32) && sizeof(AmRec) == 4 * 33, "reconcile record");
+#undef WORD_OF
+
+/* Reconcile the staged tree with the committed one, or for `full` 2 recover the committed one. Returns the patch length. */
+static int reconcile(AmApp *app, uint32_t full) {
+    AmTurn *t = &app->turn;
+    AmRec r;
+#define POS(p) ((uint32_t)((const uint8_t *)(p) - (const uint8_t *)app))
+    r.base = (uint32_t)(uintptr_t)app;
+    r.old = full == 2U || t->has_old_tree ? POS(app->tree_buf[app->tree_active]) : 0U;
+    r.fresh = POS(app->tree_buf[1U - app->tree_active]);
+    r.mem = POS(app->scratch.base);
+    r.mem_end = r.mem + (uint32_t)app->scratch.cap;
+    r.patch = POS(app->patch_buf);
+    r.cap = app->cfg.patch_buf_bytes;
+    r.scrolls = POS(app->staged_scroll);
+    r.scrolls_end = r.scrolls + t->staged_scroll_count * (uint32_t)sizeof(AmStagedScroll);
+    r.views = POS(app->staged_sv);
+    r.views_end = r.views + t->staged_sv_count * (uint32_t)sizeof(AmStagedSv);
+    r.edits = POS(app->staged_edit);
+    r.edits_end = r.edits + t->staged_edit_count * (uint32_t)sizeof(AmStagedEdit);
+#undef POS
+    r.staged = t->staged_scroll_count + t->staged_sv_count + t->staged_edit_count;
+    r.ui = app->profile == AM_PROFILE_UI_V1;
+    int64_t work = app->ctx.work;
+    r.work = full == 2U || work > (int64_t)UINT32_MAX ? UINT32_MAX : work < 0 ? 0U : (uint32_t)work;
+    r.epoch = app->committed_view_epoch; r.next_epoch = app->next_view_epoch; r.seq = app->committed_frame_seq; r.full = full;
+    am_arena_reset(&app->scratch);
+    int rc = (int)am_rec_s_run(AM_SLAB(app), &r.base);
+    if (full != 2U) app->ctx.work = r.work;
+    if (rc == AM_ERR_FUEL) return am_ctx_fail(&app->ctx, rc);
+    if (rc < 0) return rc;
+    app->next_view_epoch = r.next_epoch;
+    t->staged_view_epoch = r.epoch; t->staged_frame_seq = r.seq; t->is_full_reset = r.full != 0U; t->tree_changed = true;
+    app->stats.last_patch_bytes = (uint32_t)rc; app->stats.last_patch_ops = r.ops;
+    return rc;
+}
+
+int am_reconcile_emit(AmApp *app) { return reconcile(app, app->turn.want_full_reset); }
+int am_reconcile_recovery(AmApp *app) { return reconcile(app, 2); }
 
 static int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     AmTurn *t = &app->turn;
@@ -1143,10 +1241,8 @@ static int step_quarantine(AmApp *app, AmPatchEnvelope *op) {
     am_turn_begin(app, AM_TK_QUARANTINE);
     (void)async_remove(&app->turn, r->kind, r->arg1_u);
     add_receipt(app, r);
-    AmPw w;
-    am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
-    am_pw_finish(&w, 0, app->committed_view_epoch, app->committed_frame_seq);
-    return turn_stage_patch(app, w.len, op);
+    patch_header(app, app->committed_view_epoch, app->committed_frame_seq, 0);
+    return turn_stage_patch(app, AM_AMBP_HDR_SIZE, op);
 }
 
 /* Intra-window LazyList & ScrollView 120 Hz scroll fast path: when an unbound
@@ -1170,15 +1266,15 @@ AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnv
     int64_t scroll[3];
     if (!am_core_s_scroll_window(AM_READ(o), AM_READ(ss), raw_y, is_sv, scroll)) return false;
     int64_t clamped = scroll[0];
-    AmPw w;
-    am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
+    uint32_t len = AM_AMBP_HDR_SIZE, ops = 0;
     if (!is_sv) {
         uint32_t next_gen = (uint32_t)scroll[1];
         if (clamped != o->eff_scroll || next_gen != o->scroll_gen) {
-            am_pw_list_window(&w, o->node_id, o->list_id, o->total_items, o->first_idx, o->end_idx,
-                              o->item_h, o->content_h, (int64_t)o->first_idx * o->item_h,
-                              clamped, next_gen, o->jump_seq);
-            if (w.overflow) return false;
+            len += 57U; ops = 1U;
+            if (app->cfg.patch_buf_bytes < len) return false;
+            app->patch_buf[AM_AMBP_HDR_SIZE] = AM_BP_LIST_WINDOW;
+            (void)am_rec_s_window(AM_SLAB(app), app->patch_buf - (uint8_t *)app + AM_AMBP_HDR_SIZE, (const uint8_t *)o - (uint8_t *)app,
+                                  clamped, next_gen);
         }
         ss->sample_seq = (uint32_t)scroll[2];
         ss->origin_gen = next_gen;
@@ -1187,12 +1283,12 @@ AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnv
     ss->scroll_y = clamped;
     t->fast_scroll_state = is_sv ? 3U : 2U;
     t->staged_frame_seq = app->committed_frame_seq + 1U;
-    am_pw_finish(&w, 0U, t->staged_view_epoch, t->staged_frame_seq);
+    patch_header(app, t->staged_view_epoch, t->staged_frame_seq, ops);
     t->tree_changed = true;
-    app->stats.last_patch_bytes = w.len;
-    app->stats.last_patch_ops = w.ops;
+    app->stats.last_patch_bytes = len;
+    app->stats.last_patch_ops = ops;
     am_arena_reset(&app->frame);
-    *out_rc = turn_stage_patch(app, w.len, op);
+    *out_rc = turn_stage_patch(app, len, op);
     return true;
 }
 

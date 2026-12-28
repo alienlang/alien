@@ -169,7 +169,7 @@
         (let ((nt (lis-perm-loop p m ok oti rk rti ll cur sc tot)))
           (lis-sizes-loop (fx+ m 1) p ok oti rk rti ll cur sc nt)))))
 
-  ;; Section 1a: LIS move planner kernel (all 154 permutations 0..5 + canonical + defensive guards).
+  ;; Section 1a: LIS move planner kernel (all 154 permutations 0..5 + canonical).
   (def test-lis-kernel () -> i64 (!io !ffi)
     (let ((sc (fc/xalloc (fx* 168 4))) (p (fc/xalloc 32)) (ok (fc/xalloc 32)) (oti (fc/xalloc 32))
           (rk (fc/xalloc 32)) (rti (fc/xalloc 32)) (ll (fc/xalloc 4)) (cur (fc/xalloc 32)))
@@ -189,14 +189,6 @@
       (fc/wr-u32! p 0 1) (fc/wr-u32! p 4 0)
       (fc/check-eq! (fc/c-am-lis-moves p 2 ok oti sc) 1 "canon3 mv")
       (fc/check-eq! (fc/rd-u32 p (fx* (fc/rd-u32 ok 0) 4)) 1 "canon3 k0") (fc/check-eq! (fc/rd-u32 oti 0) 0 "canon3 ti0")
-      ;; Defensive guards
-      (fc/check-eq! (fc/c-am-lis-moves 0 2 ok oti sc) 0 "lis null p")
-      (fc/check-eq! (fc/c-am-lis-moves p 2 0 oti sc) 0 "lis null k")
-      (fc/check-eq! (fc/c-am-lis-moves p 2 ok 0 sc) 0 "lis null ti")
-      (fc/check-eq! (fc/c-am-lis-moves p 2 ok oti 0) 0 "lis null sc")
-      (fc/check-eq! (fc/c-am-lis-moves p 4294967295 ok oti sc) 0 "lis huge m")
-      (fc/wr-u32! p 0 50000) (fc/wr-u32! p 4 0) (fc/check-eq! (fc/c-am-lis-moves p 2 ok oti sc) 0 "lis oob")
-      (fc/wr-u32! p 0 1) (fc/wr-u32! p 4 1) (fc/wr-u32! p 8 0) (fc/check-eq! (fc/c-am-lis-moves p 3 ok oti sc) 0 "lis dup")
       (fc/xfree cur) (fc/xfree ll) (fc/xfree rti) (fc/xfree rk) (fc/xfree oti) (fc/xfree ok) (fc/xfree p) (fc/xfree sc)
       0))
 

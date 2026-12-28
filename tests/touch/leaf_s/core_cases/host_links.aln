@@ -46,7 +46,7 @@
   ;; Compile the hidden layout and reconciliation leaves.
   (def build-layout-leaf ((root str) (wd str) (htgt str)) -> i64 (!io !exec)
     (let ((x (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
-                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.aln")
+                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.als")
                                 "--out-obj" (rec-obj wd)) "")))
       (if (not (fx= (at x 0) 0)) (error (cat "reconcile leaf: " (at x 2)))))
     (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
@@ -82,7 +82,7 @@
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
            (core (append (list "ext/touch/core/am_ambp_stream.c"
                                "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                               "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                               "ext/touch/core/am_runtime.c"
                                "ext/touch/core/am_vm.c")
                          (if with-reload (list "ext/touch/core/am_reload.c") nil)))
            (cpaths (join-paths root core))
@@ -148,7 +148,6 @@
                                           caller (sh/path-join root "ext/touch/core/am_runtime.c")
                                           (sh/path-join root "ext/touch/core/am_codec.c")
                                           (sh/path-join root "ext/touch/core/am_layout.c")
-                                          (sh/path-join root "ext/touch/core/am_reconcile.c")
                                           (sh/path-join root "ext/touch/core/am_vm.c")
                                           lib-a "-o" bin) "")
                        r-ar))

@@ -600,17 +600,19 @@
     (check-stages! env (make-Turn "toggle" 0 code 0 ev) -1)
     (fc/ev-free ev)))
 
-;; Scratch that reconcile cannot do without in the step to the mixed order, when it walks the tree instead of keeping
-;; its preorder: a match link per old node and one more, the index of one lazy list, and the move plan of eleven old
-;; and eleven new cells (one rank per old cell and one more, 14 words per new one, eight words).
-(def- least-scratch ((app int)) -> i64 !ffi
-  (let ((old (abi-field "AmTreeHdr" "node_count" (tree app (active-tree app)))))
-    (fx+ (fxand (fx+ (fx* 4 (fx+ old 1)) 7) -8) (fx+ 32 (fx* 4 (fx+ 12 (fx+ (fx* 14 11) 8)))))))
+;; Scratch that reconcile needs to turn `old` nodes into `new` with `slots` hash slots, when it plans moves from `had`
+;; children to `has`, or none if both are 0: the sink of an op, a link per old node and one more, the slots and two words,
+;; two words per new node, and for the plan a rank per old child, six words per new one and four words. Blocks are
+;; rounded up to 8 bytes.
+(def- least-scratch ((old i64) (new i64) (slots i64) (had i64) (has i64)) -> i64
+  (fx+ (fx+ (fx+ 64 (words8 (fx+ old 1))) (fx+ (words8 (fx+ slots 2)) (fx* 2 (words8 new))))
+       (if (fx= has 0) 0 (words8 (fx+ had (fx+ 4 (fx* 6 has)))))))
+(def- words8 ((n i64)) -> i64 (fxand (fx+ (fx* 4 n) 7) -8))
 
 ;; Layout and reconcile of a staged step again, with the scratch shrunk only for reconcile, which needs less than
 ;; layout when the tree buffer is mostly empty. Kept apart, each of its allocations can be the one that fails. The
-;; first success needs exactly `least` bytes, unless that is -1. With more scratch reconcile keeps its preorder, so
-;; every limit up to 4 KiB has to succeed too.
+;; first success needs exactly `least` bytes, unless that is -1, and every limit from there up to 4 KiB has to succeed
+;; too.
 (def- check-stages! ((env Env) (tn Turn) (least i64)) -> i64 (!io !ffi)
   (let* ((app (Env-app env)) (l (nth 1 (arena-limits app nil))) (epoch (abi-field "AmApp" "next_view_epoch" app))
          (at (edge-pos env)))
@@ -655,8 +657,7 @@
       (need! env (fx= (limited-stage! env l v) 0) (cat (Turn-name tn) " reconcile fails again with scratch " (str v)))
       (replay-good env tn l (fx+ i 1) end))))
 
-;; Reconcile of the small app after a tap: a match link per old node and one more, then for matching seven children to
-;; eight a table of 16 slots and a pair for each new child.
+;; Reconcile of the small app after a tap, which adds a child to seven that keep their order.
 (def- check-small! ((env Env) (dir str)) -> i64 (!io !ffi)
   (let* ((code (module-of dir "small")) (app (Env-app env)) (vp (viewport!)))
     (fresh! env)
@@ -666,7 +667,7 @@
       (fc/ev-sync! ev app 0)
       (fc/ev-ui! ev 2 (node-id env 1 1) 1 0 0 (fc/c-am-ve app))
       (check-turn! env tap (list (nth 1 (turn-limits app))))
-      (check-stages! env tap (fx+ 40 (fx+ (fx* 4 16) (fx* 8 8))))
+      (check-stages! env tap (least-scratch 8 9 64 0 0))
       (fc/ev-free ev))
     (fc/ev-free vp)
     (fc/xfree (car code))))
@@ -734,7 +735,8 @@
       (check-turn! env step
         (cons (field-limit app "effects" (abi-off "AmSlabConfig" "effect_buf_bytes") (abi-field "AmApp" "effect_buf" app) 1 16 1 -7)
               (turn-limits app)))
-      (check-stages! env step (least-scratch app))
+      ;; The mixed order keeps eleven cells and adds a sheet.
+      (check-stages! env step (least-scratch 31 33 128 11 11))
       (check-turn! env (make-Turn "recovery" 3 code 0 0) (list (nth 1 (arena-limits app nil)) (patch-limit app -8)))
       (need! env (fx= (run-turn env step) 2) "steps for good")
       (commit! env)

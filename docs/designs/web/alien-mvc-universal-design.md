@@ -10,7 +10,7 @@
 Alien ships four independent stacks on `origin/main`:
 
 1. **Web MVC (`lib/mvc/*`, 18 modules + `lib/web/*` + `lib/db/*`)**: `defschema`, `defmodel`, `defview` (`SafeHtmlBuilder`), `defroutes`, `defcontroller`, `MvcRepo` (`DiskDb` MVCC), `StreamBroker` (SSE `event: mvc-op` DOM patches), `defjob`, `defapp`; 128 theorems in `bench/verify/mvc/AlienMvcSafety.lean` (Lean 4.36.0, `0 sorry`).
-2. **AlienTouch + Web PWA (`lib/touch/*`, `ext/touch/{core,ios,android,web}/`)**: C11 engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`), AOT C11, ARM64, `alien_mobile_vm.wasm`, frozen `AM_PROFILE_UI_V1 = 2`; `lib/touch/runtime_mods/mvc.aln` shares `mvc.{core,changeset,schema}` (`deftouch-view`).
+2. **AlienTouch + Web PWA (`lib/touch/*`, `ext/touch/{core,ios,android,web}/`)**: C11 engine (`am_vm`, `am_layout`, `am_codec`, `am_runtime`) with a Typed Alien-S reconciler (`am_reconcile_leaf_s`), AOT C11, ARM64, `alien_mobile_vm.wasm`, frozen `AM_PROFILE_UI_V1 = 2`; `lib/touch/runtime_mods/mvc.aln` shares `mvc.{core,changeset,schema}` (`deftouch-view`).
 3. **AlienOS (`lib/os*.aln`, `examples/alien_os/`)**: capability-actor microkernel; `--caps none` `OsProg` apps get `DirCap`, `FileCap`, `TxCap`, `RxCap`, `ClockCap`, `ConsoleCap` and move frames via `os-send-move` (`ERR_MOVED`).
 4. **AlienBrowser (`lib/browser/*`, `lib/web/aml.aln`)**: 20-domain browser on AlienOS; dual-serve AML (`web-negotiate-aml`, sealed `SafeAml` + `SafeHtml` fallback) and a validated `DisplayList` + `HitEntry` rasterizer (`lib/browser/paint.aln` over `raster`, `ttf`).
 

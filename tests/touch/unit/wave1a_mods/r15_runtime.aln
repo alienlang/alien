@@ -42,7 +42,7 @@
            (p0 (must-step (app/app-init spec) b0 "r15 boot"))
            (rt1 (must-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r15 boot commit"))
            ;; Host submits "hello" at rev 2 and the app keeps it: the host already
-           ;; shows that text, so no TEXT/TEXT_REV re-emit (am_reconcile.c parity).
+           ;; shows that text, so no TEXT/TEXT_REV re-emit (am_reconcile_leaf_s.als parity).
            (ev-txt (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 2 0 2 0 1 0 0 "hello"))
            (p1 (must-step rt1 (sync-batch rt1 0 ev-txt) "r15 text step"))
            (ops1 (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr p1))))

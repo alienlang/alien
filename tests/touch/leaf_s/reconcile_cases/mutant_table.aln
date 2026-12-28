@@ -1,0 +1,553 @@
+;;; Production mutants of the reconcile leaf for test_reconcile_leaf_s.aln: the exact exit status, the text to
+;;; replace, which occurs once, and its replacement.
+(module reconcile_cases.mutant_table
+  (export run-mutants ambs-feed-mutants ambs-gate-mutants record-faults)
+
+  ;; Production substitutions carry the exact first failing check, not just an arbitrary nonzero exit.
+  (def- mu ((code i64) (before str) (after str)) -> (tuple i64 str str) (vec code before after))
+
+  ;; Faults in the layout of one side: the file under ext/touch/core, a text that occurs once, its replacement, and the
+  ;; pin that must fail.
+  (def record-faults () -> (list (tuple str str str str))
+    (let ((leaf "am_reconcile_leaf_s.als") (h "am_runtime.h") (c "am_runtime.c") (ambs "am_ambp_stream.h"))
+      (list (vec leaf "(env_at u32) (pad u32)" "(pad u32) (env_at u32)" "AmTreeHdr.env_off is not tree.env_at")
+            (vec leaf "(scale i32)" "(scale u32)" "AmTreeHdr.display_scale is not tree.scale")
+            (vec leaf "(over u32) (from u32)" "(from u32) (over u32)" "AmTNode.base_ov is not node.over")
+            (vec leaf "(link u32))" "(link u16))" "AmTNode.match is not node.link")
+            (vec leaf "(at u8) (end u8)" "(end u8) (at u8)" "AmRec.end is not rec.end")
+            (vec leaf "(sink u8))" "(sink u16))" "AmRec.sink is not rec.sink")
+            (vec leaf "(aborted u8)\n  (full_reset u8)" "(full_reset u8)\n  (aborted u8)"
+                 "AmAmbpStreamReader.aborted is not ambsreader.aborted")
+            (vec leaf "(applied_epoch u32)\n  (applied_seq u32)" "(applied_seq u32)\n  (applied_epoch u32)"
+                 "AmAmbsHostGate.applied_seq is not ambsgate.applied_seq")
+            (vec h "vp_safe_top, vp_safe_bot" "vp_safe_bot, vp_safe_top" "AmTreeHdr.vp_safe_bot is not tree.safe_bot")
+            (vec h "uint16_t base_ov;\n    uint16_t max_ov;" "uint16_t max_ov;\n    uint16_t base_ov;"
+                 "AmTNode.max_ov is not node.over")
+            (vec h "uint32_t match; " "uint16_t match; " "AmTNode.match is not node.link")
+            (vec c "order, list, listed, at" "list, order, listed, at" "AmRec.order is not rec.order")
+            (vec c "listed, at, end, sink;" "listed, at, end, sink, more;" "AmRec")
+            (vec ambs "uint8_t  aborted;\n    uint8_t  full_reset;" "uint8_t  full_reset;\n    uint8_t  aborted;"
+                 "AmAmbpStreamReader.full_reset is not ambsreader.full_reset")
+            (vec ambs "applied_epoch;\n    uint32_t           applied_seq;"
+                 "applied_seq;\n    uint32_t           applied_epoch;"
+                 "AmAmbsHostGate.applied_epoch is not ambsgate.applied_epoch"))))
+
+  ;; Plans of moves, comparison, matching, traversal, settling, ops, order and budgets of am_rec_s_run. The status is
+  ;; the check of run_cases.aln that fails.
+  (def run-mutants () -> (list (tuple i64 str str))
+    (append (match-mutants) (state-mutants) (patch-mutants) (order-mutants)))
+  (def- match-mutants () -> (list (tuple i64 str str))
+    (list (mu 8 "(< (load-u32 m (+ tree (* mid 4))) x)"
+            "(> (load-u32 m (+ tree (* mid 4))) x)")
+          (mu 8 "(set! lo (+ mid 1)) (set! hi mid)"
+            "(set! lo (+ mid 1)) (set! hi lo)")
+          (mu 8 "(put-u32! m (+ tree (* lo 4)) x)"
+            "(put-u32! m (+ tree (* lo 4)) k)")
+          (mu 8 "(put-u32! m (+ length k) (bit-and lo 0xffffffff))"
+            "(put-u32! m (+ length k) 0)")
+          (mu 8 "(call-leaf clear m tree (bit-and (+ wide 11) -8))"
+            "(call-leaf clear m tree 0)")
+          (mu 8 "(index i64 anchor)"
+            "(index i64 n)")
+          (mu 8 "(if (= (load-u32 m (+ length k)) (- runs 1))"
+            "(if (= (load-u32 m (+ length k)) 0)")
+          (mu 8 "(progn (set! anchor (- i 1)) (set! runs (- runs 1)))"
+            "(progn (set! anchor i) (set! runs (- runs 1)))")
+          (mu 8 "(while (<= i n)\n              (put-u32!"
+            "(while (< i n)\n              (put-u32!")
+          (mu 8 "(set! i (+ i (bit-and i (- 0 i))))"
+            "(set! i (+ i i))")
+          (mu 8 "(set! index (- index (load-u32 m (+ tree (* i 4)))))"
+            "(set! index (- index 1))")
+          (mu 8 "(set! i (bit-and i (- i 1)))"
+            "(set! i (- i 1))")
+          (mu 8 "(call-leaf set m out (shr k 2))"
+            "(call-leaf set m out 0)")
+          (mu 1 "(if (!= n k) (return 0))"
+            "(if (= n 77) (return 0))")
+          (mu 1 "(if (!= (at m (+ a n)) (at m (+ b n))) (return 0))"
+            "(if (> (at m (+ a n)) (at m (+ b n))) (return 0))")
+          (mu 7 "(return (if (< left 0) -5 0))"
+            "(return (if (<= left 0) -5 0))")
+          (mu 7 "(if (< left 0) 0 left)"
+            "(if (< left 0) 1 left)")
+          (mu 1 "(return (if (= a b) 1 0))"
+            "(return 1)")
+          (mu 1 "(!= (field-get Node key x 0) (field-get Node key y 0))"
+            "(!= 0 0)")
+          (mu 1 "(!= (at x 32) (at y 32))"
+            "(!= 0 0)")
+          (mu 1 "(!= (load-u64 x 36) (load-u64 y 36))"
+            "(!= 0 0)")
+          (mu 1 "(!= (load-u64 x 36) (load-u64 y 36))"
+            "(!= (load-u32 x 40) (load-u32 y 40))")
+          (mu 1 "(!= (load-u64 x 36) (load-u64 y 36))"
+            "(!= (load-u32 x 36) (load-u32 y 36))")
+          (mu 1 "(field-put! Node link x 0 link)"
+            "(field-put! Node link x 0 1)")
+          (mu 1 "(= (at k 32) kind)"
+            "(= kind kind)")
+          (mu 1 "(= (load-u64 k 36) ids)"
+            "(= ids ids)")
+          (mu 1 "(!= (bit-and v 2) 0)"
+            "(!= v 0)")
+          (mu 1 "(= (field-get Node key k 0) key)"
+            "(= key key)")
+          (mu 1 "(= (field-get Node parent k 0) fam)"
+            "(= fam fam)")
+          (mu 1 "(key i64 (if (= fam 0) 0 (field-get Node key n 0)))"
+            "(key i64 (field-get Node key n 0))")
+          (mu 1 "(links i64 (+ fresh 60))"
+            "(links i64 (+ fresh 204))")
+          (mu 1 "(if (= (call-leaf get m i) (call-leaf get m j))"
+            "(if (<= (call-leaf get m i) (call-leaf get m j))")
+          (mu 1 "(call-leaf set m (+ links (* (call-leaf get m (+ i 4)) 144)) (call-leaf get m (+ j 4)))"
+            "(call-leaf set m (+ links (* (call-leaf get m (+ i 4)) 144)) 0)")
+          (mu 1 "(call-leaf probe m r a fam 1)"
+            "(call-leaf probe m r a fam 2)")
+          (mu 1 "(if (!= p 0) (return p))"
+            "(if (< p 0) (return p))")
+          (mu 1 "(if (!= p 0) (call-leaf set m (+ p 140) link))"
+            "(if (!= p 0) (call-leaf set m (+ p 140) (- link 1)))")
+          (mu 1 "(while (< link last)"
+            "(while (< (+ link 1) last)")
+          (mu 4 "(work i64 (* n 3))"
+            "(work i64 (* n 2))")
+          (mu 1 "(if (= (bit-and kind 254) 8)\n            (ptr-put-u32! r (offsetof Rec scrolling)"
+            "(if (= kind 8)\n            (ptr-put-u32! r (offsetof Rec scrolling)")
+          (mu 1 "(if (= (bit-and kind 254) 8)\n            (ptr-put-u32! r (offsetof Rec scrolling)"
+            "(if (= kind 9)\n            (ptr-put-u32! r (offsetof Rec scrolling)")
+          (mu 1 "(call-leaf probe m r p 0 2)"
+            "(call-leaf probe m r p 0 1)")
+          (mu 1 "(if (= (field-get Node parent f 0) 0)\n              (if (= (call-leaf pair"
+            "(if (= (field-get Node parent f 0) 1)\n              (if (= (call-leaf pair")
+          (mu 1 "(if (= kind 12)"
+            "(if (= kind 13)")
+          (mu 4 "(set! work (+ work c))"
+            "(set! work (+ work 1))")
+          (mu 4 "(if (!= oc 0) (set! work (+ work (+ c oc))))"
+            "(set! work (+ work (+ c oc)))")
+          (mu 4 "(if (!= oc 0) (set! work (+ work (+ c oc))))"
+            "(if (!= oc 0) (set! work (+ work c)))")
+          (mu 1 "(if (< oc c) oc c)"
+            "c")
+          (mu 1 "(if (< next c)"
+            "(if (< (+ next 1) c)")
+          (mu 1 "(ptr-put-u32! r (offsetof Rec moved) 1)"
+            "(ptr-put-u32! r (offsetof Rec moved) 0)")
+          (mu 1 "(if (= post 0) (progn (call-leaf set m at i) (set! at (+ at 4))))"
+            "(if (>= post 0) (progn (call-leaf set m at i) (set! at (+ at 4))))")
+          (mu 3 "(progn (if (= lo 0) (call-leaf set m slot hi)) (return 0))"
+            "(return 0)")
+          (mu 2 "(if (= (call-leaf get m v) key) (return v))"
+            "(return v)")
+          (mu 3 "(if (and (!= lo 0) (>= v lo) (< v hi))"
+            "(if (and (!= lo 0) (>= v lo))")
+          (mu 2 "(if (and (!= lo 0) (>= v lo) (< v hi))"
+            "(if (and (!= lo 0) (< v hi))")
+          (mu 3 "(if (= old 0) 0 (field-get Node link f 0))"
+            "(field-get Node link f 0)")
+          (mu 1 "(field-put! Node link f 0 link)\n"
+            "(if (!= link 0) (field-put! Node link f 0 link))\n")
+          (mu 16 "(if (< n 0) 0 n)"
+            "n")
+          (mu 16 "(or (!= up 0) (!= at (+ out (* n 4))))"
+            "(!= up 0)")
+          (mu 17 "(or (!= up 0) (!= at (+ out (* n 4))))"
+            "(!= at (+ out (* n 4)))")
+          (mu 17 "(if (!= (load-u32 m p) up) (return -1))"
+            "(if (!= (load-u32 m p) up) (return -7))")
+          (mu 17 "(call-leaf get m (+ p 8))) i) (return -1))"
+            "(call-leaf get m (+ p 8))) i) (set! up up))")
+          (mu 17 " (!= (field-get Node parent x 0) fam)"
+            "")
+          (mu 17 "(set! left (- left c))"
+            "(set! left n)")
+          (mu 17 "(> (+ (field-get Node first f 0) c) n)"
+            "(> (+ (field-get Node first f 0) c) (+ n 1))")
+          (mu 17 "(if (>= (field-get Node parent f 0) i) (return -1))"
+            "(if (> (field-get Node parent f 0) i) (return -1))")
+          (mu 2 "  (while (> end a)\n    (set! end (- end step))\n    (let ((key i64 (call-leaf get m end)))\n      (if (!= key 0) (call-leaf seek m r key 0 end))))"
+            "  (while (> end a)\n    (let ((key i64 (call-leaf get m a)))\n      (if (!= key 0) (call-leaf seek m r key 0 a)))\n    (set! a (+ a step)))")))
+  (def- state-mutants () -> (list (tuple i64 str str))
+    (list (mu 3 "(set! host (call-leaf get m (+ o 64)))"
+            "(set! host 0)")
+          (mu 3 "(set! last (call-leaf get m (+ o 60)))"
+            "(set! last 0)")
+          (mu 2 "(if (= (call-leaf get m (- e 4)) (call-leaf get m (+ p 36)))"
+            "(if (= 0 0)")
+          (mu 2 "(set! host (call-leaf get m (+ e 4)))"
+            "(set! host 0)")
+          (mu 1 "(set! size (call-leaf get m (- shown 4)))"
+            "(set! size 0)")
+          (mu 3 "(- 256 (shl same 8))"
+            "(shl same 8)")
+          (mu 2 "(+ (if (> host last) host last) (if (= o 0) 0 1))"
+            "(+ last (if (= o 0) 0 1))")
+          (mu 2 "(if (= o 0) 0 1)) 1)"
+            "(if (= o 0) 0 1)) 0)")
+          (mu 2 "(if (!= rev 0) (call-leaf set m (+ rev 4) last))"
+            "(if (< rev 0) (call-leaf set m (+ rev 4) last))")
+          (mu 2 "(call-leaf set-text m r p (if (= full 0) o 0))"
+            "(call-leaf set-text m r p o)")
+          (mu 2 "(set! gen (call-leaf get m (+ a 48)))"
+            "(set! gen 0)")
+          (mu 3 "(set! y (call-leaf get m (+ a 52)))"
+            "(set! y 0)")
+          (mu 2 "(if (= o 0) (set! look 512))"
+            "(if (= o 1) (set! look 512))")
+          (mu 3 "(if (!= a 0) (set! y (call-leaf get m (+ a 20))))"
+            "(if (= a 1) (set! y (call-leaf get m (+ a 20))))")
+          (mu 3 "(progn (set! gen (+ gen 1)) (set! y 0))"
+            "(set! gen (+ gen 1))")
+          (mu 1 "(return (if (>= gen 0xffffff00) 1 0))"
+            "(return (if (> gen 0xffffff00) 1 0))")
+          (mu 3 "(set! gen (call-leaf get m (+ o 96)))"
+            "(set! gen 0)")
+          (mu 3 "(load-u64 m (if (= a 0) (+ o 104) (+ a 8)))"
+            "(load-u64 m (+ o 104))")
+          (mu 1 "(set! look (bit-and look 0xfffffbff))"
+            "(set! look (bit-and look 0xffffffff))")
+          (mu 1 "(> (field-get Node jump_seq n 0) gen)"
+            "(>= (field-get Node jump_seq n 0) gen)")
+          (mu 1 "(set! look (bit-or look 1024))"
+            "(set! look (bit-or look 0))")
+          (mu 3 "(if (< max 0) (set! max 0))"
+            "(if (< max -9999) (set! max 0))")
+          (mu 3 "(if (> y max) (set! y max))"
+            "(if (> y max) (set! y (- max 1)))")
+          (mu 2 "(if (< y 0) 0 y)"
+            "(if (< y 1) 1 y)")
+          (mu 1 "(if (> end last) (progn"
+            "(if (>= end last) (progn")
+          (mu 5 "(if (> end last) (progn"
+            "(if (> (- end 1) last) (progn")
+          (mu 1 "(!= (load-u64 n 44) (load-u64 k 44))"
+            "(!= 0 0)")
+          (mu 1 "(!= (load-u64 n 52) (load-u64 k 52))"
+            "(!= 0 0)")
+          (mu 1 "(!= (field-get Node counts n 0) (field-get Node counts k 0))"
+            "(!= 0 0)")
+          (mu 1 "(if (!= (bit-and (bit-xor w (load-u64 m b)) 0xffffffff) 0) (return 0))"
+            "(if (!= 0 0) (return 0))")
+          (mu 1 "(if (= (call-leaf same-text m r b a) 0) (return 0))"
+            "(if (!= 0 0) (return 0))")
+          (mu 1 "(if (!= w (load-u64 m b)) (return 0))"
+            "(if (!= 0 0) (return 0))")
+          (mu 1 "(!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (ptr-load-u32 r (offsetof Rec matched)) n)"
+            "(!= (ptr-load-u32 r (offsetof Rec matched)) n)")
+          (mu 1 "(!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (ptr-load-u32 r (offsetof Rec matched)) n)"
+            "(!= (ptr-load-u32 r (offsetof Rec moved)) 0)")
+          (mu 14 "(if (>= last 0xffffff00)"
+            "(if (> last 0xffffff01)")
+          (mu 16 "(set! q (ptr-load-u32 r (offsetof Rec sink))) (set! end (+ last 1))"
+            "(set! q (ptr-load-u32 r (offsetof Rec sink)))")
+          (mu 5 "(if (> n 2) (put-u32! m (+ q 1)"
+            "(if (> n 1) (put-u32! m (+ q 1)")))
+  (def- patch-mutants () -> (list (tuple i64 str str))
+    (list (mu 3 "(bit-and kind 0xfffff9ff)"
+            "(bit-and kind 0xfffffbff)")
+          (mu 3 "(bit-and kind 0xfffff9ff)"
+            "(bit-and kind 0xfffffdff)")
+          (mu 3 "(if (= full 2)\n          (progn (field-put! Node link f 0 0)"
+            "(if (= full 2)\n          (progn (field-put! Node link f 0 1)")
+          (mu 2 "(put! m (+ (call-leaf op m r 6 1 id) 5) kind)"
+            "(put! m (+ (call-leaf op m r 6 1 id) 5) 0)")
+          (mu 2 "(and (= kind 8) (!= full 2))"
+            "(= kind 8)")
+          (mu 2 "(and (= kind 8) (!= full 2))"
+            "(and (= kind 8) (= full 0))")
+          (mu 1 "(or (!= full 0) (= o 0) (= kind 8) (= kind 9))"
+            "(or (!= full 0) (= o 0) (= kind 8))")
+          (mu 1 "(or (!= full 0) (= o 0) (= kind 8) (= kind 9))"
+            "(or (!= full 0) (= o 0) (= kind 9))")
+          (mu 2 "(put-u32! m (+ fresh 8) (bit-and next 0xffffffff))"
+            "(put-u32! m (+ fresh 8) 256)")
+          (mu 1 "(return (if (>= next 0xffffff00) 1 spent))"
+            "(return spent)")
+          (mu 1 "(return (if (>= next 0xffffff00) 1 spent))"
+            "(return (if (>= next 0xffffff00) 1 0))")
+          (mu 2 "(call-leaf set m i (call-leaf get m (+ rank (* (- (- link 1) first) 4))))"
+            "(call-leaf set m i (- (- link 1) first))")
+          (mu 2 "(shl (call-leaf get m (+ i k)) 32)"
+            "0")
+          (mu 2 "(set! shift (+ shift bits))"
+            "(set! shift (+ shift (+ bits 1)))")
+          (mu 2 "(while (!= (shr top shift) 0)"
+            "(while (!= (shr top (+ shift 4)) 0)")
+          (mu 1 "(if (or (= step 8) (= (shr w 16) 0))"
+            "(if (or (= step 8) (= (shr w 16) 1))")
+          (mu 1 "(call-leaf op m r (+ n 9) 9 id)"
+            "(call-leaf op m r (+ n 8) 9 id)")
+          (mu 2 "(bit-or (bit-and w 65535) (shl n 16))"
+            "(bit-and w 65535)")
+          (mu 1 "(set! go (- 1 (call-leaf same-text m r b a)))"
+            "(set! go 1)")
+          (mu 1 "(if (= (call-leaf get m (+ a 4)) (call-leaf get m (+ b 4))) (set! go 0))"
+            "(set! go 0)")
+          (mu 1 "(or (= key 100) (= key 13))"
+            "(= key 100)")
+          (mu 1 "(or (= key 100) (= key 13))"
+            "(= key 13)")
+          (mu 1 "(if (and (= own 2) (<= u v)) 1 0)"
+            "(if (<= u v) 1 0)")
+          (mu 1 "(if (= step 16) 7 10)"
+            "(if (= step 16) 8 10)")
+          (mu 1 "(if (<= u v) (set! a (+ a step)))"
+            "(if (< u v) (set! a (+ a step)))")
+          (mu 1 "(if (= (bit-and look 255) 6) (+ (bit-and (shr look 8) 1) 1) 0)"
+            "(+ (bit-and (shr look 8) 1) 1)")
+          (mu 1 "(call-leaf put m r id a (if (< a end) 16 8))"
+            "(call-leaf put m r id a 16)")
+          (mu 2 "(words i64 0xffa55a4542)"
+            "(words i64 0xffa55a4541)")
+          (mu 2 "(call-leaf set m w start)"
+            "(call-leaf set m w 0)")
+          (mu 9 "(sar start 32)"
+            "0")
+          (mu 9 "(sar y 32)"
+            "0")
+          (mu 2 "(bit-or (shr id 16) (shl key 16))"
+            "(shl key 16)")
+          (mu 1 "(if (and (< i n) (= (load-u32 m"
+            "(if (and (< i (- n 1)) (= (load-u32 m")
+          (mu 1 "(set! from 0x3bfedeb16ad251)"
+            "(set! from 0x1dff6f58b5692)")
+          (mu 2 "(if (!= (bit-and look 1024) 0) (set! tag 14))"
+            "(if (!= (bit-and look 1024) 0) (set! tag 15))")
+          (mu 1 "(if (= (bit-and look 255) 8) 15 0)"
+            "15")
+          (mu 1 "(if (= (bit-and look 255) 8) 15 0)"
+            "tag")
+          (mu 1 "(call-leaf op m r 2 3 0)"
+            "(call-leaf op m r 3 3 0)")
+          (mu 2 "(- (ptr-load-u32 r (offsetof Rec ops)) n)"
+            "(- (ptr-load-u32 r (offsetof Rec ops)) 0)")
+          (mu 2 "(shl (bit-and info 255) 8)) (shl size 16)"
+            "(shl info 8)) (shl size 16)")
+          (mu 1 "(if (!= id was) (call-leaf op m r 5 2 id))"
+            "(call-leaf op m r 5 2 id)")
+          (mu 1 "(if (!= n (call-leaf get m (+ fresh 16))) (return 0))"
+            "(if (= n 0) (return 0))")
+          (mu 1 "(if (!= n (call-leaf get m (+ fresh 16))) (return 0))"
+            "(if (> n (call-leaf get m (+ fresh 16))) (return 0))")
+          (mu 1 "(set! same (call-leaf same-stack m old fresh))"
+            "(set! same 0)")
+          (mu 1 "(set! same (call-leaf same-stack m old fresh))"
+            "(set! same 1)")))
+  (def- order-mutants () -> (list (tuple i64 str str))
+    (list (mu 1 "(tag i64 4))"
+            "(tag i64 5))")
+          (mu 1 "(while (< tag 6)"
+            "(while (< tag 5)")
+          (mu 2 "(call-leaf walk m r old 1)"
+            "(call-leaf walk m r old 0)")
+          (mu 1 "(if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4"
+            "(if (!= up 1) (call-leaf set m (+ (call-leaf op m r 9 4")
+          (mu 1 "(if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (field-get Node link n 0) 0))"
+            "(if (and (!= old 0) (= (ptr-load-u32 r (offsetof Rec moved)) 9) (!= (field-get Node link n 0) 0))")
+          (mu 1 "(if (or (= old 0) (= (field-get Node link c 0) 0))"
+            "(if (= (field-get Node link c 0) 0)")
+          (mu 2 "(shl k 32)"
+            "0")
+          (mu 1 "(!= (load-u64 n 52) (load-u64 m (+ o 52)))"
+            "(!= 0 0)")
+          (mu 1 "(!= (load-u64 n 44) (load-u64 m (+ o 44)))"
+            "(!= 0 0)")
+          (mu 4 "(- (- (* n 4) (call-leaf get m (+ fresh 16)))"
+            "(- (* n 4)")
+          (mu 4 "(if (= (call-leaf get m (+ fresh 12)) 0) 0 1)"
+            "1")
+          (mu 2 "(call-leaf pass m r old full 0)\n    (call-leaf pass m r old full 1)"
+            "(call-leaf pass m r old full 1)\n    (call-leaf pass m r old full 0)")
+          (mu 1 "(if (!= (ptr-load-u32 r (offsetof Rec scrolling)) 0) (call-leaf pass m r old full 2))"
+            "(if (= (ptr-load-u32 r (offsetof Rec scrolling)) 1) (call-leaf pass m r old full 2))")
+          (mu 2 "(if (= full 0) 1 65537)"
+            "1")
+          (mu 1 "(> (ptr-load-u32 r (offsetof Rec ops)) 65536)"
+            "(> (ptr-load-u32 r (offsetof Rec ops)) 65)")
+          (mu 1 "(if (or (< spent 0) (and (= full 0) (!= spent 0)))"
+            "(if (< spent 0)")
+          (mu 4 "(if (!= (call-leaf charge r n) 0) (return -5))"
+            "(if (!= (call-leaf charge r (- n 1)) 0) (return -5))")
+          (mu 3 "(ptr-load-u32 r (offsetof Rec scrolls_end)) 32)"
+            "(ptr-load-u32 r (offsetof Rec scrolls)) 32)")
+          (mu 3 "(ptr-load-u32 r (offsetof Rec views_end)) 16)"
+            "(ptr-load-u32 r (offsetof Rec views)) 16)")
+          (mu 2 "(+ (ptr-load-u32 r (offsetof Rec edits_end)) 4) 24)"
+            "(ptr-load-u32 r (offsetof Rec edits_end)) 24)")
+          (mu 1 "(call-leaf index m r (+ old 104) (+ old (+ (* on 144) 104)) 144)"
+            "(call-leaf index m r (+ old 104) (+ old (+ (* on 144) -40)) 144)")
+          (mu 1 "(ptr-put-u32! r (offsetof Rec scrolling) 1))"
+            "(ptr-put-u32! r (offsetof Rec scrolling) 0))")
+          (mu 1 "(+ (* n 40)"
+            "(+ (* n 0)")
+          (mu 1 "(!= (ptr-load-u32 r (offsetof Rec ui)) 0)"
+            "(= (ptr-load-u32 r (offsetof Rec ui)) 0)")
+          (mu 4 "(ptr-put-u32! r (offsetof Rec work) work)"
+            "(ptr-put-u32! r (offsetof Rec work) (- work 1))")
+          (mu 1 "(>= (ptr-load-u32 r (offsetof Rec seq)) 0xfffffeff)"
+            "(>= (ptr-load-u32 r (offsetof Rec seq)) 0xffffff00)")
+          (mu 7 "(and (< rc 0) (!= rc -8))"
+            "(= rc -7)")
+          (mu 17 "(and (< rc 0) (!= rc -8))"
+            "(or (= rc -5) (= rc -7))")
+          (mu 17 "(if (!= rc 0) (return rc))))\n    ;; Every node"
+            "(if (!= rc 0) (return -7))))\n    ;; Every node")
+          (mu 16 "(if (< order 0) (return order))))"
+            "(if (< order 0) (return -7))))")
+          (mu 1 "(>= (ptr-load-u32 r (offsetof Rec next_epoch)) 0xffffff00)"
+            "(> (ptr-load-u32 r (offsetof Rec next_epoch)) 0xffffff00)")
+          (mu 2 "(ptr-put-u32! r (offsetof Rec seq) 0)"
+            "(ptr-put-u32! r (offsetof Rec seq) 1)")
+          (mu 1 "(if (< link last) (break))"
+            "(if (< link last) (set! last 0))")
+          (mu 1 "(if (< q z) (if (!= (call-leaf move"
+            "(if (< (+ q 144) z) (if (!= (call-leaf move")
+          (mu 2 "(bit-and (shl (shr id shift) 2) (- digits 4))"
+            "(bit-and (shl (shr id shift) 2) 60)")
+          (mu 15 "(set! from 0x3bfedeb16ad251)"
+            "(set! from 0x3bdedeb16ad251)")
+          (mu 1 "(set! from 0x3bfedeb16ad251)"
+            "(set! from 0x3bfedab16ad251)")
+          (mu 11 "(q i64 (call-leaf op m r 2 3 0)))\n"
+            "(q i64 (call-leaf op m r 5 3 0)))\n    (ptr-put-u32! r (offsetof Rec at) (- (ptr-load-u32 r (offsetof Rec at)) 3))\n")
+          (mu 2 "(put! m (+ q 1) (bit-and n 255))"
+            "(put! m (+ q 1) 0)")
+          (mu 1 "(!= (bit-and (bit-xor u v) 255) 0)"
+            "(!= 0 0)")
+          (mu 12 "(call-leaf id-of m old (call-leaf get m (+ a 4)))"
+            "(call-leaf id-of m fresh (call-leaf get m (+ b 4)))")
+          (mu 1 "(= (call-leaf same-bytes m (+ old (call-leaf get m (+ a 12))) (shr u 16)\n                              (+ fresh (call-leaf get m (+ b 12))) (shr v 16)) 0)"
+            "(= 1 0)")
+          (mu 1 "(shr u 16)\n"
+            "(shr v 16)\n")
+          (mu 13 "(> (ptr-load-u32 r (offsetof Rec ops)) 65536)"
+            "(> (ptr-load-u32 r (offsetof Rec ops)) 65537)")
+          (mu 13 "(<= (ptr-load-u32 r (offsetof Rec ops)) 65536)"
+            "(<= (ptr-load-u32 r (offsetof Rec ops)) 65537)")
+          (mu 13 "(> (+ (* n 4) (shr extra 3)) 65536)"
+            "(> (+ (* n 4) (shr extra 3)) 99999)")))
+
+  ;; Header, admission, reader and abort rules of am_rec_s_ambs_feed.
+  (def ambs-feed-mutants () -> (list (tuple i64 str str))
+    (list (mu 50 "(if (slice-null? s) (return -1))" "(if (slice-null? s) (return 0))")
+          (mu 51 "(>= (len c) 28)" "(>= (len c) 29)")
+          (mu 51 "0x000253424d410000" "0x000253424d400000")
+          (mu 51 "0x000253424d410000" "0x000353424d410000")
+          (mu 51 "(shl head 16)" "(shl (shr head 1) 17)")
+          (mu 56 "(shl head 16) 0x000253424d410000" "(shl head 32) 0x53424d4100000000")
+          (mu 58 "(< idx total)" "(<= idx total)")
+          (mu 60 "(<= total 64)" "(<= total 65)")
+          (mu 52 "(<= total 64)" "(< total 64)")
+          (mu 51 "(shr head 48) (if (< (+ idx 1) total) 2 0)" "(shr head 48) (if (< idx total) 2 0)")
+          (mu 61 "(shr head 48) (if (< (+ idx 1) total) 2 0)" "(shr head 48) (bit-and (shr head 48) 2)")
+          (mu 63 "(shr head 48) (if (< (+ idx 1) total) 2 0)"
+            "(bit-and (shr head 48) 3) (if (< (+ idx 1) total) 2 0)")
+          (mu 78 "(if (= idx 0) 1 0))" "1)")
+          (mu 52 "(if (= idx 0) 1 0))" "0)")
+          (mu 88 "(<= (load-u32 c 20) 65536)" "(<= (load-u32 c 20) 65537)")
+          (mu 52 "(<= (load-u32 c 20) 65536)" "(< (load-u32 c 20) 65536)")
+          (mu 66 "(= (load-u32 c 24) (- (len c) 28))" "(<= (load-u32 c 24) (- (len c) 28))")
+          (mu 67 "(= (load-u32 c 24) (- (len c) 28))" "(>= (load-u32 c 24) (- (len c) 28))")
+          (mu 87 "(if (u> order 1) (return -29))" "(if (u> order 2) (return -29))")
+          (mu 85 "(if (u> order 1) (return -29))" "(if (> order 1) (return -29))")
+          (mu 86 "(if (u> order 1) (return -29))" "(if (!= order 0) (return -29))")
+          (mu 84 "(or (<= order 0)" "(or (< order 0)")
+          (mu 90 "(at s (offsetof AmbsGate has_applied))) 0))" "(at s (offsetof AmbsGate has_applied))) -1))")
+          (mu 82 "(bit-or 1 (shl (bit-and (at c 6) 1) 8))" "(shl (bit-and (at c 6) 1) 8)")
+          (mu 84 "(bit-or 1 (shl (bit-and (at c 6) 1) 8))" "1")
+          (mu 89 "(put-u64! s (offsetof AmbsReader dst_used) 0)" "(put-u32! s (offsetof AmbsReader view_epoch) 0)")
+          (mu 88 "(put-u64! s (offsetof AmbsReader frame_seq) 0)" "(put-u32! s (offsetof AmbsReader frame_seq) 0)")
+          (mu 88 "(put-u64! s (offsetof AmbsReader expected_idx) 0)"
+            "(put-u32! s (offsetof AmbsReader expected_idx) 0)")
+          (mu 80 "(bit-and state 0xff0000)" "(bit-and state 0xff00)")
+          (mu 108 "(bit-and state 0xff0000)" "(bit-and state 0xffff0000)")
+          (mu 77 "(<= ops 65536)" "(<= ops 65537)")
+          (mu 52 "(<= ops 65536)" "(< ops 65536)")
+          (mu 79 "(if (= (bit-and state 1) 0) (= idx 0)" "(if (= (bit-and state 1) 0) (>= idx 0)")
+          (mu 75 "(= (load-u32 c 16) (load-u32 s (offsetof AmbsReader expected_idx)))"
+            "(= idx (load-u16 s (offsetof AmbsReader expected_idx)))")
+          (mu 71 "(= (load-u32 c 16) (load-u32 s (offsetof AmbsReader expected_idx)))"
+            "(= total (load-u16 s (offsetof AmbsReader total_chunks)))")
+          (mu 74 "(= id (load-u64 s (offsetof AmbsReader view_epoch)))"
+            "(= (load-u32 c 8) (load-u32 s (offsetof AmbsReader view_epoch)))")
+          (mu 73 "(= id (load-u64 s (offsetof AmbsReader view_epoch)))"
+            "(= (load-u32 c 12) (load-u32 s (offsetof AmbsReader frame_seq)))")
+          (mu 51 "(<= end (load-u32 s (offsetof AmbsReader dst_cap)))"
+            "(< end (load-u32 s (offsetof AmbsReader dst_cap)))")
+          (mu 80 "(<= end (load-u32 s (offsetof AmbsReader dst_cap)))"
+            "(<= end (+ (load-u32 s (offsetof AmbsReader dst_cap)) 1))")
+          (mu 70 "dst_used) (bit-and end 0xffffffff)" "dst_used) (load-u32 c 24)")
+          (mu 51 "(put-u64! s (offsetof AmbsReader view_epoch) id)"
+            "(put-u32! s (offsetof AmbsReader view_epoch) (load-u32 c 8))")
+          (mu 51 "(shl (+ (load-u32 c 16) 1) 32)" "(shl (load-u32 c 16) 32)")
+          (mu 70 "(bit-or ops (shl" "(bit-or (load-u32 c 20) (shl")
+          (mu 51 "(put! s (offsetof AmbsReader started) 1)" "(put! s (offsetof AmbsReader started) 0)")
+          (mu 108 "(bit-or (at s (offsetof AmbsReader full_reset)) (bit-and (at c 6) 1))" "(bit-and (at c 6) 1)")
+          (mu 52 "(bit-or (at s (offsetof AmbsReader full_reset)) (bit-and (at c 6) 1))" "0")
+          (mu 51 "(= (bit-and (at c 6) 2) 0)" "(= (bit-and (at c 6) 2) 2)")
+          (mu 109 "(field-put! AmbsReader dst s 0 (field-get AmbsGate dst s 0))"
+            "(field-put! AmbsReader dst s 0 (field-get AmbsReader dst s 0))")
+          (mu 110 "(field-put! AmbsReader dst_cap s 0 (field-get AmbsGate dst_cap s 0))"
+            "(field-put! AmbsReader dst_cap s 0 (field-get AmbsReader dst_cap s 0))")
+          (mu 84 "(put-u64! s (offsetof AmbsGate inflight_epoch) id)"
+            "(put-u32! s (offsetof AmbsGate inflight_epoch) (load-u32 c 8))")
+          (mu 70 "(return used)" "(return 0)")
+          (mu 80 "(set! rc -7)" "(set! rc -1)")
+          (mu 73 "(put-u32! s (offsetof AmbsReader total_ops) 0)))))"
+            "(put-u32! s (offsetof AmbsReader aborted) 0)))))")
+          (mu 78 "      (put-u32! s (offsetof AmbsReader total_ops) 0)\n      (progn"
+            "      (put! s (offsetof AmbsReader aborted) 0)\n      (progn")
+          (mu 106 "(if (= (at s (offsetof AmbsGate has_inflight)) 0) (return rc))"
+            "(if (= (at s (offsetof AmbsGate has_inflight)) 2) (return rc))")
+          (mu 86 "(put-u16! s (offsetof AmbsGate has_inflight) 0)" "(put! s (offsetof AmbsGate has_inflight) 0)")
+          (mu 86 "(put-u16! s (offsetof AmbsGate has_inflight) 0)" "(put! s (offsetof AmbsGate chunk0_full_reset) 0)")
+          (mu 71 "(put-u32! s (offsetof AmbsReader dst_used) 0)" "(put! s (offsetof AmbsReader aborted) 1)")
+          (mu 71 "(put-u16! s (offsetof AmbsReader complete) 256)" "(put! s (offsetof AmbsReader aborted) 1)")
+          (mu 54 "(put-u16! s (offsetof AmbsReader complete) 256)" "(put! s (offsetof AmbsReader complete) 0)")))
+
+  ;; Frame ordering, then the five operations of am_rec_s_ambs_gate.
+  (def ambs-gate-mutants () -> (list (tuple i64 str str))
+    (list (mu 83 "(if (= set 0) (return 2))" "(if (= set 0) (return 1))")
+          (mu 81 "(if (= set 0) (return 2))" "(if (= set 0) (return 0))")
+          (mu 83 "(u> a b)" "(> a b)")
+          (mu 82 "(u> a b)" "(u>= a b)")
+          (mu 83 "(b i64 (bit-or (shl mark 32) (shr mark 32)))" "(b i64 mark)")
+          (mu 82 "((= a b) 0)" "((= a b) -1)")
+          (mu 85 "(t -1)))))" "(t 0)))))")
+          (mu 81 "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and (= op 0) (< reset 0)))"
+            "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and (= op 0) (< reset -1)))")
+          (mu 81 "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and"
+            "(or (slice-null? g) (<= (len g) (sizeof AmbsGate)) (and")
+          (mu 83 "(bit-or epoch (shl seq 32))" "(bit-or seq (shl epoch 32))")
+          (mu 82 "(at g (offsetof AmbsGate has_applied))) 0) -29 0)"
+            "(at g (offsetof AmbsGate has_applied))) -1) -29 0)")
+          (mu 106 "(or (!= order 0) (!= reset" "(or (> order 0) (!= reset")
+          (mu 94 "(or (!= order 0) (!= reset" "(or (< order 0) (!= reset")
+          (mu 92 "(!= reset (at g (offsetof AmbsGate chunk0_full_reset)))"
+            "(> reset (at g (offsetof AmbsGate chunk0_full_reset)))")
+          (mu 93 "(!= reset (at g (offsetof AmbsGate chunk0_full_reset)))"
+            "(< reset (at g (offsetof AmbsGate chunk0_full_reset)))")
+          (mu 92 "(set! rc -1))\n             (if (= rc 0) (return 0))"
+            "(set! rc -1))\n             (if (<= rc 0) (return rc))")
+          (mu 92 "(if (< op 3)" "(if (<= op 3)")
+          (mu 92 "(if (< op 3)" "(if (< op 5)")
+          (mu 82 "(or (!= rc 0) (and (= op 0) (<= order 0))" "(or (and (= op 0) (<= order 0))")
+          (mu 84 "(and (= op 0) (<= order 0))" "(and (= op 0) (< order 0))")
+          (mu 82 "(and (= op 0) (<= order 0))" "(<= order 0)")
+          (mu 90 "(and (= op 2) (or (!= order 0)" "(and (= op 2) (or (< order 0)")
+          (mu 90 "(and (= op 2) (or (!= order 0)" "(and (= op 2) (or (u> order 1)")
+          (mu 84 "(= (at g (offsetof AmbsReader complete)) 0)" "(= (at g (offsetof AmbsReader started)) 0)")
+          (mu 82 "(= (at g (offsetof AmbsReader complete)) 0)" "(= (at g (offsetof AmbsReader complete)) 1)")
+          (mu 81 "(if (= op 0) (return 0))" "(if (= op 9) (return 0))")
+          (mu 83 "(put-u64! g (offsetof AmbsGate applied_epoch) id)"
+            "(put-u32! g (offsetof AmbsGate applied_epoch) (bit-and epoch 0xffffffff))")
+          (mu 82 "(put! g (offsetof AmbsGate has_applied) 1)" "(put! g (offsetof AmbsGate has_applied) 0)")
+          (mu 98 "(if (u> order 1) (return 0))" "(if (> order 1) (return 0))")
+          (mu 99 "(if (u> order 1) (return 0))" "(if (u> order 0) (return 0))")
+          (mu 92 "(put-u16! g (offsetof AmbsGate has_inflight) 0)" "(put! g (offsetof AmbsGate has_inflight) 0)")
+          (mu 82 "(put-u16! g (offsetof AmbsGate has_inflight) 0)" "(put! g (offsetof AmbsGate chunk0_full_reset) 0)")
+          (mu 82 "(put-u32! g (offsetof AmbsReader dst_used) 0)" "(put! g (offsetof AmbsReader complete) 0)")
+          (mu 82 "(if (= op 2) 0 256)" "256")
+          (mu 92 "(if (= op 2) 0 256)" "0"))))

@@ -312,7 +312,8 @@
                (cond
                  ((= op 16) (need (< arg (len ft)) "bad direct call index") (put edges arg t))
                  ((= op 17)
-                  (need (and (= 0 (at x 2)) (< arg (len types)) (not (null table)))
+                  ;; Without initialized elements the call can only trap, so it adds no edge.
+                  (need (and (= 0 (at x 2)) (< arg (len types)))
                         "unknown indirect call type/table")
                   (indirect-edges id (at types arg) types ft table edges))
                  ((= op 35) (error "wasm audit: unexpected global read"))
@@ -390,10 +391,6 @@
           (witness-bytes b q q names (cons (framed callee) (cons (framed (sub b start p)) acc))))
         (witness-bytes b q start names acc)))))
 
-;; A shape that every reviewed toolchain emits identically.
-(def- every-column ((sha str)) -> (list str)
-  (list sha sha sha sha))
-
 ;; Linked guard witnesses for reviewed LLVM -Oz -flto code shapes, one digest per
 ;; toolchain column: Clang 17.0.6, 18.1.6, 21.1, 23.1.3.
 ;; bodies() requires ONE coherent column to match every witnessed function (no
@@ -441,12 +438,6 @@
                "e42fb1af631f1dc1fc6eb1dddc5cabcdd49282888ed210ef62cab1ecda2c1a4a"
                "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
                "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
-         "rec_postorder_from" (every-column "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
-         "rec_preorder_from"
-         (list "824f59779981459a587bab4f21f40eb3f70f90bbd87ca00272a9260f9e730ecf"
-               "824f59779981459a587bab4f21f40eb3f70f90bbd87ca00272a9260f9e730ecf"
-               "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
-               "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
          "val_eq_rec"
          (list "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
                "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
@@ -499,8 +490,6 @@
     ((equal name "val_eq_rec") 258)
     ;; Both measurement rounds descend only to validated children, never into one another.
     ((includes name '("lay_fill" "lay_intrinsic")) 258)
-    ;; Keyed matching is iterative; only the two guarded visit orders recurse.
-    ((includes name '("rec_preorder_from" "rec_postorder_from")) 260)
     (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
 
 ;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
@@ -510,7 +499,6 @@
 ;; that stops at 64 levels.
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "f66426d9529b1249b3fa05cec4068209d9cacd24bc39750a794782cd0384df84")
-        (tuple "am_reconcile.c" "b799e8ebd8d1272bbd1b70544db2e03048cab94fc7259ed5d93e3c45ad8ff791")
         (tuple "am_vm.c" "f2888d9cb1b44e99c273ef7d65fafdb4c98636dadbf5edd8f5af6bf9ed23f067")
         (tuple "am_codec.c" "9c7924351100bf69fbe34f41a2882fa051cd021369f9d43930540de27867dd8e")
         (tuple "am_reload.c" "c4346d2fd591a06d338302b1279e8d1a71e1d9492d67c444789d5bb6810a59ec")))
@@ -709,7 +697,7 @@
 
 ;; Both VM variants and the AOT-only core require these hidden integer kernels.
 (def- core-leaf ((alien str) (core str) (tmp str) (stem str)) -> str !exec
-  (let ((obj (cat tmp "/" stem ".o")) (ext (if (includes stem '("am_reload_leaf_s" "am_codec_leaf_s")) ".als" ".aln")))
+  (let ((obj (cat tmp "/" stem ".o")) (ext (if (includes stem '("am_reload_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s")) ".als" ".aln")))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
                    "--file" (cat core "/" stem ext) "--out-obj" obj))
     obj))
@@ -742,8 +730,8 @@
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
-                     (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
+         (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_runtime.c" "am_vm.c" "am_reload.c")
+                     (list "am_codec.c" "am_layout.c" "am_runtime.c" "am_vm.c")))
          (aux-eng (list "am_ambp_stream.c"))
          (core-src (prefix-names (cat core "/") core-eng))
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
@@ -757,8 +745,9 @@
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
+    ;; Core leaves go before VM leaves: this object order compresses better and keeps the release VM within its gzip cap.
     (let ((objects (append (web-leaves alien web tmp) (compile-files aux-src aux-flags tmp nil)
-                           (vm-leaves alien core tmp) (core-leaves alien core tmp)
+                           (core-leaves alien core tmp) (vm-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
                            (if dev (reload-leaves alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
@@ -809,7 +798,7 @@
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (engine (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c"))
+         (engine (list "am_codec.c" "am_layout.c" "am_runtime.c" "am_vm.c"))
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"

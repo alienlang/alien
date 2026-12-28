@@ -35,7 +35,7 @@
            (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
            (rec (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) ""))
+                                "--file" "ext/touch/core/am_reconcile_leaf_s.als" "--out-obj" rec-o) ""))
            (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
            (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
@@ -53,7 +53,7 @@
                      (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                                      drv-o "tests/touch/touch_test_abi.c"
                                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                                     "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                                     "ext/touch/core/am_reload.c"
                                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
                                      core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o
                                      "-lm" "-lpthread" "-o" bin-path) "")
