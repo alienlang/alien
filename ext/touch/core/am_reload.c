@@ -381,8 +381,7 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len, const uint8
     t->staged_code_slot = 1U - app->code_active;
     t->staged_code_epoch = app->committed_code_epoch + 1U;
     t->is_reload = true;
-    t->pending_async_count = 0;
-    t->staged_next_effect_id = 1;
+    t->pending_async_count = 0; /* effect ids run on */
     if (pair != 0) {
         rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
     } else {
