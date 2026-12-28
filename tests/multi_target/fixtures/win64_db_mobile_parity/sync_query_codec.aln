@@ -1,0 +1,286 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_parity/sync_query_codec.aln
+;;; CRDT versions, fingerprint trees, ADMQ/ADMR wire values and single-table queries
+;;; (lib/db_mobile/registers.aln, sync_tree.aln, proto.aln, query.aln) for
+;;; win64_db_mobile_parity_test.aln. Every printed line comes from w/check or w/holds against a
+;;; literal known answer or a value recomputed here from its generator alone. Reference values:
+;;; HLC ceiling C = 17523466567680, pack(1000,5) = 65536005, U60-MAX walk, and mix/unmix
+;;; bijection recomputed from the 61-bit mixer constants in code.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.proto :as pr)
+(import db_mobile.scalar :as sc)
+(import db_mobile.codec :as cd)
+(import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
+(import macros :as m)
+(import dbm_show :as w)
+
+;; RegErr code of a result, or 0 when it succeeded.
+(def- (reg-code a) ((r (res/Result a rg/RegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (rg/reg-err-code e))))
+
+;; FptErr code of a result, or 0 when it succeeded.
+(def- (fpt-code a) ((r (res/Result a ft/FptErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (ft/fpt-err-code e))))
+
+;; ProtoErr code of a result, or 0 when it succeeded.
+(def- (proto-code a) ((r (res/Result a pr/ProtoErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (pr/proto-err-code e))))
+
+;; QryErr code of a result, or 0 when it succeeded.
+(def- (qry-code a) ((r (res/Result a qr/QryErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (qr/qry-err-code e))))
+
+;; Cell register holding a text value.
+(def- text-cell ((ver rg/RegVer) (s str)) -> rg/CellReg
+  (rg/make-cellreg ver (rg/CellValVal (dbt/DbText s))))
+
+;; Flip bit 0 of byte i in raw.
+(def- flip ((raw str) (i i64)) -> str
+  (cat (sub raw 0 i) (bytes-byte (fxxor (at raw i) 1)) (sub raw (fx+ i 1) (len raw))))
+
+;; Clock reads exactly this millisecond and counter.
+(def- clock-is ((h rg/Hlc) (ms i64) (counter i64)) -> bool
+  (and (fx= (rg/hlc-ms h) ms) (fx= (rg/hlc-counter h) counter)))
+
+;; HLC constants, pack/unpack and successor edges.
+(def- hlc () -> str
+  (cat
+    (w/check "sync hlc constants"
+      (list (rg/HLC-CEILING-MS) (rg/HLC-DEFAULT-MAX-SKEW-MS)) (list 17523466567680 86400000))
+    (w/check "sync hlc pack"
+      (match (rg/hlc-pack (rg/make-hlc 1000 5)) ((res/Ok n) n) ((res/Err _) -1)) 65536005)
+    (w/check "sync hlc unpack"
+      (match (rg/hlc-unpack 65536005) ((res/Ok h) (list (rg/hlc-ms h) (rg/hlc-counter h))) ((res/Err _) (list -1 -1)))
+      (list 1000 5))
+    (w/check "sync hlc cmp"
+      (list (rg/hlc-cmp (rg/make-hlc 1 2) (rg/make-hlc 1 3))
+            (rg/hlc-cmp (rg/make-hlc 2 0) (rg/make-hlc 1 65535))
+            (rg/hlc-cmp (rg/make-hlc 5 5) (rg/make-hlc 5 5)))
+      (list -1 1 0))
+    (w/check "sync hlc succ counter"
+      (match (rg/hlc-succ (rg/make-hlc 10 0)) ((res/Ok h) (list (rg/hlc-ms h) (rg/hlc-counter h))) ((res/Err _) (list -1 -1)))
+      (list 10 1))
+    (w/check "sync hlc succ overflow ms"
+      (match (rg/hlc-succ (rg/make-hlc 10 65535)) ((res/Ok h) (list (rg/hlc-ms h) (rg/hlc-counter h))) ((res/Err _) (list -1 -1)))
+      (list 11 0))
+    (w/check "sync hlc succ exhausted"
+      (reg-code (rg/hlc-succ (rg/make-hlc (fx- (rg/HLC-CEILING-MS) 1) 65535))) 3)
+    (w/check "sync hlc unpack ceiling bad"
+      (reg-code (rg/hlc-unpack (fxshl (rg/HLC-CEILING-MS) 16))) 2)
+    (w/holds "sync hlc zero packs zero"
+      (match (rg/hlc-pack (rg/hlc-zero)) ((res/Ok n) (fx= n 0)) ((res/Err _) nil)) 0)))
+
+;; HLC local-event, receive quarantine and write versions.
+(def- hlc-events () -> str
+  (let* ((loc (rg/make-hlc 100 5))
+         (ev (rg/hlc-local-event loc 200))
+         (rec (rg/hlc-receive loc (rg/make-hlc 100000 0) 100 1000)))
+    (cat
+      (w/check "sync local event past"
+        (match ev ((res/Ok h) (list (rg/hlc-ms h) (rg/hlc-counter h))) ((res/Err _) (list -1 -1)))
+        (list 200 0))
+      (w/check "sync receive quarantined"
+        (match rec ((res/Ok r) (rg/hlcreceiveresult-quarantined r)) ((res/Err _) nil)) t)
+      (w/check "sync receive clock on quarantine"
+        (match rec ((res/Ok r) (list (rg/hlc-ms (rg/hlcreceiveresult-clock r)) (rg/hlc-counter (rg/hlcreceiveresult-clock r)))) ((res/Err _) (list -1 -1)))
+        (list 100 5))
+      (w/check "sync receive stamp bad"
+        (reg-code (rg/hlc-receive (rg/make-hlc -1 0) loc 100 1000)) 2)
+      (w/check "sync local event ceiling"
+        (reg-code (rg/hlc-local-event loc (rg/HLC-CEILING-MS))) 3)
+      (w/check "sync receive keeps clock on clamp"
+        (match (rg/hlc-receive (rg/make-hlc (fx- (rg/HLC-CEILING-MS) 1) 65535) (rg/make-hlc (fx- (rg/HLC-CEILING-MS) 1) 65535) (fx- (rg/HLC-CEILING-MS) 1) 0)
+          ((res/Ok r) (list (rg/hlc-ms (rg/hlcreceiveresult-clock r)) (rg/hlc-counter (rg/hlcreceiveresult-clock r)) (rg/hlcreceiveresult-ceiling-clamped r)))
+          ((res/Err _) (list -1 -1 nil)))
+        (list (fx- (rg/HLC-CEILING-MS) 1) 65535 t)))))
+
+;; Register joins: delete-dominant and erased-dominant tie-breaks.
+(def- joins () -> str
+  (let* ((v1 (rg/make-regver 10 1)) (v2 (rg/make-regver 20 1))
+         (alive (rg/make-livereg v1 (rg/LiveAlive))) (dead (rg/make-livereg v1 (rg/LiveDeleted)))
+         (cell-a (text-cell v1 "alpha")) (cell-e (rg/make-cellreg v1 (rg/CellValErased))))
+    (cat
+      (w/check "sync regver cmp"
+        (list (rg/regver-cmp v1 v2) (rg/regver-cmp v2 v1) (rg/regver-cmp v1 v1)) (list -1 1 0))
+      (w/check "sync live delete wins equal"
+        (match (rg/livereg-state (rg/live-reg-join alive dead)) ((rg/LiveDeleted) 1) ((rg/LiveAlive) 0)) 1)
+      (w/check "sync live higher ver wins"
+        (match (rg/livereg-state (rg/live-reg-join dead (rg/make-livereg v2 (rg/LiveAlive)))) ((rg/LiveAlive) 1) (_ 0)) 1)
+      (w/check "sync cell erased wins equal"
+        (match (rg/cellreg-val (rg/cell-reg-join cell-a cell-e)) ((rg/CellValErased) 1) (_ 0)) 1)
+      (w/check "sync cell higher ver wins"
+        (match (rg/cellreg-val (rg/cell-reg-join cell-a (text-cell v2 "z")))
+          ((rg/CellValVal (dbt/DbText s)) (if (equal s "z") 1 0)) (_ 0)) 1)
+      (w/check "sync reg err texts"
+        (list (rg/reg-err-code (rg/RegBadArg)) (rg/reg-err-code (rg/RegClockExhausted)))
+        (list 1 3))
+      (w/holds "sync bottom bottom-p"
+        (rg/regver-bottom-p (rg/regver-bottom)) t))))
+
+;; Digests and bijective mixed keys.
+(def- digests () -> str
+  (cat
+    (w/check "sync digest xor algebra"
+      (rg/digest-eq (rg/digest-xor (rg/make-rowdigest 5 7) (rg/make-rowdigest 5 7)) (rg/rowdigest-zero)) t)
+    (w/check "sync digest xor values"
+      (rg/digest-eq (rg/digest-xor (rg/make-rowdigest 5 7) (rg/make-rowdigest 1 2))
+                    (rg/make-rowdigest 4 5)) t)
+    (w/check "sync mix unmix identity samples"
+      (list (rg/unmix-pk (rg/mix-pk 0)) (rg/unmix-pk (rg/mix-pk 42))
+            (rg/unmix-pk (rg/mix-pk -100)) (rg/unmix-pk (rg/mix-pk 1152921504606846975))
+            (rg/unmix-pk (rg/mix-pk -1152921504606846975)))
+      (list 0 42 -100 1152921504606846975 -1152921504606846975))
+    (w/check "sync mix cmp reflexive"
+      (rg/mixedkey-cmp (rg/mix-pk 42) (rg/mix-pk 42)) 0)
+    (w/check "sync mix digit full depth"
+      (rg/mixedkey-digit (rg/mix-pk 0) 16) -1)
+    (let ((d (rg/mixedkey-digit (rg/mix-pk 123) 0)))
+      (w/holds "sync mix digit range" (and (fx>= d 0) (fx< d 16)) d))))
+
+;; Fingerprint tree: put, summarize, prefix range, delete, invariants.
+(def- fpt () -> str
+  (let* ((t1 (ft/fpt-put (ft/fpt-put (ft/fpt-empty) 1 (rg/rowdigest-zero)) 2 (rg/rowdigest-zero)))
+         (sum (ft/fpt-root-summary t1))
+         (pre (ft/fpt-prefix-summary t1 (ft/prefix-root)))
+         (kids (ft/fpt-children t1 (ft/prefix-root)))
+         (rng (ft/fpt-range-after t1 (ft/prefix-root) nil (rg/make-mixedkey 0 0) 10)))
+    (cat
+      (w/check "sync fpt leaf merge max"
+        (list (ft/FPT-LEAF-MAX) (ft/FPT-MERGE-MAX) (ft/FPT-MAX-DEPTH)) (list 64 32 16))
+      (w/check "sync fpt root count" (ft/fpsummary-count sum) 2)
+      (w/check "sync fpt prefix count"
+        (match pre ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) -1)) 2)
+      (w/check "sync fpt children count"
+        (match kids ((res/Ok cs) (len cs)) ((res/Err _) -1)) 16)
+      (w/check "sync fpt range count"
+        (match rng ((res/Ok es) (len es)) ((res/Err _) -1)) 2)
+      (w/check "sync fpt keys count"
+        (match (ft/fpt-keys t1 (ft/prefix-root))
+          ((res/Ok p) (len (cdr p))) ((res/Err _) -1)) 2)
+      (w/check "sync fpt delete count"
+        (ft/fpsummary-count (ft/fpt-root-summary (ft/fpt-delete t1 1))) 1)
+      (w/check "sync fpt invariants" (ft/fpt-check-invariants t1) t)
+      (w/check "sync fpt bad prefix code"
+        (fpt-code (ft/fpt-prefix-summary t1 (ft/make-prefix 99 (rg/make-mixedkey 0 0)))) 1)
+      (w/holds "sync fpt node count positive" (fx> (ft/fptree-node-count t1) 0) (ft/fptree-node-count t1)))))
+
+;; ADMQ/ADMR wire values and error codes.
+(def- proto () -> str
+  (let* ((body (pr/MvList (vec (pr/MvInt 42) (pr/MvStr "hi") (pr/MvNull))))
+         (enc (match (pr/admq-encode (pr/OP-GET) body) ((res/Ok s) s) ((res/Err _) "")))
+         (dec (pr/admq-decode enc 16777216))
+         (renc (match (pr/admr-encode 0 body) ((res/Ok s) s) ((res/Err _) "")))
+         (rdec (pr/admr-decode renc 4194304)))
+    (cat
+      (w/check "sync proto magic" (sub enc 0 4) "ADMQ")
+      (w/check "sync proto version" (bytes-u32-at enc 4) 1)
+      (w/check "sync proto op get" (pr/OP-GET) 18)
+      (w/check "sync proto op valid" (list (pr/admq-op-valid-p 1) (pr/admq-op-valid-p 19) (pr/admq-op-valid-p 0) (pr/admq-op-valid-p 11) (pr/admq-op-valid-p 73)) (list t t nil nil nil))
+      (w/check "sync proto status valid" (list (pr/admr-status-valid-p 0) (pr/admr-status-valid-p 65535) (pr/admr-status-valid-p 65536) (pr/admr-status-valid-p -1)) (list t t nil nil))
+      (w/check "sync proto roundtrip code" (match dec ((res/Ok msg) (pr/msg-code msg)) ((res/Err _) -1)) (pr/OP-GET))
+      (w/check "sync proto admq body len"
+        (match dec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (vec-len v)) (_ -2))) ((res/Err _) -3)) 3)
+      (w/check "sync proto admq body int"
+        (match dec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (match (vec-ref v 0) ((pr/MvInt n) n) (_ -1))) (_ -2))) ((res/Err _) -3)) 42)
+      (w/check "sync proto admq body str"
+        (match dec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (match (vec-ref v 1) ((pr/MvStr s) s) (_ ""))) (_ ""))) ((res/Err _) "")) "hi")
+      (w/check "sync proto admq body null"
+        (match dec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (match (vec-ref v 2) ((pr/MvNull) 1) (_ 0))) (_ 0))) ((res/Err _) -1)) 1)
+      (w/check "sync proto admr magic" (sub renc 0 4) "ADMR")
+      (w/check "sync proto admr version" (bytes-u32-at renc 4) 1)
+      (w/check "sync proto admr status"
+        (match rdec ((res/Ok msg) (pr/msg-code msg)) ((res/Err _) -1)) 0)
+      (w/check "sync proto admr body int"
+        (match rdec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (match (vec-ref v 0) ((pr/MvInt n) n) (_ -1))) (_ -2))) ((res/Err _) -3)) 42)
+      (w/check "sync proto admr body str"
+        (match rdec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (match (vec-ref v 1) ((pr/MvStr s) s) (_ ""))) (_ ""))) ((res/Err _) "")) "hi")
+      (w/check "sync proto admr body null"
+        (match rdec ((res/Ok msg) (match (pr/msg-body msg) ((pr/MvList v) (match (vec-ref v 2) ((pr/MvNull) 1) (_ 0))) (_ 0))) ((res/Err _) -1)) 1)
+      (w/check "sync proto admr roundtrip bytes"
+        (match rdec ((res/Ok msg) (match (pr/admr-encode (pr/msg-code msg) (pr/msg-body msg)) ((res/Ok s) s) ((res/Err _) ""))) ((res/Err _) "")) renc)
+      (w/check "sync proto wasm budget" (list (pr/admq-wasm-budget 100 500) (pr/admq-wasm-budget -1 500)) (list 500 0))
+      (w/check "sync proto err codes" (list (pr/proto-err-code (pr/ProtoTooLarge)) (pr/proto-err-code (pr/ProtoBadMagic)) (pr/proto-err-code (pr/ProtoUnencodable))) (list 1 3 16))
+      (w/holds "sync proto bad magic refused" (fx= (proto-code (pr/admq-decode (flip enc 0) 16777216)) 3) (proto-code (pr/admq-decode (flip enc 0) 16777216))))))
+
+
+;; Single-table queries over an engine snapshot.
+(def- mk-tbl5 () -> val/MobileTable
+  (let ((none (val/col-limit-none)))
+    (val/make-mobiletable
+      (dbt/make-tableschema 1 "items" 1 "id"
+        (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'str t "")
+              (dbt/make-coldef "score" 'i64 t "") (dbt/make-coldef "weight" 'f64 t "")
+              (dbt/make-coldef "wide" 'str t "")) nil 'cell)
+      (vec 1 2 3 4 5)
+      (vec none (val/col-limit-bytes 16) none none (val/col-limit-bytes 1024))
+      (val/SyncCell) nil 0)))
+
+;; One item write.
+(def- item ((pk i64) (c str) (s i64)) -> cd/WriteOp
+  (cd/OpPut 1 (dbt/make-dbrow pk
+    (vec (dbt/DbInt pk) (dbt/DbText c) (dbt/DbInt s) (dbt/DbReal 1.5) (dbt/DbText "w")))))
+
+;; Queries: point lookup, scan, count aggregate and cursor pagination.
+(def- queries () -> str
+  (let* ((ops (list (item 1 "alpha" 10) (item 2 "beta" 20) (item 3 "alpha" 30)))
+         (cr (match (en/eng-create (list (mk-tbl5)) 1 2 2 8388608 0 7 "SALT0001")
+               ((res/Ok r) r) ((res/Err _) (error "create failed"))))
+         (staged (match (en/eng-stage-write (en/createresult-engine cr) ops 8388608)
+                   ((res/Ok s) s) ((res/Err _) (error "stage failed"))))
+         (lsn (en/stageresult-lsn staged))
+         (eng2 (match (en/eng-on-append-ok (en/stageresult-engine staged) lsn)
+               ((res/Ok e) e) ((res/Err _) (error "append failed"))))
+         (eng3 (match (en/eng-on-flush-ok eng2 lsn)
+               ((res/Ok e) e) ((res/Err _) (error "flush failed"))))
+         (snap (en/engine-pub-snap eng3))
+         (sid (qr/make-snapid 1 1))
+         (big (qr/qry-default-budget))
+         (pks (qr/qry-exec snap sid 1 (qr/AccPk 2) (qr/QPredTrue) nil nil (qr/PageAll 1) big))
+         (cnt (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue) (list (qr/AggCountStar)) big))
+         (page1 (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PagePkCursor t 2 2) big)))
+    (cat
+      (w/check "sync query pk lookup"
+        (match pks ((res/Ok r) (len (qr/qryresult-rows r))) ((res/Err _) -1)) 1)
+      (w/check "sync query pk row content"
+        (match pks ((res/Ok r) (list (dbt/dbrow-pk (car (qr/qryresult-rows r)))
+                                       (match (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 1) ((dbt/DbText s) s) (_ ""))
+                                       (match (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 2) ((dbt/DbInt n) n) (_ -1))))
+                   ((res/Err _) (list -1 "" -1)))
+        (list 2 "beta" 20))
+      (w/check "sync query pk checkpoint"
+        (match pks ((res/Ok r) (list (qr/qryresult-has-more r) (qr/qryresult-next-pk r) (qr/qryresult-work-charged r)))
+                   ((res/Err _) (list t -1 -1)))
+        (list nil 2 17))
+      (w/check "sync query count agg"
+        (match cnt ((res/Ok r) (match (car (qr/aggresult-values r)) ((dbt/DbInt n) n) (_ -1))) ((res/Err _) -1)) 3)
+      (w/check "sync query cursor page"
+        (match page1 ((res/Ok r) (len (qr/qryresult-rows r))) ((res/Err _) -1)) 1)
+      (w/check "sync query cursor row content"
+        (match page1 ((res/Ok r) (list (dbt/dbrow-pk (car (qr/qryresult-rows r)))
+                                         (match (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 1) ((dbt/DbText s) s) (_ ""))
+                                         (match (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 2) ((dbt/DbInt n) n) (_ -1))))
+                   ((res/Err _) (list -1 "" -1)))
+        (list 3 "alpha" 30))
+      (w/check "sync query cursor checkpoint"
+        (match page1 ((res/Ok r) (list (qr/qryresult-has-more r) (qr/qryresult-next-pk r) (qr/qryresult-work-charged r)))
+                     ((res/Err _) (list t -1 -1)))
+        (list nil 3 243))
+      (w/check "sync query engine checkpoint"
+        (list (en/engine-published-lsn eng3) (en/engine-durable-frontier eng3) (en/engine-next-lsn eng3))
+        (list 1 1 2))
+      (w/check "sync query err codes"
+        (list (qr/qry-err-code (qr/QryBadArg)) (qr/qry-err-code (qr/QryWorkLimit)))
+        (list 1 5))
+      (w/check "sync query budget defaults"
+        (list (qr/QRY-MAX-PRED-DEPTH) (qr/QRY-MAX-IN-ITEMS) (qr/QRY-MAX-SORT-KEYS) (qr/QRY-MAX-AGG-OPS))
+        (list 8 1024 8 64))
+      (w/check "sync query bad tid refused" (qry-code (qr/qry-exec snap sid 99 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 1) big)) 2))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (hlc) (hlc-events) (joins) (digests) (fpt) (proto) (queries))))

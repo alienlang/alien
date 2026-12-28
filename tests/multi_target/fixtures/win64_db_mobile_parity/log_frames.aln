@@ -1,0 +1,197 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_parity/log_frames.aln
+;;; ADML v1 log headers, frames and scans (lib/db_mobile/log.aln) for win64_db_mobile_parity_test.aln.
+;;; Every printed line comes from w/check or w/holds against a literal known answer or a value
+;;; recomputed here from its generator alone. Reference vectors: the ADML header body
+;;; "ADML" + u32(1) + u64(1) + 8-byte salt + u64(1) and its CRC32C 2652764980 were computed
+;;; independently in Python; CRC32C("123456789") = 3808858755 (RFC 3720).
+
+(import result :as res)
+(import db_mobile.log :as lg)
+(import dbm_show :as w)
+
+;; Fixed 8-byte log salt.
+(def- salt-a () -> str "SALT-AAA")
+
+;; A different salt, as another log would have.
+(def- salt-b () -> str "SALT-BBB")
+
+;; Success value of a Result str LogErr or Result str str, or "" when it failed.
+(def- ok-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Value of a call that must succeed, stopping with its message.
+(def- must-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Frame bytes, or "" when the encoder refused.
+(def- frame ((salt str) (op i64) (lsn i64) (payload str)) -> str
+  (ok-str (lg/adml-frame-encode salt op lsn payload)))
+
+;; Header bytes, or "" when the encoder refused.
+(def- header ((seq i64) (salt str) (first i64)) -> str
+  (ok-str (lg/adml-header-encode seq salt first)))
+
+;; Replace the byte at position i of s by byte b.
+(def- poke ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; Damage the byte at position i of s (XOR with 255, so the byte always changes).
+(def- flip ((s str) (i i64)) -> str (poke s i (fxxor (at s i) 255)))
+
+;; Re-seal a header after editing its bytes 0..32 (recompute its CRC).
+(def- reseal-header ((h str)) -> str
+  (cat (sub h 0 32) (bytes-u32 (bytes-crc32c h 0 32))))
+
+;; Append write frames with consecutive LSNs from lsn, one per payload.
+(def- build-loop ((salt str) (lsn i64) (payloads (list str)) (acc str)) -> str
+  (if (null payloads) acc
+    (build-loop salt (fx+ lsn 1) (cdr payloads)
+      (cat acc (frame salt (lg/ADML-OP-WRITE) lsn (car payloads))))))
+
+;; Build log number 1 with this salt, a first LSN and one write frame per payload.
+(def- build-log ((salt str) (first i64) (payloads (list str))) -> str
+  (build-loop salt first payloads (header 1 salt first)))
+
+;; Scan log 1 under salt-a with the usual frame budget.
+(def- scan-a ((raw str) (first i64) (cut i64) (required i64) (end i64) (recorded? bool)) ->
+  (res/Result lg/Scan lg/LogErr)
+  (lg/adml-scan raw 1 (salt-a) first cut required end recorded? 1000000))
+
+;; Scan error text, or "" when the scan succeeds.
+(def- scan-error ((raw str) (first i64) (cut i64) (required i64) (end i64) (recorded? bool)) -> str
+  (match (scan-a raw first cut required end recorded?)
+    ((res/Ok _) "") ((res/Err e) (lg/log-err-msg e))))
+
+;; Applied frame count and last LSN of a scan, or (-1 . -1) on error.
+(def- summary ((raw str) (first i64) (cut i64) (required i64) (end i64) (recorded? bool)) ->
+  (pair i64 i64)
+  (match (scan-a raw first cut required end recorded?)
+    ((res/Ok sc) (cons (len (lg/scan-frames sc)) (lg/scan-last-lsn sc)))
+    ((res/Err _) (cons -1 -1))))
+
+;; Whether a scan succeeded.
+(def- scan-ok-p ((raw str) (first i64) (cut i64) (required i64) (end i64) (recorded? bool)) -> bool
+  (match (scan-a raw first cut required end recorded?) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Log constants and the independent header vector.
+(def- constants () -> str
+  (let* ((salt (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
+                    (bytes-byte 5) (bytes-byte 6) (bytes-byte 7) (bytes-byte 8)))
+         (hdr (must-str (lg/adml-header-encode 1 salt 1))))
+    (cat
+      (w/check "log constants"
+        (list (lg/ADML-HEADER-BYTES) (lg/ADML-FRAME-OVERHEAD) (lg/ADML-MAX-FRAME-BYTES)
+              (lg/ADML-MAX-LOG-BYTES))
+        (list 36 24 3670016 16777216))
+      (w/check "log opcodes"
+        (list (lg/ADML-OP-WRITE) (lg/ADML-OP-MIGRATE) (lg/ADML-OP-SYNC-MERGE)
+              (lg/ADML-OP-GROUP) (lg/ADML-OP-CHECKPOINT-MARKER))
+        (list 1 2 3 4 5))
+      (w/check "log op valid edges"
+        (list (lg/adml-op-valid-p 1) (lg/adml-op-valid-p 5) (lg/adml-op-valid-p 0)
+              (lg/adml-op-valid-p 6) (lg/adml-op-valid-p -1))
+        (list t t nil nil nil))
+      (w/check "log header length" (len hdr) 36)
+      (w/check "log header magic" (sub hdr 0 4) "ADML")
+      (w/check "log header crc python vector" (bytes-u32-at hdr 32) 2652764980)
+      (w/check "log crc32c rfc3720" (bytes-crc32c "123456789" 0 9) 3808858755))))
+
+;; Header encode-decode roundtrip with exact fields.
+(def- header-roundtrip () -> str
+  (let* ((salt (salt-a))
+         (hdr (must-str (lg/adml-header-encode 3 salt 10)))
+         (dec (lg/adml-header-decode hdr)))
+    (cat
+      (w/check "log header seq"
+        (match dec ((res/Ok h) (lg/logheader-seq h)) ((res/Err _) -1)) 3)
+      (w/check "log header first lsn"
+        (match dec ((res/Ok h) (lg/logheader-first-lsn h)) ((res/Err _) -1)) 10)
+      (w/check "log header salt"
+        (match dec ((res/Ok h) (lg/logheader-salt h)) ((res/Err _) "")) "SALT-AAA")
+      (w/check "log header bad seq refused"
+        (match (lg/adml-header-encode 0 salt 1) ((res/Ok _) 0) ((res/Err _) 1)) 1)
+      (w/check "log header bad salt refused"
+        (match (lg/adml-header-encode 1 "short" 1) ((res/Ok _) 0) ((res/Err _) 1)) 1)
+      (w/check "log header decode rejects truncated"
+        (match (lg/adml-header-decode (sub hdr 0 35)) ((res/Err e) e) ((res/Ok _) "")) "truncated header"))))
+
+;; Frame encode-next-decode roundtrip with exact payload.
+(def- frame-roundtrip () -> str
+  (let* ((salt (salt-a))
+         (fr (must-str (lg/adml-frame-encode salt 1 10 "hello")))
+         (log (cat (header 1 salt 10) fr))
+         (next (lg/adml-next log (lg/ADML-HEADER-BYTES) salt 10)))
+    (cat
+      (w/check "log frame length" (len fr) 29)
+      (w/check "log frame opcode"
+        (match next ((lg/NextFrame f) (lg/frame-opcode f)) (_ -1)) 1)
+      (w/check "log frame lsn"
+        (match next ((lg/NextFrame f) (lg/frame-lsn f)) (_ -1)) 10)
+      (w/check "log frame payload"
+        (match next ((lg/NextFrame f) (lg/adml-frame-payload log f)) (_ "")) "hello")
+      (w/check "log frame end offset"
+        (match next ((lg/NextFrame f) (lg/frame-end f)) (_ -1)) 65)
+      (w/check "log frame bad opcode refused"
+        (match (lg/adml-frame-encode salt 9 10 "x") ((res/Ok _) 0) ((res/Err _) 1)) 1)
+      (w/check "log frame bad lsn refused"
+        (match (lg/adml-frame-encode salt 1 0 "x") ((res/Ok _) 0) ((res/Err _) 1)) 1)
+      (w/holds "log next end at log end"
+        (match (lg/adml-next log 65 salt 11) ((lg/NextEnd) t) (_ nil)) t))))
+
+;; Clean scans: required frames retry, cut skips, and tail detection.
+(def- scans () -> str
+  (let* ((raw (build-log (salt-a) 1 (list "a" "bb" "ccc"))))
+    (cat
+      (w/check "log scan clean count and last"
+        (summary raw 1 0 3 -1 nil) (cons 3 3))
+      (w/check "log scan cut skips prefix"
+        (summary raw 1 2 3 -1 nil) (cons 1 3))
+      (w/check "log scan truncated required"
+        (scan-error raw 1 0 5 -1 nil) "log-truncated")
+      (w/check "log scan seq mismatch"
+        (match (lg/adml-scan raw 2 (salt-a) 1 0 3 -1 nil 1000000)
+          ((res/Ok _) "ok") ((res/Err e) (lg/log-err-msg e))) "adml: sequence number mismatch")
+      (w/check "log scan salt mismatch"
+        (match (lg/adml-scan raw 1 (salt-b) 1 0 3 -1 nil 1000000)
+          ((res/Ok _) "") ((res/Err e) (lg/log-err-msg e))) "adml: salt mismatch")
+      (w/check "log scan first mismatch"
+        (scan-error raw 9 0 3 -1 nil) "adml: first LSN differs from the manifest")
+      (w/check "log scan budget zero clean"
+        (match (lg/adml-scan raw 1 (salt-a) 1 3 0 -1 nil 0)
+          ((res/Ok sc) (cons (len (lg/scan-frames sc)) (lg/scan-last-lsn sc))) ((res/Err e) (lg/log-err-msg e))) (cons 0 3)))))
+
+;; Single-rule negatives: CRC flip, torn tail, oversized and over-budget.
+(def- negatives () -> str
+  (let* ((raw (build-log (salt-a) 1 (list "alpha" "beta"))))
+    (cat
+      (w/check "log neg header crc flip"
+        (match (lg/adml-header-decode (flip raw 10)) ((res/Ok _) "ok") ((res/Err e) e))
+        "header CRC mismatch")
+      (w/check "log neg intact two-frame scan"
+        (summary raw 1 0 2 -1 nil) (cons 2 2))
+      (w/check "log neg torn tail is truncated"
+        (scan-error (sub raw 0 (fx- (len raw) 3)) 1 0 2 -1 nil) "log-truncated")
+      (w/check "log neg corrupt payload"
+        (match (lg/adml-scan (flip raw (fx+ (lg/ADML-HEADER-BYTES) 21)) 1 (salt-a) 1 0 2 -1 nil 1000000)
+          ((res/Ok _) "ok") ((res/Err e) (lg/log-err-msg e))) "log-corrupt: frame CRC mismatch")
+      (w/check "log neg oversized"
+        (match (lg/adml-scan (w/rep "x" (fx+ (lg/ADML-MAX-LOG-BYTES) 1)) 1 (salt-a) 1 0 3 -1 nil 1000000)
+          ((res/Ok _) "ok") ((res/Err e) (lg/log-err-msg e))) "adml: log larger than 16 MiB")
+      (w/check "log neg over budget"
+        (match (lg/adml-scan raw 1 (salt-a) 1 0 3 -1 nil 1)
+          ((res/Ok _) "ok") ((res/Err e) (lg/log-err-msg e))) "adml: more frames than the admitted budget")
+      (w/holds "log neg bad bounds text pinned"
+        (equal (lg/log-err-msg (lg/LogBadBounds "x")) "adml: bad bounds: x") "adml: bad bounds: x"))))
+
+;; Log error texts pinned exactly.
+(def- err-texts () -> str
+  (cat
+    (w/check "log err salt" (lg/log-err-msg (lg/LogSaltMismatch)) "adml: salt mismatch")
+    (w/check "log err seq" (lg/log-err-msg (lg/LogSeqMismatch)) "adml: sequence number mismatch")
+    (w/check "log err oversized" (lg/log-err-msg (lg/LogOversized)) "adml: log larger than 16 MiB")
+    (w/check "log err truncated" (lg/log-err-msg (lg/LogTruncated)) "log-truncated")
+    (w/holds "log err corrupt prefix" (equal (lg/log-err-msg (lg/LogCorrupt "r")) "log-corrupt: r") "log-corrupt: r")))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (constants) (header-roundtrip) (frame-roundtrip) (scans) (negatives) (err-texts))))
