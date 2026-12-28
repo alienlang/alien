@@ -2,7 +2,7 @@
 ;;; covering all 14 error codes (-1..-14), CVE-2007-4559 Tar-Slip, symlink/hardlink escape,
 ;;; unsigned checksum smuggling, base-256/non-canonical octal, SUID/SGID mode bits, PAX
 ;;; grammar & anti-smuggling, Tar-Bomb & 61-bit ceil512 overflow, padding/trailing EOF,
-;;; zero-alloc -into indexing, and canonical encoders (`--caps none --strict-types`).
+;;; zero-alloc -into indexing, canonical encoders, and Windows device names (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
@@ -262,10 +262,129 @@
       (fx= e65537-s0 -1) e65537-clean (fx= p65537-rc -1) (fx= p65537-s8 -1) p65537-clean
       (fx= rc-spin 3072) (fx= (tar/tar-meta-rc m-err) -8) (fx= (i64-vec-ref m-err 2) -1))))
 
+;; True iff tar-path-safe? and tar-link-safe? both answer want for every path in ps, without a trailing slash.
+(def- all-safe? ((ps (list str)) (want bool)) -> bool
+  (cond
+    ((null ps) t)
+    ((let* ((p (car ps)) (n (len p)) (k (if (fx= (byte p (fx- n 1)) 47) (fx- n 1) n)) (b (u8s p)))
+       (and (equal (tar/tar-path-safe? b 0 k) want) (equal (tar/tar-link-safe? b 0 k 1 t) want)
+            (equal (tar/tar-link-safe? b 0 k 0 nil) want)))
+     (all-safe? (cdr ps) want))
+    (t nil)))
+
+;; True iff stem is refused alone and wherever Windows would still open the device.
+(def- device-refused? ((stem str)) -> bool
+  (all-safe? (list stem (cat "d/" stem) (cat stem "/f") (cat "d/" stem "/f") (cat "d/" stem "/") (cat stem ".txt")
+                   (cat stem ".tar.gz") (cat stem ".") (cat stem " ") (cat stem " . .") (cat "d/" stem "  .x/y"))
+             nil))
+
+;; True iff COM and LPT are refused with every port digit from d through 9, in two letter cases.
+(def- ports-refused? ((d i64)) -> bool
+  (or (fx> d 9)
+      (and (device-refused? (cat "com" (str d))) (device-refused? (cat "COM" (str d)))
+           (device-refused? (cat "LpT" (str d))) (device-refused? (cat "lpt" (str d))) (ports-refused? (fx+ d 1)))))
+
+;; True iff COM and LPT are refused before the UTF-8 superscript C2 b.
+(def- superscript-refused? ((b i64)) -> bool
+  (let ((sup (cat (bytes-byte 194) (bytes-byte b))))
+    (and (device-refused? (cat "Com" sup)) (device-refused? (cat "LPT" sup)))))
+
+;; True iff COM and LPT are refused before every single byte from b through 255, which is never valid UTF-8.
+(def- high-bytes-refused? ((b i64)) -> bool
+  (or (fx> b 255)
+      (and (device-refused? (cat "COM" (bytes-byte b))) (device-refused? (cat "lpt" (bytes-byte b)))
+           (high-bytes-refused? (fx+ b 1)))))
+
+;; Decode the lowercase hex string h from offset i on.
+(def- unhex ((h str) (i i64)) -> str
+  (if (fx>= i (len h))
+    ""
+    (cat (bytes-byte (fx+ (fx* 16 (string-find "0123456789abcdef" (sub h i (fx+ i 1)) 0))
+                          (string-find "0123456789abcdef" (sub h (fx+ i 1) (fx+ i 2)) 0)))
+         (unhex h (fx+ i 2)))))
+
+;; Bytes that are not valid UTF-8: the superscripts 1, 2 and 3 of code pages 1252, 850, 437, 863, 869 and 949, GB18030,
+;; Shift_JIS-2004 and EUC-JIS-2004, then other text and sequences that are cut, overlong, surrogates or above U+10FFFF.
+(def- non-utf8-tails () -> (list str)
+  (list "b9" "b2" "b3" "fb" "fc" "fd" "a6" "99" "9a" "e9" "a9f6" "a9f7" "a9f8" "a9f5" "81308535" "81308536" "81308631"
+        "854b" "854c" "854f" "a9ac" "a9ad" "a9b0" "b231" "6120b2" "20b2" "616263646566b2" "80" "bf" "c2" "c231" "c0b2" "c1bf"
+        "e282" "e09fbf" "eda080" "edbfbf" "f08fbfbf" "f0908d" "f4908080" "f5808080" "ff" "c3a9b2"))
+
+;; Valid UTF-8 that is no superscript 1, 2 or 3, with the limits of each length. DD98, DD99 and DD9A are the
+;; superscripts of Johab, but also Arabic letters in UTF-8, so the modules cannot refuse them.
+(def- utf8-tails () -> (list str)
+  (list "c2b4" "c2b931" "c3a9" "c3b9" "dd98" "dd99" "dd9a" "dfbf" "e0a080" "e282ac" "ed9fbf" "ee8080" "efbfbf" "f0908080"
+        "f09f9880" "f48fbfbf" "20c3a9" "31c2b2" "7e"))
+
+;; Result of the encoder check for one entry named s.
+(def- encode-rc ((s str)) -> i64
+  (let ((b (u8s s)) (n (len s)))
+    (tar/tar-encode-hdr-check b 0 n b 0 0 b 0 0 420 0 0 0 0 48 512 0)))
+
+;; True iff COM and LPT are refused before every one of tails in hex, and the encoder reports -14.
+(def- tails-refused? ((tails (list str))) -> bool
+  (or (null tails)
+      (let* ((t1 (unhex (car tails) 0)) (a (cat "COM" t1)) (b (cat "lpt" t1)))
+        (and (device-refused? a) (device-refused? b) (fx= (encode-rc a) -14) (fx= (encode-rc b) -14) (tails-refused? (cdr tails))))))
+
+;; True iff COM and LPT are accepted before every one of tails in hex, also by the encoder.
+(def- tails-accepted? ((tails (list str))) -> bool
+  (or (null tails)
+      (let* ((t1 (unhex (car tails) 0)) (a (cat "COM" t1)) (b (cat "lpt" t1)))
+        (and (all-safe? (list a b (cat "d/" a) (cat b "/f") (cat a ".txt") (cat b " .x")) t)
+             (fx> (encode-rc a) 0) (fx> (encode-rc b) 0) (tails-accepted? (cdr tails))))))
+
+;; Copy of archive b whose first header holds text s in its field at offset o, with a new checksum.
+(def- hdr-text ((b u8-vec) (o i64) (s str)) -> !u8-vec
+  (rechk (put-str-loop (zero-span (clone b) o 32) o s 0) 0))
+
+;; Test Windows device names in member names, ustar prefixes, PAX records, link targets and the encoder, with near misses.
+(def- test-windows-devices () -> bool
+  (let* ((eb (u8-vec-make 0 0)) (ok (mk-file-tar "a.txt" "pkg" 420 "hi"))
+         (link (tar/tar-encode-eof-into
+                 (tar/tar-encode-hdr-into (u8s "a/lnk") 0 5 eb 0 0 (u8s "sub/b") 0 5 511 0 0 0 0 50 (u8-vec-make 1536 0) 0)
+                 512))
+         (s512 (u8-vec-make 512 77))
+         (e-name (tar/tar-encode-hdr-into (u8s "d/aux") 0 5 eb 0 0 eb 0 0 420 0 0 0 0 48 (clone s512) 0))
+         (e-link (tar/tar-encode-hdr-into (u8s "a") 0 1 eb 0 0 (u8s "NUL.x") 0 5 511 0 0 0 0 50 (clone s512) 0)))
+    (and
+      (device-refused? "con") (device-refused? "CON") (device-refused? "Prn") (device-refused? "AuX") (device-refused? "nul")
+      (device-refused? "CONIN$") (device-refused? "conout$") (device-refused? "Clock$")
+      (ports-refused? 0) (superscript-refused? 185) (superscript-refused? 178) (superscript-refused? 179)
+      (high-bytes-refused? 128) (tails-refused? (non-utf8-tails)) (tails-accepted? (utf8-tails))
+      (all-safe? (list "co" "cons" "CONSOLE.log" "_con" "con_" "co n" "con x" "con x.txt" " con" ".con" "x.con" "a.nul/b" "null"
+                       "aux1.c" "aux-data" "nulls" "console.txt" "com10" "prn-1" "com" "com.txt" "com/1" "lpt" "com10" "lpt10.txt" "com-" "com 1" "com1x" "com1 x" "conin" "coninx" "conin$x"
+                       "conin$$" "conout" "conou$" "clock" "clock$$" "clock$ x"
+                       (cat "com" (bytes-byte 126)) (cat "co" (bytes-byte 178)) (cat "nul" (bytes-byte 178))
+                       (cat "com" (bytes-byte 194) (bytes-byte 180)) (cat "lpt" (bytes-byte 194) (bytes-byte 185) "1")
+                       (cat "lpt" (bytes-byte 195) (bytes-byte 185)))
+                 t)
+      ;; Member names, directories and prefixes give -7, link targets -8, PAX records -9 and the encoder -14.
+      (fx= (val (hdr-text ok 0 "CON") 0) -7) (fx= (val (hdr-text ok 0 "dir/NUL.txt") 0) -7)
+      (fx= (val (hdr-text ok 0 "COM1.tar.gz") 0) -7) (fx= (val (hdr-text ok 0 "AUX") 0) -7)
+      (fx= (val (rechk (u8-vec-set (hdr-text (mk-file-tar "d" "" 420 "") 0 "prn/") 156 53) 0) 0) -7)
+      (fx= (val (hdr-text ok 345 "a/lpt9") 0) -7) (fx= (val (hdr-text ok 345 "a/lpt") 0) 2048)
+      (fx= (val (hdr-text ok 0 "console.txt") 0) 2048) (fx= (val (hdr-text ok 0 "aux-data") 0) 2048)
+      (fx= (val (hdr-text link 157 "CON") 1) -8) (fx= (val (hdr-text link 157 "dir/NUL.txt") 1) -8)
+      (fx= (val (hdr-text link 157 "COM1.tar.gz") 1) -8) (fx= (val (hdr-text link 157 "AUX") 1) -8)
+      (fx= (val (rechk (u8-vec-set (hdr-text link 157 "Com9") 156 49) 0) 1) -8)
+      (fx= (val (hdr-text link 157 "com10") 1) 1536) (fx= (val (hdr-text link 157 "nulls") 1) 1536)
+      (fx= (val (mk-pax-tar "14 path=a/nul\n" "pax/f0" 48 "" 0 "") 2) -9)
+      (fx= (val (mk-pax-tar "13 path=CON/\n" "pax/d0/" 53 "" 0 "") 2) -9)
+      (fx= (val (mk-pax-tar "15 path=a/null\n" "pax/f0" 48 "" 0 "") 2) 2560)
+      (fx= (val (mk-pax-tar "18 linkpath=AUX.c\n" "a/l" 50 "ok" 0 "") 3) -9)
+      (fx= (val (mk-pax-tar "19 linkpath=AUX1.c\n" "a/l" 50 "ok" 0 "") 3) 2560)
+      (fx= (tar/tar-encode-hdr-check (u8s "d/aux") 0 5 eb 0 0 eb 0 0 420 0 0 0 0 48 512 0) -14)
+      (fx= (tar/tar-encode-hdr-check (u8s "a") 0 1 (u8s "con") 0 3 eb 0 0 420 0 0 0 0 48 512 0) -14)
+      (fx= (tar/tar-encode-hdr-check (u8s "a") 0 1 eb 0 0 (u8s "NUL.x") 0 5 511 0 0 0 0 50 512 0) -14)
+      (fx= (tar/tar-encode-hdr-check (u8s "nulls") 0 5 (u8s "com") 0 3 (u8s "auxs") 0 4 511 0 0 0 0 49 512 0) 512)
+      (u8-eq? e-name s512) (u8-eq? e-link s512))))
+
 (def main () -> str
   (cond
     ((not (test-primitives)) (error "tar_checked_test: primitives failed"))
     ((not (test-errors-1-to-7)) (error "tar_checked_test: errors -1..-7 failed"))
     ((not (test-errors-8-to-14)) (error "tar_checked_test: errors -8..-14 failed"))
     ((not (test-index-and-reuse)) (error "tar_checked_test: index/reuse failed"))
+    ((not (test-windows-devices)) (error "tar_checked_test: Windows device names failed"))
     (t "TAR_CHECKED_OK ALL_TESTS_PASSED")))

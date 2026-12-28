@@ -3620,10 +3620,10 @@ verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/png_checked/PngCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite png --lean "$$LEAN_BIN" --jobs $(PNG_MUTANT_JOBS) --fuzz-iters 500000
 
-# Checked POSIX ustar + PAX Tar anti-CVE codec Lean 4.36.0 files (89-root mechanical alien-lean extraction + Tar proofs; referenced by verify-tar-checked).
+# Checked POSIX ustar + PAX Tar anti-CVE codec Lean 4.36.0 files (94-root mechanical alien-lean extraction + Tar proofs; referenced by verify-tar-checked).
 TAR_CHECKED_LEAN_FILES := bench/verify/tar_checked/TarCheckedExtracted.lean bench/verify/tar_checked/TarCheckedProof.lean
 
-# Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 89-root extraction + universal Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 97 real-production mutants + 500K fuzz).
+# Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 94-root extraction + universal Windows-device-name/Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 154 real-production mutants + 500K fuzz).
 TAR_MUTANT_JOBS ?= 16
 verify-tar-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3642,10 +3642,10 @@ verify-tar-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tar_checked/TarCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite tar --lean "$$LEAN_BIN" --jobs $(TAR_MUTANT_JOBS)
 
-# Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb anti-CVE codec Lean 4.36.0 files (80-root mechanical alien-lean extraction + Zip proofs; referenced by verify-zip-checked).
+# Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb anti-CVE codec Lean 4.36.0 files (85-root mechanical alien-lean extraction + Zip proofs; referenced by verify-zip-checked).
 ZIP_CHECKED_LEAN_FILES := bench/verify/zip_checked/ZipCheckedExtracted.lean bench/verify/zip_checked/ZipCheckedProof.lean
 
-# Verify lib/zip_checked Lean 4.36.0 proofs (zero-drift 80-root extraction + universal Zip-Slip CVE-2018-1002200/Janus CVE-2017-13156/ZIP64/extra-TLV-EOCD-tail-sig/overlapping-LFH/ratio-cap-zip-bomb/CRC32/flags/reused-meta/61-bit/encoder-untouched theorems + concrete witnesses + 104 real-production mutants + 500K fuzz).
+# Verify lib/zip_checked Lean 4.36.0 proofs (zero-drift 85-root extraction + universal Windows-device-name/Zip-Slip CVE-2018-1002200/Janus CVE-2017-13156/ZIP64/extra-TLV-EOCD-tail-sig/overlapping-LFH/ratio-cap-zip-bomb/CRC32/flags/reused-meta/61-bit/encoder-untouched theorems + concrete witnesses + 161 real-production mutants + 500K fuzz).
 ZIP_MUTANT_JOBS ?= 16
 verify-zip-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

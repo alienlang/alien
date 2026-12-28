@@ -1,7 +1,7 @@
 ;;; tests/stdlib/codec/zip_checked_test.aln -- PKZIP / ZIP64 / Zip-Slip (CVE-2018-1002200) /
 ;;; Android APK Janus (CVE-2017-13156) / Overlapping-Entry & Ratio Zip-Bomb Anti-CVE
 ;;; test suite covering all 14 error codes (-1..-14), ZIP64, Data Descriptors,
-;;; symlink/special-mode blocking, encode-validate round-trips, and 0 B GC delta
+;;; symlink/special-mode blocking, Windows device names, encode-validate round-trips, and 0 B GC delta
 ;;; (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -563,6 +563,104 @@
       (fx= (val straddle-21 0) -2) (fx= (val straddle-21 1) -2)
       (fx= (val straddle-22 0) -2) (fx= (val straddle-22 1) -2))))
 
+;; True iff zip-path-safe? answers want for every path in ps.
+(def- all-safe? ((ps (list str)) (want bool)) -> bool
+  (cond
+    ((null ps) t)
+    ((equal (z/zip-path-safe? (u8s (car ps)) 0 (len (car ps))) want) (all-safe? (cdr ps) want))
+    (t nil)))
+
+;; True iff stem is refused alone and wherever Windows would still open the device.
+(def- device-refused? ((stem str)) -> bool
+  (all-safe? (list stem (cat "d/" stem) (cat stem "/f") (cat "d/" stem "/f") (cat "d/" stem "/") (cat stem ".txt")
+                   (cat stem ".tar.gz") (cat stem ".") (cat stem " ") (cat stem " . .") (cat "d/" stem "  .x/y"))
+             nil))
+
+;; True iff COM and LPT are refused with every port digit from d through 9, in two letter cases.
+(def- ports-refused? ((d i64)) -> bool
+  (or (fx> d 9)
+      (and (device-refused? (cat "com" (str d))) (device-refused? (cat "COM" (str d)))
+           (device-refused? (cat "LpT" (str d))) (device-refused? (cat "lpt" (str d))) (ports-refused? (fx+ d 1)))))
+
+;; True iff COM and LPT are refused before the UTF-8 superscript C2 b.
+(def- superscript-refused? ((b i64)) -> bool
+  (let ((sup (cat (bytes-byte 194) (bytes-byte b))))
+    (and (device-refused? (cat "Com" sup)) (device-refused? (cat "LPT" sup)))))
+
+;; True iff COM and LPT are refused before every single byte from b through 255, which is never valid UTF-8.
+(def- high-bytes-refused? ((b i64)) -> bool
+  (or (fx> b 255)
+      (and (device-refused? (cat "COM" (bytes-byte b))) (device-refused? (cat "lpt" (bytes-byte b)))
+           (high-bytes-refused? (fx+ b 1)))))
+
+;; Decode the lowercase hex string h from offset i on.
+(def- unhex ((h str) (i i64)) -> str
+  (if (fx>= i (len h))
+    ""
+    (cat (bytes-byte (fx+ (fx* 16 (string-find "0123456789abcdef" (sub h i (fx+ i 1)) 0))
+                          (string-find "0123456789abcdef" (sub h (fx+ i 1) (fx+ i 2)) 0)))
+         (unhex h (fx+ i 2)))))
+
+;; Bytes that are not valid UTF-8: the superscripts 1, 2 and 3 of code pages 1252, 850, 437, 863, 869 and 949, GB18030,
+;; Shift_JIS-2004 and EUC-JIS-2004, then other text and sequences that are cut, overlong, surrogates or above U+10FFFF.
+(def- non-utf8-tails () -> (list str)
+  (list "b9" "b2" "b3" "fb" "fc" "fd" "a6" "99" "9a" "e9" "a9f6" "a9f7" "a9f8" "a9f5" "81308535" "81308536" "81308631"
+        "854b" "854c" "854f" "a9ac" "a9ad" "a9b0" "b231" "6120b2" "20b2" "616263646566b2" "80" "bf" "c2" "c231" "c0b2" "c1bf"
+        "e282" "e09fbf" "eda080" "edbfbf" "f08fbfbf" "f0908d" "f4908080" "f5808080" "ff" "c3a9b2"))
+
+;; Valid UTF-8 that is no superscript 1, 2 or 3, with the limits of each length. DD98, DD99 and DD9A are the
+;; superscripts of Johab, but also Arabic letters in UTF-8, so the modules cannot refuse them.
+(def- utf8-tails () -> (list str)
+  (list "c2b4" "c2b931" "c3a9" "c3b9" "dd98" "dd99" "dd9a" "dfbf" "e0a080" "e282ac" "ed9fbf" "ee8080" "efbfbf" "f0908080"
+        "f09f9880" "f48fbfbf" "20c3a9" "31c2b2" "7e"))
+
+;; Result of the encoder check for one entry named s.
+(def- encode-rc ((s str)) -> i64
+  (let ((b (u8s s)) (n (len s)))
+    (z/zip-encode-stored-entry-check b 0 n b 0 0 -1 256 0)))
+
+;; True iff COM and LPT are refused before every one of tails in hex, and the encoder reports -14.
+(def- tails-refused? ((tails (list str))) -> bool
+  (or (null tails)
+      (let* ((t1 (unhex (car tails) 0)) (a (cat "COM" t1)) (b (cat "lpt" t1)))
+        (and (device-refused? a) (device-refused? b) (fx= (encode-rc a) -14) (fx= (encode-rc b) -14) (tails-refused? (cdr tails))))))
+
+;; True iff COM and LPT are accepted before every one of tails in hex, also by the encoder.
+(def- tails-accepted? ((tails (list str))) -> bool
+  (or (null tails)
+      (let* ((t1 (unhex (car tails) 0)) (a (cat "COM" t1)) (b (cat "lpt" t1)))
+        (and (all-safe? (list a b (cat "d/" a) (cat b "/f") (cat a ".txt") (cat b " .x")) t)
+             (fx> (encode-rc a) 0) (fx> (encode-rc b) 0) (tails-accepted? (cdr tails))))))
+
+;; Test Windows device names in entry names, symlink targets and both encoders, with near misses that stay valid.
+(def- test-windows-devices () -> bool
+  (let* ((ok (mk-zip "a.txt" "hello"))
+         (name-dev (put-str-loop (put-str-loop (clone ok) 30 "NUL.x" 0) 86 "NUL.x" 0))
+         (name-near (put-str-loop (put-str-loop (clone ok) 30 "NULLx" 0) 86 "NULLx" 0))
+         ((s0 !u8-vec) (put-str-loop (clone ok) 35 "x/con" 0))
+         (crc (z/zip-crc32 (u8s "x/con") 0 5))
+         (sym-dev (wr32 (wr32 (wr32 s0 14 crc) 56 crc) 78 2717843456))
+         (s64 (u8-vec-make 64 77))
+         (e1 (z/zip-encode-stored-entry-into (u8s "d/aux") 0 5 (u8s "hi") 0 2 -1 (clone s64) 0))
+         (e2 (z/zip-encode-single-file-archive-into (u8s "PRN") 0 3 (u8s "") 0 0 -1 (u8-vec-make 200 77) 0)))
+    (and
+      (device-refused? "con") (device-refused? "CON") (device-refused? "Prn") (device-refused? "AuX") (device-refused? "nul")
+      (device-refused? "CONIN$") (device-refused? "conout$") (device-refused? "Clock$")
+      (ports-refused? 0) (superscript-refused? 185) (superscript-refused? 178) (superscript-refused? 179)
+      (high-bytes-refused? 128) (tails-refused? (non-utf8-tails)) (tails-accepted? (utf8-tails))
+      (all-safe? (list "co" "cons" "CONSOLE.log" "_con" "con_" "co n" "con x" "con x.txt" " con" ".con" "x.con" "a.nul/b" "null"
+                       "aux1.c" "prn-1" "com" "com.txt" "com/1" "lpt" "com10" "lpt10.txt" "com-" "com 1" "com1x" "com1 x" "conin" "coninx" "conin$x"
+                       "conin$$" "conout" "conou$" "clock" "clock$$" "clock$ x"
+                       (cat "com" (bytes-byte 126)) (cat "co" (bytes-byte 178)) (cat "nul" (bytes-byte 178))
+                       (cat "com" (bytes-byte 194) (bytes-byte 180)) (cat "lpt" (bytes-byte 194) (bytes-byte 185) "1")
+                       (cat "lpt" (bytes-byte 195) (bytes-byte 185)))
+                 t)
+      (fx= (val name-dev 0) -10) (fx= (val name-near 0) 113)
+      (fx= (val sym-dev 16) -10)
+      (fx= (z/zip-encode-stored-entry-check (u8s "d/aux") 0 5 (u8s "hi") 0 2 -1 64 0) -14)
+      (fx= (z/zip-encode-single-file-archive-check (u8s "PRN") 0 3 (u8s "") 0 0 -1 200 0) -14)
+      (u8-eq? e1 s64) (u8-eq? e2 (u8-vec-make 200 77)))))
+
 ;; Main test runner returning pass sentinel or raising an explicit error.
 (def main () -> str
   (cond
@@ -572,4 +670,5 @@
     ((not (test-roundtrip-and-reuse)) (error "zip_checked_test: roundtrip/reuse failed"))
     ((not (test-round2-hardening)) (error "zip_checked_test: round2 hardening failed"))
     ((not (test-round3-seal)) (error "zip_checked_test: round3 seal failed"))
+    ((not (test-windows-devices)) (error "zip_checked_test: Windows device names failed"))
     (t "ZIP_CHECKED_OK ALL_TESTS_PASSED")))

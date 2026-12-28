@@ -43,7 +43,7 @@
     (make-Entry "sqlite" "sqlite_checked" 100 8 "SQLITE_MUTANT_JOBS" 'fuzz)
     (make-Entry "ssh" "ssh_checked" 109 16 "SSH_MUTANT_JOBS" 'plain)
     (make-Entry "swiss" "swiss_map" 28 6 "" 'plain)
-    (make-Entry "tar" "tar_checked" 97 12 "TAR_MUTANT_JOBS" 'fuzz)
+    (make-Entry "tar" "tar_checked" 154 12 "TAR_MUTANT_JOBS" 'fuzz)
     (make-Entry "tls13" "tls13_checked" 103 8 "TLS13_MUTANT_JOBS" 'plain)
     (make-Entry "ttf" "ttf_checked" 100 8 "TTF_MUTANT_JOBS" 'fuzz)
     (make-Entry "uri" "uri_checked" 88 16 "URI_MUTANT_JOBS" 'plain)
@@ -53,7 +53,7 @@
     (make-Entry "ws" "ws_checked" 39 8 "" 'plain)
     (make-Entry "x509" "x509_checked" 105 16 "X509_MUTANT_JOBS" 'plain)
     (make-Entry "xz" "xz_checked" 100 8 "XZ_MUTANT_JOBS" 'fuzz)
-    (make-Entry "zip" "zip_checked" 104 12 "ZIP_MUTANT_JOBS" 'fuzz)
+    (make-Entry "zip" "zip_checked" 161 12 "ZIP_MUTANT_JOBS" 'fuzz)
     (make-Entry "zstd" "zstd_checked" 100 8 "ZSTD_MUTANT_JOBS" 'fuzz)))
 
 ;; Guard against ambiguous aliases and accidental duplicate registrations.

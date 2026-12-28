@@ -55,25 +55,132 @@
 (def- ref-seg-bad-byte? ((b i64)) -> bool
   (or (fx< b 32) (fx= b 127) (fx= b 92) (fx= b 58)))
 
+;; Device stems for the oracle and the generator: odd entries are near misses that must stay valid. From 32 on, `com` and
+;; `lpt` meet superscripts of code pages 1252, 437, 850 and 949, GB18030, Shift_JIS-2004 and EUC-JIS-2004, or valid UTF-8.
+(def- device-stem ((k i64)) -> str
+  (case (fxmod k 48)
+    (0 "con") (1 "cons") (2 "prn") (3 "prm") (4 "aux") (5 "au") (6 "nul") (7 "null")
+    (8 "conin$") (9 "conin") (10 "conout$") (11 "conout$$") (12 "clock$") (13 "clock") (14 "com0") (15 "com")
+    (16 "com9") (17 "com10") (18 "lpt0") (19 "lptx") (20 "lpt9") (21 "lpt") (22 "com5") (23 "co m")
+    (24 (cat "com" (bytes-byte 194) (bytes-byte 185))) (25 (cat "com" (bytes-byte 194) (bytes-byte 180)))
+    (26 (cat "lpt" (bytes-byte 194) (bytes-byte 178))) (27 (cat "lp" (bytes-byte 178)))
+    (28 (cat "com" (bytes-byte 194) (bytes-byte 179))) (29 (cat (bytes-byte 194) (bytes-byte 179)))
+    (30 "lpt4") (31 "com/1") (32 (cat "com" (bytes-byte 178))) (33 (cat "nul" (bytes-byte 178)))
+    (34 (cat "com" (bytes-byte 253))) (35 (cat "com" (bytes-byte 195) (bytes-byte 169))) (36 (cat "lpt" (bytes-byte 251)))
+    (37 (cat "lpt" (bytes-byte 126))) (38 (cat "lpt" (bytes-byte 178) "1")) (39 (cat "con" (bytes-byte 166)))
+    (40 (cat "com" (bytes-byte 169) (bytes-byte 172))) (41 (cat (bytes-byte 153) "com")) (42 (cat "com" (bytes-byte 133) "K"))
+    (43 (cat "com" (bytes-byte 221) (bytes-byte 153))) (44 (cat "lpt" (bytes-byte 169) (bytes-byte 248)))
+    (45 (cat "lpt" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) (46 (cat "com" (bytes-byte 129) "0" (bytes-byte 133) "5")) (else "nul1")))
+
+;; Code point c in the n-byte form of UTF-8, also when that form is too long for c or c has none.
+(def- utf8-seq ((n i64) (c i64)) -> str
+  (let ((last (bytes-byte (fx+ 128 (fxmod c 64)))) (more (bytes-byte (fx+ 128 (fxmod (fx/ c 64) 64)))))
+    (case n
+      (1 (bytes-byte c))
+      (2 (cat (bytes-byte (fx+ 192 (fx/ c 64))) last))
+      (3 (cat (bytes-byte (fx+ 224 (fx/ c 4096))) more last))
+      (else (cat (bytes-byte (fx+ 240 (fx/ c 262144))) (bytes-byte (fx+ 128 (fxmod (fx/ c 4096) 64))) more last)))))
+
+;; UTF-8 bytes of the code point c.
+(def- utf8-char ((c i64)) -> str
+  (utf8-seq (cond ((fx< c 128) 1) ((fx< c 2048) 2) ((fx< c 65536) 3) (t 4)) c))
+
+;; Value of the low 6 bits of each byte of s[i..e) after acc.
+(def- low-bits ((s str) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx>= i e) acc (low-bits s (fx+ i 1) e (fx+ (fx* acc 64) (fxmod (byte s i) 64)))))
+
+;; True iff s[i..) is valid UTF-8: each character decodes to a scalar value whose encoding gives the same bytes back.
+(def- ref-utf8? ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let* ((b (byte s i)) (n (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))) (e (fx+ i n)))
+        (and (fx<= e (len s))
+             (let ((c (if (fx= n 1) b (low-bits s (fx+ i 1) e (fxmod b (case n (2 32) (3 16) (else 8)))))))
+               (and (fx< c 1114112) (or (fx< c 55296) (fx>= c 57344)) (equal (utf8-char c) (sub s i e)) (ref-utf8? s e)))))))
+
+;; True iff lowercase stem is one of the even entries k, k+2, .. 30 of device-stem, or COM or LPT before another port
+;; digit or before bytes that are not valid UTF-8.
+(def- ref-device-stem? ((stem str) (k i64)) -> bool
+  (cond
+    ((fx<= k 30) (or (equal stem (device-stem k)) (ref-device-stem? stem (fx+ k 2))))
+    ((fx< (len stem) 4) nil)
+    ((not (or (equal (sub stem 0 3) "com") (equal (sub stem 0 3) "lpt"))) nil)
+    (t (or (not (ref-utf8? stem 3)) (and (fx= (len stem) 4) (fx>= (string-find "0123456789" (sub stem 3 4) 0) 0))))))
+
+;; Drop the spaces at the end of s.
+(def- drop-spaces ((s str)) -> str
+  (let ((n (fx- (len s) 1)))
+    (if (and (fx>= n 0) (fx= (byte s n) 32)) (drop-spaces (sub s 0 n)) s)))
+
+;; ASCII-lowercase copy of buf[i..e) appended to sb.
+(def- lower-slice ((buf &u8-vec) (i i64) (e i64) (sb !strbuf)) -> str
+  (if (fx>= i e)
+    (strbuf-to-str sb)
+    (let ((b (u8-vec-ref buf i)))
+      (lower-slice buf (fx+ i 1) e (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+;; True iff path segment buf[s..e) is a Windows device: its text before the first dot, without trailing spaces.
+(def- ref-device-seg? ((buf &u8-vec) (s i64) (e i64)) -> bool
+  (let* ((seg (lower-slice buf s e (strbuf-new 32))) (dot (bytes-find-byte seg 0 46)))
+    (ref-device-stem? (drop-spaces (if (fx< dot 0) seg (sub seg 0 dot))) 0)))
+
+;; Copy s[i..) to sb with a pseudo-random subset of its letters in upper case.
+(def- mixed-case ((s str) (i i64) (r i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let* ((b (byte s i)) (up (and (fx>= b 97) (fx<= b 122) (fx= (fxmod r 2) 0))))
+      (mixed-case s (fx+ i 1) (rng-next r) (strbuf-push-byte! sb (if up (fx- b 32) b))))))
+
+;; Append n bytes to sb: mostly first and later bytes of UTF-8 characters and the limits between them, some ASCII.
+(def- port-tail ((n i64) (r i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((v (fx/ r 8)))
+      (port-tail (fx- n 1) (rng-next r)
+        (strbuf-push-byte! sb
+          (case (fxmod r 8)
+            (0 (fx+ 194 (fxmod v 30))) (1 (fx+ 224 (fxmod v 16))) (2 (fx+ 240 (fxmod v 6))) (3 (fx+ 32 (fxmod v 95)))
+            (4 (case (fxmod v 8) (0 127) (1 128) (2 143) (3 144) (4 159) (5 160) (6 191) (else 192)))
+            (5 (fx+ 128 (fxmod v 128))) (else (fx+ 128 (fxmod v 64)))))))))
+
+;; A sequence for a code point next to one of the limits of UTF-8: 7F, 7FF, D7FF, DFFF, FFFF and 10FFFF.
+(def- edge-char ((r i64)) -> str
+  (let ((d (fxmod (fx/ r 8) 3)))
+    (case (fxmod r 8)
+      (0 (utf8-seq 2 (fx+ 126 d))) (1 (utf8-seq 2 (fx+ 2045 d))) (2 (utf8-seq 3 (fx+ 2046 d))) (3 (utf8-seq 3 (fx+ 55294 d)))
+      (4 (utf8-seq 3 (fx+ 57342 d))) (5 (utf8-seq 3 (fx+ 65533 d))) (6 (utf8-seq 4 (fx+ 65534 d)))
+      (else (utf8-seq 4 (fx+ 1114110 d))))))
+
+;; Build a path around one device stem or near miss, or in a quarter of all cases COM or LPT before random bytes or
+;; before a UTF-8 limit: an optional directory, a random letter case and a suffix.
+(def- device-path-str ((s i64)) -> str
+  (let ((stem (if (fx= (fxmod (fx/ s 4096) 4) 0)
+                (cat (if (fx= (fxmod (fx/ s 16384) 2) 0) "com" "lpt")
+                     (if (fx= (fxmod (fx/ s 32768) 2) 0)
+                       (edge-char (rng-next s))
+                       (port-tail (fx+ 1 (fxmod (fx/ s 65536) 5)) (rng-next s) (strbuf-new 8))))
+                (device-stem (fx/ s 64)))))
+    (cat (case (fxmod s 8) (0 "a/") (1 "x.y/") (2 "x.") (else ""))
+         (mixed-case stem 0 s (strbuf-new 8))
+         (case (fxmod (fx/ s 8) 8) (0 ".txt") (1 " ") (2 "  .b") (3 "/") (4 "/c") (5 ". .") (6 " x") (else "")))))
+
+;; True iff path segment buf[s..e) is non-empty, neither "." nor "..", and no Windows device.
+(def- ref-seg-ok? ((buf &u8-vec) (s i64) (e i64)) -> bool
+  (let ((n (fx- e s)))
+    (cond
+      ((fx= n 0) nil)
+      ((and (fx= n 1) (fx= (u8-vec-ref buf s) 46)) nil)
+      ((and (fx= n 2) (fx= (u8-vec-ref buf s) 46) (fx= (u8-vec-ref buf (fx+ s 1)) 46)) nil)
+      (t (not (ref-device-seg? buf s e))))))
+
 ;; Segment-by-segment downward-only Tar-Slip & link reference scanner.
 (def- ref-link-scan ((buf &u8-vec) (i i64) (end i64) (seg-s i64)) -> bool
   (if (fx= i end)
-    (let ((slen (fx- end seg-s)))
-      (cond
-        ((fx= slen 0) nil)
-        ((and (fx= slen 1) (fx= (u8-vec-ref buf seg-s) 46)) nil)
-        ((and (fx= slen 2) (fx= (u8-vec-ref buf seg-s) 46) (fx= (u8-vec-ref buf (fx+ seg-s 1)) 46)) nil)
-        (t t)))
+    (ref-seg-ok? buf seg-s end)
     (let ((b (u8-vec-ref buf i)))
       (cond
         ((ref-seg-bad-byte? b) nil)
         ((fx= b 47)
-         (let ((slen (fx- i seg-s)))
-           (cond
-             ((fx= slen 0) nil)
-             ((and (fx= slen 1) (fx= (u8-vec-ref buf seg-s) 46)) nil)
-             ((and (fx= slen 2) (fx= (u8-vec-ref buf seg-s) 46) (fx= (u8-vec-ref buf (fx+ seg-s 1)) 46)) nil)
-             (t (ref-link-scan buf (fx+ i 1) end (fx+ i 1))))))
+         (if (ref-seg-ok? buf seg-s i) (ref-link-scan buf (fx+ i 1) end (fx+ i 1)) nil))
         (t (ref-link-scan buf (fx+ i 1) end seg-s))))))
 
 ;; Reference link/path safety oracle for Fuzz Suite 1.
@@ -102,7 +209,7 @@
     (4 "..") (5 ".") (6 "a/") (7 "a\\b") (8 "C:foo")
     (9 "../b") (10 "../../b") (else "a/b/c.txt")))
 
-;; Fuzz Suite 1: 100,000 differential tar-path-safe? + tar-link-safe? iterations.
+;; Fuzz Suite 1: 100,000 differential tar-path-safe? + tar-link-safe? iterations, a quarter around Windows device names.
 (def- fuzz-paths-loop ((rem i64) (s i64) (b !u8-vec)) -> (values i64 i64)
   (if (fx<= rem 0)
     (values 0 s)
@@ -110,8 +217,8 @@
            (s2 (rng-next s1))
            (pdepth (fxmod s2 5))
            (is-sym (fx= (fxmod (fx/ s2 5) 2) 1))
-           (targeted (fx= (fxmod rem 4) 0))
-           (pat (if targeted (targeted-path-str (fx/ rem 4)) ""))
+           (targeted (fx< (fxmod rem 4) 2))
+           (pat (case (fxmod rem 4) (0 (targeted-path-str (fx/ rem 4))) (1 (device-path-str s1)) (else "")))
            (plen (if targeted (len pat) (fxmod s1 17)))
            ((b1 !u8-vec) (if targeted (write-str b 0 pat 0) (fill-adv-path b 0 plen s2)))
            (ok-p (equal (tar/tar-path-safe? b1 0 plen) (ref-link-safe? b1 plen 0 nil)))

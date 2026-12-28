@@ -303,10 +303,13 @@ theorem tar_path_safe_rejects_tar_slip (buf : List Int) (pos plen : Int) :
       tar_checked_tar_path_safe_p_typed buf pos plen = false) := by
   have hps : forall p : Int, (hp : 0 < p) -> tar_checked_tar_path_safe_p_typed buf pos p =
       if tar_checked_check_span_typed (aU8VecLenTyped buf) pos p = true
-      then tar_checked_link_safe_loop_typed buf pos 0 p (by omega) else false := by
+      then tar_checked_link_safe_loop_typed buf pos 0 p (by omega) &&
+        !tar_checked_path_device_loop_typed buf pos 0 false p (by omega) else false := by
     intro p hp; unfold tar_checked_tar_path_safe_p_typed tar_checked_tar_link_safe_p_typed
     simp only [show p > 0 by omega, show (0 : Int) >= 0 by omega, show (0 : Int) <= 1048576 by omega,
       reduceDIte, dite_eq_ite, reduceIte]
+    cases tar_checked_link_safe_loop_typed buf pos 0 p (by omega) <;>
+      simp only [Bool.true_and, Bool.false_and, reduceIte, Bool.false_eq_true]
   have hk : forall p : Int, 0 < p -> exists k : Nat, p = (k : Int) :=
     fun p hp => Exists.intro p.toNat (Int.toNat_of_nonneg (by omega)).symm
   have hz : forall i st : Int, tar_checked_link_safe_loop_typed buf i st 0 (by omega) = decide (st = 3) := by
@@ -322,11 +325,11 @@ theorem tar_path_safe_rejects_tar_slip (buf : List Int) (pos plen : Int) :
       simp only [show Not (plen > 0) by omega, reduceDIte]
     . rw [hps plen (by omega), hst pos 0 plen (by omega), h0]
       simp only [show tar_checked_link_next_st_typed 47 0 = -1 by decide, show (-1 : Int) < 0 by omega,
-        reduceIte, ite_self]
+        reduceIte, Bool.false_and, ite_self]
   . refine Exists.elim hex (fun j hj => ?_)
     refine Exists.elim (hk plen (by omega)) (fun k hk' => ?_); subst hk'
     rw [hps _ (by omega), link_safe_loop_rejects_bad_byte_nat k buf pos 0 j hj.1 hj.2.1
-      (by simp only [tar_checked_path_byte_bad_p_typed, Bool.or_eq_true, decide_eq_true_eq]; omega), ite_self]
+      (by simp only [tar_checked_path_byte_bad_p_typed, Bool.or_eq_true, decide_eq_true_eq]; omega), Bool.false_and, ite_self]
   . subst h1; rw [hps 1 (by omega), hst pos 0 1 (by omega), h0]
     simp only [show tar_checked_link_next_st_typed 46 0 = 1 by decide, show Not ((1 : Int) < 0) by omega,
       reduceIte, show (1 : Int) - 1 = 0 by rfl, hz]; simp
@@ -340,24 +343,723 @@ theorem tar_path_safe_rejects_tar_slip (buf : List Int) (pos plen : Int) :
     simp only [show tar_checked_link_next_st_typed 46 0 = 1 by decide, show Not ((1 : Int) < 0) by omega, reduceIte]
     rw [hst (pos + 1) 1 (plen - 1) (by omega), h1]
     simp only [show tar_checked_link_next_st_typed 47 1 = -1 by decide, show (-1 : Int) < 0 by omega,
-      reduceIte, ite_self]
+      reduceIte, Bool.false_and, ite_self]
   . rw [hps plen (by omega), hst pos 0 plen (by omega), h0]
     simp only [show tar_checked_link_next_st_typed 46 0 = 1 by decide, show Not ((1 : Int) < 0) by omega, reduceIte]
     rw [hst (pos + 1) 1 (plen - 1) (by omega), h1]
     simp only [show tar_checked_link_next_st_typed 46 1 = 2 by decide, show Not ((2 : Int) < 0) by omega, reduceIte]
     rw [hst (pos + 1 + 1) 2 (plen - 1 - 1) (by omega), show pos + 1 + 1 = pos + 2 by omega, h2]
     simp only [show tar_checked_link_next_st_typed 47 2 = -1 by decide, show (-1 : Int) < 0 by omega,
-      reduceIte, ite_self]
+      reduceIte, Bool.false_and, ite_self]
   . refine Exists.elim hex (fun j hj => ?_)
     refine Exists.elim (hk plen (by omega)) (fun k hk' => ?_); subst hk'
     rw [hps _ (by omega), link_safe_loop_rejects_double_slash_nat k buf pos 0 j hj.1 hj.2.1 hj.2.2.1 hj.2.2.2,
-      ite_self]
+      Bool.false_and, ite_self]
   . refine Exists.elim (hk plen (by omega)) (fun k hk' => ?_); subst hk'
-    rw [hps _ (by omega), link_safe_loop_rejects_trailing_slash_nat k buf pos 0 (by omega) hl, ite_self]
+    rw [hps _ (by omega), link_safe_loop_rejects_trailing_slash_nat k buf pos 0 (by omega) hl, Bool.false_and, ite_self]
   . refine Exists.elim hex (fun j hj => ?_)
     refine Exists.elim (hk plen (by omega)) (fun k hk' => ?_); subst hk'
     rw [hps _ (by omega), link_safe_loop_rejects_dotdot_slash_nat k buf pos 0 j hj.1 hj.2.1 hj.2.2.1 hj.2.2.2.1
-      hj.2.2.2.2.1 hj.2.2.2.2.2, ite_self]
+      hj.2.2.2.2.1 hj.2.2.2.2.2, Bool.false_and, ite_self]
+
+private def strBytes (s : String) : List Int :=
+  s.toList.map (fun c => (c.toNat : Int))
+
+/-- What follows `COM` or `LPT` in a device name: a digit, or a superscript 1, 2 or 3 in UTF-8. -/
+def windowsPortTails : List (List Int) :=
+  (List.range 10).map (fun (d : Nat) => [48 + (d : Int)]) ++ [[194, 185], [194, 178], [194, 179]]
+
+/-- Every Windows device name in lowercase bytes. -/
+def windowsDeviceStems : List (List Int) :=
+  ["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"].map strBytes ++
+  windowsPortTails.map (fun t => strBytes "com" ++ t) ++ windowsPortTails.map (fun t => strBytes "lpt" ++ t)
+
+/-- ASCII lowercase of one byte. -/
+def asciiLower (b : Int) : Int := if 65 <= b /\ b <= 90 then b + 32 else b
+
+/-- Packed key that `path-device-loop` holds after reading the stem bytes `w`. -/
+def deviceStemKey (key : Int) (w : List Int) : Int :=
+  w.foldl (fun k b => tar_checked_device_key_step_typed b k false) key
+
+/-- Spaces do not end a device stem: only the next `.`, `/` or the end of the name does. -/
+private theorem device_loop_true_of_spaces (s : Nat) :
+    forall (buf : List Int) (i key rem : Int) (gap : Bool) (h : rem >= 0),
+    tar_checked_device_key_p_typed key = true ->
+    (forall m : Nat, m < s -> tar_checked_get_u8_typed buf (i + (m : Int)) = 32) ->
+    (s : Int) <= rem ->
+    ((s : Int) = rem \/ tar_checked_get_u8_typed buf (i + (s : Int)) = 46 \/
+      tar_checked_get_u8_typed buf (i + (s : Int)) = 47) ->
+    tar_checked_path_device_loop_typed buf i key gap rem h = true := by
+  induction s with
+  | zero =>
+    intro buf i key rem gap h hkey _ _ hend
+    unfold tar_checked_path_device_loop_typed
+    by_cases hr : rem <= 0
+    . simp only [hr, reduceDIte]; exact hkey
+    . simp only [Int.ofNat_zero, Int.add_zero] at hend
+      have hb : tar_checked_get_u8_typed buf i = 46 \/ tar_checked_get_u8_typed buf i = 47 := by
+        rcases hend with h0 | h0
+        . omega
+        . exact h0
+      rcases hb with h0 | h0 <;> simp only [hr, h0, hkey, decide_true, Bool.true_or, Bool.or_true, reduceDIte]
+  | succ m ih =>
+    intro buf i key rem gap h hkey hsp hle hend
+    unfold tar_checked_path_device_loop_typed
+    have h32 : tar_checked_get_u8_typed buf i = 32 := by
+      have h0 := hsp 0 (by omega)
+      simpa only [Int.ofNat_zero, Int.add_zero] using h0
+    simp only [show Not (rem <= 0) by omega, reduceDIte, h32]
+    simp only [show Not ((32 : Int) = 47) by omega, show Not ((32 : Int) = 46) by omega, decide_false, Bool.or_false,
+      Bool.false_eq_true, reduceDIte]
+    apply ih buf (i + 1) key (rem - 1) true (by omega) hkey
+    . intro q hq
+      rw [show i + 1 + (q : Int) = i + ((q + 1 : Nat) : Int) by omega]
+      exact hsp (q + 1) (by omega)
+    . omega
+    . rw [show i + 1 + (m : Int) = i + ((m + 1 : Nat) : Int) by omega]
+      rcases hend with h0 | h0
+      . left; omega
+      . right; exact h0
+
+private theorem dite_true_or (c : Bool) {b : Bool} (h : b = true) : (if _h : c = true then true else b) = true := by
+  cases c
+  . exact h
+  . rfl
+
+/-- Reading stem bytes `w` from key `key` leaves `path-device-loop` at key `deviceStemKey key w`. -/
+private theorem device_loop_true_of_stem (w : List Int) :
+    forall (buf : List Int) (i key rem : Int) (h : rem >= 0) (hle : (w.length : Int) <= rem),
+    (forall x, List.Mem x w -> x != 32 /\ x != 46 /\ x != 47) ->
+    (forall (m : Nat) (hm : m < w.length), tar_checked_get_u8_typed buf (i + (m : Int)) = w[m]) ->
+    tar_checked_path_device_loop_typed buf (i + (w.length : Int)) (deviceStemKey key w) false
+      (rem - (w.length : Int)) (by omega) = true ->
+    tar_checked_path_device_loop_typed buf i key false rem h = true := by
+  induction w with
+  | nil =>
+    intro buf i key rem h hle _ _ hloop
+    simpa only [List.length_nil, Int.ofNat_zero, Int.add_zero, Int.sub_zero, deviceStemKey, List.foldl_nil] using hloop
+  | cons a w ih =>
+    intro buf i key rem h hle hsep hw hloop
+    have ha : tar_checked_get_u8_typed buf i = a := by
+      have h0 := hw 0 (by simp only [List.length_cons]; omega)
+      simpa only [Int.ofNat_zero, Int.add_zero, List.getElem_cons_zero] using h0
+    have hs := hsep a (List.Mem.head w)
+    simp only [bne_iff_ne, ne_eq] at hs
+    simp only [List.length_cons] at hle hloop
+    unfold tar_checked_path_device_loop_typed
+    simp only [show Not (rem <= 0) by omega, reduceDIte, ha, hs.1, hs.2.1, hs.2.2, decide_false, Bool.or_false,
+      Bool.false_eq_true]
+    refine dite_true_or _ ?_
+    apply ih buf (i + 1) (tar_checked_device_key_step_typed a key false) (rem - 1) (by omega) (by omega)
+    . intro x hx; exact hsep x (List.Mem.tail a hx)
+    . intro m hm
+      have h0 := hw (m + 1) (by simp only [List.length_cons]; omega)
+      rw [show i + 1 + (m : Int) = i + ((m + 1 : Nat) : Int) by omega]
+      simpa only [List.getElem_cons_succ] using h0
+    . have e1 : i + 1 + (w.length : Int) = i + ((w.length + 1 : Nat) : Int) := by omega
+      have e2 : rem - 1 - (w.length : Int) = rem - ((w.length + 1 : Nat) : Int) := by omega
+      simp only [e1, e2]
+      exact hloop
+
+/-- A device found from the component after the `/` at offset `j` is found from any earlier state. -/
+private theorem device_loop_true_of_later (j : Nat) :
+    forall (buf : List Int) (i key rem : Int) (gap : Bool) (h : rem >= 0) (hj : (j : Int) < rem),
+    tar_checked_get_u8_typed buf (i + (j : Int)) = 47 ->
+    tar_checked_path_device_loop_typed buf (i + (j : Int) + 1) 0 false (rem - (j : Int) - 1) (by omega) = true ->
+    tar_checked_path_device_loop_typed buf i key gap rem h = true := by
+  induction j with
+  | zero =>
+    intro buf i key rem gap h hj h47 hloop
+    simp only [Int.ofNat_zero, Int.add_zero, Int.sub_zero] at h47 hloop
+    unfold tar_checked_path_device_loop_typed
+    simp only [show Not (rem <= 0) by omega, reduceDIte, h47, hloop]
+    repeat' (first | rfl | split)
+  | succ m ih =>
+    intro buf i key rem gap h hj h47 hloop
+    have next : forall (key' : Int) (gap' : Bool),
+        tar_checked_path_device_loop_typed buf (i + 1) key' gap' (rem - 1) (by omega) = true := by
+      intro key' gap'
+      apply ih buf (i + 1) key' (rem - 1) gap' (by omega) (by omega)
+      . rw [show i + 1 + (m : Int) = i + ((m + 1 : Nat) : Int) by omega]; exact h47
+      . have e1 : i + 1 + (m : Int) + 1 = i + ((m + 1 : Nat) : Int) + 1 := by omega
+        have e2 : rem - 1 - (m : Int) - 1 = rem - ((m + 1 : Nat) : Int) - 1 := by omega
+        simp only [e1, e2]
+        exact hloop
+    unfold tar_checked_path_device_loop_typed
+    simp only [show Not (rem <= 0) by omega, reduceDIte, next]
+    split <;> simp only [dite_eq_ite, ite_self]
+
+private theorem device_key_step_lower (b k : Int) :
+    tar_checked_device_key_step_typed (asciiLower b) k false = tar_checked_device_key_step_typed b k false := by
+  unfold tar_checked_device_key_step_typed asciiLower
+  by_cases h : 65 <= b /\ b <= 90
+  . simp only [h, and_self, reduceIte, ge_iff_le, decide_true, Bool.and_self, reduceDIte,
+      show Not (b + 32 <= 90) by omega, decide_false, Bool.and_false, Bool.false_eq_true]
+  . simp only [h, reduceIte]
+
+/-- The key of a stem does not depend on its letter case. -/
+private theorem device_stem_key_lower (w : List Int) :
+    forall k : Int, deviceStemKey k (w.map asciiLower) = deviceStemKey k w := by
+  induction w with
+  | nil => intro k; rfl
+  | cons a w ih =>
+    intro k
+    simp only [deviceStemKey, List.map_cons, List.foldl_cons, device_key_step_lower]
+    exact ih _
+
+/-- Every device name is known: `device-key?` accepts the packed key of every name in
+    `windowsDeviceStems` in any letter case, so the proof fails as soon as the code drops one of them. -/
+theorem tar_device_key_covers_every_windows_name (w : List Int)
+    (hdev : List.Mem (w.map asciiLower) windowsDeviceStems) :
+    tar_checked_device_key_p_typed (deviceStemKey 0 w) = true := by
+  have hall : windowsDeviceStems.all (fun s => tar_checked_device_key_p_typed (deviceStemKey 0 s)) = true := by
+    decide +kernel
+  rw [<- device_stem_key_lower w 0]
+  exact List.all_eq_true.mp hall _ hdev
+
+/-- No device name holds a space, a `.` or a `/`. -/
+private theorem device_stem_no_separator (w : List Int) (hdev : List.Mem (w.map asciiLower) windowsDeviceStems) :
+    forall x, List.Mem x w -> x != 32 /\ x != 46 /\ x != 47 := by
+  have hall : windowsDeviceStems.all (fun s => s.all (fun b => b != 32 && b != 46 && b != 47)) = true := by
+    decide +kernel
+  intro x hx
+  have hb := List.all_eq_true.mp (List.all_eq_true.mp hall _ hdev) _ (List.mem_map_of_mem (f := asciiLower) hx)
+  have hfix : forall c : Int, c = 32 \/ c = 46 \/ c = 47 -> asciiLower c = c := by
+    intro c hc; unfold asciiLower; rw [ite_eq_right (by omega)]
+  simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hb |-
+  refine And.intro ?_ (And.intro ?_ ?_) <;> intro h <;> rw [hfix x (by omega)] at hb <;> omega
+
+/-- A device in the component at offset `j` makes `tar-link-safe?` and `tar-path-safe?` reject the path. -/
+private theorem link_safe_false_of_component (buf : List Int) (pos plen depth : Int) (is_sym : Bool) (j : Nat)
+    (hj : (j : Int) <= plen) (h : plen - (j : Int) >= 0)
+    (hstart : j = 0 \/ tar_checked_get_u8_typed buf (pos + (j : Int) - 1) = 47)
+    (hcomp : tar_checked_path_device_loop_typed buf (pos + (j : Int)) 0 false (plen - (j : Int)) h = true) :
+    tar_checked_tar_link_safe_p_typed buf pos plen depth is_sym = false /\
+    tar_checked_tar_path_safe_p_typed buf pos plen = false := by
+  have hloop : tar_checked_path_device_loop_typed buf pos 0 false plen (by omega) = true := by
+    cases j with
+    | zero => simpa only [Int.ofNat_zero, Int.add_zero, Int.sub_zero] using hcomp
+    | succ q =>
+      have h47 : tar_checked_get_u8_typed buf (pos + ((q + 1 : Nat) : Int) - 1) = 47 := by
+        rcases hstart with h0 | h0
+        . omega
+        . exact h0
+      apply device_loop_true_of_later q buf pos 0 plen false (by omega) (by omega)
+      . rw [show pos + (q : Int) = pos + ((q + 1 : Nat) : Int) - 1 by omega]; exact h47
+      . have e1 : pos + (q : Int) + 1 = pos + ((q + 1 : Nat) : Int) := by omega
+        have e2 : plen - (q : Int) - 1 = plen - ((q + 1 : Nat) : Int) := by omega
+        simp only [e1, e2]
+        exact hcomp
+  have hsafe : forall (d : Int) (b : Bool), tar_checked_tar_link_safe_p_typed buf pos plen d b = false := by
+    intro d b
+    unfold tar_checked_tar_link_safe_p_typed
+    simp only [hloop, Bool.not_true, dite_eq_ite, ite_self]
+  exact And.intro (hsafe depth is_sym) (by unfold tar_checked_tar_path_safe_p_typed; exact hsafe 0 false)
+
+/-- Universal Windows device rejection for `tar-link-safe?`, which checks member names, ustar prefixes, PAX paths and
+    link targets when reading and when encoding: a path with a component whose stem `w` is a Windows device name in any
+    letter case is refused, for any component offset `j` and number `s` of trailing spaces,
+    whether the stem ends at the end of the path, at a `/`, or at the `.` of an extension. -/
+theorem tar_link_safe_rejects_windows_device (buf : List Int) (pos plen depth : Int) (is_sym : Bool) (j s : Nat) (w : List Int)
+    (hdev : List.Mem (w.map asciiLower) windowsDeviceStems)
+    (hstart : j = 0 \/ tar_checked_get_u8_typed buf (pos + (j : Int) - 1) = 47)
+    (hw : forall (m : Nat) (hm : m < w.length), tar_checked_get_u8_typed buf (pos + (j : Int) + (m : Int)) = w[m])
+    (hsp : forall m : Nat, m < s ->
+      tar_checked_get_u8_typed buf (pos + (j : Int) + (w.length : Int) + (m : Int)) = 32)
+    (hlen : (j : Int) + (w.length : Int) + (s : Int) <= plen)
+    (hend : (j : Int) + (w.length : Int) + (s : Int) = plen \/
+      tar_checked_get_u8_typed buf (pos + (j : Int) + (w.length : Int) + (s : Int)) = 46 \/
+      tar_checked_get_u8_typed buf (pos + (j : Int) + (w.length : Int) + (s : Int)) = 47) :
+    tar_checked_tar_link_safe_p_typed buf pos plen depth is_sym = false /\
+    tar_checked_tar_path_safe_p_typed buf pos plen = false := by
+  have hkey := tar_device_key_covers_every_windows_name w hdev
+  have hsep := device_stem_no_separator w hdev
+  have hcomp : tar_checked_path_device_loop_typed buf (pos + (j : Int)) 0 false (plen - (j : Int)) (by omega) = true := by
+    apply device_loop_true_of_stem w buf (pos + (j : Int)) 0 (plen - (j : Int)) (by omega) (by omega) hsep hw
+    apply device_loop_true_of_spaces s buf _ _ _ false (by omega) hkey hsp (by omega)
+    rcases hend with h0 | h0
+    . left; omega
+    . right; exact h0
+  exact link_safe_false_of_component buf pos plen depth is_sym j (by omega) (by omega) hstart hcomp
+
+/-- UTF-8 bytes of the scalar value `c` (RFC 3629, section 3). -/
+def utf8Char (c : Nat) : List Int :=
+  if c < 128 then [(c : Int)]
+  else if c < 2048 then [192 + (c : Int) / 64, 128 + (c : Int) % 64]
+  else if c < 65536 then [224 + (c : Int) / 4096, 128 + (c : Int) / 64 % 64, 128 + (c : Int) % 64]
+  else [240 + (c : Int) / 262144, 128 + (c : Int) / 4096 % 64, 128 + (c : Int) / 64 % 64, 128 + (c : Int) % 64]
+
+/-- `w` is valid UTF-8: the bytes of some scalar values, which are at most U+10FFFF and not surrogates. -/
+def IsUtf8 (w : List Int) : Prop :=
+  Exists (fun cs : List Nat =>
+    (forall c, List.Mem c cs -> c < 55296 \/ (57344 <= c /\ c < 1114112)) /\ w = cs.flatMap utf8Char)
+
+/-- Whether `utf8-next-st` reads all of `w` from state `st` and ends between characters. -/
+private def utf8Run (st : Int) : List Int -> Bool
+  | [] => decide (st = 0)
+  | b :: w => if tar_checked_utf8_next_st_typed b st < 0 then false else utf8Run (tar_checked_utf8_next_st_typed b st) w
+
+private theorem utf8_run_cons {b st n : Int} (w : List Int) (h : tar_checked_utf8_next_st_typed b st = n) (hn : 0 <= n) :
+    utf8Run st (b :: w) = utf8Run n w := by
+  simp only [utf8Run, h, show Not (n < 0) by omega, reduceIte]
+
+/-- Rows `(st, lo, hi, n)`: in state `st` the next byte must be from `lo` to `hi`, and then the state is `n`. -/
+private def utf8More : List (Prod Int (Prod Int (Prod Int Int))) :=
+  [(1, 128, 191, 0), (2, 128, 191, 1), (3, 128, 191, 2), (4, 160, 191, 1),
+   (5, 128, 159, 1), (6, 144, 191, 2), (7, 128, 143, 2)]
+
+/-- `utf8-next-st` is the UTF-8 grammar of RFC 3629, section 4: which first bytes there are, how many bytes follow, and
+    which second bytes `E0`, `ED`, `F0` and `F4` allow. -/
+theorem tar_utf8_next_st_exact (b : Int) :
+    ((b < 128 -> tar_checked_utf8_next_st_typed b 0 = 0) /\
+     (194 <= b -> b < 224 -> tar_checked_utf8_next_st_typed b 0 = 1) /\
+     (b = 224 -> tar_checked_utf8_next_st_typed b 0 = 4) /\
+     (b = 237 -> tar_checked_utf8_next_st_typed b 0 = 5) /\
+     (224 < b -> b < 240 -> Not (b = 237) -> tar_checked_utf8_next_st_typed b 0 = 2) /\
+     (b = 240 -> tar_checked_utf8_next_st_typed b 0 = 6) /\
+     (240 < b -> b < 244 -> tar_checked_utf8_next_st_typed b 0 = 3) /\
+     (b = 244 -> tar_checked_utf8_next_st_typed b 0 = 7) /\
+     (128 <= b -> b < 194 -> tar_checked_utf8_next_st_typed b 0 = -1) /\
+     (244 < b -> tar_checked_utf8_next_st_typed b 0 = -1)) /\
+    (forall st lo hi n : Int, utf8More.elem (st, lo, hi, n) = true ->
+      tar_checked_utf8_next_st_typed b st = if lo <= b /\ b <= hi then n else -1) := by
+  constructor
+  . unfold tar_checked_utf8_next_st_typed
+    simp only [reduceDIte]
+    refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_
+      (And.intro ?_ (And.intro ?_ ?_)))))))) <;> intros <;> (repeat' split) <;> omega
+  . intro st lo hi n h
+    have h' := List.mem_of_elem_eq_true h
+    simp only [utf8More, List.mem_cons, List.not_mem_nil, or_false] at h'
+    rcases h' with h' | h' | h' | h' | h' | h' | h' <;>
+      (cases h'; unfold tar_checked_utf8_next_st_typed
+       simp only [reduceDIte, Int.reduceEq, decide_true, decide_false, Bool.or_false, Bool.or_true, Bool.false_eq_true]
+       repeat' split
+       all_goals first | rfl | omega)
+
+private theorem utf8_run_more {b : Int} (w : List Int) (st lo hi n : Int)
+    (h : utf8More.elem (st, lo, hi, n) = true) (hn : 0 <= n) (h1 : lo <= b) (h2 : b <= hi) :
+    utf8Run st (b :: w) = utf8Run n w := by
+  apply utf8_run_cons w _ hn
+  rw [(tar_utf8_next_st_exact b).2 st lo hi n h, ite_eq_left (And.intro h1 h2)]
+
+/-- Reading the bytes of one scalar value returns to state 0. -/
+private theorem utf8_run_char (c : Nat) (w : List Int) (hc : c < 55296 \/ (57344 <= c /\ c < 1114112)) :
+    utf8Run 0 (utf8Char c ++ w) = utf8Run 0 w := by
+  have cont : forall (b : Int) (v : List Int), 128 <= b -> b <= 191 -> utf8Run 1 (b :: v) = utf8Run 0 v :=
+    fun b v => utf8_run_more v 1 128 191 0 (by decide) (by decide)
+  have cont2 : forall (b : Int) (v : List Int), 128 <= b -> b <= 191 -> utf8Run 2 (b :: v) = utf8Run 1 v :=
+    fun b v => utf8_run_more v 2 128 191 1 (by decide) (by decide)
+  unfold utf8Char
+  by_cases h1 : c < 128
+  . simp only [h1, reduceIte, List.cons_append, List.nil_append]
+    exact utf8_run_cons w ((tar_utf8_next_st_exact c).1.1 (by omega)) (by decide)
+  by_cases h2 : c < 2048
+  . simp only [h1, h2, reduceIte, List.cons_append, List.nil_append]
+    rw [utf8_run_cons _ ((tar_utf8_next_st_exact _).1.2.1 (by omega) (by omega)) (by decide), cont _ _ (by omega) (by omega)]
+  by_cases h3 : c < 65536
+  . simp only [h1, h2, h3, reduceIte, List.cons_append, List.nil_append]
+    generalize ha : (224 : Int) + (c : Int) / 4096 = a
+    generalize hb : (128 : Int) + (c : Int) / 64 % 64 = b
+    have two : forall v, utf8Run 0 (a :: b :: v) = utf8Run 1 v := by
+      intro v
+      by_cases e1 : a = 224
+      . rw [utf8_run_cons _ ((tar_utf8_next_st_exact a).1.2.2.1 e1) (by decide)]
+        exact utf8_run_more v 4 160 191 1 (by decide) (by decide) (by omega) (by omega)
+      by_cases e2 : a = 237
+      . rw [utf8_run_cons _ ((tar_utf8_next_st_exact a).1.2.2.2.1 e2) (by decide)]
+        exact utf8_run_more v 5 128 159 1 (by decide) (by decide) (by omega) (by omega)
+      . rw [utf8_run_cons _ ((tar_utf8_next_st_exact a).1.2.2.2.2.1 (by omega) (by omega) e2) (by decide)]
+        exact cont2 b v (by omega) (by omega)
+    rw [two, cont _ _ (by omega) (by omega)]
+  . simp only [h1, h2, h3, reduceIte, List.cons_append, List.nil_append]
+    generalize ha : (240 : Int) + (c : Int) / 262144 = a
+    generalize hb : (128 : Int) + (c : Int) / 4096 % 64 = b
+    have two : forall v, utf8Run 0 (a :: b :: v) = utf8Run 2 v := by
+      intro v
+      by_cases e1 : a = 240
+      . rw [utf8_run_cons _ ((tar_utf8_next_st_exact a).1.2.2.2.2.2.1 e1) (by decide)]
+        exact utf8_run_more v 6 144 191 2 (by decide) (by decide) (by omega) (by omega)
+      by_cases e2 : a = 244
+      . rw [utf8_run_cons _ ((tar_utf8_next_st_exact a).1.2.2.2.2.2.2.2.1 e2) (by decide)]
+        exact utf8_run_more v 7 128 143 2 (by decide) (by decide) (by omega) (by omega)
+      . rw [utf8_run_cons _ ((tar_utf8_next_st_exact a).1.2.2.2.2.2.2.1 (by omega) (by omega)) (by decide)]
+        exact utf8_run_more v 3 128 191 2 (by decide) (by decide) (by omega) (by omega)
+    rw [two, cont2 _ _ (by omega) (by omega), cont _ _ (by omega) (by omega)]
+
+/-- Valid UTF-8 is read to the end. -/
+private theorem utf8_run_of_valid (cs : List Nat) (hcs : forall c, List.Mem c cs -> c < 55296 \/ (57344 <= c /\ c < 1114112)) :
+    utf8Run 0 (cs.flatMap utf8Char) = true := by
+  induction cs with
+  | nil => rfl
+  | cons c cs ih =>
+    rw [List.flatMap_cons, utf8_run_char c _ (hcs c (List.Mem.head cs))]
+    exact ih (fun x hx => hcs x (List.Mem.tail c hx))
+
+/-- A state from 1 to 7 needs a next byte in its range. -/
+private theorem utf8_run_need (w : List Int) (st lo hi n : Int)
+    (h : utf8More.elem (st, lo, hi, n) = true) (hst : Not (st = 0)) (hrun : utf8Run st w = true) :
+    Exists (fun b : Int => Exists (fun v : List Int => w = b :: v /\ lo <= b /\ b <= hi /\ utf8Run n v = true)) := by
+  cases w with
+  | nil => simp only [utf8Run, hst, decide_false, Bool.false_eq_true] at hrun
+  | cons b v =>
+    simp only [utf8Run, (tar_utf8_next_st_exact b).2 st lo hi n h] at hrun
+    by_cases hb : lo <= b /\ b <= hi
+    . refine Exists.intro b (Exists.intro v (And.intro rfl (And.intro hb.1 (And.intro hb.2 ?_))))
+      simp only [hb, and_self, reduceIte] at hrun
+      by_cases hn : n < 0
+      . simp only [hn, reduceIte, Bool.false_eq_true] at hrun
+      . simpa only [hn, reduceIte] using hrun
+    . simp only [hb, reduceIte, show (-1 : Int) < 0 by decide, Bool.false_eq_true] at hrun
+
+/-- What is read to the end is valid UTF-8. -/
+private theorem utf8_valid_of_run (n : Nat) :
+    forall w : List Int, w.length <= n -> (forall x, List.Mem x w -> 0 <= x) -> utf8Run 0 w = true -> IsUtf8 w := by
+  induction n with
+  | zero =>
+    intro w hn _ _
+    have : w = [] := List.eq_nil_of_length_eq_zero (by omega)
+    subst this
+    exact Exists.intro [] (And.intro (fun c hc => nomatch hc) rfl)
+  | succ n ih =>
+    intro w hn hpos hrun
+    have add : forall (c : Nat) (v : List Int), (c < 55296 \/ (57344 <= c /\ c < 1114112)) -> w = utf8Char c ++ v ->
+        v.length <= n -> utf8Run 0 v = true -> IsUtf8 w := by
+      intro c v hc hw hv hr
+      refine Exists.elim (ih v hv (fun x hx => hpos x (by rw [hw]; exact List.mem_append_right _ hx)) hr) (fun cs h => ?_)
+      refine Exists.intro (c :: cs) (And.intro ?_ (by rw [List.flatMap_cons, <- h.2]; exact hw))
+      intro x hx
+      rcases List.mem_cons.mp hx with hx | hx
+      . rw [hx]; exact hc
+      . exact h.1 x hx
+    cases w with
+    | nil => exact Exists.intro [] (And.intro (fun c hc => nomatch hc) rfl)
+    | cons a w =>
+      have ha := hpos a (List.Mem.head w)
+      have first := (tar_utf8_next_st_exact a).1
+      simp only [List.length_cons] at hn
+      have bad : Not (tar_checked_utf8_next_st_typed a 0 = -1) := by
+        intro h; simp only [utf8Run, h, show (-1 : Int) < 0 by decide, reduceIte, Bool.false_eq_true] at hrun
+      have step : forall k : Int, 0 <= k -> tar_checked_utf8_next_st_typed a 0 = k -> utf8Run k w = true := by
+        intro k hk h; rw [utf8_run_cons w h hk] at hrun; exact hrun
+      have low : a < 128 \/ 194 <= a := by
+        rcases Int.lt_or_le a 128 with h | h
+        . left; exact h
+        . right; rcases Int.lt_or_le a 194 with h' | h'
+          . exact absurd (first.2.2.2.2.2.2.2.2.1 h h') bad
+          . exact h'
+      have high : a <= 244 := by
+        rcases Int.lt_or_le 244 a with h | h
+        . exact absurd (first.2.2.2.2.2.2.2.2.2 h) bad
+        . exact h
+      by_cases h1 : a < 128
+      . refine add a.toNat w (by omega) ?_ (by omega) (step 0 (by decide) (first.1 h1))
+        simp only [utf8Char, show a.toNat < 128 by omega, reduceIte, List.cons_append, List.nil_append]
+        rw [show ((a.toNat : Nat) : Int) = a by omega]
+      by_cases h2 : a < 224
+      . refine Exists.elim (utf8_run_need w 1 128 191 0 (by decide) (by decide) (step 1 (by decide) (first.2.1 (by omega) h2)))
+          (fun b h => Exists.elim h (fun v h => ?_))
+        have hw := h.1; subst hw
+        simp only [List.length_cons] at hn
+        refine add ((a - 192) * 64 + (b - 128)).toNat v (by omega) ?_ (by omega) h.2.2.2
+        simp only [utf8Char, show Not (((a - 192) * 64 + (b - 128)).toNat < 128) by omega,
+          show ((a - 192) * 64 + (b - 128)).toNat < 2048 by omega, reduceIte, List.cons_append, List.nil_append,
+          List.cons.injEq, and_true]
+        omega
+      by_cases h3 : a < 240
+      . have two : Exists (fun b : Int => Exists (fun v : List Int => w = b :: v /\ 128 <= b /\ b <= 191 /\
+            (a = 224 -> 160 <= b) /\ (a = 237 -> b <= 159) /\ utf8Run 1 v = true)) := by
+          by_cases e1 : a = 224
+          . refine Exists.elim (utf8_run_need w 4 160 191 1 (by decide) (by decide) (step 4 (by decide) (first.2.2.1 e1)))
+              (fun b h => Exists.elim h (fun v h => Exists.intro b (Exists.intro v ?_)))
+            exact And.intro h.1 (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) h.2.2.2))))
+          by_cases e2 : a = 237
+          . refine Exists.elim (utf8_run_need w 5 128 159 1 (by decide) (by decide) (step 5 (by decide) (first.2.2.2.1 e2)))
+              (fun b h => Exists.elim h (fun v h => Exists.intro b (Exists.intro v ?_)))
+            exact And.intro h.1 (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) h.2.2.2))))
+          . refine Exists.elim (utf8_run_need w 2 128 191 1 (by decide) (by decide)
+              (step 2 (by decide) (first.2.2.2.2.1 (by omega) (by omega) e2)))
+              (fun b h => Exists.elim h (fun v h => Exists.intro b (Exists.intro v ?_)))
+            exact And.intro h.1 (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) h.2.2.2))))
+        refine Exists.elim two (fun b h => Exists.elim h (fun v h => ?_))
+        have hw := h.1; subst hw
+        refine Exists.elim (utf8_run_need v 1 128 191 0 (by decide) (by decide) h.2.2.2.2.2) (fun d g => Exists.elim g (fun u g => ?_))
+        have hv := g.1; subst hv
+        simp only [List.length_cons] at hn
+        generalize hc : ((a - 224) * 4096 + (b - 128) * 64 + (d - 128)).toNat = c
+        refine add c u (by omega) ?_ (by omega) g.2.2.2
+        simp only [utf8Char, show Not (c < 128) by omega, show Not (c < 2048) by omega, show c < 65536 by omega, reduceIte,
+          List.cons_append, List.nil_append, List.cons.injEq, and_true]
+        omega
+      . have two : Exists (fun b : Int => Exists (fun v : List Int => w = b :: v /\ 128 <= b /\ b <= 191 /\
+            (a = 240 -> 144 <= b) /\ (a = 244 -> b <= 143) /\ utf8Run 2 v = true)) := by
+          by_cases e1 : a = 240
+          . refine Exists.elim (utf8_run_need w 6 144 191 2 (by decide) (by decide) (step 6 (by decide) (first.2.2.2.2.2.1 e1)))
+              (fun b h => Exists.elim h (fun v h => Exists.intro b (Exists.intro v ?_)))
+            exact And.intro h.1 (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) h.2.2.2))))
+          by_cases e2 : a = 244
+          . refine Exists.elim (utf8_run_need w 7 128 143 2 (by decide) (by decide)
+              (step 7 (by decide) (first.2.2.2.2.2.2.2.1 e2)))
+              (fun b h => Exists.elim h (fun v h => Exists.intro b (Exists.intro v ?_)))
+            exact And.intro h.1 (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) h.2.2.2))))
+          . refine Exists.elim (utf8_run_need w 3 128 191 2 (by decide) (by decide)
+              (step 3 (by decide) (first.2.2.2.2.2.2.1 (by omega) (by omega))))
+              (fun b h => Exists.elim h (fun v h => Exists.intro b (Exists.intro v ?_)))
+            exact And.intro h.1 (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) h.2.2.2))))
+        refine Exists.elim two (fun b h => Exists.elim h (fun v h => ?_))
+        have hw := h.1; subst hw
+        refine Exists.elim (utf8_run_need v 2 128 191 1 (by decide) (by decide) h.2.2.2.2.2) (fun d g => Exists.elim g (fun u g => ?_))
+        have hv := g.1; subst hv
+        refine Exists.elim (utf8_run_need u 1 128 191 0 (by decide) (by decide) g.2.2.2) (fun e f => Exists.elim f (fun t f => ?_))
+        have hu := f.1; subst hu
+        simp only [List.length_cons] at hn
+        generalize hc : ((a - 240) * 262144 + (b - 128) * 4096 + (d - 128) * 64 + (e - 128)).toNat = c
+        refine add c t (by omega) ?_ (by omega) f.2.2.2
+        simp only [utf8Char, show Not (c < 128) by omega, show Not (c < 2048) by omega, show Not (c < 65536) by omega, reduceIte,
+          List.cons_append, List.nil_append, List.cons.injEq, and_true]
+        omega
+
+/-- `stem-not-utf8?` answers exactly whether the bytes `w` up to the next `.`, `/` or the end of the name are not valid
+    UTF-8. So it never refuses a valid UTF-8 name. -/
+theorem tar_stem_not_utf8_exact (buf : List Int) (i rem : Int) (h : rem >= 0) (w : List Int)
+    (hbyte : forall x, List.Mem x w -> 0 <= x /\ Not (x = 46) /\ Not (x = 47))
+    (hw : forall (m : Nat) (hm : m < w.length), tar_checked_get_u8_typed buf (i + (m : Int)) = w[m])
+    (hle : (w.length : Int) <= rem)
+    (hend : (w.length : Int) = rem \/ tar_checked_get_u8_typed buf (i + (w.length : Int)) = 46 \/
+      tar_checked_get_u8_typed buf (i + (w.length : Int)) = 47) :
+    tar_checked_stem_not_utf8_p_typed buf i 0 rem h = true <-> Not (IsUtf8 w) := by
+  have run : forall (w : List Int) (buf : List Int) (i st rem : Int) (h : rem >= 0),
+      (forall x, List.Mem x w -> Not (x = 46) /\ Not (x = 47)) ->
+      (forall (m : Nat) (hm : m < w.length), tar_checked_get_u8_typed buf (i + (m : Int)) = w[m]) ->
+      (w.length : Int) <= rem ->
+      ((w.length : Int) = rem \/ tar_checked_get_u8_typed buf (i + (w.length : Int)) = 46 \/
+        tar_checked_get_u8_typed buf (i + (w.length : Int)) = 47) ->
+      tar_checked_stem_not_utf8_p_typed buf i st rem h = !utf8Run st w := by
+    intro w
+    induction w with
+    | nil =>
+      intro buf i st rem h _ _ _ hend
+      unfold tar_checked_stem_not_utf8_p_typed
+      simp only [List.length_nil, Int.ofNat_zero, Int.add_zero] at hend
+      by_cases hr : rem <= 0
+      . simp only [hr, reduceDIte, utf8Run]
+      . rcases hend with h0 | h0 | h0
+        . omega
+        all_goals simp only [hr, h0, reduceDIte, utf8Run, decide_true, Bool.true_or, Bool.or_true]
+    | cons a w ih =>
+      intro buf i st rem h hsep hb hle hend
+      have ha : tar_checked_get_u8_typed buf i = a := by
+        have h0 := hb 0 (by simp only [List.length_cons]; omega)
+        simpa only [Int.ofNat_zero, Int.add_zero, List.getElem_cons_zero] using h0
+      have hs := hsep a (List.Mem.head w)
+      simp only [List.length_cons] at hle hend
+      unfold tar_checked_stem_not_utf8_p_typed
+      simp only [show Not (rem <= 0) by omega, reduceDIte, ha, hs.1, hs.2, decide_false, Bool.or_false, Bool.false_eq_true, utf8Run]
+      by_cases hn : tar_checked_utf8_next_st_typed a st < 0
+      . simp only [hn, reduceDIte, reduceIte, Bool.not_false]
+      . simp only [hn, reduceDIte, reduceIte]
+        apply ih buf (i + 1) _ (rem - 1) (by omega) (fun x hx => hsep x (List.Mem.tail a hx))
+        . intro m hm
+          have h0 := hb (m + 1) (by simp only [List.length_cons]; omega)
+          rw [show i + 1 + (m : Int) = i + ((m + 1 : Nat) : Int) by omega]
+          simpa only [List.getElem_cons_succ] using h0
+        . omega
+        . rw [show i + 1 + (w.length : Int) = i + ((w.length + 1 : Nat) : Int) by omega]
+          rcases hend with h0 | h0
+          . left; omega
+          . right; exact h0
+  rw [run w buf i 0 rem h (fun x hx => (hbyte x hx).2) hw hle hend]
+  constructor
+  . intro hr hv
+    refine Exists.elim hv (fun cs hcs => ?_)
+    rw [hcs.2, utf8_run_of_valid cs hcs.1] at hr
+    simp only [Bool.not_true, Bool.false_eq_true] at hr
+  . intro hv
+    cases hr : utf8Run 0 w
+    . rfl
+    . exact absurd (utf8_valid_of_run w.length w (Nat.le_refl _) (fun x hx => (hbyte x hx).1) hr) hv
+
+/-- After `COM` or `LPT` in any letter case, `path-device-loop` reports a device when the rest of the stem is not UTF-8. -/
+private theorem device_loop_true_of_port (p : List Int)
+    (hp : p.map asciiLower = strBytes "com" \/ p.map asciiLower = strBytes "lpt") (buf : List Int) (i rem : Int) (h : rem >= 3)
+    (hb : forall (m : Nat) (hm : m < p.length), tar_checked_get_u8_typed buf (i + (m : Int)) = p[m])
+    (hscan : tar_checked_stem_not_utf8_p_typed buf (i + 3) 0 (rem - 3) (by omega) = true) :
+    tar_checked_path_device_loop_typed buf i 0 false rem (by omega) = true := by
+  have hlen : p.length = 3 := by
+    rcases hp with hp | hp <;> (have h0 := congrArg List.length hp; rw [List.length_map] at h0; exact h0)
+  have hkey : deviceStemKey 0 p = 6516589 \/ deviceStemKey 0 p = 7106676 := by
+    rw [<- device_stem_key_lower p 0]
+    rcases hp with hp | hp <;> rw [hp]
+    . left; decide +kernel
+    . right; decide +kernel
+  have hsep : forall x, List.Mem x p -> x != 32 /\ x != 46 /\ x != 47 := by
+    intro x hx
+    have hall : (p.map asciiLower).all (fun b => decide (97 <= b)) = true := by
+      rcases hp with hp | hp <;> rw [hp] <;> decide +kernel
+    have h0 := of_decide_eq_true (List.all_eq_true.mp hall _ (List.mem_map_of_mem (f := asciiLower) hx))
+    unfold asciiLower at h0
+    simp only [bne_iff_ne, ne_eq]
+    split at h0 <;> omega
+  match p, hlen with
+  | [a, b, c], _ =>
+    apply device_loop_true_of_stem [a, b] buf i 0 rem (by omega) (by simp only [List.length_cons, List.length_nil]; omega)
+    . intro x hx; exact hsep x (List.mem_append_left [c] hx)
+    . intro m hm
+      rw [hb m (by simp only [List.length_cons, List.length_nil] at hm |-; omega)]
+      match m, hm with
+      | 0, _ => rfl
+      | 1, _ => rfl
+    . have hc := hb 2 (by simp only [List.length_cons, List.length_nil]; omega)
+      have hs := hsep c (List.Mem.tail a (List.Mem.tail b (List.Mem.head [])))
+      simp only [bne_iff_ne, ne_eq] at hs
+      have hk : tar_checked_device_key_step_typed c (deviceStemKey 0 [a, b]) false = deviceStemKey 0 [a, b, c] := rfl
+      have hport : (decide (deviceStemKey 0 [a, b, c] = 6516589) || decide (deviceStemKey 0 [a, b, c] = 7106676)) = true := by
+        rcases hkey with hk | hk <;> rw [hk] <;> decide
+      have hc' : tar_checked_get_u8_typed buf (i + (([a, b] : List Int).length : Int)) = c := hc
+      have e1 : i + (([a, b] : List Int).length : Int) + 1 = i + 3 := by
+        simp only [List.length_cons, List.length_nil]; omega
+      have e2 : rem - (([a, b] : List Int).length : Int) - 1 = rem - 3 := by
+        simp only [List.length_cons, List.length_nil]; omega
+      have hr : Not (rem - (([a, b] : List Int).length : Int) <= 0) := by
+        simp only [List.length_cons, List.length_nil]; omega
+      unfold tar_checked_path_device_loop_typed
+      simp only [hr, hc', hk, hport, e1, e2, hscan, hs.1, hs.2.1, hs.2.2, decide_false, Bool.or_false, Bool.false_eq_true, reduceDIte]
+
+/-- Universal rejection of `COM` and `LPT` in other character sets: `tar-link-safe?` and `tar-path-safe?` reject every path
+    with a component whose stem is `COM` or `LPT` in any letter case followed by bytes `w` that are not valid UTF-8. That covers every
+    character set that keeps ASCII letters and stores superscripts as invalid UTF-8, such as code pages 437, 850, 949
+    and 1252, GB18030, Shift_JIS-2004 and EUC-JIS-2004. It does not cover EBCDIC (in code page 037, the bytes `C3 D6 D5`
+    read as `CON`), Johab (its superscripts `DD 98`, `DD 99` and `DD 9A` are valid UTF-8 for U+0758, U+0759 and U+075A),
+    UTF-7 or modified UTF-7 (both write the superscripts in ASCII). A caller that decodes names must check the final decoded
+    path. -/
+theorem tar_link_safe_rejects_port_before_non_utf8 (buf : List Int) (pos plen depth : Int) (is_sym : Bool) (j : Nat)
+    (p w : List Int)
+    (hp : p.map asciiLower = strBytes "com" \/ p.map asciiLower = strBytes "lpt")
+    (hbyte : forall x, List.Mem x w -> 0 <= x /\ Not (x = 46) /\ Not (x = 47)) (hbad : Not (IsUtf8 w))
+    (hstart : j = 0 \/ tar_checked_get_u8_typed buf (pos + (j : Int) - 1) = 47)
+    (hport : forall (m : Nat) (hm : m < p.length), tar_checked_get_u8_typed buf (pos + (j : Int) + (m : Int)) = p[m])
+    (hw : forall (m : Nat) (hm : m < w.length), tar_checked_get_u8_typed buf (pos + (j : Int) + 3 + (m : Int)) = w[m])
+    (hlen : (j : Int) + 3 + (w.length : Int) <= plen)
+    (hend : (j : Int) + 3 + (w.length : Int) = plen \/
+      tar_checked_get_u8_typed buf (pos + (j : Int) + 3 + (w.length : Int)) = 46 \/
+      tar_checked_get_u8_typed buf (pos + (j : Int) + 3 + (w.length : Int)) = 47) :
+    tar_checked_tar_link_safe_p_typed buf pos plen depth is_sym = false /\
+    tar_checked_tar_path_safe_p_typed buf pos plen = false := by
+  apply link_safe_false_of_component buf pos plen depth is_sym j (by omega) (by omega) hstart
+  apply device_loop_true_of_port p hp buf (pos + (j : Int)) (plen - (j : Int)) (by omega) hport
+  refine (tar_stem_not_utf8_exact buf _ _ (by omega) w hbyte hw (by omega) ?_).mpr hbad
+  rcases hend with h0 | h0
+  . left; omega
+  . right; exact h0
+
+/-- 144 endings of `COM` and `LPT`: the 13 of `windowsPortTails`, the superscripts 1, 2 and 3 of code page 949, and every
+    single byte from `80` to `FF`, among them the superscripts of the single-byte code pages. -/
+def windowsLegacyPortTails : List (List Int) :=
+  windowsPortTails ++ [[169, 246], [169, 247], [169, 248]] ++ (List.range 128).map (fun (b : Nat) => [128 + (b : Int)])
+
+/-- Every Windows device name in lowercase bytes, with all 144 endings of `COM` and `LPT`. -/
+def windowsLegacyDeviceStems : List (List Int) :=
+  ["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"].map strBytes ++
+  windowsLegacyPortTails.map (fun t => strBytes "com" ++ t) ++ windowsLegacyPortTails.map (fun t => strBytes "lpt" ++ t)
+
+/-- Whether `utf8-next-st` refuses a byte of `w` from state `st`. -/
+private def utf8Stuck (st : Int) : List Int -> Bool
+  | [] => false
+  | b :: w => decide (tar_checked_utf8_next_st_typed b st < 0) || utf8Stuck (tar_checked_utf8_next_st_typed b st) w
+
+/-- No later byte repairs a refused one. -/
+private theorem utf8_run_stuck (w r : List Int) : forall st : Int, utf8Stuck st w = true -> utf8Run st (w ++ r) = false := by
+  induction w with
+  | nil => intro st h; exact Bool.noConfusion h
+  | cons b w ih =>
+    intro st h
+    simp only [utf8Stuck, Bool.or_eq_true, decide_eq_true_eq] at h
+    simp only [List.cons_append, utf8Run]
+    split
+    . rfl
+    . rename_i hn; exact ih _ (h.resolve_left hn)
+
+/-- Universal rejection of all 144 endings: `tar-link-safe?` and `tar-path-safe?` reject every path with a component whose
+    stem `w` is in `windowsLegacyDeviceStems` in any letter case, for any component offset `j` and number `s` of trailing
+    spaces. It follows from `tar_link_safe_rejects_windows_device` for the names in `windowsDeviceStems` and from
+    `tar_link_safe_rejects_port_before_non_utf8` for the other 131 endings, which are not valid UTF-8. -/
+theorem tar_link_safe_rejects_every_legacy_port_name (buf : List Int) (pos plen depth : Int) (is_sym : Bool)
+    (j s : Nat) (w : List Int)
+    (hdev : List.Mem (w.map asciiLower) windowsLegacyDeviceStems)
+    (hstart : j = 0 \/ tar_checked_get_u8_typed buf (pos + (j : Int) - 1) = 47)
+    (hw : forall (m : Nat) (hm : m < w.length), tar_checked_get_u8_typed buf (pos + (j : Int) + (m : Int)) = w[m])
+    (hsp : forall m : Nat, m < s ->
+      tar_checked_get_u8_typed buf (pos + (j : Int) + (w.length : Int) + (m : Int)) = 32)
+    (hlen : (j : Int) + (w.length : Int) + (s : Int) <= plen)
+    (hend : (j : Int) + (w.length : Int) + (s : Int) = plen \/
+      tar_checked_get_u8_typed buf (pos + (j : Int) + (w.length : Int) + (s : Int)) = 46 \/
+      tar_checked_get_u8_typed buf (pos + (j : Int) + (w.length : Int) + (s : Int)) = 47) :
+    tar_checked_tar_link_safe_p_typed buf pos plen depth is_sym = false /\
+    tar_checked_tar_path_safe_p_typed buf pos plen = false := by
+  have hall : windowsLegacyDeviceStems.all (fun n => windowsDeviceStems.contains n ||
+      ((n.take 3 == strBytes "com" || n.take 3 == strBytes "lpt") && (n.drop 3).all (fun b => decide (128 <= b)) &&
+        !utf8Run 0 (n.drop 3) && utf8Stuck 0 (n.drop 3 ++ [32]))) = true := by decide +kernel
+  have hn := List.all_eq_true.mp hall _ hdev
+  simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', List.contains_iff_mem, beq_iff_eq,
+    List.all_eq_true, decide_eq_true_eq] at hn
+  rcases hn with hn | hn
+  . exact tar_link_safe_rejects_windows_device buf pos plen depth is_sym j s w hn hstart hw hsp hlen hend
+  . have hge : forall x, List.Mem x (w.drop 3) -> 128 <= x := by
+      intro x hx
+      have h0 := hn.1.1.2 (asciiLower x) (by rw [<- List.map_drop]; exact List.mem_map_of_mem hx)
+      unfold asciiLower at h0; split at h0 <;> omega
+    have hfix : (w.map asciiLower).drop 3 = w.drop 3 := by
+      rw [<- List.map_drop]
+      refine (List.map_congr_left (g := id) (fun x hx => ?_)).trans (List.map_id _)
+      have h0 := hge x hx
+      unfold asciiLower; rw [ite_eq_right (by omega)]; rfl
+    have hthree : 3 <= w.length := by
+      have h0 : ((w.map asciiLower).take 3).length = 3 := by
+        rcases hn.1.1.1 with h | h <;> rw [h] <;> rfl
+      simp only [List.length_take, List.length_map] at h0; omega
+    have htake : (w.take 3).length = 3 := by rw [List.length_take]; omega
+    have hdrop : (w.drop 3 ++ List.replicate s (32 : Int)).length = w.length - 3 + s := by
+      rw [List.length_append, List.length_drop, List.length_replicate]
+    have hbyte : forall x, List.Mem x (w.drop 3 ++ List.replicate s 32) -> 0 <= x /\ Not (x = 46) /\ Not (x = 47) := by
+      intro x hx
+      rcases List.mem_append.mp hx with h | h
+      . have h0 := hge x h; omega
+      . have h0 := List.eq_of_mem_replicate h; omega
+    have hrun : utf8Run 0 (w.drop 3 ++ List.replicate s 32) = false := by
+      rw [hfix] at hn
+      cases s with
+      | zero => rw [List.replicate_zero, List.append_nil]; exact hn.1.2
+      | succ m =>
+        rw [List.replicate_succ, <- List.singleton_append, <- List.append_assoc]
+        exact utf8_run_stuck _ _ 0 hn.2
+    apply tar_link_safe_rejects_port_before_non_utf8 buf pos plen depth is_sym j (w.take 3) (w.drop 3 ++ List.replicate s 32)
+      (by rw [List.map_take]; exact hn.1.1.1) hbyte
+    . intro hv
+      refine Exists.elim hv (fun cs hcs => ?_)
+      rw [hcs.2, utf8_run_of_valid cs hcs.1] at hrun
+      exact Bool.noConfusion hrun
+    . exact hstart
+    . intro m hm
+      rw [List.getElem_take]; exact hw m (by omega)
+    . intro m hm
+      rw [List.getElem_append]
+      split
+      . rename_i h0
+        rw [List.length_drop] at h0
+        rw [List.getElem_drop, <- hw (3 + m) (by omega), Int.natCast_add, <- Int.add_assoc]; rfl
+      . rename_i h0
+        rw [List.length_drop] at h0
+        have h1 := hsp (m - (w.length - 3)) (by omega)
+        rw [show pos + (j : Int) + (w.length : Int) + ((m - (w.length - 3) : Nat) : Int) = pos + (j : Int) + 3 + (m : Int) by
+          omega] at h1
+        rw [List.getElem_replicate, h1]
+    . omega
+    . rcases hend with h0 | h0
+      . left; omega
+      . right
+        rw [show pos + (j : Int) + 3 + ((w.drop 3 ++ List.replicate s (32 : Int)).length : Int) =
+          pos + (j : Int) + (w.length : Int) + (s : Int) by omega]
+        exact h0
 
 /-- Universal symlink (`'2'`) and hardlink (`'1'`) defense (sealing symlink chain root escape &
     PAX/ustar depth differential):
@@ -676,9 +1378,6 @@ theorem tar_encoders_error_leave_dst_untouched
 
 /-! ## Section 3: Public Concrete End-to-End Extracted Witnesses (All Error Codes -1..-14 & Round-Trip) -/
 
-private def strBytes (s : String) : List Int :=
-  s.toList.map (fun c => (c.toNat : Int))
-
 private theorem sparseBuf_exists (n : Nat) (f : Nat -> Int) :
     exists l : List Int, l.length = n /\ forall j : Nat, j < n -> l[j]? = some (f j) :=
   Exists.intro ((List.range n).map f) (And.intro (by rw [List.length_map, List.length_range])
@@ -959,6 +1658,42 @@ theorem witness_err_neg8_symlink_escape :
     tar_checked_tar_link_safe_p_typed (strBytes "../../etc/passwd") 0 16 1 true = false := by
   decide +kernel
 
+/-- Concrete witness for Windows device names (`-7`, `-8`, `-9`, `-14`): member names, a ustar prefix, PAX `path` and
+    `linkpath`, link targets and the header encoder refuse them in any case, below a directory, as a directory, with an
+    extension and with trailing spaces, and refuse `COM` and `LPT` before bytes that are not UTF-8, such as the superscripts
+    of code pages 1252, 850, 437, 863, 869 and 949, GB18030, Shift_JIS-2004 and EUC-JIS-2004. Near misses, valid UTF-8 after
+    `COM` or `LPT` and the Johab superscript `DD 99` (valid UTF-8 for U+0759, not covered) are accepted. -/
+theorem witness_windows_device_names :
+    let ok := fun (b : List Int) => tar_checked_tar_path_safe_p_typed b 0 (b.length : Int)
+    let link := fun (b : List Int) => tar_checked_tar_link_safe_p_typed b 0 (b.length : Int) 1 true
+    let com := strBytes "COM"
+    let lpt := strBytes "lpt"
+    let hdr := fun (n p : String) => strBytes n ++ List.replicate (345 - n.length) 0 ++ strBytes p ++ List.replicate 155 0
+    let enc := fun (n p l : String) (tf : Int) => tar_checked_tar_encode_hdr_check_typed (strBytes n) 0 (n.length : Int)
+      (strBytes p) 0 (p.length : Int) (strBytes l) 0 (l.length : Int) 420 0 0 0 0 tf 512 0
+    ["CON", "con", "PRN", "aux", "Nul", "COM0", "com9", "LPT0", "lpt9", "CONIN$", "conout$", "Clock$", "d/CON/f",
+      "dir/NUL.txt", "COM1.tar.gz", "Con  .txt", "PRN  ", "aux ."].all
+      (fun n => ok (strBytes n) = false && link (strBytes n) = false) = true /\
+    [com ++ [194, 185], com ++ [194, 178], lpt ++ [194, 179], com ++ [178], com ++ [179], com ++ [185], com ++ [251],
+      lpt ++ [252], lpt ++ [253], lpt ++ [166], com ++ [153, 32], com ++ [154, 46, 97], lpt ++ [128], lpt ++ [255],
+      com ++ [169, 246], lpt ++ [169, 247, 47, 97], com ++ [169, 248], com ++ [129, 48, 133, 53], lpt ++ [129, 48, 133, 54, 46],
+      com ++ [133, 75], lpt ++ [133, 79], com ++ [169, 172], lpt ++ [169, 176], com ++ [233], com ++ [178, 49],
+      com ++ [97, 32, 178], com ++ [194], lpt ++ [194, 46, 97], com ++ [224, 159, 191], lpt ++ [237, 160, 128]].all
+      (fun b => ok b = false) = true /\
+    ["COM", "COM10", "LPT/1", "console.txt", "nulls", "aux-data", "x.con", "CO N", "CON x", " CON", "_CON", "conin",
+      "clock", "clock$$", "CONOUT$x"].all (fun n => ok (strBytes n) && link (strBytes n)) = true /\
+    [com ++ [194, 180], com ++ [194, 185, 49], com ++ [126], com ++ [195, 169], lpt ++ [221, 153], com ++ [226, 130, 172],
+      lpt ++ [32, 240, 159, 152, 128], strBytes "co" ++ [178], strBytes "nul" ++ [178]].all ok = true /\
+    tar_checked_validate_ustar_path_typed (hdr "NUL.txt" "") 0 48 = -7 /\
+    tar_checked_validate_ustar_path_typed (hdr "aux/" "") 0 53 = -7 /\
+    tar_checked_validate_ustar_path_typed (hdr "a.txt" "d/con") 0 48 = -7 /\
+    tar_checked_validate_ustar_path_typed (hdr "nulls" "d/cons") 0 48 = 0 /\
+    tar_checked_pax_step_one_typed (strBytes "14 path=a/NUL\n") 0 14 0 0 false = -9 /\
+    tar_checked_pax_step_one_typed (strBytes "16 linkpath=CON\n") 0 16 0 0 false = -9 /\
+    enc "nul" "" "" 48 = -14 /\ enc "a" "Com1" "" 48 = -14 /\ enc "a" "" "AUX" 50 = -14 /\
+    enc "a" "" "d/prn.x" 49 = -14 /\ enc "null" "com" "auxs" 50 = 512 := by
+  decide +kernel
+
 /-- Concrete witness for error `-9` (PAX path traversal `15 path=../a/b\n`, forbidden
     key `8 uid=0\n`, chained PAX `has_pax = true`, and orphan PAX at EOF). -/
 theorem witness_err_neg9_pax_violations :
@@ -1038,6 +1773,12 @@ theorem witness_err_neg14_encoder_and_roundtrip :
 #print axioms tar_61bit_size_rounding_safe
 #print axioms tar_mode_suid_sgid_sticky_forbidden
 #print axioms tar_path_safe_rejects_tar_slip
+#print axioms tar_device_key_covers_every_windows_name
+#print axioms tar_link_safe_rejects_windows_device
+#print axioms tar_utf8_next_st_exact
+#print axioms tar_stem_not_utf8_exact
+#print axioms tar_link_safe_rejects_port_before_non_utf8
+#print axioms tar_link_safe_rejects_every_legacy_port_name
 #print axioms tar_symlink_hardlink_blocked_without_flag
 #print axioms tar_forbidden_typeflag_devices_and_gnu_blocked
 #print axioms tar_pax_forbidden_without_flag
@@ -1056,6 +1797,7 @@ theorem witness_err_neg14_encoder_and_roundtrip :
 #print axioms witness_err_neg6_devices_fifo_gnu
 #print axioms witness_err_neg7_tar_slip_paths
 #print axioms witness_err_neg8_symlink_escape
+#print axioms witness_windows_device_names
 #print axioms witness_err_neg9_pax_violations
 #print axioms witness_err_neg10_neg11_neg12_neg13_caps_pad_suid
 #print axioms witness_err_neg10_max_entries

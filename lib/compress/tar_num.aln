@@ -1,11 +1,11 @@
-;;; lib/compress/tar_num.aln -- Pure TAR octal, GNU base-256, and PAX decimal numeric parsers.
+;;; lib/compress/tar_num.aln -- Pure TAR octal, GNU base-256, and PAX decimal numeric parsers, plus archive path helpers.
 ;;; Internal helper module for lib/compress/archive.aln (100% pure, --caps none --strict-types).
 
 (module compress.tar_num
   (export octal-word7 tar-parse-octal-strict parse-tar-num tar-parse-dec parse-pax-mtime
           dec-digits pax-rec-len pax-push-record!
           sum-i8-loop tar-find-split tar-ustar-split ascii-fallback-loop
-          tar-keys-push tar-ht-place tar-keys->pmap tar-secret-seed)
+          tar-keys-push tar-ht-place tar-keys->pmap tar-secret-seed win-device-seg? win-device-path?)
 
   (import result :as res)
 
@@ -217,6 +217,45 @@
       (strbuf-to-str sb)
       (let ((b (byte s i)))
         (ascii-fallback-loop s (fx+ i 1) lim (strbuf-push-byte! sb (if (and (fx>= b 32) (fx< b 127)) b 95))))))
+
+  ;; True when a Windows device stem can end at i: at n, '.', '/' or ':', or at spaces before one of them.
+  (def- win-stem-end? ((p str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte p i)))
+          (or (fx= b 46) (fx= b 47) (fx= b 58) (and (fx= b 32) (win-stem-end? p (fx+ i 1) n))))))
+
+  ;; True when p[i .. n) finishes a COM or LPT name: a digit 0..9 or a superscript 1, 2 or 3 (C2 B9, C2 B2, C2 B3).
+  (def- win-port-tail? ((p str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((b (byte p i)) (c (if (fx< (fx+ i 1) n) (byte p (fx+ i 1)) 0)))
+           (or (and (fx>= b 48) (fx<= b 57) (win-stem-end? p (fx+ i 1) n))
+               (and (fx= b 194) (or (fx= c 185) (fx= c 178) (fx= c 179)) (win-stem-end? p (fx+ i 2) n))))))
+
+  ;; True when p[i .. n) finishes a console name: the lowercase letters in low, matched without case, then '$'.
+  (def- win-console-tail? ((p str) (i i64) (n i64) (low str)) -> bool
+    (let ((e (fx+ i (len low))))
+      (and (fx< e n) (fx= (byte p e) 36) (equal (string-downcase (sub p i e)) low) (win-stem-end? p (fx+ e 1) n))))
+
+  ;; True when the '/'-ended path component at p[s ..] opens a device on Windows: CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+  ;; CLOCK$, or COM/LPT plus a port digit, in any case and with any extension, stream or trailing spaces.
+  (def win-device-seg? ((p str) (s i64) (n i64)) -> bool
+    (let ((i (fx+ s 3)))
+      (and (fx<= i n)
+           (let ((w (fxor 2105376 (fxor (fxshl (byte p s) 16) (fxor (fxshl (byte p (fx+ s 1)) 8) (byte p (fx+ s 2)))))))
+             (cond
+               ((or (fx= w 6516589) (fx= w 7106676)) (win-port-tail? p i n))
+               ((fx= w 6516590)
+                (or (win-stem-end? p i n) (win-console-tail? p i n "in") (win-console-tail? p i n "out")))
+               ((or (fx= w 7369326) (fx= w 6387064) (fx= w 7239020)) (win-stem-end? p i n))
+               ((fx= w 6515823) (win-console-tail? p i n "ck"))
+               (t nil))))))
+
+  ;; True when any '/'-separated component of p[s .. n) is a Windows device name.
+  (def win-device-path? ((p str) (s i64) (n i64)) -> bool
+    (if (win-device-seg? p s n)
+      t
+      (let ((sl (bytes-find-byte-in p s n 47)))
+        (if (fx< sl 0) nil (win-device-path? p (fx+ sl 1) n)))))
 
   ;; Copies src[0..cnt) into dst[0..cnt) when growing the flat path-key table for open-addressing duplicate checks.
   (def- tar-keys-copy ((src (&vec str)) (dst (!vec str)) (i i64) (cnt i64)) -> (!vec str)

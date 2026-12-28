@@ -475,29 +475,29 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `alien-lean` extraction, Init-only proofs (`0 eval*_eq`; companion `*Proof.lean` files carry `0`
     `AValModel` references while generated `*Extracted.lean` carry `variable [AValModel]` for byte-vector
     builtins), 500,000-iteration differential/property fuzzing, and target-pinned real-production source
-    mutant suites for [`lib/checked_mods/tar_checked.aln`](../lib/checked_mods/tar_checked.aln) (89 roots, 54 public / 72 total
-    theorems, including 13 `*_aval_bridge` theorems, separating 13 universal proof theorems + 13 extracted `*_spec` termination theorems for
-    POSIX.1-1988 `ustar` + POSIX.1-2001 PAX `'x'` flags/meta hygiene, CVE-2007-4559 Tar-Slip path rejection,
+    mutant suites for [`lib/checked_mods/tar_checked.aln`](../lib/checked_mods/tar_checked.aln) (94 roots, 63 public / 97 total
+    theorems, including 13 `*_aval_bridge` theorems, separating 19 universal proof theorems + 15 extracted `*_spec` termination theorems for
+    POSIX.1-1988 `ustar` + POSIX.1-2001 PAX `'x'` flags/meta hygiene, CVE-2007-4559 Tar-Slip and Windows device name path rejection,
     symlink/hardlink & device/FIFO/GNU-typeflag blocking, PAX `'x'` gating + PAX `size` desync/oversize
     `-9`, reused entry-index stale-row clearing including invalid-cap `max-entries > 65536` clearing,
     512-byte header checksum mismatch `-4`, SUID/SGID/sticky `-13`, 61-bit fixnum rounding, and encoder
-    error-unchanged destination safety from 15 fixed witness theorems for all 14 error codes `-1..-14`,
+    error-unchanged destination safety from 16 fixed witness theorems for all 14 error codes `-1..-14`,
     valid archives/symlinks/PAX, and canonical header/EOF encode -> validate -> index round-trips;
     opt-in `FLAG-ALLOW-TRAILING` permits bytes after the 2x512-byte EOF trailer, so callers enabling it must
-    ignore or bound bytes past `meta[1]`; 97/97 mutants killed) and
-    [`lib/checked_mods/zip_checked.aln`](../lib/checked_mods/zip_checked.aln) (80 roots, 48 public / 78 total theorems,
-    including 13 `*_aval_bridge` theorems, separating 16
-    universal proof theorems + 8 extracted `*_spec` termination theorems for PKZIP / ZIP64 flags/meta
-    hygiene, 61-bit fixnum safety, CVE-2018-1002200 Zip-Slip path rejection, Android APK Janus
+    ignore or bound bytes past `meta[1]`; 154/154 mutants killed) and
+    [`lib/checked_mods/zip_checked.aln`](../lib/checked_mods/zip_checked.aln) (85 roots, 57 public / 104 total theorems,
+    including 13 `*_aval_bridge` theorems, separating 22
+    universal proof theorems + 10 extracted `*_spec` termination theorems for PKZIP / ZIP64 flags/meta
+    hygiene, 61-bit fixnum safety, CVE-2018-1002200 Zip-Slip and Windows device name path rejection, Android APK Janus
     CVE-2017-13156 preamble gating, unconditional fake ZIP64 Locator rejection when `FLAG-ALLOW-ZIP64` is
     clear, STORED `comp == uncomp` & method gating, GPBF & Unix symlink/special-mode gating, CD-vs-LFH
     cross-validation impossibility, `zbsm.zip` overlapping-LFH & overflow-free ratio/cap zip-bomb rejection,
     extra-field TLV & full `[eocd+1 .. end-4]` EOCD-tail/straddling `PK\x05\x06` rejection, IEEE CRC-32
-    bounds, wrapper propagation, and encoder error-unchanged destination safety from 11 fixed witness
+    bounds, wrapper propagation, and encoder error-unchanged destination safety from 12 fixed witness
     theorems for all 14 error codes `-1..-14`, valid ZIP64/Janus/Data-Descriptor archives, single-entry
     inspection, and STORED archive/LFH round-trips; opt-in `FLAG-ALLOW-PREAMBLE` permits unreferenced
     prepended bytes before the first LFH / empty CD, which can allow polyglot/Janus-style payloads if
-    enabled on untrusted inputs; 104/104 mutants killed).
+    enabled on untrusted inputs; 161/161 mutants killed).
   - `verify-gzip-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (59
     production roots, `0` `AValModel` in companion proof file, `0` `eval*_eq`), Init-only proofs, and
     104/104 target-pinned pairwise-distinct real-production source mutants + 500,000-iteration

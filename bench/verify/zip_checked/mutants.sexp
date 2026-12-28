@@ -233,4 +233,130 @@
       "((and (not (flag-set? flags 1)) has-loc (not (= (add-bounded cd-off cd-sz) eocd-off))) (meta-fail meta -3))")
     ("Z104_eocd_sig_skip_straddle_22" "zip_extra_tlv_and_eocd_comment_hardening"
       "(let ((tail (- span (+ eocd-off 1))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 1)) (- tail 3))))"
-      "(let ((tail (- span (+ eocd-off 22))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 22)) (- tail 3))))"))))
+      "(let ((tail (- span (+ eocd-off 22))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 22)) (- tail 3))))")
+    ("Z105_device_con_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 6516590)" "(= key 6516591)")
+    ("Z106_device_prn_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 7369326)" "(= key 7369327)")
+    ("Z107_device_aux_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 6387064)" "(= key 6387065)")
+    ("Z108_device_nul_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 7239020)" "(= key 7239021)")
+    ("Z109_device_conin_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 109330244922916)" "(= key 109330244922917)")
+    ("Z110_device_conout_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 27988542801409060)" "(= key 27988542801409061)")
+    ("Z111_device_clock_allow" "zip_device_key_covers_every_windows_name"
+      "(= key 109317376404260)" "(= key 109317376404261)")
+    ("Z112_device_com_allow" "zip_device_key_covers_every_windows_name"
+      "(and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 57))"
+      "(and (or (= port 6516588) (= port 7106676)) (>= digit 48) (<= digit 57))")
+    ("Z113_device_lpt_allow" "zip_device_key_covers_every_windows_name"
+      "(and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 57))"
+      "(and (or (= port 6516589) (= port 7106675)) (>= digit 48) (<= digit 57))")
+    ("Z114_device_port_0_allow" "zip_device_key_covers_every_windows_name"
+      "(and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 57))"
+      "(and (or (= port 6516589) (= port 7106676)) (>= digit 49) (<= digit 57))")
+    ("Z115_device_port_9_allow" "zip_device_key_covers_every_windows_name"
+      "(and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 57))"
+      "(and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 56))")
+    ("Z116_device_com_sup_allow" "zip_device_key_covers_every_windows_name"
+      "(or (= sup-port 6516589) (= sup-port 7106676))" "(or (= sup-port 6516588) (= sup-port 7106676))")
+    ("Z117_device_lpt_sup_allow" "zip_device_key_covers_every_windows_name"
+      "(or (= sup-port 6516589) (= sup-port 7106676))" "(or (= sup-port 6516589) (= sup-port 7106675))")
+    ("Z118_device_sup1_allow" "zip_device_key_covers_every_windows_name"
+      "(or (= sup 49849) (= sup 49842) (= sup 49843))" "(or (= sup 49848) (= sup 49842) (= sup 49843))")
+    ("Z119_device_sup2_allow" "zip_device_key_covers_every_windows_name"
+      "(or (= sup 49849) (= sup 49842) (= sup 49843))" "(or (= sup 49849) (= sup 49841) (= sup 49843))")
+    ("Z120_device_sup3_allow" "zip_device_key_covers_every_windows_name"
+      "(or (= sup 49849) (= sup 49842) (= sup 49843))" "(or (= sup 49849) (= sup 49842) (= sup 49844))")
+    ("Z121_device_gap_ignored" "witness_windows_device_names"
+      "(or gap (< key 0) (>= key 281474976710656))" "(or (< key 0) (>= key 281474976710656))")
+    ("Z122_device_stem_cap_6" "zip_device_key_covers_every_windows_name"
+      "(or gap (< key 0) (>= key 281474976710656))" "(or gap (< key 0) (>= key 1099511627776))")
+    ("Z123_device_utf8_ascii_128" "zip_utf8_next_st_exact"
+      "((< b 128) 0)" "((< b 129) 0)")
+    ("Z124_device_utf8_ascii_127" "zip_utf8_next_st_exact"
+      "((< b 128) 0)" "((< b 127) 0)")
+    ("Z125_device_utf8_first_c1" "zip_utf8_next_st_exact"
+      "((< b 194) -1)" "((< b 193) -1)")
+    ("Z126_device_utf8_first_c2_refused" "zip_utf8_next_st_exact"
+      "((< b 194) -1)" "((< b 195) -1)")
+    ("Z127_device_utf8_first_df" "zip_utf8_next_st_exact"
+      "((< b 224) 1)" "((< b 223) 1)")
+    ("Z128_device_utf8_overlong_3" "zip_utf8_next_st_exact"
+      "((= b 224) 4)" "((= b 224) 2)")
+    ("Z129_device_utf8_surrogate" "zip_utf8_next_st_exact"
+      "((= b 237) 5)" "((= b 237) 2)")
+    ("Z130_device_utf8_first_ef" "zip_utf8_next_st_exact"
+      "((< b 240) 2)" "((< b 239) 2)")
+    ("Z131_device_utf8_overlong_4" "zip_utf8_next_st_exact"
+      "((= b 240) 6)" "((= b 240) 3)")
+    ("Z132_device_utf8_first_f3" "zip_utf8_next_st_exact"
+      "((< b 244) 3)" "((< b 243) 3)")
+    ("Z133_device_utf8_above_10ffff" "zip_utf8_next_st_exact"
+      "((= b 244) 7)" "((= b 244) 3)")
+    ("Z134_device_utf8_first_f5" "zip_utf8_next_st_exact"
+      "((= b 244) 7) (t -1)" "((= b 244) 7) (t 3)")
+    ("Z135_device_utf8_e0_second_9f" "zip_utf8_next_st_exact"
+      "((= st 4) 160)" "((= st 4) 159)")
+    ("Z136_device_utf8_f0_second_8f" "zip_utf8_next_st_exact"
+      "((= st 6) 144)" "((= st 6) 143)")
+    ("Z137_device_utf8_more_7f" "zip_utf8_next_st_exact"
+      "((= st 6) 144) (t 128)" "((= st 6) 144) (t 127)")
+    ("Z138_device_utf8_ed_second_a0" "zip_utf8_next_st_exact"
+      "((= st 5) 159)" "((= st 5) 160)")
+    ("Z139_device_utf8_f4_second_90" "zip_utf8_next_st_exact"
+      "((= st 7) 143)" "((= st 7) 144)")
+    ("Z140_device_utf8_more_c0" "zip_utf8_next_st_exact"
+      "((= st 7) 143) (t 191)" "((= st 7) 143) (t 192)")
+    ("Z141_device_utf8_last_byte_stays" "zip_utf8_next_st_exact"
+      "((= st 1) 0)" "((= st 1) 1)")
+    ("Z142_device_utf8_three_bytes_short" "zip_utf8_next_st_exact"
+      "((or (= st 2) (= st 4) (= st 5)) 1)" "((or (= st 2) (= st 4) (= st 5)) 0)")
+    ("Z143_device_utf8_four_bytes_short" "zip_utf8_next_st_exact"
+      "((or (= st 2) (= st 4) (= st 5)) 1)\n      (t 2)"
+      "((or (= st 2) (= st 4) (= st 5)) 1)\n      (t 1)")
+    ("Z144_device_stem_cut_at_end_allow" "zip_stem_not_utf8_exact"
+      "(if (<= rem 0)\n      (not (= st 0))" "(if (<= rem 0)\n      nil")
+    ("Z145_device_stem_cut_at_separator_allow" "zip_stem_not_utf8_exact"
+      "(if (or (= b 47) (= b 46))\n          (not (= st 0))" "(if (or (= b 47) (= b 46))\n          nil")
+    ("Z146_device_stem_reads_past_slash" "zip_stem_not_utf8_exact"
+      "(if (or (= b 47) (= b 46))" "(if (= b 46)")
+    ("Z147_device_stem_reads_past_dot" "zip_stem_not_utf8_exact"
+      "(if (or (= b 47) (= b 46))" "(if (= b 47)")
+    ("Z148_device_stem_bad_byte_allow" "zip_stem_not_utf8_exact"
+      "(or (< nst 0) (stem-not-utf8? buf (+ i 1) nst (- rem 1)))"
+      "(and (>= nst 0) (stem-not-utf8? buf (+ i 1) nst (- rem 1)))")
+    ("Z149_device_com_before_non_utf8_allow" "witness_windows_device_names"
+      "(or (= nkey 6516589) (= nkey 7106676))" "(or (= nkey 6516588) (= nkey 7106676))")
+    ("Z150_device_lpt_before_non_utf8_allow" "witness_windows_device_names"
+      "(or (= nkey 6516589) (= nkey 7106676))" "(or (= nkey 6516589) (= nkey 7106675))")
+    ("Z151_device_scan_skips_first_byte" "witness_windows_device_names"
+      "(stem-not-utf8? buf (+ i 1) 0 (- rem 1))" "(stem-not-utf8? buf (+ i 2) 0 (- rem 1))")
+    ("Z152_device_scan_dropped" "witness_windows_device_names"
+      "(or (and (or (= nkey 6516589) (= nkey 7106676)) (stem-not-utf8? buf (+ i 1) 0 (- rem 1)))\n                   (path-device-loop buf (+ i 1) nkey nil (- rem 1)))"
+      "(path-device-loop buf (+ i 1) nkey nil (- rem 1))")
+    ("Z153_device_upper_a_allow" "witness_windows_device_names"
+      "(+ (* key 256) (if (and (>= b 65) (<= b 90)) (+ b 32) b))"
+      "(+ (* key 256) (if (and (>= b 66) (<= b 90)) (+ b 32) b))")
+    ("Z154_device_upper_x_allow" "witness_windows_device_names"
+      "(+ (* key 256) (if (and (>= b 65) (<= b 90)) (+ b 32) b))"
+      "(+ (* key 256) (if (and (>= b 65) (<= b 87)) (+ b 32) b))")
+    ("Z155_device_before_slash_allow" "witness_windows_device_names"
+      "((and (or (= b 47) (= b 46)) (device-key? key)) t)" "((and (= b 46) (device-key? key)) t)")
+    ("Z156_device_before_dot_allow" "witness_windows_device_names"
+      "((and (or (= b 47) (= b 46)) (device-key? key)) t)" "((and (= b 47) (device-key? key)) t)")
+    ("Z157_device_below_dir_allow" "witness_windows_device_names"
+      "((= b 47) (path-device-loop buf (+ i 1) 0 nil (- rem 1)))"
+      "((= b 47) (path-device-loop buf (+ i 1) -1 nil (- rem 1)))")
+    ("Z158_device_in_extension_reject" "witness_windows_device_names"
+      "((= b 46) (path-device-loop buf (+ i 1) -1 nil (- rem 1)))"
+      "((= b 46) (path-device-loop buf (+ i 1) 0 nil (- rem 1)))")
+    ("Z159_device_space_no_gap" "witness_windows_device_names"
+      "((= b 32) (path-device-loop buf (+ i 1) key t (- rem 1)))"
+      "((= b 32) (path-device-loop buf (+ i 1) key nil (- rem 1)))")
+    ("Z160_device_at_end_allow" "witness_windows_device_names"
+      "(if (<= rem 0)\n      (device-key? key)" "(if (<= rem 0)\n      nil")
+    ("Z161_device_check_dropped" "witness_windows_device_names"
+      "((path-device-loop buf pos 0 nil plen) nil)" "(nil nil)"))))

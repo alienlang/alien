@@ -854,7 +854,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**472** Lean 4 proof files prove **17,647 public / 25,609 total deduplicated theorems** with
+**472** Lean 4 proof files prove **17,665 public / 25,660 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -863,14 +863,14 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 150 files, 5,904 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 150 files, 5,918 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
 - **Of those, theorems whose statement never reaches extracted code:** 637. Lean decides this from the compiled
   statement. They are helper lemmas about the prelude, arithmetic or a reference spec. Their statements do not reach extracted
   definitions, so they do not say that shipped code is right.
-- **Of those, over public library code that no other shipped module imports:** 41 files, 1,268 public theorems. Most are
+- **Of those, over public library code that no other shipped module imports:** 41 files, 1,282 public theorems. Most are
   `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
   as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
   such modules in part.
@@ -882,7 +882,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 183 files, 3,294 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 183 files, 3,298 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -2713,56 +2713,71 @@ the approved recovery process.
 - **Checked POSIX ustar + PAX Tar Anti-CVE Codec (`bench/verify/tar_checked/`):**
   - **Directory / Files:** [`bench/verify/tar_checked/`](../bench/verify/tar_checked/) (`TarCheckedExtracted`, `TarCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 54
-  - **Total Theorems:** 72
+  - **Public Theorems:** 63
+  - **Total Theorems:** 97
   - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`;
-    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 94 production roots from
     [`lib/checked_mods/tar_checked.aln`](../lib/checked_mods/tar_checked.aln) via
     [`check-lean-extraction.aln --suite tar-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 13
+    4.36.0 proofs (35 public / 69 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 15
     extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries
-    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (13 + 13
+    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (19 + 15
     `*_spec`):** flags `0..15` bounds, metadata failure clearing across all 8 slots, invalid
     args/bounds/undersized-meta rejection, 61-bit fixnum size and 512-byte rounding safety, SUID/SGID/sticky
     mode-bit rejection `-13`, CVE-2007-4559 Tar-Slip path rejection (`/` prefix, `..`, `.`, `\`, `:`,
-    control chars, NUL), symlink/hardlink blocking without `FLAG-ALLOW-LINKS`, device/FIFO/GNU-typeflag
+    control chars, NUL), refusal of any path component or link target whose stem is a Windows device name (`CON`,
+    `nul.txt`, `COM1 .x`; any case, extension or trailing spaces) with a check that every such name is known, refusal of
+    `COM` or `LPT` before any bytes that are not valid UTF-8 (superscripts in GB18030, Shift_JIS-2004, code page 437 and
+    others), with a proof that this check answers exactly whether the bytes are valid UTF-8,
+    symlink/hardlink blocking without `FLAG-ALLOW-LINKS`, device/FIFO/GNU-typeflag
     blocking `-6`, PAX `'x'` blocking without `FLAG-ALLOW-PAX`, PAX `size` desync & oversize rejection `-9`,
     reused entry-index buffer stale-row clearing (including invalid-cap `max-entries < 1` or
     `max-entries > 65536` clearing for both `tar-index-entries-into` and `tar-parse-into`), header checksum
     mismatch rejection `-4`, and encoder error-unchanged destination safety (`tar_flags_bounds_exact`,
     `tar_meta_fail_clears_all_slots`, `tar_validate_bad_flags_and_bounds_rejected`,
     `tar_61bit_size_rounding_safe`, `tar_mode_suid_sgid_sticky_forbidden`, `tar_path_safe_rejects_tar_slip`,
+    `tar_device_key_covers_every_windows_name`, `tar_link_safe_rejects_windows_device`,
+    `tar_utf8_next_st_exact`, `tar_stem_not_utf8_exact`, `tar_link_safe_rejects_port_before_non_utf8`,
+    `tar_link_safe_rejects_every_legacy_port_name`,
     `tar_symlink_hardlink_blocked_without_flag`, `tar_forbidden_typeflag_devices_and_gnu_blocked`,
     `tar_pax_forbidden_without_flag`, `tar_pax_size_desync_and_oversize_rejected_neg9`,
     `tar_index_entries_reuse_no_stale_rows`, `tar_checksum_mismatch_rejected_neg4`,
-    `tar_encoders_error_leave_dst_untouched`). **Fixed end-to-end / witness theorems (15):** valid empty and
+    `tar_encoders_error_leave_dst_untouched`). **Fixed end-to-end / witness theorems (16):** valid empty and
     multi-entry archive indexing, safe relative symlinks with `FLAG-ALLOW-LINKS`, safe PAX `'x'` headers
     with `FLAG-ALLOW-PAX`, all 14 exact error codes `-1..-14` (invalid args, truncated, bad magic, bad
-    checksum, bad octal/base-256, devices/FIFO/GNU, Tar-Slip paths, symlink escape, PAX
+    checksum, bad octal/base-256, devices/FIFO/GNU, Tar-Slip paths, Windows device names with near misses, symlink escape, PAX
     anti-smuggling/orphan/chained violations, max-entries/total-bytes Tar-Bomb caps, non-zero padding,
     SUID/SGID/sticky, encoder errors), and canonical header/EOF encode -> validate -> index round-trips
     (`witness_valid_empty_and_multi_entry_index`, `witness_safe_relative_symlink_with_flag`,
-    `witness_safe_pax_with_flag`,
+    `witness_safe_pax_with_flag`, `witness_windows_device_names`,
     `witness_err_neg1_invalid_args`..`witness_err_neg14_encoder_and_roundtrip`, including
-    `witness_err_neg10_max_entries`). **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits extra zero
+    `witness_err_neg10_max_entries`).
+    **Device names in other character sets:** The rule covers character sets that keep ASCII letters and store superscripts
+    as invalid UTF-8. It does not cover EBCDIC (in code page 037, the bytes `C3 D6 D5` read as `CON`), Johab (its superscripts
+    `DD 98`, `DD 99` and `DD 9A` are valid UTF-8 for U+0758, U+0759 and U+075A), UTF-7 or modified UTF-7 (both write the
+    superscripts in ASCII). A caller that decodes names must check the final decoded path.
+    **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits extra zero
     blocks or trailing bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound
-    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 97/97 target-pinned real-production source mutant kills and 500,000-iteration differential/property fuzzing via
+    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 154/154 target-pinned real-production source mutant kills and 500,000-iteration differential/property fuzzing via
     [`tar mutants`](../bench/verify/tar_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb Anti-CVE Codec (`bench/verify/zip_checked/`):**
   - **Directory / Files:** [`bench/verify/zip_checked/`](../bench/verify/zip_checked/) (`ZipCheckedExtracted`, `ZipCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 48
-  - **Total Theorems:** 78
+  - **Public Theorems:** 57
+  - **Total Theorems:** 104
   - **Make Target / Notes:** `make verify-zip-checked` (also run by `make verify` and `make check`;
-    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 80 production roots from
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 85 production roots from
     [`lib/checked_mods/zip_checked.aln`](../lib/checked_mods/zip_checked.aln) via
     [`check-lean-extraction.aln --suite zip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (27 public / 57 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 8
+    4.36.0 proofs (34 public / 81 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 10
     extracted `*_spec` termination theorems in `ZipCheckedExtracted.lean` which carries
-    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (16 + 8
+    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (22 + 10
     `*_spec`):** flags `0..31` bounds, 61-bit fixnum bounds safety, metadata failure and undersized-meta
-    hygiene, invalid args rejection, CVE-2018-1002200 Zip-Slip path rejection, STORED `comp == uncomp` and
+    hygiene, invalid args rejection, CVE-2018-1002200 Zip-Slip path rejection, rejection of any path component whose stem is a Windows device
+    name (`CON`, `nul.txt`, `COM1 .x`; any case, extension or trailing spaces) with a check that every such name is
+    known, rejection of `COM` or `LPT` before any bytes that are not valid UTF-8 (superscripts in GB18030, Shift_JIS-2004,
+    code page 437 and others), with a proof that this check answers exactly whether the bytes are valid UTF-8, STORED `comp == uncomp` and
     method gating, overflow-free compression-ratio zip-bomb guard, EOCD bounds, unconditional fake ZIP64
     Locator rejection when `FLAG-ALLOW-ZIP64` is clear (even when `cd_off + cd_sz == eocd_off`), and Android
     APK Janus CVE-2017-13156 preamble/contiguous-tiling gate, encoder error-unchanged destination safety,
@@ -2771,19 +2786,26 @@ the approved recovery process.
     little-endian integer + IEEE CRC-32 32-bit bounds, and extra-field TLV + full `[eocd+1 .. span-4]`
     EOCD-tail/straddling `PK\x05\x06` rejection (`zip_flags_bounds_exact`, `zip_fixnum61_bounds_safe`,
     `zip_meta_fail_and_undersized_hygiene`, `zip_validate_bad_args_and_undersized_meta_rejected`,
-    `zip_path_safe_rejects_zip_slip`, `zip_stored_comp_eq_uncomp_and_method_gate`,
+    `zip_path_safe_rejects_zip_slip`, `zip_device_key_covers_every_windows_name`,
+    `zip_path_safe_rejects_windows_device`,
+    `zip_utf8_next_st_exact`, `zip_stem_not_utf8_exact`, `zip_path_safe_rejects_port_before_non_utf8`,
+    `zip_path_safe_rejects_every_legacy_port_name`, `zip_stored_comp_eq_uncomp_and_method_gate`,
     `zip_ratio_exceeded_overflow_free_exact`, `zip_eocd_bounds_and_janus_preamble_gate`,
     `zip_encoders_error_leave_dst_untouched`, `zip_wrapper_propagation_exact`,
     `zip_gpbf_and_unix_mode_gates`, `zip_lfh_cd_cross_validation_impossibility`,
     `zip_overlapping_lfh_impossibility`, `zip_caps_monotonicity`, `zip_le_int_and_crc32_bounds`,
-    `zip_extra_tlv_and_eocd_comment_hardening`). **Fixed end-to-end / witness theorems (11):** all 14 exact
+    `zip_extra_tlv_and_eocd_comment_hardening`). **Fixed end-to-end / witness theorems (12):** all 14 exact
     error codes `-1..-14`, valid ZIP64 archives, Janus preamble gating, GPBF bit 3 Data Descriptor
-    cross-validation, Unix symlinks/special files, overlapping-LFH & ratio/cap zip-bombs, single-entry
+    cross-validation, Unix symlinks/special files, every Windows device name with near misses, overlapping-LFH & ratio/cap zip-bombs, single-entry
     header inspection, and STORED archive/LFH encode -> validate round-trips
     (`witness_err_neg1_and_neg2_args_eocd_trailing`..`witness_err_neg14_entry_inspect_and_stored_roundtrip`).
+    **Device names in other character sets:** The rule covers character sets that keep ASCII letters and store superscripts
+    as invalid UTF-8. It does not cover EBCDIC (in code page 037, the bytes `C3 D6 D5` read as `CON`), Johab (its superscripts
+    `DD 98`, `DD 99` and `DD 9A` are valid UTF-8 for U+0758, U+0759 and U+075A), UTF-7 or modified UTF-7 (both write the
+    superscripts in ASCII). A caller that decodes names must check the final decoded path.
     **Opt-in flag caveat:** `FLAG-ALLOW-PREAMBLE` permits unreferenced prepended bytes before the first LFH
     / empty CD, which can allow polyglot or Janus-style payloads if enabled on untrusted inputs.
-    100% `#print axioms`-audited, plus 104/104 target-pinned real-production
+    100% `#print axioms`-audited, plus 161/161 target-pinned real-production
     source mutant kills and 500,000-iteration differential/property fuzzing via
     [`zip mutants`](../bench/verify/zip_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -4587,8 +4609,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **472**
-  - **Public Theorems:** **17,647**
-  - **Total Theorems:** **25,609**
+  - **Public Theorems:** **17,665**
+  - **Total Theorems:** **25,660**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -7,8 +7,8 @@
 ;;;
 ;;; Defense-in-depth note: Even though all paths and symlink/hardlink targets are
 ;;; restricted to strictly downward-only relative paths (forbidding `..`, `.`, leading `/`,
-;;; `\`, `:`, NUL/CTL, DEL), extractors MUST still enforce root-confined path resolution
-;;; (`openat` with `O_NOFOLLOW` / `RESOLVE_BENEATH`) against filesystem race conditions.
+;;; `\`, `:`, NUL/CTL, DEL) and free of Windows device names, extractors MUST still enforce
+;;; root-confined path resolution (`openat` with `O_NOFOLLOW` / `RESOLVE_BENEATH`) against filesystem race conditions.
 ;;;
 ;;; Flags (strictly 0..15):
 ;;;   1 = FLAG-ALLOW-LINKS     (allow downward-only relative hardlinks '1' / symlinks '2' inside root)
@@ -27,8 +27,9 @@
 ;;;       devmajor, devminor: non-octal digit, negative/base-256 smuggling, empty/overflow > 2^60-1)
 ;;;   -6  forbidden or unknown typeflag (only '0'/'\0', '5', '1'/'2' with FLAG-ALLOW-LINKS,
 ;;;       'x' with FLAG-ALLOW-PAX; rejects '3'/'4' devices, '6' FIFO, 'g' global PAX, GNU 'L'/'K', etc.)
-;;;   -7  Tar-Slip path-traversal / unsafe path (CVE-2007-4559) in name or prefix, or non-zero size on dir '5'
-;;;   -8  Symlink / Hardlink escape (link '1'/'2' without FLAG-ALLOW-LINKS, empty/absolute/'..'/unsafe
+;;;   -7  Tar-Slip path-traversal / unsafe path (CVE-2007-4559) or Windows device name in name or prefix, or
+;;;       non-zero size on dir '5'
+;;;   -8  Symlink / Hardlink escape (link '1'/'2' without FLAG-ALLOW-LINKS, empty/absolute/'..'/device/unsafe
 ;;;       linkname, or non-zero size on link entry)
 ;;;   -9  PAX extended header violation (malformed len key=val\n, non-canonical/overflowing len,
 ;;;       missing '=' or '\n', NUL/CTL, unsafe PAX path/linkpath, PAX size > 8^11-1 or != ustar size
@@ -308,19 +309,86 @@
       (let ((nst (link-next-st (get-u8 buf i) st)))
         (if (< nst 0) nil (link-safe-loop buf (+ i 1) nst (- rem 1))))))
 
+  ;; True when packed lowercase name stem `key` is a Windows device: con/prn/aux/nul, conin$/conout$/clock$, or
+  ;; com/lpt plus one digit 0..9 or a superscript 1, 2 or 3 in UTF-8 (`C2 B9`, `C2 B2`, `C2 B3`).
+  (def- device-key? ((key i64)) -> bool
+    (let ((port (fxshr key 8)) (digit (fxand key 255)) (sup-port (fxshr key 16)) (sup (fxand key 65535)))
+      (or (= key 6516590) (= key 7369326) (= key 6387064) (= key 7239020)
+          (= key 109330244922916) (= key 27988542801409060) (= key 109317376404260)
+          (and (or (= port 6516589) (= port 7106676)) (>= digit 48) (<= digit 57))
+          (and (or (= sup-port 6516589) (= sup-port 7106676)) (or (= sup 49849) (= sup 49842) (= sup 49843))))))
+
+  ;; Append byte `b`, ASCII-lowercased, to packed stem `key`. Yields `-1`, "not a device", after a gap of spaces
+  ;; or past the 7 bytes of the longest device name.
+  (def- device-key-step ((b i64) (key i64) (gap bool)) -> i64
+    (if (or gap (< key 0) (>= key 281474976710656))
+      -1
+      (+ (* key 256) (if (and (>= b 65) (<= b 90)) (+ b 32) b))))
+
+  ;; Next state of the UTF-8 check after byte `b`, or `-1` when `b` cannot come next. State 0 is between characters, 1
+  ;; to 3 await that many more bytes, and 4, 5, 6 and 7 follow a first byte of E0, ED, F0 and F4, which limit the second.
+  (def- utf8-next-st ((b i64) (st i64)) -> i64
+    (cond
+      ((= st 0)
+       (cond ((< b 128) 0) ((< b 194) -1) ((< b 224) 1) ((= b 224) 4) ((= b 237) 5) ((< b 240) 2) ((= b 240) 6)
+             ((< b 244) 3) ((= b 244) 7) (t -1)))
+      ((< b (cond ((= st 4) 160) ((= st 6) 144) (t 128))) -1)
+      ((> b (cond ((= st 5) 159) ((= st 7) 143) (t 191))) -1)
+      ((= st 1) 0)
+      ((or (= st 2) (= st 4) (= st 5)) 1)
+      (t 2)))
+
+  ;; True when the bytes from `i` up to the next `'.'`, `'/'` or the end of the next `rem` bytes are not valid UTF-8.
+  ;; Archives often leave the character set of a name open. Older ones store the superscripts 1, 2 and 3 as other bytes,
+  ;; such as `B2` in code page 1252, `85 4B` in Shift_JIS-2004 or `81 30 85 35` in GB18030, and these are not valid
+  ;; UTF-8. So `path-device-loop` refuses `COM` or `LPT` before any such bytes, and needs no list of character sets.
+  ;; Not covered: Johab, whose superscripts `DD 98`, `DD 99` and `DD 9A` are also valid UTF-8 for the Arabic letters
+  ;; U+0758, U+0759 and U+075A, and UTF-7, which writes them in ASCII.
+  (def- stem-not-utf8? ((buf &u8-vec) (i i64) (st i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (not (= st 0))
+      (let ((b (get-u8 buf i)))
+        (if (or (= b 47) (= b 46))
+          (not (= st 0))
+          (let ((nst (utf8-next-st b st)))
+            (or (< nst 0) (stem-not-utf8? buf (+ i 1) nst (- rem 1))))))))
+
+  ;; True when any `'/'`-separated component of the next `rem` bytes is a Windows device name, or `COM` or `LPT`
+  ;; before bytes that are not valid UTF-8. As Windows does, compares only the stem before the first `'.'`, without its
+  ;; trailing spaces.
+  (def- path-device-loop ((buf &u8-vec) (i i64) (key i64) (gap bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (device-key? key)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((and (or (= b 47) (= b 46)) (device-key? key)) t)
+          ((= b 47) (path-device-loop buf (+ i 1) 0 nil (- rem 1)))
+          ((= b 46) (path-device-loop buf (+ i 1) -1 nil (- rem 1)))
+          ((= b 32) (path-device-loop buf (+ i 1) key t (- rem 1)))
+          (t (let ((nkey (device-key-step b key gap)))
+               (or (and (or (= nkey 6516589) (= nkey 7106676)) (stem-not-utf8? buf (+ i 1) 0 (- rem 1)))
+                   (path-device-loop buf (+ i 1) nkey nil (- rem 1)))))))))
+
   ;; Pure link-target escape validator for hardlinks (`is-sym = nil`) and symlinks (`is-sym = t`).
   ;; Enforces strictly downward-only relative targets (forbidding `..`, `.`, leading/trailing `/`,
   ;; `//`, `\\`, `:`, NUL/CTL, DEL) so neither symlink chains nor PAX/ustar depth mismatches can
-  ;; escape root. Extractors must still enforce root-confined path resolution (`openat`/`O_NOFOLLOW`/`RESOLVE_BENEATH`).
+  ;; escape root, and refuses Windows device names in any component on every host.
+  ;; Extractors must still enforce root-confined path resolution (`openat`/`O_NOFOLLOW`/`RESOLVE_BENEATH`).
   (def tar-link-safe? ((buf &u8-vec) (pos i64) (llen i64) (parent-depth i64) (is-sym bool)) -> bool
     (and (> llen 0)
          (>= parent-depth 0)
          (<= parent-depth 1048576)
          (check-span (u8-vec-len buf) pos llen)
-         (link-safe-loop buf pos 0 llen)))
+         (link-safe-loop buf pos 0 llen)
+         (not (path-device-loop buf pos 0 nil llen))))
 
   ;; Pure CVE-2007-4559 Tar-Slip path-traversal validator (reusable by `lib/archive.aln` & `alien-pkg.aln`).
-  ;; Rejects empty, OOB, leading/trailing '/', '//', '.'/'..' segments, '\\', ':', NUL/CTL (<0x20), DEL (0x7F).
+  ;; Rejects empty, OOB, leading/trailing '/', '//', '.'/'..' segments, '\\', ':', NUL/CTL (<0x20), DEL (0x7F), and
+  ;; Windows device names (`CON`, `dir/nul.txt`, `COM1.tar.gz`).
   (def tar-path-safe? ((buf &u8-vec) (pos i64) (plen i64)) -> bool
     (tar-link-safe? buf pos plen 0 nil))
 
