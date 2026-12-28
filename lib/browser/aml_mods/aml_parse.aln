@@ -35,7 +35,7 @@
   (def- ctx-with ((c CompCtx) (ss (list ast/ComputedStyle)) (cnt i64) (def-id i64) (aids (map str i64)) (em Emit)) -> CompCtx
     (make-compctx (compctx-env c) ss cnt (compctx-def-style c) def-id (compctx-field-ids c) aids em
       (compctx-embed-cap-count c) (compctx-max-styles c) (compctx-max-nodes c) (compctx-max-depth c)))
-  ;; Locate an existing equal ComputedStyle in the reversed style list. The scan keeps the exact base order: pointer identity is tested before structural equality, and the index counts down from the end of the list.
+  ;; Find an equal ComputedStyle in the reversed style list: pointer identity first, then structure; `idx` is the id of the head.
   (def- find-style-rev ((xs (list ast/ComputedStyle)) (idx i64) (want ast/ComputedStyle)) -> i64
     (if (null xs)
       -1
@@ -66,19 +66,15 @@
       (res/Ok (ast/make-capmanifest cm sq no io eo (reverse eps))) (let ((c (car xs)))
         (if (and (sx/sx-is-atom? c) (equal (sx/sx-atom-str c) "none")) (if (or (not (fx= cm 0)) (not (null (cdr xs))))
             (res/Err "ERR_SYNTAX:") (res/Ok (ast/empty-cap-manifest))) (let ((cl (sx/sx-list-vals c))) (if (null cl)
-              (res/Err "ERR_SYNTAX:") (let ((k (sx/sx-atom-str (car cl))) (args (cdr cl))) (cond ((equal k "net")
+              (res/Err "ERR_SYNTAX:") (let ((k (sx/sx-atom-str (car cl))) (args (cdr cl))) (cond ((or (equal k "net") (equal k "img") (equal k "embed"))
                    (if (null args) (res/Err "ERR_SYNTAX:") (match (parse-cap-origins args nil) ((res/Err e) (res/Err e))
-                       ((res/Ok os)
+                       ((res/Ok os) (cond
+                         ((equal k "img") (parse-caps-clauses (cdr xs) (fxor cm (lim/CAP-IMG-ALLOWLIST)) sq no (append io os) eo eps))
+                         ((equal k "embed") (parse-caps-clauses (cdr xs) (fxor cm (lim/CAP-EMBED)) sq no io (append eo os) eps))
                         ;; CRITICAL C3 FIX: set CAP-NET-ALLOWLIST whenever ANY non-:same-origin URL is listed!
-                        (let* ((has-so (not (null (member ":same-origin" os)))) (has-ex (has-explicit-origin? os))
+                        (t (let* ((has-so (not (null (member ":same-origin" os)))) (has-ex (has-explicit-origin? os))
                                (b1 (if has-so (lim/CAP-NET-SAME-ORIGIN) 0)) (b2 (if has-ex (lim/CAP-NET-ALLOWLIST) 0)))
-                          (parse-caps-clauses (cdr xs) (fxor cm (fxor b1 b2)) sq (append no os) io eo eps))))))
-                  ((equal k "img") (if (null args) (res/Err "ERR_SYNTAX:") (match (parse-cap-origins args nil)
-                       ((res/Err e) (res/Err e)) ((res/Ok os)
-                        (parse-caps-clauses (cdr xs) (fxor cm (lim/CAP-IMG-ALLOWLIST)) sq no (append io os) eo eps)))))
-                  ((equal k "embed") (if (null args) (res/Err "ERR_SYNTAX:") (match (parse-cap-origins args nil)
-                       ((res/Err e) (res/Err e)) ((res/Ok os)
-                        (parse-caps-clauses (cdr xs) (fxor cm (lim/CAP-EMBED)) sq no io (append eo os) eps)))))
+                          (parse-caps-clauses (cdr xs) (fxor cm (fxor b1 b2)) sq (append no os) io eo eps))))))))
                   ((equal k "storage") (if (not (fx= (len args) 1)) (res/Err "ERR_SYNTAX:")
                      (match (st/parse-byte-quota (car args)) ((res/Err e) (res/Err e)) ((res/Ok q)
                         (parse-caps-clauses (cdr xs) (fxor cm (lim/CAP-STORAGE)) q no io eo eps))))) ((equal k "clipboard-w")

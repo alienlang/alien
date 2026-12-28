@@ -182,20 +182,102 @@
            (pg (we/web-render-page-nojs "https://w10k.local/" html "" (map) (map) "" 640 480 nil nil nil nil nil nil nil (lims) nil (map) nil 0 nil 0)))
       (pages (dg (dg-boxes h (we/webpage-boxes pg) 0) (we/webpage-content-h pg)) (nx (nx (nx (nx (nx st))))) (fx- k 1)))))
 
+;; ---- group 6: property names, selector scanning and selector lists ----
+
+;; Every property name with its ID, in the order the library table had before everyday names moved to its front.
+(def- prop-ids () -> str
+  (cat
+    ";color=01;clip=02;clip-path=03;box-sizing=04;position=05;text-align=06;text-overflow=07;list-style=08;list-style-type=08"
+    ";overflow-wrap=09;word-break=09;overflow-x=10;overflow-y=11;font-size=12;font-weight=13;font-family=14;line-height=15;bottom=16"
+    ";top=16;right=17;left=17;filter=18;text-decoration=19;text-decoration-line=19;text-transform=20;text-shadow=21;transform=22"
+    ";opacity=23;order=24;object-fit=25;overflow=26;visibility=27;white-space=28;aspect-ratio=29;direction=30;inset=31;border=32"
+    ";border-width=33;border-color=34;border-style=35;border-radius=36;background=37;background-color=38;background-image=39;width=40"
+    ";inline-size=40;min-width=41;min-inline-size=41;max-width=42;max-inline-size=42;height=43;block-size=43;min-height=44"
+    ";min-block-size=44;max-height=45;max-block-size=45;grid-auto-rows=46;grid-auto-columns=47;grid-template-rows=48;display=49"
+    ";flex-grow=50;flex-shrink=51;float=52;clear=53;flex-direction=54;flex-wrap=55;justify-content=56;align-content=57;align-items=58"
+    ";align-self=59;justify-items=60;justify-self=61;gap=62;grid-gap=62;column-gap=63;grid-column-gap=63;row-gap=64;grid-row-gap=64"
+    ";grid-template-columns=65;grid-template=66;grid-template-areas=67;grid-row-start=68;grid-row-end=69;grid-column-start=70"
+    ";grid-area=71;grid-row=72;grid-column=73;grid-column-end=74;flex=75;flex-basis=76;flex-flow=77;margin-trim=78;columns=79"
+    ";column-count=79;column-width=79;place-items=88;place-content=89;place-self=90;grid-auto-flow=91;grid-lanes-direction=92"
+    ";grid-lanes-pack=93;item-tolerance=94;flow-tolerance=94;line-clamp=95;max-lines=95;-webkit-line-clamp=96;block-ellipsis=97"
+    ";continue=98;-webkit-box-orient=99;text-wrap=:0;text-wrap-mode=:0;text-wrap-style=:1;white-space-collapse=:2;tab-size=:3"
+    ";border-collapse=:4;border-spacing=:5;table-layout=:6;caption-side=:7;empty-cells=:8;vertical-align=:9;"))
+;; Whether each `;name=NN` entry of `tb` from byte `i` on, and near misses of each name, resolve as `tb` says.
+(def- prop-ids-ok? ((tb str) (i i64)) -> bool
+  (if (fx>= (fx+ i 1) (len tb)) t
+    (let* ((e (bytes-find-byte tb i 61)) (k (sub tb (fx+ i 1) e)) (same? (lambda ((p str)) -> bool (fx= (css/css-prop-id p) (lim/tbl-u8 tb p)))))
+      (if (and (fx= (css/css-prop-id k) (fx+ (fx* (fx- (byte tb (fx+ e 1)) 48) 10) (fx- (byte tb (fx+ e 2)) 48))) (fx>= (css/css-prop-id k) 1)
+               (same? (cat k "s")) (same? (cat "x" k)) (same? (sub k 1 (len k))) (same? (sub k 0 (fx- (len k) 1))) (fx= (css/css-prop-id (cat k "=0")) -1)
+               (fx= (css/css-prop-id (cat ";" k)) -1) (fx= (css/css-prop-id (cat k ";")) -1))
+        (prop-ids-ok? tb (fx+ e 3)) nil))))
+;; Selectors with the index bucket of their last compound: runs of identifier bytes, digits, non-ASCII bytes and escapes around
+;; every combinator, bracket and quote, and `#`, `.` or `:` hidden in brackets or behind an escape.
+(def- buckets () -> (list (pair str str))
+  (list (cons "" "*") (cons " " "*") (cons "*" "*") (cons "p" "t:p") (cons "NAV" "t:nav") (cons "nav" "t:nav") (cons "main" "t:main")
+        (cons "body" "t:body") (cons "span" "t:span") (cons ".a" ".a") (cons "#i" "#i") (cons ".A-1_b" ".A-1_b") (cons "p.a" ".a") (cons "p#i" "#i")
+        (cons "p.a#i" "#i") (cons "p#i.a" "#i") (cons "div p" "t:p") (cons "div>p.a" ".a") (cons "div + LI" "t:li") (cons "div~*" "*")
+        (cons "a:hover" "t:a") (cons "a b:not(.c #d)" "t:b") (cons "a[href='#x.y']" "t:a") (cons "[x]" "*") (cons "a [x=\"p q\"]" "*")
+        (cons ".a[b].c" ".a") (cons ":is(a, b) .c:hover" ".c") (cons "a:not(b > c)" "t:a") (cons ".a\\ b" ".a b") (cons ".a\\:b c" "t:c")
+        (cons ".a\\.b" ".a.b") (cons "x .a\\#b.c" ".a#b") (cons "p\\[x .b" ".b") (cons ".e\\31  a" "t:a") (cons ".\\31 0" ".10") (cons "a\\" "t:a")
+        (cons "a \\" "*") (cons "div 1a" "*") (cons "div -x" "t:-x") (cons (cat "p ." (cat (h5-e9) "t")) (cat "." (cat (h5-e9) "t")))
+        (cons (cat (h5-e9) " > b") "t:b") (cons "a) b" "t:b") (cons "a( b" "t:a") (cons "'x y' z" "t:z") (cons "'x y" "*")))
+;; UTF-8 bytes of U+00E9.
+(def- h5-e9 () -> str (cat (bytes-byte 195) (bytes-byte 169)))
+(def- buckets-ok? ((xs (list (pair str str)))) -> bool
+  (cond ((null xs) t) ((equal (css/css-rule-bucket-key (car (car xs))) (cdr (car xs))) (buckets-ok? (cdr xs))) (t nil)))
+;; Selectors that do and do not end in a pseudo-element outside brackets, strings and escapes.
+(def- pseudo-ok? ((xs (list str)) (want bool)) -> bool
+  (cond ((null xs) t) ((eq (css/css-has-pseudo-elem? (car xs)) want) (pseudo-ok? (cdr xs) want)) (t nil)))
+(def- pseudos-ok? () -> bool
+  (and (pseudo-ok? (list "p::x" "::" "p:before" "p:AFTER" "a-1_b:first-line" "a:hover:first-letter" "a\\:b:before" ":not(a):after" "'q':after" "a\\::before ") t)
+       (pseudo-ok? (list "" ":" "p" "p:" "p:hover" "p:befor" "p:beforex" "a\\:before" "a[x='::']" ":is(p::before)" ":is(p:after" "'::'" "before") nil)))
+;; Fold the rules and errors of lists of one to four arms, empty arms included, under small rule limits. A layer makes them nested rulesets.
+;; The forgiving parser allows twelve rules per style, so ten rules in front bring its limit into the middle of a list.
+(def- arms ((h i64) (i i64)) -> i64
+  (if (fx>= i 3750) h
+    (let* ((xs (vec "a" "" " " ".b" "p\\,q")) (k (fxmod i 625)) (go (lambda ((d i64)) -> str (at xs (fxmod (fx/ k d) 5)))) (n (fx+ 1 (fx/ i 1250)))
+           (s (cat (go 1) (cat "," (cat (go 5) (cat "{color:red}" (cat (go 25) (cat "{x:1}" (cat (go 125) (cat "," (cat (go 1) (cat "," (cat (go 5) "{y:2}"))))))))))))
+           (s1 (if (fx= (fxmod (fx/ i 625) 2) 0) s (cat "@layer l{" (cat s "}"))))
+           (l (copy-lims (i64-vec-make 33 0) (lims) 0 n)))
+      (arms (dg-rules (match (css/css-parse-stylesheet s1 800 nil l) ((res/Ok a) (dg-rules h (css/csssheet-rules a))) ((res/Err e) (dg-str h e)))
+              (css/csssheet-rules (css/css-parse-stylesheet-forgiving (cat "a,b,c,d,e,f,g,h,i,j{z:3}" s1) 800 nil l))) (fx+ i 1)))))
+;; Limits `l` with `max_styles` replaced by `x`.
+(def- copy-lims ((v !i64-vec) (l lim/BrowserLimits) (i i64) (x i64)) -> lim/BrowserLimits
+  (if (fx>= i 33) v (copy-lims (i64-vec-set v i (if (fx= i 6) x (i64-vec-ref l i))) l (fx+ i 1) x)))
+;; Fold candidate rules and matches of every selector against elements of common, uncommon and mixed-case tags.
+(def- elems ((h i64) (sh css/CssSheet) (i i64)) -> i64
+  (if (fx>= i 480) h
+    (let* ((tag (at (vec "p" "DIV" "nav" "main" "body" "span" "x-y" "") (fxmod i 8))) (id (at (vec "" "i" "I" "z") (fxmod (fx/ i 8) 4)))
+           (cl (at (vec nil (list "a") (list "a" "b")) (fxmod (fx/ i 32) 3))) (sel (at (vec "p" "P.a" "p#i" "#i" "#i.a" ".a" ".b#i" "*" "" "nav.a.b" ".a#" "p.a#i") (fxmod i 12))))
+      (elems (dg-bool (dg-decls (dg-rules h (css/css-elem-candidates sh tag id cl)) (css/css-cascade-decls-for-elem sh tag id cl nil (lims)))
+               (css/css-selector-matches-elem? sel tag id cl)) sh (fx+ i 1)))))
+(def- elem-sheet () -> css/CssSheet
+  (match (css/css-parse-stylesheet "p{a:1}div.a{b:2}nav{c:3}main,body{d:4}span#i{e:5}*{f:6}.a{g:7}#i{h:8}.b p{i:9}x-y{j:10}P.A{k:11}" 800 nil (lims))
+    ((res/Ok a) a) ((res/Err e) (error e))))
+
 ;; Compare one digest and print the actual value on failure.
 (def- check ((name str) (got i64) (want i64)) -> i64 !io
   (if (fx= got want) 0 (progn (print (cat "[FAIL] " name ": " (lim/lim-i64->str got) "\n")) 1)))
 (def- basis () -> i64 2166136261)
+;; Print and count a failed yes-or-no check.
+(def- holds ((name str) (ok bool)) -> i64 !io (if ok 0 (progn (print (cat "[FAIL] " name "\n")) 1)))
+;; Number of failed checks of group 6.
+(def- names-and-selectors () -> i64 !io
+  (fx+ (holds "property ids" (and (prop-ids-ok? (prop-ids) 0) (fx= (css/css-prop-id "") -1)))
+    (fx+ (holds "selector buckets" (buckets-ok? (buckets)))
+      (fx+ (holds "pseudo-elements" (pseudos-ok?))
+        (fx+ (check "selector lists" (arms (basis) 0) 2022164289)
+             (check "element rules" (elems (basis) (elem-sheet) 0) 1476297832))))))
 ;; Number of failed groups.
 (def main () -> i64 !io
   (let* ((np (fx* (len (props)) (len (vals)))) (ns (len (sels))) (doc (match (h5/html-parse (page)) ((res/Ok d) d) ((res/Err e) (error e)))))
-    (fx+ (check "parsing" (parsing (basis) 11 1500) 66364760)
+    (fx+ (names-and-selectors) (fx+ (check "parsing" (parsing (basis) 11 1500) 66364760)
       (fx+ (check "cascade" (cascade (basis) 23 2000) 4010863209)
         (fx+ (check "rollback" (rollback (basis) 0 (len (props))) 876530600)
         (fx+ (check "applied" (applied (basis) 0 np) 1899163726)
           (fx+ (check "scans" (scans (basis) 37 6000) 4201825832)
             (fx+ (check "selected" (selected (basis) doc 0 (fx* 5 (fx* ns ns))) 537137135)
-                 (check "pages" (pages (basis) 41 150) 1811922023)))))))))
+                 (check "pages" (pages (basis) 41 150) 1811922023))))))))))
 
 ;; Wasm's default entry reports execution success, so trap on any failed assertion.
 (if (fx= (main) 0) 0 (error "browser w10k css and layout regression"))

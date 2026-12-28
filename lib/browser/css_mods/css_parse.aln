@@ -216,7 +216,7 @@
   ;; Exact-case single-selector match against lowercased tag `tl`, raw `id-val`, and optional O(1) class-set `cset` (or `classes` list when `cset` is `nil`).
   (def- sel-match-elem? ((sel str) (tl str) (id-val str) (cset (? (map str i64))) (classes (list str))) -> bool
     (let* ((s (cc/css-trim sel)) (n (len s)) (dot (bytes-find-byte s 0 46))
-           (cl? (and (fx>= dot 0) (fx> n 0) (not (fx= (lim/lim-b-at s 0) 35)))) (pos (if cl? dot (bytes-find-byte s 0 35))))
+           (cl? (and (fx>= dot 0) (not (fx= (lim/lim-b-at s 0) 35)))) (pos (if cl? dot (bytes-find-byte s 0 35))))
       (cond
         ((fx= n 0) nil)
         ((and (fx= n 1) (fx= (lim/lim-b-at s 0) 42)) t)
