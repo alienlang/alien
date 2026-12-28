@@ -1,0 +1,300 @@
+;;; Header parity, hosted and qemu-aarch64 differential parity, mutants and the live ObjC syntax check.
+(module uikit_cases.parity
+  (import sh :as sh)
+  (import str :as s)
+  (import ios_uikit_leaf_s_fixtures :as ufx)
+  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+  (import ios_uikit_leaf_s_fixtures_d :as ufxd)
+  (import helpers.ios_uikit_accessibility_cases)
+  (import ios_leaf_s_common)
+  (import uikit_cases.driver_refs :only (uikit-drv-pre-host uikit-drv-pre-free uikit-drv-ref-3 uikit-drv-ref-4))
+  (import uikit_cases.driver_checks :only (uikit-drv-chk-1 uikit-drv-chk-3 uikit-effects-checks))
+  (import uikit_cases.driver_checks_b :only (uikit-drv-chk-2 uikit-drv-chk-4))
+  (export leaf-header-parity a11y-host-source uikit-hosted-parity uikit-mutant-check uikit-a64-parity uikit-objc-check)
+
+  ;; Collapse whitespace so line wraps in the checked-in header do not affect a declaration's key.
+  (def- norm-c ((text str)) -> str
+    (s/join-nonempty (s/split-ws text) " "))
+
+  ;; Index complete declarations, not substrings of the whole header. Only column-zero prototypes count.
+  (def- proto-index ((parts (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null parts) acc
+      (let* ((part (car parts))
+             (ios (s/last-index-of part "\nint64_t am_ios_s_"))
+             (pos (if (fx>= ios 0) ios (s/last-index-of part "\nint64_t am_uikit_s_")))
+             (i (if (fx>= pos 0) pos (s/last-index-of part "\ndouble am_uikit_s_"))))
+        (if (fx< i 0) (proto-index (cdr parts) acc)
+          (let ((key (cat (norm-c (sub part (fx+ i 1) (len part))) ";")))
+            (if (has acc key) (map) (proto-index (cdr parts) (put acc key t))))))))
+
+  ;; O(1) expected membership per emitted prototype. Consume entries to reject duplicates on either side.
+  (def- missing-norm-protos ((protos (list str)) (index (map str bool)) (miss i64)) -> i64
+    (if (null protos) (fx+ miss (len index))
+      (let ((key (norm-c (car protos))))
+        (if (has index key)
+          (missing-norm-protos (cdr protos) (del index key) miss)
+          (missing-norm-protos (cdr protos) index (fx+ miss 1))))))
+
+  ;; Require the exact union of both emitted families, plus C99/C11/C++20 redeclaration compatibility.
+  (def leaf-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ios-dir (sh/path-join root "ext/touch/ios"))
+           (hdr (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
+           (rec (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
+           (rp (proto-lines (s/split-lines (read-file rec)) nil))
+           (up (proto-lines (s/split-lines (cat (read-file hdr) "\n" (read-file (sh/path-join wd "am_uikit_node_index_x86-64-linux.h")))) nil))
+           (protos (append rp up))
+           (checked (read-file (sh/path-join ios-dir "am_ios_leaf_s.h")))
+           (index (proto-index (s/split-char checked ";") (map)))
+           (miss (missing-norm-protos protos index 0))
+           (tu (sh/path-join wd "uikit_hdr_tu.c"))
+           (_w (write-file tu (cat "#include \"" rec "\"\n#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n"
+                                   "#include \"" rec "\"\n#include \"" hdr "\"\n"
+                                   "double (*g_u0)(double, double, double, double, double) = am_uikit_s_kb_inset;\n"
+                                   "int64_t (*g_u1)(const uint32_t *, int64_t, const uint32_t *, int64_t, int64_t,"
+                                   " int64_t) = am_uikit_s_nav_plan;\n")))
+           (base (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" ios-dir) (cat "-I" (sh/path-join root "ext/touch/core")) "-fsyntax-only"))
+           (r99 (sh/exec-cmd (append (list cc "-std=c99" "-x" "c") (append base (list tu))) ""))
+           (r11 (sh/exec-cmd (append (list cc "-std=c11" "-x" "c") (append base (list tu))) ""))
+           (cxx (find-tool "clang++"))
+           (rxx (if (null cxx)
+                  (list 0 "" "")
+                  (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
+      (cond
+        ((not (and (fx= (len rp) 28) (fx= (len up) 65)))
+         (progn (print-err (cat "[FAIL] expected 28 + 65 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+        ((not (fx= miss 0))
+         (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
+        ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
+         (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
+        (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (28 reconciler + 65 UIKit, "
+                              (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
+                  (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
+
+  ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
+  (def- uikit-drv-src ((prelude str) (accessibility str)) -> str
+    (cat prelude (ufxb/uikit-drv-ref-1) (ufxb/uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (ufx/uikit-drv-ref-5)
+         (ufx/uikit-drv-ref-6) (ufxb/uikit-wire-args-c) (ufx/uikit-drv-ref-7) (ufx/uikit-drv-ref-8) (ufx/uikit-drv-ref-9)
+         (ufx/uikit-drv-ref-10) (ufxd/uikit-drv-ref-11) (ufxd/uikit-drv-ref-12) (ufxd/uikit-drv-ref-13)
+         (ufxd/uikit-drv-ref-14) (ufxd/uikit-drv-ref-15) (ufxd/uikit-drv-ref-16) (ufxd/uikit-drv-ref-17)
+         (ufxd/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
+         (ufxb/uikit-drv-ref-22) (ufxb/uikit-drv-ref-23) (ufxb/uikit-drv-ref-24)
+         (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26) (ufxc/uikit-drv-ref-27) (ufxc/uikit-drv-ref-28)
+         (ufxc/uikit-write-checks) (ufxc/uikit-control-checks) (uikit-effects-checks) (a11y-policy-checks) accessibility
+         (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
+         (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufxd/uikit-drv-chk-10)
+         (ufxd/uikit-drv-chk-11) (ufxd/uikit-drv-chk-12) (ufxd/uikit-drv-chk-13) (ufxd/uikit-drv-chk-14)
+         (ufxd/uikit-drv-chk-15) (ufxb/uikit-drv-chk-16) (ufxb/uikit-drv-chk-17) (ufxb/uikit-drv-chk-18)
+         (ufxb/uikit-drv-chk-19) (ufxb/uikit-drv-chk-20) (ufxc/uikit-drv-chk-21)))
+
+  ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
+  (def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
+    (let ((rc (sh/exec-cmd cmd "")))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print-err (cat "[FAIL] " label " build:\n" (at rc 1) (at rc 2))) -1)
+        (let ((rr (sh/exec-cmd run "")))
+          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] uikit_leaf_s parity"))
+            (progn (print (cat "[OK] test_ios_leaf_s " label ": " (s/trim (at rr 1)))) 0)
+            (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) -1))))))
+
+  ;; Path of the separately built UIKit key leaf.
+  (def- node-obj ((wd str) (tgt str)) -> str (sh/path-join wd (cat "am_uikit_node_index_" tgt ".o")))
+
+  ;; Require the new registry teardown in place before adapting its delimiter for the shared accessibility checks.
+  (def a11y-host-source ((m str)) -> str
+    (let* ((tail "\n  node_map_clear(&_nodes);\n  free(_nodes.entries);\n}\n@end")
+           (i (s/index-of m tail)))
+      (if (and (fx>= i 0) (fx= i (s/last-index-of m tail)))
+        (s/replace-all m tail "\n  node_map_dispose(&_nodes);\n}\n@end")
+        (error "UIKit accessibility: expected one registry teardown"))))
+
+  ;; Hosted x86-64/AArch64 parity: exhaustive -O2 (-ffp-contract=off), ASan/UBSan, then sampled Valgrind Memcheck.
+  (def uikit-hosted-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((htgt (host-target))
+           (obj (sh/path-join wd (cat "am_uikit_leaf_s_" htgt ".o")))
+           (emit-h (sh/path-join wd (cat "am_uikit_leaf_s_" htgt ".h")))
+           (full (sh/path-join wd "uikit_drv_full.c"))
+           (lite (sh/path-join wd "uikit_drv_lite.c"))
+           (sync (accessibility-source (a11y-host-source (read-file (sh/path-join root "ext/touch/ios/AMUIKitHost.m")))))
+           (_a (write-file full (uikit-drv-src (uikit-drv-pre-host emit-h "1" "2000000" "400000") sync)))
+           (_b (write-file lite (uikit-drv-src (uikit-drv-pre-host emit-h "97" "40000" "20000") sync)))
+           (flags (list "-std=c11" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                        (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
+           (b-o2 (sh/path-join wd "uikit_drv_o2"))
+           (r1 (uikit-build-run "uikit parity -O2 (exhaustive 2^24 rgba + 2M FP)"
+                                (append (list cc "-O2") (append flags (list full obj (node-obj wd htgt) "-lm" "-o" b-o2))) (list b-o2)))
+           (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+           (b-san (sh/path-join wd "uikit_drv_asan"))
+           (r2 (cond
+                 ((fx< r1 0) -1)
+                 ((not (probe-san cc wd san-fl)) (progn (print "[SKIP] test_ios_leaf_s uikit ASan/UBSan: no runtime") 1))
+                 (t (uikit-build-run "uikit parity ASan+UBSan"
+                                     (append (list cc "-O1")
+                                             (append san-fl (append flags (list full obj (node-obj wd htgt) "-lm" "-o" b-san))))
+                                     (list b-san)))))
+           (b-vg (sh/path-join wd "uikit_drv_vg"))
+           (vg (find-tool "valgrind"))
+           (r3 (cond
+                 ((fx< r2 0) -1)
+                 ((null vg) (progn (print "[SKIP] test_ios_leaf_s uikit Valgrind: valgrind not found") 1))
+                 (t (uikit-build-run "uikit parity Valgrind Memcheck (sampled)"
+                                     (append (list cc "-O1" "-g") (append flags (list lite obj (node-obj wd htgt) "-lm" "-o" b-vg)))
+                                     (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg))))))
+      (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0)) -1 (fx+ r2 r3))))
+
+  ;; A skipped receipt, stale style, wrong delay or flattened subtree must trip its own assertion.
+  (def- effect-mutants () -> (list (vec str))
+    (list (vec "lost timer" "351" "am_uikit_timer_ms b p plen)) (return 2)" "am_uikit_timer_ms b p plen)) (return 0)")
+          (vec "lost haptic" "351" "am_uikit_haptic b p plen)) (return 3)" "am_uikit_haptic b p plen)) (return 0)")
+          (vec "lost HTTP denial" "351" "(or (= kind 4) (= kind 5))" "(= kind 5)")
+          (vec "lost storage denial" "351" "(or (= kind 4) (= kind 5))" "(= kind 4)")
+          (vec "denial keeps stale delay" "350" "(ptr-put-i64! cur 3 0) (return 4)" "(return 4)")
+          (vec "timer place value" "353" "(* ms 10)" "(* ms 1)")
+          (vec "timer cap" "353" "86400000 ms" "86400001 ms")
+          (vec "haptic selection suffix" "353" "(= (at b (+ p 8)) 110)" "(= (at b (+ p 8)) 120)")
+          (vec "haptic medium length only" "353" "(and (= n 6) (= word 120351046788461))" "(= n 6)")
+          (vec "VoiceOver hidden" "356" "(!= (bit-and mask 4) 0) (return 0)" "(!= (bit-and mask 2) 0) (return 0)")
+          (vec "VoiceOver child button" "357" "(!= (bit-and nested 4294967295) 0)" "(> (bit-and nested 4294967295) 1)")
+          (vec "VoiceOver passive child" "361" "(!= (bit-and nested 4294967295) 0)" "(!= children 0)")
+          (vec "VoiceOver passive child as control" "380" "(!= (bit-and nested 4294967295) 0)" "(!= nested 0)")
+          (vec "VoiceOver labelled images skipped" "361" "(and (= semantic 2) (= nested 0)) 1 0" "(= 1 0) 1 0")
+          (vec "VoiceOver label swallows text" "380" "(and (= semantic 2) (= nested 0))" "(= semantic 2)")
+          (vec "VoiceOver nameless role group" "361" "(and (= semantic 2) (= nested 0))"
+               "(and (>= semantic 2) (= nested 0))")
+          (vec "VoiceOver unnamed images exposed" "361" "(and (= semantic 2) (= nested 0))" "(= nested 0)")
+          (vec "VoiceOver passive stop weight" "380" "(set! active 8589934592)" "(set! active 0)")
+          (vec "VoiceOver passive stop as control" "380" "(set! active 8589934592)" "(set! active 2)")
+          (vec "VoiceOver nested text lost" "380" "(or (!= stop 0) (!= nested 0))" "(!= stop 0)")
+          (vec "hosted label without a view" "381" "(if (= hosted 0) (return 0))" "(if (= hosted 2) (return 0))")
+          (vec "hosted label saved twice" "381" "(if (= renamed 0) 3 2)" "3")
+          (vec "hosted label never saved" "381" "(if (= renamed 0) 3 2)" "2")
+          (vec "hosted label never restored" "381" "(if (= renamed 0) 0 1)" "0")
+          (vec "hosted label restored unowned" "381" "(if (= renamed 0) 0 1)" "1")
+          (vec "VoiceOver unnamed group" "361" "(= children 0) (= semantic 1)" "(>= children 0) (= semantic 1)")
+          (vec "VoiceOver role as name" "361" "(= semantic 2)) 3 2" "(>= semantic 2)) 3 2")))
+
+  ;; Compiler and flags of the sampled driver for the mutation gate. A leaf mutant links one -O2 object. A host mutant
+  ;; recompiles the whole driver, so it uses -O0, which takes a tenth of the time.
+  (def- uikit-mutant-cc ((cc str) (opt str)) -> (list str) (list cc "-std=c11" opt "-ffp-contract=off" "-w"))
+
+  ;; Mutation gate over uikit-mutant-specs against the sampled hosted parity driver (compiled once per level to an object).
+  (def uikit-mutant-check ((root str) (alien str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((drv-o (sh/path-join wd "uikit_drv_lite_mut.o"))
+           (host-o (sh/path-join wd "uikit_drv_lite_host_mut.o"))
+           (drv-c (sh/path-join wd "uikit_drv_lite.c"))
+           (inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
+           (r2 (sh/exec-cmd (append (uikit-mutant-cc cc "-O2") (append inc (list "-c" drv-c "-o" drv-o))) ""))
+           (rc (if (fx= (at r2 0) 0)
+                 (sh/exec-cmd (append (uikit-mutant-cc cc "-O0") (append inc (list "-c" drv-c "-o" host-o))) "")
+                 r2))
+           (src (read-file (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln")))
+           (idx-src (read-file (sh/path-join root "ext/touch/ios/am_uikit_node_index.als")))
+           (idx-o (node-obj wd (host-target)))
+           (ui-o (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
+           (st (ufxb/mutant-matcher-selftest)))
+      (cond
+        ((fx< st 0) -1)
+        ((not (fx= (at rc 0) 0))
+         (progn (print-err (cat "[FAIL] uikit mutant driver build:\n" (at rc 2))) -1))
+        ((fx< (uikit-mutant-baseline cc wd "-O2" drv-o) 0) -1)
+        ((fx< (uikit-mutant-baseline cc wd "-O0" host-o) 0) -1)
+        ((not (fx= (leaf-mutant-loop-with alien cc wd src drv-o (list idx-o)
+                                    (append (append (effect-mutants) (ufxb/uikit-mutant-specs))
+                                            (append (ufxb/uikit-w13j-mutants)
+                                                      (append (ufxb/uikit-w13n-mutants)
+                                                              (append (ufxc/uikit-w13t-mutants)
+                                                                      (append (ufxc/uikit-write-mutants) (a11y-leaf-mutants)))))) t 0 0) 0)) -1)
+        ((not (fx= (leaf-mutant-loop-with alien cc wd idx-src drv-o (list ui-o)
+                                          (ufxb/uikit-node-mutants) t 400 0) 0)) -1)
+        ((fx= (uikit-host-mutant-loop cc wd inc (read-file drv-c)
+                                      (append (ufxb/uikit-host-mutant-specs)
+                                              (append (ufxb/uikit-w13j-host-mutants)
+                                                      (append (ufxb/uikit-w13n-host-mutants)
+                                                              (append (ufxc/uikit-w13t-host-mutants)
+                                                                      (append (ufxc/uikit-write-host-mutants) (a11y-host-mutants)))))) 0 0)
+              0)
+         st)
+        (t -1))))
+
+  ;; Rewrite `old` (exactly once in the sampled driver source drv) to `new`, recompile it and link the pristine host
+  ;; leaf; 0 when mutant-killed-p accepts the raw result for the spec's check id, else -1.
+  (def- uikit-host-mutant-one ((cc str) (wd str) (inc (list str)) (drv str) (sp (vec str)) (i i64)) -> i64
+    (!io !fs !exec)
+    (let* ((old (at sp 2))
+           (id (or (s/parse-pos-int (at sp 1)) -1))
+           (a (s/index-of drv old))
+           (m-c (sh/path-join wd (cat "uikit_host_mut_" (str i) ".c")))
+           (m-x (sh/path-join wd (cat "uikit_host_mut_" (str i))))
+           (ok-src (and (fx> id 0) (fx>= a 0) (fx= a (s/last-index-of drv old))))
+           (_w (if ok-src (write-file m-c (s/replace-all drv old (at sp 3))) nil))
+           (leaf (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
+           (rb (if ok-src
+                 (sh/exec-cmd (append (uikit-mutant-cc cc "-O0") (append inc (list m-c leaf (node-obj wd (host-target)) "-lm" "-o" m-x)))
+                              "")
+                 (list 1 "" "mutation site not unique or bad check id")))
+           (rr (if (fx= (at rb 0) 0) (ufxb/mutant-run-raw (list m-x)) (list 0 "[PASS] uikit_leaf_s parity" "")))
+           (want (cat "UIKIT PARITY FAIL " (str id))))
+      (if (ufxb/mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id)
+        (progn (print (cat "[OK] test_ios_leaf_s uikit host mutant killed: " (at sp 0) " (" want ", exit "
+                           (str (at rr 0)) ")"))
+               0)
+        (progn (print-err (cat "[FAIL] uikit host mutant survived, failed to build or missed " want ": " (at sp 0)
+                               " (exit " (str (at rr 0)) ", stdout " (at rr 1) ")\n" (at rb 2)))
+               -1))))
+
+  ;; Run every host mutant spec from index `i`; returns the number of surviving (or unbuildable) mutants.
+  (def- uikit-host-mutant-loop ((cc str) (wd str) (inc (list str)) (drv str) (xs (list (vec str))) (i i64) (bad i64))
+    -> i64 (!io !fs !exec)
+    (if (null xs)
+      bad
+      (uikit-host-mutant-loop cc wd inc drv (cdr xs) (fx+ i 1)
+                              (fx+ bad (if (fx< (uikit-host-mutant-one cc wd inc drv (car xs) i) 0) 1 0)))))
+
+  ;; Unmutated baseline in the exact mutant config: links the driver object for opt against the pristine host leaf and runs
+  ;; it via raw sys-exec; 0 only on raw exit 0 with the [PASS] line and no "UIKIT PARITY FAIL" line, else -1.
+  (def- uikit-mutant-baseline ((cc str) (wd str) (opt str) (drv-o str)) -> i64 (!io !exec)
+    (let* ((exe (sh/path-join wd (cat "uikit_mut_base" opt)))
+           (rl (sh/exec-cmd (list cc drv-o (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")) (node-obj wd (host-target)) "-lm" "-o" exe)
+                            ""))
+           (rr (if (fx= (at rl 0) 0) (ufxb/mutant-run-raw (list exe)) (list -1 "" (at rl 2)))))
+      (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] uikit_leaf_s parity")
+               (fx= (len (ufxb/mutant-fail-lines (s/split-char (at rr 1) "\n") nil)) 0))
+        (progn (print (cat "[OK] test_ios_leaf_s uikit mutant baseline (unmutated, " opt " mutant driver): "
+                           (s/trim (at rr 1))))
+               0)
+        (progn (print-err (cat "[FAIL] uikit mutant baseline (unmutated leaf, " opt " mutant driver) exit " (str (at rr 0))
+                               ":\n" (at rr 1) (at rr 2)))
+               -1))))
+
+  ;; Freestanding AArch64 parity driver (clang + ld.lld, no libc) against the aarch64-linux leaf under qemu-aarch64.
+  (def uikit-a64-parity ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((clang (find-tool "clang")) (lld (find-tool "ld.lld")) (qemu (sh/find-qemu-aarch64)))
+      (if (or (null clang) (null lld) (null qemu))
+        (progn (print "[SKIP] test_ios_leaf_s uikit AArch64 qemu parity: clang/ld.lld/qemu-aarch64 not found") 1)
+        (let* ((drv (sh/path-join wd "uikit_drv_a64.c"))
+               (exe (sh/path-join wd "uikit_drv_a64"))
+               (emit-h (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.h"))
+               (_w (write-file drv (uikit-drv-src (uikit-drv-pre-free emit-h "1" "500000" "200000") ""))))
+          (uikit-build-run "uikit parity AArch64 freestanding (qemu-aarch64)"
+                           (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffp-contract=off" "-fno-math-errno"
+                                 "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffreestanding" "-fno-builtin"
+                                 "-fno-stack-protector" "-nostdlib" "-static" "-fuse-ld=lld" "-Wl,-e,_start"
+                                 (cat "-I" (sh/path-join root "ext/touch/ios")) drv
+                                 (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") (node-obj wd "aarch64-linux") "-o" exe)
+                           (list qemu exe))))))
+
+  ;; Live UIKit compile of AMUIKitHost.m needs an Apple SDK: syntax-check via xcrun on macOS, else honest [SKIP].
+  (def uikit-objc-check ((root str)) -> i64 (!io !exec)
+    (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))) (xcrun (find-tool "xcrun")))
+      (if (or (not (equal os "Darwin")) (null xcrun))
+        (progn (print (cat "[SKIP] test_ios_leaf_s AMUIKitHost.m live UIKit compile / xcodebuild: Apple iOS SDK required"
+                           " (host " os ")"))
+               1)
+        (let ((r (sh/exec-cmd (list xcrun "--sdk" "iphoneos" "clang" "-target" "arm64-apple-ios17.0" "-fobjc-arc"
+                                    "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                    (cat "-I" (sh/path-join root "ext/touch/core"))
+                                    (cat "-I" (sh/path-join root "ext/touch/ios"))
+                                    (sh/path-join root "ext/touch/ios/AMUIKitHost.m")) "")))
+          (if (fx= (at r 0) 0)
+            (progn (print "[OK] test_ios_leaf_s AMUIKitHost.m iphoneos -fobjc-arc -Werror syntax check") 0)
+            (progn (print-err (cat "[FAIL] AMUIKitHost.m iphoneos syntax check:\n" (at r 2))) -1)))))))

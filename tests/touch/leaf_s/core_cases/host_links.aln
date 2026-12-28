@@ -1,0 +1,202 @@
+;;; Shared object visibility, AOT-only isolation, the Wasm gesture gate and the standalone header check.
+(module core_cases.host_links
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (export host-target probe-san join-paths layout-obj rec-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr)
+
+  ;; Detect host Alien target triple, or empty string if unsupported.
+  (def host-target () -> str !exec
+    (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+      (cond
+        ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+        ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
+        (t ""))))
+
+  ;; Probe whether `cc` can compile and execute a trivial program with sanitizer `flags`.
+  (def probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+    (let* ((src (sh/path-join wd "san_probe.c"))
+           (bin (sh/path-join wd "san_probe"))
+           (_ (write-file src "int main(void) { return 0; }\n"))
+           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+      (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+  ;; Prefix each relative path in `ps` with `root`.
+  (def join-paths ((root str) (ps (list str))) -> (list str)
+    (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
+
+  ;; Path of the host am_layout.c Typed Alien-S leaf object that every am_layout.c link in `wd` shares.
+  (def layout-obj ((wd str)) -> str
+    (sh/path-join wd "am_layout_leaf_s_host.o"))
+
+  ;; Reconciliation is required even in release and AOT-only links.
+  (def rec-obj ((wd str)) -> str (sh/path-join wd "am_reconcile_leaf_s_host.o"))
+
+  ;; Compile the hidden layout and reconciliation leaves.
+  (def build-layout-leaf ((root str) (wd str) (htgt str)) -> i64 (!io !exec)
+    (let ((x (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
+                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.aln")
+                                "--out-obj" (rec-obj wd)) "")))
+      (if (not (fx= (at x 0) 0)) (error (cat "reconcile leaf: " (at x 2)))))
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
+                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln")
+                                "--out-obj" (layout-obj wd)) "")))
+      (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] layout leaf build:\n" (at r 1) (at r 2))) -1))))
+
+  ;; Command compiling the hidden host leaf `ext/touch/core/<name>.aln` into `obj`.
+  (def host-leaf-cmd ((root str) (name str) (obj str)) -> (list str) !exec
+    (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
+          "--file" (sh/path-join root (cat "ext/touch/core/" name ".aln")) "--out-obj" obj))
+
+  ;; True iff `txt` names any hidden leaf symbol: core, anim, layout, AMDP reload, reconcile, codec or VM verifier.
+  ;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
+  (def- mentions-leaf-sym ((txt str)) -> bool
+    (or (s/contains txt "am_core_s_") (s/contains txt "am_anim_s_")
+        (s/contains txt "am_layout_s_") (s/contains txt "am_reload_s_")
+        (s/contains txt "am_rec_s_") (s/contains txt "am_reconcile_s_")
+        (s/contains txt "am_vm_s_") (s/contains txt "am_codec_s_")))
+
+  ;; Build -shared -fPIC .so in one core build mode (plus the anim, codec and layout leaves, and the VM verifier leaf
+  ;; outside AOT-only) and verify 0 JUMP_SLOT & 0 exported hidden leaf symbols (see mentions-leaf-sym).
+  (def- check-one-so ((cc str) (re str) (root str) (wd str) (leaf-os (list str))
+                      (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
+    (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
+           (anim-o (sh/path-join wd (cat "am_anim_leaf_s_so_" label ".o")))
+           (vm-o (sh/path-join wd (cat "am_vm_leaf_s_so_" label ".o")))
+           (with-vm (not (equal label "aot")))
+           (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_leaf_s" anim-o) ""))
+           (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s" vm-o) "") ar))
+           (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
+           (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                               "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                               "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                               "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                               "ext/touch/core/am_vm.c")
+                         (if with-reload (list "ext/touch/core/am_reload.c") nil)))
+           (cpaths (join-paths root core))
+           (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
+                              "-Wall" "-Wextra" "-Werror"
+                              (cat "-I" (sh/path-join root "ext/touch/core")))
+                        (append extra cpaths leaf-os ext-os (list "-o" so))))
+           (cr (if (fx= (at vr 0) 0) (sh/exec-cmd cmd "") vr))
+           (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+           (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+      (cond
+        ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
+        ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
+        ((mentions-leaf-sym (at rr 1))
+         (progn (print-err (cat "[FAIL] shared .so " label " relocates hidden leaf symbols:\n" (at rr 1))) -1))
+        ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
+        ((mentions-leaf-sym (at sr 1))
+         (progn (print-err (cat "[FAIL] shared .so " label " exports hidden leaf symbols:\n" (at sr 1))) -1))
+        (t 0))))
+
+  ;; Verify 0 JUMP_SLOT & 0 exported hidden leaves across DEV (reload), RELEASE, and AOT_ONLY (no reload) .so links.
+  (def check-shared-visibility ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str) (delta-obj str))
+    -> i64 (!io !exec !fs-ro)
+    (if-some (re (oa/find-tool "readelf"))
+      (let* ((r0 (check-one-so cc re root wd (cons rl-obj (cons delta-obj leaves)) "dev" t nil))
+             (r1 (if (fx= r0 0) (check-one-so cc re root wd leaves "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
+             (r2 (if (fx= r1 0) (check-one-so cc re root wd leaves "aot" nil
+                                 (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
+        (if (fx= r2 0)
+          (progn
+            (print "[OK] test_core_leaf_s (shared .so dev+rel+aot: 0 JUMP_SLOT, 0 exported am_{core,anim,codec}_s_*)")
+            0)
+          -1))
+      (progn (print "[SKIP] test_core_leaf_s (shared .so visibility): readelf not found") 1)))
+
+  ;; Verify AOT-only release ELF dead-code isolation for the minimal i59-only ELF. The entry file runs the real
+  ;; PulseFeed oracle ELF, because check-test-hygiene only sees test paths reachable from an entry definition.
+  (def check-aot-only-isolation ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((inc-core (sh/path-join root "ext/touch/core"))
+           (ar (oa/find-tool "ar"))
+           (nm (oa/find-tool "nm")))
+      (if (or (null ar) (null nm))
+        (progn (print "[SKIP] test_core_leaf_s (AOT-only ELF dead-code isolation): ar/nm not found") 1)
+        (let* ((lib-a (sh/path-join wd "libcore_leaves.a"))
+               (c-src (sh/path-join wd "aot_only_iso.c"))
+               (bin (sh/path-join wd "aot_only_iso"))
+               (_ (write-file c-src
+                    (cat "#include <string.h>\n#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
+                         "int main(void) {\n"
+                         "  AmExecCtx ctx; memset(&ctx, 0, sizeof(ctx)); int err = 0;\n"
+                         "  AmVal v = am_rt_i59_op(&ctx, 7U, am_val_from_i59(-1), am_val_from_i59(0), &err);\n"
+                         "  if (err != 0 || am_val_to_i59(v) != -1) return 2;\n"
+                         "  AmVal bad = am_rt_i59_op(&ctx, 18U, am_val_from_i59(5), am_val_from_i59(0), &err);\n"
+                         "  if (err != AM_ERR_INVALID || bad != AM_NIL) return 3;\n"
+                         "  return 0;\n}\n")))
+               (r-ar (sh/exec-cmd (append (list ar "rcs" lib-a rl-obj) leaves) ""))
+               (r-cc (if (fx= (at r-ar 0) 0)
+                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                          "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                          "-Wl,-y,am_core_s_prim_pull" "-Wl,-y,am_core_s_prim_anchor"
+                                          "-Wl,-y,am_core_s_prim_sheet" "-Wl,-y,am_core_s_prim_swipe"
+                                          "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
+                                          c-src (sh/path-join root "ext/touch/core/am_runtime.c")
+                                          (sh/path-join root "ext/touch/core/am_codec.c")
+                                          (sh/path-join root "ext/touch/core/am_layout.c")
+                                          (sh/path-join root "ext/touch/core/am_reconcile.c")
+                                          (sh/path-join root "ext/touch/core/am_vm.c")
+                                          lib-a "-o" bin) "")
+                       r-ar))
+               (r-run (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list bin) "") r-cc))
+               (r-nm (if (fx= (at r-run 0) 0) (sh/exec-cmd (list nm bin) "") r-run))
+               (syms (at r-nm 1)))
+          (cond
+            ((not (fx= (at r-nm 0) 0))
+             (progn (print-err (cat "[FAIL] AOT-only ELF isolation:\n" (at r-nm 1) (at r-nm 2))) -1))
+            ;; The engine must not call the gesture leaves, or the AOT-only Wasm core would link them.
+            ((or (s/contains (at r-cc 1) "reference to am_core_s_prim_") (s/contains (at r-cc 2) "reference to am_core_s_prim_"))
+             (progn (print-err (cat "[FAIL] AOT-only engine calls gesture leaves:\n" (at r-cc 1) (at r-cc 2))) -1))
+            ((not (s/contains syms "am_core_s_i59_op"))
+             (progn (print-err "[FAIL] AOT-only ELF missing expected am_core_s_i59_op") -1))
+            ((or (s/contains syms "am_core_s_reload_auth_op") (s/contains syms "am_reload_s_")
+                 (s/contains syms "am_core_s_ambp_next_op")
+                 (s/contains syms "am_core_s_wire_op") (s/contains syms "am_core_s_prim_sticky")
+                 (s/contains syms "am_codec_s_") (s/contains syms "am_layout_s_") (s/contains syms "am_rec_s_"))
+             (progn (print-err "[FAIL] AOT-only ELF retained codec/reload/layout/primitives leaves") -1))
+            (t (progn (print "[OK] test_core_leaf_s (AOT-only release ELF: am_core_s_i59_op present, 0 codec/reload leaves retained, op18/shr-l verified)")
+                      0)))))))
+
+  ;; The child build's own skip line, because clang, gzip and build/alien can each be the missing piece.
+  (def- wasm-skip-line ((lines (list str))) -> str
+    (cond ((null lines) "[SKIP] Wasm build: no reason reported")
+          ((s/contains (car lines) "[SKIP] Wasm build:") (s/trim (car lines)))
+          (t (wasm-skip-line (cdr lines)))))
+
+  ;; Build the real Wasm AOT core. Its build reads the linker map and refuses a core that links any
+  ;; am_core_s_prim_* gesture leaf, with am_core_s_vp_admit as the positive control, because the published
+  ;; module has its names stripped and this test can't ask it afterwards. The ELF check above only proves
+  ;; that the native engine makes no such call, which isn't the same link.
+  (def check-aot-wasm-gestures ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+    (let* ((out (sh/path-join wd "aot_wasm"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                 (sh/path-join root "ext/touch/web/build_wasm.aln") "--aot-core" "--out-dir" out) ""))
+           (text (cat (at r 1) (at r 2))))
+      (cond
+        ((s/contains text "[SKIP] Wasm build:")
+         (progn (print (wasm-skip-line (s/split-lines text))) 1))
+        ((and (fx= (at r 0) 0) (sh/file-p (sh/path-join out "alien_touch_core.wasm")))
+         (progn (print "[OK] test_core_leaf_s (Wasm AOT core linker map: am_core_s_vp_admit present, 0 gesture leaves)") 0))
+        (t (progn (print-err (cat "[FAIL] Wasm AOT core build:\n" text)) -1)))))
+
+  ;; Verify combined --emit-header compiles standalone in an isolated directory (no -Iext/touch/core).
+  (def check-standalone-xcf-hdr ((cc str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((hdir (sh/path-join wd "xcf_hdr_only"))
+           (_ (sh/mkdir-p hdir))
+           (_ (write-file (sh/path-join hdir "am_core_leaf_s.h")
+                          (cat (read-file hdr-core) "\n" (read-file hdr-aot) "\n" (read-file hdr-rl) "\n")))
+           (c-tu (sh/path-join wd "xcf_hdr_probe.c"))
+           (_ (write-file c-tu
+                (cat "#include \"am_core_leaf_s.h\"\n"
+                     "int64_t probe_xcf_hdr(int64_t *out) {\n"
+                     "  return am_core_s_i59_op(0, 8, 16, 0, out) + am_core_s_prop_i32_valid(1, 0)\n"
+                     "       + am_core_s_reload_auth_op(0, 0, 0, 0, out, 0);\n}\n")))
+           (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                 "-fsyntax-only" (cat "-I" hdir) c-tu) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print "[OK] test_core_leaf_s (standalone XCFramework am_core_leaf_s.h compiles with zero core include paths)") 0)
+        (progn (print-err (cat "[FAIL] standalone XCFramework header compile:\n" (at r 2))) -1)))))

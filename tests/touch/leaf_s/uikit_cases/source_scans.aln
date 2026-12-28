@@ -1,0 +1,279 @@
+;;; C-free AMC, SF Symbol and host wiring scans that pin the UIKit leaves to the shipped host source.
+(module uikit_cases.source_scans
+  (import sh :as sh)
+  (import str :as s)
+  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+  (import ios_uikit_leaf_s_fixtures_d :as ufxd)
+  (import helpers.ios_uikit_accessibility_cases)
+  (import ios_view_pool_cases :as pool)
+  (import ios_leaf_s_common)
+  (import uikit_cases.parity :only (a11y-host-source))
+  (export amc-header-scan sf-header-scan)
+
+  ;; Parse an ASCII C integer literal digit run of `t0` from `i` in `base` (10 or 16); -1 on empty/malformed input.
+  (def- c-int-lit ((t0 str) (i i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i (len t0))
+      (if (fx> i (if (fx= base 16) 2 0)) acc -1)
+      (let* ((b (byte t0 i))
+             (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                      ((and (fx= base 16) (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                      ((and (fx= base 16) (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                      (t -1))))
+        (if (fx< d 0) -1 (c-int-lit t0 (fx+ i 1) base (fx+ (fx* acc base) d))))))
+
+  ;; Decimal or 0x-prefixed hex C literal -> value (-1 on malformed).
+  (def- amc-lit ((t0 str)) -> i64
+    (if (s/starts-with t0 "0x") (c-int-lit t0 2 16 0) (c-int-lit t0 0 10 0)))
+
+  ;; Fold `NAME [= LIT]` enumerators (C auto-increment from `prev`) onto `acc` as (vec name value).
+  (def- amc-enum-items ((items (list str)) (prev i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (null items)
+      acc
+      (let* ((parts (s/split-char (car items) "="))
+             (nm (s/trim (car parts)))
+             (v (if (null (cdr parts)) (fx+ prev 1) (amc-lit (s/trim (car (cdr parts)))))))
+        (amc-enum-items (cdr items) v (if (equal nm "") acc (cons (vec nm v) acc))))))
+
+  ;; Collect the enumerators of every `enum { ... }` block in `text` that mentions `tag` (AMC_ or AMS_).
+  (def- amc-enum-blocks ((text str) (tag str) (acc (list (vec any)))) -> (list (vec any))
+    (let ((a (s/index-of text "enum {")))
+      (if (fx< a 0)
+        acc
+        (let* ((rest (sub text (fx+ a 6) (len text)))
+               (b (s/index-of rest "}"))
+               (body (if (fx< b 0) "" (sub rest 0 b))))
+          (amc-enum-blocks (if (fx< b 0) "" (sub rest b (len rest))) tag
+                           (if (s/contains body tag) (amc-enum-items (s/split-char body ",") -1 acc) acc))))))
+
+  ;; Value of enumerator `nm` in `kv`, or -1 when absent.
+  (def- amc-get ((kv (list (vec any))) (nm str)) -> i64
+    (cond ((null kv) -1) ((equal (at (car kv) 0) nm) (at (car kv) 1)) (t (amc-get (cdr kv) nm))))
+
+  ;; Role enumerators in am_uikit_s_chrome_bits arm order with trait flags (owns bg, border, tinted, no clip, tap pop).
+  (def- amc-role-spec () -> (list (vec any))
+    (list (vec "AMC_ROOT" 0 0 0 1 0) (vec "AMC_NAV" 1 0 0 1 0) (vec "AMC_TABBAR" 1 0 0 1 0)
+          (vec "AMC_GLASS_PILL" 1 1 0 0 0) (vec "AMC_TAB_ACTIVE" 1 0 1 0 1) (vec "AMC_CHIP" 1 1 0 0 1)
+          (vec "AMC_CHIP_ACTIVE" 1 1 1 0 1) (vec "AMC_ACTION_BTN" 1 0 0 0 1) (vec "AMC_FAB" 1 0 0 0 1)
+          (vec "AMC_CARD" 0 1 0 0 0) (vec "AMC_HEART_BURST" 0 0 0 0 0)))
+
+  ;; Header-derived chrome bits per role row: AMC_<ROLE> plus every flagged AMC_* trait mask.
+  (def- amc-expect ((kv (list (vec any))) (rows (list (vec any))) (acc (list i64))) -> (list i64)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (v (fx+ (fx+ (amc-get kv (at r 0)) (fx* (at r 1) (amc-get kv "AMC_OWNS_BG")))
+                     (fx+ (fx+ (fx* (at r 2) (amc-get kv "AMC_OWNS_BORDER")) (fx* (at r 3) (amc-get kv "AMC_TINTED")))
+                          (fx+ (fx* (at r 4) (amc-get kv "AMC_NO_CLIP")) (fx* (at r 5) (amc-get kv "AMC_TAP_POP")))))))
+        (amc-expect kv (cdr rows) (cons v acc)))))
+
+  ;; `(return N)` literals of the am_uikit_s_chrome_bits role-match arms (`(if (and (= sl ...`) in source order.
+  (def- leaf-role-lits ((lines (list str)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null lines) (reverse acc))
+      ((s/contains (car lines) "(if (and (= sl ")
+       (let* ((ln (car lines))
+              (a (fx+ (s/last-index-of ln "(return ") 8))
+              (b (s/index-of (sub ln a (len ln)) ")")))
+         (leaf-role-lits (cdr lines) (cons (if (fx< b 0) -1 (c-int-lit (sub ln a (fx+ a b)) 0 10 0)) acc))))
+      (t (leaf-role-lits (cdr lines) acc))))
+
+  ;; am_uikit_s_chrome_style flag bits the C parity driver (S_*) checks, as the AMS_* enumerators must spell them.
+  (def- ams-spec () -> (list (vec any))
+    (list (vec "AMS_BORDER_W" 2048) (vec "AMS_SHADOW" 4096) (vec "AMS_RADIUS" 8192) (vec "AMS_CONTINUOUS" 16384)
+          (vec "AMS_NO_CLIP" 32768) (vec "AMS_SYNC" 65536)))
+
+  ;; True when every (name value) row of `rows` matches the parsed enumerators `kv`.
+  (def- ams-match ((kv (list (vec any))) (rows (list (vec any)))) -> bool
+    (or (null rows) (and (fx= (amc-get kv (at (car rows) 0)) (at (car rows) 1)) (ams-match kv (cdr rows)))))
+
+  ;; C-free header scan: all 17 AMC_* enumerators in AMUIKitHostChrome.h (ID mask, 5 trait bits, 11 role ids) must
+  ;; reproduce the 11 chrome-bit constants hard-coded in am_uikit_leaf_s.aln, in role order; the 6 AMS_* style flags
+  ;; must equal the am_uikit_s_chrome_style bits checked by the parity driver.
+  (def amc-header-scan ((root str)) -> i64 (!io !fs-ro)
+    (let* ((ios (sh/path-join root "ext/touch/ios"))
+           (hdr (read-file (sh/path-join ios "AMUIKitHostChrome.h")))
+           (kv (amc-enum-blocks hdr "AMC_" nil))
+           (ks (amc-enum-blocks hdr "AMS_" nil))
+           (want (amc-expect kv (amc-role-spec) nil))
+           (got (leaf-role-lits (s/split-lines (read-file (sh/path-join ios "am_uikit_leaf_s.aln"))) nil)))
+      (if (and (fx= (len kv) 17) (fx= (amc-get kv "AMC_ID_MASK") 255) (equal want got) (fx= (len ks) 6)
+               (ams-match ks (ams-spec)))
+        (progn (print (cat "[OK] test_ios_leaf_s AMC header scan: 17 AMC_* enumerators == am_uikit_leaf_s.aln (11 roles),"
+                           " 6 AMS_* style flags"))
+               0)
+        (progn (print-err (cat "[FAIL] AMC header scan: " (str (len kv)) " AMC_* / " (str (len ks)) " AMS_*; "
+                               (str want) " != " (str got) " / ks=" (str ks)))
+               -1))))
+
+  ;; Keys (text before '=') of the non-empty `icon=symbol` rows in `rows`, in order.
+  (def- sf-row-keys ((rows (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null rows) (reverse acc))
+      ((equal (car rows) "") (sf-row-keys (cdr rows) acc))
+      (t (sf-row-keys (cdr rows) (cons (car (s/split-char (car rows) "=")) acc)))))
+
+  ;; Row keys of the LF-separated `(const-bytes AM_SF_TAB "...")` table in the leaf source.
+  (def- sf-leaf-keys ((src str)) -> (list str)
+    (let* ((a (string-find src "(const-bytes AM_SF_TAB" 0))
+           (q0 (if (fx< a 0) -1 (string-find src "\"" a)))
+           (q1 (if (fx< q0 0) -1 (string-find src "\"" (fx+ q0 1)))))
+      (if (fx< q1 0) nil (sf-row-keys (s/split-char (sub src (fx+ q0 1) q1) "\n") nil))))
+
+  ;; sfTemplate isolation: a fresh 64-entry NSCache of its own (never photoAssetCache()), with every sfCache use inside
+  ;; sfTemplate, called by the `icon:` route (am_uikit_s_img_src route 1) of AMUIKitHost.m and the chrome:heart_burst
+  ;; role path.
+  (def- sf-cache-isolated ((h str) (m str)) -> bool
+    (let* ((fb (c-fn-body h "static UIImage *sfTemplate("))
+           (icon (c-span m "    switch (r & 7) {\n    case 1: {" "\n    }"))
+           (burst (c-span h "if (CHROME_ID(n) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE)" ";")))
+      (and (s/contains fb "  static NSCache<NSString *, UIImage *> *sfCache = nil;\n")
+           (s/contains fb "  if (!sfCache) sfCache = newCache(64, nil);\n")
+           (s/contains fb "[sfCache objectForKey:key]") (s/contains fb "[sfCache setObject:tmpl forKey:key]")
+           (not (s/contains fb "photoAssetCache")) (not (s/contains (s/replace-all h fb "") "sfCache"))
+           (not (s/contains m "sfCache"))
+           (s/contains icon "sfTemplate(key, CHROME_ID(n) == AMC_HEART_BURST)")
+           (s/contains burst "((UIImageView *)n.view).image = sfTemplate(@\"heart.fill\", YES)"))))
+
+  ;; ui_str routes the UTF-8 bytes of x (the uikit-img-bytes-c lines the parity driver compiles, once) and takes the
+  ;; icon / bundle key from x itself, never a second S() decode (which would drop a BOM x keeps).
+  (def- img-bytes-pinned ((m str)) -> bool
+    (let ((bc (ufxd/uikit-img-bytes-c)))
+      (and (fx>= (s/index-of m bc) 0) (fx= (s/index-of m bc) (s/last-index-of m bc))
+           (s/contains m "(uri && am_ios_valid_image_uri(b, bl) ? 4 : 0)")
+           (s/contains m "int64_t r = am_uikit_s_img_src(b, bl, f, PS_VAL(n, AM_PROP_IMAGE_FIT));")
+           (s/contains m "NSString *key = off ? [x substringFromIndex:off] : x;") (not (s/contains m "S(s + off"))
+           (s/contains m "applyCachedPhoto(iv, k, YES, YES)"))))
+
+  ;; Check ownership and event wiring even on Linux without the Apple SDK.
+  (def- effects-wired ((m str)) -> bool
+    (let ((drain (c-fn-body m "- (void)dispatchCommittedEffects {"))
+          (batch (c-fn-body m "- (void)dispatchBatch:")))
+      (and (host-order drain (list "am_ios_host_read_effects(" "|| !ef || !len) return;" "dataWithBytes:ef length:len"
+                                   "!copy || am_ios_host_ack_effects(" "|| len <= AM_AMEF_HDR_SIZE) return;"
+                                   "[vc dispatchBatch:copy]; } @finally { --vc->_effectBatches; }"
+                                   "if (++_effectBatches == 1) run();"
+                                   "else dispatch_async(dispatch_get_main_queue(), run);") 0)
+           (host-order batch (list "am_uikit_s_amef_next(b," "eid = (uint32_t)ec[1], codeEpoch = (uint32_t)ec[6]"
+                                   "if (er == 2 || er == 4)" "int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;"
+                                   "dispatch_after(" "ec[3] * NSEC_PER_MSEC"
+                                   "deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch,"
+                                   "deny, nil, 0, 0, 3);" "continue;"
+                                   "if (er == 3)" "UIImpactFeedbackStyleLight, UIImpactFeedbackStyleMedium,"
+                                   "UIImpactFeedbackStyleHeavy" "if (ec[3] == 3)" "selectionChanged]"
+                                   "initWithStyle:styles[ec[3]]] impactOccurred]" "continue;" "b + ec[2]"
+                                   "onMain(^{" "if (completed) return;" "completed = YES;"
+                                   "deliverReceipt(weakSelf, AM_EV_EFFECT_RESULT, eid, codeEpoch, status,"
+                                   "d, len, 0, 3);") 0)
+           (host-order (c-fn-body m "static void deliverReceipt(")
+                       (list "NSData *data" "if (rc == AM_ERR_BUSY)" "__weak AMUIKitViewController *owner = vc;"
+                             "if (retries) dispatch_async(dispatch_get_main_queue(), ^{"
+                             "deliverReceipt(owner, kind, eid, epoch, status, data, len, flags, retries - 1);"
+                             "return;" "[vc dispatchCommittedEffects];" "flags = AM_EV_FLAG_QUARANTINE_ASYNC;") 0)
+           (host-order (c-fn-body m "- (int)sendViewportRequestReset:")
+                       (list "am_ios_host_send_viewport_reset" "[self dispatchCommittedEffects];"
+                             "am_ios_host_drain_deep_link(" "[self dispatchCommittedEffects];") 0)
+           (host-order (c-fn-body m "- (void)sampleScroll:(AMUIKitNode *)n retry:")
+                       (list "am_ios_host_send_scroll_provenance(" "if (rc == AM_OK) [self dispatchCommittedEffects];"
+                             "N(self, n.nodeId) != n") 0)
+           (host-order (c-fn-body m "- (void)controlChanged:")
+                       (list "am_ios_host_send_text_change(" "if (rc == AM_OK)" "[self dispatchCommittedEffects];"
+                             "if (N(self, n.nodeId) != n) return;") 0))))
+
+  ;; Pin ui_i32's input flags and focus dispatch, and require the deep-link allowlist before encoding absoluteString.
+  (def- prop-route-pinned ((m str) (h str)) -> bool
+    (and (s/contains m "if (!vc || !n || (!direct && vc->_pendingFocus != n)) return;")
+         (s/contains m "else if (op == AM_PROP_FOCUSED) {\n    focusIfDesired(vc, n, YES);\n")
+         (fx>= (s/index-of m "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;") 0)
+         (fx< (s/index-of m "containsObject:host]) return NO;") (s/index-of m "NSString *raw = url.absoluteString;"))
+         (s/contains m "am_uikit_s_prop_write(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count")
+         (s/contains m "(n.isIcon ? 32 : 0) | (n->_handlers[AM_EV_TEXT_CHANGE] ? 64 : 0) |\n")
+         (s/contains m "(n.chromeTinted ? 128 : 0) | (n.blurView ? 256 : 0));\n")
+         (s/contains m "n->_role = (uint8_t)am_uikit_s_a11y_role(b, bl);") (s/contains h "am_uikit_s_chrome_bits(b, bl);")
+         (not (s/contains m "applyTextFieldFormProp")) (not (s/contains (cat m h) "NSData *rd = role"))))
+
+  ;; True when every (file block) pin occurs exactly once in both the parity driver source `drv` and ios/<file>.
+  (def- w13e-pins-ok ((ios str) (drv str) (pins (list (vec str)))) -> bool (!fs-ro)
+    (or (null pins)
+        (let* ((b (at (car pins) 1))
+               (f (read-file (sh/path-join ios (at (car pins) 0)))))
+          (and (fx>= (s/index-of f b) 0) (fx= (s/index-of f b) (s/last-index-of f b))
+               (fx>= (s/index-of drv b) 0) (fx= (s/index-of drv b) (s/last-index-of drv b))
+               (w13e-pins-ok ios drv (cdr pins))))))
+
+  ;; Pin production ARC ownership and dispatch around the independently tested key leaf.
+  (def- node-registry-wired ((m str)) -> bool
+    (and (host-order (c-fn-body m "static int64_t node_map_index(")
+                     (list "sizeof(*map->entries)" "offsetof(AMUIKitNodeEntry, key)" "am_uikit_s_node_index(" "stride, a, op") 0)
+         (host-order (c-fn-body m "static AMUIKitNode *node_map_get(")
+                     (list "node_map_index(map, key, 0)" "map->entries[i].value") 0)
+         (host-order (c-fn-body m "static void node_map_add(")
+                     (list "node_map_index(map, key, 0)" "if (i < 0) return" "entries[i].key = key"
+                           "entries[i].value = value" "++map->count") 0)
+         (host-order (c-fn-body m "static void node_map_erase(")
+                     (list "node_map_index(map, key, 0)" "objc_precise_lifetime" "node_map_index(map, hole, 1)"
+                           "entries[hole].value = map->entries[i].value" "entries[hole].value = nil" "--map->count") 0)
+         (host-order (c-fn-body m "static AMUIKitNode *node_map_next(")
+                     (list "node_map_index(map, *i, 2)" "*i = k < 0 ? map->cap : (uint32_t)k + 1"
+                           "k < 0 ? nil : map->entries[k].value") 0)
+         (host-order (c-fn-body m "static bool node_map_reserve_insert(")
+                     (list "am_uikit_s_map_cap(map->count, map->cap)" "if (!entries) return cap == 0"
+                           "node_map_add(&grown" "*map = grown" "node_map_clear(&old)" "free(old.entries)") 0)))
+
+  ;; Pin the live registry, delta cap, deep-link route, and UIKit walker, scroll and reuse adapters.
+  (def- w13e-pinned ((ios str) (m str) (h str)) -> bool (!fs-ro)
+    (let ((p (read-file (sh/path-join ios "AMUIKitHostPresent.h")))
+          (drv (cat (ufxb/uikit-drv-ref-21) (ufxb/uikit-drv-ref-24))))
+      (and (ufxc/uikit-write-pins m p)
+           (node-registry-wired m)
+           (w13e-pins-ok ios drv (ufxb/uikit-w13e-pins))
+           (w13e-pins-ok ios (ufxb/uikit-drv-ref-25) (ufxb/uikit-w13j-pins))
+           (w13e-pins-ok ios (ufxb/uikit-drv-ref-26) (ufxb/uikit-w13n-pins))
+           (s/contains m (cat "am_ios_host_send_gesture(_alienHost, (uint8_t)ev, n.nodeId, "
+                              "(uint32_t)(ev >> 24), viewEpoch(self), q, 0);"))
+           (s/contains h (cat "  if (cf >= 3) {\n    n.blurView.layer.cornerRadius = io[4];\n"
+                              "    n.blurView.clipsToBounds = YES;\n  }\n"))
+           (s/contains h "    int64_t cls = restore || (nf & 2) ? 0 : [sub isKindOfClass:UIButton.class] ? 1\n")
+           (s/contains m "  if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0) {\n")
+           (not (s/contains m "reloaded:")) (not (s/contains (cat m h) "photoDecodeQueue"))
+           (not (s/contains (cat m h p) "ios_index_hash"))
+           (s/contains h "    int64_t st = am_uikit_s_tint_step(cls, nf, restore ? 1 : 0);\n")
+           (s/contains h "    if (!(st & 8))\n      walkDescendantColors(vc, sub, c, restore);\n")
+           (s/contains h "(cn.isIcon ? 4 : 0) |\n                           (cn.kind == AM_VIEW_BUTTON ? 8 : 0);\n")
+           (s/contains h "  else if (oldBits & AMC_TINTED)\n    restoreTintedChromeSubtree(vc, n);\n")
+           (s/contains p (cat "    stopNativeScroll(s);\n    if (size && !CGSizeEqualToSize(s.contentSize, *size))\n"
+                              "      s.contentSize = *size;\n"))
+           (s/contains p "  snapScroll(vc, n, s, y, NULL);\n") (s/contains m "  } else if (gb > 255) {")
+           (s/contains m "  else if (gb == 6) {\n")
+           (not (s/contains (cat m h p) "tintIOSDescendants")) (not (s/contains (cat m h p) "restoreIOSDescendantColors"))
+           (not (s/contains (cat m p) "physicalOffset")) (not (s/contains m "((gb >> 8) & 15) >= 1")))))
+
+  ;; C-free SF Symbol pin scan: AM_SF_TAB carries the 27 icon rows (test_constants_assets.aln checks them against every
+  ;; IconId), sfTemplate caches only in its own fresh 64-entry sfCache (never photoAssetCache(), so an "sf:<symbol>:<pt>:
+  ;; <weight>" key cannot alias a bundle asset ID) for both the `icon:` and chrome:heart_burst paths, and AMUIKitHost.m
+  ;; pins the UIImageSymbolWeight values (Medium 5, Semibold 6) the leaf returns.
+  (def sf-header-scan ((root str)) -> i64 (!io !fs-ro)
+    (let* ((ios (sh/path-join root "ext/touch/ios"))
+           (h (read-file (sh/path-join ios "AMUIKitHostChrome.h")))
+           (lk (sf-leaf-keys (read-file (sh/path-join ios "am_uikit_leaf_s.aln"))))
+           (m (read-file (sh/path-join ios "AMUIKitHost.m")))
+           (cache-ok (sf-cache-isolated h m))
+           (effects (effects-wired m))
+           (src (lambda ((n str)) -> str (read-file (sh/path-join ios n))))
+           (reuse (and (reuse-wired (a11y-host-source m))
+                       (fx= (pool/view-pool-check m h (cat (src "AMUIKitHostPresent.h") (src "AMUIKitHostAnim.h"))) 0)))
+           (_ (print (cat "[CHECK] UIKit effects / reentry: " (str effects) ", VoiceOver / reuse / focus: " (str reuse))))
+           (pins-ok (and effects reuse (s/contains m "UIImageSymbolWeightMedium == 5")
+                         (s/contains m "UIImageSymbolWeightSemibold == 6") (img-bytes-pinned m) (prop-route-pinned m h)
+                         (w13e-pinned ios m h) (ufxc/uikit-w13t-pinned root))))
+      (if (and (fx= (len lk) 27) cache-ok pins-ok)
+        (progn (print (cat "[OK] test_ios_leaf_s SF header scan: 27 am_uikit_leaf_s.aln AM_SF_TAB rows, sfTemplate fresh"
+                           " 64-entry NSCache disjoint from photoAssetCache() (icon: + chrome:heart_burst),"
+                           " UIImageSymbolWeight 5 / 6 + ui_str image source bytes + ui_i32 prop route + Wave 13E"
+                           " / 13J / 13N node map / delta cap / walker / scroll snap / deep link pinned"))
+               0)
+        (progn (print-err (cat "[FAIL] SF header scan: " (str (len lk)) " AM_SF_TAB rows " (str lk) ", sfTemplate cache "
+                               (if cache-ok "ok" "not a fresh isolated 64-entry NSCache or unwired")
+                               ", weight / image source / prop route pins "
+                               (if pins-ok "ok" "missing")))
+               -1)))))
