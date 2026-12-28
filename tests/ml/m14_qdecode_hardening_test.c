@@ -107,8 +107,8 @@ int qh_os(const char *name, int world, int bytes, int rank) {
 int qh_smp(int n, int cap, int add, int64_t *info) {
     RtCudaSamplingCtx c = {.n_grave=n, .cap_grave=cap};
     int rc = rt_smp_grave_reserve(&c, add);
-    info[0] = c.cap_grave; info[1] = c.grave != NULL; info[2] = c.grave_uses != NULL;
-    free(c.grave); free(c.grave_uses); return rc;
+    info[0] = c.cap_grave; info[1] = c.grave != NULL; info[2] = c.grave != NULL;
+    free(c.grave); return rc;
 }
 int qh_dcn(int n, int cap, int add, int64_t *info) {
     RtDcnProdCtx c = {.n_grave=n, .cap_grave=cap};

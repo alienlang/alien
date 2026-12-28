@@ -208,6 +208,7 @@ _Static_assert(sizeof(RtWork) == 32 && W8_O(RtWork, stream, 0) && W8_O(RtWork, p
 
 static CUresult rt_cuda_paged_attn_on_stream_free(RtState *st, CUstream stream); /* rt_cuda_paged_attn.h */
 static CUresult rt_cuda_kv_quant_on_stream_free(RtState *st, CUstream stream);
+static inline void rt_select_stream(RtState *st, CUstream s); /* rt_cuda_sampling.h */
 
 static int64_t rt_streams_gather_comm(const RtState *st, CUstream cstreams[34], int64_t meta[4]) {
     const RtCudaStreamsState *ss = st->streams_state;
@@ -823,7 +824,7 @@ static void rt_streams_rejoin_captured(RtState *st) {
     int n_other = (int)stm_as_dedup_streams((const uint8_t *)raw, nr * sizeof(*raw), STM_RW(other), (intptr_t)origin);
     for (int i = 0; i < n_other; ++i) rt_streams_rejoin_one(st, other[i], origin, wait_fn);
     if (ss) ss->active_sid = st->cu.cap_origin_sid;
-    st->cu.stream = origin;
+    rt_select_stream(st, origin);
     st->cu.ts_cap = 0u;
     if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2)
         (void)st->cublas.cublasSetStream_v2(st->cublas.handle, origin);
@@ -840,7 +841,7 @@ static bool rt_streams_cleanup_unjoined(RtState *st, CUstream origin) {
                       (intptr_t)st->cu.aux_stream, (intptr_t)st->cu.nvfp4_aux_stream, st->cu.cap_origin_sid};
     int nr = (int)w8b_stm_collect_cap_streams((uint8_t *)ss, ss ? sizeof(*ss) : 0, STM_RO(hdr), 1, STM_RW(raw));
     if (origin) {
-        st->cu.stream = origin;
+        rt_select_stream(st, origin);
         if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2)
             (void)st->cublas.cublasSetStream_v2(st->cublas.handle, origin);
     }
@@ -974,7 +975,7 @@ static void rt_cuda_streams_shutdown(RtState *st) {
     RtCudaStreamsState *ss = st->streams_state;
     bool cap_blk = st->cu.is_capturing || st->cu.capture_stuck, unbind_failed = false;
     if (st->cu.loaded && ss->default_stream) {
-        st->cu.stream = ss->default_stream;
+        rt_select_stream(st, ss->default_stream);
         unbind_failed = st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2 &&
                         rt_cublas_set_stream(st, st->cu.stream) != CUBLAS_STATUS_SUCCESS;
     }
@@ -1534,7 +1535,7 @@ static int rt_stm_pool_rpc(RtState *st, int vid, int a0, int a1, char *payload, 
         }
         CUstream old = st->cu.stream;
         if (!rt_streams_set_cublas(st, target, STM_ERR)) return -1;
-        st->cu.stream = target;
+        rt_select_stream(st, target);
         if (vid == 2) {
             rt_track_detach(st, old);
             if (st->poisoned) return STM_FAIL("ERR_SESSION_POISONED", "caller DMA drain failed");
@@ -1565,7 +1566,7 @@ static int rt_stm_pool_rpc(RtState *st, int vid, int a0, int a1, char *payload, 
         if (!rt_streams_sync_handle(st, ds, STM_ERR)) return -1;
         if (st->cu.stream == ds) {
             if (!rt_streams_set_cublas(st, ss->default_stream, STM_ERR)) return -1;
-            st->cu.stream = ss->default_stream;
+            rt_select_stream(st, ss->default_stream);
             ss->active_sid = 0;
         }
         if (st->dlpack_stream_active && st->dlpack_saved_stream == ds) st->dlpack_saved_stream = ss->default_stream;
