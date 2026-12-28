@@ -1025,6 +1025,109 @@
                (equal (funcall after "Y : a\r\n\r\n") "http1: whitespace before colon in header name")
                (equal (funcall after "Y: a\nZ: b\r\n\r\n") "http1: bare LF not allowed")))))))
 
+;; Oracle for reg-name octets that need no escape: unreserved and sub-delims.
+(def- oracle-reg? ((b i64)) -> bool
+  (or (fx= b 33) (fx= b 36) (and (fx>= b 38) (fx<= b 46)) (and (fx>= b 48) (fx<= b 57)) (fx= b 59) (fx= b 61)
+      (and (fx>= b 65) (fx<= b 90)) (fx= b 95) (and (fx>= b 97) (fx<= b 122)) (fx= b 126)))
+
+;; True when every scanner stops exactly at octet b, or at the span end, and the Host check follows oracle-reg?, for b at
+;; each offset p .. n - 1 of an n-byte span inside a longer string, for n .. 26 and every octet in bs.
+(def- scan-stops-ok? ((n i64) (p i64) (bs (list i64)) (bs0 (list i64))) -> bool
+  (cond
+    ((fx> n 26) t)
+    ((null bs) (scan-stops-ok? (fx+ n 1) 0 bs0 bs0))
+    ((fx>= p n) (scan-stops-ok? n 0 (cdr bs) bs0))
+    (t
+     (let* ((b (car bs)) (e (fx+ n 1)) (q (fx+ p 1))
+            (s (cat "x" (rep-b 100 p (strbuf-new n)) (bytes-byte b) (rep-b 101 (fx- (fx- n p) 1) (strbuf-new n)) "yyyyyyyyyyyyyyyyyy")))
+       (if (and (fx= (h1x/scan-ascii-field s 1 e) (if (and (fx>= b 32) (fx<= b 126)) e q))
+                (fx= (h1x/scan-vchars s 1 e) (if (oracle-vchar? b) e q))
+                (fx= (h1x/scan-tchars s 1 e) (if (oracle-tchar? b) e q))
+                (eq (h1x/all-vchar-loop s 1 e) (oracle-vchar? b))
+                (eq (h1x/all-tchar-loop s 1 e) (oracle-tchar? b))
+                (or (fx= b 58) (fx= b 37) (fx= b 91) (eq (h1x/valid-host-span? s 1 e) (oracle-reg? b))))
+         (scan-stops-ok? n (fx+ p 1) bs bs0)
+         nil)))))
+
+;; Headers of a request holding line between two others, as "name=value" text, or the error text.
+(def- line-text ((line str) (max-line i64)) -> str
+  (match (http/http-parse-request-opts (cat "GET / HTTP/1.1\r\nHost: a\r\n" line "\r\nY: z\r\n\r\n") (http/make-httpopts 65536 9 9 max-line 9))
+    ((res/Err e) e)
+    ((res/Ok o)
+     (match o
+       ((http/Incomplete _) "incomplete")
+       ((http/Complete q)
+        (let ((hs (http/httprequest-headers q)))
+          (if (and (fx= (length hs) 3) (equal (car (cddr hs)) (cons "Y" "z"))) (cat (car (cadr hs)) "=" (cdr (cadr hs))) "lost header")))))))
+
+;; True when nm is read back exactly with and without a space after the colon, at the line limit, and with the octet at
+;; each offset p .. replaced by its other case or by '!', and is refused past the limit or with a space before the colon.
+(def- known-name-ok? ((nm str) (p i64)) -> bool
+  (let* ((n (len nm)) (v (rep-b 118 (fx- 38 n) (strbuf-new 40))))
+    (if (fx>= p n)
+      (and (equal (line-text (cat nm ": " v) 40) (cat nm "=" v)) (equal (line-text (cat nm ":w" v) 40) (cat nm "=w" v))
+           (equal (line-text (cat nm ":") 40) (cat nm "=")) (equal (line-text (cat nm ":  \t") 99) (cat nm "="))
+           (equal (line-text (cat nm ": \ta b\t ") 99) (cat nm "=a b")) (equal (line-text (cat nm ":  a ") 99) (cat nm "=a"))
+           (equal (line-text (cat nm ": w" v) 40) "http1: line exceeds max-line-bytes")
+           (equal (line-text (cat nm " : a") 99) "http1: whitespace before colon in header name"))
+      (let* ((b (byte nm p)) (put (lambda ((c i64)) (cat (sub nm 0 p) (bytes-byte c) (sub nm (fx+ p 1) n))))
+             (a1 (funcall put (if (fx= b 45) 95 (fxxor b 32)))) (a2 (funcall put 33)))
+        (if (and (equal (line-text (cat a1 ": v") 99) (cat a1 "=v")) (equal (line-text (cat a2 ": v") 99) (cat a2 "=v")))
+          (known-name-ok? nm (fx+ p 1))
+          nil)))))
+
+;; known-name-ok? for every name in ns.
+(def- known-names-ok? ((ns (list str))) -> bool
+  (cond ((null ns) t) ((known-name-ok? (car ns) 0) (known-names-ok? (cdr ns))) (t nil)))
+
+;; True when the header block hs cut at every offset n .. inside its own longer buffer stays incomplete, and the header
+;; loop never passes the cut.
+(def- hdr-cuts-ok? ((hs str) (n i64)) -> bool
+  (let ((lim1 (fxor 99 (fxshl 4096 27))) (st (h1x/pack-hdr-st t nil nil t 99 999)))
+    (or (fx>= n (len hs))
+        (bind ((tg i64) (_h (list (pair str str))) (p i64) (_st i64) (_cl i64) (_e (? str))) (h1x/parse-hdrs-bounded hs 0 n lim1 st nil)
+          (bind ((tg2 i64) (_h2 (list (pair str str))) (_p2 i64) (_st2 i64) (_cl2 i64) (_e2 (? str))) (h1x/parse-hdrs-from-bounded hs 0 n lim1 st)
+            (and (fx= tg 4) (fx<= p n) (fx= tg2 1) (hdr-cuts-ok? hs (fx+ n 1))))))))
+
+;; Tests the span scanners against byte oracles and the header names that the header loop matches by whole words.
+(def- t-word-scans ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let ((edges (list 0 9 13 31 32 33 34 35 36 37 38 39 41 42 43 44 45 46 47 48 57 58 59 60 61 62 64 65 90 91 92 93 94 95 96 97 122 123 124 125 126 127 128 159 160 223 224 255))
+        (start (lambda ((s str) (max-line i64) (lim i64)) (bind ((nx i64) (m str) (tg str) (v str)) (h1x/parse-req-start-fast s (len s) max-line lim)
+                 (cat (str nx) "|" m "|" tg "|" v)))))
+    (->> tl
+      (ck "word scans: every scanner stops at the first foreign octet, never past the span, at each offset of 1..26 byte spans"
+        (scan-stops-ok? 1 0 edges edges))
+      (ck "header name: known names, near misses, OWS around the value and the exact line limit"
+        (known-names-ok? (list "Date" "ETag" "Vary" "Accept" "Cookie" "Server" "Referer" "User-Agent" "Set-Cookie" "Content-Type" "X-Request-Id"
+                               "Cache-Control" "Authorization" "Last-Modified" "Sec-Fetch-Site" "Sec-Fetch-Mode" "Sec-Fetch-Dest" "Sec-Fetch-User"
+                               "Accept-Encoding" "Accept-Language" "X-Forwarded-For" "Upgrade-Insecure-Requests" "Upgrade-Insecure" "Sec-Fetch-Sites")))
+      (ck "header line over the limit: refused for its length before any later fault, a bare CR or LF inside the limit first"
+        (let* ((a (rep-b 97 300 (strbuf-new 300))) (long? (lambda ((line str)) (equal (line-text line 40) "http1: line exceeds max-line-bytes"))))
+          (and (funcall long? a) (funcall long? (cat a ": b")) (funcall long? (cat a "(: b")) (funcall long? (cat "a(" a ": b"))
+               (funcall long? (cat a "\nb: c")) (funcall long? (cat " " a)) (funcall long? (cat "X: " a)) (funcall long? (cat "Accept: " a (bytes-byte 1)))
+               (funcall long? (cat "X: " (bytes-byte 200) a)) (equal (line-text (cat "a\n" a) 40) "http1: bare LF not allowed")
+               (equal (line-text (cat "X: a\r" a) 40) "http1: bare CR not allowed"))))
+      (ck "header block: every cut inside a longer buffer is incomplete"
+        (hdr-cuts-ok? "Host: a\r\nReferer: b\r\nUpgrade-Insecure-Requests: 1\r\nX-Q:c\r\nX-T: a\tb\r\nETag:\r\n\r\n" 0))
+      (ck "framing headers: any letter case, spacing after the colon or list form keeps every conflict and limit check"
+        (let ((post (lambda ((hs str)) (match (http/http-parse-request (cat "POST / HTTP/1.1\r\n" hs "\r\n\r\nhi")) ((res/Err e) e)
+                      ((res/Ok o) (match o ((http/Incomplete _) "incomplete") ((http/Complete q) (http/httprequest-body q))))))))
+          (and (equal (funcall post "host:a\r\ncontent-length:2") "hi") (equal (funcall post "HOST: a\r\nCONTENT-LENGTH: 2, 2") "hi")
+               (equal (funcall post "X: y\r\nContent-Length: 2") "http1: missing Host header in HTTP/1.1 request")
+               (equal (funcall post "Host: a\r\nhOST:b") "http1: duplicate Host header") (equal (funcall post "host: a/b") "http1: invalid Host header value")
+               (equal (funcall post "Host: a\r\ncontent-length: 2, 3") "http1: conflicting duplicate Content-Length values")
+               (equal (funcall post "Host: a\r\ncontent-length: 2\r\ntransfer-encoding: chunked") "http1: conflicting Transfer-Encoding and Content-Length headers")
+               (equal (funcall post "Host: a\r\nTRANSFER-ENCODING:gzip,chunked\r\nContent-Length:2") "http1: conflicting Transfer-Encoding and Content-Length headers")
+               (equal (funcall post "Host: a\r\ntransfer-encoding: xchunked") "http1: unknown Transfer-Encoding coding")
+               (equal (funcall post "Host: a\r\nconnection: a b") "http1: invalid token in Connection header"))))
+      (ck "request line: GET and other methods, both versions and the exact line and header limits"
+        (and (equal (funcall start "GET /a HTTP/1.1\r\n" 15 17) "17|GET|/a|HTTP/1.1") (equal (funcall start "GET /a HTTP/1.0\r\n" 15 17) "17|GET|/a|HTTP/1.0")
+             (equal (funcall start "PUT /abcdefgh HTTP/1.1\r\n" 22 24) "24|PUT|/abcdefgh|HTTP/1.1") (equal (funcall start "BREW / HTTP/1.0\r\nx" 99 99) "17|BREW|/|HTTP/1.0")
+             (equal (funcall start "GET /a HTTP/1.1\r\n" 14 17) "-1|||") (equal (funcall start "GET /a HTTP/1.1\r\n" 15 16) "-1|||")
+             (equal (funcall start "GET  HTTP/1.1\r\n" 99 99) "-1|||") (equal (funcall start "GET /a HTTP/1.2\r\n" 99 99) "-1|||")
+             (equal (funcall start "GET /a HTTP/1.1\r\r" 99 99) "-1|||") (equal (funcall start "GET /a\tHTTP/1.1\r\n" 99 99) "-1|||")
+             (equal (funcall start "GET /a#HTTP/1.1\r\n" 99 99) "-1|||") (equal (funcall start "GE(T /a HTTP/1.1\r\n" 99 99) "-1|||"))))))
+
 ;; Formats a request with headers hs and body, giving the wire text or the error text.
 (def- fmt-text ((hs (list (pair str str))) (body str)) -> str
   (match (http/http-format-request "GET" "/" "HTTP/1.1" hs body) ((res/Ok s) s) ((res/Err e) e)))
@@ -1098,6 +1201,7 @@
                (t-stream-resume)
                (t-chunk-sizes)
                (t-header-strides)
+               (t-word-scans)
                (t-heads-and-format))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
