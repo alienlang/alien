@@ -957,7 +957,11 @@ make test-mt
 - **Linking:** `build/alien` uses `$CC` (when vetted) or `cc` with `SDKROOT` from the environment; `--minos` sets `LC_BUILD_VERSION.minos` and `-mmacosx-version-min` (default `14.0`). Builds with no output flag link and run a temporary executable under `--run` or `--acr`.
 - **Make variables & caching:**
   - `MACOS_MINOS` (`14.0`), `DARWIN_CC` (`$(CC)`), `DARWIN_LDFLAGS` (`-lpthread -lm`), `DARWIN_COMPILER_OPT` (`-O2`), and `DARWIN_TOOL_OPT` (`-O1`).
-  - Default `NO_CACHE=0` uses BSD `stat`, `shasum -a 256`, and a `realpath -m`-free path check (a `[CACHE HIT]` reuses a prior fixed-point build; cold `make bootstrap` never reads the cache, but on macOS it stores its verified Stage-2 so the next `make compiler` hits; `make all` defaults `NO_RENDER=1`).
+  - `DARWIN_ONE_COMPILE=1` with `BOOTSTRAP_OBJ` accepts the compiler after one compile when it turns the source into
+    `BOOTSTRAP_OBJ` byte for byte and that object links to the compiler that ran, byte for byte. Otherwise all three
+    stages run. The log names the path. The cache keeps such a compiler apart, and only a build with the option uses it.
+    CI sets it on branches and pull requests, never on tags; releases do not set it.
+  - Default `NO_CACHE=0` uses BSD `stat`, `shasum -a 256`, and a `realpath -m`-free path check (a `[CACHE HIT]` reuses a prior fixed-point build; cold `make bootstrap` never reads the cache, but on macOS it stores its verified compiler so the next `make compiler` hits; `make all` defaults `NO_RENDER=1`).
 - **BSD userland & cross-linking:**
   - Without `/proc`, `build/alien` and `build/alien-run` resolve sibling tools from `argv[0]`. Symlink guards allow only root-owned `/tmp -> private/tmp` and `/var -> private/var`; shell helpers auto-select GNU vs BSD flags ([`tests/multi_target/platforms/apple/macos_host_test.aln`](../tests/multi_target/platforms/apple/macos_host_test.aln) verifies them under `bwrap` with [`tests/multi_target/bsd_userland/`](../tests/multi_target/bsd_userland/)).
   - `alien-link` cross-links Linux ELF natively on macOS without GNU coreutils (`--xao-cache`/`--auto-xao` require an explicit Linux target), and also supports `--target aarch64-apple-darwin` (aliases `arm64-darwin`, `macos-arm64`), `--target aarch64-apple-ios` (aliases `arm64-ios`, `arm64-apple-ios`), `--target aarch64-apple-ios-sim` (aliases `arm64-ios-sim`, `arm64-apple-ios-sim`), and `--target x86_64-pc-windows-msvc` (aliases `x86-64-windows`, `x86_64-windows`, `win64`).
@@ -984,7 +988,7 @@ make test-mt
     and bounded pruning.
 - **Render & test scope:** `make render-src` uses a private stamp directory, `sh/rand-hex` uses the OS CSPRNG, the BSD env fallback preserves renderer vars without `env -0`, and [`sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln) needs no GNU `sed`/`stat`.
 - **Native verification:**
-  - `make test-darwin-full` runs a cold bootstrap, checks byte-for-byte Stage-2 == Stage-3 Mach-O parity, runs `make render-src`, then runs every `build/alien-test` phase, P10-MT1 and P11-MT1. Four checks run at once with separate logs; the timer phases 6 and 17 run alone at the end.
+  - `make test-darwin-full` runs a cold bootstrap, checks the byte-for-byte Mach-O fixed point, runs `make render-src`, then runs every `build/alien-test` phase, P10-MT1 and P11-MT1. Four checks run at once with separate logs; the timer phases 6 and 17 run alone at the end.
   - The native runner executes the full source audit and portable subsets of the test stages (AIR verification, runtime/optimizer parity, kqueue actors, types, collections, stdlib, macros), reporting Linux-only fixtures as skips. `make test-mt` is the Apple SDK and multi-target smoke gate.
 - **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/platforms/apple/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
 

@@ -20,6 +20,8 @@ DARWIN_CC ?= $(CC)
 DARWIN_LDFLAGS ?= -lpthread -lm
 DARWIN_COMPILER_OPT ?= -O2
 DARWIN_TOOL_OPT ?= -O1
+# 1 allows the one-compile proof of the compiler (see compiler-stages); it also needs BOOTSTRAP_OBJ.
+DARWIN_ONE_COMPILE ?= 0
 DARWIN_LINK = "$(DARWIN_CC)" -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 DARWIN_OBJ_CLI = --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos $(MACOS_MINOS)
 # tools/cli/xa_compiler_main.aln gives the object-built compiler the `--call <fn>` dispatcher of the Linux ELF runtime.
@@ -324,7 +326,7 @@ build:
 	@mkdir -p build
 
 # An explicit compiler goal checks the cache even when the target is up to date; NO_CACHE=1 re-verifies the fixed point.
-# COMPILER_CACHE_SEED=1 with NO_CACHE=1 still never reads the cache, but stores the verified Stage-2 for later hits.
+# COMPILER_CACHE_SEED=1 with NO_CACHE=1 still never reads the cache, but stores the verified compiler for later hits.
 COMPILER_CACHE_SEED ?= 0
 compiler: build/alien-compiler
 ifneq ($(filter compiler,$(MAKECMDGOALS)),)
@@ -382,20 +384,45 @@ ifdef DARWIN_HOST
 # Native macOS Apple Silicon Stage-1 -> Stage-2 -> Stage-3: each stage compiles build/xa_compiler_all.aln plus the
 # `--call` dispatcher (COMPILER_MAIN) to an arm64 Mach-O object with xa-compile-air-obj-cli and links it with clang;
 # the fixed point is exact Mach-O object identity, stage2.o == stage3.o.
+# One compile is enough when the compiler that ran turns this source into BOOTSTRAP_OBJ byte for byte, and linking that
+# object with the link command of the stages gives the compiler that ran, byte for byte: Stage-2 and Stage-3 would run
+# the same program on the same source again. The file from that link is installed. It has the file name of the compiler
+# that ran, because the code signature holds the name. Without DARWIN_ONE_COMPILE=1, or when anything differs, all three
+# stages run. The log names the path, and a difference also raises a warning on GitHub.
+define darwin-one-compile
+one_compile() { \
+	if [ "$(DARWIN_ONE_COMPILE)" != 1 ] || [ -z "$(BOOTSTRAP_OBJ)" ]; then \
+		echo "[stages] three compiles: the one-compile proof needs DARWIN_ONE_COMPILE=1 and BOOTSTRAP_OBJ"; return 1; \
+	fi; \
+	_bin="$(BOOTSTRAP_BIN)"; _same="$$stages/same/$${_bin##*/}"; _why=; \
+	if ! cmp -- "$(BOOTSTRAP_OBJ)" "$$stages/stage1.o"; then _why="Stage-1 differs from $(BOOTSTRAP_OBJ)"; \
+	elif ! { mkdir -- "$$stages/same" && $(DARWIN_LINK) "$$stages/stage1.o" -o "$$_same" $(DARWIN_LDFLAGS) && cmp -- "$(BOOTSTRAP_BIN)" "$$_same"; }; then \
+		_why="Stage-1 does not link to the bytes of $(BOOTSTRAP_BIN)"; \
+	fi; \
+	if [ -n "$$_why" ]; then \
+		echo "[stages] three compiles: $$_why"; \
+		[ -z "$${GITHUB_ACTIONS:-}" ] || echo "::warning::$$_why, so all three stages of the native compiler run"; return 1; \
+	fi; \
+	echo "[stages] one compile: Stage-1 == $(BOOTSTRAP_OBJ), and it links to the compiler that built it"; }
+endef
+
 define compiler-stages
+$(darwin-one-compile); \
 printf '%s\n' "$<" "$(COMPILER_MAIN)" > "$$stages/compiler.manifest"; \
-comp="$(BOOTSTRAP_BIN)"; \
+comp="$(BOOTSTRAP_BIN)"; one=; \
 for s in 1 2 3; do \
 	"$$comp" $(DARWIN_OBJ_CLI) $(DARWIN_COMPILER_OPT) --aln-manifest "$$stages/compiler.manifest" \
 		--out-obj "$$stages/stage$$s.o" > /dev/null; \
 	echo "[Stage-$$s] $$stages/stage$$s.o ($$(_st_sz "$$stages/stage$$s.o") B, built by $$comp)"; \
+	if [ "$$s" = 1 ] && one_compile; then one=1; mv -- "$$_same" "$$stages/stage2"; break; fi; \
 	if [ "$$s" != 3 ]; then \
 		$(DARWIN_LINK) "$$stages/stage$$s.o" -o "$$stages/stage$$s" $(DARWIN_LDFLAGS); \
 		comp="$$stages/stage$$s"; \
 	fi; \
 done; \
-cmp "$$stages/stage2.o" "$$stages/stage3.o"; \
-if cmp -s "$$stages/stage1.o" "$$stages/stage2.o"; then s12="Stage-1 == Stage-2 == Stage-3"; else s12="Stage-2 == Stage-3"; fi; \
+[ -n "$$one" ] || cmp "$$stages/stage2.o" "$$stages/stage3.o"; \
+if [ -n "$$one" ]; then s12="BOOTSTRAP_OBJ == Stage-1"; \
+elif cmp -s "$$stages/stage1.o" "$$stages/stage2.o"; then s12="Stage-1 == Stage-2 == Stage-3"; else s12="Stage-2 == Stage-3"; fi; \
 fixed_point="Native macOS arm64 fixed point verified ($$s12 Mach-O objects)"
 endef
 
@@ -420,7 +447,7 @@ build/alien-compiler: build/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORC
 		exit 1; \
 	fi
 	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
-	compiler_key() { printf 'compiler-v3\n%s\n%s\n%s\n' "$$platform" "$$1" "$$src_sha" | _sha256; }; \
+	one=; compiler_key() { printf 'compiler-v3%s\n%s\n%s\n%s\n' "$${2:+-one-compile}" "$$platform" "$$1" "$$src_sha" | _sha256; }; \
 	seed_init() { \
 		cache_dir=$$(_rp_m "$$cache_dir") && [ "$$cache_dir" != / ] || return 1; \
 		uid=$$(id -u) || return 1; fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
@@ -433,10 +460,15 @@ build/alien-compiler: build/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORC
 		if [ -z "$$seed" ] && cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then \
 			echo "[CACHE HIT] $@ from $$cache_dir (SHA-256 checked; use NO_CACHE=1 to re-verify the fixed point)"; exit 0; \
 		fi; \
+		if [ -z "$$seed" ] && [ "$(DARWIN_ONE_COMPILE)" = 1 ] && okey=$$(compiler_key "$$b_sha" one) && \
+		   cache_fetch "$$cache_dir/compiler-$$okey" "$@" build/.cached.XXXXXX; then \
+			echo "[CACHE HIT] $@ from $$cache_dir (SHA-256 checked, one-compile proof; DARWIN_ONE_COMPILE=0 asks for all three stages)"; exit 0; \
+		fi; \
 	fi; \
 	staging=$$(mktemp -d build/.bootstrap.XXXXXX); stages="$$staging"; $(compiler-stages); \
+	if [ -n "$$cpath" ] && [ -n "$$one" ]; then ckey=$$(compiler_key "$$b_sha" one) && cpath="$$cache_dir/compiler-$$ckey" || cpath=; fi; \
 	if [ -n "$$cpath" ] && cache_store "$$stages/stage2" "$$cpath" && \
-	   ckey2=$$(compiler_key "$$stored_sha") && [ "$$ckey2" != "$$ckey" ]; then \
+	   ckey2=$$(compiler_key "$$stored_sha" "$$one") && [ "$$ckey2" != "$$ckey" ]; then \
 		cache_store "$$stages/stage2" "$$cache_dir/compiler-$$ckey2" || true; \
 	fi; \
 	if [ -f "$@" ] && [ ! -L "$@" ] && [ -x "$@" ] && cmp -s "$$stages/stage2" "$@"; then \
@@ -975,7 +1007,7 @@ endef
 lanes-sh:
 	@printf '%s\n' $(call sh-quote,$(LANES_SH))
 
-# Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison, so the full alien-test
+# Cold bootstrap includes an uncached byte-for-byte Mach-O fixed-point proof (see compiler-stages), so the full alien-test
 # run (which includes Phase 0) passes --skip-bootstrap.
 # Four checks run at the same time. Phase 1 compiles the whole compiler with its self-tests: it starts with a long
 # single-core part that needs little memory, and the other three checks are short and small, so they fit beside it.
@@ -5795,7 +5827,7 @@ ifdef DARWIN_HOST
 # `build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin -O2 --aln-manifest <m> --out-obj
 # stage1_macos.o`, where <m> lists build/xa_compiler_all.aln and tools/cli/xa_compiler_main.aln) or, without it, compiled
 # by the C Stage-0 VM (tools/bootstrap/stage0_vm.c built with Apple clang); `make compiler` then self-hosts it to the
-# Mach-O fixed point. That uncached build still stores its verified Stage-2, so a later `make compiler` is a cache hit.
+# Mach-O fixed point. That uncached build still stores its verified compiler, so a later `make compiler` is a cache hit.
 BOOTSTRAP_OBJ ?=
 bootstrap: build build/xa_compiler_all.aln $(COMPILER_MAIN)
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
