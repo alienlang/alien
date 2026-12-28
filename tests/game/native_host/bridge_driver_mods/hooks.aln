@@ -1,0 +1,51 @@
+;;; tests/game/native_host/bridge_driver_mods/hooks.aln -- C allocation and thread hooks with failure injection.
+
+(module bridge_driver_mods.hooks
+  (export hook-calloc hook-free hook-mutex-init hook-mutex-destroy hook-cond-init hook-cond-destroy hook-create hook-join arm! disarm!)
+  (import nh_trace :as nt)
+  (import bridge_driver_mods.core :only (w-armed w-fail w-live w-join w-sizes))
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c m-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
+  (extern-c m-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c c-init "pthread_cond_init" ((c c-ptr) (a c-ptr)) -> i32)
+  (extern-c c-destroy "pthread_cond_destroy" ((c c-ptr)) -> i32)
+  (extern-c t-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+  (extern-c t-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+
+  ;; Count one start step. True when it is the one that must fail.
+  (def- fails () -> bool !ffi
+    (and (fx= (nt/nh-get (w-armed)) 1) (fx> (nt/nh-get (w-fail)) 0) (fx= (nt/nh-set! (w-fail) (fx- (nt/nh-get (w-fail)) 1)) 0)))
+
+  ;; Count objects that were made or released while the hooks are armed.
+  (def- live! ((n i64)) -> i64 !ffi (if (fx= (nt/nh-get (w-armed)) 1) (nt/nh-set! (w-live) (fx+ (nt/nh-get (w-live)) n)) 0))
+
+  ;; The bridge allocates less than 1,000 bytes at a time, so 32 bits hold both sizes.
+  (def hook-calloc ((n i64) (size i64)) -> int !ffi
+    (if (fails) 0
+      (progn
+        (live! 1)
+        (nt/nh-set! (w-sizes) (fxmod (fx+ (fx* (nt/nh-get (w-sizes)) 1000) (fx* n size)) 1000000000000))
+        (c-calloc n size))))
+  (def hook-free ((p int)) -> i64 !ffi (progn (if (= p 0) 0 (live! -1)) (c-free p) 0))
+  (def hook-mutex-init ((m int) (a int)) -> i64 !ffi (if (fails) 12 (progn (live! 1) (m-init m a))))
+  (def hook-mutex-destroy ((m int)) -> i64 !ffi (progn (live! -1) (m-destroy m)))
+  (def hook-cond-init ((c int) (a int)) -> i64 !ffi (if (fails) 12 (progn (live! 1) (c-init c a))))
+  (def hook-cond-destroy ((c int)) -> i64 !ffi (progn (live! -1) (c-destroy c)))
+  (def hook-create ((th int) (a int) (fn int) (arg int)) -> i64 !ffi (if (fails) 11 (t-create th a fn arg)))
+  (def hook-join ((th int) (out int)) -> i64 !ffi
+    (if (fx= (nt/nh-get (w-join)) 1) (progn (nt/nh-set! (w-join) 0) 3) (t-join th out)))
+
+  (export-c "h_calloc" hook-calloc ((n u32) (size u32)) -> c-ptr)
+  (export-c "h_free" hook-free ((p c-ptr)) -> void)
+  (export-c "h_pthread_mutex_init" hook-mutex-init ((m c-ptr) (a c-ptr)) -> i32)
+  (export-c "h_pthread_mutex_destroy" hook-mutex-destroy ((m c-ptr)) -> i32)
+  (export-c "h_pthread_cond_init" hook-cond-init ((c c-ptr) (a c-ptr)) -> i32)
+  (export-c "h_pthread_cond_destroy" hook-cond-destroy ((c c-ptr)) -> i32)
+  (export-c "h_pthread_create" hook-create ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+  (export-c "h_pthread_join" hook-join ((th u64) (out c-ptr)) -> i32)
+
+  ;; Start to count with nothing live. The nth step of a start fails; 0 fails none.
+  (def arm! ((n i64)) -> i64 !ffi (progn (nt/nh-set! (w-live) 0) (nt/nh-set! (w-fail) n) (nt/nh-set! (w-armed) 1)))
+  (def disarm! () -> i64 !ffi (nt/nh-set! (w-armed) 0))
+)

@@ -1,0 +1,83 @@
+;;; tests/game/native_host/bridge_driver_mods/frame_checks.aln -- Argument, viewport, step, override, and frame equivalence checks.
+
+(module bridge_driver_mods.frame_checks
+  (export check-arguments check-frames)
+  (import nh_trace :as nt)
+  (import bridge_driver_mods.core :only (hyperion aether sentinel cap must must-be in-p ovr-p))
+  (import bridge_driver_mods.callers :only (start-callers join-callers))
+  (extern-c b-open "ag_bridge_open" ((mu-size i32) (cv-size i32)) -> c-ptr)
+  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+  (extern-c b-init "ag_bridge_init" ((q c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
+  (extern-c b-step "ag_bridge_step" ((q c-ptr) (p c-ptr) (n i32) (dt i32)) -> i32)
+  (extern-c b-ovr "ag_bridge_step_ovr" ((q c-ptr) (p c-ptr) (n i32) (o c-ptr) (m i32) (dt i32)) -> i32)
+  (extern-c b-render "ag_bridge_render" ((q c-ptr) (p c-ptr) (n i32)) -> i32)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Bad sizes, NULL queues and buffers, and every length limit.
+  (def check-arguments ((q int) (a int)) -> i64 !ffi
+    (let ((in (in-p)) (o (ovr-p)))
+      (must (and (= (b-open 0 128) 0) (= (b-open -1 128) 0) (= (b-open 128 0) 0) (= (b-open 128 -1) 0)) "open with a bad size")
+      (must-be "NULL queue"
+        (list (b-init 0 (aether) 360 640) (b-close 0) (b-step 0 in 64 16667) (b-ovr 0 in 64 o 528 16667) (b-render 0 a (cap)))
+        (list -3 -2 -3 -3 -3))
+      ;; No game runs yet, so a length that the bridge lets through returns -3.
+      (must-be "lengths before init"
+        (list (b-render q a (cap)) (b-step q in 128 16667) (b-step q in 0 16667) (b-step q 0 0 16667) (b-render q 0 0)
+              (b-step q in -1 16667) (b-step q in 129 16667) (b-step q 0 64 16667) (b-ovr q 0 64 o 528 16667)
+              (b-ovr q in 63 o 528 16667) (b-ovr q in 129 o 528 16667) (b-render q 0 1) (b-render q a -1))
+        (list -3 -3 -3 -3 -3 -2 -2 -2 -2 -2 -2 -2 -2))
+      ;; The game wants exactly 64 bytes plus 16 for each touch.
+      (must-be "input without touches"
+        (list (b-init q (hyperion) 360 640) (b-step q in 64 16667) (b-step q in 65 16667) (b-step q in 128 16667)
+              (b-ovr q in 65 o 528 16667))
+        (list 0 1 -2 -2 -2))
+      (nt/nh-w32! in 40 4)
+      (must-be "input with touches" (list (b-step q in 128 16667) (b-ovr q in 128 o 528 16667)) (list 1 1))
+      (nt/nh-w32! in 40 0)
+      (must-be "no override" (list (b-ovr q in 64 0 528 16667) (b-ovr q in 64 o -1 16667) (b-ovr q in 64 o 2321 16667)) (list 1 1 1))
+      (ffi-write-u8 a 0 119)
+      (must-be "short buffer" (list (b-render q a 0) (b-render q 0 0) (b-render q a 1) (ffi-read-u8 a 0)) (list -6 -6 -6 119))))
+
+  ;; Take n steps with an override of ovr bytes, or none for 0.
+  (def- steps ((q int) (n i64) (ovr i64) (dt i64)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (progn
+        (must-be "step" (list (if (fx= ovr 0) (b-step q (in-p) 64 dt) (b-ovr q (in-p) 64 (ovr-p) ovr dt))) (list 1))
+        (steps q (fx- n 1) ovr dt))))
+
+  ;; Render a new game after four steps. Returns the frame's length.
+  (def- frame ((q int) (dt i64) (ovr i64) (out int)) -> i64 !ffi
+    (must-be "init" (list (b-init q (aether) 360 640)) (list 0))
+    (steps q 4 ovr dt)
+    (let ((n (b-render q out (cap)))) (must (fx>= n 40) "render") n))
+
+  ;; Compare two new games by their frames.
+  (def- same ((q int) (a int) (b int) (dt1 i64) (ovr1 i64) (dt2 i64) (ovr2 i64)) -> bool !ffi
+    (let ((n (frame q dt1 ovr1 a)) (m (frame q dt2 ovr2 b))) (and (fx= n m) (fx= (c-memcmp a b n) 0))))
+
+  ;; The largest override holds 64 parameters, 16 spawns and 32 effects in 2,320 bytes. The game gets all of them: it
+  ;; refuses a frame whose last double is not finite. A longer override counts as none.
+  (def- check-full-override ((q int) (a int) (b int)) -> i64 !ffi
+    (let ((o (ovr-p)))
+      (nt/nh-w32! o 12 2097168)
+      (must (not (same q a b 16667 2320 16667 0)) "override of 2320 bytes is ignored")
+      (must (same q a b 16667 2321 16667 0) "override of 2321 bytes is used")
+      (nt/nh-w32! o 2316 2146435072)
+      (must-be "last byte of the override" (list (b-ovr q (in-p) 64 o 2320 16667)) (list -2))
+      (nt/nh-w32! o 2316 0)
+      (nt/nh-w32! o 12 0)))
+
+  ;; The viewport, step and override reach the game. Then four callers share the queue.
+  (def check-frames ((q int) (a int) (b int)) -> i64 !ffi
+    (must-be "viewport of a new game"
+      (list (b-init q (hyperion) 360 640) (if (fx>= (b-render q a (cap)) 40) 1 0) (ffi-read-u32 a 16) (ffi-read-u32 a 20))
+      (list 0 1 360 640))
+    (must (same q a b 16667 0 16667 0) "equal games differ")
+    (must (not (same q a b 16667 0 33333 0)) "step is ignored")
+    (must (not (same q a b 16667 0 16667 528)) "override is ignored")
+    (must (not (same q a b 33333 528 16667 528)) "step is ignored with an override")
+    (check-full-override q a b)
+    (must-be "init" (list (b-init q (sentinel) 360 640)) (list 0))
+    (start-callers 0 4 q 16)
+    (join-callers 0 4 16 nil))
+)

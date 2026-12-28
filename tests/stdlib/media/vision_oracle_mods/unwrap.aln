@@ -1,0 +1,40 @@
+;;; tests/stdlib/media/vision_oracle_mods/unwrap.aln -- Result unwrappers and Python lookup for the vision oracle.
+
+(module vision_oracle_mods.unwrap
+  (export ok-gray ok-f64v ok-sobel ok-cc ok-corners ok-i64 find-python)
+  (import result :as res)
+  (import sh :as sh)
+  (import vision.vision :as vis)
+
+  ;; Unwraps Ok GrayImg or raises.
+  (def ok-gray ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok f64-vec or raises.
+  (def ok-f64v ((r (res/Result f64-vec str)) (msg str)) -> f64-vec
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok SobelResult or raises.
+  (def ok-sobel ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok CcResult or raises.
+  (def ok-cc ((r (res/Result vis/CcResult str)) (msg str)) -> vis/CcResult
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok (vec Corner) or raises.
+  (def ok-corners ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner)
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok i64 or raises.
+  (def ok-i64 ((r (res/Result i64 str)) (msg str)) -> i64
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+  ;; Locates Python interpreter preferring ALIEN_PYTHON_BIN, else /usr/bin/python3 or python3 on PATH.
+  (def find-python () -> (? str) (!fs-ro !exec)
+    (let ((env (sh/getenv "ALIEN_PYTHON_BIN")))
+      (cond
+        ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
+        ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+        (t (sh/which "python3")))))
+)

@@ -1,0 +1,25 @@
+;;; tests/game/agmp_auditor_mods/support.aln -- Shared checks, audit JSON, and expression builders.
+
+(module agmp_auditor_mods.support
+  (export chk audits-json nest-sin rep-s)
+  (import sjson :as j)
+  ;; Fail loudly when an assertion fails.
+  (def chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "FAIL: " msg))))
+
+  ;; Build JSON string array of hex blobs for auditRawWasm.
+  (def audits-json ((xs (list (vec any))) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb ",")))
+             (hex (at (car xs) 1)))
+        (audits-json (cdr xs) nil (strbuf-push-str! s1 (j/encode hex))))))
+
+  ;; Build repeated nested "(sin ...)" expression of depth d around "(tel 0)".
+  (def nest-sin ((d i64) (i i64) (acc str)) -> str
+    (if (fx>= i d) acc (nest-sin d (fx+ i 1) (cat "(sin " acc ")"))))
+
+  ;; Repeat string s n times.
+  (def rep-s ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-s s (fx- n 1) (strbuf-push-str! sb s))))
+)

@@ -1,0 +1,48 @@
+;;; tests/media/r5_simd/jpeg_rows_mods/neon_rows.aln -- Wave M1F NEON JPEG row parity.
+
+(module r5_simd.jpeg_rows_mods.neon_rows
+  (export test-m1f-jpeg-neon-parity)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (chk chk-err chk-canary))
+
+  ;; Verifies Wave M1F AArch64 NEON JPEG decode: ybase+uzp2 BT.601 corners, wrap-free prog_safe, prog strip IDCT, and prog AC/DC rollback!
+  (def test-m1f-jpeg-neon-parity () -> str (!io)
+    ;; 1) flt=9 bpp=3/4 & flt=10 bpp=3 extreme BT.601 corners (0/1/127/128/254/255) verifying exact uzp2.8h parity.
+    (let* ((w 36)
+           (y0 (u8-vec-fill (u8-vec-fill (u8-vec-make w 0) 0 12 255) 12 12 128))
+           (c0 (u8-vec-fill (u8-vec-fill (u8-vec-make (fxshl w 1) 0) 0 18 255) 36 18 255))
+           (r9a (u8-vec-png-unfilter-row 9 3 (u8-vec-make (fx* w 3) 0) 0 y0 0 c0 0 w))
+           (r9b (u8-vec-png-unfilter-row 9 4 (u8-vec-make (fx* w 4) 0) 0 y0 0 c0 0 w))
+           ;; 2) flt=19 mode=5 wrap-free prog_safe: exact -1024/+1023 pass, -1025/+1024/-32768*255 fail, DC-only skipped!
+           (q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+           (q255 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 255))
+           (b-ok (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 256 0) 2 1023) 124 (fxand -1024 65535)))
+           (b-hi (u8-vec-set-u16 (u8-vec-make 128 0) 4 1024))
+           (b-lo (u8-vec-set-u16 (u8-vec-make 128 0) 6 (fxand -1025 65535)))
+           (b-wr (u8-vec-set-u16 (u8-vec-make 128 0) 2 32768))
+           (s-ok (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-ok 0 q1 0 2))
+           (s-hi (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-hi 0 q1 0 1))
+           (s-lo (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-lo 0 q1 0 1))
+           (s-wr (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-wr 0 q255 0 1))
+           (hw-p (not (fx= (u8-vec-ref s-ok 0) 0)))
+           ;; 3) flt=19 mode=2 progressive strip IDCT on 2x1 blocks (block 0 full AC + block 1 DC-only).
+           ((c-id !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 256 0) 0 120) 2 (fxand -300 65535)) 128 50))
+           (c-id2 (u8-vec-set-u16 (u8-vec-set-u16 c-id 14 250) 126 (fxand -90 65535)))
+           (p-id (u8-vec-png-unfilter-row 19 2 (u8-vec-make 128 0) 2 c-id2 0 q1 0 1))
+           ;; 4) flt=19 mode=1 AC Refine rollback on truncated stream restores 128B block verbatim!
+           ((ac-st0 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 320 0) 2 4) 4 (fxand -8 65535)))
+           (prm (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 2 24) (fxshl 2 40))))))
+           ((ac-st1 !u8-vec) (simd/put-i64-le! (simd/put-i64-le! (simd/put-i64-le! ac-st0 256 0) 288 2) 296 1))
+           ((ac-st2 !u8-vec) (simd/put-i64-le! ac-st1 304 prm))
+           (ac-rb (u8-vec-png-unfilter-row 19 1 ac-st2 256 "" 0 (u8-vec-make 4608 0) 0 0)))
+      (if hw-p
+        (let ((pdig (sha256 (simd/u8->str p-id))))
+          (chk (fx= (u8-vec-ref s-ok 0) 1) "m1f prog_safe -1024/+1023 pass")
+          (chk (fx= (u8-vec-ref s-hi 0) 2) "m1f prog_safe +1024 fail")
+          (chk (fx= (u8-vec-ref s-lo 0) 2) "m1f prog_safe -1025 fail")
+          (chk (fx= (u8-vec-ref s-wr 0) 2) "m1f prog_safe -32768*255 wrap-free fail")
+          (chk (and (fx= (u8-vec-ref ac-rb 312) 2) (fx= (u8-vec-u16-at ac-rb 2) 4)
+                    (fx= (u8-vec-u16-at ac-rb 4) (fxand -8 65535))) "m1f prog_ac refine rollback exact")
+          (print (cat "R5_M1F_JPEG hw=1 " (simd/to-hex-loop pdig 0 (len pdig) (strbuf-new 64)))))
+        (print "R5_M1F_JPEG hw=0 (portable fallback)"))
+      (sha256 (cat (simd/u8->str r9a) (simd/u8->str r9b))))))
