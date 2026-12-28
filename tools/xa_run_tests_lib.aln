@@ -1622,7 +1622,16 @@
       "tests/stdlib/media/dsp_hostile_mods/regressions_core.aln"
       "tests/stdlib/media/dsp_hostile_mods/regressions_parity.aln"
       "tests/stdlib/media/dsp_hostile_mods/regressions_review.aln"
-      "tests/stdlib/media/dsp_hostile_mods/regressions_wasm.aln"))
+      "tests/stdlib/media/dsp_hostile_mods/regressions_wasm.aln"
+      "tests/media/exif/preview_mods/geometry_and_budgets_budgets.aln"
+      "tests/media/exif/preview_mods/geometry_and_budgets_geometry.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/records_and_shards_hufftbl.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/records_and_shards_shards.aln"
+      "tests/media/w5_camera/cases_b_mods/oracles_filter.aln"
+      "tests/media/w5_camera/cases_b_mods/oracles_resize.aln"
+      "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_entry.aln"
+      "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_ftransform.aln"
+      "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_geom.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
