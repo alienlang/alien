@@ -109,14 +109,15 @@
            (let ((send (fx+ sub slen)))
              (if (fx> ngrp (fxd (fx- send (fx+ sub 16)) 12)) 0 send)))))))
 
-  ;; Selects the highest-priority valid Unicode cmap subtable -> packed `fmt | (off << 4) | (end << 32)` (0 if none).
+  ;; Selects the first valid cmap at the highest priority, packed as fmt | (off << 4) | (end << 32).
   (def- pick-cmap-loop ((data str) (cmap-off i64) (cmap-end i64) (i i64) (n i64) (best-prio i64) (best i64)) -> i64
-    (if (fx>= i n) best
+    (if (or (fx>= i n) (fx= best-prio 5)) best
       (let* ((rec (fx+ (fx+ cmap-off 4) (fxshl i 3))) (pid (u16b data rec))
-             (eid (u16b data (fx+ rec 2))) (rel (u32b data (fx+ rec 4))))
-        (if (or (not (or (fx= pid 0) (fx= pid 3))) (fx> rel (fx- cmap-end cmap-off)) (fx> (fx+ (fx+ cmap-off rel) 2) cmap-end))
+             (sub (if (or (fx= pid 0) (fx= pid 3)) (fx+ cmap-off (u32b data (fx+ rec 4))) cmap-end)))
+        (if (fx> (fx+ sub 2) cmap-end)
           (pick-cmap-loop data cmap-off cmap-end (fx+ i 1) n best-prio best)
-          (let* ((sub (fx+ cmap-off rel)) (fmt (u16b data sub))
+          (let* ((fmt (u16b data sub))
+                 (eid (u16b data (fx+ rec 2)))
                  (prio (cond ((fx= fmt 12) (if (or (and (fx= pid 3) (fx= eid 10)) (and (fx= pid 0) (fx= eid 4))) 5 4))
                              ((fx= fmt 4) (if (or (and (fx= pid 3) (fx= eid 1)) (and (fx= pid 0) (fx= eid 3))) 3 2)) (t 0)))
                  (send (if (fx> prio best-prio) (valid-cmap-end data fmt sub cmap-end) 0)))

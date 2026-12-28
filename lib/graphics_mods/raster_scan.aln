@@ -180,32 +180,25 @@
     (let ((n (fxshr (u8-vec-len src) 2)))
       (u8-to-px32-loop src 0 n (i32-vec-make n 0))))
 
-  ;; Doubles a byte pattern string k times to build a bulk copy tile.
-  (def- double-str ((s str) (k i64)) -> str
-    (if (fx<= k 0) s (double-str (cat s s) (fx- k 1))))
+  ;; Copies the initialized prefix in place, keeping the source tile within 64 KiB.
+  (def- clear-repeat! ((buf !u8-vec) (off i64) (n i64)) -> !u8-vec
+    (if (fx>= off n) buf
+      (let* ((tile (if (fx< off 65536) off 65536))
+             (rem (fx- n off))
+             (count (if (fx< rem tile) rem tile)))
+        (clear-repeat! (u8-vec-copy buf off buf 0 count) (fx+ off count) n))))
 
-  ;; Copies 64 KiB RGBA tile into affine buf via native memcpy (u8-vec-copy-str).
-  (def- clear-bulk-loop ((buf !u8-vec) (off i64) (n i64) (tile str) (tlen i64)) -> !u8-vec
-    (cond
-      ((fx>= off n) buf)
-      ((fx<= (fx+ off tlen) n)
-       (clear-bulk-loop (u8-vec-copy-str buf off tile) (fx+ off tlen) n tile tlen))
-      (t (u8-vec-copy-str buf off (sub tile 0 (fx- n off))))))
+  ;; Writes a partial RGBA pixel when the buffer is shorter than a packed word.
+  (def- clear-partial! ((buf !u8-vec) (word i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) buf
+      (clear-partial! (u8-vec-set buf i (fxand word 255)) (fxshr word 8) (fx+ i 1) n)))
 
-  ;; Clears an affine RGBA u8-vec buffer to color c via single memset or 64 KiB memcpy tiling.
+  ;; Clears RGBA pixels using a same-byte fill or copies of one packed pixel.
   (def raster-clear-buf ((buf !u8-vec) (c Color)) -> !u8-vec
-    (let ((r (clamp-u8 (color-r c))) (g (clamp-u8 (color-g c)))
-          (b (clamp-u8 (color-b c))) (a (clamp-u8 (color-a c)))
-          (n (u8-vec-len buf)))
-      (if (and (fx= r g) (fx= g b) (fx= b a))
-        (u8-vec-make n r)
-        (let* (((sb !strbuf) (strbuf-new 4))
-               ((sb !strbuf) (strbuf-push-byte! sb r))
-               ((sb !strbuf) (strbuf-push-byte! sb g))
-               ((sb !strbuf) (strbuf-push-byte! sb b))
-               ((sb !strbuf) (strbuf-push-byte! sb a))
-               (tile (double-str (strbuf-to-str sb) 14)))
-          (clear-bulk-loop buf 0 n tile 65536)))))
+    (let* ((word (pack-lut-word c)) (r (fxand word 255)) (n (u8-vec-len buf)))
+      (cond ((fx= word (fx* r 16843009)) (u8-vec-make n r))
+            ((fx< n 4) (clear-partial! buf word 0 n))
+            (t (clear-repeat! (u8-vec-set-u32 buf 0 word) 4 n)))))
 
   ;; Packs clamped RGBA channels into an unsigned 32-bit LUT word: bits [0..7]=r, [8..15]=g, [16..23]=b, [24..31]=a.
   (def- pack-lut-word ((c Color)) -> i64
@@ -1885,18 +1878,19 @@
         (fill-ops-loop! use-ops (OpSkip) 0 nil px (f64-vec-make dneed 0.0) (i64-vec-make 8 0)
                         (m/init-iota! (f64-vec-make 256 0.0) 0 256) w h dst-opq))))
 
-  ;; Rasterizes packed Edges into affine packed RGBA !i32-vec with exact analytic AA, fill-rule, and Paint.
+  ;; Renders a prepared single fill, allocating radial scratch only for an active radial paint.
+  (def- fill-single! ((px !i32-vec) (w i64) (h i64) (work OpWork)) -> !i32-vec
+    (let ((iota (match work ((OpRadial _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) (m/init-iota! (f64-vec-make 256 0.0) 0 256))
+                           (_ (f64-vec-make 0 0.0)))))
+      (fill-ops-loop! nil work (op-work-by0 work) nil px (f64-vec-make 0 0.0) (i64-vec-make 8 0) iota w h nil)))
+
+  ;; Rasterizes packed edges with analytic AA, keeping extreme widths on the tiled route.
   (def px32-fill-edges ((px !i32-vec) (w i64) (h i64) (clip ClipRect)
                         (ed rp/Edges) (fill-rule sym) (paint Paint)) -> !i32-vec
     (cond
       ((or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (i32-vec-len px) h))) px)
-      ((fx> w 33554429)
-       (px32-fill-ops px w h (list (make-fillop ed fill-rule paint clip))))
-      (t
-       (let* ((w1 (prepare-op w h clip ed fill-rule paint))
-              (is-rad (match paint ((PaintRadial _ _ _ _ _ _ _) t) ((PaintRadialLut _ _ _ _ _ _ _) t) (_ nil)))
-              (iota (if is-rad (m/init-iota! (f64-vec-make 256 0.0) 0 256) (f64-vec-make 0 0.0))))
-         (fill-ops-loop! nil w1 (op-work-by0 w1) nil px (f64-vec-make 0 0.0) (i64-vec-make 8 0) iota w h nil)))))
+      ((fx> w 33554429) (px32-fill-ops px w h (list (make-fillop ed fill-rule paint clip))))
+      (t (fill-single! px w h (prepare-op w h clip ed fill-rule paint)))))
 
   ;; Converts packed RGBA i32-vec into an affine !u8-vec via L2-hot 64 KiB bulk copies (safe past 64 MiB string cap).
   (def- px32-to-u8-chunk-mut ((px i32-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
@@ -1908,17 +1902,19 @@
              ((dst !u8-vec) (u8-vec-copy-str dst (fxshl i 2) s)))
         (px32-to-u8-chunk-mut px (fx+ i cnt) n dst))))
 
-  ;; Rasterizes packed Edges into an affine RGBA !u8-vec buffer, reusing it when there are no trailing bytes.
+  ;; Rasterizes packed edges in place, skipping conversion when an aligned buffer has no drawable pixels.
   (def raster-fill-edges-buf ((buf !u8-vec) (w i64) (h i64) (clip ClipRect)
                               (ed rp/Edges) (fill-rule sym) (paint Paint)) -> !u8-vec
-    (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (fxshr (u8-vec-len buf) 2) h)))
-      buf
-      (let* ((len (u8-vec-len buf))
-             (n (fxshr len 2))
-             ((px !i32-vec) (u8-to-px32-loop buf 0 n (i32-vec-make n 0)))
-             ((px !i32-vec) (px32-fill-edges px w h clip ed fill-rule paint))
-             ((dst !u8-vec) (if (fx= (fxand len 3) 0) buf (u8-vec-make (fxshl n 2) 0))))
-        (px32-to-u8-chunk-mut px 0 n dst))))
+    (let* ((len (u8-vec-len buf)) (n (fxshr len 2)) (aligned (fx= (fxand len 3) 0)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ n h))) buf
+        (let* ((wide (fx> w 33554429)) (work (if wide (OpSkip) (prepare-op w h clip ed fill-rule paint))))
+          (if (and aligned (not wide) (match work ((OpSkip) t) (_ nil))) buf
+            (let* (((px !i32-vec) (u8-to-px32-loop buf 0 n (i32-vec-make n 0)))
+                   ((px !i32-vec) (if wide
+                                      (px32-fill-ops px w h (list (make-fillop ed fill-rule paint clip)))
+                                      (fill-single! px w h work)))
+                   ((dst !u8-vec) (if aligned buf (u8-vec-make (fxshl n 2) 0))))
+              (px32-to-u8-chunk-mut px 0 n dst)))))))
 
   ;; Steps linear gradient t0 by k exact additions of dtdy (0-ULP sequential strip-offset parity).
   (def- step-lin-t0 ((t0 f64) (dtdy f64) (k i64)) -> f64 (if (fx<= k 0) t0 (step-lin-t0 (f64+ t0 dtdy) dtdy (fx- k 1))))
