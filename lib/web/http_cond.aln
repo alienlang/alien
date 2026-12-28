@@ -186,7 +186,7 @@
 
   ;; Add the lowercase form of every name to seen.
   (def- lower-set ((names (list str)) (seen (map str bool))) -> (map str bool)
-    (if (null names) seen (lower-set (cdr names) (put seen (wt/ascii-lower (car names)) t))))
+    (if (null names) seen (lower-set (cdr names) (put seen (bytes-ascii-downcase (car names)) t))))
 
   ;; Preserve first spelling and order of Vary tokens, with star subsuming the list. The first 8 tokens are compared
   ;; directly (left counts down); later ones use the seen map, so a hostile list never costs a quadratic scan.
@@ -194,9 +194,9 @@
     (if (null xs) (reverse acc)
       (let ((s (wt/trim-ows (car xs))))
         (cond ((equal s "*") (list "*"))
-              ((or (equal s "") (if (fx> left 0) (name-in-p s acc) (has seen (wt/ascii-lower s)))) (vary-unique (cdr xs) left seen acc))
+              ((or (equal s "") (if (fx> left 0) (name-in-p s acc) (has seen (bytes-ascii-downcase s)))) (vary-unique (cdr xs) left seen acc))
               ((fx> left 1) (vary-unique (cdr xs) (fx- left 1) seen (cons s acc)))
-              (t (let ((acc1 (cons s acc))) (vary-unique (cdr xs) 0 (if (fx> left 0) (lower-set acc1 seen) (put seen (wt/ascii-lower s) t)) acc1)))))))
+              (t (let ((acc1 (cons s acc))) (vary-unique (cdr xs) 0 (if (fx> left 0) (lower-set acc1 seen) (put seen (bytes-ascii-downcase s) t)) acc1)))))))
 
   ;; Read canonical Vary tokens across all field lines.
   (def vary-tokens ((headers (list (pair str str)))) -> (list str)

@@ -96,12 +96,18 @@
            (equal (hc/headers-drop hs (list "etag" "e{ag" "vary")) (list (cons "etag@" "2") (cons "e[ag" "3")))
            (hc/has-field-in-p hs (list "range" "vary")) (not (hc/has-field-in-p hs (list "range" "var"))) (not (hc/has-field-in-p nil (list "vary")))))
          (chk "Vary dedup of 7, 8, 9 and 40 names" (and (vary-dedup-ok-p 7) (vary-dedup-ok-p 8) (vary-dedup-ok-p 9) (vary-dedup-ok-p 40)))
+         (chk "Vary dedup with upper case first" (and (vary-dedup-up-ok-p 8) (vary-dedup-up-ok-p 9) (vary-dedup-up-ok-p 40)))
          (chk "late star absorbs a long Vary list" (equal (hc/vary-merge (list (cons "vary" (vary-names 0 20 nil ""))) (list "*")) (list (cons "Vary" "*")))))))
 
 ;; n names followed by the same names in the other case keep the first spelling of each.
 (def- vary-dedup-ok-p ((n i64)) -> bool
   (let ((lo (vary-names 0 n nil "")))
     (equal (hc/vary-merge (list (cons "vary" lo) (cons "VARY" (vary-names 0 n t ""))) (list "h0" (cat "H" (str (fx- n 1))))) (list (cons "Vary" lo)))))
+
+;; The same with the upper-case spelling first, so the names the seen map stores must be folded too.
+(def- vary-dedup-up-ok-p ((n i64)) -> bool
+  (let ((up (vary-names 0 n t "")))
+    (equal (hc/vary-merge (list (cons "VARY" up) (cons "vary" (vary-names 0 n nil ""))) (list "H0" (cat "h" (str (fx- n 1))))) (list (cons "Vary" up)))))
 
 ;; Cached envelopes keep ordinary fields, drop every stripped or Connection-nominated field, and refuse cookies.
 (def- test-envelope-fields () -> bool

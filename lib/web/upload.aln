@@ -137,7 +137,7 @@
         (err-400 (cat "multipart: unterminated quoted-string in " hdr " parameter"))
         (let* ((seg (wt/trim-ows (sub s pos end)))
                (eq0 (bytes-find-byte seg 0 61))
-               (k (if (fx> eq0 0) (wt/ascii-lower (wt/trim-ows (sub seg 0 eq0))) "")))
+               (k (if (fx> eq0 0) (bytes-ascii-downcase (wt/trim-ows (sub seg 0 eq0))) "")))
           (cond
             ((fx= (len seg) 0) (res/Ok (cons end nil)))
             ((not (wt/valid-header-name-p k)) (err-400 (cat "multipart: malformed " hdr " parameter")))
@@ -164,7 +164,7 @@
     (let* ((n (len content-type))
            (semi0 (bytes-find-byte content-type 0 59))
            (mt-end (if (fx< semi0 0) n semi0))
-           (mt (wt/ascii-lower (wt/trim-ows (sub content-type 0 mt-end)))))
+           (mt (bytes-ascii-downcase (wt/trim-ows (sub content-type 0 mt-end)))))
       (cond
         ((not (equal mt "multipart/form-data"))
          (err-400 "multipart: Content-Type must be multipart/form-data"))
@@ -254,7 +254,7 @@
     (let* ((dot (bytes-find-byte s 0 46))
            (e (strip-trailing-sp s (if (fx< dot 0) (len s) dot))))
       (and (fx<= e 7)
-           (let ((stem (wt/ascii-lower (sub s 0 e))))
+           (let ((stem (bytes-ascii-downcase (sub s 0 e))))
              (or (equal stem "con") (equal stem "prn") (equal stem "aux") (equal stem "nul")
                  (equal stem "conin$") (equal stem "conout$") (equal stem "clock$")
                  (and (or (string-eq-at stem 0 "com") (string-eq-at stem 0 "lpt"))
@@ -295,13 +295,13 @@
   ;; Extract bare lowercase media type (before any ';' parameter) from a Content-Type value.
   (def- base-media-type ((ct str)) -> str
     (let ((semi0 (bytes-find-byte ct 0 59)))
-      (wt/ascii-lower (wt/trim-ows (if (fx< semi0 0) ct (sub ct 0 semi0))))))
+      (bytes-ascii-downcase (wt/trim-ows (if (fx< semi0 0) ct (sub ct 0 semi0))))))
 
   ;; True iff mt appears in the lowercase content-type allowlist xs.
   (def- ct-allowed-loop ((mt str) (xs (list str))) -> bool
     (cond
       ((null xs) nil)
-      ((equal (wt/ascii-lower (car xs)) mt) t)
+      ((equal (bytes-ascii-downcase (car xs)) mt) t)
       (t (ct-allowed-loop mt (cdr xs)))))
 
   ;; True iff ct satisfies cfg's allowed-content-types (empty allowlist permits all valid media types).
@@ -341,7 +341,7 @@
     (let* ((n (len val))
            (semi0 (bytes-find-byte val 0 59))
            (d-end (if (fx< semi0 0) n semi0))
-           (disp (wt/ascii-lower (wt/trim-ows (sub val 0 d-end)))))
+           (disp (bytes-ascii-downcase (wt/trim-ows (sub val 0 d-end)))))
       (cond
         ((not (equal disp "form-data"))
          (err-400 "multipart: Content-Disposition must be form-data"))
@@ -378,7 +378,7 @@
               ((not (wt/valid-header-val-p (sub line (fx+ col 1) (len line))))
                (err-400 "multipart: control byte in part header value"))
               (t
-               (let ((hk (wt/ascii-lower raw-hk))
+               (let ((hk (bytes-ascii-downcase raw-hk))
                     (hv (wt/trim-ows (sub line (fx+ col 1) (len line)))))
                 (cond
                   ((equal hk "content-disposition")

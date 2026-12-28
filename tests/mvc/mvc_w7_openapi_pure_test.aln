@@ -82,6 +82,9 @@
     (check "normalization and deterministic bytes" (and (equal j (must (api/mvc-openapi-render "json" c)))
       (has-p j "\"text/html\":{") (has-p j "\"application/problem+json\":{")
       (equal (oa/oa-media-normalize "\tText/HTML ; charset=utf-8") "text/html")
+      (oa/oa-success-valid-p "GET" 200 "Application/JSON" (oa/ShapeJsonObject "X"))
+      (not (oa/oa-success-valid-p "HEAD" 200 "application/json" (oa/ShapeJsonObject "X")))
+      (not (oa/oa-success-valid-p "Head" 200 "text/plain" (oa/ShapeText)))
       (oa/oa-media-json-p "Application/Problem+JSON") (not (oa/oa-media-json-p "application/jsonx"))))))
 
 ;; Check the exact normalized wire media and empty-body rule, independently of client tolerance.
