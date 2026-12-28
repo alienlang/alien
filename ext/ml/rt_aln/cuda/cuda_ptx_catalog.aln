@@ -1,0 +1,580 @@
+;;; ext/ml/rt_aln/cuda/cuda_ptx_catalog.aln -- One registry for every CUDA PTX module that ext/ml/kernels emits.
+;;;
+;;; Scope: every CUDA PTX emitter under ext/ml/kernels. The two Hopper SoC sm_90a modules
+;;; (RT_HOPPER_SOC_RMS_SM90A_PTX and RT_HOPPER_SOC_SM90A_PTX) are not here: their emitters live under
+;;; ext/ml/hopper and belong to ext/ml/rt_aln/hopper.
+;;;
+;;; A key names one loadable PTX module and maps straight to its Pure-Alien emitter. Emitters that
+;;; produce several modules get one key each: the main module keeps the plain name, the others add a
+;;; suffix (flash_attn, flash_attn_splitk). A decode variant key ends in the variant index that the
+;;; dispatch code computes (kv_quant_dec_17); indexes without a kernel have no key. plan_recsys is the joined
+;;; module the runtime loads (RT_CUDA_PLAN_RECSYS_PTX); its first part alone is plan_recsys_core.
+;;; Nothing is emitted until ptx-catalog-emit asks for a key. Emission is pure and deterministic, so
+;;; callers may cache the text. The signature parser reads the emitted text, so runtime code can check
+;;; entry names and parameter types against the real module.
+;;; Pure (--caps none). Needs --lib-dir lib and --lib-dir ext/ml/kernels.
+
+(module cuda_ptx_catalog
+  (import emit_8gpu_scale :as s8)
+  (import emit_ann :as ann)
+  (import emit_awq_gptq :as awq)
+  (import emit_bulk_io :as bio)
+  (import emit_colred :as colr)
+  (import emit_conv1d_direct :as c1d)
+  (import emit_cublaslt_fp4 :as fp4lt)
+  (import emit_cublaslt_fp8_ptx :as fp8lt)
+  (import emit_cublaslt_silu :as silu)
+  (import emit_cuda_cast :as ccast)
+  (import emit_cuda_kernels :as ck)
+  (import emit_cuda_optim :as copt)
+  (import emit_dcn_prod :as dcn)
+  (import emit_deepseek_mla :as dsmla)
+  (import emit_deltanet :as dn)
+  (import emit_dist_fast :as dfst)
+  (import emit_dist_oneshot :as os)
+  (import emit_dist_oneshot_p2p :as osp2p)
+  (import emit_dist_shm_dma :as dma)
+  (import emit_dist_twoshot :as ts2)
+  (import emit_dw_stream :as dws)
+  (import emit_elastic_tbe :as etbe)
+  (import emit_ep8_train :as ep8t)
+  (import emit_flash_attn :as fa)
+  (import emit_flash_b128 :as fb128)
+  (import emit_flash_bwd_v2 :as fbwd2)
+  (import emit_flash_det :as fdet)
+  (import emit_flash_fa4_cg2_sm100 :as fa4cg2)
+  (import emit_flash_fa4_sm100 :as fa4)
+  (import emit_flux :as flx)
+  (import emit_fp8_qgemm :as fp8q)
+  (import emit_grammar :as gram)
+  (import emit_hstu_fast :as hstuf)
+  (import emit_hstu_prefix :as hstup)
+  (import emit_hybrid_tbe :as htbe)
+  (import emit_interact_bmm :as ibmm)
+  (import emit_jagged_attn :as jga)
+  (import emit_jagged_bmm_attn :as jbmm)
+  (import emit_kimi_fp8 :as km)
+  (import emit_kv_quant :as kvq)
+  (import emit_kv_xfer :as kvx)
+  (import emit_llama3 :as l3)
+  (import emit_llama3_argmax :as l3am)
+  (import emit_llama3_pp :as l3pp)
+  (import emit_llama3_tp4 :as l3tp4)
+  (import emit_llama4 :as l4)
+  (import emit_lora :as lora)
+  (import emit_mamba2 :as m2)
+  (import emit_mla_fp8 :as mla)
+  (import emit_moe :as moe)
+  (import emit_moe_w4_tc :as mw4)
+  (import emit_mxfp4 :as mxfp4)
+  (import emit_nccl_opt :as nopt)
+  (import emit_nccl_p2p :as p2p)
+  (import emit_nvfp4 :as nvfp4)
+  (import emit_omni :as omni)
+  (import emit_omni_talker :as ot)
+  (import emit_optim_guard :as oguard)
+  (import emit_p1b_util :as pu)
+  (import emit_paged_attn :as pa)
+  (import emit_plan_ops :as pops)
+  (import emit_pretrain :as pt)
+  (import emit_q3_bf16_moe :as q3bf)
+  (import emit_quant :as qnt)
+  (import emit_quant_matmul :as qmm)
+  (import emit_quant_suite :as qs)
+  (import emit_quant_w4_turbo :as w4t)
+  (import emit_qwen3_moe :as q3m)
+  (import emit_qwen3_tp8 :as q3tp8)
+  (import emit_qwen3_vl_tp8 :as q3vl)
+  (import emit_recsys :as rec)
+  (import emit_recsys_e2e :as rse2e)
+  (import emit_recsys_e2e_fp8 :as rsfp8)
+  (import emit_recsys_quant :as rq)
+  (import emit_recsys_v2 :as rv2)
+  (import emit_rl :as rl)
+  (import emit_safetensors :as st)
+  (import emit_sampling :as samp)
+  (import emit_serve_ext :as sv)
+  (import emit_shampoo :as shamp)
+  (import emit_skinny_gemm :as sg)
+  (import emit_sm90a_f16_gemm_acc :as f16acc)
+  (import emit_sm90a_wgmma :as sm90a)
+  (import emit_sparse24 :as sp24)
+  (import emit_streams :as strm)
+  (import emit_swish_ln :as swish)
+  (import emit_tbe_fast :as tbef)
+  (import emit_topk_fast :as tkf)
+  (import emit_train_fused :as tfused)
+  (import emit_tts :as tts)
+  (import emit_video_dit :as vdit)
+  (import emit_vision_vit :as vvit)
+  (import emit_vit_fused :as vitf)
+  (import emit_vlm :as vlm)
+  (import emit_w8a8 :as w8a8)
+  (import emit_whisper :as wh)
+  (import emit_xform_ops :as xfo)
+  (import ml.cuda_gemm_sym :as sym)
+  (import ptx_emit_cabi :as cg)
+  (export RtErr make-rterr rterr-p rterr-code rterr-msg
+          PtxEntrySig make-ptxentrysig ptxentrysig-p ptxentrysig-name ptxentrysig-param-types ptxentrysig-param-names
+          ptx-catalog-keys ptx-catalog-emit
+          ptx-catalog-parse-entries ptx-catalog-has-entry? ptx-catalog-check-entry)
+
+  ;; One runtime error: a stable wire code plus the exact human message.
+  (struct RtErr (code str) (msg str))
+
+  ;; One .visible .entry: kernel name, then parameter types and names in declaration order. A scalar
+  ;; type is its bare PTX name ("u64"); a by-value struct keeps alignment and size ("align 8 b8[3072]").
+  (struct PtxEntrySig (name str) (param-types (list str)) (param-names (list str)))
+
+  ;; ---- Registry ----
+
+  ;; Lifts an emitter's (err . message) into (err . RtErr); an ok result passes through.
+  (def- lift ((key str) (r (pair sym any))) -> (pair sym any)
+    (if (eq (car r) 'ok)
+      r
+      (cons 'err (make-rterr "ERR_INTERNAL" (cat "PTX emitter " key " failed: " (str (cdr r)))))))
+
+  ;; Turns an (ok . module) result into (ok . body) by dropping the three header lines; .extern lines stay.
+  (def- body-of ((r (pair sym any))) -> (pair sym any)
+    (if (eq (car r) 'ok) (cons 'ok (pu/strip-ptx-preamble (cdr r))) r))
+
+  ;; Emits and verifies kernels as a module of their own and returns its body, so that the group's
+  ;; .extern .shared line comes right before the group.
+  (def- group-body ((kernels (list any))) -> (pair sym any)
+    (let* ((r (cg/emit-cabi-module 'sm_80 kernels))
+           (v (if (eq (car r) 'ok) (cg/verify-cabi-ptx (cdr r)) r)))
+      (cond
+        ((eq (car v) 'err) v)
+        ((not (fx= (cdr v) (length kernels)))
+         (cons 'err (cat "verified " (str (cdr v)) " of " (str (length kernels)) " entries")))
+        (t (body-of r)))))
+
+  ;; Joins (ok . text) parts in order, or returns the first error.
+  (def- join-parts ((parts (list any)) (acc (list str))) -> (pair sym any)
+    (cond
+      ((null parts) (cons 'ok (string-join (reverse acc) "")))
+      ((eq (car (car parts)) 'err) (car parts))
+      (t (join-parts (cdr parts) (cons (cdr (car parts)) acc)))))
+
+  ;; The RecSys plan module as the runtime loads it: the seven parts of RT_CUDA_PLAN_RECSYS_PTX in
+  ;; ext/ml/rt_cuda_plan_ops.h, in that order, under the header of the first.
+  (def- plan-recsys-result () -> (pair sym any)
+    (join-parts
+      (list (cons 'ok (pops/emit-plan-recsys-ptx))
+            (cons 'ok (pops/emit-topk-f32-entries))
+            (cons 'ok (pops/emit-batch-copy-entries))
+            (body-of (tbef/emit-tbe-fast-ptx-result))
+            (body-of (tbef/emit-tbe-sr-ptx-result))
+            (group-body (hstuf/hstu-fast-ff-kernels))
+            (group-body (hstuf/hstu-fast-tc-kernels))
+            (cons 'ok (tkf/emit-topk-fast-body)))
+      nil))
+
+  ;; Compile-time helper: one (key kind call) row per variant index of a family, the index ending the key.
+  (def- variant-rows ((prefix str) (kind sym) (emitter any) (idxs (list i64)) (rest (list any))) -> (list any)
+    (if (null idxs)
+      rest
+      (cons (list (cat prefix (str (car idxs))) kind (list emitter (car idxs)))
+            (variant-rows prefix kind emitter (cdr idxs) rest))))
+
+  ;; Compile-time helper: replaces every (prefix kind emitter indexes) row by its variant rows.
+  (def- flat-rows ((rows (list any))) -> (list any)
+    (cond
+      ((null rows) nil)
+      ((null (cdr (cdr (cdr (car rows))))) (cons (car rows) (flat-rows (cdr rows))))
+      (t (let ((row (car rows)))
+           (variant-rows (nth 0 row) (nth 1 row) (nth 2 row) (nth 3 row) (flat-rows (cdr rows)))))))
+
+  ;; Compile-time helper: the keys of the ptx-table rows, in order.
+  (def- row-keys ((rows (list any))) -> (list any)
+    (if (null rows) nil (cons (car (car rows)) (row-keys (cdr rows)))))
+
+  ;; Compile-time helper: one cond arm per ptx-table row, comparing key and running that row's emitter call.
+  (def- row-arms ((key any) (rows (list any))) -> (list any)
+    (if (null rows)
+      nil
+      (let* ((row (car rows)) (name (nth 0 row)) (call (nth 2 row)))
+        (cons `((equal ,key ,name) ,(if (eq (nth 1 row) 'text) `(cons 'ok ,call) `(lift ,name ,call)))
+              (row-arms key (cdr rows))))))
+
+  ;; Expands one table into both the key list and the dispatcher, so the two cannot drift. Kind text marks an
+  ;; emitter that returns the PTX string and raises if its own checks fail; kind result marks one that returns
+  ;; (ok . ptx) or (err . message).
+  (defmacro ptx-table (key &rest rows)
+    (let ((flat (flat-rows rows)))
+      `(cond
+         ((null ,key) (quote ,(row-keys flat)))
+         ,@(row-arms key flat)
+         (t (cons 'err (make-rterr "ERR_NOT_FOUND" (cat "unknown PTX module key: " ,key)))))))
+
+  ;; The registry: nil yields the key list, a key runs that one emitter.
+  (def- catalog ((key (? str))) -> any
+    (ptx-table key
+      ("cuda_kernels" text (ck/emit-cuda-vec-ptx))
+      ("cuda_kernels_half" text (ck/emit-cuda-half-ptx))
+      ("cuda_cast" result (ccast/emit-cuda-cast-ptx-result))
+      ("gemm_sym" text (sym/sym-gemm-ptx))
+      ("skinny_gemm" text (sg/emit-skinny-base-ptx))
+      ("skinny_gemm_f32" text (sg/emit-skinny-f32-ptx))
+      ("skinny_gemm_swiglu" text (sg/emit-skinny-swiglu-ptx))
+      ("conv1d_direct" text (c1d/emit-conv1d-direct-ptx))
+      ("colred" result (colr/emit-colred-ptx-result))
+      ("xform_ops" text (xfo/emit-xform-ops-ptx))
+      ("xform_ops_det" text (xfo/emit-xform-ops-det-ptx))
+      ("swish_ln_sm80" text (swish/emit-swish-ln-sm80-ptx))
+      ("swish_ln_sm89" text (swish/emit-swish-ln-sm89-ptx))
+      ("streams" result (strm/emit-streams-ptx-result))
+      ("bulk_io" result (bio/emit-bulk-io-ptx-result))
+      ("safetensors" result (st/emit-safetensors-ptx-result))
+      ("dw_stream" result (dws/emit-dw-stream-ptx-result))
+      ("plan_ops" text (pops/emit-plan-ops-ptx))
+      ("plan_recsys" result (plan-recsys-result))
+      ("plan_recsys_core" text (pops/emit-plan-recsys-ptx))
+      ("topk_f32" text (pops/emit-topk-f32-ptx))
+      ("batch_copy" text (pops/emit-batch-copy-ptx))
+      ("topk_fast" result (tkf/emit-topk-fast-ptx-result))
+      ("cublaslt_silu" text (silu/emit-cublaslt-silu-ptx))
+      ("cublaslt_fp4" result (fp4lt/emit-cublaslt-fp4-ptx-result))
+      ("cublaslt_fp8_sm80" text (fp8lt/emit-fp8-aux-ptx "sm_80"))
+      ("cublaslt_fp8_sm89" text (fp8lt/emit-fp8-aux-ptx "sm_89"))
+      ("flash_attn" text (fa/emit-flash-attn-ptx))
+      ("flash_attn_splitk" text (fa/emit-flash-splitk-ptx))
+      ("flash_attn_tc_gqa8" text (fa/emit-flash-tc-gqa8-ptx))
+      ("flash_b128_bf16" text (fb128/emit-flash-b128-bf16-ptx))
+      ("flash_b128_fp8" text (fb128/emit-flash-b128-fp8-ptx))
+      ("flash_bwd_v2" result (fbwd2/emit-flash-bwd-v2-ptx-result))
+      ("flash_det" text (fdet/emit-flash-det-ptx))
+      ("flash_fa4_sm100" result (fa4/emit-flash-fa4-sm100-ptx-result))
+      ("flash_fa4_cg2_sm100" result (fa4cg2/emit-flash-fa4-cg2-sm100-ptx-result))
+      ("paged_attn" text (pa/emit-paged-attn-ptx))
+      ("paged_attn_dec_" result pa/emit-paged-attn-dec-result (0 1 2 3 4 5 6 8 9 10 11 12 13 14 15))
+      ("jagged_attn_g" text jga/emit-jagged-attn-group-ptx (0 1 2 3 4 5 6 7 8))
+      ("jagged_bmm_attn_sm80" text (jbmm/emit-jag-bmm-attn-sm80-ptx))
+      ("jagged_bmm_attn_sm89" text (jbmm/emit-jag-bmm-attn-sm89-ptx))
+      ("sm90a_wgmma" text (sm90a/emit-sm90a-wgmma-ptx))
+      ("sm90a_wgmma_fb_sm89" text (sm90a/emit-sm89-wgmma-fb-ptx))
+      ("sm90a_wgmma_fb_sm80" text (sm90a/emit-sm80-wgmma-fb-ptx))
+      ("sm90a_f16_gemm_acc" text (f16acc/emit-sm90a-f16-gemm-acc-ptx))
+      ("awq_gptq" result (awq/emit-awq-gptq-ptx-result))
+      ("w8a8" result (w8a8/emit-w8a8-ptx-result))
+      ("nvfp4" result (nvfp4/emit-nvfp4-ptx-result))
+      ("mxfp4" result (mxfp4/emit-mxfp4-ptx-result))
+      ("sparse24" result (sp24/emit-sparse24-ptx-result))
+      ("quant" result (qnt/emit-quant-ptx-result))
+      ("quant_matmul" result (qmm/emit-quant-matmul-ptx-result))
+      ("quant_suite" result (qs/emit-quant-suite-ptx-result))
+      ("quant_w4_turbo" result (w4t/emit-w4-turbo-ptx-result))
+      ("fp8_qgemm" result (fp8q/emit-fp8-portable-ptx-result))
+      ("fp8_qgemm_native" result (fp8q/emit-fp8-native-ptx-result))
+      ("moe" result (moe/emit-moe-ptx-result))
+      ("moe_w4_tc" result (mw4/emit-moe-w4-tc-ptx-result))
+      ("q3_bf16_moe" result (q3bf/emit-q3-bf16-moe-ptx-result))
+      ("qwen3_moe" text (q3m/emit-qwen3-moe-ptx))
+      ("qwen3_tp8" result (q3tp8/emit-qwen3-tp8-ptx-result))
+      ("qwen3_vl_tp8" result (q3vl/emit-qwen3-vl-tp8-ptx-result))
+      ("deepseek_mla" result (dsmla/emit-deepseek-mla-ptx-result))
+      ("mla_fp8" result (mla/emit-mla-fp8-ptx-result))
+      ("kimi_fp8" result (km/emit-kimi-fp8-ptx-result))
+      ("llama3" result (l3/emit-llama3-ptx-result))
+      ("llama3_argmax" result (l3am/emit-llama3-argmax-ptx-result))
+      ("llama3_pp" result (l3pp/emit-llama3-pp-ptx-result))
+      ("llama3_tp4" result (l3tp4/emit-llama3-tp4-ptx-result))
+      ("llama4" result (l4/emit-llama4-ptx-result))
+      ("deltanet" result (dn/emit-deltanet-ptx-result))
+      ("mamba2" result (m2/emit-mamba2-ptx-result))
+      ("kv_quant" result (kvq/emit-kv-quant-ptx-result))
+      ("kv_quant_dec_" result kvq/emit-kv-quant-dec-result
+       (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 24 25 26 27 28 29 30 32 33 34 35 36 37 38))
+      ("kv_xfer" result (kvx/emit-kv-xfer-ptx-result))
+      ("sampling" result (samp/emit-sampling-ptx-result))
+      ("grammar" result (gram/emit-grammar-ptx-result))
+      ("serve_ext" result (sv/emit-serve-ext-ptx-result))
+      ("lora" text (lora/emit-lora-linear-ptx))
+      ("lora_sgmv" text (lora/emit-lora-sgmv-ptx))
+      ("optim" result (copt/emit-cuda-optim-ptx-result))
+      ("optim_train" result (copt/emit-train-opt-ptx-result))
+      ("optim_guard" result (oguard/emit-optim-guard-ptx-result))
+      ("shampoo" result (shamp/emit-shampoo-ptx-result))
+      ("pretrain" text (pt/emit-pretrain-ptx))
+      ("train_fused" result (tfused/emit-train-fused-ptx-result))
+      ("ep8_train" result (ep8t/emit-ep8-train-ptx-result))
+      ("rl" result (rl/emit-rl-ptx-result))
+      ("recsys" text (rec/emit-recsys-ptx))
+      ("recsys_tbe_d64" text (rec/emit-tbe-d64-ptx))
+      ("recsys_v2" text (rv2/emit-recsys-v2-ptx))
+      ("recsys_quant" result (rq/emit-recsys-quant-ptx-result))
+      ("recsys_e2e" result (rse2e/emit-recsys-e2e-ptx-result))
+      ("recsys_e2e_fp8" result (rsfp8/emit-recsys-e2e-fp8-ptx-result))
+      ("dcn_prod" result (dcn/emit-dcn-prod-ptx-result))
+      ("interact_bmm" result (ibmm/emit-interact-bmm-ptx-result))
+      ("hstu_prefix" result (hstup/emit-hstu-prefix-ptx-result))
+      ("hstu_fast" result (hstuf/emit-hstu-fast-ptx-result))
+      ("tbe_fast" result (tbef/emit-tbe-fast-ptx-result))
+      ("tbe_fast_sr" result (tbef/emit-tbe-sr-ptx-result))
+      ("elastic_tbe" result (etbe/emit-elastic-tbe-ptx-result))
+      ("hybrid_tbe" result (htbe/emit-hybrid-tbe-ptx-result))
+      ("ann" result (ann/emit-ann-ptx-result))
+      ("vision_vit" result (vvit/emit-vision-vit-ptx-result))
+      ("vit_fused" text (vitf/emit-vit-fused-ptx))
+      ("vlm" result (vlm/emit-vlm-ptx-result))
+      ("vlm_flash_d80" result (vlm/emit-vlm-flash-d80-ptx-result))
+      ("flux" text (flx/emit-flux-ptx))
+      ("flux_attn" text (flx/emit-flux-attn-ptx))
+      ("video_dit" result (vdit/emit-video-dit-ptx-result))
+      ("tts" text (tts/emit-tts-ptx))
+      ("whisper" result (wh/emit-whisper-ptx-result))
+      ("omni" result (omni/emit-omni-ptx-result))
+      ("omni_talker" result (ot/emit-omni-talker-ptx-result))
+      ("nccl_opt" result (nopt/emit-nccl-opt-ptx-result))
+      ("nccl_p2p" text (p2p/emit-nccl-p2p-ar-ptx))
+      ("nccl_p2p_rmsnorm" text (p2p/emit-nccl-p2p-ar-rmsnorm-ptx))
+      ("nccl_bf16_cast" text (p2p/emit-nccl-bf16-cast-ptx))
+      ("dist_fast" result (dfst/emit-dist-fast-ptx-result))
+      ("dist_oneshot" text (os/emit-dist-oneshot-ptx))
+      ("dist_oneshot_p2p" result (osp2p/emit-dist-oneshot-p2p-ptx-result))
+      ("dist_twoshot" result (ts2/emit-dist-twoshot-ptx-result))
+      ("dist_shm_dma" text (dma/emit-dist-shm-dma-ptx))
+      ("dist_8gpu_scale" text (s8/emit-8gpu-scale-ptx))))
+
+  ;; Every canonical PTX module key, each exactly once.
+  (def ptx-catalog-keys () -> (list str) (catalog nil))
+
+  ;; Emits the PTX module of one key: (ok . ptx), or (err . RtErr) with ERR_NOT_FOUND for an unknown key.
+  (def ptx-catalog-emit ((key str)) -> (pair sym any) (catalog key))
+
+  ;; ---- Entry signature parser ----
+
+  ;; True for a byte of a PTX word: letter, digit, or one of . _ $ %.
+  (def- word-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 46) (fx= b 95) (fx= b 36) (fx= b 37)))
+
+  ;; Index just past the word that starts at i.
+  (def- word-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (word-byte? (byte s i))) (word-end s (fx+ i 1) n) i))
+
+  ;; Index just past the next occurrence of mark at or after i, or n when it never closes.
+  (def- past ((s str) (mark str) (i i64) (n i64)) -> i64
+    (let ((p (string-find s mark i))) (if (fx< p 0) n (fx+ p (len mark)))))
+
+  ;; Index just past the string literal whose opening quote is at i - 1, or n when it never closes. A backslash
+  ;; escapes the next byte.
+  (def- string-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 34) (fx+ i 1))
+      (t (string-end s (fx+ i (if (fx= (byte s i) 92) 2 1)) n))))
+
+  ;; Value of an ASCII digit in any base up to 16, or 99 for another byte.
+  (def- digit-value ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t 99)))
+
+  ;; Reads bytes a to e of s as digits of base, after acc. Returns -1 for another byte or a value above 32 bits. The
+  ;; limit comes first, so that it also covers the last digit.
+  (def- digits-value ((s str) (a i64) (e i64) (base i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc 4294967295) -1)
+      ((fx>= a e) acc)
+      ((fx>= (digit-value (byte s a)) base) -1)
+      (t (digits-value s (fx+ a 1) e base (fx+ (fx* acc base) (digit-value (byte s a)))))))
+
+  ;; Value of the PTX integer literal in bytes a to e of s, or -1 when they are not one: decimal, hexadecimal (0x),
+  ;; binary (0b) or octal (leading 0), with an optional U suffix.
+  (def- int-value ((s str) (a i64) (e i64)) -> i64
+    (let* ((z (if (and (fx< a e) (fx= (byte s (fx- e 1)) 85)) (fx- e 1) e))
+           (n (fx- z a))
+           (c (if (and (fx> n 1) (fx= (byte s a) 48)) (byte s (fx+ a 1)) 0)))
+      (cond
+        ((fx<= n 0) -1)
+        ((or (fx= c 120) (fx= c 88)) (if (fx> n 2) (digits-value s (fx+ a 2) z 16 0) -1))
+        ((or (fx= c 98) (fx= c 66)) (if (fx> n 2) (digits-value s (fx+ a 2) z 2 0) -1))
+        (t (digits-value s a z (if (fx= c 0) 10 8) 0)))))
+
+  ;; True when bytes i to e of s are all letters, digits, _ or $.
+  (def- name-tail? ((s str) (i i64) (e i64)) -> bool
+    (or (fx>= i e)
+        (and (word-byte? (byte s i)) (not (fx= (byte s i) 46)) (not (fx= (byte s i) 37)) (name-tail? s (fx+ i 1) e))))
+
+  ;; True when bytes a to e of s are a PTX identifier: a letter, or one of _ $ % with something after it, then
+  ;; letters, digits, _ or $.
+  (def- ident? ((s str) (a i64) (e i64)) -> bool
+    (and (fx< a e)
+         (let ((b (byte s a)))
+           (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+               (and (or (fx= b 95) (fx= b 36) (fx= b 37)) (fx> (fx- e a) 1))))
+         (name-tail? s (fx+ a 1) e)))
+
+  ;; True when byte i of s starts a // or /* comment.
+  (def- comment-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< (fx+ i 1) n) (fx= (byte s i) 47)
+         (or (fx= (byte s (fx+ i 1)) 47) (fx= (byte s (fx+ i 1)) 42))))
+
+  ;; Index just past the comment that starts at i.
+  (def- comment-end ((s str) (i i64) (n i64)) -> i64
+    (past s (if (fx= (byte s (fx+ i 1)) 47) "\n" "*/") (fx+ i 2) n))
+
+  ;; First index at or after i that is neither whitespace nor inside a comment.
+  (def- skip-gap ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx<= (byte s i) 32) (skip-gap s (fx+ i 1) n))
+      ((comment-at? s i n) (skip-gap s (comment-end s i n) n))
+      (t i)))
+
+  ;; True when byte i of s is b.
+  (def- byte-at? ((s str) (i i64) (n i64) (b i64)) -> bool
+    (and (fx< i n) (fx= (byte s i) b)))
+
+  ;; Reads the attributes, name and array size of one parameter whose .param ends at i. The first type
+  ;; word wins; .ptr attributes after it do not change the type. Alignment and size are written in decimal, however
+  ;; the PTX spells them. Returns (next type name), nil when malformed.
+  (def- parse-param ((s str) (i i64) (n i64) (align str) (ty str)) -> (? (list any))
+    (let* ((a (skip-gap s i n))
+           (e (word-end s a n))
+           (w (sub s a e))
+           (b (skip-gap s e n)))
+      (cond
+        ((equal w "") nil)
+        ((equal w ".align")
+         (let* ((e2 (word-end s b n)) (v (int-value s b e2)))
+           (if (fx< v 0) nil (parse-param s e2 n (if (equal ty "") (cat "align " (str v) " ") align) ty))))
+        ((fx= (byte w 0) 46) (parse-param s e n align (if (equal ty "") (sub w 1 (len w)) ty)))
+        ((or (equal ty "") (not (ident? s a e))) nil)
+        ((byte-at? s b n 91)
+         (let* ((d (skip-gap s (fx+ b 1) n))
+                (de (word-end s d n))
+                (v (int-value s d de))
+                (c (skip-gap s de n)))
+           (if (and (fx>= v 0) (byte-at? s c n 93)) (list (fx+ c 1) (cat align ty "[" (str v) "]") w) nil)))
+        (t (list b (cat align ty) w)))))
+
+  ;; Reads parameters from i, just past "(" or ",", up to the closing ")". Returns (next types names), nil when malformed.
+  (def- parse-params ((s str) (i i64) (n i64) (tys (list str)) (names (list str))) -> (? (list any))
+    (let* ((a (skip-gap s i n)) (e (word-end s a n)))
+      (cond
+        ((and (byte-at? s a n 41) (null tys)) (list (fx+ a 1) nil nil))
+        ((not (equal (sub s a e) ".param")) nil)
+        (t (let ((p (parse-param s e n "" "")))
+             (if (null p)
+               nil
+               (let* ((c (skip-gap s (nth 0 p) n))
+                      (tys2 (cons (nth 1 p) tys))
+                      (names2 (cons (nth 2 p) names)))
+                 (cond
+                   ((byte-at? s c n 44) (parse-params s (fx+ c 1) n tys2 names2))
+                   ((byte-at? s c n 41) (list (fx+ c 1) (reverse tys2) (reverse names2)))
+                   (t nil)))))))))
+
+  ;; Index just past a comma-separated list of 1 to most integers at i, each at least low, or -1.
+  (def- numbers-end ((s str) (i i64) (n i64) (low i64) (most i64)) -> i64
+    (let* ((a (skip-gap s i n)) (e (word-end s a n)) (c (skip-gap s e n)))
+      (cond
+        ((fx< (int-value s a e) low) -1)
+        ((not (byte-at? s c n 44)) e)
+        ((fx<= most 1) -1)
+        (t (numbers-end s (fx+ c 1) n low (fx- most 1))))))
+
+  ;; Index just past a comma-separated list of strings at i and the ; that ends it, or -1.
+  (def- strings-end ((s str) (i i64) (n i64)) -> i64
+    (let* ((a (skip-gap s i n))
+           (c (if (byte-at? s a n 34) (skip-gap s (string-end s (fx+ a 1) n) n) n)))
+      (cond
+        ((byte-at? s c n 44) (strings-end s (fx+ c 1) n))
+        ((byte-at? s c n 59) (fx+ c 1))
+        (t -1))))
+
+  ;; Index just past the arguments of tuning directive w, which ends at i, or -1 when w is another word or its
+  ;; arguments are missing or wrong. As in ptxas, cluster sizes may be 0, but thread, block
+  ;; and register counts may not.
+  (def- tuning-end ((w str) (s str) (i i64) (n i64)) -> i64
+    (cond
+      ((not (null (member w '(".maxntid" ".reqntid")))) (numbers-end s i n 1 3))
+      ((equal w ".reqnctapercluster") (numbers-end s i n 0 3))
+      ((not (null (member w '(".minnctapersm" ".maxnctapersm" ".maxnreg")))) (numbers-end s i n 1 1))
+      ((equal w ".maxclusterrank") (numbers-end s i n 0 1))
+      ((not (null (member w '(".noreturn" ".blocksareclusters" ".explicitcluster")))) i)
+      ((equal w ".pragma") (strings-end s i n))
+      (t -1)))
+
+  ;; Index of the { that opens an entry body at or after i, or -1. Only tuning directives may come first.
+  (def- body-start ((s str) (i i64) (n i64)) -> i64
+    (let* ((a (skip-gap s i n)) (e (word-end s a n)))
+      (if (byte-at? s a n 123)
+        a
+        (let ((next (tuning-end (sub s a e) s e n))) (if (fx< next 0) -1 (body-start s next n))))))
+
+  ;; Index just past the } that closes a body, or -1 when the text ends first. Braces in strings and comments do not
+  ;; count. i starts at the opening { with depth 0. A body cannot hold .visible, so one there means that this body
+  ;; was cut off; stopping at it also keeps the scan of a module linear.
+  (def- body-end ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((word-byte? (byte s i))
+       (let ((e (word-end s i n)))
+         (if (and (fx= (fx- e i) 8) (equal (sub s i e) ".visible")) -1 (body-end s e n depth))))
+      ((comment-at? s i n) (body-end s (comment-end s i n) n depth))
+      ((fx= (byte s i) 34) (body-end s (string-end s (fx+ i 1) n) n depth))
+      ((fx= (byte s i) 123) (body-end s (fx+ i 1) n (fx+ depth 1)))
+      ((not (fx= (byte s i) 125)) (body-end s (fx+ i 1) n depth))
+      ((fx= depth 1) (fx+ i 1))
+      (t (body-end s (fx+ i 1) n (fx- depth 1)))))
+
+  ;; Reads the entry whose .visible ends at i. Returns (next . PtxEntrySig) with next just past the body, or nil when
+  ;; it is not an entry, is malformed or has no complete body. An entry without a parameter list has no parameters. The
+  ;; keyword is compared without its dot because the PTX lint counts any string that holds the full directive as
+  ;; embedded PTX.
+  (def- parse-entry ((s str) (i i64) (n i64)) -> (? (pair i64 any))
+    (let* ((a (skip-gap s i n))
+           (e (word-end s a n))
+           (na (skip-gap s e n))
+           (ne (word-end s na n))
+           (o (skip-gap s ne n)))
+      (if (or (not (byte-at? s a n 46)) (not (equal (sub s (fx+ a 1) e) "entry")) (not (ident? s na ne)))
+        nil
+        (let* ((ps (if (byte-at? s o n 40) (parse-params s (fx+ o 1) n nil nil) (list ne nil nil)))
+               (b (if (null ps) -1 (body-start s (nth 0 ps) n)))
+               (end (if (fx< b 0) -1 (body-end s b n 0))))
+          (if (fx< end 0) nil (cons end (make-ptxentrysig (sub s na ne) (nth 1 ps) (nth 2 ps))))))))
+
+  ;; Walks s word by word from i, skipping comments and quoted strings, and collects every .visible .entry.
+  (def- scan-entries ((s str) (i i64) (n i64) (acc (list any))) -> (list any)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((word-byte? (byte s i))
+       (let* ((e (word-end s i n))
+              (r (if (and (fx= (fx- e i) 8) (equal (sub s i e) ".visible")) (parse-entry s e n) nil)))
+         (if (null r) (scan-entries s e n acc) (scan-entries s (car r) n (cons (cdr r) acc)))))
+      ((comment-at? s i n) (scan-entries s (comment-end s i n) n acc))
+      ((fx= (byte s i) 34) (scan-entries s (string-end s (fx+ i 1) n) n acc))
+      (t (scan-entries s (fx+ i 1) n acc))))
+
+  ;; Signatures of every .visible .entry in ptx-str, in module order. A malformed entry is left out, so lookups of it fail.
+  (def ptx-catalog-parse-entries ((ptx-str str)) -> (list PtxEntrySig)
+    (scan-entries ptx-str 0 (len ptx-str) nil))
+
+  ;; First signature named name, or nil.
+  (def- find-entry ((sigs (list any)) (name str)) -> any
+    (cond
+      ((null sigs) nil)
+      ((equal (ptxentrysig-name (car sigs)) name) (car sigs))
+      (t (find-entry (cdr sigs) name))))
+
+  ;; True when ptx-str defines .visible .entry entry-name (exact name, not a prefix).
+  (def ptx-catalog-has-entry? ((ptx-str str) (entry-name str)) -> bool
+    (not (null (find-entry (ptx-catalog-parse-entries ptx-str) entry-name))))
+
+  ;; Checks that ptx-str defines entry-name with exactly the parameter types want-types. Returns (ok . PtxEntrySig),
+  ;; or an RtErr: ERR_NOT_FOUND for a missing entry, ERR_INVALID_ARG for a different parameter list.
+  (def ptx-catalog-check-entry ((ptx-str str) (entry-name str) (want-types (list str))) -> (pair sym any)
+    (let ((sig (find-entry (ptx-catalog-parse-entries ptx-str) entry-name)))
+      (cond
+        ((null sig) (cons 'err (make-rterr "ERR_NOT_FOUND" (cat "PTX entry not found: " entry-name))))
+        ((equal (ptxentrysig-param-types sig) want-types) (cons 'ok sig))
+        (t (cons 'err
+             (make-rterr "ERR_INVALID_ARG"
+               (cat "PTX entry " entry-name " takes (" (string-join (ptxentrysig-param-types sig) ", ")
+                    "), caller expects (" (string-join want-types ", ") ")"))))))))
