@@ -224,6 +224,13 @@
                 (all-of (list 0 6)
                   (lambda (op)
                     (err= (rc/check-higher-unlisted-log (cat h-hdr (with-frame-opcode frame "SALT0007" op)) 7) 0)))))
+         ;; Every opcode is found behind bytes that also look like opcodes and LSNs; opcodes 0 and 6 are not frames.
+         (all-of (list 1 2 3 4 5)
+           (lambda (op)
+             (err= (rc/check-higher-unlisted-log
+                     (cat h-hdr "\x01\x00\x00\x00\x05\x00\x00\x00\x03\x00\x00\x00"
+                          (ok-lg (lg/adml-frame-encode "SALT0007" op (if (fx= op 5) (dbt/DB-U60-MAX) op) "x"))) 7) 6)))
+         (all-of (list 0 6) (lambda (op) (err= (rc/check-higher-unlisted-log (set-b h-valid 40 op) 7) 0)))
          (all-of (list (cons h-empty (cons 0 1)) (cons h-empty (cons 7 0)) (cons h-hdr (cons 7 0))
                        (cons h-torn (cons 7 0)) (cons h-valid (cons 7 6)) (cons h-zero-eof (cons 7 6))
                        (cons h-hidden (cons 7 6)) (cons h-bad-magic (cons 7 6)) (cons h-bad-hcrc (cons 7 6))
@@ -310,6 +317,67 @@
          (err= (rc/verify-segments
                  (manifest 1 (fp32 42) 1 10 10 1 nil (list (seg-entry 1 "seg-1-0.adms" gb 0 0 0)) (list l1))
                  (put (map) "seg-1-0.adms" gb)) 7))))
+
+;; Code of verifying a genesis-only manifest (full/power, budget hb) whose resealed segment is b.
+(def- genesis-code ((mode i64) (cls i64) (hb i64) (b str)) -> i64
+  (err-code (rc/verify-segments
+              (sg/make-manifest 1 mode cls hb (fp32 42) 1 10 10 1 nil (list (seg-entry 1 "genesis.adms" b 0 0 0))
+                                (list (log-at 1 1 0))) (put (map) "genesis.adms" b))))
+
+;; A resealed genesis segment that holds the raw ADMG payload p.
+(def- genesis-raw ((p str)) -> str
+  (ok-sg (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-GENESIS) (fp32 42) 1 0 0 0 (len p) 0) p)))
+
+;; Group 7: segment verification checks every ADMG header field itself, without decoding the payload: each damaged field
+;; (payload offset, new byte), truncated payload, or foreign manifest fails as RecSegmentCorrupt.
+(def- g-genesis-fields () -> bool
+  (let* ((gp (ok-str (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1048576 987654321 "ADSC-INIT-V1"))))
+         (gb (genesis-raw gp)))
+    (and (fx= (genesis-code 2 2 1048576 gb) 0)
+         (all-of (list (cons 0 66) (cons 3 72) (cons 4 2) (cons 7 1) (cons 8 1) (cons 8 3) (cons 9 1) (cons 9 0)
+                       (cons 10 1) (cons 11 1) (cons 12 1) (cons 19 16) (cons 19 1) (cons 27 16) (cons 28 11) (cons 28 13)
+                       (cons 31 1) (cons 32 1) (cons 35 1))
+           (lambda (row) (fx= (genesis-code 2 2 1048576 (genesis-raw (set-b gp (car row) (cdr row)))) 7)))
+         ;; Replica id zero, an empty schema, a bare header, and a payload shorter than the header.
+         (all-of (list (cat (sub gp 0 20) "\x00\x00\x00\x00\x00\x00\x00\x00" (sub gp 28 (len gp)))
+                       (set-b (sub gp 0 36) 28 0) (sub gp 0 36) (sub gp 0 35) (sub gp 0 8) "")
+           (lambda (p) (fx= (genesis-code 2 2 1048576 (genesis-raw p)) 7)))
+         ;; A manifest mode of 258 must not alias mode 2 in the shared mode and class lane.
+         (all-of (list (cons 1 2) (cons 2 1) (cons 258 1) (cons 0 0))
+           (lambda (row) (fx= (genesis-code (car row) (cdr row) 1048576 gb) 7)))
+         ;; A budget must match and be valid: zero in both fails, and so does -1 against a field with its high bits set.
+         (fx= (genesis-code 2 2 1048577 gb) 7) (fx= (genesis-code 2 2 0 (genesis-raw (set-b gp 14 0))) 7)
+         (fx= (genesis-code 2 2 -1 (genesis-raw (set-b gp 19 255))) 7)
+         ;; The payload is compared with the manifest even when both hold the same invalid durability.
+         (fx= (genesis-code 0 2 1048576 (genesis-raw (set-b gp 8 0))) 7)
+         (fx= (genesis-code 0 0 1048576 (genesis-raw (set-b (set-b gp 8 0) 9 0))) 0))))
+
+;; Text of the kept logs of a checkpoint split: each sequence number and its recorded size.
+(def- kept-text ((logs (list sg/LogEntry)) (lsz (map i64 i64))) -> str
+  (if (null logs) ""
+    (let ((sq (sg/logentry-seq (car logs))))
+      (cat (str sq) ":" (str (get lsz sq)) " " (kept-text (cdr logs) lsz)))))
+
+;; Join strings, each followed by a space.
+(def- words ((xs (list str))) -> str (if (null xs) "" (cat (car xs) " " (words (cdr xs)))))
+
+;; A checkpoint log split as text: kept logs and sizes, obsolete names, both byte totals, and the new log.
+(def- split-text ((logs (list sg/LogEntry)) (cut i64) (lsz (map i64 i64)) (rot i64)) -> str
+  (bind (nl ol olb ret nlsz nm hd) (rc/split-logs-for-ckpt logs cut lsz rot "SALTROT1")
+    (cat (kept-text nl nlsz) "| " (words ol) "| " (str olb) " " (str ret) " " (str (len (map-keys nlsz))) " " nm (str (len hd)))))
+
+;; Group 8: a log without a recorded size counts as 0 bytes in a checkpoint split and fails the closed-log sum; a
+;; recorded 0 is a size.
+(def- g-split-sizes () -> bool
+  (let* ((logs (list (log-at 1 1 0) (log-at 2 6 0) (log-at 3 9 0))) (lsz (put (put (map) 1 100) 2 0)))
+    (and (equal (split-text logs 5 lsz 0) "2:0 3:0 | log-1.adml | 100 0 2 0")
+         (equal (split-text logs 8 (put (map) 2 7) 0) "3:0 | log-1.adml log-2.adml | 7 0 1 0")
+         (equal (split-text logs 0 lsz 0) "1:100 2:0 3:0 | | 0 100 3 0")
+         (equal (split-text logs 9 (put lsz 3 5) 4) "4:36 | log-1.adml log-2.adml log-3.adml | 105 0 1 log-4.adml36")
+         (fx= (rc/sum-closed-logs logs 3 (put lsz 3 5) 0) 100) (fx= (rc/sum-closed-logs logs 3 lsz 0) -1)
+         (fx= (rc/sum-closed-logs logs 3 (put (put lsz 3 5) 2 -4) 0) -1)
+         (fx= (rc/sum-closed-logs logs 1 (put lsz 3 5) 0) 5)
+         (fx= (rc/sum-closed-logs logs 3 (put lsz 3 5) (fx- (dbt/DB-U60-MAX) 99)) -1))))
 
 ;; Build a manifest with n logs (1..n) each holding 1 frame above cut=0 for 11/12/16-log boundary testing.
 (def- mk-many-logs ((i i64) (n i64) (acc (list sg/LogEntry)) (lm (map str str))) ->
@@ -466,4 +534,5 @@
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
-  (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end g-non-rows-v1-integrity g-log-sizes) 1))
+  (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end g-non-rows-v1-integrity g-log-sizes
+                    g-genesis-fields g-split-sizes) 1))
