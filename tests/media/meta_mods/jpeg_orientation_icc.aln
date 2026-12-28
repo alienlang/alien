@@ -1,0 +1,65 @@
+;;; tests/media/meta_mods/jpeg_orientation_icc.aln -- JPEG multi-segment ICC and APP1 cap checks.
+
+(module meta_mods.jpeg_orientation_icc
+  (export test-jpeg-icc-and-caps)
+  (import result :as res)
+  (import media_meta :as mm)
+  (import meta_mods.fixtures :only (chk u16be rep-byte mk-icc mk-tiff-orient unwrap-str is-err?))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test Group 2: JPEG multi-segment > 70 KiB ICC (in-order, reordered, negative) & APP1 caps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a JPEG APP2 ICC_PROFILE segment with explicit (seq, cnt) and payload.
+  (def- mk-jpeg-icc-seg ((seq i64) (cnt i64) (payload str)) -> str
+    (cat (cat (bytes-byte 255) (bytes-byte 226))
+         (cat (u16be (fx+ 16 (len payload)))
+              (cat "ICC_PROFILE" (cat (bytes-byte 0) (cat (bytes-byte seq) (cat (bytes-byte cnt) payload)))))))
+
+  ;; Tests > 70 KiB multi-segment JPEG APP2 ICC round-trip (in-order & reordered), malformed ICC, and APP1 caps.
+  (def test-jpeg-icc-and-caps ((base-jpg str) (errs (list str))) -> (list str)
+    (let* ((lim (mm/meta-default-limits))
+           (icc72 (mk-icc 72000 "RGB " 42))
+           (xmp-s "<x:xmpmeta>hello \xc3\xa9 \xe2\x9c\x93 \xf0\x9f\x9a\x80</x:xmpmeta>")
+           (exif-s (mk-tiff-orient 1 t))
+           (m-in (mm/make-mediameta icc72 exif-s xmp-s))
+           (inj (unwrap-str (mm/media-inject-meta base-jpg m-in 'verbatim lim)))
+           (e1 (chk (match (mm/media-extract-meta inj lim)
+                      ((res/Ok m) (and (equal (mm/mediameta-icc m) icc72)
+                                       (equal (mm/mediameta-exif m) exif-s)
+                                       (equal (mm/mediameta-xmp m) xmp-s)))
+                      ((res/Err _) nil))
+                    "jpeg-72k-icc-inorder" errs))
+           ;; Reordered 2-segment ICC: seq=2/2 before seq=1/2
+           (p1 (sub icc72 0 65519))
+           (p2 (sub icc72 65519 72000))
+           (tail (sub base-jpg 2 (len base-jpg)))
+           (soi (cat (bytes-byte 255) (bytes-byte 216)))
+           (j-reord (cat soi (cat (mk-jpeg-icc-seg 2 2 p2) (cat (mk-jpeg-icc-seg 1 2 p1) tail))))
+           (e2 (chk (match (mm/media-extract-meta j-reord lim)
+                      ((res/Ok m) (equal (mm/mediameta-icc m) icc72))
+                      ((res/Err _) nil))
+                    "jpeg-72k-icc-reordered" e1))
+           ;; Negative ICC: duplicate seq, missing seq, mismatched cnt, truncated < 14B
+           (j-dup (cat soi (cat (mk-jpeg-icc-seg 1 2 p1) (cat (mk-jpeg-icc-seg 1 2 p1) tail))))
+           (j-miss (cat soi (cat (mk-jpeg-icc-seg 1 2 p1) tail)))
+           (j-mis (cat soi (cat (mk-jpeg-icc-seg 1 2 p1) (cat (mk-jpeg-icc-seg 2 3 p2) tail))))
+           (j-trunc (cat soi (cat (cat (bytes-byte 255) (bytes-byte 226))
+                                  (cat (u16be 15) (cat "ICC_PROFILE" (cat (bytes-byte 0) (cat (bytes-byte 1) tail)))))))
+           (e3 (chk (and (is-err? (mm/media-extract-meta j-dup lim))
+                         (is-err? (mm/media-extract-meta j-miss lim))
+                         (is-err? (mm/media-extract-meta j-mis lim))
+                         (is-err? (mm/media-extract-meta j-trunc lim)))
+                    "jpeg-icc-negatives" e2))
+           ;; JPEG APP1 caps: EXIF > 65527 refused, XMP > 65504 refused; exact caps accepted
+           (big-exif (rep-byte 65 65528))
+           (big-xmp (rep-byte 65 65505))
+           (ok-exif (rep-byte 65 65527))
+           (ok-xmp (rep-byte 65 65504))
+           (e4 (chk (and (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil big-exif nil) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil nil big-xmp) 'verbatim lim))
+                         (not (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil ok-exif nil) 'verbatim lim)))
+                         (not (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil nil ok-xmp) 'verbatim lim))))
+                    "jpeg-app1-caps" e3)))
+      e4))
+)

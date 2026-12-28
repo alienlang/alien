@@ -1,0 +1,27 @@
+;;; tests/media/lean_mutant/claims_mods/entry.aln -- Contract entry lookup, frozen claim declarations, and claim context.
+
+(module lean_mutant.claims_mods.entry
+  (export entry-name claim-decl claim-context)
+  (import str :as s)
+  (import lean_mutant.model :only (Ctx Suite-prefix Ctx-suite Ctx-contract))
+  (import lean_mutant.claims_mods.contract :only (top-colon lean-header model-inst))
+
+  ;; Theorem name of a contract entry, or "" for a definition.
+  (def entry-name ((e str)) -> str (if (s/starts-with e "theorem ") (cadr (s/split-ws e)) ""))
+
+  ;; Contract entry of theorem thm, or "".
+  (def- entry-of ((entries (list str)) (thm str)) -> str
+    (cond ((null entries) "") ((equal (entry-name (car entries)) thm) (car entries)) (t (entry-of (cdr entries) thm))))
+
+  ;; `def TargetClaim : Prop` holding the closed frozen statement of thm verbatim, or "" when the contract lacks it.
+  (def claim-decl ((ctx Ctx) (thm str)) -> str
+    (let* ((e (entry-of (Ctx-contract ctx) thm)) (start (fx+ 8 (len thm)))
+           (colon (if (equal e "") -1 (top-colon e start 0))))
+      (if (fx< colon 0) ""
+        (let ((binders (s/trim (cat (Suite-prefix (Ctx-suite ctx)) " " (s/trim (sub e start colon))))))
+          (cat "def TargetClaim : Prop :=\n" (if (equal binders "") "" (cat "    forall " binders ",\n"))
+               "   " (sub e (fx+ colon 1) (len e)) "\n\n")))))
+
+  ;; Everything a generated proof may depend on: the frozen claim of thm and its context.
+  (def claim-context ((ctx Ctx) (thm str)) -> str (cat (lean-header ctx "") (claim-decl ctx thm) (model-inst ctx)))
+)

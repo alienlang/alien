@@ -1,0 +1,36 @@
+;;; tests/media/meta_mods/jpeg_orientation_geom.aln -- Wrap-free geometry predicate checks.
+
+(module meta_mods.jpeg_orientation_geom
+  (export test-geom)
+  (import media_meta_geom :as mg)
+  (import meta_mods.fixtures :only (chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test Group 1: Pure _geom wrap-free predicates (P18)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verifies all 4 wrap-free predicates in lib/media_mods/media_meta_geom.aln on boundary and negative inputs.
+  (def test-geom ((errs (list str))) -> (list str)
+    (let* ((e1 (chk (and (mg/meta-icc-seq-ok? 1 1) (mg/meta-icc-seq-ok? 1 255) (mg/meta-icc-seq-ok? 255 255)
+                         (not (mg/meta-icc-seq-ok? 0 1)) (not (mg/meta-icc-seq-ok? 2 1))
+                         (not (mg/meta-icc-seq-ok? 1 0)) (not (mg/meta-icc-seq-ok? 1 256))
+                         (not (mg/meta-icc-seq-ok? -1 5)))
+                    "geom-icc-seq" errs))
+           (e2 (chk (and (mg/meta-icc-total-ok? 0 0 0) (mg/meta-icc-total-ok? 100 50 150)
+                         (mg/meta-icc-total-ok? 0 16777216 16777216)
+                         (not (mg/meta-icc-total-ok? 100 51 150)) (not (mg/meta-icc-total-ok? 0 1 16777217))
+                         (not (mg/meta-icc-total-ok? -1 0 100)) (not (mg/meta-icc-total-ok? 0 -1 100))
+                         (not (mg/meta-icc-total-ok? 200 0 100)))
+                    "geom-icc-total" e1))
+           (e3 (chk (and (mg/meta-chunk-len-ok? 0 0) (mg/meta-chunk-len-ok? 16777216 16777216)
+                         (not (mg/meta-chunk-len-ok? -1 100)) (not (mg/meta-chunk-len-ok? 101 100))
+                         (not (mg/meta-chunk-len-ok? 0 16777217)))
+                    "geom-chunk-len" e2))
+           (e4 (chk (and (mg/meta-jpeg-seg-len-ok? 65527 6) (mg/meta-jpeg-seg-len-ok? 65504 29)
+                         (mg/meta-jpeg-seg-len-ok? 65519 14) (mg/meta-jpeg-seg-len-ok? 0 256)
+                         (not (mg/meta-jpeg-seg-len-ok? 65528 6)) (not (mg/meta-jpeg-seg-len-ok? 65505 29))
+                         (not (mg/meta-jpeg-seg-len-ok? 65520 14)) (not (mg/meta-jpeg-seg-len-ok? 0 257))
+                         (not (mg/meta-jpeg-seg-len-ok? -1 6)) (not (mg/meta-jpeg-seg-len-ok? 0 -1)))
+                    "geom-jpeg-seg-len" e3)))
+      e4))
+)

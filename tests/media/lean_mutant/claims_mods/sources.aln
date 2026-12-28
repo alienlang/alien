@@ -1,0 +1,63 @@
+;;; tests/media/lean_mutant/claims_mods/sources.aln -- Shared tactics, audit, proof-module and proof-slice sources.
+
+(module lean_mutant.claims_mods.sources
+  (export tactics-source audit-source claims-source slice-source)
+  (import lean_mutant.model :only (Ctx Suite-proof-mod Ctx-suite Ctx-proof Ctx-spans))
+  (import lean_mutant.claims_mods.contract :only (lean-header))
+  (import lean_mutant.claims_mods.slices :only (fill-vec closure dropped-lines slice-lines))
+  (import lean_mutant.claims_mods.entry :only (claim-decl claim-context))
+
+  ;; Shared tactics, compiled once so that no case module declares a macro: the fixnum identities the refactor controls
+  ;; need, and `refute_by e`, which contradicts the claim instance e by evaluation after discharging its range premises.
+  (def tactics-source () -> str
+    (cat "import AlienPrelude\nimport AlienTypedPrelude\nopen AlienPrelude AlienTypedPrelude\nnamespace LeanMutant\n\n"
+         "theorem fix_wrap {n : Int} (h : -1152921504606846976 <= n /\\ n < 1152921504606846976) : aFxWrap n = n :=\n"
+         "  alien_fxWrap_of_bounds h\n\n"
+         "theorem fix_add_zero {n : Int} (h : -1152921504606846976 <= n /\\ n < 1152921504606846976) : aFxAddInt n 0 = n := by\n"
+         "  simp only [aFxAddInt, fix_wrap h, show aFxWrap 0 = 0 from rfl, Int.add_zero]\n\n"
+         "macro \"fx\" : tactic => `(tactic| exact And.intro (by decide) (by decide))\n"
+         "macro \"refute_by \" e:term : tactic => `(tactic| (apply absurd $e <;> first | fx | decide))\n\nend LeanMutant\n"))
+
+  ;; Trusted check of <dir>/Refute.olean, read as data so that none of its macros, options or extensions take effect. It must
+  ;; repeat the frozen context exactly and may add only theorems and the target's own safe definitions; the kernel then
+  ;; rechecks each addition on top of the frozen context, and the axiom report comes from that rebuilt environment.
+  (def audit-source ((ctx Ctx) (thm str) (name str) (goal str) (dir str)) -> str
+    (cat "import Lean\n" (claim-context ctx thm) "end LeanMutant\n\nopen Lean in\n#eval show CoreM Unit from do\n"
+         "  let target := `LeanMutant." name "\n"
+         "  let (data, _) <- readModuleData \"" dir "/Refute.olean\"\n"
+         "  let frozen := (<- getEnv).toKernelEnv\n"
+         "  let mut added : Std.HashMap Name ConstantInfo := {}\n"
+         "  for c in data.constants do\n"
+         "    match frozen.find? c.name with\n"
+         "    | some d =>\n"
+         "      unless d.levelParams == c.levelParams && d.type == c.type && d.value? true == c.value? true do\n"
+         "        throwError \"audit: changed declaration: {c.name}\"\n"
+         "    | none =>\n"
+         "      let ok : Bool := match c with\n"
+         "        | .thmInfo _ => true\n"
+         "        | .defnInfo d => target.isPrefixOf d.name && d.safety == .safe\n"
+         "        | _ => false\n"
+         "      unless ok do throwError \"audit: unexpected declaration: {c.name}\"\n"
+         "      added := added.insert c.name c\n"
+         "  let env := Environment.ofKernelEnv (<- frozen.replay added)\n"
+         "  let some (.thmInfo proof) := env.find? target | throwError \"audit: missing theorem\"\n"
+         "  let claim := mkConst `LeanMutant.TargetClaim\n"
+         "  unless proof.type == " goal " do throwError \"audit: wrong statement\"\n"
+         "  let axioms := (<- withEnv env (collectAxioms target)).toList\n"
+         "  IO.println (if axioms.isEmpty then s!\"'{target}' does not depend on any axioms\"\n"
+         "    else s!\"'{target}' depends on axioms: {axioms}\")\n"))
+
+  ;; The clean proof module must establish every targeted claim exactly as the harness writes it.
+  (def claims-source ((ctx Ctx) (thms (list str)) (acc str)) -> str
+    (if (null thms) (cat (lean-header ctx (Suite-proof-mod (Ctx-suite ctx))) acc "end LeanMutant\n")
+      (claims-source ctx (cdr thms)
+        (cat acc "namespace For_" (car thms) "\n" (claim-decl ctx (car thms)) "theorem bound : TargetClaim := @"
+             (Suite-proof-mod (Ctx-suite ctx)) "." (car thms) "\nend For_" (car thms) "\n\n"))))
+
+  ;; Proof file reduced to its definitions, the target theorem and the lemmas that theorem uses, at unchanged lines.
+  (def slice-source ((ctx Ctx) (thm str)) -> str
+    (let* ((lines (Ctx-proof ctx)) (spans (Ctx-spans ctx))
+           (keep (closure (list thm) (fill-vec lines (vec-make (len lines) "") 0) spans (make-map))))
+      (cat (slice-lines lines 1 (dropped-lines (map-keys spans) spans keep (make-map)) nil)
+           "\n#print axioms " (Suite-proof-mod (Ctx-suite ctx)) "." thm "\n")))
+)

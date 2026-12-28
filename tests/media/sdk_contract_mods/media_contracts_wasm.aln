@@ -1,0 +1,29 @@
+;;; tests/media/sdk_contract_mods/media_contracts_wasm.aln -- Synthetic Wasm32 emitter checks and fixture emission.
+
+(module sdk_contract_mods.media_contracts_wasm
+  (export test-synth-wasm-emitter emit-synth-wasm)
+  (import sdk_contract_mods.common :only (chk bytes-of w12-fn-names remove-str build-synth-w12-wasm build-synth-many-wasm))
+
+  ;; Verifies the 4 synthetic Wasm32 manifest fixtures start with valid Wasm v1 magic and expected relative sizes.
+  (def test-synth-wasm-emitter ((errs (list str))) -> (list str)
+    (let* ((w12 (build-synth-w12-wasm (w12-fn-names) t ""))
+           (pre (build-synth-w12-wasm (remove-str (w12-fn-names) "alien_gc_stats" nil) nil ""))
+           (bad (build-synth-w12-wasm (w12-fn-names) t "alien_gc_stats"))
+           (many (build-synth-many-wasm 2000))
+           (hdr (bytes-of (list 0 97 115 109 1 0 0 0))))
+      (chk (and (string-eq-at w12 0 hdr) (string-eq-at pre 0 hdr)
+                (string-eq-at bad 0 hdr) (string-eq-at many 0 hdr)
+                (fx> (len w12) (len pre))
+                (fx= (len w12) (len bad))
+                (fx> (len many) 10000))
+           "synthetic wasm32 emitter header/size invariant failed" errs)))
+
+  ;; Writes the 4 synthetic Wasm32 manifest test modules into out-dir for tests/media/web_sdk_suite.aln.
+  (def emit-synth-wasm ((out-dir str)) -> i64 (!fs !io)
+    (let ((names (w12-fn-names)))
+      (write-file (cat out-dir "/w12_legacy.wasm") (build-synth-w12-wasm names t ""))
+      (write-file (cat out-dir "/pre_gc_26.wasm") (build-synth-w12-wasm (remove-str names "alien_gc_stats" nil) nil ""))
+      (write-file (cat out-dir "/bad_kind.wasm") (build-synth-w12-wasm names t "alien_gc_stats"))
+      (write-file (cat out-dir "/many_2000.wasm") (build-synth-many-wasm 2000))
+      0))
+)

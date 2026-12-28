@@ -1,0 +1,62 @@
+;;; tests/media/sdk_contract_mods/media_contracts_probe.aln -- Multi-container probe checks.
+
+(module sdk_contract_mods.media_contracts_probe
+  (export test-multicontainer-probe)
+  (import result :as res)
+  (import media_tile :as mt)
+  (import sdk_contract_mods.common :only (chk bytes-of))
+
+  ;; Tests multi-container probe (indexed PNG, SOF2 JPEG, CMYK JPEG, 12-bit err, GIF, BMP, animated WebP).
+  (def test-multicontainer-probe ((errs (list str))) -> (list str)
+    (let* ((lim (mt/tile-default-limits))
+           (idx-png (bytes-of (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 2 0 0 0 3
+                                    8 3 0 0 0 0 0 0 0 0 0 0 3 80 76 84 69 17 34 51 0 0 0 0
+                                    0 0 0 1 116 82 78 83 128 0 0 0 0 0 0 0 0 73 68 65 84 0 0 0 0)))
+           (sof2-jpg (bytes-of (list 255 216 255 194 0 17 8 0 6 0 10 3
+                                     1 17 0 2 17 1 3 17 1 255 217)))
+           (cmyk-jpg (bytes-of (list 255 216 255 192 0 20 8 0 8 0 12 4
+                                     1 17 0 2 17 1 3 17 1 4 17 0 255 217)))
+           (jpg-12b (bytes-of (list 255 216 255 193 0 17 12 0 6 0 10 3
+                                    1 17 0 2 17 1 3 17 1 255 217)))
+           (gif89 (bytes-of (list 71 73 70 56 57 97 4 0 3 0 0 0 0 59)))
+           (bmp24 (bytes-of (list 66 77 54 0 0 0 0 0 0 0 54 0 0 0
+                                  40 0 0 0 2 0 0 0 2 0 0 0 1 0 24 0
+                                  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+           (anim-webp (bytes-of (list 82 73 70 70 22 0 0 0 87 69 66 80 86 80 56 88 10 0 0 0
+                                      2 0 0 0 4 0 0 3 0 0)))
+           (e0 (match (mt/media-probe idx-png lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'png) (fx= (mt/mediaprobe-width pr) 2)
+                                        (fx= (mt/mediaprobe-height pr) 3) (fx= (mt/mediaprobe-channels pr) 4)
+                                        (fx= (mt/mediaprobe-bit-depth pr) 8))
+                                   "probe indexed PNG mismatch" errs))
+                 ((res/Err e) (cons (cat "probe indexed PNG err: " e) errs))))
+           (e1 (match (mt/media-probe sof2-jpg lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'jpeg) (fx= (mt/mediaprobe-width pr) 10)
+                                        (fx= (mt/mediaprobe-height pr) 6) (fx= (mt/mediaprobe-channels pr) 3)
+                                        (fx= (mt/mediaprobe-bit-depth pr) 8) (mt/mediaprobe-progressive pr))
+                                   "probe SOF2 JPEG mismatch" e0))
+                 ((res/Err e) (cons (cat "probe SOF2 JPEG err: " e) e0))))
+           (e2 (match (mt/media-probe cmyk-jpg lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'jpeg) (fx= (mt/mediaprobe-width pr) 12)
+                                        (fx= (mt/mediaprobe-height pr) 8) (fx= (mt/mediaprobe-channels pr) 4)
+                                        (fx= (mt/mediaprobe-bit-depth pr) 8) (not (mt/mediaprobe-progressive pr)))
+                                   "probe CMYK JPEG mismatch" e1))
+                 ((res/Err e) (cons (cat "probe CMYK JPEG err: " e) e1))))
+           (e3 (chk (res/err-p (mt/media-probe jpg-12b lim)) "probe 12-bit JPEG must fail" e2))
+           (e4 (match (mt/media-probe gif89 lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'gif) (fx= (mt/mediaprobe-width pr) 4)
+                                        (fx= (mt/mediaprobe-height pr) 3) (fx= (mt/mediaprobe-channels pr) 4))
+                                   "probe GIF mismatch" e3))
+                 ((res/Err e) (cons (cat "probe GIF err: " e) e3))))
+           (e5 (match (mt/media-probe bmp24 lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'bmp) (fx= (mt/mediaprobe-width pr) 2)
+                                        (fx= (mt/mediaprobe-height pr) 2) (fx= (mt/mediaprobe-channels pr) 3))
+                                   "probe BMP mismatch" e4))
+                 ((res/Err e) (cons (cat "probe BMP err: " e) e4))))
+           (e6 (match (mt/media-probe anim-webp lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'webp-anim) (fx= (mt/mediaprobe-width pr) 5)
+                                        (fx= (mt/mediaprobe-height pr) 4) (fx= (mt/mediaprobe-channels pr) 4))
+                                   "probe anim WebP mismatch" e5))
+                 ((res/Err e) (cons (cat "probe anim WebP err: " e) e5)))))
+      e6))
+)

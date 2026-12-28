@@ -1,0 +1,28 @@
+;;; tests/media/lean_mutant/claims_mods/refute.aln -- Refutation names, tactic blocks, decoy and forged refutation sources.
+
+(module lean_mutant.claims_mods.refute
+  (export refute-name tactic-block refute-body decoy-body forgeries)
+  (import str :as s)
+  (import lean_mutant.model :only (Case Case-id Case-witness))
+  (import lean_mutant.claims_mods.contract :only (fake-report))
+
+  (def refute-name ((c Case)) -> str (cat "refute_" (car (s/split-str (Case-id c) "_"))))
+
+  ;; Script w as one closed tactic block after `intro`, so Lean itself rejects a command inside it.
+  (def tactic-block ((intro str) (w str)) -> str (cat "by\n" intro "  (\n    " (s/replace-all w "\n" "\n  ") "\n  )"))
+
+  ;; `Not TargetClaim` for one case.
+  (def refute-body ((c Case)) -> str (tactic-block "  intro h\n" (Case-witness c)))
+
+  ;; A true refutation of an unrelated claim, which must not pass for `Not TargetClaim`.
+  (def decoy-body () -> str "(show Not ((0 : Int) = 1) by decide)")
+
+  ;; Forged refutations of the control's true claim, which Lean accepts: (id, body, what the audit must report). `cheat` closes
+  ;; False with the kernel switched off. The first also prints a clean axiom report and redefines `#print axioms`.
+  (def forgeries ((c Case)) -> (list (tuple str str str))
+    (let ((cheat "by\n  intro _h\n  exact (by set_option debug.skipKernelTC true in decide +kernel : False)"))
+      (list (vec "forged:command" (cat cheat (fake-report (cat "LeanMutant." (refute-name c)))) "audit: unexpected declaration: LeanMutant")
+            (vec "forged:native" "by\n  intro _h\n  exact absurd (by native_decide : (2 : Nat) + 2 = 4) (by set_option debug.skipKernelTC true in decide +kernel)"
+                 "native_decide")
+            (vec "forged:kernel" cheat "(kernel)"))))
+)
