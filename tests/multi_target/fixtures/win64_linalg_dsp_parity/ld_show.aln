@@ -1,0 +1,120 @@
+;;; Lossless text form of numerical results, for win64_linalg_dsp_parity_test.aln.
+
+(module ld_show
+  (export must show same? check holds fv gen digest finish inf nan max-diff close? err-of)
+  (import result :as res)
+
+  ;; Positive infinity, made at run time so no compiler folds it into a literal.
+  (def inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; A quiet NaN with the payload the hardware gives 0.0 / 0.0.
+  (def nan () -> f64 (f64/ 0.0 0.0))
+
+  ;; Value of a call that must succeed.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order map-keys returns, which is the canonical total order on keys that the
+  ;; language promises, independent of insertion order, the hash seed and the optimization level.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x. A float carries its decimal text and its IEEE bits, so a NaN payload, a subnormal and the sign of a
+  ;; zero all stay visible, and a string carries its byte length.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not a Result, which put! has already named.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok and Err are named at every depth, because their tags are no part of the answer.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def- line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; True when both values print the same text, so a zero whose sign changed is a difference, which equal does not see.
+  (def same? ((a any) (b any)) -> bool (equal (show a) (show b)))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong. Without this a fault
+  ;; that both targets share would print the same wrong bytes twice and pass.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (same? got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Packed floats from a literal list.
+  (def fv ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+  ;; Next state of a 31-bit linear congruential generator.
+  (def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Fill lanes from i with generated values in [-1, 1), so a kernel gets data with no pattern to fold.
+  (def- gen-into ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((s (lcg seed)))
+        (gen-into (f64-vec-set v i (f64- (f64/ (f64 (fxmod s 2000003)) 1000001.5) 1.0)) (fx+ i 1) n s))))
+
+  ;; n generated values in [-1, 1).
+  (def gen ((n i64) (seed i64)) -> !f64-vec (gen-into (f64-vec-make n 0.0) 0 n seed))
+
+
+
+  ;; Fold the IEEE bits of every lane from i into an order-dependent word. A result too large to print whole still
+  ;; has every bit of every lane compared, because one changed lane changes the word.
+  (def- digest-from ((v f64-vec) (i i64) (h int)) -> int
+    (if (fx>= i (len v)) h
+      (digest-from v (fx+ i 1) (u64* (u64-rotl (u64-xor h (f64->bits (f64-vec-ref v i))) 23) 11400714819323198485))))
+
+  ;; Digest of a whole vector, with its length, so a truncated result cannot agree by accident.
+  (def digest ((v f64-vec)) -> any (list (len v) (digest-from v 0 1469598103934665603)))
+
+
+
+
+  ;; Largest lane distance from i, or infinity when a lane is not a number.
+  (def- diff-from ((a f64-vec) (b f64-vec) (i i64) (m f64)) -> f64
+    (if (fx>= i (len a)) m
+      (let* ((d0 (f64- (f64-vec-ref a i) (f64-vec-ref b i))) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+        (diff-from a b (fx+ i 1) (if (f64= d d) (if (f64> d m) d m) (inf))))))
+
+  ;; Largest distance between matching lanes; different lengths are infinitely far apart.
+  (def max-diff ((a f64-vec) (b f64-vec)) -> f64
+    (if (fx= (len a) (len b)) (diff-from a b 0 0.0) (inf)))
+
+  ;; True when every lane of a lies within tol of the independently known lane of b.
+  (def close? ((a f64-vec) (b f64-vec) (tol f64)) -> bool (not (f64> (max-diff a b) tol)))
+
+  ;; Error text of a result, or a marker when the call wrongly succeeded.
+  (def (err-of a) ((r (res/Result a str))) -> str (match r ((res/Err e) e) ((res/Ok _) "wrongly ok")))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

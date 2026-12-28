@@ -1,0 +1,273 @@
+;;; Affine, camera, collision, vector and image geometry with exact answers, for
+;;; win64_linalg_dsp_parity_test.aln. Alien has no quaternion, slerp or convex-hull library, so
+;;; this program covers the geometry that exists and says so, rather than inventing a module to
+;;; test. Explicit vision limits and flat exact vector search are new to Windows here.
+
+(import db.vector :as vec)
+(import game.collide :as col)
+(import game.math3d :as m3)
+(import ld_show :as w)
+(import raster_math :as m)
+(import result :as res)
+(import vision.vision_core :as vc)
+(import vision.vision_geom :as vg)
+
+;; Affine lanes in library order.
+(def- lanes ((a m/Matrix)) -> any
+  (list (m/matrix-a a) (m/matrix-b a) (m/matrix-c a) (m/matrix-d a) (m/matrix-e a) (m/matrix-f a)))
+
+;; A point under an affine map.
+(def- point ((a m/Matrix) (x f64) (y f64)) -> any (list (m/mat-apply-x a x y) (m/mat-apply-y a x y)))
+
+;; Composition order, inversion and scale. Translating after scaling and scaling after
+;; translating differ, and both answers are exact, so a swapped composition can't hide.
+(def- affine-cases () -> str
+  (let* ((t (m/mat-translate 10.0 -3.0)) (s (m/mat-scale 2.0 5.0))
+         (a (m/make-matrix 2.0 1.0 1.0 3.0 4.0 -5.0))
+         (inv (or (m/mat-invert a) (error "no inverse"))))
+    (cat (w/check "affine composition order"
+           (list (point (m/mat-mul t s) 3.0 4.0) (point (m/mat-mul s t) 3.0 4.0) (lanes (m/mat-mul t s)))
+           (list (list 16.0 17.0) (list 26.0 5.0) (list 2.0 0.0 0.0 5.0 10.0 -3.0)))
+      (w/holds "affine inverse and scale"
+        (and (w/close? (w/fv (list (m/mat-apply-x inv (m/mat-apply-x a 7.0 -2.0) (m/mat-apply-y a 7.0 -2.0))
+                                   (m/mat-apply-y inv (m/mat-apply-x a 7.0 -2.0) (m/mat-apply-y a 7.0 -2.0))
+                                   (m/mat-max-scale (m/make-matrix 3.0 4.0 0.0 1.0 0.0 0.0))))
+                       (w/fv (list 7.0 -2.0 5.0)) 1.0e-12)
+             (w/close? (w/fv (list (f64/ (m/f64-hypot 3.0e200 4.0e200) 1.0e200))) (w/fv (list 5.0)) 1.0e-14)
+             (null (m/mat-invert (m/make-matrix 1.0 2.0 2.0 4.0 0.0 0.0)))
+             (not (null (m/mat-invert (m/mat-scale 1.0e200 1.0e-200))))
+             (m/mat-finite? a) (not (m/mat-finite? (m/make-matrix (w/nan) 0.0 0.0 1.0 0.0 0.0))))
+        (list (lanes inv) (m/mat-max-scale (m/make-matrix 3.0 4.0 0.0 1.0 0.0 0.0))
+          (m/f64-hypot 3.0e200 4.0e200) (lanes (or (m/mat-invert (m/mat-scale 1.0e200 1.0e-200)) (m/mat-id))))))))
+
+;; Rotation and skew at angles with known sines, plus a full turn on generated points.
+(def- rotation-cases () -> str
+  (let* ((r (m/mat-rotate-deg 90.0)) (r180 (m/mat-rotate-deg 180.0))
+         (full (m/mat-mul r (m/mat-mul r (m/mat-mul r r)))))
+    (w/holds "rotation and skew"
+      (and (w/close? (w/fv (list (m/mat-apply-x r 3.0 4.0) (m/mat-apply-y r 3.0 4.0)
+                                 (m/mat-apply-x r180 3.0 4.0) (m/mat-apply-y r180 3.0 4.0)
+                                 (m/mat-apply-x full 3.0 4.0) (m/mat-apply-y full 3.0 4.0)
+                                 (m/matrix-c (m/mat-skew-x (f64/ (m/pi) 4.0)))
+                                 (m/matrix-b (m/mat-skew-y (f64/ (m/pi) 4.0)))))
+                     (w/fv (list -4.0 3.0 -3.0 -4.0 3.0 4.0 1.0 1.0)) 1.0e-13)
+           (w/same? (lanes (m/mat-rotate (w/nan))) (lanes (m/mat-id))))
+      (list (lanes r) (lanes r180) (lanes full) (lanes (m/mat-skew-x (f64/ (m/pi) 4.0)))))))
+
+;; The perspective camera at its depth floor and away from it, with roll, pitch and depth.
+(def- camera-cases () -> str
+  (w/holds "camera rotation projection depth"
+    (and (w/close? (w/fv (list (m3/m3-rot-x 3.0 4.0 0.6 0.8) (m3/m3-rot-y 3.0 4.0 0.6 0.8)
+                               (m3/m3-proj-s 20.0 300.0) (m3/m3-proj-s 0.1 300.0)
+                               (m3/m3-proj-x 10.0 0.0 20.0 180.0 300.0 1.0 0.0)
+                               (m3/m3-proj-y 0.0 10.0 20.0 320.0 300.0 1.0 0.0)
+                               (m3/m3-quat-pitch-y 10.0 0.0) (m3/m3-lerp 2.0 6.0 0.25)
+                               (m3/m3-clamp (w/nan) -1.0 1.0) (m3/m3-clamp01 2.0)))
+                   (w/fv (list -1.4 4.8 15.0 750.0 330.0 170.0 10.0 3.0 -1.0 1.0)) 1.0e-5)
+         (fx= (m3/m3-depth-u16 0.5) 1) (fx= (m3/m3-depth-u16 1000.0) 65535)
+         (fx= (m3/m3-pack-rgba 255 128 0 255) 4286578943))
+    (list (m3/m3-proj-x 10.0 0.0 20.0 180.0 300.0 0.6 0.8) (m3/m3-proj-y 10.0 0.0 20.0 320.0 300.0 0.6 0.8)
+      (m3/m3-quat-pitch-y 10.0 1.0) (m3/m3-depth-u16 32.25) (m3/m3-shade-rgba 4286578943 0.5))))
+
+;; A collision as hit, normal and penetration.
+(def- hit ((h col/CircleAabbHit)) -> any
+  (list (col/circleaabbhit-hit h) (col/circleaabbhit-nx h) (col/circleaabbhit-ny h) (col/circleaabbhit-pen h)))
+
+;; Corners, faces, a center inside the box, touching at exactly the radius, and coordinates
+;; whose squares overflow. Non-finite input fails closed rather than reporting a hit.
+(def- collision-cases () -> str
+  (cat (w/holds "circle box normals and penetration"
+         ;; Every face from outside and again from inside, where the nearest face decides.
+         ;; One left-face case can't tell a swapped right, top or bottom branch from a right one.
+         (and (w/same? (hit (col/circle-aabb-test -3.0 5.0 5.0 0.0 0.0 10.0 10.0)) (list t -1.0 0.0 2.0))
+              (w/same? (hit (col/circle-aabb-test 13.0 5.0 5.0 0.0 0.0 10.0 10.0)) (list t 1.0 0.0 2.0))
+              (w/same? (hit (col/circle-aabb-test 5.0 -3.0 5.0 0.0 0.0 10.0 10.0)) (list t 0.0 -1.0 2.0))
+              (w/same? (hit (col/circle-aabb-test 5.0 13.0 5.0 0.0 0.0 10.0 10.0)) (list t 0.0 1.0 2.0))
+              (w/same? (hit (col/circle-aabb-test 2.0 5.0 1.0 0.0 0.0 10.0 10.0)) (list t -1.0 0.0 3.0))
+              (w/same? (hit (col/circle-aabb-test 8.0 5.0 1.0 0.0 0.0 10.0 10.0)) (list t 1.0 0.0 3.0))
+              (w/same? (hit (col/circle-aabb-test 5.0 2.0 1.0 0.0 0.0 10.0 10.0)) (list t 0.0 -1.0 3.0))
+              (w/same? (hit (col/circle-aabb-test 5.0 8.0 1.0 0.0 0.0 10.0 10.0)) (list t 0.0 1.0 3.0))
+              (w/same? (hit (col/circle-aabb-test -5.0 5.0 5.0 0.0 0.0 10.0 10.0)) (list t -1.0 0.0 0.0))
+              (w/same? (hit (col/circle-aabb-test -6.0 5.0 5.0 0.0 0.0 10.0 10.0)) (list nil 0.0 0.0 0.0))
+              (w/close? (w/fv (list (col/circleaabbhit-nx (col/circle-aabb-test -3.0 -4.0 10.0 0.0 0.0 10.0 10.0))
+                                    (col/circleaabbhit-ny (col/circle-aabb-test -3.0 -4.0 10.0 0.0 0.0 10.0 10.0))
+                                    (col/circleaabbhit-pen (col/circle-aabb-test -3.0 -4.0 10.0 0.0 0.0 10.0 10.0))))
+                        (w/fv (list -0.6 -0.8 5.0)) 1.0e-14)
+              ;; The same 3-4-5 corner scaled until every square overflows. Only the scaled
+              ;; resolver can answer it, and the normal has to stay (-0.6, -0.8) there.
+              (col/circleaabbhit-hit (col/circle-aabb-test -3.0e307 -4.0e307 1.0e308 0.0 0.0 1.0e308 1.0e308))
+              (w/close? (w/fv (list (col/circleaabbhit-nx (col/circle-aabb-test -3.0e307 -4.0e307 1.0e308 0.0 0.0 1.0e308 1.0e308))
+                                    (col/circleaabbhit-ny (col/circle-aabb-test -3.0e307 -4.0e307 1.0e308 0.0 0.0 1.0e308 1.0e308))))
+                        (w/fv (list -0.6 -0.8)) 1.0e-14))
+         (list (hit (col/circle-aabb-test -3.0 -4.0 10.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test -3.0e307 -4.0e307 1.0e308 0.0 0.0 1.0e308 1.0e308))
+           (hit (col/circle-aabb-test 13.0 5.0 5.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 5.0 -3.0 5.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 5.0 13.0 5.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 8.0 5.0 1.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 5.0 2.0 1.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 5.0 8.0 1.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 2.0 5.0 1.0 0.0 0.0 10.0 10.0))
+           (hit (col/circle-aabb-test 5.0 9.0 2.0 0.0 0.0 10.0 10.0))))
+    (w/check "extreme and nonfinite collision"
+      (list (col/circle-circle-hit? 0.0 0.0 1.0e308 1.5e308 0.0 1.0e308)
+        (col/circle-circle-hit? 0.0 0.0 1.0e-308 3.0e-308 0.0 1.0e-308)
+        (col/circle-circle-hit? 0.0 0.0 1.0e-308 2.0e-308 0.0 1.0e-308)
+        (col/circle-circle-hit? (w/nan) 0.0 1.0 0.0 0.0 1.0)
+        (col/circle-circle-hit? 0.0 0.0 -1.0 0.0 0.0 1.0)
+        (col/aabb-aabb-hit? 0.0 0.0 1.0e308 1.0 1.0e308 0.0 1.0 1.0)
+        (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 10.0 10.0 5.0 5.0)
+        (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 10.5 0.0 5.0 5.0)
+        (hit (col/circle-aabb-test (w/inf) 0.0 1.0 0.0 0.0 10.0 10.0)))
+      (list t nil t nil nil t t nil (list nil 0.0 0.0 0.0)))
+    (w/holds "reflection keeps speed"
+      (w/close? (w/fv (list (col/reflect-axis-vx 30.0 40.0 -0.6 -0.8) (col/reflect-axis-vy 30.0 40.0 -0.6 -0.8)
+                            (col/reflect-axis-vx -30.0 12.0 -1.0 0.0) (col/reflect-axis-vy -30.0 12.0 -1.0 0.0)))
+                (w/fv (list -30.0 -40.0 -30.0 12.0)) 1.0e-12)
+      (list (col/reflect-axis-vx 30.0 40.0 -0.6 -0.8) (col/reflect-axis-vy 30.0 40.0 -0.6 -0.8)))))
+
+;; Packed single-precision lanes.
+(def- f32 ((xs (list f64))) -> f32-vec (f32-vec-from-list xs))
+
+;; Distances whose answers are exact, then exact search over points placed at known distances.
+;; The batch route has to name the same neighbours, padding included.
+(def- vector-cases () -> str
+  (let* ((a (f32 (list 3.0 4.0))) (b (f32 (list 0.0 0.0))) (c (f32 (list -4.0 3.0)))
+         (ix (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list 10 20 30 40))
+               (vec (f32 (list 3.0 4.0)) (f32 (list 1.0 0.0)) (f32 (list 0.0 2.0)) (f32 (list 6.0 8.0)))))
+         (ix2 (vec/flat-vec-insert ix 50 (f32 (list 0.0 0.0)))))
+    (cat (w/holds "vector distances"
+           (w/close? (w/fv (list (vec/vec-dist-l2sq a b 25.0 0.0) (vec/vec-dist-cosine a c 25.0 25.0)
+                                 (vec/vec-dist-cosine a a 25.0 25.0) (vec/vec-dist-ip a c 25.0 25.0)
+                                 ;; Inner product wasn't judged away from an orthogonal pair, where
+                                 ;; dropping it entirely would also answer zero.
+                                 (vec/vec-dist-ip a a 25.0 25.0) (vec/vec-dist-ip a (f32 (list 1.0 1.0)) 25.0 2.0)
+                                 (vec/vec-dist-ip a (f32 (list -1.0 2.0)) 25.0 5.0)
+                                 (vec/vec-dist-compute (vec/VecDistIP) a (f32 (list 1.0 1.0)) 25.0 2.0)
+                                 (vec/vec-dist-compute (vec/VecDistL2) a b 25.0 0.0)
+                                 (vec/vec-dist-cosine a b 25.0 0.0) (vec/vec-dist-l2sq a (f32 (list 1.0 1.0)) 25.0 2.0)))
+                     (w/fv (list 25.0 1.0 0.0 0.0 -25.0 -7.0 -5.0 -7.0 25.0 1.0 13.0)) 1.0e-14)
+           (list (vec/vec-dist-l2sq a b 25.0 0.0) (vec/vec-dist-cosine a c 25.0 25.0) (vec/vec-dist-ip a a 25.0 25.0)))
+      (w/check "flat exact search and batch"
+        (list (vec/flat-vec-count ix2) (vec/flat-vec-search ix2 (f32 (list 0.0 0.0)) 3)
+          (vec/flat-vec-search-batch ix2 (vec (f32 (list 0.0 0.0)) (f32 (list 6.0 8.0))) 2)
+          (vec/flat-vec-search ix2 (f32 (list 0.0 0.0 0.0)) 2)
+          (vec/flat-vec-search-batch ix2 (vec (f32 (list 0.0 0.0))) 7))
+        (list 5 (list (cons 50 0.0) (cons 20 1.0) (cons 30 4.0))
+          (i64-vec-from-list (list 50 20 40 10)) nil (i64-vec-from-list (list 50 20 30 10 40 -1 -1)))))))
+
+;; A gray ramp whose pixel is its position, so a moved pixel says where it came from.
+(def- ramp ((n i64) (i i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out (ramp n (fx+ i 1) (u8-vec-set out i (fxmod i 251)))))
+
+;; Every pixel of an image, with its size.
+(def- gray ((g vc/GrayImg)) -> any (list (vc/grayimg-w g) (vc/grayimg-h g) (vc/grayimg-data g)))
+
+;; Pixels from i of a pattern with no smooth structure for a resampler to get right by luck.
+(def- pattern-into ((i i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i (len out)) out (pattern-into (fx+ i 1) (u8-vec-set out i (fxmod (fx+ (fx* i 47) 13) 251)))))
+
+;; Normalized sinc, sin(pi x) / (pi x), with the removable point at zero.
+(def- sinc ((x f64)) -> f64
+  (if (f64< (if (f64< x 0.0) (f64- 0.0 x) x) 1.0e-12) 1.0
+    (let ((px (f64* (m/pi) x))) (f64/ (m/f64-sin px) px))))
+
+;; The Lanczos-3 kernel itself: a sinc times the sinc of a third of the distance, cut off at
+;; three lobes. Dropping the second factor, or cutting at two, changes almost every pixel
+;; of the pattern above, which is what makes the comparison below worth running.
+(def- lanczos ((t f64)) -> f64
+  (let ((a (if (f64< t 0.0) (f64- 0.0 t) t)))
+    (if (f64< a 3.0) (f64* (sinc a) (sinc (f64/ a 3.0))) 0.0)))
+
+;; Weight of source lane i for output lane o of one axis. Centers map as (o + 1/2) * src / dst
+;; - 1/2, and a shrinking axis widens the kernel by its ratio so it still covers three lobes
+;; of the output. Lanes outside the support weigh zero, so summing every lane is exact.
+(def- axis-weight ((src i64) (dst i64) (o i64) (i i64)) -> f64
+  (let* ((ratio (f64/ (f64 src) (f64 dst)))
+         (center (f64- (f64* (f64+ (f64 o) 0.5) ratio) 0.5))
+         (scale (if (f64> ratio 1.0) ratio 1.0)))
+    (lanczos (f64/ (f64- (f64 i) center) scale))))
+
+;; Sum of one axis weights from i, for normalization at the edges.
+(def- axis-sum ((src i64) (dst i64) (o i64) (i i64) (sum f64)) -> f64
+  (if (fx>= i src) sum (axis-sum src dst o (fx+ i 1) (f64+ sum (axis-weight src dst o i)))))
+
+;; One source row of the direct two-dimensional sum, over columns from sx.
+(def- lanczos-row ((data u8-vec) (sw i64) (dw i64) (x i64) (sy i64) (sx i64) (sum f64)) -> f64
+  (if (fx>= sx sw) sum
+    (lanczos-row data sw dw x sy (fx+ sx 1)
+      (f64+ sum (f64* (axis-weight sw dw x sx) (f64 (u8-vec-ref data (fx+ (fx* sy sw) sx))))))))
+
+;; Direct unnormalized pixel value, over source rows from sy. The kernel is a product of the
+;; two axis kernels, so this needs no separable pass and shares no code with one.
+(def- lanczos-sum ((data u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (x i64) (y i64) (sy i64) (sum f64)) -> f64
+  (if (fx>= sy sh) sum
+    (lanczos-sum data sw sh dw dh x y (fx+ sy 1)
+      (f64+ sum (f64* (axis-weight sh dh y sy) (lanczos-row data sw dw x sy 0 0.0))))))
+
+;; A resampled value as a byte: clamp into [0, 255], then round to nearest.
+(def- byte-of ((v f64)) -> i64
+  (cond ((f64< v 0.0) 0) ((f64> v 255.0) 255) (t (f64->int (f64+ v 0.5)))))
+
+;; Reference pixels from t, in row-major order.
+(def- lanczos-into ((data u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (t i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= t (len out)) out
+    (let ((x (fxmod t dw)) (y (/ t dw)))
+      (lanczos-into data sw sh dw dh (fx+ t 1)
+        (u8-vec-set out t (byte-of (f64/ (lanczos-sum data sw sh dw dh x y 0 0.0)
+                                         (f64* (axis-sum sw dw x 0 0.0) (axis-sum sh dh y 0 0.0)))))))))
+
+;; The whole reference image for one pair of sizes.
+(def- lanczos-reference ((data u8-vec) (sw i64) (sh i64) (dw i64) (dh i64)) -> u8-vec
+  (lanczos-into data sw sh dw dh 0 (u8-vec-make (fx* dw dh) 0)))
+
+;; Explicit limits on the parallel resampler and the affine warp. The parallel result must equal
+;; the serial one under the same limits, a translation must move pixels by its offset, and a
+;; limit that's too small must refuse before it allocates.
+(def- vision-cases () -> str
+  (let* ((g (w/must (vc/vision-gray-new 64 48 (ramp 3072 0 (u8-vec-make 3072 0)))))
+         (lim (vc/vision-limits 512 512 262144 64))
+         (a (w/must (vg/vision-resize-opts g 173 131 'lanczos3 lim)))
+         (b (w/must (vg/vision-resize-par-opts g 173 131 'lanczos3 lim)))
+         (flat (w/must (vg/vision-resize-par-opts (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173))) 91 67 'bicubic lim)))
+         (moved (w/must (vg/vision-warp-affine-opts g (w/fv (list 1.0 0.0 5.0 0.0 1.0 3.0)) 64 48 'zero lim)))
+         (same (w/must (vg/vision-warp-affine-opts g (w/fv (list 1.0 0.0 0.0 0.0 1.0 0.0)) 64 48 'clamp lim)))
+         ;; Sizes that aren't ratios anyone would special-case, growing and shrinking, so
+         ;; output centers land between source pixels and the shrinking axis widens its kernel.
+         (pattern (pattern-into 0 (u8-vec-make 221 0)))
+         (small (w/must (vc/vision-gray-new 17 13 pattern)))
+         (up (w/must (vg/vision-resize-par-opts small 29 23 'lanczos3 lim)))
+         (down (w/must (vg/vision-resize-par-opts small 11 7 'lanczos3 lim))))
+    (cat (w/holds "parallel resample under limits"
+           (and (vc/vision-gray-equal? a b) (fx= (vc/vision-gray-at flat 45 33) 173)
+                (fx= (vc/grayimg-w b) 173) (fx= (vc/grayimg-h b) 131)
+                ;; Serial and parallel agreeing, and a flat image staying flat, would both
+                ;; survive a wrong lobe. Every pixel here is the direct sinc product above.
+                (w/same? (vc/grayimg-data up) (lanczos-reference pattern 17 13 29 23))
+                (w/same? (vc/grayimg-data down) (lanczos-reference pattern 17 13 11 7))
+                (vc/vision-gray-equal? up (w/must (vg/vision-resize-opts small 29 23 'lanczos3 lim))))
+           (list (gray b) (gray up) (gray down) (vc/vision-gray-at flat 0 0) (vc/vision-gray-at flat 90 66)))
+      (w/holds "affine warp under limits"
+        (and (vc/vision-gray-equal? g same)
+             (fx= (vc/vision-gray-at moved 15 13) (vc/vision-gray-at g 10 10))
+             (fx= (vc/vision-gray-at moved 0 0) 0))
+        (list (gray moved))))))
+
+;; Refusals with their whole messages, limits included.
+(def- refusals () -> str
+  (let* ((g (w/must (vc/vision-gray-new 64 48 (ramp 3072 0 (u8-vec-make 3072 0)))))
+         (small (vc/vision-limits 100 512 262144 64)))
+    (w/check "geometry refusals"
+      (list (w/err-of (vg/vision-resize-par-opts g 173 131 'lanczos3 small))
+        (w/err-of (vg/vision-warp-affine-opts g (w/fv (list 1.0 0.0 0.0)) 64 48 'zero (vc/vision-default-limits)))
+        (w/err-of (vg/vision-warp-affine-opts g (w/fv (list (w/nan) 0.0 0.0 0.0 1.0 0.0)) 64 48 'zero (vc/vision-default-limits)))
+        (w/err-of (vg/vision-resize-opts g 0 10 'nearest (vc/vision-default-limits)))
+        (w/err-of (vc/vision-gray-new 4 4 (u8-vec-make 3 0))))
+      (list "vision: width exceeds limit" "vision: affine matrix must have 6 elements [a b tx c d ty]"
+        "vision: affine matrix contains non-finite value" "vision: dimensions must be positive"
+        "vision: gray buffer length mismatch"))))
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (affine-cases) (rotation-cases) (camera-cases) (collision-cases)
+              (vector-cases) (vision-cases) (refusals))))

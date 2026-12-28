@@ -1,0 +1,320 @@
+;;; Dense and exact linear algebra with independently known answers, for win64_linalg_dsp_parity_test.aln.
+;;; The older numerical suite prints broad generated transcripts. This program instead pins whole
+;;; factorizations, reconstructs them with a naive product written here, and checks exact rational
+;;; matrix operations that no Windows suite called before.
+
+(import ld_show :as w)
+(import num.linalg :as la)
+(import num.rational :as q)
+(import num.rational_mat :as qm)
+(import result :as res)
+
+;; A matrix from literal rows, which must be accepted.
+(def- mat ((rows (list (list f64)))) -> la/Matrix (w/must (la/mat-from-lists rows)))
+
+;; Shape and every lane of a matrix.
+(def- whole ((m la/Matrix)) -> any (list (la/matrix-rows m) (la/matrix-cols m) (la/matrix-data m)))
+
+;; Entry i of a rows by cols integer matrix whose products stay exact in binary64.
+(def- int-lane ((i i64) (cols i64) (seed i64)) -> f64
+  (f64 (fx- (fxmod (fx+ (fx+ (fx* (/ i cols) 7) (fx* (fxmod i cols) 3)) seed) 11) 5)))
+
+;; Fill an integer matrix from lane i.
+(def- int-into ((v !f64-vec) (i i64) (cols i64) (seed i64)) -> f64-vec
+  (if (fx>= i (len v)) v (int-into (f64-vec-set v i (int-lane i cols seed)) (fx+ i 1) cols seed)))
+
+;; An exact integer matrix of the given shape.
+(def- int-mat ((rows i64) (cols i64) (seed i64)) -> la/Matrix
+  (w/must (la/mat-new rows cols (int-into (f64-vec-make (fx* rows cols) 0.0) 0 cols seed))))
+
+;; One naive dot product from k. This is the reference, so it shares no code with the library.
+(def- naive-dot ((a la/Matrix) (b la/Matrix) (i i64) (j i64) (k i64) (sum f64)) -> f64
+  (if (fx>= k (la/matrix-cols a)) sum
+    (naive-dot a b i j (fx+ k 1)
+      (f64+ sum (f64* (f64-vec-ref (la/matrix-data a) (fx+ (fx* i (la/matrix-cols a)) k))
+                      (f64-vec-ref (la/matrix-data b) (fx+ (fx* k (la/matrix-cols b)) j)))))))
+
+;; Lanes from t of the naive product.
+(def- naive-into ((a la/Matrix) (b la/Matrix) (t i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= t (len out)) out
+    (naive-into a b (fx+ t 1)
+      (f64-vec-set out t (naive-dot a b (/ t (la/matrix-cols b)) (fxmod t (la/matrix-cols b)) 0 0.0)))))
+
+;; The naive product, as lanes.
+(def- naive-mul ((a la/Matrix) (b la/Matrix)) -> f64-vec
+  (naive-into a b 0 (f64-vec-make (fx* (la/matrix-rows a) (la/matrix-cols b)) 0.0)))
+
+;; Transposed lanes of a small matrix, built here rather than by the library.
+(def- transpose-mat ((a la/Matrix)) -> la/Matrix
+  (w/must (la/mat-new (la/matrix-cols a) (la/matrix-rows a)
+            (transpose-into a 0 (f64-vec-make (len (la/matrix-data a)) 0.0)))))
+
+;; Lanes from t of a transpose.
+(def- transpose-into ((a la/Matrix) (t i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= t (len out)) out
+    (let ((r (/ t (la/matrix-rows a))) (c (fxmod t (la/matrix-rows a))))
+      (transpose-into a (fx+ t 1)
+        (f64-vec-set out t (f64-vec-ref (la/matrix-data a) (fx+ (fx* c (la/matrix-cols a)) r)))))))
+
+;; Identity lanes of order n, for judging orthonormal factors.
+(def- eye-lanes ((n i64) (t i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= t (len out)) out
+    (eye-lanes n (fx+ t 1) (f64-vec-set out t (if (fx= (/ t n) (fxmod t n)) 1.0 0.0)))))
+
+;; True when every entry below the diagonal of m is exactly zero.
+(def- upper? ((m la/Matrix) (t i64)) -> bool
+  (or (fx>= t (len (la/matrix-data m)))
+      (and (or (not (fx> (/ t (la/matrix-cols m)) (fxmod t (la/matrix-cols m))))
+               (f64= (f64-vec-ref (la/matrix-data m) t) 0.0))
+           (upper? m (fx+ t 1)))))
+
+;; True when the naive product of a and b is the identity. Reconstruction alone can't say
+;; this: U = A with unit singular values and V = I reconstructs A perfectly.
+(def- identity-product? ((a la/Matrix) (b la/Matrix)) -> bool
+  (let ((gram (naive-mul a b)))
+    (w/close? gram (eye-lanes (la/matrix-rows a) 0 (f64-vec-make (len gram) 0.0)) 1.0e-12)))
+
+;; True when lanes from i are non-negative and never rise. Each lane must also be a number,
+;; because no ordered comparison with a NaN is true and a negated one would accept it.
+(def- descending? ((v f64-vec) (i i64)) -> bool
+  (or (fx>= i (len v))
+      (let ((x (f64-vec-ref v i)))
+        (and (or (f64> x 0.0) (f64= x 0.0))
+             (or (fx>= (fx+ i 1) (len v))
+                 (let ((y (f64-vec-ref v (fx+ i 1)))) (or (f64> x y) (f64= x y))))
+             (descending? v (fx+ i 1))))))
+
+;; Tiled and parallel products against the naive reference. Both shapes cross tile and SIMD tails,
+;; and the integer data makes the right answer exact, so fused multiply-add can't excuse a lane.
+(def- products () -> str
+  (let* ((a (int-mat 37 31 2)) (b (int-mat 31 29 5)) (got (w/must (la/mat-mul a b)))
+         (big-a (int-mat 129 97 3)) (big-b (int-mat 97 65 8)) (par (w/must (la/mat-mul-par big-a big-b))))
+    (cat (w/check "tiled product equals the naive product" (whole got) (list 37 29 (naive-mul a b)))
+      (w/holds "parallel product equals the naive product"
+        (w/same? (la/matrix-data par) (naive-mul big-a big-b)) (list (whole par) (w/digest (la/matrix-data par)))))))
+
+;; Entry of the blocked-LU matrix. Its rows are a diagonally dominant matrix with the row
+;; order permuted by five modulo 33, so the large entry of each row sits away from the
+;; diagonal and every panel has to pivot before it can eliminate anything.
+(def- blocked-lane ((r i64) (c i64)) -> f64
+  (let ((pr (fxmod (fx+ (fx* 5 r) 7) 33)))
+    (if (fx= pr c) 70.0 (f64 (fx- (fxmod (fx+ (fx* pr 7) (fx* c 3)) 5) 2)))))
+
+;; Lanes from t of the blocked-LU matrix.
+(def- blocked-into ((t i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= t (len out)) out (blocked-into (fx+ t 1) (f64-vec-set out t (blocked-lane (/ t 33) (fxmod t 33))))))
+
+;; The known solution of the blocked system, lane i repeating -3 through 3.
+(def- blocked-solution-into ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (blocked-solution-into (fx+ i 1) (f64-vec-set out i (f64 (fx- (fxmod i 7) 3))))))
+
+;; Naive matrix times column vector, through the naive product above.
+(def- naive-vec ((a la/Matrix) (x f64-vec)) -> f64-vec
+  (naive-mul a (w/must (la/mat-new (len x) 1 x))))
+
+;; A matrix that needs pivoting, judged on its whole determinant, solve and inverse. The inverse
+;; entries are the exact seventeenths of the adjugate, not values read back from the library.
+(def- lu-cases () -> str
+  ;; 33 rows clear the unblocked route, which stops at 16, and need more than one panel with a
+  ;; trailing update between them. Its right-hand side comes from the naive product, so the
+  ;; solution is known before the library sees the matrix.
+  (let* ((a (mat (list (list 0.0 2.0 1.0) (list 1.0 0.0 3.0) (list 4.0 5.0 6.0))))
+         (swap (mat (list (list 0.0 1.0) (list 1.0 0.0))))
+         (inv (w/must (la/mat-inv a)))
+         (big (w/must (la/mat-new 33 33 (blocked-into 0 (f64-vec-make 1089 0.0)))))
+         (known (blocked-solution-into 0 (f64-vec-make 33 0.0)))
+         (solved (w/must (la/lu-solve big (naive-vec big known))))
+         (big-inv (w/must (la/mat-inv big)))
+         (want (w/fv (list (f64/ -15.0 17.0) (f64/ -7.0 17.0) (f64/ 6.0 17.0)
+                           (f64/ 6.0 17.0) (f64/ -4.0 17.0) (f64/ 1.0 17.0)
+                           (f64/ 5.0 17.0) (f64/ 8.0 17.0) (f64/ -2.0 17.0)))))
+    (w/holds "pivoted determinant solve and inverse"
+      (and (w/close? (la/matrix-data inv) want 1.0e-14)
+           (w/close? (w/must (la/lu-solve a (w/fv (list 7.0 10.0 32.0)))) (w/fv (list 1.0 2.0 3.0)) 1.0e-13)
+           ;; close? rejects a NaN determinant, which a negated comparison would accept. The
+           ;; first matrix needs two row swaps, so a lost permutation sign would still give
+           ;; 17; the swap matrix needs one, and its determinant is -1 only with the sign.
+           (w/close? (w/fv (list (w/must (la/mat-det a)) (w/must (la/mat-det swap))))
+                     (w/fv (list 17.0 -1.0)) 1.0e-12)
+           (w/close? (w/must (la/lu-solve swap (w/fv (list 5.0 -2.0)))) (w/fv (list -2.0 5.0)) 1.0e-14)
+           (w/close? solved known 1.0e-11)
+           (identity-product? big big-inv) (identity-product? big-inv big)
+           (la/matrix-p a) (la/qrfactor-p (w/must (la/qr a))))
+      (list (la/mat-det a) (la/mat-det swap) (la/lu-solve a (w/fv (list 7.0 10.0 32.0))) (whole inv)
+        solved (w/digest (la/matrix-data big-inv)) (w/max-diff solved known)))))
+
+;; Cholesky of a matrix built from a known factor, so the factor itself is the known answer.
+(def- chol-cases () -> str
+  (let* ((a (mat (list (list 4.0 2.0 2.0) (list 2.0 10.0 7.0) (list 2.0 7.0 14.0))))
+         (l (w/must (la/chol a))))
+    (w/holds "cholesky factor and solve"
+      (and (w/close? (la/matrix-data l) (w/fv (list 2.0 0.0 0.0 1.0 3.0 0.0 1.0 2.0 3.0)) 1.0e-14)
+           (w/close? (naive-mul l (transpose-mat l)) (la/matrix-data a) 1.0e-13)
+           (w/close? (w/must (la/chol-solve a (w/fv (list 14.0 43.0 58.0)))) (w/fv (list 1.0 2.0 3.0)) 1.0e-13))
+      (list (whole l) (la/chol-solve a (w/fv (list 14.0 43.0 58.0)))))))
+
+;; QR of a tall generated matrix. A factor is only right when Q is orthonormal, R is upper
+;; triangular and the naive product of the two gives the input back.
+(def- qr-cases () -> str
+  (let* ((a (w/must (la/mat-new 17 6 (w/gen 102 41)))) (f (w/must (la/qr a)))
+         (qq (la/qrfactor-q f)) (r (la/qrfactor-r f))
+         (gram (naive-mul (transpose-mat qq) qq)))
+    (w/holds "qr is orthonormal upper and reconstructs"
+      (and (w/close? gram (eye-lanes (la/matrix-cols qq) 0 (f64-vec-make (len gram) 0.0)) 1.0e-12)
+           (upper? r 0) (w/close? (naive-mul qq r) (la/matrix-data a) 1.0e-12)
+           (w/close? (w/must (la/qr-solve (mat (list (list 1.0 0.0) (list 0.0 1.0) (list 1.0 1.0)))
+                                    (w/fv (list 1.0 2.0 3.0))))
+                     (w/fv (list 1.0 2.0)) 1.0e-13))
+      (list (whole qq) (whole r) (w/max-diff (naive-mul qq r) (la/matrix-data a))))))
+
+;; Columns of u scaled by s, so a naive product with Vt reconstructs the input.
+(def- scale-cols ((u la/Matrix) (s f64-vec) (t i64) (out !f64-vec)) -> la/Matrix
+  (if (fx>= t (len out)) (w/must (la/mat-new (la/matrix-rows u) (la/matrix-cols u) out))
+    (scale-cols u s (fx+ t 1)
+      (f64-vec-set out t (f64* (f64-vec-ref (la/matrix-data u) t)
+                               (if (fx< (fxmod t (la/matrix-cols u)) (len s))
+                                 (f64-vec-ref s (fxmod t (la/matrix-cols u))) 0.0))))))
+
+;; Singular values that are known by construction, beside a reconstruction of a matrix with no
+;; zeros to hide behind.
+(def- svd-cases () -> str
+  (let* ((d (mat (list (list 3.0 0.0 0.0) (list 0.0 2.0 0.0) (list 0.0 0.0 1.0) (list 0.0 0.0 0.0))))
+         (a (w/must (la/mat-new 11 7 (w/gen 77 43)))) (f (w/must (la/svd a)))
+         (u (la/svdresult-u f)) (s (la/svdresult-s f))
+         (vt (la/svdresult-vt f)) (v (transpose-mat vt))
+         (back (naive-mul (scale-cols u s 0 (f64-vec-make (len (la/matrix-data u)) 0.0)) vt)))
+    (w/holds "svd values and reconstruction"
+      ;; Reconstruction and known values on a diagonal matrix still accept U = A, unit
+      ;; singular values and V = I on this one. Orthonormal columns on both sides, read in
+      ;; both orders for the square factor, plus ordered non-negative values, don't.
+      (and (w/close? (la/svdresult-s (w/must (la/svd d))) (w/fv (list 3.0 2.0 1.0)) 1.0e-13)
+           (w/close? back (la/matrix-data a) 1.0e-12)
+           (identity-product? (transpose-mat u) u)
+           (identity-product? v vt) (identity-product? vt v)
+           (descending? s 0) (fx> (len s) 0) (f64> (f64-vec-ref s 0) (f64-vec-ref s (fx- (len s) 1)))
+           (la/svdresult-p f))
+      (list s (whole u) (whole (la/svdresult-vt f)) (w/max-diff back (la/matrix-data a))))))
+
+;; Largest residual lane of A v - lambda v over the eigenvector columns.
+(def- eig-residual ((a la/Matrix) (vals f64-vec) (vecs la/Matrix)) -> f64
+  (let* ((av (naive-mul a vecs))
+         (lv (la/matrix-data (scale-cols vecs vals 0 (f64-vec-make (len (la/matrix-data vecs)) 0.0)))))
+    (w/max-diff av lv)))
+
+;; The second-difference matrix, whose eigenvalues are 2 - sqrt(2), 2 and 2 + sqrt(2), with
+;; every eigenvector judged by its residual rather than by a sign convention.
+(def- eig-cases () -> str
+  (let* ((a (mat (list (list 2.0 1.0 0.0) (list 1.0 2.0 1.0) (list 0.0 1.0 2.0))))
+         (f (w/must (la/sym-eig a))) (vals (la/symeigresult-values f))
+         (vecs (la/symeigresult-vectors f)))
+    (w/holds "eigenvalues and residuals"
+      ;; Zero vectors have a zero residual, so the residual alone says nothing about the
+      ;; vectors. Their gram matrix in both orders says unit length and mutual orthogonality.
+      (and (w/close? vals (w/fv (list 0.5857864376269049 2.0 3.414213562373095)) 1.0e-13)
+           (w/close? (w/fv (list (eig-residual a vals vecs))) (w/fv (list 0.0)) 1.0e-12)
+           (identity-product? (transpose-mat vecs) vecs)
+           (identity-product? vecs (transpose-mat vecs))
+           (la/symeigresult-p f))
+      (list vals (whole vecs) (eig-residual a vals vecs)))))
+
+;; Norms at both ends of the exponent range. Squaring either matrix in the obvious way gives
+;; infinity or zero, so these lanes show whether the scaling is really there.
+(def- norm-cases () -> str
+  (let* ((huge (mat (list (list 1.0e308 1.0e308)))) (tiny (w/must (la/mat-new 1 2 (w/fv (list 3.0e-320 4.0e-320)))))
+         (d (mat (list (list 10.0 0.0) (list 0.0 1.0)))) (rank2 (mat (list (list 1.0 2.0 3.0) (list 2.0 4.0 6.0) (list 1.0 1.0 1.0)))))
+    (w/holds "scaled norms rank and condition"
+      (and (w/close? (w/fv (list (f64/ (w/must (la/mat-norm-fro huge)) 1.0e308))) (w/fv (list 1.4142135623730951)) 1.0e-14)
+           (w/close? (w/fv (list (f64* (w/must (la/mat-norm-fro tiny)) 1.0e308))) (w/fv (list 5.0e-12)) 1.0e-15)
+           (fx= (w/must (la/mat-rank rank2)) 2)
+           (w/close? (w/fv (list (w/must (la/mat-cond d)) (w/must (la/mat-norm-inf rank2)) (w/must (la/mat-trace d))))
+                     (w/fv (list 10.0 12.0 11.0)) 1.0e-13))
+      (list (la/mat-norm-fro huge) (la/mat-norm-fro tiny) (la/mat-rank rank2) (la/mat-cond d)
+        (la/mat-norm-inf rank2) (la/mat-trace d)))))
+
+;; Signs of zeros and the smallest subnormal, which equality alone would let slip through.
+(def- edge-cases () -> str
+  (let* ((a (w/must (la/mat-new 1 3 (w/fv (list 0.0 -0.0 (bits->f64 1))))))
+         (neg (w/must (la/mat-scale a -1.0))))
+    (w/check "signed zeros and subnormal scale" (whole neg)
+      (list 1 3 (w/fv (list -0.0 0.0 (f64- 0.0 (bits->f64 1))))))))
+
+
+;; Canonical text of a list of rationals.
+(def- rats-shown ((xs (list q/Rat))) -> any
+  (if (null xs) nil (cons (q/rat-to-str (car xs)) (rats-shown (cdr xs)))))
+
+;; Canonical text of rational rows.
+(def- rows-shown ((xs (list (list q/Rat)))) -> any
+  (if (null xs) nil (cons (rats-shown (car xs)) (rows-shown (cdr xs)))))
+
+;; Exact rational matrices. Every operation here is one the older Windows suite never called,
+;; and the answers are canonical fractions, so there's no tolerance to argue about.
+(def- rational-cases () -> str
+  (let* ((lim (qm/mat-limits-default))
+         (half (w/must (q/rat-make 1 2))) (third (w/must (q/rat-make 1 3)))
+         (a (w/must (qm/rat-mat-from-rows lim (list (list half third) (list (q/rat-from-int 2) (q/rat-neg half))))))
+         (eye (w/must (qm/rat-mat-identity lim 2)))
+         (shown (lambda ((m qm/RatMat)) -> any (rows-shown (qm/rat-mat-to-rows m)))))
+    (w/check "rational matrix operations"
+      (list (shown (w/must (qm/rat-mat-add a eye))) (shown (w/must (qm/rat-mat-sub a eye)))
+        (shown (qm/rat-mat-scale (q/rat-from-int 6) a)) (shown (qm/rat-mat-transpose a))
+        (rats-shown (w/must (qm/rat-mat-vec a (list (q/rat-from-int 6) (q/rat-from-int 6)))))
+        (q/rat-to-str (qm/rat-mat-ref a 0 1)) (q/rat-to-str (qm/rat-mat-ref a 9 9))
+        (rats-shown (qm/rat-mat-row a 1)) (rats-shown (qm/rat-mat-row a -1))
+        (qm/rat-mat-eq a a) (qm/rat-mat-eq a eye) (qm/rat-vec-eq (list half) (list half)) (qm/rat-vec-eq (list half) (list third)))
+      (list (list (list "3/2" "1/3") (list "2" "1/2")) (list (list "-1/2" "1/3") (list "2" "-3/2"))
+        (list (list "3" "2") (list "12" "-3")) (list (list "1/2" "2") (list "1/3" "-1/2"))
+        (list "5" "9") "1/3" "0" (list "2" "-1/2") (list "0" "0") t nil t nil))))
+
+;; Refusals with their whole messages. A call that starts succeeding, or refuses a different
+;; thing, changes these bytes.
+(def- refusals () -> str
+  (let* ((a (int-mat 3 4 1)) (sing (mat (list (list 1.0 2.0) (list 2.0 4.0)))))
+    (w/check "linalg refusals"
+      (list (w/err-of (la/mat-mul a a)) (w/err-of (la/mat-trace a)) (w/err-of (la/mat-inv sing))
+        (w/err-of (la/chol (mat (list (list 1.0 2.0) (list 2.0 1.0)))))
+        (w/err-of (la/sym-eig (mat (list (list 1.0 2.0) (list 0.0 1.0)))))
+        (w/err-of (la/mat-new 1 2 (w/fv (list 1.0 (w/nan)))))
+        (w/err-of (la/mat-new 1 2 (w/fv (list 1.0 (w/inf)))))
+        (w/err-of (la/mat-scale a (w/nan))) (w/err-of (la/mat-vec-mul a (w/fv (list 1.0 2.0))))
+        (w/err-of (la/qr-solve (int-mat 2 5 4) (w/fv (list 1.0 2.0))))
+        (w/err-of (qm/rat-mat-add (w/must (qm/rat-mat-identity (qm/mat-limits-default) 2))
+                                  (w/must (qm/rat-mat-identity (qm/mat-limits-default) 3)))))
+      (list "linalg: mat-mul inner dimension mismatch" "linalg: trace requires a square matrix" "linalg: singular matrix"
+        "linalg: matrix is not symmetric positive definite" "linalg: sym-eig requires a symmetric matrix"
+        "linalg: matrix contains non-finite values" "linalg: matrix contains non-finite values"
+        "linalg: scale factor must be finite" "linalg: mat-vec-mul dimension mismatch"
+        "linalg: qr-solve requires rows >= cols" "rational: matrix shapes do not match"))))
+
+;; Sixteen doubles kept live across library calls, then combined with weights that make every
+;; lane matter. Windows keeps six XMM registers callee-saved and passes the rest in memory, so a
+;; register the callee forgot to restore would show up here before anywhere else.
+(def- live ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)
+            (i f64) (j f64) (k f64) (l f64) (m f64) (n f64) (o f64) (p f64)) -> f64
+  (let* ((x (mat (list (list 0.0 2.0 1.0) (list 1.0 0.0 3.0) (list 4.0 5.0 6.0))))
+         (det (w/must (la/mat-det x))) (inv (w/must (la/mat-inv x)))
+         (qr (w/must (la/qr (w/must (la/mat-new 17 6 (w/gen 102 41))))))
+         (sv (w/must (la/svd x))) (dot (w/must (la/mat-dot x x))))
+    (f64+ (f64+ (f64+ (f64* a 1.0) (f64* b 2.0)) (f64+ (f64* c 3.0) (f64* d 5.0)))
+      (f64+ (f64+ (f64+ (f64* e 7.0) (f64* f 11.0)) (f64+ (f64* g 13.0) (f64* h 17.0)))
+        (f64+ (f64+ (f64+ (f64* i 19.0) (f64* j 23.0)) (f64+ (f64* k 29.0) (f64* l 31.0)))
+          (f64+ (f64+ (f64* m 37.0) (f64* n 41.0))
+            (f64+ (f64+ (f64* o 43.0) (f64* p 47.0))
+              (f64+ det (f64+ (f64-vec-ref (la/matrix-data inv) 0)
+                          (f64+ (f64 (la/matrix-rows (la/qrfactor-q qr)))
+                                (f64+ (f64 (len (la/svdresult-s sv))) dot)))))))))))
+
+;; The live-register case, against arithmetic known without the calls: the weighted lanes sum
+;; to 3906, the determinant is 17, the inverse starts at -15/17, Q has 17 rows and the singular
+;; values number three and the matrix dotted with itself is 92.
+(def- live-cases () -> str
+  (w/holds "sixteen live doubles survive calls"
+    (w/close? (w/fv (list (live 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
+              (w/fv (list (f64- 4035.0 (f64/ 15.0 17.0)))) 1.0e-12)
+    (live 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (products) (lu-cases) (chol-cases) (qr-cases) (svd-cases) (eig-cases)
+              (norm-cases) (edge-cases) (rational-cases) (refusals) (live-cases))))
