@@ -31,9 +31,9 @@
     try-parse-autolink parse-inline-link-tail))
   (import doc.markdown_inline :only (BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span
     rfind-byte normalize-code-span inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p
-    count-trailing-spaces repeat-byte-loop d-base
-    match-delims-loop has-inline-syntax-p flat-inline-kind-range
-    render-flat-inline-range sb-push-esc-range-cap stream-md-direct all-space-p))
+    count-trailing-spaces repeat-byte-loop d-base flank-bits-range
+    match-delims-loop has-inline-syntax-p DirectCfg direct-cfg raw-flat-p flat-check-lut
+    stream-raw-inline stream-md-direct all-space-p))
   (import doc.markdown_toks :only (InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen
     ITokLinkClose ITokImgOpen ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-raw-start brkentry-is-image
     brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
@@ -826,18 +826,13 @@
                 (scan-next (pos (at al 2)) (push (ITokSimpleLink (at al 0) "" (at al 1))) (deact-up-to (fx- next-id 1)))
                 (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1))))))
            ((or (fx= c 42) (fx= c 95) (fx= c 126))
-            (let* ((k (count-byte-run s pos n c)) (run-end (fx+ pos k))
-                   (bc (if (fx> pos 0) (byte s (fx- pos 1)) 32))
-                   (ac (if (fx< run-end n) (byte s run-end) 32))
-                   (b-ws (ws-p bc)) (a-ws (ws-p ac)) (b-p (ascii-punct-p bc)) (a-p (ascii-punct-p ac))
-                   (lf (and (not a-ws) (or (not a-p) b-ws b-p)))
-                   (rf (and (not b-ws) (or (not b-p) a-ws a-p)))
-                   (can-open (cond ((fx= c 126) (and (fx<= k 2) lf)) ((fx= c 95) (and lf (or (not rf) b-p))) (t lf)))
-                   (can-close (cond ((fx= c 126) (and (fx<= k 2) rf)) ((fx= c 95) (and rf (or (not lf) a-p))) (t rf))))
+            (let* ((k (count-byte-run s pos n c)) (run-end (fx+ pos k)) (fl0 (flank-bits-range s 0 n pos run-end))
+                   ;; '~' runs past 2 never match; a '_' run flanking both ways matches only between punctuation.
+                   (fl (if (if (fx= c 126) (fx> k 2) (and (fx= c 95) (fx= fl0 3) (not (ascii-punct-p (byte s (fx- pos 1)))))) 0 fl0)))
               (cond
-                ((not (or can-open can-close)) (scan-next (pos run-end) (slice pos run-end)))
+                ((fx= fl 0) (scan-next (pos run-end) (slice pos run-end)))
                 ((fx>= dcnt (max-inline-delims)) (values nil 0 nil -4 nil))
-                (t (scan-next (pos run-end) (push (ITokDelim c k can-open can-close)) (dcnt (fx+ dcnt 1)))))))
+                (t (scan-next (pos run-end) (push (ITokDelim c k (fx= (fxand fl 1) 1) (fx> fl 1))) (dcnt (fx+ dcnt 1)))))))
            ((fx= c 33)
             (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 91))
               (scan-open (fx+ pos 2) t)
@@ -1424,80 +1419,60 @@
   (def- h-close ((lvl i64)) -> str
     (cond ((fx<= lvl 1) "</h1>\n") ((fx= lvl 2) "</h2>\n") ((fx= lvl 3) "</h3>\n") ((fx= lvl 4) "</h4>\n") ((fx= lvl 5) "</h5>\n") (t "</h6>\n")))
 
-  ;; Work item for O(1)-stack inline HTML rendering with URL-check pointer caching.
-  (data RInlW
-    (RIList (xs (list MdInline)) (d i64))
-    (RIClose (tag str)))
+  ;; Suspended outer inline list: the close tag to emit first, the remaining siblings and their depth.
+  (struct RInlF (tag str) (rest (list MdInline)) (d i64))
 
-  ;; Renders MdInline trees into sb in O(1) Wasm32 stack via explicit RInlW worklist.
-  (def- render-inlines-vm ((stk (list RInlW)) (sb !strbuf) (opts MdOpts)
+  ;; Renders MdInline trees into sb in O(1) Wasm32 stack; only nested nodes suspend their siblings on stk.
+  (def- render-inlines-vm ((sb !strbuf) (inlines (list MdInline)) (depth i64) (stk (list RInlF)) (opts MdOpts)
                            (last-ok (? str)) (last-bad (? str))) -> !strbuf
-    (if (null stk) sb
-      (let ((cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)) (rest (cdr stk)))
-        (match (car stk)
-          ((RIClose tag)
-           (let (((s1 !strbuf) (m-sb-push-str sb tag cap)))
-             (if (fx<= (strbuf-len s1) 2) s1 (render-inlines-vm rest s1 opts last-ok last-bad))))
-          ((RIList inlines depth)
-           (cond
-             ((fx> depth md) (m-sb-err-depth sb))
-             ((null inlines) (render-inlines-vm rest sb opts last-ok last-bad))
-             (t
-              (let ((s1 (if (null (cdr inlines)) rest (cons (RIList (cdr inlines) depth) rest))))
-                (match (car inlines)
-                  ((MdText s)
-                   (let (((o1 !strbuf) (m-sb-push-escaped sb s cap)))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-inlines-vm s1 o1 opts last-ok last-bad))))
-                  ((MdCode s)
-                   (let (((o1 !strbuf) (sb-seq sb cap "<code>" (esc s) "</code>")))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-inlines-vm s1 o1 opts last-ok last-bad))))
-                  ((MdEmph xs)
-                   (if (fx>= depth md) (m-sb-err-depth sb)
-                     (let (((o1 !strbuf) (m-sb-push-str sb "<em>" cap)))
-                       (if (fx<= (strbuf-len o1) 2) o1
-                         (render-inlines-vm (cons (RIList xs (fx+ depth 1)) (cons (RIClose "</em>") s1)) o1 opts last-ok last-bad)))))
-                  ((MdStrong xs)
-                   (if (fx>= depth md) (m-sb-err-depth sb)
-                     (let (((o1 !strbuf) (m-sb-push-str sb "<strong>" cap)))
-                       (if (fx<= (strbuf-len o1) 2) o1
-                         (render-inlines-vm (cons (RIList xs (fx+ depth 1)) (cons (RIClose "</strong>") s1)) o1 opts last-ok last-bad)))))
-                  ((MdStrike xs)
-                   (if (fx>= depth md) (m-sb-err-depth sb)
-                     (let (((o1 !strbuf) (m-sb-push-str sb "<del>" cap)))
-                       (if (fx<= (strbuf-len o1) 2) o1
-                         (render-inlines-vm (cons (RIList xs (fx+ depth 1)) (cons (RIClose "</del>") s1)) o1 opts last-ok last-bad)))))
-                  ((MdLink url title xs)
-                   (if (fx>= depth md) (m-sb-err-depth sb)
-                     (let* ((is-ok (cached-safe-url? url last-ok last-bad))
-                            (safe (if is-ok url ""))
-                            (next-ok (if is-ok url last-ok))
-                            (next-bad (if is-ok last-bad url))
-                            ((o1 !strbuf)
-                             (sb-seq sb cap
-                               (if (fx= (len safe) 0) (m-sb-push-str sb "<a href=\"\"" cap) (sb-seq sb cap "<a href=\"" (esc safe) (byte 34)))
-                               (push-title-attr sb cap title) (byte 62))))
-                       (if (fx<= (strbuf-len o1) 2) o1
-                         (render-inlines-vm (cons (RIList xs (fx+ depth 1)) (cons (RIClose "</a>") s1)) o1 opts next-ok next-bad)))))
-                  ((MdImage url alt title)
-                   (let* ((is-ok (cached-safe-url? url last-ok last-bad))
-                          (next-ok (if is-ok url last-ok))
-                          (next-bad (if is-ok last-bad url))
-                          ((o1 !strbuf) (sb-seq sb cap "<img src=\"" (esc (if is-ok url "")) "\" alt=\"" (esc alt) (byte 34)
-                                          (push-title-attr sb cap title) " />")))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-inlines-vm s1 o1 opts next-ok next-bad))))
-                  ((MdHardBreak)
-                   (let (((o1 !strbuf) (m-sb-push-str sb "<br />\n" cap)))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-inlines-vm s1 o1 opts last-ok last-bad))))
-                  ((MdSoftBreak)
-                   (let (((o1 !strbuf) (m-sb-push-str sb (if (mdopts-hard-breaks opts) "<br />\n" "\n") cap)))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-inlines-vm s1 o1 opts last-ok last-bad)))))))))))))
+    (cond
+      ((fx<= (strbuf-len sb) 2) sb)
+      ((null inlines)
+       (if (null stk) sb
+         (let ((f (car stk)))
+           (render-inlines-vm (m-sb-push-str sb (rinlf-tag f) (mdopts-max-output-bytes opts)) (rinlf-rest f) (rinlf-d f)
+             (cdr stk) opts last-ok last-bad))))
+      (t
+       (let ((cap (mdopts-max-output-bytes opts)) (rest (cdr inlines)))
+         (match (car inlines)
+           ((MdText s) (render-inlines-vm (m-sb-push-escaped sb s cap) rest depth stk opts last-ok last-bad))
+           ((MdCode s)
+            (render-inlines-vm (sb-seq sb cap "<code>" (esc s) "</code>") rest depth stk opts last-ok last-bad))
+           ((MdHardBreak) (render-inlines-vm (m-sb-push-str sb "<br />\n" cap) rest depth stk opts last-ok last-bad))
+           ((MdSoftBreak)
+            (render-inlines-vm (m-sb-push-str sb (if (mdopts-hard-breaks opts) "<br />\n" "\n") cap) rest depth stk opts
+              last-ok last-bad))
+           ((MdImage url alt title)
+            (let* ((is-ok (cached-safe-url? url last-ok last-bad))
+                   ((o1 !strbuf) (sb-seq sb cap "<img src=\"" (esc (if is-ok url "")) "\" alt=\"" (esc alt) (byte 34)
+                                   (push-title-attr sb cap title) " />")))
+              (render-inlines-vm o1 rest depth stk opts (if is-ok url last-ok) (if is-ok last-bad url))))
+           (nest
+            (if (fx>= depth (mdopts-max-depth opts)) (m-sb-err-depth sb)
+              (match nest
+                ((MdLink url title xs)
+                 (let* ((is-ok (cached-safe-url? url last-ok last-bad))
+                        ((o1 !strbuf) (sb-seq sb cap "<a href=\"" (esc (if is-ok url "")) (byte 34)
+                                        (push-title-attr sb cap title) (byte 62))))
+                   (render-inlines-vm o1 xs (fx+ depth 1) (cons (make-rinlf "</a>" rest depth) stk) opts
+                     (if is-ok url last-ok) (if is-ok last-bad url))))
+                ((MdEmph xs)
+                 (render-inlines-vm (m-sb-push-str sb "<em>" cap) xs (fx+ depth 1)
+                   (cons (make-rinlf "</em>" rest depth) stk) opts last-ok last-bad))
+                ((MdStrong xs)
+                 (render-inlines-vm (m-sb-push-str sb "<strong>" cap) xs (fx+ depth 1)
+                   (cons (make-rinlf "</strong>" rest depth) stk) opts last-ok last-bad))
+                ((MdStrike xs)
+                 (render-inlines-vm (m-sb-push-str sb "<del>" cap) xs (fx+ depth 1)
+                   (cons (make-rinlf "</del>" rest depth) stk) opts last-ok last-bad))
+                (_ sb)))))))))
 
   ;; Renders a list of MdInline nodes into sb in O(1) call stack, sanitizing all URLs and escaping all text/attributes.
   (def- render-inlines ((inlines (list MdInline)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (cond
       ((fx> depth (mdopts-max-depth opts)) (m-sb-err-depth sb))
       ((null inlines) sb)
-      (t (render-inlines-vm (list (RIList inlines depth)) sb opts nil nil))))
+      (t (render-inlines-vm sb inlines depth nil opts nil nil))))
 
   ;; Renders one row of table cells (<th> or <td>) with column alignment attributes in 3 sb-seq steps per cell.
   (def- render-table-cells ((cells (list (list MdInline))) (aligns (list MdAlign)) (th? bool)
@@ -1633,52 +1608,47 @@
                    (let (((o1 !strbuf) (render-leaf-block leaf sb opts depth)))
                      (if (fx<= (strbuf-len o1) 2) o1 (render-blocks-vm s1 o1 opts used)))))))))))))
 
-  ;; Renders raw inline slice s[lo..hi) directly into sb (used by fallback render-raw-vm).
-  (def- render-inline-slice ((s str) (lo i64) (hi i64) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let ((cap (mdopts-max-output-bytes opts))
-          (md (mdopts-max-depth opts)))
-      (cond
-        ((fx> depth md) (m-sb-err-depth sb))
-        ((fx>= lo hi) sb)
-        (t
-         (let ((first (scan-flat-clean s lo hi)))
-           (cond
-             ((fx>= first hi) (m-sb-push-slice sb s lo hi cap))
-             ((and (fx< depth md) (fx> (flat-inline-kind-range s lo first hi refs (fx< (fx+ depth 1) md)) 0))
-              (let (((sb1 !strbuf) (if (fx> first lo) (m-sb-push-slice sb s lo first cap) sb)))
-                (if (fx<= (strbuf-len sb1) 2) sb1
-                  (render-flat-inline-range s first hi refs (mdopts-hard-breaks opts) sb1 cap))))
-             (t (render-complex-slice s lo first hi refs sb opts depth))))))))
+  ;; Renders a raw inline string into sb: clean text in one copy, then the one-pass streamer, else the inline parser.
+  (def- render-raw-inline ((s str) (cfg DirectCfg) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
+    (let* ((cap (mdopts-max-output-bytes opts)) (n (string-length s)) (first (scan-flat-clean s 0 n)))
+      (if (fx>= first n) (m-sb-push-str sb s cap)
+        (let* ((h (stream-raw-inline s depth (strbuf-len sb) cfg)) (hn (string-length h)))
+          (cond
+            ((fx> hn 4) (strbuf-push-slice! sb h 4 hn))
+            ((and (fx>= (string-find s ";\n" 0) 0) (fx< depth (mdopts-max-depth opts)) (raw-flat-p s 0 n (flat-check-lut)))
+             (render-raw-lines sb s 0 n refs opts depth))
+            (t (render-complex s first n refs sb opts depth)))))))
 
-  ;; Cold fallback inline AST parser+renderer for non-flat slice s[lo..hi) starting from first clean-stop offset.
-  (def- render-complex-slice ((s str) (lo i64) (first i64) (hi i64) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let* ((md (mdopts-max-depth opts))
-           (raw (if (and (fx= lo 0) (fx= hi (len s))) s (sub s lo hi)))
-           (rn (len raw)) (f0 (fx- first lo))
-           (syn (if (inline-special-p (byte raw f0)) f0 (scan-plain-inline raw f0 rn))))
-      (bind (inls err) (parse-inlines-from raw syn rn refs depth md)
-        (cond ((fx= err 2) (m-sb-err-depth sb)) ((fx= err 4) (m-sb-err-delims sb))
-              (t (render-inlines inls sb opts depth))))))
+  ;; Renders each line of raw-flat-p string s[lo..n) with the inline parser, joined by soft breaks. Block parsing has
+  ;; removed the indent of every line, and a line renders to nothing once sb holds an error sentinel.
+  (def- render-raw-lines ((sb !strbuf) (s str) (lo i64) (n i64) (refs RefMap) (opts MdOpts) (depth i64)) -> !strbuf
+    (let* ((nl (bytes-find-byte-in s lo n 10)) (e (if (fx< nl 0) n nl))
+           ((s1 !strbuf) (render-complex (sub s lo e) 0 (fx- e lo) refs sb opts depth)))
+      (if (or (fx>= e n) (fx<= (strbuf-len s1) 2)) s1
+        (render-raw-lines (m-sb-push-str s1 (if (mdopts-hard-breaks opts) "<br />\n" "\n") (mdopts-max-output-bytes opts))
+          s (fx+ e 1) n refs opts depth))))
 
-  ;; Renders a raw inline string directly into sb, streaming plain and flat-syntax strings with zero allocations.
-  (def- render-raw-inline ((raw str) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (render-inline-slice raw 0 (len raw) refs sb opts depth))
+  ;; Cold fallback inline AST parser+renderer for raw inline string s, which is clean before offset first.
+  (def- render-complex ((s str) (first i64) (n i64) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
+    (bind (inls err) (parse-inlines-from s (scan-plain-inline s first n) n refs depth (mdopts-max-depth opts))
+      (cond ((fx= err 2) (m-sb-err-depth sb)) ((fx= err 4) (m-sb-err-delims sb))
+            (t (render-inlines inls sb opts depth)))))
 
   ;; Renders one row of raw GFM table cells directly into sb in 3 sb-seq steps per cell.
   (def- render-raw-table-cells ((cells (list str)) (aligns (list MdAlign)) (th? bool)
-                                (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
+                                (cfg DirectCfg) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (if (null cells) sb
       (let* ((cap (mdopts-max-output-bytes opts)) (al (if (pairp aligns) (car aligns) (AlignNone))))
-        (sb-seq sb cap (raw (cell-open th? al)) (render-raw-inline (car cells) refs sb opts depth)
+        (sb-seq sb cap (raw (cell-open th? al)) (render-raw-inline (car cells) cfg refs sb opts depth)
           (raw (if th? "</th>\n" "</td>\n"))
-          (render-raw-table-cells (cdr cells) (if (pairp aligns) (cdr aligns) nil) th? refs sb opts depth)))))
+          (render-raw-table-cells (cdr cells) (if (pairp aligns) (cdr aligns) nil) th? cfg refs sb opts depth)))))
 
   ;; Renders all raw body rows of a GFM table directly into sb.
   (def- render-raw-table-rows ((rows (list (list str))) (aligns (list MdAlign))
-                               (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
+                               (cfg DirectCfg) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (if (null rows) sb
-      (sb-seq sb (mdopts-max-output-bytes opts) "<tr>\n" (render-raw-table-cells (car rows) aligns nil refs sb opts depth) "</tr>\n"
-        (render-raw-table-rows (cdr rows) aligns refs sb opts depth))))
+      (sb-seq sb (mdopts-max-output-bytes opts) "<tr>\n" (render-raw-table-cells (car rows) aligns nil cfg refs sb opts depth) "</tr>\n"
+        (render-raw-table-rows (cdr rows) aligns cfg refs sb opts depth))))
 
   ;; Explicit continuation frame for O(1)-stack heading slug annotation over RawBlock trees.
   (data AnnRFrame
@@ -1735,38 +1705,38 @@
     (RRBTag (tag str)))
 
   ;; Strictly self-tail-recursive RawBlock -> HTML renderer over explicit RRawW worklist (O(1) Wasm32 stack).
-  (def- render-raw-vm ((stk (list RRawW)) (refs RefMap) (sb !strbuf) (opts MdOpts)) -> !strbuf
+  (def- render-raw-vm ((stk (list RRawW)) (cfg DirectCfg) (refs RefMap) (sb !strbuf) (opts MdOpts)) -> !strbuf
     (if (null stk) sb
       (let ((cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)) (rest (cdr stk)))
         (match (car stk)
           ((RRBTag tag)
            (let (((o1 !strbuf) (m-sb-push-str sb tag cap)))
-             (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm rest refs o1 opts))))
+             (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm rest cfg refs o1 opts))))
           ((RRBItems items depth)
-           (if (null items) (render-raw-vm rest refs sb opts)
+           (if (null items) (render-raw-vm rest cfg refs sb opts)
              (let* ((item (car items)) (blks (rawlistitem-blocks item)) (tight (rawlistitem-tight item))
                     (cb (task-checkbox-html (rawlistitem-task item)))
                     (s1 (if (null (cdr items)) rest (cons (RRBItems (cdr items) depth) rest))))
                (if (null blks)
                  (let (((o1 !strbuf) (sb-seq sb cap "<li>" (raw cb) "</li>\n")))
-                   (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 refs o1 opts)))
+                   (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 cfg refs o1 opts)))
                  (match (car blks)
                    ((RParagraph raw)
                     (let* ((more (pairp (cdr blks)))
                            ((o1 !strbuf)
                             (if tight
-                              (sb-seq sb cap "<li>" (raw cb) (render-raw-inline raw refs sb opts depth)
+                              (sb-seq sb cap "<li>" (raw cb) (render-raw-inline raw cfg refs sb opts depth)
                                 (if more (m-sb-push-byte sb 10 cap) sb))
-                              (sb-seq sb cap "<li>\n<p>" (raw cb) (render-raw-inline raw refs sb opts depth) "</p>\n"))))
+                              (sb-seq sb cap "<li>\n<p>" (raw cb) (render-raw-inline raw cfg refs sb opts depth) "</p>\n"))))
                       (if (fx<= (strbuf-len o1) 2) o1
-                        (render-raw-vm (cons (RRBBlks (cdr blks) depth tight) (cons (RRBTag "</li>\n") s1)) refs o1 opts))))
+                        (render-raw-vm (cons (RRBBlks (cdr blks) depth tight) (cons (RRBTag "</li>\n") s1)) cfg refs o1 opts))))
                    (_ (let (((o1 !strbuf) (sb-seq sb cap "<li>\n" (raw cb))))
                         (if (fx<= (strbuf-len o1) 2) o1
-                          (render-raw-vm (cons (RRBBlks blks depth tight) (cons (RRBTag "</li>\n") s1)) refs o1 opts)))))))))
+                          (render-raw-vm (cons (RRBBlks blks depth tight) (cons (RRBTag "</li>\n") s1)) cfg refs o1 opts)))))))))
           ((RRBBlks blocks depth bare)
            (cond
              ((fx> depth md) (m-sb-err-depth sb))
-             ((null blocks) (render-raw-vm rest refs sb opts))
+             ((null blocks) (render-raw-vm rest cfg refs sb opts))
              (t
               (let ((s1 (if (null (cdr blocks)) rest (cons (RRBBlks (cdr blocks) depth bare) rest))))
                 (match (car blocks)
@@ -1774,41 +1744,41 @@
                    (let (((o1 !strbuf)
                           (sb-seq sb cap
                             (if (fx> (len hid) 0) (sb-seq sb cap (raw (h-open lvl)) " id=\"" (esc hid) "\">") (m-sb-push-str sb (h-open-plain lvl) cap))
-                            (render-raw-inline raw refs sb opts depth) (raw (h-close lvl)))))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 refs o1 opts))))
+                            (render-raw-inline raw cfg refs sb opts depth) (raw (h-close lvl)))))
+                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 cfg refs o1 opts))))
                   ((RParagraph raw)
                    (let (((o1 !strbuf)
                           (if bare
-                            (sb-seq sb cap (render-raw-inline raw refs sb opts depth) (if (pairp (cdr blocks)) (m-sb-push-byte sb 10 cap) sb))
-                            (sb-seq sb cap "<p>" (render-raw-inline raw refs sb opts depth) "</p>\n"))))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 refs o1 opts))))
+                            (sb-seq sb cap (render-raw-inline raw cfg refs sb opts depth) (if (pairp (cdr blocks)) (m-sb-push-byte sb 10 cap) sb))
+                            (sb-seq sb cap "<p>" (render-raw-inline raw cfg refs sb opts depth) "</p>\n"))))
+                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 cfg refs o1 opts))))
                   ((RCodeBlock info code)
                    (let* ((lang (first-info-word info))
                           ((o1 !strbuf)
                            (sb-seq sb cap "<pre><code"
                              (if (fx> (len lang) 0) (sb-seq sb cap " class=\"language-" (esc lang) "\">") (m-sb-push-byte sb 62 cap))
                              (esc code) "</code></pre>\n")))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 refs o1 opts))))
+                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 cfg refs o1 opts))))
                   ((RBlockQuote inner)
                    (if (fx>= depth md) (m-sb-err-depth sb)
                      (let (((o1 !strbuf) (m-sb-push-str sb "<blockquote>\n" cap)))
                        (if (fx<= (strbuf-len o1) 2) o1
-                         (render-raw-vm (cons (RRBBlks inner (fx+ depth 1) nil) (cons (RRBTag "</blockquote>\n") s1)) refs o1 opts)))))
+                         (render-raw-vm (cons (RRBBlks inner (fx+ depth 1) nil) (cons (RRBTag "</blockquote>\n") s1)) cfg refs o1 opts)))))
                   ((RList ord st items)
                    (if (fx>= depth md) (m-sb-err-depth sb)
                      (let (((o1 !strbuf) (push-list-open sb cap ord st)))
                        (if (fx<= (strbuf-len o1) 2) o1
-                         (render-raw-vm (cons (RRBItems items (fx+ depth 1)) (cons (RRBTag (if ord "</ol>\n" "</ul>\n")) s1)) refs o1 opts)))))
+                         (render-raw-vm (cons (RRBItems items (fx+ depth 1)) (cons (RRBTag (if ord "</ol>\n" "</ul>\n")) s1)) cfg refs o1 opts)))))
                   ((RTable aligns hdr rows)
                    (let (((o1 !strbuf)
-                          (sb-seq sb cap "<table>\n<thead>\n<tr>\n" (render-raw-table-cells hdr aligns t refs sb opts depth)
+                          (sb-seq sb cap "<table>\n<thead>\n<tr>\n" (render-raw-table-cells hdr aligns t cfg refs sb opts depth)
                             "</tr>\n</thead>\n"
-                            (if (null rows) sb (sb-seq sb cap "<tbody>\n" (render-raw-table-rows rows aligns refs sb opts depth) "</tbody>\n"))
+                            (if (null rows) sb (sb-seq sb cap "<tbody>\n" (render-raw-table-rows rows aligns cfg refs sb opts depth) "</tbody>\n"))
                             "</table>\n")))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 refs o1 opts))))
+                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 cfg refs o1 opts))))
                   ((RThematicBreak)
                    (let (((o1 !strbuf) (m-sb-push-str sb "<hr />\n" cap)))
-                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 refs o1 opts)))))))))))))
+                     (if (fx<= (strbuf-len o1) 2) o1 (render-raw-vm s1 cfg refs o1 opts)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public parse and render entrypoints (100% pure, zero catch-return, Wasm32 ready)
@@ -1855,6 +1825,10 @@
   ;; Renders typed Markdown AST blocks to XSS-safe HTML with default options and 64 MiB cap.
   (def md-render-html ((blocks (list MdBlock))) -> (res/Result str str) (render-html-sized blocks (md-default-opts) 256))
 
+  ;; Streaming configuration for the raw inline strings of one document, which only stream when they fit the output cap.
+  (def- raw-cfg ((refs RefMap) (opts MdOpts)) -> DirectCfg
+    (direct-cfg 0 refs -1 (mdopts-max-depth opts) 0 (mdopts-hard-breaks opts) (mdopts-max-output-bytes opts)))
+
   ;; Full O(1)-stack LineBuf Pass-1 + Pass-2 fallback for md-to-html-opts when heading-ids or complex syntax occur.
   (def- md-to-html-full ((norm str) (vopts MdOpts) (sz i64)) -> (res/Result str str)
     (let ((lines (split-lines norm)) (md (mdopts-max-depth vopts)))
@@ -1865,7 +1839,7 @@
           ((mdopts-heading-ids vopts)
            (bind (araws _used aerr) (annotate-raw-vm raws refs (map) 0 md nil nil)
              (if (fx= aerr 0)
-               (let (((sb !strbuf) (render-raw-vm (list (RRBBlks araws 0 nil)) refs (strbuf-new sz) vopts)))
+               (let (((sb !strbuf) (render-raw-vm (list (RRBBlks araws 0 nil)) (raw-cfg refs vopts) refs (strbuf-new sz) vopts)))
                  (if (fx= (strbuf-len sb) 0)
                    (bind (_b err1) (resolve-blocks raws refs 0 md nil) (md-err (if (fx> err1 0) err1 1)))
                    (finish-html-sb sb)))
@@ -1873,7 +1847,7 @@
                  (cond ((fx> err1 0) (md-err err1))
                        ((not (check-blocks-depth (list (RBBlks blocks 0 nil)) md)) (md-err 2))
                        (t (finish-html-sb (render-blocks-vm (list (RBBlks blocks 0 nil)) (strbuf-new sz) vopts (map)))))))))
-          (t (finish-html-sb (render-raw-vm (list (RRBBlks raws 0 nil)) refs (strbuf-new sz) vopts)))))))
+          (t (finish-html-sb (render-raw-vm (list (RRBBlks raws 0 nil)) (raw-cfg refs vopts) refs (strbuf-new sz) vopts)))))))
 
   ;; Parses and renders Markdown source directly to XSS-safe HTML under explicit options.
   (def md-to-html-opts ((src str) (opts MdOpts)) -> (res/Result str str)
@@ -1893,7 +1867,8 @@
                  (bind (trefs rcnt rok) (prescan-ref-defs norm (len norm))
                    (if (not rok)
                      (md-to-html-full norm vopts sz)
-                     (let* (((sb !strbuf) (stream-md-direct norm (len norm) trefs rcnt (strbuf-new sz) md (max-table-cells) (mdopts-hard-breaks vopts) cap))
+                     (let* (((sb !strbuf) (stream-md-direct norm (strbuf-new sz)
+                                             (direct-cfg (len norm) trefs rcnt md (max-table-cells) (mdopts-hard-breaks vopts) cap)))
                             (sl (strbuf-len sb)))
                        (cond
                          ((fx= sl 3) (md-to-html-full norm vopts sz))

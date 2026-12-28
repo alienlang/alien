@@ -7,7 +7,8 @@
 ;;; every case in its own process under --gc-stats with a timeout, bounding PEAK_LIVE, ALLOC_BYTES and VMHWM_KB: the
 ;;; inline scanner kept a token per special byte, a bracket entry per '[' and a text node and list cell per token
 ;;; (0.8-3.6 GB RSS; plain text of the same size: 96 MB) before it collected literal text into one pending buffer and
-;;; dropped open brackets that no later ']' can close. main runs all cases in one process as a plain functional check.
+;;; dropped open brackets that no later ']' can close. md-lt first checks that reference titles cannot expand past a small
+;;; max-output-bytes. main runs all cases in one process as a plain functional check.
 ;;; Compile with `--strict-types --caps fs-ro`.
 
 (import doc.markdown :as md)
@@ -49,9 +50,19 @@
                      (string-eq-at h (fx- n (fx+ (fx+ (len u) (len post)) 5)) (cat u post "</p>\n")))))
     ((r/Err _) nil)))
 
-;; 16M "<" render as 64 MB of &lt;.
+;; True when k uses of a reference with a title of tn "&" bytes hit a 100-byte output cap as an error in a list item, with
+;; the peak RSS of the process still under 32 MiB: nothing past the cap may be built first.
+(def- capped-refs? ((k i64) (tn i64)) -> bool !fs-ro
+  (let ((err (match (md/md-to-html-opts (cat "1. " (rep "[a] " k) "\n\n[a]: /u '" (rep "&" tn) "'\n") (md/make-mdopts 1000000 64 100 nil nil))
+               ((r/Ok _) "") ((r/Err e) e))))
+    (and (equal err "markdown: output exceeds max-output-bytes") (fx< (hwm-kb) 32768))))
+
+;; Capped reference expansion (one worst case above the 64 MiB ceiling, one below), then 16M "<" as 64 MB of &lt;.
 (def md-lt () -> str !fs-ro
-  (verdict (para? (md/md-to-html (rep "<" 16000000)) "" "&lt;" 16000000 "") "16M <"))
+  (cond
+    ((not (capped-refs? 4000 50000)) "FAIL: long reference title under a small output cap")
+    ((not (capped-refs? 1500 5000)) "FAIL: medium reference title under a small output cap")
+    (t (verdict (para? (md/md-to-html (rep "<" 16000000)) "" "&lt;" 16000000 "") "16M <"))))
 
 ;; 8M "\*" escapes render as 8M literal "*".
 (def md-escapes () -> str !fs-ro

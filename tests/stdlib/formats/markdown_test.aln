@@ -4,6 +4,7 @@
 ;;; heading slugification / TOC extraction, plain text extraction, and HTML well-formedness.
 
 (import doc.markdown :as md)
+(import doc.markdown_inline :as mdi)
 (import doc.markdown_text :as mdt)
 (import result :as r)
 (import formats_test_helpers :as th)
@@ -1033,6 +1034,208 @@
               (check-html-parity (cat "x *" a "." z) (cat "<p>x *" a "." z "</p>\n") (cat label " unclosed"))
               (t-emphasis-word-lanes p (fx+ q 1)))))))
 
+;; Streaming configuration for raw inline strings at max depth md, with hard breaks hb and two reference definitions.
+(def- raw-cfg ((md i64) (hb bool)) -> mdi/DirectCfg
+  (mdi/direct-cfg 0 (map "a" (cons "/u" "T") "foo bar" (cons "/f&g" "")) -1 md 0 hb 67108864))
+
+;; Checks the one-pass inline streamer on src at depth d: want is its HTML, or BAIL when the full parser must take over.
+(def- check-raw ((src str) (d i64) (cfg mdi/DirectCfg) (want str)) -> bool
+  (let* ((h (mdi/stream-raw-inline src d 0 cfg)) (n (len h)) (got (if (fx> n 4) (sub h 4 n) "BAIL")))
+    (check (equal got want) (cat "raw inline " (format-sexp src) "\n  want: " (format-sexp want) "\n  got:  " (format-sexp got)))))
+
+;; Checks a table of (src want) rows at depth 0 with references and with none.
+(def- check-raw-rows ((rows (list (pair str str))) (cfg mdi/DirectCfg)) -> bool
+  (if (null rows) t (and (check-raw (car (car rows)) 0 cfg (cdr (car rows))) (check-raw-rows (cdr rows) cfg))))
+
+;; Output length of the whole-document streamer on src, 3 when it bails.
+(def- doc-stream-len ((src str)) -> i64
+  (strbuf-len (mdi/stream-md-direct src (strbuf-new 256) (mdi/direct-cfg (len src) (map) 0 64 100000 nil 1000000))))
+
+;; Checks every string of xs against raw-flat-p = want.
+(def- check-flat ((xs (list str)) (want bool)) -> bool
+  (if (null xs) t
+    (and (check (eq (mdi/raw-flat-p (car xs) 0 (len (car xs)) (mdi/flat-check-lut)) want) (cat "raw flat " (format-sexp (car xs))))
+         (check-flat (cdr xs) want))))
+
+;; Raw inline strings that stream in one pass and the ones that must bail, line breaks and references included.
+(def- t-raw-inline-stream () -> bool
+  (let ((cfg (raw-cfg 64 nil)) (norefs (mdi/direct-cfg 0 (map) -1 64 0 nil 67108864)))
+    (and
+      (check-raw-rows
+        (list
+          ;; Soft and hard line breaks, trailing spaces, leading whitespace and escaped backslashes at a line end.
+          (cons "a&\nb" "a&amp;\nb") (cons "a& \n  b" "a&amp;\nb") (cons "a&  \n\tb" "a&amp;<br />\nb")
+          (cons "a&\\\nb" "a&amp;<br />\nb") (cons "a& \\\n b" "a&amp; <br />\nb") (cons "a&\\\\\nb" "BAIL")
+          (cons "\\\nb" "BAIL") (cons "a&\t\nb" "BAIL") (cons "a& \t \nb" "BAIL") (cons "\n&b" "BAIL")
+          ;; A reference to a space right before a break bails, other text ending in ';' or in those digits does not.
+          (cons "a&#32;\nb" "BAIL") (cons "*a*&#x20; \nb" "BAIL") (cons "&#32;\nb" "BAIL") (cons "a32\nb&" "a32\nb&amp;")
+          (cons "a; b&\nc;" "a; b&amp;\nc;") (cons "&#33;\nb" "!\nb") (cons "20;\n&" "20;\n&amp;") (cons "a32;\n&" "a32;\n&amp;") (cons "b\n&#32;" "b\n ")
+          (cons "x\ny*z\nw" "BAIL") (cons "*a*\n**b**\n~~c~~" "<em>a</em>\n<strong>b</strong>\n<del>c</del>")
+          (cons "a&\nb  " "a&amp;\nb  ") (cons "&\\" "&amp;\\")
+          ;; Backticks: a literal one only when no later line can close it.
+          (cons "a ` b" "a ` b") (cons "a ` b\nc" "BAIL") (cons "a\nb ` c" "a\nb ` c") (cons "a ` b\nc ` d" "BAIL")
+          (cons "`x<y`\nz" "<code>x&lt;y</code>\nz")
+          ;; Underscores: intraword ones are text, flanking ones are emphasis, mixed ones bail.
+          (cons "a_b_c" "a_b_c") (cons "_a_ b" "<em>a</em> b") (cons "x __b__." "x <strong>b</strong>.") (cons "_a_b" "BAIL")
+          (cons "a_ b" "BAIL") (cons "_a b_c_" "BAIL") (cons "*_a_*" "BAIL") (cons "_" "BAIL")
+          (cons "x a_" "BAIL") (cons "._f_." ".<em>f</em>.")
+          ;; Shortcut and collapsed references normalize their label; unknown ones are text unless collapsed.
+          (cons "[a]" "<a href=\"/u\" title=\"T\">a</a>") (cons "[Foo  Bar]." "<a href=\"/f&amp;g\">Foo  Bar</a>.")
+          (cons "[A][] z" "<a href=\"/u\" title=\"T\">A</a> z") (cons "[x]" "[x]") (cons "[x]:\n[ ]" "[x]:\n[ ]") (cons "[x][]" "BAIL")
+          (cons "[x][" "BAIL") (cons "[a][" "BAIL") (cons "[a `b` c_d e!](/v)" "<a href=\"/v\">a <code>b</code> c_d e!</a>")
+          (cons "[x][a]" "<a href=\"/u\" title=\"T\">x</a>") (cons "[x][A]" "BAIL") (cons "[a](/v)" "<a href=\"/v\">a</a>")
+          (cons "[a&b]" "BAIL") (cons "[]" "BAIL") (cons "[a" "BAIL"))
+        cfg)
+      (check-raw-rows (list (cons "[a]" "[a]") (cons "[a][]" "BAIL") (cons "[a][b]" "BAIL") (cons "[ ] c" "[ ] c")) norefs)
+      (check-flat (list "a&#32;\nb" "!a \\* \\q\nb" "`*` < <http://a.b/_x> d_e" "a ` b\nc" "`a` `b`" "\\`a" "a <b" "<x\n>" "\\*") t)
+      (check-flat (list "\na" "a \nb" "a\t\nb" "a\\\nb" "*a" "a~" "[a" "a]" "a _b" "a_ b" "_a" "a_" "``a``" "`a``" "`a\nb`" "\\\\*" "<http://a b>"
+                        "<a@b.c>" "\\q*" "\\`*`") nil)
+      (check-raw "a&\nb" 0 (raw-cfg 64 t) "a&amp;<br />\nb")
+      ;; Depth: nothing special streams at the limit, one level streams below it and links in emphasis need two.
+      (check-raw "*a*" 3 (raw-cfg 3 nil) "BAIL") (check-raw "*a*" 2 (raw-cfg 3 nil) "<em>a</em>")
+      (check-raw "*[a](/v)*" 2 (raw-cfg 3 nil) "BAIL") (check-raw "*[a](/v)*" 1 (raw-cfg 3 nil) "<em><a href=\"/v\">a</a></em>")
+      ;; Whole documents stream a stray backtick but leave a shortcut reference to the full parser.
+      (check (fx> (doc-stream-len "a ` b\n\nc\n") 3) "document stray backtick streams")
+      (check (fx= (doc-stream-len "a [x] b\n\nc\n") 3) "document shortcut reference bails")
+      ;; A string streams only when its worst case (3 bytes at 7 output bytes each plus 64, or the longest reference) fits
+      ;; the cap after the bytes already used.
+      (check (fx= (len (mdi/stream-raw-inline "&&&" 0 67108779 norefs)) 19) "raw inline fits its room")
+      (check (fx= (len (mdi/stream-raw-inline "&&&" 0 67108780 norefs)) 0) "raw inline one byte short of room")
+      (check (fx= (len (mdi/stream-raw-inline "[a]" 0 67108751 cfg)) 0) "raw inline reference short of room")
+      (check-raw (cat "&" (repeat-str "x" 262143)) 0 cfg "BAIL")
+      (check (fx= (len (mdi/stream-raw-inline (cat "&" (repeat-str "x" 262142)) 0 0 cfg)) 262151) "raw inline 262143 B streams"))))
+
+;; The same constructs in whole documents: list items force the raw-string path, and the parsed AST must render alike.
+(def- t-raw-inline-documents () -> bool
+  (and
+    (check-html-parity "1. a &#38; b\n   c  \n   d\\\n   e\n" "<ol>\n<li>a &amp; b\nc<br />\nd<br />\ne</li>\n</ol>\n" "raw breaks in list item")
+    (check-html-parity "1. [Foo  Bar] and [foo bar][] and [x] `a\n   b`\n\n[foo bar]: /f 'T'\n"
+      "<ol>\n<li><a href=\"/f\" title=\"T\">Foo  Bar</a> and <a href=\"/f\" title=\"T\">foo bar</a> and [x] <code>a b</code></li>\n</ol>\n"
+      "raw references in list item")
+    (check-html-parity "1. a ~~~b~~~ c_d_ _e_ ._f_. *g*h x*\n" "<ol>\n<li>a ~~~b~~~ c_d_ <em>e</em> .<em>f</em>. <em>g</em>h x*</li>\n</ol>\n"
+      "delimiter flanking")
+    (check-html-parity "1. a\"_\"b\"_\"c \"_d_\" *_*\n" "<ol>\n<li>a&quot;<em>&quot;b&quot;</em>&quot;c &quot;<em>d</em>&quot; <em>_</em></li>\n</ol>\n"
+      "underscore runs between punctuation")
+    (check-html-parity "1. *a **b** ~~c~~ [d](/e) ![f](/g) `h`*\n"
+      "<ol>\n<li><em>a <strong>b</strong> <del>c</del> <a href=\"/e\">d</a> <img src=\"/g\" alt=\"f\" /> <code>h</code></em></li>\n</ol>\n"
+      "siblings resume after each nested inline")
+    ;; Every output cap below the full length fails and the exact length passes, whatever node crosses it.
+    (t-raw-inline-caps "1. &#8212;&copy; a\n   *b* [c](/d) `e`  \n   f ***g*** ![h](/i 'j')\n2. plain\n" 3)
+    (t-raw-inline-caps "1. aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&copy;`b`\n" 3)
+    ;; Runs that neither open nor close are text and do not count towards the delimiter cap.
+    (check (r/ok-p (md/md-to-html (repeat-str "a * " 500001))) "literal delimiter runs are not capped")
+    (check (equal (expect-ok (md/md-render-html-opts (expect-ok (md/md-parse "a\nb") "p") (md/make-mdopts 1000 64 1000 nil t)) "ast hb")
+                  "<p>a<br />\nb</p>\n") "ast hard breaks")
+    ;; One unsafe URL string shared by several nodes stays blocked each time.
+    (let* ((u "javascript:x") (l (md/MdLink u "" (list (md/MdText "l")))) (i (md/MdImage u "i" "")))
+      (check (equal (expect-ok (md/md-render-html (list (md/MdParagraph (list l l i i l)))) "shared url")
+                    (cat "<p><a href=\"\">l</a><a href=\"\">l</a><img src=\"\" alt=\"i\" /><img src=\"\" alt=\"i\" />"
+                         "<a href=\"\">l</a></p>\n")) "shared unsafe url"))
+    (let* ((u "javascript:x") (i (md/MdImage u "i" "")))
+      (check (equal (expect-ok (md/md-render-html (list (md/MdParagraph (list i i)))) "shared image url")
+                    "<p><img src=\"\" alt=\"i\" /><img src=\"\" alt=\"i\" /></p>\n") "shared unsafe image url"))
+    ;; Depth: emphasis two levels down in a list item needs max-depth 3.
+    (check-err (md/md-to-html-opts "1. ***a***\n" (md/make-mdopts 1000 2 1000 nil nil)) "max depth" "raw depth 2")
+    (check (equal (expect-ok (md/md-to-html-opts "1. ***a***\n" (md/make-mdopts 1000 3 1000 nil nil)) "raw depth 3")
+                  "<ol>\n<li><em><strong>a</strong></em></li>\n</ol>\n") "raw depth 3 html")
+    (check-err (md/md-render-html-opts (expect-ok (md/md-parse "*[a](b)*") "p") (md/make-mdopts 1000 1 1000 nil nil)) "max depth" "ast depth 1")
+    (check-err (md/md-render-html-opts (expect-ok (md/md-parse "**a**") "p") (md/make-mdopts 1000 0 1000 nil nil)) "max-depth" "ast depth 0")))
+
+;; Documents of k uses of a reference whose title has tn bytes, in a list item and in a two-line paragraph.
+(def- long-title-doc ((pre str) (use str) (k i64) (tn i64)) -> str
+  (cat pre (repeat-str use k) "\n\n[a]: /u \"" (repeat-str "t" tn) "\"\n"))
+
+;; Long reference titles must hit the output cap as an error, before the expansion is built, and escaped ones must fit.
+(def- t-reference-expansion-caps () -> bool
+  (let ((small (md/make-mdopts 1000000 64 100 nil nil)))
+    (and
+      (check-err (md/md-to-html-opts (long-title-doc "1. " "[a]" 4000 50000) small) "output exceeds max-output-bytes" "title cap 100 list")
+      (check-err (md/md-to-html-opts (long-title-doc "x\n" "[a]" 4000 50000) small) "output exceeds max-output-bytes" "title cap 100 paragraph")
+      (check-err (md/md-to-html (long-title-doc "1. " "[a] " 5000 100000)) "output exceeds max-output-bytes" "title default cap list")
+      (check-err (md/md-to-html (long-title-doc "x\n" "[x][a] " 5000 100000)) "output exceeds max-output-bytes" "title default cap paragraph")
+      ;; Each item fits the default cap, both together do not.
+      (check-err (md/md-to-html (cat "1. " (repeat-str "[a] " 400) "\n2. " (repeat-str "[a] " 400) "\n\n[a]: /u '" (repeat-str "&" 20000) "'\n"))
+                 "output exceeds max-output-bytes" "title default cap over two items")
+      (t-raw-inline-caps "1. [a][a]&[a]\n\n[a]: /&&& '\"\"\"'\n" 3))))
+
+;; A reference to a space before a line break stays in plain text but is trimmed like a literal one once the string has
+;; emphasis or links; a literal space after it is the one that is trimmed.
+(def- t-space-reference-breaks () -> bool
+  (and
+    (check-html-parity "*a*&#32;\nb\n" "<p><em>a</em>\nb</p>\n" "decimal space reference before break")
+    (check-html-parity "*a*&#x20;\nb\n" "<p><em>a</em>\nb</p>\n" "hex space reference before break")
+    (check-html-parity "[a](/b)&#32; \nb\n" "<p><a href=\"/b\">a</a> \nb</p>\n" "space reference and space before break")
+    (check-html-parity "*a*&amp;\nb\n" "<p><em>a</em>&amp;\nb</p>\n" "other reference before break")
+    (check-stream "a&#32;\n  b\n" 64 1000 nil "<p>a \nb</p>\n") (check-stream "a&#32;\n&\n" 64 1000 t "<p>a <br />\n&amp;</p>\n")
+    (check-stream "1. a&#32;\n   `b`\n" 64 1000 nil "<ol>\n<li>a \n<code>b</code></li>\n</ol>\n")
+    (check-stream "a&#32;\nb  \nc\n" 64 1000 nil "<p>a\nb<br />\nc</p>\n") (check-stream "a&#32;\nb _c_\n" 64 1000 nil "<p>a\nb <em>c</em></p>\n")
+    ;; At the depth limit the inline parser takes over, and a cap one byte short of the output fails on either line.
+    (check-stream "> a&#32;\n> b\n" 1 1000 nil "<blockquote>\n<p>a\nb</p>\n</blockquote>\n")
+    (check-stream "> a&#32;\n> b\n" 2 1000 nil "<blockquote>\n<p>a \nb</p>\n</blockquote>\n")
+    (t-flat-caps "a&#32;\nb&amp;\nc\n" 3)
+    (let ((big (repeat-str "x" 262144)))
+      (check-stream (cat big "&#32;\nb\n") 64 1000000 nil (cat "<p>" big " \nb</p>\n")))))
+
+;; Checks md-to-html alone under the given depth, output cap and hard-breaks option.
+(def- check-stream ((src str) (depth i64) (cap i64) (hb bool) (want str)) -> bool
+  (let* ((lbl (sub src 0 (if (fx< (len src) 40) (len src) 40))) (got (expect-ok (md/md-to-html-opts src (md/make-mdopts 1000000 depth cap nil hb)) lbl)))
+    (check (equal got want) (cat "stream " (format-sexp lbl) (if (fx< (len got) 200) (cat " got " (format-sexp got)) "")))))
+
+;; Renders src with md-to-html under every output cap from cap up to its full length.
+(def- t-flat-caps ((src str) (cap i64)) -> bool
+  (let ((full (expect-ok (md/md-to-html src) "flat caps")) (r (md/md-to-html-opts src (md/make-mdopts 1000 64 cap nil nil))))
+    (if (fx>= cap (len full)) (check (equal (expect-ok r "flat cap exact") full) "flat cap exact html")
+      (and (check-err r "output exceeds max-output-bytes" (cat "flat cap " (str cap))) (t-flat-caps src (fx+ cap 1))))))
+
+;; Renders src under every output cap from cap up to its full length, on the raw and the AST path.
+(def- t-raw-inline-caps ((src str) (cap i64)) -> bool
+  (let* ((full (expect-ok (md/md-to-html src) "caps full")) (ast (expect-ok (md/md-parse src) "caps parse"))
+         (o (md/make-mdopts 1000 64 cap nil nil)))
+    (if (fx>= cap (len full))
+      (and (check (equal (expect-ok (md/md-to-html-opts src o) "cap exact raw") full) "cap exact raw html")
+           (check (equal (expect-ok (md/md-render-html-opts ast o) "cap exact ast") full) "cap exact ast html"))
+      (and (check-err (md/md-to-html-opts src o) "output exceeds max-output-bytes" (cat "raw cap " (str cap)))
+           (check-err (md/md-render-html-opts ast o) "output exceeds max-output-bytes" (cat "ast cap " (str cap)))
+           (t-raw-inline-caps src (fx+ cap 1))))))
+
+;; Checks every URL of urls against md-safe-url? = want.
+(def- check-urls ((urls (list str)) (want bool)) -> bool
+  (if (null urls) t
+    (and (check (eq (md/md-safe-url? (car urls)) want) (cat "safe url " (format-sexp (car urls)))) (check-urls (cdr urls) want))))
+
+;; URL policy at each guard: schemes in any case, the byte after the scheme, protocol-relative forms and spaces.
+(def- t-url-forms () -> bool
+  (and
+    (check-urls (list "" "/" "/a" "a" "#" "#a:b" "?a:b" "a/b:c" "http://a" "HTTP://a" "hTTps://a" "https://a" "MailTo:a" "mailto:/a"
+                      "mailto:\\a" "m" "mailto" "h" "http" "https" "./a" "/a//b" "https://a/ b" "&amp;" "a&#47;b") t)
+    (check-urls (list "//a" "/\\a" "\\/a" "\\\\a" "\\a" " /a" "/a " " " "a:b" "javascript:x" "ftp://a" "http://" "https://" "mailto:"
+                      "http:///a" "http://\\a" "http:// a" "https:///a" "https://\\a" "https:// a" "mailto: a" "http:/a" "https:/a"
+                      "a&colon;b" "java&#115;cript&#58;x" "&#106;avascript&colon;x" "x/&#1;y") nil)
+    (check (md/md-safe-url? (cat "/" (repeat-str "a" 65535))) "safe url 65536 B")
+    (check (not (md/md-safe-url? (cat "/" (repeat-str "a" 65536)))) "safe url 65537 B")
+    (check (not (mdt/safe-url-form-p (cat "/" (repeat-str "a" 65536)))) "safe url form 65537 B")
+    (t-url-ctrl-lanes 0 0)))
+
+;; Puts byte b (0..255) at offset i of a 19-byte tail after each scheme form; only control bytes and DEL are unsafe.
+(def- t-url-ctrl-lanes ((i i64) (b i64)) -> bool
+  (cond
+    ((fx> i 18) t)
+    ((fx> b 255) (t-url-ctrl-lanes (fx+ i 1) 0))
+    (t (let* ((u (cat (repeat-str "a" i) (bytes-byte b) (repeat-str "z" (fx- 18 i))))
+              (bad (or (fx< b 32) (fx= b 127))) (edge (and (fx= i 18) (fx= b 32))) (ok (not (or bad edge))))
+         (and (or (fx= b 38) (check-urls (list (cat "/x" u) (cat "#" u) (cat "mailto:x" u) (cat "http://x" u) (cat "https://x" u)) ok))
+              (t-url-ctrl-lanes i (fx+ b 1)))))))
+
+;; Backslash escapes and references in link titles and URLs, next to runs that are copied in bulk.
+(def- t-unescape-runs () -> bool
+  (and
+    (check (equal (mdt/unescape-md "abc\\*def&amp;ghi\\q&no;&#65;") "abc*def&ghi\\q&no;A") "unescape mixed")
+    (check (equal (mdt/unescape-md "\\&amp;x") "&amp;x") "unescape escaped reference")
+    (check (equal (mdt/unescape-md "&amp;&lt;tail text") "&<tail text") "unescape adjacent references")
+    (check (equal (mdt/unescape-md "tail\\") "tail\\") "unescape trailing backslash")
+    (check-html-parity "[a](/b\\)c&amp;d?e=f \"x \\\"y\\\" &copy; z\")\n"
+      (cat "<p><a href=\"/b)c&amp;d?e=f\" title=\"x &quot;y&quot; " (bytes-byte 194) (bytes-byte 169) " z\">a</a></p>\n") "unescape in link")))
+
 ;; Entry point: runs all CommonMark + GFM regression checks.
 (def main () -> str
   (if (and (test-autolink-nesting)
@@ -1062,6 +1265,12 @@
            (t-list-backref-ws-blank)
            (t-fence-clause-escaper-edges)
            (t-list-trailing-code-spaces)
-           (t-emphasis-word-lanes 0 0))
+           (t-emphasis-word-lanes 0 0)
+           (t-raw-inline-stream)
+           (t-raw-inline-documents)
+           (t-reference-expansion-caps)
+           (t-space-reference-breaks)
+           (t-url-forms)
+           (t-unescape-runs))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))

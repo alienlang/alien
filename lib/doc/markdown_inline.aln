@@ -1,16 +1,15 @@
 ;; Markdown backtick indexing, 4-byte LUT inline scanning, SWAR rfind, and zero-pvec bit-packed delimiter matching.
 (module doc.markdown_inline
-  (import doc.markdown_text :only (count-byte-run ascii-punct-p alnum-p alpha-p digit-p hws-p ws-p skip-hws-fwd fail-sb
+  (import doc.markdown_text :only (count-byte-run ascii-punct-p alnum-p alpha-p digit-p hws-p ws-p fail-sb
     sb-push-escaped sb-push-escaped-range try-decode-entity scan-entity-fast push-entity-fast! safe-simple-url-range?
     safe-url-fixedpoint-p max-url-bytes))
-  (import doc.markdown_links :only (try-parse-autolink scan-autolink-uri-end))
+  (import doc.markdown_links :only (try-parse-autolink scan-autolink-uri-end normalize-label))
   (import doc.markdown_lines :only (parse-delim-row-packed count-header-cells-fast find-close-fence-fast extract-fast-task
     fast-item-text-ok? strip-atx-closing scan-first-word-end count-hr-chars try-scan-ref-def scan-pipe-bs-u64))
   (export BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span rfind-byte normalize-code-span
     inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p
-    count-trailing-spaces repeat-byte-loop d-base match-delims-loop
-    has-inline-syntax-p flat-inline-kind-range all-space-p
-    render-flat-inline-range sb-push-esc-range-cap stream-md-direct)
+    count-trailing-spaces repeat-byte-loop d-base flank-bits-range match-delims-loop
+    has-inline-syntax-p all-space-p DirectCfg direct-cfg raw-flat-p flat-check-lut stream-raw-inline stream-md-direct)
   ;; Broadcasts an 8-bit byte constant across all seven lanes of a 56-bit fixnum SWAR mask (zero BigInt).
   (defmacro swar7 (b) (* b 282578800148737))
   ;; Generates a static 256-byte RO-data inline-special LUT at macro-expansion time (\n ! & * < [ \ ] _ ` ~).
@@ -97,15 +96,12 @@
   (def- flat-clean-lut () -> str (make-flat-clean-lut))
   ;; True when byte c is an inline syntax byte or HTML-escapable byte (\n ! " & ' * < > [ \ ] _ ` ~).
   (def- flat-clean-special-p ((c i64)) -> bool (not (fx= (byte (flat-clean-lut) c) 0)))
-  ;; Scalar tail for fused flat-inline-skip7 (< 7 bytes remaining).
-  (def- scan-flat-clean1 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0)) (scan-flat-clean1 s (fx+ i 1) n lut) i))
   ;; Scans forward in s from i until hitting any inline syntax or HTML-escapable byte (\n ! " & ' * < > [ \ ] _ ` ~).
-  (def- scan-flat-clean ((s str) (i i64) (n i64)) -> i64 (scan-flat-clean1 s i n (flat-clean-lut)))
+  (def- scan-flat-clean ((s str) (i i64) (n i64)) -> i64 (scan-clean-lut s i n (flat-clean-lut)))
   ;; Scans a flat link label inside `[...]` allowing plain text, single-backtick spans (no LF), intraword '_', and literal '!'.
   ;; Returns ']' offset on success or -1 if complex/nested/too long (> 999 B).
   (def- scan-flat-link-label ((s str) (i i64) (l0 i64) (n i64) (lut str)) -> i64
-    (let ((p (flat-inline-skip7 s i n lut)))
+    (let ((p (scan-clean-lut s i n lut)))
       (cond
         ((or (fx>= p n) (fx> (fx- p l0) 999)) -1)
         ((fx= (byte s p) 93) p)
@@ -189,73 +185,12 @@
   ;; Fast inline count of 1, 2, or >=3 consecutive occurrences of byte ch starting at pos (avoids count-byte-run call).
   (def- count-123 ((s str) (pos i64) (n i64) (ch i64)) -> i64
     (let ((p1 (fx+ pos 1))) (if (and (fx< p1 n) (fx= (byte s p1) ch)) (if (and (fx< (fx+ pos 2) n) (fx= (byte s (fx+ pos 2)) ch)) 3 2) 1)))
-  ;; Scalar tail for flat-inline-skip7.
-  (def- flat-inline-skip1 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0)) (flat-inline-skip1 s (fx+ i 1) n lut) i))
-  ;; Borrow-free 7-byte SWAR7 + i64-ctz skip for flat-inline class-0 runs (all bytes except \n ! * < [ \ ] _ ` ~).
-  (def- flat-inline-skip7 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 7) n)
-      (let* ((w (bytes-u56-at s i)) (lo (fxand w (swar7 127)))
-             (t0 (fx+ lo (swar7 96))) (t1 (fxor (fxxor (fx+ lo (swar7 37)) -1) (fx+ lo (swar7 31))))
-             (t2 (fx+ (fxxor lo (swar7 33)) (swar7 127))) (t4 (fx+ (fxxor lo (swar7 42)) (swar7 127)))
-             (t5 (fx+ (fxxor lo (swar7 60)) (swar7 127))) (t6 (fxxor (fx+ lo (swar7 2)) -1))
-             (m (fxand (fxxor (fxand (fxand (fxand t0 t1) (fxand t2 t4)) (fxand t5 t6)) -1) (fxand (fxxor w -1) (swar7 128)))))
-        (if (fx= m 0) (flat-inline-skip7 s (fx+ i 7) n lut)
-          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
-            (if (fx= (byte lut (byte s hit)) 0) (flat-inline-skip7 s (fx+ hit 1) n lut) hit))))
-      (flat-inline-skip1 s i n lut)))
   ;; True when s[i..n) contains any inline syntax byte other than LF (10), using 4-byte LUT skipping.
   (def- has-inline-syntax-p ((s str) (i i64) (n i64)) -> bool
     (let ((j (scan-plain-inline s i n))) (cond ((fx>= j n) nil) ((fx= (byte s j) 10) (has-inline-syntax-p s (fx+ j 1) n)) (t t))))
   ;; ---------------------------------------------------------------------------
-  ;; Extended zero-alloc slice verifier & streaming renderer over s[lo..hi)
+  ;; Zero-alloc URL, title, label, autolink and flanking scanners over s[lo..hi)
   ;; ---------------------------------------------------------------------------
-  ;; HTML entity for one escapable byte (& < > " ').
-  (def- html-ent-str ((c i64)) -> str
-    (case c (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (else "&#39;")))
-  ;; Appends one possibly-HTML-escapable byte into sb within cap, clearing sb to length 0 on overflow.
-  (def- sb-push-esc-b-cap ((sb !strbuf) (c i64) (cap i64)) -> !strbuf
-    (let ((rem (fx- cap (strbuf-len sb))))
-      (cond
-        ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39))
-         (let* ((ent (html-ent-str c)) (en (len ent)))
-           (if (fx> en rem) (strbuf-clear! sb) (strbuf-push-str! sb ent))))
-        ((fx< rem 1) (strbuf-clear! sb))
-        (t (strbuf-push-byte! sb c)))))
-  ;; Scalar tail scanning HTML specials (& < > " ') inside s[i..end).
-  (def- scan-html-rng-tail ((s str) (i i64) (end i64)) -> i64
-    (if (fx>= i end) end
-      (let ((c (byte s i)))
-        (cond ((fx> c 62) (scan-html-rng-tail s (fx+ i 1) end))
-              ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39)) i)
-              (t (scan-html-rng-tail s (fx+ i 1) end))))))
-  ;; Borrow-free SWAR7 scanner for HTML specials (& < > " ') inside s[i..end).
-  (def- scan-html-rng-swar7 ((s str) (i i64) (end i64)) -> i64
-    (if (fx<= (fx+ i 7) end)
-      (let* ((w (bytes-u56-at s i)) (lo (fxand w (swar7 127))) (hi (fxor lo (swar7 2)))
-             (t0 (fx+ (fxxor lo (swar7 34)) (swar7 127))) (t1 (fx+ (fxxor lo (swar7 38)) (swar7 127)))
-             (t2 (fx+ (fxxor lo (swar7 39)) (swar7 127))) (t3 (fx+ (fxxor hi (swar7 62)) (swar7 127)))
-             (m (fxand (fxxor (fxand (fxand t0 t1) (fxand t2 t3)) -1) (fxand (fxxor w -1) (swar7 128)))))
-        (if (fx= m 0) (scan-html-rng-swar7 s (fx+ i 7) end) (fx+ i (fxshr (i64-ctz m) 3))))
-      (scan-html-rng-tail s i end)))
-  ;; Sentinel-safe (zero catch-return) HTML escaper for s[lo..hi) into sb within cap.
-  (def- sb-push-esc-range-cap ((sb !strbuf) (s str) (lo i64) (hi i64) (cap i64)) -> !strbuf
-    (if (fx>= lo hi) sb
-      (let* ((j (scan-html-rng-swar7 s lo hi)) (span (fx- j lo)) (rem (fx- cap (strbuf-len sb))))
-        (if (fx> span rem) (strbuf-clear! sb)
-          (let* (((s1 !strbuf) (if (fx> span 0) (strbuf-push-slice! sb s lo j) sb)))
-            (if (fx>= j hi) s1
-              (let* ((ent (html-ent-str (byte s j))) (en (len ent)))
-                (if (fx> en (fx- rem span)) (strbuf-clear! s1)
-                  (sb-push-esc-range-cap (strbuf-push-str! s1 ent) s (fx+ j 1) hi cap)))))))))
-  ;; Sentinel-safe literal/string push into sb within cap.
-  (def- sb-put-str ((sb !strbuf) (lit str) (cap i64)) -> !strbuf
-    (let ((n (len lit)))
-      (cond ((fx= n 0) sb) ((fx> n (fx- cap (strbuf-len sb))) (strbuf-clear! sb)) (t (strbuf-push-str! sb lit)))))
-  ;; Sentinel-safe slice push into sb within cap.
-  (def- sb-put-slice ((sb !strbuf) (s str) (lo i64) (hi i64) (cap i64)) -> !strbuf
-    (let ((n (fx- hi lo)))
-      (cond ((fx<= n 0) sb) ((fx> n (fx- cap (strbuf-len sb))) (strbuf-clear! sb)) (t (strbuf-push-slice! sb s lo hi)))))
   ;; Compile-time 256-byte CommonMark flanking class LUT: 1=ws (9,10,11,12,13,32), 2=ASCII punct, 0=other.
   (defmacro make-flank-cls-lut ()
     (let ((go (lambda (self i acc) (if (= i 256) (bytes-concat (reverse acc))
@@ -455,86 +390,6 @@
           (t
            (let ((lim (if (fx< (fx+ pos 257) hi) (fx+ pos 257) hi)))
              (if (scan-lt-not-autolink? s (fx+ pos 2) lim nil nil) pos -1)))))))
-  ;; Lean fallback flat-inline verifier over s[lo..hi) (streams plain text, code, escapes, entities, '<', '\n', '_', '!' in O(1) memory).
-  (def- flat-inline-ok-range ((s str) (lo i64) (i i64) (hi i64) (lut str)) -> i64
-    (let ((p (scan-flat-clean1 s i hi lut)))
-      (if (fx>= p hi) 1
-        (let ((v (byte lut (byte s p))))
-          (cond
-            ((fx= v 2)
-             (if (and (fx< (fx+ p 1) hi) (fx= (byte s (fx+ p 1)) 96)) 0
-               (let ((q (if (fx< (fx+ p 1) hi) (bytes-find-byte-in s (fx+ p 1) hi 96) -1)))
-                 (cond
-                   ((fx< q 0) (flat-inline-ok-range s lo (fx+ p 1) hi lut))
-                   ((or (and (fx< (fx+ q 1) hi) (fx= (byte s (fx+ q 1)) 96))
-                        (fx>= (bytes-find-byte-in s (fx+ p 1) q 10) 0)) 0)
-                   (t (flat-inline-ok-range s lo (fx+ q 1) hi lut))))))
-            ((fx= v 4)
-             (if (and (fx< (fx+ p 1) hi) (ascii-punct-p (byte s (fx+ p 1))))
-               (flat-inline-ok-range s lo (fx+ p 2) hi lut)
-               (flat-inline-ok-range s lo (fx+ p 1) hi lut)))
-            ((fx= v 5)
-             (let ((lt (classify-lt-range s p hi)))
-               (cond ((fx< lt 0) 0) ((fx= lt p) (flat-inline-ok-range s lo (fx+ p 1) hi lut))
-                     (t (flat-inline-ok-range s lo lt hi lut)))))
-            ((fx= v 6)
-             (if (and (fx> p lo) (fx< (fx+ p 1) hi) (alnum-p (byte s (fx- p 1))) (alnum-p (byte s (fx+ p 1))))
-               (flat-inline-ok-range s lo (fx+ p 1) hi lut) 0))
-            ((fx= v 7)
-             (if (and (fx> p lo) (let ((pb (byte s (fx- p 1)))) (and (not (fx= pb 32)) (not (fx= pb 9)) (not (fx= pb 92)))))
-               (flat-inline-ok-range s lo (skip-hws-fwd s (fx+ p 1) hi) hi lut) 0))
-            ((fx= v 9)
-             (if (and (fx< (fx+ p 1) hi) (fx= (byte s (fx+ p 1)) 91)) 0
-               (flat-inline-ok-range s lo (fx+ p 1) hi lut)))
-            (t 0))))))
-  ;; Public wrapper checking whether s[lo..hi) starting from first clean-stop offset i is flat-renderable in O(1) memory.
-  (def- flat-inline-kind-range ((s str) (lo i64) (i i64) (hi i64) (_refs (map str (pair str str)))
-                                (_allow-nested? bool)) -> i64
-    (flat-inline-ok-range s lo i hi (flat-check-lut)))
-  ;; Lean fallback streaming renderer for verified flat inline slice s[pos..hi) directly into sb (zero substring allocations).
-  (def- render-flat-inline-loop ((s str) (pos i64) (hi i64) (hb bool) (sb !strbuf) (cap i64) (clut str)) -> !strbuf
-    (if (or (fx>= pos hi) (fx<= (strbuf-len sb) 2)) sb
-      (let ((c (byte s pos)))
-        (cond
-          ((fx= (byte clut c) 0)
-           (let ((j (scan-flat-clean1 s pos hi clut)))
-             (render-flat-inline-loop s j hi hb (sb-put-slice sb s pos j cap) cap clut)))
-          ((fx= c 96)
-           (let ((q (if (fx< (fx+ pos 1) hi) (bytes-find-byte-in s (fx+ pos 1) hi 96) -1)))
-             (if (fx< q 0)
-               (render-flat-inline-loop s (fx+ pos 1) hi hb (sb-put-str sb "`" cap) cap clut)
-               (let* ((c0 (fx+ pos 1))
-                      (trim? (and (fx>= (fx- q c0) 2) (fx= (byte s c0) 32) (fx= (byte s (fx- q 1)) 32) (not (all-space-p s c0 q))))
-                      ((s1 !strbuf) (sb-put-str sb "<code>" cap))
-                      ((s2 !strbuf) (if (fx<= (strbuf-len s1) 2) s1
-                                      (sb-push-esc-range-cap s1 s (if trim? (fx+ c0 1) c0) (if trim? (fx- q 1) q) cap)))
-                      ((s3 !strbuf) (if (fx<= (strbuf-len s2) 2) s2 (sb-put-str s2 "</code>" cap))))
-                 (render-flat-inline-loop s (fx+ q 1) hi hb s3 cap clut)))))
-          ((fx= c 38)
-           (bind (ek cp nxt sv) (scan-entity-fast s pos hi)
-             (render-flat-inline-loop s nxt hi hb (push-entity-fast! sb ek cp sv cap) cap clut)))
-          ((fx= c 92)
-           (if (and (fx< (fx+ pos 1) hi) (ascii-punct-p (byte s (fx+ pos 1))))
-             (render-flat-inline-loop s (fx+ pos 2) hi hb (sb-push-esc-b-cap sb (byte s (fx+ pos 1)) cap) cap clut)
-             (render-flat-inline-loop s (fx+ pos 1) hi hb (sb-put-str sb "\\" cap) cap clut)))
-          ((fx= c 60)
-           (let ((lt (classify-lt-range s pos hi)))
-             (if (fx> lt pos)
-               (let* ((u0 (fx+ pos 1)) (u1 (fx- lt 1))
-                      ((s1 !strbuf) (sb-put-str sb "<a href=\"" cap))
-                      ((s2 !strbuf) (if (fx<= (strbuf-len s1) 2) s1 (sb-put-slice s1 s u0 u1 cap)))
-                      ((s3 !strbuf) (if (fx<= (strbuf-len s2) 2) s2 (sb-put-str s2 "\">" cap)))
-                      ((s4 !strbuf) (if (fx<= (strbuf-len s3) 2) s3 (sb-put-slice s3 s u0 u1 cap)))
-                      ((s5 !strbuf) (if (fx<= (strbuf-len s4) 2) s4 (sb-put-str s4 "</a>" cap))))
-                 (render-flat-inline-loop s lt hi hb s5 cap clut))
-               (render-flat-inline-loop s (fx+ pos 1) hi hb (sb-put-str sb "&lt;" cap) cap clut))))
-          ((fx= c 10)
-           (render-flat-inline-loop s (skip-hws-fwd s (fx+ pos 1) hi) hi hb (sb-put-str sb (if hb "<br />\n" "\n") cap) cap clut))
-          (t (render-flat-inline-loop s (fx+ pos 1) hi hb (sb-push-esc-b-cap sb c cap) cap clut))))))
-  ;; Zero-alloc streaming HTML renderer for verified flat inline slice s[pos..hi) directly into sb.
-  (def- render-flat-inline-range ((s str) (pos i64) (hi i64) (_refs (map str (pair str str))) (hb bool)
-                                   (sb !strbuf) (cap i64)) -> !strbuf
-    (render-flat-inline-loop s pos hi hb sb cap (flat-clean-lut)))
   ;; ---------------------------------------------------------------------------
   ;; 1-pass flat inline token tape (itape) + inline u56/u32/u16 HTML emitter
   ;; ---------------------------------------------------------------------------
@@ -851,6 +706,11 @@
                      (string-eq-at s r0 ck)))
             (let ((rv (directcfg-rvals cfg))) (if (null rv) nil (vec-ref rv h)))
             (let ((rm (directcfg-rmap cfg))) (if (null rm) nil (get rm (sub s r0 r1)))))))))
+  ;; Open tag of the definition that shortcut or collapsed reference label s[r0..r1) names once normalized, or nil.
+  (def- raw-ref-tag ((s str) (r0 i64) (r1 i64) (cfg DirectCfg)) -> (? str)
+    (if (null (directcfg-rkeys cfg)) nil
+      (let* ((k (normalize-label (sub s r0 r1))) (n (string-length k)))
+        (if (fx= n 0) nil (lookup-ref-tag k 0 n cfg)))))
   ;; 4-param 16B->8B SWAR scanner for clean HTML-safe `[label]` / `![alt]` ending at ']' (ro-fn clean, zero u64 shift!).
   (def- scan-fast-label-clean ((s str) (i i64) (lim i64) (lut str)) -> i64
     (cond
@@ -1013,8 +873,8 @@
                       (rc (scan-fast-label-clean s l0 llim clut))
                       (pk (cond ((fx>= rc 0) (fxor rc 134217728)) ((fx= rc -1) -1) (t (scan-flat-link-label s (fx- -2 rc) l0 hi (directcfg-flut cfg)))))
                       (rb (fxand pk 134217727)) (clean? (fx> (fxshr pk 27) 0)) (p1 (fx+ rb 1)))
-                 (if (or (fx< pk 0) (fx<= rb l0) (fx>= p1 hi)) (sb-bail3 sb1)
-                   (let ((b1 (byte s p1)))
+                 (if (or (fx< pk 0) (fx<= rb l0)) (sb-bail3 sb1)
+                   (let ((b1 (if (fx< p1 hi) (byte s p1) 0)))
                      (cond
                        ((fx= b1 40)
                         (let* ((u0 (fx+ p1 1)) (ulim (if (fx< (fx+ u0 2048) hi) (fx+ u0 2048) hi))
@@ -1034,6 +894,11 @@
                                   (if (and (not clean?) (fx<= (strbuf-len s6) 3)) s6
                                     (let (((s7 !strbuf) (push-lit! s6 "</a>")))
                                       (if (fx>= lend hi) s7 (stream-flat-inline s7 s lend hi lodc cfg))))))))))
+                       ((and clean? (fx< (directcfg-exp-refs cfg) 0) (or (not (fx= b1 91)) (and (fx< (fx+ p1 1) hi) (fx= (byte s (fx+ p1 1)) 93))))
+                        (let ((tag (raw-ref-tag s l0 rb cfg)))
+                          (if (null tag) (stream-flat-inline (strbuf-push-slice! sb1 s j p1) s p1 hi lodc cfg)
+                            (stream-flat-inline (push-lit! (strbuf-push-slice! (strbuf-push-str! sb1 tag) s l0 rb) "</a>")
+                              s (if (fx= b1 91) (fx+ p1 2) p1) hi lodc cfg))))
                        ((and (fx= b1 91) (not (null (directcfg-rkeys cfg))))
                         (let* ((r0 (fx+ p1 1)) (rlim (if (fx< (fx+ r0 1000) hi) (fx+ r0 1000) hi))
                                (r1 (scan-norm-ref-end s r0 rlim r0 nil)))
@@ -1081,7 +946,9 @@
                    ((and (fx< c0 hi) (fx= (byte s c0) 96)) (sb-bail3 sb1))
                    (t (let ((pk (scan-code-end s c0 hi 1)))
                         (cond
-                          ((fx< pk 0) (stream-flat-inline (strbuf-push-byte! sb1 96) s c0 hi lodc cfg))
+                          ((fx< pk 0)
+                           (if (and (fx< (directcfg-exp-refs cfg) 0) (fx< hi (string-length s))) (sb-bail3 sb1)
+                             (stream-flat-inline (strbuf-push-byte! sb1 96) s c0 hi lodc cfg)))
                           ((and (fx< (fx+ (fxand pk 134217727) 1) hi) (fx= (byte s (fx+ (fxand pk 134217727) 1)) 96)) (sb-bail3 sb1))
                           (t (let* ((q (fxand pk 134217727)) (cln (fx> (fxshr pk 27) 0))
                                     (tr (and (fx>= (fx- q c0) 2) (fx= (byte s c0) 32) (fx= (byte s (fx- q 1)) 32) (not (all-space-p s c0 q))))
@@ -1113,7 +980,9 @@
                                       (108 (push-lit! sb1 "&lt;")) (103 (push-lit! sb1 "&gt;")) (else (push-lit! sb1 "&quot;"))))
                                  (else (push-entity-fast! sb1 ek cp sv (directcfg-cap cfg))))))
                           (stream-flat-inline s1 s nxt hi lodc cfg)))))))
-              ((or (fx= c 42) (fx= c 126))
+              ((and (fx= c 95) (fx> j (fxand lodc 268435455)) (fx< (fx+ j 1) hi) (ascii-alnum? (byte s (fx- j 1))) (ascii-alnum? (byte s (fx+ j 1))))
+               (stream-flat-inline (strbuf-push-byte! sb1 95) s (fx+ j 1) hi lodc cfg))
+              ((or (fx= c 42) (fx= c 95) (fx= c 126))
                (if (fx> (fx+ (fxshr dcnt-an 1) 2) 500000) (sb-bail3 sb1)
                  (let* ((lo (fxand lodc 268435455)) (k2 (count-123 s j hi c)) (r1 (fx+ j k2)))
                    (if (or (fx> k2 2) (not (fx= (flank-bits-range s lo hi j r1) 1))) (sb-bail3 sb1)
@@ -1131,9 +1000,6 @@
                (if (and (fx< (fx+ j 1) hi) (fx= (byte (flank-cls-lut) (byte s (fx+ j 1))) 2))
                  (stream-flat-inline (push-esc-b-m! sb1 (byte s (fx+ j 1))) s (fx+ j 2) hi lodc cfg)
                  (stream-flat-inline (strbuf-push-byte! sb1 92) s (fx+ j 1) hi lodc cfg)))
-              ((fx= c 95)
-               (if (and (fx> j (fxand lodc 268435455)) (fx< (fx+ j 1) hi) (ascii-alnum? (byte s (fx- j 1))) (ascii-alnum? (byte s (fx+ j 1))))
-                 (stream-flat-inline (strbuf-push-byte! sb1 95) s (fx+ j 1) hi lodc cfg) (sb-bail3 sb1)))
               ((or (fx= c 34) (fx= c 39) (fx= c 62)) (stream-flat-inline (push-esc-b-m! sb1 c) s (fx+ j 1) hi lodc cfg))
               (t (sb-bail3 sb1))))))))
   ;; Inline macro dispatching slice s[lo..hi) at depth d to 6-GPR stream-flat-inline (eliminates 2,875 wrapper calls).
@@ -1876,11 +1742,57 @@
                                 ((bc1 !i64-vec) (if (and (fx= (byte s pos) 10) (fx<= (i64-vec-ref bc 521) 0)) (record-list-tails! bc s nxt n ch out1) bc)))
                            (stream-blocks-loop s1 s nb 0 bc1 cfg))))))
                  (t (sb-bail3 sb))))))))))
+  ;; True when s from i on is plain text, code spans, escapes, literal '<', autolinks and soft line breaks. Such a string
+  ;; renders line by line; in any other one a break also trims a decoded space before it.
+  (def- raw-flat-p ((s str) (i i64) (n i64) (lut str)) -> bool
+    (let ((p (scan-clean-lut s i n lut)))
+      (if (fx>= p n) t
+        (let* ((c (byte s p)) (p1 (fx+ p 1)) (b0 (if (fx> p 0) (byte s (fx- p 1)) 32)) (b1 (if (fx< p1 n) (byte s p1) 32))
+               (nx (cond
+                     ((fx= c 33) p1)
+                     ((fx= c 92) (if (ascii-punct-p b1) (fx+ p 2) p1))
+                     ((fx= c 60) (let ((lt (classify-lt-range s p n))) (if (fx= lt p) p1 lt)))
+                     ((fx= c 10) (if (or (fx= b0 32) (fx= b0 9) (fx= b0 92)) -1 p1))
+                     ((fx= c 95) (if (and (alnum-p b0) (alnum-p b1)) p1 -1))
+                     ((and (fx= c 96) (not (fx= b1 96)))
+                      (let ((q (bytes-find-byte-in s p1 n 96)))
+                        (cond ((fx< q 0) p1)
+                              ((or (fx>= (bytes-find-byte-in s p1 q 10) 0) (and (fx< (fx+ q 1) n) (fx= (byte s (fx+ q 1)) 96))) -1)
+                              (t (fx+ q 1)))))
+                     (t -1))))
+          (if (fx< nx 0) nil (raw-flat-p s nx n lut))))))
+  ;; Streams the lines of raw inline s[lo..hi) into sb; bails (len <= 3) on any line stream-flat-inline rejects.
+  ;; A line break drops the spaces before it and is hard after two of them or a backslash, which must be unescaped.
+  ;; A line that ends in a reference to a space (&#32; or &#x20;) bails too: see raw-flat-p.
+  (def- stream-raw-lines ((sb !strbuf) (s str) (lo i64) (hi i64) (nest i64) (cfg DirectCfg)) -> !strbuf
+    (let* ((e (d-eol s lo hi)) (last (fx>= e hi))
+           (bs (and (fx> e lo) (fx= (byte s (fx- e 1)) 92)))
+           (te (cond (last hi) (bs (fx- e 1)) (t (d-hws-bwd s lo e))))
+           ((s1 !strbuf) (stream-flat-inline sb s lo te (fxor lo nest) cfg)))
+      (cond
+        ((or last (fx<= (strbuf-len s1) 3)) s1)
+        ((or (fx= te lo) (fx= (byte s (fx- te 1)) 92) (fx>= (bytes-find-byte-in s te e 9) 0)
+             ;; The last three bytes as a little-endian number: "32;" is 3879475 and "20;" is 3878962.
+             (and (fx>= (fx- te lo) 5) (let ((w (fxshr (bytes-u32-at s (fx- te 4)) 8))) (or (fx= w 3879475) (fx= w 3878962)))))
+         (sb-bail3 s1))
+        (t (stream-raw-lines (strbuf-push-str! s1 (if (or bs (fx> (fx- e te) 1) (directcfg-hb cfg)) "<br />\n" "\n"))
+             s (d-hws-fwd s (fx+ e 1) hi) hi nest cfg)))))
+  ;; Renders raw inline s at depth d in one pass: 4 filler bytes and the HTML, or at most 4 bytes when it needs the full
+  ;; inline parser. Strings of 256 KiB or more always do, so the delimiter cap stays exact, and so do those whose worst
+  ;; case (factor covers the longest reference tag) may not fit the output cap after the used bytes already written.
+  (def- stream-raw-inline ((s str) (d i64) (used i64) (cfg DirectCfg)) -> str
+    (let ((n (string-length s)) (md (directcfg-md cfg)))
+      (if (or (fx>= n 262144) (fx> (fx+ (fx* n (directcfg-factor cfg)) 64) (fx- (directcfg-cap cfg) used))) ""
+        (strbuf-to-str
+          (stream-raw-lines (strbuf-push-u32! (strbuf-new (fx+ (fx* n 2) 64)) 0) s 0 n
+            (fxshl (cond ((fx>= d md) 0) ((fx< (fx+ d 1) md) 2) (t 1)) 28) cfg)))))
+  ;; Builds the streaming configuration, pre-rendering the open tag of every reference definition.
+  ;; exp-refs is the definition count a whole-document stream must see, or -1 for raw inline strings.
+  (def- direct-cfg ((n i64) (refs (map str (pair str str))) (exp-refs i64) (md i64) (max-tc i64) (hb bool) (cap i64)) -> DirectCfg
+    (if (fx= (len refs) 0)
+      (make-directcfg n max-tc exp-refs md hb cap 7 refs (flat-check-lut) (flat-clean-lut) nil nil nil)
+      (bind (rk rv rm factor) (build-ref-cache (map-keys refs) refs (vec-make 64 "") (vec-make 64 "") (map) 7)
+        (make-directcfg n max-tc exp-refs md hb cap factor refs (flat-check-lut) (flat-clean-lut) rk rv rm))))
   ;; Public zero-tape 1-pass Markdown streamer; returns sb (len=3 triggers one-time O(N) fallback to md-to-html-full).
-  (def- stream-md-direct ((s str) (n i64) (refs (map str (pair str str))) (exp-refs i64)
-                          (sb !strbuf) (md i64) (max-tc i64) (hb bool) (cap i64)) -> !strbuf
-    (let (((bc !i64-vec) (put (put (put (i64-vec-make 526 0) 519 64) 520 n) 523 -1)))
-      (if (fx= (len refs) 0)
-        (stream-blocks-loop sb s 0 0 bc (make-directcfg n max-tc exp-refs md hb cap 7 refs (flat-check-lut) (flat-clean-lut) nil nil nil))
-        (bind (rk rv rm factor) (build-ref-cache (map-keys refs) refs (vec-make 64 "") (vec-make 64 "") (map) 7)
-          (stream-blocks-loop sb s 0 0 bc (make-directcfg n max-tc exp-refs md hb cap factor refs (flat-check-lut) (flat-clean-lut) rk rv rm)))))))
+  (def- stream-md-direct ((s str) (sb !strbuf) (cfg DirectCfg)) -> !strbuf
+    (stream-blocks-loop sb s 0 0 (put (put (put (i64-vec-make 526 0) 519 64) 520 (directcfg-n cfg)) 523 -1) cfg)))
