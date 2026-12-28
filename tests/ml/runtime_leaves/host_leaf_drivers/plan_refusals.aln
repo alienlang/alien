@@ -1,0 +1,106 @@
+;;; Requests that the VLM, vision, RL, embedding, FA4 and SHM planners must refuse without a trap: missing slots, negative
+;;; lengths, products that wrap, and more slots than a verb takes. Where only one word is wrong, the same request without
+;;; that word must pass.
+
+(module host_leaf_drivers.plan_refusals
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-short-spans check-overflows check-slot-counts)
+
+  (extern-c vlm-plan "w4d_vlm_plan_op" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c vit-plan "w4d_vitf_plan_op" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c rl-plan "w4d_rl_plan_op" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c rq-plan "w4d_rq_plan_op" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c lru-pick "w4d_qm_lru_pick" ((s c-ptr) (sn i64) (count i64)) -> i64)
+  (extern-c load-elem "w4d_fp8_load_elem_bits" ((b c-ptr) (n i64) (i i64) (dt i64)) -> i64)
+  (extern-c store-elem "w4d_fp8_store_elem_bits" ((b c-ptr) (n i64) (i i64) (dt i64) (u i64)) -> i64)
+  (extern-c write-dl-hdr "w4d_shm_write_dl_hdr" ((r c-ptr) (cap i64) (n i64)) -> i64)
+  (extern-c plan-tmap "w4d_fa4_plan_tmap" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c check-upload "w4d_shm_check_upload" ((h c-ptr) (n i64) (len i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c check-bulk "w4d_shm_check_bulk" ((h c-ptr) (n i64) (len i64) (o c-ptr) (on i64)) -> i64)
+
+  ;; 2^n for n up to 62.
+  (def- bit ((n i64)) -> int (u64-shl 1 n))
+
+  ;; Answer of a planner to the request words req with slot bytes at s. The vision planner needs 32 bytes for its answer and
+  ;; takes 40, as vit-wide.
+  (def- answer ((verb sym) (req (list int)) (s int) (sn i64)) -> i64 !ffi
+    (k/scope
+      (let* ((r (k/i64s req)) (rn (fx* 8 (len req))))
+        (case verb
+          ((vlm) (vlm-plan r rn s sn (k/zbuf 48) 48))
+          ((vit) (vit-plan r rn s sn (k/zbuf 32) 32))
+          ((vit-wide) (vit-plan r rn s sn (k/zbuf 40) 40))
+          ((rl) (rl-plan r rn s sn (k/zbuf 40) 40))
+          (else (rq-plan r rn s sn (k/zbuf 56) 56))))))
+
+  ;; Every row (verb (word ...)) must get a negative answer.
+  (def- refused! ((s int) (sn i64) (rows (list (list any)))) -> bool !ffi
+    (k/each (row rows)
+      (k/chk! (cat "refusal of " (str row)) (fx< (answer (car row) (nth 1 row) s sn) 0))))
+
+  ;; n request words that start with op.
+  (def- only-op ((op i64) (n i64)) -> (list int) !ffi (k/listing (lambda ((i i64)) -> any (if (fx= i 0) op 0)) n))
+
+  ;; Verbs without the slots they need, and slices of negative length.
+  (def check-short-spans () -> bool !ffi
+    (k/scope
+      (let ((none (k/zbuf 1)) (box (k/zbuf 96)))
+        (refused! none 0
+          (list (list 'vlm (only-op 9 13)) (list 'vlm (only-op 10 13)) (list 'vit-wide (only-op 3 10))
+                (list 'vit-wide (only-op 10 10)) (list 'rl (only-op 1 11)) (list 'rq (only-op 0 9))))
+        (x/want! ((lru-pick none -8 1) 0) ((load-elem none -4 0 4) 0) ((store-elem none -4 0 4 (x/hx "3f800000")) 0)
+                 ((write-dl-hdr none -1 0) -1)
+                 ((write-dl-hdr none (k/imin) 0) -1))
+        ;; A swizzle, an L2 promotion and a box beyond what a tensor map can hold.
+        (k/each (tail (list (list 64 64 (bit 32) 0) (list 64 64 0 (bit 32)) (list 257 64 0 0)))
+          (x/same! (cat "tensor map with " (str tail))
+                   (plan-tmap (k/i64s (append (list 0 4096 1 1 64 0) tail)) 80 box 96)
+                   0)))))
+
+  ;; Eleven slots (1 dtype elements address id) of five words, with BF16 elements.
+  (def- slots () -> int !ffi
+    (let ((s (k/zbuf 600)))
+      (k/times (i 0 11)
+        (k/each (f (list (cons 0 1) (cons 1 8) (cons 2 1024) (cons 3 (fx* 65536 (fx+ i 1))) (cons 4 (fx+ i 1))))
+          (k/w! s (fx+ (fx* 5 i) (car f)) (cdr f))))
+      s))
+
+  ;; Dimensions whose products or sums wrap to a small number, and SHM requests of negative length.
+  (def check-overflows () -> bool !ffi
+    (k/scope
+      (let ((most (k/imax)) (hdr (k/zbuf 12)) (out (k/zbuf 24)))
+        (refused! (slots) 440
+          (list (list 'rl (list 5 4 most (+ (bit 62) 2) 0 0 0 0 0 0 4))
+                (list 'rl (list 3 (bit 62) 4 128 32 0 0 0 0 0 6))
+                (list 'rl (list 6 4 1 most 0 0 0 0 0 0 4))
+                (list 'rl (list 9 4 1 most 0 0 0 0 0 0 5))
+                (list 'rl (list 11 most 16 1 4 0 0 0 0 0 4))
+                (list 'rl (list 11 0 (bit 54) 4 1024 0 0 0 0 0 4))
+                (list 'vlm (list 10 0 (bit 62) 4 4 64 64 0 0 0 0 (x/hx "3f800000") 6))))
+        (refused! (slots) 336 (list (list 'rq (list 2 1 1 4 1 most 0 0 6))))
+        (ffi-write-u8 hdr 0 1)
+        (ffi-write-u8 hdr 1 7)
+        (ffi-write-i64 hdr 4 (- most 6))
+        (x/want! ((check-upload hdr 12 -2 out 24) -1))
+        (ffi-memset hdr 0 12)
+        (ffi-write-u8 hdr 0 3)
+        (x/want! ((check-bulk hdr 12 -2 out 24) -1)))))
+
+  ;; One slot more than the verb takes, a batch above 65,535 and an absent slot. The last two are right but for one word.
+  (def check-slot-counts () -> bool !ffi
+    (k/scope
+      (let* ((s (slots)) (scale (x/hx "3e000000")) (batch (lambda ((n i64)) -> any (list 5 n 1 1 64 0 0 scale 0 2)))
+             (images (k/i64s (list 1 8 13000000 1048576 26000000 1 1 8 5000000 67108864 10000000 2)))
+             (table (list 1 9 16 65536 16 1 1 0 4 131072 16 2 1 4 2 196608 16
+                          3 1 2 4 262144 16 4 1 2 2 327680 8 5 1 8 4 393216
+                          8 6))
+             (lookup (list 2 1 1 4 1 0 0 0 6)))
+        (x/want! ((answer 'vlm (list 0 0 1 1 1 16 16 0 0 0 0 0 3) s 440) -1)
+                 ((answer 'vit (list 5 1 64 0 0 0 0 0 0 4) s 440) -1)
+                 ((answer 'vit (batch 65535) images 96) 0)
+                 ((answer 'vit (batch 65536) images 96) -1)
+                 ((answer 'rl (list 0 1 4 4 0 0 0 0 0 0 5) s 440) -1)
+                 ((answer 'rq (list 4 1 16 16 0 0 0 0 4) s 336) -1)
+                 ((answer 'rq lookup (k/i64s table) 288) 0)
+                 ((answer 'rq lookup (k/i64s (cons 0 (cdr table))) 288) -1))))))

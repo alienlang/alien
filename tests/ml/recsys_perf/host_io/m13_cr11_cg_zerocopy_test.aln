@@ -4,7 +4,8 @@
 ;;; Gate 1 (pure + CPU daemon): verb / config builders and the INFO parser give exact known answers;
 ;;;   ALIEN_ML_CU_POOL_MAX_MB is parsed strictly (64 -> 67108864 bytes, malformed values ignored);
 ;;;   CU_POOL_TRIM / CU_POOL_CAP / CU_POOL_STATS / PLAN_CG_PATCH reject malformed arguments and unknown
-;;;   plans without hurting the session (no handle leaks).
+;;;   plans without hurting the session (no handle leaks). The driver of Gate 2d runs on stand-ins for the runtime
+;;;   library and libcuda, natively and under Valgrind, and must notice each planted fault.
 ;;; Gate 2 (GPU 3, ALIEN_ML_CR11_GPU=1):
 ;;;   a. A mixed plan (f32 add / mul / sub, bf16 -> f32 and f32 -> bf16 casts on 16 MB tensors, plus a
 ;;;      cuBLAS GEMM) runs PLAN_RUN over rotating caller buffers on four daemons: CPU, eager CUDA, staged
@@ -22,14 +23,15 @@
 ;;;      plan ids and pools isolated per context, alien_ml_ctx_set_pool_cap_mb / _trim_pool / _pool_stats,
 ;;;      a block above the pool cap freed while async replays on a caller stream (unadopted, then adopted)
 ;;;      still use it joins that stream first and counts exactly one eviction of exactly its bytes,
-;;;      clean teardown (natively, and under ASan + UBSan when an instrumented library is supplied).
+;;;      clean teardown (natively, and under ASan + UBSan when an instrumented library is supplied). The driver is
+;;;      tests/ml/runtime_leaves/gpu_probe_drivers/zero_copy_driver.aln.
 ;;;   e. The patched workload under compute-sanitizer --tool memcheck reports 0 memory errors (the only API
 ;;;      reports allowed are the cuFuncGetParamInfo end-of-parameter-list probes of the graph scan).
 ;;;
 ;;; Environment: ALIEN_ML_RT_BIN (prebuilt daemon, e.g. ASan), ALIEN_ML_CR11_MEMCHECK=0 (skip memcheck),
 ;;; ALIEN_ML_CR11_FFI_LIB (prebuilt libalien_ml_rt.so; otherwise built here with cc -O1),
-;;; ALIEN_ML_CR11_FFI_ASAN_LIB + ALIEN_ML_CR11_FFI_ASAN_CC (ASan + UBSan library and the compiler for the
-;;; matching harness).
+;;; ALIEN_ML_CR11_FFI_ASAN_LIB + ALIEN_ML_CR11_FFI_ASAN_CC (ASan + UBSan library and the compiler that links
+;;; the matching driver).
 ;;;
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr11_cg_zerocopy_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main.
@@ -40,6 +42,7 @@
 (import str :as s)
 (import ml_recsys_perf_effect_helpers :only (sanitizer))
 (import ml_recsys_perf_pure_helpers :only (f64-abs))
+(import pure_drivers.gpu_probe_runner :as gp)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -414,209 +417,66 @@
 ;; Gate 2d: in-process C ABI (two contexts, patched DLPack replays, pool cap / trim, teardown)
 ;; ---------------------------------------------------------------------------
 
-;; C harness driving libalien_ml_rt.so through dlopen (argv[1] = library path).
-(def- harness-src () -> str
-  (string-join
-    (list
-      "#include <dlfcn.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include \"rt_dlpack.h\""
-      "#define FN(name) static __typeof__(&name) p_##name"
-      "FN(alien_ml_ffi_gpu_create); FN(alien_ml_ffi_destroy); FN(alien_ml_ffi_exec_cmd); FN(alien_ml_ffi_upload);"
-      "FN(alien_ml_ffi_download); FN(alien_ml_ffi_tensor_view); FN(alien_ml_ffi_free); FN(alien_ml_dlpack_get_stream);"
-      "FN(alien_ml_dlpack_plan_run_ptrs); FN(alien_ml_dlpack_plan_patch_stats); FN(alien_ml_ctx_set_pool_cap_mb);"
-      "FN(alien_ml_ctx_trim_pool); FN(alien_ml_ctx_pool_stats); FN(alien_ml_ffi_last_error);"
-      "#define mk p_alien_ml_ffi_gpu_create"
-      "#define destroy p_alien_ml_ffi_destroy"
-      "#define cmd p_alien_ml_ffi_exec_cmd"
-      "#define upload p_alien_ml_ffi_upload"
-      "#define download p_alien_ml_ffi_download"
-      "#define view p_alien_ml_ffi_tensor_view"
-      "#define fr p_alien_ml_ffi_free"
-      "#define getstream p_alien_ml_dlpack_get_stream"
-      "#define run p_alien_ml_dlpack_plan_run_ptrs"
-      "#define pstats p_alien_ml_dlpack_plan_patch_stats"
-      "#define setcap p_alien_ml_ctx_set_pool_cap_mb"
-      "#define trim p_alien_ml_ctx_trim_pool"
-      "#define poolst p_alien_ml_ctx_pool_stats"
-      "#define lasterr p_alien_ml_ffi_last_error"
-      "typedef RtDlPtrArg Arg;"
-      "typedef RtFfiTensorView View;"
-      "typedef RtDlPoolStats PoolStats;"
-      "typedef RtDlPlanPatchStats PatchStats;"
-      "#define LOAD(name) do { void *q = dlsym(h, #name); if (!q) { printf(\"FAIL dlsym %s\\n\", #name); return 1; } memcpy(&p_##name, &q, sizeof(q)); } while (0)"
-      "#define N (1 << 22)"
-      "#define REQ(c, m) do { if (!(c)) { printf(\"FAIL %s (%s)\\n\", m, lasterr ? lasterr() : \"\"); exit(1); } } while (0)"
-      "static int64_t rpc_i64(RtFfiState *s, const char *c) {"
-      "    char out[512];"
-      "    REQ(cmd(s, c, strlen(c), out, sizeof(out)) >= 0 && strncmp(out, \"OK \", 3) == 0, c);"
-      "    char *sp = strchr(out + 3, ' ');"
-      "    return sp ? strtoll(sp + 1, NULL, 10) : 0;"
-      "}"
-      "static uint64_t up(RtFfiState *s, int32_t dt, const void *src, int64_t n, uint64_t *dev) {"
-      "    uint64_t h = 0; View v;"
-      "    REQ(upload(s, dt, src, n, &h) == 0, \"upload\");"
-      "    REQ(view(s, h, &v) == 0 && v.dev_ptr, \"view\");"
-      "    *dev = v.dev_ptr;"
-      "    return h;"
-      "}"
-      "static int same(RtFfiState *s, uint64_t a, uint64_t b, size_t nb, void *ha, void *hb) {"
-      "    uint64_t la = 0, lb = 0;"
-      "    REQ(download(s, a, ha, nb, &la) == 0 && download(s, b, hb, nb, &lb) == 0 && la == nb && lb == nb, \"download\");"
-      "    return memcmp(ha, hb, nb) == 0;"
-      "}"
-      "static void overcap(void *h, RtFfiState *a, int64_t plan, uint64_t xd, uint64_t yd, uint64_t o1d, uint64_t o1h, uint64_t r1h, float *z, unsigned char *ba, unsigned char *bb);"
-      "int main(int argc, char **argv) {"
-      "    if (argc != 2) { printf(\"FAIL usage\\n\"); return 2; }"
-      "    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);"
-      "    if (!h) { printf(\"FAIL dlopen %s\\n\", dlerror()); return 1; }"
-      "    LOAD(alien_ml_ffi_gpu_create); LOAD(alien_ml_ffi_destroy); LOAD(alien_ml_ffi_exec_cmd); LOAD(alien_ml_ffi_upload);"
-      "    LOAD(alien_ml_ffi_download); LOAD(alien_ml_ffi_tensor_view); LOAD(alien_ml_ffi_free); LOAD(alien_ml_dlpack_get_stream);"
-      "    LOAD(alien_ml_dlpack_plan_run_ptrs); LOAD(alien_ml_dlpack_plan_patch_stats); LOAD(alien_ml_ctx_set_pool_cap_mb);"
-      "    LOAD(alien_ml_ctx_trim_pool); LOAD(alien_ml_ctx_pool_stats); LOAD(alien_ml_ffi_last_error);"
-      "    RtFfiState *a = mk(\"cuda\", 0, 2), *b = mk(\"cuda\", 0, 2);"
-      "    REQ(a && b, \"two CUDA contexts\");"
-      "    const char *pc = \"PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 2 0 1;NOPS 2;EW_BINARY add p:0 p:1;CAST bf16 r:0\";"
-      "    int64_t plan = rpc_i64(a, pc);"
-      "    float *hx = malloc((size_t)N * 4), *hy = malloc((size_t)N * 4), *z = calloc((size_t)N + 128, 4);"
-      "    unsigned char *ba = malloc((size_t)N * 4), *bb = malloc((size_t)N * 4);"
-      "    REQ(hx && hy && z && ba && bb, \"host alloc\");"
-      "    uint64_t xin[3], yin[3], xd[3], yd[3], o0[3], o1[3], o0d[3], o1d[3], r0[3], r1[3], r0d[3], r1d[3];"
-      "    for (int k = 0; k < 3; ++k) {"
-      "        for (int i = 0; i < N; ++i) { hx[i] = (float)((i * 7 + k * 13) % 1009) * 0.25f - 120.0f; hy[i] = (float)((i * 3 + k) % 517) * 0.5f; }"
-      "        xin[k] = up(a, 0, hx, N, &xd[k]); yin[k] = up(a, 0, hy, N, &yd[k]);"
-      "        o0[k] = up(a, 0, z, N, &o0d[k]); o1[k] = up(a, 8, z, N, &o1d[k]);"
-      "        r0[k] = up(a, 0, z, N, &r0d[k]); r1[k] = up(a, 8, z, N, &r1d[k]);"
-      "    }"
-      "    uint64_t stream = 0;"
-      "    REQ(getstream(a, &stream) == 0, \"get stream\");"
-      "    for (int k = 0; k < 3; ++k) {"
-      "        Arg in[2] = { { xd[k], N, 0, 0 }, { yd[k], N, 0, 0 } }, out[2] = { { r0d[k], N, 0, 0 }, { r1d[k], N, 8, 0 } };"
-      "        REQ(run(a, plan, stream, 2, in, 2, out, 2u) == 0, \"eager reference run\");"
-      "    }"
-      "    for (int step = 0; step < 6; ++step) {"
-      "        int k = step % 3, o = (step + 1) % 3;"
-      "        Arg in[2] = { { xd[k], N, 0, 0 }, { yd[k], N, 0, 0 } }, out[2] = { { o0d[o], N, 0, 0 }, { o1d[o], N, 8, 0 } };"
-      "        REQ(run(a, plan, stream, 2, in, 2, out, 4u) == 0, \"patched run\");"
-      "        REQ(same(a, o0[o], r0[k], (size_t)N * 4, ba, bb) && same(a, o1[o], r1[k], (size_t)N * 2, ba, bb), \"patched == eager bits\");"
-      "    }"
-      "    PatchStats ps; memset(&ps, 0, sizeof(ps));"
-      "    REQ(pstats(a, plan, &ps) == 0 && ps.patch_enable == 1 && ps.patch_live == 1 && ps.patch_inputs == 2 && ps.patch_outputs == 2 && ps.hits > 0 && ps.d2d_bytes_saved > 0, \"patch stats\");"
-      "    uint64_t fb0 = ps.fallbacks;"
-      "    /* Misaligned (still dtype-aligned) output pointer: staged for that output, exact. */"
-      "    uint64_t md = 0, mh = up(a, 0, z, N + 128, &md);"
-      "    { Arg in[2] = { { xd[0], N, 0, 0 }, { yd[0], N, 0, 0 } }, out[2] = { { md + 4, N, 0, 0 }, { o1d[1], N, 8, 0 } };"
-      "      REQ(run(a, plan, stream, 2, in, 2, out, 4u) == 0, \"misaligned run\");"
-      "      uint64_t ln = 0; REQ(download(a, mh, z, (size_t)(N + 128) * 4, &ln) == 0, \"download misaligned\");"
-      "      REQ(download(a, r0[0], ba, (size_t)N * 4, &ln) == 0 && memcmp((unsigned char *)z + 4, ba, (size_t)N * 4) == 0, \"misaligned exact\");"
-      "      memset(z, 0, ((size_t)N + 128) * 4); }"
-      "    /* Output aliasing an input (in place x = x + y): staged, exact. */"
-      "    { uint64_t xc = 0, hxc = up(a, 0, hx, N, &xc);"
-      "      Arg in[2] = { { xc, N, 0, 0 }, { yd[2], N, 0, 0 } }, out[2] = { { xc, N, 0, 0 }, { o1d[0], N, 8, 0 } };"
-      "      REQ(run(a, plan, stream, 2, in, 2, out, 4u) == 0, \"aliased run\");"
-      "      REQ(same(a, hxc, r0[2], (size_t)N * 4, ba, bb), \"aliased exact\");"
-      "      fr(a, hxc); }"
-      "    REQ(pstats(a, plan, &ps) == 0 && ps.fallbacks > fb0, \"fallbacks counted\");"
-      "    /* Cross-context isolation: a's plan is unknown to b, b's pool is independent. */"
-      "    Arg in1[2] = { { xd[0], N, 0, 0 }, { yd[0], N, 0, 0 } }, out1[2] = { { o0d[0], N, 0, 0 }, { o1d[0], N, 8, 0 } };"
-      "    REQ(run(b, plan, 0, 2, in1, 2, out1, 4u) != 0, \"plan id is per context\");"
-      "    REQ(setcap(b, 64) == 0 && setcap(b, (1ull << 24) + 1) != 0, \"pool cap\");"
-      "    PoolStats pa, pb;"
-      "    REQ(poolst(a, &pa) == 0, \"pool stats a\");"
-      "    uint64_t allocated = 0;"
-      "    for (int rep = 0; rep < 4; ++rep) {"
-      "        static const int mb[] = { 1, 3, 8, 16, 24, 40, 48 };"
-      "        for (int i = 0; i < 7; ++i) {"
-      "            char c[96]; snprintf(c, sizeof(c), \"ALLOC f32 %d\", mb[i] * 262144);"
-      "            int64_t hh = rpc_i64(b, c);"
-      "            snprintf(c, sizeof(c), \"FREE %lld\", (long long)hh);"
-      "            char out[256]; REQ(cmd(b, c, strlen(c), out, sizeof(out)) >= 0, \"free\");"
-      "            allocated += (uint64_t)mb[i] << 20;"
-      "            REQ(poolst(b, &pb) == 0 && pb.pool_bytes <= (64ull << 20) && pb.cap_bytes == (64ull << 20), \"pool under cap\");"
-      "        }"
-      "    }"
-      "    REQ(allocated >= (512ull << 20), \"stress volume\");"
-      "    uint64_t freed = 0;"
-      "    REQ(trim(b, 0, &freed) == 0 && poolst(b, &pb) == 0 && pb.pool_bytes == 0 && pb.entries == 0 && pb.trims > 0 && pb.evictions > 0, \"trim to 0\");"
-      "    PoolStats pa2;"
-      "    REQ(poolst(a, &pa2) == 0 && pa2.cap_bytes == pa.cap_bytes, \"context a untouched\");"
-      "    overcap(h, a, plan, xd[0], yd[0], o1d[0], o1[0], r1[0], z, ba, bb);"
-      "    for (int k = 0; k < 3; ++k) { fr(a, xin[k]); fr(a, yin[k]); fr(a, o0[k]); fr(a, o1[k]); fr(a, r0[k]); fr(a, r1[k]); }"
-      "    fr(a, mh);"
-      "    REQ(destroy(b) == 0 && destroy(a) == 0, \"destroy\");"
-      "    free(hx); free(hy); free(z); free(ba); free(bb);"
-      "    printf(\"FFI_CG_ZEROCOPY_OK hits=%llu saved=%llu fallbacks=%llu freed=%llu\\n\", (unsigned long long)ps.hits,"
-      "           (unsigned long long)ps.d2d_bytes_saved, (unsigned long long)ps.fallbacks, (unsigned long long)freed);"
-      "    return 0;"
-      "}"
-      "")
-    "\n"))
-
-;; Harness tail: frees a block above the pool cap while async replays queued behind a 100 ms host node
-;; on a caller stream (unadopted, then adopted with alien_ml_dlpack_set_stream) still use it; the free
-;; must join that stream first and count exactly one eviction of exactly its bytes.
-(def- overcap-src () -> str
-  (string-join
-    (list
-      "#include <time.h>"
-      "#define CUSYM(v, n) do { void *q_ = dlsym(cu, n); REQ(q_, n); memcpy(&v, &q_, sizeof(q_)); } while (0)"
-      "static int (*cu_query)(void *), (*cu_host_fn)(void *, void (*)(void *), void *);"
-      "/* Host node holding the caller stream busy for 100 ms of CPU time (no CUDA calls allowed here). */"
-      "static void hold_stream(void *arg) { (void)arg; clock_t t0 = clock(); while ((double)(clock() - t0) < 0.1 * CLOCKS_PER_SEC) {} }"
-      "static void overcap_one(void *h, RtFfiState *a, int64_t plan, uint64_t s, int adopt, uint64_t xd, uint64_t yd, uint64_t o1d, float *z) {"
-      "    int32_t (*setstream)(RtFfiState *, uint64_t) = NULL;"
-      "    void *q = dlsym(h, \"alien_ml_dlpack_set_stream\"); REQ(q, \"dlsym set_stream\"); memcpy(&setstream, &q, sizeof(q));"
-      "    PoolStats p0, p1; uint64_t bd = 0, bh = up(a, 0, z, N, &bd);"
-      "    if (adopt) REQ(setstream(a, s) == 0, \"adopt caller stream\");"
-      "    REQ(poolst(a, &p0) == 0, \"pool stats before the over-cap free\");"
-      "    for (int i = 0; i < 8; ++i) {"
-      "        if (i == 7) REQ(cu_host_fn((void *)(uintptr_t)s, hold_stream, NULL) == 0, \"host node\");"
-      "        Arg in[2] = { { xd, N, 0, 0 }, { yd, N, 0, 0 } }, out[2] = { { bd, N, 0, 0 }, { o1d, N, 8, 0 } };"
-      "        REQ(run(a, plan, s, 2, in, 2, out, 5u) == 0, \"async replay on the caller stream\");"
-      "    }"
-      "    REQ(fr(a, bh) == 0, \"over-cap free\");"
-      "    REQ(cu_query((void *)(uintptr_t)s) == 0, \"over-cap free joined the caller stream first\");"
-      "    REQ(poolst(a, &p1) == 0 && p1.evictions == p0.evictions + 1 && p1.trimmed_bytes == p0.trimmed_bytes + (uint64_t)N * 4 && p1.pool_bytes == p0.pool_bytes, \"over-cap eviction telemetry\");"
-      "    if (adopt) REQ(setstream(a, RT_DLPACK_STREAM_RESTORE) == 0, \"restore stream\");"
-      "}"
-      "static void overcap(void *h, RtFfiState *a, int64_t plan, uint64_t xd, uint64_t yd, uint64_t o1d, uint64_t o1h, uint64_t r1h, float *z, unsigned char *ba, unsigned char *bb) {"
-      "    void *cu = dlopen(\"libcuda.so.1\", RTLD_NOW | RTLD_LOCAL), *ctx = NULL, *s = NULL, *prev = NULL;"
-      "    REQ(cu, \"dlopen libcuda.so.1\");"
-      "    int (*dget)(int *, int), (*retain)(void **, int), (*release)(int), (*push)(void *), (*pop)(void **);"
-      "    int (*mk_stream)(void **, unsigned), (*destroy_stream)(void *);"
-      "    CUSYM(dget, \"cuDeviceGet\"); CUSYM(retain, \"cuDevicePrimaryCtxRetain\"); CUSYM(release, \"cuDevicePrimaryCtxRelease_v2\");"
-      "    CUSYM(push, \"cuCtxPushCurrent_v2\"); CUSYM(pop, \"cuCtxPopCurrent_v2\"); CUSYM(mk_stream, \"cuStreamCreate\");"
-      "    CUSYM(cu_query, \"cuStreamQuery\"); CUSYM(cu_host_fn, \"cuLaunchHostFunc\"); CUSYM(destroy_stream, \"cuStreamDestroy_v2\");"
-      "    int dev = 0;"
-      "    REQ(dget(&dev, 0) == 0 && retain(&ctx, dev) == 0 && push(ctx) == 0 && mk_stream(&s, 1u) == 0, \"caller stream\");"
-      "    REQ(setcap(a, 8) == 0, \"pool cap 8 MiB\");"
-      "    overcap_one(h, a, plan, (uint64_t)(uintptr_t)s, 0, xd, yd, o1d, z);"
-      "    overcap_one(h, a, plan, (uint64_t)(uintptr_t)s, 1, xd, yd, o1d, z);"
-      "    REQ(same(a, o1h, r1h, (size_t)N * 2, ba, bb), \"caller-stream replays exact\");"
-      "    REQ(destroy_stream(s) == 0 && pop(&prev) == 0 && release(dev) == 0, \"caller stream teardown\");"
-      "    dlclose(cu);"
-      "}"
-      "")
-    "\n"))
-
 ;; Resolves a C compiler from PATH (cc, gcc, clang) or "".
 (def- find-cc () -> str (!fs-ro !exec)
   (let ((c (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))) (if (null c) "" c)))
 
-;; Builds (or reuses) the library and the harness with cc and extra flags, runs it, checks the verdict.
-(def- run-harness! ((dir str) (cc str) (lib str) (flags (list str)) (env (list str)) (label str)) -> bool (!io !fs !exec !try)
-  (let* ((src (sh/path-join dir "cr11_ffi.c")) (exe (sh/path-join dir (cat "cr11_ffi_" label)))
-         (_w (check "write harness" (sh/write-atomic src (cat (harness-src) (overcap-src)) 420)))
-         (cb (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-I" "ext/ml")
-                                     (append flags (list src "-o" exe "-ldl"))) ""))
-         (_b (check (cat "build harness " label ": " (at cb 2)) (fx= (at cb 0) 0)))
-         (rr (sh/exec-cmd (append (list "/usr/bin/env") (append env (list exe lib))) "")))
-    (check (cat "harness " label " rc " (str (at rr 0)) ": " (at rr 1) (at rr 2))
-           (and (fx= (at rr 0) 0) (s/contains (at rr 1) "FFI_CG_ZEROCOPY_OK")))
-    (pass! (cat "C ABI (" label "): " (s/trim (at rr 1))))))
+;; Builds the zero-copy driver with cc and extra flags. Returns the start of its command line.
+(def- driver! ((dir str) (cc str) (flags (list str)) (label str)) -> (list str) (!fs !fs-ro !exec)
+  (let* ((sub (sh/path-join dir (cat "driver-" label))) (_m (check (cat "mkdir " sub) (sh/mkdir-p sub)))
+         (exe (gp/build-probe! sub "zero_copy_driver" cc
+                (append (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Iext/ml") flags (list "-include" "ext/ml/rt_dlpack.h"))
+                (cons (gp/host-sleep) flags))))
+    (list exe (cat exe ".facts") label)))
+
+;; Runs the driver argv on library lib with env. It must end with the verdict want, and with status 0 only for the good one.
+;; Returns what it says on stderr.
+(def- run-driver! ((argv (list str)) (lib str) (env (list (pair str (? str)))) (label str) (want str)) -> str (!io !exec)
+  (let* ((r (sh/exec-env env (append argv (list lib)) "")) (out (s/trim (at r 1))) (good (equal want "FFI_CG_ZEROCOPY_OK")))
+    (check (cat "driver " label " rc " (str (at r 0)) ", want " want ": " out (at r 2)) (and (s/starts-with out want) (eq good (fx= (at r 0) 0))))
+    (if good (pass! (cat "C ABI (" label "): " out)) nil)
+    (at r 2)))
+
+;; SHA-256 of the calls that the driver makes on the stand-ins: names, handles, addresses, sizes and a hash of the uploaded
+;; bytes. The C program that zero_copy_driver.aln replaced made exactly these calls.
+(def- driver-calls () -> str "645504b8446392ae869d8f7dcbe4dfe818a7605ddff40a812d1b4144f8797618")
+
+;; What the driver says about each fault that fake_runtime.als can have, from fault 1 on.
+(def- fault-verdicts () -> (list str)
+  (list "patched == eager bits" "patch stats" "misaligned exact" "aliased exact" "fallbacks counted" "plan id is per context" "pool cap"
+        "pool under cap" "trim to 0" "context a untouched" "over-cap free joined the caller stream first" "over-cap eviction telemetry"
+        "destroy" "download"))
+
+;; Runs the driver on a runtime stand-in with fault i for the first of wants, i + 1 for the next, and so on.
+(def- run-faults! ((dir str) (cc str) (argv (list str)) (i i64) (wants (list str))) -> bool (!io !fs-ro !exec)
+  (if (null wants) t
+    (let ((lib (gp/stand-in! "fake_runtime" (sh/path-join dir (cat "libfault" (str i) ".so")) i 0 cc (list (sh/path-join dir "libcuda.so.1")))))
+      (run-driver! argv lib (gp/on-stand-in dir) (cat "with fault " (str i)) (cat "FAIL " (car wants) " ("))
+      (run-faults! dir cc argv (fx+ i 1) (cdr wants)))))
+
+;; Gate 1 without a GPU: the driver on stand-ins for the runtime library and libcuda, whose addresses and handles have the
+;; top byte 0xb4.
+(def- gate-stand-in! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (find-cc)) (sub (sh/path-join dir "fake")))
+    (cond
+      ((equal cc "") (print "[SKIP] C ABI on stand-ins: C compiler not found") t)
+      ((not (gp/elf-host?)) (print "[SKIP] C ABI on stand-ins: they are ELF libraries") t)
+      (t
+       (check (cat "mkdir " sub) (and (sh/mkdir-p sub) (sh/mkdir-p (sh/path-join sub "traced")) (sh/mkdir-p (sh/path-join sub "hung"))))
+       (let* ((cuda (gp/stand-in! "fake_cuda" (sh/path-join sub "libcuda.so.1") 0 0 cc nil)) (argv (driver! dir cc nil "stand-in"))
+              (lib (gp/stand-in! "fake_runtime" (sh/path-join sub "libalien_ml_rt.so") 0 0 cc (list cuda))) (env (gp/on-stand-in sub))
+              (vg (gp/memchecked dir argv)))
+         (gp/stand-in! "fake_cuda" (sh/path-join sub "traced/libcuda.so.1") 0 1 cc nil)
+         (let ((calls (s/bytes-to-hex (sha256 (run-driver! argv lib (gp/on-stand-in (sh/path-join sub "traced")) "stand-in"
+                                                           "FFI_CG_ZEROCOPY_OK")))))
+           (check (cat "calls of the driver: " calls) (equal calls (driver-calls))))
+         (if (null vg) (print "[SKIP] C ABI on stand-ins under Valgrind: valgrind not found")
+           (run-driver! vg lib env "stand-in, Valgrind" "FFI_CG_ZEROCOPY_OK"))
+         (run-faults! sub cc argv 1 (fault-verdicts))
+         ;; With fault 9 of fake_cuda.als, the host function never ends, so the free that waits for it must fail.
+         (gp/stand-in! "fake_cuda" (sh/path-join sub "hung/libcuda.so.1") 9 0 cc nil)
+         (run-driver! argv lib (gp/on-stand-in (sh/path-join sub "hung")) "with a hung host function" "FAIL over-cap free (")
+         (pass! (cat "C ABI driver notices " (str (length (fault-verdicts))) " planted faults")))))))
 
 ;; Gate 2d natively, plus the ASan + UBSan library when supplied.
 (def- gate-ffi! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -626,11 +486,11 @@
       ((and (equal pre "") (equal cc "")) (print "[SKIP] C ABI gate: C compiler not found"))
       (t
        (let* ((lib (if (equal pre "") (build-lib! dir cc) pre))
-              (_n (run-harness! dir (if (equal cc "") "cc" cc) lib nil nil "native")))
+              (_n (run-driver! (driver! dir (if (equal cc "") "cc" cc) nil "native") lib nil "native" "FFI_CG_ZEROCOPY_OK")))
          (if (or (equal asan-lib "") (equal asan-cc ""))
            (print "[SKIP] C ABI under ASan + UBSan: set ALIEN_ML_CR11_FFI_ASAN_LIB and ALIEN_ML_CR11_FFI_ASAN_CC")
-           (run-harness! dir asan-cc asan-lib (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
-                         (list "ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0") "asan")))))
+           (run-driver! (driver! dir asan-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") "asan") asan-lib
+                        (list (cons "ASAN_OPTIONS" "protect_shadow_gap=0:detect_leaks=0")) "asan" "FFI_CG_ZEROCOPY_OK")))))
     t))
 
 ;; Builds libalien_ml_rt.so with cc -O1 and Pure-Alien PTX overlays into dir.
@@ -732,6 +592,7 @@
          (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
          (_v (gate-cpu-verbs! cpu))
          (_e (gate-env! dir bin))
+         (_s (gate-stand-in! dir))
          (want-gpu (equal (sh/getenv-or "ALIEN_ML_CR11_GPU" "") "1"))
          (sess-r (if want-gpu (rt/rt-start bin "cuda") (cons 'skip "ALIEN_ML_CR11_GPU != 1"))))
     (check (cat "ALIEN_ML_CR11_GPU=1 but the CUDA daemon did not start: " (format-sexp sess-r))

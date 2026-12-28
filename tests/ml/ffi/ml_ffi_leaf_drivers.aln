@@ -1,0 +1,32 @@
+;;; Runs the pure Alien drivers of tests/ml/runtime_leaves/ for the suites in host_leaves/.
+(module ml_ffi_leaf_drivers
+  (import sh :as sh)
+  (import ml_ffi_test_helpers :only (find-tool))
+  (export run-driver! host-object! note-valgrind! drive-leaves! overlay-flags)
+
+  ;; Runs cuda_graph_drivers/run_driver.aln with args, which its header describes.
+  (def run-driver! ((what str) (args (list str))) -> bool (!fs-ro !exec)
+    (let ((r (sh/exec-cmd (append (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                                        "--lib-dir" "tests/ml/w31_pure_drivers"
+                                        "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln") args) "")))
+      (if (fx= (at r 0) 0) t (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiles the Alien source src to obj for this host, and refuses a host it does not know. Returns obj.
+  (def host-object! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec)
+    (run-driver! (cat "compile " src) (append (list "object" src obj) flags))
+    obj)
+
+  ;; Says once for a suite that its drivers do not run under Valgrind here.
+  (def note-valgrind! () -> bool (!io !fs-ro !exec)
+    (if (stringp (sh/which "valgrind")) t (print "[SKIP] drivers under Valgrind: valgrind not found")))
+
+  ;; Builds driver host_leaf_drivers/name in dir with the compiler cc and runs it, then again under Valgrind if there is
+  ;; one. flags compile the C runtime for a driver of its static functions, and link has the objects the driver needs.
+  (def drive-leaves! ((dir str) (name str) (cc str) (flags (list str)) (link (list str))) -> bool (!fs-ro !exec)
+    (run-driver! name (append (list dir (cat "host_leaf_drivers/" name) "test" "check" cc) flags (list "--link") link)))
+
+  ;; The compiler definitions among the overlay flags xs, or with nil for defs the objects and archives.
+  (def overlay-flags ((xs (list str)) (defs bool)) -> (list str)
+    (cond ((null xs) nil)
+          ((eq (and (fx= (byte (car xs) 0) 45) t) defs) (cons (car xs) (overlay-flags (cdr xs) defs)))
+          (t (overlay-flags (cdr xs) defs)))))

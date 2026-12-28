@@ -5,7 +5,7 @@
 (module cuda_graph_drivers.c_fields
   (import str :as s)
   (import w18_pure_drivers.driver_kit :as k)
-  (export load-facts! const size new item addr elem get put! fields! put-all! global)
+  (export load-facts! const wide-const size new item addr elem get put! fields! put-all! global)
 
   (extern-c c-strstr "strstr" ((text c-ptr) (what c-str)) -> c-ptr)
   (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
@@ -16,14 +16,16 @@
   (def load-facts! ((path str)) -> int (!ffi !fs-ro) (k/tally! 63 (k/cstr (cat "\n" (read-file path)))))
 
   ;; Number i, 1 or 2, on the line of the fact nm.
-  (def- fact ((nm str) (i i64)) -> i64 !ffi
+  (def- number ((nm str) (i i64)) -> int !ffi
     (let ((p (c-strstr (k/tally 63) (cat "\n" nm " "))))
       (if (= p 0) (error (cat "c_fields: no fact " nm))
-        (let ((v (s/parse-int-strict (nth i (s/split-ws (ffi-read-str (+ p 1) (- (c-strstr (+ p 1) "\n") p 1)))))))
-          (if (fixnump v) v (error (cat "c_fields: the value of " nm " does not fit a fixnum")))))))
+        (s/parse-int-strict (nth i (s/split-ws (ffi-read-str (+ p 1) (- (c-strstr (+ p 1) "\n") p 1))))))))
+  (def- fact ((nm str) (i i64)) -> i64 !ffi
+    (let ((v (number nm i))) (if (fixnump v) v (error (cat "c_fields: the value of " nm " does not fit a fixnum")))))
 
-  ;; Value of the enumerator nm.
+  ;; Value of the enumerator or macro nm, and of one that may need all 64 bits.
   (def const ((nm str)) -> i64 !ffi (fact nm 1))
+  (def wide-const ((nm str)) -> int !ffi (number nm 1))
 
   ;; Bytes of a type or a member.
   (def size ((nm str)) -> i64 !ffi (fact nm 2))

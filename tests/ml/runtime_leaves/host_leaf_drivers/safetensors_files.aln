@@ -1,0 +1,121 @@
+;;; Writes and reads safetensors files through the request dispatcher of the C runtime: two shards behind an index, a
+;;; duplicate name that must fail, and a file with 1,024 tensors.
+
+(module host_leaf_drivers.safetensors_files
+  (import sh :as sh)
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (export tensor! host-data release! check-files)
+
+  (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-strnlen "strnlen" ((p c-ptr) (n u64)) -> u64)
+  (extern-c alloc-slot "c_rt_alloc_slot_ex"
+    ((st c-ptr) (dt i32) (n i64) (zero bool) (h c-ptr) (msg c-ptr) (size u64)) -> i32)
+  (extern-c free-slot "c_rt_free_slot_idx" ((st c-ptr) (slot i32)) -> void)
+  (extern-c drain-pool "c_rt_host_pool_drain" ((st c-ptr)) -> void)
+  (extern-c dispatch "c_rt_safetensors_try_dispatch"
+    ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr)
+     (size u64) (code c-ptr) (msg c-ptr) (msg-size u64)) -> i32)
+  (extern-c teardown "c_rt_safetensors_teardown" ((st c-ptr)) -> void)
+  (extern-c packed-words "c_rt_w4t_packed_words" ((n u32) (k u32)) -> u64)
+  (extern-c plan-quant-w4 "st_as_plan_quant_w4" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+
+  ;; A new host tensor of n elements that starts with the bytes at data: its slot and its handle.
+  (def tensor! ((st int) (dtype str) (n i64) (data int) (bytes i64)) -> (pair i64 int) !ffi
+    (k/scope
+      (let* ((h (k/i64s '(0))) (slot (alloc-slot st (c/const dtype) n nil h (k/dirty 128 90) 128)))
+        (k/chk! (cat "new " dtype " tensor") (fx>= slot 0))
+        (k/copy! (host-data st slot) data bytes)
+        (cons slot (ffi-read-u64 h 0)))))
+
+  ;; Address of the data of a slot.
+  (def host-data ((st int) (slot i64)) -> int !ffi (c/get (c/elem st "RtState.slots" slot) "RtSlot.host_ptr"))
+  ;; Frees tensors, and the blocks that the session keeps for the next ones.
+  (def release! ((st int) (tensors (list (pair i64 int)))) -> bool !ffi
+    (k/each (x tensors) (free-slot st (car x)))
+    (drain-pool st)
+    t)
+
+  ;; The text at p, which must end within n bytes.
+  (def- text ((p int) (n i64)) -> str !ffi
+    (k/chk! "terminated text" (< (c-strnlen p n) n))
+    (k/cstr-at p n))
+
+  ;; Sends "V1", a number and the words to the dispatcher, which must return want. Gives the reply, or the error code.
+  (def- ask! ((st int) (want i64) (words (list str))) -> str !ffi
+    (k/scope
+      (let* ((reply (k/dirty 8192 90)) (code (k/dirty 64 90)) (msg (k/dirty 256 90)) (line (append '("V1" "1") words)))
+        (x/same! (cat "result of " (str words))
+                 (dispatch st (car words) (rc/argv line) (len line) reply 8192 code msg 256) want)
+        (if (fx= want 1) (text reply 8192) (progn (text msg 256) (text code 64))))))
+  (def- served! ((st int) (words (list str))) -> str !ffi (ask! st 1 words))
+
+  ;; Saves tensors, rows of name:shape and handle, to a new file.
+  (def- save! ((st int) (file str) (rows (list (pair str str)))) -> bool !ffi
+    (let ((id (served! st (list "SAFETENSORS_SAVE_BEGIN" file))))
+      (k/each (row rows) (served! st (list "SAFETENSORS_SAVE_ADD" id (car row) (cdr row))))
+      (served! st (list "SAFETENSORS_SAVE_COMMIT" id))
+      t))
+
+  ;; The answer to words must contain each of parts.
+  (def- shows! ((st int) (words (list str)) (parts (list str))) -> bool !ffi
+    (let ((reply (served! st words)))
+      (k/each (part parts) (k/chk! (cat (car words) " shows " part ": " reply) (s/contains reply part)))))
+
+  ;; Two shards. The first save tries one name twice.
+  (def- save-shards! ((st int) (h1 str) (h2 str)) -> bool !ffi
+    (let ((id (served! st '("SAFETENSORS_SAVE_BEGIN" "s1.safetensors"))))
+      (served! st (list "SAFETENSORS_SAVE_ADD" id "w%201:2x2" h1))
+      (ask! st -1 (list "SAFETENSORS_SAVE_ADD" id "w%201:2x2" h1))
+      (served! st (list "SAFETENSORS_SAVE_ADD" id "q%22u:3" h2))
+      (served! st (list "SAFETENSORS_SAVE_COMMIT" id))
+      (save! st "s2.safetensors" (list (cons "only2:4" h1)))))
+
+  ;; Lists, describes and loads tensors of both shards through the index.
+  (def- read-index! ((st int) (dir str) (into (pair i64 int)) (want int)) -> bool (!ffi !fs)
+    (write-file (sh/path-join dir "model.safetensors.index.json")
+      (cat "{\"metadata\":{\"total_size\":35},\"weight_map\":{\"only2\":\"s2.safetensors\",\"w 1\":\"s1.safetensors\","
+           "\"q\\\"u\":\"s1.safetensors\"}}"))
+    (let* ((file (car (s/split-ws (served! st '("SAFETENSORS_OPEN_INDEX" "model.safetensors.index.json")))))
+           (id (s/parse-uint file)))
+      (k/chk! (cat "file number " file) (and (not (null id)) (> id 0)))
+      (shows! st (list "SAFETENSORS_LIST" file "0" "10") '("w%201:F32:2x2:16" "only2:F32:4:16"))
+      (shows! st (list "SAFETENSORS_INFO" file "w%201") '("F32 2 2x2 16 "))
+      (served! st (list "SAFETENSORS_LOAD_INTO" file "only2" (str (cdr into)) "0"))
+      (k/chk! "loaded elements" (k/same-bytes? (host-data st (car into)) want 16))))
+
+  ;; The planner of 4-bit weights agrees with the C function about the size of the packed tensor.
+  (def- check-packed-size () -> bool !ffi
+    (k/scope
+      (let* ((pw (packed-words 32 256)) (cuda (lambda ((dtype str)) -> i64 (fx+ 256 (c/const dtype)))) (out (k/zbuf 72))
+             (req (k/i64s (list 128 1 1 4096 (* 4 pw) pw (cuda "DT_U32") 2 65536 256 64 (cuda "DT_F32") 0 0 0 0 255))))
+        (x/want! ((plan-quant-w4 req 136 (k/i64s '(8 2 32 256 32 256)) 48 out 72) 0) ((ffi-read-u64 out 40) pw)
+                 ((ffi-read-u64 out 56) 64)
+                 ((ffi-read-u64 out 48) 1024)))))
+
+  ;; "t_0000:3" with the number i.
+  (def- numbered ((i i64)) -> str (let ((d (str i))) (cat "t_" (s/repeat "0" (fx- 4 (len d))) d ":3")))
+
+  ;; One session in folder dir.
+  (def check-files ((dir str)) -> bool (!ffi !fs)
+    (k/scope
+      (let* ((st (c/new "RtState")) (v1 (k/f32s '(1.25 -2.5 3.75 8.0)))
+             (fd (c-open dir (fx+ (c/const "O_RDONLY") (c/const "O_DIRECTORY"))))
+             (v2 (k/bytes-of (cat (bytes-byte 11) (bytes-byte 22) (bytes-byte 33))))
+             (t1 (tensor! st "DT_F32" 4 v1 16)) (t2 (tensor! st "DT_U8" 3 v2 3))
+             (t3 (tensor! st "DT_F32" 4 v1 0)) (h1 (str (cdr t1))) (h2 (str (cdr t2))))
+        (k/chk! (cat "folder " dir) (fx>= fd 0))
+        (k/copy! (c/addr st "RtState.session_dir") (k/cstr dir) (fx+ (len dir) 1))
+        (c/put! st "RtState.dir_fd" fd)
+        (save-shards! st h1 h2)
+        (read-index! st dir t3 v1)
+        (check-packed-size)
+        (save! st "big.safetensors" (k/listing (lambda ((i i64)) -> any (cons (numbered (fx- 1023 i)) h2)) 1024))
+        (shows! st '("SAFETENSORS_OPEN" "big.safetensors") '(" 1024 3072 "))
+        (teardown st)
+        (x/want! ((c-close fd) 0))
+        (release! st (list t1 t2 t3))))))

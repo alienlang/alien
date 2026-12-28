@@ -1,0 +1,160 @@
+;;; Runs one kernel of the mixture-of-experts layer through the CUDA driver API. Arrays that start one element past an
+;;; aligned address must give the bytes that aligned ones give, and an array at an odd address must trap.
+;;; m13_cr17_moe_v2_test.aln runs this program once for each kernel and mode, on a GPU and on fake_cuda.als.
+;;;
+;;;   moe_align_driver gemm1|gemm2|perm unalign|trap KERNEL PTX-FILE ELEMENT-BYTES [SHARED-BYTES]
+;;;
+;;; Status 0 is success. Others: 2 usage, 3 no driver library, 4 no device, 5 no PTX, 6 no kernel, 7 aligned launch,
+;;; 8 unaligned launch, 9 different bytes, 10 device memory, 11 no trap.
+
+(import sh :as sh)
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-write "write" ((fd i32) (text c-str) (n u64)) -> i64)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+
+;; Ends the program with this status unless ok.
+(def- need! ((status i64) (what str) (ok bool)) -> bool !ffi
+  (if ok t (let ((text (cat "moe_align_driver: " what "\n"))) (c-write 2 text (len text)) (c-exit status) nil)))
+(def- done! ((status i64) (what str) (rc i64)) -> bool !ffi
+  (need! status (cat what " returned " (str rc)) (fx= rc 0)))
+
+;; Driver function name of library lib.
+(def- entry ((lib int) (name str)) -> int !ffi
+  (let ((p (c-dlsym lib name))) (need! 3 (cat "no " name) (not (= p 0))) p))
+
+;; What the call f stores in a cell of 8 bytes, as an address.
+(def- result ((status i64) (what str) (f (fn (int) i64 !ffi))) -> int !ffi
+  (k/scope (let ((cell (k/dirty 8 90))) (done! status what (f cell)) (ffi-read-ptr cell 0))))
+
+;; Makes a context on the first device current.
+(def- open-device! ((lib int)) -> int !ffi
+  (done! 4 "cuInit" (call-c-fn (c-fn (u32) -> i32) (entry lib "cuInit") 0))
+  (k/scope
+    (let ((dev (k/buf 4)))
+      (done! 4 "cuDeviceGet" (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib "cuDeviceGet") dev 0))
+      (result 4 "cuCtxCreate"
+        (lambda ((out int)) -> i64
+          (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry lib "cuCtxCreate_v2") out 0 (ffi-read-i32 dev 0)))))))
+
+;; Kernel name of the module in file, which may use this many bytes of dynamic shared memory.
+(def- load-kernel! ((lib int) (file str) (name str) (shared i64)) -> int (!ffi !fs-ro)
+  (need! 5 (cat "no file " file) (sh/file-p file))
+  (let* ((text (k/cstr (read-file file)))
+         (module (result 6 "cuModuleLoadData"
+                         (lambda ((out int)) -> i64
+                           (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry lib "cuModuleLoadData") out text))))
+         (f (result 6 "cuModuleGetFunction"
+              (lambda ((out int)) -> i64
+                (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry lib "cuModuleGetFunction") out module name)))))
+    ;; Attribute 8 is CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE_BYTES.
+    (if (fx> shared 49152)
+      (done! 6 "cuFuncSetAttribute"
+        (call-c-fn (c-fn (c-ptr i32 i32) -> i32) (entry lib "cuFuncSetAttribute") f 8 shared)) nil)
+    f))
+
+;; Device memory: a new block, and copies of n bytes to and from it.
+(def- alloc! ((lib int) (n i64)) -> int !ffi
+  (result 10 "cuMemAlloc"
+          (lambda ((out int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (entry lib "cuMemAlloc_v2") out n))))
+(def- free! ((lib int) (p int)) -> bool !ffi
+  (done! 10 "cuMemFree" (call-c-fn (c-fn (u64) -> i32) (entry lib "cuMemFree_v2") p)))
+(def- upload! ((lib int) (to int) (from int) (n i64)) -> bool !ffi
+  (done! 10 "cuMemcpyHtoD" (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry lib "cuMemcpyHtoD_v2") to from n)))
+(def- download! ((lib int) (to int) (from int) (n i64)) -> bool !ffi
+  (done! 10 "cuMemcpyDtoH" (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry lib "cuMemcpyDtoH_v2") to from n)))
+;; Waits for the launched kernels.
+(def- wait ((lib int)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (entry lib "cuCtxSynchronize")))
+
+;; An input array: the host bytes, how many elements of how many bytes, and whether they follow ELEMENT-BYTES. Only those
+;; arrays move off their alignment.
+(struct Input (host int) (n i64) (w i64) (moves bool))
+;; A launch: grid, inputs, elements of the output, 32-bit arguments, and the (offset . length) of the output's bytes that
+;; the kernel defines.
+(struct Job (grid (list i64)) (inputs (list Input)) (outs i64) (sizes (list i64)) (spans (list (pair i64 i64))))
+
+;; n bytes of which byte i is the low six bits of i times mul plus add.
+(def- pattern ((n i64) (mul i64) (add i64)) -> int !ffi
+  (let ((p (k/buf n))) (k/times (i 0 n) (ffi-write-u8 p i (fxand (fx+ (fx* i mul) add) 63))) p))
+
+;; Four rows of 16 elements, each for two of eight output rows. Slot 3 is empty.
+(def- permute-job ((w i64)) -> Job !ffi
+  (let ((slots '(0 4 1 -1 2 5 3 6)) (row (fx* 16 w)))
+    (make-job (list 4 1 1) (list (make-input (pattern (fx* 64 w) 13 7) 64 w t) (make-input (k/i32s slots) 8 4 nil))
+              128 '(4 16 2 8)
+              (row-spans slots row))))
+(def- row-spans ((slots (list i64)) (row i64)) -> (list (pair i64 i64))
+  (cond ((null slots) nil) ((fx< (car slots) 0) (row-spans (cdr slots) row))
+        (t (cons (cons (fx* (car slots) row) row) (row-spans (cdr slots) row)))))
+;; Two experts with 5 and 7 of 8 rows, 16 elements in and 16 out. The matrix has mult times as many columns.
+(def- multiply-job ((w i64) (mult i64)) -> Job !ffi
+  (let ((n (fx* 512 mult)) (row (fx* 16 w)))
+    (make-job (list 1 1 2)
+              (list (make-input (pattern (fx* 256 w) 7 3) 256 w t)
+                    (make-input (pattern (fx* n w) 11 5) n w t) (make-input (k/u32s '(5 7)) 2 4 nil))
+              256 '(2 8 16 16) (list (cons 0 (fx* 5 row)) (cons (fx* 8 row) (fx* 7 row))))))
+
+;; Address and length of each array in turn, for arrays at ps.
+(def- words ((ps (list int)) (ns (list i64))) -> (list int)
+  (if (null ps) nil (cons (car ps) (cons (car ns) (words (cdr ps) (cdr ns))))))
+(def- counts ((j Job)) -> (list i64) (append (each-n (job-inputs j)) (list (job-outs j))))
+(def- each-n ((is (list Input))) -> (list i64) (if (null is) nil (cons (input-n (car is)) (each-n (cdr is)))))
+
+;; Launches kernel f on arrays at ps, the output last. Each argument has a cell of exactly its size.
+(def- launch! ((lib int) (f int) (j Job) (shared i64) (ps (list int))) -> i64 !ffi
+  (k/scope
+    (let* ((wide (words ps (counts j))) (narrow (job-sizes j)) (nw (len wide)) (grid (job-grid j))
+           (cells (k/listing (lambda ((i i64)) -> any
+                               (if (fx< i nw) (k/i64s (list (nth i wide)))
+                                   (k/u32s (list (nth (fx- i nw) narrow))))) (fx+ nw 4))))
+      (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry lib "cuLaunchKernel")
+                 f (nth 0 grid) (nth 1 grid) (nth 2 grid) 128 1 1 shared 0 (k/i64s cells) 0))))
+
+;; Bytes of an input. Its block has 32 more.
+(def- size ((x Input)) -> i64 (fx* (input-n x) (input-w x)))
+(def- alloc-inputs! ((lib int) (xs (list Input))) -> (list int) !ffi
+  (if (null xs) nil (let ((p (alloc! lib (fx+ (size (car xs)) 32)))) (cons p (alloc-inputs! lib (cdr xs))))))
+;; Uploads each input by bytes past its address in ps, but the ones that don't move only when by is 0. Gives the addresses.
+(def- place! ((lib int) (xs (list Input)) (ps (list int)) (by i64)) -> (list int) !ffi
+  (if (null xs) nil
+    (let* ((x (car xs)) (moved (if (input-moves x) by 0)) (p (+ (car ps) moved)))
+      (if (or (fx= by 0) (input-moves x)) (upload! lib p (input-host x) (size x)) nil)
+      (cons p (place! lib (cdr xs) (cdr ps) by)))))
+
+;; Launches the job with its first array one byte past the start, which must end in CUDA_ERROR_LAUNCH_FAILED.
+(def- check-trap! ((lib int) (f int) (j Job) (shared i64) (ps (list int)) (out int)) -> bool !ffi
+  (let* ((rc (launch! lib f j shared (cons (+ (car ps) 1) (append (cdr ps) (list out))))) (end (wait lib)))
+    (need! 11 (cat "odd address: launch " (str rc) ", wait " (str end))
+      (and (or (fx= rc 0) (fx= rc 719)) (fx= end 719)))))
+
+;; Runs the job on aligned arrays and on ones that are w bytes further, and compares what it defines.
+(def- compare! ((lib int) (f int) (j Job) (shared i64) (w i64) (ps (list int)) (out int) (out2 int)) -> bool !ffi
+  (done! 7 "aligned cuLaunchKernel" (launch! lib f j shared (append ps (list out))))
+  (done! 7 "wait for the aligned kernel" (wait lib))
+  (let* ((moved (place! lib (job-inputs j) ps w)) (n (fx* w (job-outs j))) (a (k/dirty n 90)) (b (k/dirty n 165)))
+    (done! 8 "unaligned cuLaunchKernel" (launch! lib f j shared (append moved (list (+ out2 w)))))
+    (done! 8 "wait for the unaligned kernel" (wait lib))
+    (download! lib a out n)
+    (download! lib b (+ out2 w) n)
+    (k/each (span (job-spans j))
+      (need! 9 (cat "bytes differ from " (str (car span)))
+        (k/same-bytes? (+ a (car span)) (+ b (car span)) (cdr span))))
+    (k/each (p (append ps (list out out2))) (free! lib p))))
+
+;; Runs the job that the command line names.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (need! 2 "usage: moe_align_driver KIND MODE KERNEL PTX ELEMENT-BYTES [SHARED-BYTES]" (fx>= (len av) 6))
+    (k/scope
+      (let* ((kind (nth 1 av)) (w (s/parse-uint (nth 5 av))) (shared (if (fx>= (len av) 7) (s/parse-uint (nth 6 av)) 0))
+             (lib (c-dlopen "libcuda.so.1" 2)) (_l (need! 3 "no libcuda.so.1" (not (= lib 0)))) (_d (open-device! lib))
+             (f (load-kernel! lib (nth 4 av) (nth 3 av) shared))
+             (j (if (equal kind "perm") (permute-job w)
+                    (multiply-job w (if (equal kind "gemm2") 2 1)))) (n (fx+ (fx* w (job-outs j)) 32))
+             (ps (alloc-inputs! lib (job-inputs j))) (out (alloc! lib n)) (out2 (alloc! lib n)))
+        (place! lib (job-inputs j) ps 0)
+        (if (equal (nth 2 av) "trap") (check-trap! lib f j shared ps out) (compare! lib f j shared w ps out out2))))
+    0))

@@ -1,0 +1,35 @@
+;;; Drives the safetensors and bulk I/O static functions of the real C runtime, ext/ml/alien_ml_rt.c, on sessions that are
+;;; only structs, and the leaves under them. m18_w3a_safetensors_bulkio_fs_test.aln compiles the runtime with trapping UBSan
+;;; and links this driver. Files go into the folder st_sb next to the program.
+;;; C types: RtState RtSlot RtBulkBatch RtBulkEntry RtBulkDmaLists
+;;; C fields: RtState slots slots[0] session_dir dir_fd
+;;; C fields: RtSlot gen in_use is_cuda dtype dev_ptr numel nbytes last_use_epoch host_ptr
+;;; C fields: RtBulkBatch entries[0] size
+;;; C fields: RtBulkEntry handle dev_ptr numel off bytes dt flags
+;;; C constants: DT_F32 DT_U8 DT_U32 O_RDONLY O_DIRECTORY RT_BULK_PARAM_BYTES
+
+(import sh :as sh)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import host_leaf_drivers.safetensors_files :as files)
+(import host_leaf_drivers.bulk_frames :as frames)
+(import host_leaf_drivers.bulk_adapters :as adapters)
+(import host_leaf_drivers.codec_fuzz :as fuzz)
+
+;; Every group in turn. The adapters see device memory at low addresses and at ones with top byte 0xb4.
+(def main () -> i64 (!io !ffi !fs !fs-ro)
+  (let ((facts (nth 1 (sys-argv))))
+    (k/scope
+      (c/load-facts! facts)
+      (files/check-files (sh/path-join (sh/dirname facts) "st_sb"))
+      (frames/check-septets)
+      (frames/check-frame)
+      (frames/check-param-blocks)
+      (k/scope (adapters/check-adapters 0))
+      (k/scope (adapters/check-adapters (u64-shl 180 56)))
+      (fuzz/check-regressions)
+      (fuzz/check-random-calls)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS storage_runtime_driver")
+  0)

@@ -1,0 +1,85 @@
+;;; Seeded hostile calls of every safetensors and bulk I/O codec. A trap ends the driver, and so does the alarm when a leaf
+;;; does not return. Some codecs get requests first that once went wrong.
+
+(module host_leaf_drivers.codec_fuzz
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-regressions check-random-calls)
+
+  (extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+
+  ;; in is the first buffer, out the second and scr the third. The third also comes with the length of the second, and as
+  ;; wide with room for a pool of names.
+  (a/hostile parser-calls (in out scr scr2 wide) (a) "stp_as_"
+    (pct-decode in out) (utf8-len in a) (utf8-valid in) (parse-hlen in a) (json-ws in a) (json-string in out scr)
+    (json-skip-val in scr2 a) (hdr-prescan in out) (hdr-parse in out scr) (hdr-validate-tile in out scr)
+    (sort-dedup-names in out scr) (sort-dedup-idx in out scr) (idx-prescan in out) (idx-parse in out wide))
+  (a/hostile tensor-calls (in out scr) (a b c d e f g h i) "st_as_"
+    (float-code a) (raw-dtype a) (match-verb in) (slots-overlap a b c d e f) (plan-strided-rows in)
+    (plan-load-tensor in out) (parse-quant-tok in out) (validate-quant-win a b c g h i) (plan-quant-w4 in out scr)
+    (plan-quant-w4-slice in out) (plan-load-slice in out) (json-escaped-len in) (parse-shape-spec in out)
+    (writer-rehash in out scr) (writer-put in out scr) (writer-plan-header in out scr) (writer-emit-header in out scr)
+    (fmt-list-entry in out scr) (fmt-info in out))
+  (a/hostile bulk-calls (in out scr) (a b) "bio_as_"
+    (parse-header in a) (parse-batch in out scr) (describe in out) (emit-metadata in out) (decode-septets in out a)
+    (device-only in) (build-scatter in out a) (param-fits in) (pack-param-block in out scr) (build-dma-lists in out a b)
+    (plan-h2d-overlap in out scr) (arena-pin-cap a b) (pin-cap a b) (prealloc-target a b) (parse-ok-first-handle in)
+    (fmt-handles-reply in out a b) (fmt-fused-reply in out a b) (fmt-profile in out) (check-pipe-conflict in out scr)
+    (stage-guard-flags in) (match-subcmd in))
+  (a/leaves "bio_as_" (match-verb "pi" bulk-verb))
+
+  ;; A scatter row that starts before the payload, ends after it or wraps, a full index, a capacity near 2^64, and more
+  ;; handles than the scratch table can hold.
+  (def check-regressions () -> bool !ffi
+    (k/scope
+      (let ((e (c/new "RtBulkEntry")) (out (k/zbuf 4096)) (scr (k/zbuf 2048)))
+        (k/each (row (list (list 4 64 4096) (list (+ 16 (k/two32)) 64 4096)
+                           (list 32 200 4096) (list 16 64 (- (k/u64max) 16))))
+          (c/fields! e "RtBulkEntry" ("off" (nth 0 row)) ("bytes" (nth 1 row)) ("dev_ptr" (nth 2 row)))
+          (x/same! (cat "scatter of " (str row)) (any-build-scatter e 56 out 4096 (x/word64 128 16)) -1))
+        (x/want! ((any-writer-put (k/dirty 16 1) 16 out 88 scr 16) -1) ((any-arena-pin-cap (- (k/u64max) 3) 0) 69206016)
+                 ((any-check-pipe-conflict (k/zbuf 56) 56 (k/zbuf 2056) 2056 scr 2048) 1)
+                 ((any-check-pipe-conflict (k/zbuf 56) 56 (k/zbuf 8) 8 scr 16) 1)))))
+
+  ;; Integers at the edges of a type, a length or a table, and slice lengths.
+  (def- edges () -> (list int)
+    (let ((top (k/u64max)))
+      (list 0 1 2 7 8 15 16 48 56 64 88 96 112 255 256 65535 65536 2147483647 (k/two31) 4294967295 (a/bit 48) (a/bit 62)
+            (+ (k/imax) 1) (- top 255) (- top 1) top)))
+  (def- lengths () -> (list int) (list -1 (k/imin) 0 1 7 16 32 48 56 64 88 96 112 256 1024))
+
+  ;; An edge or a random word, half of the time each, and a random length.
+  (def- pick! ((es (vec any))) -> int !ffi
+    (let ((v (x/next-star!))) (if (= (mod v 2) 1) (at es (k/low32 (mod (/ v 2) 26))) v)))
+  (def- length! () -> int !ffi (nth (k/low32 (x/star-below 15 0)) (lengths)))
+
+  ;; Fills n bytes at p with random words, of which one in four is an edge or a random word again.
+  (def- fill! ((es (vec any)) (p int) (n i64)) -> bool !ffi
+    (k/times (i 0 (fx/ n 8)) (k/w! p i (if (= (x/star-below 4 0) 0) (pick! es) (x/next-star!)))))
+
+  ;; A block with the first n bytes at data. It has none when n is no real size.
+  (def- block ((data int) (n int)) -> int !ffi (k/copy! (k/buf (k/size-of n)) data (k/size-of n)))
+
+  ;; 256 rounds. Every eighth gives the index parser a third buffer with room for its pool, whose tail keeps its content.
+  (def check-random-calls () -> bool !ffi
+    (x/seed-star! (x/hx "3a5eed20261222"))
+    (c-alarm 20)
+    (k/scope
+      (let ((es (apply vec (edges))) (data (k/buf 1024))
+            (data2 (k/buf 1024)) (data3 (k/buf 4096)) (pool (k/zbuf 141600)))
+        (k/times (round 0 256)
+          (k/scope
+            (let* ((_f (progn (fill! es data 1024) (fill! es data2 1024) (fill! es data3 4096)))
+                   (n1 (length!)) (n2 (length!)) (n3 (length!))
+                   (a (pick! es)) (b (pick! es)) (c (pick! es)) (d (pick! es)) (e (pick! es)) (f (pick! es))
+                   (g (pick! es)) (h (pick! es)) (i (pick! es))
+                   (big (fx= (fxmod round 8) 0)) (in (block data n1)) (out (block data2 n2))
+                   (scr (if big (k/copy! pool data3 4096) (block data3 (if (> n2 n3) n2 n3)))))
+              (parser-calls in n1 out n2 scr n3 scr n2 scr (if big 141600 n3) a)
+              (tensor-calls in n1 out n2 scr n3 a b c d e f g h i)
+              (bulk-calls in n1 out n2 scr n3 a b)
+              (bulk-verb in n1))))))
+    (c-alarm 0)
+    t))
