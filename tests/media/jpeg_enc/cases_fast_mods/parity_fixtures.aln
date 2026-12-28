@@ -1,0 +1,46 @@
+;;; JPEG parity fixtures for cases_fast.aln: deterministic images, digests and raw zero-copy checks.
+
+(module jpeg_enc.cases_fast_mods.parity_fixtures
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (export m1a-fill-img chk-sha4 m1a-mk-im m4c-fill-noise chk-raw-zero-copy)
+
+  ;; Fills a non-constant RGB24 or Gray8 buffer with steep high-frequency AC gradients for Wave M1A bit-exact parity.
+  (def m1a-fill-img ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (m1a-fill-img (u8-vec-set v i (fxand (fx+ (fx* i 37) (fxshr (fx* i i) 5)) 255)) (fx+ i 1) n)))
+
+  ;; Checks exact 4-byte SHA-256 prefix+suffix of raw bytes s against expected values (catches any +-1 rounding drift).
+  (def chk-sha4 ((s str) (b0 i64) (b1 i64) (b30 i64) (b31 i64) (msg str)) -> i64
+    (let ((dg (sha256 s)))
+      (h/chk (and (fx= (byte dg 0) b0) (fx= (byte dg 1) b1) (fx= (byte dg 30) b30) (fx= (byte dg 31) b31))
+           (cat msg " got=" (str (byte dg 0)) "," (str (byte dg 1)) "," (str (byte dg 30)) "," (str (byte dg 31))))))
+
+  ;; Helper constructing a high-AC gradient Image (unwrapping Result).
+  (def m1a-mk-im ((w i64) (h i64) (c i64)) -> img/Image
+    (match (img/image-make w h c 8 (m1a-fill-img (u8-vec-make (fx* (fx* w h) c) 0) 0 (fx* (fx* w h) c)))
+      ((res/Ok im) im)
+      ((res/Err e) (error e))))
+
+  ;; Fills a u8-vec with deterministic high-entropy PRNG bytes (LCG) for tight-cap opt regressions.
+  (def m4c-fill-noise ((v !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295)))
+        (m4c-fill-noise (u8-vec-set v i (fxand (fxshr s1 24) 255)) (fx+ i 1) n s1))))
+
+  ;; Checks byte-exact parity between jpeg-encode/jpeg-encode-fast and zero-copy jpeg-encode-raw/jpeg-encode-fast-raw.
+  (def chk-raw-zero-copy ((w i64) (h i64) (ch i64) (q i64) (tag str)) -> i64
+    (let* ((n (fx* (fx* w h) ch))
+           (pix (m1a-fill-img (u8-vec-make n 0) 0 n))
+           (raw (bytes-from-tvec pix 0 n))
+           (im (match (img/image-make w h ch 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (bf (match (je/jpeg-encode-fast im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (brf (match (je/jpeg-encode-fast-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (bo (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (bro (match (je/jpeg-encode-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (equal brf bf) (cat tag " fast-raw == fast"))
+      (h/chk (equal bro bo) (cat tag " opt-raw == opt"))
+      0))
+)

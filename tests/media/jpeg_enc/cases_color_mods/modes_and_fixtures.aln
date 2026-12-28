@@ -1,0 +1,85 @@
+;;; Color mode checks and fixtures for cases_color.aln: packed planes, geometry and deterministic pixels.
+
+(module jpeg_enc.cases_color_mods.modes_and_fixtures
+  (import result :as res)
+  (import jpeg_color :as jc)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_color_mods.reference :only (ref-render-strip))
+  (export fill-rand-i32 fill-high-byte3-i32 make-color-geom check-color-modes fill-split-u8 fill-noise-u8 unwrap-str)
+
+  ;; Fills an i32-vec plane of length n with deterministic PRNG bytes covering full 0..255 in all 4 lanes (signed i32).
+  (def fill-rand-i32 ((v !i32-vec) (i i64) (n i64) (s i64)) -> i32-vec
+    (if (fx>= i n) v
+      (let* ((ns (h/rng-next s))
+             (u (fxand ns 4294967295))
+             (w32 (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+        (fill-rand-i32 (i32-vec-set v i w32) (fx+ i 1) n ns))))
+
+  ;; Fills an i32-vec plane with explicit 4th-byte values in 128..255 (negative signed i32 words) for lane-3 coverage.
+  (def fill-high-byte3-i32 ((v !i32-vec) (i i64) (n i64) (base i64)) -> i32-vec
+    (if (fx>= i n) v
+      (let* ((b0 (fxand (fx+ base (fx* i 13)) 255))
+             (b1 (fxand (fx+ (fx+ base (fx* i 29)) 7) 255))
+             (b2 (fxand (fx+ (fx+ base (fx* i 47)) 19) 255))
+             (b3 (fx+ 128 (fxand (fx+ base i) 127)))
+             (u (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24))))
+             (w32 (fx- u 4294967296)))
+        (fill-high-byte3-i32 (i32-vec-set v i w32) (fx+ i 1) n base))))
+
+  ;; Builds a 15-entry geom vector for jpeg_color strip tests.
+  (def make-color-geom ((sy4 i64) (w i64) (h i64) (sc4 i64) (cw i64) (ch i64) (hs i64) (vs i64)) -> i64-vec
+    (let* (((g !i64-vec) (i64-vec-make 15 0))
+           ((g !i64-vec) (i64-vec-set g 0 sy4)) ((g !i64-vec) (i64-vec-set g 1 w)) ((g !i64-vec) (i64-vec-set g 2 h))
+           ((g !i64-vec) (i64-vec-set g 3 1)) ((g !i64-vec) (i64-vec-set g 4 1))
+           ((g !i64-vec) (i64-vec-set g 5 sc4)) ((g !i64-vec) (i64-vec-set g 6 cw)) ((g !i64-vec) (i64-vec-set g 7 ch))
+           ((g !i64-vec) (i64-vec-set g 8 hs)) ((g !i64-vec) (i64-vec-set g 9 vs))
+           ((g !i64-vec) (i64-vec-set g 10 sc4)) ((g !i64-vec) (i64-vec-set g 11 cw)) ((g !i64-vec) (i64-vec-set g 12 ch))
+           ((g !i64-vec) (i64-vec-set g 13 hs)))
+      (i64-vec-set g 14 vs)))
+
+  ;; Verifies jpeg_color 4:2:0, 4:2:2 (narrow-box vs fancy separated), and 4:4:4 at dimensions w x h.
+  (def check-color-modes ((w i64) (h i64) (seed i64)) -> i64
+    (let* ((sy4 (fxshr (fx+ w 3) 2))
+           (cw2 (fxshr (fx+ w 1) 1))
+           (ch2 (fxshr (fx+ h 1) 1))
+           (sc4 (fxshr (fx+ cw2 3) 2))
+           (py (fill-rand-i32 (i32-vec-make (fx* sy4 h) 0) 0 (fx* sy4 h) (fx+ 11001 seed)))
+           (pcb2 (fill-rand-i32 (i32-vec-make (fx* sc4 h) 0) 0 (fx* sc4 h) (fx+ 13001 seed)))
+           (pcr2 (fill-rand-i32 (i32-vec-make (fx* sc4 h) 0) 0 (fx* sc4 h) (fx+ 15001 seed)))
+           (pcb4 (fill-rand-i32 (i32-vec-make (fx* sy4 h) 0) 0 (fx* sy4 h) (fx+ 17001 seed)))
+           (pcr4 (fill-rand-i32 (i32-vec-make (fx* sy4 h) 0) 0 (fx* sy4 h) (fx+ 19001 seed)))
+           (tabs (jc/make-ycc-tabs))
+           (yb (i64-vec-make 4 0))
+           (g420 (make-color-geom sy4 w h sc4 cw2 ch2 2 2))
+           (g422 (make-color-geom sy4 w h sc4 cw2 h 2 1))
+           (g444 (make-color-geom sy4 w h sy4 w h 1 1))
+           (d420 (jc/render-color-strip-u8 (vec py pcb2 pcr2) g420 yb tabs 2 w (fx* w 3) 0 h))
+           (r420 (ref-render-strip py pcb2 pcr2 sy4 sc4 cw2 ch2 2 w h))
+           (d422 (jc/render-color-strip-u8 (vec py pcb2 pcr2) g422 yb tabs 7 w (fx* w 3) 0 h))
+           (r422-mode (if (fx<= cw2 2) 70 71))
+           (r422 (ref-render-strip py pcb2 pcr2 sy4 sc4 cw2 h r422-mode w h))
+           (d444 (jc/render-color-strip-u8 (vec py pcb4 pcr4) g444 yb tabs 1 w (fx* w 3) 0 h))
+           (r444 (ref-render-strip py pcb4 pcr4 sy4 sy4 w h 1 w h)))
+      (h/chk (equal d420 r420) (cat "jpeg_color 4:2:0 bit-exact mismatch at " (str w) "x" (str h)))
+      (h/chk (equal d422 r422)
+           (cat "jpeg_color 4:2:2 (" (if (fx<= cw2 2) "box" "fancy") ") mismatch at " (str w) "x" (str h)))
+      (if (fx= w 5)
+        (h/chk (not (equal r422 (ref-render-strip py pcb2 pcr2 sy4 sc4 cw2 h 70 w h)))
+             "w=5 4:2:2 fancy must differ from narrow-box reference")
+        0)
+      (h/chk (equal d444 r444) (cat "jpeg_color 4:4:4 bit-exact mismatch at " (str w) "x" (str h)))))
+
+  ;; Fills u8-vec with 0 in [0..cut) and val in [cut..n) for multi-MCU strip-reuse regression testing.
+  (def fill-split-u8 ((v !u8-vec) (i i64) (cut i64) (n i64) (val i64)) -> u8-vec
+    (if (fx>= i n) v (fill-split-u8 (u8-vec-set v i (if (fx< i cut) 0 val)) (fx+ i 1) cut n val)))
+
+  ;; Deterministic pseudo-noise pixel generator for high-entropy tight-cap R5 flt=15 regression tests.
+  (def fill-noise-u8 ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+        (fill-noise-u8 (u8-vec-set v i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+  ;; Unwraps an Ok string result or aborts the test.
+  (def unwrap-str ((r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err e) (error e))))
+)
