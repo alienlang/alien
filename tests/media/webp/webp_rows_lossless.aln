@@ -1,0 +1,200 @@
+;;; tests/media/webp/webp_rows_lossless.aln -- Lossless transforms, the wrapped pixel ring, small pictures and free prefix groups.
+
+(module webp_rows_lossless
+  (import result :as res)
+  (import image :as img)
+  (import media_frame :as mf)
+  (import media_image :as mi)
+  (import media_tile :as mt)
+  (import webp_rows_common :only (check unwrap rnd pick bits bits-str tree-one tree-full sym8 sym9 pixels
+            sub-image up stream ll-head chunk riff by-rows wide-lim whole same-size same err-of limits
+            refused one-colour))
+  (import webp_rows_lossy :only (tiny-lossy with-alpha))
+  (export test-fixtures test-transforms test-ring test-small test-long-match test-free test-const-alpha)
+
+  ;; The committed lossless files, which the reference encoder wrote.
+  (def test-fixtures ((fs (list str))) -> i64 (!io !fs-ro)
+    (if (null fs) 0 (progn (same (car fs) (read-file (cat "tests/data/media/vp8l_" (car fs) ".webp"))) (test-fixtures (cdr fs)))))
+
+  ;; Random streams for each transform list, in three odd sizes and with small and large tiles.
+  (def test-transforms ((ops (list str)) (n i64)) -> i64 (!io)
+    (if (null ops) 0
+      (let* ((w (cond ((fx= n 0) 37) ((fx= n 1) 1) (t 70))) (h (cond ((fx= n 0) 29) ((fx= n 1) 31) (t 5))) (tb (if (fx= n 0) 2 3)))
+        (same (cat "transforms " (car ops)) (riff (chunk "VP8L" (stream (car ops) 0 w h tb (fx+ 7 (fx* n 977)) (ll-head w h)))))
+        (if (fx= n 2) (test-transforms (cdr ops) 0) (test-transforms ops (fx+ n 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ring: back-references of up to 1,048,456 pixels that start before and end behind the end of the ring
+  ;; ---------------------------------------------------------------------------
+  ;; Fields of a match of ml in 3073..4096 pixels at distance dist > 786312, with the 9-bit symbol 279 (the second one).
+  (def- far-ref ((ml i64) (dist i64) (acc (list i64))) -> (list i64) (bits (fx- (fx+ dist 119) 786432) 18 (bits (fx- ml 3073) 10 (sym9 1 acc))))
+
+  ;; Pixels from i to n: literals, then far matches, and now and then a literal or a color-cache symbol. When col is not 0, the
+  ;; matches have 4,096 pixels and start at the last pixel of every eighth col-wide row, which runs as far ahead of the rows as
+  ;; possible. The last match ends with the picture.
+  (def- ring-body ((i i64) (n i64) (col i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (let ((s1 (rnd s)) (left (fx- n i)))
+        (cond
+          ((and (fx>= i 1048500) (fx> left 3072) (fx<= left 4096)) (far-ref left (fx- 1048456 (pick s1 5000)) acc))
+          ((or (fx< i 1048500) (fx< left 8192)) (ring-body (fx+ i 1) n col s1 (sym8 (pick s1 254) acc)))
+          ((fx> col 0) (if (fx< (fxmod i (fx* 8 col)) (fx- (fx* 8 col) 1)) (ring-body (fx+ i 1) n col s1 (sym8 (pick s1 254) acc))
+                         (ring-body (fx+ i 4096) n col s1 (far-ref 4096 (fx- 1048456 (pick (rnd s1) 5000)) acc))))
+          ((fx= (pick s1 4) 0) (ring-body (fx+ i 1) n col s1 (sym9 (fx+ 2 (pick (rnd s1) 2)) acc)))
+          ((fx= (pick s1 4) 1) (ring-body (fx+ i 1) n col s1 (sym8 (pick (rnd s1) 254) acc)))
+          (t (let ((ml (fx+ 3073 (pick (rnd s1) 1024)))) (ring-body (fx+ i ml) n col s1 (far-ref ml (fx- 1048456 (pick (rnd (rnd s1)) 5000)) acc))))))))
+
+  ;; A w x h image with a 2-entry color cache, one prefix group and far matches (col as in ring-body), with a predictor and a colour
+  ;; transform when tr.
+  (def- ring-file ((w i64) (h i64) (tr bool) (col i64)) -> str
+    (let* ((hd (if tr (sub-image (fx* (up w 5) (up h 5)) 256 t 9 (bits 3 3 (bits 1 2 (bits 1 1 (sub-image (fx* (up w 4) (up h 4)) 14 nil 8 (bits 2 3 (bits 0 2 (bits 1 1 (ll-head w h))))))))) (ll-head w h)))
+           (a (bits 0 1 (bits 1 4 (bits 1 1 (bits 0 1 hd))))) (g (tree-full 282 254 (list 254 279 280 281) a))
+           (d (bits 39 8 (bits 5 3 (tree-one 255 (tree-one 9 (tree-one 40 g)))))))
+      (riff (chunk "VP8L" (bits-str (ring-body 0 (fx* w h) col 5 d))))))
+
+  ;; Pictures longer than the ring, whose later rows come from the previous lap.
+  (def test-ring () -> i64 (!io)
+    (progn
+      (ring-same (ring-file 1000 1300 nil 0) 1000)
+      (ring-same (ring-file 1000 1300 t 0) 1000)
+      (ring-same (ring-file 1100 1180 t 1100) 1100)
+      (test-far-errors)))
+
+  ;; Compares a file longer than the ring at two sizes.
+  (def- ring-same ((s str) (w i64)) -> i64 (!io)
+    (let* ((im (unwrap (whole s) "ring")) (f (unwrap (mi/image-to-frame im (wide-lim)) "frame")))
+      (same-size "ring" s im f 1 97 (mf/frame-height f))
+      (same-size "ring" s im f 1 w 71)))
+
+  ;; One distance before the first pixel and one match behind the last one.
+  (def- test-far-errors () -> i64 (!io)
+    (progn
+      (let* ((a (bits 0 1 (bits 0 1 (bits 0 1 (ll-head 1000 1300))))) (g (tree-full 280 254 (list 254 255 278 279) a))
+             (tr (tree-one 39 (tree-one 255 (tree-one 9 (tree-one 40 g)))))
+             (lit (ring-lits 800000 3 tr))
+             (bad (riff (chunk "VP8L" (bits-str (bits (fx- 800121 786433) 18 (bits 0 10 (sym9 3 lit)))))))
+             (end (riff (chunk "VP8L" (bits-str (long-end 1300000 lit))))))
+        (check (equal (err-of (by-rows bad 1000 1300 10 10 1)) "webp: invalid backward reference") "a distance before the first pixel is refused")
+        (check (equal (err-of (by-rows end 1000 1300 10 10 1)) "webp: invalid backward reference") "a match behind the last pixel is refused")
+        (check (res/err-p (whole bad)) "full decode refuses it too")
+        (check (res/err-p (whole end)) "full decode refuses it too"))))
+
+  ;; n literals.
+  (def- ring-lits ((n i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (ring-lits (fx- n 1) (rnd s) (sym8 (pick s 254) acc))))
+
+  ;; Matches of 4096 pixels at distance 790,000 from pixel 800,000 past the last pixel n.
+  (def- long-end ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx< n 795904) acc (long-end (fx- n 4096) (bits (fx- 790120 786433) 18 (bits 1023 10 (sym9 3 acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pictures: the ring holds all of them and is shorter than the longest match (4,096 pixels)
+  ;; ---------------------------------------------------------------------------
+  ;; Tokens from pixel i to n: literals, short matches (25 to 32 pixels) and rare long ones (3,073 to 4,096), at distances of 1 to 8
+  ;; pixels and rarely of up to 7 rows. A match may start before the first pixel or end behind the last one. cc: with symbols of a 2-entry color cache.
+  (def- small-body ((i i64) (n i64) (cc bool) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (let* ((s1 (rnd s)) (s2 (rnd s1)) (s3 (rnd s2)) (d (if (fx= (pick s1 900) 1) (pick s2 32) (fx+ 24 (pick s2 8)))) (q (pick s1 500)))
+        (cond
+          ((fx= q 0) (small-body (fx+ i 4096) n cc s3 (bits d 5 (bits (pick s3 1024) 10 (sym9 (if cc 2 3) acc)))))
+          ((fx< q (if (or (fx< i 8) (fx< (fx- n i) 32)) 5 70)) (let ((l (pick s3 8))) (small-body (fx+ i (fx+ 25 l)) n cc s3 (bits d 5 (bits l 3 (sym9 1 acc))))))
+          ((and cc (fx< q 170)) (small-body (fx+ i 1) n cc s3 (sym9 3 acc)))
+          (t (small-body (fx+ i 1) n cc s3 (sym8 (pick s2 254) acc)))))))
+
+  ;; The main image of such a picture, behind acc; without the padding when tail, so that the checked reader decodes it.
+  (def- small-stream ((n i64) (cc bool) (tail bool) (s i64) (acc (list i64))) -> str
+    (let* ((a (bits 0 1 (if cc (bits 1 4 (bits 1 1 acc)) (bits 0 1 acc)))) (g (tree-full (if cc 282 280) 254 (if cc (list 254 265 279 281) (list 254 265 278 279)) a))
+           (r (bits-str (small-body 0 n cc s (tree-one 13 (tree-one 255 (tree-one 9 (tree-one 40 g))))))))
+      (if tail (sub r 0 (fx- (len r) 40)) r)))
+
+  ;; Both decoders refuse s with the same error, or give the same pixels: 1 when they decode it.
+  (def- same-answer ((msg str) (s str) (w i64) (h i64)) -> i64 (!io)
+    (match (whole s)
+      ((res/Err e) (check (equal (err-of (by-rows s w h w h 1)) e) (cat msg ": " e ", rows: " (err-of (by-rows s w h w h 1)))))
+      ((res/Ok im) (fx+ 1 (check (equal (unwrap (by-rows s w h w h 1) msg) (img/image-bytes im)) (cat msg ": the same pixels"))))))
+
+  ;; Random small pictures as VP8L files and as the alpha of a lossy picture, with and without color cache, for the fast and the
+  ;; checked reader. Returns how many of them decode.
+  (def test-small ((n i64) (s i64) (good i64)) -> i64 (!io)
+    (if (fx= n 0) good
+      (let* ((s1 (rnd s)) (s2 (rnd s1)) (w (fx+ 1 (pick s1 70))) (h (fx+ 1 (pick s2 58))) (cc (fx= (fxand n 1) 1)) (tail (fx= (fxand n 2) 2)) (m (cat "small picture " (str n)))
+             (g1 (same-answer m (riff (chunk "VP8L" (small-stream (fx* w h) cc tail s2 (bits 0 1 (ll-head w h))))) w h))
+             (g2 (same-answer (cat m " as alpha") (with-alpha (tiny-lossy) 10 10 1 (small-stream 100 cc tail (rnd s2) (bits 0 1 nil)) "") 10 10)))
+        (test-small (fx- n 1) (rnd (fx+ s2 n)) (fx+ good (fx+ g1 g2))))))
+
+  ;; One literal and one match of 4,096 pixels at distance 1 in a 10x10 picture, behind acc.
+  (def- long-match ((cc bool) (tail bool) (acc (list i64))) -> str
+    (let* ((a (bits 0 1 (if cc (bits 1 4 (bits 1 1 acc)) (bits 0 1 acc)))) (g (tree-full (if cc 282 280) 254 (if cc (list 254 265 279 281) (list 254 265 278 279)) a))
+           (r (bits-str (bits 24 5 (bits 1023 10 (sym9 (if cc 2 3) (sym8 77 (tree-one 13 (tree-one 255 (tree-one 9 (tree-one 40 g)))))))))))
+      (if tail (sub r 0 (fx- (len r) 40)) r)))
+
+  ;; The same through the public call: alpha at the default limits, VP8L at limits that only the rows meet, and matches of 4 pixels
+  ;; from a group that takes no bits.
+  (def test-long-match ((k i64)) -> i64 (!io)
+    (if (fx= k 4) (test-free-end)
+      (let ((cc (fx= (fxand k 1) 1)) (tail (fx> k 1)) (e "webp: invalid backward reference"))
+        (refused (riff (chunk "VP8L" (long-match cc tail (bits 0 1 (ll-head 10 10))))) (limits 100000 536870912) e (cat "a match over the end of a small picture " (str k)))
+        (refused (with-alpha (tiny-lossy) 10 10 1 (long-match cc tail (bits 0 1 nil)) "") (mt/tile-default-limits) e (cat "a match over the end of a small alpha plane " (str k)))
+        (test-long-match (fx+ k 1)))))
+
+  ;; A 5x1 picture: one colour in the first 4x4 tile, then a match of 4 pixels, with a color cache.
+  (def- test-free-end () -> i64 (!io)
+    (let* ((hd (bits 0 1 (bits 0 3 (bits 1 1 (bits 1 4 (bits 1 1 (bits 0 1 (ll-head 5 1))))))))
+           (meta (sym8 1 (sym8 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-full 280 256 nil hd))))))))
+           (s (riff (chunk "VP8L" (bits-str (tree-one 1 (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 259 (one-colour 77 3 200 meta)))))))))))
+      (check (equal (err-of (whole s)) "webp: invalid backward reference") "full decode refuses a free match over the end")
+      (check (equal (err-of (by-rows s 5 1 5 1 1)) "webp: invalid backward reference") "rows refuse a free match over the end")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefix groups that take no bits
+  ;; ---------------------------------------------------------------------------
+  ;; Group of 4x4 tile t in a picture of 16 tiles per row: the first row has free pixels, the last tile one colour, others are random.
+  (def- free-tile ((t i64) (s i64)) -> i64 (cond ((fx< t 16) 3) ((fx= t 255) 0) (t (pick (rnd (fx+ s (fx* t 7919))) 4))))
+
+  ;; The group ids of tiles t..255.
+  (def- free-tiles ((t i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= t 256) acc (free-tiles (fx+ t 1) s (sym8 (free-tile t s) acc))))
+
+  ;; Pixels from i on: group 0 is one colour, with a random alpha byte when al, 1 a match of ml pixels, which takes a bit when it has 5,
+  ;; 2 a color-cache entry, 3 four random bytes per pixel.
+  (def- free-body ((i i64) (ml i64) (al bool) (s i64) (r i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i 4096) acc
+      (let ((g (free-tile (fx+ (fx* (fxshr i 8) 16) (fxshr (fxand i 63) 2)) s)))
+        (cond
+          ((fx= g 3) (free-body (fx+ i 1) ml al s (rnd (rnd (rnd (rnd r)))) (pixels 1 256 t r acc)))
+          ((fx= g 1) (free-body (fx+ i ml) ml al s r (if (fx= ml 5) (bits 0 1 acc) acc)))
+          (t (free-body (fx+ i 1) ml al s (rnd r) (if (and al (fx= g 0)) (sym8 (pick r 256) acc) acc)))))))
+
+  ;; Whole tiles of groups without bits, among others, for matches of 1 to 4 pixels at the four nearest distances, and groups that
+  ;; differ from those in one code only.
+  (def test-free ((n i64)) -> i64 (!io)
+    (if (fx= n 20) 0
+      (let* ((ml (fx+ 1 (fxmod n 5))) (d (fxand n 3)) (al (fx= (fxmod n 3) 2)) (s (fx+ 40 n)) (hd (bits 0 1 (bits 0 3 (bits 1 1 (bits 1 4 (bits 1 1 (bits 0 1 (ll-head 64 64))))))))
+             (meta (free-tiles 0 s (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-full 280 256 nil hd)))))))
+             (g0 (if al (tree-one 0 (tree-full 256 256 nil (tree-one 200 (tree-one 3 (tree-one 77 meta))))) (one-colour 77 3 200 meta))) (g1 (tree-one d (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 (fx+ 255 ml) g0))))))
+             (g2 (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 (fx+ 280 (fxand n 1)) g1))))))
+             (g3 (tree-one 0 (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 282 256 nil g2)))))))
+        (same (cat "free groups " (str n)) (riff (chunk "VP8L" (bits-str (free-body 0 ml al s 5 g3)))))
+        (test-free (fx+ n 1)))))
+
+  ;; One alpha value for all pixels, while only red, or only blue, has one: groups of the general kind.
+  (def test-const-alpha ((red bool)) -> i64 (!io)
+    (let* ((hd (bits 0 1 (bits 0 1 (bits 0 1 (ll-head 20 9))))) (g (tree-full 280 256 nil hd)) (r (if red (tree-one 40 g) (tree-full 256 256 nil g)))
+           (s (riff (chunk "VP8L" (bits-str (two-bytes 180 3 (tree-one 0 (tree-one 200 (if red (tree-full 256 256 nil r) (tree-one 9 r)))))))))
+           (px (unwrap (by-rows s 20 9 20 9 1) "constant alpha")))
+      (check (every-4th? px 3 200) "constant alpha")
+      (check (every-4th? px (if red 0 2) (if red 40 9)) "constant colour")
+      (same "constant alpha" s)))
+
+  (def- two-bytes ((n i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (let* ((s1 (rnd s)) (s2 (rnd s1))) (two-bytes (fx- n 1) s2 (sym8 (pick s2 256) (sym8 (pick s1 256) acc))))))
+
+  (def- every-4th? ((v u8-vec) (i i64) (x i64)) -> bool (or (fx>= i (u8-vec-len v)) (and (fx= (u8-vec-ref v i) x) (every-4th? v (fx+ i 4) x))))
+
+  ;; A prefix code over n symbols with the single symbol k, which may be above 255.
+  (def- tree-single ((n i64) (k i64) (acc (list i64))) -> (list i64)
+    (let ((a (bits 9 4 (bits 0 1 acc)))) (single-lens 0 n k (bits 0 1 (bits 0 15 (bits 0 12 (bits 1 3 (bits 1 3 (bits 0 6 a)))))))))
+
+  ;; Code lengths of symbols i..n-1: 1 for k, else 0.
+  (def- single-lens ((i i64) (n i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc (single-lens (fx+ i 1) n k (bits (if (fx= i k) 1 0) 1 acc)))))
