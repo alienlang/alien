@@ -25,84 +25,76 @@
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_state :as ss)
 (import db_mobile.step_open :as sopen)
-(import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as fstep)
 
 ;; True iff xs is a non-empty proper list (macro-expansion helper).
-(def- rows-shape-p (xs)
-  (let ((go (lambda (loop p) (and (pairp p) (or (null (cdr p)) (loop loop (cdr p))))))) (go go xs)))
+(def- rows-shape-p (xs) (and (pairp xs) (or (null (cdr xs)) (rows-shape-p (cdr xs)))))
+
+;; Results of f on each item of xs in order (also a macro-expansion helper).
+(def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+;; Nest rows around tail: emit takes a row and the code after it, ok a row and the row before it (or nil).
+;; Reject an empty table and any malformed or repeated row (macro-expansion helper).
+(def- nest-rows (who shape prev rows ok emit tail)
+  (cond ((not (rows-shape-p rows)) (error (cat who ": expected at least one row")))
+        ((not (and (rows-shape-p (car rows)) (ok (car rows) prev)))
+         (error (cat who ": each row must be " shape)))
+        ((member (car rows) (cdr rows)) (error (cat who ": duplicate row")))
+        (t (emit (car rows) (if (null (cdr rows)) tail (nest-rows who shape (car rows) (cdr rows) ok emit tail))))))
 
 ;; Require a boolean guard so other values cannot pass by truthiness.
 (def- bool-guard ((guard bool)) -> bool guard)
 
 ;; Return the code of the first (code guard ...) row with a false guard, or 0. Codes must strictly ascend above 0.
 (defmacro check-groups (&rest rows)
-  (let* ((guard (lambda (g)
-                  (if (if (pairp g) (and (not (equal g '(and))) (not (equal (car g) 'quote)))
-                        (and (symbolp g) (not (null g)) (not (equal g t))))
-                    `(bool-guard ,g) (error "check-groups: expected a boolean expression"))))
-         (wrap (lambda (loop gs acc) (if (null gs) (reverse acc) (loop loop (cdr gs) (cons (guard (car gs)) acc)))))
-         (go (lambda (loop rs prev acc)
-               (if (null rs) (cons 'cond (append (reverse acc) (list '(t 0))))
-                 (let ((r (car rs)))
-                   (if (and (rows-shape-p r) (rows-shape-p (cdr r)) (integerp (car r)) (> (car r) prev))
-                     (loop loop (cdr rs) (car r) (cons `((not (and ,@(wrap wrap (cdr r) nil))) ,(car r)) acc))
-                     (error "check-groups: each row must be (ascending-positive-code guard ...)")))))))
-    (if (rows-shape-p rows) (go go rows 0 nil) (error "check-groups: expected at least one row"))))
+  (let ((guard (lambda (g)
+                 (if (if (pairp g) (and (not (equal g '(and))) (not (equal (car g) 'quote)))
+                       (and (symbolp g) (not (null g)) (not (equal g t))))
+                   `(bool-guard ,g) (error "check-groups: expected a boolean expression")))))
+    (nest-rows "check-groups" "(ascending-positive-code guard ...)" '(0) rows
+               (lambda (r prev) (and (rows-shape-p (cdr r)) (integerp (car r)) (> (car r) (car prev))))
+               (lambda (r tail) `(if (and ,@(map-list guard (cdr r))) ,tail ,(car r))) 0)))
 
 ;; Run (base expr) rows in order; return base + status for the first non-zero status, or 0. A negative status aborts.
 (defmacro first-code (&rest rows)
-  (let* ((chk (lambda (loop rs acc)
-                (if (null rs) acc
-                  (let ((r (car rs)))
-                    (if (and (rows-shape-p r) (integerp (car r)) (>= (car r) 0) (pairp (cdr r)) (pairp (cadr r))
-                             (null (cddr r)))
-                      (loop loop (cdr rs) (cons r acc))
-                      (error "first-code: each row must be (non-negative-base call)"))))))
-         (fold (lambda (loop rs tail)
-                 (if (null rs) tail
-                   (let ((r (car rs)))
-                     (loop loop (cdr rs) `(let ((rc# ,(cadr r)))
-                                            (cond ((fx< rc# 0) (error "first-code: negative status"))
-                                                  ((fx> rc# 0) (fx+ ,(car r) rc#)) (t ,tail)))))))))
-    (if (rows-shape-p rows) (fold fold (chk chk rows nil) 0) (error "first-code: expected at least one row"))))
+  (nest-rows "first-code" "(non-negative-base call)" nil rows
+             (lambda (r _) (and (integerp (car r)) (>= (car r) 0) (pairp (cdr r)) (pairp (cadr r)) (null (cddr r))))
+             (lambda (r tail) `(let ((rc# ,(cadr r)))
+                                 (cond ((fx< rc# 0) (error "first-code: negative status"))
+                                       ((fx> rc# 0) (fx+ ,(car r) rc#)) (t ,tail)))) 0))
 
-;; Bind (name code result-expr) rows in order, returning the row's positive code on the first Err.
+;; Bind (name code result-expr) rows in order, returning the row's code on the first Err. Codes ascend above 0.
 (defmacro ok-or-code (rows body)
-  (let* ((chk (lambda (loop rs acc)
-                (if (null rs) acc
-                  (let ((r (car rs)))
-                    (if (and (rows-shape-p r) (symbolp (car r)) (rows-shape-p (cdr r)) (integerp (cadr r))
-                             (> (cadr r) 0) (rows-shape-p (cddr r)) (pairp (car (cddr r))) (null (cdr (cddr r))))
-                      (loop loop (cdr rs) (cons r acc))
-                      (error "ok-or-code: each row must be (name positive-code call)"))))))
-         (fold (lambda (loop rs tail)
-                 (if (null rs) tail
-                   (let ((r (car rs)))
-                     (loop loop (cdr rs) `(match ,(car (cddr r)) ((res/Err _) ,(cadr r)) ((res/Ok ,(car r)) ,tail))))))))
-    (if (rows-shape-p rows) (fold fold (chk chk rows nil) body) (error "ok-or-code: expected at least one row"))))
+  (nest-rows "ok-or-code" "(name ascending-positive-code call)" '(_ 0) rows
+             (lambda (r prev) (and (symbolp (car r)) (rows-shape-p (cdr r)) (integerp (cadr r))
+                                   (> (cadr r) (cadr prev)) (pairp (cddr r)) (pairp (nth 2 r)) (null (cdr (cddr r)))))
+             (lambda (r tail) `(match ,(nth 2 r) ((res/Err _) ,(cadr r)) ((res/Ok ,(car r)) ,tail))) body))
 
 ;; Build a non-empty wire list in one pass: literals by type, (:i/:s/:y/:b e), or an Mv expression.
 (defmacro mvl (&rest xs)
-  (let* ((item (lambda (x)
-                 (cond ((or (null x) (equal x t)) `(pr/MvBool ,x)) ((integerp x) `(pr/MvInt ,x))
-                       ((stringp x) `(pr/MvStr ,x)) ((symbolp x) x) ((not (pairp x)) (error "mvl: unsupported literal"))
-                       ((not (and (symbolp (car x)) (equal (sub (str (car x)) 0 1) ":"))) x)
-                       ((not (and (pairp (cdr x)) (null (cddr x)))) (error "mvl: a tagged item takes one expression"))
-                       ((equal (car x) ':i) `(pr/MvInt ,(cadr x))) ((equal (car x) ':s) `(pr/MvStr ,(cadr x)))
-                       ((equal (car x) ':y) `(pr/MvBytes ,(cadr x))) ((equal (car x) ':b) `(pr/MvBool ,(cadr x)))
-                       (t (error "mvl: unknown tag")))))
-         (go (lambda (loop ys acc)
-               (if (null ys) `(pr/MvList (vec ,@(reverse acc))) (loop loop (cdr ys) (cons (item (car ys)) acc))))))
-    (if (rows-shape-p xs) (go go xs nil) (error "mvl: expected at least one item"))))
+  (let ((item (lambda (x)
+                (cond ((or (null x) (equal x t)) `(pr/MvBool ,x)) ((integerp x) `(pr/MvInt ,x))
+                      ((stringp x) `(pr/MvStr ,x)) ((symbolp x) x) ((not (pairp x)) (error "mvl: unsupported literal"))
+                      ((not (and (symbolp (car x)) (equal (sub (str (car x)) 0 1) ":"))) x)
+                      ((not (and (pairp (cdr x)) (null (cddr x)))) (error "mvl: a tagged item takes one expression"))
+                      ((equal (car x) ':i) `(pr/MvInt ,(cadr x))) ((equal (car x) ':s) `(pr/MvStr ,(cadr x)))
+                      ((equal (car x) ':y) `(pr/MvBytes ,(cadr x))) ((equal (car x) ':b) `(pr/MvBool ,(cadr x)))
+                      (t (error "mvl: unknown tag"))))))
+    (if (rows-shape-p xs) `(pr/MvList (vec ,@(map-list item xs))) (error "mvl: expected at least one item"))))
 
 ;; Ok value of an encoder, or "" on Err (which every later decode or load rejects).
 (def- (ok-str e) ((r (res/Result str e))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
 
 ;; Ok value of a fixture step, or abort with its label.
 (def- (must a e) ((label str) (r (res/Result a e))) -> a (match r ((res/Ok v) v) ((res/Err _) (error label))))
+
+;; True iff check passes for every row of a table. An empty table aborts with label.
+(def- (all-of a) ((label str) (rows (list a)) (check (fn (a) bool))) -> bool
+  (cond ((null rows) (error label)) ((not (check (car rows))) nil)
+        (t (or (null (cdr rows)) (all-of label (cdr rows) check)))))
 
 ;; Append bytes base + (i + seed) mod md for i below n.
 (def- fill-loop ((i i64) (n i64) (seed i64) (base i64) (md i64) (sb !strbuf)) -> str
@@ -163,15 +155,11 @@
          (match (rsv/row-seg-get vw-m 1 20) ((res/Ok r) (and (not (null r)) (fx= (dbt/dbrow-pk r) 20))) (_ nil))
          (match (rsv/row-seg-range vw-m 1 10 30 10) ((res/Ok rs) (fx= (len rs) 3)) ((res/Err _) nil))))))
 
-;; True iff the hits hs carry exactly the keys want.
-(def- hit-pks-p ((hs (list srch/SearchHit)) (want (list i64))) -> bool
-  (if (or (null hs) (null want)) (and (null hs) (null want))
-    (and (fx= (srch/searchhit-pk (car hs)) (car want)) (hit-pks-p (cdr hs) (cdr want)))))
-
 ;; True iff "quantum" on snapshot snap finds exactly the keys want in rank order (empty want is an error).
 (def- quantum-hits-p ((idx srch/SearchIndex) (snap i64) (want (list i64))) -> bool
   (match (srch/search-query idx "quantum" (srch/make-searchopts 10 nil snap) nil)
-    ((res/Ok qr) (hit-pks-p (srch/searchqueryresult-hits qr) (if (null want) (error "quantum-hits-p: empty want") want)))
+    ((res/Ok qr) (equal (map-list srch/searchhit-pk (srch/searchqueryresult-hits qr))
+                         (if (null want) (error "quantum-hits-p: empty want") want)))
     ((res/Err _) nil)))
 
 ;; Test 3: Zero-copy SearchSegView + SegMapped + R15-1 zero-alloc ADMD completeness & omitted-adj rejection.
@@ -231,19 +219,15 @@
 (def- script ((ops (list Op)) (r Run)) -> Run
   (if (null ops) (make-Run (run-st r) -1 (pr/MvNull)) (cdr (script-from 0 ops r))))
 
-;; Reject a table that expects a non-positive failure status or has no rows.
-(def- check-table ((want i64) (ops (list Op))) -> bool
-  (if (or (fx<= want 0) (null ops)) (error "failure table: need rows and a positive status") t))
-
 ;; True iff ops run from good run r fail with positive status want at exactly index idx.
 (def- fails-at-p ((idx i64) (want i64) (ops (list Op)) (r Run)) -> bool
-  (and (check-table want ops)
-       (let ((res (script-from 0 ops r))) (and (ok-run-p r) (fx= (car res) idx) (fx= (run-code (cdr res)) want)))))
+  (if (or (fx<= want 0) (null ops)) (error "failure table: need rows and a positive status")
+    (let ((res (script-from 0 ops r))) (and (ok-run-p r) (fx= (car res) idx) (fx= (run-code (cdr res)) want)))))
 
 ;; True iff each op, tried on its own from good run r, fails with positive status want.
 (def- refused-p ((want i64) (ops (list Op)) (r Run)) -> bool
-  (and (check-table want ops) (fails-at-p 0 want (list (car ops)) r)
-       (or (null (cdr ops)) (refused-p want (cdr ops) r))))
+  (all-of "failure table: need rows and a positive status" ops
+    (lambda ((o Op)) -> bool (fails-at-p 0 want (list o) r))))
 
 ;; Status of a request the manifest budget cannot admit.
 (def- cap-err () -> i64 (sc/status-from-eng (en/EngAdmitCapacityExceeded)))
@@ -293,25 +277,20 @@
 (def- chunk-op ((nm str) (off i64) (tot i64) (bs str) (sealed bool)) -> Op
   (cons (pr/OP-LOAD-CHUNK) (mvl (:s nm) (:i off) (:i tot) (:y bs) (:b sealed))))
 
-;; OP-LOAD-CHUNK ops covering bytes off..end of bs in chunks of at most size bytes.
-(def- range-ops ((nm str) (bs str) (off i64) (end i64) (size i64) (sealed bool)) -> (list Op)
-  (if (fx>= off end) nil
-    (let ((e (if (fx> (fx+ off size) end) end (fx+ off size))))
-      (cons (chunk-op nm off (len bs) (sub bs off e) sealed) (range-ops nm bs e end size sealed)))))
+;; Exclusive end of the chunk at off of at most size bytes in a range that stops at end.
+(def- chunk-end ((off i64) (end i64) (size i64)) -> i64 (if (fx> (fx+ off size) end) end (fx+ off size)))
 
-;; OP-LOAD-CHUNK ops for the whole file nm.
-(def- stream-ops ((nm str) (bs str) (size i64)) -> (list Op) (range-ops nm bs 0 (len bs) size nil))
-
-;; Stream remaining OP-LOAD-CHUNK slices of off..end until exhausted or the first failure.
-(def- stream-range-loop ((nm str) (bs str) (off i64) (end i64) (size i64) (sealed bool) (r Run)) -> Run
-  (if (or (fx>= off end) (not (ok-run-p r))) r
-    (let ((e (if (fx> (fx+ off size) end) end (fx+ off size))))
-      (stream-range-loop nm bs e end size sealed (step (chunk-op nm off (len bs) (sub bs off e) sealed) r)))))
+;; OP-LOAD-CHUNK ops for file nm from byte off on, in chunks of at most size bytes.
+(def- stream-ops ((nm str) (bs str) (off i64) (size i64)) -> (list Op)
+  (if (fx>= off (len bs)) nil
+    (let ((e (chunk-end off (len bs) size)))
+      (cons (chunk-op nm off (len bs) (sub bs off e) nil) (stream-ops nm bs e size)))))
 
 ;; Stream OP-LOAD-CHUNK slices covering off..end directly into step; an empty range fails with status -1.
 (def- stream-range ((nm str) (bs str) (off i64) (end i64) (size i64) (sealed bool) (r Run)) -> Run
-  (if (fx>= off end) (make-Run (run-st r) -1 (pr/MvNull))
-    (stream-range-loop nm bs off end size sealed r)))
+  (if (fx>= off end) (script nil r)
+    (let* ((e (chunk-end off end size)) (r1 (step (chunk-op nm off (len bs) (sub bs off e) sealed) r)))
+      (if (or (fx>= e end) (not (ok-run-p r1))) r1 (stream-range nm bs e end size sealed r1)))))
 
 ;; True iff the last GET succeeded and returned the expected text in column 1.
 (def- text-p ((want str) (r Run)) -> bool
@@ -427,15 +406,14 @@
     (make-Fix gen hdr (if (and (equal seg "") (fx> (len wal) 500000)) (read-ckpt-seg 0 (strbuf-new (fx+ (len wal) 131072)) c) seg)
               (bytes-at 4 c) wal c)))
 
+;; Files for a reopen: segments, manifest and log, with the last status of the run that wrote them.
+(struct Files (segs (list (pair str str))) (man str) (log str) (code i64))
+
 ;; Genesis segment alone, as (name . bytes) rows for reopen.
 (def- gen-only ((gen str)) -> (list (pair str str)) (list (cons "genesis.adms" gen)))
 
 ;; Genesis and row segments of f.
 (def- fix-segs ((f Fix)) -> (list (pair str str)) (list (cons "genesis.adms" (fix-gen f)) (cons "seg-1-0.adms" (fix-seg f))))
-
-;; File names of segs followed by rest.
-(def- seg-names ((segs (list (pair str str))) (rest (list str))) -> (list str)
-  (if (null segs) rest (cons (car (car segs)) (seg-names (cdr segs) rest))))
 
 ;; OP-LOAD ops for segs.
 (def- seg-ops ((segs (list (pair str str)))) -> (list Op)
@@ -446,7 +424,7 @@
   (->> (fresh)
        (script (append (list (cons (pr/OP-OPEN-SELECT) (mvl (:y man) (:y "")))
                              (cons (pr/OP-OPEN-BEGIN) (mvl 1 (:b rw) (:b rw) 2 67108864 0 2 (:i ov) (:i sf)))
-                             (cons (pr/OP-INSPECT) (mvl (sc/str-list-to-mv (seg-names segs rest)) (sc/mv-list-0) 64)))
+                             (cons (pr/OP-INSPECT) (mvl (sc/str-list-to-mv (append (map-list car segs) rest)) (sc/mv-list-0) 64)))
                        (seg-ops segs)))))
 
 ;; ADML header of log seq whose first record is lsn.
@@ -461,10 +439,6 @@
 ;; Decode manifest raw, apply f, and re-encode (or "" on decode/encode error).
 (def- edit-man ((raw str) (f (fn (sg/Manifest) sg/Manifest))) -> str
   (match (sg/admn-decode raw) ((res/Ok m) (enc-man (f m))) ((res/Err _) "")))
-
-;; Manifest entry of log file nm spanning lsn first through end.
-(def- log-ent ((seq i64) (nm str) (salt str) (first i64) (end i64)) -> sg/LogEntry
-  (sg/make-logentry seq nm salt first end))
 
 ;; Manifest entry of segment file nm with its real length and CRC.
 (def- seg-ent ((kind i64) (nm str) (bs str) (cut i64) (owner i64) (dv i64)) -> sg/SegEntry
@@ -483,13 +457,17 @@
   (match (sg/adms-header-decode-ext (ext-bytes-from-str gen))
     ((res/Ok h) (sg/segheader-schema-fp h)) ((res/Err _) (repeat-byte 32 1))))
 
+;; The verified-block caches of the run: engine, then R2.
+(def- caches ((r Run)) -> (list vv/VerifiedCache)
+  (list (en/engine-vcache (eng-of r)) (ss/r2extstate-verified-blocks (ss/corestate-r2 (core-of r)))))
+
 ;; True iff the last v2 block (end of row 2) is verified in both writable caches.
 (def- last-block-cached-p ((r Run)) -> bool
-  (let* ((e (eng-of r)) (v (en/tablesnap-seg-view (get (en/dbsnap-tables (en/engine-pub-snap e)) 1))))
+  (let ((v (en/tablesnap-seg-view (get (en/dbsnap-tables (en/engine-pub-snap (eng-of r))) 1))))
     (and (not (null v))
          (let* ((view (rsv/rowsegview-vv v)) (b (fx- (sg/adms-v2-block-count (vv/vv-payload-len view)) 1)))
-           (and (vv/vv-cache-block-verified-p view (en/engine-vcache e) b)
-                (vv/vv-cache-block-verified-p view (ss/r2extstate-verified-blocks (ss/corestate-r2 (core-of r))) b))))))
+           (all-of "caches" (caches r)
+             (lambda ((vc vv/VerifiedCache)) -> bool (vv/vv-cache-block-verified-p view vc b)))))))
 
 ;; Test 5a2: Shared RowSegView replay (post-ckpt delete at ~49% ceiling, confirm-durable=nil) avoids double charge.
 (def- shared-view-replay-5a2-p ((rw Run) (loaded Run) (gen str) (seg str)) -> bool
@@ -525,8 +503,8 @@
 (def- test-load-chunk-boundaries-5b ((man str) (gen str)) -> i64
   (let* ((m (dec-man "m-ok" man)) (seg (pattern-bytes 200 5))
          (se (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg 1 0 0))
-         (bud (fx+ (fx+ (len gen) 200) 64)) (one (stream-ops "seg-1-0.adms" seg 200))
-         (two (stream-ops "seg-1-0.adms" seg 100)) (eb (open-budget m gen se bud 0 0))
+         (bud (fx+ (fx+ (len gen) 200) 64)) (one (stream-ops "seg-1-0.adms" seg 0 200))
+         (two (stream-ops "seg-1-0.adms" seg 0 100)) (eb (open-budget m gen se bud 0 0))
          (c0 (step (car two) (open-budget m gen se (fx+ bud 1024) 0 0))))
     (check-groups
       (6 (ok-run-p (script one eb)))
@@ -549,30 +527,22 @@
     (let* ((nb (sg/adms-v2-block-count (if (fx> tot 80) (fx- tot 80) 0))) (bm (fxshr (fx+ nb 7) 3)))
       (fx+ 128 (fx+ (fx* nb 4) (if (fx< bm 1) 1 bm)))) 0))
 
-;; For every chunk size: need passes all k chunks; need-1 fails with cap-err on chunk k-1.
-(def- exact-budgets-p ((m sg/Manifest) (gen str) (seg str) (se sg/SegEntry) (feat i64) (ov i64) (sizes (list i64))) -> bool
-  (if (null sizes) (error "exact-budgets-p: no chunk sizes")
-    (let* ((tot (len seg)) (k (fx/ (fx+ tot (fx- (car sizes) 1)) (car sizes)))
-           (need (fx+ (fx+ (len gen) tot) (fx+ (expected-v2-ov feat ov tot) (fx* k 64))))
-           (ops (stream-ops "seg-1-0.adms" seg (car sizes))))
-      (and (ok-run-p (script ops (open-budget m gen se need feat ov)))
-           (fails-at-p (fx- k 1) (cap-err) ops (open-budget m gen se (fx- need 1) feat ov))
-           (or (null (cdr sizes)) (exact-budgets-p m gen seg se feat ov (cdr sizes)))))))
-
-;; Run exact-budgets-p for every (feat . ov) pair in modes.
-(def- exact-sweep-p ((m sg/Manifest) (gen str) (seg str) (se sg/SegEntry) (sizes (list i64))
-                     (modes (list (pair i64 i64)))) -> bool
-  (or (null modes) (and (exact-budgets-p m gen seg se (car (car modes)) (cdr (car modes)) sizes)
-                        (exact-sweep-p m gen seg se sizes (cdr modes)))))
-
 ;; Test 5c: 30-case exact admission sweep (1..66 chunks, ADMS v1 & v2, open_verify 0/1/2).
 ;; tot=140000 (3 blocks) ensures v2ov(clen) < v2ov(tot), pinning exact tot-based v2-ov calculation.
 (def- test-load-chunk-v2-exact-sweep-5c ((man str) (gen str)) -> i64
-  (let* ((seg (pattern-bytes 140000 17)) (v2 (sg/ADMN-FEAT-ADMS-V2)))
+  (let* ((tot 140000) (seg (pattern-bytes tot 17)) (v2 (sg/ADMN-FEAT-ADMS-V2)) (m (dec-man "m-ok" man))
+         (se (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg 1 0 0))
+         ;; For every chunk size: need passes all k chunks; need-1 fails with cap-err on chunk k-1.
+         (exact-p (lambda ((feat i64) (ov i64) (size i64)) -> bool
+                    (let* ((k (fx/ (fx+ tot (fx- size 1)) size)) (ops (stream-ops "seg-1-0.adms" seg 0 size))
+                           (need (fx+ (fx+ (len gen) tot) (fx+ (expected-v2-ov feat ov tot) (fx* k 64)))))
+                      (and (ok-run-p (script ops (open-budget m gen se need feat ov)))
+                           (fails-at-p (fx- k 1) (cap-err) ops (open-budget m gen se (fx- need 1) feat ov)))))))
     (check-groups
-      (13 (exact-sweep-p (dec-man "m-ok" man) gen seg (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg 1 0 0)
-                         (list 140000 70000 35000 17500 2122)
-                         (list (cons 0 0) (cons 0 1) (cons 0 2) (cons v2 0) (cons v2 1) (cons v2 2)))))))
+      (13 (all-of "sweep: no modes" (list (cons 0 0) (cons 0 1) (cons 0 2) (cons v2 0) (cons v2 1) (cons v2 2))
+            (lambda ((mode (pair i64 i64))) -> bool
+              (all-of "sweep: no chunk sizes" (list 140000 70000 35000 17500 2122)
+                (lambda ((size i64)) -> bool (exact-p (car mode) (cdr mode) size)))))))))
 
 ;; Stream-reopen f read-only in its own frame so ro is freed before writable-replay-p runs.
 (def- check-ro-chunk-parity-5a ((f Fix) (p1 str) (p2 str)) -> i64
@@ -602,8 +572,8 @@
                 (0 (test-load-chunk-v2-exact-sweep-5c (car mg) (cdr mg))))))
 
 ;; Open ro once and verify both whole-log and 400 KiB streamed RO replays leave ro unchanged.
-(def- check-ro-wal-parity-6a ((man str) (segs (list (pair str str))) (log str) (want (list (pair i64 str)))) -> i64
-  (let ((ro (reopen man nil 0 1 segs (list "log-1.adml"))))
+(def- check-ro-wal-parity-6a ((f Files) (want (list (pair i64 str)))) -> i64
+  (let ((ro (reopen (files-man f) nil 0 1 (files-segs f) (list "log-1.adml"))) (log (files-log f)))
     (check-groups
       ;; One OP-LOAD of the whole log streams without retention.
       (2 (texts-p 1 want (script (list (ld "log-1.adml" log t) (end-op 2 "SALT0002")) ro)))
@@ -612,26 +582,24 @@
                               (script (list (fin-op) (end-op 2 "SALT0002")))))))))
 
 ;; Build Test 6a fixture in its own frame so Fix.run and w6 are freed before the RO/RW reopens.
-(def- wal-parity-fix-6a () -> (pair bool (pair (pair str (list (pair str str))) (pair str str)))
+(def- wal-parity-fix-6a ((p6 str)) -> Files
   (let* ((f (ckpt-fix (blobs-db 2516582) (ckpt-op 1)
                       (list (put-row 1 1 1 (ascii 580000 1)) (put-row 2 1 1 (ascii 580000 2))
                             (put-row 2 1 1 (ascii 580000 3)) (put-row 2 1 1 (ascii 580000 4))
                             (put-row 2 1 1 (ascii 580000 5)))))
-         (p6 (ascii 580000 6))
          (w6 (commit-rows (list (put-row 2 1 1 p6)) 6 (script (publish-ops 2) (fix-run f)))))
-    (cons (ok-run-p w6) (cons (cons (fix-man f) (fix-segs f)) (cons (cat (fix-wal f) (frames w6)) p6)))))
+    (make-Files (fix-segs f) (fix-man f) (cat (fix-wal f) (frames w6)) (run-code w6))))
 
 ;; Test 6a: Pure FullState overwrite-heavy WAL reopen parity (> 1x heap_budget in listed WAL bytes).
 ;; 2.4 MiB budget, 1 insert + 4 upserts of a 580 KB row -> checkpoint (cut=5) + 1 post-cut upsert (LSN 6);
 ;; log-1.adml (~3.48 MB, above the budget) reopens cleanly RO (OP-LOAD & OP-LOAD-CHUNK) and RW (OP-LOAD-CHUNK).
 (def- test-wal-streaming-parity-6a () -> i64
-  (let* ((fx (wal-parity-fix-6a)) (ms (car (cdr fx))) (lp (cdr (cdr fx)))
-         (man (car ms)) (segs (cdr ms)) (log (car lp)) (want (list (cons 1 (cdr lp)))))
+  (let* ((p6 (ascii 580000 6)) (f (wal-parity-fix-6a p6)) (log (files-log f)) (want (list (cons 1 p6))))
     (first-code
-      (0 (check-groups (1 (car fx) (fx> (len log) 2516582))))
-      (0 (check-ro-wal-parity-6a man segs log want))
+      (0 (check-groups (1 (fx= (files-code f) 0) (fx> (len log) 2516582))))
+      (0 (check-ro-wal-parity-6a f want))
       (0 (check-groups
-           (4 (texts-p 1 want (->> (reopen man t 0 1 segs (list "log-1.adml"))
+           (4 (texts-p 1 want (->> (reopen (files-man f) t 0 1 (files-segs f) (list "log-1.adml"))
                                    (stream-range "log-1.adml" log 0 (len log) 307200 nil)
                                    (script (list (fin-op) (end-op 2 "SALT0003") (pub-op 3)))))))))))
 
@@ -651,18 +619,18 @@
          (w1 (commit-rows (list (put-row 1 1 1 "row-one-alpha")) 1 db)) (log1 (cat hdr1 (frames w1)))
          (hdr2 (log-hdr 2 "SALT0002" 2))
          (log2 (cat hdr2 (resalt (frames (commit-rows (list (put-row 1 1 2 "row-two-beta")) 2 w1)) 2)))
-         (le2 (log-ent 2 "log-2.adml" "SALT0002" 2 0)) (logs (list "log-1.adml" "log-2.adml"))
+         (le2 (sg/make-logentry 2 "log-2.adml" "SALT0002" 2 0)) (logs (list "log-1.adml" "log-2.adml"))
          (o1 (reopen (enc-man (full-man 2 bud (gen-fp gen) 0 2 2 (list (gen-ent gen))
-                                        (list (log-ent 1 "log-1.adml" "SALT0001" 1 1) le2) 0))
+                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 1) le2) 0))
                      nil 0 1 (gen-only gen) logs))
          ;; Load log-2.adml BEFORE log-1.adml (buffered in lmap), then stream log-1.adml in 17-byte chunks.
-         (o3 (->> o1 (step (ld "log-2.adml" log2 nil)) (script (stream-ops "log-1.adml" log1 17))))
+         (o3 (->> o1 (step (ld "log-2.adml" log2 nil)) (script (stream-ops "log-1.adml" log1 0 17))))
          (o5 (script (list (fin-op) (end-op 3 "SALT0003")) o3))
          ;; Pre-cut log-1.adml with unrecorded end (cut=1, replay-end=0) beside a pruned row segment.
          (seg1 (bytes-at 1 (step (ckpt-op 1) w1)))
          (mc (reopen (enc-man (full-man 2 bud (gen-fp gen) 1 2 2
                                         (list (gen-ent gen) (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg1 1 0 0))
-                                        (list (log-ent 1 "log-1.adml" "SALT0001" 1 0) le2) 0))
+                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0) le2) 0))
                      nil 0 1 (list (cons "genesis.adms" gen) (cons "seg-1-0.adms" seg1)) logs))
          (tr-err (sc/status-from-rec (rc/RecLogTruncated))))
     (check-groups
@@ -696,10 +664,10 @@
          (w0 (fix-wal f0)) (fd (frames d)))
     (make-Wit (fix-man f0) (fix-segs f0) (bytes-concat (list w0 fd (frames e))) (fx+ (len w0) (len fd)))))
 
-;; Number of the two verified-block caches (engine, R2) holding blocks of seg-1-0.adms.
-(def- cached-in ((r Run)) -> i64
-  (fx+ (if (vv/vv-cache-has-seg-key-p (en/engine-vcache (eng-of r)) "seg-1-0.adms") 1 0)
-       (if (vv/vv-cache-has-seg-key-p (ss/r2extstate-verified-blocks (ss/corestate-r2 (core-of r))) "seg-1-0.adms") 1 0)))
+;; True iff both caches hold blocks of seg-1-0.adms (held is t), or neither does (held is nil).
+(def- seg-cached-p ((held bool) (r Run)) -> bool
+  (all-of "caches" (caches r)
+    (lambda ((vc vv/VerifiedCache)) -> bool (equal (vv/vv-cache-has-seg-key-p vc "seg-1-0.adms") held))))
 
 ;; Verify multi-table ADMS v2 compaction in its own frame so w2 and r4 are freed before the pin check.
 (def- check-v2-multi-table-7a () -> i64
@@ -707,20 +675,18 @@
          (w2 (overwrite-wit cr (list (put-row 1 2 1 "keep-t2-row")) (ascii 490000 9)))
          (r4 (->> (reopen (wit-man w2) nil 2 2 (wit-segs w2) (list "log-1.adml"))
                   (script (list (ld "log-1.adml" (wit-log w2) t) (end-op 2 "SALT0002"))))))
-    (check-groups (1 (texts-p 2 (list (cons 1 "keep-t2-row")) r4)) (2 (fx= (cached-in r4) 0)))))
+    (check-groups (1 (texts-p 2 (list (cons 1 "keep-t2-row")) r4)) (2 (seg-cached-p nil r4)))))
 
-;; Verify multi-table ADMS v2 compaction and search-struct manifest cut-tbls stripping.
-(def- check-v2-multi-table-and-pin ((w Wit)) -> i64
-  (first-code
-    (0 (check-v2-multi-table-7a))
-    (0 (let* ((ms (ok-str (ss/patch-manifest-structs (wit-man w)
-                                                     (list (sg/make-structentry 1 1 (sg/STRUCT-KIND-SEARCH) t)))))
-              (s3 (->> (reopen ms nil 2 2 (wit-segs w) (list "log-1.adml")) (step (ld "log-1.adml" (wit-log w) t))))
-              (es3 (ss/corestate-eng (core-of s3))) (ct3 (get-or (ss/corestate-cut-tbls (core-of s3)) 1 nil)))
-         (check-groups
-           (3 (ok-run-p s3) (not (null es3))
-              (and (not (null ct3)) (null (en/tablesnap-seg-view ct3)) (fx= (en/tablesnap-row-count ct3) 4)))
-           (4 (fx= (cached-in s3) 0)))))))
+;; Verify search-struct manifest cut-tbls stripping.
+(def- check-search-pin-7a ((w Wit)) -> i64
+  (let* ((ms (ok-str (ss/patch-manifest-structs (wit-man w)
+                                                (list (sg/make-structentry 1 1 (sg/STRUCT-KIND-SEARCH) t)))))
+         (s3 (->> (reopen ms nil 2 2 (wit-segs w) (list "log-1.adml")) (step (ld "log-1.adml" (wit-log w) t))))
+         (es3 (ss/corestate-eng (core-of s3))) (ct3 (get-or (ss/corestate-cut-tbls (core-of s3)) 1 nil)))
+    (check-groups
+      (3 (ok-run-p s3) (not (null es3))
+         (and (not (null ct3)) (null (en/tablesnap-seg-view ct3)) (fx= (en/tablesnap-row-count ct3) 4)))
+      (4 (seg-cached-p nil s3)))))
 
 ;; Verify tail replay compacts and evicts without mutating pc; return (rc . pd) so pc frees before pp/ck2.
 (def- check-lazy-compact-7a ((w Wit)) -> (pair i64 Run)
@@ -729,46 +695,48 @@
          (pc (stream-range "log-1.adml" log 0 sp 1048576 nil (reopen (wit-man w) t 2 2 (wit-segs w) (list "log-1.adml"))))
          (pd (stream-range "log-1.adml" log sp (len log) 1048576 nil pc))
          (rc (check-groups
-               (1 (ok-run-p pc) (fx= (cached-in pc) 2))
-               (2 (ok-run-p pd) (fx= (cached-in pd) 0)
-                  (fx= (vv/vv-cache-entry-count (en/engine-vcache (eng-of pd))) 0)
-                  (fx= (vv/vv-cache-entry-count (ss/r2extstate-verified-blocks (ss/corestate-r2 (core-of pd)))) 0)))))
+               (1 (ok-run-p pc) (seg-cached-p t pc))
+               (2 (ok-run-p pd) (seg-cached-p nil pd)
+                  (all-of "caches" (caches pd)
+                    (lambda ((vc vv/VerifiedCache)) -> bool (fx= (vv/vv-cache-entry-count vc) 0)))))))
     (cons rc pd)))
 
 ;; Run Test 7a groups 1..4 in their own frame so pc, pd, pp and ck2 are released before ro and w2.
 (def- check-lazy-rw-7a ((w Wit) (q490 str)) -> i64
   (let ((res (check-lazy-compact-7a w)))
-    (if (not (fx= (car res) 0)) (car res)
-      (let ((pp (script (list (fin-op) (end-op 2 "SALT0002") (pub-op 3)) (cdr res))))
-        (if (not (texts-p 1 (list (cons 8 q490)) pp)) 3
-          ;; Two more 60 kB rows + first checkpoint: real retained memory MUST stay <= 4 MiB budget.
-          (let* ((p60 (ascii 60000 3))
-                 (ck2 (step (ckpt-op 2) (commit-rows (list (put-row 1 1 9 p60) (put-row 1 1 10 p60)) 13 pp))))
-            (if (and (ok-run-p ck2) (fx= (cached-in ck2) 0)
-                     (fx<= (ad/heap-used (en/engine-heap-ledger (eng-of ck2))) 4194304)) 0 4)))))))
+    (first-code
+      (0 (car res))
+      (0 (let ((pp (script (list (fin-op) (end-op 2 "SALT0002") (pub-op 3)) (cdr res))))
+           (check-groups
+             (3 (texts-p 1 (list (cons 8 q490)) pp))
+             ;; Two more 60 kB rows + first checkpoint: real retained memory MUST stay <= 4 MiB budget.
+             (4 (let* ((p60 (ascii 60000 3))
+                       (ck2 (step (ckpt-op 2) (commit-rows (list (put-row 1 1 9 p60) (put-row 1 1 10 p60)) 13 pp))))
+                  (and (ok-run-p ck2) (seg-cached-p nil ck2)
+                       (fx<= (ad/heap-used (en/engine-heap-ledger (eng-of ck2))) 4194304))))))))))
 
 ;; Run Test 7a group 5 (RO eviction) in its own frame.
 (def- check-lazy-ro-7a ((w Wit)) -> i64
   (let ((ro (->> (reopen (wit-man w) nil 2 2 (wit-segs w) (list "log-1.adml"))
                  (script (list (ld "log-1.adml" (wit-log w) t) (end-op 2 "SALT0002"))))))
-    (check-groups (5 (ok-run-p ro) (fx= (cached-in ro) 0)
+    (check-groups (5 (ok-run-p ro) (seg-cached-p nil ro)
                      (fx= (vv/vv-cache-entry-count (en/engine-vcache (eng-of ro))) 0)))))
 
 ;; Test 7a: Lazy-block (open_verify=2) replay compaction evicts old v2 segment from BOTH engine and R2 caches
 ;; so real retained memory stays <= 100% of manifest-heap-budget through reopen and first checkpoint.
 (def- test-lazy-compaction-cache-eviction-7a () -> i64
   (let* ((q490 (ascii 490000 7)) (w (overwrite-wit (blobs-db 4194304) nil q490)))
-    (first-code (0 (check-lazy-rw-7a w q490)) (0 (check-lazy-ro-7a w)) (5 (check-v2-multi-table-and-pin w)))))
+    (first-code (0 (check-lazy-rw-7a w q490)) (0 (check-lazy-ro-7a w))
+                (5 (check-v2-multi-table-7a)) (5 (check-search-pin-7a w)))))
 
 ;; True iff log-1.adml, loaded whole (pos=0) or in two chunks split at each pos, is LogCorrupt.
 (def- corrupt-at-splits-p ((raw str) (splits (list i64)) (r Run)) -> bool
-  (if (null splits) (error "corrupt-at-splits-p: no splits")
-    (let* ((pos (car splits))
-           (ops (if (fx= pos 0) (list (ld "log-1.adml" raw nil))
-                  (list (chunk-op "log-1.adml" 0 (len raw) (sub raw 0 pos) nil)
-                        (chunk-op "log-1.adml" pos (len raw) (sub raw pos (len raw)) nil)))))
-      (and (fx= (run-code (script ops r)) (sc/status-from-rec (rc/RecLogCorrupt)))
-           (or (null (cdr splits)) (corrupt-at-splits-p raw (cdr splits) r))))))
+  (all-of "corrupt-at-splits-p: no splits" splits
+    (lambda ((pos i64)) -> bool
+      (fx= (run-code (script (if (fx= pos 0) (list (ld "log-1.adml" raw nil))
+                               (list (chunk-op "log-1.adml" 0 (len raw) (sub raw 0 pos) nil)
+                                     (chunk-op "log-1.adml" pos (len raw) (sub raw pos (len raw)) nil))) r))
+           (sc/status-from-rec (rc/RecLogCorrupt))))))
 
 ;; Rotate the active log to log-2.adml.
 (def- rotate-op () -> Op (maint-op (mvl 2 2 (:y "SALT0002"))))
@@ -846,7 +814,7 @@
 (def- test-partial-frame-and-peak-pins-7c () -> i64
   (let* ((bud 262144) (db (blobs-db bud)) (gen (bytes-at 0 db)) (hdr (bytes-at 1 db))
          (s1 (reopen (enc-man (full-man 1 bud (gen-fp gen) 0 0 1 (list (gen-ent gen))
-                                        (list (log-ent 1 "log-1.adml" "SALT0001" 1 0)) 0))
+                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)) 0))
                      nil 0 1 (gen-only gen) (list "log-1.adml")))
          ;; Prime the engine with the 36-byte header chunk to read exact live-bytes.
          (pr0 (step (chunk-op "log-1.adml" 0 300000 hdr nil) s1))
@@ -874,21 +842,22 @@
 ;; True iff each (pk . visible) row of table 1 matches the sync replica of r (no rows is an error).
 (def- sync-rows-p ((rows (list (pair i64 bool))) (r Run)) -> bool
   (let ((rep (sync-rep r)))
-    (and (not (null rep)) (not (null (if (null rows) (error "sync-rows-p: no rows") rows)))
-         (match (sy/sync-replica-read-row rep 1 (car (car rows)))
-           ((res/Ok row) (if (cdr (car rows)) (not (null row)) (null row))) ((res/Err _) (not (cdr (car rows)))))
-         (or (null (cdr rows)) (sync-rows-p (cdr rows) r)))))
+    (and (not (null rep))
+         (all-of "sync-rows-p: no rows" rows
+           (lambda ((row (pair i64 bool))) -> bool
+             (equal (cdr row) (match (sy/sync-replica-read-row rep 1 (car row))
+                                ((res/Ok got) (not (null got))) ((res/Err _) nil))))))))
 
-;; Reference reopen WITH the ADRG register segment; returns (ok? . est-bytes) so ra is freed before rb.
-(def- adrg-ref-bytes-7d ((f Fix) (log Op)) -> (pair bool i64)
+;; Reference reopen WITH the ADRG register segment; returns est-bytes (or -1 on failure) so ra is freed before rb.
+(def- adrg-ref-bytes-7d ((f Fix) (log Op)) -> i64
   (let* ((ra (->> (reopen (fix-man f) nil 2 2
                           (append (fix-segs f) (list (cons "seg-1-2.adms" (bytes-at 6 (fix-run f)))))
                           (list "log-1.adml"))
                   (script (list log (end-op 2 "SALT007E")))))
          (rep-a (sync-rep ra)))
-    (cons (and (ok-run-p ra) (not (null rep-a))) (if (null rep-a) -1 (sy/sync-replica-est-bytes rep-a)))))
+    (if (and (ok-run-p ra) (not (null rep-a))) (sy/sync-replica-est-bytes rep-a) -1)))
 
-;; Verify no-ADRG reopen seeds SyncReplica from full cut-tbls and strips RowSegViews afterward.
+;; Test 7d-a: No-ADRG reopen seeds SyncReplica from full cut-tbls and strips RowSegViews afterward.
 (def- check-no-adrg-sync-seeding-7d () -> i64
   (let* ((p150 (ascii 150000 7))
          (cr (create-db (mvl (text-tbl 1 "notes" 2 0 "body" 200000)) (sg/DUR-MODE-FULL) 4194304 0 202 "SALT007D"))
@@ -899,26 +868,27 @@
          (no-reg (edit-man (fix-man f) (lambda (m) (man-with-segs m (drop-reg-segs (sg/manifest-segs m))))))
          ;; Reference reopen WITH the ADRG register segment, then WITHOUT it (rows 1 & 2 come from cut-tbls).
          (ref (if (and (ok-run-p (fix-run f)) (fx> (len (bytes-at 1 (fix-run f))) 0) (fx> (len no-reg) 0) (ok-run-p w6))
-                (adrg-ref-bytes-7d f log) (cons nil -1)))
+                (adrg-ref-bytes-7d f log) -1))
          (rb3 (step log (reopen no-reg nil 2 2 (fix-segs f) (list "log-1.adml"))))
          (rb (step (end-op 2 "SALT007E") rb3))
          (cut (ss/corestate-cut-tbls (core-of rb3))) (rep-b (sync-rep rb)))
     (check-groups
       (1 (ok-run-p (fix-run f)) (fx> (len (bytes-at 1 (fix-run f))) 0) (fx> (len no-reg) 0))
-      (2 (ok-run-p w6) (car ref))
+      (2 (ok-run-p w6) (fx>= ref 0))
       (3 (ok-run-p rb) (not (null rep-b)) (or (not (has cut 1)) (null (en/tablesnap-seg-view (get cut 1)))))
       (4 (sync-rows-p (list (cons 1 t) (cons 2 t) (cons 3 nil) (cons 4 nil) (cons 5 t) (cons 6 t)) rb))
-      (5 (and (car ref) (not (null rep-b)) (fx= (sy/sync-replica-est-bytes rep-b) (cdr ref)))))))
+      (5 (and (not (null rep-b)) (fx= (sy/sync-replica-est-bytes rep-b) ref))))))
 
-;; Verify streaming log replay enforces strictly ascending manifest log sequence numbers directly on CoreState.
+;; Test 7d-b: Streaming log replay enforces strictly ascending manifest log sequence numbers directly on CoreState.
 (def- check-log-seq-ascending-7d () -> i64
   (let* ((db (blobs-db 2516582)) (gen (bytes-at 0 db))
          (l2 (cat (log-hdr 2 "SALT0002" 1) (resalt (frames (commit-rows (list (put-row 1 1 1 "r1")) 1 db)) 1)))
          (l1-h (log-hdr 1 "SALT0001" 2)) (l3-h (log-hdr 3 "SALT0003" 2))
          ;; Out-of-order log sequence numbers: [2, 1, 3] with active-log-seq = 3.
          (m-bad (full-man 2 2516582 (gen-fp gen) 0 1 3 (list (gen-ent gen))
-                          (list (log-ent 2 "log-2.adml" "SALT0002" 1 0) (log-ent 1 "log-1.adml" "SALT0001" 2 0)
-                                (log-ent 3 "log-3.adml" "SALT0003" 2 0)) 0))
+                          (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 1 0)
+                                (sg/make-logentry 1 "log-1.adml" "SALT0001" 2 0)
+                                (sg/make-logentry 3 "log-3.adml" "SALT0003" 2 0)) 0))
          (st0 (ss/cs-make-open (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) 1
                                (ss/PHASE-OPEN-LOADING) nil nil nil 0 m-bad nil t t 0 0 3 0 nil nil nil
                                (map) (map) 0 nil (map) 0 nil nil (map) (ss/r2-init-open 1 0 1)))
@@ -932,23 +902,16 @@
       (7 (fx= (car (reply (ss/stepout-resp o1))) 0) (fx= (car (reply (ss/stepout-resp o2))) 0)
          (fx= (car (reply (ss/stepout-resp o3))) (sc/status-from-rec (rc/RecInconsistentManifest))) (not (null o4))))))
 
-;; Test 7d: No-ADRG sync replica seeding from full cut-tbls + strictly ascending log sequence enforcement.
-(def- test-sync-seeding-and-log-order-7d () -> i64
-  (first-code (0 (check-no-adrg-sync-seeding-7d)) (0 (check-log-seq-ascending-7d))))
-
 ;; Run OP-SEARCH "quantum" and mark failed unless it returns exactly n hits.
 (def- search-count ((n i64) (r Run)) -> Run
   (let* ((s (step (cons (pr/OP-SEARCH) (mvl 1 "quantum" 10 nil nil)) r)) (hits (sc/mv-as-list (item 2 (run-body s)))))
     (if (and (ok-run-p s) (not (null hits)) (fx= (vec-len hits) n)) s (run-with-code s -1))))
 
-;; Persisted docs search fixture at generation 2 (segments, manifest, header-only log-2, ckpt run).
-(struct SearchFix (segs (list (pair str str))) (man str) (log str) (run Run))
-
 ;; Weighted title field of the docs search definition.
 (def- sdef-fields () -> pr/Mv (mvl (mvl 1 (pr/MvReal 1.0))))
 
-;; Index two docs rows, flush and encode the index, then checkpoint with a cut-over to log-2.adml.
-(def- search-fix () -> SearchFix
+;; Index two docs rows, flush and encode the index, then checkpoint (gen 2) and cut over to header-only log-2.adml.
+(def- search-fix () -> Files
   (let* ((cr (create-db (mvl (docs-tbl)) (sg/DUR-MODE-FULL) 8388608 0 1 "SALT007E"))
          (enc (->> (commit-rows (list (put-doc 1 "quantum alpha engine" 50) (put-doc 2 "quantum beta mobile" 90)) 1 cr)
                    (script (list (maint-op (mvl 10 1 1 (sdef-fields) t 2 t)) (maint-op (mvl 11 1)) (maint-op (mvl 13 1))))))
@@ -958,16 +921,16 @@
          (admd (ok-str (sseg/search-del-wrap-adms fp sver 1 1 2 1 (or (sc/mv-as-bytes (item 2 pair0)) ""))))
          (ents (list (seg-ent (sg/SEG-KIND-SEARCH) "seg-1-1.adms" admf 2 1 1)
                      (seg-ent (sg/SEG-KIND-SEARCH-DEL) "seg-1-2.adms" admd 2 1 1))))
-    (make-SearchFix (list (cons "genesis.adms" (bytes-at 0 cr)) (cons "seg-1-0.adms" (bytes-at 1 ck))
+    (make-Files (list (cons "genesis.adms" (bytes-at 0 cr)) (cons "seg-1-0.adms" (bytes-at 1 ck))
                           (cons "seg-1-1.adms" admf) (cons "seg-1-2.adms" admd))
-                    (enc-man (man-with-segs m (append (sg/manifest-segs m) ents))) (bytes-at 8 ck) ck)))
+                    (enc-man (man-with-segs m (append (sg/manifest-segs m) ents))) (bytes-at 8 ck) (run-code ck))))
 
 ;; Test 7e-a (C1 + H2): Persisted Search/Full deferred writable open, stats/poll normalization, writes, ckpt.
 (def- check-search-full-deferred-7e () -> i64
-  (let* ((f (search-fix)) (segs (searchfix-segs f))
-         (oe (->> (reopen (searchfix-man f) t 2 2 nil (seg-names segs (list "log-2.adml")))
+  (let* ((f (search-fix)) (segs (files-segs f))
+         (oe (->> (reopen (files-man f) t 2 2 nil (append (map-list car segs) (list "log-2.adml")))
                   (step (cons (pr/OP-OPEN-DEFS) (mvl (mvl 1 1 (sdef-fields) t 2 t))))
-                  (script (append (seg-ops segs) (list (ld "log-2.adml" (searchfix-log f) t) (defer-op 3))))))
+                  (script (append (seg-ops segs) (list (ld "log-2.adml" (files-log f) t) (defer-op 3))))))
          (stats (step (cons (pr/OP-STATS) (pr/MvNull)) oe))
          (stats-items (sc/mv-as-list (run-body stats))) (st-core (item 0 (run-body stats)))
          (poll (step (cons (pr/OP-POLL) (pr/MvNull)) stats))
@@ -980,7 +943,7 @@
          (ck2 (->> enc (step (maint-op (mvl 14 1 (item 0 eb) (item 1 eb) (item 2 eb))))
                    (step (ckpt-cut-op 2 4 "CUTSALT4")) (script (publish-ops 4)))))
     (check-groups
-      (1 (ok-run-p (searchfix-run f)) (fx= (len (searchfix-log f)) 36) (fx> (len (searchfix-man f)) 0))
+      (1 (fx= (files-code f) 0) (fx= (len (files-log f)) 36) (fx> (len (files-man f)) 0))
       (2 (ok-run-p oe))
       ;; H2: OP-STATS reports PHASE-READY and read_only=false; OP-POLL reports read_only=false.
       (3 (ok-run-p stats) (and (not (null stats-items)) (fx= (vec-len stats-items) 2))
@@ -1023,10 +986,6 @@
           (fx= (ss/corestate-phase (core-of bad)) (ss/PHASE-OPEN-LOADING))
           (ok-run-p (step (end-op 2 "REALSALT") (run-with-code bad 0)))))))
 
-;; Test 7e: Round-2 C1 (Search/Full deferred open), C2 (SyncReplica deferred open), H2 (stats/poll), M1 (fail-closed defer).
-(def- test-round2-deferred-regressions-7e () -> i64
-  (first-code (0 (check-search-full-deferred-7e)) (0 (check-sync-deferred-and-fail-closed-7e))))
-
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
   (first-code
@@ -1035,4 +994,5 @@
     (10 (test-load-chunk-capacity-parity)) (30 (test-wal-streaming-parity-6a))
     (40 (test-wal-streaming-edges-6b)) (50 (test-lazy-compaction-cache-eviction-7a))
     (70 (test-streaming-integrity-pins-7b)) (90 (test-partial-frame-and-peak-pins-7c))
-    (110 (test-sync-seeding-and-log-order-7d)) (130 (test-round2-deferred-regressions-7e))))
+    (110 (check-no-adrg-sync-seeding-7d)) (110 (check-log-seq-ascending-7d))
+    (130 (check-search-full-deferred-7e)) (130 (check-sync-deferred-and-fail-closed-7e))))
