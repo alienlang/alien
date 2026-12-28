@@ -1,0 +1,56 @@
+;;; Batch, single-fill and band sweeps checked against the per-pixel reference model.
+
+(module raster.sweep_cases
+  (export test-sweep-model)
+  (import raster_math :as m)
+  (import raster_scan :as sc)
+  (import raster :as r)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.fill_mods.edges :only (ok-edges))
+  (import raster.fill_mods.op_batches :only (px32-eq?))
+  (import raster.sweep_geometry :only (sweep-rects rects-path rects-wind to-even))
+  (import raster.sweep_gradient :only (ref-over ref-index ref-param ref-paint))
+
+  ;; Counts pixels [i, n) of a 61-wide canvas over bg that differ from the per-pixel model, inside clip columns [4, 57).
+  (def- model-diff ((px i32-vec) (i i64) (n i64) (bg i64) (eo bool) (kind i64) (lut i64-vec) (spread sym) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (let* ((x (fxmod i 61)) (y (fx/ i 61))
+             (wind (if (and (fx>= x 4) (fx< x 57)) (rects-wind (sweep-rects) x y 0.0) 0.0))
+             (cov (if eo (to-even wind) (m/f64-min wind 1.0)))
+             (idx (if (fx= kind 3) 0 (ref-index (ref-param kind (f64+ (f64 x) 0.5) (f64+ (f64 y) 0.5)) spread)))
+             (pw (i64-vec-ref lut idx))
+             (want (ref-over bg pw (f64->int (f64+ 0.5 (f64* cov (f64 (fxshr pw 24))))))))
+        (model-diff px (fx+ i 1) n bg eo kind lut spread (if (fx= want (i32-vec-ref px i)) bad (fx+ bad 1))))))
+
+  ;; Compares one fill with the model through the batch, single-fill and band entry points.
+  (def- check-sweep ((bg sc/Color) (rule sym) (kind i64) (alpha i64) (spread sym)) -> bool
+    (let* ((stops (list (sc/grad-stop 0.0 (sc/rgba 240 41 7 alpha)) (sc/grad-stop 0.5 (sc/rgba 3 200 90 alpha))
+                        (sc/grad-stop 1.0 (sc/rgba 30 80 251 (if (fx= alpha 77) 200 alpha)))))
+           (clip (sc/clip-rect 4 0 57 37))
+           (ed (ok-edges (rects-path (sweep-rects) (r/path-empty)) "sweep"))
+           (pt (ref-paint kind stops spread))
+           (ops (list (sc/make-fillop ed rule pt clip)))
+           (lut (sc/build-grad-lut stops))
+           (batch (sc/px32-fill-ops (sc/px32-make 61 37 bg) 61 37 ops))
+           (single (sc/px32-fill-edges (sc/px32-make 61 37 bg) 61 37 clip ed rule pt))
+           (band (sc/px32-fill-ops-band (sc/px32-make 61 16 bg) 61 37 7 23 ops))
+           (tag (cat (str rule) " kind " (str kind) " alpha " (str alpha) " " (str spread) " bg " (str (sc/color-a bg)))))
+      (assert! (fx= 0 (model-diff batch 0 2257 (sc/color-pack-i32 bg) (eq rule 'evenodd) kind lut spread 0)) (cat "model: " tag))
+      (assert! (px32-eq? batch single 0 2257) (cat "single fill: " tag))
+      (assert! (equal (sc/px32-to-rgba-str band) (sub (sc/px32-to-rgba-str batch) 1708 5612)) (cat "band: " tag))))
+
+  ;; Runs check-sweep over kinds, alphas and spreads for one background and fill rule (i counts all combinations).
+  (def- sweep-model-loop ((i i64) (bg sc/Color) (rule sym)) -> bool
+    (or (fx>= i 48)
+        (let ((s (fx/ i 16)) (a (fxand (fxshr i 2) 3)))
+          (check-sweep bg rule (fxand i 3) (cond ((fx= a 0) 255) ((fx= a 1) 128) ((fx= a 2) 77) (t 0))
+                       (cond ((fx= s 0) 'pad) ((fx= s 1) 'repeat) (t 'reflect)))
+          (sweep-model-loop (fx+ i 1) bg rule))))
+
+  ;; Checks run-based even-odd and general gradient sweeps against a per-pixel model on opaque, clear and translucent canvases.
+  (def test-sweep-model () -> bool
+    (progn
+      (sweep-model-loop 0 (sc/rgba 250 128 9 255) 'evenodd) (sweep-model-loop 0 (sc/rgba 250 128 9 255) 'nonzero)
+      (sweep-model-loop 0 (sc/rgba 0 0 0 0) 'evenodd) (sweep-model-loop 0 (sc/rgba 0 0 0 0) 'nonzero)
+      (sweep-model-loop 0 (sc/rgba 31 77 200 90) 'evenodd) (sweep-model-loop 0 (sc/rgba 31 77 200 90) 'nonzero))))

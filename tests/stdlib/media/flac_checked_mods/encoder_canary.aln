@@ -1,0 +1,48 @@
+;;; Silent encoder size/error codes, offset canaries and forward decoder interop.
+
+(module flac_checked_mods.encoder_canary
+  (export check-silent-canary)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_checked :as flc)
+  (import flac_checked_mods.fixtures :only (all-byte-eq? all-i64-eq?))
+
+  ;; Check silent stream boundaries, checked metadata and all decoded zero samples.
+  (def check-silent-canary ((sz1 i64) (sz2 i64) (sz3 i64) (c1 u8-vec) (small-dst u8-vec) (badarg-dst u8-vec) (m1 i64-vec) (d1 (res/Result pcm/Pcm str)) (d2 (res/Result pcm/Pcm str)) (d3 (res/Result pcm/Pcm str))) -> bool
+    (and
+        ;; Encoder size & check codes (-1 and -12)
+        (fx= sz1 55) (fx= sz2 60) (fx= sz3 60)
+        (fx= (flc/flac-encode-silent-check 44100 1 16 256 (fx+ sz1 15) 7) sz1)
+        (fx= (flc/flac-encode-silent-check 44100 1 16 256 (fx- sz1 1) 0) -12)
+        (fx= (flc/flac-encode-silent-check 0 1 16 256 100 0) -1)
+        (fx= (flc/flac-encode-silent-check 44100 9 16 256 100 0) -1)
+        (fx= (flc/flac-encode-silent-check 44100 1 3 256 100 0) -1)
+        (fx= (flc/flac-encode-silent-check 44100 1 16 15 100 0) -1)
+        ;; 0xAA canary untouched around [7..7+sz1) and untouched on -12 / -1
+        (all-byte-eq? c1 0 0 7 170)
+        (all-byte-eq? c1 (fx+ 7 sz1) 0 8 170)
+        (all-byte-eq? small-dst 0 0 (fx- sz1 1) 170)
+        (all-byte-eq? badarg-dst 0 0 100 170)
+        ;; flac_checked validates our silent stream at wp=7
+        (fx= (flc/flac-meta-rc m1) 57)
+        (fx= (i64-vec-ref m1 1) 44100) (fx= (i64-vec-ref m1 2) 1) (fx= (i64-vec-ref m1 3) 16)
+        (fx= (i64-vec-ref m1 4) 256) (fx= (i64-vec-ref m1 8) 49) (fx= (i64-vec-ref m1 9) 257)
+        ;; Forward interop: lib/flac.aln decodes all 3 silent streams bit-exact to zero samples!
+        (res/ok-p d1)
+        (fx= (pcm/pcm-rate (res/ok-val d1)) 44100)
+        (fx= (pcm/pcm-channels (res/ok-val d1)) 1)
+        (fx= (pcm/pcm-bits (res/ok-val d1)) 16)
+        (fx= (pcm/pcm-frames (res/ok-val d1)) 256)
+        (all-i64-eq? (pcm/pcm-samples (res/ok-val d1)) 0 256 0)
+        (res/ok-p d2)
+        (fx= (pcm/pcm-rate (res/ok-val d2)) 48000)
+        (fx= (pcm/pcm-channels (res/ok-val d2)) 2)
+        (fx= (pcm/pcm-bits (res/ok-val d2)) 24)
+        (fx= (pcm/pcm-frames (res/ok-val d2)) 512)
+        (all-i64-eq? (pcm/pcm-samples (res/ok-val d2)) 0 1024 0)
+        (res/ok-p d3)
+        (fx= (pcm/pcm-rate (res/ok-val d3)) 16000)
+        (fx= (pcm/pcm-channels (res/ok-val d3)) 4)
+        (fx= (pcm/pcm-bits (res/ok-val d3)) 8)
+        (fx= (pcm/pcm-frames (res/ok-val d3)) 192)
+        (all-i64-eq? (pcm/pcm-samples (res/ok-val d3)) 0 768 0))))

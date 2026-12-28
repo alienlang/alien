@@ -1,0 +1,32 @@
+;;; Wide-short and narrow-tall morphology plus empty and non-finite input parity.
+
+(module vision_regress.parallel_dimensions
+  (export test-dimensions-and-errors)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-g fill-lcg))
+  (import media_stdlib_helpers :only (is-err?))
+
+  ;; Compare extreme aspect ratios and error paths through sequential and parallel APIs.
+  (def test-dimensions-and-errors () -> bool
+    ;; Wide-short (h < 32, column-parallel) and narrow-tall (w < 32, row-parallel) morphology parity
+    (let* ((g8192 (vis/make-grayimg 8192 4 (fill-lcg (u8-vec-make 32768 0) 0 32768 81921)))
+           (g1024 (vis/make-grayimg 1024 4 (fill-lcg (u8-vec-make 4096 0) 0 4096 10241)))
+           (g16t (vis/make-grayimg 16 2048 (fill-lcg (u8-vec-make 32768 0) 0 32768 16204))))
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g8192 64) "ws-e64-s")
+                                       (ok-g (vis/vision-erode-par g8192 64) "ws-e64-p")) "wide-short 8192x4 r=64 erode")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g8192 64) "ws-d64-s")
+                                       (ok-g (vis/vision-dilate-par g8192 64) "ws-d64-p")) "wide-short 8192x4 r=64 dilate")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g1024 16) "ws-e16-s")
+                                       (ok-g (vis/vision-erode-par g1024 16) "ws-e16-p")) "wide-short 1024x4 r=16 erode")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g16t 64) "nt-e64-s")
+                                       (ok-g (vis/vision-erode-par g16t 64) "nt-e64-p")) "narrow-tall 16x2048 r=64 erode")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g16t 64) "nt-d64-s")
+                                       (ok-g (vis/vision-dilate-par g16t 64) "nt-d64-p")) "narrow-tall 16x2048 r=64 dilate"))
+    ;; Error parity on 0x0 and NaN/Inf inputs
+    (let* ((z (vis/make-grayimg 0 0 (u8-vec-make 0 0)))
+           (g8 (vis/make-grayimg 8 8 (u8-vec-make 64 100)))
+           (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+      (assert! (and (is-err? (vis/vision-gaussian-blur z 1.0 'clamp)) (is-err? (vis/vision-gaussian-blur-par z 1.0 'clamp))) "0x0 gauss err")
+      (assert! (and (is-err? (vis/vision-box-blur g8 -1 'clamp)) (is-err? (vis/vision-box-blur-par g8 -1 'clamp))) "neg r box err")
+      (assert! (and (is-err? (vis/vision-gaussian-blur g8 nan 'clamp)) (is-err? (vis/vision-gaussian-blur-par g8 nan 'clamp))) "nan sigma err")
+      (assert! (and (is-err? (vis/vision-canny g8 1.0 nan inf)) (is-err? (vis/vision-canny-par g8 1.0 nan inf))) "nan canny err"))))

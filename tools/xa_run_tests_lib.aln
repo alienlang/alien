@@ -2322,7 +2322,20 @@
       "tests/game/replay_mods/verify_sim_checksums.aln"
       "tests/game/replay_mods/verify_sim_cursor.aln"
       "tests/game/replay_mods/verify_sim_invalid.aln"
-      "tests/game/replay_mods/verify_sim_model.aln"))
+      "tests/game/replay_mods/verify_sim_model.aln"
+      "tests/stdlib/media/bmp_checked_mods/interop_cases.aln"
+      "tests/stdlib/media/bmp_checked_mods/interop_reuse.aln"
+      "tests/stdlib/media/bmp_checked_mods/interop_roundtrip.aln"
+      "tests/stdlib/media/flac_checked_mods/encoder_canary.aln"
+      "tests/stdlib/media/flac_checked_mods/encoder_cases.aln"
+      "tests/stdlib/media/flac_checked_mods/encoder_interop.aln"
+      "tests/stdlib/media/flac_checked_mods/encoder_reuse.aln"
+      "tests/stdlib/media/raster/sweep_cases.aln"
+      "tests/stdlib/media/raster/sweep_geometry.aln"
+      "tests/stdlib/media/raster/sweep_gradient.aln"
+      "tests/stdlib/media/vision_regress/parallel_cases.aln"
+      "tests/stdlib/media/vision_regress/parallel_dimensions.aln"
+      "tests/stdlib/media/vision_regress/parallel_scale.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

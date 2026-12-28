@@ -1,0 +1,36 @@
+;;; Rectangle paths, pixel winding area and even-odd coverage for the sweep model.
+
+(module raster.sweep_geometry
+  (export sweep-rects rects-path rects-wind to-even)
+  (import raster_math :as m)
+  (import raster :as r)
+
+  ;; Rectangles (x0 y0 x1 y1) whose summed coverage is exact in f64: nested rings, a sub-pixel sliver, abutting edges, a
+  ;; one-pixel gap, a winding of 3 and a 20-pixel run of coverage 1/256, just above the 0.00195 that paints nothing.
+  (def sweep-rects () -> (list (vec f64))
+    (list (vec 1.0 1.0 59.0 34.0) (vec 5.25 3.5 52.75 30.25) (vec 5.25 3.5 52.75 30.25) (vec 9.0 6.0 40.0 28.0)
+          (vec 40.0 6.0 41.0 28.0) (vec 42.0 8.0 42.25 26.0) (vec 44.5 8.75 47.5 20.0) (vec 12.0 10.0 30.5 10.5)
+          (vec 10.0 35.0 30.0 35.00390625)))
+
+  ;; Path of all rectangles in rs.
+  (def rects-path ((rs (list (vec f64))) (p r/Path)) -> r/Path
+    (if (null rs)
+      p
+      (let* ((q (car rs)) (x (vec-ref q 0)) (y (vec-ref q 1)))
+        (rects-path (cdr rs) (r/path-rect p x y (f64- (vec-ref q 2) x) (f64- (vec-ref q 3) y))))))
+
+  ;; Length of [lo, hi] inside the pixel that starts at k.
+  (def- span-in ((lo f64) (hi f64) (k i64)) -> f64
+    (let ((d (f64- (m/f64-min hi (f64 (fx+ k 1))) (m/f64-max lo (f64 k))))) (if (f64> d 0.0) d 0.0)))
+
+  ;; Winding area of pixel (x, y).
+  (def rects-wind ((rs (list (vec f64))) (x i64) (y i64) (acc f64)) -> f64
+    (if (null rs)
+      acc
+      (let ((q (car rs)))
+        (rects-wind (cdr rs) x y
+          (f64+ acc (f64* (span-in (vec-ref q 0) (vec-ref q 2) x) (span-in (vec-ref q 1) (vec-ref q 3) y)))))))
+
+  ;; Distance from v to the nearest even integer.
+  (def to-even ((v f64)) -> f64
+    (m/f64-abs (f64- v (f64* 2.0 (m/f64-floor (f64* 0.5 (f64+ v 1.0))))))))
