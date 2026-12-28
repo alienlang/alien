@@ -3,7 +3,7 @@
   (import sh :as sh)
   (import abi.toolchain :as tc)
   (export check-app check-engine check-anim check-edit
-          inspect-app inspect-engine inspect-anim inspect-edit
+          inspect-app inspect-engine inspect-anim inspect-edit dump record-key
           compiler resolve-clang-with record-ok macros-ok enum-ok fns-ok
           clock-monotonic-ok timespec-ok clockid-ok host-prototypes
           anim-slots edit-slots anim-leaves edit-leaves)
@@ -159,7 +159,7 @@
       (if (or (fx< n 0) (fx> n end)) last (last-typedef src (fx+ n 1) end n))))
 
   ;; Resolve Clang's anonymous-record location from the live header, not a copied layout.
-  (def- record-key ((path str) (name str)) -> str !fs-ro
+  (def record-key ((path str) (name str)) -> str !fs-ro
     (let* ((src (read-file path)) (end (string-find src (cat "} " name ";") 0))
            (start (if (fx< end 0) -1 (last-typedef src 0 end -1))))
       (if (fx< start 0) "missing-record"
@@ -196,7 +196,7 @@
         (t (all-present-diag ls fields (cat "record field " label) diag)))))
 
   ;; Run Clang on the existing checked-in ABI adapter, never on synthesized C.
-  (def- dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
+  (def dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
     (if (equal cc "")
       ""
       (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios")

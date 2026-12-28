@@ -1,0 +1,769 @@
+;;; bench/touch/napi/napi_addon_test.aln -- Runs the Node addon in Node with every call out of it under control.
+;;;
+;;; The test builds a second copy of the addon whose Node, libuv, allocator and app symbols go to napi_faults_s.als. That
+;;; file sets bit 63 of every handle the addon gets, fails the k-th call on demand and counts live apps and blocks. A
+;;; JavaScript probe, which needs Node itself and so can't be Alien, prints what it sees. c-results holds what the C addon
+;;; this one replaced printed for the same probe behind the same faults, and own-results what only this one can do.
+;;; Damaged copies of the addon must not pass.
+
+(module napi.napi_addon_test
+  (import sh :as sh)
+  (import str :as s)
+  (import napi.napi_build :as nb)
+  (export run-checks)
+
+  ;; The module, the driver's encoders and small helpers.
+  (def- js-setup () -> str
+    (cat
+      "'use strict';\n"
+      "const fs = require('fs');\n"
+      "const { Worker, isMainThread, workerData, parentPort } = require('worker_threads');\n"
+      "const [probe, own, bench] = isMainThread ? process.argv.slice(2) : [workerData.probe];\n"
+      "const env = process.env;\n"
+      "env.AM_NAPI_ADDON = probe;\n"
+      "// The encoders of the driver, without its main.\n"
+      "const driver = fs.readFileSync('bench/touch/js_boundary_bench.js', 'utf8').replace(/^#![^\\n]*/, '');\n"
+      "const names = 'addon viewportEvent tapEvent encodeVNode vText vButton vVStack vLazyList buildMeasureReply fnv1a FNV_INIT ' +\n"
+      "  'W4_LIST_STYLE W4_BTN_STYLE';\n"
+      "const D = new Function('require', '__dirname', 'process', driver.slice(0, driver.lastIndexOf('main();')) +\n"
+      "  '\\nreturn { ' + names.split(' ').join(', ') + ' };')(require, __dirname, process);\n"
+      "// Threads with a gate get the addon as a function, and call it at the same moment.\n"
+      "const gate = isMainThread ? null : workerData.gate;\n"
+      "if (gate && Atomics.sub(gate, 0, 1) > 1) Atomics.wait(gate, 1, 0);\n"
+      "else if (gate) { Atomics.store(gate, 1, 1); Atomics.notify(gate, 1); }\n"
+      "const A = gate ? D.addon() : D.addon;\n"
+      "const say = (...a) => process.stdout.write(a.join(' ') + '\\n');\n"
+      "const hash = b => D.fnv1a(D.FNV_INIT, Buffer.from(b));\n"
+      "const plain = (k, x) => typeof x === 'bigint' ? x + 'n' : x && x.type === 'Buffer' ? x.data.length + ':' + hash(x.data) : x;\n"
+      "const show = v => v === undefined ? 'undefined' : JSON.stringify(v, plain).replace(/\"/g, '');\n"
+      "const attempt = f => { try { return show(f()); } catch (e) { return e && e.message ? e.constructor.name + ': ' + e.message : 'thrown ' + e; } };\n"
+      "const same = a => [...new Set(a)].join(' | ');\n"
+      "\n"
+      "const rows = (list, i) => D.encodeVNode(D.vText(i, null, 'row ' + list + '/' + i));\n"
+      "const node = (over, ...children) => ({ ...D.vVStack(1, null, children), ...over });\n"
+      "const list = D.vLazyList(4, D.W4_LIST_STYLE, 77, 2, 640, 1, 2, 0, 0, 0);\n"
+      "const colors = [{ id: 1, isStr: false, val: -16 }, { id: 2, isStr: false, val: 7 }];\n"
+      "const tree = D.encodeVNode(node({}, D.vButton(2, D.W4_BTN_STYLE, 'Bump', 1),\n"
+      "  node({ key: -5, props: colors }, D.vText(3, null, '\\u00e9')), list));\n"
+      "const boot = () => A.createJsTreeApp({ hostPolicy: 0, hasLazyList: true });\n"
+      "const epoch = a => A.committedViewEpoch(a);\n"
+      "const step = (a, t = tree, r = rows) =>\n"
+      "  A.stepJsTree(a, D.viewportEvent(epoch(a), A.committedFrameSeq(a), 5120, 1968, 1), t, r);\n"
+      "const measure = (a, p, r = rows) =>\n"
+      "  A.provideMeasuresJs(a, p.pendingToken, D.buildMeasureReply(p.ammq, p.round, p.pendingToken, p.measureEnvGen), r);\n"
+      "const turn = (a, t = tree, r = rows) => { let p = step(a, t, r); while (p.status === 1) p = measure(a, p, r); return p; };\n"
+      "\n"))
+
+  ;; Checks of whole turns and of bad arguments.
+  (def- js-surface () -> str
+    (cat
+      "// A whole turn, and what the module looks like.\n"
+      "function surface() {\n"
+      "  for (const k of Object.getOwnPropertyNames(A)) {\n"
+      "    const d = Object.getOwnPropertyDescriptor(A, k);\n"
+      "    say('export', k, typeof d.value, d.writable, d.enumerable, d.configurable, d.value.length);\n"
+      "  }\n"
+      "  const a = boot();\n"
+      "  say('handle', typeof a, Object.getPrototypeOf(a), show(A.stats(a)));\n"
+      "  let p = step(a);\n"
+      "  say('step', show(p));\n"
+      "  while (p.status === 1) { p = measure(a, p); say('measured', show(p)); }\n"
+      "  say('busy', show(step(a)), 'apply', A.applyPatch(a, p.patch, p.measureEnvGen));\n"
+      "  say('apply again', attempt(() => A.applyPatch(a, p.patch, p.measureEnvGen)));\n"
+      "  say('commit', A.commit(a, p.pendingToken), A.commit(a, p.pendingToken), epoch(a), A.committedFrameSeq(a));\n"
+      "  say('stats', show(A.stats(a)));\n"
+      "  // A tap runs update as well.\n"
+      "  for (let n = 1; n < 5; n++) { const q = A.stepJsTree(a, D.tapEvent(epoch(a), A.committedFrameSeq(a), n, 1, 5), tree, rows); say('tap', n, show(q)); if (q.status > 0) A.commit(a, q.pendingToken); }\n"
+      "}\n"
+      "\n"
+      "// Every export with bad argument counts, handles, buffers, tokens and numbers.\n"
+      "function badArguments() {\n"
+      "  const a = boot(), t = step(a).pendingToken, b = Buffer.alloc(1);\n"
+      "  const good = { createJsTreeApp: [{}], stepJsTree: [a, b, b, null], provideMeasuresJs: [a, t, b, null], commit: [a, t],\n"
+      "    applyPatch: [a, b, 1], releaseHost: [a], stats: [a], committedViewEpoch: [a], committedFrameSeq: [a] };\n"
+      "  for (const [k, v] of Object.entries(good)) {\n"
+      "    say(attempt(() => A[k]()), '|', attempt(() => A[k](...v, 0)));\n"
+      "    if (k !== 'createJsTreeApp') {\n"
+      "      say(same([undefined, null, 1, {}, 'x', () => 1].map(h => attempt(() => A[k](h, ...v.slice(1))))));\n"
+      "    }\n"
+      "  }\n"
+      "  for (const x of [undefined, 'x', new ArrayBuffer(8), new Uint8Array(8), new DataView(new ArrayBuffer(8))]) {\n"
+      "    say('buffer', Object.prototype.toString.call(x), attempt(() => A.stepJsTree(a, x, tree, null)), '|',\n"
+      "      attempt(() => A.stepJsTree(a, b, x, null)), '|', attempt(() => A.provideMeasuresJs(a, t, x, null)), '|',\n"
+      "      attempt(() => A.applyPatch(a, x, 1)));\n"
+      "  }\n"
+      "  for (const x of [undefined, 2, -1n, 1n << 64n, 1n << 63n, (1n << 64n) - 1n, (1n << 53n) + 1n, 0n, t + 1n]) {\n"
+      "    say('token', typeof x, String(x), attempt(() => A.commit(a, x)), '|', attempt(() => A.provideMeasuresJs(a, x, b, null)));\n"
+      "  }\n"
+      "  for (const x of [undefined, 'x', NaN, -1, 1.9, 4294967296]) say('gen', x, attempt(() => A.applyPatch(a, b, x)));\n"
+      "  for (const n of [0, 4194304, 4194305]) say('patch', n, attempt(() => A.applyPatch(a, Buffer.alloc(n), 1)));\n"
+      "  const boom = { get hostPolicy() { throw new RangeError('boom'); } };\n"
+      "  const moved = b => { const o = Buffer.from(new ArrayBuffer(b.length)); b.copy(o); structuredClone(o, { transfer: [o.buffer] }); return o; };\n"
+      "  const shared = b => { const o = Buffer.from(new SharedArrayBuffer(b.length)); b.copy(o); return o; };\n"
+      "  for (const f of [moved, shared]) {\n"
+      "    const c = boot(), p = turn(c, f === shared ? f(tree) : tree, f === shared ? (l, i) => f(rows(l, i)) : rows);\n"
+      "    say(f.name, attempt(() => step(boot(), f(tree)).status), attempt(() => A.applyPatch(c, f(p.patch), 1)), attempt(() => turn(boot(), tree, (l, i) => f(rows(l, i))).status));\n"
+      "  }\n"
+      "  // A thread holds a limited number of mock UIKits, and releaseHost gives one back.\n"
+      "  const many = Array.from({ length: 64 }, () => { const h = boot(); return [h, turn(h)]; });\n"
+      "  const put = ([h, p]) => attempt(() => A.applyPatch(h, p.patch, 1)), full = many.map(put).findIndex(r => r !== '0');\n"
+      "  say('hosts', full > 0, put(many[full]), A.releaseHost(many[0][0]), put(many[full]));\n"
+      "  for (const [h] of many) A.releaseHost(h);\n"
+      "  for (const x of [undefined, null, 5, {}, { hostPolicy: 'x', hasLazyList: 1 }, { hostPolicy: -1 }, boom]) {\n"
+      "    say('options', x === boom ? 'throws' : show(x), attempt(() => step(A.createJsTreeApp(x)).status));\n"
+      "  }\n"
+      "}\n"
+      "\n"))
+
+  ;; Checks of row renderers and of failed calls.
+  (def- js-faults () -> str
+    (cat
+      "// Row renderers that fail, and ones that call back into the addon while a turn is active.\n"
+      "function renderers() {\n"
+      "  const R = { null: () => null, number: () => 5, throws: () => { throw new TypeError('row'); }, bytes: () => new Uint8Array(4),\n"
+      "    empty: () => Buffer.alloc(0), junk: () => Buffer.alloc(40, 9), longer: (l, i) => Buffer.concat([rows(l, i), Buffer.alloc(1)]),\n"
+      "    self: (l, i, a) => { attempt(() => step(a)); return rows(l, i); }, other: (l, i) => { step(boot()); return rows(l, i); },\n"
+      "    measures: (l, i) => { const b = boot(); measure(b, step(b)); return rows(l, i); }, releases: (l, i, a) => { A.releaseHost(a); gc(); return rows(l, i); },\n"
+      "    late: (l, i) => { if (i) throw null; return rows(l, i); }, rejected: (l, i) => { attempt(() => A.stepJsTree(1, 2, 3, 4)); return rows(l, i); } };\n"
+      "  for (const k of Object.keys(R)) {\n"
+      "    const a = boot();\n"
+      "    say('row', k, attempt(() => turn(a, tree, (l, i) => R[k](l, i, a)).status), 'then', attempt(() => step(a).status));\n"
+      "  }\n"
+      "  say('row absent', attempt(() => turn(boot(), tree, null).status), attempt(() => turn(A.createJsTreeApp({})).status));\n"
+      "  const seen = [];\n"
+      "  turn(boot(), tree, function (...v) { seen.push(v.join('/') + (this === undefined)); return rows(...v); });\n"
+      "  say('row arguments', seen.join(' '));\n"
+      "}\n"
+      "\n"
+      "// Fail each counted call of each export once, then look at the state that is left.\n"
+      "function faults() {\n"
+      "  const ready = () => { const a = boot(); return [a, step(a)]; }, staged = () => { const a = boot(); return [a, turn(a)]; };\n"
+      "  const last = () => { const [a, p] = ready(); return [a, measure(a, p)]; };\n"
+      "  const ops = {\n"
+      "    create: [() => [], () => typeof boot()],\n"
+      "    step: [() => [boot()], a => A.stepJsTree(a, D.viewportEvent(0, 0, 5120, 1968, 1), tree, rows)],\n"
+      "    measure: [ready, measure], patch: [last, measure], release: [() => [boot()], A.releaseHost], apply: [staged, (a, p) => A.applyPatch(a, p.patch, p.measureEnvGen)],\n"
+      "    commit: [staged, (a, p) => A.commit(a, p.pendingToken)], stats: [() => [boot()], A.stats],\n"
+      "    epoch: [() => [boot()], epoch], frame: [() => [boot()], A.committedFrameSeq] };\n"
+      "  for (const [name, [setup, run]] of Object.entries(ops)) {\n"
+      "    let first = 1, was = null;\n"
+      "    for (let k = 1; ; k++) {\n"
+      "      const x = setup();\n"
+      "      delete env.NAPI_HIT;\n"
+      "      attempt(() => A.stats(1));\n"
+      "      env.NAPI_FAULT = String(k);\n"
+      "      let r = attempt(() => run(...x));\n"
+      "      delete env.NAPI_FAULT;\n"
+      "      const hit = env.NAPI_HIT;\n"
+      "      if (x.length) r += ' again ' + attempt(() => run(...x)).split(',')[0] + ' then ' + epoch(x[0]) + ' ' + attempt(() => step(x[0]).status);\n"
+      "      if (was !== null && (r !== was || !hit)) { say('fault', name, first === k - 1 ? first : first + '-' + (k - 1), was); first = k; }\n"
+      "      was = r;\n"
+      "      if (!hit) { say('fault', name, 'none', r); break; }\n"
+      "    }\n"
+      "  }\n"
+      "  const [a, p] = staged();\n"
+      "  // A patch that applies but asks for a reset, and one that fails and asks.\n"
+      "  env.NAPI_FAULT = 'r';\n"
+      "  const b = staged();\n"
+      "  for (let i = 0; i < 2; i++) say('reset', attempt(() => A.applyPatch(b[0], b[1].patch, 1)));\n"
+      "  env.NAPI_FAULT = 'n';\n"
+      "  const v = { stepJsTree: [a, tree, tree, null], provideMeasuresJs: [a, 1n, tree, null], commit: [a, p.pendingToken],\n"
+      "    applyPatch: [a, p.patch, 1], stats: [a], committedViewEpoch: [a], committedFrameSeq: [a] };\n"
+      "  for (const k of Object.keys(v)) say('nil', attempt(() => A[k](...v[k])));\n"
+      "  delete env.NAPI_FAULT;\n"
+      "  say('after nil', A.commit(a, p.pendingToken));\n"
+      "}\n"
+      "\n"))
+
+  ;; Checks of the tree decoder.
+  (def- js-trees () -> str
+    (cat
+      "// Trees at the decoder's limits, cut short at every byte, and with random bytes changed.\n"
+      "function trees() {\n"
+      "  let seed = 12345;\n"
+      "  const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };\n"
+      "  const wide = n => node({}, ...Array.from({ length: n }, (_, i) => D.vText(i, null, 'w' + i)));\n"
+      "  const chain = n => { let v = D.vText(1, null, 'd'); while (n-- > 0) v = node({}, v); return v; };\n"
+      "  const props = n => node({ props: Array.from({ length: n }, (_, i) => ({ id: [1, 2, 5, 6, 7, 8, 9, 14][i % 8], isStr: false, val: i })) });\n"
+      "  const binds = n => node({ binds: Array.from({ length: n }, (_, i) => ({ ev: 2 + i, handler: i + 1 })) });\n"
+      "  const text = s => D.vText(1, null, s);\n"
+      "  const parent = D.encodeVNode(node({}));\n"
+      "  parent[6] = 1;\n"
+      "  const deep = Buffer.concat([Buffer.alloc(16 * 5000, parent), D.encodeVNode(text('d'))]);\n"
+      "  const shapes = { bare: node({}), styled: node({ style: D.W4_BTN_STYLE }), wide64: wide(64), wide65: wide(65), wide300: wide(300), nested: node({}, node({}, text('a'), text('b')), text('c'),\n"
+      "    node({}, text('d'), node({}))), chain60: chain(60), chain255: chain(255), chain256: chain(256), chain5000: deep,\n"
+      "    props8: props(8), props18: props(18), props65: props(65), binds2: binds(2), binds17: binds(17), extra9: { ...list, extra: [...list.extra, 0, 0] },\n"
+      "    text0: text(''), nul: text('a\\0b'), lone: text('x\\ud800y'), wide4: text('\\u{1F600}'), text9000: text('x'.repeat(9000)) };\n"
+      "  const one = t => { const a = boot(), r = attempt(() => turn(a, t)); return r + show(A.stats(a)) + attempt(() => step(a).status); };\n"
+      "  for (const [k, v] of Object.entries(shapes)) { const r = one(v === deep ? v : D.encodeVNode(v)); say('tree', k, r.split(',')[0], hash(r)); }\n"
+      "  let h = '', ok = 0;\n"
+      "  // Each style word on its own, then bytes that are no UTF-8 in the place of the text.\n"
+      "  for (let i = 0; i < 17; i++) h += one(D.encodeVNode(node({ style: D.W4_BTN_STYLE.map((x, j) => j === i ? 2 : x) }, text('s'))));\n"
+      "  for (const b of [[192, 128], [237, 160, 128], [244, 144, 128, 128], [240, 159, 152], [255]]) {\n"
+      "    const t = D.encodeVNode(text('Q'.repeat(b.length)));\n"
+      "    Buffer.from(b).copy(t, t.indexOf('Q'));\n"
+      "    h += one(t);\n"
+      "  }\n"
+      "  for (let n = 0; n < tree.length; n++) h += one(tree.subarray(0, n));\n"
+      "  h += one(Buffer.concat([tree, Buffer.alloc(1)]));\n"
+      "  say('tree cut', hash(h));\n"
+      "  h = '';\n"
+      "  for (let i = 0; i < 1500; i++) {\n"
+      "    const t = Buffer.from(tree);\n"
+      "    for (let j = rnd(3); j >= 0; j--) t[rnd(t.length)] = rnd(3) ? rnd(256) : rnd(8);\n"
+      "    const r = one(t);\n"
+      "    ok += r.startsWith('{status:2');\n"
+      "    h += r;\n"
+      "  }\n"
+      "  say('tree changed', ok, hash(h));\n"
+      "}\n"
+      "\n"))
+
+  ;; Checks of lifetimes, workers and what C did not have, then the order of all checks.
+  (def- js-lifetimes () -> str
+    (cat
+      "// Handles live as long as JavaScript can reach them, and worker environments free theirs however they end.\n"
+      "const collect = async () => { for (let i = 0; i < 12; i++) { gc(); await new Promise(setImmediate); } return env.NAPI_LIVE; };\n"
+      "async function lifetimes() {\n"
+      "  say('live', await collect());\n"
+      "  let a = boot();\n"
+      "  const before = env.NAPI_LIVE;\n"
+      "  say('held', before === await collect(), step(a).status);\n"
+      "  a = null;\n"
+      "  say('dropped', await collect());\n"
+      "  for (const how of ['return', 'exit', 'spin', 'row']) {\n"
+      "    const w = new Worker(__filename, { workerData: { probe, how } });\n"
+      "    const gone = new Promise(r => w.on('exit', r));\n"
+      "    const got = await Promise.race([new Promise(r => w.once('message', r)), gone]);\n"
+      "    if (how === 'spin' || how === 'row') await w.terminate();\n"
+      "    say('worker', how, await gone, got === show(turn(boot())), await collect());\n"
+      "  }\n"
+      "}\n"
+      "\n"
+      "// What the C addon did not have: failed allocations and registrations, and threads that run turns at the same time.\n"
+      "async function ownBehavior() {\n"
+      "  for (const [name, run] of [['create', () => typeof boot()], ['view', a => step(a).status]]) {\n"
+      "    for (let k = 1; ; k++) {\n"
+      "      const a = name === 'view' && boot();\n"
+      "      delete env.NAPI_HIT;\n"
+      "      attempt(() => A.stats(1));\n"
+      "      env.NAPI_FAULT = 'm' + k;\n"
+      "      const r = attempt(() => run(a));\n"
+      "      delete env.NAPI_FAULT;\n"
+      "      say('allocation', name, k, r);\n"
+      "      if (!env.NAPI_HIT) break;\n"
+      "    }\n"
+      "  }\n"
+      "  say('live', await collect());\n"
+      "  // Each failed call of a registration. What the exports got before it must work.\n"
+      "  const load = file => { const m = { exports: {} }; const r = attempt(() => process.dlopen(m, file)); return [r, Object.getOwnPropertyNames(m.exports).length, m.exports]; };\n"
+      "  let left = '', why = [];\n"
+      "  for (let k = 1; ; k++) {\n"
+      "    const copy = probe.replace(/\\.node$/, '-' + k + '.node');\n"
+      "    fs.copyFileSync(probe, copy);\n"
+      "    delete env.NAPI_HIT;\n"
+      "    attempt(() => A.stats(1));\n"
+      "    env.NAPI_FAULT = String(k);\n"
+      "    const [r, n, B] = load(copy);\n"
+      "    delete env.NAPI_FAULT;\n"
+      "    fs.unlinkSync(copy);\n"
+      "    left += n;\n"
+      "    why.push(r);\n"
+      "    if (n > 1) left += attempt(() => B.stepJsTree(B.createJsTreeApp({ hasLazyList: true }), D.viewportEvent(0, 0, 5120, 1968, 1), tree, rows).status);\n"
+      "    if (!env.NAPI_HIT) break;\n"
+      "  }\n"
+      "  say('registration', left, same(why));\n"
+      "  // The same file again in one environment, and a handle of the first load.\n"
+      "  for (let i = 0; i < 2; i++) { const [r, n, B] = load(probe); say('again', r, n, B.commit === A.commit, show(B.stats(boot())), turn(boot()).status); }\n"
+      "  // A copy that only one worker loads: Node lets go of it when the worker ends.\n"
+      "  const alone = probe.replace(/\\.node$/, '-alone.node');\n"
+      "  fs.copyFileSync(probe, alone);\n"
+      "  await new Promise(done => new Worker(__filename, { workerData: { probe: alone, how: 'return' } }).on('exit', done));\n"
+      "  say('worker alone', env.NAPI_LIVE);\n"
+      "  fs.unlinkSync(alone);\n"
+      "  // Eight threads register one more copy at once.\n"
+      "  const first = probe.replace(/\\.node$/, '-first.node'), gate = new Int32Array(new SharedArrayBuffer(8));\n"
+      "  fs.copyFileSync(probe, first);\n"
+      "  gate[0] = 8;\n"
+      "  env.NAPI_KEYS = '';\n"
+      "  env.NAPI_FAULT = 'w';\n"
+      "  const got = await Promise.all(Array.from({ length: 8 }, () => new Promise(done => {\n"
+      "    const w = new Worker(__filename, { workerData: { probe: first, how: 'return', gate } });\n"
+      "    w.on('message', done).on('error', done).on('exit', done);\n"
+      "  })));\n"
+      "  delete env.NAPI_FAULT;\n"
+      "  say('registered at once', same(got) === show(turn(boot())), env.NAPI_KEYS);\n"
+      "  fs.unlinkSync(first);\n"
+      "  if (!bench) return;\n"
+      "  const args = ['w3', 'lazy-list-10k-scroll', 'scroll', '42', '5120', '10240', '3', '60', '1'];\n"
+      "  const runs = await Promise.all([1, 2, 3, 4].map(() => new Promise(done => {\n"
+      "    const w = new Worker('./bench/touch/js_boundary_bench.js', { argv: args, stdout: true, env: { ...env, AM_NAPI_ADDON: bench } });\n"
+      "    let text = '';\n"
+      "    w.stdout.on('data', d => { text += d; });\n"
+      "    w.on('error', e => { text += e; });\n"
+      "    w.on('exit', () => setImmediate(() => done(text.split(' ').slice(0, 6).join(' '))));\n"
+      "  })));\n"
+      "  say('threads', same(runs));\n"
+      "}\n"
+      "\n"
+      "(async () => {\n"
+      "  if (!isMainThread) {\n"
+      "    const a = boot(), p = turn(a);\n"
+      "    A.applyPatch(a, p.patch, 1);\n"
+      "    globalThis.keep = [a, boot()];\n"
+      "    parentPort.postMessage(show(turn(boot())));\n"
+      "    if (workerData.how === 'exit') process.exit(3);\n"
+      "    if (workerData.how === 'row') turn(boot(), tree, () => { for (;;); });\n"
+      "    while (workerData.how === 'spin');\n"
+      "    return;\n"
+      "  }\n"
+      "  surface(); badArguments(); renderers(); faults(); trees();\n"
+      "  await lifetimes();\n"
+      "  if (own) { say('own'); await ownBehavior(); }\n"
+      "})();\n"
+      "\n"))
+
+  ;; A whole turn and the shape of the module.
+  (def- c-surface () -> str
+    (cat
+      "export createJsTreeApp function false false false 0\n"
+      "export stepJsTree function false false false 0\n"
+      "export provideMeasuresJs function false false false 0\n"
+      "export commit function false false false 0\n"
+      "export applyPatch function false false false 0\n"
+      "export releaseHost function false false false 0\n"
+      "export stats function false false false 0\n"
+      "export committedViewEpoch function false false false 0\n"
+      "export committedFrameSeq function false false false 0\n"
+      "handle object  {stateBytesCopied:0,treeBytesCopied:0,frameArenaPeak:0,lastPatchBytes:0,lastPatchOps:0}\n"
+      "step {status:1,pendingToken:2n,round:1,measureEnvGen:1,ammq:70:11056973555521952829}\n"
+      "measured {status:1,pendingToken:2n,round:1,measureEnvGen:1,ammq:80:17638805907467454712}\n"
+      "measured {status:2,pendingToken:2n,patch:441:12492045532900408726,measureEnvGen:1}\n"
+      "busy {status:-16} apply 0\n"
+      "apply again Error: am_ios_host_apply_patch failed rc=-1\n"
+      "commit 0 -1 1 1\n"
+      "stats {stateBytesCopied:0,treeBytesCopied:1208,frameArenaPeak:1936,lastPatchBytes:441,lastPatchOps:30}\n"
+      "tap 1 {status:2,pendingToken:3n,patch:20:13982015352618668635,measureEnvGen:1}\n"
+      "tap 2 {status:2,pendingToken:4n,patch:20:11749699945651079226,measureEnvGen:1}\n"
+      "tap 3 {status:2,pendingToken:5n,patch:20:18446646166553847453,measureEnvGen:1}\n"
+      "tap 4 {status:2,pendingToken:6n,patch:20:16214330759586258044,measureEnvGen:1}\n"))
+
+  ;; Bad argument counts, handles, buffers, tokens, numbers and options.
+  (def- c-arguments () -> str
+    (cat
+      "Error: createJsTreeApp: wrong argc want=1 got=0 | Error: createJsTreeApp: wrong argc want=1 got=2\n"
+      "Error: stepJsTree: wrong argc want=4 got=0 | Error: stepJsTree: wrong argc want=4 got=5\n"
+      "Error: stepJsTree: null handle\n"
+      "Error: provideMeasuresJs: wrong argc want=4 got=0 | Error: provideMeasuresJs: wrong argc want=4 got=5\n"
+      "Error: provideMeasuresJs: null handle\n"
+      "Error: commit: wrong argc want=2 got=0 | Error: commit: wrong argc want=2 got=3\n"
+      "Error: commit: null handle\n"
+      "Error: applyPatch: wrong argc want=3 got=0 | Error: applyPatch: wrong argc want=3 got=4\n"
+      "Error: applyPatch: null handle\n"
+      "Error: releaseHost: wrong argc want=1 got=0 | Error: releaseHost: wrong argc want=1 got=2\n"
+      "Error: releaseHost: null handle\n"
+      "Error: stats: wrong argc want=1 got=0 | Error: stats: wrong argc want=1 got=2\n"
+      "Error: stats: null handle\n"
+      "Error: committedViewEpoch: wrong argc want=1 got=0 | Error: committedViewEpoch: wrong argc want=1 got=2\n"
+      "Error: committedViewEpoch: null handle\n"
+      "Error: committedFrameSeq: wrong argc want=1 got=0 | Error: committedFrameSeq: wrong argc want=1 got=2\n"
+      "Error: committedFrameSeq: null handle\n"
+      "buffer [object Undefined] Error: stepJsTree amev must be a Buffer | Error: stepJsTree treeBuf must be a Buffer | Error: ammr must be a Buffer | Error: patch must be a Buffer\n"
+      "buffer [object String] Error: stepJsTree amev must be a Buffer | Error: stepJsTree treeBuf must be a Buffer | Error: ammr must be a Buffer | Error: patch must be a Buffer\n"
+      "buffer [object ArrayBuffer] Error: stepJsTree amev must be a Buffer | Error: stepJsTree treeBuf must be a Buffer | Error: ammr must be a Buffer | Error: patch must be a Buffer\n"
+      "buffer [object Uint8Array] {status:-16} | {status:-16} | {status:-1} | Error: am_ios_host_apply_patch failed rc=-1\n"
+      "buffer [object DataView] {status:-16} | {status:-16} | {status:-1} | Error: am_ios_host_apply_patch failed rc=-1\n"
+      "token undefined undefined Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless) | Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless)\n"
+      "token number 2 Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless) | Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless)\n"
+      "token bigint -1 Error: commit: pendingToken BigInt not lossless | Error: provideMeasuresJs: pendingToken BigInt not lossless\n"
+      "token bigint 18446744073709551616 Error: commit: pendingToken BigInt not lossless | Error: provideMeasuresJs: pendingToken BigInt not lossless\n"
+      "token bigint 9223372036854775808 -1 | {status:-1}\n"
+      "token bigint 18446744073709551615 -1 | {status:-1}\n"
+      "token bigint 9007199254740993 -1 | {status:-1}\n"
+      "token bigint 0 -1 | {status:-1}\n"
+      "token bigint 3 -1 | {status:-1}\n"
+      "gen  Error: napi_get_value_uint32(env, argv[2], &measure_env_gen)\n"
+      "gen x Error: napi_get_value_uint32(env, argv[2], &measure_env_gen)\n"
+      "gen NaN Error: am_ios_host_apply_patch failed rc=-1\n"
+      "gen -1 Error: am_ios_host_apply_patch failed rc=-15\n"
+      "gen 1.9 Error: am_ios_host_apply_patch failed rc=-1\n"
+      "gen 4294967296 Error: am_ios_host_apply_patch failed rc=-1\n"
+      "patch 0 Error: am_ios_host_apply_patch failed rc=-1\n"
+      "patch 4194304 Error: am_ios_host_apply_patch failed rc=-1\n"
+      "patch 4194305 Error: applyPatch: patch exceeds AM_PATCH_BUF_BYTES\n"
+      "moved -1 Error: am_ios_host_apply_patch failed rc=-1 -1\n"
+      "shared 1 0 2\n"
+      "hosts true Error: am_ios_host_create  0\n"
+      "options undefined TypeError: Cannot convert undefined or null to object\n"
+      "options null TypeError: Cannot convert undefined or null to object\n"
+      "options 5 1\n"
+      "options {} 1\n"
+      "options {hostPolicy:x,hasLazyList:1} 1\n"
+      "options {hostPolicy:-1} 1\n"
+      "options throws RangeError: boom\n"))
+
+  ;; Row renderers that fail or call back.
+  (def- c-rows () -> str
+    (cat
+      "row null -1 then 1\n"
+      "row number -1 then 1\n"
+      "row throws TypeError: row then 1\n"
+      "row bytes -1 then 1\n"
+      "row empty -1 then 1\n"
+      "row junk -1 then 1\n"
+      "row longer -1 then 1\n"
+      "row self -1 then 1\n"
+      "row other -1 then 1\n"
+      "row measures -1 then 1\n"
+      "row releases 2 then -16\n"
+      "row late thrown null then 1\n"
+      "row rejected 2 then -16\n"
+      "row absent -1 -12\n"
+      "row arguments 77/0true 77/1true\n"))
+
+  ;; Each counted call of a create and of a turn failed once. "again" is the same call after that, and "then" the epoch and one more
+  ;; step.
+  (def- c-faults () -> str
+    (cat
+      "fault create 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL)\n"
+      "fault create 2-7 object\n"
+      "fault create 8 Error: am_app_create failed\n"
+      "fault create 9 Error: am_app_register_aot failed\n"
+      "fault create 10 Error: napi_create_external failed\n"
+      "fault create none object\n"
+      "fault step 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again {status:1 then 0 -16\n"
+      "fault step 2 Error: stepJsTree: null handle again {status:1 then 0 -16\n"
+      "fault step 3 Error: stepJsTree amev must be a Buffer again {status:1 then 0 -16\n"
+      "fault step 4 Error: stepJsTree treeBuf must be a Buffer again {status:1 then 0 -16\n"
+      "fault step 5 Error: napi_get_buffer_info(env, argv[1], &ev_data, &ev_len) again {status:1 then 0 -16\n"
+      "fault step 6 Error: napi_get_buffer_info(env, argv[2], &tr_data, &tr_len) again {status:1 then 0 -16\n"
+      "fault step 7 {status:1,pendingToken:2n,round:1,measureEnvGen:1,ammq:70:11056973555521952829} again {status:-16} then 0 -16\n"
+      "fault step 8 Error: napi_create_object(envelope) again {status:1 then 0 -16\n"
+      "fault step 9 Error: napi_create_int64(status) again {status:1 then 0 -16\n"
+      "fault step 10 Error: set envelope.status again {status:1 then 0 -16\n"
+      "fault step 11 Error: napi_create_bigint_uint64(measure pendingToken) again {status:1 then 0 -16\n"
+      "fault step 12 Error: set pendingToken again {status:1 then 0 -16\n"
+      "fault step 13 Error: create round again {status:1 then 0 -16\n"
+      "fault step 14 Error: set round again {status:1 then 0 -16\n"
+      "fault step 15 Error: create measureEnvGen again {status:1 then 0 -16\n"
+      "fault step 16 Error: set measureEnvGen again {status:1 then 0 -16\n"
+      "fault step 17 Error: napi_create_buffer_copy(ammq) again {status:1 then 0 -16\n"
+      "fault step 18 Error: set ammq again {status:1 then 0 -16\n"
+      "fault step none {status:1,pendingToken:2n,round:1,measureEnvGen:1,ammq:70:11056973555521952829} again {status:-16} then 0 -16\n"
+      "fault measure 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again {status:1 then 0 -16\n"
+      "fault measure 2 Error: provideMeasuresJs: null handle again {status:1 then 0 -16\n"
+      "fault measure 3 Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless) again {status:1 then 0 -16\n"
+      "fault measure 4 Error: ammr must be a Buffer again {status:1 then 0 -16\n"
+      "fault measure 5 Error: napi_get_buffer_info(env, argv[2], &data, &len) again {status:1 then 0 -16\n"
+      "fault measure 6-18 {status:-1} again {status:-1} then 0 1\n"
+      "fault measure 19 Error: napi_create_object(envelope) again {status:-1} then 0 1\n"
+      "fault measure 20 Error: napi_create_int64(status) again {status:-1} then 0 1\n"
+      "fault measure 21 Error: set envelope.status again {status:-1} then 0 1\n"
+      "fault measure 22 Error: napi_create_bigint_uint64(measure pendingToken) again {status:-1} then 0 1\n"
+      "fault measure 23 Error: set pendingToken again {status:-1} then 0 1\n"
+      "fault measure 24 Error: create round again {status:-1} then 0 1\n"
+      "fault measure 25 Error: set round again {status:-1} then 0 1\n"
+      "fault measure 26 Error: create measureEnvGen again {status:-1} then 0 1\n"
+      "fault measure 27 Error: set measureEnvGen again {status:-1} then 0 1\n"
+      "fault measure 28 Error: napi_create_buffer_copy(ammq) again {status:-1} then 0 1\n"
+      "fault measure 29 Error: set ammq again {status:-1} then 0 1\n"
+      "fault measure none {status:1,pendingToken:2n,round:1,measureEnvGen:1,ammq:80:17638805907467454712} again {status:-1} then 0 -16\n"
+      "fault patch 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again {status:2 then 0 -16\n"
+      "fault patch 2 Error: provideMeasuresJs: null handle again {status:2 then 0 -16\n"
+      "fault patch 3 Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless) again {status:2 then 0 -16\n"
+      "fault patch 4 Error: ammr must be a Buffer again {status:2 then 0 -16\n"
+      "fault patch 5 Error: napi_get_buffer_info(env, argv[2], &data, &len) again {status:2 then 0 -16\n"
+      "fault patch 6 {status:2,pendingToken:2n,patch:441:12492045532900408726,measureEnvGen:1} again {status:-1} then 0 -16\n"
+      "fault patch 7 Error: napi_create_object(envelope) again {status:-1} then 0 2\n"
+      "fault patch 8 Error: napi_create_int64(status) again {status:-1} then 0 2\n"
+      "fault patch 9 Error: set envelope.status again {status:-1} then 0 2\n"
+      "fault patch 10 Error: napi_create_bigint_uint64(pendingToken) again {status:-1} then 0 2\n"
+      "fault patch 11 Error: set pendingToken again {status:-1} then 0 2\n"
+      "fault patch 12 Error: napi_create_buffer_copy(patch) again {status:-1} then 0 2\n"
+      "fault patch 13 Error: set patch again {status:-1} then 0 2\n"
+      "fault patch 14 Error: create measureEnvGen again {status:-1} then 0 2\n"
+      "fault patch 15 Error: set measureEnvGen again {status:-1} then 0 2\n"
+      "fault patch none {status:2,pendingToken:2n,patch:441:12492045532900408726,measureEnvGen:1} again {status:-1} then 0 -16\n"
+      "fault release 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again undefined then 0 1\n"
+      "fault release 2 Error: releaseHost: null handle again undefined then 0 1\n"
+      "fault release none undefined again undefined then 0 1\n"))
+
+  ;; The other methods, then NULL handles.
+  (def- c-calls () -> str
+    (cat
+      "fault apply 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again 0 then 0 -16\n"
+      "fault apply 2 Error: applyPatch: null handle again 0 then 0 -16\n"
+      "fault apply 3 Error: patch must be a Buffer again 0 then 0 -16\n"
+      "fault apply 4 Error: napi_get_buffer_info(env, argv[1], &data, &len) again 0 then 0 -16\n"
+      "fault apply 5 Error: napi_get_value_uint32(env, argv[2], &measure_env_gen) again 0 then 0 -16\n"
+      "fault apply 6-7 Error: am_ios_host_create again 0 then 0 -16\n"
+      "fault apply 8 Error: napi_create_int64(env, (int64_t)rc, &out) again Error: am_ios_host_apply_patch failed rc=-1 then 0 -16\n"
+      "fault apply none 0 again Error: am_ios_host_apply_patch failed rc=-1 then 0 -16\n"
+      "fault commit 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again 0 then 1 2\n"
+      "fault commit 2 Error: commit: null handle again 0 then 1 2\n"
+      "fault commit 3 Error: napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless) again 0 then 1 2\n"
+      "fault commit 4 Error: napi_create_int64(env, (int64_t)rc, &out) again -1 then 1 2\n"
+      "fault commit none 0 again -1 then 1 2\n"
+      "fault stats 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 2 Error: stats: null handle again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 3 Error: napi_create_object(env, &out) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 4 Error: napi_create_uint32(env, (uint32_t)(stats.state_bytes_copied), &v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 5 Error: napi_set_named_property(env, out, \"stateBytesCopied\", v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 6 Error: napi_create_uint32(env, (uint32_t)(stats.tree_bytes_copied), &v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 7 Error: napi_set_named_property(env, out, \"treeBytesCopied\", v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 8 Error: napi_create_uint32(env, (uint32_t)(stats.frame_arena_peak), &v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 9 Error: napi_set_named_property(env, out, \"frameArenaPeak\", v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 10 Error: napi_create_uint32(env, (uint32_t)(stats.last_patch_bytes), &v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 11 Error: napi_set_named_property(env, out, \"lastPatchBytes\", v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 12 Error: napi_create_uint32(env, (uint32_t)(stats.last_patch_ops), &v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats 13 Error: napi_set_named_property(env, out, \"lastPatchOps\", v) again {stateBytesCopied:0 then 0 1\n"
+      "fault stats none {stateBytesCopied:0,treeBytesCopied:0,frameArenaPeak:0,lastPatchBytes:0,lastPatchOps:0} again {stateBytesCopied:0 then 0 1\n"
+      "fault epoch 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again 0 then 0 1\n"
+      "fault epoch 2 Error: committedViewEpoch: null handle again 0 then 0 1\n"
+      "fault epoch 3 Error: napi_create_uint32(env, am_app_committed_view_epoch(h->app), &v) again 0 then 0 1\n"
+      "fault epoch none 0 again 0 then 0 1\n"
+      "fault frame 1 Error: napi_get_cb_info(env, info, &argc, argv, NULL, NULL) again 0 then 0 1\n"
+      "fault frame 2 Error: committedFrameSeq: null handle again 0 then 0 1\n"
+      "fault frame 3 Error: napi_create_uint32(env, am_app_committed_frame_seq(h->app), &v) again 0 then 0 1\n"
+      "fault frame none 0 again 0 then 0 1\n"
+      "reset Error: am_ios_host_apply_patch failed rc=0 need_reset\n"
+      "reset Error: am_ios_host_apply_patch failed rc=-1 need_reset\n"
+      "nil Error: stepJsTree: null handle\n"
+      "nil Error: provideMeasuresJs: null handle\n"
+      "nil Error: commit: null handle\n"
+      "nil Error: applyPatch: null handle\n"
+      "nil Error: stats: null handle\n"
+      "nil Error: committedViewEpoch: null handle\n"
+      "nil Error: committedFrameSeq: null handle\n"
+      "after nil 0\n"))
+
+  ;; Decoder limits, damaged trees, handle lifetimes and workers.
+  (def- c-trees () -> str
+    (cat
+      "tree bare {status:2 10431842082030883214\n"
+      "tree styled {status:2 5277318987043732697\n"
+      "tree wide64 {status:2 8559291014888627983\n"
+      "tree wide65 {status:2 18149076136920705768\n"
+      "tree wide300 {status:2 15053374244881713677\n"
+      "tree nested {status:-13}{stateBytesCopied:0 110532267070981502\n"
+      "tree chain60 {status:2 17878409962409636463\n"
+      "tree chain255 {status:2 842539404818727088\n"
+      "tree chain256 {status:-1}{stateBytesCopied:0 9399678452796507175\n"
+      "tree chain5000 {status:-1}{stateBytesCopied:0 9399678452796507175\n"
+      "tree props8 {status:2 5843827972078420738\n"
+      "tree props18 {status:-1}{stateBytesCopied:0 9399678452796507175\n"
+      "tree props65 {status:-1}{stateBytesCopied:0 9399678452796507175\n"
+      "tree binds2 {status:2 18444184985959080350\n"
+      "tree binds17 {status:-1}{stateBytesCopied:0 9399678452796507175\n"
+      "tree extra9 {status:-1}{stateBytesCopied:0 9399678452796507175\n"
+      "tree text0 {status:2 1325553793605661048\n"
+      "tree nul {status:2 3186624243829034679\n"
+      "tree lone {status:2 14158210969901851007\n"
+      "tree wide4 {status:2 17357813888668345298\n"
+      "tree text9000 {status:2 11308332575064898239\n"
+      "tree cut 28116552791527960\n"
+      "tree changed 463 16069740586315501532\n"
+      "live AAA\n"
+      "held true 1\n"
+      "dropped AAA\n"
+      "worker return 0 true AAA\n"
+      "worker exit 3 true AAA\n"
+      "worker spin 1 true AAA\n"
+      "worker row 1 true AAA\n"))
+
+  ;; Everything the C addon printed.
+  (def- c-results () -> str (cat (c-surface) (c-arguments) (c-rows) (c-faults) (c-calls) (c-trees)))
+
+  ;; What this addon prints beyond that. A create makes two allocations and a tree with children one.
+  (def- own-results () -> str
+    (cat
+      "own\n"
+      "allocation create 1 Error: OOM\n"
+      "allocation create 2 object\n"
+      "allocation view 1 -1\n"
+      "allocation view 2 1\n"
+      "live AAA\n"
+      "registration 000011121212131313141414151515161616171717181818191 Error: uv_key_create failed | Error: napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props) | undefined\n"
+      "again undefined 9 false {stateBytesCopied:0,treeBytesCopied:0,frameArenaPeak:0,lastPatchBytes:0,lastPatchOps:0} 2\n"
+      "again undefined 9 false {stateBytesCopied:0,treeBytesCopied:0,frameArenaPeak:0,lastPatchBytes:0,lastPatchOps:0} 2\n"
+      "worker alone AAA\n"
+      "registered at once true B\n"))
+
+  ;; What each of the threads that run turns at the same time prints.
+  (def- own-threads () -> str "threads 5420682281682697681 4904 0 3736 1058 76\n")
+
+  ;; The symbols that napi_faults_s.als stands in for, read from its definitions.
+  (def- fault-symbols ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) acc)
+          ((s/starts-with (car lines) "(def fault_")
+           (fault-symbols (cdr lines) (cons (car (s/split-ws (sub (car lines) 11 (len (car lines))))) acc)))
+          (t (fault-symbols (cdr lines) acc))))
+
+  ;; Send the extern-c forms of `line` that name one of `syms` to the stand-in.
+  (def- redirect ((line str) (syms (list str))) -> str
+    (cond ((null syms) line)
+          ((s/ends-with line (cat " \"" (car syms) "\")"))
+           (cat (sub line 0 (- (len line) (+ 2 (len (car syms))))) "fault_" (car syms) "\")"))
+          (t (redirect line (cdr syms)))))
+
+  ;; `lines` with every extern-c redirected.
+  (def- redirect-all ((lines (list str)) (syms (list str)) (acc (list str))) -> str
+    (if (null lines)
+      (string-join (reverse acc) "\n")
+      (redirect-all (cdr lines) syms
+        (cons (if (s/starts-with (car lines) "(extern-c ") (redirect (car lines) syms) (car lines)) acc))))
+
+  ;; The symbols of `syms` that no source calls: each would be a fault the test only seems to plant.
+  (def- unused ((syms (list str)) (text str) (acc (list str))) -> (list str)
+    (cond ((null syms) acc)
+          ((s/contains text (cat " \"fault_" (car syms) "\")")) (unused (cdr syms) text acc))
+          (t (unused (cdr syms) text (cons (car syms) acc)))))
+
+  ;; Damage to the addon that the probe must notice: (what module old new). Each `old` occurs exactly once.
+  (def- damages () -> (list (list str))
+    '(("a sign test on a tagged address" "am_napi_addon" "(if (ptr-null? app)\n" "(if (<= (ptr-addr app) 0)\n")
+      ("a NULL handle that is used" "am_napi_addon" "(if (ptr-null? raw) (progn (throw-error env 0 stats-nil) (return 0)))"
+       "")
+      ("a pending token left behind" "am_napi_addon" "(if (or (= rc 1) (= rc 2)) (abort-turn app token 1))" "")
+      ("a token cut to 64 bits" "am_napi_addon" "(if (= (at argv 0) 0) (progn (throw-error env 0 lossy-token) (return 0)))"
+       "")
+      ("a patch of any size" "am_napi_addon" "(if (u> (load-u64 n 0) 4194304) (progn (throw-error env 0 patch-too-big) (return 0)))"
+       "")
+      ("an app that is never destroyed" "am_napi_addon" "(if (not (ptr-null? app)) (destroy-app app))" "")
+      ("a mock UIKit that is never closed" "am_napi_addon" "(if (not (ptr-null? mock)) (mock-close mock))" "")
+      ("a row callback without a lazy list" "am_napi_addon" "(if (!= lazy 0) (field-put! Vtable row v (leaf-addr js_aot_render_row)))"
+       "(field-put! Vtable row v (leaf-addr js_aot_render_row))")
+      ("an active turn that outlives its call" "am_napi_addon" "(call-leaf unlend)" "")
+      ("a failed key that counts as made" "am_napi_addon" "(progn (static-atomic-store-rel! key-state 0) (return 0))" "(progn)")
+      ("two threads that both make the key" "am_napi_addon" "(if (= (static-atomic-cas! key-state 0 1) 0)" "(if (!= 1 0)")
+      ("a thread that does not wait for the key" "am_napi_addon" "(while (!= (static-atomic-load-acq key-state) 2)"
+       "(while (= (static-atomic-load-acq key-state) 0)")
+      ("a method that JavaScript can replace" "am_napi_addon" "(put-u64! descriptor 40 fun)"
+       "(put-u64! descriptor 40 fun) (put-u32! descriptor 48 1)")
+      ("a reset request that is ignored" "am_napi_addon" "(if (or (!= rc 0) (!= (at reset 0) 0))" "(if (!= rc 0)")
+      ("an image that Node unloads" "link" "" "")
+      ("a failed host that keeps its mock" "am_napi_addon" "(progn (call-leaf release-host h) (return 0))" "(return 0)")
+      ("a row that is no Buffer" "am_napi_addon" "(if (or (!= (is-buffer env res argv) 0) (= (at argv 0) 0)) (return -1))" "")
+      ("a style word from the wrong place" "am_napi_decode" "(load-i32 words 28)" "(load-i32 words 24)")
+      ("a tree of any depth" "am_napi_decode" "(if (= depth 256) (return (values -1 0)))" "")
+      ("children in the wrong order" "am_napi_decode" "(set! left (- (ptr-load-u64 f 8) 1))"
+       "(set! left (ptr-load-u64 f 8))")
+      ("bytes after the tree" "am_napi_decode" "(if (!= pos (len wire)) (return (values -1 0)))" "")))
+
+  ;; Damage to a declaration that the comparison with the C headers must notice, with the place of its header in nb/header-dirs, or -1
+  ;; for one that is always there: (what module old new place).
+  (def- abi-damages () -> (list (list str))
+    '(("two callbacks exchanged in the vtable" "am_napi_addon"
+       "  (view (c-fn ((ctx c-ptr) (state u64) (out (ptr u64 mut))) -> i32))\n  (row (c-fn ((ctx c-ptr) (state u64) (lid i64) (idx i64) (out (ptr u64 mut))) -> i32))"
+       "  (row (c-fn ((ctx c-ptr) (state u64) (lid i64) (idx i64) (out (ptr u64 mut))) -> i32))\n  (view (c-fn ((ctx c-ptr) (state u64) (out (ptr u64 mut))) -> i32))" "-1")
+      ("a vtable field of another width" "am_napi_addon" "(caps u32) (hash u64)" "(caps u64) (hash u64)" "-1")
+      ("a token cut to 32 bits" "am_napi_addon" "(token u64)) -> i32 \"am_app_commit\"" "(token u32)) -> i32 \"am_app_commit\"" "-1")
+      ("a C library call with a result it has not" "am_napi_addon" "-> void \"free\"" "-> i32 \"free\"" "-1")
+      ("a Node call with another result" "am_napi_addon" "-> i32 \"napi_typeof\"" "-> i64 \"napi_typeof\"" "0")
+      ("a registration without exports" "am_napi_register" "(def napi_register_module_v1 ((env c-ptr) (exports c-ptr))"
+       "(def napi_register_module_v1 ((env c-ptr))" "0")
+      ("a wide Node-API version" "am_napi_register" "(def node_api_module_get_api_version_v1 () -> i32"
+       "(def node_api_module_get_api_version_v1 () -> i64" "0")
+      ("a key without room" "am_napi_addon" "(static-buf active-key 8 " "(static-buf active-key 2 " "1")
+      ("a libuv call with another result" "am_napi_addon" "-> u64 \"uv_key_get\"" "-> u32 \"uv_key_get\"" "1")))
+
+  ;; Apply `damage` to `text` when it belongs to module `stem`.
+  (def- apply-damage ((damage (list str)) (stem str) (text str)) -> str
+    (if (or (null damage) (not (equal (cadr damage) stem)))
+      text
+      (let* ((old (nth 2 damage)) (i (string-find text old 0)))
+        (if (or (< i 0) (>= (string-find text old (+ i 1)) 0))
+          (error (cat "napi_addon_test: this damage must match once: " (car damage)))
+          (s/replace-all text old (nth 3 damage))))))
+
+  ;; Compile the redirected modules `stems` into `dir`; returns their objects on `acc`, or nil.
+  (def- probe-objects ((alien str) (target str) (dir str) (syms (list str)) (damage (list str)) (stems (list str))
+                       (text str) (acc (list str))) -> (list str) (!io !exec !fs !fs-ro)
+    (if (null stems)
+      (let ((idle (unused syms text nil)))
+        (if (null idle) acc
+          (progn (print-err (cat "[addon-test] no module calls " (string-join idle " "))) nil)))
+      (let* ((stem (car stems)) (src (cat dir "/" stem ".als")) (obj (cat dir "/" stem ".o"))
+             (body (redirect-all (s/split-lines (apply-damage damage stem (read-file (cat (nb/source-dir) "/" stem ".als")))) syms nil)))
+        (write-file src body)
+        (if (nb/build-object alien target src obj stem)
+          (probe-objects alien target dir syms damage (cdr stems) (cat text body) (cons obj acc))
+          nil))))
+
+  ;; Build the probe addon in `dir`; nil when a step fails.
+  (def- build-probe ((clang str) (alien str) (target str) (dir str) (damage (list str)) (engine (list str)))
+    -> (? str) (!io !exec !fs !fs-ro)
+    (let* ((faults (cat (nb/source-dir) "/napi_faults_s.als"))
+           (obj (cat dir "/napi_faults_s.o"))
+           (lib (cat dir "/probe.node"))
+           (_ (sh/mkdir-p dir))
+           (objs (if (nb/build-object alien target faults obj "napi_faults_s")
+                   (probe-objects alien target dir (fault-symbols (s/split-lines (read-file faults)) nil) damage (nb/sources) ""
+                     (list obj))
+                   nil)))
+      (if (and (not (null objs)) (nb/link clang target lib (append objs engine) (equal (nth 1 damage) "link"))) lib nil)))
+
+  ;; The first line where two texts differ, for the report.
+  (def- first-difference ((want (list str)) (got (list str)) (n i64)) -> str
+    (cond ((and (null want) (null got)) "")
+          ((and (not (null want)) (not (null got)) (equal (car want) (car got))) (first-difference (cdr want) (cdr got) (+ n 1)))
+          (t (cat "line " (str n) "\n  want: " (if (null want) "(end)" (car want)) "\n  got:  " (if (null got) "(end)" (car got))))))
+
+  ;; Run the probe script; returns "" when it prints exactly `want`, and the reason otherwise.
+  (def- run-probe ((node str) (script str) (lib str) (own (list str)) (want str)) -> str (!io !exec)
+    (let ((r (sh/exec-cmd (append (list "timeout" "60" node "--expose-gc" script lib) own) nil)))
+      (cond ((not (equal (at r 1) want))
+             (cat (first-difference (s/split-lines want) (s/split-lines (at r 1)) 1) "\n  exit " (str (at r 0)) " " (at r 2)))
+            ((= (at r 0) 0) "")
+            (t (cat "exit " (str (at r 0)) " " (at r 2))))))
+
+  ;; Report one check; returns its failure count.
+  (def- report ((ok bool) (what str)) -> i64 !io
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") what)) (if ok 0 1)))
+
+  ;; Every damaged addon must build and then fail the comparison with C.
+  (def- damage-loop ((clang str) (node str) (alien str) (target str) (dir str) (script str) (engine (list str))
+                     (left (list (list str))) (acc i64)) -> i64 (!io !exec !fs !fs-ro)
+    (if (null left)
+      acc
+      (let ((lib (build-probe clang alien target dir (car left) engine)))
+        (damage-loop clang node alien target dir script engine (cdr left)
+          (+ acc (report (and (not (null lib)) (not (equal (run-probe node script lib (list "own") (cat (c-results) (own-results))) "")))
+                   (cat "addon probe notices " (car (car left)))))))))
+
+  ;; Write the modules `stems` with `damage` into `dir`.
+  (def- write-damaged ((dir str) (damage (list str)) (stems (list str))) -> i64 (!fs !fs-ro)
+    (if (null stems) 0
+      (progn
+        (write-file (cat dir "/" (car stems) ".als")
+          (apply-damage damage (car stems) (read-file (cat (nb/source-dir) "/" (car stems) ".als"))))
+        (write-damaged dir damage (cdr stems)))))
+
+  ;; Every damaged declaration must fail the comparison with the headers, where the header it needs is installed.
+  (def- abi-loop ((clang str) (alien str) (target str) (dir str) (dirs (vec (? str))) (left (list (list str))) (acc i64))
+    -> i64 (!io !exec !fs !fs-ro)
+    (if (null left)
+      acc
+      (let* ((damage (car left)) (what (cat "addon ABI check notices " (car damage))) (place (s/parse-int-strict (nth 4 damage))))
+        (if (and (>= place 0) (null (at dirs place)))
+          (progn (print (cat "[SKIP] " what ": header not found")) (abi-loop clang alien target dir dirs (cdr left) acc))
+          (progn
+            (sh/mkdir-p dir)
+            (write-damaged dir damage (cons "napi_faults_s" (nb/sources)))
+            (abi-loop clang alien target dir dirs (cdr left)
+              (+ acc (report (not (nb/check-abi nil clang alien target dir dir dirs)) what))))))))
+
+  ;; Compare the addon with the recorded results and check that the comparison can fail. `addon` is the real build, which
+  ;; the threads use, and `engine` the objects both link. Returns the number of failures.
+  (def run-checks ((clang str) (node str) (alien str) (target str) (dir str) (addon str) (engine (list str)))
+    -> i64 (!io !exec !fs !fs-ro)
+    (let* ((script (cat dir "/probe.js"))
+           (_ (sh/mkdir-p dir))
+           (_w (write-file script (cat (js-setup) (js-surface) (js-faults) (js-trees) (js-lifetimes))))
+           (lib (build-probe clang alien target dir nil engine))
+           (why (if (null lib) "the probe did not build" (run-probe node script lib (list "own" addon) (cat (c-results) (own-results) (own-threads))))))
+      (if (equal why "") nil (print-err (cat "[addon-test] " why)))
+      (+ (report (equal why "") "addon results equal those of the C addon, with every call failed once")
+         (damage-loop clang node alien target (cat dir "/damaged") script engine (damages) 0)
+         (abi-loop clang alien target (cat dir "/abi") (nb/header-dirs node) (abi-damages) 0))))
+)

@@ -1,0 +1,318 @@
+;;; bench/touch/napi/napi_build.aln -- Build steps and ABI checks of the Node addon, shared by run_touch_bench.aln and
+;;; napi_addon_test.aln.
+
+(module napi.napi_build
+  (import abi.header_check :as hdr)
+  (import sh :as sh)
+  (import str :as s)
+  (export build-object link source-dir sources check-abi header-dirs)
+
+  ;; Where the addon's sources are.
+  (def source-dir () -> str "bench/touch/napi")
+
+  ;; The addon's Alien-S modules, besides the error messages in napi_leaf_s.als.
+  (def sources () -> (list str)
+    '("am_napi_addon" "am_napi_register" "am_napi_decode"))
+
+  ;; Compile one module. Only the loader entry points stay visible, and only modules with statics may write them.
+  (def build-object ((alien str) (target str) (src str) (obj str) (stem str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd
+               (append (list alien "--alien-s" "--allow-extern-c" "--target" target "-O2" "--verify-ir")
+                       (if (equal stem "am_napi_register") nil (list "--hidden"))
+                       (if (member stem '("am_napi_addon" "napi_faults_s")) (list "--allow-static-mut") nil)
+                       (list "--file" src "--out-obj" obj)) nil)))
+      (if (= (at r 0) 0) t
+        (progn (print-err (cat "[addon] FAILED " src ": " (at r 1) (at r 2))) nil))))
+
+  ;; A shared object. Node supplies its own symbols at load time, which Mach-O must be told. ELF must not unload it: Node does so when
+  ;; the last environment that loaded it ends, and only then does the mock UIKit's thread-exit hook run, in what was the image. Mach-O
+  ;; has no such flag, so on macOS the end of the last worker may still crash, as it did with the C addon.
+  (def- link-flags ((target str) (unload bool)) -> (list str)
+    (cond ((equal target "aarch64-apple-darwin") (list "-bundle" "-undefined" "dynamic_lookup"))
+          (unload (list "-shared"))
+          (t (list "-shared" "-Wl,-z,nodelete"))))
+
+  ;; Link the addon's and the engine's objects into `lib`. `unload` lets Node unload it, for the test that shows why it must not.
+  (def link ((clang str) (target str) (lib str) (objs (list str)) (unload bool)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (cons clang (append (link-flags target unload) (append objs (list "-o" lib)))) nil)))
+      (if (= (at r 0) 0) t (progn (print-err (cat "[addon] FAILED " lib ": " (at r 2))) nil))))
+
+  ;; The records of the engine that the addon reads and writes, as (header name size field...).
+  (def- engine-records () -> (list (list str))
+    '(("ext/touch/core/am_aot_rt.h" "AmPatchEnvelope" "72" "0 | uint64_t pending_token" "12 | uint32_t measure_env_gen"
+       "16 | const uint8_t * patch_bytes" "24 | uint32_t patch_len")
+      ("ext/touch/core/am_aot_rt.h" "AmMeasureEnvelope" "32" "0 | uint64_t pending_token" "8 | uint32_t measure_env_gen"
+       "12 | uint16_t round" "16 | const uint8_t * ammq_bytes" "24 | uint32_t ammq_len")
+      ("ext/touch/core/am_aot_rt.h" "AmAppStats" "32" "0 | uint32_t state_bytes_copied" "4 | uint32_t tree_bytes_copied"
+       "8 | uint32_t frame_arena_peak" "12 | uint32_t last_patch_bytes" "16 | uint32_t last_patch_ops")
+      ("ext/touch/ios/am_ios_reconciler.h" "AMUIKitOps" "136")))
+
+  ;; Each field of the app's vtable: its offset, what the engine's AmAotVTable has there, and what the compiler makes of the Vtable
+  ;; in am_napi_addon.als. AmVal is a uint64_t.
+  (def- vtable-rows () -> (list (list str))
+    '(("0" "uint32_t abi_version" "uint32_t version") ("4" "uint32_t cap_mask" "uint32_t caps")
+      ("8" "uint64_t schema_hash" "uint64_t hash") ("16" "const uint8_t * schema_desc" "void * schema")
+      ("24" "uint32_t schema_desc_len" "uint32_t schema_len")
+      ("32" "int (*)(AmExecCtx *, AmVal *) fn_init" "int32_t (*)(void *, uint64_t *) init")
+      ("40" "int (*)(AmExecCtx *, AmVal, AmVal, AmVal *) fn_update" "int32_t (*)(void *, uint64_t, uint64_t, uint64_t *) update")
+      ("48" "int (*)(AmExecCtx *, AmVal, AmVal *) fn_view" "int32_t (*)(void *, uint64_t, uint64_t *) view")
+      ("56" "int (*)(AmExecCtx *, AmVal, int64_t, int64_t, AmVal *) fn_render_row"
+       "int32_t (*)(void *, uint64_t, int64_t, int64_t, uint64_t *) row")
+      ("64" "int (*)(AmExecCtx *, AmVal, AmVal, AmVal *) fn_migrate" "uint64_t migrate")))
+
+  ;; The layout facts "offset | field" of column `k` of the vtable's rows.
+  (def- vtable-facts ((rows (list (list str))) (k i64)) -> (list str)
+    (if (null rows) nil (cons (cat (car (car rows)) " | " (nth k (car rows))) (vtable-facts (cdr rows) k))))
+
+  ;; Enum constants and macros of the engine.
+  (def- engine-enums () -> (list (pair str i64))
+    '(("AM_OK" . 0) ("AM_ERR_INVALID" . -1) ("AM_STATUS_MEASURE_PENDING" . 1) ("AM_STATUS_PATCH_PENDING" . 2)
+      ("AM_ABORT_VALIDATION" . 1) ("AM_VN_ARG_KIND" . 0) ("AM_VN_ARG_KEY" . 1) ("AM_VN_ARG_PROPS" . 2) ("AM_VN_ARG_BINDS" . 3)
+      ("AM_VN_ARG_CHILDREN" . 4) ("AM_VN_ARG_STYLE" . 5) ("AM_VN_ARG_EXTRA" . 6) ("AM_VN_ARGC_MAX" . 7)))
+  (def- engine-macros () -> (list str)
+    '("#define __SIZEOF_SIZE_T__ 8" "#define __SIZEOF_INT__ 4" "#define AM_PATCH_BUF_BYTES (4U * 1024U * 1024U)"
+      "#define AM_MAX_TREE_DEPTH 256" "#define AM_NIL UINT64_C(1)" "#define AM_VN_STYLE_FIELDS 17"))
+
+  ;; The same for Node-API, and the names of the two functions that Node looks up.
+  (def- node-records ((dir str)) -> (list (list str))
+    (list (list (cat dir "/js_native_api_types.h") "napi_property_descriptor" "64" "0 | const char * utf8name" "8 | napi_value name"
+                "16 | napi_callback method" "24 | napi_callback getter" "32 | napi_callback setter" "40 | napi_value value"
+                "48 | napi_property_attributes attributes" "56 | void * data")))
+  (def- node-enums () -> (list (pair str i64))
+    '(("napi_ok" . 0) ("napi_boolean" . 2) ("napi_number" . 3) ("napi_function" . 7) ("napi_default" . 0)))
+  (def- node-macros () -> (list str)
+    '("#define NAPI_VERSION 8" "#define __SIZEOF_SIZE_T__ 8" "#define NAPI_MODULE_VERSION 1"
+      "#define NAPI_MODULE_INITIALIZER_BASE napi_register_module_v"
+      "#define NODE_API_MODULE_GET_API_VERSION_BASE node_api_module_get_api_version_v"))
+
+  ;; Start of the C functions that each header declares.
+  (def- engine-prefixes () -> (list str)
+    '("am_app_" "am_rt_" "am_ios_host_" "calloc" "malloc" "free" "memcpy" "getenv" "setenv" "sched_yield"))
+  (def- node-prefixes () -> (list str)
+    '("napi_get_" "napi_create_" "napi_throw_" "napi_is_" "napi_typeof" "napi_set_" "napi_call_" "napi_define_"))
+  (def- uv-prefixes () -> (list str) '("uv_"))
+
+  ;; Print a failure when `diag` is set; returns nil.
+  (def- wrong ((diag bool) (what str)) -> bool !io
+    (progn (if diag (print-err (cat "[FAIL] addon ABI: " what)) nil) nil))
+
+  ;; Check each record of `rows` in the compiler's layout dump.
+  (def- records-ok ((diag bool) (layout str) (rows (list (list str)))) -> bool (!io !fs-ro)
+    (cond ((null rows) t)
+          ((hdr/record-ok layout (hdr/record-key (car (car rows)) (cadr (car rows))) (s/parse-int-strict (nth 2 (car rows)))
+             (cddr (cdr (car rows))) (cadr (car rows)) diag)
+           (records-ok diag layout (cdr rows)))
+          (t nil)))
+
+  ;; The value of enum constant `name` in the syntax tree `ast`, or nil. Clang prints a value only where the header gives one, so count
+  ;; from the last one, or from the start of the enum.
+  (def- enum-value ((ast (list str)) (name str) (next i64) (found bool)) -> (? i64)
+    (cond ((null ast) (if found (- next 1) nil))
+          ((s/contains (car ast) "value: Int ")
+           (let* ((line (car ast)) (v (s/parse-int-strict (s/trim (sub line (+ 11 (string-find line "value: Int " 0)) (len line))))))
+             (enum-value (cdr ast) name (if (null v) next (+ v 1)) found)))
+          ((s/contains (car ast) "Decl ")
+           (cond (found (- next 1))
+                 ((s/contains (car ast) "EnumConstantDecl ")
+                  (enum-value (cdr ast) name (+ next 1) (s/contains (car ast) (cat " " name " '"))))
+                 (t (enum-value (cdr ast) name 0 nil))))
+          (t (enum-value (cdr ast) name next found))))
+
+  ;; Check every enum constant of `want`.
+  (def- enums-ok ((diag bool) (ast (list str)) (want (list (pair str i64)))) -> bool !io
+    (cond ((null want) t)
+          ((equal (enum-value ast (car (car want)) 0 nil) (cdr (car want))) (enums-ok diag ast (cdr want)))
+          (t (wrong diag (cat (car (car want)) " is not " (str (cdr (car want))))))))
+
+  ;; How the C ABI passes a C type: "ptr", "void", or a width with its sign. Enums are ints. An unknown type matches nothing.
+  (def- c-class ((ty str)) -> str
+    (cond ((s/contains ty "*") "ptr")
+          ((member ty '("napi_env" "napi_value" "napi_callback_info" "napi_callback" "napi_finalize" "node_api_basic_env"
+                         "node_api_basic_finalize")) "ptr")
+          ((member ty '("int" "int32_t" "napi_status")) "i32")
+          ((member ty '("unsigned int" "uint32_t" "AmAbortReason")) "u32")
+          ((equal ty "int64_t") "i64")
+          ((member ty '("uint64_t" "size_t" "__size_t" "unsigned long" "AmVal")) "u64")
+          ((equal ty "void") "void")
+          (t (cat "unknown " ty))))
+
+  ;; True when an Alien-S type passes as C class `c`. An address may be a u64 there.
+  (def- fits ((ty str) (c str)) -> bool
+    (if (or (equal ty "c-ptr") (s/starts-with ty "(")) (equal c "ptr") (or (equal ty c) (and (equal ty "u64") (equal c "ptr")))))
+
+  ;; Compare parameter types one to one.
+  (def- all-fit ((tys (list str)) (cs (list str))) -> bool
+    (cond ((or (null tys) (null cs)) (and (null tys) (null cs)))
+          ((fits (car tys) (c-class (s/trim (car cs)))) (all-fit (cdr tys) (cdr cs)))
+          (t nil)))
+
+  ;; The quoted type after `name` on the first line of the syntax tree that declares it with `decl`, or "". Clang's own guesses about
+  ;; library functions are marked implicit and don't count.
+  (def- type-of ((ast (list str)) (decl str) (name str)) -> str
+    (cond ((null ast) "")
+          ((and (s/contains (car ast) decl) (s/contains (car ast) (cat " " name " '")) (not (s/contains (car ast) " implicit ")))
+           (let* ((line (car ast)) (a (+ (string-find line (cat " " name " '") 0) (+ 3 (len name)))))
+             (sub line a (string-find line "'" a))))
+          (t (type-of (cdr ast) decl name))))
+
+  ;; Types of an extern-c form's parameters, as text.
+  (def- param-types (params) -> (list str)
+    (if (null params) nil (cons (str (cadr (car params))) (param-types (cdr params)))))
+
+  ;; True when parameters `params` and result `ret` pass as the C function type `ty`, "result (parameter, ...)".
+  (def- signature-ok (params ret (ty str)) -> bool
+    (let ((open (string-find ty "(" 0)) (tys (param-types params)))
+      (if (<= open 0) nil
+        (let ((cs (sub ty (+ open 1) (- (len ty) 1))))
+          (and (fits (str ret) (c-class (s/trim (sub ty 0 open))))
+               (if (equal cs "void") (null tys) (all-fit tys (s/split-str cs ","))))))))
+
+  ;; True when `name` starts with one of `prefixes`.
+  (def- prefixed ((name str) (prefixes (list str))) -> bool
+    (cond ((null prefixes) nil)
+          ((s/starts-with name (car prefixes)) t)
+          (t (prefixed name (cdr prefixes)))))
+
+  ;; The extern-c forms of `lines`, each as its line.
+  (def- extern-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) acc)
+          ((s/starts-with (car lines) "(extern-c ") (extern-lines (cdr lines) (cons (car lines) acc)))
+          (t (extern-lines (cdr lines) acc))))
+
+  ;; The C name that an extern-c line declares.
+  (def- extern-name ((line str)) -> str (nth 5 (car (parse-lisp line))))
+
+  ;; Compare every extern-c line whose symbol starts with one of `prefixes` with the headers.
+  (def- externs-ok ((diag bool) (ast (list str)) (lines (list str)) (prefixes (list str))) -> bool !io
+    (cond ((null lines) t)
+          ((not (prefixed (extern-name (car lines)) prefixes)) (externs-ok diag ast (cdr lines) prefixes))
+          (t (let* ((form (car (parse-lisp (car lines)))) (ty (type-of ast "FunctionDecl " (extern-name (car lines)))))
+               (if (signature-ok (nth 2 form) (nth 4 form) ty)
+                 (externs-ok diag ast (cdr lines) prefixes)
+                 (wrong diag (cat (car lines) " but C has " (if (equal ty "") "no such function" ty))))))))
+
+  ;; The C names in `lines` that start with none of `prefixes`, each once.
+  (def- uncovered ((lines (list str)) (prefixes (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) acc)
+          ((or (prefixed (extern-name (car lines)) prefixes) (member (extern-name (car lines)) acc)) (uncovered (cdr lines) prefixes acc))
+          (t (uncovered (cdr lines) prefixes (cons (extern-name (car lines)) acc)))))
+
+  ;; The lines of the modules `stems` in `src`.
+  (def- source-lines ((src str) (stems (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null stems) acc
+      (source-lines src (cdr stems) (append (s/split-lines (read-file (cat src "/" (car stems) ".als"))) acc))))
+
+  ;; What Clang says about the shared C adapter with the headers of `flags`: (layouts macros tree-lines), or nil.
+  (def- facts ((cc str) (flags (list str))) -> (? (vec str)) (!io !exec !fs-ro)
+    (let ((c (hdr/compiler cc)))
+      (if (equal c "") nil
+        (let ((v (vec (hdr/dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"))
+                      (hdr/dump c flags (list "-dM" "-E")) (hdr/dump c flags (list "-Xclang" "-ast-dump" "-fsyntax-only")))))
+          (if (or (equal (at v 0) "") (equal (at v 1) "") (equal (at v 2) "")) nil v)))))
+
+  ;; Have the compiler write the records of am_napi_addon.als as a C header.
+  (def- emit-vtable ((alien str) (target str) (src str) (work str)) -> bool (!io !exec)
+    (= (at (sh/exec-cmd (list alien "--alien-s" "--allow-extern-c" "--hidden" "--allow-static-mut" "--target" target "-O2"
+                          "--emit-struct-defs" "--emit-header" (cat work "/napi_vtable.h") "--file" (cat src "/am_napi_addon.als")
+                          "--out-obj" (cat work "/napi_vtable.o")) nil) 0) 0))
+
+  ;; Check the engine's side, and the vtable from both sides. `lines` are the extern-c forms of the sources.
+  (def- engine-ok ((diag bool) (cc str) (alien str) (target str) (src str) (work str) (lines (list str))) -> bool (!io !exec !fs-ro)
+    (if (not (emit-vtable alien target src work))
+      (wrong diag "the compiler writes no header for am_napi_addon.als")
+      (let ((v (facts cc (list "-DAM_TEST_WITH_IOS" "-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "string.h"
+                               "-include" "sched.h" "-include" (cat work "/napi_vtable.h")))))
+        (if (null v) nil
+          (let ((ast (s/split-lines (at v 2))))
+            (and (records-ok diag (at v 0) (engine-records))
+                 (records-ok diag (at v 0)
+                   (list (append (list "ext/touch/core/am_aot_rt.h" "AmAotVTable" "72") (vtable-facts (vtable-rows) 1))))
+                 (hdr/record-ok (at v 0) "struct vtable\n" 72 (vtable-facts (vtable-rows) 2) "Vtable in am_napi_addon.als" diag)
+                 (hdr/macros-ok (at v 1) (engine-macros) diag) (enums-ok diag ast (engine-enums))
+                 (externs-ok diag ast lines (engine-prefixes))))))))
+
+  ;; True when the definition of `name` in `forms` has the C function pointer type `ty`, "result (*)(parameter, ...)".
+  (def- entry-ok ((diag bool) forms (name str) (ty str)) -> bool !io
+    (cond ((null forms) (wrong diag (cat name " is not defined")))
+          ((and (pairp (car forms)) (equal (str (cadr (car forms))) name))
+           (if (signature-ok (nth 2 (car forms)) (nth 4 (car forms)) (s/replace-all ty "(*)" ""))
+             t
+             (wrong diag (cat name " does not have the type " (if (equal ty "") "that this Node-API declares" ty)))))
+          (t (entry-ok diag (cdr forms) name ty))))
+
+  ;; Compare with the Node headers in `dir`, the two functions that Node looks up included.
+  (def- node-ok ((diag bool) (cc str) (src str) (dir str) (lines (list str))) -> bool (!io !exec !fs-ro)
+    (let ((v (facts cc (list "-DAM_TEST_ONLY_ANIM" "-include" (cat dir "/node_api.h")))))
+      (if (null v) nil
+        (let ((ast (s/split-lines (at v 2))) (forms (parse-lisp (read-file (cat src "/am_napi_register.als")))))
+          (and (records-ok diag (at v 0) (node-records dir)) (hdr/macros-ok (at v 1) (node-macros) diag)
+               (enums-ok diag ast (node-enums)) (externs-ok diag ast lines (node-prefixes))
+               (entry-ok diag forms "napi_register_module_v1" (type-of ast "TypedefDecl " "napi_addon_register_func"))
+               (entry-ok diag forms "node_api_module_get_api_version_v1"
+                 (type-of ast "TypedefDecl " "node_api_addon_get_api_version_func")))))))
+
+  ;; The bytes of a uv_key_t: its size when it is an integer, as on every POSIX target, or 0.
+  (def- key-bytes ((ast (list str)) (macros str)) -> i64 !io
+    (cond ((null ast) 0)
+          ((and (s/contains (car ast) "TypedefDecl ") (s/contains (car ast) " uv_key_t '"))
+           (cond ((or (s/ends-with (car ast) "'unsigned int'") (s/ends-with (car ast) "'int'")) 4)
+                 ((and (s/ends-with (car ast) "'unsigned long'") (hdr/macros-ok macros (list "#define __SIZEOF_LONG__ 8") nil)) 8)
+                 (t 0)))
+          (t (key-bytes (cdr ast) macros))))
+
+  ;; The bytes that the addon keeps for its key.
+  (def- key-room ((lines (list str))) -> i64
+    (cond ((null lines) 0)
+          ((s/starts-with (car lines) "(static-buf active-key ") (nth 2 (car (parse-lisp (car lines)))))
+          (t (key-room (cdr lines)))))
+
+  ;; Compare with the uv.h in `dir`.
+  (def- uv-ok ((diag bool) (cc str) (src str) (dir str) (lines (list str))) -> bool (!io !exec !fs-ro)
+    (let ((v (facts cc (list "-DAM_TEST_ONLY_ANIM" "-D_GNU_SOURCE" "-I" dir "-include" (cat dir "/uv.h")))))
+      (if (null v) nil
+        (let* ((ast (s/split-lines (at v 2))) (n (key-bytes ast (at v 1))))
+          (if (or (= n 0) (< (key-room (source-lines src (list "am_napi_addon") nil)) n))
+            (wrong diag (cat "active-key has no room for a uv_key_t of " (str n) " bytes"))
+            (externs-ok diag ast lines (uv-prefixes)))))))
+
+  ;; The first directory of `dirs`, or directory above one, that has `file`; or nil.
+  (def- find-header ((file str) (dirs (list str))) -> (? str) !fs-ro
+    (cond ((null dirs) nil)
+          ((sh/file-p (cat (car dirs) "/" file)) (car dirs))
+          ((sh/file-p (cat (car dirs) "/../" file)) (cat (car dirs) "/.."))
+          (t (find-header file (cdr dirs)))))
+
+  ;; Where node_api.h and uv.h are, as (node uv), each nil when it is not installed. NODE_INCLUDE_DIR names Node's directory.
+  (def header-dirs ((node str)) -> (vec (? str)) (!exec !fs-ro)
+    (let* ((custom (sh/getenv "NODE_INCLUDE_DIR"))
+           (r (sh/exec-cmd (list node "-p" "process.config.variables.node_prefix || ''") nil))
+           (dirs (if (null custom)
+                   (list (cat (s/trim (at r 1)) "/include/node") "/usr/include/node" "/usr/local/include/node")
+                   (list custom))))
+      (vec (find-header "node_api.h" dirs) (find-header "uv.h" dirs))))
+
+  ;; Report the result of one header.
+  (def- say-header ((diag bool) (dir (? str)) (what str)) -> bool !io
+    (progn
+      (if (not diag) nil
+        (print (if (null dir) (cat "[SKIP] addon ABI: " what " not found, its declarations are not checked")
+                 (cat "[PASS] addon ABI: matches " what " in " dir))))
+      t))
+
+  ;; Compare the sources in `src` with the C headers: the engine's and the C library's always, Node's and libuv's where `dirs` has
+  ;; them. `work` is a scratch directory. Prints what it checked and what no header declares, when `diag` is set.
+  (def check-abi ((diag bool) (cc str) (alien str) (target str) (src str) (work str) (dirs (vec (? str)))) -> bool (!io !exec !fs-ro)
+    (let ((lines (extern-lines (source-lines src (cons "napi_faults_s" (sources)) nil) nil)) (nd (at dirs 0)) (ud (at dirs 1)))
+      (and (engine-ok diag cc alien target src work lines)
+           (or (null nd) (node-ok diag cc src nd lines))
+           (say-header diag nd "node_api.h")
+           (or (null ud) (uv-ok diag cc src ud lines))
+           (say-header diag ud "uv.h")
+           (progn
+             (if diag
+               (print (cat "[NOTE] addon ABI: no C header declares "
+                        (string-join (uncovered lines (append (engine-prefixes) (append (node-prefixes) (uv-prefixes))) nil) ", ")
+                        "; only running them tests these"))
+               nil)
+             t))))
+)
