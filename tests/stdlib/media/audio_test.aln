@@ -13,7 +13,7 @@
 (import audio.facade :only (test-facade-convert test-inspect-long test-facade-dsp test-mixdown-wide-lanes
   test-lpc-bounds))
 (import audio.flac_frames :only (test-flac-deep-frames test-flac-fixed-orders test-flac-adversarial-extremes
-  test-flac-uniform-blocksizes test-flac-large-plus-short-tail))
+  test-flac-uniform-blocksizes test-flac-large-plus-short-tail test-flac-rice-q-bounds))
 (import audio.flac_parallel :only (test-flac-par-parity test-flac-par-false-sync-and-errors
   test-flac-par-batch-and-nested test-flac-par-forged-total-and-mutants))
 
@@ -37,6 +37,7 @@
     ((not (test-flac-adversarial-extremes)) "FAIL: test-flac-adversarial-extremes")
     ((not (test-flac-uniform-blocksizes)) "FAIL: test-flac-uniform-blocksizes")
     ((not (test-flac-large-plus-short-tail)) "FAIL: test-flac-large-plus-short-tail")
+    ((not (test-flac-rice-q-bounds)) "FAIL: test-flac-rice-q-bounds")
     ((not (test-flac-par-parity)) "FAIL: test-flac-par-parity")
     ((not (test-flac-par-false-sync-and-errors)) "FAIL: test-flac-par-false-sync-and-errors")
     ((not (test-flac-par-batch-and-nested)) "FAIL: test-flac-par-batch-and-nested")

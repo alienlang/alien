@@ -2,7 +2,7 @@
 
 (module audio.flac_frames
   (export test-flac-deep-frames test-flac-fixed-orders test-flac-adversarial-extremes test-flac-uniform-blocksizes
-    test-flac-large-plus-short-tail)
+    test-flac-large-plus-short-tail test-flac-rice-q-bounds)
   (import audio.flac_frames_mods.deep_blocksizes :as db)
   (import audio.flac_frames_mods.fixed_extremes :as fe)
 
@@ -20,4 +20,7 @@
   (def test-flac-uniform-blocksizes () -> bool (db/test-flac-uniform-blocksizes))
 
   ;; Regression for mixed >4096 and <=4096 stereo blocksizes (4608 + 1000-sample tail, MD5, no-MD5, and 4-thread decode).
-  (def test-flac-large-plus-short-tail () -> bool (db/test-flac-large-plus-short-tail)))
+  (def test-flac-large-plus-short-tail () -> bool (db/test-flac-large-plus-short-tail))
+
+  ;; Rice residuals at the legal unary bound for k = 25, 26, 27 at every alignment, plus level 5 noise roundtrips.
+  (def test-flac-rice-q-bounds () -> bool (fe/test-flac-rice-q-bounds)))

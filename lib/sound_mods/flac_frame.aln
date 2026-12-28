@@ -146,11 +146,9 @@
         (t (res/Ok (make-framerec (framerec-offset h) (framerec-hlen h) e bs (framerec-assign h) (framerec-bps h)
                                   (framerec-sample h)))))))
 
-  ;; Offset just past the CRC-16 of the open frame h (end -1) where its subframes end, or -2 when they do not decode. Only a frame boundary there is real once the sync scan passes the decoder limits.
+  ;; Offset just past the CRC-16 of open frame h (end -1) from its subframe structure, or -2. A boundary there is real once the sync scan passes the decoder limits.
   (def- bit-end ((sc Scan) (h FrameRec)) -> i64
-    (match (decode-open (scan-src sc) h (scan-channels sc) (lz-table))
-      ((DOk v) (i64-vec-ref v (fx- (len v) 1)))
-      ((DErr _) -2)))
+    (walk-end (scan-src sc) h (scan-channels sc) (lz-table) (fx* 8 (fx- (len (scan-src sc)) 2))))
 
   ;; True when the subframes of every closed frame of fs (newest first) end exactly at its CRC-16 (walk-end: the
   ;; structure only, so the check costs the frames' bits, not their samples): a frame accepted below the limits can
@@ -300,6 +298,17 @@
       (let ((t12 (rd (walk-src wk) b 12)))
         (if (fx= t12 0) (unary wk (fx+ b 12)) (fx+ b (fx+ (u8-vec-ref (walk-lz wk) t12) 1))))))
 
+  ;; Bit offset just past the 1 ending the unary run at bit, or -2 when zeros pass max-q or bit reaches end-bit. Steps 56 bits at a time as rice-one-slow does, trusting only c < 56.
+  (def- walk-unary-bounded ((s str) (lz u8-vec) (bit i64) (end-bit i64) (max-q i64) (q i64)) -> i64
+    (cond
+      ((or (fx>= bit end-bit) (fx> q max-q)) -2)
+      (t
+       (let ((c (rd-clz-at s bit)))
+         (if (fx>= c 56)
+           (if (fx> (fx+ bit 56) end-bit) -2 (walk-unary-bounded s lz (fx+ bit 56) end-bit max-q (fx+ q 56)))
+           (let ((q2 (fx+ q c)))
+             (if (fx> q2 max-q) -2 (fx+ bit (fx+ c 1)))))))))
+
   ;; Offset just past the CRC-16 where the subframes of frame fr end, from their structure alone (subframe types,
   ;; wasted bits, side-channel widths, LPC headers, residual partitions and Rice codes): no sample is decoded or
   ;; stored, so the cost follows the frame's bits, not its block size. -2 on a framing error or past bit lim.
@@ -312,7 +321,7 @@
       ((or (fx< b 0) (fx> b (walk-lim wk))) -2)
       ((fx>= ch (walk-nch wk)) (if (fx= (rd (walk-src wk) b (fxand (fx- 8 (fxand b 7)) 7)) 0) (fx+ (fxshr (fx+ b 7) 3) 2) -2))
       (t (let* ((s (walk-src wk)) (fr (walk-fr wk)) (h (rd s b 8))
-                (u (if (fx= (fxand h 1) 1) (unary wk (fx+ b 8)) (fx+ b 8)))
+                (u (if (fx= (fxand h 1) 1) (walk-unary-bounded s (walk-lz wk) (fx+ b 8) (walk-lim wk) 32 0) (fx+ b 8)))
                 (w (fx- u (fx+ b 8))) (ty (fxshr h 1)) (a (framerec-assign fr)) (bs (framerec-bs fr))
                 (side (or (and (fx= a 8) (fx= ch 1)) (and (fx= a 9) (fx= ch 0)) (and (fx= a 10) (fx= ch 1))))
                 (sb (fx- (fx+ (framerec-bps fr) (if side 1 0)) w))
@@ -344,11 +353,13 @@
              (walk-part wk pb np psize order (fx+ p 1) (fx+ (fx+ b (fx+ pb 5)) (fx* cnt (rd (walk-src wk) (fx+ b pb) 5))))
              (walk-part wk pb np psize order (fx+ p 1) (walk-rice wk k cnt (fx+ b pb))))))))
 
-  ;; Skips the left Rice codes (parameter k) of one partition from bit b, returning the ending bit offset or -2.
+  ;; Skips the left Rice codes (parameter k) of one partition from bit b, returning the ending bit offset or -2. Each unary run is bounded by qmax = (2^32 - 1) >> k, as in rice-one-slow.
   (def- walk-rice ((wk Walk) (k i64) (left i64) (b i64)) -> i64
-    (if (fx<= left 0) b
-      (let ((u (unary wk b)))
-        (if (fx< u 0) -2 (walk-rice wk k (fx- left 1) (fx+ u k))))))
+    (cond
+      ((fx<= left 0) b)
+      (t
+       (let ((u (walk-unary-bounded (walk-src wk) (walk-lz wk) b (walk-lim wk) (fxshr 4294967295 k) 0)))
+         (if (fx< u 0) -2 (walk-rice wk k (fx- left 1) (fx+ u k)))))))
 
   ;; Contiguous L1 leaf passes over a single-channel scratch buffer (stride 1)
 
@@ -1486,46 +1497,31 @@
                       (i64-vec-make (rice-buf-len cap has-luts (fx= channels 2)) 0)
                       (i64-vec-make (if (fx= channels 2) (rice-buf-len cap has-luts nil) 0) 0) cap)))))
 
-  ;; Decodes one open frame fr (end -1) with leading-zero table lz: its bs * channels lanes plus one extra lane
-  ;; holding the offset just past its CRC-16, which the caller verifies. Rejects truncated or structurally invalid
-  ;; open frames before allocating the sample buffer.
-  (def- decode-open ((s str) (fr FrameRec) (channels i64) (lz u8-vec)) -> Dres
-    (let* ((min-end (fx+ (framerec-offset fr) (min-frame-bytes (framerec-hlen fr) channels (framerec-bps fr))))
-           (n (fx+ (fx* (framerec-bs fr) channels) 1))
-           (cap (let ((m (framerec-bs fr))) (if (fx<= m 4608) 4620 (fx+ m 12)))))
-      (cond
-        ((fx> min-end (len s)) (DErr "flac: truncated frame"))
-        ((and (fx> n 4096) (fx< (walk-end s fr channels lz (fx* 8 (fx- (len s) 2))) 0))
-         (DErr "flac: malformed subframe"))
-        (t (run-frames (make-dctx s channels (framerec-sample fr) (vec)) (list fr) (i64-vec-make n 0) n
-                       (i64-vec-make (if (fx= channels 2) (fx+ (fx* 2 cap) 2) cap) 0)
-                       (i64-vec-make (if (fx= channels 2) cap 0) 0) cap)))))
-
-  ;; Next step of scan-seq: decodes the frame at off with its end unknown, verifies the CRC-16 where its
-  ;; subframes end and continues from there; max-frames bounds the samples per channel (and so the work), and a frame
-  ;; past it fails with msg.
+  ;; Next step of scan-seq: checks the minimum frame size, walks the frame at off for its end, verifies the CRC-16 there, and continues. A frame past max-frames fails with msg.
   (def- seq-loop ((sc Scan) (lz u8-vec) (off i64) (idx i64) (sample i64) (strat i64) (first-bs i64) (max-frames i64)
                   (msg str) (acc (list FrameRec))) -> (res/Result (list FrameRec) str)
-    (if (fx>= off (scan-end sc)) (res/Ok (reverse acc))
+    (if (fx>= off (scan-end sc))
+      (res/Ok (reverse acc))
       (match (candidate sc off strat idx sample)
         ((res/Err e) (res/Err e))
         ((res/Ok h)
-         (if (fx> (fx+ sample (framerec-bs h)) max-frames) (res/Err msg)
-           (match (decode-open (scan-src sc) h (scan-channels sc) lz)
-             ((DErr e) (res/Err e))
-             ((DOk v)
-              (let* ((s (scan-src sc)) (e (i64-vec-ref v (fx- (len v) 1))))
-                (cond
-                  ((fx> e (scan-end sc)) (res/Err "flac: truncated frame"))
-                  ((not (fx= (fc/crc16-update16 (scan-tb16 sc) 0 s off (fx- e 2)) (bytes-u16be-at s (fx- e 2)))) (res/Err "flac: frame CRC-16 mismatch"))
-                  (t (match (close-frame sc h e first-bs strat (fx>= e (scan-end sc)))
-                       ((res/Err x) (res/Err x))
-                       ((res/Ok f) (seq-loop sc lz e (fx+ idx 1) (fx+ sample (framerec-bs h)) strat first-bs max-frames msg
-                                             (cons f acc))))))))))))))
+          (if (fx> (fx+ sample (framerec-bs h)) max-frames)
+            (res/Err msg)
+            (let* ((s (scan-src sc))
+                   (min-e (fx+ (framerec-offset h) (min-frame-bytes (framerec-hlen h) (scan-channels sc) (framerec-bps h)))))
+              (if (fx> min-e (len s)) (res/Err "flac: truncated frame")
+                (let ((e (walk-end s h (scan-channels sc) lz (fx* 8 (fx- (len s) 2)))))
+                  (cond
+                    ((fx< e 0) (res/Err "flac: malformed subframe"))
+                    ((fx> e (scan-end sc)) (res/Err "flac: truncated frame"))
+                    ((not (fx= (fc/crc16-update16 (scan-tb16 sc) 0 s off (fx- e 2)) (bytes-u16be-at s (fx- e 2)))) (res/Err "flac: frame CRC-16 mismatch"))
+                    (t (match (close-frame sc h e first-bs strat (fx>= e (scan-end sc)))
+                         ((res/Err x) (res/Err x))
+                         ((res/Ok f) (seq-loop sc lz e (fx+ idx 1) (fx+ sample (framerec-bs h)) strat first-bs max-frames msg
+                                               (cons f acc))))))))))))))
 
   ;; Bitstream-driven frame walk over s[off .. end), for streams the sync search splits wrongly (a payload can
-  ;; embed a valid frame header preceded by a matching CRC-16): every frame is decoded with its end unknown and
-  ;; the next frame must start right after its CRC-16. Returns the same records as scan-frames.
+  ;; embed a valid frame header preceded by a matching CRC-16): each frame is walked for its end, its CRC-16 is checked, and the next frame starts right after it. Validates structure and CRC-16 only; the callers attempt and attempt-par in lib/sound_mods/flac.aln decode and validate every sample afterwards. Returns the same records as scan-frames.
   (def scan-seq ((s str) (off i64) (end i64) (rate i64) (channels i64) (bits i64) (min-block i64) (max-block i64)
                  (max-frames i64)) -> (res/Result (list FrameRec) str)
     (let ((sc (make-scan s end rate channels bits min-block max-block (fc/crc8-table) (fc/crc16-table16))))
