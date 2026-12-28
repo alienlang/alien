@@ -1,0 +1,411 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_abi.aln -- Memory access and struct codec core for the C ABI of libalien_ml_rt.so.
+;;;
+;;; The C callers of this library pass structs by pointer. This module turns such memory into typed Alien
+;;; values and back. Four modules build on it:
+;;;   cuda_ffi_abi_status -- RT_FFI_* and RT_DW_* codes, and every mapping from an error to a code
+;;;   cuda_ffi_abi_tensor -- tensor views, legacy DLPack, plan buffers and counters
+;;;   cuda_ffi_abi_ops    -- options and descriptors of the typed optimizer, SwishLN, WGMMA and FP8 calls
+;;;   cuda_ffi_abi_dw     -- the ALDW stream structs of ext/ml/rt_ffi_api.h and ext/ml/rt_dw_stream.h
+;;;
+;;; Memory. AbiMemOps has two operations, a load and a store of one byte span. AbiFfi binds them to real
+;;; addresses (!ffi) and AbiBytes to a byte string (pure), so a test runs the same codec without a C heap.
+;;; A struct crosses the boundary in one load or one store, and everything between is pure.
+;;;
+;;; Alignment of addresses. A load or store copies bytes, so it accepts a struct at any address, aligned or not.
+;;; C does not check the alignment of its struct pointers either, but it dereferences them, and a misaligned one is
+;;; undefined behavior there. So an address that goes on to C must have the alignment of the AbiLayout. Tensor data
+;;; addresses inside the structs are different: C refuses a misaligned one, and so do the checks here.
+;;;
+;;; Layout. A struct has one field spec: C name, kind and offset, written out. The spec is a private macro
+;;; that takes the name of the macro to expand with, so the decoder, the encoder and the layout table cannot
+;;; disagree. The expansion fails when an offset, the size or the alignment is not what the natural alignment
+;;; rule gives, which is the rule of both the SysV x86-64 ABI and the AArch64 ABI of Darwin for these types.
+;;;
+;;; Values. Every field is an exact int: a 64-bit pointer or handle never passes through a 61-bit fixnum.
+;;; An f32 field is its 32-bit pattern, because widening to f64 quiets a signaling NaN. Use f32-bits->f64
+;;; and f64->f32-bits to compute with one. The encoder writes padding as zero. An encoder and a check-X both refuse
+;;; a field that does not fit its C type. A decoder takes exactly the bytes of its struct, and raises for any other
+;;; length, because only a bug in the caller can cause one.
+
+(module cuda_ffi_abi
+  (export AbiMemOps mem-load mem-store
+          AbiBytes make-AbiBytes AbiBytes-p AbiBytes-base AbiBytes-bytes AbiFfi make-AbiFfi AbiFfi-p
+          AbiErr make-AbiErr AbiErr-p AbiErr-status AbiErr-text
+          AbiField make-AbiField AbiField-name AbiField-kind AbiField-offset AbiField-size
+          AbiLayout make-AbiLayout AbiLayout-name AbiLayout-size AbiLayout-align AbiLayout-fields
+          AbiPart make-AbiPart
+          abi-decode abi-encode abi-layout abi-ranged abi-misfit abi-fits? abi-range-err abi-err-of abi-size-error
+          abi-i32-at abi-scalar abi-pack
+          abi-fail abi-any abi-load abi-store abi-read abi-write
+          abi-words-of abi-of-words abi-read-words abi-write-words abi-read-word abi-write-word
+          i64-max u64-end f32-finite? f32-nonneg? f32-positive?)
+  (import result :only (Result Ok Err))
+
+  ;; ---- Memory ----
+
+  ;; Loads n bytes at address p, or stores a byte string there and returns the memory that holds it.
+  (trait (AbiMemOps m !e)
+    (mem-load ((mem m) (p int) (n i64)) -> str !e)
+    (mem-store ((mem m) (p int) (b str)) -> m !e))
+
+  ;; A pure memory: bytes is the content of the addresses from base on.
+  (struct AbiBytes (base int) (bytes str))
+
+  ;; The address space of this process.
+  (struct AbiFfi)
+
+  ;; Offset of the n bytes at p inside a pure memory. Raises when a byte lies outside.
+  (def- bytes-offset ((mem AbiBytes) (p int) (n i64)) -> i64
+    (let ((o (- p (AbiBytes-base mem))))
+      (if (and (fixnump o) (>= o 0) (>= n 0) (<= (+ o n) (len (AbiBytes-bytes mem))))
+        o
+        (error (cat "abi: access to " (str n) " bytes at " (str p) " is outside the byte memory")))))
+
+  (impl (AbiMemOps AbiBytes)
+    ;; Copies the span out of the byte string.
+    (def mem-load ((mem AbiBytes) (p int) (n i64)) -> str
+      (let ((o (bytes-offset mem p n))) (sub (AbiBytes-bytes mem) o (+ o n))))
+    ;; Rebuilds the byte string around the new span.
+    (def mem-store ((mem AbiBytes) (p int) (b str)) -> AbiBytes
+      (let ((o (bytes-offset mem p (len b))) (old (AbiBytes-bytes mem)))
+        (make-AbiBytes (AbiBytes-base mem) (cat (sub old 0 o) b (sub old (+ o (len b)) (len old)))))))
+
+  (impl (AbiMemOps AbiFfi !ffi)
+    ;; Reads C memory. The caller vouches that the span is mapped, as for every C pointer argument.
+    (def mem-load ((_mem AbiFfi) (p int) (n i64)) -> str !ffi (ffi-read-str p n))
+    ;; Writes C memory in place.
+    (def mem-store ((mem AbiFfi) (p int) (b str)) -> AbiFfi !ffi
+      (progn (ffi-write-bytes p (len b) b) mem)))
+
+  ;; ---- Errors ----
+
+  ;; A refusal: the code that the C entry point returns, and the text that alien_ml_ffi_last_error reports.
+  ;; The code is RT_DW_* for the rt_dw_* functions and RT_FFI_* for all others.
+  (struct AbiErr (status i64) (text str))
+
+  ;; Builds a refusal.
+  (def (abi-fail a) ((status i64) (text str)) -> (Result a AbiErr) (Err (make-AbiErr status text)))
+
+  ;; ---- Layout tables ----
+
+  ;; One field: its C name, kind, byte offset and byte size.
+  (struct AbiField (name str) (kind str) (offset i64) (size i64))
+
+  ;; One C struct: name, sizeof, alignment and fields in declaration order.
+  (struct AbiLayout (name str) (size i64) (align i64) (fields (list AbiField)))
+
+  ;; ---- Field spec expansion ----
+  ;; A field is (c-name kind offset). A scalar kind is u8, u16, u32, i32, f32, u64, i64, f64, size or ptr.
+  ;; (via decoder encoder align size) is a nested struct or an array with a codec of its own.
+
+  ;; Byte size of a scalar kind.
+  (def- scalar-size (k)
+    (case k
+      (u8 1) (u16 2) ((u32 i32 f32) 4) ((u64 i64 f64 size ptr) 8)
+      (t (error (cat "abi: unknown field kind " (format-sexp k))))))
+
+  ;; Byte size of field f.
+  (def- field-size (f) (let ((k (nth 1 f))) (if (pairp k) (nth 4 k) (scalar-size k))))
+
+  ;; Alignment of field f.
+  (def- field-align (f) (let ((k (nth 1 f))) (if (pairp k) (nth 3 k) (scalar-size k))))
+
+  ;; Smallest multiple of a at or above n.
+  (def- align-up (n a) (* a (/ (+ n (- a 1)) a)))
+
+  ;; Raises unless size, align and all offsets follow from the kinds by natural alignment.
+  (def- check-natural (name size align fs end most)
+    (cond
+      ((null fs)
+       (if (and (= align most) (= size (align-up end most)))
+         t
+         (error (cat "abi: " name " has size " (str (align-up end most)) " and alignment " (str most)))))
+      ((not (= (nth 2 (car fs)) (align-up end (field-align (car fs)))))
+       (error (cat "abi: " name "." (car (car fs)) " belongs at offset "
+                   (str (align-up end (field-align (car fs)))))))
+      (t (check-natural name size align (cdr fs) (+ (nth 2 (car fs)) (field-size (car fs)))
+                        (if (> (field-align (car fs)) most) (field-align (car fs)) most)))))
+
+  ;; Accessor symbol of struct s for C field c, such as RtFfiWgmmaJaggedAttnDesc-h-kv for H_kv.
+  (def- accessor (s c) (sym (cat (str s) "-" (hyphens (bytes-ascii-downcase c) 0 ""))))
+
+  ;; Constructor symbol of struct s, a name that the module system qualified as module/struct.
+  (def- constructor (s)
+    (let* ((q (str s)) (i (+ 1 (bytes-find-byte q 0 47)))) (sym (cat (sub q 0 i) "make-" (sub q i (len q))))))
+
+  ;; Copy of s with every underscore replaced by a hyphen.
+  (def- hyphens (s i acc)
+    (if (= i (len s))
+      acc
+      (hyphens s (+ i 1) (cat acc (if (= (byte s i) 95) "-" (sub s i (+ i 1)))))))
+
+  ;; Expression that reads field f from the byte string expression b.
+  (def- load-form (f b)
+    (let ((k (nth 1 f)) (o (nth 2 f)))
+      (if (pairp k)
+        (list (nth 1 k) (list 'sub b o (+ o (nth 4 k))))
+        (case k
+          (u8 (list 'byte b o))
+          (u16 (list 'bytes-u16-at b o))
+          ((u32 f32) (list 'bytes-u32-at b o))
+          (i32 `(abi-i32-at ,b ,o))
+          (i64 (list 'bytes-i64-at b o))
+          (t (list 'bytes-u64-at b o))))))
+
+  ;; Expressions that read all fields.
+  (def- load-forms (fs b) (if (null fs) nil (cons (load-form (car fs) b) (load-forms (cdr fs) b))))
+
+  ;; Expressions that encode all fields of struct value v into AbiPart values.
+  (def- part-forms (s name fs v)
+    (if (null fs)
+      nil
+      (let* ((f (car fs)) (k (nth 1 f)) (get (list (accessor s (car f)) v)))
+        (cons
+          (if (pairp k)
+            `(make-AbiPart ,(nth 2 f) (,(nth 2 k) ,get))
+            `(make-AbiPart ,(nth 2 f) (abi-scalar ,(str k) ,(cat name "." (car f)) ,get)))
+          (part-forms s name (cdr fs) v)))))
+
+  ;; Expressions that build the AbiField of all fields.
+  (def- field-forms (fs)
+    (if (null fs)
+      nil
+      (let* ((f (car fs)) (k (nth 1 f)))
+        (cons `(make-AbiField ,(car f) ,(if (pairp k) "via" (str k)) ,(nth 2 f) ,(field-size f))
+              (field-forms (cdr fs))))))
+
+  ;; Clauses that find the first field of struct value v that does not fit its C type.
+  (def- misfit-clauses (s name fs v)
+    (if (null fs)
+      nil
+      (let* ((f (car fs)) (k (nth 1 f)) (get (list (accessor s (car f)) v)))
+        (cons
+          (if (pairp k)
+            `((not (null (abi-err-of (,(nth 2 k) ,get)))) (abi-err-of (,(nth 2 k) ,get)))
+            `((not (abi-fits? ,(str k) ,get)) (abi-range-err ,(str k) ,(cat name "." (car f)) ,get)))
+          (misfit-clauses s name (cdr fs) v)))))
+
+  ;; Expands a field spec to the constructor call of struct s over the byte string b, which must have size bytes.
+  (defmacro abi-decode (s name size align b &rest fs)
+    (progn (check-natural name size align fs 0 1)
+           `(if (= (len ,b) ,size)
+              (,(constructor s) ,@(load-forms fs b))
+              (abi-size-error ,(cat name " needs") ,size (len ,b)))))
+
+  ;; Expands a field spec to the refusal of the first field of v that does not fit its C type, or nil.
+  (defmacro abi-misfit (s name size align v &rest fs)
+    (progn (check-natural name size align fs 0 1)
+           `(cond ,@(misfit-clauses s name fs v) (t nil))))
+
+  ;; The result of a check: the refusal misfit when there is one, else that of rules, which then see only values
+  ;; that C could hold.
+  (defmacro abi-ranged (misfit rules)
+    `(let ((e# ,misfit)) (if (null e#) ,rules (Err e#))))
+
+  ;; Expands a field spec to the encoding of struct value v.
+  (defmacro abi-encode (s name size align v &rest fs)
+    (progn (check-natural name size align fs 0 1)
+           `(abi-pack ,size (list ,@(part-forms s name fs v)))))
+
+  ;; Expands a field spec to its AbiLayout.
+  (defmacro abi-layout (_s name size align &rest fs)
+    (progn (check-natural name size align fs 0 1)
+           `(make-AbiLayout ,name ,size ,align (list ,@(field-forms fs)))))
+
+  ;; Raises for a byte string of got bytes. what says whose length it is and how size limits it.
+  (def (abi-size-error a) ((what str) (size i64) (got i64)) -> a
+    (error (cat "abi: " what " " (str size) " bytes, got " (str got))))
+
+  ;; The refusal in r, or nil.
+  (def (abi-err-of a) ((r (Result a AbiErr))) -> (? AbiErr) (match r ((Err e) e) ((Ok _) nil)))
+
+  ;; ---- Scalars ----
+
+  ;; INT64_MAX.
+  (def i64-max () -> int 9223372036854775807)
+
+  ;; 2^64, one past the last address and the last unsigned value.
+  (def u64-end () -> int 18446744073709551616)
+
+  ;; The signed 32-bit integer at offset o of b.
+  (def abi-i32-at ((b str) (o i64)) -> int
+    (let ((u (bytes-u32-at b o))) (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; Byte size of a 4-byte or 8-byte kind. Raises for any other name, so that a misspelled kind never moves data.
+  (def- word-size ((k str)) -> i64
+    (cond
+      ((or (equal k "i32") (equal k "u32") (equal k "f32")) 4)
+      ((or (equal k "i64") (equal k "u64") (equal k "f64") (equal k "ptr") (equal k "size")) 8)
+      (t (error (cat "abi: unknown word kind " k)))))
+
+  ;; True when v fits kind k. An f32 or f64 value is its bit pattern.
+  (def abi-fits? ((k str) (v int)) -> bool
+    (cond
+      ((equal k "i32") (and (<= -2147483648 v) (<= v 2147483647)))
+      ((equal k "i64") (and (<= (- 0 (i64-max) 1) v) (<= v (i64-max))))
+      ((or (equal k "u32") (equal k "f32")) (and (<= 0 v) (<= v 4294967295)))
+      ((equal k "u8") (and (<= 0 v) (<= v 255)))
+      ((equal k "u16") (and (<= 0 v) (<= v 65535)))
+      (t (and (<= 0 v) (< v (if (= (word-size k) 8) (u64-end) 0))))))
+
+  ;; The refusal of value v of field name, which does not fit kind k.
+  (def abi-range-err ((k str) (name str) (v int)) -> AbiErr
+    (make-AbiErr -1 (cat "ERR_INVALID_ARG " name " " (str v) " does not fit " k)))
+
+  ;; Little-endian bytes of v as kind k, or a refusal that names the value. A wrap would hand C another number.
+  (def abi-scalar ((k str) (name str) (v int)) -> (Result str AbiErr)
+    (cond
+      ((not (abi-fits? k v)) (Err (abi-range-err k name v)))
+      ((equal k "u8") (Ok (bytes-byte v)))
+      ((equal k "u16") (Ok (sub (bytes-u32 v) 0 2)))
+      ((or (equal k "u32") (equal k "i32") (equal k "f32")) (Ok (bytes-u32 v)))
+      (t (Ok (bytes-u64 v)))))
+
+  ;; The f32 predicates are false for a u outside [0, 2^32), which is no bit pattern.
+
+  ;; True when the f32 bits u are neither infinite nor NaN.
+  (def f32-finite? ((u int)) -> bool (and (abi-fits? "f32" u) (< (mod u 2147483648) 2139095040)))
+
+  ;; True when the f32 bits u are finite and at least zero, negative zero included.
+  (def f32-nonneg? ((u int)) -> bool (or (and (<= 0 u) (< u 2139095040)) (= u 2147483648)))
+
+  ;; True when the f32 bits u are finite and above zero.
+  (def f32-positive? ((u int)) -> bool (and (< 0 u) (< u 2139095040)))
+
+  ;; ---- Struct packing ----
+
+  ;; The encoding of one field and the offset it belongs at.
+  (struct AbiPart (offset i64) (bytes (Result str AbiErr)))
+
+  ;; n zero bytes, 0 <= n <= 8. Natural alignment never leaves a wider hole.
+  (def- zeros ((n i64)) -> str (sub (bytes-u64 0) 0 n))
+
+  ;; Appends the parts to acc, each at its offset, and pads the end to size.
+  (def- pack-loop ((size i64) (parts (list AbiPart)) (acc str)) -> (Result str AbiErr)
+    (if (null parts)
+      (Ok (cat acc (zeros (- size (len acc)))))
+      (match (AbiPart-bytes (car parts))
+        ((Err e) (Err e))
+        ((Ok b) (pack-loop size (cdr parts) (cat acc (zeros (- (AbiPart-offset (car parts)) (len acc))) b))))))
+
+  ;; Joins the encoded fields of a struct of size bytes, with zero padding, or returns the first refusal.
+  (def abi-pack ((size i64) (parts (list AbiPart))) -> (Result str AbiErr)
+    (pack-loop size parts ""))
+
+  ;; ---- Checked access ----
+
+  ;; Largest span of one load or store, the limit of the ffi byte builtins.
+  (def- max-span () -> int 268435456)
+
+  ;; What is wrong with the span of n bytes at p, or nil. null-text is what C reports for a NULL pointer.
+  (def- span-err ((p int) (n int) (null-text str)) -> (? AbiErr)
+    (cond
+      ((= p 0) (make-AbiErr -1 null-text))
+      ((< n 0) (make-AbiErr -1 (cat "ERR_INVALID_ARG negative byte count " (str n))))
+      ((or (< p 0) (> (+ p n) (u64-end)))
+       (make-AbiErr -1 (cat "ERR_INVALID_ARG " (str n) " bytes at " (str p) " leave the address space")))
+      ((> n (max-span))
+       (make-AbiErr -4 (cat "ERR_TOO_LARGE " (str n) " bytes do not fit one transfer")))
+      (t nil)))
+
+  ;; Loads n bytes at p, or refuses a NULL pointer with null-text. Both memories refuse the same spans.
+  (def (abi-load m !e :where (AbiMemOps m !e)) ((mem m) (p int) (n i64) (null-text str)) -> (Result str AbiErr) !e
+    (let ((e (span-err p n null-text))) (if (null e) (Ok (mem-load mem p n)) (Err e))))
+
+  ;; Stores b at p, or refuses a NULL pointer with null-text. Returns the memory after the store.
+  (def (abi-store m !e :where (AbiMemOps m !e)) ((mem m) (p int) (b str) (null-text str)) -> (Result m AbiErr) !e
+    (let ((e (span-err p (len b) null-text))) (if (null e) (Ok (mem-store mem p b)) (Err e))))
+
+  ;; Accepts any value. The check of a struct without rules.
+  (def (abi-any a) ((v a)) -> (Result a AbiErr) (Ok v))
+
+  ;; Reads a struct of n bytes: load, decode, then check. Pass abi-any as the check when C looks up the tensor
+  ;; handles before it validates the options, so that a stale handle still wins.
+  (def (abi-read m a !e :where (AbiMemOps m !e))
+       ((mem m) (p int) (n i64) (null-text str) (dec (fn (str) a)) (chk (fn (a) (Result a AbiErr))))
+       -> (Result a AbiErr) !e
+    (match (abi-load mem p n null-text)
+      ((Err e) (Err e))
+      ((Ok b) (chk (dec b)))))
+
+  ;; Writes struct value v: NULL check, range check, field check, then one store. A refusal leaves memory alone.
+  (def (abi-write m a !e :where (AbiMemOps m !e))
+       ((mem m) (p int) (null-text str) (v a) (enc (fn (a) (Result str AbiErr))) (chk (fn (a) (Result a AbiErr))))
+       -> (Result m AbiErr) !e
+    (if (= p 0)
+      (abi-fail -1 null-text)
+      (match (enc v)
+        ((Err e) (Err e))
+        ((Ok b) (match (chk v) ((Err e) (Err e)) ((Ok _) (abi-store mem p b null-text)))))))
+
+  ;; ---- Arrays and out-parameters ----
+  ;; k is a 4-byte or 8-byte scalar kind. C passes splits, handles, table sizes and normalization
+  ;; values as such arrays, and most results through a pointer to one word.
+
+  ;; The word of kind k at offset o of b.
+  (def- abi-word ((k str) (b str) (o i64)) -> int
+    (cond
+      ((equal k "i32") (abi-i32-at b o))
+      ((or (equal k "u32") (equal k "f32")) (bytes-u32-at b o))
+      ((equal k "i64") (bytes-i64-at b o))
+      (t (bytes-u64-at b o))))
+
+  ;; Prepends the words of b before offset o to acc.
+  (def- words-loop ((k str) (b str) (o i64) (acc (list int))) -> (list int)
+    (if (<= o 0)
+      acc
+      (let ((o2 (- o (word-size k)))) (words-loop k b o2 (cons (abi-word k b o2) acc)))))
+
+  ;; All words of kind k in b, which must hold a whole number of them.
+  (def abi-words-of ((k str) (b str)) -> (list int)
+    (if (= (mod (len b) (word-size k)) 0)
+      (words-loop k b (len b) nil)
+      (abi-size-error (cat "an array of " k " needs a multiple of") (word-size k) (len b))))
+
+  ;; Appends the encodings of vs to sb.
+  (def- of-words-loop ((k str) (name str) (vs (list int)) (sb !strbuf)) -> (Result str AbiErr)
+    (if (null vs)
+      (Ok (strbuf-to-str sb))
+      (match (abi-scalar k name (car vs))
+        ((Err e) (Err e))
+        ((Ok b) (of-words-loop k name (cdr vs) (strbuf-push-str! sb b))))))
+
+  ;; Bytes of exactly n words of kind k, or a refusal that names the array.
+  (def abi-of-words ((k str) (name str) (n i64) (vs (list int))) -> (Result str AbiErr)
+    (if (= (len vs) n)
+      (of-words-loop k name vs (strbuf-new (* n 8)))
+      (abi-fail -1 (cat "ERR_INVALID_ARG " name " needs " (str n) " values, got " (str (len vs))))))
+
+  ;; Reads n words of kind k. A NULL pointer is fine for an empty array, and a negative count never is.
+  (def (abi-read-words m !e :where (AbiMemOps m !e)) ((mem m) (p int) (k str) (n int) (null-text str))
+       -> (Result (list int) AbiErr) !e
+    (let ((bytes (* n (word-size k))))
+      (cond
+        ((= n 0) (Ok nil))
+        ((< n 0) (abi-fail -1 (cat "ERR_INVALID_ARG negative element count " (str n))))
+        ((fixnump bytes)
+         (match (abi-load mem p bytes null-text)
+           ((Err e) (Err e))
+           ((Ok b) (Ok (abi-words-of k b)))))
+        (t (abi-fail -4 (cat "ERR_TOO_LARGE " (str bytes) " bytes do not fit one transfer"))))))
+
+  ;; Writes vs as consecutive words of kind k. A NULL pointer is fine for an empty list.
+  (def (abi-write-words m !e :where (AbiMemOps m !e)) ((mem m) (p int) (k str) (vs (list int)) (null-text str))
+       -> (Result m AbiErr) !e
+    (if (null vs)
+      (Ok mem)
+      (match (abi-of-words k "array element" (len vs) vs)
+        ((Err e) (Err e))
+        ((Ok b) (abi-store mem p b null-text)))))
+
+  ;; Reads the one word of kind k at p.
+  (def (abi-read-word m !e :where (AbiMemOps m !e)) ((mem m) (p int) (k str) (null-text str))
+       -> (Result int AbiErr) !e
+    (match (abi-load mem p (word-size k) null-text)
+      ((Err e) (Err e))
+      ((Ok b) (Ok (abi-word k b 0)))))
+
+  ;; Writes v as the one word of kind k at p, as an entry point fills an out-parameter.
+  (def (abi-write-word m !e :where (AbiMemOps m !e)) ((mem m) (p int) (k str) (v int) (null-text str))
+       -> (Result m AbiErr) !e
+    (abi-write-words mem p k (list v) null-text)))

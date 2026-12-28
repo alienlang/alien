@@ -1,0 +1,581 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_abi_ops.aln -- Option and descriptor structs of the typed optimizer and GPU calls.
+;;;
+;;; AdamClippy, Shampoo, SwishLN, WGMMA attention, grouped GEMM and FP8 GEMM, from ext/ml/rt_ffi_api.h. See
+;;; cuda_ffi_abi for the memory and layout rules.
+;;;
+;;; Every struct X has layout-X, decode-X, encode-X, check-X, read-X and write-X. check-X applies the rules that
+;;; the C entry point applies to the struct alone, in the same order and with the same status and text. Before
+;;; them it refuses a field that its C type cannot hold. What needs a tensor (dtypes, sizes, overlap) stays with
+;;; the session.
+;;;
+;;; The C optimizer calls look at the tensor handles first, so a stale handle hides bad options. A caller that
+;;; needs that order reads with abi-read and abi-any, looks up the handles, and then calls check-X.
+
+(module cuda_ffi_abi_ops
+  (export RtFfiAdamClippyOpts make-RtFfiAdamClippyOpts RtFfiAdamClippyOpts-p RtFfiAdamClippyOpts-lr
+          RtFfiAdamClippyOpts-beta1 RtFfiAdamClippyOpts-beta2 RtFfiAdamClippyOpts-eps
+          RtFfiAdamClippyOpts-weight-decay RtFfiAdamClippyOpts-grad-scale RtFfiAdamClippyOpts-gamma1
+          RtFfiAdamClippyOpts-gamma2 RtFfiAdamClippyOpts-step layout-RtFfiAdamClippyOpts decode-RtFfiAdamClippyOpts
+          encode-RtFfiAdamClippyOpts check-RtFfiAdamClippyOpts read-RtFfiAdamClippyOpts write-RtFfiAdamClippyOpts
+          RtFfiAdamClippyV3Opts make-RtFfiAdamClippyV3Opts RtFfiAdamClippyV3Opts-p RtFfiAdamClippyV3Opts-lr
+          RtFfiAdamClippyV3Opts-beta1 RtFfiAdamClippyV3Opts-beta2 RtFfiAdamClippyV3Opts-eps
+          RtFfiAdamClippyV3Opts-weight-decay RtFfiAdamClippyV3Opts-grad-scale RtFfiAdamClippyV3Opts-gamma1
+          RtFfiAdamClippyV3Opts-gamma2 RtFfiAdamClippyV3Opts-step RtFfiAdamClippyV3Opts-flags
+          RtFfiAdamClippyV3Opts-reserved layout-RtFfiAdamClippyV3Opts decode-RtFfiAdamClippyV3Opts
+          encode-RtFfiAdamClippyV3Opts check-RtFfiAdamClippyV3Opts read-RtFfiAdamClippyV3Opts
+          write-RtFfiAdamClippyV3Opts adam-base
+          RtFfiShampooOpts make-RtFfiShampooOpts RtFfiShampooOpts-p RtFfiShampooOpts-lr RtFfiShampooOpts-beta1
+          RtFfiShampooOpts-beta2 RtFfiShampooOpts-eps RtFfiShampooOpts-weight-decay RtFfiShampooOpts-graft
+          RtFfiShampooOpts-root-iterations layout-RtFfiShampooOpts decode-RtFfiShampooOpts encode-RtFfiShampooOpts
+          check-RtFfiShampooOpts read-RtFfiShampooOpts write-RtFfiShampooOpts
+          RtFfiSwishLnFwdDesc make-RtFfiSwishLnFwdDesc RtFfiSwishLnFwdDesc-p RtFfiSwishLnFwdDesc-x-h
+          RtFfiSwishLnFwdDesc-res-h RtFfiSwishLnFwdDesc-gamma-h RtFfiSwishLnFwdDesc-beta-h
+          RtFfiSwishLnFwdDesc-res-out-h RtFfiSwishLnFwdDesc-y-out-h RtFfiSwishLnFwdDesc-y-fp8-h
+          RtFfiSwishLnFwdDesc-mean-h RtFfiSwishLnFwdDesc-rstd-h RtFfiSwishLnFwdDesc-row-scale-h
+          RtFfiSwishLnFwdDesc-global-amax-h RtFfiSwishLnFwdDesc-m RtFfiSwishLnFwdDesc-d RtFfiSwishLnFwdDesc-eps
+          RtFfiSwishLnFwdDesc-fp8-inv-scale RtFfiSwishLnFwdDesc-mode RtFfiSwishLnFwdDesc-reserved
+          layout-RtFfiSwishLnFwdDesc decode-RtFfiSwishLnFwdDesc encode-RtFfiSwishLnFwdDesc
+          check-RtFfiSwishLnFwdDesc read-RtFfiSwishLnFwdDesc write-RtFfiSwishLnFwdDesc
+          RtFfiSwishLnBwdDesc make-RtFfiSwishLnBwdDesc RtFfiSwishLnBwdDesc-p RtFfiSwishLnBwdDesc-dy-h
+          RtFfiSwishLnBwdDesc-x-in-h RtFfiSwishLnBwdDesc-gamma-h RtFfiSwishLnBwdDesc-beta-h
+          RtFfiSwishLnBwdDesc-mean-h RtFfiSwishLnBwdDesc-rstd-h RtFfiSwishLnBwdDesc-dx-out-h
+          RtFfiSwishLnBwdDesc-dx-e5m2-h RtFfiSwishLnBwdDesc-row-scale-h RtFfiSwishLnBwdDesc-global-amax-h
+          RtFfiSwishLnBwdDesc-dgamma-h RtFfiSwishLnBwdDesc-dbeta-h RtFfiSwishLnBwdDesc-part-dg-h
+          RtFfiSwishLnBwdDesc-part-db-h RtFfiSwishLnBwdDesc-m RtFfiSwishLnBwdDesc-d
+          RtFfiSwishLnBwdDesc-fp8-inv-scale RtFfiSwishLnBwdDesc-mode RtFfiSwishLnBwdDesc-tiles
+          RtFfiSwishLnBwdDesc-reserved layout-RtFfiSwishLnBwdDesc decode-RtFfiSwishLnBwdDesc
+          encode-RtFfiSwishLnBwdDesc check-RtFfiSwishLnBwdDesc read-RtFfiSwishLnBwdDesc write-RtFfiSwishLnBwdDesc
+          swish-tiles
+          RtFfiWgmmaJaggedAttnDesc make-RtFfiWgmmaJaggedAttnDesc RtFfiWgmmaJaggedAttnDesc-p
+          RtFfiWgmmaJaggedAttnDesc-q-h RtFfiWgmmaJaggedAttnDesc-k-h RtFfiWgmmaJaggedAttnDesc-v-h
+          RtFfiWgmmaJaggedAttnDesc-cu-q-h RtFfiWgmmaJaggedAttnDesc-cu-k-h RtFfiWgmmaJaggedAttnDesc-out-h
+          RtFfiWgmmaJaggedAttnDesc-lse-h RtFfiWgmmaJaggedAttnDesc-b RtFfiWgmmaJaggedAttnDesc-total-q
+          RtFfiWgmmaJaggedAttnDesc-total-k RtFfiWgmmaJaggedAttnDesc-max-q RtFfiWgmmaJaggedAttnDesc-h
+          RtFfiWgmmaJaggedAttnDesc-h-kv RtFfiWgmmaJaggedAttnDesc-head-dim RtFfiWgmmaJaggedAttnDesc-mode
+          RtFfiWgmmaJaggedAttnDesc-eff-scale RtFfiWgmmaJaggedAttnDesc-out-scale RtFfiWgmmaJaggedAttnDesc-reserved0
+          RtFfiWgmmaJaggedAttnDesc-reserved1 layout-RtFfiWgmmaJaggedAttnDesc decode-RtFfiWgmmaJaggedAttnDesc
+          encode-RtFfiWgmmaJaggedAttnDesc check-RtFfiWgmmaJaggedAttnDesc read-RtFfiWgmmaJaggedAttnDesc
+          write-RtFfiWgmmaJaggedAttnDesc
+          RtFfiWgmmaGroupedGemmDesc make-RtFfiWgmmaGroupedGemmDesc RtFfiWgmmaGroupedGemmDesc-p
+          RtFfiWgmmaGroupedGemmDesc-x-h RtFfiWgmmaGroupedGemmDesc-w-h RtFfiWgmmaGroupedGemmDesc-offsets-h
+          RtFfiWgmmaGroupedGemmDesc-bias-h RtFfiWgmmaGroupedGemmDesc-alpha-h RtFfiWgmmaGroupedGemmDesc-out-h
+          RtFfiWgmmaGroupedGemmDesc-g RtFfiWgmmaGroupedGemmDesc-total-m RtFfiWgmmaGroupedGemmDesc-k
+          RtFfiWgmmaGroupedGemmDesc-n RtFfiWgmmaGroupedGemmDesc-ab-scale RtFfiWgmmaGroupedGemmDesc-out-inv-scale
+          RtFfiWgmmaGroupedGemmDesc-epilogue RtFfiWgmmaGroupedGemmDesc-reserved layout-RtFfiWgmmaGroupedGemmDesc
+          decode-RtFfiWgmmaGroupedGemmDesc encode-RtFfiWgmmaGroupedGemmDesc check-RtFfiWgmmaGroupedGemmDesc
+          read-RtFfiWgmmaGroupedGemmDesc write-RtFfiWgmmaGroupedGemmDesc
+          RtFfiFp8LtGemmDesc make-RtFfiFp8LtGemmDesc RtFfiFp8LtGemmDesc-p RtFfiFp8LtGemmDesc-a-h
+          RtFfiFp8LtGemmDesc-b-h RtFfiFp8LtGemmDesc-c-h RtFfiFp8LtGemmDesc-d-h RtFfiFp8LtGemmDesc-bias-h
+          RtFfiFp8LtGemmDesc-scale-a-h RtFfiFp8LtGemmDesc-scale-b-h RtFfiFp8LtGemmDesc-scale-c-h
+          RtFfiFp8LtGemmDesc-scale-d-h RtFfiFp8LtGemmDesc-amax-d-h RtFfiFp8LtGemmDesc-row-amax-d-h
+          RtFfiFp8LtGemmDesc-m RtFfiFp8LtGemmDesc-n RtFfiFp8LtGemmDesc-k RtFfiFp8LtGemmDesc-alpha
+          RtFfiFp8LtGemmDesc-beta RtFfiFp8LtGemmDesc-a-dtype RtFfiFp8LtGemmDesc-b-dtype RtFfiFp8LtGemmDesc-d-dtype
+          RtFfiFp8LtGemmDesc-bias-dtype RtFfiFp8LtGemmDesc-epilogue RtFfiFp8LtGemmDesc-scale-mode
+          RtFfiFp8LtGemmDesc-trans-a RtFfiFp8LtGemmDesc-trans-b RtFfiFp8LtGemmDesc-fast-accum
+          RtFfiFp8LtGemmDesc-reserved layout-RtFfiFp8LtGemmDesc decode-RtFfiFp8LtGemmDesc encode-RtFfiFp8LtGemmDesc
+          check-RtFfiFp8LtGemmDesc read-RtFfiFp8LtGemmDesc write-RtFfiFp8LtGemmDesc)
+  (import result :only (Result Ok Err))
+  (import cuda_ffi_abi)
+  (import cuda_ffi_abi_status :only (RT_FFI_E_INVAL RT_FFI_E_DTYPE))
+
+  ;; ---- Optimizers ----
+
+  ;; AdamClippy step options. step counts from 1.
+  (struct RtFfiAdamClippyOpts
+    (lr int) (beta1 int) (beta2 int) (eps int) (weight-decay int) (grad-scale int) (gamma1 int) (gamma2 int)
+    (step int))
+
+  ;; Field spec of RtFfiAdamClippyOpts.
+  (defmacro RtFfiAdamClippyOpts-spec (k &rest v)
+    `(,k RtFfiAdamClippyOpts "RtFfiAdamClippyOpts" 40 8 ,@v
+     ("lr" f32 0) ("beta1" f32 4) ("beta2" f32 8) ("eps" f32 12) ("weight_decay" f32 16) ("grad_scale" f32 20)
+     ("gamma1" f32 24) ("gamma2" f32 28) ("step" u64 32)))
+
+  ;; Layout table of RtFfiAdamClippyOpts.
+  (def layout-RtFfiAdamClippyOpts () -> AbiLayout (RtFfiAdamClippyOpts-spec abi-layout))
+
+  ;; Decodes the 40 bytes of a RtFfiAdamClippyOpts.
+  (def decode-RtFfiAdamClippyOpts ((b str)) -> RtFfiAdamClippyOpts (RtFfiAdamClippyOpts-spec abi-decode b))
+
+  ;; Encodes to 40 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiAdamClippyOpts ((v RtFfiAdamClippyOpts)) -> (Result str AbiErr)
+    (RtFfiAdamClippyOpts-spec abi-encode v))
+
+  ;; True when the f32 bits u lie in [0, 1), or in [0, 1] with one. Negative zero counts as zero.
+  (def- beta-ok? ((u int) (one bool)) -> bool
+    (and (f32-nonneg? u) (or (< u 1065353216) (= u 2147483648) (and one (= u 1065353216)))))
+
+  ;; True when the f32 product of two finite f32 bit patterns is finite. The f64 product is exact.
+  (def- product-finite? ((a int) (b int)) -> bool
+    (f32-finite? (f64->f32-bits (* (f32-bits->f64 a) (f32-bits->f64 b)))))
+
+  ;; The rules that all optimizers share. Only Adam allows beta2 = 1, which selects a cumulative average.
+  (def- hyper-ok? ((lr int) (beta1 int) (beta2 int) (eps int) (decay int) (beta2-one bool)) -> bool
+    (and (f32-nonneg? lr) (beta-ok? beta1 nil) (beta-ok? beta2 beta2-one) (f32-positive? eps) (f32-nonneg? decay)
+         (product-finite? lr decay)))
+
+  ;; The rules of AdamClippy options o.
+  (def- adam-ok? ((o RtFfiAdamClippyOpts)) -> bool
+    (and (> (RtFfiAdamClippyOpts-step o) 0)
+         (hyper-ok? (RtFfiAdamClippyOpts-lr o) (RtFfiAdamClippyOpts-beta1 o) (RtFfiAdamClippyOpts-beta2 o)
+                    (RtFfiAdamClippyOpts-eps o) (RtFfiAdamClippyOpts-weight-decay o) t)
+         (f32-nonneg? (RtFfiAdamClippyOpts-grad-scale o))
+         (f32-nonneg? (RtFfiAdamClippyOpts-gamma1 o))
+         (f32-nonneg? (RtFfiAdamClippyOpts-gamma2 o))))
+
+  ;; The refusal text of AdamClippy call op.
+  (def- adam-text ((op str)) -> str
+    (cat "ERR_INVALID_ARG " op ": invalid hyperparameters or flags (check step>=1, lr/wd/grad_scale/gamma>=0, "
+         "0<=beta1<1, 0<=beta2<=1, eps>0, finite, reserved==0)"))
+
+  ;; Refuses options that alien_ml_ffi_adam_clippy_step refuses.
+  (def check-RtFfiAdamClippyOpts ((o RtFfiAdamClippyOpts)) -> (Result RtFfiAdamClippyOpts AbiErr)
+    (abi-ranged (RtFfiAdamClippyOpts-spec abi-misfit o)
+      (if (adam-ok? o) (Ok o) (abi-fail (RT_FFI_E_INVAL) (adam-text "adam_clippy_step")))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiAdamClippyOpts m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiAdamClippyOpts AbiErr) !e
+    (abi-read mem p 40 "ERR_INVALID_ARG adam_clippy_step: NULL opts"
+      decode-RtFfiAdamClippyOpts check-RtFfiAdamClippyOpts))
+
+  ;; Writes v to p.
+  (def (write-RtFfiAdamClippyOpts m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiAdamClippyOpts))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG adam_clippy_step: NULL opts" v
+      encode-RtFfiAdamClippyOpts check-RtFfiAdamClippyOpts))
+
+  ;; AdamClippy V3 step options. Bit 0 of flags selects clipping per tensor instead of per element.
+  (struct RtFfiAdamClippyV3Opts
+    (lr int) (beta1 int) (beta2 int) (eps int) (weight-decay int) (grad-scale int) (gamma1 int) (gamma2 int)
+    (step int) (flags int) (reserved int))
+
+  ;; Field spec of RtFfiAdamClippyV3Opts.
+  (defmacro RtFfiAdamClippyV3Opts-spec (k &rest v)
+    `(,k RtFfiAdamClippyV3Opts "RtFfiAdamClippyV3Opts" 48 8 ,@v
+     ("lr" f32 0) ("beta1" f32 4) ("beta2" f32 8) ("eps" f32 12) ("weight_decay" f32 16) ("grad_scale" f32 20)
+     ("gamma1" f32 24) ("gamma2" f32 28) ("step" u64 32) ("flags" u32 40) ("reserved" u32 44)))
+
+  ;; Layout table of RtFfiAdamClippyV3Opts.
+  (def layout-RtFfiAdamClippyV3Opts () -> AbiLayout (RtFfiAdamClippyV3Opts-spec abi-layout))
+
+  ;; Decodes the 48 bytes of a RtFfiAdamClippyV3Opts.
+  (def decode-RtFfiAdamClippyV3Opts ((b str)) -> RtFfiAdamClippyV3Opts (RtFfiAdamClippyV3Opts-spec abi-decode b))
+
+  ;; Encodes to 48 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiAdamClippyV3Opts ((v RtFfiAdamClippyV3Opts)) -> (Result str AbiErr)
+    (RtFfiAdamClippyV3Opts-spec abi-encode v))
+
+  ;; The AdamClippy options that begin the V3 options o.
+  (def adam-base ((o RtFfiAdamClippyV3Opts)) -> RtFfiAdamClippyOpts
+    (make-RtFfiAdamClippyOpts
+      (RtFfiAdamClippyV3Opts-lr o) (RtFfiAdamClippyV3Opts-beta1 o) (RtFfiAdamClippyV3Opts-beta2 o)
+      (RtFfiAdamClippyV3Opts-eps o) (RtFfiAdamClippyV3Opts-weight-decay o) (RtFfiAdamClippyV3Opts-grad-scale o)
+      (RtFfiAdamClippyV3Opts-gamma1 o) (RtFfiAdamClippyV3Opts-gamma2 o) (RtFfiAdamClippyV3Opts-step o)))
+
+  ;; Refuses options that alien_ml_ffi_adam_clippy_v3_step refuses.
+  (def check-RtFfiAdamClippyV3Opts ((o RtFfiAdamClippyV3Opts)) -> (Result RtFfiAdamClippyV3Opts AbiErr)
+    (abi-ranged (RtFfiAdamClippyV3Opts-spec abi-misfit o)
+      (if (and (adam-ok? (adam-base o)) (<= (RtFfiAdamClippyV3Opts-flags o) 1)
+               (= (RtFfiAdamClippyV3Opts-reserved o) 0))
+        (Ok o)
+        (abi-fail (RT_FFI_E_INVAL) (adam-text "adam_clippy_v3_step")))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiAdamClippyV3Opts m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiAdamClippyV3Opts AbiErr) !e
+    (abi-read mem p 48 "ERR_INVALID_ARG adam_clippy_v3_step: NULL opts"
+      decode-RtFfiAdamClippyV3Opts check-RtFfiAdamClippyV3Opts))
+
+  ;; Writes v to p.
+  (def (write-RtFfiAdamClippyV3Opts m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiAdamClippyV3Opts))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG adam_clippy_v3_step: NULL opts" v
+      encode-RtFfiAdamClippyV3Opts check-RtFfiAdamClippyV3Opts))
+
+  ;; Shampoo step options. graft is 0 Adam or 1 RMSprop, and root-iterations 0 adapts up to 64.
+  (struct RtFfiShampooOpts
+    (lr int) (beta1 int) (beta2 int) (eps int) (weight-decay int) (graft int) (root-iterations int))
+
+  ;; Field spec of RtFfiShampooOpts.
+  (defmacro RtFfiShampooOpts-spec (k &rest v)
+    `(,k RtFfiShampooOpts "RtFfiShampooOpts" 28 4 ,@v
+     ("lr" f32 0) ("beta1" f32 4) ("beta2" f32 8) ("eps" f32 12) ("weight_decay" f32 16) ("graft" u32 20)
+     ("root_iterations" u32 24)))
+
+  ;; Layout table of RtFfiShampooOpts.
+  (def layout-RtFfiShampooOpts () -> AbiLayout (RtFfiShampooOpts-spec abi-layout))
+
+  ;; Decodes the 28 bytes of a RtFfiShampooOpts.
+  (def decode-RtFfiShampooOpts ((b str)) -> RtFfiShampooOpts (RtFfiShampooOpts-spec abi-decode b))
+
+  ;; Encodes to 28 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiShampooOpts ((v RtFfiShampooOpts)) -> (Result str AbiErr) (RtFfiShampooOpts-spec abi-encode v))
+
+  ;; Refuses options that alien_ml_ffi_shampoo_step refuses for a fresh state. Later steps must also keep the
+  ;; betas and the graft mode, which only the state knows.
+  (def check-RtFfiShampooOpts ((o RtFfiShampooOpts)) -> (Result RtFfiShampooOpts AbiErr)
+    (abi-ranged (RtFfiShampooOpts-spec abi-misfit o)
+      (cond
+        ((> (RtFfiShampooOpts-graft o) 1)
+         (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG shampoo_step: unknown graft mode"))
+        ((and (<= (RtFfiShampooOpts-root-iterations o) 64)
+              (hyper-ok? (RtFfiShampooOpts-lr o) (RtFfiShampooOpts-beta1 o) (RtFfiShampooOpts-beta2 o)
+                         (RtFfiShampooOpts-eps o) (RtFfiShampooOpts-weight-decay o) nil))
+         (Ok o))
+        (t (abi-fail (RT_FFI_E_INVAL)
+                     "ERR_INVALID_ARG shampoo_step: invalid hyperparameters or changed beta/graft")))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiShampooOpts m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtFfiShampooOpts AbiErr) !e
+    (abi-read mem p 28 "ERR_INVALID_ARG shampoo_step: NULL opts" decode-RtFfiShampooOpts check-RtFfiShampooOpts))
+
+  ;; Writes v to p.
+  (def (write-RtFfiShampooOpts m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiShampooOpts))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG shampoo_step: NULL opts" v encode-RtFfiShampooOpts check-RtFfiShampooOpts))
+
+  ;; ---- SwishLN and RMSNorm ----
+
+  ;; Forward SwishLN or RMSNorm of an M by D tensor. An optional handle is 0 when absent.
+  (struct RtFfiSwishLnFwdDesc
+    (x-h int) (res-h int) (gamma-h int) (beta-h int) (res-out-h int) (y-out-h int) (y-fp8-h int) (mean-h int)
+    (rstd-h int) (row-scale-h int) (global-amax-h int) (m int) (d int) (eps int) (fp8-inv-scale int) (mode int)
+    (reserved int))
+
+  ;; Field spec of RtFfiSwishLnFwdDesc.
+  (defmacro RtFfiSwishLnFwdDesc-spec (k &rest v)
+    `(,k RtFfiSwishLnFwdDesc "RtFfiSwishLnFwdDesc" 120 8 ,@v
+     ("x_h" u64 0) ("res_h" u64 8) ("gamma_h" u64 16) ("beta_h" u64 24) ("res_out_h" u64 32) ("y_out_h" u64 40)
+     ("y_fp8_h" u64 48) ("mean_h" u64 56) ("rstd_h" u64 64) ("row_scale_h" u64 72) ("global_amax_h" u64 80)
+     ("M" i64 88) ("D" i64 96) ("eps" f32 104) ("fp8_inv_scale" f32 108) ("mode" u32 112) ("reserved" u32 116)))
+
+  ;; Layout table of RtFfiSwishLnFwdDesc.
+  (def layout-RtFfiSwishLnFwdDesc () -> AbiLayout (RtFfiSwishLnFwdDesc-spec abi-layout))
+
+  ;; Decodes the 120 bytes of a RtFfiSwishLnFwdDesc.
+  (def decode-RtFfiSwishLnFwdDesc ((b str)) -> RtFfiSwishLnFwdDesc (RtFfiSwishLnFwdDesc-spec abi-decode b))
+
+  ;; Encodes to 120 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiSwishLnFwdDesc ((v RtFfiSwishLnFwdDesc)) -> (Result str AbiErr)
+    (RtFfiSwishLnFwdDesc-spec abi-encode v))
+
+  ;; Turns the reason code of a descriptor check into its result: 0 accepts d, and any other code is part of the
+  ;; text. A shape code reports ERR_SHAPE. The status is RT_FFI_E_INVAL either way.
+  (def- (desc-result a) ((d a) (op str) (code i64) (shape bool)) -> (Result a AbiErr)
+    (if (= code 0)
+      (Ok d)
+      (abi-fail (RT_FFI_E_INVAL)
+        (cat (if shape "ERR_SHAPE " "ERR_INVALID_ARG ") op " invalid descriptor (" (str code) ")"))))
+
+  ;; True when the product of two nonnegative sizes fits int64.
+  (def- fits? ((a int) (b int)) -> bool (<= (* a b) (i64-max)))
+
+  ;; Refuses a descriptor that alien_ml_ffi_swish_ln_fwd refuses before it looks up a tensor. Codes: 1 reserved,
+  ;; 2 mode, 3 negative shape, 4 overflow, 5 eps, 6 fp8-inv-scale.
+  (def check-RtFfiSwishLnFwdDesc ((d RtFfiSwishLnFwdDesc)) -> (Result RtFfiSwishLnFwdDesc AbiErr)
+    (abi-ranged (RtFfiSwishLnFwdDesc-spec abi-misfit d)
+      (let* ((m (RtFfiSwishLnFwdDesc-m d))
+             (n (RtFfiSwishLnFwdDesc-d d))
+             (code (cond
+                     ((not (= (RtFfiSwishLnFwdDesc-reserved d) 0)) 1)
+                     ((> (RtFfiSwishLnFwdDesc-mode d) 3) 2)
+                     ((or (< m 0) (< n 0)) 3)
+                     ((not (fits? m n)) 4)
+                     ((not (f32-positive? (RtFfiSwishLnFwdDesc-eps d))) 5)
+                     ((not (f32-nonneg? (RtFfiSwishLnFwdDesc-fp8-inv-scale d))) 6)
+                     (t 0))))
+        (desc-result d "swish_ln_fwd" code (= code 4)))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiSwishLnFwdDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiSwishLnFwdDesc AbiErr) !e
+    (abi-read mem p 120 "ERR_INVALID_ARG swish_ln_fwd NULL desc"
+      decode-RtFfiSwishLnFwdDesc check-RtFfiSwishLnFwdDesc))
+
+  ;; Writes v to p.
+  (def (write-RtFfiSwishLnFwdDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiSwishLnFwdDesc))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG swish_ln_fwd NULL desc" v
+      encode-RtFfiSwishLnFwdDesc check-RtFfiSwishLnFwdDesc))
+
+  ;; Backward SwishLN or RMSNorm. tiles 0 picks the number of partial sums from M.
+  (struct RtFfiSwishLnBwdDesc
+    (dy-h int) (x-in-h int) (gamma-h int) (beta-h int) (mean-h int) (rstd-h int) (dx-out-h int) (dx-e5m2-h int)
+    (row-scale-h int) (global-amax-h int) (dgamma-h int) (dbeta-h int) (part-dg-h int) (part-db-h int) (m int)
+    (d int) (fp8-inv-scale int) (mode int) (tiles int) (reserved int))
+
+  ;; Field spec of RtFfiSwishLnBwdDesc.
+  (defmacro RtFfiSwishLnBwdDesc-spec (k &rest v)
+    `(,k RtFfiSwishLnBwdDesc "RtFfiSwishLnBwdDesc" 144 8 ,@v
+     ("dy_h" u64 0) ("x_in_h" u64 8) ("gamma_h" u64 16) ("beta_h" u64 24) ("mean_h" u64 32) ("rstd_h" u64 40)
+     ("dx_out_h" u64 48) ("dx_e5m2_h" u64 56) ("row_scale_h" u64 64) ("global_amax_h" u64 72) ("dgamma_h" u64 80)
+     ("dbeta_h" u64 88) ("part_dg_h" u64 96) ("part_db_h" u64 104) ("M" i64 112) ("D" i64 120)
+     ("fp8_inv_scale" f32 128) ("mode" u32 132) ("tiles" i32 136) ("reserved" u32 140)))
+
+  ;; Layout table of RtFfiSwishLnBwdDesc.
+  (def layout-RtFfiSwishLnBwdDesc () -> AbiLayout (RtFfiSwishLnBwdDesc-spec abi-layout))
+
+  ;; Decodes the 144 bytes of a RtFfiSwishLnBwdDesc.
+  (def decode-RtFfiSwishLnBwdDesc ((b str)) -> RtFfiSwishLnBwdDesc (RtFfiSwishLnBwdDesc-spec abi-decode b))
+
+  ;; Encodes to 144 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiSwishLnBwdDesc ((v RtFfiSwishLnBwdDesc)) -> (Result str AbiErr)
+    (RtFfiSwishLnBwdDesc-spec abi-encode v))
+
+  ;; Number of partial sums for m rows when the caller leaves the choice: one per 8 rows, from 1 to 32.
+  (def- auto-tiles ((m int)) -> int (let ((n (/ (+ m 7) 8))) (cond ((< n 1) 1) ((> n 32) 32) (t n))))
+
+  ;; Number of partial sums that descriptor d runs with.
+  (def swish-tiles ((d RtFfiSwishLnBwdDesc)) -> int
+    (if (= (RtFfiSwishLnBwdDesc-tiles d) 0) (auto-tiles (RtFfiSwishLnBwdDesc-m d)) (RtFfiSwishLnBwdDesc-tiles d)))
+
+  ;; Refuses a descriptor that alien_ml_ffi_swish_ln_bwd refuses before it looks up a tensor. Codes: 1 reserved,
+  ;; 2 mode, 3 negative shape, 4 overflow, 5 fp8-inv-scale, 6 tiles, 7 overflow of the partial sums.
+  (def check-RtFfiSwishLnBwdDesc ((d RtFfiSwishLnBwdDesc)) -> (Result RtFfiSwishLnBwdDesc AbiErr)
+    (abi-ranged (RtFfiSwishLnBwdDesc-spec abi-misfit d)
+      (let* ((m (RtFfiSwishLnBwdDesc-m d))
+             (n (RtFfiSwishLnBwdDesc-d d))
+             (tiles (RtFfiSwishLnBwdDesc-tiles d))
+             (code (cond
+                     ((not (= (RtFfiSwishLnBwdDesc-reserved d) 0)) 1)
+                     ((> (RtFfiSwishLnBwdDesc-mode d) 3) 2)
+                     ((or (< m 0) (< n 0)) 3)
+                     ((not (fits? m n)) 4)
+                     ((not (f32-nonneg? (RtFfiSwishLnBwdDesc-fp8-inv-scale d))) 5)
+                     ((or (< tiles 0) (> tiles 65535)) 6)
+                     ((not (fits? (swish-tiles d) n)) 7)
+                     (t 0))))
+        (desc-result d "swish_ln_bwd" code (or (= code 4) (= code 7))))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiSwishLnBwdDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiSwishLnBwdDesc AbiErr) !e
+    (abi-read mem p 144 "ERR_INVALID_ARG swish_ln_bwd NULL desc"
+      decode-RtFfiSwishLnBwdDesc check-RtFfiSwishLnBwdDesc))
+
+  ;; Writes v to p.
+  (def (write-RtFfiSwishLnBwdDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiSwishLnBwdDesc))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG swish_ln_bwd NULL desc" v
+      encode-RtFfiSwishLnBwdDesc check-RtFfiSwishLnBwdDesc))
+
+  ;; ---- WGMMA ----
+
+  ;; Jagged attention over B packed sequences. mode is 0 or 1 for softmax and 2 or 3 for HSTU, odd when causal.
+  (struct RtFfiWgmmaJaggedAttnDesc
+    (q-h int) (k-h int) (v-h int) (cu-q-h int) (cu-k-h int) (out-h int) (lse-h int) (b int) (total-q int)
+    (total-k int) (max-q int) (h int) (h-kv int) (head-dim int) (mode int) (eff-scale int) (out-scale int)
+    (reserved0 int) (reserved1 int))
+
+  ;; Field spec of RtFfiWgmmaJaggedAttnDesc.
+  (defmacro RtFfiWgmmaJaggedAttnDesc-spec (k &rest v)
+    `(,k RtFfiWgmmaJaggedAttnDesc "RtFfiWgmmaJaggedAttnDesc" 128 8 ,@v
+     ("q_h" u64 0) ("k_h" u64 8) ("v_h" u64 16) ("cu_q_h" u64 24) ("cu_k_h" u64 32) ("out_h" u64 40)
+     ("lse_h" u64 48) ("B" i64 56) ("total_q" i64 64) ("total_k" i64 72) ("max_q" i64 80) ("H" i64 88)
+     ("H_kv" i64 96) ("head_dim" i32 104) ("mode" u32 108) ("eff_scale" f32 112) ("out_scale" f32 116)
+     ("reserved0" u32 120) ("reserved1" u32 124)))
+
+  ;; Layout table of RtFfiWgmmaJaggedAttnDesc.
+  (def layout-RtFfiWgmmaJaggedAttnDesc () -> AbiLayout (RtFfiWgmmaJaggedAttnDesc-spec abi-layout))
+
+  ;; Decodes the 128 bytes of a RtFfiWgmmaJaggedAttnDesc.
+  (def decode-RtFfiWgmmaJaggedAttnDesc ((b str)) -> RtFfiWgmmaJaggedAttnDesc
+    (RtFfiWgmmaJaggedAttnDesc-spec abi-decode b))
+
+  ;; Encodes to 128 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiWgmmaJaggedAttnDesc ((v RtFfiWgmmaJaggedAttnDesc)) -> (Result str AbiErr)
+    (RtFfiWgmmaJaggedAttnDesc-spec abi-encode v))
+
+  ;; True when the attention of d is too large for the launch grid. A batch without queries launches nothing.
+  (def- grid-too-large? ((d RtFfiWgmmaJaggedAttnDesc)) -> bool
+    (let ((b (RtFfiWgmmaJaggedAttnDesc-b d)) (mq (RtFfiWgmmaJaggedAttnDesc-max-q d)))
+      (and (> b 0) (> (RtFfiWgmmaJaggedAttnDesc-total-q d) 0) (> mq 0)
+           (or (> mq 4194240) (> (* b (RtFfiWgmmaJaggedAttnDesc-h d)) 2147483647)))))
+
+  ;; Refuses a descriptor that alien_ml_ffi_wgmma_jagged_attn_fwd refuses before it looks up a tensor. Codes:
+  ;; 1 reserved, 2 head-dim, 3 mode, 4 shape, 5 scales, 6 overflow, 7 launch grid.
+  (def check-RtFfiWgmmaJaggedAttnDesc ((d RtFfiWgmmaJaggedAttnDesc)) -> (Result RtFfiWgmmaJaggedAttnDesc AbiErr)
+    (abi-ranged (RtFfiWgmmaJaggedAttnDesc-spec abi-misfit d)
+      (let* ((dim (RtFfiWgmmaJaggedAttnDesc-head-dim d))
+             (b (RtFfiWgmmaJaggedAttnDesc-b d))
+             (tq (RtFfiWgmmaJaggedAttnDesc-total-q d))
+             (tk (RtFfiWgmmaJaggedAttnDesc-total-k d))
+             (h (RtFfiWgmmaJaggedAttnDesc-h d))
+             (hkv (RtFfiWgmmaJaggedAttnDesc-h-kv d))
+             (code (cond
+                     ((not (and (= (RtFfiWgmmaJaggedAttnDesc-reserved0 d) 0)
+                                (= (RtFfiWgmmaJaggedAttnDesc-reserved1 d) 0))) 1)
+                     ((not (or (= dim 64) (= dim 128) (= dim 192) (= dim 256))) 2)
+                     ((> (RtFfiWgmmaJaggedAttnDesc-mode d) 3) 3)
+                     ((or (< b 0) (< tq 0) (< tk 0) (< (RtFfiWgmmaJaggedAttnDesc-max-q d) 0) (<= h 0) (<= hkv 0)
+                          (not (= (mod h hkv) 0))) 4)
+                     ((not (and (f32-finite? (RtFfiWgmmaJaggedAttnDesc-eff-scale d))
+                                (f32-finite? (RtFfiWgmmaJaggedAttnDesc-out-scale d)))) 5)
+                     ((not (and (< b (i64-max)) (fits? h dim) (fits? hkv dim) (fits? tq (* h dim))
+                                (fits? tk (* hkv dim)))) 6)
+                     ((grid-too-large? d) 7)
+                     (t 0))))
+        (desc-result d "wgmma_jagged_attn_fwd" code (>= code 6)))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiWgmmaJaggedAttnDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiWgmmaJaggedAttnDesc AbiErr) !e
+    (abi-read mem p 128 "ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc"
+      decode-RtFfiWgmmaJaggedAttnDesc check-RtFfiWgmmaJaggedAttnDesc))
+
+  ;; Writes v to p.
+  (def (write-RtFfiWgmmaJaggedAttnDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiWgmmaJaggedAttnDesc))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc" v
+      encode-RtFfiWgmmaJaggedAttnDesc check-RtFfiWgmmaJaggedAttnDesc))
+
+  ;; Matrix products of G row groups. epilogue is 0 none, 1 ReLU, 2 SiLU or 3 GELU.
+  (struct RtFfiWgmmaGroupedGemmDesc
+    (x-h int) (w-h int) (offsets-h int) (bias-h int) (alpha-h int) (out-h int) (g int) (total-m int) (k int)
+    (n int) (ab-scale int) (out-inv-scale int) (epilogue int) (reserved int))
+
+  ;; Field spec of RtFfiWgmmaGroupedGemmDesc.
+  (defmacro RtFfiWgmmaGroupedGemmDesc-spec (k &rest v)
+    `(,k RtFfiWgmmaGroupedGemmDesc "RtFfiWgmmaGroupedGemmDesc" 96 8 ,@v
+     ("x_h" u64 0) ("w_h" u64 8) ("offsets_h" u64 16) ("bias_h" u64 24) ("alpha_h" u64 32) ("out_h" u64 40)
+     ("G" i64 48) ("total_M" i64 56) ("K" i64 64) ("N" i64 72) ("ab_scale" f32 80) ("out_inv_scale" f32 84)
+     ("epilogue" u32 88) ("reserved" u32 92)))
+
+  ;; Layout table of RtFfiWgmmaGroupedGemmDesc.
+  (def layout-RtFfiWgmmaGroupedGemmDesc () -> AbiLayout (RtFfiWgmmaGroupedGemmDesc-spec abi-layout))
+
+  ;; Decodes the 96 bytes of a RtFfiWgmmaGroupedGemmDesc.
+  (def decode-RtFfiWgmmaGroupedGemmDesc ((b str)) -> RtFfiWgmmaGroupedGemmDesc
+    (RtFfiWgmmaGroupedGemmDesc-spec abi-decode b))
+
+  ;; Encodes to 96 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiWgmmaGroupedGemmDesc ((v RtFfiWgmmaGroupedGemmDesc)) -> (Result str AbiErr)
+    (RtFfiWgmmaGroupedGemmDesc-spec abi-encode v))
+
+  ;; Refuses a descriptor that alien_ml_ffi_wgmma_grouped_gemm refuses before it looks up a tensor. Codes:
+  ;; 1 reserved, 2 epilogue, 3 negative shape, 4 scales, 5 overflow.
+  (def check-RtFfiWgmmaGroupedGemmDesc ((d RtFfiWgmmaGroupedGemmDesc)) -> (Result RtFfiWgmmaGroupedGemmDesc AbiErr)
+    (abi-ranged (RtFfiWgmmaGroupedGemmDesc-spec abi-misfit d)
+      (let* ((g (RtFfiWgmmaGroupedGemmDesc-g d))
+             (m (RtFfiWgmmaGroupedGemmDesc-total-m d))
+             (k (RtFfiWgmmaGroupedGemmDesc-k d))
+             (n (RtFfiWgmmaGroupedGemmDesc-n d))
+             (code (cond
+                     ((not (= (RtFfiWgmmaGroupedGemmDesc-reserved d) 0)) 1)
+                     ((> (RtFfiWgmmaGroupedGemmDesc-epilogue d) 3) 2)
+                     ((or (< g 0) (< m 0) (< k 0) (< n 0)) 3)
+                     ((not (and (f32-finite? (RtFfiWgmmaGroupedGemmDesc-ab-scale d))
+                                (f32-finite? (RtFfiWgmmaGroupedGemmDesc-out-inv-scale d)))) 4)
+                     ((not (and (< g (i64-max)) (fits? m k) (fits? g n) (fits? m n) (fits? (* g n) k))) 5)
+                     (t 0))))
+        (desc-result d "wgmma_grouped_gemm" code (= code 5)))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiWgmmaGroupedGemmDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiWgmmaGroupedGemmDesc AbiErr) !e
+    (abi-read mem p 96 "ERR_INVALID_ARG wgmma_grouped_gemm NULL desc"
+      decode-RtFfiWgmmaGroupedGemmDesc check-RtFfiWgmmaGroupedGemmDesc))
+
+  ;; Writes v to p.
+  (def (write-RtFfiWgmmaGroupedGemmDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiWgmmaGroupedGemmDesc))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG wgmma_grouped_gemm NULL desc" v
+      encode-RtFfiWgmmaGroupedGemmDesc check-RtFfiWgmmaGroupedGemmDesc))
+
+  ;; ---- cuBLASLt FP8 ----
+
+  ;; FP8 matrix product with epilogue, scaling and maxima. The dtypes are 0 E4M3, 1 E5M2, 2 BF16, 3 F16 and 4 F32.
+  (struct RtFfiFp8LtGemmDesc
+    (a-h int) (b-h int) (c-h int) (d-h int) (bias-h int) (scale-a-h int) (scale-b-h int) (scale-c-h int)
+    (scale-d-h int) (amax-d-h int) (row-amax-d-h int) (m int) (n int) (k int) (alpha int) (beta int) (a-dtype int)
+    (b-dtype int) (d-dtype int) (bias-dtype int) (epilogue int) (scale-mode int) (trans-a int) (trans-b int)
+    (fast-accum int) (reserved int))
+
+  ;; Field spec of RtFfiFp8LtGemmDesc.
+  (defmacro RtFfiFp8LtGemmDesc-spec (k &rest v)
+    `(,k RtFfiFp8LtGemmDesc "RtFfiFp8LtGemmDesc" 160 8 ,@v
+     ("a_h" u64 0) ("b_h" u64 8) ("c_h" u64 16) ("d_h" u64 24) ("bias_h" u64 32) ("scale_a_h" u64 40)
+     ("scale_b_h" u64 48) ("scale_c_h" u64 56) ("scale_d_h" u64 64) ("amax_d_h" u64 72) ("row_amax_d_h" u64 80)
+     ("M" i64 88) ("N" i64 96) ("K" i64 104) ("alpha" f32 112) ("beta" f32 116) ("a_dtype" u32 120)
+     ("b_dtype" u32 124) ("d_dtype" u32 128) ("bias_dtype" u32 132) ("epilogue" u32 136) ("scale_mode" u32 140)
+     ("trans_a" u32 144) ("trans_b" u32 148) ("fast_accum" u32 152) ("reserved" u32 156)))
+
+  ;; Layout table of RtFfiFp8LtGemmDesc.
+  (def layout-RtFfiFp8LtGemmDesc () -> AbiLayout (RtFfiFp8LtGemmDesc-spec abi-layout))
+
+  ;; Decodes the 160 bytes of a RtFfiFp8LtGemmDesc.
+  (def decode-RtFfiFp8LtGemmDesc ((b str)) -> RtFfiFp8LtGemmDesc (RtFfiFp8LtGemmDesc-spec abi-decode b))
+
+  ;; Encodes to 160 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiFp8LtGemmDesc ((v RtFfiFp8LtGemmDesc)) -> (Result str AbiErr)
+    (RtFfiFp8LtGemmDesc-spec abi-encode v))
+
+  ;; True when size n lies in [1, INT_MAX].
+  (def- blas-size? ((n int)) -> bool (and (<= 1 n) (<= n 2147483647)))
+
+  ;; Reason code of the enums and optional handles of d, or 0: -5 to -7 dtypes, -8 epilogue, -9 scale mode, -10
+  ;; bias dtype, -11 bias without epilogue, -12 scales without a mode, -13 output scales without an FP8 output,
+  ;; -14 residual without beta. An odd epilogue has a bias.
+  (def- fp8-operand-code ((d RtFfiFp8LtGemmDesc)) -> i64
+    (let ((a (RtFfiFp8LtGemmDesc-a-dtype d)) (b (RtFfiFp8LtGemmDesc-b-dtype d)) (out (RtFfiFp8LtGemmDesc-d-dtype d))
+          (bias (RtFfiFp8LtGemmDesc-bias-dtype d)) (biased (= (mod (RtFfiFp8LtGemmDesc-epilogue d) 2) 1))
+          (no-scale-c (= (RtFfiFp8LtGemmDesc-scale-c-h d) 0)))
+      (cond
+        ((or (> a 1) (> b 1)) -5)
+        ((and (= a 1) (= b 1)) -6)
+        ((> out 4) -7)
+        ((> (RtFfiFp8LtGemmDesc-epilogue d) 7) -8)
+        ((> (RtFfiFp8LtGemmDesc-scale-mode d) 2) -9)
+        ((and biased (or (< bias 2) (> bias 4))) -10)
+        ((not (or biased (= (RtFfiFp8LtGemmDesc-bias-h d) 0))) -11)
+        ((and (= (RtFfiFp8LtGemmDesc-scale-mode d) 0)
+              (not (and (= (RtFfiFp8LtGemmDesc-scale-a-h d) 0) (= (RtFfiFp8LtGemmDesc-scale-b-h d) 0)))) -12)
+        ((and (> out 1) (not (and no-scale-c (= (RtFfiFp8LtGemmDesc-scale-d-h d) 0)))) -13)
+        ((and (= (mod (RtFfiFp8LtGemmDesc-beta d) 2147483648) 0)
+              (not (and no-scale-c (= (RtFfiFp8LtGemmDesc-c-h d) 0)))) -14)
+        (t 0))))
+
+  ;; Reason code of d, or 0: -1 reserved, -2 a flag above 1, -3 dimensions, -4 alpha or beta, then the operands.
+  (def- fp8-code ((d RtFfiFp8LtGemmDesc)) -> i64
+    (cond
+      ((not (= (RtFfiFp8LtGemmDesc-reserved d) 0)) -1)
+      ((or (> (RtFfiFp8LtGemmDesc-trans-a d) 1) (> (RtFfiFp8LtGemmDesc-trans-b d) 1)
+           (> (RtFfiFp8LtGemmDesc-fast-accum d) 1)) -2)
+      ((not (and (blas-size? (RtFfiFp8LtGemmDesc-m d)) (blas-size? (RtFfiFp8LtGemmDesc-n d))
+                 (blas-size? (RtFfiFp8LtGemmDesc-k d)))) -3)
+      ((not (and (f32-finite? (RtFfiFp8LtGemmDesc-alpha d)) (f32-finite? (RtFfiFp8LtGemmDesc-beta d)))) -4)
+      (t (fp8-operand-code d))))
+
+  ;; Refuses a descriptor that alien_ml_ffi_fp8_lt_gemm_ex refuses before it looks up a tensor.
+  (def check-RtFfiFp8LtGemmDesc ((d RtFfiFp8LtGemmDesc)) -> (Result RtFfiFp8LtGemmDesc AbiErr)
+    (abi-ranged (RtFfiFp8LtGemmDesc-spec abi-misfit d)
+      (let ((code (fp8-code d)))
+        (cond
+          ((= code 0) (Ok d))
+          ((or (= code -10) (and (<= -7 code) (<= code -5)))
+           (abi-fail (RT_FFI_E_DTYPE)
+             (cat "ERR_DTYPE fp8_lt_gemm_ex invalid dtype (" (str code) ": a=" (str (RtFfiFp8LtGemmDesc-a-dtype d))
+                  " b=" (str (RtFfiFp8LtGemmDesc-b-dtype d)) " d=" (str (RtFfiFp8LtGemmDesc-d-dtype d))
+                  " bias=" (str (RtFfiFp8LtGemmDesc-bias-dtype d)) ")")))
+          ((= code -3)
+           (abi-fail (RT_FFI_E_INVAL)
+             (cat "ERR_SHAPE fp8_lt_gemm_ex invalid dimensions or overflow (-3: M=" (str (RtFfiFp8LtGemmDesc-m d))
+                  " N=" (str (RtFfiFp8LtGemmDesc-n d)) " K=" (str (RtFfiFp8LtGemmDesc-k d)) ")")))
+          (t
+           (abi-fail (RT_FFI_E_INVAL)
+             (cat "ERR_INVALID_ARG fp8_lt_gemm_ex invalid descriptor (" (str code) ": epi="
+                  (str (RtFfiFp8LtGemmDesc-epilogue d)) " scale_mode=" (str (RtFfiFp8LtGemmDesc-scale-mode d))
+                  ")")))))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiFp8LtGemmDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtFfiFp8LtGemmDesc AbiErr) !e
+    (abi-read mem p 160 "ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc"
+      decode-RtFfiFp8LtGemmDesc check-RtFfiFp8LtGemmDesc))
+
+  ;; Writes v to p.
+  (def (write-RtFfiFp8LtGemmDesc m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiFp8LtGemmDesc))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc" v
+      encode-RtFfiFp8LtGemmDesc check-RtFfiFp8LtGemmDesc)))

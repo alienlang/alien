@@ -1,0 +1,454 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_abi_tensor.aln -- Tensor views, DLPack descriptors, plan buffers and counters.
+;;;
+;;; The structs RtFfiTensorView and RtDL* of ext/ml/rt_ffi_api.h and all structs of ext/ml/rt_dlpack.h, with the
+;;; checks that the C entry points apply to them. See cuda_ffi_abi for the memory and layout rules.
+;;;
+;;; Every struct X has layout-X, decode-X and encode-X. A struct that crosses the ABI on its own also has read-X
+;;; and write-X, which refuse a NULL pointer with the text of the C entry point.
+
+(module cuda_ffi_abi_tensor
+  (export RtFfiTensorView make-RtFfiTensorView RtFfiTensorView-p RtFfiTensorView-data RtFfiTensorView-dev-ptr
+          RtFfiTensorView-handle RtFfiTensorView-numel RtFfiTensorView-nbytes RtFfiTensorView-dtype
+          RtFfiTensorView-elem-bytes RtFfiTensorView-device-type RtFfiTensorView-device-id
+          RtFfiTensorView-read-only RtFfiTensorView-reserved layout-RtFfiTensorView decode-RtFfiTensorView
+          encode-RtFfiTensorView check-RtFfiTensorView read-RtFfiTensorView write-RtFfiTensorView
+          RtDLDevice make-RtDLDevice RtDLDevice-p RtDLDevice-device-type RtDLDevice-device-id layout-RtDLDevice
+          decode-RtDLDevice encode-RtDLDevice
+          RtDLDataType make-RtDLDataType RtDLDataType-p RtDLDataType-code RtDLDataType-bits RtDLDataType-lanes
+          layout-RtDLDataType decode-RtDLDataType encode-RtDLDataType
+          RtDLTensor make-RtDLTensor RtDLTensor-p RtDLTensor-data RtDLTensor-device RtDLTensor-ndim
+          RtDLTensor-dtype RtDLTensor-shape RtDLTensor-strides RtDLTensor-byte-offset layout-RtDLTensor
+          decode-RtDLTensor encode-RtDLTensor
+          RtDLManagedTensor make-RtDLManagedTensor RtDLManagedTensor-p RtDLManagedTensor-dl-tensor
+          RtDLManagedTensor-manager-ctx RtDLManagedTensor-deleter layout-RtDLManagedTensor decode-RtDLManagedTensor
+          encode-RtDLManagedTensor read-RtDLManagedTensor write-RtDLManagedTensor dl-dtype-of dtype-of-dl DlExtent
+          make-DlExtent DlExtent-dtype DlExtent-numel dl-rank-ok? dl-tensor-extent dl-tensor-address
+          RtDlPtrArg make-RtDlPtrArg RtDlPtrArg-p RtDlPtrArg-dev-ptr RtDlPtrArg-numel RtDlPtrArg-dtype
+          RtDlPtrArg-flags layout-RtDlPtrArg decode-RtDlPtrArg encode-RtDlPtrArg plan-max-io check-ptr-args
+          decode-ptr-args encode-ptr-args read-ptr-args write-ptr-args
+          RtDlPlanStats make-RtDlPlanStats RtDlPlanStats-p RtDlPlanStats-n-ops RtDlPlanStats-cgraph-enable
+          RtDlPlanStats-cg-captured RtDlPlanStats-cg-disabled RtDlPlanStats-cg-captures RtDlPlanStats-cg-replays
+          RtDlPlanStats-cg-in-copies RtDlPlanStats-cg-in-skipped RtDlPlanStats-cg-copy-batches layout-RtDlPlanStats
+          decode-RtDlPlanStats encode-RtDlPlanStats read-RtDlPlanStats write-RtDlPlanStats
+          RtDlPlanPatchStats make-RtDlPlanPatchStats RtDlPlanPatchStats-p RtDlPlanPatchStats-patch-enable
+          RtDlPlanPatchStats-patch-live RtDlPlanPatchStats-patch-inputs RtDlPlanPatchStats-patch-outputs
+          RtDlPlanPatchStats-hits RtDlPlanPatchStats-fallbacks RtDlPlanPatchStats-d2d-bytes-saved
+          RtDlPlanPatchStats-node-sets RtDlPlanPatchStats-released-bytes layout-RtDlPlanPatchStats
+          decode-RtDlPlanPatchStats encode-RtDlPlanPatchStats read-RtDlPlanPatchStats write-RtDlPlanPatchStats
+          RtDlPoolStats make-RtDlPoolStats RtDlPoolStats-p RtDlPoolStats-pool-bytes RtDlPoolStats-cap-bytes
+          RtDlPoolStats-entries RtDlPoolStats-trims RtDlPoolStats-trimmed-bytes RtDlPoolStats-evictions
+          RtDlPoolStats-oom-flushes layout-RtDlPoolStats decode-RtDlPoolStats encode-RtDlPoolStats
+          read-RtDlPoolStats write-RtDlPoolStats)
+  (import result :only (Result Ok Err))
+  (import cuda_ffi_abi)
+  (import cuda_ffi_abi_status
+    :only (RT_FFI_E_INVAL RT_FFI_E_DTYPE RT_FFI_E_UNSUPPORTED dtype-bytes))
+
+  ;; ---- Tensor view ----
+
+  ;; Description of one live tensor. data is the host address and dev-ptr the CUDA address, and one of them is 0.
+  (struct RtFfiTensorView
+    (data int) (dev-ptr int) (handle int) (numel int) (nbytes int) (dtype int) (elem-bytes int) (device-type int)
+    (device-id int) (read-only int) (reserved int))
+
+  ;; Field spec of RtFfiTensorView.
+  (defmacro RtFfiTensorView-spec (k &rest v)
+    `(,k RtFfiTensorView "RtFfiTensorView" 64 8 ,@v
+     ("data" ptr 0) ("dev_ptr" u64 8) ("handle" u64 16) ("numel" i64 24) ("nbytes" u64 32) ("dtype" i32 40)
+     ("elem_bytes" i32 44) ("device_type" i32 48) ("device_id" i32 52) ("read_only" i32 56) ("reserved" i32 60)))
+
+  ;; Layout table of RtFfiTensorView.
+  (def layout-RtFfiTensorView () -> AbiLayout (RtFfiTensorView-spec abi-layout))
+
+  ;; Decodes the 64 bytes of a RtFfiTensorView.
+  (def decode-RtFfiTensorView ((b str)) -> RtFfiTensorView (RtFfiTensorView-spec abi-decode b))
+
+  ;; Encodes to 64 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiTensorView ((v RtFfiTensorView)) -> (Result str AbiErr) (RtFfiTensorView-spec abi-encode v))
+
+  ;; Refuses a view that the runtime never fills: an unknown dtype, a size that does not cover numel elements, an
+  ;; address on the wrong device, or a flag other than 0 and 1.
+  (def check-RtFfiTensorView ((v RtFfiTensorView)) -> (Result RtFfiTensorView AbiErr)
+    (abi-ranged (RtFfiTensorView-spec abi-misfit v)
+      (let ((es (dtype-bytes (RtFfiTensorView-dtype v))) (cuda (= (RtFfiTensorView-device-type v) 2)))
+        (cond
+          ((= es 0) (abi-fail (RT_FFI_E_DTYPE) "ERR_BAD_DTYPE unknown dtype"))
+          ((or (not (= (RtFfiTensorView-elem-bytes v) es))
+               (< (RtFfiTensorView-numel v) 0)
+               (< (RtFfiTensorView-nbytes v) (* (RtFfiTensorView-numel v) es))
+               (not (or cuda (= (RtFfiTensorView-device-type v) 1)))
+               (not (= (if cuda (RtFfiTensorView-data v) (RtFfiTensorView-dev-ptr v)) 0))
+               (< (RtFfiTensorView-device-id v) 0)
+               (not (or (= (RtFfiTensorView-read-only v) 0) (= (RtFfiTensorView-read-only v) 1)))
+               (not (= (RtFfiTensorView-reserved v) 0)))
+           (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG inconsistent tensor view"))
+          (t (Ok v))))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiTensorView m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtFfiTensorView AbiErr) !e
+    (abi-read mem p 64 "ERR_INVALID_ARG NULL view" decode-RtFfiTensorView check-RtFfiTensorView))
+
+  ;; Writes v to p.
+  (def (write-RtFfiTensorView m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiTensorView))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG NULL view" v encode-RtFfiTensorView check-RtFfiTensorView))
+
+  ;; ---- Legacy DLPack ----
+
+  ;; DLPack device. The type is 1 for host memory and 2 for CUDA.
+  (struct RtDLDevice
+    (device-type int) (device-id int))
+
+  ;; Field spec of RtDLDevice.
+  (defmacro RtDLDevice-spec (k &rest v)
+    `(,k RtDLDevice "RtDLDevice" 8 4 ,@v
+     ("device_type" i32 0) ("device_id" i32 4)))
+
+  ;; Layout table of RtDLDevice.
+  (def layout-RtDLDevice () -> AbiLayout (RtDLDevice-spec abi-layout))
+
+  ;; Decodes the 8 bytes of a RtDLDevice.
+  (def decode-RtDLDevice ((b str)) -> RtDLDevice (RtDLDevice-spec abi-decode b))
+
+  ;; Encodes to 8 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDLDevice ((v RtDLDevice)) -> (Result str AbiErr) (RtDLDevice-spec abi-encode v))
+
+  ;; DLPack element type. The code is 0 int, 1 uint, 2 float, 4 bfloat or 6 bool.
+  (struct RtDLDataType
+    (code int) (bits int) (lanes int))
+
+  ;; Field spec of RtDLDataType.
+  (defmacro RtDLDataType-spec (k &rest v)
+    `(,k RtDLDataType "RtDLDataType" 4 2 ,@v
+     ("code" u8 0) ("bits" u8 1) ("lanes" u16 2)))
+
+  ;; Layout table of RtDLDataType.
+  (def layout-RtDLDataType () -> AbiLayout (RtDLDataType-spec abi-layout))
+
+  ;; Decodes the 4 bytes of a RtDLDataType.
+  (def decode-RtDLDataType ((b str)) -> RtDLDataType (RtDLDataType-spec abi-decode b))
+
+  ;; Encodes to 4 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDLDataType ((v RtDLDataType)) -> (Result str AbiErr) (RtDLDataType-spec abi-encode v))
+
+  ;; DLPack tensor. shape and strides are the addresses of ndim int64 values, and strides 0 means row-major.
+  (struct RtDLTensor
+    (data int) (device RtDLDevice) (ndim int) (dtype RtDLDataType) (shape int) (strides int) (byte-offset int))
+
+  ;; Field spec of RtDLTensor.
+  (defmacro RtDLTensor-spec (k &rest v)
+    `(,k RtDLTensor "RtDLTensor" 48 8 ,@v
+     ("data" ptr 0) ("device" (via decode-RtDLDevice encode-RtDLDevice 4 8) 8) ("ndim" i32 16)
+     ("dtype" (via decode-RtDLDataType encode-RtDLDataType 2 4) 20) ("shape" ptr 24) ("strides" ptr 32)
+     ("byte_offset" u64 40)))
+
+  ;; Layout table of RtDLTensor.
+  (def layout-RtDLTensor () -> AbiLayout (RtDLTensor-spec abi-layout))
+
+  ;; Decodes the 48 bytes of a RtDLTensor.
+  (def decode-RtDLTensor ((b str)) -> RtDLTensor (RtDLTensor-spec abi-decode b))
+
+  ;; Encodes to 48 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDLTensor ((v RtDLTensor)) -> (Result str AbiErr) (RtDLTensor-spec abi-encode v))
+
+  ;; Legacy DLPack DLManagedTensor. deleter is a C function pointer that takes the address of this struct, or 0.
+  (struct RtDLManagedTensor
+    (dl-tensor RtDLTensor) (manager-ctx int) (deleter int))
+
+  ;; Field spec of RtDLManagedTensor.
+  (defmacro RtDLManagedTensor-spec (k &rest v)
+    `(,k RtDLManagedTensor "RtDLManagedTensor" 64 8 ,@v
+     ("dl_tensor" (via decode-RtDLTensor encode-RtDLTensor 8 48) 0) ("manager_ctx" ptr 48) ("deleter" ptr 56)))
+
+  ;; Layout table of RtDLManagedTensor.
+  (def layout-RtDLManagedTensor () -> AbiLayout (RtDLManagedTensor-spec abi-layout))
+
+  ;; Decodes the 64 bytes of a RtDLManagedTensor.
+  (def decode-RtDLManagedTensor ((b str)) -> RtDLManagedTensor (RtDLManagedTensor-spec abi-decode b))
+
+  ;; Encodes to 64 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDLManagedTensor ((v RtDLManagedTensor)) -> (Result str AbiErr)
+    (RtDLManagedTensor-spec abi-encode v))
+
+  ;; Reads the descriptor of an import. dl-tensor-extent and dl-tensor-address then check the tensor in it.
+  (def (read-RtDLManagedTensor m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtDLManagedTensor AbiErr) !e
+    (abi-read mem p 64 "ERR_INVALID_ARG NULL mt or out_h" decode-RtDLManagedTensor abi-any))
+
+  ;; Writes the descriptor of an export into memory that the caller allocated.
+  (def (write-RtDLManagedTensor m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDLManagedTensor))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG NULL mt or out_h" v encode-RtDLManagedTensor abi-any))
+
+  ;; ---- DLPack import checks ----
+  ;; Same order, codes and texts as alien_ml_dlpack_from_dlpack. The session compares the device in between.
+
+  ;; DLPack element type of runtime dtype dt, or nil for an unknown code.
+  (def dl-dtype-of ((dt int)) -> (? RtDLDataType)
+    (let ((bits (* 8 (dtype-bytes dt))))
+      (cond
+        ((= bits 0) nil)
+        ((or (= dt 2) (= dt 4)) (make-RtDLDataType 0 bits 1))
+        ((or (= dt 3) (= dt 5) (= dt 9)) (make-RtDLDataType 1 bits 1))
+        ((= dt 6) (make-RtDLDataType 6 bits 1))
+        ((= dt 8) (make-RtDLDataType 4 bits 1))
+        (t (make-RtDLDataType 2 bits 1)))))
+
+  ;; First runtime dtype at or above dt whose DLPack type is d, or -1.
+  (def- dtype-scan ((d RtDLDataType) (dt i64)) -> i64
+    (cond ((> dt 9) -1) ((equal (dl-dtype-of dt) d) dt) (t (dtype-scan d (+ dt 1)))))
+
+  ;; Runtime dtype of a DLPack element type, or -1. Vector lanes and sub-byte widths have none.
+  (def dtype-of-dl ((d RtDLDataType)) -> i64 (dtype-scan d 0))
+
+  ;; Dtype code and element count of an imported tensor.
+  (struct DlExtent (dtype i64) (numel int))
+
+  ;; Product of the dimensions, or -1 for a negative one or a prefix product above INT64_MAX.
+  (def- dims-product ((dims (list int)) (acc int)) -> int
+    (cond
+      ((null dims) acc)
+      ((or (not (abi-fits? "i64" (car dims))) (< (car dims) 0) (> (* acc (car dims)) (i64-max))) -1)
+      (t (dims-product (cdr dims) (* acc (car dims))))))
+
+  ;; True when strides are the row-major ones, both lists from the last dimension on. A dimension of one may
+  ;; have any stride.
+  (def- row-major? ((dims (list int)) (strides (list int)) (step int)) -> bool
+    (cond
+      ((null dims) t)
+      ((null strides) nil)
+      ((or (= (car dims) 1) (= (car strides) step)) (row-major? (cdr dims) (cdr strides) (* step (car dims))))
+      (t nil)))
+
+  ;; The refusal of the first stride that does not fit int64, or nil.
+  (def- stride-misfit ((strides (list int))) -> (? AbiErr)
+    (cond
+      ((null strides) nil)
+      ((abi-fits? "i64" (car strides)) (stride-misfit (cdr strides)))
+      (t (abi-range-err "i64" "RtDLTensor.strides element" (car strides)))))
+
+  ;; Dtype and element count of tensor x. dims and strides are the values at x.shape and x.strides, which the
+  ;; caller reads with abi-read-words once dl-rank-ok? holds. Every stride has to fit int64, also one that the
+  ;; layout rule ignores. That rule counts only when x.strides is not NULL and the tensor is not empty.
+  (def dl-tensor-extent ((x RtDLTensor) (dims (list int)) (strides (list int))) -> (Result DlExtent AbiErr)
+    (abi-ranged (RtDLTensor-spec abi-misfit x)
+      (abi-ranged (stride-misfit strides)
+        (let ((dt (dtype-of-dl (RtDLTensor-dtype x))) (n (dims-product dims 1)))
+          (cond
+            ((or (not (dl-rank-ok? x)) (not (= (len dims) (RtDLTensor-ndim x))))
+             (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG invalid DLPack ndim or shape"))
+            ((< dt 0) (abi-fail (RT_FFI_E_DTYPE) "ERR_BAD_DTYPE unsupported DLPack dtype"))
+            ((< n 0) (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+            ((and (not (= (RtDLTensor-strides x) 0)) (> n 0) (not (row-major? (reverse dims) (reverse strides) 1)))
+             (abi-fail (RT_FFI_E_UNSUPPORTED) "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+            (t (Ok (make-DlExtent dt n))))))))
+
+  ;; True when x has 0 to 8 dimensions and a shape pointer for them. Reading the shape is safe only then.
+  (def dl-rank-ok? ((x RtDLTensor)) -> bool
+    (let ((nd (RtDLTensor-ndim x)))
+      (and (<= 0 nd) (<= nd 8) (abi-fits? "ptr" (RtDLTensor-shape x))
+           (or (= nd 0) (not (= (RtDLTensor-shape x) 0))))))
+
+  ;; Address of the first element of tensor x with extent e. Only an empty tensor may have a NULL data pointer.
+  (def dl-tensor-address ((x RtDLTensor) (e DlExtent)) -> (Result int AbiErr)
+    (abi-ranged (RtDLTensor-spec abi-misfit x)
+      (let ((addr (+ (RtDLTensor-data x) (RtDLTensor-byte-offset x))) (live (> (DlExtent-numel e) 0)))
+        (cond
+          ((and live (= (RtDLTensor-data x) 0))
+           (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG NULL DLPack data pointer"))
+          ((>= addr (u64-end)) (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG DLPack byte_offset overflow"))
+          ((and live (not (= (mod addr (dtype-bytes (DlExtent-dtype e))) 0)))
+           (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG misaligned DLPack data pointer"))
+          (t (Ok addr))))))
+
+  ;; ---- Plan buffers ----
+
+  ;; One caller-owned buffer of a plan run. Bit 0 of flags promises that the pointer stays the same across steps.
+  (struct RtDlPtrArg
+    (dev-ptr int) (numel int) (dtype int) (flags int))
+
+  ;; Field spec of RtDlPtrArg.
+  (defmacro RtDlPtrArg-spec (k &rest v)
+    `(,k RtDlPtrArg "RtDlPtrArg" 24 8 ,@v
+     ("dev_ptr" u64 0) ("numel" i64 8) ("dtype" i32 16) ("flags" u32 20)))
+
+  ;; Layout table of RtDlPtrArg.
+  (def layout-RtDlPtrArg () -> AbiLayout (RtDlPtrArg-spec abi-layout))
+
+  ;; Decodes the 24 bytes of a RtDlPtrArg.
+  (def decode-RtDlPtrArg ((b str)) -> RtDlPtrArg (RtDlPtrArg-spec abi-decode b))
+
+  ;; Encodes to 24 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDlPtrArg ((v RtDlPtrArg)) -> (Result str AbiErr) (RtDlPtrArg-spec abi-encode v))
+
+  ;; Largest number of inputs or outputs of one plan.
+  (def plan-max-io () -> i64 4096)
+
+  ;; What is wrong with one buffer, as the text around its name, or nil. A tensor has at most 64 GiB, and an
+  ;; empty buffer may sit anywhere.
+  (def- ptr-arg-problem ((a RtDlPtrArg)) -> (? (pair str str))
+    (let* ((es (dtype-bytes (RtDlPtrArg-dtype a))) (n (* es (RtDlPtrArg-numel a))) (p (RtDlPtrArg-dev-ptr a)))
+      (cond
+        ((or (= es 0) (< n 0)) (cons "bad " " dtype or numel"))
+        ((> n 68719476736) (cons "" " byte size overflow"))
+        ((= n 0) nil)
+        ((= p 0) (cons "NULL pointer on " ""))
+        ((not (= (mod p es) 0)) (cons "misaligned pointer on " ""))
+        ((>= (+ p n) (u64-end)) (cons "address range overflow on " ""))
+        (t nil))))
+
+  ;; Checks the buffers from index i on. kind is input or output and names the array in the error text.
+  (def- check-ptr-args-from ((kind str) (xs (list RtDlPtrArg)) (i i64)) -> (? AbiErr)
+    (if (null xs)
+      nil
+      (let* ((a (car xs)) (range (RtDlPtrArg-spec abi-misfit a)) (e (ptr-arg-problem a)))
+        (cond
+          ((not (null range)) range)
+          ((null e) (check-ptr-args-from kind (cdr xs) (+ i 1)))
+          (t (make-AbiErr (RT_FFI_E_INVAL) (cat "ERR_INVALID_ARG " (car e) kind "[" (str i) "]" (cdr e))))))))
+
+  ;; Checks the count of the buffers of a plan run, then each buffer in order, and returns them.
+  (def check-ptr-args ((kind str) (xs (list RtDlPtrArg))) -> (Result (list RtDlPtrArg) AbiErr)
+    (if (> (len xs) (plan-max-io))
+      (io-count-fail)
+      (let ((e (check-ptr-args-from kind xs 0))) (if (null e) (Ok xs) (Err e)))))
+
+  ;; Prepends the structs of b before offset o to acc.
+  (def- ptr-args-loop ((b str) (o i64) (acc (list RtDlPtrArg))) -> (list RtDlPtrArg)
+    (if (<= o 0) acc (ptr-args-loop b (- o 24) (cons (decode-RtDlPtrArg (sub b (- o 24) o)) acc))))
+
+  ;; Decodes consecutive RtDlPtrArg structs. b must hold a whole number of them.
+  (def decode-ptr-args ((b str)) -> (list RtDlPtrArg)
+    (if (= (mod (len b) 24) 0)
+      (ptr-args-loop b (len b) nil)
+      (abi-size-error "an array of RtDlPtrArg needs a multiple of" 24 (len b))))
+
+  ;; Appends the encodings of xs to sb.
+  (def- encode-ptr-args-loop ((xs (list RtDlPtrArg)) (sb !strbuf)) -> (Result str AbiErr)
+    (if (null xs)
+      (Ok (strbuf-to-str sb))
+      (match (encode-RtDlPtrArg (car xs))
+        ((Err e) (Err e))
+        ((Ok b) (encode-ptr-args-loop (cdr xs) (strbuf-push-str! sb b))))))
+
+  ;; Encodes consecutive RtDlPtrArg structs.
+  (def encode-ptr-args ((xs (list RtDlPtrArg))) -> (Result str AbiErr)
+    (encode-ptr-args-loop xs (strbuf-new (* 24 (len xs)))))
+
+  ;; The refusal of a buffer count that no plan has.
+  (def- (io-count-fail a) () -> (Result a AbiErr)
+    (abi-fail (RT_FFI_E_INVAL) "ERR_INVALID_ARG plan IO count out of range"))
+
+  ;; Reads and checks the n inputs or outputs of a plan run at p. The array may be NULL only when n is 0.
+  (def (read-ptr-args m !e :where (AbiMemOps m !e)) ((mem m) (p int) (n i64) (kind str))
+       -> (Result (list RtDlPtrArg) AbiErr) !e
+    (cond
+      ((or (< n 0) (> n (plan-max-io))) (io-count-fail))
+      ((= n 0) (Ok nil))
+      (t (match (abi-load mem p (* 24 n) "ERR_INVALID_ARG NULL inputs or outputs array")
+           ((Err e) (Err e))
+           ((Ok b) (check-ptr-args kind (decode-ptr-args b)))))))
+
+  ;; Checks and writes the inputs or outputs of a plan run to p. As in C, the count is checked first.
+  (def (write-ptr-args m !e :where (AbiMemOps m !e)) ((mem m) (p int) (xs (list RtDlPtrArg)) (kind str))
+       -> (Result m AbiErr) !e
+    (cond
+      ((> (len xs) (plan-max-io)) (io-count-fail))
+      ((null xs) (Ok mem))
+      (t (match (check-ptr-args kind xs)
+           ((Err e) (Err e))
+           ((Ok _)
+            (match (encode-ptr-args xs)
+              ((Err e) (Err e))
+              ((Ok b) (abi-store mem p b "ERR_INVALID_ARG NULL inputs or outputs array"))))))))
+
+  ;; ---- Counters ----
+
+  ;; CUDA graph counters of one compiled plan.
+  (struct RtDlPlanStats
+    (n-ops int) (cgraph-enable int) (cg-captured int) (cg-disabled int) (cg-captures int) (cg-replays int)
+    (cg-in-copies int) (cg-in-skipped int) (cg-copy-batches int))
+
+  ;; Field spec of RtDlPlanStats.
+  (defmacro RtDlPlanStats-spec (k &rest v)
+    `(,k RtDlPlanStats "RtDlPlanStats" 56 8 ,@v
+     ("n_ops" i32 0) ("cgraph_enable" i32 4) ("cg_captured" i32 8) ("cg_disabled" i32 12) ("cg_captures" u64 16)
+     ("cg_replays" u64 24) ("cg_in_copies" u64 32) ("cg_in_skipped" u64 40) ("cg_copy_batches" u64 48)))
+
+  ;; Layout table of RtDlPlanStats.
+  (def layout-RtDlPlanStats () -> AbiLayout (RtDlPlanStats-spec abi-layout))
+
+  ;; Decodes the 56 bytes of a RtDlPlanStats.
+  (def decode-RtDlPlanStats ((b str)) -> RtDlPlanStats (RtDlPlanStats-spec abi-decode b))
+
+  ;; Encodes to 56 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDlPlanStats ((v RtDlPlanStats)) -> (Result str AbiErr) (RtDlPlanStats-spec abi-encode v))
+
+  ;; Reads the struct at p.
+  (def (read-RtDlPlanStats m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtDlPlanStats AbiErr) !e
+    (abi-read mem p 56 "ERR_INVALID_ARG NULL out" decode-RtDlPlanStats abi-any))
+
+  ;; Writes v to p.
+  (def (write-RtDlPlanStats m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDlPlanStats))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG NULL out" v encode-RtDlPlanStats abi-any))
+
+  ;; Pointer patching counters of one compiled plan.
+  (struct RtDlPlanPatchStats
+    (patch-enable int) (patch-live int) (patch-inputs int) (patch-outputs int) (hits int) (fallbacks int)
+    (d2d-bytes-saved int) (node-sets int) (released-bytes int))
+
+  ;; Field spec of RtDlPlanPatchStats.
+  (defmacro RtDlPlanPatchStats-spec (k &rest v)
+    `(,k RtDlPlanPatchStats "RtDlPlanPatchStats" 56 8 ,@v
+     ("patch_enable" i32 0) ("patch_live" i32 4) ("patch_inputs" i32 8) ("patch_outputs" i32 12) ("hits" u64 16)
+     ("fallbacks" u64 24) ("d2d_bytes_saved" u64 32) ("node_sets" u64 40) ("released_bytes" u64 48)))
+
+  ;; Layout table of RtDlPlanPatchStats.
+  (def layout-RtDlPlanPatchStats () -> AbiLayout (RtDlPlanPatchStats-spec abi-layout))
+
+  ;; Decodes the 56 bytes of a RtDlPlanPatchStats.
+  (def decode-RtDlPlanPatchStats ((b str)) -> RtDlPlanPatchStats (RtDlPlanPatchStats-spec abi-decode b))
+
+  ;; Encodes to 56 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDlPlanPatchStats ((v RtDlPlanPatchStats)) -> (Result str AbiErr)
+    (RtDlPlanPatchStats-spec abi-encode v))
+
+  ;; Reads the struct at p.
+  (def (read-RtDlPlanPatchStats m !e :where (AbiMemOps m !e)) ((mem m) (p int))
+       -> (Result RtDlPlanPatchStats AbiErr) !e
+    (abi-read mem p 56 "ERR_INVALID_ARG NULL out" decode-RtDlPlanPatchStats abi-any))
+
+  ;; Writes v to p.
+  (def (write-RtDlPlanPatchStats m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDlPlanPatchStats))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG NULL out" v encode-RtDlPlanPatchStats abi-any))
+
+  ;; Counters of the idle device pool of one context.
+  (struct RtDlPoolStats
+    (pool-bytes int) (cap-bytes int) (entries int) (trims int) (trimmed-bytes int) (evictions int)
+    (oom-flushes int))
+
+  ;; Field spec of RtDlPoolStats.
+  (defmacro RtDlPoolStats-spec (k &rest v)
+    `(,k RtDlPoolStats "RtDlPoolStats" 56 8 ,@v
+     ("pool_bytes" u64 0) ("cap_bytes" u64 8) ("entries" u64 16) ("trims" u64 24) ("trimmed_bytes" u64 32)
+     ("evictions" u64 40) ("oom_flushes" u64 48)))
+
+  ;; Layout table of RtDlPoolStats.
+  (def layout-RtDlPoolStats () -> AbiLayout (RtDlPoolStats-spec abi-layout))
+
+  ;; Decodes the 56 bytes of a RtDlPoolStats.
+  (def decode-RtDlPoolStats ((b str)) -> RtDlPoolStats (RtDlPoolStats-spec abi-decode b))
+
+  ;; Encodes to 56 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDlPoolStats ((v RtDlPoolStats)) -> (Result str AbiErr) (RtDlPoolStats-spec abi-encode v))
+
+  ;; Reads the struct at p.
+  (def (read-RtDlPoolStats m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtDlPoolStats AbiErr) !e
+    (abi-read mem p 56 "ERR_INVALID_ARG NULL out" decode-RtDlPoolStats abi-any))
+
+  ;; Writes v to p.
+  (def (write-RtDlPoolStats m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDlPoolStats))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG NULL out" v encode-RtDlPoolStats abi-any)))
