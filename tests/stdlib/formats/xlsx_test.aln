@@ -8,6 +8,9 @@
 (import compress.archive :as arc)
 (import result :as r)
 (import doc.xlsx_xml_stream :as xxs)
+(import doc.xlsx_formula_lookup :as lk)
+(import doc.xlsx_formula_parse :as fp)
+(import doc.xlsx_formula_eval :as fe)
 
 ;; Print failure message when check fails and return cond-b.
 (def- chk ((name str) (ok bool)) -> bool
@@ -851,11 +854,46 @@
                   (cat (match (xt/xlsxcell-val (at cs 0)) ((xt/XNum x) (xt/xlsx-format-f64 x)) ((xt/XStr s) s) (_ "")) "|"
                        (let ((f (xt/xlsxcell-formula (at cs 0)))) (if (null f) "" f))))))))
 
+;; Render row coordinates from raw worksheet markup, or return the exact parser diagnostic.
+(def- parse-rows-key ((rows str)) -> str
+  (match (xxs/xlsx-parse-worksheet (cat "<worksheet><sheetData>" rows "</sheetData></worksheet>")
+           "S" 1 (vec) (vec) nil (xt/xlsx-default-limits) 100 100000)
+    ((r/Err e) e)
+    ((r/Ok p) (cells-key (xt/xlsxsheet-cells (at p 0)) 0 ""))))
+
 ;; <c> tags on the canonical path (r, s, t in order, digits only) and on the general one, which must agree on self-closing
 ;; cells, unknown types, bad styles and the 256-byte decode cap of an attribute that holds tabs or newlines.
 (def- test-cell-tag-paths () -> bool
-  (let ((one "<v>1</v></c>") (cap "xlsx: decoded text exceeds limit") (sty "xlsx: invalid style index in <c>") (typ "xlsx: unknown cell type attribute"))
+  (let ((one "<v>1</v></c>") (cap "xlsx: decoded text exceeds limit") (sty "xlsx: invalid style index in <c>") (typ "xlsx: unknown cell type attribute")
+        (row-lim (xt/make-xlsxlimits 67108864 67108864 256 1 16384 1000000 2000000 64 1048576)))
     (and
+      (chk "formula-shared-duplicate" (equal (parse-row-val "<c r=\"A1\"><f t=\"shared\" si=\"0\" si=\"1\">B1</f></c>") "xlsx: duplicate attribute on <f>"))
+      (chk "formula-shared-prefix" (equal (parse-row-val "<c r=\"A1\"><f t=\"sharedX\" si=\"0\">B1</f></c>") "|B1"))
+      (chk "formula-shared-general" (equal (parse-row-val "<c r=\"A1\"><f si='0' t='shared'>B1</f></c>") "|B1"))
+      (chk "formula-si-closing-quote" (equal (parse-row-val "<c r=\"A1\"><f t=\"shared\" si=\"0x>B1</f></c>") "xlsx: unterminated <f> attribute"))
+      (chk "formula-si-self-closing-quote" (equal (parse-row-val "<c r=\"A1\"><f t=\"shared\" si=\"0x/></c>") "xlsx: unterminated <f> attribute"))
+      (chk "row-canonical" (equal (parse-rows-key "<row r=\"3\"><c><v>1</v></c></row><row><c><v>2</v></c></row>") "3,1,0;4,1,0;"))
+      (chk "row-general" (equal (parse-rows-key "<row r='3'><c><v>1</v></c></row><row><c><v>2</v></c></row>") "3,1,0;4,1,0;"))
+      (chk "row-leading-zero" (equal (parse-rows-key "<row r=\"003\"><c><v>1</v></c></row>") "3,1,0;"))
+      (chk "row-leading-zero-17-digits" (equal (parse-rows-key "<row r=\"00000000000000001\"><c><v>1</v></c></row>") "1,1,0;"))
+      (chk "row-leading-zero-18-digits" (equal (parse-rows-key "<row r=\"000000000000000001\"><c><v>1</v></c></row>") "xlsx: invalid row index in <row>"))
+      (chk "row-leading-zero-18-digits-general" (equal (parse-rows-key "<row r=\"000000000000000001\" custom=\"1\"><c><v>1</v></c></row>")
+                                                      "xlsx: invalid row index in <row>"))
+      (chk "row-leading-zero-18-digits-self-closing" (equal (parse-rows-key "<row r=\"000000000000000001\"/>") "xlsx: invalid row index in <row>"))
+      (chk "row-self-closing" (equal (parse-rows-key "<row r=\"3\"/><row><c><v>1</v></c></row>") "4,1,0;"))
+      (chk "row-duplicate" (equal (parse-rows-key "<row r=\"3\" r=\"4\"/>") "xlsx: duplicate attribute on <row>"))
+      (chk "row-zero" (equal (parse-rows-key "<row r=\"0\"/>") "xlsx: invalid row index in <row>"))
+      (chk "row-overflow" (equal (parse-rows-key "<row r=\"999999999999999999999999999\"/>") "xlsx: invalid row index in <row>"))
+      (chk "row-max" (equal (parse-rows-key "<row r=\"1048576\"><c><v>1</v></c></row>") "1048576,1,0;"))
+      (chk "row-inferred-over" (equal (parse-rows-key "<row r=\"1048576\"/><row/>") "xlsx: row index exceeds max-rows"))
+      (chk "cell-different-row-limit"
+        (match (xxs/xlsx-parse-worksheet "<worksheet><sheetData><row r=\"1\"><c r=\"A2\"><v>1</v></c></row></sheetData></worksheet>"
+                 "S" 1 (vec) (vec) nil row-lim 100 100000)
+          ((r/Err e) (equal e "xlsx: cell row exceeds max-rows")) ((r/Ok _) nil)))
+      (chk "cell-different-row-limit-self-closing"
+        (match (xxs/xlsx-parse-worksheet "<worksheet><sheetData><row r=\"1\"><c r=\"A2\"/></row></sheetData></worksheet>"
+                 "S" 1 (vec) (vec) nil row-lim 100 100000)
+          ((r/Err e) (equal e "xlsx: cell row exceeds max-rows")) ((r/Ok _) nil)))
       (chk "s-tabs-over-cap" (equal (parse-row-key (cat "<c r=\"A1\" s=\"" (rep-text "\t" 260 (strbuf-new 300)) "1\">" one)) cap))
       (chk "s-lfs-over-cap" (equal (parse-row-key (cat "<c r=\"A1\" s=\"" (rep-text "\n" 260 (strbuf-new 300)) "1\">" one)) cap))
       (chk "s-lfs-over-cap-general" (equal (parse-row-key (cat "<c s=\"" (rep-text "\n" 260 (strbuf-new 300)) "1\" r=\"A1\">" one)) cap))
@@ -871,11 +909,198 @@
       (chk "child-of-cell" (and (equal (parse-row-val "<c r=\"A1\"><f>B1</f><v>2</v></c>") "2|B1") (equal (parse-row-val "<c r=\"A1\"><g>B1</g><v>2</v></c>") "2|")
                                 (equal (parse-row-val "<c r=\"A1\"><f>B1</f><w>2</w></c>") "|B1") (equal (parse-row-val "<c r=\"A1\"><u>9</u><v>2</v></c>") "2|"))))))
 
+;; Scalar references must use the sorted column index even when a dense directory is unavailable.
+(def- test-sparse-scalar-refs () -> bool
+  (let* ((raw (xt/make-xlsxsheet "S" 1 3 16384
+                (vec (xw/xlsx-num-cell 3 16384 30.0) (xw/xlsx-num-cell 2 1 20.0) (xw/xlsx-num-cell 1 16384 10.0)) nil))
+         (wb (xt/make-xlsxworkbook (vec raw) nil (vec))))
+    (and (assert-fval wb "S" "XFD1" (xt/XNum 10.0)) (assert-fval wb "S" "XFD3" (xt/XNum 30.0))
+         (assert-fval wb "S" "A2" (xt/XNum 20.0)) (assert-fval wb "S" "XFD2" (xt/XEmpty))
+         (assert-fval wb "S" "INDEX(XFD1:XFD3,1)" (xt/XNum 10.0)))))
+
+;; Extract a translated shared formula from a two-cell worksheet without ZIP machinery.
+(def- shared-follow ((f str) (anchor str) (follower str)) -> str
+  (let ((xml (cat "<worksheet><sheetData><row r=\"1\"><c r=\"" anchor "\"><f t=\"shared\" si=\"0\">" f
+                  "</f></c></row><row r=\"2\"><c r=\"" follower "\"><f t=\"shared\" si=\"0\"/></c></row></sheetData></worksheet>")))
+    (match (xxs/xlsx-parse-worksheet xml "S" 1 (vec) (vec) nil (xt/xlsx-default-limits) 10 100000)
+      ((r/Err e) e)
+      ((r/Ok p) (bind (row col ok) (xt/xlsx-parse-ref follower)
+                  (if (not ok) "bad ref"
+                    (let ((f (xt/xlsxcell-formula (xt/xlsx-sheet-cell-rc (at p 0) row col))))
+                      (if (null f) "missing" f))))))))
+
+;; Shared formulas preserve function/sheet tokens across whitespace and shift whole-column endpoints and anchors.
+(def- test-shared-token-boundaries () -> bool
+  (and
+    (chk "shared-direct-sheet-call" (equal (shared-follow "S1!LOG10(A1)" "A1" "B2") "S1!LOG10(B2)"))
+    (chk "shared-direct-quoted-sheet-call" (equal (shared-follow "'S1'!LOG10(A1)" "A1" "B2") "'S1'!LOG10(B2)"))
+    (chk "shared-anchor-before-colon" (equal (shared-follow "$A1:B2!C3" "A1" "B2") "$A2:B2!D4"))
+    (chk "shared-row-anchor-before-colon" (equal (shared-follow "A$1:B2!C3" "A1" "B2") "B$1:B2!D4"))
+    (chk "shared-anchor-col-before-colon" (equal (shared-follow "$A:B!C1" "A1" "B2") "$A:B!D2"))
+    (chk "shared-chain-before-colon" (equal (shared-follow "A1:B2:C3!D4" "A1" "B2") "B2:C3:C3!E5"))
+    (chk "shared-chain-space-before-colon" (equal (shared-follow "A1: B2 : C3 ! D4" "A1" "B2") "B2: C3 : C3 ! E5"))
+    (chk "shared-column-chain" (equal (shared-follow "SUM(A:B:C)" "A1" "B2") "SUM(A:B:C)"))
+    (chk "shared-column-chain-reversed" (equal (shared-follow "SUM(X:A:B)" "A1" "B2") "SUM(X:A:B)"))
+    (chk "shared-column-chain-name" (equal (shared-follow "SUM(MyName:A:B)" "A1" "B2") "SUM(MyName:A:B)"))
+    (chk "shared-column-chain-four" (equal (shared-follow "SUM(A:B:C:D)" "A1" "B2") "SUM(A:B:C:D)"))
+    (chk "shared-column-chain-sheets" (equal (shared-follow "SUM(S1!A:S2!B:C)" "A1" "B2") "SUM(S1!A:S2!B:C)"))
+    (chk "shared-column-chain-space" (equal (shared-follow "SUM(A : B : C)" "A1" "B2") "SUM(A : B : C)"))
+    (chk "shared-range-prefix-table" (equal (shared-follow "SUM(A:B[C],C:D)" "A1" "B2") "SUM(A:B[C],D:E)"))
+    (chk "shared-range-prefix-ident" (equal (shared-follow "SUM(A:B_name,C:D)" "A1" "B2") "SUM(A:B_name,D:E)"))
+    (chk "shared-range-prefix-cell" (equal (shared-follow "SUM(A:B1,C:D)" "A1" "B2") "SUM(A:C2,D:E)"))
+    (chk "shared-numeric-sheet-cols" (equal (shared-follow "SUM(123!A:123!B)" "A1" "B2") "SUM(123!B:123!C)"))
+    (chk "shared-name-sheet-cols" (equal (shared-follow "SUM(_S!A:_S!B)" "A1" "B2") "SUM(_S!B:_S!C)"))
+    (chk "shared-function-space" (equal (shared-follow "LOG10 (A1)" "A1" "A2") "LOG10 (A2)"))
+    (chk "shared-intersection-space" (equal (shared-follow "SUM(A1:A5 (A3:C3))" "A1" "A2") "SUM(A2:A6 (A4:C4))"))
+    (chk "shared-cell-intersection" (equal (shared-follow "A5 (A3:C3)" "A1" "A2") "A6 (A4:C4)"))
+    (chk "shared-3d-sheets" (equal (shared-follow "SUM(Jan:Dec!A1)" "A1" "B2") "SUM(Jan:Dec!B2)"))
+    (chk "shared-3d-cell-like-sheets" (equal (shared-follow "SUM(S1:S2!A1)" "A1" "B2") "SUM(S1:S2!B2)"))
+    (chk "shared-3d-quoted-sheet" (equal (shared-follow "SUM(S1:'Last Sheet'!A1)" "A1" "B2") "SUM(S1:'Last Sheet'!B2)"))
+    (chk "shared-cell-name-range" (equal (shared-follow "SUM(A1:Tax)" "A1" "B2") "SUM(B2:Tax)"))
+    (chk "shared-qualified-cols" (equal (shared-follow "SUM(S1!A:S1!B)" "A1" "B2") "SUM(S1!B:S1!C)"))
+    (chk "shared-qualified-cols-left" (equal (shared-follow "SUM(S1!B:S1!C)" "B2" "A1") "SUM(S1!A:S1!B)"))
+    (chk "shared-single-qualifier" (equal (shared-follow "SUM(S!A:B)" "A1" "B2") "SUM(S!B:C)"))
+    (chk "shared-quoted-cols" (equal (shared-follow "SUM('My Sheet'!A:'My Sheet'!B)" "A1" "B2") "SUM('My Sheet'!B:'My Sheet'!C)"))
+    (chk "shared-equivalent-qualifiers" (equal (shared-follow "SUM(S1!A:'s1' ! B)" "A1" "B2") "SUM(S1!B:'s1' ! C)"))
+    (chk "shared-qualified-cells" (equal (shared-follow "SUM(S1!A1:S1!B1)" "A1" "B2") "SUM(S1!B2:S1!C2)"))
+    (chk "shared-mismatched-sheets" (equal (shared-follow "SUM(S1!A:S2!B)" "A1" "B2") "SUM(S1!A:S2!B)"))
+    (chk "shared-table-cols" (equal (shared-follow "SUM(T[A:C],T[[A1]:[B2]],A1)" "A1" "B2") "SUM(T[A:C],T[[A1]:[B2]],B2)"))
+    (chk "shared-whole-cols-right" (equal (shared-follow "SUM(A:C)" "A1" "B1") "SUM(B:D)"))
+    (chk "shared-whole-cols-left" (equal (shared-follow "SUM(A:C)" "B1" "A1") "SUM(#REF!:B)"))
+    (chk "shared-whole-cols-down" (equal (shared-follow "SUM(A:C)" "A1" "A2") "SUM(A:C)"))
+    (chk "shared-whole-cols-intersection" (equal (shared-follow "SUM(A:C (A3:C3))" "A1" "B2") "SUM(B:D (B4:D4))"))
+    (chk "shared-whole-cols-up" (equal (shared-follow "SUM(A:C)" "A2" "A1") "SUM(A:C)"))
+    (chk "shared-sheet-space" (equal (shared-follow "S1 ! A1" "A1" "A2") "S1 ! A2"))
+    (chk "shared-sheet-tab" (equal (shared-follow "S1\t!A1" "A1" "B2") "S1\t!B2"))
+    (chk "shared-whole-cols" (equal (shared-follow "SUM(A:A,$B:$B)" "A1" "B2") "SUM(B:B,$B:$B)"))
+    (chk "shared-whole-cols-space" (equal (shared-follow "SUM(A : B)" "A1" "B2") "SUM(B : C)"))
+    (chk "shared-whole-cols-oob" (equal (shared-follow "SUM(XFD:XFD)" "A1" "B2") "SUM(#REF!:#REF!)"))
+    (chk "shared-anchors" (equal (shared-follow "$A1+A$1+$A$1+A1" "A1" "B2") "$A2+B$1+$A$1+B2"))
+    (chk "shared-quoted" (equal (shared-follow "'S1'!A1+\"A1\"" "A1" "B2") "'S1'!B2+\"A1\""))
+    (chk "shared-first-row-oob" (equal (shared-follow "A1" "A2" "B1") "#REF!"))
+    (chk "shared-invalid-row-tokens" (equal (shared-follow "$A0+$A01+$A1048577+$A999999999999999999999999999" "A1" "B2")
+                                            "$A0+$A01+$A1048577+$A999999999999999999999999999"))
+    (chk "shared-max-anchor-row" (equal (shared-follow "$A1048576+A$1048576" "A1" "B2") "#REF!+B$1048576"))))
+
+;; Public range/evaluation boundaries reject illegal coordinates and unknown sheets before indexing or arithmetic.
+(def- test-range-boundaries () -> bool
+  (let* ((sh (xw/xlsx-make-sheet "S" (vec (xw/xlsx-num-cell 1 1 1.0)) nil))
+         (wb (xt/make-xlsxworkbook (vec sh) nil (vec)))
+         (ctx (lk/make-evalctx wb 0 (map "s" 0) (pvec-empty) (vec (xt/xlsx-index-by-col (xt/xlsxsheet-cells sh))) (xt/xlsx-default-limits))))
+    (and
+      (chk "range-max-exact" (lk/range-fits? 1 16384 1048576 16384 1048576))
+      (chk "range-max-one-over" (not (lk/range-fits? 1 16384 1048576 16384 1048575)))
+      (chk "range-expansion-bomb" (not (lk/range-fits? 1 1 1048576 16384 1048576)))
+      (chk "range-zero" (not (lk/range-fits? 0 1 1 1 10)))
+      (chk "range-negative" (not (lk/range-fits? -100 1 -100 1 10)))
+      (chk "range-row-over" (not (lk/range-fits? 1048577 1 1048577 1 10)))
+      (chk "range-col-over" (not (lk/range-fits? 1 16385 1 16385 10)))
+      (chk "range-huge-coordinate" (not (lk/range-fits? 1000000000000000 1 1000000000000000 1 10)))
+      (chk "range-inverted" (not (lk/range-fits? 2 1 1 1 10)))
+      (chk "range-negative-budget" (not (lk/range-fits? 1 1 1 1 -1)))
+      (chk "range-sheet-upper" (equal (lk/range-err ctx 1 1 1 1 1) "#REF!"))
+      (bind (sv _v) (lk/fn-sumif ctx 0 1 1 1 1 (xt/XStr "") 1 1 1 1000)
+        (chk "sumif-sheet-upper" (xt/xlsx-cell-val-equal? sv (xt/XErr "#REF!"))))
+      (bind (av _a) (lk/fn-sumif ctx 0 1 1 1 1 (xt/XStr "") 0 0 1 1000)
+        (chk "sumif-anchor-zero" (xt/xlsx-cell-val-equal? av (xt/XErr "#NUM!"))))
+      (bind (v _s _b) (fe/xlsx-eval-ast ctx (fp/FCall "SUM" (list (fp/FRangeExpr nil 0 1 0 1))) 1000 1000)
+        (chk "range-forged-ast" (xt/xlsx-cell-val-equal? v (xt/XErr "#NUM!")))))))
+
+;; Raw workbook constructors cannot bypass duplicate-name validation on the writer boundary.
+(def- test-raw-sheet-names () -> bool
+  (let* ((s (xw/xlsx-make-sheet "Sheet" (vec) nil)) (s2 (xw/xlsx-make-sheet "sheet" (vec) nil))
+         (wb (xt/make-xlsxworkbook (vec s s2) nil (vec))))
+    (chk "raw-duplicate-sheet-name"
+      (match (xw/xlsx-write wb)
+        ((r/Err e) (equal e "xlsx: duplicate worksheet name: sheet"))
+        ((r/Ok _) nil)))))
+
+;; Distinct row/column formula indices, nonzero first rows, and empty criteria exercise all optimized scan branches.
+(def- test-live-scan-paths () -> bool
+  (let* ((id (lambda ((i i64)) -> i64 i)) (num (lambda ((i i64)) -> (? xt/XlsxCellVal) (xt/XNum (f64 i))))
+         (none (lambda ((i i64)) -> (? xt/XlsxCellVal) nil))
+         (wide (sorted-wb (append (col-cells 10 1 id num nil) (col-cells 10 2 id none nil))))
+         (below (sorted-wb (col-cells 20 1 (lambda ((i i64)) -> i64 (fx+ i 2)) num nil)))
+         (sum (sorted-wb (col-cells 20 2 id none nil))))
+    (and
+      (chk "row-wise-live-formulas" (equal (eval-text wide "SUM(A1:F2)") "6"))
+      (chk "row-wise-live-min" (equal (eval-text wide "MIN(A2:F2)") "2"))
+      (chk "column-below-first" (equal (eval-text below "A3") "1"))
+      (chk "column-below-middle" (equal (eval-text below "A12") "10"))
+      (chk "column-below-last" (equal (eval-text below "A22") "20"))
+      (chk "column-below-misses" (equal (eval-text below "A2&A23") ""))
+      (chk "sumif-live-sum-range" (equal (eval-text sum "SUMIF(A1:A20,\"\",B1)") "210"))
+      (chk "sumif-live-sum-range-not-equal" (equal (eval-text sum "SUMIF(A1:A20,\"<>x\",B1)") "210"))
+      (chk "countif-live-criteria" (equal (eval-text sum "COUNTIF(B1:B20,\">18\")") "2"))
+      (chk "sumif-live-criteria" (equal (eval-text sum "SUMIF(B1:B20,\">18\")") "39")))))
+
+;; The 124-byte fast rejection must still admit 31 four-byte UTF-8 characters and retain the existing error text.
+(def- test-sheet-name-byte-limit () -> bool
+  (let* ((cp (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (valid (rep-text cp 31 (strbuf-new 124))) (invalid (cat valid "x"))
+         (long (rep-text "a" 100000 (strbuf-new 100000)))
+         (make (lambda ((nm str)) -> (r/Result xt/XlsxWorkbook str)
+                 (xw/xlsx-make-workbook (list (xw/xlsx-make-sheet nm (vec) nil)))))
+         (err (lambda ((nm str)) -> str
+                (match (make nm) ((r/Err e) e) ((r/Ok _) "accepted")))))
+    (and (chk "sheet-name-124-bytes" (and (fx= (len valid) 124) (r/ok-p (make valid))))
+         (chk "sheet-name-125-bytes" (equal (err invalid) "xlsx: invalid worksheet name: (too long)"))
+         (chk "sheet-name-long-error" (equal (err long) "xlsx: invalid worksheet name: (too long)")))))
+
+;; A failed approximate search and its linear fallback share one visit budget, including the failed probe.
+(def- test-lookup-budget () -> bool
+  (let* ((cs (vec (xw/xlsx-num-cell 1 1 1.0) (xw/xlsx-num-cell 2 1 2.0) (xw/xlsx-num-cell 3 1 3.0)
+                  (xw/xlsx-num-cell 4 1 4.0) (xw/xlsx-num-cell 5 1 5.0) (xw/xlsx-num-cell 6 1 6.0)
+                  (xw/xlsx-num-cell 7 1 7.0) (xw/xlsx-str-cell 8 1 "x") (xw/xlsx-num-cell 9 1 9.0)))
+         (wb (xt/make-xlsxworkbook (vec (xw/xlsx-make-sheet "S" cs nil)) nil (vec)))
+         (ctx (lk/make-evalctx wb 0 (map "s" 0) (pvec-empty) (vec (xt/xlsx-index-by-col cs)) (xt/xlsx-default-limits))))
+    (bind (small sb) (lk/fn-match ctx (xt/XNum 9.0) 0 1 1 9 1 (xt/XNum 1.0) 10)
+      (bind (exact eb) (lk/fn-match ctx (xt/XNum 9.0) 0 1 1 9 1 (xt/XNum 1.0) 11)
+        (and (chk "lookup-fallback-budget" (and (xt/xlsx-cell-val-equal? small (xt/XErr "#NUM!")) (fx< sb 0)))
+             (chk "lookup-fallback-exact-budget" (and (xt/xlsx-cell-val-equal? exact (xt/XNum 9.0)) (fx= eb 0))))))))
+
+;; Arithmetic and adversarial formula inputs fail with stable spreadsheet errors, not traps or unbounded expansion.
+(def- test-hostile-boundaries () -> bool
+  (let* ((wb (xt/make-xlsxworkbook (vec (xw/xlsx-make-sheet "S" (vec) nil)) nil (vec)))
+         (deep (cat (rep-text "SUM(" 65 (strbuf-new 512)) "1" (rep-text ")" 65 (strbuf-new 128))))
+         (parens (cat (rep-text "(" 10000 (strbuf-new 10000)) "1" (rep-text ")" 10000 (strbuf-new 10000)))))
+    (and (assert-fval wb "S" "1/0" (xt/XErr "#DIV/0!")) (assert-fval wb "S" "0/0" (xt/XErr "#DIV/0!"))
+         (assert-fval wb "S" "1e308*1e308" (xt/XErr "#NUM!")) (assert-fval wb "S" "POWER(2,1e300)" (xt/XErr "#NUM!"))
+         (assert-fval wb "S" "SUM(A1:XFD1048576)" (xt/XErr "#NUM!"))
+         (chk "nested-calls-clean-error" (match (xf/xlsx-eval-formula wb "S" deep) ((r/Err _) t) (_ nil)))
+         (chk "nested-parens-clean-error" (match (xf/xlsx-eval-formula wb "S" parens) ((r/Err _) t) (_ nil)))
+         (chk "xml-fast-close-mismatch" (fx>= (string-find (parse-row-val "<c r=\"A1\"><v>123</v></b>") "mismatch" 0) 0))
+         (chk "xml-fast-close-delimiter" (equal (parse-row-val "<c r=\"A1\"><v>123</v></cX") "xlsx: mismatched or malformed XML closing tag"))
+         (chk "xml-fast-entity" (equal (parse-row-val "<c r=\"A1\"><v>12&#51;</v></c>") "123|"))
+         (chk "xml-fast-prefix" (equal (parse-row-val "<z:c r=\"A1\"><v>123</v></z:c>") "123|"))
+         (chk "xml-fast-prefix-boundary" (equal (parse-row-val "<z:c r=\"A1\"><v>123</v></z:cX>") "xlsx: mismatched or malformed XML closing tag")))))
+
+;; Cross-family comparisons propagate non-finite values symmetrically at the public scalar boundary.
+(def- test-nonfinite-comparison () -> bool
+  (let ((nan (xt/XNum (f64/ 0.0 0.0))) (inf (xt/XDate (f64/ 1.0 0.0))))
+    (bind (_a ea) (lk/excel-cmp (xt/XStr "x") nan)
+      (bind (_b eb) (lk/excel-cmp nan (xt/XStr "x"))
+        (bind (_c ec) (lk/excel-cmp (xt/XBool t) inf)
+          (and (chk "compare-nan-right" (equal ea "#NUM!")) (chk "compare-nan-left" (equal eb "#NUM!"))
+               (chk "compare-inf-date-right" (equal ec "#NUM!"))))))))
+
+;; Focused stabilization regressions are also executed by the wired main entrypoint.
+(def run-stabilization ((part i64)) -> str
+  (let ((ok (cond ((fx= part 1) (test-sparse-scalar-refs)) ((fx= part 2) (test-shared-token-boundaries))
+                  ((fx= part 3) (test-range-boundaries)) ((fx= part 4) (test-raw-sheet-names))
+                  ((fx= part 5) (test-lookup-budget)) ((fx= part 6) (test-hostile-boundaries)) ((fx= part 7) (test-nonfinite-comparison))
+                  ((fx= part 8) (test-live-scan-paths)) ((fx= part 9) (test-sheet-name-byte-limit))
+                  (t (and (test-sparse-scalar-refs) (test-shared-token-boundaries) (test-range-boundaries) (test-raw-sheet-names)
+                          (test-lookup-budget) (test-hostile-boundaries) (test-nonfinite-comparison)
+                          (test-live-scan-paths) (test-sheet-name-byte-limit))))))
+    (if ok "ALL_TESTS_PASSED" "FAILED")))
+
 ;; Run all pure xlsx unit, round-trip, formula, DAG/cycle, limit, and deep-stack checks.
 (def main () -> str
   (if (and (test-coords) (test-dates) (test-roundtrip) (test-ooxml-edge-cases) (test-xstring-roundtrip)
            (test-formula-functions) (test-formula-dag-and-cycles) (test-limits)
            (test-deep-formula-stack) (test-sort-and-index-paths) (test-irregular-sheets) (test-index-gaps)
-           (test-approx-last-cell) (test-far-column-order) (test-col-gaps-and-oob) (test-indexed-reads) (test-cell-tag-paths))
+           (test-approx-last-cell) (test-far-column-order) (test-col-gaps-and-oob) (test-indexed-reads) (test-cell-tag-paths)
+           (equal (run-stabilization 0) "ALL_TESTS_PASSED"))
     "ALL_TESTS_PASSED"
     "FAILED"))

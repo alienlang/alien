@@ -6,7 +6,7 @@
   (export EvalCtx make-evalctx evalctx-p
           evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-formula-vals evalctx-cols evalctx-lim
           fkeys-lb formula-id
-          find-sheet resolve-sheet-idx eval-cell-at cell-live-val range-fits? range-err range-start range-skip
+          find-sheet resolve-sheet-idx eval-cell-at cell-live-val col-cell-live-val range-fits? range-err range-start range-skip
           val-to-num val-to-int val-to-bool val-to-str excel-cmp cmp-op?
           fn-lookup fn-index fn-match fn-sumif fn-countif)
 
@@ -39,6 +39,7 @@
               (cond
                 ((or (fx< row r1) (fx> row r2)) -1)
                 ((fx= r1 r2) lo)
+                ((fx= (fx- r2 r1) (fx- last lo)) (fx+ lo (fx- row r1)))
                 (t (let* ((i (fx+ lo (fx/ (fx* (fx- row r1) (fx- last lo)) (fx- r2 r1))))
                           (d (fx- row (t/xlsxcell-row (at cells i)))))
                      (if (fx= d 0) i
@@ -75,15 +76,16 @@
   (def resolve-sheet-idx ((ctx EvalCtx) (sheet-opt (? str))) -> i64
     (find-sheet (evalctx-sheet-map ctx) (evalctx-cur-sheet ctx) sheet-opt))
 
-  ;; True iff the inclusive range [r1..r2, c1..c2] is not inverted and has at most cap cells (checked without overflow).
+  ;; Check Excel coordinates before dimension arithmetic, then enforce the cell cap without multiplying dimensions.
   (def range-fits? ((r1 i64) (c1 i64) (r2 i64) (c2 i64) (cap i64)) -> bool
-    (let ((rows (fx+ (fx- r2 r1) 1)) (cols (fx+ (fx- c2 c1) 1)))
-      (and (fx> rows 0) (fx> cols 0) (fx<= rows cap) (fx<= cols cap) (fx<= rows (fx/ cap cols)))))
+    (and (fx>= r1 1) (fx>= c1 1) (fx<= r1 r2) (fx<= c1 c2) (fx<= r2 1048576) (fx<= c2 16384) (fx> cap 0)
+      (let ((rows (fx+ (fx- r2 r1) 1)) (cols (fx+ (fx- c2 c1) 1)))
+        (and (fx<= rows cap) (fx<= cols cap) (fx<= rows (fx/ cap cols))))))
 
   ;; Error code of a range argument: "#REF!" on an unknown sheet, "#NUM!" when it does not fit max-range-cells, else nil.
   (def range-err ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)) -> (? str)
     (cond
-      ((fx< sidx 0) "#REF!")
+      ((or (fx< sidx 0) (fx>= sidx (len (t/xlsxworkbook-sheets (evalctx-wb ctx))))) "#REF!")
       ((range-fits? r1 c1 r2 c2 (t/xlsxlimits-max-range-cells (evalctx-lim ctx))) nil)
       (t "#NUM!")))
 
@@ -110,19 +112,27 @@
         ((or (t/XNum x) (t/XDate x)) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
         (_ v))))
 
+  ;; Column-major scans already know the cell's index, so dense formula ids need no second cell search.
+  (def col-cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell) (i i64)) -> t/XlsxCellVal
+    (let ((sc (at (evalctx-cols ctx) sidx)))
+      (if (or (null (t/xlsxcell-formula c)) (fx= (i32-vec-len (t/sheetcols-ix sc)) 0)) (cell-live-val ctx sidx c)
+        (pvec-ref (evalctx-formula-vals ctx) (i32-vec-ref (t/sheetcols-fids sc) i)))))
+
   ;; Read the evaluated XlsxCellVal at (sidx, row, col), using pre-evaluated formula-vals when present.
   (def eval-cell-at ((ctx EvalCtx) (sidx i64) (row i64) (col i64)) -> t/XlsxCellVal
-    (let ((sheets (t/xlsxworkbook-sheets (evalctx-wb ctx))))
-      (if (or (fx< sidx 0) (fx>= sidx (len sheets))
+    (let ((cols (evalctx-cols ctx)))
+      (if (or (fx< sidx 0) (fx>= sidx (len cols))
               (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384))
         (t/XErr "#REF!")
-        (let ((sc (at (evalctx-cols ctx) sidx)))
+        (let ((sc (at cols sidx)))
           (if (fx= (i32-vec-len (t/sheetcols-ix sc)) 0)
             (let ((fid (formula-id sc row col)))
               (if (fx>= fid 0) (pvec-ref (evalctx-formula-vals ctx) fid)
-                (match (t/xlsx-sheet-find-cell (at sheets sidx) row col)
-                  ((r/Some c) (cell-live-val ctx sidx c))
-                  ((r/None) (t/XEmpty)))))
+                (let* ((cells (t/sheetcols-cells sc)) (i (t/xlsx-col-lower-bound cells col row)))
+                  (if (fx>= i (len cells)) (t/XEmpty)
+                    (let ((c (at cells i)))
+                      (if (and (fx= (t/xlsxcell-row c) row) (fx= (t/xlsxcell-col c) col))
+                        (cell-live-val ctx sidx c) (t/XEmpty)))))))
             (let ((i (find-cell-idx sc row col)))
               (if (fx< i 0) (t/XEmpty)
                 (let ((c (at (t/sheetcols-cells sc) i)))
@@ -173,8 +183,11 @@
              ((fx< la lb) -1)
              (t 1))))))
 
-  ;; Order two values of one comparison family (two finite numbers or dates, two strings or two booleans): -1, 0 or 1.
-  ;; Returns 2 when they do not share a family, or 3 when a, or both, are numbers and one is not finite.
+  ;; A cross-family numeric partner must still report non-finiteness, regardless of operand order.
+  (def- other-family ((b t/XlsxCellVal)) -> i64
+    (match b ((or (t/XNum x) (t/XDate x)) (if (t/xlsx-f64-finite? x) 2 3)) (_ 2)))
+
+  ;; Order same-family finite numbers/dates, strings or booleans; 2 means different families and 3 non-finiteness.
   (def- family-cmp ((a t/XlsxCellVal) (b t/XlsxCellVal)) -> i64
     (match a
       ((or (t/XNum x) (t/XDate x))
@@ -183,9 +196,9 @@
            ((or (t/XNum y) (t/XDate y))
             (cond ((not (t/xlsx-f64-finite? y)) 3) ((f64< x y) -1) ((f64> x y) 1) (t 0)))
            (_ 2))))
-      ((t/XStr x) (match b ((t/XStr y) (ci-cmp-loop x y 0)) (_ 2)))
-      ((t/XBool x) (match b ((t/XBool y) (cond ((equal x y) 0) (x 1) (t -1))) (_ 2)))
-      (_ 2)))
+      ((t/XStr x) (match b ((t/XStr y) (ci-cmp-loop x y 0)) (_ (other-family b))))
+      ((t/XBool x) (match b ((t/XBool y) (cond ((equal x y) 0) (x 1) (t -1))) (_ (other-family b))))
+      (_ (other-family b))))
 
   ;; Excel type rank for cross-type comparison: Number/Date=1 < String=2 < Bool=3.
   (def- val-rank ((v t/XlsxCellVal)) -> i64
@@ -254,7 +267,7 @@
       ((fx>= lo hi) (values lo vrem))
       (t (let* ((mid (fxshr (fx+ lo hi) 1)) (c (family-cmp (cell-live-val ctx sidx (at cells mid)) needle)))
            (cond
-             ((fx>= c 2) (values -2 vrem))
+             ((fx>= c 2) (values -2 (fx- vrem 1)))
              ((fx= c bef) (approx-bsearch ctx sidx cells (fx+ mid 1) hi needle bef (fx- vrem 1)))
              (t (approx-bsearch ctx sidx cells lo mid needle bef (fx- vrem 1))))))))
 
@@ -312,7 +325,7 @@
               (approx-resolve ctx sidx cells st end needle bef vrem))
           (bind ((hit i64) (nv i64))
               (if (fx= h -2)
-                (line-scan ctx sidx cells st end lr lc needle (needle-wc-class needle (fx= bef 0)) bef -1 vrem)
+                (line-scan ctx sidx cells st end lr lc needle (needle-wc-class needle (fx= bef 0)) bef -1 v)
                 (values h v))
             (if (fx< hit 0) (values 0 (if (fx= hit -3) "#NUM!" "#N/A") nv)
               (let ((cell (at cells hit)))
@@ -547,7 +560,7 @@
                  (crit t/XlsxCellVal) (ssidx i64) (sr1 i64) (sc1 i64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (let ((err (cond
                  ((t/xerr-p crit) (t/xerr-code crit))
-                 ((fx< ssidx 0) "#REF!")
+                 ((range-err ctx ssidx sr1 sc1 sr1 sc1))
                  (t (range-err ctx sidx r1 c1 r2 c2)))))
       (if (not (null err)) (values (t/XErr err) vrem)
         (let* ((spec (parse-criteria crit))
