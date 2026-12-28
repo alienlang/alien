@@ -42,11 +42,12 @@
 (extern-c c-sysconf "sysconf" ((name i32)) -> i64)
 (extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-feclear "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-feround "fesetround" ((mode i32)) -> i32)
 
 ;; Entry points of one loaded library. wide is true on the AVX-512 path.
 (struct Api (name str) (lib i64) (wide bool) (overlap i64) (ws-len i64) (sdpa i64) (paged i64))
-;; Tiny C library for the rounding mode and the exception flags of <fenv.h>. fe-clear returns 0.
-(struct Aux (lib i64) (fe-round i64) (fe-clear i64) (fe-test i64) (fe-bad-mask i64))
 ;; A buffer of n bytes at p inside a mapping of `size` bytes at base.
 (struct Buf (p i64) (n i64) (base i64) (size i64))
 ;; One SDPA problem: shapes, scale and operand addresses. bias = 0 means none.
@@ -573,50 +574,26 @@
       0.0))
   0)
 
-;; Builds and loads the <fenv.h> helper library in dir.
-(def- build-aux! ((cc (list str)) (dir str)) -> Aux (!exec !ffi !fs !dyn)
-  (let* ((src (cat dir "/v5attn_aux.c")) (so (cat dir "/libv5attn_aux.so"))
-         (code (cat "#include <fenv.h>\n"
-                    "#include <stdint.h>\n"
-                    "int64_t v5a_fe_clear(void) {\n"
-                    "  return feclearexcept(FE_ALL_EXCEPT);\n"
-                    "}\n"
-                    "int64_t v5a_fe_round(int m) {\n"
-                    "  static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};\n"
-                    "  return fesetround(modes[m & 3]);\n"
-                    "}\n"
-                    "int64_t v5a_fe_test(void) {\n"
-                    "  return fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW);\n"
-                    "}\n"
-                    "int64_t v5a_fe_bad(void) {\n"
-                    "  return fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);\n"
-                    "}\n")))
-    (write-file src code)
-    (step! "aux" (append cc (list "-shared" "-fPIC" "-O2" "-o" so src "-lm")))
-    (let ((lib (c-dlopen so 2)))
-      (must! (not (= lib 0)) (cat "cannot load " so))
-      (let ((f (lambda ((n str)) -> i64
-                 (let ((p (c-dlsym lib n))) (must! (not (= p 0)) (cat "missing aux symbol " n)) p))))
-        (make-aux lib (f "v5a_fe_round") (f "v5a_fe_clear") (f "v5a_fe_test") (f "v5a_fe_bad"))))))
-
-;; Clears all FP exception flags before a kernel call.
-(def- fe-clear! ((aux Aux)) -> i64 !ffi (call-c-fn (c-fn () -> i64) (aux-fe-clear aux)))
+;; Linux x86-64 exception flags: invalid 1, divide-by-zero 4, overflow 8, underflow 16 and inexact 32.
+;; Clears all five before a kernel call.
+(def- fe-clear! () -> i64 !ffi (must! (fx= (c-feclear 61) 0) "feclearexcept"))
 ;; Names of the rounding modes that call-in takes.
 (def- modes () -> (list str) '("to nearest" "down" "up" "to zero"))
+;; Sets rounding mode m of that list. Linux x86-64 numbers the modes in the same order, in steps of 1024.
+(def- round! ((m i64)) -> i64 !ffi (must! (fx= (c-feround (fx* m 1024)) 0) "fesetround"))
 ;; Calls a kernel with clear exception flags in rounding mode `mode`, and then goes back to round-to-nearest.
-(def- call-in ((aux Aux) (mode i64) (f i64) (args (list i64)) (scale f64)) -> i64 (!ffi !dyn)
-  (let ((round! (lambda ((m i64)) -> i64
-                  (must! (fx= (call-c-fn (c-fn (i32) -> i64) (aux-fe-round aux) m) 0) "fesetround"))))
-    (fe-clear! aux)
+(def- call-in ((mode i64) (f i64) (args (list i64)) (scale f64)) -> i64 (!ffi !dyn)
+  (progn
+    (fe-clear!)
     (round! mode)
     (let ((rc (call-raw f args scale))) (round! 0) rc)))
-;; Reads FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW|FE_UNDERFLOW flags after a kernel call.
-(def- fe-test ((aux Aux)) -> i64 !ffi (call-c-fn (c-fn () -> i64) (aux-fe-test aux)))
-;; Reads FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW flags after a kernel call.
-(def- fe-bad ((aux Aux)) -> i64 !ffi (call-c-fn (c-fn () -> i64) (aux-fe-bad-mask aux)))
+;; Reads the invalid, divide-by-zero, overflow and underflow flags after a kernel call.
+(def- fe-test () -> i64 !ffi (c-fetest 29))
+;; Reads the invalid, divide-by-zero and overflow flags after a kernel call.
+(def- fe-bad () -> i64 !ffi (c-fetest 13))
 
 ;; Checks H1: cancellation query [1e8, 1, -1e8] vs keys [1,1,1] and [0,0,0] across sq = 1, 7, 8, 9 (and d=18 + paged).
-(def- cancel-split! ((api Api) (aux Aux) (sq i64) (d i64)) -> i64 (!ffi !dyn)
+(def- cancel-split! ((api Api) (sq i64) (d i64)) -> i64 (!ffi !dyn)
   (let* ((sk 2) (want 0.2689414213699951) (want-bits (f64->f32-bits want))
          (q (buf (fx* (fx* sq d) 4) nil)) (k (buf (fx* (fx* sk d) 4) nil))
          (v (buf (fx* (fx* sk d) 4) nil)) (o (buf (fx* (fx* sq d) 4) nil))
@@ -628,10 +605,10 @@
     (cancel-rows! (buf-p q) 0 sq d)
     (set-all! (buf-p k) 0 d 1.0)
     (ffi-memset (buf-p ws) 255 (fx* wn 4))
-    (fe-clear! aux)
+    (fe-clear!)
     (let ((rc (call-raw (api-sdpa api)
                         (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) 0 0 1 1 1 sq sk d 0 (buf-p ws) wn) 1.0))
-          (fe (fe-test aux)))
+          (fe (fe-test)))
       (must! (fx= rc 0) (cat (api-name api) " H1 SDPA failed"))
       (must! (fx= fe 0) (cat (api-name api) " H1 raised FP exceptions " (str fe)))
       (must! (all-bits? (buf-p o) 0 (fx* sq d) want-bits)
@@ -642,11 +619,11 @@
         (ffi-write-i32 (buf-p bt) 0 0)
         (ffi-write-i32 (buf-p bt) 4 1)
         (set-all! (buf-p o) 0 d (nan))
-        (fe-clear! aux)
+        (fe-clear!)
         (let ((rc (call-raw (api-paged api)
                             (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (buf-p bt) 1 1 0 1 d 1 2 sk (buf-p ws) wn)
                             1.0))
-              (fe (fe-test aux)))
+              (fe (fe-test)))
           (must! (and (fx= rc 0) (fx= fe 0) (all-bits? (buf-p o) 0 d want-bits))
                  (cat (api-name api) " H1 paged d=" (str d) " failed")))
         (free-all! (list bt)))
@@ -663,7 +640,7 @@
       (cancel-rows! q (fx+ i 1) sq d))))
 
 ;; Checks H3: keys with weight 0.0 (score -1000 vs 0) never multiply NaN or +Inf values into output.
-(def- zero-weight-one! ((api Api) (aux Aux) (sq i64) (d i64) (bad-v f64) (use-bias bool) (paged bool)) -> i64
+(def- zero-weight-one! ((api Api) (sq i64) (d i64) (bad-v f64) (use-bias bool) (paged bool)) -> i64
     (!ffi !dyn)
   (let* ((sk 2) (want-bits (f64->f32-bits 2.0))
          (q (buf (fx* (fx* sq d) 4) nil)) (k (buf (fx* (fx* sk d) 4) nil))
@@ -679,7 +656,7 @@
     (ffi-write-i32 (buf-p bt) 4 1)
     (zero-weight-setup! (buf-p q) (buf-p k) (buf-p b) 0 sq d use-bias)
     (ffi-memset (buf-p ws) 255 (fx* wn 4))
-    (fe-clear! aux)
+    (fe-clear!)
     (let ((rc (if paged
                 (call-raw (api-paged api)
                           (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (buf-p bt) sq 1 0 sq d 1 2 sk (buf-p ws) wn)
@@ -688,7 +665,7 @@
                           (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (if use-bias (buf-p b) 0)
                                 (if use-bias sk 0) 1 1 1 sq sk d 0 (buf-p ws) wn)
                           1.0)))
-          (fe (fe-bad aux)))
+          (fe (fe-bad)))
       (must! (fx= rc 0) (cat (api-name api) " H3 failed"))
       (must! (fx= fe 0) (cat (api-name api) " H3 raised FP exception " (str fe)))
       (must! (all-bits? (buf-p o) 0 (fx* sq d) want-bits)
@@ -710,7 +687,7 @@
   (if (fx>= i n) 0 (progn (ffi-write-i32 ws (fx* i 4) bits) (fill-ws-bits! ws n bits (fx+ i 1)))))
 
 ;; Checks H2: fetestexcept == 0 for finite inputs with workspace prefilled with NaN, +Inf, and sNaN.
-(def- fe-clean-one! ((api Api) (aux Aux) (sq i64) (sk i64) (d i64) (ws-bits i64) (causal i64) (use-bias bool)) -> i64
+(def- fe-clean-one! ((api Api) (sq i64) (sk i64) (d i64) (ws-bits i64) (causal i64) (use-bias bool)) -> i64
     (!ffi !dyn)
   (let* ((qn (fx* sq d)) (kn (fx* sk d)) (q (buf (fx* qn 4) nil)) (k (buf (fx* kn 4) nil))
          (v (buf (fx* kn 4) nil)) (o (buf (fx* qn 4) nil)) (b (buf (fx* (fx* sq sk) 4) nil))
@@ -720,53 +697,53 @@
     (fill! (buf-p v) 0 kn 99 1.0 0.0 1)
     (fill! (buf-p b) 0 (fx* sq sk) 33 0.25 0.0 1)
     (fill-ws-bits! (buf-p ws) wn ws-bits 0)
-    (fe-clear! aux)
+    (fe-clear!)
     (let ((rc (call-raw (api-sdpa api)
                         (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (if use-bias (buf-p b) 0)
                               (if use-bias sk 0) 1 1 1 sq sk d causal (buf-p ws) wn)
                         0.125))
-          (fe (fe-test aux)))
+          (fe (fe-test)))
       (must! (and (fx= rc 0) (fx= fe 0))
              (cat (api-name api) " H2 fetestexcept=" (str fe) " sq=" (str sq) " sk=" (str sk) " d=" (str d)
                   " causal=" (str causal) " bias=" (if use-bias "1" "0") " ws=" (str ws-bits))))
     (free-all! (list q k v o b ws))))
 
 ;; Sweeps H2 fetestexcept across d, sk, sq, and workspace poison patterns (qNaN, +Inf, sNaN).
-(def- fe-clean-ds! ((api Api) (aux Aux) (ds (list i64))) -> i64 (!ffi !dyn)
+(def- fe-clean-ds! ((api Api) (ds (list i64))) -> i64 (!ffi !dyn)
   (if (null ds) 0
     (progn
-      (fe-clean-sks! api aux (car ds) '(1 15 16 17))
-      (fe-clean-ds! api aux (cdr ds)))))
-(def- fe-clean-sks! ((api Api) (aux Aux) (d i64) (sks (list i64))) -> i64 (!ffi !dyn)
+      (fe-clean-sks! api (car ds) '(1 15 16 17))
+      (fe-clean-ds! api (cdr ds)))))
+(def- fe-clean-sks! ((api Api) (d i64) (sks (list i64))) -> i64 (!ffi !dyn)
   (if (null sks) 0
     (progn
-      (fe-clean-sqs! api aux d (car sks) '(1 7 8 9))
-      (fe-clean-sks! api aux d (cdr sks)))))
-(def- fe-clean-sqs! ((api Api) (aux Aux) (d i64) (sk i64) (sqs (list i64))) -> i64 (!ffi !dyn)
+      (fe-clean-sqs! api d (car sks) '(1 7 8 9))
+      (fe-clean-sks! api d (cdr sks)))))
+(def- fe-clean-sqs! ((api Api) (d i64) (sk i64) (sqs (list i64))) -> i64 (!ffi !dyn)
   (if (null sqs) 0
     (let ((sq (car sqs)))
-      (fe-clean-one! api aux sq sk d 2143289344 0 nil)
-      (fe-clean-one! api aux sq sk d 2139095040 0 t)
-      (fe-clean-one! api aux sq sk d 2139095041 1 nil)
-      (fe-clean-one! api aux sq sk d 2143289344 1 t)
-      (fe-clean-sqs! api aux d sk (cdr sqs)))))
+      (fe-clean-one! api sq sk d 2143289344 0 nil)
+      (fe-clean-one! api sq sk d 2139095040 0 t)
+      (fe-clean-one! api sq sk d 2139095041 1 nil)
+      (fe-clean-one! api sq sk d 2143289344 1 t)
+      (fe-clean-sqs! api d sk (cdr sqs)))))
 
 ;; Checks H1, H2, and H3 regressions on one library.
-(def- regressions! ((api Api) (aux Aux)) -> i64 (!io !ffi !dyn)
+(def- regressions! ((api Api)) -> i64 (!io !ffi !dyn)
   ;; H1 across sq = 1, 7, 8, 9 boundary for d = 3 and d = 18.
-  (cancel-split! api aux 1 3)
-  (cancel-split! api aux 7 3)
-  (cancel-split! api aux 8 3)
-  (cancel-split! api aux 9 3)
-  (cancel-split! api aux 1 18)
-  (cancel-split! api aux 7 18)
-  (cancel-split! api aux 8 18)
-  (cancel-split! api aux 9 18)
+  (cancel-split! api 1 3)
+  (cancel-split! api 7 3)
+  (cancel-split! api 8 3)
+  (cancel-split! api 9 3)
+  (cancel-split! api 1 18)
+  (cancel-split! api 7 18)
+  (cancel-split! api 8 18)
+  (cancel-split! api 9 18)
   ;; H2: 1x1x64 plus full sq x sk x d grid with NaN/+Inf/sNaN workspace.
-  (fe-clean-one! api aux 1 1 64 2143289344 0 nil)
-  (fe-clean-one! api aux 1 1 64 2139095040 0 nil)
-  (fe-clean-one! api aux 1 1 64 2139095041 0 nil)
-  (fe-clean-ds! api aux '(1 3 15 16 17 64))
+  (fe-clean-one! api 1 1 64 2143289344 0 nil)
+  (fe-clean-one! api 1 1 64 2139095040 0 nil)
+  (fe-clean-one! api 1 1 64 2139095041 0 nil)
+  (fe-clean-ds! api '(1 3 15 16 17 64))
   ;; H2: paged decode with NaN/+Inf/sNaN workspace.
   (let* ((d 16) (sk 17) (bt (buf 8 nil)) (q (buf (fx* d 4) nil)) (k (buf (fx* (fx* sk d) 4) nil))
          (v (buf (fx* (fx* sk d) 4) nil)) (o (buf (fx* d 4) nil)) (wn (ws-len api d)) (ws (buf (fx* wn 4) nil)))
@@ -775,24 +752,24 @@
     (fill! (buf-p v) 0 (fx* sk d) 13 1.0 0.0 1)
     (ffi-write-i32 (buf-p bt) 0 0)
     (fill-ws-bits! (buf-p ws) wn 2139095041 0)
-    (fe-clear! aux)
+    (fe-clear!)
     (must! (and (fx= (call-raw (api-paged api)
                                (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (buf-p bt) 1 1 0 1 d 17 1 sk (buf-p ws) wn)
                                0.25) 0)
-                (fx= (fe-test aux) 0))
+                (fx= (fe-test) 0))
            (cat (api-name api) " H2 paged fetestexcept != 0"))
     (free-all! (list bt q k v o ws)))
   ;; H3: zero-weight keys with NaN and +Inf values (SDPA with/without bias, sq=1,8, and paged decode).
-  (zero-weight-one! api aux 1 3 (nan) nil nil)
-  (zero-weight-one! api aux 1 3 (inf) nil nil)
-  (zero-weight-one! api aux 8 3 (nan) nil nil)
-  (zero-weight-one! api aux 8 3 (inf) nil nil)
-  (zero-weight-one! api aux 8 64 (nan) t nil)
-  (zero-weight-one! api aux 8 64 (inf) t nil)
-  (zero-weight-one! api aux 1 3 (nan) nil t)
-  (zero-weight-one! api aux 1 3 (inf) nil t)
-  (zero-weight-one! api aux 2 64 (nan) nil t)
-  (zero-weight-one! api aux 2 64 (inf) nil t)
+  (zero-weight-one! api 1 3 (nan) nil nil)
+  (zero-weight-one! api 1 3 (inf) nil nil)
+  (zero-weight-one! api 8 3 (nan) nil nil)
+  (zero-weight-one! api 8 3 (inf) nil nil)
+  (zero-weight-one! api 8 64 (nan) t nil)
+  (zero-weight-one! api 8 64 (inf) t nil)
+  (zero-weight-one! api 1 3 (nan) nil t)
+  (zero-weight-one! api 1 3 (inf) nil t)
+  (zero-weight-one! api 2 64 (nan) nil t)
+  (zero-weight-one! api 2 64 (inf) nil t)
   (print (cat "[PASS] " (api-name api) " H1 cancellation, H2 fetestexcept==0, H3 zero-weight NaN/Inf"))
   0)
 
@@ -822,13 +799,13 @@
 
 ;; Runs SDPA for one KV head, and the paged step in blocks of one key if there is one query and no bias. Both must leave
 ;; the invalid, overflow and divide-by-zero flags clear in this rounding mode. Returns the worst gap.
-(def- clean-gap ((api Api) (aux Aux) (mode i64) (label str) (x Sdpa)) -> f64 (!ffi !dyn)
+(def- clean-gap ((api Api) (mode i64) (label str) (x Sdpa)) -> f64 (!ffi !dyn)
   (let* ((what (if (fx= mode 0) label (cat label ", rounding " (nth mode (modes))))) (d (sdpa-d x))
          (wn (ws-len api d)) (ws (buf (fx* wn 4) nil))
          (one (lambda ((f i64) (args (list i64)) (name str)) -> f64
                 (set-all! (sdpa-out x) 0 (sdpa-qn x) (nan))
                 (ffi-memset (buf-p ws) 255 (fx* wn 4))
-                (let* ((rc (call-in aux mode f args (sdpa-scale x))) (fe (fe-bad aux)))
+                (let* ((rc (call-in mode f args (sdpa-scale x))) (fe (fe-bad)))
                   (must! (fx= rc 0) (cat (api-name api) " " what name " was rejected"))
                   (must! (fx= fe 0)
                          (cat (api-name api) " " what name ": fetestexcept=" (str fe) " sq=" (str (sdpa-sq x)) " sk="
@@ -906,7 +883,7 @@
       (else (error "no such extreme case")))))
 
 ;; Worst gap of the extreme cases [i, end) for one shape and rounding mode, with and without a causal mask.
-(def- run-extremes ((api Api) (aux Aux) (mode i64) (sq i64) (sk i64) (d i64) (i i64) (names (list str))
+(def- run-extremes ((api Api) (mode i64) (sq i64) (sk i64) (d i64) (i i64) (names (list str))
                     (err f64)) -> f64 (!ffi !dyn)
   (if (null names) err
     (let ((one (lambda ((causal i64)) -> f64
@@ -915,23 +892,23 @@
                      (let ((x (extreme! i x0)))
                        ;; A directed mode may move the sum of a score and 3e38 by 2^75. Scores of 0 keep it exact.
                        (if (and (fx= i 3) (fx> mode 0)) (all-q! x 0.0) 0)
-                       (clean-gap api aux mode (car names) x)))))))
-      (run-extremes api aux mode sq sk d (fx+ i 1) (cdr names) (worse err (worse (one 0) (one 1)))))))
+                       (clean-gap api mode (car names) x)))))))
+      (run-extremes api mode sq sk d (fx+ i 1) (cdr names) (worse err (worse (one 0) (one 1)))))))
 
 ;; Worst gap of the extreme cases over every (sq sk d) in shapes. Shapes of one query also run through the paged step.
-(def- extreme-shapes ((api Api) (aux Aux) (mode i64) (shapes (list (list i64))) (err f64)) -> f64 (!ffi !dyn)
+(def- extreme-shapes ((api Api) (mode i64) (shapes (list (list i64))) (err f64)) -> f64 (!ffi !dyn)
   (if (null shapes) err
     (let ((x (car shapes)))
-      (extreme-shapes api aux mode (cdr shapes)
-                      (worse err (run-extremes api aux mode (nth 0 x) (nth 1 x) (nth 2 x) 0 (extreme-names) 0.0))))))
+      (extreme-shapes api mode (cdr shapes)
+                      (worse err (run-extremes api mode (nth 0 x) (nth 1 x) (nth 2 x) 0 (extreme-names) 0.0))))))
 
 ;; ---- Rounding modes ----
 
 ;; Requires exactly 1 and clear flags from one call for one key of value 1.
-(def- one-call! ((api Api) (aux Aux) (mode i64) (what str) (f i64) (args (list i64)) (x Sdpa)) -> i64 (!ffi !dyn)
+(def- one-call! ((api Api) (mode i64) (what str) (f i64) (args (list i64)) (x Sdpa)) -> i64 (!ffi !dyn)
   (set-all! (sdpa-out x) 0 (sdpa-qn x) (nan))
   (ffi-memset (nth 13 args) 255 (fx* (nth 14 args) 4))
-  (let* ((rc (call-in aux mode f args 1.0)) (fe (fe-bad aux)))
+  (let* ((rc (call-in mode f args 1.0)) (fe (fe-bad)))
     (must! (and (fx= rc 0) (fx= fe 0) (all-bits? (sdpa-out x) 0 (sdpa-qn x) 1065353216))
            (cat (api-name api) " " what " with one key, rounding " (nth mode (modes)) ": got "
                 (str (f32@ (sdpa-out x) 0)) " rc=" (str rc) " fetestexcept=" (str fe) " sq=" (str (sdpa-sq x)) " d="
@@ -939,7 +916,7 @@
 
 ;; Checks one key of value 1 and score k, which has weight 1, with SDPA for sq queries and the paged step for sq heads.
 ;; 15 of 16 lanes hold no key, so an operation on them must not show.
-(def- one-key! ((api Api) (aux Aux) (mode i64) (sq i64) (d i64) (k f64)) -> f64 (!ffi !dyn)
+(def- one-key! ((api Api) (mode i64) (sq i64) (d i64) (k f64)) -> f64 (!ffi !dyn)
   (with-sdpa 1 1 1 sq 1 d 0 nil 0 nil
     (lambda ((x Sdpa)) -> f64
       (let* ((wn (ws-len api d)) (ws (buf (fx* wn 4) nil)) (bt (buf 4 nil)))
@@ -947,53 +924,53 @@
         (all-k! x 0.0)
         (f32! (sdpa-k x) 0 k)
         (all-v! x 1.0)
-        (one-call! api aux mode "SDPA" (api-sdpa api) (sdpa-args x (buf-p ws) wn) x)
-        (one-call! api aux mode "paged step" (api-paged api)
+        (one-call! api mode "SDPA" (api-sdpa api) (sdpa-args x (buf-p ws) wn) x)
+        (one-call! api mode "paged step" (api-paged api)
                    (list (sdpa-out x) (sdpa-q x) (sdpa-k x) (sdpa-v x) (buf-p bt) sq 1 0 sq d 1 1 1 (buf-p ws) wn) x)
         (free-all! (list ws bt))
         0.0))))
 
 ;; Worst gap of random operands with 1 to 34 keys, from sk on. The mode may change k in e^z = 2^k e^r, but not its
 ;; accuracy.
-(def- few-keys ((api Api) (aux Aux) (mode i64) (sk i64) (err f64)) -> f64 (!ffi !dyn)
+(def- few-keys ((api Api) (mode i64) (sk i64) (err f64)) -> f64 (!ffi !dyn)
   (if (fx> sk 34) err
-    (few-keys api aux mode (fx+ sk 1)
-              (worst-of (list err (few-one api aux mode 1 sk) (few-one api aux mode 9 sk)) 0.0))))
-(def- few-one ((api Api) (aux Aux) (mode i64) (sq i64) (sk i64)) -> f64 (!ffi !dyn)
-  (with-sdpa 1 1 1 sq sk 5 0 nil 0 nil (lambda ((x Sdpa)) -> f64 (clean-gap api aux mode "few keys" x))))
+    (few-keys api mode (fx+ sk 1)
+              (worst-of (list err (few-one api mode 1 sk) (few-one api mode 9 sk)) 0.0))))
+(def- few-one ((api Api) (mode i64) (sq i64) (sk i64)) -> f64 (!ffi !dyn)
+  (with-sdpa 1 1 1 sq sk 5 0 nil 0 nil (lambda ((x Sdpa)) -> f64 (clean-gap api mode "few keys" x))))
 
 ;; Runs one-key! for each score in ks, at 1, 8 and 9 queries.
-(def- one-keys! ((api Api) (aux Aux) (mode i64) (ks (list f64))) -> i64 (!ffi !dyn)
+(def- one-keys! ((api Api) (mode i64) (ks (list f64))) -> i64 (!ffi !dyn)
   (if (null ks) 0
     (progn
-      (one-key! api aux mode 1 1 (car ks))
-      (one-key! api aux mode 1 17 (car ks))
-      (one-key! api aux mode 8 1 (car ks))
-      (one-key! api aux mode 9 3 (car ks))
-      (one-keys! api aux mode (cdr ks)))))
+      (one-key! api mode 1 1 (car ks))
+      (one-key! api mode 1 17 (car ks))
+      (one-key! api mode 8 1 (car ks))
+      (one-key! api mode 9 3 (car ks))
+      (one-keys! api mode (cdr ks)))))
 
 ;; Runs the checks of this section in modes [mode, 4) on one library.
-(def- modes! ((api Api) (aux Aux) (mode i64)) -> i64 (!io !ffi !dyn)
+(def- modes! ((api Api) (mode i64)) -> i64 (!io !ffi !dyn)
   (if (fx= mode 4) 0
     (progn
-      (one-keys! api aux mode '(0.0 -88.5 200.0))
+      (one-keys! api mode '(0.0 -88.5 200.0))
       (pass! api (cat "rounding " (nth mode (modes)) ": one key gives exactly 1, few keys and extremes")
-             (worse (few-keys api aux mode 1 0.0)
-                    (extreme-shapes api aux mode '((1 3 3) (9 17 5) (8 70 16) (1 66 200)) 0.0)))
-      (modes! api aux (fx+ mode 1)))))
+             (worse (few-keys api mode 1 0.0)
+                    (extreme-shapes api mode '((1 3 3) (9 17 5) (8 70 16) (1 66 200)) 0.0)))
+      (modes! api (fx+ mode 1)))))
 
 ;; Sets key j to k and its values to v, runs a causal call again, and requires the n bytes at want in the rows before j.
-(def- hidden-key! ((api Api) (aux Aux) (x Sdpa) (j i64) (k f64) (v f64) (want i64) (n i64)) -> i64 (!ffi !dyn)
+(def- hidden-key! ((api Api) (x Sdpa) (j i64) (k f64) (v f64) (want i64) (n i64)) -> i64 (!ffi !dyn)
   (let ((d (sdpa-d x)))
     (set-all! (sdpa-k x) (fx* j d) (fx* (fx+ j 1) d) k)
     (set-all! (sdpa-v x) (fx* j d) (fx* (fx+ j 1) d) v)
-    (let ((g (if (and (f64< (absf k) (inf)) (f64< (absf v) (inf))) (clean-gap api aux 0 "hidden key" x)
+    (let ((g (if (and (f64< (absf k) (inf)) (f64< (absf v) (inf))) (clean-gap api 0 "hidden key" x)
                (run-sdpa api x nil))))
       (must! (and (f64< g 1.0e-5) (ffi-memeq want 0 (sdpa-out x) 0 n))
              (cat (api-name api) " key " (str j) " changed a row that does not see it")))))
 
 ;; Checks with large and special values at every key [j, sq) of sq that rows which do not see the key keep every byte.
-(def- hidden-keys! ((api Api) (aux Aux) (sq i64) (d i64) (j i64)) -> i64 (!ffi !dyn)
+(def- hidden-keys! ((api Api) (sq i64) (d i64) (j i64)) -> i64 (!ffi !dyn)
   (if (fx>= j sq) 0
     (progn
       (with-sdpa 1 1 1 sq sq d 1 nil 0 nil
@@ -1001,13 +978,13 @@
           (let* ((n (fx* (fx* j d) 4)) (c (buf n nil)))
             (run-sdpa api x nil)
             (ffi-memcpy (buf-p c) (sdpa-out x) n)
-            (hidden-key! api aux x j 1.0e30 1.0 (buf-p c) n)
-            (hidden-key! api aux x j 1.0 (fmax) (buf-p c) n)
-            (hidden-key! api aux x j (nan) (inf) (buf-p c) n)
-            (hidden-key! api aux x j (inf) (nan) (buf-p c) n)
+            (hidden-key! api x j 1.0e30 1.0 (buf-p c) n)
+            (hidden-key! api x j 1.0 (fmax) (buf-p c) n)
+            (hidden-key! api x j (nan) (inf) (buf-p c) n)
+            (hidden-key! api x j (inf) (nan) (buf-p c) n)
             (free-all! (list c))
             0.0)))
-      (hidden-keys! api aux sq d (fx+ j 1)))))
+      (hidden-keys! api sq d (fx+ j 1)))))
 
 ;; ---- Rounding, tiny weights and flags ----
 
@@ -1108,7 +1085,7 @@
 ;; Requires no flag at all, not even underflow, where a bias of 256 sends a query to f64: queries and keys of 2^-75 have
 ;; products of 2^-150, which underflow in f32. The bias stands at key j. With mixed set, every second query is 1 and has
 ;; no such bias, so it stays in f32 next to the others.
-(def- bias-first! ((api Api) (aux Aux) (sq i64) (sk i64) (j i64) (mixed bool)) -> f64 (!ffi !dyn)
+(def- bias-first! ((api Api) (sq i64) (sk i64) (j i64) (mixed bool)) -> f64 (!ffi !dyn)
   (with-sdpa 1 1 1 sq sk 16 0 0.0 0 nil
     (lambda ((x0 Sdpa)) -> f64
       (let* ((x (sdpa-with-scale x0 0.0)) (tiny 2.6469779601696886e-23) (wn (ws-len api 16)) (ws (buf (fx* wn 4) nil)))
@@ -1118,8 +1095,8 @@
         (bias-col! x 0 j 256.0)
         (if mixed (plain-rows! x 1 j) 0)
         (set-all! (sdpa-out x) 0 (sdpa-qn x) (nan))
-        (fe-clear! aux)
-        (let* ((rc (call-raw (api-sdpa api) (sdpa-args x (buf-p ws) wn) 0.0)) (fe (fe-test aux)))
+        (fe-clear!)
+        (let* ((rc (call-raw (api-sdpa api) (sdpa-args x (buf-p ws) wn) 0.0)) (fe (fe-test)))
           (must! (and (fx= rc 0) (fx= fe 0))
                  (cat (api-name api) " bias 256 with tiny products: rc=" (str rc) " fetestexcept=" (str fe) " sq="
                       (str sq) " sk=" (str sk)))
@@ -1133,7 +1110,7 @@
            (plain-rows! x (fx+ i 2) j))))
 
 ;; Runs the checks of this section on one library.
-(def- rounding! ((api Api) (aux Aux)) -> i64 (!io !ffi !dyn)
+(def- rounding! ((api Api)) -> i64 (!io !ffi !dyn)
   ;; Width 256 with 2^-25 and 32: 255 products of 2^-20 next to 32, whose last place is 2^-18.
   (pass! api "small products next to a large one, 1 query" (small-terms api 1 256 32.0 2.9802322387695312e-8))
   (pass! api "small products next to a large one, 8 queries" (small-terms api 8 256 32.0 2.9802322387695312e-8))
@@ -1144,9 +1121,9 @@
          (worse (far-case! api '(0.0 100.0) 1 1 1.0e30) (far-case! api '(0.0 100.0) 8 1 1.0e30)))
   (pass! api "scores 80 to 100 apart, however the keys are split" (far-sweep api 0 0.0))
   (pass! api "a bias of 256 keeps tiny products out of f32, no flag at all"
-         (worst-of (list (bias-first! api aux 1 2 0 nil) (bias-first! api aux 8 2 1 nil) (bias-first! api aux 9 2 0 nil)
-                         (bias-first! api aux 1 130 129 nil) (bias-first! api aux 9 130 129 nil)
-                         (bias-first! api aux 9 2 0 t) (bias-first! api aux 16 130 129 t)) 0.0)))
+         (worst-of (list (bias-first! api 1 2 0 nil) (bias-first! api 8 2 1 nil) (bias-first! api 9 2 0 nil)
+                         (bias-first! api 1 130 129 nil) (bias-first! api 9 130 129 nil)
+                         (bias-first! api 9 2 0 t) (bias-first! api 16 130 129 t)) 0.0)))
 
 ;; ---- Bias span ----
 
@@ -2010,7 +1987,7 @@
   0)
 
 ;; Runs every check on one library.
-(def- check-all! ((api Api) (aux Aux)) -> i64 (!io !ffi !dyn)
+(def- check-all! ((api Api)) -> i64 (!io !ffi !dyn)
   (let* ((widths (list 1 2 3 4 7 8 15 16 17 31 32 33 47 48 49 63 64 65 80 97 128 129 200 256 257 300))
          (shapes '((1 . 1) (1 . 17) (3 . 5) (4 . 64) (7 . 33) (8 . 1) (8 . 64) (9 . 65) (13 . 31) (16 . 70) (30 . 130)
                    (5 . 3) (40 . 20)
@@ -2026,15 +2003,15 @@
     (bias-span! api)
     (bias-empty! api)
     (print (cat "[PASS] " (api-name api) " rejected arguments, overlaps and empty calls"))
-    (regressions! api aux)
-    (rounding! api aux)
+    (regressions! api)
+    (rounding! api)
     (pass! api "finite extremes and infinite values of weight 0, flags clear"
-           (extreme-shapes api aux 0 '((1 3 3) (8 9 16) (9 70 5) (3 67 64) (1 130 64) (9 130 64) (9 66 200) (1 70 300)
-                                     (9 9 512) (1 66 512) (9 66 512) (9 9 1024) (1 66 1024) (3 66 1024)) 0.0))
-    (modes! api aux 0)
-    (hidden-keys! api aux 9 5 1)
-    (hidden-keys! api aux 70 20 1)
-    (hidden-keys! api aux 6 40 1)
+           (extreme-shapes api 0 '((1 3 3) (8 9 16) (9 70 5) (3 67 64) (1 130 64) (9 130 64) (9 66 200) (1 70 300)
+                                 (9 9 512) (1 66 512) (9 66 512) (9 9 1024) (1 66 1024) (3 66 1024)) 0.0))
+    (modes! api 0)
+    (hidden-keys! api 9 5 1)
+    (hidden-keys! api 70 20 1)
+    (hidden-keys! api 6 40 1)
     (print (cat "[PASS] " (api-name api) " hidden keys do not change a byte"))
     (must! (and (fx= (car small) 364) (fx= (car paged) 440)) "sweep sizes")
     (let ((e (weight-scan api 5000)))
@@ -2138,37 +2115,42 @@
 (def- run-suite ((alien str) (cc (list str)) (dir str)) -> i64 (!io !actors !exec !ffi !fs !fs-ro !try !dyn)
   (let* ((orig (sh/getenv "ALIEN_NO_AVX512"))
          (off (equal orig "1"))
-         (aux (build-aux! cc dir))
          (o1 (build! alien cc dir "-O1" orig))
          (o2 (build! alien cc dir "-O2" orig))
          (wide? (api-wide (car o2)))
+         ;; The AVX-512 query of the scalar library returns 0 and writes no output, so it stands in for a kernel that
+         ;; does nothing.
+         (noop (c-dlsym (api-lib (cdr o2)) "v512_attn_has_avx512"))
          (rounds (env-rounds)))
     (print "[PASS] compile and verify at -O1 and -O2")
-    (if wide? (progn (wide-witness! (car o1) (cdr o1)) (wide-witness! (car o2) (cdr o2)) (check-all! (car o1) aux) (check-all! (car o2) aux))
+    (if wide?
+      (progn
+        (wide-witness! (car o1) (cdr o1))
+        (wide-witness! (car o2) (cdr o2))
+        (check-all! (car o1))
+        (check-all! (car o2)))
       (print (if off "[SKIP] AVX-512 path: ALIEN_NO_AVX512=1" "[SKIP] AVX-512 path: this CPU has no AVX-512")))
-    (check-all! (cdr o1) aux)
-    (check-all! (cdr o2) aux)
-    ;; The exception-flag reset returns 0 and writes no output, so it stands in for a kernel that does nothing.
-    (bench-test! (car o2) (cdr o2) (aux-fe-clear aux))
+    (check-all! (cdr o1))
+    (check-all! (cdr o2))
+    (bench-test! (car o2) (cdr o2) noop)
     (if wide? (ints! (car o2) (cdr o2)) (print "[SKIP] integers from 0 to 255: no AVX-512 path to compare"))
     (cond
       ((not (equal (sh/getenv "ALIEN_V512_ATTN_FAULTS") "1"))
        (print "mutation gate off (ALIEN_V512_ATTN_FAULTS=1 runs it)"))
       (wide? (gate! dir))
       (t (print "[SKIP] mutation gate: it needs the AVX-512 path")))
-    (if (and wide? (fx> rounds 0)) (bench-all! (car o2) (cdr o2) rounds (aux-fe-clear aux))
+    (if (and wide? (fx> rounds 0)) (bench-all! (car o2) (cdr o2) rounds noop)
       (print "benchmark off (ALIEN_V512_ATTN_BENCH=n runs n rounds)"))
-    (must! (and (close? (car o1)) (close? (cdr o1)) (close? (car o2)) (close? (cdr o2))
-                (fx= (c-dlclose (aux-lib aux)) 0)) "dlclose")
+    (must! (and (close? (car o1)) (close? (cdr o1)) (close? (car o2)) (close? (cdr o2))) "dlclose")
     (print "[PASS] simd_v512_attn")
     0))
 
 ;; Checks a source with a fault, at -O2 only.
 (def- run-fault ((alien str) (cc (list str)) (dir str)) -> i64 (!io !actors !exec !ffi !fs !fs-ro !try !dyn)
-  (let* ((aux (build-aux! cc dir)) (o2 (build! alien cc dir "-O2" (sh/getenv "ALIEN_NO_AVX512"))))
+  (let ((o2 (build! alien cc dir "-O2" (sh/getenv "ALIEN_NO_AVX512"))))
     (if (api-wide (car o2)) (wide-witness! (car o2) (cdr o2)) 0)
-    (check-all! (car o2) aux)
-    (check-all! (cdr o2) aux)
+    (check-all! (car o2))
+    (check-all! (cdr o2))
     (ints! (car o2) (cdr o2))
     0))
 
