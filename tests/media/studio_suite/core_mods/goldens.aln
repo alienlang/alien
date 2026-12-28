@@ -1,0 +1,96 @@
+;;; tests/media/studio_suite/core_mods/goldens.aln -- pixel, JPEG segment, and XMP golden steps through studio_core.wasm.
+
+(module studio_suite.core_mods.goldens
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st bytes-x range-p repeat-px))
+  (export golden-steps refuse)
+
+  ;; Arguments of core(f, bufs, ints, cap); cap 0 stands for an omitted cap (the export overwrites its first buffer).
+  (def- core-args ((f str) (bufs (list any)) (ints (list any)) (cap i64)) -> (list any)
+    (append (list f (b/jlist bufs) (b/jlist ints)) (if (fx= cap 0) nil (list cap))))
+
+  ;; Step: put core(f, bufs, ints, cap) into output k.
+  (def- gold ((k str) (f str) (bufs (list any)) (ints (list any)) (cap i64)) -> any
+    (b/s-sync (list (st "g" "core" (core-args f bufs ints cap)) (b/s-out k (b/r "g")))))
+
+  ;; Step pushing "range" to bad when core(f, bufs, ints, cap) is refused with a RangeError, else f.
+  (def refuse ((f str) (bufs (list any)) (ints (list any)) (cap i64)) -> any
+    (b/s-sync (list (b/s-try "z" (list "st" "core") (core-args f bufs ints cap))
+                    (b/s-push "bad" (b/jcond (range-p "z") "range" f)))))
+
+  ;; Pixel, JPEG segment, and XMP goldens through studio_core.wasm.
+  (def golden-steps () -> (list any)
+    (let ((jpg (bytes-x (list 255 216 255 217)))
+          (san (lambda ((k str) (xs (list any)) (mx i64)) -> any (gold k "sc_sanitize_xmp" (list (bytes-x xs)) (list mx) 64))))
+      (list (gold "exif" "sc_inject_jpeg_exif" (list jpg) (list 6) 40)
+            (gold "xmp" "sc_inject_jpeg_xmp" (list jpg (b/utf8 "<x/>")) nil 41)
+            (gold "gray" "sc_to_rgba8" (list (bytes-x (list 10 20 30 40))) (list 2 2 1) 16)
+            (gold "rgb" "sc_to_rgba8" (list (bytes-x (list 255 0 0 0 255 0 0 0 255 128 64 32))) (list 2 2 2) 16)
+            (gold "rgba" "sc_to_rgba8" (list (bytes-x (list 1 2 3 4 5 6 7 8))) (list 1 2 3) 8)
+            (gold "strip" "sc_rgba_to_rgb8" (list (bytes-x (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))) (list 2 2) 12)
+            (gold "nv21-mix" "sc_rgba_to_nv21" (list (bytes-x (append (list 255 255 255 255 0 0 0 255 0 0 255 255)
+                                                                (list 0 255 0 255 10 20 30 255 200 100 50 255)
+                                                                (list 90 0 160 0 255 255 0 0 1 2 3 0)))) (list 3 3) 17)
+            (gold "nv21" "sc_rgba_to_nv21" (list (bytes-x (repeat-px (list 255 0 0 200) 9 nil))) (list 3 3) 17)
+            (st "g2" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 2)) 110592))
+            (st "n1" "core" (list "sc_rgba_to_nv21" (b/jlist (list (b/r "g2"))) (b/jlist (list 192 144)) 41472))
+            (st "n2" "core" (list "sc_rgba_to_nv21" (b/jlist (list (b/jslice (b/r "g2") 0 109252))) (b/jlist (list 191 143))
+                                  41137))
+            (st "n3" "core" (list "sc_rgba_to_rgb8" (b/jlist (list (b/r "g2"))) (b/jlist (list 192 144)) 82944))
+            (b/s-out "convert-px" (b/jlist (list (b/sha256-of (b/r "n1")) (b/sha256-of (b/r "n2")) (b/sha256-of (b/r "n3")))))
+            (gold "exif-min" "sc_inject_jpeg_exif" (list (bytes-x (list 255 216))) (list 6) 38)
+            (gold "xmp-min" "sc_inject_jpeg_xmp" (list (bytes-x (list 255 216)) (b/u8 0)) nil 35)
+            (gold "alpha-none" "sc_preserve_alpha" (list (b/u8 0) (b/u8 0)) nil 0)
+            (st "wide" "core" (list "sc_to_rgba8" (b/jlist (list (b/u8 16384))) (b/jlist (list 16384 1 1)) 65536))
+            (st "tall" "core" (list "sc_to_rgba8" (b/jlist (list (b/u8 16384))) (b/jlist (list 1 16384 1)) 65536))
+            (b/s-out "max-side" (b/jlist (list (b/jlen (b/r "wide")) (b/jlen (b/r "tall")))))
+            (gold "alpha" "sc_preserve_alpha" (list (bytes-x (list 10 20 30 255 1 2 3 255))
+                                                    (bytes-x (list 99 88 77 42 0 0 0 7))) nil 0)
+            (san "san-ctrl" (list 0 32 60 120 47 62 7 32) 512) (san "san-cut" (list 97 98 99 100 101 102) 4)
+            (san "san-ws" (list 194 160 239 187 191 32 226 128 168) 512)
+            (san "san-emoji" (list 240 159 152 128 65 66) 2)
+            (san "san-fit" (list 97 98 99 100) 4) (san "san-utf8" (list 97 195 169 226 130 172 98 99) 3)
+            (gold "json-max" "sc_json" (list (b/utf8 (b/jcat (list "{\"n\":1}" (b/rep " " 65529))))) (list 0) 64)
+            (gold "exif-1" "sc_inject_jpeg_exif" (list jpg) (list 1) 40)
+            (gold "exif-8" "sc_inject_jpeg_exif" (list jpg) (list 8) 40)
+            (gold "xmp-max" "sc_inject_jpeg_xmp" (list jpg (b/u8 65504)) nil 65541)
+            (b/s-out "san-texts" (b/jmap-arr (b/jparse "[null,7,\"\",\"\\u0000  <x:xmpmeta/>\\u0007 \",\"\\u00a0\",\"\\t\\n\\r a \\r\\n\\t\"]") "x"
+                                   (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/r "x"))))))
+            (b/s-out "san-ws-each" (b/jmap-arr (b/jlist (trim-set)) "c" (sanitized-with "c" "a")))
+            (b/s-out "san-not-ws" (b/jmap-arr (b/jlist (trim-neighbors)) "c"
+                                     (b/jeq (sanitized-with "c" "a") (b/jcat (list (chr-of "c") "a" (chr-of "c"))))))
+            (b/s-out "san-cuts" (b/jlist (list (cut-at "\"\\ud83d\\ude00AB\"" 1) (cut-at "\"\\u0800bc\"" 1)
+                                               (cut-at "\"\\u00e9\\u20acx\"" 2)
+                                               (b/jlen (b/jinvoke (b/r "st") "sanitizeXmpPreview"
+                                                         (b/jlist (list (b/rep (b/jparse "\"\\ud83d\\ude00\"") 50) 40)))))))
+            (b/s-let "cc" (b/jvec))
+            (b/s-for "c" 0 128 (list (b/s-push "cc" (b/jlen (b/jinvoke (b/r "st") "sanitizeXmpPreview"
+                                                                (b/jlist (list (b/jcat (list "a" (chr-of "c") "b")))))))))
+            (b/s-out "san-ctl" (b/r "cc"))
+            (st "s1" "sanitizeXmpPreview" (list (b/rep "x" 1048576))) (b/s-out "san-1m" (b/jlen (b/r "s1")))
+            (st "s2" "sanitizeXmpPreview" (list "abc" 65536)) (b/s-out "san-wide" (b/r "s2"))
+            (st "sn" "sanitizeXmpPreview" (list (b/jn))) (b/s-out "san-null" (b/r "sn"))
+            (st "se" "sanitizeXmpPreview" (list (b/jparse "\"\\ud83d\\ude00AB\"") 2)) (b/s-out "san-js" (b/r "se"))
+            (st "sh" "safeXmpPreview" (list (b/jmap (list (cons "totalBytes" 1) (cons "xmpText" (b/rep "x" 1048577))))))
+            (b/s-out "san-huge" (b/r "sh")))))
+
+  ;; Every code point that String.prototype.trim removes, except the ASCII ones.
+  (def- trim-set () -> (list any)
+    (list 160 5760 8192 8193 8194 8195 8196 8197 8198 8199 8200 8201 8202 8232 8233 8239 8287 12288 65279))
+
+  ;; Code points next to the trimmed ones, which stay.
+  (def- trim-neighbors () -> (list any)
+    (list 159 161 224 4096 5759 5761 5776 6158 8191 8203 8223 8224 8231 8234 8238 8240 8286 8288 12287
+          12289 20223 57344 61695 65278 65280))
+
+  ;; Expression: sanitized preview of JSON string text x cut to mx characters.
+  (def- cut-at ((x str) (mx i64)) -> any
+    (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/jparse x) mx))))
+
+  ;; Expression: one-character string of code point variable c.
+  (def- chr-of ((c str)) -> any
+    (b/jinvoke (b/r "String") "fromCodePoint" (b/jlist (list (b/r c)))))
+
+  ;; Expression: sanitized preview of text x between two characters of code point variable c.
+  (def- sanitized-with ((c str) (x str)) -> any
+    (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/jcat (list (chr-of c) x (chr-of c))))))))

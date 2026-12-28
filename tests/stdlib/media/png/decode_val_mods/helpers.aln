@@ -1,0 +1,11 @@
+;;; tests/stdlib/media/png/decode_val_mods/helpers.aln -- scanline builders shared by the W2 validation checks.
+
+(module png.decode_val_mods.helpers
+  (export mk-zero-str)
+
+  ;; Pads sb with zero bytes until its length reaches n (preserving any existing bytes in sb) and returns the resulting string.
+  (def mk-zero-str ((n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= (strbuf-len sb) n) (strbuf-to-str sb))
+      ((fx<= (fx+ (strbuf-len sb) 4) n) (mk-zero-str n (strbuf-push-u32! sb 0)))
+      (t (mk-zero-str n (strbuf-push-byte! sb 0))))))
