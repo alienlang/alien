@@ -3,165 +3,21 @@
 (module audio.flac_frames
   (export test-flac-deep-frames test-flac-fixed-orders test-flac-adversarial-extremes test-flac-uniform-blocksizes
     test-flac-large-plus-short-tail)
-  (import result :as res)
-  (import audio_pcm :as pcm)
-  (import flac_meta :as fm)
-  (import flac :as flac)
-  (import flac_enc :as fe)
-  (import media_stdlib_helpers :only (clampb))
-  (import audio.fixtures :only (gen flac-rt flac-first-frame-off))
+  (import audio.flac_frames_mods.deep_blocksizes :as db)
+  (import audio.flac_frames_mods.fixed_extremes :as fe)
 
   ;; Regression: high-frame-count FLAC encodes (>= 600k and 2.88M samples at bs=16 -> 37.5k and 180k frames)
   ;; must complete in O(1) stack across native, GC64K, AArch64, and Wasm32 with exact STREAMINFO bounds.
-  (def test-flac-deep-frames () -> bool
-    (let* ((o16 (fe/with-metadata-md5 (fe/with-blocksize (fe/enc-level 0) 16) nil))
-           (o16-md5 (fe/with-blocksize (fe/enc-level 0) 16))
-           (p600 (match (pcm/pcm-int 44100 1 16 (i64-vec-make 600000 0))
-                   ((res/Ok q) q)
-                   ((res/Err _) (gen 0 0 1 16 44100))))
-           (p2880 (match (pcm/pcm-int 48000 1 16 (i64-vec-make 2880000 0))
-                    ((res/Ok q) q)
-                    ((res/Err _) (gen 0 0 1 16 48000))))
-           (ok600
-             (match (fe/flac-encode-opts p600 o16-md5)
-               ((res/Err _) nil)
-               ((res/Ok f)
-                (match (fm/parse-meta f)
-                  ((res/Err _) nil)
-                  ((res/Ok mt)
-                   (let ((si (fm/flacmeta-info mt)))
-                     (and (fx= (fm/streaminfo-min-block si) 16)
-                          (fx= (fm/streaminfo-max-block si) 16)
-                          (fx> (fm/streaminfo-min-frame si) 0)
-                          (fx>= (fm/streaminfo-max-frame si) (fm/streaminfo-min-frame si))
-                          (fx= (fm/streaminfo-total si) 600000)
-                          (match (flac/flac-decode f)
-                            ((res/Ok dec) (pcm/pcm-equal p600 dec))
-                            ((res/Err _) nil)))))))))
-           (ok2880
-             (match (fe/flac-encode-opts p2880 o16)
-               ((res/Err _) nil)
-               ((res/Ok f)
-                (match (fm/parse-meta f)
-                  ((res/Err _) nil)
-                  ((res/Ok mt)
-                   (let ((si (fm/flacmeta-info mt)))
-                     (and (fx= (fm/streaminfo-min-block si) 16)
-                          (fx= (fm/streaminfo-max-block si) 16)
-                          (fx> (fm/streaminfo-min-frame si) 0)
-                          (fx>= (fm/streaminfo-max-frame si) (fm/streaminfo-min-frame si))
-                          (fx= (fm/streaminfo-total si) 2880000)))))))))
-      (and ok600 ok2880)))
-
-  ;; Fills polynomial / alternating signals designed to trigger FLAC FIXED orders 0..4 and Rice partition coding.
-  (def- fill-poly ((v !i64-vec) (deg i64) (i i64) (n i64) (ch i64) (c i64) (bits i64)) -> !i64-vec
-    (cond
-      ((fx>= i n) v)
-      ((fx>= c ch) (fill-poly v deg (fx+ i 1) n ch 0 bits))
-      (t (let* ((t0 (fx- (fxmod (fx+ i (fx* c 5)) 32) 16))
-                (raw (cond
-                       ((fx= deg 0) (fx+ 17 (fx* c 13)))
-                       ((fx= deg 1) (fx+ (fx* 19 i) (fx* c 7)))
-                       ((fx= deg 2) (fx+ (fx* t0 t0) (fx* c 3)))
-                       ((fx= deg 3) (fx+ (fx* (fx* t0 t0) t0) (fx* 2 t0)))
-                       ((fx= deg 4) (fx* (fx* t0 t0) (fx* t0 t0)))
-                       (t (if (fx= (fxand i 1) 0) 20000 -20000))))
-                (s (clampb raw bits)))
-           (fill-poly (i64-vec-set v (fx+ (fx* i ch) c) s) deg i n ch (fx+ c 1) bits)))))
-
-  ;; Verifies lossless encode+decode parity for one polynomial degree across levels 0, 1, 5, 8 and multiple blocksizes.
-  (def- check-fixed-deg ((deg i64) (ch i64) (bits i64) (n i64) (bs i64) (lv i64)) -> bool
-    (match (pcm/pcm-int 44100 ch bits (fill-poly (i64-vec-make (fx* n ch) 0) deg 0 n ch 0 bits))
-      ((res/Err _) nil)
-      ((res/Ok p)
-       (match (fe/flac-encode-opts p (fe/with-blocksize (fe/enc-level lv) bs))
-         ((res/Err _) nil)
-         ((res/Ok f)
-          (match (flac/flac-decode f)
-            ((res/Err _) nil)
-            ((res/Ok dec) (pcm/pcm-equal p dec))))))))
+  (def test-flac-deep-frames () -> bool (db/test-flac-deep-frames))
 
   ;; Regression for rewritten flac_enc fixed-sums-012/34, fixed-res0..4, and emit-rice-loop across orders 0..4.
-  (def test-flac-fixed-orders () -> bool
-    (and (check-fixed-deg 0 1 16 192 16 0)
-         (check-fixed-deg 1 1 16 257 64 0)
-         (check-fixed-deg 2 2 16 513 192 1)
-         (check-fixed-deg 3 2 24 1025 192 5)
-         (check-fixed-deg 4 1 24 4100 4096 8)
-         (check-fixed-deg 5 2 16 300 17 5)
-         (check-fixed-deg 4 2 8 100 16 1)))
-
-  ;; Fills alternating full-scale opposite-polarity stereo or mono extremes to stress 25-bit side channels and Rice2.
-  (def- fill-extremes ((v !i64-vec) (i i64) (n i64) (ch i64) (lo i64) (hi i64)) -> !i64-vec
-    (if (fx>= i n) v
-      (let ((even (fx= (fxand i 1) 0)))
-        (if (fx= ch 2)
-          (let* ((l (if even hi lo)) (r (if even lo hi))
-                 ((v1 !i64-vec) (i64-vec-set v (fxshl i 1) l)))
-            (fill-extremes (i64-vec-set v1 (fx+ (fxshl i 1) 1) r) (fx+ i 1) n ch lo hi))
-          (fill-extremes (i64-vec-set v i (if even lo hi)) (fx+ i 1) n ch lo hi)))))
-
-  ;; Verifies bit-exact FLAC roundtrip for one extreme-input PCM buffer and encoder options.
-  (def- check-extreme-rt ((ch i64) (bits i64) (n i64) (opts fe/FlacEncOpts)) -> bool
-    (let* ((hi (fx- (fxshl 1 (fx- bits 1)) 1)) (lo (fx- -1 hi))
-           (v (fill-extremes (i64-vec-make (fx* n ch) 0) 0 n ch lo hi)))
-      (match (pcm/pcm-int 48000 ch bits v)
-        ((res/Err _) nil)
-        ((res/Ok p)
-         (match (fe/flac-encode-opts p opts)
-           ((res/Err _) nil)
-           ((res/Ok f)
-            (match (flac/flac-decode f)
-              ((res/Err _) nil)
-              ((res/Ok dec) (pcm/pcm-equal p dec)))))))))
+  (def test-flac-fixed-orders () -> bool (fe/test-flac-fixed-orders))
 
   ;; Adversarial FLAC extremes: 0/1-sample streams, 24-bit stereo (L-R) 25-bit side channels, and 32-bit alternating spikes.
-  (def test-flac-adversarial-extremes () -> bool
-    (and (check-extreme-rt 1 16 0 (fe/enc-level 5))
-         (check-extreme-rt 2 24 0 (fe/enc-level 8))
-         (check-extreme-rt 2 24 1 (fe/enc-level 8))
-         (check-extreme-rt 2 24 257 (fe/with-stereo (fe/with-blocksize (fe/enc-level 8) 64) 1))
-         (check-extreme-rt 2 24 257 (fe/with-stereo (fe/with-blocksize (fe/enc-level 8) 64) 2))
-         (check-extreme-rt 2 24 257 (fe/with-stereo (fe/with-blocksize (fe/enc-level 8) 64) 3))
-         (check-extreme-rt 1 32 193 (fe/with-blocksize (fe/enc-level 8) 17))))
+  (def test-flac-adversarial-extremes () -> bool (fe/test-flac-adversarial-extremes))
 
   ;; Verifies RFC 9639 blocking-strategy parity: uniform blocksizes emit fixed sync (0xFF 0xF8), distinct emit 0xFF 0xF9.
-  (def test-flac-uniform-blocksizes () -> bool
-    (let* ((p (gen 2 256 1 16 44100))
-           (l5 (fe/enc-level 5))
-           (chk (lambda ((bss (list i64)) (want-min i64) (want-max i64) (want-sync2 i64)) -> bool
-                  (match (fe/flac-encode-opts p (fe/with-blocksizes l5 bss))
-                    ((res/Err _) nil)
-                    ((res/Ok bs)
-                     (let ((min-bs (fxor (fxshl (byte bs 8) 8) (byte bs 9)))
-                           (max-bs (fxor (fxshl (byte bs 10) 8) (byte bs 11)))
-                           (foff (flac-first-frame-off bs 4)))
-                       (and (fx= min-bs want-min) (fx= max-bs want-max)
-                            (fx= (byte bs foff) 255) (fx= (byte bs (fx+ foff 1)) want-sync2)
-                            (match (flac/flac-decode bs)
-                              ((res/Err _) nil)
-                              ((res/Ok dec) (pcm/pcm-equal p dec))))))))))
-      (and (funcall chk (list 64 64) 64 64 248)
-           (funcall chk (list 128) 128 128 248)
-           (funcall chk (list 64 128) 64 128 249))))
+  (def test-flac-uniform-blocksizes () -> bool (db/test-flac-uniform-blocksizes))
 
   ;; Regression for mixed >4096 and <=4096 stereo blocksizes (4608 + 1000-sample tail, MD5, no-MD5, and 4-thread decode).
-  (def test-flac-large-plus-short-tail () -> bool
-    (let* ((o5 (fe/with-blocksize (fe/enc-level 5) 4608))
-           (o5i (fe/with-stereo o5 0))
-           (o5sr (fe/with-stereo o5 2))
-           (chk (lambda ((p pcm/Pcm)) -> bool
-                  (and (flac-rt p o5)
-                       (flac-rt p o5i)
-                       (flac-rt p o5sr)
-                       (match (fe/flac-encode-opts p o5)
-                         ((res/Err _) nil)
-                         ((res/Ok f)
-                          (and (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) nil 1))
-                                 ((res/Err _) nil)
-                                 ((res/Ok q) (pcm/pcm-equal p q)))
-                               (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
-                                 ((res/Err _) nil)
-                                 ((res/Ok q) (pcm/pcm-equal p q))))))))))
-      (and (funcall chk (gen 5 5608 2 16 44100))
-           (funcall chk (gen 6 5608 2 16 44100))))))
+  (def test-flac-large-plus-short-tail () -> bool (db/test-flac-large-plus-short-tail)))

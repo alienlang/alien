@@ -1,0 +1,82 @@
+;;; tests/media/r4_simd_mods/macc_affine_tight.aln -- Affine 2-row borrow loop and tight-end tests for u8-vec-macc-u8.
+
+(module r4_simd_mods.macc_affine_tight
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.support :only (chk))
+  (export test-macc-affine-2row test-macc-tight-end)
+
+  ;; Helper loop for 2-row affine borrow test on u8-vec-macc-u8 + u8-vec-lut256 + u8-vec-interleave.
+  (def- macc-affine-rows ((row i64) (w i64) (y-plane u8-vec) (uv-plane u8-vec) (y-lut u8-vec)
+                          (spec-r i64-vec) (spec-g i64-vec) (spec-b i64-vec)
+                          (yf !u8-vec) (pl !u8-vec) (out !u8-vec) (of !i64-vec)) -> !u8-vec
+    (if (fx>= row 2)
+      out
+      (let* ((yoff (fx* row w))
+             ((yf2 !u8-vec) (u8-vec-lut256 yf 0 y-plane yoff y-lut w))
+             ((of2 !i64-vec) (i64-vec-set of 0 yoff))
+             ((pl1 !u8-vec) (u8-vec-macc-u8 pl 0 y-plane yf2 uv-plane uv-plane of2 spec-r))
+             ((pl2 !u8-vec) (u8-vec-macc-u8 pl1 w y-plane yf2 uv-plane uv-plane of2 spec-g))
+             ((pl3 !u8-vec) (u8-vec-macc-u8 pl2 (fx* 2 w) y-plane yf2 uv-plane uv-plane of2 spec-b))
+             ((out2 !u8-vec) (u8-vec-interleave out (fx* row (fx* 4 w)) pl3 0 w 4 w)))
+        (macc-affine-rows (fx+ row 1) w y-plane uv-plane y-lut spec-r spec-g spec-b yf2 pl3 out2 of2))))
+
+  ;; Compile-time 2-row affine borrow loop test exercising bare-symbol !u8-vec and !i64-vec reuse across iterations.
+  (def test-macc-affine-2row ((w i64) (y-plane u8-vec) (uv-plane u8-vec) (y-lut u8-vec)) -> u8-vec
+    (let* (((pl0 !u8-vec) (u8-vec-make (fx* 4 w) 0))
+           ((pl1 !u8-vec) (u8-vec-fill pl0 (fx* 3 w) w 255)))
+      (macc-affine-rows 0 w y-plane uv-plane y-lut
+        (i64-vec-from-list (list 4 w 74 1 0 102 1 1 -4 -4 -14216 6))
+        (i64-vec-from-list (list 4 w 74 1 -25 -52 1 1 -4 -4 8696 6))
+        (i64-vec-from-list (list 4 w 74 1 128 0 1 1 -4 -4 -17544 6))
+        (u8-vec-make w 0)
+        pl1
+        (u8-vec-make (fx* 8 w) 0)
+        (i64-vec-from-list (list 0 0 0 1)))))
+
+  ;; Verify single-lane tight-end u8-vec-macc-u8 output (coeff=1, bias=0, shift=0).
+  (def- chk-macc-tight ((i i64) (cnt i64) (stk i64) (ok i64) (src u8-vec) (out u8-vec)) -> i64
+    (if (fx>= i cnt)
+      0
+      (let* ((idx (if (fx= stk -4) (fxshl (fxshr i 1) 1) (fx* stk i)))
+             (exp (u8-vec-ref src (fx+ ok idx))))
+        (chk (fx= (u8-vec-ref out i) exp) (cat "macc tight stk=" (str stk) " i=" (str i)))
+        (chk-macc-tight (fx+ i 1) cnt stk ok src out))))
+
+  ;; Exact-end tight-buffer tests (zero trailing slack past validated span for stk in {-4, 2, 3, 4} and 16x1 NV21).
+  (def test-macc-tight-end () -> str
+    (let* ((dum (u8-vec-make 16 0))
+           (s-m4 (simd/make-rand-u8 15 2101))
+           (o-m4 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-m4 dum dum dum
+                   (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 -4 0 0 0 0 0))))
+           (s-2 (simd/make-rand-u8 31 2102))
+           (o-2 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-2 dum dum dum
+                  (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 2 0 0 0 0 0))))
+           (s-3 (simd/make-rand-u8 46 2103))
+           (o-3 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-3 dum dum dum
+                  (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 3 0 0 0 0 0))))
+           (s-4 (simd/make-rand-u8 61 2104))
+           (o-4 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-4 dum dum dum
+                  (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 4 0 0 0 0 0))))
+           (s-off3 (simd/make-rand-u8 64 2105))
+           (o-off3 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-off3 dum dum dum
+                     (i64-vec-from-list (list 3 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 4 0 0 0 0 0))))
+           (uv16 (simd/make-rand-u8 16 2106))
+           (o-nv21 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 uv16 dum dum dum
+                     (i64-vec-from-list (list 1 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 -4 0 0 0 0 0))))
+           (s-32m4 (simd/make-rand-u8 31 2107))
+           (o-32m4 (u8-vec-macc-u8 (u8-vec-make 32 0) 0 s-32m4 dum dum dum
+                     (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 32 1 0 0 0 -4 0 0 0 0 0))))
+           (s-32s4 (simd/make-rand-u8 125 2108))
+           (o-32s4 (u8-vec-macc-u8 (u8-vec-make 32 0) 0 s-32s4 dum dum dum
+                     (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 32 1 0 0 0 4 0 0 0 0 0)))))
+      (chk-macc-tight 0 16 -4 0 s-m4 o-m4)
+      (chk-macc-tight 0 16 2 0 s-2 o-2)
+      (chk-macc-tight 0 16 3 0 s-3 o-3)
+      (chk-macc-tight 0 16 4 0 s-4 o-4)
+      (chk-macc-tight 0 16 4 3 s-off3 o-off3)
+      (chk-macc-tight 0 16 -4 1 uv16 o-nv21)
+      (chk-macc-tight 0 32 -4 0 s-32m4 o-32m4)
+      (chk-macc-tight 0 32 4 0 s-32s4 o-32s4)
+      (sha256 (cat (simd/u8->str o-m4) (simd/u8->str o-2) (simd/u8->str o-3) (simd/u8->str o-4)
+                   (simd/u8->str o-off3) (simd/u8->str o-nv21) (simd/u8->str o-32m4) (simd/u8->str o-32s4)))))
+)

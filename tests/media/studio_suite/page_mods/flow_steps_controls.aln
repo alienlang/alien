@@ -1,0 +1,83 @@
+;;; tests/media/studio_suite/page_mods/flow_steps_controls.aln -- Step primitives, boot steps, and view control steps.
+
+(module studio_suite.page_mods.flow_steps_controls
+  (export settle pend file-x choose upload rejects pick-format on-out boot-steps view-steps)
+  (import sh :as sh)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (io el ref bytes-x))
+  (import studio_suite.page_mods.dom_steps :only (page-ids page-steps fire click texts-out))
+
+  ;; Step: wait up to 20 s until the error banner no longer holds the text "pending" that pend put there. The page writes
+  ;; it last or draws the whole frame in the same turn, so nothing of the load is left to do.
+  (def settle () -> any
+    (b/s-for "i" 0 4000
+      (list (b/s-if (b/jeq (el "error-banner" "textContent") "pending") (list (b/s-sleep 5))))))
+
+  ;; Step: mark the error banner as pending.
+  (def pend () -> any
+    (b/s-set (list "els" "error-banner") "textContent" "pending"))
+
+  ;; File object named name that claims size bytes and reads as expression data.
+  (def file-x ((name any) (size i64) (data any)) -> any
+    (b/jmap (list (cons "name" name) (cons "size" size) (cons "arrayBuffer" (b/jafn nil nil data)))))
+
+  ;; Step: choose file expression f in the file input.
+  (def choose ((f any)) -> any
+    (fire (list "els" "file-input") "change"
+      (b/jmap (list (cons "target" (b/jmap (list (cons "value" "x") (cons "files" (b/jlist (list f))))))))))
+
+  ;; Steps uploading a file of raw byte list xs (named name, claiming size bytes) and waiting until the page handled it.
+  (def upload ((name any) (xs (list any)) (size i64)) -> any
+    (b/s-if (b/jt) (list (pend) (choose (file-x name size (b/ab (bytes-x xs)))) (settle))))
+
+  ;; Async function that throws value v.
+  (def rejects ((v any)) -> any
+    (b/jafn nil (list (b/s-throw-val v)) 0))
+
+  ;; Step: select output format value v.
+  (def pick-format ((v str)) -> any
+    (b/s-if (b/jt) (list (b/s-set (list "els" "encode-format") "value" v)
+                         (fire (list "els" "encode-format") "change" (b/jmap nil)))))
+
+  ;; Step emitting under k whether each button of ks is active.
+  (def on-out ((k str) (ks (list any))) -> any
+    (b/s-out k (b/jmap-arr (b/jlist ks) "x" (b/sbool (b/ropt (list "btn" (b/r "x") "classList" "active"))))))
+
+  ;; Boot steps: each failed Wasm download shows its error, and the next click boots from scratch and draws the portrait.
+  (def boot-steps ((dist str)) -> (list any)
+    (let ((failed (lambda ((k str)) -> any
+                    (b/s-out k (b/jlist (list (el "wasm-status" "textContent") (el "wasm-status" "className")
+                                              (el "error-banner" "textContent") (el "error-banner" "hidden")
+                                              (io "puts")))))))
+      (append (page-steps dist)
+        (list (pend) (b/s-impq "st" (sh/path-join dist "studio.mjs") "?page=1") (settle) (failed "ui-fail-media")
+              (b/s-set (list "io") "fail" "./studio_core.wasm") (click "samplewebp") (failed "ui-fail-core")
+              (b/s-set (list "io") "fail" (b/jn)) (click "sampleexif6")
+              (texts-out "ui-boot" (append (page-ids) nil)) (b/s-out "ui-boot-dl" (el "download-btn" "disabled"))
+              (b/s-out "ui-boot-pill" (b/jlist (list (el "wasm-status" "className") (el "error-banner" "hidden"))))
+              (b/s-out "ui-size" (b/jlist (list (el "preview-canvas" "width") (el "preview-canvas" "height")
+                                                (io "img") (io "at"))))))))
+
+  ;; Steps for the view controls: thumbnail, crop, preset (each must draw another picture, and the last one must also change
+  ;; the encoded size), and auto-orient.
+  (def view-steps ((view-ids (list str))) -> (list any)
+    (list (click "scale2") (texts-out "ui-thumb" view-ids)
+          (on-out "ui-thumb-on" (list "scale1" "scale2" "cropfull" "sampleexif6"))
+          (click "croptl50") (texts-out "ui-crop" view-ids) (on-out "ui-crop-on" (list "scale1" "scale2" "cropfull" "croptl50"))
+          (click "scale2") (texts-out "ui-crop-off" (list "meta-mode" "crop-detail"))
+          (on-out "ui-crop-off-on" (list "scale2" "cropfull" "croptl50"))
+          (click "cropbr50") (click "scale1") (texts-out "ui-crop-br" (list "crop-detail"))
+          (b/s-let "px" (b/jvec)) (b/s-let "sz" (b/jvec))
+          (b/s-each "p" (b/jlist (list "0" "1" "2" "3" "4" "5"))
+            (list (fire (list "btn" (b/jcat (list "preset" (b/r "p")))) "click" (b/jmap nil)) (b/s-push "px" (io "px"))
+                  (b/s-push "sz" (el "enc-bytes" "textContent"))))
+          (b/s-out "ui-preset-px" (b/jlist (list (b/jlen (b/juniq (b/r "px"))) (b/jne (ref (list "sz" 0)) (ref (list "sz" 5))))))
+          (texts-out "ui-preset" (list "meta-grade" "latency-badge"))
+          (on-out "ui-preset-on" (list "preset0" "preset1" "preset2" "preset3" "preset4" "preset5"))
+          (click "cropfull") (b/s-set (list "els" "auto-orient-toggle") "checked" (b/jf))
+          (fire (list "els" "auto-orient-toggle") "change" (b/jmap nil))
+          (texts-out "ui-raw" (list "meta-exif" "meta-dims" "meta-mode"))
+          (b/s-set (list "els" "auto-orient-toggle") "checked" (b/jt))
+          (fire (list "els" "auto-orient-toggle") "change" (b/jmap nil))
+          (texts-out "ui-oriented" (list "meta-exif" "meta-dims")) (click "preset0")))
+)
