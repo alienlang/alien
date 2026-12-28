@@ -188,37 +188,7 @@
         (put-u32! out_tr 12 1145980225)
         (return tot)))
 
-    ;; Computes total HNSW upper-level link byte count across levels[0..n).
-    (def w7_ann_save_calc_hnsw_up ((levels (slice u8)) (n i64) (hnsw_m i64)) -> i64
-      (if (or (< n 0) (< hnsw_m 0) (< (len levels) 0)) (return -1))
-      (if (= n 0) (return 0))
-      (if (or (slice-null? levels) (> n (shr (len levels) 2))) (return -1))
-      (let ((stride i64 (call-leaf ml_mul (+ hnsw_m 1) 4)))
-        (if (< stride 0) (return -1))
-        (let ((up i64 0) (i i64 0))
-          (while (< i n)
-            (let ((lv i64 (sar (shl (load-u32 levels (shl i 2)) 32) 32)))
-              (if (< lv 0) (return -1))
-              (let ((add_b i64 (call-leaf ml_mul lv stride)))
-                (if (or (< add_b 0) (> up (- 9223372036854775807 add_b))) (return -1))
-                (set! up (+ up add_b))))
-            (set! i (+ i 1)))
-          (return up))))
-
-    ;; Computes total T16 block count sum((lists[l].n + 15) / 16) across RtAnnList[0..nlist).
-    (def w7_ann_save_calc_list_blocks ((lists (slice u8)) (nlist i64)) -> i64
-      (if (or (< nlist 0) (< (len lists) 0)) (return -1))
-      (if (= nlist 0) (return 0))
-      (let ((need_b i64 (call-leaf ml_mul nlist (sizeof W7AnnListDescB))))
-        (if (or (< need_b 0) (slice-null? lists) (< (len lists) need_b)) (return -1))
-        (let ((tb i64 0) (l i64 0) (off i64 0))
-          (while (< l nlist)
-            (let ((ln i64 (field-get W7AnnListDescB n lists off)))
-              (if (or (< ln 0) (> ln 9223372036854775792)) (return -1))
-              (set! tb (+ tb (shr (+ ln 15) 4))))
-            (set! off (+ off (sizeof W7AnnListDescB)))
-            (set! l (+ l 1)))
-          (return tb))))))
+))
 
 ;; Full fail-closed binary persistence parser & structural validator for ANN_LOAD.
 (def xa-w7ab-wire-load-src ()
@@ -706,4 +676,816 @@
             (if (< cnt 0) (return 0))
             (put-u64! out_cnt 0 cnt)
             (return 2)))
+        (return 0)))))
+
+;; ANN_SAVE as a step program: the leaf owns section order, alignment, every
+;; length and pointer, and yields one write at a time (1 = the work buffer,
+;; 2 = an external buffer, 0 = done with the total in the ptr word). A seal
+;; over the index record and the cursor makes any record the leaf did not
+;; just produce, the empty record in a later phase included, fail with -1.
+(def xa-w7ab-write-program-src ()
+  '(
+    ;; Matches RtAnnIndex through the HNSW graph (232 bytes; C pins the offsets).
+    (struct-layout W7AnnIndexDesc
+      (in_use u8) (gen u64) (type u32) (metric u32) (d i64) (trained u8) (readonly u8)
+      (ntotal i64) (max_id i64) (seed u64) (iters i32) (nlist i64)
+      (centroids u64) (cent_t16 u64) (lists u64) (pq_m i32) (pq_nbits i32) (pq_dsub i32)
+      (store_raw u8) (codebooks u64) (cb_t16 u64)
+      (h_m i32) (h_m0 i32) (h_efc i32) (h_max i32) (h_entry i32) (h_cap i64)
+      (h_vec u64) (h_ids u64) (h_levels u64) (h_link0 u64) (h_up u64) (h_up_off u64)
+      (h_up_cap i64) (h_unsorted u8))
+
+    ;; One write program run (192 bytes): seal, packed cursor, the offset the
+    ;; next write must start at, upper-link bytes or total T16 blocks, a hash
+    ;; of the lists or levels taken at the start, then the write itself.
+    (struct-layout W7AnnWriteWork
+      (seal u64) (cursor u64) (off i64) (aux i64) (hash u64) (ptr u64) (len i64))
+
+    ;; Seals every index and work word, buffer included. The work hash word carries every list or level word, and each section boundary and the trailer take it again, which keeps a save linear in the lists.
+    (def- w7ab_wr_seal ((ix (slice u8)) (w (slice u8))) -> i64
+      (let ((h i64 (load-u64 w 184)) (i i64 8))
+        (while (< i 56) (set! h (* (bit-xor h (load-u64 w i)) 1099511628211)) (set! i (+ i 8)))
+        (return (if (or (= h 0) (= h -559038737)) 1 h))))
+
+    ;; Hashes the whole index record, at the start and at section boundaries.
+    (def- w7ab_wr_ix_hash ((ix (slice u8))) -> i64
+      (let ((h i64 -3750763034362895579) (i i64 0))
+        (while (< i 232) (set! h (* (bit-xor h (load-u64 ix i)) 1099511628211)) (set! i (+ i 8)))
+        (return h)))
+
+    ;; Checks the scalar index record and the buffer sizes. Returns 1 when a
+    ;; save could have come from it; list and level contents wait for the start.
+    (def- w7ab_wr_basic ((ix (slice u8)) (lists (slice u8)) (levels (slice u8))) -> i64
+      (let* ((tp i64 (field-get W7AnnIndexDesc type ix 0))
+             (d i64 (field-get W7AnnIndexDesc d ix 0))
+             (n i64 (field-get W7AnnIndexDesc ntotal ix 0))
+             (nl i64 (field-get W7AnnIndexDesc nlist ix 0))
+             (m i64 (field-get W7AnnIndexDesc pq_m ix 0))
+             (store i64 (field-get W7AnnIndexDesc store_raw ix 0)))
+        (if (or (> tp 3) (> (field-get W7AnnIndexDesc metric ix 0) 1)
+                (!= (field-get W7AnnIndexDesc in_use ix 0) 1)
+                (!= (field-get W7AnnIndexDesc trained ix 0) 1)
+                (> (field-get W7AnnIndexDesc readonly ix 0) 1) (> store 1)
+                (< d 1) (> d 65536) (< n 0) (> n 2147483583)
+                (< (field-get W7AnnIndexDesc iters ix 0) 0)
+                (> (field-get W7AnnIndexDesc iters ix 0) 1000)
+                (< (field-get W7AnnIndexDesc max_id ix 0) -1)
+                (> (field-get W7AnnIndexDesc max_id ix 0) 1152921504606846975)
+                (and (> n 0) (< (field-get W7AnnIndexDesc max_id ix 0) 0)))
+          (return 0))
+        (if (= tp 3)
+          (let ((hm i64 (field-get W7AnnIndexDesc h_m ix 0))
+                (ent i64 (field-get W7AnnIndexDesc h_entry ix 0)))
+            (if (or (!= nl 0) (!= store 0) (< hm 2) (> hm 256)
+                    (!= (field-get W7AnnIndexDesc h_m0 ix 0) (shl hm 1))
+                    (< (field-get W7AnnIndexDesc h_efc ix 0) 1)
+                    (> (field-get W7AnnIndexDesc h_efc ix 0) 65536)
+                    (< (field-get W7AnnIndexDesc h_max ix 0) 0)
+                    (> (field-get W7AnnIndexDesc h_max ix 0) 24)
+                    (< (field-get W7AnnIndexDesc h_cap ix 0) n)
+                    (and (= n 0) (or (!= ent -1) (!= (field-get W7AnnIndexDesc h_max ix 0) 0)))
+                    (and (> n 0) (or (< ent 0) (>= ent n)
+                                     (= (field-get W7AnnIndexDesc h_ids ix 0) 0)
+                                     (= (field-get W7AnnIndexDesc h_vec ix 0) 0)
+                                     (= (field-get W7AnnIndexDesc h_levels ix 0) 0)
+                                     (= (field-get W7AnnIndexDesc h_link0 ix 0) 0)
+                                     (slice-null? levels) (< (len levels) (shl n 2)))))
+              (return 0)))
+          (progn
+            (if (or (slice-null? lists) (< (len lists) 0)
+                    (and (= tp 0) (!= nl 1))
+                    (and (!= tp 0) (or (< nl 1) (> nl 1048576)))
+                    (< (len lists) (* nl 48))
+                    (and (!= tp 0) (= (field-get W7AnnIndexDesc centroids ix 0) 0)))
+              (return 0))
+            (if (= tp 2)
+              (if (or (< m 1) (> m 256) (!= (urem d m) 0)
+                      (!= (field-get W7AnnIndexDesc pq_nbits ix 0) 8)
+                      (!= (field-get W7AnnIndexDesc pq_dsub ix 0) (udiv d m))
+                      (= (field-get W7AnnIndexDesc codebooks ix 0) 0))
+                (return 0))
+              (if (or (!= store 0) (!= m 0) (!= (field-get W7AnnIndexDesc pq_nbits ix 0) 0))
+                (return 0)))))
+        (return 1)))
+
+    ;; Payload bytes of section sec, or -2 when this index has no such section.
+    ;; Sections in file order: CENT LSIZ IDS VECR LEVL LNK0 LNKU CBK CODE RAW VECT.
+    (def- w7ab_wr_sec_len ((ix (slice u8)) (w (slice u8)) (sec i64)) -> i64
+      (let* ((tp i64 (field-get W7AnnIndexDesc type ix 0))
+             (d i64 (field-get W7AnnIndexDesc d ix 0))
+             (n i64 (field-get W7AnnIndexDesc ntotal ix 0))
+             (nl i64 (field-get W7AnnIndexDesc nlist ix 0))
+             (m i64 (field-get W7AnnIndexDesc pq_m ix 0))
+             (aux i64 (field-get W7AnnWriteWork aux w 0))
+             (row i64 (shl d 2)))
+        (cond
+          ((= sec 0) (return (if (or (= tp 0) (= tp 3)) -2 (* nl row))))
+          ((= sec 1) (return (if (= tp 3) -2 (shl nl 3))))
+          ((= sec 2) (return (shl n 3)))
+          ((= sec 3) (return (if (= tp 3) (* n row) -2)))
+          ((= sec 4) (return (if (= tp 3) (shl n 2) -2)))
+          ((= sec 5) (return (if (= tp 3)
+                                (shl (* n (+ (field-get W7AnnIndexDesc h_m0 ix 0) 1)) 2) -2)))
+          ((= sec 6) (return (if (= tp 3) aux -2)))
+          ((= sec 7) (return (if (= tp 2)
+                                (* (shl m 10) (field-get W7AnnIndexDesc pq_dsub ix 0)) -2)))
+          ((= sec 8) (return (if (= tp 2) (shl (* aux m) 4) -2)))
+          ((= sec 9) (return (if (and (= tp 2) (!= (field-get W7AnnIndexDesc store_raw ix 0) 0))
+                                (* n row) -2)))
+          ((= sec 10) (return (if (or (= tp 2) (= tp 3)) -2 (shl (* aux row) 4))))
+          (else (return -2)))))
+
+    ;; The four-character section tag, little-endian, for section sec.
+    (def- w7ab_wr_tag ((sec i64)) -> i64
+      (cond
+        ((= sec 0) (return 1414415683)) ((= sec 1) (return 1514754892))
+        ((= sec 2) (return 542327881)) ((= sec 3) (return 1380140374))
+        ((= sec 4) (return 1280722252)) ((= sec 5) (return 810241612))
+        ((= sec 6) (return 1430998604)) ((= sec 7) (return 541803075))
+        ((= sec 8) (return 1162104643)) ((= sec 9) (return 542589266))
+        (else (return 1413694806))))
+
+    ;; Records the cursor after a write, seals the work, and yields the write.
+    (def- w7ab_wr_issue ((ix (slice u8)) (w (slice u8 mut)) (sec i64) (sub i64) (idx i64)
+                         (off i64) (p i64) (n i64) (op i64)) -> i64
+      (field-put! W7AnnWriteWork cursor w 0 (+ (+ sec (shl sub 4)) (shl idx 8)))
+      (field-put! W7AnnWriteWork off w 0 (+ off n))
+      (field-put! W7AnnWriteWork ptr w 0 p)
+      (field-put! W7AnnWriteWork len w 0 n)
+      (field-put! W7AnnWriteWork seal w 0 (call-leaf w7ab_wr_seal ix w))
+      (return op))
+))
+
+;; Write program start.
+(def xa-w7ab-write-start-src ()
+  '(
+    ;; Hashes every list word, or every level, that a later step can read.
+    (def- w7ab_wr_hash ((ix (slice u8)) (lists (slice u8)) (levels (slice u8))) -> i64
+      (let ((h i64 -3750763034362895579) (i i64 0)
+            (n i64 (if (= (field-get W7AnnIndexDesc type ix 0) 3)
+                     (shl (field-get W7AnnIndexDesc ntotal ix 0) 2)
+                     (* (field-get W7AnnIndexDesc nlist ix 0) 48))))
+        (while (<= (+ i 8) n)
+          (set! h (* (bit-xor h (if (= (field-get W7AnnIndexDesc type ix 0) 3) (load-u64 levels i) (load-u64 lists i))) 1099511628211))
+          (set! i (+ i 8)))
+        (while (< i n)
+          (set! h (* (bit-xor h (if (= (field-get W7AnnIndexDesc type ix 0) 3) (load-u32 levels i) (load-u32 lists i))) 1099511628211))
+          (set! i (+ i 4)))
+        (return h)))
+
+    ;; Validates every list or level once, takes the totals the headers need,
+    ;; and encodes the file header into the work buffer. Returns 0 or -1.
+    (def- w7ab_wr_start ((ix (slice u8)) (lists (slice u8)) (levels (slice u8))
+                         (w (slice u8 mut))) -> i64
+      (slice-sub buf w 56 128)
+      (let* ((tp i64 (field-get W7AnnIndexDesc type ix 0))
+             (n i64 (field-get W7AnnIndexDesc ntotal ix 0))
+             (nl i64 (field-get W7AnnIndexDesc nlist ix 0))
+             (aux i64 0) (i i64 0))
+        (if (= tp 3)
+          (let ((mlv i64 (field-get W7AnnIndexDesc h_max ix 0)) (seen i64 0))
+            (while (< i n)
+              (let ((lv i64 (sar (shl (load-u32 levels (shl i 2)) 32) 32)))
+                (if (or (< lv 0) (> lv mlv)) (return -1))
+                (if (> lv seen) (set! seen lv))
+                (set! aux (+ aux (shl (* lv (+ (field-get W7AnnIndexDesc h_m ix 0) 1)) 2))))
+              (set! i (+ i 1)))
+            (if (or (and (> n 0) (!= seen mlv))
+                    (and (> aux 0) (= (field-get W7AnnIndexDesc h_up ix 0) 0)))
+              (return -1)))
+          (let ((sum i64 0))
+            (while (< i nl)
+              (let* ((o i64 (* i 48)) (ln i64 (field-get W7AnnListDescB n lists o)))
+                (if (or (< ln 0) (> ln (- n sum))
+                        (and (> ln 0) (= (field-get W7AnnListDescB ids lists o) 0))
+                        (and (> ln 0) (= tp 2) (= (field-get W7AnnListDescB codes lists o) 0))
+                        (and (> ln 0) (!= tp 2) (= (field-get W7AnnListDescB vec lists o) 0))
+                        (and (> ln 0) (= tp 2)
+                             (!= (field-get W7AnnIndexDesc store_raw ix 0) 0)
+                             (= (field-get W7AnnListDescB raw lists o) 0)))
+                  (return -1))
+                (set! sum (+ sum ln))
+                (set! aux (+ aux (shr (+ ln 15) 4))))
+              (set! i (+ i 1)))
+            (if (!= sum n) (return -1))))
+        (field-put! W7AnnWriteWork aux w 0 aux)
+        (field-put! W7AnnWriteWork hash w 0 (call-leaf w7ab_wr_hash ix lists levels))
+        (local-buf cfg 88)
+        (field-put! W7AnnCreateCfg type cfg 0 tp)
+        (field-put! W7AnnCreateCfg metric cfg 0 (field-get W7AnnIndexDesc metric ix 0))
+        (field-put! W7AnnCreateCfg d cfg 0 (field-get W7AnnIndexDesc d ix 0))
+        (field-put! W7AnnCreateCfg nlist cfg 0 nl)
+        (field-put! W7AnnCreateCfg pq_m cfg 0 (field-get W7AnnIndexDesc pq_m ix 0))
+        (field-put! W7AnnCreateCfg pq_nbits cfg 0 (field-get W7AnnIndexDesc pq_nbits ix 0))
+        (field-put! W7AnnCreateCfg store cfg 0 (field-get W7AnnIndexDesc store_raw ix 0))
+        (field-put! W7AnnCreateCfg hnsw_m cfg 0 (field-get W7AnnIndexDesc h_m ix 0))
+        (field-put! W7AnnCreateCfg efc cfg 0 (field-get W7AnnIndexDesc h_efc ix 0))
+        (field-put! W7AnnCreateCfg seed cfg 0 (field-get W7AnnIndexDesc seed ix 0))
+        (field-put! W7AnnCreateCfg iters cfg 0 (field-get W7AnnIndexDesc iters ix 0))
+        (return (call-leaf w7_ann_encode_file_hdr cfg n (field-get W7AnnIndexDesc h_max ix 0)
+                           (field-get W7AnnIndexDesc h_entry ix 0) buf))))
+))
+
+;; Write program step.
+(def xa-w7ab-write-step-src ()
+  '(
+    ;; Yields the next ANN_SAVE write. off and crc are the writer's, so a write
+    ;; that failed still advances the file layout exactly as the old C did.
+    (def w7_ann_write_step ((ix (slice u8)) (lists (slice u8)) (levels (slice u8))
+                            (w (slice u8 mut)) (off i64) (crc i64)) -> i64
+      (if (or (slice-null? ix) (< (len ix) 232) (slice-null? w) (< (len w) 192)
+              (< (len lists) 0) (< (len levels) 0)
+              (and (slice-null? lists) (!= (len lists) 0) (!= (field-get W7AnnIndexDesc type ix 0) 3)))
+        (return -1))
+      (slice-sub buf w 56 128)
+      (let ((cur i64 (field-get W7AnnWriteWork cursor w 0)) (seal0 i64 (field-get W7AnnWriteWork seal w 0)))
+        (field-put! W7AnnWriteWork seal w 0 -559038737)
+        (if (= seal0 0)
+          (progn
+            (if (or (!= cur 0) (!= off 0) (!= (bit-and crc 4294967295) 4294967295)
+                    (!= (field-get W7AnnWriteWork off w 0) 0)
+                    (!= (field-get W7AnnWriteWork aux w 0) 0)
+                    (!= (field-get W7AnnWriteWork hash w 0) 0)
+                    (!= (field-get W7AnnWriteWork ptr w 0) 0)
+                    (!= (field-get W7AnnWriteWork len w 0) 0)
+                    (= (call-leaf w7ab_wr_basic ix lists levels) 0)
+                    (< (call-leaf w7ab_wr_start ix lists levels w) 0))
+              (return -1))
+            (put-u64! w 184 (call-leaf w7ab_wr_ix_hash ix))
+            (return (call-leaf w7ab_wr_issue ix w 0 0 0 0 0 128 1))))
+        (if (or (= (call-leaf w7ab_wr_basic ix lists levels) 0)
+                (and (or (>= (bit-and cur 15) 11) (and (!= (field-get W7AnnIndexDesc type ix 0) 3) (>= (shr cur 8) (field-get W7AnnIndexDesc nlist ix 0))))
+                     (or (!= (load-u64 w 184) (call-leaf w7ab_wr_ix_hash ix)) (!= (field-get W7AnnWriteWork hash w 0) (call-leaf w7ab_wr_hash ix lists levels))))
+                (!= seal0 (call-leaf w7ab_wr_seal ix w))
+                (!= (field-get W7AnnWriteWork off w 0) off) (< off 128))
+          (return -1))
+        (let* ((sec i64 (bit-and cur 15)) (sub i64 (bit-and (shr cur 4) 15))
+               (idx i64 (shr cur 8)) (tp i64 (field-get W7AnnIndexDesc type ix 0))
+               (n i64 (field-get W7AnnIndexDesc ntotal ix 0))
+               (nl i64 (field-get W7AnnIndexDesc nlist ix 0))
+               (row i64 (shl (field-get W7AnnIndexDesc d ix 0) 2)))
+          (if (or (> sec 13) (> sub 2) (< idx 0) (> idx nl)) (return -1))
+          (while (= 1 1)
+            (if (= sec 13) (return 0))
+            (if (>= sec 11)
+              (progn
+                (if (= sec 11)
+                  (let ((pad i64 (bit-and (- 64 (bit-and off 63)) 63)))
+                    (set! sec 12)
+                    (if (> pad 0)
+                      (progn
+                        (slice-memset! buf 0 0 64)
+                        (return (call-leaf w7ab_wr_issue ix w sec 0 0 off 0 pad 1))))))
+                (let ((tot i64 (call-leaf w7_ann_encode_trailer off crc buf)))
+                  (if (< tot 0) (return -1))
+                  (return (call-leaf w7ab_wr_issue ix w 13 0 0 off tot 16 1)))))
+            (let ((slen i64 (call-leaf w7ab_wr_sec_len ix w sec)))
+              (if (= slen -2)
+                (progn (set! sec (+ sec 1)) (set! sub 0) (set! idx 0))
+                (progn
+                  (if (= sub 0)
+                    (let ((pad i64 (bit-and (- 64 (bit-and off 63)) 63)))
+                      (set! sub 1)
+                      (if (> pad 0)
+                        (progn
+                          (slice-memset! buf 0 0 64)
+                          (return (call-leaf w7ab_wr_issue ix w sec sub idx off 0 pad 1))))))
+                  (if (= sub 1)
+                    (progn
+                      (if (< (call-leaf w7_ann_encode_sec_hdr (call-leaf w7ab_wr_tag sec)
+                                        slen off buf) 0)
+                        (return -1))
+                      (return (call-leaf w7ab_wr_issue ix w sec 2 0 off 0 64 1))))
+                  (if (or (= sec 1) (and (= sec 2) (!= tp 3)) (>= sec 8))
+                    (progn
+                      (if (>= idx nl)
+                        (progn (set! sec (+ sec 1)) (set! sub 0) (set! idx 0))
+                        (let* ((o i64 (* idx 48))
+                               (ln i64 (field-get W7AnnListDescB n lists o))
+                               (p i64 0) (nb i64 0))
+                          (if (or (< ln 0) (> ln n)) (return -1))
+                          (set! idx (+ idx 1))
+                          (if (= sec 1)
+                            (progn
+                              (put-u64! buf 0 ln)
+                              (return (call-leaf w7ab_wr_issue ix w sec sub idx off 0 8 1))))
+                          (cond
+                            ((= sec 2) (progn (set! p (field-get W7AnnListDescB ids lists o))
+                                              (set! nb (shl ln 3))))
+                            ((= sec 8) (progn (set! p (field-get W7AnnListDescB codes lists o))
+                                              (set! nb (* (bit-and (+ ln 15) -16)
+                                                          (field-get W7AnnIndexDesc pq_m ix 0)))))
+                            ((= sec 9) (progn (set! p (field-get W7AnnListDescB raw lists o))
+                                              (set! nb (* ln row))))
+                            (else (progn (set! p (field-get W7AnnListDescB vec lists o))
+                                         (set! nb (* (bit-and (+ ln 15) -16) row)))))
+                          (if (> nb 0)
+                            (progn
+                              (if (= p 0) (return -1))
+                              (return (call-leaf w7ab_wr_issue ix w sec sub idx off p nb 2)))))))
+                    (let ((p i64 0))
+                      (cond
+                        ((= sec 0) (set! p (field-get W7AnnIndexDesc centroids ix 0)))
+                        ((= sec 2) (set! p (field-get W7AnnIndexDesc h_ids ix 0)))
+                        ((= sec 3) (set! p (field-get W7AnnIndexDesc h_vec ix 0)))
+                        ((= sec 4) (set! p (field-get W7AnnIndexDesc h_levels ix 0)))
+                        ((= sec 5) (set! p (field-get W7AnnIndexDesc h_link0 ix 0)))
+                        ((= sec 6) (set! p (field-get W7AnnIndexDesc h_up ix 0)))
+                        (else (set! p (field-get W7AnnIndexDesc codebooks ix 0))))
+                      (set! sec (+ sec 1)) (set! sub 0) (set! idx 0)
+                      (if (> slen 0)
+                        (progn
+                          (if (= p 0) (return -1))
+                          (return (call-leaf w7ab_wr_issue ix w sec sub idx off p slen 2))))))))))
+          (return -1))))))
+
+;; ANN_CREATE and ANN_LOAD errors and index setup. Error ids are the wire
+;; codes the load validators already return, plus allocation and create ids.
+(def xa-w7ab-setup-src ()
+  '(
+    ;; Writes up to 64 packed message bytes with snprintf truncation.
+    (def- w7ab_text ((out (slice u8 mut)) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
+                     (w4 i64) (w5 i64) (w6 i64) (w7 i64) (n i64)) -> i64
+      (if (or (slice-null? out) (= (len out) 0)) (return 0))
+      (local-buf b 64)
+      (put-u64! b 0 w0) (put-u64! b 8 w1) (put-u64! b 16 w2) (put-u64! b 24 w3)
+      (put-u64! b 32 w4) (put-u64! b 40 w5) (put-u64! b 48 w6) (put-u64! b 56 w7)
+      (let ((lim i64 (- (len out) 1)) (i i64 0))
+        (if (> n lim) (set! n lim))
+        (while (<= (+ i 8) n)
+          (put-u64! out i (load-u64 b i)) (set! i (+ i 8)))
+        (while (< i n) (put! out i (at b i)) (set! i (+ i 1)))
+        (put! out n 0)
+        (return n)))
+
+    ;; Writes the message for an error id and returns its code class:
+    ;; 0 parse, 1 invalid argument, 2 I/O, 3 out of memory, 4 limit.
+    (def w7_ann_error_text ((id i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 0) (and (slice-null? out) (!= (len out) 0))) (return -1))
+      (if (and (> id 90) (or (< id 101) (and (> id 105) (< id 110)) (> id 112))) (set! id 104))
+      (cond
+        ((= id 101) (call-leaf w7ab_text out 2336936577129475701 7306085893294411329 111533748396152 0 0 0 0 0 22) (return 0)) ;; unknown ANN index type
+        ((= id 102) (call-leaf w7ab_text out 2336936577129475701 8247328336990064193 7601005711205622633 10608 0 0 0 0 26) (return 0)) ;; unknown ANN metric (l2|ip)
+        ((= id 103) (call-leaf w7ab_text out 8462017839263272513 7953763900396085364 25959 0 0 0 0 0 18) (return 1)) ;; ANN d out of range
+        ((= id 104) (call-leaf w7ab_text out 6867512523409875298 8007476365639373379 474315584624 0 0 0 0 0 21) (return 1)) ;; bad ANN_CREATE option
+        ((= id 105) (call-leaf w7ab_text out 7935431948225631817 7593753007354045797 7236828442241364852 8316308381939819552 2340009372675760745 109 0 0 41) (return 1)) ;; IVF-PQ needs nbits=8 and d divisible by m
+        ((= id 110) (call-leaf w7ab_text out 8223700941521445219 6998715219819263077 8101242550510120480 7575131909645171060 2019910766 0 0 0 36) (return 1)) ;; cannot retrain a non-empty IVF index
+        ((= id 111) (call-leaf w7ab_text out 7593476289806620233 7306367055931795822 2323081291800540004 500152495214 0 0 0 0 29) (return 1)) ;; IVF training needs n >= nlist
+        ((= id 112) (call-leaf w7ab_text out 8367777512453199433 2334956330917912946 2336840936629560686 59602102140222 0 0 0 0 30) (return 1)) ;; IVF-PQ training needs n >= 256
+        ((= id 1) (call-leaf w7ab_text out 7593476289808589154 8367813929265685868 7234316338069402994 435610543648 0 0 0 0 29) (return 2)) ;; bad trailer or truncated file
+        ((= id 2) (call-leaf w7ab_text out 7887337227475576931 7166460029768920352 104 0 0 0 0 0 17) (return 2)) ;; checksum mismatch
+        ((= id 3) (call-leaf w7ab_text out 7595146417906409826 8243124574702477411 1852795251 0 0 0 0 0 20) (return 2)) ;; bad magic or version
+        ((= id 4) (call-leaf w7ab_text out 7309475734888931682 7163382526552907820 7449354444534345504 115 0 0 0 0 25) (return 2)) ;; bad type, metric or flags
+        ((= id 5) (call-leaf w7ab_text out 8245845057150935394 30506450198752800 0 0 0 0 0 0 15) (return 2)) ;; bad d or ntotal
+        ((= id 6) (call-leaf w7ab_text out 8243122687835398498 115 0 0 0 0 0 0 9) (return 2)) ;; bad iters
+        ((= id 10) (call-leaf w7ab_text out 6292459176054776162 32199629150185504 0 0 0 0 0 0 15) (return 2)) ;; bad HNSW header
+        ((= id 11) (call-leaf w7ab_text out 2329280513147429218 31084746153092467 0 0 0 0 0 0 15) (return 2)) ;; bad IDS section
+        ((= id 12) (call-leaf w7ab_text out 6292459176054776162 3418917612802111008 7596498814072415596 8386658476229684078 7237481 0 0 0 35) (return 2)) ;; bad HNSW vector/level/link0 section
+        ((= id 13) (call-leaf w7ab_text out 7597125508990398318 2330422927870158196 32495445341332854 0 0 0 0 0 23) (return 2)) ;; non-finite HNSW vectors
+        ((= id 14) (call-leaf w7ab_text out 6292459176054776162 119183033855008 0 0 0 0 0 0 14) (return 2)) ;; bad HNSW level
+        ((= id 15) (call-leaf w7ab_text out 6292459176054776162 7791360887837582624 1818588773 0 0 0 0 0 20) (return 2)) ;; bad HNSW entry level
+        ((= id 16) (call-leaf w7ab_text out 6146092205345104226 7957695015191671584 0 0 0 0 0 0 16) (return 2)) ;; bad LNKU section
+        ((= id 17) (call-leaf w7ab_text out 6292459176054776162 8026294606690348064 7630453 0 0 0 0 0 19) (return 2)) ;; bad HNSW link count
+        ((= id 18) (call-leaf w7ab_text out 6292459176054776162 461413903392 0 0 0 0 0 0 13) (return 2)) ;; bad HNSW link
+        ((= id 19) (call-leaf w7ab_text out 6292459176054776162 7791353135354639648 7959390387983576681 116 0 0 0 0 25) (return 2)) ;; bad HNSW upper link count
+        ((= id 20) (call-leaf w7ab_text out 6292459176054776162 7791353135354639648 7040617 0 0 0 0 0 19) (return 2)) ;; bad HNSW upper link
+        ((= id 21) (call-leaf w7ab_text out 110402677793122 0 0 0 0 0 0 0 6) (return 2)) ;; bad id
+        ((= id 22) (call-leaf w7ab_text out 7453010347690127988 6998720700516753952 8314045273716651110 8028075781017247860 110 0 0 0 33) (return 2)) ;; trailing bytes after last section
+        ((= id 30) (call-leaf w7ab_text out 8316297407161983330 116 0 0 0 0 0 0 9) (return 2)) ;; bad nlist
+        ((= id 31) (call-leaf w7ab_text out 7503086383781929314 491327349093 0 0 0 0 0 0 13) (return 2)) ;; bad PQ header
+        ((= id 32) (call-leaf w7ab_text out 7449354444533424482 2328730582616318067 125779801367912 0 0 0 0 0 22) (return 2)) ;; bad flags or PQ header
+        ((= id 33) (call-leaf w7ab_text out 6074869101977952610 435845428000 0 0 0 0 0 0 13) (return 2)) ;; bad CENT size
+        ((= id 34) (call-leaf w7ab_text out 6074869101977952610 7957695015191671584 0 0 0 0 0 0 16) (return 2)) ;; bad CENT section
+        ((= id 35) (call-leaf w7ab_text out 7597125508990398318 8247338199356040564 1935960431 0 0 0 0 0 20) (return 2)) ;; non-finite centroids
+        ((= id 36) (call-leaf w7ab_text out 6505822723139461474 7957695015191671584 0 0 0 0 0 0 16) (return 2)) ;; bad LSIZ section
+        ((= id 37) (call-leaf w7ab_text out 8391166443842199906 435845428000 0 0 0 0 0 0 13) (return 2)) ;; bad list size
+        ((= id 38) (call-leaf w7ab_text out 2327026488540684642 1702521203 0 0 0 0 0 0 12) (return 2)) ;; bad CBK size
+        ((= id 39) (call-leaf w7ab_text out 2327026488540684642 31084746153092467 0 0 0 0 0 0 15) (return 2)) ;; bad CBK section
+        ((= id 40) (call-leaf w7ab_text out 7597125508990398318 7090183617931928948 1936420719 0 0 0 0 0 20) (return 2)) ;; non-finite codebooks
+        ((= id 41) (call-leaf w7ab_text out 4991201436758204770 7957695015191671584 0 0 0 0 0 0 16) (return 2)) ;; bad CODE section
+        ((= id 42) (call-leaf w7ab_text out 2330403153174094178 1702521203 0 0 0 0 0 0 12) (return 2)) ;; bad RAW size
+        ((= id 43) (call-leaf w7ab_text out 2330403153174094178 31084746153092467 0 0 0 0 0 0 15) (return 2)) ;; bad RAW section
+        ((= id 44) (call-leaf w7ab_text out 7597125508990398318 8511899233792583028 126935333364581 0 0 0 0 0 22) (return 2)) ;; non-finite RAW vectors
+        ((= id 45) (call-leaf w7ab_text out 6071772958838514018 435845428000 0 0 0 0 0 0 13) (return 2)) ;; bad VECT size
+        ((= id 46) (call-leaf w7ab_text out 6071772958838514018 7957695015191671584 0 0 0 0 0 0 16) (return 2)) ;; bad VECT section
+        ((= id 47) (call-leaf w7ab_text out 7597125508990398318 8031153322933118324 29554 0 0 0 0 0 18) (return 2)) ;; non-finite vectors
+        ((= id 48) (call-leaf w7ab_text out 8820707928411695468 8029390848441480037 8031079690002440308 30506450198752800 0 0 0 0 31) (return 2)) ;; list sizes do not sum to ntotal
+        ((= id 49) (call-leaf w7ab_text out 7453010347690127988 6998720700516753952 8314045273716651110 8028075781017247860 110 0 0 0 33) (return 2)) ;; trailing bytes after last section
+        ((= id 50) (call-leaf w7ab_text out 5066575 0 0 0 0 0 0 0 3) (return 3)) ;; OOM
+        ((= id 51) (call-leaf w7ab_text out 7306085893294411329 2334391151659065464 1819047270 0 0 0 0 0 20) (return 4)) ;; ANN index table full
+        ((= id 52) (call-leaf w7ab_text out 4918299457500368449 3407290260125478176 2338053693894893647 4202796620418994984 7453010343294493216 8247252437604853280 2982620403750628981 0 56) (return 2)) ;; ANN_LOAD mmap I/O error (SIGBUS: backing file truncated)
+        ((= id 53) (call-leaf w7ab_text out 4918299457500368449 7018332736346484000 1684368489 0 0 0 0 0 20) (return 2)) ;; ANN_LOAD mmap failed
+        ((= id 54) (call-leaf w7ab_text out 4918299457500368449 7018332684806353440 1684368489 0 0 0 0 0 20) (return 2)) ;; ANN_LOAD read failed
+        (else (call-leaf w7ab_text out 2327884099020415330 1701603686 0 0 0 0 0 0 12) (return 2))))
+
+    ;; Applies a parsed ANN_CREATE configuration to a fresh index record.
+    (def w7_ann_create_apply ((cfg (slice u8)) (ix (slice u8 mut))) -> i64
+      (if (or (slice-null? cfg) (< (len cfg) 88) (slice-null? ix) (< (len ix) 232)
+              (!= (field-get W7AnnIndexDesc in_use ix 0) 1)
+              (!= (field-get W7AnnIndexDesc trained ix 0) 0)
+              (!= (field-get W7AnnIndexDesc ntotal ix 0) 0)
+              (!= (field-get W7AnnIndexDesc lists ix 0) 0))
+        (return -1))
+      (let* ((tp i64 (field-get W7AnnCreateCfg type cfg 0))
+             (d i64 (field-get W7AnnCreateCfg d cfg 0))
+             (m i64 (field-get W7AnnCreateCfg pq_m cfg 0)))
+        (if (or (< tp 0) (> tp 3) (< (field-get W7AnnCreateCfg metric cfg 0) 0)
+                (> (field-get W7AnnCreateCfg metric cfg 0) 1)
+                (< d 1) (> d 65536)
+                (< (field-get W7AnnCreateCfg nlist cfg 0) 1)
+                (> (field-get W7AnnCreateCfg nlist cfg 0) 1048576)
+                (< m 1) (> m 256)
+                (< (field-get W7AnnCreateCfg pq_nbits cfg 0) 1)
+                (> (field-get W7AnnCreateCfg pq_nbits cfg 0) 16)
+                (< (field-get W7AnnCreateCfg store cfg 0) 0)
+                (> (field-get W7AnnCreateCfg store cfg 0) 1)
+                (< (field-get W7AnnCreateCfg hnsw_m cfg 0) 2)
+                (> (field-get W7AnnCreateCfg hnsw_m cfg 0) 256)
+                (< (field-get W7AnnCreateCfg efc cfg 0) 1)
+                (> (field-get W7AnnCreateCfg efc cfg 0) 65536)
+                (< (field-get W7AnnCreateCfg seed cfg 0) 0)
+                (< (field-get W7AnnCreateCfg iters cfg 0) 0)
+                (> (field-get W7AnnCreateCfg iters cfg 0) 1000)
+                (and (= tp 2) (or (!= (field-get W7AnnCreateCfg pq_nbits cfg 0) 8) (!= (urem d m) 0))))
+          (return -1))
+        (field-put! W7AnnIndexDesc type ix 0 tp)
+        (field-put! W7AnnIndexDesc metric ix 0 (field-get W7AnnCreateCfg metric cfg 0))
+        (field-put! W7AnnIndexDesc d ix 0 d)
+        (field-put! W7AnnIndexDesc seed ix 0 (field-get W7AnnCreateCfg seed cfg 0))
+        (field-put! W7AnnIndexDesc iters ix 0 (field-get W7AnnCreateCfg iters cfg 0))
+        (field-put! W7AnnIndexDesc nlist ix 0
+                    (if (= tp 0) 1 (if (= tp 3) 0 (field-get W7AnnCreateCfg nlist cfg 0))))
+        (field-put! W7AnnIndexDesc trained ix 0 (if (or (= tp 0) (= tp 3)) 1 0))
+        (if (= tp 2)
+          (progn
+            (field-put! W7AnnIndexDesc pq_m ix 0 m)
+            (field-put! W7AnnIndexDesc pq_nbits ix 0 8)
+            (field-put! W7AnnIndexDesc pq_dsub ix 0 (udiv d m))
+            (field-put! W7AnnIndexDesc store_raw ix 0 (field-get W7AnnCreateCfg store cfg 0)))
+          (if (= tp 3)
+            (progn
+              (field-put! W7AnnIndexDesc h_m ix 0 (field-get W7AnnCreateCfg hnsw_m cfg 0))
+              (field-put! W7AnnIndexDesc h_m0 ix 0 (shl (field-get W7AnnCreateCfg hnsw_m cfg 0) 1))
+              (field-put! W7AnnIndexDesc h_efc ix 0 (field-get W7AnnCreateCfg efc cfg 0)))))
+        (return 0)))))
+
+;; ANN_LOAD materialization as a step program. Metadata is copied and checked
+;; before any payload is wired, exactly in the old order; C allocates, copies
+;; and runs the owned-copy validators the leaf names. Errors are ids above.
+(def xa-w7ab-load-program-src ()
+  '(
+    ;; One load run (72 bytes): seal, cursor, then the effect's operands.
+    (struct-layout W7AnnLoadWork (seal u64) (cursor u64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64))
+
+    ;; Seals every header, plan and work word, while the index check pins every scalar the start wrote. Buffer pointers aren't sealed, because C fills them between steps; the step checks borrowed list pointers against their sections instead.
+    (def- w7ab_ld_seal ((hdr (slice u8)) (plan (slice u8)) (w (slice u8))
+                        (base i64) (fsz i64) (mm i64)) -> i64
+      (let ((h i64 (bit-xor -3750763034362895579 base)) (i i64 0))
+        (set! h (* (bit-xor h fsz) 1099511628211))
+        (set! h (* (bit-xor h mm) 1099511628211))
+        (set! i 8)
+        (while (< i 72) (set! h (* (bit-xor h (load-u64 w i)) 1099511628211)) (set! i (+ i 8)))
+        (return (if (or (= h 0) (= h -559038737)) 1 h))))
+
+    ;; Hashes every header and plan word, once per load and at its end.
+    (def- w7ab_ld_hash ((hdr (slice u8)) (plan (slice u8))) -> i64
+      (let ((h i64 -3750763034362895579) (i i64 0))
+        (while (< i 120) (set! h (* (bit-xor h (load-u64 hdr i)) 1099511628211)) (set! i (+ i 8)))
+        (set! i 0)
+        (while (< i 128) (set! h (* (bit-xor h (load-u64 plan i)) 1099511628211)) (set! i (+ i 8)))
+        (return h)))
+
+    ;; True when a section lies wholly inside the file.
+    (def- w7ab_ld_in ((off i64) (n i64) (fsz i64)) -> i64
+      (return (if (and (>= off 128) (>= n 0) (<= off fsz) (<= n (- fsz off))) 1 0)))
+
+    ;; Checks the header and every section the plan names for this type.
+    (def- w7ab_ld_basic ((hdr (slice u8)) (plan (slice u8)) (fsz i64)) -> i64
+      (let* ((tp i64 (field-get W7AnnFileHdr type hdr 0))
+             (d i64 (field-get W7AnnFileHdr d hdr 0))
+             (n i64 (field-get W7AnnFileHdr ntotal hdr 0))
+             (nl i64 (field-get W7AnnFileHdr nlist hdr 0))
+             (m i64 (field-get W7AnnFileHdr pq_m hdr 0))
+             (fl i64 (field-get W7AnnFileHdr flags hdr 0))
+             (row i64 (shl d 2)) (ok i64 1))
+        (if (or (< fsz 144) (!= (field-get W7AnnFileHdr magic hdr 0) 5642519187567496257)
+                (!= (field-get W7AnnFileHdr version hdr 0) 1) (> tp 3)
+                (> (field-get W7AnnFileHdr metric hdr 0) 1) (> fl 1)
+                (< d 1) (> d 65536) (< n 0) (> n 2147483583)
+                (< (field-get W7AnnFileHdr iters hdr 0) 0)
+                (> (field-get W7AnnFileHdr iters hdr 0) 1000)
+                (< (field-get W7AnnLoadPlan max_id plan 0) -1)
+                (> (field-get W7AnnLoadPlan max_id plan 0) 1152921504606846975))
+          (return 0))
+        (if (= tp 3)
+          (let ((hm i64 (field-get W7AnnFileHdr hnsw_m hdr 0)))
+            (if (or (!= fl 0) (< hm 2) (> hm 256)
+                    (!= (field-get W7AnnFileHdr hnsw_m0 hdr 0) (shl hm 1))
+                    (< (field-get W7AnnFileHdr hnsw_efc hdr 0) 1)
+                    (> (field-get W7AnnFileHdr hnsw_efc hdr 0) 65536)
+                    (< (field-get W7AnnFileHdr hnsw_max_level hdr 0) 0)
+                    (> (field-get W7AnnFileHdr hnsw_max_level hdr 0) 24)
+                    (> (field-get W7AnnLoadPlan ids_unsorted plan 0) 1)
+                    (< (field-get W7AnnLoadPlan ids_unsorted plan 0) 0)
+                    (!= (field-get W7AnnLoadPlan vec_bytes plan 0) (* n row)))
+              (return 0))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_ids plan 0) (shl n 3) fsz)))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_vec plan 0) (* n row) fsz)))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_lev plan 0) (shl n 2) fsz)))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_l0 plan 0)
+                                            (shl (* n (+ (shl hm 1) 1)) 2) fsz)))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_lu plan 0)
+                                            (field-get W7AnnLoadPlan up_bytes plan 0) fsz)))
+            (if (!= (urem (field-get W7AnnLoadPlan up_bytes plan 0) (shl (+ hm 1) 2)) 0) (set! ok 0)))
+          (let ((tb i64 (field-get W7AnnLoadPlan total_blocks plan 0)))
+            (if (or (and (= tp 0) (!= nl 1)) (and (!= tp 0) (or (< nl 1) (> nl 1048576)))
+                    (< tb 0) (> tb (+ nl (+ (shr n 4) 1)))
+                    (and (= tp 2) (or (< m 1) (> m 256) (!= (urem d m) 0)
+                                      (!= (field-get W7AnnFileHdr pq_nbits hdr 0) 8)))
+                    (and (!= tp 2) (or (!= fl 0) (!= m 0)
+                                       (!= (field-get W7AnnFileHdr pq_nbits hdr 0) 0))))
+              (return 0))
+            (if (!= tp 0)
+              (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_cent plan 0)
+                                              (* nl row) fsz))))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_lsiz plan 0) (shl nl 3) fsz)))
+            (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_ids plan 0) (shl n 3) fsz)))
+            (if (= tp 2)
+              (progn
+                (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_cbk plan 0)
+                                                (* (shl m 10) (udiv d m)) fsz)))
+                (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_code plan 0)
+                                                (shl (* tb m) 4) fsz)))
+                (if (!= fl 0)
+                  (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_raw plan 0)
+                                                  (* n row) fsz)))))
+              (set! ok (bit-and ok (call-leaf w7ab_ld_in (field-get W7AnnLoadPlan off_vec plan 0)
+                                              (shl (* tb row) 4) fsz))))))
+        (return ok)))
+
+    ;; Records the next cursor and an effect's operands, then seals the work.
+    (def- w7ab_ld_issue ((hdr (slice u8)) (plan (slice u8)) (w (slice u8 mut)) (base i64)
+                         (fsz i64) (mm i64) (cur i64) (a i64) (b i64) (c i64) (d i64) (e i64) (op i64)) -> i64
+      (field-put! W7AnnLoadWork cursor w 0 cur)
+      (field-put! W7AnnLoadWork a w 0 a)
+      (field-put! W7AnnLoadWork b w 0 b)
+      (field-put! W7AnnLoadWork c w 0 c)
+      (field-put! W7AnnLoadWork d w 0 d)
+      (field-put! W7AnnLoadWork e w 0 e)
+      (field-put! W7AnnLoadWork f w 0 op)
+      (field-put! W7AnnLoadWork seal w 0 (call-leaf w7ab_ld_seal hdr plan w base fsz mm))
+      (return op))
+
+    ;; Pins one borrowed list to the section cursor its predecessor left.
+    (def- w7ab_ld_cursor ((hdr (slice u8)) (plan (slice u8)) (src (slice u8)) (base i64) (idx i64) (m i64) (row i64)) -> i64
+      (let* ((o i64 (* idx 48)) (q i64 (- o 48)) (fl i64 (field-get W7AnnFileHdr flags hdr 0))
+             (pn i64 (if (> idx 0) (field-get W7AnnListDescB n src q) 0)) (pc i64 (bit-and (+ pn 15) -16)))
+        (if (or (and (= fl 0) (!= (field-get W7AnnListDescB raw src o) 0))
+                (and (!= fl 0) (= (field-get W7AnnListDescB raw src o) 0))) (return 0))
+        (if (= idx 0)
+          (return (if (and (= (field-get W7AnnListDescB ids src o) (+ base (field-get W7AnnLoadPlan off_ids plan 0)))
+                           (or (!= m 0) (= (field-get W7AnnListDescB vec src o) (+ base (field-get W7AnnLoadPlan off_vec plan 0))))
+                           (or (= m 0) (= (field-get W7AnnListDescB codes src o) (+ base (field-get W7AnnLoadPlan off_code plan 0))))
+                           (or (= fl 0) (= (field-get W7AnnListDescB raw src o) (+ base (field-get W7AnnLoadPlan off_raw plan 0)))))
+                    1 0)))
+        (return (if (and (= (field-get W7AnnListDescB ids src o) (+ (field-get W7AnnListDescB ids src q) (shl pn 3)))
+                         (or (!= m 0) (= (field-get W7AnnListDescB vec src o) (+ (field-get W7AnnListDescB vec src q) (* pc row))))
+                         (or (= m 0) (= (field-get W7AnnListDescB codes src o) (+ (field-get W7AnnListDescB codes src q) (* pc m))))
+                         (or (= fl 0) (= (field-get W7AnnListDescB raw src o) (+ (field-get W7AnnListDescB raw src q) (* pn row)))))
+                  1 0))))
+
+    ;; Checks that the index scalars still match the header the run started from.
+    (def- w7ab_ld_ix_ok ((ix (slice u8)) (hdr (slice u8)) (plan (slice u8)) (mm i64)) -> i64
+      (let ((tp i64 (field-get W7AnnFileHdr type hdr 0)))
+        (return (if (and (= (field-get W7AnnIndexDesc in_use ix 0) 1)
+                       (= (field-get W7AnnIndexDesc trained ix 0) 1)
+                       (= (field-get W7AnnIndexDesc readonly ix 0) mm)
+                       (= (field-get W7AnnIndexDesc ntotal ix 0) 0)
+                       (= (field-get W7AnnIndexDesc type ix 0) (field-get W7AnnFileHdr type hdr 0))
+                       (= (field-get W7AnnIndexDesc metric ix 0) (field-get W7AnnFileHdr metric hdr 0))
+                       (= (field-get W7AnnIndexDesc d ix 0) (field-get W7AnnFileHdr d hdr 0))
+                       (= (field-get W7AnnIndexDesc seed ix 0) (field-get W7AnnFileHdr seed hdr 0))
+                       (= (field-get W7AnnIndexDesc iters ix 0) (field-get W7AnnFileHdr iters hdr 0))
+                       (= (field-get W7AnnIndexDesc store_raw ix 0) (field-get W7AnnFileHdr flags hdr 0))
+                       (= (field-get W7AnnIndexDesc max_id ix 0) (field-get W7AnnLoadPlan max_id plan 0))
+                       (= (field-get W7AnnIndexDesc nlist ix 0) (if (= tp 3) 0 (field-get W7AnnFileHdr nlist hdr 0)))
+                       (= (field-get W7AnnIndexDesc pq_nbits ix 0) (if (= tp 3) 0 (field-get W7AnnFileHdr pq_nbits hdr 0)))
+                       (= (field-get W7AnnIndexDesc pq_m ix 0) (if (= tp 2) (field-get W7AnnFileHdr pq_m hdr 0) 0))
+                       (= (field-get W7AnnIndexDesc pq_dsub ix 0) (if (= tp 2) (udiv (field-get W7AnnFileHdr d hdr 0) (field-get W7AnnFileHdr pq_m hdr 0)) 0))
+                       (or (!= tp 3) (and (= (field-get W7AnnIndexDesc h_m ix 0) (field-get W7AnnFileHdr hnsw_m hdr 0)) (= (field-get W7AnnIndexDesc h_m0 ix 0) (field-get W7AnnFileHdr hnsw_m0 hdr 0)) (= (field-get W7AnnIndexDesc h_efc ix 0) (field-get W7AnnFileHdr hnsw_efc hdr 0)) (= (field-get W7AnnIndexDesc h_max ix 0) (field-get W7AnnFileHdr hnsw_max_level hdr 0)) (= (field-get W7AnnIndexDesc h_entry ix 0) (field-get W7AnnFileHdr hnsw_entry hdr 0)) (= (field-get W7AnnIndexDesc h_cap ix 0) (field-get W7AnnFileHdr ntotal hdr 0)) (= (field-get W7AnnIndexDesc h_unsorted ix 0) (field-get W7AnnLoadPlan ids_unsorted plan 0)) (= (field-get W7AnnIndexDesc h_up_cap ix 0) (udiv (field-get W7AnnLoadPlan up_bytes plan 0) (shl (+ (field-get W7AnnFileHdr hnsw_m hdr 0) 1) 2))))))
+                1 0))))
+))
+
+;; The load program's start and its step function.
+(def xa-w7ab-load-step-src ()
+  '(
+    ;; Applies the validated header to a fresh index and names the first phase.
+    (def- w7ab_ld_start ((ix (slice u8 mut)) (hdr (slice u8)) (plan (slice u8)) (mm i64)) -> i64
+      (if (or (!= (field-get W7AnnIndexDesc in_use ix 0) 1)
+              (!= (field-get W7AnnIndexDesc trained ix 0) 0)
+              (!= (field-get W7AnnIndexDesc ntotal ix 0) 0)
+              (!= (field-get W7AnnIndexDesc lists ix 0) 0)
+              (!= (field-get W7AnnIndexDesc centroids ix 0) 0)
+              (!= (field-get W7AnnIndexDesc h_vec ix 0) 0))
+        (return -1))
+      (let ((tp i64 (field-get W7AnnFileHdr type hdr 0)))
+        (field-put! W7AnnIndexDesc type ix 0 tp)
+        (field-put! W7AnnIndexDesc metric ix 0 (field-get W7AnnFileHdr metric hdr 0))
+        (field-put! W7AnnIndexDesc d ix 0 (field-get W7AnnFileHdr d hdr 0))
+        (field-put! W7AnnIndexDesc seed ix 0 (field-get W7AnnFileHdr seed hdr 0))
+        (field-put! W7AnnIndexDesc iters ix 0 (field-get W7AnnFileHdr iters hdr 0))
+        (field-put! W7AnnIndexDesc store_raw ix 0 (field-get W7AnnFileHdr flags hdr 0))
+        (field-put! W7AnnIndexDesc trained ix 0 1)
+        (field-put! W7AnnIndexDesc readonly ix 0 mm)
+        (field-put! W7AnnIndexDesc max_id ix 0 (field-get W7AnnLoadPlan max_id plan 0))
+        (field-put! W7AnnIndexDesc nlist ix 0 (if (= tp 3) 0 (field-get W7AnnFileHdr nlist hdr 0)))
+        (if (= tp 3)
+          (progn
+            (field-put! W7AnnIndexDesc h_m ix 0 (field-get W7AnnFileHdr hnsw_m hdr 0))
+            (field-put! W7AnnIndexDesc h_m0 ix 0 (field-get W7AnnFileHdr hnsw_m0 hdr 0))
+            (field-put! W7AnnIndexDesc h_efc ix 0 (field-get W7AnnFileHdr hnsw_efc hdr 0))
+            (field-put! W7AnnIndexDesc h_max ix 0 (field-get W7AnnFileHdr hnsw_max_level hdr 0))
+            (field-put! W7AnnIndexDesc h_entry ix 0 (field-get W7AnnFileHdr hnsw_entry hdr 0))
+            (field-put! W7AnnIndexDesc h_cap ix 0 (field-get W7AnnFileHdr ntotal hdr 0))
+            (field-put! W7AnnIndexDesc h_unsorted ix 0
+                        (field-get W7AnnLoadPlan ids_unsorted plan 0))
+            (field-put! W7AnnIndexDesc h_up_cap ix 0
+                        (udiv (field-get W7AnnLoadPlan up_bytes plan 0)
+                              (shl (+ (field-get W7AnnFileHdr hnsw_m hdr 0) 1) 2)))
+            (return 1)))
+        (if (= tp 2)
+          (progn
+            (field-put! W7AnnIndexDesc pq_m ix 0 (field-get W7AnnFileHdr pq_m hdr 0))
+            (field-put! W7AnnIndexDesc pq_dsub ix 0
+                        (udiv (field-get W7AnnFileHdr d hdr 0) (field-get W7AnnFileHdr pq_m hdr 0)))))
+        (field-put! W7AnnIndexDesc pq_nbits ix 0 (field-get W7AnnFileHdr pq_nbits hdr 0))
+        (return 10)))
+))
+
+;; Load program effects.
+(def xa-w7ab-load-effects-src ()
+  '(
+    ;; Yields the next load effect: 1 copy, 2 table, 3 allocate, 4 check the
+    ;; HNSW copies, 5 wire the borrowed lists, 6 free a temporary, 7 adopt the
+    ;; borrowed lists. A nonzero rc from the last effect ends the run with it.
+    (def w7_ann_load_step ((ix (slice u8 mut)) (hdr (slice u8)) (plan (slice u8))
+                           (src (slice u8)) (lists (slice u8 mut)) (w (slice u8 mut))
+                           (base i64) (fsz i64) (mm i64) (rc i64)) -> i64
+      (if (or (slice-null? ix) (< (len ix) 232) (slice-null? hdr) (< (len hdr) 120)
+              (slice-null? plan) (< (len plan) 128) (slice-null? w) (< (len w) 72)
+              (< (len src) 0) (< (len lists) 0) (= base 0) (< mm 0) (> mm 1)
+              (< rc 0) (> rc 60)
+              (and (slice-null? src) (!= (len src) 0))
+              (and (slice-null? lists) (!= (len lists) 0)))
+        (return -60))
+      (let* ((cur i64 (field-get W7AnnLoadWork cursor w 0)) (ph i64 (bit-and cur 255))
+             (idx i64 (shr cur 8)) (tp i64 (field-get W7AnnFileHdr type hdr 0))
+             (d i64 (field-get W7AnnFileHdr d hdr 0)) (n i64 (field-get W7AnnFileHdr ntotal hdr 0))
+             (nl i64 (if (= tp 3) 0 (field-get W7AnnFileHdr nlist hdr 0))) (m i64 (if (= tp 2) (field-get W7AnnFileHdr pq_m hdr 0) 0))
+             (row i64 (shl d 2)) (seal0 i64 (field-get W7AnnLoadWork seal w 0)))
+        (field-put! W7AnnLoadWork seal w 0 -559038737)
+        (if (= (call-leaf w7ab_ld_basic hdr plan fsz) 0) (return -60))
+        (if (= seal0 0)
+          (progn
+            (if (or (!= cur 0) (!= rc 0) (!= (load-u64 w 16) 0) (!= (load-u64 w 24) 0)
+                    (!= (load-u64 w 32) 0) (!= (load-u64 w 40) 0) (!= (load-u64 w 48) 0)
+                    (!= (load-u64 w 56) 0) (!= (len src) 0) (!= (len lists) 0)
+                    )
+              (return -60))
+            (put-u64! w 64 (call-leaf w7ab_ld_hash hdr plan))
+            (set! ph (call-leaf w7ab_ld_start ix hdr plan mm))
+            (if (< ph 0) (return -60)))
+          (progn
+            (if (or (!= seal0 (call-leaf w7ab_ld_seal hdr plan w base fsz mm))
+                    (= (call-leaf w7ab_ld_ix_ok ix hdr plan mm) 0)
+                    (!= (load-u64 w 64) (call-leaf w7ab_ld_hash hdr plan))
+                    (< ph 1) (> ph 21) (< idx 0) (> idx nl))
+              (return -60))
+            (if (!= rc 0) (return (- 0 rc)))))
+        (while (= 1 1)
+          (if (or (= ph 8) (= ph 21)) (return 0))
+          (cond
+            ((= ph 1) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 2 0 184
+                                         (+ base (field-get W7AnnLoadPlan off_lev plan 0))
+                                         (shl n 2) (shl n 2) 1)))
+            ((= ph 2) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 3 0 192
+                                         (+ base (field-get W7AnnLoadPlan off_l0 plan 0))
+                                         (shl (* n (+ (field-get W7AnnFileHdr hnsw_m0 hdr 0) 1)) 2)
+                                         (shl (* n (+ (field-get W7AnnFileHdr hnsw_m0 hdr 0) 1)) 2) 1)))
+            ((= ph 3) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 4 0 200
+                                         (+ base (field-get W7AnnLoadPlan off_lu plan 0))
+                                         (field-get W7AnnLoadPlan up_bytes plan 0)
+                                         (field-get W7AnnLoadPlan up_bytes plan 0) 1)))
+            ((= ph 4) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 5 0 208
+                                         (shl (+ n 1) 3) 1 0 3)))
+            ((= ph 5) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 6 0 0 0 0 0 4)))
+            ((= ph 6)
+             (if (!= mm 0)
+               (progn
+                 (field-put! W7AnnIndexDesc h_ids ix 0 (+ base (field-get W7AnnLoadPlan off_ids plan 0)))
+                 (field-put! W7AnnIndexDesc h_vec ix 0 (+ base (field-get W7AnnLoadPlan off_vec plan 0)))
+                 (set! ph 8))
+               (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 7 0 176
+                                  (+ base (field-get W7AnnLoadPlan off_ids plan 0))
+                                  (shl n 3) (shl n 3) 1))))
+            ((= ph 7) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 8 0 168
+                                         (+ base (field-get W7AnnLoadPlan off_vec plan 0))
+                                         (field-get W7AnnLoadPlan vec_bytes plan 0)
+                                         (field-get W7AnnLoadPlan vec_bytes plan 0) 1)))
+            ((= ph 10)
+             (if (= tp 0) (set! ph 11)
+               (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 11 80
+                                  (field-get W7AnnLoadPlan off_cent plan 0) nl d 35 2))))
+            ((= ph 11)
+             (if (= m 0) (set! ph 12)
+               (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 12 120
+                                  (field-get W7AnnLoadPlan off_cbk plan 0) (shl m 8) (udiv d m) 40 2))))
+            ((= ph 12) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 13 2 0
+                                          (+ base (field-get W7AnnLoadPlan off_lsiz plan 0))
+                                          (shl nl 3) (shl nl 3) 1)))
+            ((= ph 13) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 14 2 1 nl 48 1 3)))
+            ((= ph 14)
+             (progn
+               (if (or (slice-null? src) (!= (len src) (* nl 48))) (return -60))
+               (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 15 0 0 0 0 0 5))))
+            ((= ph 15) (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 16 0 0 0 0 0 6)))
+            ((= ph 16)
+             (if (!= mm 0)
+               (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 21 0 0 0 0 0 7))
+               (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 17 0 96 nl 48 1 3))))
+            ((>= ph 17)
+             (progn
+               (if (= ph 20)
+                 (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 21 1 0 0 0 0 6)))
+               (if (or (slice-null? src) (!= (len src) (* nl 48))
+                       (slice-null? lists) (!= (len lists) (* nl 48)) (>= idx nl))
+                 (return -60))
+               (let ((i i64 0) (sum i64 0) (tb i64 0))
+                 (while (< i nl)
+                   (let* ((o i64 (* i 48)) (ln i64 (field-get W7AnnListDescB n src o)))
+                     (if (or (< ln 0) (> ln n) (= (call-leaf w7ab_ld_cursor hdr plan src base i m row) 0)) (return -60))
+                     (field-put! W7AnnListDescB n lists o ln)
+                     (field-put! W7AnnListDescB cap lists o (bit-and (+ ln 15) -16))
+                     (set! sum (+ sum ln)) (set! tb (+ tb (shr (+ ln 15) 4))))
+                   (set! i (+ i 1)))
+                 (if (or (!= sum n) (!= tb (field-get W7AnnLoadPlan total_blocks plan 0))) (return -60))
+                 (return (call-leaf w7ab_ld_issue hdr plan w base fsz mm 20 0 0 0 0 0 8)))))
+            (else (return -60))))
+        (return -60)))))
+
+;; Build bookkeeping that runs once per batch or once per add.
+(def xa-w7ab-build-src ()
+  '(
+    ;; Marks a linked batch live and raises the entry point to its highest
+    ;; node, earliest in insertion order on ties.
+    (def w7_ann_build_commit ((ix (slice u8 mut)) (ord (slice u8)) (levels (slice u8))
+                              (live (slice u8 mut)) (p0 i64) (b0 i64) (b1 i64)) -> i64
+      (if (or (slice-null? ix) (< (len ix) 232) (slice-null? ord) (slice-null? levels)
+              (slice-null? live) (< p0 0) (> p0 2147483647) (< b0 0) (< b1 b0) (> b1 2147483647)
+              (> (shl b1 2) (len ord)) (> (- b1 b0) (len live))
+              (!= (field-get W7AnnIndexDesc type ix 0) 3))
+        (return -1))
+      (let ((i i64 b0))
+        (while (< i b1)
+          (let ((p i64 (sar (shl (load-u32 ord (shl i 2)) 32) 32)))
+            (if (or (< p p0) (>= (- p p0) (len live)) (> (shl (+ p 1) 2) (len levels)))
+              (return -1))
+            (let ((lv i64 (sar (shl (load-u32 levels (shl p 2)) 32) 32)))
+              (if (or (< lv 0) (> lv 24)) (return -1))
+              (put! live (- p p0) 1)
+              (if (or (< (field-get W7AnnIndexDesc h_entry ix 0) 0)
+                      (> lv (field-get W7AnnIndexDesc h_max ix 0)))
+                (progn
+                  (field-put! W7AnnIndexDesc h_entry ix 0 p)
+                  (field-put! W7AnnIndexDesc h_max ix 0 lv)))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Stores user ids, or base, base + 1, ... when the caller gave none.
+    (def w7_ann_put_ids ((dst (slice u8 mut)) (ids (slice u8)) (n i64) (base i64)) -> i64
+      (if (or (slice-null? dst) (< n 0) (> n 2147483647) (< base 0) (> (shl n 3) (len dst))
+              (and (!= (len ids) 0) (or (slice-null? ids) (< (len ids) (shl n 3))))
+              (> n (- 9223372036854775807 base)))
+        (return -1))
+      (let ((i i64 0))
+        (while (< i n)
+          (put-u64! dst (shl i 3) (if (= (len ids) 0) (+ base i) (load-u64 ids (shl i 3))))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Training admission: flat and HNSW need none, IVF needs enough fresh points.
+(def xa-w7ab-train-src ()
+  '(
+    ;; Returns 1 to skip training, 0 to train, or an error id.
+    (def w7_ann_train_check ((ix (slice u8)) (n i64)) -> i64
+      (if (or (slice-null? ix) (< (len ix) 232) (< n 0)) (return 110))
+      (let ((tp i64 (field-get W7AnnIndexDesc type ix 0)))
+        (if (> tp 3) (return 110))
+        (if (or (= tp 0) (= tp 3)) (return 1))
+        (if (or (< (field-get W7AnnIndexDesc ntotal ix 0) 0)
+                (< (field-get W7AnnIndexDesc nlist ix 0) 1)
+                (> (field-get W7AnnIndexDesc nlist ix 0) 1048576)) (return 110))
+        (if (> (field-get W7AnnIndexDesc ntotal ix 0) 0) (return 110))
+        (if (< n (field-get W7AnnIndexDesc nlist ix 0)) (return 111))
+        (if (and (= tp 2) (< n 256)) (return 112))
         (return 0)))))

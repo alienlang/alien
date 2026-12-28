@@ -918,3 +918,49 @@
               (put! visited i 0)
               (set! i (+ i 1))))
           (return 1))))))
+
+;; Storage growth as ordered reallocations. The output is the new capacity,
+;; then (field offset, new bytes, bytes to keep) per buffer, in the order C
+;; always grew them, so a failed realloc leaves the same buffers behind.
+(def xa-w7aa-grow-src ()
+  '(
+    ;; Plans list growth; returns the buffer count, 0 for no growth, or -1.
+    (def w7_ann_list_grows ((cap i64) (need i64) (d i64) (tp i64) (m i64)
+                            (store i64) (ro i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 80) (< tp 0) (> tp 2)
+              (< store 0) (> store 1) (< ro 0) (> ro 1)) (return -1))
+      (let ((rc i64 (call-leaf w7_ann_plan_list_reserve cap need d tp m store ro out)))
+        (if (<= rc 0) (return rc))
+        (let* ((nc i64 (field-get W7AnnListPlan nc out 0))
+               (ids i64 (field-get W7AnnListPlan id_bytes out 0))
+               (main i64 (field-get W7AnnListPlan main_bytes out 0))
+               (old i64 (field-get W7AnnListPlan old_bytes out 0))
+               (raw i64 (field-get W7AnnListPlan raw_bytes out 0))
+               (i i64 4) (n i64 1))
+          (put-u64! out 0 nc)
+          (progn (put-u64! out 8 (if (= tp 2) 24 16)) (put-u64! out 16 main) (put-u64! out 24 old))
+          (if (and (= tp 2) (!= store 0))
+            (progn (put-u64! out 32 32) (put-u64! out 40 raw) (put-u64! out 48 raw) (set! i 7) (set! n 2)))
+          (progn (put-u64! out (shl i 3) 40) (put-u64! out (shl (+ i 1) 3) ids) (put-u64! out (shl (+ i 2) 3) ids))
+          (return (+ n 1)))))
+
+    ;; Plans HNSW growth. New link rows are zeroed, because unused slots are
+    ;; saved verbatim and must never carry heap bytes.
+    (def w7_ann_hnsw_grows ((cap i64) (need i64) (d i64) (m0 i64) (ro i64)
+                            (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 128) (< ro 0) (> ro 1)) (return -1))
+      (let ((rc i64 (call-leaf w7_ann_plan_hnsw_reserve cap need d m0 ro out)))
+        (if (<= rc 0) (return rc))
+        (let* ((nc i64 (field-get W7AnnHnswPlan nc out 0))
+               (v i64 (field-get W7AnnHnswPlan v_bytes out 0))
+               (ids i64 (field-get W7AnnHnswPlan id_bytes out 0))
+               (lv i64 (field-get W7AnnHnswPlan lv_bytes out 0))
+               (l0 i64 (field-get W7AnnHnswPlan l0_bytes out 0))
+               (uo i64 (field-get W7AnnHnswPlan up_off_bytes out 0)))
+          (put-u64! out 0 nc)
+          (progn (put-u64! out 8 32) (put-u64! out 16 v) (put-u64! out 24 v))
+          (progn (put-u64! out 32 40) (put-u64! out 40 ids) (put-u64! out 48 ids))
+          (progn (put-u64! out 56 48) (put-u64! out 64 lv) (put-u64! out 72 lv))
+          (progn (put-u64! out 80 56) (put-u64! out 88 l0) (put-u64! out 96 (shl (* cap (+ m0 1)) 2)))
+          (progn (put-u64! out 104 72) (put-u64! out 112 uo) (put-u64! out 120 (if (= cap 0) 0 (shl (+ cap 1) 3))))
+          (return 5))))))

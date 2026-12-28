@@ -3,15 +3,16 @@
 ;;; Comprehensive verification gate for Wave 7-TBE-ANN freestanding Typed Alien-S leaves (R3):
 ;;;   - ext/ml/kernels/rt_w7_tbe_leaves_a.aln (18 exports)
 ;;;   - ext/ml/kernels/rt_w7_tbe_leaves_b.aln (9 exports)
-;;;   - ext/ml/kernels/rt_w7_ann_leaves_a.aln (29 exports)
-;;;   - ext/ml/kernels/rt_w7_ann_leaves_b.aln (18 exports)
-;;;   Total: 74 live exported leaves (74/74 live C callers, 0 dead exports).
+;;;   - ext/ml/kernels/rt_w7_ann_leaves_a.aln (31 exports)
+;;;   - ext/ml/kernels/rt_w7_ann_leaves_b.aln (23 exports)
+;;;   Total: 83 live exported leaves. The loader leaves added after the first 74 have their parent
+;;; digest and guard-page checks in m18_ann_awq_load_steps_fs_test.aln.
 ;;; Gates:
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_TBE_ANN_LEAVES -> #error on rt_tbe_ops.h & rt_ann_ops.h.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64), ELF64 + Mach-O 64
 ;;;           LC_SEGMENT_64/LC_SYMTAB inspection (0xFEEDFACF, nreloc==0, 0 UND, 100% N_PEXT,
-;;;           exact 74 exports), deterministic .o, 0 leaked dynamic symbols in libalien_ml_rt.
-;;;   Gate 3: Native-host C-ABI checked differential tests across ALL 74 exported leaves + hostile
+;;;           exact 81 exports), deterministic .o, 0 leaked dynamic symbols in libalien_ml_rt.
+;;;   Gate 3: Native-host C-ABI checked differential tests across the first 74 exported leaves + hostile
 ;;;           length > buf fuzzing + small & large SW CRC32C throughput + k-means O(k+E log k)
 ;;;           + O(T+E) descending radix table sort + HNSW O(E) radix + O(1) fast paths +
 ;;;           dynamic-pagesize SIGBUS + C1-R2 TOCTOU mutation regressions + M4-R2 HNSW incremental
@@ -179,7 +180,7 @@
       (gate1-loop! cc tmp defs (cdr hdrs) (fx+ idx 1)))))
 
 ;; Gate 2: Dual-target x86-64 ELF64 + aarch64 Mach-O 64, determinism, Mach-O LC_SEGMENT_64/LC_SYMTAB audit,
-;; exact 74 exports, 0 .so/.dylib leaks, returning the native host object list for Gate 3.
+;; exact 81 exports, 0 .so/.dylib leaks, returning the native host object list for Gate 3.
 (def- gate2-dual-target-and-so! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
   (let* ((ta1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_1.o" "x86-64-none" "elf64"))
          (ta2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_2.o" "x86-64-none" "elf64"))
@@ -245,8 +246,8 @@
            (exp-syms (collect-nm-syms (s/split-lines (at dr 1)) nil (map)))
            (n-leaf (len e-syms))
            (leaked (find-leaked-sym e-syms exp-syms)))
-      (chk! (cat "expected 74 exported W7-TBE-ANN ELF64 symbols, got " (str n-leaf)) (fx= n-leaf 74))
-      (chk! (cat "expected 74 exported W7-TBE-ANN Mach-O 64 symbols, got " (str (len m-syms))) (fx= (len m-syms) 74))
+      (chk! (cat "expected 81 exported W7-TBE-ANN ELF64 symbols, got " (str n-leaf)) (fx= n-leaf 81))
+      (chk! (cat "expected 81 exported W7-TBE-ANN Mach-O 64 symbols, got " (str (len m-syms))) (fx= (len m-syms) 81))
       (chk! "ELF64 and Mach-O 64 export symbol sets must match identically" (equal e-syms m-syms))
       (chk! (cat lib " leaks W7-TBE-ANN leaf symbol: " leaked) (fx= (len leaked) 0))
       (print (cat "[OK] Gate 2: Dual-target x64 ELF64 + a64 Mach-O 64 (0xFEEDFACF, nreloc=0, 0 UND, N_PEXT), deterministic, 0/" (str n-leaf) " leaks in " lib))
@@ -326,8 +327,6 @@
       "extern int64_t w7_ann_encode_file_hdr(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w7_ann_encode_sec_hdr(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w7_ann_encode_trailer(int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7_ann_save_calc_hnsw_up(const uint8_t *, int64_t, int64_t, int64_t);"
-      "extern int64_t w7_ann_save_calc_list_blocks(const uint8_t *, int64_t, int64_t);"
       "extern int64_t w7_ann_hnsw_collect_edges(const uint32_t *, const uint32_t *, const uint32_t *,"
       "  const uint32_t *, const int64_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w7_ann_load_check_hdr(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);"
@@ -736,8 +735,6 @@
       "  uint8_t rhdr[120] = {0}; int64_t rpl[16] = {0};"
       "  CHK(\"load_hdr\", w7_ann_load_check_hdr(ffile, 400, (int64_t)(fcrc ^ 0xFFFFFFFFu), rhdr, 120) == 0);"
       "  CHK(\"load_val\", w7_ann_load_validate(ffile, 400, rhdr, 120, (uint8_t *)rpl, 128) == 0);"
-      "  CHK(\"calc_up\", w7_ann_save_calc_hnsw_up((const uint8_t *)hlv, 12, 3, 4) == 3 * 20);"
-      "  CHK(\"calc_lb\", w7_ann_save_calc_list_blocks((const uint8_t *)ldesc, 48, 1) == 1);"
       "  CHK(\"verbs\", w7_ann_match_verb((const uint8_t *)\"ANN_CREATE\", 10) == 0 && w7_ann_match_verb((const uint8_t *)\"ANN_ADD\", 7) == 5 && w7_ann_match_verb((const uint8_t *)\"ANN_SEARCH\", 10) == 6 && w7_ann_match_verb((const uint8_t *)\"ANN_EXPORT\", 10) == 8 && w7_ann_match_verb((const uint8_t *)\"TBE_FWD\", 7) == -1);"
       "  uint64_t hp2 = 0; CHK(\"htok\", w7_ann_parse_handle_tok((const uint8_t *)\"h:12345\", 7, (uint8_t *)&hp2, 8) == 1 && hp2 == 12345);"
       "  /* H1: overflow bypass 922337203685477580816 / 92233720368547758081, -0 options, empty filter=/rerank_src= */"
@@ -761,7 +758,7 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 seeded hostile fuzz pass across ALL 74 exported leaves + logical length > buf checks (part 3).
+;; Gate 3 C11 seeded hostile fuzz pass across the first 74 exported leaves + logical length > buf checks (part 3).
 (def- gate3-c-part3 () -> str
   (string-join
     (list
@@ -841,8 +838,6 @@
       "    sink ^= w7_ann_hnsw_link_fast_add(p3, l3, a0, (int64_t)(nxt() % 32) - 4); sink ^= w7_ann_visited_next_tag(p3, l3, a0);"
       "    sink ^= w7_ann_validate_path(p0, l0, a0); sink ^= w7_ann_encode_file_hdr(p0, l0, a0, a1, a2, p3, l3);"
       "    sink ^= w7_ann_encode_sec_hdr(a0, a1, a2, p3, l3); sink ^= w7_ann_encode_trailer(a0, a1, p3, l3);"
-      "    sink ^= w7_ann_save_calc_hnsw_up(p0, l0, (int64_t)(nxt() % 16) - 2, a0);"
-      "    sink ^= w7_ann_save_calc_list_blocks(p0, l0, (int64_t)(nxt() % 16) - 2);"
       "    { static const uint32_t z4[4]; uint32_t hlv[4] = {1, 1, 2, 25}; uint32_t ho[2] = {0, 2};"
       "      int64_t hoff[4] = {-1, 0, 2, INT64_MAX};"
       "      sink ^= w7_ann_hnsw_collect_edges(z4, z4, z4, NULL, hoff, (int64_t)(nxt() % 4) - 1,"
@@ -969,7 +964,7 @@
       "  RtAnnCrcProbe pr; memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
       "  CHK(\"h2 crc1 ok\", rt_ann_read_crc_guarded(&pr) && pr.hrc == 0);"
       "  CHK(\"h2 trunc1\", ftruncate(fd, (off_t)pgsz) == 0); close(fd);"
-      "  RtAnnValidateProbe vp; memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = &pr.h;"
+      "  RtAnnCrcProbe vp; memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = pr.h;"
       "  CHK(\"h2 post-CRC SIGBUS caught\", !rt_ann_validate_guarded(&vp));"
       "  munmap(mp, fsz); unlink(hpath);"
       "  /* 2) Post-validation HNSW truncation -> rt_ann_load_materialize catches SIGBUS & frees partial heap allocs */"
@@ -985,17 +980,17 @@
       "  mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0); CHK(\"h2 mmap2\", mp != MAP_FAILED);"
       "  memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
       "  CHK(\"h2 crc2 ok\", rt_ann_read_crc_guarded(&pr) && pr.hrc == 0);"
-      "  memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = &pr.h;"
+      "  memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = pr.h;"
       "  CHK(\"h2 val2 ok\", rt_ann_validate_guarded(&vp) && vp.vrc == 0);"
       "  size_t lev_end = (size_t)vp.pl.off_lev + (size_t)pr.h.ntotal * 4u;"
       "  size_t trunc2 = ((lev_end + pgsz - 1u) / pgsz) * pgsz;"
       "  if (trunc2 >= fsz) trunc2 = pgsz;"
       "  CHK(\"h2 trunc2\", ftruncate(fd, (off_t)trunc2) == 0); close(fd);"
-      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.map_base = mp; tx.map_len = fsz; tx.type = RT_ANN_HNSW; tx.d = pr.h.d;"
-      "    const char *why = NULL;"
+      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.map_base = mp; tx.map_len = fsz; tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1;"
+      "    int64_t why = 0;"
       "    CHK(\"h2 post-val HNSW SIGBUS caught\","
       "        !rt_ann_load_materialize(&tx, (const uint8_t *)mp, fsz, &pr.h, &vp.pl, true, &why));"
-      "    CHK(\"h2 post-val HNSW ERR_IO msg\", why != NULL && strcmp(why, \"OOM\") != 0 && strstr(why, \"SIGBUS\") != NULL);"
+      "    CHK(\"h2 post-val HNSW ERR_IO msg\", why == 52);"
       "    rt_ann_release(&tx); }"
       "  unlink(hpath);"
       "  /* 3) Post-validation IVF-Flat truncation at LSIZ after centroids+cent_t16+lists allocated -> SIGBUS caught, 0 leaks */"
@@ -1014,14 +1009,14 @@
       "  mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0); CHK(\"h2 mmap3\", mp != MAP_FAILED);"
       "  memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
       "  CHK(\"h2 crc3 ok\", rt_ann_read_crc_guarded(&pr) && pr.hrc == 0);"
-      "  memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = &pr.h;"
+      "  memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = pr.h;"
       "  CHK(\"h2 val3 ok\", rt_ann_validate_guarded(&vp) && vp.vrc == 0 && (size_t)vp.pl.off_lsiz >= pgsz);"
       "  CHK(\"h2 trunc3\", ftruncate(fd, (off_t)pgsz) == 0); close(fd);"
-      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.map_base = mp; tx.map_len = fsz; tx.type = RT_ANN_IVF_FLAT; tx.d = pr.h.d;"
-      "    const char *why = NULL;"
+      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.map_base = mp; tx.map_len = fsz; tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1;"
+      "    int64_t why = 0;"
       "    CHK(\"h2 post-val IVF LSIZ SIGBUS caught\","
       "        !rt_ann_load_materialize(&tx, (const uint8_t *)mp, fsz, &pr.h, &vp.pl, true, &why));"
-      "    CHK(\"h2 post-val IVF ERR_IO msg\", why != NULL && strcmp(why, \"OOM\") != 0 && strstr(why, \"SIGBUS\") != NULL);"
+      "    CHK(\"h2 post-val IVF ERR_IO msg\", why == 52);"
       "    rt_ann_release(&tx); }"
       "  /* Verify rt_ann_load returns ERR_IO cleanly on truncated file */"
       "  uint64_t lh = 0; ec[0] = '\\0';"
@@ -1048,27 +1043,27 @@
       "  CHK(\"ivf val ok\", w7_ann_load_validate(ibuf, (int64_t)isz, (const uint8_t *)&ih, (int64_t)sizeof(ih), (uint8_t *)&ipl, (int64_t)sizeof(ipl)) == 0);"
       "  CHK(\"ivf tb==1\", ipl.total_blocks == 1);"
       "  uint8_t *orig = (uint8_t *)malloc(isz); CHK(\"orig\", orig != NULL); memcpy(orig, ibuf, isz);"
-      "  const char *why = NULL;"
+      "  int64_t why = 0;"
       "  int64_t bad_cases[3][2] = {{15, 0}, {-1, 17}, {8, 8}};"
       "  for (int tc = 0; tc < 3; ++tc) {"
       "    memcpy(ibuf, orig, isz);"
       "    memcpy(ibuf + ipl.off_lsiz, &bad_cases[tc][0], 8); memcpy(ibuf + ipl.off_lsiz + 8, &bad_cases[tc][1], 8);"
-      "    RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.type = (int)ih.type; tmp_ix.d = ih.d;"
-      "    why = NULL;"
+      "    RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.in_use = true; tmp_ix.max_id = -1; tmp_ix.hnsw.entry = -1;"
+      "    why = 0;"
       "    CHK(\"C1-R2 mutated LSIZ rejected\", !rt_ann_load_materialize(&tmp_ix, ibuf, isz, &ih, &ipl, true, &why));"
       "    tmp_ix.map_base = NULL; tmp_ix.map_len = 0; rt_ann_release(&tmp_ix);"
       "  }"
       "  /* Also verify mutated centroid NaN between validate and materialize is rejected */"
       "  memcpy(ibuf, orig, isz); float nanv = NAN; memcpy(ibuf + ipl.off_cent, &nanv, 4);"
-      "  { RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix));"
-      "    tmp_ix.type = (int)ih.type; tmp_ix.d = ih.d; why = NULL;"
+      "  { RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.in_use = true; tmp_ix.max_id = -1; tmp_ix.hnsw.entry = -1;"
+      "    why = 0;"
       "    CHK(\"C1-R2 mutated CENT NaN rejected\","
       "        !rt_ann_load_materialize(&tmp_ix, ibuf, isz, &ih, &ipl, true, &why));"
       "    rt_ann_release(&tmp_ix); }"
       "  /* Unmutated materialize succeeds */"
       "  memcpy(ibuf, orig, isz);"
-      "  { RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix));"
-      "    tmp_ix.type = (int)ih.type; tmp_ix.d = ih.d; why = NULL;"
+      "  { RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.in_use = true; tmp_ix.max_id = -1; tmp_ix.hnsw.entry = -1;"
+      "    why = 0;"
       "    CHK(\"C1-R2 valid IVF materialize ok\","
       "        rt_ann_load_materialize(&tmp_ix, ibuf, isz, &ih, &ipl, false, &why));"
       "    rt_ann_release(&tmp_ix); }"
@@ -1090,27 +1085,27 @@
       "  uint8_t *horig = (uint8_t *)malloc(hsz); CHK(\"horig\", horig != NULL); memcpy(horig, hbuf, hsz);"
       "  /* Mutate LEVL[0] -> 99 (invalid level) */"
       "  { int32_t bad_lv = 99; memcpy(hbuf + hpl.off_lev, &bad_lv, 4);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"C1-R2 mutated HNSW level rejected\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  /* Mutate LNK0[0].cnt -> 999 (out-of-range link count) */"
       "  memcpy(hbuf, horig, hsz);"
       "  { int32_t bad_c = 999; memcpy(hbuf + hpl.off_l0, &bad_c, 4);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"C1-R2 mutated HNSW link0 cnt rejected\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  /* Mutate LNK0[0] target -> 999 (>= ntotal) */"
       "  memcpy(hbuf, horig, hsz);"
       "  { int32_t c1 = 1, bad_nb = 999; memcpy(hbuf + hpl.off_l0, &c1, 4);"
       "    memcpy(hbuf + hpl.off_l0 + 4, &bad_nb, 4);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"C1-R2 mutated HNSW link0 target rejected\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  /* Mutate LNKU first upper-link target -> 999 (>= ntotal) */"
       "  memcpy(hbuf, horig, hsz);"
       "  { int32_t c1 = 1, bad_nb = 999; memcpy(hbuf + hpl.off_lu, &c1, 4);"
       "    memcpy(hbuf + hpl.off_lu + 4, &bad_nb, 4);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"C1-R2 mutated HNSW linkup target rejected\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  /* Opus L-1: mutate LNKU upper link to point at a level-0 node (levels[nb] < l + 1) */"
@@ -1124,7 +1119,7 @@
       "  { int32_t c1 = 1; memcpy(hbuf + hpl.off_lu, &c1, 4); memcpy(hbuf + hpl.off_lu + 4, &lv0_node, 4);"
       "    W7AnnLoadPlan vpl; memset(&vpl, 0, sizeof(vpl));"
       "    CHK(\"Opus L-1 validate rejects linkup -> level-0\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&vpl, (int64_t)sizeof(vpl)) == 20);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"Opus L-1 materialize rejects linkup -> level-0\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  /* Astra H1: mapped levels inconsistent with up_bytes (deterministic + concurrent double-read TOCTOU, 0 SIGILL) */"
@@ -1132,14 +1127,14 @@
       "  { int32_t inc_lv = 1; memcpy(hbuf + hpl.off_lev + (size_t)lv0_node * 4u, &inc_lv, 4);"
       "    W7AnnLoadPlan vpl; memset(&vpl, 0, sizeof(vpl));"
       "    CHK(\"Astra H1 validate rejects inconsistent levels\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&vpl, (int64_t)sizeof(vpl)) != 0);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"Astra H1 materialize rejects inconsistent levels\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  memcpy(hbuf, horig, hsz);"
       "  { int32_t neg_lv = -1; memcpy(hbuf + hpl.off_lev + (size_t)lv0_node * 4u, &neg_lv, 4);"
       "    W7AnnLoadPlan vpl; memset(&vpl, 0, sizeof(vpl));"
       "    CHK(\"Astra H1 validate rejects negative level\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&vpl, (int64_t)sizeof(vpl)) == 14);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"Astra H1 materialize rejects negative level\","
       "        !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &why)); rt_ann_release(&tx); }"
       "  { char rpath[512]; snprintf(rpath, sizeof(rpath), \"%s/h1_race_hnsw.ann\", tmpdir);"
@@ -1164,7 +1159,7 @@
       "    munmap(rmap_ro, hsz); munmap(rmap_rw, hsz); unlink(rpath); }"
       "  /* Valid HNSW materialize succeeds */"
       "  memcpy(hbuf, horig, hsz);"
-      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL;"
+      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "    CHK(\"C1-R2 valid HNSW materialize ok\","
       "        rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, false, &why)); rt_ann_release(&tx); }"
       "  free(horig); free(hbuf);"
@@ -1225,9 +1220,9 @@
       "        (uint8_t *)&l2h, (int64_t)sizeof(l2h)) == 0);"
       "    CHK(\"XL1 val\", w7_ann_load_validate(l2b, (int64_t)l2sz, (const uint8_t *)&l2h,"
       "        (int64_t)sizeof(l2h), (uint8_t *)&l2pl, (int64_t)sizeof(l2pl)) == 0);"
-      "    { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = l2h.d; tx.metric = RT_ANN_L2;"
-      "      tx.trained = true; tx.ntotal = l2h.ntotal; why = NULL;"
-      "      CHK(\"XL1 mat ok\", rt_ann_load_materialize(&tx, l2b, l2sz, &l2h, &l2pl, false, &why));"
+      "    { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1;"
+      "      why = 0;"
+      "      CHK(\"XL1 mat ok\", rt_ann_load_materialize(&tx, l2b, l2sz, &l2h, &l2pl, false, &why)); tx.ntotal = l2h.ntotal;"
       "      /* Neon L1 / M08: loaded up_cap must match up_off[ntotal] and allow subsequent ANN_ADD growth */"
       "      CHK(\"M08 load up_cap\", tx.hnsw.up_cap == tx.hnsw.up_off[tx.ntotal] && tx.hnsw.up_cap > 0);"
       "      float qd[4]; int64_t ql[4]; RtAnnSearchCtx qs; memset(&qs, 0, sizeof(qs));"
@@ -1267,7 +1262,7 @@
       "    W7AnnLoadPlan badpl; memset(&badpl, 0, sizeof(badpl));"
       "    CHK(\"XL1 val rejects lv2->lv1\", w7_ann_load_validate(l2b, (int64_t)l2sz, (const uint8_t *)&l2h,"
       "        (int64_t)sizeof(l2h), (uint8_t *)&badpl, (int64_t)sizeof(badpl)) == 20);"
-      "    { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = l2h.d; why = NULL;"
+      "    { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1; why = 0;"
       "      CHK(\"XL1 mat rejects lv2->lv1\", !rt_ann_load_materialize(&tx, l2b, l2sz, &l2h, &l2pl, true, &why));"
       "      rt_ann_release(&tx); }"
       "    free(l2b); }"
@@ -1307,9 +1302,9 @@
       "                              (uint8_t *)&uh, (int64_t)sizeof(uh)) == 0"
       "        && w7_ann_load_validate(ub, (int64_t)usz, (const uint8_t *)&uh, (int64_t)sizeof(uh),"
       "                                (uint8_t *)&upl, (int64_t)sizeof(upl)) == 0);"
-      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = uh.d; tx.metric = RT_ANN_L2;"
-      "    tx.trained = true; tx.ntotal = uh.ntotal; why = NULL;"
-      "    CHK(\"L2b mat\", rt_ann_load_materialize(&tx, ub, usz, &uh, &upl, false, &why) && tx.hnsw.ids_unsorted);"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.in_use = true; tx.max_id = -1; tx.hnsw.entry = -1;"
+      "    why = 0;"
+      "    CHK(\"L2b mat\", rt_ann_load_materialize(&tx, ub, usz, &uh, &upl, false, &why) && tx.hnsw.ids_unsorted); tx.ntotal = uh.ntotal;"
       "    float uq[4] = {1,0,0,0}, ud[1] = {0.0f}; int64_t ul[1] = {-1};"
       "    RtAnnSearchCtx usc; memset(&usc, 0, sizeof(usc));"
       "    usc.ix = &tx; usc.q = uq; usc.nq = 1; usc.k = 1; usc.ef = 65536; usc.out_d = ud; usc.out_l = ul;"
@@ -1794,7 +1789,7 @@
              (urr (sh/exec-cmd (list uexe) "")))
         (chk! (cat "run gate3 ubsan: " (at urr 1) (at urr 2))
               (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK")))
-        (print "[OK] Gate 3a: Clang trapping UBSan differential parity + 512-iter hostile fuzz across all 74 leaves"))
+        (print "[OK] Gate 3a: Clang trapping UBSan differential parity + 512-iter hostile fuzz across all 72 leaves"))
       (print "[SKIP] Gate 3a: clang not found for UBSan"))
     (if (stringp vg)
       (let ((vr (run-valgrind (list (str vg) "--error-exitcode=99" "--leak-check=full"
@@ -1802,7 +1797,7 @@
                                     (cat "--suppressions=" supp) exe))))
         (chk! (cat "valgrind memcheck failed: " (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK")))
-        (print "[OK] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 74 leaves"))
+        (print "[OK] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 72 leaves"))
       (print "[SKIP] Gate 3b: valgrind not found"))
     (let* ((c3c (sh/path-join tmp "w7_gate3c.c"))
            (e3c (sh/path-join tmp "w7_gate3c"))

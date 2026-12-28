@@ -334,33 +334,7 @@
           (set! k (+ k 1)))
         (return 0)))
 
-    ;; Transposes one scale row from f16(7)/bf16(8)/f32(0) into dst_f32[n * ng + g] and checks finiteness.
-    ;; in=(nr, ng, g, rts). Returns 0=ok, -1=non-finite scale, -2=bounds error.
-    (def w2ga_as_transpose_scales_row ((rowbuf (slice u8)) (dst_f32 (slice u8 mut)) (in (slice u8))) -> i64
-      (if (or (slice-null? in) (< (len in) (sizeof W2gAwqIn))) (return -2))
-      (let* ((nr i64 (field-get W2gAwqIn p0 in 0))
-             (ng i64 (field-get W2gAwqIn p1 in 0))
-             (g i64 (field-get W2gAwqIn p2 in 0))
-             (rts i64 (field-get W2gAwqIn p3 in 0)))
-        (if (and (!= rts 0) (!= rts 7) (!= rts 8)) (return -2))
-        (let ((es i64 (if (= rts 0) 4 2)))
-          (if (or (< nr 0) (<= ng 0) (< g 0) (>= g ng) (< (len rowbuf) 0) (< (len dst_f32) 0)
-                  (and (> nr 0) (or (slice-null? rowbuf) (slice-null? dst_f32)))
-                  (!= (umulh nr es) 0) (!= (umulh nr ng) 0)
-                  (u< (len rowbuf) (* nr es))
-                  (u> (* nr ng) (shr (len dst_f32) 2)))
-            (return -2))
-          (let ((n i64 0))
-            (while (< n nr)
-              (let ((bits i64 (if (= rts 7)
-                                (call-leaf w2ga_as_f16_to_f32_bits (load-u16 rowbuf (shl n 1)))
-                                (if (= rts 8)
-                                  (call-leaf w2ga_as_bf16_to_f32_bits (load-u16 rowbuf (shl n 1)))
-                                  (load-u32 rowbuf (shl n 2))))))
-                (if (>= (bit-and bits 2147483647) 2139095040) (return -1))
-                (put-u32! dst_f32 (shl (+ (* n ng) g) 2) bits))
-              (set! n (+ n 1)))
-            (return 0)))))))
+))
 
 ;; Shared slot validation, overlap, and unsigned division helpers for AWQ/GPTQ leaves.
 (def xa-w2ga-util-src ()
@@ -926,7 +900,7 @@
 
 ;; Safetensors projection geometry, MoE SYMGPTQ geometry, and strided shard-offset planners.
 (def xa-w2ga-st-src ()
-  (append (xa-w2ga-st-orig) (xa-w2ga-st-ext)))
+  (append (xa-w2ga-st-orig) (xa-w2ga-st-ext) (xa-w2ga-st-moe) (xa-w2ga-st-err) (xa-w2ga-st-rec) (xa-w2ga-st-sym) (xa-w2ga-st-symstep)))
 
 (def xa-w2ga-st-orig ()
   '(
@@ -1208,7 +1182,11 @@
                (mx i64 (if (u> m2 mx0) m2 mx0)))
           (put-u64! out_plans 248 mx))
         (return emask)))
+))
 
+;; MoE steps.
+(def xa-w2ga-st-moe ()
+  '(
     ;; Formats MoE projection prefix and emits slice/offset descriptor into out_desc[0..80):
     ;;   {exp_n, exp_k, r0, nr, c0, nc, sc_off_elems, pk_off_bytes, row_off, is_dn}.
     ;; iv (56 B): {layer, E, e0, I, i0, If, D}. mo (64 B): W2gAwqOut from w8f_awq_moe_expert_offs.
@@ -1249,7 +1227,11 @@
       (if (= present 0) (return 10))
       (if (or (slice-null? h_gidx) (slice-null? counts) (slice-null? h_perm)) (return -4))
       (return (call-leaf w2ga_as_build_perm h_gidx counts h_perm)))
+))
 
+;; Safetensors errors.
+(def xa-w2ga-st-err ()
+  '(
     ;; Formats AWQ safetensors usage (kind=0, code=mode 0|1|3) or batch_plan error (kind=1, code=brc).
     (def w2ga_as_st_err_msg ((kind i64) (code i64) (out (slice u8 mut))) -> i64
       (if (or (slice-null? out) (< (len out) 1)) (return -1))
@@ -1318,4 +1300,336 @@
                   (set! p (call-leaf w2ga_emit_u64_lit out p lim 2334956356755726450 8))
                   (set! p (call-leaf w2ga_emit_u64_lit out p lim 435678704740 5)))))))
         (put! out (if (< p lim) p lim) 0)
-        (return p)))))
+        (return p)))
+))
+
+;; Safetensors records.
+(def xa-w2ga-st-rec ()
+  '(
+    ;; Safetensors records read where they live, so C packs no metadata snapshots.
+    ;; Element size for a safetensors dtype index, or 0 when there is none.
+    (def- w2ga_dt ((dt i64) (rt i64)) -> i64
+      (if (or (< dt 0) (> dt 14)) (return (if (!= rt 0) -1 0)))
+      (if (!= rt 0) (return (- (bit-and (shr 172566397916848295 (shl dt 2)) 15) 1)))
+      (return (if (< dt 5) 1 (if (< dt 9) 2 (if (< dt 12) 4 8)))))
+
+    ;; Byte offset of a tensor record, or -1 when the index or its shard is bad.
+    (def- w2ga_tensor ((rec (slice u8)) (shd (slice u8)) (i i64)) -> i64
+      (if (or (slice-null? rec) (slice-null? shd) (< i 0) (> i 100000000) (< (len rec) 0) (< (len shd) 0)
+              (> (* (+ i 1) 112) (len rec)))
+        (return -1))
+      (let ((o i64 (* i 112)))
+        (if (or (> (at rec (+ o 16)) 14) (> (* (+ (load-u32 rec (+ o 12)) 1) 48) (len shd)))
+          (return -1))
+        (return o)))
+
+    ;; The data offset of a tensor's shard.
+    (def- w2ga_data_off ((rec (slice u8)) (shd (slice u8)) (o i64)) -> i64
+      (return (load-u64 shd (+ (* (load-u32 rec (+ o 12)) 48) 32))))
+
+    ;; Optional g_idx coverage, read from the records. An absent index covers.
+    (def w2ga_as_gidx_at ((rec (slice u8)) (shd (slice u8)) (i i64)
+                          (c0 i64) (nc i64) (whole i64)) -> i64
+      (if (< i 0) (return 1))
+      (let ((o i64 (call-leaf w2ga_tensor rec shd i)))
+        (if (< o 0) (return 0))
+        (local-buf in 96)
+        (field-put! W2gAwqIn p0 in 0 (at rec (+ o 17)))
+        (field-put! W2gAwqIn p1 in 0 (call-leaf w2ga_dt (at rec (+ o 16)) 1))
+        (field-put! W2gAwqIn p2 in 0 (load-u64 rec (+ o 24)))
+        (field-put! W2gAwqIn p3 in 0 (load-u64 rec (+ o 96)))
+        (field-put! W2gAwqIn p4 in 0 (load-u64 rec (+ o 104)))
+        (field-put! W2gAwqIn p5 in 0 (call-leaf w2ga_data_off rec shd o))
+        (field-put! W2gAwqIn p6 in 0 c0)
+        (field-put! W2gAwqIn p7 in 0 nc)
+        (field-put! W2gAwqIn p8 in 0 whole)
+        (return (call-leaf w2ga_as_gidx_covers in))))
+
+    ;; One projection's batch input, from its three records and the slice.
+    (def w2ga_as_proj_at ((rec (slice u8)) (shd (slice u8)) (iw i64) (iz i64) (isc i64)
+                          (mode i64) (r0 i64) (nr i64) (c0 i64) (nc i64)
+                          (out (slice u8 mut)) (scratch (slice u8 mut))) -> i64
+      (let* ((ow i64 (call-leaf w2ga_tensor rec shd iw)) (oz i64 (call-leaf w2ga_tensor rec shd iz))
+             (os i64 (call-leaf w2ga_tensor rec shd isc)))
+        (if (or (< ow 0) (< oz 0) (< os 0) (slice-null? out) (< (len out) 64) (slice-null? scratch) (< (len scratch) 192)) (return -1))
+        (slice-sub meta scratch 0 96)
+        (slice-sub in scratch 96 96)
+        (slice-memset! meta 0 0 96)
+        (slice-memset! in 0 0 96)
+        (let ((k i64 0))
+          (while (< k 3)
+            (let ((o i64 (if (= k 0) ow (if (= k 1) oz os))) (at i64 (shl k 5)))
+              (put-u64! meta at (at rec (+ o 17)))
+              (put-u64! meta (+ at 8) (load-u64 rec (+ o 24)))
+              (put-u64! meta (+ at 16) (load-u64 rec (+ o 32)))
+              (put-u64! meta (+ at 24) (call-leaf w2ga_dt (at rec (+ o 16)) 1)))
+            (set! k (+ k 1))))
+        (field-put! W2gAwqIn p1 in 0 (bit-and mode 1))
+        (field-put! W2gAwqIn p2 in 0 r0)
+        (field-put! W2gAwqIn p3 in 0 nr)
+        (field-put! W2gAwqIn p4 in 0 c0)
+        (field-put! W2gAwqIn p5 in 0 nc)
+        (field-put! W2gAwqIn p8 in 0 (call-leaf w2ga_dt (at rec (+ os 16)) 0))
+        (field-put! W2gAwqIn p9 in 0 (- (load-u64 rec (+ ow 104)) (load-u64 rec (+ ow 96))))
+        (field-put! W2gAwqIn p10 in 0 (- (load-u64 rec (+ oz 104)) (load-u64 rec (+ oz 96))))
+        (field-put! W2gAwqIn p11 in 0 (- (load-u64 rec (+ os 104)) (load-u64 rec (+ os 96))))
+        (return (call-leaf w2ga_as_projection meta in (shr mode 1) out))))
+
+    ;; The storage slice of one triplet member.
+    (def w2ga_as_storage_at ((rec (slice u8)) (shd (slice u8)) (i i64) (kind i64) (gptq i64)
+                             (r i64) (n i64) (c i64) (k i64) (out (slice u8 mut))) -> i64
+      (let ((o i64 (call-leaf w2ga_tensor rec shd i)))
+        (if (or (< o 0) (slice-null? out) (< (len out) 64)) (return -1))
+        (local-buf in 96)
+        (field-put! W2gAwqIn p0 in 0 kind)
+        (field-put! W2gAwqIn p1 in 0 gptq)
+        (field-put! W2gAwqIn p2 in 0 r)
+        (field-put! W2gAwqIn p3 in 0 n)
+        (field-put! W2gAwqIn p4 in 0 c)
+        (field-put! W2gAwqIn p5 in 0 k)
+        (field-put! W2gAwqIn p6 in 0 (load-u64 rec (+ o 32)))
+        (field-put! W2gAwqIn p7 in 0 (call-leaf w2ga_dt (at rec (+ o 16)) 0))
+        (field-put! W2gAwqIn p8 in 0 (call-leaf w2ga_data_off rec shd o))
+        (field-put! W2gAwqIn p9 in 0 (load-u64 rec (+ o 96)))
+        (return (call-leaf w2ga_as_storage_plan in out))))
+
+    ;; Every storage plan of one symmetric projection, with the scale dtype in
+    ;; the g_idx plan's spare word.
+    (def w2ga_as_sym_plans_at ((rec (slice u8)) (shd (slice u8)) (iw i64) (iz i64) (isc i64)
+                               (igi i64) (r0 i64) (nr i64) (c0 i64) (nc i64)
+                               (out (slice u8 mut)) (scratch (slice u8 mut))) -> i64
+      (let* ((ow i64 (call-leaf w2ga_tensor rec shd iw)) (oz i64 (call-leaf w2ga_tensor rec shd iz))
+             (os i64 (call-leaf w2ga_tensor rec shd isc))
+             (og i64 (if (< igi 0) -2 (call-leaf w2ga_tensor rec shd igi))))
+        (if (or (< ow 0) (< oz 0) (< os 0) (= og -1) (slice-null? out) (< (len out) 256)
+                (slice-null? scratch) (< (len scratch) 160))
+          (return -1))
+        (slice-sub meta scratch 0 128)
+        (slice-sub sl scratch 128 32)
+        (slice-memset! meta 0 0 128)
+        (let ((k i64 0))
+          (while (< k 3)
+            (let ((o i64 (if (= k 0) ow (if (= k 1) oz os))) (at i64 (shl k 5)))
+              (put-u64! meta at (load-u64 rec (+ o 32)))
+              (put-u64! meta (+ at 8) (call-leaf w2ga_dt (at rec (+ o 16)) 0))
+              (put-u64! meta (+ at 16) (call-leaf w2ga_data_off rec shd o))
+              (put-u64! meta (+ at 24) (load-u64 rec (+ o 96))))
+            (set! k (+ k 1))))
+        (if (>= og 0)
+          (progn
+            (put-u64! meta 96 1)
+            (put-u64! meta 104 (call-leaf w2ga_data_off rec shd og))
+            (put-u64! meta 112 (load-u64 rec (+ og 96)))))
+        (put-u64! sl 0 r0) (put-u64! sl 8 nr) (put-u64! sl 16 c0) (put-u64! sl 24 nc)
+        (let ((em i64 (call-leaf w2ga_as_sym_proj_plans meta sl out)))
+          (put-u64! out 240 (call-leaf w2ga_dt (at rec (+ os 16)) 1))
+          (return em))))
+
+    ;; A symmetric triplet's shape check against the expected geometry.
+    (def w2ga_as_sym_check_at ((rec (slice u8)) (shd (slice u8)) (iw i64) (iz i64) (isc i64)
+                               (en i64) (ek i64) (out (slice u8 mut)) (scratch (slice u8 mut))) -> i64
+      (let* ((ow i64 (call-leaf w2ga_tensor rec shd iw)) (oz i64 (call-leaf w2ga_tensor rec shd iz))
+             (os i64 (call-leaf w2ga_tensor rec shd isc)))
+        (if (or (< ow 0) (< oz 0) (< os 0) (slice-null? out) (< (len out) 64)
+                (slice-null? scratch) (< (len scratch) 192)) (return -1))
+        (slice-sub meta scratch 0 96)
+        (slice-sub in scratch 96 96)
+        (slice-memset! meta 0 0 96)
+        (slice-memset! in 0 0 96)
+        (let ((k i64 0))
+          (while (< k 3)
+            (let ((o i64 (if (= k 0) ow (if (= k 1) oz os))) (at i64 (shl k 5)))
+              (put-u64! meta at (at rec (+ o 17)))
+              (put-u64! meta (+ at 8) (load-u64 rec (+ o 24)))
+              (put-u64! meta (+ at 16) (load-u64 rec (+ o 32)))
+              (put-u64! meta (+ at 24) (call-leaf w2ga_dt (at rec (+ o 16)) 1)))
+            (set! k (+ k 1))))
+        (field-put! W2gAwqIn p0 in 0 1)
+        (field-put! W2gAwqIn p6 in 0 en)
+        (field-put! W2gAwqIn p7 in 0 ek)
+        (return (call-leaf w2ga_as_st_proj_check meta in out))))
+))
+
+;; Symmetric row program.
+(def xa-w2ga-st-sym ()
+  '(
+    ;; Symmetric rows as a step program: qzeros first, then the identity
+    ;; g_idx, then scale transposition, with shard size checks in the old
+    ;; places. C reads rows and checks shard sizes; the leaf checks each row
+    ;; it asked for before naming the next one.
+    (def- w2ga_sym_seal ((rec (slice u8)) (shd (slice u8)) (pl (slice u8)) (w (slice u8))
+                         (igi i64) (c0 i64) (nc i64) (nr i64)) -> i64
+      (let ((h i64 (bit-xor -3750763034362895579 igi)) (i i64 0))
+        (set! h (* (bit-xor h c0) 1099511628211))
+        (set! h (* (bit-xor h nc) 1099511628211))
+        (set! h (* (bit-xor h nr) 1099511628211))
+        (while (< i 256) (set! h (* (bit-xor h (load-u64 pl i)) 1099511628211)) (set! i (+ i 8)))
+        (set! i 8)
+        (while (< i 80) (set! h (* (bit-xor h (load-u64 w i)) 1099511628211)) (set! i (+ i 8)))
+        (if (>= igi 0)
+          (let ((o i64 (call-leaf w2ga_tensor rec shd igi)))
+            (set! h (* (bit-xor h o) 1099511628211))
+            (if (>= o 0)
+              (progn
+                (set! i 0)
+                (while (< i 112) (set! h (* (bit-xor h (load-u64 rec (+ o i))) 1099511628211)) (set! i (+ i 8)))
+                (set! i 0)
+                (while (< i 48)
+                  (set! h (* (bit-xor h (load-u64 shd (+ (* (load-u32 rec (+ o 12)) 48) i))) 1099511628211))
+                  (set! i (+ i 8)))))))
+        (return (if (or (= h 0) (= h -559038737)) 1 h))))
+
+    ;; Records the next phase and a row read's operands, then seals the work.
+    (def- w2ga_sym_issue ((rec (slice u8)) (shd (slice u8)) (pl (slice u8)) (w (slice u8 mut)) (igi i64) (c0 i64) (nc i64) (nr i64)
+                          (ph i64) (g i64) (op i64)) -> i64
+      (put-u64! w 8 ph)
+      (put-u64! w 16 g)
+      (put-u64! w 0 (call-leaf w2ga_sym_seal rec shd pl w igi c0 nc nr))
+      (return op))
+
+    ;; Fills the row operands from one storage plan.
+    (def- w2ga_sym_row ((pl (slice u8)) (w (slice u8 mut)) (k i64) (g i64) (what i64)) -> i64
+      (let ((o i64 (shl k 6)))
+        (put-u64! w 32 k)
+        (put-u64! w 40 (load-u64 pl (+ o 24)))
+        (put-u64! w 48 (if (= k 3) 0 g))
+        (put-u64! w 56 (if (= k 3) 0 (load-u64 pl o)))
+        (put-u64! w 64 (if (= k 3) 0 (load-u64 pl (+ o 16))))
+        (put-u64! w 72 (load-u64 pl (+ o 8)))
+        (put-u64! w 24 what)
+        (return 0)))
+))
+
+;; Symmetric row step.
+(def xa-w2ga-st-symstep ()
+  '(
+    ;; Constant-time shape check of the row plans against the slice. A plan
+    ;; whose overflow bit is set may be empty; its phase reports that error
+    ;; in the old place, and every other plan must name the rows exactly.
+    (def- w2ga_sym_plans_ok ((pl (slice u8)) (hbuf (slice u8)) (dst (slice u8))
+                             (igi i64) (c0 i64) (nc i64) (nr i64) (em i64)) -> i64
+      (if (or (< nr 8) (> nr 4294967295) (!= (bit-and nr 7) 0) (< nc 128) (> nc 4294967295)
+              (!= (bit-and nc 127) 0) (!= (bit-and c0 127) 0) (> c0 4294967295)
+              (!= (bit-and em 2) 0) (> igi 100000000))
+        (return 0))
+      (let ((ng i64 (shr nc 7)))
+        (if (or (!= (load-u64 pl 96) ng) (!= (load-u64 pl 72) (shr nr 1))
+                (!= (load-u64 pl 112) (shr nr 3)) (< (len hbuf) (shr nr 1))
+                (< (load-u64 pl 64) 0) (< (load-u64 pl 80) 0) (< (load-u64 pl 88) 0))
+          (return 0))
+        (if (and (= (bit-and em 4) 0)
+                 (or (!= (load-u64 pl 160) ng)
+                     (and (!= (load-u64 pl 136) (shl nr 1)) (!= (load-u64 pl 136) (shl nr 2)))
+                     (!= (load-u64 pl 176) nr) (< (len hbuf) (load-u64 pl 136))
+                     (!= (umulh (* nr ng) 4) 0) (< (len dst) (* (* nr ng) 4))
+                     (< (load-u64 pl 128) 0) (< (load-u64 pl 144) 0) (< (load-u64 pl 152) 0)))
+          (return 0))
+        (if (and (>= igi 0) (= (bit-and em 8) 0)
+                 (or (!= (load-u64 pl 192) 4) (!= (load-u64 pl 200) (shl nc 2))
+                     (!= (load-u64 pl 208) 0) (< (len hbuf) (shl nc 2)) (< (load-u64 pl 216) 0)))
+          (return 0))
+        (return 1)))
+
+    ;; Yields 1 for a row read, 2 for a shard size check, 0 when the rows are
+    ;; done, or a negative error id. The work starts with only the overflow
+    ;; mask in its fourth word; any other unsealed record is refused.
+    (def w2ga_as_sym_row_step ((rec (slice u8)) (shd (slice u8)) (pl (slice u8))
+                               (w (slice u8 mut)) (hbuf (slice u8)) (dst (slice u8 mut))
+                               (igi i64) (c0 i64) (nc i64) (nr i64)) -> i64
+      (if (or (slice-null? w) (< (len w) 80)) (return -60))
+      (let ((seal1 i64 (load-u64 w 0)))
+        (put-u64! w 0 -559038737)
+        (if (or (slice-null? pl) (< (len pl) 256) (< (len rec) 0) (< (len shd) 0) (< (len hbuf) 0)
+                (< (len dst) 0) (< c0 0) (< nc 0) (< nr 0)
+                (and (slice-null? hbuf) (!= (len hbuf) 0)) (and (slice-null? dst) (!= (len dst) 0)))
+          (return -60))
+      (let* ((ph i64 (load-u64 w 8)) (g i64 (load-u64 w 16)) (em i64 (load-u64 w 24))
+             (ng i64 (load-u64 pl 160)) (seal0 i64 seal1))
+        (if (= seal0 0)
+          (progn
+            (if (or (!= ph 0) (!= g 0) (< em 0) (> em 15) (!= (load-u64 w 32) 0)
+                    (!= (load-u64 w 40) 0) (!= (load-u64 w 48) 0) (!= (load-u64 w 56) 0) (!= (load-u64 w 64) 0) (!= (load-u64 w 72) 0)
+                    (= (call-leaf w2ga_sym_plans_ok pl hbuf dst igi c0 nc nr em) 0))
+              (return -60))
+            (set! ph 0))
+          (progn
+            (set! em (load-u64 w 24))
+            (if (or (!= seal0 (call-leaf w2ga_sym_seal rec shd pl w igi c0 nc nr))
+                    (< ph 0) (> ph 8) (< g 0))
+              (return -60))
+            (set! em (bit-and em 15))))
+        (if (= (call-leaf w2ga_sym_plans_ok pl hbuf dst igi c0 nc nr em) 0) (return -60))
+        (while (= 1 1)
+          (cond
+            ((= ph 0)
+             (if (>= g (load-u64 pl 96)) (set! ph 2)
+               (progn
+                 (call-leaf w2ga_sym_row pl w 1 g em)
+                 (return (call-leaf w2ga_sym_issue rec shd pl w igi c0 nc nr 1 g 1)))))
+            ((= ph 1)
+             (let ((bad i64 (call-leaf w2ga_as_check_sym_qzeros hbuf (load-u64 pl 112))))
+               (if (>= bad 0)
+                 (progn
+                   (if (> (shl (+ bad 1) 2) (len hbuf)) (return -60))
+                   (put-u64! w 32 (load-u32 hbuf (shl bad 2)))
+                   (return -1)))
+               (set! g (+ g 1)) (set! ph 0)))
+            ((= ph 2)
+             (if (< igi 0) (set! ph 5)
+               (progn
+                 (put-u64! w 32 3) (put-u64! w 24 em)
+                 (return (call-leaf w2ga_sym_issue rec shd pl w igi c0 nc nr 3 0 2)))))
+            ((= ph 3)
+             (progn
+               (if (or (= (call-leaf w2ga_as_gidx_at rec shd igi c0 nc 0) 0) (!= (bit-and em 8) 0))
+                 (return -2))
+               (call-leaf w2ga_sym_row pl w 3 0 em)
+               (return (call-leaf w2ga_sym_issue rec shd pl w igi c0 nc nr 4 0 1))))
+            ((= ph 4)
+             (progn
+               (if (!= (call-leaf w2ga_as_check_sym_gidx hbuf c0 nc) 0) (return -3))
+               (set! ph 5)))
+            ((= ph 5)
+             (progn
+               (put-u64! w 32 2) (put-u64! w 24 em)
+               (return (call-leaf w2ga_sym_issue rec shd pl w igi c0 nc nr 6 0 2))))
+            ((= ph 6)
+             (progn
+               (if (!= (bit-and em 4) 0) (return -4))
+               (set! g 0) (set! ph 7)))
+            ((= ph 7)
+             (if (>= g ng) (return 0)
+               (progn
+                 (call-leaf w2ga_sym_row pl w 2 g em)
+                 (return (call-leaf w2ga_sym_issue rec shd pl w igi c0 nc nr 8 g 1)))))
+            ((= ph 8)
+             (progn
+               (let ((rts i64 (load-u64 pl 240)) (i i64 0))
+                 (if (or (and (!= rts 0) (!= rts 7) (!= rts 8)) (and (= rts 0) (< (len hbuf) (shl nr 2)))) (return -5))
+                 (while (< i nr)
+                   (let ((bits i64 (if (= rts 7)
+                                     (call-leaf w2ga_as_f16_to_f32_bits (load-u16 hbuf (shl i 1)))
+                                     (if (= rts 8)
+                                       (call-leaf w2ga_as_bf16_to_f32_bits (load-u16 hbuf (shl i 1)))
+                                       (load-u32 hbuf (shl i 2))))))
+                     (if (>= (bit-and bits 2147483647) 2139095040) (return -5))
+                     (put-u32! dst (shl (+ (* i ng) g) 2) bits))
+                   (set! i (+ i 1))))
+               (set! g (+ g 1)) (set! ph 7)))
+            (else (return -60))))
+        (return -60))))
+
+    ;; Every projection's optional g_idx coverage, in projection order.
+    (def w2ga_as_gidx_batch ((rec (slice u8)) (shd (slice u8)) (igi (slice u8))
+                             (c0 (slice u8)) (nc (slice u8)) (np i64) (whole i64)) -> i64
+      (if (or (< np 0) (> np 8) (< (len igi) (shl np 2)) (< (len c0) (shl np 3))
+              (< (len nc) (shl np 3)) (and (> np 0) (or (slice-null? igi) (slice-null? c0) (slice-null? nc))))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i np)
+          (if (= (call-leaf w2ga_as_gidx_at rec shd (sar (shl (load-u32 igi (shl i 2)) 32) 32)
+                            (load-u64 c0 (shl i 3)) (load-u64 nc (shl i 3)) whole) 0)
+            (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+))
