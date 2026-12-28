@@ -242,8 +242,17 @@
          (fx= (jwt/jwt-encode-compact-len 864691128455135229 0 0) 1152921504606846974)
          (res/err-p (jwt/jwt-encode-compact-checked (u8-str "{\"alg\":\"none\"}") p s 4 -1 16)))))
 
+;; These checks run first. Their inputs stay in range, so a wrong limit or offset gives a wrong answer here,
+;; before a later check overflows and stops the run.
+(def- test-in-range () -> bool
+  (and (fx= (jwt/jwt-scratch-len 0) 1) (fx= (jwt/jwt-scratch-len 16777216) 16777217)
+       (fx= (jwt/jwt-scratch-len 16777217) -1) (fx= (jwt/jwt-scratch-len -1) -1)
+       ;; The longest token whose length is still a fixnum: 1152921504606846971 + 2 characters and two dots.
+       (fx= (jwt/jwt-encode-compact-len 864691128455135228 1 0) 1152921504606846975)))
+
 (def main () -> str
   (cond
+    ((not (test-in-range)) (error "jwt_checked_test: in-range values failed"))
     ((not (test-b64url)) (error "jwt_checked_test: b64url failed"))
     ((not (test-rfc7515-and-framing)) (error "jwt_checked_test: rfc7515/framing failed"))
     ((not (test-alg-and-cve)) (error "jwt_checked_test: alg/cve failed"))

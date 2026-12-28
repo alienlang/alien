@@ -290,8 +290,24 @@
          (match (pem/pem-decode-secret-checked (u8-str one) 0 (len one) 12 1 4096 4096)
            ((res/Err e) (equal e "pem: label disallowed by mask")) ((res/Ok _) nil)))))
 
+;; True when every byte of buf from i on is b.
+(def- untouched? ((buf u8-vec) (i i64) (b i64)) -> bool
+  (or (fx>= i (u8-vec-len buf)) (and (fx= (u8-vec-ref buf i) b) (untouched? buf (fx+ i 1) b))))
+
+;; These checks run first. Their inputs stay in range, so a wrong limit or offset gives a wrong answer here,
+;; before a later check overflows and stops the run.
+(def- test-in-range () -> bool
+  ;; The encoder takes 63 bytes of a longer buffer and leaves the destination alone after the END line.
+  (let ((out (pem/pem-encode-into (u8-str "CERTIFICATE") (u8-vec-make 200 7) 0 63 (u8-vec-make 400 170) 0)))
+    (and (untouched? out (pem/pem-encode-size 11 63) 170)
+         ;; A label that differs in its last letter only is another label.
+         (fx= (pem/pem-classify-label (u8-str "CERTIFICATF") 0 11) 9)
+         ;; Here the characters and their line ends overflow before the header and footer are added.
+         (fx= (pem/pem-encode-size 11 860000000000000000) -1))))
+
 (def main () -> str
   (cond
+    ((not (test-in-range)) (error "pem_checked_test: in-range values failed"))
     ((not (test-b64-and-labels)) (error "pem_checked_test: b64/labels failed"))
     ((not (test-all-13-errors)) (error "pem_checked_test: all 13 errors failed"))
     ((not (test-chain-decode-encode-overflow)) (error "pem_checked_test: chain/decode/encode/overflow failed"))
