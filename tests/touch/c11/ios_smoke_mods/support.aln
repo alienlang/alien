@@ -1,0 +1,317 @@
+;;; tests/touch/c11/ios_smoke_mods/support.aln -- Shared C-buffer, mock UIKit and host setup helpers for test_ios_smoke.aln.
+
+(module ios_smoke_mods.support
+  (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set abi-get abi-word call-member extern-abi arg-u32 no-member))
+  (export chk to-i32 xalloc xfree c-pw-finish c-pw-create c-pw-present-begin c-pw-set-i32 c-pw-set-str c-pw-bind
+          c-pw-sizeof c-pw-len c-slab-sizeof c-slab-set-snap mock-ops c-host-create-frame-cb c-mock-orig-frame
+          c-ops-create-view c-ops-set-i32 c-ops-unset c-mock-alloc c-mock-free c-mock-u32 c-mock-set-fail
+          c-mock-set-reent c-mock-reent-host c-view-i64 fx-of c-view-child c-view-prop c-view-handler
+          c-view-handler-ep view-text-eq? pres-title-eq? apply-patch finish-apply make-host boot-ambc
+          pw-list-win! pw-rm-destroy! pw-set-str! pw-present-entry!)
+
+  ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
+  ;; repeats the ones it calls, with the original signatures unchanged.
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
+  (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c c-host-load-bc "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
+  (extern-c c-host-viewport "am_ios_host_send_viewport"
+            ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sc i32)) -> i32)
+  (extern-abi r-host-create "am_ios_host_create")
+  (extern-abi r-host-create-cfg-prof "am_ios_host_create_with_config_profile")
+  (extern-abi r-apply-patch "am_ios_host_apply_patch")
+  (extern-abi r-pw-finish "am_pw_finish")
+  (extern-abi r-pw-create "am_pw_create")
+  (extern-abi r-pw-present-begin "am_pw_present_begin")
+  (extern-abi r-pw-present-entry "am_pw_present_entry")
+  (extern-c c-pw-remove-child "am_pw_remove_child" ((w c-ptr) (p u32) (c u32)) -> void)
+  (extern-c c-pw-destroy "am_pw_destroy" ((w c-ptr) (id u32)) -> void)
+  (extern-abi r-pw-set-i32 "am_pw_set_i32")
+  (extern-abi r-pw-set-str "am_pw_set_str")
+  (extern-abi r-pw-bind "am_pw_bind")
+  (extern-c c-pw-list-win "am_pw_list_window"
+            ((w c-ptr) (id u32) (lid u32) (tot u32) (fi u32) (en u32) (ih i32)
+             (ch i64) (orig i64) (rest i64) (sg u32) (js u32)) -> void)
+  (extern-c r-mock-ops "am_t_mock_ops" ((o c-ptr)) -> void)
+
+  ;; ---- Small error-string and C-buffer helpers ----
+  ;; Return empty string on pass or msg on failure.
+  (def chk ((ok bool) (msg str)) -> str (if ok "" msg))
+
+  ;; Convert an integer to signed 32-bit two's-complement range matching C (int32_t).
+  (def to-i32 ((x int)) -> i64
+    (let* ((m (mod x 4294967296))
+           (u (if (< m 0) (+ m 4294967296) m))
+           (uf (if (fixnump u) u 0)))
+      (if (fx>= uf 2147483648) (fx- uf 4294967296) uf)))
+
+  ;; Allocate a zeroed C heap buffer (full ASan redzone + Valgrind tracking).
+  (def xalloc ((n i64)) -> int !ffi (c-calloc 1 (if (fx> n 0) n 1)))
+
+  ;; Free a C heap buffer when non-null.
+  (def xfree ((p int)) -> i64 !ffi (if (not (= p 0)) (progn (c-free p) 0) 0))
+
+  ;; Copy Alien string bytes into a freshly allocated C heap buffer.
+  (def- alloc-str-bytes ((s str)) -> int !ffi
+    (let* ((n (len s))
+           (p (xalloc (if (fx> n 0) n 1))))
+      (if (and (not (= p 0)) (fx> n 0)) (ffi-write-bytes p n s) nil)
+      p))
+
+  ;; ---- Table accessors and direct calls ----
+  ;; A value cut to the narrow integer of a C signature, as the cast in the old C forwarder cut it. A value that is
+  ;; not a uint32_t is an error, as it was when the forwarder took one.
+  (def- low-8 ((v i64)) -> i64 (fxand (arg-u32 v) 255))
+
+  (def- low-16 ((v i64)) -> i64 (fxand (arg-u32 v) 65535))
+
+  ;; Patch writer calls with a narrow argument, and the writer's size and length.
+  (def c-pw-finish ((w int) (fl i64) (ve i64) (sq i64)) -> i64 !ffi (progn (r-pw-finish w (low-16 fl) ve sq) 0))
+
+  (def c-pw-create ((w int) (id i64) (k i64)) -> i64 !ffi (progn (r-pw-create w id (low-8 k)) 0))
+
+  (def c-pw-present-begin ((w int) (d i64) (tot i64)) -> i64 !ffi (progn (r-pw-present-begin w (low-8 d) tot) 0))
+
+  (def- c-pw-present-entry ((w int) (sid i64) (rid i64) (pk i64) (t int) (tl i64)) -> i64 !ffi
+    (progn (r-pw-present-entry w sid rid (low-8 pk) t (low-16 tl)) 0))
+
+  (def c-pw-set-i32 ((w int) (id i64) (prop i64) (v i64)) -> i64 !ffi (progn (r-pw-set-i32 w id (low-16 prop) v) 0))
+
+  (def c-pw-set-str ((w int) (id i64) (prop i64) (b int) (n i64)) -> i64 !ffi
+    (progn (r-pw-set-str w id (low-16 prop) b (low-16 n)) 0))
+
+  (def c-pw-bind ((w int) (id i64) (ek i64) (hid i64)) -> i64 !ffi (progn (r-pw-bind w id (low-8 ek) hid) 0))
+
+  (def c-pw-sizeof () -> i64 (abi-size "AmPw"))
+
+  (def c-pw-len ((w int)) -> i64 !ffi (abi-field "AmPw" "len" w))
+
+  (def c-slab-sizeof () -> i64 (abi-size "AmSlabConfig"))
+
+  (def c-slab-set-snap ((c int) (v i64)) -> i64 !ffi (progn (abi-set "AmSlabConfig" "tree_snapshot_bytes" c v) 0))
+
+  ;; A fresh AMUIKitOps of the mock, or 0. Callers free it once they have a host or a result, because the host
+  ;; copies the callbacks that it keeps.
+  (def mock-ops () -> int !ffi
+    (let ((o (xalloc (abi-size "AMUIKitOps")))) (if (= o 0) nil (r-mock-ops o)) o))
+
+  ;; Hosts made from the mock's callbacks. The invalid-slab checks make their calls with an ops table that they have
+  ;; already checked, because a host that is 0 there must mean the constructor refused the config.
+  (def- c-host-create ((m int)) -> int !ffi
+    (let ((o (mock-ops))) (if (= o 0) 0 (let ((h (r-host-create 0 o m))) (xfree o) h))))
+
+  (def- c-host-create-cfg-prof ((prof i64) (m int) (cfg int)) -> int !ffi
+    (let* ((prof32 (arg-u32 prof)) (o (mock-ops)))
+      (if (= o 0) 0 (let ((h (r-host-create-cfg-prof prof32 0 o m cfg))) (xfree o) h))))
+
+  (def c-host-create-frame-cb ((m int) (cb int)) -> int !ffi
+    (let ((o (mock-ops)))
+      (if (= o 0)
+        0
+        (progn (ffi-write-ptr o (abi-off "AMUIKitOps" "set_frame") cb) (let ((h (r-host-create 0 o m))) (xfree o) h)))))
+
+  ;; The mock callback at offset off of a fresh AMUIKitOps, with the buffer freed again, or 0 when there was no
+  ;; buffer. The callbacks are code, so the pointer stays good, and the observer reaches the mock's set_frame this
+  ;; way too: nothing has to remember the pointer that the host replaced.
+  (def- mock-op ((off i64)) -> int !ffi
+    (let ((o (mock-ops))) (if (= o 0) 0 (let ((f (ffi-read-ptr o off))) (xfree o) f))))
+
+  (def c-mock-orig-frame ((ctx int) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64 !ffi
+    (let ((f (mock-op (abi-off "AMUIKitOps" "set_frame"))))
+      (if (= f 0) (abi-const "AM_ERR_INVALID") (call-member "AMUIKitOps" "set_frame" f ctx id x y w h))))
+
+  (def c-ops-create-view ((m int) (id i64) (kind i64)) -> i64 !ffi
+    (let ((f (mock-op (abi-off "AMUIKitOps" "create_view"))))
+      (if (= f 0) (abi-const "AM_ERR_INVALID") (call-member "AMUIKitOps" "create_view" f m id kind))))
+
+  (def c-ops-set-i32 ((m int) (id i64) (prop i64) (val i64)) -> i64 !ffi
+    (let ((f (mock-op (abi-off "AMUIKitOps" "set_prop_i32"))))
+      (if (= f 0) (abi-const "AM_ERR_INVALID") (call-member "AMUIKitOps" "set_prop_i32" f m id (low-16 prop) val))))
+
+  (def c-ops-unset ((m int) (id i64) (prop i64)) -> i64 !ffi
+    (let ((f (mock-op (abi-off "AMUIKitOps" "unset_prop"))))
+      (if (= f 0) (abi-const "AM_ERR_INVALID") (call-member "AMUIKitOps" "unset_prop" f m id (low-16 prop)))))
+
+  ;; The C bool at p, which must be 0 or 1. Reading any other byte as a bool is what UBSan caught in the C
+  ;; forwarder, so the test rejects it itself now that Alien reads the byte.
+  (def- c-bool ((p int)) -> i64 !ffi
+    (let ((b (ffi-read-u8 p 0))) (if (fx<= b 1) b (error "iOS smoke: C bool is not 0 or 1"))))
+
+  ;; The mock itself: a zeroed AmMockUIKit, counter number id or 0, the fault and reentrancy hooks, and the host
+  ;; that the reentrancy hook names.
+  (def c-mock-alloc () -> int !ffi (xalloc (abi-size "AmMockUIKit")))
+
+  (def c-mock-free ((m int)) -> i64 !ffi (progn (c-free m) 0))
+
+  (def c-mock-u32 ((m int) (id i64)) -> i64 !ffi
+    (if (fx= id 7)
+      (c-bool (ffi-ptr-add m (abi-off "AmMockUIKit" "destroy_host_on_next_set_frame")))
+      (abi-get "AmMockUIKit" m id
+        "root_id" "mutation_calls" "live_count" "presentation_depth" "present_order" "last_insert_order" "last_frame_order"
+        "destroy_host_on_next_set_frame")))
+
+  (def c-mock-set-fail ((m int) (n i64)) -> i64 !ffi (progn (abi-set "AmMockUIKit" "fail_on_mutation_n" m n) 0))
+
+  (def c-mock-set-reent ((m int) (h int) (destroy-on-frame bool)) -> i64 !ffi
+    (abi-set "AmMockUIKit" "host_for_reentrant_destroy" m h)
+    (abi-set "AmMockUIKit" "destroy_host_on_next_set_frame" m (if destroy-on-frame 1 0))
+    0)
+
+  (def c-mock-reent-host ((m int)) -> int !ffi (abi-field "AmMockUIKit" "host_for_reentrant_destroy" m))
+
+  ;; Field number id of a mock view, or 0, with a signed 64-bit field keeping its full C value. A null view reads
+  ;; as 0 throughout, and an element past the end of a view's children, props or handlers does too.
+  (def c-view-i64 ((v int) (id i64)) -> int !ffi
+    (if (= v 0)
+      (no-member id)
+      (abi-word "AmMockView" v id
+        "node_id" "kind" "child_count" "x_q4" "y_q4" "w_q4" "h_q4" "bg_rgba" "fg_rgba" "font_size_q4" "text_len"
+        "tap_handler_id" "tap_view_epoch" "total" "first" "end" "scroll_gen" "item_h_q4" "content_h_q4" "logical_base_y_q4"
+        "window_origin_y_q4" "scroll_y_q4")))
+
+  ;; v as a fixnum, for the counts and C arguments that need one. A value that does not fit is an error, as passing
+  ;; it to the old C forwarder was.
+  (def fx-of ((v int)) -> i64 (if (fixnump v) v (error "FFI: integer out of range")))
+
+  (def- view-elem ((v int) (off i64) (i i64) (last i64)) -> int !ffi
+    (if (or (fx> (arg-u32 i) last) (= v 0)) 0 (ffi-ptr-add v (fx+ off (fx* i 4)))))
+
+  (def- view-u32 ((v int) (off i64) (i i64) (last i64)) -> i64 !ffi
+    (let ((e (view-elem v off i last))) (if (= e 0) 0 (ffi-read-u32 e 0))))
+
+  (def c-view-child ((v int) (idx i64)) -> i64 !ffi
+    (view-u32 v (abi-off "AmMockView" "children[0]") idx (fx- (abi-const "AM_MOCK_MAX_CHILDREN") 1)))
+
+  (def c-view-prop ((v int) (prop i64)) -> i64 !ffi
+    (let ((e (view-elem v (abi-off "AmMockView" "props[0]") prop (abi-const "AM_PROP_FOCUSED"))))
+      (if (= e 0) 0 (ffi-read-i32 e 0))))
+
+  (def c-view-handler ((v int) (ev i64)) -> i64 !ffi
+    (view-u32 v (abi-off "AmMockView" "handlers[0]") ev (abi-const "AM_EV_KIND_MAX_UI")))
+
+  (def c-view-handler-ep ((v int) (ev i64)) -> i64 !ffi
+    (view-u32 v (abi-off "AmMockView" "handler_epoch[0]") ev (abi-const "AM_EV_KIND_MAX_UI")))
+
+  ;; Bounded bytes at p of length n, where n is at most 1024, equal want. Empty bytes equal an empty want even
+  ;; when there is no pointer, as the old accessors reported an entry past the end.
+  (def- bytes-eq? ((p int) (n i64) (want str)) -> bool !ffi
+    (and (fx<= n 1024) (fx= n (len want)) (or (fx= n 0) (and (not (= p 0)) (equal (ffi-read-str p n) want)))))
+
+  ;; Read bounded UTF-8 text from an AmMockView after validating text_len <= 1024.
+  (def view-text-eq? ((v int) (want str)) -> bool !ffi
+    (if (= v 0)
+      nil
+      (bytes-eq? (ffi-ptr-add v (abi-off "AmMockView" "text[0]")) (abi-field "AmMockView" "text_len" v) want)))
+
+  ;; Read bounded presentation title at idx after validating title_len <= 1024.
+  (def pres-title-eq? ((m int) (idx i64) (want str)) -> bool !ffi
+    (if (fx>= (arg-u32 idx) (abi-const "AM_IOS_MAX_PRESENT_DEPTH"))
+      (bytes-eq? 0 0 want)
+      (let ((e (ffi-ptr-add m (fx* idx (abi-size "AmIosPresentation")))))
+        (bytes-eq? (abi-field "AmMockUIKit" "presentation[0].title_utf8" e)
+                   (abi-field "AmMockUIKit" "presentation[0].title_len" e) want))))
+
+  ;; Loop sys-fd-read-ptr into buf[0..cap) without trapping on EIO; returns bytes read or -1.
+  (def- fd-read-loop ((fd i64) (buf int) (off i64) (cap i64)) -> i64 (!io !ffi)
+    (if (fx>= off cap)
+      off
+      (let ((r (sys-fd-read-ptr fd (ffi-ptr-add buf off) (fx- cap off))))
+        (cond
+          ((fx< r 0) -1)
+          ((fx= r 0) off)
+          (t (fd-read-loop fd buf (fx+ off r) cap))))))
+
+  ;; Bounded single-fd O_RDONLY|O_NONBLOCK|REGONLY (384) AMBC file read into (cons buf len) or (cons 0 0).
+  (def- read-ambc-bounded ((path str) (max-b i64)) -> (pair int i64) (!io !fs !fs-ro !ffi)
+    (let ((fd (fd-open path 384 0)))
+      (if (fx< fd 0)
+        (cons 0 0)
+        (let ((fsz (fd-size fd)))
+          (if (or (fx<= fsz 0) (fx> fsz max-b))
+            (progn (fd-close fd) (cons 0 0))
+            (let ((buf (xalloc fsz))
+                  (probe (xalloc 1)))
+              (if (or (= buf 0) (= probe 0))
+                (progn (fd-close fd) (xfree probe) (xfree buf) (cons 0 0))
+                (let* ((got (fd-read-loop fd buf 0 fsz))
+                       (eof-rc (if (fx>= got 0) (sys-fd-read-ptr fd probe 1) -1))
+                       (cl-rc (fd-close fd))
+                       (_fp (xfree probe)))
+                  (if (and (fx= got fsz) (fx= eof-rc 0) (fx= cl-rc 0))
+                    (cons buf got)
+                    (progn (xfree buf) (cons 0 0)))))))))))
+
+  ;; Apply patch buffer p[0..n) with measure_env_gen gen; returns (cons rc reset-flag). The envelope is zeroed like
+  ;; the designated initializer that built it in C. It and the C bool each have an exact-size block, so a write past
+  ;; either one is a sanitizer error, as writing past the C locals was.
+  (def apply-patch ((h int) (p int) (n i64) (gen i64)) -> (pair i64 i64) !ffi
+    (let* ((n32 (arg-u32 n)) (gen32 (arg-u32 gen)) (env (xalloc (abi-size "AmPatchEnvelope")))
+           (rp (xalloc (abi-const "sizeof(bool)"))))
+      (if (or (= env 0) (= rp 0))
+        (progn (xfree rp) (xfree env) (cons -7 0))
+        (progn
+          (abi-set "AmPatchEnvelope" "patch_bytes" env p)
+          (abi-set "AmPatchEnvelope" "patch_len" env n32)
+          (abi-set "AmPatchEnvelope" "measure_env_gen" env gen32)
+          (let* ((rc (r-apply-patch h env rp)) (b (ffi-read-u8 rp 0)))
+            (xfree rp)
+            (xfree env)
+            (if (fx<= b 1) (cons rc b) (error "iOS smoke: C bool is not 0 or 1")))))))
+
+  ;; Finish AmPw w and apply its buffer to host h; returns (cons rc reset-flag).
+  (def finish-apply ((h int) (w int) (p int) (flags i64) (ep i64) (seq i64) (gen i64))
+    -> (pair i64 i64) !ffi
+    (c-pw-finish w flags ep seq)
+    (apply-patch h p (c-pw-len w) gen))
+
+  ;; Initialize mock UIKit and create a default AmIosHost, or return 0 on failure.
+  (def make-host ((m int)) -> int !ffi
+    (c-mock-init m)
+    (c-host-create m))
+
+  ;; Boot an AMBC fixture into an AmIosHost, cleaning up buf and host on any error.
+  (def boot-ambc ((m int) (path str) (profile i64) (cfg int)) -> int (!io !fs !fs-ro !ffi)
+    (let* ((rd (read-ambc-bounded path 4096))
+           (bc (car rd))
+           (n (cdr rd)))
+      (if (= bc 0)
+        0
+        (progn
+          (c-mock-init m)
+          (let ((h (if (= cfg 0) (c-host-create m) (c-host-create-cfg-prof profile m cfg))))
+            (if (= h 0)
+              (progn (xfree bc) 0)
+              (let* ((rc1 (c-host-load-bc h bc n))
+                     (_fb (xfree bc))
+                     (rc2 (if (fx= rc1 0) (c-host-viewport h (fx* 390 16) (fx* 844 16) 0 0 48) -1)))
+                (if (and (fx= rc1 0) (fx= rc2 0))
+                  h
+                  (progn (c-host-destroy h) 0)))))))))
+
+  ;; Emit a LazyList window op for node 2 (list_id 42, 10000 items, item_h 65536).
+  (def pw-list-win! ((w int) (first i64) (gen i64) (jump i64)) -> i64 !ffi
+    (let ((o (fx* first 65536)))
+      (c-pw-list-win w 2 42 10000 first (fx+ first 2) 65536 (fx* 10000 65536) o o gen jump)
+      0))
+
+  ;; Emit remove_child + destroy for child c under parent p.
+  (def pw-rm-destroy! ((w int) (p i64) (c i64)) -> i64 !ffi
+    (c-pw-remove-child w p c)
+    (c-pw-destroy w c)
+    0)
+
+  ;; Emit a string property using a temporary C buffer freed immediately.
+  (def pw-set-str! ((w int) (nid i64) (prop i64) (s str)) -> i64 !ffi
+    (let ((sb (alloc-str-bytes s)))
+      (if (= sb 0)
+        -7
+        (progn (c-pw-set-str w nid prop sb (len s)) (xfree sb) 0))))
+
+  ;; Emit a present_entry op using a temporary title buffer freed immediately.
+  (def pw-present-entry! ((w int) (sid i64) (rid i64) (pk i64) (title str)) -> i64 !ffi
+    (let ((tb (alloc-str-bytes title)))
+      (if (= tb 0)
+        -7
+        (progn (c-pw-present-entry w sid rid pk tb (len title)) (xfree tb) 0))))
+)

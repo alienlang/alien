@@ -1,0 +1,150 @@
+;;; tests/touch/unit/wave2a_mods/reader_depth.aln -- One-Reader sexpr pins and frontend depth hardening for test_wave2a_fe_bc.aln.
+
+(module wave2a_mods.reader_depth
+  (import touch.fe :as fe)
+  (import touch.fe_sexpr :as sx)
+  (import touch.fe_emit :as fem)
+  (import touch.bc_emit :as bc)
+  (import result :as res)
+  (import wave2a_mods.support)
+  (export test-sexpr-direct-pins test-fe-depth-hardening)
+
+  ;; Repeat string s n times (used for exact fe_sexpr nesting depth=128/129 boundary pins).
+  (def- rep-str ((s str) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+  ;; Canonical debug printer for SExpr (for direct One-Reader parity check vs parse-lisp).
+  (def- sexpr-dbg ((e sx/SExpr)) -> str
+    (match e
+      ((sx/SNil) "nil")
+      ((sx/SBool b) (if b "t" "false"))
+      ((sx/SInt n) (str n))
+      ((sx/SBigInt r) (cat "BIG:" r))
+      ((sx/SFloat r) (cat "FLT:" r))
+      ((sx/SStr s) (cat "\"" s "\""))
+      ((sx/SSym s) (cat "SYM:" s))
+      ((sx/SDotted) "DOTTED")
+      ((sx/SList xs) (cat "(" (sexprs-dbg xs t "") ")"))
+      ((sx/SVec xs) (cat "#(" (sexprs-dbg xs t "") ")"))))
+
+  (def- sexprs-dbg ((xs (list sx/SExpr)) (first bool) (acc str)) -> str
+    (if (null xs) acc
+      (sexprs-dbg (cdr xs) nil (cat acc (if first "" " ") (sexpr-dbg (car xs))))))
+
+  ;; Compare direct sx/parse-source-forms against builtin parse-lisp lifted via sexpr-dbg on non-float One-Reader inputs.
+  (def- lisp-to-dbg ((x any)) -> str
+    (cond
+      ((null x) "nil")
+      ((eq x t) "t")
+      ((eq x 'false) "false")
+      ((fixnump x) (str x))
+      ((stringp x) (cat "\"" x "\""))
+      ((symbolp x) (cat "SYM:" (str x)))
+      ((vecp x) (cat "#(" (lisp-vec-dbg x 0 (len x) "") ")"))
+      ((pairp x) (cat "(" (lisp-list-dbg x t "") ")"))
+      (t "OTHER")))
+
+  (def- lisp-list-dbg ((xs any) (first bool) (acc str)) -> str
+    (if (null xs) acc
+      (lisp-list-dbg (cdr xs) nil (cat acc (if first "" " ") (lisp-to-dbg (car xs))))))
+
+  (def- lisp-vec-dbg ((v any) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (lisp-vec-dbg v (fx+ i 1) n (cat acc (if (fx= i 0) "" " ") (lisp-to-dbg (at v i))))))
+
+  (def- check-one-reader-parity ((src str)) -> bool
+    (match (sx/parse-source-forms src)
+      ((res/Err _) nil)
+      ((res/Ok xs)
+       (match (res/parse-lisp-result src)
+         ((res/Err _) nil)
+         ((res/Ok raw) (equal (sexprs-dbg xs t "") (lisp-list-dbg raw t "")))))))
+
+  ;; Direct One-Reader fe_sexpr regression pins (proper-list dotted tails, |t|/|false|/|nil|, depth=128/129 O(1) stack, parse-lisp parity).
+  (def test-sexpr-direct-pins () -> i64 !io
+    (let* ((d128 (cat (rep-str "(" 128 "") (rep-str ")" 128 "")))
+           (d129 (cat (rep-str "(" 129 "") (rep-str ")" 129 "")))
+           (v128 (cat (rep-str "#(" 128 "") "1" (rep-str ")" 128 "")))
+           (q128 (cat (rep-str "'" 128 "") "x"))
+           (q129 (cat (rep-str "'" 129 "") "x"))
+           (r128 (sx/parse-source-forms d128))
+           (r129 (sx/parse-source-forms d129))
+           (rv128 (sx/parse-source-forms v128))
+           (rq128 (sx/parse-source-forms q128))
+           (rq129 (sx/parse-source-forms q129))
+           (rdot1 (sx/parse-source-forms "(a . nil)"))
+           (rdot2 (sx/parse-source-forms "(a . (b c))"))
+           (rdot3 (sx/parse-source-forms "(a . b)"))
+           (rpipe (sx/parse-source-forms "(|t| |false| |nil|)"))
+           (literal-prefix (rep-str "abcdefg" 8 ""))
+           (literal-src (cat "\"" literal-prefix (bytes-byte 0) "\\t\\\"\""))
+           (truncated (sx/parse-source-forms (cat "\"" literal-prefix "\\")))
+           (p-src (cat ";; comment line\n(Foo Bar |Baz| |t| |false| |nil| +5 -5 0 42 \"a\\nb\\t\\\"\\\\\" 'q #(1 2 ()) (x . nil) (x . (y z)))\n")))
+      (+ (check "fe-sexpr-depth-128-ok" (match r128 ((res/Ok _) t) (_ nil)))
+         (+ (check "fe-sexpr-depth-129-err" (match r129 ((res/Err _) t) (_ nil)))
+            (+ (check "fe-sexpr-vec-and-quote-depth-128-o1-stack"
+                 (and (match rv128 ((res/Ok _) t) (_ nil))
+                      (match rq128 ((res/Ok _) t) (_ nil))
+                      (match rq129 ((res/Err _) t) (_ nil))))
+               (+ (check "fe-sexpr-dotted-nil-proper"
+                    (match rdot1 ((res/Ok (cons (sx/SList (cons (sx/SSym "a") nil)) nil)) t) (_ nil)))
+                  (+ (check "fe-sexpr-dotted-list-proper"
+                       (match rdot2 ((res/Ok (cons (sx/SList (cons (sx/SSym "a") (cons (sx/SSym "b") (cons (sx/SSym "c") nil)))) nil)) t) (_ nil)))
+                     (+ (check "fe-sexpr-dotted-improper"
+                          (match rdot3 ((res/Ok (cons (sx/SDotted) nil)) t) (_ nil)))
+                        (+ (check "fe-sexpr-pipe-bool-nil"
+                             (match rpipe ((res/Ok (cons (sx/SList (cons (sx/SBool t) (cons (sx/SBool nil) (cons (sx/SSym "nil") nil)))) nil)) t) (_ nil)))
+                           (+ (check "fe-sexpr-parse-lisp-parity" (check-one-reader-parity p-src))
+                              (+ (check "fe-sexpr-literal-scan-and-emit"
+                                   (match (sx/parse-source-forms literal-src)
+                                     ((res/Ok (cons (sx/SStr v) nil))
+                                      (and (equal v (cat literal-prefix (bytes-byte 0) "\t\""))
+                                           (equal (sx/escape-str-loop v 0 (len v) nil) literal-src)))
+                                     (_ nil)))
+                                 (check "fe-sexpr-truncated-literal-escape"
+                                   (match truncated
+                                     ((res/Err msg) (equal msg "unterminated escape in string literal"))
+                                     (_ nil))))))))))))))
+
+  ;; Wrap inner string with d layers of pre and suf in O(1) stack.
+  (def- wrap-nested ((d i64) (pre str) (suf str) (acc str)) -> str
+    (if (fx<= d 0) acc (wrap-nested (fx- d 1) pre suf (cat pre acc suf))))
+
+  ;; Regressions: flat ->> chains, variadic +/str-cat/list, huge cond clauses, and depth-115 O(1)-stack compile/emit.
+  (def test-fe-depth-hardening () -> i64 !io
+    (let* ((tail "\n(def update (s e) s)\n(def view (s) (v-text 1 (default-style) \"hi\"))\n")
+           (src-thr (cat "(def init () (->> 0" (rep-str " (+ 1)" 200 "") "))" tail))
+           (src-add (cat "(def init () (+" (rep-str " 1" 200 "") "))" tail))
+           (src-cat (cat "(def init () (str-cat" (rep-str " \"a\"" 200 "") "))" tail))
+           (src-lst (cat "(def init () (list" (rep-str " 1" 200 "") "))" tail))
+           (src-cnd (cat "(def init () (cond" (rep-str " ((= 1 2) 0)" 200 "") " (t 1)))" tail))
+           (src-d115-add (cat "(struct State (v i64))\n(def- bump ((x i64)) -> i64 " (wrap-nested 115 "(+ 1 " ")" "x")
+                              ")\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) -> State (make-State (bump (State-v s))))\n"
+                              "(def view ((s State)) -> VNode (v-text 1 (default-style) \"ok\"))"))
+           (src-d115-if (cat "(struct State (v i64))\n(def- bump ((x i64)) -> i64 " (wrap-nested 115 "(if t " " 0)" "x")
+                             ")\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) -> State (make-State (bump (State-v s))))\n"
+                             "(def view ((s State)) -> VNode (v-text 1 (default-style) \"ok\"))"))
+           (src-ty100 (cat "(struct State (v i64))\n(def- idt ((x " (wrap-nested 100 "(list " ")" "i64") ")) -> i64 0)\n"
+                           "(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) -> State s)\n"
+                           "(def view ((s State)) -> VNode (v-text 1 (default-style) \"ok\"))"))
+           (r-d115-add (fe/fe-compile src-d115-add))
+           (r-d115-if (fe/fe-compile src-d115-if))
+           (r-ty100 (fe/fe-compile src-ty100)))
+      (+ (check "fe-thread-last-200-rejected" (fe/fe-err? (fe/fe-compile src-thr)))
+         (+ (check "bc-variadic-plus-200-rejected" (bc/bc-err? (bc/bc-compile-src src-add)))
+            (+ (check "bc-variadic-strcat-200-rejected" (bc/bc-err? (bc/bc-compile-src src-cat)))
+               (+ (check "bc-variadic-list-200-rejected" (bc/bc-err? (bc/bc-compile-src src-lst)))
+                  (+ (check "bc-cond-200-rejected" (bc/bc-err? (bc/bc-compile-src src-cnd)))
+                     (+ (check "fe-emit-bc-depth-115-add-o1-stack"
+                          (match r-d115-add
+                            ((fe/FeOk m) (and (fx> (len (fem/fe-emit-native-alien m)) 100) (bc/bc-err? (bc/bc-compile-src src-d115-add))))
+                            ((fe/FeErr _ _) nil)))
+                        (+ (check "fe-emit-bc-depth-115-if-o1-stack"
+                             (match r-d115-if
+                               ((fe/FeOk m)
+                                (let ((em (fem/fe-emit-native-alien m)))
+                                  (and (fx> (len em) 100) (fe/fe-ok? (fe/fe-compile em)) (bc/bc-ok? (bc/bc-compile-src src-d115-if)))))
+                               ((fe/FeErr _ _) nil)))
+                           (check "fe-parse-type-depth-100-o1-stack"
+                             (match r-ty100 ((fe/FeOk m) (fx> (len (fem/fe-emit-native-alien m)) 100)) ((fe/FeErr _ _) nil))))))))))))
+)
