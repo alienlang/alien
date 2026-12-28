@@ -23,7 +23,9 @@
   (import image_ops :as ops)
   (import media_geom :as mg)
   (import jpeg_idct :as idct)
+  (import jpeg_color_prog :as jcpp)
   (import jpeg_color :as jcol)
+  (import jpeg_color_r5 :as jcr5)
 
   ;; Output of a multi-component baseline scan: next offset, pending marker byte, and updated 4 packed i32-vec planes.
   (struct BaseScanOut (pos i64) (marker i64) (planes (vec i32-vec)))
@@ -1249,10 +1251,10 @@
   ;; Offset of the next marker that ends a scan in data[pos..n), or n: passes stuffing, fill bytes, restart markers and TEM. Returns -3 instead of
   ;; reading past lim, the last offset that the work left can pay for, or more than rw fill bytes.
   (def scan-stop ((data str) (pos i64) (n i64) (lim i64) (rw i64)) -> i64
-    (let* ((stop (if (fx< lim n) (fx+ lim 1) n)) (ff (jcol/find-ff-in data pos stop)))
+    (let* ((stop (if (fx< lim n) (fx+ lim 1) n)) (ff (jcpp/find-ff-in data pos stop)))
       (if (fx< ff 0)
         (if (fx<= n lim) n -3)
-        (let* ((far (jcol/prog-budget-end n ff rw)) (q (scan-skip-ff data ff far)))
+        (let* ((far (jcpp/prog-budget-end n ff rw)) (q (scan-skip-ff data ff far)))
           (cond
             ((fx>= q far) (if (and (fx= far n) (fx<= n lim)) n -3))
             ((or (fx<= (byte data q) 1) (and (fx>= (byte data q) 208) (fx<= (byte data q) 215)))
@@ -1267,7 +1269,7 @@
   (def index-scan ((ctx ScanCtx) (n i64) (end i64) (keep bool) (rw i64)) -> (values i64 i64)
     (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (data (scanctx-data ctx)) (ss (scanctx-ss ctx)) (se (scanctx-se ctx)) (ah (scanctx-ah ctx))
            (dri (scanctx-dri ctx)) (lone (fx* (i64-vec-ref (scanctx-comp-cbw ctx) ci) (i64-vec-ref (scanctx-comp-cbh ctx) ci))))
-      (if (not keep) (jcol/prog-skip-ac-count data n end dri rw lone)
+      (if (not keep) (jcpp/prog-skip-ac-count data n end dri rw lone)
         (let* ((rows (scanctx-mcu-rows ctx)) (blks (if (fx= (scanctx-ns ctx) 1) lone (fx* (fx* (scanctx-mcu-cols ctx) rows) (scan-mcu-blocks ctx 0 0))))
                (per-blk (cond ((fx= ss 0) 8) ((fx= ah 0) 4) (t (fx+ 8 (fxshr (fx* 3 (fx- se ss)) 2)))))
                (per-byte (cond ((fx= ss 0) 8) ((fx= ah 0) 40) (t 32))) (left (fx- rw (fx+ (fx* 128 rows) (fx* blks per-blk)))))
@@ -1304,7 +1306,7 @@
                                   (scanctx-comp-h x) (scanctx-comp-v x) (scanctx-comp-qt x) (scanctx-comp-bw x) (scanctx-comp-cbw x) (scanctx-comp-cbh x)
                                   (scanctx-mcu-cols x) (scanctx-mcu-rows x) (scanctx-dri x) (scanctx-ss x) (scanctx-se x) (scanctx-ah x) (scanctx-al x)
                                   none (if dc1 (dc-tabs-read x 0 none) none) (vec a a a a))
-                    (cond ((not ac) (u8-vec-make 0 0)) ((null own) (jcol/prog-ac-r5-table a)) (t (rowscan-htab (car own)))))))
+                    (cond ((not ac) (u8-vec-make 0 0)) ((null own) (jcr5/prog-ac-r5-table a)) (t (rowscan-htab (car own)))))))
 
   ;; First block row of component ci in a one-MCU-row buffer that holds the components in order. Needs 1x1 chroma.
   (def prog-first-row ((hs i64-vec) (vs i64-vec) (ci i64)) -> i64
@@ -1541,7 +1543,7 @@
   (def- ac-u8-native! ((ctx ScanCtx) (pos i64) (coef !u8-vec)) -> !u8-vec
     (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (cw (i64-vec-ref (scanctx-comp-cbw ctx) ci))
            (data (scanctx-data ctx)))
-      (jcol/prog-ac-r5-scan data (len data) pos
+      (jcr5/prog-ac-r5-scan data (len data) pos
         (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) 0))
         (scanctx-ss ctx) (scanctx-se ctx) (scanctx-ah ctx) (scanctx-al ctx) (scanctx-dri ctx)
         (i64-vec-ref (scanctx-comp-bw ctx) ci) cw
@@ -1572,7 +1574,7 @@
   (def decode-prog-ac-u8 ((ctx ScanCtx) (pos i64) (coef !u8-vec) (bounded bool)) -> !u8-vec
     (cond ((not (ac-u8-valid? ctx pos coef)) (ac-u8-invalid! coef))
       ((and (not bounded) (fx= (scanctx-end ctx) (len (scanctx-data ctx)))) (ac-u8-native! ctx pos coef))
-      ((and (fx= (scanctx-end ctx) (len (scanctx-data ctx))) (jcol/prog-idct-r5-hw-ok?))
+      ((and (fx= (scanctx-end ctx) (len (scanctx-data ctx))) (jcr5/prog-idct-r5-hw-ok?))
        (let* ((n (len coef))
               ((tmp !u8-vec) (u8-vec-copy (u8-vec-make n 0) 0 coef 0 n))
               ((out !u8-vec) (ac-u8-native! ctx pos tmp)))
@@ -1702,7 +1704,7 @@
            (tot (fx* h drow))
            (mode (jcol/pick-color-mode nf cs geom))
            (r5 (if (and (fx= nf 3) (fx= mode 2) (fx<= tot (ops/max-u8-vec-bytes)))
-                 (jcol/prog-render-420-r5-i32 w h (vec-ref coefs 0) (vec-ref coefs 1) (vec-ref coefs 2)
+                 (jcr5/prog-render-420-r5-i32 w h (vec-ref coefs 0) (vec-ref coefs 1) (vec-ref coefs 2)
                                               (vec-ref qts 0) (vec-ref qts 1) (vec-ref qts 2)
                                               (i64-vec-ref comp-bw 0) (i64-vec-ref comp-bh 0)
                                               (i64-vec-ref comp-bw 1) (i64-vec-ref comp-bh 1))
@@ -1737,13 +1739,13 @@
   ;; Consumes boundary restart marker under st[4] work budget by clamping scan end via prog-budget-end.
   (def- consume-rst-work ((data str) (end i64) (rst-idx i64) (st !i64-vec)) -> !i64-vec
     (let* ((pos0 (i64-vec-ref st 0)) (rw0 (i64-vec-ref st 4))
-           (end-lim (jcol/prog-budget-end end pos0 rw0)))
+           (end-lim (jcpp/prog-budget-end end pos0 rw0)))
       (finish-budget-step (consume-rst-st data end-lim rst-idx st) pos0 rw0 end-lim end)))
 
   ;; Decodes one work-budgeted baseline 8x8 block by clamping scan end via prog-budget-end.
   (def- row-decode-blk ((bd BlkDec) (ci i64) (st !i64-vec)) -> !i64-vec
     (let* ((real-end (blkdec-end bd)) (pos0 (i64-vec-ref st 0)) (rw0 (i64-vec-ref st 4))
-           (end-lim (jcol/prog-budget-end real-end pos0 rw0)))
+           (end-lim (jcpp/prog-budget-end real-end pos0 rw0)))
       (finish-budget-step (base-decode-blk-lim bd end-lim ci st) pos0 rw0 end-lim real-end)))
 
   ;; Sums blocks-per-MCU across all ns scan components (1 for non-interleaved ns=1).
