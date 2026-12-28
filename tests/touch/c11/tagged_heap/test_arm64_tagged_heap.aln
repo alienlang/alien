@@ -2,7 +2,8 @@
 ;;; Android 11 and later give every heap address on arm64 the top byte 0xb4, so an address is negative as a signed number. A
 ;;; leaf that takes a negative address or value for an error, or an address parameter that must fit a checked i64, breaks
 ;;; only there. This test links tagged_driver.aln with every leaf and C file of ext/touch/core on such a heap and runs it:
-;;; - on the host, always. x86-64 has no Top Byte Ignore for these addresses, so tests/game/android_tbi_s.aln emulates it.
+;;; - on the host, on Linux x86-64 or arm64 with a C compiler (macOS and other hosts print a named [SKIP]). x86-64 has no
+;;;   Top Byte Ignore for these addresses, so tests/game/android_tbi_s.aln emulates it.
 ;;; - as a static AArch64 program at -O2 and -Os under qemu-aarch64, which ignores the top byte as the hardware does. A
 ;;;   missing qemu-aarch64, clang or ld.lld is a named skip.
 ;;; Each planted fault adds a sign check to a copy of one leaf. The case that reaches the leaf must then pass on plain
@@ -37,10 +38,34 @@
         ((keep? (car names)) (cons (cat dir (car names)) (map-paths dir keep? (cdr names))))
         (t (map-paths dir keep? (cdr names)))))
 
+;; Every file beneath dir (recursively), in sorted order.
+(def- walk-dir ((dir str)) -> (list str) !fs-ro
+  (walk-entries dir (s/sort-strings (sys-readdir dir))))
+(def- walk-entries ((dir str) (names (list str))) -> (list str) !fs-ro
+  (if (null names) nil
+    (let ((name (car names)) (rest (walk-entries dir (cdr names))))
+      (if (or (equal name ".") (equal name "..")) rest
+        (let ((path (cat dir name)))
+          (if (sh/dir-p path) (append (walk-dir (cat path "/")) rest) (cons path rest)))))))
+
+;; True iff x is in xs.
+(def- mem-str ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (mem-str x (cdr xs)))))
+
+;; Fail loudly if ext/touch/core/ holds any non-header file outside the discovered leaves and C files (including subfolders).
+(def- verify-core-inventory ((inv (list str)) (core-leaves (list str)) (core-c (list str))) -> i64
+  (cond ((null inv) 0)
+        ((or (s/ends-with (car inv) ".h") (mem-str (car inv) core-leaves) (mem-str (car inv) core-c))
+         (verify-core-inventory (cdr inv) core-leaves core-c))
+        (t (error (cat "ext/touch/core/ inventory mismatch: unaccounted file " (car inv))))))
+
 ;; Every leaf that the core links. A new one joins without an edit here.
 (def- leaves () -> (list str) !fs-ro
-  (append (files "ext/touch/core/" (lambda ((n str)) -> bool (or (s/ends-with n ".als") (s/ends-with n "_leaf_s.aln"))))
-          (files "lib/touch/" (lambda ((n str)) -> bool (and (s/starts-with n "am_core_") (s/ends-with n "_leaf_s.aln"))))))
+  (let* ((core (files "ext/touch/core/" (lambda ((n str)) -> bool (or (s/ends-with n ".als") (s/ends-with n "_leaf_s.aln")))))
+         (cs (c-files))
+         (_ (verify-core-inventory (walk-dir "ext/touch/core/") core cs)))
+    (append core
+            (files "lib/touch/" (lambda ((n str)) -> bool (and (s/starts-with n "am_core_") (s/ends-with n "_leaf_s.aln")))))))
 
 ;; Every C file of the core.
 (def- c-files () -> (list str) !fs-ro
@@ -149,22 +174,33 @@
          (list (leaf "tests/game/android_tbi_s.aln" (cat root "/tbi.o") arch "-O2"
                      (list "--allow-static-mut" "--allow-syscall" "--trap-mode" "inline" "--verify-ir"))))))
 
-;; The AArch64 leg without a C library. am_runtime.c includes stdlib.h for calloc and free only, so an empty file and the
-;; compiler's own declarations replace it. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
+;; The AArch64 leg without a C library. am_runtime.c includes stdlib.h for calloc and free only, and passes free by address,
+;; so a file with just those two declarations replaces it. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
 ;; a64_process.als, which gives null, says that there are none.
 (def- a64-leg ((root str) (opt str) (clang (list str)) (ld str) (qemu str)) -> leg (!fs !exec !try)
-  (let ((inc (cat root "/include")))
+  (let ((inc (cat root "/include")) (csrc (cat root "/a64_calloc.als")))
     (if (not (sh/mkdir-p inc)) (error (cat "cannot create " inc)) nil)
-    (write-file (cat inc "/stdlib.h") "")
+    (write-file (cat inc "/stdlib.h") "void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
+void free(void *);
+")
+    (write-file csrc
+      (cat "(def calloc ((n u64) (size u64)) -> i64
+"
+           "  (if (!= (umulh n size) 0) (return 0))
+"
+           "  (let ((p i64 (linux-syscall 222 0 (* n size) 3 34 -1 0)))
+"
+           "    (return (if (and (< p 0) (> p -4096)) 0 p))))
+"))
     (vec (cat "aarch64 qemu-aarch64 " opt) "aarch64" opt
          (append clang (list "--target=aarch64-linux-gnu" "-std=c11" "-ffreestanding" "-fno-builtin" "-mno-outline-atomics"
-                             "-ffunction-sections" "-Wall" "-Wextra" "-Werror" "-isystem" inc "-DAM_HOST_ALLOC"
-                             "-Dcalloc=__builtin_calloc" "-Dfree=__builtin_free" "-Iext/touch/core"))
+                             "-ffunction-sections" "-Wall" "-Wextra" "-Werror" "-isystem" inc "-DAM_HOST_ALLOC" "-Iext/touch/core"))
          (append (list ld "-static" "--gc-sections" "-e" "main" "--defsym=memset=hx_fill" "--defsym=memcmp=hx_compare"
                        "--defsym=dlsym=getenv" "--defsym=sigaction=getenv") (wraps ""))
          (list qemu)
          (list (leaf "tests/touch/leaf_s/pure_drivers/native/a64_process.als" (cat root "/process.o") "aarch64" "-O2"
                      (list "--allow-syscall" "--verify-ir"))
+               (leaf csrc (cat root "/calloc.o") "aarch64" "-O2" (list "--allow-syscall" "--verify-ir"))
                (leaf "tests/ml_mobile/harness/rt_freestanding_mem.aln" (cat root "/mem.o") "aarch64" "-O2" (list "--verify-ir"))))))
 
 ;; The ld.lld that the shell finds, as leaf_obj_audit.aln looks up its tools, or nil.

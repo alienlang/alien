@@ -3,34 +3,40 @@
 ;;; from a zeroed pool that the driver supplies. A tag of 0 gives the same heap without the top byte, for comparison.
 ;;; tests/game/android_tagged_heap.aln wraps libc for hosted programs; this heap needs no libc and no Alien runtime.
 
-(static-i64 pool 0)   ; address of the pool, or 0 before the first tagged_heap_open
-(static-i64 room 0)   ; its size
-(static-i64 used 0)   ; bytes given out
-(static-i64 tag 0)    ; the top byte of every block address, in place
-(static-i64 live 0)   ; blocks given out and not freed
+(static-i64 pool 0)      ; address of the pool, or 0 before the first tagged_heap_open
+(static-i64 room 0)      ; its size
+(static-i64 used 0)      ; bytes given out
+(static-i64 tag 0)       ; the top byte of every block address, in place
+(static-i64 live 0)      ; blocks given out and not freed
+(static-i64 bad_frees 0) ; double-free or corrupt-header events seen by tagged_free
 
+;; 16-byte block header layout: word 0 holds the requested size, word 1 holds the state magic.
 ;; Start an empty heap on n zeroed bytes at base, which is 16-byte aligned. The first 256 bytes are the test counters.
 (def tagged_heap_open ((base i64) (n i64) (top i64)) -> i64
-  (static-set! pool base) (static-set! room n) (static-set! used 256) (static-set! live 0)
+  (static-set! pool base) (static-set! room n) (static-set! used 256) (static-set! live 0) (static-set! bad_frees 0)
   (static-set! tag (shl top 56))
   (return 0))
 
 ;; Blocks that were not freed through the pointer the heap gave out.
 (def tagged_heap_live () -> i64 (return (static-get live)))
 
+;; Double-free or corrupt-header events rejected by tagged_free.
+(def tagged_heap_bad_frees () -> i64 (return (static-get bad_frees)))
+
 ;; Typed pointers to two addresses.
 (def- bytes-at ((a i64) (b i64)) -> (values (ptr u8 mut) (ptr u8)) (return (values a b)))
 (def- word-at ((a i64)) -> (values (ptr u64 mut) i64) (return (values a 0)))
 
-;; malloc. The pool never reuses a block, so this one is zeroed too. The 16 bytes before it hold its size. A full pool
-;; gives null.
+;; malloc. The pool never reuses a block, so this one is zeroed too. The 16 bytes before it hold its size and live magic.
+;; A full pool gives null.
 (def tagged_malloc ((n i64)) -> i64
   (let ((at i64 (static-get used)) (size i64 (bit-and (+ n 31) -16)))
     (if (or (u> n (static-get room)) (u> size (- (static-get room) at))) (return 0))
     (static-set! used (+ at size))
     (static-set! live (+ (static-get live) 1))
     (let-mv ((head (ptr u64 mut)) (none i64)) (call-leaf word-at (+ (static-get pool) at))
-      (ptr-put-u64! head 0 n))
+      (ptr-put-u64! head 0 n)
+      (ptr-put-u64! head 1 0x414c495645424c4b))
     (return (bit-or (+ (+ (static-get pool) at) 16) (static-get tag)))))
 
 ;; calloc.
@@ -38,17 +44,26 @@
   (if (!= (umulh n size) 0) (return 0))
   (return (call-leaf tagged_malloc (* n size))))
 
-;; free. A pointer that lost its tag, or that the pool never held, stays in the live count.
+;; free. A pointer that lost its tag or that the pool never held stays in the live count. A double-free or corrupt header
+;; increments bad_frees, leaves live unchanged and returns -1 so it cannot hide a leak.
 (def tagged_free ((p i64)) -> i64
-  (if (u< (- (bit-xor p (static-get tag)) (static-get pool)) (static-get used))
-    (static-set! live (- (static-get live) 1)))
+  (if (= p 0) (return 0))
+  (let* ((raw i64 (bit-xor p (static-get tag))) (off i64 (- raw (static-get pool))))
+    (if (and (u>= off 272) (u< off (static-get used)) (= (bit-and off 15) 0))
+      (let-mv ((head (ptr u64 mut)) (none i64)) (call-leaf word-at (- raw 16))
+        (if (!= (ptr-load-u64 head 1) 0x414c495645424c4b)
+          (progn
+            (static-set! bad_frees (+ (static-get bad_frees) 1))
+            (return -1)))
+        (ptr-put-u64! head 1 0x4652454544424c4b)
+        (static-set! live (- (static-get live) 1)))))
   (return 0))
 
 ;; realloc, which always moves the block.
 (def tagged_realloc ((p i64) (n i64)) -> i64
   (let ((q i64 (call-leaf tagged_malloc n)))
     (if (or (= p 0) (= q 0)) (return q))
-    (let-mv ((head (ptr u64 mut)) (none i64)) (call-leaf word-at (- p 16))
+    (let-mv ((head (ptr u64 mut)) (none i64)) (call-leaf word-at (- (bit-xor p (static-get tag)) 16))
       (let-mv ((d (ptr u8 mut)) (s (ptr u8))) (call-leaf bytes-at q p)
         (let ((i i64 0) (old i64 (ptr-load-u64 head 0)))
           (while (and (< i old) (< i n)) (ptr-put-u8! d i (ptr-load-u8 s i)) (set! i (+ i 1))))))
