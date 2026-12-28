@@ -227,12 +227,14 @@
               (k2 (if (fx= v 1) (xcl-avk rt2) rt2))
               (ks (xav-append-fast keys (if (and (fx= v 0) (fx= rt2 31)) nil (list k2)))))
          (cond
+           ((and ld (fx= rt rt2))
+            (xcl-bad 4 "pair load with equal target registers"))
            ((and (fx= v 0) (fx= o2 2) (or (and (fx= m 3) (not ld)) (and (fx= m 1) ld)) (fx= rn 31))
             (vec-set (vec-set (xcl-ins 4 22 (if ld ks nil) (if ld nil ks) (vec rn -1 0 16 (if ld 1 2) 1) -1 "ldp/stp-wb")
                        9 (fx* (xcl-asx (xcl-ab w 15 7) 7) wd))
               10 (vec rt rt2)))
            ;; Op 25, `ldp qt, qt2, [xn], #imm`: the plain pair load at [xn], then xn := xn + imm.
-           ((and (fx= v 1) (fx= o2 2) (fx= m 1) ld (not (fx= rn 31)) (not (fx= rt rt2)))
+           ((and (fx= v 1) (fx= o2 2) (fx= m 1) ld (not (fx= rn 31)))
             (vec-set (xcl-ins 4 25 (cons rn ks) (list rn) nil -1 "ldp-post q (writeback)")
               10 (list (xcl-ins 4 0 ks nil (vec rn -1 0 32 1 1) -1 "ldp/stp")
                        (vec-set (xcl-ins 4 11 (list rn) (list rn) nil -1 "add") 9 (fx* (xcl-asx (xcl-ab w 15 7) 7) 16)))))
@@ -457,7 +459,7 @@
     (list "aarch64" "2004c2ad c0035fd6" nil "unmodeled load/store pair (writeback)")
     (list "aarch64" "200482ac c0035fd6" nil "unmodeled load/store pair (writeback)")
     (list "aarch64" "220cc1a8 c0035fd6" nil "unmodeled load/store pair (writeback)")
-    (list "aarch64" "2000c2ac c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "2000c2ac c0035fd6" nil "pair load with equal target registers")
     (list "aarch64" "ff8300d1 e007c1ac 00e4006f 01e4006f c0035fd6" nil "unmodeled load/store pair (writeback)")
     (list "aarch64" "2004c26c c0035fd6" nil "unmodeled load/store pair (writeback)")
     ;; The load comes before the base update: the first 32 bytes of the frame are read, which hold a secret here and fit alone.

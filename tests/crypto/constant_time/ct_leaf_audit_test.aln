@@ -170,7 +170,7 @@
     (list "x64 unzeroized stack round-key slot" "4883ec10 f30f6f07 f30f7f0424 660fefc0 4883c410 c3" "F" "stack cells hold secret")
     (list "x64 zeroized stack round-key slot" "4883ec10 f30f6f07 f30f7f0424 660fefc0 f30f7f0424 4883c410 c3" "P" "")
     (list "x64 lea rsp teardown at entry_sp passes" "4883ec10 488d642410 c3" "P" "")
-    (list "x64 lea rbp at entry_sp passes" "488d2c24 c3" "P" "")
+    (list "x64 lea rbp at entry_sp with rbp restored passes" "55 488d6c2408 5d c3" "P" "")
     (list "x64 legacy pxor leaves ymm upper half" "c5fe6f07 660fefc0 c3" "F" "ymm0.hi")
     (list "x64 vzeroupper + pxor wipes ymm" "c5fe6f07 c5f877 660fefc0 c3" "P" "")
     (list "x64 vpxor zero idiom" "c5fe6f07 c5fdefc0 c3" "P" "")
@@ -184,7 +184,7 @@
     (list "x64 falls off the end" "90" "F" "falls off the end")
     (list "x64 unbalanced stack" "4883ec08 c3" "F" "unbalanced stack pointer")
     (list "x64 byte mov keeps the secret upper bits" "488b07 b005 4885c0 7400 c3" "F" "conditional branch on secret data")
-    (list "x64 public loop and cmov" "31c9 488b07 4885c0 480f45d8 4883c101 4883f910 72ec 31c0 c3" "P" "")
+    (list "x64 public loop and cmov" "31c9 488b07 4885c0 480f45d0 4883c101 4883f910 72ec 31c0 c3" "P" "")
     (list "x64 xor al,al keeps the secret upper bits" "488b07 30c0 4885c0 7400 c3" "F" "conditional branch on secret data")
     (list "x64 xor ah,ah keeps the secret upper bits" "488b07 30e4 4885c0 7400 c3" "F" "conditional branch on secret data")
     (list "x64 xor ax,ax keeps the secret upper bits" "488b07 6631c0 4885c0 7400 c3" "F" "conditional branch on secret data")
@@ -319,7 +319,7 @@
           "F" "slow shim returned without calling rt_lib_enter/rt_lib_attach_tc" "xa_lf_slow_alien_sha256")
     (list "x64 S3 clobbered callee-saved rbx on entry fallthrough rejected"
           "31db"
-          "F" "callee-saved/link register not preserved at shim exit" "alien_sha256")
+          "F" "callee-saved/link register not preserved" "alien_sha256")
     (list "x64 S4 unbounded stack read [rsp+rdi] in fast shim rejected"
           "488b043c c3"
           "F" "stack load at unbounded or unproved offset" "xa_lf_fast_alien_sha256")
@@ -512,10 +512,10 @@
           "F" "fast AEAD shim returned without calling paired rt_zc_* kernel" "xa_lf_fast_alien_aes128_gcm_open")
     (list "a64 S3 clobbered link x30 on entry fallthrough rejected"
           "1e0080d2"
-          "F" "callee-saved/link register not preserved at shim exit" "alien_sha256")
+          "F" "callee-saved/link register not preserved" "alien_sha256")
     (list "a64 S3 clobbered callee-saved x19 on entry fallthrough rejected"
           "130080d2"
-          "F" "callee-saved/link register not preserved at shim exit" "alien_sha256")
+          "F" "callee-saved/link register not preserved" "alien_sha256")
     ;; Seal Round-2 AArch64 hardening regressions (pk8 write-set/x29, ldp bounds/CATCH_REC, stlxr, exits).
     (list "a64 R2 pk8 entry writing caller-saved x19 rejected"
           "130080d2 c0035fd6"
@@ -712,6 +712,138 @@
           "011c40f9 200080d2 c0035fd6" "F" "ChaCha20 xor ctx load out of 56B bounds" "rt_aead_chacha20_xor_hw")
     (list "a64 cc20-xor leaf valid outp store + scrub + ret 1 passes"
           "011440f9 021040b9 220000b9 e1031faa e2031faa 1f0000f1 200080d2 c0035fd6" "P" "" "rt_aead_chacha20_xor_hw")))
+
+;; Synthetic x86-64 callee-saved preservation cases: writing rbx/rbp/r12..r15 without an exact frame restore
+;; (push/pop) fails closed, while the properly restored twins pass. Every needle names the exact restore check.
+(def- x64-cs-cases () -> (list (list str))
+  (list
+    (list "x64 callee-saved rbx secret no restore rejected"
+          "488b1f c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved rbx public no restore rejected"
+          "31db c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved r12 secret no restore rejected"
+          "4c8b27 c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved r12 public no restore rejected"
+          "4531e4 c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved rbp public no restore rejected"
+          "31ed c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved rbx secret with push/pop restored passes"
+          "53 488b1f 5b 31c0 c3" "P" "")
+    (list "x64 callee-saved r12 secret with push/pop restored passes"
+          "4154 4c8b27 415c 31c0 c3" "P" "")
+    (list "x64 callee-saved rbx public with push/pop restored passes"
+          "53 31db 5b c3" "P" "")
+    (list "x64 callee-saved rbp public with push/pop restored passes"
+          "55 31ed 5d c3" "P" "")
+    (list "x64 callee-saved r13 secret no restore rejected"
+          "4c8b2f c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved r14 secret no restore rejected"
+          "4c8b37 c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved r15 secret no restore rejected"
+          "4c8b3f c3" "F" "callee-saved/link register not preserved")
+    (list "x64 callee-saved r15 secret with push/pop restored passes"
+          "4157 4c8b3f 415f 31c0 c3" "P" "")
+    (list "x64 probe saved rbx restored passes"
+          "4883ec08 48891c24 31db 488b1c24 4883c408 c3" "P" "" "rt_aead_hw_probe")
+    (list "x64 probe missing rbx restore rejected"
+          "4883ec08 48891c24 31db 4883c408 c3" "F" "callee-saved/link register not preserved" "rt_aead_hw_probe")
+    (list "x64 pk1 rbx public no restore rejected"
+          "31db c3" "F" "callee-saved/link register not preserved" "rt_aead_aes128_ecb_hw")
+    (list "x64 pk1 rbx public with push/pop restored passes"
+          "53 31db 5b c3" "P" "" "rt_aead_aes128_ecb_hw")
+    (list "x64 pk3 rbx public no restore rejected"
+          "31db c3" "F" "callee-saved/link register not preserved" "rt_fe25519_mul_hw")
+    (list "x64 pk3 rbx public with push/pop restored passes"
+          "53 31db 5b c3" "P" "" "rt_fe25519_mul_hw")))
+
+;; Synthetic AArch64 callee-saved preservation cases: writing x19/x20/d8 without an exact frame restore
+;; (str/ldr or stp/ldp from the saved slot) fails closed, while the properly restored twins pass.
+(def- a64-cs-cases () -> (list (list str))
+  (list
+    (list "a64 callee-saved x19 secret no restore rejected"
+          "130040f9 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x20 secret no restore rejected"
+          "140040f9 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x19 public no restore rejected"
+          "130080d2 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x29 public no restore rejected"
+          "1d0080d2 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x30 public no restore rejected"
+          "1e0080d2 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved d8 secret no restore rejected"
+          "080040fd c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved d8 public no restore rejected"
+          "ff4300d1 010080d2 e10300f9 e80340fd ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x19/x20 saved but missing ldnp rejected"
+          "ff4300d1 f35300a8 130040f9 140040f9 ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x19 wrong slot restore rejected"
+          "ff4300d1 f30300f9 f40700f9 130040f9 140040f9 f30740f9 f40340f9 ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x19 str/ldr restored passes"
+          "ff4300d1 f30300f9 130040f9 f30340f9 ff430091 c0035fd6" "P" "")
+    (list "a64 callee-saved x19/x20 stnp/ldnp restored passes"
+          "ff4300d1 f35300a8 130040f9 140040f9 f35340a8 ff430091 c0035fd6" "P" "")
+    (list "a64 callee-saved d8 str/ldr restored passes"
+          "ff4300d1 e80300fd 080040fd e80340fd ff430091 c0035fd6" "P" "")
+    (list "a64 callee-saved x21 secret no restore rejected"
+          "150040f9 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x28 secret no restore rejected"
+          "1c0040f9 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved d9 secret no restore rejected"
+          "090040fd c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved d15 secret no restore rejected"
+          "0f0040fd c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 callee-saved x21 str/ldr restored passes"
+          "ff4300d1 f50300f9 150040f9 f50340f9 ff430091 c0035fd6" "P" "")
+    (list "a64 real stp/ldp pair restored passes"
+          "ff4300d1 f35300a9 130040f9 140040f9 f35340a9 ff430091 c0035fd6" "P" "")
+    (list "a64 real stp saved but missing ldp rejected"
+          "ff4300d1 f35300a9 130040f9 140040f9 ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 pair load x19/x19 equal targets rejected"
+          "ff4300d1 f30700f9 130080d2 f34f40a9 ff430091 c0035fd6" "F" "pair load with equal target registers")
+    (list "a64 pair load d8/d8 equal targets rejected"
+          "ff4300d1 e80300fd 080040fd e823406d ff430091 c0035fd6" "F" "pair load with equal target registers")
+    (list "a64 pair load q8/q8 equal targets rejected"
+          "ff8300d1 e82340ad ff830091 c0035fd6" "F" "pair load with equal target registers")
+    (list "a64 probe saved x19 restored passes"
+          "ff4300d1 f30700f9 130080d2 f30740f9 ff430091 c0035fd6" "P" "" "rt_aead_hw_probe")
+    (list "a64 probe missing x19 restore rejected"
+          "ff4300d1 f30700f9 130080d2 ff430091 c0035fd6" "F" "callee-saved/link register not preserved" "rt_aead_hw_probe")
+    (list "a64 pk1 x19 public no restore rejected"
+          "130080d2 c0035fd6" "F" "callee-saved/link register not preserved" "rt_aead_aes128_ecb_hw")
+    (list "a64 pk1 x19 public with str/ldr restored passes"
+          "ff4300d1 f30300f9 130080d2 f30340f9 ff430091 c0035fd6" "P" "" "rt_aead_aes128_ecb_hw")
+    (list "a64 pk3 x19 public no restore rejected"
+          "130080d2 c0035fd6" "F" "callee-saved/link register not preserved" "rt_fe25519_mul_hw")
+    (list "a64 pk3 x19 public with str/ldr restored passes"
+          "ff4300d1 f30300f9 130080d2 f30340f9 ff430091 c0035fd6" "P" "" "rt_fe25519_mul_hw")
+    (list "a64 q8 128-bit str/ldr conservatively refused rejected"
+          "ff4300d1 e803803d 08e4004f e803c03d ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 q8/q9 128-bit stp/ldp conservatively refused rejected"
+          "ff8300d1 e82700ad 08e4004f 09e4004f e82740ad ff830091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 d8/d9 64-bit stp/ldp restored passes"
+          "ff4300d1 e827006d 080040fd 090040fd e827406d ff430091 c0035fd6" "P" "")
+    (list "a64 q8 8-byte overwrite of 16-byte slot rejected"
+          "ff4300d1 e803803d 010080d2 e10300f9 e803c03d ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 q8 4-byte s8 partial load not a restore rejected"
+          "ff4300d1 e803803d 08e4004f e80340bd ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 d8 4-byte s8 partial load not a restore rejected"
+          "ff4300d1 e80300fd 080040fd e80340bd ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 v8.d[1] upper-only write loses d8 rejected"
+          "e81f184e c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 v8.d[0] lower write overwrites d8 rejected"
+          "e81f084e c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 q8 8-byte upper overwrite of 16-byte slot rejected"
+          "ff4300d1 e803803d 010080d2 e10700f9 e803c03d ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 pair load xzr/xzr equal targets rejected"
+          "ff4300d1 ff7f40a8 ff430091 c0035fd6" "F" "pair load with equal target registers")
+    (list "a64 ins vector alias and unbounded stack rejected"
+          "ff8300d1 e1030091 00e4006f 201c184e 023c184e 030040f9 430000f9 ff830091 c0035fd6" "F" "stack cells hold secret")
+    (list "a64 ins vector alias with x19 spill rejected"
+          "ff8300d1 f30300f9 e1030091 00e4006f 201c184e 023c184e 5f0000f9 130080d2 f30340f9 ff830091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 ins vector corrupt with unbounded stack rejected"
+          "ff8300d1 01008092 00e4006f 201c184e e003803d e20740f9 030040f9 e36b22f8 ff0300f9 ff830091 c0035fd6" "F" "stack cells hold secret")
+    (list "a64 tramp exit 128-bit save refused rejected"
+          "ff4300d1e803803dea0740f92a0000b4ff430091304540f9500000b4000000149f6b00f9300940f990a300f9300d40f990ff00f9913f4091302940f930ee07f9303140f9906f00f9914740913fc200f93fc600f93fce00f9914b4091304940f9305a00f9c0035fd6" "F" "conditional branch on call-clobbered" "__xa_a64_tramp_exit")))
 
 ;; Run every synthetic case of arch: (pair fails count).
 (def- check-hex ((ivf str) (arch str) (cases (list (list str))) (fails (list str)) (n i64)) -> (pair (list str) i64) !exec
@@ -2655,10 +2787,12 @@
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)
               (check-hex ivf "x86-64" (x64-cc20-seal-cases) nil 0)
+              (check-hex ivf "x86-64" (x64-cs-cases) nil 0)
               (check-hex ivf "aarch64" (a64-cases) nil 0)
               (check-hex ivf "aarch64" (a64-shim-hardening-cases) nil 0)
               (check-hex ivf "aarch64" (a64-shim-hardening-cases-b) nil 0)
               (check-hex ivf "aarch64" (a64-cc20-seal-cases) nil 0)
+              (check-hex ivf "aarch64" (a64-cs-cases) nil 0)
               (check-ecc-fuel compiler dir))
         nil 0))))
 
