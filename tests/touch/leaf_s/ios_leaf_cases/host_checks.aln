@@ -3,6 +3,7 @@
 (module ios_leaf_cases.host_checks
   (import sh :as sh)
   (import str :as s)
+  (import valgrind_support :as vgs)
   (import uikit_fix_b.gesture_wire :as gesture)
   (import uikit_fix_b.mock_mutants :only (mutant-matcher-selftest))
   (import ios_leaf_s_common)
@@ -165,9 +166,10 @@
                             (progn (print "[SKIP] test_ios_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
                           -1))
                  (r-vg (if (fx>= r-san 0)
-                         (if-some (vg (find-tool "valgrind"))
+                         (if-some (vg (sh/which "valgrind"))
                            (unit-gate "Valgrind Memcheck: 0 errors, 0 leaks"
-                             (run-unit-pair (list vg "--error-exitcode=99" "--leak-check=full" "-q") receipt b-o2))
+                             (run-unit-pair (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q"))
+                               receipt b-o2))
                            (progn (print "[SKIP] test_ios_leaf_s (Valgrind): valgrind not found") 1))
                          -1))
                  (r-oom (if (fx>= r-vg 0) (drv/run-oom-check receipt) -1))
