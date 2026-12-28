@@ -1,0 +1,1543 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda/cuda_recsys_ext_test.aln -- Verbs and planners of the CUDA RecSys extension, without a GPU.
+;;;
+;;; Every verb runs on a session value. The test compares each planned launch with the entry that the Pure-Alien emitter
+;;; produces: the entry must exist, the number, order, type and range of its arguments must match, and its block must fit the
+;;; .maxntid and .reqntid of the entry. It also lists the kernels that the cases reach, so a kernel that a verb can pick is
+;;; never left unchecked, and it writes out the arguments of all steps of every verb. Grids, shared memory and wire replies are
+;;; compared with values worked out by hand from the C runtime. Not checked: what a kernel computes.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda/cuda_recsys_ext_test.aln
+
+(import cuda_recsys_ext_ctx :as c)
+(import cuda_recsys_ext :as x)
+(import cuda_recsys_ext_kernels :as k)
+(import cuda_recsys_ext_host :as h)
+(import internal_util :as iu)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test with a name unless ok holds.
+(def- chk ((name str) (ok any)) -> bool (if ok t (error (cat "cuda_recsys_ext_test failed: " name))))
+
+;; Fails unless got equals want.
+(def- same ((name str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat "cuda_recsys_ext_test failed: " name ": got " (format-sexp got) " want " (format-sexp want)))))
+
+;; ---- kernel signatures of the real PTX ----
+;;
+;; A launch passes untyped pointers to its parameters, so a wrong count, order or width is no error of the driver but a wrong
+;; result on the device. So every launch is compared with the signature of the entry that the Pure-Alien emitter really
+;; produces. The emitters run in a child alien-run, because a test does not name their library directory.
+;;
+;; A signature has one letter for each parameter: p for a 64-bit unsigned word or pointer, l for a 64-bit signed one, u and i
+;; for the 32-bit ones, f for f32, d for f64, and o for a byte array that is passed by value. An entry can also limit its
+;; block: .reqntid is the only block that it accepts, and the product of .maxntid is the most threads.
+
+;; Child program: prints one line "key entry letters maxntid reqntid" for each entry of each module in mods, a list of (key
+;; emitter call). The last two are like 256,1,1, or a dash when the entry has no such directive.
+(def- sig-program ((mods list)) -> str
+  (string-join
+    (append (import-lines mods 0)
+            (list "(import str :as s)" "(def- kind ((ty str)) -> str"
+                  "  (cond ((equal ty \".u64\") \"p\") ((equal ty \".b64\") \"p\") ((equal ty \".s64\") \"l\")"
+                  "        ((equal ty \".u32\") \"u\") ((equal ty \".b32\") \"u\") ((equal ty \".s32\") \"i\")"
+                  "        ((equal ty \".f32\") \"f\") ((equal ty \".f64\") \"d\") ((equal ty \".align\") \"o\") (t \"?\")))"
+                  "(def- kinds ((x str) (i i64) (e i64) (acc str)) -> str" "  (let ((j (string-find x \".param \" i)))"
+                  "    (if (or (fx< j 0) (fx>= j e)) acc"
+                  "      (kinds x (fx+ j 7) e (cat acc (kind (sub x (fx+ j 7) (string-find x \" \" (fx+ j 7)))))))))"
+                  "(def- dims ((x str) (d str) (i i64) (e i64)) -> str" "  (let ((j (string-find x d i)))"
+                  "    (if (or (fx< j 0) (fx>= j e)) \"-\""
+                  "      (string-join (s/split-ws (sub x (fx+ j (len d)) (string-find x \"\\n\" j))) \"\"))))"
+                  "(def- show ((m str) (x str) (i i64)) -> bool !io" "  (let ((j (string-find x \".entry \" i)))"
+                  "    (if (fx< j 0) t"
+                  "      (let* ((a (string-find x \"(\" j)) (e (string-find x \")\" a)) (b (string-find x \"{\" e)))"
+                  "        (progn (print (cat m \" \" (s/trim (sub x (fx+ j 7) a)) \" \" (kinds x a e \"\") \" \""
+                  "                           (dims x \".maxntid \" e b) \" \" (dims x \".reqntid \" e b)))"
+                  "               (show m x e))))))"
+                  "(def xa-cli-main () !io (progn")
+            (show-lines mods 0) (list "0))"))
+    "\n"))
+
+;; One import line for each module, under the alias e0, e1 and so on.
+(def- import-lines ((mods list) (i i64)) -> list
+  (if (null mods)
+    nil
+    (cons (cat "(import " (nth 1 (car mods)) " :as e" (str i) ")") (import-lines (cdr mods) (fx+ i 1)))))
+
+;; One show call for each module.
+(def- show-lines ((mods list) (i i64)) -> list
+  (if (null mods)
+    nil
+    (cons (cat "(show \"" (nth 0 (car mods)) "\" (e" (str i) "/" (nth 2 (car mods)) ") 0)")
+          (show-lines (cdr mods) (fx+ i 1)))))
+
+;; Emits the modules and returns a map from "key/entry" to (letters maxntid reqntid), where the last two are lists of three
+;; integers or nil. Each of mods is (key emitter call), where call is the exported function with its arguments, if it has any.
+(def- load-ptx-sigs ((mods list)) -> map (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir ""
+    (lambda ((d str)) -> any
+      (let* ((f (sh/path-join d "sigs.aln")) (_w (write-file f (sig-program mods)))
+             (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" f) "")))
+        (if (fx= (at r 0) 0) (sig-lines (at r 1) 0 (map)) (error (cat "PTX child failed: " (at r 2))))))))
+
+;; Adds the lines of s from byte i on.
+(def- sig-lines ((s str) (i i64) (m map)) -> map
+  (let ((e (string-find s "\n" i)))
+    (if (fx< e 0)
+      m
+      (let ((ws (s/split-ws (sub s i e))))
+        (sig-lines s (fx+ e 1)
+                   (if (fx= (length ws) 5) (put m (cat (nth 0 ws) "/" (nth 1 ws)) (list (nth 2 ws) (dims-of (nth 3 ws)) (dims-of (nth 4 ws)))) m))))))
+
+;; The three integers of a text like 256,1,1, or nil for a dash.
+(def- dims-of ((d str)) -> any (if (equal d "-") nil (ints-of (s/split-ws (s/replace-all d "," " ")))))
+
+;; Texts as integers.
+(def- ints-of ((xs list)) -> list (if (null xs) nil (cons (c/parse-u64 (car xs)) (ints-of (cdr xs)))))
+
+;; Signature letters of an entry, or nil when the module has no such entry.
+(def- sig-of ((sigs map) (key str) (entry str)) -> any (let ((x (get sigs (cat key "/" entry)))) (if (null x) nil (nth 0 x))))
+
+;; What is wrong with the block (bx by bz) of a launch for the directives of its entry, or nil.
+(def- block-error ((sigs map) (p c/LaunchPlan)) -> any
+  (let* ((name (cat (c/launchplan-mod-key p) "/" (c/launchplan-fn-name p))) (x (get sigs name)) (mx (nth 1 x)) (rq (nth 2 x))
+         (b (list (c/launchplan-bx p) (c/launchplan-by p) (c/launchplan-bz p))))
+    (cond ((and rq (not (equal b rq))) (cat name " needs the block " (format-sexp rq) ", got " (format-sexp b)))
+          ((and mx (> (product b) (product mx))) (cat name " allows " (str (product mx)) " threads, got " (format-sexp b)))
+          (t nil))))
+
+;; Product of integers.
+(def- product ((xs list)) -> int (if (null xs) 1 (* (car xs) (product (cdr xs)))))
+
+;; Letters that argument tag c may bind to.
+(def- tag-letter ((c any)) -> str
+  (case c ((ptr opt u64 scratch) "p") (i64 "l") (u32 "u") (i32 "i") (f32 "f") (f64 "d") (spans "o") (else "?")))
+
+;; True when the value of one argument fits the width that its tag declares.
+(def- value-fits ((c any) (v any)) -> bool
+  (case c
+    (ptr (and (integerp v) (> v 0) (<= v 18446744073709551615)))
+    ((opt u64) (and (integerp v) (>= v 0) (<= v 18446744073709551615)))
+    (i64 (and (integerp v) (>= v -9223372036854775808) (<= v 9223372036854775807)))
+    (u32 (and (integerp v) (>= v 0) (<= v 4294967295)))
+    (i32 (and (integerp v) (>= v -2147483648) (<= v 2147483647)))
+    ((f32 f64) (f64p v))
+    (else t)))
+
+;; Compares the argument list of a launch, (tag value) pairs in order, with an entry. Returns nil when the count, the types
+;; and the value ranges all match, else a message.
+(def- launch-abi-error ((sigs map) (key str) (entry str) (args list)) -> any
+  (let ((want (sig-of sigs key entry)))
+    (if (null want) (cat "no PTX entry " key "/" entry) (args-error (cat key "/" entry) (str want) args 0))))
+
+;; Checks the arguments from parameter i on.
+(def- args-error ((name str) (want str) (args list) (i i64)) -> any
+  (cond
+    ((null args)
+     (if (fx= i (len want)) nil (cat name " takes " (str (len want)) " parameters, got " (str i))))
+    ((fx>= i (len want)) (cat name " takes " (str (len want)) " parameters, got more"))
+    ((not (equal (tag-letter (car (car args))) (sub want i (fx+ i 1))))
+     (cat name " parameter " (str i) " is " (sub want i (fx+ i 1)) " in " want ", got " (format-sexp (car args))))
+    ((not (value-fits (car (car args)) (nth 1 (car args))))
+     (cat name " parameter " (str i) " is out of range: " (format-sexp (car args))))
+    (t (args-error name want (cdr args) (fx+ i 1)))))
+
+;; ---- sessions ----
+
+;; Base of every device address: 2^62, above the 61-bit fixnum range, so no path may assume that an address fits one.
+(def- wide () -> int 4611686018427387904)
+
+;; Device address of handle hd. Each tensor has its own terabyte of addresses.
+(def- adr ((hd int)) -> int (+ (wide) (* (mod hd 65536) 1099511627776)))
+
+;; Tensors from rows (handle dtype elements [address offset]).
+(def- tensors ((rows list) (cuda bool)) -> list
+  (if (null rows)
+    nil
+    (let* ((r (car rows)) (hd (nth 0 r)) (n (nth 2 r)) (off (if (null (cdr (cdr (cdr r)))) 0 (nth 3 r))))
+      (cons (c/make-tensorslot hd (nth 1 r) n (* n (c/dtype-bytes (nth 1 r))) (list n) cuda (if cuda 0 (+ (adr hd) off)) (if cuda (+ (adr hd) off) 0)
+                               nil)
+            (tensors (cdr rows) cuda)))))
+
+;; A session on an sm_xy device with CUDA tensors.
+(def- gpu ((major i64) (minor i64) (rows list)) -> c/RtState
+  (c/make-rtstate t major minor 132 nil nil 7 (tensors rows t) (map) nil nil nil nil (map) 1))
+
+;; A session without a device, with host tensors and their contents.
+(def- cpu ((rows list) (data map)) -> c/RtState (c/make-rtstate nil 0 0 0 nil nil 0 (tensors rows nil) data nil nil nil nil (map) 1))
+
+;; Tokens of a request.
+(def- toks ((line str)) -> (list str) (s/split-ws line))
+
+;; Reply of a request as the payload, or as "CODE message".
+(def- reply ((st c/RtState) (line str)) -> str
+  (let* ((ts (toks line)) (r (x/cuda-recsys-ext-try-dispatch st (car ts) (cdr ts))))
+    (if (c/rt-err-p r) (cat (c/rterr-code (cdr r)) " " (c/rterr-msg (cdr r))) (cdr r))))
+
+;; Error code of a request, or ok.
+(def- code ((st c/RtState) (line str)) -> str
+  (let* ((ts (toks line)) (r (x/cuda-recsys-ext-try-dispatch st (car ts) (cdr ts)))) (if (c/rt-err-p r) (c/rterr-code (cdr r)) "ok")))
+
+;; Steps of a request that must succeed, over all of its phases.
+(def- steps ((st c/RtState) (line str)) -> list
+  (let ((r (run st line)))
+    (if (c/rt-err-p (nth 0 r)) (error (cat "cuda_recsys_ext_test failed: " line ": " (reply st line))) (nth 2 r))))
+
+;; Reply, session and steps of a request.
+(def- run ((st c/RtState) (line str)) -> list (let ((ts (toks line))) (x/cuda-recsys-ext-run st (car ts) (cdr ts))))
+
+;; Session after a request.
+(def- after ((st c/RtState) (line str)) -> c/RtState (nth 1 (run st line)))
+
+;; ---- launches against the PTX ----
+
+;; Short form of a step: "entry gx gy bx*by smem" for a launch, with gz and bz after it unless both are 1, and the name of any
+;; other call.
+(def- show ((p any)) -> str
+  (if (c/LaunchPlan-p p)
+    (cat (c/launchplan-fn-name p) " " (str (c/launchplan-gx p)) " " (str (c/launchplan-gy p)) " " (str (c/launchplan-bx p)) "x"
+         (str (c/launchplan-by p)) " " (str (c/launchplan-smem p))
+         (if (and (= (c/launchplan-gz p) 1) (= (c/launchplan-bz p) 1)) "" (cat " gz" (str (c/launchplan-gz p)) " bz" (str (c/launchplan-bz p)))))
+    (str (c/hoststep-op p))))
+
+;; Checks the launches among steps, and returns seen with their entries added.
+(def- check-steps ((sigs map) (ss list) (seen map)) -> map
+  (cond ((null ss) seen)
+        ((not (c/LaunchPlan-p (car ss))) (check-steps sigs (cdr ss) seen))
+        (t (let* ((p (car ss)) (e (or (launch-abi-error sigs (c/launchplan-mod-key p) (c/launchplan-fn-name p) (c/launchplan-args p))
+                                      (block-error sigs p))))
+             (if e
+               (error (cat "cuda_recsys_ext_test failed: " e))
+               (check-steps sigs (cdr ss) (put seen (cat (c/launchplan-mod-key p) "/" (c/launchplan-fn-name p)) t)))))))
+
+;; Runs cases (session request expected-steps) and returns seen with every entry that they launched.
+(def- run-cases ((sigs map) (cases list) (seen map)) -> map
+  (if (null cases)
+    seen
+    (let* ((q (car cases)) (ss (steps (nth 0 q) (nth 1 q))))
+      (same (nth 1 q) (shows ss) (nth 2 q))
+      (run-cases sigs (cdr cases) (check-steps sigs ss seen)))))
+
+;; Short forms of steps.
+(def- shows ((ss list)) -> list (if (null ss) nil (cons (show (car ss)) (shows (cdr ss)))))
+
+;; The steps of a submission trace, as shows prints them.
+(def- traced ((tr list)) -> list (if (null tr) nil (cons (show (car (car tr))) (traced (cdr tr)))))
+
+;; The reply code of each step of a submission trace.
+(def- replies ((tr list)) -> list (if (null tr) nil (cons (code-of (cdr (car tr))) (replies (cdr tr)))))
+
+;; ---- QUANT ----
+
+;; Operands of a product: x of dtype dt, packed weights, scales, zeros, output, bias and residual.
+(def- mul-st ((w4 bool) (dt i64) (m i64) (n i64) (kk i64) (g i64) (off i64)) -> c/RtState
+  (let ((meta (if w4 (fx* n (fx/ (fx+ kk (fx- g 1)) g)) n)))
+    (gpu 9 0
+         (list (list 1 dt (fx* m kk) off) (list 2 (if w4 3 9) (if w4 (fx/ (fx* n kk) 8) (fx* n kk))) (list 3 0 meta) (list 4 0 meta)
+               (list 5 0 (fx* m n)) (list 6 0 n)))))
+
+;; One product case. The residual is the output itself.
+(def- mul-case ((w4 bool) (op str) (dt i64) (m i64) (n i64) (kk i64) (off i64) (want list)) -> list
+  (list (mul-st w4 dt m n kk 128 off)
+        (cat "QUANT_W" (if w4 "4" "8") "A16_" op " 1 2 3 " (if w4 "4 " "") "5 " (str m) " " (str n) " " (str kk) (if w4 " 128" "") " 6 5") want))
+
+;; The tile kernels of one half dtype, in the order of the selection rules.
+(def- tile-cases ((dt i64) (e str)) -> list
+  (list (mul-case nil "GEMV" dt 2 64 128 0 (list (cat "qmmv_w8_t1_" e " 4 1 32x1 512")))
+        (mul-case nil "GEMM" dt 16 64 1024 0 (list (cat "qmmv_w8_t2_" e " 4 1 128x1 4096")))
+        (mul-case nil "GEMM" dt 32 64 128 0 (list (cat "qmma_w8_skinny_" e " 1 2 128x1 49152")))
+        (mul-case nil "GEMM" dt 32 4096 128 0 (list "fn-attr" (cat "qmma_w8_m32_" e " 1 64 128x1 81920")))
+        (mul-case nil "GEMM" dt 64 64 96 0 (list (cat "qmma_w8_mid_" e " 1 2 128x1 40960")))
+        (mul-case nil "GEMM" dt 256 4096 128 0 (list (cat "qmma_w8_wide_" e " 2 64 128x1 40960")))
+        (mul-case t "GEMV" dt 8 64 128 0 (list (cat "qmmv_w4_t1_" e " 4 1 32x1 512")))
+        (mul-case t "GEMM" dt 9 64 4096 0 (list (cat "qmmv_w4_t2_" e " 4 1 256x1 8192")))
+        (mul-case t "GEMM" dt 32 64 128 0 (list (cat "qmma_w4_skinny_" e " 1 2 128x1 40960")))
+        (mul-case t "GEMM" dt 64 64 128 0 (list (cat "qmma_w4_mid_" e " 1 2 128x1 36864")))
+        (mul-case t "GEMM" dt 256 5120 128 0 (list (cat "qmma_w4_wide_" e " 4 40 256x1 24576")))))
+
+;; Packing and the fallback kernels: one row, f32 inputs, and inputs that are not aligned to 16 bytes.
+(def- quant-cases () -> list
+  (append (tile-cases 8 "bf16") (tile-cases 7 "f16")
+          (list (mul-case nil "GEMV" 8 1 64 128 0 (list "quant_w8a16_gemv 16 1 128x1 0"))
+                (mul-case t "GEMV" 0 3 62 128 0 (list "quant_w4a16_gemv 16 3 128x1 0"))
+                (mul-case nil "GEMV" 8 2 64 128 2 (list "quant_w8a16_mma 4 1 128x1 11264"))
+                (mul-case t "GEMV" 8 2 64 8192 2 (list "quant_w4a16_mma 4 1 256x1 14336"))
+                (mul-case nil "GEMM" 0 17 65 100 0 (list "quant_w8a16_gemm 6 1 256x1 0"))
+                (mul-case t "GEMM" 0 16 32 128 0 (list "quant_w4a16_gemm 1 1 256x1 0"))
+                (list (gpu 8 0 '((1 8 512) (2 9 512) (3 0 4))) "QUANT_PACK_W8 1 2 3 4 128" (list "quant_pack_w8 4 1 128x1 0"))
+                (list (gpu 8 0 '((1 0 1024) (2 2 128) (3 0 32) (4 0 32))) "QUANT_PACK_W4 1 2 3 4 8 128 32 1"
+                      (list "quant_pack_w4 8 1 128x1 0"))
+                (list (gpu 8 0 nil) "QUANT_WARMUP" (list "fn-attr" "fn-attr")))))
+
+;; Refusals of the QUANT family, with their exact texts.
+(def- test-quant-errors () -> bool
+  (let* ((st (mul-st nil 8 2 64 128 128 0)) (cap (c/rtstate-with-capturing st t)) (line "QUANT_W8A16_GEMV 1 2 3 5 2 64 128 0 0")
+         (warm (after st "QUANT_WARMUP")))
+    (same "quant no cuda" (reply (c/rt-empty-state) line)
+          "ERR_UNSUPPORTED QUANT_W8A16_GEMV requires a CUDA device with sm_80 or later")
+    (same "quant warmup args" (reply st "QUANT_WARMUP 1") "ERR_PARSE QUANT_WARMUP takes no args")
+    (same "quant cold capture" (reply cap line) "ERR_INVALID_ARG run QUANT_WARMUP before CUDA Graph capture")
+    (same "quant cold warmup in capture" (reply cap "QUANT_WARMUP") "ERR_INVALID_ARG run QUANT_WARMUP before CUDA Graph capture")
+    (same "quant warm capture" (reply (c/rtstate-with-capturing warm t) line) "")
+    (same "quant args" (reply st "QUANT_W8A16_GEMV 1 2 3 5 2 64")
+          "ERR_INVALID_ARG QUANT_W8A16_GEMV expects X packed scale Y M N K bias residual")
+    (same "quant gemv rows" (code st "QUANT_W8A16_GEMV 1 2 3 5 9 64 128 0 0") "ERR_INVALID_ARG")
+    (same "quant exact size" (reply st "QUANT_W8A16_GEMV 1 2 3 5 1 64 128 0 0")
+          "ERR_INVALID_ARG QUANT_W8A16_GEMV needs CUDA slots with matching dtype, element counts, and no output alias except residual")
+    (same "quant alias" (code (mul-st nil 0 1 64 64 128 0) "QUANT_W8A16_GEMV 5 2 3 5 1 64 64 0 0") "ERR_INVALID_ARG")
+    (same "quant stale bias" (code st "QUANT_W8A16_GEMV 1 2 3 5 2 64 128 99 0") "ERR_INVALID_ARG")
+    (same "quant group" (reply (gpu 9 0 '((1 8 512) (2 3 64) (3 0 4) (4 0 4))) "QUANT_PACK_W4 1 2 3 4 4 128 48 1")
+          "ERR_INVALID_ARG QUANT_PACK_W4 expects W packed scale zero N K group(32|64|128) symmetric(0|1), with K divisible by eight")
+    (same "quant pack alias" (code (gpu 9 0 '((1 9 512) (3 0 4))) "QUANT_PACK_W8 1 1 3 4 128") "ERR_INVALID_ARG")))
+
+;; The two tiles that stage 80 KB need a function attribute, and the attribute belongs to the entry and not to the module. So it
+;; must come first also when another verb loaded the module, once for each entry, and never twice.
+(def- test-quant-attrs () -> bool
+  (let* ((rows '((1 8 4096) (2 9 524288) (3 0 4096) (5 0 131072) (7 7 4096) (11 8 512) (12 9 512) (13 0 4)))
+         (big (lambda (x) -> str (cat "QUANT_W8A16_GEMM " x " 2 3 5 32 4096 128 0 0"))) (st (gpu 9 0 rows))
+         (fa (lambda (e) -> str (cat "(fn-attr quant " e " 8 81920)")))
+         (s1 (after st "QUANT_PACK_W8 11 12 13 4 128")) (s2 (after s1 (big "1"))) (s3 (after s2 (big "7")))
+         (cap (lambda (x) -> any (c/rtstate-with-capturing x t)))
+         (p (c/make-launchplan "quant" "qmma_w8_m32_bf16" 1 64 1 128 1 1 81920 nil)))
+    (same "attr module is loaded" (c/rtstate-loaded s1) (list "quant"))
+    (same "attr after another verb" (nth 0 (step-texts (steps s1 (big "1")))) (fa "qmma_w8_m32_bf16"))
+    (same "attr only once" (shows (steps s2 (big "1"))) (list "qmma_w8_m32_bf16 1 64 128x1 81920"))
+    (same "attr of the other entry" (shows (steps s2 (big "7"))) (list "fn-attr" "qmma_w8_m32_f16 1 64 128x1 81920"))
+    (same "attr both set" (shows (steps s3 "QUANT_WARMUP")) nil)
+    (same "attr warmup after another verb" (step-texts (steps s1 "QUANT_WARMUP")) (list (fa "qmma_w8_m32_bf16") (fa "qmma_w8_m32_f16")))
+    (same "attr warmup sets the rest" (step-texts (steps s2 "QUANT_WARMUP")) (list (fa "qmma_w8_m32_f16")))
+    (same "attr after the warmup" (shows (steps (cap (after st "QUANT_WARMUP")) (big "1"))) (list "qmma_w8_m32_bf16 1 64 128x1 81920"))
+    (same "attr cold capture" (reply (cap st) (big "1")) "ERR_INVALID_ARG run QUANT_WARMUP before CUDA Graph capture")
+    (same "attr boundary" (list (code-of (c/submit-step! s1 p)) (code-of (c/submit-step! s2 p))) (list "ERR_INTERNAL" "ok"))))
+
+;; ---- RQ ----
+
+;; Every RQ kernel, with operands that are bigger than the shape needs.
+(def- rq-cases () -> list
+  (let ((b '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 9 65536) (7 0 65536) (8 4 65536) (9 2 65536) (10 0 65536))))
+    (list (list (gpu 9 0 b) "RQ_BIAS_ACT_QUANT_S8 1 5 2 7 3 6 10 16 64 2" (list "rq_bias_act_quant_s8 16 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_BIAS_ACT_QUANT_S8 1 0 0 0 0 6 10 16 64 0" (list "rq_bias_act_quant_s8 16 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_BIAS_ACT_BF16 1 0 0 1 8 512 0" (list "rq_bias_act_bf16 8 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_BIAS_ACT_BF16 1 2 3 5 8 512 1" (list "rq_bias_act_bf16 8 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_TBE_FP8_FWD_BF16 6 5 8 9 8 1 5 2 64 4 2 1" (list "rq_tbe_fp8_fwd_bf16 2 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_RMSNORM_QUANT 1 2 3 0 4 0 0 16 64 0.000001" (list "rq_rmsnorm_quant_bf16 16 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_RMSNORM_QUANT 1 0 3 7 0 6 10 16 64 0" (list "rq_rmsnorm_quant_bf16 16 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_WUKONG_FM_BF16 1 2 3 4 16 8 32" (list "rq_wukong_fm_bf16 1 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_WUKONG_FM_BF16 1 2 3 4 5 3 32" (list "rq_wukong_fm_bf16 2 4 256x1 0"))
+          (list (gpu 9 0 b) "RQ_HSTU_ATTN_BF16 1 2 3 4 2 64 4 32" (list "rq_hstu_attn_bf16 32 2 256x1 0"))
+          (list (gpu 9 0 b) "RQ_ACT_BWD_BF16 1 2 2 5 16 300 1" (list "rq_act_bwd_bf16 2 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_BCE_KL_GRAD 5 7 0 1 10 1000 0.5" (list "memset-u32" "rq_bce_kl_grad 4 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_BCE_KL_GRAD 5 7 0 1 0 1000 0" (list "rq_bce_kl_grad 4 1 256x1 0"))
+          (list (gpu 9 0 b) "RQ_MSE_GRAD_BF16 1 2 1 1000 0.25" (list "rq_mse_grad_bf16 4 1 256x1 0")))))
+
+;; Argument values of the RQ kernels whose flags and scales the host derives, and the refusals.
+(def- test-rq () -> bool
+  (let* ((b '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 9 65536) (8 4 65536) (9 2 65536))) (st (gpu 9 0 b))
+         (vals (lambda (line n) -> any (c/launchplan-args (nth n (steps st line))))))
+    (same "rq f32 flags" (drop 4 (vals "RQ_BIAS_ACT_BF16 1 5 0 1 8 512 1" 0)) '((u32 8) (u32 512) (u32 1) (u32 1) (u32 0)))
+    (same "rq tbe tail" (drop 6 (vals "RQ_TBE_FP8_FWD_BF16 6 5 8 9 8 1 5 2 64 4 2 1" 0))
+          '((u32 5) (u32 2) (u32 64) (u32 4) (u32 2) (u32 1) (u64 1024) (u64 65536) (u32 0) (u32 1)))
+    (same "rq scales" (drop 8 (vals "RQ_HSTU_ATTN_BF16 1 2 3 4 2 64 4 16" 0)) '((f32 0.25) (f32 0.015625)))
+    (same "rq prepare" (reply st "RQ_PREPARE") "ready")
+    (same "rq prepare args" (reply st "RQ_PREPARE 1") "ERR_PARSE RQ_PREPARE takes no args")
+    (same "rq no cuda" (code (c/rt-empty-state) "RQ_PREPARE") "ERR_UNSUPPORTED")
+    (same "rq cold capture" (reply (c/rtstate-with-capturing st t) "RQ_MSE_GRAD_BF16 1 2 3 8 1")
+          "ERR_INVALID_ARG RQ_PREPARE must be called before CUDA Graph capture")
+    (same "rq arity" (reply st "RQ_MSE_GRAD_BF16 1 2 3") "ERR_PARSE RQ_MSE_GRAD_BF16 expects 5 args")
+    (same "rq slot" (reply st "RQ_MSE_GRAD_BF16 1 2 99 4 1") "ERR_INVALID_ARG RQ op 8: invalid slot handle")
+    (same "rq bad n" (reply st "RQ_MSE_GRAD_BF16 1 2 3 x 1") "ERR_INVALID_ARG RQ_MSE_GRAD_BF16: bad N")
+    (same "rq bad float" (reply st "RQ_MSE_GRAD_BF16 1 2 3 4 1e39") "ERR_INVALID_ARG RQ op 8: bad float arg")
+    (same "rq alias" (reply st "RQ_HSTU_ATTN_BF16 1 2 3 3 2 64 4 32")
+          "ERR_INVALID_ARG RQ op 5: invalid args, dtype, alignment, or aliasing")
+    (same "rq residual output" (code st "RQ_RMSNORM_QUANT 1 0 2 0 0 0 0 16 64 0") "ERR_INVALID_ARG")))
+
+;; The list without its first n elements.
+(def- drop ((n i64) (xs list)) -> list (if (fx<= n 0) xs (drop (fx- n 1) (cdr xs))))
+
+;; ---- mixed-precision RecSys ----
+
+;; Operands of a TBE backward pass over a table of dtype dt with 1000 rows of d values.
+(def- bwd-st ((dt i64) (d i64) (off i64)) -> c/RtState
+  (gpu 9 0
+       (list (list 1 dt (fx* 1000 d) off) (list 2 0 1000) (list 3 4 2) (list 4 2 50) (list 5 2 9) (list 6 dt (fx* 8 d)) (list 7 2 64)
+             (list 8 2 64) (list 9 2 50) (list 10 2 1) (list 11 2 50) (list 12 0 (fx* 50 d)))))
+
+;; Every kernel of the v2 module that a verb can reach.
+(def- rv2-cases () -> list
+  (let* ((b '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 2 65536) (7 0 65536) (8 4 64) (9 7 65536) (10 7 65536)
+              (11 8 65536 2)))
+         (st (gpu 9 0 b)) (line " 1 2 3 4 5 6 7 8 9 10 11 12 4 2 ") (bw (lambda (v d) -> str (cat v line (str d) " 2 0 1 64 50 0.01 0.0001"))))
+    (list (list st "TBE_FWD_BF16 1 8 6 6 2 40 2 64 4 1 0" (list "alien_v2_tbe_fwd_bf16_vec 3 2 8x16 0"))
+          (list st "TBE_FWD_BF16 11 8 6 6 2 40 2 64 4 1 0" (list "alien_v2_tbe_fwd_bf16_scalar 40 2 64x1 0"))
+          (list st "TBE_FWD_F16 9 8 6 6 10 4 2 1024 4 1 0" (list "alien_v2_tbe_fwd_f16_vec 4 2 128x1 0"))
+          (list st "TBE_FWD_F16 9 8 6 6 10 40 2 4 4 1 1" (list "alien_v2_tbe_fwd_f16_scalar 40 2 4x1 0"))
+          (list (bwd-st 8 64 0) (bw "TBE_BWD_ADAGRAD_BF16" 64)
+                (list "alien_v2_tbe_ht_clear 1 1 256x1 0" "alien_v2_tbe_dedup_insert 1 1 16x8 0" "alien_v2_tbe_dedup_lookup 1 1 16x8 0"
+                      "alien_v2_tbe_bwd_zero_grads_v4 4 1 256x1 0" "alien_v2_tbe_bwd_accum_bf16 4 2 64x1 0"
+                      "alien_v2_tbe_adagrad_apply_bf16_vec 4 1 8x16 0"))
+          (list (bwd-st 8 48 0) (bw "TBE_BWD_ADAGRAD_BF16" 48)
+                (list "alien_v2_tbe_ht_clear 1 1 256x1 0" "alien_v2_tbe_dedup_insert 1 1 16x8 0" "alien_v2_tbe_dedup_lookup 1 1 16x8 0"
+                      "alien_v2_tbe_bwd_zero_grads_v4 3 1 256x1 0" "alien_v2_tbe_bwd_accum_bf16 4 2 48x1 0"
+                      "alien_v2_tbe_adagrad_apply_bf16 50 1 64x1 0"))
+          (list (bwd-st 7 6 0) (bw "TBE_BWD_ADAGRAD_F16" 6)
+                (list "alien_v2_tbe_ht_clear 1 1 256x1 0" "alien_v2_tbe_dedup_insert 1 1 16x8 0" "alien_v2_tbe_dedup_lookup 1 1 16x8 0"
+                      "alien_v2_tbe_bwd_zero_grads 50 1 6x1 0" "alien_v2_tbe_bwd_accum_f16 4 2 6x1 0"
+                      "alien_v2_tbe_adagrad_apply_f16 50 1 32x1 0"))
+          (list st "DLRM_INTERACT_FWD_BF16 1 6 6 2 8 10 64 45" (list "alien_v2_dlrm_interact_fwd_bf16 8 1 256x1 0"))
+          (list st "DLRM_INTERACT_BWD_BF16 1 2 3 8 10 64 45" (list "alien_v2_dlrm_interact_bwd_bf16_smem 8 1 256x1 0"))
+          (list st "DLRM_INTERACT_BWD_BF16 1 2 3 8 65 64 2080" (list "alien_v2_dlrm_interact_bwd_bf16 8 65 64x1 0"))
+          (list st "BIAS_RELU_BF16 1 5 1 100 128 1" (list "alien_v2_bias_relu_fwd_bf16 50 1 256x1 0"))
+          (list st "BIAS_RELU_FWD_BF16 1 2 3 100 128 0" (list "alien_v2_bias_relu_fwd_bf16 50 1 256x1 0"))
+          (list st "RELU_BIAS_BWD_BF16 1 2 3 5 100 128 1" (list "alien_v2_relu_bias_bwd_bf16 128 1 128x1 0"))
+          (list st "GEMM_INTO_BF16 1 2 3 16 32 64 0 1" (list "cublas-gemm"))
+          (list st "GEMM_INTO_BF16 1 2 3 3 5 0 0 0" (list "memset-u8"))
+          (list st "GEMM_INTO_BF16 1 2 3 0 5 7 0 0" nil)
+          (list st "BCE_FWD_BWD_BF16 1 5 2 7 1000 1.5" (list "memset-u32" "alien_v2_bce_logits_fwd_bwd_bf16 4 1 256x1 0"))
+          (list st "COPY_2D_TO_3D_BF16 1 2 8 4 64 3" (list "alien_v2_copy_2d_to_3d_bf16 2 1 256x1 0"))
+          (list st "COPY_3D_TO_2D_BF16 1 2 8 4 64 3" (list "alien_v2_copy_3d_to_2d_bf16 2 1 256x1 0"))
+          (list st "COPY_2D_SLICE_BF16 1 2 8 64 0 128 64 64" (list "alien_v2_copy_2d_slice_scaled_bf16 1 8 256x1 0"))
+          (list st "UNPACK_SHARDED_BF16 1 2 4 8 3 64 16 2" (list "alien_v2_unpack_sharded_bf16 24 1 256x1 0")))))
+
+;; The two kernels that need operands of their own.
+(def- rv2-more () -> list
+  (list (list (gpu 9 0 '((1 0 1000) (2 8 1000) (3 8 1000) (4 0 1000) (5 0 1000) (6 0 4)))
+              "ADAM_STEP_BF16 1 2 3 4 5 6 0.001 0.9 0.999 1e-8 0 1" (list "alien_v2_adam_step_bf16 4 1 256x1 0"))
+        (list (gpu 9 0 '((1 0 0) (2 8 0) (3 0 0) (4 0 0) (5 0 0) (6 0 4))) "ADAM_STEP_BF16 1 2 3 4 5 6 0.001 0.9 0.999 1e-8 0 1" nil)
+        (list (gpu 9 0 '((1 8 65536) (2 8 65536))) "COPY_2D_SLICE_BF16 1 2 8 400 0 300 0 300 0.5"
+              (list "alien_v2_copy_2d_slice_scaled_bf16 2 8 256x1 0"))))
+
+;; Argument lists of the six backward kernels, which all differ, and the refusals of the family.
+(def- test-rv2 () -> bool
+  (let* ((ss (steps (bwd-st 8 48 0) "TBE_BWD_ADAGRAD_BF16 1 2 3 4 5 6 7 8 9 10 11 12 4 2 48 2 0 1 64 50 0.5 0.25"))
+         (p (lambda (i) -> any (list 'ptr (adr i)))) (args (lambda (i) -> any (c/launchplan-args (nth i ss))))
+         (st (gpu 9 0 '((1 8 65536) (2 8 65536) (3 8 65536) (5 0 65536) (6 2 65536) (8 4 64)))))
+    (same "bwd clear" (args 0) (list (p 7) (p 8) (p 10) '(i32 64)))
+    (same "bwd insert" (args 1)
+          (list (p 3) (p 4) (p 5) (p 7) (p 8) (p 9) (p 10) '(i32 4) '(i32 2) '(i32 63) '(u64 1000) '(i32 50) '(i32 50)))
+    (same "bwd lookup" (args 2) (list (p 3) (p 4) (p 5) (p 7) (p 8) (p 11) '(i32 4) '(i32 2) '(i32 63) '(u64 1000) '(i32 50)))
+    (same "bwd zero" (args 3) (list (p 12) (p 10) '(i32 48)))
+    (same "bwd accumulate" (args 4)
+          (list (p 6) (p 5) (p 11) (p 12) '(i32 4) '(i32 2) '(i32 48) '(i32 2) '(i32 0) '(i32 1) '(i32 50)))
+    (same "bwd apply" (args 5) (list (p 1) (p 2) (p 9) (p 12) (p 10) '(i32 48) '(f32 0.5) '(f32 0.25)))
+    (same "slice default scale" (drop 2 (c/launchplan-args (car (steps st "COPY_2D_SLICE_BF16 1 2 8 64 0 128 64 64"))))
+          '((i32 8) (u64 64) (u64 0) (u64 128) (u64 64) (i32 64) (f32 1.0)))
+    (same "v2 parse" (reply st "BIAS_RELU_BF16 1 5 1 100 x 1") "ERR_PARSE BIAS_RELU_BF16: invalid argument count or token")
+    (same "v2 no cuda" (reply (c/rt-empty-state) "TBE_FWD_BF16 1 2 3 4 5 2 2 4 2 0 0") "ERR_NO_CUDA CUDA not initialized")
+    (same "v2 alias" (reply st "TBE_FWD_BF16 1 8 6 6 1 4 2 64 4 1 0") "ERR_INVALID_ARG TBE_FWD_BF16: bad dims, slots, or aliasing")
+    (same "v2 float" (reply st "BCE_FWD_BWD_BF16 1 5 2 5 10 -1") "ERR_INVALID_ARG BCE_FWD_BWD_BF16: invalid float hyperparameter")
+    (same "v2 beta" (reply st "ADAM_STEP_BF16 1 2 3 4 5 6 0.001 1.0 0.999 1e-8 0 0")
+          "ERR_INVALID_ARG ADAM_STEP_BF16: invalid float hyperparameter")
+    (same "v2 pairs" (code st "DLRM_INTERACT_BWD_BF16 1 2 3 8 10 64 44") "ERR_INVALID_ARG")
+    (same "v2 hash size" (code (bwd-st 8 48 0) "TBE_BWD_ADAGRAD_BF16 1 2 3 4 5 6 7 8 9 10 11 12 4 2 48 2 0 1 48 50 0.5 0.25")
+          "ERR_INVALID_ARG")
+    (same "v2 slice bounds" (code st "COPY_2D_SLICE_BF16 1 2 8 64 0 128 64 300 0.5") "ERR_INVALID_ARG")))
+
+;; Two views of one buffer have different handles, so only their byte ranges tell that they overlap. Each case names a request
+;; and the position of a tensor that moves: onto another operand, so that they share their last or first bytes, and behind it,
+;; where it must be accepted again.
+(def- test-views () -> bool
+  (let* ((b '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 2 65536) (7 0 65536) (8 4 65536) (9 2 65536))) (st (gpu 9 0 b))
+         (bw (bwd-st 8 48 0))
+         (a (gpu 9 0 '((1 0 1000) (2 8 1000) (3 8 1000) (4 0 1000) (5 0 1000) (6 0 4))))
+         (line " 1 2 3 4 5 6 7 8 9 10 11 12 4 2 48 2 0 1 64 50 0.5 0.25"))
+    (view-cases (list (list st "TBE_FWD_BF16 1 8 6 9 2 40 2 64 4 1 0" 2 (list 1 8 6 9))
+                      (list st "DLRM_INTERACT_FWD_BF16 1 6 9 2 8 10 64 45" 2 (list 1 6 9))
+                      (list st "DLRM_INTERACT_BWD_BF16 1 2 3 8 10 64 45" 3 (list 1 2)) (list st "BIAS_RELU_BF16 1 5 3 100 128 1" 3 (list 5))
+                      (list st "RELU_BIAS_BWD_BF16 1 2 3 5 100 128 1" 5 (list 1 2 3)) (list st "GEMM_INTO_BF16 1 2 3 16 32 64 0 1" 3 (list 1 2))
+                      (list st "BCE_FWD_BWD_BF16 1 5 2 7 1000 1.5" 7 (list 1 5 2)) (list st "BCE_FWD_BWD_BF16 1 5 2 7 1000 1.5" 2 (list 5))
+                      (list st "COPY_2D_TO_3D_BF16 1 2 8 4 64 3" 2 (list 1)) (list st "COPY_3D_TO_2D_BF16 1 2 8 4 64 3" 2 (list 1))
+                      (list st "COPY_2D_SLICE_BF16 1 2 8 64 0 128 64 64" 2 (list 1)) (list st "UNPACK_SHARDED_BF16 1 2 4 8 3 64 16 2" 2 (list 1))
+                      (list a "ADAM_STEP_BF16 1 2 3 4 5 6 0.001 0.9 0.999 1e-8 0 1" 1 (list 2 3 4 5 6))
+                      (list bw (cat "TBE_BWD_ADAGRAD_BF16" line) 1 (list 2 3 4 5 6 7 8 9 10 11 12))
+                      (list bw (cat "TBE_BWD_ADAGRAD_BF16" line) 12 (list 1 2 3 4 5 6 7 8 9 10 11))
+                      (list bw (cat "TBE_BWD_ADAGRAD_BF16" line) 7 (list 8 9 10 11))))
+    ;; An elementwise kernel may write to its input, but only when both start at one address and have elements of one size.
+    (same "view in place" (list (code (moved st 3 1 0) "BIAS_RELU_BF16 1 5 3 100 128 1") (code (moved st 3 1 2) "BIAS_RELU_BF16 1 5 3 100 128 1"))
+          (list "ok" "ERR_INVALID_ARG"))
+    (same "view of one row" (list (code (moved st 3 2 0) "BIAS_RELU_BF16 1 2 3 1 128 1") (code (moved st 3 5 0) "BIAS_RELU_BF16 1 5 3 1 128 1"))
+          (list "ok" "ERR_INVALID_ARG"))
+    (same "view of one feature" (list (code (moved st 2 1 0) "COPY_2D_TO_3D_BF16 1 2 8 1 64 0")
+                                      (code (moved st 2 1 128) "COPY_2D_TO_3D_BF16 1 2 8 1 64 0")) (list "ok" "ERR_INVALID_ARG"))
+    (same "view of empty tensors" (code (gpu 9 0 '((1 8 0) (2 8 0) (3 8 0))) "GEMM_INTO_BF16 1 2 3 0 0 0 0 0") "ok")))
+
+;; Checks each case (session request moving-tensor others).
+(def- view-cases ((cs list)) -> bool
+  (or (null cs) (progn (views (nth 0 (car cs)) (nth 1 (car cs)) (nth 2 (car cs)) (nth 3 (car cs))) (view-cases (cdr cs)))))
+
+;; Moves tensor m onto and next to each of the others.
+(def- views ((st c/RtState) (line str) (m int) (os list)) -> bool
+  (or (null os)
+      (let* ((o (car os)) (no (c/tensorslot-nbytes (c/rt-find-tensor st o))) (nm (c/tensorslot-nbytes (c/rt-find-tensor st m))))
+        (same (cat line ": view of " (str m) " on " (str o))
+              (list (code (moved st m o 0) line) (code (moved st m o (- no 4)) line) (code (moved st m o (- 4 nm)) line) (code (moved st m o no) line)
+                    (code (moved st m o (- 0 nm)) line))
+              (list "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ok" "ok"))
+        (views st line m (cdr os)))))
+
+;; The session with tensor m at the address of tensor o plus off.
+(def- moved ((st c/RtState) (m int) (o int) (off int)) -> c/RtState
+  (let ((x (c/rt-find-tensor st m)) (p (+ (c/slot-addr (c/rt-find-tensor st o)) off)))
+    (with-slot st (slot-of m (c/tensorslot-dtype x) (c/tensorslot-numel x) (c/tensorslot-nbytes x) (c/tensorslot-is-cuda x) p))))
+
+;; A tensor with every checked field given.
+(def- slot-of ((hd int) (dt i64) (n int) (nb int) (cuda any) (p int)) -> c/TensorSlot
+  (c/make-tensorslot hd dt n nb (list n) (if cuda t nil) (if cuda 0 p) (if cuda p 0) nil))
+
+;; The session with a tensor in the place of the one with its handle.
+(def- with-slot ((st c/RtState) (x c/TensorSlot)) -> c/RtState
+  (c/rtstate-with-tensors st (cons x (without (c/rtstate-tensors st) (c/tensorslot-handle x)))))
+
+;; The tensors without the one behind handle hd.
+(def- without ((ts list) (hd int)) -> list
+  (cond ((null ts) nil) ((= (c/tensorslot-handle (car ts)) hd) (cdr ts)) (t (cons (car ts) (without (cdr ts) hd)))))
+
+;; ---- JBA ----
+
+;; A batch of 3 rows with 4 heads of d values: 160 query and 96 key tokens. in and out are tensor dtypes, dg that of dout.
+(def- jag-st ((major i64) (minor i64) (in i64) (out i64) (d i64)) -> c/RtState
+  (let ((q (fx* 640 d)) (kn (fx* 192 d)))
+    (c/rtstate-with-data (gpu major minor
+                              (list (list 1 in q) (list 2 in kn) (list 3 in kn) (list 4 2 4) (list 5 2 4) (list 6 out q) (list 7 0 640)
+                                    (list 8 in q) (list 9 0 640) (list 10 8 q) (list 11 8 kn) (list 12 8 kn)
+                                    (list 13 in (fx* 160 32)) (list 14 in (fx* 3 3200)) (list 15 out (fx* 160 100))))
+                         (map 'jba-offsets (i64-vec-from-list '(0 70 70 160 0 50 60 96))))))
+
+;; The same batch for a product, which only copies the offsets of tensor 4.
+(def- bmm-st ((major i64) (minor i64) (in i64) (out i64)) -> c/RtState
+  (c/rtstate-with-data (jag-st major minor in out 64) (map 'jba-offsets (i64-vec-from-list '(0 70 70 160)))))
+
+;; Forward, backward and product cases for one device and one head size.
+(def- jag-cases ((major i64) (minor i64) (d i64)) -> list
+  (let* ((ds (str d)) (new (or (fx> major 8) (fx>= minor 9))) (ar (if new "sm_89" "sm_80")) (kt (if (fx= d 128) "2" "1"))
+         (fwd (lambda (i o) -> str (cat "JBA_ATTN_FWD 1 2 3 4 5 6 7 " i " " o " 4 2 " ds " 1 0.125 1")))
+         (bwd (lambda (i m) -> str (cat "JBA_ATTN_BWD 1 2 3 4 5 6 7 8 9 10 11 12 " i " 4 2 " ds " " m " 0.5 1 1 1 1 1")))
+         (snap (list "stream-drain" "jba-reserve" "snapshot-offsets" "snapshot-offsets" "stream-sync" "read-back")))
+    (append (list (list (jag-st major minor 8 8 d) (fwd "bf16" "bf16")
+                        (append snap (list (cat "alien_jag_attn_fwd_bf16_bf16_d" ds "_sm_80 12 2 128x1 0") "stream-sync")))
+                  (list (jag-st major minor 9 8 d) (fwd "e4m3" "bf16")
+                        (append snap (list (cat "alien_jag_attn_fwd_e4m3_bf16_d" ds "_" ar " 12 2 128x1 0") "stream-sync")))
+                  (list (jag-st major minor 8 8 d) (bwd "bf16" "0")
+                        (append snap (list (cat "alien_jag_attn_bwd_delta_bf16_bf16_d" ds "_sm_80 80 1 256x1 0")
+                                           (cat "alien_jag_attn_bwd_dq_bf16_bf16_bf16_d" ds "_sm_80 12 2 128x1 0")
+                                           (cat "alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d" ds "_sm_80 6 " kt " 128x1 0") "stream-sync")))
+                  (list (jag-st major minor 9 8 d) (bwd "e4m3" "1")
+                        (append snap (list (cat "alien_jag_attn_bwd_delta_bf16_e5m2_d" ds "_" ar " 80 1 256x1 0")
+                                           (cat "alien_jag_attn_bwd_dq_e4m3_e5m2_bf16_d" ds "_" ar " 12 2 128x1 0")
+                                           (cat "alien_jag_attn_bwd_dkv_e4m3_e5m2_bf16_d" ds "_" ar " 6 " kt " 128x1 0") "stream-sync"))))
+            (if new
+              (list (list (jag-st major minor 9 9 d) (fwd "e4m3" "e4m3")
+                          (append snap (list (cat "alien_jag_attn_fwd_e4m3_e4m3_d" ds "_sm_89 12 2 128x1 0") "stream-sync"))))
+              nil))))
+
+;; The products: K is 32 and N is 100, so a row has two tiles.
+(def- bmm-cases ((major i64) (minor i64)) -> list
+  (let* ((new (or (fx> major 8) (fx>= minor 9))) (ar (if new "sm_89" "sm_80"))
+         (q (lambda (in i o ty si st) -> any
+              (list (bmm-st major minor in (if (equal o "e4m3") 9 8)) (cat "JBA_DENSE_BMM 13 14 4 15 " i " " o " 32 100 " ty " " si " 1 1")
+                    (list "stream-drain" "jba-reserve" "snapshot-offsets" "stream-sync" "read-back" (cat "alien_jag_dense_bmm_" st " 6 2 128x1 0")
+                          "stream-sync")))))
+    (append (list (q 8 "bf16" "bf16" "0" "0" "bf16_bf16_ty0_b0_none_sm_80") (q 8 "bf16" "bf16" "1" "0" "bf16_bf16_ty1_b0_none_sm_80")
+                  (q 8 "bf16" "bf16" "0" "1" "bf16_bf16_ty0_b0_silu_sm_80") (q 9 "e4m3" "bf16" "0" "0" (cat "e4m3_bf16_ty0_b0_none_" ar))
+                  (q 9 "e4m3" "bf16" "1" "0" (cat "e4m3_bf16_ty1_b0_none_" ar)) (q 9 "e5m2" "bf16" "0" "0" (cat "e5m2_bf16_ty0_b0_none_" ar)))
+            (if new (list (q 9 "e4m3" "e4m3" "0" "0" "e4m3_e4m3_ty0_b0_none_sm_89")) nil))))
+
+;; Refusals of the jagged family, empty batches and the offset checks.
+(def- test-jba () -> bool
+  (let* ((st (jag-st 9 0 8 8 64)) (line "JBA_ATTN_FWD 1 2 3 4 5 6 0 bf16 bf16 4 2 64 1 0.125 1")
+         (offs (lambda (v) -> any (c/rtstate-with-data st (map 'jba-offsets (i64-vec-from-list (append v '(0 50 60 96))))))))
+    (same "jba hstu needs no lse" (length (steps st "JBA_ATTN_BWD 1 2 3 4 5 0 0 8 0 10 11 12 bf16 4 2 64 3 1 1 1 1 1 1")) 9)
+    (same "jba softmax needs lse" (reply st "JBA_ATTN_BWD 1 2 3 4 5 6 0 8 9 10 11 12 bf16 4 2 64 0 1 1 1 1 1 1")
+          "ERR_STALE_HANDLE stale jagged tensor handle: 0")
+    (same "jba arity" (code st "JBA_ATTN_FWD 1 2") "ERR_PARSE")
+    (same "jba capture" (reply (c/rtstate-with-capturing st t) line)
+          "ERR_INVALID_ARG jagged Tensor Core operations require an eager runtime stream")
+    (same "jba format" (code st "JBA_ATTN_FWD 1 2 3 4 5 6 0 f16 bf16 4 2 64 1 0.125 1") "ERR_DTYPE")
+    (same "jba fp8 output on sm_80" (code (jag-st 8 0 9 9 64) "JBA_ATTN_FWD 1 2 3 4 5 6 0 e4m3 e4m3 4 2 64 1 0.125 1") "ERR_UNSUPPORTED")
+    (same "jba dtype" (reply st "JBA_ATTN_FWD 1 2 3 4 5 6 0 e4m3 bf16 4 2 64 1 0.125 1") "ERR_DTYPE wrong dtype for jagged tensor handle: 1")
+    (same "jba alias" (code st "JBA_ATTN_FWD 1 2 3 4 5 1 0 bf16 bf16 4 2 64 1 0.125 1") "ERR_INVALID_ARG")
+    (same "jba no snapshot" (reply (c/rtstate-with-data st (map)) line) "ERR_CUDA failed to read jagged offset snapshot")
+    (same "jba first offset" (reply (offs '(1 70 70 160)) line) "ERR_INVALID_ARG jagged offsets must start at zero")
+    (same "jba falling offsets" (reply (offs '(0 70 60 160)) line)
+          "ERR_INVALID_ARG jagged offsets must be nondecreasing and within the tensor")
+    (same "jba last offset" (reply (offs '(0 70 70 150)) line)
+          "ERR_INVALID_ARG last jagged offset must equal the packed token count")
+    (same "jba empty offsets" (k/jagged-scan (i64-vec-from-list nil) 0) "jagged offsets must start at zero")
+    (same "jba scan" (k/jagged-scan (i64-vec-from-list '(0 3 3 9)) 9) 6) (chk "jba grid" (not (k/jagged-grid-ok 65536 65536 1 64)))))
+
+;; The exact order of the C runtime: wait for the writers of the offsets, reserve the buffer once for all copies, copy, wait,
+;; read the copy back, and only then launch and wait again. The launch depends on what the read-back finds, and nothing else.
+(def- test-jba-order () -> bool
+  (let* ((st (jag-st 9 0 8 8 64)) (line "JBA_ATTN_FWD 1 2 3 4 5 6 0 bf16 bf16 4 2 64 1 0.125 1")
+         (one "JBA_ATTN_FWD 1 2 3 4 4 6 0 bf16 bf16 4 2 64 1 0.125 1")
+         (texts (lambda (x l) -> any (step-texts (nth 2 (run x l))))) (with (lambda (x v) -> any
+                                                                                    (c/rtstate-with-data x
+                                                                                      (map 4 (i64-vec-from-list '(0 70 70 160)) 'jba-offsets
+                                                                                        (i64-vec-from-list v)))))
+         (head (list "(stream-drain)" "(jba-reserve 32)" "(snapshot-offsets (jba-offsets 0) t4 16)" "(snapshot-offsets (jba-offsets 16) t5 16)"
+                     "(stream-sync)" "(read-back jba-offsets 32)"))
+         (empty (with (gpu 9 0 '((1 8 0) (2 8 0) (3 8 0) (4 2 1) (5 2 1) (6 8 0))) '(0 0))))
+    (same "jba order" (texts st line)
+          (append head (list "alien_jag_attn_fwd_bf16_bf16_d64_sm_80[t1 t2 t3 jba-offsets+0 jba-offsets+16 t6 0? 3 160 96 4 2 0.125 1.0 1]"
+                             "(stream-sync)")))
+    (same "jba order backward" (shows (steps st "JBA_ATTN_BWD 1 2 3 4 5 6 7 8 9 10 11 12 bf16 4 2 64 0 1 1 1 1 1 1"))
+          (list "stream-drain" "jba-reserve" "snapshot-offsets" "snapshot-offsets" "stream-sync" "read-back"
+                "alien_jag_attn_bwd_delta_bf16_bf16_d64_sm_80 80 1 256x1 0"
+                "alien_jag_attn_bwd_dq_bf16_bf16_bf16_d64_sm_80 12 2 128x1 0" "alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d64_sm_80 6 1 128x1 0"
+                "stream-sync"))
+    (same "jba order product" (texts (bmm-st 9 0 8 8) "JBA_DENSE_BMM 13 14 4 15 bf16 bf16 32 100 0 0 1 1")
+          (list "(stream-drain)" "(jba-reserve 16)" "(snapshot-offsets (jba-offsets 0) t4 16)" "(stream-sync)" "(read-back jba-offsets 16)"
+                "alien_jag_dense_bmm_bf16_bf16_ty0_b0_none_sm_80[t13 t14 jba-offsets+0 t15 3 160 32 100 1.0 1.0]" "(stream-sync)"))
+    (same "jba shared offsets" (texts (with (with-slot (with-slot st (slot-of 2 8 20480 40960 t (adr 2))) (slot-of 3 8 20480 40960 t (adr 3)))
+                                            '(0 70 70 160)) one)
+          (list "(stream-drain)" "(jba-reserve 16)" "(snapshot-offsets (jba-offsets 0) t4 16)" "(stream-sync)" "(read-back jba-offsets 16)"
+                "alien_jag_attn_fwd_bf16_bf16_d64_sm_80[t1 t2 t3 jba-offsets+0 jba-offsets+0 t6 0? 3 160 160 4 2 0.125 1.0 1]" "(stream-sync)"))
+    (same "jba reads the copy" (list (reply (with st '(0 70 60 160 0 50 60 96)) line) (texts (with st '(0 70 60 160 0 50 60 96)) line))
+          (list "ERR_INVALID_ARG jagged offsets must be nondecreasing and within the tensor" head))
+    (same "jba second copy" (reply (with st '(0 70 70 160 0 50 60 95)) line) "ERR_INVALID_ARG last jagged offset must equal the packed token count")
+    (same "jba empty batch" (shows (steps empty line))
+          (list "stream-drain" "jba-reserve" "snapshot-offsets" "snapshot-offsets" "stream-sync" "read-back" "stream-sync"))
+    (same "jba copy is dropped" (get (c/rtstate-data (after st line)) 'jba-offsets) nil)
+    (let* ((ss (steps st line)) (sync (c/make-hoststep 'stream-sync nil))
+           (phase1 (list (nth 0 ss) (nth 1 ss) (nth 2 ss) (nth 3 ss) (nth 4 ss) (nth 5 ss)))
+           (bad1 (list (nth 0 ss) (nth 1 ss) (c/make-hoststep 'snapshot-offsets (list '(jba-offsets 0) 0 16)) (nth 3 ss) (nth 4 ss) (nth 5 ss)))
+           (bad2 (list (nth 0 ss) (nth 1 ss) (nth 2 ss) (c/make-hoststep 'snapshot-offsets (list '(jba-offsets 16) 0 16)) (nth 4 ss) (nth 5 ss))))
+      (same "jba waits after a failed launch or copy"
+            (list (shows (c/steps-left (drop 7 ss))) (shows (c/steps-left (drop 4 phase1))) (shows (c/steps-left (drop 3 phase1)))
+                  (shows (c/steps-left (list sync (nth 6 ss)))) (shows (c/steps-left (list (nth 6 ss)))) (c/steps-left nil))
+            (list (list "stream-sync") (list "stream-sync") (list "stream-sync") (list "stream-sync") nil nil))
+      (let ((t1 (c/submit-steps-trace! (c/rtstate-with-data st (map)) bad1))
+            (t2 (c/submit-steps-trace! (c/rtstate-with-data st (map)) bad2)))
+        (same "jba failed first copy submits sync once and skips second copy and read-back"
+              (list (code-of (car t1)) (traced (cdr t1)) (replies (cdr t1)))
+              (list "ERR_INTERNAL" (list "stream-drain" "jba-reserve" "snapshot-offsets" "stream-sync")
+                    (list "ok" "ok" "ERR_INTERNAL" "ok")))
+        (same "jba failed second copy submits sync once and skips read-back"
+              (list (code-of (car t2)) (traced (cdr t2)) (replies (cdr t2)))
+              (list "ERR_INTERNAL" (list "stream-drain" "jba-reserve" "snapshot-offsets" "snapshot-offsets" "stream-sync")
+                    (list "ok" "ok" "ok" "ERR_INTERNAL" "ok")))))))
+
+;; ---- LLAMA3_MIG ----
+
+;; Two layers, 4 KV heads of 32 values on two ranks, 8 blocks for each of 4 sequences.
+(def- model ((dt i64) (spec i64)) -> h/MigModel
+  (h/make-migmodel 2 8 4 256 32 2 8 dt spec 2 4 100 1000 65536 65536 8192 8192 '((65536 131072 196608 262144) (327680 393216 458752 524288)) 3 5))
+
+;; A session that serves the model. hdr is the header that a peer sends to it, or nil when none arrives.
+(def- mig-st ((dt i64) (spec i64) (async any) (hdr any)) -> c/RtState
+  (c/rtstate-with-mig (c/rtstate-with-data (gpu 9 0 nil) (if hdr (map 'kvx-hdr hdr) (map)))
+                      (h/make-migstate (model dt spec) 8 (append '(3 5) (zeros 62)) '(1 2 3 4096 90 4) async 0)))
+
+;; n zeros.
+(def- zeros ((n i64)) -> list (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+
+;; Kernels of a transfer in every direction and format. A received header picks the direction of the second group.
+(def- mig-cases () -> list
+  (let ((hd (lambda (dt w) -> any (h/mig-header (model dt 0) 2 17 7 w))))
+    (list (list (mig-st 0 0 nil nil) "LLAMA3_MIG_SEND 0 1 0 17 7 bulk 0"
+                (list "kv-tables" "kv-reserve" "stream-fence" "kv-header" "nccl-send" "alien_kvx_copy_segs 4 1 256x1 0" "nccl-send" "stream-wait"))
+          (list (mig-st 0 0 nil nil) "LLAMA3_MIG_SEND 0 1 1 17 7 bulk_fp8 0"
+                (list "kv-tables" "kv-reserve" "stream-fence" "kv-header" "nccl-send" "alien_kvx_bf16_to_fp8 4 16 128x1 0" "nccl-send" "stream-wait"))
+          (list (mig-st 1 0 nil (hd 1 1)) "LLAMA3_MIG_RECV 0 1 2 1 bulk"
+                (list "nccl-recv" "stream-wait" "read-back" "kv-tables" "kv-reserve" "nccl-recv" "alien_kvx_copy_segs 8 1 256x1 0" "stream-wait"
+                      "write-tokens"))
+          (list (mig-st 0 0 '(2 2 8736) (hd 0 2)) "LLAMA3_MIG_RECV_COMMIT 2 0"
+                (list "kv-commit-wait" "read-back" "kv-tables" "alien_kvx_fp8_to_bf16 4 16 128x1 0" "stream-sync")))))
+
+;; Wire header, tables, replies, counters and refusals.
+(def- test-mig () -> bool
+  (let* ((st (mig-st 0 0 nil nil)) (m (model 0 0)) (q (h/mig-geometry m 8 1 2 2))
+         (sent (x/cuda-recsys-ext-step st "LLAMA3_MIG_SEND" (toks "0 1 1 17 7 bulk 1")))
+         (g (c/rtstate-mig (cdr sent))) (bat (x/cuda-recsys-ext-step st "LLAMA3_MIG_SET_BATCH" (list "6")))
+         (bad (x/cuda-recsys-ext-plan st "LLAMA3_MIG_SET_BATCH" (list "9"))))
+    (same "mig magic" (h/mig-header m 2 17 7 2) '(1263949873 2 2 17 7 2 2 32))
+    (same "mig payload" (list (get q 'kv-off) (get q 'wire-kv) (get q 'wire-sc) (get q 'payload)) '(16384 2048 128 8704))
+    (same "mig fp8 tables" (h/mig-tables m q)
+          '((81920 147456 344064 409600) (0 2048 4352 6400) (4096 4224 8448 8576)))
+    (same "mig int8 tables" (at-list (h/mig-tables (model 1 0) (h/mig-geometry (model 1 0) 8 0 2 1)) 1) '(0 2048 4096 4224 4352 6400 8448 8576))
+    (same "mig info" (reply st "LLAMA3_MIG_INFO") "1 2 3 8 4096 90 4 4 8")
+    (same "mig info without a model" (reply (gpu 9 0 nil) "LLAMA3_MIG_INFO") "0 0 0 0 0 0 0 0 0")
+    (same "mig send reply" (car sent) (cons 'ok "0 0 16416 2 0 5"))
+    (same "mig send state" (list (h/migstate-counts g) (nth 0 (h/migstate-pages g)) (nth 1 (h/migstate-pages g))) '((2 2 5 20512 90 4) 3 0))
+    (same "mig recv reply" (reply (mig-st 0 0 nil '(1263949873 2 2 17 7 0 2 32)) "LLAMA3_MIG_RECV 0 1 2 0 bulk") "0 16416 17 7 0 2")
+    (same "mig commit reply" (reply (mig-st 0 0 '(2 2 8736) (h/mig-header m 2 17 7 2)) "LLAMA3_MIG_RECV_COMMIT 2 0") "0 0 8736 17 7 2")
+    (same "mig commit header" (reply (mig-st 0 0 '(3 2 8736) (h/mig-header m 2 17 7 2)) "LLAMA3_MIG_RECV_COMMIT 2 0")
+          "ERR_INVALID_ARG migration async commit header differs from posted")
+    (same "mig bad magic" (reply (mig-st 0 0 nil '(1263427121 2 2 17 7 0 2 32)) "LLAMA3_MIG_RECV 0 1 2 0 bulk")
+          "ERR_INVALID_ARG KV header mismatch (magic=4b4e5e31 layers=2 hkv=2 dh=32)")
+    (same "mig no header" (code st "LLAMA3_MIG_RECV 0 1 2 0 bulk") "ERR_CUDA")
+    (same "mig reclaim" (reply st "LLAMA3_MIG_RECLAIM 1 33") "0 3 6 3")
+    (same "mig reclaim scrubs" (length (steps (mig-st 2 0 nil nil) "LLAMA3_MIG_RECLAIM 1 33")) 10)
+    (same "mig set step" (reply st "LLAMA3_MIG_SET_STEP 12") "12 4")
+    (same "mig batch" (list (car bat) (h/migmodel-batch (h/migstate-model (c/rtstate-mig (cdr bat))))) (list (cons 'ok "0 6 5") 6))
+    (same "mig batch range" (reply st "LLAMA3_MIG_SET_BATCH 9") "ERR_INVALID_ARG LLAMA3_MIG_SET_BATCH new_batch must be in 1..8")
+    (same "mig rejects together" (shows (c/verbplan-steps (cdr bad))) (list "dist-preflight"))
+    (same "mig capture" (reply (c/rtstate-with-capturing st t) "LLAMA3_MIG_INFO")
+          "ERR_INVALID_ARG LLAMA3_MIG_* verbs are not allowed during CUDA Graph capture")
+    (same "mig no model" (reply (gpu 9 0 nil) "LLAMA3_MIG_SET_STEP 1") "ERR_INVALID_ARG LLAMA3_MIG_* requires an active Llama-3 model")
+    (same "mig arity" (reply st "LLAMA3_MIG_SEND 0") "ERR_INVALID_ARG invalid LLAMA3_MIG_* verb or argument count")
+    (same "mig mode" (reply st "LLAMA3_MIG_SEND 0 1 1 17 7 fast 1") "ERR_INVALID_ARG LLAMA3_MIG_SEND mode must be bulk or bulk_fp8")
+    (same "mig pending" (reply (mig-st 0 0 '(2 2 8736) nil) "LLAMA3_MIG_SEND 0 1 1 17 7 bulk 1")
+          "ERR_INVALID_ARG migration cannot send while an async receive is pending")
+    (same "mig nothing pending" (reply st "LLAMA3_MIG_RECV_COMMIT 0 0") "ERR_INVALID_ARG no pending async KV receive to commit")
+    (chk "mig pool" (null (h/mig-geometry m 8 4 2 0))) (chk "mig close" (null (c/rtstate-mig (h/mig-close st))))))
+
+;; A receive gets the header once, plans from it and then receives the payload. A second receive of the header would wait for a
+;; message that no peer sends. A commit ends the pending receive also when it fails.
+(def- test-mig-receive () -> bool
+  (let* ((m (model 0 0)) (good (h/mig-header m 2 17 7 0)) (line "LLAMA3_MIG_RECV 0 1 2 0 bulk") (cl "LLAMA3_MIG_RECV_COMMIT 2 0")
+         (st (mig-st 0 0 nil good))
+         (texts (lambda (x l) -> any (step-texts (nth 2 (run x l))))) (pend (lambda (hd) -> any (mig-st 0 0 '(2 0 16416) hd)))
+         (async (lambda (x) -> any (h/migstate-async (c/rtstate-mig x))))
+         (hdr (list "(nccl-recv 0 1 kvx-hdr 32)" "(stream-wait LLAMA3_MIG_RECV(hdr))" "(read-back kvx-hdr 32)"))
+         (tok (lambda (v) -> any (list 1263949873 2 2 17 v 0 2 32)))
+         (tables "(kv-tables (98304 163840 360448 425984) (0 4096 8192 12288) (4096 4096 4096 4096))")
+         (copy "alien_kvx_copy_segs[kvx-ptrs+0 kvx-offs+0 kvx-lens+0 kvx-stage+0 4 1]"))
+    (same "mig receive" (texts st line)
+          (append hdr (list tables "(kv-reserve 16384)" "(nccl-recv 0 1 kvx-stage 16384)" copy "(stream-wait LLAMA3_MIG_RECV)")))
+    (same "mig receive stops at a bad header" (texts (mig-st 0 0 nil (tok 1000)) line) hdr)
+    (same "mig header is dropped" (get (c/rtstate-data (after st line)) 'kvx-hdr) nil)
+    (same "mig commit" (texts (pend good) cl) (list "(kv-commit-wait)" "(read-back kvx-hdr 32)" tables copy "(stream-sync)"))
+    (same "mig commit clears async" (async (after (pend good) cl)) nil)
+    (same "mig failed commits" (list (reply (pend (tok 1000)) cl) (reply (pend (h/mig-header m 3 33 7 0)) cl) (reply (pend nil) cl))
+          (list "ERR_INVALID_ARG KV header first_tok=1000 outside vocab 1000" "ERR_INVALID_ARG migration async commit header differs from posted"
+                "ERR_CUDA migration header DtoH failed"))
+    (same "mig failed commits clear async"
+          (list (async (after (pend (tok 1000)) cl)) (async (after (pend (h/mig-header m 3 33 7 0)) cl)) (async (after (pend nil) cl)))
+          (list nil nil nil))
+    (same "mig send after a failed commit" (code (after (pend nil) cl) "LLAMA3_MIG_SEND 0 1 0 17 7 bulk 0") "ok")
+    (same "mig second commit" (reply (after (pend nil) cl) cl) "ERR_INVALID_ARG no pending async KV receive to commit")
+    (same "mig bad arguments keep async" (async (after (pend good) "LLAMA3_MIG_RECV_COMMIT 99 0")) '(2 0 16416))
+    (same "mig first token" (list (reply (mig-st 0 0 nil (tok -1)) line) (code (mig-st 0 0 nil (tok 0)) line) (code (mig-st 0 0 nil (tok 999)) line))
+          (list "ERR_INVALID_ARG KV header first_tok=-1 outside vocab 1000" "ok" "ok"))
+    (same "mig short header" (reply (mig-st 0 0 nil '(1263949873 2)) line) "ERR_INVALID_ARG KV header must have eight words")))
+
+;; Element i of a list.
+(def- at-list ((xs list) (i i64)) -> any (nth i xs))
+
+;; ---- DYN_EMB ----
+
+;; Runs requests in order on one session, and returns the replies with the last session.
+(def- session ((st c/RtState) (lines (list str)) (acc list)) -> pair
+  (if (null lines)
+    (cons (reverse acc) st)
+    (let* ((ts (toks (car lines))) (r (x/cuda-recsys-ext-step st (car ts) (cdr ts))))
+      (session (cdr r) (cdr lines) (cons (if (c/rt-err-p (car r)) (c/rterr-code (cdr (car r))) (cdr (car r))) acc)))))
+
+;; A table over two sessions of traffic: handles, counters, pooled rows, updates, export, import and stale handles.
+(def- test-dyn () -> bool
+  (let* ((iv (lambda (v) -> any (i64-vec-from-list v))) (fv (lambda (v) -> any (f32-vec-from-list v)))
+         (st (cpu '((1 4 3) (2 2 3) (3 0 4) (4 4 1) (5 0 2) (6 4 2))
+                  (map 1 (iv '(100 200 100)) 2 (iv '(0 2 3)) 3 (fv '(1.0 1.0 1.0 1.0)) 4 (iv '(300)) 5 (fv '(0.5 0.25)) 6 (iv '(1 0)))))
+         (r1 (session st (list "DYN_EMB_CREATE 2 2 f32 lru 0 42") nil)) (hd (car (car r1))) (q (lambda (v rest) -> str (cat v " " hd rest)))
+         (r (session (cdr r1)
+                     (list (q "DYN_EMB_LOOKUP" " 1 2 0 1") (q "DYN_EMB_STATS" "") (q "DYN_EMB_BWD_ADAGRAD" " 3 1 2 1.0 0.5 0 0")
+                           (q "DYN_EMB_IMPORT" " 4 5") (q "DYN_EMB_EXPORT" "") (q "DYN_EMB_STATS" "") (q "DYN_EMB_LOOKUP" " 1 6 0 1")
+                           (q "DYN_EMB_LOOKUP" " 1 99 0 1") (q "DYN_EMB_LOOKUP" " 1 2 2 1") (q "DYN_EMB_LOOKUP" " 1 2"))
+                     nil))
+         (d (c/rtstate-data (cdr r))) (fr (session (cdr r) (list (q "DYN_EMB_FREE" "") (q "DYN_EMB_STATS" "") "DYN_EMB_CREATE 2 2 bf16 lfu 0.01 7")
+                                                   nil)))
+    (same "dyn first handle" hd (str (h/dyn-handle 0 1)))
+    (same "dyn replies" (car r)
+          (list "7" "size=2 cap=2 hits=1 misses=2 inserts=2 evictions=0" "2" "1" "8 9" "size=2 cap=2 hits=1 misses=2 inserts=3 evictions=1"
+                "ERR_RANGE" "ERR_STALE_HANDLE" "ERR_PARSE" "ERR_PARSE"))
+    (same "dyn pooled shape" (f32-vec-len (get d 7)) 4) (same "dyn keys" (list (i64-vec-ref (get d 8) 0) (i64-vec-ref (get d 8) 1)) '(100 300))
+    (same "dyn imported row" (list (f32-vec-ref (get d 9) 2) (f32-vec-ref (get d 9) 3)) '(0.5 0.25))
+    (chk "dyn updated row" (f64< (f32-vec-ref (get d 9) 0) 0.0))
+    (same "dyn free" (car fr) (list "" "ERR_STALE_HANDLE" (str (h/dyn-handle 0 2))))
+    (same "dyn on cuda" (reply (gpu 9 0 nil) "DYN_EMB_CREATE 2 2 f32 lru 0 42") "ERR_INVALID_ARG DYN_EMB_CREATE not supported on CUDA backend")
+    (same "dyn usage" (reply st "DYN_EMB_STATS") "ERR_PARSE DYN_EMB_STATS expects 1 handle")
+    (same "dyn size" (code st "DYN_EMB_CREATE 536870912 65536 f32 lru 0 42") "ERR_RANGE")
+    (same "dyn rows" (code st "DYN_EMB_CREATE 536870913 1 f32 lru 0 42") "ERR_INVALID_ARG")))
+
+;; A float as ml.dyn_emb_rt sends it: 0x and the 16 hex digits of its bits.
+(def- bits-token ((v f64)) -> str (let ((b (bc/f64-to-bits v))) (cat "0x" (iu/u32-to-hex8 (cdr b)) (iu/u32-to-hex8 (car b)))))
+
+;; The client sends floats as bits. The table must be the one that the same decimal numbers give, down to every weight.
+(def- test-dyn-floats () -> bool
+  (let* ((iv (lambda (v) -> any (i64-vec-from-list v))) (fl (lambda (h v) -> any (list (f32-vec-ref (get v h) 0) (f32-vec-ref (get v h) 1))))
+         (st (cpu '((1 4 1) (2 4 2) (3 0 2)) (map 1 (iv '(100)) 2 (iv '(0 1)) 3 (f32-vec-from-list '(1.0 -2.0)))))
+         (go (lambda (sc lr eps wd) -> any
+               (let* ((r1 (session st (list (cat "DYN_EMB_CREATE 4 2 f32 lru " sc " 42")) nil)) (hd (car (car r1)))
+                      (r2 (session (cdr r1) (list (cat "DYN_EMB_LOOKUP " hd " 1 2 0 1")
+                                                  (cat "DYN_EMB_BWD_ADAGRAD " hd " 3 1 2 " lr " " eps " " wd " 0")
+                                                  (cat "DYN_EMB_LOOKUP " hd " 1 2 0 0")) nil)))
+                 (list (car r2) (fl 4 (c/rtstate-data (cdr r2))) (fl 5 (c/rtstate-data (cdr r2)))))))
+         (dec (go "0.01" "0.5" "0.001" "0.25")) (create (lambda (sc) -> any (reply st (cat "DYN_EMB_CREATE 4 2 f32 lru " sc " 42")))))
+    (same "wire tokens" (list (bits-token 0.01) (bits-token 0.0) (bits-token 1.5))
+          (list "0x3f847ae147ae147b" "0x0000000000000000" "0x3ff8000000000000"))
+    (same "wire bits" (list (c/parse-wire-f64 "0x3f847ae147ae147b") (c/parse-wire-f64 "0X3FF8000000000000") (c/parse-wire-f64 "0x8000000000000001"))
+          '(0.01 1.5 -5e-324))
+    (same "wire replies" (nth 0 dec) (list "4" "1" "5")) (chk "wire update" (not (equal (nth 1 dec) (nth 2 dec))))
+    (same "wire bits equal decimals" (go (bits-token 0.01) (bits-token 0.5) (bits-token 0.001) (bits-token 0.25)) dec)
+    (same "wire hex floats" (go "0x1.47ae147ae147bp-7" "0x1p-1" "0x1.0624dd2f1a9fcp-10" "0x.4") dec)
+    (same "hex floats" (list (c/parse-f64 "0x1.8p1") (c/parse-f64 "-0X1P+2") (c/parse-f64 "0x1.00000000000008p0") (c/parse-f64 "0x1.00000000000018p0")
+                             (c/parse-f64 "0x1.8p-1075") (c/parse-f64 "0x1p1024"))
+          '(3.0 -4.0 1.0 1.0000000000000004 5e-324 nil))
+    (same "bad floats" (list (c/parse-wire-f64 "0x") (c/parse-wire-f64 "0x.p1") (c/parse-wire-f64 "0x1p") (c/parse-wire-f64 "0x3ff000000000000g")
+                             (c/parse-wire-f64 "1e400") (c/parse-wire-f64 "1e-400") (c/parse-wire-f64 ""))
+          (list nil nil nil nil nil nil nil))
+    (same "create ranges" (list (create "0x7ff8000000000000") (create "0x7ff0000000000000") (create "inf") (create "nan")
+                                (create "0xbff0000000000000") (create "0x47f0000000000000") (create "zz"))
+          (list "ERR_INVALID_ARG invalid DYN_EMB_CREATE args" "ERR_INVALID_ARG invalid DYN_EMB_CREATE args"
+                "ERR_INVALID_ARG invalid DYN_EMB_CREATE args"
+                "ERR_INVALID_ARG invalid DYN_EMB_CREATE args" "ERR_INVALID_ARG invalid DYN_EMB_CREATE args"
+                "ERR_INVALID_ARG invalid DYN_EMB_CREATE args" "ERR_PARSE bad DYN_EMB_CREATE args"))))
+
+;; Sizes that the host table cannot serve, and tensors whose contents have another length, are errors and never a fault. Handles
+;; of new tensors never repeat, so the handle of a freed tensor stays stale.
+(def- test-dyn-bounds () -> bool
+  (let* ((iv (lambda (v) -> any (i64-vec-from-list v))) (fv (lambda (v) -> any (f32-vec-from-list v)))
+         (big (cpu '((1 4 1) (2 4 2050)) (map 1 (iv '(7)) 2 (i64-vec-make 2050 0))))
+         (r0 (session big (list "DYN_EMB_CREATE 1 65536 f32 lru 0 42") nil)) (h0 (car (car r0))) (rows '((1 4 3) (2 4 3) (3 0 4) (4 4 1) (5 0 2)))
+         (data (map 1 (iv '(100 200 100)) 2 (iv '(0 2 3)) 3 (fv '(1.0 1.0 1.0 1.0)) 4 (iv '(300)) 5 (fv '(0.5 0.25))))
+         (r1 (session (cpu rows data) (list "DYN_EMB_CREATE 2 2 f32 lru 0 42") nil))
+         (st (cdr r1)) (hd (car (car r1))) (with (lambda (k v) -> any (c/rtstate-with-data st (put data k v))))
+         (q (lambda (v rest) -> str (cat v " " hd rest)))
+         (lk (q "DYN_EMB_LOOKUP" " 1 2 0 1")) (bw (q "DYN_EMB_BWD_ADAGRAD" " 3 1 2 1.0 0.5 0 0")) (im (q "DYN_EMB_IMPORT" " 4 5"))
+         (bad "ERR_INTERNAL DYN_EMB tensor contents do not have the length of the tensor")
+         (s1 (after st lk)) (s2 (c/rtstate-with-tensors s1 (without (c/rtstate-tensors s1) 6))) (s3 (after s2 lk)))
+    (same "dyn 2049 by 65536" (reply (cdr r0) (cat "DYN_EMB_LOOKUP " h0 " 1 2 0 0")) "ERR_OOM DYN_EMB_LOOKUP output exceeds the tensor size limit")
+    (same "dyn 2049 by 65536 keeps the session" (length (c/rtstate-tensors (after (cdr r0) (cat "DYN_EMB_LOOKUP " h0 " 1 2 0 0")))) 2)
+    (same "dyn good data" (list (reply st lk) (reply st bw) (reply st im)) (list "6" "0" "1"))
+    (same "dyn short data" (list (reply (with 1 (iv '(100 200))) lk) (reply (with 2 (iv '(0 2))) lk) (reply (with 3 (fv '(1.0))) bw)
+                                 (reply (with 1 (iv '(100))) bw) (reply (with 4 (iv nil)) im) (reply (with 5 (fv '(0.5))) im))
+          (list bad bad bad bad bad bad))
+    (same "dyn long data" (list (reply (with 1 (iv '(1 2 3 4))) lk) (reply (with 2 (iv '(0 2 3 3))) lk)
+                                (reply (with 3 (fv '(1.0 1.0 1.0 1.0 1.0))) bw) (reply (with 4 (iv '(1 2))) im)
+                                (reply (with 5 (fv '(0.5 0.5 0.5))) im)) (list bad bad bad bad bad))
+    (same "dyn missing data" (reply (c/rtstate-with-data st (map)) lk) "ERR_INTERNAL DYN_EMB tensor contents are not in the session")
+    (same "dyn fresh handles" (list (reply st lk) (reply s1 lk) (reply s2 lk) (reply s3 lk)) (list "6" "7" "7" "8"))
+    (same "dyn stale handle" (list (null (c/rt-find-tensor s3 6)) (null (c/rt-find-tensor s3 7))) (list t nil))
+    (same "dyn no table handle" (reply (c/rtstate-with-next-handle st 32768) lk) "32769")
+    (same "dyn export handles" (reply (c/rtstate-with-next-handle st 32767) (q "DYN_EMB_EXPORT" "")) "32767 32769")
+    (same "dyn last handle" (reply (c/rtstate-with-next-handle st 18446744073709551615) lk) "ERR_OOM DYN_EMB has no tensor handle left")))
+
+;; ---- argument values ----
+
+;; An argument as text: t<h> for the address of tensor h, with +<bytes> when it points inside and ? when the kernel also takes
+;; a null address there, <name>+<bytes> for a buffer of the core, and the value itself for a number.
+(def- show-arg ((q any)) -> str
+  (cond ((eq (car q) 'scratch) (cat (nth 1 q) "+" (str (nth 2 q)))) ((eq (car q) 'opt) (cat (show-val (nth 1 q)) "?")) (t (show-val (nth 1 q)))))
+
+;; A value as text: addresses as t<h>, lists in parentheses and pairs as key=value.
+(def- show-val ((v any)) -> str
+  (cond ((and (integerp v) (>= v (wide)))
+         (let ((o (- v (wide)))) (cat "t" (str (/ o 1099511627776)) (if (= (mod o 1099511627776) 0) "" (cat "+" (str (mod o 1099511627776)))))))
+        ((stringp v) v)
+        ((and (pairp v) (not (or (pairp (cdr v)) (null (cdr v))))) (cat (show-val (car v)) "=" (show-val (cdr v))))
+        ((pairp v) (cat "(" (show-vals v) ")"))
+        (t (format-sexp v))))
+
+;; Values with blanks between them.
+(def- show-vals ((vs list)) -> str (if (null vs) "" (cat (show-val (car vs)) (if (null (cdr vs)) "" " ") (show-vals (cdr vs)))))
+
+;; All steps with their arguments: a launch as entry[arguments], any other call as (name arguments).
+(def- step-texts ((ss list)) -> list
+  (if (null ss)
+    nil
+    (cons (if (c/LaunchPlan-p (car ss))
+            (cat (c/launchplan-fn-name (car ss)) "[" (show-args (c/launchplan-args (car ss))) "]")
+            (show-val (cons (c/hoststep-op (car ss)) (c/hoststep-args (car ss)))))
+          (step-texts (cdr ss)))))
+
+;; Argument texts of a launch, with blanks between them.
+(def- show-args ((as list)) -> str (if (null as) "" (cat (show-arg (car as)) (if (null (cdr as)) "" " ") (show-args (cdr as)))))
+
+;; Argument texts of the launches among steps.
+(def- launch-args ((ss list)) -> list
+  (cond ((null ss) nil)
+        ((c/LaunchPlan-p (car ss)) (cons (show-args (c/launchplan-args (car ss))) (launch-args (cdr ss))))
+        (t (launch-args (cdr ss)))))
+
+;; Requests whose operands and values all differ, so that a swapped pair changes the text. The texts are in the order of the
+;; PTX parameters and were checked against the parameter names of the emitted entries.
+(def- arg-cases () -> list
+  (let ((b (gpu 9 0 '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 9 65536) (7 0 65536) (8 4 65536) (9 2 65536) (10 0 65536)
+                      (11 4 65536) (12 0 65536) (13 2 65536) (14 7 65536) (15 7 65536))))
+        (a (gpu 9 0 '((1 0 1000) (2 8 1000) (3 8 1000) (4 0 1000) (5 0 1000) (6 0 4)))) (j (jag-st 9 0 8 8 32))
+        (q (gpu 9 0 '((1 8 4096) (2 3 1024) (3 0 64) (4 0 64) (5 0 2048) (6 0 64) (7 0 2048)))))
+    (list
+      (list q "QUANT_W4A16_GEMM 1 2 3 4 5 32 64 128 128 6 7" (list "t1 t2 t3 t4 t5 t6? t7? 32 64 128 1 7 8"))
+      (list b "RQ_BIAS_ACT_QUANT_S8 1 5 2 7 3 6 10 16 64 2" (list "t1 t5? t2? t7? t3? t6 t10 16 64 2 1"))
+      (list b "RQ_BIAS_ACT_BF16 1 5 3 4 8 512 2" (list "t1 t5? t3? t4 8 512 2 1 0"))
+      (list b "RQ_TBE_FP8_FWD_BF16 6 5 8 9 11 1 5 2 64 4 1 0" (list "t6 t5 t8 t9 t11 t1 5 2 64 4 1 0 1024 65536 0 1"))
+      (list b "RQ_RMSNORM_QUANT 1 2 3 7 4 6 10 16 64 0.5" (list "t1 t2? t3 t7? t4? t6? t10? 16 64 0.5"))
+      (list b "RQ_WUKONG_FM_BF16 1 2 3 4 16 8 64" (list "t1 t2 t3 4 16 8 64 0.125"))
+      (list b "RQ_HSTU_ATTN_BF16 1 2 3 4 2 32 4 64" (list "t1 t2 t3 t4 2 32 4 64 0.125 0.03125"))
+      (list b "RQ_ACT_BWD_BF16 1 2 3 5 16 300 1" (list "t1 t2 t3 t5? 16 300 1"))
+      (list b "RQ_BCE_KL_GRAD 5 7 12 1 10 1000 0.5" (list "t5 t7 t12? t1 t10? 1000 0.5 1"))
+      (list b "RQ_MSE_GRAD_BF16 1 2 3 1000 0.25" (list "t1 t2 t3 1000 0.25"))
+      (list b "TBE_FWD_BF16 1 8 9 13 2 40 2 64 5 3 1" (list "t1 t8 t9 t13 t2 40 2 64 5 3 1 1024 65536"))
+      (list b "TBE_FWD_F16 14 8 9 13 15 40 2 4 5 3 0" (list "t14 t8 t9 t13 t15 40 2 4 5 3 0 16384 65536"))
+      (list b "DLRM_INTERACT_FWD_BF16 1 9 13 2 8 10 64 45" (list "t1 t9 t13 t2 8 10 64 45"))
+      (list b "DLRM_INTERACT_BWD_BF16 1 2 3 8 10 64 45" (list "t1 t2 t3 8 10 64 45"))
+      (list b "BIAS_RELU_BF16 1 5 3 100 128 0" (list "t1 t5 t3 100 128 0 1"))
+      (list b "RELU_BIAS_BWD_BF16 1 2 3 5 100 128 0" (list "t1 t2 t3 t5 100 128 0 1"))
+      (list b "BCE_FWD_BWD_BF16 1 5 2 7 1000 1.5" (list "t1 t5 t2 t7 1000 1.5"))
+      (list a "ADAM_STEP_BF16 1 2 3 4 5 6 0.001 0.75 0.5 0.25 0.125 1" (list "t1 t2 t3 t4 t5 t6 1000 0.001 0.75 0.5 0.25 0.125 1 0"))
+      (list b "COPY_2D_TO_3D_BF16 1 2 8 4 64 3" (list "t1 t2 8 4 64 3"))
+      (list b "COPY_2D_SLICE_BF16 1 2 8 64 3 128 5 60 0.5" (list "t1 t2 8 64 3 128 5 60 0.5"))
+      (list b "UNPACK_SHARDED_BF16 1 2 4 8 3 64 16 2" (list "t1 t2 4 8 3 64 16 2"))
+      (list j "JBA_ATTN_FWD 1 2 3 4 5 6 7 bf16 bf16 4 2 32 1 0.125 0.5"
+            (list "t1 t2 t3 jba-offsets+0 jba-offsets+16 t6 t7? 3 160 96 4 2 0.125 0.5 1"))
+      (list j "JBA_ATTN_BWD 1 2 3 4 5 6 7 8 9 10 11 12 bf16 4 2 32 1 0.5 2 3 4 5 6"
+            (list "t6 t8 t9 160 4 6.0" "t1 t2 t3 t8 t7? t9? jba-offsets+0 jba-offsets+16 t10 3 160 96 4 2 0.5 2.0 3.0 1"
+                  "t1 t2 t3 t8 t7? t9? jba-offsets+0 jba-offsets+16 t11 t12 3 160 96 4 2 0.5 2.0 4.0 5.0 1"))
+      (list (bmm-st 9 0 8 8) "JBA_DENSE_BMM 13 14 4 15 bf16 bf16 32 100 0 0 0.5 2" (list "t13 t14 jba-offsets+0 t15 3 160 32 100 0.5 2.0")))))
+
+;; Requests of the verbs that arg-cases leaves out, with all steps and their arguments.
+(def- step-cases () -> list
+  (let* ((q (gpu 9 0 '((1 8 4096) (2 9 8192) (3 0 64) (5 0 2048) (6 0 64) (7 0 2048) (8 8 8192) (9 0 64) (10 3 1024) (11 0 512) (13 8 256)
+                       (14 0 128)))) (b (gpu 9 0 '((1 8 65536) (2 8 65536) (3 8 65536) (5 0 65536))))
+         (ms (mig-st 2 0 nil nil)) (m1 (model 1 0)) (hd (h/mig-header m1 2 17 7 1))
+         (bl " 1 2 3 4 5 6 7 8 9 10 11 12 4 2 48 2 0 1 64 50 0.5 0.25"))
+    (list
+      (list q "QUANT_WARMUP" (list "(fn-attr quant qmma_w8_m32_bf16 8 81920)" "(fn-attr quant qmma_w8_m32_f16 8 81920)"))
+      (list q "QUANT_PACK_W8 8 2 3 64 128" (list "quant_pack_w8[t8 t2 t3 64 128 8]"))
+      (list q "QUANT_PACK_W4 8 10 3 9 64 128 128 1" (list "quant_pack_w4[t8 t10 t3 t9 64 128 128 1 8]"))
+      (list q "QUANT_W8A16_GEMV 13 2 3 14 2 64 128 6 0" (list "qmmv_w8_t1_bf16[t13 t2 t3 0? t14 t6? 0? 2 64 128 0 0 8]"))
+      (list q "QUANT_W4A16_GEMV 13 10 3 9 14 2 64 128 128 6 14" (list "qmmv_w4_t1_bf16[t13 t10 t3 t9 t14 t6? t14? 2 64 128 1 7 8]"))
+      (list q "QUANT_W8A16_GEMM 1 2 3 5 32 64 128 6 7" (list "qmma_w8_skinny_bf16[t1 t2 t3 0? t5 t6? t7? 32 64 128 0 0 8]"))
+      (list (bwd-st 7 48 0) (cat "TBE_BWD_ADAGRAD_F16" bl)
+            (list "alien_v2_tbe_ht_clear[t7 t8 t10 64]" "alien_v2_tbe_dedup_insert[t3 t4 t5 t7 t8 t9 t10 4 2 63 1000 50 50]"
+                  "alien_v2_tbe_dedup_lookup[t3 t4 t5 t7 t8 t11 4 2 63 1000 50]"
+                  "alien_v2_tbe_bwd_zero_grads_v4[t12 t10 48]" "alien_v2_tbe_bwd_accum_f16[t6 t5 t11 t12 4 2 48 2 0 1 50]"
+                  "alien_v2_tbe_adagrad_apply_f16[t1 t2 t9 t12 t10 48 0.5 0.25]"))
+      (list b "BIAS_RELU_FWD_BF16 1 5 3 100 128 1" (list "alien_v2_bias_relu_fwd_bf16[t1 t5 t3 100 128 1 1]"))
+      (list b "GEMM_INTO_BF16 1 2 3 16 32 64 0 1"
+            (list "(cublas-gemm (op-a=trans op-b=none m=32 n=16 k=64 alpha=1.0 a=t2 a-dtype=8 lda=64 b=t1 b-dtype=8 ldb=64 beta=0.0 c=t3 c-dtype=8 ldc=32 compute=f32))"))
+      (list b "GEMM_INTO_BF16 1 2 5 16 32 64 1 0"
+            (list "(cublas-gemm (op-a=none op-b=trans m=32 n=16 k=64 alpha=1.0 a=t2 a-dtype=8 lda=32 b=t1 b-dtype=8 ldb=16 beta=0.0 c=t5 c-dtype=0 ldc=32 compute=f32))"))
+      (list b "GEMM_INTO_BF16 1 2 5 3 5 0 0 0" (list "(memset-u8 t5 60)"))
+      (list b "COPY_3D_TO_2D_BF16 1 2 8 4 64 3" (list "alien_v2_copy_3d_to_2d_bf16[t1 t2 8 4 64 3]"))
+      (list (mig-st 0 0 nil nil) "LLAMA3_MIG_SEND 3 5 1 17 7 bulk_fp8 0"
+            (list "(kv-tables (81920 147456 344064 409600) (0 2048 4352 6400) (4096 4224 8448 8576))" "(kv-reserve 8704)" "(stream-fence)"
+                  "(kv-header 1263949873 2 2 17 7 2 2 32)"
+                  "(nccl-send 3 5 kvx-hdr 32)" "alien_kvx_bf16_to_fp8[kvx-ptrs+0 kvx-offs+0 kvx-lens+0 kvx-stage+0 4 64 32]"
+                  "(nccl-send 3 5 kvx-stage 8704)" "(stream-wait LLAMA3_MIG_SEND)"))
+      (list (mig-st 1 0 nil hd) "LLAMA3_MIG_RECV 3 5 2 1 bulk"
+            (list "(nccl-recv 3 5 kvx-hdr 32)" "(stream-wait LLAMA3_MIG_RECV(hdr))" "(read-back kvx-hdr 32)"
+                  "(kv-tables (81920 147456 197632 263168 344064 409600 459776 525312) (0 2048 4096 4224 4352 6400 8448 8576) (2048 2048 128 128 2048 2048 128 128))" "(kv-reserve 8704)"
+                  "(nccl-recv 3 5 kvx-stage 8704)" "alien_kvx_copy_segs[kvx-ptrs+0 kvx-offs+0 kvx-lens+0 kvx-stage+0 8 1]"
+                  "(stream-wait LLAMA3_MIG_RECV)" "(write-tokens 0 2 7 4)"))
+      (list (mig-st 0 0 '(2 2 8736) (h/mig-header (model 0 0) 2 17 7 2)) "LLAMA3_MIG_RECV_COMMIT 2 2"
+            (list "(kv-commit-wait)" "(read-back kvx-hdr 32)" "(kv-tables (98304 163840 360448 425984) (0 2048 4352 6400) (4096 4224 8448 8576))"
+                  "alien_kvx_fp8_to_bf16[kvx-ptrs+0 kvx-offs+0 kvx-lens+0 kvx-stage+0 4 64 32]" "(stream-sync)" "(write-tokens 2 2 7 1)"))
+      (list ms "LLAMA3_MIG_SET_BATCH 6" (list "(dist-preflight 3 75 (6 8) nil)" "(stream-sync)" "(capture-step 6)" "(write-tokens 0 nil nil 6)"))
+      (list ms "LLAMA3_MIG_SET_STEP 12" (list "(write-tokens 0 nil nil 4)"))
+      (list ms "LLAMA3_MIG_RECLAIM 1 33"
+            (list "(stream-fence)" "(memset-u32 73728 768)" "(memset-u32 139264 768)" "(memset-u32 197120 48)" "(memset-u32 262656 48)"
+                  "(memset-u32 335872 768)" "(memset-u32 401408 768)" "(memset-u32 459264 48)"
+                  "(memset-u32 524800 48)" "(stream-sync)")))))
+
+;; Compares the steps of each case.
+(def- check-texts ((cases list)) -> bool
+  (or (null cases)
+      (let ((q (car cases))) (same (cat "steps of " (nth 1 q)) (step-texts (steps (nth 0 q) (nth 1 q))) (nth 2 q)) (check-texts (cdr cases)))))
+
+;; Fails when a verb has no case with written-out arguments. RQ_PREPARE, LLAMA3_MIG_INFO and the DYN_EMB verbs submit nothing, and
+;; TBE_BWD_ADAGRAD_BF16 has its arguments in test-rv2.
+(def- all-verbs-written ((vs (list str)) (cases list)) -> bool
+  (or (null vs)
+      (progn (chk (cat "no arguments are checked for " (car vs))
+                  (or (member (car vs) (list "RQ_PREPARE" "LLAMA3_MIG_INFO" "TBE_BWD_ADAGRAD_BF16")) (string-eq-at (car vs) 0 "DYN_EMB_")
+                      (verb-in (car vs) cases)))
+             (all-verbs-written (cdr vs) cases))))
+
+;; True when a case runs a verb.
+(def- verb-in ((v str) (cases list)) -> bool (and (not (null cases)) (or (equal (car (toks (nth 1 (car cases)))) v) (verb-in v (cdr cases)))))
+
+;; Every launch of a case with a null address in the place of one argument: refused for a ptr, accepted for an opt. Returns the
+;; number of refusals.
+(def- null-args ((cases list)) -> i64
+  (if (null cases) 0 (fx+ (null-steps (steps (nth 0 (car cases)) (nth 1 (car cases)))) (null-args (cdr cases)))))
+
+;; The launches among steps.
+(def- null-steps ((ss list)) -> i64
+  (cond ((null ss) 0) ((c/LaunchPlan-p (car ss)) (fx+ (null-from (car ss) 0 (length (c/launchplan-args (car ss)))) (null-steps (cdr ss))))
+        (t (null-steps (cdr ss)))))
+
+;; Arguments i to n - 1 of a launch.
+(def- null-from ((p c/LaunchPlan) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((tag (car (nth i (c/launchplan-args p)))) (q (with-args p (replaced (c/launchplan-args p) i (list tag 0))))
+           (st (c/rtstate-with-attrs (gpu 9 0 nil) (map (cat (c/launchplan-mod-key p) "/" (c/launchplan-fn-name p)) 232448))))
+      (if (member tag '(ptr opt))
+        (progn (same (cat (c/launchplan-fn-name p) " with a null argument " (str i)) (code-of (c/submit-step! st q))
+                     (if (eq tag 'ptr) "ERR_INTERNAL" "ok"))
+               (fx+ (if (eq tag 'ptr) 1 0) (null-from p (fx+ i 1) n)))
+        (null-from p (fx+ i 1) n)))))
+
+;; A launch with other arguments.
+(def- with-args ((p c/LaunchPlan) (as list)) -> c/LaunchPlan
+  (c/make-launchplan (c/launchplan-mod-key p) (c/launchplan-fn-name p) (c/launchplan-gx p) (c/launchplan-gy p) (c/launchplan-gz p) (c/launchplan-bx p)
+                     (c/launchplan-by p) (c/launchplan-bz p) (c/launchplan-smem p) as))
+
+;; A list with v in the place of element i.
+(def- replaced ((xs list) (i i64) (v any)) -> list (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (replaced (cdr xs) (fx- i 1) v))))
+
+;; Compares the arguments of every launch of each case.
+(def- check-args ((cases list)) -> bool
+  (or (null cases)
+      (let ((q (car cases))) (same (cat "arguments of " (nth 1 q)) (launch-args (steps (nth 0 q) (nth 1 q))) (nth 2 q)) (check-args (cdr cases)))))
+
+;; ---- sizes, poison and registration ----
+
+;; Dimensions that are negative, or whose product leaves 61 or 64 bits, never pass a size check. A product that wraps to a
+;; small number is the dangerous case, so 2^30 * 2^31 and 2^31 * 2^31 * 2^31 are among them.
+(def- test-overflow () -> bool
+  (let* ((b '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 2 65536) (7 9 65536) (8 4 65536))) (st (gpu 9 0 b))
+         (bad (lambda (line) -> any (chk line (member (code st line) (list "ERR_INVALID_ARG" "ERR_PARSE")))))
+         (big "2147483647") (p30 "1073741824"))
+    (bad (cat "RQ_ACT_BWD_BF16 1 2 3 0 " p30 " " p30 " 0")) (bad (cat "RQ_HSTU_ATTN_BF16 1 2 3 4 65535 " big " " big " " big))
+    (bad (cat "RQ_WUKONG_FM_BF16 1 2 3 65535 " big " " big " " big)) (bad "RQ_ACT_BWD_BF16 1 2 3 0 -8 -8 0")
+    (bad (cat "RQ_TBE_FP8_FWD_BF16 7 5 8 6 6 1 " big " " big " " big " " big " 0 0")) (bad (cat "TBE_FWD_BF16 1 8 6 6 2 " p30 " 4 1024 " big " 0 0"))
+    (bad (cat "GEMM_INTO_BF16 1 2 3 " big " " big " " big " 0 0")) (bad "GEMM_INTO_BF16 1 2 3 -1 4 4 0 0")
+    (bad "GEMM_INTO_BF16 1 2 3 1152921504606846976 4 4 0 0") (bad (cat "UNPACK_SHARDED_BF16 1 2 " big " " big " " big " " big " " big " 0"))
+    (bad "COPY_2D_SLICE_BF16 1 2 65535 9223372036854775807 0 9223372036854775807 0 1")
+    (bad (cat "COPY_2D_TO_3D_BF16 1 2 " big " " big " " big " 0")) (bad (cat "DLRM_INTERACT_FWD_BF16 1 6 6 2 " big " " big " 1 0"))
+    (bad (cat "QUANT_PACK_W8 1 7 5 " big " " big)) (bad (cat "QUANT_W8A16_GEMM 1 7 5 5 " big " " big " " big " 0 0"))
+    (bad "BIAS_RELU_BF16 1 5 2 -4 -4 1") (bad (cat "BIAS_RELU_BF16 1 5 2 " big " " big " 1"))
+    (chk "colred huge" (null (x/colred-geom 65535 4611686018427387904 1152921504606846975)))
+    (same "colred large" (x/colred-geom 65535 4096 34359738368) '(1073741824 1 65535 4096 0))
+    (same "tbe scratch" (code-of (x/tbe-bwd-layout 1152921504606846975 5000 32)) "ERR_SHAPE")
+    (same "metal copy" (code-of (x/metal-copy3d-check '(4 4 4 0 1152921504606846975 4 0 1152921504606846975 4) 64 64)) "ERR_SHAPE")
+    (same "metal negative stride" (code-of (x/metal-copy3d-check '(4 4 4 0 -16 4 0 16 4) 64 64)) "ERR_SHAPE")))
+
+;; Error code of a result, or ok.
+(def- code-of ((r (pair sym any))) -> str (if (c/rt-err-p r) (c/rterr-code (cdr r)) "ok"))
+
+;; A poisoned session refuses every verb with the reply of the runtime's gate, counters and releases included, and keeps its
+;; state. No launch and no other step passes the driver boundary either. Closing a model only drops the record.
+(def- test-poison () -> bool
+  (let* ((s1 (session (cpu nil (map)) (list "DYN_EMB_CREATE 2 2 f32 lru 0 42") nil)) (hd (car (car s1)))
+         (st (c/rtstate-with-poisoned (cdr s1) t)) (gp (c/rtstate-with-poisoned (gpu 9 0 nil) t))
+         (mp (c/rtstate-with-poisoned (mig-st 0 0 nil nil) t)))
+    (poison-loop st (x/cuda-recsys-ext-verb-names)) (poison-loop gp (x/cuda-recsys-ext-verb-names)) (poison-loop mp (x/cuda-recsys-ext-verb-names))
+    (same "poison refuses a release" (reply st (cat "DYN_EMB_FREE " hd)) "ERR_SESSION_POISONED session is poisoned")
+    (same "poison keeps the state" (equal (cdr (x/cuda-recsys-ext-step st "DYN_EMB_FREE" (list hd))) st) t)
+    (same "poison launch" (code-of (c/submit-steps! gp (list (c/launch1 "quant" "x" 1 1 1 nil)))) "ERR_SESSION_POISONED")
+    (same "poison host steps" (code-of (c/submit-step! gp (c/make-hoststep 'memset-u32 (list (wide) 1)))) "ERR_SESSION_POISONED")
+    (same "poison planners" (list (code-of (x/fp8-lt-prepare gp 0)) (code-of (x/wgmma-prepare gp)))
+          (list "ERR_SESSION_POISONED" "ERR_SESSION_POISONED"))
+    (same "poison FP8 and WGMMA" (list (code-of (x/fp8-lt-gemm-ex gp (fp8-desc 16 0.0))) (code-of (x/wgmma-jagged-attn-fwd gp (attn-desc 2 8 8 5)))
+                                       (code-of (x/wgmma-grouped-gemm gp (gemm-desc 2 8 4 8))))
+          (list "ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED"))
+    (same "poison empty WGMMA" (list (code-of (x/wgmma-jagged-attn-fwd gp (attn-desc 0 0 0 0)))
+                                     (code-of (x/wgmma-grouped-gemm gp (gemm-desc 0 0 0 0)))) (list "ERR_SESSION_POISONED" "ERR_SESSION_POISONED"))
+    (chk "poison close" (null (c/rtstate-mig (h/mig-close mp))))))
+
+;; Checks the refusal of every verb.
+(def- poison-loop ((st c/RtState) (vs (list str))) -> bool
+  (or (null vs) (progn (same (cat "poison " (car vs)) (reply st (car vs)) "ERR_SESSION_POISONED session is poisoned") (poison-loop st (cdr vs)))))
+
+;; n absent pointers.
+(def- opt-zeros ((n i64)) -> list (if (fx<= n 0) nil (cons '(opt 0) (opt-zeros (fx- n 1)))))
+
+;; The driver boundary refuses a step that it does not know, one with a null address or no size, and any step on stream 0.
+(def- test-boundary () -> bool
+  (let* ((st (gpu 9 0 nil)) (go (lambda (op a) -> any (code-of (c/submit-step! st (c/make-hoststep op a))))) (p (wide))
+         (la (lambda (a) -> any (code-of (c/submit-step! st (c/launch1 "quant" "x" 1 1 1 (list a))))))
+         (eleven (lambda ((a int)) -> any (cons (list 'ptr a) (opt-zeros 10))))
+         (gm (lambda ((a int) (b int) (o int)) -> any (go 'cublas-gemm (list (list (cons 'a a) (cons 'b b) (cons 'c o))))))
+         (s0 (c/make-rtstate t 9 0 132 nil nil 0 nil (map) nil nil nil nil (map) 1)))
+    (same "boundary accepts" (list (go 'memset-u32 (list p 4)) (gm p p p) (go 'snapshot-offsets (list '(jba-offsets 0) p 8)) (go 'stream-sync nil))
+          (list "ok" "ok" "ok" "ok"))
+    (same "boundary refuses handle 0"
+          (list (go 'memset-u32 (list 0 4)) (go 'memset-u8 (list 0 4)) (gm 0 p p) (gm p 0 p) (gm p p 0)
+                (go 'snapshot-offsets (list '(jba-offsets 0) 0 8))
+                (go 'kv-tables (list (list p 0) '(0 1) '(1 1))))
+          (list "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL"))
+    (same "boundary arguments"
+          (list (la '(ptr 1)) (la '(opt 0)) (la '(ptr 0)) (la '(ptr -1)) (la '(ptr 18446744073709551616)) (la '(i64 9223372036854775807))
+                (la '(i64 9223372036854775808)) (la '(u32 4294967296)) (la '(i32 -2147483649)) (la '(u64 -1))
+                (la (list 'f32 (f64/ 0.0 0.0))) (la '(f32 1)) (la '(what 1)))
+          (list "ok" "ok" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ok" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL"
+                "ERR_INTERNAL" "ERR_INTERNAL"))
+    (same "boundary FP8 addresses" (list (go 'cublaslt-fp8-gemm (list 'd (eleven p))) (go 'cublaslt-fp8-gemm (list 'd (eleven 0)))
+                                         (go 'cublaslt-fp8-gemm (list 'd)) (go 'cublaslt-fp8-gemm (list 'd (cdr (eleven p)))))
+          (list "ok" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL"))
+    (same "boundary attributes" (list (go 'fn-attr (list "quant" "x" 8 81920)) (go 'fn-attr (list "quant" "x" 7 81920))
+                                      (go 'fn-attr (list "quant" "x" 8 0))) (list "ok" "ERR_INTERNAL" "ERR_INTERNAL"))
+    (same "boundary cold fn-attr during capture refuses before driver step"
+          (let ((cap (c/rtstate-with-capturing st t)))
+            (list (code-of (c/submit-step! cap (c/make-hoststep 'fn-attr (list "quant" "x" 8 81920))))
+                  (code-of (c/submit-step! cap (c/make-hoststep 'fn-attr (list "quant" "x" 7 81920))))
+                  (code-of (c/submit-step! cap (c/make-hoststep 'fn-attr (list "quant" 42 8 81920))))
+                  (code-of (c/submit-step! cap (c/make-hoststep 'fn-attr (list 42 "x" 8 81920))))
+                  (code-of (c/submit-step! st (c/make-hoststep 'fn-attr (list "quant" 42 8 81920))))
+                  (code-of (c/submit-step! st (c/make-hoststep 'fn-attr (list 42 "x" 8 81920))))))
+          (list "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL"))
+    (same "boundary jagged steps" (list (go 'jba-reserve (list 0)) (go 'read-back (list 'other 8)) (go 'read-back (list 'jba-offsets 8))
+                                        (go 'stream-drain nil)) (list "ERR_INTERNAL" "ERR_INTERNAL" "ERR_CUDA" "ok"))
+    (same "boundary refuses the rest"
+          (list (go 'memset-u32 (list p 0)) (go 'memset-u32 (list p)) (go 'stream-sync (list 1)) (go 'no-such-step nil))
+          (list "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL"))
+    (same "boundary needs a stream"
+          (list (code-of (c/submit-step! s0 (c/launch1 "quant" "x" 1 1 1 nil))) (code-of (c/submit-step! s0 (c/make-hoststep 'stream-sync nil))))
+          (list "ERR_CUDA" "ERR_CUDA"))))
+
+;; Handles, addresses and sizes above 2^60 pass through parsing, the operand checks and the launch unchanged, and a handle of 0
+;; never becomes an operand.
+(def- test-wide () -> bool
+  (let* ((h1 1152921504606846979) (h2 9223372036854775812) (h3 18446744073709551109) (n 1152921504606847104)
+         (st (gpu 9 0 (list (list h1 8 1000) (list h2 8 1000) (list h3 8 1000)))) (big (car (c/rtstate-tensors (gpu 9 0 (list (list h1 8 n))))))
+         (line (lambda ((a int) (b int) (o int)) -> any (cat "RQ_MSE_GRAD_BF16 " (str a) " " (str b) " " (str o) " 1000 0.5")))
+         (ss (steps st (line h1 h2 h3)))
+         (fs (gpu 9 0 (list (list h1 9 384) (list h2 9 384) (list h3 8 256))))
+         (fd (lambda ((hs list)) -> any (x/make-fp8ltdesc hs 16 16 24 1.0 0.0 0 0 2 4 6 1 0 0 nil)))
+         (gs (gpu 9 0 (list (list h1 9 n) (list h2 9 1) (list h3 2 2) (list 5 8 n 4611686018427387904))))
+         (gn (lambda ((q int)) -> any (x/wgmma-grouped-gemm gs (x/make-wgmmagemmdesc (list h1 h2 h3 0 0 q) 1 n 1 1 1.0 1.0 2 1 0)))))
+    (chk "wide values" (not (or (fixnump h1) (fixnump (adr h1)) (fixnump n))))
+    (same "wide launch" (c/launchplan-args (car ss)) (list (list 'ptr (adr h1)) (list 'ptr (adr h2)) (list 'ptr (adr h3)) '(u64 1000) '(f32 0.5)))
+    (same "wide size" (list (c/slot-fits big 8 n 16) (c/slot-fits big 8 (+ n 1) 16) (c/slot-exact big n)) (list t nil t))
+    (same "handle 0" (list (code st (line 0 h2 h3)) (code st (line h1 0 h3)) (code st (line h1 h2 0)))
+          (list "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG"))
+    (same "wide FP8 handles" (code-of (x/fp8-lt-gemm-ex fs (fd (list h1 h2 0 h3 0 0 0 0 0 0 0)))) "ok")
+    (same "wide FP8 alias" (code-of (x/fp8-lt-gemm-ex (moved fs h3 h1 0) (fd (list h1 h2 0 h3 0 0 0 0 0 0 0)))) "ERR_INVALID_ARG")
+    (same "stale optional FP8 handle" (code-of (x/fp8-lt-gemm-ex fs (fd (list h1 h2 0 h3 0 0 0 0 0 77 0)))) "ERR_STALE_HANDLE")
+    (same "wide GEMM sizes" (nth 7 (c/launchplan-args (nth 0 (cdr (gn 5))))) (list 'i64 n))
+    (same "stale GEMM output" (code-of (gn 77)) "ERR_STALE_HANDLE")
+    (same "wide swish" (code-of (x/swish-ln-fwd-plan st nil nil (list (adr h1) 0 (adr h2) (adr h3) 0 0 0 0 0 0 0) n 512 0.00001 0.0 2)) "ok")
+    (same "wide colred" (nth 0 (c/launchplan-args (car (cdr (x/colred-sum-plan 2 (adr h1) (adr h2) 0 1 64 65536))))) (list 'ptr (adr h1)))
+    (same "colred null" (list (code-of (x/colred-sum-plan 2 0 (adr h2) 0 1 64 65536)) (code-of (x/colred-sum-plan 2 (adr h1) 0 0 1 64 65536)))
+          (list "ERR_INVALID_ARG" "ERR_INVALID_ARG"))))
+
+;; Verb list, tag map and foreign verbs. A verb that already has an owner stops the registration.
+(def- test-registry () -> bool
+  (let* ((vs (x/cuda-recsys-ext-verb-names)) (reg (x/cuda-recsys-ext-register-verbs! (map "PING" 100))) (m (cdr reg)))
+    (same "verb count" (length vs) 50) (same "registry" (list (car reg) (len m) (get m "PING") (get m "JBA_DENSE_BMM")) '(ok 51 100 103))
+    (same "duplicate verbs" (list (x/cuda-recsys-ext-register-verbs! (map "TBE_FWD_F16" 101)) (x/cuda-recsys-ext-register-verbs! m))
+          (list (cons 'err "duplicate verb TBE_FWD_F16") (cons 'err "duplicate verb QUANT_WARMUP")))
+    (same "unknown" (reply (gpu 9 0 nil) "QUANT_NOPE") "ERR_UNKNOWN_VERB unknown verb QUANT_NOPE")
+    (chk "prefix is not ownership"
+         (not (or (x/cuda-recsys-ext-known-p "LLAMA3_KV_SEND") (x/cuda-recsys-ext-known-p "LLAMA3_MIG_NOPE")
+                  (x/cuda-recsys-ext-known-p "RQ_PREPARE2"))))))
+
+;; ---- planners without a verb ----
+
+;; Column reduction: a launch for each pass, and the trust list.
+(def- test-colred ((sigs map)) -> bool
+  (let* ((sha "d964d6af34df8cfa593629d8b53cdbdcd9d5b8fccedfdb21b0668a485c014828")
+         (tag (x/colred-kernel-tag "cuda_op_reduce_sum_f32" 7 64 1 1 0 sha t))
+         (two (cdr (x/colred-sum-plan tag 4096 8192 12288 1 16648 64))) (one (cdr (x/colred-sum-plan 2 4096 8192 0 1 64 65536)))
+         (f64s (cdr (x/colred-sum-plan 5 4096 8192 12288 1 16648 64))))
+    (same "colred geometry" (x/colred-geom 1 16648 64) '(2 130 1 129 8320))
+    (same "colred passes" (shows two) (list "alien_colred_w32p 2 130 32x8 0" "alien_colred_w32f 2 1 32x8 0"))
+    (same "colred single" (length one) 1) (check-steps sigs (append two (append one f64s)) (map)) (same "colred tag" tag 9)
+    (same "colred user kernel" (x/colred-kernel-tag "cuda_op_reduce_sum_f32" 7 64 1 1 0 "00" t) 0)
+    (same "colred switch" (x/colred-kernel-tag "cuda_op_reduce_sum_f32" 7 64 1 1 0 sha nil) 0)
+    (chk "colred route" (x/colred-route-p tag 1 64 256 4 1 1 64 4096 8192))
+    (chk "colred short axis" (not (x/colred-route-p tag 1 4 256 4 1 1 64 4096 8192)))
+    (same "colred scratch" (code-of (x/colred-sum-plan tag 4096 8192 0 1 16648 64)) "ERR_OOM") (chk "colred outer" (null (x/colred-geom 65536 8 8)))))
+
+;; Fails unless every name is an entry of the module.
+(def- entries-exist ((sigs map) (key str) (ns list)) -> bool
+  (or (null ns) (and (chk (cat "no PTX entry " key "/" (car ns)) (sig-of sigs key (car ns))) (entries-exist sigs key (cdr ns)))))
+
+;; Fast HSTU, TBE and SwishLN: kernel names, layouts and launches.
+(def- test-fast ((sigs map)) -> bool
+  (let* ((hs (lambda (bwd d tc) -> any (nth 1 (cdr (hstu bwd 8 d 1 tc)))))
+         (tb (lambda (dt d) -> any (nth 1 (cdr (x/tbe-fwd-plan dt 100 3 d 50 1 nil)))))
+         (la (cdr (x/tbe-bwd-layout 10000 5000 32))) (sr (x/tbe-bwd-schedule 8 32 t nil)) (g9 (gpu 9 0 nil)) (g8 (gpu 8 0 nil))
+         (f (list 4096 0 8192 12288 0 16384 0 20480 24576 0 0)) (b (list 4096 8192 0 0 12288 16384 20480 0 0 0))
+         (w (list 4096 8192 0 0 0 12288 16384 20480 24576 28672)))
+    (entries-exist sigs "hstu_fast" (append (hs t 32 1) (hs t 64 1) (hs t 128 1) (hs nil 32 0) (hs nil 64 0) (hs nil 64 1) (hs t 64 0)))
+    (entries-exist sigs "tbe_fast"
+                   (append (list (tb 8 64) (tb 7 64) (tb 0 64) (tb 0 16)) (x/tbe-bwd-schedule 0 64 nil nil) (x/tbe-bwd-schedule 7 16 nil nil)))
+    (entries-exist sigs "tbe_sr" (drop 6 sr)) (same "tbe aligned" (mod (nth 1 la) 256) 0) (same "tbe schedule" (length sr) 8)
+    (same "strict hstu" (code-of (x/hstu-fast-plan (hstu-req nil 8 256 0) 2 1 9)) "ERR_CUDA")
+    (same "modes" (list (x/fast-mode "0") (x/fast-mode "1") (x/fast-mode "2") (x/fast-mode "x")) '(0 1 2 1))
+    (check-steps sigs
+                 (append (list (x/tbe-silu-plan 4096 1000 8)) (cdr (x/swish-ln-fwd-plan g9 nil nil f 64 512 0.00001 0.0 2))
+                         (cdr (x/swish-ln-fwd-plan g8 nil nil f 64 100 0.00001 0.0 2)) (cdr (x/swish-ln-fwd-plan g8 t t f 64 512 0.00001 0.0 2))
+                         (cdr (x/swish-ln-bwd-dx-plan g9 nil nil b 64 512 0.0 0)) (cdr (x/swish-ln-bwd-dx-plan g8 t nil b 64 77 0.0 0))
+                         (cdr (x/swish-ln-bwd-dwdb-plan nil nil t w 64 512 8 2)) (cdr (x/swish-ln-bwd-dwdb-plan t nil nil w 64 512 8 2)))
+                 (map))
+    (same "swish kernel" (show (car (cdr (x/swish-ln-fwd-plan g9 nil nil f 64 512 0.00001 0.0 2)))) "alien_swishln_fwd_bf16_d512_sm_89 8 1 256x1 0")
+    (same "swish mean" (code-of (x/swish-ln-bwd-dwdb-plan nil nil t w 64 512 8 0)) "ERR_INVALID_ARG")
+    (same "swish alignment" (code-of (x/swish-ln-fwd-plan g9 nil nil (cons 4097 (cdr f)) 64 512 0.00001 0.0 2)) "ERR_INVALID_ARG")))
+
+;; An HSTU request over 2 batches of 512 tokens in all, with 4 heads of d values, 16 positions and bias kind bm.
+(def- hstu-req ((bwd bool) (dt i64) (d int) (bm i64)) -> x/HstuReq (x/make-hstureq bwd dt 2 512 4 d 16 bm 4 nil t nil (list 4096 8192 12288 16384)))
+
+;; Its plan, when that is not strict.
+(def- hstu ((bwd bool) (dt i64) (d int) (bm i64) (tc i64)) -> (pair sym any) (x/hstu-fast-plan (hstu-req bwd dt d bm) 1 tc 9))
+
+;; The rules of the C runtime for fast HSTU: the dtype, the head sizes of the tensor cores, and the kind of the bias, which the
+;; caller declares and which its size does not tell.
+(def- test-hstu ((sigs map)) -> bool
+  (let* ((pick (lambda (r) -> any (nth 0 (cdr r)))) (names (lambda (r) -> any (nth 1 (cdr r)))) (scratch (lambda (r) -> any (nth 2 (cdr r))))
+         (at-ptrs (lambda (ps) -> any (x/make-hstureq nil 8 2 512 4 64 16 0 0 nil nil nil ps)))
+         (rel (x/make-hstureq t 8 1 512 961 64 31 1 1 nil nil nil (list 16 32 48 64)))
+         (dense (x/make-hstureq t 8 1 512 961 64 31 2 0 nil nil nil (list 16 32 48 64)))
+         (long (lambda (s bm) -> any (x/make-hstureq nil 8 2 9000 4 64 s bm 4 nil nil nil (list 16 32 48)))))
+    (same "hstu dtypes" (list (pick (hstu nil 0 64 0 1)) (pick (hstu nil 8 64 0 1)) (pick (hstu nil 7 64 0 1)) (pick (hstu t 7 64 1 1))) '(1 2 0 0))
+    (same "hstu strict f16" (code-of (x/hstu-fast-plan (hstu-req nil 7 64 0) 2 1 9)) "ERR_CUDA")
+    (same "hstu head sizes" (list (x/hstu-tc-variant 8) (x/hstu-tc-variant 12) (x/hstu-tc-variant 36) (x/hstu-tc-variant 40) (x/hstu-tc-variant 72))
+          '(0 -1 -1 1 -1))
+    (same "hstu head size 36" (cdr (hstu nil 8 36 0 1)) (list 1 (list "alien_hstu_ff_prep" "alien_hstu_ff_fwd_r4") 0))
+    (same "hstu relative bias" (cdr (hstu t 8 64 1 1))
+          (list 2 (list "alien_hstu_ff_prep" "alien_hstu_tc_dq_t4" "alien_hstu_tc_dkv_t4" "alien_hstu_ff_dbrel") 248))
+    (same "hstu dense bias" (cdr (hstu t 8 64 2 1))
+          (list 1 (list "alien_hstu_ff_prep" "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4" "alien_hstu_ff_dbdense") 32768))
+    (same "hstu full dense bias" (names (x/hstu-fast-plan (x/make-hstureq t 8 2 512 4 64 16 2 0 t t nil (list 16 32 48 64)) 1 1 9))
+          (list "alien_hstu_ff_prep" "zero-bias" "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4"))
+    (same "hstu no bias" (list (names (hstu t 8 64 0 1)) (scratch (hstu t 8 64 0 1)))
+          (list (list "alien_hstu_ff_prep" "alien_hstu_tc_dq_t4" "alien_hstu_tc_dkv_t4") 0))
+    (same "hstu bias sizes" (list (x/hstu-bias-numel rel) (x/hstu-bias-numel dense) (x/hstu-bias-numel (hstu-req t 8 64 2))) '(61 961 1024))
+    (same "hstu equal sizes" (list (x/hstu-bias-numel (x/make-hstureq t 8 1 512 3 64 1 1 1 nil nil nil nil))
+                                   (x/hstu-bias-numel (x/make-hstureq t 8 1 512 3 64 1 2 0 nil nil nil nil))
+                                   (names (x/hstu-fast-plan (x/make-hstureq t 0 1 512 3 64 1 1 1 nil nil nil '(16 32 48 64)) 1 1
+                                                            9)) (names (x/hstu-fast-plan (x/make-hstureq t 0 1 512 3 64 1 2 0 nil nil nil '(16 32 48 64)) 1 1 9)))
+          (list 1 1 (list "alien_hstu_ff_prep" "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4" "alien_hstu_ff_dbrel")
+                (list "alien_hstu_ff_prep" "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4" "alien_hstu_ff_dbdense")))
+    (same "hstu alignment" (list (pick (x/hstu-fast-plan (at-ptrs '(16 32 48)) 1 1 9)) (pick (x/hstu-fast-plan (at-ptrs '(16 32 56)) 1 1 9))) '(2 1))
+    (same "hstu positions" (list (pick (x/hstu-fast-plan (long 2048 1) 1 1 9)) (pick (x/hstu-fast-plan (long 2049 1) 1 1 9))
+                                 (pick (x/hstu-fast-plan (long 5000 0) 1 1 9)) (pick (x/hstu-fast-plan (long 16 3) 1 1 9))) '(2 0 2 0))
+    (same "hstu workspace limit"
+          (list (pick (x/hstu-fast-plan (x/make-hstureq t 8 64 9000 16 64 2048 1 16 nil nil nil '(16 32 48 64)) 1 1 9))
+                (pick (x/hstu-fast-plan (x/make-hstureq t 8 5 9000 16 64 1024 2 0 nil nil nil '(16 32 48 64)) 1 1 9))
+                (pick (x/hstu-fast-plan (x/make-hstureq t 8 4 9000 16 64 1024 2 0 nil nil nil '(16 32 48 64)) 1 1 9)))
+          '(2 0 1))
+    (same "hstu strict tensor cores"
+          (list (code-of (x/hstu-fast-plan (hstu-req nil 8 64 0) 1 2 7)) (pick (x/hstu-fast-plan (hstu-req nil 8 64 0) 1 1 7))) (list "ERR_CUDA" 1))
+    (same "hstu odd bytes" (names (x/hstu-fast-plan (x/make-hstureq nil 8 1 1 1 3 1 0 0 nil nil nil '(16 32 48)) 1 1 9))
+          (list "zero-out" "alien_hstu_ff_fwd_r2"))
+    (entries-exist sigs "hstu_fast" (append (names (hstu t 8 64 2 1)) (names (hstu t 8 128 1 1)) (names (hstu nil 0 128 0 1))))))
+
+;; ---- operands of the FP8 and WGMMA calls ----
+
+;; An FP8 product of 4 by 16 with 16 by 8 values that uses all eleven operands, which have the handles 1 to 11 here.
+(def- fp8-full ((hs list)) -> x/Fp8LtDesc (x/make-fp8ltdesc hs 4 8 16 1.0 1.0 0 0 1 2 1 2 0 0 nil))
+(def- fp8-rows () -> list '((1 9 64) (2 9 128) (3 9 32) (4 9 32) (5 8 8) (6 0 4) (7 0 8) (8 0 1) (9 0 1) (10 0 1) (11 0 4)))
+
+;; A product of m by 24 with 24 by 16 values into bf16, from tensors 1 and 2 into tensor 4.
+(def- fp8-desc ((m int) (beta f64)) -> x/Fp8LtDesc (x/make-fp8ltdesc '(1 2 0 4 0 0 0 0 0 0 0) m 16 24 1.0 beta 0 0 2 4 6 1 0 0 nil))
+
+;; Jagged attention in bf16 with 4 query heads and 2 key heads of 64 values, and its tensors for 2 batches of 8 tokens each.
+(def- attn-desc ((b int) (tq int) (tk int) (mq int)) -> x/WgmmaAttnDesc (attn-with '(1 2 3 4 5 6 7) b tq tk mq))
+(def- attn-with ((hs list) (b int) (tq int) (tk int) (mq int)) -> x/WgmmaAttnDesc (x/make-wgmmaattndesc hs b tq tk mq 4 2 64 1 0.125 1.0 0 0))
+(def- attn-rows () -> list '((1 8 2048) (2 8 1024) (3 8 1024) (4 2 3) (5 2 3) (6 8 2048) (7 0 32)))
+
+;; Grouped GEMM in bf16, and its tensors for 2 groups with 8 rows in all, K of 4 and N of 8.
+(def- gemm-desc ((g int) (tm int) (k int) (n int)) -> x/WgmmaGemmDesc (gemm-with '(1 2 3 4 5 6) g tm k n))
+(def- gemm-with ((hs list) (g int) (tm int) (k int) (n int)) -> x/WgmmaGemmDesc (x/make-wgmmagemmdesc hs g tm k n 1.0 1.0 1 0 0))
+(def- gemm-rows () -> list '((1 8 32) (2 8 64) (3 2 3) (4 8 16) (5 0 2) (6 8 64)))
+
+;; Error text of a result, or ok.
+(def- msg-of ((r (pair sym any))) -> str (if (c/rt-err-p r) (cat (c/rterr-code (cdr r)) " " (c/rterr-msg (cdr r))) "ok"))
+
+;; Fails unless a result is an error with code cd whose text contains part.
+(def- refused ((name str) (r (pair sym any)) (cd str) (part str)) -> bool
+  (chk (cat name ": want " cd " .. " part ", got " (msg-of r))
+       (and (c/rt-err-p r) (equal (c/rterr-code (cdr r)) cd) (s/contains (c/rterr-msg (cdr r)) part))))
+
+;; Every check of every operand of a call. go runs the call with a list of handles, st holds the tensors 1 to n, kinds has an r
+;; for each required one, and outs are the positions of the outputs. residual is the position that may be the first output.
+(def- operand-checks ((name str) (go any) (st c/RtState) (n i64) (kinds str) (outs list) (residual i64) (i i64)) -> bool
+  (or (fx>= i n)
+      (let* ((hd (fx+ i 1)) (x (c/rt-find-tensor st hd)) (dt (c/tensorslot-dtype x)) (eb (c/dtype-bytes dt)) (m (c/tensorslot-numel x))
+             (nb (c/tensorslot-nbytes x)) (p (c/slot-addr x)) (cu (c/tensorslot-is-cuda x))
+             (hs (upto 1 n)) (id (cat name " operand " (str i))) (try (lambda (y) -> any (go (with-slot st y) hs))))
+        (chk (cat id " is good: " (msg-of (go st hs))) (not (c/rt-err-p (go st hs))))
+        (refused (cat id " on the other side") (try (slot-of hd dt m nb (not cu) p)) "ERR_INVALID_ARG" "backend mismatch")
+        (refused (cat id " at 0") (try (slot-of hd dt m nb cu 0)) "ERR_INVALID_ARG" "null or misaligned")
+        (or (fx= eb 1) (refused (cat id " off its alignment") (try (slot-of hd dt m nb cu (+ p 1))) "ERR_INVALID_ARG" "null or misaligned"))
+        (refused (cat id " past the last address") (try (slot-of hd dt m nb cu (- 18446744073709551616 nb))) "ERR_INVALID_ARG" "null or misaligned")
+        (refused (cat id " with other bytes") (try (slot-of hd dt m (+ nb 1) cu p)) "ERR_INVALID_ARG" "malformed backing")
+        (refused (cat id " with an unknown dtype") (try (slot-of hd 77 m nb cu p)) "ERR_INVALID_ARG" "malformed backing")
+        (refused (cat id " with another dtype") (try (slot-of hd 1 m (* m 8) cu p)) "ERR_DTYPE" "dtype mismatch")
+        (refused (cat id " with one element more") (try (slot-of hd dt (+ m 1) (* (+ m 1) eb) cu p)) "ERR_SHAPE" "numel mismatch")
+        (refused (cat id " with one element less") (try (slot-of hd dt (- m 1) (* (- m 1) eb) cu p)) "ERR_SHAPE" "numel mismatch")
+        (refused (cat id " stale") (go (c/rtstate-with-tensors st (without (c/rtstate-tensors st) hd)) hs) "ERR_STALE_HANDLE" "stale")
+        (if (fx= (byte kinds i) 114)
+          (refused (cat id " left out") (go st (replaced hs i 0)) "ERR_INVALID_ARG" "missing required")
+          (chk (cat id " left out: " (msg-of (go st (replaced hs i 0)))) (not (c/rt-err-p (go st (replaced hs i 0))))))
+        (overlap-checks id go st hs hd outs (if (fx= i residual) (car outs) -1))
+        (operand-checks name go st n kinds outs residual (fx+ i 1)))))
+
+;; The integers lo to hi.
+(def- upto ((lo i64) (hi i64)) -> list (if (fx> lo hi) nil (cons lo (upto (fx+ lo 1) hi))))
+
+;; Moves the operand with handle hd onto each output, into its first and last bytes, and next to it on both sides.
+(def- overlap-checks ((id str) (go any) (st c/RtState) (hs list) (hd i64) (outs list) (free i64)) -> bool
+  (or (null outs)
+      (let* ((o (fx+ (car outs) 1)) (nb (c/tensorslot-nbytes (c/rt-find-tensor st hd))) (no (c/tensorslot-nbytes (c/rt-find-tensor st o)))
+             (at-off (lambda (off) -> any (go (moved st hd o off) hs)))
+             (bad (lambda (w off) -> any (refused (cat id w " output " (str (car outs))) (at-off off) "ERR_INVALID_ARG" "overlaps another operand"))))
+        (if (fx= o hd)
+          t
+          (progn
+            (if (fx= free (car outs)) (chk (cat id " as the output itself: " (msg-of (at-off 0))) (not (c/rt-err-p (at-off 0)))) (bad " on" 0))
+            (bad " in the last bytes of" (- no 4)) (or (<= nb 4) (bad " in the first bytes of" (- 4 nb)))
+            (chk (cat id " after output " (str (car outs))) (not (c/rt-err-p (at-off no))))
+            (chk (cat id " before output " (str (car outs))) (not (c/rt-err-p (at-off (- 0 nb)))))))
+        (overlap-checks id go st hs hd (cdr outs) free))))
+
+;; The operand checks on a device and on the host, the ranges of the shapes, and the steps of good calls.
+(def- test-operands () -> bool
+  (let* ((fg (lambda (st hs) -> any (x/fp8-lt-gemm-ex st (fp8-full hs))))
+         (ag (lambda (st hs) -> any (x/wgmma-jagged-attn-fwd st (attn-with hs 2 8 8 5))))
+         (gg (lambda (st hs) -> any (x/wgmma-grouped-gemm st (gemm-with hs 2 8 4 8))))
+         (g (lambda (rows) -> any (gpu 9 0 rows))) (h (lambda (rows) -> any (cpu rows (map)))) (one (cpu '((1 9 1)) (map))) (huge 4611686018427387904)
+         (imax 9223372036854775807)
+         (texts (lambda (r) -> any (step-texts (cdr r)))) (empty-k (gpu 9 0
+                                                                        '((1 8 2048) (2 8 0) (3 8 0) (4 2 3) (5 2 3)
+                                                                          (6 8 2048)))) (as (g (attn-rows))) (gs (g (gemm-rows))))
+    (operand-checks "fp8" fg (g (fp8-rows)) 11 "rrrrrrroooo" '(3 9 10) 2 0) (operand-checks "fp8 host" fg (h (fp8-rows)) 11 "rrrrrrroooo" '(3 9 10) 2
+                                                                              0)
+    (operand-checks "attention" ag as 7 "rrrrrro" '(5 6) -1 0) (operand-checks "attention host" ag (h (attn-rows)) 7 "rrrrrro" '(5 6) -1 0)
+    (operand-checks "gemm" gg gs 6 "rrroor" '(5) -1 0) (operand-checks "gemm host" gg (h (gemm-rows)) 6 "rrroor" '(5) -1 0)
+    ;; One host tensor of one byte in the place of every operand, on a session with a device.
+    (let ((mix (c/rtstate-with-tensors (g nil) (c/rtstate-tensors one))))
+      (refused "fp8 one byte" (fg mix '(1 1 1 1 1 1 1 1 1 1 1)) "ERR_INVALID_ARG" "backend mismatch")
+      (refused "attention one byte" (ag mix '(1 1 1 1 1 1 1)) "ERR_INVALID_ARG" "backend mismatch")
+      (refused "gemm one byte" (gg mix '(1 1 1 1 1 1)) "ERR_INVALID_ARG" "backend mismatch"))
+    (same "good calls on the host" (list (fg (h (fp8-rows)) (upto 1 11)) (ag (h (attn-rows)) (upto 1 7)) (gg (h (gemm-rows)) (upto 1 6)))
+          (list (cons 'ok "cpu") (cons 'ok "cpu") (cons 'ok "cpu")))
+    (same "fp8 addresses" (nth 1 (c/hoststep-args (nth 0 (cdr (fg (g (fp8-rows)) (upto 1 11))))))
+          (list (list 'ptr (adr 1)) (list 'ptr (adr 2)) (list 'ptr (adr 3)) (list 'ptr (adr 4)) (list 'ptr (adr 5)) (list 'ptr (adr 6))
+                (list 'ptr (adr 7)) (list 'opt (adr 8)) (list 'opt (adr 9)) (list 'opt (adr 10)) (list 'opt (adr 11))))
+    (same "attention steps" (texts (ag as (upto 1 7)))
+          (list "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89[t1 t2 t3 t4 t5 t6 t7? 2 8 8 4 2 0.125 1.0 1]"))
+    (same "gemm steps" (texts (gg gs (upto 1 6))) (list "alien_fb_grouped_gemm_bf16_bf16_sm_89[t1 t2 t3 t4? t5? t6 2 8 4 8 1.0 1.0 1 0]"))
+    (same "attention without keys" (texts (x/wgmma-jagged-attn-fwd (with-slot empty-k (slot-of 2 8 0 0 t 0)) (attn-with '(1 2 3 4 5 6 0) 2 8 0 5)))
+          (list "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89[t1 t1 t3 t4 t5 t6 0? 2 8 0 4 2 0.125 1.0 1]"))
+    (same "gemm without columns" (texts (gg-empty)) (list "alien_fb_grouped_gemm_bf16_bf16_sm_89[t3 t3 t3 0? 0? t6 2 8 0 8 1.0 1.0 1 0]"))
+    ;; Empty batches have no steps, but their operands count.
+    (same "empty calls" (list (x/wgmma-jagged-attn-fwd (g '((1 8 0) (2 8 1024) (3 8 1024) (4 2 1) (5 2 1) (6 8 0) (7 0 0))) (attn-desc 0 0 8 0))
+                              (x/wgmma-grouped-gemm (g '((1 8 0) (2 8 0) (3 2 1) (4 8 0) (5 0 0) (6 8 0)))
+                                                    (gemm-desc 0 0 4 8))) (list (cons 'ok nil) (cons 'ok nil)))
+    (refused "empty attention, stale" (x/wgmma-jagged-attn-fwd (g nil) (attn-desc 0 0 0 0)) "ERR_STALE_HANDLE" "stale q")
+    (refused "empty gemm, stale" (x/wgmma-grouped-gemm (g nil) (gemm-desc 0 0 0 0)) "ERR_STALE_HANDLE" "stale x")
+    ;; Shapes that leave 64 bits, alone or as a product, and the limits of the grid.
+    (ranges "attention" (lambda (v) -> any (x/wgmma-jagged-attn-fwd as (attn-desc (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v))))
+            "shape overflow or grid limit"
+            (list (list imax 8 8 5) (list 2 huge 8 5) (list 2 8 huge 5) (list 0 0 0 (+ imax 1)) (list 0 (+ imax 1) 0 0) (list 2 8 8 4194241)
+                  (list 536870912 8 8 5)))
+    (ranges "gemm" (lambda (v) -> any (x/wgmma-grouped-gemm gs (gemm-desc (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v)))) "shape overflow"
+            (list (list imax 8 4 8) (list 2 huge 4 8) (list 2 8 huge 8) (list 2 8 4 huge) (list 0 (+ imax 1) 0 0) (list 0 0 0 (+ imax 1))
+                  (list 0 0 (+ imax 1) 0)))
+    (refused "attention below 0" (x/wgmma-jagged-attn-fwd as (attn-desc -1 8 8 5)) "ERR_INVALID_ARG" "invalid descriptor")
+    (refused "gemm below 0" (x/wgmma-grouped-gemm gs (gemm-desc 2 8 4 -8)) "ERR_INVALID_ARG" "invalid descriptor")
+    ;; The widest attention kernel stages more than 48 KB.
+    (same "attention attribute" (shows (cdr (x/wgmma-jagged-attn-fwd (gpu 8 0 '((1 8 8192) (2 8 4096) (3 8 4096) (4 2 3) (5 2 3) (6 8 8192)))
+                                                                     (x/make-wgmmaattndesc '(1 2 3 4 5 6 0) 2 8 8 5 4 2 256 1 0.125 1.0 0 0))))
+          (list "fn-attr" "alien_fb_jag_attn_fwd_bf16_bf16_d256_sm_80 8 1 256x1 54272"))
+    (same "fp8 cold capture" (code-of (fg (c/rtstate-with-capturing (g (fp8-rows)) t) (upto 1 11))) "ERR_INVALID_ARG")))
+
+;; Fails unless a call refuses each list of sizes for its shape.
+(def- ranges ((name str) (go any) (why str) (vs list)) -> bool
+  (or (null vs) (progn (refused (cat name " with " (format-sexp (car vs))) (go (car vs)) "ERR_SHAPE" why) (ranges name go why (cdr vs)))))
+
+;; A grouped GEMM with K of 0, whose x and w have no elements and no address.
+(def- gg-empty () -> (pair sym any)
+  (x/wgmma-grouped-gemm (with-slot (with-slot (gpu 9 0 '((1 8 0) (2 8 0) (3 2 3) (6 8 64))) (slot-of 1 8 0 0 t 0)) (slot-of 2 8 0 0 t 0))
+                        (gemm-with '(1 2 3 0 0 6) 2 8 0 8)))
+
+;; Fields of an FP8 descriptor that contradict each other.
+(def- test-fp8-desc () -> bool
+  (let ((v (lambda (hs beta dd bd epi sm) -> any (code-of (x/fp8-lt-validate (x/make-fp8ltdesc hs 4 8 16 1.0 beta 0 0 dd bd epi sm 0 0 nil))))))
+    (same "fp8 descriptors"
+          (list (v '(1 2 3 4 0 0 0 0 0 0 0) 1.0 2 4 0 0) (v '(1 2 3 4 0 0 0 0 0 0 0) 0.0 2 4 0 0) (v '(1 2 3 4 0 0 0 0 0 0 0) 1e-60 2 4 0 0)
+                (v '(1 2 0 4 0 0 0 8 0 0 0) 0.0 1 4 0 0) (v '(1 2 0 4 5 0 0 0 0 0 0) 0.0 2 4 0 0)
+                (v '(1 2 0 4 5 0 0 0 0 0 0) 0.0 2 1 1 0) (v '(1 2 0 4 0 6 0 0 0 0 0) 0.0 2 4 0 0) (v '(1 2 0 4 0 0 0 0 9 0 0) 0.0 2 4 0 0)
+                (v '(1 2 0 4) 0.0 2 4 0 0) (v '(1 2 0 4 0 0 0 0 0 0 0) (f64/ 0.0 0.0) 2 4 0 0))
+          (list "ok" "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_DTYPE" "ERR_INVALID_ARG" "ERR_INVALID_ARG"
+                "ERR_INVALID_ARG" "ERR_INVALID_ARG"))))
+
+;; The activations of the CPU reference. The wanted numbers are tanh-GELU and SiLU to 16 digits.
+(def- test-activations () -> bool
+  (let* ((inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)) (nan (f64/ 0.0 0.0)) (e (lambda (i v) -> any (x/cpu-epilogue i v)))
+         (near (lambda (name got want) -> any
+                       (chk (cat name ": got " (format-sexp got))
+                            (and (f64< (f64- got want) 1e-15) (f64< (f64- want got) 1e-15))))) (nan-p (lambda ((v f64)) -> bool (not (f64= v v)))))
+    (near "GELU(1)" (e 4 1.0) 0.8411919906082768) (near "GELU(-1)" (e 5 -1.0) -0.15880800939172324)
+    (near "GELU(0.001)" (e 4 0.001) 0.000500398942213582) (near "SiLU(1)" (e 6 1.0) 0.7310585786300049)
+    (near "SiLU(-1)" (e 7 -1.0) -0.2689414213699951)
+    (chk "NaN passes" (and (nan-p (e 0 nan)) (nan-p (e 2 nan)) (nan-p (e 3 nan)) (nan-p (e 4 nan)) (nan-p (e 5 nan)) (nan-p (e 6 nan))
+                           (nan-p (e 7 nan))))
+    (same "activations at minus infinity" (list (e 0 ninf) (e 2 ninf) (e 4 ninf) (e 6 ninf) (e 7 ninf)) (list ninf 0.0 0.0 0.0 0.0))
+    (same "activations at infinity" (list (e 1 inf) (e 3 inf) (e 4 inf) (e 6 inf)) (list inf inf inf inf))
+    (same "ReLU" (list (e 2 -2.0) (e 3 3.0) (e 1 -2.0)) '(0.0 3.0 -2.0)) (chk "SiLU(-70) is not 0" (f64< (e 6 -70.0) -2.7e-29))
+    (chk "NaN in the reference product" (nan-p (nth 0 (nth 0 (x/cpu-gemm (list (list nan)) '((1.0)) 1.0 nil 2)))))))
+
+;; FP8 and WGMMA descriptors, the CPU reference and the Metal rules.
+(def- test-ffi ((sigs map)) -> bool
+  (let* ((st (gpu 9 0 '((1 9 384) (2 9 384) (4 8 256))))
+         (at-d (lambda (dt out hd) -> any
+                 (let ((q (fx* 512 hd)) (id (if (fx= dt 1) 9 8)))
+                   (x/wgmma-jagged-attn-fwd (gpu 9 0
+                                                 (list (list 1 id q) (list 2 id (fx/ q 2)) (list 3 id (fx/ q 2)) (list 4 2 3) (list 5 2 3)
+                                                       (list 6 (if (fx= out 1) 9 8) q) (list 7 0 512)))
+                                            (x/make-wgmmaattndesc '(1 2 3 4 5 6 7) 2 128 128 65 4 2 hd 1 0.125 1.0 dt out)))))
+         (gm (lambda (major dt out) -> any
+               (let ((id (if (fx= dt 1) 9 8)))
+                 (x/wgmma-grouped-gemm (gpu major 0
+                                            (list (list 1 id 8192) (list 2 id 4096) (list 3 2 3) (list 4 0 64)
+                                                  (list 6 (case out (0 8) (1 9) (else 0)) 4096)))
+                                       (x/make-wgmmagemmdesc '(1 2 3 4 0 6) 2 128 64 32 1.0 1.0 2 dt out)))))
+         (plan (lambda (r) -> any (nth 0 (cdr r)))) (ref (x/fp8-lt-cpu-gemm '((1.0 2.0)) '((3.0) (4.0)) 1.0 nil 0))
+         (mt (c/make-rtstate nil 0 0 0 nil nil 0 nil (map) nil nil nil t (map) 1)))
+    (same "fp8 decode" (list (x/fp8-decode-e4m3 56) (x/fp8-decode-e5m2 60) (x/fp8-decode-e4m3 126)) '(1.0 1.0 448.0))
+    (same "fp8 valid" (cdr (x/fp8-lt-validate (fp8-desc 16 0.0))) '(384 384 256))
+    (same "fp8 dims" (code-of (x/fp8-lt-validate (fp8-desc 2147483648 0.0))) "ERR_SHAPE")
+    (same "fp8 step" (shows (cdr (x/fp8-lt-gemm-ex st (fp8-desc 16 0.0)))) (list "cublaslt-fp8-gemm"))
+    (same "fp8 cpu" (nth 0 (nth 0 (nth 0 ref))) 11.0) (entries-exist sigs "fp8_aux_sm89" (list "alien_fp8_post_epilogue"))
+    (same "fp8 prepare" (x/fp8-lt-prepare st 0) (cons 'ok "ready")) (same "wgmma arch" (x/wgmma-arch st) "sm_90a")
+    (same "wgmma prepare" (x/wgmma-prepare st) (cons 'ok "sm_90a"))
+    (check-steps sigs (list (plan (at-d 0 0 64)) (plan (at-d 1 0 256)) (plan (at-d 1 1 128)) (plan (gm 9 1 0)) (plan (gm 9 1 1)) (plan (gm 9 1 2))
+                            (plan (gm 9 0 2)) (plan (gm 8 1 0))) (map))
+    (same "wgmma grid" (show (plan (at-d 0 0 64))) "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89 8 2 128x1 14336")
+    (same "wgmma f32 bias" (nth 13 (c/launchplan-args (plan (gm 9 1 0)))) '(i32 1))
+    (same "metal buffers" (step-texts (list (cdr (x/metal-op-plan mt "alien_add_f32" '(1000) '(11 12 13)))
+                                            (cdr (x/metal-op-plan mt "alien_gemm_f32" '(16 32 64) '(5 6 7)))))
+          (list "alien_add_f32[11 12 13 1000]" "alien_gemm_f32_sg[5 6 7 16 32 64]"))
+    (same "metal buffer tags" (c/launchplan-args (cdr (x/metal-op-plan mt "alien_copy_strided_f32" '(4) '(8 9)))) '((buf 8) (buf 9) (i64 4)))
+    (same "metal null buffer" (code-of (x/metal-op-plan mt "alien_add_f32" '(8) '(1 0 3))) "ERR_INVALID_ARG")
+    (same "metal names" (x/metal-kernel-count) 18) (same "metal split" (x/metal-sdpa-auto-split 4 1) 4)
+    (same "metal copy" (x/metal-copy3d-check '(2 2 4 0 8 4 0 8 4) 64 64) (cons 'ok 16))
+    (same "metal overlap" (code-of (x/metal-copy3d-check '(2 2 4 0 8 4 0 8 2) 64 64)) "ERR_INVALID_ARG")
+    (same "metal absent" (code-of (x/metal-op-plan st "alien_add_f32" '(8) '(1 2 3))) "ERR_NO_CUDA")))
+
+;; Tensors that lead the arguments of a verb. 0 is for a verb that takes none.
+(def- slot-count ((verb str)) -> i64
+  (case verb
+    (("QUANT_PACK_W8" "RQ_WUKONG_FM_BF16" "RQ_MSE_GRAD_BF16" "DLRM_INTERACT_BWD_BF16" "BIAS_RELU_BF16" "BIAS_RELU_FWD_BF16"
+      "GEMM_INTO_BF16") 3)
+    (("QUANT_PACK_W4" "QUANT_W8A16_GEMV" "QUANT_W8A16_GEMM" "RQ_BIAS_ACT_BF16" "RQ_HSTU_ATTN_BF16" "RQ_ACT_BWD_BF16"
+      "DLRM_INTERACT_FWD_BF16" "RELU_BIAS_BWD_BF16" "BCE_FWD_BWD_BF16" "JBA_DENSE_BMM") 4)
+    (("QUANT_W4A16_GEMV" "QUANT_W4A16_GEMM" "RQ_BCE_KL_GRAD" "TBE_FWD_BF16" "TBE_FWD_F16") 5)
+    (("RQ_TBE_FP8_FWD_BF16" "ADAM_STEP_BF16") 6)
+    (("RQ_BIAS_ACT_QUANT_S8" "RQ_RMSNORM_QUANT" "JBA_ATTN_FWD") 7)
+    (("TBE_BWD_ADAGRAD_BF16" "TBE_BWD_ADAGRAD_F16" "JBA_ATTN_BWD") 12)
+    (("COPY_2D_TO_3D_BF16" "COPY_3D_TO_2D_BF16" "COPY_2D_SLICE_BF16" "UNPACK_SHARDED_BF16") 2)
+    (else 0)))
+
+;; The tensors with n elements in the one behind handle hd.
+(def- resized ((ts list) (hd int) (n int)) -> list
+  (cond ((null ts) nil)
+        ((= (c/tensorslot-handle (car ts)) hd)
+         (let ((x (car ts)))
+           (cons (c/make-tensorslot hd (c/tensorslot-dtype x) n (* n (c/dtype-bytes (c/tensorslot-dtype x))) (list n) t 0 (c/tensorslot-dev-ptr x)
+                                    nil)
+                 (cdr ts))))
+        (t (cons (car ts) (resized (cdr ts) hd n)))))
+
+;; True when a request still succeeds with n elements behind handle hd.
+(def- accepts ((st c/RtState) (line str) (hd int) (n int)) -> bool
+  (equal (code (c/rtstate-with-tensors st (resized (c/rtstate-tensors st) hd n)) line) "ok"))
+
+;; The least number of elements in (lo, hi] that a request accepts, when hi is accepted and lo is not.
+(def- least ((st c/RtState) (line str) (hd int) (lo int) (hi int)) -> int
+  (if (<= (- hi lo) 1)
+    hi
+    (let ((mid (/ (+ lo hi) 2))) (if (accepts st line hd mid) (least st line hd lo mid) (least st line hd mid hi)))))
+
+;; The least sizes of the operands at positions i to n - 1, with 0 for an absent one or one that may be empty.
+(def- least-sizes ((st c/RtState) (line str) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    nil
+    (let* ((ts (toks line)) (hd (c/parse-u64 (nth (fx+ i 1) ts))) (x (c/rt-find-tensor st hd)))
+      (cons (if (or (null x) (accepts st line hd 0)) 0 (least st line hd 0 (c/tensorslot-numel x))) (least-sizes st line (fx+ i 1) n)))))
+
+;; Least operand sizes of the RQ and mixed-precision cases, from the shape formulas of the C runtime. 0 stands for an operand
+;; that is absent or may be empty, such as bag indices or an FP8 table without rows, and -1 for a table whose size must also
+;; divide by the row size, which has no single bound.
+(def- size-table () -> list
+  '(("RQ_BIAS_ACT_QUANT_S8 1 5 2 7" 1024 64 1024 64 1024 1024 16) ("RQ_BIAS_ACT_BF16 1 2 3" 4096 512 4096 4096)
+    ("RQ_TBE_FP8_FWD_BF16" 0 1024 11 0 11 1280) ("RQ_RMSNORM_QUANT 1 2 3" 1024 1024 64 0 1024 0 0)
+    ("RQ_RMSNORM_QUANT 1 0 3" 1024 0 64 64 0 1024 16) ("RQ_WUKONG_FM_BF16 1 2 3 4 16" 2048 1024 512)
+    ("RQ_WUKONG_FM_BF16 1 2 3 4 5" 640 384 60) ("RQ_HSTU_ATTN_BF16" 16384 16384 16384 16384)
+    ("RQ_ACT_BWD_BF16" 4800 4800 4800 300) ("RQ_BCE_KL_GRAD" 1000 1000 0 1000 1) ("RQ_MSE_GRAD_BF16" 1000 1000 1000)
+    ("TBE_FWD_BF16" 64 2 81 81 10240) ("TBE_FWD_F16" 1024 2 9 9 16384)
+    ("TBE_BWD_ADAGRAD_BF16" -1 1000 2 0 9 512 64 64 50 1 50 3200) ("TBE_BWD_ADAGRAD_F16" -1 1000 2 0 9 48 64 64 50 1 50 300)
+    ("DLRM_INTERACT_FWD_BF16" 5120 45 45 872) ("DLRM_INTERACT_BWD_BF16 1 2 3 8 10" 5120 872 5120)
+    ("DLRM_INTERACT_BWD_BF16 1 2 3 8 65" 33280 17152 33280) ("BIAS_RELU_BF16" 12800 128 12800) ("BIAS_RELU_FWD_BF16" 12800 128 12800)
+    ("RELU_BIAS_BWD_BF16" 12800 12800 12800 128) ("GEMM_INTO_BF16 1 2 3 16" 1024 2048 512) ("GEMM_INTO_BF16 1 2 3 3" 0 0 15)
+    ("BCE_FWD_BWD_BF16" 1000 1000 1000 1) ("ADAM_STEP_BF16" 1000 1000 1000 1000 1000 4) ("COPY_2D_TO_3D_BF16" 512 2048)
+    ("COPY_3D_TO_2D_BF16" 2048 512) ("COPY_2D_SLICE_BF16 1 2 8 64" 512 1024) ("COPY_2D_SLICE_BF16 1 2 8 400" 3100 2400)
+    ("UNPACK_SHARDED_BF16" 6144 8192)))
+
+;; Compares the least sizes of each case with the table (request-prefix sizes).
+(def- check-sizes ((cases list) (want list)) -> bool
+  (or (null want)
+      (let* ((w (car want)) (q (find-case cases (nth 0 w))))
+        (same (cat "least sizes of " (nth 0 w)) (mask (least-sizes (nth 0 q) (nth 1 q) 0 (slot-count (car (toks (nth 1 q))))) (cdr w)) (cdr w))
+        (check-sizes cases (cdr want)))))
+
+;; The sizes with -1 where the wanted list has it.
+(def- mask ((xs list) (want list)) -> list
+  (if (or (null xs) (null want)) xs (cons (if (= (car want) -1) -1 (car xs)) (mask (cdr xs) (cdr want)))))
+
+;; First case whose request starts with a prefix.
+(def- find-case ((cases list) (p str)) -> list
+  (cond ((null cases) (error (cat "cuda_recsys_ext_test failed: no case " p))) ((string-eq-at (nth 1 (car cases)) 0 p) (car cases))
+        (t (find-case (cdr cases) p))))
+
+;; Fails when a verb with exact sizes accepts one element less or more than its shape. Returns the number of refusals.
+(def- exact-sizes ((cases list)) -> i64
+  (cond ((null cases) 0)
+        ((not (or (string-eq-at (nth 1 (car cases)) 0 "QUANT_") (string-eq-at (nth 1 (car cases)) 0 "JBA_"))) (exact-sizes (cdr cases)))
+        (t (fx+ (exact-from (nth 0 (car cases)) (nth 1 (car cases)) 0 (slot-count (car (toks (nth 1 (car cases)))))) (exact-sizes (cdr cases))))))
+
+;; The operands from position i on.
+(def- exact-from ((st c/RtState) (line str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((hd (c/parse-u64 (nth (fx+ i 1) (toks line)))) (x (c/rt-find-tensor st hd)))
+      (if (null x)
+        (exact-from st line (fx+ i 1) n)
+        (progn
+          (chk (cat line ": size of position " (str i))
+               (not (or (accepts st line hd (- (c/tensorslot-numel x) 1)) (accepts st line hd (+ (c/tensorslot-numel x) 1)))))
+          (fx+ 2 (exact-from st line (fx+ i 1) n)))))))
+
+;; Number of entries with a block limit among the launched ones.
+(def- limited ((sigs map) (es list)) -> i64
+  (cond ((null es) 0) ((let ((x (get sigs (car es)))) (or (nth 1 x) (nth 2 x))) (fx+ 1 (limited sigs (cdr es)))) (t (limited sigs (cdr es)))))
+
+;; The block check itself: too many threads for a .maxntid, and any other block than a .reqntid.
+(def- test-blocks ((sigs map)) -> bool
+  (let ((e (lambda (key fn bx by) -> any (null (block-error sigs (c/make-launchplan key fn 1 1 1 bx by 1 0 nil))))))
+    (same "block limits" (list (e "kv_xfer" "alien_kvx_bf16_to_fp8" 128 1) (e "kv_xfer" "alien_kvx_bf16_to_fp8" 256 1)
+                               (e "kv_xfer" "alien_kvx_fp8_to_bf16" 64 4) (e "kv_xfer" "alien_kvx_copy_segs" 256 1)
+                               (e "quant" "quant_w8a16_gemm" 256 1)
+                               (e "quant" "quant_w8a16_gemm" 128 1) (e "quant" "quant_w8a16_gemv" 256 1) (e "quant" "quant_w8a16_gemv" 64 2))
+          (list t nil nil t t nil nil nil))))
+
+;; Entries of the modules that no verb of this family launches: jagged-by-jagged products and FP8 conversion have no verb,
+;; and the unscaled slice copy is replaced by the scaled one.
+(def- unreached-ok ((e str)) -> bool
+  (or (s/contains e "jag_jagged_bmm") (s/contains e "alien_fp8_quant") (s/contains e "alien_fp8_dequant")
+      (equal e "recsys_v2/alien_v2_copy_2d_slice_bf16")))
+
+;; Fails when a kernel of a verb module was not launched by any case.
+(def- coverage ((es list) (seen map)) -> i64
+  (cond ((null es) 0)
+        ((not (member (sub (car es) 0 (string-find (car es) "/" 0)) (list "quant" "recsys_quant" "recsys_v2" "jagged_sm80" "jagged_sm89" "kv_xfer")))
+         (coverage (cdr es) seen))
+        ((or (has seen (car es)) (unreached-ok (car es))) (fx+ 1 (coverage (cdr es) seen)))
+        (t (error (cat "cuda_recsys_ext_test failed: no case launches " (car es))))))
+
+;; Runs everything and prints the marker of the test runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sigs (load-ptx-sigs (x/recsys-ptx-modules)))
+         (cases (append (quant-cases) (rq-cases) (rv2-cases) (rv2-more) (jag-cases 9 0 32) (jag-cases 9 0 64) (jag-cases 9 0 128) (jag-cases 8 0 32)
+                        (jag-cases 8 0 64) (jag-cases 8 0 128) (bmm-cases 9 0) (bmm-cases 8 0) (mig-cases)))
+         (seen (run-cases sigs cases (map))) (n (coverage (map-keys sigs) seen)) (refused-n (exact-sizes cases)))
+    (check-sizes cases (size-table)) (test-quant-errors) (test-quant-attrs) (test-rq) (test-rv2) (test-views) (test-jba) (test-jba-order) (test-mig)
+    (test-mig-receive) (test-dyn) (test-dyn-floats) (test-dyn-bounds)
+    (test-overflow) (test-poison) (test-boundary) (check-args (arg-cases)) (check-texts (step-cases))
+    (all-verbs-written (x/cuda-recsys-ext-verb-names) (append (arg-cases) (step-cases))) (test-wide) (test-registry)
+    (test-blocks sigs) (test-colred sigs) (test-fast sigs) (test-hstu sigs) (test-operands) (test-fp8-desc) (test-activations) (test-ffi sigs)
+    (print (cat "PASS cuda_recsys_ext_test: " (str (length (x/cuda-recsys-ext-verb-names))) " verbs, " (str (length cases)) " launch cases, "
+                (str (len seen)) " of " (str n) " PTX entries, "
+                (str (limited sigs (map-keys seen))) " of them with a block limit, " (str refused-n) " refusals of a wrong size, "
+                (str (null-args cases)) " of a null address"))
+    0))

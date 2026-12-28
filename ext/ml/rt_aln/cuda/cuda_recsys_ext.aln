@@ -1,0 +1,1194 @@
+;;; ext/ml/rt_aln/cuda/cuda_recsys_ext.aln -- CUDA RecSys extension of the Pure-Alien runtime.
+;;;
+;;; The dispatcher of the quantization, RecSys, jagged attention, KV migration and dynamic embedding verbs, and the planners
+;;; that have no verb of their own: column reduction, fast HSTU and TBE, SwishLN, FP8 cuBLASLt, WGMMA fallbacks and Metal.
+;;; cuda_recsys_ext_kernels plans the kernel verbs, cuda_recsys_ext_host the migration and embedding verbs, and cuda_recsys_ext_ctx holds
+;;; the session types and the boundary to the driver.
+;;;
+;;; A handler is a pure function from a session and its arguments to a plan, so the core can run the plan with its own driver
+;;; and a test can compare every launch with the emitted PTX. cuda-recsys-ext-step runs a verb and returns the reply with the
+;;; next session.
+
+(module cuda_recsys_ext
+  (import cuda_recsys_ext_ctx :as c)
+  (import cuda_recsys_ext_kernels :as k)
+  (import cuda_recsys_ext_host :as h)
+  (export colred-geom colred-kernel-tag colred-mode colred-scratch-bytes
+          colred-route-p colred-sum-plan
+          hstu-variant hstu-tc-variant HstuReq make-hstureq hstu-bias-numel
+          hstu-fast-plan tbe-fwd-plan
+          tbe-bwd-layout tbe-bwd-schedule tbe-silu-plan fast-mode
+          swish-ln-fast-idx swish-ln-fwd-plan swish-ln-bwd-dx-plan
+          swish-ln-bwd-dwdb-plan
+          Fp8LtDesc make-fp8ltdesc fp8-decode-e4m3 fp8-decode-e5m2
+          fp8-lt-prepare fp8-lt-validate fp8-lt-gemm-ex fp8-lt-cpu-gemm
+          WgmmaAttnDesc make-wgmmaattndesc WgmmaGemmDesc make-wgmmagemmdesc
+          wgmma-prepare wgmma-jagged-attn-fwd wgmma-grouped-gemm
+          wgmma-arch
+          metal-kernel-names metal-kernel-count metal-sdpa-auto-split
+          metal-copy3d-check metal-embed-ids-ok metal-op-plan metal-available-p
+          cpu-gemm cpu-epilogue
+          recsys-ptx-modules cuda-recsys-ext-verb-names cuda-recsys-ext-known-p
+          cuda-recsys-ext-verb-tag cuda-recsys-ext-plan cuda-recsys-ext-run cuda-recsys-ext-step
+          cuda-recsys-ext-try-dispatch cuda-recsys-ext-register-verbs!)
+
+  ;; ===========================================================================
+  ;; Deterministic column reduction (the former rt_cuda_colred.h)
+  ;;
+  ;; Geometry depends only on shape, never on SM count or allocation
+  ;; pressure, so eager runs and graph replays sum in the same fixed order.
+  ;; A reduction whose partial buffer cannot be obtained fails instead of
+  ;; switching to another summation order.
+  ;; ===========================================================================
+
+  ;; Smallest r with r*r >= x, by bisection, so geometry uses no floats.
+  (def- isqrt-ceil ((x int) (lo int) (hi int)) -> int
+    (if (>= lo hi)
+      lo
+      (let ((mid (+ lo (/ (- hi lo) 2))))
+        (if (>= (* mid mid) x) (isqrt-ceil x lo mid) (isqrt-ceil x (+ mid 1) hi)))))
+
+  ;; Shape to geometry as (gx split gz rows-per-block part-elems), or nil for
+  ;; shapes the grid cannot express. Split stays under the square root of
+  ;; the axis length, which balances the dependent loads of both passes. The
+  ;; products are exact integers, so a huge shape is nil and never wraps.
+  (def colred-geom ((outer int) (alen int) (inner int)) -> any
+    (if (not (and (c/in-range outer 1 65535) (c/in-range alen 0 4611686018427387904)
+                  (c/in-range inner 1 (* 32 (c/i32-max)))))
+      nil
+      (let* ((gx (c/ceil-div inner 32))
+             (tiles (* gx outer))
+             (want (if (>= tiles 512) 1 (/ (+ 511 tiles) tiles)))
+             (root (isqrt-ceil alen 0 2147483648))
+             (cap0 (c/ceil-div alen 64))
+             (cap1 (if (> cap0 root) root cap0))
+             (cap (if (< cap1 1) 1 cap1))
+             (s0 (if (> want cap) cap want))
+             (rpb (if (> alen 0) (c/ceil-div alen s0) 1))
+             (split (if (> alen 0) (c/ceil-div alen rpb) 1)))
+        (list gx split outer rpb (if (> split 1) (* split (* outer inner)) 0)))))
+
+  ;; Kernel mode bits reproducing a family's identity and, for non-finite
+  ;; sums, its exact fixup order: serial, tree32, tree128, or tree128w.
+  (def colred-mode ((tag i64)) -> i64
+    (let ((fam (fxand tag 3)))
+      (cond
+        ((fx= fam 1) 1)
+        ((fx= fam 2) (fxor 2 8))
+        (t (fxor (if (fx= (fxand tag 4) 0) 4 3) 8)))))
+
+  ;; Partial-buffer bytes one reduction needs. Zero means a single pass, or
+  ;; a shape the tiled kernel does not support.
+  (def colred-scratch-bytes ((outer int) (alen int) (inner int) (tag i64)) -> int
+    (let ((g (colred-geom outer alen inner)))
+      (if (null g) 0 (* (nth 4 g) (if (fx= (fxand tag 12) 0) 4 8)))))
+
+  ;; The generated sum kernels trusted for rerouting, as name, parameter
+  ;; count, block width, family tag, and SHA-256 of the body after the
+  ;; emitter header. A user kernel that merely shares a name always runs as
+  ;; loaded, which is why the digest is part of the identity.
+  (def- colred-trusted () -> (list any)
+    (list
+     (list "cuda_op_reduce_sum_f32" 7 64 9 "d964d6af34df8cfa593629d8b53cdbdcd9d5b8fccedfdb21b0668a485c014828")
+     (list "cuda_op_reduce_sum_f64" 7 64 5 "994de65e4e60ac10a0a3d4b4bc438f8347d235cc6c16b164f3f55336d339d0d9")
+     (list "cuda_op_reduce_warp_sum_f32" 7 32 2 "ae4f9fe3a0f73da3672e9eae595b6de08140d44a88c672809aa680ac4997f5b9")
+     (list "cuda_op_reduce_warp_sum_f64" 7 32 6 "e65837797633abdc24c161f23c9b3389af53fa20ce82f034150eecc6f7eb0485")
+     (list "cuda_op_reduce_blk_sum_f32" 7 128 3 "df191c7caffb3c0f4fafc026f91795ba6b0b2dcac5ceb2d03da5696f43b1d358")
+     (list "cuda_op_reduce_blk_sum_f64" 7 128 7 "296aab76fdc267404fac4641d32377eee139e2514de58a55f16ef84684500f40")
+     (list "cuda_op_reduce_sum_f32" 8 64 9 "1c9cecad7e4f7e291ae8a66cb509a5423f35603cc6cf47bbccb3e7f860a1fc3e")
+     (list "cuda_op_reduce_sum_f64" 8 64 5 "b2fb0adc17bbc2456726a4ed2fe7fdd2552d4ac755cb8f17cf6e8054e95ca7b4")
+     (list "cuda_op_reduce_warp_sum_f32" 8 32 2 "361328660c310585e9885761d1788d534d36f41a0aef3b9c4e340488bc627693")
+     (list "cuda_op_reduce_warp_sum_f64" 8 32 6 "f892f40526c97f904b2637b47e48b2e58bddf83628b9fa442025a0c741a6ae37")
+     (list "cuda_op_reduce_blk_sum_f32" 8 128 3 "10a331dae0c23888244c43b3c36a44873013cb7ce09432f643a60a4b776c1c6d")
+     (list "cuda_op_reduce_blk_sum_f64" 8 128 7 "cd4e92cc481a218e08c21f776c8e3c5de6443142846ccf5000b9dc9e99aef776")))
+
+  ;; Classifies a freshly loaded kernel. Anything but an exact generated sum
+  ;; kernel, loaded with the generated block shape and no alias declarations,
+  ;; yields tag 0, and so does the operator kill switch.
+  (def colred-kernel-tag ((name str) (nparams i64) (bx i64) (by i64) (bz i64)
+                          (naliases i64) (digest str) (enabled bool)) -> i64
+    (if (or (not enabled) (fx> naliases 0) (fx> by 1) (fx> bz 1))
+      0
+      (colred-tag-in (colred-trusted) name nparams bx digest)))
+
+  ;; Walks the trusted table for an exact identity match.
+  (def- colred-tag-in ((xs (list any)) (name str) (np i64) (bx i64) (d str)) -> i64
+    (cond
+      ((null xs) 0)
+      ((let ((e (car xs)))
+         (and (equal (nth 0 e) name) (fx= (nth 1 e) np) (fx= (nth 2 e) bx)
+              (equal (nth 4 e) d)))
+       (nth 3 (car xs)))
+      (t (colred-tag-in (cdr xs) name np bx d))))
+
+  ;; True when a generated-kernel launch provably computes exactly this
+  ;; column sum over valid, distinct buffers, with a grid covering every
+  ;; output. Short axes stay on the generated kernel, which finishes in a
+  ;; few dependent loads per thread.
+  (def colred-route-p ((tag i64) (outer int) (alen int) (inner int)
+                       (gx int) (gy int) (gz int) (bx int)
+                       (in-ptr int) (out-ptr int)) -> bool
+    (let ((fam (fxand tag 3)))
+      (and (fx> tag 0) (c/in-range outer 1 65535) (>= alen 8) (>= inner 2)
+           (= gy 1) (= gz 1) (>= gx 1) (>= bx 1)
+           (>= (if (fx= fam 1) (* gx bx) gx) (* outer inner))
+           (not (and (fx= fam 2) (< alen 32)))
+           (not (and (fx= fam 3) (< alen 128)))
+           (> in-ptr 0) (> out-ptr 0) (not (= in-ptr out-ptr)))))
+
+  ;; Plans one tiled sum: a single launch, or a partial pass plus a finishing
+  ;; pass whose non-finite fixup reads the original tensor. Scratch is the
+  ;; caller's partial buffer, because its lifetime rules differ between
+  ;; eager work, plan-owned captures, and caller captures.
+  (def colred-sum-plan ((tag i64) (in-ptr int) (out-ptr int) (scratch int)
+                        (outer int) (alen int) (inner int)) -> (pair sym any)
+    (let ((g (colred-geom outer alen inner)))
+      (cond
+        ((null g) (c/rt-err "ERR_SHAPE" "column reduction shape exceeds the grid"))
+        ((or (= in-ptr 0) (= out-ptr 0))
+         (c/rt-err "ERR_INVALID_ARG" "column reduction needs live input and output buffers"))
+        ((and (> (nth 4 g) 0) (= scratch 0))
+         (c/rt-err "ERR_OOM" "column reduction partial buffer unavailable"))
+        (t (let* ((acc64 (fx> (fxand tag 8) 0))
+                  (base (cond (acc64 "alien_colred_w32")
+                              ((fx> (fxand tag 4) 0) "alien_colred_f64")
+                              (t "alien_colred_f32")))
+                  (mode (colred-mode tag))
+                  (mk (lambda ((fn str) (src int) (dst int) (rows int)
+                                (rpb int) (split int) (md i64)) -> c/LaunchPlan
+                        (c/make-launchplan "colred" fn (nth 0 g)
+                          split (nth 2 g) 32 8 1 0
+                          (list (list 'ptr src) (list 'ptr dst) (list 'u64 rows)
+                                (list 'u64 inner) (list 'u64 rpb)
+                                (list 'ptr in-ptr) (list 'u64 alen)
+                                (list 'u64 md))))))
+             (c/rt-ok (if (= (nth 4 g) 0)
+                      (list (mk base in-ptr out-ptr alen (nth 3 g) 1 mode))
+                      (list (mk (if acc64 "alien_colred_w32p" base) in-ptr
+                                scratch alen (nth 3 g) (nth 1 g) 0)
+                            (mk (if acc64 "alien_colred_w32f" base) scratch
+                                out-ptr (nth 1 g) (nth 1 g) 1 mode)))))))))
+
+  ;; ===========================================================================
+  ;; Fast HSTU and TBE dispatch (rt_cuda_hstu_fast.h, rt_cuda_tbe_fast.h)
+  ;;
+  ;; Both families share one mode contract: 0 keeps the scalar kernels, 1
+  ;; uses the fast kernels when a shape is eligible, and 2 fails closed when
+  ;; they are unavailable. Strict mode exists so a benchmark cannot quietly
+  ;; measure the fallback.
+  ;; ===========================================================================
+
+  ;; Parses an operator mode token. Anything but 0, 1, or 2 keeps the default.
+  (def fast-mode ((s str)) -> i64 (case s ("0" 0) ("2" 2) (else 1)))
+
+  ;; Column variant for a head dimension: r2, r4, r8, or -1 past 128.
+  (def hstu-variant ((d int)) -> i64
+    (cond ((<= d 0) -1) ((<= d 32) 0) ((<= d 64) 1)
+          ((<= d 128) 2) (t -1)))
+
+  ;; Tensor-core variant for a head dimension: t2, t4, or -1. The tiles of
+  ;; these kernels take eight values at a time, so other sizes have none.
+  (def hstu-tc-variant ((d int)) -> i64
+    (cond ((or (<= d 0) (not (= (mod d 8) 0))) -1) ((<= d 32) 0) ((<= d 64) 1) (t -1)))
+
+  ;; One HSTU attention call. bmode is the kind of bias as the caller
+  ;; declares it: 0 for none, 1 for a table of 2 * max-s - 1 relative
+  ;; positions for each of bias-h heads, and 2 for a dense max-s by max-s
+  ;; matrix, one for each batch when bias-b and for each head when bias-hd.
+  ;; Both kinds can have the same number of elements, so the size alone
+  ;; does not tell them apart. ptrs are q k v, and dout for backward.
+  (struct HstuReq (bwd bool) (dtype i64) (b int) (total-l int) (h int)
+          (d int) (max-s int) (bmode i64) (bias-h int) (bias-b bool)
+          (bias-hd bool) (causal bool) (ptrs (list int)))
+
+  ;; Elements of the bias that a request declares.
+  (def hstu-bias-numel ((r HstuReq)) -> int
+    (let ((s (hstureq-max-s r)))
+      (case (hstureq-bmode r)
+        (0 0)
+        (1 (* (hstureq-bias-h r) (- (* 2 s) 1)))
+        (else (* (* (if (hstureq-bias-b r) (hstureq-b r) 1)
+                    (if (hstureq-bias-hd r) (hstureq-h r) 1))
+                 (* s s))))))
+
+  ;; True for a request that the fast kernels take: f32 or bf16 with up to
+  ;; 128 values for each head, within the ranges of their 32-bit indices.
+  (def- hstu-eligible ((r HstuReq)) -> bool
+    (let ((b (hstureq-b r)) (l (hstureq-total-l r)) (h (hstureq-h r))
+          (s (hstureq-max-s r)) (bm (hstureq-bmode r)))
+      (and (or (fx= (hstureq-dtype r) (c/dt-f32)) (fx= (hstureq-dtype r) (c/dt-bf16)))
+           (fx>= (hstu-variant (hstureq-d r)) 0) (>= b 1) (>= h 1)
+           (c/in-range l 1 1073741824) (c/in-range s 0 1073741824)
+           (c/in-range bm 0 2) (or (not (fx= bm 1)) (c/in-range s 1 2048))
+           (<= (* 3 (* l (* h (hstureq-d r)))) (c/i64-max))
+           (fx>= (length (hstureq-ptrs r)) (if (hstureq-bwd r) 4 3))
+           (or (not (hstureq-bwd r))
+               (and (c/in-range (hstu-bias-numel r) 0 2147483646)
+                    (>= (hstu-scratch r) 0))))))
+
+  ;; Elements of the bias-gradient workspace of a backward pass, or -1 when
+  ;; it would pass 256 MiB. A relative bias needs a row of partial sums for
+  ;; each batch, head and column tile. A dense bias needs a tile for each
+  ;; batch and head, but only where the bias itself has fewer.
+  (def- hstu-scratch ((r HstuReq)) -> int
+    (let* ((s (hstureq-max-s r)) (l (hstureq-total-l r)) (bh (* (hstureq-b r) (hstureq-h r)))
+           (gq (c/ceil-div s 64)) (cap 67108864))
+      (cond
+        ((fx= (hstureq-bmode r) 1)
+         (let* ((row (* bh (- (* 2 s) 1))) (gmax (/ cap row))
+                (gx0 (c/ceil-div (if (and (> s 0) (< s l)) s l) 64))
+                (gx (if (> gx0 65535) 65535 gx0)))
+           (if (< gmax 1) -1 (* row (if (> gx gmax) gmax gx)))))
+        ((and (fx= (hstureq-bmode r) 2) (not (and (hstureq-bias-b r) (hstureq-bias-hd r))))
+         (let ((tiles (if (hstureq-causal r) (/ (* gq (+ gq 1)) 2) (* gq gq))))
+           (if (or (= tiles 0) (> (* bh tiles) 16384)) -1 (* (* bh tiles) 4096))))
+        (t 0))))
+
+  ;; Plans fast HSTU attention as (pick steps scratch-elems). Pick is 2 for
+  ;; tensor cores, 1 for the Flash-style kernels, and 0 when the scalar path
+  ;; must run. Tensor cores need bf16, a head size that divides by eight, a
+  ;; bias that is not dense, and tensors on 16-byte boundaries. Step zero
+  ;; always preps, because it zeroes the output exactly when the sequence
+  ;; offsets are malformed; masked pairs are skipped rather than multiplied
+  ;; by zero, so their NaNs never leak. A step called zero-out or zero-bias is a
+  ;; memset and not a kernel. No float atomics appear anywhere, which
+  ;; keeps backward deterministic. The C runtime also sends very short
+  ;; sequences to the scalar kernels, by a rule from timings that needs the
+  ;; shared memory of the device. That choice stays with the core.
+  (def hstu-fast-plan ((r HstuReq) (mode i64) (tc-mode i64) (sm-major i64)) -> (pair sym any)
+    (let* ((v (hstu-variant (hstureq-d r))) (tv (hstu-tc-variant (hstureq-d r)))
+           (bm (hstureq-bmode r)) (bwd (hstureq-bwd r)))
+      (cond
+        ((fx= mode 0) (c/rt-ok (list 0 nil 0)))
+        ((not (hstu-eligible r))
+         (if (fx= mode 2)
+           (c/rt-err "ERR_CUDA" "strict HSTU mode: fast kernels unavailable")
+           (c/rt-ok (list 0 nil 0))))
+        (t (let* ((fits (and (fx> tc-mode 0) (fx>= tv 0) (fx= (hstureq-dtype r) (c/dt-bf16))
+                             (not (fx= bm 2)) (aligned-p (hstureq-ptrs r) 15)))
+                  (tc (and fits (fx>= sm-major 8)))
+                  (sfx (nth (if tc tv v) (if tc (list "t2" "t4") (list "r2" "r4" "r8"))))
+                  (nm (lambda ((k str)) -> str (cat (if tc "alien_hstu_tc" "alien_hstu_ff") "_" k "_" sfx)))
+                  (scratch (if bwd (hstu-scratch r) 0))
+                  (odd-bytes (and (fx= (hstureq-dtype r) (c/dt-bf16))
+                                  (= (mod (* (hstureq-total-l r) (* (hstureq-h r) (hstureq-d r))) 2) 1))))
+             (cond
+               ((and fits (not tc) (fx= tc-mode 2))
+                (c/rt-err "ERR_CUDA" "strict HSTU mode: tensor-core kernels unavailable"))
+               (t (c/rt-ok
+                   (list (if tc 2 1)
+                         (if bwd
+                           (append (list "alien_hstu_ff_prep")
+                                   (if (and (fx= bm 2) (= scratch 0)) (list "zero-bias") nil)
+                                   (list (nm "dq") (nm "dkv"))
+                                   (cond ((fx= bm 1) (list "alien_hstu_ff_dbrel"))
+                                         ((> scratch 0) (list "alien_hstu_ff_dbdense"))
+                                         (t nil)))
+                           (list (if odd-bytes "zero-out" "alien_hstu_ff_prep") (nm "fwd")))
+                         scratch)))))))))
+
+  ;; Plans warp-per-bag TBE forward as (pick fn grid-x). Half tables use
+  ;; their own vectorized kernels; f32 picks v8 once a row is wide enough to
+  ;; fill it, and v4 below that.
+  (def tbe-fwd-plan ((dtype i64) (b int) (n-tables int) (d int) (nnz int)
+                     (mode i64) (mock bool)) -> (pair sym any)
+    (let ((eligible (and (not mock) (> b 0) (> n-tables 0) (> d 0)
+                         (<= (* b n-tables) (* 8 (c/i32-max)))
+                         (<= d 1024) (>= nnz 0)
+                         (or (fx= dtype 0) (fx= dtype 7) (fx= dtype 8)))))
+      (cond
+        ((fx= mode 0) (c/rt-ok (list 0 "" 0)))
+        ((not eligible)
+         (if (fx= mode 2)
+           (c/rt-err "ERR_CUDA" "strict TBE mode: fast kernels unavailable")
+           (c/rt-ok (list 0 "" 0))))
+        (t (c/rt-ok (list 1
+                        (cond ((fx= dtype 8) "alien_tbe_fwd_bf16")
+                              ((fx= dtype 7) "alien_tbe_fwd_f16")
+                              ((>= d 32) "alien_tbe_fwd_v8")
+                              (t "alien_tbe_fwd_v4"))
+                        (c/ceil-div (* b n-tables) 8)))))))
+
+  ;; Lays out the radix-sort scratch for deterministic TBE backward. Every
+  ;; region starts 256-byte aligned, gradients are never materialized, and
+  ;; the returned list ends with the total byte count the caller allocates.
+  (def tbe-bwd-layout ((nnz int) (rows int) (d int)) -> (pair sym any)
+    (if (not (and (>= nnz 0) (> rows 0) (> d 0)))
+      (c/rt-err "ERR_SHAPE" "TBE backward needs positive rows and dimension")
+      (let* ((keys (* nnz 8))
+             (vals (* nnz 4))
+             (tiles (if (= nnz 0) 1 (c/ceil-div nnz 1024)))
+             (o1 (align256 keys))
+             (o2 (align256 (+ o1 keys)))
+             (o3 (align256 (+ o2 vals)))
+             (o4 (align256 (+ o3 vals)))
+             (o5 (align256 (+ o4 vals)))
+             (o6 (align256 (+ o5 (* tiles 1024))))
+             (o7 (align256 (+ o6 16))))
+        (if (> o7 68719476736)
+          (c/rt-err "ERR_SHAPE" "TBE backward scratch overflow")
+          ;; key-a key-b val-a val-b heads hist long count total tiles
+          (c/rt-ok (list 0 o1 o2 o3 o4 o5 o6 o7 (+ o7 16) tiles))))))
+
+  ;; Rounds an offset up to a 256-byte boundary for scratch layouts.
+  (def- align256 ((x int)) -> int (* (c/ceil-div x 256) 256))
+
+  ;; The ordered backward launch chain. Position owners live in key-b until
+  ;; the first scatter, runs of at least 128 sorted positions go to the
+  ;; long-run kernel, and stochastic rounding only exists for half tables.
+  (def tbe-bwd-schedule ((dtype i64) (d int) (sr bool) (empty bool)) -> (list str)
+    (if empty
+      nil
+      (let* ((wide (if (>= d 32) "v8" "v4"))
+             (dt (cond ((fx= dtype 8) "_bf16") ((fx= dtype 7) "_f16") (t "")))
+             (sfx (if (and sr (fx> (len dt) 0)) "_sr" "")))
+        (list "alien_tbe_bwd_owner" "alien_tbe_bwd_keys" "alien_tbe_rs_hist"
+              "alien_tbe_rs_scan" "alien_tbe_rs_scatter" "alien_tbe_bwd_heads"
+              (cat "alien_tbe_bwd_update_" wide dt sfx)
+              (cat "alien_tbe_bwd_long_" wide dt sfx)))))
+
+  ;; Plans the in-place SiLU epilogue, or nil when there is nothing to do.
+  (def tbe-silu-plan ((x-ptr int) (n int) (dtype i64)) -> any
+    (if (or (= x-ptr 0) (not (c/in-range n 1 (* 1024 (c/i32-max))))
+            (not (or (fx= dtype 0) (fx= dtype 7) (fx= dtype 8))))
+      nil
+      (c/launch1 "tbe_fast" "alien_cr8_silu_ip" (c/ceil-div n 1024) 1 256
+                 (list (list 'ptr x-ptr) (list 'u64 n)
+                             (list 'i32 dtype)))))
+
+  ;; ===========================================================================
+  ;; Fused SwishLN and RMSNorm plus FP8 (the former rt_cuda_swish_ln.h)
+  ;; ===========================================================================
+
+  ;; Register-resident fast-path index for a row width, or -1 for generic.
+  (def swish-ln-fast-idx ((d int)) -> i64
+    (cond ((= d 256) 0) ((= d 384) 1) ((= d 512) 2)
+          ((= d 1024) 3) ((= d 2048) 4) ((= d 4096) 5) (t -1)))
+
+  ;; True when a pointer set satisfies natural element alignment, which is
+  ;; what keeps a bad caller pointer from becoming a sticky device error.
+  (def- aligned-p ((ptrs (list int)) (mask i64)) -> bool
+    (or (null ptrs)
+        (and (= (mod (car ptrs) (fx+ mask 1)) 0) (aligned-p (cdr ptrs) mask))))
+
+  ;; Picks the fast or generic kernel name and grid for one row-wise launch.
+  ;; Native FP8 conversion needs sm_89 or newer; older parts run the
+  ;; bit-exact software conversion, so results do not change with hardware.
+  (def- swish-pick ((kind str) (is-f32 bool) (wb-f32 bool) (m int) (d int)
+                    (sm-major i64) (sm-minor i64) (ptrs (list int))
+                    (wb (list int)) (fp8 int)) -> any
+    (let* ((arch (if (or (fx> sm-major 8)
+                         (and (fx= sm-major 8) (fx>= sm-minor 9)))
+                   "sm_89" "sm_80"))
+           (fi (if is-f32 -1 (swish-ln-fast-idx d)))
+           (ok (and (fx>= fi 0)
+                    (aligned-p ptrs (if (= d 384) 7 15))
+                    (aligned-p wb (if wb-f32 15 7))
+                    (= (mod fp8 (if (= d 384) 4 8)) 0))))
+      (if ok
+        (list (cat "alien_swishln_" kind "_bf16_d" (str d) "_" arch)
+              (let ((g (if (<= d 1024) (c/ceil-div m 8) m)))
+                (if (> g 65535) 65535 g))
+              t (if (equal arch "sm_89") "swish_ln_sm89" "swish_ln_sm80"))
+        (list (cat "alien_swishln_" kind "_" (if is-f32 "f32" "bf16")
+                   "_generic_" arch)
+              (if (> m 65535) 65535 m) nil
+              (if (equal arch "sm_89") "swish_ln_sm89" "swish_ln_sm80")))))
+
+  ;; Shared SwishLN argument check: mode, finite scales, and alignment.
+  (def- swish-check ((m int) (d int) (mode i64) (scale f64)) -> any
+    (if (or (< m 0) (< d 0) (fx< mode 0) (fx> mode 3)
+            (not (c/f32-finite-p scale)) (f64< scale 0.0))
+      (c/rt-err "ERR_INVALID_ARG" "invalid SwishLN dimensions, mode, or scale")
+      nil))
+
+  ;; Plans fused SwishLN forward. A zero FP8 scale asks for dynamic per-row
+  ;; scaling; an empty shape is a successful no-op with no launch at all.
+  (def swish-ln-fwd-plan ((st c/RtState) (is-f32 bool) (wb-f32 bool)
+                          (ptrs (list int)) (m int) (d int) (eps f64)
+                          (fp8-scale f64) (mode i64)) -> (pair sym any)
+    (let ((bad (swish-check m d mode fp8-scale)))
+      (cond
+        ((not (null bad)) bad)
+        ((or (fx< (length ptrs) 11) (= (nth 0 ptrs) 0)
+             (not (f64> eps 0.0)) (not (c/f32-finite-p eps)))
+         (c/rt-err "ERR_INVALID_ARG" "SwishLN forward needs input and positive eps"))
+        ((not (and (aligned-p (list (nth 0 ptrs) (nth 1 ptrs) (nth 4 ptrs)
+                                    (nth 5 ptrs)) (if is-f32 3 1))
+                   (aligned-p (list (nth 2 ptrs) (nth 3 ptrs)) (if wb-f32 3 1))
+                   (aligned-p (list (nth 7 ptrs) (nth 8 ptrs) (nth 9 ptrs)
+                                    (nth 10 ptrs)) 3)))
+         (c/rt-err "ERR_INVALID_ARG" "SwishLN data pointer is misaligned"))
+        ((or (= m 0) (= d 0)) (c/rt-ok nil))
+        (t (let ((pick (swish-pick "fwd" is-f32 wb-f32 m d (c/rtstate-sm-major st)
+                                   (c/rtstate-sm-minor st)
+                                   (list (nth 0 ptrs) (nth 1 ptrs) (nth 4 ptrs)
+                                         (nth 5 ptrs))
+                                   (list (nth 2 ptrs) (nth 3 ptrs))
+                                   (nth 6 ptrs))))
+             (c/rt-ok (list (c/make-launchplan
+                           (nth 3 pick) (nth 0 pick) (nth 1 pick)
+                           1 1 256 1 1 0
+                           (append (ptr-args ptrs 0 (list 0))
+                                   (if (nth 2 pick)
+                                     (list (list 'i64 m) (list 'f32 eps)
+                                           (list 'f32 fp8-scale)
+                                           (list 'i32 mode)
+                                           (list 'i32 (if wb-f32 1 0)))
+                                     (list (list 'i64 m) (list 'i64 d)
+                                           (list 'f32 eps)
+                                           (list 'f32 fp8-scale)
+                                           (list 'i32 mode)
+                                           (list 'i32 (if wb-f32 1 0)))))))))))))
+
+  ;; Turns device pointers into argument specs. The kernels take each of
+  ;; these pointers as absent when it is 0, except the ones listed in need.
+  (def- ptr-args ((ptrs (list int)) (i i64) (need (list i64))) -> (list any)
+    (if (null ptrs)
+      nil
+      (cons (list (if (member i need) 'ptr 'opt) (car ptrs)) (ptr-args (cdr ptrs) (fx+ i 1) need))))
+
+  ;; Plans SwishLN backward for the input gradient. LayerNorm modes need the
+  ;; saved mean; RMS modes do not, and asking for it anyway would reject
+  ;; perfectly valid calls.
+  (def swish-ln-bwd-dx-plan ((st c/RtState) (is-f32 bool) (wb-f32 bool)
+                             (ptrs (list int)) (m int) (d int)
+                             (fp8-scale f64) (mode i64)) -> (pair sym any)
+    (let ((bad (swish-check m d mode fp8-scale)))
+      (cond
+        ((not (null bad)) bad)
+        ((or (fx< (length ptrs) 10) (= (nth 0 ptrs) 0) (= (nth 1 ptrs) 0)
+             (= (nth 5 ptrs) 0)
+             (and (fx= (fxand mode 2) 0) (= (nth 4 ptrs) 0)))
+         (c/rt-err "ERR_INVALID_ARG" "SwishLN backward is missing a required tensor"))
+        ((not (and (aligned-p (list (nth 0 ptrs) (nth 1 ptrs) (nth 6 ptrs))
+                              (if is-f32 3 1))
+                   (aligned-p (list (nth 2 ptrs) (nth 3 ptrs)) (if wb-f32 3 1))
+                   (aligned-p (list (nth 4 ptrs) (nth 5 ptrs) (nth 8 ptrs)
+                                    (nth 9 ptrs)) 3)))
+         (c/rt-err "ERR_INVALID_ARG" "SwishLN data pointer is misaligned"))
+        ((or (= m 0) (= d 0)) (c/rt-ok nil))
+        (t (let ((pick (swish-pick "bwd_dx" is-f32 wb-f32 m d
+                                   (c/rtstate-sm-major st) (c/rtstate-sm-minor st)
+                                   (list (nth 0 ptrs) (nth 1 ptrs) (nth 6 ptrs))
+                                   (list (nth 2 ptrs) (nth 3 ptrs))
+                                   (nth 7 ptrs))))
+             (c/rt-ok (list (c/make-launchplan
+                           (nth 3 pick) (nth 0 pick) (nth 1 pick)
+                           1 1 256 1 1 0
+                           (append (ptr-args ptrs 0 (list 0 1 5))
+                                   (if (nth 2 pick)
+                                     (list (list 'i64 m) (list 'f32 fp8-scale)
+                                           (list 'i32 mode)
+                                           (list 'i32 (if wb-f32 1 0)))
+                                     (list (list 'i64 m) (list 'i64 d)
+                                           (list 'f32 fp8-scale)
+                                           (list 'i32 mode)
+                                           (list 'i32 (if wb-f32 1 0)))))))))))))
+
+  ;; Plans the deterministic two-stage weight and bias gradients. Stage one
+  ;; writes per-tile partials the caller supplies; stage two reduces them in
+  ;; a fixed order, so no atomic ever decides the answer.
+  (def swish-ln-bwd-dwdb-plan ((is-f32 bool) (wb-f32 bool) (out-bf16 bool)
+                               (ptrs (list int)) (m int) (d int) (tiles int)
+                               (mode i64)) -> (pair sym any)
+    (cond
+      ((or (fx< (length ptrs) 10) (= (nth 0 ptrs) 0) (= (nth 1 ptrs) 0)
+           (= (nth 5 ptrs) 0) (<= tiles 0) (> tiles 65535)
+           (fx< mode 0) (fx> mode 3) (< m 0)
+           (not (c/in-range d 0 (* 32 (c/i32-max))))
+           (and (fx= (fxand mode 2) 0) (= (nth 4 ptrs) 0))
+           (not (and (aligned-p (list (nth 0 ptrs) (nth 1 ptrs)) (if is-f32 3 1))
+                     (aligned-p (list (nth 2 ptrs) (nth 3 ptrs)) (if wb-f32 3 1))
+                     (aligned-p (list (nth 8 ptrs) (nth 9 ptrs)) (if out-bf16 1 3))
+                     (aligned-p (list (nth 4 ptrs) (nth 5 ptrs) (nth 6 ptrs)
+                                      (nth 7 ptrs)) 3)))
+           (and (> (nth 8 ptrs) 0) (= (nth 6 ptrs) 0))
+           (and (> (nth 9 ptrs) 0) (= (nth 7 ptrs) 0)))
+       (c/rt-err "ERR_INVALID_ARG" "invalid SwishLN dwdb arguments"))
+      ((or (= d 0) (and (= (nth 8 ptrs) 0) (= (nth 9 ptrs) 0)))
+       (c/rt-ok nil))
+      (t (c/rt-ok
+          (list
+           (c/make-launchplan "swish_ln_sm80"
+             (cat "alien_swishln_bwd_dwdb_s1_" (if is-f32 "f32" "bf16") "_sm_80")
+             (c/ceil-div d 32) tiles 1 128 1 1 0
+             (append (ptr-args (list (nth 0 ptrs) (nth 1 ptrs) (nth 2 ptrs)
+                                     (nth 3 ptrs) (nth 4 ptrs) (nth 5 ptrs)
+                                     (nth 6 ptrs) (nth 7 ptrs)) 0 (list 0 1 5))
+                     (list (list 'i64 m) (list 'i64 d) (list 'i32 mode)
+                           (list 'i32 (if wb-f32 1 0)))))
+           (c/make-launchplan "swish_ln_sm80"
+             (cat "alien_swishln_bwd_dwdb_s2_" (if out-bf16 "bf16" "f32") "_sm_80")
+             (c/ceil-div d 256) 1 1 256 1 1 0
+             (append (ptr-args (list (nth 6 ptrs) (nth 7 ptrs) (nth 8 ptrs)
+                                     (nth 9 ptrs)) 0 nil)
+                     (list (list 'i64 d) (list 'i64 tiles)))))))))
+
+  ;; ===========================================================================
+  ;; CPU reference math, FP8 Lt, and Hopper WGMMA FFI planning
+  ;;
+  ;; The reference runs in double precision, because its job is to be the
+  ;; answer the device is judged against rather than to be fast.
+  ;; ===========================================================================
+
+  ;; Exponential by range reduction and a Taylor series. It keeps NaN, and it
+  ;; is 0 or infinite only where a double is.
+  (def- exp-approx ((x f64)) -> f64
+    (cond ((not (f64= x x)) x)
+          ((f64> x 709.78) (f64/ 1.0 0.0))
+          ((f64< x -708.0) 0.0)
+          ((f64> x 1.0) (let ((h (exp-approx (f64/ x 2.0)))) (f64* h h)))
+          ((f64< x -1.0) (f64/ 1.0 (exp-approx (f64- 0.0 x))))
+          (t (exp-series x 1 1.0 1.0))))
+
+  ;; Taylor terms until they stop mattering at double precision.
+  (def- exp-series ((x f64) (n i64) (term f64) (acc f64)) -> f64
+    (if (fx> n 18)
+      acc
+      (let ((next (f64/ (f64* term x) (f64 n))))
+        (exp-series x (fx+ n 1) next (f64+ acc next)))))
+
+  ;; Hyperbolic tangent. The series near 0 avoids the cancellation of the
+  ;; quotient there.
+  (def- tanh-approx ((u f64)) -> f64
+    (cond ((not (f64= u u)) u)
+          ((f64> u 20.0) 1.0)
+          ((f64< u -20.0) -1.0)
+          ((and (f64> u -0.01) (f64< u 0.01))
+           (let ((u2 (f64* u u)))
+             (f64* u (f64+ 1.0 (f64* u2 (f64+ -0.3333333333333333 (f64* u2 0.13333333333333333)))))))
+          (t (let ((e (exp-approx (f64* 2.0 u)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))))
+
+  ;; One epilogue, by the shared ids: none, bias, relu, gelu, silu, with the
+  ;; odd ids adding bias first. Bias arrives already added by the caller.
+  ;; NaN passes through all of them. GELU is the tanh form, the one that
+  ;; cuBLASLt computes, and GELU and SiLU are 0 at minus infinity, where
+  ;; their formulas would multiply an infinity by 0.
+  (def cpu-epilogue ((epi i64) (v f64)) -> f64
+    (cond
+      ((or (fx< epi 2) (not (f64= v v))) v)
+      ((fx< epi 4) (if (f64< v 0.0) 0.0 v))
+      ((fx< epi 6)
+       (cond ((f64< v -12.0) 0.0)
+             ((f64> v 12.0) v)
+             (t (f64* (f64* 0.5 v)
+                      (f64+ 1.0 (tanh-approx (f64* 0.7978845608028654
+                                                   (f64+ v (f64* 0.044715 (f64* (f64* v v) v))))))))))
+      ((f64< v -88.0) 0.0)
+      ((f64< v 0.0) (let ((e (exp-approx v))) (f64* v (f64/ e (f64+ 1.0 e)))))
+      (t (f64/ v (f64+ 1.0 (exp-approx (f64- 0.0 v)))))))
+
+  ;; Dot product of two lanes lists.
+  (def- dot-row ((a (list f64)) (b (list f64))) -> f64
+    (if (or (null a) (null b))
+      0.0
+      (f64+ (f64* (car a) (car b)) (dot-row (cdr a) (cdr b)))))
+
+  ;; One column of a row-major matrix.
+  (def- column ((rows (list (list f64))) (j i64)) -> (list f64)
+    (if (null rows) nil (cons (nth j (car rows)) (column (cdr rows) j))))
+
+  ;; Reference GEMM over row lists, with alpha, optional bias, and epilogue.
+  (def cpu-gemm ((a (list (list f64))) (b (list (list f64))) (alpha f64)
+                 (bias (list f64)) (epi i64)) -> (list (list f64))
+    (if (null a)
+      nil
+      (cons (gemm-row (car a) b alpha bias epi 0)
+            (cpu-gemm (cdr a) b alpha bias epi))))
+
+  ;; One output row across every column.
+  (def- gemm-row ((row (list f64)) (b (list (list f64))) (alpha f64)
+                  (bias (list f64)) (epi i64) (j i64)) -> (list f64)
+    (if (or (null b) (fx>= j (length (car b))))
+      nil
+      (let ((v (f64+ (f64* alpha (dot-row row (column b j)))
+                     (if (fx< j (length bias)) (nth j bias) 0.0))))
+        (cons (cpu-epilogue epi v) (gemm-row row b alpha bias epi (fx+ j 1))))))
+
+  ;; Decodes one FP8 byte. E4M3 has no infinity and one NaN pattern; E5M2
+  ;; follows IEEE rules, so the two cannot share a naive exponent path.
+  (def- fp8-decode ((byte-v i64) (exp-bits i64) (bias i64)) -> f64
+    (let* ((sign (if (fx= (fxand byte-v 128) 0) 1.0 -1.0))
+           (mant-bits (fx- 7 exp-bits))
+           (e (fxand (fxshr byte-v mant-bits) (fx- (fxshl 1 exp-bits) 1)))
+           (man (fxand byte-v (fx- (fxshl 1 mant-bits) 1)))
+           (max-e (fx- (fxshl 1 exp-bits) 1)))
+      (cond
+        ((and (fx= exp-bits 4) (fx= e max-e) (fx= man 7)) (f64/ 0.0 0.0))
+        ((and (fx= exp-bits 5) (fx= e max-e))
+         (if (fx= man 0) (f64* sign (f64/ 1.0 0.0)) (f64/ 0.0 0.0)))
+        ((fx= e 0)
+         (f64* sign (scale2 (f64/ (f64 man) (f64 (fxshl 1 mant-bits)))
+                            (fx+ (fx- 0 bias) 1))))
+        (t (f64* sign (scale2 (f64+ 1.0 (f64/ (f64 man)
+                                               (f64 (fxshl 1 mant-bits))))
+                              (fx- e bias)))))))
+
+  ;; Scales by a power of two, exactly.
+  (def- scale2 ((v f64) (e i64)) -> f64
+    (cond ((fx= e 0) v)
+          ((fx> e 0) (scale2 (f64* v 2.0) (fx- e 1)))
+          (t (scale2 (f64/ v 2.0) (fx+ e 1)))))
+
+  ;; Decodes an E4M3FN byte.
+  (def fp8-decode-e4m3 ((b i64)) -> f64 (fp8-decode b 4 7))
+
+  ;; Decodes an E5M2 byte.
+  (def fp8-decode-e5m2 ((b i64)) -> f64 (fp8-decode b 5 15))
+
+  ;; FP8 Lt GEMM descriptor: eleven handles in wire order, then shape,
+  ;; scalars, dtypes, epilogue, scaling mode, transposes, and accumulation.
+  (struct Fp8LtDesc (handles (list int)) (m int) (n int) (k int)
+          (alpha f64) (beta f64) (a-dt i64) (b-dt i64) (d-dt i64)
+          (bias-dt i64) (epilogue i64) (scale-mode i64) (trans-a i64)
+          (trans-b i64) (fast-accum bool))
+
+  ;; True when the residual C enters the result. The product takes beta in
+  ;; binary32, so a value that rounds to 0 there leaves C out.
+  (def- beta-used ((d Fp8LtDesc)) -> bool (not (f64= (f32-round (fp8ltdesc-beta d)) 0.0)))
+
+  ;; Validates a descriptor before any slot is touched, and reports the
+  ;; error class the caller needs: dtype, shape, or argument. The success
+  ;; value is the element counts of A, B and D.
+  (def fp8-lt-validate ((d Fp8LtDesc)) -> (pair sym any)
+    (let ((m (fp8ltdesc-m d)) (n (fp8ltdesc-n d)) (k (fp8ltdesc-k d))
+          (a (fp8ltdesc-a-dt d)) (b (fp8ltdesc-b-dt d))
+          (hs (fp8ltdesc-handles d)) (epi (fp8ltdesc-epilogue d)))
+      (cond
+        ((or (not (c/in-range a 0 1)) (not (c/in-range b 0 1))
+             (and (fx= a 1) (= b 1))
+             (not (c/in-range (fp8ltdesc-d-dt d) 0 4))
+             (and (fx= (length hs) 11) (c/in-range epi 0 7) (fx= (fxand epi 1) 1)
+                  (not (c/in-range (fp8ltdesc-bias-dt d) 2 4))))
+         (c/rt-err "ERR_DTYPE" "fp8_lt_gemm_ex invalid dtype"))
+        ((not (and (c/in-range m 1 (c/i32-max)) (c/in-range n 1 (c/i32-max))
+                   (c/in-range k 1 (c/i32-max))))
+         (c/rt-err "ERR_SHAPE" "fp8_lt_gemm_ex invalid dimensions or overflow"))
+        ((not (and (c/in-range epi 0 7)
+                   (c/in-range (fp8ltdesc-scale-mode d) 0 2)
+                   (c/in-range (fp8ltdesc-trans-a d) 0 1)
+                   (c/in-range (fp8ltdesc-trans-b d) 0 1)
+                   (fx= (length hs) 11)
+                   (c/f32-finite-p (fp8ltdesc-alpha d))
+                   (c/f32-finite-p (fp8ltdesc-beta d))
+                   (or (fx= (fxand epi 1) 1) (= (nth 4 hs) 0))
+                   (or (beta-used d) (and (= (nth 2 hs) 0) (= (nth 7 hs) 0)))
+                   (or (fx> (fp8ltdesc-scale-mode d) 0)
+                       (and (= (nth 5 hs) 0) (= (nth 6 hs) 0)))
+                   (or (fx<= (fp8ltdesc-d-dt d) 1)
+                       (and (= (nth 7 hs) 0) (= (nth 8 hs) 0)))))
+         (c/rt-err "ERR_INVALID_ARG" "fp8_lt_gemm_ex invalid descriptor"))
+        (t (c/rt-ok (list (* m k) (* n k) (* m n)))))))
+
+  ;; Prepares the FP8 engine. Preparation never runs during capture, because
+  ;; a module load there would poison the graph it was meant to serve.
+  (def fp8-lt-prepare ((st c/RtState) (scratch int)) -> (pair sym any)
+    (cond
+      ((< scratch 0)
+       (c/rt-err "ERR_INVALID_ARG" "fp8_lt_prepare negative scratch_bytes"))
+      ((c/rtstate-poisoned st) (c/rt-err "ERR_SESSION_POISONED" "session is poisoned"))
+      ((c/rtstate-capturing st)
+       (c/rt-err "ERR_INVALID_ARG" "fp8_lt_prepare must run before CUDA Graph capture"))
+      ((not (c/rtstate-cuda st)) (c/rt-ok "cpu"))
+      (t (let ((f (c/ptx-get-fn! st (fp8-aux-key st) "alien_fp8_post_epilogue")))
+           (if (c/rt-err-p f) f (c/rt-ok "ready"))))))
+
+  ;; Module of the FP8 helper kernels for this device.
+  (def- fp8-aux-key ((st c/RtState)) -> str
+    (if (sm89-p st) "fp8_aux_sm89" "fp8_aux_sm80"))
+
+  ;; True when the device converts FP8 natively.
+  (def- sm89-p ((st c/RtState)) -> bool
+    (or (fx> (c/rtstate-sm-major st) 8)
+        (and (fx= (c/rtstate-sm-major st) 8) (fx>= (c/rtstate-sm-minor st) 9))))
+
+  ;; ---- operand checks of the FP8 and WGMMA calls ----
+  ;;
+  ;; These calls take handles from a descriptor, so nothing else has looked
+  ;; at the tensors. The checks are those of ffi_common_lookup_slot and of
+  ;; the slot validators in the C runtime, and they run on every backend.
+
+  ;; Dtype code of an FP8 descriptor code: E4M3 and E5M2 share u8, then
+  ;; bf16, f16 and f32.
+  (def- fp8-dt ((dt i64)) -> i64
+    (case dt ((0 1) (c/dt-u8)) (2 (c/dt-bf16)) (3 (c/dt-f16)) (else (c/dt-f32))))
+
+  ;; Looks up one operand: (ok . slot), (ok . nil) for an absent optional one,
+  ;; or an error. The tensor must live where the session computes, have as
+  ;; many bytes as its elements take, and lie at an address that is not
+  ;; null, is a multiple of the element size and does not wrap.
+  (def- operand ((st c/RtState) (h int) (required bool) (who str) (name str)) -> (pair sym any)
+    (let ((s (c/rt-find-tensor st h)))
+      (cond
+        ((and (= h 0) required) (c/rt-err "ERR_INVALID_ARG" (cat who " missing required " name " handle")))
+        ((= h 0) (c/rt-ok nil))
+        ((null s) (c/rt-err "ERR_STALE_HANDLE" (cat who " stale " name " handle")))
+        ((not (eq (null (c/tensorslot-is-cuda s)) (null (c/rtstate-cuda st))))
+         (c/rt-err "ERR_INVALID_ARG" (cat who " " name " backend mismatch")))
+        (t (let ((eb (c/dtype-bytes (c/tensorslot-dtype s))) (nb (c/tensorslot-nbytes s)) (p (c/slot-addr s)))
+             (cond
+               ((or (fx< eb 1) (< (c/tensorslot-numel s) 0) (not (= nb (* (c/tensorslot-numel s) eb))))
+                (c/rt-err "ERR_INVALID_ARG" (cat who " " name " has malformed backing")))
+               ((and (> nb 0) (or (<= p 0) (not (= (mod p eb) 0)) (> (+ p nb) 18446744073709551615)))
+                (c/rt-err "ERR_INVALID_ARG" (cat who " " name " address is null or misaligned")))
+               (t (c/rt-ok s))))))))
+
+  ;; Looks up all operands. An r in kinds marks a required one.
+  (def- operands ((st c/RtState) (hs (list int)) (kinds str) (who str) (names (list str)) (acc list)) -> (pair sym any)
+    (if (null hs)
+      (c/rt-ok (reverse acc))
+      (let ((r (operand st (car hs) (fx= (byte kinds 0) 114) who (car names))))
+        (if (c/rt-err-p r)
+          r
+          (operands st (cdr hs) (sub kinds 1 (len kinds)) who (cdr names) (cons (cdr r) acc))))))
+
+  ;; The error of the first present operand with another dtype, or nil.
+  (def- dtypes-error ((ss list) (dts (list i64)) (who str) (names (list str))) -> any
+    (cond ((null ss) nil)
+          ((or (null (car ss)) (fx= (c/tensorslot-dtype (car ss)) (car dts)))
+           (dtypes-error (cdr ss) (cdr dts) who (cdr names)))
+          (t (c/rt-err "ERR_DTYPE" (cat who " " (car names) " dtype mismatch")))))
+
+  ;; The error of the first present operand with another element count, or nil.
+  (def- sizes-error ((ss list) (ns (list int)) (who str) (names (list str))) -> any
+    (cond ((null ss) nil)
+          ((or (null (car ss)) (= (c/tensorslot-numel (car ss)) (car ns)))
+           (sizes-error (cdr ss) (cdr ns) who (cdr names)))
+          (t (c/rt-err "ERR_SHAPE" (cat who " " (car names) " numel mismatch")))))
+
+  ;; True when the output at position o overlaps an operand from position i
+  ;; on. residual is the position of an input that may be the output itself,
+  ;; or -1. The sizes were checked before, so one address is one tensor.
+  (def- output-meets ((ss list) (out any) (o i64) (i i64) (residual i64)) -> bool
+    (and (not (null ss))
+         (or (and (not (fx= i o)) (c/slots-meet out (car ss))
+                  (not (and (fx= i residual) (= (c/slot-addr out) (c/slot-addr (car ss))))))
+             (output-meets (cdr ss) out o (fx+ i 1) residual))))
+
+  ;; True when one of the outputs overlaps another operand.
+  (def- outputs-meet ((ss list) (outs (list i64))) -> bool
+    (and (not (null outs))
+         (or (output-meets ss (nth (car outs) ss) (car outs) 0 -1) (outputs-meet ss (cdr outs)))))
+
+  ;; Looks up and checks all operands: the slots as (ok . slots), or an error.
+  ;; The caller checks the overlap, which differs between the calls.
+  (def- checked-operands ((st c/RtState) (hs (list int)) (kinds str) (who str) (op str) (names (list str))
+                          (dts (list i64)) (ns (list int))) -> (pair sym any)
+    (let ((r (operands st hs kinds who names nil)))
+      (if (c/rt-err-p r)
+        r
+        (or (dtypes-error (cdr r) dts op names) (sizes-error (cdr r) ns op names) r))))
+
+  ;; Submits steps and returns them, so the caller sees what ran.
+  (def- submitted ((st c/RtState) (steps list)) -> (pair sym any)
+    (let ((r (c/submit-steps! st steps))) (if (c/rt-err-p r) r (c/rt-ok steps))))
+
+  ;; Runs FP8 Lt GEMM and returns its steps, or "cpu" when the CPU reference
+  ;; should run. The product itself is a cuBLASLt call and not a PTX kernel,
+  ;; so the step carries the whole descriptor and the addresses. Writable
+  ;; outputs may not overlap another operand on either path, except that the
+  ;; residual C may be D itself. A poisoned session is refused before the
+  ;; descriptor is read, as for the verbs.
+  (def fp8-lt-gemm-ex ((st c/RtState) (d Fp8LtDesc)) -> (pair sym any)
+    (let ((v (if (c/rtstate-poisoned st) (c/rt-err "ERR_SESSION_POISONED" "session is poisoned") (fp8-lt-validate d))))
+      (if (c/rt-err-p v)
+        v
+        (let* ((m (fp8ltdesc-m d)) (n (fp8ltdesc-n d)) (rows (fx= (fp8ltdesc-scale-mode d) 2))
+               (dt (fp8-dt (fp8ltdesc-d-dt d))) (f (c/dt-f32)) (mn (nth 2 (cdr v)))
+               (kinds (cat "rr" (if (beta-used d) "r" "o") "r" (if (fx= (fxand (fp8ltdesc-epilogue d) 1) 1) "r" "o")
+                           (if rows "rr" "oo") "oooo"))
+               (r (checked-operands st (fp8ltdesc-handles d) kinds "fp8_lt" "fp8_lt_gemm_ex"
+                                    (list "a" "b" "c" "d" "bias" "scale_a" "scale_b" "scale_c" "scale_d" "amax_d" "row_amax_d")
+                                    (list (c/dt-u8) (c/dt-u8) dt dt (fp8-dt (fp8ltdesc-bias-dt d)) f f f f f f)
+                                    (list (nth 0 (cdr v)) (nth 1 (cdr v)) mn mn n (if rows m 1) (if rows n 1) 1 1 1 m))))
+          (cond
+            ((c/rt-err-p r) r)
+            ((or (output-meets (cdr r) (nth 3 (cdr r)) 3 0 2) (outputs-meet (cdr r) (list 9 10)))
+             (c/rt-err "ERR_INVALID_ARG" "fp8_lt writable output overlaps another operand"))
+            ((not (c/rtstate-cuda st)) (c/rt-ok "cpu"))
+            (t (let ((ready (c/ptx-get-fn! st (fp8-aux-key st) "alien_fp8_post_epilogue")))
+                 (if (c/rt-err-p ready)
+                   ready
+                   (submitted st (list (c/make-hoststep 'cublaslt-fp8-gemm (list d (c/args-by kinds (cdr r))))))))))))))
+
+  ;; Reference FP8 GEMM with per-row and global amax, NaN-propagating.
+  (def fp8-lt-cpu-gemm ((a (list (list f64))) (b (list (list f64)))
+                        (alpha f64) (bias (list f64)) (epi i64)) -> any
+    (let* ((out (cpu-gemm a b alpha bias epi))
+           (rows (row-amaxes out)))
+      (list out rows (fold-amax rows 0.0))))
+
+  ;; Largest magnitude in each row.
+  (def- row-amaxes ((rows (list (list f64)))) -> (list f64)
+    (if (null rows)
+      nil
+      (cons (fold-amax (car rows) 0.0) (row-amaxes (cdr rows)))))
+
+  ;; Amax that keeps NaN, since a quiet maximum would hide bad inputs.
+  (def- fold-amax ((xs (list f64)) (acc f64)) -> f64
+    (cond ((null xs) acc)
+          ((not (f64= (car xs) (car xs))) (car xs))
+          (t (let ((v (if (f64< (car xs) 0.0) (f64- 0.0 (car xs)) (car xs))))
+               (fold-amax (cdr xs) (if (f64> v acc) v acc))))))
+
+  ;; Hopper jagged attention descriptor.
+  ;; Handles are q k v cu_q cu_k out lse, and a dtype is 0 for bf16 or 1 for
+  ;; FP8 E4M3.
+  (struct WgmmaAttnDesc (handles (list int)) (b int) (total-q int)
+          (total-k int) (max-q int) (h int) (h-kv int) (head-dim int)
+          (mode i64) (eff-scale f64) (out-scale f64) (in-dt i64) (out-dt i64))
+
+  ;; Hopper grouped GEMM descriptor.
+  ;; Handles are x w offsets bias alpha out, and out-dt may also be 2 for f32.
+  (struct WgmmaGemmDesc (handles (list int)) (g int) (total-m int)
+          (k int) (n int) (ab-scale f64) (out-inv-scale f64)
+          (epilogue i64) (in-dt i64) (out-dt i64))
+
+  ;; Architecture the WGMMA path will actually use: native Hopper, an Ada or
+  ;; Blackwell fallback, Ampere, or the CPU reference.
+  (def wgmma-arch ((st c/RtState)) -> str
+    (cond ((not (c/rtstate-cuda st)) "cpu")
+          ((and (fx= (c/rtstate-sm-major st) 9) (fx= (c/rtstate-sm-minor st) 0)) "sm_90a")
+          ((fx>= (c/rtstate-sm-major st) 9) "sm_100")
+          ((and (fx= (c/rtstate-sm-major st) 8) (fx>= (c/rtstate-sm-minor st) 9)) "sm_89")
+          (t "sm_80")))
+
+  ;; Loads WGMMA modules before capture. Once loaded they stay pinned, so a
+  ;; captured graph keeps referring to live kernels.
+  (def wgmma-prepare ((st c/RtState)) -> (pair sym any)
+    (cond
+      ((c/rtstate-poisoned st) (c/rt-err "ERR_SESSION_POISONED" "session is poisoned"))
+      ((c/rtstate-capturing st)
+       (c/rt-err "ERR_INVALID_ARG" "wgmma_prepare must run before CUDA Graph capture"))
+      ((not (c/rtstate-cuda st)) (c/rt-ok "cpu"))
+      (t (let ((f (c/ptx-get-fn! st (wgmma-key st) (wgmma-fn st "grouped_gemm_" 0 0 ""))))
+           (if (c/rt-err-p f) f (c/rt-ok (wgmma-arch st)))))))
+
+  ;; Module of the kernels that this layer launches. The sm_90a kernels take
+  ;; tensor maps, which only the driver can build. So the core swaps them in
+  ;; when it has encoded the maps, and this plan is the fallback it needs
+  ;; whenever that is not possible.
+  (def- wgmma-key ((st c/RtState)) -> str
+    (if (sm89-p st) "wgmma_fb_sm89" "wgmma_fb_sm80"))
+
+  ;; Entry of a fallback kernel.
+  (def- wgmma-fn ((st c/RtState) (stem str) (in-dt i64) (out-dt i64) (tail str)) -> str
+    (cat "alien_fb_" stem (if (fx= in-dt 1) "e4m3_" "bf16_")
+         (case out-dt (0 "bf16") (1 "e4m3") (else "f32")) tail
+         (if (sm89-p st) "_sm_89" "_sm_80")))
+
+  ;; Addresses of checked operands as arguments. An operand without elements
+  ;; may have no address, but the kernels refuse a null one, so it gets the
+  ;; address of the operand at position sub, which they then never read.
+  (def- wgmma-args ((kinds str) (ss list) (sub-i i64)) -> list
+    (fill-null (c/args-by kinds ss) ss (c/slot-ptr (nth sub-i ss))))
+
+  ;; Replaces the null address of present operands.
+  (def- fill-null ((as list) (ss list) (p int)) -> list
+    (cond ((null as) nil)
+          ((and (car ss) (= (nth 1 (car as)) 0)) (cons (list 'ptr p) (fill-null (cdr as) (cdr ss) p)))
+          (t (cons (car as) (fill-null (cdr as) (cdr ss) p)))))
+
+  ;; True when every value is an integer from 0 to the largest i64. The
+  ;; kernels take these values as .s64.
+  (def- counts-ok ((vs (list int))) -> bool
+    (or (null vs) (and (integerp (car vs)) (c/in-range (car vs) 0 (c/i64-max)) (counts-ok (cdr vs)))))
+
+  ;; Dynamic shared memory of a fallback attention kernel.
+  (def- wgmma-attn-smem ((native bool) (hd int)) -> int
+    (let* ((qb (if native (* 64 (+ hd 16)) (* 128 (+ hd 8))))
+           (kb (if native (* 32 (+ hd 16)) (* 64 (+ hd 8))))
+           (vb (if native (* hd 48) (* hd 80))))
+      (* (c/ceil-div (+ qb (if (> kb vb) kb vb)) 128) 128)))
+
+  ;; Checks a jagged attention descriptor. The result is the element counts
+  ;; (q kv lse offsets), or an error. The products are exact, so none of them
+  ;; can wrap into the range of a 64-bit argument.
+  (def- wgmma-attn-shape ((d WgmmaAttnDesc)) -> (pair sym any)
+    (let* ((b (wgmmaattndesc-b d)) (tq (wgmmaattndesc-total-q d)) (tk (wgmmaattndesc-total-k d))
+           (mq (wgmmaattndesc-max-q d)) (h (wgmmaattndesc-h d)) (hk (wgmmaattndesc-h-kv d))
+           (hd (wgmmaattndesc-head-dim d)) (in (wgmmaattndesc-in-dt d)) (out (wgmmaattndesc-out-dt d)) (mx (c/i64-max)))
+      (cond
+        ((not (and (fx= (length (wgmmaattndesc-handles d)) 7) (or (= hd 64) (= hd 128) (= hd 192) (= hd 256))
+                   (c/in-range (wgmmaattndesc-mode d) 0 3) (>= b 0) (>= tq 0) (>= tk 0) (>= mq 0) (> h 0) (> hk 0)
+                   (= (mod h hk) 0) (c/f32-finite-p (wgmmaattndesc-eff-scale d)) (c/f32-finite-p (wgmmaattndesc-out-scale d))))
+         (c/rt-err "ERR_INVALID_ARG" "wgmma_jagged_attn_fwd invalid descriptor"))
+        ((not (and (c/in-range in 0 1) (or (fx= out 0) (and (fx= in 1) (fx= out 1)))))
+         (c/rt-err "ERR_DTYPE" "wgmma_jagged_attn_fwd invalid dtype"))
+        ((not (and (counts-ok (list (+ b 1) tq tk mq (* h hd) (* hk hd) (* tq (* h hd)) (* tk (* hk hd)) (* tq h))) (< b mx)
+                   (or (= b 0) (= tq 0) (= mq 0) (and (<= mq 4194240) (<= (* b h) (c/i32-max))))))
+         (c/rt-err "ERR_SHAPE" "wgmma_jagged_attn_fwd shape overflow or grid limit"))
+        (t (c/rt-ok (list (* tq (* h hd)) (* tk (* hk hd)) (* tq h) (+ b 1)))))))
+
+  ;; Plans jagged attention and returns its steps, or "cpu" without a device.
+  ;; Head dimensions are the four the kernels tile, and modes cover softmax and
+  ;; HSTU in full and causal form. A batch without queries has no steps, but
+  ;; its session and its operands are checked like any other.
+  (def wgmma-jagged-attn-fwd ((st c/RtState) (d WgmmaAttnDesc)) -> (pair sym any)
+    (let ((v (if (c/rtstate-poisoned st) (c/rt-err "ERR_SESSION_POISONED" "session is poisoned") (wgmma-attn-shape d))))
+      (if (c/rt-err-p v)
+        v
+        (let* ((b (wgmmaattndesc-b d)) (tq (wgmmaattndesc-total-q d)) (mq (wgmmaattndesc-max-q d)) (h (wgmmaattndesc-h d))
+               (hd (wgmmaattndesc-head-dim d)) (in (wgmmaattndesc-in-dt d)) (out (wgmmaattndesc-out-dt d))
+               (idt (if (fx= in 1) (c/dt-u8) (c/dt-bf16))) (qn (nth 0 (cdr v))) (kn (nth 1 (cdr v))) (cn (nth 3 (cdr v)))
+               (r (checked-operands st (wgmmaattndesc-handles d) "rrrrrro" "wgmma" "wgmma_jagged_attn_fwd"
+                                    (list "q" "k" "v" "cu_q" "cu_k" "out" "lse")
+                                    (list idt idt idt (c/dt-i32) (c/dt-i32) (if (fx= out 1) (c/dt-u8) (c/dt-bf16)) (c/dt-f32))
+                                    (list qn kn kn cn cn qn (nth 2 (cdr v))))))
+          (cond
+            ((c/rt-err-p r) r)
+            ((outputs-meet (cdr r) (list 5 6))
+             (c/rt-err "ERR_INVALID_ARG" "wgmma_jagged_attn_fwd writable output overlaps another operand"))
+            ((or (= b 0) (= tq 0) (= mq 0)) (c/rt-ok nil))
+            ((not (c/rtstate-cuda st)) (c/rt-ok "cpu"))
+            (t (submitted st
+                 (c/smem-steps st
+                   (c/make-launchplan (wgmma-key st)
+                     (wgmma-fn st "jag_attn_fwd_" in out (cat "_d" (str hd)))
+                     (* b h) (c/ceil-div mq 64) 1 (if (= hd 256) 256 128) 1 1
+                     (wgmma-attn-smem (and (sm89-p st) (fx= in 1)) hd)
+                     (append (wgmma-args "rrrrrro" (cdr r) 0)
+                             (c/args-i64 (list b tq (wgmmaattndesc-total-k d) h (wgmmaattndesc-h-kv d)))
+                             (list (list 'f32 (wgmmaattndesc-eff-scale d))
+                                   (list 'f32 (wgmmaattndesc-out-scale d))
+                                   (list 'i32 (wgmmaattndesc-mode d)))))))))))))
+
+  ;; Checks a grouped GEMM descriptor. The result is the element counts
+  ;; (x w offsets bias out), or an error.
+  (def- wgmma-gemm-shape ((d WgmmaGemmDesc)) -> (pair sym any)
+    (let* ((g (wgmmagemmdesc-g d)) (tm (wgmmagemmdesc-total-m d)) (k (wgmmagemmdesc-k d)) (n (wgmmagemmdesc-n d))
+           (in (wgmmagemmdesc-in-dt d)) (out (wgmmagemmdesc-out-dt d)))
+      (cond
+        ((not (and (fx= (length (wgmmagemmdesc-handles d)) 6) (c/in-range (wgmmagemmdesc-epilogue d) 0 3)
+                   (>= g 0) (>= tm 0) (>= k 0) (>= n 0) (c/f32-finite-p (wgmmagemmdesc-ab-scale d))
+                   (c/f32-finite-p (wgmmagemmdesc-out-inv-scale d))))
+         (c/rt-err "ERR_INVALID_ARG" "wgmma_grouped_gemm invalid descriptor"))
+        ((not (and (c/in-range in 0 1) (or (fx= out 0) (fx= out 2) (and (fx= in 1) (fx= out 1)))))
+         (c/rt-err "ERR_DTYPE" "wgmma_grouped_gemm invalid dtype"))
+        ((not (counts-ok (list (+ g 1) tm k n (* tm k) (* g n) (* tm n) (* (* g n) k))))
+         (c/rt-err "ERR_SHAPE" "wgmma_grouped_gemm shape overflow"))
+        (t (c/rt-ok (list (* tm k) (* (* g n) k) (+ g 1) (* g n) (* tm n)))))))
+
+  ;; Plans grouped GEMM with per-group scales and an optional epilogue, and
+  ;; returns its steps, or "cpu" without a device. The fallback kernels share
+  ;; the rows out over two blocks for each SM. An empty product has no
+  ;; steps, but it is checked like any other.
+  (def wgmma-grouped-gemm ((st c/RtState) (d WgmmaGemmDesc)) -> (pair sym any)
+    (let ((v (if (c/rtstate-poisoned st) (c/rt-err "ERR_SESSION_POISONED" "session is poisoned") (wgmma-gemm-shape d))))
+      (if (c/rt-err-p v)
+        v
+        (let* ((g (wgmmagemmdesc-g d)) (tm (wgmmagemmdesc-total-m d)) (n (wgmmagemmdesc-n d)) (in (wgmmagemmdesc-in-dt d))
+               (out (wgmmagemmdesc-out-dt d)) (idt (if (fx= in 1) (c/dt-u8) (c/dt-bf16)))
+               (bias (c/rt-find-tensor st (nth 3 (wgmmagemmdesc-handles d))))
+               (bf (and (not (null bias)) (fx= (c/tensorslot-dtype bias) (c/dt-f32)))) (ns (cdr v))
+               (r (checked-operands st (wgmmagemmdesc-handles d) "rrroor" "wgmma" "wgmma_grouped_gemm"
+                                    (list "x" "w" "offsets" "bias" "alpha" "out")
+                                    (list idt idt (c/dt-i32) (if bf (c/dt-f32) (c/dt-bf16)) (c/dt-f32)
+                                          (case out (0 (c/dt-bf16)) (1 (c/dt-u8)) (else (c/dt-f32))))
+                                    (list (nth 0 ns) (nth 1 ns) (nth 2 ns) (nth 3 ns) g (nth 4 ns)))))
+          (cond
+            ((c/rt-err-p r) r)
+            ((outputs-meet (cdr r) (list 5))
+             (c/rt-err "ERR_INVALID_ARG" "wgmma_grouped_gemm writable output overlaps another operand"))
+            ((or (= g 0) (= tm 0) (= n 0)) (c/rt-ok nil))
+            ((not (c/rtstate-cuda st)) (c/rt-ok "cpu"))
+            (t (submitted st
+                 (list
+                   (c/launch1 (wgmma-key st) (wgmma-fn st "grouped_gemm_" in out "")
+                     (* 2 (if (fx> (c/rtstate-sm-count st) 0) (c/rtstate-sm-count st) 108)) 1 256
+                     (append (wgmma-args "rrroor" (cdr r) 2) (c/args-i64 (list g tm (wgmmagemmdesc-k d) n))
+                             (list (list 'f32 (wgmmagemmdesc-ab-scale d))
+                                   (list 'f32 (wgmmagemmdesc-out-inv-scale d))
+                                   (list 'i32 (wgmmagemmdesc-epilogue d))
+                                   (list 'i32 (if bf 1 0)))))))))))))
+
+  ;; ===========================================================================
+  ;; Apple Silicon Metal operations (the former rt_metal_ops.h)
+  ;;
+  ;; Shader source comes from the Pure Alien Metal emitter. This layer owns
+  ;; the kernel table, the shape rules both GPU backends share, and honest
+  ;; unavailability on hosts without Metal.
+  ;; ===========================================================================
+
+  ;; The eighteen kernels: sixteen portable, then the two simdgroup GEMMs.
+  (def metal-kernel-names () -> (list str)
+    (list "alien_gemm_f32" "alien_gemm_f16" "alien_gemv_f32"
+          "alien_gemv_f16" "alien_q8_0_gemv" "alien_q4_g32_gemv"
+          "alien_rmsnorm_f32" "alien_rope_f32" "alien_softmax_f32"
+          "alien_causal_sdpa_f32" "alien_swiglu_f32" "alien_add_f32"
+          "alien_embed_f32" "alien_cast_f32_to_f16" "alien_cast_f16_to_f32"
+          "alien_copy_strided_f32" "alien_gemm_f32_sg" "alien_gemm_f16_sg"))
+
+  ;; Kernel count, kept beside the table it counts.
+  (def metal-kernel-count () -> i64 (length (metal-kernel-names)))
+
+  ;; True only when the session actually has Metal. The old stubs returned
+  ;; unavailable on Linux, and silently succeeding would be worse.
+  (def metal-available-p ((st c/RtState)) -> bool (c/rtstate-metal st))
+
+  ;; Simdgroups per query row. Prefill keeps one, for K and V reuse; decode
+  ;; spreads a row wider so the device does not sit idle.
+  (def metal-sdpa-auto-split ((rows-per-kv int) (bh-kv int)) -> i64
+    (let ((groups (* (if (> rows-per-kv 0) (c/ceil-div rows-per-kv 4) 1) bh-kv)))
+      (cond ((>= groups 160) 1) ((>= (* groups 2) 160) 2) (t 4))))
+
+  ;; Validates a strided 3D copy given extents, offsets, and strides, and
+  ;; requires distinct destinations so concurrent threads cannot race.
+  (def metal-copy3d-check ((c (list int)) (src-elems int) (dst-elems int)) -> (pair sym any)
+    (if (fx< (length c) 9)
+      (c/rt-err "ERR_INVALID_ARG" "Metal copy descriptor is incomplete")
+      (let* ((n0 (nth 0 c)) (n1 (nth 1 c)) (n2 (nth 2 c))
+             (src-end (copy-end n0 n1 n2 (nth 3 c) (nth 4 c) (nth 5 c)))
+             (dst-end (copy-end n0 n1 n2 (nth 6 c) (nth 7 c) (nth 8 c))))
+        (cond
+          ((dims-too-big-p c)
+           (c/rt-err "ERR_SHAPE" "Metal extent exceeds the shader index limit"))
+          ((and (> n1 1) (< (nth 8 c) n2))
+           (c/rt-err "ERR_INVALID_ARG" "Metal copy destinations overlap"))
+          ((and (> n0 1) (< (nth 7 c) (+ (* (- n1 1) (nth 8 c)) n2)))
+           (c/rt-err "ERR_INVALID_ARG" "Metal copy destinations overlap"))
+          ((and (> n0 0) (> n1 0) (> n2 0)
+                (or (> src-end src-elems) (> dst-end dst-elems)))
+           (c/rt-err "ERR_SHAPE" "Metal copy exceeds its buffers"))
+          (t (c/rt-ok (* (* n0 n1) n2)))))))
+
+  ;; Element after the last one that a strided 3D range touches.
+  (def- copy-end ((n0 int) (n1 int) (n2 int) (off int) (s0 int) (s1 int)) -> int
+    (+ off (+ (* (- n0 1) s0) (+ (* (- n1 1) s1) n2))))
+
+  ;; True when every token id lies in the vocabulary.
+  (def metal-embed-ids-ok ((ids (list i64)) (vocab i64)) -> bool
+    (or (null ids)
+        (and (fx>= (car ids) 0) (fx< (car ids) vocab)
+             (metal-embed-ids-ok (cdr ids) vocab))))
+
+  ;; Plans one Metal operation by kernel name, checking the extent cap that
+  ;; keeps 32-bit shader indices from wrapping. The arguments are the
+  ;; buffers in their binding order and then the extents. GEMM routes to
+  ;; simdgroup kernels only when every dimension fills a tile.
+  (def metal-op-plan ((st c/RtState) (kernel str) (dims (list i64))
+                      (handles (list int))) -> (pair sym any)
+    (cond
+      ((not (c/rtstate-metal st))
+       (c/rt-err "ERR_NO_CUDA" "Metal backend unavailable on this host"))
+      ((null (member kernel (metal-kernel-names)))
+       (c/rt-err "ERR_NOT_FOUND" (cat "unknown Metal kernel " kernel)))
+      ((dims-too-big-p dims)
+       (c/rt-err "ERR_SHAPE" "Metal extent exceeds the shader index limit"))
+      ((any-zero-handle-p handles)
+       (c/rt-err "ERR_INVALID_ARG" "Metal operation needs live buffers"))
+      (t (let ((k (if (and (or (equal kernel "alien_gemm_f32")
+                               (equal kernel "alien_gemm_f16"))
+                           (fx>= (length dims) 3)
+                           (fx>= (nth 0 dims) 16) (fx>= (nth 1 dims) 16)
+                           (fx>= (nth 2 dims) 16))
+                    (cat kernel "_sg")
+                    kernel)))
+           (c/rt-ok (c/launch1 "metal" k
+                             (c/ceil-div (if (or (null dims) (fx< (car dims) 1)) 1 (car dims)) 256)
+                             1 256 (append (buf-args handles) (c/args-i64 dims))))))))
+
+  ;; Buffer handles as arguments.
+  (def- buf-args ((hs (list int))) -> list
+    (if (null hs) nil (cons (list 'buf (car hs)) (buf-args (cdr hs)))))
+
+  ;; Any extent past the shader index cap, or negative.
+  (def- dims-too-big-p ((xs (list int))) -> bool
+    (and (not (null xs))
+         (or (< (car xs) 0) (> (car xs) 4294966783)
+             (dims-too-big-p (cdr xs)))))
+
+  ;; Any null buffer handle.
+  (def- any-zero-handle-p ((xs (list int))) -> bool
+    (and (not (null xs)) (or (<= (car xs) 0) (any-zero-handle-p (cdr xs)))))
+
+  ;; ===========================================================================
+  ;; Registration and dispatch
+  ;; ===========================================================================
+
+  ;; PTX modules by launch key, with the Pure-Alien emitter module and the
+  ;; call that returns the text. The core loads a module from this table.
+  (def recsys-ptx-modules () -> list
+    '(("quant" "emit_quant" "emit-quant-ptx")
+      ("recsys_quant" "emit_recsys_quant" "emit-recsys-quant-ptx")
+      ("recsys_v2" "emit_recsys_v2" "emit-recsys-v2-ptx")
+      ("jagged_sm80" "emit_jagged_bmm_attn" "emit-jag-bmm-attn-sm80-ptx")
+      ("jagged_sm89" "emit_jagged_bmm_attn" "emit-jag-bmm-attn-sm89-ptx")
+      ("kv_xfer" "emit_kv_xfer" "emit-kv-xfer-ptx")
+      ("colred" "emit_colred" "emit-colred-ptx")
+      ("hstu_fast" "emit_hstu_fast" "emit-hstu-fast-ptx")
+      ("tbe_fast" "emit_tbe_fast" "emit-tbe-fast-ptx")
+      ("tbe_sr" "emit_tbe_fast" "emit-tbe-sr-ptx")
+      ("swish_ln_sm80" "emit_swish_ln" "emit-swish-ln-sm80-ptx")
+      ("swish_ln_sm89" "emit_swish_ln" "emit-swish-ln-sm89-ptx")
+      ("fp8_aux_sm80" "emit_cublaslt_fp8_ptx" "emit-fp8-aux-ptx \"sm_80\"")
+      ("fp8_aux_sm89" "emit_cublaslt_fp8_ptx" "emit-fp8-aux-ptx \"sm_89\"")
+      ("wgmma_fb_sm80" "emit_sm90a_wgmma" "emit-sm80-wgmma-fb-ptx")
+      ("wgmma_fb_sm89" "emit_sm90a_wgmma" "emit-sm89-wgmma-fb-ptx")))
+
+  ;; Every verb this module answers for.
+  (def cuda-recsys-ext-verb-names () -> (list str)
+    (append (k/quant-verb-names) (k/rq-verb-names) (k/rv2-verb-names)
+            (k/jba-verb-names) (h/mig-verb-names) (h/dyn-verb-names)))
+
+  ;; True when this module owns a verb. The match is exact, so a verb of
+  ;; another module with the same prefix keeps its owner.
+  (def cuda-recsys-ext-known-p ((verb str)) -> bool
+    (not (null (member verb (cuda-recsys-ext-verb-names)))))
+
+  ;; Plans the first phase of one verb without running it: a VerbPlan or an error. A poisoned session refuses every verb before
+  ;; its arguments are read, counters and releases included, like the gate of the C runtime.
+  (def cuda-recsys-ext-plan ((st c/RtState) (verb str) (args (list str))) -> (pair sym any)
+    (cond
+      ((not (cuda-recsys-ext-known-p verb))
+       (c/rt-err "ERR_UNKNOWN_VERB" (cat "unknown verb " verb)))
+      ((c/rtstate-poisoned st)
+       (c/rt-err "ERR_SESSION_POISONED" "session is poisoned"))
+      ((member verb (k/quant-verb-names)) (k/plan-quant st verb args))
+      ((member verb (k/rq-verb-names)) (k/plan-rq st verb args))
+      ((member verb (k/jba-verb-names)) (k/plan-jba st verb args))
+      ((member verb (h/mig-verb-names)) (h/plan-mig st verb args))
+      ((member verb (h/dyn-verb-names)) (h/plan-dyn st verb args))
+      (t (k/plan-rv2 st verb args))))
+
+  ;; Runs one verb, phase by phase. The result is (reply session steps), where
+  ;; reply is (ok . payload) or (err . RtErr) and steps are all that were
+  ;; submitted, up to the phase that failed. A verb that fails leaves the
+  ;; session as its plan says, which is the old one for all but a commit.
+  (def cuda-recsys-ext-run ((st c/RtState) (verb str) (args (list str))) -> list
+    (let ((p (cuda-recsys-ext-plan st verb args)))
+      (if (c/rt-err-p p) (list p st nil) (run-phase (cdr p) nil))))
+
+  ;; Runs a phase and the ones after it. done holds the steps before it.
+  (def- run-phase ((v c/VerbPlan) (done list)) -> list
+    (let* ((all (append done (c/verbplan-steps v))) (r (c/submit-steps! (c/verbplan-next v) (c/verbplan-steps v))))
+      (cond
+        ((c/rt-err-p r) (list r (c/verbplan-lost v) all))
+        ((c/verbplan-fail v) (list (cons 'err (c/verbplan-fail v)) (c/verbplan-lost v) all))
+        ((null (c/verbplan-more v)) (list (c/rt-ok (c/verbplan-reply v)) (cdr r) all))
+        (t (let ((p ((c/verbplan-more v) (cdr r))))
+             (if (c/rt-err-p p) (list p (c/verbplan-lost v) all) (run-phase (cdr p) all)))))))
+
+  ;; Runs one verb and returns (reply . session).
+  (def cuda-recsys-ext-step ((st c/RtState) (verb str) (args (list str))) -> (pair (pair sym any) c/RtState)
+    (let ((r (cuda-recsys-ext-run st verb args))) (cons (nth 0 r) (nth 1 r))))
+
+  ;; Runs one verb and returns only its reply, for a caller that keeps no state.
+  (def cuda-recsys-ext-try-dispatch ((st c/RtState) (verb str) (args (list str))) -> (pair sym any)
+    (car (cuda-recsys-ext-step st verb args)))
+
+  ;; Dispatch tag of this module in the runtime's verb map.
+  (def cuda-recsys-ext-verb-tag () -> i64 103)
+
+  ;; Adds every verb with this module's tag to a verb map. The result is (ok . map), or (err . message) when a verb already has
+  ;; an entry; then no map comes back, so a runtime cannot start with a verb that two modules own. The tag is data and not a
+  ;; handler, so the core can link the PTX emitters.
+  (def cuda-recsys-ext-register-verbs! ((reg (map str any))) -> (pair sym any)
+    (register-loop reg (cuda-recsys-ext-verb-names)))
+
+  ;; Registers the remaining names.
+  (def- register-loop ((reg (map str any)) (ns (list str))) -> (pair sym any)
+    (cond ((null ns) (cons 'ok reg))
+          ((has reg (car ns)) (cons 'err (cat "duplicate verb " (car ns))))
+          (t (register-loop (put reg (car ns) (cuda-recsys-ext-verb-tag)) (cdr ns))))))
