@@ -1,17 +1,13 @@
 ;;; Pure tests for lib/db_mobile/sync_codec.aln (ADMC v1 binary wire codec, sections 5.5 & 9.6):
-;;; 1. Full round-trip & byte-identical re-encode of every SyncReqItem, SyncRow (SyncRowCell & SyncRowGran,
-;;;    all 6 DbVal kinds, negative i61 DB-I61-MIN..DB-I61-MAX, -0.0 -> +0.0) + CRC-recomputed truncation sweep.
-;;; 2. Full round-trip of all 10 SyncRespStatus variants (incl. RespSchemaMismatch truncation & trailing) and
-;;;    all 7 SyncRespItem variants + CRC-recomputed truncation sweep.
-;;; 3. Live bidirectional Merkle sync over ADMC v1 wire across SyncCell + SyncRow AND a 9-column wide-table
-;;;    SyncCell byte-bounded bootstrap verifying exact wire-size parity with sync.aln.
-;;; 4. Hostile valid-CRC decode rejections killing every parser/budget check (bad version, i61 nibbles 1/14,
-;;;    u60 top bit, strict bool=2, NaN/+Inf/-Inf/-0.0, bad UTF-8, cid 0/dup/unsorted, ncols=257, too-many with
-;;;    entries, children nc=17, bad MixedKey, bad prefix depth & alignment bits, slen > 2.5 MiB / 0xFFFFFFFF,
-;;;    3.5 MiB + 1 outer cap, cumulative > 4,096 fp/keys, > 10,000 rows, & > 2.5 MiB row wire bytes).
-;;; 5. Encode-side preflight validation parity & zero-OOM rejection (u32 truncation blocked on tid/cid, invalid
-;;;    RegVer/FpSummary/MixedKey/LeafEntry, cumulative row/byte/fp overages, & 32x2.5 MiB shared-payload OOM).
-;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+;;; 1. Round trip and byte-identical second encoding of every request item, row kind, all 6 DbVal kinds, the i61 limits and
+;;;    -0.0 -> +0.0; every shorter body with a valid checksum is refused.
+;;; 2. The same for all 10 response statuses and all 7 response items.
+;;; 3. A Merkle sync between two replicas in which every message crosses the wire, and the row size that sync.aln
+;;;    estimates against the real one for a table of 9 columns.
+;;; 4. Hostile frames with a valid checksum, one for each check and limit of the parser.
+;;; 5. The same limits on the encoding side, before anything large is built.
+;;; 6. Text cells with valid and malformed UTF-8 at every offset.
+;;; Pure (--caps none --strict-types). Prints 0 when every group passes; a failed check stops with its name.
 
 (import result :as res)
 (import db.types :as dbt)
@@ -20,710 +16,304 @@
 (import db_mobile.sync_tree :as ft)
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_codec :as sc)
+(import sync_fixtures :as f)
 
-;; Fail-closed assertion helper.
-(def- chk ((_name str) (ok bool)) -> bool ok)
+;; Error code of a codec call, 0 when it succeeds, and those of decoding a request and a response.
+(def- (code a) ((r (res/Result a sc/AdmcErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sc/admc-err-code e))))
+(def- req-code ((frame str)) -> i64 (code (sc/admc-decode-req frame)))
+(def- resp-code ((frame str)) -> i64 (code (sc/admc-decode-resp frame)))
 
-;; Extract AdmcErr code (0 when Ok).
-(def- (err-code a) ((r (res/Result a sc/AdmcErr))) -> i64
-  (match r ((res/Ok _) 0) ((res/Err e) (sc/admc-err-code e))))
+;; Little-endian fields of a frame.
+(def- u8 ((v i64)) -> str (bytes-byte v))
+(def- u16 ((v i64)) -> str (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) v)))
+(def- u32 ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+(def- u64 ((v i64)) -> str (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) v)))
 
-;; Repeat byte b n times into a str (tail-rec).
-(def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+;; Body with a valid checksum, and a frame without its checksum.
+(def- with-crc ((body str)) -> str (cat body (u32 (bytes-crc32c body 0 (len body)))))
+(def- body-of ((wire str)) -> str (sub wire 0 (fx- (len wire) 4)))
 
-;; Recompute valid trailing CRC32C over body bytes (for valid-CRC hostile frame crafting).
-(def- with-crc ((body str)) -> str
-  (let ((crc (bytes-crc32c body 0 (len body))))
-    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc)))))
+;; A 32-byte fingerprint of one byte, the 64-byte header (group, pass and number 1), and whole frames with a valid checksum.
+(def- fp32 ((b i64)) -> str (f/copies b 32))
+(def- head ((ver i64) (kind i64) (status i64)) -> str
+  (cat "ADMC" (u8 ver) (u8 kind) (u16 status) (u64 1) (fp32 65) (u64 1) (u64 1)))
+(def- req ((body str)) -> str (with-crc (cat (head 1 1 0) body)))
+(def- resp ((body str)) -> str (with-crc (cat (head 1 2 0) body)))
 
-;; Verify every CRC-recomputed truncated body prefix [0..body-len) fails cleanly (exercises EVERY reader!).
-(def- all-crc-trunc-fail-req ((body str) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
-    (let ((frame (if (fx>= i 64) (with-crc (sub body 0 i)) (sub body 0 i))))
-      (match (sc/admc-decode-req frame)
-        ((res/Ok _) nil)
-        ((res/Err _) (all-crc-trunc-fail-req body (fx+ i 1) n))))))
+;; Start of a frame with one item: its kind and table 1; of a push of one row at key 1 and version (1,1); of a cell row.
+(def- one ((kind i64)) -> str (cat (u16 1) (u8 kind) (u32 1)))
+(def- one-row ((gran i64)) -> str (cat (one 6) (u16 1) (u8 gran) (u64 1) (u64 1) (u64 1)))
+(def- one-cell ((live i64) (cols i64)) -> str (cat (one-row 1) (u8 live) (u16 cols)))
+;; Erased column at version (1,1), and a push of one cell row whose only column has this value.
+(def- gone ((cid i64)) -> str (cat (u32 cid) (u64 1) (u64 1) (u8 0)))
+(def- push-cell ((live i64) (cid i64) (value str)) -> str (req (cat (one-cell live 1) (u32 cid) (u64 1) (u64 1) (u8 1) value)))
+;; The same for a live row and column 1: a scalar from its low and high words, and text or bytes of a claimed length.
+(def- push-words ((tag i64) (lo i64) (hi i64)) -> str (push-cell 0 1 (cat (u8 tag) (u32 lo) (u32 hi))))
+(def- push-text ((tag i64) (n i64) (s str)) -> str (push-cell 0 1 (cat (u8 tag) (u32 n) s)))
 
-;; Verify every CRC-recomputed truncated response body prefix [0..body-len) fails cleanly without trapping!
-(def- all-crc-trunc-fail-resp ((body str) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
-    (let ((frame (if (fx>= i 64) (with-crc (sub body 0 i)) (sub body 0 i))))
-      (match (sc/admc-decode-resp frame)
-        ((res/Ok _) nil)
-        ((res/Err _) (all-crc-trunc-fail-resp body (fx+ i 1) n))))))
+;; Every proper prefix of a body, with a valid checksum once it holds a header, is refused.
+(def- cuts-refused ((name str) (decode (fn (str) i64)) (body str) (i i64)) -> bool
+  (or (fx>= i (len body))
+      (let ((part (sub body 0 i)))
+        (and (f/chk (cat name " cut at " (str i)) (not (fx= (decode (if (fx>= i 64) (with-crc part) part)) 0)))
+             (cuts-refused name decode body (fx+ i 1))))))
 
-;; Build a valid 32-byte fingerprint filled with byte b.
-(def- fp32 ((b i64)) -> str (rep-byte b 32 (strbuf-new 32)))
+;; Version at (ms, counter), child prefix of the root, and headers.
+(def- ver ((ms i64) (counter i64) (rid i64)) -> rg/RegVer
+  (rg/make-regver (f/must "clock" (rg/hlc-pack (rg/make-hlc ms counter))) rid))
+(def- child ((nib i64)) -> ft/Prefix (f/must "child prefix" (ft/prefix-child (ft/prefix-root) nib)))
+(def- hdr () -> sy/SyncMsgHdr (sy/make-syncmsghdr 1 1 (fp32 65) 1 1))
 
-;; Build SyncCell table 1 (id i64 PK, name str nullable, score f64 nullable).
-(def- mk-cell-tbl () -> val/MobileTable
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "name" 'str t ""))
-         (c2 (dbt/make-coldef "score" 'f64 t ""))
-         (ts (dbt/make-tableschema 1 "items" 1 "id" (list c0 c1 c2) nil 'cell))
-         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
-         (lims (vec-set (vec-set (vec-set (vec-make 3 (val/col-limit-none)) 0 (val/col-limit-none))
-                                 1 (val/col-limit-bytes 64)) 2 (val/col-limit-none))))
-    (val/make-mobiletable ts cids lims (val/SyncCell) nil 0)))
+;; Encoded message, which must encode.
+(def- req-wire ((r sy/SyncReq)) -> str (f/must "request encodes" (sc/admc-encode-req r)))
+(def- resp-wire ((r sy/SyncResp)) -> str (f/must "response encodes" (sc/admc-encode-resp r)))
+(def- to-req ((w str)) -> sy/SyncReq (f/must "request decodes" (sc/admc-decode-req w)))
+(def- to-resp ((w str)) -> sy/SyncResp (f/must "response decodes" (sc/admc-decode-resp w)))
 
-;; Build SyncRow table 2 (id i64 PK, tag str nullable).
-(def- mk-row-tbl () -> val/MobileTable
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "tag" 'str t ""))
-         (ts (dbt/make-tableschema 2 "tags" 1 "id" (list c0 c1) nil 'row))
-         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
-         (lims (vec-set (vec-set (vec-make 2 (val/col-limit-none)) 0 (val/col-limit-none))
-                        1 (val/col-limit-bytes 64))))
-    (val/make-mobiletable ts cids lims (val/SyncRow) nil 0)))
+;; Group 1: a request with every item, row and value kind.
+(def- g-requests () -> bool
+  (let* ((lo (dbt/DB-I61-MIN)) (hi (dbt/DB-I61-MAX)) (v1 (ver 100000 5 11)) (v2 (ver 200000 0 22)) (root (ft/prefix-root))
+         (p1 (child 3))
+         (reg (lambda ((x dbt/DbVal)) -> rg/CellReg (f/val-reg v1 x)))
+         (cols (put (put (put (put (put (put (put (map) 1 (reg (dbt/DbInt lo))) 2 (reg (dbt/DbBool t))) 3 (reg (dbt/DbReal -0.0)))
+                                   4 (reg (dbt/DbText "hello-utf8"))) 5 (reg (dbt/DbBytes (cat (u8 0) (u8 255))))) 6
+                                   (reg (dbt/DbNull)))
+                    7 (rg/make-cellreg v2 (rg/CellValErased))))
+         (rows (list (f/cell-row -1 v1 (rg/LiveAlive) cols) (f/cell-row lo v2 (rg/LiveDeleted) (map))
+                     (f/gran-row hi v1 (vec (dbt/DbInt hi) (dbt/DbReal 3.5))) (f/gran-dead 0 v2)))
+         (wire (req-wire (sy/make-syncreq (sy/make-syncmsghdr 1 42 (fp32 65) 99 7)
+                 (list (sy/ReqPush 1 rows) (sy/ReqRoots) (sy/ReqChildren 1 p1) (sy/ReqKeys 2 root)
+                       (sy/ReqRows 1 p1 nil (rg/make-mixedkey 0 0)) (sy/ReqRows 2 p1 t (rg/make-mixedkey 12345 67890))
+                       (sy/ReqRowsFor 1 (list lo -1 0 hi))))))
+         (back (to-req wire)))
+    (and (f/chk "request: same bytes again" (equal wire (req-wire back)))
+         (f/want "request: items" 7 (len (sy/syncreq-items back)))
+         (f/chk "request: key and zero of the first row"
+                (match (car (sy/syncreq-items back))
+                  ((sy/ReqPush _ (cons (sy/SyncRowCell cr) _))
+                   (and (fx= (rg/cellrow-pk cr) -1)
+                        (match (rg/cellreg-val (get (rg/cellrow-cols cr) 3)) ((rg/CellValVal (dbt/DbReal x)) (= (f64->bits x) 0))
+                          (_ nil))))
+                  (_ nil)))
+         (cuts-refused "request" req-code (body-of wire) 0))))
 
-;; Build 9-column wide SyncCell table 3 (id + 8 i64 columns, reproducing wide-table wire-size parity!).
-(def- mk-wide9-cell-tbl () -> val/MobileTable
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "v1" 'i64 nil ""))
-         (c2 (dbt/make-coldef "v2" 'i64 nil ""))
-         (c3 (dbt/make-coldef "v3" 'i64 nil ""))
-         (c4 (dbt/make-coldef "v4" 'i64 nil ""))
-         (c5 (dbt/make-coldef "v5" 'i64 nil ""))
-         (c6 (dbt/make-coldef "v6" 'i64 nil ""))
-         (c7 (dbt/make-coldef "v7" 'i64 nil ""))
-         (c8 (dbt/make-coldef "v8" 'i64 nil ""))
-         (ts (dbt/make-tableschema 3 "wide9" 1 "id" (list c0 c1 c2 c3 c4 c5 c6 c7 c8) nil 'cell))
-         (cids (vec-set (vec-set (vec-set (vec-set (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 9 0)
-                 0 1) 1 2) 2 3) 3 4) 4 5) 5 6) 6 7) 7 8) 8 9))
-         (lims (vec-make 9 (val/col-limit-none))))
-    (val/make-mobiletable ts cids lims (val/SyncCell) nil 0)))
+;; Responses without items keep their status.
+(def- statuses-kept ((h sy/SyncMsgHdr) (sts (list sy/SyncRespStatus))) -> bool
+  (or (null sts)
+      (let* ((w (resp-wire (sy/make-syncresp h (car sts) nil))) (back (to-resp w)) (c (sy/sync-resp-status-code (car sts))))
+        (and (f/chk (cat "status " (str c) ": same bytes again") (equal w (resp-wire back)))
+             (f/want "status" c (sy/sync-resp-status-code (sy/syncresp-status back)))
+             (f/chk "status without items" (null (sy/syncresp-items back)))
+             (statuses-kept h (cdr sts))))))
 
-;; Build a bound & confirmed SyncReplica.
-(def- mk-bound-rep ((rid i64) (gid i64) (tbls (list val/MobileTable))) -> (? sy/SyncReplica)
-  (match (sy/sync-replica-new rid tbls nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))
-    ((res/Err _) nil)
-    ((res/Ok r0)
-     (match (sy/sync-create-group r0 gid)
-       ((res/Err _) nil)
-       ((res/Ok r1) (match (sy/sync-confirm-group r1) ((res/Ok r2) r2) ((res/Err _) nil)))))))
-
-;; Build DbRow for table 1.
-(def- mk-r1 ((pk i64) (nm str) (sc-v f64)) -> dbt/DbRow
-  (dbt/make-dbrow pk
-    (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText nm)) 2 (dbt/DbReal sc-v))))
-
-;; Build DbRow for table 2.
-(def- mk-r2 ((pk i64) (tag str)) -> dbt/DbRow
-  (dbt/make-dbrow pk (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText tag))))
-
-;; Build DbRow for 9-column wide SyncCell table 3.
-(def- mk-r9 ((pk i64)) -> dbt/DbRow
-  (dbt/make-dbrow pk (vec-set (vec-make 9 (dbt/DbInt pk)) 0 (dbt/DbInt pk))))
-
-;; Build valid 64-byte ADMC header prefix with custom version, kind, & status.
-(def- mk-hdr-ver ((ver i64) (kind i64) (status i64)) -> str
-  (let* (((sb !strbuf) (strbuf-new 64))
-         ((sb1 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "ADMC") ver)
-                                                             kind) status))
-         ((sb2 !strbuf) (strbuf-push-u64! sb1 1))
-         ((sb3 !strbuf) (strbuf-push-str! sb2 (fp32 65)))
-         ((sb4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb3 1) 1)))
-    (strbuf-to-str sb4)))
-
-;; Build a 1-row CellRow ReqPush frame with custom single-column payload bytes (for targeted valid-CRC tests).
-(def- craft-cell-push-1col ((live-st i64) (cid i64) (val-bytes str)) -> str
-  (let* (((sb !strbuf) (strbuf-new (fx+ 96 (len val-bytes))))
-         ((sb1 !strbuf) (strbuf-push-str! sb (mk-hdr-ver 1 1 0)))
-         ;; item-count=1, tag=6 (ReqPush), tid=1, nrows=1, row-tag=1 (CellRow), pk=1, live-ver=(1,1)
-         ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                          (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32!
-                            (strbuf-push-byte! (strbuf-push-u16! sb1 1) 6) 1) 1) 1) 1) 1) 1))
-         ;; live-st, ncols=1, cid, col-ver=(1,1), val-tag=1 (DbVal), val-bytes
-         ((sb3 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
-                          (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb2 live-st) 1) cid) 1) 1) 1)
-                          val-bytes)))
-    (with-crc (strbuf-to-str sb3))))
-
-;; Group 1: Full SyncReq round-trip & CRC-recomputed truncation sweep over every byte offset.
-(def- g-req-roundtrip () -> bool
-  (let* ((i61-min (dbt/DB-I61-MIN))
-         (i61-max (dbt/DB-I61-MAX))
-         (hdr (sy/make-syncmsghdr 1 42 (fp32 65) 99 7))
-         (v1 (rg/make-regver (match (rg/hlc-pack (rg/make-hlc 100000 5)) ((res/Ok p) p) ((res/Err _) 1)) 11))
-         (v2 (rg/make-regver (match (rg/hlc-pack (rg/make-hlc 200000 0)) ((res/Ok p) p) ((res/Err _) 2)) 22))
-         (m0 (put (map) 1 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbInt i61-min)))))
-         (m1 (put m0 2 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbBool t)))))
-         (m2 (put m1 3 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbReal -0.0)))))
-         (m3 (put m2 4 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbText "hello-utf8")))))
-         (m4 (put m3 5 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbBytes (cat (bytes-byte 0) (bytes-byte 255)))))))
-         (m5 (put m4 6 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbNull)))))
-         (cols1 (put m5 7 (rg/make-cellreg v2 (rg/CellValErased))))
-         (cr-live (sy/SyncRowCell (rg/make-cellrow -1 (rg/make-livereg v1 (rg/LiveAlive)) cols1)))
-         (cr-del (sy/SyncRowCell (rg/make-cellrow i61-min (rg/make-livereg v2 (rg/LiveDeleted)) (map))))
-         (gv (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt i61-max)) 1 (dbt/DbReal 3.5)))
-         (rr-live (sy/SyncRowGran (rg/make-rowgranrow i61-max v1 (rg/RowRegAlive gv))))
-         (rr-del (sy/SyncRowGran (rg/make-rowgranrow 0 v2 (rg/RowRegDeleted))))
-         (p1 (match (ft/prefix-child (ft/prefix-root) 3) ((res/Ok p) p) ((res/Err _) (ft/prefix-root))))
-         (req (sy/make-syncreq hdr
-                (list (sy/ReqPush 1 (list cr-live cr-del rr-live rr-del))
-                      (sy/ReqRoots)
-                      (sy/ReqChildren 1 p1)
-                      (sy/ReqKeys 2 (ft/prefix-root))
-                      (sy/ReqRows 1 p1 nil (rg/make-mixedkey 0 0))
-                      (sy/ReqRows 2 p1 t (rg/make-mixedkey 12345 67890))
-                      (sy/ReqRowsFor 1 (list i61-min -1 0 i61-max))))))
-    (chk "all SyncReqItems, CellRow/RowGranRow, all 6 DbVal kinds, & CRC-recomputed truncation sweep"
-         (match (sc/admc-encode-req req)
-           ((res/Err _) nil)
-           ((res/Ok wire)
-            (match (sc/admc-decode-req wire)
-              ((res/Err _) nil)
-              ((res/Ok req2)
-               (match (sc/admc-encode-req req2)
-                 ((res/Err _) nil)
-                 ((res/Ok wire2)
-                  (let ((body (sub wire 0 (fx- (len wire) 4))))
-                    (and (equal wire wire2)
-                         (fx= (len (sy/syncreq-items req2)) 7)
-                         (match (car (sy/syncreq-items req2))
-                           ((sy/ReqPush _ rs)
-                            (match (car rs)
-                              ((sy/SyncRowCell cr)
-                               (and (fx= (rg/cellrow-pk cr) -1)
-                                    (match (rg/cellreg-val (get (rg/cellrow-cols cr) 3))
-                                      ((rg/CellValVal (dbt/DbReal x)) (= (f64->bits x) 0))
-                                      (_ nil))))
-                              (_ nil)))
-                           (_ nil))
-                         ;; CRC-recomputed truncation across EVERY byte exercises every decoder path!
-                         (all-crc-trunc-fail-req body 0 (len body)))))))))))))
-
-;; Check round-trip of one non-Ok SyncRespStatus (tail-rec).
-(def- check-statuses-loop ((hdr sy/SyncMsgHdr) (sts (list sy/SyncRespStatus))) -> bool
-  (if (null sts)
-    t
-    (let ((st (car sts)))
-      (match (sc/admc-encode-resp (sy/make-syncresp hdr st nil))
-        ((res/Err _) nil)
-        ((res/Ok w1)
-         (match (sc/admc-decode-resp w1)
-           ((res/Err _) nil)
-           ((res/Ok r2)
-            (match (sc/admc-encode-resp r2)
-              ((res/Err _) nil)
-              ((res/Ok w2)
-               (if (and (equal w1 w2)
-                        (fx= (sy/sync-resp-status-code (sy/syncresp-status r2))
-                             (sy/sync-resp-status-code st))
-                        (null (sy/syncresp-items r2)))
-                 (check-statuses-loop hdr (cdr sts))
-                 nil))))))))))
-
-;; Group 2: All 10 SyncRespStatus variants & all 7 SyncRespItem variants + CRC-recomputed truncation sweep.
-(def- g-resp-and-statuses () -> bool
-  (let* ((hdr (sy/make-syncmsghdr 1 77 (fp32 66) 5 12))
-         (p1 (match (ft/prefix-child (ft/prefix-root) 9) ((res/Ok p) p) ((res/Err _) (ft/prefix-root))))
-         (s0 (ft/fpsummary-empty))
+;; Group 2: a response with every item, and every other status.
+(def- g-responses () -> bool
+  (let* ((h (sy/make-syncmsghdr 1 77 (fp32 66) 5 12)) (p1 (child 9)) (s0 (ft/fpsummary-empty))
          (s1 (ft/make-fpsummary 3 (rg/make-rowdigest 111 222)))
-         (v1 (rg/make-regver (match (rg/hlc-pack (rg/make-hlc 50000 1)) ((res/Ok p) p) ((res/Err _) 1)) 3))
-         (sr (sy/SyncRowGran (rg/make-rowgranrow -42 v1 (rg/RowRegDeleted))))
-         (le (ft/make-leafentry (rg/mix-pk -42) -42 (rg/make-rowdigest 333 444)))
-         (resp-ok (sy/make-syncresp hdr (sy/RespOk)
-                    (list (sy/AnsRoots (list (cons 1 s1) (cons 2 s0)))
-                          (sy/AnsChildren 1 p1 (list s1 s0))
-                          (sy/AnsKeys 1 p1 nil (list le))
-                          (sy/AnsKeys 2 p1 t nil)
-                          (sy/AnsRows 1 p1 (list sr) t)
-                          (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent -1) (sy/SyncGotRow sr)) nil)
-                          (sy/AnsPushOk 1 4)
-                          (sy/AnsRetry 4 1 p1))))
-         (all-err-sts (list (sy/RespBusy) (sy/RespUnavailable) (sy/RespNotMember)
-                            (sy/RespSchemaMismatch (fp32 99)) (sy/RespReadOnly) (sy/RespProtocolError)
-                            (sy/RespClockSkew) (sy/RespStorageFull) (sy/RespCapacityExceeded))))
-    (and (chk "all 9 non-Ok statuses & RespSchemaMismatch truncation/trailing checks"
-              (and (check-statuses-loop hdr all-err-sts)
-                   (match (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespSchemaMismatch (fp32 99)) nil))
-                     ((res/Err _) nil)
-                     ((res/Ok wsm)
-                      (let ((bsm (sub wsm 0 (fx- (len wsm) 4))))
-                        (and (fx= (err-code (sc/admc-decode-resp (with-crc (sub bsm 0 80)))) 3)
-                             (fx= (err-code (sc/admc-decode-resp (with-crc (cat bsm (bytes-byte 0))))) 4)))))))
-         (chk "all 7 SyncRespItems round-trip & survive CRC-recomputed truncation sweep"
-              (match (sc/admc-encode-resp resp-ok)
-                ((res/Err _) nil)
-                ((res/Ok wire)
-                 (match (sc/admc-decode-resp wire)
-                   ((res/Err _) nil)
-                   ((res/Ok r2)
-                    (match (sc/admc-encode-resp r2)
-                      ((res/Err _) nil)
-                      ((res/Ok wire2)
-                       (let ((body (sub wire 0 (fx- (len wire) 4))))
-                         (and (equal wire wire2)
-                              (fx= (len (sy/syncresp-items r2)) 8)
-                              (all-crc-trunc-fail-resp body 0 (len body))))))))))))))
+         (row (f/gran-dead -42 (ver 50000 1 3))) (mismatch (sy/RespSchemaMismatch (fp32 99)))
+         (cut (body-of (resp-wire (sy/make-syncresp h mismatch nil))))
+         (wire (resp-wire (sy/make-syncresp h (sy/RespOk)
+                 (list (sy/AnsRoots (list (cons 1 s1) (cons 2 s0))) (sy/AnsChildren 1 p1 (list s1 s0))
+                       (sy/AnsKeys 1 p1 nil (list (ft/make-leafentry (rg/mix-pk -42) -42 (rg/make-rowdigest 333 444))))
+                       (sy/AnsKeys 2 p1 t nil)
+                       (sy/AnsRows 1 p1 (list row) t) (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent -1) (sy/SyncGotRow row)) nil)
+                       (sy/AnsPushOk 1 4) (sy/AnsRetry 4 1 p1)))))
+         (back (to-resp wire)))
+    (and (statuses-kept h (list (sy/RespBusy) (sy/RespUnavailable) (sy/RespNotMember) mismatch (sy/RespReadOnly)
+                                (sy/RespProtocolError)
+                                (sy/RespClockSkew) (sy/RespStorageFull) (sy/RespCapacityExceeded)))
+         (f/want "schema mismatch cut short" 3 (resp-code (with-crc (sub cut 0 80))))
+         (f/want "schema mismatch with a trailing byte" 4 (resp-code (with-crc (cat cut (u8 0)))))
+         (f/chk "response: same bytes again" (equal wire (resp-wire back)))
+         (f/want "response: items" 8 (len (sy/syncresp-items back)))
+         (cuts-refused "response" resp-code (body-of wire) 0))))
 
-;; Drive a complete sync pass between two SyncReplicas serializing EVERY message via ADMC v1 wire codec!
-(def- drive-over-wire ((ra sy/SyncReplica) (rb sy/SyncReplica) (st sy/PassStep) (pt i64) (steps i64))
-    -> (values sy/SyncReplica sy/SyncReplica sy/PassStep bool)
-  (if (fx<= steps 0)
-    (values ra rb st nil)
-    (match st
-      ((sy/PassSendReq pass req ra1 _)
-       (match (sc/admc-encode-req req)
-         ((res/Err _) (values ra1 rb st nil))
-         ((res/Ok req-wire)
-          (match (sc/admc-decode-req req-wire)
-            ((res/Err _) (values ra1 rb st nil))
-            ((res/Ok req-dec)
-             (let* ((rr (sy/sync-respond rb req-dec pt 10000))
-                    (rsp (sy/respondresult-resp rr))
-                    (rb1 (sy/respondresult-replica rr)))
-               (if (null rsp)
-                 (values ra1 rb1 st nil)
-                 (match (sc/admc-encode-resp rsp)
-                   ((res/Err _) (values ra1 rb1 st nil))
-                   ((res/Ok rsp-wire)
-                    (match (sc/admc-decode-resp rsp-wire)
-                      ((res/Err _) (values ra1 rb1 st nil))
-                      ((res/Ok rsp-dec)
-                       (let ((st2 (sy/sync-pass-on-resp ra1 pass "p" rsp-dec pt)))
-                         (drive-over-wire ra1 rb1 st2 (fx+ pt 10) (fx- steps 1))))))))))))))
-      (_ (values ra rb st t)))))
+;; Run a pass from a to b, every message encoded and decoded: both replicas when it is done.
+(def- over-wire ((a sy/SyncReplica) (b sy/SyncReplica) (st sy/PassStep) (pt i64) (steps i64)) -> (pair sy/SyncReplica
+                                                                                                       sy/SyncReplica)
+  (match st
+    ((sy/PassSendReq pass rq a1 _)
+     (let* ((rr (sy/sync-respond b (to-req (req-wire rq)) pt 10000)) (rsp (sy/respondresult-resp rr)))
+       (if (or (null rsp) (fx<= steps 0))
+         (error "FAIL: the pass does not finish")
+         (over-wire a1 (sy/respondresult-replica rr) (sy/sync-pass-on-resp a1 pass "p" (to-resp (resp-wire rsp)) pt) (fx+ pt 10)
+                    (fx- steps 1)))))
+    ((sy/PassDone _ a1 _) (cons a1 b))
+    (_ (error "FAIL: the pass stops"))))
 
-;; Insert n rows into table 1 and table 2 (tail-rec).
-(def- seed-both-tables ((r sy/SyncReplica) (i i64) (n i64) (pfx str) (pt i64)) -> (? sy/SyncReplica)
-  (if (fx> i n)
-    r
-    (match (sy/sync-local-upsert-cell r 1 (mk-r1 i pfx (f64 i)) pt)
-      ((res/Err _) nil)
-      ((res/Ok r1)
-       (match (sy/sync-local-upsert-row r1 2 (mk-r2 (fx- 0 i) pfx) (fx+ pt 1))
-         ((res/Err _) nil)
-         ((res/Ok r2) (seed-both-tables r2 (fx+ i 1) n pfx (fx+ pt 2))))))))
+;; Write rows i..n to table 1 and rows -i..-n to table 2.
+(def- seeded ((r sy/SyncReplica) (i i64) (n i64) (nm str) (pt i64)) -> sy/SyncReplica
+  (if (fx> i n) r
+    (let ((r1 (f/must "cell write" (sy/sync-local-upsert-cell r 1
+                                                              (dbt/make-dbrow i
+                                                                              (vec (dbt/DbInt i) (dbt/DbText nm)
+                                                                                   (dbt/DbReal (f64 i)))) pt))))
+      (seeded (f/must "row write" (sy/sync-local-upsert-row r1 2
+                                                            (dbt/make-dbrow (fx- 0 i)
+                                                                            (vec (dbt/DbInt (fx- 0 i)) (dbt/DbText nm)))
+                                                                            (fx+ pt 1)))
+              (fx+ i 1) n nm (fx+ pt 2)))))
 
-;; Verify exact wire-byte upper bound of `sync-row-est-bytes` on a 9-column SyncCell row!
-(def- check-wide9-wire-bound () -> bool
-  (let* ((wtbls (list (mk-wide9-cell-tbl)))
-         (rb0 (mk-bound-rep 301 999 wtbls)))
-    (if (null rb0)
-      nil
-      (match (sy/sync-local-upsert-cell rb0 3 (mk-r9 1) 5000)
-        ((res/Err _) nil)
-        ((res/Ok rb1)
-         (let* ((cr (get (sy/synctable-cell-rows (get (sy/syncreplica-tables rb1) 3)) 1))
-                (sr (sy/SyncRowCell cr))
-                (est (sy/sync-row-est-bytes sr))
-                (hdr (sy/make-syncmsghdr 1 999 (sy/syncreplica-schema-fp rb1) 1 1)))
-           (match (sc/admc-encode-req (sy/make-syncreq hdr (list (sy/ReqPush 3 (list sr)))))
-             ((res/Err _) nil)
-             ((res/Ok wire)
-              ;; Wire row bytes = total - 64 hdr - 2 item_cnt - 7 push_hdr - 4 crc = total - 77!
-              (let ((actual (fx- (len wire) 77)))
-                (fx>= est actual))))))))))
+;; Group 3: 105 keys on two sides converge over the wire, and the size estimate covers a row of 9 integer columns.
+(def- g-over-wire () -> bool
+  (let* ((tbls (list (f/table 1 (val/SyncCell) (list 'str 'f64) 64) (f/table 2 (val/SyncRow) (list 'str) 64)))
+         (a (seeded (f/replica 101 888 tbls nil) 1 70 "alpha" 5000)) (b (seeded (f/replica 202 888 tbls nil) 35 105 "beta" 6000))
+         (e (over-wire a b (f/must "pass starts" (sy/sync-pass-start a "p" 1 80)) 7000 80))
+         (same (lambda ((tid i64)) -> bool
+                 (let ((sa (f/must "root" (sy/sync-replica-root-summary (car e) tid)))
+                       (sb (f/must "root" (sy/sync-replica-root-summary (cdr e) tid))))
+                   (and (f/want "rows of a" 105 (ft/fpsummary-count sa)) (f/want "rows of b" 105 (ft/fpsummary-count sb))
+                        (f/chk "equal digests" (rg/digest-eq (ft/fpsummary-xor sa) (ft/fpsummary-xor sb)))))))
+         (w0 (f/replica 301 999 (list (f/not-null-table 3 (val/SyncCell) (list 'i64 'i64 'i64 'i64 'i64 'i64 'i64 'i64) 0)) nil))
+         (w1 (f/must "wide write" (sy/sync-local-upsert-cell w0 3 (dbt/make-dbrow 1 (vec-make 9 (dbt/DbInt 1))) 5000)))
+         (row (sy/SyncRowCell (get (sy/synctable-cell-rows (get (sy/syncreplica-tables w1) 3)) 1)))
+         (wire (req-wire (sy/make-syncreq (sy/make-syncmsghdr 1 999 (sy/syncreplica-schema-fp w1) 1 1)
+                                          (list (sy/ReqPush 3 (list row)))))))
+    ;; The row is what is left of the wire without header 64, item count 2, push header 7 and checksum 4.
+    (and (f/chk "the estimate covers the row on the wire" (fx>= (sy/sync-row-est-bytes row) (fx- (len wire) 77))) (same 1)
+         (same 2))))
 
-;; Group 3: Full live bidirectional Merkle sync over ADMC v1 wire + 9-col wide-table exact byte parity!
-(def- g-end-to-end-over-wire () -> bool
-  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
-         (ra0 (mk-bound-rep 101 888 tbls))
-         (rb0 (mk-bound-rep 202 888 tbls)))
-    (if (or (null ra0) (null rb0))
-      nil
-      (let ((ra1 (seed-both-tables ra0 1 70 "alpha" 5000))
-            (rb1 (seed-both-tables rb0 35 105 "beta" 6000)))
-        (if (or (null ra1) (null rb1))
-          nil
-          (and (chk "9-col SyncCell sync-row-est-bytes >= exact ADMC wire bytes (byte-bounded bootstrap parity)"
-                    (check-wide9-wire-bound))
-               (chk "105-key bidirectional multi-level Merkle sync over ADMC v1 wire converges identically"
-                    (match (sy/sync-pass-start ra1 "p" 1 80)
-                      ((res/Err _) nil)
-                      ((res/Ok st0)
-                       (bind (raf rbf stf ok) (drive-over-wire ra1 rb1 st0 7000 80)
-                         (and ok
-                              (match stf ((sy/PassDone _ _ _) t) (_ nil))
-                              (match (sy/sync-replica-root-summary raf 1)
-                                ((res/Ok sa1)
-                                 (match (sy/sync-replica-root-summary rbf 1)
-                                   ((res/Ok sb1)
-                                    (and (fx= (ft/fpsummary-count sa1) 105) (fx= (ft/fpsummary-count sb1) 105)
-                                         (rg/digest-eq (ft/fpsummary-xor sa1) (ft/fpsummary-xor sb1))))
-                                   ((res/Err _) nil)))
-                                ((res/Err _) nil))
-                              (match (sy/sync-replica-root-summary raf 2)
-                                ((res/Ok sa2)
-                                 (match (sy/sync-replica-root-summary rbf 2)
-                                   ((res/Ok sb2)
-                                    (and (fx= (ft/fpsummary-count sa2) 105) (fx= (ft/fpsummary-count sb2) 105)
-                                         (rg/digest-eq (ft/fpsummary-xor sa2) (ft/fpsummary-xor sb2))))
-                                   ((res/Err _) nil)))
-                                ((res/Err _) nil)))))))))))))
+;; Group 4a: header, checksum, 60- and 61-bit integers, booleans, reals, text and column ids.
+(def- g-hostile-scalars () -> bool
+  (let* ((w (req-wire (sy/make-syncreq (hdr) (list (sy/ReqRoots))))) (body (body-of w))
+         ;; Body with other bytes from i on, and with an 8-byte field of the header replaced.
+         (patched (lambda ((i i64) (s str)) -> str (with-crc (cat (sub body 0 i) s (sub body (fx+ i (len s)) (len body))))))
+         (big (cat (u32 1) (u32 536870912))))
+    (and (f/want "wrong checksum" 2 (req-code (cat (sub w 0 20) (u8 255) (sub w 21 (len w)))))
+         (f/want "trailing byte" 4 (req-code (with-crc (cat body (u8 0)))))
+         (f/want "magic" 1 (req-code (patched 0 "XXXX")))
+         (f/want "version 2" 1 (req-code (with-crc (cat (head 2 1 0) (u16 0)))))
+         (f/want "a request is no response" 1 (resp-code w))
+         (f/want "request with a status" 1 (req-code (with-crc (cat (head 1 1 1) (u16 0)))))
+         (f/want "failed response with items" 6 (resp-code (with-crc (cat (head 1 2 1) (u16 1)))))
+         (f/want "unknown item" 5 (req-code (req (cat (u16 1) (u8 99)))))
+         ;; The top bits of a u60 are set, which a parser that masks them would miss.
+         (f/want "group over 60 bits" 1 (req-code (patched 8 big)))
+         (f/want "replica over 60 bits" 6 (req-code (req (cat (one 6) (u16 1) (u8 2) (u64 1) (u64 1) big (u8 0)))))
+         (f/want "digest over 60 bits" 6 (resp-code (resp (cat (u16 1) (u8 1) (u16 1) (u32 1) (u64 1) big (u64 0)))))
+         (f/want "group 0" 1 (req-code (patched 8 (u64 0)))) (f/want "pass 0" 1 (req-code (patched 48 (u64 0))))
+         (f/want "number 0" 1 (req-code (patched 56 (u64 0))))
+         (f/want "liveness 2" 6 (req-code (push-cell 2 1 (u8 0))))
+         (f/want "bool 2" 6 (req-code (push-cell 0 1 (cat (u8 1) (u8 2)))))
+         (f/want "integer over 61 bits" 6 (req-code (push-words 2 1 268435456)))
+         (f/want "integer under 61 bits" 6 (req-code (push-words 2 1 3758096384)))
+         (f/want "-0.0" 6 (req-code (push-words 3 0 2147483648))) (f/want "NaN" 6 (req-code (push-words 3 1 2146959360)))
+         (f/want "+Inf" 6 (req-code (push-words 3 0 2146435072))) (f/want "-Inf" 6 (req-code (push-words 3 0 4293918720)))
+         (f/want "invalid UTF-8" 6 (req-code (push-text 4 1 (u8 255))))
+         (f/want "bytes over 2.5 MiB" 7 (req-code (push-text 5 2621441 "")))
+         (f/want "bytes of 4 GiB" 7 (req-code (push-text 5 4294967295 "")))
+         (f/want "column 0" 8 (req-code (push-cell 0 0 (u8 0))))
+         (f/want "column twice" 8 (req-code (req (cat (one-cell 0 2) (gone 1) (gone 1)))))
+         (f/want "columns out of order" 8 (req-code (req (cat (one-cell 0 2) (gone 2) (gone 1))))))))
 
-;; Craft a valid-CRC ReqPush with two CellRow columns (cid1, cid2) for cid ordering/duplicate checks.
-(def- craft-cell-2cols ((cid1 i64) (cid2 i64)) -> str
-  (let* (((sb !strbuf) (strbuf-new 160))
-         ((sb1 !strbuf) (strbuf-push-str! sb (mk-hdr-ver 1 1 0)))
-         ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                          (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32!
-                            (strbuf-push-byte! (strbuf-push-u16! sb1 1) 6) 1) 1) 1) 1) 1) 1))
-         ((sb3 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
-                          (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb2 0) 2) cid1) 1) 1) 0))
-         ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
-                          (strbuf-push-u32! sb3 cid2) 1) 1) 0)))
-    (with-crc (strbuf-to-str sb4))))
+;; n copies of a short string.
+(def- times ((n i64) (s str)) -> str (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new (fx* n (len s))) s)
+                                                                          (len s) (fx* (fx- n 1) (len s)))))
 
-;; Build a valid-CRC ReqRowsFor frame repeating `nitems` x 64 keys (for cumulative > 4,096 decode budget test).
-(def- push-rf64-items! ((n i64) (sb !strbuf)) -> !strbuf
-  (if (fx<= n 0)
-    sb
-    (let* (((sb1 !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! sb 5) 1) 64))
-           ((sb2 !strbuf) (push-zeros-u64! 64 sb1)))
-      (push-rf64-items! (fx- n 1) sb2))))
+;; Group 4b: prefixes, mixed keys, summaries, item and column counts, and the budgets of a whole message.
+(def- g-hostile-counts () -> bool
+  (let* ((root (cat (u8 0) (u64 0))) (dead (cat (u8 2) (u64 1) (u64 1) (u64 1) (u8 0)))
+         (rows (cat (u8 6) (u32 1) (u16 5001) (times 5001 dead)))
+         (rq (lambda ((name str) (want i64) (body str)) -> bool (f/want name want (req-code (req body)))))
+         (rs (lambda ((name str) (want i64) (body str)) -> bool (f/want name want (resp-code (resp body))))))
+    (and (rq "prefix of depth 17" 6 (cat (one 2) (u8 17) (u64 0)))
+         (rq "prefix with bits below its depth" 6 (cat (one 2) (u8 0) (u64 1)))
+         (rq "mixed key over 31 bits" 6 (cat (one 4) root (u8 1) (u32 2147483648) (u32 0)))
+         (rq "mixed key over 30 bits" 6 (cat (one 4) root (u8 1) (u32 0) (u32 1073741824)))
+         (rs "257 roots" 7 (cat (u16 1) (u8 1) (u16 257))) (rs "65 keys" 7 (cat (one 3) root (u8 0) (u16 65)))
+         (rs "65 rows-for entries" 7 (cat (one 5) (u8 0) (u16 65))) (rs "4,097 items" 7 (u16 4097))
+         (rq "row of 257 values" 7 (cat (one-row 2) (u8 1) (u16 257)))
+         (rs "retry of kind 0" 6 (cat (u16 1) (u8 7) (u8 0) (u32 1) root))
+         (rs "retry of kind 6" 6 (cat (u16 1) (u8 7) (u8 6) (u32 1) root))
+         (rs "10,001 rows pushed" 7 (cat (one 6) (u32 10001))) (rq "empty push" 7 (cat (one 6) (u16 0)))
+         (rq "no keys" 7 (cat (one 5) (u16 0)))
+         (rs "digest without rows" 6 (cat (u16 1) (u8 1) (u16 1) (u32 1) (u64 0) (u64 99) (u64 0)))
+         (rs "17 children" 7 (cat (one 2) root (u8 17))) (rs "too many keys, with one" 6 (cat (one 3) root (u8 1) (u16 1)))
+         (rq "row of 257 columns" 7 (one-cell 0 257))
+         (rq "65 times 64 keys" 7 (cat (u16 65) (times 65 (cat (u8 5) (u32 1) (u16 64) (f/copies 0 512)))))
+         (rq "2 times 5,001 rows" 7 (cat (u16 2) rows rows))
+         (f/want "row over 2.5 MiB" 7 (req-code (push-text 5 2621440 (f/copies 65 2621440))))
+         (f/want "frame over 3.5 MiB" 7 (req-code (f/copies 0 3670017))))))
 
-;; Push n zero u64 words into sb (tail-rec).
-(def- push-zeros-u64! ((n i64) (sb !strbuf)) -> !strbuf
-  (if (fx<= n 0) sb (push-zeros-u64! (fx- n 1) (strbuf-push-u64! sb 0))))
+;; Group 5a: the encoder checks every field of a request and response, also raw integers of 2^60 and more, which must give
+;; an error code and not overflow.
+(def- g-encode-fields () -> bool
+  (let* ((huge 1152921504606846976) (root (ft/prefix-root)) (vok (rg/make-regver 1 1))
+         (late (rg/make-regver (fxshl (rg/HLC-CEILING-MS) 16) 1))
+         (gone (lambda ((v rg/RegVer)) -> rg/CellReg (rg/make-cellreg v (rg/CellValErased))))
+         (ask (lambda ((name str) (want i64) (x sy/SyncReqItem)) -> bool
+                (f/want name want (code (sc/admc-encode-req (sy/make-syncreq (hdr) (list x)))))))
+         (ans (lambda ((name str) (want i64) (x sy/SyncRespItem)) -> bool
+                (f/want name want (code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) (list x)))))))
+         (cell (lambda ((name str) (want i64) (v rg/RegVer) (cols (map i64 rg/CellReg))) -> bool
+                 (ask name want (sy/ReqPush 1 (list (f/cell-row 1 v (rg/LiveAlive) cols))))))
+         (dead (lambda ((name str) (v rg/RegVer)) -> bool (ask name 6 (sy/ReqPush 1 (list (f/gran-dead 1 v))))))
+         (live (lambda ((name str) (x dbt/DbVal)) -> bool (ask name 6 (sy/ReqPush 1 (list (f/gran-row 1 vok (vec x))))))))
+    (and (ask "table over 32 bits, keys" 6 (sy/ReqKeys 4294967296 root))
+         (ask "table over 32 bits, children" 6 (sy/ReqChildren 4294967296 root))
+         (ask "prefix of depth 17" 6 (sy/ReqChildren 1 (ft/make-prefix 17 (rg/make-mixedkey 0 0))))
+         (cell "column over 32 bits" 8 vok (put (map) 4294967297 (gone vok)))
+         (cell "column of 2^60" 8 vok (put (map) huge (gone vok)))
+         (cell "column under -2^60" 8 vok (put (map) -1152921504606846977 (gone vok)))
+         (ask "key of 2^60" 6 (sy/ReqRowsFor 1 (list huge)))
+         (ask "key under -2^60" 6 (sy/ReqRowsFor 1 (list -1152921504606846977)))
+         (dead "replica of 2^60" (rg/make-regver 1 huge)) (dead "clock of 2^60" (rg/make-regver huge 1))
+         (ans "digest of 2^60" 6 (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 (rg/make-rowdigest huge 0))))))
+         (ask "mixed key of 2^60" 6 (sy/ReqRows 1 root t (rg/make-mixedkey huge 0)))
+         (ask "prefix key of 2^60" 6 (sy/ReqKeys 1 (ft/make-prefix 0 (rg/make-mixedkey huge 0))))
+         (dead "clock at its end" late) (dead "replica -1" (rg/make-regver 1 -1)) (cell "liveness clock at its end" 6 late (map))
+         (cell "column of replica -1" 6 vok (put (map) 1 (gone (rg/make-regver 1 -1))))
+         (cell "257 columns" 7 vok (erased 1 257 (gone vok) (map)))
+         (live "NaN" (dbt/DbReal (f64/ 0.0 0.0))) (live "+Inf" (dbt/DbReal (f64/ 1.0 0.0)))
+         (live "invalid UTF-8" (dbt/DbText (u8 255)))
+         (ans "digest without rows" 6 (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 0 (rg/make-rowdigest 1 0))))))
+         (ask "mixed key over 31 bits" 6 (sy/ReqRows 1 root t (rg/make-mixedkey 2147483648 0)))
+         (ans "leaf key over 31 bits" 6
+              (sy/AnsKeys 1 root nil (list (ft/make-leafentry (rg/make-mixedkey 2147483648 0) 1 (rg/rowdigest-zero))))))))
 
-;; Push n minimal RowGranRow deleted rows (26 B each) into sb (tail-rec).
-(def- push-min-rows! ((n i64) (sb !strbuf)) -> !strbuf
-  (if (fx<= n 0)
-    sb
-    (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                            (strbuf-push-byte! sb 2) 1) 1) 1) 0)))
-      (push-min-rows! (fx- n 1) sb1))))
+;; Columns i..n, all with register r.
+(def- erased ((i i64) (n i64) (r rg/CellReg) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+  (if (fx> i n) acc (erased (fx+ i 1) n r (put acc i r))))
 
-;; Group 4a: Hostile valid-CRC decode rejections killing EVERY scalar/structural parser guard!
-(def- g-hostile-decode-a () -> bool
-  (let* ((hdr (sy/make-syncmsghdr 1 1 (fp32 65) 1 1))
-         (w-req (match (sc/admc-encode-req (sy/make-syncreq hdr (list (sy/ReqRoots))))
-                  ((res/Ok w) w) ((res/Err _) "")))
-         (body-req (sub w-req 0 (fx- (len w-req) 4)))
-         (bad-crc (cat (sub w-req 0 20) (cat (bytes-byte 255) (sub w-req 21 (len w-req)))))
-         (trailing (with-crc (cat body-req (bytes-byte 0))))
-         (bad-magic (with-crc (cat "XXXX" (sub body-req 4 (len body-req)))))
-         (bad-ver (with-crc (cat (mk-hdr-ver 2 1 0) (cat (bytes-byte 0) (bytes-byte 0)))))
-         (bad-req-st (with-crc (cat (mk-hdr-ver 1 1 1) (cat (bytes-byte 0) (bytes-byte 0)))))
-         (bad-err-its (with-crc (cat (mk-hdr-ver 1 2 1) (cat (bytes-byte 1) (bytes-byte 0)))))
-         (bad-tag (with-crc (cat (mk-hdr-ver 1 1 0) (cat (bytes-byte 1) (cat (bytes-byte 0) (bytes-byte 99))))))
-         ;; u60 top-nibble 2 (hi = 0x20000000, lo = 1 -> positive if unmasked!) in gid, replica & digest!
-         (bad-u60-gid (with-crc (cat (sub body-req 0 8)
-                                     (cat (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 1)
-                                                                           536870912))
-                                          (sub body-req 16 (len body-req))))))
-         (bad-u60-rep (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-byte!
-                        (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64!
-                          (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte!
-                            (strbuf-push-u16! (strbuf-new 48) 1) 6) 1) 1) 2) 1) 1) 1) 536870912) 0)))))
-         (bad-u60-dig (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u64! (strbuf-push-u32!
-                        (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u16!
-                          (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 48) 1) 1) 1) 1) 1) 1) 536870912) 0)))))
-         ;; Header gid=0, pid=0, seq=0 -> AdmcBadHeader (1)!
-         (bad-gid0 (with-crc (cat (sub body-req 0 8) (cat (rep-byte 0 8 (strbuf-new 8))
-                                                          (sub body-req 16 (len body-req))))))
-         (bad-pid0 (with-crc (cat (sub body-req 0 48) (cat (rep-byte 0 8 (strbuf-new 8))
-                                                           (sub body-req 56 (len body-req))))))
-         (bad-seq0 (with-crc (cat (sub body-req 0 56) (cat (rep-byte 0 8 (strbuf-new 8))
-                                                           (sub body-req 64 (len body-req))))))
-         ;; Bad bool=2 in live-state AND DbBool -> AdmcBadValue (6)!
-         (bad-bool-live (craft-cell-push-1col 2 1 (bytes-byte 0)))
-         (bad-bool-val (craft-cell-push-1col 0 1 (cat (bytes-byte 1) (bytes-byte 2))))
-         ;; Out-of-i61 top nibbles 1 and 14 in DbInt -> AdmcBadValue (6)!
-         (bad-i61-1 (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                      (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 2) 1) 268435456))))
-         (bad-i61-14 (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 2) 1) 3758096384))))
-         ;; -0.0, NaN, +Inf, -Inf in DbReal -> AdmcBadValue (6)!
-         (bad-neg0 (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                     (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 3) 0) 2147483648))))
-         (bad-nan (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                    (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 3) 1) 2146959360))))
-         (bad-pinf (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                     (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 3) 0) 2146435072))))
-         (bad-ninf (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                     (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 3) 0) 4293918720))))
-         ;; Invalid UTF-8 (0xFF) & oversized slen (2,621,441 & 0xFFFFFFFF) -> 6 / 7!
-         (bad-utf8 (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-byte!
-                     (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 6) 4) 1) 255))))
-         (bad-slen-cap (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                         (strbuf-push-byte! (strbuf-new 5) 5) 2621441))))
-         (bad-slen-max (craft-cell-push-1col 0 1 (strbuf-to-str (strbuf-push-u32!
-                         (strbuf-push-byte! (strbuf-new 5) 5) 4294967295))))
-         ;; CellRow cid=0, duplicate cid=[1,1], unsorted cid=[2,1] -> AdmcBadRow (8)!
-         (bad-cid0 (craft-cell-push-1col 0 0 (bytes-byte 0)))
-         (bad-cid-dup (craft-cell-2cols 1 1))
-         (bad-cid-uns (craft-cell-2cols 2 1)))
-    (chk "hostile decode (a): CRC/trailing/header/u60/bool/i61/NaN/+-Inf/-0.0/UTF-8/slen/cid"
-         (and (fx= (err-code (sc/admc-decode-req bad-crc)) 2)
-              (fx= (err-code (sc/admc-decode-req trailing)) 4)
-              (fx= (err-code (sc/admc-decode-req bad-magic)) 1)
-              (fx= (err-code (sc/admc-decode-req bad-ver)) 1)
-              (fx= (err-code (sc/admc-decode-resp w-req)) 1)
-              (fx= (err-code (sc/admc-decode-req bad-req-st)) 1)
-              (fx= (err-code (sc/admc-decode-resp bad-err-its)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-tag)) 5)
-              (fx= (err-code (sc/admc-decode-req bad-u60-gid)) 1)
-              (fx= (err-code (sc/admc-decode-req bad-u60-rep)) 6)
-              (fx= (err-code (sc/admc-decode-resp bad-u60-dig)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-gid0)) 1)
-              (fx= (err-code (sc/admc-decode-req bad-pid0)) 1)
-              (fx= (err-code (sc/admc-decode-req bad-seq0)) 1)
-              (fx= (err-code (sc/admc-decode-req bad-bool-live)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-bool-val)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-i61-1)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-i61-14)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-neg0)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-nan)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-pinf)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-ninf)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-utf8)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-slen-cap)) 7)
-              (fx= (err-code (sc/admc-decode-req bad-slen-max)) 7)
-              (fx= (err-code (sc/admc-decode-req bad-cid0)) 8)
-              (fx= (err-code (sc/admc-decode-req bad-cid-dup)) 8)
-              (fx= (err-code (sc/admc-decode-req bad-cid-uns)) 8)))))
+;; Group 5b: the budgets of a whole message. The large row shares one 2.5 MiB value 32 times, so it has to be refused
+;; before any of its 80 MiB are written.
+(def- g-encode-budgets () -> bool
+  (let* ((root (ft/prefix-root)) (vok (rg/make-regver 1 1))
+         (many (f/tabulate 1 5001 (lambda ((_i i64)) -> sy/SyncRow (f/gran-dead 1 vok))))
+         (large (f/gran-row 1 vok (vec-make 32 (dbt/DbBytes (f/copies 66 2621440)))))
+         (bad (f/gran-dead 1 (rg/make-regver 1 1152921504606846976)))
+         (keys (sy/ReqRowsFor 1 (f/tabulate 1 64 (lambda ((_i i64)) -> i64 1))))
+         (ask (lambda ((name str) (xs (list sy/SyncReqItem))) -> bool
+                (f/want name 7 (code (sc/admc-encode-req (sy/make-syncreq (hdr) xs))))))
+         (ans (lambda ((name str) (want i64) (xs (list sy/SyncRespItem))) -> bool
+                (f/want name want (code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) xs)))))))
+    (and (ask "10,002 rows pushed" (list (sy/ReqPush 1 many) (sy/ReqPush 1 many)))
+         (ask "4,160 keys" (f/tabulate 1 65 (lambda ((_i i64)) -> sy/SyncReqItem keys)))
+         (ask "80 MiB row pushed" (list (sy/ReqPush 1 (list large))))
+         (ans "80 MiB row" 7 (list (sy/AnsRows 1 root (list large) nil)))
+         (ans "10,002 rows" 7 (list (sy/AnsRows 1 root many nil) (sy/AnsRows 1 root many nil)))
+         (ans "row with a bad version" 6 (list (sy/AnsRows 1 root (list bad) nil)))
+         (ans "80 MiB rows-for entry" 7 (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow large)) nil)))
+         (ans "rows-for entry with a bad version" 6 (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow bad)) nil))))))
 
-;; Group 4b: Hostile prefix/summary/too-many/nc/ncols/frame-cap & cumulative decode budgets!
-(def- g-hostile-decode-b () -> bool
-  (let* (;; Prefix depth=17 AND depth=0 with non-zero alignment bits -> AdmcBadValue (6)!
-         (bad-pref-d (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte!
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 24) 1) 2) 1) 17) 0)))))
-         (bad-pref-al (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte!
-                        (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 24) 1) 2) 1) 0) 1)))))
-         ;; ReqRows with bad MixedKey (hi31 = 2^31 and lo30 = 2^30) -> AdmcBadValue (6)!
-         (bad-mk (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32!
-                   (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32!
-                     (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 32) 1) 4) 1) 0) 0) 1) 2147483648) 0)))))
-         (bad-mk-lo (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32!
-                      (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32!
-                        (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 32) 1) 4) 1) 0) 0) 1) 0) 1073741824)))))
-         ;; Additional decode bounds: AnsRoots>256, AnsKeys>64, AnsRowsFor>64, >4096 items,
-         ;; RowGran nv=257, AnsRetry kind 0/6, AnsPushOk cnt=10001, empty ReqPush/ReqRowsFor!
-         (bad-roots257 (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u16!
-                         (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 8) 1) 1) 257)))))
-         (bad-keys65 (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte!
-                       (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte!
-                         (strbuf-push-u16! (strbuf-new 24) 1) 3) 1) 0) 0) 0) 65)))))
-         (bad-rfor65 (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte!
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 16) 1) 5) 1) 0) 65)))))
-         (bad-ni4097 (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) 4097)))))
-         (bad-nv257 (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte!
-                      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte!
-                        (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte!
-                          (strbuf-push-u16! (strbuf-new 48) 1) 6) 1) 1) 2) 1) 1) 1) 1) 257)))))
-         (bad-retry0 (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte!
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte!
-                         (strbuf-push-u16! (strbuf-new 24) 1) 7) 0) 1) 0) 0)))))
-         (bad-retry6 (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte!
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte!
-                         (strbuf-push-u16! (strbuf-new 24) 1) 7) 6) 1) 0) 0)))))
-         (bad-pok (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32!
-                    (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 16) 1) 6) 1) 10001)))))
-         (bad-push0 (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-u32!
-                      (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 16) 1) 6) 1) 0)))))
-         (bad-rf0 (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-u32!
-                    (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 16) 1) 5) 1) 0)))))
-         ;; AnsRoots count=0 with non-zero digest -> AdmcBadValue (6)!
-         (bad-sum (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64!
-                    (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte!
-                      (strbuf-push-u16! (strbuf-new 40) 1) 1) 1) 1) 0) 99) 0)))))
-         ;; AnsChildren nc=17 > 16 -> AdmcLimitExceeded (7)!
-         (bad-nc (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-byte! (strbuf-push-u64!
-                   (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte!
-                     (strbuf-push-u16! (strbuf-new 24) 1) 2) 1) 0) 0) 17)))))
-         ;; AnsKeys too-many=t with ne=1 -> AdmcBadValue (6)!
-         (bad-tm (with-crc (cat (mk-hdr-ver 1 2 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte!
-                   (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte!
-                     (strbuf-push-u16! (strbuf-new 24) 1) 3) 1) 0) 0) 1) 1)))))
-         ;; CellRow ncols=257 > 256 -> AdmcLimitExceeded (7)!
-         (bad-ncols (with-crc (cat (mk-hdr-ver 1 1 0) (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte!
-                      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte!
-                        (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte!
-                          (strbuf-push-u16! (strbuf-new 48) 1) 6) 1) 1) 1) 1) 1) 1) 0) 257)))))
-         ;; Cumulative fp/key budget > 4,096: 65 x ReqRowsFor(64) = 4,160 keys -> AdmcLimitExceeded (7)!
-         (over-fp (with-crc (strbuf-to-str (push-rf64-items! 65 (strbuf-push-u16!
-                    (strbuf-push-str! (strbuf-new 35000) (mk-hdr-ver 1 1 0)) 65)))))
-         ;; Cumulative row count > 10,000: 2 x ReqPush(5001) = 10,002 rows -> AdmcLimitExceeded (7)!
-         (over-rows (with-crc (strbuf-to-str (push-min-rows! 5001 (strbuf-push-u16! (strbuf-push-u32!
-                      (strbuf-push-byte! (push-min-rows! 5001 (strbuf-push-u16! (strbuf-push-u32!
-                        (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-str! (strbuf-new 270000)
-                          (mk-hdr-ver 1 1 0)) 2) 6) 1) 5001)) 6) 1) 5001)))))
-         ;; Cumulative row wire bytes > 2.5 MiB (single 2,621,440 B DbBytes row -> 2,621,473 B > 2.5 MiB) -> 7!
-         (big25 (rep-byte 65 2621440 (strbuf-new 2621440)))
-         (over-rbytes (craft-cell-push-1col 0 1 (cat (strbuf-to-str (strbuf-push-u32!
-                        (strbuf-push-byte! (strbuf-new 5) 5) 2621440)) big25)))
-         ;; Outer frame > 3.5 MiB (3,670,017 B) -> AdmcLimitExceeded (7)!
-         (over-outer (rep-byte 0 3670017 (strbuf-new 3670017))))
-    (chk "hostile decode (b): prefix/mk/sum/nc/too-many/ncols/outer-3.5MiB & cumulative fp/rows/rbytes"
-         (and (fx= (err-code (sc/admc-decode-req bad-pref-d)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-pref-al)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-mk)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-mk-lo)) 6)
-              (fx= (err-code (sc/admc-decode-resp bad-roots257)) 7)
-              (fx= (err-code (sc/admc-decode-resp bad-keys65)) 7)
-              (fx= (err-code (sc/admc-decode-resp bad-rfor65)) 7)
-              (fx= (err-code (sc/admc-decode-resp bad-ni4097)) 7)
-              (fx= (err-code (sc/admc-decode-req bad-nv257)) 7)
-              (fx= (err-code (sc/admc-decode-resp bad-retry0)) 6)
-              (fx= (err-code (sc/admc-decode-resp bad-retry6)) 6)
-              (fx= (err-code (sc/admc-decode-resp bad-pok)) 7)
-              (fx= (err-code (sc/admc-decode-req bad-push0)) 7)
-              (fx= (err-code (sc/admc-decode-req bad-rf0)) 7)
-              (fx= (err-code (sc/admc-decode-resp bad-sum)) 6)
-              (fx= (err-code (sc/admc-decode-resp bad-nc)) 7)
-              (fx= (err-code (sc/admc-decode-resp bad-tm)) 6)
-              (fx= (err-code (sc/admc-decode-req bad-ncols)) 7)
-              (fx= (err-code (sc/admc-decode-req over-fp)) 7)
-              (fx= (err-code (sc/admc-decode-req over-rows)) 7)
-              (fx= (err-code (sc/admc-decode-req over-rbytes)) 7)
-              (fx= (err-code (sc/admc-decode-req over-outer)) 7)))))
-
-;; Build a list of n copies of item x (for encode-side cumulative cap tests, tail-rec).
-(def- (rep-list a) ((x a) (n i64) (acc (list a))) -> (list a)
-  (if (fx<= n 0) acc (rep-list x (fx- n 1) (cons x acc))))
-
-;; Build a CellRow with n erased columns 1..n (tail-rec).
-(def- mk-erased-cols ((i i64) (n i64) (v rg/RegVer) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
-  (if (fx> i n) acc (mk-erased-cols (fx+ i 1) n v (put acc i (rg/make-cellreg v (rg/CellValErased))))))
-
-;; Group 5: Encode-side preflight validation parity, raw-i64 2^60 safety & zero-OOM enforcement!
-(def- g-encode-preflight-parity () -> bool
-  (let* ((hdr (sy/make-syncmsghdr 1 1 (fp32 65) 1 1))
-         (vok (rg/make-regver 1 1))
-         (vbad-c (rg/make-regver (fxshl (rg/HLC-CEILING-MS) 16) 1))
-         (vbad-r (rg/make-regver 1 -1))
-         ;; Raw 64-bit struct fields >= 2^60: MUST return AdmcBadValue (6), NEVER throw i64 overflow!
-         (vraw-rep (rg/make-regver 1 1152921504606846976))
-         (vraw-hlc (rg/make-regver 1152921504606846976 1))
-         (draw-hi (rg/make-rowdigest 1152921504606846976 0))
-         (mkraw-hi (rg/make-mixedkey 1152921504606846976 0))
-         (big25 (rep-byte 66 2621440 (strbuf-new 2621440)))
-         ;; Shared-payload 32x2.5 MiB row (80 MiB wire if serialized!) -> MUST reject in preflight with ZERO OOM!
-         (oom-row (sy/SyncRowGran (rg/make-rowgranrow 1 vok (rg/RowRegAlive (vec-make 32 (dbt/DbBytes big25))))))
-         (min-row (sy/SyncRowGran (rg/make-rowgranrow 1 vok (rg/RowRegDeleted))))
-         (bad-ver-row (sy/SyncRowGran (rg/make-rowgranrow 1 vraw-rep (rg/RowRegDeleted))))
-         (rows5001 (rep-list min-row 5001 nil))
-         (pks64 (rep-list 1 64 nil))
-         (nan-v (f64/ 0.0 0.0))
-         (inf-v (f64/ 1.0 0.0))
-         (cols257 (mk-erased-cols 1 257 vok (map))))
-    (chk "encode preflight: u32/raw-2^60/RegVer/Fp/MK/NaN/UTF8/cols>256 & req+resp cumulative/OOM caps"
-         (and ;; Silent u32 truncation blocked on tid & cid!
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqKeys 4294967296 (ft/prefix-root)))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqChildren 4294967296 (ft/prefix-root)))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqChildren 1 (ft/make-prefix 17 (rg/make-mixedkey 0 0))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg vok (rg/LiveAlive))
-                       (put (map) 4294967297 (rg/make-cellreg vok (rg/CellValErased))))))))))) 8)
-              ;; BigInt map keys (cid >= 2^60 or < -2^60) and BigInt list PKs in ReqRowsFor!
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg vok (rg/LiveAlive))
-                       (put (map) 1152921504606846976 (rg/make-cellreg vok (rg/CellValErased))))))))))) 8)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg vok (rg/LiveAlive))
-                       (put (map) -1152921504606846977 (rg/make-cellreg vok (rg/CellValErased))))))))))) 8)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqRowsFor 1 (list 1152921504606846976)))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqRowsFor 1 (list -1152921504606846977)))))) 6)
-              ;; Raw 64-bit struct fields >= 2^60 on RegVer/RowDigest/MixedKey/Prefix!
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr (list (sy/ReqPush 1 (list bad-ver-row)))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowGran (rg/make-rowgranrow 1 vraw-hlc (rg/RowRegDeleted)))))))))
-                   6)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 draw-hi)))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqRows 1 (ft/prefix-root) t mkraw-hi))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqKeys 1 (ft/make-prefix 0 mkraw-hi)))))) 6)
-              ;; Bad RegVer (HLC >= C, replica=-1, CellRow live & col), NaN/Inf, bad UTF-8, CellRow cols>256!
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowGran (rg/make-rowgranrow 1 vbad-c (rg/RowRegDeleted)))))))))
-                   6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowGran (rg/make-rowgranrow 1 vbad-r (rg/RowRegDeleted)))))))))
-                   6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1
-                             (list (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg vbad-c (rg/LiveAlive))
-                                     (map))))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg vok (rg/LiveAlive))
-                       (put (map) 1 (rg/make-cellreg vbad-r (rg/CellValErased))))))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg vok (rg/LiveAlive))
-                       cols257)))))))) 7)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowGran (rg/make-rowgranrow 1 vok
-                       (rg/RowRegAlive (vec-make 1 (dbt/DbReal nan-v))))))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowGran (rg/make-rowgranrow 1 vok
-                       (rg/RowRegAlive (vec-make 1 (dbt/DbReal inf-v))))))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list (sy/SyncRowGran (rg/make-rowgranrow 1 vok
-                       (rg/RowRegAlive (vec-make 1 (dbt/DbText (bytes-byte 255)))))))))))) 6)
-              ;; Bad FpSummary (count=0 non-zero digest), bad MixedKey (hi31=2^31), bad LeafEntry!
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 0 (rg/make-rowdigest 1 0))))))))) 6)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqRows 1 (ft/prefix-root) t (rg/make-mixedkey 2147483648 0)))))) 6)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsKeys 1 (ft/prefix-root) nil
-                             (list (ft/make-leafentry (rg/make-mixedkey 2147483648 0) 1 (rg/rowdigest-zero)))))))) 6)
-              ;; Cumulative encode budgets & zero-OOM rejection on BOTH Request AND Response!
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 rows5001) (sy/ReqPush 1 rows5001))))) 7)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (rep-list (sy/ReqRowsFor 1 pks64) 65 nil)))) 7)
-              (fx= (err-code (sc/admc-encode-req (sy/make-syncreq hdr
-                     (list (sy/ReqPush 1 (list oom-row)))))) 7)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRows 1 (ft/prefix-root) (list oom-row) nil))))) 7)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRows 1 (ft/prefix-root) rows5001 nil)
-                           (sy/AnsRows 1 (ft/prefix-root) rows5001 nil))))) 7)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRows 1 (ft/prefix-root) (list bad-ver-row) nil))))) 6)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow oom-row)) nil))))) 7)
-              (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
-                     (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow bad-ver-row)) nil))))) 6)))))
-
-;; Decode code of a one-cell ReqPush whose DbText payload is the raw bytes s (0 means accepted).
-(def- text-cell-code ((s str)) -> i64
-  (let* (((sb !strbuf) (strbuf-new (fx+ 8 (len s))))
-         ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s)))
-    (err-code (sc/admc-decode-req (craft-cell-push-1col 0 1 (strbuf-to-str sb1))))))
-
-;; Each tail appended after ASCII prefixes of every length 0..17 yields the expected decode code.
-(def- text-tail-codes ((pre str) (tail str) (want i64)) -> bool
+;; A text cell gets this code with `tail` after ASCII prefixes of every length 0..17, also with more ASCII behind it.
+(def- text-tail ((name str) (want i64) (pre str) (tail str)) -> bool
   (or (fx> (len pre) 17)
-      (and (fx= (text-cell-code (cat pre tail)) want)
-           (fx= (text-cell-code (cat pre (cat tail "ascii-suffix-after"))) want)
-           (text-tail-codes (cat pre "a") tail want))))
+      (let ((go (lambda ((s str)) -> i64 (req-code (push-text 4 (len s) s)))))
+        (and (f/want name want (go (cat pre tail))) (f/want name want (go (cat pre tail "ascii-suffix-after")))
+             (text-tail name want (cat pre "a") tail)))))
 
-;; Group 7: sync text cells accept empty, ASCII and multibyte text and reject malformed UTF-8 at any offset.
-(def- g-utf8-cells () -> bool
-  (and (chk "empty and ascii" (and (fx= (text-cell-code "") 0) (text-tail-codes "" "z" 0)))
-       (chk "two and four byte sequences"
-            (and (text-tail-codes "" (cat (bytes-byte 195) (bytes-byte 169)) 0)
-                 (text-tail-codes "" (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) 0)))
-       (chk "lone continuation and 0xFF"
-            (and (text-tail-codes "" (bytes-byte 128) 6) (text-tail-codes "" (bytes-byte 255) 6)))
-       (chk "overlong and surrogate"
-            (and (text-tail-codes "" (cat (bytes-byte 192) (bytes-byte 128)) 6)
-                 (text-tail-codes "" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) 6)))
-       (chk "truncated lead byte at end" (fx= (text-cell-code (cat "abcdefg" (bytes-byte 195))) 6))))
+;; Group 6: valid and malformed UTF-8.
+(def- g-utf8 () -> bool
+  (and (f/want "empty text" 0 (req-code (push-text 4 0 ""))) (text-tail "ASCII" 0 "" "z")
+       (text-tail "two bytes" 0 "" (cat (u8 195) (u8 169)))
+       (text-tail "four bytes" 0 "" (cat (u8 240) (u8 159) (u8 152) (u8 128)))
+       (text-tail "lone continuation" 6 "" (u8 128)) (text-tail "0xFF" 6 "" (u8 255))
+       (text-tail "overlong" 6 "" (cat (u8 192) (u8 128)))
+       (text-tail "surrogate" 6 "" (cat (u8 237) (u8 160) (u8 128)))
+       (f/want "lead byte at the end" 6 (req-code (push-text 4 8 (cat "abcdefg" (u8 195)))))))
 
-;; Return 0 when all groups pass, else 1-based failing group index.
+;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
-  (cond
-    ((not (g-req-roundtrip)) 1)
-    ((not (g-resp-and-statuses)) 2)
-    ((not (g-end-to-end-over-wire)) 3)
-    ((not (g-hostile-decode-a)) 4)
-    ((not (g-hostile-decode-b)) 5)
-    ((not (g-encode-preflight-parity)) 6)
-    ((not (g-utf8-cells)) 7)
-    (t 0)))
+  (if (and (g-requests) (g-responses) (g-over-wire) (g-hostile-scalars) (g-hostile-counts) (g-encode-fields) (g-encode-budgets)
+           (g-utf8)) 0 1))

@@ -19,9 +19,7 @@
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_core :as core)
 (import dbm_old.step_core :as ocore)
-
-;; Fail the suite with a label unless ok.
-(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+(import sync_fixtures :as f)
 
 ;; Engine state of either build.
 (data Side (SNew (st core/CoreState)) (SOld (st ocore/CoreState)))
@@ -36,48 +34,23 @@
 
 ;; Run one operation and return (side . response).
 (def- call ((s Side) (op i64) (body pr/Mv)) -> (pair Side pr/Msg)
-  (match (pr/admq-encode op body)
-    ((res/Err _) (error "request does not encode"))
-    ((res/Ok raw)
-     (match s
-       ((SNew st) (let ((o (core/core-step-raw st raw))) (cons (SNew (core/stepout-state o)) (decoded (core/stepout-resp o)))))
-       ((SOld st) (let ((o (ocore/core-step-raw st raw))) (cons (SOld (ocore/stepout-state o)) (decoded (ocore/stepout-resp o)))))))))
-
-;; Decoded response.
-(def- decoded ((raw str)) -> pr/Msg
-  (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "response does not decode"))))
-
-;; Element idx of a list response, or null.
-(def- item ((m pr/Msg) (idx i64)) -> pr/Mv
-  (let ((xs (sc/mv-as-list (pr/msg-body m)))) (if (or (null xs) (fx>= idx (vec-len xs))) (pr/MvNull) (vec-ref xs idx))))
-
-;; Integer element idx of a list response, or -1.
-(def- item-int ((m pr/Msg) (idx i64)) -> i64 (match (item m idx) ((pr/MvInt n) n) (_ -1)))
-
-;; Bytes element idx of a list response, or "".
-(def- item-bytes ((m pr/Msg) (idx i64)) -> str (match (item m idx) ((pr/MvBytes b) b) (_ "")))
-
-;; True iff a response reports success.
-(def- ok-p ((m pr/Msg)) -> bool (fx= (pr/msg-code m) (sc/STATUS-OK)))
-
-;; Shorthand for a list value.
-(def- mvl ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
-
-;; Column descriptor; a positive mb is the byte limit of a text column.
-(def- col-mv ((cid i64) (nm str) (tag i64) (nullable bool) (mb i64)) -> pr/Mv
-  (mvl (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tag) (pr/MvBool nullable)
-            (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+  (let ((raw (f/must "request encodes" (pr/admq-encode op body)))
+        (decoded (lambda ((resp str)) -> pr/Msg (f/must "response decodes" (pr/admr-decode resp (pr/ADMP-MAX-HEAP-BYTES))))))
+    (match s
+      ((SNew st) (let ((o (core/core-step-raw st raw))) (cons (SNew (core/stepout-state o)) (decoded (core/stepout-resp o)))))
+      ((SOld st) (let ((o (ocore/core-step-raw st raw)))
+                   (cons (SOld (ocore/stepout-state o)) (decoded (ocore/stepout-resp o))))))))
 
 ;; Report the staged frame with this LSN written and flushed.
 (def- stored ((s Side) (lsn i64)) -> Side
   (if (fx<= lsn 0)
     s
-    (car (call (car (call s (pr/OP-PERSISTED) (mvl (vec (pr/MvInt lsn))))) (pr/OP-FLUSHED) (mvl (vec (pr/MvInt lsn)))))))
+    (car (call (car (call s (pr/OP-PERSISTED) (f/mvl (vec (pr/MvInt lsn))))) (pr/OP-FLUSHED) (f/mvl (vec (pr/MvInt lsn)))))))
 
 ;; Table tid of cell (gran 1) or row (gran 2) granularity with two text columns.
 (def- table-mv ((tid i64) (gran i64)) -> pr/Mv
-  (mvl (vec (pr/MvInt tid) (pr/MvStr (cat "t" (str tid))) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
-            (mvl (vec (col-mv 1 "id" 0 nil 0) (col-mv 2 "left" 3 t 500000) (col-mv 3 "right" 3 t 500000))))))
+  (f/mvl (vec (pr/MvInt tid) (pr/MvStr (cat "t" (str tid))) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+            (f/mvl (vec (f/col-mv 1 "id" 0 nil 0) (f/col-mv 2 "left" 3 t 500000) (f/col-mv 3 "right" 3 t 500000))))))
 
 ;; Granularity of each table: 1 and 3 by cell, 2 by row.
 (def- gran-of ((tid i64)) -> i64 (if (fx= tid 2) 2 1))
@@ -87,16 +60,18 @@
   (let* ((s0 (if new? (SNew (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
                (SOld (ocore/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))))
          (c (call s0 (pr/OP-CREATE)
-                  (mvl (vec (mvl (vec (table-mv 1 1) (table-mv 2 2) (table-mv 3 1))) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                  (f/mvl (vec (f/mvl (vec (table-mv 1 1) (table-mv 2 2) (table-mv 3 1))) (pr/MvInt 1)
+                              (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
                             (pr/MvInt 134217728) (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes "saltP001") (pr/MvInt rid)))))
-         (g (call (car c) (if (fx= rid 1) (pr/OP-SYNC-CREATE-GROUP) (pr/OP-SYNC-JOIN)) (mvl (vec (pr/MvInt 77) (pr/MvInt 1073741824))))))
-    (chk "create" (and (ok-p (cdr c)) (ok-p (cdr g))))
-    (stored (car g) (item-int (cdr g) 1))))
+         (g (call (car c) (if (fx= rid 1) (pr/OP-SYNC-CREATE-GROUP) (pr/OP-SYNC-JOIN))
+                  (f/mvl (vec (pr/MvInt 77) (pr/MvInt 1073741824))))))
+    (f/chk "create" (and (f/ok-p (cdr c)) (f/ok-p (cdr g))))
+    (stored (car g) (f/item-int (cdr g) 1))))
 
 ;; OP-SYNC-STEP with role 0 (answer a request) or 1 (take an answer), at most `rows` rows in an answer.
 (def- step ((s Side) (role i64) (wire str) (pt i64) (rows i64)) -> (pair Side pr/Msg)
   (call s (pr/OP-SYNC-STEP)
-        (mvl (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes wire) (pr/MvInt pt) (pr/MvInt rows) (pr/MvInt 1073741824)))))
+        (f/mvl (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes wire) (pr/MvInt pt) (pr/MvInt rows) (pr/MvInt 1073741824)))))
 
 ;; Writes of a third device: its request to side 0 or 1 at `at`, which is twice the round trip, plus 1 for the moment
 ;; between the answer and its arrival.
@@ -109,8 +84,8 @@
     (let ((w (car ws)))
       (if (and (fx= (write-at w) at) (fx= (write-side w) side))
         (let ((r (step s 0 (write-wire w) 4500 10)))
-          (chk "third device writes" (or (ok-p (cdr r)) (fx= (pr/msg-code (cdr r)) (MAINTENANCE))))
-          (written (stored (car r) (item-int (cdr r) 3)) (cdr ws) at side))
+          (f/chk "third device writes" (or (f/ok-p (cdr r)) (fx= (pr/msg-code (cdr r)) (MAINTENANCE))))
+          (written (after-step r) (cdr ws) at side))
         (written s (cdr ws) at side)))))
 
 ;; Items of a request without its header and checksum.
@@ -124,7 +99,8 @@
 (def- every? ((k i64) (n i64)) -> bool (and (fx> k 0) (fx= (fxmod (fx+ n 1) k) 0)))
 
 ;; OP-SYNC-PASS, which starts a pass or resumes the active one.
-(def- pass-op ((s Side) (n i64)) -> (pair Side pr/Msg) (call s (pr/OP-SYNC-PASS) (mvl (vec (pr/MvStr "peer") (pr/MvInt (fx+ n 1)) (pr/MvInt 1000)))))
+(def- pass-op ((s Side) (n i64)) -> (pair Side pr/Msg)
+  (call s (pr/OP-SYNC-PASS) (f/mvl (vec (pr/MvStr "peer") (pr/MvInt (fx+ n 1)) (pr/MvInt 1000)))))
 
 ;; Exchange messages until a's pass is done, a step fails, the connection breaks, or `limit` round trips are used. `prev`
 ;; is the last request. A step that fails returns the state that its side goes on with.
@@ -134,102 +110,82 @@
     (make-run a0 b0 (fx= kind 2) (fx= kind 2) rounds nil again? 1)
     (let* ((n (len rounds)) (b (written b0 ws (fx* 2 n) 1)) (rb (step b 0 wire 5000 rows))
            (twice (or again? (equal (body-of wire) prev))))
-      (if (not (ok-p (cdr rb)))
+      (if (not (f/ok-p (cdr rb)))
         (make-run a0 (car rb) nil nil rounds (fx= (pr/msg-code (cdr rb)) (MAINTENANCE)) twice 1)
-        (let* ((b1 (stored (car rb) (item-int (cdr rb) 3))) (answer (item-bytes (cdr rb) 0))
-               (a (written a0 ws (fx+ (fx* 2 n) 1) 0)) (ra (if (every? (link-lose link) n) (pass-op a 0) (step a 1 answer 5000 rows))))
-          (if (not (ok-p (cdr ra)))
+        (let* ((b1 (stored (car rb) (f/item-int (cdr rb) 3))) (answer (f/item-bytes (cdr rb) 0))
+               (a (written a0 ws (fx+ (fx* 2 n) 1) 0))
+               (ra (if (every? (link-lose link) n) (pass-op a 0) (step a 1 answer 5000 rows))))
+          (if (not (f/ok-p (cdr ra)))
             (make-run (car ra) b1 nil nil rounds (fx= (pr/msg-code (cdr ra)) (MAINTENANCE)) twice 1)
-            (drive (stored (car ra) (item-int (cdr ra) 3)) b1 (item-int (cdr ra) 0) (item-bytes (cdr ra) 1) rows (fx- limit 1)
+            (drive (stored (car ra) (f/item-int (cdr ra) 3)) b1 (f/item-int (cdr ra) 0) (f/item-bytes (cdr ra) 1) rows
+                   (fx- limit 1)
                    (cons (sha256 (cat (if (null rounds) "" (car rounds)) wire answer)) rounds) ws (body-of wire) twice link)))))))
 
 ;; Up to n passes from a to b, the first one with the writes ws over the connection `first`.
 (def- sync ((a Side) (b Side) (rows i64) (n i64) (ws (list Write)) (first Link) (link Link)) -> Run
-  (let* ((s (pass-op (car (call a (pr/OP-SYNC-ABORT) (mvl (vec (pr/MvStr "peer"))))) n))
-         (r (drive (car s) b (item-int (cdr s) 0) (item-bytes (cdr s) 1) rows 1000 nil ws "" nil first)))
+  (let* ((s (pass-op (car (call a (pr/OP-SYNC-ABORT) (f/mvl (vec (pr/MvStr "peer"))))) n))
+         (r (drive (car s) b (f/item-int (cdr s) 0) (f/item-bytes (cdr s) 1) rows 1000 nil ws "" nil first)))
     (if (or (run-done r) (fx<= n 1))
       r
       (let ((r2 (sync (run-a r) (run-b r) rows (fx- n 1) nil link link)))
         (make-run (run-a r2) (run-b r2) (run-done r2) nil (run-rounds r) (or (run-full? r) (run-full? r2))
                   (or (run-again? r) (run-again? r2)) (fx+ 1 (run-passes r2)))))))
 
-;; Deterministic pseudo-random successor of x.
-(def- next-rand ((x i64)) -> i64 (fxmod (fx+ (fx* x 48271) 11) 2147483647))
-
-;; Value 0..n-1 from bits of x.
-(def- pick ((x i64) (n i64)) -> i64 (fxmod (fx/ x 13) n))
-
-;; Text of n copies of one letter.
-(def- text-of ((n i64) (seed i64)) -> str (fill n (repeat-byte 1024 (fx+ 97 (fxmod seed 26)) (strbuf-new 1024)) (strbuf-new n)))
-
-;; Push n copies of byte b.
-(def- repeat-byte ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte (fx- n 1) b (strbuf-push-byte! sb b))))
-
-;; Push block until n bytes are written.
-(def- fill ((n i64) (block str) (sb !strbuf)) -> str
-  (if (fx<= n 1024) (strbuf-to-str (strbuf-push-str! sb (sub block 0 (if (fx< n 0) 0 n)))) (fill (fx- n 1024) block (strbuf-push-str! sb block))))
-
-;; Version at wall clock ms of replica rid.
-(def- version ((ms i64) (rid i64)) -> rg/RegVer
-  (match (rg/hlc-pack (rg/make-hlc ms 0)) ((res/Ok h) (rg/make-regver h rid)) ((res/Err _) (error "bad clock"))))
+;; Cell row alive since ms.
+(def- alive ((pk i64) (ms i64) (cols (map i64 rg/CellReg))) -> sy/SyncRow (f/cell-row pk (f/version ms 4) (rg/LiveAlive) cols))
 
 ;; Live row of table granularity gran: `left` at time ml, `right` at time mr (a row-granularity row takes the later one).
 (def- live-row ((gran i64) (pk i64) (left str) (ml i64) (right str) (mr i64)) -> sy/SyncRow
   (if (fx= gran 2)
-    (sy/SyncRowGran (rg/make-rowgranrow pk (version (if (fx> ml mr) ml mr) 4) (rg/RowRegAlive (vec (dbt/DbText left) (dbt/DbText right)))))
-    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version 10 4) (rg/LiveAlive))
-                                     (put (put (map) 2 (rg/make-cellreg (version ml 5) (rg/CellValVal (dbt/DbText left))))
-                                          3 (rg/make-cellreg (version mr 6) (rg/CellValVal (dbt/DbText right))))))))
+    (f/gran-row pk (f/version (if (fx> ml mr) ml mr) 4) (vec (dbt/DbText left) (dbt/DbText right)))
+    (alive pk 10 (put (put (map) 2 (f/text-reg ml 5 left)) 3 (f/text-reg mr 6 right)))))
 
 ;; Deleted row at time ms.
 (def- dead-row ((gran i64) (pk i64) (ms i64)) -> sy/SyncRow
-  (if (fx= gran 2)
-    (sy/SyncRowGran (rg/make-rowgranrow pk (version ms 4) (rg/RowRegDeleted)))
-    (let ((gone (rg/make-cellreg (version ms 4) (rg/CellValErased))))
-      (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version ms 4) (rg/LiveDeleted)) (put (put (map) 2 gone) 3 gone))))))
+  (let* ((v (f/version ms 4)) (gone (rg/make-cellreg v (rg/CellValErased))))
+    (if (fx= gran 2) (f/gran-dead pk v) (f/cell-row pk v (rg/LiveDeleted) (put (put (map) 2 gone) 3 gone)))))
 
-;; Row pk of one side (0 or 1), or nil, for each way in which two sides can differ: 0 and 1 on one side only, 2 the same,
-;; 3 and 4 a newer version of the same values on one side, 5 and 6 a newer delete on one side, 7 a newer value in a
-;; different column on each side, 8 unrelated values, 9 and 10 a row on one side whose left value is older than the row,
-;; so that it is stored but not visible, 11 a different column on each side of a cell row, one of them hidden by the join.
-(def- row-of ((kind i64) (side i64) (gran i64) (pk i64) (n i64) (m i64)) -> (? sy/SyncRow)
-  (let* ((l (text-of n pk)) (w (text-of m (fx+ pk 9))) (late (if (fx= side 0) 900 100)) (both (live-row gran pk l 100 w 100)))
+;; One row of a data set: how its two sides differ, and the bytes of its left and right values.
+(struct Seed (tid i64) (pk i64) (kind i64) (left i64) (right i64))
+
+;; Row of one side (0 or 1), or nil, for each kind of difference: 0 and 1 on one side only, 2 the same, 3 and 4 a newer
+;; version of the same values on one side, 5 and 6 a newer delete on one side, 7 a newer value in a different column on
+;; each side, 8 unrelated values, 9 and 10 a row on one side whose left value is older than the row, so that it is stored
+;; but not visible, 11 a different column on each side of a cell row, one of them hidden by the join.
+(def- row-of ((d Seed) (side i64)) -> (? sy/SyncRow)
+  (let* ((kind (seed-kind d)) (gran (gran-of (seed-tid d))) (pk (seed-pk d)) (first? (fx= side 0))
+         (l (f/text-of (seed-left d) pk))
+         (w (f/text-of (seed-right d) (fx+ pk 9))) (late (if first? 900 100)) (both (live-row gran pk l 100 w 100)))
     (cond
       ((fx<= kind 1) (if (fx= kind side) both nil))
       ((fx= kind 2) both)
       ((fx<= kind 4) (if (fx= (fx- kind 3) side) (live-row gran pk l 900 w 900) both))
       ((fx<= kind 6) (if (fx= (fx- kind 5) side) (dead-row gran pk 900) both))
-      ((fx= kind 11)
-       (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version (if (fx= side 0) 500 10) 4) (rg/LiveAlive))
-                                        (put (map) (fx+ 2 side) (rg/make-cellreg (version (if (fx= side 0) 600 100) 5) (rg/CellValVal (dbt/DbText l)))))))
-      ((fx>= kind 9)
-       (if (fx= (fx- kind 9) side)
-         (if (fx= gran 2) both
-           (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version 500 4) (rg/LiveAlive))
-                                            (put (map) 2 (rg/make-cellreg (version 100 5) (rg/CellValVal (dbt/DbText l)))))))
-         nil))
-      ((fx= kind 7) (live-row gran pk (if (fx= side 0) l "old") late (if (fx= side 0) "old" w) (fx- 1000 late)))
-      (t (live-row gran pk (if (fx= side 0) l w) late (if (fx= side 0) "a" "b") late)))))
+      ((fx= kind 7) (live-row gran pk (if first? l "old") late (if first? "old" w) (fx- 1000 late)))
+      ((fx= kind 8) (live-row gran pk (if first? l w) late (if first? "a" "b") late))
+      ((fx= kind 11) (alive pk (if first? 500 10) (put (map) (fx+ 2 side) (f/text-reg (if first? 600 100) 5 l))))
+      ((not (fx= (fx- kind 9) side)) nil)
+      (t (if (fx= gran 2) both (alive pk 500 (put (map) 2 (f/text-reg 100 5 l))))))))
 
-;; Data set: rows as (table . (key . (kind . (left bytes . right bytes)))), the row limit of an answer, and the writes
-;; of a third device.
-(struct RowSet (rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))) (page i64) (name str) (writes (list Write)))
+;; Data set: rows, the row limit of an answer, and the writes of a third device. The same with other writes.
+(struct RowSet (rows (list Seed)) (page i64) (name str) (writes (list Write)))
+(def- with-writes ((d RowSet) (ws (list Write)) (name str)) -> RowSet
+  (make-rowset (rowset-rows d) (rowset-page d) (cat (rowset-name d) name) ws))
+
+;; Request of a third replica that pushes one row, and s after it answered that request at time pt.
+(def- push-wire ((fp str) (tid i64) (row sy/SyncRow)) -> str
+  (f/must "push encodes" (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr 1 77 fp 5 1)
+                                                               (list (sy/ReqPush tid (list row)))))))
+(def- after-step ((r (pair Side pr/Msg))) -> Side (stored (car r) (f/item-int (cdr r) 3)))
 
 ;; s after a third replica pushed it its rows of the data set, one to a push.
-(def- seeded ((s Side) (fp str) (side i64) (rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64))))))) -> Side
-  (if (null rows)
-    s
-    (let* ((e (car rows)) (tid (car e)) (pk (car (cdr e))) (kind (car (cdr (cdr e)))) (sz (cdr (cdr (cdr e))))
-           (row (row-of kind side (gran-of tid) pk (car sz) (cdr sz))))
-      (if (null row)
-        (seeded s fp side (cdr rows))
-        (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr 1 77 fp 5 1) (list (sy/ReqPush tid (list row)))))
-          ((res/Err _) (error "push does not encode"))
-          ((res/Ok wire)
-           (let ((r (step s 0 wire 4000 10)))
-             (chk "seed" (ok-p (cdr r)))
-             (seeded (stored (car r) (item-int (cdr r) 3)) fp side (cdr rows)))))))))
+(def- seeded ((s Side) (fp str) (side i64) (rows (list Seed))) -> Side
+  (if (null rows) s
+    (let* ((d (car rows)) (row (row-of d side)))
+      (if (null row) (seeded s fp side (cdr rows))
+        (let ((r (step s 0 (push-wire fp (seed-tid d) row) 4000 10)))
+          (f/chk "seed" (f/ok-p (cdr r)))
+          (seeded (after-step r) fp side (cdr rows)))))))
 
 ;; Schema fingerprint, read from a replica of the new build.
 (def- schema-fp () -> str
@@ -237,32 +193,26 @@
     ((SNew st) (let ((r (core/corestate-sync-rep st))) (if (null r) (error "no replica") (sy/syncreplica-schema-fp r))))
     (_ "")))
 
-;; The row at this key is visible with the same value, or absent, on both sides.
+;; The row at this key is visible with the same value, or absent, on both sides; and so are all rows of a data set.
 (def- same-row-p ((a Side) (b Side) (tid i64) (pk i64)) -> bool
-  (let* ((q (mvl (vec (pr/MvInt tid) (pr/MvInt pk))))
-         (ma (cdr (call a (pr/OP-GET) q))) (mb (cdr (call b (pr/OP-GET) q))))
+  (let* ((q (f/mvl (vec (pr/MvInt tid) (pr/MvInt pk)))) (ma (cdr (call a (pr/OP-GET) q))) (mb (cdr (call b (pr/OP-GET) q))))
     (and (fx= (pr/msg-code ma) (pr/msg-code mb)) (equal (pr/msg-body ma) (pr/msg-body mb)))))
-
-;; Compare all seed keys.
-(def- same-rows-p ((a Side) (b Side) (rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64))))))) -> bool
-  (or (null rows) (and (same-row-p a b (car (car rows)) (car (cdr (car rows)))) (same-rows-p a b (cdr rows)))))
+(def- same-rows-p ((a Side) (b Side) (rows (list Seed))) -> bool
+  (or (null rows) (and (same-row-p a b (seed-tid (car rows)) (seed-pk (car rows))) (same-rows-p a b (cdr rows)))))
 
 ;; Compare the additional keys written by the third device.
 (def- same-written-p ((a Side) (b Side) (ws (list Write))) -> bool
   (or (null ws)
-      (and (match (syc/admc-decode-req (write-wire (car ws)))
-             ((res/Ok req)
-              (match (car (sy/syncreq-items req))
-                ((sy/ReqPush tid rows) (same-row-p a b tid (sy/sync-row-pk (car rows))))
-                (_ (error "expected a third device push"))))
-             ((res/Err _) (error "third device push does not decode")))
+      (and (match (car (sy/syncreq-items (f/must "third device push" (syc/admc-decode-req (write-wire (car ws))))))
+             ((sy/ReqPush tid rows) (same-row-p a b tid (sy/sync-row-pk (car rows))))
+             (_ (error "expected a third device push")))
            (same-written-p a b (cdr ws)))))
 
 ;; At the end of a pass every frame should already be published. Check before testing the log's free space.
 (def- no-pending-frame-p ((s Side)) -> bool
-  (let* ((m (cdr (call s (pr/OP-STATS) (mvl (vec)))))
-         (phase (sc/mv-as-list (item m 0))) (lsns (sc/mv-as-list (item m 1))))
-    (and (ok-p m) (not (null phase)) (not (null lsns))
+  (let* ((m (cdr (call s (pr/OP-STATS) (f/mvl (vec)))))
+         (phase (sc/mv-as-list (f/item m 0))) (lsns (sc/mv-as-list (f/item m 1))))
+    (and (f/ok-p m) (not (null phase)) (not (null lsns))
          (match (vec-ref phase 6)
            ((pr/MvInt pub) (match (vec-ref lsns 1) ((pr/MvInt next) (fx= pub (fx- next 1))) (_ nil)))
            (_ nil)))))
@@ -270,11 +220,13 @@
 ;; True iff the frame sequence is complete and a write can be persisted or needs log maintenance first.
 (def- writes-p ((s Side)) -> bool
   (and (no-pending-frame-p s)
-       (let* ((row (mvl (vec (pr/MvInt 900) (mvl (vec (pr/MvInt 900) (pr/MvStr "a") (pr/MvStr "b"))))))
+       (let* ((row (f/mvl (vec (pr/MvInt 900) (f/mvl (vec (pr/MvInt 900) (pr/MvStr "a") (pr/MvStr "b"))))))
               (w (call s (pr/OP-WRITE)
-                       (mvl (vec (mvl (vec (mvl (vec (pr/MvInt 2) (pr/MvInt 1) row)))) (pr/MvInt 1073741824) (pr/MvInt 6000))))))
+                       (f/mvl (vec (f/mvl (vec (f/mvl (vec (pr/MvInt 2) (pr/MvInt 1) row)))) (pr/MvInt 1073741824)
+                                   (pr/MvInt 6000))))))
          (or (fx= (pr/msg-code (cdr w)) (MAINTENANCE))
-             (and (ok-p (cdr w)) (ok-p (cdr (call (car w) (pr/OP-PERSISTED) (mvl (vec (pr/MvInt (item-int (cdr w) 0))))))))))))
+             (and (f/ok-p (cdr w)) (f/ok-p (cdr (call (car w) (pr/OP-PERSISTED)
+                                                      (f/mvl (vec (pr/MvInt (f/item-int (cdr w) 0))))))))))))
 
 ;; A completed pass on writable handles must agree on every affected key. An unusable older handle cannot finish.
 (def- finish-run ((d RowSet) (r Run)) -> (res/Result Run str)
@@ -290,87 +242,82 @@
                   (rowset-page d) n (rowset-writes d) (if (fx= (link-cut link) 0) link (make-link 0 1)) link)))
     (match (finish-run d r) ((res/Ok out) out) ((res/Err e) (error (cat "FAIL: " e))))))
 
-;; The same over a good connection in at most four passes.
-(def- pair-run ((d RowSet) (a-new? bool) (b-new? bool)) -> Run (linked-run d a-new? b-new? (good-link) 4))
+;; True iff the first pass between two old sides succeeds for d over a good connection.
+(def- old-ok? ((d RowSet)) -> bool (run-first? (linked-run d nil nil (good-link) 4)))
 
-;; The round trips of `old` are the first ones of `new`.
+;; The round trips of `old` are the first ones of `new`, which are at the end of the list.
 (def- same-rounds-p ((old (list str)) (new (list str))) -> bool
-  (let ((n (len old)) (m (len new))) (and (fx<= n m) (equal old (drop new (fx- m n))))))
-
-;; xs without its first n elements.
-(def- drop ((xs (list str)) (n i64)) -> (list str) (if (or (null xs) (fx<= n 0)) xs (drop (cdr xs) (fx- n 1))))
+  (let ((n (len old)) (m (len new))) (and (fx<= n m) (equal old (f/drop (fx- m n) new)))))
 
 ;; Compare one pair with old/old.
 (def- check-pair ((name str) (oo Run) (r Run)) -> bool
-  (chk (cat name ": same messages until two old sides are stuck") (same-rounds-p (run-rounds oo) (run-rounds r)))
-  (chk (cat name ": same messages in a pass that two old sides finish")
-       (or (not (run-first? oo)) (and (run-first? r) (equal (run-rounds oo) (run-rounds r)))))
-  (chk (cat name ": finishes what two old sides finish") (or (not (run-done oo)) (run-done r)))
-  (chk (cat name ": in as many passes") (or (not (run-done oo)) (fx<= (run-passes r) (run-passes oo)))))
+  (f/chk (cat name ": same messages until two old sides are stuck") (same-rounds-p (run-rounds oo) (run-rounds r)))
+  (f/chk (cat name ": same messages in a pass that two old sides finish")
+         (or (not (run-first? oo)) (and (run-first? r) (equal (run-rounds oo) (run-rounds r)))))
+  (f/chk (cat name ": finishes what two old sides finish") (or (not (run-done oo)) (run-done r)))
+  (f/chk (cat name ": in as many passes") (or (not (run-done oo)) (fx<= (run-passes r) (run-passes oo)))))
+
+;; Run a data set over a link in at most n passes and compare the other three pairs with two old sides. Returns the runs of
+;; two old and of two new sides, or nil when a pair fills a log.
+(def- check-pairs ((d RowSet) (what str) (link Link) (n i64)) -> (? (pair Run Run))
+  (let* ((go (lambda ((a-new? bool) (b-new? bool)) -> Run (linked-run d a-new? b-new? link n)))
+         (oo (go nil nil)) (nn (go t t)) (on (go nil t)) (no (go t nil)) (name (cat (rowset-name d) what)))
+    (if (or (run-full? oo) (run-full? nn) (run-full? on) (run-full? no))
+      nil
+      (progn
+        (check-pair (cat name ": old asks new") oo on)
+        (check-pair (cat name ": new asks old") oo no)
+        (check-pair (cat name ": new with new") oo nn)
+        (cons oo nn)))))
 
 ;; Check one data set in all four pairs; returns 1 when the first pass of two old sides succeeds, else 0. A set that
 ;; fills a log in any pair is left out.
 (def- check-set ((d RowSet)) -> i64
-  (let ((oo (pair-run d nil nil)) (nn (pair-run d t t)) (on (pair-run d nil t)) (no (pair-run d t nil)))
-    (if (or (run-full? oo) (run-full? nn) (run-full? on) (run-full? no))
-      0
-      (progn
-        (check-pair (cat (rowset-name d) ": old asks new") oo on)
-        (check-pair (cat (rowset-name d) ": new asks old") oo no)
-        (check-pair (cat (rowset-name d) ": new with new") oo nn)
-        (chk (cat (rowset-name d) ": new with new finishes in one pass") (and (run-first? nn) (not (run-again? nn))))
-        (chk (cat (rowset-name d) ": every round trip makes progress")
-             (fx<= (len (run-rounds nn)) (fx+ 24 (fx* 2 (len (rowset-rows d))))))
-        (if (run-first? oo) 1 0)))))
+  (let ((r (check-pairs d "" (good-link) 4)))
+    (if (null r) 0
+      (let ((nn (cdr r)))
+        (f/chk (cat (rowset-name d) ": new with new finishes in one pass") (and (run-first? nn) (not (run-again? nn))))
+        (f/chk (cat (rowset-name d) ": every round trip makes progress")
+               (fx<= (len (run-rounds nn)) (fx+ 24 (fx* 2 (len (rowset-rows d))))))
+        (if (run-first? (car r)) 1 0)))))
 
 ;; Check one data set over a connection that is not good, with at most n passes: every pair finishes what two old sides
 ;; finish, and two new sides always finish if `sure?`. Returns 1 when two old sides finish, else 0.
 (def- check-link ((d RowSet) (what str) (link Link) (n i64) (sure? bool)) -> i64
-  (let ((oo (linked-run d nil nil link n)) (nn (linked-run d t t link n)) (on (linked-run d nil t link n)) (no (linked-run d t nil link n)))
-    (if (or (run-full? oo) (run-full? nn) (run-full? on) (run-full? no))
-      0
-      (progn
-        (check-pair (cat (rowset-name d) what ": old asks new") oo on)
-        (check-pair (cat (rowset-name d) what ": new asks old") oo no)
-        (check-pair (cat (rowset-name d) what ": new with new") oo nn)
-        (chk (cat (rowset-name d) what ": new with new finishes") (or (not sure?) (run-done nn)))
-        (if (run-done oo) 1 0)))))
+  (let ((r (check-pairs d what link n)))
+    (if (null r) 0
+      (progn (f/chk (cat (rowset-name d) what ": new with new finishes") (or (not sure?) (run-done (cdr r))))
+             (if (run-done (car r)) 1 0)))))
 
 ;; Random rows for keys pk..n: three kinds of difference dominate a set, sizes vary up to `size` in one or both columns.
-(def- random-rows ((pk i64) (n i64) (kinds (vec i64)) (tables i64) (size i64) (x i64)) -> (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))
+(def- random-rows ((pk i64) (n i64) (kinds (vec i64)) (tables i64) (size i64) (x i64)) -> (list Seed)
   (if (fx> pk n)
     nil
-    (let* ((y (next-rand x)) (z (next-rand y)) (w (next-rand z)) (v (next-rand w))
-           (kind (if (fx< (pick y 8) 7) (vec-ref kinds (pick z 3)) (pick z 11)))
-           (small (pick v 40)) (big (fx+ (fx/ size 3) (pick w (fx+ 1 (fx- size (fx/ size 3))))))
-           (szs (cond ((fx< (pick v 6) 1) (cons small small)) ((fx< (pick v 6) 4) (cons big small)) (t (cons big (fx/ big 2))))))
-      (cons (cons (fx+ 1 (pick w tables)) (cons pk (cons kind szs))) (random-rows (fx+ pk 1) n kinds tables size v)))))
+    (let* ((y (f/next-rand x)) (z (f/next-rand y)) (w (f/next-rand z)) (v (f/next-rand w)) (six (f/pick v 6))
+           (kind (if (fx< (f/pick y 8) 7) (vec-ref kinds (f/pick z 3)) (f/pick z 11)))
+           (small (f/pick v 40)) (big (fx+ (fx/ size 3) (f/pick w (fx+ 1 (fx- size (fx/ size 3)))))))
+      (cons (make-seed (fx+ 1 (f/pick w tables)) pk kind (if (fx< six 1) small big) (if (fx< six 4) small (fx/ big 2)))
+            (random-rows (fx+ pk 1) n kinds tables size v)))))
 
 ;; Random data set whose pages come close to the limits, small enough for one 16 MiB log.
 (def- random-set ((x i64)) -> RowSet
-  (let* ((y (next-rand (fx* x 7717))) (z (next-rand y)) (w (next-rand z)) (v (next-rand w))
-         (n (if (fx< (pick y 3) 2) (fx+ 3 (pick z 12)) (fx+ 10 (pick z 70))))
-         (total (fx+ 3000000 (pick w 5000000))) (size (fx/ total n)))
-    (make-rowset (random-rows 1 n (vec (pick z 11) (pick w 11) (pick v 11)) (fx+ 1 (pick (next-rand v) 3)) (if (fx> size 480000) 480000 size) v)
-                 (if (fx< (pick v 5) 1) 256 10000) (cat "set " (str x)) nil)))
+  (let* ((y (f/next-rand (fx* x 7717))) (z (f/next-rand y)) (w (f/next-rand z)) (v (f/next-rand w))
+         (n (if (fx< (f/pick y 3) 2) (fx+ 3 (f/pick z 12)) (fx+ 10 (f/pick z 70))))
+         (total (fx+ 3000000 (f/pick w 5000000))) (size (fx/ total n)))
+    (make-rowset (random-rows 1 n (vec (f/pick z 11) (f/pick w 11) (f/pick v 11)) (fx+ 1 (f/pick (f/next-rand v) 3))
+                              (if (fx> size 480000) 480000 size) v)
+                 (if (fx< (f/pick v 5) 1) 256 10000) (cat "set " (str x)) nil)))
 
 ;; check-set for seeds x, x + 1 and so on, n of them; returns how many first passes succeed between old sides.
 (def- random-sets ((x i64) (n i64) (acc i64)) -> i64
   (if (fx<= n 0) acc (random-sets (fx+ x 1) (fx- n 1) (fx+ acc (check-set (random-set x))))))
 
-;; Data set d with e bytes more in the larger column of its row number i.
+;; Data set d with e bytes more in the left column of its row number i.
 (def- grown ((d RowSet) (i i64) (e i64)) -> RowSet
-  (make-rowset (grown-rows (rowset-rows d) i e) (rowset-page d) (cat (rowset-name d) " + " (str e)) (rowset-writes d)))
-
-;; rows with e more bytes on the left in number i.
-(def- grown-rows ((rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))) (i i64) (e i64)) -> (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))
-  (let* ((x (car rows)) (k (cdr x)) (v (cdr k)) (z (cdr v)))
-    (if (fx<= i 0)
-      (cons (cons (car x) (cons (car k) (cons (car v) (cons (fx+ (car z) e) (cdr z))))) (cdr rows))
-      (cons x (grown-rows (cdr rows) (fx- i 1) e)))))
-
-;; True iff the first pass between two old sides succeeds for d.
-(def- old-ok? ((d RowSet)) -> bool (run-first? (pair-run d nil nil)))
+  (let* ((rows (rowset-rows d)) (r (nth i rows))
+         (r1 (make-seed (seed-tid r) (seed-pk r) (seed-kind r) (fx+ (seed-left r) e) (seed-right r))))
+    (make-rowset (append (f/take i rows) (cons r1 (f/drop (fx+ i 1) rows))) (rowset-page d) (cat (rowset-name d) " + " (str e))
+                 (rowset-writes d))))
 
 ;; A size e in lo..hi - 1 at which the outcome for d differs from that at e + 1, given that it differs between lo and hi.
 (def- flip ((d RowSet) (i i64) (lo i64) (hi i64) (ok bool)) -> i64
@@ -383,133 +330,113 @@
   (if (null es) 0 (progn (if (fx>= (car es) 0) (check-set (grown d i (car es))) 0) (check-sizes d i (cdr es)))))
 
 ;; Find where one more byte decides whether two old sides finish, and check all pairs there and close by. Returns the
-;; number of such points found for seeds x.. (n of them), with writes of a third device if moving?.
-(def- edges ((x i64) (n i64) (moving? bool) (acc i64)) -> i64
+;; number of such points found for seeds x.. (n of them).
+(def- edges ((x i64) (n i64) (acc i64)) -> i64
   (if (fx<= n 0)
     acc
-    (let* ((d0 (random-set x)) (y (next-rand (fx+ 91 (fx* x 31))))
-           (d (if moving? (with-writes d0 (random-writes (rowset-rows d0) (fx+ 1 (pick y 6)) (fx+ 2 (pick (next-rand y) 14)) y) " moving") d0))
-           (i (pick (next-rand (fx+ x 77)) (len (rowset-rows d)))) (top 480000)
-           (room (fx- top (car (cdr (cdr (cdr (nth-row (rowset-rows d) i))))))) (a (old-ok? d)))
+    (let* ((d (random-set x)) (rows (rowset-rows d)) (i (f/pick (f/next-rand (fx+ x 77)) (len rows)))
+           (room (fx- 480000 (seed-left (nth i rows)))) (a (old-ok? d)))
       (if (or (fx< room 2) (eq a (old-ok? (grown d i room))))
-        (edges (fx+ x 1) (fx- n 1) moving? acc)
+        (edges (fx+ x 1) (fx- n 1) acc)
         (let ((e (flip d i 0 room a)))
           (check-sizes d i (list e (fx+ e 1) (fx- e 1) (fx+ e 2) (fx+ e 150) (fx- e 150) (fx+ e 1200) (fx- e 1200) (fx- e 3000)))
-          (edges (fx+ x 1) (fx- n 1) moving? (fx+ acc 1)))))))
-
-;; Element i of rows.
-(def- nth-row ((rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))) (i i64)) -> (pair i64 (pair i64 (pair i64 (pair i64 i64))))
-  (if (fx<= i 0) (car rows) (nth-row (cdr rows) (fx- i 1))))
+          (edges (fx+ x 1) (fx- n 1) (fx+ acc 1)))))))
 
 ;; Request of a third device that writes row pk of table tid at time ms: 0 a delete, 1 the values l and w, 2 a new left
 ;; value only (all of the row by row granularity).
 (def- third-wire ((tid i64) (pk i64) (what i64) (l str) (w str) (ms i64)) -> str
-  (let* ((g (gran-of tid))
-         (row (cond
-                ((fx= what 0) (dead-row g pk ms))
-                ((or (fx= what 1) (fx= g 2)) (live-row g pk l ms w ms))
-                (t (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version 10 4) (rg/LiveAlive))
-                                                    (put (map) 2 (rg/make-cellreg (version ms 5) (rg/CellValVal (dbt/DbText l))))))))))
-    (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr 1 77 (schema-fp) 5 1) (list (sy/ReqPush tid (list row)))))
-      ((res/Ok wire) wire)
-      ((res/Err _) (error "write does not encode")))))
+  (let ((g (gran-of tid)))
+    (push-wire (schema-fp) tid
+      (cond
+        ((fx= what 0) (dead-row g pk ms))
+        ((or (fx= what 1) (fx= g 2)) (live-row g pk l ms w ms))
+        (t (alive pk 10 (put (map) 2 (f/text-reg ms 5 l))))))))
+
+;; One write at half round trip `at`: side 1 is written before a request arrives, side 0 before an answer does.
+(def- write-now ((at i64) (wire str)) -> Write (make-write at (if (fx= (fxmod at 2) 0) 1 0) wire))
 
 ;; n random writes to rows of the data set (or new ones), on either side, in one of the first `points` half round trips.
-(def- random-writes ((rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))) (n i64) (points i64) (x i64)) -> (list Write)
+(def- random-writes ((rows (list Seed)) (n i64) (points i64) (x i64)) -> (list Write)
   (if (fx<= n 0)
     nil
-    (let* ((y (next-rand x)) (z (next-rand y)) (w (next-rand z)) (v (next-rand w)) (e (nth-row rows (pick y (len rows))))
-           (at (pick z points)) (pk (if (fx< (pick w 6) 1) (fx+ 500 (pick v 20)) (car (cdr e))))
-           (l (text-of (if (fx< (pick v 3) 1) 20 (car (cdr (cdr (cdr e))))) v)))
-      ;; Side 1 is written before a request arrives, side 0 before an answer does.
-      (cons (make-write at (if (fx= (fxmod at 2) 0) 1 0)
-                        (third-wire (car e) pk (pick (next-rand v) 3) l (if (fx< (pick v 7) 3) l "w") (fx+ 950 (pick w 900))))
+    (let* ((y (f/next-rand x)) (z (f/next-rand y)) (w (f/next-rand z)) (v (f/next-rand w)) (e (nth (f/pick y (len rows)) rows))
+           (pk (if (fx< (f/pick w 6) 1) (fx+ 500 (f/pick v 20)) (seed-pk e)))
+           (l (f/text-of (if (fx< (f/pick v 3) 1) 20 (seed-left e)) v)))
+      (cons (write-now (f/pick z points)
+                       (third-wire (seed-tid e) pk (f/pick (f/next-rand v) 3) l (if (fx< (f/pick v 7) 3) l "w")
+                                   (fx+ 950 (f/pick w 900))))
             (random-writes rows (fx- n 1) points v)))))
 
-;; Data set d with these writes.
-(def- with-writes ((d RowSet) (ws (list Write)) (name str)) -> RowSet
-  (make-rowset (rowset-rows d) (rowset-page d) (cat (rowset-name d) name) ws))
+;; Data set d with 1 to n random writes in one of 2 to m + 1 half round trips.
+(def- moving ((d RowSet) (y i64) (n i64) (m i64)) -> RowSet
+  (with-writes d (random-writes (rowset-rows d) (fx+ 1 (f/pick y n)) (fx+ 2 (f/pick (f/next-rand y) m)) y) " moving"))
 
 ;; check-set for seeds x.. (n of them), each with one to six random writes; returns how many first passes succeed.
 (def- moving-sets ((x i64) (n i64) (acc i64)) -> i64
-  (if (fx<= n 0)
-    acc
-    (let* ((d (random-set x)) (y (next-rand (fx+ 91 (fx* x 31)))))
-      (moving-sets (fx+ x 1) (fx- n 1)
-                   (fx+ acc (check-set (with-writes d (random-writes (rowset-rows d) (fx+ 1 (pick y 6)) (fx+ 2 (pick (next-rand y) 14)) y) " moving")))))))
+  (if (fx<= n 0) acc
+    (moving-sets (fx+ x 1) (fx- n 1) (fx+ acc (check-set (moving (random-set x) (f/next-rand (fx+ 91 (fx* x 31))) 6 14))))))
 
 ;; check-link for seeds x.. (n of them), some with writes of a third device: every second or third answer is lost and the
 ;; pass resumed, or every connection breaks after two to four round trips. Returns how many two old sides finish.
 (def- linked-sets ((x i64) (n i64) (acc i64)) -> i64
   (if (fx<= n 0)
     acc
-    (let* ((d0 (random-set x)) (y (next-rand (fx+ 17 (fx* x 53)))) (z (next-rand y)) (k (pick z 5))
-           (d (if (fx< (pick y 3) 1) (with-writes d0 (random-writes (rowset-rows d0) (fx+ 1 (pick y 4)) (fx+ 2 (pick z 10)) y) " moving") d0)))
+    (let* ((d0 (random-set x)) (y (f/next-rand (fx+ 17 (fx* x 53)))) (k (f/pick (f/next-rand y) 5))
+           (d (if (fx< (f/pick y 3) 1) (moving d0 y 4 10) d0)))
       (linked-sets (fx+ x 1) (fx- n 1)
                    (fx+ acc (if (fx< k 2) (check-link d (cat ", loses answer " (str (fx+ k 2))) (make-link (fx+ k 2) 0) 4 t)
                               (check-link d (cat ", breaks after " (str k)) (make-link 0 k) 12 nil)))))))
 
+;; Named data set of table 1 whose rows, in the order of a pass, have these kinds and left and right sizes.
+(def- cases ((name str) (page i64) (cs (list (vec i64)))) -> RowSet
+  (make-rowset (case-rows (f/visit-order 1 (len cs)) cs) page name nil))
+(def- case-rows ((ks (list i64)) (cs (list (vec i64)))) -> (list Seed)
+  (if (null ks) nil
+    (let ((c (car cs))) (cons (make-seed 1 (car ks) (vec-ref c 0) (vec-ref c 1) (vec-ref c 2)) (case-rows (cdr ks) (cdr cs))))))
+
 ;; Connections that break after two round trips: 40 small rows arrive in the first push, and each large row needs a pass
 ;; that gets as far as its push. Lost answers do not change the requests that follow.
 (def- broken-links () -> bool
-  (let* ((small (make-rowset (random-rows 1 40 (vec 0 0 0) 1 20 5) 10000 "40 small rows" nil)) (mine (only-kind (rowset-rows small) 0))
-         (large (lambda ((ks (list i64))) -> RowSet
-                  (make-rowset (cased-rows ks (list (cons 0 (cons 480000 470000)) (cons 0 (cons 480000 470000)) (cons 0 (cons 480000 470000)))) 10000 "large rows" nil))))
-    (and (chk "small rows over a breaking connection" (fx= (check-link (make-rowset mine 10000 "40 small rows" nil) ", breaks after 2" (make-link 0 2) 3 t) 1))
-         (fx>= (check-link (large (visit-order 1 3 nil)) ", loses every other answer" (make-link 2 0) 1 t) 0)
-         (chk "linked sets run" (fx> (linked-sets 1 12 0) 0)))))
-;; rows, all with this kind of difference.
-(def- only-kind ((rows (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))) (kind i64)) -> (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))
-  (if (null rows) nil
-    (let ((e (car rows))) (cons (cons (car e) (cons (car (cdr e)) (cons kind (cdr (cdr (cdr e)))))) (only-kind (cdr rows) kind)))))
+  (let* ((mine (f/map-list (lambda ((r Seed)) -> Seed (make-seed (seed-tid r) (seed-pk r) 0 (seed-left r) (seed-right r)))
+                           (random-rows 1 40 (vec 0 0 0) 1 20 5)))
+         (large (cases "large rows" 10000 (list (vec 0 480000 470000) (vec 0 480000 470000) (vec 0 480000 470000)))))
+    (and (f/want "small rows over a breaking connection" 1
+                 (check-link (make-rowset mine 10000 "40 small rows" nil) ", breaks after 2" (make-link 0 2) 3 t))
+         (fx>= (check-link large ", loses every other answer" (make-link 2 0) 1 t) 0)
+         (f/chk "linked sets run" (fx> (linked-sets 1 12 0) 0)))))
 
-;; check-set for data set d with the write w at every half round trip from at to n.
+;; check-set for data set d with all these writes at every half round trip from at to n.
 (def- every-point ((d RowSet) (at i64) (n i64) (wires (list str))) -> i64
-  (if (fx> at n)
-    0
-    (progn
-      (check-set (with-writes d (writes-at at wires) (cat " at " (str at))))
-      (every-point d (fx+ at 1) n wires))))
-
-;; All wires written at one point.
-(def- writes-at ((at i64) (wires (list str))) -> (list Write)
-  (if (null wires) nil (cons (make-write at (if (fx= (fxmod at 2) 0) 1 0) (car wires)) (writes-at at (cdr wires)))))
-
-;; Rows of table 1 from keys and (kind . (left . right)).
-(def- cased-rows ((ks (list i64)) (cs (list (pair i64 (pair i64 i64))))) -> (list (pair i64 (pair i64 (pair i64 (pair i64 i64)))))
-  (if (or (null ks) (null cs)) nil (cons (cons 1 (cons (car ks) (car cs))) (cased-rows (cdr ks) (cdr cs)))))
+  (if (fx> at n) 0
+    (progn (check-set (with-writes d (f/map-list (lambda ((w str)) -> Write (write-now at w)) wires) (cat " at " (str at))))
+           (every-point d (fx+ at 1) n wires))))
 
 ;; Two cases near the limits in which rows change or settle during the pass. In the first, a third device deletes two
 ;; large rows at any point: once they are deleted at the answering side, pushing them costs it nothing, and only a slice
 ;; that still holds both keeps the two growing joins apart. In the second, pushed rows are acknowledged one answer at a
 ;; time and sent again without effect, which also keeps two growing joins apart.
 (def- moving-cases () -> bool
-  (let* ((k (visit-order 1 4 nil)) (s (visit-order 1 6 nil)) (big (text-of 480000 1))
-         (row (lambda ((pk i64) (kind i64) (n i64) (m i64)) -> (pair i64 (pair i64 (pair i64 (pair i64 i64))))
-                (cons 1 (cons pk (cons kind (cons n m))))))
-         (deletes (list (third-wire 1 (nth-key k 0) 0 "" "" 1500) (third-wire 1 (nth-key k 1) 0 "" "" 1500)))
-         (values (list (third-wire 1 (nth-key k 0) 1 big big 1500) (third-wire 1 (nth-key k 3) 2 big "" 1500)))
-         (d (make-rowset (list (row (nth-key k 0) 0 480000 470000) (row (nth-key k 1) 0 480000 470000)
-                               (row (nth-key k 2) 7 490000 490000) (row (nth-key k 3) 7 490000 490000)) 10000 "rows deleted meanwhile" nil))
-         (one (make-rowset (list (row (nth-key s 0) 0 250000 250000) (row (nth-key s 1) 0 325000 325000) (row (nth-key s 2) 0 325000 325000)
-                                 (row (nth-key s 3) 0 425000 425000) (row (nth-key s 4) 7 455000 440000) (row (nth-key s 5) 7 455000 440000))
-                           1 "one row per answer" nil)))
+  (let* ((ks (f/visit-order 1 4)) (big (f/text-of 480000 1))
+         (wire (lambda ((i i64) (what i64) (l str) (w str)) -> str (third-wire 1 (nth i ks) what l w 1500)))
+         (d (cases "rows deleted meanwhile" 10000
+                   (list (vec 0 480000 470000) (vec 0 480000 470000) (vec 7 490000 490000) (vec 7 490000 490000)))))
     ;; Two old sides give up in the first pass and finish the second. A new requester gets further in the first, and what is
     ;; left is more than an old side can take at once.
-    (check-set (make-rowset (cased-rows (visit-order 1 12 nil)
-                                        (list (cons 0 (cons 340000 0)) (cons 0 (cons 340000 0)) (cons 0 (cons 340000 0)) (cons 6 (cons 480000 480000))
-                                              (cons 6 (cons 270000 270000)) (cons 1 (cons 490000 0)) (cons 1 (cons 485000 0)) (cons 6 (cons 300000 300000))
-                                              (cons 11 (cons 415000 0)) (cons 11 (cons 415000 0)) (cons 11 (cons 415000 0)) (cons 6 (cons 450000 0))))
-                            10000 "stuck after progress" nil))
+    (check-set (cases "stuck after progress" 10000
+                 (list (vec 0 340000 0) (vec 0 340000 0) (vec 0 340000 0) (vec 6 480000 480000) (vec 6 270000 270000)
+                       (vec 1 490000 0) (vec 1 485000 0)
+                       (vec 6 300000 300000) (vec 11 415000 0) (vec 11 415000 0) (vec 11 415000 0) (vec 6 450000 0))))
     ;; A reply that is merged in part, followed by the push of a large row.
-    (check-set (make-rowset (cased-rows (visit-order 1 4 nil)
-                                        (list (cons 1 (cons 300000 300000)) (cons 1 (cons 300000 300000)) (cons 1 (cons 300000 300000))
-                                              (cons 0 (cons 480000 480000)))) 10000 "large push after a part" nil))
-    (every-point d 0 11 deletes)
-    (every-point d 0 11 values)
-    (chk "one row per answer finishes between old sides" (fx= (check-set one) 1))
+    (check-set (cases "large push after a part" 10000
+                      (list (vec 1 300000 300000) (vec 1 300000 300000) (vec 1 300000 300000) (vec 0 480000 480000))))
+    (every-point d 0 11 (list (wire 0 0 "" "") (wire 1 0 "" "")))
+    (every-point d 0 11 (list (wire 0 1 big big) (wire 3 2 big "")))
+    (f/want "one row per answer finishes between old sides" 1
+            (check-set (cases "one row per answer" 1
+                              (list (vec 0 250000 250000) (vec 0 325000 325000) (vec 0 325000 325000) (vec 0 425000 425000)
+                                                           (vec 7 455000 440000) (vec 7 455000 440000)))))
     ;; Two rows whose frame is 11 bytes over the limit, to a side that has none.
-    (check-set (make-rowset (list (cons 2 (cons 1 (cons 0 (cons 480000 470000)))) (cons 2 (cons 2 (cons 0 (cons 480000 404868))))) 10000 "11 bytes over" nil))
+    (check-set (make-rowset (list (make-seed 2 1 0 480000 470000) (make-seed 2 2 0 480000 404868)) 10000 "11 bytes over" nil))
     t))
 
 ;; Small values in all tables.
@@ -520,57 +447,40 @@
 ;; the answer suggests. In the second, newer deletes on the other side make two of the pushed rows no-ops, and each of
 ;; the other two rows grows in the join: together in one slice they would not fit.
 (def- known-sets () -> bool
-  (let* ((row (lambda ((pk i64) (kind i64) (n i64) (m i64)) -> (pair i64 (pair i64 (pair i64 (pair i64 i64))))
-                (cons 1 (cons pk (cons kind (cons n m))))))
-         (large (visit-order 1 5 nil)) (four (visit-order 1 4 nil)))
-    (and (fx= (check-set (make-rowset (list (row (nth-key large 0) 1 500000 0) (row (nth-key large 1) 1 500000 0)
-                                            (row (nth-key large 2) 1 500000 0) (row (nth-key large 3) 4 400000 0)
-                                            (row (nth-key large 4) 6 450000 450000)) 10000 "stored less than sent" nil)) 1)
-         (fx= (check-set (make-rowset (list (row (nth-key four 0) 6 450000 450000) (row (nth-key four 1) 6 450000 450000)
-                                            (row (nth-key four 2) 7 490000 490000) (row (nth-key four 3) 7 490000 490000))
-                                      10000 "two growing joins" nil)) 1))))
+  (and (f/want "stored less than sent" 1
+               (check-set (cases "stored less than sent" 10000
+                                 (list (vec 1 500000 0) (vec 1 500000 0) (vec 1 500000 0) (vec 4 400000 0)
+                                       (vec 6 450000 450000)))))
+       (f/want "two growing joins" 1
+               (check-set (cases "two growing joins" 10000
+                                 (list (vec 6 450000 450000) (vec 6 450000 450000) (vec 7 490000 490000)
+                                       (vec 7 490000 490000)))))))
 
-;; Keys lo..n in the order in which a pass visits them.
-(def- visit-order ((lo i64) (n i64) (acc (list i64))) -> (list i64) (if (fx> lo n) acc (visit-order (fx+ lo 1) n (insert-key lo acc))))
-
-;; Insert pk into keys sorted by mixed key.
-(def- insert-key ((pk i64) (ks (list i64))) -> (list i64)
-  (if (or (null ks) (fx< (rg/mixedkey-cmp (rg/mix-pk pk) (rg/mix-pk (car ks))) 0)) (cons pk ks) (cons (car ks) (insert-key pk (cdr ks)))))
-
-;; Element i of ks.
-(def- nth-key ((ks (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car ks) (nth-key (cdr ks) (fx- i 1))))
+;; Data set without rows and a write of key 519 that only one side of a pair gets.
+(def- lone-write () -> str (third-wire 1 519 1 "extra" "row" 1500))
+(def- finished ((name str) (a Side) (b Side) (ws (list Write))) -> (res/Result Run str)
+  (finish-run (make-rowset nil 256 name ws) (make-run a b t t nil nil nil 1)))
 
 ;; A planted success with a third device key missing must be rejected even though both handles can write.
 (def- completion-check () -> bool
-  (let* ((a (new-side t 1)) (b (new-side t 2))
-         (ws (list (make-write 0 1 (third-wire 1 519 1 "extra" "row" 1500))))
-         (d (make-rowset nil 256 "third device key" ws))
-         (b1 (written b ws 0 1)))
-    (chk "completed pass with a missing third device key"
-         (match (finish-run d (make-run a b1 t t nil nil nil 1))
-           ((res/Err _) t)
-           ((res/Ok _) nil)))))
+  (let ((ws (list (make-write 0 1 (lone-write)))))
+    (f/chk "completed pass with a missing third device key"
+           (res/err-p (finished "third device key" (new-side t 1) (written (new-side t 2) ws 0 1) ws)))))
 
 ;; Appending without flushing leaves a frame unpublished while allowing the next frame to be appended.
 (def- pending-completion ((a-new? bool)) -> bool
-  (let* ((a (new-side a-new? 1)) (b (new-side (not a-new?) 2))
-         (w (step a 0 (third-wire 1 519 1 "extra" "row" 1500) 4500 10))
-         (lsn (item-int (cdr w) 3))
-         (append-result (call (car w) (pr/OP-PERSISTED) (mvl (vec (pr/MvInt lsn)))))
-         (pending (car append-result))
-         (d (make-rowset nil 256 "pending frame" nil)))
-    (and (chk "fixture appends a frame without publishing it"
-              (and (ok-p (cdr w)) (fx> lsn 0) (ok-p (cdr append-result))
-                   (same-row-p pending b 1 519)))
-         (chk "a pending frame prevents mixed-version completion"
-              (match (finish-run d (make-run pending b t t nil nil nil 1))
-                ((res/Ok r) (not (run-done r)))
-                ((res/Err _) nil))))))
+  (let* ((b (new-side (not a-new?) 2)) (w (step (new-side a-new? 1) 0 (lone-write) 4500 10)) (lsn (f/item-int (cdr w) 3))
+         (r (call (car w) (pr/OP-PERSISTED) (f/mvl (vec (pr/MvInt lsn))))))
+    (and (f/chk "fixture appends a frame without publishing it"
+                (and (f/ok-p (cdr w)) (fx> lsn 0) (f/ok-p (cdr r)) (same-row-p (car r) b 1 519)))
+         (f/chk "a pending frame prevents mixed-version completion"
+                (match (finished "pending frame" (car r) b nil) ((res/Ok r1) (not (run-done r1))) ((res/Err _) nil))))))
 
 ;; Run every check; both outcomes of two old sides must occur among the random sets.
 (def main () -> i64
   (let* ((n 24) (ok (random-sets 1 n 0)))
-    (if (and (completion-check) (pending-completion t) (pending-completion nil) (fx= (check-set (small-set)) 1) (chk "both known sets finish between old sides" (known-sets)) (moving-cases) (broken-links)
-             (chk "moving sets run" (fx> (moving-sets 1 16 0) 0))
-             (chk "these sets sit on a limit" (fx= (fx+ (edges 50012 1 nil 0) (fx+ (edges 50028 1 nil 0) (edges 50037 1 nil 0))) 3)) (chk "some first passes fail between old sides, and some do not" (and (fx> ok 2) (fx< ok (fx- n 2)))))
+    (if (and (completion-check) (pending-completion t) (pending-completion nil) (f/want "small values" 1 (check-set (small-set)))
+             (known-sets) (moving-cases) (broken-links) (f/chk "moving sets run" (fx> (moving-sets 1 16 0) 0))
+             (f/want "these sets sit on a limit" 3 (fx+ (edges 50012 1 0) (fx+ (edges 50028 1 0) (edges 50037 1 0))))
+             (f/chk "some first passes fail between old sides, and some do not" (and (fx> ok 2) (fx< ok (fx- n 2)))))
       0 1)))
