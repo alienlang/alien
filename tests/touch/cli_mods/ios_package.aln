@@ -35,21 +35,55 @@
           ((s/ends-with (car xs) ".c") (cons (cat "ext/touch/" (car xs)) (manifest-c-srcs (cdr xs))))
           (t (manifest-c-srcs (cdr xs)))))
 
-  ;; Bind the public declarations as an outside C client and write raw symbol addresses to out.
-  (def- ios-consumer ((header str) (reload bool)) -> str
-    (cat header
-         "void ios_pkg_refs(uint64_t *out) {\n"
-         "    int (*load)(AmIosHost *, const uint8_t *, size_t) = am_ios_host_load_bytecode;\n"
-         "    int (*invoke)(AmApp *, AmCodeSlot *, AmExecCtx *, uint16_t, const AmVal *, uint32_t, AmVal *) = am_vm_invoke;\n"
-         "    out[0] = (uint64_t)(uintptr_t)load;\n"
-         "    out[1] = (uint64_t)(uintptr_t)invoke;\n"
-         (if reload
-           (cat "    int (*reload_fn)(AmIosHost *, const uint8_t *, size_t, const uint8_t *, size_t) = am_ios_host_hot_reload_diff;\n"
-                "    out[2] = (uint64_t)(uintptr_t)reload_fn;\n") "")
-         "}\n"))
+  ;; Clang arguments that print each declaration with "_" in its name, imported modules included. That takes
+  ;; in every am_* entry and the C integer types.
+  (def- ios-ast-args () -> (list str)
+    (list "-fsyntax-only" "-Xclang" "-ast-dump-all" "-Xclang" "-ast-dump-filter" "-Xclang" "_"))
 
-  ;; The same public header is tested by textual inclusion and module import.
-  (def- ios-header () -> str "#include \"am_ios_reconciler.h\"\n")
+  ;; Types of the visible declarations of `name` in a Clang AST dump, for a node `kind`. A type is the text
+  ;; between the quotes, as linkage or storage words may follow. A declaration that its module does not
+  ;; export is marked hidden before the name, and a client cannot use it.
+  (def- ios-types ((lines (list str)) (kind str) (name str) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let* ((l (car lines)) (key (cat " " name " '")) (i (string-find l key 0))
+             (a (+ i (len key))) (b (if (< i 0) -1 (string-find l "'" a))))
+        (ios-types (cdr lines) kind name
+                   (if (and (>= i 0) (s/contains l kind) (not (s/contains (sub l 0 (+ i 1)) " hidden ")))
+                     (cons (if (< b 0) (cat "unclosed type in: " l) (sub l a b)) acc) acc)))))
+
+  ;; Empty when `name` is declared once with exactly the type `want`, else a line that shows both.
+  (def- ios-sig-diff ((lines (list str)) (name str) (want str)) -> str
+    (let ((got (ios-types lines "FunctionDecl " name nil)))
+      (if (equal got (list want)) ""
+        (cat name "\n  want: " want "\n  got:  " (if (null got) "no visible declaration" (s/join-nonempty got "\n        ")) "\n"))))
+
+  ;; Name the C types that a client needs to call the entries but cannot see. A module that stops
+  ;; re-exporting its imports hides them while the entries stay visible.
+  (def- ios-hidden-types ((lines (list str)) (names (list str))) -> str
+    (if (null names) ""
+      (cat (if (null (ios-types lines "TypedefDecl " (car names) nil))
+             (cat (car names) "\n  want: a visible typedef\n  got:  none\n") "")
+           (ios-hidden-types lines (cdr names)))))
+
+  ;; The two public entries have exactly their published types. Reload has its own, or no trace at all.
+  ;; Empty when all of that holds, else what differs.
+  (def- ios-decls-diff ((ast str) (reload bool)) -> str
+    (let ((lines (s/split-lines ast)))
+      (cat (ios-hidden-types lines (list "size_t" "uint8_t" "uint16_t" "uint32_t"))
+           (ios-sig-diff lines "am_ios_host_load_bytecode" "int (AmIosHost *, const uint8_t *, size_t)")
+           (ios-sig-diff lines "am_vm_invoke"
+                         "int (AmApp *, AmCodeSlot *, AmExecCtx *, uint16_t, const AmVal *, uint32_t, AmVal *)")
+           (cond (reload (ios-sig-diff lines "am_ios_host_hot_reload_diff"
+                                       "int (AmIosHost *, const uint8_t *, size_t, const uint8_t *, size_t)"))
+                 ((s/contains ast "am_ios_host_hot_reload_diff")
+                  "am_ios_host_hot_reload_diff\n  want: no trace\n  got:  a name in the AST dump\n")
+                 (t "")))))
+
+  ;; Clang's own result, or a failure that lists the declarations that differ when Clang accepts the client.
+  (def- ios-decls-result ((r (tuple i64 str str)) (reload bool)) -> (tuple i64 str str)
+    (let ((diff (if (= (at r 0) 0) (ios-decls-diff (at r 1) reload) "")))
+      (if (equal diff "") (vec (at r 0) "" (at r 2))
+        (vec 1 "" (cat "public declarations differ from the published types:\n" diff (at r 2))))))
 
   ;; Link an AMBC consumer from the repository manifest's own C sources and its Release define, so
   ;; dropping a source from the manifest breaks this check rather than only a user's Xcode build.
@@ -63,8 +97,14 @@
                (driver (cat dir "/driver.o"))
                (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))
                (base (list cc "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios"))
-               (built (sh/exec-cmd (append base defs (list "-Wall" "-Wextra" "-Werror" "-x" "c" "-c" "-" "-o" consumer))
-                                   (ios-consumer (ios-header) nil)))
+               (hdr (ios-decls-result
+                      (sh/exec-cmd (append base defs (ios-ast-args)
+                                           (list "-Wall" "-Wextra" "-Werror" "-include" "am_ios_reconciler.h" "-x" "c" "-")) "")
+                      nil))
+               (built (if (= (at hdr 0) 0)
+                        (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-extern-c" "--target" (dbm-host-alien-target)
+                                           "-O2" "--file" "tests/touch/cli_mods/ios_pkg_refs.als" "--out-obj" consumer) "")
+                        hdr))
                (drv (if (= (at built 0) 0)
                       (sh/exec-cmd (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
                                          "--caps" "ffi,io" "-O2" "--file" "tests/touch/cli_mods/ios_pkg_driver.aln"
@@ -117,28 +157,25 @@
           (result "iOS public header compiles under GCC with and without __has_feature" plain
                   (and guarded (= (at plain 0) 0)))))))
 
-  ;; A hidden declaration must be absent, not just unusable. Compile the same client without
-  ;; the reload reference first in those modes so an unrelated header failure cannot pass.
-  (def- ios-reload-check ((argv (list str)) (header str) (label str) (visible bool)) -> i64 (!io !exec)
-    (let* ((base (if visible (vec 0 "" "") (sh/exec-cmd argv (ios-consumer header nil))))
-           (r (if (= (at base 0) 0) (sh/exec-cmd argv (ios-consumer header t)) base)))
-      (result (cat "iOS " label) r
-              (and (= (at base 0) 0)
-                   (if visible (= (at r 0) 0)
-                     (and (not (= (at r 0) 0))
-                          (s/contains (at r 2) "error: use of undeclared identifier 'am_ios_host_hot_reload_diff'")))))))
+  ;; A hidden declaration must be absent, not just unusable. The other two entries must be there in
+  ;; every mode, so an unrelated header failure cannot pass.
+  (def- ios-reload-check ((argv (list str)) (client str) (label str) (visible bool)) -> i64 (!io !exec)
+    (let ((r (ios-decls-result (sh/exec-cmd argv client) visible)))
+      (result (cat "iOS " label) r (= (at r 0) 0))))
 
   ;; Release state belongs to the module, not to -fmodules. A textual include keeps its own state.
   (def- ios-module-state-check ((out str)) -> i64 (!io !fs-ro !exec)
     (let ((cc (sh/which "clang")))
       (if (null cc)
         (progn (print "[SKIP] CLI iOS module state: clang not found") 0)
-        (let* ((base (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fmodules" "-fsyntax-only"
-                           (cat "-fmodules-cache-path=" out "/ios_modules") "-Iext/touch/core" "-Iext/touch/ios"))
+        (let* ((base (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fmodules"
+                                   (cat "-fmodules-cache-path=" out "/ios_modules") "-Iext/touch/core" "-Iext/touch/ios")
+                             (ios-ast-args)))
                (module-base (append base (list "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
                                                "-fmodule-map-file=ext/touch/ios/include/module.modulemap")))
+               ;; Objective-C on purpose: only an @import shows what an Xcode client of the module sees.
                (imp "@import AlienTouchUIKit;\n"))
-          (+ (ios-reload-check (append base (list "-x" "c" "-DDEBUG=0" "-")) (ios-header) "textual DEBUG=0 exposes reload" t)
+          (+ (ios-reload-check (append base (list "-include" "am_ios_reconciler.h" "-x" "c" "-DDEBUG=0" "-")) "" "textual DEBUG=0 exposes reload" t)
              (ios-reload-check (append module-base (list "-DDEBUG=0" "-")) imp "module DEBUG=0 hides reload" nil)
              (ios-reload-check (append module-base (list "-DDEBUG=1" "-")) imp "module DEBUG=1 exposes reload" t)
              (ios-reload-check (append module-base (list "-DDEBUG=" "-")) imp "module empty DEBUG hides reload" nil))))))
