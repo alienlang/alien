@@ -1,0 +1,88 @@
+;;; tests/game/bench_g4/faults_mods/scan_proc.aln -- Planted process fixtures and watchdog scan checks.
+
+(module bench_g4.faults_mods.scan_proc
+  (export ids-of check-scan)
+  (import games_bench_host :as host)
+  (import result :as res)
+  (import result_io :as rio)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList chk has-text pass shell swap-all work))
+
+  ;; Write one process of a planted /proc: pid, parent, group, session and start time, a program name with every
+  ;; separator, state, flags, and the content of environ and limits unless empty.
+  (def- plant-proc ((dir str) (ids str) (state str) (flags str) (env str) (limit str)) -> bool (!fs !fs-ro)
+    (let* ((w (ids-of ids 0 nil)) (own (sh/path-join dir (car w))))
+      (sys-mkdir own)
+      (write-file (cat own "/stat")
+        (cat (car w) " (a) S 1 (\n) " state " " (nth 1 w) " " (nth 2 w) " " (nth 3 w) " 0 -1 " flags
+             " 0 0 0 0 0 0 0 0 20 0 1 0 " (nth 4 w) " 0 0\n"))
+      (if (not (equal env "")) (write-file (cat own "/environ") (swap-all env "|" (sub (bytes-u32 0) 0 1) 0)))
+      (if (not (equal limit ""))
+        (write-file (cat own "/limits") (cat "Max file locks            " limit "   unlimited\n")))
+      t))
+
+  ;; Words of s, which single spaces separate, from pos.
+  (def ids-of ((s str) (pos i64) (acc StrList)) -> StrList
+    (let ((end (string-find s " " pos)))
+      (if (fx< end 0) (reverse (cons (sub s pos (len s)) acc)) (ids-of s (fx+ end 1) (cons (sub s pos end) acc)))))
+
+  ;; Plant n unrelated processes from pid 20000 and a chain of n from pid 30000 in which each is the child of the next and
+  ;; the last one is a child of 3000.
+  (def- plant-crowd ((dir str) (i i64) (n i64)) -> bool (!fs !fs-ro)
+    (if (fx= i n)
+      t
+      (let* ((one (str (fx+ 20000 i))) (two (fx+ 30000 i)) (pid (str two)))
+        (plant-proc dir (cat one " 1 " one " " one " 300") "S" "0" "" "")
+        (plant-proc dir (cat pid " " (if (fx= (fx+ i 1) n) "3000" (str (fx+ two 1))) " " pid " " pid " 300")
+                    "S" "0" "" "")
+        (plant-crowd dir (fx+ i 1) n))))
+
+  ;; Number and sum of the pids below 20000 and from 20000 on.
+  (def- tally ((ps (list host/Proc)) (few i64) (few-sum i64) (many i64) (many-sum i64)) -> str
+    (if (null ps)
+      (cat (str few) " " (str few-sum) " " (str many) " " (str many-sum))
+      (let ((pid (host/proc-pid (car ps))))
+        (if (fx< pid 20000)
+          (tally (cdr ps) (fx+ few 1) (fx+ few-sum pid) many many-sum)
+          (tally (cdr ps) few few-sum (fx+ many 1) (fx+ many-sum pid))))))
+
+  ;; One scan of the planted /proc for run 777777 whose child is 2000, started at 200.
+  (def- scan ((dir str)) -> str (!fs-ro !try)
+    (let ((found (host/find-run dir "777777" (cons 2000 200))))
+      (cat (tally (host/found-procs found) 0 0 0 0) (if (host/found-nested found) " nested" ""))))
+
+  ;; The scan finds marked processes, the session of the last child and all descendants, but no older, foreign or ended
+  ;; process, no kernel thread and nothing of a nested watchdog. It takes linear time, and fails without a /proc.
+  (def check-scan ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+    (let ((dir (work c "proc")) (mark "A=1|ALIEN_GAMES_BENCH_RUN=777777|B=2|"))
+      (sys-mkdir dir)
+      (plant-proc dir "900 1 900 900 100" "S" "0" "" "")
+      (shell "ln -s 900 \"$1/self\"; : >\"$1/uptime\"" (list dir))
+      (plant-proc dir "2001 1 2000 2000 200" "R" "0" "" "0")
+      (plant-proc dir "2002 2001 2002 2002 201" "S" "0" "" "")
+      (plant-proc dir "2003 1 2002 2002 202" "S" "0" "" "")
+      (plant-proc dir "3000 1 3000 3000 250" "S" "0" "" "777777")
+      (plant-proc dir "3001 3000 3001 3001 251" "S" "0" "" "")
+      (plant-proc dir "3100 1 3100 3100 250" "T" "0" (cat "ALIEN_GAMES_BENCH_RUN=777777|") "")
+      (plant-proc dir "4000 900 4000 4000 260" "S" "0" "ALIEN_GAMES_BENCH_OUTER=777777|" "777777")
+      (plant-proc dir "4001 4000 4000 4000 261" "S" "0" "" "")
+      (plant-proc dir "5000 1 5000 5000 99" "S" "0" mark "777777")
+      (plant-proc dir "5001 2 0 0 250" "S" "2129984" mark "777777")
+      (plant-proc dir "5002 1 5002 5002 250" "Z" "0" mark "777777")
+      (plant-proc dir "5003 1 5003 5003 250" "S" "0" "XALIEN_GAMES_BENCH_RUN=777777|ALIEN_GAMES_BENCH_RUN=7777770|"
+                  "7777770")
+      (plant-proc dir "5004 900 900 900 250" "S" "0" "" "")
+      (plant-crowd dir 0 3000)
+      (let* ((start (sys-time-ns)) (first (scan dir)) (ms (/ (- (sys-time-ns) start) 1000000))
+             (_later (plant-proc dir "2000 1 2000 2000 900" "S" "0" "" ""))
+             (reused (scan dir))
+             (none (rio/try-result (lambda () -> str (scan (work c "no-proc")))))
+             (_self (sys-unlink (cat dir "/self")))
+             (blind (rio/try-result (lambda () -> str (scan dir)))))
+        (and (chk (equal first "6 15107 3000 94498500 nested") (cat "scan of 6,000 processes: " first))
+             (chk (< ms 5000) (cat "scan of 6,000 processes took " (str ms) " ms"))
+             (chk (equal reused "3 9101 3000 94498500 nested")
+                  (cat "scan after the pid of the child was reused: " reused))
+             (chk (match none ((res/Err e) (has-text e "cannot list ")) (_ nil)) "a missing /proc looks empty")
+             (chk (match blind ((res/Err e) (has-text e "cannot read ")) (_ nil)) "an unreadable /proc looks empty")
+             (pass "the process scan finds the run and nothing else among 6,000 processes, and never fails silently"))))))

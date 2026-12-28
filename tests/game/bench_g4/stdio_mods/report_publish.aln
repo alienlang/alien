@@ -1,0 +1,41 @@
+;;; tests/game/bench_g4/stdio_mods/report_publish.aln -- Atomic report publication under file size limits.
+
+(module bench_g4.stdio_mods.report_publish
+  (export check-publish-limits)
+  (import bench_g4.support :only (Ctx build chk has-text work))
+  (import bench_g4.stdio_mods.limits :only (run-redir pubprobe-source))
+
+  ;; Build pubprobe as pub-elf and publish its 100 bytes, want100, with file size limits from 0 to 101: the report is whole or
+  ;; the old one.
+  (def check-publish-limits ((c Ctx) (pub-elf str) (want100 str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((pub-src (work c "pubprobe.aln"))
+           (p-0 (work c "pub0.json"))
+           (p-99 (work c "pub99.json"))
+           (p-100 (work c "pub100.json"))
+           (p-101 (work c "pub101.json"))
+           (_pub-prep (progn (write-file pub-src (pubprobe-source))
+                             (write-file p-0 "old") (write-file p-99 "old")
+                             (write-file p-100 "old") (write-file p-101 "old")))
+           (pub-built (build c pub-src (list "--out-elf" pub-elf)))
+           (r-p0 (run-redir c "prlimit --fsize=0 \"$1\" \"$2\"" (list pub-elf p-0)))
+           (r-p99 (run-redir c "prlimit --fsize=99 \"$1\" \"$2\"" (list pub-elf p-99)))
+           (r-p100 (run-redir c "prlimit --fsize=100 \"$1\" \"$2\"" (list pub-elf p-100)))
+           (r-p101 (run-redir c "prlimit --fsize=101 \"$1\" \"$2\"" (list pub-elf p-101))))
+      (and pub-built
+           (chk (fx= (len want100) 100) "pubprobe payload is not 100 bytes")
+           (chk (and (fx= (at r-p0 0) 1) (equal (at r-p0 1) "")
+                     (has-text (at r-p0 2) "[FAIL] pubprobe: ")
+                     (has-text (at r-p0 2) "exceeds RLIMIT_FSIZE")
+                     (equal (read-file p-0) "old"))
+                (cat "publish under RLIMIT_FSIZE=0: rc=" (str (at r-p0 0)) " " (at r-p0 1) (at r-p0 2)))
+           (chk (and (fx= (at r-p99 0) 1) (equal (at r-p99 1) "")
+                     (has-text (at r-p99 2) "[FAIL] pubprobe: ")
+                     (has-text (at r-p99 2) "exceeds RLIMIT_FSIZE")
+                     (equal (read-file p-99) "old"))
+                (cat "publish under RLIMIT_FSIZE=99: rc=" (str (at r-p99 0)) " " (at r-p99 1) (at r-p99 2)))
+           (chk (and (fx= (at r-p100 0) 0) (equal (at r-p100 1) "") (equal (at r-p100 2) "")
+                     (equal (read-file p-100) want100))
+                (cat "publish under RLIMIT_FSIZE=100: rc=" (str (at r-p100 0)) " " (at r-p100 1) (at r-p100 2)))
+           (chk (and (fx= (at r-p101 0) 0) (equal (at r-p101 1) "") (equal (at r-p101 2) "")
+                     (equal (read-file p-101) want100))
+                (cat "publish under RLIMIT_FSIZE=101: rc=" (str (at r-p101 0)) " " (at r-p101 1) (at r-p101 2)))))))

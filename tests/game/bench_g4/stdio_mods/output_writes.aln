@@ -1,0 +1,59 @@
+;;; tests/game/bench_g4/stdio_mods/output_writes.aln -- Broken stdout and capped report output checks.
+
+(module bench_g4.stdio_mods.output_writes
+  (export check-broken-stdout check-capped-report)
+  (import bench_g4.support :only (Ctx chk ctx-elf fake has-text shell swap work))
+  (import bench_g4.checkout :only (clean-p expect-fail))
+  (import bench_g4.stdio_mods.limits :only (run-redir))
+
+  ;; A report on /dev/full, a closed pipe and a closed descriptor must fail.
+  (def check-broken-stdout ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((elf (ctx-elf c))
+           (fifo (work c "epipe.fifo"))
+           (r-full (run-redir c "PATH=\"$1\" \"$2\" --no-write >/dev/full" (list (fake c "bin") elf)))
+           (full-ok (expect-fail c "--no-write >/dev/full" r-full "cannot write to fd 1"))
+           (r-epipe (run-redir c (cat "rm -f \"$3\" && mkfifo \"$3\"; (exec <\"$3\"; exit 0) & rp=$!; "
+                                      "exec 3>\"$3\"; wait \"$rp\"; PATH=\"$1\" \"$2\" --no-write >&3; rc=$?; "
+                                      "exec 3>&-; rm -f \"$3\"; exit \"$rc\"")
+                               (list (fake c "bin") elf fifo)))
+           (epipe-ok (expect-fail c "--no-write EPIPE" r-epipe "cannot write to fd 1"))
+           (r-ebadf (run-redir c "PATH=\"$1\" \"$2\" --no-write 1>&-" (list (fake c "bin") elf)))
+           (ebadf-ok (expect-fail c "--no-write closed stdout" r-ebadf "cannot stat fd 1")))
+      (and full-ok epipe-ok ebadf-ok)))
+
+  ;; Reports and published files under a file size limit must fail without a partial write. Leaves report as "old".
+  (def check-capped-report ((c Ctx) (report str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((elf (ctx-elf c))
+           (o-trunc (work c "trunc.out"))
+           (o-app (work c "app.out"))
+           (o-wapp (work c "wapp.out"))
+           (alien-path (fake c "build/alien"))
+           (node-path (fake c "bin/node"))
+           (saved-alien (read-file alien-path))
+           (saved-node (read-file node-path))
+           (_quiet-tools
+             (progn
+               (write-file alien-path (swap saved-alien ">>\"$ROOT/log\"" ">/dev/null"))
+               (write-file node-path (swap saved-node ">>\"$ROOT/log\"" ">/dev/null"))))
+           (r-trunc (run-redir c "prlimit --fsize=800 env PATH=\"$1\" \"$2\" --no-write >\"$3\""
+                               (list (fake c "bin") elf o-trunc)))
+           (r-report (run-redir c "prlimit --fsize=960 env PATH=\"$1\" \"$2\" >/dev/null" (list (fake c "bin") elf)))
+           (_restore-tools (progn (write-file alien-path saved-alien) (write-file node-path saved-node)))
+           (trunc-ok (and (expect-fail c "--no-write > under RLIMIT_FSIZE" r-trunc "exceeds RLIMIT_FSIZE")
+                          (chk (equal (read-file o-trunc) "") "> under RLIMIT_FSIZE wrote partial stdout")))
+           (report-ok (expect-fail c "write mode >/dev/null under RLIMIT_FSIZE=960" r-report "exceeds RLIMIT_FSIZE"))
+           (_pad1 (shell "head -c 7500 /dev/zero | tr '\\000' 'x' >\"$1\"" (list o-app)))
+           (r-app (run-redir c "prlimit --fsize=8000 env PATH=\"$1\" \"$2\" --no-write >>\"$3\""
+                             (list (fake c "bin") elf o-app)))
+           (app-ok (and (expect-fail c "--no-write >> under RLIMIT_FSIZE" r-app "exceeds RLIMIT_FSIZE")
+                        (chk (fx= (len (read-file o-app)) 7500) ">> under RLIMIT_FSIZE modified target file")))
+           (_pad2 (shell "head -c 7500 /dev/zero | tr '\\000' 'x' >\"$1\"" (list o-wapp)))
+           (r-wapp (run-redir c "prlimit --fsize=8000 env PATH=\"$1\" \"$2\" >>\"$3\"" (list (fake c "bin") elf o-wapp)))
+           (wapp-ok (and (chk (and (fx= (at r-wapp 0) 1) (has-text (at r-wapp 2) "exceeds RLIMIT_FSIZE"))
+                              (cat "write mode >> under RLIMIT_FSIZE: rc=" (str (at r-wapp 0)) " " (at r-wapp 2)))
+                         (chk (fx= (len (read-file o-wapp)) 7500) "write mode >> modified stdout file")
+                         (chk (has-text (read-file report) "\"schema\": \"alien_games_g4_v1\"")
+                              "write mode >> did not preserve published results_g4.json")
+                         (clean-p c "write mode >> under RLIMIT_FSIZE")
+                         (write-file report "old"))))
+      (and trunc-ok report-ok app-ok wapp-ok))))

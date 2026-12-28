@@ -1239,6 +1239,15 @@
       "tests/media/webp_vp8_enc/modes_mods/i4_builders.aln"
       "tests/media/webp_vp8_enc/modes_mods/i4_checks.aln"
       "tests/media/webp_vp8_enc/modes_mods/i4_scan.aln"
+      "tests/game/bench_g4/bridge_mods/oracle_records.aln"
+      "tests/game/bench_g4/bridge_mods/oracle_source.aln"
+      "tests/game/bench_g4/faults_mods/replaced_scratch.aln"
+      "tests/game/bench_g4/faults_mods/scan_proc.aln"
+      "tests/game/bench_g4/stdio_mods/output_writes.aln"
+      "tests/game/bench_g4/stdio_mods/report_publish.aln"
+      "tests/game/gles3_draw_mods/transcript_draw.aln"
+      "tests/game/gles3_draw_mods/transcript_ffi.aln"
+      "tests/game/gles3_draw_mods/transcript_init.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

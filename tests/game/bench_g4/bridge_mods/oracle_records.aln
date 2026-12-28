@@ -1,0 +1,43 @@
+;;; tests/game/bench_g4/bridge_mods/oracle_records.aln -- Compare Alien report records with the former program.
+
+(module bench_g4.bridge_mods.oracle_records
+  (export check-oracle)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx chk ctx-node need pass))
+  (import bench_g4.bridge_mods.oracle_source :only (oracle-source))
+  (import bench_g4_core :as core)
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+
+  ;; Items of a JSON array.
+  (def- items ((v js/Json)) -> (list js/Json) (match v ((js/JArr xs) xs) (_ (error "not an array"))))
+
+  ;; Number and text of a JSON value.
+  (def- number ((v js/Json)) -> f64 (match v ((js/JNum x) x) (_ (error "not a number"))))
+
+  ;; Extract the text of a JSON value.
+  (def- text-of ((v js/Json)) -> str (match v ((js/JStr s) s) (_ (error "not a text"))))
+
+  ;; Numbers of JSON values.
+  (def- numbers ((vs (list js/Json)) (acc (list f64))) -> (list f64)
+    (if (null vs) (reverse acc) (numbers (cdr vs) (cons (number (car vs)) acc))))
+
+  ;; Compare both records of each case with those of the former program.
+  (def- cases-equal ((cases (list js/Json)) (n i64)) -> bool !io
+    (if (null cases)
+      (chk (fx= n 700) (cat "oracle printed " (str n) " cases"))
+      (let* ((c (items (car cases)))
+             (o (need (core/parse-observation (f64->int (number (car c))) (text-of (nth 1 c)))))
+             (live (js/pretty (core/live-json o)))
+             (compiled (js/pretty (core/compile-json "-O2" (numbers (items (nth 3 c)) nil) (ck/make-size 5000.0 200.0)))))
+        (and (chk (equal live (text-of (nth 2 c))) (cat "G4B record differs: got " live ", want " (text-of (nth 2 c))))
+             (chk (equal compiled (text-of (nth 4 c)))
+                  (cat "G4A record differs: got " compiled ", want " (text-of (nth 4 c))))
+             (cases-equal (cdr cases) (fx+ n 1))))))
+
+  ;; Records of random observations.
+  (def check-oracle ((c Ctx)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 120 nil (list (ctx-node c) "-e" (oracle-source)) "")))
+      (and (chk (fx= (at r 0) 0) (cat "oracle: " (at r 2)))
+           (cases-equal (items (need (js/decode (at r 1)))) 0)
+           (pass "700 random observations give the records of the former program")))))

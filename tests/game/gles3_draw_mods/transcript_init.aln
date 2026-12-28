@@ -1,0 +1,62 @@
+;;; tests/game/gles3_draw_mods/transcript_init.aln -- Setup, teardown, and failure-unwind transcript checks.
+
+(module gles3_draw_mods.transcript_init
+  (export verify-gl-init)
+  (import gles3_draw_mods.recorder :only (wd wd! chk gl-record-matches))
+  (import gles3_draw_mods.transcript_ffi)
+
+  ;; Create, fill, compile and query one shader. A failed query also deletes it.
+  (def- shader-events ((id i64) (ok bool)) -> (list i64)
+    (append (list (byte "n" 0) id (byte "S" 0) id 1 0 1 (byte "k" 0) id (byte "s" 0) id 35713)
+            (if ok nil (list (byte "x" 0) id))))
+
+  ;; Attach both shaders, link, delete the shaders and query the program.
+  (def- link-events () -> (list i64)
+    (list (byte "N" 0) (byte "a" 0) 7 35633 (byte "a" 0) 7 35632 (byte "l" 0) 7
+          (byte "x" 0) 35633 (byte "x" 0) 35632 (byte "p" 0) 7 35714))
+
+  ;; Look up three uniforms, then set up the VAO, the stream buffer and both packed attributes.
+  (def- setup-events () -> (list i64)
+    (list (byte "u" 0) 7 1 (byte "u" 0) 7 2 (byte "u" 0) 7 3 (byte "G" 0) 1 (byte "g" 0) 1
+          (byte "A" 0) 8 (byte "B" 0) 34962 9 (byte "T" 0) 34962 1376256 0 35040
+          (byte "e" 0) 0 (byte "v" 0) 0 3 5126 0 28 0 (byte "e" 0) 1 (byte "v" 0) 1 4 5126 0 28 12 (byte "A" 0) 0))
+
+  ;; Record one GL setup and the teardown after it. fail picks the setup call that fails, or 0.
+  (def- check-gl-init ((rec int) (fail i64) (want (list i64)) (name str)) -> i64 (!io !ffi)
+    (let* ((ren (c-calloc 1 (c-gl-size)))
+           (_ (wd! rec 0 0))
+           (_ (wd! (c-state) 72 fail))
+           (_ (ffi-write-ptr (c-state) 56 rec))
+           (rc (c-gl-init ren))
+           (used (wd rec 0))
+           (made (gl-record-matches (ffi-ptr-add rec 16) want 0 used))
+           (_ (wd! rec 0 0))
+           (_ (c-gl-destroy ren))
+           (_ (c-gl-destroy ren))
+           (freed (gl-record-matches (ffi-ptr-add rec 16)
+                                     (if (fx= fail 0) (list (byte "b" 0) 1 9 (byte "d" 0) 1 8 (byte "X" 0) 7) nil)
+                                     0 (wd rec 0))))
+      (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
+      (wd! (c-state) 72 0)
+      (c-free ren)
+      (chk (and (fx= rc (if (fx= fail 0) 0 -1)) (fx<= used 128) made freed) (cat "GLES3 setup transcript: " name))))
+
+  ;; Check the successful setup and the unwind after each of the six calls that can fail.
+  (def verify-gl-init () -> i64 (!io !ffi)
+    (let ((rec (c-calloc 131 8))
+          (vs (shader-events 35633 t))
+          (fs (shader-events 35632 t))
+          (del-vs (list (byte "x" 0) 35633))
+          (del-fs (list (byte "x" 0) 35632)))
+      (if (= rec 0)
+        (chk nil "GLES3 setup recorder allocation")
+        (let* ((ok (check-gl-init rec 0 (append vs (append fs (append (link-events) (setup-events)))) "success"))
+               (vc (check-gl-init rec 35633 (append (shader-events 35633 nil) (append fs del-fs)) "vertex compile"))
+               (fc (check-gl-init rec 35632 (append vs (append (shader-events 35632 nil) del-vs)) "fragment compile"))
+               (vn (check-gl-init rec -35633 (append (list (byte "n" 0) 35633) (append fs del-fs)) "vertex create"))
+               (fn (check-gl-init rec -35632 (append vs (append (list (byte "n" 0) 35632) del-vs)) "fragment create"))
+               (pn (check-gl-init rec -7 (append vs (append fs (append (list (byte "N" 0)) (append del-vs del-fs))))
+                                  "program create"))
+               (pl (check-gl-init rec 7 (append vs (append fs (append (link-events) (list (byte "X" 0) 7)))) "program link")))
+          (c-free rec)
+          (fx+ (fx+ ok (fx+ vc fc)) (fx+ (fx+ vn fn) (fx+ pn pl))))))))

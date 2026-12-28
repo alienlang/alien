@@ -2,139 +2,17 @@
 
 (module gles3_draw_mods.transcript_checks
   (export verify-gl-draw check-no-draw verify-empty-viewports verify-gl-init)
+  (import gles3_draw_mods.transcript_draw :as draw)
+  (import gles3_draw_mods.transcript_init :as init)
 
-  (import gles3_draw_mods.recorder :only (wd wd! chk gl-record-matches))
+  ;; Compare the recorded calls for each draw-pass plan.
+  (def verify-gl-draw ((glh int)) -> i64 (!io !ffi) (draw/verify-gl-draw glh))
 
-  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
-  (extern-c c-free "free" ((p c-ptr)) -> void)
-  (extern-c c-state "jni_test_state" () -> c-ptr)
-  (extern-c c-gl-size "ag_gles3_struct_size" () -> u64)
-  (extern-c c-gl-init "ag_gles3_init_gl" ((ren c-ptr)) -> i32)
-  (extern-c c-gl-draw "ag_gles3_draw_gl" ((ren c-ptr) (w i32) (h i32)) -> void)
-  (extern-c c-gl-destroy "ag_gles3_destroy_gl" ((ren c-ptr)) -> void)
+  ;; Require the given viewport dimensions to produce no GL calls.
+  (def check-no-draw ((ren int) (w i64) (h i64) (name str)) -> i64 (!io !ffi) (draw/check-no-draw ren w h name))
 
-  ;; Depth state, light position/color/enabled, vertex upload, draw, and depth cleanup.
-  (def- gl-depth-events () -> (list i64)
-    (list (byte "+" 0) 2929 (byte "M" 0) 1 (byte "F" 0) 515 (byte "-" 0) 3042
-          (byte "2" 0) 1 1048576000 3204448256 (byte "3" 0) 2 1056964608 1048576000 1065353216
-          (byte "1" 0) 3 1065353216 (byte "U" 0) 34962 0 308 0 (byte "D" 0) 4 0 11 (byte "-" 0) 2929))
+  ;; Check the zero and negative viewport dimensions.
+  (def verify-empty-viewports ((ren int)) -> i64 (!io !ffi) (draw/verify-empty-viewports ren))
 
-  ;; Alpha and additive share state setup but differ in blend, source range, and draw count.
-  (def- gl-blend-events ((dst i64) (offset i64) (bytes i64) (count i64)) -> (list i64)
-    (list (byte "-" 0) 2929 (byte "+" 0) 3042 (byte "f" 0) 770 dst (byte "1" 0) 3 0
-          (byte "U" 0) 34962 0 bytes offset (byte "D" 0) 4 0 count))
-
-  ;; Drive the Android draw loop with synthetic vertex counts and compare all its calls.
-  (def- check-gl-draw ((glh int) (rec int) (depth i64) (alpha i64) (add i64)
-                       (passes (list i64)) (name str)) -> i64 (!io !ffi)
-    (ffi-write-i32 glh 36 depth)
-    (ffi-write-i32 glh 40 alpha)
-    (ffi-write-i32 glh 44 add)
-    (wd! rec 0 0)
-    (ffi-write-ptr (c-state) 56 rec)
-    (let (;; Viewport, clear color/depth/mask, shader, VAO and buffer binding.
-          (setup (list (byte "V" 0) 0 0 360 560 (byte "C" 0) 1048576000 1056964608 1065353216 1065353216
-                       (byte "Z" 0) 1065353216 (byte "c" 0) 16640
-                       (byte "P" 0) 7 (byte "A" 0) 8 (byte "B" 0) 34962 9)))
-      (c-gl-draw glh 360 560)
-      (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
-      (let* ((n (wd rec 0))
-             (ok (and (fx<= n 128)
-                      (gl-record-matches (ffi-ptr-add rec 16) (append setup (append passes (list (byte "A" 0) 0))) 0 n))))
-        (chk ok (cat "GLES3 draw transcript: " name)))))
-
-  ;; Check all passes together, skipped passes, and no drawing on empty or invalid plans.
-  (def verify-gl-draw ((glh int)) -> i64 (!io !ffi)
-    (ffi-write-i32 glh 0 1048576000)  (ffi-write-i32 glh 4 3204448256)
-    (ffi-write-i32 glh 8 1056964608)  (ffi-write-i32 glh 12 1048576000)
-    (ffi-write-i32 glh 16 1065353216) (ffi-write-i32 glh 20 1065353216)
-    (ffi-write-i32 glh 24 1048576000) (ffi-write-i32 glh 28 1056964608)
-    (ffi-write-i32 glh 32 1065353216)
-    (let ((rec (c-calloc 131 8))
-          (depth (gl-depth-events))
-          (alpha (gl-blend-events 771 1376256 616 22))
-          (add (gl-blend-events 1 2752512 924 33)))
-      (if (= rec 0)
-        (chk nil "GLES3 recorder allocation")
-        (let* ((_ (ffi-write-ptr rec 8 (ffi-read-ptr glh 56)))
-               (all (check-gl-draw glh rec 11 22 33 (append depth (append alpha add)) "all passes"))
-               (skip (check-gl-draw glh rec 11 0 33 (append depth add) "skip alpha"))
-               (only (check-gl-draw glh rec 0 22 0 alpha "alpha only"))
-               (empty (check-gl-draw glh rec 0 0 0 nil "empty plan"))
-               (invalid (check-gl-draw glh rec 11 22 49153 nil "oversized additive pass")))
-          (c-free rec)
-          (fx+ (fx+ all skip) (fx+ only (fx+ empty invalid)))))))
-
-  ;; Require a draw of w x h to make no GL call at all.
-  (def check-no-draw ((ren int) (w i64) (h i64) (name str)) -> i64 (!io !ffi)
-    (let ((rec (c-calloc 131 8)))
-      (if (= rec 0)
-        (chk nil "GLES3 recorder allocation")
-        (progn
-          (ffi-write-ptr (c-state) 56 rec)
-          (c-gl-draw ren w h)
-          (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
-          (let ((used (wd rec 0)))
-            (c-free rec)
-            (chk (fx= used 0) (cat "GLES3 calls for " name)))))))
-
-  ;; Check a zero and a negative size on each axis.
-  (def verify-empty-viewports ((ren int)) -> i64 (!io !ffi)
-    (fx+ (fx+ (check-no-draw ren 0 560 "an empty viewport: width 0") (check-no-draw ren -1 560 "an empty viewport: width -1"))
-         (fx+ (check-no-draw ren 360 0 "an empty viewport: height 0") (check-no-draw ren 360 -1 "an empty viewport: height -1"))))
-
-  ;; Create, fill, compile and query one shader. A failed query also deletes it.
-  (def- shader-events ((id i64) (ok bool)) -> (list i64)
-    (append (list (byte "n" 0) id (byte "S" 0) id 1 0 1 (byte "k" 0) id (byte "s" 0) id 35713)
-            (if ok nil (list (byte "x" 0) id))))
-
-  ;; Attach both shaders, link, delete the shaders and query the program.
-  (def- link-events () -> (list i64)
-    (list (byte "N" 0) (byte "a" 0) 7 35633 (byte "a" 0) 7 35632 (byte "l" 0) 7
-          (byte "x" 0) 35633 (byte "x" 0) 35632 (byte "p" 0) 7 35714))
-
-  ;; Look up three uniforms, then set up the VAO, the stream buffer and both packed attributes.
-  (def- setup-events () -> (list i64)
-    (list (byte "u" 0) 7 1 (byte "u" 0) 7 2 (byte "u" 0) 7 3 (byte "G" 0) 1 (byte "g" 0) 1
-          (byte "A" 0) 8 (byte "B" 0) 34962 9 (byte "T" 0) 34962 1376256 0 35040
-          (byte "e" 0) 0 (byte "v" 0) 0 3 5126 0 28 0 (byte "e" 0) 1 (byte "v" 0) 1 4 5126 0 28 12 (byte "A" 0) 0))
-
-  ;; Record one GL setup and the teardown after it. fail picks the setup call that fails, or 0.
-  (def- check-gl-init ((rec int) (fail i64) (want (list i64)) (name str)) -> i64 (!io !ffi)
-    (let* ((ren (c-calloc 1 (c-gl-size)))
-           (_ (wd! rec 0 0))
-           (_ (wd! (c-state) 72 fail))
-           (_ (ffi-write-ptr (c-state) 56 rec))
-           (rc (c-gl-init ren))
-           (used (wd rec 0))
-           (made (gl-record-matches (ffi-ptr-add rec 16) want 0 used))
-           (_ (wd! rec 0 0))
-           (_ (c-gl-destroy ren))
-           (_ (c-gl-destroy ren))
-           (freed (gl-record-matches (ffi-ptr-add rec 16)
-                                     (if (fx= fail 0) (list (byte "b" 0) 1 9 (byte "d" 0) 1 8 (byte "X" 0) 7) nil)
-                                     0 (wd rec 0))))
-      (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
-      (wd! (c-state) 72 0)
-      (c-free ren)
-      (chk (and (fx= rc (if (fx= fail 0) 0 -1)) (fx<= used 128) made freed) (cat "GLES3 setup transcript: " name))))
-
-  ;; Check the successful setup and the unwind after each of the six calls that can fail.
-  (def verify-gl-init () -> i64 (!io !ffi)
-    (let ((rec (c-calloc 131 8))
-          (vs (shader-events 35633 t))
-          (fs (shader-events 35632 t))
-          (del-vs (list (byte "x" 0) 35633))
-          (del-fs (list (byte "x" 0) 35632)))
-      (if (= rec 0)
-        (chk nil "GLES3 setup recorder allocation")
-        (let* ((ok (check-gl-init rec 0 (append vs (append fs (append (link-events) (setup-events)))) "success"))
-               (vc (check-gl-init rec 35633 (append (shader-events 35633 nil) (append fs del-fs)) "vertex compile"))
-               (fc (check-gl-init rec 35632 (append vs (append (shader-events 35632 nil) del-vs)) "fragment compile"))
-               (vn (check-gl-init rec -35633 (append (list (byte "n" 0) 35633) (append fs del-fs)) "vertex create"))
-               (fn (check-gl-init rec -35632 (append vs (append (list (byte "n" 0) 35632) del-vs)) "fragment create"))
-               (pn (check-gl-init rec -7 (append vs (append fs (append (list (byte "N" 0)) (append del-vs del-fs))))
-                                  "program create"))
-               (pl (check-gl-init rec 7 (append vs (append fs (append (link-events) (list (byte "X" 0) 7)))) "program link")))
-          (c-free rec)
-          (fx+ (fx+ ok (fx+ vc fc)) (fx+ (fx+ vn fn) (fx+ pn pl))))))))
+  ;; Compare the recorded calls for setup and cleanup.
+  (def verify-gl-init () -> i64 (!io !ffi) (init/verify-gl-init)))
