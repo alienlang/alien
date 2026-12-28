@@ -2692,6 +2692,14 @@
 (def xa-air-ra-arena-audit-tests (tx64 ta64)
   (and (xa-air-rart-audit-mir-cases) (xa-air-rart-audit-air-cases tx64 ta64)))
 
+;; True when a slot that one copy reads as a vector and another writes as a scalar is read first, also inside a cycle, and
+;; each move keeps the width of its value.
+(def- xa-air-ra-bs-parcopy-mixed (tmp-reg)
+  (and (equal (xa-air-ra-resolve-parcopy (xa-air-rart-pc ((raw 4) (raw 1)) ((simd 2) (simd 4))) tmp-reg)
+              '((mov (simd-tmp2) (simd-slot 4)) (mov (simd-slot 2) (simd-tmp2)) (mov (simd-tmp2) (raw-slot 1)) (mov (raw-slot 4) (simd-tmp2))))
+       (equal (xa-air-ra-resolve-parcopy (xa-air-rart-pc ((raw 4) (raw 2)) ((simd 2) (simd 4))) tmp-reg)
+              '((mov (simd-tmp) (simd-slot 4)) (mov (simd-tmp2) (raw-slot 2)) (mov (raw-slot 4) (simd-tmp2)) (mov (simd-slot 2) (simd-tmp))))))
+
 ;; Bench-suite group 1: hardened parallel-copy resolution (cycles, slot swaps, SIMD/FP partitioning, rejected
 ;; inputs); returns the six pass flags `(pc1 pc2 pc3 simd-fp tmp-err dup-err)`.
 (def- xa-air-ra-bs-parcopy ()
@@ -2709,7 +2717,8 @@
                 (xa-air-ra-sim-parcopy-check-p (xa-air-rart-pc ((simd 0) "d0") ("d0" "d1") ("d1" "d0")) "x16")
                 (xa-air-ra-sim-parcopy-check-p (xa-air-rart-pc ("d0" (raw 0)) ((raw 0) (raw 1))) "x16")
                 (equal (xa-air-ra-resolve-parcopy (xa-air-rart-pc ((simd 0) "xmm0") ("xmm0" "xmm1")) "r11")
-                       '((mov (simd-slot 0) "xmm0") (mov "xmm0" "xmm1")))))
+                       '((mov (simd-slot 0) "xmm0") (mov "xmm0" "xmm1")))
+                (xa-air-ra-bs-parcopy-mixed "r11") (xa-air-ra-bs-parcopy-mixed "x16")))
          (pc-err-tmp (eq (car (xa-air-ra-resolve-parcopy (xa-air-rart-pc ("rax" "r11")) "r11")) 'err))
          (pc-err-dup (eq (car (xa-air-ra-resolve-parcopy (xa-air-rart-pc ("rax" "rbx") ("rax" "rcx")) "r11")) 'err)))
     (list pc1 pc2 pc3 pc-a64-simd-fp-ok pc-err-tmp pc-err-dup)))

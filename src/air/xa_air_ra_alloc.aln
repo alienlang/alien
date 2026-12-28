@@ -52,6 +52,29 @@
     (let ((p (car copies)))
       (xa-air-ra-parcopy-filter-self (cdr copies) (if (equal (car p) (cdr p)) acc (cons p acc))))))
 
+;; Adds the index of every `simd-slot` in `copies` to `m`.
+(def- xa-air-ra-parcopy-simd-idx (copies m)
+  (if (null copies) m
+    (let* ((p (car copies)) (d (car p)) (s (cdr p)) (m1 (if (and (pairp d) (eq (car d) 'simd-slot)) (put m (nth 1 d) t) m)))
+      (xa-air-ra-parcopy-simd-idx (cdr copies) (if (and (pairp s) (eq (car s) 'simd-slot)) (put m1 (nth 1 s) t) m1)))))
+;; Location `loc` renamed from slot tag `from` to `to` when key `2 * index + k` is in `m`.
+(def- xa-air-ra-parcopy-retag (loc from to k m)
+  (if (and (pairp loc) (eq (car loc) from) (has m (fx+ (fx* 2 (nth 1 loc)) k))) (list to (nth 1 loc)) loc))
+;; Keys `2 * index + k` of the raw slots of `copies` whose index is in `m`: `k` is 1 for a destination, 0 for a source.
+(def- xa-air-ra-parcopy-alias-keys (copies m acc)
+  (if (null copies) acc
+    (let* ((p (car copies)) (d (car p)) (s (cdr p)) (a1 (if (and (pairp d) (eq (car d) 'raw-slot) (has m (nth 1 d))) (put acc (fx+ (fx* 2 (nth 1 d)) 1) t) acc)))
+      (xa-air-ra-parcopy-alias-keys (cdr copies) m (if (and (pairp s) (eq (car s) 'raw-slot) (has m (nth 1 s))) (put a1 (fx* 2 (nth 1 s)) t) a1)))))
+;; Retag every location of pairs `ps` through `xa-air-ra-parcopy-retag`.
+(def- xa-air-ra-parcopy-alias (ps ks acc)
+  (if (null ps) (reverse acc)
+    (xa-air-ra-parcopy-alias (cdr ps) ks (cons (cons (xa-air-ra-parcopy-retag (car (car ps)) 'raw-slot 'simd-slot 1 ks) (xa-air-ra-parcopy-retag (cdr (car ps)) 'raw-slot 'simd-slot 0 ks)) acc))))
+;; Give the scheduled moves `ms` the names, and so the widths, that their slots had in the copies.
+(def- xa-air-ra-parcopy-unalias (ms ks acc)
+  (if (null ms) (reverse acc)
+    (let ((m (car ms)))
+      (xa-air-ra-parcopy-unalias (cdr ms) ks (cons (list 'mov (xa-air-ra-parcopy-retag (nth 1 m) 'simd-slot 'raw-slot 1 ks) (xa-air-ra-parcopy-retag (nth 2 m) 'simd-slot 'raw-slot 0 ks)) acc)))))
+
 ;; Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 ;; names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 ;; first character so general-purpose register names cost one test).
@@ -234,7 +257,15 @@
 ;; `fpo`, a frame fact of a function without SIMD values (nil: none), is `(list fp-reg)`: scalar FP slot-to-slot copies
 ;; then move through `r11` and FP cycles break through `fp-reg` (the free FP scratch `xmm15`) or `r11`, never through a
 ;; frame slot.
+;; A spill slot can hold a vector for one value and a scalar for another, so one edge may read it as `(simd-slot k)` and
+;; write it as `(raw-slot k)`. The scheduler compares names, so such slots get one name first and their own back after.
 (def xa-air-ra-resolve-parcopy-fp (copies tmp-reg fpo)
+  (let* ((m (xa-air-ra-parcopy-simd-idx copies (map))) (ks (if (fx= (map-len m) 0) m (xa-air-ra-parcopy-alias-keys copies m (map)))))
+    (if (fx= (map-len ks) 0) (xa-air-ra-parcopy-solve copies tmp-reg fpo)
+      (let ((r (xa-air-ra-parcopy-solve (xa-air-ra-parcopy-alias copies ks nil) tmp-reg fpo)))
+        (if (and (pairp r) (eq (car r) 'err)) r (xa-air-ra-parcopy-unalias r ks nil))))))
+;; xa-air-ra-resolve-parcopy-fp for copies that name each slot in one way.
+(def- xa-air-ra-parcopy-solve (copies tmp-reg fpo)
   (let ((verr (if (xa-air-ra-len-le-p copies 8)
                 (xa-air-ra-parcopy-validate-l copies tmp-reg nil)
                 (xa-air-ra-parcopy-validate copies tmp-reg (map)))))

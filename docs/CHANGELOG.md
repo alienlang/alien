@@ -64,6 +64,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - A database that no longer opens is not repaired. Keep a copy of all its files, and of the keys if it is sealed. Restore a
     backup or sync into a new database, and check that nothing is missing before you delete the damaged one: the last local
     changes may exist nowhere else, also when sync is set up.
+- **Vector and scalar spill slots on one loop edge:** a loop that carried a 128-bit vector and a scalar across a call could
+  overwrite one with the other when both moved between the same stack slots, at every optimization level. Edge copies now
+  treat the 8-byte and 16-byte views of a slot as one location.
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.
 
