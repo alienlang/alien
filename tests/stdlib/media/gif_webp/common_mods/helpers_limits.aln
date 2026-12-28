@@ -1,0 +1,16 @@
+;;; tests/stdlib/media/gif_webp/common_mods/helpers_limits.aln -- Exact-buffer and peak-memory limit helpers.
+
+(module gif_webp.common_mods.helpers_limits
+  (export exact-sb-pair-empty? peak-mem-ok?)
+  (import image_codec :as c)
+  (import webp_encode :as we)
+  (import webp_encode_huff :as weh)
+
+  ;; Checks that both emit-op-exact-sb and emit-alpha-exact-sb fail closed with "" on an invalid tuple.
+  (def exact-sb-pair-empty? ((bw weh/BitW) (h i32-vec) (off i64) (tok i32-vec) (n i64) (gc weh/GroupCodes) (cap i64)) -> bool
+    (and (equal (weh/emit-op-exact-sb bw h off tok n gc cap) "")
+         (equal (weh/emit-alpha-exact-sb bw h off tok n gc cap) "")))
+
+  ;; Forwards to we/peak-mem-ok? for macro-generated peak-memory boundary tables.
+  (def peak-mem-ok? ((w i64) (h i64) (n i64) (b i64) (a i64) (p i64) (m i64) (lim c/CodecLimits)) -> bool
+    (we/peak-mem-ok? w h n b a p m lim)))

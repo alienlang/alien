@@ -1,0 +1,57 @@
+;;; tests/stdlib/media/media_stdlib_helpers_mods/bytes.aln -- Big-endian and little-endian byte builders, padding and RIFF chunks.
+
+(module media_stdlib_helpers_mods.bytes
+  (export push-be16 push-be32 push-be16s pad4 rep-str bytes-of fill-bytes le32 chunk)
+
+  ;; Appends big-endian u16 to affine strbuf.
+  (def push-be16 ((sb !strbuf) (v i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s1 (fxand v 255))))
+
+  ;; Appends big-endian u32 to affine strbuf.
+  (def push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Appends each value of xs as a big-endian u16 (masked to 16 bits).
+  (def push-be16s ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-be16s (push-be16 sb (fxand (car xs) 65535)) (cdr xs))))
+
+  ;; Zero-pads s to a multiple of 4 bytes.
+  (def pad4 ((s str)) -> str
+    (let ((r (fxand (len s) 3)))
+      (cond ((fx= r 0) s) ((fx= r 1) (cat s (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))
+            ((fx= r 2) (cat s (cat (bytes-byte 0) (bytes-byte 0)))) (t (cat s (bytes-byte 0))))))
+
+  ;; Repeats s k times by halving (O(n) total copying, O(log k) stack).
+  (def rep-str ((s str) (k i64)) -> str
+    (cond
+      ((fx<= k 0) "")
+      ((fx= (fxand k 1) 1) (cat s (rep-str s (fx- k 1))))
+      (t (let ((h (rep-str s (fxshr k 1)))) (cat h h)))))
+
+  ;; A byte string from byte values (each masked to 8 bits).
+  (def bytes-of ((xs (list i64))) -> str
+    (bytes-loop xs (strbuf-new (len xs))))
+
+  ;; Appends each byte of xs.
+  (def- bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bytes-loop (cdr xs) (strbuf-push-byte! sb (fxand (car xs) 255)))))
+
+  ;; k copies of byte b.
+  (def fill-bytes ((k i64) (b i64)) -> str
+    (fill-loop k b (strbuf-new (if (fx> k 0) k 0))))
+
+  ;; Appends k bytes b.
+  (def- fill-loop ((k i64) (b i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (fill-loop (fx- k 1) b (strbuf-push-byte! sb b))))
+
+  ;; Little-endian u32.
+  (def le32 ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+
+  ;; A RIFF chunk: id, little-endian size, body and the pad byte of an odd-sized body.
+  (def chunk ((id str) (body str)) -> str
+    (cat id (le32 (len body)) body (if (fx= (fxand (len body) 1) 1) (bytes-of (list 0)) ""))))

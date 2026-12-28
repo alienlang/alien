@@ -1,0 +1,27 @@
+;;; tests/stdlib/media/gif_webp/oracles_gif.aln -- GIF compositor digest and animated encoder fixtures for the external oracle.
+
+(module gif_webp.oracles_gif
+  (export gif-oracle gif-encoded-fixture gif-encoded-trans-fixture)
+  (import result :as res)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import crypto :as crypto)
+  (import gif_webp.common :only (hex ok rgba))
+  (import gif_webp.bmp_gif :only (add-gif-frame gif-delta-source))
+
+  ;; Returns the same digest, count and loop metadata as the independent Go gif.DecodeAll compositor.
+  (def gif-oracle ((data str)) -> str
+    (match (gif/gif-decode-fold data (c/codec-default-limits) "" add-gif-frame)
+      ((res/Err e) (cat "FAIL: " e))
+      ((res/Ok ans) (cat (crypto/sha256-hex (car ans)) " " (str (fxshr (len (car ans)) 5)) " " (str (cdr ans))))))
+
+  ;; Emits an animated test fixture for the live Go encoder cross-check.
+  (def gif-encoded-fixture () -> str
+    (let ((a (gif-delta-source -1)) (b (gif-delta-source 9)))
+      (ok (gif/gif-encode-anim (list a b b) (list 7 11 13) 5))))
+
+  ;; Emits a transparent dithered animated fixture for the live Go encoder cross-check.
+  (def gif-encoded-trans-fixture () -> str
+    (let ((a (rgba 3 1 (hex "ff0000ff0000000000ff00ff")))
+          (b (rgba 3 1 (hex "000000000000ffff00000000"))))
+      (ok (gif/gif-encode-anim-opts (list a b) (list 4 8) 0 t (c/codec-default-limits))))))

@@ -2,122 +2,40 @@
 ;;; The checks live by topic under tests/stdlib/media/gif_webp/. This file keeps the public oracle and
 ;;; allocation entry points that callers invoke with --call, and it runs the suite in the original order.
 
-(import result :as res)
-(import image :as img)
-(import image_codec :as c)
-(import gif :as gif)
-(import webp_lossless :as webp)
-(import crypto :as crypto)
-(import gif_webp.common :only (first-fail hex ok rgba))
-(import gif_webp.bmp_gif :only (add-gif-frame bmp-direct bmp-indexed gif-delta gif-delta-source gif-disposals
-          gif-interlaced gif-transparent netpbm-cases))
-(import gif_webp.vp8l_cases :only (chunked-encoders palette-source vp8l-cache-and-2d vp8l-color-transform
-          vp8l-predictors vp8l-r5-roundtrips vp8l-roundtrips vp8l-w7-regressions))
-(import gif_webp.vp8l_encoder :only (vp8l-w9-encoder-tests))
-(import gif_webp.vp8l_w4b :only (alloc-case collide-512 photo-256 seq1-batch seq1-err-ok? vp8l-w4b-d-regressions))
-(import gif_webp.gif_regressions :only (gif-disposal2-transparent-bg gif-fold-entropy-budget
-          gif-lzw-cap-and-quant-o1-stack gif-lzw-eoi-and-trailing gif-lzw-out-of-range-indices
-          gif-m3b-enc-quant-regressions gif-many-frames-stack-safe gif-simd-trans-and-lzw-u8 gif-transparent-bg-mode))
-(import gif_webp.vp8l_fast_anim :only (vp8l-m2g-p0-fast-regressions vp8l-m2h-anim-and-fast-regressions))
-(import gif_webp.webp_anim :only (vp8l-m2j-anim-regressions))
-(import gif_webp.webp_parallel :only (vp8l-distance-tables webp-par-batch-and-anim-parity
-          webp-par-errors-bombs-and-nested webp-par-tight-budgets-and-mutants))
+(import gif_webp.oracles_gif :as go)
+(import gif_webp.oracles_webp :as wo)
+(import gif_webp.allocations :as a)
+(import gif_webp.suite :as s)
 
-;; Returns the same digest, count and loop metadata as the independent Go gif.DecodeAll compositor.
-(def gif-oracle ((data str)) -> str
-  (match (gif/gif-decode-fold data (c/codec-default-limits) "" add-gif-frame)
-    ((res/Err e) (cat "FAIL: " e))
-    ((res/Ok ans) (cat (crypto/sha256-hex (car ans)) " " (str (fxshr (len (car ans)) 5)) " " (str (cdr ans))))))
-
-;; Emits an animated test fixture for the live Go encoder cross-check.
-(def gif-encoded-fixture () -> str
-  (let ((a (gif-delta-source -1)) (b (gif-delta-source 9)))
-    (ok (gif/gif-encode-anim (list a b b) (list 7 11 13) 5))))
-
-;; Emits a transparent dithered animated fixture for the live Go encoder cross-check.
-(def gif-encoded-trans-fixture () -> str
-  (let ((a (rgba 3 1 (hex "ff0000ff0000000000ff00ff")))
-        (b (rgba 3 1 (hex "000000000000ffff00000000"))))
-    (ok (gif/gif-encode-anim-opts (list a b) (list 4 8) 0 t (c/codec-default-limits)))))
-
-;; Hashes straight RGBA pixels so independent fixture and target runs can compare byte for byte.
-(def webp-oracle ((data str)) -> str
-  (match (webp/webp-lossless-decode data)
-    ((res/Err e) (cat "FAIL: " e))
-    ((res/Ok im) (crypto/sha256-hex (c/u8-string (img/image-bytes im))))))
-
-;; Emits a palette-bundled VP8L fixture with nonzero color beneath zero alpha.
-(def webp-encoded-fixture () -> str
-  (ok (webp/webp-lossless-encode (rgba 37 11 (palette-source 4 0 407 (strbuf-new 1628))))))
-
-;; Exposes deterministic encoder/reference fixtures to the external oracle runner.
-(def webp-test-bytes ((n i64) (pal bool)) -> str
-  (ok (webp/webp-lossless-encode-opts (rgba 37 11 (palette-source n 0 407 (strbuf-new 1628))) pal (c/codec-default-limits))))
-
-;; Hashes the pre-encoding straight RGBA bytes for the external oracle.
-(def webp-test-digest ((n i64)) -> str
-  (crypto/sha256-hex (palette-source n 0 407 (strbuf-new 1628))))
-
-;; Allocation cases (each run in its own process under --gc-stats; a control is the same image refused by the
-;; preflight at max-work 1): encode-palette at mw = 5n, the palette-abort Branch-B handoff (run-validated) at mw = 5n,
-;; and encode-branch-b's color-cache rewrite at a budget inside its rem3 window (tests/run_pkg_test.aln bounds each).
-(def webp-alloc-ctl-pal () -> str (alloc-case (collide-512 nil) 2 t 1))
-
-(def webp-alloc-pal () -> str (alloc-case (collide-512 nil) 2 t 1310720))
-
-(def webp-alloc-ctl-abort () -> str (alloc-case (collide-512 t) 1 t 1))
-
-(def webp-alloc-abort () -> str (alloc-case (collide-512 t) 1 t 1310720))
-
-(def webp-alloc-ctl-cc () -> str (alloc-case (photo-256) 3 nil 1))
-
-(def webp-alloc-cc () -> str (alloc-case (photo-256) 3 nil 1895207))
-
-;; Single-thread batch-decode allocation guard for threads 1, 0, and -7 (checked by tests/run_pkg_test.aln).
-(def webp-alloc-ctl-seq1 () -> str
-  (if (fx= (vec-len (seq1-batch)) 64) "WEBP_ALLOC_CASE_OK" "WEBP_ALLOC_CASE_BAD_CTL"))
-
-(def webp-alloc-seq1 () -> str
-  (let ((xs (seq1-batch)))
-    (if (and (seq1-err-ok? xs 1) (seq1-err-ok? xs 0) (seq1-err-ok? xs -7))
-      "WEBP_ALLOC_CASE_OK"
-      "WEBP_ALLOC_CASE_BAD_SEQ1")))
-
-;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
-(def main () -> str
-  (first-fail
-    (let ((w9 (vp8l-w9-encoder-tests)))
-      (if (not (equal w9 "")) (cat "FAIL: Wave 9 VP8L encoder: " w9)
-        (let ((w4b (vp8l-w4b-d-regressions)))
-          (if (not (equal w4b "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " w4b)
-            (first-fail (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture))))
-              ("FAIL: VP8L distance tables" (vp8l-distance-tables))
-              ("FAIL: Wave M2G VP8L Preset-0 fast-path regressions" (vp8l-m2g-p0-fast-regressions))
-              ("FAIL: Wave M2H anim & fast-path regressions" (vp8l-m2h-anim-and-fast-regressions))
-              ("FAIL: Wave M2J animated WebP regressions" (vp8l-m2j-anim-regressions))
-              ("FAIL: WebP parallel batch and anim T1..T16 parity" (webp-par-batch-and-anim-parity))
-              ("FAIL: WebP parallel errors, bombs, and nested pmap-vec" (webp-par-errors-bombs-and-nested))
-              ("FAIL: WebP parallel tight budgets and mutant checks" (webp-par-tight-budgets-and-mutants)))))))
-    ("FAIL: Netpbm P1-P6" (netpbm-cases))
-    ("FAIL: indexed BMP and RLE4/RLE8" (bmp-indexed))
-    ("FAIL: truecolor BMP" (bmp-direct))
-    ("FAIL: GIF interlacing" (gif-interlaced))
-    ("FAIL: GIF 4 disposal methods" (gif-disposals))
-    ("FAIL: GIF89a disposal-2 transparent background" (gif-disposal2-transparent-bg))
-    ("FAIL: GIF web/mobile transparent-bg mode" (gif-transparent-bg-mode))
-    ("FAIL: GIF LZW missing-EOI and trailing codes" (gif-lzw-eoi-and-trailing))
-    ("FAIL: GIF real-LZW entropy fold budget" (gif-fold-entropy-budget))
-    ("FAIL: GIF animation delta" (gif-delta))
-    ("FAIL: GIF transparency" (gif-transparent))
-    ("FAIL: GIF SIMD paint-trans and lzw-decode-u8" (gif-simd-trans-and-lzw-u8))
-    ("FAIL: GIF 4000-frame stack safety" (gif-many-frames-stack-safe))
-    ("FAIL: GIF LZW pixel cap and 256-color quant stack safety" (gif-lzw-cap-and-quant-o1-stack))
-    ("FAIL: GIF LZW out-of-range index validation" (gif-lzw-out-of-range-indices))
-    ("FAIL: GIF Wave M3B encode/quant regressions" (gif-m3b-enc-quant-regressions))
-    ("FAIL: VP8L transform round trips" (vp8l-roundtrips (list 2 4 16 256 257)))
-    ("FAIL: VP8L R5 pixel-stream round trips" (vp8l-r5-roundtrips (list 0 1 2 3)))
-    ("FAIL: VP8L 14 predictors" (vp8l-predictors 0 (list 0 90 110 60 100 92 95 100 105 85 90 110 100 100)))
-    ("FAIL: VP8L color transform" (vp8l-color-transform))
-    ("FAIL: VP8L color cache" (vp8l-cache-and-2d))
-    ("FAIL: chunked image encoders" (chunked-encoders))
-    ("FAIL: Wave 7 VP8L regressions" (vp8l-w7-regressions))))
+;; Forwards the GIF compositor digest and metadata oracle.
+(def gif-oracle ((data str)) -> str (go/gif-oracle data))
+;; Forwards the animated GIF encoder fixture.
+(def gif-encoded-fixture () -> str (go/gif-encoded-fixture))
+;; Forwards the transparent animated GIF encoder fixture.
+(def gif-encoded-trans-fixture () -> str (go/gif-encoded-trans-fixture))
+;; Forwards the straight RGBA WebP digest oracle.
+(def webp-oracle ((data str)) -> str (wo/webp-oracle data))
+;; Forwards the palette-bundled VP8L fixture.
+(def webp-encoded-fixture () -> str (wo/webp-encoded-fixture))
+;; Forwards the external WebP encoder fixture entry point.
+(def webp-test-bytes ((n i64) (pal bool)) -> str (wo/webp-test-bytes n pal))
+;; Forwards the pre-encoding WebP pixel digest.
+(def webp-test-digest ((n i64)) -> str (wo/webp-test-digest n))
+;; Forwards the palette allocation control.
+(def webp-alloc-ctl-pal () -> str (a/webp-alloc-ctl-pal))
+;; Forwards the palette allocation case.
+(def webp-alloc-pal () -> str (a/webp-alloc-pal))
+;; Forwards the palette-abort allocation control.
+(def webp-alloc-ctl-abort () -> str (a/webp-alloc-ctl-abort))
+;; Forwards the palette-abort allocation case.
+(def webp-alloc-abort () -> str (a/webp-alloc-abort))
+;; Forwards the color-cache allocation control.
+(def webp-alloc-ctl-cc () -> str (a/webp-alloc-ctl-cc))
+;; Forwards the color-cache allocation case.
+(def webp-alloc-cc () -> str (a/webp-alloc-cc))
+;; Forwards the single-thread batch allocation control.
+(def webp-alloc-ctl-seq1 () -> str (a/webp-alloc-ctl-seq1))
+;; Forwards the single-thread batch allocation guard.
+(def webp-alloc-seq1 () -> str (a/webp-alloc-seq1))
+;; Forwards the full suite while preserving its original check order.
+(def main () -> str (s/main))

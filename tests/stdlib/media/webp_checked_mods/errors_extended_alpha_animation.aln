@@ -1,0 +1,45 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_extended_alpha_animation.aln -- Checked WebP VP8X alpha animation conformance.
+
+(module webp_checked_mods.errors_extended_alpha_animation
+  (export test-alpha-animation)
+  (import webp_checked_mods.fixtures :only (u8-of mk-chunk mk-riff mk-vp8-pay mk-vp8l-pay mk-vp8x-pay mk-anim-pay
+          mk-anmf val-def))
+
+  ;; Checks the alpha animation VP8X cases in their original order.
+  (def test-alpha-animation () -> bool
+    (let* (
+           ;; Still VP8X(alpha=1) + VP8 without ALPH -> -7; VP8X(alpha=1) + VP8L -> ok
+           (x-alpha1-vp8-no-alph (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                                (mk-chunk "VP8 " (mk-vp8-pay 4 4)))))
+           (x-alpha1-vp8l-ok (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                            (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))
+           ;; Interleaved EXIF or XMP between ALPH and VP8 -> -7 (canonical RFC 9649 s2.7 pairing)
+           (x-alph-exif-vp8 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 24 2 2))
+                                           (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                           (mk-chunk "EXIF" (u8-vec-make 4 0))
+                                           (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+           (x-alph-xmp-vp8 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 20 2 2))
+                                          (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                          (mk-chunk "XMP " (u8-vec-make 4 0))
+                                          (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+           ;; Animated VP8X(alpha=0) + ANMF(ALPH + VP8) -> -7; ANMF(VP8L alpha=1) -> -7
+           (x-anim-a0-alph (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 2 2))
+                                          (mk-chunk "ANIM" (mk-anim-pay))
+                                          (mk-anmf 0 0 2 2 0
+                                                   (list (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                                         (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))))
+           (x-anim-a0-vp8la (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 2 2))
+                                           (mk-chunk "ANIM" (mk-anim-pay))
+                                           (mk-anmf 0 0 2 2 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 2 2 1)))))))
+           ;; Animated VP8X(alpha=1) with opaque frame (no ALPH) -> ok
+           (x-anim-a1-opaque-ok (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 18 2 2))
+                                               (mk-chunk "ANIM" (mk-anim-pay))
+                                               (mk-anmf 0 0 2 2 0 (list (mk-chunk "VP8 " (mk-vp8-pay 2 2))))))))
+      (and
+           (fx= (val-def x-alpha1-vp8-no-alph 0) -7)
+           (fx= (val-def x-alpha1-vp8l-ok 0) (u8-vec-len x-alpha1-vp8l-ok))
+           (fx= (val-def x-alph-exif-vp8 0) -7)
+           (fx= (val-def x-alph-xmp-vp8 0) -7)
+           (fx= (val-def x-anim-a0-alph 0) -7)
+           (fx= (val-def x-anim-a0-vp8la 0) -7)
+           (fx= (val-def x-anim-a1-opaque-ok 0) (u8-vec-len x-anim-a1-opaque-ok))))))

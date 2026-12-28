@@ -1,0 +1,12 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_extended_checks.aln -- Runs checked VP8X topics in the original assertion order.
+
+(module webp_checked_mods.errors_extended_checks
+  (export test-errors-6-and-7)
+  (import webp_checked_mods.errors_extended_header :as g0)
+  (import webp_checked_mods.errors_extended_consistency :as g1)
+  (import webp_checked_mods.errors_extended_alpha_animation :as g2)
+  (import webp_checked_mods.errors_extended_valid_policy :as g3)
+
+  ;; Test VP8X errors -6..-7 (header, overflow bomb, flags/chunks, policy flags).
+  (def test-errors-6-and-7 () -> bool
+    (and (g0/test-header) (g1/test-consistency) (g2/test-alpha-animation) (g3/test-valid-policy))))
