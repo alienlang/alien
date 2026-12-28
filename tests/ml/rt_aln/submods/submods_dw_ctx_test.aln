@@ -1,0 +1,1414 @@
+;;; tests/ml/rt_aln/submods/submods_dw_ctx_test.aln -- session stream FFI parity with a strict mock.
+;;;
+;;; The mock refuses stale and zero handles, capture-active and out-of-bounds copies, double closes,
+;;; unpaired enters and leaves, and lease or ownership mistakes, so a passing run also proves the
+;;; engine never asked for them. Expectations come from ext/ml/rt_ffi_dw.h, ext/ml/alien_ml_rt_lib.c,
+;;; and the error catalog and config leaves they call, including validation order and exact last-error
+;;; text. Run it from the repository root, because the catalog check reads two source files.
+
+(import submods_dw_ctx_api)
+(import submods_dw_ctx)
+
+;; Raises on the first failed expectation and otherwise contributes one to the check count.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "DW SESSION: " label))))
+
+;; True iff flags contains x.
+(def- has-flag ((x sym) (flags (list sym))) -> bool
+  (and (not (null flags)) (or (eq x (car flags)) (has-flag x (cdr flags)))))
+
+;; True iff xs contains the string x.
+(def- has-str ((x str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal x (car xs)) (has-str x (cdr xs)))))
+
+;; How many times x appears in xs, added to n.
+(def- count-from ((x str) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n (count-from x (cdr xs) (if (equal x (car xs)) (fx+ n 1) n))))
+
+;; How many times x appears in xs.
+(def- count-str ((x str) (xs (list str))) -> i64
+  (count-from x xs 0))
+
+;; True iff a occurs before b in the mock log.
+(def- log-before ((a str) (b str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal a (car xs)) (has-str b (cdr xs)))
+    ((equal b (car xs)) nil)
+    (t (log-before a b (cdr xs)))))
+
+;; One mock session and the snapshot its next entry will see.
+(struct Sess (handle int) (info DwSessionInfo))
+
+;; One mock tensor in one session.
+(struct Tens (session int) (handle int) (info DwTensorInfo))
+
+;; One live native stream, including the lease and fault state the real engine would keep.
+(struct Nat
+  (id int) (source int) (leased bool) (faulted bool) (slab DwSlab) (busy bool) (fds DwStreamFds))
+
+;; The scripted runtime. Fault fields default to success, and destroy-rc 999 means ordinary destroy.
+(struct Mock
+  (sessions (list Sess)) (tensors (list Tens)) (natives (list Nat)) (sources (list int))
+  (entries i64) (norms i64) (next-id i64) (depth i64) (enters i64) (leaves i64)
+  (rlog (list str)) (violations (list str))
+  (fail-entry bool) (fail-norm bool) (source-fail i64) (create-rc i64) (start-rc i64)
+  (destroy-rc i64) (acquire-rc i64) (slab DwSlab) (release-fault bool)
+  (cuda-fail-at i64) (cpu-fail-at i64) (cuda-copies i64) (cpu-copies i64)
+  (cfg DwStreamConfig) (path str))
+
+;; A session snapshot built from named flags; without cuda it is a clean CPU session.
+(def- mk-info ((f (list sym))) -> DwSessionInfo
+  (let ((cuda (has-flag 'cuda f)))
+    (make-dwsessioninfo
+      (has-flag 'closed f) (has-flag 'poisoned f) cuda (has-flag 'metal f) (has-flag 'vulkan f)
+      (and cuda (not (has-flag 'unloaded f)))
+      (if (and cuda (not (has-flag 'no-ctx f))) 100 0)
+      (and cuda (not (has-flag 'no-get f))) (not (has-flag 'get-fails f))
+      (if cuda (if (has-flag 'wrong-ctx f) 200 100) 0)
+      (not (has-flag 'no-set f)) (not (has-flag 'set-fails f))
+      (has-flag 'capturing f) (has-flag 'stuck f) (has-flag 'user f) (has-flag 'dlpack f)
+      (not (has-flag 'no-query f)) (not (has-flag 'no-async f)) (not (has-flag 'query-fails f))
+      (if (has-flag 'live-capture f) 1 0) 777 (if (has-flag 'epoch0 f) 0 9))))
+
+;; A tensor snapshot with the storage flags a case names.
+(def- mk-tensor ((slot int) (nbytes int) (dtype i64) (f (list sym))) -> DwTensorInfo
+  (make-dwtensorinfo
+    slot nbytes dtype (has-flag 'cuda f) (has-flag 'mmap f) (has-flag 'mmap-writable f)
+    (has-flag 'readonly f) (has-flag 'optim f) (has-flag 'metal f) (has-flag 'kv f)
+    (has-flag 'external f)
+    (if (has-flag 'ptr0 f) 0 (+ 1000 slot)) (if (has-flag 'ptr0 f) 0 (+ 2000 slot))))
+
+;; The default two-row config used by the call tests.
+(def- base-cfg () -> DwConfig
+  (make-dwconfig 2 2 2 1 3 1 0 0 2 4 6 4096 7))
+
+;; A leased slab for the default config; sparse controls the variable column.
+(def- mk-slab ((seq int) (sparse int) (cuda bool)) -> DwSlab
+  (make-dwslab 5000 1024 seq (if cuda 2 1)
+               (list (make-dwslabarg 5000 4 8 0) (make-dwslabarg 5100 5 2 0)
+                     (make-dwslabarg 5200 sparse 4 0) (make-dwslabarg 5300 6 4 0)
+                     (make-dwslabarg 5400 2 0 0) (make-dwslabarg 5500 2 0 0))))
+
+;; Six targets that exactly fit the default config on the requested backend.
+(def- base-tensors ((session int) (f (list sym))) -> (list Tens)
+  (list (make-tens session 11 (mk-tensor 1 8 8 f)) (make-tens session 12 (mk-tensor 2 20 2 f))
+        (make-tens session 13 (mk-tensor 3 32 4 f)) (make-tens session 14 (mk-tensor 4 48 4 f))
+        (make-tens session 15 (mk-tensor 5 8 0 f)) (make-tens session 16 (mk-tensor 6 8 0 f))))
+
+;; A fresh mock holding session 1 with the named session flags and its six default tensors.
+(def- fresh-mock ((f (list sym))) -> Mock
+  (make-mock (list (make-sess 1 (mk-info f)))
+             (base-tensors 1 (if (has-flag 'cuda f) '(cuda) nil))
+             nil nil 0 0 40 0 0 0 nil nil nil nil 0 0 0 999 0
+             (mk-slab 0 1 (has-flag 'cuda f)) nil 0 0 0 0 (make-dwstreamconfig 0 0 0 0 0 0 0 0 0 0 0 0 nil 0 nil nil) ""))
+
+;; Records one mock call; the newest entry comes first so that long runs stay linear.
+(def- logged ((m Mock) (text str)) -> Mock
+  (mock-with-rlog m (cons text (mock-rlog m))))
+
+;; The mock calls in the order they ran.
+(def- mock-log ((m Mock)) -> (list str)
+  (reverse (mock-rlog m)))
+
+;; Records a strictness violation the finished case must not contain.
+(def- violated ((m Mock) (text str)) -> Mock
+  (mock-with-violations m (append (mock-violations m) (list text))))
+
+;; Finds a session by handle.
+(def- find-sess ((xs (list Sess)) (handle int)) -> (? Sess)
+  (cond
+    ((null xs) nil)
+    ((= (sess-handle (car xs)) handle) (car xs))
+    (t (find-sess (cdr xs) handle))))
+
+;; Sessions with one snapshot replaced.
+(def- put-sess ((xs (list Sess)) (s Sess)) -> (list Sess)
+  (cond
+    ((null xs) (list s))
+    ((= (sess-handle (car xs)) (sess-handle s)) (cons s (cdr xs)))
+    (t (cons (car xs) (put-sess (cdr xs) s)))))
+
+;; Points a session at a new snapshot, which is how cases move capture and poison state.
+(def- set-info ((m Mock) (handle int) (info DwSessionInfo)) -> Mock
+  (mock-with-sessions m (put-sess (mock-sessions m) (make-sess handle info))))
+
+;; Finds a tensor in a session; tensors never leak across sessions.
+(def- find-tens ((xs (list Tens)) (session int) (handle int)) -> (? Tens)
+  (cond
+    ((null xs) nil)
+    ((and (= (tens-session (car xs)) session) (= (tens-handle (car xs)) handle)) (car xs))
+    (t (find-tens (cdr xs) session handle))))
+
+;; Tensors with one entry replaced or added.
+(def- put-tens ((xs (list Tens)) (t Tens)) -> (list Tens)
+  (cond
+    ((null xs) (list t))
+    ((and (= (tens-session (car xs)) (tens-session t)) (= (tens-handle (car xs)) (tens-handle t)))
+     (cons t (cdr xs)))
+    (t (cons (car xs) (put-tens (cdr xs) t)))))
+
+;; Replaces one tensor snapshot.
+(def- set-tensor ((m Mock) (handle int) (info DwTensorInfo)) -> Mock
+  (mock-with-tensors m (put-tens (mock-tensors m) (make-tens 1 handle info))))
+
+;; Finds a live native stream.
+(def- find-nat ((xs (list Nat)) (id int)) -> (? Nat)
+  (cond
+    ((null xs) nil)
+    ((= (nat-id (car xs)) id) (car xs))
+    (t (find-nat (cdr xs) id))))
+
+;; Native streams with one entry replaced.
+(def- put-nat ((xs (list Nat)) (n Nat)) -> (list Nat)
+  (cond
+    ((null xs) (list n))
+    ((= (nat-id (car xs)) (nat-id n)) (cons n (cdr xs)))
+    (t (cons (car xs) (put-nat (cdr xs) n)))))
+
+;; Native streams without one entry, as a destroy that freed it would leave them.
+(def- drop-nat ((xs (list Nat)) (id int)) -> (list Nat)
+  (cond
+    ((null xs) nil)
+    ((= (nat-id (car xs)) id) (cdr xs))
+    (t (cons (car xs) (drop-nat (cdr xs) id)))))
+
+;; Live caller-owned sources without one entry.
+(def- drop-source ((xs (list int)) (id int)) -> (list int)
+  (cond
+    ((null xs) nil)
+    ((= (car xs) id) (cdr xs))
+    (t (cons (car xs) (drop-source (cdr xs) id)))))
+
+;; True iff a source is still caller-owned.
+(def- has-source ((xs (list int)) (id int)) -> bool
+  (and (not (null xs)) (or (= (car xs) id) (has-source (cdr xs) id))))
+
+;; Clears live capture the way an abort would, while a stuck capture stays stuck.
+(def- abort-mock ((m Mock) (handle int) (text str)) -> Mock
+  (let* ((m1 (logged m text))
+         (s (find-sess (mock-sessions m1) handle)))
+    (if (or (null s) (dwsessioninfo-capture-stuck (sess-info s)))
+      m1
+      (set-info m1 handle (dwsessioninfo-with-capturing (sess-info s) nil)))))
+
+;; The tensor in a session whose device pointer is dst, if any.
+(def- tens-by-dev ((xs (list Tens)) (session int) (dst int)) -> (? Tens)
+  (cond
+    ((null xs) nil)
+    ((and (= (tens-session (car xs)) session) (= (dwtensorinfo-dev-ptr (tens-info (car xs))) dst)) (car xs))
+    (t (tens-by-dev (cdr xs) session dst))))
+
+(impl (DwSessionDriver Mock)
+  ;; Answers the live session snapshot, and nothing for a stale handle.
+  (def dw-driver-session ((m Mock) (handle int)) -> (values Mock (? DwSessionInfo))
+    (let ((s (find-sess (mock-sessions m) handle)))
+      (values (logged m (cat "session " (str handle))) (if (null s) nil (sess-info s)))))
+
+  ;; Records entry and whether CUDA binding failed, flagging an entry that never left.
+  (def dw-driver-enter ((m Mock) (handle int) (bind-failed bool)) -> Mock
+    (let ((m1 (mock-with-depth (mock-with-enters
+                                 (logged m (cat "enter " (str handle) (if bind-failed " bind-failed" "")))
+                                 (fx+ (mock-enters m) 1))
+                               (fx+ (mock-depth m) 1))))
+      (if (fx= (mock-depth m) 0) m1 (violated m1 "enter while entered"))))
+
+  ;; A negative status aborts capture before the call leaves, as ffi_leave does. A leave without an
+  ;; entry is a violation.
+  (def dw-driver-leave ((m Mock) (handle int) (status i64)) -> Mock
+    (let* ((m0 (if (fx< status 0) (abort-mock m handle "abort-capture") m))
+           (m1 (mock-with-depth (mock-with-leaves (logged m0 (cat "leave " (str status))) (fx+ (mock-leaves m) 1))
+                                (fx- (mock-depth m) 1))))
+      (if (fx= (mock-depth m) 1) m1 (violated m1 "leave without enter"))))
+
+  ;; Aborts capture at destroy time.
+  (def dw-driver-abort-capture ((m Mock) (handle int)) -> Mock
+    (abort-mock m handle "abort-capture"))
+
+  ;; Records the aux-stream join destroy runs when capture is clean.
+  (def dw-driver-aux-force-join ((m Mock) (handle int)) -> Mock
+    (logged m "aux-join"))
+
+  ;; Poisons the session after a release failure.
+  (def dw-driver-set-poisoned ((m Mock) (handle int)) -> Mock
+    (let ((s (find-sess (mock-sessions m) handle)))
+      (logged (if (null s) m (set-info m handle (dwsessioninfo-with-poisoned (sess-info s) t)))
+              "poison")))
+
+  ;; Peeks at a tensor without stamping it; zero and stale handles resolve to nothing.
+  (def dw-driver-tensor ((m Mock) (handle int) (tensor int)) -> (values Mock (? DwTensorInfo))
+    (let ((t (if (= tensor 0) nil (find-tens (mock-tensors m) handle tensor))))
+      (values (logged m (cat "tensor " (str tensor))) (if (null t) nil (tens-info t)))))
+
+  ;; Records dense-state invalidation.
+  (def dw-driver-invalidate-dense ((m Mock) (handle int)) -> Mock
+    (logged m "invalidate"))
+
+  ;; Records a compute-use stamp, refusing a tensor the session does not hold.
+  (def dw-driver-stamp-tensor ((m Mock) (handle int) (tensor int) (epoch int)) -> Mock
+    (let ((m1 (logged m (cat "stamp " (str tensor) " " (str epoch)))))
+      (if (null (find-tens (mock-tensors m) handle tensor)) (violated m1 "stamp stale") m1)))
+
+  ;; Runs one async device copy only for a live CUDA tensor, on the compute stream, uncaptured,
+  ;; and inside the target.
+  (def dw-driver-cuda-copy ((m Mock) (handle int) (dst int) (src int) (nbytes int) (stream int))
+      -> (values Mock bool)
+    (let* ((n (fx+ (mock-cuda-copies m) 1))
+           (t (tens-by-dev (mock-tensors m) handle dst))
+           (s (find-sess (mock-sessions m) handle))
+           (bad (or (null t) (null s) (<= src 0) (< nbytes 0)
+                    (and (not (null t)) (> nbytes (dwtensorinfo-nbytes (tens-info t))))
+                    (and (not (null s))
+                         (or (dwsessioninfo-capturing (sess-info s)) (dwsessioninfo-capture-stuck (sess-info s))
+                             (not (= stream (dwsessioninfo-compute-stream (sess-info s))))))))
+           (m1 (mock-with-cuda-copies
+                 (logged m (cat "cuda-copy " (str dst) " " (str src) " " (str nbytes) " " (str stream))) n)))
+      (values (if bad (violated m1 "cuda copy out of bounds") m1)
+              (and (not bad) (not (fx= n (mock-cuda-fail-at m)))))))
+
+  ;; Runs one host copy only into a live writable CPU tensor and inside its bounds.
+  (def dw-driver-cpu-copy ((m Mock) (handle int) (tensor int) (src int) (nbytes int))
+      -> (values Mock i64 str)
+    (let* ((n (fx+ (mock-cpu-copies m) 1))
+           (tt (find-tens (mock-tensors m) handle tensor))
+           (bad (or (null tt) (<= src 0) (< nbytes 0)
+                    (and (not (null tt))
+                         (or (> nbytes (dwtensorinfo-nbytes (tens-info tt)))
+                             (dwtensorinfo-is-cuda (tens-info tt)) (dwtensorinfo-is-mmap (tens-info tt))))))
+           (m1 (mock-with-cpu-copies
+                 (logged m (cat "cpu-copy " (str tensor) " " (str src) " " (str nbytes))) n)))
+      (cond
+        (bad (values (violated m1 "cpu copy out of bounds") -5 "ERR_IO mock refused copy"))
+        ((fx= n (mock-cpu-fail-at m)) (values m1 -5 "ERR_IO mock host copy failed"))
+        (t (values m1 0 "")))))
+
+  ;; Allocates the stream entry unless a case scripts the failure.
+  (def dw-driver-alloc-entry ((m Mock)) -> (values Mock bool)
+    (values (mock-with-entries (logged m "alloc-entry")
+                               (if (mock-fail-entry m) (mock-entries m) (fx+ (mock-entries m) 1)))
+            (not (mock-fail-entry m))))
+
+  ;; Frees the stream entry, flagging a double free.
+  (def dw-driver-free-entry ((m Mock)) -> Mock
+    (let ((m1 (logged m "free-entry")))
+      (if (fx<= (mock-entries m) 0)
+        (violated m1 "entry double free")
+        (mock-with-entries m1 (fx- (mock-entries m) 1)))))
+
+  ;; Allocates the narrowed normalization buffer.
+  (def dw-driver-alloc-norm ((m Mock) (count int)) -> (values Mock bool)
+    (values (mock-with-norms (logged m (cat "alloc-norm " (str count)))
+                             (if (mock-fail-norm m) (mock-norms m) (fx+ (mock-norms m) 1)))
+            (not (mock-fail-norm m))))
+
+  ;; Frees the normalization buffer, flagging a double free.
+  (def dw-driver-free-norm ((m Mock)) -> Mock
+    (let ((m1 (logged m "free-norm")))
+      (if (fx<= (mock-norms m) 0)
+        (violated m1 "norm double free")
+        (mock-with-norms m1 (fx- (mock-norms m) 1)))))
+
+  ;; Opens a regular-file source, or scripts an I/O or memory failure that owns nothing.
+  (def dw-driver-source-file-open ((m Mock) (path str)) -> (values Mock int bool)
+    (let ((m1 (mock-with-path (logged m (cat "source-open " path)) path)))
+      (if (fx= (mock-source-fail m) 0)
+        (let ((id (mock-next-id m)))
+          (values (mock-with-next-id (mock-with-sources m1 (append (mock-sources m1) (list id))) (fx+ id 1))
+                  id nil))
+        (values m1 0 (fx= (mock-source-fail m) 2)))))
+
+  ;; Closes a caller-owned source, flagging a source the engine no longer owns.
+  (def dw-driver-source-close ((m Mock) (source int)) -> Mock
+    (let ((m1 (logged m (cat "source-close " (str source)))))
+      (if (has-source (mock-sources m) source)
+        (mock-with-sources m1 (drop-source (mock-sources m1) source))
+        (violated m1 "source double close"))))
+
+  ;; Creates the native stream and consumes the source only on success.
+  (def dw-driver-stream-create ((m Mock) (source int) (cfg DwStreamConfig)) -> (values Mock i64 int)
+    (let ((m1 (mock-with-cfg (logged m "create") cfg)))
+      (cond
+        ((not (has-source (mock-sources m) source)) (values (violated m1 "create stale source") -1 0))
+        ((not (fx= (mock-create-rc m) 0)) (values m1 (mock-create-rc m) 0))
+        (t
+         (let* ((id (mock-next-id m))
+                (n (make-nat id source nil nil (make-dwslab 0 0 0 0 nil) nil
+                             (make-dwstreamfds (fx+ 10 id) (fx+ 20 id) (fx+ 30 id)))))
+           (values (mock-with-next-id
+                     (mock-with-natives (mock-with-sources m1 (drop-source (mock-sources m1) source))
+                                        (append (mock-natives m1) (list n)))
+                     (fx+ id 1))
+                   0 id))))))
+
+  ;; Starts the workers unless a case scripts the failure.
+  (def dw-driver-stream-start ((m Mock) (native int)) -> (values Mock i64)
+    (let ((m1 (logged m "start")))
+      (if (null (find-nat (mock-natives m) native))
+        (values (violated m1 "start stale") -1)
+        (values m1 (mock-start-rc m)))))
+
+  ;; Polls one batch; a live lease or a stale stream is a violation, not a batch.
+  (def dw-driver-stream-acquire ((m Mock) (native int) (compute int)) -> (values Mock i64 DwSlab)
+    (let* ((m1 (logged m (cat "acquire " (str compute))))
+           (n (find-nat (mock-natives m) native)))
+      (cond
+        ((null n) (values (violated m1 "acquire stale") -1 (mock-slab m)))
+        ((nat-leased n) (values (violated m1 "acquire while leased") -8 (mock-slab m)))
+        ((not (fx= (mock-acquire-rc m) 0)) (values m1 (mock-acquire-rc m) (mock-slab m)))
+        (t (values (mock-with-natives m1 (put-nat (mock-natives m1)
+                                                  (nat-with-slab (nat-with-leased n t) (mock-slab m))))
+                   0 (mock-slab m))))))
+
+  ;; Releases by base and sequence. A scripted CUDA fault ends the lease in the engine and faults
+  ;; the slot, so the retained session lease can only fail its retry.
+  (def dw-driver-stream-release ((m Mock) (native int) (slab DwSlab)) -> (values Mock i64)
+    (let* ((m1 (logged m "release"))
+           (n (find-nat (mock-natives m) native)))
+      (cond
+        ((null n) (values (violated m1 "release stale") -1))
+        ((or (not (nat-leased n)) (not (= (dwslab-base slab) (dwslab-base (nat-slab n))))
+             (not (= (dwslab-sequence slab) (dwslab-sequence (nat-slab n)))))
+         (values m1 -1))
+        ((mock-release-fault m)
+         (values (mock-with-release-fault
+                   (mock-with-natives m1 (put-nat (mock-natives m1) (nat-with-faulted (nat-with-leased n nil) t)))
+                   nil)
+                 -6))
+        (t (values (mock-with-natives m1 (put-nat (mock-natives m1) (nat-with-leased n nil))) 0)))))
+
+  ;; Destroys the native stream; a live lease is busy, and a faulted stream reports CUDA while
+  ;; still freeing itself.
+  (def dw-driver-stream-destroy ((m Mock) (native int)) -> (values Mock i64)
+    (let* ((m1 (logged m "destroy"))
+           (n (find-nat (mock-natives m) native))
+           (rc (cond
+                 ((null n) -1)
+                 ((not (fx= (mock-destroy-rc m) 999)) (mock-destroy-rc m))
+                 ((nat-leased n) -8)
+                 ((nat-faulted n) -6)
+                 (t 0))))
+      (values (cond
+                ((null n) (violated m1 "destroy stale"))
+                ((or (fx= rc 0) (fx= rc -6)) (mock-with-natives m1 (drop-nat (mock-natives m1) native)))
+                (t m1))
+              rc)))
+
+  ;; Stops and joins the host workers, closes the source, and leaves CUDA objects to the driver.
+  (def dw-driver-stream-force-teardown ((m Mock) (native int)) -> Mock
+    (let ((m1 (logged m "force stop join source-close dlclose free")))
+      (if (null (find-nat (mock-natives m) native))
+        (violated m1 "force stale")
+        (mock-with-natives m1 (drop-nat (mock-natives m1) native)))))
+
+  ;; Tries the stream mutex without blocking.
+  (def dw-driver-stream-trylock ((m Mock) (native int)) -> (values Mock bool)
+    (let ((n (find-nat (mock-natives m) native)))
+      (values (logged m (cat "trylock " (str native))) (and (not (null n)) (not (nat-busy n))))))
+
+  ;; Unlocks a stream mutex the prepare handler took.
+  (def dw-driver-stream-unlock ((m Mock) (native int)) -> Mock
+    (logged m (cat "unlock " (str native))))
+
+  ;; Answers the descriptors a forked child may close.
+  (def dw-driver-stream-fds ((m Mock) (native int)) -> (values Mock DwStreamFds)
+    (let ((n (find-nat (mock-natives m) native)))
+      (values m (if (null n) (make-dwstreamfds -1 -1 -1) (nat-fds n)))))
+
+  ;; Closes one inherited descriptor in the child.
+  (def dw-driver-close-fd ((m Mock) (fd i64)) -> Mock
+    (logged m (cat "close-fd " (str fd)))))
+
+;; True iff every enter got its leave and the mock saw no violation.
+(def- balanced ((m Mock)) -> bool
+  (and (fx= (mock-depth m) 0) (fx= (mock-enters m) (mock-leaves m)) (null (mock-violations m))))
+
+;; True iff the mock holds no entry, normalization buffer, source, native stream, or open call.
+(def- no-leaks ((m Mock)) -> bool
+  (and (fx= (mock-entries m) 0) (fx= (mock-norms m) 0) (null (mock-sources m))
+       (null (mock-natives m)) (balanced m)))
+
+;; True iff the mock counted exactly n enters and n leaves, and logged status as its last leave.
+(def- left-times ((m Mock) (n i64) (status i64)) -> bool
+  (and (balanced m) (fx= (mock-enters m) n) (equal (car (mock-rlog m)) (cat "leave " (str status)))))
+
+;; Opens the default config on session 1 with a sentinel output.
+(def- open-default ((state DwSessionState) (m Mock)) -> (DwOpenResult Mock)
+  (dw-ffi-open state m 1 "shard.aldw" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+
+;; Polls into the six default targets with a sentinel batch.
+(def- next-default ((state DwSessionState) (m Mock) (id int)) -> (DwNextResult Mock)
+  (dw-ffi-next-batch state m 1 id (list 11 12 13 14 15 16) 6 (make-dwbatch 99 99)))
+
+;; True iff a result batch still holds the sentinel an untouched output would keep.
+(def- sentinel-batch ((b (? DwBatch))) -> bool
+  (and (not (null b)) (= (dwbatch-sequence b) 99) (= (dwbatch-sparse-ids b) 99)))
+
+;; One exact error-catalog expectation at the C buffer size.
+(def- msg-is ((msg i64) (rc i64) (code i64) (text str)) -> i64
+  (let ((r (dw-session-ffi-msg msg rc 128)))
+    (check (cat "msg " (str msg) " " (str rc) " got " (str (car r)) " " (cdr r))
+           (and (fx= (car r) code) (equal (cdr r) text)))))
+
+;; An independent statement of the CUDA gate, used across every facts word.
+(def- gate-ref ((facts i64) (copy i64)) -> i64
+  (cond
+    ((fx= (fxand facts 3) 0) 16)
+    ((fx= (fxand facts 1) 0) 16)
+    ((fx= (fxand facts 2) 0) 17)
+    ((fx> (fxand facts 4) 0) 18)
+    ((fx= copy 0) 0)
+    ((fx> (fxand facts 8) 0) 18)
+    ((fx= (fxand facts 16) 0) 19)
+    ((fx> (fxand facts 32) 0) 20)
+    ((fx> (fxand facts 64) 0) 21)
+    (t 0)))
+
+;; Compares the gate with its reference for facts below n, in both copy modes.
+(def- gate-loop ((facts i64)) -> i64
+  (if (fx>= facts 128)
+    0
+    (fx+ (check "gate copy" (fx= (dw-session-cuda-gate facts 1) (gate-ref facts 1)))
+         (fx+ (check "gate cleanup" (fx= (dw-session-cuda-gate facts 0) (gate-ref facts 0)))
+              (gate-loop (fx+ facts 1))))))
+
+;; Every fixed message, every caller-status message, target messages, and truncation.
+(def- test-messages () -> i64
+  (+ (msg-is 0 -9 0 "")
+     (msg-is 1 0 -1 "ERR_INVALID_ARG ALDW missing open argument")
+     (msg-is 2 0 -2 "ERR_BUSY ALDW session already has an open stream")
+     (msg-is 3 0 -4 "ERR_TOO_LARGE ALDW stream IDs exhausted")
+     (msg-is 4 0 -9 "ERR_UNSUPPORTED ALDW stream backend does not match the session")
+     (msg-is 5 0 -9 "ERR_UNSUPPORTED ALDW Vulkan sessions are not supported")
+     (msg-is 6 0 -6 "ERR_OOM ALDW allocating stream entry")
+     (msg-is 7 0 -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
+     (msg-is 8 0 -11 "ERR_CUDA ALDW copying a device batch")
+     (msg-is 15 0 -7 "ERR_STALE_HANDLE ALDW stream")
+     (msg-is 16 0 -11 "ERR_CUDA ALDW cannot bind the session context")
+     (msg-is 17 0 -11 "ERR_CUDA ALDW wrong current CUDA context")
+     (msg-is 18 0 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (msg-is 19 0 -9 "ERR_UNSUPPORTED ALDW requires CUDA stream capture query and asynchronous device copies")
+     (msg-is 20 0 -11 "ERR_CUDA ALDW could not query CUDA capture state")
+     (msg-is 21 0 -9 "ERR_UNSUPPORTED ALDW cannot run during CUDA stream capture")
+     (msg-is 22 0 -9 "ERR_UNSUPPORTED ALDW cannot run during CUDA stream capture")
+     (msg-is 9 -1 -1 "ERR_INVALID_ARG ALDW invalid stream configuration")
+     (msg-is 9 -4 -4 "ERR_TOO_LARGE ALDW invalid stream configuration")
+     (msg-is 10 -2 -5 "ERR_IO ALDW opening or starting stream (status -2)")
+     (msg-is 10 -5 -6 "ERR_OOM ALDW opening or starting stream")
+     (msg-is 10 -6 -11 "ERR_CUDA ALDW opening or starting stream")
+     (msg-is 10 -7 -9 "ERR_UNSUPPORTED ALDW opening or starting stream")
+     (msg-is 11 0 0 "")
+     (msg-is 11 1 2 "")
+     (msg-is 11 2 3 "")
+     (msg-is 11 -3 -5 "ERR_FORMAT ALDW polling a batch")
+     (msg-is 11 -9 -5 "ERR_IO ALDW polling a batch (status -9)")
+     (msg-is 11 5 -5 "ERR_IO ALDW polling a batch (status 5)")
+     (msg-is 12 -6 -11 "ERR_CUDA ALDW releasing a batch")
+     (msg-is 13 -1 -1 "ERR_INVALID_ARG ALDW releasing the last batch")
+     (msg-is 14 -8 -2 "ERR_BUSY ALDW closing stream")
+     (msg-is 14 -6 -11 "ERR_CUDA ALDW closing stream")
+     (msg-is 33 0 -7 "ERR_STALE_HANDLE ALDW target 0")
+     (msg-is 290 0 -8 "ERR_BAD_DTYPE ALDW target 1")
+     (msg-is 547 0 -9 "ERR_UNSUPPORTED ALDW target 2 storage")
+     (msg-is 804 0 -4 "ERR_TOO_LARGE ALDW target 3 capacity")
+     (msg-is 1317 0 -1 "ERR_INVALID_ARG duplicate ALDW target 5")
+     (check "message truncation" (equal (cdr (dw-session-ffi-msg 1 0 10)) "ERR_INVAL"))
+     (check "message one byte" (equal (cdr (dw-session-ffi-msg 1 0 1)) ""))
+     (check "polling constants" (and (fx= (dw-ffi-again) 2) (fx= (dw-ffi-eof) 3) (fx= (dw-ffi-targets) 6)))
+     (gate-loop 0)))
+
+;; One config status expectation.
+(def- cfg-is ((label str) (c DwConfig) (rows int) (norm int) (status i64)) -> i64
+  (check label (fx= (dwcfgout-status (dw-session-config-check c rows norm)) status)))
+
+;; Config shape, exact capacities, invalid fields, and each 64 GiB boundary.
+(def- test-config () -> i64
+  (let* ((c (base-cfg))
+         (ok (dw-session-config-check c 2 4))
+         (wide (dw-session-config-check (dwconfig-with-sparse-offset-dtype c 4) 2 4))
+         (empty (dw-session-config-check (make-dwconfig 3 0 0 0 0 0 2 1 4 0 0 120 18446744073709551615) 0 0)))
+    (+ (check "config caps" (equal (dwcfgout-caps ok) (list 8 20 32 48 8 8)))
+       (check "config dtypes" (equal (dwcfgout-dtypes ok) (list 8 2 4 4 0 0)))
+       (check "i64 offsets" (and (equal (dwcfgout-caps wide) (list 8 40 32 48 8 8))
+                                 (equal (dwcfgout-dtypes wide) (list 8 4 4 4 0 0))))
+       (check "zero columns" (and (fx= (dwcfgout-status empty) 0)
+                                  (equal (dwcfgout-caps empty) (list 0 8 0 0 0 0))))
+       (cfg-is "batch zero" (dwconfig-with-batch-size c 0) 2 4 -1)
+       (cfg-is "batch u32" (dwconfig-with-batch-size c 4294967296) 2 4 -1)
+       (cfg-is "dense u32" (dwconfig-with-d-dense c 4294967296) 2 8589934592 -1)
+       (cfg-is "tables u32" (dwconfig-with-n-tables c 4294967296) 4294967296 4 -1)
+       (cfg-is "seqs u32" (dwconfig-with-n-uhm-seqs c 4294967296) 2 4 -1)
+       (cfg-is "history u32" (dwconfig-with-uhm-max-len c 4294967296) 2 4 -1)
+       (cfg-is "labels u32" (dwconfig-with-n-task-labels c 4294967296) 2 4 -1)
+       (cfg-is "backend range" (dwconfig-with-backend c 3) 2 4 -1)
+       (cfg-is "repeat range" (dwconfig-with-repeat c 2) 2 4 -1)
+       (cfg-is "offset dtype" (dwconfig-with-sparse-offset-dtype c 3) 2 4 -1)
+       (cfg-is "rows count" c 1 4 -1)
+       (cfg-is "norm count" c 2 3 -1)
+       (cfg-is "sparse without tables" (dwconfig-with-n-tables c 0) 0 4 -1)
+       (cfg-is "history without seqs" (dwconfig-with-n-uhm-seqs c 0) 2 4 -1)
+       (cfg-is "frame floor" (dwconfig-with-max-frame-bytes c 119) 2 4 -1)
+       (cfg-is "negative field" (dwconfig-with-hash-seed c -1) 2 4 -1)
+       (cfg-is "past u64" (dwconfig-with-hash-seed c 18446744073709551616) 2 4 -1)
+       (cfg-is "negative count" c -1 4 -1)
+       (cfg-is "invalid wins limit" (dwconfig-with-max-frame-bytes (dwconfig-with-batch-size c 0) 68719476737) 2 4 -1)
+       (cfg-is "frame at limit" (dwconfig-with-max-frame-bytes c 68719476736) 2 4 0)
+       (cfg-is "frame past limit" (dwconfig-with-max-frame-bytes c 68719476737) 2 4 -4)
+       (cfg-is "uhm ids at limit" (dwconfig-with-max-uhm-ids c 8589934592) 2 4 0)
+       (cfg-is "uhm ids past limit" (dwconfig-with-max-uhm-ids c 8589934593) 2 4 -4)
+       (cfg-is "i32 sparse at limit" (dwconfig-with-max-sparse-ids c 2147483647) 2 4 0)
+       (cfg-is "i32 sparse past limit" (dwconfig-with-max-sparse-ids c 2147483648) 2 4 -4)
+       (cfg-is "i64 sparse at limit"
+               (dwconfig-with-max-sparse-ids (dwconfig-with-sparse-offset-dtype c 4) 8589934592) 2 4 0)
+       (cfg-is "i64 sparse past limit"
+               (dwconfig-with-max-sparse-ids (dwconfig-with-sparse-offset-dtype c 4) 8589934593) 2 4 -4)
+       (cfg-is "history rows below" (make-dwconfig 2147483647 0 0 4 0 0 0 0 4 0 1 120 0) 0 0 0)
+       (cfg-is "history rows at" (make-dwconfig 2147483648 0 0 4 0 0 0 0 4 0 1 120 0) 0 0 -4)
+       (cfg-is "dense at limit" (make-dwconfig 2147483648 8 0 0 0 0 0 0 4 0 0 120 0) 0 16 0)
+       (cfg-is "dense past limit" (make-dwconfig 2147483649 8 0 0 0 0 0 0 4 0 0 120 0) 0 16 -4)
+       (cfg-is "labels at limit" (make-dwconfig 2147483648 0 0 0 0 8 0 0 4 0 0 120 0) 0 0 0)
+       (cfg-is "labels past limit" (make-dwconfig 2147483649 0 0 0 0 8 0 0 4 0 0 120 0) 0 0 -4)
+       (cfg-is "history at limit" (make-dwconfig 2147483648 0 0 1 4 0 0 0 4 0 1 120 0) 0 0 0)
+       (cfg-is "history past limit" (make-dwconfig 2147483648 0 0 1 5 0 0 0 4 0 1 120 0) 0 0 -4)
+       (cfg-is "batch at u32" (make-dwconfig 4294967295 0 0 0 0 0 0 0 4 0 0 120 0) 0 0 0)
+       (cfg-is "dense at u32" (make-dwconfig 1 4294967295 0 0 0 0 0 0 4 0 0 120 0) 0 8589934590 0)
+       (cfg-is "tables at u32" (make-dwconfig 1 0 4294967295 0 0 0 0 0 4 0 0 120 0) 4294967295 0 0)
+       (cfg-is "seqs at u32" (make-dwconfig 1 0 0 4294967295 0 0 0 0 4 0 0 120 0) 0 0 0)
+       (cfg-is "history at u32" (make-dwconfig 1 0 0 1 4294967295 0 0 0 4 0 0 120 0) 0 0 0)
+       (cfg-is "labels at u32" (make-dwconfig 1 0 0 0 0 4294967295 0 0 4 0 0 120 0) 0 0 0)
+       (cfg-is "history rows one below" (make-dwconfig 4196353 0 0 2047 0 0 0 0 4 0 1 120 0) 0 0 0)
+       (cfg-is "dense one past limit" (make-dwconfig 3605429 4765 0 0 0 0 0 0 4 0 0 120 0) 0 9530 -4)
+       (cfg-is "labels one past limit" (make-dwconfig 3605429 0 0 0 0 4765 0 0 4 0 0 120 0) 0 0 -4)
+       (cfg-is "history one past limit" (make-dwconfig 14245331 0 0 1 603 0 0 0 4 0 1 120 0) 0 0 -4)
+       (cfg-is "i64 offsets at limit" (make-dwconfig 4196353 0 2047 0 0 0 0 0 4 0 0 120 0) 2047 0 0)
+       (cfg-is "i64 offsets past limit" (make-dwconfig 4194304 0 2048 0 0 0 0 0 4 0 0 120 0) 2048 0 -4)
+       (cfg-is "i32 offsets at limit" (make-dwconfig 131073 0 131071 0 0 0 0 0 2 0 0 120 0) 131071 0 0)
+       (cfg-is "i32 offsets past limit" (make-dwconfig 131072 0 131072 0 0 0 0 0 2 0 0 120 0) 131072 0 -4)
+       (check "restored id limits"
+              (and (= (dwsessionstate-last-id (dw-session-state-new-at 1152921504606846975)) 1152921504606846975)
+                   (= (dwsessionstate-last-id (dw-session-state-new-at 1152921504606846976)) 0)
+                   (= (dwsessionstate-last-id (dw-session-state-new-at -1)) 0)))
+       (cfg-is "offsets past bytes" (make-dwconfig 4294967295 0 3 0 0 0 0 0 4 0 0 120 0) 3 0 -4)
+       (cfg-is "offsets u64 overflow"
+               (make-dwconfig 4294967295 0 4294967295 0 0 0 0 0 4 0 0 120 0) 4294967295 0 -4))))
+
+;; One failed-open expectation, including the untouched sentinel output.
+(def- open-fails ((label str) (r (DwOpenResult Mock)) (status i64) (text str)) -> i64
+  (check (cat label " got " (str (dwopenresult-status r)) " " (dwsessionstate-last-error (dwopenresult-state r)))
+         (and (fx= (dwopenresult-status r) status)
+              (equal (dwsessionstate-last-error (dwopenresult-state r)) text)
+              (= (dwopenresult-out-stream r) 999)
+              (balanced (dwopenresult-driver r)))))
+
+;; Entry, argument, poison, busy, id, config, and backend order for open.
+(def- test-open-order () -> i64
+  (let* ((st (dw-session-state-new))
+         (cpu (fresh-mock nil))
+         (unknown (dw-ffi-open st cpu 77 "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (zero (dw-ffi-open st cpu 0 "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (huge (dw-ffi-open st cpu 18446744073709551616 "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (closed (open-default st (fresh-mock '(closed))))
+         (poison-missing (dw-ffi-open st (fresh-mock '(poisoned)) 1 nil (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (poisoned (open-default st (fresh-mock '(poisoned))))
+         (opened (open-default st cpu))
+         (twice (dw-ffi-open (dwopenresult-state opened) (dwopenresult-driver opened) 1 "x"
+                             (dwconfig-with-batch-size (base-cfg) 0) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (ids (dw-ffi-open (dw-session-state-new-at 1152921504606846975) cpu 1 "x"
+                           (dwconfig-with-batch-size (base-cfg) 0) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (bad (dw-ffi-open st (fresh-mock '(metal)) 1 "x" (dwconfig-with-batch-size (base-cfg) 0)
+                           (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (limited (dw-ffi-open st cpu 1 "x" (dwconfig-with-max-frame-bytes (base-cfg) 68719476737)
+                               (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (mismatch (dw-ffi-open st cpu 1 "x" (dwconfig-with-backend (base-cfg) 2)
+                                (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (metal (open-default st (fresh-mock '(metal))))
+         (vulkan (open-default st (fresh-mock '(vulkan))))
+         (vulkan-cuda (dw-ffi-open st (fresh-mock '(vulkan)) 1 "x" (dwconfig-with-backend (base-cfg) 2)
+                                   (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999)))
+    (+ (open-fails "unknown session" unknown -3 "ERR_CLOSED not a live in-process runtime")
+       (open-fails "zero session" zero -3 "ERR_CLOSED not a live in-process runtime")
+       (open-fails "past u64 session" huge -3 "ERR_CLOSED not a live in-process runtime")
+       (check "closed never enters" (and (not (has-str "enter 77" (mock-log (dwopenresult-driver unknown))))
+                                          (not (has-str "leave -3" (mock-log (dwopenresult-driver unknown))))))
+       (open-fails "shutdown open" closed -3 "ERR_CLOSED session was shut down")
+       (open-fails "arguments before poison" poison-missing -1 "ERR_INVALID_ARG ALDW missing open argument")
+       (open-fails "poisoned open" poisoned -10 "ERR_SESSION_POISONED session is poisoned")
+       (open-fails "busy before config" twice -2 "ERR_BUSY ALDW session already has an open stream")
+       (open-fails "ids before config" ids -4 "ERR_TOO_LARGE ALDW stream IDs exhausted")
+       (open-fails "config before backend" bad -1 "ERR_INVALID_ARG ALDW invalid stream configuration")
+       (open-fails "config limit" limited -4 "ERR_TOO_LARGE ALDW invalid stream configuration")
+       (check "bad config allocates nothing" (no-leaks (dwopenresult-driver bad)))
+       (open-fails "backend mismatch" mismatch -9 "ERR_UNSUPPORTED ALDW stream backend does not match the session")
+       (open-fails "metal session" metal -9 "ERR_UNSUPPORTED ALDW stream backend does not match the session")
+       (open-fails "vulkan session" vulkan -9 "ERR_UNSUPPORTED ALDW Vulkan sessions are not supported")
+       (open-fails "backend before vulkan" vulkan-cuda -9 "ERR_UNSUPPORTED ALDW stream backend does not match the session")
+       (check "missing output"
+              (let ((r (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 nil)))
+                (and (fx= (dwopenresult-status r) -1) (null (dwopenresult-out-stream r)))))
+       (open-fails "empty path" (dw-ffi-open st cpu 1 "" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999)
+                   -1 "ERR_INVALID_ARG ALDW missing open argument")
+       (open-fails "nul first path"
+                   (dw-ffi-open st cpu 1 (cat (bytes-byte 0) "x") (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999)
+                   -1 "ERR_INVALID_ARG ALDW missing open argument")
+       (open-fails "missing config" (dw-ffi-open st cpu 1 "x" nil (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999)
+                   -1 "ERR_INVALID_ARG ALDW missing open argument")
+       (open-fails "missing rows" (dw-ffi-open st cpu 1 "x" (base-cfg) nil 2 (list 0.0 1.5 1.0 2.0) 4 999)
+                   -1 "ERR_INVALID_ARG ALDW missing open argument")
+       (open-fails "missing norm" (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2 nil 4 999)
+                   -1 "ERR_INVALID_ARG ALDW missing open argument"))))
+
+;; Open rollback for every allocation, file, create, and start failure, then exact success.
+(def- test-open-rollback () -> i64
+  (let* ((st (dw-session-state-new))
+         (cpu (fresh-mock nil))
+         (entry (open-default st (mock-with-fail-entry cpu t)))
+         (nan (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2 (list (/ 0.0 0.0) 1.5 1.0 2.0) 4 999))
+         (inf (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2 (list (/ 1.0 0.0) 1.5 1.0 2.0) 4 999))
+         (big-norm (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2
+                                (list (bits->f64 5183643170566569985) 1.5 1.0 2.0) 4 999))
+         (max-norm (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2
+                                (list (bits->f64 5183643170566569984) 1.5 1.0 2.0) 4 999))
+         (row0 (dw-ffi-open st cpu 1 "x" (base-cfg) (list 0 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (row-big (dw-ffi-open st cpu 1 "x" (base-cfg) (list 9223372036854775808 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (short (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (short-norm (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0) 4 999))
+         (neg-inf (dw-ffi-open st cpu 1 "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 (/ -1.0 0.0)) 4 999))
+         (edges (dw-ffi-open st cpu 1 "x" (base-cfg) (list 1 9223372036854775807) 2
+                             (list 0.0 1.5 1.0 (f64- 0.0 (bits->f64 5183643170566569984))) 4 999))
+         (last-id (open-default (dw-session-state-new-at 1152921504606846974) cpu))
+         (norm-alloc (open-default st (mock-with-fail-norm cpu t)))
+         (source-io (open-default st (mock-with-source-fail cpu 1)))
+         (source-nomem (open-default st (mock-with-source-fail cpu 2)))
+         (create (open-default st (mock-with-create-rc cpu -3)))
+         (create-nomem (open-default st (mock-with-create-rc cpu -5)))
+         (start (open-default st (mock-with-start-rc cpu -2)))
+         (start-stuck (open-default st (mock-with-destroy-rc (mock-with-start-rc cpu -2) -8)))
+         (good (dw-ffi-open st cpu 1 (cat "shard.aldw" (bytes-byte 0) "ignored") (base-cfg)
+                            (list 10 20 30) 2 (list -0.0 1.5 1.0 2.0 9.0) 4 999))
+         (gm (dwopenresult-driver good))
+         (gc (mock-cfg gm)))
+    (+ (open-fails "entry allocation" entry -6 "ERR_OOM ALDW allocating stream entry")
+       (check "entry failure clean" (no-leaks (dwopenresult-driver entry)))
+       (open-fails "nan norm" nan -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (open-fails "inf norm" inf -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (open-fails "norm past f32" big-norm -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (check "norm at f32 max" (fx= (dwopenresult-status max-norm) 0))
+       (open-fails "row zero" row0 -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (open-fails "row past i64" row-big -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (open-fails "short rows" short -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (open-fails "short norm" short-norm -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (open-fails "negative inf norm" neg-inf -1 "ERR_INVALID_ARG ALDW opening or starting stream")
+       (check "short norm allocates nothing" (and (no-leaks (dwopenresult-driver short-norm))
+                                                   (not (has-str "alloc-norm 4" (mock-log (dwopenresult-driver short-norm))))))
+       (check "row and norm extremes accepted" (fx= (dwopenresult-status edges) 0))
+       (check "last id is issued" (and (fx= (dwopenresult-status last-id) 0)
+                                       (= (dwopenresult-out-stream last-id) 1152921504606846975)))
+       (check "norm validation before source" (and (no-leaks (dwopenresult-driver nan))
+                                                    (has-str "alloc-entry" (mock-log (dwopenresult-driver nan)))
+                                                    (not (has-str "source-open x" (mock-log (dwopenresult-driver nan))))))
+       (open-fails "norm allocation" norm-alloc -6 "ERR_OOM ALDW opening or starting stream")
+       (check "norm allocation clean" (no-leaks (dwopenresult-driver norm-alloc)))
+       (open-fails "source io" source-io -5 "ERR_IO ALDW opening or starting stream (status -2)")
+       (open-fails "source nomem" source-nomem -6 "ERR_OOM ALDW opening or starting stream")
+       (check "failed source owns nothing" (no-leaks (dwopenresult-driver source-io)))
+       (open-fails "create format" create -5 "ERR_FORMAT ALDW opening or starting stream")
+       (open-fails "create nomem" create-nomem -6 "ERR_OOM ALDW opening or starting stream")
+       (check "create closes source" (and (no-leaks (dwopenresult-driver create))
+                                           (log-before "free-norm" "source-close 40" (mock-log (dwopenresult-driver create)))))
+       (open-fails "start io" start -5 "ERR_IO ALDW opening or starting stream (status -2)")
+       (check "start destroys native" (and (no-leaks (dwopenresult-driver start))
+                                            (log-before "start" "destroy" (mock-log (dwopenresult-driver start)))))
+       (check "start ignores destroy result" (and (fx= (dwopenresult-status start-stuck) -5)
+                                                   (fx= (mock-entries (dwopenresult-driver start-stuck)) 0)))
+       (check "open success" (and (fx= (dwopenresult-status good) 0) (= (dwopenresult-out-stream good) 1)
+                                  (equal (dwsessionstate-last-error (dwopenresult-state good)) "")))
+       (check "path ends at nul" (equal (mock-path gm) "shard.aldw"))
+       (check "converted backend and rows" (and (= (dwstreamconfig-backend gc) 1)
+                                                (equal (dwstreamconfig-table-rows gc) (list 10 20))
+                                                (= (dwstreamconfig-hash-seed gc) 7)))
+       (check "converted norm bits" (and (equal (dwstreamconfig-mean-f32-bits gc) (list 2147483648 1069547520))
+                                         (equal (dwstreamconfig-inv-std-f32-bits gc) (list 1065353216 1073741824))))
+       (check "open order" (and (log-before "alloc-entry" "alloc-norm 4" (mock-log gm))
+                                (log-before "alloc-norm 4" "source-open shard.aldw" (mock-log gm))
+                                (log-before "create" "free-norm" (mock-log gm))
+                                (log-before "free-norm" "start" (mock-log gm))
+                                (log-before "start" "leave 0" (mock-log gm))))
+       (check "open ownership" (and (fx= (mock-entries gm) 1) (fx= (mock-norms gm) 0)
+                                    (null (mock-sources gm)) (fx= (len (mock-natives gm)) 1)
+                                    (null (mock-violations gm)))))))
+
+;; One CUDA open gate case from named session flags.
+(def- cuda-open ((f (list sym))) -> (DwOpenResult Mock)
+  (open-default (dw-session-state-new) (fresh-mock f)))
+
+;; CUDA binding and capture gates for open, in the order the driver facts produce them.
+(def- test-cuda-open () -> i64
+  (+ (open-fails "bind failure wins arguments"
+                 (dw-ffi-open (dw-session-state-new) (fresh-mock '(cuda wrong-ctx set-fails poisoned)) 1 nil nil nil 0 nil 0 999)
+                 -11 "ERR_CUDA cuCtxSetCurrent failed for the session context")
+     (open-fails "no context" (cuda-open '(cuda no-ctx)) -11 "ERR_CUDA ALDW cannot bind the session context")
+     (check "gate does not test loaded" (fx= (dwopenresult-status (cuda-open '(cuda unloaded))) 0))
+     (open-fails "no current query" (cuda-open '(cuda no-get)) -11 "ERR_CUDA ALDW cannot bind the session context")
+     (open-fails "wrong context no setter" (cuda-open '(cuda wrong-ctx no-set))
+                 -11 "ERR_CUDA ALDW wrong current CUDA context")
+     (open-fails "wrong context unreadable" (cuda-open '(cuda wrong-ctx get-fails))
+                 -11 "ERR_CUDA ALDW wrong current CUDA context")
+     (check "setter binds session context" (fx= (dwopenresult-status (cuda-open '(cuda wrong-ctx))) 0))
+     (open-fails "capturing" (cuda-open '(cuda capturing))
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (open-fails "capture stuck" (cuda-open '(cuda stuck))
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (open-fails "user stream" (cuda-open '(cuda user))
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (open-fails "dlpack stream" (cuda-open '(cuda dlpack))
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (open-fails "user wins missing query" (cuda-open '(cuda user no-query))
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (open-fails "no capture query" (cuda-open '(cuda no-query))
+                 -9 "ERR_UNSUPPORTED ALDW requires CUDA stream capture query and asynchronous device copies")
+     (open-fails "no async copy" (cuda-open '(cuda no-async))
+                 -9 "ERR_UNSUPPORTED ALDW requires CUDA stream capture query and asynchronous device copies")
+     (open-fails "capture query failed" (cuda-open '(cuda query-fails))
+                 -11 "ERR_CUDA ALDW could not query CUDA capture state")
+     (open-fails "live capture" (cuda-open '(cuda live-capture))
+                 -9 "ERR_UNSUPPORTED ALDW cannot run during CUDA stream capture")
+     (check "cuda gate allocates nothing" (no-leaks (dwopenresult-driver (cuda-open '(cuda capturing)))))
+     (check "cuda backend forced"
+            (= (dwstreamconfig-backend (mock-cfg (dwopenresult-driver (cuda-open '(cuda))))) 2))))
+
+;; Close gates: cleanup ignores stream selection, while failure aborts ordinary capture.
+(def- test-close-gates () -> i64
+  (let* ((opened (cuda-open '(cuda)))
+         (st (dwopenresult-state opened))
+         (m (dwopenresult-driver opened))
+         (user (dw-ffi-close st (set-info m 1 (mk-info '(cuda user dlpack no-query))) 1 1))
+         (capturing (dw-ffi-close st (set-info m 1 (mk-info '(cuda capturing))) 1 1))
+         (retry (dw-ffi-close (dwcallresult-state capturing) (dwcallresult-driver capturing) 1 1))
+         (stuck (dw-ffi-close st (set-info m 1 (mk-info '(cuda stuck))) 1 1))
+         (bind (set-info m 1 (mk-info '(cuda wrong-ctx set-fails))))
+         (bind-stale (dw-ffi-close st bind 1 77))
+         (bind-close (dw-ffi-close st bind 1 1)))
+    (+ (check "cleanup ignores user stream" (and (fx= (dwcallresult-status user) 0)
+                                                  (no-leaks (dwcallresult-driver user))))
+       (check "capture refuses close" (and (fx= (dwcallresult-status capturing) -9)
+                                           (fx= (len (dwsessionstate-slots (dwcallresult-state capturing))) 1)))
+       (check "failed close aborts capture" (has-str "abort-capture" (mock-log (dwcallresult-driver capturing))))
+       (check "close retry succeeds" (and (fx= (dwcallresult-status retry) 0)
+                                           (no-leaks (dwcallresult-driver retry))))
+       (check "bind failure reaches enter"
+              (let ((log (mock-log (dwcallresult-driver bind-close))))
+                (and (has-str "enter 1 bind-failed" log) (fx= (count-str "enter 1" log) 1)
+                     (not (has-str "enter 1 bind-failed" (mock-log (dwcallresult-driver user)))))))
+       (check "stuck capture stays live" (and (fx= (dwcallresult-status stuck) -9)
+                                              (fx= (len (mock-natives (dwcallresult-driver stuck))) 1)))
+       (check "stale before bind gate" (and (fx= (dwcallresult-status bind-stale) -7)
+                                            (equal (dwsessionstate-last-error (dwcallresult-state bind-stale))
+                                                   "ERR_STALE_HANDLE ALDW stream")))
+       (check "bind failure close" (and (fx= (dwcallresult-status bind-close) -11)
+                                        (equal (dwsessionstate-last-error (dwcallresult-state bind-close))
+                                               "ERR_CUDA ALDW cannot bind the session context")
+                                        (fx= (len (mock-natives (dwcallresult-driver bind-close))) 1))))))
+
+;; One failed next-batch expectation, including the untouched sentinel and no consumed batch.
+(def- next-fails ((label str) (r (DwNextResult Mock)) (status i64) (text str)) -> i64
+  (check (cat label " got " (str (dwnextresult-status r)) " " (dwsessionstate-last-error (dwnextresult-state r)))
+         (and (fx= (dwnextresult-status r) status)
+              (equal (dwsessionstate-last-error (dwnextresult-state r)) text)
+              (sentinel-batch (dwnextresult-out r))
+              (balanced (dwnextresult-driver r)))))
+
+;; Polls after replacing one target tensor in an opened CPU session.
+(def- next-with-tensor ((handle int) (info DwTensorInfo)) -> (DwNextResult Mock)
+  (let ((opened (open-default (dw-session-state-new) (fresh-mock nil))))
+    (next-default (dwopenresult-state opened) (set-tensor (dwopenresult-driver opened) handle info) 1)))
+
+;; True iff an output batch holds the expected sequence and sparse prefix.
+(def- batch-is ((b (? DwBatch)) (seq int) (sparse int)) -> bool
+  (if (null b) nil (and (= (dwbatch-sequence b) seq) (= (dwbatch-sparse-ids b) sparse))))
+
+;; Stream identity, arguments, poison, and every target check in column order.
+(def- test-next-validation () -> i64
+  (let* ((opened (open-default (dw-session-state-new) (fresh-mock nil)))
+         (st (dwopenresult-state opened))
+         (m (dwopenresult-driver opened))
+         (stale (dw-ffi-next-batch st m 1 77 nil 0 nil))
+         (no-stream (dw-ffi-next-batch (dw-session-state-new) (fresh-mock nil) 1 1 nil 0 nil))
+         (args (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15) 6 (make-dwbatch 99 99)))
+         (count (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15 16) 5 (make-dwbatch 99 99)))
+         (negative (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15 16) -1 (make-dwbatch 99 99)))
+         (poison-args (dw-ffi-next-batch st (set-info m 1 (mk-info '(poisoned))) 1 1 nil 6 (make-dwbatch 99 99)))
+         (poisoned (next-default st (set-info m 1 (mk-info '(poisoned))) 1))
+         (first-wins (next-default st (set-tensor (set-tensor m 12 (mk-tensor 2 1 2 nil)) 11 (mk-tensor 1 8 0 nil)) 1))
+         (shutdown (next-default st (set-info m 1 (mk-info '(closed))) 1)))
+    (+ (check "stale before arguments" (and (fx= (dwnextresult-status stale) -7) (null (dwnextresult-out stale))))
+       (check "no stream stale" (fx= (dwnextresult-status no-stream) -7))
+       (next-fails "short targets" args -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
+       (next-fails "target count" count -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
+       (next-fails "negative target count" negative -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
+       (next-fails "arguments before poison next" poison-args -1
+                   "ERR_INVALID_ARG ALDW expected six targets and batch output")
+       (next-fails "poisoned next" poisoned -10 "ERR_SESSION_POISONED session is poisoned")
+       (next-fails "shutdown next" shutdown -3 "ERR_CLOSED session was shut down")
+       (next-fails "earlier column wins" first-wins -8 "ERR_BAD_DTYPE ALDW target 0")
+       (check "all targets peeked" (and (has-str "tensor 16" (mock-log (dwnextresult-driver first-wins)))
+                                        (not (has-str "acquire 0" (mock-log (dwnextresult-driver first-wins))))))
+       (next-fails "zero target" (dw-ffi-next-batch st m 1 1 (list 0 12 13 14 15 16) 6 (make-dwbatch 99 99))
+                   -7 "ERR_STALE_HANDLE ALDW target 0")
+       (next-fails "stale target" (dw-ffi-next-batch st m 1 1 (list 11 99 13 14 15 16) 6 (make-dwbatch 99 99))
+                   -7 "ERR_STALE_HANDLE ALDW target 1")
+       (next-fails "negative target" (dw-ffi-next-batch st m 1 1 (list -1 12 13 14 15 16) 6 (make-dwbatch 99 99))
+                   -7 "ERR_STALE_HANDLE ALDW target 0")
+       (next-fails "dtype target" (next-with-tensor 13 (mk-tensor 3 32 2 nil)) -8 "ERR_BAD_DTYPE ALDW target 2")
+       (next-fails "capacity target" (next-with-tensor 14 (mk-tensor 4 47 4 nil))
+                   -4 "ERR_TOO_LARGE ALDW target 3 capacity")
+       (next-fails "duplicate slot" (next-with-tensor 16 (mk-tensor 5 8 0 nil))
+                   -1 "ERR_INVALID_ARG duplicate ALDW target 5")
+       (next-fails "dtype before storage" (next-with-tensor 11 (mk-tensor 1 8 0 '(mmap)))
+                   -8 "ERR_BAD_DTYPE ALDW target 0")
+       (next-fails "storage before capacity" (next-with-tensor 11 (mk-tensor 1 1 8 '(mmap)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "capacity before duplicate" (next-with-tensor 16 (mk-tensor 5 7 0 nil))
+                   -4 "ERR_TOO_LARGE ALDW target 5 capacity")
+       (next-fails "mmap writable refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(mmap mmap-writable)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "readonly refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(readonly)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "optim refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(optim)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "metal tensor refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(metal)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "kv refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(kv)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "external refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(external)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "backend tensor refused" (next-with-tensor 11 (mk-tensor 1 8 8 '(cuda)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "null target pointer" (next-with-tensor 11 (mk-tensor 1 8 8 '(ptr0)))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (next-fails "empty null target lacks capacity" (next-with-tensor 11 (mk-tensor 1 0 8 '(ptr0)))
+                   -4 "ERR_TOO_LARGE ALDW target 0 capacity")
+       (next-fails "empty target lacks capacity" (next-with-tensor 11 (mk-tensor 1 0 8 nil))
+                   -4 "ERR_TOO_LARGE ALDW target 0 capacity")
+       (next-fails "duplicate before pointer" (next-with-tensor 16 (mk-tensor 5 8 0 '(ptr0)))
+                   -1 "ERR_INVALID_ARG duplicate ALDW target 5")
+       (next-fails "pointer past u64"
+                   (next-with-tensor 11 (make-dwtensorinfo 1 8 8 nil nil nil nil nil nil nil nil 18446744073709551616 0))
+                   -9 "ERR_UNSUPPORTED ALDW target 0 storage")
+       (check "pointer at u64"
+              (fx= (dwnextresult-status
+                     (next-with-tensor 11 (make-dwtensorinfo 1 8 8 nil nil nil nil nil nil nil nil 18446744073709551615 0)))
+                   0))
+       (check "largest handles"
+              (let* ((top 18446744073709551615)
+                     (mm (mock-with-tensors (mock-with-sessions (fresh-mock nil) (list (make-sess top (mk-info nil))))
+                                            (cons (make-tens top top (mk-tensor 1 8 8 nil)) (base-tensors top nil))))
+                     (o (dw-ffi-open (dw-session-state-new) mm top "x" (base-cfg) (list 10 20) 2
+                                     (list 0.0 1.5 1.0 2.0) 4 999)))
+                (and (fx= (dwopenresult-status o) 0)
+                     (fx= (dwnextresult-status
+                            (dw-ffi-next-batch (dwopenresult-state o) (dwopenresult-driver o) top 1
+                                               (list top 12 13 14 15 16) 6 (make-dwbatch 99 99)))
+                          0)))))))
+
+;; One poll on an opened CUDA stream whose session then changed. The targets are stale, so a missing
+;; gate shows up as another status, and a refusal must not look at a target or poll.
+(def- next-gated ((label str) (f (list sym)) (status i64) (text str)) -> i64
+  (let* ((opened (cuda-open '(cuda)))
+         (m (mock-with-rlog (set-info (dwopenresult-driver opened) 1 (mk-info f)) nil))
+         (r (dw-ffi-next-batch (dwopenresult-state opened) m 1 1 (list 91 92 93 94 95 96) 6 (make-dwbatch 99 99)))
+         (log (mock-log (dwnextresult-driver r))))
+    (fx+ (next-fails label r status text)
+         (check (cat label " touches nothing")
+                (and (not (has-str "tensor 91" log)) (not (has-str "acquire 777" log))
+                     (fx= (mock-cuda-copies (dwnextresult-driver r)) 0))))))
+
+;; Every CUDA gate outcome for next batch, plus the entry bind failure that precedes it.
+(def- test-next-gate () -> i64
+  (+ (next-gated "next bind failure" '(cuda wrong-ctx set-fails)
+                 -11 "ERR_CUDA cuCtxSetCurrent failed for the session context")
+     (next-gated "next no current query" '(cuda no-get) -11 "ERR_CUDA ALDW cannot bind the session context")
+     (next-gated "next wrong context" '(cuda wrong-ctx no-set) -11 "ERR_CUDA ALDW wrong current CUDA context")
+     (next-gated "next capturing" '(cuda capturing)
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (next-gated "next user stream" '(cuda user)
+                 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+     (next-gated "next no capture query" '(cuda no-query)
+                 -9 "ERR_UNSUPPORTED ALDW requires CUDA stream capture query and asynchronous device copies")
+     (next-gated "next query failed" '(cuda query-fails) -11 "ERR_CUDA ALDW could not query CUDA capture state")
+     (next-gated "next live capture" '(cuda live-capture)
+                 -9 "ERR_UNSUPPORTED ALDW cannot run during CUDA stream capture")
+     (check "next clean gate reaches targets"
+            (let* ((opened (cuda-open '(cuda)))
+                   (r (dw-ffi-next-batch (dwopenresult-state opened) (dwopenresult-driver opened) 1 1
+                                         (list 91 92 93 94 95 96) 6 (make-dwbatch 99 99))))
+              (and (fx= (dwnextresult-status r) -7) (has-str "tensor 91" (mock-log (dwnextresult-driver r))))))))
+
+;; Zero-capacity columns accept zero, while a named empty tensor still gets checked.
+(def- test-zero-columns () -> i64
+  (let* ((cfg (make-dwconfig 3 0 0 0 0 0 0 0 4 0 0 120 0))
+         (m0 (set-tensor (fresh-mock nil) 12 (mk-tensor 2 8 4 nil)))
+         (opened (dw-ffi-open (dw-session-state-new) m0 1 "x" cfg nil 0 nil 0 999))
+         (st (dwopenresult-state opened))
+         (slab (make-dwslab 5000 256 4 1
+                            (list (make-dwslabarg 0 0 8 0) (make-dwslabarg 5100 1 4 0)
+                                  (make-dwslabarg 0 0 4 0) (make-dwslabarg 0 0 4 0)
+                                  (make-dwslabarg 0 0 0 0) (make-dwslabarg 0 0 0 0))))
+         (m (mock-with-slab (dwopenresult-driver opened) slab))
+         (zeros (dw-ffi-next-batch st m 1 1 (list 0 12 0 0 0 0) 6 (make-dwbatch 99 99)))
+         (named-bad (dw-ffi-next-batch st (set-tensor m 11 (mk-tensor 1 0 0 '(ptr0))) 1 1
+                                       (list 11 12 0 0 0 0) 6 (make-dwbatch 99 99)))
+         (named-good (dw-ffi-next-batch st (set-tensor m 11 (mk-tensor 1 0 8 '(ptr0))) 1 1
+                                        (list 11 12 0 0 0 0) 6 (make-dwbatch 99 99))))
+    (+ (check "zero norm allocates nothing" (not (has-str "alloc-norm 0" (mock-log m))))
+       (check "zero columns copy offsets only"
+              (and (fx= (dwnextresult-status zeros) 0)
+                   (batch-is (dwnextresult-out zeros) 4 0)
+                   (fx= (mock-cpu-copies (dwnextresult-driver zeros)) 1)))
+       (next-fails "named empty dtype" named-bad -8 "ERR_BAD_DTYPE ALDW target 0")
+       (check "named empty needs no pointer" (fx= (dwnextresult-status named-good) 0)))))
+
+;; One poll case with a scripted native acquire status.
+(def- poll-case ((rc i64)) -> (DwNextResult Mock)
+  (let ((opened (open-default (dw-session-state-new) (fresh-mock nil))))
+    (next-default (dwopenresult-state opened) (mock-with-acquire-rc (dwopenresult-driver opened) rc) 1)))
+
+;; AGAIN, EOF, and poll errors touch neither targets nor the output.
+(def- test-polling () -> i64
+  (let* ((again (poll-case 1))
+         (eof (poll-case 2)))
+    (+ (next-fails "again" again 2 "")
+       (next-fails "eof" eof 3 "")
+       (check "again no copy or abort" (and (fx= (mock-cpu-copies (dwnextresult-driver again)) 0)
+                                            (not (has-str "invalidate" (mock-log (dwnextresult-driver again))))
+                                            (not (has-str "abort-capture" (mock-log (dwnextresult-driver again))))
+                                            (has-str "leave 2" (mock-log (dwnextresult-driver again)))))
+       (next-fails "poll io" (poll-case -2) -5 "ERR_IO ALDW polling a batch (status -2)")
+       (next-fails "poll format" (poll-case -3) -5 "ERR_FORMAT ALDW polling a batch")
+       (next-fails "poll limit" (poll-case -4) -4 "ERR_TOO_LARGE ALDW polling a batch")
+       (next-fails "poll nomem" (poll-case -5) -6 "ERR_OOM ALDW polling a batch")
+       (next-fails "poll cuda" (poll-case -6) -11 "ERR_CUDA ALDW polling a batch")
+       (next-fails "poll stopped" (poll-case -9) -5 "ERR_IO ALDW polling a batch (status -9)")
+       (check "entry clears old error"
+              (let* ((bad (poll-case -2))
+                     (poll (next-default (dwnextresult-state bad)
+                                         (mock-with-acquire-rc (dwnextresult-driver bad) 1) 1)))
+                (and (fx= (dwnextresult-status poll) 2)
+                     (equal (dwsessionstate-last-error (dwnextresult-state poll)) "")))))))
+
+;; Exact CPU and CUDA copies, including prefixes, stamps, streams, and invalidation counts.
+(def- test-copies () -> i64
+  (let* ((cpu-open (open-default (dw-session-state-new) (fresh-mock nil)))
+         (cpu (next-default (dwopenresult-state cpu-open) (dwopenresult-driver cpu-open) 1))
+         (cm (dwnextresult-driver cpu))
+         (gpu-open (open-default (dw-session-state-new) (fresh-mock '(cuda epoch0))))
+         (gpu (next-default (dwopenresult-state gpu-open) (dwopenresult-driver gpu-open) 1))
+         (gm (dwnextresult-driver gpu))
+         (sparse0 (next-default (dwopenresult-state cpu-open)
+                                (mock-with-slab (dwopenresult-driver cpu-open) (mk-slab 7 0 nil)) 1))
+         (gsparse0 (next-default (dwopenresult-state gpu-open)
+                                 (mock-with-slab (dwopenresult-driver gpu-open) (mk-slab 7 0 t)) 1))
+         (gm0 (dwnextresult-driver gsparse0)))
+    (+ (check "cpu batch" (and (fx= (dwnextresult-status cpu) 0) (batch-is (dwnextresult-out cpu) 0 1)
+                               (equal (dwsessionstate-last-error (dwnextresult-state cpu)) "")))
+       (check "cpu passes no compute stream" (and (has-str "acquire 0" (mock-log cm))
+                                                  (not (has-str "acquire 777" (mock-log cm)))))
+       (check "cpu exact prefixes"
+              (and (has-str "cpu-copy 11 5000 8" (mock-log cm)) (has-str "cpu-copy 12 5100 20" (mock-log cm))
+                   (has-str "cpu-copy 13 5200 8" (mock-log cm)) (has-str "cpu-copy 14 5300 48" (mock-log cm))
+                   (has-str "cpu-copy 15 5400 8" (mock-log cm)) (has-str "cpu-copy 16 5500 8" (mock-log cm))))
+       (check "cpu invalidates each write" (fx= (count-str "invalidate" (mock-log cm)) 6))
+       (check "cpu release after copy" (and (log-before "cpu-copy 16 5500 8" "release" (mock-log cm))
+                                            (null (mock-violations cm))))
+       (check "empty sparse skipped" (and (batch-is (dwnextresult-out sparse0) 7 0)
+                                           (fx= (mock-cpu-copies (dwnextresult-driver sparse0)) 5)
+                                           (fx= (count-str "invalidate" (mock-log (dwnextresult-driver sparse0))) 5)))
+       (check "cuda batch" (and (fx= (dwnextresult-status gpu) 0) (batch-is (dwnextresult-out gpu) 0 1)))
+       (check "cuda empty sparse skipped"
+              (and (batch-is (dwnextresult-out gsparse0) 7 0) (fx= (mock-cuda-copies gm0) 5)
+                   (not (has-str "stamp 13 1" (mock-log gm0))) (null (mock-violations gm0))))
+       (check "cuda acquire stream" (has-str "acquire 777" (mock-log gm)))
+       (check "cuda exact copies"
+              (and (has-str "cuda-copy 2001 5000 8 777" (mock-log gm))
+                   (has-str "cuda-copy 2003 5200 8 777" (mock-log gm))
+                   (has-str "cuda-copy 2006 5500 8 777" (mock-log gm))))
+       (check "cuda invalidates once" (and (fx= (count-str "invalidate" (mock-log gm)) 1)
+                                           (log-before "invalidate" "stamp 11 1" (mock-log gm))))
+       (check "cuda stamps before copy at epoch one"
+              (and (log-before "stamp 11 1" "cuda-copy 2001 5000 8 777" (mock-log gm))
+                   (log-before "stamp 16 1" "cuda-copy 2006 5500 8 777" (mock-log gm))
+                   (null (mock-violations gm)))))))
+
+;; A default slab with one column replaced.
+(def- slab-with-arg ((i i64) (arg DwSlabArg)) -> DwSlab
+  (let ((args (dwslab-args (mk-slab 0 1 nil))))
+    (make-dwslab 5000 1024 0 1
+                 (list (if (fx= i 0) arg (nth 0 args)) (if (fx= i 1) arg (nth 1 args))
+                       (if (fx= i 2) arg (nth 2 args)) (if (fx= i 3) arg (nth 3 args))
+                       (if (fx= i 4) arg (nth 4 args)) (if (fx= i 5) arg (nth 5 args))))))
+
+;; Polls one scripted slab in an opened CPU session.
+(def- next-with-slab ((slab DwSlab)) -> (DwNextResult Mock)
+  (let ((opened (open-default (dw-session-state-new) (fresh-mock nil))))
+    (next-default (dwopenresult-state opened) (mock-with-slab (dwopenresult-driver opened) slab) 1)))
+
+;; True iff a corrupt view was refused before copying and still released.
+(def- corrupt-refused ((label str) (r (DwNextResult Mock))) -> i64
+  (check label (and (fx= (dwnextresult-status r) -5)
+                    (equal (dwsessionstate-last-error (dwnextresult-state r))
+                           "ERR_INTERNAL ALDW batch view out of bounds")
+                    (sentinel-batch (dwnextresult-out r))
+                    (fx= (mock-cpu-copies (dwnextresult-driver r)) 0)
+                    (has-str "release" (mock-log (dwnextresult-driver r)))
+                    (null (mock-violations (dwnextresult-driver r))))))
+
+;; Corrupt internal views never reach the strict mock copy.
+(def- test-corrupt-slabs () -> i64
+  (+ (corrupt-refused "negative numel" (next-with-slab (slab-with-arg 2 (make-dwslabarg 5200 -1 4 0))))
+     (corrupt-refused "sparse past capacity" (next-with-slab (slab-with-arg 2 (make-dwslabarg 5200 5 4 0))))
+     (corrupt-refused "dense past capacity" (next-with-slab (slab-with-arg 0 (make-dwslabarg 5000 5 8 0))))
+     (corrupt-refused "null slab pointer" (next-with-slab (slab-with-arg 0 (make-dwslabarg 0 4 8 0))))
+     (corrupt-refused "slab dtype" (next-with-slab (slab-with-arg 0 (make-dwslabarg 5000 4 0 0))))
+     (corrupt-refused "slab flags" (next-with-slab (slab-with-arg 0 (make-dwslabarg 5000 4 8 1))))
+     (corrupt-refused "slab backend" (next-with-slab (mk-slab 0 1 t)))
+     (corrupt-refused "slab base" (next-with-slab (make-dwslab 0 1024 0 1 (dwslab-args (mk-slab 0 1 nil)))))
+     (corrupt-refused "slab bytes zero" (next-with-slab (make-dwslab 5000 0 0 1 (dwslab-args (mk-slab 0 1 nil)))))
+     (corrupt-refused "slab bytes past u64"
+                      (next-with-slab (make-dwslab 5000 18446744073709551616 0 1 (dwslab-args (mk-slab 0 1 nil)))))
+     (corrupt-refused "slab base past u64"
+                      (next-with-slab (make-dwslab 18446744073709551616 1024 0 1 (dwslab-args (mk-slab 0 1 nil)))))
+     (corrupt-refused "slab pointer past u64"
+                      (next-with-slab (slab-with-arg 0 (make-dwslabarg 18446744073709551616 4 8 0))))
+     (check "slab extremes accepted"
+            (let ((top 18446744073709551615))
+              (and (fx= (dwnextresult-status (next-with-slab (make-dwslab top top top 1 (dwslab-args (mk-slab 0 4 nil))))) 0)
+                   (fx= (dwnextresult-status (next-with-slab (make-dwslab 1 1 0 1 (dwslab-args (mk-slab 0 1 nil))))) 0)
+                   (fx= (dwnextresult-status (next-with-slab (slab-with-arg 0 (make-dwslabarg top 4 8 0)))) 0))))
+     (corrupt-refused "slab sequence past u64"
+                      (next-with-slab (make-dwslab 5000 1024 18446744073709551616 1 (dwslab-args (mk-slab 0 1 nil)))))
+     (corrupt-refused "short slab" (next-with-slab (make-dwslab 5000 1024 0 1 (list (make-dwslabarg 5000 4 8 0)))))))
+
+;; Copy failures consume the batch without poisoning; a release fault poisons and retains the lease.
+(def- test-copy-failures () -> i64
+  (let* ((cpu-open (open-default (dw-session-state-new) (fresh-mock nil)))
+         (cpu (next-default (dwopenresult-state cpu-open)
+                            (mock-with-cpu-fail-at (dwopenresult-driver cpu-open) 3) 1))
+         (gpu-open (open-default (dw-session-state-new) (fresh-mock '(cuda))))
+         (gpu (next-default (dwopenresult-state gpu-open)
+                            (mock-with-cuda-fail-at (dwopenresult-driver gpu-open) 3) 1))
+         (gpu-again (next-default (dwnextresult-state gpu)
+                                  (mock-with-slab (dwnextresult-driver gpu) (mk-slab 1 2 t)) 1))
+         (fault-open (open-default (dw-session-state-new) (fresh-mock '(cuda))))
+         (fault (next-default (dwopenresult-state fault-open)
+                              (mock-with-release-fault (dwopenresult-driver fault-open) t) 1))
+         (fault-next (next-default (dwnextresult-state fault) (dwnextresult-driver fault) 1))
+         (fault-close (dw-ffi-close (dwnextresult-state fault) (dwnextresult-driver fault) 1 1))
+         (fault-destroy (dw-ffi-destroy-session-stream (dwcallresult-state fault-close)
+                                                        (dwcallresult-driver fault-close) 1))
+         (both (next-default (dwopenresult-state gpu-open)
+                             (mock-with-release-fault (mock-with-cuda-fail-at (dwopenresult-driver gpu-open) 1) t) 1)))
+    (+ (next-fails "cpu copy failure" cpu -5 "ERR_IO mock host copy failed")
+       (check "cpu partial then release" (and (fx= (mock-cpu-copies (dwnextresult-driver cpu)) 3)
+                                              (has-str "release" (mock-log (dwnextresult-driver cpu)))
+                                              (not (has-str "poison" (mock-log (dwnextresult-driver cpu))))))
+       (next-fails "cuda copy failure" gpu -11 "ERR_CUDA ALDW copying a device batch")
+       (check "failing cuda target stamped" (and (has-str "stamp 13 9" (mock-log (dwnextresult-driver gpu)))
+                                                 (not (has-str "stamp 14 9" (mock-log (dwnextresult-driver gpu))))))
+       (check "copy failure does not poison" (and (fx= (dwnextresult-status gpu-again) 0)
+                                                  (batch-is (dwnextresult-out gpu-again) 1 2)))
+       (next-fails "release fault" fault -11 "ERR_CUDA ALDW releasing a batch")
+       (check "release fault retains lease"
+              (let ((slots (dwsessionstate-slots (dwnextresult-state fault))))
+                (and (dwstreamslot-leased (car slots)) (has-str "poison" (mock-log (dwnextresult-driver fault))))))
+       (next-fails "poisoned after release" fault-next -10 "ERR_SESSION_POISONED session is poisoned")
+       (check "close retries faulted lease"
+              (and (fx= (dwcallresult-status fault-close) -1)
+                   (equal (dwsessionstate-last-error (dwcallresult-state fault-close))
+                          "ERR_INVALID_ARG ALDW releasing the last batch")
+                   (fx= (len (mock-natives (dwcallresult-driver fault-close))) 1)))
+       (check "destroy forces faulted stream" (and (fx= (dwcallresult-status fault-destroy) 0)
+                                                   (no-leaks (dwcallresult-driver fault-destroy))
+                                                   (has-str "force stop join source-close dlclose free"
+                                                            (mock-log (dwcallresult-driver fault-destroy)))))
+       (next-fails "release wins copy" both -11 "ERR_CUDA ALDW releasing a batch"))))
+
+;; Close and destroy outcomes, including streams that stay live for a retry.
+(def- test-lifetime () -> i64
+  (let* ((opened (open-default (dw-session-state-new) (fresh-mock nil)))
+         (st (dwopenresult-state opened))
+         (m (dwopenresult-driver opened))
+         (wrong (dw-ffi-close st m 1 77))
+         (closed (dw-ffi-close st m 1 1))
+         (again (dw-ffi-close (dwcallresult-state closed) (dwcallresult-driver closed) 1 1))
+         (reopened (open-default (dwcallresult-state closed) (dwcallresult-driver closed)))
+         (old-id (next-default (dwopenresult-state reopened) (dwopenresult-driver reopened) 1))
+         (shutdown (dw-ffi-close st (set-info m 1 (mk-info '(closed))) 1 1))
+         (poisoned (dw-ffi-close st (set-info m 1 (mk-info '(poisoned))) 1 1))
+         (busy (dw-ffi-close st (mock-with-destroy-rc m -8) 1 1))
+         (busy-retry (dw-ffi-close (dwcallresult-state busy)
+                                   (mock-with-destroy-rc (dwcallresult-driver busy) 999) 1 1))
+         (invalid (dw-ffi-close st (mock-with-destroy-rc m -1) 1 1))
+         (drain (dw-ffi-close st (mock-with-destroy-rc m -6) 1 1))
+         (io (dw-ffi-close st (mock-with-destroy-rc m -2) 1 1))
+         (no-stream (dw-ffi-destroy-session-stream (dw-session-state-new) (fresh-mock nil) 1))
+         (unknown (dw-ffi-destroy-session-stream (dw-session-state-new) (fresh-mock nil) 77))
+         (gpu (cuda-open '(cuda)))
+         (gst (dwopenresult-state gpu))
+         (gm (dwopenresult-driver gpu))
+         (cap-destroy (dw-ffi-destroy-session-stream gst (set-info gm 1 (mk-info '(cuda capturing user))) 1))
+         (stuck-destroy (dw-ffi-destroy-session-stream gst (set-info gm 1 (mk-info '(cuda stuck))) 1))
+         (bind-destroy (dw-ffi-destroy-session-stream gst (set-info gm 1 (mk-info '(cuda wrong-ctx set-fails))) 1))
+         (busy-destroy (dw-ffi-destroy-session-stream st (mock-with-destroy-rc m -8) 1)))
+    (+ (check "wrong close id" (and (fx= (dwcallresult-status wrong) -7)
+                                    (fx= (len (mock-natives (dwcallresult-driver wrong))) 1)))
+       (check "close success" (and (fx= (dwcallresult-status closed) 0) (no-leaks (dwcallresult-driver closed))))
+       (check "double close stale" (fx= (dwcallresult-status again) -7))
+       (check "reopen gets new id" (and (fx= (dwopenresult-status reopened) 0)
+                                        (= (dwopenresult-out-stream reopened) 2)))
+       (next-fails "old id cannot drive reopened" old-id -7 "ERR_STALE_HANDLE ALDW stream")
+       (check "shutdown close" (fx= (dwcallresult-status shutdown) 0))
+       (check "poisoned close" (fx= (dwcallresult-status poisoned) 0))
+       (check "busy destroy stays live" (and (fx= (dwcallresult-status busy) -2)
+                                             (equal (dwsessionstate-last-error (dwcallresult-state busy))
+                                                    "ERR_BUSY ALDW closing stream")
+                                             (fx= (mock-entries (dwcallresult-driver busy)) 1)))
+       (check "busy close retry" (and (fx= (dwcallresult-status busy-retry) 0)
+                                      (no-leaks (dwcallresult-driver busy-retry))))
+       (check "invalid destroy stays live" (and (fx= (dwcallresult-status invalid) -1)
+                                                (fx= (len (mock-natives (dwcallresult-driver invalid))) 1)))
+       (check "cuda drain retires with error"
+              (and (fx= (dwcallresult-status drain) -11)
+                   (equal (dwsessionstate-last-error (dwcallresult-state drain)) "ERR_CUDA ALDW closing stream")
+                   (null (dwsessionstate-slots (dwcallresult-state drain)))
+                   (no-leaks (dwcallresult-driver drain))))
+       (check "io destroy stays live" (and (fx= (dwcallresult-status io) -5)
+                                           (fx= (len (mock-natives (dwcallresult-driver io))) 1)))
+       (check "destroy without stream" (and (fx= (dwcallresult-status no-stream) 0)
+                                            (left-times (dwcallresult-driver no-stream) 1 0)))
+       (check "refused destroy never enters or leaves"
+              (let ((um (dwcallresult-driver unknown)))
+                (and (fx= (dwcallresult-status unknown) -3) (balanced um) (fx= (mock-enters um) 0))))
+       (check "destroy leaves once after ordinary cleanup" (left-times (dwcallresult-driver cap-destroy) 2 0))
+       (check "destroy leaves once after forced teardown"
+              (and (left-times (dwcallresult-driver stuck-destroy) 2 0)
+                   (left-times (dwcallresult-driver busy-destroy) 2 0)))
+       (check "unbindable destroy leaves once"
+              (and (left-times (dwcallresult-driver bind-destroy) 2 0)
+                   (has-str "enter 1 bind-failed" (mock-log (dwcallresult-driver bind-destroy)))))
+       (check "destroy after shutdown leaves once"
+              (let ((r (dw-ffi-destroy-session-stream st (set-info m 1 (mk-info '(closed))) 1)))
+                (and (fx= (dwcallresult-status r) 0) (no-leaks (dwcallresult-driver r))
+                     (left-times (dwcallresult-driver r) 2 0))))
+       (check "close leaves once with its status"
+              (and (left-times (dwcallresult-driver closed) 2 0) (left-times (dwcallresult-driver wrong) 2 -7)
+                   (left-times (dwcallresult-driver busy) 2 -2)))
+       (check "destroy aborts then cleans"
+              (and (fx= (dwcallresult-status cap-destroy) 0) (no-leaks (dwcallresult-driver cap-destroy))
+                   (has-str "aux-join" (mock-log (dwcallresult-driver cap-destroy)))
+                   (not (has-str "force stop join source-close dlclose free"
+                                 (mock-log (dwcallresult-driver cap-destroy))))))
+       (check "destroy stuck forces without aux"
+              (and (fx= (dwcallresult-status stuck-destroy) 0) (no-leaks (dwcallresult-driver stuck-destroy))
+                   (not (has-str "aux-join" (mock-log (dwcallresult-driver stuck-destroy))))
+                   (has-str "force stop join source-close dlclose free"
+                            (mock-log (dwcallresult-driver stuck-destroy)))))
+       (check "destroy unbindable forces"
+              (and (fx= (dwcallresult-status bind-destroy) 0) (no-leaks (dwcallresult-driver bind-destroy))
+                   (equal (dwsessionstate-last-error (dwcallresult-state bind-destroy))
+                          "ERR_CUDA ALDW cannot bind the session context")))
+       (check "destroy busy forces" (and (fx= (dwcallresult-status busy-destroy) 0)
+                                         (no-leaks (dwcallresult-driver busy-destroy)))))))
+
+;; An opened pair of CPU sessions. The second native is busy, and its cancellation writer 73 is still
+;; open, so only the missing fork lock can keep the child from closing it.
+(def- two-sessions () -> (values DwSessionState Mock)
+  (let* ((m0 (mock-with-sessions (fresh-mock nil) (list (make-sess 1 (mk-info nil)) (make-sess 2 (mk-info nil)))))
+         (m1 (mock-with-tensors m0 (append (mock-tensors m0) (base-tensors 2 nil))))
+         (a (open-default (dw-session-state-new) m1))
+         (b (dw-ffi-open (dwopenresult-state a) (dwopenresult-driver a) 2 "other.aldw" (base-cfg)
+                         (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (m (dwopenresult-driver b))
+         (second (car (cdr (mock-natives m)))))
+    (values (dwopenresult-state b)
+            (mock-with-natives m (put-nat (mock-natives m)
+                                          (nat-with-fds (nat-with-busy second t)
+                                                        (make-dwstreamfds 53 63 73)))))))
+
+;; Session isolation and the full fork handler contract.
+(def- test-fork () -> i64
+  (bind (st m) (two-sessions)
+    (let* ((close-one (dw-ffi-close st m 1 1))
+           (other (dw-ffi-next-batch (dwcallresult-state close-one) (dwcallresult-driver close-one) 2 2
+                                     (list 11 12 13 14 15 16) 6 (make-dwbatch 99 99)))
+           (in-call (dw-ffi-atfork-prepare st m t t))
+           (no-entry (dw-ffi-atfork-prepare st m nil nil))
+           (prepared (dw-ffi-atfork-prepare st m nil t))
+           (parent (dw-ffi-atfork-parent (dwforkresult-state prepared) (dwforkresult-driver prepared) t))
+           (child (dw-ffi-atfork-child (dwforkresult-state prepared) (dwforkresult-driver prepared) nil t))
+           (unheld (dw-ffi-atfork-child st m nil nil))
+           (compiler (dw-ffi-atfork-child st m t nil))
+           (cm (dwforkresult-driver child)))
+      (+ (check "one stream in each session" (fx= (len (dwsessionstate-slots st)) 2))
+         (check "closing one leaves other" (and (fx= (dwcallresult-status close-one) 0)
+                                                (fx= (dwnextresult-status other) 0)))
+         (check "prepare in call does nothing" (and (not (dwforkresult-fork-held in-call))
+                                                    (not (has-str "trylock 41" (mock-log (dwforkresult-driver in-call))))))
+         (check "prepare without entry does nothing" (not (dwforkresult-fork-held no-entry)))
+         (check "prepare tries every stream"
+                (let ((slots (dwsessionstate-slots (dwforkresult-state prepared))))
+                  (and (dwforkresult-fork-held prepared) (dwstreamslot-fork-locked (car slots))
+                       (not (dwstreamslot-fork-locked (car (cdr slots)))))))
+         (check "parent unlocks held only"
+                (and (has-str "unlock 41" (mock-log (dwforkresult-driver parent)))
+                     (not (has-str "unlock 43" (mock-log (dwforkresult-driver parent))))
+                     (fx= (count-str "unlock 41" (mock-log (dwforkresult-driver parent))) 1)
+                     (fx= (len (dwsessionstate-slots (dwforkresult-state parent))) 2)))
+         (check "parent clears every fork lock"
+                (let* ((slots (dwsessionstate-slots (dwforkresult-state parent)))
+                       (twice (dw-ffi-atfork-parent (dwforkresult-state parent) (dwforkresult-driver parent) t)))
+                  (and (not (dwforkresult-fork-held parent)) (not (dwstreamslot-fork-locked (car slots)))
+                       (not (dwstreamslot-fork-locked (car (cdr slots))))
+                       (fx= (count-str "unlock 41" (mock-log (dwforkresult-driver twice))) 1))))
+         (check "parent without the entry unlocks nothing"
+                (let ((r (dw-ffi-atfork-parent (dwforkresult-state prepared) (dwforkresult-driver prepared) nil)))
+                  (not (has-str "unlock 41" (mock-log (dwforkresult-driver r))))))
+         (check "child closes stable descriptors"
+                (and (has-str "close-fd 51" (mock-log cm)) (has-str "close-fd 61" (mock-log cm))
+                     (has-str "close-fd 71" (mock-log cm)) (has-str "close-fd 53" (mock-log cm))
+                     (has-str "close-fd 63" (mock-log cm))))
+         (check "child leaves unlocked writer open" (not (has-str "close-fd 73" (mock-log cm))))
+         (check "child abandons and keeps ids"
+                (and (null (dwsessionstate-slots (dwforkresult-state child)))
+                     (= (dwsessionstate-last-id (dwforkresult-state child)) 2)))
+         (check "unheld child closes nothing"
+                (and (null (dwsessionstate-slots (dwforkresult-state unheld)))
+                     (not (has-str "close-fd 51" (mock-log (dwforkresult-driver unheld))))))
+         (check "compiler child untouched" (fx= (len (dwsessionstate-slots (dwforkresult-state compiler))) 2))
+         (check "locked missing writer skipped"
+                (let* ((opened (open-default (dw-session-state-new) (fresh-mock nil)))
+                       (mm (dwopenresult-driver opened))
+                       (n (car (mock-natives mm)))
+                       (mm1 (mock-with-natives mm (put-nat (mock-natives mm)
+                                                           (nat-with-fds n (make-dwstreamfds 51 61 -1)))))
+                       (prep (dw-ffi-atfork-prepare (dwopenresult-state opened) mm1 nil t))
+                       (kid (dw-ffi-atfork-child (dwforkresult-state prep) (dwforkresult-driver prep) nil t)))
+                  (and (has-str "close-fd 51" (mock-log (dwforkresult-driver kid)))
+                       (not (has-str "close-fd -1" (mock-log (dwforkresult-driver kid)))))))
+         (check "explicit backends match"
+                (and (fx= (dwopenresult-status
+                            (dw-ffi-open (dw-session-state-new) (fresh-mock nil) 1 "x"
+                                         (dwconfig-with-backend (base-cfg) 1) (list 10 20) 2
+                                         (list 0.0 1.5 1.0 2.0) 4 999)) 0)
+                     (fx= (dwopenresult-status
+                            (dw-ffi-open (dw-session-state-new) (fresh-mock '(cuda)) 1 "x"
+                                         (dwconfig-with-backend (base-cfg) 2) (list 10 20) 2
+                                         (list 0.0 1.5 1.0 2.0) 4 999)) 0)))))))
+
+;; n copies of x in front of acc.
+(def- (fill a) ((x a) (n i64) (acc (list a))) -> (list a)
+  (if (fx<= n 0) acc (fill x (fx- n 1) (cons x acc))))
+
+;; Entries per list in the large cases. Building any of these lists with a non-tail call overflows
+;; the default 8 MiB stack at this size.
+(def- large-n () -> i64 300000)
+
+;; Opens, then closes, one stream whose config carries d dense columns and nt tables. The open must
+;; keep every value, own exactly one entry, and pair its enter with a leave.
+(def- large-open ((label str) (d i64) (nt i64)) -> i64
+  (let* ((cfg (make-dwconfig 1 d nt 0 0 1 0 0 2 0 0 4096 7))
+         (cfg1 (if (fx> nt 0) (dwconfig-with-max-sparse-ids cfg 4) cfg))
+         (r (dw-ffi-open (dw-session-state-new) (fresh-mock nil) 1 "big.aldw" cfg1
+                         (fill 10 nt nil) nt (fill 0.5 d (fill 2.0 d nil)) (fx* d 2) 999))
+         (m (dwopenresult-driver r))
+         (sc (mock-cfg m))
+         (closed (dw-ffi-close (dwopenresult-state r) m 1 1))
+         (cm (dwcallresult-driver closed)))
+    (+ (check (cat label " opens with status 0")
+              (and (fx= (dwopenresult-status r) 0) (= (dwopenresult-out-stream r) 1) (left-times m 1 0)))
+       (check (cat label " keeps every value")
+              (and (equal (dwstreamconfig-table-rows sc) (fill 10 nt nil))
+                   (equal (dwstreamconfig-mean-f32-bits sc) (fill 1056964608 d nil))
+                   (equal (dwstreamconfig-inv-std-f32-bits sc) (fill 1073741824 d nil))))
+       (check (cat label " owns one entry") (and (fx= (mock-entries m) 1) (fx= (mock-norms m) 0) (null (mock-sources m))))
+       (check (cat label " close frees everything")
+              (and (fx= (dwcallresult-status closed) 0) (no-leaks cm) (left-times cm 2 0))))))
+
+;; CPU slots for sessions n down to 1 in front of acc, all on native stream 41.
+(def- many-slots ((n int) (acc (list DwStreamSlot))) -> (list DwStreamSlot)
+  (if (<= n 0)
+    acc
+    (many-slots (- n 1)
+                (cons (make-dwstreamslot n n 41 nil (list 8 20 32 48 8 8) (list 8 2 4 4 0 0) nil
+                                         (make-dwslab 0 0 0 0 nil) nil)
+                      acc))))
+
+;; How many slots hold their fork lock.
+(def- count-locked ((slots (list DwStreamSlot)) (n i64)) -> i64
+  (if (null slots) n (count-locked (cdr slots) (if (dwstreamslot-fork-locked (car slots)) (fx+ n 1) n))))
+
+;; Large dense widths, table counts, and slot lists. The slot cases act on the last session, so every
+;; lookup, update, and fork handler walks the whole list.
+(def- test-large () -> i64
+  (let* ((n (large-n))
+         (base (dwopenresult-driver (open-default (dw-session-state-new) (fresh-mock nil))))
+         (m (mock-with-rlog (mock-with-tensors (mock-with-sessions base (list (make-sess n (mk-info nil))
+                                                                            (make-sess (fx+ n 1) (mk-info nil))))
+                                               (base-tensors n nil))
+                            nil))
+         (st (make-dwsessionstate n (many-slots n nil) ""))
+         (polled (dw-ffi-next-batch st m n n (list 11 12 13 14 15 16) 6 (make-dwbatch 99 99)))
+         (closed (dw-ffi-close (dwnextresult-state polled) (dwnextresult-driver polled) n n))
+         (added (dw-ffi-open st m (fx+ n 1) "x" (base-cfg) (list 10 20) 2 (list 0.0 1.5 1.0 2.0) 4 999))
+         (prepared (dw-ffi-atfork-prepare st m nil t))
+         (parent (dw-ffi-atfork-parent (dwforkresult-state prepared) (dwforkresult-driver prepared) t))
+         (child (dw-ffi-atfork-child (dwforkresult-state prepared) (dwforkresult-driver prepared) nil t)))
+    (+ (large-open "100,000 dense" 100000 0)
+       (large-open "large dense" n 2)
+       (large-open "200,000 tables" 2 200000)
+       (large-open "large tables" 0 n)
+       (check "large slot list polls its last session"
+              (and (fx= (dwnextresult-status polled) 0) (left-times (dwnextresult-driver polled) 2 0)
+                   (fx= (len (dwsessionstate-slots (dwnextresult-state polled))) n)))
+       (check "large slot list closes its last session"
+              (and (fx= (dwcallresult-status closed) 0) (no-leaks (dwcallresult-driver closed))
+                   (fx= (len (dwsessionstate-slots (dwcallresult-state closed))) (fx- n 1))))
+       (check "large slot list takes one more"
+              (and (fx= (dwopenresult-status added) 0) (balanced (dwopenresult-driver added))
+                   (fx= (len (dwsessionstate-slots (dwopenresult-state added))) (fx+ n 1))))
+       (check "large prepare locks every stream"
+              (fx= (count-locked (dwsessionstate-slots (dwforkresult-state prepared)) 0) n))
+       (check "large parent unlocks every stream"
+              (and (fx= (count-str "unlock 41" (mock-rlog (dwforkresult-driver parent))) n)
+                   (fx= (len (dwsessionstate-slots (dwforkresult-state parent))) n)
+                   (fx= (count-locked (dwsessionstate-slots (dwforkresult-state parent)) 0) 0)))
+       (check "large child closes three descriptors per stream"
+              (fx= (len (mock-rlog (dwforkresult-driver child))) (fx* n 4))))))
+
+;; The signature and body of the definition called name, or nil when forms has none.
+(def- def-body ((forms any) (name sym)) -> any
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (pairp (cdr (car forms))) (eq (car (cdr (car forms))) name)) (cdr (cdr (car forms))))
+    (t (def-body (cdr forms) name))))
+
+;; Compares the pure error catalog and CUDA gate with the C leaves they restate. The leaf file is
+;; freestanding and cannot be imported, so this reads both sources and compares parsed definitions.
+(def- test-leaf-parity () -> i64 !fs-ro
+  (let ((leaves (parse-lisp (read-file "ext/ml/kernels/rt_dw_stream_leaves.aln")))
+        (api (cdr (car (parse-lisp (read-file "ext/ml/rt_aln/submods/submods_dw_ctx_api.aln"))))))
+    (let ((same (lambda (leaf ours)
+                     (let ((want (def-body leaves leaf)))
+                       (check (cat "leaf parity " (str leaf)) (and (pairp want) (equal want (def-body api ours))))))))
+      (+ (same 'msg-text 'msg-text) (same 'msg-status 'msg-status) (same 'ffi-status 'ffi-status)
+         (same 'status-prefix 'status-prefix) (same 'dw-fs-ffi-cuda-gate 'dw-session-cuda-gate)))))
+
+;; Runs every section and reports the exact check count.
+(def main () -> i64 (!io !fs-ro)
+  (let ((n (+ (test-messages) (test-config) (test-open-order) (test-open-rollback) (test-cuda-open)
+              (test-close-gates) (test-next-validation) (test-next-gate) (test-zero-columns) (test-polling)
+              (test-copies) (test-corrupt-slabs) (test-copy-failures) (test-lifetime) (test-fork)
+              (test-large) (test-leaf-parity))))
+    (print (cat "[PASS] submods_dw_ctx checks=" (str n)))
+    0))
+
+;; Entry point for alien-run.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (main))

@@ -1,0 +1,605 @@
+;;; ext/ml/rt_aln/submods/submods_dw_ctx.aln -- Pure-Alien session data-warehouse stream FFI.
+;;;
+;;; This module owns the three session stream calls declared in ext/ml/rt_ffi_api.h and implemented by
+;;; ext/ml/rt_ffi_dw.h inside ext/ml/alien_ml_rt_lib.c: open, next batch, and close. It also owns the
+;;; stream parts of session destroy and the fork handlers. The standalone stream engine, the session
+;;; and tensor registries, file I/O, and CUDA all stay behind the effect-polymorphic DwSessionDriver
+;;; trait, so no effectful closure lives in a struct or map here.
+;;;
+;;; A caller serializes calls as the C entry mutex does, then threads DwSessionState and its driver
+;;; through every call, which is what makes rollback and last-error text visible without hidden
+;;; process state. Session ids, tensor handles, pointers, counts, and config fields use exact int
+;;; arithmetic because the C ABI carries full u64 values that do not fit an Alien fixnum. Optional
+;;; values model NULL, and each result returns the caller's prior output value unchanged unless the
+;;; C code would have written through that pointer.
+;;;
+;;; The FFI adapter owns two parts of the C contract:
+;;;   - C keeps the last error per thread, while DwSessionState carries one text. After each open, next
+;;;     batch, close, or destroy call, the adapter must save that text for the calling thread.
+;;;   - Every successful enter gets exactly one leave with the call's status, and a refused entry gets
+;;;     neither. On a negative status ffi_leave aborts an open CUDA capture and joins the aux stream.
+;;;     The driver's leave must do that: this module only passes it the status, and asks for an abort
+;;;     itself only at the start of destroy.
+
+(module submods_dw_ctx
+  (import submods_dw_ctx_api)
+  (export dw-ffi-open dw-ffi-next-batch dw-ffi-close dw-ffi-destroy-session-stream
+          dw-ffi-atfork-prepare dw-ffi-atfork-parent dw-ffi-atfork-child)
+
+  ;; Entry bookkeeping for one call, before the driver receives its enter effect.
+  (struct DwEnter (status i64) (info DwSessionInfo) (bind-failed bool) (current-ctx int))
+
+  ;; True iff x fits the u64 fields of the C ABI.
+  (def- u64? ((x int)) -> bool
+    (and (>= x 0) (<= x 18446744073709551615)))
+
+  ;; Entries of rev in reverse order, followed by tail. List helpers here build their result backwards
+  ;; in an accumulator, so a config with millions of entries cannot exhaust the stack.
+  (def- (rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; The first n entries of xs after acc, or all of them when the list is shorter; callers pass nil.
+  (def- (take-n a) ((xs (list a)) (n int) (acc (list a))) -> (list a)
+    (if (or (<= n 0) (null xs)) (rev-onto acc nil) (take-n (cdr xs) (- n 1) (cons (car xs) acc))))
+
+  ;; Entries of xs after the first n, which is how the normalization halves split.
+  (def- (drop-n a) ((xs (list a)) (n int)) -> (list a)
+    (if (or (<= n 0) (null xs)) xs (drop-n (cdr xs) (- n 1))))
+
+  ;; The path the C code would see, ending at the first NUL byte.
+  (def- c-path ((path str)) -> str
+    (let ((at (bytes-find-byte path 0 0)))
+      (if (fx>= at 0) (sub path 0 at) path)))
+
+  ;; Records a failure message in state and returns the updated state with its RT_FFI status.
+  ;; A nonnegative code leaves the previous, already cleared, last error alone.
+  (def- dw-status ((state DwSessionState) (msg i64) (rc i64)) -> (values DwSessionState i64)
+    (let ((r (dw-session-ffi-msg msg rc 128)))
+      (values (if (fx< (car r) 0) (dwsessionstate-with-last-error state (cdr r)) state) (car r))))
+
+  ;; True iff a normalization value is finite and within f32 range, checked on magnitude bits so
+  ;; NaN and both infinities fail the same compare as the C leaf.
+  (def- norm-ok? ((x f64)) -> bool
+    (let* ((bits (f64->bits x))
+           (mag (if (>= bits 9223372036854775808) (- bits 9223372036854775808) bits)))
+      (<= mag 5183643170566569984)))
+
+  ;; True iff every normalization value in xs can narrow to f32.
+  (def- norms-ok? ((xs (list f64))) -> bool
+    (or (null xs) (and (norm-ok? (car xs)) (norms-ok? (cdr xs)))))
+
+  ;; True iff every table row count lies in the positive i64 range the hash accepts.
+  (def- rows-ok? ((xs (list int))) -> bool
+    (or (null xs)
+        (and (>= (car xs) 1) (<= (car xs) 9223372036854775807) (rows-ok? (cdr xs)))))
+
+  ;; Narrows normalization values to f32 bits with round-to-nearest-even; callers pass nil for acc.
+  (def- norm-bits ((xs (list f64)) (acc (list i64))) -> (list i64)
+    (if (null xs) (rev-onto acc nil) (norm-bits (cdr xs) (cons (f64->f32-bits (car xs)) acc))))
+
+  ;; Converts a validated config for the standalone engine; the session backend replaces the
+  ;; requested one, and a zero dense width carries no normalization arrays.
+  (def- convert-config ((c DwConfig) (rows (list int)) (norm (list f64)) (cuda bool)) -> DwStreamConfig
+    (let ((d (dwconfig-d-dense c)))
+      (make-dwstreamconfig
+        (dwconfig-batch-size c) d (dwconfig-n-tables c) (dwconfig-n-uhm-seqs c) (dwconfig-uhm-max-len c)
+        (dwconfig-n-task-labels c) (if cuda 2 1) (dwconfig-repeat c) (dwconfig-sparse-offset-dtype c)
+        (dwconfig-max-sparse-ids c) (dwconfig-max-uhm-ids c) (dwconfig-max-frame-bytes c) rows
+        (dwconfig-hash-seed c)
+        (if (> d 0) (norm-bits (take-n norm d nil) nil) nil)
+        (if (> d 0) (norm-bits (drop-n norm d) nil) nil))))
+
+  ;; The stream a session holds, if any.
+  (def- find-slot ((slots (list DwStreamSlot)) (handle int)) -> (? DwStreamSlot)
+    (cond
+      ((null slots) nil)
+      ((= (dwstreamslot-handle (car slots)) handle) (car slots))
+      (t (find-slot (cdr slots) handle))))
+
+  ;; Slots with slot replacing the same session's entry in place; callers pass nil for acc.
+  (def- put-slot ((slots (list DwStreamSlot)) (slot DwStreamSlot) (acc (list DwStreamSlot))) -> (list DwStreamSlot)
+    (cond
+      ((null slots) (rev-onto acc (list slot)))
+      ((= (dwstreamslot-handle (car slots)) (dwstreamslot-handle slot)) (rev-onto acc (cons slot (cdr slots))))
+      (t (put-slot (cdr slots) slot (cons (car slots) acc)))))
+
+  ;; Slots without a session's entry; callers pass nil for acc.
+  (def- drop-slot ((slots (list DwStreamSlot)) (handle int) (acc (list DwStreamSlot))) -> (list DwStreamSlot)
+    (cond
+      ((null slots) (rev-onto acc nil))
+      ((= (dwstreamslot-handle (car slots)) handle) (rev-onto acc (cdr slots)))
+      (t (drop-slot (cdr slots) handle (cons (car slots) acc)))))
+
+  ;; State with one stream slot updated.
+  (def- state-put ((state DwSessionState) (slot DwStreamSlot)) -> DwSessionState
+    (dwsessionstate-with-slots state (put-slot (dwsessionstate-slots state) slot nil)))
+
+  ;; A blank session snapshot for a call that never entered a session.
+  (def- no-session () -> DwSessionInfo
+    (make-dwsessioninfo nil nil nil nil nil nil 0 nil nil 0 nil nil nil nil nil nil nil nil nil 0 0 0))
+
+  ;; Whether binding the session context failed, and which context is current afterwards.
+  ;; A missing driver, context, or setter binds nothing and still succeeds, as the C entry does.
+  (def- bind-cuda ((info DwSessionInfo)) -> (values bool int)
+    (let ((current (dwsessioninfo-current-ctx info))
+          (ctx (dwsessioninfo-cuda-ctx info)))
+      (cond
+        ((or (not (dwsessioninfo-is-cuda info)) (not (dwsessioninfo-cuda-loaded info))
+             (<= ctx 0) (not (dwsessioninfo-set-current-present info)))
+         (values nil current))
+        ((and (dwsessioninfo-get-current-present info) (dwsessioninfo-get-current-ok info) (= current ctx))
+         (values nil current))
+        ((not (dwsessioninfo-set-current-ok info)) (values t current))
+        (t (values nil ctx)))))
+
+  ;; Enters a session in C order: a live handle, shutdown, then CUDA binding, which close and destroy
+  ;; may continue past. A successful entry clears the last error before the driver enter effect. A
+  ;; refusal happens before that effect, so it gets no leave and any open capture stays as it was.
+  (def- (enter-session d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (allow-closed bool))
+      -> (values DwSessionState d DwEnter) !e
+    (if (or (< handle 1) (not (u64? handle)))
+      (values (dwsessionstate-with-last-error state "ERR_CLOSED not a live in-process runtime") drv
+              (make-dwenter -3 (no-session) nil 0))
+      (bind (drv1 info) (dw-driver-session drv handle)
+        (cond
+          ((null info)
+           (values (dwsessionstate-with-last-error state "ERR_CLOSED not a live in-process runtime") drv1
+                   (make-dwenter -3 (no-session) nil 0)))
+          ((and (dwsessioninfo-closed info) (not allow-closed))
+           (values (dwsessionstate-with-last-error state "ERR_CLOSED session was shut down") drv1
+                   (make-dwenter -3 (no-session) nil 0)))
+          (t
+           (bind (failed current) (bind-cuda info)
+             (if (and failed (not allow-closed))
+               (values (dwsessionstate-with-last-error
+                         state "ERR_CUDA cuCtxSetCurrent failed for the session context")
+                       drv1 (make-dwenter -11 (no-session) t current))
+               (values (dwsessionstate-with-last-error state "")
+                       (dw-driver-enter drv1 handle failed)
+                       (make-dwenter 0 info failed current)))))))))
+
+  ;; The CUDA facts word for a copy or a cleanup, read from a session snapshot. C makes the optional
+  ;; capture query only for a copy whose earlier facts are clean, so the query bits need the same.
+  (def- cuda-facts ((info DwSessionInfo) (bind-failed bool) (current int) (copy bool)) -> i64
+    (let* ((queryable (and (not bind-failed) (> (dwsessioninfo-cuda-ctx info) 0)
+                           (dwsessioninfo-get-current-present info)))
+           (f0 (+ (if queryable 1 0)
+                  (+ (if (and queryable (dwsessioninfo-get-current-ok info)
+                              (= current (dwsessioninfo-cuda-ctx info))) 2 0)
+                     (+ (if (or (dwsessioninfo-capturing info) (dwsessioninfo-capture-stuck info)) 4 0)
+                        (if (or (dwsessioninfo-user-streams info) (dwsessioninfo-dlpack-stream-active info)) 8 0))))))
+      (if (and copy (fx= f0 3) (dwsessioninfo-capture-query-present info)
+               (dwsessioninfo-async-copy-present info))
+        (+ f0 (+ 16 (cond
+                      ((not (dwsessioninfo-capture-query-ok info)) 32)
+                      ((not (fx= (dwsessioninfo-capture-status info) 0)) 64)
+                      (t 0))))
+        f0)))
+
+  ;; The session compute stream gate, as a message id or zero.
+  (def- cuda-gate-msg ((info DwSessionInfo) (bind-failed bool) (current int) (copy bool)) -> i64
+    (dw-session-cuda-gate (cuda-facts info bind-failed current copy) (if copy 1 0)))
+
+  ;; Frees the normalization buffer when one was allocated.
+  (def- (free-norm-if d !e :where (DwSessionDriver d !e)) ((drv d) (nnorm int)) -> d !e
+    (if (> nnorm 0) (dw-driver-free-norm drv) drv))
+
+  ;; Opens the file source and starts the engine while the session context is current. On failure the
+  ;; caller still owns the source and closes it here, apart from a failed open that owns nothing.
+  (def- (start-stream d !e :where (DwSessionDriver d !e))
+      ((drv d) (path str) (c DwConfig) (rows (? (list int))) (norm (? (list f64))) (nnorm int) (cuda bool))
+      -> (values d i64 int) !e
+    (let* ((nt (dwconfig-n-tables c))
+           (row-xs (if (null rows) nil rows))
+           (norm-xs (if (null norm) nil norm))
+           (row-prefix (take-n row-xs nt nil))
+           (norm-prefix (take-n norm-xs nnorm nil))
+           (valid (and (>= (len row-xs) nt) (>= (len norm-xs) nnorm)
+                       (norms-ok? norm-prefix) (rows-ok? row-prefix))))
+      (if (not valid)
+        (values drv -1 0)
+        (bind (drv1 allocated)
+            (if (> nnorm 0) (dw-driver-alloc-norm drv nnorm) (values drv t))
+          (if (not allocated)
+            (values drv1 -5 0)
+            (bind (drv2 source nomem) (dw-driver-source-file-open drv1 path)
+              (let ((nn nnorm))
+                (if (<= source 0)
+                  (values (free-norm-if drv2 nn) (if nomem -5 -2) 0)
+                  (bind (drv3 rc native)
+                      (dw-driver-stream-create drv2 source (convert-config c row-prefix norm-prefix cuda))
+                    (let* ((drv4 (free-norm-if drv3 nn))
+                           (rc1 (if (and (fx= rc 0) (<= native 0)) -2 rc)))
+                      (if (not (fx= rc1 0))
+                        (values (dw-driver-source-close drv4 source) rc1 0)
+                        (bind (drv5 src) (dw-driver-stream-start drv4 native)
+                          (if (fx= src 0)
+                            (values drv5 0 native)
+                            (bind (drv6 ignored) (dw-driver-stream-destroy drv5 native)
+                              (values drv6 src 0)))))))))))))))
+
+  ;; The entered half of open; the public call adds the leave effect to every status.
+  (def- (open-entered d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (entered DwEnter) (path (? str)) (c (? DwConfig))
+       (rows (? (list int))) (nrows int) (norm (? (list f64))) (nnorm int) (out (? int)))
+      -> (DwOpenResult d) !e
+    (let ((info (dwenter-info entered)))
+      (cond
+        ((or (null out) (null path) (= (len (c-path path)) 0) (null c)
+             (and (not (= nrows 0)) (null rows)) (and (not (= nnorm 0)) (null norm)))
+         (bind (s1 rc) (dw-status state 1 0) (make-dwopenresult s1 drv rc out)))
+        ((dwsessioninfo-poisoned info)
+         (make-dwopenresult
+           (dwsessionstate-with-last-error state "ERR_SESSION_POISONED session is poisoned") drv -10 out))
+        ((not (null (find-slot (dwsessionstate-slots state) handle)))
+         (bind (s1 rc) (dw-status state 2 0) (make-dwopenresult s1 drv rc out)))
+        ((= (dwsessionstate-last-id state) 1152921504606846975)
+         (bind (s1 rc) (dw-status state 3 0) (make-dwopenresult s1 drv rc out)))
+        (t
+         (let* ((checked (dw-session-config-check c nrows nnorm))
+                (cuda (dwsessioninfo-is-cuda info))
+                (gate (if cuda (cuda-gate-msg info (dwenter-bind-failed entered) (dwenter-current-ctx entered) t) 0)))
+           (cond
+             ((not (fx= (dwcfgout-status checked) 0))
+              (bind (s1 rc) (dw-status state 9 (dwcfgout-status checked)) (make-dwopenresult s1 drv rc out)))
+             ((or (dwsessioninfo-is-metal info)
+                  (and (not (= (dwconfig-backend c) 0)) (not (= (dwconfig-backend c) (if cuda 2 1)))))
+              (bind (s1 rc) (dw-status state 4 0) (make-dwopenresult s1 drv rc out)))
+             ((dwsessioninfo-has-vulkan info)
+              (bind (s1 rc) (dw-status state 5 0) (make-dwopenresult s1 drv rc out)))
+             ((not (fx= gate 0))
+              (bind (s1 rc) (dw-status state gate 0) (make-dwopenresult s1 drv rc out)))
+             (t
+              (bind (drv1 entry) (dw-driver-alloc-entry drv)
+                (if (not entry)
+                  (bind (s1 rc) (dw-status state 6 0) (make-dwopenresult s1 drv1 rc out))
+                  (bind (drv2 src native) (start-stream drv1 (c-path path) c rows norm nnorm cuda)
+                    (if (not (fx= src 0))
+                      (bind (s1 rc) (dw-status state 10 src)
+                        (make-dwopenresult s1 (dw-driver-free-entry drv2) rc out))
+                      (let* ((id (+ (dwsessionstate-last-id state) 1))
+                             (slot (make-dwstreamslot handle id native cuda (dwcfgout-caps checked)
+                                                      (dwcfgout-dtypes checked) nil (make-dwslab 0 0 0 0 nil) nil))
+                             (s1 (dwsessionstate-with-slots
+                                   (dwsessionstate-with-last-id state id)
+                                   (append (dwsessionstate-slots state) (list slot)))))
+                        (make-dwopenresult s1 drv2 0 id)))))))))))))
+
+  ;; Opens and starts one regular-file stream per session. Backend zero follows the session, while
+  ;; CPU and CUDA must match it; the id is issued only after the engine has started.
+  (def (dw-ffi-open d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (path (? str)) (c (? DwConfig))
+       (rows (? (list int))) (nrows int) (norm (? (list f64))) (nnorm int) (out (? int)))
+      -> (DwOpenResult d) !e
+    (bind (s1 drv1 entered) (enter-session state drv handle nil)
+      (if (not (fx= (dwenter-status entered) 0))
+        (make-dwopenresult s1 drv1 (dwenter-status entered) out)
+        (let ((r (open-entered s1 drv1 handle entered path c rows nrows norm nnorm out)))
+          (make-dwopenresult (dwopenresult-state r)
+                             (dw-driver-leave (dwopenresult-driver r) handle (dwopenresult-status r))
+                             (dwopenresult-status r) (dwopenresult-out-stream r))))))
+
+  ;; Peeks at every requested tensor before any target check runs, as the C loop does. Callers pass
+  ;; nil for acc.
+  (def- (lookup-targets d !e :where (DwSessionDriver d !e))
+      ((drv d) (handle int) (targets (list int)) (acc (list DwTensorInfo))) -> (values d (list DwTensorInfo)) !e
+    (if (null targets)
+      (values drv (rev-onto acc nil))
+      (bind ((drv1 d) (info (? DwTensorInfo)))
+          (if (and (>= (car targets) 0) (u64? (car targets)))
+            (dw-driver-tensor drv handle (car targets))
+            (values drv nil))
+        (lookup-targets drv1 handle (cdr targets)
+                        (cons (if (null info) (make-dwtensorinfo 0 0 0 nil nil nil nil nil nil nil nil 0 0) info) acc)))))
+
+  ;; True iff a tensor's storage can receive a batch column. Mappings fail even when writable, so a
+  ;; CPU copy cannot fault midway. C does not look at the pointer here, and neither does this check.
+  (def- target-writable? ((info DwTensorInfo) (cuda bool)) -> bool
+    (and (eq (dwtensorinfo-is-cuda info) cuda)
+         (not (dwtensorinfo-is-mmap info)) (not (dwtensorinfo-is-metal info))
+         (not (dwtensorinfo-is-kv-pool info)) (not (dwtensorinfo-is-external info))
+         (not (dwtensorinfo-is-readonly info)) (not (dwtensorinfo-is-optim-state info))))
+
+  ;; True iff a column of cap bytes has a usable pointer to copy into; an empty column needs none.
+  (def- target-ptr? ((info DwTensorInfo) (cuda bool) (cap int)) -> bool
+    (let ((ptr (if cuda (dwtensorinfo-dev-ptr info) (dwtensorinfo-host-ptr info))))
+      (or (= cap 0) (and (> ptr 0) (u64? ptr)))))
+
+  ;; True iff an earlier target already resolved to this slot.
+  (def- target-dup? ((infos (list DwTensorInfo)) (slot int) (j i64) (i i64)) -> bool
+    (cond
+      ((fx>= j i) nil)
+      ((= (dwtensorinfo-slot (nth j infos)) slot) t)
+      (t (target-dup? infos slot (fx+ j 1) i))))
+
+  ;; The first target failure as a packed message, or zero. Zero is allowed only for a column with
+  ;; zero configured capacity, and each column tests stale, dtype, storage, capacity, then duplicate.
+  ;; The pointer check has no C counterpart, so it runs last and cannot hide a status C would return.
+  (def- targets-msg ((targets (list int)) (infos (list DwTensorInfo)) (slot DwStreamSlot) (i i64)) -> i64
+    (if (fx>= i 6)
+      0
+      (let* ((info (nth i infos))
+             (cap (nth i (dwstreamslot-caps slot)))
+             (kind (cond
+                     ((and (= (nth i targets) 0) (= cap 0)) 0)
+                     ((<= (dwtensorinfo-slot info) 0) 33)
+                     ((not (fx= (dwtensorinfo-dtype info) (nth i (dwstreamslot-dtypes slot)))) 34)
+                     ((not (target-writable? info (dwstreamslot-cuda slot))) 35)
+                     ((< (dwtensorinfo-nbytes info) cap) 36)
+                     ((target-dup? infos (dwtensorinfo-slot info) 0 i) 37)
+                     ((not (target-ptr? info (dwstreamslot-cuda slot) cap)) 35)
+                     (t 0))))
+        (if (fx= kind 0) (targets-msg targets infos slot (fx+ i 1)) (fx+ kind (fx* i 256))))))
+
+  ;; Byte width of one configured batch dtype.
+  (def- dtype-size ((dtype i64)) -> int
+    (cond ((fx= dtype 8) 2) ((fx= dtype 4) 8) (t 4)))
+
+  ;; True iff one leased column stays inside its configured capacity with a usable pointer. The real
+  ;; engine cannot publish anything else; a corrupt driver view is refused before a copy can run.
+  (def- slab-arg-ok? ((arg DwSlabArg) (cap int) (dtype i64)) -> bool
+    (and (>= (dwslabarg-numel arg) 0)
+         (<= (* (dwslabarg-numel arg) (dtype-size dtype)) cap)
+         (fx= (dwslabarg-dtype arg) dtype) (= (dwslabarg-flags arg) 0)
+         (or (= (dwslabarg-numel arg) 0) (and (> (dwslabarg-ptr arg) 0) (u64? (dwslabarg-ptr arg))))))
+
+  ;; True iff all six leased columns are in bounds, with a live base and the session backend.
+  (def- slab-ok? ((slab DwSlab) (slot DwStreamSlot) (i i64)) -> bool
+    (cond
+      ((fx>= i 6)
+       (and (> (dwslab-base slab) 0) (u64? (dwslab-base slab)) (> (dwslab-bytes slab) 0)
+            (u64? (dwslab-bytes slab)) (u64? (dwslab-sequence slab))
+            (fx= (dwslab-backend slab) (if (dwstreamslot-cuda slot) 2 1))
+            (fx= (len (dwslab-args slab)) 6)))
+      ((not (fx= (len (dwslab-args slab)) 6)) nil)
+      (t (and (slab-arg-ok? (nth i (dwslab-args slab)) (nth i (dwstreamslot-caps slot))
+                            (nth i (dwstreamslot-dtypes slot)))
+              (slab-ok? slab slot (fx+ i 1))))))
+
+  ;; Copies the actual prefix of each leased column in order. CUDA stamps use before each async copy
+  ;; and invalidates dense state once; the CPU path invalidates inside each nonzero write.
+  (def- (copy-columns d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (info DwSessionInfo) (slot DwStreamSlot)
+       (targets (list int)) (infos (list DwTensorInfo)) (i i64))
+      -> (values DwSessionState d i64) !e
+    (if (fx>= i 6)
+      (values state drv 0)
+      (let* ((arg (nth i (dwslab-args (dwstreamslot-slab slot))))
+             (n (* (dwslabarg-numel arg) (dtype-size (nth i (dwstreamslot-dtypes slot))))))
+        (cond
+          ((= (dwslabarg-numel arg) 0)
+           (copy-columns state drv handle info slot targets infos (fx+ i 1)))
+          ((dwstreamslot-cuda slot)
+           (let* ((epoch (if (> (dwsessioninfo-comp-epoch info) 0) (dwsessioninfo-comp-epoch info) 1))
+                  (drv1 (dw-driver-stamp-tensor drv handle (nth i targets) epoch)))
+             (bind (drv2 ok) (dw-driver-cuda-copy drv1 handle (dwtensorinfo-dev-ptr (nth i infos))
+                                                  (dwslabarg-ptr arg) n (dwsessioninfo-compute-stream info))
+               (if ok
+                 (copy-columns state drv2 handle info slot targets infos (fx+ i 1))
+                 (bind (s1 rc) (dw-status state 8 0) (values s1 drv2 rc))))))
+          (t
+           (bind (drv2 rc text)
+               (dw-driver-cpu-copy (dw-driver-invalidate-dense drv handle) handle (nth i targets)
+                                   (dwslabarg-ptr arg) n)
+             (cond
+               ((fx= rc 0) (copy-columns state drv2 handle info slot targets infos (fx+ i 1)))
+               ((fx< rc 0) (values (dwsessionstate-with-last-error state text) drv2 rc))
+               (t (values (dwsessionstate-with-last-error state "ERR_INTERNAL ALDW batch view out of bounds")
+                          drv2 -5)))))))))
+
+  ;; Runs a leased batch copy after refusing a view the engine could not have published.
+  (def- (copy-batch d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (info DwSessionInfo) (slot DwStreamSlot)
+       (targets (list int)) (infos (list DwTensorInfo)))
+      -> (values DwSessionState d i64) !e
+    (if (not (slab-ok? (dwstreamslot-slab slot) slot 0))
+      (values (dwsessionstate-with-last-error state "ERR_INTERNAL ALDW batch view out of bounds") drv -5)
+      (copy-columns state
+                    (if (dwstreamslot-cuda slot) (dw-driver-invalidate-dense drv handle) drv)
+                    handle info slot targets infos 0)))
+
+  ;; Releases the retained lease, if one is held. A failed release keeps the lease in the slot, so a
+  ;; later close retries the very slab the engine may already have faulted.
+  (def- (release-lease d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (slot DwStreamSlot)) -> (values DwSessionState d i64) !e
+    (let ((slab (dwstreamslot-slab slot)))
+      (cond
+        ((not (dwstreamslot-leased slot)) (values state drv 0))
+        (t (bind (drv1 rc) (dw-driver-stream-release drv (dwstreamslot-native slot) slab)
+             (values (if (fx= rc 0) (state-put state (dwstreamslot-with-leased slot nil)) state) drv1 rc))))))
+
+  ;; Polls one batch after target validation. AGAIN and EOF touch nothing, a copy failure can consume
+  ;; the batch and partially write targets, and a release failure poisons the session.
+  (def- (next-acquire d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (info DwSessionInfo) (slot DwStreamSlot)
+       (targets (list int)) (infos (list DwTensorInfo)) (out (? DwBatch)))
+      -> (DwNextResult d) !e
+    (let ((compute (if (dwstreamslot-cuda slot) (dwsessioninfo-compute-stream info) 0)))
+      (bind (drv1 drc slab) (dw-driver-stream-acquire drv (dwstreamslot-native slot) compute)
+        (if (not (fx= drc 0))
+          (bind (s1 rc) (dw-status state 11 drc) (make-dwnextresult s1 drv1 rc out))
+          (let* ((leased (dwstreamslot-with-slab (dwstreamslot-with-leased slot t) slab))
+                 (s1 (state-put state leased)))
+            (bind (s2 drv2 copy-rc) (copy-batch s1 drv1 handle info leased targets infos)
+              (bind (s3 drv3 release-rc) (release-lease s2 drv2 leased)
+                (cond
+                  ((not (fx= release-rc 0))
+                   (bind (s4 rc) (dw-status s3 12 release-rc)
+                     (make-dwnextresult s4 (dw-driver-set-poisoned drv3 handle) rc out)))
+                  ((fx= copy-rc 0)
+                   (make-dwnextresult s3 drv3 0
+                                      (make-dwbatch (dwslab-sequence slab)
+                                                    (dwslabarg-numel (nth 2 (dwslab-args slab))))))
+                  (t (make-dwnextresult s3 drv3 copy-rc out))))))))))
+
+  ;; The entered half of next batch; stream identity wins over arguments, and validation never
+  ;; consumes a batch.
+  (def- (next-entered d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (entered DwEnter) (id int)
+       (targets (? (list int))) (n int) (out (? DwBatch)))
+      -> (DwNextResult d) !e
+    (let* ((info (dwenter-info entered))
+           (slot (find-slot (dwsessionstate-slots state) handle)))
+      (cond
+        ((or (null slot) (not (= (dwstreamslot-id slot) id)))
+         (bind (s1 rc) (dw-status state 15 0) (make-dwnextresult s1 drv rc out)))
+        ((or (null targets) (not (= n 6)) (null out) (< (len targets) 6))
+         (bind (s1 rc) (dw-status state 7 0) (make-dwnextresult s1 drv rc out)))
+        ((dwsessioninfo-poisoned info)
+         (make-dwnextresult
+           (dwsessionstate-with-last-error state "ERR_SESSION_POISONED session is poisoned") drv -10 out))
+        (t
+         (let ((gate (if (dwstreamslot-cuda slot)
+                       (cuda-gate-msg info (dwenter-bind-failed entered) (dwenter-current-ctx entered) t)
+                       0)))
+           (if (not (fx= gate 0))
+             (bind (s1 rc) (dw-status state gate 0) (make-dwnextresult s1 drv rc out))
+             (let ((six (take-n targets 6 nil)))
+               (bind (drv1 infos) (lookup-targets drv handle six nil)
+                 (let ((msg (targets-msg six infos slot 0)))
+                   (if (not (fx= msg 0))
+                     (bind (s1 rc) (dw-status state msg 0) (make-dwnextresult s1 drv1 rc out))
+                     (next-acquire state drv1 handle info slot six infos out)))))))))))
+
+  ;; Polls and copies into six existing, distinct session tensors, in column order.
+  (def (dw-ffi-next-batch d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (id int) (targets (? (list int))) (n int) (out (? DwBatch)))
+      -> (DwNextResult d) !e
+    (bind (s1 drv1 entered) (enter-session state drv handle nil)
+      (if (not (fx= (dwenter-status entered) 0))
+        (make-dwnextresult s1 drv1 (dwenter-status entered) out)
+        (let ((r (next-entered s1 drv1 handle entered id targets n out)))
+          (make-dwnextresult (dwnextresult-state r)
+                             (dw-driver-leave (dwnextresult-driver r) handle (dwnextresult-status r))
+                             (dwnextresult-status r) (dwnextresult-out r))))))
+
+  ;; Ordinary cleanup under the entry mutex. The entry stays live when the context cannot be bound,
+  ;; a lease cannot be released, or native destroy could not start; a CUDA drain failure retires it.
+  (def- (cleanup-stream d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (entered DwEnter) (info DwSessionInfo))
+      -> (values DwSessionState d i64) !e
+    (let ((slot (find-slot (dwsessionstate-slots state) handle)))
+      (if (null slot)
+        (values state drv 0)
+        (let ((gate (if (dwstreamslot-cuda slot)
+                      (cuda-gate-msg info (dwenter-bind-failed entered) (dwenter-current-ctx entered) nil)
+                      0)))
+          (if (not (fx= gate 0))
+            (bind (s1 rc) (dw-status state gate 0) (values s1 drv rc))
+            (bind (s1 drv1 release-rc) (release-lease state drv slot)
+              (if (not (fx= release-rc 0))
+                (bind (s2 rc) (dw-status s1 13 release-rc) (values s2 drv1 rc))
+                (bind (drv2 drc) (dw-driver-stream-destroy drv1 (dwstreamslot-native slot))
+                  (let* ((retired (or (fx= drc 0) (fx= drc -6)))
+                         (s2 (if retired
+                               (dwsessionstate-with-slots s1 (drop-slot (dwsessionstate-slots s1) handle nil))
+                               s1))
+                         (drv3 (if retired (dw-driver-free-entry drv2) drv2)))
+                    (bind (s3 rc) (dw-status s2 14 drc) (values s3 drv3 rc)))))))))))
+
+  ;; Stops and drains one stream before returning. Cleanup stays available after shutdown or
+  ;; poisoning, while a failed CUDA bind still refuses an ordinary close.
+  (def (dw-ffi-close d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int) (id int)) -> (DwCallResult d) !e
+    (bind (s1 drv1 entered) (enter-session state drv handle t)
+      (if (not (fx= (dwenter-status entered) 0))
+        (make-dwcallresult s1 drv1 (dwenter-status entered))
+        (let ((slot (find-slot (dwsessionstate-slots s1) handle)))
+          (bind (s2 drv2 rc)
+              (if (or (null slot) (not (= (dwstreamslot-id slot) id)))
+                (bind (s3 stale) (dw-status s1 15 0) (values s3 drv1 stale))
+                (cleanup-stream s1 drv1 handle entered (dwenter-info entered)))
+            (make-dwcallresult s2 (dw-driver-leave drv2 handle rc) rc))))))
+
+  ;; The stream part of session destroy. Destroy aborts capture first, then falls back to a forced
+  ;; host teardown when ordinary cleanup cannot retire the stream, and it still reports success.
+  ;;
+  ;; Lifecycle: the caller has not entered the session. Either the entry is refused with -3, with no
+  ;; enter and no leave, or this call makes one enter and, once the stream is gone, one leave with
+  ;; status 0. C does the same work inside alien_ml_ffi_destroy, whose single entry also covers the
+  ;; rest of the teardown. A caller that destroys the whole session must therefore hold its entry
+  ;; mutex from before this call until the session is freed, or another thread could open a stream in
+  ;; between, and must bind the session context again for the remaining CUDA work, since leave
+  ;; restores the thread's own binding.
+  (def (dw-ffi-destroy-session-stream d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (handle int)) -> (DwCallResult d) !e
+    (bind (s1 drv1 entered) (enter-session state drv handle t)
+      (if (not (fx= (dwenter-status entered) 0))
+        (make-dwcallresult s1 drv1 (dwenter-status entered))
+        (bind (drv2 fresh) (dw-driver-session (dw-driver-abort-capture drv1 handle) handle)
+          (let* ((info (if (null fresh) (dwenter-info entered) fresh))
+                 (drv3 (if (and (not (dwsessioninfo-capturing info)) (not (dwsessioninfo-capture-stuck info)))
+                         (dw-driver-aux-force-join drv2 handle)
+                         drv2)))
+            (bind (s2 drv4 ignored) (cleanup-stream s1 drv3 handle entered info)
+              (let ((slot (find-slot (dwsessionstate-slots s2) handle)))
+                (if (null slot)
+                  (make-dwcallresult s2 (dw-driver-leave drv4 handle 0) 0)
+                  (make-dwcallresult
+                    (dwsessionstate-with-slots s2 (drop-slot (dwsessionstate-slots s2) handle nil))
+                    (dw-driver-leave
+                      (dw-driver-free-entry (dw-driver-stream-force-teardown drv4 (dwstreamslot-native slot)))
+                      handle 0)
+                    0)))))))))
+
+  ;; Tries each stream mutex and never waits, since a prepare handler must not block. Callers pass nil
+  ;; for acc.
+  (def- (fork-trylock-all d !e :where (DwSessionDriver d !e))
+      ((drv d) (slots (list DwStreamSlot)) (acc (list DwStreamSlot))) -> (values d (list DwStreamSlot)) !e
+    (if (null slots)
+      (values drv (rev-onto acc nil))
+      (bind (drv1 locked) (dw-driver-stream-trylock drv (dwstreamslot-native (car slots)))
+        (fork-trylock-all drv1 (cdr slots) (cons (dwstreamslot-with-fork-locked (car slots) locked) acc)))))
+
+  ;; Unlocks the stream mutexes the parent's prepare actually took; callers pass nil for acc.
+  (def- (fork-unlock-all d !e :where (DwSessionDriver d !e))
+      ((drv d) (slots (list DwStreamSlot)) (acc (list DwStreamSlot))) -> (values d (list DwStreamSlot)) !e
+    (if (null slots)
+      (values drv (rev-onto acc nil))
+      (fork-unlock-all (if (dwstreamslot-fork-locked (car slots))
+                         (dw-driver-stream-unlock drv (dwstreamslot-native (car slots)))
+                         drv)
+                       (cdr slots) (cons (dwstreamslot-with-fork-locked (car slots) nil) acc))))
+
+  ;; Prepare handler; it holds the entry mutex only when no call is in flight and the try-lock wins.
+  (def (dw-ffi-atfork-prepare d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (in-call bool) (entry-available bool)) -> (DwForkResult d) !e
+    (let ((held (and (not in-call) entry-available)))
+      (if (not held)
+        (make-dwforkresult state drv nil)
+        (bind (drv1 slots) (fork-trylock-all drv (dwsessionstate-slots state) nil)
+          (make-dwforkresult (dwsessionstate-with-slots state slots) drv1 t)))))
+
+  ;; Parent handler; it releases what prepare took and leaves the runtime otherwise untouched.
+  (def (dw-ffi-atfork-parent d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (fork-held bool)) -> (DwForkResult d) !e
+    (if (not fork-held)
+      (make-dwforkresult state drv nil)
+      (bind (drv1 slots) (fork-unlock-all drv (dwsessionstate-slots state) nil)
+        (make-dwforkresult (dwsessionstate-with-slots state slots) drv1 nil))))
+
+  ;; Closes one child's inherited descriptors. A cancellation writer a worker may have recycled stays
+  ;; alone, because it is close-on-exec and its number can no longer be trusted.
+  (def- (fork-close-all d !e :where (DwSessionDriver d !e))
+      ((drv d) (slots (list DwStreamSlot))) -> d !e
+    (if (null slots)
+      drv
+      (bind (drv1 fds) (dw-driver-stream-fds drv (dwstreamslot-native (car slots)))
+        (let* ((drv2 (dw-driver-close-fd (dw-driver-close-fd drv1 (dwstreamfds-source-fd fds))
+                                         (dwstreamfds-cancel-read fds)))
+               (drv3 (if (and (dwstreamslot-fork-locked (car slots)) (fx>= (dwstreamfds-cancel-write fds) 0))
+                       (dw-driver-close-fd drv2 (dwstreamfds-cancel-write fds))
+                       drv2)))
+          (fork-close-all drv3 (cdr slots))))))
+
+  ;; Child handler. The runtime's own compiler child stays untouched; every other child abandons the
+  ;; inherited streams without joining threads that do not exist there, and stream ids keep climbing.
+  (def (dw-ffi-atfork-child d !e :where (DwSessionDriver d !e))
+      ((state DwSessionState) (drv d) (in-call bool) (fork-held bool)) -> (DwForkResult d) !e
+    (cond
+      (in-call (make-dwforkresult state drv nil))
+      (fork-held
+       (make-dwforkresult (dwsessionstate-with-slots state nil)
+                          (fork-close-all drv (dwsessionstate-slots state)) nil))
+      (t (make-dwforkresult (dwsessionstate-with-slots state nil) drv nil)))))

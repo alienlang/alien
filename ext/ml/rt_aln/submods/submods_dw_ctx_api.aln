@@ -1,0 +1,342 @@
+;;; ext/ml/rt_aln/submods/submods_dw_ctx_api.aln -- Session stream FFI types, driver trait, and pure catalogs.
+;;;
+;;; The declarations here mirror ext/ml/rt_ffi_api.h, while submods_dw_ctx.aln runs the calls
+;;; that ext/ml/rt_ffi_dw.h implements inside ext/ml/alien_ml_rt_lib.c. This file keeps the pure
+;;; parts apart from those calls: ABI types, the effect-polymorphic DwSessionDriver trait for the
+;;; standalone stream engine and the session, tensor, file, and CUDA backend, the exact error
+;;; catalog, the CUDA gate, and config validation. No effectful closure lives in a struct or map.
+;;;
+;;; A caller serializes calls as the C entry mutex does, then threads DwSessionState and its driver
+;;; through every call, which is what makes rollback and last-error text visible without hidden
+;;; process state. Session ids, tensor handles, pointers, counts, and config fields use exact int
+;;; arithmetic because the C ABI carries full u64 values that do not fit an Alien fixnum. Optional
+;;; values model NULL, and each result returns the caller's prior output value unchanged unless the
+;;; C code would have written through that pointer.
+;;;
+;;; msg-text, msg-status, ffi-status, status-prefix, and the CUDA gate restate definitions in
+;;; ext/ml/kernels/rt_dw_stream_leaves.aln, which is freestanding and cannot be imported. The session
+;;; test reads both files and fails when any of the five differ.
+
+(module submods_dw_ctx_api
+  (export DwConfig make-dwconfig dwconfig-batch-size dwconfig-d-dense dwconfig-n-tables dwconfig-n-uhm-seqs
+          dwconfig-uhm-max-len dwconfig-n-task-labels dwconfig-backend dwconfig-repeat dwconfig-sparse-offset-dtype
+          dwconfig-max-sparse-ids dwconfig-max-uhm-ids dwconfig-max-frame-bytes dwconfig-hash-seed
+          dwconfig-with-batch-size dwconfig-with-d-dense dwconfig-with-n-tables dwconfig-with-n-uhm-seqs
+          dwconfig-with-uhm-max-len dwconfig-with-n-task-labels dwconfig-with-backend dwconfig-with-repeat
+          dwconfig-with-sparse-offset-dtype dwconfig-with-max-sparse-ids dwconfig-with-max-uhm-ids
+          dwconfig-with-max-frame-bytes dwconfig-with-hash-seed
+          DwBatch make-dwbatch dwbatch-sequence dwbatch-sparse-ids
+          DwCfgOut dwcfgout-status dwcfgout-caps dwcfgout-dtypes
+          DwStreamConfig make-dwstreamconfig dwstreamconfig-batch-size dwstreamconfig-d-dense dwstreamconfig-n-tables
+          dwstreamconfig-n-uhm-seqs dwstreamconfig-uhm-max-len dwstreamconfig-n-task-labels dwstreamconfig-backend
+          dwstreamconfig-repeat dwstreamconfig-sparse-offset-dtype dwstreamconfig-max-sparse-ids
+          dwstreamconfig-max-uhm-ids dwstreamconfig-max-frame-bytes dwstreamconfig-table-rows dwstreamconfig-hash-seed
+          dwstreamconfig-mean-f32-bits dwstreamconfig-inv-std-f32-bits
+          DwSessionInfo make-dwsessioninfo dwsessioninfo-closed dwsessioninfo-poisoned dwsessioninfo-is-cuda
+          dwsessioninfo-is-metal dwsessioninfo-has-vulkan dwsessioninfo-cuda-loaded dwsessioninfo-cuda-ctx
+          dwsessioninfo-get-current-present dwsessioninfo-get-current-ok dwsessioninfo-current-ctx
+          dwsessioninfo-set-current-present dwsessioninfo-set-current-ok dwsessioninfo-capturing
+          dwsessioninfo-capture-stuck dwsessioninfo-user-streams dwsessioninfo-dlpack-stream-active
+          dwsessioninfo-capture-query-present dwsessioninfo-async-copy-present dwsessioninfo-capture-query-ok
+          dwsessioninfo-capture-status dwsessioninfo-compute-stream dwsessioninfo-comp-epoch
+          dwsessioninfo-with-closed dwsessioninfo-with-poisoned dwsessioninfo-with-capturing
+          DwTensorInfo make-dwtensorinfo dwtensorinfo-slot dwtensorinfo-nbytes dwtensorinfo-dtype dwtensorinfo-is-cuda
+          dwtensorinfo-is-mmap dwtensorinfo-mmap-writable dwtensorinfo-is-readonly dwtensorinfo-is-optim-state
+          dwtensorinfo-is-metal dwtensorinfo-is-kv-pool dwtensorinfo-is-external dwtensorinfo-host-ptr dwtensorinfo-dev-ptr
+          DwSlabArg make-dwslabarg dwslabarg-ptr dwslabarg-numel dwslabarg-dtype dwslabarg-flags
+          DwSlab make-dwslab dwslab-base dwslab-bytes dwslab-sequence dwslab-backend dwslab-args
+          DwStreamFds make-dwstreamfds dwstreamfds-source-fd dwstreamfds-cancel-read dwstreamfds-cancel-write
+          DwStreamSlot dwstreamslot-handle dwstreamslot-id dwstreamslot-native dwstreamslot-cuda dwstreamslot-caps
+          dwstreamslot-dtypes dwstreamslot-leased dwstreamslot-slab dwstreamslot-fork-locked
+          DwSessionState dwsessionstate-last-id dwsessionstate-slots dwsessionstate-last-error
+          DwOpenResult dwopenresult-state dwopenresult-driver dwopenresult-status dwopenresult-out-stream
+          DwNextResult dwnextresult-state dwnextresult-driver dwnextresult-status dwnextresult-out
+          DwCallResult dwcallresult-state dwcallresult-driver dwcallresult-status
+          DwForkResult dwforkresult-state dwforkresult-driver dwforkresult-fork-held
+          DwSessionDriver dw-driver-session dw-driver-enter dw-driver-leave dw-driver-abort-capture
+          dw-driver-aux-force-join dw-driver-set-poisoned dw-driver-tensor dw-driver-invalidate-dense
+          dw-driver-stamp-tensor dw-driver-cuda-copy dw-driver-cpu-copy dw-driver-alloc-entry dw-driver-free-entry
+          dw-driver-alloc-norm dw-driver-free-norm dw-driver-source-file-open dw-driver-source-close
+          dw-driver-stream-create dw-driver-stream-start dw-driver-stream-acquire dw-driver-stream-release
+          dw-driver-stream-destroy dw-driver-stream-force-teardown dw-driver-stream-trylock dw-driver-stream-unlock
+          dw-driver-stream-fds dw-driver-close-fd
+          dw-ffi-again dw-ffi-eof dw-ffi-targets dw-session-state-new dw-session-state-new-at
+          dw-session-ffi-msg dw-session-cuda-gate dw-session-config-check
+          make-dwstreamslot dwstreamslot-with-leased dwstreamslot-with-slab dwstreamslot-with-fork-locked
+          make-dwsessionstate dwsessionstate-with-last-id dwsessionstate-with-slots dwsessionstate-with-last-error
+          make-dwopenresult make-dwnextresult make-dwcallresult make-dwforkresult)
+
+  ;; The RtFfiDwConfig fields in ABI order; batch size caps the rows in one batch, and the remaining
+  ;; fields size the dense, sparse, history, label, and weight columns of a regular-file shard.
+  (struct DwConfig
+    (batch-size int) (d-dense int) (n-tables int) (n-uhm-seqs int) (uhm-max-len int) (n-task-labels int)
+    (backend int) (repeat int) (sparse-offset-dtype int) (max-sparse-ids int) (max-uhm-ids int)
+    (max-frame-bytes int) (hash-seed int))
+
+  ;; The RtFfiDwBatch output; sparse-ids is the actual sparse prefix length, not its capacity.
+  (struct DwBatch (sequence int) (sparse-ids int))
+
+  ;; Native config status plus the six byte capacities and dtype codes derived from a valid config.
+  (struct DwCfgOut (status i64) (caps (list int)) (dtypes (list i64)))
+
+  ;; The converted standalone stream config. The backend comes from the session, table rows are the
+  ;; copied prefix, and normalization is split into means and inverse standard deviations as f32 bits.
+  (struct DwStreamConfig
+    (batch-size int) (d-dense int) (n-tables int) (n-uhm-seqs int) (uhm-max-len int) (n-task-labels int)
+    (backend int) (repeat int) (sparse-offset-dtype int) (max-sparse-ids int) (max-uhm-ids int)
+    (max-frame-bytes int) (table-rows (list int)) (hash-seed int) (mean-f32-bits (list i64))
+    (inv-std-f32-bits (list i64)))
+
+  ;; A session snapshot taken at call entry. The CUDA fields keep binding, capture, stream selection,
+  ;; and the optional capture query separate because the C gates test them in a deliberate order.
+  (struct DwSessionInfo
+    (closed bool) (poisoned bool) (is-cuda bool) (is-metal bool) (has-vulkan bool)
+    (cuda-loaded bool) (cuda-ctx int) (get-current-present bool) (get-current-ok bool) (current-ctx int)
+    (set-current-present bool) (set-current-ok bool) (capturing bool) (capture-stuck bool)
+    (user-streams bool) (dlpack-stream-active bool) (capture-query-present bool) (async-copy-present bool)
+    (capture-query-ok bool) (capture-status i64) (compute-stream int) (comp-epoch int))
+
+  ;; A peek at one tensor slot; peeking never stamps compute use, and slot is the identity that the
+  ;; duplicate-target check compares.
+  (struct DwTensorInfo
+    (slot int) (nbytes int) (dtype i64) (is-cuda bool) (is-mmap bool) (mmap-writable bool)
+    (is-readonly bool) (is-optim-state bool) (is-metal bool) (is-kv-pool bool) (is-external bool)
+    (host-ptr int) (dev-ptr int))
+
+  ;; One leased batch column. A zero numel means the copy skips the column entirely.
+  (struct DwSlabArg (ptr int) (numel int) (dtype i64) (flags int))
+
+  ;; A leased batch view identified by its base and sequence, matching the release check.
+  (struct DwSlab (base int) (bytes int) (sequence int) (backend i64) (args (list DwSlabArg)))
+
+  ;; The file and cancellation descriptors a forked child may need to close.
+  (struct DwStreamFds (source-fd i64) (cancel-read i64) (cancel-write i64))
+
+  ;; The one stream a session may hold, including a lease that a failed release left for close or
+  ;; destroy to retry.
+  (struct DwStreamSlot
+    (handle int) (id int) (native int) (cuda bool) (caps (list int)) (dtypes (list i64))
+    (leased bool) (slab DwSlab) (fork-locked bool))
+
+  ;; Process-wide stream state; ids are never reused, even in a forked child. C keeps the last error
+  ;; per thread, so the FFI adapter copies last-error to the calling thread after each call.
+  (struct DwSessionState (last-id int) (slots (list DwStreamSlot)) (last-error str))
+
+  ;; An open result, with the caller's stream id output preserved on every failure.
+  (struct (DwOpenResult d) (state DwSessionState) (driver d) (status i64) (out-stream (? int)))
+
+  ;; A next-batch result, with the caller's batch output preserved unless a copy fully succeeds.
+  (struct (DwNextResult d) (state DwSessionState) (driver d) (status i64) (out (? DwBatch)))
+
+  ;; A close or destroy-stream result.
+  (struct (DwCallResult d) (state DwSessionState) (driver d) (status i64))
+
+  ;; A fork-handler result; fork-held records whether this thread took the entry mutex.
+  (struct (DwForkResult d) (state DwSessionState) (driver d) (fork-held bool))
+
+  ;; The external runtime. A real driver reaps finished device buffers on enter, aborts capture and
+  ;; joins the aux stream on a negative leave before restoring the caller's binding, and gives the
+  ;; standalone stream engine the source it consumes on create. Its CPU copy is the typed tensor
+  ;; write, including packed-weight invalidation; a mock can refuse stale handles and out-of-bounds
+  ;; copies without touching any host capability.
+  (trait (DwSessionDriver d !e)
+    (dw-driver-session ((x d) (handle int)) -> (values d (? DwSessionInfo)) !e)
+    (dw-driver-enter ((x d) (handle int) (bind-failed bool)) -> d !e)
+    (dw-driver-leave ((x d) (handle int) (status i64)) -> d !e)
+    (dw-driver-abort-capture ((x d) (handle int)) -> d !e)
+    (dw-driver-aux-force-join ((x d) (handle int)) -> d !e)
+    (dw-driver-set-poisoned ((x d) (handle int)) -> d !e)
+    (dw-driver-tensor ((x d) (handle int) (tensor int)) -> (values d (? DwTensorInfo)) !e)
+    (dw-driver-invalidate-dense ((x d) (handle int)) -> d !e)
+    (dw-driver-stamp-tensor ((x d) (handle int) (tensor int) (epoch int)) -> d !e)
+    (dw-driver-cuda-copy ((x d) (handle int) (dst int) (src int) (nbytes int) (stream int)) -> (values d bool) !e)
+    (dw-driver-cpu-copy ((x d) (handle int) (tensor int) (src int) (nbytes int)) -> (values d i64 str) !e)
+    (dw-driver-alloc-entry ((x d)) -> (values d bool) !e)
+    (dw-driver-free-entry ((x d)) -> d !e)
+    (dw-driver-alloc-norm ((x d) (count int)) -> (values d bool) !e)
+    (dw-driver-free-norm ((x d)) -> d !e)
+    (dw-driver-source-file-open ((x d) (path str)) -> (values d int bool) !e)
+    (dw-driver-source-close ((x d) (source int)) -> d !e)
+    (dw-driver-stream-create ((x d) (source int) (cfg DwStreamConfig)) -> (values d i64 int) !e)
+    (dw-driver-stream-start ((x d) (native int)) -> (values d i64) !e)
+    (dw-driver-stream-acquire ((x d) (native int) (compute int)) -> (values d i64 DwSlab) !e)
+    (dw-driver-stream-release ((x d) (native int) (slab DwSlab)) -> (values d i64) !e)
+    (dw-driver-stream-destroy ((x d) (native int)) -> (values d i64) !e)
+    (dw-driver-stream-force-teardown ((x d) (native int)) -> d !e)
+    (dw-driver-stream-trylock ((x d) (native int)) -> (values d bool) !e)
+    (dw-driver-stream-unlock ((x d) (native int)) -> d !e)
+    (dw-driver-stream-fds ((x d) (native int)) -> (values d DwStreamFds) !e)
+    (dw-driver-close-fd ((x d) (fd i64)) -> d !e))
+
+  ;; Polling status returned when no batch is published yet.
+  (def dw-ffi-again () -> i64 2)
+
+  ;; Polling status returned at the end of a shard.
+  (def dw-ffi-eof () -> i64 3)
+
+  ;; The fixed number of batch target tensors.
+  (def dw-ffi-targets () -> i64 6)
+
+  ;; Fresh process state with no streams and no issued ids.
+  (def dw-session-state-new () -> DwSessionState
+    (make-dwsessionstate 0 nil ""))
+
+  ;; Fresh state resuming after last-id, for an integration that restores the never-reused counter.
+  ;; An out-of-range counter cannot come from the C code, so it falls back to fresh state.
+  (def dw-session-state-new-at ((last-id int)) -> DwSessionState
+    (if (and (>= last-id 0) (<= last-id 1152921504606846975))
+      (make-dwsessionstate last-id nil "")
+      (dw-session-state-new)))
+
+  ;; True iff x fits the u64 fields of the C ABI.
+  (def- u64? ((x int)) -> bool
+    (and (>= x 0) (<= x 18446744073709551615)))
+
+  ;; Text for stream message id, in the same order as the error catalog in the C leaves.
+  (def- msg-text ((id i64)) -> str
+    (cond
+      ((fx= id 1) "missing open argument")
+      ((fx= id 2) "session already has an open stream")
+      ((fx= id 3) "stream IDs exhausted")
+      ((fx= id 4) "stream backend does not match the session")
+      ((fx= id 5) "Vulkan sessions are not supported")
+      ((fx= id 6) "allocating stream entry")
+      ((fx= id 7) "expected six targets and batch output")
+      ((fx= id 8) "copying a device batch")
+      ((fx= id 9) "invalid stream configuration")
+      ((fx= id 10) "opening or starting stream")
+      ((fx= id 11) "polling a batch")
+      ((fx= id 12) "releasing a batch")
+      ((fx= id 13) "releasing the last batch")
+      ((fx= id 14) "closing stream")
+      ((fx= id 16) "cannot bind the session context")
+      ((fx= id 17) "wrong current CUDA context")
+      ((fx= id 18) "requires the uncaptured session compute stream")
+      ((fx= id 19) "requires CUDA stream capture query and asynchronous device copies")
+      ((fx= id 20) "could not query CUDA capture state")
+      (t "cannot run during CUDA stream capture")))
+
+  ;; Native status for a fixed message, or the caller's status for messages 9 through 14.
+  (def- msg-status ((id i64) (rc i64)) -> i64
+    (cond
+      ((and (fx>= id 9) (fx<= id 14)) rc)
+      ((or (fx= id 1) (fx= id 7)) -1)
+      ((fx= id 2) -8)
+      ((fx= id 3) -4)
+      ((fx= id 6) -5)
+      ((or (fx= id 8) (fx= id 16) (fx= id 17) (fx= id 20)) -6)
+      (t -7)))
+
+  ;; Maps a native RT_DW status to its RT_FFI status, with AGAIN and EOF staying positive.
+  (def- ffi-status ((rc i64)) -> i64
+    (cond
+      ((fx= rc 0) 0)
+      ((fx= rc 1) 2)
+      ((fx= rc 2) 3)
+      ((fx= rc -1) -1)
+      ((fx= rc -4) -4)
+      ((fx= rc -5) -6)
+      ((fx= rc -6) -11)
+      ((fx= rc -7) -9)
+      ((fx= rc -8) -2)
+      (t -5)))
+
+  ;; Last-error prefix for a native failure; format errors carry no numeric suffix later.
+  (def- status-prefix ((rc i64)) -> str
+    (cond
+      ((fx= rc -1) "ERR_INVALID_ARG ALDW ")
+      ((fx= rc -4) "ERR_TOO_LARGE ALDW ")
+      ((fx= rc -5) "ERR_OOM ALDW ")
+      ((fx= rc -6) "ERR_CUDA ALDW ")
+      ((fx= rc -7) "ERR_UNSUPPORTED ALDW ")
+      ((fx= rc -8) "ERR_BUSY ALDW ")
+      ((fx= rc -3) "ERR_FORMAT ALDW ")
+      (t "ERR_IO ALDW ")))
+
+  ;; The message text that fits a C buffer of cap bytes including its terminator.
+  (def- msg-truncate ((text str) (cap i64)) -> str
+    (cond
+      ((fx< cap 1) "")
+      ((fx> (len text) (fx- cap 1)) (sub text 0 (fx- cap 1)))
+      (t text)))
+
+  ;; Formats message msg, which packs a target index above its low byte, for native status rc.
+  ;; Nonnegative codes are not failures and carry empty text.
+  (def dw-session-ffi-msg ((msg i64) (rc i64) (cap i64)) -> (pair i64 str)
+    (let ((id (fxand msg 255)))
+      (cond
+        ((fx= id 15)
+         (cons -7 (msg-truncate "ERR_STALE_HANDLE ALDW stream" cap)))
+        ((fx> id 32)
+         (let* ((i (fxshr msg 8))
+                (head (cond
+                        ((fx= id 33) "ERR_STALE_HANDLE ALDW target ")
+                        ((fx= id 34) "ERR_BAD_DTYPE ALDW target ")
+                        ((fx= id 35) "ERR_UNSUPPORTED ALDW target ")
+                        ((fx= id 36) "ERR_TOO_LARGE ALDW target ")
+                        (t "ERR_INVALID_ARG duplicate ALDW target ")))
+                (tail (cond ((fx= id 35) " storage") ((fx= id 36) " capacity") (t "")))
+                (code (cond ((fx= id 33) -7) ((fx= id 34) -8) ((fx= id 35) -9) ((fx= id 36) -4) (t -1))))
+           (cons code (msg-truncate (cat head (str i) tail) cap))))
+        (t
+         (let* ((st (msg-status id rc))
+                (code (ffi-status st)))
+           (if (or (fx= id 0) (fx>= code 0))
+             (cons (if (fx= id 0) 0 code) "")
+             (let* ((base (cat (status-prefix st) (msg-text id)))
+                    (text (if (or (not (fx= code -5)) (fx= st -3))
+                            base
+                            (cat base " (status " (str st) ")"))))
+               (cons code (msg-truncate text cap)))))))))
+
+  ;; Checks CUDA preconditions in order and returns a message id, or zero. The facts bits mean a
+  ;; queryable context, the session context current, capture active or stuck, a user or DLPack
+  ;; stream in use, the capture query and async copy available, a failed query, and live capture;
+  ;; copy is nonzero when the call will copy.
+  (def dw-session-cuda-gate ((facts i64) (copy i64)) -> i64
+    (cond
+      ((fx= (fxand facts 1) 0) 16)
+      ((fx= (fxand facts 2) 0) 17)
+      ((not (fx= (fxand facts 4) 0)) 18)
+      ((fx= copy 0) 0)
+      ((not (fx= (fxand facts 8) 0)) 18)
+      ((fx= (fxand facts 16) 0) 19)
+      ((not (fx= (fxand facts 32) 0)) 20)
+      ((not (fx= (fxand facts 64) 0)) 21)
+      (t 0)))
+
+  ;; True iff every config field fits a u64, which a C caller guarantees by construction.
+  (def- config-u64? ((c DwConfig)) -> bool
+    (and (u64? (dwconfig-batch-size c)) (u64? (dwconfig-d-dense c)) (u64? (dwconfig-n-tables c))
+         (u64? (dwconfig-n-uhm-seqs c)) (u64? (dwconfig-uhm-max-len c)) (u64? (dwconfig-n-task-labels c))
+         (u64? (dwconfig-backend c)) (u64? (dwconfig-repeat c)) (u64? (dwconfig-sparse-offset-dtype c))
+         (u64? (dwconfig-max-sparse-ids c)) (u64? (dwconfig-max-uhm-ids c))
+         (u64? (dwconfig-max-frame-bytes c)) (u64? (dwconfig-hash-seed c))))
+
+  ;; Validates a config against the row and normalization counts before any allocation or file I/O.
+  ;; Invalid shape wins over the 64 GiB limits, exactly as the C leaf orders its two passes.
+  (def dw-session-config-check ((c DwConfig) (rows int) (norm int)) -> DwCfgOut
+    (let* ((b (dwconfig-batch-size c)) (dd (dwconfig-d-dense c)) (nt (dwconfig-n-tables c))
+           (nu (dwconfig-n-uhm-seqs c)) (uml (dwconfig-uhm-max-len c)) (nl (dwconfig-n-task-labels c))
+           (be (dwconfig-backend c)) (rep (dwconfig-repeat c)) (sod (dwconfig-sparse-offset-dtype c))
+           (ms (dwconfig-max-sparse-ids c)) (mu (dwconfig-max-uhm-ids c)) (mfb (dwconfig-max-frame-bytes c))
+           (bad (or (not (config-u64? c)) (not (u64? rows)) (not (u64? norm))
+                    (= b 0) (> b 4294967295) (> dd 4294967295) (> nt 4294967295) (> nu 4294967295)
+                    (> uml 4294967295) (> nl 4294967295) (> be 2) (> rep 1)
+                    (and (not (= sod 2)) (not (= sod 4)))
+                    (not (= rows nt)) (not (= norm (* dd 2)))
+                    (and (= nt 0) (not (= ms 0))) (and (= nu 0) (not (= mu 0))) (< mfb 120))))
+      (if bad
+        (make-dwcfgout -1 nil nil)
+        (let* ((offs (+ (* b nt) 1)) (hist (* b nu)) (bd (* b dd)) (bl (* b nl))
+               (ow (if (= sod 2) 4 8)) (hu (* hist uml))
+               (limited (or (> mfb 68719476736) (> mu 8589934592) (>= hist 8589934592)
+                            (and (= sod 2) (> ms 2147483647))
+                            (and (not (= uml 0)) (or (>= hu 18446744073709551616) (> hu 8589934592)))
+                            (> bd 17179869184) (>= (* offs ow) 18446744073709551616)
+                            (> (* offs ow) 68719476736) (> ms 8589934592) (> hu 8589934592)
+                            (> bl 17179869184))))
+          (if limited
+            (make-dwcfgout -4 nil nil)
+            (make-dwcfgout 0 (list (* bd 2) (* offs ow) (* ms 8) (* hu 8) (* bl 4) (* bl 4))
+                           (list 8 (if (= sod 2) 2 4) 4 4 0 0))))))))
