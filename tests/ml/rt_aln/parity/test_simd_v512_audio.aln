@@ -1,0 +1,865 @@
+;;; Compiled Linux x86-64 C-ABI parity test for the freestanding audio kernels.
+;;; Tests the verified -O1 and -O2 production objects through their C ABI.
+;;; ALIEN_NO_AVX512=1 or ALIEN_AUDIO_SCALAR_ONLY=1 tests only the forced scalar arm.
+;;; ALIEN_V512_AUDIO_BENCH=1 adds checked 1- and 8-worker benchmarks.
+;;; Run via build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln rt_aln, or build
+;;; this file with alien -O2 --lib-dir lib --file <test> --link-exe <bin>
+;;; --link-lib m --link-lib pthread and run <bin>.
+
+(import ml.cabi_harness :as ch)
+(import radix_sort :as rs)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((key c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((key c-str)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-clear-fp "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-test-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-get-affinity "sched_getaffinity" ((tid i32) (size u64) (mask c-ptr)) -> i32)
+(extern-c c-set-affinity "sched_setaffinity" ((tid i32) (size u64) (mask c-ptr)) -> i32)
+
+(struct Api (win i64) (power i64) (mel i64) (ola i64) (overlap i64))
+
+;; Stops at the first failed assertion, including the affected operation.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "simd_v512_audio: " label))))
+
+;; Resolves a mandatory symbol from the production object.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (c-sym lib name)))
+    (must! (not (= p 0)) (cat "missing " name))
+    p))
+
+;; Uses raw integer ABI words in these calls so validation can test synthetic
+;; wrapped addresses that the hosted c-ptr argument converter would reject.
+;; Calls windowing with explicit ABI arguments, including independent capacities.
+(def- win! ((api Api) (a (vec int))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64) (api-win api)
+    (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)))
+
+;; Calls split-complex power with explicit capacities.
+(def- power! ((api Api) (a (vec int))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64) -> i64) (api-power api)
+    (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6)))
+
+;; Calls mel projection with separate u32 bound arrays.
+(def- mel! ((api Api) (a (vec int))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64) (api-mel api)
+    (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)
+    (at a 8) (at a 9) (at a 10) (at a 11) (at a 12)))
+
+;; Calls synthesis with explicit sound and energy buffers.
+(def- ola! ((api Api) (a (vec int))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64) (api-ola api)
+    (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9) (at a 10)))
+
+;; Iterates without building an unused list of effectful results.
+(def- each ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (funcall f i) (each (fx+ i 1) n f))))
+
+;; Visits a finite fixture list once, consuming each assertion result.
+(def- (each-case a) ((xs (list a)) (f (fn (a) i64 !ffi))) -> i64 !ffi
+  (if (null xs) 0
+    (let ((r (funcall f (car xs))))
+      (if (fx= r 0) (each-case (cdr xs) f) r))))
+
+;; Binds each fixture case to the loop variable without allocating results.
+(defmacro dolist (binding &rest body)
+  `(each-case ,(cadr binding) (lambda (,(car binding)) ,@body)))
+
+;; Gives each operand its own protected page immediately after its last element.
+(def- with-buffers ((pg i64) (sizes (list i64)) (ps (vec i64)) (f (fn ((vec i64)) i64 !ffi))) -> i64 (!ffi !try)
+  (if (null sizes) (funcall f ps)
+    (let* ((bytes (fx* (car sizes) 4)) (end (fx* pg (fx/ (fx+ bytes (fx- pg 1)) pg)))
+           (total (fx+ end pg)) (base (c-mmap 0 total 3 34 -1 0))) ; Linux RW, PRIVATE | ANONYMOUS
+      (must! (not (= base -1)) "mmap")
+      (unwind-protect
+        (progn
+          (must! (= (c-mprotect (ffi-ptr-add base end) pg 0) 0) "mprotect(PROT_NONE)")
+          (with-buffers pg (cdr sizes) (vec-push ps (ffi-ptr-add base (fx- end bytes))) f))
+        (must! (= (c-munmap base total) 0) "munmap")))))
+
+;; Reads one f32 as an f64 for the independent oracles.
+(def- atf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Writes one f32 fixture value.
+(def- putf! ((p i64) (i i64) (x f64)) -> i64 !ffi
+  (ffi-write-f32 p (fx* i 4) x)
+  0)
+
+;; Writes arbitrary fixture bits without converting or quieting sNaN.
+(def- putbits! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* i 4) (if (fx> bits 2147483647) (fx- bits 4294967296) bits))
+  0)
+
+;; Fails closed on any unordered error, not just a gap >= the threshold.
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (let ((gap (f64- got want)))
+    (if (and (f64= gap gap) (f64= worst worst))
+      (let ((mag (if (f64< gap 0.0) (f64- 0.0 gap) gap)))
+        (if (f64> mag worst) mag worst))
+      (f64/ 1.0 0.0))))
+
+;; Compares every element against a finite f64 oracle, reporting its maximum absolute error.
+(def- compare! ((p i64) (i i64) (n i64) (ref (fn (i64) f64 !ffi)) (gap f64) (name str)) -> f64 !ffi
+  (if (fx>= i n) (progn (must! (f64< gap 1.0e-5) (cat name " worst absolute gap: " (str gap))) gap)
+    (compare! p (fx+ i 1) n ref (worst-gap gap (atf p i) (funcall ref i)) name)))
+
+;; Nonconstant, signed values, with independent phases for each plane.
+(def- fixture! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64 (putf! p i (f64/ (f64 (fx- (fxmod (fx+ (fx* i 73) seed) 211) 105)) 137.0)))))
+
+;; Computes one synthesis sample and its energy by gathering valid frame contributions in f64.
+(def- ola-ref ((x i64) (w i64) (n i64) (hop i64) (f i64) (frames i64) (i i64) (sum f64) (energy f64))
+    -> (pair f64 f64) !ffi
+  (if (fx>= f frames) (cons (if (f64= energy 0.0) 0.0 (f64/ sum energy)) energy)
+    (let ((j (fx- i (fx* f hop))))
+      (if (or (fx< j 0) (fx>= j n)) (ola-ref x w n hop (fx+ f 1) frames i sum energy)
+        (let ((v (atf w j)))
+          (ola-ref x w n hop (fx+ f 1) frames i
+            (f64+ sum (f64* v (atf x (fx+ (fx* f n) j)))) (f64+ energy (f64* v v))))))))
+
+;; Checks window/power/OLA on packed rows, different hops and guard-page-aligned tails.
+(def- audio-shape! ((api Api) (pg i64) (arm i64) (n i64) (hop i64)) -> i64 (!ffi !try)
+  (let* ((nf 3) (pack (fx* nf n)) (span (fx+ n (fx* (fx- nf 1) hop))) (bins (fx+ (fx/ n 2) 1)))
+    (with-buffers pg (list span n pack pack span span bins bins bins) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((x (at ps 0)) (w (at ps 1)) (win (at ps 2)) (frames (at ps 3)) (y (at ps 4)) (e (at ps 5))
+              (re (at ps 6)) (im (at ps 7)) (power (at ps 8)))
+          (fixture! x span 1)
+          (each 0 n (lambda ((i i64)) -> i64
+            (putf! w i (if (fx= (fxmod i 11) 0) 0.0 (f64/ (f64 (fx+ 4 (fxmod i 13))) 17.0)))))
+          (fixture! frames pack 37)
+          (fixture! re bins 79)
+          (fixture! im bins 202)
+          (ffi-memset win 255 (fx* pack 4))
+          (ffi-memset power 255 (fx* bins 4))
+          (ffi-memset y 255 (fx* span 4))
+          (ffi-memset e 255 (fx* span 4))
+          (must! (= (win! api (vec win pack x span w n nf n hop)) (if (fx< n 16) 0 arm)) "window dispatch")
+          (compare! win 0 pack (lambda ((i i64)) -> f64
+            (let ((j (fxmod i n))) (f64* (atf x (fx+ (fx* (fx/ i n) hop) j)) (atf w j)))) 0.0 "window")
+          (must! (= (power! api (vec power bins re bins im bins bins)) (if (fx< bins 16) 0 arm)) "power dispatch")
+          (compare! power 0 bins (lambda ((i i64)) -> f64
+            (let ((r (atf re i)) (j (atf im i))) (f64+ (f64* r r) (f64* j j)))) 0.0 "power")
+          (must! (= (ola! api (vec y span e span frames pack w n nf n hop)) (if (fx< n 16) 0 arm)) "overlap-add dispatch")
+          (compare! y 0 span (lambda ((i i64)) -> f64 (car (ola-ref frames w n hop 0 nf i 0.0 0.0))) 0.0 "overlap-add")
+          (compare! e 0 span (lambda ((i i64)) -> f64 (cdr (ola-ref frames w n hop 0 nf i 0.0 0.0))) 0.0 "energy")
+          0)))))
+
+;; Computes a band dot product in increasing bin order using f64 arithmetic.
+(def- mel-ref ((p i64) (w i64) (pi i64) (wi i64) (b i64) (end i64) (acc f64)) -> f64 !ffi
+  (if (fx>= b end) acc
+    (mel-ref p w pi wi (fx+ b 1) end (f64+ acc (f64* (atf p (fx+ pi b)) (atf w (fx+ wi b)))))))
+
+;; Checks empty, full and sparse bands, with NaN weights where a band must not read.
+(def- mel-shape! ((api Api) (pg i64) (arm i64) (bins i64)) -> i64 (!ffi !try)
+  (let* ((nf 3) (nb 5) (ny (fx* nf nb)) (np (fx* nf bins)) (nw (fx* nb bins))
+         (lows (vec 0 1 0 (fx- bins 1) bins))
+         (highs (vec bins (if (fx= bins 1) 1 (fx- bins 1)) 0 bins bins)))
+    (with-buffers pg (list ny np nw nb nb) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((y (at ps 0)) (p (at ps 1)) (w (at ps 2)) (lo (at ps 3)) (hi (at ps 4)))
+          (fixture! p np 101)
+          (fixture! w nw 79)
+          (each 0 nb (lambda ((m i64)) -> i64
+            (putbits! lo m (at lows m))
+            (putbits! hi m (at highs m))
+            (each 0 bins (lambda ((b i64)) -> i64
+              (if (or (fx< b (at lows m)) (fx>= b (at highs m)))
+                (putbits! w (fx+ (fx* m bins) b) 2143289344) 0)))))
+          (ffi-memset y 255 (fx* ny 4))
+          (must! (= (mel! api (vec y ny p np w nw lo nb hi nb nf bins nb)) (if (fx< bins 16) 0 arm)) "mel dispatch")
+          (compare! y 0 ny (lambda ((i i64)) -> f64
+            (let ((m (fxmod i nb))) (mel-ref p w (fx* (fx/ i nb) bins) (fx* m bins) (at lows m) (at highs m) 0.0))) 0.0 "mel")
+          0)))))
+
+;; Calls the fixture's selected kernel for a validation probe.
+(def- launch! ((api Api) (op sym) (a (vec int))) -> i64 !ffi
+  (case op
+    (win (win! api a)) (power (power! api a)) (ola (ola! api a)) (mel (mel! api a))
+    (else (error "unknown audio test operation"))))
+
+;; One edit to a valid call must be rejected, including when the work dimension is zero.
+(def- bad! ((api Api) (op sym) (a (vec int)) (i i64) (bad int)) -> i64 !ffi
+  (must! (= (launch! api op (vec-set a i bad)) -1) (cat (str op) ": rejected argument " (str i) "=" (str bad))))
+
+;; Try null, negative, short and overflowing capacities, before and after making work empty.
+(def- bad-spans! ((api Api) (op sym) (a (vec int)) (count i64) (work i64)) -> i64 !ffi
+  (let ((empty (vec-set a work 0)))
+    (each 0 count (lambda ((p i64)) -> i64
+      (let ((i (fx* p 2)))
+        (bad! api op a i 0)
+        (bad! api op empty i 0)
+        (bad! api op a i -4)
+        (bad! api op a (fx+ i 1) (- (at a (fx+ i 1)) 1))
+        (bad! api op empty (fx+ i 1) -1)
+        (bad! api op empty (fx+ i 1) 4611686018427387904))))))
+
+;; Checks both ends of the signed dimension range and the upper cap with empty work.
+(def- bad-dim! ((api Api) (op sym) (a (vec int)) (i i64)) -> i64 !ffi
+  (bad! api op a i -1)
+  (bad! api op a i 1073741825))
+
+;; Exercises every write/read pair, including partial overlap in both directions.
+(def- bad-overlap! ((api Api) (op sym) (a (vec int)) (dst i64) (src i64)) -> i64 !ffi
+  (bad! api op a dst (at a src))
+  (bad! api op a dst (ffi-ptr-add (at a src) 1))
+  (bad! api op a dst (ffi-ptr-add (at a src) -1)))
+
+;; Checks wrapped addresses, overlap, empty work and validation-before-write for every API.
+(def- validation! ((api Api) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 512) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let* ((p (at ps 0)) (a (ffi-ptr-add p 64)) (b (ffi-ptr-add a 128)) (w (ffi-ptr-add b 128))
+             (lo (ffi-ptr-add w 128)) (hi (ffi-ptr-add lo 128)) (e (ffi-ptr-add hi 128))
+             (aw (vec a 19 b 19 w 19 1 19 17)) (ap (vec a 19 b 19 w 19 19))
+             (ao (vec a 19 e 19 b 19 w 19 1 19 17)) (am (vec a 2 b 19 w 38 lo 2 hi 2 1 19 2)))
+        (ffi-memset p 165 2048)
+        (putbits! lo 0 0) (putbits! hi 0 16) (putbits! lo 1 1) (putbits! hi 1 19)
+        (bad-spans! api 'win aw 3 6) (bad-spans! api 'power ap 3 6)
+        (bad-spans! api 'ola ao 4 8) (bad-spans! api 'mel am 5 10)
+        (bad-dim! api 'win aw 6) (bad-dim! api 'power ap 6)
+        (bad-dim! api 'ola ao 8) (bad-dim! api 'mel am 10)
+        (let ((ew (vec-set aw 6 0)) (eo (vec-set ao 8 0)) (em (vec-set am 10 0)))
+          (bad-dim! api 'win ew 7) (bad-dim! api 'ola eo 9)
+          (bad-dim! api 'mel em 11) (bad-dim! api 'mel em 12)
+          ;; Advertise a large, unused window so only the dimension cap can reject it.
+          (bad! api 'win (vec-set ew 5 1073741825) 7 1073741825)
+          (bad! api 'ola (vec-set eo 7 1073741825) 9 1073741825)
+          (bad! api 'mel (vec-set em 12 0) 11 1073741825)
+          (bad! api 'win ew 7 0) (bad! api 'ola eo 9 0) (bad! api 'mel em 11 0)
+          (dolist (hop (list -1 0 20 1073741825))
+            (bad! api 'win ew 8 hop) (bad! api 'ola eo 10 hop))
+          (must! (= (win! api ew) 0) "empty window")
+          (must! (= (power! api (vec-set ap 6 0)) 0) "empty power")
+          (must! (= (ola! api eo) 0) "empty OLA")
+          (must! (= (mel! api em) 0) "empty mel frames")
+          (must! (= (mel! api (vec-set am 12 0)) 0) "empty mel bands")
+          (putbits! lo 1 20)
+          (must! (= (mel! api em) -1) "empty mel still validates reversed band")
+          (must! (= (mel! api am) -1) "late reversed band before any write")
+          (putbits! lo 1 1) (putbits! hi 1 20)
+          (must! (= (mel! api em) -1) "empty mel still validates band end")
+          (putbits! hi 1 4294967295)
+          (must! (= (mel! api am) -1) "u32 band end, not signed")
+          (putbits! hi 1 19))
+        (dolist (i (list 2 4)) (bad-overlap! api 'win aw 0 i) (bad-overlap! api 'power ap 0 i))
+        (dolist (i (list 2 4 6 8)) (bad-overlap! api 'mel am 0 i))
+        (dolist (i (list 2 4 6)) (bad-overlap! api 'ola ao 0 i))
+        (dolist (i (list 4 6)) (bad-overlap! api 'ola ao 2 i))
+        (each 0 19 (lambda ((i i64)) -> i64
+          (must! (and (= (ffi-read-u32 a (fx* i 4)) 2779096485) (= (ffi-read-u32 e (fx* i 4)) 2779096485))
+            "invalid/empty call modified output or energy")))
+        0))))
+
+;; Shorten exactly one capacity, without changing the backing allocation.
+(def- short-cap! ((api Api) (op sym) (a (vec int)) (i i64)) -> i64 !ffi
+  (bad! api op a i (- (at a i) 1)))
+
+;; Move either start to the other's last used element, intersecting exactly one f32/u32.
+(def- late-overlap! ((api Api) (op sym) (a (vec int)) (dst i64) (src i64)) -> i64 !ffi
+  (bad! api op a dst (ffi-ptr-add (at a src) (* 4 (- (at a (fx+ src 1)) 1))))
+  (bad! api op a src (ffi-ptr-add (at a dst) (* 4 (- (at a (fx+ dst 1)) 1)))))
+
+;; Three frames with hop < n expose every overlap in which either used extent
+;; depends on frames, and every capacity check that could accidentally use one frame.
+(def- multi-validation! ((api Api) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 768) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let* ((p (at ps 0)) (a p) (e (ffi-ptr-add p 512)) (x (ffi-ptr-add p 1024))
+             (w (ffi-ptr-add p 1536)) (lo (ffi-ptr-add p 2048)) (hi (ffi-ptr-add p 2560))
+             (aw (vec a 57 x 33 w 19 3 19 7)) (ao (vec a 33 e 33 x 57 w 19 3 19 7))
+             (am (vec a 6 x 57 w 38 lo 2 hi 2 3 19 2)))
+        ;; Zero permits moving either mel bounds array to the last output word
+        ;; without accidentally tripping the separate lo/hi value validation.
+        (ffi-memset p 0 3072)
+        (putbits! hi 0 16) (putbits! hi 1 19)
+        (putf! a 0 7.0) (putf! e 0 11.0)
+        (let ((before (ffi-read-bytes p 3072)))
+          (dolist (i (list 1 3)) (short-cap! api 'win aw i) (short-cap! api 'mel am i))
+          (dolist (i (list 1 3 5)) (short-cap! api 'ola ao i))
+          (dolist (i (list 2 4)) (late-overlap! api 'win aw 0 i))
+          ;; Reuse disjoint backing regions with enough space after every moved start.
+          (dolist (n (list 19 33))
+            (let ((ap (vec a n x n w n n)))
+              (late-overlap! api 'power ap 0 2)
+              (late-overlap! api 'power ap 0 4)))
+          (dolist (i (list 2 4 6 8)) (late-overlap! api 'mel am 0 i))
+          (dolist (i (list 2 4 6)) (late-overlap! api 'ola ao 0 i))
+          (dolist (i (list 4 6)) (late-overlap! api 'ola ao 2 i))
+          (must! (equal (ffi-read-bytes p 3072) before) "multi-frame refusal modified an operand"))
+        0))))
+
+;; Tests unsigned ordering, not just floats in the lower canonical address half.
+(def- overlap! ((api Api)) -> i64 !ffi
+  (dolist (v '((4 4 8 3 0) (8 3 4 4 0) (4 5 8 3 1) (8 3 4 5 1) (8 2 8 2 1) (8 14 10 2 1)
+               (4 0 4 9 0) (4 9 4 0 0) (0 0 0 0 0) (0 1 8 1 -1) (8 1 0 1 -1)
+               (-8 5 -4 3 1) (-8 4 -4 3 0) (-8 4 4 3 0) (4 3 -8 4 0)
+               (9223372036854775806 4 -9223372036854775808 1 1)
+               (-4 5 8 1 -1) (8 1 -4 4 -1) (8 -1 0 0 -1)))
+    (let ((r (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-overlap api) (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v))))
+      (must! (= r (nth 4 v)) (cat "unsigned byte-range case " (str v)))))
+  0)
+
+;; Checks the actual exception state immediately after a foreign call, before FP comparisons.
+(def- fp-clean! ((r i64) (arm i64) (name str)) -> i64 !ffi
+  (let ((flags (c-test-fp 13))) ; Linux x86-64: FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW
+    (must! (and (= r arm) (= flags 0)) (cat name " unexpected dispatch/FP flags: " (str r) "/" (str flags)))))
+
+;; Classifies NaNs by bits, including in the test of zero-energy normalization.
+(def- nan-at? ((p i64) (i i64)) -> bool !ffi
+  (fx> (fxand (ffi-read-u32 p (fx* i 4)) 2147483647) 2139095040))
+
+;; Padded logical tails contain sNaN and max-finite poison. Active +Inf and all-zero
+;; energy also expose inactive-lane Inf*0 and unintended 0/0 respectively.
+(def- special! ((api Api) (pg i64) (arm i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 32 32 32 32 32 1 1) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((y (at ps 0)) (x (at ps 1)) (w (at ps 2)) (e (at ps 3)) (z (at ps 4)) (lo (at ps 5)) (hi (at ps 6)))
+        (each 0 32 (lambda ((i i64)) -> i64
+          (putbits! x i (if (fx< i 17) 1065353216 2139095041))
+          (putbits! w i (if (fx< i 17) 1065353216 2139095039))))
+        (putbits! x 16 2139095040) (putbits! x 0 2143289344)
+        (putbits! lo 0 0) (putbits! hi 0 17)
+        (ffi-memset y 165 128)
+        (must! (= (c-clear-fp 61) 0) "feclearexcept") ; FE_ALL_EXCEPT
+        (fp-clean! (win! api (vec y 17 x 17 w 17 1 17 17)) arm "window tail")
+        (must! (and (nan-at? y 0) (= (ffi-read-u32 y 64) 2139095040)) "window NaN/Inf")
+        (must! (= (c-clear-fp 61) 0) "feclearexcept")
+        (fp-clean! (power! api (vec y 17 x 17 w 17 17)) arm "power tail")
+        (must! (and (nan-at? y 0) (= (ffi-read-u32 y 64) 2139095040)) "power NaN/Inf")
+        (putf! x 0 1.0)
+        (must! (= (c-clear-fp 61) 0) "feclearexcept")
+        (fp-clean! (mel! api (vec z 1 x 17 w 17 lo 1 hi 1 1 17 1)) arm "mel tail")
+        (must! (= (ffi-read-u32 z 0) 2139095040) "mel Inf")
+        (putbits! x 0 2143289344)
+        (must! (= (mel! api (vec z 1 x 17 w 17 lo 1 hi 1 1 17 1)) arm) "mel NaN dispatch")
+        (must! (nan-at? z 0) "mel NaN")
+        (putf! w 1 0.0) (putf! w 2 1.0e-30) (putf! x 2 1.0e30)
+        (must! (= (c-clear-fp 61) 0) "feclearexcept")
+        (fp-clean! (ola! api (vec y 17 e 17 x 17 w 17 1 17 17)) arm "OLA zero energy and tail")
+        (must! (and (nan-at? y 0) (= (ffi-read-u32 y 4) 0) (= (ffi-read-u32 y 8) 0)
+                    (= (ffi-read-u32 y 64) 2139095040)) "OLA NaN/Inf and zero energy")
+        (putf! x 16 2.0) (putf! w 16 0.0)
+        (must! (= (c-clear-fp 61) 0) "feclearexcept")
+        (fp-clean! (ola! api (vec y 17 e 17 x 17 w 17 1 17 17)) arm "OLA zero-energy normalization tail")
+        (must! (= (ffi-read-u32 y 64) 0) "OLA zero-energy tail output")
+        (each 17 32 (lambda ((i i64)) -> i64
+          (must! (= (ffi-read-u32 y (fx* i 4)) 2779096485) "tail overwrote output padding")))
+        0))))
+
+;; Alternating signs cancel before narrowing even when single f32 lanes would
+;; overflow. Move the extreme operand between power and weights to test both.
+(def- mel-extreme! ((api Api) (pg i64) (arm i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 1 16385 16385 1 1) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((y (at ps 0)) (p (at ps 1)) (w (at ps 2)) (lo (at ps 3)) (hi (at ps 4)))
+        (putbits! lo 0 0) (putbits! hi 0 33)
+        (each 0 33 (lambda ((i i64)) -> i64
+          (putf! p i (if (fx= (fxmod i 2) 0) 3.0e38 -3.0e38))
+          (putf! w i 1.0)))
+        (let ((want (ffi-read-u32 p 0)))
+          (must! (= (c-clear-fp 61) 0) "clear mel fenv")
+          (must! (= (mel! api (vec y 1 p 33 w 33 lo 1 hi 1 1 33 1)) arm) "extreme power dispatch")
+          (must! (= (c-test-fp 61) 0) "extreme power raised an FP exception")
+          (must! (= (ffi-read-u32 y 0) want) "extreme power result must be +3e38")
+          (must! (= (c-clear-fp 61) 0) "clear mel weight fenv")
+          (must! (= (mel! api (vec y 1 w 33 p 33 lo 1 hi 1 1 33 1)) arm) "extreme weight dispatch")
+          (must! (= (c-test-fp 61) 0) "extreme weight raised an FP exception")
+          (must! (= (ffi-read-u32 y 0) want) "extreme weight result must be +3e38"))
+        ;; Only the masked tail is extreme here. The vector f32 arm would
+        ;; lose the +1 in lane zero and round the last product away as well.
+        (ffi-memset p 0 132)
+        (each 0 33 (lambda ((i i64)) -> i64 (putf! w i 1.0)))
+        (putf! p 0 1073741824.0) (putf! p 1 -1073741824.0) (putf! p 16 1.0)
+        (putbits! p 32 1568669696) (putbits! w 32 562036736) ; 2^60 * 2^-60
+        (must! (= (c-clear-fp 61) 0) "clear mel last-bin fenv")
+        (must! (= (mel! api (vec y 1 p 33 w 33 lo 1 hi 1 1 33 1)) arm) "last-bin mel dispatch")
+        (must! (= (c-test-fp 61) 0) "mel last bin raised an FP exception")
+        (must! (f64= (atf y 0) 2.0) "mel last-bin result must be 2")
+        ;; 2^59 is below 1e18, but 1024 same-sign lane products of 2^118 overflow f32.
+        (putbits! hi 0 16385)
+        (each 0 16385 (lambda ((i i64)) -> i64
+          (putbits! p i (if (fx< (fxmod i 16) 8) 1560281088 3707764736))
+          (putbits! w i 1560281088)))
+        (must! (= (c-clear-fp 61) 0) "clear long mel fenv")
+        (must! (= (mel! api (vec y 1 p 16385 w 16385 lo 1 hi 1 1 16385 1)) arm) "long mel dispatch")
+        (must! (= (c-test-fp 61) 0) "long mel raised an FP exception")
+        (must! (= (ffi-read-u32 y 0) 2055208960) "long mel result must be 2^118")
+        0))))
+
+;; An inactive sNaN in power and weights must not raise invalid, including
+;; when the frame scan sees that power value and sends the whole frame to f64.
+(def- mel-inactive! ((api Api) (pg i64) (arm i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 4 66 66 2 2) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((y (at ps 0)) (p (at ps 1)) (w (at ps 2)) (lo (at ps 3)) (hi (at ps 4)))
+        (putbits! hi 0 16) (putbits! hi 1 15)
+        (putbits! p 65 2139095041) (putbits! w 16 2139095041) (putbits! w 48 2139095041)
+        (putf! w 0 2.0) (putf! w 33 4.0) (putf! p 0 1.0) (putf! p 33 3.0)
+        (must! (= (c-clear-fp 61) 0) "clear inactive mel fenv")
+        (must! (= (mel! api (vec y 4 p 66 w 66 lo 2 hi 2 2 33 2)) arm) "mixed mel dispatch")
+        (must! (= (c-test-fp 61) 0) "inactive mel raised an FP exception")
+        (must! (and (f64= (atf y 0) 2.0) (f64= (atf y 1) 4.0)
+                    (f64= (atf y 2) 6.0) (f64= (atf y 3) 12.0)) "mixed mel result")
+        (putbits! hi 0 15)
+        (must! (= (c-clear-fp 61) 0) "clear narrow mel fenv")
+        (must! (= (mel! api (vec y 4 p 66 w 66 lo 2 hi 2 2 33 2)) 0) "all-narrow mel dispatch")
+        (must! (= (c-test-fp 61) 0) "narrow mel raised an FP exception")
+        (must! (and (f64= (atf y 0) 2.0) (f64= (atf y 1) 4.0)
+                    (f64= (atf y 2) 6.0) (f64= (atf y 3) 12.0)) "all-narrow mel result")
+        0))))
+
+;; Cover -3e38 + 2 * 2e38 in a full block and a masked tail. Both weights are 2
+;; so energy is 8 and normalization is exact, even when testing FE_INEXACT.
+(def- ola-extreme! ((api Api) (pg i64) (arm i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 20 20 38 19 1) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((y (at ps 0)) (e (at ps 1)) (x (at ps 2)) (w (at ps 3)) (ref (at ps 4)))
+        (dolist (i (list 0 1 16 17)) (putf! w i 2.0))
+        (dolist (i (list 1 17)) (putf! x i -1.5e38))
+        (dolist (i (list 19 35)) (putf! x i 2.0e38))
+        (putf! ref 0 (car (ola-ref x w 19 1 0 2 1 0.0 0.0)))
+        (must! (= (c-clear-fp 61) 0) "clear extreme OLA fenv")
+        (must! (= (ola! api (vec y 20 e 20 x 38 w 19 2 19 1)) arm) "extreme OLA dispatch")
+        (must! (= (c-test-fp 61) 0) "extreme OLA raised an FP exception")
+        (dolist (i (list 1 17))
+          (must! (and (= (ffi-read-u32 y (fx* i 4)) (ffi-read-u32 ref 0)) (f64= (atf e i) 8.0))
+            "extreme OLA finite result or energy differs from f64 reference"))
+        0))))
+
+;; The third contribution is finite in f64 but cannot undo a previous f32 overflow.
+(def- ola-running-overflow! ((api Api) (pg i64) (arm i64)) -> i64 (!ffi !try)
+  (with-buffers pg (list 21 21 57 19) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((y (at ps 0)) (e (at ps 1)) (x (at ps 2)) (w (at ps 3)))
+        (putf! w 0 2.0) (putf! w 1 1.0) (putf! w 2 1.0)
+        (putf! x 2 3.0e38) (putf! x 20 3.0e38) (putf! x 38 -3.0e38)
+        (must! (= (ola! api (vec y 21 e 21 x 57 w 19 3 19 1)) arm) "OLA running-sum dispatch")
+        (must! (and (= (ffi-read-u32 y 8) 2139095040) (f64= (atf e 2) 6.0))
+          "third OLA frame must not recover the overflowed f32 sum")
+        0))))
+
+;; Independently checks the Linux CPU flags. The compiler additionally checks XCR0.
+(def- cpu-wide? ((xs (list str))) -> bool
+  (cond ((null xs) nil)
+        ((s/starts-with (car xs) "flags")
+         (let ((flags (s/split-ws (car xs))))
+           (and (member "avx512f" flags) (member "avx512bw" flags) (member "avx512dq" flags)
+                (member "avx512vl" flags) (member "avx2" flags) (member "fma" flags))))
+        (t (cpu-wide? (cdr xs)))))
+
+;; glibc knows the effective CPUID and OS state (including under Memcheck).
+;; Fall back to kernel flags on systems without glibc's x86 feature API.
+(def- native-wide? ((info (list str))) -> bool !ffi
+  (let ((get-leaf (c-sym 0 "__x86_get_cpuid_feature_leaf")))
+    (if (= get-leaf 0) (cpu-wide? info)
+      (let ((one (call-c-fn (c-fn (u32) -> c-ptr) get-leaf 0))
+            (seven (call-c-fn (c-fn (u32) -> c-ptr) get-leaf 1))
+            (mask 3221422112)) ; 0xc0030020: active AVX2, AVX512F/DQ/BW/VL in leaf 7 EBX
+        (and (not (= one 0)) (not (= seven 0))
+             (= (fxand (ffi-read-u32 one 24) 4096) 4096) ; active FMA, leaf 1 ECX
+             (= (fxand (ffi-read-u32 seven 20) mask) mask))))))
+
+;; Saves the difference between unset, explicitly empty, and any nonempty value.
+(def- saved-env () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512")))
+    (if (= p 0) nil (ffi-read-cstr p (+ 1 (c-strlen p))))))
+
+;; Sets or restores dispatch before a fresh load of the module's cached CPU probe.
+(def- set-env! ((v (? str))) -> i64 !ffi
+  (must! (= (if (null v) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" v 1)) 0) "set dispatch env"))
+
+;; Checks the requested FFT lengths with overlapping and disjoint frames.
+(def- fft-sweep! ((api Api) (pg i64) (arm i64) (ns (list i64))) -> i64 (!ffi !try)
+  (if (null ns) 0
+    (let ((n (car ns)))
+      (audio-shape! api pg arm n (fx+ (fx/ n 3) 1))
+      (audio-shape! api pg arm n n)
+      (mel-shape! api pg arm (fx+ (fx/ n 2) 1))
+      (fft-sweep! api pg arm (cdr ns)))))
+
+;; Covers every tail width plus the first two complete vectors.
+(def- short-sweep! ((api Api) (pg i64) (arm i64) (n i64)) -> i64 (!ffi !try)
+  (if (fx> n 33) 0
+    (progn
+      (audio-shape! api pg arm n 1)
+      (mel-shape! api pg arm n)
+      (short-sweep! api pg arm (fx+ n 1)))))
+
+;; Resolves the full API of one independently loaded module.
+(def- audio-api ((lib i64)) -> Api !ffi
+  (make-api (entry lib "v512_apply_window_f32") (entry lib "v512_power_spectrum_f32")
+            (entry lib "v512_mel_filterbank_f32") (entry lib "v512_overlap_add_f32")
+            (entry lib "v512_audio_check_overlap")))
+
+;; Loads a fresh module instance, then checks each call's returned dispatch arm.
+(def- check-arm! ((so str) (pg i64) (arm i64)) -> i64 (!ffi !try)
+  (let ((lib (c-open so 2)))
+    (must! (not (= lib 0)) "dlopen")
+    (unwind-protect
+      (let ((api (audio-api lib)))
+        (special! api pg arm)
+        (mel-extreme! api pg arm)
+        (mel-inactive! api pg arm)
+        (ola-extreme! api pg arm)
+        (ola-running-overflow! api pg arm)
+        (fft-sweep! api pg arm '(16 17 64 256 512 1024))
+        (short-sweep! api pg arm 1)
+        (validation! api pg)
+        (multi-validation! api pg)
+        (overlap! api))
+      (must! (= (c-close lib) 0) "dlclose"))))
+
+;; Executes compiler/linker commands after tool preflight, preserving diagnostics.
+(def- step! ((args (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd args "")))
+    (must! (= (at r 0) 0) (cat (car args) ": " (at r 1) (at r 2)))))
+
+;; Per-worker geometry. Width zero selects the speech fixture with 3-6-bin bands.
+(struct Bench (frames i64) (n i64) (hop i64) (bins i64) (bands i64) (width i64) (reps i64))
+
+;; Spreads narrow bands across the power plane; wide bands retain their stride.
+(def- bench-band-lo ((b Bench) (m i64)) -> i64
+  (if (fx= (bench-width b) 0) (fx/ (fx* m (fx- (bench-bins b) 6)) (fx- (bench-bands b) 1)) (fx* m 12)))
+
+;; Cycles through representative narrow speech widths rather than one fixed width.
+(def- bench-band-width ((b Bench) (m i64)) -> i64
+  (if (fx= (bench-width b) 0) (fx+ 3 (fxmod m 4)) (bench-width b)))
+
+;; Computes the packed size, continuous span, and split-complex plane size.
+(def- packed ((b Bench)) -> i64 (fx* (bench-frames b) (bench-n b)))
+(def- span ((b Bench)) -> i64 (fx+ (bench-n b) (fx* (fx- (bench-frames b) 1) (bench-hop b))))
+(def- plane ((b Bench)) -> i64 (fx* (bench-frames b) (bench-bins b)))
+
+;; Partitions one private worker allocation into disjoint four-byte arrays.
+(def- bench-slices ((p i64) (sizes (list i64)) (ps (vec i64))) -> (vec i64) !ffi
+  (if (null sizes) ps
+    (bench-slices (ffi-ptr-add p (fx* (car sizes) 4)) (cdr sizes) (vec-push ps p))))
+
+;; Prepares one worker's inputs and the exact ABI argument vectors used for timing.
+(def- bench-args! ((b Bench) (ps (vec i64))) -> (vec (vec int)) !ffi
+  (let* ((nf (bench-frames b)) (n (bench-n b)) (hop (bench-hop b)) (bins (bench-bins b)) (nb (bench-bands b))
+         (pack (packed b)) (ny (span b)) (np (plane b)) (nw (fx* nb bins)) (nm (fx* nf nb))
+         (x (at ps 0)) (w (at ps 1)) (windowed (at ps 2)) (frames (at ps 3)) (y (at ps 4)) (e (at ps 5))
+         (re (at ps 6)) (im (at ps 7)) (power (at ps 8)) (weights (at ps 9)) (lo (at ps 10)) (hi (at ps 11))
+         (mel (at ps 12)))
+    (fixture! x ny 1) (fixture! frames pack 37) (fixture! re np 79) (fixture! im np 202)
+    (each 0 n (lambda ((j i64)) -> i64 (putf! w j (f64/ (f64 (fx+ (fxmod j 5) 4)) 8.0))))
+    (each 0 nb (lambda ((m i64)) -> i64
+      (let ((start (bench-band-lo b m)) (width (bench-band-width b m)))
+        (putbits! lo m start) (putbits! hi m (fx+ start width))
+        (each 0 width (lambda ((j i64)) -> i64
+          (let ((left (fx+ j 1)) (right (fx- width j)))
+            (putf! weights (fx+ (fx* m bins) (fx+ start j))
+              (f64/ (f64 (if (fx< left right) left right)) (f64 (fx/ (fx+ width 1) 2))))))))))
+    (vec (vec windowed pack x ny w n nf n hop) (vec power np re np im np np)
+         (vec mel nm power np weights nw lo nb hi nb nf bins nb)
+         (vec y ny e ny frames pack w n nf n hop))))
+
+;; Uses the same operator IDs in checks, worker messages and reports.
+(def- bench-op ((i i64)) -> sym (at (vec 'win 'power 'mel 'ola) i))
+
+;; Narrow speech bands stay on the scalar path even when hardware SIMD is enabled.
+(def- bench-arm ((b Bench) (op i64) (arm i64)) -> i64
+  (if (and (fx= op 2) (fx= (bench-width b) 0)) 0 arm))
+
+;; Benchmark arguments fit i64; only the adversarial ABI probes need full int.
+(def- bench-arg ((a (vec int)) (i i64)) -> i64
+  (let ((v (at a i))) (if (fixnump v) v (error "benchmark argument does not fit i64"))))
+
+;; Bounds the gather to the frames that can contribute to this output sample.
+(def- bench-ola-ref ((a (vec int)) (n i64) (hop i64) (nf i64) (i i64)) -> (pair f64 f64) !ffi
+  (let* ((first (if (fx< i n) 0 (fx+ 1 (fx/ (fx- i n) hop))))
+         (next (fx+ 1 (fx/ i hop))) (last (if (fx< next nf) next nf)))
+    (ola-ref (bench-arg a 4) (bench-arg a 6) n hop first last i 0.0 0.0)))
+
+;; Checks every output of this arm, including OLA scratch, on its actual timed buffers.
+(def- bench-check! ((api Api) (arm i64) (b Bench) (args (vec (vec int)))) -> i64 !ffi
+  (let* ((n (bench-n b)) (hop (bench-hop b)) (nf (bench-frames b)) (nb (bench-bands b)) (bins (bench-bins b))
+         (aw (at args 0)) (ap (at args 1)) (am (at args 2)) (ao (at args 3)))
+    (each 0 4 (lambda ((i i64)) -> i64
+      (let ((a (at args i)))
+        (ffi-memset (at a 0) 255 (fx* (bench-arg a 1) 4))
+        (if (fx= i 3) (ffi-memset (at a 2) 255 (fx* (bench-arg a 3) 4)) nil)
+        (must! (= (launch! api (bench-op i) a) (bench-arm b i arm)) "benchmark dispatch"))))
+    (compare! (bench-arg aw 0) 0 (bench-arg aw 1) (lambda ((i i64)) -> f64
+      (let ((j (fxmod i n)))
+        (f64* (atf (bench-arg aw 2) (fx+ (fx* (fx/ i n) hop) j)) (atf (bench-arg aw 4) j)))) 0.0 "bench window")
+    (compare! (bench-arg ap 0) 0 (bench-arg ap 1) (lambda ((i i64)) -> f64
+      (let ((r (atf (bench-arg ap 2) i)) (j (atf (bench-arg ap 4) i))) (f64+ (f64* r r) (f64* j j)))) 0.0 "bench power")
+    (compare! (bench-arg am 0) 0 (bench-arg am 1) (lambda ((i i64)) -> f64
+      (let* ((m (fxmod i nb)) (lo (ffi-read-u32 (bench-arg am 6) (fx* m 4))) (hi (ffi-read-u32 (bench-arg am 8) (fx* m 4))))
+        (mel-ref (bench-arg am 2) (bench-arg am 4) (fx* (fx/ i nb) bins) (fx* m bins) lo hi 0.0))) 0.0 "bench mel")
+    (compare! (bench-arg ao 0) 0 (bench-arg ao 1) (lambda ((i i64)) -> f64 (car (bench-ola-ref ao n hop nf i))) 0.0 "bench OLA")
+    (compare! (bench-arg ao 2) 0 (bench-arg ao 3) (lambda ((i i64)) -> f64 (cdr (bench-ola-ref ao n hop nf i))) 0.0 "bench energy")
+    0))
+
+;; Finds eight allowed CPU IDs, or nil if the process has fewer than eight.
+(def- bench-cpus ((p i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (cond ((fx= n 8) (reverse acc))
+        ((fx= i 8192) nil)
+        ((fx= (fxand (ffi-read-u8 p (fx/ i 8)) (fxshl 1 (fxmod i 8))) 0) (bench-cpus p (fx+ i 1) n acc))
+        (t (bench-cpus p (fx+ i 1) (fx+ n 1) (cons i acc)))))
+
+;; Gets the allowed CPU IDs before starting any workers.
+(def- bench-allowed-cpus! () -> (list i64) (!ffi !try)
+  (let ((p (ffi-alloc-buf 1024)))
+    (must! (not (= p 0)) "benchmark affinity allocation")
+    (unwind-protect
+      (progn
+        (ffi-memset p 0 1024)
+        (if (= (c-get-affinity 0 1024 p) 0) (bench-cpus p 0 0 nil) nil))
+      (ffi-free-buf p 1024))))
+
+;; Checks the entire read-back mask, not just whether the requested bit is set.
+(def- bench-mask? ((p i64) (word i64) (bit i64) (i i64)) -> bool !ffi
+  (or (fx= i 1024) (and (= (ffi-read-u8 p i) (if (fx= i word) bit 0)) (bench-mask? p word bit (fx+ i 1)))))
+
+;; Pins this worker and verifies the effective mask; a successful set is not enough.
+(def- bench-pin? ((p i64) (cpu i64)) -> bool !ffi
+  (if (fx< cpu 0) t
+    (let ((word (fx/ cpu 8)) (bit (fxshl 1 (fxmod cpu 8))))
+      (ffi-memset p 0 1024)
+      (ffi-write-u8 p word bit)
+      (and (= (c-set-affinity 0 1024 p) 0)
+           (progn (ffi-memset p 0 1024) (= (c-get-affinity 0 1024 p) 0))
+           (bench-mask? p word bit 0)))))
+
+;; Repeats the same C-ABI kernel, stopping at the first unexpected dispatch code.
+(def- bench-repeat! ((api Api) (op sym) (args (vec int)) (arm i64) (left i64)) -> i64 !ffi
+  (cond ((fx= left 0) 0)
+        ((not (= (launch! api op args) arm)) -1)
+        (t (bench-repeat! api op args arm (fx- left 1)))))
+
+;; Handles work from the coordinator; setup, oracle checks and cleanup are not timed.
+(def- bench-loop! ((me (pid i64)) (wide Api) (scalar Api) (b Bench) (args (vec (vec int)))) -> i64 (!actors !ffi)
+  (let* ((cmd (recv)) (op (at cmd 0)) (arm (at cmd 1)))
+    (if (fx< op 0) 0
+      (progn
+        (send me (bench-repeat! (if (fx= arm 1) wide scalar) (bench-op op) (at args op) (bench-arm b op arm) (bench-reps b)))
+        (bench-loop! me wide scalar b args)))))
+
+;; Adds the fixed list of array lengths before allocating their backing buffer.
+(def- sum-sizes ((xs (list i64))) -> i64
+  (if (null xs) 0 (fx+ (car xs) (sum-sizes (cdr xs)))))
+
+;; Keeps all raw buffers local to a persistent OS-thread actor until it stops.
+(def- bench-run-worker! ((me (pid i64)) (wide Api) (scalar Api) (b Bench) (cpu i64)) -> i64 (!actors !ffi !try)
+  (let* ((n (bench-n b)) (ny (span b)) (pack (packed b)) (np (plane b)) (nb (bench-bands b))
+         (sizes (list ny n pack pack ny ny np np np (fx* nb (bench-bins b)) nb nb (fx* nb (bench-frames b))))
+         (words (sum-sizes sizes))
+         (bytes (fx* (fx+ words 256) 4)) (p (ffi-alloc-buf bytes)))
+    (must! (not (= p 0)) "benchmark worker allocation")
+    (unwind-protect
+      (if (not (bench-pin? p cpu)) (progn (send me 0) 0)
+        (let ((args (bench-args! b (bench-slices (ffi-ptr-add p 1024) sizes (vec)))))
+          (bench-check! wide 1 b args)
+          (bench-check! scalar 0 b args)
+          (send me 1)
+          (bench-loop! me wide scalar b args)))
+      (ffi-free-buf p bytes))))
+
+;; Reports actor errors instead of losing them at the thread boundary.
+(def- bench-worker! ((me (pid i64)) (wide Api) (scalar Api) (b Bench) (cpu i64) (slot i64)) -> bool (!actors !ffi !io !try)
+  (let ((r (xa-try (lambda () (bench-run-worker! me wide scalar b cpu)))))
+    (if (eq (at r 0) 'ok) nil
+      (progn (print-err (str (at r 1))) (send me -1)))
+    (send me (fx- -2 slot))))
+
+;; Distinguishes a checked worker, a pinning failure, and a fatal worker error.
+(def- bench-ready? () -> bool !actors
+  (let ((r (recv-timeout 30000)))
+    (must! (or (equal r (cons 'ok 0)) (equal r (cons 'ok 1))) "benchmark worker failed or timed out")
+    (equal r (cons 'ok 1))))
+
+;; Checks one timed batch result.
+(def- bench-ack! ((want i64)) -> i64 !actors
+  (must! (equal (recv-timeout 30000) (cons 'ok want)) "benchmark worker failed or timed out"))
+
+;; Releases all ready workers before joining any results.
+(def- bench-send! ((workers (list (pid (vec i64)))) (cmd (vec i64))) -> i64 !actors
+  (if (null workers) 0
+    (progn (send (car workers) cmd) (bench-send! (cdr workers) cmd))))
+
+;; Joins exactly the number of timed batches that were sent.
+(def- bench-join! ((left i64)) -> i64 !actors
+  (if (fx= left 0) 0 (progn (bench-ack! 0) (bench-join! (fx- left 1)))))
+
+;; Times one batch across all ready workers, including its command/join overhead.
+(def- bench-time! ((workers (list (pid (vec i64)))) (op i64) (arm i64)) -> i64 (!actors !io)
+  (let ((start (sys-time-ns)))
+    (bench-send! workers (vec op arm))
+    (bench-join! (len workers))
+    (fx- (sys-time-ns) start)))
+
+;; Alternates AB/BA order for seven paired samples after warmup and sorts both arms.
+(def- bench-samples! ((workers (list (pid (vec i64)))) (op i64) (i i64) (a (list i64)) (b (list i64)))
+    -> (pair i64-vec i64-vec) (!actors !io)
+  (if (fx= i 7)
+    (cons (rs/radix-sort-i64 (i64-vec-from-list a)) (rs/radix-sort-i64 (i64-vec-from-list b)))
+    (let* ((first (if (fx= (fxmod i 2) 0) 1 0)) (x (bench-time! workers op first)) (y (bench-time! workers op (fx- 1 first))))
+      (bench-samples! workers op (fx+ i 1) (cons (if (fx= first 1) x y) a) (cons (if (fx= first 1) y x) b)))))
+
+;; Returns per-call f32/u32 word counts: wide total, scalar total, audio payload.
+(def- bench-words ((b Bench) (op i64)) -> (vec i64)
+  (let* ((pack (packed b)) (ny (span b)) (np (plane b)) (nb (bench-bands b)) (rows (fx* (bench-frames b) nb)))
+    (case op
+      (0 (vec (fx* 3 pack) (fx* 3 pack) ny))
+      (1 (vec (fx* 3 np) (fx* 3 np) (fx* 2 np)))
+      (2 (let* ((width (bench-width b)) (narrow (fx= width 0))
+                ;; Both speech band counts are divisible by 4 (3 + 4 + 5 + 6 bins per group).
+                (weights (if narrow (fx* (fx/ nb 4) 18) (fx* nb width)))
+                (scalar (fx+ (fx+ (fx* 2 nb) (fx* 3 rows)) (fx* 2 (fx* (bench-frames b) weights)))))
+           (vec (if narrow scalar (fx+ (fx+ scalar np) (fx+ (fx* 2 nb) weights))) scalar np)))
+      (else (let ((total (fx+ (fx* 6 pack) (fx* 5 ny)))) (vec total total pack))))))
+
+;; Reports the interleaved medians, sample ranges and both decimal GB/s rates.
+(def- bench-report! ((workers (list (pid (vec i64)))) (b Bench) (op i64) (mode str)) -> i64 (!actors !io)
+  (bench-time! workers op 1) (bench-time! workers op 0)
+  (let* ((ns (bench-samples! workers op 0 nil nil)) (a (car ns)) (bns (cdr ns))
+         (vm (i64-vec-ref a 3)) (cm (i64-vec-ref bns 3)) (v (f64 vm)) (c (f64 cm))
+         (nt (len workers)) (scale (fx* nt (bench-reps b))) (w (bench-words b op))
+         (vw (fx* 4 (at w 0))) (cw (fx* 4 (at w 1))) (audio (fx* 4 (at w 2))))
+    (must! (and (fx> vm 0) (fx> cm 0)) "positive benchmark medians")
+    (print (cat "[BENCH] " mode " " (str nt) "T " (str (bench-op op)) " " (str (f64/ c v)) "x"
+                " enabled/forced-scalar medians=" (str vm) "/" (str cm) " ns"
+                " ranges=" (str (i64-vec-ref a 0)) ".." (str (i64-vec-ref a 6)) "/"
+                           (str (i64-vec-ref bns 0)) ".." (str (i64-vec-ref bns 6)) " ns"
+                " total=" (str (f64/ (f64 (fx* scale vw)) v)) "/" (str (f64/ (f64 (fx* scale cw)) c)) " GB/s"
+                " audio=" (str (f64/ (f64 (fx* scale audio)) v)) "/" (str (f64/ (f64 (fx* scale audio)) c)) " GB/s"
+                " total/arm bytes per call=" (str vw) "/" (str cw) ", audio bytes per call=" (str audio))))
+  0)
+
+;; Times only the selected operations for one worker count.
+(def- bench-report-ops! ((workers (list (pid (vec i64)))) (b Bench) (ops (list i64)) (mode str)) -> i64 (!actors !io)
+  (if (null ops) 0
+    (progn (bench-report! workers b (car ops) mode) (bench-report-ops! workers b (cdr ops) mode))))
+
+;; Prints this geometry only after all workers report effective affinity or unpinned readiness.
+(def- bench-rows! ((workers (list (pid (vec i64)))) (b Bench) (cs (list i64)) (model str)) -> i64 (!actors !io)
+  (let* ((pinned (fx>= (car cs) 0)) (mode (if pinned "pinned" "unpinned"))
+         (speech (fx= (bench-width b) 0)) (ops (if speech (list 2) (list 0 1 2 3))))
+    (print (cat "[BENCH] " model "; " (if pinned (cat "pinned (verified worker CPUs " (str cs) ")")
+                                      "unpinned (host did not enforce CPU affinity)")))
+    (print (cat "[BENCH] -O2 leaf: per worker frames=" (str (bench-frames b)) ", n_fft=" (str (bench-n b))
+                ", hop=" (str (bench-hop b)) ", bands x bins=" (str (bench-bands b)) "x" (str (bench-bins b))
+                ", active bins/band=" (if speech "3-6 (both arms scalar)" "24") ", repeats/sample=" (str (bench-reps b))))
+    (print "[BENCH] 1 warmup batch/arm, 7 interleaved samples/arm; total GB/s counts logical accesses, not DRAM.")
+    (bench-report-ops! (list (car workers)) b ops mode)
+    (bench-report-ops! workers b ops mode)))
+
+;; Discards the entire cohort on a pinning failure so no partially pinned run is timed.
+(def- bench-workers! ((cs (list i64)) (wide Api) (scalar Api) (b Bench) (workers (list (pid (vec i64))))
+                      (requested (list i64)) (model str)) -> i64 (!actors !ffi !io !try)
+  (if (null cs) (bench-rows! workers b requested model)
+    (let* (((me (pid i64)) (self)) (slot (len workers))
+           ((p (pid (vec i64))) (spawn bench-worker! (list me wide scalar b (car cs) slot))))
+      (unwind-protect
+        (if (bench-ready?) (bench-workers! (cdr cs) wide scalar b (cons p workers) requested model) -1)
+        (progn
+          (send p (vec -1 0))
+          (recv-match (r :when (equal r (fx- -2 slot)) 0) ((:after 30000) (error "benchmark worker did not stop"))))))))
+
+;; Returns the first matching Linux CPU info line, including the key.
+(def- cpu-info-line ((key str) (xs (list str))) -> str
+  (cond ((null xs) "unavailable") ((s/starts-with (car xs) key) (car xs)) (t (cpu-info-line key (cdr xs)))))
+
+;; Initializes each module's cached dispatch on the coordinator before sharing its API.
+(def- bench-init! ((lib i64) (pg i64) (arm i64)) -> Api (!ffi !try)
+  (set-env! (if (fx= arm 1) nil "1"))
+  (let ((api (audio-api lib)))
+    (with-buffers pg (list 16 16 16) (vec) (lambda ((p (vec i64))) -> i64
+      (must! (= (power! api (vec (at p 0) 16 (at p 1) 16 (at p 2) 16 16)) arm) "benchmark probe")))
+    api))
+
+;; Tries the requested CPUs once. If pinning fails, run this and later shapes
+;; with fresh workers and no pinning, without printing a misleading header.
+(def- bench-shapes! ((bs (list Bench)) (cs (list i64)) (wide Api) (scalar Api) (model str)) -> i64 (!actors !ffi !io !try)
+  (if (null bs) 0
+    (let ((b (car bs)))
+      (if (and (not (null cs)) (= (bench-workers! cs wide scalar b nil cs model) 0))
+        (bench-shapes! (cdr bs) cs wide scalar model)
+        (let ((free (list -1 -1 -1 -1 -1 -1 -1 -1)))
+          (must! (= (bench-workers! free wide scalar b nil free model) 0) "unpinned benchmark workers")
+          (bench-shapes! (cdr bs) nil wide scalar model))))))
+
+;; Runs identical -O2 code in two DSO instances with independent cached dispatch.
+(def- benchmark! ((wide-so str) (scalar-so str) (pg i64)) -> i64 (!actors !ffi !fs-ro !io !try)
+  (let ((bs (list (make-bench 64 1024 512 513 40 24 1024) (make-bench 64 400 160 201 80 0 1024)
+                  (make-bench 64 400 160 201 128 0 1024) (make-bench 64 512 160 257 80 0 1024)))
+        (model (cpu-info-line "model name" (s/split-lines (read-file "/proc/cpuinfo"))))
+        (w (c-open wide-so 2)) (c (c-open scalar-so 2)))
+    (must! (and (not (= w 0)) (not (= c 0)) (not (= w c))) "benchmark needs two independent modules")
+    (let ((wide (bench-init! w pg 1)) (scalar (bench-init! c pg 0)))
+      (bench-shapes! bs (bench-allowed-cpus!) wide scalar model))
+    ;; If a worker could not be joined, leave code mapped until process exit.
+    (must! (= (c-close c) 0) "benchmark scalar dlclose")
+    (must! (= (c-close w) 0) "benchmark wide dlclose")))
+
+;; Builds a single optimization level and runs both dispatch modes in isolation.
+(def- profile! ((alien str) (verifier str) (cc (list str)) (dir str) (opt str) (pg i64) (native i64) (bench bool))
+    -> i64 (!io !exec !ffi !fs-ro !actors !try)
+  (let ((obj (cat dir "/audio.o")) (mir (cat dir "/audio.mir")) (so (cat dir "/audio.so")) (old (saved-env)))
+    (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_audio.als" "--target" "x86-64-linux"
+                 opt "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" verifier "--out-obj" obj "--emit-mir" mir))
+    (step! (list verifier "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" obj))
+    (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (unwind-protect
+      (progn
+        (if (fx>= native 0)
+          (progn (set-env! nil) (check-arm! so pg native)
+            (print (cat "[PASS] " opt (if (= native 1) " AVX-512 audio" " default scalar audio")))) nil)
+        (set-env! "1")
+        (check-arm! so pg 0)
+        (print (cat "[PASS] " opt " forced scalar audio"))
+        (if (and bench (equal opt "-O2"))
+          (let ((scalar-so (cat dir "/audio-scalar.so")))
+            (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" scalar-so obj)))
+            (benchmark! so scalar-so pg)) nil))
+      (set-env! old))
+    (must! (equal (saved-env) old) "exact dispatch env restoration")))
+
+;; The parity runner is Linux x86-64-specific, like the two dispatch arms it tests.
+(def main () -> i64 (!io !exec !ffi !fs-ro !actors !try)
+  (let ((alien (sh/getenv-or "ALIEN" "build/alien"))
+        (verifier (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+        (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+        (cc (ch/cc-command)))
+    (cond
+      ((not (and (equal os "Linux") (equal arch "x86_64"))) (print "[SKIP-SUITE] v512 audio: requires Linux x86-64") 0)
+      ((null cc) (print "[SKIP-SUITE] v512 audio: C linker not found") 0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] v512 audio: " alien " not found")) 0)
+      ((not (sh/exec-p verifier)) (print (cat "[SKIP-SUITE] v512 audio: " verifier " not found")) 0)
+      (t
+       (let* ((scalar-only (or (equal (sh/getenv "ALIEN_NO_AVX512") "1")
+                              (equal (sh/getenv "ALIEN_AUDIO_SCALAR_ONLY") "1")))
+              (native
+                (cond
+                  (scalar-only -1)
+                  ((native-wide? (s/split-lines (read-file "/proc/cpuinfo")))
+                   1)
+                  (t 0)))
+              (bench (equal (sh/getenv "ALIEN_V512_AUDIO_BENCH") "1"))
+              (pg (c-sysconf 30))) ; sysconf(_SC_PAGESIZE) on Linux x86-64
+         (if (fx< native 1) (print (if scalar-only "[SKIP] AVX-512 audio: scalar-only test requested"
+                               "[SKIP] AVX-512 audio: CPU feature unavailable")) nil)
+         (must! (or (not bench) (= native 1)) "benchmark requires both AVX-512 and scalar arms")
+         (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)")
+         (must! (not (f64< (worst-gap 0.0 (f64/ 0.0 0.0) 1.0) 1.0e-5)) "oracle must reject a NaN result")
+         (sh/with-temp-dir "v512audio" (lambda ((dir str)) -> i64
+           (profile! alien verifier cc dir "-O1" pg native nil)
+           (profile! alien verifier cc dir "-O2" pg native bench)))
+         (print "[PASS] simd_v512_audio")
+         0)))))
