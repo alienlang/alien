@@ -1,0 +1,39 @@
+;;; tests/game/bench_w4/exercise.aln -- Setup and run of the bench_w4_test.aln integration suite.
+
+(module bench_w4.exercise
+  (import bench_w4.builds :only (build-targets))
+  (import bench_w4.cli_mods.mock_worker :only (mock-expected-json mock-worker-source))
+  (import bench_w4.groups :only (run-groups))
+  (import bench_w4.preflight :only (preflight-tools tools-node))
+  (import bench_w4.support :only (EnvPairs make-ctx skip-check tool!))
+  (export exercise)
+
+  ;; Base deterministic test environment.
+  (def- base-env ((repo str)) -> EnvPairs
+    (list (cons "LC_ALL" "C.UTF-8") (cons "ALIEN_SCRIPT_PATH" nil) (cons "ALIEN_RUN" (cat repo "/build/alien-run"))))
+
+  ;; Builds all strict targets, preflights optional tools once, runs every test group, and returns exact skip count.
+  (def exercise ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((root (cat tmp "/bench_w4_suite"))
+           (work (cat root "/work"))
+           (wasm-f (cat root "/bench_kernels.wasm"))
+           (mock-w (cat root "/mock_worker.mjs"))
+           (runner-bin (cat tmp "/bench_w4"))
+           (run-bin (cat repo "/build/alien-run"))
+           (runner-src (cat repo "/bench/games/bench_w4.aln"))
+           (worker-src (cat repo "/bench/games/bench_w4.mjs"))
+           (libs-core (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/games"))))
+      (tool! (list "mkdir" "-p" "--" root work))
+      (let ((tools (preflight-tools root)))
+        (build-targets repo tmp libs-core runner-src runner-bin wasm-f)
+        (let ((node (tools-node tools)))
+          (if (null node)
+            (skip-check "bench_w4 end-to-end integration" "node")
+            (let* ((env (base-env repo))
+                   (c-elf (make-ctx repo root wasm-f worker-src mock-w node (list runner-bin) env))
+                   (c-run (make-ctx repo root wasm-f worker-src mock-w node
+                            (append (list run-bin) (append libs-core (list runner-src))) env))
+                   (_mw (write-file mock-w (mock-worker-source)))
+                   (want-json (mock-expected-json node)))
+              (run-groups c-elf c-run tools want-json)))))))
+)

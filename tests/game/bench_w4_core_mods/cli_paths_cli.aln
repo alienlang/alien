@@ -1,0 +1,25 @@
+;;; tests/game/bench_w4_core_mods/cli_paths_cli.aln -- Whole command line check for cli_paths.aln.
+
+(module bench_w4_core_mods.cli_paths_cli
+  (import bench_w4_core :as core)
+  (import bench_w4_core_mods.cli_paths_plans :only (check-plans))
+  (import bench_w4_core_mods.cli_paths_rejects :only (check-rejects))
+  (import bench_w4_core_mods.common :only (expect))
+  (export check-cli)
+
+  ;; True when Cli is Help.
+  (def- cli-help? ((c core/Cli)) -> bool
+    (match c ((core/Help) t) (_ nil)))
+
+  ;; ---- 1. CLI & Path Validation Checks ----
+
+  ;; Verifies valid CLI options, --engine-arg forwarding, aliases, defaults, and invalid flags failing BEFORE --help.
+  (def check-cli () -> bool
+    (and
+      (check-plans)
+      (expect (cli-help? (core/parse-args (list "--help"))) "--help")
+      (expect (cli-help? (core/parse-args (list "-h"))) "-h")
+      (expect (cli-help? (core/parse-args (list "--ticks" "50" "--engine-arg=--cpu-prof" "--help")))
+        "valid flags + --help")
+      (check-rejects)))
+)

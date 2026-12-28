@@ -1,109 +1,13 @@
 ;;; tests/game/bench_w4_core_mods/cli_paths.aln -- CLI and path validation checks for bench_w4_core_checks.aln.
 
 (module bench_w4_core_mods.cli_paths
-  (import bench_w4_core :as core)
-  (import bench_w4_core_mods.common :only (err-has? expect))
+  (import bench_w4_core_mods.cli_paths_cli :as cli)
+  (import bench_w4_core_mods.cli_paths_validate :as validate)
   (export check-cli check-paths)
 
-  ;; True when Cli is Bad and its message contains needle.
-  (def- cli-bad? ((c core/Cli) (needle str)) -> bool
-    (match c
-      ((core/Bad e) (fx>= (string-find e needle 0) 0))
-      (_ nil)))
+  ;; Command line option checks; see cli_paths_cli.
+  (def check-cli () -> bool (cli/check-cli))
 
-  ;; True when Cli is Help.
-  (def- cli-help? ((c core/Cli)) -> bool
-    (match c ((core/Help) t) (_ nil)))
-
-  ;; Builds a list of n copies of "--engine-arg=--x" to verify the 64-flag cap.
-  (def- repeat-arg ((n i64) (acc core/StrList)) -> core/StrList
-    (if (fx<= n 0) acc (repeat-arg (fx- n 1) (cons "--engine-arg=--x" acc))))
-
-  ;; ---- 1. CLI & Path Validation Checks ----
-
-  ;; Verifies valid CLI options, --engine-arg forwarding, aliases, defaults, and invalid flags failing BEFORE --help.
-  (def check-cli () -> bool
-    (let ((d (core/parse-args nil))
-          (f1 (core/parse-args (list "--engine" "/usr/bin/node" "--engine-arg=--cpu-prof"
-                                     "--engine-arg=--no-warnings" "--engine-arg" "plain"
-                                     "--wasm" "a.wasm" "--worker-script" "w.mjs"
-                                     "--out-json" "r.json" "--warmup" "0" "--ticks" "10" "--runs" "1"
-                                     "--timeout-sec" "60")))
-          (f2 (core/parse-args (list "--engine=bun" "--wasm=./x.wasm" "--worker-script=./w.mjs"
-                                     "--out=-dash.json" "--warmup=10000" "--ticks=100000" "--runs=1000"
-                                     "--timeout-sec=3600" "--")))
-          (bad-utf8 (bytes-byte 255)))
-      (and
-        (match d
-          ((core/Run p)
-           (expect (and (equal (core/plan-engine p) "") (null (core/plan-engine-args p))
-                        (equal (core/plan-wasm p) "") (equal (core/plan-worker p) "")
-                        (equal (core/plan-out p) "") (fx= (core/plan-warmup p) 20)
-                        (fx= (core/plan-ticks p) 300) (fx= (core/plan-runs p) 7)
-                        (fx= (core/plan-timeout-sec p) 300))
-             "default plan values"))
-          (_ (expect nil "default args should parse as Run")))
-        (match f1
-          ((core/Run p)
-           (expect (and (equal (core/plan-engine p) "/usr/bin/node")
-                        (equal (core/plan-engine-args p) (list "--cpu-prof" "--no-warnings" "plain"))
-                        (equal (core/plan-wasm p) "a.wasm") (equal (core/plan-worker p) "w.mjs")
-                        (equal (core/plan-out p) "r.json") (fx= (core/plan-warmup p) 0)
-                        (fx= (core/plan-ticks p) 10) (fx= (core/plan-runs p) 1)
-                        (fx= (core/plan-timeout-sec p) 60))
-             "separate option values & ordered --engine-arg"))
-          (_ (expect nil "f1 should parse as Run")))
-        (match f2
-          ((core/Run p)
-           (expect (and (equal (core/plan-engine p) "bun") (equal (core/plan-out p) "-dash.json")
-                        (fx= (core/plan-warmup p) 10000) (fx= (core/plan-ticks p) 100000)
-                        (fx= (core/plan-runs p) 1000) (fx= (core/plan-timeout-sec p) 3600))
-             "joined = options and max bounds"))
-          (_ (expect nil "f2 should parse as Run")))
-        (expect (cli-help? (core/parse-args (list "--help"))) "--help")
-        (expect (cli-help? (core/parse-args (list "-h"))) "-h")
-        (expect (cli-help? (core/parse-args (list "--ticks" "50" "--engine-arg=--cpu-prof" "--help")))
-          "valid flags + --help")
-        ;; Invalid options, bounds, conflicts, --engine-arg errors, and paths MUST fail BEFORE --help.
-        (expect (cli-bad? (core/parse-args (list "--bogus" "--help")) "unknown option") "unknown before --help")
-        (expect (cli-bad? (core/parse-args (list "--warmup=-1" "--help")) "invalid --warmup") "neg warmup before --help")
-        (expect (cli-bad? (core/parse-args (list "--warmup=10001" "--help")) "invalid --warmup") "warmup > 10000")
-        (expect (cli-bad? (core/parse-args (list "--ticks=0" "--help")) "invalid --ticks") "ticks = 0")
-        (expect (cli-bad? (core/parse-args (list "--ticks=100001" "--help")) "invalid --ticks") "ticks > 100000")
-        (expect (cli-bad? (core/parse-args (list "--runs=0" "--help")) "invalid --runs") "runs = 0")
-        (expect (cli-bad? (core/parse-args (list "--runs=1001" "--help")) "invalid --runs") "runs > 1000")
-        (expect (cli-bad? (core/parse-args (list "--timeout-sec=0" "--help")) "invalid --timeout-sec") "timeout = 0")
-        (expect (cli-bad? (core/parse-args (list "--timeout-sec=3601" "--help")) "invalid --timeout-sec") "timeout > 3600")
-        (expect (cli-bad? (core/parse-args (list "--runs" "3" "--runs" "5")) "repeated option") "repeated --runs")
-        (expect (cli-bad? (core/parse-args (list "--out" "a.json" "--out-json" "b.json")) "repeated option") "--out conflict")
-        (expect (cli-bad? (core/parse-args (list "--ticks")) "missing value") "missing value at end")
-        (expect (cli-bad? (core/parse-args (list "--ticks" "--runs" "3")) "missing value") "missing value before flag")
-        (expect (cli-bad? (core/parse-args (list "--ticks=")) "missing value") "empty joined value")
-        (expect (cli-bad? (core/parse-args (list "--engine-arg=" "--help")) "missing value") "empty --engine-arg=")
-        (expect (cli-bad? (core/parse-args (list "--engine-arg" "--cpu-prof" "--help")) "missing value")
-          "dash-prefixed separate --engine-arg rejected")
-        (expect (cli-bad? (core/parse-args (list (cat "--engine-arg=a\nb") "--help")) "control bytes")
-          "--engine-arg control byte")
-        (expect (cli-bad? (core/parse-args (list (cat "--engine-arg=" bad-utf8) "--help")) "not valid UTF-8")
-          "--engine-arg invalid UTF-8")
-        (expect (cli-bad? (core/parse-args (repeat-arg 65 nil)) "too many --engine-arg") "> 64 --engine-arg")
-        (expect (cli-bad? (core/parse-args (list "extra" "--help")) "unexpected positional") "positional before --help")
-        (expect (cli-bad? (core/parse-args (list "--" "extra")) "unexpected positional") "positional after --")
-        (expect (cli-bad? (core/parse-args (list "--out-json" "dir/" "--help")) "must not end with '/'") "trailing slash")
-        (expect (cli-bad? (core/parse-args (list "--out-json" "dir/.." "--help")) "leaf must not be") "dotdot leaf")
-        (expect (cli-bad? (core/parse-args (list "--out-json" "." "--help")) "leaf must not be") "dot leaf")
-        (expect (cli-bad? (core/parse-args (list "--out-json" "a\nb" "--help")) "control bytes") "LF in path")
-        (expect (cli-bad? (core/parse-args (list "--out-json" bad-utf8 "--help")) "not valid UTF-8") "bad UTF-8 path")
-        (expect (cli-bad? (core/parse-args (list "--wasm" "a/." "--help")) "leaf must not be") "wasm dot leaf")
-        (expect (cli-bad? (core/parse-args (list "--engine" "bin/" "--help")) "must not end with '/'") "engine slash")
-        (expect (cli-bad? (core/parse-args (list "--worker-script" ".." "--help")) "leaf must not be") "worker dotdot"))))
-
-  ;; Verifies validate-path and excerpt.
-  (def check-paths () -> bool
-    (and
-      (expect (err-has? (core/validate-path "out" "") "must not be empty") "empty path")
-      (expect (err-has? (core/validate-path "out" (cat "a" (bytes-byte 0) "b")) "control bytes") "NUL path")
-      (expect (err-has? (core/validate-path "out" (cat "a" (bytes-byte 127))) "control bytes") "DEL path")
-      (expect (err-has? (core/validate-path "out" (cat "a" (bytes-byte 9) "b")) "control bytes") "TAB path")
-      (expect (equal (core/excerpt (cat "  ok" (bytes-byte 1) "\nline\t2  ")) "ok? line 2") "excerpt sanitizes")))
+  ;; Path and excerpt checks; see cli_paths_validate.
+  (def check-paths () -> bool (validate/check-paths))
 )

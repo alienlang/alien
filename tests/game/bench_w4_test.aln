@@ -29,78 +29,7 @@
 
 (import bench_w4_core_checks :as checks)
 (import sh :as sh)
-(import bench_w4.support :only (EnvPairs make-ctx skip-check tool!))
-(import bench_w4.preflight :only (preflight-tools tools-node))
-(import bench_w4.shim :only (check-js-shim))
-(import bench_w4.cli :only (check-cli-and-parity))
-(import bench_w4.cli_mods.discovery :only (check-discovery-and-env check-tmpdir))
-(import bench_w4.cli_mods.mock_worker :only (mock-expected-json mock-worker-source))
-(import bench_w4.cli_mods.number_oracle :only (check-number-oracle))
-(import bench_w4.files :only (check-closed-stdio check-locked-cwd-loop check-ro-out-preflight
-                              check-special-files-and-mode))
-(import bench_w4.signals :only (check-signal-cleanup))
-(import bench_w4.limits :only (check-rlimit-fsize))
-(import bench_w4.proc :only (check-bind-mounted-proc))
-(import bench_w4.faults :only (check-fault-injection))
-
-;; Base deterministic test environment.
-(def- base-env ((repo str)) -> EnvPairs
-  (list (cons "LC_ALL" "C.UTF-8") (cons "ALIEN_SCRIPT_PATH" nil) (cons "ALIEN_RUN" (cat repo "/build/alien-run"))))
-
-;; Builds all strict targets, preflights optional tools once, runs every test group, and returns exact skip count.
-(def- exercise ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((root (cat tmp "/bench_w4_suite"))
-         (work (cat root "/work"))
-         (wasm-f (cat root "/bench_kernels.wasm"))
-         (mock-w (cat root "/mock_worker.mjs"))
-         (core-bin (cat tmp "/w4_core_bin"))
-         (checks-bin (cat tmp "/w4_checks_bin"))
-         (runner-bin (cat tmp "/bench_w4"))
-         (alien-bin (cat repo "/build/alien"))
-         (run-bin (cat repo "/build/alien-run"))
-         (core-src (cat repo "/bench/games/bench_w4_core.aln"))
-         (checks-src (cat repo "/tests/game/bench_w4_core_checks.aln"))
-         (runner-src (cat repo "/bench/games/bench_w4.aln"))
-         (worker-src (cat repo "/bench/games/bench_w4.mjs"))
-         (libs-core (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/games")))
-         (libs-chk (append libs-core (list "--lib-dir" (cat repo "/tests/game")))))
-    (tool! (list "mkdir" "-p" "--" root work))
-    (let ((tools (preflight-tools root)))
-      ;; Strict builds: --caps none on core & checks; --strict-types -O2 --verify-ir on all; Wasm32 kernel build.
-      (tool! (append (list alien-bin) (append libs-core
-               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" core-src "--lib" "--out-obj" core-bin))))
-      (tool! (append (list alien-bin) (append libs-chk
-               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" checks-src "--bin" checks-bin))))
-      (tool! (append (list alien-bin) (append libs-core
-               (list "--strict-types" "-O2" "--verify-ir" "--file" runner-src "--bin" runner-bin))))
-      (tool! (list alien-bin "--target" "wasm32-web" "-O2" "--lib" "--strict-types" "--wasm-strip" "--wasm-no-eh"
-                   "--wasm-min-pages" "16" "--wasm-max-pages" "512" "--lib-dir" (cat repo "/lib")
-                   "--file" (cat repo "/bench/games/bench_kernels_wasm.aln") "--out-obj" wasm-f))
-      (let ((node (tools-node tools)))
-        (if (null node)
-          (skip-check "bench_w4 end-to-end integration" "node")
-          (let* ((env (base-env repo))
-                 (c-elf (make-ctx repo root wasm-f worker-src mock-w node (list runner-bin) env))
-                 (c-run (make-ctx repo root wasm-f worker-src mock-w node
-                          (append (list run-bin) (append libs-core (list runner-src))) env))
-                 (_mw (write-file mock-w (mock-worker-source)))
-                 (want-json (mock-expected-json node)))
-            (check-number-oracle c-elf)
-            (check-cli-and-parity c-elf want-json "elf")
-            (check-cli-and-parity c-run want-json "alien-run")
-            (check-discovery-and-env c-elf want-json)
-            (check-tmpdir c-elf want-json)
-            (check-closed-stdio c-elf want-json "elf")
-            (check-closed-stdio c-run want-json "alien-run")
-            (check-special-files-and-mode c-elf)
-            (check-signal-cleanup c-elf c-run)
-            (let* ((s1 (check-js-shim c-elf tools))
-                   (s2 (check-locked-cwd-loop c-elf tools want-json (list "000" "600" "444") 0))
-                   (s3 (check-ro-out-preflight c-elf tools))
-                   (s4 (check-rlimit-fsize c-elf c-run tools want-json))
-                   (s5 (check-bind-mounted-proc c-elf c-run tools))
-                   (s6 (check-fault-injection c-elf tools)))
-              (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 s6))))))))))))
+(import bench_w4.exercise :only (exercise))
 
 ;; Runs pure checks and full integration suite in a private temp dir, printing ALL_PASSED iff skips == 0.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

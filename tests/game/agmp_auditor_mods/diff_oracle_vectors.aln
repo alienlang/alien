@@ -1,0 +1,16 @@
+;;; tests/game/agmp_auditor_mods/diff_oracle_vectors.aln -- Float64 vector copy and JSON text for diff_oracle.aln.
+
+(module agmp_auditor_mods.diff_oracle_vectors
+  (export copy-8 f64-vec-json)
+
+  ;; Format f64-vec as a JSON number array string.
+  (def f64-vec-json ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-str! sb ","))))
+        (f64-vec-json v (fx+ i 1) n (strbuf-push-str! s1 (f64->str (at v i)))))))
+
+  ;; Copy first 8 elements of src f64-vec into dst !f64-vec.
+  (def copy-8 ((dst !f64-vec) (src f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i 8) dst (copy-8 (f64-vec-set dst i (at src i)) src (fx+ i 1))))
+)

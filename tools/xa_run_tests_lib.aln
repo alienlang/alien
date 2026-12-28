@@ -2363,7 +2363,23 @@
       "tests/game/wasm_e2e_mods/verify_lockstep.aln"
       "tests/game/wasm_e2e_mods/verify_presets.aln"
       "tests/game/wasm_e2e_mods/verify_run.aln"
-      "tests/game/wasm_e2e_mods/verify_saucer.aln"))
+      "tests/game/wasm_e2e_mods/verify_saucer.aln"
+      "tests/game/agmp_auditor_mods/diff_oracle_cases.aln"
+      "tests/game/agmp_auditor_mods/diff_oracle_rng.aln"
+      "tests/game/agmp_auditor_mods/diff_oracle_vectors.aln"
+      "tests/game/bench_w4/builds.aln"
+      "tests/game/bench_w4/exercise.aln"
+      "tests/game/bench_w4/groups.aln"
+      "tests/game/bench_w4_core_mods/cli_paths_cli.aln"
+      "tests/game/bench_w4_core_mods/cli_paths_plans.aln"
+      "tests/game/bench_w4_core_mods/cli_paths_rejects.aln"
+      "tests/game/bench_w4_core_mods/cli_paths_validate.aln"
+      "tests/game/game_core_mods/hardening_collide.aln"
+      "tests/game/game_core_mods/hardening_core.aln"
+      "tests/game/game_core_mods/hardening_draw.aln"
+      "tests/game/game_core_mods/hardening_grid.aln"
+      "tests/game/game_core_mods/hardening_run.aln"
+      "tests/game/game_core_mods/hardening_soa.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

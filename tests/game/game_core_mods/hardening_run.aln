@@ -1,0 +1,18 @@
+;;; tests/game/game_core_mods/hardening_run.aln -- Runs the topics of hardening.aln in order.
+
+(module game_core_mods.hardening_run
+  (import game_core_mods.hardening_collide :only (check-collide-guards))
+  (import game_core_mods.hardening_core :only (check-core-guards))
+  (import game_core_mods.hardening_draw :only (check-draw-guards))
+  (import game_core_mods.hardening_grid :only (check-grid-guards))
+  (import game_core_mods.hardening_soa :only (check-soa-guards))
+  (export check-hardening)
+
+  ;; Verify OOB-safety, NaN/negative-shape fail-closed collision, SoA bounds, procgen bounds, math3d NaN culls, and negative brick rows.
+  (def check-hardening () -> i64
+    (let* ((core-rc (check-core-guards))
+           (collide-rc (if (fx= core-rc 0) (check-collide-guards) core-rc))
+           (soa-rc (if (fx= collide-rc 0) (check-soa-guards) collide-rc))
+           (draw-rc (if (fx= soa-rc 0) (check-draw-guards) soa-rc)))
+      (if (fx= draw-rc 0) (check-grid-guards) draw-rc)))
+)

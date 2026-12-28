@@ -1,0 +1,55 @@
+;;; tests/game/bench_w4_core_mods/cli_paths_rejects.aln -- Rejected command lines for cli_paths.aln.
+
+(module bench_w4_core_mods.cli_paths_rejects
+  (import bench_w4_core :as core)
+  (import bench_w4_core_mods.common :only (expect))
+  (export check-rejects)
+
+  ;; True when Cli is Bad and its message contains needle.
+  (def- cli-bad? ((c core/Cli) (needle str)) -> bool
+    (match c
+      ((core/Bad e) (fx>= (string-find e needle 0) 0))
+      (_ nil)))
+
+  ;; Builds a list of n copies of "--engine-arg=--x" to verify the 64-flag cap.
+  (def- repeat-arg ((n i64) (acc core/StrList)) -> core/StrList
+    (if (fx<= n 0) acc (repeat-arg (fx- n 1) (cons "--engine-arg=--x" acc))))
+
+  ;; Verifies the message of each rejected command line, which --help must not hide.
+  (def check-rejects () -> bool
+    (let ((bad-utf8 (bytes-byte 255)))
+      (and
+        ;; Invalid options, bounds, conflicts, --engine-arg errors, and paths MUST fail BEFORE --help.
+        (expect (cli-bad? (core/parse-args (list "--bogus" "--help")) "unknown option") "unknown before --help")
+        (expect (cli-bad? (core/parse-args (list "--warmup=-1" "--help")) "invalid --warmup") "neg warmup before --help")
+        (expect (cli-bad? (core/parse-args (list "--warmup=10001" "--help")) "invalid --warmup") "warmup > 10000")
+        (expect (cli-bad? (core/parse-args (list "--ticks=0" "--help")) "invalid --ticks") "ticks = 0")
+        (expect (cli-bad? (core/parse-args (list "--ticks=100001" "--help")) "invalid --ticks") "ticks > 100000")
+        (expect (cli-bad? (core/parse-args (list "--runs=0" "--help")) "invalid --runs") "runs = 0")
+        (expect (cli-bad? (core/parse-args (list "--runs=1001" "--help")) "invalid --runs") "runs > 1000")
+        (expect (cli-bad? (core/parse-args (list "--timeout-sec=0" "--help")) "invalid --timeout-sec") "timeout = 0")
+        (expect (cli-bad? (core/parse-args (list "--timeout-sec=3601" "--help")) "invalid --timeout-sec") "timeout > 3600")
+        (expect (cli-bad? (core/parse-args (list "--runs" "3" "--runs" "5")) "repeated option") "repeated --runs")
+        (expect (cli-bad? (core/parse-args (list "--out" "a.json" "--out-json" "b.json")) "repeated option") "--out conflict")
+        (expect (cli-bad? (core/parse-args (list "--ticks")) "missing value") "missing value at end")
+        (expect (cli-bad? (core/parse-args (list "--ticks" "--runs" "3")) "missing value") "missing value before flag")
+        (expect (cli-bad? (core/parse-args (list "--ticks=")) "missing value") "empty joined value")
+        (expect (cli-bad? (core/parse-args (list "--engine-arg=" "--help")) "missing value") "empty --engine-arg=")
+        (expect (cli-bad? (core/parse-args (list "--engine-arg" "--cpu-prof" "--help")) "missing value")
+          "dash-prefixed separate --engine-arg rejected")
+        (expect (cli-bad? (core/parse-args (list (cat "--engine-arg=a\nb") "--help")) "control bytes")
+          "--engine-arg control byte")
+        (expect (cli-bad? (core/parse-args (list (cat "--engine-arg=" bad-utf8) "--help")) "not valid UTF-8")
+          "--engine-arg invalid UTF-8")
+        (expect (cli-bad? (core/parse-args (repeat-arg 65 nil)) "too many --engine-arg") "> 64 --engine-arg")
+        (expect (cli-bad? (core/parse-args (list "extra" "--help")) "unexpected positional") "positional before --help")
+        (expect (cli-bad? (core/parse-args (list "--" "extra")) "unexpected positional") "positional after --")
+        (expect (cli-bad? (core/parse-args (list "--out-json" "dir/" "--help")) "must not end with '/'") "trailing slash")
+        (expect (cli-bad? (core/parse-args (list "--out-json" "dir/.." "--help")) "leaf must not be") "dotdot leaf")
+        (expect (cli-bad? (core/parse-args (list "--out-json" "." "--help")) "leaf must not be") "dot leaf")
+        (expect (cli-bad? (core/parse-args (list "--out-json" "a\nb" "--help")) "control bytes") "LF in path")
+        (expect (cli-bad? (core/parse-args (list "--out-json" bad-utf8 "--help")) "not valid UTF-8") "bad UTF-8 path")
+        (expect (cli-bad? (core/parse-args (list "--wasm" "a/." "--help")) "leaf must not be") "wasm dot leaf")
+        (expect (cli-bad? (core/parse-args (list "--engine" "bin/" "--help")) "must not end with '/'") "engine slash")
+        (expect (cli-bad? (core/parse-args (list "--worker-script" ".." "--help")) "leaf must not be") "worker dotdot"))))
+)

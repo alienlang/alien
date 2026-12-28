@@ -1,0 +1,27 @@
+;;; tests/game/game_core_mods/hardening_draw.aln -- math3d.aln and draw.aln checks for hardening.aln.
+
+(module game_core_mods.hardening_draw
+  (import game.draw :as gdraw)
+  (import game.math3d :as gm3)
+  (export check-draw-guards)
+
+  ;; Verify that math3d.aln culls NaN depth and draw.aln rejects oversized headers.
+  (def check-draw-guards () -> i64
+    (let* ((nan (f64/ 0.0 0.0))
+           (inf (f64/ 1.0 0.0))
+           ;; math3d.aln NaN near-plane cull & non-finite boost safety
+           (db0 (gdraw/agdl-begin 360 640 0 1 1 0 1024))
+           (db-box (gm3/m3-emit-box db0 0.0 0.0 nan 1.0 1.0 1.0 180.0 320.0 300.0 1.0 0.0 255 255 255 50.0))
+           (db-gate (gm3/m3-emit-octa-gate db-box 0.0 0.0 nan 1.0 0.0 180.0 320.0 300.0 1.0 0.0 255 255))
+           (db-rib (gm3/m3-emit-thruster-ribbons db0 180.0 320.0 0.0 inf 0.0 0))
+           (raw-culled (gdraw/agdl-finish db-gate))
+           (raw-rib (gdraw/agdl-finish db-rib)))
+      (cond
+        ;; math3d.aln NaN cull (0 commands emitted -> 40-byte header only) & safe proj-s/ribbon
+        ((not (fx= (len raw-culled) 40)) 620)
+        ((not (fx> (len raw-rib) 40)) 621)
+        ((not (f64= (gm3/m3-proj-s nan 100.0) 250.0)) 622)
+        ;; draw.aln out-of-i32 header dimensions must fail closed to "" on finish without trapping in begin
+        ((not (fx= (len (gdraw/agdl-finish (gdraw/agdl-begin 4294967296 640 0 1 1 0 1024))) 0)) 631)
+        (t 0))))
+)

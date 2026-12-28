@@ -1,0 +1,25 @@
+;;; tests/game/agmp_auditor_mods/diff_oracle_rng.aln -- Seeded xorshift sampling for diff_oracle.aln.
+
+(module agmp_auditor_mods.diff_oracle_rng
+  (export fill-f64 next-f xorshift32)
+
+  ;; Advance unsigned 32-bit xorshift state.
+  (def xorshift32 ((s0 i64)) -> i64
+    (let* ((s1 (fxand (fxxor s0 (fxshl s0 13)) 4294967295))
+           (s2 (fxxor s1 (fxshr s1 17))))
+      (fxand (fxxor s2 (fxshl s2 5)) 4294967295)))
+
+  ;; Sample a rounded 2-decimal f64 in [lo, hi] advancing RNG state, returning (val . next-s).
+  (def next-f ((s0 i64) (lo f64) (hi f64)) -> (pair f64 i64)
+    (let* ((s1 (xorshift32 s0))
+           (raw (f64+ lo (f64* (f64/ (f64 (fxmod s1 1000)) 1000.0) (f64- hi lo))))
+           (r (f64/ (f64 (f64->int (f64-floor (f64+ (f64* raw 100.0) 0.5)))) 100.0)))
+      (cons r s1)))
+
+  ;; Fill n f64 entries into !f64-vec using next-f, returning (vec . next-s).
+  (def fill-f64 ((v !f64-vec) (i i64) (n i64) (lo f64) (hi f64) (s i64)) -> (pair f64-vec i64)
+    (if (fx>= i n)
+      (cons v s)
+      (let ((p (next-f s lo hi)))
+        (fill-f64 (f64-vec-set v i (car p)) (fx+ i 1) n lo hi (cdr p)))))
+)
