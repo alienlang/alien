@@ -442,6 +442,10 @@
            (b4 (buf/buf-def-lbl (buf/buf-emit b3 (enc/enc-msr-fpcr r-fpcr)) l-sk)))
       (buf/buf-emit b4 (enc/enc-msr-fpsr r-fpsr))))
 
+  ;; Finish a leaf with an i32 result in w0.
+  (def- emit-status ((b buf/A64Buf) (status i64)) -> buf/A64Buf
+    (buf/buf-emit (buf/b-mov-u32 b 0 0 status) (enc/enc-ret (enc/REG-LR))))
+
   ;; Emit `<p>_param_set(void *slab, uint32_t id, double value) -> i32`.
   (def emit-param-set ((p sc/Program)) -> buf/A64Buf
     (let* ((b0 (buf/buf-new))
@@ -455,7 +459,21 @@
            (b8 (buf/buf-b (buf/b-mov-u32 (buf/buf-def-lbl b7 l-arg) 0 0 -2) l-ret))
            (b9 (buf/buf-emit (emit-fp-leave-regs (buf/buf-def-lbl b8 l-ret) 7 8) (enc/enc-ret (enc/REG-LR))))
            (b10 (buf/buf-def-lbl b9 l-slab)))
-      (buf/buf-emit (buf/b-mov-u32 b10 0 0 -1) (enc/enc-ret (enc/REG-LR)))))
+      (emit-status b10 -1)))
+
+  ;; Dispatch on w1 and validate w3 against the expected table or bank length.
+  (def- emit-set-dispatch ((b buf/A64Buf) (id i64) (len i64) (next i64) (arg i64)) -> buf/A64Buf
+    (let* ((a (buf/buf-emit (buf/b-mov-u32 b 0 10 id) (enc/enc-subs-reg 0 (enc/REG-ZR) 1 10)))
+           (matched (buf/buf-bcond a (enc/CC-NE) next))
+           (checked (buf/buf-emit (buf/b-mov-u32 matched 0 10 len) (enc/enc-subs-reg 0 (enc/REG-ZR) 3 10))))
+      (buf/buf-bcond checked (enc/CC-NE) arg)))
+
+  ;; Copy a nonempty word span backwards, using x11 as remaining bytes and w12 as scratch.
+  (def- emit-copy-words ((b buf/A64Buf) (src i64) (dst i64) (bytes i64)) -> buf/A64Buf
+    (let* ((lp (buf/buf-new-lbl (buf/b-mov-u32 b 1 11 bytes))) (top (car lp))
+           (pos (buf/buf-emit (buf/buf-def-lbl (cdr lp) top) (enc/enc-sub-imm 1 11 11 4 0)))
+           (word (buf/buf-emit pos (enc/enc-ldr-reg 0 12 src 11))))
+      (buf/buf-cbnz (buf/buf-emit word (enc/enc-str-reg 0 12 dst 11)) 1 11 top)))
 
   ;; Emit dispatch cases for `table_set` (`x0=slab, w1=tid, x2=data, w3=n`).
   (def- emit-table-set-cases ((b buf/A64Buf) (p sc/Program) (ts (list sc/TableSpec)) (l-arg i64)) -> buf/A64Buf
@@ -466,28 +484,13 @@
              (mir (sc/tablespec-mirror tb))
              (toff (es/slab-off "emit_a64_rt" p (sc/tablespec-region tb)))
              (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
-             (b2 (buf/b-mov-u32 b1 0 10 tid))
-             (b3 (buf/buf-bcond (buf/buf-emit b2 (enc/enc-subs-reg 0 (enc/REG-ZR) 1 10)) (enc/CC-NE) l-next))
-             (b4 (buf/b-mov-u32 b3 0 10 tlen))
-             (b5 (buf/buf-bcond (buf/buf-emit b4 (enc/enc-subs-reg 0 (enc/REG-ZR) 3 10)) (enc/CC-NE) l-arg))
-             ;; Copy `tlen * 4` bytes from `x2` to `slab + toff`
-             (b6 (buf/b-add-off b5 10 0 toff 16))
-             (b7 (buf/b-mov-u32 b6 1 11 (fx* tlen 4)))
-             (lc-p (buf/buf-new-lbl b7)) (lc (car lc-p)) (b8 (cdr lc-p))
-             (b9 (buf/buf-def-lbl b8 lc))
-             (b10 (buf/buf-emit b9 (enc/enc-sub-imm 1 11 11 4 0)))
-             (b11 (buf/buf-emit (buf/buf-emit b10 (enc/enc-ldr-reg 0 12 2 11)) (enc/enc-str-reg 0 12 10 11)))
-             (b12 (buf/buf-cbnz b11 1 11 lc))
-             ;; Copy mirror tail if `mir > 0`
-             (b13 (if (fx<= mir 0) b12
-                    (let* ((ba (buf/b-add-off b12 13 0 (fx+ toff (fx* tlen 4)) 16))
-                           (bb (buf/b-mov-u32 ba 1 11 (fx* mir 4)))
-                           (lm-p (buf/buf-new-lbl bb)) (lm (car lm-p)) (bc (cdr lm-p))
-                           (bd (buf/buf-def-lbl bc lm))
-                           (be (buf/buf-emit bd (enc/enc-sub-imm 1 11 11 4 0)))
-                           (bf (buf/buf-emit (buf/buf-emit be (enc/enc-ldr-reg 0 12 10 11)) (enc/enc-str-reg 0 12 13 11))))
-                      (buf/buf-cbnz bf 1 11 lm))))
-             (b14 (buf/buf-emit (buf/b-mov-u32 b13 0 0 0) (enc/enc-ret (enc/REG-LR))))
+             (b5 (emit-set-dispatch b1 tid tlen l-next l-arg))
+             (dst (buf/b-add-off b5 10 0 toff 16))
+             (copied (emit-copy-words dst 2 10 (fx* tlen 4)))
+             (b13 (if (fx<= mir 0) copied
+                    (emit-copy-words (buf/b-add-off copied 13 0 (fx+ toff (fx* tlen 4)) 16)
+                                     10 13 (fx* mir 4))))
+             (b14 (emit-status b13 0))
              (b15 (buf/buf-def-lbl b14 l-next)))
         (emit-table-set-cases b15 p (cdr ts) l-arg))))
 
@@ -500,9 +503,9 @@
            (b4 (buf/buf-cbz b3 1 2 l-arg))
            (b5 (buf/buf-cbnz (buf/buf-emit b4 (enc/enc-and-imm-mask 1 10 2 2)) 1 10 l-arg))
            (b6 (emit-table-set-cases b5 p (sc/program-tables p) l-arg))
-           (b7 (buf/buf-emit (buf/b-mov-u32 (buf/buf-def-lbl b6 l-slab) 0 0 -1) (enc/enc-ret (enc/REG-LR))))
+           (b7 (emit-status (buf/buf-def-lbl b6 l-slab) -1))
            (b8 (buf/buf-def-lbl b7 l-arg)))
-      (buf/buf-emit (buf/b-mov-u32 b8 0 0 -2) (enc/enc-ret (enc/REG-LR)))))
+      (emit-status b8 -2)))
 
   ;; Validate `const double *coeffs` (`x2`) directly in registers without touching slab `stage` (section 5.6/6.1). Branches to `l-fail` if magnitude bound or biquad Schur-Cohn check fails. Clobbers `x10..x13`, `s0..s5`, `d0`.
   (def- emit-validate-bank-coeffs ((b buf/A64Buf) (bk sc/BankSpec) (l-fail i64)) -> buf/A64Buf
@@ -551,10 +554,7 @@
              (aoff (es/slab-off "emit_a64_rt" p (sc/bankspec-active bk)))
              (boff (fx+ (es/slab-off "emit_a64_rt" p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 id)) 4)))
              (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
-             (b2 (buf/b-mov-u32 b1 0 10 id))
-             (b3 (buf/buf-bcond (buf/buf-emit b2 (enc/enc-subs-reg 0 (enc/REG-ZR) 1 10)) (enc/CC-NE) l-next))
-             (b4 (buf/b-mov-u32 b3 0 10 sz))
-             (b5 (buf/buf-bcond (buf/buf-emit b4 (enc/enc-subs-reg 0 (enc/REG-ZR) 3 10)) (enc/CC-NE) l-arg))
+             (b5 (emit-set-dispatch b1 id sz l-next l-arg))
              ;; Validate host `coeffs` directly without mutating slab `stage`!
              (b6 (emit-validate-bank-coeffs b5 bk l-unst))
              ;; Scatter `(float)coeffs[i]` via `Lbank_l2p_<id>` directly into `active`!
@@ -590,8 +590,8 @@
            (b6 (buf/buf-cbnz (buf/buf-emit b5 (enc/enc-and-imm-mask 1 10 2 3)) 1 10 l-arg))
            (b6f (emit-fp-enter-regs b6 7 8))
            (b7 (emit-bank-set-cases b6f p (sc/program-banks p) (bank-sched-base p) l-arg-fp l-unst))
-           (b8 (buf/buf-emit (buf/b-mov-u32 (buf/buf-def-lbl b7 l-slab) 0 0 -1) (enc/enc-ret (enc/REG-LR))))
-           (b9 (buf/buf-emit (buf/b-mov-u32 (buf/buf-def-lbl b8 l-arg) 0 0 -2) (enc/enc-ret (enc/REG-LR))))
+           (b8 (emit-status (buf/buf-def-lbl b7 l-slab) -1))
+           (b9 (emit-status (buf/buf-def-lbl b8 l-arg) -2))
            (b9f (buf/buf-emit (emit-fp-leave-regs (buf/b-mov-u32 (buf/buf-def-lbl b9 l-arg-fp) 0 0 -2) 7 8)
                               (enc/enc-ret (enc/REG-LR))))
            (b10 (buf/buf-def-lbl b9f l-unst)))
@@ -849,12 +849,12 @@
            ;; Publish `prod + n` with release store at `slab + 128`
            (b42 (buf/buf-emit b41 (enc/enc-add-reg 0 3 3 2)))
            (b43 (buf/buf-emit (buf/buf-emit b42 (enc/enc-add-imm 1 10 0 128 0)) (enc/enc-stlr-w 3 10)))
-           (b44 (buf/buf-emit (buf/b-mov-u32 b43 0 0 0) (enc/enc-ret (enc/REG-LR))))
-           (b45 (buf/buf-emit (buf/b-mov-u32 (buf/buf-def-lbl b44 l-slab) 0 0 -1) (enc/enc-ret (enc/REG-LR))))
-           (b46 (buf/buf-emit (buf/b-mov-u32 (buf/buf-def-lbl b45 l-arg) 0 0 -2) (enc/enc-ret (enc/REG-LR))))
-           (b47 (buf/buf-emit (buf/b-mov-u32 (buf/buf-def-lbl b46 l-malf) 0 0 -4) (enc/enc-ret (enc/REG-LR))))
+           (b44 (emit-status b43 0))
+           (b45 (emit-status (buf/buf-def-lbl b44 l-slab) -1))
+           (b46 (emit-status (buf/buf-def-lbl b45 l-arg) -2))
+           (b47 (emit-status (buf/buf-def-lbl b46 l-malf) -4))
            (b48 (buf/buf-def-lbl b47 l-full)))
-      (buf/buf-emit (buf/b-mov-u32 b48 0 0 -3) (enc/enc-ret (enc/REG-LR)))))
+      (emit-status b48 -3)))
 
   ;; ---- Inline Event Ring Drain (used inside `process` / `process_interleaved`) ----
 

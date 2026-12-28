@@ -363,6 +363,28 @@
            ((f1 !strbuf) (we/sb-i32-c! f0 (sc/ADSP-OK))))
       (we/make-wasmfunc 2 (rep-val (we/WT-I32) 23 nil) (strbuf-to-str f1))))
 
+  ;; Narrow seglen against one periodic counter's remaining frames.
+  (def- emit-counter-min! ((sb !strbuf) (off i64) (span i64) (seglen i64) (tmp i64) (rem i64)) -> !strbuf
+    (let* (((loaded !strbuf) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 off))
+           ((clamped !strbuf) (we/sb-lset! (ex/emit-clamp-i32! loaded tmp 0 (fx- span 1)) tmp))
+           ((remaining !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-i32-c! clamped span) tmp)
+                                                       (we/OP-I32-SUB)) rem))
+           ((operands !strbuf) (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! remaining rem) seglen) rem) seglen)))
+      (we/sb-lset! (we/sb-select! (we/sb-op! operands (we/OP-I32-LT-U))) seglen)))
+
+  ;; Walk the live block and control counters in schedule order.
+  (def- emit-seg-min-counters! ((sb !strbuf) (sts (list ir/Step)) (boff i64) (coff i64)
+                                (seglen i64) (tmp i64) (rem i64)) -> !strbuf
+    (if (null sts) sb
+      (match (ir/step-kind (car sts))
+        ((ir/SKBlock span)
+         (emit-seg-min-counters! (emit-counter-min! sb boff span seglen tmp rem) (cdr sts)
+                                 (fx+ boff 4) coff seglen tmp rem))
+        ((ir/SKControl span)
+         (emit-seg-min-counters! (emit-counter-min! sb coff span seglen tmp rem) (cdr sts)
+                                 boff (fx+ coff 4) seglen tmp rem))
+        (_ (emit-seg-min-counters! sb (cdr sts) boff coff seglen tmp rem)))))
+
   ;; Emit segment-length clamping for all `SKBlock` and `SKControl` steps.
   (def- emit-seg-min! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (sts (list ir/Step))
                        (bi i64) (ci i64) (l-seglen i64) (l-tmp i64) (l-rem i64)) -> !strbuf
@@ -370,34 +392,8 @@
       (let* ((nd (len (sc/program-delays p)))
              (nb (wrt/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (wl/wasm-region-addr p wml (sc/program-sched p))))
-        (match (ir/step-kind (car sts))
-          ((ir/SKBlock b)
-           (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                  ((s1 !strbuf) (ex/emit-clamp-i32! (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 coff) l-tmp 0 (fx- b 1)))
-                  ((s2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-i32-c! (we/sb-lset! s1 l-tmp) b) l-tmp)
-                                              (we/OP-I32-SUB))
-                                   l-rem))
-                  ((s3 !strbuf) (we/sb-lset!
-                        (we/sb-select!
-                          (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! s2 l-rem) l-seglen) l-rem)
-                                                  l-seglen)
-                                     (we/OP-I32-LT-U)))
-                        l-seglen)))
-             (emit-seg-min! s3 p wml (cdr sts) (fx+ bi 1) ci l-seglen l-tmp l-rem)))
-          ((ir/SKControl per)
-           (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4)))
-                  ((s1 !strbuf) (ex/emit-clamp-i32! (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 coff) l-tmp 0 (fx- per 1)))
-                  ((s2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-i32-c! (we/sb-lset! s1 l-tmp) per) l-tmp)
-                                              (we/OP-I32-SUB))
-                                   l-rem))
-                  ((s3 !strbuf) (we/sb-lset!
-                        (we/sb-select!
-                          (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! s2 l-rem) l-seglen) l-rem)
-                                                  l-seglen)
-                                     (we/OP-I32-LT-U)))
-                        l-seglen)))
-             (emit-seg-min! s3 p wml (cdr sts) bi (fx+ ci 1) l-seglen l-tmp l-rem)))
-          (_ (emit-seg-min! sb p wml (cdr sts) bi ci l-seglen l-tmp l-rem))))))
+        (emit-seg-min-counters! sb sts (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))
+                                (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4)) l-seglen l-tmp l-rem))))
 
   ;; Allocate `n` f32 locals in `pl`, returning `(local-indices . updated-pool)`.
   (def- alloc-f32s ((pl ex/Pool) (n i64) (acc (list i64))) -> (pair (list i64) ex/Pool)
@@ -598,29 +594,28 @@
   (def- build-blk-buf-map ((bb (list (pair i64 (list str)))) (acc (map i64 (list str)))) -> (map i64 (list str))
     (if (null bb) acc (build-blk-buf-map (cdr bb) (map-put acc (car (car bb)) (cdr (car bb))))))
 
-  ;; Pre-load & clamp each `SKBlock`/`SKControl` counter once before the inner frame loop (O(N), matching `emit_c11`), returning `(pre-bytes . (updated-pool . (list (pair si l-b0))))` in ascending step order.
-  (def- emit-periodic-pre ((pl ex/Pool) (sts (list ir/Step)) (nd i64) (nb i64) (sbase i64)
-                           (si i64) (bi i64) (ci i64) (acc-b (list str)) (acc-ls (list (pair i64 i64))))
+  ;; Assign locals in schedule order, using independent byte cursors for block and control steps.
+  (def- emit-periodic-pre! ((sb !strbuf) (pl ex/Pool) (sts (list ir/Step)) (si i64)
+                            (boff i64) (coff i64) (ls (list (pair i64 i64))))
       -> (pair str (pair ex/Pool (list (pair i64 i64))))
-    (if (null sts)
-      (cons (if (null acc-b) "" (strbuf-to-str (ih/append-chunks! (strbuf-new 64) (reverse acc-b))))
-            (cons pl (reverse acc-ls)))
-      (match (ir/step-kind (car sts))
-        ((ir/SKBlock b)
-         (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                (ap (ex/pool-alloc pl (we/WT-I32))) (lb (car ap)) (pl1 (cdr ap))
-                (bs (strbuf-to-str
-                      (we/sb-lset! (ex/emit-clamp-i32! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 32) 0) 2 coff) lb 0 (fx- b 1))
-                                   lb))))
-           (emit-periodic-pre pl1 (cdr sts) nd nb sbase (fx+ si 1) (fx+ bi 1) ci (cons bs acc-b) (cons (cons si lb) acc-ls))))
-        ((ir/SKControl per)
-         (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4)))
-                (ap (ex/pool-alloc pl (we/WT-I32))) (lb (car ap)) (pl1 (cdr ap))
-                (bs (strbuf-to-str
-                      (we/sb-lset! (ex/emit-clamp-i32! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 32) 0) 2 coff) lb 0 (fx- per 1))
-                                   lb))))
-           (emit-periodic-pre pl1 (cdr sts) nd nb sbase (fx+ si 1) bi (fx+ ci 1) (cons bs acc-b) (cons (cons si lb) acc-ls))))
-        (_ (emit-periodic-pre pl (cdr sts) nd nb sbase (fx+ si 1) bi ci acc-b acc-ls)))))
+    (if (null sts) (cons (strbuf-to-str sb) (cons pl (reverse ls)))
+      (let ((kind (ir/step-kind (car sts))))
+        (match kind
+          ((or (ir/SKBlock span) (ir/SKControl span))
+           (let* ((block-p (match kind ((ir/SKBlock _) t) (_ nil)))
+                  (off (if block-p boff coff))
+                  (slot (ex/pool-alloc pl (we/WT-I32))) (lb (car slot))
+                  ((loaded !strbuf) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 off))
+                  ((next !strbuf) (we/sb-lset! (ex/emit-clamp-i32! loaded lb 0 (fx- span 1)) lb)))
+             (emit-periodic-pre! next (cdr slot) (cdr sts) (fx+ si 1) (if block-p (fx+ boff 4) boff)
+                                 (if block-p coff (fx+ coff 4)) (cons (cons si lb) ls))))
+          (_ (emit-periodic-pre! sb pl (cdr sts) (fx+ si 1) boff coff ls))))))
+
+  ;; Pre-load & clamp each `SKBlock`/`SKControl` counter once before the inner frame loop (O(N), matching `emit_c11`), returning `(pre-bytes . (updated-pool . (list (pair si l-b0))))` in ascending step order.
+  (def- emit-periodic-pre ((pl ex/Pool) (sts (list ir/Step)) (nd i64) (nb i64) (sbase i64))
+      -> (pair str (pair ex/Pool (list (pair i64 i64))))
+    (let ((boff (fx+ sbase (fx* (fx+ 1 nd) 4))))
+      (emit-periodic-pre! (strbuf-new 64) pl sts 0 boff (fx+ boff (fx* nb 4)) nil)))
 
   ;; Fill block buffers for one `SKBlock` step at index local `l-bc` (skipping direct `WireIn` wires handled by bulk SIMD copy).
   (def- emit-blk-fills-nonin! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (souts (list (pair i64 (list i64))))
@@ -675,58 +670,45 @@
   (def- emit-periodic-post! ((sb !strbuf) (sts (list ir/Step)) (pls (list (pair i64 i64)))
                              (nd i64) (nb i64) (sbase i64) (bi i64) (ci i64) (l-seglen i64)) -> !strbuf
     (if (null sts) sb
-      (match (ir/step-kind (car sts))
-        ((ir/SKBlock _)
-         (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                (lb (cdr (car pls)))
-                ((s1 !strbuf) (we/sb-i32-st! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-i32-c! sb 0) lb) l-seglen)
-                                                        (we/OP-I32-ADD))
-                                             2 coff)))
-           (emit-periodic-post! s1 (cdr sts) (cdr pls) nd nb sbase (fx+ bi 1) ci l-seglen)))
-        ((ir/SKControl _)
-         (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4)))
-                (lb (cdr (car pls)))
-                ((s1 !strbuf) (we/sb-i32-st! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-i32-c! sb 0) lb) l-seglen)
-                                                        (we/OP-I32-ADD))
-                                             2 coff)))
-           (emit-periodic-post! s1 (cdr sts) (cdr pls) nd nb sbase bi (fx+ ci 1) l-seglen)))
-        (_ (emit-periodic-post! sb (cdr sts) pls nd nb sbase bi ci l-seglen)))))
+      (let ((kind (ir/step-kind (car sts))))
+        (match kind
+          ((or (ir/SKBlock _) (ir/SKControl _))
+           (let* ((block-p (match kind ((ir/SKBlock _) t) (_ nil)))
+                  (slot (if block-p bi (fx+ nb ci)))
+                  (off (fx+ sbase (fx* (fx+ 1 (fx+ nd slot)) 4)))
+                  ((add !strbuf) (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-i32-c! sb 0) (cdr (car pls))) l-seglen)
+                                             (we/OP-I32-ADD))))
+             (emit-periodic-post! (we/sb-i32-st! add 2 off) (cdr sts) (cdr pls) nd nb sbase
+                                  (if block-p (fx+ bi 1) bi) (if block-p ci (fx+ ci 1)) l-seglen)))
+          (_ (emit-periodic-post! sb (cdr sts) pls nd nb sbase bi ci l-seglen))))))
 
   ;; Release hoisted periodic counter locals back to `pl`.
   (def- free-per-locs ((pl ex/Pool) (pls (list (pair i64 i64)))) -> ex/Pool
     (if (null pls) pl (free-per-locs (ex/pool-free pl (we/WT-I32) (cdr (car pls))) (cdr pls))))
 
+  ;; Emit each due step and reset its counter, retaining the pool returned by its body.
+  (def- emit-phase2! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool)
+                      (sts (list ir/Step)) (si i64) (boff i64) (coff i64)) -> (pair str ex/Pool)
+    (if (null sts) (cons (strbuf-to-str sb) pl)
+      (let* ((st (car sts)) (kind (ir/step-kind st)))
+        (match kind
+          ((or (ir/SKBlock span) (ir/SKControl span))
+           (let* ((block-p (match kind ((ir/SKBlock _) t) (_ nil)))
+                  (off (if block-p boff coff))
+                  ((loaded !strbuf) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 off))
+                  ((test !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! loaded span) (we/OP-I32-EQ)) (we/WT-VOID)))
+                  (sp (ex/emit-inlined-step p wml pl si st nil nil))
+                  ((body !strbuf) (strbuf-push-str! test (car sp)))
+                  ((reset !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! body 0) 0) 2 off)))
+             (emit-phase2! (we/sb-end! reset) p wml (cdr sp) (cdr sts) (fx+ si 1)
+                           (if block-p (fx+ boff 4) boff) (if block-p coff (fx+ coff 4)))))
+          (_ (emit-phase2! sb p wml pl (cdr sts) (fx+ si 1) boff coff))))))
+
   ;; Emit Phase 2 due block & control steps at segment end (O(N)), returning `(encoded-bytes . updated-pool)`.
   (def- emit-phase2 ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool)
-                     (sts (list ir/Step)) (nd i64) (nb i64) (sbase i64)
-                     (si i64) (bi i64) (ci i64) (acc (list str))) -> (pair str ex/Pool)
-    (if (null sts)
-      (cons (if (null acc) "" (strbuf-to-str (ih/append-chunks! (strbuf-new 128) (reverse acc)))) pl)
-      (let ((st (car sts)))
-        (match (ir/step-kind st)
-          ((ir/SKBlock b)
-           (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                  (hd (strbuf-to-str
-                        (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 24) 0) 2 coff) b)
-                                              (we/OP-I32-EQ))
-                                   (we/WT-VOID))))
-                  (sp (ex/emit-inlined-step p wml pl si st nil nil))
-                  (tl (strbuf-to-str
-                        (we/sb-end! (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 24) 0) 0) 2 coff)))))
-             (emit-phase2 p wml (cdr sp) (cdr sts) nd nb sbase (fx+ si 1) (fx+ bi 1) ci
-                          (cons tl (cons (car sp) (cons hd acc))))))
-          ((ir/SKControl per)
-           (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4)))
-                  (hd (strbuf-to-str
-                        (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 24) 0) 2 coff) per)
-                                              (we/OP-I32-EQ))
-                                   (we/WT-VOID))))
-                  (sp (ex/emit-inlined-step p wml pl si st nil nil))
-                  (tl (strbuf-to-str
-                        (we/sb-end! (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 24) 0) 0) 2 coff)))))
-             (emit-phase2 p wml (cdr sp) (cdr sts) nd nb sbase (fx+ si 1) bi (fx+ ci 1)
-                          (cons tl (cons (car sp) (cons hd acc))))))
-          (_ (emit-phase2 p wml pl (cdr sts) nd nb sbase (fx+ si 1) bi ci acc))))))
+                     (sts (list ir/Step)) (nd i64) (nb i64) (sbase i64)) -> (pair str ex/Pool)
+    (let ((boff (fx+ sbase (fx* (fx+ 1 nd) 4))))
+      (emit-phase2! (strbuf-new 128) p wml pl sts 0 boff (fx+ boff (fx* nb 4)))))
 
   ;; Emit due event application at `seg_start` inside `process(frames)`; returns `(encoded-bytes . updated-pool)`.
   (def- emit-apply-due-events ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool)
@@ -1458,7 +1440,7 @@
                  (emit-wasm-delay-pre cap-map sched-base pl1c ds 0 (map) (map) nil "")
                  (cons "" (cons pl1c (cons (map) nil)))))
            (pl1d (car (cdr dp))) (seg-dcur (car (cdr (cdr dp)))) (seg-dgrps (cdr (cdr (cdr dp))))
-           (pp (emit-periodic-pre pl1d sts nd nb sched-base 0 0 0 nil nil))
+           (pp (emit-periodic-pre pl1d sts nd nb sched-base))
            (pl1e (car (cdr pp))) (per-ls (cdr (cdr pp)))
            (bb-map (if (null per-ls) (map) (build-blk-buf-map (sc/program-block-bufs p) (map))))
            (bbulk (if (null per-ls) ""
@@ -1627,7 +1609,7 @@
            (p2x (wxf/emit-phase2-xf p wml (cdr seg-pr) (sc/program-banks p) ""))
            (p2-sts (ir/kernel-steps k))
            (p2p (emit-phase2 p wml (cdr p2x) p2-sts (len (sc/program-delays p)) (wrt/cnt-step-kind p2-sts t 0)
-                             (wl/wasm-region-addr p wml (sc/program-sched p)) 0 0 0 nil))
+                             (wl/wasm-region-addr p wml (sc/program-sched p))))
            (pl3 (cdr p2p))
            ((w11 !strbuf) (we/sb-lset!
                             (we/sb-op!
