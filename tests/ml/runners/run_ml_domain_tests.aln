@@ -1,0 +1,1184 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Parallel domain test runner for Makefile targets test-ml-serve, test-ml-train, and test-ml-vulkan.
+;;; Runs each target's independent sub-checks with live start/end streaming, isolated absolute per-job
+;;; TMPDIRs, full stdout/stderr [SKIP] & [SKIP-SUITE] telemetry (PASSED-WITH-SKIPS), exact Darwin/CC/MAKE
+;;; parity, --list-jobs inspection, --self-test verification, and fail-closed exit status.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Job specification tuple #(name argv env-pairs cwd timeout-secs out-path err-path).
+(type JobSpec (tuple str (list str) (? (list (pair str str))) str (? i64) str str))
+
+;; Compact job result tuple #(name rc out-path err-path out-bytes err-bytes elapsed-ms note).
+;; Raw stdout/stderr stay on disk in per-job log files so huge (>64 MiB) streams never hit actor IPC limits.
+(type JobResult (tuple str i64 str str i64 i64 i64 str))
+
+;; Write one flushed line directly to stdout (unbuffered syscall so CI pipes stream live even on hangs).
+(def- say-line! ((msg str)) -> i64 !io
+  (write-stdout (cat msg "\n"))
+  0)
+
+;; Usage message for CLI errors and --help.
+(def- usage-str () -> str
+  (cat "Usage: tests/ml/runners/run_ml_domain_tests.aln [--jobs N] [--darwin 0|1] "
+       "[--can-build-rt 0|1|err] [--cc CC] [--cc-info STR] [--rt-libdir DIR] "
+       "[--make MAKE] [--tmp-root DIR] [--list-jobs | --self-test] (serve|train|vulkan)"))
+
+;; Tail-recursive decimal parser validating every byte is an ASCII digit and value stays within [lo, hi].
+(def- parse-int-loop ((txt str) (i i64) (n i64) (acc i64) (lo i64) (hi i64)) -> i64
+  (if (fx>= i n)
+    (if (and (fx>= acc lo) (fx<= acc hi)) acc -1)
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (let ((next (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> next hi) -1 (parse-int-loop txt (fx+ i 1) n next lo hi)))
+        -1))))
+
+;; Parse a positive decimal integer in [lo, hi], returning -1 on any invalid input.
+(def- parse-int-range ((txt str) (lo i64) (hi i64)) -> i64
+  (let ((n (len txt)))
+    (if (fx= n 0) -1 (parse-int-loop txt 0 n 0 lo hi))))
+
+;; Default worker width: min(4, max(1, nproc)), or explicit --jobs N (1..16).
+(def- eff-width ((jobs i64)) -> i64 !exec
+  (if (fx> jobs 0)
+    jobs
+    (let ((n (sh/nproc)))
+      (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n)))))
+
+;; O(N) POSIX-style shell word splitter preserving single-quoted, double-quoted, and backslash-escaped args.
+;; Returns (ok . argv) or (err . msg) on unclosed quote or trailing bare backslash.
+(def- split-shell-loop ((txt str) (i i64) (n i64) (q i64) (in-tok bool) (sb any) (acc (list str)))
+    -> (pair sym any)
+  (if (fx>= i n)
+    (if (not (fx= q 0))
+      (cons 'err "unclosed quote in --make")
+      (cons 'ok (reverse (if in-tok (cons (strbuf-to-str sb) acc) acc))))
+    (let ((b (byte txt i)))
+      (cond
+        ((fx= q 0)
+         (cond
+           ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+            (if in-tok
+              (split-shell-loop txt (fx+ i 1) n 0 nil (strbuf-new 32) (cons (strbuf-to-str sb) acc))
+              (split-shell-loop txt (fx+ i 1) n 0 nil sb acc)))
+           ((or (fx= b 39) (fx= b 34))
+            (split-shell-loop txt (fx+ i 1) n b t sb acc))
+           ((fx= b 92)
+            (if (fx< (fx+ i 1) n)
+              (split-shell-loop txt (fx+ i 2) n 0 t (strbuf-push-byte! sb (byte txt (fx+ i 1))) acc)
+              (cons 'err "trailing backslash in --make")))
+           (t
+            (split-shell-loop txt (fx+ i 1) n 0 t (strbuf-push-byte! sb b) acc))))
+        ((fx= q 39)
+         (if (fx= b 39)
+           (split-shell-loop txt (fx+ i 1) n 0 t sb acc)
+           (split-shell-loop txt (fx+ i 1) n 39 t (strbuf-push-byte! sb b) acc)))
+        (t
+         (cond
+           ((fx= b 34) (split-shell-loop txt (fx+ i 1) n 0 t sb acc))
+           ((fx= b 92)
+            (if (fx< (fx+ i 1) n)
+              (let ((nx (byte txt (fx+ i 1))))
+                (if (or (fx= nx 34) (fx= nx 92) (fx= nx 36) (fx= nx 96))
+                  (split-shell-loop txt (fx+ i 2) n 34 t (strbuf-push-byte! sb nx) acc)
+                  (split-shell-loop txt (fx+ i 2) n 34 t (strbuf-push-byte! (strbuf-push-byte! sb 92) nx) acc)))
+              (cons 'err "unclosed double quote in --make")))
+           (t (split-shell-loop txt (fx+ i 1) n 34 t (strbuf-push-byte! sb b) acc))))))))
+
+;; Parse a MAKE setting into (ok . argv) or (err . msg) on malformed quotes.
+(def- parse-make-argv ((mk str)) -> (pair sym any) !fs-ro
+  (let ((tmk (s/trim mk)))
+    (cond
+      ((fx= (len tmk) 0) (cons 'ok (list "make")))
+      ((sh/file-p tmk) (cons 'ok (list tmk)))
+      (t
+       (let ((r (split-shell-loop tmk 0 (len tmk) 0 nil (strbuf-new 32) nil)))
+         (if (not (eq (car r) 'ok))
+           r
+           (let ((parts (cdr r)))
+             (cons 'ok (if (null parts) (list "make") parts)))))))))
+
+;; Canonicalize dir to an absolute path so relative TMPDIR values work in sub-makes under ext/ml.
+(def- abs-dir ((dir str)) -> str (!fs-ro !exec)
+  (let ((rp (sh/realpath dir)))
+    (if (stringp rp)
+      (str rp)
+      (let ((ap (sh/abs-path dir)))
+        (if (stringp ap) (str ap) dir)))))
+
+;; Parse CLI arguments into #(kind domain jobs darwin can-build-rt cc cc-info rt-libdir make-str tmp-root list-only).
+(def- parse-args ((av (list str)) (dom str) (jobs i64) (dar bool) (cbr str)
+                  (cc str) (cci str) (rtd str) (mk str) (trd str) (list-only bool) (self-test bool))
+    -> (tuple sym str i64 bool str str str str str str bool)
+  (if (null av)
+    (cond
+      (self-test (vec 'self-test "" 0 nil "" "" "" "" "" "" nil))
+      ((or (equal dom "serve") (equal dom "train") (equal dom "vulkan") (equal dom "selftest-fail"))
+       (vec 'ok dom jobs dar cbr cc cci rtd mk trd list-only))
+      (t (vec 'err "" 0 nil "" "" "" "" "" "" nil)))
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((or (equal a "-h") (equal a "--help"))
+         (vec 'help "" 0 nil "" "" "" "" "" "" nil))
+        ((equal a "--list-jobs")
+         (parse-args rest dom jobs dar cbr cc cci rtd mk trd t self-test))
+        ((equal a "--self-test")
+         (parse-args rest dom jobs dar cbr cc cci rtd mk trd list-only t))
+        ((equal a "--jobs")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (let ((j (parse-int-range (car rest) 1 16)))
+             (if (fx< j 0) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+               (parse-args (cdr rest) dom j dar cbr cc cci rtd mk trd list-only self-test)))))
+        ((equal a "--darwin")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (let ((v (car rest)))
+             (cond
+               ((equal v "1") (parse-args (cdr rest) dom jobs t cbr cc cci rtd mk trd list-only self-test))
+               ((equal v "0") (parse-args (cdr rest) dom jobs nil cbr cc cci rtd mk trd list-only self-test))
+               (t (vec 'err "" 0 nil "" "" "" "" "" "" nil))))))
+        ((equal a "--can-build-rt")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (let ((v (car rest)))
+             (if (or (equal v "0") (equal v "1") (equal v "err"))
+               (parse-args (cdr rest) dom jobs dar v cc cci rtd mk trd list-only self-test)
+               (vec 'err "" 0 nil "" "" "" "" "" "" nil)))))
+        ((equal a "--cc")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (parse-args (cdr rest) dom jobs dar cbr (car rest) cci rtd mk trd list-only self-test)))
+        ((equal a "--cc-info")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (parse-args (cdr rest) dom jobs dar cbr cc (car rest) rtd mk trd list-only self-test)))
+        ((equal a "--rt-libdir")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (parse-args (cdr rest) dom jobs dar cbr cc cci (car rest) mk trd list-only self-test)))
+        ((equal a "--make")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (parse-args (cdr rest) dom jobs dar cbr cc cci rtd (car rest) trd list-only self-test)))
+        ((equal a "--tmp-root")
+         (if (null rest) (vec 'err "" 0 nil "" "" "" "" "" "" nil)
+           (parse-args (cdr rest) dom jobs dar cbr cc cci rtd mk (car rest) list-only self-test)))
+        ((and (fx= (len dom) 0)
+              (or (equal a "serve") (equal a "train") (equal a "vulkan") (equal a "selftest-fail")))
+         (parse-args rest a jobs dar cbr cc cci rtd mk trd list-only self-test))
+        (t (vec 'err "" 0 nil "" "" "" "" "" "" nil))))))
+
+;; Build an isolated absolute per-job TMPDIR inside tmp-root and return a JobSpec with external log paths.
+;; Log files live under tmp-root/.logs (outside job_N) so tests that sweep $TMPDIR cannot delete their logs.
+(def- make-job ((repo str) (tmp-root str) (idx i64) (name str) (argv (list str))
+                (extra-env (list (pair str str))) (tlim (? i64)))
+    -> JobSpec !fs
+  (let* ((jtmp (sh/path-join tmp-root (cat "job_" (str idx))))
+         (ldir (sh/path-join tmp-root ".logs"))
+         (_mk1 (sh/mkdir-p jtmp))
+         (_mk2 (sh/mkdir-p ldir))
+         (outp (sh/path-join ldir (cat "job_" (str idx) ".out")))
+         (errp (sh/path-join ldir (cat "job_" (str idx) ".err")))
+         (env (cons (cons "TMPDIR" jtmp) extra-env)))
+    (vec name argv env repo tlim outp errp)))
+
+;; Expand a list of library directory paths into flat (--lib-dir d1 --lib-dir d2 ...) CLI arguments.
+(def- lib-flags ((libs (list str)) (acc (list str))) -> (list str)
+  (if (null libs)
+    (reverse acc)
+    (lib-flags (cdr libs) (cons (car libs) (cons "--lib-dir" acc)))))
+
+;; POSIX shell wrapper closing inherited FDs 3..9 (such as GNU Make pipe jobserver FDs) WITHOUT touching
+;; fd 2 (stderr), so RLIMIT_NOFILE tests keep full descriptors while stderr diagnostics stay intact.
+(def- close-extra-fds-sh () -> str
+  "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec \"$@\"")
+
+;; Build an alien-run job with --lib-dir flags and script path.
+(def- ar-job ((repo str) (tmp-root str) (idx i64) (name str) (libs (list str))
+              (script str) (extra-env (list (pair str str))) (tlim (? i64)))
+    -> JobSpec !fs
+  (let ((argv (append (list "/bin/sh" "-c" (close-extra-fds-sh) "_" "build/alien-run")
+                      (lib-flags libs nil) (list script))))
+    (make-job repo tmp-root idx name argv extra-env tlim)))
+
+;; Build the DLPack wave-5 leaf test job with exact Makefile CC / ML_CAN_BUILD_ML_RT_LIB semantics.
+;; Returns (skip-count . job).
+(def- dlpack-job ((repo str) (tmp-root str) (idx i64) (dar bool) (cbr str) (cc str)
+                  (cci str) (rtd str) (target-lbl str) (tlim (? i64)))
+    -> (pair i64 JobSpec) (!io !fs)
+  (let ((libs (list "lib" "tests/ml/ffi"))
+        (script "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln"))
+    (if (equal cbr "1")
+      (cons 0 (ar-job repo tmp-root idx "m18_wave5_dlpack_fs_test" libs script
+                      (list (cons "CC" cc) (cons "ALIEN_ML_RT_SKIP_LIVE" "0") (cons "ALIEN_ML_RT_LIBDIR" rtd))
+                      tlim))
+      (progn
+        (print (cat "[SKIP] " target-lbl ": " cci (if dar "" " or ar")
+                    " not found; skipping live libalien_ml_rt.so DLPack integration"))
+        (cons 1 (ar-job repo tmp-root idx "m18_wave5_dlpack_fs_test" libs script
+                        (list (cons "CC" cc) (cons "ALIEN_ML_RT_SKIP_LIVE" "1")) tlim))))))
+
+;; Build all parallelizable test-ml-serve jobs in LPT order (16 parallel jobs covering 17 Makefile checks;
+;; alien_serve_e2e_test and gate_a_http_process_test run solo via serve-solo-jobs so their CPU/deadline
+;; timing controls have uncontended cores).
+;; Returns (runner-skip-count . jobs) where runner-skip-count counts exact skipped checks (4 on Darwin + dlpack).
+(def- serve-jobs ((repo str) (tmp-root str) (dar bool) (cbr str) (cc str)
+                  (cci str) (rtd str) (mk-argv (list str)) (tlim (? i64)))
+    -> (pair i64 (list JobSpec)) (!io !fs)
+  ;; Serialize probe_spec_tiebreak_test after gate_a_test in one job so their 10000..29998 ports never overlap.
+  (let* ((host-sh (cat "set -eu; bdir=$(mktemp -d build/.ml-serve-test.XXXXXX); "
+                       "trap 'rm -rf -- \"$bdir\"' EXIT; "
+                       "\"$@\" -C ext/ml/serve BUILD_DIR=\"$PWD/$bdir\" test-host; "
+                       "build/alien-run --lib-dir lib --lib-dir bench/ml/serve "
+                       "--lib-dir tests/ml/serve --lib-dir tests/ml/llm "
+                       "tests/ml/serve/gate_a_test.aln \"$PWD/$bdir/libalien_serve_cuda.so\"; "
+                       "build/alien-run --lib-dir lib --lib-dir bench/ml/serve "
+                       "tests/ml/serve/probe_spec_tiebreak_test.aln"))
+         (tok-sh (cat "set -eu; bdir=$(mktemp -d build/.embed-tok-test.XXXXXX); "
+                      "trap 'rm -rf -- \"$bdir\"' EXIT; "
+                      "\"$@\" -C ext/ml/embed HOST_BUILD=\"../../../$bdir\" test-tok"))
+         (j-heavy
+           (list
+             (ar-job repo tmp-root 0 "bench_fsm_structured_test"
+                     (list "lib" "bench/ml/serve" "tests/ml/serve")
+                     "tests/ml/serve/bench_fsm_structured_test.aln" nil tlim)
+             (ar-job repo tmp-root 1 "embed-bench_online_http_test"
+                     (list "lib" "bench/ml/embed" "tests/ml/embed")
+                     "tests/ml/embed/bench_online_http_test.aln" nil tlim)
+             (ar-job repo tmp-root 2 "bench_spec_decode_test"
+                     (list "lib" "bench/ml/serve" "tests/ml/serve")
+                     "tests/ml/serve/bench_spec_decode_test.aln" nil tlim)))
+         (j-vlm-abba
+           (if dar
+             (progn
+               (print (cat "[SKIP] test-ml-serve: the ABBA benchmark runner and "
+                           "Gate N parity comparator of AlienVLM need Linux"))
+               nil)
+             (list
+               (ar-job repo tmp-root 4 "vlm-run_a100_abba_test"
+                       (list "lib" "bench/ml/vlm" "tests/ml/vlm")
+                       "tests/ml/vlm/run_a100_abba_test.aln" nil tlim))))
+         (j-mid
+           (list
+             (ar-job repo tmp-root 5 "bench_radix_multiturn_test"
+                     (list "lib" "bench/ml/serve" "tests/ml/serve")
+                     "tests/ml/serve/bench_radix_multiturn_test.aln" nil tlim)
+             (make-job repo tmp-root 6 "serve-host-gate-a-and-probe"
+                       (append (list "/bin/sh" "-c" host-sh "_") mk-argv) nil tlim)
+             (ar-job repo tmp-root 8 "gen_corpora_test"
+                     (list "lib" "bench/ml/embed" "tests/ml/embed")
+                     "tests/ml/embed/gen_corpora_test.aln" nil tlim)
+             (ar-job repo tmp-root 9 "bench_harness_test"
+                     (list "lib" "bench/ml/serve" "tests/ml/serve")
+                     "tests/ml/serve/bench_harness_test.aln" nil tlim)
+             (ar-job repo tmp-root 10 "calibrate_ar_cutoff_test"
+                     (list "lib" "bench/ml/serve_scale" "tests/ml/serve_scale")
+                     "tests/ml/serve_scale/calibrate_ar_cutoff_test.aln" nil tlim)
+             (ar-job repo tmp-root 11 "verify_invariants_test"
+                     (list "lib" "bench/ml/serve" "tests/ml/serve")
+                     "tests/ml/serve/verify_invariants_test.aln" nil tlim)
+             (ar-job repo tmp-root 12 "gate_a_engine_test" (list "lib")
+                     "tests/ml/serve_scale/gate_a_engine_test.aln" nil tlim)))
+         (j-vlm-par
+           (if dar
+             nil
+             (list
+               (ar-job repo tmp-root 14 "vlm-verify_parity_test"
+                       (list "lib" "bench/ml/vlm" "tests/ml/vlm")
+                       "tests/ml/vlm/verify_parity_test.aln" nil tlim))))
+         (j-m15
+           (ar-job repo tmp-root 15 "m15_wave3_fs_leaves_test" (list "lib")
+                   "tests/ml/core/m15_wave3_fs_leaves_test.aln" nil tlim))
+         (j-tok
+           (if dar
+             (progn (print "[SKIP] test-ml-serve: the embedding tokenizer test needs Linux") nil)
+             (list (make-job repo tmp-root 16 "embed-tok"
+                             (append (list "/bin/sh" "-c" tok-sh "_") mk-argv) nil tlim))))
+         (j-egate
+           (if dar
+             (progn (print "[SKIP] test-ml-serve: Gate A of AlienEmbed needs Linux") nil)
+             (list (ar-job repo tmp-root 17 "embed-gate_a_parity_test"
+                           (list "lib" "bench/ml/diffusion" "bench/ml/embed" "tests/ml/embed")
+                           "tests/ml/embed/gate_a_parity_test.aln" nil tlim))))
+         (dlp (dlpack-job repo tmp-root 18 dar cbr cc cci rtd "test-ml-serve" tlim))
+         (rsk (fx+ (if dar 4 0) (car dlp))))
+    (cons rsk (append j-heavy j-vlm-abba j-mid j-vlm-par (list j-m15) j-tok j-egate (list (cdr dlp))))))
+
+;; Build serve jobs that require uncontended CPU (alien_serve_e2e_test has a 15-CPU-tick/400ms control;
+;; gate_a_http_process_test checks 1080..1500ms stall-escalation deadlines).
+(def- serve-solo-jobs ((repo str) (tmp-root str) (tlim (? i64)))
+    -> (list JobSpec) !fs
+  (list
+    (ar-job repo tmp-root 3 "gate_a_http_process_test" (list "lib")
+            "tests/ml/serve_scale/gate_a_http_process_test.aln" nil tlim)
+    (make-job repo tmp-root 7 "alien_serve_e2e_test"
+              (list "/bin/sh" "-c" (close-extra-fds-sh) "_" "build/alien" "--acr" "-O2" "--lib-dir"
+                    "lib" "--file" "tests/ml/llm/alien_serve_e2e_test.aln" "--run" "main")
+              nil tlim)))
+
+;; Build all 7 independent test-ml-train jobs in LPT order (after ext/ml cpu-leaves pre-build).
+(def- train-jobs ((repo str) (tmp-root str) (mk-argv (list str)) (tlim (? i64)))
+    -> (pair i64 (list JobSpec)) !fs
+  (let ((train-mk-sh
+          (cat "set -eu; \"$@\" -C ext/ml/train c11-check host-whitebox "
+               "ALIEN=\"$PWD/build/alien\" ALIEN_RUN=\"$PWD/build/alien-run\" "
+               "ALIEN_IR_VERIFY=\"$PWD/build/alien-ir-verify\" arena-layout test-pure-aln")))
+    (cons 0
+      (list
+        (ar-job repo tmp-root 0 "train-gate_a_parity_test"
+                (list "lib" "bench/ml/diffusion" "tests/ml/train")
+                "tests/ml/train/gate_a_parity_test.aln" nil tlim)
+        (make-job repo tmp-root 1 "ext-ml-test-bmm-ex"
+                  (append mk-argv (list "-C" "ext/ml" "test-bmm-ex")) nil tlim)
+        (make-job repo tmp-root 2 "ext-ml-test-pinned-async-lt"
+                  (append mk-argv (list "-C" "ext/ml" "test-pinned-async-lt")) nil tlim)
+        (ar-job repo tmp-root 3 "bench_abba_test"
+                (list "lib" "bench/ml/train" "tests/ml/train")
+                "tests/ml/train/bench_abba_test.aln" nil tlim)
+        (ar-job repo tmp-root 4 "format_dual_scorecard_test"
+                (list "lib" "bench/ml/train" "tests/ml/train")
+                "tests/ml/train/format_dual_scorecard_test.aln" nil tlim)
+        (ar-job repo tmp-root 5 "m37_train_cuda_pure_aln_test" (list "lib")
+                "tests/ml/llm/m37_train_cuda_pure_aln_test.aln" nil tlim)
+        (make-job repo tmp-root 6 "ext-ml-train"
+                  (append (list "/bin/sh" "-c" train-mk-sh "_") mk-argv) nil tlim)))))
+
+;; Build all independent test-ml-vulkan jobs in LPT order (exact 4-check parity with Makefile).
+(def- vulkan-jobs ((repo str) (tmp-root str) (dar bool) (cbr str) (cc str)
+                   (cci str) (rtd str) (tlim (? i64)))
+    -> (pair i64 (list JobSpec)) (!io !fs)
+  (let ((dlp (dlpack-job repo tmp-root 3 dar cbr cc cci rtd "test-ml-vulkan" tlim)))
+    (cons (car dlp)
+      (list
+        (ar-job repo tmp-root 0 "p8_vulkan_rt_test" (list "lib")
+                "tests/ml/cpu/p8_vulkan_rt_test.aln" nil tlim)
+        (ar-job repo tmp-root 1 "m15_wave3_fs_leaves_test" (list "lib")
+                "tests/ml/core/m15_wave3_fs_leaves_test.aln" nil tlim)
+        (ar-job repo tmp-root 2 "m13_vulkan_ml_test" (list "lib")
+                "tests/ml/m13_vulkan_ml_test.aln" nil tlim)
+        (cdr dlp)))))
+
+;; True when line starts with exact tag followed by end-of-line, space, tab, or ':'.
+(def- tag-line-p ((ln str) (tag str)) -> bool
+  (and (s/starts-with ln tag)
+       (let ((tn (len tag)) (n (len ln)))
+         (if (fx= n tn)
+           t
+           (let ((b (byte ln tn)))
+             (or (fx= b 32) (fx= b 9) (fx= b 58)))))))
+
+;; True when byte b is an uppercase ASCII identifier byte [A-Z0-9_-].
+(def- banner-ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95)
+      (fx= b 45)))
+
+;; Return index of end of leading [A-Z0-9_-]+ token in ln.
+(def- scan-banner-tok-end ((ln str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (banner-ident-byte-p (byte ln i)))
+    (scan-banner-tok-end ln (fx+ i 1) n)
+    i))
+
+;; True when trimmed line starts at col 0 with an uppercase suite banner token ending in
+;; _PASSED_WITH_SKIPS or _PASSED-WITH-SKIPS (followed by EOL, space, tab, or '(').
+(def- passed-with-skips-banner-p ((tl str)) -> bool
+  (let* ((n (len tl))
+         (e (scan-banner-tok-end tl 0 n)))
+    (if (fx= e 0)
+      nil
+      (let ((tok (sub tl 0 e))
+            (ok-sep (or (fx= e n)
+                        (let ((b (byte tl e)))
+                          (or (fx= b 32) (fx= b 9) (fx= b 40))))))
+        (and ok-sep
+             (or (s/ends-with tok "_PASSED_WITH_SKIPS")
+                 (s/ends-with tok "_PASSED-WITH-SKIPS")
+                 (equal tok "PASSED_WITH_SKIPS")
+                 (equal tok "PASSED-WITH-SKIPS")))))))
+
+;; Best-effort zero-fork unlink of a temporary per-job log file.
+(def- try-unlink! ((path str)) -> bool (!fs !try)
+  (if (fx> (len path) 0)
+    (let ((_u (xa-try (lambda () (sys-unlink path))))) t)
+    t))
+
+;; Return regular file size in bytes, or 0 if path is empty or missing (never raises on nil, L2).
+(def- safe-file-size ((path str)) -> i64 (!fs-ro !try)
+  (if (fx= (len path) 0)
+    0
+    (let ((tr (xa-try (lambda () (sh/file-size path)))))
+      (if (and (vecp tr) (eq (at tr 0) 'ok))
+        (let ((sz (at tr 1))) (if (and (not (null sz)) (fx>= sz 0)) sz 0))
+        0))))
+
+;; Streaming log-scan state #(suite-sk first-ss ss-stored sk-lines sk-n saw-mk last-ne log-err).
+(type ScanAcc (tuple bool str bool (list str) i64 bool str bool))
+
+;; Bounded O(1)-memory untruncated line classifier state:
+;; #(ws-done disp disp-trunc tok-state tok-tail tok-len)
+;; tok-state: 0=leading-ws, 1=in-first-banner-tok, 2=banner-tok-ended-clean, 3=not-a-banner.
+(type LineState (tuple bool str bool i64 str i64))
+
+;; Run accounting state #(passed suite-sk part-sk failed seen-map) for 1-to-1 job accounting (H3).
+(type RunState (tuple i64 i64 i64 i64 (map str i64)))
+
+;; Construct an empty ScanAcc.
+(def- empty-scan-acc () -> ScanAcc (vec nil "" nil nil 0 nil "" nil))
+
+;; Construct an empty LineState.
+(def- empty-line-state () -> LineState (vec nil "" nil 0 "" 0))
+
+;; Construct an empty RunState.
+(def- empty-run-state () -> RunState (vec 0 0 0 0 (map)))
+
+;; True when byte b is ASCII horizontal/line whitespace (excluding newline, the line delimiter).
+(def- ascii-ws-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 11) (fx= b 12)))
+
+;; Advance i past ASCII whitespace in s[i..n).
+(def- skip-ws-pos ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (ascii-ws-p (byte s i))))
+    i
+    (skip-ws-pos s (fx+ i 1) n)))
+
+;; Return the last k bytes of s (or all of s if len <= k).
+(def- last-n-bytes ((s str) (k i64)) -> str
+  (let ((n (len s))) (if (fx<= n k) s (sub s (fx- n k) n))))
+
+;; Feed bytes chunk[p0..p1) into the untruncated streaming LineState in O(1) memory (M1).
+;; Leading whitespace of any length is skipped before filling the 256-byte display prefix, and the
+;; first banner token's trailing 20 bytes and exact terminator are tracked across the full line.
+(def- feed-line-seg ((ls LineState) (chunk str) (p0 i64) (p1 i64)) -> LineState
+  (if (fx>= p0 p1)
+    ls
+    (let* ((ws-done (at ls 0))
+           (disp (at ls 1))
+           (dtr (at ls 2))
+           (tst (at ls 3))
+           (ttail (at ls 4))
+           (tlen (at ls 5))
+           (start (if ws-done p0 (skip-ws-pos chunk p0 p1))))
+      (if (fx>= start p1)
+        ls
+        (let* ((dlen (len disp))
+               (slen (fx- p1 start))
+               (disp2 (cond
+                        ((fx>= dlen 256) disp)
+                        ((fx<= slen (fx- 256 dlen))
+                         (if (fx= dlen 0) (sub chunk start p1) (cat disp (sub chunk start p1))))
+                        (t (cat disp (sub chunk start (fx+ start (fx- 256 dlen)))))))
+               (dtr2 (cond
+                       (dtr t)
+                       ((fx>= dlen 256) (fx< (skip-ws-pos chunk start p1) p1))
+                       ((fx> slen (fx- 256 dlen))
+                        (fx< (skip-ws-pos chunk (fx+ start (fx- 256 dlen)) p1) p1))
+                       (t nil))))
+          (if (fx>= tst 2)
+            (vec t disp2 dtr2 tst ttail tlen)
+            (let* ((e (scan-banner-tok-end chunk start p1))
+                   (add-len (fx- e start))
+                   (nlen0 (fx+ tlen add-len))
+                   (nlen (if (fx> nlen0 64) 64 nlen0))
+                   (ntail (cond
+                            ((fx= add-len 0) ttail)
+                            ((fx>= add-len 20) (sub chunk (fx- e 20) e))
+                            (t (last-n-bytes (cat ttail (sub chunk start e)) 20))))
+                   (ntst (if (fx= e p1)
+                           (if (fx> nlen 0) 1 3)
+                           (let ((b (byte chunk e)))
+                             (if (and (fx> nlen 0)
+                                      (or (fx= b 32) (fx= b 9) (fx= b 40) (fx= b 13)))
+                               2
+                               3)))))
+              (vec t disp2 dtr2 ntst ntail nlen))))))))
+
+;; Finalize one completed logical line from its untruncated LineState into ScanAcc (M1 + L4).
+(def- finish-line ((ls LineState) (track-mk bool) (acc ScanAcc)) -> ScanAcc
+  (if (not (at ls 0))
+    acc
+    (let* ((disp (at ls 1))
+           (dtr (at ls 2))
+           (tst (at ls 3))
+           (ttail (at ls 4))
+           (tlen (at ls 5))
+           (tl (s/trim disp))
+           (suite-sk (at acc 0))
+           (first-ss (at acc 1))
+           (ss-st (at acc 2))
+           (sk-lines (at acc 3))
+           (sk-n (at acc 4))
+           (saw-mk (at acc 5))
+           (last-ne (at acc 6))
+           (log-err (at acc 7))
+           (saw2 (if (and track-mk (not dtr))
+                   (or saw-mk (equal tl "ALIEN_SERVE_E2E_PASSED"))
+                   saw-mk))
+           (lne2 (cond
+                   ((not track-mk) last-ne)
+                   (dtr "<long>")
+                   (t tl)))
+           (dstr (if dtr (cat tl " ... [truncated]") tl))
+           (is-ban (and (or (fx= tst 1) (fx= tst 2))
+                        (or (s/ends-with ttail "_PASSED_WITH_SKIPS")
+                            (s/ends-with ttail "_PASSED-WITH-SKIPS")
+                            (and (fx<= tlen 17)
+                                 (or (equal ttail "PASSED_WITH_SKIPS")
+                                     (equal ttail "PASSED-WITH-SKIPS")))))))
+      (cond
+        ((tag-line-p tl "[SKIP-SUITE]")
+         (let ((fss (if (fx= (len first-ss) 0) dstr first-ss))
+               (stored (or ss-st (fx< sk-n 256))))
+           (vec t fss stored (if (fx< sk-n 256) (cons dstr sk-lines) sk-lines)
+                (fx+ sk-n 1) saw2 lne2 log-err)))
+        ((or (tag-line-p tl "[SKIP]") is-ban)
+         (vec suite-sk first-ss ss-st (if (fx< sk-n 256) (cons dstr sk-lines) sk-lines)
+              (fx+ sk-n 1) saw2 lne2 log-err))
+        (t (vec suite-sk first-ss ss-st sk-lines sk-n saw2 lne2 log-err))))))
+
+;; Scan all newline-delimited lines inside one 64 KiB chunk using the exact untruncated LineState (M1).
+;; Returns #(line-state scan-acc).
+(def- scan-chunk-lines ((chunk str) (pos i64) (n i64) (ls LineState) (track-mk bool)
+                        (acc ScanAcc)) -> (tuple LineState ScanAcc)
+  (if (fx>= pos n)
+    (vec ls acc)
+    (let ((nl (string-find chunk "\n" pos)))
+      (if (fx>= nl 0)
+        (let* ((ls1 (feed-line-seg ls chunk pos nl))
+               (acc2 (finish-line ls1 track-mk acc)))
+          (scan-chunk-lines chunk (fx+ nl 1) n (empty-line-state) track-mk acc2))
+        (vec (feed-line-seg ls chunk pos n) acc)))))
+
+;; Read fd [off, sz) in 64 KiB chunks to classify skip tags and pass markers with O(64 KiB) RAM.
+(def- scan-fd-loop ((fd i64) (off i64) (sz i64) (ls LineState) (track-mk bool) (acc ScanAcc))
+    -> ScanAcc !fs
+  (if (fx>= off sz)
+    (finish-line ls track-mk acc)
+    (let* ((rem (fx- sz off))
+           (req (if (fx< rem 65536) rem 65536))
+           (chunk (fd-pread fd req off))
+           (got (len chunk)))
+      (if (fx<= got 0)
+        (finish-line ls track-mk acc)
+        (let ((r (scan-chunk-lines chunk 0 got ls track-mk acc)))
+          (scan-fd-loop fd (fx+ off got) sz (at r 0) track-mk (at r 1)))))))
+
+;; Mark log-err on ScanAcc when a job log file disappeared or could not be opened (fail closed, L1).
+(def- scan-acc-mark-err ((acc ScanAcc)) -> ScanAcc
+  (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6) t))
+
+;; Stream-scan one log file for skip tags and optional pass markers without loading the file into RAM.
+;; Fails closed (sets log-err) if the log file disappeared or cannot be opened (L1).
+(def- scan-log-file! ((path str) (sz i64) (track-mk bool) (acc ScanAcc)) -> ScanAcc !fs
+  (if (fx= (len path) 0)
+    (scan-acc-mark-err acc)
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        (scan-acc-mark-err acc)
+        (let* ((actual (fd-size fd))
+               (use-sz (if (fx> actual sz) actual sz))
+               (res (if (fx<= use-sz 0)
+                      acc
+                      (scan-fd-loop fd 0 use-sz (empty-line-state) track-mk acc)))
+               (_cl (fd-close fd)))
+          res)))))
+
+;; Stream fd bytes [off, sz) directly to stdout in 64 KiB chunks; returns last emitted byte or -1.
+(def- stream-fd-chunks! ((fd i64) (off i64) (sz i64) (last-b i64)) -> i64 (!io !fs)
+  (if (fx>= off sz)
+    last-b
+    (let* ((rem (fx- sz off))
+           (req (if (fx< rem 65536) rem 65536))
+           (chunk (fd-pread fd req off))
+           (got (len chunk)))
+      (if (fx<= got 0)
+        last-b
+        (progn
+          (write-stdout chunk)
+          (stream-fd-chunks! fd (fx+ off got) sz (byte chunk (fx- got 1))))))))
+
+;; Print up to the last 1 MiB of a job log file on failure, emitting a truncation banner when shortened.
+(def- print-log-tail! ((label str) (path str) (sz i64)) -> i64 (!io !fs)
+  (if (or (fx<= sz 0) (fx= (len path) 0))
+    0
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        0
+        (let* ((cap 1048576)
+               (start (if (fx> sz cap)
+                        (progn
+                          (say-line! (cat "  [output truncated: showing last " (str cap)
+                                          " of " (str sz) " bytes of " label "]"))
+                          (fx- sz cap))
+                        0))
+               (lb (stream-fd-chunks! fd start sz -1))
+               (_cl (fd-close fd)))
+          (if (and (fx>= lb 0) (not (fx= lb 10))) (write-stdout "\n") nil)
+          0)))))
+
+;; Print each collected skip line indented under its job header (flushed immediately).
+(def- print-skip-lines ((lines (list str))) -> i64 !io
+  (if (null lines)
+    0
+    (progn
+      (say-line! (cat "  " (car lines)))
+      (print-skip-lines (cdr lines)))))
+
+;; Unlink per-job log files and return the updated RunState.
+(def- finish-report! ((outp str) (errp str) (st RunState)) -> RunState (!fs !try)
+  (try-unlink! outp)
+  (try-unlink! errp)
+  st)
+
+;; Record one result occurrence for job name in RunState's seen-map; fails closed on duplicates (H3).
+(def- record-seen! ((dom str) (name str) (st RunState)) -> RunState !io
+  (let* ((p (at st 0)) (ss (at st 1)) (ps (at st 2)) (f (at st 3)) (seen (at st 4))
+         (prev (if (has seen name) (get seen name) 0))
+         (seen2 (put seen name (fx+ prev 1))))
+    (if (fx> prev 0)
+      (progn
+        (say-line! (cat "[FAIL] test-ml-" dom "/" name " (duplicate job result)"))
+        (vec p ss ps (fx+ f 1) seen2))
+      (vec p ss ps f seen2))))
+
+;; Verify every planned job in jobs has exact count 1 in RunState's seen-map; fail closed on any drop (H3).
+(def- check-planned-results! ((dom str) (jobs (list JobSpec)) (st RunState)) -> RunState !io
+  (if (null jobs)
+    st
+    (let* ((nm (at (car jobs) 0))
+           (seen (at st 4))
+           (cnt (if (has seen nm) (get seen nm) 0)))
+      (if (fx= cnt 1)
+        (check-planned-results! dom (cdr jobs) st)
+        (let ((msg (if (fx= cnt 0) "missing job result" (cat "expected 1 result, got " (str cnt)))))
+          (say-line! (cat "[FAIL] test-ml-" dom "/" nm " (" msg ")"))
+          (check-planned-results!
+            dom (cdr jobs)
+            (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) seen)))))))
+
+;; Report a single finished job immediately (flushed), clean up its temp logs, and return updated RunState.
+(def- report-one! ((dom str) (r JobResult) (st0 RunState)) -> RunState (!io !fs !try)
+  (let* ((name (at r 0))
+         (rc (at r 1))
+         (outp (at r 2))
+         (errp (at r 3))
+         (out-sz (at r 4))
+         (err-sz (at r 5))
+         (ms (at r 6))
+         (note (at r 7))
+         (st (record-seen! dom name st0))
+         (p (at st 0)) (ss (at st 1)) (ps (at st 2)) (f (at st 3)) (seen (at st 4))
+         (need-e2e (equal name "alien_serve_e2e_test"))
+         (sc1 (if (fx= rc 0) (scan-log-file! outp out-sz need-e2e (empty-scan-acc)) (empty-scan-acc)))
+         (sc (if (fx= rc 0) (scan-log-file! errp err-sz nil sc1) sc1))
+         (log-err (at sc 7))
+         (mk-err (cond
+                   ((and (fx= rc 0) log-err) "missing or unreadable job log")
+                   ((and (fx= rc 0) need-e2e (not (and (at sc 5) (equal (at sc 6) "0"))))
+                    "missing ALIEN_SERVE_E2E_PASSED followed by final 0")
+                   (t ""))))
+    (cond
+      ((or (not (fx= rc 0)) (fx> (len mk-err) 0))
+       (progn
+         (if (fx> (len mk-err) 0)
+           (say-line! (cat "[FAIL] test-ml-" dom "/" name " (rc=0, " mk-err ", " (str ms) " ms)"))
+           (say-line! (cat "[FAIL] test-ml-" dom "/" name " (rc=" (str rc) ", " (str ms) " ms)")))
+         (if (fx> (len note) 0) (say-line! (s/rstrip-nl note)) nil)
+         (print-log-tail! "stdout" outp out-sz)
+         (print-log-tail! "stderr" errp err-sz)
+         (finish-report! outp errp (vec p ss ps (fx+ f 1) seen))))
+      (t
+       (let ((suite-sk (at sc 0))
+             (first-ss (at sc 1))
+             (ss-st (at sc 2))
+             (sk-lines (reverse (at sc 3)))
+             (sk-total (at sc 4)))
+         (cond
+           (suite-sk
+            (say-line! (cat "[SKIP-SUITE] test-ml-" dom "/" name " (" (str ms) " ms)"))
+            (print-skip-lines sk-lines)
+            (if (and (not ss-st) (fx> (len first-ss) 0))
+              (say-line! (cat "  " first-ss))
+              nil)
+            (let ((shown (fx+ (len sk-lines) (if (and (not ss-st) (fx> (len first-ss) 0)) 1 0))))
+              (if (fx> sk-total shown)
+                (say-line! (cat "  ... (" (str (fx- sk-total shown)) " more skip lines omitted)"))
+                nil))
+            (finish-report! outp errp (vec p (fx+ ss 1) ps f seen)))
+           ((not (null sk-lines))
+            (say-line! (cat "[PASS-WITH-SKIPS] test-ml-" dom "/" name " (" (str ms) " ms)"))
+            (print-skip-lines sk-lines)
+            (if (fx> sk-total (len sk-lines))
+              (say-line! (cat "  ... (" (str (fx- sk-total (len sk-lines))) " more skip lines omitted)"))
+              nil)
+            (finish-report! outp errp (vec (fx+ p 1) ss (fx+ ps 1) f seen)))
+           (t
+            (say-line! (cat "[PASS] test-ml-" dom "/" name " (" (str ms) " ms)"))
+            (finish-report! outp errp (vec (fx+ p 1) ss ps f seen)))))))))
+
+;; Execute one job spec with stdout/stderr opened in append mode (L3) to per-job log files and return compact JobResult.
+(def- exec-one-job ((job JobSpec)) -> JobResult (!io !fs !fs-ro !exec !try)
+  (let* ((name (at job 0))
+         (argv (at job 1))
+         (env-pairs (at job 2))
+         (cwd (at job 3))
+         (outp (at job 5))
+         (errp (at job 6))
+         (_u1 (try-unlink! outp))
+         (_u2 (try-unlink! errp))
+         (redir-sh "exec >>\"$1\" 2>>\"$2\"; shift 2; exec \"$@\"")
+         (full-argv (append (list "/bin/sh" "-c" redir-sh "_" outp errp) argv))
+         (t0 (sys-time-ns))
+         (res (sh/exec-in-dir cwd env-pairs full-argv ""))
+         (t1 (sys-time-ns))
+         (ms (if (fx> t1 t0) (fx/ (fx- t1 t0) 1000000) 0))
+         (out-sz (safe-file-size outp))
+         (err-sz (safe-file-size errp))
+         (werr (at res 2))
+         (note (if (fx> (len werr) 4096) (sub werr 0 4096) werr)))
+    (vec name (at res 0) outp errp out-sz err-sz ms note)))
+
+;; Worker actor loop sending ('job-started self name) before exec so a crash between job-done and the
+;; next recv lets the collector re-dispatch the unstarted job to a remaining healthy worker (M1).
+(def- stream-worker-loop ((parent any)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((job (recv)))
+    (if (null job)
+      nil
+      (let* ((_st (send parent (vec 'job-started (self) (at job 0))))
+             (t0 (sys-time-ns))
+             (tr (xa-try (lambda () (exec-one-job job))))
+             (res (if (eq (at tr 0) 'ok)
+                    (at tr 1)
+                    (let* ((t1 (sys-time-ns))
+                           (ms (if (fx> t1 t0) (fx/ (fx- t1 t0) 1000000) 0))
+                           (outp (at job 5))
+                           (errp (at job 6)))
+                      (vec (at job 0) 1 outp errp (safe-file-size outp) (safe-file-size errp)
+                           ms (str (at tr 1)))))))
+        (send parent (vec 'job-done (self) res))
+        (stream-worker-loop parent)))))
+
+;; Spawn and monitor n streaming worker threads pointing back to parent.
+(def- spawn-workers ((parent any) (n i64) (acc (list any))) -> (list any) (!io !fs !fs-ro !exec !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((w (spawn stream-worker-loop (list parent))))
+      (monitor w)
+      (spawn-workers parent (fx- n 1) (cons w acc)))))
+
+;; Build a HAMT membership map tracking monitored worker PIDs whose DOWN notices are still pending.
+(def- init-live-workers ((ws (list any)) (acc (map any bool))) -> (map any bool)
+  (if (null ws) acc (init-live-workers (cdr ws) (put acc (car ws) t))))
+
+;; Remove one worker PID from the idle worker list.
+(def- remove-worker ((ws (list any)) (target any) (acc (list any))) -> (list any)
+  (cond
+    ((null ws) (reverse acc))
+    ((equal (car ws) target) (remove-worker (cdr ws) target acc))
+    (t (remove-worker (cdr ws) target (cons (car ws) acc)))))
+
+;; Send nil shutdown sentinels to all idle live workers once all jobs have finished.
+(def- shutdown-workers! ((ws (list any)) (live (map any bool))) -> i64 !actors
+  (if (null ws)
+    0
+    (progn
+      (if (has live (car ws)) (send (car ws) nil) nil)
+      (shutdown-workers! (cdr ws) live))))
+
+;; Dispatch queued jobs to any available idle live workers without printing [START] until job-started.
+;; Returns #(rem inflight active idle).
+(def- dispatch-idle! ((rem (list JobSpec)) (inflight i64) (active (map any (pair bool JobSpec)))
+                      (live (map any bool)) (idle (list any)))
+    -> (tuple (list JobSpec) i64 (map any (pair bool JobSpec)) (list any)) !actors
+  (cond
+    ((or (null rem) (null idle)) (vec rem inflight active idle))
+    ((not (has live (car idle)))
+     (dispatch-idle! rem inflight active live (cdr idle)))
+    (t
+     (let ((w (car idle)) (j (car rem)))
+       (send w j)
+       (dispatch-idle! (cdr rem) (fx+ inflight 1) (put active w (cons nil j)) live (cdr idle))))))
+
+;; Report unstarted remaining jobs as "not run" when no monitored workers remain alive (L3 + H3).
+(def- fail-rem-jobs! ((dom str) (rem (list JobSpec)) (reason any) (st0 RunState))
+    -> RunState (!io !fs !try)
+  (if (null rem)
+    st0
+    (let* ((j (car rem))
+           (st (record-seen! dom (at j 0) st0))
+           (p (at st 0)) (ss (at st 1)) (ps (at st 2)) (f (at st 3)) (seen (at st 4)))
+      (say-line! (cat "[FAIL] test-ml-" dom "/" (at j 0) " (not run: no workers left: " (str reason) ")"))
+      (try-unlink! (at j 5))
+      (try-unlink! (at j 6))
+      (fail-rem-jobs! dom (cdr rem) reason (vec p ss ps (fx+ f 1) seen)))))
+
+;; Receive start acks, completions, and monitored worker DOWN notices live until every job finishes and
+;; every worker exits. If a worker dies before acknowledging an assigned job (M1), re-queue that job onto
+;; a remaining live worker instead of reporting a spurious crash.
+(def- collect-stream! ((dom str) (rem (list JobSpec)) (inflight i64)
+                       (active (map any (pair bool JobSpec))) (live (map any bool))
+                       (idle (list any)) (stopping bool) (st RunState))
+    -> RunState (!io !fs !fs-ro !actors !try)
+  (cond
+    ((and (fx<= inflight 0) (null rem) (fx<= (map-len live) 0)) st)
+    ((and (fx<= inflight 0) (null rem) (not stopping))
+     (progn
+       (shutdown-workers! idle live)
+       (collect-stream! dom nil 0 active live nil t st)))
+    ((and (fx<= (map-len live) 0) (pairp rem))
+     (fail-rem-jobs! dom rem "all workers exited" st))
+    (t
+     (let ((ev (recv-match
+                 ((vec 'job-started w nm) :when (has live w) (vec 'started w nm))
+                 ((vec 'job-done w res) :when (has live w) (vec 'done w res))
+                 ((list 'down w reason) :when (has live w) (vec 'down w reason)))))
+       (cond
+         ((eq (at ev 0) 'started)
+          (let ((w (at ev 1)))
+            (if (and (has active w) (not (car (get active w))))
+              (let ((j (cdr (get active w))))
+                (say-line! (cat "[START] test-ml-" dom "/" (at j 0)))
+                (collect-stream! dom rem inflight (put active w (cons t j)) live idle stopping st))
+              (collect-stream! dom rem inflight active live idle stopping st))))
+         ((eq (at ev 0) 'done)
+          (let* ((w (at ev 1))
+                 (res (at ev 2))
+                 (had (has active w))
+                 (active1 (if had (del active w) active))
+                 (inf1 (if had (fx- inflight 1) inflight))
+                 (st2 (report-one! dom res st))
+                 (d (dispatch-idle! rem inf1 active1 live (cons w idle))))
+            (collect-stream! dom (at d 0) (at d 1) (at d 2) live (at d 3) stopping st2)))
+         (t
+          (let* ((w (at ev 1))
+                 (reason (at ev 2))
+                 (live1 (del live w))
+                 (idle1 (remove-worker idle w nil)))
+            (if (not (has active w))
+              (collect-stream! dom rem inflight active live1 idle1 stopping st)
+              (let* ((ent (get active w))
+                     (started (car ent))
+                     (j (cdr ent))
+                     (active1 (del active w))
+                     (inf1 (fx- inflight 1)))
+                (if (not started)
+                  (if (fx> (map-len live1) 0)
+                    (let ((d (dispatch-idle! (cons j rem) inf1 active1 live1 idle1)))
+                      (collect-stream! dom (at d 0) (at d 1) (at d 2) live1 (at d 3) stopping st))
+                    (fail-rem-jobs! dom (cons j rem) reason st))
+                  (let* ((outp (at j 5))
+                         (errp (at j 6))
+                         (res (vec (at j 0) 1 outp errp (safe-file-size outp) (safe-file-size errp) 0
+                                   (cat "run-ml-domain-tests: worker crashed: " (str reason))))
+                         (st2 (report-one! dom res st)))
+                    (if (and (fx<= (map-len live1) 0) (pairp rem))
+                      (fail-rem-jobs! dom rem reason st2)
+                      (let ((d (dispatch-idle! rem inf1 active1 live1 idle1)))
+                        (collect-stream! dom (at d 0) (at d 1) (at d 2) live1 (at d 3) stopping st2))))))))))))))
+
+;; Run jobs with up to max(1, width) monitored concurrent workers, streaming [START] and result lines live,
+;; and fail closed if any planned job has missing or duplicate results (H3).
+(def- run-jobs-streaming! ((dom str) (width i64) (jobs (list JobSpec)) (st RunState))
+    -> RunState (!io !fs !fs-ro !exec !actors !try)
+  (if (null jobs)
+    st
+    (let* ((n (len jobs))
+           (w0 (if (fx< width 1) 1 width))
+           (nw (if (fx< w0 n) w0 n))
+           (ws (spawn-workers (self) nw nil))
+           (live (init-live-workers ws (map)))
+           (d (dispatch-idle! jobs 0 (map) live ws))
+           (st2 (collect-stream! dom (at d 0) (at d 1) (at d 2) live (at d 3) nil st)))
+      (check-planned-results! dom jobs st2))))
+
+;; Build a synthetic 5-job (4 parallel + 1 solo, 1 failure) plan for live Makefile recipe verification.
+(def- selftest-fail-plan ((repo str) (abs-tmp str)) -> (tuple i64 (list JobSpec) (list JobSpec)) !fs
+  (let ((wrap (lambda ((cmd str)) -> (list str)
+                (list "/bin/sh" "-c" (close-extra-fds-sh) "_" "/bin/sh" "-c" cmd))))
+    (vec 0
+         (list
+           (make-job repo abs-tmp 0 "st_par_1" (wrap "echo ok_1") nil nil)
+           (make-job repo abs-tmp 1 "st_par_2" (wrap "echo 'LispError: FAIL: selftest_par_fail' >&2; exit 1") nil nil)
+           (make-job repo abs-tmp 2 "st_par_3" (wrap "echo ok_3") nil nil)
+           (make-job repo abs-tmp 3 "st_par_4" (wrap "echo ok_4") nil nil))
+         (list
+           (make-job repo abs-tmp 4 "st_solo_1" (wrap "echo ok_solo") nil nil)))))
+
+;; Build the exact domain execution plan #(runner-skips parallel-jobs solo-jobs) shared by run and --list-jobs.
+(def- build-domain-plan ((repo str) (dom str) (dar bool) (cbr str) (cc str)
+                         (cci str) (rtd str) (mk-argv (list str)) (abs-tmp str))
+    -> (tuple i64 (list JobSpec) (list JobSpec)) (!io !fs)
+  (if (equal dom "selftest-fail")
+    (selftest-fail-plan repo abs-tmp)
+    (let* ((tlim nil)
+           (sj (cond
+                 ((equal dom "serve") (serve-jobs repo abs-tmp dar cbr cc cci rtd mk-argv tlim))
+                 ((equal dom "train") (train-jobs repo abs-tmp mk-argv tlim))
+                 (t (vulkan-jobs repo abs-tmp dar cbr cc cci rtd tlim))))
+           (solo (if (equal dom "serve") (serve-solo-jobs repo abs-tmp tlim) nil)))
+      (vec (car sj) (cdr sj) solo))))
+
+;; Format an argv list bijectively as `<argc> <len0>:<arg0> <len1>:<arg1> ...` so splitting or merging
+;; any argument cannot produce the same JOB line (H2).
+(def- fmt-argv-tokens ((av (list str)) (acc (list str))) -> str
+  (if (null av)
+    (string-join (reverse acc) " ")
+    (let ((a (car av)))
+      (fmt-argv-tokens (cdr av) (cons (cat (str (len a)) ":" a) acc)))))
+
+;; Print each scheduled job in plan as `JOB <pool> <name> <argc> <len>:<arg> ...` for fail-closed checks (H2).
+(def- print-plan-jobs! ((pool str) (jobs (list JobSpec))) -> i64 !io
+  (if (null jobs)
+    0
+    (let* ((j (car jobs))
+           (av (at j 1)))
+      (say-line! (cat "JOB " pool " " (at j 0) " " (str (len av)) " " (fmt-argv-tokens av nil)))
+      (print-plan-jobs! pool (cdr jobs)))))
+
+;; Substitute fast synthetic commands for real JobSpecs in CI-guard dryrun mode (`pass` or `fail:<name>`),
+;; keeping pool, name, log paths, and monitored streaming execution intact (H1).
+(def- stub-jobs-for-dryrun ((jobs (list JobSpec)) (fail-name str) (matched bool) (acc (list JobSpec)))
+    -> (pair bool (list JobSpec))
+  (if (null jobs)
+    (cons matched (reverse acc))
+    (let* ((j (car jobs))
+           (nm (at j 0))
+           (is-fail (and (fx> (len fail-name) 0) (equal nm fail-name)))
+           (cmd (cond
+                  (is-fail "echo 'LispError: FAIL: dryrun_planted_fail' >&2; exit 1")
+                  ((equal nm "alien_serve_e2e_test") "printf 'ALIEN_SERVE_E2E_PASSED\\n0\\n'")
+                  (t "echo dryrun_ok")))
+           (av (list "/bin/sh" "-c" cmd))
+           (j2 (vec nm av (at j 2) (at j 3) (at j 4) (at j 5) (at j 6))))
+      (stub-jobs-for-dryrun (cdr jobs) fail-name (or matched is-fail) (cons j2 acc)))))
+
+;; Execute (or list when list-only) all jobs for dom inside an existing absolute temp root.
+;; Passes tlim=nil so checks keep their own internal timeouts (matching the original serial Makefile and
+;; CI's 60m job limit) and remain in the runner's process group.
+(def- run-domain-in ((repo str) (dom str) (width i64) (dar bool) (cbr str) (cc str)
+                     (cci str) (rtd str) (mk-argv (list str)) (tmp-root str) (list-only bool)
+                     (dry-mode str))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((abs-tmp (abs-dir tmp-root))
+         (plan (build-domain-plan repo dom dar cbr cc cci rtd mk-argv abs-tmp))
+         (rsk (at plan 0))
+         (jobs (at plan 1))
+         (solo (at plan 2)))
+    (if list-only
+      (progn
+        (say-line! (cat "SKIP " (str rsk)))
+        (print-plan-jobs! "par" jobs)
+        (print-plan-jobs! "solo" solo)
+        0)
+      (let* ((dry-p (fx> (len dry-mode) 0))
+             (fail-nm (if (s/starts-with dry-mode "fail:") (sub dry-mode 5 (len dry-mode)) ""))
+             (bad-dry (and dry-p (not (equal dry-mode "pass")) (fx= (len fail-nm) 0)))
+             (_pj (if (and dry-p (not bad-dry))
+                    (progn (say-line! (cat "SKIP " (str rsk)))
+                           (print-plan-jobs! "par" jobs)
+                           (print-plan-jobs! "solo" solo)
+                           0)
+                    0))
+             (sp (if dry-p (stub-jobs-for-dryrun jobs fail-nm nil nil) (cons nil jobs)))
+             (ss (if dry-p (stub-jobs-for-dryrun solo fail-nm (car sp) nil) (cons nil solo)))
+             (run-par (cdr sp))
+             (run-solo (cdr ss)))
+        (cond
+          (bad-dry
+           (print-err (cat "[FAIL] test-ml-" dom ": invalid ALIEN_ML_DOMAIN_DRYRUN_MODE: " dry-mode))
+           2)
+          ((and (fx> (len fail-nm) 0) (not (car ss)))
+           (print-err (cat "[FAIL] test-ml-" dom ": dryrun fail target not in plan: " fail-nm))
+           2)
+          (t
+           (let* ((t0 (sys-time-ns))
+                  (all-planned (append jobs solo))
+                  (tot-jobs (len all-planned))
+                  (_h (say-line! (cat "=== Running " (str tot-jobs) " test-ml-" dom
+                                      " jobs (jobs=" (str width)
+                                      (if (null run-solo) "" (cat ", " (str (len run-solo)) " solo"))
+                                      ") ===")))
+                  (st1 (run-jobs-streaming! dom width run-par (empty-run-state)))
+                  (st2 (run-jobs-streaming! dom 1 run-solo st1))
+                  (st (check-planned-results! dom all-planned st2))
+                  (passed (at st 0))
+                  (suite-sk (at st 1))
+                  (part-sk (at st 2))
+                  (failed (at st 3))
+                  (tot-sk (fx+ rsk suite-sk))
+                  (any-sk (fx> (fx+ tot-sk part-sk) 0))
+                  (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+             (if (and (fx= failed 0) any-sk)
+               (say-line! (cat "=== test-ml-" dom " summary: PASSED-WITH-SKIPS (" (str passed) " passed, "
+                               (str tot-sk) " skipped, " (str part-sk) " with-skips, 0 failed, "
+                               (str ms) " ms) ==="))
+               (say-line! (cat "=== test-ml-" dom " summary: " (str passed) " passed, "
+                               (str tot-sk) " skipped, " (str failed) " failed (" (str ms) " ms) ===")))
+             (cond
+               (dry-p
+                (if (and (fx= failed 0) (fx= (fx+ passed suite-sk) tot-jobs) (fx> tot-jobs 0))
+                  (progn (say-line! (cat "DRYRUN-OK " dom " " (str tot-jobs))) 86)
+                  1))
+               ((and (fx= failed 0) (fx= (fx+ passed suite-sk) tot-jobs) (fx> (fx+ passed suite-sk) 0)) 0)
+               (t 1)))))))))
+
+;; Validate preconditions, pre-build train cpu-leaves with full error reporting, and run (or list) dom.
+(def- run-domain ((repo str) (dom str) (width i64) (dar bool) (cbr str) (cc str)
+                  (cci str) (rtd str) (mk str) (trd str) (list-only bool))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (and (or (equal dom "serve") (equal dom "vulkan")) (equal cbr "err"))
+    (progn (print-err (cat "[FAIL] test-ml-" dom ": invalid CC: " cci)) 1)
+    (let ((mk-res (if (or (equal dom "vulkan") (equal dom "selftest-fail"))
+                    (cons 'ok (list "make"))
+                    (parse-make-argv mk)))
+          (dry-mode (or (sh/getenv "ALIEN_ML_DOMAIN_DRYRUN_MODE") "")))
+      (if (not (eq (car mk-res) 'ok))
+        (progn (print-err (cat "[FAIL] test-ml-" dom ": " (str (cdr mk-res)))) 2)
+        (let* ((mk-argv (cdr mk-res))
+               (pre (if (and (not list-only) (fx= (len dry-mode) 0) (equal dom "train"))
+                      (sh/exec-in-dir repo nil (append mk-argv (list "-C" "ext/ml" "cpu-leaves")) "")
+                      (vec 0 "" ""))))
+          (cond
+            ((not (fx= (at pre 0) 0))
+             (progn
+               (print-err (cat "[FAIL] test-ml-train: ext/ml cpu-leaves pre-build exited " (str (at pre 0))))
+               (let ((detail (s/rstrip-nl (cat (at pre 1) "\n" (at pre 2)))))
+                 (if (fx> (len detail) 0) (print-err detail) nil))
+               1))
+            ((fx> (len trd) 0)
+             (run-domain-in repo dom width dar cbr cc cci rtd mk-argv trd list-only dry-mode))
+            (t
+             (sh/with-temp-dir (cat "ml_" dom "_par")
+               (lambda (tmp-root)
+                 (run-domain-in repo dom width dar cbr cc cci rtd mk-argv tmp-root list-only dry-mode))))))))))
+
+;; Deliberately crashing worker (crashes mid-job after job-started) used by --self-test (H3 + L3).
+(def- crash-worker-loop ((parent any)) -> bool !actors
+  (let ((j (recv)))
+    (send parent (vec 'job-started (self) (at j 0)))
+    (error "simulated_worker_crash")))
+
+;; Worker that finishes one job cleanly and exits immediately without reading a second job (M1).
+(def- die-after-one-worker-loop ((parent any)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((j (recv)))
+    (if (null j)
+      nil
+      (let* ((_st (send parent (vec 'job-started (self) (at j 0))))
+             (res (exec-one-job j)))
+        (send parent (vec 'job-done (self) res))
+        (error "simulated_post_done_exit")))))
+
+;; Built-in self-test verifying file-backed >70 MiB streaming (H2), post-job-done worker death re-dispatch
+;; (M1), mid-job crash + unstarted "not run" reporting (H3/L3), width=0 clamp (L5), stderr preservation,
+;; parallel & solo failure propagation, stderr [SKIP-SUITE], PASSED_WITH_SKIPS, and e2e marker + 0.
+(def- run-self-test! () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "ml_domain_self_test"
+    (lambda (td)
+      (let* ((repo (or (sh/cwd) "."))
+             (abs-td (abs-dir td))
+             (wrap (lambda ((cmd str)) -> (list str)
+                     (list "/bin/sh" "-c" (close-extra-fds-sh) "_" "/bin/sh" "-c" cmd)))
+             (j-fail-par (make-job repo abs-td 0 "fake_par_fail"
+                                   (wrap "echo 'LispError: FAIL: par_err_preserved' >&2; exit 1") nil nil))
+             (j-skip-err (make-job repo abs-td 1 "fake_stderr_skip"
+                                   (wrap "echo '[SKIP-SUITE] fake: missing tool' >&2; exit 0") nil nil))
+             (j-fail-solo (make-job repo abs-td 2 "fake_solo_fail"
+                                    (wrap "echo 'LispError: FAIL: solo_err_preserved' >&2; exit 1") nil nil))
+             (j-e2e-bad (make-job repo abs-td 3 "alien_serve_e2e_test"
+                                  (wrap "printf 'ALIEN_SERVE_E2E_PASSED\\n'") nil nil))
+             (j-e2e-ok (make-job repo abs-td 4 "alien_serve_e2e_test"
+                                 (wrap "printf 'ALIEN_SERVE_E2E_PASSED\\n0\\n'") nil nil))
+             (j-cr1 (make-job repo abs-td 5 "fake_crash_active" (wrap "echo unused") nil nil))
+             (j-cr2 (make-job repo abs-td 6 "fake_crash_queued" (wrap "echo unused") nil nil))
+             (j-big-ok (make-job repo abs-td 7 "fake_72m_pass"
+                                 (wrap "dd if=/dev/zero bs=1048576 count=72 2>/dev/null | tr '\\0' 'A'") nil nil))
+             (j-big-fail (make-job repo abs-td 8 "fake_72m_fail"
+                                   (wrap (cat "dd if=/dev/zero bs=1048576 count=68 2>/dev/null | tr '\\0' 'B'; "
+                                              "echo 'TAIL_OUT_72M'; "
+                                              "dd if=/dev/zero bs=1048576 count=4 2>/dev/null | tr '\\0' 'E' >&2; "
+                                              "echo 'TAIL_ERR_72M' >&2; exit 7"))
+                                   nil nil))
+             (j-m1a (make-job repo abs-td 9 "fake_m1_1" (wrap "echo m1_1") nil nil))
+             (j-m1b (make-job repo abs-td 10 "fake_m1_2" (wrap "sleep 0.15; echo m1_2") nil nil))
+             (j-m1c (make-job repo abs-td 11 "fake_m1_3" (wrap "echo m1_3") nil nil))
+             (j-w0 (make-job repo abs-td 12 "fake_w0" (wrap "echo w0_ok") nil nil))
+             (j-long-sk
+               (make-job repo abs-td 13 "fake_5k_skip_suite"
+                         (wrap (cat "printf '%300s[SKIP-SUITE] long_reason ' ''; "
+                                    "dd if=/dev/zero bs=5000 count=1 2>/dev/null | tr '\\0' 'x'; printf '\\n'"))
+                         nil nil))
+             (j-257-sk
+               (make-job repo abs-td 14 "fake_257_skips"
+                         (wrap (cat "i=1; while [ \"$i\" -le 257 ]; do echo \"[SKIP] item_$i\"; i=$((i + 1)); done; "
+                                    "echo '[SKIP-SUITE] late_suite_reason'"))
+                         nil nil))
+             (j-long-nonban
+               (make-job repo abs-td 15 "fake_long_nonban"
+                         (wrap (cat "dd if=/dev/zero bs=238 count=1 2>/dev/null | tr '\\0' 'A'; "
+                                    "printf '_PASSED_WITH_SKIPS_MORE\\n'"))
+                         nil nil))
+             (j-miss-log (make-job repo abs-td 16 "fake_missing_log"
+                                   (wrap "echo ok") nil nil))
+             (r-fail (exec-one-job j-fail-par))
+             (r-fail-err (if (fx> (at r-fail 5) 0) (read-file (at r-fail 3)) ""))
+             (miss-sz (safe-file-size (sh/path-join abs-td "no_such_log.out")))
+             (st-par (run-jobs-streaming! "selftest" 2 (list j-fail-par j-skip-err) (empty-run-state)))
+             (st-solo (run-jobs-streaming! "selftest" 1 (list j-fail-solo) (empty-run-state)))
+             (st-e2e-bad (run-jobs-streaming! "selftest" 1 (list j-e2e-bad) (empty-run-state)))
+             (st-e2e-ok (run-jobs-streaming! "selftest" 1 (list j-e2e-ok) (empty-run-state)))
+             (st-big-ok (run-jobs-streaming! "selftest" 1 (list j-big-ok) (empty-run-state)))
+             (st-big-fail (run-jobs-streaming! "selftest" 1 (list j-big-fail) (empty-run-state)))
+             (st-w0 (run-jobs-streaming! "selftest" 0 (list j-w0) (empty-run-state)))
+             (st-lsk (run-jobs-streaming! "selftest" 1 (list j-long-sk) (empty-run-state)))
+             (st-257 (run-jobs-streaming! "selftest" 1 (list j-257-sk) (empty-run-state)))
+             (st-nonban (run-jobs-streaming! "selftest" 1 (list j-long-nonban) (empty-run-state)))
+             (st-mlog (report-one! "selftest"
+                                   (vec "fake_missing_log" 0 (at j-miss-log 5) (at j-miss-log 6) 0 0 1 "")
+                                   (empty-run-state)))
+             (st-drop (check-planned-results! "selftest" (list j-w0 j-miss-log)
+                                              (vec 1 0 0 0 (put (map) "fake_w0" 1))))
+             (cw (spawn crash-worker-loop (list (self))))
+             (_mon (monitor cw))
+             (clive (put (map) cw t))
+             (cd (dispatch-idle! (list j-cr1 j-cr2) 0 (map) clive (list cw)))
+             (st-crash (collect-stream! "selftest" (at cd 0) (at cd 1) (at cd 2) clive (at cd 3)
+                                        nil (empty-run-state)))
+             (dw (spawn die-after-one-worker-loop (list (self))))
+             (hw (spawn stream-worker-loop (list (self))))
+             (_md (monitor dw))
+             (_mh (monitor hw))
+             (m1live (put (put (map) dw t) hw t))
+             (m1d (dispatch-idle! (list j-m1a j-m1b j-m1c) 0 (map) m1live (list dw hw)))
+             (st-m1 (collect-stream! "selftest" (at m1d 0) (at m1d 1) (at m1d 2) m1live (at m1d 3)
+                                     nil (empty-run-state)))
+             (ok (and (fx= (at r-fail 1) 1)
+                      (fx= miss-sz 0)
+                      (s/contains r-fail-err "LispError: FAIL: par_err_preserved")
+                      (fx= (at st-par 0) 0) (fx= (at st-par 1) 1) (fx= (at st-par 3) 1)
+                      (fx= (at st-solo 3) 1)
+                      (fx= (at st-e2e-bad 3) 1)
+                      (fx= (at st-e2e-ok 0) 1) (fx= (at st-e2e-ok 3) 0)
+                      (fx= (at st-big-ok 0) 1) (fx= (at st-big-ok 3) 0)
+                      (fx= (at st-big-fail 0) 0) (fx= (at st-big-fail 3) 1)
+                      (fx= (at st-w0 0) 1) (fx= (at st-w0 3) 0)
+                      (fx= (at st-lsk 0) 0) (fx= (at st-lsk 1) 1) (fx= (at st-lsk 3) 0)
+                      (fx= (at st-257 0) 0) (fx= (at st-257 1) 1) (fx= (at st-257 3) 0)
+                      (fx= (at st-nonban 0) 1) (fx= (at st-nonban 2) 0) (fx= (at st-nonban 3) 0)
+                      (fx= (at st-mlog 0) 0) (fx= (at st-mlog 3) 1)
+                      (fx= (at st-drop 3) 1)
+                      (fx= (at st-crash 0) 0) (fx= (at st-crash 3) 2)
+                      (fx= (at st-m1 0) 3) (fx= (at st-m1 3) 0)
+                      (not (passed-with-skips-banner-p "error mentioning PASSED_WITH_SKIPS in prose"))
+                      (passed-with-skips-banner-p "ML_SERVE_BENCH_FSM_STRUCTURED_PASSED_WITH_SKIPS (2)"))))
+        (if ok
+          (progn (say-line! "RUN_ML_DOMAIN_TESTS_SELF_TEST_OK") 0)
+          (progn (print-err "RUN_ML_DOMAIN_TESTS_SELF_TEST_FAIL") 1))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((p (parse-args (cdr (sys-argv)) "" 0 nil "0" "cc" "" "ext/ml/build" "make" "" nil nil))
+         (kind (at p 0)))
+    (cond
+      ((eq kind 'help) (say-line! (usage-str)) 0)
+      ((eq kind 'self-test) (run-self-test!))
+      ((not (eq kind 'ok)) (print-err (usage-str)) 2)
+      (t
+       (let ((repo (or (sh/cwd) ".")))
+         (run-domain repo (at p 1) (eff-width (at p 2)) (at p 3)
+                     (at p 4) (at p 5) (at p 6) (at p 7) (at p 8) (at p 9) (at p 10)))))))

@@ -30,6 +30,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   evaluator runs the three builtins and charges their capabilities, and `alien-mvc` reserves their names. A new audit
   compares the verifier's closure, arity, ACR and AArch64 return-value tables with the compiler's own table functions,
   so a builtin missing from one of them fails `irv_regress_test.aln`.
+- Parallelized `make test-ml-serve`, `make test-ml-train`, and `make test-ml-vulkan` via the Pure-Alien streaming
+  runner `tests/ml/runners/run_ml_domain_tests.aln` (configurable with `ML_DOMAIN_TEST_JOBS=1..16`, default `4`),
+  isolating timing-sensitive serve checks solo and preserving process-group cleanup and fail-closed CI coverage checks.
 - TouchKit C11 parity tests find Clang on `PATH` or use an explicit `CLANG` path. The flat-JSON harness is now
   Clang-only; the prior `gcc` fallback was dropped. Invalid overrides fail instead of skipping. The Alien drivers
   link the production iOS parsers without generating C source files, pin all four parser signatures and compare
