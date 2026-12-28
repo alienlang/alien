@@ -343,7 +343,8 @@
                                        "missing")))
       (print (cat "hostController property " (if (is hc "AMUIKitViewController") "set" "missing")))
       (replace-and-clear self dc "window" "setWindow:" "UIWindow")
-      (replace-and-clear self dc "hostController" "setHostController:" "AMUIKitViewController")
+      (replace-and-clear self dc "hostController" "setHostController:"
+        (if (case-p "no-host-class") "NSObject" "AMUIKitViewController"))
       (drop self) (on-pop pool-2))
     (print (cat "leaked " (str (- (g d 8) (- before 1)))))
     3))

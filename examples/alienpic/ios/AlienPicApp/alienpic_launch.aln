@@ -36,9 +36,9 @@
   ;; Builds the window and host controller, registers SwiftUI/DB bridges, loads the module and shows the window.
   (def- launch-inner ((self int) (use-aot bool) (aot int)) -> i64 !ffi
     (let* ((bridge (o/linked-cls "AlienPicNativeBridge"))
-           (window (bounds-window))
            (controller (o/msg-4 (o/alloc "AMUIKitViewController")
-                         "initWithProfile:policyMask:slabConfig:" 2 37 (s-slab 0) 0)))
+                         "initWithProfile:policyMask:slabConfig:" 2 37 (s-slab 0) 0))
+           (window (bounds-window)))
       (o/set-ref! self "window" window)
       (o/set-ref! self "hostController" controller)
       (o/release window)
