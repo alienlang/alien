@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Large native libraries compile in 6% to 17% less memory:** for an object with 1,024 or more functions, the compiler now
+  collects its heap once between optimization and code generation, when little of it is live. Before, the heap could fill
+  up just before exit, and the copying collection then held two large heaps at once, about 100 MiB more. On one worker, the
+  full AArch64 media library peaks at 576 MiB instead of 646 MiB, its decoder at 309 instead of 371 MiB, and the x86-64
+  mobile database core at 592 instead of 629 MiB. The objects are byte-identical, and builds aren't slower. The largest
+  AArch64 objects that aren't libraries (from 2,048 definitions, or 4,096 at `-O2`) usually compile in fused parallel
+  chunks. That path doesn't collect here, and neither do Wasm32 objects, ELF executables or the native Windows compiler.
 - The `make verify` wiring check temporarily accepts either of two complete sets of Make cache macros, so a follow-up can replace them and narrow it back.
   It now also refuses a pinned macro that is conditional, uses `?=`, `+=` or `override`, or has the `CACHE_OS_SH` body of the other system.
 - **`--opt-notes` accepts Apple clang 21 / `ld-27106.1` (Xcode 27.2, [#57](https://github.com/alienlang/alien/issues/57)):** With no inputs this linker
