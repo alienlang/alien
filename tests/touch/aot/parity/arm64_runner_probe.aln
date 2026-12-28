@@ -1,0 +1,2 @@
+;; Probe the static C startup ABI and ARM64 execution without touching the Touch engine.
+(def main () -> i64 0)
