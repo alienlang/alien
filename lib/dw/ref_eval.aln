@@ -397,10 +397,34 @@
                 (rest-vals (cdr (cdr vals))))
            (dw-eval-setop-tree (cdr work) (cons (dw-exec-setop-rows op lrs rrs) rest-vals) eval-leaf))))))
 
-  ;; Window evaluation over general row lists (supports multi-col PARTITION BY, ORDER BY, frames, peer ranks, LAG/LEAD).
-  (def- row-part-key-lp ((r (pvec s/DwVal)) (pcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
-      (row-part-key-lp r pcs (fx+ i 1) n (cons (cat (if (fx> i 0) "\x1f" "") (val-canon-key (pvec-ref r (pvec-ref pcs i)))) acc))))
+  ;; ---------------------------------------------------------------------------
+  ;; Window evaluation over general row lists (supports multi-col PARTITION BY, ORDER BY, frames, peer ranks, LAG/LEAD)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kind of a value: 0 NULL, 1 bool, 2 integer, 3 float, 4 Dec64, 5 string, 6 bytes.
+  (def- val-kind ((v s/DwVal)) -> i64
+    (match v
+      (s/DwValNull 0) ((s/DwValBool _) 1) ((s/DwValI32 _) 2) ((s/DwValI64 _) 2)
+      ((s/DwValF32 _) 3) ((s/DwValF64 _) 3) ((s/DwValDec64 _ _) 4) ((s/DwValStr _) 5) (_ 6)))
+
+  ;; True iff a and b have equal canonical keys. Within one kind that is equality of values (Dec64 values compare exactly
+  ;; at any two scales), so only mixed kinds need the key strings.
+  (def- same-key-p ((a s/DwVal) (b s/DwVal)) -> bool
+    (if (fx= (val-kind a) (val-kind b)) (fx= (s/dw-val-cmp a b) 0) (equal (val-canon-key a) (val-canon-key b))))
+
+  ;; Length of the leading run of sorted rows rs in the partition of row a, plus k. Rows share a partition when their
+  ;; canonical keys are equal on pcs[i..np).
+  (def- part-run ((a (pvec s/DwVal)) (rs (list (pvec s/DwVal))) (pcs (pvec i64)) (i i64) (np i64) (k i64)) -> i64
+    (cond
+      ((null rs) k)
+      ((fx>= i np) (part-run a (cdr rs) pcs 0 np (fx+ k 1)))
+      (t
+       (let ((c (pvec-ref pcs i)))
+         (if (same-key-p (pvec-ref a c) (pvec-ref (car rs) c)) (part-run a rs pcs (fx+ i 1) np k) k)))))
+
+  ;; Drop the first k rows of rs (all of them when k exceeds the length).
+  (def- drop-rows ((rs (list (pvec s/DwVal))) (k i64)) -> (list (pvec s/DwVal))
+    (if (or (fx<= k 0) (null rs)) rs (drop-rows (cdr rs) (fx- k 1))))
 
   (def- build-win-sort-keys ((pcs (pvec i64)) (oks (pvec p/DwSortKey)) (i i64) (np i64) (j i64) (no i64)
                              (acc (pvec p/DwSortKey))) -> (pvec p/DwSortKey)
@@ -409,22 +433,146 @@
       ((fx< j no) (build-win-sort-keys pcs oks i np (fx+ j 1) no (pvec-push acc (pvec-ref oks j))))
       (t acc)))
 
-  ;; Exact value-order peer comparison matching sort order (handles I64 2^53 == F64 2^53.0 and NULL == NULL!).
-  (def- rows-peer-eq-p ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (oks (pvec p/DwSortKey)) (i i64) (n i64)) -> bool
+  ;; Compare rows a and b on keys[i..n) in sort order (I64 2^53 == F64 2^53.0, and NULL == NULL).
+  (def- cmp-rows ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (keys (pvec p/DwSortKey)) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let* ((sk (pvec-ref keys i)) (ci (p/dwsortkey-col sk)) (va (pvec-ref a ci)) (vb (pvec-ref b ci))
+             (na (s/dw-val-null-p va)) (nb (s/dw-val-null-p vb))
+             (c (cond
+                  ((and na nb) 0)
+                  ((or na nb) (if (eq na (p/dwsortkey-nulls-first sk)) -1 1))
+                  ((p/dwsortkey-desc sk) (fx- 0 (s/dw-val-cmp va vb)))
+                  (t (s/dw-val-cmp va vb)))))
+        (if (fx= c 0) (cmp-rows a b keys (fx+ i 1) n) c))))
+
+  ;; Kind shared by all non-NULL values of column col (0 when all are NULL), or -1 when kinds or Dec64 scales differ.
+  (def- col-kind ((rs (list (pvec s/DwVal))) (col i64) (kd i64) (sc i64)) -> i64
+    (if (null rs) kd
+      (let* ((v (pvec-ref (car rs) col)) (k (val-kind v)) (vsc (match v ((s/DwValDec64 _ x) x) (_ 0))))
+        (cond
+          ((fx= k 0) (col-kind (cdr rs) col kd sc))
+          ((or (fx= kd 0) (and (fx= k kd) (fx= vsc sc))) (col-kind (cdr rs) col k vsc))
+          (t -1)))))
+
+  ;; True iff the non-NULL values of column col have more than one kind or Dec64 scale.
+  (def- kinds-mixed-p ((rs (list (pvec s/DwVal))) (col i64)) -> bool (fx< (col-kind rs col 0 0) 0))
+
+  ;; Map a float to a fixnum that never decreases as the float grows in the canonical total order.
+  (def- f64-sort-code ((x f64)) -> i64
+    (let* ((pr (s/dw-f64-canon-bits x)) (hi (cdr pr))
+           (m (fxor (fxshl (fxand hi 2147483647) 29) (fxshr (car pr) 3))))
+      (if (fx>= hi 2147483648) (fx- -1 m) m)))
+
+  ;; Map a string to its first seven bytes and, in the low 4 bits, its length capped at 8 (a cut string ends in 8).
+  (def- str-sort-code ((x str)) -> i64
+    (let ((n (len x))) (fxor (fxshl (s/dw-str-prefix7 x) 4) (if (fx< n 8) n 8))))
+
+  ;; Fixnum that never decreases in the order of non-NULL values of one kind.
+  (def- val-sort-code ((v s/DwVal)) -> i64
+    (match v
+      ((s/DwValI64 x) x) ((s/DwValI32 x) x) ((s/DwValDec64 m _) m)
+      ((s/DwValF64 x) (f64-sort-code x)) ((s/DwValF32 x) (f64-sort-code x))
+      ((s/DwValStr x) (str-sort-code x)) ((s/DwValBytes x) (str-sort-code x))
+      ((s/DwValBool x) (if x 1 0)) (_ 0)))
+
+  ;; Store the codes of sort key sk at codes[at-i], codes[at-i + step], and so on, NULLs at the fixnum bounds. Then store
+  ;; at codes[flag] whether equal codes may hide different values (tie = 1), or -1 when the values differ in kind or Dec64
+  ;; scale. kd and sc are the kind and scale seen so far (kind 0: only NULLs).
+  (def- fill-sort-codes ((rs (list (pvec s/DwVal))) (sk p/DwSortKey) (kd i64) (sc i64) (at-i i64) (step i64) (flag i64) (tie i64)
+                         (codes !i64-vec)) -> !i64-vec
+    (if (null rs)
+      (i64-vec-set codes flag (if (fx= kd 3) 1 tie))
+      (let* ((v (pvec-ref (car rs) (p/dwsortkey-col sk)))
+             (k (val-kind v))
+             (vsc (match v ((s/DwValDec64 _ x) x) (_ 0))))
+        (cond
+          ((fx= k 0)
+           (fill-sort-codes (cdr rs) sk kd sc (fx+ at-i step) step flag tie
+                            (i64-vec-set codes at-i (if (p/dwsortkey-nulls-first sk) -1152921504606846976 1152921504606846975))))
+          ((and (not (fx= kd 0)) (or (not (fx= k kd)) (not (fx= vsc sc)))) (i64-vec-set codes flag -1))
+          (t
+           (let* ((x (val-sort-code v))
+                  (c (if (p/dwsortkey-desc sk) (fx- -1 x) x))
+                  (lossy (if (fx>= k 5) (fx= (fxand x 15) 8) (or (fx= c -1152921504606846976) (fx= c 1152921504606846975)))))
+             (fill-sort-codes (cdr rs) sk k vsc (fx+ at-i step) step flag (if lossy 1 tie) (i64-vec-set codes at-i c))))))))
+
+  ;; Fill the codes of keys[j..ck) for n rows, or return nil when a key column has no single kind.
+  (def- sort-codes ((rs (list (pvec s/DwVal))) (keys (pvec p/DwSortKey)) (j i64) (ck i64) (n i64) (codes !i64-vec)) -> (? i64-vec)
+    (if (fx>= j ck) codes
+      (let* ((flag (fx+ (fx* n ck) j)) ((out !i64-vec) (fill-sort-codes rs (pvec-ref keys j) 0 0 j ck flag 0 codes)))
+        (if (fx< (i64-vec-ref out flag) 0) nil (sort-codes rs keys (fx+ j 1) ck n out)))))
+
+  ;; Compare rows a and b of the sort input on keys[j..]. codes holds the codes of the first ck keys for each of the n
+  ;; rows, then their ck tie flags. The row values are read only when equal codes may differ, and for keys without codes.
+  (def- cmp-codes ((codes i64-vec) (rows (vec (pvec s/DwVal))) (keys (pvec p/DwSortKey)) (ck i64) (n i64)
+                   (a i64) (b i64) (j i64)) -> i64
+    (if (fx>= j ck) (if (fx= ck (pvec-len keys)) 0 (cmp-rows (vec-ref rows a) (vec-ref rows b) keys ck (pvec-len keys)))
+      (let ((x (i64-vec-ref codes (fx+ (fx* a ck) j))) (y (i64-vec-ref codes (fx+ (fx* b ck) j))))
+        (cond
+          ((fx< x y) -1)
+          ((fx> x y) 1)
+          (t
+           (let ((c (if (fx= (i64-vec-ref codes (fx+ (fx* n ck) j)) 0) 0
+                      (cmp-rows (vec-ref rows a) (vec-ref rows b) keys j (fx+ j 1)))))
+             (if (fx= c 0) (cmp-codes codes rows keys ck n a b (fx+ j 1)) c)))))))
+
+  ;; Merge the sorted index runs perm[from+i..from+mid) and perm[from+j..from+hi) into perm[to+k..to+hi), taking the left
+  ;; run on ties.
+  (def- merge-runs ((codes i64-vec) (rows (vec (pvec s/DwVal))) (keys (pvec p/DwSortKey)) (ck i64) (n i64) (perm !i64-vec)
+                    (from i64) (to i64) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> !i64-vec
+    (if (fx>= k hi) perm
+      (let* ((left (or (fx>= j hi)
+                       (and (fx< i mid)
+                            (fx<= (cmp-codes codes rows keys ck n (i64-vec-ref perm (fx+ from i)) (i64-vec-ref perm (fx+ from j)) 0) 0))))
+             (x (i64-vec-ref perm (fx+ from (if left i j)))))
+        (merge-runs codes rows keys ck n (i64-vec-set perm (fx+ to k) x) from to
+                    (if left (fx+ i 1) i) mid (if left j (fx+ j 1)) hi (fx+ k 1)))))
+
+  ;; Merge sort row indices lo..hi-1 into perm[to+lo..to+hi). perm holds 0..n-1 twice, at from and at to. The splits and
+  ;; comparisons are those of dw-exec-sort-rows, so keys whose comparison is not transitive also give the same order.
+  (def- sort-perm ((codes i64-vec) (rows (vec (pvec s/DwVal))) (keys (pvec p/DwSortKey)) (ck i64) (n i64) (perm !i64-vec)
+                   (from i64) (to i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx<= (fx- hi lo) 1) perm
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             ((p1 !i64-vec) (sort-perm codes rows keys ck n perm to from lo mid))
+             ((p2 !i64-vec) (sort-perm codes rows keys ck n p1 to from mid hi)))
+        (merge-runs codes rows keys ck n p2 from to lo mid mid hi lo))))
+
+  ;; True iff rows i.. of the sort input are already in order.
+  (def- codes-sorted-p ((codes i64-vec) (rows (vec (pvec s/DwVal))) (keys (pvec p/DwSortKey)) (ck i64) (n i64) (i i64)) -> bool
     (cond
       ((fx>= i n) t)
-      (t
-       (let* ((ci (p/dwsortkey-col (pvec-ref oks i)))
-              (va (pvec-ref a ci))
-              (vb (pvec-ref b ci))
-              (na (s/dw-val-null-p va))
-              (nb (s/dw-val-null-p vb))
-              (eq-p
-                (cond
-                  ((and na nb) t)
-                  ((or na nb) nil)
-                  (t (fx= (s/dw-val-cmp va vb) 0)))))
-         (if (not eq-p) nil (rows-peer-eq-p a b oks (fx+ i 1) n))))))
+      ((fx> (cmp-codes codes rows keys ck n (fx- i 1) i 0) 0) nil)
+      (t (codes-sorted-p codes rows keys ck n (fx+ i 1)))))
+
+  ;; Copy the row list into v from index i on.
+  (def- fill-row-vec ((rs (list (pvec s/DwVal))) (i i64) (v (!vec (pvec s/DwVal)))) -> (vec (pvec s/DwVal))
+    (if (null rs) v (fill-row-vec (cdr rs) (fx+ i 1) (vec-set v i (car rs)))))
+
+  ;; Fill v[0..2n) with 0..n-1 twice.
+  (def- fill-iota2 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) v (fill-iota2 (i64-vec-set (i64-vec-set v i i) (fx+ n i) i) (fx+ i 1) n)))
+
+  ;; List rows[perm[0..i]] in order, in front of acc.
+  (def- take-perm ((rows (vec (pvec s/DwVal))) (perm i64-vec) (i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx< i 0) acc (take-perm rows perm (fx- i 1) (cons (vec-ref rows (i64-vec-ref perm i)) acc))))
+
+  ;; Stable sort with the same result as dw-exec-sort-rows, comparing packed codes of the first four keys instead of row
+  ;; values. Later keys rarely decide, so they get no codes. Two rows do not repay the codes. A coded column that mixes
+  ;; kinds has no codes, so then that sort runs.
+  (def- sort-rows ((rs (list (pvec s/DwVal))) (keys (pvec p/DwSortKey))) -> (list (pvec s/DwVal))
+    (let* ((n (len rs)) (nk (pvec-len keys)) (cap (if (fx< n 8) 2 4)) (ck (if (fx< nk cap) nk cap)))
+      (cond
+        ((or (fx< n 2) (fx= nk 0)) rs)
+        ((or (fx< n 3) (fx> n (fx/ 16777216 ck))) (ea/dw-exec-sort-rows rs keys))
+        (t
+         (let ((codes (sort-codes rs keys 0 ck n (i64-vec-make (fx* (fx+ n 1) ck) 0))))
+           (if (null codes)
+             (ea/dw-exec-sort-rows rs keys)
+             (let ((rows (fill-row-vec rs 0 (vec-make n (car rs)))))
+               (if (and (fx= ck nk) (codes-sorted-p codes rows keys ck n 1)) rs
+                 (take-perm rows (sort-perm codes rows keys ck n (fill-iota2 (i64-vec-make (fx* n 2) 0) 0 n) n 0 0 n)
+                            (fx- n 1) nil)))))))))
 
   (def- val-as-f64 ((v s/DwVal)) -> (? f64)
     (match v
@@ -441,108 +589,183 @@
          (t (f64/ (f64 m) (dec-pow10-f64 sc 1.0)))))
       (_ nil)))
 
-  ;; Checked window frame aggregation: exact IntSum117 with overflow check for integer WinSum, f64 for floats/Avg!
-  (def- eval-frame-agg ((op p/DwWinOp) (part (pvec (pvec s/DwVal))) (col i64) (lo i64) (hi i64)
-                        (i i64) (cnt i64) (all-int bool) (isum s/IntSum117) (acc-f f64) (best s/DwVal)) -> (res/Result s/DwVal s/DwErr)
-    (if (fx> i hi)
-      (match op
-        (p/WinSum
-          (cond
-            ((fx= cnt 0) (res/Ok (s/DwValNull)))
-            (all-int
-             (let ((mv (s/dw-isum-finalize isum)))
-               (cond
-                 ((null mv) (res/Ok (s/DwValNull)))
-                 ((fixnump mv) (res/Ok (s/DwValI64 (fx+ mv 0))))
-                 (t (res/Err (s/DwErrOverflow "window integer SUM exceeds 61-bit fixnum range"))))))
-            (t (res/Ok (s/DwValF64 (s/dw-f64-canon acc-f))))))
-        (p/WinAvg (res/Ok (if (fx= cnt 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ acc-f (f64 cnt)))))))
-        (_ (res/Ok best)))
-      (let ((v (pvec-ref (pvec-ref part i) col)))
-        (if (s/dw-val-null-p v)
-          (eval-frame-agg op part col lo hi (fx+ i 1) cnt all-int isum acc-f best)
-          (match op
-            (p/WinMin
-             (let ((b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
-               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int isum acc-f b2)))
-            (p/WinMax
-             (let ((b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
-               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int isum acc-f b2)))
-            (_
-             (match v
-               ((s/DwValI32 x)
-                (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int
-                                (if all-int (s/dw-isum-add isum x) isum) (f64+ acc-f (f64 x)) best))
-               ((s/DwValI64 x)
-                (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int
-                                (if all-int (s/dw-isum-add isum x) isum) (f64+ acc-f (f64 x)) best))
-               (_
-                (let ((mf (val-as-f64 v)))
-                  (if (null mf)
-                    (eval-frame-agg op part col lo hi (fx+ i 1) cnt nil isum acc-f best)
-                    (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) nil isum (f64+ acc-f mf) best)))))))))))
+  ;; Add xs[i..n) to acc from left to right.
+  ;; @opt-hot
+  (def- sum-f64-slice ((xs f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (sum-f64-slice xs (fx+ i 1) n (f64+ acc (f64-vec-ref xs i)))))
 
-  ;; Evaluate one window partition, prepending output rows in reverse onto acc for O(N) total assembly.
-  (def- eval-win-part ((sp p/DwWinSpec) (part (pvec (pvec s/DwVal))) (i i64) (n i64)
-                       (rk i64) (drk i64) (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+  ;; First row of the frame of row i.
+  (def- frame-lo ((pre i64) (i i64)) -> i64 (if (or (fx< pre 0) (fx>= pre i)) 0 (fx- i pre)))
+
+  ;; Last row of the frame of row i in a partition of n rows.
+  (def- frame-hi ((fol i64) (i i64) (n i64)) -> i64
+    (if (or (fx< fol 0) (fx>= fol (fx- (fx- n 1) i))) (fx- n 1) (fx+ i fol)))
+
+  ;; Add v to sum if it is an integer.
+  (def- add-int ((sum int) (v s/DwVal)) -> int
+    (match v ((s/DwValI32 y) (+ sum y)) ((s/DwValI64 y) (+ sum y)) (_ sum)))
+
+  ;; SUM or AVG of a frame with cnt numbers: sum when all are integers (int-p), else from the float sum fs.
+  (def- sum-val ((avg-p bool) (int-p bool) (cnt i64) (sum int) (fs f64)) -> s/DwVal
+    (cond
+      ((fx= cnt 0) (s/DwValNull))
+      ((and int-p (fixnump sum)) (s/DwValI64 (fx+ sum 0)))
+      (t (s/DwValF64 (s/dw-f64-canon (if avg-p (f64/ fs (f64 cnt)) fs))))))
+
+  ;; SUM/AVG of every frame, consing output rows onto acc, or nil when an integer SUM overflows. At row boundary i, cnts
+  ;; packs the numeric count (low 26 bits) with the non-integer count above it (a partition has at most 2^25 rows), and
+  ;; sums is the exact integer sum. xs holds the numeric values without NULLs. An integer SUM is the difference of two
+  ;; prefix sums. Other frames fold xs from left to right, resuming the previous fold fs over xs[fa..fb) when the start
+  ;; is the same.
+  (def- win-sum-lp ((avg-p bool) (cnts i64-vec) (sums (vec int)) (xs f64-vec) (pre i64) (fol i64)
+                    (rs (list (pvec s/DwVal))) (i i64) (n i64) (fa i64) (fb i64) (fs f64) (acc (list (pvec s/DwVal))))
+                   -> (list (pvec s/DwVal))
+    (if (fx>= i n) acc
+      (let* ((lo (frame-lo pre i)) (hi (fx+ (frame-hi fol i n) 1))
+             (c0 (i64-vec-ref cnts lo))
+             (d (fx- (i64-vec-ref cnts hi) c0))
+             (cnt (fxand d 67108863))
+             (int-p (and (fx= cnt d) (not avg-p)))
+             (sum (if int-p (- (vec-ref sums hi) (vec-ref sums lo)) 0))
+             (a (if int-p fa (fxand c0 67108863)))
+             (b (if int-p fb (fx+ a cnt)))
+             (s2 (if (fx= a fa) (sum-f64-slice xs fb b fs) (sum-f64-slice xs a b 0.0))))
+        (if (not (fixnump sum)) nil
+          (win-sum-lp avg-p cnts sums xs pre fol (cdr rs) (fx+ i 1) n a b s2
+                      (cons (pvec-push (car rs) (sum-val avg-p int-p cnt sum s2)) acc))))))
+
+  ;; Fill the columns of win-sum-lp from the partition rows cur, which start at index i, then run it over the rows rs. AVG
+  ;; never reads sums.
+  (def- win-sum-fill ((avg-p bool) (col i64) (pre i64) (fol i64) (rs (list (pvec s/DwVal))) (acc (list (pvec s/DwVal)))
+                      (cur (list (pvec s/DwVal))) (i i64) (n i64) (k i64) (c i64) (sum int)
+                      (cnts !i64-vec) (sums (!vec int)) (xs !f64-vec)) -> (list (pvec s/DwVal))
     (if (fx>= i n)
-      (res/Ok acc)
-      (let* ((row (pvec-ref part i))
-             (oks (p/dwwinspec-order-keys sp))
-             (same-peer (and (fx> i 0) (rows-peer-eq-p (pvec-ref part (fx- i 1)) row oks 0 (pvec-len oks))))
-             (rk1
-               (cond
-                 ((fx= i 0) 1)
-                 (same-peer rk)
-                 (t (fx+ i 1))))
-             (drk1
-               (cond
-                 ((fx= i 0) 1)
-                 (same-peer drk)
-                 (t (fx+ drk 1))))
-             (op (p/dwwinspec-op sp))
-             (col (p/dwwinspec-col sp))
-             (wres (match op
-                     (p/WinRowNumber (res/Ok (s/DwValI64 (fx+ i 1))))
-                     (p/WinRank (res/Ok (s/DwValI64 rk1)))
-                     (p/WinDenseRank (res/Ok (s/DwValI64 drk1)))
-                     (p/WinLag
-                      (let ((off (p/dwwinspec-offset sp)))
-                        (if (fx< off 0)
-                          (res/Err (s/DwErrInvalidArg "window LAG offset must be >= 0"))
-                          (res/Ok (if (fx> off i) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part (fx- i off)) col))))))
-                     (p/WinLead
-                      (let ((off (p/dwwinspec-offset sp)))
-                        (if (fx< off 0)
-                          (res/Err (s/DwErrInvalidArg "window LEAD offset must be >= 0"))
-                          (res/Ok (if (fx>= off (fx- n i)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part (fx+ i off)) col))))))
-                     (_
-                      (let* ((fpre (p/dwwinspec-frame-pre sp))
-                             (ffol (p/dwwinspec-frame-fol sp))
-                             (lo (if (or (fx< fpre 0) (fx>= fpre i)) 0 (fx- i fpre)))
-                             (hi (if (or (fx< ffol 0) (fx>= ffol (fx- (fx- n 1) i))) (fx- n 1) (fx+ i ffol))))
-                        (if (fx> lo hi) (res/Ok (s/DwValNull))
-                          (eval-frame-agg op part col lo hi lo 0 t (s/dw-isum-zero) 0.0 (s/DwValNull))))))))
-        (match wres
-          ((res/Err e) (res/Err e))
-          ((res/Ok wval) (eval-win-part sp part (fx+ i 1) n rk1 drk1 (cons (pvec-push row wval) acc)))))))
+      (win-sum-lp avg-p cnts sums xs pre fol rs 0 n -1 0 0.0 acc)
+      (let* ((v (pvec-ref (car cur) col))
+             (kd (val-kind v))
+             (mf (val-as-f64 v))
+             (num (not (null mf)))
+             (sum2 (if avg-p 0 (add-int sum v)))
+             (c2 (fx+ (if num (fx+ c 1) c) (if (or (fx= kd 0) (fx= kd 2)) 0 67108864)))
+             (j (fx+ i 1)))
+        (win-sum-fill avg-p col pre fol rs acc (cdr cur) j n (if num (fx+ k 1) k) c2 sum2
+                      (i64-vec-set cnts j c2) (if avg-p sums (vec-set sums j sum2)) (if (null mf) xs (f64-vec-set xs k mf))))))
 
-  ;; Partition-split sorted rows and evaluate sp across every partition in O(N) total time (single final reverse).
-  (def- eval-win-sorted-lp ((sp p/DwWinSpec) (pcs (pvec i64)) (rs (list (pvec s/DwVal)))
-                            (cur-pk str) (cur (pvec (pvec s/DwVal))) (rev-acc (list (pvec s/DwVal))))
+  ;; True iff v ranks strictly before w: smaller for MIN, larger for MAX.
+  (def- val-before-p ((min-p bool) (v s/DwVal) (w s/DwVal)) -> bool
+    (let ((c (s/dw-val-cmp v w))) (if min-p (fx< c 0) (fx> c 0))))
+
+  ;; MIN/MAX of every frame, consing output rows onto acc. qv[hd..tl) holds the values that can still win, best and
+  ;; earliest first, and qi their row indices; next is the row list from index e, the first row not yet queued. The
+  ;; column must have a single kind: only then is its order transitive.
+  (def- win-minmax-lp ((min-p bool) (col i64) (pre i64) (fol i64) (rs (list (pvec s/DwVal)))
+                       (next (list (pvec s/DwVal))) (i i64) (e i64) (n i64) (hd i64) (tl i64) (qi !i64-vec)
+                       (qv (!vec s/DwVal)) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((fx>= i n) acc)
+      ((fx<= e (frame-hi fol i n))
+       (let ((v (pvec-ref (car next) col)))
+         (cond
+           ((s/dw-val-null-p v) (win-minmax-lp min-p col pre fol rs (cdr next) i (fx+ e 1) n hd tl qi qv acc))
+           ((and (fx> tl hd) (val-before-p min-p v (vec-ref qv (fx- tl 1))))
+            (win-minmax-lp min-p col pre fol rs next i e n hd (fx- tl 1) qi qv acc))
+           (t (win-minmax-lp min-p col pre fol rs (cdr next) i (fx+ e 1) n hd (fx+ tl 1)
+                             (i64-vec-set qi tl e) (vec-set qv tl v) acc)))))
+      ((and (fx> tl hd) (fx< (i64-vec-ref qi hd) (frame-lo pre i)))
+       (win-minmax-lp min-p col pre fol rs next i e n (fx+ hd 1) tl qi qv acc))
+      (t
+       (let ((best (if (fx> tl hd) (vec-ref qv hd) (s/DwValNull))))
+         (win-minmax-lp min-p col pre fol (cdr rs) next (fx+ i 1) e n hd tl qi qv (cons (pvec-push (car rs) best) acc))))))
+
+  ;; SUM, AVG (first-p), MAX or MIN (minmax, first-p) of every frame, folding the rows themselves from left to right and
+  ;; consing output rows onto acc, or nil when an integer SUM overflows. The state (cnt numbers, all integers or not, both
+  ;; sums, best value) covers rows lo..e-1; from and next are the row lists from lo and e. It carries over to the next row
+  ;; while the frame start stays, so this is linear unless the start moves. It needs no vector and no transitive order.
+  (def- win-fold-lp ((minmax bool) (first-p bool) (col i64) (pre i64) (fol i64) (rs (list (pvec s/DwVal))) (from (list (pvec s/DwVal)))
+                     (next (list (pvec s/DwVal))) (i i64) (n i64) (lo i64) (e i64) (cnt i64) (ints bool) (sum int) (fs f64)
+                     (best s/DwVal) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((fx>= i n) acc)
+      ((fx< lo (frame-lo pre i))
+       (win-fold-lp minmax first-p col pre fol rs (cdr from) (cdr from) i n (fx+ lo 1) (fx+ lo 1) 0 t 0 0.0 (s/DwValNull) acc))
+      ((fx<= e (frame-hi fol i n))
+       (let ((v (pvec-ref (car next) col)))
+         (cond
+           ((s/dw-val-null-p v) (win-fold-lp minmax first-p col pre fol rs from (cdr next) i n lo (fx+ e 1) cnt ints sum fs best acc))
+           (minmax
+            (win-fold-lp minmax first-p col pre fol rs from (cdr next) i n lo (fx+ e 1) cnt ints sum fs
+                         (if (or (s/dw-val-null-p best) (val-before-p first-p v best)) v best) acc))
+           (t
+            (let ((mf (val-as-f64 v)))
+              (win-fold-lp minmax first-p col pre fol rs from (cdr next) i n lo (fx+ e 1) (if (null mf) cnt (fx+ cnt 1))
+                           (and ints (fx= (val-kind v) 2)) (add-int sum v) (if (null mf) fs (f64+ fs mf)) best acc))))))
+      ((and ints (not first-p) (not (fixnump sum))) nil)
+      (t
+       (win-fold-lp minmax first-p col pre fol (cdr rs) from next (fx+ i 1) n lo e cnt ints sum fs best
+                    (cons (pvec-push (car rs) (if minmax best (sum-val first-p (and ints (not first-p)) cnt sum fs))) acc)))))
+
+  ;; ROW_NUMBER (mode 0), RANK (1) or DENSE_RANK (2) of n partition rows; rk is the rank of the previous row prev.
+  (def- win-rank-lp ((mode i64) (oks (pvec p/DwSortKey)) (rs (list (pvec s/DwVal))) (prev (pvec s/DwVal)) (i i64) (n i64)
+                     (rk i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx>= i n) acc
+      (let* ((r (car rs))
+             (rk2 (cond
+                    ((or (fx= i 0) (fx= mode 0)) (fx+ i 1))
+                    ((fx= (cmp-rows prev r oks 0 (pvec-len oks)) 0) rk)
+                    ((fx= mode 1) (fx+ i 1))
+                    (t (fx+ rk 1)))))
+        (win-rank-lp mode oks (cdr rs) r (fx+ i 1) n rk2 (cons (pvec-push r (s/DwValI64 rk2)) acc)))))
+
+  ;; LAG/LEAD of n partition rows: rows with from <= i < to take column col of the next row of src, others the default.
+  (def- win-shift-lp ((rs (list (pvec s/DwVal))) (src (list (pvec s/DwVal))) (col i64) (dflt s/DwVal) (from i64) (to i64)
+                      (i i64) (n i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((fx>= i n) acc)
+      ((and (fx>= i from) (fx< i to))
+       (win-shift-lp (cdr rs) (cdr src) col dflt from to (fx+ i 1) n (cons (pvec-push (car rs) (pvec-ref (car src) col)) acc)))
+      (t (win-shift-lp (cdr rs) src col dflt from to (fx+ i 1) n (cons (pvec-push (car rs) dflt) acc)))))
+
+  ;; Evaluate one window partition, the first n rows of rs, prepending output rows in reverse onto acc. mixed tells
+  ;; whether the MIN/MAX column mixes kinds. Frames whose start moves use packed columns, except in tiny partitions and
+  ;; above the vector size limit of 2^25.
+  (def- eval-win-part ((sp p/DwWinSpec) (mixed bool) (rs (list (pvec s/DwVal))) (n i64) (acc (list (pvec s/DwVal))))
+                      -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (let ((op (p/dwwinspec-op sp)) (col (p/dwwinspec-col sp)) (off (p/dwwinspec-offset sp)) (oks (p/dwwinspec-order-keys sp))
+          (pre (p/dwwinspec-frame-pre sp)) (fol (p/dwwinspec-frame-fol sp)) (dflt (p/dwwinspec-default-val sp)))
+      (match op
+        (p/WinRowNumber (res/Ok (win-rank-lp 0 oks rs (car rs) 0 n 1 acc)))
+        (p/WinRank (res/Ok (win-rank-lp 1 oks rs (car rs) 0 n 1 acc)))
+        (p/WinDenseRank (res/Ok (win-rank-lp 2 oks rs (car rs) 0 n 1 acc)))
+        (p/WinLag
+         (if (fx< off 0)
+           (res/Err (s/DwErrInvalidArg "window LAG offset must be >= 0"))
+           (res/Ok (win-shift-lp rs rs col dflt off n 0 n acc))))
+        (p/WinLead
+         (if (fx< off 0)
+           (res/Err (s/DwErrInvalidArg "window LEAD offset must be >= 0"))
+           (res/Ok (win-shift-lp rs (drop-rows rs (if (fx> off n) n off)) col dflt 0 (fx- n off) 0 n acc))))
+        (_
+         (let* ((min-p (match op (p/WinMin t) (_ nil))) (avg-p (match op (p/WinAvg t) (_ nil)))
+                (minmax (or min-p (match op (p/WinMax t) (_ nil))))
+                (out (cond
+                       ((or mixed (fx<= n 4) (fx< pre 0) (fx>= pre (fx- n 1)) (fx> n 33554430))
+                        (win-fold-lp minmax (or min-p avg-p) col pre fol rs rs rs 0 n 0 0 0 t 0 0.0 (s/DwValNull) acc))
+                       (minmax (win-minmax-lp min-p col pre fol rs rs 0 0 n 0 0 (i64-vec-make n 0) (vec-make n (s/DwValNull)) acc))
+                       (t (win-sum-fill avg-p col pre fol rs acc rs 0 n 0 0 0 (i64-vec-make (fx+ n 1) 0)
+                                        (vec-make (if avg-p 1 (fx+ n 1)) 0) (s/dw-make-f64-vec-mut n 0.0))))))
+           (if (null out)
+             (res/Err (s/DwErrOverflow "window integer SUM exceeds 61-bit fixnum range"))
+             (res/Ok out)))))))
+
+  ;; Split sorted rows into partitions and evaluate sp across each in O(N) total time (single final reverse).
+  (def- eval-win-sorted-lp ((sp p/DwWinSpec) (mixed bool) (pcs (pvec i64)) (rs (list (pvec s/DwVal))) (acc (list (pvec s/DwVal))))
                            -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (if (null rs)
-      (if (fx= (pvec-len cur) 0)
-        (res/Ok (reverse rev-acc))
-        (match (eval-win-part sp cur 0 (pvec-len cur) 1 1 rev-acc)
+      (res/Ok (reverse acc))
+      (let ((n (part-run (car rs) (cdr rs) pcs 0 (pvec-len pcs) 1)))
+        (match (eval-win-part sp mixed rs n acc)
           ((res/Err e) (res/Err e))
-          ((res/Ok rev2) (res/Ok (reverse rev2)))))
-      (let* ((r (car rs)) (pk (row-part-key-lp r pcs 0 (pvec-len pcs) nil)))
-        (if (or (fx= (pvec-len cur) 0) (equal pk cur-pk))
-          (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push cur r) rev-acc)
-          (match (eval-win-part sp cur 0 (pvec-len cur) 1 1 rev-acc)
-            ((res/Err e) (res/Err e))
-            ((res/Ok rev2) (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push (pvec-empty) r) rev2)))))))
+          ((res/Ok acc2) (eval-win-sorted-lp sp mixed pcs (drop-rows rs n) acc2))))))
 
   ;; True iff every column index in cs[i..n) is within [0..ncols).
   (def- ref-cols-in-bounds-p ((cs (pvec i64)) (ncols i64) (i i64) (n i64)) -> bool
@@ -576,8 +799,9 @@
                 (not (ref-keys-in-bounds-p oks ncols 0 (pvec-len oks))))
           (res/Err (s/DwErrInvalidArg "window column index out of bounds"))
           (let* ((skeys (build-win-sort-keys pcs oks 0 (pvec-len pcs) 0 (pvec-len oks) (pvec-empty)))
-                 (sorted (if (fx= (pvec-len skeys) 0) rs (ea/dw-exec-sort-rows rs skeys))))
-            (match (eval-win-sorted-lp sp pcs sorted "" (pvec-empty) nil)
+                 (sorted (sort-rows rs skeys)))
+            (match (eval-win-sorted-lp sp (match (p/dwwinspec-op sp) (p/WinMin (kinds-mixed-p rs col)) (p/WinMax (kinds-mixed-p rs col)) (_ nil))
+                                       pcs sorted nil)
               ((res/Err e) (res/Err e))
               ((res/Ok rs2) (apply-win-specs rs2 specs (fx+ i 1) n))))))))
 
@@ -642,11 +866,11 @@
       ((RfSort keys)
        (if (and (not (null rs)) (not (ref-keys-in-bounds-p keys (pvec-len (car rs)) 0 (pvec-len keys))))
          (res/Err (s/DwErrInvalidArg "sort key column index out of bounds"))
-         (res/Ok (ea/dw-exec-sort-rows rs keys))))
+         (res/Ok (sort-rows rs keys))))
       ((RfTopN keys lim off)
        (if (and (not (null rs)) (not (ref-keys-in-bounds-p keys (pvec-len (car rs)) 0 (pvec-len keys))))
          (res/Err (s/DwErrInvalidArg "sort key column index out of bounds"))
-         (res/Ok (slice-rows (ea/dw-exec-sort-rows rs keys) off lim nil))))
+         (res/Ok (slice-rows (sort-rows rs keys) off lim nil))))
       ((RfLimit lim off) (res/Ok (slice-rows rs off lim nil)))
       (RfDistinct (res/Ok (dw-exec-distinct-rows rs)))
       ((RfSetFin op lrs) (res/Ok (dw-exec-setop-rows op lrs rs)))

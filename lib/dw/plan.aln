@@ -190,6 +190,10 @@
   (def- push-exprs-aw ((es (pvec DwExpr)) (i i64) (work (list AstWork))) -> (list AstWork)
     (if (fx< i 0) work (push-exprs-aw es (fx- i 1) (cons (AwExpr (pvec-ref es i)) work))))
 
+  ;; Push e onto the totality worklist unless it is a column or literal, which cannot raise.
+  (def- push-partial ((e DwExpr) (work (list AstWork))) -> (list AstWork)
+    (if (match e ((ExprCol _) t) ((ExprLit _) t) (_ nil)) work (cons (AwExpr e) work)))
+
   ;; Iterative O(1)-stack totality checker over DwExpr/DwPred worklist (Wasm32 --wasm-compact safe).
   (def- ast-all-total-lp ((work (list AstWork))) -> bool
     (if (null work)
@@ -198,29 +202,27 @@
         (match (car work)
           ((AwExpr e)
            (match e
-             ((ExprCol _) (ast-all-total-lp rest))
-             ((ExprLit _) (ast-all-total-lp rest))
              ((ExprCase cp te ee)
-              (ast-all-total-lp (cons (AwPred cp) (cons (AwExpr te) (cons (AwExpr ee) rest)))))
+              (ast-all-total-lp (cons (AwPred cp) (push-partial te (push-partial ee rest)))))
              (_ nil)))
           ((AwPred p)
            (match p
              (PredTrue (ast-all-total-lp rest))
              (PredFalse (ast-all-total-lp rest))
-             ((PredCmp _ l r) (ast-all-total-lp (cons (AwExpr l) (cons (AwExpr r) rest))))
-             ((PredBetween e lo hi) (ast-all-total-lp (cons (AwExpr e) (cons (AwExpr lo) (cons (AwExpr hi) rest)))))
-             ((PredIsNull e) (ast-all-total-lp (cons (AwExpr e) rest)))
-             ((PredIsNotNull e) (ast-all-total-lp (cons (AwExpr e) rest)))
+             ((PredCmp _ l r) (ast-all-total-lp (push-partial l (push-partial r rest))))
+             ((PredBetween e lo hi) (ast-all-total-lp (push-partial e (push-partial lo (push-partial hi rest)))))
+             ((PredIsNull e) (ast-all-total-lp (push-partial e rest)))
+             ((PredIsNotNull e) (ast-all-total-lp (push-partial e rest)))
              ((PredPrefix _ _) (ast-all-total-lp rest))
              ((PredLike _ _ _) (ast-all-total-lp rest))
-             ((PredIn e _ _) (ast-all-total-lp (cons (AwExpr e) rest)))
+             ((PredIn e _ _) (ast-all-total-lp (push-partial e rest)))
              ((PredAnd l r) (ast-all-total-lp (cons (AwPred l) (cons (AwPred r) rest))))
              ((PredOr l r) (ast-all-total-lp (cons (AwPred l) (cons (AwPred r) rest))))
              ((PredNot x) (ast-all-total-lp (cons (AwPred x) rest)))))))))
 
   ;; True iff evaluating expr e can never raise an arithmetic or runtime error.
   (def dw-expr-total-p ((e DwExpr)) -> bool
-    (ast-all-total-lp (list (AwExpr e))))
+    (ast-all-total-lp (push-partial e nil)))
 
   ;; True iff evaluating predicate p can never raise an arithmetic or runtime error.
   (def dw-pred-total-p ((p DwPred)) -> bool

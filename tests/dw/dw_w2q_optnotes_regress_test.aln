@@ -7,6 +7,8 @@
 ;;; 60-bit alias & >61-bit BigInt guards, Bloom exact parity vs query.sketch/bloom-contains?,
 ;;; the Direct1 chunk kernels, stripe cursor, star chunk hand-over and Q6 conjunct matcher, Q14 over an identity
 ;;; index with build sides above and below one probe chunk, and NOT IN over an empty build side.
+;;; Also checks every ref_eval window function and moving averages against simple O(N^2) oracles over random rows, sorts
+;;; on many keys against dw-exec-sort-rows, and LEAD far past many small partitions.
 
 (import dw.schema :as s)
 (import dw.column :as c)
@@ -16,6 +18,8 @@
 (import dw.aql_exec_semi :as sm)
 (import dw.aql_exec_ext :as ext)
 (import dw.exec_window :as ew)
+(import dw.exec_agg :as ea)
+(import dw.ref_eval :as re)
 (import query.sketch :as sk)
 (import result :as res)
 
@@ -1250,6 +1254,359 @@
       (check (and (fx= (i64-vec-ref (ext/dwbitsetjoin-bits m2) 0) 0)
                   (fx= (i64-vec-ref (ext/dwbitsetjoin-bits m2) 1) 0)) "short merge (short,good) zeroed"))))
 
+;; Next state of a 31-bit linear congruential generator.
+(def- rng-next ((r i64)) -> i64 (fxand (fx+ (fx* r 1103515245) 12345) 2147483647))
+
+;; Value in 0..n-1 drawn from generator state r.
+(def- rng-pick ((r i64) (n i64)) -> i64 (fxmod (fxshr r 8) n))
+
+;; Boundary floats: signed zeros, NaN, infinities, 2^53 neighbors, sums that depend on the order, and small values.
+(def- edge-f64 ((k i64)) -> f64
+  (case k
+    (0 0.0) (1 (s/dw-f64-neg-zero)) (2 (s/dw-f64-nan)) (3 (s/dw-f64-inf)) (4 (s/dw-f64-ninf)) (5 9007199254740992.0)
+    (6 9007199254740994.0) (7 0.1) (8 0.30000000000000004) (9 0.3) (10 1.0e16) (11 -1.0e16)
+    (t (f64* 0.37 (f64 (fx- k 16))))))
+
+;; Boundary integers: 61-bit extremes, 2^53 neighbors and small values.
+(def- edge-i64 ((k i64)) -> i64
+  (case k
+    (0 1152921504606846975) (1 -1152921504606846976) (2 9007199254740993) (3 9007199254740992) (4 1152921504606846974)
+    (5 -1152921504606846975) (t (fx- k 12))))
+
+;; Boundary strings: shared 7-byte prefixes, a trailing NUL, and lengths around the 7 bytes that a sort code holds.
+(def- edge-str ((k i64)) -> str
+  (case k
+    (0 "") (1 "a") (2 "a\x00") (3 "abcdefg") (4 "abcdefgh") (5 "abcdefgi") (6 "abcdefg\x00") (7 "\xff\xff\xff\xff\xff\xff\xff")
+    (8 "\xff\xff\xff\xff\xff\xff\xffz") (t (cat "k" (str (fxmod k 4))))))
+
+;; Random value of column mode m (0 int, 1 float, 2 string, 3 bool, 4 Dec64 scale 2, 5 Dec64 mixed scales, 6 int and
+;; float, 7 bytes, 8 few ints, 9 any), NULL for one draw in seven.
+(def- win-val ((m i64) (r i64)) -> s/DwVal
+  (let ((k (rng-pick r 24)) (z (rng-pick (rng-next r) 7)))
+    (cond
+      ((fx= z 0) (s/DwValNull))
+      ((fx= m 0) (if (fx= z 1) (s/DwValI32 (fx- k 12)) (s/DwValI64 (edge-i64 k))))
+      ((fx= m 1) (if (fx= z 1) (s/DwValF32 (f64 (fx- k 12))) (s/DwValF64 (edge-f64 k))))
+      ((fx= m 2) (s/DwValStr (edge-str k)))
+      ((fx= m 3) (s/DwValBool (fx> k 11)))
+      ((fx= m 4) (s/DwValDec64 (fx- k 9) 2))
+      ((fx= m 5) (s/DwValDec64 (fx* 5 (fx- k 9)) (fx- (fxmod k 5) 1)))
+      ((fx= m 6) (if (fx> z 3) (s/DwValF64 (edge-f64 k)) (s/DwValI64 (edge-i64 k))))
+      ((fx= m 7) (s/DwValBytes (edge-str k)))
+      ((fx= m 8) (s/DwValI64 (fxmod k 4)))
+      (t (win-val (fxmod k 6) (rng-next (rng-next r)))))))
+
+;; n random rows (partition value, order value, input value, row number).
+(def- win-rows ((n i64) (r i64) (mp i64) (mo i64) (mv i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx<= n 0) acc
+    (let* ((r1 (rng-next r)) (r2 (rng-next (rng-next r1))) (r3 (rng-next (rng-next r2))))
+      (win-rows (fx- n 1) (rng-next (rng-next r3)) mp mo mv
+                (cons (s/dw-pvec-from-list (list (win-val mp r1) (win-val mo r2) (win-val mv r3) (s/DwValI64 n))) acc)))))
+
+;; True iff DISTINCT treats column 0 of rows a and b as the same value.
+(def- same-group-p ((a (pvec s/DwVal)) (b (pvec s/DwVal))) -> bool
+  (fx= (len (re/dw-exec-distinct-rows (list (pvec-push (pvec-empty) (pvec-ref a 0)) (pvec-push (pvec-empty) (pvec-ref b 0))))) 1))
+
+;; End of the run of rows from index i on that belong to the partition of row a.
+(def- group-end ((rs (pvec (pvec s/DwVal))) (a (pvec s/DwVal)) (i i64)) -> i64
+  (if (and (fx< i (pvec-len rs)) (same-group-p a (pvec-ref rs i))) (group-end rs a (fx+ i 1)) i))
+
+;; True iff rows a and b are peers under ORDER BY column 1.
+(def- peers-p ((a (pvec s/DwVal)) (b (pvec s/DwVal))) -> bool (s/dw-val-eq (pvec-ref a 1) (pvec-ref b 1)))
+
+;; RANK or DENSE_RANK of row i in the partition that starts at lo, from the definition.
+(def- rank-oracle ((rs (pvec (pvec s/DwVal))) (lo i64) (i i64) (j i64) (dense bool) (rk i64)) -> i64
+  (if (fx> j i) rk
+    (rank-oracle rs lo i (fx+ j 1) dense
+                 (cond ((fx= j lo) 1) ((peers-p (pvec-ref rs (fx- j 1)) (pvec-ref rs j)) rk) (dense (fx+ rk 1)) (t (fx+ (fx- j lo) 1))))))
+
+;; First best input value of rows [i..hi], starting from best.
+(def- best-oracle ((rs (pvec (pvec s/DwVal))) (min-p bool) (i i64) (hi i64) (best s/DwVal)) -> s/DwVal
+  (if (fx> i hi) best
+    (let* ((v (pvec-ref (pvec-ref rs i) 2)) (c (s/dw-val-cmp v best)))
+      (best-oracle rs min-p (fx+ i 1) hi
+                   (cond ((s/dw-val-null-p v) best) ((s/dw-val-null-p best) v) ((if min-p (fx< c 0) (fx> c 0)) v) (t best))))))
+
+;; SUM or AVG of rows [i..hi] by one left-to-right fold: the value, or nil when an integer SUM leaves 61 bits.
+(def- sum-oracle ((rs (pvec (pvec s/DwVal))) (avg-p bool) (i i64) (hi i64) (cnt i64) (ints bool) (isum int) (fsum f64)) -> (? s/DwVal)
+  (if (fx> i hi)
+    (cond
+      ((fx= cnt 0) (s/DwValNull))
+      (avg-p (s/DwValF64 (s/dw-f64-canon (f64/ fsum (f64 cnt)))))
+      ((not ints) (s/DwValF64 (s/dw-f64-canon fsum)))
+      ((fixnump isum) (s/DwValI64 (fx+ isum 0)))
+      (t nil))
+    (match (pvec-ref (pvec-ref rs i) 2)
+      ((s/DwValI64 x) (sum-oracle rs avg-p (fx+ i 1) hi (fx+ cnt 1) ints (+ isum x) (f64+ fsum (f64 x))))
+      ((s/DwValI32 x) (sum-oracle rs avg-p (fx+ i 1) hi (fx+ cnt 1) ints (+ isum x) (f64+ fsum (f64 x))))
+      ((s/DwValF64 x) (sum-oracle rs avg-p (fx+ i 1) hi (fx+ cnt 1) nil isum (f64+ fsum x)))
+      ((s/DwValF32 x) (sum-oracle rs avg-p (fx+ i 1) hi (fx+ cnt 1) nil isum (f64+ fsum x)))
+      ((s/DwValDec64 m sc)
+       (let ((x (if (fx< sc 0) (f64* (f64 m) 10.0) (f64/ (f64 m) (f64 (s/dw-dec-scale-pow10 sc))))))
+         (sum-oracle rs avg-p (fx+ i 1) hi (fx+ cnt 1) nil isum (f64+ fsum x))))
+      (s/DwValNull (sum-oracle rs avg-p (fx+ i 1) hi cnt ints isum fsum))
+      (_ (sum-oracle rs avg-p (fx+ i 1) hi cnt nil isum fsum)))))
+
+;; Expected window value of row i in partition [lo..n) for op number k (nil for an integer overflow).
+(def- win-oracle ((rs (pvec (pvec s/DwVal))) (k i64) (lo i64) (n i64) (i i64) (pre i64) (fol i64) (off i64)) -> (? s/DwVal)
+  (let ((a (if (or (fx< pre 0) (fx> pre (fx- i lo))) lo (fx- i pre)))
+        (b (if (or (fx< fol 0) (fx> fol (fx- (fx- n 1) i))) (fx- n 1) (fx+ i fol))))
+    (case k
+      (0 (s/DwValI64 (fx+ (fx- i lo) 1)))
+      (1 (s/DwValI64 (rank-oracle rs lo i lo nil 0)))
+      (2 (s/DwValI64 (rank-oracle rs lo i lo t 0)))
+      (3 (if (fx< (fx- i off) lo) (s/DwValI64 -99) (pvec-ref (pvec-ref rs (fx- i off)) 2)))
+      (4 (if (fx>= (fx+ i off) n) (s/DwValI64 -99) (pvec-ref (pvec-ref rs (fx+ i off)) 2)))
+      (5 (sum-oracle rs nil a b 0 t 0 0.0))
+      (6 (sum-oracle rs t a b 0 t 0 0.0))
+      (7 (best-oracle rs t a b (s/DwValNull)))
+      (t (best-oracle rs nil a b (s/DwValNull))))))
+
+;; Exact text of a value, with its variant and the sign of a zero.
+(def- exact-str ((v s/DwVal)) -> str
+  (match v
+    ((s/DwValF64 x) (cat "f64 " (if (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) "-" "") (str x)))
+    ((s/DwValF32 x) (cat "f32 " (str x))) ((s/DwValI32 x) (cat "i32 " (str x))) ((s/DwValI64 x) (cat "i64 " (str x)))
+    (_ (s/dw-val-to-str v))))
+
+;; Compare window output rows from index i on with the oracle over the sorted input rows. A result with fewer rows than
+;; the input means an error, which only an overflow in rows [i..) of some partition may cause.
+(def- win-check-lp ((got (list (pvec s/DwVal))) (rs (pvec (pvec s/DwVal))) (k i64) (lo i64) (n i64) (i i64)
+                    (pre i64) (fol i64) (off i64)) -> bool
+  (cond
+    ((fx>= i (pvec-len rs)) (null got))
+    ((fx>= i n) (win-check-lp got rs k i (group-end rs (pvec-ref rs i) i) i pre fol off))
+    (t
+     (let ((want (win-oracle rs k lo n i pre fol off)))
+       (and (not (null want)) (not (null got))
+            (equal (exact-str (pvec-ref (car got) 3)) (exact-str (pvec-ref (pvec-ref rs i) 3)))
+            (equal (exact-str (pvec-ref (car got) 4)) (exact-str want))
+            (win-check-lp (cdr got) rs k lo n (fx+ i 1) pre fol off))))))
+
+;; True iff some integer SUM frame of the sorted rows overflows.
+(def- win-overflow-p ((rs (pvec (pvec s/DwVal))) (lo i64) (n i64) (i i64) (pre i64) (fol i64)) -> bool
+  (cond
+    ((fx>= i (pvec-len rs)) nil)
+    ((fx>= i n) (win-overflow-p rs i (group-end rs (pvec-ref rs i) i) i pre fol))
+    ((null (win-oracle rs 5 lo n i pre fol 0)) t)
+    (t (win-overflow-p rs lo n (fx+ i 1) pre fol))))
+
+;; Window operator number k.
+(def- win-op ((k i64)) -> p/DwWinOp
+  (case k (0 (p/WinRowNumber)) (1 (p/WinRank)) (2 (p/WinDenseRank)) (3 (p/WinLag)) (4 (p/WinLead)) (5 (p/WinSum)) (6 (p/WinAvg))
+    (7 (p/WinMin)) (t (p/WinMax))))
+
+;; Frame bound number k: unbounded, short, longer than any partition, and the largest offset.
+(def- win-bound ((k i64)) -> i64 (case k (0 -1) (1 0) (2 1) (3 3) (4 40) (t 1152921504606846975)))
+
+;; Check i more random windows PARTITION BY col0 ORDER BY col1 against the oracle, for every column mode in turn.
+(def- win-fuzz-lp ((i i64) (r i64)) -> bool
+  (if (fx<= i 0) t
+    (let* ((r1 (rng-next r)) (r2 (rng-next r1)) (r3 (rng-next r2)) (r4 (rng-next r3)) (r5 (rng-next r4)) (r6 (rng-next r5))
+           (k (rng-pick r1 9)) (pre (win-bound (rng-pick r2 6))) (fol (win-bound (rng-pick r3 6))) (off (rng-pick r4 5))
+           (key (p/make-dwsortkey 1 (fx= (rng-pick r5 2) 0) (fx= (rng-pick r6 2) 0)))
+           (rows (win-rows (rng-pick r3 45) r6 (fxmod i 10) (rng-pick r4 10) (rng-pick r5 10) nil))
+           (keys (pvec-push (pvec-push (pvec-empty) (p/make-dwsortkey 0 nil t)) key))
+           (sorted (s/dw-pvec-from-list (ea/dw-exec-sort-rows rows keys)))
+           (spec (p/make-dwwinspec (win-op k) 2 (pvec-push (pvec-empty) 0) (pvec-push (pvec-empty) key) pre fol off
+                                   (s/DwValI64 -99) "w")))
+      (check (match (re/dw-exec-window-rows rows (pvec-push (pvec-empty) spec))
+               ((res/Ok got) (win-check-lp got sorted k 0 0 0 pre fol off))
+               ((res/Err e)
+                (and (fx= k 5) (win-overflow-p sorted 0 0 0 pre fol)
+                     (equal (s/dw-err-msg e) "overflow: window integer SUM exceeds 61-bit fixnum range"))))
+             (cat "window fuzz case " (str i) " op " (str k)))
+      (win-fuzz-lp (fx- i 1) (rng-next r6)))))
+
+;; Every window function equals its definition over random rows, frames, key orders and mixed value kinds.
+(def- test-window-oracle () -> bool (win-fuzz-lp 3000 20261227))
+
+;; MIN over a column that mixes integers and floats: 2^53 + 1 and 2^53 both equal the float 2^53, but not each other. The
+;; last frame must return the smaller integer although the float between them ties with both.
+(def- test-minmax-mixed-ties () -> bool
+  (let* ((mk (lambda ((i i64) (v s/DwVal)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list (s/DwValI64 i) v))))
+         (rows (list (mk 1 (s/DwValI64 9007199254740993)) (mk 2 (s/DwValF64 9007199254740992.0)) (mk 3 (s/DwValI64 9007199254740992))))
+         (spec (p/make-dwwinspec (p/WinMin) 1 (pvec-empty) (pvec-push (pvec-empty) (p/make-dwsortkey 0 nil nil)) -1 0 0
+                                 (s/DwValNull) "w")))
+    (match (re/dw-exec-window-rows rows (pvec-push (pvec-empty) spec))
+      ((res/Ok (list a b c))
+       (and (check-dw-i64 (pvec-ref a 2) 9007199254740993 "mixed MIN row 1") (check-dw-i64 (pvec-ref b 2) 9007199254740993 "mixed MIN row 2")
+            (check-dw-i64 (pvec-ref c 2) 9007199254740992 "mixed MIN row 3")))
+      (_ (check nil "mixed MIN result")))))
+
+;; Exact text of the last column of rows rs, each value followed by a space.
+(def- last-col-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
+  (if (null rs) acc (last-col-str (cdr rs) (cat acc (exact-str (pvec-ref (car rs) (fx- (pvec-len (car rs)) 1))) " "))))
+
+;; MIN of vs over each row and the pre rows before it.
+(def- moving-min ((vs (list s/DwVal)) (pre i64)) -> str
+  (match (re/dw-exec-window-rows (val-rows vs)
+           (pvec-push (pvec-empty) (p/make-dwwinspec (p/WinMin) 0 (pvec-empty) (pvec-empty) pre 0 0 (s/DwValNull) "w")))
+    ((res/Ok got) (last-col-str got "")) (_ "error")))
+
+;; The same ties in frames whose start moves, and equal values of one kind, of which the first one wins.
+(def- test-moving-min-ties () -> bool
+  (let ((a (s/DwValI64 9007199254740993)) (f (s/DwValF64 9007199254740992.0)) (b (s/DwValI64 9007199254740992)) (z (s/DwValI64 9007199254741000)))
+    (and (check (equal (moving-min (list a f b z z z) 2)
+                       "i64 9007199254740993 i64 9007199254740993 i64 9007199254740992 f64 9.007199254740992e+15 i64 9007199254740992 i64 9007199254741000 ")
+                "moving MIN over mixed kinds")
+         (check (equal (moving-min (list (s/DwValI32 5) (s/DwValI64 5) (s/DwValI32 6) (s/DwValI64 6) (s/DwValI32 6)) 1)
+                       "i32 5 i32 5 i64 5 i32 6 i64 6 ") "moving MIN over equal integers"))))
+
+;; Sort key value for column j of a table with random shape: the first 0 to 6 columns are constant, and the others hold one
+;; column mode each or integers and floats next to 2^53, where equal is not transitive.
+(def- key-val ((shape i64) (j i64) (r i64)) -> s/DwVal
+  (let ((m (rng-pick (fx+ shape (fx* j 7919)) 13)))
+    (cond
+      ((fx< j (rng-pick shape 7)) (s/DwValI64 1))
+      ((fx< m 10) (win-val m r))
+      ((fx= m 10) (win-val 8 r))
+      (t (case (rng-pick r 4)
+           (0 (s/DwValI64 9007199254740993)) (1 (s/DwValI64 9007199254740992)) (2 (s/DwValF64 9007199254740992.0))
+           (t (s/DwValF64 9007199254740994.0)))))))
+
+;; Append columns j..nc-1 to acc.
+(def- key-cols ((r i64) (j i64) (nc i64) (shape i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+  (if (fx>= j nc) acc
+    (key-cols (rng-next (rng-next (rng-next r))) (fx+ j 1) nc shape (pvec-push acc (key-val shape j r)))))
+
+;; n rows with the row number in column 0 and nc sort key columns.
+(def- key-rows ((n i64) (nc i64) (shape i64) (r i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx<= n 0) acc
+    (key-rows (fx- n 1) nc shape (rng-next (fx+ r n)) (cons (key-cols r 0 nc shape (pvec-push (pvec-empty) (s/DwValI64 n))) acc))))
+
+;; Sort keys on columns 1..nc with random directions.
+(def- many-keys ((j i64) (nc i64) (r i64) (acc (pvec p/DwSortKey))) -> (pvec p/DwSortKey)
+  (if (fx> j nc) acc
+    (many-keys (fx+ j 1) nc (rng-next r)
+               (pvec-push acc (p/make-dwsortkey j (fx= (rng-pick r 2) 0) (fx= (rng-pick r 4) 0))))))
+
+;; True iff window output got lists the rows of want in the same order, each with its position from i on.
+(def- same-order-p ((got (list (pvec s/DwVal))) (want (list (pvec s/DwVal))) (nc i64) (i i64)) -> bool
+  (cond
+    ((null want) (null got))
+    ((null got) nil)
+    (t (and (equal (exact-str (pvec-ref (car got) 0)) (exact-str (pvec-ref (car want) 0)))
+            (equal (exact-str (pvec-ref (car got) (fx+ nc 1))) (exact-str (s/DwValI64 i)))
+            (same-order-p (cdr got) (cdr want) nc (fx+ i 1))))))
+
+;; ORDER BY on 1 to 12 keys gives the order of dw-exec-sort-rows, also after ties on the leading keys and when a key
+;; without a transitive order decides.
+(def- sort-fuzz-lp ((i i64) (r i64)) -> bool
+  (if (fx<= i 0) t
+    (let* ((r1 (rng-next r)) (r2 (rng-next r1)) (nc (fx+ 1 (fxmod i 12)))
+           (rows (key-rows (rng-pick r1 (if (fx= (rng-pick r2 2) 0) 7 40)) nc r2 r2 nil)) (keys (many-keys 1 nc r1 (pvec-empty)))
+           (spec (p/make-dwwinspec (p/WinRowNumber) 0 (pvec-empty) keys -1 0 0 (s/DwValNull) "w")))
+      (check (match (re/dw-exec-window-rows rows (pvec-push (pvec-empty) spec))
+               ((res/Ok got) (same-order-p got (ea/dw-exec-sort-rows rows keys) nc 1))
+               (_ nil))
+             (cat "sort fuzz case " (str i)))
+      (sort-fuzz-lp (fx- i 1) (rng-next r2)))))
+
+;; Sorting on many keys keeps the order of dw-exec-sort-rows.
+(def- test-many-key-sort () -> bool (sort-fuzz-lp 3000 5150))
+
+;; Rows (i / 2, i) for i below n.
+(def- pair-rows ((i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx< i 0) acc (pair-rows (fx- i 1) (cons (pvec-push (pvec-push (pvec-empty) (s/DwValI64 (fx/ i 2))) (s/DwValI64 i)) acc))))
+
+;; Count the rows of rs whose last column holds v.
+(def- count-last ((rs (list (pvec s/DwVal))) (v i64) (n i64)) -> i64
+  (if (null rs) n
+    (count-last (cdr rs) v (if (match (pvec-ref (car rs) 2) ((s/DwValI64 x) (fx= x v)) (_ nil)) (fx+ n 1) n))))
+
+;; LEAD and LAG far past the end of 200,000 partitions of two rows give the default in every row. This takes well under
+;; a second, but minutes if LEAD walks the rows of later partitions.
+(def- test-lead-past-partitions () -> bool
+  (let* ((rows (pair-rows 399999 nil))
+         (count (lambda ((op p/DwWinOp) (off i64)) -> i64
+                  (match (re/dw-exec-window-rows rows
+                           (pvec-push (pvec-empty) (p/make-dwwinspec op 1 (pvec-push (pvec-empty) 0) (pvec-empty) -1 0 off (s/DwValI64 -99) "w")))
+                    ((res/Ok got) (count-last got -99 0)) (_ -1)))))
+    (and (check (fx= (count (p/WinLead) 1000000) 400000) "LEAD past every partition")
+         (check (fx= (count (p/WinLag) 1000000) 400000) "LAG past every partition")
+         (check (fx= (count (p/WinLead) 2) 400000) "LEAD by the partition size")
+         (check (fx= (count (p/WinLead) 1) 200000) "LEAD inside the partition"))))
+
+;; n more copies of row r in front of acc.
+(def- same-rows ((r (pvec s/DwVal)) (n i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx<= n 0) acc (same-rows r (fx- n 1) (cons r acc))))
+
+;; A partition of 2^25 rows is too long for the packed columns of a SUM whose frame start moves. It still gives the
+;; overflow of its second row, not a vector size error. The rows share one object to keep the list at 512 MiB.
+(def- test-partition-above-vector-limit () -> bool
+  (let ((rows (same-rows (pvec-push (pvec-empty) (s/DwValI64 1152921504606846975)) 33554432 nil))
+        (spec (p/make-dwwinspec (p/WinSum) 0 (pvec-empty) (pvec-empty) 1 0 0 (s/DwValNull) "w")))
+    (check (match (re/dw-exec-window-rows rows (pvec-push (pvec-empty) spec))
+             ((res/Err e) (equal (s/dw-err-msg e) "overflow: window integer SUM exceeds 61-bit fixnum range"))
+             (_ nil))
+           "partition above the vector size limit")))
+
+;; One-column rows of the values vs.
+(def- val-rows ((vs (list s/DwVal))) -> (list (pvec s/DwVal))
+  (if (null vs) nil (cons (pvec-push (pvec-empty) (car vs)) (val-rows (cdr vs)))))
+
+;; Text "value:number " for each window output row of rs.
+(def- numbered-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
+  (if (null rs) acc
+    (numbered-str (cdr rs) (cat acc (s/dw-val-to-str (pvec-ref (car rs) 0)) ":" (s/dw-val-to-str (pvec-ref (car rs) 1)) " "))))
+
+;; Row numbers of a window partitioned by the values vs, in sort order.
+(def- partition-numbers ((vs (list s/DwVal))) -> str
+  (match (re/dw-exec-window-rows (val-rows vs)
+           (pvec-push (pvec-empty) (p/make-dwwinspec (p/WinRowNumber) 0 (pvec-push (pvec-empty) 0) (pvec-empty) -1 0 0 (s/DwValNull) "w")))
+    ((res/Ok got) (numbered-str got ""))
+    (_ "error")))
+
+;; Dec64 values that are equal at different scales share a partition, and close ones do not.
+(def- test-dec-scale-partitions () -> bool
+  (and (check (equal (partition-numbers (list (s/DwValDec64 100 2) (s/DwValDec64 1 0) (s/DwValDec64 11 1) (s/DwValDec64 10 1) (s/DwValDec64 110 2)))
+                     "100e-2:1 1e-0:2 10e-1:3 11e-1:1 110e-2:2 ") "Dec64 partitions across scales")
+       (check (equal (partition-numbers (list (s/DwValDec64 5 -1) (s/DwValDec64 0 3) (s/DwValDec64 50 0) (s/DwValDec64 0 0) (s/DwValDec64 5 0)))
+                     "0e-3:1 0e-0:2 5e-0:1 5e--1:1 50e-0:2 ") "Dec64 partitions with zero and a negative scale")))
+
+;; True iff out[j] is the left-to-right average of its frame for every row j of partition rows [lo..hi).
+(def- mavg-part-ok ((perm i64-vec) (vals f64-vec) (out f64-vec) (lo i64) (hi i64) (j i64) (k i64)) -> bool
+  (if (fx>= j hi) t
+    (let* ((a (if (fx> (fx- j lo) k) (fx- j k) lo))
+           (want (f64/ (mavg-fold perm vals a (fx+ j 1) 0.0) (f64 (fx+ (fx- j a) 1)))))
+      (and (equal (exact-str (s/DwValF64 (f64-vec-ref out (i64-vec-ref perm j)))) (exact-str (s/DwValF64 want)))
+           (mavg-part-ok perm vals out lo hi (fx+ j 1) k)))))
+
+;; Add vals[perm[i]] for i in [a..b) from left to right.
+(def- mavg-fold ((perm i64-vec) (vals f64-vec) (a i64) (b i64) (acc f64)) -> f64
+  (if (fx>= a b) acc (mavg-fold perm vals (fx+ a 1) b (f64+ acc (f64-vec-ref vals (i64-vec-ref perm a))))))
+
+;; Check partitions [i..np) of a moving average.
+(def- mavg-parts-ok ((lay ew/DwWinLayout) (vals f64-vec) (out f64-vec) (i i64) (k i64)) -> bool
+  (if (fx>= i (ew/dwwinlayout-n-parts lay)) t
+    (let ((lo (i64-vec-ref (ew/dwwinlayout-starts lay) i)))
+      (and (mavg-part-ok (ew/dwwinlayout-perm lay) vals out lo (i64-vec-ref (ew/dwwinlayout-starts lay) (fx+ i 1)) lo k)
+           (mavg-parts-ok lay vals out (fx+ i 1) k)))))
+
+;; Random partition keys below m.
+(def- fill-parts ((v !i64-vec) (i i64) (n i64) (r i64) (m i64)) -> i64-vec
+  (if (fx>= i n) v (fill-parts (i64-vec-set v i (rng-pick r m)) (fx+ i 1) n (rng-next r) m)))
+
+;; Random boundary floats.
+(def- fill-edge-f64 ((v !f64-vec) (i i64) (n i64) (r i64)) -> f64-vec
+  (if (fx>= i n) v (fill-edge-f64 (f64-vec-set v i (edge-f64 (rng-pick r 40))) (fx+ i 1) n (rng-next r))))
+
+;; Moving averages with k <= 16 (four frames at a time) equal one left-to-right fold per frame, bit for bit.
+(def- mavg-fuzz-lp ((i i64) (r i64)) -> bool
+  (if (fx<= i 0) t
+    (let* ((n (rng-pick r 70)) (k (fxmod i 17)) (r2 (rng-next r))
+           (pk (fill-parts (i64-vec-make n 0) 0 n r2 (fx+ 1 (rng-pick r2 3)))) (od (fill-parts (i64-vec-make n 0) 0 n (rng-next r2) 9))
+           (vals (fill-edge-f64 (s/dw-make-f64-vec-mut n 0.0) 0 n (rng-next (rng-next r2)))))
+      (check (match (ew/dw-win-partition-order pk od nil)
+               ((res/Ok lay) (match (ew/dw-win-moving-avg-f64 lay vals k) ((res/Ok out) (mavg-parts-ok lay vals out 0 k)) (_ nil)))
+               (_ nil))
+             (cat "moving average case " (str i)))
+      (mavg-fuzz-lp (fx- i 1) (rng-next (fx+ r2 i))))))
+
+;; Short moving averages keep the exact fold order of every frame.
+(def- test-mavg-fold-order () -> bool (mavg-fuzz-lp 1700 424242))
+
 ;; Run all Wave 2Q regression tests.
 (def run-all () -> bool
   (and
@@ -1270,7 +1627,15 @@
     (test-q14-last-chunk)
     (test-not-in-empty-build)
     (test-3vl-and-not-table)
-    (test-semi-bits-merge-short-reset)))
+    (test-semi-bits-merge-short-reset)
+    (test-window-oracle)
+    (test-minmax-mixed-ties)
+    (test-moving-min-ties)
+    (test-many-key-sort)
+    (test-lead-past-partitions)
+    (test-partition-above-vector-limit)
+    (test-dec-scale-partitions)
+    (test-mavg-fold-order)))
 
 ;; Entry point returning pass marker.
 (def main () -> str

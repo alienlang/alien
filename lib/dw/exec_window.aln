@@ -236,15 +236,57 @@
   (def- mavg-direct-sum ((perm i64-vec) (vals f64-vec) (a i64) (b i64) (acc f64)) -> f64
     (if (fx>= a b) acc (mavg-direct-sum perm vals (fx+ a 1) b (f64+ acc (f64-vec-ref vals (i64-vec-ref perm a))))))
 
-  ;; Direct moving average loop for small k <= 16 over one partition slice perm[lo..lo+cnt).
-  (def- mavg-direct-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (lo i64) (j i64) (cnt i64) (k i64)) -> !f64-vec
-    (if (fx>= j cnt)
+  ;; Moving average at rows [i..hi) whose frames all start at the partition start, carrying the left-to-right sum.
+  ;; @opt-hot
+  (def- mavg-ramp-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (i i64) (hi i64) (cnt i64) (acc f64)) -> !f64-vec
+    (if (fx>= i hi)
       out
-      (let* ((wlo (if (fx> j k) (fx- j k) 0))
-             (wlen (fx+ (fx- j wlo) 1))
-             (wsum (mavg-direct-sum perm vals (fx+ lo wlo) (fx+ lo (fx+ j 1)) 0.0))
-             (ridx (i64-vec-ref perm (fx+ lo j))))
-        (mavg-direct-loop perm vals (f64-vec-set out ridx (f64/ wsum (f64 wlen))) lo (fx+ j 1) cnt k))))
+      (let* ((ridx (i64-vec-ref perm i)) (s (f64+ acc (f64-vec-ref vals ridx))))
+        (mavg-ramp-loop perm vals (f64-vec-set out ridx (f64/ s (f64 cnt))) (fx+ i 1) hi (fx+ cnt 1) s))))
+
+  ;; Value at row i in window order.
+  (def- perm-f64 ((perm i64-vec) (vals f64-vec) (i i64)) -> f64 (f64-vec-ref vals (i64-vec-ref perm i)))
+
+  ;; Store the average s / d of the frame that ends at row i in window order.
+  (def- put-avg ((perm i64-vec) (out !f64-vec) (i i64) (s f64) (d f64)) -> !f64-vec
+    (f64-vec-set out (i64-vec-ref perm i) (f64/ s d)))
+
+  ;; Moving average of the full w-row frames that end at rows [i..hi), one frame at a time.
+  (def- mavg-direct-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (i i64) (hi i64) (w i64)) -> !f64-vec
+    (if (fx>= i hi)
+      out
+      (let ((avg (f64/ (mavg-direct-sum perm vals (fx- (fx+ i 1) w) (fx+ i 1) 0.0) (f64 w)))
+            (ridx (i64-vec-ref perm i)))
+        (mavg-direct-loop perm vals (f64-vec-set out ridx avg) (fx+ i 1) hi w))))
+
+  ;; Moving average of the full w-row frames that end at rows [i..hi), four frames at a time (hi - i is a positive
+  ;; multiple of 4). Each sum s0..s3 adds its own frame from left to right, exactly like mavg-direct-sum. Row c is the
+  ;; next one to read and x0..x2 are the three rows before it.
+  ;; @opt-hot
+  (def- mavg-quad-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (i i64) (hi i64) (w i64) (c i64)
+                        (x0 f64) (x1 f64) (x2 f64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx<= c (fx+ i 3))
+      (let ((x3 (f64-vec-ref vals (i64-vec-ref perm c))))
+        (mavg-quad-loop perm vals out i hi w (fx+ c 1) x1 x2 x3 (f64+ s0 x0) (f64+ s1 x1) (f64+ s2 x2) (f64+ s3 x3)))
+      (let* ((d (f64 w)) (a (fx- (fx+ i 5) w))
+             ((o1 !f64-vec) (put-avg perm (put-avg perm out i s0 d) (fx+ i 1) s1 d))
+             ((o2 !f64-vec) (put-avg perm (put-avg perm o1 (fx+ i 2) s2 d) (fx+ i 3) s3 d)))
+        (if (fx>= (fx+ i 4) hi) o2
+          (mavg-quad-loop perm vals o2 (fx+ i 4) hi w (fx+ a 3) (perm-f64 perm vals a) (perm-f64 perm vals (fx+ a 1))
+                          (perm-f64 perm vals (fx+ a 2)) 0.0 0.0 0.0 0.0)))))
+
+  ;; Direct moving average of partition rows [lo..hi) for k <= 16 or at most 16 rows: the frames that start at lo, then
+  ;; full frames in groups of four, then the last one to three.
+  (def- mavg-direct-part ((perm i64-vec) (vals f64-vec) (out !f64-vec) (lo i64) (hi i64) (k i64)) -> !f64-vec
+    (if (fx>= k (fx- (fx- hi lo) 1))
+      (mavg-ramp-loop perm vals out lo hi 1 0.0)
+      (let* ((w (fx+ k 1)) (r0 (fx+ lo w)) (r1 (fx- hi (fxand (fx- hi r0) 3)))
+             ((o1 !f64-vec) (mavg-ramp-loop perm vals out lo r0 1 0.0))
+             ((o2 !f64-vec)
+              (if (fx>= r0 r1) o1
+                (mavg-quad-loop perm vals o1 r0 r1 w (fx+ lo 4) (perm-f64 perm vals (fx+ lo 1)) (perm-f64 perm vals (fx+ lo 2))
+                                (perm-f64 perm vals (fx+ lo 3)) 0.0 0.0 0.0 0.0))))
+        (mavg-direct-loop perm vals o2 r1 hi w))))
 
   ;; Van Herk block-suffix fill: sfx[j] = sum of elements from j through end of block.
   ;; @opt-hot
@@ -273,7 +315,7 @@
         (vh-emit-loop perm vals sfx (f64-vec-set out ridx (f64/ wsum (f64 wlen)))
                       lo (fx+ j 1) cnt k last (if block-end 0 (fx+ pos 1)) prefix))))
 
-  ;; Iterate all partitions for subtraction-free O(N) moving AVG (direct for k <= 16, Van Herk O(N) for k > 16!).
+  ;; Iterate all partitions for subtraction-free O(N) moving AVG (direct for k <= 16 or at most 16 rows, Van Herk O(N) for k > 16!).
   (def- mavg-parts-loop ((starts i64-vec) (perm i64-vec) (vals f64-vec) (out !f64-vec)
                          (p i64) (np i64) (k i64)) -> f64-vec
     (if (fx>= p np)
@@ -282,7 +324,7 @@
              (hi (i64-vec-ref starts (fx+ p 1)))
              (cnt (fx- hi lo)))
         (if (or (fx<= k 16) (fx<= cnt 16))
-          (mavg-parts-loop starts perm vals (mavg-direct-loop perm vals out lo 0 cnt k) (fx+ p 1) np k)
+          (mavg-parts-loop starts perm vals (mavg-direct-part perm vals out lo hi k) (fx+ p 1) np k)
           (let* ((w (if (fx< k cnt) (fx+ k 1) cnt))
                  (sfx (if (fx= w cnt) (f64-vec-make 0 0.0)
                         (vh-fill-sfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo (fx- cnt 1) cnt w 0.0))))
