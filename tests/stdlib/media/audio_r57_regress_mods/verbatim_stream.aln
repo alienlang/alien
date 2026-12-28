@@ -1,0 +1,49 @@
+;;; tests/stdlib/media/audio_r57_regress_mods/verbatim_stream.aln -- FLAC VERBATIM fixtures with false frame headers hidden in PCM lanes.
+
+(module audio_r57_regress_mods.verbatim_stream
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import media_stdlib_helpers :only (be coded sx16))
+  (export hdr16 head16 trap-frame)
+
+  ;; Header bytes with their CRC-8 appended.
+  (def- with-crc8 ((h str)) -> str
+    (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+
+  ;; Header of frame num of a 44.1 kHz mono 16-bit stream: block size code bsc, then the uncommon block size bytes ext.
+  (def hdr16 ((bsc i64) (num i64) (ext str)) -> str
+    (with-crc8 (cat (bytes-byte 255) (bytes-byte 248) (bytes-byte (fxor (fxshl bsc 4) 9)) (bytes-byte 8) (coded num) ext)))
+
+  ;; fLaC and a last STREAMINFO block for 44.1 kHz mono 16-bit audio with block sizes minb..maxb, total and MD5 of xs.
+  (def head16 ((minb i64) (maxb i64) (xs (list i64))) -> str
+    (cat "fLaC" (bytes-byte 128) (be 34 3) (be minb 2) (be maxb 2) (be 0 3) (be 0 3)
+         (be (fxor (fxor (fxshl 44100 44) (fxshl 15 36)) (len xs)) 8) (pcm/md5-samples (i64-vec-from-list xs) (len xs) 16)))
+
+  ;; The bytes of h (even length) as signed 16-bit big-endian samples.
+  (def- words ((h str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len h)) (reverse acc) (words h (fx+ i 2) (cons (sx16 (fxor (fxshl (byte h i) 8) (byte h (fx+ i 1)))) acc))))
+
+  ;; Samples i..bs-1 of a trap frame: at each lane i = 10 (mod gap, gap > 0) with room, the CRC-16 crc of the frame
+  ;; bytes so far followed by the fake header words fw; small values elsewhere (crc covers every byte before lane i).
+  (def- trap-lanes ((i i64) (bs i64) (gap i64) (fw (list i64)) (crc i64) (tb i64-vec) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i bs) (reverse acc))
+      ((and (fx> gap 0) (fx= (fxmod i gap) 10) (fx<= (fx+ i (fx+ 1 (len fw))) bs))
+       (let ((ws (cons (sx16 crc) fw)))
+         (trap-lanes (fx+ i (len ws)) bs gap fw (fc/crc16-update tb crc (words-bytes ws (strbuf-new 16)) 0 (fx* 2 (len ws))) tb
+                     (append (reverse ws) acc))))
+      (t (let ((v (fx- (fxmod (fx* i 37) 101) 50)))
+           (trap-lanes (fx+ i 1) bs gap fw (fc/crc16-update tb crc (be (fxand v 65535) 2) 0 2) tb (cons v acc))))))
+
+  ;; 16-bit big-endian bytes of samples.
+  (def- words-bytes ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (words-bytes (cdr xs) (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr (car xs) 8) 255)) (fxand (car xs) 255)))))
+
+  ;; A VERBATIM frame with header hd and bs samples hiding the fake header fh at lane 10 of every gap lanes (none for
+  ;; gap 0): the frame bytes and its samples.
+  (def trap-frame ((hd str) (bs i64) (gap i64) (fh str)) -> (pair str (list i64))
+    (let* ((tb (fc/crc16-table)) (pre (cat hd (bytes-byte 2)))
+           (xs (trap-lanes 0 bs gap (words fh 0 nil) (fc/crc16 tb pre 0 (len pre)) tb nil))
+           (f (cat pre (words-bytes xs (strbuf-new (fx* 2 bs))))))
+      (cons (cat f (be (fc/crc16 tb f 0 (len f)) 2)) xs))))

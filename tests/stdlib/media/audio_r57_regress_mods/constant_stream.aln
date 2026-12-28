@@ -1,0 +1,27 @@
+;;; tests/stdlib/media/audio_r57_regress_mods/constant_stream.aln -- Fixed-size FLAC CONSTANT frames and streams with an optional CRC fault.
+
+(module audio_r57_regress_mods.constant_stream
+  (import flac_crc :as fc)
+  (import media_stdlib_helpers :only (be coded))
+  (export stream)
+
+  ;; Frame i of a fixed 192-sample-block stream (rate and depth from STREAMINFO) with one CONSTANT 8-bit subframe;
+  ;; bad flips the low bit of its CRC-16.
+  (def- frame ((i i64) (t8 i64-vec) (tb i64-vec) (bad bool)) -> str
+    (let* ((h0 (cat (bytes-byte 255) (bytes-byte 248) (bytes-byte 16) (bytes-byte 0) (coded i)))
+           (f (cat h0 (bytes-byte (fc/crc8-with t8 h0 0 (len h0))) (bytes-byte 0) (bytes-byte 0))))
+      (cat f (be (fxxor (fc/crc16 tb f 0 (len f)) (if bad 1 0)) 2))))
+
+  ;; fLaC and a last STREAMINFO block: 192-sample blocks, 44.1 kHz mono 8-bit, total samples and MD5 unknown.
+  (def- stream-head () -> str
+    (cat "fLaC" (bytes-byte 128) (be 34 3) (be 192 2) (be 192 2) (be 0 3) (be 0 3) (be (fxor (fxshl 44100 44) (fxshl 7 36)) 8)
+         (be 0 8) (be 0 8)))
+
+  ;; Appends frames i..n-1 (frame bad-at damaged).
+  (def- frames-loop ((i i64) (n i64) (bad-at i64) (t8 i64-vec) (tb i64-vec) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (frames-loop (fx+ i 1) n bad-at t8 tb (strbuf-push-str! sb (frame i t8 tb (fx= i bad-at))))))
+
+  ;; A stream of n frames whose frame bad-at (-1 for none) has a bad CRC-16.
+  (def stream ((n i64) (bad-at i64)) -> str
+    (frames-loop 0 n bad-at (fc/crc8-table) (fc/crc16-table) (strbuf-push-str! (strbuf-new (fx+ 64 (fx* 13 n))) (stream-head)))))

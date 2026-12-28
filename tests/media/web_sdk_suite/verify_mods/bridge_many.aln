@@ -1,0 +1,103 @@
+;;; tests/media/web_sdk_suite/verify_mods/bridge_many.aln -- JS bridge multi-picture reuse, region probes and instance renewal assertions.
+
+(module web_sdk_suite.verify_mods.bridge_many
+  (import sjson :as j)
+  (import web_sdk_suite.checks :only (chk chk-str chk-ints chk-strs))
+  (export verify-many)
+
+  ;; Largest integer among entries i..hi-1 of JSON array xs.
+  (def- max-jint ((xs (vec any)) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i hi) acc
+      (let ((v (int (at xs i)))) (max-jint xs (fx+ i 1) hi (if (fx> v acc) v acc)))))
+
+  ;; Assert every entry of JSON array xs is strict true.
+  (def- chk-all-true ((xs (vec any)) (i i64) (name str)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn (chk (j/json-true-p (at xs i)) (cat name "[" (str i) "]: result differs from a new instance"))
+             (chk-all-true xs (fx+ i 1) name))))
+
+  ;; Assert one many-pictures row: results equal those of new objects, exact error codes, and exactly these jobs started a new
+  ;; instance (1) or none (0). A decoder that needs less memory changes the pins; if none is left, lower the page cap.
+  (def- chk-many-row ((m (map str any)) (key str) (codes (list i64)) (opens (list i64))) -> bool
+    (let ((r (j/jget-map m key (map))) (nm (cat "many." key)))
+      (chk-ints (j/jget-vec r "codes" (vec)) codes 0 (cat nm ".codes"))
+      (chk (fx= (len (j/jget-vec r "same" (vec))) (length codes)) (cat nm ".same len"))
+      (chk-all-true (j/jget-vec r "same" (vec)) 0 (cat nm ".same"))
+      (chk-ints (j/jget-vec r "opens" (vec)) opens 0 (cat nm ".opens"))))
+
+  ;; Verify that one SDK object handles many large pictures: equal results, flat memory, at most one new instance per call.
+  (def verify-many ((m (map str any))) -> bool
+    (chk-str m "wire"
+             (cat "010000000000000002000000000000000000000000010000ffffffffffffff0f"
+                  "050000000000000006000000000000000000000007000000")
+             "many.wire")
+    (chk-many-row m "row" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                  (list 0 1 0 0 0 0 0 0 1 0 0 0 0 0 0 1 0 0 0 0))
+    (let ((mem (j/jget-vec (j/jget-map m "row" (map)) "mem" (vec))))
+      (chk (fx<= (max-jint mem 10 20 0) (max-jint mem 0 10 0)) "many.row.mem grows after the first 10 pictures"))
+    ;; Corrupt input and refused limits never start an instance, even on a full heap.
+    (chk-many-row m "errs" (list 0 4 3 2 4 0 3 4 0) (list 0 0 0 0 0 1 0 0 1))
+    (chk-many-row m "late" (list 3 3 0 3 0) (list 0 1 0 1 0))
+    (chk-many-row m "two" (list 0 0 0 0 0 0 0 0) (list 0 0 1 0 1 1 1 1))
+    (chk-many-row m "mixed" (list 0 0 0 0 0 0 0 0 0 0 0 0) (list 0 1 1 1 1 1 0 0 1 1 0 0))
+    (chk-many-row m "grown" (list 0 0 0 1 0) (list 0 1 1 0 0))
+    ;; Regions on a new object | on a full one: code, new instances, then each header probe, result buffer asked for beside
+    ;; the exchange buffer, and region decoder call. The object works afterwards. Wrong or unsupported input asks for no
+    ;; buffer and keeps the decoder's own code: outside (3), garbled, cut off, GIF, interlaced, 16-bit, above 16 MiB; then
+    ;; valid gray and RGB that fit; the last one needs no probe.
+    (chk-strs (j/jget-vec m "regions" (vec))
+              (list "1 0 probe region | 1 0 probe region" "1 0 probe region | 1 0 probe region"
+                    "1 0 probe region | 1 0 probe region" "2 0 probe region | 2 0 probe region"
+                    "4 0 probe region | 4 0 probe region" "2 0 probe region | 2 0 probe region"
+                    "2 0 probe region | 2 0 probe region" "2 0 probe region | 2 0 probe region"
+                    "3 0 probe region | 3 0 probe region" "0 0 probe region | 0 0 probe region"
+                    "0 0 probe region | 0 0 probe region" "0 0 probe 630000 region | 0 0 probe 630000 region"
+                    "0 0 probe 810000 region | 0 0 probe 810000 region" "0 0 probe 600000 region | 0 0 probe 600000 region"
+                    "0 0 probe 3247204 region | 0 1 probe 3247204 region 3247204 region" "0 0 region | 0 1 region region")
+              0 "many.regions")
+    (chk-all-true (j/jget-vec m "regionsEq" (vec)) 0 "many.regionsEq")
+    ;; A buffer refused again in the new instance is code 5, and the object still works.
+    (chk-strs (j/jget-vec m "refused5" (vec)) (list "5 1 probe 3247204 region 3247204 region" "5 1 probe 3247204 region 3247204 region")
+              0 "many.refused5")
+    ;; Input whose probe does not show that the region decoder refuses it: gray with alpha, gray and RGB with tRNS, a 4-bit
+    ;; palette, a cut-off scan; then a valid palette with tRNS. First with granted, then with refused result buffers: the
+    ;; decoder's own code comes back without a new instance, and only the valid picture ends in code 5.
+    (chk-strs (j/jget-vec m "granted" (vec))
+              (list "2 0 probe 1260000 region | 2 0 probe 1260000 region"
+                    "2 0 probe 1260000 region | 2 0 probe 1260000 region"
+                    "2 0 probe 2520000 region | 2 0 probe 2520000 region"
+                    "2 0 probe 1890000 region | 2 0 probe 1890000 region"
+                    "4 0 probe 1890000 region | 4 1 probe 1890000 region 1890000 region"
+                    "0 0 probe 2520000 region | 0 1 probe 2520000 region 2520000 region")
+              0 "many.granted")
+    (chk-strs (j/jget-vec m "denied5" (vec))
+              (list "2 0 probe 1260000 region | 2 0 probe 1260000 region"
+                    "2 0 probe 1260000 region | 2 0 probe 1260000 region"
+                    "2 0 probe 2520000 region | 2 0 probe 2520000 region"
+                    "2 0 probe 1890000 region | 2 0 probe 1890000 region"
+                    "4 0 probe 1890000 region | 4 0 probe 1890000 region"
+                    "5 1 probe 2520000 region 2520000 region | 5 1 probe 2520000 region 2520000 region")
+              0 "many.denied5")
+    ;; Impossible probe statuses (-8, -9, -99, NaN, 2, -1.5, 0): code 8, no new instance, stopped, no module, no decoder call.
+    (chk-strs (j/jget-vec m "badProbe" (vec)) (list "8 0 1 0 0" "8 0 1 0 0" "8 0 1 0 0" "8 0 1 0 0" "8 0 1 0 0" "8 0 1 0 0" "8 0 1 0 0")
+              0 "many.badProbe")
+    ;; Every error code of the probe (-1 to -7) leaves the region to the decoder, which asks for its size first.
+    (chk-strs (j/jget-vec m "refusedProbe" (vec)) (list "0 0 0 1 2" "0 0 0 1 2" "0 0 0 1 2" "0 0 0 1 2" "0 0 0 1 2" "0 0 0 1 2" "0 0 0 1 2")
+              0 "many.refusedProbe")
+    ;; A picture that fills even an empty heap gets one new instance, then stops the object as before.
+    (chk-ints (j/jget-vec m "over" (vec)) (list 8 8 1 8 2) 0 "many.over")
+    ;; No message, another message, and one that throws, is no number, leaves the memory, only has the text after its NUL or
+    ;; later, or is cut short: each is a trap that stops the object without a new instance and lets go of the module.
+    (chk-ints (j/jget-vec m "trap" (vec)) (list 8 0 1 0 8 0 1 0 8 0 1 0 8 0 1 0 8 0 1 0 8 0 1 0 8 0 1 0 8 0 1 0 8 0 1 0)
+              0 "many.trap")
+    ;; The exact message and a refused result buffer each get one new instance.
+    (chk-ints (j/jget-vec m "full" (vec)) (list 0 1 0 1 0 1 0 1) 0 "many.full")
+    ;; With a refused buffer, a limit error of the region decoder stays code 3 without a new instance; a thumbnail, whose
+    ;; size was asked before, is not decoded again in the full instance.
+    (chk-ints (j/jget-vec m "limited" (vec)) (list 3 0 0 1 0 1 0 1 1) 0 "many.limited")
+    ;; The size question and the sized call share one new instance: a second full heap stops the object.
+    (chk-ints (j/jget-vec m "budget" (vec)) (list 8 1 1 0 1 0) 0 "many.budget")
+    ;; A host that refuses a new instance stops the object; the full instance was let go before the request.
+    (chk-ints (j/jget-vec m "denied" (vec)) (list 8 1 8 1) 0 "many.denied")
+    ;; dispose() during the renewal wins: no instance and no module stay behind.
+    (chk-ints (j/jget-vec m "closed" (vec)) (list 9 0 1 0 0 9) 0 "many.closed")))

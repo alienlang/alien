@@ -1,0 +1,33 @@
+;;; tests/media/web_sdk_suite/verify_mods/bridge_security.aln -- JS bridge input validation and trap assertions.
+
+(module web_sdk_suite.verify_mods.bridge_security
+  (import sjson :as j)
+  (import web_sdk_suite.checks :only (chk chk-bool chk-ints chk-err chk-errs-loop chk-traps-loop))
+  (export verify-bridge-sec-and-traps)
+
+  ;; Verify Section 3 security (Uint8Array subclass byteLength spoofing, forged prototype, detached) & trap checks.
+  (def verify-bridge-sec-and-traps ((b (map str any))) -> bool
+    (let ((sec (j/jget-map b "sec" (map))))
+      (chk (fx= (len (j/jget-vec sec "spoofErrs" (vec))) 8) "bridge.sec.spoofErrs len")
+      (chk-errs-loop (j/jget-vec sec "spoofErrs" (vec)) 3 0 "bridge.sec.spoofErrs")
+      (chk-bool sec "spoofCanary" t "bridge.sec.spoofCanary")
+      (chk-err (j/jget-map sec "forgedErr" (map)) 1 "" "bridge.sec.forgedErr")
+      (chk-err (j/jget-map sec "detErr" (map)) 1 "" "bridge.sec.detErr")
+      (chk-err (j/jget-map sec "mutErr" (map)) 1 "" "bridge.sec.mutErr")
+      (chk (fx= (len (j/jget-vec sec "taErrs" (vec))) 14) "bridge.sec.taErrs len")
+      (chk-errs-loop (j/jget-vec sec "taErrs" (vec)) 1 0 "bridge.sec.taErrs")
+      (chk-bool sec "realmOk" t "bridge.sec.realmOk")
+      (let ((bpe (j/jget-vec sec "badProfErrs" (vec))))
+        (chk (fx= (len bpe) 22) "bridge.sec.badProfErrs len")
+        (chk-errs-loop bpe 1 0 "bridge.sec.badProfErrs")
+        (chk-err (at bpe 0) 1 "got 2" "bridge.sec.badProfErrs.num")
+        (chk-err (at bpe 16) 1 "got symbol" "bridge.sec.badProfErrs.sym")
+        (chk-err (at bpe 18) 1 "got object" "bridge.sec.badProfErrs.nullproto")
+        (chk-err (at bpe 20) 1 "got object" "bridge.sec.badProfErrs.throwstr"))
+      (chk-ints (j/jget-vec sec "autoProfs" (vec)) (list 0 1) 0 "bridge.sec.autoProfs")
+      (chk (fx= (len (j/jget-vec b "traps" (vec))) 16) "bridge.traps len")
+      (chk-traps-loop (j/jget-vec b "traps" (vec)) 0 "bridge.traps")
+      (chk (fx= (len (j/jget-vec b "freeTraps" (vec))) 3) "bridge.freeTraps len")
+      (chk-traps-loop (j/jget-vec b "freeTraps" (vec)) 0 "bridge.freeTraps")
+      (chk-err (j/jget-map b "nonPErr" (map)) 3 "" "bridge.nonPErr")
+      (chk-bool b "nonPTrapped" nil "bridge.nonPTrapped"))))

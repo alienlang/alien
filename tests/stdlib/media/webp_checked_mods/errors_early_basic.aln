@@ -1,0 +1,79 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_early_basic.aln -- Checked WebP argument, RIFF, VP8 and VP8L errors -1 through -5.
+
+(module webp_checked_mods.errors_early_basic
+  (import webp_checked :as webp)
+  (import webp_checked_mods.fixtures :only
+    (u8-from-str u8-of u8-concat le32 mk-chunk mk-riff mk-vp8-pay val-def check-magic-flips check-short-metas))
+  (export test-errors-1-to-5)
+
+  ;; Test primitives, short-meta clearing, and error codes -1..-5.
+  (def test-errors-1-to-5 () -> bool
+    (let* ((ok32 (webp/webp-encode-vp8l-1x1-into 10 20 30 255 (u8-vec-make 32 170) 0))
+           (ok-vp8 (mk-riff (list (mk-chunk "VP8 " (mk-vp8-pay 4 3)))))
+           ;; -2 cases: <20B, riff_size < 12, riff_size > 2^32-10, riff_size > avail-8
+           (short19 (u8-vec-make 19 0))
+           (rsz-small (u8-concat (list (u8-from-str "RIFF") (le32 8) (u8-from-str "WEBP") (u8-vec-make 8 0))))
+           (rsz-over (u8-concat (list (u8-from-str "RIFF") (le32 99) (u8-from-str "WEBP") (u8-vec-make 8 0))))
+           (rsz-rfc-max (u8-concat (list (u8-from-str "RIFF") (le32 4294967287) (u8-from-str "WEBP") (u8-vec-make 8 0))))
+           ;; -3 cases: chunk exceeds riff_end, odd missing pad, odd nonzero pad under STRICT-PAD, bad first chunk
+           (c-over (u8-concat (list (u8-from-str "RIFF") (le32 16) (u8-from-str "WEBP")
+                                    (u8-from-str "VP8L") (le32 9) (u8-vec-make 4 0))))
+           (odd-nopad (u8-concat (list (u8-from-str "RIFF") (le32 17) (u8-from-str "WEBP")
+                                       (u8-from-str "VP8L") (le32 5) (u8-of (list 47 0 0 0 0)))))
+           (odd-nzpad (u8-concat (list (u8-from-str "RIFF") (le32 18) (u8-from-str "WEBP")
+                                       (u8-from-str "VP8L") (le32 5) (u8-of (list 47 0 0 0 0 99)))))
+           (bad-first (mk-riff (list (mk-chunk "JUNK" (u8-vec-make 4 0)))))
+           ;; -4 cases: VP8 < 10B, non-keyframe, ver > 3, show=0, bad sync, w=0, h=0, p0 past end
+           (vp8-short (mk-riff (list (mk-chunk "VP8 " (u8-vec-make 9 0)))))
+           (vp8-inter (mk-riff (list (mk-chunk "VP8 " (u8-of (list 17 0 0 157 1 42 4 0 3 0))))))
+           (vp8-ver4 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 24 0 0 157 1 42 4 0 3 0))))))
+           (vp8-noshow (mk-riff (list (mk-chunk "VP8 " (u8-of (list 0 0 0 157 1 42 4 0 3 0))))))
+           (vp8-sync (mk-riff (list (mk-chunk "VP8 " (u8-of (list 16 0 0 157 2 42 4 0 3 0))))))
+           (vp8-w0 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 16 0 0 157 1 42 0 0 3 0))))))
+           (vp8-h0 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 16 0 0 157 1 42 4 0 0 0))))))
+           (vp8-p0 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 48 0 0 157 1 42 4 0 3 0))))))
+           ;; -5 cases: VP8L < 5B, bad sig != 0x2F, reserved version != 0
+           (vp8l-short (mk-riff (list (mk-chunk "VP8L" (u8-of (list 47 0 0 0))))))
+           (vp8l-sig (mk-riff (list (mk-chunk "VP8L" (u8-of (list 46 0 0 0 0))))))
+           (vp8l-ver (mk-riff (list (mk-chunk "VP8L" (u8-of (list 47 0 0 0 32)))))))
+      (and (webp/webp-flags-valid? 0) (webp/webp-flags-valid? 31)
+           (not (webp/webp-flags-valid? -1)) (not (webp/webp-flags-valid? 32))
+           (webp/webp-has-magic? ok32 0 32) (not (webp/webp-has-magic? short19 0 19))
+           (check-short-metas ok32 0)
+           ;; -1 bad args/bounds/flags/caps
+           (fx= (webp/webp-validate ok32 -1 32 0 16 256 4 256 16) -1)
+           (fx= (webp/webp-validate ok32 0 33 0 16 256 4 256 16) -1)
+           (fx= (webp/webp-validate ok32 5 4 0 16 256 4 256 16) -1)
+           (fx= (webp/webp-validate ok32 0 32 32 16 256 4 256 16) -1)
+           (fx= (webp/webp-validate ok32 0 32 0 -1 256 4 256 16) -1)
+           (fx= (webp/webp-validate ok32 0 32 0 16 -1 4 256 16) -1)
+           (fx= (webp/webp-validate ok32 0 32 0 16 256 -1 256 16) -1)
+           (fx= (webp/webp-validate ok32 0 32 0 16 256 4 -1 16) -1)
+           (fx= (webp/webp-validate ok32 0 32 0 16 256 4 256 -1) -1)
+           ;; -2 magic/truncation
+           (check-magic-flips ok32 0)
+           (fx= (val-def short19 0) -2)
+           (fx= (val-def rsz-small 0) -2)
+           (fx= (val-def rsz-over 0) -2)
+           (not (webp/webp-has-magic? rsz-rfc-max 0 20))
+           (fx= (val-def rsz-rfc-max 0) -2)
+           ;; -3 chunk / pad / unknown first
+           (fx= (val-def c-over 0) -3)
+           (fx= (val-def odd-nopad 0) -3)
+           (fx= (val-def odd-nzpad 0) 26)
+           (fx= (val-def odd-nzpad 2) -3)
+           (fx= (val-def bad-first 0) -3)
+           ;; -4 VP8 header
+           (fx= (val-def ok-vp8 0) (u8-vec-len ok-vp8))
+           (fx= (val-def vp8-short 0) -4)
+           (fx= (val-def vp8-inter 0) -4)
+           (fx= (val-def vp8-ver4 0) -4)
+           (fx= (val-def vp8-noshow 0) -4)
+           (fx= (val-def vp8-sync 0) -4)
+           (fx= (val-def vp8-w0 0) -4)
+           (fx= (val-def vp8-h0 0) -4)
+           (fx= (val-def vp8-p0 0) -4)
+           ;; -5 VP8L header
+           (fx= (val-def vp8l-short 0) -5)
+           (fx= (val-def vp8l-sig 0) -5)
+           (fx= (val-def vp8l-ver 0) -5)))))

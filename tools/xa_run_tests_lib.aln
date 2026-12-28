@@ -1324,7 +1324,20 @@
     "tests/game/v10_wasm_simd/parser_mods/sections.aln"
     "tests/media/r5_m1i_jdec_mods/baseline_jdec.aln"
     "tests/media/r5_m1i_jdec_mods/baseline_lut2.aln"
-))
+      "tests/media/web_sdk_suite/verify_mods/bridge_core.aln"
+      "tests/media/web_sdk_suite/verify_mods/bridge_many.aln"
+      "tests/media/web_sdk_suite/verify_mods/bridge_security.aln"
+      "tests/stdlib/media/audio_r57_regress_mods/constant_stream.aln"
+      "tests/stdlib/media/audio_r57_regress_mods/decode_expectations.aln"
+      "tests/stdlib/media/audio_r57_regress_mods/false_sync.aln"
+      "tests/stdlib/media/audio_r57_regress_mods/scan_limits.aln"
+      "tests/stdlib/media/audio_r57_regress_mods/verbatim_stream.aln"
+      "tests/stdlib/media/gif_webp/bmp_gif_mods/bitmap.aln"
+      "tests/stdlib/media/gif_webp/bmp_gif_mods/gif_animation.aln"
+      "tests/stdlib/media/gif_webp/bmp_gif_mods/gif_decode.aln"
+      "tests/stdlib/media/gif_webp/bmp_gif_mods/gif_subblocks.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_early_basic.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_early_extended.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
