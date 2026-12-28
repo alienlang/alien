@@ -1,9 +1,9 @@
 ;;; Pure tests for lib/db_mobile/sync_tree.aln against an independent oracle, a map of digests that is searched digit by
 ;;; digit: masking and child arithmetic at every depth 0..16 (also where digit 7 spans both halves of the key and where
 ;;; digit 15 has one bit), all queries on every prefix of a key, splits and merges at one and at several levels with exact
-;;; node counts, older trees that stay unchanged, cursors before, inside and after a compressed subtree, and invalid
-;;; arguments of every API, and fast-path regressions at every differing bit, in uneven split runs, and for absent
-;;; deletes and collapses. Pure (--caps none --strict-types).
+;;; node counts, singleton first/last digit runs across an empty digit, older trees that stay unchanged, cursors before,
+;;; inside and after a compressed subtree, invalid arguments of every API, and fast-path regressions at every differing
+;;; bit, in uneven split runs, and for absent deletes and collapses. Pure (--caps none --strict-types).
 ;;; Prints 0 when every group passes; a failed check stops with its name.
 
 (import result :as res)
@@ -325,5 +325,26 @@
                      (depths-ok s-d7 (rg/make-mixedkey 5 0) 0)
                      (depths-ok s-d7 (rg/make-mixedkey 5 1024000000) 0))))))
 
+;; Force an overfull leaf with a singleton first and last digit run, separated by absent digits.
+(def- g-split-runs () -> bool
+  (let* ((first (mk 0 1))
+         (last (mk 0 4096))
+         (short (ft/make-prefix 15 first))
+         (single (ft/make-prefix 16 first))
+         (final (ft/make-prefix 16 last))
+         (gap (ft/make-prefix 16 (mk 0 1024)))
+         (before (change (none) (pks-at 0 512 574) 9))
+         (split (change (change before (list (rg/unmix-pk first)) 9) (list (rg/unmix-pk last)) 9))
+         (tr (both-tree split)))
+    (and (f/chk "short prefix rejects the unaligned last bit" (not (ft/prefix-valid-p short)))
+         (f/chk "full prefix preserves the last bit"
+                (and (ft/prefix-contains-p single first) (not (ft/prefix-contains-p single (mk0)))))
+         (f/chk "empty digit between runs" (null (f/must "empty range" (ft/fpt-range-after tr gap nil (mk0) 1))))
+         (f/want "split into first, middle and final digit runs" 4 (nodes split))
+         (f/chk "first singleton run" (ft/fpsummary-eq (pages-sum split single 1 1 nil (mk0) (ft/fpsummary-empty))
+                                                      (oracle split single)))
+         (f/chk "final singleton run" (ft/fpsummary-eq (pages-sum split final 1 1 nil (mk0) (ft/fpsummary-empty))
+                                                      (oracle split final))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
-(def main () -> i64 (if (and (g-prefixes) (g-split-merge) (g-nested) (g-fast-path-regressions)) 0 1))
+(def main () -> i64 (if (and (g-split-runs) (g-prefixes) (g-split-merge) (g-nested) (g-fast-path-regressions)) 0 1))

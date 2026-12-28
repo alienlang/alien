@@ -14,11 +14,14 @@
 ;;; 5. Budgeted merges: progress past a clean segment that fills the budget, idle calls that change nothing, and price
 ;;;    bounds of mapped segments vs the bytes a merge really stores (search_merge_large_test.aln has the 64 MiB case
 ;;;    and the overlong-term rewrite).
+;;; 6. Compact prefix writes: deleted hits, max-over-expansions, delta replacement, and empty queries.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 (import search_cases_a :as a)
 (import search_cases_b :as b)
 (import search_cases_c :as c)
 (import search_cases_d :as d)
+(import search_common :as h)
+(import db_mobile.search :as sr)
 (import db_mobile.search_util :as su)
 
 ;; Check 0..20 elements, including both final run directions and an unpaired run of each width.
@@ -78,9 +81,39 @@
          (equal (su/sort-term-pairs (list p1 p2 p3 p4 p5 p6 p7 p8 p9))
                 (list p9 p8 p5 p6 p4 p7 p1 p3 p2)))))
 
+;; Exercise the compact prefix intersection across a gap, a deleted hit and two expansions in one document.
+(def- g-prefix-writes () -> bool
+  (let* ((sd (h/mk-sdef t t))
+         (rows (list (h/fixture-row 10 "alpha" nil 1)
+                     (h/fixture-row 20 "marker alpha alpha" nil 2)
+                     (h/fixture-row 30 "alpine" nil 3)
+                     (h/fixture-row 40 "marker alpine" "alpha alpha alpha" 4)
+                     (h/fixture-row 50 "marker zebra" nil 5)
+                     (h/fixture-row 60 "marker alpine" nil 6))))
+    (h/with-ok ((idx (sr/search-bulk-load sd rows)))
+      (let* ((om (map 10 (cdr (nth 0 rows)) 30 (cdr (nth 2 rows)) 40 (cdr (nth 3 rows))
+                      50 (cdr (nth 4 rows)) 60 (cdr (nth 5 rows))))
+             (base (h/make-stepres t (sr/search-delete idx 20) om))
+             (put40 (cdr (h/fixture-row 40 "marker zebra" nil 7)))
+             (over (h/put-step base 40 put40))
+             (over-idx (h/stepres-idx over)))
+        (and (h/stepres-ok over)
+             ;; One expansion, then an intersection that takes the best score of two expansions.
+             (h/query-matches-oracle-p (h/stepres-idx base) (h/stepres-om base) sd "alph" 2 nil)
+             (h/query-matches-oracle-p (h/stepres-idx base) (h/stepres-om base) sd "marker alp" 2 nil)
+             ;; The replacement in the delta shadows the old text.
+             (h/text-match-p over-idx "alp" 6 (list 10 30 60))
+             (h/text-match-p over-idx "zeb" 2 (list 40 50))
+             ;; Empty queries on a live index.
+             (h/with-ok ((q (sr/search-query over-idx " -" (sr/make-searchopts 2 t 1) nil))
+                         (pks (sr/search-matches over-idx " -" 2 t)))
+               (and (null (sr/searchqueryresult-hits q)) (null (sr/searchqueryresult-next-cache q))
+                    (not (sr/searchqueryresult-cache-hit q)) (null pks))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
+    ((not (g-prefix-writes)) 31)
     ((not (g-term-pack-limit)) 28)
     ;; A 25-byte term can differ outside both the first and the last comparison word.
     ((not (term-boundary-p "abcde0000000a000000000000" "abcde0000000b000000000000")) 30)
