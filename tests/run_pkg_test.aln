@@ -3112,6 +3112,65 @@
                   built)))
       (run-peak-live-cases-rt repo-dir alien tmp-dir label file extra fns marker limits (cdr modes) ran))))
 
+;; Runs the four h2_ws_regress allocation cases for one mode against shared binary bin, threading the tally.
+;; Each case runs in its own fresh process under --gc-stats with the original marker and limits.
+(def- run-h2ws-regress-cases-list (bin gc-flags mode-label cases tally) (!io !fs-ro !exec)
+  (if (null cases)
+    tally
+    (let* ((c (car cases))
+           (case-label (nth 0 c))
+           (fn (nth 1 c))
+           (marker (nth 2 c))
+           (limits (nth 3 c))
+           (lbl (cat case-label " " mode-label))
+           (desc (cat lbl " " (limits-text limits) " " fn))
+           (cmd (cons bin gc-flags)))
+      (run-h2ws-regress-cases-list bin gc-flags mode-label (cdr cases)
+        (run-peak-live-case cmd desc fn marker limits tally)))))
+
+;; Runs main plus the four allocation cases in each remaining mode against the shared O1/O2 binaries.
+;; A failed build still fails main in each of its modes and skips its cases, as the separate rows did.
+(def- run-h2ws-regress-modes-in (repo-dir modes bin-o1 bin-o2 tally) (!io !fs-ro !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (flags (mode-flags m))
+           (bin (if (equal (car flags) "-O1") bin-o1 bin-o2))
+           (gc-flags (cdr flags))
+           (mode-label (mode-label m))
+           (main-desc (cat "h2_ws_regress review-finding reproducers" " " mode-label))
+           (main-res (sh/exec-in-dir repo-dir nil (append (list bin "--call" "main") gc-flags) ""))
+           (t1 (check-exec-result main-desc main-res "ALL_TESTS_PASSED" nil tally))
+           (cases (list
+             (list "h2_ws_regress Huffman limit allocation" "huff-alloc" "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0))
+             (list "h2_ws_regress per-encoder setup allocation (256 encoders)" "enc-alloc" "H2WS_ENC_ALLOC_OK" (mem-limits 1048576 8388608 0))
+             (list "h2_ws_regress warmed-encoder pair-table allocation (64 warmed encoders)" "enc-warm-alloc" "H2WS_ENC_WARM_ALLOC_OK" (mem-limits 1048576 8388608 0))
+             (list "h2_ws_regress pending SETTINGS O(1) queue allocation (2500 pipelined)" "pendq-alloc" "H2WS_PENDQ_ALLOC_OK" (mem-limits 4194304 33554432 0))))
+           (t2 (if (not (sh/file-p bin))
+                 t1
+                 (run-h2ws-regress-cases-list bin gc-flags mode-label cases t1))))
+      (run-h2ws-regress-modes-in repo-dir (cdr modes) bin-o1 bin-o2 t2))))
+
+;; Builds h2_ws_regress_test.aln once per optimization level and runs main plus the four allocation
+;; peak-live cases in every mode, each in a fresh process with the original labels, markers and limits.
+;; A --bin build with -O1/-O2 carries no compile-time --gc-size, so GC modes pass --gc-size 65536 at
+;; startup exactly as the direct --run form forwarded it; the suite is pure (--caps none) with no writes
+;; beside argv[0], so fresh-process reuse isolates heaps exactly as the per-mode builds did.
+(def- run-h2ws-regress-shared (repo-dir alien tmp-dir modes tally) (!io !fs-ro !exec)
+  (let* ((file "tests/stdlib/net/h2_ws_regress_test.aln")
+         (extra (list "--strict-types" "--caps" "none"))
+         (bin-o1 (sh/path-join tmp-dir "h2ws_regress_o1"))
+         (bin-o2 (sh/path-join tmp-dir "h2ws_regress_o2"))
+         (t1 (if (mode-opt-seen-p "-O1" modes)
+               (run-marker-check repo-dir "h2_ws_regress shared build -O1"
+                 (append (list alien "-O1") (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin-o1))) nil nil tally)
+               tally))
+         (t2 (if (mode-opt-seen-p "-O2" modes)
+               (run-marker-check repo-dir "h2_ws_regress shared build -O2"
+                 (append (list alien "-O2") (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin-o2))) nil nil t1)
+               t1)))
+    (run-h2ws-regress-modes-in repo-dir modes bin-o1 bin-o2 t2)))
+
 ;; Section graph: strict zero-capability compile, native and GC64K parity, and AArch64 execution.
 (def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec !try)
   (let* ((flags (list "--strict-types" "--caps" "none"))
@@ -6290,7 +6349,7 @@
         "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
       (rat run-h2ws-wasm)
       (rat run-hpack-shadow-pins)
-      (ra run-modes "h2_ws_regress review-finding reproducers" "tests/stdlib/net/h2_ws_regress_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-h2ws-regress-shared all)
       (rat run-pure-a64 "h2_ws_regress" "tests/stdlib/net/h2_ws_regress_test.aln")
       (ra run-modes "h2_ws_r68 GOAWAY race, reset-stream push, pruned tombstone and reserved-stream reproducers"
         "tests/stdlib/net/h2_ws_r68_regress_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -6303,22 +6362,10 @@
         strict "ALL_TESTS_PASSED digest=24daca87884f9d02810cf25620dc5e5da38fad5d4469392ece871b0ab3ca392b" all)
       (rat run-pure-a64 "http2_swar_parity" "tests/core/http2_swar_parity_test.aln")
       (rat run-pure-wasm32-compact "http2_swar_parity" "tests/core/http2_swar_parity_test.aln")
-      (r run-marker-check "h2_ws driver -O2 --fail-on-opt-fallback (7 H2 hot kernels)"
+      (r run-marker-check "h2_ws driver -O2 --fail-on-opt-fallback (23 H2/HPACK/WebSocket hot kernels)"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http.http2_frame/h2-prefetch-span,http.http2_frame/h2-prefetch-loop,http.http2_frame/h2-prefetch-tail"
+          "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http.http2_frame/h2-prefetch-span,http.http2_frame/h2-prefetch-loop,http.http2_frame/h2-prefetch-tail,http.hpack/hpack-encode,http.hpack/enc-loop,http.hpack/enc-cold-plan,http.hpack/enc-cold-emit,http.hpack/hpack-decode,http.hpack/dec-fields-fast,http.hpack/dec-lit-idx-fast,http.hpack/tb-insert,http.hpack_huff/huff-push-prefixed-str,http.hpack_huff/enc-all56-pair,http.hpack_huff/dec32-fast-core,http.hpack_huff/huff-decode-fast32-s-trusted,websocket/ws-mask-u8,websocket/mask-u8-xor-tile,websocket/ws-frame-write-u8,websocket/ws-frame-parse-header-u8"
           "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln") nil nil)
-      (r run-marker-check "h2_ws driver -O2 --fail-on-opt-fallback (16 HPACK + WebSocket hot kernels)"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "http.hpack/hpack-encode,http.hpack/enc-loop,http.hpack/enc-cold-plan,http.hpack/enc-cold-emit,http.hpack/hpack-decode,http.hpack/dec-fields-fast,http.hpack/dec-lit-idx-fast,http.hpack/tb-insert,http.hpack_huff/huff-push-prefixed-str,http.hpack_huff/enc-all56-pair,http.hpack_huff/dec32-fast-core,http.hpack_huff/huff-decode-fast32-s-trusted,websocket/ws-mask-u8,websocket/mask-u8-xor-tile,websocket/ws-frame-write-u8,websocket/ws-frame-parse-header-u8"
-          "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln") nil nil)
-      (rat run-peak-live-cases-rt "h2_ws_regress Huffman limit allocation" "tests/stdlib/net/h2_ws_regress_test.aln" strict ("huff-alloc")
-        "H2WS_HUFF_ALLOC_OK" (mem 16777216 33554432 0) all)
-      (rat run-peak-live-cases-rt "h2_ws_regress per-encoder setup allocation (256 encoders)" "tests/stdlib/net/h2_ws_regress_test.aln" strict
-        ("enc-alloc") "H2WS_ENC_ALLOC_OK" (mem 1048576 8388608 0) all)
-      (rat run-peak-live-cases-rt "h2_ws_regress warmed-encoder pair-table allocation (64 warmed encoders)" "tests/stdlib/net/h2_ws_regress_test.aln"
-        strict ("enc-warm-alloc") "H2WS_ENC_WARM_ALLOC_OK" (mem 1048576 8388608 0) all)
-      (rat run-peak-live-cases-rt "h2_ws_regress pending SETTINGS O(1) queue allocation (2500 pipelined)" "tests/stdlib/net/h2_ws_regress_test.aln" strict
-        ("pendq-alloc") "H2WS_PENDQ_ALLOC_OK" (mem 4194304 33554432 0) all)
       (ra run-modes "h2_ws_hostile crafted attacks + 100,000 mutants + Go/Node oracles" "tests/stdlib/net/h2_ws_hostile_test.aln"
         ("--strict-types" "--caps" "io,try,fs-ro,fs,exec") "H2WS_HOSTILE_OK ALL_TESTS_PASSED" all)
       (rat run-h2ws-hostile-a64) (rat run-checked-codec "http2_checked" "tests/stdlib/net/http2_checked_test.aln" "HTTP2_CHECKED_OK ALL_TESTS_PASSED")
