@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/vision_regress/review_mods/budgets_filters.aln -- Filter work limits and exact reflect box-blur regression.
+
+(module vision_regress.review_mods.budgets_filters
+  (export test-m2)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import media_stdlib_helpers :only (is-err?))
+  (import vision_regress.common :only (assert! ok-g fill-lcg))
+
+  ;; Naive O(r^2) reference 'reflect box blur at (x, y) to verify exact O(1) prefix-sum reflection math.
+  (def- naive-box-reflect-px ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (r i64)
+                              (dy i64) (dx i64) (acc i64)) -> i64
+    (cond
+      ((fx> dy r)
+       (let* ((k (fx+ (fxshl r 1) 1)) (area (fx* k k)))
+         (fx/ (fx+ acc (fxshr area 1)) area)))
+      ((fx> dx r) (naive-box-reflect-px src w h x y r (fx+ dy 1) (fx- 0 r) acc))
+      (t (let* ((sy (vc0/border-idx (fx+ y dy) h 'reflect))
+                (sx (vc0/border-idx (fx+ x dx) w 'reflect)))
+           (naive-box-reflect-px src w h x y r dy (fx+ dx 1) (fx+ acc (u8-vec-ref src (fx+ (fx* sy w) sx))))))))
+
+  ;; Verifies O(1) 'reflect box blur matches naive reference pixel-for-pixel on image g with radius r.
+  (def- check-box-reflect-eq ((g vis/GrayImg) (out vis/GrayImg) (r i64) (y i64) (x i64)) -> bool
+    (let ((w (vis/grayimg-w g)) (h (vis/grayimg-h g)))
+      (cond
+        ((fx>= y h) t)
+        ((fx>= x w) (check-box-reflect-eq g out r (fx+ y 1) 0))
+        (t (let ((want (naive-box-reflect-px (vis/grayimg-data g) w h x y r (fx- 0 r) (fx- 0 r) 0))
+                 (got (vis/vision-gray-at out x y)))
+             (assert! (fx= got want) "M2 O(1) reflect box blur matches naive reference")
+             (check-box-reflect-eq g out r y (fx+ x 1)))))))
+
+  ;; Runs M2 regressions: work budgets for template matching & bilateral, plus O(1) 'reflect box blur across thin/large-r shapes.
+  (def test-m2 () -> bool
+    (let* ((g512 (vis/make-grayimg 512 512 (u8-vec-make (fx* 512 512) 100)))
+           (t256 (vis/make-grayimg 256 256 (u8-vec-make (fx* 256 256) 100)))
+           (g1 (vis/make-grayimg 1 5 (fill-lcg (u8-vec-make 5 0) 0 5 1)))
+           (g2 (vis/make-grayimg 2 7 (fill-lcg (u8-vec-make 14 0) 0 14 2)))
+           (g3 (vis/make-grayimg 3 9 (fill-lcg (u8-vec-make 27 0) 0 27 3)))
+           (g11 (vis/make-grayimg 11 13 (fill-lcg (u8-vec-make 143 0) 0 143 4))))
+      (assert! (is-err? (vis/vision-match-template g512 t256)) "M2 template 512^2/256^2 rejected by budget")
+      (assert! (is-err? (vis/vision-bilateral g512 64 10.0 20.0)) "M2 bilateral 512^2 r=64 rejected by budget")
+      (check-box-reflect-eq g1 (ok-g (vis/vision-box-blur g1 7 'reflect) "br1") 7 0 0)
+      (check-box-reflect-eq g2 (ok-g (vis/vision-box-blur g2 9 'reflect) "br2") 9 0 0)
+      (check-box-reflect-eq g3 (ok-g (vis/vision-box-blur g3 11 'reflect) "br3") 11 0 0)
+      (check-box-reflect-eq g11 (ok-g (vis/vision-box-blur g11 19 'reflect) "br11") 19 0 0)
+      t))
+)

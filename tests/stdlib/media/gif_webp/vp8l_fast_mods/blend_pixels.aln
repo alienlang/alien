@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/gif_webp/vp8l_fast_mods/blend_pixels.aln -- Reference alpha blending and canvas rectangle comparisons.
+
+(module gif_webp.vp8l_fast_mods.blend_pixels
+  (export m2h-ref-blend m2h-check-blend-parity? m2h-check-rect-eq?)
+  (import gif_webp.common :only (rgba32))
+
+  ;; Reference libwebp BlendPixelNonPremult for one packed RGBA u32 pair.
+  (def m2h-ref-blend ((dst i64) (src i64)) -> i64
+    (let ((sa (fxshr src 24)))
+      (cond
+        ((fx= sa 0) dst)
+        ((fx= sa 255) src)
+        (t (let* ((da (fxshr dst 24)) (dfa (fxshr (fx* da (fx- 256 sa)) 8)) (ba (fx+ sa dfa))
+                  (sc (fx/ 16777216 ba))
+                  (r (fxshr (fx* (fx+ (fx* (fxand src 255) sa) (fx* (fxand dst 255) dfa)) sc) 24))
+                  (g (fxshr (fx* (fx+ (fx* (fxand (fxshr src 8) 255) sa) (fx* (fxand (fxshr dst 8) 255) dfa)) sc) 24))
+                  (b (fxshr (fx* (fx+ (fx* (fxand (fxshr src 16) 255) sa) (fx* (fxand (fxshr dst 16) 255) dfa)) sc) 24)))
+             (rgba32 r g b ba))))))
+
+  ;; Verifies composited canvas sub-rect [fx..fx+fw) x [fy..fy+fh) against BlendPixelNonPremult(f0, f1).
+  (def m2h-check-blend-parity? ((got u8-vec) (f0 u8-vec) (f1 u8-vec) (cw i64) (fx i64) (fy i64)
+                                 (fw i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((y (fx/ i fw)) (x (fx- i (fx* y fw)))
+             (co (fxshl (fx+ (fx* (fx+ fy y) cw) (fx+ fx x)) 2)) (so (fxshl i 2)))
+        (and (fx= (u8-vec-u32-at got co) (m2h-ref-blend (u8-vec-u32-at f0 so) (u8-vec-u32-at f1 so)))
+             (m2h-check-blend-parity? got f0 f1 cw fx fy fw (fx+ i 1) n)))))
+
+  ;; Verifies composited canvas sub-rect [fx..fx+fw) x [fy..fy+fh) equals src pixel-for-pixel (overwrite mode).
+  (def m2h-check-rect-eq? ((got u8-vec) (src u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((y (fx/ i fw)) (x (fx- i (fx* y fw)))
+             (co (fxshl (fx+ (fx* (fx+ fy y) cw) (fx+ fx x)) 2)))
+        (and (fx= (u8-vec-u32-at got co) (u8-vec-u32-at src (fxshl i 2)))
+             (m2h-check-rect-eq? got src cw fx fy fw (fx+ i 1) n)))))
+)

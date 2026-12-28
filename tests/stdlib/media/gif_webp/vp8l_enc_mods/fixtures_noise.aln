@@ -1,0 +1,29 @@
+;;; tests/stdlib/media/gif_webp/vp8l_enc_mods/fixtures_noise.aln -- Seeded noise images and low-entropy noise tiles for VP8L.
+
+(module gif_webp.vp8l_enc_mods.fixtures_noise
+  (export w9-noise w9-fill-noise-u8!)
+  (import image :as img)
+  (import gif_webp.common :only (mk-img rgb32))
+
+  ;; Deterministic LCG for Wave 9 encoder corpus fixtures.
+  (def- w9-lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+  ;; Generates a w*h pseudorandom incompressible noise RGBA image.
+  (def- w9-mk-noise ((w i64) (h i64) (i i64) (n i64) (st i64) (out !u8-vec)) -> img/Image
+    (if (fx>= i n) (mk-img w h out)
+      (let ((st1 (w9-lcg st)))
+        (w9-mk-noise w h (fx+ i 1) n st1 (u8-vec-set-u32 out (fxshl i 2) st1)))))
+
+  ;; Allocates and fills a w x h pseudorandom noise fixture image.
+  (def w9-noise ((w i64) (h i64) (st i64)) -> img/Image
+    (let ((n (fx* w h))) (w9-mk-noise w h 0 n st (u8-vec-make (fxshl n 2) 0))))
+
+  ;; Fills n pixels with non-repeating 12-bit pseudorandom noise (R,G,B in 0..15, A=255) so every tile picks
+  ;; Predictor mode 0 (residual == pixel) while accidental 2-pixel matches have probability 1/16,777,216.
+  (def w9-fill-noise-u8! ((i i64) (n i64) (st i64) (u !u8-vec)) -> !u8-vec
+    (if (fx>= i n) u
+      (let* ((st1 (w9-lcg st))
+             (px (rgb32 (fxand (fxshr st1 8) 15) (fxand (fxshr st1 12) 15) (fxand (fxshr st1 16) 15))))
+        (w9-fill-noise-u8! (fx+ i 1) n st1 (u8-vec-set-u32 u (fxshl i 2) px)))))
+)
