@@ -1,0 +1,200 @@
+;;; Shared payloads, whole-wire hex and rejection records for win64_compress_codecs_parity_test.aln.
+;;; Every payload is built from an explicit size or seed, so the Linux reference and a Windows program cannot
+;;; drift through a clock, a directory listing or a random source. Encoded wires print whole because these
+;;; codecs are exactly where a target-specific shift, table entry or buffer growth step can hide.
+
+(module codec_show
+  (export must verify line wire digest rejected outcome exact checked-consumes checked-accepts checked-refuses
+          flip patch u8 repeat-byte repeated unhex reference pattern noise text runs window core large roundtrip
+          truncations finish)
+  (import result :as res)
+
+  ;; Value of a call that must succeed, stopping with its own error when it does not.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Stop when a fact known independently of either target is false. A fault shared by Linux and Windows
+  ;; would otherwise print the same wrong transcript on both sides and look like parity.
+  (def verify ((name str) (ok-p bool)) -> bool
+    (if ok-p t (error (cat "wrong " name))))
+
+  ;; One named value. Strings that hold wire bytes go through wire instead, never through here.
+  (def line ((name str) (x any)) -> str (cat name " = " (str x) "\n"))
+
+  ;; Append lowercase hex for s from i, wrapping after 64 bytes so no transcript line grows without bound.
+  (def- put-hex! ((b !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) b
+      (let* ((c (byte s i))
+             ((b1 !strbuf) (if (and (fx> i 0) (fx= (fxmod i 64) 0)) (strbuf-push-str! b "\n  ") b))
+             ((b2 !strbuf) (strbuf-push-byte! b1 (byte "0123456789abcdef" (fxshr c 4)))))
+        (put-hex! (strbuf-push-byte! b2 (byte "0123456789abcdef" (fxand c 15))) s (fx+ i 1)))))
+
+  ;; Every byte of an encoded wire, with its length first so a cut transcript cannot read as a short wire.
+  (def wire ((name str) (s str)) -> str
+    (cat name " = " (str (len s)) ":" (if (fx= (len s) 0) "" "\n  ")
+         (strbuf-to-str (put-hex! (strbuf-new (fx+ (fx* 2 (len s)) 64)) s 0)) "\n"))
+
+  ;; Fold s from i into an order-dependent 64-bit word.
+  (def- digest-from ((s str) (i i64) (h int)) -> int
+    (if (fx>= i (len s)) h
+      (digest-from s (fx+ i 1) (u64* (u64-rotl (u64-xor h (byte s i)) 23) 11400714819323198485))))
+
+  ;; Length and digest of decoded bytes. Decoded payloads are asserted equal to their input first, so this
+  ;; record only has to name a corrupt decoding, while the encoded wire above it is compared whole.
+  (def digest ((s str)) -> any (list (len s) (digest-from s 0 1469598103934665603)))
+
+  ;; Record the exact error of an input the format requires a decoder to refuse.
+  (def rejected ((name str) (r (res/Result str str))) -> str
+    (match r
+      ((res/Err e) (line name (cat "Err " e)))
+      ((res/Ok v) (error (cat "accepted " name ": " (str (digest v)))))))
+
+  ;; Record a corruption whose format carries no checksum over the damaged field. Either answer can be
+  ;; legitimate there, but the exact error, or the exact bytes it decodes to, may not differ by target.
+  (def outcome ((name str) (r (res/Result str str)) (original str)) -> str
+    (match r
+      ((res/Err e) (line name (cat "Err " e)))
+      ((res/Ok v) (cat name " = Ok " (str (digest v)) " same=" (str (equal v original)) "\n"))))
+
+  ;; Assert decoded bytes equal the original byte for byte, then record their digest. The assertion is what
+  ;; catches a lost or altered byte at a limit or in a concatenated stream; a digest alone would only print
+  ;; the wrong answer identically on both targets.
+  (def exact ((name str) (got str) (want str)) -> str
+    (progn (verify (cat name " exact bytes") (equal got want)) (line name (digest got))))
+
+  ;; A checked validator must accept a good wire and consume exactly n bytes of it. Every validator here
+  ;; returns the next position on success and a negative code on refusal, except Brotli below.
+  (def checked-consumes ((name str) (code i64) (n i64)) -> str
+    (progn (verify (cat name " accepts and consumes the wire") (fx= code n)) (line name code)))
+
+  ;; A checked validator must accept a good wire. Brotli returns 0 for a stream it walked whole and 1 for
+  ;; the validated prefix up to its first compressed meta-block, so acceptance there is a non-negative code.
+  (def checked-accepts ((name str) (code i64)) -> str
+    (progn (verify (cat name " accepts") (fx>= code 0)) (line name code)))
+
+  ;; A checked validator must refuse a bad wire with a negative code, and the record keeps that exact code.
+  ;; Printing the code without this check would let a validator that accepts everything look like parity.
+  (def checked-refuses ((name str) (code i64)) -> str
+    (progn (verify (cat name " refuses") (fx< code 0)) (line name code)))
+
+  ;; Copy of s with the bits of mask inverted in byte i.
+  (def flip ((s str) (i i64) (mask i64)) -> str
+    (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) mask)) (sub s (fx+ i 1) (len s))))
+
+  ;; Copy of s with new written over the bytes from i.
+  (def patch ((s str) (i i64) (new str)) -> str
+    (cat (sub s 0 i) new (sub s (fx+ i (len new)) (len s))))
+
+  ;; Copy s from i into an affine vector for the checked validators.
+  (def- u8-from ((dst !u8-vec) (s str) (i i64)) -> !u8-vec
+    (if (fx>= i (len s)) dst (u8-from (u8-vec-set dst i (byte s i)) s (fx+ i 1))))
+
+  ;; The bytes of s as an immutable vector.
+  (def u8 ((s str)) -> u8-vec (u8-from (u8-vec-make (len s) 0) s 0))
+
+  ;; n copies of one byte, for exact runs and archive padding boundaries.
+  (def repeat-byte ((n i64) (c i64)) -> str (bytes-from-tvec (u8-vec-make n c) 0 n))
+
+  ;; Append s n more times onto the buffer.
+  (def- repeated-from ((b !strbuf) (n i64) (s str)) -> !strbuf
+    (if (fx<= n 0) b (repeated-from (strbuf-push-str! b s) (fx- n 1) s)))
+
+  ;; n copies of s.
+  (def repeated ((n i64) (s str)) -> str (strbuf-to-str (repeated-from (strbuf-new (fx* n (len s))) n s)))
+
+  ;; Value of one lowercase hex digit.
+  (def- hex-digit ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+  ;; Append the bytes spelled by hex pairs from i, for wires made by reference tools and carried as hex.
+  (def- unhex-from ((b !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) b
+      (unhex-from (strbuf-push-byte! b (fx+ (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1)))))
+                  s (fx+ i 2))))
+
+  ;; The wire bytes a hex string spells.
+  (def unhex ((s str)) -> str (strbuf-to-str (unhex-from (strbuf-new (fxshr (len s) 1)) s 0)))
+
+  ;; Append byte values from i up to 256, so the reference payload holds every byte value once.
+  (def- ramp-from ((b !strbuf) (i i64)) -> !strbuf
+    (if (fx>= i 256) b (ramp-from (strbuf-push-byte! b i) (fx+ i 1))))
+
+  ;; The 1,030-byte payload of the independent reference wires in the programs below. Reference tools outside
+  ;; this library compressed exactly these bytes, so a checksum or framing bug shared by the encoder and the
+  ;; decoder cannot pass by agreeing with itself.
+  (def reference () -> str
+    (let ((fox "The quick brown fox jumps over the lazy dog. "))
+      (cat (repeated 12 fox) (strbuf-to-str (ramp-from (strbuf-new 256) 0)) (repeated 5 fox) "123456789")))
+
+  ;; Append the pattern from i. The 251-byte period is prime to every block size below, and the shift each
+  ;; 4096 bytes stops a long payload from collapsing into one run of identical matches.
+  (def- pattern-from ((b !strbuf) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (pattern-from (strbuf-push-byte! b (fxand (fx+ (fx* (fxmod i 251) 37) (fxshr i 12)) 255)) (fx+ i 1) n)))
+
+  ;; Compressible binary payload of exactly n bytes, holding NUL and high bytes from its first period on.
+  (def pattern ((n i64)) -> str (strbuf-to-str (pattern-from (strbuf-new n) 0 n)))
+
+  ;; Append n bytes from a 31-bit xorshift. The stream does not compress, which is what forces stored
+  ;; blocks, raw blocks and uncompressed chunks out of encoders that would rather match.
+  (def- noise-from ((b !strbuf) (n i64) (x i64)) -> !strbuf
+    (if (fx<= n 0) b
+      (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647)) (c (fxxor a (fxshr a 17)))
+             (d (fxand (fxxor c (fxshl c 5)) 2147483647)))
+        (noise-from (strbuf-push-byte! b (fxand d 255)) (fx- n 1) d))))
+
+  ;; Incompressible payload of exactly n bytes from seed.
+  (def noise ((seed i64) (n i64)) -> str (strbuf-to-str (noise-from (strbuf-new n) n seed)))
+
+  ;; Append source-like rows from i until the buffer can supply n bytes. Row lengths, line endings and
+  ;; numbers vary, so this is the payload a text-shaped match finder and dictionary transform see in use.
+  (def- text-from ((b !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= (strbuf-len b) n) (sub (strbuf-to-str b) 0 n)
+      (text-from (strbuf-push-str! b
+                   (cat "record " (str i) " path=pkg/mod" (str (fxmod i 17)) "/codec_" (str (fxmod (fx* i 7) 29))
+                        ".aln value=" (str (fxand (fx* (fx+ i 19) 2654435761) 1073741823))
+                        (if (fx= (fxmod i 5) 0) " status=window\r\n" " status=ok\n")))
+                 (fx+ i 1) n)))
+
+  ;; Text-like payload of exactly n bytes.
+  (def text ((n i64)) -> str (if (fx= n 0) "" (text-from (strbuf-new n) 0 n)))
+
+  ;; Long runs on both sides of 64 KiB, then every byte value repeated. Run-length stages, overlapping
+  ;; matches with distance one and alphabet tables all get a payload shaped for them.
+  (def runs () -> str
+    (cat (repeat-byte 70000 0) (repeat-byte 65537 65) (pattern 4096) (repeat-byte 40000 255)
+         (repeat-byte 65536 10) (noise 99 1024) (repeat-byte 3 26)))
+
+  ;; A 64-byte tag, filler, then the same tag exactly d bytes after its first start. Naming d around a
+  ;; window limit makes the second tag reachable in one payload and already evicted in its neighbour.
+  (def window ((d i64)) -> str
+    (let ((tag (noise 424242 64)))
+      (cat tag (repeat-byte (fx- d 64) 113) tag (text 1024))))
+
+  ;; Empty, single-byte and 64 KiB boundary payloads. 65535 is the largest stored DEFLATE block, 65536 is
+  ;; one Snappy chunk and one LZ4 offset step, and 65537 makes every one of those stages start another.
+  (def core () -> (list (pair str str))
+    (list (cons "empty" "") (cons "one-nul" (bytes-byte 0)) (cons "one-ff" (bytes-byte 255))
+          (cons "bytes-65535" (pattern 65535)) (cons "bytes-65536" (pattern 65536))
+          (cons "bytes-65537" (pattern 65537))))
+
+  ;; Payloads that cross several blocks: just over a megabyte of pattern, incompressible bytes past two
+  ;; 64 KiB chunks, runs, text, and tags at and past the DEFLATE and LZ4 window limits.
+  (def large () -> (list (pair str str))
+    (list (cons "pattern-1048583" (pattern 1048583)) (cons "noise-131077" (noise 135792468 131077))
+          (cons "runs" (runs)) (cons "text-200003" (text 200003))
+          (cons "window-32768" (window 32768)) (cons "window-32769" (window 32769))
+          (cons "window-65535" (window 65535)) (cons "window-65536" (window 65536))))
+
+  ;; Assert one wire decodes back to its payload, then print the whole wire.
+  (def roundtrip ((name str) (data str) (wire-bytes str) (decode (fn (str) (res/Result str str)))) -> str
+    (progn (verify (cat name " roundtrip") (equal (must (funcall decode wire-bytes)) data))
+           (wire name wire-bytes)))
+
+  ;; Every truncation in cuts must be refused, with the exact error recorded.
+  (def truncations ((name str) (wire-bytes str) (cuts (list i64)) (decode (fn (str) (res/Result str str)))) -> str
+    (if (null cuts) ""
+      (cat (rejected (cat name " cut-" (str (car cuts))) (funcall decode (sub wire-bytes 0 (car cuts))))
+           (truncations name wire-bytes (cdr cuts) decode))))
+
+  ;; Print the cases and a last line that shows nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

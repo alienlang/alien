@@ -1,0 +1,315 @@
+;;; Brotli, bzip2 and XZ past their meta-block, transform-block and stream-block boundaries, wires whole.
+
+(import result :as res)
+(import brotli :as br)
+(import brotli_checked :as br-checked)
+(import compress.bzip2 :as bz2)
+(import bzip2_checked :as bz-checked)
+(import compress.bzip2_bits :as bz-bits)
+(import compress.xz :as xz)
+(import compress.xz_wire :as xz-wire)
+(import xz_checked :as xz-checked)
+(import compress.codec_limits :as lim)
+(import codec_show :as g)
+
+;; A Brotli outcome as a Result whose error names the exact variant, so the shared rejection records keep
+;; the distinction between corrupt input, trailing bytes and a limit.
+(def- brotli-result ((o br/BrotliOutcome)) -> (res/Result str str)
+  (match o
+    ((br/BrotliOk v) (res/Ok v))
+    ((br/BrotliOutputLimit) (res/Err "BrotliOutputLimit"))
+    ((br/BrotliWindowLimit) (res/Err "BrotliWindowLimit"))
+    ((br/BrotliWorkBudget) (res/Err "BrotliWorkBudget"))
+    ((br/BrotliUnsupported why) (res/Err (cat "BrotliUnsupported " why)))
+    ((br/BrotliCorrupt why) (res/Err (cat "BrotliCorrupt " why)))
+    ((br/BrotliTrailing) (res/Err "BrotliTrailing"))))
+
+;; Decode Brotli with limits above this corpus. Cap edges are corrupt cases of their own below.
+(def- decode-brotli ((dict br/BrotliDict) (wire str)) -> (res/Result str str)
+  (brotli-result (br/brotli-decompress-limits dict wire 4194304 16777216)))
+
+;; Checked verdicts. Brotli's validator stops at the first compressed meta-block by design, so its record
+;; is the exact code rather than a claim that it walked the payload.
+(def- checked-lines ((name str) (bro str) (bz str) (x str)) -> str
+  (cat (g/checked-accepts (cat name " brotli-checked") (br-checked/brotli-validate (g/u8 bro) 0 (len bro) 0 24 4194304 65536))
+       (g/checked-consumes (cat name " bzip2-checked") (bz-checked/bzip2-validate (g/u8 bz) 0 (len bz) 2 9 18002 6 4194304) (len bz))
+       (g/checked-consumes (cat name " xz-checked") (xz-checked/xz-validate (g/u8 x) 0 (len x) 2 256 4194304 67108864) (len x))))
+
+;; One payload through the three codecs at their defaults.
+(def- payload-case ((dict br/BrotliDict) (item (pair str str))) -> str
+  (let* ((name (car item)) (data (cdr item)) (bro (g/must (br/brotli-compress data)))
+         (bz (g/must (bz2/bzip2-encode data))) (x (g/must (xz/xz-encode data))))
+    (cat (g/roundtrip (cat "brotli " name) data bro (lambda ((w str)) -> (res/Result str str) (decode-brotli dict w)))
+         (g/roundtrip (cat "bzip2-9 " name) data bz bz2/bzip2-decode)
+         (g/roundtrip (cat "xz-crc64 " name) data x xz/xz-decode)
+         (checked-lines name bro bz x))))
+
+;; Run the payload case over a list.
+(def- cases ((dict br/BrotliDict) (items (list (pair str str)))) -> str
+  (if (null items) "" (cat (payload-case dict (car items)) (cases dict (cdr items)))))
+
+;; Read one XZ variable-length integer from p, giving its value and the position after it. The damage
+;; cases below find stored checks through the index this way, rather than guessing an offset into a body
+;; whose length is the encoder's business.
+(def- xz-vli-from ((s str) (p i64) (shift i64) (v i64)) -> (pair i64 i64)
+  (let ((b (byte s p)))
+    (if (fx< b 128) (cons (fxor v (fxshl b shift)) (fx+ p 1))
+      (xz-vli-from s (fx+ p 1) (fx+ shift 7) (fxor v (fxshl (fxand b 127) shift))))))
+
+;; One XZ variable-length integer at p.
+(def- xz-vli ((s str) (p i64)) -> (pair i64 i64) (xz-vli-from s p 0 0))
+
+;; The unpadded size of each of the n blocks the index records at p.
+(def- xz-unpadded ((s str) (p i64) (n i64)) -> (list i64)
+  (if (fx= n 0) nil
+    (let* ((size (xz-vli s p)) (decoded (xz-vli s (cdr size))))
+      (cons (car size) (xz-unpadded s (cdr decoded) (fx- n 1))))))
+
+;; Where the index of a stream starts. The footer's backward size counts the index and its CRC in words.
+(def- xz-index-at ((s str)) -> i64
+  (fx- (fx- (len s) 12) (fx* (fx+ (bytes-u32-at s (fx- (len s) 8)) 1) 4)))
+
+;; Where the stored check of each block starts, walking blocks from at. A block occupies its unpadded
+;; size rounded up to a word, because only the padding before the check is left out of that size, and the
+;; check itself is the last ck bytes of the block.
+(def- xz-checks-from ((sizes (list i64)) (at i64) (ck i64)) -> (list i64)
+  (if (null sizes) nil
+    (let ((end (fx+ at (fxand (fx+ (car sizes) 3) -4))))
+      (cons (fx- end ck) (xz-checks-from (cdr sizes) end ck)))))
+
+;; Where every block of a stream stores its ck-byte check, read from that stream's own index.
+(def- xz-checks ((s str) (ck i64)) -> (list i64)
+  (let* ((index (xz-index-at s)) (count (xz-vli s (fx+ index 1))))
+    (xz-checks-from (xz-unpadded s (cdr count) (car count)) 12 ck)))
+
+;; The ck check bytes stored for the first block of a stream.
+(def- xz-first-check ((s str) (ck i64)) -> str
+  (let ((at (car (xz-checks s ck)))) (sub s at (fx+ at ck))))
+
+;; The reference payload as Brotli 1.1.0 wrote it at quality 11.
+(def- reference-brotli () -> str
+  (g/unhex (cat "1f0504889c07b6bb09d80eefaa716484b5817382c810b2f23138afe4bc531c9867ca237c962e058f910ee8e851012d39"
+                "7068bb00f342d207b7070f59aa9a20903e038c844f4f54950f12d2613852037d17226b02190a40011e38c5ef6c001082"
+                "1114c30992a21996e30551921555d30dd3b21dd7f383308a9334cb8bb2aa9bb6eb87719a9775db8ff3badd1fcfd79b71"
+                "219536d6f910532eb5f531d73ef7fdcff7f707211841319c20299a61395e1025595135dd302ddb713d3f08a33849b3bc"
+                "28abba69bb7e18a77959b7fd38affb793fdfdf1f4030826238415234c372bc204ab2a26aba615ab6e37a7e1046719266"
+                "79515675d376fd304ef3b26efb715ef7f37effeeee05")))
+
+;; The reference payload 98 times over, as bzip2 1.0.8 wrote it at level 1. At 100,000 bytes a block
+;; that is two blocks, so the stream really carries a combined CRC over both of them.
+(def- reference-bzip2 () -> str
+  (g/unhex (cat "425a6831314159265359ee64f9fb003544ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "ffffffd005fe000000000001260009800098000000000000000000000000000000000000000000000000000000009300"
+                "04c0004c0000000000000000000000000000000000000000000000000000000049800260002600000000000000000000"
+                "00000000000000000000000000000000000024c001300013000000000000000000000000000000000000000000000000"
+                "000000000295548ca64d35366a9e8c823026234c08d30023099304d34790000011801ea04c9804c9934d3004c1323002"
+                "346464c010d34d304c989804c26132609a326750581058a82c5c160c1614165d058c82c6c165f058e82cc20b1f05f220"
+                "b3182c8416460b0e0be4c164a0b3282cce0b27059482cd20b3582cda0b3782f9505f2e0b3882ce60b4482cee0b02105b"
+                "d6eb4545888a8b77a2a2c4a2a2dcd1516122a2c0a2a2df11517cd82f9d05a0c17cf82d0a0b4382d120b4582d1a0b4782"
+                "fa105f460b4882fb68a8b4982c9c169505a5c161c169882d3505a720b4f416a082d4505a920be9a0bea416a705aa416a"
+                "b05ab417d582d5e0b5882fad05acc16b505adc16b905aec17d782d7a0bec416bf05f660bed416560b2d05b0416c305b1"
+                "416c705b24167b4166f815127c70580a118a0581b3416cf05b4416d305b5416d705b6416db05b7416df05b8416e305b9"
+                "416f28a8b7482c851516eb05bc51517dc82c5a2a2de24545bbc16222a2d6e0b068a8b7c4545bd416fe8a8b35a2a2d4e0"
+                "b128a8b1d058f82c6d15163e8a8b7d82c522a2cb4161c16328a8b80a2a2dfe0b0d1516c1058c454595a2a2c8d15161c1"
+                "65d4545890585454592454599d151701058345458d82c24545b0c160d1516468a8b27058e45459082c0a2a2ca4160515"
+                "16460b814545b1c166c8a8b6482c5c170505c1c170905f760b8582e1a0bef4170f05c44171305c54171705c64171b05c"
+                "7417df82e3e0b9082fc105c8c172505f860b9382fc505ca417e382e560b9682e5e0b9882e660b9a82e6e0b9c82e760bf"
+                "24173d05cfc174105d0c174505f960ba382e920bf3417e782e960ba682e9e0ba882ea60baa82eae0bac82eb60bae82fd"
+                "105fa60baf82fd505fae0bb082ec60bf6417ed82eca0bb382fdd05da4176b05db4176f05dc4177305dd4177705de417e"
+                "f82fe105fc60bbd82fe505df417f382efe0bfa4178105e0c178505e1c178905fd60bc582f1a0bfb4178f05e44179305f"
+                "de0bca82f2e0bcc82f360bce82f3e0bd082f460bfc417a505e9c17a905eac17f982f5a0bd782f620bd982ff505ed417b"
+                "705fee0bdc82f760bde82f7e0be082ff905f0c17fd82ffd05f1417c705ffcc50564994d667a1f3240000491fffffffff"
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffec005668612600098000980000000000000000"
+                "00000000000000000000000000000000000000005548c4c04c0000000000026980000000000000023099300000000000"
+                "0000000000000234c09a646981b55299194f53d467a934f42680000d0006800000000001a681a1ea37a9000000000000"
+                "000000000000000000d00012961f1b377d7e70e63cea3eee41217f8066064505237907090b248692c9a4f28879530045"
+                "00d2495d00680894927a03003d49298cca67349acda1e6f389ccea773cb92494f9e4fe80cd055091f810008204207c80"
+                "860f9a222a323a424a525a626a727a828a929aa2aab2bac2cad2dae2e9384001ebee0802fb030d9ed169b55aed96db75"
+                "be26ec92514fe05c62c0b9b64928b00bab4925536e03d492bbc624942814968074edc80ec0bcbe2495759700468118ca"
+                "49579c0143ae00c8102e0069f808249278046b701cbea4957db80c8106e924a01802118019bda495861924ac4daf97db"
+                "f5ff0181c160f0985c361f1189c562f198d8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a"
+                "9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d"
+                "9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd177245385090424e3f670")))
+
+;; The reference payload as XZ Utils 5.6.2 wrote it at level 6 under a CRC-64 block check.
+(def- reference-xz-crc64 () -> str
+  (g/unhex (cat "fd377a585a000004e6d6b44604c0a5028608210116000000000000004caf172ee00405011d5d002a1a08a2032566f14b"
+                "78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3ed3798ed929c403015129eb50476"
+                "9f13321adb877f2228b2f66451134cff06ea6ff2c7b5421a38fc146780d206ca97538af30bc7eeae7239fb061606b21e"
+                "3955dc046ae99919aa37dc3c86385a8d6dfe4cff6979c10d941beb349a863397cebef1e06f8a694bee40f126d6e3da94"
+                "f5f723778d50496e8eaac0bffdfedbba543cdac672ebc72ddb255c28347a548b6916309791df4c8fdb8863d083885156"
+                "acec0361ee0291327b624a93a51da35320b173dc5abed5f796cf825a0bd60db07751b791a34bbfb2ab02b2def623574e"
+                "f9ec604f716ed30168c75bbfd67a4293f49c408d3cdcbc789be7c19e1b8504faa4c1c00000000000be9769253f356fa8"
+                "0001c10286080000f3f200a5b1c467fb020000000004595a")))
+
+;; The same payload as XZ Utils 5.6.2 wrote it under a SHA-256 block check.
+(def- reference-xz-sha256 () -> str
+  (g/unhex (cat "fd377a585a00000ae1fb0ca104c0a5028608210116000000000000004caf172ee00405011d5d002a1a08a2032566f14b"
+                "78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3ed3798ed929c403015129eb50476"
+                "9f13321adb877f2228b2f66451134cff06ea6ff2c7b5421a38fc146780d206ca97538af30bc7eeae7239fb061606b21e"
+                "3955dc046ae99919aa37dc3c86385a8d6dfe4cff6979c10d941beb349a863397cebef1e06f8a694bee40f126d6e3da94"
+                "f5f723778d50496e8eaac0bffdfedbba543cdac672ebc72ddb255c28347a548b6916309791df4c8fdb8863d083885156"
+                "acec0361ee0291327b624a93a51da35320b173dc5abed5f796cf825a0bd60db07751b791a34bbfb2ab02b2def623574e"
+                "f9ec604f716ed30168c75bbfd67a4293f49c408d3cdcbc789be7c19e1b8504faa4c1c0000000000049217567916f5071"
+                "762bf485c76c2734097e53f37e9e705497de69f13cd512250001d902860800000572854ab6e9df1c02000000000a595a")))
+
+;; Stream headers, exact check values and reference wires this library did not write. Brotli has no
+;; magic, so its empty stream is one known answer, while the CRC-64, SHA-256 and combined bzip2 CRC
+;; checks below are what a bug shared by an encoder and its decoder cannot talk its way past.
+(def- known ((dict br/BrotliDict)) -> str
+  (let* ((x (g/must (xz/xz-encode ""))) (data (g/reference)) (bro (reference-brotli)) (bz (reference-bzip2))
+         (crc64 (reference-xz-crc64)) (sha (reference-xz-sha256)))
+    (g/verify "bzip2 header" (equal (sub (g/must (bz2/bzip2-encode "")) 0 4) "BZh9"))
+    (g/verify "bzip2 empty length" (fx= (len (g/must (bz2/bzip2-encode ""))) 14))
+    (g/verify "xz header magic" (equal (sub x 0 6)
+                                       (cat (bytes-byte 253) "7zXZ" (bytes-byte 0))))
+    (g/verify "xz footer magic" (equal (sub x (fx- (len x) 2) (len x)) "YZ"))
+    (g/verify "brotli empty stream" (equal (g/must (br/brotli-compress "")) (bytes-byte 6)))
+    ;; Bzip2's big-endian CRC of the standard example, and the combined stream CRC of the reference wire
+    ;; folded from the two block CRCs bzip2 itself stored in it.
+    (g/verify "bzip2 crc32 of 123456789"
+      (fx= (bz-bits/crc32 "123456789" 0 9 (bz-bits/crc-table 9)) 4236843288))
+    (g/verify "bzip2 combined crc" (fx= (bz-bits/combine 3999595003 2659699856) 1112424295))
+    ;; The encoder's own block checks have to spell the standard answers, for the standard example and
+    ;; for the reference payload under both checks that have no shorter public name.
+    (g/verify "xz crc64 of 123456789"
+      (equal (xz-first-check (g/must (xz/xz-encode-opts "123456789" 4 12 65536 (lim/default-limits))) 8)
+             (g/unhex "fa3919dfbbc95d99")))
+    (g/verify "xz crc64 of the reference payload"
+      (equal (xz-first-check (g/must (xz/xz-encode-opts data 4 12 65536 (lim/default-limits))) 8)
+             (g/unhex "be9769253f356fa8")))
+    (g/verify "xz sha256 of 123456789"
+      (equal (xz-first-check (g/must (xz/xz-encode-opts "123456789" 10 12 65536 (lim/default-limits))) 32)
+             (g/unhex "15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225")))
+    (g/verify "xz sha256 of the reference payload"
+      (equal (xz-first-check (g/must (xz/xz-encode-opts data 10 12 65536 (lim/default-limits))) 32)
+             (g/unhex "49217567916f5071762bf485c76c2734097e53f37e9e705497de69f13cd51225")))
+    (cat (g/wire "xz-empty-known" x) (g/wire "bzip2-empty-known" (g/must (bz2/bzip2-encode "")))
+         (g/exact "brotli reference" (g/must (decode-brotli dict bro)) data)
+         (g/exact "bzip2 reference" (g/must (bz2/bzip2-decode bz)) (g/repeated 98 data))
+         (g/exact "xz crc64 reference" (g/must (xz/xz-decode crc64)) data)
+         (g/exact "xz sha256 reference" (g/must (xz/xz-decode sha)) data)
+         (checked-lines "reference" bro bz crc64)
+         (g/checked-consumes "reference xz-sha256-checked"
+           (xz-checked/xz-validate (g/u8 sha) 0 (len sha) 2 256 4194304 67108864) (len sha)))))
+
+;; Block sizes and checks the defaults never reach here. Bzip2 level 1 transforms 100,000 bytes at a time,
+;; so a megabyte becomes eleven blocks with a combined CRC over all of them. XZ gets 64 KiB blocks under
+;; every standardized check, because CRC-32, CRC-64 and SHA-256 are separate code paths on each target.
+(def- blocked () -> str
+  (let* ((big (g/pattern 1048583)) (noise (g/noise 11 131077)) (data (g/text 200003)))
+    (cat (g/roundtrip "bzip2-1 pattern-1048583" big (g/must (bz2/bzip2-encode-opts big 1 (lim/default-limits))) bz2/bzip2-decode)
+         (g/roundtrip "bzip2-1 noise-131077" noise (g/must (bz2/bzip2-encode-opts noise 1 (lim/default-limits))) bz2/bzip2-decode)
+         (g/roundtrip "xz-blocks-65536 pattern-1048583" big
+           (g/must (xz/xz-encode-opts big 4 12 65536 (lim/default-limits))) xz/xz-decode)
+         (g/roundtrip "xz-blocks-65536 noise-131077" noise
+           (g/must (xz/xz-encode-opts noise 4 12 65536 (lim/default-limits))) xz/xz-decode)
+         (g/roundtrip "xz-check-none" data (g/must (xz/xz-encode-opts data 0 12 65536 (lim/default-limits))) xz/xz-decode)
+         (g/roundtrip "xz-check-crc32" data (g/must (xz/xz-encode-opts data 1 12 65536 (lim/default-limits))) xz/xz-decode)
+         (g/roundtrip "xz-check-sha256" data (g/must (xz/xz-encode-opts data 10 12 65536 (lim/default-limits))) xz/xz-decode)
+         (g/roundtrip "xz-dict-small" data (g/must (xz/xz-encode-opts data 4 0 70001 (lim/default-limits))) xz/xz-decode)
+         (let ((x (g/must (xz/xz-encode-opts big 4 12 65536 (lim/default-limits)))))
+           (g/checked-consumes "xz-checked blocks-65536"
+             (xz-checked/xz-validate (g/u8 x) 0 (len x) 2 256 4194304 67108864) (len x)))
+         (g/exact "bzip2-concatenated"
+           (g/must (bz2/bzip2-decode (cat (g/must (bz2/bzip2-encode big)) (g/must (bz2/bzip2-encode ""))
+                                          (g/must (bz2/bzip2-encode-opts noise 1 (lim/default-limits))))))
+           (cat big noise))
+         (g/exact "xz-concatenated-padded"
+           (g/must (xz/xz-decode (cat (g/must (xz/xz-encode big)) (g/repeat-byte 8 0)
+                                      (g/must (xz/xz-encode noise)))))
+           (cat big noise)))))
+
+;; Cuts through the header, the body and the trailer.
+(def- cuts ((wire str)) -> (list i64)
+  (let ((n (len wire))) (list 0 1 3 4 6 12 16 32 (fxshr n 2) (fxshr n 1) (fx- n 13) (fx- n 12) (fx- n 4) (fx- n 1))))
+
+;; Damaged bzip2, on a level 1 stream so the body damage sits in a later block than the header describes.
+;; Block and combined CRCs cover the payload, so none of this may decode quietly.
+(def- corrupt-bzip2 () -> str
+  (let* ((data (g/pattern 200003)) (wire (g/must (bz2/bzip2-encode-opts data 1 (lim/default-limits)))) (n (len wire)))
+    (cat (g/truncations "bzip2" wire (cuts wire) bz2/bzip2-decode)
+         (g/rejected "bzip2 bad-magic" (bz2/bzip2-decode (g/flip wire 0 255)))
+         (g/rejected "bzip2 bad-level-zero" (bz2/bzip2-decode (g/patch wire 3 "0")))
+         (g/rejected "bzip2 bad-level-colon" (bz2/bzip2-decode (g/patch wire 3 ":")))
+         (g/rejected "bzip2 smaller-level" (bz2/bzip2-decode (g/patch (g/must (bz2/bzip2-encode data)) 3 "1")))
+         (g/rejected "bzip2 bad-block-magic" (bz2/bzip2-decode (g/flip wire 4 255)))
+         (g/rejected "bzip2 bad-block-crc" (bz2/bzip2-decode (g/flip wire 10 1)))
+         (g/rejected "bzip2 bad-body" (bz2/bzip2-decode (g/flip wire (fxshr n 1) 1)))
+         (g/rejected "bzip2 bad-combined-crc" (bz2/bzip2-decode (g/flip wire (fx- n 2) 255)))
+         (g/rejected "bzip2 trailing" (bz2/bzip2-decode (cat wire (bytes-byte 0))))
+         (g/rejected "bzip2 trailing-garbage" (bz2/bzip2-decode (cat wire "garbage")))
+         (g/rejected "bzip2 output-limit" (bz2/bzip2-decode-opts wire (lim/make-codeclimits 200002 67108864 67108864)))
+         (g/exact "bzip2 at-limit" (g/must (bz2/bzip2-decode-opts wire (lim/make-codeclimits 200003 67108864 67108864))) data)
+         (g/checked-refuses "bzip2-checked bad-magic" (bz-checked/bzip2-validate (g/u8 (g/flip wire 0 255)) 0 n 2 9 18002 6 4194304))
+         (let ((nine (g/must (bz2/bzip2-encode data)))) (g/checked-refuses "bzip2-checked level-cap" (bz-checked/bzip2-validate (g/u8 nine) 0 (len nine) 2 1 18002 6 4194304)))
+         (g/checked-refuses "bzip2-checked empty-trailing"
+           (bz-checked/bzip2-validate (g/u8 (cat (g/must (bz2/bzip2-encode "")) "x")) 0 15 2 9 18002 6 4194304)))))
+
+;; Damaged XZ, on a 64 KiB block stream. Header, block header, index and footer each carry a CRC-32, and
+;; the checks themselves take damage with the bytes they cover left alone, because a flip in a body would
+;; still fail in a decoder that had stopped checking altogether.
+(def- corrupt-xz () -> str
+  (let* ((data (g/pattern 200003)) (wire (g/must (xz/xz-encode-opts data 4 12 65536 (lim/default-limits)))) (n (len wire))
+         (sha (g/must (xz/xz-encode-opts data 10 12 65536 (lim/default-limits))))
+         (crc (g/must (xz/xz-encode-opts data 1 12 65536 (lim/default-limits))))
+         (bare (g/must (xz/xz-encode-opts data 0 12 65536 (lim/default-limits))))
+         ;; Stored checks and the index, found through the index rather than by counting in from an end.
+         (checks (xz-checks wire 8)) (index (xz-index-at wire)) (index-crc (fx- n 16)))
+    (cat (g/truncations "xz" wire (cuts wire) xz/xz-decode)
+         (g/rejected "xz bad-magic" (xz/xz-decode (g/flip wire 0 255)))
+         (g/rejected "xz bad-flags" (xz/xz-decode (g/flip wire 7 255)))
+         (g/rejected "xz bad-check-id" (xz/xz-decode (g/patch wire 7 (bytes-byte 2))))
+         (g/rejected "xz bad-header-crc" (xz/xz-decode (g/flip wire 8 1)))
+         (g/rejected "xz bad-block-header" (xz/xz-decode (g/flip wire 13 255)))
+         (g/rejected "xz bad-body" (xz/xz-decode (g/flip wire (fxshr n 1) 1)))
+         ;; The stored block checks themselves, with every body byte intact, so only the check can refuse
+         ;; these. The index CRC gets the same treatment below, and it is the word before the footer.
+         (g/rejected "xz bad-block-check" (xz/xz-decode (g/flip wire (car checks) 1)))
+         (g/rejected "xz bad-block-check-last" (xz/xz-decode (g/flip wire (fx+ (car (reverse checks)) 7) 128)))
+         (g/rejected "xz bad-index-record" (xz/xz-decode (g/flip wire (fx+ index 2) 1)))
+         (g/rejected "xz bad-index-crc" (xz/xz-decode (g/flip wire index-crc 1)))
+         (g/rejected "xz bad-index-crc-high" (xz/xz-decode (g/flip wire (fx+ index-crc 3) 128)))
+         (g/rejected "xz bad-footer-crc" (xz/xz-decode (g/flip wire (fx- n 12) 1)))
+         (let* ((sized (g/flip wire (fx- n 8) 1))
+                (footer-crc (xz-wire/crc32-range sized (fx- n 8) (fx- n 2))))
+           ;; Repair the footer CRC over the backward size and flags, or this would only repeat the
+           ;; footer-CRC case above and never reach the backward-size check.
+           (g/rejected "xz bad-backward-size" (xz/xz-decode (g/patch sized (fx- n 12) (bytes-u32 footer-crc)))))
+         (g/rejected "xz bad-footer-magic" (xz/xz-decode (g/flip wire (fx- n 1) 255)))
+         (g/rejected "xz trailing" (xz/xz-decode (cat wire (bytes-byte 1))))
+         (g/rejected "xz bad-stream-padding" (xz/xz-decode (cat wire (g/repeat-byte 3 0))))
+         (g/rejected "xz sha256-bad-body" (xz/xz-decode (g/flip sha (fxshr (len sha) 1) 1)))
+         (g/rejected "xz sha256-bad-block-check" (xz/xz-decode (g/flip sha (car (xz-checks sha 32)) 1)))
+         (g/rejected "xz crc32-bad-block-check" (xz/xz-decode (g/flip crc (car (xz-checks crc 4)) 1)))
+         (g/outcome "xz none-bad-body" (xz/xz-decode (g/flip bare (fxshr (len bare) 1) 1)) data)
+         (g/rejected "xz output-limit" (xz/xz-decode-opts wire (lim/make-codeclimits 200002 67108864 67108864)))
+         (g/exact "xz at-limit" (g/must (xz/xz-decode-opts wire (lim/make-codeclimits 200003 67108864 67108864))) data)
+         (g/checked-refuses "xz-checked bad-header-crc" (xz-checked/xz-validate (g/u8 (g/flip wire 8 1)) 0 n 2 256 4194304 67108864))
+         (g/checked-refuses "xz-checked bad-index-crc" (xz-checked/xz-validate (g/u8 (g/flip wire index-crc 1)) 0 n 2 256 4194304 67108864))
+         (g/checked-refuses "xz-checked block-cap" (xz-checked/xz-validate (g/u8 wire) 0 n 2 1 4194304 67108864))
+         (g/checked-refuses "xz-checked require-check"
+           (xz-checked/xz-validate (g/u8 bare) 0 (len bare) 2 256 4194304 67108864)))))
+
+;; Damaged Brotli. The format carries no checksum, so body damage records the exact outcome instead of
+;; pretending it must fail, while truncations, trailing bytes and the limits still have to refuse.
+(def- corrupt-brotli ((dict br/BrotliDict)) -> str
+  (let* ((data (g/pattern 200003)) (wire (g/must (br/brotli-compress data))) (n (len wire))
+         (decode (lambda ((w str)) -> (res/Result str str) (decode-brotli dict w))))
+    (cat (g/truncations "brotli" wire (cuts wire) decode)
+         (g/outcome "brotli bad-wbits" (decode-brotli dict (g/flip wire 0 255)) data)
+         (g/outcome "brotli bad-body" (decode-brotli dict (g/flip wire (fxshr n 1) 1)) data)
+         (g/outcome "brotli bad-body-high" (decode-brotli dict (g/flip wire (fxshr n 1) 128)) data)
+         (g/rejected "brotli trailing" (decode-brotli dict (cat wire (bytes-byte 0))))
+         (g/rejected "brotli trailing-garbage" (decode-brotli dict (cat wire "garbage")))
+         (g/rejected "brotli output-limit" (brotli-result (br/brotli-decompress-limits dict wire 200002 16777216)))
+         (g/exact "brotli at-limit" (g/must (brotli-result (br/brotli-decompress-limits dict wire 200003 16777216))) data)
+         (g/rejected "brotli window-limit" (brotli-result (br/brotli-decompress-limits dict wire 4194304 1024)))
+         (g/checked-refuses "brotli-checked cut" (br-checked/brotli-validate (g/u8 (sub wire 0 3)) 0 3 0 24 4194304 65536))
+         (g/checked-refuses "brotli-checked wbits-cap" (br-checked/brotli-validate (g/u8 wire) 0 n 0 10 4194304 65536))
+         (g/checked-refuses "brotli-checked forbid-compressed" (br-checked/brotli-validate (g/u8 wire) 0 n 2 24 4194304 65536)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((dict (g/must (br/brotli-dict-load))))
+    (g/finish (cat (known dict) (cases dict (g/core)) (cases dict (g/large)) (blocked)
+                   (corrupt-bzip2) (corrupt-xz) (corrupt-brotli dict)))))

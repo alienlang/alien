@@ -1,0 +1,193 @@
+;;; DEFLATE, zlib and gzip at stored-block, window and multi-block boundaries, with every wire whole.
+
+(import result :as res)
+(import deflate :as z)
+(import gzip_checked :as checked)
+(import codec_show :as g)
+
+;; Checked gzip and zlib verdicts. The caps sit above this suite on purpose: these cases ask whether the
+;; framing agrees with the decoder, while cap edges get their own corrupt cases below.
+(def- checked-lines ((name str) (gz str) (zl str)) -> str
+  (cat (g/checked-consumes (cat name " gzip-checked")
+         (checked/gzip-validate-single (g/u8 gz) 0 (len gz) 0 65536 65536 4194304 100000) (len gz))
+       (g/checked-consumes (cat name " zlib-checked") (checked/zlib-validate (g/u8 zl) 0 (len zl) 0) (len zl))))
+
+;; Core payloads at stored, fast and best levels, in raw, zlib and gzip framing.
+(def- core-case ((item (pair str str))) -> str
+  (let* ((name (car item)) (data (cdr item)) (gz (z/gzip-compress-level data 6)) (zl (z/zlib-compress-level data 6)))
+    (cat (g/roundtrip (cat "deflate-0 " name) data (z/deflate-compress-level data 0) z/deflate-decompress)
+         (g/roundtrip (cat "deflate-1 " name) data (z/deflate-compress-level data 1) z/deflate-decompress)
+         (g/roundtrip (cat "deflate-9 " name) data (z/deflate-compress-level data 9) z/deflate-decompress)
+         (g/roundtrip (cat "zlib-6 " name) data zl z/zlib-decompress)
+         (g/roundtrip (cat "gzip-6 " name) data gz z/gzip-decompress)
+         (checked-lines name gz zl))))
+
+;; Large payloads. Stored level 0 is already pinned whole at every 64 KiB boundary above, so here the
+;; match finders and the two checksummed framings carry the megabyte and the incompressible bytes.
+(def- large-case ((item (pair str str))) -> str
+  (let* ((name (car item)) (data (cdr item)) (gz (z/gzip-compress-level data 6)) (zl (z/zlib-compress-level data 1)))
+    (cat (g/roundtrip (cat "deflate-6 " name) data (z/deflate-compress-level data 6) z/deflate-decompress)
+         (g/roundtrip (cat "deflate-9 " name) data (z/deflate-compress-level data 9) z/deflate-decompress)
+         (g/roundtrip (cat "zlib-1 " name) data zl z/zlib-decompress)
+         (g/roundtrip (cat "gzip-6 " name) data gz z/gzip-decompress)
+         (checked-lines name gz zl))))
+
+;; Run a case function over payloads.
+(def- cases ((items (list (pair str str))) (f (fn ((pair str str)) str))) -> str
+  (if (null items) "" (cat (funcall f (car items)) (cases (cdr items) f))))
+
+;; The reference payload as gzip 1.13 wrote it at level 9 with no name or time.
+(def- reference-gzip () -> str
+  (g/unhex (cat "1f8b08000000000002030bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae7245655"
+                "2aa4e4a7eb29848c2a1e498a191899985958d9d83938b9b87978f9f8050485844544c5c42524a5a46564e5e415149594"
+                "5554d5d43534b5b47574f5f40d0c8d8c4d4ccdcc2d2cadac6d6cedec1d1c9d9c5d5cdddc3d3cbdbc7d7cfdfc03028382"
+                "4342c3c22322a3a26362e3e2131293925352d3d23332b3b27372f3f20b0a8b8a4b4acbca2b2aabaa6b6aebea1b1a9b9a"
+                "5b5adbda3b3abbba7b7afbfa274c9c3479cad469d367cc9c357bcedc79f3172c5cb478c9d265cb57ac5cb57acdda75eb"
+                "376cdcb479cbd66ddb77ecdcb57bcfde7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e72f5cbc74f9cad56bd76fdcbc"
+                "75fbcedd7bf71f3c7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7ffcfcf5fbcfdf7fff877d04c3e30b"
+                "000998e8f806040000")))
+
+;; The reference payload as the zlib library wrote it at level 9.
+(def- reference-zlib () -> str
+  (g/unhex (cat "78da0bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c"
+                "2a1e498a191899985958d9d83938b9b87978f9f8050485844544c5c42524a5a46564e5e4151495945554d5d43534b5b4"
+                "7574f5f40d0c8d8c4d4ccdcc2d2cadac6d6cedec1d1c9d9c5d5cdddc3d3cbdbc7d7cfdfc030283824342c3c22322a3a2"
+                "6362e3e2131293925352d3d23332b3b27372f3f20b0a8b8a4b4acbca2b2aabaa6b6aebea1b1a9b9a5b5adbda3b3abbba"
+                "7b7afbfa274c9c3479cad469d367cc9c357bcedc79f3172c5cb478c9d265cb57ac5cb57acdda75eb376cdcb479cbd66d"
+                "db77ecdcb57bcfde7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e72f5cbc74f9cad56bd76fdcbc75fbcedd7bf71f3c"
+                "7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7ffcfcf5fbcfdf7fff877d04c3e30b00486c9404")))
+
+;; A fixed-Huffman DEFLATE stream built bit by bit outside this library and verified with the zlib
+;; library. After a 64-byte tag and 32,704 copies of q, one match of length 64 at distance 32768 copies
+;; the tag back, so only a decoder that really keeps the full window can read it.
+(def- reference-deflate-window () -> str
+  (g/unhex (cat "6350f5ca9fb2f31eb3866fd1f43d0fd9b4034a67ed7fc2a9175c31f7d0731ec3b0ea05475ff19b44d62d3ef156c83ca6"
+                "71d9e90fa256f12d2bcf7d96b04d6a5f73f19b74e1281805a360148c8251300a46c1281805a360148c8251300a46c128"
+                "1805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c825130"
+                "0a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a36014"
+                "8c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c12818"
+                "05a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300c00a5f7ff0300")))
+
+;; Answers known from the RFCs and the standard checksum examples, plus reference wires this library did
+;; not write. The gzip and zlib wires pin the encoder's checksums to another implementation, and the
+;; DEFLATE wire is the one case whose match sits at the very edge of the 32 KiB window.
+(def- known () -> str
+  (let* ((empty (z/gzip-compress "")) (data (g/reference)) (gz (reference-gzip)) (zl (reference-zlib))
+         (own (z/gzip-compress-level data 6))
+         (dated (g/must (z/gzip-compress-opts data 6 (z/make-gzipopts "" "" "" 1700000001 nil))))
+         (windowed (cat (g/pattern 64) (g/repeat-byte 32704 113) (g/pattern 64))))
+    (g/verify "crc32 of 123456789" (fx= (z/crc32 "123456789") 3421780262))
+    (g/verify "adler32 of Wikipedia" (fx= (z/adler32 "Wikipedia") 300286872))
+    (g/verify "crc32 empty" (fx= (z/crc32 "") 0))
+    (g/verify "adler32 empty" (fx= (z/adler32 "") 1))
+    (g/verify "crc32 of the reference payload" (fx= (z/crc32 data) 4175992841))
+    (g/verify "adler32 of the reference payload" (fx= (z/adler32 data) 1215075332))
+    (g/verify "gzip magic and method" (equal (sub empty 0 3) (cat (bytes-byte 31) (bytes-byte 139) (bytes-byte 8))))
+    (g/verify "gzip empty trailer" (equal (sub empty (fx- (len empty) 8) (len empty)) (g/repeat-byte 8 0)))
+    ;; The encoder's own trailer for the reference payload has to spell the standard CRC-32 and size,
+    ;; not merely something this decoder happens to accept.
+    (g/verify "gzip reference trailer" (equal (sub own (fx- (len own) 8) (len own)) (g/unhex "0998e8f806040000")))
+    ;; An odd, asymmetric mtime whole in the header, since the options case below uses the all-ones
+    ;; maximum and a decoder never has to look at this field at all.
+    (g/verify "gzip header and mtime" (equal (sub dated 0 10) (g/unhex "1f8b080001f1536500ff")))
+    (g/verify "stored empty block"
+      (equal (z/deflate-compress-level "" 0) (cat (bytes-byte 1) (g/repeat-byte 2 0) (g/repeat-byte 2 255))))
+    (cat (g/line "crc32-123456789" (z/crc32 "123456789")) (g/line "adler32-Wikipedia" (z/adler32 "Wikipedia"))
+         (g/wire "gzip-empty-known" empty)
+         (g/exact "gzip reference" (g/must (z/gzip-decompress gz)) data)
+         (g/exact "gzip dated" (g/must (z/gzip-decompress dated)) data)
+         (g/exact "zlib reference" (g/must (z/zlib-decompress zl)) data)
+         (g/exact "deflate full-window reference" (g/must (z/deflate-decompress (reference-deflate-window))) windowed)
+         (checked-lines "reference" gz zl))))
+
+;; Compress data in chunks cut at cuts, carrying pending bits from one block to the next.
+(def- chunked-from ((data str) (pos i64) (cuts (list i64)) (bits i64) (count i64) (out !strbuf)) -> str
+  (if (null cuts)
+    (strbuf-to-str (strbuf-push-str! out (z/deflatechunk-bytes (z/deflate-compress-chunk (sub data pos (len data)) 6 t bits count))))
+    (let ((c (z/deflate-compress-chunk (sub data pos (car cuts)) 6 nil bits count)))
+      (chunked-from data (car cuts) (cdr cuts) (z/deflatechunk-pending-bits c) (z/deflatechunk-pending-cnt c)
+                    (strbuf-push-str! out (z/deflatechunk-bytes c))))))
+
+;; Chunking, gzip options and concatenated members. The cuts include an empty first chunk and both sides
+;; of 64 KiB, because pending bits are exactly the state a target could carry across a call differently.
+(def- streamed () -> str
+  (let* ((data (g/text 200003))
+         (chunked (chunked-from data 0 (list 0 1 65535 65537 131072) 0 0 (strbuf-new 65536)))
+         (opts (z/make-gzipopts "payload.bin" "window boundaries" (cat "EX" (bytes-byte 2) (bytes-byte 0) "OK") 4294967295 t))
+         (named (g/must (z/gzip-compress-opts (g/pattern 65537) 9 opts)))
+         (joined (cat (z/gzip-compress "") (z/gzip-compress (g/pattern 65537)) (z/gzip-compress (g/noise 7 70001))))
+         (joined-data (cat (g/pattern 65537) (g/noise 7 70001))))
+    (cat (g/roundtrip "deflate-chunked" data chunked z/deflate-decompress)
+         (g/roundtrip "gzip-options-hcrc" (g/pattern 65537) named z/gzip-decompress)
+         (g/checked-consumes "gzip-options-checked"
+           (checked/gzip-validate-single (g/u8 named) 0 (len named) 0 65536 65536 4194304 100000) (len named))
+         (g/roundtrip "gzip-concatenated" joined-data joined z/gzip-decompress))))
+
+;; Cuts through the header, the body and the trailer of a wire.
+(def- cuts ((wire str)) -> (list i64)
+  (let ((n (len wire)))
+    (list 0 1 2 3 9 10 11 (fxshr n 2) (fxshr n 1) (fx- n 9) (fx- n 8) (fx- n 5) (fx- n 4) (fx- n 1))))
+
+;; Damaged gzip. CRC-32 and ISIZE cover the payload, so a body flip must fail rather than decode quietly.
+(def- corrupt-gzip () -> str
+  (let* ((data (g/pattern 65537)) (wire (z/gzip-compress-level data 6)) (n (len wire))
+         (opts (z/make-gzipopts "payload.bin" "window boundaries" (cat "EX" (bytes-byte 2) (bytes-byte 0) "OK") 4294967295 t))
+         (named (g/must (z/gzip-compress-opts data 9 opts)))
+         ;; 10 fixed + 2 XLEN + 6 extra + 12 name with NUL + 18 comment with NUL puts HCRC here.
+         (hcrc 48))
+    (cat (g/truncations "gzip" wire (cuts wire) z/gzip-decompress)
+         (g/rejected "gzip bad-magic-0" (z/gzip-decompress (g/flip wire 0 255)))
+         (g/rejected "gzip bad-magic-1" (z/gzip-decompress (g/flip wire 1 1)))
+         (g/rejected "gzip bad-method" (z/gzip-decompress (g/patch wire 2 (bytes-byte 7))))
+         (g/rejected "gzip reserved-flags" (z/gzip-decompress (g/flip wire 3 224)))
+         (g/rejected "gzip bad-body" (z/gzip-decompress (g/flip wire (fxshr n 1) 1)))
+         (g/rejected "gzip bad-crc" (z/gzip-decompress (g/flip wire (fx- n 8) 1)))
+         (g/rejected "gzip bad-crc-high" (z/gzip-decompress (g/flip wire (fx- n 5) 128)))
+         (g/rejected "gzip bad-isize" (z/gzip-decompress (g/flip wire (fx- n 4) 1)))
+         (g/rejected "gzip bad-isize-high" (z/gzip-decompress (g/flip wire (fx- n 1) 1)))
+         (g/rejected "gzip trailing" (z/gzip-decompress (cat wire (bytes-byte 0))))
+         (g/rejected "gzip trailing-garbage" (z/gzip-decompress (cat wire "garbage")))
+         ;; Renaming the member under a header CRC that still spells the old name can only fail through
+         ;; that CRC, and flipping the stored CRC itself then covers the other side.
+         (g/rejected "gzip renamed-under-hcrc" (z/gzip-decompress (g/patch named 20 "X")))
+         (g/rejected "gzip bad-hcrc" (z/gzip-decompress (g/flip named hcrc 1)))
+         ;; The checked validator verifies the trailer itself only for a stored chain, and it hands a
+         ;; compressed payload to the decoder above, so its CRC case uses a level 0 member.
+         (let ((stored (z/gzip-compress-level data 0)))
+           (g/checked-refuses "gzip-checked stored-bad-crc"
+             (checked/gzip-validate-single (g/u8 (g/flip stored (fx- (len stored) 8) 1)) 0 (len stored) 0 65536 65536 4194304 100000)))
+         (g/checked-refuses "gzip-checked cut"
+           (checked/gzip-validate-single (g/u8 (sub wire 0 (fx- n 1))) 0 (fx- n 1) 0 65536 65536 4194304 100000))
+         (g/checked-refuses "gzip-checked isize-cap"
+           (checked/gzip-validate-single (g/u8 wire) 0 n 0 65536 65536 65536 100000)))))
+
+;; Damaged zlib and raw DEFLATE. Raw has no checksum, so its body damage records whichever exact answer
+;; the decoder gives, while its reserved block type and truncations still have to fail.
+(def- corrupt-raw () -> str
+  (let* ((data (g/pattern 65537)) (zl (z/zlib-compress-level data 6)) (raw (z/deflate-compress-level data 6))
+         (stored (z/deflate-compress-level data 0)) (n (len zl)))
+    (cat (g/truncations "zlib" zl (cuts zl) z/zlib-decompress)
+         (g/rejected "zlib bad-cmf" (z/zlib-decompress (g/flip zl 0 255)))
+         (g/rejected "zlib bad-fcheck" (z/zlib-decompress (g/flip zl 1 1)))
+         ;; 0x78bb keeps FCHECK valid while it sets FDICT, so this reaches the dictionary rule
+         ;; rather than failing the header check that the previous case already covers.
+         (g/rejected "zlib preset-dict" (z/zlib-decompress (g/patch zl 0 (cat (bytes-byte 120) (bytes-byte 187)))))
+         (g/rejected "zlib bad-body" (z/zlib-decompress (g/flip zl (fxshr n 1) 1)))
+         (g/rejected "zlib bad-adler" (z/zlib-decompress (g/flip zl (fx- n 4) 1)))
+         (g/rejected "zlib bad-adler-low" (z/zlib-decompress (g/flip zl (fx- n 1) 128)))
+         (g/rejected "zlib trailing" (z/zlib-decompress (cat zl (bytes-byte 0))))
+         (g/checked-refuses "zlib-checked bad-fcheck" (checked/zlib-validate (g/u8 (g/flip zl 1 1)) 0 n 0))
+         (g/truncations "deflate" raw (cuts raw) z/deflate-decompress)
+         (g/rejected "deflate reserved-btype" (z/deflate-decompress (cat (bytes-byte 7) (g/repeat-byte 8 0))))
+         (g/rejected "deflate stored-bad-nlen" (z/deflate-decompress (g/flip stored 3 1)))
+         (g/rejected "deflate stored-bad-len" (z/deflate-decompress (g/flip stored 1 1)))
+         (g/outcome "deflate bad-body" (z/deflate-decompress (g/flip raw (fxshr (len raw) 1) 1)) data)
+         (g/outcome "deflate stored-bad-body" (z/deflate-decompress (g/flip stored 40000 255)) data)
+         (g/rejected "deflate limit" (z/deflate-decompress-limit raw 65536))
+         (g/rejected "gzip limit" (z/gzip-decompress-limit (z/gzip-compress data) 65536))
+         (g/exact "gzip at-limit" (g/must (z/gzip-decompress-limit (z/gzip-compress data) 65537)) data)
+         (g/exact "deflate at-limit" (g/must (z/deflate-decompress-limit raw 65537)) data))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (g/finish (cat (known) (cases (g/core) core-case) (cases (g/large) large-case)
+                 (streamed) (corrupt-gzip) (corrupt-raw))))
