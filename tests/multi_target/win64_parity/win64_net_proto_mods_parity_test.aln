@@ -1,0 +1,73 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Check pure DNS resolver, WebSocket wire and HTTP validator code on Linux and Win64.
+;;; Each fixture prints independently checked values. Compare whole transcripts,
+;;; not just the exit status or the final marker.
+
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import win64_parity_harness :as h)
+(import sh :as sh)
+
+;; Give every execution its own files and use the shared deadline and supervisor.
+(def- jobs ((env h/Env) (builds (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null builds) nil
+    (let ((b (car builds)))
+      (cons (vec vars 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr builds) vars runner)))))
+
+;; Check each of the four executions independently, including Linux -O1.
+;; Only a clean, complete and tamper-sensitive transcript may be a reference.
+(def- checked ((st (list i64)) (builds (list h/Build)) (runs (list h/Run)) (texts (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null builds) (cons st texts)
+    (let* ((r (car runs)) (label (h/label (car builds))) (text (at r 1))
+           (rc (at r 0)) (err (at r 2))
+           (clean (and (fx= rc 0) (equal err "")))
+           (st1 (h/check-run st (cat label " asserts known answers")
+                  (if clean r (vec (if (fx= rc 0) 1 rc) text err))))
+           (intact (and clean (h/tampering-refused? text))))
+      (checked (tally3-check st1 (cat label " rejects transcript tampering") intact)
+        (cdr builds) (cdr runs) (if intact (put texts label text) texts)))))
+
+;; Compare every non-reference build to its own fixture's Linux -O1 build.
+;; The shared comparator also rejects a pair of missing transcripts.
+(def- compare-builds ((st (list i64)) (builds (list h/Build)) (texts (map str str))) -> (list i64) !io
+  (if (null builds) st
+    (let* ((b (car builds)) (label (h/label b))
+           (ref (h/label (h/make-build (h/build-name b) "-O1" nil (h/build-more b)))))
+      (compare-builds
+        (tally3-check st (cat label " matches " ref " byte for byte")
+          (h/same? (get-or texts ref "") (get-or texts label "")))
+        (cdr builds) texts))))
+
+;; Do not execute an image if any link or exact DLL allowlist check failed.
+(def- run-win ((st (list i64)) (env h/Env) (tools h/Tools) (win (list h/Build)) (texts (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (not (equal (h/tools-no-linker tools) ""))
+    (tally3-skip st "linking and running Win64 fixtures" (h/tools-no-linker tools))
+    (let ((linked (h/link-all st env win tools)))
+      (cond
+        ((fx> (nth 1 linked) 0) linked)
+        ((not (equal (h/tools-no-runner tools) ""))
+         (tally3-skip linked "running Win64 fixtures" (h/tools-no-runner tools)))
+        (t
+         (let* ((vars (h/wine-vars env tools)) (runner (list (h/tools-runner tools)))
+                (wr (checked linked win (h/run-files env (h/compilers) (jobs env win vars runner)) texts)))
+           (compare-builds (car wr) win (cdr wr))))))))
+
+;; Compile both object formats. Compiler and execution sharing are harness-owned.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "dns_resolver" "websocket_wire" "http_validators"))
+         (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (linux (append l1 l2))
+         (win (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append win linux))
+         (st (h/check-compiled (list 0 0 0) env all
+               (h/compile-all env "tests/multi_target/fixtures/win64_net_proto_mods_parity" all))))
+    (if (fx> (nth 1 st) 0) st
+      (let* ((lr (checked st linux (h/run-files env (h/compilers) (jobs env linux nil nil)) (map)))
+             (st1 (compare-builds (car lr) l2 (cdr lr))))
+        (if (fx> (nth 1 st1) 0) st1 (run-win st1 env tools win (cdr lr)))))))
+
+;; Never attach to an existing Wine prefix. The harness owns cleanup and --no-skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_net_proto_mods_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_net_proto_mods_parity requires a private Wine prefix; unset WINEPREFIX") 1)))

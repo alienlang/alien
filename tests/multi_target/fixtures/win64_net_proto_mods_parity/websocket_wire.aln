@@ -1,0 +1,97 @@
+;;; WebSocket frames and incremental delivery via the pure OS codec.
+;;; RFC 6455 section 5 vectors use Python struct and bytewise XOR, not Alien
+;;; round trips. Delivery envelopes use the broker's documented six-byte header.
+
+(import net_show :as w)
+(import os.net_ws_codec :as ws)
+(import result :as res)
+(import str :as s)
+
+;; Record exact transmitted bytes, including a nonzero mask and binary payload.
+(def- client ((fin bool) (opcode i64) (payload str)) -> any
+  (w/bytes-result (ws/os-net-ws-encode-client-frame fin opcode (w/hex "010380fe") payload)))
+
+;; Check every byte of a large masked frame without printing its repeated payload.
+;; The witness retains the actual header, wire length and exact-byte equality.
+(def- large-client ((n i64) (header str) (masked str)) -> any
+  (let ((hdr (w/hex header)))
+    (match (ws/os-net-ws-encode-client-frame t 2 (w/hex "010380fe") (w/repeat 81 n))
+      ((res/Err e) (list 'err e))
+      ((res/Ok raw) (list 'ok (s/bytes-to-hex (sub raw 0 (len hdr))) (len raw) (equal raw (cat hdr masked)))))))
+
+;; A 126-byte data frame is valid but a 126-byte ping is not. A one-byte
+;; non-final binary frame verifies FIN=0 independently of the control rule.
+(def- tx () -> (list bool) !io
+  (let* ((p125 (w/repeat 81 125)) (p126 (w/repeat 81 126))
+         (masked124 (s/bytes-to-hex (s/repeat (w/hex "5052d1af") 31)))
+         (no (list 'err "ERR_ARG")))
+    (list
+      (w/check "WS masked binary bytes" (client t 2 (w/hex "00ff807e41")) (list 'ok "8285010380fe01fc008040"))
+      (w/check "WS unfinished binary bytes" (client nil 2 "Q") (list 'ok "0281010380fe50"))
+      (w/check "WS control length N" (client t 9 p125) (list 'ok (cat "89fd010380fe" masked124 "50")))
+      (w/check "WS control length N+1" (client t 9 p126) no)
+      (w/check "WS extended data length" (client t 2 p126) (list 'ok (cat "82fe007e010380fe" masked124 "5052")))
+      (w/check "WS control FIN clear" (client nil 9 "Q") no)
+      (w/check "WS client reserved opcode" (client t 3 "Q") no))))
+
+;; RFC 6455 uses 16-bit length through 65535 and 64-bit length starting at 65536.
+(def- extended-tx () -> (list bool) !io
+  (let ((masked64k (s/repeat (w/hex "5052d1af") 16384)))
+    (list
+      (w/check "WS client length 65535 (16-bit)"
+        (large-client 65535 "82feffff010380fe" (sub masked64k 0 65535))
+        (list 'ok "82feffff010380fe" 65543 t))
+      (w/check "WS client length 65536 (64-bit)"
+        (large-client 65536 "82ff0000000000010000010380fe" masked64k)
+        (list 'ok "82ff0000000000010000010380fe" 65550 t)))))
+
+;; Render every chunk byte without relying on a runtime-specific formatter.
+(def- chunks-hex ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (s/bytes-to-hex (car xs)) (chunks-hex (cdr xs)))))
+
+;; Show each emitted event in delivery order with exact chunk bytes and charge.
+(def- events ((xs (list ws/WsEvent))) -> (list any)
+  (if (null xs) nil
+    (cons (match (car xs)
+            ((ws/WsEvAppChunks chunks charged) (list 'data (chunks-hex chunks) charged))
+            ((ws/WsEvPing p) (list 'ping (s/bytes-to-hex p)))
+            ((ws/WsEvPong p) (list 'pong (s/bytes-to-hex p)))
+            ((ws/WsEvCloseUnit unit code reason charged) (list 'close (s/bytes-to-hex unit) code (s/bytes-to-hex reason) charged))
+            ((ws/WsEvCloseTruncated text code) (list 'truncated text code)))
+      (events (cdr xs)))))
+
+;; Include the buffering, fragmentation and quota state, even with no event.
+(def- snapshot ((step ws/WsDecodeStep)) -> any
+  (let ((d (ws/wsdecodestep-decoder step)))
+    (list (ws/wsdecoder-buf-len d) (ws/wsdecoder-need-bytes d) (ws/wsdecoder-in-frag d)
+      (ws/wsdecoder-frag-kind d) (ws/wsdecoder-frag-count d) (ws/wsdecoder-msg-bytes d)
+      (ws/wsdecoder-remaining-quota d) (events (ws/wsdecodestep-events step)))))
+
+;; Feed arbitrary transport chunks, retaining snapshots rather than concatenating
+;; only final events. An early rejection is visible as its actual error string.
+(def- trace ((d ws/WsDecoder) (chunks (list str))) -> (list any)
+  (if (null chunks) nil
+    (match (ws/os-net-ws-decoder-feed d (w/hex (car chunks)))
+      ((res/Err e) (list (list 'err e)))
+      ((res/Ok step) (cons (snapshot step) (trace (ws/wsdecodestep-decoder step) (cdr chunks)))))))
+
+;; Isolate one violated RFC rule per frame. The masked empty frame is complete
+;; and has a full four-byte key. The orphan is non-final so removing its
+;; sequencing guard exposes the fragment state before any delivery check.
+(def- rx () -> (list bool) !io
+  (let ((d (ws/os-net-ws-decoder-new 20)) (no (list (list 'err "ERR_NET_PROTO"))))
+    (list
+      (w/check "WS server binary delivery" (trace d (list "820300ff80"))
+        (list (list 0 2 nil 0 0 0 11 (list (list 'data (list "02010300000000ff80") 9)))))
+      (w/check "WS server reserved bit" (trace d (list "c20300ff80")) no)
+      (w/check "WS server masked frame" (trace d (list "828089008900")) no)
+      (w/check "WS server nonminimal length" (trace d (list "827e000300ff80")) no)
+      (w/check "WS server orphan continuation" (trace d (list "000300ff80")) no)
+      (w/check "WS server incomplete final UTF-8" (trace d (list "8101e2")) no)
+      (w/check "WS split text with intervening ping" (trace d (list "0101" "e289014b" "800282ac"))
+        (list (list 2 3 nil 0 0 0 20 nil) (list 0 2 t 1 1 1 20 (list (list 'ping "4b")))
+          (list 0 2 nil 0 0 0 11 (list (list 'data (list "010103000000e282ac") 9))))))))
+
+;; Cover both wire directions before emitting the completion marker.
+(def xa-cli-main () -> i64 !io
+  (w/finish (append (tx) (extended-tx) (rx))))

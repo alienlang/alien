@@ -1,0 +1,96 @@
+;;; HTTP representation validators and conditional selection (RFC 9110
+;;; sections 8.8, 13.1, 15.4.5). Python hashlib supplies the binary SHA-256
+;;; known answer. Selection uses plain WebReq/WebResp values, not a server.
+
+(import net_show :as w)
+(import web.conditional :as c)
+(import web.http_cond :as hc)
+(import web.types :as wt)
+(import str :as s)
+
+;; Create a minimal request for the same resource in every condition case.
+(def- request ((method str) (headers (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) method "/doc" "" "example.test" headers #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Keep the numeric status, every header/trailer and the actual body bytes.
+(def- response ((resp wt/WebResp)) -> any
+  (list (wt/webresp-status resp) (wt/webresp-headers resp) (wt/webresp-trailers resp)
+    (match (wt/webresp-body resp)
+      ((wt/RespBytes b) (list 'bytes (s/bytes-to-hex b)))
+      ((wt/RespHeadLen n) (list 'head n))
+      ((wt/RespEmpty) (list 'empty))
+      (_ (list 'unsupported)))))
+
+;; Use a binary four-byte body to distinguish a hash of bytes from a C string.
+;; The body on the failing side differs only by one extra byte.
+(def- generation () -> (list bool) !io
+  (let* ((g (hc/EtagGenStrong 4)) (body (w/hex "410042ff"))
+         (headers (list (cons "content-type" "application/octet-stream")))
+         (tag "\"6c45397132bfadbb1abc09e7e14010a8\"")
+         (manual (cons "etag" "\"manual\""))
+         (existing (cons manual headers)))
+    (list
+      (w/check "HTTP version tag bytes" (c/etag-of-version 9 42 314) "\"v9.42.314\"")
+      (w/check "HTTP validator bytes N"
+        (response (c/etag-gen-apply g (wt/make-webresp 200 headers nil (wt/RespBytes body) nil)))
+        (list 200 (cons (cons "etag" tag) headers) nil (list 'bytes "410042ff")))
+      (w/check "HTTP validator bytes N+1"
+        (response (c/etag-gen-apply g (wt/make-webresp 200 headers nil (wt/RespBytes (cat body "C")) nil)))
+        (list 200 headers nil (list 'bytes "410042ff43")))
+      (w/check "HTTP preserves supplied tag"
+        (response (c/etag-gen-apply g (wt/make-webresp 200 existing nil (wt/RespBytes body) nil)))
+        (list 200 existing nil (list 'bytes "410042ff")))
+      (w/check "HTTP omits tag for status 204"
+        (response (c/etag-gen-apply g (wt/make-webresp 204 nil nil (wt/RespBytes "") nil)))
+        (list 204 nil nil (list 'bytes ""))))))
+
+;; A duplicate of the same otherwise valid tag must not become authoritative.
+;; Case variation catches exact-case lookups without changing the HTTP field.
+(def- ownership () -> (list bool) !io
+  (let ((tag "\"manual\"") (body (wt/RespBytes "data")))
+    (list
+      (w/check "HTTP reads singleton tag"
+        (c/response-etag (wt/make-webresp 200 (list (cons "ETag" tag)) nil body nil)) tag)
+      (w/check "HTTP refuses duplicate tag"
+        (c/response-etag (wt/make-webresp 200 (list (cons "ETag" tag) (cons "etag" tag)) nil body nil)) nil)
+      (w/check "HTTP owns complete GET" (c/owned-request-p (request "GET" nil)) t)
+      (w/check "HTTP leaves ranged GET to handler"
+        (c/owned-request-p (request "GET" (list (cons "Range" "bytes=0-1")))) nil)
+      (w/check "HTTP leaves POST to handler" (c/owned-request-p (request "POST" nil)) nil))))
+
+;; A weak match is enough for GET. A cookie in either field section must
+;; retain the response, and a HEAD length alone cannot certify an ETag.
+;; Use a body above the generation cap to isolate selection from generation.
+(def- selection () -> (list bool) !io
+  (let* ((g (hc/EtagGenStrong 4)) (tag (cons "etag" "\"manual\""))
+         (cache (cons "cache-control" "max-age=60"))
+         (meta (list tag cache)) (headers (cons (cons "content-type" "text/plain") meta))
+         (cookie (cons "set-cookie" "color=blue")) (with-cookie (cons cookie headers))
+         (req-h (list (cons "If-None-Match" "W/\"manual\"")))
+         (get (request "GET" req-h)) (head (request "HEAD" req-h)) (data (wt/RespBytes "data!"))
+         (bytes (list 'bytes "6461746121")) (orig (wt/make-webresp 200 headers nil data nil))
+         (same (request "GET" (list (cons "If-Match" "\"manual\""))))
+         (other (request "GET" (list (cons "If-Match" "\"other\"")))))
+    (list
+      (w/check "HTTP If-Match match yields 200"
+        (response (c/conditional-select g same orig)) (list 200 headers nil bytes))
+      (w/check "HTTP If-Match mismatch yields 412"
+        (response (c/conditional-select g other orig))
+        (list 412 (list (cons "content-type" "text/plain; charset=utf-8") cache) nil
+          (list 'bytes "507265636f6e646974696f6e204661696c6564")))
+      (w/check "HTTP weak match yields 304"
+        (response (c/conditional-select g get (wt/make-webresp 200 headers nil data nil)))
+        (list 304 meta nil (list 'empty)))
+      (w/check "HTTP keeps cookie header response"
+        (response (c/conditional-select g get (wt/make-webresp 200 with-cookie nil data nil)))
+        (list 200 with-cookie nil bytes))
+      (w/check "HTTP keeps cookie trailer response"
+        (response (c/conditional-select g get (wt/make-webresp 200 headers (list cookie) data nil)))
+        (list 200 headers (list cookie) bytes))
+      (w/check "HTTP HEAD length alone clears tag"
+        (response (c/conditional-select g head (wt/make-webresp 200 meta nil (wt/RespHeadLen 4) nil)))
+        (list 200 (list cache) nil (list 'head 4))))))
+
+;; Verify state and wire metadata before completing the transcript.
+(def xa-cli-main () -> i64 !io
+  (w/finish (append (generation) (ownership) (selection))))
