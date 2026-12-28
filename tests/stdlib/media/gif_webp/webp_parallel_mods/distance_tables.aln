@@ -1,0 +1,15 @@
+;;; tests/stdlib/media/gif_webp/webp_parallel_mods/distance_tables.aln -- VP8L distance mapping and inverse lookup checks against the RFC.
+
+(module gif_webp.webp_parallel_mods.distance_tables
+  (export vp8l-distance-tables)
+  (import webp_encode_p0 :as wep)
+  (import gif_webp.webp_parallel_mods.fixtures :only (rfc-dist-map dist-lut-misses zero-bytes))
+
+  ;; Verifies the distance map that the VP8L decoder and encoder share, and the encoder's inverse of it, against the RFC.
+  (def vp8l-distance-tables () -> bool
+    (let ((lut (wep/dist-2d-lut)))
+      (and (equal (wep/dist-map-str) (rfc-dist-map))
+           (fx= (len lut) 128)
+           (fx= (zero-bytes lut 0 0) 8)
+           (fx= (dist-lut-misses (rfc-dist-map) lut 0 0) 0))))
+)

@@ -1238,6 +1238,21 @@
     "tests/media/tile/png_mods/container_late_exif.aln"
     "tests/media/tile/png_mods/container_late_exif_guards.aln"
     "tests/media/tile/png_mods/container_parity.aln"
+    "tests/media/meta_mods/fixtures_bytes.aln"
+    "tests/media/meta_mods/fixtures_checks.aln"
+    "tests/media/meta_mods/fixtures_deflate.aln"
+    "tests/media/meta_mods/fixtures_images.aln"
+    "tests/media/meta_mods/fixtures_profiles.aln"
+    "tests/media/meta_mods/png_webp_color.aln"
+    "tests/media/meta_mods/png_webp_itxt.aln"
+    "tests/media/meta_mods/png_webp_remux.aln"
+    "tests/stdlib/media/gif_checked_mods/validation_block_errors.aln"
+    "tests/stdlib/media/gif_checked_mods/validation_encoder_boundaries.aln"
+    "tests/stdlib/media/gif_checked_mods/validation_primitives.aln"
+    "tests/stdlib/media/gif_webp/webp_parallel_mods/distance_tables.aln"
+    "tests/stdlib/media/gif_webp/webp_parallel_mods/errors.aln"
+    "tests/stdlib/media/gif_webp/webp_parallel_mods/parity.aln"
+    "tests/stdlib/media/gif_webp/webp_parallel_mods/tight_budgets.aln"
 ))
 
   ;; Native auxiliary staged core modules and tests for formatter check.

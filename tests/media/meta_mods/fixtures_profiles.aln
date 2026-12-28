@@ -1,0 +1,61 @@
+;;; tests/media/meta_mods/fixtures_profiles.aln -- Deterministic ICC profiles and TIFF EXIF orientation fixtures.
+
+(module meta_mods.fixtures_profiles
+  (export mk-icc mk-tiff-orient mk-tiff-no-orient mk-tiff-dup-orient mk-tiff-bad-orient)
+  (import meta_mods.fixtures_bytes :only (u32be e16 e32 rep-byte))
+
+  ;; Builds a minimal valid ICC profile of length n (>= 128) with color space cs4 ("RGB " or "GRAY") at bytes 16..19.
+  (def- mk-icc-lcg-go ((n i64) (i i64) (seed i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((nxt (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+        (mk-icc-lcg-go n (fx+ i 1) nxt (strbuf-push-byte! sb (fxand (fxshr nxt 16) 255))))))
+
+  ;; Builds a deterministic ICC profile of size n >= 128 with header color space cs4 and pseudo-random body.
+  (def mk-icc ((n i64) (cs4 str) (seed i64)) -> str
+    (let* ((hdr (cat (u32be n) (cat (rep-byte 0 12) (cat cs4 (rep-byte 0 108)))))
+           (body (if (fx> n 128) (mk-icc-lcg-go (fx- n 128) 0 seed (strbuf-new (fx- n 128))) "")))
+      (cat hdr body)))
+
+  ;; Builds a raw TIFF EXIF with one IFD0 Orientation tag (0x0112) in little-endian (le=t) or big-endian order.
+  (def mk-tiff-orient ((ori i64) (le bool)) -> str
+    (cat (if le "II" "MM")
+         (cat (e16 42 le)
+              (cat (e32 8 le)
+                   (cat (e16 1 le)
+                        (cat (e16 274 le)
+                             (cat (e16 3 le)
+                                  (cat (e32 1 le)
+                                       (cat (e16 ori le)
+                                            (cat (e16 0 le) (e32 0 le)))))))))))
+
+  ;; Builds a raw TIFF EXIF with one non-orientation IFD0 tag (0x010F Make) so tag 0x0112 is absent.
+  (def mk-tiff-no-orient ((le bool)) -> str
+    (cat (if le "II" "MM")
+         (cat (e16 42 le)
+              (cat (e32 8 le)
+                   (cat (e16 1 le)
+                        (cat (e16 271 le)
+                             (cat (e16 2 le)
+                                  (cat (e32 4 le)
+                                       (cat "ABC" (cat (bytes-byte 0) (e32 0 le)))))))))))
+
+  ;; Builds a raw TIFF EXIF with duplicate IFD0 tag 0x0112 entries.
+  (def mk-tiff-dup-orient ((le bool)) -> str
+    (let ((ent (cat (e16 274 le) (cat (e16 3 le) (cat (e32 1 le) (cat (e16 6 le) (e16 0 le)))))))
+      (cat (if le "II" "MM")
+           (cat (e16 42 le)
+                (cat (e32 8 le)
+                     (cat (e16 2 le) (cat ent (cat ent (e32 0 le)))))))))
+
+  ;; Builds a raw TIFF EXIF with tag 0x0112 having custom type and count (for negative tests).
+  (def mk-tiff-bad-orient ((ty i64) (cnt i64) (le bool)) -> str
+    (cat (if le "II" "MM")
+         (cat (e16 42 le)
+              (cat (e32 8 le)
+                   (cat (e16 1 le)
+                        (cat (e16 274 le)
+                             (cat (e16 ty le)
+                                  (cat (e32 cnt le)
+                                       (cat (e32 6 le) (e32 0 le))))))))))
+)

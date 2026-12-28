@@ -1,200 +1,87 @@
 ;;; Shared byte builders, ICC and TIFF fixtures, synthetic images, and the empty-block zlib flood for the metadata suite.
 
 (module meta_mods.fixtures
-  (export chk u16be u32be u16le u24le u32le rep-byte mk-png-chunk mk-png-chunk-bad-crc png-insert-after-ihdr
-          mk-webp-chunk mk-webp-riff mk-icc mk-tiff-orient mk-tiff-no-orient mk-tiff-dup-orient mk-tiff-bad-orient
-          mk-rgb-4x2 mk-gray-4x2 mk-rgba-alpha-4x2 unwrap-str is-err? str-contains? mk-empty-dyn-flood-zlib)
+  (export chk u16be u32be u16le u24le u32le rep-byte mk-png-chunk mk-png-chunk-bad-crc
+          png-insert-after-ihdr mk-webp-chunk mk-webp-riff mk-icc mk-tiff-orient mk-tiff-no-orient
+          mk-tiff-dup-orient mk-tiff-bad-orient mk-rgb-4x2 mk-gray-4x2 mk-rgba-alpha-4x2 unwrap-str is-err?
+          str-contains? mk-empty-dyn-flood-zlib)
   (import result :as res)
   (import image :as img)
+  (import meta_mods.fixtures_checks :as checks)
+  (import meta_mods.fixtures_bytes :as wire)
+  (import meta_mods.fixtures_profiles :as profiles)
+  (import meta_mods.fixtures_images :as images)
+  (import meta_mods.fixtures_deflate :as flood)
 
-  ;; Appends msg to errs when ok is false.
-  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
-    (if ok errs (cons msg errs)))
+  ;; Records a failed metadata assertion without interrupting the suite.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str) (checks/chk ok msg errs))
 
-  ;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
-  (def u16be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+  ;; Writes a big-endian 16-bit field.
+  (def u16be ((v i64)) -> str (wire/u16be v))
 
-  ;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
-  (def u32be ((v i64)) -> str
-    (cat (u16be (fxand (fxshr v 16) 65535)) (u16be (fxand v 65535))))
+  ;; Writes a big-endian 32-bit field.
+  (def u32be ((v i64)) -> str (wire/u32be v))
 
-  ;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
-  (def u16le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+  ;; Writes a little-endian 16-bit field.
+  (def u16le ((v i64)) -> str (wire/u16le v))
 
-  ;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
-  (def u24le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255))
-         (cat (bytes-byte (fxand (fxshr v 8) 255))
-              (bytes-byte (fxand (fxshr v 16) 255)))))
+  ;; Writes a little-endian 24-bit field.
+  (def u24le ((v i64)) -> str (wire/u24le v))
 
-  ;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
-  (def u32le ((v i64)) -> str
-    (bytes-u32 (fxand v 4294967295)))
+  ;; Writes a little-endian 32-bit field.
+  (def u32le ((v i64)) -> str (wire/u32le v))
 
-  ;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
-  (def- e16 ((v i64) (le bool)) -> str
-    (if le (u16le v) (u16be v)))
+  ;; Fills a byte string with one repeated value.
+  (def rep-byte ((b i64) (n i64)) -> str (wire/rep-byte b n))
 
-  ;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
-  (def- e32 ((v i64) (le bool)) -> str
-    (if le (u32le v) (u32be v)))
+  ;; Frames a PNG payload with its CRC.
+  (def mk-png-chunk ((ctype str) (payload str)) -> str (wire/mk-png-chunk ctype payload))
 
-  ;; Repeats byte b n times into a string.
-  (def- rep-byte-go ((b i64) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0)
-      (strbuf-to-str sb)
-      (rep-byte-go b (fx- n 1) (strbuf-push-byte! sb b))))
+  ;; Frames a PNG payload with the low CRC bit flipped.
+  (def mk-png-chunk-bad-crc ((ctype str) (payload str)) -> str (wire/mk-png-chunk-bad-crc ctype payload))
 
-  ;; Builds a string of n copies of byte b.
-  (def rep-byte ((b i64) (n i64)) -> str
-    (rep-byte-go b n (strbuf-new n)))
+  ;; Splices a fixture chunk between IHDR and the following chunk.
+  (def png-insert-after-ihdr ((png-bytes str) (chunk str)) -> str (wire/png-insert-after-ihdr png-bytes chunk))
 
-  ;; Builds a framed PNG chunk with valid CRC-32.
-  (def mk-png-chunk ((ctype str) (payload str)) -> str
-    (let* ((body (cat ctype payload))
-           (crc (crc32-ieee-str 0 body 0 (len body))))
-      (cat (u32be (len payload)) (cat body (u32be crc)))))
+  ;; Frames a WebP payload with RIFF padding.
+  (def mk-webp-chunk ((fcc str) (payload str)) -> str (wire/mk-webp-chunk fcc payload))
 
-  ;; Builds a framed PNG chunk with intentionally corrupted CRC-32.
-  (def mk-png-chunk-bad-crc ((ctype str) (payload str)) -> str
-    (let* ((body (cat ctype payload))
-           (crc (fxxor (crc32-ieee-str 0 body 0 (len body)) 1)))
-      (cat (u32be (len payload)) (cat body (u32be crc)))))
+  ;; Wraps framed chunks as a WebP RIFF payload.
+  (def mk-webp-riff ((body str)) -> str (wire/mk-webp-riff body))
 
-  ;; Inserts a raw PNG chunk immediately after the 8-byte signature + 25-byte IHDR chunk.
-  (def png-insert-after-ihdr ((png-bytes str) (chunk str)) -> str
-    (cat (sub png-bytes 0 33) (cat chunk (sub png-bytes 33 (len png-bytes)))))
+  ;; Supplies a seeded ICC profile of the requested size and color space.
+  (def mk-icc ((n i64) (cs4 str) (seed i64)) -> str (profiles/mk-icc n cs4 seed))
 
-  ;; Builds a padded WebP RIFF chunk.
-  (def mk-webp-chunk ((fcc str) (payload str)) -> str
-    (let ((n (len payload)))
-      (if (fx= (fxand n 1) 1)
-        (cat fcc (cat (u32le n) (cat payload (bytes-byte 0))))
-        (cat fcc (cat (u32le n) payload)))))
+  ;; Supplies EXIF with a single orientation value.
+  (def mk-tiff-orient ((ori i64) (le bool)) -> str (profiles/mk-tiff-orient ori le))
 
-  ;; Wraps WebP chunk list in a valid RIFF....WEBP header.
-  (def mk-webp-riff ((body str)) -> str
-    (cat "RIFF" (cat (u32le (fx+ 4 (len body))) (cat "WEBP" body))))
+  ;; Supplies EXIF with Make in place of Orientation.
+  (def mk-tiff-no-orient ((le bool)) -> str (profiles/mk-tiff-no-orient le))
 
-  ;; Builds a minimal valid ICC profile of length n (>= 128) with color space cs4 ("RGB " or "GRAY") at bytes 16..19.
-  (def- mk-icc-lcg-go ((n i64) (i i64) (seed i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((nxt (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
-        (mk-icc-lcg-go n (fx+ i 1) nxt (strbuf-push-byte! sb (fxand (fxshr nxt 16) 255))))))
+  ;; Supplies EXIF with repeated Orientation entries.
+  (def mk-tiff-dup-orient ((le bool)) -> str (profiles/mk-tiff-dup-orient le))
 
-  ;; Builds a deterministic ICC profile of size n >= 128 with header color space cs4 and pseudo-random body.
-  (def mk-icc ((n i64) (cs4 str) (seed i64)) -> str
-    (let* ((hdr (cat (u32be n) (cat (rep-byte 0 12) (cat cs4 (rep-byte 0 108)))))
-           (body (if (fx> n 128) (mk-icc-lcg-go (fx- n 128) 0 seed (strbuf-new (fx- n 128))) "")))
-      (cat hdr body)))
+  ;; Supplies an Orientation entry whose type and count are controlled by the caller.
+  (def mk-tiff-bad-orient ((ty i64) (cnt i64) (le bool)) -> str (profiles/mk-tiff-bad-orient ty cnt le))
 
-  ;; Builds a raw TIFF EXIF with one IFD0 Orientation tag (0x0112) in little-endian (le=t) or big-endian order.
-  (def mk-tiff-orient ((ori i64) (le bool)) -> str
-    (cat (if le "II" "MM")
-         (cat (e16 42 le)
-              (cat (e32 8 le)
-                   (cat (e16 1 le)
-                        (cat (e16 274 le)
-                             (cat (e16 3 le)
-                                  (cat (e32 1 le)
-                                       (cat (e16 ori le)
-                                            (cat (e16 0 le) (e32 0 le)))))))))))
+  ;; Supplies the RGB metadata round-trip image.
+  (def mk-rgb-4x2 () -> (res/Result img/Image str) (images/mk-rgb-4x2))
 
-  ;; Builds a raw TIFF EXIF with one non-orientation IFD0 tag (0x010F Make) so tag 0x0112 is absent.
-  (def mk-tiff-no-orient ((le bool)) -> str
-    (cat (if le "II" "MM")
-         (cat (e16 42 le)
-              (cat (e32 8 le)
-                   (cat (e16 1 le)
-                        (cat (e16 271 le)
-                             (cat (e16 2 le)
-                                  (cat (e32 4 le)
-                                       (cat "ABC" (cat (bytes-byte 0) (e32 0 le)))))))))))
+  ;; Supplies the grayscale ICC matching image.
+  (def mk-gray-4x2 () -> (res/Result img/Image str) (images/mk-gray-4x2))
 
-  ;; Builds a raw TIFF EXIF with duplicate IFD0 tag 0x0112 entries.
-  (def mk-tiff-dup-orient ((le bool)) -> str
-    (let ((ent (cat (e16 274 le) (cat (e16 3 le) (cat (e32 1 le) (cat (e16 6 le) (e16 0 le)))))))
-      (cat (if le "II" "MM")
-           (cat (e16 42 le)
-                (cat (e32 8 le)
-                     (cat (e16 2 le) (cat ent (cat ent (e32 0 le)))))))))
+  ;; Supplies a partially transparent image for WebP alpha promotion.
+  (def mk-rgba-alpha-4x2 () -> (res/Result img/Image str) (images/mk-rgba-alpha-4x2))
 
-  ;; Builds a raw TIFF EXIF with tag 0x0112 having custom type and count (for negative tests).
-  (def mk-tiff-bad-orient ((ty i64) (cnt i64) (le bool)) -> str
-    (cat (if le "II" "MM")
-         (cat (e16 42 le)
-              (cat (e32 8 le)
-                   (cat (e16 1 le)
-                        (cat (e16 274 le)
-                             (cat (e16 ty le)
-                                  (cat (e32 cnt le)
-                                       (cat (e32 6 le) (e32 0 le))))))))))
+  ;; Uses empty bytes as the failure sentinel for a string result.
+  (def unwrap-str ((r (res/Result str str))) -> str (checks/unwrap-str r))
 
-  ;; Builds a synthetic 4x2 RGB8 img/Image fixture.
-  (def mk-rgb-4x2 () -> (res/Result img/Image str)
-    (img/image-make 4 2 3 8 (u8-vec-make 24 120)))
+  ;; Checks for rejection independently of the success payload type.
+  (def (is-err? a) ((r (res/Result a str))) -> bool (checks/is-err? r))
 
-  ;; Builds a synthetic 4x2 Gray8 img/Image fixture.
-  (def mk-gray-4x2 () -> (res/Result img/Image str)
-    (img/image-make 4 2 1 8 (u8-vec-make 8 90)))
+  ;; Searches for a byte sequence anywhere in the input.
+  (def str-contains? ((hay str) (needle str)) -> bool (checks/str-contains? hay needle))
 
-  ;; Builds a synthetic 4x2 RGBA8 img/Image fixture with partial transparency (alpha=128).
-  (def mk-rgba-alpha-4x2 () -> (res/Result img/Image str)
-    (let* ((px (cat (bytes-byte 200) (cat (bytes-byte 100) (cat (bytes-byte 50) (bytes-byte 128)))))
-           (s (cat (cat (cat px px) (cat px px)) (cat (cat px px) (cat px px)))))
-      (img/image-make 4 2 4 8 (u8-vec-copy-str (u8-vec-make 32 0) 0 s))))
-
-  ;; Unwraps Result str str or returns empty string on Err.
-  (def unwrap-str ((r (res/Result str str))) -> str
-    (match r ((res/Ok s) s) ((res/Err _) "")))
-
-  ;; True iff Result is Err.
-  (def (is-err? a) ((r (res/Result a str))) -> bool
-    (match r ((res/Err _) t) ((res/Ok _) nil)))
-
-  ;; True iff string hay contains sub-string needle.
-  (def str-contains? ((hay str) (needle str)) -> bool
-    (fx>= (string-find hay needle 0) 0))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Bitwriter for constructing an empty-dynamic-block flood zlib stream
-  ;; ---------------------------------------------------------------------------
-
-  ;; Accumulates LSB-first bits into a reversed list of byte strings.
-  (struct BW (bits i64) (cnt i64) (acc (list str)))
-
-  ;; Flushes full bytes from bits into acc.
-  (def- bw-flush ((bits i64) (cnt i64) (acc (list str))) -> BW
-    (if (fx< cnt 8)
-      (make-bw bits cnt acc)
-      (bw-flush (fxshr bits 8) (fx- cnt 8) (cons (bytes-byte (fxand bits 255)) acc))))
-
-  ;; Appends k low bits of v to bitwriter w.
-  (def- bw-put ((w BW) (v i64) (k i64)) -> BW
-    (bw-flush (fxor (bw-bits w) (fxshl v (bw-cnt w))) (fx+ (bw-cnt w) k) (bw-acc w)))
-
-  ;; Appends one non-final empty dynamic Huffman block (HCLEN=14, sym1=0, sym18=1, EOB=0).
-  (def- emit-empty-dyn ((w BW)) -> BW
-    (let* ((w1 (bw-put (bw-put (bw-put (bw-put (bw-put w 0 1) 2 2) 0 5) 0 5) 14 4))
-           (w2 (bw-put (bw-put (bw-put w1 0 6) 1 3) 0 42))
-           (w3 (bw-put w2 1 3))
-           (w4 (bw-put (bw-put (bw-put (bw-put w3 1 1) 127 7) 1 1) 107 7))
-           (w5 (bw-put (bw-put (bw-put w4 0 1) 0 1) 0 1)))
-      w5))
-
-  ;; Emits k non-final empty dynamic Huffman blocks.
-  (def- emit-empty-dyn-n ((w BW) (k i64)) -> BW
-    (if (fx<= k 0) w (emit-empty-dyn-n (emit-empty-dyn w) (fx- k 1))))
-
-  ;; Builds a valid zlib stream containing k empty dynamic blocks + final empty fixed block (decompresses to "").
-  (def mk-empty-dyn-flood-zlib ((k i64)) -> str
-    (let* ((w0 (make-bw 0 0 nil))
-           (w1 (emit-empty-dyn-n w0 k))
-           (w2 (bw-put (bw-put (bw-put w1 1 1) 1 2) 0 7))
-           (acc (if (fx> (bw-cnt w2) 0) (cons (bytes-byte (fxand (bw-bits w2) 255)) (bw-acc w2)) (bw-acc w2)))
-           (raw (bytes-concat (reverse acc))))
-      (cat (cat (bytes-byte 120) (bytes-byte 1)) (cat raw (u32be 1)))))
+  ;; Supplies a zlib stream with many blocks and no uncompressed bytes.
+  (def mk-empty-dyn-flood-zlib ((k i64)) -> str (flood/mk-empty-dyn-flood-zlib k))
 )
