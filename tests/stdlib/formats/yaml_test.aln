@@ -1202,6 +1202,214 @@
            (err-has? (y/yaml-parse doc-badu8) "UTF-8")
            (swar16-yaml-len-ok? (fx+ k 1))))))
 
+;; UTF-8 bytes of U+201D.
+(def- u-201d () -> str (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 157)))
+
+;; UTF-8 bytes of U+00E9.
+(def- u-e9 () -> str (cat (bytes-byte 195) (bytes-byte 169)))
+
+;; UTF-8 bytes of U+65E5.
+(def- u-65e5 () -> str (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)))
+
+;; UTF-8 bytes of U+65E5, U+672C, U+8A9E.
+(def- u-nihongo () -> str (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165) (bytes-byte 230) (bytes-byte 156) (bytes-byte 172) (bytes-byte 232) (bytes-byte 170) (bytes-byte 158)))
+
+;; Parses value text val under key "v" twice and compares the JSON form with want. The second document adds a tagged
+;; sibling, which only the general parser accepts, so both parsers must agree.
+(def- both-parsers? ((val str) (want str)) -> bool
+  (let* ((doc (cat "v: " val "\n"))
+         (js (lambda ((d str)) -> str
+               (match (y/yaml-parse d) ((res/Ok v) (match (y/yaml-to-json-str v) ((res/Ok t1) t1) ((res/Err e) e))) ((res/Err e) e)))))
+    (and (equal (js doc) (cat "{\"v\":" want "}")) (equal (js (cat doc "z: !!str x\n")) (cat "{\"v\":" want ",\"z\":\"x\"}")))))
+
+;; Pins scalar forms at every offset of an 8-byte scan window: escapes, UTF-8, tabs, folds, comments, block chomping,
+;; and spans long enough to reach the hardware scan.
+(def- scan-window-tests ((k i64)) -> bool
+  (if (fx> k 9) t
+    (let ((p (th/rep "a" k)) (far (th/rep "b" 90)))
+      (and (both-parsers? (cat "\"" far p (u-e9) far "\\n\"") (cat "\"" far p (u-e9) far "\\n\""))
+           (both-parsers? (cat "\"" p (cat "\\u00e9\\x41\t\\\"" (u-e9) (u-nihongo) "b\" # c")) (cat "\"" p (cat (u-e9) "A\\t\\\"" (u-e9) (u-nihongo) "b\"")))
+           (both-parsers? (cat "\"" p " \\\n    x \t\n\n    y\"") (cat "\"" p " x\\ny\""))
+           (both-parsers? (cat "'" p (cat "''\\\t''" (u-e9) "\n    z'")) (cat "\"" p (cat "'\\\\\\t'" (u-e9) " z\"")))
+           (both-parsers? (cat "x" p "#b:c d  e \t # note") (cat "\"x" p "#b:c d  e\""))
+           (both-parsers? (cat "[--" p ", b" p "  c, h:/" p "#x, d:e]") (cat "[\"--" p "\",\"b" p "  c\",\"h:/" p "#x\",\"d:e\"]"))
+           (both-parsers? (cat "[b" p "  # c\n    , d]") (cat "[\"b" p "\",\"d\"]"))
+           (both-parsers? (cat "x" p " ") (cat "\"x" p "\""))
+           (both-parsers? (cat "|-\n    " p "x\n     y\n\n") (cat "\"" p "x\\n y\""))
+           (both-parsers? (cat ">+\n    " p "x\n    y") (cat "\"" p "x y\\n\""))
+           (err-has? (y/yaml-parse (cat "v: \"" p "\n b\"\nw: \"" p "\nb\"\n")) "insufficient indentation")
+           (err-has? (y/yaml-parse (cat "v: \"" p "\\q\"\n")) "invalid escape")
+           (err-has? (y/yaml-parse (cat "v: \"" p)) "unterminated double-quoted") (err-has? (y/yaml-parse (cat "v: '" p)) "unterminated single-quoted")
+           (err-has? (y/yaml-parse (cat "v: " p (u-65e5) (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "x\n")) "UTF-8")
+           (scan-window-tests (fx+ k 1))))))
+
+;; Pins the quoting decision and the exact escaped text for each byte class at every offset of an 8-byte scan window.
+(def- emit-window-tests ((k i64)) -> bool
+  (if (fx> k 9) t
+    (let* ((p (th/rep "a" k)) (far (th/rep "b" 90)) (em (lambda ((s str)) -> str (match (y/yaml-emit (y/YStr s)) ((res/Ok t1) t1) ((res/Err e) e))))
+           (nel (cat (bytes-byte 194) (bytes-byte 133))) (ls (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+           (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))) (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+           (raw (cat p (bytes-byte 1) (bytes-byte 127) nel nbsp ls bom (cat (u-e9) (u-201d) (u-65e5) "\t"))))
+      (and (equal (em (cat "x" p (cat (u-e9) (u-nihongo) (u-201d) " #b:c"))) (cat "\"x" p (cat (u-e9) (u-nihongo) (u-201d) " #b:c\"\n")))
+           (equal (em (cat "x" p (cat (u-e9) (u-nihongo) (u-201d) "#b:c d"))) (cat "x" p (cat (u-e9) (u-nihongo) (u-201d) "#b:c d\n")))
+           (equal (em (cat p "b: ")) (cat "\"" p "b: \"\n")) (equal (em (cat p "b,c")) (cat "\"" p "b,c\"\n"))
+           (equal (em (cat "x" p (u-65e5) ls (u-65e5))) (cat "\"x" p (cat (u-65e5) "\\L" (u-65e5) "\"\n"))) (equal (em (cat "x" p ls (cat (u-65e5) "z"))) (cat "\"x" p (cat "\\L" (u-65e5) "z\"\n"))) (equal (em (cat "x" p (bytes-byte 127))) (cat "\"x" p "\\x7F\"\n"))
+           (equal (em (cat "," far p (bytes-byte 127) far (u-e9) far "\"")) (cat "\"," far p "\\x7F" far (u-e9) far "\\\"\"\n"))
+           (equal (em raw) (cat "\"" p (cat "\\x01\\x7F\\N\\_\\L\\uFEFF" (u-e9) (u-201d) (u-65e5) "\\t\"\n")))
+           (match (y/yaml-to-json-str (y/YStr (cat p (cat (u-e9) (u-65e5) "\n") (bytes-byte 1) "\""))) ((res/Ok t1) (equal t1 (cat "\"" p (cat (u-e9) (u-65e5) "\\n\\u0001\\\"\"")))) (_ nil))
+           (err-has? (y/yaml-to-json-str (y/YStr (cat p (u-e9) (bytes-byte 255)))) "UTF-8")
+           (emit-window-tests (fx+ k 1))))))
+
+;; Pins bytes that look like a stop but are content, at every offset of a scan window: '|', backslash, tab, '#', and ':'.
+;; Also pins that '[' and '{' do end a flow scalar.
+(def- false-stop-tests ((k i64)) -> bool
+  (if (fx> k 9) t
+    (let ((p (th/rep "a" k)))
+      (and (both-parsers? (cat "[x" p "|b\\c\td#e  f|, g" p "\t #h\n  ]") (cat "[\"x" p "|b\\\\c\\td#e  f|\",\"g" p "\"]"))
+           (both-parsers? (cat "x" p "|b\\c\td\te#f:g\t\t# note") (cat "\"x" p "|b\\\\c\\td\\te#f:g\""))
+           (both-parsers? (cat "'x" p "\ty\t''\tz'") (cat "\"x" p "\\ty\\t'\\tz\"")) (both-parsers? (cat "\"x" p "\ty\t\\n\tz\"") (cat "\"x" p "\\ty\\t\\n\\tz\""))
+           (both-parsers? (cat "{s " p " k : 1, a#" p ": 2}") (cat "{\"s " p " k\":1,\"a#" p "\":2}"))
+           (both-parsers? (cat "[x" p "  , y" p " ]") (cat "[\"x" p "\",\"y" p "\"]")) (both-parsers? (cat "[x" p ":, y]") (cat "[{\"x" p "\":null},\"y\"]"))
+           (both-parsers? (cat "[x" p "###, y# #\n  ]") (cat "[\"x" p "###\",\"y#\"]"))
+           (err-has? (y/yaml-parse (cat "v: [a" p "[b]\n")) "expected ',' or ']'") (err-has? (y/yaml-parse (cat "v: [a" p "{b]\n")) "expected ',' or ']'")
+           (false-stop-tests (fx+ k 1))))))
+
+;; Rejects malformed or forbidden UTF-8 next to valid text at every offset: overlong forms, surrogates, and C1 controls
+;; up to U+009F. U+0085 and U+00A0 stay legal.
+(def- utf8-edge-tests ((k i64)) -> bool
+  (if (fx> k 9) t
+    (let* ((p (th/rep "a" k)) (b3 (lambda ((a i64) (b i64) (c i64)) -> str (cat (bytes-byte a) (bytes-byte b) (bytes-byte c))))
+           (c2 (lambda ((b i64)) -> str (cat (bytes-byte 194) (bytes-byte b)))) (doc (lambda ((u str)) -> str (cat "v: x" p u (cat (u-65e5) "z\n")))))
+      (and (err-has? (y/yaml-parse (doc (b3 224 128 128))) "UTF-8") (err-has? (y/yaml-parse (doc (b3 224 159 191))) "UTF-8")
+           (err-has? (y/yaml-parse (doc (b3 237 160 128))) "UTF-8") (err-has? (y/yaml-parse (doc (cat (u-65e5) (b3 224 128 128)))) "UTF-8")
+           (err-has? (y/yaml-parse (doc (c2 128))) "C1 control") (err-has? (y/yaml-parse (doc (c2 159))) "C1 control")
+           (res/ok-p (y/yaml-parse (doc (c2 133)))) (res/ok-p (y/yaml-parse (doc (c2 160)))) (res/ok-p (y/yaml-parse (doc (b3 224 160 128))))
+           (match (y/yaml-emit (y/YStr (cat "x" p (c2 159)))) ((res/Ok e) (equal e (cat "\"x" p "\\x9F\"\n"))) (_ nil))
+           (utf8-edge-tests (fx+ k 1))))))
+
+;; Returns t when f accepts budget b and refuses budget b - 1 with an error that mentions max-bytes.
+(def- (exact-budget? a) ((f (fn (i64) (res/Result a str))) (b i64)) -> bool (and (res/ok-p (f b)) (err-has? (f (fx- b 1)) "max-bytes")))
+
+;; Pins exact max-bytes limits for \\L and \\P. Parsed, each grows from 2 source bytes to 3; emitted, it shrinks back.
+(def- separator-budget-tests ((k i64)) -> bool
+  (if (fx> k 12) t
+    (let* ((ls (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168))) (ps (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 169)))
+           (esc (th/rep "\\L\\P" k)) (raw (th/rep (cat ls ps) k)) (m (fx* 6 k)) (q (fx+ 2 (fx* 4 k)))
+           (pa (lambda ((d str) (n i64)) -> bool
+                 (let ((f (lambda ((b i64)) -> (res/Result y/YVal str) (y/yaml-parse-opts d (y/yaml-opts b 64 1000 1000 10 t)))))
+                   (if (fx> (len d) n) (exact-budget? f (len d)) (exact-budget? f n)))))
+           (em (lambda ((v y/YVal) (n i64)) -> bool (exact-budget? (lambda ((b i64)) -> (res/Result str str) (y/yaml-emit-opts v (y/yaml-emit-opts-make 2 b nil))) n))))
+      (and (pa (cat "\"" esc "\": 1\n") m) (pa (cat "- \"" esc "\": 1\n") m) (pa (cat "{\"" esc "\": 1}\n") m)
+           (pa (cat "\"" esc "\"\n") m) (pa (cat "a: \"" esc "\"\n") (fx+ m 1)) (pa (cat "[\"" esc "\"]\n") m)
+           (em (y/YStr raw) (fx+ q 1)) (em (y/YSeq (list (y/YStr raw))) (fx+ q 3)) (em (y/YMap (list (cons raw (y/YInt 1)))) (fx+ q 4))
+           (em (y/YMap (list (cons "k" (y/YStr raw)))) (fx+ q 4)) (separator-budget-tests (fx+ k 1))))))
+
+;; Builds the m nested entries of list item i.
+(def- mk-nested-entries ((i i64) (j i64) (m i64) (acc str)) -> str
+  (if (fx>= j m) acc (mk-nested-entries i (fx+ j 1) m (cat acc "    k" (str j) (cat ": " (u-e9)) (str i) "\n"))))
+
+;; Builds n list items whose nested mapping has m entries and an end marker. Shape replay accepts up to 160 nested nodes.
+(def- mk-nested-items ((i i64) (n i64) (m i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (mk-nested-items (fx+ i 1) n m (cat acc "- id: " (str i) "\n  spec:\n" (mk-nested-entries i 0 m "") "  end: z\n"))))
+
+;; Renders a parse result as YAML text, which keeps the entry order, or as the error text.
+(def- outcome ((r (res/Result (list y/YVal) str))) -> str
+  (match r ((res/Err e) e) ((res/Ok vs) (match (y/yaml-emit-all vs) ((res/Ok s) s) ((res/Err e) e)))))
+
+;; Checks that doc gives the same documents or error under opts from the fast parser and from the general parser, which a
+;; %YAML directive selects.
+(def- agree? ((doc str) (opts y/YamlOpts)) -> bool
+  (equal (outcome (y/yaml-parse-all-opts doc opts)) (outcome (y/yaml-parse-all-opts (cat "%YAML 1.2\n---\n" doc) opts))))
+
+;; Compares both parsers on repeated items around the replay limit of nested nodes.
+(def- nested-item-tests ((ms (list i64))) -> bool
+  (or (null ms)
+      (let ((d (mk-nested-items 0 12 (car ms) "")))
+        (and (res/ok-p (y/yaml-parse d)) (agree? d (y/yaml-default-opts)) (nested-item-tests (cdr ms))))))
+
+;; Endings that the fast parser cannot take after many entries it accepted: valid ones, then invalid ones.
+(def- late-endings () -> (list str)
+  (list "!!str x" "&n x" "word\n  more" "word\n\n   more" "word\n\t\n   more" "\"a\\\n   b\"" "'x'\n" "|+\n    x\n\n" "|2-\n     x" "[1, !!int \"7\", *A]" "{<<: *A, k: !!str 1}"
+        "\"a\\q\"" "\"\\ud800\"" "'open" "*nope" "@bad" "[1, , 2]" "{k: 1" "a: b" "!!int z" "\"x\" y" "- 1" "1\n    k: 2" "1\n\tk: 2"))
+
+;; Joins f(i) for i in [i, n).
+(def- mk-rows ((i i64) (n i64) (f (fn (i64) str)) (acc str)) -> str
+  (if (fx>= i n) acc (mk-rows (fx+ i 1) n f (cat acc (f i)))))
+
+;; Places each ending after n entries, in a block mapping, a sequence, a nested form of both, and a flow collection.
+(def- late-ending-tests ((ends (list str)) (n i64) (opts y/YamlOpts)) -> bool
+  (or (null ends)
+      (let* ((e (car ends)) (a "z: &A {q: 1}\n")
+             (m (mk-rows 0 n (lambda ((i i64)) -> str (cat "k" (str i) (cat ": |-\n  " (u-e9)) (str i) "\n  b\n8" (str i) ": \"a\\x41\\n" (str i) "\"\n")) ""))
+             (s (mk-rows 0 n (lambda ((i i64)) -> str (cat "- >-\n   w" (str i) "\n- \"\\u00e9\"\n- id: " (str i) "\n  7: 'v''s'\n")) ""))
+             (nest (mk-rows 0 n (lambda ((i i64)) -> str (cat "  - n: x" (str i) "\n    <<: *A\n    l:\n    - |-\n      t\n    - \"\\t\"\n")) ""))
+             (fl (mk-rows 0 n (lambda ((i i64)) -> str (cat "\"\\u00e9\", --p" (str i) ", {a: [" (str i) "]}, ")) "")))
+        (and (agree? (cat a m "last: " e "\n") opts) (agree? (cat a m "? c\n: " e "\nx: 1\n") opts) (agree? (cat a m " x: " e "\n") opts)
+             (agree? (cat s "- " e "\n- id: 1\n") opts) (agree? (cat s "- y\n - " e "\n") opts) (agree? (cat "- q\n-\n " e "\n") opts) (agree? (cat s " - " e "\n") opts) (agree? (cat s "k: " e "\n") opts)
+             (agree? (cat a "top:\n" nest "  - n: 1\n    l: " e "\n  - n: 2\n") opts) (agree? (cat a "top:\n" nest "    m: " e "\nend: " e "\n") opts)
+             (agree? (cat a "f: [" fl e "]\ng: [" fl "]\n") opts) (agree? (cat a "f: {k: [" fl "], j: " e "}\n") opts)
+             (agree? (cat "word\n" e "\n") opts) (agree? (cat "word\n---\n" e "\n") opts) (agree? (cat m "---\n" s "---\nk: " e "\n...\n" m) opts)
+             (late-ending-tests (cdr ends) n opts)))))
+
+;; Sweeps node, expanded-node, and byte limits over documents that hand over to the general parser part way, so budgets must
+;; carry across exactly. Number keys charge no bytes, and aliases charge no parsed node.
+(def- resume-budget-tests ((k i64) (docs (list str))) -> bool
+  (cond
+    ((null docs) t)
+    ((fx> k 90) (resume-budget-tests 0 (cdr docs)))
+    (t (let ((d (car docs)))
+         (and (agree? d (y/yaml-opts 100000 64 k 1000 10 t)) (agree? d (y/yaml-opts 100000 64 1000 k 10 t)) (agree? d (y/yaml-opts 100000 (fxand k 7) 1000 1000 (fxshr k 3) t))
+              (resume-budget-tests (fx+ k 1) docs))))))
+
+;; Returns the smallest byte limit from b up that accepts d.
+(def- min-bytes ((d str) (b i64)) -> i64
+  (if (or (fx> b 4000) (res/ok-p (y/yaml-parse-opts d (y/yaml-opts b 64 1000 1000 10 t)))) b (min-bytes d (fx+ b 1))))
+
+;; Pins the byte charge of number keys, of merges, and of a changed anchor behind cached list items. The alias text makes
+;; the expanded size exceed the source size, so the charge decides the limit.
+(def- resume-charge-tests () -> bool
+  (let* ((big (th/rep "x" 300)) (al (cat "b: &b " big "\n")) (row "- 80: *b\n  443: y\n") (rows (cat row row row row row row row row row row row row))
+         (item (lambda ((i str)) -> str (cat "  - n: " i "\n    v:\n      - r: *b\n        s: w\n      - r: *b\n        s: w\n")))
+         (five (cat (item "1") (item "2") (item "3") (item "4") (item "5"))))
+    (and (fx= (min-bytes (cat al "l:\n" rows) 600) (fx+ 302 (fx+ (fx* 12 301) 0)))
+         (fx= (min-bytes (cat al "l:\n" rows "- 80: !!str z\n") 600) (fx+ 303 (fx* 12 301)))
+         (agree? (cat "b: &b 1\nl:\n" five "c: [&b 2, 3]\nm:\n" five) (y/yaml-default-opts))
+         (agree? (cat "b: &b 1\nl:\n" five "---\nb: &b 2\nm:\n" five) (y/yaml-default-opts)))))
+
+;; Pins the exact collection and document siblings after a scalar and a gap.
+(def- scalar-siblings? ((gap str)) -> bool
+  (and (ok-yval? (y/yaml-parse (cat "a: 1" gap "b: 2\nc: 3"))
+                 (y/YMap (list (cons "a" (y/YInt 1)) (cons "b" (y/YInt 2)) (cons "c" (y/YInt 3)))))
+       (ok-yval? (y/yaml-parse (cat "- x" gap "- y\n- z"))
+                 (y/YSeq (list (y/YStr "x") (y/YStr "y") (y/YStr "z"))))
+       (match (y/yaml-parse-all (cat "x" gap "---\ny\n...\n---\nz"))
+         ((res/Ok vs) (equal vs (list (y/YStr "x") (y/YStr "y") (y/YStr "z")))) (_ nil))))
+
+;; Covers both sides of the word-scan boundary and checks that a comment ends a plain scalar.
+(def- scalar-next-line-tests () -> bool
+  (and (scalar-siblings? "\n\n")
+       (scalar-siblings? "\n")
+       (scalar-siblings? (th/rep "\n" 7))
+       (scalar-siblings? (th/rep "\n" 8))
+       (scalar-siblings? (th/rep "\n" 9))
+       (scalar-siblings? (th/rep "\n" 10))
+       (scalar-siblings? (th/rep "\n" 18))
+       (scalar-siblings? "\n# gap\n")
+       (scalar-siblings? "\n   \n")
+       (ok-yval? (y/yaml-parse "k:\n\t\n  x") (y/YMap (list (cons "k" (y/YStr "x")))))
+       (match (y/yaml-parse-all "\"v\"\n\n---\n\"w\"\n\n...\n---\na: 1\nb: 2\n")
+         ((res/Ok vs)
+          (equal vs (list (y/YStr "v") (y/YStr "w")
+                          (y/YMap (list (cons "a" (y/YInt 1)) (cons "b" (y/YInt 2)))))))
+         (_ nil))
+       (err-has? (y/yaml-parse "a: x\n# gap\n  deeper\nb: y") "unexpected indentation")
+       (err-has? (y/yaml-parse "- x\n# gap\n  deeper\n- y") "unexpected indentation")
+       (err-has? (y/yaml-parse "x\n# gap\n  deeper") "unexpected trailing content")
+       (match (y/yaml-parse-all (cat "'x'" (th/rep "\n" 18) "...\n---\n\"y\"\n---\nz"))
+         ((res/Ok vs) (equal vs (list (y/YStr "x") (y/YStr "y") (y/YStr "z")))) (_ nil))
+       (ok-yval? (y/yaml-parse "x\n  ---\n...\n") (y/YStr "x ---"))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
@@ -1226,5 +1434,21 @@
       ((not (empty-merge-and-null-key-pins)) "FAIL: empty-merge-and-null-key-pins")
       ((not (multiline-num-and-shape-budget-tests)) "FAIL: multiline-num-and-shape-budget")
       ((not (swar16-yaml-len-ok? 0)) "FAIL: swar16-yaml-boundaries")
+      ((not (scan-window-tests 0)) "FAIL: scan-window")
+      ((not (emit-window-tests 0)) "FAIL: emit-window")
+      ((not (false-stop-tests 0)) "FAIL: false-stop")
+      ((not (utf8-edge-tests 0)) "FAIL: utf8-edge")
+      ((not (separator-budget-tests 1)) "FAIL: separator-budget")
+      ((not (nested-item-tests (list 17 20 22 157 158 159 160 161))) "FAIL: nested-item")
+      ((not (late-ending-tests (late-endings) 1 (y/yaml-default-opts))) "FAIL: late-ending-1")
+      ((not (late-ending-tests (late-endings) 12 (y/yaml-default-opts))) "FAIL: late-ending-12")
+      ((not (late-ending-tests (late-endings) 5 (y/yaml-opts 100000 64 1000 1000 10 nil))) "FAIL: late-ending-dup")
+      ((not (resume-budget-tests 0 (list "a: &A {x: 1, y: b}\nb: *A\nc: |-\n  t\nd: !!str q\ne: [\"\\u00e9\", *A, {z: 1}]\nf: g\n"
+                                         (cat "b: &b [1, 2]\nl:\n" (th/rep "- r: *b\n  s: w\n" 14))
+                                         "- n: 1\n  8: a\n- n: !!int 2\n  8: b\n- - x\n  - !!str y\n  - z\n- *no\n"
+                                         "r: &A\n  k: v\ns:\n- <<: *A\n  t: 1\n- <<: *A\n  u: ! w\n- 3\n---\n- {a: b, c: !!str d}\n- e\n")))
+       "FAIL: resume-budget")
+      ((not (resume-charge-tests)) "FAIL: resume-charge")
+      ((not (scalar-next-line-tests)) "FAIL: scalar-next-line")
       ((not (and (y/yaml-equal? dag40 dag40) (not (y/yaml-equal? dag40 (mk-yaml-dag 40 (y/YInt 2)))))) "FAIL: dag-equal")
       (t "ALL_TESTS_PASSED"))))
