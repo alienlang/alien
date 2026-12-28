@@ -39,8 +39,7 @@
 (def- a64-components () -> (list (pair str (list (list str))))
   (list
     (cons "text-kernels"
-          (list (list "ext/ml_mobile/ampk_tier_scalar.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
+          (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
                 (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
                 (list "ext/ml_mobile/ampk_tiers.c" "-Oz" "-march=armv8-a")
@@ -55,8 +54,7 @@
                 (list "ext/ml_mobile/ampk_metal_meta.c" "-Oz" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")))
     (cons "sampler-tok-decode"
-          (list (list "ext/ml_mobile/ampk_sample.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))))
+          (list (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))))
 
 ;; Freestanding AArch64 shared full-mode attention (linked into the speech, vision and full profiles, never text).
 (def- a64-attn-units () -> (list (list str))
@@ -77,8 +75,7 @@
 (def- wasm-components () -> (list (pair str (list (pair str str))))
   (list
     (cons "text-kernels"
-          (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
+          (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
                 (cons "ext/ml_mobile/ampk_tiers.c" "-Oz")
                 (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
     (cons "attn-norms-ops"
@@ -91,8 +88,7 @@
                 (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
                 (cons "ext/ml_mobile/ampk_fenv.c" "-O2")))
     (cons "sampler-tok-decode"
-          (list (cons "ext/ml_mobile/ampk_sample.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))))
+          (list (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))))
 
 ;; Freestanding wasm32 shared full-mode attention (linked into the speech, vision and full profiles, never text).
 (def- wasm-attn-units () -> (list (pair str str))
@@ -250,28 +246,27 @@
                     "--src" src "--quoted-def" qdef "--target" tgt "--format" fmt "--visibility" "hidden"
                     "--platform" plat "--minos" minos "--out" out)))
     (sh/exec-cmd (cond
-                   ((equal qdef "xa-mlm-scalar-src") (append args (list "--optimize-size" "--allow-fp-simd")))
                    ((s/starts-with src "ext/ml_mobile/ampk_") (append args (list "--optimize-size")))
                    (t args)) "")))
 
-;; Use the archive's code-only builder for native packed dots and the Wasm object verifier for Wasm32.
+;; Build the same scalar and sampler units as the runtime archive.
 (def- build-e10-leaf-obj ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-  (let* ((ios (equal tgt "aarch64-apple-ios")) (apple (or ios (equal tgt "aarch64-apple-darwin")))
-         (minos (if ios "15.0" "14.0")))
-    (if (and (equal qdef "xa-mlm-scalar-src") (not (equal tgt "wasm32-none")))
-      (build-fs-leaf-obj src qdef "aarch64-none" (if apple "macho64" "elf64") (if ios "ios" "macos") minos out)
-      (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
-                                 "--verify-ir" "--file" src "--quoted-def" qdef "--out-obj" out)
-                           (if apple (list "--minos" minos) nil)) ""))))
+  (let* ((minos (cond ((equal tgt "aarch64-apple-ios") (list "--minos" "15.0"))
+                      ((equal tgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
+         (args (if (equal src "ext/ml_mobile/ampk_scalar_s.als")
+                 (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out)
+                 (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
+                               "--verify-ir" "--file" src "--out-obj" out)
+                         (if (equal qdef "") nil (list "--quoted-def" qdef))))))
+    (sh/exec-cmd (append args minos) "")))
 
 ;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech.
 (def- e10-shipping-specs () -> (list (list str))
-  (list (list "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar")
+  (list (list "ext/ml_mobile/ampk_scalar_s.als" "" "scalar")
         (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
-        (list "lib/ml_mobile_mods/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample")
+        (list "ext/ml_mobile/ampk_sample_s.als" "" "sample")
         (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
-        (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")
-        (list "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" "packed")))
+        (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")))
 
 ;; Compile the shipping leaves once per target and propagate the first error.
 (def- build-e10-set-loop ((specs (list (list str))) (tgt str) (dir str) (sfx str) (acc (list str)))
@@ -288,15 +283,15 @@
 ;; Include the full math object once, keeping speech/vision leaves strictly out of unrelated profiles.
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
   (cond
-    ((equal prof "text") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 5 e10)))
-    ((equal prof "vision") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10) (nth 5 e10)))
-    ((equal prof "speech") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10) (nth 5 e10)))
+    ((equal prof "text") (list (nth 0 e10) (nth 1 e10) (nth 2 e10)))
+    ((equal prof "vision") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10)))
+    ((equal prof "speech") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10)))
     (t e10)))
 
 ;; Select component-specific Wave E10 leaf object(s) matching component name.
 (def- e10-comp-objs ((e10 (list str)) (name str)) -> (list str)
   (cond
-    ((equal name "text-kernels") (list (nth 0 e10) (nth 5 e10)))
+    ((equal name "text-kernels") (list (nth 0 e10)))
     ((equal name "attn-norms-ops") (list (nth 1 e10)))
     ((equal name "speech-ops-whisper") (list (nth 1 e10) (nth 4 e10)))
     ((equal name "sampler-tok-decode") (list (nth 2 e10)))
@@ -677,8 +672,7 @@
 ;; All C11 runtime source files linked into Apple & Android text profile (zero speech bloat;
 ;; hot SIMD/ops/fenv units compile -O2 while cold open/plan/validate/tok/pool/scalar units use -Oz).
 (def- shipping-c-units () -> (list (list str))
-  (list (list "ext/ml_mobile/ampk_tier_scalar.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
+  (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
         (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
         (list "ext/ml_mobile/ampk_tiers.c" "-Oz" "-march=armv8-a")
@@ -692,7 +686,6 @@
         (list "ext/ml_mobile/ampk_open.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_metal_meta.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_sample.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))
 
 ;; All C11 runtime source files linked into Apple & Android speech profiles.

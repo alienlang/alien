@@ -111,8 +111,8 @@ static inline int32_t w_quant32(const float *x, float id, uint8_t *dst) {
     return w_hsum_i32(sum);
 }
 AMPK_DEF_QUANT_A8(AMPK_WASM_MINSIZE static, w_quant_a8_core, w_scan_amax, w_quant32, ampk_f32_to_f16, )
-AMPK_WASM_MINSIZE int ampk_quant_a8_32_wasm(const float *x, size_t k, uint8_t *out) { return w_quant_a8_core(0, x, k, out); }
-AMPK_WASM_MINSIZE int ampk_quant_a8_256_wasm(const float *x, size_t k, uint8_t *out) { return w_quant_a8_core(1, x, k, out); }
+AMPK_WASM_MINSIZE size_t ampk_quant_a8_32_wasm(const float *x, size_t k, uint8_t *out) { return w_quant_a8_core(0, x, k, out); }
+AMPK_WASM_MINSIZE size_t ampk_quant_a8_256_wasm(const float *x, size_t k, uint8_t *out) { return w_quant_a8_core(1, x, k, out); }
 
 float ampk_dot_f32_wasm(const float *x, const float *y, size_t n) {
     v128_t p03 = W_F32(0.0f), p47 = p03; size_t e = 0u;
@@ -141,8 +141,8 @@ void ampk_dot_q8_0_4r_a8_32_wasm(const uint8_t *w, size_t wrs, const uint8_t *a,
     }
     W_ST(out, W_FA(acc0, acc1));
 }
-AMPK_WASM_MINSIZE void ampk_dot_q8_0_l1_mt_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
-    if (nb == 0u) { ampk_zero_f32(out, m * 4u); return; }
+AMPK_WASM_MINSIZE size_t ampk_dot_q8_0_l1_mt_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
+    if (nb == 0u) { ampk_zero_f32(out, m * 4u); return 0; }
     for (size_t t0 = 0u; t0 < m; t0 += 4u) {
         size_t mt = (m - t0 < 4u) ? (m - t0) : 4u; v128_t acc[2][4];
         AMPK_WASM_NOUNROLL for (size_t tk = 0u; tk < 4u; tk++) acc[0][tk] = acc[1][tk] = W_F32(0.0f);
@@ -159,8 +159,9 @@ AMPK_WASM_MINSIZE void ampk_dot_q8_0_l1_mt_a8_32_wasm(const uint8_t *wq, const u
         }
         AMPK_WASM_NOUNROLL for (size_t tk = 0u; tk < mt; tk++) W_ST(out + (t0 + tk) * 4u, W_FA(acc[0][tk], acc[1][tk]));
     }
+    return 0;
 }
-AMPK_WASM_MINSIZE void ampk_dot_q8_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { ampk_dot_q8_0_l1_mt_a8_32_wasm(wq, ws, &a, 1u, nb, o); }
+AMPK_WASM_MINSIZE size_t ampk_dot_q8_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { ampk_dot_q8_0_l1_mt_a8_32_wasm(wq, ws, &a, 1u, nb, o); return 0; }
 
 static inline void w_q8_l2_load_pair(const uint8_t *wb, unsigned o, v128_t wl[4], v128_t wh[4]) {
     for (unsigned c = 0u; c < 4u; c++) { v128_t cv = W_LD(wb + c * 64u + o); wl[c] = wasm_i16x8_extend_low_i8x16(cv); wh[c] = wasm_i16x8_extend_high_i8x16(cv); }
@@ -219,7 +220,7 @@ void ampk_dot_q8_0_l2_rg_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, size_t
         }
     }
 }
-AMPK_WASM_MINSIZE void ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { ampk_dot_q8_0_l2_rg_a8_32_wasm(wq, ws, 0u, 0u, 1u, a, m, nb, o); }
+AMPK_WASM_MINSIZE size_t ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { ampk_dot_q8_0_l2_rg_a8_32_wasm(wq, ws, 0u, 0u, 1u, a, m, nb, o); return 0; }
 #endif
 
 /* ---- Q4_0, Q4_K and Q6_K kernels ---- */
@@ -264,9 +265,9 @@ AMPK_WASM_MINSIZE static void w_q4_l12_core(int is_l2, const uint8_t *wq, const 
         }
     }
 }
-AMPK_WASM_MINSIZE void AMPK_WTIER_FN(ampk_dot_q4_0_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(0, wq, ws, a, m, nb, o); }
-AMPK_WASM_MINSIZE void AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { w_q4_l12_core(0, wq, ws, &a, 1u, nb, o); }
-AMPK_WASM_MINSIZE void AMPK_WTIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(1, wq, ws, a, m, nb, o); }
+AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_q4_0_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(0, wq, ws, a, m, nb, o); return 0; }
+AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { w_q4_l12_core(0, wq, ws, &a, 1u, nb, o); return 0; }
+AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(1, wq, ws, a, m, nb, o); return 0; }
 
 AMPK_WASM_NOINLINE static v128_t w_q6k_4r_tok1(const uint8_t *hdr, size_t hs, size_t hrs, const uint8_t *qs, size_t qst, size_t qrs, const uint8_t *a, size_t nb) {
     const v128_t z = W_I32(0); v128_t acc0 = W_F32(0.0f), acc1 = acc0;
@@ -451,7 +452,7 @@ AMPK_WASM_MINSIZE static void w_qk_mt_core(int is_q6, const uint8_t *hdr, size_t
 AMPK_WASM_MINSIZE static float w_qk_1tok(int is_q6, const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *a, size_t nb) { float r = 0.0f; w_qk_mt_core(is_q6, h, hs, q, qs, &a, 1u, nb, &r); return r; }
 
 #define AMPK_WASM_DEF_QK(NAME, IS_Q6, HO, QO, BB, HB, QB) \
-    AMPK_WASM_MINSIZE void AMPK_WTIER_FN(ampk_dot_##NAME##_mt_a8_256_)(const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_mt_core(IS_Q6, h, hs, q, qs, a, m, nb, o); } \
+    AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_##NAME##_mt_a8_256_)(const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_mt_core(IS_Q6, h, hs, q, qs, a, m, nb, o); return 0; } \
     AMPK_WASM_MINSIZE float AMPK_WTIER_FN(ampk_dot_##NAME##_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) { return nb ? w_qk_1tok(IS_Q6, w + (HO), BB, w + (QO), BB, a, nb) : 0.0f; } \
     AMPK_WASM_MINSIZE float AMPK_WTIER_FN(ampk_dot_##NAME##_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) { return w_qk_1tok(IS_Q6, wh, HB, wq, QB, a, nb); }
 AMPK_WASM_DEF_QK(q6_k, 1, 192u, 0u, AMPK_Q6_K_BYTES, AMPK_Q6_K_HDR_BYTES, AMPK_Q6_K_Q_BYTES)

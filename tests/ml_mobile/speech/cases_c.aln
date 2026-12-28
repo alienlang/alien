@@ -81,12 +81,12 @@
                                             "--caps" "ffi,io,fs" "--target" "aarch64-linux"
                                             "--file" (tc/input-from "a64-aln" inputs) "--out-obj" alno) "")
                          c2))
-                  (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+                  (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
                               "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                               "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
                                   "ext/ml_mobile/ampk_ops_speech.c"
                               "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-                              "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                              "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
                               "ext/ml_mobile/ampk_whisper.c" (tc/input-from "a64-bridge" inputs) (tc/input-from "nolibc" inputs)))
                   (e10r (if (fx= (at c2b 0) 0)
                           (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
@@ -170,13 +170,12 @@
         ((null cl) (skip-wasm-speech "no clang with wasm32 target (set WASM_CC)"))
         ((null wld) (skip-wasm-speech "wasm-ld not found (set WASM_LD)"))
         ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
-        (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "-Oz") (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
+        (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
                             (cons "ext/ml_mobile/ampk_tiers.c" "-Oz") (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz") (cons "ext/ml_mobile/ampk_validate.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_plan.c" "-Oz") (cons "ext/ml_mobile/ampk_plan_ops.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_sample.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_tok.c" "-Oz") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")
+                            (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")
                             (cons "ext/ml_mobile/ampk_ops_speech.c" "-Oz") (cons "ext/ml_mobile/ampk_whisper.c" "-Oz")))
                   (co (wasm-speech-objs cl us dir nil))
                   (cerr (cdr co))

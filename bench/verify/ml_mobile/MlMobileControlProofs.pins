@@ -2,12 +2,12 @@
 ;;; (normalized LF, no separators): whisper, tok, sample, verify_control.
 ;;; lib/ml_mobile_whisper_native.aln 4d4bf193394b49c05ad88960cace953b16f6d1bb4429f175188e6fee05145ae8
 ;;; lib/ml_mobile_tok_native.aln f72238ab0111a5f995c027f19f797a313214ccdd93ca9274803c810f63459b39
-;;; lib/ml_mobile_sample_native.aln 945663541b886fea2575c85ac36ac078a3d69fc1dbb9dc8977faa6a2139fd846
+;;; ext/ml_mobile/ampk_sample_s.als e51657c233ef13046b4d02571d563038150ade114f27c79e186b3c324b1469a3
 ;;; bench/verify/ml_mobile/verify_control.aln d23d22227b5d2e01dce45fe10504033f96c47ceb7dedd59867d5b11ec26c2346
 (ml-mobile-pin
   (lean-version "4.36.0")
   (prefix-sha256 "e586ac6b21ed2748ba89a02d9df940dbe46c197411ab901815d41f6c19833bae")
-  (piece-sha256 "cd6233c68bebeb99cb1e387b13e57af6739aa74a6e88147d64a96365565ed126")
+  (piece-sha256 "33520638ce76eca1a71e1a2c818601c08ed970ffcb47ddfbdf80293019771b66")
   (lean-file "bench/verify/ml_mobile/MlMobileControlProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants

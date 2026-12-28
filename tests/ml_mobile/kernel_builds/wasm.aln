@@ -23,7 +23,7 @@
       (vec 0 "" "")
       (let* ((src (car (car us)))
              (cold (cond ((cold-unit-p src) (mk-flags "" "MLM_COLD_FLAGS"))
-                         ((and (pairp extra) (or (s/contains src "ampk_tier_scalar") (s/contains src "ampk_tiers")
+                         ((and (pairp extra) (or (s/contains src "ampk_tiers")
                              (s/contains src "ampk_cpu"))) (list "-Oz"))
                          ((and (pairp extra) (s/contains src "ampk_tier_wasm")) (list "-Os")) (t nil)))
              (uext (cond
@@ -128,7 +128,7 @@
         (skip "wasm32 dispatch tests: neither node nor bun found")
         (let* ((base (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
             "-fdata-sections" "-O2" "-c")))
-               (cmn (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_fenv.c"
+               (cmn (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_fenv.c"
                    harness-src))
                (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c"
                    ""))))
@@ -264,12 +264,20 @@
   (def wasm-exports () -> (list str)
     (append (wasm-speech-exports) (vision-entry-exports)))
 
+  ;; The isolation link imports the scalar leaf, so its exports are only required in the full link.
+  (def- scalar-isolation-exports ((xs (list str))) -> (list str)
+    (cond ((null xs) nil)
+          ((s/ends-with (car xs) "_scalar") (scalar-isolation-exports (cdr xs)))
+          (t (cons (car xs) (scalar-isolation-exports (cdr xs))))))
+
   ;; Shared FP leaves explicitly use v128 even for scalar dispatch. Keep the fully resolved all-export link and
   ;; check it for relaxed leaks. Also link the same scalar units with those leaves imported to require zero SIMD.
+  ;; The combined scalar object includes the vector f32 dot, so import its kernels in the isolated link.
   (def- audit-scalar-tier ((ld str) (dir str) (full str) (objs (list str)) (leaves (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((scalar (cat dir "/ampk-scalar.wasm")) (r (tc/wasm-opcode-counts (read-file full)))
-           (plain (list (nth 1 leaves) (nth 5 leaves))) (vectors (wasm-object-simd leaves 0))
-           (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined") (wasm-exports) scalar objs plain "full")))
+           (plain (list (nth 1 leaves))) (vectors (wasm-object-simd leaves 0))
+           (exports (scalar-isolation-exports (wasm-exports)))
+           (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined") exports scalar objs plain "full")))
       (cond
         ((not (fx= (wasm-object-simd (append objs plain) 0) 0)) (print-err "[FAIL] scalar object audit") 1)
         ((or (null r) (not (fx= (at r 2) 0)) (not (fx= (at r 1) vectors)))
@@ -300,5 +308,5 @@
                    (f-op (fx+ (fx+ (wasm-opcode-canary cl dir) (audit-scalar-tier ld dir w0 objs e10w))
                               (fx+ (audit-wasm-opcodes ws t nil "SIMD128") (audit-wasm-opcodes wr t t "Relaxed-SIMD"))))
                    (f-obj (if (fx< (wasm-object-simd (append sobjs robjs) 0) 0) 1 0))
-                   (f-tr (run-wasm-tier-tests cl ld dir (list (car e10w) (nth 5 e10w)) harness-src mem-src dispatch-main dispatch-src driver)))
+                   (f-tr (run-wasm-tier-tests cl ld dir (list (car e10w)) harness-src mem-src dispatch-main dispatch-src driver)))
               (fx+ f-op (fx+ f-obj f-tr)))))))))

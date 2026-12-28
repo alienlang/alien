@@ -7,16 +7,17 @@
 #include <stdint.h>
 #include "ampk_numerics.h"
 
-typedef int (*ampk_quant_a8_32_fn)(const float *x, size_t k, uint8_t *out);
+/* Native-width results match Alien-S usize and Wasm call_indirect signatures. */
+typedef size_t (*ampk_quant_a8_32_fn)(const float *x, size_t k, uint8_t *out);
 typedef ampk_quant_a8_32_fn ampk_quant_a8_256_fn;
 typedef float (*ampk_dot_qa8_fn)(const uint8_t *w, const uint8_t *a, size_t nb);
 typedef void (*ampk_dot_q8_0_4r_fn)(const uint8_t *w, size_t rs, const uint8_t *a, size_t nb, float out[4]);
-typedef void (*ampk_dot_qa8_l1_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
-typedef void (*ampk_dot_qa8_l1_mt_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *out);
+typedef size_t (*ampk_dot_qa8_l1_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+typedef size_t (*ampk_dot_qa8_l1_mt_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *out);
 typedef ampk_dot_qa8_l1_mt_fn ampk_dot_qa8_l2_fn;
 typedef void (*ampk_dot_qa8_l2_rg_fn)(const uint8_t *wq, const uint8_t *ws, size_t qrg, size_t srg, size_t n_rg, const uint8_t *const *a, size_t m, size_t nb, float *out);
 typedef float (*ampk_dot_qa8_l3_fn)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
-typedef void (*ampk_dot_qk_mt_fn)(const uint8_t *hdr, size_t hs, const uint8_t *qs, size_t qst, const uint8_t *const *a, size_t m, size_t nb, float *out);
+typedef size_t (*ampk_dot_qk_mt_fn)(const uint8_t *hdr, size_t hs, const uint8_t *qs, size_t qst, const uint8_t *const *a, size_t m, size_t nb, float *out);
 typedef void (*ampk_dot_qk_4r_fn)(const uint8_t *hdr, size_t hs, size_t hrs, const uint8_t *qs, size_t qst, size_t qrs, size_t n_rg, const uint8_t *const *a, size_t m, size_t nb, float *out);
 typedef float (*ampk_dot_f32_fn)(const float *x, const float *y, size_t n);
 
@@ -32,18 +33,18 @@ typedef struct {
 } ampk_tier;
 
 #define AMPK_DECL_Q(Q, S) float ampk_dot_##Q##_a8_32_##S(const uint8_t *, const uint8_t *, size_t); \
-    void ampk_dot_##Q##_l1_a8_32_##S(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float[4]); \
-    void ampk_dot_##Q##_l1_mt_a8_32_##S(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *); \
-    void ampk_dot_##Q##_l2_a8_32_##S(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *)
+    size_t ampk_dot_##Q##_l1_a8_32_##S(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float[4]); \
+    size_t ampk_dot_##Q##_l1_mt_a8_32_##S(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *); \
+    size_t ampk_dot_##Q##_l2_a8_32_##S(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *)
 #define AMPK_DECL_QK(Q, S) float ampk_dot_##Q##_a8_256_##S(const uint8_t *, const uint8_t *, size_t); \
     float ampk_dot_##Q##_l3_a8_256_##S(const uint8_t *, const uint8_t *, const uint8_t *, size_t); \
-    void ampk_dot_##Q##_mt_a8_256_##S(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *const *, size_t, size_t, float *)
+    size_t ampk_dot_##Q##_mt_a8_256_##S(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *const *, size_t, size_t, float *)
 #define AMPK_DECL_QK4R(S) \
     void ampk_dot_q4_k_4r_a8_256_##S(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, const uint8_t *const *, size_t, size_t, float *); \
     void ampk_dot_q6_k_4r_a8_256_##S(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, const uint8_t *const *, size_t, size_t, float *)
 #define AMPK_DECL_Q84R(S) void ampk_dot_q8_0_4r_a8_32_##S(const uint8_t *, size_t, const uint8_t *, size_t, float[4])
 #define AMPK_DECL_Q8RG(S) void ampk_dot_q8_0_l2_rg_a8_32_##S(const uint8_t *, const uint8_t *, size_t, size_t, size_t, const uint8_t *const *, size_t, size_t, float *)
-#define AMPK_DECL_BASE(S) int ampk_quant_a8_32_##S(const float *, size_t, uint8_t *); int ampk_quant_a8_256_##S(const float *, size_t, uint8_t *); \
+#define AMPK_DECL_BASE(S) size_t ampk_quant_a8_32_##S(const float *, size_t, uint8_t *); size_t ampk_quant_a8_256_##S(const float *, size_t, uint8_t *); \
     float ampk_dot_f32_##S(const float *, const float *, size_t); AMPK_DECL_Q(q8_0, S); AMPK_DECL_Q(q4_0, S); AMPK_DECL_QK(q4_k, S); AMPK_DECL_QK(q6_k, S)
 
 extern const ampk_tier ampk_tier_scalar; AMPK_DECL_BASE(scalar);
@@ -51,8 +52,8 @@ extern const ampk_tier ampk_tier_scalar; AMPK_DECL_BASE(scalar);
 extern const ampk_tier ampk_tier_neon, ampk_tier_dotprod, ampk_tier_i8mm;
 AMPK_DECL_BASE(neon); AMPK_DECL_Q(q8_0, dotprod); AMPK_DECL_Q84R(dotprod); AMPK_DECL_Q(q4_0, dotprod);
 AMPK_DECL_QK(q4_k, dotprod); AMPK_DECL_QK(q6_k, dotprod); AMPK_DECL_QK4R(dotprod);
-void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *);
-void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *);
+size_t ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *);
+size_t ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *);
 AMPK_DECL_Q8RG(i8mm); AMPK_DECL_QK4R(i8mm);
 #endif
 #if defined(__wasm_simd128__)

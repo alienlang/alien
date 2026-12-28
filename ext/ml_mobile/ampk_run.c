@@ -240,9 +240,9 @@ static int sample_fenv_body(void *p) {
         }
     }
 #endif
-    return ampk_sample_core((const float *)(const void *)m->role_ptr[AMPK_ROLE_LOGITS_OUT], vocab, m->role_ptr[AMPK_ROLE_LOGIT_MASK],
-                            (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY], m->committed_pos, (uint64_t)m->committed_pos,
-                            m->role_ptr[AMPK_ROLE_SAMPLER_SCRATCH], m->role_size[AMPK_ROLE_SAMPLER_SCRATCH], c->s, c->out_token, c->e);
+    return ampk_sample_core(m->role_ptr[AMPK_ROLE_LOGITS_OUT], m->role_ptr[AMPK_ROLE_LOGITS_OUT] ? vocab : 0, m->role_ptr[AMPK_ROLE_LOGIT_MASK], (vocab + 7ll) / 8,
+                            m->role_ptr[AMPK_ROLE_TOKEN_HISTORY], 4ll * m->committed_pos, m->role_ptr[AMPK_ROLE_SAMPLER_SCRATCH], (int64_t)m->role_size[AMPK_ROLE_SAMPLER_SCRATCH],
+                            c->s, (int64_t)sizeof(*c->s), m->committed_pos, c->out_token, c->e, AMPK_SAMPLE_TEXTS);
 }
 RUN_COLD int sample_ready(ampk_model *m, const ampk_sampling *s, int32_t *out_token, int for_dec, ampk_err *e) {
     int is_w = 0, rc = check_text_ready(m, 0, &is_w, e); if (rc != AMPK_OK) return rc;

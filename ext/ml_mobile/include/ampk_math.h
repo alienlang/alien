@@ -1,4 +1,4 @@
-/* AMPK elementary math and SIMD row operations. Sampling math lives in ml_mobile_sample_native.aln.
+/* AMPK elementary math and SIMD row operations. Sampling math lives in ampk_sample_s.als.
  * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.1, 5.2, 7.7). Zero libm, zero inline asm, 0-ULP across tiers. */
 #ifndef AMPK_MATH_H
 #define AMPK_MATH_H

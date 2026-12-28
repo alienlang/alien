@@ -1,6 +1,12 @@
 /* Compiled-in CPU tier registry (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 8); freestanding, zero libc. */
 #include "ampk_kernels.h"
 
+#if !defined(__ELF__)
+/* The Alien-S pointer-table emitter currently supports ELF64 only. */
+const ampk_tier ampk_tier_scalar = AMPK_TIER_INIT("scalar", scalar, scalar, NULL, scalar,
+    ampk_dot_q8_0_l2_a8_32_scalar, NULL, ampk_dot_q4_0_l2_a8_32_scalar, scalar, NULL, NULL);
+#endif
+
 static const ampk_tier *const ampk_tiers[] = {
     &ampk_tier_scalar,
 #if defined(__aarch64__)

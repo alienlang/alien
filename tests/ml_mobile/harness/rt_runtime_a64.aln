@@ -10,12 +10,12 @@
 ;; Direct AMPK runtime & fenv C API declarations (ext/ml_mobile/include/ampk_fenv.h, ampk_kernels.h, ampk_rt_internal.h).
 (extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
 (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
-(extern-c x-q4-l1-sc "ampk_dot_q4_0_l1_a8_32_scalar" ((q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> void)
-(extern-c x-q8-l1-sc "ampk_dot_q8_0_l1_a8_32_scalar" ((q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> void)
+(extern-c x-q4-l1-sc "ampk_dot_q4_0_l1_a8_32_scalar" ((q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> u64)
+(extern-c x-q8-l1-sc "ampk_dot_q8_0_l1_a8_32_scalar" ((q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> u64)
 (extern-c x-q4-mt-sc "ampk_dot_q4_0_l1_mt_a8_32_scalar"
-          ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+          ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
 (extern-c x-q8-mt-sc "ampk_dot_q8_0_l1_mt_a8_32_scalar"
-          ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+          ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
 (extern-c x-dot-f16-4x3 "ampk_dot_f16_f32_4x3" ((w c-ptr) (ws u64) (xp c-ptr) (n u64) (out c-ptr)) -> void)
 (extern-c x-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m-t f32) (tlen u32)) -> void)
 (extern-c x-tokenize "ampk_tokenize"

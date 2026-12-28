@@ -1014,10 +1014,10 @@ theorem matmul_probe_sp_saturating_sound (hi lo : Nat) (hle : lo <= hi) :
 def pickBest (logits : Nat -> Int) (b i : Nat) : Nat :=
   if logits b < logits i then i else b
 
-/-- Pure recursive model of masked single-pass greedy argmax (`sample_greedy` in
-    `ext/ml_mobile/ampk_sample.c:46-105`, temperature == 0.0) over finite post-penalty effective
+/-- Pure recursive model of masked single-pass greedy argmax (the greedy arm of `ampk_sample_e10_core`
+    in `ext/ml_mobile/ampk_sample_s.als`) over finite post-penalty effective
     scores `logits : Nat -> Int` (equal to raw logits when `repetition_penalty == 1.0`, or adjusted
-    scores after line 90) with optional mask `allow : Nat -> Bool` and strict earliest-index
+    scores otherwise) with optional mask `allow : Nat -> Bool` and strict earliest-index
     tie-breaking. Returns `none` iff no token `< n` is allowed. -/
 def maskedArgmaxLoop (logits : Nat -> Int) (allow : Nat -> Bool) (n i : Nat) (best : Option Nat) : Option Nat :=
   if i >= n then best
@@ -1078,8 +1078,8 @@ private theorem maskedArgmaxLoop_spec (logits : Nat -> Int) (allow : Nat -> Bool
             (upto_succ hinv.2.2.2 fun _ _ => by have := hinv.1; omega)))
 termination_by n - i
 
-/-- R1-P6 [M]: Masked single-pass `sample_greedy` optimality and earliest-index
-    tie-breaking (`ext/ml_mobile/ampk_sample.c:46-105`) over finite post-penalty effective scores
+/-- R1-P6 [M]: Masked single-pass greedy optimality and earliest-index
+    tie-breaking (the greedy arm of `ampk_sample_e10_core`) over finite post-penalty effective scores
     `logits` (raw logits when `repetition_penalty == 1.0`, or post-penalty adjusted scores): skips
     all disallowed tokens (`allow j = false`), and whenever any token `k < n` is allowed returns
     `some r` with `r < n`, `allow r = true`, `forall j < n, allow j = true -> logits j <= logits r`,
@@ -1097,9 +1097,10 @@ theorem greedy_masked_argmax_optimal_and_tiebreak (logits : Nat -> Int) (allow :
   . rw [hspec k hk] at hak; cases hak
   . exact .intro _ (.intro rfl hspec)
 
-/-- Unmasked 4-wide block + scalar tail argmax model matching the NEON 4-wide `vmaxvq_f32` fast
-    path structure in `ext/ml_mobile/ampk_sample.c:49-75` (used when `!mask && rp == 1.0` on finite
-    logits): selects the earliest max within each 4-lane block and updates the running `best` across
+/-- Unmasked 4-wide block + scalar tail argmax model of blockwise greedy selection on finite logits
+    (no mask, `rp == 1.0`). The shipped `samp_greedy` takes the same strict block step over 16-lane
+    windows, but its second window may overlap the first and it locates the lane last, so tests
+    rather than this model cover those two differences. The model selects the earliest max within each 4-lane block and updates the running `best` across
     blocks, then finishes `< 4` tail elements. -/
 def block4Best (logits : Nat -> Int) (i : Nat) : Nat :=
   pickBest logits (pickBest logits (pickBest logits i (i + 1)) (i + 2)) (i + 3)
@@ -1147,8 +1148,7 @@ private theorem greedyChunk4Blocks_eq_scalar (logits : Nat -> Int) (n i best : N
     cases maskedLoop_all_isSome logits n i best; rename_i r hr; rw [hr]; rfl
 termination_by n - i
 
-/-- R1-P7 [M]: Structural equivalence between 4-wide block + scalar tail argmax (`greedyChunk4`,
-    modeling the NEON 4-wide scan structure in `ampk_sample.c:49-75` when `!mask && rp == 1.0`) and
+/-- R1-P7 [M]: Structural equivalence between 4-wide block + scalar tail argmax (`greedyChunk4`) and
     1-by-1 scalar argmax (`maskedArgmax` with all tokens allowed) on finite effective scores: for
     EVERY `n >= 1` and EVERY `logits : Nat -> Int`,
     `some (greedyChunk4 logits n) = maskedArgmax logits (fun _ => true) n`. -/
@@ -1163,15 +1163,15 @@ theorem greedy_chunk4_equiv_scalar (logits : Nat -> Int) (n : Nat) (hn : 1 <= n)
       show pickBest logits 0 0 = 0 by simp only [pickBest, ite_self], maskedArgmaxLoop]
     simp only [show Not (0 >= n) by omega, reduceIte]
 
-/-- Model of masked finiteness scanning (`ampk_sample.c:87-90`): skips disallowed tokens (`allow k = false`)
+/-- Model of masked finiteness scanning (the token loop of `ampk_sample_e10_core`): skips disallowed tokens (`allow k = false`)
     and requires every allowed token (`allow k = true`) to be finite (`finite k = true`). -/
 def allAllowedFinite (allow finite : Nat -> Bool) : Nat -> Bool
   | 0 => true
   | k + 1 => allAllowedFinite allow finite k && (if allow k then finite k else true)
 
-/-- R1-P8 [M]: Soundness and completeness of masked finiteness rejection in `sample_greedy`:
+/-- R1-P8 [M]: Soundness and completeness of masked finiteness rejection in greedy sampling:
     `allAllowedFinite` accepts (`true`) if and only if every **allowed** logit (`i < n` with
-    `allow i = true`) is finite, accurately matching `ampk_sample.c:87-90` which skips masked-out tokens. -/
+    `allow i = true`) is finite, as in `ampk_sample_e10_core`, whose loop skips masked-out tokens. -/
 theorem greedy_masked_nan_rejects (allow finite : Nat -> Bool) (n : Nat) :
     allAllowedFinite allow finite n = true <-> (forall i, i < n -> allow i = true -> finite i = true) := by
   induction n with

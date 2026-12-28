@@ -58,8 +58,8 @@
              (wq c-ptr) (ql i64) (ct c-ptr) (cl i64) (st c-ptr) (sl i64)) -> i64)
   (extern-c x-probe-kv-row "ampk_mtl_e11_ftz_kv_row"
             ((pos i64) (q8 i64) (kv c-ptr) (kl i64) (vv c-ptr) (vl i64)) -> i64)
-  (extern-c x-quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
-  (extern-c x-quant-a8-256 "ampk_quant_a8_256_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
+  (extern-c x-quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> u64)
+  (extern-c x-quant-a8-256 "ampk_quant_a8_256_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> u64)
   (extern-c x-dot-q4-0 "ampk_dot_q4_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
   (extern-c x-dot-q8-0 "ampk_dot_q8_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
   (extern-c x-dot-q4-k "ampk_dot_q4_k_a8_256_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)

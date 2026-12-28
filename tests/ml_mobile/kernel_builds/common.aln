@@ -9,7 +9,7 @@
 
   ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
   (def units () -> (list (pair str str))
-    (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "") (cons "ext/ml_mobile/ampk_tier_neon.c" "")
+    (list (cons "ext/ml_mobile/ampk_tier_neon.c" "")
           (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod") (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "") (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
           (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" "")
@@ -17,7 +17,7 @@
           (cons "ext/ml_mobile/ampk_ops_speech.c" "") (cons "ext/ml_mobile/ampk_ops_vision.c" "")
           (cons "ext/ml_mobile/ampk_validate.c" "") (cons "ext/ml_mobile/ampk_plan.c" "")
           (cons "ext/ml_mobile/ampk_plan_ops.c" "") (cons "ext/ml_mobile/ampk_run.c" "")
-          (cons "ext/ml_mobile/ampk_sample.c" "") (cons "ext/ml_mobile/ampk_tok.c" "")
+          (cons "ext/ml_mobile/ampk_tok.c" "")
           (cons "ext/ml_mobile/ampk_pool.c" "") (cons "ext/ml_mobile/ampk_open.c" "")
           (cons "ext/ml_mobile/ampk_ffi.c" "") (cons "ext/ml_mobile/ampk_wasm.c" "")
           (cons "ext/ml_mobile/ampk_wasi.c" "") (cons "ext/ml_mobile/ampk_metal_meta.c" "")
@@ -106,8 +106,8 @@
     (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
-          (want (list "ampk_tier_scalar" "ampk_tiers" "ampk_cpu" "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run"
-              "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"
+          (want (list "ampk_tiers" "ampk_cpu" "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run"
+              "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"
               "ampk_whisper"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"

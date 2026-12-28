@@ -220,8 +220,8 @@
 ;; Keep the pure, formatter and size suites in sync for flat freestanding leaves.
 (def- flat-modules () -> (list str)
   (list "lib/ml_mobile_mods/ml_mobile_host_native.aln" "lib/ml_mobile_mods/ml_mobile_metal_native.aln"
-        "lib/ml_mobile_mods/ml_mobile_math_native.aln" "lib/ml_mobile_mods/ml_mobile_sample_native.aln"
-        "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "lib/ml_mobile_mods/ml_mobile_vision_native.aln"
+        "lib/ml_mobile_mods/ml_mobile_math_native.aln"
+        "lib/ml_mobile_mods/ml_mobile_vision_native.aln"
         "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "lib/ml_mobile_mods/ml_mobile_whisper_native.aln"
         "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln"))
 
@@ -265,8 +265,6 @@
                      ((equal m "lib/ml_mobile_mods/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
                      ((equal m "lib/ml_mobile_mods/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src") (t nil)))
            (fp (cond ((equal m "lib/ml_mobile_mods/ml_mobile_math_native.aln") "xa-mlm-math-e10-src")
-                     ((equal m "lib/ml_mobile_mods/ml_mobile_sample_native.aln") "xa-mlm-sample-e10-src")
-                     ((equal m "lib/ml_mobile_mods/ml_mobile_scalar_native.aln") "xa-mlm-scalar-e10-src")
                      ((equal m "lib/ml_mobile_mods/ml_mobile_vision_native.aln") "xa-mlm-vision-e10-src")
                      ((equal m "lib/ml_mobile_mods/ml_mobile_speech_native.aln") "xa-mlm-speech-e10-src") (t nil)))
            (caps (cond
