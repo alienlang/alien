@@ -1,0 +1,314 @@
+;;; Drives the variable-height list API of am_layout_leaf_s.aln: fail-closed guards, hand-computed goldens, the
+;;; row budget, scroll anchoring, host validation and a seeded corpus against pinned digests. `run` returns 0 or the
+;;; number of the first failed check; layout_probe.als does the 64-bit byte work.
+(module layout_driver
+  (export run big)
+  (import probe_host :only (alloc release pointer-bytes address-at quit))
+  (import layout_host :only (lv-call))
+
+  (extern-c c-reset "am_lv_reset" () -> i64)
+  (extern-c c-stage "am_lv_stage" ((k i64)) -> i64)
+  (extern-c c-failed "am_lv_failed" () -> i64)
+  (extern-c c-fail "am_lv_fail" () -> i64)
+  (extern-c c-keep "am_lv_keep" ((k i64) (v i64)) -> i64)
+  (extern-c c-slot "am_lv_slot" ((k i64)) -> i64)
+  (extern-c c-args "am_lv_args"
+    ((q c-ptr) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)
+  (extern-c c-word "am_lv_word" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-golden "am_lv_golden" ((i i64)) -> i64)
+  (extern-c c-drawn "am_lv_drawn" ((j i64)) -> i64)
+  (extern-c poison "am_lv_poison" ((p c-ptr) (n i64)) -> i64)
+  (extern-c clean "am_lv_clean" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-mix "am_lv_mix" ((k i64) (v i64)) -> i64)
+  (extern-c c-fold "am_lv_fold" ((k i64) (p c-ptr) (n i64)) -> i64)
+  (extern-c c-pinned "am_lv_pinned" ((k i64)) -> i64)
+  (extern-c c-round "am_lv_round" ((t i64)) -> i64)
+  (extern-c c-seed "am_lv_seed" ((seed c-ptr) (n i64) (t i64)) -> i64)
+  (extern-c c-draw "am_lv_draw" ((n i64) (k i64) (total i64)) -> i64)
+
+  ;; The C API calls whose values all fit a fixnum.
+  (extern-c c-init "am_varlist_init"
+    ((vl c-ptr) (heights c-ptr) (bit c-ptr) (cap u32) (count u32) (from c-ptr) (h i32)) -> i32)
+  (extern-c c-set "am_varlist_set_height" ((vl c-ptr) (idx u32) (h i32) (delta c-ptr)) -> i32)
+  (extern-c c-prefix "am_varlist_prefix" ((vl c-ptr) (k u32)) -> i64)
+  (extern-c c-total "am_varlist_total_height" ((vl c-ptr)) -> i64)
+  (extern-c c-clamp "am_varlist_clamp_height" ((h i32)) -> i32)
+
+  ;; Check k: every condition must hold, and a fault inside one exits with k too. A Wasm32 run cannot exit early.
+  (defmacro chk (k . conds) `(progn (c-stage ,k) (verdict (and ,@conds))))
+  (def- verdict ((ok bool)) -> i64 !ffi (if ok 0 (quit (c-fail))))
+
+  ;; Separate ABI blocks; case-local heights and Fenwick arrays are released in reverse order.
+  (def- ha () -> i64 !ffi (c-slot 0))
+  (def- ba () -> i64 !ffi (c-slot 1))
+  (def- la () -> i64 !ffi (c-slot 2))
+  (def- wa () -> i64 !ffi (c-slot 3))
+  (def- qa () -> i64 !ffi (c-slot 4))
+  (def- od () -> i64 !ffi (c-slot 5))
+  (def- oy () -> i64 !ffi (c-slot 6))
+  (def- other () -> i64 !ffi (c-slot 7))
+  (def- header-bytes () -> i64 (fx+ (fx* 2 (pointer-bytes)) 8))
+
+  (def- word ((p i64)) -> i64 !ffi (c-word p 8))
+  (def- ht ((i i64)) -> i64 !ffi (ffi-read-i32 (ha) (fx* 4 i)))
+  (def- bt ((i i64)) -> i64 !ffi (word (fx+ (ba) (fx* 8 i))))
+  (def- cap-of ((l i64)) -> i64 !ffi (ffi-read-u32 l (if (fx= (pointer-bytes) 8) 16 8)))
+  (def- count-of ((l i64)) -> i64 !ffi (ffi-read-u32 l (if (fx= (pointer-bytes) 8) 20 12)))
+  (def- heights-of ((l i64)) -> i64 !ffi (address-at l 0))
+  (def- bit-of ((l i64)) -> i64 !ffi (address-at l (pointer-bytes)))
+  ;; Write exactly the target's pointer width, including on Wasm32.
+  (def- list! ((l i64) (h i64) (b i64) (cap i64) (count i64)) -> i64 !ffi
+    (if (fx= (pointer-bytes) 8) (progn (ffi-write-i64 l 0 h) (ffi-write-i64 l 8 b))
+      (progn (ffi-write-i32 l 0 h) (ffi-write-i32 l 4 b)))
+    (ffi-write-i32 l (fx* 2 (pointer-bytes)) cap)
+    (ffi-write-i32 l (fx+ (fx* 2 (pointer-bytes)) 4) count)
+    0)
+  ;; A copy of the live list header with one field or two changed.
+  (def- bad ((h i64) (b i64) (cap i64) (count i64)) -> i64 !ffi (list! (other) h b cap count) (other))
+
+  ;; Calls with a 64-bit argument or result go through layout_host.
+  (def- wide ((fn i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64 !ffi
+    (poison (qa) 64) (c-args (qa) 64 a b c d e f g h)
+    (lv-call fn (qa))
+    (word (qa)))
+  (def- find ((l i64) (y i64)) -> i64 !ffi (wide 0 l y 0 0 0 0 0 0))
+  (def- anchor ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 !ffi (wide 1 a b c d e 0 0 0))
+  (def- window ((l i64) (y i64) (vh i64) (ov i64) (out i64)) -> i64 !ffi
+    (if (fx= out 0) 0 (poison out 40)) (wide 2 l y vh ov out 0 0 0))
+  (def- checked ((l i64) (y i64) (vh i64) (ov i64) (out i64)) -> i64 !ffi
+    (if (fx= out 0) 0 (poison out 40)) (wide 3 l y vh ov out 0 0 0))
+  (def- anchored ((l i64) (i i64) (h i64) (at i64) (old i64) (vh i64) (d i64) (y i64)) -> i64 !ffi
+    (if (fx= d (od)) (poison d 8) 0) (if (fx= y (oy)) (poison y 8) 0)
+    (wide 4 l i h at old vh d y))
+
+  (def- init ((cap i64) (count i64) (from i64) (h i64)) -> i64 !ffi
+    (poison (la) (header-bytes)) (poison (ba) (fx* 8 (fx+ cap 1)))
+    (if (fx= from (ha)) 0 (poison (ha) (fx* 4 cap)))
+    (c-init (la) (ha) (ba) cap count from h))
+  (def- set-h ((i i64) (h i64) (d i64)) -> i64 !ffi
+    (if (fx= d 0) 0 (poison d 8)) (c-set (la) i h d))
+  ;; Read both halves: narrowing an erroneous high word to a fixnum could hide the error.
+  (def- window-word? ((w i64) (i i64) (want i64)) -> bool !ffi
+    (and (fx= (ffi-read-u32 w i) (fxand want 4294967295)) (fx= (ffi-read-u32 w (fx+ i 4)) (fxshr want 32))))
+  ;; The four coordinates in these goldens are nonnegative, so their upper halves are unsigned.
+  (def- is-win ((first i64) (end i64) (origin i64) (content i64) (max i64) (top i64)) -> bool !ffi
+    (let ((w (wa)))
+      (and (fx= (ffi-read-u32 w 0) first) (fx= (ffi-read-u32 w 4) end) (window-word? w 8 origin)
+           (window-word? w 16 content) (window-word? w 24 max) (window-word? w 32 top))))
+
+  ;; A normal window call must succeed and match every field of the golden tuple.
+  (defmacro win (y vh over . expected)
+    `(and (fx= (window (la) ,y ,vh ,over (wa)) 0) (is-win ,@expected)))
+
+  ;; Allocate the declared capacity, not a corpus-wide maximum or extra sentinel cells.
+  (def- arrays ((cap i64)) -> i64 !ffi (keep 0 (fx* 4 cap)) (keep 1 (fx* 8 (fx+ cap 1))))
+  (def- free-arrays () -> i64 !ffi (release (ba)) (release (ha)))
+  (def- flat ((n i64) (h i64)) -> bool !ffi (fx= (init n n 0 h) 0))
+
+  ;; Fail-closed boundary guards (checks 1 to 11).
+  (def- guards () -> i64 !ffi
+    (arrays 4) (poison (ha) 16) (poison (ba) 40)
+    (list! (la) (ha) (ba) 3 2)
+    (chk 1 (fx= (c-init 0 (ha) (ba) 4 4 0 20) -1) (fx= (clean (ha) 16) 1) (fx= (clean (ba) 40) 1))
+    (chk 2 (fx= (c-init (la) (ha) (ba) 3 4 0 20) -7) (fx= (cap-of (la)) 3) (fx= (clean (ha) 16) 1))
+    (chk 3 (fx= (c-init (la) (ha) (ba) 16777217 0 0 20) -7) (fx= (count-of (la)) 2) (fx= (clean (ba) 40) 1))
+    (chk 4 (fx= (c-init (la) 0 (ba) 4 1 0 20) -1) (fx= (heights-of (la)) (ha)) (fx= (clean (ba) 40) 1))
+    (chk 5 (fx= (c-init (la) (ha) 0 4 1 0 20) -1) (fx= (bit-of (la)) (ba)) (fx= (clean (ha) 16) 1))
+    (poison (la) (header-bytes))
+    (chk 6 (fx= (c-init (la) 0 0 16777216 0 0 20) 0) (fx= (cap-of (la)) 16777216) (fx= (count-of (la)) 0)
+           (fx= (heights-of (la)) 0) (fx= (bit-of (la)) 0) (fx= (c-total (la)) 0) (fx= (find (la) 9) 0)
+           (fx= (window (la) 5 9 1 (wa)) 0) (is-win 0 0 0 0 0 0))
+    (chk 7 (fx= (init 4 0 0 20) 0) (fx= (bt 0) 0) (fx= (clean (fx+ (ba) 8) 32) 1) (fx= (clean (ha) 16) 1))
+    (chk 8 (fx= (c-set 0 0 20 0) -1) (fx= (set-h 0 20 0) -7))
+    (chk 9 (fx= (c-prefix 0 3) 0) (fx= (c-total 0) 0) (fx= (find 0 3) 0))
+    (chk 10 (fx= (window 0 0 9 0 (wa)) -1) (fx= (window (la) 0 9 0 0) -1))
+    ;; A height that the caller stored itself is signed, and the change replaces it exactly.
+    (ffi-write-i32 (ha) 0 -7) (ffi-write-i64 (ba) 8 -7)
+    (chk 11 (fx= (c-set (bad (ha) (ba) 1 1) 0 20 (fx+ (ba) 16)) 0)
+            (fx= (ht 0) 20) (fx= (bt 1) 20) (fx= (bt 2) 27))
+    (free-arrays))
+
+  ;; Preserve first-witness ordering: all tree words, all prefixes, then both sides of each prefix.
+  (def- golden-words ((i i64)) -> i64 !ffi
+    (cond ((fx< i 6) (chk 21 (fx= (bt i) (c-golden i))) (golden-words (fx+ i 1)))
+          ((fx< i 12) (chk 22 (fx= (c-prefix (la) (fx- i 6)) (c-golden i))) (golden-words (fx+ i 1)))
+          (t (chk 22 (fx= (c-prefix (la) 4294967295) 406) (fx= (c-total (la)) 406)) (finds 1))))
+
+  ;; At a prefix boundary, the previous tick still selects the previous row.
+  (def- finds ((k i64)) -> i64 !ffi
+    (if (fx= k 6) 0
+      (let ((sum (c-golden (fx+ k 6))))
+        (chk 23 (fx= (find (la) sum) k)) (chk 24 (fx= (find (la) (fx- sum 1)) (fx- k 1)))
+        (finds (fx+ k 1)))))
+
+  ;; Hand-computed tree, search, window and update goldens for heights 100, 16, 50, 200, 40 (checks 20 to 38).
+  (def- goldens () -> i64 !ffi
+    (arrays 5)
+    (let ((seed (alloc 20)))
+      (ffi-write-i32 seed 0 100) (ffi-write-i32 seed 4 3) (ffi-write-i32 seed 8 50)
+      (ffi-write-i32 seed 12 200) (ffi-write-i32 seed 16 40)
+      (chk 20 (fx= (init 5 5 seed -1) 0) (fx= (ht 1) 16) (fx= (ht 4) 40)) (release seed))
+    (golden-words 0)
+    (chk 25 (fx= (find (la) 0) 0) (fx= (find (la) -1) 0) (fx= (find (la) -1152921504606846976) 0)
+            (fx= (find (la) 1152921504606846975) 5))
+    (chk 26 (win 0 100 0 0 1 0 406 306 0))
+    (chk 27 (win 100 66 0 1 3 100 406 340 100))
+    (chk 28 (win 99 68 1 0 5 0 406 338 99))
+    (chk 29 (win 9999 40 1 3 5 166 406 366 366))
+    (chk 30 (win 7 5000 64 0 5 0 406 0 0))
+    (chk 31 (win 500 0 2 0 0 0 406 406 406) (win -3 -1152921504606846976 2 0 0 0 406 406 0))
+    (chk 32 (fx= (set-h 2 60 (od)) 0) (fx= (word (od)) 10) (fx= (ht 2) 60) (fx= (bt 2) 116) (fx= (bt 3) 60)
+            (fx= (bt 4) 376) (fx= (bt 5) 40))
+    (chk 33 (fx= (set-h 0 -2147483648 (od)) 0) (fx= (word (od)) -84) (fx= (ht 0) 16) (fx= (bt 1) 16)
+            (fx= (bt 2) 32) (fx= (bt 4) 292))
+    (chk 34 (fx= (set-h 4 2147483647 (od)) 0) (fx= (word (od)) 65496) (fx= (ht 4) 65536) (fx= (bt 5) 65536))
+    (chk 35 (fx= (set-h 4 65536 0) 0) (fx= (bt 5) 65536))
+    (chk 36 (fx= (set-h 5 99 (od)) -7) (fx= (clean (od) 8) 1))
+    ;; Public C API: the exported clamp, on both sides of each bound.
+    (chk 37 (fx= (c-clamp -2147483648) 16) (fx= (c-clamp 15) 16) (fx= (c-clamp 17) 17) (fx= (c-clamp 65535) 65535)
+            (fx= (c-clamp 65537) 65536) (fx= (c-clamp 2147483647) 65536))
+    ;; An unchanged height must not touch the tree: this one is not mapped.
+    (poison (od) 8)
+    (chk 38 (fx= (c-set (bad (ha) 8 5 5) 2 (ht 2) (od)) 0) (fx= (word (od)) 0)) (free-arrays))
+
+  ;; Row budget: visible rows first, at most half of the rest above, 64 rows of overscan and 256 rows in all.
+  (def- rows ((from i64) (count i64) (over i64) (first i64) (end i64)) -> bool !ffi
+    (let ((y (fx* 16 from)) (h (fx* 16 count))) (win y h over first end (fx* 16 first) 16000 (fx- 16000 h) y)))
+  (def- budget () -> i64 !ffi
+    (arrays 1000)
+    (chk 40 (flat 1000 16) (rows 500 10 0 500 510) (rows 500 10 3 497 513))
+    (chk 41 (rows 500 10 64 436 574) (rows 500 10 65 436 574) (rows 500 10 4294967295 436 574))
+    (chk 42 (rows 500 200 64 472 728))
+    (chk 43 (rows 500 201 64 473 729))
+    (chk 44 (rows 3 200 64 0 256))
+    (chk 45 (rows 3 100 64 0 167))
+    (chk 46 (rows 795 200 64 767 1000) (rows 990 10 64 926 1000))
+    (chk 47 (rows 500 256 64 500 756) (rows 500 255 64 500 756))
+    (chk 48 (fx= (window (la) 8000 4112 64 (wa)) -11) (is-win 0 0 0 16000 11888 8000)
+            (fx= (window (la) 8001 4096 0 (wa)) -11))
+    (chk 49 (fx= (checked (la) 8000 4112 64 (wa)) -11) (is-win 0 0 0 0 0 0)
+            (fx= (checked (la) 8000 4096 64 (wa)) 0) (is-win 500 756 8000 16000 11904 8000))
+    (free-arrays) (arrays 256)
+    (chk 57 (flat 256 16) (win 0 5000 64 0 256 0 4096 0 0)) (free-arrays))
+
+  ;; Scroll anchoring: each clamp, the wrapping shift and extreme totals (checks 50 to 56).
+  (def- anchors () -> i64 !ffi
+    (chk 50 (fx= (anchor 100 30 50 1000 200) 120))
+    (chk 51 (fx= (anchor 100 50 30 1000 200) 80))
+    (chk 52 (fx= (anchor 10 50 30 1000 200) 0))
+    (chk 53 (fx= (anchor 790 0 11 1000 200) 800) (fx= (anchor 790 0 9 1000 200) 799))
+    (chk 54 (fx= (anchor 90 0 0 100 -30) 90) (fx= (anchor 110 0 0 100 -1152921504606846976) 100))
+    (chk 55 (fx= (anchor 90 0 0 100 101) 0))
+    ;; INT64_MAX - 5 shifted from -INT64_MAX + 4 to INT64_MAX.
+    (chk 56 (fx= (anchor 1152921504606846970 -1152921504606846971 1152921504606846975 100 10) 90)
+            (fx= (anchor 50 0 0 -1152921504606846976 1152921504606846975) 0)
+            (fx= (anchor 1152921504606846975 0 0 1152921504606846975 0) 1152921504606846975)))
+
+  ;; Validate-before-write rules of both host entry points, one violated argument at a time (checks 60 to 86).
+  (def- refused ((l i64) (i i64) (at i64) (scroll i64) (vh i64) (d i64) (y i64)) -> bool !ffi
+    (poison (oy) 8)
+    (and (fx= (anchored l i 90 at scroll vh d y) -1) (fx= (clean (od) 8) 1) (fx= (clean (oy) 8) 1)
+         (fx= (ht 1) 20) (fx= (bt 2) 40)))
+  (def- blank ((l i64) (scroll i64) (vh i64)) -> bool !ffi
+    (and (fx= (checked l scroll vh 1 (wa)) -1) (is-win 0 0 0 0 0 0)))
+  ;; The anchored update with both outputs blank-checked by the caller.
+  (def- move ((i i64) (h i64) (at i64) (scroll i64) (vh i64)) -> bool !ffi
+    (fx= (anchored (la) i h at scroll vh (od) (oy)) 0))
+  (def- gives ((d i64) (y i64)) -> bool !ffi (and (fx= (word (od)) d) (fx= (word (oy)) y)))
+
+  (def- host () -> i64 !ffi
+    (arrays 4)
+    (chk 60 (flat 4 20) (refused 0 1 1 0 30 (od) (oy)) (blank 0 0 30))
+    (let ((h (bad 0 (ba) 4 4))) (chk 61 (refused h 1 1 0 30 (od) (oy)) (blank h 0 30)))
+    (let ((h (bad (ha) 0 4 4))) (chk 62 (refused h 1 1 0 30 (od) (oy)) (blank h 0 30)))
+    (chk 63 (blank (bad (ha) (ba) 0 0) 0 30))
+    (let ((h (bad (ha) (ba) 3 4))) (chk 64 (refused h 1 1 0 30 (od) (oy)) (blank h 0 30)))
+    (chk 65 (refused (la) 4 1 0 30 (od) (oy)))
+    (chk 66 (refused (la) 1 5 0 30 (od) (oy)))
+    (chk 67 (refused (la) 1 1 -1 30 (od) (oy)) (refused (la) 1 1 70368744177665 30 (od) (oy)))
+    (chk 68 (refused (la) 1 1 0 -1 (od) (oy)) (refused (la) 1 1 0 70368744177665 (od) (oy)))
+    (chk 69 (refused (la) 1 1 0 30 (od) (od)))
+    (chk 70 (move 1 25 2 10 30) (gives 5 15))
+    (chk 71 (move 1 35 1 10 30) (gives 10 10))
+    (chk 72 (fx= (anchored (la) 3 21 4 70368744177664 0 0 (oy)) 0) (fx= (word (oy)) 96))
+    (chk 73 (fx= (anchored (la) 3 20 0 0 70368744177664 (od) 0) 0) (fx= (word (od)) -1))
+    (chk 74 (fx= (anchored (la) 3 21 0 0 0 0 0) 0) (fx= (ht 3) 21))
+    (chk 80 (fx= (checked (la) 0 30 1 0) -1))
+    (chk 81 (blank (la) 0 0) (blank (la) 0 -1) (blank (la) 0 -1152921504606846976) (blank (la) 0 70368744177665))
+    (chk 82 (blank (la) 70368744177665 30) (blank (la) -70368744177665 30) (blank (la) -1152921504606846976 30))
+    (chk 83 (fx= (checked (la) 70368744177664 30 0 (wa)) 0) (is-win 2 4 55 96 66 66)
+            (fx= (checked (la) -70368744177664 70368744177664 0 (wa)) 0) (is-win 0 4 0 96 0 0))
+    ;; Unchanged height: no delta, and the scroll is only clamped. Then the bottom anchor follows growth and shrink.
+    (chk 84 (flat 4 40) (move 1 40 4 50 60) (gives 0 50) (move 1 40 0 150 60) (gives 0 100))
+    (chk 85 (move 0 70 4 100 60) (gives 30 130) (move 2 16 4 130 60) (gives -24 106))
+    ;; Intentional alias: the tree is live input, so only the independent output is poisoned.
+    (free-arrays) (arrays 3)
+    (chk 86 (flat 3 40) (fx= (anchored (la) 0 50 1 60 30 (fx+ (ba) 16) (oy)) 0) (fx= (word (oy)) 70)
+            (fx= (ht 0) 50) (fx= (ht 1) 40) (fx= (ht 2) 40) (fx= (bt 0) 0)
+            (fx= (bt 1) 50) (fx= (bt 2) 10) (fx= (bt 3) 40)) (free-arrays))
+
+  ;; Validate real slack, then reproduce the historical digest's canary words without padding the ABI blocks.
+  (def- fold-list ((k i64) (n i64) (cap i64)) -> i64 !ffi
+    (let ((h (fx* 4 n)) (b (fx* 8 (fx+ n 1))) (slack (fx- cap n)))
+      (verdict (and (fx= (clean (fx+ (ha) h) (fx* slack 4)) 1) (fx= (clean (fx+ (ba) b) (fx* slack 8)) 1)))
+      (c-fold k (ha) h) (c-mix k 4294967219) (c-mix k 4294967219)
+      (c-fold k (ba) b) (c-mix k 4294967197) (c-mix k 4294967295) (c-mix k 4294967197) (c-mix k 4294967295)))
+
+  ;; Run a corpus stage in order, tagging the digest and any fault with the same check number.
+  (defmacro mix (k expr . folds)
+    `(progn (c-stage ,k) (c-mix ,k ,expr) ,@folds))
+
+  ;; Every public entry point on one drawn query; 144115188075855872 + j stands for draw j.
+  (def- query ((n i64) (cap i64) (k i64)) -> i64 !ffi
+    (let ((total (c-total (la))) (y 144115188075855872) (vh 144115188075855873))
+      (c-draw n k total)
+      (mix 201 (c-prefix (la) (c-drawn 2)) (c-mix 201 (c-total (la))))
+      (mix 202 (find (la) y))
+      (mix 203 (window (la) y vh (c-drawn 3) (wa)) (c-fold 203 (wa) 40))
+      (mix 204 (checked (la) y vh (c-drawn 3) (wa)) (c-fold 204 (wa) 40))
+      (c-stage 205) (anchor y 144115188075855876 144115188075855877 144115188075855878 vh) (c-fold 205 (qa) 8)
+      (c-stage 206)
+      (let* ((rc (set-h (c-drawn 7) (c-drawn 9) (od))) (prev (if (fx= rc 0) (word (od)) 3)))
+        (c-mix 206 rc) (output-digest 206 (od) rc prev) (fold-list 206 n cap)
+        (c-stage 207)
+        (let ((err (anchored (la) (c-drawn 7) (c-drawn 11) (c-drawn 8) 144115188075855882 vh (od) (oy))))
+          (c-mix 207 err) (output-digest 207 (od) err prev) (output-digest 207 (oy) err 4) (fold-list 207 n cap)))))
+  (def- output-digest ((k i64) (p i64) (err i64) (legacy i64)) -> i64 !ffi
+    (if (fx= err 0) (c-fold k p 8)
+      (progn (verdict (fx= (clean p 8) 1)) (c-mix k (fxand legacy 4294967295))
+             (c-mix k (if (fx< legacy 0) 4294967295 0)))))
+  (def- queries ((n i64) (cap i64) (k i64)) -> i64 !ffi
+    (if (fx= k 8) 0 (progn (query n cap k) (queries n cap (fx+ k 1)))))
+
+  ;; 4,000 seeded lists: build, eight queries and an in-place rebuild from live heights.
+  (def- rounds ((t i64)) -> i64 !ffi
+    (if (fx= t 4000) 0
+      (let* ((n (c-round t)) (cap (c-drawn 1)) (size (fx* n 4)))
+        (arrays cap)
+        (let ((seed (alloc size)))
+          (poison seed size) (c-seed seed size t)
+          (mix 200 (init cap n (if (fx= (fxand t 3) 0) 0 seed) (c-drawn 2)) (fold-list 200 n cap))
+          (release seed))
+        (chk 200 (fx= (count-of (la)) n) (fx= (cap-of (la)) cap) (fx= (heights-of (la)) (ha)) (fx= (bit-of (la)) (ba)))
+        (queries n cap 0)
+        (if (fx> n 0) (mix 208 (init n n (ha) 0) (fold-list 208 n cap)) 0)
+        (free-arrays) (rounds (fx+ t 1)))))
+  (def- pins ((k i64)) -> i64 !ffi
+    (if (fx= k 209) 0 (progn (chk k (fx= (c-pinned k) 1)) (pins (fx+ k 1)))))
+
+  ;; Frame-owned blocks are reused across cases but never share a backing allocation.
+  (def- keep ((k i64) (n i64)) -> i64 !ffi (c-keep k (alloc n)))
+  (def- drop ((k i64)) -> i64 !ffi (if (fx= k 1) 0 (progn (release (c-slot k)) (drop (fx- k 1)))))
+
+  (def run () -> i64 !ffi
+    (c-reset)
+    (keep 2 (header-bytes)) (keep 3 40) (keep 4 64) (keep 5 8) (keep 6 8) (keep 7 (header-bytes))
+    (guards) (goldens) (budget) (anchors) (host) (rounds 0) (pins 200) (drop 7) (c-failed))
+
+  ;; The largest list (check 90): the zeroed Fenwick tree is input, never an output or init buffer.
+  (def big ((tree i64)) -> i64 !ffi
+    (keep 0 67108864) (keep 2 (header-bytes)) (keep 4 64)
+    (ffi-write-i64 tree 134217728 5)
+    (list! (la) (ha) tree 16777216 16777216)
+    (chk 90 (fx= (c-total (la)) 5) (fx= (find (la) 5) 16777216))
+    (release (qa)) (release (la)) (release (ha)) (c-failed)))

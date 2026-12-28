@@ -1,4 +1,4 @@
-;;; Linear memory for the Wasm32 drivers: blocks from the end of the static data on, never freed.
+;;; Linear memory for Wasm32 drivers. Scoped cases reuse the tail of the fixture heap.
 (static-i64 taken 0)
 
 ;; The next n bytes, with a gap after them and aligned to 16.
@@ -7,3 +7,8 @@
     (if (= p 0) (set! p (bit-and (+ (wasm-heap-base) 15) -16)))
     (static-set! taken (bit-and (+ p (+ n 47)) -16))
     (return p)))
+
+;; Pop the last block; non-tail releases are reclaimed with their enclosing run.
+(def probe_drop ((p i64) (n i64)) -> i64
+  (if (= (static-get taken) (bit-and (+ p (+ n 47)) -16)) (static-set! taken p))
+  (return 0))

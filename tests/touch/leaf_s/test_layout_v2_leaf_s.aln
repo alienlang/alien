@@ -1,654 +1,120 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/leaf_s/test_layout_v2_leaf_s.aln -- the C API of am_layout_v2.h, which am_layout_leaf_s.aln defines:
-;;; hand-written boundary goldens and a golden table this file computes in Alien from the specification, replayed
-;;; through the C API (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU, Wasm32 via Node), arguments with
-;;; garbage above their width (varlist_cases/registers.aln), exact-exit leaf mutants and ABI pin mutants.
+;;; goldens and seeded parity against digests of the replaced C11 (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
+;;; Wasm32 via Node), arguments with garbage above their width (varlist_cases/registers.aln), exact-exit leaf mutants
+;;; and ABI pin mutants. The programs under pure_drivers/layout_* are Alien on every target.
 ;;; test_layout_leaf_s.aln audits the shared object on all 8 targets.
 ;;; A missing optional tool prints [SKIP]; `--strict` (certification) fails instead.
 
 (import sh :as sh)
 (import str :as s)
 (import leaf_obj_audit :as oa)
+(import layout_cases.support :only (need-run subdir build-output))
+(import layout_cases.support :as ls)
+(import pure_drivers.harness :as h)
 
-;; Production leaf shared by all test legs.
-(def- leaf-src () -> str "ext/touch/core/am_layout_leaf_s.aln")
+;; Driver sources shared by the target legs.
+(def- drivers () -> str "tests/touch/leaf_s/pure_drivers/")
 
+;; Count missing optional tools for certification and the summary.
+(def- skip ((what str)) -> i64 !io (print (cat "[SKIP] layout_v2 " what)) 1)
 
-;; The only accepted argument is `--strict`.
-(def- strict-arg ((args (list str))) -> bool
-  (cond ((null args) nil)
-        ((and (equal (car args) "--strict") (null (cdr args))) t)
-        (t (error "usage: test_layout_v2_leaf_s.aln [--strict]"))))
-
-;; Report a leg whose optional tool is missing. Under `--strict` a missing tool is a failure.
-(def- skip ((what str)) -> i64 !io
-  (if (strict-arg (cdr (sys-argv))) (error (cat "--strict: " what)))
-  (print (cat "[SKIP] layout_v2 " what))
-  0)
-
-;; Preserve tool diagnostics and reject every failure, including build failures in mutant arms.
-(def- need-run ((argv (list str)) (want i64)) -> str (!io !exec)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (= (at r 0) want)
-      (at r 1)
-      (error (cat (s/join-nonempty argv " ") ": wanted exit " (str want) ", got " (str (at r 0)) "\n"
-                  (at r 1) (at r 2))))))
-
-;; Run a tool that must create `path` afresh, so an exit 0 that wrote nothing can never pass.
-(def- build-output ((argv (list str)) (path str)) -> bool (!io !exec !fs-ro)
-  (oa/need-absent (list path))
-  (need-run (append argv (list "-o" path)) 0)
-  (if (oa/outputs-written (list path)) t (error (cat "missing or empty output: " path))))
-
-;; Create and return a private output subdirectory, so one leg can never read another leg's outputs.
-(def- subdir ((dir str) (name str)) -> str !fs
-  (let ((d (cat dir "/" name)))
-    (if (not (sh/mkdir-p d)) (error (cat "cannot create " d)))
-    d))
-
-;; Golden vectors, computed here in Alien from the list specification. The model keeps only the row heights and
-;; answers every question with plain prefix sums, so it shares no Fenwick code with the leaf. The C driver below
-;; receives numbers alone: it calls the public API and compares, and it holds no reference implementation.
-;; A case is its header and seed, the state after init, eight query rounds, and the state after an in-place
-;; re-init. A state covers the heights and tree words plus the canary on each side of the live range.
-
-;; Deterministic draw numbered k, so a case never depends on how many draws another case made.
-(def- rnd ((k i64)) -> i64
-  (mod (* (mod (+ (* k 22695477) 1) 1073741824) 1103515245) 1073741824))
-
-;; Draw numbered k below m, where m is positive.
-(def- rnd-below ((k i64) (m i64)) -> i64 (mod (rnd k) m))
-
-;; The larger and the smaller of two values.
-(def- most ((a i64) (b i64)) -> i64 (if (< a b) b a))
-(def- least ((a i64) (b i64)) -> i64 (if (< a b) a b))
-
-;; Row height clamp from the specification.
-(def- clamp-h ((h i64)) -> i64 (least (most h 16) 65536))
-
-;; Sum of the first k heights, with k inside the list.
-(def- sum-to ((hs (list i64)) (k i64)) -> i64
-  (if (or (= k 0) (null hs)) 0 (+ (car hs) (sum-to (cdr hs) (- k 1)))))
-
-;; Prefix sum through k, where a k past the end means the whole list.
-(def- gold-prefix ((hs (list i64)) (k i64)) -> i64
-  (sum-to hs (least k (len hs))))
-
-;; Tree words 0..n by their definition: word i sums the (i & -i) heights ending at item i - 1.
-(def- gold-tree ((hs (list i64)) (i i64)) -> (list i64)
-  (cond
-    ((> i (len hs)) nil)
-    ((= i 0) (cons 0 (gold-tree hs 1)))
-    (t (cons (- (sum-to hs i) (sum-to hs (- i (fxand i (- 0 i))))) (gold-tree hs (+ i 1))))))
-
-;; Largest index at or after pos whose prefix sum is at most y.
-(def- find-from ((hs (list i64)) (y i64) (pos i64)) -> i64
-  (if (and (< pos (len hs)) (<= (sum-to hs (+ pos 1)) y)) (find-from hs y (+ pos 1)) pos))
-
-;; Item containing offset y, or zero for a non-positive offset.
-(def- gold-find ((hs (list i64)) (y i64)) -> i64
-  (if (<= y 0) 0 (find-from hs y 0)))
-
-;; Scroll offset moved with its anchor and clamped to the scrollable range. Generated offsets stay far from
-;; overflow; the hand-written goldens in the driver cover the wrapping extremes.
-(def- gold-anchor ((y i64) (from i64) (to i64) (total i64) (vh i64)) -> i64
-  (let* ((vp (most vh 0)) (top (if (> total vp) (- total vp) 0)))
-    (least (most (+ y (- to from)) 0) top)))
-
-;; Window as (rc first end origin content max top), following the row budget in the specification.
-(def- gold-window ((hs (list i64)) (y i64) (vh i64) (over i64)) -> (list i64)
-  (let* ((n (len hs)) (ov (least over 64)) (vp (most vh 0)) (total (sum-to hs n))
-         (limit (if (> total vp) (- total vp) 0)) (top (least (most y 0) limit)))
-    (if (or (= n 0) (= vp 0))
-      (list 0 0 0 0 total limit top)
-      (let* ((first (least (gold-find hs top) (- n 1))) (bottom (+ top vp))
-             (last (gold-find hs bottom))
-             (seen (if (and (< last n) (< (sum-to hs last) bottom)) (+ last 1) last))
-             (end (least (most seen (+ first 1)) n)) (count (- end first)))
-        (if (> count 256)
-          (list -11 0 0 0 total limit top)
-          (let* ((rem (- 256 count)) (above (least (least first ov) (/ rem 2)))
-                 (below (least (least (- n end) ov) (- rem above))))
-            (list 0 (- first above) (+ end below) (sum-to hs (- first above)) total limit top)))))))
-
-;; Checked window for a list with capacity cap: a dead list or an offset outside the coordinate envelope is
-;; refused, and every error leaves a zero window.
-(def- gold-checked ((hs (list i64)) (cap i64) (y i64) (vh i64) (over i64)) -> (list i64)
-  (if (or (= cap 0) (<= vh 0) (> vh 70368744177664) (< y -70368744177664) (> y 70368744177664))
-    (list -1 0 0 0 0 0 0)
-    (let ((w (gold-window hs y vh over)))
-      (if (= (car w) 0) w (list (car w) 0 0 0 0 0 0)))))
-
-;; Heights with item i replaced.
-(def- put-height ((hs (list i64)) (i i64) (h i64)) -> (list i64)
-  (if (= i 0) (cons h (cdr hs)) (cons (car hs) (put-height (cdr hs) (- i 1) h))))
-
-;; An offset draw: mostly an envelope boundary, sometimes a plain large value.
-(def- wild ((k i64)) -> i64
-  (nth (rnd-below k 8)
-       (list -1125899906842624 1125899906842624 0 -1 70368744177664 70368744177665 -70368744177665
-             (- (rnd (+ k 31)) 536870912))))
-
-;; A height draw that regularly lands outside the clamp, including both int32_t extremes.
-(def- wild-height ((k i64)) -> i64
-  (let ((r (rnd k)))
-    (cond
-      ((= (mod r 16) 0) -2147483648)
-      ((= (mod r 16) 1) 2147483647)
-      (t (- (mod r 70000) 1000)))))
-
-;; Full canaried state: the heights with a canary after them, then the tree with its canary.
-(def- gold-state ((hs (list i64))) -> (list i64)
-  (append (append hs (list -77 -77)) (append (gold-tree hs 0) (list -99 -99))))
-
-;; One query round on a list with capacity cap, as the numbers the driver checks and the heights it leaves.
-;; The round asks every entry point, then makes a plain and an anchored update that later rounds observe.
-(def- gold-query ((hs (list i64)) (cap i64) (base i64) (k i64)) -> (tuple (list i64) (list i64))
-  (let* ((n (len hs)) (total (sum-to hs n)) (q (+ base (* k 64)))
-         (y (if (= (mod k 2) 1) (wild q) (rnd-below q (+ total 2))))
-         (vh (if (= (mod (/ k 2) 2) 1) (wild (+ q 1)) (rnd-below (+ q 1) 6000)))
-         (at (rnd-below (+ q 2) (+ n 3)))
-         (over (if (>= k 4) (nth (rnd-below (+ q 3) 4) (list 4294967295 65 64 (rnd (+ q 3))))
-                  (rnd-below (+ q 3) 70)))
-         (from (wild (+ q 4))) (to (wild (+ q 5))) (sum (wild (+ q 6)))
-         (idx (rnd-below (+ q 7) (+ n 1))) (anchor (rnd-below (+ q 8) (+ n 2)))
-         (h (wild-height (+ q 9))) (ah (/ h 2))
-         (scroll (if (>= k 4) (wild (+ q 10)) (rnd-below (+ q 10) (+ total 2))))
-         (set-ok (< idx n))
-         (delta (if set-ok (- (clamp-h h) (nth idx hs)) 3))
-         (hs1 (if set-ok (put-height hs idx (clamp-h h)) hs))
-         (anch-ok (and (not (= cap 0)) (not (= n 0)) (< idx n) (<= anchor n)
-                       (>= vh 0) (<= vh 70368744177664) (>= scroll 0) (<= scroll 70368744177664)))
-         (old-y (sum-to hs1 anchor))
-         (hs2 (if anch-ok (put-height hs1 idx (clamp-h ah)) hs1))
-         (delta2 (if anch-ok (- (clamp-h ah) (nth idx hs1)) delta))
-         (next (if anch-ok (gold-anchor scroll old-y (sum-to hs2 anchor) (sum-to hs2 n) vh) 4)))
-    (vec (append (list y vh over at (gold-prefix hs at) total (gold-find hs y))
-                 (append (gold-window hs y vh over)
-                         (append (gold-checked hs cap y vh over)
-                                 (list from to sum (gold-anchor y from to sum vh)
-                                       idx h (if set-ok 0 -7) delta
-                                       anchor scroll ah (if anch-ok 0 -1) delta2 next))))
-         hs2)))
-
-;; Query rounds k..7 on one list, as their numbers and the heights the last round leaves.
-(def- gold-queries ((hs (list i64)) (cap i64) (base i64) (k i64)) -> (tuple (list i64) (list i64))
-  (if (= k 8)
-    (vec nil hs)
-    (let* ((one (gold-query hs cap base k)) (rest (gold-queries (at one 1) cap base (+ k 1))))
-      (vec (append (at one 0) (at rest 0)) (at rest 1)))))
-
-;; Seed heights for items i..n-1 of case t.
-(def- gold-seed ((base i64) (i i64) (n i64)) -> (list i64)
-  (if (= i n) nil (cons (wild-height (+ base 100 i)) (gold-seed base (+ i 1) n))))
-
-;; Heights after init: each seed row clamped, or every row at the clamped default.
-(def- gold-init-heights ((seed (list i64)) (n i64) (default-h i64)) -> (list i64)
-  (cond
-    ((= n 0) nil)
-    ((null seed) (cons (clamp-h default-h) (gold-init-heights nil (- n 1) default-h)))
-    (t (cons (clamp-h (car seed)) (gold-init-heights (cdr seed) (- n 1) default-h)))))
-
-;; Case t. Most lists are small, every fiftieth holds a few hundred rows, and every fourth uses the default
-;; height instead of a seed.
-(def- gold-case ((case-t i64)) -> (list i64)
-  (let* ((base (* case-t 4096))
-         (n (if (= (mod case-t 50) 0) (+ 256 (rnd-below base 257)) (rnd-below base 40)))
-         (cap (+ n (rnd-below (+ base 1) 3))) (seeded (if (= (mod case-t 4) 0) 0 1))
-         (default-h (wild-height (+ base 2)))
-         (seed (if (= seeded 0) nil (gold-seed base 0 n)))
-         (hs (gold-init-heights seed n default-h))
-         (rounds (gold-queries hs cap (+ base 1000) 0)))
-    (append (list cap n seeded default-h)
-            (append seed (append (gold-state hs)
-                                 (append (at rounds 0) (gold-state (at rounds 1))))))))
-
-;; Numbers as C array text, gathered tail-first so a long table cannot overflow the stack.
-(def- gold-text ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (gold-text (cdr xs) (cons (str (car xs)) acc))))
-
-;; Cases t..count-1 as text, one chunk per case.
-(def- gold-cases ((case-t i64) (count i64) (acc (list str))) -> (list str)
-  (if (= case-t count) (reverse acc)
-    (gold-cases (+ case-t 1) count
-                (cons (s/join-nonempty (gold-text (gold-case case-t) nil) ",") acc))))
-
-;; The golden table: its case count, then every case. 1,000 lists and eight rounds each.
-(def- gold-table () -> str
-  (cat "static const int64_t gold[] = { 1000,"
-       (s/join-nonempty (gold-cases 0 1000 nil) ",")
-       " };\n"))
-
-;; Shared state: one list over canaried arrays. `stage` is the exit code of the running check.
-(def- drv-state () -> str
-  (cat
-    "#include \"am_layout_v2.h\"\n"
-    "static volatile int stage = 255;\n"
-    "#define AT(k, cond) do { stage = (k); if (!(cond)) return (k); } while (0)\n"
-    "#define CAP 3000\n"
-    "#define COORD_MAX (INT64_C(1) << 46)\n"
-    "static int32_t ha[CAP + 2], seed[CAP];\n"
-    "static int64_t ba[CAP + 3];\n"
-    "static AmVarList la;\n"
-    "static AmVarListWindow wa, wb;\n"
-    ;; Canary every cell the list may touch, plus two past the live range.
-    "static void wipe(uint32_t n) {\n"
-    "  for (uint32_t i = 0; i < n + 2U; ++i) ha[i] = -77;\n"
-    "  for (uint32_t i = 0; i < n + 3U; ++i) ba[i] = -99;\n"
-    "  wa = wb = (AmVarListWindow){ 7U, 7U, 7, 7, 7, 7 };\n}\n"
-    "static bool is_win(const AmVarListWindow *w, uint32_t first, uint32_t end, int64_t origin, int64_t content,\n"
-    "                   int64_t max, int64_t top) {\n"
-    "  return w->first_idx == first && w->end_idx == end && w->window_origin_y_q4 == origin &&\n"
-    "         w->content_h_q4 == content && w->max_scroll_q4 == max && w->clamped_scroll_q4 == top;\n}\n"
-    "static bool flat(uint32_t n, int32_t h) {\n"
-    "  wipe(n); return am_varlist_init(&la, ha, ba, n, n, NULL, h) == 0;\n}\n"))
-
-;; Fail-closed guards (exits 1..11).
-(def- drv-guards () -> str
-  (cat
-    "static int guards(void) {\n"
-    "  wipe(4); la = (AmVarList){ ha, ba, 3U, 2U };\n"
-    "  AT(1, am_varlist_init(NULL, ha, ba, 4, 4, NULL, 20) == -1 && ha[0] == -77 && ba[0] == -99);\n"
-    "  AT(2, am_varlist_init(&la, ha, ba, 3, 4, NULL, 20) == -7 && la.cap == 3U && ha[0] == -77);\n"
-    "  AT(3, am_varlist_init(&la, ha, ba, 16777217U, 0, NULL, 20) == -7 && la.count == 2U && ba[0] == -99);\n"
-    "  AT(4, am_varlist_init(&la, NULL, ba, 4, 1, NULL, 20) == -1 && la.heights == ha && ba[0] == -99);\n"
-    "  AT(5, am_varlist_init(&la, ha, NULL, 4, 1, NULL, 20) == -1 && la.bit == ba && ha[0] == -77);\n"
-    "  AT(6, am_varlist_init(&la, NULL, NULL, 16777216U, 0, NULL, 20) == 0 && la.cap == 16777216U &&\n"
-    "        la.count == 0U && la.heights == NULL && la.bit == NULL && am_varlist_total_height(&la) == 0 &&\n"
-    "        am_varlist_find_offset(&la, 9) == 0U && am_varlist_window(&la, 5, 9, 1, &wa) == 0 &&\n"
-    "        is_win(&wa, 0, 0, 0, 0, 0, 0));\n"
-    "  AT(7, am_varlist_init(&la, ha, ba, 4, 0, NULL, 20) == 0 && ba[0] == 0 && ba[1] == -99 && ha[0] == -77);\n"
-    "  AT(8, am_varlist_set_height(NULL, 0, 20, NULL) == -1 && am_varlist_set_height(&la, 0, 20, NULL) == -7);\n"
-    "  AT(9, am_varlist_prefix(NULL, 3) == 0 && am_varlist_total_height(NULL) == 0 &&\n"
-    "        am_varlist_find_offset(NULL, 3) == 0U);\n"
-    "  AT(10, am_varlist_window(NULL, 0, 9, 0, &wa) == -1 && am_varlist_window(&la, 0, 9, 0, NULL) == -1);\n"
-    ;; A height that the caller stored itself is signed, and the change replaces it exactly.
-    "  ha[0] = -7; ba[1] = -7; AT(11, am_varlist_set_height(&(AmVarList){ ha, ba, 1U, 1U }, 0, 20, &ba[2]) == 0 &&\n"
-    "        ha[0] == 20 && ba[1] == 20 && ba[2] == 27);\n"
-    "  return 0;\n}\n"))
-
-;; Hand-computed tree, prefix, search, update and window goldens for heights 100, 16, 50, 200, 40 (exits 20..32).
-(def- drv-goldens () -> str
-  (cat
-    "static int goldens(void) {\n"
-    "  static const int32_t five[] = { 100, 3, 50, 200, 40 };\n"
-    "  static const int64_t tree[] = { 0, 100, 116, 50, 366, 40, -99 }, sums[] = { 0, 100, 116, 166, 366, 406, 406 };\n"
-    "  wipe(5);\n"
-    "  AT(20, am_varlist_init(&la, ha, ba, 5, 5, five, -1) == 0 && ha[1] == 16 && ha[4] == 40 && ha[5] == -77);\n"
-    "  for (int i = 0; i < 7; ++i) AT(21, ba[i] == tree[i]);\n"
-    "  for (uint32_t k = 0; k < 7; ++k) AT(22, am_varlist_prefix(&la, k) == sums[k]);\n"
-    "  AT(22, am_varlist_prefix(&la, UINT32_MAX) == 406 && am_varlist_total_height(&la) == 406);\n"
-    "  for (uint32_t k = 1; k < 6; ++k) {\n"
-    "    AT(23, am_varlist_find_offset(&la, sums[k]) == k);\n"
-    "    AT(24, am_varlist_find_offset(&la, sums[k] - 1) == k - 1U);\n"
-    "  }\n"
-    "  AT(25, am_varlist_find_offset(&la, 0) == 0U && am_varlist_find_offset(&la, -1) == 0U &&\n"
-    "         am_varlist_find_offset(&la, INT64_MIN) == 0U && am_varlist_find_offset(&la, INT64_MAX) == 5U);\n"
-    "  AT(26, am_varlist_window(&la, 0, 100, 0, &wa) == 0 && is_win(&wa, 0, 1, 0, 406, 306, 0));\n"
-    "  AT(27, am_varlist_window(&la, 100, 66, 0, &wa) == 0 && is_win(&wa, 1, 3, 100, 406, 340, 100));\n"
-    "  AT(28, am_varlist_window(&la, 99, 68, 1, &wa) == 0 && is_win(&wa, 0, 5, 0, 406, 338, 99));\n"
-    "  AT(29, am_varlist_window(&la, 9999, 40, 1, &wa) == 0 && is_win(&wa, 3, 5, 166, 406, 366, 366));\n"
-    "  AT(30, am_varlist_window(&la, 7, 5000, 64, &wa) == 0 && is_win(&wa, 0, 5, 0, 406, 0, 0));\n"
-    "  AT(31, am_varlist_window(&la, 500, 0, 2, &wa) == 0 && is_win(&wa, 0, 0, 0, 406, 406, 406) &&\n"
-    "         am_varlist_window(&la, -3, INT64_MIN, 2, &wb) == 0 && is_win(&wb, 0, 0, 0, 406, 406, 0));\n"
-    "  int64_t d = 1;\n"
-    "  AT(32, am_varlist_set_height(&la, 2, 60, &d) == 0 && d == 10 && ha[2] == 60 && ba[2] == 116 && ba[3] == 60 &&\n"
-    "         ba[4] == 376 && ba[5] == 40 && ba[6] == -99);\n"
-    "  AT(33, am_varlist_set_height(&la, 0, INT32_MIN, &d) == 0 && d == -84 && ha[0] == 16 && ba[1] == 16 &&\n"
-    "         ba[2] == 32 && ba[4] == 292);\n"
-    "  AT(34, am_varlist_set_height(&la, 4, INT32_MAX, &d) == 0 && d == 65496 && ha[4] == 65536 && ba[5] == 65536);\n"
-    "  AT(35, am_varlist_set_height(&la, 4, 65536, NULL) == 0 && ba[5] == 65536);\n"
-    "  AT(36, am_varlist_set_height(&la, 5, 99, &d) == -7 && d == 65496 && ha[5] == -77);\n"
-    ;; Public C API: the exported clamp, on both sides of each bound.
-    "  AT(37, am_varlist_clamp_height(INT32_MIN) == 16 && am_varlist_clamp_height(15) == 16 &&\n"
-    "         am_varlist_clamp_height(17) == 17 && am_varlist_clamp_height(65535) == 65535 &&\n"
-    "         am_varlist_clamp_height(65537) == 65536 && am_varlist_clamp_height(INT32_MAX) == 65536);\n"
-    ;; An unchanged height must not touch the tree: this one is not mapped.
-    "  AmVarList gone = { ha, (int64_t *)(uintptr_t)8, 5U, 5U };\n"
-    "  AT(38, am_varlist_set_height(&gone, 2, ha[2], &d) == 0 && d == 0);\n"
-    "  return 0;\n}\n"))
-
-;; Row budget: visible rows first, at most half of the rest above, 64 rows of overscan and 256 rows in all (40..49).
-(def- drv-budget () -> str
-  (cat
-    "static bool rows(int64_t from, int64_t count, uint32_t over, uint32_t first, uint32_t end) {\n"
-    "  return am_varlist_window(&la, 16 * from, 16 * count, over, &wa) == 0 &&\n"
-    "         is_win(&wa, first, end, 16 * (int64_t)first, 16000, 16000 - 16 * count, 16 * from);\n}\n"
-    "static int budget(void) {\n"
-    "  AT(40, flat(1000, 16) && rows(500, 10, 0, 500, 510) && rows(500, 10, 3, 497, 513));\n"
-    "  AT(41, rows(500, 10, 64, 436, 574) && rows(500, 10, 65, 436, 574) && rows(500, 10, UINT32_MAX, 436, 574));\n"
-    "  AT(42, rows(500, 200, 64, 472, 728));\n"
-    "  AT(43, rows(500, 201, 64, 473, 729));\n"
-    "  AT(44, rows(3, 200, 64, 0, 256));\n"
-    "  AT(45, rows(3, 100, 64, 0, 167));\n"
-    "  AT(46, rows(795, 200, 64, 767, 1000) && rows(990, 10, 64, 926, 1000));\n"
-    "  AT(47, rows(500, 256, 64, 500, 756) && rows(500, 255, 64, 500, 756));\n"
-    "  AT(48, am_varlist_window(&la, 8000, 4112, 64, &wa) == -11 && is_win(&wa, 0, 0, 0, 16000, 11888, 8000) &&\n"
-    "         am_varlist_window(&la, 8001, 4096, 0, &wa) == -11);\n"
-    "  AT(49, am_varlist_window_checked(&la, 8000, 4112, 64, &wa) == -11 && is_win(&wa, 0, 0, 0, 0, 0, 0) &&\n"
-    "         am_varlist_window_checked(&la, 8000, 4096, 64, &wa) == 0 &&\n"
-    "         is_win(&wa, 500, 756, 8000, 16000, 11904, 8000));\n"
-    "  AT(57, flat(256, 16) && am_varlist_window(&la, 0, 5000, 64, &wa) == 0 && is_win(&wa, 0, 256, 0, 4096, 0, 0));\n"
-    "  return 0;\n}\n"))
-
-;; Scroll anchoring: each clamp, the wrapping shift and extreme totals (exits 50..56).
-(def- drv-anchor () -> str
-  (cat
-    "static int anchors(void) {\n"
-    "  AT(50, am_varlist_anchor_scroll(100, 30, 50, 1000, 200) == 120);\n"
-    "  AT(51, am_varlist_anchor_scroll(100, 50, 30, 1000, 200) == 80);\n"
-    "  AT(52, am_varlist_anchor_scroll(10, 50, 30, 1000, 200) == 0);\n"
-    "  AT(53, am_varlist_anchor_scroll(790, 0, 11, 1000, 200) == 800 &&\n"
-    "         am_varlist_anchor_scroll(790, 0, 9, 1000, 200) == 799);\n"
-    "  AT(54, am_varlist_anchor_scroll(90, 0, 0, 100, -30) == 90 &&\n"
-    "         am_varlist_anchor_scroll(110, 0, 0, 100, INT64_MIN) == 100);\n"
-    "  AT(55, am_varlist_anchor_scroll(90, 0, 0, 100, 101) == 0);\n"
-    "  AT(56, am_varlist_anchor_scroll(INT64_MAX - 5, -INT64_MAX + 4, INT64_MAX, 100, 10) == 90 &&\n"
-    "         am_varlist_anchor_scroll(50, 0, 0, INT64_MIN, INT64_MAX) == 0 &&\n"
-    "         am_varlist_anchor_scroll(INT64_MAX, 0, 0, INT64_MAX, 0) == INT64_MAX);\n"
-    "  return 0;\n}\n"))
-
-;; Validate-before-write rules of both host entry points, one violated argument at a time (exits 60..83).
-(def- drv-host () -> str
-  (cat
-    "static int64_t d, y;\n"
-    "static bool refused(AmVarList *vl, uint32_t idx, uint32_t anchor, int64_t scroll, int64_t vh, int64_t *od,\n"
-    "                    int64_t *oy) {\n"
-    "  d = -5; y = -6;\n"
-    "  return am_varlist_set_height_anchored(vl, idx, 90, anchor, scroll, vh, od, oy) == -1 && d == -5 && y == -6 &&\n"
-    "         ha[1] == 20 && ba[2] == 40;\n}\n"
-    "static bool blank(const AmVarList *vl, int64_t scroll, int64_t vh) {\n"
-    "  wa = (AmVarListWindow){ 7U, 7U, 7, 7, 7, 7 };\n"
-    "  return am_varlist_window_checked(vl, scroll, vh, 1, &wa) == -1 && is_win(&wa, 0, 0, 0, 0, 0, 0);\n}\n"
-    "static int host(void) {\n"
-    "  AmVarList bad;\n"
-    "  AT(60, flat(4, 20) && refused(NULL, 1, 1, 0, 30, &d, &y) && blank(NULL, 0, 30));\n"
-    "  bad = la; bad.heights = NULL; AT(61, refused(&bad, 1, 1, 0, 30, &d, &y) && blank(&bad, 0, 30));\n"
-    "  bad = la; bad.bit = NULL; AT(62, refused(&bad, 1, 1, 0, 30, &d, &y) && blank(&bad, 0, 30));\n"
-    "  bad = la; bad.cap = bad.count = 0U; AT(63, blank(&bad, 0, 30));\n"
-    "  bad = la; bad.cap = 3U; AT(64, refused(&bad, 1, 1, 0, 30, &d, &y) && blank(&bad, 0, 30));\n"
-    "  AT(65, refused(&la, 4, 1, 0, 30, &d, &y));\n"
-    "  AT(66, refused(&la, 1, 5, 0, 30, &d, &y));\n"
-    "  AT(67, refused(&la, 1, 1, -1, 30, &d, &y) && refused(&la, 1, 1, COORD_MAX + 1, 30, &d, &y));\n"
-    "  AT(68, refused(&la, 1, 1, 0, -1, &d, &y) && refused(&la, 1, 1, 0, COORD_MAX + 1, &d, &y));\n"
-    "  AT(69, refused(&la, 1, 1, 0, 30, &d, &d));\n"
-    "  AT(70, am_varlist_set_height_anchored(&la, 1, 25, 2, 10, 30, &d, &y) == 0 && d == 5 && y == 15);\n"
-    "  AT(71, am_varlist_set_height_anchored(&la, 1, 35, 1, 10, 30, &d, &y) == 0 && d == 10 && y == 10);\n"
-    "  AT(72, am_varlist_set_height_anchored(&la, 3, 21, 4, COORD_MAX, 0, NULL, &y) == 0 && y == 96);\n"
-    "  AT(73, am_varlist_set_height_anchored(&la, 3, 20, 0, 0, COORD_MAX, &d, NULL) == 0 && d == -1);\n"
-    "  AT(74, am_varlist_set_height_anchored(&la, 3, 21, 0, 0, 0, NULL, NULL) == 0 && ha[3] == 21);\n"
-    "  AT(80, am_varlist_window_checked(&la, 0, 30, 1, NULL) == -1);\n"
-    "  AT(81, blank(&la, 0, 0) && blank(&la, 0, -1) && blank(&la, 0, INT64_MIN) && blank(&la, 0, COORD_MAX + 1));\n"
-    "  AT(82, blank(&la, COORD_MAX + 1, 30) && blank(&la, -COORD_MAX - 1, 30) && blank(&la, INT64_MIN, 30));\n"
-    "  AT(83, am_varlist_window_checked(&la, COORD_MAX, 30, 0, &wa) == 0 && is_win(&wa, 2, 4, 55, 96, 66, 66) &&\n"
-    "         am_varlist_window_checked(&la, -COORD_MAX, COORD_MAX, 0, &wa) == 0 && is_win(&wa, 0, 4, 0, 96, 0, 0));\n"
-    ;; Unchanged height: no delta, and the scroll is only clamped. Then the bottom anchor follows growth and shrink.
-    "  AT(84, flat(4, 40) && am_varlist_set_height_anchored(&la, 1, 40, 4, 50, 60, &d, &y) == 0 && d == 0 &&\n"
-    "         y == 50 && am_varlist_set_height_anchored(&la, 1, 40, 0, 150, 60, &d, &y) == 0 && d == 0 && y == 100);\n"
-    "  AT(85, am_varlist_set_height_anchored(&la, 0, 70, 4, 100, 60, &d, &y) == 0 && d == 30 && y == 130 &&\n"
-    "         am_varlist_set_height_anchored(&la, 2, 16, 4, 130, 60, &d, &y) == 0 && d == -24 && y == 106);\n"
-    ;; out_delta may alias a tree word: the new scroll is computed from the tree before either output is stored.
-    "  AT(86, flat(3, 40) && am_varlist_set_height_anchored(&la, 0, 50, 1, 60, 30, &ba[2], &y) == 0 && y == 70 &&\n"
-    "         ha[0] == 50 && ha[1] == 40 && ha[2] == 40 && ha[3] == -77 && ba[0] == 0 && ba[1] == 50 &&\n"
-    "         ba[2] == 10 && ba[3] == 40 && ba[4] == -99);\n"
-    "  return 0;\n}\n"))
-
-;; Replay the Alien golden table: every public entry point, with canaries around the list (exits 200..209).
-(def- drv-corpus () -> str
-  (cat (gold-table)
-    "static const int64_t *gp;\n"
-    "static int64_t nx(void) { return *gp++; }\n"
-    "static bool gold_state(uint32_t n) {\n"
-    "  bool ok = true;\n"
-    "  for (uint32_t i = 0; i < n + 2U; ++i) { const int64_t e = nx(); ok = ok && ha[i] == e; }\n"
-    "  for (uint32_t i = 0; i < n + 3U; ++i) { const int64_t e = nx(); ok = ok && ba[i] == e; }\n"
-    "  return ok;\n"
-    "}\n"
-    "static bool gold_win(int rc) {\n"
-    "  int64_t e[7];\n"
-    "  for (int i = 0; i < 7; ++i) e[i] = nx();\n"
-    "  return rc == e[0] && is_win(&wa, (uint32_t)e[1], (uint32_t)e[2], e[3], e[4], e[5], e[6]);\n"
-    "}\n"
-    "static int queries(void) {\n"
-    "  const int64_t y = nx(), vh = nx();\n"
-    "  const uint32_t ov = (uint32_t)nx(), at = (uint32_t)nx();\n"
-    "  const int64_t prefix = nx(), total = nx(), found = nx();\n"
-    "  AT(201, am_varlist_prefix(&la, at) == prefix && am_varlist_total_height(&la) == total);\n"
-    "  AT(202, am_varlist_find_offset(&la, y) == (uint32_t)found);\n"
-    "  wa = (AmVarListWindow){ 7U, 7U, 7, 7, 7, 7 };\n"
-    "  stage = 203; if (!gold_win(am_varlist_window(&la, y, vh, ov, &wa))) return 203;\n"
-    "  wa = (AmVarListWindow){ 7U, 7U, 7, 7, 7, 7 };\n"
-    "  stage = 204; if (!gold_win(am_varlist_window_checked(&la, y, vh, ov, &wa))) return 204;\n"
-    "  const int64_t from = nx(), to = nx(), sum = nx(), anchored = nx();\n"
-    "  AT(205, am_varlist_anchor_scroll(y, from, to, sum, vh) == anchored);\n"
-    "  const uint32_t idx = (uint32_t)nx();\n"
-    "  const int32_t h = (int32_t)nx();\n"
-    "  const int64_t set_rc = nx(), delta = nx();\n"
-    "  const uint32_t anchor = (uint32_t)nx();\n"
-    "  const int64_t scroll = nx();\n"
-    "  const int32_t ah = (int32_t)nx();\n"
-    "  const int64_t anch_rc = nx(), delta2 = nx(), next = nx();\n"
-    "  int64_t da = 3, sa = 4;\n"
-    "  AT(206, am_varlist_set_height(&la, idx, h, &da) == set_rc && da == delta);\n"
-    "  AT(207, am_varlist_set_height_anchored(&la, idx, ah, anchor, scroll, vh, &da, &sa) == anch_rc &&\n"
-    "              da == delta2 && sa == next);\n"
-    "  return 0;\n"
-    "}\n"
-    "static int corpus(void) {\n"
-    "  gp = gold;\n"
-    "  const int64_t cases = nx();\n"
-    "  for (int64_t t = 0; t < cases; ++t) {\n"
-    "    const uint32_t cap = (uint32_t)nx(), n = (uint32_t)nx();\n"
-    "    const int64_t seeded = nx();\n"
-    "    const int32_t def = (int32_t)nx();\n"
-    "    if (seeded) for (uint32_t i = 0; i < n; ++i) seed[i] = (int32_t)nx();\n"
-    "    wipe(n);\n"
-    "    stage = 200;\n"
-    "    if (am_varlist_init(&la, ha, ba, cap, n, seeded ? seed : NULL, def) != 0 || !gold_state(n) ||\n"
-    "        la.count != n || la.cap != cap || la.heights != ha || la.bit != ba) return 200;\n"
-    "    for (unsigned k = 0; k < 8; ++k) { const int rc = queries(); if (rc != 0) return rc; }\n"
-    "    stage = 208;\n"
-    "    if ((n != 0U && am_varlist_init(&la, ha, ba, n, n, ha, 0) != 0) || !gold_state(n)) return 208;\n"
-    "  }\n"
-    "  return gp == gold + sizeof gold / sizeof *gold ? 0 : 209;\n"
-    "}\n"
-    "int run(void);\n"
-    "int run(void) {\n"
-    "  int rc = guards();\n"
-    "  if (rc == 0) rc = goldens();\n"
-    "  if (rc == 0) rc = budget();\n"
-    "  if (rc == 0) rc = anchors();\n"
-    "  if (rc == 0) rc = host();\n"
-    "  if (rc == 0) rc = corpus();\n"
-    "  return rc;\n"
-    "}\n"))
-
-;; The freestanding-capable replay driver shared by native, AArch64 and Wasm32 legs.
-(def- driver () -> str
-  (cat (drv-state) (drv-guards) (drv-goldens) (drv-budget) (drv-anchor)
-       (drv-host) (drv-corpus)))
-
-;; Native entry. A fault or a hang inside a check exits with that check's code, so every mutant stays exact-exit.
-;; Exit 90 probes the largest list: only the pages that the search reads of the 128 MiB tree are ever mapped.
-(def- host-main () -> str
-  (cat "#include <signal.h>\n#include <unistd.h>\n"
-       "static int64_t big[16777217];\n"
-       "static void trap(int sig) { (void)sig; _exit(stage); }\n"
-       "int main(void) {\n"
-       "  signal(SIGSEGV, trap); signal(SIGBUS, trap); signal(SIGILL, trap); signal(SIGFPE, trap);\n"
-       "  signal(SIGALRM, trap); alarm(240);\n"
-       "  int rc = run();\n  if (rc != 0) return rc;\n"
-       "  big[16777216] = 5; la = (AmVarList){ ha, big, 16777216U, 16777216U };\n"
-       "  AT(90, am_varlist_total_height(&la) == 5 && am_varlist_find_offset(&la, 5) == 16777216U);\n"
-       "  return 0;\n}\n"))
-
-;; A mutant is (exact exit code, unique production text, replacement).
-(def- mu ((code i64) (old str) (new str)) -> (tuple i64 str str) (vec code old new))
-
-;; List construction, update and search mutants.
-(def- tree-mutants () -> (list (tuple i64 str str))
-  (list (mu 90 "(step i64 33554432)" "(step i64 16777216)")
-        (mu 22 "(while (!= step 1)" "(while (!= step 2)")
-        (mu 22 "(if (> next n) (continue))" "(if (>= next n) (continue))")
-        (mu 6 "(if (> next n) (continue))" "(if (u> next n) (continue))")
-        (mu 23 "(if (u> w left) (continue))" "(if (u>= w left) (continue))")
-        (mu 22 "(if (u> w left) (continue))" "(if (> w left) (continue))")
-        (mu 22 "(set! left (- left w))" "(set! left left)")
-        (mu 23 "(set! pos next)" "(set! pos step)")
-        (mu 22 "(if (< y 0) (- y left) pos)" "(if (< y 0) (- left y) pos)")
-        (mu 22 "(if (< y 0) (- y left) pos)" "pos")
-        (mu 33 "(call-leaf flex-cap (sar (shl h 32) 32) 16 65536)" "(call-leaf flex-cap (bit-and h 0xffffffff) 16 65536)")
-        (mu 20 "(sar (shl h 32) 32) 16 65536" "(sar (shl h 32) 32) 0 65536")
-        (mu 34 "(sar (shl h 32) 32) 16 65536" "(sar (shl h 32) 32) 16 65535")
-        (mu 2 "(or (> n room) (> room 16777216))" "(> room 16777216)")
-        (mu 3 "(> room 16777216)" "(> room 16777217)")
-        (mu 6 "(> room 16777216)" "(>= room 16777216)")
-        (mu 6 "(and (!= n 0) (or" "(and (>= n 0) (or")
-        (mu 4 "(or (ptr-null? heights) (ptr-null? bit))) (return -1))" "(ptr-null? bit)) (return -1))")
-        (mu 5 "(or (ptr-null? heights) (ptr-null? bit))) (return -1))" "(ptr-null? heights)) (return -1))")
-        (mu 7 "(if (not (ptr-null? bit)) (ptr-put-i64! bit 0 0))" "")
-        (mu 6 "(if (not (ptr-null? bit)) (ptr-put-i64! bit 0 0))" "(ptr-put-i64! bit 0 0)")
-        (mu 20 "(if (not (ptr-null? init)) (set! h" "(if (and (= i 0) (not (ptr-null? init))) (set! h")
-        (mu 20 "(call-leaf clamp-row (ptr-load-u32 init (bit-and i 0xffffff)))" "(ptr-load-u32 init (bit-and i 0xffffff))")
-        (mu 21 "(w i64 h)" "(w i64 0)")
-        (mu 20 "(k i64 1)" "(k i64 2)")
-        (mu 21 "(ptr-load-i64 bit (bit-and (- i k) 0x1ffffff))" "(ptr-load-i64 bit (bit-and (- i 1) 0x1ffffff))")
-        (mu 20 "(set! k (shl k 1))" "(set! k (shl k 2))")
-        (mu 11 "(sar (shl (ptr-load-u32 heights i) 32) 32)" "(ptr-load-u32 heights i)")
-        (mu 11 "(at i64 (+ i 1))" "(at i64 (+ i 2))")
-        (mu 11 "(u<= at n)" "(u< at n)")
-        (mu 11 "(+ (ptr-load-i64 bit j) d)" "d")
-        (mu 32 "(set! at (+ at (bit-and at (neg at))))" "(set! at (+ at 1))")
-        (mu 11 "      (ptr-put-u32! heights i (bit-and new 0x1ffff))\n" "")
-        (mu 38 "(and (!= d 0) (u<= at n))" "(and (<= -65536 d) (u<= at n))")
-        (mu 33 "(and (!= d 0) (u<= at n))" "(and (> d 0) (u<= at n))")
-        (mu 8 "(if (>= i n) (return -7))" "(if (> i n) (return -7))")
-        (mu 35 (cat (put-delta) "))\n  (return 0))\n\n(def am_varlist_prefix")
-               "(ptr-put-i64! out_delta 0 d)))\n  (return 0))\n\n(def am_varlist_prefix")
-        (mu 6 "(if (< i n) i n)" "i")
-        (mu 25 "(or (ptr-null? vl) (<= y 0))" "(or (ptr-null? vl) (= y 0))")))
+;; Cross and native legs use the same byte-work fixture.
+(def- probe ((od str) (target str)) -> str (!io !exec !fs-ro)
+  (h/leaf (cat (drivers) "layout_probe.als") target "-Os" (cat od "/probe.o") "" '("--allow-static-mut")))
 
 ;; The guarded store of a height change, which two entries share.
 (def- put-delta () -> str "(if (not (ptr-null? out_delta)) (ptr-put-i64! out_delta 0 d))")
-
-;; Scroll clamp and row-budget mutants.
-(def- window-mutants () -> (list (tuple i64 str str))
-  (list (mu 31 "(if (< viewport 0) (set! viewport 0))" "")
-        (mu 56 "(if (< total 0) (set! total 0))" "")
-        (mu 26 "0 (- total viewport)" "0 total")
-        (mu 50 "(call-leaf flex-cap (+ scroll shift)" "(call-leaf flex-cap scroll")
-        (mu 6 "0 (- total viewport)" "0 0x7fffffffffffffff")
-        (mu 6 "(+ scroll shift) 0 (- total" "(+ scroll shift) -9223372036854775808 (- total")
-        (mu 27 "(call-leaf bit-seek bit (- n 1) top)" "(call-leaf bit-seek bit (- n 1) 0)")
-        (mu 57 "(call-leaf bit-seek bit (- n 1) (- (+ top vh) 1))" "(call-leaf bit-seek bit n (- (+ top vh) 1))")
-        (mu 26 "(- (+ top vh) 1)" "(+ top vh)")
-        (mu 28 "(- (+ top vh) 1)" "(- (+ top vh) 2)")
-        (mu 42 "(- 256 (- end first))" "(- 257 (- end first))")
-        (mu 42 "(- 256 (- end first))" "(- 255 (- end first))")
-        (mu 47 "(if (< room 0) (set! rows -11)" "(if (<= room 0) (set! rows -11)")
-        (mu 48 "(if (< room 0) (set! rows -11)" "(if (< room -1) (set! rows -11)")
-        (mu 48 "(if (< room 0) (set! rows -11)" "(if (< room 0) (set! rows -7)")
-        (mu 41 "(ov i64 (call-leaf flex-cap over 0 64))" "(ov i64 over)")
-        (mu 41 "(call-leaf flex-cap over 0 64)" "(call-leaf flex-cap over 0 65)")
-        (mu 41 "(call-leaf flex-cap over 0 64)" "(call-leaf flex-cap over 0 63)")
-        (mu 42 "(call-leaf flex-cap (shr room 1)" "(call-leaf flex-cap room")
-        (mu 43 "(call-leaf flex-cap (shr room 1)" "(call-leaf flex-cap (shr (+ room 1) 1)")
-        (mu 42 "(up i64 (call-leaf flex-cap (shr room 1) 0 (if (< first ov) first ov)))" "(up i64 (if (< first ov) first ov))")
-        (mu 6 "(up i64 (call-leaf flex-cap (shr room 1) 0 (if (< first ov) first ov)))" "(up i64 (call-leaf flex-cap (shr room 1) 0 ov))")
-        (mu 44 "(rest i64 (- room up))" "(rest i64 (- room (call-leaf flex-cap (shr room 1) 0 ov)))")
-        (mu 42 "(call-leaf flex-cap rest 0 ov)" "ov")
-        (mu 6 "(call-leaf flex-cap down 0 n)" "down")
-        (mu 26 "(shl (call-leaf flex-cap down 0 n) 32)" "(shl (call-leaf flex-cap down 0 n) 31)")
-        (mu 10 "(if (or (ptr-null? vl) (ptr-null? out)) (return -1))" "(if (ptr-null? vl) (return -1))")
-        (mu 31 "(if (> vh 0)\n        (let* ((first" "(if (>= vh 0)\n        (let* ((first")
-        (mu 31 "(if (> vh 0)\n        (let* ((first" "(if (!= vh 0)\n        (let* ((first")
-        (mu 48 "(kept i64 (if (< rows 0) 0 rows))" "(kept i64 rows)")
-        (mu 26 "(bit-and kept 0xffffffff)" "kept")
-        (mu 48 "(return (if (< rows 0) rows 0))" "(return 0)")
-        (mu 26 "(call-leaf anchor-scroll total 0 total vh)" "total")))
 
 ;; The anchored update's two stores, which must stay behind its last tree read.
 (def- anchored-stores () -> str
   (cat "        " (put-delta) "\n        (if (not (ptr-null? out_y)) (ptr-put-i64! out_y 0 next))"))
 
+;; List construction, update and search mutants.
+(def- tree-mutants () -> (list (tuple i64 str str))
+  (h/mutations
+    (list #("(step i64 ~33554432~)" 90 "16777216") #("(while (!= step ~1~)" 22 "2")
+          #("(if (~>~ next n) (continue))" 22 ">=" 6 "u>") #("(if (~u>~ w left) (continue))" 23 "u>=" 22 ">")
+          #("(set! left ~(- left w)~)" 22 "left") #("(set! pos ~next~)" 23 "step")
+          #("(if (< y 0) (- y left) pos)" 22 "(if (< y 0) (- left y) pos)" 22 "pos")
+          #("(call-leaf flex-cap ~(sar (shl h 32) 32)~ 16 65536)" 33 "(bit-and h 0xffffffff)")
+          #("(sar (shl h 32) 32) ~16 65536~" 20 "0 65536" 34 "16 65535")
+          #("(or (> n room) (> room 16777216))" 2 "(> room 16777216)")
+          #("(>~ room 16777216~)" 3 " room 16777217" 6 "= room 16777216") #("(and (~!=~ n 0) (or" 6 ">=")
+          #("~(or (ptr-null? heights) (ptr-null? bit))~) (return -1))" 4 "(ptr-null? bit)" 5 "(ptr-null? heights)")
+          #("(if (not (ptr-null? bit)) (ptr-put-i64! bit 0 0))" 7 "" 6 "(ptr-put-i64! bit 0 0)")
+          #("(if ~(not (ptr-null? init))~ (set! h" 20 "(and (= i 0) (not (ptr-null? init)))")
+          #("(call-leaf clamp-row (ptr-load-u32 init (bit-and i 0xffffff)))" 20 "(ptr-load-u32 init (bit-and i 0xffffff))")
+          #("(w i64 ~h~)" 21 "0") #("(k i64 ~1~)" 20 "2")
+          #("(ptr-load-i64 bit (bit-and (- i ~k~) 0x1ffffff))" 21 "1") #("(set! k (shl k ~1~))" 20 "2")
+          #("(sar (shl (ptr-load-u32 heights i) 32) 32)" 11 "(ptr-load-u32 heights i)")
+          #("(at i64 (+ i ~1~))" 11 "2") #("(u<~=~ at n)" 11 "") #("(+ (ptr-load-i64 bit j) d)" 11 "d")
+          #("(set! at (+ at ~(bit-and at (neg at))~))" 32 "1")
+          #("      (ptr-put-u32! heights i (bit-and new 0x1ffff))\n" 11 "")
+          #("(and ~(!= d 0)~ (u<= at n))" 38 "(<= -65536 d)" 33 "(> d 0)") #("(if (>~=~ i n) (return -7))" 8 "")
+          (vec (cat "~" (put-delta) "~))\n  (return 0))\n\n(def am_varlist_prefix") 35 "(ptr-put-i64! out_delta 0 d)")
+          #("(if (< i n) i n)" 6 "i") #("(or (ptr-null? vl) (~<=~ y 0))" 25 "="))))
+
+;; Scroll clamp and row-budget mutants.
+(def- window-mutants () -> (list (tuple i64 str str))
+  (h/mutations
+    (list #("(if (< viewport 0) (set! viewport 0))" 31 "") #("(if (< total 0) (set! total 0))" 56 "")
+          #("0 ~(- total viewport)~" 26 "total") #("(call-leaf flex-cap ~(+ scroll shift)~" 50 "scroll")
+          #("0 ~(- total viewport)~" 6 "0x7fffffffffffffff")
+          #("(+ scroll shift) ~0~ (- total" 6 "-9223372036854775808")
+          #("(call-leaf bit-seek bit (- n 1) ~top~)" 27 "0")
+          #("(call-leaf bit-seek bit ~(- n 1)~ (- (+ top vh) 1))" 57 "n")
+          #("(- (+ top vh) 1)" 26 "(+ top vh)" 28 "(- (+ top vh) 2)") #("(- 25~6~ (- end first))" 42 "7" 42 "5")
+          #("(if ~(< room 0) (set! rows -11)~"
+            47 "(<= room 0) (set! rows -11)" 48 "(< room -1) (set! rows -11)" 48 "(< room 0) (set! rows -7)")
+          #("(ov i64 ~(call-leaf flex-cap over 0 64)~)" 41 "over")
+          #("(call-leaf flex-cap over 0 6~4~)" 41 "5" 41 "3")
+          #("(call-leaf flex-cap ~(shr room 1)~" 42 "room" 43 "(shr (+ room 1) 1)")
+          #("(up i64 ~(call-leaf flex-cap (shr room 1) 0 (if (< first ov) first ov))~)"
+            42 "(if (< first ov) first ov)" 6 "(call-leaf flex-cap (shr room 1) 0 ov)")
+          #("(rest i64 (- room ~up~))" 44 "(call-leaf flex-cap (shr room 1) 0 ov)")
+          #("(call-leaf flex-cap rest 0 ov)" 42 "ov") #("(call-leaf flex-cap down 0 n)" 6 "down")
+          #("(shl (call-leaf flex-cap down 0 n) 3~2~)" 26 "1")
+          #("(if ~(or (ptr-null? vl) (ptr-null? out))~ (return -1))" 10 "(ptr-null? vl)")
+          #("(if (~>~ vh 0)\n        (let* ((first" 31 ">=" 31 "!=")
+          #("(kept i64 ~(if (< rows 0) 0 rows)~)" 48 "rows") #("(bit-and kept 0xffffffff)" 26 "kept")
+          #("(return ~(if (< rows 0) rows 0)~)" 48 "0") #("(call-leaf anchor-scroll total 0 total vh)" 26 "total"))))
+
 ;; Validation and scroll-anchor mutants of the host-facing entry points.
 (def- host-mutants () -> (list (tuple i64 str str))
-  (list (mu 60 "  (if (ptr-null? vl) (return 0))\n  (let* ((size" "  (let* ((size")
-        (mu 61 "(or (ptr-null? heights) (ptr-null? bit) (= cap 0)" "(or (ptr-null? bit) (= cap 0)")
-        (mu 62 "(ptr-null? bit) (= cap 0)" "(= cap 0)")
-        (mu 63 "(= cap 0) (> (shr size 32) cap)" "(> (shr size 32) cap)")
-        (mu 64 " (> (shr size 32) cap)" "")
-        (mu 68 "(u> vh 0x400000000000)" "(> vh 0x400000000000)")
-        (mu 68 "(u> vh 0x400000000000)" "(< vh 0)")
-        (mu 73 "(u> vh 0x400000000000)" "(u>= vh 0x400000000000)")
-        (mu 67 " (u> dist 0x400000000000)" "")
-        (mu 72 "(u> dist 0x400000000000)" "(u>= dist 0x400000000000)")
-        (mu 66 "(or (> a n) (>= i n)" "(or (>= i n)")
-        (mu 72 "(or (> a n)" "(or (>= a n)")
-        (mu 65 "(or (> a n) (>= i n)" "(or (> a n)")
-        (mu 69 " (and (not (ptr-null? out_delta)) (= (ptr-addr out_delta) (ptr-addr out_y)))" "")
-        (mu 74 "(and (not (ptr-null? out_delta)) (= (ptr-addr out_delta) (ptr-addr out_y)))"
-               "(= (ptr-addr out_delta) (ptr-addr out_y))")
-        (mu 71 "(if (< i a) d 0)" "(if (<= i a) d 0)")
-        (mu 70 "(if (< i a) d 0)" "0")
-        (mu 72 (cat (put-delta) "\n        (if") "(ptr-put-i64! out_delta 0 d)\n        (if")
-        (mu 73 "(if (not (ptr-null? out_y)) (ptr-put-i64! out_y 0 next))" "(ptr-put-i64! out_y 0 next)")
-        (mu 86 (anchored-stores)
-               (cat "        " (put-delta) "\n        (if (not (ptr-null? out_y))\n          (ptr-put-i64! out_y 0\n"
-                    "            (call-leaf anchor-scroll y (if (<= a i) 0 d) (call-leaf am_varlist_prefix vl 0xffffffff) vh)))"))
-        (mu 80 "  (if (ptr-null? out) (return -1))\n  (let ((rc" "  (let ((rc")
-        (mu 81 "(ok i64 (if (> vh 0)" "(ok i64 (if (<= vh vh)")
-        (mu 83 "(if (< y 0) (neg y) y)" "y")
-        (mu 82 "(if (< y 0) (neg y) y)" "(if (< y 0) 0 y)")
-        (mu 49 "(while (< i 5)" "(while (< i 0)")
-        (mu 49 "(while (< i 5)" "(while (< i 4)")))
+  (h/mutations
+    (list #("  ~(if (ptr-null? vl) (return 0))\n  ~(let* ((size" 60 "")
+          #("(or ~(ptr-null? heights) ~(ptr-null? bit) (= cap 0)" 61 "") #("~(ptr-null? bit) ~(= cap 0)" 62 "")
+          #("~(= cap 0) ~(> (shr size 32) cap)" 63 "") #(" (> (shr size 32) cap)" 64 "")
+          #("(u> vh 0x400000000000)" 68 "(> vh 0x400000000000)" 68 "(< vh 0)" 73 "(u>= vh 0x400000000000)")
+          #(" (u> dist 0x400000000000)" 67 "") #("(u>~~ dist 0x400000000000)" 72 "=")
+          #("(or (> a n) (>= i n)" 66 "(or (>= i n)") #("(or (>~~ a n)" 72 "=") #("(or (> a n)~ (>= i n)~" 65 "")
+          #(" (and (not (ptr-null? out_delta)) (= (ptr-addr out_delta) (ptr-addr out_y)))" 69 "")
+          #("(and (not (ptr-null? out_delta)) (= (ptr-addr out_delta) (ptr-addr out_y)))"
+            74 "(= (ptr-addr out_delta) (ptr-addr out_y))")
+          #("(if (< i a) d 0)" 71 "(if (<= i a) d 0)" 70 "0")
+          (vec (cat "~" (put-delta) "~\n        (if") 72 "(ptr-put-i64! out_delta 0 d)")
+          #("(if (not (ptr-null? out_y)) (ptr-put-i64! out_y 0 next))" 73 "(ptr-put-i64! out_y 0 next)")
+          (vec (anchored-stores) 86
+            (cat "        " (put-delta) "\n        (if (not (ptr-null? out_y))\n          (ptr-put-i64! out_y 0\n"
+                 "            (call-leaf anchor-scroll y (if (<= a i) 0 d) (call-leaf am_varlist_prefix vl 0xffffffff) vh)))"))
+          #("  ~(if (ptr-null? out) (return -1))\n  ~(let ((rc" 80 "")
+          #("(ok i64 (if ~(> vh 0)~" 81 "(<= vh vh)") #("(if (< y 0) (neg y) y)" 83 "y" 82 "(if (< y 0) 0 y)")
+          #("(while (< i ~5~)" 49 "0" 49 "4"))))
 
 ;; Argument-width mutants, which registers.aln kills.
 (def- register-mutants () -> (list (tuple i64 str str))
-  (list (mu 100 "(call-leaf flex-cap (sar (shl h 32) 32) 16 65536)" "(call-leaf flex-cap h 16 65536)")
-        (mu 101 "(room i64 (bit-and cap 0xffffffff))" "(room i64 cap)")
-        (mu 101 "(n i64 (bit-and count 0xffffffff))" "(n i64 count)")
-        (mu 103 "(i i64 (bit-and idx 0xffffffff)))\n    (if (>= i n)"
-                "(i i64 idx))\n    (if (>= i n)")
-        (mu 104 "(i i64 (bit-and k 0xffffffff))" "(i i64 k)")
-        (mu 105 "(bit-and over 0xffffffff) out))))\n\n;; Validate" "over out))))\n\n;; Validate")
-        (mu 106 "(i i64 (bit-and idx 0xffffffff)) (a i64" "(i i64 idx) (a i64")
-        (mu 106 "(a i64 (bit-and anchor 0xffffffff))" "(a i64 anchor)")))
-
-;; Strict C11 flags at optimization level `opt`.
-(def- c-flags ((cc str) (opt str)) -> (list str)
-  (list cc "-std=c11" "-D_GNU_SOURCE" "-Wall" "-Wextra" "-Wpedantic" "-Werror" opt "-Iext/touch/core"))
-
-;; Compile and verify leaf source `src`.
-(def- compile-leaf ((src str) (target str) (opt str) (obj str)) -> bool (!io !exec !fs-ro)
-  (oa/need-absent (list obj))
-  (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--verify-ir"
-                  "--file" src "--out-obj" obj) 0)
-  (if (oa/outputs-written (list obj)) t (error (cat "missing leaf output: " obj))))
-
-;; Demand the exact exit status of one linked mutant.
-(def- need-kill ((cc str) (objs (list str)) (bin str) (m (tuple i64 str str))) -> bool (!io !exec !fs-ro)
-  (build-output (cons cc objs) bin)
-  (let ((r (sh/exec-cmd (list bin) "")))
-    (if (= (at r 0) (at m 0)) t
-      (error (cat "layout_v2 mutant " (at m 1) " => " (at m 2) ": expected exit " (str (at m 0)) ", got "
-                  (str (at r 0)))))))
-
-;; Kill each mutant of leaf source `src` with driver object `drv`, at paths that start with `path` and are indexed by
-;; `done`.
-(def- run-mutants ((cases (list (tuple i64 str str))) (cc str) (target str) (drv str) (path str) (src str) (done i64))
-  -> i64 (!io !exec !fs !fs-ro)
-  (if (null cases) done
-    (let* ((m (car cases)) (stem (cat path (str done))) (bad (cat stem ".aln")) (obj (cat stem ".o")))
-      (if (not (= (len (s/split-str src (at m 1))) 2)) (error (cat "non-unique mutant anchor: " (at m 1))))
-      (oa/need-absent (list bad))
-      (write-file bad (s/replace-all src (at m 1) (at m 2)))
-      (compile-leaf bad target "-O2" obj)
-      (need-kill cc (list drv obj) (cat stem ".bin") m)
-      (run-mutants (cdr cases) cc target drv path src (+ done 1)))))
+  (h/mutations
+    (list #("(call-leaf flex-cap ~(sar (shl h 32) 32)~ 16 65536)" 100 "h")
+          #("(room i64 ~(bit-and cap 0xffffffff)~)" 101 "cap") #("(n i64 ~(bit-and count 0xffffffff)~)" 101 "count")
+          #("(i i64 ~(bit-and idx 0xffffffff)~))\n    (if (>= i n)" 103 "idx")
+          #("(i i64 ~(bit-and k 0xffffffff)~)" 104 "k")
+          #("~(bit-and over 0xffffffff)~ out))))\n\n;; Validate" 105 "over")
+          #("(i i64 ~(bit-and idx 0xffffffff)~) (a i64" 106 "idx")
+          #("(a i64 ~(bit-and anchor 0xffffffff)~)" 106 "anchor"))))
 
 ;; Build registers.aln, link it to the leaf in `od` and demand success.
-(def- registers ((cc str) (target str) (opt str) (od str)) -> i64 (!io !exec !fs-ro)
+(def- registers ((cc str) (target str) (opt str) (od str)) -> str (!io !exec !fs-ro)
   (let ((drv (cat od "/registers.o")) (bin (cat od "/registers")))
     (oa/need-absent (list drv))
     (need-run (list "build/alien" "--target" target "--strict-types" "--caps" "ffi" "-O2" "--file"
@@ -656,139 +122,253 @@
     (build-output (list cc drv (cat od "/leaf.o") "-lm" "-lpthread") bin)
     (need-run (list bin) 0)
     (print (cat "[PASS] layout_v2 leaf " opt ": garbage above every narrow argument is ignored"))
-    0))
+    drv))
 
-;; One optimization level natively: parity run, ASan+UBSan and Valgrind.
-(def- native-opt ((dir str) (cc str) (target str) (opt str)) -> str (!io !fs !fs-ro !exec)
-  (let* ((od (subdir dir (if (equal opt "-O2") "o2" "os"))) (c (cat od "/driver.c")) (leaf (cat od "/leaf.o"))
-         (bin (cat od "/native")) (san (cat od "/san")) (vg (oa/find-tool "valgrind")))
-    (write-file c (cat (driver) (host-main)))
-    (compile-leaf (leaf-src) target opt leaf)
-    (build-output (append (c-flags cc opt) (list "-c" c)) (cat od "/driver.o"))
-    (build-output (list cc (cat od "/driver.o") leaf) bin)
+;; Canonical public C prototypes of all 10 am_varlist_* declarations in am_layout_v2.h.
+(def- varlist-c-abi () -> (list (tuple str str (list str)))
+  (list (vec "am_varlist_clamp_height" "int32_t" '("int32_t"))
+        (vec "am_varlist_init" "int"
+             '("AmVarList *" "int32_t *" "int64_t *" "uint32_t" "uint32_t" "const int32_t *" "int32_t"))
+        (vec "am_varlist_set_height" "int" '("AmVarList *" "uint32_t" "int32_t" "int64_t *"))
+        (vec "am_varlist_prefix" "int64_t" '("const AmVarList *" "uint32_t"))
+        (vec "am_varlist_total_height" "int64_t" '("const AmVarList *"))
+        (vec "am_varlist_find_offset" "uint32_t" '("const AmVarList *" "int64_t"))
+        (vec "am_varlist_window" "int" '("const AmVarList *" "int64_t" "int64_t" "uint32_t" "AmVarListWindow *"))
+        (vec "am_varlist_anchor_scroll" "int64_t" '("int64_t" "int64_t" "int64_t" "int64_t" "int64_t"))
+        (vec "am_varlist_set_height_anchored" "int"
+             '("AmVarList *" "uint32_t" "int32_t" "uint32_t" "int64_t" "int64_t" "int64_t *" "int64_t *"))
+        (vec "am_varlist_window_checked" "int"
+             '("const AmVarList *" "int64_t" "int64_t" "uint32_t" "AmVarListWindow *"))))
+
+;; Canonical --emit-header prototypes emitted by am_layout_leaf_s.aln for those same 10 exports.
+(def- varlist-leaf-abi () -> (list (tuple str str (list str)))
+  (list (vec "am_varlist_clamp_height" "ptrdiff_t" '("size_t"))
+        (vec "am_varlist_init" "ptrdiff_t"
+             '("uint64_t *" "uint32_t *" "int64_t *" "size_t" "size_t" "const uint32_t *" "size_t"))
+        (vec "am_varlist_set_height" "ptrdiff_t" '("const uint64_t *" "size_t" "size_t" "int64_t *"))
+        (vec "am_varlist_prefix" "int64_t" '("const uint64_t *" "size_t"))
+        (vec "am_varlist_total_height" "int64_t" '("const uint64_t *"))
+        (vec "am_varlist_find_offset" "size_t" '("const uint64_t *" "int64_t"))
+        (vec "am_varlist_window" "ptrdiff_t" '("const uint64_t *" "int64_t" "int64_t" "size_t" "int64_t *"))
+        (vec "am_varlist_anchor_scroll" "int64_t" '("int64_t" "int64_t" "int64_t" "int64_t" "int64_t"))
+        (vec "am_varlist_set_height_anchored" "ptrdiff_t"
+             '("const uint64_t *" "size_t" "size_t" "size_t" "int64_t" "int64_t" "int64_t *" "int64_t *"))
+        (vec "am_varlist_window_checked" "ptrdiff_t" '("const uint64_t *" "int64_t" "int64_t" "size_t" "int64_t *"))))
+
+;; True iff token `tok` is a C type keyword, stdint/size typedef or public varlist struct name.
+(def- c-type-tok? ((tok str)) -> bool
+  (or (equal tok "*") (s/ends-with tok "_t")
+      (member tok '("int" "const" "void" "char" "short" "long" "signed" "unsigned"
+                    "AmVarList" "AmVarListWindow"))))
+
+;; Pad pointer stars so `T*x`, `T *x` and `T * x` tokenize identically; drop one trailing parameter name.
+(def- norm-param ((raw str) (label str)) -> str
+  (let* ((ts (s/split-ws (s/replace-all raw "*" " * ")))
+         (rev (reverse ts)))
+    (if (null rev) (error (cat label ": empty parameter in " raw)))
+    (let ((kept (if (c-type-tok? (car rev)) ts (reverse (cdr rev)))))
+      (if (null kept) (error (cat label ": missing parameter type in " raw)))
+      (s/join-nonempty kept " "))))
+
+;; Map comma-separated parameter text to canonical type strings.
+(def- norm-params ((parts (list str)) (label str)) -> (list str)
+  (if (null parts) nil (cons (norm-param (car parts) label) (norm-params (cdr parts) label))))
+
+;; Parse one `;`-terminated declaration containing `am_varlist_` into `(name return-type param-types)`.
+(def- parse-varlist-proto ((stmt str) (label str)) -> (tuple str str (list str))
+  (let* ((open (s/split-str stmt "("))
+         (close (if (= (len open) 2) (s/split-str (cadr open) ")") nil)))
+    (if (or (not (= (len close) 2)) (not (equal (s/trim (cadr close)) ""))
+            (s/contains stmt "{") (s/contains stmt "}") (s/contains stmt "[") (s/contains stmt "]")
+            (s/contains stmt "="))
+      (error (cat label ": malformed am_varlist_ declaration: " (s/trim stmt))))
+    (let ((head (s/split-ws (s/replace-all (car open) "*" " * ")))
+          (body (s/trim (car close))))
+      (if (< (len head) 2) (error (cat label ": missing return type in: " (s/trim stmt))))
+      (let* ((rev (reverse head))
+             (name (car rev))
+             (ret (s/join-nonempty (reverse (cdr rev)) " "))
+             (ps (if (equal body "") nil (norm-params (s/split-str body ",") label))))
+        (vec name ret ps)))))
+
+;; Collect every statement mentioning `am_varlist_` from preprocessed header text.
+(def- collect-varlist-protos ((stmts (list str)) (label str) (acc (list (tuple str str (list str)))))
+  -> (list (tuple str str (list str)))
+  (if (null stmts) (reverse acc)
+    (let ((st (s/trim (car stmts))))
+      (collect-varlist-protos (cdr stmts) label
+        (if (s/contains st "am_varlist_") (cons (parse-varlist-proto st label) acc) acc)))))
+
+;; Find one prototype by exact name.
+(def- find-proto ((name str) (ps (list (tuple str str (list str))))) -> (? (tuple str str (list str)))
+  (cond ((null ps) nil)
+        ((equal (at (car ps) 0) name) (car ps))
+        (t (find-proto name (cdr ps)))))
+
+;; Verify exact count, unique names, return type and every parameter type (width, signedness, const, pointer).
+(def- check-proto-table ((label str) (got (list (tuple str str (list str))))
+                         (want (list (tuple str str (list str))))) -> bool
+  (if (not (= (len got) (len want)))
+    (error (cat label ": expected " (str (len want)) " am_varlist_ prototypes, got " (str (len got)))))
+  (check-proto-entries label got want))
+
+;; Compare every expected entry against the parsed prototype list.
+(def- check-proto-entries ((label str) (got (list (tuple str str (list str))))
+                           (want (list (tuple str str (list str))))) -> bool
+  (if (null want) t
+    (let* ((w (car want))
+           (hit (find-proto (at w 0) got)))
+      (if (or (null hit) (not (equal hit w)))
+        (error (cat label ": prototype drift for " (at w 0) "\n  want: " (str w) "\n  got:  " (str hit))))
+      (check-proto-entries label got (cdr want)))))
+
+;; Parse and verify all 10 public declarations of am_layout_v2.h after real C11 preprocessing.
+(def- check-c-header-protos ((cc str)) -> bool (!io !exec)
+  (let* ((pp (need-run (list cc "-std=c11" "-E" "-P" "-Iext/touch/core" "ext/touch/core/am_layout_v2.h") 0))
+         (got (collect-varlist-protos (s/split-str pp ";") "am_layout_v2.h" nil)))
+    (check-proto-table "am_layout_v2.h" got (varlist-c-abi))
+    (print "[PASS] layout_v2 C header prototypes: 10/10 exact (return, arity, width, signedness, const, ptr)")
+    t))
+
+;; Parse and verify all 10 emitted prototypes inside an Alien-S --emit-header visibility block.
+(def- check-leaf-header-protos ((hdr-path str) (label str)) -> bool (!io !fs-ro)
+  (let* ((txt (read-file hdr-path))
+         (a (string-find txt "#pragma GCC visibility push(hidden)" 0))
+         (b (string-find txt "#pragma GCC visibility pop" 0)))
+    (if (or (< a 0) (< b a)) (error (cat label ": missing visibility block in " hdr-path)))
+    (let ((got (collect-varlist-protos (s/split-str (sub txt a b) ";") label nil)))
+      (check-proto-table label got (varlist-leaf-abi))
+      (print (cat "[PASS] " label ": 10/10 exact am_varlist_ prototypes"))
+      t)))
+
+;; One optimization level natively: parity, sanitizer allocation tracking and Valgrind over Alien code.
+(def- native-opt ((od str) (cc str) (target str) (opt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((leaf (cat od "/leaf.o")) (hdr (cat od "/leaf.h")) (bin (cat od "/native")) (san (cat od "/san"))
+         (vg (oa/find-tool "valgrind")))
+    (h/leaf (ls/source) target opt leaf hdr nil)
+    (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " " opt))
+    (build-output (append (list cc) objs (list leaf)) bin)
+    (build-output (append (list cc "-fsanitize=address,undefined" "-fno-sanitize-recover=all") objs (list leaf)) san)
     (registers cc target opt od)
     (need-run (list bin) 0)
-    (build-output (append (c-flags cc opt) (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" c leaf))
-                  san)
     (need-run (list san) 0)
-    (print (cat "[PASS] layout_v2 leaf native " opt " + ASan/UBSan: goldens, host guards and 8,000 golden rounds"))
+    (print (cat "[PASS] layout_v2 leaf native " opt ": goldens, host guards and 32,000 parity rounds"))
+    (print (cat "[PASS] layout_v2 leaf " opt " ASan/LSan allocation tracking (Alien code checked by Valgrind)"))
     (if vg
-      (progn (need-run (list vg "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--error-exitcode=97"
-                             (cat "--log-file=" od "/valgrind.log") bin) 0)
-             (print (cat "[PASS] layout_v2 leaf Valgrind " opt ": 0 errors, 0 leaks")))
-      (skip (cat "leaf Valgrind " opt ": valgrind not found")))
-    od))
+      (progn (need-run (list vg "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
+                             "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin) 0)
+             (print (cat "[PASS] layout_v2 leaf Valgrind " opt ": 0 errors, 0 leaks")) 0)
+      (skip (cat "leaf Valgrind " opt ": valgrind not found")))))
 
-;; Run both shipped levels natively, then kill every mutant.
+;; Run both shipped levels natively, then kill every behavior and argument-width mutant.
 (def- native ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((_ (native-opt dir cc target "-O2")) (od (native-opt dir cc target "-Os"))
-         (cases (append (tree-mutants) (window-mutants) (host-mutants))) (src (read-file (leaf-src))))
-    ;; The floors are the exact inventories, so removing any mutant fails here.
-    (if (or (< (len cases) 98) (< (len (register-mutants)) 8)) (error "layout_v2 mutation coverage dropped"))
-    (let ((a (run-mutants cases cc target (cat od "/driver.o") (cat od "/mutant-") src 0))
-          (b (run-mutants (register-mutants) cc target (cat od "/registers.o") (cat od "/width-") src 0)))
+  (let* ((host (subdir dir "host")) (od (subdir dir "os"))
+         (objs (list (h/driver "native/layout_main" target (cat host "/driver.o") "ffi,io") (probe host target)))
+         (skips (+ (native-opt (subdir dir "o2") cc target "-O2" objs) (native-opt od cc target "-Os" objs)))
+         (cases (append (tree-mutants) (window-mutants) (host-mutants)))
+         (src (read-file (ls/source))))
+    (if (or (not (= (len cases) 98)) (not (= (len (register-mutants)) 8))) (error "layout_v2 mutation inventory drift"))
+    (let ((a (h/replay cases src (cat od "/mutant-") target (list cc) objs 0))
+          (b (h/replay (register-mutants) src (cat od "/width-") target (list cc)
+               (list (cat od "/registers.o") "-lm" "-lpthread") 0)))
       (print (cat "[PASS] layout_v2 exact-exit mutants: " (str a) "/" (str (len cases)) " behavior, " (str b) "/"
                   (str (len (register-mutants))) " argument width")))
-    0))
+    skips))
 
-;; Field and constant drifts as (header text, replacement, text before the include). Each must break an ABI pin.
+;; Spell repeated signedness and constant drifts once. Pin tuples are (old header, new header, added definitions).
+(def- signedness ((old str) (new str) (names (list str))) -> (list (tuple str str str))
+  (if (null names) nil (cons (vec (cat old (car names)) (cat new (car names)) "") (signedness old new (cdr names)))))
+
+;; Each entry in the flat name/value table changes one public constant after the header has been read.
+(def- constants ((undef bool) (xs (list str))) -> (list (tuple str str str))
+  (if (null xs) nil
+    (cons (vec "" "" (cat (if undef (cat "#undef " (car xs) "\n") "") "#define " (car xs) " " (cadr xs) "\n"))
+          (constants undef (cddr xs)))))
+
+;; Field and constant drifts. Each must break a static assertion in am_layout_v2.h.
 (def- pin-mutants () -> (list (tuple str str str))
-  (list (vec "int32_t *heights;" "uint32_t *heights;" "") (vec "int64_t *bit;" "uint64_t *bit;" "")
-        (vec "typedef struct {\n    int32_t *heights;" "typedef struct __attribute__((packed)) {\n    int32_t *heights;"
-             "")
-        (vec "uint32_t cap; " "int32_t cap; " "") (vec "uint32_t count; " "int32_t count; " "")
-        (vec "uint32_t first_idx;" "int32_t first_idx;" "") (vec "uint32_t end_idx;" "int32_t end_idx;" "")
-        (vec "int64_t  window_origin_y_q4;" "uint64_t window_origin_y_q4;" "")
-        (vec "int64_t  content_h_q4;" "uint64_t content_h_q4;" "")
-        (vec "int64_t  max_scroll_q4;" "uint64_t max_scroll_q4;" "")
-        (vec "int64_t  clamped_scroll_q4;" "uint64_t clamped_scroll_q4;" "")
-        (vec "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;" "int64_t max_scroll_q4;\n int64_t content_h_q4;" "")
-        (vec "" "" "#undef AM_LAZY_ITEM_H_MIN\n#define AM_LAZY_ITEM_H_MIN 15\n")
-        (vec "" "" "#undef AM_LAZY_ITEM_H_MAX\n#define AM_LAZY_ITEM_H_MAX 65537\n")
-        (vec "" "" "#undef AM_LAZY_OVERSCAN_MAX\n#define AM_LAZY_OVERSCAN_MAX 65U\n")
-        (vec "" "" "#undef AM_MAX_LAZY_ROWS\n#define AM_MAX_LAZY_ROWS 257U\n")
-        (vec "" "" "#undef AM_MAX_LAZY_TOTAL\n#define AM_MAX_LAZY_TOTAL 16777217U\n")
-        (vec "" "" "#define AM_ERR_INVALID (-2)\n") (vec "" "" "#define AM_ERR_OOM (-8)\n")
-        (vec "" "" "#define AM_ERR_VIEWPORT_ROWS (-12)\n") (vec "" "" "#define AM_OK 1\n")))
+  (append (list (vec "int32_t *heights;" "uint32_t *heights;" "") (vec "int64_t *bit;" "uint64_t *bit;" "")
+                (vec "typedef struct {\n    int32_t *heights;" "typedef struct __attribute__((packed)) {\n    int32_t *heights;" ""))
+          (signedness "uint32_t " "int32_t " '("cap; " "count; " "first_idx;" "end_idx;"))
+          (signedness "int64_t  " "uint64_t " '("window_origin_y_q4;" "content_h_q4;" "max_scroll_q4;" "clamped_scroll_q4;"))
+          (list (vec "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;" "int64_t max_scroll_q4;\n int64_t content_h_q4;" ""))
+          (constants t '("AM_LAZY_ITEM_H_MIN" "15" "AM_LAZY_ITEM_H_MAX" "65537" "AM_LAZY_OVERSCAN_MAX" "65U"
+                         "AM_MAX_LAZY_ROWS" "257U" "AM_MAX_LAZY_TOTAL" "16777217U"))
+          (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_ERR_VIEWPORT_ROWS" "(-12)" "AM_OK" "1"))))
+
+;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 21 drifts.
+(def- run-pin-control ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+  (let* ((d (subdir dir "pin-control")) (c (cat d "/pin.c")))
+    (write-file (cat d "/am_layout_v2.h") (read-file "ext/touch/core/am_layout_v2.h"))
+    (write-file c "#include \"am_runtime.h\"\n#include \"am_layout_v2.h\"\n")
+    (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
+      (if (not (= (at r 0) 0))
+        (error (cat "ABI pin control failed on unchanged am_layout_v2.h:\n" (at r 2)))))
+    t))
 
 ;; Include a private copy of the header with one drift; only a static assertion may reject it.
 (def- run-pins ((cases (list (tuple str str str))) (cc str) (dir str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
   (if (null cases) done
     (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (hdr (read-file "ext/touch/core/am_layout_v2.h"))
            (drift (at m 0)) (c (cat d "/pin.c")))
-      (if (and (not (equal drift "")) (not (= (len (s/split-str hdr drift)) 2)))
-        (error (cat "non-unique pin anchor: " drift)))
-      (write-file (cat d "/am_layout_v2.h") (if (equal drift "") hdr (s/replace-all hdr drift (at m 1))))
+      (write-file (cat d "/am_layout_v2.h") (if (equal drift "") hdr (h/mutate hdr drift (at m 1))))
       (write-file c (cat "#include \"am_runtime.h\"\n" (at m 2) "#include \"am_layout_v2.h\"\n"))
       (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
         (if (or (= (at r 0) 0) (not (s/contains (at r 2) "static assertion failed")))
           (error (cat "ABI drift was not pinned: " (at m 0) (at m 2) "\n" (at r 2)))))
       (run-pins (cdr cases) cc dir (+ done 1)))))
 
-;; No sysroot or C runtime is needed for the AArch64 leg; Linux exit reports the exact assertion status.
-(def- arm64 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)) (lld (oa/find-tool "ld.lld")))
-    (if (and qemu lld)
-      (let* ((od (subdir dir "a64")) (c (cat od "/arm.c")) (obj (cat od "/leaf.o")) (bin (cat od "/arm")))
-        (write-file c (cat (driver)
-                          "void *memset(void *p, int v, size_t n);\nvoid *memcpy(void *p, const void *q, size_t n);\n"
-                          "void *memset(void *p, int v, size_t n) {\n"
-                          "  unsigned char *d8 = p;\n"
-                          "  for (size_t i = 0; i < n; ++i) d8[i] = (unsigned char)v;\n  return p;\n}\n"
-                          "void *memcpy(void *p, const void *q, size_t n) {\n"
-                          "  unsigned char *d8 = p;\n  const unsigned char *s8 = q;\n"
-                          "  for (size_t i = 0; i < n; ++i) d8[i] = s8[i];\n"
-                          "  return p;\n}\n"
-                          "void _start(void);\nvoid _start(void) {\n"
-                          "  register long x0 __asm__(\"x0\") = run();\n  register long x8 __asm__(\"x8\") = 93;\n"
-                          "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
-                          "  __builtin_unreachable();\n}\n"))
-        (compile-leaf (leaf-src) "aarch64-linux" "-Os" obj)
-        (build-output (append (c-flags cc "-O2")
-                        (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
-                              (cat "--ld-path=" lld) "-Wl,-e,_start" c obj)) bin)
-        (need-run (list qemu bin) 0)
-        (print "[PASS] layout_v2 leaf AArch64 via QEMU: goldens, host guards and 8,000 golden rounds"))
-      (skip "leaf AArch64: qemu-aarch64 or ld.lld not found")))
-  0)
+;; The calls that the Wasm32 driver leaves to JavaScript, in layout_host order; w marks a BigInt word. That import must
+;; be the only one, so the leaf needs nothing from a host.
+(def- wasm-js () -> str
+  (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+       "if (String(WebAssembly.Module.imports(m).map((i) => i.name)) !== 'lv_call') process.exit(91);\n"
+       "const calls = [['find_offset', 'pw'], ['anchor_scroll', 'wwwww'], ['window', 'pwwpp'],\n"
+       "  ['window_checked', 'pwwpp'], ['set_height_anchored', 'ppppwwpp']].map(([f, t]) => ['am_varlist_' + f, t]);\n"
+       "let x;\n"
+       "const lv_call = (f, q) => {\n"
+       "  const a = new BigInt64Array(x.memory.buffer, q, 8), [name, types] = calls[f];\n"
+       "  a[0] = BigInt(x[name](...[...types].map((c, i) => (c === 'w' ? a[i] : Number(a[i])))));\n"
+       "  return 0;\n};\n"
+       "x = new WebAssembly.Instance(m, { env: { lv_call } }).exports;\n"
+       "process.exit(x.run());\n"))
 
-;; Validate the 32-bit pointer layout in a zero-import Wasm32 instance. The link fails on a C prototype that disagrees
-;; with the leaf's i32 and i64 signature.
-(def- wasm32 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((node (oa/find-tool "node")) (ld (oa/find-tool "wasm-ld")))
-    (if (and node ld)
-      (let* ((od (subdir dir "w32")) (c (cat od "/wasm.c")) (obj (cat od "/leaf.o")) (bin (cat od "/list.wasm"))
-             (flags (append (c-flags cc "-O2")
-                      (list "--target=wasm32" "-mbulk-memory" "-ffreestanding" "-fno-builtin" "-DAM_NO_HOST_ALLOC"
-                            "-c"))))
-        (write-file c (driver))
-        (compile-leaf (leaf-src) "wasm32-none" "-Os" obj)
-        (build-output (append flags (list c)) (cat od "/driver.o"))
-        (build-output (list ld "--fatal-warnings" "--no-entry" "--export=run" obj (cat od "/driver.o")) bin)
-        (need-run (list node "-e"
-                    (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
-                         "process.exit(new WebAssembly.Instance(m,{}).exports.run());") bin) 0)
-        (print "[PASS] layout_v2 leaf Wasm32 via Node: goldens, host guards and 8,000 golden rounds"))
-      (skip "leaf Wasm32: node or wasm-ld not found")))
-  0)
+;; Export each name from the linked module.
+(def- exports ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "--export=" (car names)) (exports (cdr names)))))
+
+;; Exercise both pointer widths without a target sysroot. Node supplies only the full-width call adapter.
+(def- cross ((dir str) (cc str) (wasm bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ld-name (if wasm "wasm-ld" "ld.lld")) (ld (oa/find-tool ld-name))
+         (runner (if wasm (oa/find-tool "node") (or (sh/find-qemu-aarch64) (oa/find-tool "qemu-aarch64"))))
+         (label (if wasm "Wasm32 via Node" "AArch64 via QEMU")) (target (h/cross-target wasm)))
+    (if (not (and runner ld)) (skip (cat "leaf " label ": runner or " ld-name " not found"))
+      (let* ((od (subdir dir target)) (hdr (cat od "/leaf.h"))
+             (leaf (h/leaf (ls/source) target "-Os" (cat od "/leaf.o") hdr nil)))
+        (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " -Os"))
+        (h/cross-run od ld runner (list leaf (probe od target) (h/driver "layout_entry" target (cat od "/driver.o") "ffi,io"))
+          (if wasm (wasm-js) "")
+          (if wasm (cons "--fatal-warnings" (cons "--allow-undefined"
+                     (exports '("am_varlist_find_offset" "am_varlist_anchor_scroll" "am_varlist_window"
+                                "am_varlist_window_checked" "am_varlist_set_height_anchored")))) nil))
+        (print (cat "[PASS] layout_v2 leaf " label ": goldens, host guards and 32,000 parity rounds")) 0))))
 
 ;; Run all available verification legs in one private directory and always clean it up.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((cc (or (sh/getenv "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
          (arch (s/trim (need-run (list "uname" "-m") 0)))
          (os (s/trim (need-run (list "uname" "-s") 0)))
-         (_ (strict-arg (cdr (sys-argv))))
+         (strict (h/strict? (cdr (sys-argv))))
          (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
                        ((equal arch "aarch64") "aarch64-linux")
-                       (t "x86-64-linux"))))
-    (if (null cc)
-      (skip "leaf suite: clang not found")
-      (sh/with-temp-dir "touch-layout-v2-leaf"
-        (lambda (dir) -> i64
-          (let ((pins (run-pins (pin-mutants) cc dir 0)))
-            (if (< pins 21) (error "layout_v2 ABI pin coverage dropped"))
-            (print (cat "[PASS] layout_v2 ABI pins: " (str pins) "/21 drifts rejected")))
-          (native dir cc target)
-          (arm64 dir cc)
-          (wasm32 dir cc)
-          0)))))
+                       (t "x86-64-linux")))
+         (skips (if (null cc) (skip "leaf suite: clang not found")
+                  (sh/with-temp-dir "touch-layout-v2-leaf"
+                    (lambda (dir) -> i64
+                      (run-pin-control cc dir)
+                      (let ((pins (run-pins (pin-mutants) cc dir 0)))
+                        (if (not (= pins 21)) (error "layout_v2 ABI pin inventory drift"))
+                        (print (cat "[PASS] layout_v2 ABI pins: control exit 0, " (str pins) "/21 drifts rejected")))
+                      (check-c-header-protos cc)
+                      (+ (native dir cc target) (cross dir cc nil) (cross dir cc t)))))))
+    (h/summary "test_layout_v2_leaf_s" skips strict)))

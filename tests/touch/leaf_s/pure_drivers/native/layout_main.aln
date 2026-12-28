@@ -1,0 +1,27 @@
+;;; The hosted entry of layout_driver.aln. A fault or a hang inside a check exits with that check's number, so every
+;;; mutant stays exact-exit; then the largest list, whose 128 MiB tree is mapped but hardly read.
+(import layout_driver :only (run big))
+(import probe_host :only (quit))
+
+(extern-c c-signal "signal" ((sig i32) (handler (c-fn ((sig i32)) -> i64))) -> c-ptr)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-leave "_exit" ((status i32)) -> void)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-current "am_lv_current" () -> i64)
+
+(def- trap ((sig i64)) -> i64 !ffi (progn (c-leave (c-current)) sig))
+
+;; SIGILL, SIGBUS (7 on Linux, 10 on Darwin), SIGFPE, SIGSEGV and SIGALRM.
+(def- arm ((signals (list i64))) -> i64 !ffi
+  (if (null signals) (c-alarm 240)
+    (progn (c-signal (car signals) (ffi-callback trap ((sig i32)) -> i64)) (arm (cdr signals)))))
+
+(def main () -> i64 !ffi
+  (arm (list 4 7 8 10 11 14))
+  (let ((rc (run)))
+    (if (not (fx= rc 0)) (quit rc)
+      (let* ((tree (c-calloc 16777217 8))
+             (last (big tree)))
+        (c-free tree)
+        (quit last)))))
