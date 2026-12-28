@@ -154,6 +154,12 @@
                                                            (wr/make-routespec "HEAD" "/a/:id" 2)) t)) 3))
          (chk "Tier 2 can be overridden" (match (cc/compress-decide p (cc/CompressExplicitOptInNoSecrets "audited") g env private)
            ((cc/CompressApply _) t) (_ nil)))
+         (chk "entity-obfuscated CSRF attribute blocks explicit compression opt-in"
+              (match (cc/compress-decide p (cc/CompressExplicitOptInNoSecrets "audited") g env
+                       (wt/make-webresp 200 (list (cons "Content-Type" "text/html")) nil
+                         (wt/RespBytes "<input name=&#99;srf_token>") nil))
+                ((cc/CompressSkip (cc/SkipFloor) eligible) (not eligible))
+                (_ nil)))
          (chk "legacy sensitivity remains the floor" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Set-Cookie" "x=1")))
          (chk "no-transform is never overridden" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Cache-Control" "PUBLIC, NO-TRANSFORM"))))))
 

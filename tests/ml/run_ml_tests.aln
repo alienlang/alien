@@ -2563,6 +2563,9 @@
                             ("recsys/embedding_tables" "m12_gpu_plan_tbe_scratch_test" cli passed))))
          (("m11") (run-modes repo-dir alien "m11_serve_v2_test" "tests/ml/llm/serving/m11_serve_v2_test.aln"
                     nil "M11_SERVE_V2_ALL_PASSED" (ml-modes)))
+         (("m11") (run-modes repo-dir alien "m11_w7_bugswarm_r64_test"
+                    "tests/ml/core/regressions/m11_w7_bugswarm_r64_test.aln"
+                    (list "--acr") "M11_W7_BUGSWARM_R64_PASSED" (ml-modes)))
          (("m11") (run-m11-extra repo-dir alien))
          (("m12") (run-m12-section repo-dir alien tmp-dir))
          ;; -O1 only: this suite's cost is the nine C11 daemon builds it compiles, not the Alien tier.
