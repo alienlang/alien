@@ -5,6 +5,7 @@
 (import touch.inc_compile :as inc)
 (import touch.bc_emit :as bc)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 
 ;; Fail the script at the first unexpected result, retaining its test label.
@@ -438,164 +439,39 @@
       (list (save-pair (cat dir "/modules-body") (at r1 1) (inc/inc-join-modules body))
             (save-pair (cat dir "/modules-multi") (at r3 1) (inc/inc-join-modules two))))))
 
-;; C oracle: verify both binaries and compare committed AMBP frames from the same viewport trace.
-(def- vm-driver () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"am_runtime.h\"\n"
-    "static void require(int ok, const char *what) {\n"
-    "  if (!ok) { fprintf(stderr, \"%s\\n\", what); exit(1); }\n"
-    "}\n"
-    "static AmApp *load(const char *prefix, const char *suffix, uint32_t profile) {\n"
-    "  char path[4096];\n"
-    "  int n = snprintf(path, sizeof(path), \"%s.%s\", prefix, suffix);\n"
-    "  require(n > 0 && (size_t)n < sizeof(path), \"path length\");\n"
-    "  FILE *f = fopen(path, \"rb\");\n"
-    "  require(f != NULL, path);\n"
-    "  uint8_t *b = malloc(4194304);\n"
-    "  require(b != NULL, \"allocate bytecode buffer\");\n"
-    "  size_t len = fread(b, 1, 4194304, f);\n"
-    "  require(!ferror(f) && fclose(f) == 0, \"read bytecode\");\n"
-    "  AmApp *app = am_app_create_with_config_profile(profile, UINT32_MAX, &AM_SLAB_MAX);\n"
-    "  AmBcView view;\n"
-    "  require(app != NULL, \"allocate app\");\n"
-    "  int rc = profile == AM_PROFILE_LEGACY_V1 ? am_bc_verify(b, len, UINT32_MAX, app->verify_scratch, &view)\n"
-    "    : am_bc_verify_profile(profile, b, len, UINT32_MAX, app->verify_scratch, &view);\n"
-    "  if (rc != AM_OK) fprintf(stderr, \"verify rc=%d: \", rc);\n"
-    "  require(rc == AM_OK, path);\n"
-    "  rc = am_app_load_bytecode(app, b, len);\n"
-    "  if (rc != AM_OK) fprintf(stderr, \"load rc=%d: \", rc);\n"
-    "  require(rc == AM_OK, path);\n"
-    "  free(b); return app;\n"
-    "}\n"
-    "static int measure(AmApp *app, AmPatchEnvelope *patch, AmMeasureEnvelope *m) {\n"
-    "  uint8_t reply[AM_AMMR_HDR_SIZE + 12 * AM_MAX_MEASURE_BATCH];\n"
-    "  uint32_t count = am_rd_u32(m->ammq_bytes + 20);\n"
-    "  require(count <= AM_MAX_MEASURE_BATCH, \"measure count\");\n"
-    "  require(am_ammr_write_header(reply, sizeof(reply), m->round, m->pending_token,\n"
-    "            m->measure_env_gen, count) == AM_AMMR_HDR_SIZE, \"measure header\");\n"
-    "  size_t pos = AM_AMMQ_HDR_SIZE;\n"
-    "  for (uint32_t i = 0; i < count; ++i) {\n"
-    "    const uint8_t *req = m->ammq_bytes + pos;\n"
-    "    uint8_t *row = reply + AM_AMMR_HDR_SIZE + 12 * i;\n"
-    "    uint16_t text_len = am_rd_u16(req + 18);\n"
-    "    int32_t size = am_rd_i32(req + 8);\n"
-    "    am_wr_u32(row, am_rd_u32(req));\n"
-    "    am_wr_i32(row + 4, (int32_t)((int64_t)text_len * size / 2));\n"
-    "    am_wr_i32(row + 8, size * 5 / 4); pos += 20 + text_len;\n"
-    "  }\n"
-    "  require(pos == m->ammq_len, \"measure extent\");\n"
-    "  return am_app_provide_measures(app, m->pending_token, reply, AM_AMMR_HDR_SIZE + 12 * count, patch, m);\n"
-    "}\n"
-    "static AmPatchEnvelope step(AmApp *app, uint32_t turn, uint32_t target) {\n"
-    "  uint8_t ev[AM_AMEV_HDR_SIZE + 2 * AM_AMEV_REC_HDR_SIZE];\n"
-    "  uint32_t epoch = am_app_committed_view_epoch(app);\n"
-    "  bool pair = !target && app->profile == AM_PROFILE_UI_V1;\n"
-    "  int hdr = am_amev_write_header(ev, sizeof(ev), 0, epoch, am_app_committed_frame_seq(app), pair ? 2 : 1);\n"
-    "  require(hdr == AM_AMEV_HDR_SIZE, \"event header\");\n"
-    "  AmEvRec r = {0};\n"
-    "  if (target) {\n"
-    "    r.kind = AM_EV_TAP; r.target_node_id = target; r.handler_id = 1; r.arg3 = (int32_t)epoch;\n"
-    "  } else {\n"
-    "    r.kind = AM_EV_VIEWPORT; r.arg0 = 16; r.arg1 = (int32_t)(320 + 24 * turn) * 16;\n"
-    "    r.arg2 = 640 * 16; r.aux_seq = turn + 1;\n"
-    "  }\n"
-    "  int bytes = am_amev_write_record(ev + hdr, sizeof(ev) - (size_t)hdr, &r);\n"
-    "  require(bytes == AM_AMEV_REC_HDR_SIZE, \"event record\");\n"
-    "  if (pair) {\n"
-    "    AmEvRec insets = {0}; insets.kind = AM_EV_INSETS; insets.aux_seq = r.aux_seq;\n"
-    "    int extra = am_amev_write_record(ev + hdr + bytes, sizeof(ev) - (size_t)(hdr + bytes), &insets);\n"
-    "    require(extra == AM_AMEV_REC_HDR_SIZE, \"insets record\"); bytes += extra;\n"
-    "  }\n"
-    "  AmPatchEnvelope patch; AmMeasureEnvelope m;\n"
-    "  int rc = am_app_step(app, ev, (size_t)(hdr + bytes), &patch, &m);\n"
-    "  for (int round = 0; rc == AM_STATUS_MEASURE_PENDING && round < 16; ++round)\n"
-    "    rc = measure(app, &patch, &m);\n"
-    "  if (rc != AM_STATUS_PATCH_PENDING) fprintf(stderr, \"am_app_step status %d\\n\", rc);\n"
-    "  require(rc == AM_STATUS_PATCH_PENDING, \"expected an AMBP frame\");\n"
-    "  return patch;\n"
-    "}\n"
-    "static uint32_t button(const AmPatchEnvelope *p) {\n"
-    "  size_t pos = AM_AMBP_HDR_SIZE; uint32_t ops = 0, id = 0, epoch, seq; uint16_t flags;\n"
-    "  require(am_ambp_parse_header(p->patch_bytes, p->patch_len, &flags, &epoch, &seq, &ops) == AM_OK, \"AMBP header\");\n"
-    "  for (uint32_t i = 0; i < ops; ++i) {\n"
-    "    AmBpOp op;\n"
-    "    require(am_ambp_next_op(p->patch_bytes, p->patch_len, &pos, &op) == AM_OK, \"AMBP op\");\n"
-    "    if (op.op == AM_BP_BIND_EVENT && op.a == AM_EV_TAP && op.b == 1) id = op.node_id;\n"
-    "  }\n"
-    "  require(id != 0, \"counter button\"); return id;\n"
-    "}\n"
-    "int main(int argc, char **argv) {\n"
-    "  for (int i = 1; i < argc; ++i) {\n"
-    "    const char *name = strrchr(argv[i], '/');\n"
-    "    int counter = name && strncmp(name + 1, \"counter-\", 8) == 0;\n"
-    "    uint32_t profile = name && strncmp(name + 1, \"alienpic-\", 9) == 0 ? AM_PROFILE_UI_V1 : AM_PROFILE_LEGACY_V1;\n"
-    "    AmApp *a = load(argv[i], \"inc\", profile), *b = load(argv[i], \"cold\", profile);\n"
-    "    uint32_t target = 0;\n"
-    "    for (uint32_t turn = 0; turn < 3; ++turn) {\n"
-    "      AmPatchEnvelope x = step(a, turn, target), y = step(b, turn, target);\n"
-    "      require(x.patch_len == y.patch_len && memcmp(x.patch_bytes, y.patch_bytes, x.patch_len) == 0, argv[i]);\n"
-    "      if (counter && !turn) target = button(&x);\n"
-    "      require(am_app_commit(a, x.pending_token) == AM_OK && am_app_commit(b, y.pending_token) == AM_OK, \"commit frame\");\n"
-    "    }\n"
-    "    am_app_destroy(a); am_app_destroy(b);\n"
-    "  }\n"
-    "  puts(\"[PASS] C verification and byte-identical incremental/cold AMBP frames\");\n"
-    "  return 0;\n"
-    "}\n"))
+;; Compile hidden Typed Alien-S leaves for the host; returns their objects.
+(def- leaf-objs ((dir str) (htgt str) (opt str) (leaves (list str))) -> (list str) !exec
+  (if (null leaves) nil
+    (let* ((obj (cat dir "/" (sh/basename (car leaves)) ".o"))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt opt "--verify-ir"
+                                 "--file" (car leaves) "--out-obj" obj) "")))
+      (require (at r 2) (= (at r 0) 0))
+      (cons obj (leaf-objs dir htgt opt (cdr leaves))))))
 
-;; Build and run the C oracle in the script's own scratch directory.
+;; Build the C oracle (../c11/test_inc_frames_c.aln) in the script's own scratch directory and run it on every pair: it verifies
+;; both binaries and compares committed AMBP frames from the same viewport trace.
 (def- run-vm-tests ((dir str) (pairs (list str)) (cc str)) -> i64 (!io !fs !exec)
-  (let* ((driver (cat dir "/parity.c"))
-         (bin (cat dir "/parity"))
-         (core-o (cat dir "/am_core_leaf_s.o"))
-         (aot-o (cat dir "/am_core_aot_leaf_s.o"))
-         (rl-o (cat dir "/am_core_reload_leaf_s.o"))
-         (lay-o (cat dir "/am_layout_leaf_s.o"))
-         (delta-o (cat dir "/am_reload_leaf_s.o"))
-         (vm-o (cat dir "/am_vm_leaf_s.o"))
-         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (htgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
-                     ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
-                     (t "x86-64-linux")))
-         (lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
-         (_ (require (at lf 2) (= (at lf 0) 0)))
-         (af (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
-         (_ (require (at af 2) (= (at af 0) 0)))
-         (rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
-         (_ (require (at rf 2) (= (at rf 0) 0)))
-         (rec-o (cat dir "/am_reconcile_leaf_s.o"))
-         (rec (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                 "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) ""))
-         (_ (require (at rec 2) (= (at rec 0) 0)))
-         (yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2"
-                                "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
-         (_ (require (at yf 2) (= (at yf 0) 0)))
-         (df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
-                                "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
-         (_ (require (at df 2) (= (at df 0) 0)))
-         (vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
-         (_ (require (at vf 2) (= (at vf 0) 0)))
-         (codec-o (cat dir "/am_codec_leaf_s.o"))
-         (cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
-                                "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
-         (_ (require (at cf 2) (= (at cf 0) 0)))
-         (_ (write-file driver (vm-driver)))
+  (let* ((bin (cat dir "/parity"))
+         (htgt (ch/host-target))
+         (objs (append
+                 (leaf-objs dir htgt "-O2"
+                   (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln"
+                         "ext/touch/core/am_reconcile_leaf_s.aln" "ext/touch/core/am_layout_leaf_s.aln" "ext/touch/core/am_vm_leaf_s.aln"))
+                 (leaf-objs dir htgt "-Os" (list "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_codec_leaf_s.als"))))
+         (oracle (sh/exec-cmd (list "build/alien" "--target" htgt "--strict-types" "--caps" "ffi,io" "-O2"
+                                    "--file" "tests/touch/c11/test_inc_frames_c.aln" "--out-obj" (cat dir "/oracle.o")) ""))
+         (_ (require (at oracle 2) (= (at oracle 0) 0)))
          (compile (sh/exec-cmd
-                    (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" driver
-                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                      core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o "-o" bin) "")))
-    (progn
-      (require (at compile 2) (= (at compile 0) 0))
-      (let ((run (sh/exec-cmd (cons bin pairs) "")))
-        (require (at run 2) (= (at run 0) 0))
-        (print (at run 1))
-        0))))
+                    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o")
+                              "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                              "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+                              "ext/touch/core/am_vm.c" "-o" bin)
+                            objs) ""))
+         (_ (require (at compile 2) (= (at compile 0) 0)))
+         (run (sh/exec-cmd (cons bin pairs) "")))
+    (require (at run 2) (= (at run 0) 0))
+    (print (at run 1))
+    0))
 
 ;; Optionally run C verifier + AMBP frame parity; pure compiler checks need no C toolchain.
 (def- vm-tests ((dir str) (pairs (list str))) -> i64 (!io !fs !fs-ro !exec)

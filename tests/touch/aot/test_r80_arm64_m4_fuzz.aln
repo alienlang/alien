@@ -21,9 +21,9 @@
 ;;;     proofs, register operands and the shared error exit, all against C11 AOT.
 ;;;
 ;;; The checks live in r80_m4_mods/: support (MIR builders and the fuzz driver), m4_checks (in-memory
-;;; Milestone 4 checks), diff_module (the shared M5/M7 differential module), native_cases (native C
-;;; case text) and native_run (the native fixture and its runner). This file holds the range loops,
-;;; the remaining inline codegen checks and the entry point.
+;;; Milestone 4 checks), diff_module (the shared M5/M7 differential module), native_cases (the AArch64
+;;; differential program, with native_leaf) and native_run (its build and run). This file holds the range
+;;; loops, the remaining inline codegen checks and the entry point.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/aot/test_r80_arm64_m4_fuzz.aln SCRATCH_DIR
