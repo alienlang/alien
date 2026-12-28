@@ -3,11 +3,91 @@
 (module audio.flac_frames_mods.fixed_extremes
   (import audio.flac_frames_mods.fixed_orders :as fixed)
   (import audio.flac_frames_mods.adversarial_extremes :as extremes)
-  (export test-flac-fixed-orders test-flac-adversarial-extremes)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import flac_crc :as fc)
+  (import flac_meta :as fm)
+  (import media_stdlib_helpers :only (bits bytes-of))
+  (export test-flac-fixed-orders test-flac-adversarial-extremes test-flac-rice-q-bounds)
 
   ;; Regression for rewritten flac_enc fixed-sums-012/34, fixed-res0..4, and emit-rice-loop across orders 0..4.
   (def test-flac-fixed-orders () -> bool (fixed/test-flac-fixed-orders))
 
   ;; Adversarial FLAC extremes: 0/1-sample streams, 24-bit stereo (L-R) 25-bit side channels, and 32-bit alternating spikes.
   (def test-flac-adversarial-extremes () -> bool (extremes/test-flac-adversarial-extremes))
-)
+  ;; 255 high partitions each with a 0 parameter and 16 single bit codes, interleaved in order.
+  (def- rest-parts ((n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= n 0) (reverse acc) (rest-parts (fx- n 1) (ones-acc 16 (cons (cons 0 5) acc)))))
+  (def- ones-acc ((m i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= m 0) acc (ones-acc (fx- m 1) (cons (cons 1 1) acc))))
+
+  ;; 14 small Rice codes at parameter k after the first large residual.
+  (def- rice-tail ((k i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= n 0) (reverse acc) (rice-tail k (fx- n 1) (cons (cons 0 k) (cons (cons 1 1) acc)))))
+
+  ;; One crafted 4096 sample frame whose first Rice residual has q unary zeros at parameter k.
+  (def- rice-frame ((k i64) (q i64) (prec i64) (num i64)) -> str
+    (let* ((hdr0 (bytes-of (list 255 248 201 14 num)))
+           (hb (cat hdr0 (bytes-byte (fc/crc8 hdr0 0 (len hdr0)))))
+           (body (bits (append (list (cons 64 8) (cons 0 32) (cons (fxshl (fx- prec 1) 5) 9) (cons 0 prec) (cons 1 2) (cons 8 4) (cons k 5) (cons 0 q) (cons 1 1) (cons 0 k))
+                                 (append (rice-tail k 14 nil) (rest-parts 255 nil)))))
+           (full (cat hb body))
+           (c (fc/crc16 (fc/crc16-table) full 0 (len full))))
+      (cat full (bytes-of (list (fxshr c 8) c)))))
+
+  ;; 20 crafted frames of 4096 samples so the decode reaches the structural walk.
+  (def- rice-frames ((k i64) (q i64) (prec i64) (num i64) (acc (list str))) -> (list str)
+    (if (fx>= num 20) (reverse acc) (rice-frames k q prec (fx+ num 1) (cons (rice-frame k q prec num) acc))))
+
+  ;; Crafted stream of 20 frames at Rice parameter k, unary count q and LPC precision prec.
+  (def- rice-stream ((k i64) (q i64) (prec i64)) -> str
+    (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 4096 4096 0 0 44100 1 32 81920 "") t)
+         (string-join (rice-frames k q prec 0 nil) "")))
+
+  ;; Decodes s with flac-decode and flac-decode-par, requiring both to succeed with equal PCM of 81920 frames.
+  (def- check-rice-stream ((s str)) -> bool
+    (match (flac/flac-decode s)
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (and (fx= (pcm/pcm-frames a) 81920)
+            (match (flac/flac-decode-par s 2)
+              ((res/Ok b) (pcm/pcm-equal a b))
+              ((res/Err _) nil))))))
+
+  ;; Checks every q at or just below qmax for one k across all 8 LPC precisions.
+  (def- check-rice-k ((k i64) (prec i64)) -> bool
+    (cond ((fx> prec 8) t)
+          ((not (check-rice-stream (rice-stream k (fx- (fxshr 4294967295 k) 2) prec))) nil)
+          ((not (check-rice-stream (rice-stream k (fx- (fxshr 4294967295 k) 1) prec))) nil)
+          ((not (check-rice-stream (rice-stream k (fxshr 4294967295 k) prec))) nil)
+          (t (check-rice-k k (fx+ prec 1)))))
+
+  ;; Fills 131072 samples with deterministic noise under mod 2^m, a near full scale sample, then silence.
+  (def- fill-noise-scale ((v !i64-vec) (i i64) (n i64) (modv i64)) -> !i64-vec
+    (if (fx>= i n)
+      v
+      (let ((x
+              (cond
+                ((fx= i 300) 2147483647)
+                ((fx< i 300)
+                 (fx- (fxmod (fx* (fx+ i 13) 1103515245) modv) (fx/ modv 2)))
+                (t 0))))
+        (fill-noise-scale (i64-vec-set v i x) (fx+ i 1) n modv))))
+
+  ;; Verifies lossless level 5 roundtrip for one noisy 32-bit PCM buffer.
+  (def- check-noise-rt ((modv i64)) -> bool
+    (match (pcm/pcm-int 48000 1 32 (fill-noise-scale (i64-vec-make 131072 0) 0 131072 modv))
+      ((res/Err _) nil)
+      ((res/Ok p)
+       (match (fe/flac-encode-opts p (fe/enc-level 5))
+         ((res/Err _) nil)
+         ((res/Ok f)
+          (and (match (flac/flac-decode f) ((res/Ok d) (pcm/pcm-equal p d)) ((res/Err _) nil))
+               (match (flac/flac-decode-par f 2) ((res/Ok d) (pcm/pcm-equal p d)) ((res/Err _) nil))))))))
+
+  ;; Rice residuals at the legal unary bound for k = 25, 26, 27 at every alignment, plus level 5 noise roundtrips.
+  (def test-flac-rice-q-bounds () -> bool
+    (and (check-rice-k 25 1) (check-rice-k 26 1) (check-rice-k 27 1)
+         (check-noise-rt 67108864) (check-noise-rt 134217728))))

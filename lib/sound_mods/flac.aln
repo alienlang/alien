@@ -12,8 +12,9 @@
 ;;; output vector is allocated. With threads > 1 the verified frame list is split into byte-balanced runs that
 ;;; `pmap-vec` decodes in parallel and joins in order; when the MD5 is verified, a 2-stage pipeline decodes the first
 ;;; ~20% in wave 0 and overlaps its MD5 fold with decoding the remaining ~80% in wave 1.
-;;; If the sync scan fails (a frame payload can imitate a header plus CRC-16), a bitstream-driven walk decodes each
-;;; frame with its end unknown and resumes after its CRC-16. Decoded samples must fit the stream bit depth. A
+;;; If the sync scan fails (a frame payload can imitate a header plus CRC-16), scan-seq in
+;;; lib/sound_mods/flac_frame.aln walks each frame for its end and checks its CRC-16, validating structure only.
+;;; This module then decodes and validates every sample of the returned records. Decoded samples must fit the stream bit depth. A
 ;;; trailing 128-byte ID3v1 tag is skipped only when decoding to the input length fails.
 
 (module flac
