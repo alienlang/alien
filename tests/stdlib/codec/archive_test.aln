@@ -1089,7 +1089,7 @@
          (dup-pax-raw (unwrap-str (arc/tar-pack dup-pax-es))))
     (->> tl
       (th/ck "SWAR path-ascii-safe? exact at all byte lanes 0..8" (swar-path-lane-ok? 0))
-      (th/ck "SWAR path-segs-ok? rejects empty and traversal segments"
+      (th/ck "SWAR path scan rejects empty and traversal segments"
         (and (not (arc/archive-safe-path? "a//b"))
              (not (arc/archive-safe-path? "a/./b"))
              (not (arc/archive-safe-path? "a/../b"))
