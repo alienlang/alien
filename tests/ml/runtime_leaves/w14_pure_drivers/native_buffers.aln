@@ -1,0 +1,77 @@
+;;; Native allocations for leaf fixtures. Memcheck sees each allocation's own boundary.
+
+(module native_buffers
+  (export buffer zero-buffer native-free native-strlen native-strcmp native-strstr native-memcmp
+          c-text write-word! write-u32! read-u32 check! pack-tokens!)
+
+  (extern-c native-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c native-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+  (extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+  (extern-c c-strstr "strstr" ((a c-ptr) (b c-ptr)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Frees a fixture after its last native call.
+  (def native-free ((p int)) -> bool !ffi (c-free p) t)
+
+  ;; Reads the length of a committed NUL-terminated native string.
+  (def native-strlen ((p int)) -> int !ffi (c-strlen p))
+
+  ;; Compares two NUL-terminated native strings.
+  (def native-strcmp ((a int) (b int)) -> int !ffi (c-strcmp a b))
+
+  ;; Finds a NUL-terminated pattern in a native string.
+  (def native-strstr ((a int) (b int)) -> int !ffi (c-strstr a b))
+
+  ;; Compares exactly the committed byte span from two fixtures.
+  (def native-memcmp ((a int) (b int) (n int)) -> int !ffi (c-memcmp a b n))
+
+  ;; An output remains undefined until its producer writes it.
+  (def buffer ((bytes int)) -> int !ffi
+    (let ((p (native-malloc bytes)))
+      (if (= p 0) (error "malloc failed for leaf fixture") p)))
+
+  ;; Inputs that require initial zeros have their own allocation.
+  (def zero-buffer ((count int) (width int)) -> int !ffi
+    (let ((p (native-calloc count width)))
+      (if (= p 0) (error "calloc failed for leaf fixture") p)))
+
+  ;; Copies the full string plus its native terminator, including any embedded zero bytes.
+  (def c-text ((s str)) -> int !ffi
+    (let ((p (buffer (+ (len s) 1))))
+      (ffi-write-bytes p (len s) s)
+      (ffi-write-u8 p (len s) 0)
+      p))
+
+  ;; Retains all 64 bits of signed or unsigned arguments written to ABI cells.
+  (def write-word! ((p int) (off int) (value int)) -> bool !ffi
+    (ffi-write-u64 p off (u64 value))
+    t)
+
+  ;; Retains the low 32 bits of a scalar ABI field.
+  (def write-u32! ((p int) (off int) (value int)) -> bool !ffi
+    (ffi-write-u16 p off (u64-and value 65535))
+    (ffi-write-u16 p (+ off 2) (u64-and (u64-shr value 16) 65535))
+    t)
+
+  ;; Reads an unsigned 32-bit ABI field.
+  (def read-u32 ((p int) (off int)) -> int !ffi (ffi-read-u32 p off))
+
+  ;; Fails the current native driver at the first failed oracle assertion.
+  (def check! ((ok bool) (label str)) -> bool !io
+    (if ok t (error (cat "Leaf assertion failed: " label))))
+
+  ;; Serializes a token pointer array into the flat bytes and 32-bit span pairs.
+  (def- pack-next! ((tokens int) (count int) (flat int) (spans int) (i int) (pos int)) -> int !ffi
+    (if (= i count) pos
+      (let* ((token (ffi-read-ptr tokens (* i 8)))
+             (width (native-strlen token)))
+        (write-u32! spans (* i 8) pos)
+        (write-u32! spans (+ (* i 8) 4) width)
+        (ffi-memcpy (+ flat pos) token width)
+        (pack-next! tokens count flat spans (+ i 1) (+ pos width)))))
+
+  ;; Records the resulting flat byte count in the caller's length cell.
+  (def pack-tokens! ((tokens int) (count int) (flat int) (spans int) (size int)) -> bool !ffi
+    (write-word! size 0 (pack-next! tokens count flat spans 0 0))))

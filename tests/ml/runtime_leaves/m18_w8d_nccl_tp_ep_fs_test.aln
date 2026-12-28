@@ -3,6 +3,7 @@
 ;;; Gates 1-5: fail-closed #error, ELF64+Mach-O64 parsers + 29 negative mutants + per-object liveness + 0 leaks,
 ;;; direct C-ABI differential/fuzz + production C-wrapper regressions (UBSan+Valgrind), CPU boot, and <=1500 LOC caps.
 
+(import w14_pure_drivers.native_driver_build :as driver)
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime :as rt)
@@ -739,316 +740,6 @@
     (cons w8d-a rt-o2)))
 
 ;; C11 Gate 3 harness part 1: extern decls for all 48 w8d_* leaves + PRNG helpers.
-(def- c-harness-part1 () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include <assert.h>\n#include <limits.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "typedef const uint8_t *R; typedef uint8_t *W; typedef int64_t I;\n"
-       "/* 16 w8d_p2p_* leaves */\n"
-       "extern I w8d_p2p_parse_dispatch(R,I,R,I,W,I);\n"
-       "extern I w8d_p2p_poll_step(I,I,I,I,I);\n"
-       "extern I w8d_p2p_clear_cuda_syms(W,I);\n"
-       "extern I w8d_p2p_clear_last_stream(W,I,I,I);\n"
-       "extern I w8d_p2p_order_before_graph(R,I,I,I,W,I);\n"
-       "extern I w8d_p2p_ar_collect_teardown(W,I,I,W,I);\n"
-       "extern I w8d_p2p_unload_collect(W,I,W,I);\n"
-       "extern I w8d_p2p_ar_commit_group(W,I,R,I,R,I);\n"
-       "extern I w8d_p2p_ar_pack_params(R,I,R,I,R,I,W,I);\n"
-       "extern I w8d_p2p_ar_stream_plan(R,I,R,I,W,I);\n"
-       "extern I w8d_p2p_comm_collect_free(W,I,I,W,I);\n"
-       "extern I w8d_p2p_comm_sync_plan(R,I,I,I,I,W,I);\n"
-       "extern I w8d_p2p_build_a2a_ops(R,I,R,I,W,I);\n"
-       "extern I w8d_p2p_split_init_group(W,I,R,I,R,I);\n"
-       "extern I w8d_p2p_fmt_info(I,R,I,R,I,W,I);\n"
-       "extern I w8d_p2p_comm_slot_ctrl(W,I,I,I);\n"
-       "/* 16 w8d_l3_* leaves */\n"
-       "extern I w8d_l3_collect_close(W,I,W,I);\n"
-       "extern I w8d_l3_plan_buffers(W,I,R,I,W,I);\n"
-       "extern I w8d_l3_build_split_items(R,I,R,I,W,I);\n"
-       "extern I w8d_l3_apply_l3_plan(W,I,R,I,R,I);\n"
-       "extern I w8d_l3_weight_table(R,I,R,I,W,I);\n"
-       "extern I w8d_l3_hf_tensor_name(I,I,I,W,I);\n"
-       "extern I w8d_l3_hf_chunk_step(R,I,I,W,I);\n"
-       "extern I w8d_l3_init_model_fields(W,I,R,I,R,I);\n"
-       "extern I w8d_l3_compute_plan(R,I,I,I,W,I);\n"
-       "extern I w8d_l3_step_epilogue_plan(R,I,I,W,I);\n"
-       "extern I w8d_l3_linear_w4t_plan(I,I,I,I,W,I);\n"
-       "extern I w8d_l3_agree_and_graph_plan(W,I,R,I,W,I);\n"
-       "extern I w8d_l3_dispatch_check(I,I,R,I,R,I,R,I,W,I);\n"
-       "extern I w8d_l3_fmt_run_reply(I,R,I,R,I,W,I);\n"
-       "extern I w8d_l3_init_signature(W,I,I,I,I,R,I);\n"
-       "extern I w8d_l3_norm_check(R,I,W,I);\n"
-       "/* 8 w8d_ep8_* + 8 w8d_s8_* leaves */\n"
-       "extern I w8d_ep8_collect_cleanup(W,I,I,W,I,W,I);\n"
-       "extern I w8d_ep8_plan_buf_reqs(R,I,R,I,W,I);\n"
-       "extern I w8d_ep8_build_proj_ops(R,I,R,I,R,I,W,I);\n"
-       "extern I w8d_ep8_plan_a2av(R,I,R,I,W,I);\n"
-       "extern I w8d_ep8_plan_shard_load(R,I,W,I,W,I);\n"
-       "extern I w8d_ep8_plan_key_init(W,I,R,I,I,W,I);\n"
-       "extern I w8d_ep8_parse_moe_scalars(I,R,I,R,I,W,I);\n"
-       "extern I w8d_ep8_plan_klaunch(I,R,I,R,I,W,I);\n"
-       "extern I w8d_s8_parse_dispatch(R,I,R,I,W,I);\n"
-       "extern I w8d_s8_event_alloc_idx(R,I);\n"
-       "extern I w8d_s8_event_slot_update(W,I,I,I,I);\n"
-       "extern I w8d_s8_chunk_collect_handles(W,I,I,W,I);\n"
-       "extern I w8d_s8_epn_chunk_plan(R,I,W,I);\n"
-       "extern I w8d_s8_epn_pipe_schedule(I,W,I);\n"
-       "extern I w8d_s8_ring_plan(I,R,I,R,I,W,I);\n"
-       "extern I w8d_s8_pack_ptx_kargs(I,R,I,R,I,R,I,W,I);\n"
-       "static uint64_t rng(uint64_t *s){ uint64_t x=*s; x^=x<<13; x^=x>>7; x^=x<<17; return *s=x; }\n"
-       "static void fill_rand(uint8_t *p, size_t n, uint64_t *s){ size_t i=0; for(;i+8<=n;i+=8){ uint64_t v=rng(s); memcpy(p+i,&v,8); } for(;i<n;++i) p[i]=(uint8_t)rng(s); }\n"
-       "static void pack_str(const char *const *v, int n, uint8_t *f, uint32_t *sp, size_t *fl){\n"
-       "  size_t pos=0; for(int i=0;i<n;++i){ size_t l=strlen(v[i]); sp[2*i]=(uint32_t)pos; sp[2*i+1]=(uint32_t)l; memcpy(f+pos,v[i],l); pos+=l; } *fl=pos;\n}\n"))
-
-;; C11 Gate 3 harness part 2: parity + overflow guard tests for 16 w8d_p2p_* + 16 w8d_l3_* leaves.
-(def- c-harness-part2 () -> str
-  (cat "static void test_p2p_parity(void){\n"
-       "  uint8_t flat[256]; uint32_t sp[24]={0}; size_t fl=0; int64_t req[12]={0};\n"
-       "  const char *v1[]={\"DIST_SEND\",\"2\",\"99\",\"1\",\"42\"}; pack_str(v1,5,flat,sp,&fl); req[10]=7;\n"
-       "  assert(w8d_p2p_parse_dispatch(flat,(I)fl,(R)sp,96,(W)req,96)==1 && req[1]==2 && req[2]==99 && req[3]==1 && req[6]==42);\n"
-       "  const char *v2[]={\"DIST_PG_INFO\",\"3\"}; pack_str(v2,2,flat,sp,&fl); req[10]=4;\n"
-       "  assert(w8d_p2p_parse_dispatch(flat,(I)fl,(R)sp,96,(W)req,96)==16 && req[1]==3);\n"
-       "  assert(w8d_p2p_poll_step(0,10,100,0,0)==0 && w8d_p2p_poll_step(700,10,100,0,0)==-1);\n"
-       "  assert(w8d_p2p_poll_step(600,150,100,10,0)==-2 && w8d_p2p_poll_step(600,50,100,5000,0)==2 && w8d_p2p_poll_step(600,0,-1,0,0)==-2);\n"
-       "  uint8_t api[728]; memset(api,0x55,sizeof(api)); assert(w8d_p2p_clear_cuda_syms(api,728)==0 && api[72]==0);\n"
-       "  uint8_t *grps=(uint8_t*)calloc(16,1600); assert(grps!=NULL);\n"
-       "  grps[0]=1; grps[168]=1; grps[296]=1; uint64_t ow=0x1111, strm=0x2222, ev=0x3333;\n"
-       "  memcpy(grps+376,&ow,8); memcpy(grps+288,&strm,8); memcpy(grps+304,&ev,8);\n"
-       "  /* H1: w8d_p2p_order_before_graph must NOT mutate groups in-place. */\n"
-       "  uint64_t items[16][3]={0}; uint64_t ls_after=0;\n"
-       "  assert(w8d_p2p_order_before_graph(grps,25600,(I)ow,0x4444,(W)items,384)==1 && items[0][0]==0 && items[0][1]==ev && items[0][2]==strm);\n"
-       "  memcpy(&ls_after,grps+288,8); assert(ls_after==strm && grps[296]==1);\n"
-       "  grps[1596]=1; assert(w8d_p2p_clear_last_stream(grps,25600,(I)ow,(I)strm)==0 && grps[296]==1);\n"
-       "  grps[1596]=0; assert(w8d_p2p_clear_last_stream(grps,25600,(I)ow,(I)strm)==1 && grps[296]==0);\n"
-       "  int32_t w4=4; memcpy(grps+12,&w4,4);\n"
-       "  uint64_t cm[8]={0,1,4,4096,2048,512,0x9000,0}, peers[8]={0x9000,0xA000,0xB000,0xC000,0,0,0,0};\n"
-       "  assert(w8d_p2p_ar_commit_group(grps,1600,(R)cm,64,(R)peers,64)==0 && grps[168]==1 && grps[170]==1);\n"
-       "  int64_t lo[6]={0,2,128,4,1024,0}; uint64_t pm[8]={0x100,0x200,0x300,0x400,5000000,0,1065353216u,0}, ka[21]={0};\n"
-       "  assert(w8d_p2p_ar_pack_params(grps,1600,(R)lo,48,(R)pm,64,(W)ka,168)>=10 && ka[0]==0x100 && ka[1]==0x200);\n"
-       "  int64_t sd[16]={0x1000,64,256,0,1,0,1,10, 0x2000,64,256,0,1,0,1,20}, rp[4]={0};\n"
-       "  grps[2]=1; uint64_t nc=0x777; memcpy(grps+160,&nc,8);\n"
-       "  assert(w8d_p2p_ar_stream_plan(grps,1600,(R)sd,128,(W)rp,32)==0 && rp[0]==3);\n"
-       "  uint8_t td[128]={0}; assert(w8d_p2p_ar_collect_teardown(grps,1600,0,td,128)==1 && w8d_p2p_ar_collect_teardown(grps,1600,1,td,128)==1);\n"
-       "  uint8_t ul[288]={0}; assert(w8d_p2p_unload_collect(api,728,ul,288)==0);\n"
-       "  uint64_t cs=0x5555, e0=0x6666; memcpy(grps+416,&cs,8); memcpy(grps+432,&e0,8);\n"
-       "  assert(w8d_p2p_comm_slot_ctrl(grps,1600,0,3)==0 && w8d_p2p_comm_slot_ctrl(grps,1600,0,4)==0);\n"
-       "  grps[509]=1; grps[508]=1; assert(w8d_p2p_comm_slot_ctrl(grps,1600,0,2)==1 && w8d_p2p_comm_slot_ctrl(grps,1600,0,0)==0);\n"
-       "  int64_t si[384]={0}; assert(w8d_p2p_comm_sync_plan(grps,25600,(I)ow,0x4444,0,(W)si,3072)==1 && si[0]==0 && si[1]==-1);\n"
-       "  uint8_t cf[128]={0}; assert(w8d_p2p_comm_collect_free(grps,1600,0,cf,128)==1 && w8d_p2p_comm_collect_free(grps,1600,1,cf,128)==1);\n"
-       "  uint64_t am[8]={0,4,1,0x1000,0x2000,4,16,0}; uint8_t aplan[32+40*16]={0};\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am,64,NULL,0,aplan,(I)sizeof(aplan))==3);\n"
-       "  /* Item 8: w8d_p2p_build_a2a_ops signed overflow cb=INT64_MIN & invalid mode rejected. */\n"
-       "  uint64_t am_ov[8]={0,4,1,0x1000,0x2000,4,(uint64_t)1ULL<<61,0};\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am_ov,64,NULL,0,aplan,(I)sizeof(aplan))==-1);\n"
-       "  uint64_t am_bm[8]={4,4,1,0x1000,0x2000,4,16,0};\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am_bm,64,NULL,0,aplan,(I)sizeof(aplan))==-1);\n"
-       "  /* R3 Item 3: mode 3 negative recv_splits[r] rejected. */\n"
-       "  uint64_t am3[8]={3,2,0,0x1000,0x2000,4,0,0}; int64_t so3[8]={4,4,-1,4,0,4,0,4};\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am3,64,(R)so3,64,aplan,(I)sizeof(aplan))==-1);\n"
-       "  /* R4 Item 2: reject wrapped uint64 transfer pointers (base=UINT64_MAX-3 + offset=4 -> -1). */\n"
-       "  uint64_t am_w0[8]={0,2,0,~3ULL,0x2000,4,1,0}, am_w2[8]={2,2,0,~3ULL,~3ULL,4,1,0}, am_w3[8]={3,2,0,~3ULL,0x2000,4,0,0};\n"
-       "  int64_t so_w3[8]={0,1,0,1,0,1,0,0};\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am_w0,64,NULL,0,aplan,(I)sizeof(aplan))==-1);\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am_w2,64,NULL,0,aplan,(I)sizeof(aplan))==-1);\n"
-       "  assert(w8d_p2p_build_a2a_ops((R)am_w3,64,(R)so_w3,64,aplan,(I)sizeof(aplan))==-1);\n"
-       "  uint8_t *dstg=(uint8_t*)calloc(1,1600); uint64_t sm[7]={ow,5,0,2,0x888,0,0};\n"
-       "  assert(w8d_p2p_split_init_group(dstg,1600,grps,1600,(R)sm,56)==0 && dstg[2]==1);\n"
-       "  int64_t fa[8]={4,1,0,0,0,0,0,0}; char out[256]={0};\n"
-       "  assert(w8d_p2p_fmt_info(0,(R)fa,64,NULL,0,(W)out,256)>0 && strstr(out,\"p2p=0 world=4\")!=NULL);\n"
-       "  assert(w8d_p2p_fmt_info(9,(R)fa,64,NULL,0,(W)out,256)==-1);\n"
-       "  free(dstg); free(grps);\n"
-       "}\n"
-       "static void test_l3_parity(void){\n"
-       "  uint8_t *m=(uint8_t*)calloc(1,103512); assert(m!=NULL);\n"
-       "  int64_t sd[7]={2,256,4,2,512,1024,64}, icfg[8]={0,1,2,2,64,1,1,0};\n"
-       "  int64_t seed=w8d_l3_init_model_fields(m,103512,(R)sd,56,(R)icfg,64); assert(seed>0);\n"
-       "  /* R4 Item 3: reject 32-bit wrapped dim=4294967296 (> INT32_MAX). */\n"
-       "  int64_t sd_wrap[7]={2,4294967296LL,4,2,512,1024,64};\n"
-       "  assert(w8d_l3_init_model_fields(m,103512,(R)sd_wrap,56,(R)icfg,64)==-1);\n"
-       "  int64_t s0=w8d_l3_init_signature(m,103512,seed,0,0,(R)\"fixture\",7);\n"
-       "  for(int k=1;k<=7;++k) s0=w8d_l3_init_signature(m,103512,s0,k,0,(R)\"\",0);\n"
-       "  assert(w8d_l3_init_signature(m,103512,s0,8,0,(R)\"\",0)!=0);\n"
-       "  int64_t shd[13]={2,128,256,512,4,256,256,512,256,4096,4096,1024,1024}, bsp[26][5]={0};\n"
-       "  assert(w8d_l3_plan_buffers(m,103512,(R)shd,104,(W)bsp,(I)sizeof(bsp))>=10);\n"
-       "  /* Item 8: w8d_l3_plan_buffers shift overflow rejected. */\n"
-       "  int64_t shd_ov[13]={2,128,(1LL<<62),512,4,256,256,512,256,4096,4096,1024,1024};\n"
-       "  assert(w8d_l3_plan_buffers(m,103512,(R)shd_ov,104,(W)bsp,(I)sizeof(bsp))==-1);\n"
-       "  int32_t frc[10]={0}; int64_t items[50]={0}, po[12]={1,1,1,1,1,1,1,1,0,0,64,8};\n"
-       "  assert(w8d_l3_build_split_items(m,103512,(R)frc,40,(W)items,400)>=0);\n"
-       "  assert(w8d_l3_apply_l3_plan(m,103512,(R)items,400,(R)po,96)>0 && m[102896]!=0);\n"
-       "  /* C2: verify expect_hdr[0]==0x3154334c (L3T1) and all 10 words match 48e8b521bf. */\n"
-       "  uint8_t wt[344]={0}; assert(w8d_l3_weight_table(m,103512,(R)shd,104,wt,344)==0);\n"
-       "  uint32_t hdr[10]={0}, want_h[10]={0x3154334cu,1u,1u,2u,2u,256u,4u,2u,512u,1024u};\n"
-       "  memcpy(hdr,wt+280,40); assert(hdr[0]==0x3154334cu && memcmp(hdr,want_h,40)==0);\n"
-       "  char tn[128]={0}; assert(w8d_l3_hf_tensor_name(2,3,0,(W)tn,128)>0 && strcmp(tn,\"model.layers.3.self_attn.q_proj.weight\")==0);\n"
-       "  int64_t cr[12]={0,256,256,256,1,128,2,0,0,512,0,512}, co[8]={0};\n"
-       "  assert(w8d_l3_hf_chunk_step((R)cr,96,0,(W)co,64)==0 && co[0]==128 && co[1]==1);\n"
-       "  /* Item 8: w8d_l3_hf_chunk_step add/mul/shift overflow rejected. */\n"
-       "  int64_t cr_ov[12]={0,256,256,256,1,128,2,INT64_MAX-10,100,512,0,0};\n"
-       "  assert(w8d_l3_hf_chunk_step((R)cr_ov,96,0,(W)co,64)==-1);\n"
-       "  uint8_t ops[640]={0}; assert(w8d_l3_compute_plan(m,103512,0,0,ops,640)>=3);\n"
-       "  /* R3 Item 3: negative ffn in w8d_l3_compute_plan & invalid op in agree_and_graph_plan fail closed. */\n"
-       "  int32_t neg_ffn=-16; memcpy(m+16,&neg_ffn,4); assert(w8d_l3_compute_plan(m,103512,0,1,ops,640)==-1);\n"
-       "  int32_t pos_ffn=512; memcpy(m+16,&pos_ffn,4);\n"
-       "  int64_t ep[11]={0}; assert(w8d_l3_step_epilogue_plan(m,103512,1,(W)ep,88)==0 && ep[0]==512);\n"
-       "  int64_t wp[42]={0}; assert(w8d_l3_linear_w4t_plan(2,(I)(256u|((uint64_t)256u<<32)),0x1000,0x2000,(W)wp,(I)sizeof(wp))==1);\n"
-       "  int64_t mr[8]={0,1,1,1,1,1,0,0}, mo[6]={0}; assert(w8d_l3_agree_and_graph_plan(m,103512,(R)mr,64,(W)mo,48)==0 && mo[0]==1);\n"
-       "  mr[0]=2; assert(w8d_l3_agree_and_graph_plan(m,103512,(R)mr,64,(W)mo,48)==-1);\n"
-       "  int64_t dout[4]={0}; assert(w8d_l3_dispatch_check(9|(1LL<<16),2,m,103512,(R)\"4\",1,(R)\"\",0,(W)dout,32)==9 && dout[1]==4);\n"
-       "  int64_t rh[5]={1234,56,789,1,2}; int32_t toks[2]={7,19}; char rep[128]={0};\n"
-       "  assert(w8d_l3_fmt_run_reply(0,(R)rh,40,(R)toks,8,(W)rep,128)>0 && strcmp(rep,\"1234 56 789 1 7 19\")==0);\n"
-       "  int64_t nrq[8]={1,256,256,1,64,0,512,1024}; uint64_t rngo[2]={0};\n"
-       "  assert(w8d_l3_norm_check((R)nrq,64,(W)rngo,16)==0 && rngo[0]==64 && rngo[1]==512);\n"
-       "  nrq[7]=100; assert(w8d_l3_norm_check((R)nrq,64,(W)rngo,16)==-2);\n"
-       "  /* Item 8: 80-layer full pointer collection (1792 ptrs) succeeds; undersized 18000 B buffer fails closed. */\n"
-       "  uint8_t *cl=(uint8_t*)calloc(1,18848); assert(cl!=NULL);\n"
-       "  assert(w8d_l3_collect_close(m,103512,cl,18000)==-1);\n"
-       "  uint32_t l80=80u; memcpy(m,&l80,4); m[103392]=0; uint64_t dptr=0x1000;\n"
-       "  for(int l=0;l<80;++l){ size_t lb=512+(size_t)l*1216; memcpy(m+lb+288,&dptr,8); memcpy(m+lb+296,&dptr,8);\n"
-       "    for(int w=0;w<9;++w){ memcpy(m+lb+w*32,&dptr,8); memcpy(m+lb+w*32+8,&dptr,8); }\n"
-       "    memcpy(m+lb+408,&dptr,8); memcpy(m+lb+632,&dptr,8); }\n"
-       "  for(int si=0;si<13;++si) memcpy(m+97792+si*8,&dptr,8);\n"
-       "  for(int ki=0;ki<8;++ki) memcpy(m+98000+ki*224,&dptr,8);\n"
-       "  size_t xoffs[11]={102336,102456,102856,102864,102880,102888,103416,448,456,480,488};\n"
-       "  for(int xi=0;xi<11;++xi) memcpy(m+xoffs[xi],&dptr,8);\n"
-       "  assert(w8d_l3_collect_close(m,103512,cl,18848)==0);\n"
-       "  int64_t nptrs=0; memcpy(&nptrs,cl+16,8); assert(nptrs==1792);\n"
-       "  free(cl); free(m);\n"
-       "}\n"))
-
-;; C11 Gate 3 harness part 3: 8 w8d_ep8_* + 8 w8d_s8_* parity + Item 8 overflow guards + hostile non-NULL fuzz.
-(def- c-harness-part3 () -> str
-  (cat "static void test_ep8_s8_parity(void){\n"
-       "  uint8_t *st=(uint8_t*)calloc(1,3451944); uint8_t *ob=(uint8_t*)calloc(664,16); uint8_t *oe=(uint8_t*)calloc(1024,8);\n"
-       "  assert(st && ob && oe);\n"
-       "  /* Item 8: mode 4 clears ev_start/ev_end/ev_count in st. */\n"
-       "  uint64_t ev1=0xAAA1, ev2=0xBBB2; uint32_t evc=1u;\n"
-       "  memcpy(st+3443704,&ev1,8); memcpy(st+3447800,&ev2,8); memcpy(st+3451896,&evc,4);\n"
-       "  int64_t pk4=w8d_ep8_collect_cleanup(st,3451944,4,ob,10624,oe,8192); assert(pk4>=0 && ((pk4>>20)&((1LL<<20)-1))==2);\n"
-       "  uint64_t z1=1, z2=1; uint32_t zc=9;\n"
-       "  memcpy(&z1,st+3443704,8); memcpy(&z2,st+3447800,8); memcpy(&zc,st+3451896,4); assert(z1==0 && z2==0 && zc==0);\n"
-       "  assert(w8d_ep8_collect_cleanup(st,3451944,1,ob,10624,oe,8192)==-1);\n"
-       "  uint8_t *pl=st+120; int64_t kreq[13]={2,0,8,4,4,256,512,2,0x10,0x20,0x30,0x40,0x50}; uint64_t ko[11]={0};\n"
-       "  assert(w8d_ep8_plan_key_init(pl,53800,(R)kreq,64,0,NULL,0)==0);\n"
-       "  assert(w8d_ep8_plan_key_init(pl,53800,(R)kreq,104,1,(W)ko,88)==1 && ko[0]==1 && ko[2]==0x50);\n"
-       "  int64_t bcfg[8]={0,1,8,4,8,8,4096,128}, breqs[20][3]={0};\n"
-       "  assert(w8d_ep8_plan_buf_reqs(pl,53800,(R)bcfg,64,(W)breqs,480)>=7);\n"
-       "  int64_t bcfg_ov[8]={1,1,8,4,(1LL<<61),8,4096,128};\n"
-       "  assert(w8d_ep8_plan_buf_reqs(pl,53800,(R)bcfg_ov,64,(W)breqs,480)==-1);\n"
-       "  int64_t cm=2, bat=1; memcpy(pl+48,&cm,8); memcpy(pl+56,&bat,8);\n"
-       "  uint64_t pctx[14]={0,0,8,1065353216u,16384,1024,16384,1024,0x1000,0x2000,0,0x3000,0x4000,0}, sptrs[28]={0};\n"
-       "  uint8_t pops[672]={0}; assert(w8d_ep8_build_proj_ops(pl,53800,(R)pctx,112,(R)sptrs,224,pops,672)==4);\n"
-       "  uint64_t pctx_ov[14]={0,1,8,1065353216u,(uint64_t)(1LL<<61),1024,16384,1024,0x1000,0x2000,0,0x3000,0x4000,0};\n"
-       "  int64_t bat0=0; memcpy(pl+56,&bat0,8); int32_t eo[3]={0,2,4}; memcpy(pl+384,eo,12);\n"
-       "  assert(w8d_ep8_build_proj_ops(pl,53800,(R)pctx_ov,112,(R)sptrs,224,pops,672)==-1);\n"
-       "  int64_t am[6]={2,0,256,0x1000,0x2000,0}; int32_t co[8]={2,3,0,2,2,1,0,2}; uint8_t aops[96]={0};\n"
-       "  assert(w8d_ep8_plan_a2av((R)am,48,(R)co,32,aops,96)==2);\n"
-       "  int64_t jreq[10]={5,4,1,2,512,256,16384,1024,16384,1024}; uint64_t job[6]={0}; char jn[160]={0};\n"
-       "  assert(w8d_ep8_plan_shard_load((R)jreq,80,(W)job,48,(W)jn,160)>0 && strcmp(jn,\"model.layers.5.mlp.experts.5.down_proj.weight\")==0);\n"
-       "  int64_t jreq_ov[10]={5,INT64_MAX-2,5,2,512,256,16384,1024,16384,1024};\n"
-       "  assert(w8d_ep8_plan_shard_load((R)jreq_ov,80,(W)job,48,(W)jn,160)==-1);\n"
-       "  uint8_t flat[256]; uint32_t sp[24]={0}; size_t fl=0; int64_t sv[11]={0};\n"
-       "  const char *es[]={\"0\",\"10\",\"3\",\"1\",\"4\",\"256\",\"512\",\"8\",\"2\",\"8\",\"1\"}; pack_str(es,11,flat,sp,&fl);\n"
-       "  assert(w8d_ep8_parse_moe_scalars(0,flat,(I)fl,(R)sp,88,(W)sv,88)==0 && sv[2]==3 && sv[7]==8 && sv[10]==1);\n"
-       "  uint64_t kp[8]={0x10,0x20,0x30,0x40,0x50,0x60,0x70,0}, kpl[16]={0}; int64_t ks[8]={4,256,512,8,2,1,4,0};\n"
-       "  for(int op=0;op<=12;++op) assert(w8d_ep8_plan_klaunch(op,(R)kp,64,(R)ks,64,(W)kpl,128)>=4);\n"
-       "  free(oe); free(ob); free(st);\n"
-       "  /* 8 w8d_s8_* leaves */\n"
-       "  int64_t sreq[20]={0}; const char *s1[]={\"SCALE8_ADD_INPLACE\",\"11\",\"22\",\"1024\"}; pack_str(s1,4,flat,sp,&fl); sreq[19]=6;\n"
-       "  assert(w8d_s8_parse_dispatch(flat,(I)fl,(R)sp,96,(W)sreq,160)==4 && sreq[11]==11 && sreq[12]==22 && sreq[4]==1024);\n"
-       "  uint8_t *ss=(uint8_t*)calloc(1,3488); assert(ss && w8d_s8_event_alloc_idx(ss,3488)==1);\n"
-       "  assert(w8d_s8_event_slot_update(ss,3488,1,1,0xBEEF)==0 && w8d_s8_event_alloc_idx(ss,3488)==2);\n"
-       "  assert(w8d_s8_event_slot_update(ss,3488,1,3,0xCAFE)==0 && w8d_s8_event_slot_update(ss,3488,1,2,0)==0xBEEF);\n"
-       "  uint8_t *ch=(uint8_t*)calloc(1,9800); uint64_t h1=77, h2=88, ohs[30]={0};\n"
-       "  memcpy(ch+8,&h1,8); memcpy(ch+32,&h2,8);\n"
-       "  assert(w8d_s8_chunk_collect_handles(ch,9800,0,(W)ohs,240)==1 && ohs[0]==88);\n"
-       "  assert(w8d_s8_chunk_collect_handles(ch,9800,1,(W)ohs,240)==1 && ohs[0]==77);\n"
-       "  int64_t ccfg[8]={0,4,1024,8,2,128,6,0}, asp[11][3]={0}; assert(w8d_s8_epn_chunk_plan((R)ccfg,64,(W)asp,264)==11);\n"
-       "  ccfg[0]=-1; assert(w8d_s8_epn_chunk_plan((R)ccfg,64,(W)asp,264)==-1); ccfg[0]=0;\n"
-       "  int64_t pst[12][6]={0}; assert(w8d_s8_epn_pipe_schedule(0,(W)pst,576)==3 && w8d_s8_epn_pipe_schedule(1,(W)pst,576)==6 && w8d_s8_epn_pipe_schedule(2,(W)pst,576)==12);\n"
-       "  int64_t rsl[16]={0x1000,16,64,64,0,1,1,1, 0x2000,16,64,64,0,1,1,2}, rpl[11]={0,1,256,16,0,0,7,0,0,0,0}, rop[20]={0};\n"
-       "  assert(w8d_s8_ring_plan(1,(R)rsl,128,(R)rpl,88,(W)rop,160)==1 && rop[0]==0x1000 && rop[1]==0x2000);\n"
-       "  /* R3 Item 3: negative tot_n, negative cnt, and invalid ndt fail closed in w8d_s8_ring_plan. */\n"
-       "  rpl[3]=-1; assert(w8d_s8_ring_plan(1,(R)rsl,128,(R)rpl,88,(W)rop,160)==-1); rpl[3]=16;\n"
-       "  rsl[1]=-4; assert(w8d_s8_ring_plan(1,(R)rsl,128,(R)rpl,88,(W)rop,160)==-1); rsl[1]=16;\n"
-       "  rpl[6]=-1; assert(w8d_s8_ring_plan(1,(R)rsl,128,(R)rpl,88,(W)rop,160)==-1); rpl[6]=7;\n"
-       "  uint64_t pt[4]={0x1,0x2,0x3,0x4}, pka[9]={0};\n"
-       "  for(int op=1;op<=4;++op) assert(w8d_s8_pack_ptx_kargs(op,(R)sreq,160,(R)pt,32,(R)rpl,88,(W)pka,72)>=3);\n"
-       "  free(ch); free(ss);\n"
-       "}\n"
-       "static void fill_hostile(uint8_t *p, size_t n, int mode, uint64_t *s){\n"
-       "  if(mode==0){ fill_rand(p, n, s); return; }\n"
-       "  static const uint64_t pat[6]={0ULL, ~0ULL, 0x8000000000000000ULL, 0x7FFFFFFFFFFFFFFFULL, 0x8000000080000000ULL, 0x7FFFFFFF7FFFFFFFULL};\n"
-       "  uint64_t v = pat[(mode-1)%6];\n"
-       "  for(size_t i=0;i+8<=n;i+=8) memcpy(p+i,&v,8);\n"
-       "}\n"
-       "static void test_hostile_fuzz(void){\n"
-       "  uint64_t seed=0x8D20261223ULL;\n"
-       "  uint8_t *big=(uint8_t*)malloc(103512), *out=(uint8_t*)malloc(25600), *aux=(uint8_t*)malloc(16384), *aux2=(uint8_t*)malloc(16384);\n"
-       "  uint8_t *epst=(uint8_t*)calloc(1,3451944);\n"
-       "  assert(big && out && aux && aux2 && epst);\n"
-       "  for(int it=0; it<256; ++it){\n"
-       "    int full = (it & 1), hm = (it >> 1) % 7;\n"
-       "    fill_hostile(aux, full?16384:512, hm, &seed); fill_hostile(aux2, full?16384:512, (hm+2)%7, &seed);\n"
-       "    fill_hostile(out, full?25600:512, (hm+1)%7, &seed); fill_hostile(big, full?53800:4096, (hm+3)%7, &seed);\n"
-       "    if(full) fill_hostile(big+53800, 103512-53800, hm, &seed);\n"
-       "    if(full && it<32) fill_hostile(epst, 3451944, (it==1)?2:((it==3)?3:((it==5)?4:((it==7)?0:hm))), &seed);\n"
-       "    else fill_hostile(epst, 512, (hm+4)%7, &seed);\n"
-       "    I a=(I)rng(&seed), b=(I)rng(&seed), c=(I)rng(&seed), d=(I)rng(&seed);\n"
-       "    I slen=full?4096:(I)(rng(&seed)%64)-4, flen=full?4096:(I)(rng(&seed)%256)-4, olen=full?25600:(I)(rng(&seed)%512)-4;\n"
-       "    (void)w8d_p2p_parse_dispatch(aux,flen,aux2,slen,out,full?96:olen);\n"
-       "    (void)w8d_p2p_poll_step(full?(rng(&seed)&1?600:0):a,b,c,d,(I)(rng(&seed)%2));\n"
-       "    (void)w8d_p2p_clear_cuda_syms(out,full?728:olen);\n"
-       "    (void)w8d_p2p_clear_last_stream(out,full?25600:olen,a,b);\n"
-       "    (void)w8d_p2p_order_before_graph(out,full?25600:olen,a,b,aux,full?384:slen);\n"
-       "    (void)w8d_p2p_ar_collect_teardown(out,full?1600:olen,full?(it&2)>>1:a,aux,full?128:slen);\n"
-       "    (void)w8d_p2p_unload_collect(out,full?728:olen,aux,full?288:slen);\n"
-       "    (void)w8d_p2p_ar_commit_group(out,full?1600:olen,aux,full?64:slen,aux2,full?64:slen);\n"
-       "    (void)w8d_p2p_ar_pack_params(out,full?1600:olen,aux,full?48:slen,aux2,full?64:slen,big,full?168:256);\n"
-       "    (void)w8d_p2p_ar_stream_plan(out,full?1600:olen,aux,full?128:slen,big,full?32:64);\n"
-       "    (void)w8d_p2p_comm_collect_free(out,full?1600:olen,full?(it>>1)&1:a,aux,full?128:slen);\n"
-       "    (void)w8d_p2p_comm_sync_plan(out,full?25600:olen,a,b,full?(it>>1)&1:c,aux,full?3072:slen);\n"
-       "    (void)w8d_p2p_build_a2a_ops(aux,full?64:slen,aux2,full?8192:slen,out,full?10300:olen);\n"
-       "    (void)w8d_p2p_split_init_group(out,full?1600:olen,out+1600,full?1600:slen,aux,full?56:slen);\n"
-       "    (void)w8d_p2p_fmt_info((I)(rng(&seed)%4),aux,full?64:slen,aux2,flen,out,full?256:olen);\n"
-       "    (void)w8d_p2p_comm_slot_ctrl(out,full?1600:olen,full?(I)(rng(&seed)%8):a,(I)(rng(&seed)%5));\n"
-       "    (void)w8d_l3_collect_close(big,full?103512:olen,out,full?18848:slen);\n"
-       "    (void)w8d_l3_plan_buffers(big,full?103512:olen,aux,full?104:slen,out,full?1040:olen);\n"
-       "    (void)w8d_l3_build_split_items(big,full?103512:olen,aux,full?40:slen,out,full?400:olen);\n"
-       "    (void)w8d_l3_apply_l3_plan(big,full?103512:olen,aux,full?400:slen,aux2,full?96:slen);\n"
-       "    (void)w8d_l3_weight_table(big,full?103512:olen,aux,full?104:slen,out,full?344:olen);\n"
-       "    (void)w8d_l3_hf_tensor_name((I)(rng(&seed)%3),full?(I)(rng(&seed)%80):a,full?(I)(rng(&seed)%7):b,out,full?128:olen);\n"
-       "    (void)w8d_l3_hf_chunk_step(aux,full?96:slen,full?(I)(rng(&seed)%256):a,out,full?64:olen);\n"
-       "    (void)w8d_l3_init_model_fields(big,full?103512:olen,aux,full?56:slen,aux2,full?64:slen);\n"
-       "    (void)w8d_l3_compute_plan(big,full?103512:olen,full?(I)(rng(&seed)%80):a,full?(it>>1)&1:b,out,full?640:olen);\n"
-       "    (void)w8d_l3_step_epilogue_plan(big,full?103512:olen,full?(I)(rng(&seed)%4):a,out,full?88:olen);\n"
-       "    (void)w8d_l3_linear_w4t_plan(full?(I)(rng(&seed)%64)+1:a,b,c,d,out,full?336:olen);\n"
-       "    (void)w8d_l3_agree_and_graph_plan(big,full?103512:olen,aux,full?64:slen,out,full?48:olen);\n"
-       "    (void)w8d_l3_dispatch_check(full?((I)(rng(&seed)%13)+1)|((I)(rng(&seed)%8)<<16):a,b,big,full?103512:olen,aux,full?16:slen,aux2,full?16:flen,out,full?32:olen);\n"
-       "    (void)w8d_l3_fmt_run_reply((I)(rng(&seed)%2),aux,full?40:slen,aux2,full?256:flen,out,full?256:olen);\n"
-       "    (void)w8d_l3_init_signature(big,full?103512:olen,a,full?(I)(rng(&seed)%9):b,c,aux,full?64:flen);\n"
-       "    (void)w8d_l3_norm_check(aux,full?64:slen,out,full?16:olen);\n"
-       "    (void)w8d_ep8_collect_cleanup(epst,(full&&it<32)?3451944:olen,full?(((it>>1)&3)==0?0:(((it>>1)&3)==1?2:(((it>>1)&3)==2?3:4))):a,out,full?10624:slen,aux,full?8192:slen);\n"
-       "    (void)w8d_ep8_plan_buf_reqs(big,full?53800:olen,aux,full?104:slen,out,full?480:olen);\n"
-       "    (void)w8d_ep8_build_proj_ops(big,full?53800:olen,aux,full?112:slen,aux2,full?224:slen,out,full?672:olen);\n"
-       "    (void)w8d_ep8_plan_a2av(aux,full?48:slen,aux2,full?256:flen,out,full?768:olen);\n"
-       "    (void)w8d_ep8_plan_shard_load(aux,full?80:slen,out,full?48:olen,aux2,full?160:flen);\n"
-       "    (void)w8d_ep8_plan_key_init(big,full?53800:olen,aux,full?104:slen,(I)(rng(&seed)%2),out,full?88:olen);\n"
-       "    (void)w8d_ep8_parse_moe_scalars((I)(rng(&seed)%2),aux,flen,aux2,full?88:slen,out,full?88:olen);\n"
-       "    (void)w8d_ep8_plan_klaunch((I)(rng(&seed)%13),aux,full?64:slen,aux2,full?64:flen,out,full?128:olen);\n"
-       "    (void)w8d_s8_parse_dispatch(aux,flen,aux2,full?160:slen,out,full?160:olen);\n"
-       "    (void)w8d_s8_event_alloc_idx(out,full?3488:olen);\n"
-       "    (void)w8d_s8_event_slot_update(out,full?3488:olen,full?(I)(rng(&seed)%63)+1:a,(I)(rng(&seed)%3)+1,b);\n"
-       "    (void)w8d_s8_chunk_collect_handles(big,full?9800:olen,full?(it>>1)&1:a,aux,full?240:slen);\n"
-       "    (void)w8d_s8_epn_chunk_plan(aux,full?64:slen,out,full?264:olen);\n"
-       "    (void)w8d_s8_epn_pipe_schedule((I)(rng(&seed)%3),out,full?576:olen);\n"
-       "    (void)w8d_s8_ring_plan(full?(I)(rng(&seed)%4)+1:(I)(rng(&seed)%6),aux,full?512:slen,aux2,full?88:flen,out,full?160:olen);\n"
-       "    (void)w8d_s8_pack_ptx_kargs(full?(I)(rng(&seed)%4)+1:(I)(rng(&seed)%6),aux,full?160:slen,aux2,full?32:slen,big,full?88:flen,out,full?72:olen);\n"
-       "  }\n"
-       "  free(epst); free(aux2); free(aux); free(out); free(big);\n"
-       "}\n"
-       "int main(void){ test_p2p_parity(); test_l3_parity(); test_ep8_s8_parity(); test_hostile_fuzz(); printf(\"W8D_ABI_FUZZ_OK\\n\"); return 0; }\n"))
-
-;; Real production C-wrapper differential regression suite (C1, C2, C3, M1, H1, H2, H3, Item 8).
 (def- c-wrapper-diff-part1 () -> str
   (cat "#define main alien_ml_rt_orig_main\n#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n#include <assert.h>\n"
        "static RtState *g_cap_st = NULL; static int g_cap_seen = 0; static bool g_cap_batch_inv = false; static uint64_t g_cap_sig = 0;\n"
@@ -1254,51 +945,35 @@
 ;; Gate 3: runs C-ABI parity + hostile fuzz AND real C-wrapper differential tests under Clang UBSan + Valgrind Memcheck,
 ;; plus links standalone plain-C alien_ml_rt.o for Gate 4.
 (def- gate3-abi-fuzz-and-build-cpu! ((cc str) (dir str) (w8d-a str) (rt-o2 str) (other-objs (list str)) (w2-defs (list str))) -> str (!io !fs !fs-ro !exec)
-  (let* ((csrc (sh/path-join dir "w8d_abi_fuzz.c"))
-         (_w1 (write-file csrc (cat (c-harness-part1) (c-harness-part2) (c-harness-part3))))
+  (let* ((leaf-bin (driver/build! cc dir "w8d_leaf_driver" (list w8d-a)))
          (wsrc (sh/path-join dir "w8d_cwrap_diff.c"))
-         (_w2 (write-file wsrc (cat (c-wrapper-diff-part1) (c-wrapper-diff-part2) (c-wrapper-diff-part3))))
+         (_w (write-file wsrc (cat (c-wrapper-diff-part1) (c-wrapper-diff-part2) (c-wrapper-diff-part3))))
          (clang (sh/which "clang"))
          (ub-cc (if (not (null clang)) (str clang) cc))
-         (ub-bin (sh/path-join dir "w8d_ubsan"))
          (cw-ub-bin (sh/path-join dir "w8d_cwrap_ubsan"))
          (vg (sh/which "valgrind"))
-         (vg-bin (sh/path-join dir "w8d_vg"))
          (cw-vg-bin (sh/path-join dir "w8d_cwrap_vg"))
          (rt-bin (sh/path-join dir "alien_ml_rt_w8d_cpu"))
          (dstr (string-join w2-defs " "))
          (ostr (string-join other-objs " "))
-         ;; Build all 5 Gate 3/4 binaries in parallel to cut wall time by ~4x.
-         (bcmd (cat "\"$1\" -std=c11 -O2 -g -Wall -Wextra -Werror -fsanitize=undefined -fsanitize-trap=undefined \"$3\" \"$5\" -o \"$6\" & p1=$!; "
-                    "\"$1\" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fsanitize-trap=undefined -I. -Iext/ml " dstr " \"$4\" " ostr " \"$5\" -o \"$7\" -pthread -ldl -lm & p2=$!; "
-                    "\"$2\" -std=c11 -O2 -g -Wall -Wextra -Werror \"$3\" \"$5\" -o \"$8\" & p3=$!; "
-                    "\"$2\" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -I. -Iext/ml " dstr " \"$4\" " ostr " \"$5\" -o \"$9\" -pthread -ldl -lm & p4=$!; "
-                    "\"$2\" \"${10}\" " ostr " \"$5\" -o \"${11}\" -pthread -ldl -lm & p5=$!; "
-                    "rc=0; wait $p1 || rc=1; wait $p2 || rc=1; wait $p3 || rc=1; wait $p4 || rc=1; wait $p5 || rc=1; exit $rc"))
-         (rbld (sh/exec-cmd (list "/bin/sh" "-c" bcmd "sh" ub-cc cc csrc wsrc w8d-a ub-bin cw-ub-bin vg-bin cw-vg-bin rt-o2 rt-bin) ""))
-         (_cb (check! (cat "Gate 3 parallel C-ABI + C-wrapper build failed: " (at rbld 2)) (fx= (at rbld 0) 0)))
-         (rr1 (sh/exec-cmd (list ub-bin) ""))
-         (_r1 (check! (cat "Clang UBSan ABI run failed: " (at rr1 1) (at rr1 2))
-                      (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "W8D_ABI_FUZZ_OK"))))
-         (rw1 (sh/exec-cmd (list cw-ub-bin) ""))
-         (_rw1 (check! (cat "Clang UBSan C-wrapper diff run failed: " (at rw1 1) (at rw1 2))
-                       (and (fx= (at rw1 0) 0) (s/contains (at rw1 1) "W8D_CWRAP_DIFF_OK")))))
+         (build-cmd
+           (cat "\"$1\" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fsanitize-trap=undefined -I. -Iext/ml " dstr " \"$3\" " ostr " \"$4\" -o \"$5\" -pthread -ldl -lm & p1=$!; "
+                "\"$2\" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -I. -Iext/ml " dstr " \"$3\" " ostr " \"$4\" -o \"$6\" -pthread -ldl -lm & p2=$!; "
+                "\"$2\" \"$7\" " ostr " \"$4\" -o \"$8\" -pthread -ldl -lm & p3=$!; "
+                "rc=0; wait $p1 || rc=1; wait $p2 || rc=1; wait $p3 || rc=1; exit $rc"))
+         (build (sh/exec-cmd (list "/bin/sh" "-c" build-cmd "sh" ub-cc cc wsrc w8d-a cw-ub-bin cw-vg-bin rt-o2 rt-bin) ""))
+         (_build (check! (cat "Gate 3 C-wrapper and CPU daemon builds failed: " (at build 2)) (fx= (at build 0) 0))))
+    (driver/run! (list leaf-bin) "W8D_ABI_FUZZ_OK")
+    (driver/run! (list cw-ub-bin) "W8D_CWRAP_DIFF_OK")
     (if (not (null vg))
-      (let ((rvg1 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                     "--errors-for-leak-kinds=all" "-q" vg-bin) ""))
-            (rvg2 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                     "--errors-for-leak-kinds=all" "-q" cw-vg-bin) "")))
-        (check! (cat "Valgrind Memcheck ABI failed: " (at rvg1 2))
-                (and (fx= (at rvg1 0) 0) (s/contains (at rvg1 1) "W8D_ABI_FUZZ_OK")))
-        (check! (cat "Valgrind Memcheck C-wrapper diff failed: " (at rvg2 2))
-                (and (fx= (at rvg2 0) 0) (s/contains (at rvg2 1) "W8D_CWRAP_DIFF_OK"))))
-      (let ((rr2 (sh/exec-cmd (list vg-bin) ""))
-            (rw2 (sh/exec-cmd (list cw-vg-bin) "")))
-        (check! (cat "plain C-ABI run failed: " (at rr2 2))
-                (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "W8D_ABI_FUZZ_OK")))
-        (check! (cat "plain C-wrapper diff run failed: " (at rw2 2))
-                (and (fx= (at rw2 0) 0) (s/contains (at rw2 1) "W8D_CWRAP_DIFF_OK")))))
-    (print "[PASS] Gate 3: 48/48 w8d_* C-ABI parity + overflow guards + 256-iter hostile fuzz + real C-wrapper diff suite (C1/C2/C3/M1/H1/H3) clean under Clang UBSan + Valgrind Memcheck")
+      (progn
+        (driver/memcheck! (str vg) leaf-bin "W8D_ABI_FUZZ_OK")
+        (driver/memcheck! (str vg) cw-vg-bin "W8D_CWRAP_DIFF_OK")
+        (print "[PASS] Gate 3: native direct and wrapper drivers clean under Valgrind Memcheck"))
+      (progn
+        (print "[SKIP] Gate 3 Valgrind: valgrind not found")
+        (driver/run! (list cw-vg-bin) "W8D_CWRAP_DIFF_OK")))
+    (print "[PASS] Gate 3: 48/48 direct C-ABI parity, overflow guards, 256 hostile iterations and C-wrapper differential (Clang UBSan on C wrapper)")
     rt-bin))
 
 ;; Gate 4: standalone --backend cpu READY + live CPU tensor op & W8D dispatch checks.
