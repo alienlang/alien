@@ -441,11 +441,56 @@
                           (code-of (qr/qry-exec-agg snap sid 1 (qr/AccPk 99) all (list (qr/AggMin c)) budget)))))))
     (and (equal (codes 4) (list 0 0 0 0 0 0)) (equal (codes 5) (list 3 3 3 3 3 3)))))
 
+;; A changed handle with the same LSN is stale; its matching ticket returns the exact page.
+(def- handle-fence-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (other (qr/make-snapid 100 1)) (big (generous)))
+    (and
+      (with-ok ((r (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil
+                              (qr/PageOffset sid 2 2) big)))
+        (and (pks-are r (list 3 4)) (qr/qryresult-has-more r)
+             (fx= (qr/qryresult-next-pk r) 4)))
+      (code-is (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil
+                            (qr/PageOffset other 2 2) big) 6))))
+
+;; Exactly 256 projections preserve repeated cells; the next cell is a bad plan.
+(def- projection-edge-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)))
+    (and
+      (with-ok ((r (unpaged snap sid 1 (qr/AccPk 1) (qr/QPredTrue) (copies 256 0 nil) big)))
+        (and (pks-are r (list 1))
+             (equal (dbt/dbrow-vals (car (qr/qryresult-rows r)))
+                    (vec-make 256 (dbt/DbInt 1)))))
+      (code-is (unpaged snap sid 1 (qr/AccPk 1) (qr/QPredTrue) (copies 257 0 nil) big) 3))))
+
+;; An empty numeric aggregate is NULL, not zero; a populated control is exactly ten.
+(def- empty-sum-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)) (empty (items-snap nil))
+        (ops (list (qr/AggSumInt 2))))
+    (and (not (null empty))
+         (with-ok ((r (scan-agg snap sid 1 (qr/QPredEq 0 (dbt/DbInt 1)) ops big)))
+           (equal (qr/aggresult-values r) (list (dbt/DbInt 10))))
+         (with-ok ((r (scan-agg empty sid 1 (qr/QPredTrue) ops big)))
+           (equal (qr/aggresult-values r) (list (dbt/DbNull)))))))
+
+;; The signed minimum is a valid sum, but adding negative one reports numeric-range.
+(def- negative-sum-edge-p () -> bool
+  (let* ((lo (dbt/DB-I61-MIN))
+         (snap (items-snap (list (item 1 "edge" lo 0.0 nil) (item 2 "edge" -1 0.0 nil))))
+         (sid (qr/make-snapid 99 1)) (big (generous)) (ops (list (qr/AggSumInt 2))))
+    (and (not (null snap))
+         (with-ok ((r (scan-agg snap sid 1 (qr/QPredEq 0 (dbt/DbInt 1)) ops big)))
+           (equal (qr/aggresult-values r) (list (dbt/DbInt lo))))
+         (code-is (scan-agg snap sid 1 (qr/QPredTrue) ops big) 4))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
     (cond
       ((null snap) 99)
+      ((not (handle-fence-p snap)) 8)
+      ((not (projection-edge-p snap)) 9)
+      ((not (empty-sum-p snap)) 10)
+      ((not (negative-sum-edge-p)) 11)
       ((not (g-budget-before-table snap)) 6)
       ((not (g-column-bound snap)) 7)
       ((not (g-access-3vl-and-budgets snap)) 1)

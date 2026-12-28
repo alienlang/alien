@@ -88,8 +88,18 @@
          (same (merge-page xs (list o) 1) (list o) (list o))
          (equal (h/hybridpage-hits p) (list (hit "1" 1) (hit "2" 2) (hit "3" 3))))))
 
+;; A case-only edit is a different query; the unchanged ticket renders and hydrates exactly.
+(def- case-ticket () -> bool
+  (let ((row (hit "x" 1)) (other (h/make-hybridquery 7 "Fir" "notes" 0)))
+    (and
+      (let ((good (merge-page nil (list row) 1)))
+        (and (not (null good)) (same good (list row) (list row))
+             (null (h/hybridpage-overflow good))))
+      (not (h/hybrid-current-p (query) other))
+      (null (h/hybrid-merge (query) other nil (list row) 1)))))
+
 ;; Pure suite entry used by the native and wasm32 directory runners.
 (def main () -> i64
   (cond ((not (tickets)) 1) ((not (precedence)) 2) ((not (shadow)) 3)
         ((not (typed-rows)) 4) ((not (stress)) 5) ((not (truthy)) 6)
-        ((not (protected)) 7) ((not (overflow)) 8) (t 0)))
+        ((not (protected)) 7) ((not (overflow)) 8) ((not (case-ticket)) 9) (t 0)))
