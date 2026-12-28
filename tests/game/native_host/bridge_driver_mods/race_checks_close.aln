@@ -1,0 +1,46 @@
+;;; tests/game/native_host/bridge_driver_mods/race_checks_close.aln -- Close waits for the call mutex and races renders.
+
+(module bridge_driver_mods.race_checks_close
+  (export check-close-waits races)
+  (import nh_trace :as nt)
+  (import bridge_driver_mods.core :only (sentinel cap must must-be job open-queue open-game w-live w-join))
+  (import bridge_driver_mods.hooks :only (arm! disarm!))
+  (import bridge_driver_mods.callers :only (closer start! start-callers join-callers))
+  (import bridge_driver_mods.race_checks_waits :only (await-callers))
+  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+  (extern-c b-render "ag_bridge_render" ((q c-ptr) (p c-ptr) (n i32)) -> i32)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c m-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c m-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c t-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+
+  ;; close waits for the call mutex before it touches the queue.
+  (def check-close-waits () -> i64 !ffi
+    (let* ((q (open-queue)) (_ (must (not (= q 0)) "open")) (mu (ffi-read-ptr q 0)) (j (job 0)))
+      (must (fx= (m-lock mu) 0) "lock")
+      (start! 0 q 0 0 (ffi-callback closer ((j c-ptr)) -> c-ptr))
+      (c-usleep 100000)
+      (must-be "close does not wait" (list (ffi-atomic-load-acq-u32 j 32) (ffi-atomic-load-acq-u32 q 100)) (list 0 0))
+      (must (and (fx= (m-unlock mu) 0) (fx= (t-join (ffi-read-u64 j 0) 0) 0)) "join")
+      (must-be "close" (list (ffi-read-i32 j 36)) (list 0))))
+
+  ;; Close while n renders are inside the bridge. With hold, all of them queue on the call mutex first.
+  ;; With bad-join, the first close cannot join the worker, so it must return -1 and keep the queue.
+  (def- close-race ((n i64) (hold bool) (bad-join bool)) -> i64 !ffi
+    (let* ((q (open-game (sentinel))) (mu (ffi-read-ptr q 0)))
+      (if hold (must (fx= (m-lock mu) 0) "lock") 0)
+      (start-callers 0 n q 1)
+      (await-callers q n)
+      (if hold (must (fx= (m-unlock mu) 0) "unlock") 0)
+      (if bad-join
+        (progn
+          (nt/nh-set! (w-join) 1) (arm! 0)
+          (must-be "close after a failed join" (list (b-close q) (nt/nh-get (w-join)) (nt/nh-get (w-live))) (list -1 0 0))
+          (join-callers 0 n 1 t)
+          (must-be "stopped queue" (list (b-render q (ffi-read-ptr (job 0) 16) (cap)) (b-close q) (nt/nh-get (w-live))) (list -3 0 -9))
+          (disarm!))
+        (progn (must-be "close" (list (b-close q)) (list 0)) (join-callers 0 n 1 t)))))
+
+  ;; Run i races with n callers, every other one with hold.
+  (def races ((i i64) (n i64) (bad-join bool)) -> i64 !ffi
+    (if (fx= i 0) 0 (progn (close-race n (fx= (fxand i 1) 1) bad-join) (races (fx- i 1) n bad-join)))))

@@ -2,121 +2,29 @@
 
 (module bridge_driver_mods.race_checks
   (export check-failed-starts check-close-waits races check-failed-join check-worker-exit worker-exit-races)
-  (import nh_trace :as nt)
-  (import bridge_driver_mods.core :only (sentinel trap-dt cap must must-be in-p job open-queue open-game w-fail w-live w-sizes w-join w-done))
-  (import bridge_driver_mods.hooks :only (arm! disarm!))
-  (import bridge_driver_mods.callers :only (caller closer start! start-callers join-callers))
-  (extern-c b-init "ag_bridge_init" ((q c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
-  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
-  (extern-c b-step "ag_bridge_step" ((q c-ptr) (p c-ptr) (n i32) (dt i32)) -> i32)
-  (extern-c b-render "ag_bridge_render" ((q c-ptr) (p c-ptr) (n i32)) -> i32)
-  (extern-c c-usleep "usleep" ((us u32)) -> i32)
-  (extern-c c-yield "sched_yield" () -> i32)
-  (extern-c m-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
-  (extern-c m-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
-  (extern-c m-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
-  (extern-c t-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+  (import bridge_driver_mods.race_checks_starts :as starts)
+  (import bridge_driver_mods.race_checks_close :as close)
+  (import bridge_driver_mods.race_checks_join :as join)
+  (import bridge_driver_mods.race_checks_exit :as exit)
 
   ;; Fail each step of a start: it allocates the queue, makes four objects in two calls each and creates the thread.
-  (def check-failed-starts ((step i64)) -> i64 !ffi
-    (arm! step)
-    (let ((q (open-queue)))
-      (disarm!)
-      (let ((left (nt/nh-get (w-fail))) (live (nt/nh-get (w-live))))
-        (if (fx= step 11)
-          (progn
-            (must (not (= q 0)) "open")
-            (must-be "started" (list left live (nt/nh-get (w-sizes)) (b-close q)) (list 1 9 128128136136 0)))
-          (progn
-            (must (= q 0) "open after a failed step")
-            (must-be "failed start" (list step left live) (list step 0 0))
-            (check-failed-starts (fx+ step 1)))))))
+  (def check-failed-starts ((step i64)) -> i64 !ffi (starts/check-failed-starts step))
 
   ;; close waits for the call mutex before it touches the queue.
-  (def check-close-waits () -> i64 !ffi
-    (let* ((q (open-queue)) (_ (must (not (= q 0)) "open")) (mu (ffi-read-ptr q 0)) (j (job 0)))
-      (must (fx= (m-lock mu) 0) "lock")
-      (start! 0 q 0 0 (ffi-callback closer ((j c-ptr)) -> c-ptr))
-      (c-usleep 100000)
-      (must-be "close does not wait" (list (ffi-atomic-load-acq-u32 j 32) (ffi-atomic-load-acq-u32 q 100)) (list 0 0))
-      (must (and (fx= (m-unlock mu) 0) (fx= (t-join (ffi-read-u64 j 0) 0) 0)) "join")
-      (must-be "close" (list (ffi-read-i32 j 36)) (list 0))))
-
-  ;; Wait until each of n callers is inside the bridge or done. Read done first: a call that left can then not count twice.
-  (def- await-callers ((q int) (n i64)) -> i64 !ffi
-    (let ((done (ffi-atomic-load-acq-u32 (nt/nh-ctx) (fx* 8 (w-done)))))
-      (if (fx= (fx+ done (ffi-atomic-load-acq-u32 q 104)) n) 0 (progn (c-yield) (await-callers q n)))))
-
-  ;; Close while n renders are inside the bridge. With hold, all of them queue on the call mutex first.
-  ;; With bad-join, the first close cannot join the worker, so it must return -1 and keep the queue.
-  (def- close-race ((n i64) (hold bool) (bad-join bool)) -> i64 !ffi
-    (let* ((q (open-game (sentinel))) (mu (ffi-read-ptr q 0)))
-      (if hold (must (fx= (m-lock mu) 0) "lock") 0)
-      (start-callers 0 n q 1)
-      (await-callers q n)
-      (if hold (must (fx= (m-unlock mu) 0) "unlock") 0)
-      (if bad-join
-        (progn
-          (nt/nh-set! (w-join) 1) (arm! 0)
-          (must-be "close after a failed join" (list (b-close q) (nt/nh-get (w-join)) (nt/nh-get (w-live))) (list -1 0 0))
-          (join-callers 0 n 1 t)
-          (must-be "stopped queue" (list (b-render q (ffi-read-ptr (job 0) 16) (cap)) (b-close q) (nt/nh-get (w-live))) (list -3 0 -9))
-          (disarm!))
-        (progn (must-be "close" (list (b-close q)) (list 0)) (join-callers 0 n 1 t)))))
+  (def check-close-waits () -> i64 !ffi (close/check-close-waits))
 
   ;; Run i races with n callers, every other one with hold.
-  (def races ((i i64) (n i64) (bad-join bool)) -> i64 !ffi
-    (if (fx= i 0) 0 (progn (close-race n (fx= (fxand i 1) 1) bad-join) (races (fx- i 1) n bad-join))))
-
-  ;; Wait until another thread holds mu. A trylock that succeeds is released at once.
-  (def- await-held ((mu int)) -> i64 !ffi
-    (if (fx= (m-trylock mu) 0) (progn (m-unlock mu) (c-yield) (await-held mu)) 0))
-
-  ;; Join callers i..n-1. Every one of them was refused with -3.
-  (def- join-refused ((i i64) (n i64)) -> i64 !ffi
-    (if (fx= i n) 0
-      (let ((j (job i)))
-        (must (fx= (t-join (ffi-read-u64 j 0) 0) 0) "pthread_join")
-        (must-be (cat "queued caller " (str i)) (list (ffi-read-i32 j 32) (ffi-read-i32 j 36)) (list 0 -3))
-        (join-refused (fx+ i 1) n))))
+  (def races ((i i64) (n i64) (bad-join bool)) -> i64 !ffi (close/races i n bad-join))
 
   ;; Hold the queue mutex so close takes the call mutex and stops there, then queue four renders behind it.
   ;; The join inside close fails, so close returns -1 without freeing or destroying anything, all four renders
   ;; return -3, and a retried close succeeds.
-  (def check-failed-join () -> i64 !ffi
-    (let* ((q (open-game (sentinel))) (mu (ffi-read-ptr q 8)) (j (job 7)))
-      (must (fx= (m-lock mu) 0) "lock")
-      (start! 7 q 0 0 (ffi-callback closer ((j c-ptr)) -> c-ptr))
-      (await-held (ffi-read-ptr q 0))
-      (start-callers 0 4 q 1)
-      (await-callers q 4)
-      (nt/nh-set! (w-join) 1) (arm! 0)
-      (must (fx= (m-unlock mu) 0) "unlock")
-      (must (fx= (t-join (ffi-read-u64 j 0) 0) 0) "pthread_join")
-      (must-be "close after a failed join" (list (ffi-read-i32 j 36) (nt/nh-get (w-join)) (nt/nh-get (w-live))) (list -1 0 0))
-      (join-refused 0 4)
-      (must-be "retried close" (list (b-render q (ffi-read-ptr (job 0) 16) (cap)) (b-close q) (nt/nh-get (w-live))) (list -3 0 -9))
-      (disarm!)))
+  (def check-failed-join () -> i64 !ffi (join/check-failed-join))
 
   ;; An error ends the worker while its caller waits in await-reply. The deferred stopped wakes that caller with
   ;; -3 and leaves the state at 4. Later calls return -3 too, and close frees the queue.
-  (def check-worker-exit () -> i64 !ffi
-    (let ((q (open-game (sentinel))) (in (in-p)))
-      (must-be "worker exit"
-        (list (b-step q in 64 16667) (b-step q in 64 (trap-dt)) (b-step q in 64 16667) (b-init q (sentinel) 360 640)
-              (b-render q (ffi-read-ptr (job 0) 16) (cap)) (ffi-read-i32 q 40) (b-close q))
-        (list 0 -3 -3 -3 -3 4 0))))
+  (def check-worker-exit () -> i64 !ffi (exit/check-worker-exit))
 
   ;; The worker ends while four renders and the failing step are inside the bridge.
-  (def worker-exit-races ((i i64)) -> i64 !ffi
-    (if (fx= i 0) 0
-      (let* ((q (open-game (sentinel))) (mu (ffi-read-ptr q 0)))
-        (must (fx= (m-lock mu) 0) "lock")
-        (start-callers 0 4 q 1)
-        (start! 4 q 1 (trap-dt) (ffi-callback caller ((j c-ptr)) -> c-ptr))
-        (await-callers q 5)
-        (must (fx= (m-unlock mu) 0) "unlock")
-        (join-callers 0 5 1 t)
-        (must-be "close" (list (b-close q)) (list 0))
-        (worker-exit-races (fx- i 1)))))
+  (def worker-exit-races ((i i64)) -> i64 !ffi (exit/worker-exit-races i))
 )

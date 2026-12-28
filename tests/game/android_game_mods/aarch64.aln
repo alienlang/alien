@@ -1,0 +1,34 @@
+;;; tests/game/android_game_mods/aarch64.aln -- Static AArch64 programs under QEMU for test_android_game.aln.
+
+(module android_game_mods.aarch64
+  (export check-aarch64)
+  (import sh :as sh)
+  (import str :as s)
+  (import android_game_mods.compile_mocks :only (compile-mocks))
+  (import android_game_mods.link_and_run :only (link-mocks run-mocks))
+
+  ;; True when the cross compiler can find its static target libc. GCC echoes the bare name when it cannot,
+  ;; and a compiler without a sysroot can still compile, so presence on PATH is not enough.
+  (def- cross-libc? ((cc str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list cc "-print-file-name=libc.a") "")))
+      (and (fx= (at r 0) 0) (not (equal (s/trim (at r 1)) "libc.a")))))
+
+  ;; On an x86-64 host, repeat the lifecycle and GLES3 drivers as static AArch64 programs under qemu, plain
+  ;; and on the tagged heap, where the emulator ignores the top byte itself. AARCH64_CC names the compiler
+  ;; when aarch64-linux-gnu-gcc is not the one to use.
+  (def check-aarch64 ((wd str) (arch str)) -> i64 (!io !fs !exec !try)
+    (if (not (equal arch "x86-64"))
+      0
+      (let ((cc (or (sh/getenv "AARCH64_CC") (sh/which "aarch64-linux-gnu-gcc") ""))
+            (qemu (or (sh/find-qemu-aarch64) "")))
+        (if (or (equal cc "") (equal qemu "") (not (cross-libc? cc)))
+          (progn (print "[SKIP] Android AArch64 QEMU run: qemu-aarch64 or a static aarch64-linux-gnu-gcc link not available") 0)
+          (let* ((d (sh/path-join wd "aarch64")) (bridge (sh/path-join d "bridge.o")))
+            (sh/mkdir-p d)
+            (compile-mocks d "aarch64")
+            (run-mocks (list qemu) (link-mocks cc d bridge "mocks" (list "-static") nil) "test_android_jni_lifecycle" nil)
+            (run-mocks (list qemu) (link-mocks cc d bridge "tagged" (list "-static") "aarch64")
+                       "test_android_jni_lifecycle"
+                       (list "[PASS] test_android_jni_lifecycle heap failures:" "[PASS] android_tagged_heap:"))
+            (print "[PASS] Android AArch64 QEMU: lifecycle, GLES3 and tagged-heap programs")
+            0))))))

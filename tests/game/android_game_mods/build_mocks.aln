@@ -1,0 +1,36 @@
+;;; tests/game/android_game_mods/build_mocks.aln -- Order of the runs and planted faults of test_android_game.aln.
+
+(module android_game_mods.build_mocks
+  (export build-mocks)
+  (import san_probe :as sp)
+  (import sh :as sh)
+  (import android_game_mods.aarch64 :only (check-aarch64))
+  (import android_game_mods.compile_mocks :only (compile-mocks))
+  (import android_game_mods.fault_checks :only (check-asan check-fault check-gl-setup-faults check-guard-faults check-tagged-handles))
+  (import android_game_mods.link_and_run :only (link-mocks run-mocks))
+  (import android_game_mods.native_game :only (check-native-game))
+
+  ;; Run the drivers, their planted faults, the real game, the tagged heap and the other architecture.
+  (def build-mocks ((cc str) (wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((target (cat arch "-linux"))
+           (src "ext/game/android/jni/alien_game_jni.aln")
+           (bridge (sh/path-join wd "bridge.o")))
+      (compile-mocks wd arch)
+      (run-mocks nil (link-mocks cc wd bridge "mocks" nil nil) "test_android_jni_lifecycle" nil)
+      ;; The tagged programs run before the planted faults, because only their heap can fail an allocation
+      ;; and a bridge that uses the null buffer should be reported by that run, not by a mutant binary.
+      (check-tagged-handles cc wd bridge arch)
+      (check-fault cc wd src target src "(jni-slot env 200)" "(jni-slot env 208)"
+                   "jni-vtable" "[FAIL] test_android_jni_lifecycle:" nil)
+      (check-fault cc wd src target "ext/game/android/jni/alien_game_gles3.aln"
+                   "(gl-clear-color (ffi-read-f32 ren 24) (ffi-read-f32 ren 28)"
+                   "(gl-clear-color (ffi-read-f32 ren 28) (ffi-read-f32 ren 24)"
+                   "gles3-float" "GLES3 draw transcript:" nil)
+      (check-gl-setup-faults cc wd src target arch)
+      (check-guard-faults cc wd src target)
+      (check-native-game cc wd bridge arch)
+      (check-aarch64 wd arch)
+      (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+        (if (eq (car san) 'ok)
+          (check-asan (cdr san) wd src bridge target)
+          (progn (print "[SKIP] Android mocks ASan+UBSan: sanitizer compiler unavailable") 0))))))

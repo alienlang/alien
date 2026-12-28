@@ -2,15 +2,11 @@
 ;;; used by tests/game/test_games_wasm_e2e.aln, test_games_agmp_auditor.aln, and games_*_ops.aln.
 
 (module game_bridge
-  (export jt jf jn jmap jvec jlist slist-vec r rp ropt b64 hex u8 ab utf8 hexof utf8of jstr jfill jparse bi num sstr sbool jnan jinf jundef jnow
-          jcat jadd jsub jmul jdiv jeq jne jlt jle jgt jge jand jor jnot jcond jtypeof jin jinstof jisnull jlen jkeys jentries jmod jbitor jbitand
-          jbitxor jshl jshr jushr jfloor jisfin jtohex jbufeq jspread jslice jinc jsw jmap-arr jfilter jfind jsome jobj jbind jfn jafn jraw
-          s-imp s-impq s-read s-write s-let s-mut s-set s-def-prop s-del s-push s-inc s-new s-try-new s-call s-call0 s-apply s-start s-try s-try-apply
-          s-await s-try-await s-all s-defer s-resolve s-reject s-sleep s-flush s-xor s-wasm-mod s-wasm-inst s-wasm-mem s-mk s-throw s-throw-val
-          s-if s-if2 s-each s-for s-while s-try-blk s-out s-out-merge s-outs run-ops run-seq run-steps)
-  (import sjson :as j)
-  (import sh :as sh)
-  (import game_bridge_mods.json_values :only (map-ops-to-vecs seq-blocks-to-vec))
+  (export jt jf jn jmap jvec jlist slist-vec r rp ropt b64 hex u8 ab utf8 hexof utf8of jstr jfill jparse bi num sstr sbool jnan jinf jundef jnow jcat jadd jsub jmul
+          jdiv jeq jne jlt jle jgt jge jand jor jnot jcond jtypeof jin jinstof jisnull jlen jkeys jentries jmod jbitor jbitand jbitxor jshl jshr jushr jfloor jisfin
+          jtohex jbufeq jspread jslice jinc jsw jmap-arr jfilter jfind jsome jobj jbind jfn jafn jraw s-imp s-impq s-read s-write s-let s-mut s-set s-def-prop s-del
+          s-push s-inc s-new s-try-new s-call s-call0 s-apply s-start s-try s-try-apply s-await s-try-await s-all s-defer s-resolve s-reject s-sleep s-flush s-xor
+          s-wasm-mod s-wasm-inst s-wasm-mem s-mk s-throw s-throw-val s-if s-if2 s-each s-for s-while s-try-blk s-out s-out-merge s-outs run-ops run-seq run-steps)
   (import game_bridge_mods.json_values :as jv)
   (import game_bridge_mods.expr_values :as ev)
   (import game_bridge_mods.expr_ops :as eo)
@@ -18,23 +14,19 @@
   (import game_bridge_mods.steps_state :as ss)
   (import game_bridge_mods.steps_calls :as sc)
   (import game_bridge_mods.steps_flow :as sf)
+  (import game_bridge_mods.runner :as run)
 
   ;; Build JSON literals, objects and arrays for bridge payloads.
-  (def jt () -> any (jv/jt)) (def jf () -> any (jv/jf))
-  (def jn () -> any (jv/jn)) (def jmap ((ps (list any))) -> (map str any) (jv/jmap ps))
-  (def jvec () -> (vec any) (jv/jvec)) (def jlist ((xs (list any))) -> (vec any) (jv/jlist xs))
-  (def slist-vec ((xs (list str))) -> (vec any) (jv/slist-vec xs))
+  (def jt () -> any (jv/jt)) (def jf () -> any (jv/jf)) (def jn () -> any (jv/jn)) (def jmap ((ps (list any))) -> (map str any) (jv/jmap ps))
+  (def jvec () -> (vec any) (jv/jvec)) (def jlist ((xs (list any))) -> (vec any) (jv/jlist xs)) (def slist-vec ((xs (list str))) -> (vec any) (jv/slist-vec xs))
   ;; Reference a value, transcode bytes or JSON, or construct a special value.
   (def r ((name str)) -> (map str any) (ev/r name)) (def rp ((path (list any))) -> (map str any) (ev/rp path))
-  (def ropt ((path (list any))) -> (map str any) (ev/ropt path)) (def b64 ((v any)) -> (map str any) (ev/b64 v))
-  (def hex ((v any)) -> (map str any) (ev/hex v)) (def u8 ((v any)) -> (map str any) (ev/u8 v))
-  (def ab ((v any)) -> (map str any) (ev/ab v)) (def utf8 ((v any)) -> (map str any) (ev/utf8 v))
-  (def hexof ((v any)) -> (map str any) (ev/hexof v)) (def utf8of ((v any)) -> (map str any) (ev/utf8of v))
-  (def jstr ((v any)) -> (map str any) (ev/jstr v)) (def jfill ((n any) (v any)) -> (map str any) (ev/jfill n v))
-  (def jparse ((v any)) -> (map str any) (ev/jparse v)) (def bi ((v any)) -> (map str any) (ev/bi v))
-  (def num ((v any)) -> (map str any) (ev/num v)) (def sstr ((v any)) -> (map str any) (ev/sstr v))
-  (def sbool ((v any)) -> (map str any) (ev/sbool v)) (def jnan () -> (map str any) (ev/jnan))
-  (def jinf ((sign i64)) -> (map str any) (ev/jinf sign)) (def jundef () -> (map str any) (ev/jundef))
+  (def ropt ((path (list any))) -> (map str any) (ev/ropt path)) (def b64 ((v any)) -> (map str any) (ev/b64 v)) (def hex ((v any)) -> (map str any) (ev/hex v))
+  (def u8 ((v any)) -> (map str any) (ev/u8 v)) (def ab ((v any)) -> (map str any) (ev/ab v)) (def utf8 ((v any)) -> (map str any) (ev/utf8 v))
+  (def hexof ((v any)) -> (map str any) (ev/hexof v)) (def utf8of ((v any)) -> (map str any) (ev/utf8of v)) (def jstr ((v any)) -> (map str any) (ev/jstr v))
+  (def jfill ((n any) (v any)) -> (map str any) (ev/jfill n v)) (def jparse ((v any)) -> (map str any) (ev/jparse v)) (def bi ((v any)) -> (map str any) (ev/bi v))
+  (def num ((v any)) -> (map str any) (ev/num v)) (def sstr ((v any)) -> (map str any) (ev/sstr v)) (def sbool ((v any)) -> (map str any) (ev/sbool v))
+  (def jnan () -> (map str any) (ev/jnan)) (def jinf ((sign i64)) -> (map str any) (ev/jinf sign)) (def jundef () -> (map str any) (ev/jundef))
   (def jnow () -> (map str any) (ev/jnow))
   ;; Build arithmetic, comparison, logic and introspection expressions.
   (def jcat ((xs (list any))) -> (map str any) (eo/jcat xs)) (def jadd ((a any) (b any)) -> (map str any) (eo/jadd a b))
@@ -46,19 +38,17 @@
   (def jor ((xs (list any))) -> (map str any) (eo/jor xs)) (def jnot ((a any)) -> (map str any) (eo/jnot a))
   (def jcond ((c any) (a any) (b any)) -> (map str any) (eo/jcond c a b)) (def jtypeof ((a any)) -> (map str any) (eo/jtypeof a))
   (def jin ((k any) (o any)) -> (map str any) (eo/jin k o)) (def jinstof ((a any) (cls any)) -> (map str any) (eo/jinstof a cls))
-  (def jisnull ((a any)) -> (map str any) (eo/jisnull a)) (def jlen ((a any)) -> (map str any) (eo/jlen a))
-  (def jkeys ((a any)) -> (map str any) (eo/jkeys a)) (def jentries ((a any)) -> (map str any) (eo/jentries a))
-  (def jmod ((a any) (b any)) -> (map str any) (eo/jmod a b)) (def jbitor ((a any) (b any)) -> (map str any) (eo/jbitor a b))
-  (def jbitand ((a any) (b any)) -> (map str any) (eo/jbitand a b)) (def jbitxor ((a any) (b any)) -> (map str any) (eo/jbitxor a b))
-  (def jshl ((a any) (b any)) -> (map str any) (eo/jshl a b)) (def jshr ((a any) (b any)) -> (map str any) (eo/jshr a b))
-  (def jushr ((a any) (b any)) -> (map str any) (eo/jushr a b)) (def jfloor ((a any)) -> (map str any) (eo/jfloor a))
-  (def jisfin ((a any)) -> (map str any) (eo/jisfin a))
+  (def jisnull ((a any)) -> (map str any) (eo/jisnull a)) (def jlen ((a any)) -> (map str any) (eo/jlen a)) (def jkeys ((a any)) -> (map str any) (eo/jkeys a))
+  (def jentries ((a any)) -> (map str any) (eo/jentries a)) (def jmod ((a any) (b any)) -> (map str any) (eo/jmod a b))
+  (def jbitor ((a any) (b any)) -> (map str any) (eo/jbitor a b)) (def jbitand ((a any) (b any)) -> (map str any) (eo/jbitand a b))
+  (def jbitxor ((a any) (b any)) -> (map str any) (eo/jbitxor a b)) (def jshl ((a any) (b any)) -> (map str any) (eo/jshl a b))
+  (def jshr ((a any) (b any)) -> (map str any) (eo/jshr a b)) (def jushr ((a any) (b any)) -> (map str any) (eo/jushr a b))
+  (def jfloor ((a any)) -> (map str any) (eo/jfloor a)) (def jisfin ((a any)) -> (map str any) (eo/jisfin a))
   ;; Build collection, buffer and function expressions.
   (def jtohex ((a any)) -> (map str any) (ec/jtohex a)) (def jbufeq ((a any) (b any)) -> (map str any) (ec/jbufeq a b))
-  (def jspread ((xs (list any))) -> (map str any) (ec/jspread xs)) (def jslice ((a any) (s-idx any) (e-idx any)) -> (map str any) (ec/jslice a s-idx e-idx))
-  (def jinc ((a any) (b any)) -> (map str any) (ec/jinc a b)) (def jsw ((a any) (b any)) -> (map str any) (ec/jsw a b))
-  (def jmap-arr ((arr any) (vn str) (body any)) -> (map str any) (ec/jmap-arr arr vn body))
-  (def jfilter ((arr any) (vn str) (pred any)) -> (map str any) (ec/jfilter arr vn pred))
+  (def jslice ((a any) (s-idx any) (e-idx any)) -> (map str any) (ec/jslice a s-idx e-idx)) (def jinc ((a any) (b any)) -> (map str any) (ec/jinc a b))
+  (def jsw ((a any) (b any)) -> (map str any) (ec/jsw a b)) (def jmap-arr ((arr any) (vn str) (body any)) -> (map str any) (ec/jmap-arr arr vn body))
+  (def jspread ((xs (list any))) -> (map str any) (ec/jspread xs)) (def jfilter ((arr any) (vn str) (pred any)) -> (map str any) (ec/jfilter arr vn pred))
   (def jfind ((arr any) (vn str) (pred any)) -> (map str any) (ec/jfind arr vn pred))
   (def jsome ((arr any) (vn str) (pred any)) -> (map str any) (ec/jsome arr vn pred)) (def jobj ((kvs (list any))) -> (map str any) (ec/jobj kvs))
   (def jbind ((ref any)) -> (map str any) (ec/jbind ref)) (def jfn ((args (list str)) (body (list any)) (ret any)) -> (map str any) (ec/jfn args body ret))
@@ -99,26 +89,7 @@
   (def s-try-blk ((body (list any)) (cvar str) (catch-s (list any)) (fin-s (list any))) -> (vec any) (sf/s-try-blk body cvar catch-s fin-s))
   (def s-out ((key any) (val-expr any)) -> (vec any) (sf/s-out key val-expr)) (def s-out-merge ((obj-expr any)) -> (vec any) (sf/s-out-merge obj-expr))
   (def s-outs ((ps (list any))) -> (vec any) (sf/s-outs ps))
-
-  ;; Invoke tests/web/desktop_e2e_shim.mjs and decode stdout JSON.
-  (def- exec-bridge ((node-bin str) (payload str) (label str)) -> any !exec
-    (let* ((rr (sh/exec-cmd (list node-bin "tests/web/desktop_e2e_shim.mjs") payload))
-           (_ (if (fx= (at rr 0) 0) t (error (cat "FAIL: " label " exited " (str (at rr 0)) ": " (at rr 2)))))
-           (dec (j/decode (at rr 1))))
-      (if (eq (car dec) 'ok) (cdr dec) (error (cat "FAIL: " label " invalid JSON")))))
-
-  ;; Invoke desktop_e2e_shim.mjs in ops mode ({init, ops}).
-  (def run-ops ((node-bin str) (init-steps (list any)) (ops-pairs (list any)) (label str)) -> any !exec
-    (let ((payload (j/encode (jmap (list (cons "init" (jlist init-steps))
-                                         (cons "ops" (jmap (map-ops-to-vecs ops-pairs nil))))))))
-      (exec-bridge node-bin payload label)))
-
-  ;; Invoke desktop_e2e_shim.mjs in seq mode ({init, seq}).
-  (def run-seq ((node-bin str) (init-steps (list any)) (seq-blocks (list any)) (label str)) -> any !exec
-    (let ((payload (j/encode (jmap (list (cons "init" (jlist init-steps))
-                                         (cons "seq" (seq-blocks-to-vec seq-blocks (vec))))))))
-      (exec-bridge node-bin payload label)))
-
-  ;; Invoke desktop_e2e_shim.mjs in single-steps mode ({steps}).
-  (def run-steps ((node-bin str) (steps (list any)) (label str)) -> any !exec
-    (exec-bridge node-bin (j/encode (jmap (list (cons "steps" (jlist steps))))) label)))
+  ;; Run a program in tests/web/desktop_e2e_shim.mjs in ops, seq or steps mode and decode its JSON result.
+  (def run-ops ((node-bin str) (init-steps (list any)) (ops-pairs (list any)) (label str)) -> any !exec (run/run-ops node-bin init-steps ops-pairs label))
+  (def run-seq ((node-bin str) (init-steps (list any)) (seq-blocks (list any)) (label str)) -> any !exec (run/run-seq node-bin init-steps seq-blocks label))
+  (def run-steps ((node-bin str) (steps (list any)) (label str)) -> any !exec (run/run-steps node-bin steps label)))

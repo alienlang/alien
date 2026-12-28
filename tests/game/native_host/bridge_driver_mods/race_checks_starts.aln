@@ -1,0 +1,23 @@
+;;; tests/game/native_host/bridge_driver_mods/race_checks_starts.aln -- Each step of a start fails once.
+
+(module bridge_driver_mods.race_checks_starts
+  (export check-failed-starts)
+  (import nh_trace :as nt)
+  (import bridge_driver_mods.core :only (must must-be open-queue w-fail w-live w-sizes))
+  (import bridge_driver_mods.hooks :only (arm! disarm!))
+  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+
+  ;; Fail each step of a start: it allocates the queue, makes four objects in two calls each and creates the thread.
+  (def check-failed-starts ((step i64)) -> i64 !ffi
+    (arm! step)
+    (let ((q (open-queue)))
+      (disarm!)
+      (let ((left (nt/nh-get (w-fail))) (live (nt/nh-get (w-live))))
+        (if (fx= step 11)
+          (progn
+            (must (not (= q 0)) "open")
+            (must-be "started" (list left live (nt/nh-get (w-sizes)) (b-close q)) (list 1 9 128128136136 0)))
+          (progn
+            (must (= q 0) "open after a failed step")
+            (must-be "failed start" (list step left live) (list step 0 0))
+            (check-failed-starts (fx+ step 1))))))))

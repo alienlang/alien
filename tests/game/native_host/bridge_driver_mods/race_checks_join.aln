@@ -1,0 +1,40 @@
+;;; tests/game/native_host/bridge_driver_mods/race_checks_join.aln -- A failed join inside close refuses the queued callers.
+
+(module bridge_driver_mods.race_checks_join
+  (export check-failed-join)
+  (import nh_trace :as nt)
+  (import bridge_driver_mods.core :only (sentinel cap must must-be job open-game w-live w-join))
+  (import bridge_driver_mods.hooks :only (arm! disarm!))
+  (import bridge_driver_mods.callers :only (closer start! start-callers))
+  (import bridge_driver_mods.race_checks_waits :only (await-callers await-held))
+  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+  (extern-c b-render "ag_bridge_render" ((q c-ptr) (p c-ptr) (n i32)) -> i32)
+  (extern-c m-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c m-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c t-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+
+  ;; Join callers i..n-1. Every one of them was refused with -3.
+  (def- join-refused ((i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((j (job i)))
+        (must (fx= (t-join (ffi-read-u64 j 0) 0) 0) "pthread_join")
+        (must-be (cat "queued caller " (str i)) (list (ffi-read-i32 j 32) (ffi-read-i32 j 36)) (list 0 -3))
+        (join-refused (fx+ i 1) n))))
+
+  ;; Hold the queue mutex so close takes the call mutex and stops there, then queue four renders behind it.
+  ;; The join inside close fails, so close returns -1 without freeing or destroying anything, all four renders
+  ;; return -3, and a retried close succeeds.
+  (def check-failed-join () -> i64 !ffi
+    (let* ((q (open-game (sentinel))) (mu (ffi-read-ptr q 8)) (j (job 7)))
+      (must (fx= (m-lock mu) 0) "lock")
+      (start! 7 q 0 0 (ffi-callback closer ((j c-ptr)) -> c-ptr))
+      (await-held (ffi-read-ptr q 0))
+      (start-callers 0 4 q 1)
+      (await-callers q 4)
+      (nt/nh-set! (w-join) 1) (arm! 0)
+      (must (fx= (m-unlock mu) 0) "unlock")
+      (must (fx= (t-join (ffi-read-u64 j 0) 0) 0) "pthread_join")
+      (must-be "close after a failed join" (list (ffi-read-i32 j 36) (nt/nh-get (w-join)) (nt/nh-get (w-live))) (list -1 0 0))
+      (join-refused 0 4)
+      (must-be "retried close" (list (b-render q (ffi-read-ptr (job 0) 16) (cap)) (b-close q) (nt/nh-get (w-live))) (list -3 0 -9))
+      (disarm!))))
