@@ -848,15 +848,27 @@ not a second scheduler. Require negative controls to fail. Any later proof must
      Wine 11.22 refuses even that, so on Wine alone the case may report a skip
      for the takeover. The hosted workflow passes `--require-takeover`, which
      turns that skip into a failure.
-   - Wine 11.22 has two defects that can hang the 140-client case. The usual one
-     loses a new socket while older ones are torn down: `TpSetWait` closes a
-     duplicated handle that its wait thread may still use, a socket call reuses
-     the value for its own wait, and the wait thread consumes it. That call or the
-     next one then fails with error 6 or 10038 and its client never connects. More
-     rarely, a failed nonblocking `accept` does not re-enable `FD_ACCEPT`, and the
-     listener goes deaf. Plain C programs show both. Neither is worked around
-     here: Winsock documents the opposite for `accept`. Treat a lost connect or
-     accept there as inconclusive, not as a pass.
+   - Wine 11.22 has two defects that can hang the 140-client case, or another
+     program that uses `WSAEventSelect` for `accept` or thread-pool waits with
+     sockets. They failed about 1 in 12 runs of that case.
+     - A listener goes deaf, because a failed nonblocking `accept` does not
+       re-enable `FD_ACCEPT`. Wine's `accept_socket` (`server/sock.c`) returns
+       without clearing the bit in `reported_events`, which `recv_socket` does
+       clear. The connection stays in the backlog, so its client times out in a
+       read.
+     - A call loses its result while older sockets are torn down: `TpSetWait`
+       closes a duplicated handle that its wait thread may still use, a socket
+       call reuses the value for its own wait, and the wait thread consumes it.
+       That call or the next one then fails with error 6 or 10038, or an `accept`
+       reports would-block although Wine's server has taken the connection.
+
+     Plain C programs show both. With both fixed in Wine the same binaries passed
+     1,200 of 1,200 runs, and 1,100 without the fixes. Neither is worked around here:
+     Winsock documents the opposite for `accept`. Treat a lost connect or accept
+     there as inconclusive, not as a pass. Tests of something else can follow a
+     short timed accept with a zero-timeout one, which calls `accept` itself.
+     `win64_multi_socket_parity_test.aln` does, and checks the reads of one actor
+     that holds many sockets.
    - Wine 11.22 also reports a short nonblocking `send` as complete and queues the
      rest inside the process, so a process that closes the socket and exits can
      lose up to one write. The half-close case ends with a one-byte write, which
