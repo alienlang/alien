@@ -4,9 +4,11 @@
 ;;; slot operations on a state are serialized by the caller, as with the CPU slot table.
 ;;; DLPACK_EXPORT tensor [0.8|1.0] -> export ID; DLPACK_IMPORT export-ID -> borrowed slot;
 ;;; DLPACK_RELEASE ID drops either an export ID or an imported slot's tensor handle.
+;;; register-dlpack-verbs! is a macro, so it can't be passed as a function.
 (module io.dlpack
   (import cpu.rt_iface :as rt)
-  (export register-dlpack-verbs! dlpack-export-pointer dlpack-export-native! dlpack-import-native!
+  (export register-dlpack-verbs! export-verb import-verb release-verb
+          dlpack-export-pointer dlpack-export-native! dlpack-import-native!
           dlpack-release! dlpack-free-tensor! dlpack-close-all!)
 
   (extern-c dl-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
@@ -351,7 +353,7 @@
         (if (eq (car r) 'err) r (export! st (cdr r) version t)))))
 
   ;; Version defaults to v1.0; accepts legacy v0.8 explicitly.
-  (def- export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+  (def export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
     (let* ((n (length args)) (v (if (fx= n 2) (car (cdr args)) "1.0")) (slot (rt/arg-tensor st args 0 "tensor")))
       (cond
         ((or (fx> n 2) (not (or (equal v "0.8") (equal v "1.0"))))
@@ -365,7 +367,7 @@
       (rt/err-val "ERR_INVALID_ARG" "expected one DLPack ID")))
 
   ;; Import only from a still-live export in this session.
-  (def- import-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def import-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((r (id-arg args)))
       (if (eq (car r) 'err) r
         (let* ((link (locate (anchor st) (cdr r))) (p (if (= link 0) 0 (ffi-read-ptr link 0))))
@@ -374,11 +376,13 @@
             (import! st (ffi-read-ptr p 16) (ffi-read-i64-fx p 24) 1 (ffi-read-i64-fx p 40)))))))
 
   ;; Release an export or an import by ID, never a raw memory address.
-  (def- release-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def release-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((r (id-arg args))) (if (eq (car r) 'err) r (dlpack-release! st (cdr r)))))
 
   ;; Add the three DLPack verbs without requiring mutable registry state.
-  (def register-dlpack-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
-    (let* ((r1 (rt/verb-register! reg "DLPACK_EXPORT" export-verb))
-           (r2 (rt/verb-register! r1 "DLPACK_IMPORT" import-verb)))
-      (rt/verb-register! r2 "DLPACK_RELEASE" release-verb))))
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from io.static_dispatch link with code that calls untyped closures.
+  (defmacro register-dlpack-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "DLPACK_EXPORT" export-verb))
+            (r2# (rt/verb-register! r1# "DLPACK_IMPORT" import-verb)))
+       (rt/verb-register! r2# "DLPACK_RELEASE" release-verb))))

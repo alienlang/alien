@@ -1,0 +1,1003 @@
+;;; tests/ml/rt_aln/test_static_dispatch.aln -- Tests for the static CPU and IO verb dispatchers
+;;;
+;;; Compile with --lib-dir for lib, ext/ml/rt_aln, ext/ml/kernels and its subdirectories, then run the linked test
+;;; from the repo root. No function compiled here declares the dynamic-call effect, so this file stops compiling if
+;;; a dispatcher ever needs it. The program also links two PTX emitters. emit_llama3_w4 calls untyped closures, so
+;;; it doesn't compile either if any linked IO module stores an effectful handler. All 72 IO verbs run and must
+;;; succeed in this program.
+;;;
+;;; Calling the registry does need that effect, so the comparison with io.register is a second program. It is the
+;;; quoted code in the parity-* functions, which main writes to a temporary directory, builds with the repo's compiler
+;;; (or $ALIEN_BIN) and runs.
+
+(import cpu.rt_iface :as rt)
+(import io.static_dispatch :as io)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ckpt)
+(import io.dlpack :as dlpack)
+(import io.gguf :as gguf)
+(import io.safetensors :as sft)
+(import io.tokenizer_io :as tok)
+(import io.wire_codec :as wire)
+(import emit_llama3_tp4 :as tp4)
+(import emit_llama3_w4 :as w4)
+(import ptx_emit_cabi :as cg)
+(import sh :as sh)
+(import str :as s)
+
+;; Runs the body once for each literal item, with name bound to it. The body is copied, since calling it as a
+;; closure would need the dynamic-call effect.
+(defmacro for-items (name items &rest body)
+  (if (null items) 0 `(progn (let ((,name ,(car items))) ,@body) (for-items ,name ,(cdr items) ,@body))))
+
+;; Stops with a message unless both values are equal.
+(def- same ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0 (error (cat label ": want " (str want) ", got " (str got)))))
+
+;; The value of a successful result.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Checks the code and message of a failed result.
+(def- fails ((label str) (code str) (msg str) (r (pair sym any))) -> i64
+  (progn
+    (same (cat label " fails") 'err (car r))
+    (same (cat label " code") code (rt/rterr-code (cdr r)))
+    (same (cat label " message") msg (rt/rterr-msg (cdr r)))))
+
+;; A runtime session, and a handle to the set of verbs that have succeeded.
+(struct Run (st rt/RtState) (log i64))
+
+;; Runs an IO verb that must succeed, and logs it.
+(def- io-ok ((r Run) (verb str) (args (list str))) -> any (!ffi !try)
+  (let ((v (must verb (io/io-dispatch-verb (run-st r) verb args))))
+    (ffi-handle-set (run-log r) (map-put (ffi-handle-get (run-log r)) verb t))
+    v))
+
+;; Checks an IO verb that must fail with this code and message.
+(def- io-fails ((r Run) (label str) (code str) (msg str) (verb str) (args (list str))) -> i64 (!ffi !try)
+  (fails label code msg (io/io-dispatch-verb (run-st r) verb args)))
+
+;; Checks only that an IO verb fails.
+(def- io-err ((r Run) (label str) (verb str) (args (list str))) -> i64 (!ffi !try)
+  (same label 'err (car (io/io-dispatch-verb (run-st r) verb args))))
+
+;; Dispatches a planned IO verb, which only wraps its arguments in a command.
+(def- plan ((r Run) (verb str) (args (list str))) -> bulk/IoCommand (!ffi !try)
+  (let (((cmd bulk/IoCommand) (io-ok r verb args)))
+    (same (cat verb " command") verb (bulk/iocommand-verb cmd))
+    (same (cat verb " arguments") args (bulk/iocommand-args cmd))
+    cmd))
+
+;; ---- Tensors ----
+
+;; Writes f32 values from index i on.
+(def- fill! ((p i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f32 p (fx* i 4) (car xs)) (fill! p (cdr xs) (fx+ i 1)))))
+
+;; A new f32 vector, as a handle.
+(def- tensor ((st rt/RtState) (xs (list f64))) -> i64 !ffi
+  (let ((slot (must "tensor" (rt/rt-tensor-alloc! st (rt/DT-F32) (list (length xs)) nil))))
+    (fill! (rt/tensorslot-host-ptr slot) xs 0)
+    (rt/tensorslot-handle slot)))
+
+;; Looks up a tensor.
+(def- slot-of ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (must "result tensor" (rt/rt-tensor-get st h)))
+
+;; The handle in a result that the safetensors verbs format as text.
+(def- handle-of ((text str)) -> i64 (must "handle" (rt/arg-i64 (list text) 0 "handle")))
+
+;; The f32 values of a tensor from index i back to the front.
+(def- floats ((p i64) (i i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx< i 0) acc (floats p (fx- i 1) (cons (ffi-read-f32 p (fx* i 4)) acc))))
+
+;; All values of an f32 tensor.
+(def- values-of ((st rt/RtState) (h i64)) -> (list f64) !ffi
+  (let ((slot (slot-of st h)))
+    (same "f32 result" (rt/DT-F32) (rt/tensorslot-dtype slot))
+    (floats (rt/tensorslot-host-ptr slot) (fx- (rt/tensorslot-numel slot) 1) nil)))
+
+;; ---- Free handles and open descriptors ----
+
+;; Every handle that is still free.
+(def- take-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (ffi-handle-new 1))) (if (fx= h 0) acc (take-handles (cons h acc)))))
+
+;; Frees them again and counts them.
+(def- release-handles ((xs (list i64)) (n i64)) -> i64 !ffi
+  (if (null xs) n (progn (ffi-handle-free (car xs)) (release-handles (cdr xs) (fx+ n 1)))))
+
+;; The number of free handles.
+(def- free-handles () -> i64 !ffi (release-handles (take-handles nil) 0))
+
+;; Descriptors of this process, counting the one that lists them.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; ---- Tables and the session gate ----
+
+;; Tags as keys, which merges any that repeat.
+(def- tag-set ((names (list str)) (tags (map str i64)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null names) acc (tag-set (cdr names) tags (map-put acc (map-get tags (car names)) t))))
+
+;; Checks the count and that no name or tag repeats.
+(def- check-table ((label str) (want i64) (count i64) (names (list str)) (tags (map str i64))) -> i64
+  (progn
+    (same (cat label " verb count") want count)
+    (same (cat label " names listed") want (length names))
+    (same (cat label " distinct names") want (length (map-keys tags)))
+    (same (cat label " distinct tags") want (length (map-keys (tag-set names tags (map)))))))
+
+;; Checks that both dispatchers reject each name with this code and message prefix.
+(def- all-rejected ((st rt/RtState) (code str) (prefix str) (names (list str))) -> i64 (!ffi !try)
+  (if (null names)
+    0
+    (let* ((verb (car names)) (msg (cat prefix verb)))
+      (fails (cat "IO " verb) code msg (io/io-dispatch-verb st verb nil))
+      (all-rejected st code prefix (cdr names)))))
+
+;; A poisoned session must refuse even names that don't exist, and only the exact name SHUTDOWN passes the gate.
+;; No module installs a SHUTDOWN handler, so what it reaches is ERR_UNKNOWN_VERB.
+(def- test-gate () -> i64 (!ffi !try)
+  (let ((st (rt/rt-state-new 1))
+        (odd (list "" "NO_SUCH_VERB" "gguf_open" "GGUF_OPEN " "GGUF_" "ST_" "SAFETENSORS_" "-1" "301")))
+    (all-rejected st "ERR_UNKNOWN_VERB" "" (cons "SHUTDOWN" odd))
+    (rt/rt-set-poisoned! st)
+    (all-rejected st "ERR_SESSION_POISONED" "session poisoned: "
+                  (append (list "shutdown" "SHUTDOWN " "SHUTDOWN_NOW") (append odd (io/io-static-verb-names))))
+    (all-rejected st "ERR_UNKNOWN_VERB" "" (list "SHUTDOWN"))
+    (rt/rt-state-destroy! st)))
+
+;; ---- Direct IO verbs ----
+
+;; Runs all eight GGUF verbs on a file with one f16 tensor, which GGUF_LOAD keeps and the dequantizer widens.
+(def- test-gguf ((r Run) (dir str)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (path (cat dir "/static.gguf"))
+         (raw (cat (bytes-byte 0) (bytes-byte 60) (bytes-byte 0) (bytes-byte 192)))
+         (src (must "f16 tensor" (rt/rt-tensor-alloc-from-bytes! st (rt/DT-F16) (list 2) raw))))
+    (same "GGUF_SAVE" 0
+          (io-ok r "GGUF_SAVE" (list path "w" (str (rt/tensorslot-handle src)) "--meta" "k" "u32" "7")))
+    (let* ((id (str (io-ok r "GGUF_OPEN" (list path)))) (w (list id "w")))
+      (same "GGUF_LIST" (list "w") (io-ok r "GGUF_LIST" (list id)))
+      (same "GGUF_META" 7 (gguf/ggufmeta-value (io-ok r "GGUF_META" (list id "k"))))
+      (same "GGUF_INFO" 4 (gguf/gguftensor-nbytes (io-ok r "GGUF_INFO" w)))
+      (same "GGUF_LOAD" (rt/DT-F16) (rt/tensorslot-dtype (slot-of st (io-ok r "GGUF_LOAD" w))))
+      (same "GGUF_LOAD_DEQUANT_F32" (list 1.0 -2.0) (values-of st (io-ok r "GGUF_LOAD_DEQUANT_F32" w)))
+      (same "GGUF_CLOSE" 0 (io-ok r "GGUF_CLOSE" (list id)))
+      (io-err r "closed GGUF file" "GGUF_LIST" (list id)))))
+
+;; Runs the three wire verbs and their argument checks.
+(def- test-wire ((r Run)) -> i64 (!ffi !try)
+  (let* ((seq "18446744073709551615") (raw (io-ok r "WIRE_FRAME_ENCODE" (list "7" seq "PING" "body")))
+         (frame (io-ok r "WIRE_FRAME_DECODE" (list raw))) (bad "ERR_INVALID_ARG")
+         (encode-usage "WIRE_FRAME_ENCODE expects magic, sequence, verb, payload"))
+    (same "frame magic" 7 (wire/wireframe-magic frame))
+    (same "frame sequence" 18446744073709551615 (wire/wireframe-seq frame))
+    (same "frame verb" "PING" (wire/wireframe-verb frame))
+    (same "frame payload" "body" (wire/wireframe-payload frame))
+    (same "WIRE_PARSE_F64" -1.5 (io-ok r "WIRE_PARSE_F64" (list "-1.5")))
+    (io-fails r "short encode" bad encode-usage "WIRE_FRAME_ENCODE" (list "7" seq "PING"))
+    (io-fails r "long encode" bad encode-usage "WIRE_FRAME_ENCODE" (list "7" seq "PING" "" ""))
+    (io-err r "bad magic" "WIRE_FRAME_ENCODE" (list "x" seq "PING" ""))
+    (io-err r "bad sequence" "WIRE_FRAME_ENCODE" (list "7" "-1" "PING" ""))
+    (io-fails r "no frame" bad "WIRE_FRAME_DECODE expects one frame" "WIRE_FRAME_DECODE" nil)
+    (io-fails r "no token" bad "WIRE_PARSE_F64 expects one token" "WIRE_PARSE_F64" nil)
+    (io-fails r "short frame" "ERR_FRAME" "invalid frame size" "WIRE_FRAME_DECODE" (list "x"))))
+
+;; Sends a tensor through a native DLPack descriptor and releases the imported view by its ID.
+(def- test-dlpack ((r Run)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (mt (must "native export" (dlpack/dlpack-export-native! st (tensor st (list 3.0 4.0)) 10)))
+         (view (rt/tensorslot-handle (must "native import" (dlpack/dlpack-import-native! st mt 10 t)))))
+    (same "imported view" (list 3.0 4.0) (values-of st view))
+    (io-ok r "DLPACK_RELEASE" (list (str view)))
+    (same "released view" 'err (car (rt/rt-tensor-get st view)))
+    (io-fails r "second release" "ERR_NOT_FOUND" "unknown DLPack ID" "DLPACK_RELEASE" (list (str view)))
+    (io-fails r "no ID" "ERR_INVALID_ARG" "expected one DLPack ID" "DLPACK_RELEASE" nil)))
+
+;; Runs all three DLPack verbs. A view shares the memory of its source, which it keeps busy until released.
+(def- test-dlpack-ids ((r Run)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (h (tensor st (list 5.0 6.0))) (id (str (io-ok r "DLPACK_EXPORT" (list (str h)))))
+         ((slot rt/TensorSlot) (io-ok r "DLPACK_IMPORT" (list id))) (view (rt/tensorslot-handle slot)))
+    (same "shared memory" (rt/tensorslot-host-ptr (slot-of st h)) (rt/tensorslot-host-ptr slot))
+    (same "view of an export" (list 5.0 6.0) (values-of st view))
+    (io-ok r "DLPACK_RELEASE" (list (str view)))
+    (io-ok r "DLPACK_RELEASE" (list id))
+    (io-err r "released export" "DLPACK_IMPORT" (list id))
+    (io-fails r "bad version" "ERR_INVALID_ARG" "expected tensor [0.8|1.0]" "DLPACK_EXPORT" (list (str h) "2.0"))))
+
+;; Runs all six NPY and NPZ verbs.
+(def- test-npy ((r Run) (dir str)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (xs (list 1.0 -2.0 0.5)) (h (str (tensor st xs)))
+         (npy (cat dir "/static.npy")) (npz (cat dir "/static.npz")))
+    (same "NPY_SAVE" 12 (io-ok r "NPY_SAVE" (list npy h)))
+    (same "NPY_INFO" "f32" (get (io-ok r "NPY_INFO" (list npy)) "dtype"))
+    (same "NPY_LOAD" xs (values-of st (io-ok r "NPY_LOAD" (list npy))))
+    (same "NPZ_SAVE" 1 (io-ok r "NPZ_SAVE" (list npz "k" h)))
+    (same "NPZ_LIST" (list "k") (io-ok r "NPZ_LIST" (list npz)))
+    (same "NPZ_LOAD" xs (values-of st (io-ok r "NPZ_LOAD" (list npz "k"))))
+    (io-err r "missing NPZ key" "NPZ_LOAD" (list npz "other"))))
+
+;; A shared memory name of this run, from the random end of its directory name.
+(def- shm-name ((dir str) (tail str)) -> str
+  (cat "/alien_ml_static_" (sub dir (fx- (len dir) 6) (len dir)) tail))
+
+;; Runs all six SHM verbs. The name goes first, because open mappings outlive it.
+(def- test-shm ((r Run) (dir str)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (xs (list 1.0 2.0)) (name (shm-name dir "a"))
+         (a (str (io-ok r "SHM_CREATE" (list name "64")))) (b (str (io-ok r "SHM_ATTACH" (list name)))))
+    (io-ok r "SHM_UNLINK" (list name))
+    (same "SHM_EXPORT" 8 (io-ok r "SHM_EXPORT" (list a (str (tensor st xs)))))
+    (same "SHM_IMPORT" xs (values-of st (rt/tensorslot-handle (io-ok r "SHM_IMPORT" (list b)))))
+    (io-ok r "SHM_CLOSE" (list a))
+    (io-ok r "SHM_CLOSE" (list b))
+    (io-err r "closed mapping" "SHM_IMPORT" (list b))
+    (io-err r "removed name" "SHM_ATTACH" (list name))))
+
+;; Loads the matrix w of file f through both W4 verbs. The rows are all 7 and all -7, so both scales are 1 and
+;; the codes are 15 and 1.
+(def- test-w4 ((r Run) (p str) (f str)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (scales (tensor st (list 0.0 0.0))) (slice (tensor st (list 0.0)))
+         (packed (must "packed" (rt/rt-tensor-alloc! st (rt/DT-U32) (list 256) nil)))
+         (codes (must "codes" (rt/rt-tensor-alloc! st (rt/DT-U8) (list 32) nil)))
+         (row (must "slice codes" (rt/rt-tensor-alloc! st (rt/DT-U8) (list 16) nil))))
+    (io-ok r (cat p "LOAD_QUANT_W4")
+           (list f (str (rt/tensorslot-handle packed)) (str scales) (str (rt/tensorslot-handle codes)) "32" "w"))
+    (same "W4 scales" (list 1.0 1.0) (values-of st scales))
+    (same "W4 codes" (cat (s/repeat (bytes-byte 255) 16) (s/repeat (bytes-byte 17) 16))
+          (ffi-read-str (rt/tensorslot-host-ptr codes) 32))
+    ;; In the packed tile a row takes 4 lanes of 4 words, and 32 columns fill only the first word of each lane.
+    (same "W4T words" (list -1 0 286331153)
+          (list (ffi-read-i32 (rt/tensorslot-host-ptr packed) 0) (ffi-read-i32 (rt/tensorslot-host-ptr packed) 4)
+                (ffi-read-i32 (rt/tensorslot-host-ptr packed) 64)))
+    (io-ok r (cat p "LOAD_QUANT_W4_SLICE")
+           (list f (str (rt/tensorslot-handle row)) (str slice) "32" "1" "1" "0" "32" "w"))
+    (same "W4 slice scale" (list 1.0) (values-of st slice))
+    (same "W4 slice codes" (s/repeat (bytes-byte 17) 16) (ffi-read-str (rt/tensorslot-host-ptr row) 16))
+    (io-fails r "W4 group" "ERR_INVALID_ARG" "group must be 32, 64 or 128" (cat p "LOAD_QUANT_W4_SLICE")
+              (list f (str (rt/tensorslot-handle row)) (str slice) "16" "1" "1" "0" "32" "w"))))
+
+;; n copies of x in front of acc.
+(def- copies ((n i64) (x f64) (acc (list f64))) -> (list f64) (if (fx= n 0) acc (copies (fx- n 1) x (cons x acc))))
+
+;; Runs the 14 safetensors verbs and both W4 loaders with this name prefix.
+(def- test-st ((r Run) (dir str) (p str)) -> i64 (!ffi !fs !fs-ro !try)
+  (let* ((st (run-st r)) (xs (copies 32 7.0 (copies 32 -7.0 nil))) (h (str (tensor st xs)))
+         (path (cat dir "/static.safetensors")) (index (cat dir "/static.index.json"))
+         (w (io-ok r (cat p "SAVE_BEGIN") (list path))))
+    (io-ok r (cat p "SAVE_ADD") (list w "w:2x32" h))
+    (same "SAVE_COMMIT" (io-ok r (cat p "SAVE_COMMIT") (list w)) (str (len (read-file path))))
+    (io-ok r (cat p "SAVE_ABORT") (list (io-ok r (cat p "SAVE_BEGIN") (list path))))
+    (write-file index "{\"weight_map\":{\"w\":\"static.safetensors\"}}")
+    (let ((fi (car (s/split-ws (io-ok r (cat p "OPEN_INDEX") (list index)))))
+          (f (car (s/split-ws (io-ok r (cat p "OPEN") (list path))))) (into (tensor st xs))
+          (part (tensor st (list 0.0 0.0))))
+      (same "LIST" "1 1 0:w:F32:2x32:256" (io-ok r (cat p "LIST") (list fi "0" "9")))
+      (same "INFO without the file offset" (list "0" "F32" "2" "2x32" "256")
+            (reverse (cdr (reverse (s/split-ws (io-ok r (cat p "INFO") (list f "w")))))))
+      (same "LOAD" xs (values-of st (handle-of (io-ok r (cat p "LOAD") (list fi "w" "f32")))))
+      (rt/rt-memset (rt/tensorslot-host-ptr (slot-of st into)) 0 256)
+      (io-ok r (cat p "LOAD_INTO") (list f "w" (str into) "0"))
+      (same "LOAD_INTO" xs (values-of st into))
+      (io-ok r (cat p "LOAD_SLICE_INTO") (list f "w" (str part) "0" "2" "31" "1"))
+      (same "LOAD_SLICE_INTO" (list 7.0 -7.0) (values-of st part))
+      (test-w4 r p f)
+      (same "STAT" "open_files=2" (car (s/split-ws (io-ok r (cat p "STAT") nil))))
+      (io-ok r (cat p "CLOSE") (list f))
+      (io-err r "closed file" (cat p "INFO") (list f "w"))
+      (io-ok r (cat p "TEARDOWN") nil)
+      (io-err r "file after ST_TEARDOWN" (cat p "INFO") (list fi "w")))))
+
+;; ---- Safetensors IDs, pages and first calls ----
+
+;; The ID at the start of a reply.
+(def- id-of ((reply str)) -> str (car (s/split-ws reply)))
+
+;; Adds a tensor of one f32 to a writer under each name.
+(def- save-add ((r Run) (w str) (names (list str))) -> i64 (!ffi !try)
+  (if (null names)
+    0
+    (progn (io-ok r "ST_SAVE_ADD" (list w (car names) (str (tensor (run-st r) (list 1.0)))))
+           (save-add r w (cdr names)))))
+
+;; Saves a safetensors file in which each named tensor holds one f32.
+(def- save-st ((r Run) (path str) (names (list str))) -> i64 (!ffi !try)
+  (let ((w (io-ok r "ST_SAVE_BEGIN" (list path))))
+    (save-add r w names)
+    (io-ok r "ST_SAVE_COMMIT" (list w))
+    0))
+
+;; Checks that a file ID, and the same number as a writer ID, is unknown to a session.
+(def- stale ((r Run) (label str) (id str)) -> i64 (!ffi !try)
+  (let ((bad "ERR_INVALID_ARG"))
+    (io-fails r label bad "stale or unknown safetensors file id" "ST_LIST" (list id "0" "9"))
+    (io-fails r label bad "stale or unknown safetensors file id" "ST_CLOSE" (list id))
+    (io-fails r label bad "stale or unknown writer id" "ST_SAVE_ABORT" (list id))))
+
+;; Checks that a is a smaller ID than b.
+(def- grows ((label str) (a str) (b str)) -> i64
+  (same (cat label ": " b " is above " a) t (fx< (handle-of a) (handle-of b))))
+
+;; IDs are never issued twice, neither by two states nor by one state before and after its teardown.
+(def- test-ids ((log i64) (dir str)) -> i64 (!ffi !try)
+  (let* ((sa (rt/rt-state-new 1)) (sb (rt/rt-state-new 1)) (a (make-run sa log)) (b (make-run sb log))
+         (first (cat dir "/first.st")) (second (cat dir "/second.st"))
+         (in-first "1 1 0:a:F32:1:4") (in-second "2 2 0:b:F32:1:4 1:c:F32:1:4"))
+    (save-st a first (list "a"))
+    (save-st b second (list "b" "c"))
+    (must "teardown after saving" (io/io-teardown-all! sa))
+    (must "teardown after saving" (io/io-teardown-all! sb))
+    (let ((fa (id-of (io-ok a "ST_OPEN" (list first)))) (fb (id-of (io-ok b "ST_OPEN" (list second)))))
+      (grows "file IDs of two states" fa fb)
+      (stale b "file of another state" fa)
+      (stale a "file of another state" fb)
+      (same "own file of A" in-first (io-ok a "ST_LIST" (list fa "0" "9")))
+      (same "own file of B" in-second (io-ok b "ST_LIST" (list fb "0" "9")))
+      (let ((wa (io-ok a "ST_SAVE_BEGIN" (list first))))
+        (grows "writer after file" fa wa)
+        (must "teardown" (io/io-teardown-all! sa))
+        (let ((again (id-of (io-ok a "ST_OPEN" (list second)))) (wn (io-ok a "ST_SAVE_BEGIN" (list first))))
+          (grows "file ID after teardown" wa again)
+          (grows "file ID after another state's" fb again)
+          (grows "writer ID after teardown" wa wn)
+          (stale a "file before teardown" fa)
+          (stale a "writer before teardown" wa)
+          (same "file after teardown" in-second (io-ok a "ST_LIST" (list again "0" "9"))))))
+    (must "teardown" (io/io-teardown-all! sa))
+    (must "teardown" (io/io-teardown-all! sb))
+    (rt/rt-state-destroy! sa)
+    (rt/rt-state-destroy! sb)))
+
+;; The generation of a handle, above its slot byte, selects the ID block. The last block still fits a fixnum, and
+;; the generations after it get none instead of the IDs of an earlier one.
+(def- test-id-blocks () -> i64
+  (let ((last 34359738367))
+    (same "first block" 16777217 (sft/safetensors-id-block 257))
+    (same "slot byte" 16777217 (sft/safetensors-id-block 318))
+    (same "last block" 576460752286646273 (sft/safetensors-id-block (fx+ (fxshl last 8) 62)))
+    (same "generation 2^35" 0 (sft/safetensors-id-block (fx+ (fxshl (fx+ last 1) 8) 1)))
+    (same "generation 2^35 + 1" 0 (sft/safetensors-id-block (fx+ (fxshl (fx+ last 2) 8) 1)))
+    (same "largest generation" 0 (sft/safetensors-id-block (fx+ (fxshl 281474976710655 8) 62)))
+    (same "no handle" 0 (sft/safetensors-id-block 0))))
+
+;; Lists second.st, which test-ids saved, from every start offset and with a limit.
+(def- test-pages ((r Run) (dir str) (p str)) -> i64 (!ffi !try)
+  (let ((f (id-of (io-ok r (cat p "OPEN") (list (cat dir "/second.st"))))) (list-verb (cat p "LIST")))
+    (same "first page" "2 1 0:b:F32:1:4" (io-ok r list-verb (list f "0" "1")))
+    (same "second page" "2 2 1:c:F32:1:4" (io-ok r list-verb (list f "1" "1")))
+    (same "rest from 1" "2 2 1:c:F32:1:4" (io-ok r list-verb (list f "1" "9")))
+    (same "page at the end" "2 2" (io-ok r list-verb (list f "2" "9")))
+    (io-ok r (cat p "CLOSE") (list f))
+    0))
+
+;; Each opening verb must be able to come first in a state: what it opened has to stay open for later calls, and
+;; teardown has to close it. The index is the one test-st wrote.
+(def- test-first-calls ((log i64) (dir str) (p str)) -> i64 (!ffi !fs-ro !try)
+  (let ((handles (free-handles)) (fds (fd-count)))
+    (for-items row ((cons "OPEN" "/static.safetensors") (cons "OPEN_INDEX" "/static.index.json"))
+      (let* ((st (rt/rt-state-new 1)) (r (make-run st log))
+             (f (id-of (io-ok r (cat p (car row)) (list (cat dir (cdr row)))))))
+        (same (cat (car row) " first, then LIST") "1 1 0:w:F32:2x32:256" (io-ok r (cat p "LIST") (list f "0" "9")))
+        (same (cat (car row) " first, descriptors") (fx+ fds 1) (fd-count))
+        (must "teardown" (io/io-teardown-all! st))
+        (rt/rt-state-destroy! st)))
+    (let* ((st (rt/rt-state-new 1)) (r (make-run st log)))
+      (io-ok r (cat p "SAVE_ABORT") (list (io-ok r (cat p "SAVE_BEGIN") (list (cat dir "/unfinished")))))
+      (must "teardown" (io/io-teardown-all! st))
+      (rt/rt-state-destroy! st))
+    (same "descriptors after first calls" fds (fd-count))
+    (same "handles after first calls" handles (free-handles))))
+
+;; ---- Planned IO verbs ----
+
+;; Runs all four BULK verbs: a tensor goes out to a file, back into a second one and across to a third.
+(def- test-bulk ((r Run) (dir str)) -> i64 (!ffi !fs !fs-ro !try)
+  (let* ((st (run-st r)) (path (cat dir "/static.bin")) (xs (list 5.0 6.0)) (zero (list 0.0 0.0))
+         (a (str (tensor st xs))) (b (tensor st zero)) (c (tensor st zero)))
+    (same "BULK_FILE_WRITE" 8 (must "write" (bulk/run-bulk-io! st (plan r "BULK_FILE_WRITE" (list a path "0")))))
+    (same "BULK_FILE_READ" 8 (must "read" (bulk/run-bulk-io! st (plan r "BULK_FILE_READ" (list (str b) path "0")))))
+    (same "bytes read" xs (values-of st b))
+    (same "BULK_COPY_SLOTS" 8 (must "copy" (bulk/run-bulk-io! st (plan r "BULK_COPY_SLOTS" (list a (str c))))))
+    (same "bytes copied" xs (values-of st c))
+    (same "BULK_STAGE_STATS" "direct-host"
+          (get (must "stats" (bulk/run-bulk-io! st (plan r "BULK_STAGE_STATS" nil))) "mode"))))
+
+;; Runs all four CKPT verbs on a checkpoint with one tensor.
+(def- test-ckpt ((r Run) (dir str)) -> i64 (!ffi !fs !fs-ro !io !try)
+  (let* ((st (run-st r)) (path (cat dir "/static.ckpt")) (xs (list 7.0 8.0 9.0)) (h (str (tensor st xs))))
+    (must "CKPT_SAVE" (ckpt/run-checkpoint! st (plan r "CKPT_SAVE" (list path "7" "2" "sgd" h))))
+    (same "CKPT_VERIFY" t (must "verify" (ckpt/run-checkpoint! st (plan r "CKPT_VERIFY" (list path)))))
+    (let ((m (must "CKPT_MANIFEST" (ckpt/run-checkpoint! st (plan r "CKPT_MANIFEST" (list path)))))
+          (l (must "CKPT_LOAD" (ckpt/run-checkpoint! st (plan r "CKPT_LOAD" (list path))))))
+      (same "manifest" (list 7 2 "sgd") (list (get m "step") (get m "epoch") (get m "optimizer")))
+      (same "restored tensor" xs (values-of st (car (get l "handles")))))))
+
+;; Runs one TOK verb that must succeed and returns the next context with the value.
+(def- tok-run ((ctx tok/TokenizerIo) (r Run) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo any) (!ffi !fs !fs-ro !try)
+  (let ((out (tok/run-tokenizer-io! ctx (run-st r) (plan r verb args)))) (cons (car out) (must verb (cdr out)))))
+
+;; Runs all six TOK verbs: "ab" is one token for both models, 5 in the ranks file and 2 in the BPE one.
+(def- test-tok ((r Run) (dir str)) -> i64 (!ffi !fs !fs-ro !try)
+  (let ((st (run-st r)) (ranks (cat dir "/ranks")) (vocab (cat dir "/vocab.json")) (merges (cat dir "/merges.txt")))
+    (write-file ranks "YQ== 0\nYg== 1\nYWI= 5\n")
+    (write-file vocab "{\"a\":0,\"b\":1,\"ab\":2}")
+    (write-file merges "#version: 0.2\na b\n")
+    (let* ((r1 (tok-run (tok/tokenizer-io-new) r "TOK_LOAD_TIKTOKEN" (list ranks))) (a (str (cdr r1)))
+           (r2 (tok-run (car r1) r "TOK_LOAD_BPE" (list vocab merges))) (ctx (car r2)) (b (str (cdr r2)))
+           (ea (get (cdr (tok-run ctx r "TOK_ENCODE" (list a "i64" "ab"))) "handle"))
+           (eb (get (cdr (tok-run ctx r "TOK_ENCODE" (list b "i64" "ab"))) "handle")))
+      (same "tiktoken ID" 5 (ffi-read-i64 (rt/tensorslot-host-ptr (slot-of st ea)) 0))
+      (same "BPE ID" 2 (ffi-read-i64 (rt/tensorslot-host-ptr (slot-of st eb)) 0))
+      (same "TOK_DECODE" "ab" (cdr (tok-run ctx r "TOK_DECODE" (list b (str eb)))))
+      (same "TOK_VOCAB_SIZE" 3 (cdr (tok-run ctx r "TOK_VOCAB_SIZE" (list a))))
+      (let* ((closed (car (tok-run ctx r "TOK_CLOSE" (list a))))
+             (after (tok/run-tokenizer-io! closed st (plan r "TOK_VOCAB_SIZE" (list a)))))
+        (fails "closed tokenizer" "ERR_NOT_FOUND" "unknown tokenizer handle" (cdr after))))))
+
+;; ---- Teardown ----
+
+;; Leaves a file of every kind open in a new session and poisons it. Teardown must still close them all and free
+;; every handle. The files are those that test-st and test-gguf saved.
+(def- test-teardown ((log i64) (dir str)) -> i64 (!ffi !fs-ro !try)
+  (let* ((st (rt/rt-state-new 1)) (r (make-run st log)) (path (cat dir "/static.safetensors"))
+         (handles (free-handles)) (fds (fd-count)))
+    (io-ok r "ST_STAT" nil)
+    (io-ok r "ST_TEARDOWN" nil)
+    (same "handles kept without an open file" handles (free-handles))
+    (io-ok r "ST_OPEN" (list path))
+    (io-ok r "SAFETENSORS_OPEN" (list path))
+    (io-ok r "ST_SAVE_BEGIN" (list (cat dir "/unfinished")))
+    (io-ok r "GGUF_OPEN" (list (cat dir "/static.gguf")))
+    (io-ok r "SHM_CREATE" (list (shm-name dir "b") "64"))
+    (io-ok r "SHM_UNLINK" (list (shm-name dir "b")))
+    (io-ok r "DLPACK_IMPORT" (list (str (io-ok r "DLPACK_EXPORT" (list (str (tensor st (list 1.0))))))))
+    (same "open descriptors" (fx+ fds 4) (fd-count))
+    (rt/rt-set-poisoned! st)
+    (must "teardown" (io/io-teardown-all! st))
+    (same "descriptors after teardown" fds (fd-count))
+    (same "handles after teardown" handles (free-handles))
+    (must "repeated teardown" (io/io-teardown-all! st))
+    (rt/rt-state-destroy! st)))
+
+;; Calls in a session without a file that must get the answer of io.register, no matter how few handles are free.
+;; None of them may keep a handle.
+(def- closed-calls ((r Run) (dir str) (n i64)) -> i64 (!ffi !fs-ro !try)
+  (let ((lost "path is not reachable as a regular file under its root") (bad "ERR_INVALID_ARG"))
+    (for-items verb ("ST_OPEN" "ST_OPEN_INDEX" "ST_SAVE_BEGIN" "SAFETENSORS_OPEN")
+      (io-fails r (cat verb " without arguments") "ERR_PARSE"
+                (cat (if (equal verb "SAFETENSORS_OPEN") "ST_OPEN" verb) ": expected 1 arguments") verb nil)
+      (io-fails r (cat verb " of a bad token") bad "bad path token" verb (list "%zz")))
+    (for-items verb ("ST_OPEN" "ST_OPEN_INDEX" "SAFETENSORS_OPEN")
+      (io-fails r (cat verb " of a missing file") "ERR_IO" lost verb (list (cat dir "/missing.st"))))
+    (io-err r "writer outside the root" "ST_SAVE_BEGIN" (list "../x"))
+    (for-items p ("ST_" "SAFETENSORS_")
+      (same (cat p "STAT without a file")
+            (cat "open_files=0 open_writers=0 tensors_loaded=0 bytes_loaded=0 load_ms=0.000 load_gbps=0.000 "
+                 "bytes_saved=0 pinned_bytes=0")
+            (io-ok r (cat p "STAT") nil))
+      (same (cat p "TEARDOWN without a file") "" (io-ok r (cat p "TEARDOWN") nil))
+      (io-fails r "W4 load without a file" bad "stale or unknown safetensors file id" (cat p "LOAD_QUANT_W4")
+                (list "999" "1" "1" "0" "32" "w")))
+    (stale r "file or writer that was never open" "999")
+    (io-fails r "GGUF_OPEN without arguments" bad "GGUF_OPEN path" "GGUF_OPEN" nil)
+    (io-fails r "GGUF_OPEN of a missing file" "ERR_IO" lost "GGUF_OPEN" (list (cat dir "/missing.gguf")))
+    (same "handles after calls that open nothing" n (free-handles))))
+
+;; With n handles free, a call that opens nothing must give its usual answer and leave all n free. Opening the first
+;; safetensors file or writer shares the single ledger handle (succeeds at n = 1); GGUF_OPEN still needs two (one
+;; for the GGUF handle and one for the ledger). After GGUF_OPEN takes both, ST_OPEN shares that ledger handle at 0.
+(def- few-handles ((r Run) (dir str) (n i64)) -> i64 (!ffi !fs-ro !try)
+  (let ((fds (fd-count)) (path (cat dir "/static.safetensors")) (gg (cat dir "/static.gguf")))
+    (closed-calls r dir n)
+    (cond
+      ((fx= n 0)
+       (for-items verb ("ST_OPEN" "ST_SAVE_BEGIN")
+         (io-fails r (cat verb " with 0 handles") "ERR_OOM" "no free handle for the safetensors context" verb
+                   (list path)))
+       (io-fails r "GGUF_OPEN with 0 handles" "ERR_OOM" "GGUF handle table full" "GGUF_OPEN" (list gg)))
+      ((fx= n 1)
+       (let ((f (id-of (io-ok r "ST_OPEN" (list path)))))
+         (same "handles of one safetensors file" 0 (free-handles))
+         (same "ST_LIST with 1-slot handle" "1 1 0:w:F32:2x32:256" (io-ok r "ST_LIST" (list f "0" "9")))
+         (io-ok r "ST_CLOSE" (list f))
+         (must "teardown" (io/io-teardown-all! (run-st r)))
+         (same "handles after closing cap-1 ST_OPEN" 1 (free-handles)))
+       (let ((w (io-ok r "ST_SAVE_BEGIN" (list (cat dir "/cap1_unfinished")))))
+         (same "handles of one safetensors writer" 0 (free-handles))
+         (io-ok r "ST_SAVE_ABORT" (list w))
+         (must "teardown" (io/io-teardown-all! (run-st r)))
+         (same "handles after aborting cap-1 writer" 1 (free-handles)))
+       (io-fails r "GGUF_OPEN with 1 handle" "ERR_OOM" "no free handle for the IO ledger" "GGUF_OPEN" (list gg)))
+      (t
+       (io-ok r "GGUF_OPEN" (list gg))
+       (same "handles after GGUF_OPEN" 0 (free-handles))
+       (let ((f (id-of (io-ok r "ST_OPEN" (list path)))))
+         (same "ST_LIST sharing GGUF ledger handle" "1 1 0:w:F32:2x32:256" (io-ok r "ST_LIST" (list f "0" "9")))
+         (io-fails r "missing file next to an open one" "ERR_IO"
+                   "path is not reachable as a regular file under its root" "ST_OPEN" (list (cat dir "/missing.st"))))
+       (must "teardown" (io/io-teardown-all! (run-st r)))
+       (same "handles after GGUF+ST teardown" 2 (free-handles))))
+    (closed-calls r dir n)
+    (same "descriptors after failed calls" fds (fd-count))))
+
+;; Runs few-handles with 0, 1 and 2 free handles.
+(def- test-few-handles ((log i64) (dir str)) -> i64 (!ffi !fs-ro !try)
+  (let* ((st (rt/rt-state-new 1)) (r (make-run st log)) (held (take-handles nil)))
+    (few-handles r dir 0)
+    (ffi-handle-free (car held))
+    (few-handles r dir 1)
+    (ffi-handle-free (car (cdr held)))
+    (few-handles r dir 2)
+    (release-handles (cdr (cdr held)) 0)
+    (rt/rt-state-destroy! st)))
+
+;; A teardown that can't close a GGUF file still closes the safetensors ones. A file opened before the retry must
+;; be tracked again, so the retry closes it.
+(def- test-retry ((log i64) (dir str)) -> i64 (!ffi !fs-ro !try)
+  (let* ((handles (free-handles)) (fds (fd-count)) (st (rt/rt-state-new 1)) (r (make-run st log))
+         (path (list (cat dir "/static.safetensors"))) (old (id-of (io-ok r "ST_OPEN" path)))
+         (id (io-ok r "GGUF_OPEN" (list (cat dir "/static.gguf")))) (file (ffi-handle-get id)))
+    (ffi-handle-set id "not a GGUF file")
+    (same "failing teardown" 'err (car (io/io-teardown-all! st)))
+    (same "descriptors after a failing teardown" (fx+ fds 1) (fd-count))
+    (stale r "file before a failing teardown" old)
+    (io-ok r "ST_OPEN" path)
+    (ffi-handle-set id file)
+    (must "retry" (io/io-teardown-all! st))
+    (same "descriptors after the retry" fds (fd-count))
+    (same "handles after the retry" handles (free-handles))
+    (rt/rt-state-destroy! st)))
+
+;; ---- Comparison with io.register ----
+
+;; First part of a program that runs the same calls through io.register's registry and statically. Both ways share
+;; one session, so either accepts the other's handles, except for safetensors files and writers. Each side has its
+;; own IDs for those and refuses the other's, so the calls that take one run with a pair of them.
+(def- parity-base () -> (list any)
+  '((import cpu.rt_iface :as rt)
+    (import io.static_dispatch :as io)
+    (import io.register :as reg)
+    (import str :as s)
+
+    ;; The registry, the session, and a handle to the set of verbs that succeeded with equal results.
+    (struct Env (r rt/VerbRegistry) (st rt/RtState) (log i64))
+
+    (def- same ((label str) (want any) (got any)) -> i64
+      (if (equal want got) 0 (error (cat label ": registry gives " (str want) ", static gives " (str got)))))
+
+    ;; Logs a verb.
+    (def- note ((e Env) (verb str)) -> i64 !ffi
+      (ffi-handle-set (env-log e) (map-put (ffi-handle-get (env-log e)) verb t)))
+
+    ;; Runs a verb both ways, each with its own arguments, and requires equal results. Returns the value, or the
+    ;; error.
+    (def- each ((e Env) (verb str) (a (list str)) (b (list str))) -> any (!ffi !dyn !try)
+      (let ((want (rt/verb-dispatch (env-r e) (env-st e) verb a)))
+        (same (cat verb " " (str a)) want (io/io-dispatch-verb (env-st e) verb b))
+        (if (eq (car want) 'ok) (note e verb) 0)
+        (cdr want)))
+
+    ;; Like each, with the same arguments.
+    (def- both ((e Env) (verb str) (args (list str))) -> any (!ffi !dyn !try) (each e verb args args))
+
+    ;; Like each, with a pair of IDs in front of the same arguments.
+    (def- by-id ((e Env) (verb str) (ids (pair str str)) (args (list str))) -> any (!ffi !dyn !try)
+      (each e verb (cons (car ids) args) (cons (cdr ids) args)))
+
+    ;; Runs a verb both ways with separate arguments, for calls whose results or targets differ. Both must
+    ;; succeed. Returns (registry value . static value).
+    (def- two ((e Env) (verb str) (a (list str)) (b (list str))) -> (pair any any) (!ffi !dyn !try)
+      (let ((x (rt/verb-dispatch (env-r e) (env-st e) verb a)) (y (io/io-dispatch-verb (env-st e) verb b)))
+        (if (and (eq (car x) 'ok) (eq (car y) 'ok)) 0
+          (error (cat verb " must succeed: registry gives " (str x) ", static gives " (str y))))
+        (note e verb)
+        (cons (cdr x) (cdr y))))
+
+    ;; Like two, with the same arguments and equal values.
+    (def- alike ((e Env) (verb str) (a (list str)) (b (list str))) -> any (!ffi !dyn !try)
+      (let ((v (two e verb a b))) (same verb (car v) (cdr v)) (car v)))
+
+    ;; The dtype, shape and bytes of a tensor.
+    (def- contents ((e Env) (h i64)) -> (list any) !ffi
+      (let ((slot (cdr (rt/rt-tensor-get (env-st e) h))))
+        (list (rt/tensorslot-dtype slot) (rt/tensorslot-shape slot)
+              (ffi-read-bytes (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot)))))
+
+    ;; Requires equal tensors for a pair of handles.
+    (def- tensors ((e Env) (label str) (hs (pair any any))) -> i64 !ffi
+      (same (cat label " tensor") (contents e (car hs)) (contents e (cdr hs))))
+
+    ;; Two new zeroed tensors, as handles.
+    (def- blanks ((e Env) (dt i64) (n i64)) -> (pair i64 i64) !ffi
+      (cons (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! (env-st e) dt (list n) nil)))
+            (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! (env-st e) dt (list n) nil)))))
+
+    ;; True for verbs that treat a single argument as a filesystem path.
+    (def- path-verb? ((verb str)) -> bool
+      (case verb
+        (("ST_OPEN" "ST_OPEN_INDEX" "ST_SAVE_BEGIN" "SAFETENSORS_OPEN" "SAFETENSORS_OPEN_INDEX"
+          "SAFETENSORS_SAVE_BEGIN" "GGUF_OPEN" "GGUF_SAVE" "NPY_INFO" "NPY_LOAD" "NPZ_LIST" "NPZ_SAVE") t)
+        (else nil)))
+
+    ;; Requires the same path-verb? answer for every verb and returns how many it checked. This is a loop because
+    ;; (map f xs) builds a map with the key f and never calls f.
+    (def- expect-path-verbs ((verbs (list str)) (want any) (n i64)) -> i64
+      (if (null verbs)
+        n
+        (progn (same (cat "path-verb? " (car verbs)) want (path-verb? (car verbs)))
+               (expect-path-verbs (cdr verbs) want (fx+ n 1)))))
+
+    ;; Verifies path-verb? covers all 12 single-arg path verbs (including GGUF_SAVE and NPZ_SAVE) and rejects unsafe paths.
+    (def- check-path-verbs ((e Env)) -> i64 (!ffi !dyn !try)
+      (let ((yes (list "ST_OPEN" "ST_OPEN_INDEX" "ST_SAVE_BEGIN" "SAFETENSORS_OPEN" "SAFETENSORS_OPEN_INDEX"
+                       "SAFETENSORS_SAVE_BEGIN" "GGUF_OPEN" "GGUF_SAVE" "NPY_INFO" "NPY_LOAD" "NPZ_LIST" "NPZ_SAVE"))
+            (no (list "ST_CLOSE" "GGUF_CLOSE" "NPY_SAVE" "NPZ_LOAD" "DLPACK_EXPORT" "WIRE_PARSE_F64")))
+        (same "path verbs checked" 12 (expect-path-verbs yes t 0))
+        (same "other verbs checked" 6 (expect-path-verbs no nil 0))
+        (same "GGUF_SAVE unsafe" "ERR_INVALID_ARG" (rt/rterr-code (both e "GGUF_SAVE" (list "../x"))))
+        (same "GGUF_SAVE empty" "ERR_INVALID_ARG" (rt/rterr-code (both e "GGUF_SAVE" (list ""))))
+        (same "NPZ_SAVE unsafe" "ERR_INVALID_ARG" (rt/rterr-code (both e "NPZ_SAVE" (list "../x"))))
+        (same "NPZ_SAVE empty" "ERR_INVALID_ARG" (rt/rterr-code (both e "NPZ_SAVE" (list ""))))
+        0))
+
+    ;; Runs one sweep case. Path-taking verbs get "" instead of "-1" so ALIEN_ML_IO_ROOT cannot make "-1" a valid
+    ;; relative path. Any writer that unexpectedly opens is aborted before failing.
+    (def- sweep-one ((e Env) (verb str) (raw (list str))) -> i64 (!ffi !dyn !try)
+      (let ((args (if (and (path-verb? verb) (equal raw (list "-1"))) (list "") raw)))
+        (if (or (equal verb "ST_SAVE_BEGIN") (equal verb "SAFETENSORS_SAVE_BEGIN"))
+          (let ((want (rt/verb-dispatch (env-r e) (env-st e) verb args))
+                (got (io/io-dispatch-verb (env-st e) verb args))
+                (abort (if (equal verb "ST_SAVE_BEGIN") "ST_SAVE_ABORT" "SAFETENSORS_SAVE_ABORT")))
+            (if (eq (car want) 'ok) (rt/verb-dispatch (env-r e) (env-st e) abort (list (str (cdr want)))) 0)
+            (if (eq (car got) 'ok) (io/io-dispatch-verb (env-st e) abort (list (str (cdr got)))) 0)
+            (if (or (eq (car want) 'ok) (eq (car got) 'ok))
+              (error (cat verb " " (str args) " must fail: registry gives " (str want) ", static gives " (str got)))
+              (same (cat verb " " (str args)) want got)))
+          (progn (both e verb args) 0))))
+
+    ;; Runs every verb on every argument list and counts the comparisons.
+    (def- sweep ((e Env) (verbs (list str)) (rows (list (list str))) (left (list (list str))) (n i64))
+      -> i64 (!ffi !dyn !try)
+      (cond
+        ((null verbs) n)
+        ((null left) (sweep e (cdr verbs) rows rows n))
+        (t (sweep-one e (car verbs) (car left)) (sweep e verbs rows (cdr left) (fx+ n 1)))))
+
+    ;; Counts the registry verbs that have a static tag.
+    (def- covered ((names (list str)) (tags (map str i64)) (n i64)) -> i64
+      (if (null names) n (covered (cdr names) tags (if (map-has tags (car names)) (fx+ n 1) n))))
+
+    ;; Compares both dispatchers with verb-dispatch on a poisoned session. All but SHUTDOWN must be refused.
+    (def- gate ((e Env) (names (list str)) (refused i64)) -> i64 (!ffi !dyn !try)
+      (if (null names)
+        refused
+        (let* ((verb (car names)) (err (both e verb nil)))
+          (gate e (cdr names) (if (equal (rt/rterr-code err) "ERR_SESSION_POISONED") (fx+ refused 1) refused)))))))
+
+;; Second part: successful calls of every direct verb except the safetensors ones.
+(def- parity-files () -> (list any)
+  '(;; GGUF: each side closes the file the other one opened.
+    (def- gguf ((e Env) (dir str) (h str)) -> i64 (!ffi !dyn !fs-ro !try)
+      (let* ((pa (cat dir "/a.gguf")) (pb (cat dir "/b.gguf")) (tail (list "w" h "--meta" "k" "u32" "7")))
+        (alike e "GGUF_SAVE" (cons pa tail) (cons pb tail))
+        (same "GGUF_SAVE file" (read-file pa) (read-file pb))
+        (let* ((ids (two e "GGUF_OPEN" (list pa) (list pa))) (id (str (cdr ids))) (w (list id "w")))
+          (both e "GGUF_LIST" (list id))
+          (both e "GGUF_META" (list id "k"))
+          (both e "GGUF_INFO" w)
+          (tensors e "GGUF_LOAD" (two e "GGUF_LOAD" w w))
+          (tensors e "GGUF_LOAD_DEQUANT_F32" (two e "GGUF_LOAD_DEQUANT_F32" w w))
+          (alike e "GGUF_CLOSE" (list id) (list (str (car ids))))
+          (both e "GGUF_LIST" (list id))
+          0)))
+
+    (def- npy ((e Env) (dir str) (h str)) -> i64 (!ffi !dyn !fs-ro !try)
+      (let ((na (cat dir "/a.npy")) (nb (cat dir "/b.npy")) (za (cat dir "/a.npz")) (zb (cat dir "/b.npz")))
+        (alike e "NPY_SAVE" (list na h "2.0") (list nb h "2.0"))
+        (same "NPY_SAVE file" (read-file na) (read-file nb))
+        (both e "NPY_INFO" (list na))
+        (tensors e "NPY_LOAD" (two e "NPY_LOAD" (list na) (list na)))
+        (alike e "NPZ_SAVE" (list za "x" h "y" h) (list zb "x" h "y" h))
+        (same "NPZ_SAVE file" (read-file za) (read-file zb))
+        (both e "NPZ_LIST" (list za))
+        (tensors e "NPZ_LOAD" (two e "NPZ_LOAD" (list za "y") (list za "y")))))
+
+    ;; Wire frames, then DLPack and SHM, where each side reads what the other one exported.
+    (def- transport ((e Env) (tag str) (h str)) -> i64 (!ffi !dyn !try)
+      (let ((seq "18446744073709551615") (na (cat "/alien_ml_parity_" tag "a")) (nb (cat "/alien_ml_parity_" tag "b")))
+        (both e "WIRE_FRAME_DECODE" (list (both e "WIRE_FRAME_ENCODE" (list "7" seq "PING" "body"))))
+        (both e "WIRE_PARSE_F64" (list "-1.5"))
+        (let* ((ids (two e "DLPACK_EXPORT" (list h) (list h))) (x (str (car ids))) (y (str (cdr ids)))
+               (vs (two e "DLPACK_IMPORT" (list y) (list x)))
+               (hs (cons (rt/tensorslot-handle (car vs)) (rt/tensorslot-handle (cdr vs)))))
+          (tensors e "DLPACK_IMPORT" hs)
+          (alike e "DLPACK_RELEASE" (list (str (cdr hs))) (list (str (car hs))))
+          (alike e "DLPACK_RELEASE" (list x) (list y))
+          (both e "DLPACK_RELEASE" (list y)))
+        (let* ((ids (two e "SHM_CREATE" (list na "256") (list nb "256"))) (x (str (car ids))) (y (str (cdr ids)))
+               (more (two e "SHM_ATTACH" (list nb) (list na))))
+          (alike e "SHM_UNLINK" (list na) (list nb))
+          (alike e "SHM_EXPORT" (list x h) (list y h))
+          (let ((vs (two e "SHM_IMPORT" (list (str (car more))) (list (str (cdr more))))))
+            (tensors e "SHM_IMPORT" (cons (rt/tensorslot-handle (car vs)) (rt/tensorslot-handle (cdr vs)))))
+          (alike e "SHM_CLOSE" (list x) (list y))
+          (alike e "SHM_CLOSE" (list (str (cdr more))) (list (str (car more))))
+          (both e "SHM_CLOSE" (list y)))
+        0))))
+
+;; Third part: successful calls of every safetensors and W4 verb.
+(def- parity-safetensors () -> (list any)
+  '(;; ST_STAT fields without the two that measure time.
+    (def- counters ((fields (list str))) -> (list str)
+      (cond
+        ((null fields) nil)
+        ((or (s/starts-with (car fields) "load_ms=") (s/starts-with (car fields) "load_gbps=")) (counters (cdr fields)))
+        (t (cons (car fields) (counters (cdr fields))))))
+
+    ;; Opens a file both ways and returns the pair of its IDs. The rest of the replies must be equal.
+    (def- opened ((e Env) (verb str) (path str)) -> (pair str str) (!ffi !dyn !try)
+      (let* ((v (two e verb (list path) (list path))) (a (s/split-ws (car v))) (b (s/split-ws (cdr v))))
+        (same verb (cdr a) (cdr b))
+        (cons (car a) (car b))))
+
+    ;; Each side must refuse the ID of the other one, and two registries those of each other.
+    (def- foreign ((e Env) (e2 Env) (path str)) -> i64 (!ffi !dyn !try)
+      (let* ((ids (opened e "ST_OPEN" path)) (ids2 (opened e2 "ST_OPEN" path))
+             (stale "stale or unknown safetensors file id"))
+        (same "ID of the other side" stale (rt/rterr-msg (by-id e "ST_CLOSE" (cons (cdr ids) (car ids)) nil)))
+        (same "ID of the second registry" stale (rt/rterr-msg (both e "ST_CLOSE" (list (car ids2)))))
+        (same "ID of the first registry" stale (rt/rterr-msg (both e2 "ST_CLOSE" (list (car ids)))))
+        (by-id e "ST_CLOSE" ids nil)
+        (by-id e2 "ST_CLOSE" ids2 nil)
+        0))
+
+    ;; Runs an ST or W4 load from the file with these IDs into a separate tensor on each side and compares those.
+    (def- load-pair ((e Env) (verb str) (f (pair str str)) (out (pair i64 i64)) (after (list str)))
+      -> i64 (!ffi !dyn !try)
+      (alike e verb (append (list (car f) "w" (str (car out))) after) (append (list (cdr f) "w" (str (cdr out))) after))
+      (tensors e verb out))
+
+    ;; Both W4 loaders on matrix w of file f.
+    (def- w4 ((e Env) (p str) (f (pair str str))) -> i64 (!ffi !dyn !try)
+      (let ((pk (blanks e (rt/DT-U32) 256)) (sc (blanks e (rt/DT-F16) 2)) (cd (blanks e (rt/DT-U8) 32))
+            (sc1 (blanks e (rt/DT-F32) 1)) (cd1 (blanks e (rt/DT-U8) 16)) (slice (list "32" "1" "1" "0" "32" "w")))
+        (alike e (cat p "LOAD_QUANT_W4") (list (car f) (str (car pk)) (str (car sc)) (str (car cd)) "32" "w")
+               (list (cdr f) (str (cdr pk)) (str (cdr sc)) (str (cdr cd)) "32" "w"))
+        (tensors e "packed W4" pk) (tensors e "W4 scales" sc) (tensors e "W4 codes" cd)
+        (alike e (cat p "LOAD_QUANT_W4_SLICE") (cons (car f) (cons (str (car cd1)) (cons (str (car sc1)) slice)))
+               (cons (cdr f) (cons (str (cdr cd1)) (cons (str (cdr sc1)) slice))))
+        (tensors e "W4 slice scales" sc1) (tensors e "W4 slice codes" cd1)
+        (by-id e (cat p "LOAD_QUANT_W4") f (list (str (car pk)) (str (car sc)) "0" "48" "w"))
+        0))
+
+    ;; All safetensors verbs with this name prefix, on a 2x32 matrix.
+    (def- safetensors ((e Env) (dir str) (p str) (h str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+      (let* ((pa (cat dir "/a.st")) (pb (cat dir "/b.st")) (index (cat dir "/a.index.json"))
+             (w (two e (cat p "SAVE_BEGIN") (list pa) (list pb))))
+        (by-id e (cat p "SAVE_ADD") w (list "w:2x32" h))
+        (by-id e (cat p "SAVE_ADD") w (list "w:2x32" h))
+        (by-id e (cat p "SAVE_COMMIT") w nil)
+        (same "saved file" (read-file pa) (read-file pb))
+        (by-id e (cat p "SAVE_ABORT") (two e (cat p "SAVE_BEGIN") (list pa) (list pa)) nil)
+        (write-file index "{\"weight_map\":{\"w\":\"a.st\"}}")
+        (let ((fi (opened e (cat p "OPEN_INDEX") index)) (f (opened e (cat p "OPEN") pa)))
+          (by-id e (cat p "LIST") fi (list "0" "9"))
+          (by-id e (cat p "INFO") f (list "w"))
+          (by-id e (cat p "INFO") f (list "missing"))
+          (let ((hs (two e (cat p "LOAD") (list (car f) "w" "raw") (list (cdr f) "w" "raw"))))
+            (tensors e "LOAD" (cons (cdr (rt/arg-i64 (list (car hs)) 0 "h")) (cdr (rt/arg-i64 (list (cdr hs)) 0 "h")))))
+          (load-pair e (cat p "LOAD_INTO") f (blanks e (rt/DT-F32) 65) (list "1"))
+          (load-pair e (cat p "LOAD_SLICE_INTO") fi (blanks e (rt/DT-F32) 6) (list "0" "2" "3" "3"))
+          (w4 e p f)
+          (let ((v (two e (cat p "STAT") nil nil)))
+            (same "STAT" (counters (s/split-ws (car v))) (counters (s/split-ws (cdr v)))))
+          (by-id e (cat p "CLOSE") f nil)
+          (by-id e (cat p "CLOSE") f nil)
+          (both e (cat p "TEARDOWN") nil)
+          (both e (cat p "STAT") nil)
+          0)))))
+
+;; Last part: runs it all, then argument errors, teardown and the poison gate. The arguments are the program's own
+;; path and a directory for files.
+(def- parity-main () -> (list any)
+  '(;; 64 different f32 values as bytes.
+    (def- ramp ((i i64) (acc (list str))) -> str
+      (if (fx= i 0) (bytes-concat acc)
+        (ramp (fx- i 1) (cons (bytes-u32 (f64->f32-bits (f64- (f64 (fxmod (fx* i 37) 64)) 31.5))) acc))))
+
+    ;; Descriptors of this process.
+    (def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+    ;; One teardown must close what either dispatcher left open.
+    (def- teardown ((e Env) (dir str)) -> i64 (!ffi !dyn !fs-ro !try)
+      (let ((fds (fd-count)) (gg (list (cat dir "/a.gguf"))))
+        (opened e "ST_OPEN" (cat dir "/a.st"))
+        (two e "GGUF_OPEN" gg gg)
+        (same "open files" (fx+ fds 4) (fd-count))
+        (same "teardown" (rt/ok-val 0) (io/io-teardown-all! (env-st e)))
+        (same "files after teardown" fds (fd-count))
+        (same "second teardown" (rt/ok-val 0) (reg/io-teardown-all! (env-st e)))))
+
+    ;; Every handle that is still free.
+    (def- take-handles ((acc (list i64))) -> (list i64) !ffi
+      (let ((h (ffi-handle-new 1))) (if (fx= h 0) acc (take-handles (cons h acc)))))
+
+    ;; Frees them again and counts them.
+    (def- release-handles ((xs (list i64)) (n i64)) -> i64 !ffi
+      (if (null xs) n (progn (ffi-handle-free (car xs)) (release-handles (cdr xs) (fx+ n 1)))))
+
+    ;; A new session must give equal answers with n handles free, also for the calls that would open its first file.
+    ;; Returns how many calls the sweep compared.
+    (def- few-handles ((r rt/VerbRegistry) (log i64) (dir str) (rows (list (list str))) (n i64))
+      -> i64 (!ffi !dyn !fs-ro !try)
+      (let* ((st (rt/rt-state-new 1)) (e (make-env r st log)) (held (take-handles nil)) (fds (fd-count))
+             (missing (list (cat dir "/missing"))) (old "stale or unknown safetensors file id"))
+        (if (fx= n 0) 0 (ffi-handle-free (car held)))
+        (same "ST_STAT" "open_files=0" (car (s/split-ws (both e "ST_STAT" nil))))
+        (same "ST_TEARDOWN" "" (both e "ST_TEARDOWN" nil))
+        (same "ST_CLOSE" old (rt/rterr-msg (both e "ST_CLOSE" (list "999"))))
+        (same "ST_LIST" old (rt/rterr-msg (both e "ST_LIST" (list "999" "0" "9"))))
+        (same "ST_OPEN" "ERR_IO" (rt/rterr-code (both e "ST_OPEN" missing)))
+        (same "ST_OPEN_INDEX" "ERR_IO" (rt/rterr-code (both e "ST_OPEN_INDEX" missing)))
+        (same "GGUF_OPEN" "ERR_IO" (rt/rterr-code (both e "GGUF_OPEN" missing)))
+        (same "ST_OPEN token" "bad path token" (rt/rterr-msg (both e "ST_OPEN" (list "%zz"))))
+        (let ((swept (sweep e (io/io-static-verb-names) rows rows 0)))
+          ;; The registry must also fail cleanly when it can't note a file that did open.
+          (if (fx= n 0)
+            (same "registry open" "no free handle for the IO ledger"
+                  (rt/rterr-msg (cdr (rt/verb-dispatch r st "ST_OPEN" (list (cat dir "/a.st"))))))
+            0)
+          (same "ST_STAT after a failed open" "open_files=0" (car (s/split-ws (both e "ST_STAT" nil))))
+          (same "free handles" n (release-handles (take-handles nil) 0))
+          (same "descriptors" fds (fd-count))
+          (release-handles (if (fx= n 0) held (cdr held)) 0)
+          (rt/rt-state-destroy! st)
+          swept)))
+
+    (def main () -> i64 (!ffi !dyn !fs !fs-ro !try !io)
+      (let* ((r (reg/register-io-verbs! (rt/verb-registry-new))) (all (rt/verb-names r)) (st (rt/rt-state-new 1))
+             (log (ffi-handle-new (map))) (e (make-env r st log)) (dir (nth 1 (sys-argv)))
+             (half (cat (bytes-byte 0) (bytes-byte 60)))
+             (h (str (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc-from-bytes! st (rt/DT-F16) (list 1) half)))))
+             (m (str (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc-from-bytes! st (rt/DT-F32) (list 64) (ramp 64 nil))))))
+             (rows (list nil (list "../x") (list "-1") (list "99999" "x") (list "1" "2" "PING" "body")
+                         (list "x" "2" "PING" "body") (list "1" "-2" "PING" "body") (list "/etc/hosts" "b" "c" "d" "e"))))
+        (gguf e dir h)
+        (npy e dir m)
+        (transport e (sub dir (fx- (len dir) 6) (len dir)) m)
+        (safetensors e dir "ST_" m)
+        (safetensors e dir "SAFETENSORS_" m)
+        (foreign e (make-env (reg/register-io-verbs! (rt/verb-registry-new)) st log) (cat dir "/a.st"))
+        (teardown e dir)
+        (check-path-verbs e)
+        (let ((n (sweep e (io/io-static-verb-names) rows rows 0))
+              (few (fx+ (few-handles r log dir rows 0) (few-handles r log dir rows 1)))
+              (done (len (ffi-handle-get log))))
+          (both e "SHUTDOWN" nil)
+          (rt/rt-set-poisoned! st)
+          (let ((refused (gate e (append (list "SHUTDOWN" "shutdown" "NO_SUCH_VERB") all) 0)))
+            (print (cat "static " (str (covered all (io/io-static-verb-tags) 0)) " of " (str (length all))
+                        ", succeeded " (str done) ", sweep " (str n) " and " (str few) " with few handles, poisoned "
+                        (str refused)))))
+        (same "final teardown" (rt/ok-val 0) (reg/io-teardown-all! st))
+        (rt/rt-state-destroy! st)))))
+
+;; The program as source text.
+(def- source ((forms (list any)) (acc str)) -> str
+  (if (null forms) acc (source (cdr forms) (cat acc (format-sexp (car forms)) "\n"))))
+
+;; Runs a command that must succeed and returns its output.
+(def- run ((label str) (cwd str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir cwd nil argv "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat label " exits with " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+;; Builds the comparison and runs it inside dir. It must report all 72 verbs as static, all 72 successful with equal
+;; results, 72 times 8 argument lists, the same again with 0 and 1 free handles, and all 72 names plus 2 others
+;; refused by the gate.
+(def- test-parity ((dir str)) -> i64 (!fs !exec)
+  (let ((src (cat dir "/parity.aln")) (bin (cat dir "/parity")))
+    (write-file src
+      (source (append (parity-base) (append (parity-files) (append (parity-safetensors) (parity-main)))) ""))
+    (run "parity build" "."
+         (list (sh/getenv-or "ALIEN_BIN" "build/alien") "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--file" src
+               "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))
+    (same "parity" "static 72 of 72, succeeded 72, sweep 576 and 1152 with few handles, poisoned 74"
+          (run "parity run" dir (list bin dir)))))
+
+;; ---- Suite ----
+
+;; Emits and verifies the PTX of both linked emitters: 9 TP4 kernels and the 5 W4 ones. Only the W4 emitter calls
+;; untyped closures.
+(def- test-emitters () -> i64
+  (let ((w4 (must "W4 PTX" (cg/emit-cabi-module 'sm_80
+                             (list (w4/k-l3-w4-gemv-m1) (w4/mk-l3-w4-gemm-mt "l3_w4_gemm_m16" 1 4)
+                                   (w4/mk-l3-w4-gemm-mt "l3_w4_gemm_m32" 2 3) (w4/mk-l3-w4-gemm-mt "l3_w4_gemm_m64" 4 2)
+                                   (w4/k-l3-w4-dequant))))))
+    (same "TP4 PTX" 'ok (car (tp4/emit-llama3-tp4-ptx-result)))
+    (same "W4 kernels" (cons 'ok 5) (cg/verify-cabi-ptx w4))))
+
+;; Runs everything that needs files. A private /tmp/alien_ml_* directory passes the path guard as it is.
+(def- suite ((dir str)) -> i64 (!ffi !fs !fs-ro !exec !try !io)
+  (let* ((st (rt/rt-state-new 1)) (log (ffi-handle-new (map))) (r (make-run st log)))
+    (test-st r dir "ST_")
+    (test-st r dir "SAFETENSORS_")
+    (print "[PASS] direct safetensors verbs: 14 ST, 14 SAFETENSORS, 4 W4")
+    (test-gguf r dir)
+    (test-npy r dir)
+    (test-dlpack r)
+    (test-dlpack-ids r)
+    (test-shm r dir)
+    (test-wire r)
+    (print "[PASS] other direct IO verbs: 8 GGUF, 6 NPY/NPZ, 3 DLPACK, 6 SHM, 3 WIRE")
+    (test-bulk r dir)
+    (test-ckpt r dir)
+    (test-tok r dir)
+    (print "[PASS] planned IO verbs, dispatched and run: 4 BULK, 4 CKPT, 6 TOK")
+    (same "verbs that succeeded" 72 (len (ffi-handle-get log)))
+    (print "[PASS] all 72 IO verbs succeeded without the dynamic-call effect")
+    (test-id-blocks)
+    (test-ids log dir)
+    (print "[PASS] safetensors IDs: never reused by another state or after a teardown, no block past the last one")
+    (test-pages r dir "ST_")
+    (test-pages r dir "SAFETENSORS_")
+    (test-first-calls log dir "ST_")
+    (test-first-calls log dir "SAFETENSORS_")
+    (print "[PASS] later ST_LIST pages, and every opening verb as the first call of a state")
+    (test-few-handles log dir)
+    (print "[PASS] 0, 1 and 2 free handles: calls that open nothing give their usual answer and keep no handle")
+    (test-retry log dir)
+    (test-teardown log dir)
+    (print "[PASS] teardown: a poisoned session closes every descriptor and frees every handle")
+    (must "teardown" (io/io-teardown-all! st))
+    (ffi-handle-free log)
+    (rt/rt-state-destroy! st)
+    (test-parity dir)
+    (print "[PASS] io.register parity: 72 of 72 verbs with equal results, equal errors, equal poison gate")
+    0))
+
+;; Runs the whole suite. The effects beyond !ffi and !try are for running planned commands, files, the compiler and
+;; the report.
+
+;; Proves safetensors-context-new! raises "safetensors registry handle table full" only once every
+;; FFI handle slot (all 62) is occupied, leaks nothing, and all 62 slots are usable again after release.
+(def- alloc-until-full ((n i64)) -> (pair i64 str) (!ffi !try)
+  (if (fx> n 512)
+    (cons n "did-not-exhaust")
+    (let ((r (xa-try (lambda () -> int (sft/safetensors-context-new!)))))
+      (if (eq (at r 0) 'ok)
+        (let ((res (alloc-until-full (fx+ n 1))))
+          (sft/safetensors-context-free! (int (at r 1)))
+          res)
+        (let* ((probe (ffi-handle-new 0))
+               (_p (if (fx= probe 0) 0 (ffi-handle-free probe))))
+          (if (not (fx= probe 0))
+            (cons n "raw-handle-still-free")
+            (cons n (str (at r 1)))))))))
+
+(def- check-handle-exhaustion! () -> i64 (!ffi !try)
+  (let* ((r1 (alloc-until-full 0))
+         (n1 (car r1))
+         (m1 (cdr r1))
+         (r2 (alloc-until-full 0))
+         (n2 (car r2))
+         (m2 (cdr r2)))
+    (cond
+      ((or (fx< n1 62) (not (fx= n1 n2)))
+       (error (cat "expected all 62 handles usable before and after release, got " (str n1) " then " (str n2))))
+      ((or (not (equal m1 "safetensors registry handle table full"))
+           (not (equal m2 "safetensors registry handle table full")))
+       (error (cat "expected handle table full error, got: " m1 " / " m2)))
+      (t 0))))
+
+(def main () -> i64 (!ffi !fs !fs-ro !exec !try !io)
+  (progn
+    (check-table "IO" 72 (io/io-static-verb-count) (io/io-static-verb-names) (io/io-static-verb-tags))
+    (print "[PASS] tables: 0 CPU and 72 IO verbs, no repeated name or tag")
+    (test-gate)
+    (print "[PASS] session gate: ERR_SESSION_POISONED for all but SHUTDOWN, ERR_UNKNOWN_VERB otherwise")
+    (test-emitters)
+    (check-handle-exhaustion!)
+    (print "[PASS] co-link: emit_llama3_tp4 (9 kernels) and emit_llama3_w4 (5) emit verified PTX in this program")
+    (sh/with-temp-dir-in "/tmp" "alien_ml_static" suite)))

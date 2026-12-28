@@ -3,10 +3,12 @@
 ;;; SHM_EXPORT id tensor copies into a segment; SHM_IMPORT id returns an owning tensor slot.
 ;;; SHM_CLOSE id drops a mapping; SHM_UNLINK name removes the name, not existing mappings.
 ;;; Serialize operations on each RtState and call shm-close-all! before destroying it.
+;;; register-shm-verbs! is a macro, so it can't be passed as a function.
 (module io.shm
   (import cpu.rt_iface :as rt)
   (import io.bulk_io :as bulk)
-  (export register-shm-verbs! shm-name-valid? shm-close-all!)
+  (export register-shm-verbs! create-verb attach-verb export-verb import-verb close-verb unlink-verb
+          shm-name-valid? shm-close-all!)
 
   (extern-c sh-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
   (extern-c sh-unlink "shm_unlink" ((name c-str)) -> i32)
@@ -205,42 +207,44 @@
     (if (fx= (length args) arity) (rt/arg-u64 args 0 "mapping") (rt/err-val "ERR_INVALID_ARG" "invalid shared memory arguments")))
 
   ;; Validate name and requested payload capacity before creating a named object.
-  (def- create-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+  (def create-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
     (let ((name (name-arg args 2)) (size (rt/arg-u64 args 1 "capacity")))
       (cond ((eq (car name) 'err) name) ((eq (car size) 'err) size) (t (create! st (cdr name) (cdr size))))))
 
   ;; Attach to an existing segment by its validated POSIX name.
-  (def- attach-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+  (def attach-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
     (let ((name (name-arg args 1))) (if (eq (car name) 'err) name (attach! st (cdr name)))))
 
   ;; Write a live tensor into a session-owned segment.
-  (def- export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((id (id-arg args 2)) (slot (rt/arg-tensor st args 1 "tensor")))
       (cond ((eq (car id) 'err) id) ((eq (car slot) 'err) slot)
             (t (transfer! st (find-entry st (cdr id)) (cdr slot) t)))))
 
   ;; Read the published tensor from a session-owned segment.
-  (def- import-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def import-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((id (id-arg args 1))) (if (eq (car id) 'err) id (transfer! st (find-entry st (cdr id)) nil nil))))
 
   ;; Close the tracked mapping, never a numeric fd supplied by the caller.
-  (def- close-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def close-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((id (id-arg args 1)))
       (if (eq (car id) 'err) id
         (let ((link (locate (ffi-ptr-add (rt/rtstate-raw st) (list-anchor)) (cdr id))))
           (if (= link 0) (rt/err-val "ERR_NOT_FOUND" "unknown shared memory mapping") (close-entry! link))))))
 
   ;; Remove only a validated name; open mappings retain their independent lifetime.
-  (def- unlink-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def unlink-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((name (name-arg args 1)))
       (cond ((eq (car name) 'err) name) ((fx= (sh-unlink (cdr name)) 0) (rt/ok-val 0))
             (t (rt/err-val "ERR_IO" "cannot unlink shared memory")))))
 
   ;; Register all six POSIX tensor transport verbs on the functional registry.
-  (def register-shm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
-    (let* ((r1 (rt/verb-register! reg "SHM_CREATE" create-verb))
-           (r2 (rt/verb-register! r1 "SHM_ATTACH" attach-verb))
-           (r3 (rt/verb-register! r2 "SHM_EXPORT" export-verb))
-           (r4 (rt/verb-register! r3 "SHM_IMPORT" import-verb))
-           (r5 (rt/verb-register! r4 "SHM_CLOSE" close-verb)))
-      (rt/verb-register! r5 "SHM_UNLINK" unlink-verb))))
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from io.static_dispatch link with code that calls untyped closures.
+  (defmacro register-shm-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "SHM_CREATE" create-verb))
+            (r2# (rt/verb-register! r1# "SHM_ATTACH" attach-verb))
+            (r3# (rt/verb-register! r2# "SHM_EXPORT" export-verb))
+            (r4# (rt/verb-register! r3# "SHM_IMPORT" import-verb))
+            (r5# (rt/verb-register! r4# "SHM_CLOSE" close-verb)))
+       (rt/verb-register! r5# "SHM_UNLINK" unlink-verb))))

@@ -22,6 +22,8 @@
 ;;;   ST_SAVE_COMMIT wid                   -> "file-bytes"
 ;;;   ST_STAT                              -> "key=value ..."
 ;;;   ST_TEARDOWN                          -> "" (closes every file and writer of the calling RtState)
+;;;
+;;; register-safetensors-verbs! and register-safetensors-context! are macros, so they can't be passed as functions.
 
 (module io.safetensors
   (import cpu.rt_iface :as rt)
@@ -31,8 +33,11 @@
   (import json_scan :as js)
   (import str :as s)
   (export register-safetensors-verbs! register-safetensors-context! safetensors-verb-names safetensors-teardown!
-          safetensors-context-new! safetensors-call! st-open! st-close! st-list! st-load! st-load-into!
-          st-save-begin! st-save-add! st-save-commit! parse-st-header parse-st-index
+          safetensors-registry-context! safetensors-context-new! safetensors-context-free! safetensors-id-block
+          safetensors-call! StRoot make-stroot stroot-next-id stroot-sessions StSlot make-stslot stslot-p stslot-root stslot-owner
+          st-open! st-open-index! st-close! st-list! st-info! st-load! st-load-into! st-load-slice-into!
+          st-save-begin! st-save-add! st-save-commit! st-save-abort! st-stat! st-teardown!
+          parse-st-header parse-st-index
           StTensor make-sttensor sttensor-name sttensor-dtype sttensor-shape sttensor-numel sttensor-nbytes
           sttensor-begin sttensor-shard)
 
@@ -47,9 +52,6 @@
 
   ;; Tagged outcome shared with the verb contract: `(ok . value)` or `(err . RtErr)`.
   (type Res (pair sym any))
-
-  ;; A verb body before it is closed over the state handle of its registry.
-  (type Verb (fn (int rt/RtState (list str)) Res !ffi))
 
   ;; Header cap: the runtime's string limit. A 64 MiB header describes roughly half a million tensors.
   (def- MAX-HEADER () -> i64 67108864)
@@ -86,8 +88,12 @@
     (files (map i64 StFile)) (writers (map i64 StWriter))
     (tensors-loaded i64) (bytes-loaded i64) (load-ns i64) (bytes-saved i64))
 
-  ;; Root record behind the registry handle. Ids only grow, so a closed id can never name a newer file.
+  ;; Root record behind a context handle. Every context numbers from its own id block (see safetensors-id-block),
+  ;; so an id that was closed, or that another context issued, can never name a file or writer here.
   (struct StRoot (next-id i64) (sessions (map int StSession)))
+
+  ;; Lets one ffi-handle hold a StRoot beside an owner's own state (such as io.ledger) without a second handle.
+  (struct StSlot (root StRoot) (owner any))
 
   ;; Binds each payload in order and returns the first error unchanged.
   (defmacro let-ok (bindings &rest body)
@@ -625,9 +631,21 @@
 
   (def- empty-session () -> StSession (make-stsession (map) (map) 0 0 0 0))
 
-  ;; Root record of a registry. The handle is only visible on the thread that registered the verbs.
+  ;; Extracts the StRoot from a bare StRoot or an owner-wrapped StSlot.
+  (def- root-unpack ((v any)) -> any
+    (cond ((stroot-p v) v) ((stslot-p v) (stslot-root v)) (t nil)))
+
+  ;; Writes root back into ctx, keeping the owner field if ctx holds a StSlot.
+  (def- root-put! ((ctx int) (root StRoot)) -> i64 !ffi
+    (if (= ctx 0)
+      0
+      (let ((cur (ffi-handle-get ctx)))
+        (ffi-handle-set ctx (if (stslot-p cur) (make-stslot root (stslot-owner cur)) root)))))
+
+  ;; Root record of a context, whose handle is only visible on the thread that created it. Context 0 stands for a
+  ;; state that never opened anything. It has no sessions and needs no handle, and nothing can be opened in it.
   (def- root-get ((ctx int)) -> Res !ffi
-    (let ((r (ffi-handle-get ctx)))
+    (let ((r (if (= ctx 0) (make-stroot 0 (map)) (root-unpack (ffi-handle-get ctx)))))
       (if (null r)
         (rt/err-val "ERR_INTERNAL" "safetensors verbs must run on the thread that registered them")
         (rt/ok-val r))))
@@ -641,13 +659,28 @@
   ;; Commits a session and moves the id counter past id.
   (def- session-put! ((ctx int) (st rt/RtState) (ss StSession) (id i64)) -> Res !ffi
     (let-ok (((root StRoot) (root-get ctx)))
-      (ffi-handle-set ctx (make-stroot (cu/imax (stroot-next-id root) (fx+ id 1))
-                                       (put (stroot-sessions root) (rt/rtstate-raw st) ss)))
+      (root-put! ctx (make-stroot (cu/imax (stroot-next-id root) (fx+ id 1))
+                                  (put (stroot-sessions root) (rt/rtstate-raw st) ss)))
       (rt/ok-val "")))
 
-  ;; Next unused id for a file or writer.
-  (def- fresh-id ((ctx int)) -> i64 !ffi
-    (let ((r (root-get ctx))) (if (eq (car r) 'err) 0 (stroot-next-id (cdr r)))))
+  ;; The first of the 2^24 - 1 ids that belong to an ffi-handle, or 0 if it has none. The generation above its slot
+  ;; byte comes from a counter of the whole process, so no two contexts share a block. A block fits a fixnum up to
+  ;; generation 2^35 - 1. Later ones, and handle 0, have no block, because wrapping around would issue ids again.
+  (def safetensors-id-block ((h i64)) -> i64
+    (let ((gen (fxshr h 8)))
+      (if (or (fx< gen 1) (fx> gen 34359738367)) 0 (fx+ (fxshl gen 24) 1))))
+
+  ;; Next unused id for a file or writer. A context that has used up its block takes that of a temporary handle.
+  (def- fresh-id ((ctx int)) -> Res !ffi
+    (let-ok (((root StRoot) (root-get ctx)))
+      (let ((id (stroot-next-id root)))
+        (cond
+          ((= ctx 0) (rt/err-val "ERR_OOM" "no free handle for the safetensors context"))
+          ((not (fx= (fxand id 16777215) 0)) (rt/ok-val id))
+          (t
+           (let* ((h (ffi-handle-new 0)) (block (safetensors-id-block h)))
+             (ffi-handle-free h)
+             (if (fx= block 0) (rt/err-val "ERR_OOM" "no free handle or id block for new safetensors ids") (rt/ok-val block))))))))
 
   (def- with-files ((ss StSession) (fs (map i64 StFile))) -> StSession
     (make-stsession fs (stsession-writers ss) (stsession-tensors-loaded ss) (stsession-bytes-loaded ss)
@@ -908,16 +941,20 @@
           ((null path) (bad "bad path token"))
           ((fx>= (len (stsession-files ss)) (MAX-FILES)) (rt/err-val "ERR_OOM" "too many open files (max 16)"))
           (t
+           ;; The file comes first, so that a bad path gets its own error even if there is no id left.
            (let-ok (((f StFile) (if is-index (open-index! path) (open-single! path))))
-             (let ((id (fresh-id ctx)))
-               (session-put! ctx st (with-files ss (put (stsession-files ss) id f)) id)
-               (rt/ok-val (string-join (list (str id) (str (len (stfile-tensors f))) (str (stfile-data-len f))
-                                             (str (stfile-header-len f))) " ")))))))))
+             (let ((r (fresh-id ctx)))
+               (if (eq (car r) 'err)
+                 (progn (close-file! f) r)
+                 (let (((id i64) (cdr r)))
+                   (session-put! ctx st (with-files ss (put (stsession-files ss) id f)) id)
+                   (rt/ok-val (string-join (list (str id) (str (len (stfile-tensors f))) (str (stfile-data-len f))
+                                                 (str (stfile-header-len f))) " ")))))))))))
 
   ;; Opens and validates one file in the calling thread's context.
   (def st-open! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args nil))
 
-  (def- st-open-index! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args t))
+  (def st-open-index! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args t))
 
   ;; Closes a file id. Tensors loaded from it stay valid.
   (def st-close! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
@@ -950,7 +987,7 @@
         (rt/ok-val (string-join (cons (str n) (cons (str (cu/imax start (car pg))) (reverse (cdr pg)))) " ")))))
 
   ;; Describes one tensor.
-  (def- st-info! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-info! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 2 "ST_INFO"))
              ((ss StSession) (session-get ctx st))
              ((f StFile) (file-arg ss args))
@@ -1000,7 +1037,7 @@
               (note-load! ctx st ss n t0)))))))
 
   ;; Loads rows [r0, r0+nr) and columns [c0, c0+nc) of a matrix, packed, into the start of a same-dtype slot.
-  (def- st-load-slice-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-load-slice-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 7 "ST_LOAD_SLICE_INTO"))
              ((r0 i64) (rt/arg-u64 args 3 "r0")) ((nr i64) (rt/arg-u64 args 4 "nr"))
              ((c0 i64) (rt/arg-u64 args 5 "c0")) ((nc i64) (rt/arg-u64 args 6 "nc"))
@@ -1031,10 +1068,9 @@
           ((null path) (bad "bad path token"))
           ((fx>= (len ws) (MAX-WRITERS)) (rt/err-val "ERR_OOM" "too many open writers (max 4)"))
           (t
-           (let-ok ((_checked (pg/path-guard-check-write path)))
-             (let ((id (fresh-id ctx)))
-               (session-put! ctx st (with-writers ss (put ws id (make-stwriter path nil (map))) 0) id)
-               (rt/ok-val (str id)))))))))
+           (let-ok ((_checked (pg/path-guard-check-write path)) ((id i64) (fresh-id ctx)))
+             (session-put! ctx st (with-writers ss (put ws id (make-stwriter path nil (map))) 0) id)
+             (rt/ok-val (str id))))))))
 
   ;; Splits `name[:shape]`. Without a shape the entry takes the slot's own.
   (def- save-spec ((tok str) (handle i64)) -> Res
@@ -1075,7 +1111,7 @@
         (if (eq (car r) 'err) r (rt/ok-val (str n))))))
 
   ;; Drops a writer. Nothing has reached the file system yet.
-  (def- st-save-abort! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-save-abort! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 1 "ST_SAVE_ABORT"))
              ((ss StSession) (session-get ctx st))
              ((iw (pair i64 StWriter)) (writer-arg ss args)))
@@ -1086,7 +1122,7 @@
     (cat (str (fx/ v 1000)) "." (s/pad-left (str (fxmod v 1000)) 3 "0")))
 
   ;; Reports open handles and transfer totals.
-  (def- st-stat! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-stat! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 0 "ST_STAT")) ((ss StSession) (session-get ctx st)))
       (let* ((ns (stsession-load-ns ss)) (b (stsession-bytes-loaded ss))
              (mgbps (if (fx= ns 0) 0 (f64->int (f64/ (f64* (f64 b) 1000.0) (f64 ns))))))
@@ -1106,81 +1142,90 @@
     (if (null ids) 0 (progn (close-file! (get fs (car ids))) (close-ids! fs (cdr ids)))))
 
   ;; Closes everything the calling RtState still holds, so a later state at the same address starts clean.
-  (def- st-teardown! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-teardown! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 0 "ST_TEARDOWN")) ((ss StSession) (session-get ctx st)) ((root StRoot) (root-get ctx)))
       (close-ids! (stsession-files ss) (map-keys (stsession-files ss)))
-      (ffi-handle-set ctx (make-stroot (stroot-next-id root) (del (stroot-sessions root) (rt/rtstate-raw st))))
+      (root-put! ctx (make-stroot (stroot-next-id root) (del (stroot-sessions root) (rt/rtstate-raw st))))
       (rt/ok-val "")))
 
-  ;; Registers each (name . verb) as a contract handler closed over the registry's state handle.
-  (def- bind-verbs! ((reg rt/VerbRegistry) (ctx int) (vs (list (pair str Verb)))) -> rt/VerbRegistry (!ffi !dyn)
-    (if (null vs)
+  ;; Passes every (name handler) row to the macro m after its own arguments, so the registrar and the name
+  ;; inventory can't disagree.
+  (defmacro with-verbs (m &rest args)
+    `(,m ,@args
+       ("ST_OPEN" st-open!)
+       ("ST_OPEN_INDEX" st-open-index!)
+       ("ST_CLOSE" st-close!)
+       ("ST_LIST" st-list!)
+       ("ST_INFO" st-info!)
+       ("ST_LOAD" st-load!)
+       ("ST_LOAD_INTO" st-load-into!)
+       ("ST_LOAD_SLICE_INTO" st-load-slice-into!)
+       ("ST_SAVE_BEGIN" st-save-begin!)
+       ("ST_SAVE_ADD" st-save-add!)
+       ("ST_SAVE_COMMIT" st-save-commit!)
+       ("ST_SAVE_ABORT" st-save-abort!)
+       ("ST_STAT" st-stat!)
+       ("ST_TEARDOWN" st-teardown!)))
+
+  ;; Conses the names of the rows.
+  (defmacro row-names (&rest rows)
+    (if (null rows) nil `(cons ,(car (car rows)) (row-names ,@(cdr rows)))))
+
+  ;; Registers each row as a contract handler closed over the context.
+  (defmacro bind-rows (reg ctx &rest rows)
+    (if (null rows)
       reg
-      (let ((f (cdr (car vs))))
-        (bind-verbs! (rt/verb-register! reg (car (car vs)) (lambda ((st rt/RtState) (args (list str))) (f ctx st args)))
-                     ctx (cdr vs)))))
+      `(rt/verb-register! (bind-rows ,reg ,ctx ,@(cdr rows)) ,(car (car rows))
+                          (lambda ((st rt/RtState) (args (list str))) (,(car (cdr (car rows))) ,ctx st args)))))
 
-  ;; Expand inventory entries into name and handler pairs for the shared registry.
-  (defmacro st-verb-pairs (entries)
-    (if (null entries) nil
-      `(cons (cons ,(car (car entries)) ,(cadr (car entries))) (st-verb-pairs ,(cdr entries)))))
+  ;; Dispatches a verb name directly from the shared inventory without storing handlers.
+  (defmacro call-rows (ctx st name args &rest rows)
+    (if (null rows)
+      `(rt/err-val "ERR_UNKNOWN_VERB" ,name)
+      `(if (equal ,name ,(car (car rows)))
+         (,(car (cdr (car rows))) ,ctx ,st ,args)
+         (call-rows ,ctx ,st ,name ,args ,@(cdr rows)))))
 
-  ;; Expand the same entries as direct calls, so effectful handlers do not escape.
-  (defmacro st-verb-call (ctx st name args entries)
-    (if (null entries) `(rt/err-val "ERR_UNKNOWN_VERB" ,name)
-      `(if (equal ,name ,(car (car entries)))
-         (,(cadr (car entries)) ,ctx ,st ,args)
-         (st-verb-call ,ctx ,st ,name ,args ,(cdr entries)))))
+  ;; The verb names, also for the unified registrar's collision check. Needs no context.
+  (def safetensors-verb-names () -> (list str) (with-verbs row-names))
 
-  ;; Generate registry pairs and static dispatch from one inventory.
-  (defmacro st-verb-table (mode &rest params)
-    (let ((entries '(("ST_OPEN" st-open!) ("ST_OPEN_INDEX" st-open-index!) ("ST_CLOSE" st-close!)
-                     ("ST_LIST" st-list!) ("ST_INFO" st-info!) ("ST_LOAD" st-load!) ("ST_LOAD_INTO" st-load-into!)
-                     ("ST_LOAD_SLICE_INTO" st-load-slice-into!) ("ST_SAVE_BEGIN" st-save-begin!) ("ST_SAVE_ADD" st-save-add!)
-                     ("ST_SAVE_COMMIT" st-save-commit!) ("ST_SAVE_ABORT" st-save-abort!)
-                     ("ST_STAT" st-stat!) ("ST_TEARDOWN" st-teardown!))))
-      (if (eq mode 'specs)
-        `(st-verb-pairs ,entries)
-        `(st-verb-call ,@params ,entries))))
-
-  ;; First-class handlers for the shared verb registry.
-  (def- verb-specs () -> (list (pair str Verb)) (!ffi !dyn)
-    (st-verb-table specs))
-
-  ;; Enumerate verb names without allocating a native handle.
-  (def- spec-names ((vs (list (pair str Verb))) (acc (list str))) -> (list str)
-    (if (null vs) (reverse acc) (spec-names (cdr vs) (cons (car (car vs)) acc))))
-
-  ;; Expose the name inventory for the unified registrar's collision preflight.
-  (def safetensors-verb-names () -> (list str) (!ffi !dyn)
-    (spec-names (verb-specs) nil))
-
-  ;; Check collisions before taking the persistent, thread-local registry handle.
+  ;; Raises an error if reg already has one of the names. Runs before a context takes a handle.
   (def- check-names ((names (list str)) (reg rt/VerbRegistry)) -> rt/VerbRegistry
     (if (null names) reg (check-names (cdr names) (rt/verb-register! reg (car names) nil))))
 
-  ;; Creates a thread-local context for typed calls, direct handlers, or a verb registry.
-  ;; After tearing down all states, its owner releases the context with ffi-handle-free.
+  ;; A new context without sessions; raises when no handle or id block is left (matching main). The handlers take it as their first
+  ;; argument. It lives on the calling thread, which must also run them.
   (def safetensors-context-new! () -> int !ffi
-    (let ((ctx (ffi-handle-new (make-stroot 1 (map)))))
-      (if (fx= ctx 0) (error "safetensors registry handle table full") ctx)))
+    (let* ((ctx (ffi-handle-new 0)) (id (safetensors-id-block ctx)))
+      (if (fx= id 0)
+        (progn (ffi-handle-free ctx) (error "safetensors registry handle table full"))
+        (progn (ffi-handle-set ctx (make-stroot id (map))) ctx))))
+
+  ;; Frees a context. Run safetensors-teardown! for each of its states first.
+  (def safetensors-context-free! ((ctx int)) -> i64 !ffi (progn (ffi-handle-free ctx) 0))
 
   ;; Typed entry for local clients that do not need the shared dynamic registry.
   (def safetensors-call! ((ctx int) (st rt/RtState) (name str) (args (list str))) -> Res !ffi
     (if (rt/rt-poisoned? st)
       (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " name))
-      (st-verb-table call ctx st name args)))
+      (with-verbs call-rows ctx st name args)))
 
-  ;; Registers the verbs and returns (context . registry); safetensors-teardown! takes the context.
-  ;; State lives on the calling thread, which must also dispatch the verbs.
-  (def register-safetensors-context! ((reg rt/VerbRegistry)) -> (pair int rt/VerbRegistry) (!ffi !dyn)
+  ;; A new context for registration, once none of the names is taken.
+  (def safetensors-registry-context! ((reg rt/VerbRegistry)) -> int !ffi
     (check-names (safetensors-verb-names) reg)
     (let ((ctx (safetensors-context-new!)))
-      (cons ctx (bind-verbs! reg ctx (verb-specs)))))
+      (if (= ctx 0) (error "safetensors registry handle table full") ctx)))
+
+  ;; Registers the verbs and returns (context . registry); safetensors-teardown! takes the context.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from io.static_dispatch link with code that calls untyped closures.
+  (defmacro register-safetensors-context! (reg)
+    `(let* ((reg# ,reg) (ctx# (safetensors-registry-context! reg#)))
+       (cons ctx# (with-verbs bind-rows reg# ctx#))))
 
   ;; Registers the verbs for callers that tear down through ST_TEARDOWN alone.
-  (def register-safetensors-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (cdr (register-safetensors-context! reg)))
+  (defmacro register-safetensors-verbs! (reg)
+    `(cdr (register-safetensors-context! ,reg)))
 
   ;; Releases the files and writers of st. Call it before rt-state-destroy!.
   ;; It bypasses verb dispatch, which refuses every verb of a poisoned session.

@@ -1,6 +1,7 @@
 ;;; GGUF v2/v3 directory I/O and CPU tensor transport for the runtime verb registry.
 ;;; File and tensor handles are distinct. Close GGUF handles on the opening thread
 ;;; before destroying the owning RtState. Like RtState, dispatch is serial per state.
+;;; register-gguf-verbs! is a macro, so it can't be passed as a function.
 
 (module io.gguf
   (import cpu.rt_iface :as rt)
@@ -885,13 +886,15 @@
             (if (not (fits? (max-safe) base (saveplan-data-bytes plan))) (bad-arg "GGUF output size overflow")
               (save-file st (car args) plan base)))))))
 
-  ;; Register handlers as a function so callers share the same resolved names and effects.
-  (def register-gguf-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((a (rt/verb-register! reg "GGUF_OPEN" open-verb))
-           (b (rt/verb-register! a "GGUF_CLOSE" close-verb))
-           (c (rt/verb-register! b "GGUF_LIST" list-verb))
-           (d (rt/verb-register! c "GGUF_META" meta-verb))
-           (e (rt/verb-register! d "GGUF_INFO" info-verb))
-           (f (rt/verb-register! e "GGUF_LOAD" load-verb))
-           (g (rt/verb-register! f "GGUF_LOAD_DEQUANT_F32" dequant-verb)))
-      (rt/verb-register! g "GGUF_SAVE" save-verb))))
+  ;; Register all eight GGUF verbs on the functional registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from io.static_dispatch link with code that calls untyped closures.
+  (defmacro register-gguf-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "GGUF_OPEN" open-verb))
+            (r2# (rt/verb-register! r1# "GGUF_CLOSE" close-verb))
+            (r3# (rt/verb-register! r2# "GGUF_LIST" list-verb))
+            (r4# (rt/verb-register! r3# "GGUF_META" meta-verb))
+            (r5# (rt/verb-register! r4# "GGUF_INFO" info-verb))
+            (r6# (rt/verb-register! r5# "GGUF_LOAD" load-verb))
+            (r7# (rt/verb-register! r6# "GGUF_LOAD_DEQUANT_F32" dequant-verb)))
+       (rt/verb-register! r7# "GGUF_SAVE" save-verb))))
