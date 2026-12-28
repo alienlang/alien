@@ -301,6 +301,27 @@ static inline int64_t adsp_s_prefault(uint8_t *b, int64_t n, int64_t za) {
   for (int64_t o = 0; o < n; o += 4096) vb[o] = 0u;
   vb[n - 1] = 0u; return 0;
 }
+static inline int64_t adsp_s_core_monotonic_ns(int64_t a, int64_t b, int64_t is_qpc) {
+  if (!is_qpc) return (int64_t)((uint64_t)a * 1000000000ull + (uint64_t)b);
+  if (b <= 0) return 0;
+  return (int64_t)(((uint64_t)a / b) * 1000000000ull + (((uint64_t)a % b) * 1000000000ull) / b);
+}
+static inline int64_t adsp_s_core_stats_record(uint8_t *st, int64_t sl, int64_t frames) {
+  if (!st || sl < 96) return 0;
+  uint32_t fr = (uint32_t)frames, *mn = (uint32_t *)(st + 88), *mx = (uint32_t *)(st + 92);
+  uint32_t cur = __atomic_load_n(mn, __ATOMIC_RELAXED);
+  while (fr < cur && !__atomic_compare_exchange_n(mn, &cur, fr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+  cur = __atomic_load_n(mx, __ATOMIC_RELAXED);
+  while (fr > cur && !__atomic_compare_exchange_n(mx, &cur, fr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+  return 0;
+}
+static inline int64_t adsp_s_core_producer_try_enter(uint8_t *pg, int64_t pl) {
+  if (!pg || pl < 4) return 0;
+  uint32_t cur = __atomic_load_n((uint32_t *)pg, __ATOMIC_RELAXED);
+  while ((cur & 3u) == 0u)
+    if (__atomic_compare_exchange_n((uint32_t *)pg, &cur, cur | 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+  return 0;
+}
 #endif /* _WIN32 && ADSP_WIN32_INLINE_LEAVES */
 
 #ifdef __cplusplus

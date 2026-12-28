@@ -235,7 +235,7 @@
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (src (sh/path-join tmp "clap_atomic_batch_test.c"))
          (_w (write-file src (clap-atomic-batch-source)))
-         (srcs (list leaf-obj plg-obj clap-obj
+         (srcs (list leaf-obj plg-obj clap-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
                      (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                      (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                      src k3))
@@ -438,8 +438,9 @@
           (list bridge atom hdr)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2))) nil))))))
 
-;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--hidden --verify-ir`.
-;; Also generates `adsp_native_leaf_s.h` with `--emit-header` next to the object, for the C that links it.
+;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--hidden --verify-ir`,
+;; plus the native core leaves the gate and FIFO in this suite link. Each compile also generates its header
+;; with `--emit-header` next to the object, and either failure fails the pair.
 (def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -449,10 +450,16 @@
                                    "--target" tgt
                                    "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
                                    "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_native_leaf_s.h"))
-                             "")))
-        (if (fx= (at r 0) 0)
+                             ""))
+             (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                    "--target" tgt
+                                    "--file" (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+                                    "--out-obj" (sh/path-join tmp "adsp_native_core_leaf_s.o")
+                                    "--emit-header" (sh/path-join tmp "adsp_native_core_leaf_s.h"))
+                              "")))
+        (if (and (fx= (at r 0) 0) (fx= (at rc 0) 0))
           obj
-          (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+          (progn (print-err (cat "[FAIL] compile native leaves:\n" (at r 1) (at r 2) (at rc 1) (at rc 2))) nil))))))
 
 ;; Compile the CLAP adapter's own leaves the same way, with the header its C includes. The CLAP
 ;; suites cover the leaves themselves; here the object only has to link into the plugin and driver.
@@ -2035,7 +2042,7 @@
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
          (bin (sh/path-join tmp (cat "plugin_shim_" tag)))
-         (so-srcs (list leaf-obj plg-obj clap-obj
+         (so-srcs (list leaf-obj plg-obj clap-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
                         (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                         (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                         bsrc k1 k3 k5))
@@ -2048,7 +2055,7 @@
        (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1))
       ((not (fx= (audit-clap-so-relocs clap-so tag) 0)) 1)
       (t
-       (let* ((bin-srcs (list drv-obj leaf-obj plg-obj clap-obj (at xtra 0) (at xtra 1)
+       (let* ((bin-srcs (list drv-obj leaf-obj plg-obj clap-obj (sh/path-join tmp "adsp_native_core_leaf_s.o") (at xtra 0) (at xtra 1)
                               (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
