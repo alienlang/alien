@@ -28,6 +28,9 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Compiler, Backends & Performance
 
+- **[Checked Macro Image Reuse](macro-image-reuse.md)**: Per-wave sandbox image caching, address relocation, isolation,
+  model/pin audit and the 520/1100-definition regression gate.
+
 - **[Why Alien Is Fast](why-alien-is-fast.md)**: Architecture, zero-dependency AIR/MIR compiler and direct backends, ACR green actors, zero-GC stdlib and SIMD crypto, all 9 vertical pillars, and honest ceilings.
 - **[Benchmarks & Performance](benchmarks.md)**: Reproducible benchmark suites across Core 7-language, AWFY, ACR concurrency, stdlib, ML/GPU, AlienDB, AlienWeb, AlienMVC, AlienDW, AlienOS, AlienBrowser, AlienTouch, Audio DSP, and Cryptography.
 - **[Compiler & Runtime Internals](internals.md)**: 278-module compiler layout, Stage-0 -> Stage-2 == Stage-3 deterministic self-hosting, typechecker, AIR pipeline, native ELF64/Mach-O/COFF/Wasm32 emitters, `-O1`/`-O2` optimization passes, adaptive 2-generation GC, and nestable `xa-try`.

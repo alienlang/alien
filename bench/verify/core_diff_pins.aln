@@ -393,7 +393,7 @@
         xa-mod-last-slash xa-mod-scope-bind-map xa-norm-vec-lits xa-nt-desugar-forms xa-nt-head-any-p
         xa-obj-x64-str-set xa-pk2-u32 xa-rev-prepend xa-sb-has-p xa-std-parse-lisp xa-str-in xa-str-list-to-avl
         xa-tr-chk-macro-collide xa-tr-chk-macro-set xa-tr-chk-unqual-imports xa-tr-macro-names xa-umac-allow
-        xa-umac-batch-fuel xa-umac-chk-fn-macro-clash xa-umac-chk-no-xam-defs xa-umac-chk-scope-traits
+        xa-umac-batch-fuel xa-umac-bundle-advance xa-umac-cache-bundle xa-umac-chk-fn-macro-clash xa-umac-chk-no-xam-defs xa-umac-chk-scope-traits
         xa-umac-chk-trait-names xa-umac-chunk-disps xa-umac-decl-cand-p xa-umac-depth-err-p xa-umac-fmr-run
         xa-umac-fuel-cap xa-umac-fuel-err-p xa-umac-fw-al-map xa-umac-fw-ctx xa-umac-fw-def-ctx xa-umac-fw-derived-bud
         xa-umac-fw-exp-ps xa-umac-fw-exp-rest xa-umac-fw-match-cl xa-umac-fw-ok-bi-p xa-umac-fw-priv-map

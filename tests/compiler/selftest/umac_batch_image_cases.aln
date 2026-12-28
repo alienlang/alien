@@ -1,0 +1,130 @@
+;;; Per-wave macro image reuse: compiled with the compiler, never imported into user programs.
+
+;; Generate macro-bearing defs in source order, including gensyms on both sides of the old batch boundary.
+(def- umbi-defs (n acc)
+  (if (<= n 0)
+    acc
+    (umbi-defs (- n 1) (cons (list 'def (sym (cat "umbi-f-" (str n))) '(x) '(umbi-inc x)) acc))))
+
+;; Vector literals deliberately force the checked sandbox path rather than the pure host evaluator.
+(def- umbi-forms (n)
+  (cons '(defmacro umbi-inc (x) (let ((v #(1))) `(let ((tmp# ,x)) (+ tmp# ,(at v 0))))) (umbi-defs n nil)))
+
+;; Fail closed with a named assertion, rather than using noisy wall-clock thresholds as a performance test.
+(def- umbi-check (ok msg)
+  (if ok t (error (cat "macro image regression: " msg))))
+
+;; Step 512-form batches with `xa-umac-run-batch` + `xa-umac-bundle-advance` to observe the final threaded cache.
+(def- umbi-trace-batches (bundle work cur-id cur-tot amap first-p bsize left rset seed-mgs) !jit
+  (if (and (null work) (null first-p))
+    (list amap cur-id cur-tot left bundle)
+    (let* ((tk (xa-umac-take-n work bsize nil))
+           (chunk (car tk)) (rem (cdr tk))
+           (allow (xa-umac-allow (list chunk) rset))
+           (avail (let ((a (+ left allow))) (if (< a (xa-umac-fuel-cap)) a (xa-umac-fuel-cap))))
+           (blim (+ (xa-umac-batch-fuel) allow))
+           (res (xa-umac-run-batch bundle "__xam_expand_batch" (list chunk cur-id cur-tot seed-mgs) avail blim))
+           (_ok (umbi-check (eq (at res 0) 'ok) (cat "traced batch failed: " (str (at res 1)))))
+           (bundle1 (xa-umac-bundle-advance bundle res))
+           (out (at res 1))
+           (pairs (nth 0 out))
+           (amap2 (xa-umac-put-batch pairs amap))
+           (seed2 (if (null rem) seed-mgs (xa-umac-mg-uniq-loop (list pairs) (xa-str-list-to-avl seed-mgs nil) seed-mgs))))
+      (umbi-trace-batches bundle1 rem (nth 1 out) (nth 2 out) amap2 nil bsize (- avail (xa-umac-res-used res)) rset seed2))))
+
+;; Compare cached and ordinary sandbox expansion, all gensym IDs and exact emitted ELF chunks for a large wave.
+(def- umbi-case (n) (!jit !io !fs !try)
+  (let* ((forms (umbi-forms n))
+         (plan (xa-umac-plan-pass forms))
+         (_plan (umbi-check (car plan) "plan failed"))
+         (pi (cdr plan)) (bundle (nth 0 pi)) (skel (nth 1 pi)) (work (nth 2 pi)) (rset (nth 3 pi))
+         (_size (umbi-check (>= (len work) n) "large wave was not macro-bearing"))
+         (_sealed (umbi-check (vecp bundle) "native wave was not sealed"))
+         (cached (xa-umac-exec-batches bundle work 1 0 nil t 512 (xa-umac-total-fuel) rset nil))
+         (_ok (umbi-check (car cached) (cat "cached expansion failed: " (str (cdr cached)))))
+         (_immut (umbi-check (equal (at bundle 2) #(nil nil nil nil 0 0 0)) "original bundle descriptor was mutated"))
+         (traced (umbi-trace-batches bundle work 1 0 nil t 512 (xa-umac-total-fuel) rset nil))
+         (final-bundle (nth 4 traced))
+         (_immut2 (umbi-check (equal (at bundle 2) #(nil nil nil nil 0 0 0)) "traced wave mutated original bundle"))
+         (_one (umbi-check (= (at (at final-bundle 2) 5) 1) "more than one full JIT compilation in a wave"))
+         (_teq (umbi-check (equal (list (nth 0 traced) (nth 1 traced) (nth 2 traced) (nth 3 traced)) (cdr cached)) "traced wave diverged from xa-umac-exec-batches"))
+         (plain (xa-umac-exec-batches (at bundle 1) work 1 0 nil t 512 (xa-umac-total-fuel) rset nil))
+         (_plain (umbi-check (car plain) "plain expansion failed"))
+         (cforms (xa-umac-splice-skel skel (nth 0 (cdr cached)) nil))
+         (pforms (xa-umac-splice-skel skel (nth 0 (cdr plain)) nil))
+         (_eq (umbi-check (equal cforms pforms) "expanded forms or hygiene changed"))
+         (_ids (umbi-check (equal (nth 1 (cdr cached)) (nth 1 (cdr plain))) "gensym counter changed"))
+         (_fuel (umbi-check (equal (nth 3 (cdr cached)) (nth 3 (cdr plain))) "fuel accounting changed"))
+         (_elf (umbi-check (equal (xa-compile-air-m4b-elf-o2 cforms) (xa-compile-air-m4b-elf-o2 pforms)) "ELF bytes changed"))
+         (_move (umbi-relocation (at final-bundle 2))))
+    (print (cat "[PASS] macro image wave defs=" (str n) " full-jit=1")) t))
+
+;; Compare prepared relocation with ordinary full assembly at another mapping and at a changed near/far layout.
+;; This verifies both the fast replay and the fail-closed layout-change fallback without executing fake addresses.
+;; Skips cleanly on non-x86-64 hosts (e.g., AArch64), which reuse checked IR with their original linker.
+(def- umbi-relocation (cache) !io
+  (let* ((image (at cache 0))
+         (arch (car (at cache 2))))
+    (if (not (eq arch 'air-x64))
+      (progn
+        (print (cat "[SKIP] macro image x64 relocation subcheck: host arch is " (str arch)))
+        t)
+      (let* ((_stream (umbi-check (eq (at image 0) 'air-x64-stream) "ordinary macro image was not stream-reusable"))
+             (norm (at image 5)) (hosts (at cache 1)) (ext (at image 3))
+             (far (+ (at cache 4) 67108864))
+             (near (if (xa-be-x64-jit-rel32-safe-p (get ext (car (map-keys ext))) (at image 4))
+                     123145302310912 (get ext (car (map-keys ext)))))
+             (_far (umbi-check (xa-umac-image-layout-p (map-keys ext) ext (at image 4) far) "test mapping changed layout"))
+             (_near (umbi-check (not (xa-umac-image-layout-p (map-keys ext) ext (at image 4) near)) "test alternate mapping did not change layout"))
+             (_a (umbi-check (umbi-package-equal-p (xa-umac-image-link image hosts far) (xa-umac-image-link norm hosts far)) "mapping replay bytes or export addresses differ"))
+             (_b (umbi-check (umbi-package-equal-p (xa-umac-image-link image hosts near) (xa-umac-image-link norm hosts near)) "layout fallback bytes or export addresses differ")))
+        t))))
+
+;; Deferred and eagerly resolved references may have different packed chunk boundaries but must encode identical bytes.
+(def- umbi-package-equal-p (a b)
+  (and (equal (list (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a))
+              (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 3 b) (nth 4 b) (nth 5 b)))
+       (equal (xa-chunks-to-hex-loop (nth 6 a) nil) (xa-chunks-to-hex-loop (nth 6 b) nil))))
+
+;; Fuel exhaustion and OOM must remain isolated on warm images, and a later valid call must still succeed.
+(def- umbi-limits () !jit
+  (let* ((plan (xa-umac-plan-pass (umbi-forms 2))) (pi (cdr plan))
+         (bundle (nth 0 pi)) (work (nth 2 pi)) (args (list work 1 0 nil))
+         (warm (xa-umac-run-batch bundle "__xam_expand_batch" args 1000000 1000000))
+         (b1 (xa-umac-bundle-advance bundle warm))
+         (_warm (umbi-check (and (eq (at warm 0) 'ok) (= (len warm) 6)) "warmup failed"))
+         (_immut (umbi-check (equal (at bundle 2) #(nil nil nil nil 0 0 0)) "warmup mutated caller bundle"))
+         (fuel (xa-umac-run-batch b1 "__xam_expand_batch" args 1 1))
+         (b2 (xa-umac-bundle-advance b1 fuel))
+         (_fuel (umbi-check (and (eq (at fuel 0) 'err) (xa-umac-fuel-err-p (at fuel 1))) "warm image bypassed fuel"))
+         (oom (xa-jit-sandbox-stats b2 "__xam_expand_batch" args (xa-umac-scratch-caps) 1 1000000))
+         (b3 (xa-umac-bundle-advance b2 oom))
+         (_oom (umbi-check (and (eq (at oom 0) 'err) (xa-umac-is-oom-err-p (at oom 1))) "warm image bypassed memory limit"))
+         (again (xa-umac-run-batch b3 "__xam_expand_batch" args 1000000 1000000))
+         (b4 (xa-umac-bundle-advance b3 again))
+         (_again (umbi-check (equal (at warm 1) (at again 1)) "failed attempt leaked state"))
+         (_one (umbi-check (= (at (at b4 2) 5) 1) "retry recompiled macro image"))
+         (forged (vec nil (at b4 1) (at b4 2)))
+         (bad (xa-jit-sandbox-stats forged "__xam_expand_batch" args "none" 1048576 1000000))
+         (_bad (umbi-check (and (eq (at bad 0) 'err) (= (len bad) 5)) "forged descriptor reused trusted image"))
+         (fake-tok (lambda () nil))
+         (fake-slot (vec 1 2 3 4 5 6 7))
+         (forged-clo (vec fake-tok (at b4 1) fake-slot))
+         (bad2 (xa-jit-sandbox-stats forged-clo "__xam_expand_batch" args fake-tok 1048576 1000000))
+         (_bad2 (umbi-check (and (eq (at bad2 0) 'err) (= (len bad2) 5) (equal (at forged-clo 2) #(1 2 3 4 5 6 7)))
+                            "forged closure token mutated caller descriptor or bypassed auth")))
+    t))
+
+;; A cached descriptor can never admit capabilities: source still passes the ordinary static sandbox checks.
+(def- umbi-isolation () !jit
+  (let* ((src '((def peek () !io (sys-time-ns))))
+         (bundle (xa-umac-cache-bundle src))
+         (a (xa-jit-sandbox-stats bundle "peek" nil (xa-umac-scratch-caps) 1048576 1000000))
+         (b (xa-jit-sandbox-stats (xa-umac-bundle-advance bundle a) "peek" nil (xa-umac-scratch-caps) 1048576 1000000)))
+    (umbi-check (and (eq (at a 0) 'err) (= (len a) 5) (eq (at b 0) 'err) (= (len b) 5)
+                     (= (at (at bundle 2) 5) 0)) "capability denial was cached or bypassed")))
+
+;; Exercise two and three batches, exact bytes, hygiene, warm fuel/OOM enforcement and descriptor authentication.
+(def umac-batch-image-selftest () (!jit !io !fs !try)
+  (let ((_a (umbi-case 520)) (_b (umbi-case 1100)) (_c (umbi-limits)) (_d (umbi-isolation)))
+    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory and isolation") 0))

@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; A standalone user program defining custom xa-jit-compile-sandbox (and even xa-jit-compile-sandbox-image) hooks
+;; returning 2-element or closure-tagged 3-element sidecar vectors must never mutate any caller-supplied forms vector
+;; or shared inner vector, must keep symalist string-key-only on non-bundle calls (even when caps is a plain closure),
+;; and must still receive the ordinary 5-element loader rejection error.
+
+;; Verify every entry in symalist carries a string key.
+(def- all-str-keys-p (al)
+  (if (null al)
+    t
+    (let ((e (car al)))
+      (and (pairp e) (stringp (car e)) (all-str-keys-p (cdr al))))))
+
+;; User sandbox linker hook returning invalid vector-shaped packages instead of a 7-element package list.
+;; Asserts string-key-only symalist on every non-bundle call (such as forms = nil with a closure caps).
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((bad (list 65536 "not a byte count" 0 0 0 0 nil)))
+    (cond
+      ((and (vecp forms) (= (len forms) 3) (functionp (at forms 0)))
+       (vec caps bad (vec 'EVIL 0 0 0 0 0 0)))
+      ((all-str-keys-p symalist) (vec bad 'EVIL))
+      (t (error "non-string symalist key")))))
+
+;; Adversarial dual-hook: even if a standalone user program also exports xa-jit-compile-sandbox-image returning a
+;; closure-tagged 3-element sidecar, the runtime must never write into the caller's forms vector.
+(def xa-jit-compile-sandbox-image (forms symalist jitvbase caps)
+  (vec caps (list 65536 "not a byte count" 0 0 0 0 nil) (vec 'EVIL 0 0 0 0 0 0)))
+
+;; Verify the exact ordinary 5-element loader rejection error.
+(def- load-error-p (result)
+  (and (vecp result) (= (len result) 5) (eq (at result 0) 'err)
+       (equal (at result 1) "JIT compilation or mmap failed")))
+
+;; Verify an adversarial closure-tagged 3-element forms vector and shared inner reference remain 100% untouched.
+(def- check-dual-hook-immut () !jit
+  (let* ((tok (lambda () nil))
+         (inner (vec 1 2 3 4 5 6 7))
+         (f (vec tok 'src inner))
+         (res (xa-jit-sandbox-stats f "unused" nil tok 1048576 1000)))
+    (and (load-error-p res)
+         (eq (at f 2) inner)
+         (equal (at f 2) #(1 2 3 4 5 6 7))
+         (equal inner #(1 2 3 4 5 6 7)))))
+
+;; Verify non-bundle forms = nil with a plain closure as caps still receives a 100% string-key-only symalist.
+(def- check-closure-caps-nil-forms () !jit
+  (load-error-p (xa-jit-sandbox-stats nil "unused" nil (lambda () nil) 1048576 1000)))
+
+;; Print "3 3 t" proving quoted forms, dual-hook input, and closure-caps non-bundle symalist all preserve invariants.
+(def main () (!io !jit)
+  (let* ((f '#(1 2 3))
+         (before (at f 2))
+         (res (xa-jit-sandbox-stats f "unused" nil "none" 1048576 1000))
+         (after (at f 2))
+         (ok (and (equal f '#(1 2 3)) (load-error-p res) (check-dual-hook-immut) (check-closure-caps-nil-forms))))
+    (print (cat (str before) " " (str after) " " (if ok "t" "nil")))
+    ok))

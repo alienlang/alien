@@ -1193,9 +1193,9 @@
          (init-ir (cdr ipr))
          (code-forms0 (reverse (xa-air-rt-pal-concat-rev top-irs (xa-rev-prepend init-ir (xa-air-rt-pal-concat-rev u-irs nil)))))
          (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-         (ext-tbl (xa-o2-fwd-alist-to-map symalist (map)))
+         (ext-tbl (xa-o2-fwd-alist-to-map (if (null (xa-umac-image-cache symalist)) symalist (cdr symalist)) (map)))
          (bp (xa-be-a64-jit-boot-trap-patch code-forms0 udata0 ext-tbl)))
-    (xa-be-a64-emit-jit (car bp) (cdr bp) ext-tbl jitvbase)))
+    (xa-umac-image-a64-emit bp ext-tbl symalist jitvbase)))
 ;; Finish preparing lowered AIR-L `lmod` after `hmod` has dropped out of GC roots, then tail-call AArch64 JIT codegen.
 (def- xa-be-a64-compile-jit-lmod (cmod0 top-fn fn-lbl-map0 data-map pre-set sb lmod symalist jitvbase)
   (let* ((lfuncs (xa-air-mod-funcs lmod))

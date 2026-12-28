@@ -121,6 +121,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   minutes wall time and ~1.5 GiB peak process RSS).
 - **`make windows-host`:** Cross-builds the native Windows x64 tools into `build/windows-host` ([host guide](multi-target.md#native-windows-x64-host-build)).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
+- **`make test-umac-batch-image`:** Builds a compiler-host regression with 520 and 1100 macro-bearing definitions.
+  It compares cached and ordinary expansion, gensym IDs, fuel accounting and exact ELF chunks; asserts one full JIT
+  compilation per wave and zero mutation of input descriptors; checks mapping relocation and near/far-layout fallback
+  against full assembly; and exercises warm sandbox fuel, memory, capability denial and forged descriptors. Also wired
+  into the Make-free native runner (`tools/xa_run_tests.aln`). See the [design and pin audit](macro-image-reuse.md).
 - **`make test-air-m5a`:** Runs [`tests/air/run_air_m5a_selftest.aln`](../tests/air/run_air_m5a_selftest.aln) (`air-m5a-selftest`): verifies all 79 AArch64 AIR M5A checks including the 34 offline parity fixtures under [`tests/air_m5a_parity/`](../tests/air_m5a_parity/) and NEON execution fixture under [`tests/air_m5a_neon/`](../tests/air_m5a_neon/).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
 - **`make test-lib` / `test-lib-fast`:**

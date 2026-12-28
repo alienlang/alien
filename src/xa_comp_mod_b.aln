@@ -568,10 +568,7 @@
 ;; Sandbox JIT entry the runtime looks up by name: the hardened AIR sandbox compile (AST shape/cost limits, purity,
 ;; capability isolation, fuel checks, no defmacro) for the host runtime's architecture, routed like `xa-jit-compile`.
 (def xa-jit-compile-sandbox (forms0 symalist jitvbase caps) !io
-  (case (xa-jit-host-kind symalist nil)
-    (air-a64 (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps))
-    (air-x64 (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
-    (else (error "xa-jit-compile-sandbox: the JIT host runtime carries no architecture marker"))))
+  (xa-umac-jit-sandbox forms0 symalist jitvbase caps))
 
 ;;; x86-64 JIT Link Helpers & Overlapped Demand Compile (xa-jit-compile, xa-jit-compile-demand)
 

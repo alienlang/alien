@@ -5267,6 +5267,17 @@ air-m3-selftest: build/alien-compiler build/alien-compiler-selftest build/alien 
 air-m4b-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
 
+# Compiler-host regression: >512-form waves reuse one checked image while keeping fresh sandbox limits and state.
+.PHONY: test-umac-batch-image
+test-umac-batch-image: build/alien-umac-batch-test
+	build/alien-umac-batch-test --call umac-batch-image-selftest
+
+build/alien-umac-batch-test: build/xa_compiler_all.aln tests/compiler/selftest/umac_batch_image_cases.aln $(compiler-prereq) | build
+	@set -eu; tmp=$$(mktemp -d build/.umac-batch.XXXXXX); trap 'rm -rf "$$tmp"' EXIT; \
+	cat build/xa_compiler_all.aln tests/compiler/selftest/umac_batch_image_cases.aln > "$$tmp/all.aln"; \
+	$(COMPILER) --call $(if $(filter aarch64 arm64,$(HOST_ARCH)),xa-compile-air-a64-to-elf-packed,xa-compile-air-m4b-elf-packed) --aln-file-arg "$$tmp/all.aln" --out-elf "$$tmp/test" -- --compiler-host; \
+	mv "$$tmp/test" "$@"
+
 # x86-64 W^X JIT gate: live JIT/sandboxes/defmacro, CLI --jit-aln (x86-64 + aarch64 via qemu-aarch64), PT_NOTE
 # capability checks, and the compiler self-hosting defmacro to a fixed point
 air-m4b-jit-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run build/xa_cli_all.aln

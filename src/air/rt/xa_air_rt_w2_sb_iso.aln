@@ -563,6 +563,33 @@
 ;; Compact Wave 2 sandbox core routines (part 5).
 (def- xa-air-rt-w2s-sb-g-5 ()
   '(
+    ;; Pure read-only predicate recognizing a macro-image bundle request `#(caps src cache7)` where `caps` is a
+    ;; closure pointer matching slot 0 and slot 2 is a 7-slot vector. Non-bundle calls (including `forms = nil` with
+    ;; a closure `caps`) keep the untouched string-key-only `symalist`.
+    (routine "rt_w2s_sb_bundle_p" ((forms val) (caps val)) -> (i64) (attrs noguard)
+      (if (and (== (and (val->i64 caps) 7) 4) (== (and (val->i64 forms) 7) 5))
+        (let ((fp ptr (i64->ptr (- (val->i64 forms) 5))))
+          (if (and (== (and (load i64 fp 0) 248) 104) (== (load i64 fp 8) 3)
+                   (== (val->i64 (load val fp 16)) (val->i64 caps)))
+            (let ((cv val (load val fp 32)))
+              (if (== (and (val->i64 cv) 7) 5)
+                (let ((cp ptr (i64->ptr (- (val->i64 cv) 5))))
+                  (if (and (== (and (load i64 cp 0) 248) 104) (== (load i64 cp 8) 7))
+                    (ret 1))))))))
+      (ret 0))
+    ;; Pure read-only unwrap of an authenticated 3-element sidecar `#(caps pkg cache7)` where `caps` is a closure
+    ;; pointer. Never writes to caller `forms` or any caller-owned object.
+    (routine "rt_w2s_sb_unwrap_pkg" ((pkg val) (caps val)) -> (val val) (attrs noguard)
+      (if (and (== (and (val->i64 caps) 7) 4) (== (and (val->i64 pkg) 7) 5))
+        (let ((pp ptr (i64->ptr (- (val->i64 pkg) 5))))
+          (if (and (== (and (load i64 pp 0) 248) 104) (== (load i64 pp 8) 3)
+                   (== (val->i64 (load val pp 16)) (val->i64 caps)))
+            (let ((cache val (load val pp 32)))
+              (if (== (and (val->i64 cache) 7) 5)
+                (let ((cp ptr (i64->ptr (- (val->i64 cache) 5))))
+                  (if (and (== (and (load i64 cp 0) 248) 104) (== (load i64 cp 8) 7))
+                    (ret (load val pp 24) cache))))))))
+      (ret pkg (nil)))
     (parse-s "rt_w2s_sb_runner" ((req val) (stats_ptr i64)) (val) nil
       "(routine\"rt_w2s_sb_runner\"((req val)(stats_ptr i64))->(val)(let*((rp ptr(i64->ptr(-(val->i64 req)5)
   ))(forms val(load val rp 16))(fn_name val(load val rp 24))(fn_args val(load val rp 32))(caps val(load val
@@ -571,13 +598,17 @@
   stats_ptr 0(call\"rt_w2s_now_ns\")))($x9(jit_buf(call\"rt_w2s_jit_mmap\"))($x11(<= jit_buf 0)(call-void
   \"rt_fatal_str\"(data\"rt_d_w2s_msg_jit_oom\"))(ret(nil)))($x45(+ jit_buf 33554376)0($x6(+ tc 296)0))($x45
   (+ jit_buf 33554408)0 0)($x45(+ jit_buf 33554416)0 0)($x45(+ jit_buf 33554424)0 saved_chain)($x45(+ tc 400
-  )0 jit_buf)(let*((symalist val(call\"rt_build_jit_symalist\"))(cargs val(call\"rt_b_cons\"forms(call
-  \"rt_b_cons\"symalist(call\"rt_b_cons\"(i64->val(shl jit_buf 3))(call\"rt_b_cons\"caps(nil))))))(comp_clo
+  )0 jit_buf)(let*((symalist0 val(call\"rt_build_jit_symalist\"))(symalist val(if(!=(call
+  \"rt_w2s_sb_bundle_p\"forms caps)0)(call\"rt_b_cons\"(call\"rt_b_cons\"caps(i64->val 8))symalist0)symalist0
+  ))(cargs val(call\"rt_b_cons\"forms(call\"rt_b_cons\"symalist(call\"rt_b_cons\"(i64->val(shl jit_buf 3))(
+  call\"rt_b_cons\"caps(nil))))))(comp_clo
   val(call\"rt_w2s_host_export_cached\"16(+(-(val->i64(data\"rt_d_w2s_jit_sb\"))2)16))))($x11(==(val->i64
-  comp_clo)0)(call-void\"rt_fatal_str\"(data\"rt_d_w2s_msg_nojit\"))(ret(nil)))(let((pkg val(call
-  \"rt_apply_list\"comp_clo cargs)))(let-mv((init_fn i64)(jit_exp i64)(r_start i64)(r_end i64))(call
-  \"rt_w2s_install_jit\"jit_buf pkg)($x13 init_fn(progn(call-void\"rt_fatal_str\"(data
-  \"rt_d_w2s_msg_jit_oom\"))(ret(nil))))($x13($x6(+ tc 480)0)(progn($x45(+ tc 480)0($x6(+ tc 280)0))($x45(+
+  comp_clo)0)(call-void\"rt_fatal_str\"(data\"rt_d_w2s_msg_nojit\"))(ret(nil)))(let((pkg0 val(call
+  \"rt_apply_list\"comp_clo cargs)))(let-mv((pkg val)(cache val))(call\"rt_w2s_sb_unwrap_pkg\"pkg0 caps)(
+  let-mv((init_fn i64)(jit_exp i64)(r_start i64)(r_end i64))(call\"rt_w2s_install_jit\"jit_buf pkg)($x13
+  init_fn(progn(call-void\"rt_fatal_str\"(data\"rt_d_w2s_msg_jit_oom\"))(ret(nil))))(if(!=(val->i64 cache)7
+  )(let((rp2 ptr(i64->ptr(-(val->i64 req)5))))(store val rp2 48 cache)(call-void\"rt_rem_slot\"(+(ptr->i64
+  rp2)48)(val->i64 cache))))($x13($x6(+ tc 480)0)(progn($x45(+ tc 480)0($x6(+ tc 280)0))($x45(+
   tc 488)0($x6(+ tc 288)0))))($x45(+ tc 280)0 r_start)($x45(+ tc 288)0 r_end)($x45(+ tc 296)0 jit_exp)($x45(
   + tc 304)0 init_fn)($x9(cur_hp(hp-get)cur_hl(call\"rt_w1s_nursery_unsoft\"))($x45(+ tc 328)0 max_steps)(
   $x45(+ tc 336)0 mem_bytes)($x45(+ tc 368)0 cur_hl)($x45(+ tc 408)0 cur_hp)($x45(+ tc 416)0 cur_hp)($x45(+
@@ -591,7 +622,7 @@
   bud1))($x45(+ tc 472)0 bud2))($x9(cap_b(if(u< mem_bytes 16777216)mem_bytes 16777216))($x45(+ tc 65528)0(+
   cap_b 1)))(let((ev_res val(call\"rt_jit_evacuate_val\"raw_res jit_buf(+ jit_buf 33554432))))($x45(+ tc 472
   )0 0)($x45(+ tc 65528)0 0)($x12 want_stats(call-void\"rt_w2s_capture_sb_stats\"stats_ptr))(ret ev_res)))))
-  ))))))")
+  )))))))")
     (parse-s "rt_w2s_sb_early_err" ((msg val) ($x7 want_stats t0)) (val) nil
       "(routine\"rt_w2s_sb_early_err\"((msg val)($x7 want_stats t0))->(val)(let((esym val(call
   \"rt_intern_buf\"(+(-(val->i64(data\"rt_d_w2s_err\"))2)16)3)))($x13 want_stats(tailcall
@@ -624,21 +655,25 @@
   data\"rt_d_w2s_msg_jit_oom\"))(ret(nil))))($x11(<(sys mprotect sb_stk 65536 0)0)(sys-void munmap sb_stk
   16777216)(call-void\"rt_fatal_str\"(data\"rt_d_w2s_msg_jit_oom\"))(ret(nil)))(tc-store root-stash(nil))(
   tc-store sb-stack-limit(+ sb_stk 131072))(memset(i64->ptr stats_i)0 96)($x3(i64->ptr stats_i)48 want_stats
-  56 max_steps 64 mem_bytes 72 caps_mask)(let*((req_p i64(call\"rt_alloc\"48))(req_pp ptr(i64->ptr req_p)))(
-  $x3 req_pp 0 12392 8 4)(storex val req_pp 0 8 16 forms)(storex val req_pp 1 8 16 fn_name)(storex val
-  req_pp 2 8 16 fn_args)(storex val req_pp 3 8 16 caps)(let*((req val(i64->val(or req_p 5)))(rav ptr(alloca
-  16)))(store val rav 0 req)(store i64 rav 8 stats_i)(let((res_pair val(call-rt\"rt_jit_invoke_tramp\"(
-  sym-addr\"rt_w2s_sb_runner\")2(ptr->i64 rav)1 max_steps mem_bytes caps_mask)))(tc-store sb-stack-limit 0)(
-  sys-void munmap sb_stk 16777216)(if(and(!= want_stats 0)(==($x6 stats_i 16)0))(call-void
-  \"rt_w2s_capture_sb_stats\"stats_i))(let*((rp ptr(i64->ptr(-(val->i64 res_pair)5)))(tag_s val(load val rp
-  16))(payload val(load val rp 24))(ev_pl val(call\"rt_w2s_cleanup_jit_chain\"saved_chain payload)))($x45(+
-  tc 280)0 saved_jrs)($x45(+ tc 288)0 saved_jre)($x45(+ tc 296)0 saved_exp)($x45(+ tc 304)0 saved_ini)($x45(
-  + tc 480)0 saved_480)($x45(+ tc 488)0 saved_488)($x45(+ tc 400)0 saved_chain)($x45(+ tc 424)0 0)(tc-store
-  root-stash saved_stash)($x13 want_stats(tailcall\"rt_w2s_iso_mk_pair\"tag_s ev_pl))(let*((sv val(call-rt
-  \"rt_u64_to_val\"($x6 stats_i 24)))(mv val(call-rt\"rt_u64_to_val\"($x6 stats_i 32)))(nv val(call-rt
-  \"rt_u64_to_val\"($x6 stats_i 40)))(vp i64(call\"rt_alloc\"56))(vpp ptr(i64->ptr vp)))($x3 vpp 0 14440 8 5
-  )(storex val vpp 0 8 16 tag_s)(storex val vpp 1 8 16 ev_pl)(storex val vpp 2 8 16 sv)(storex val vpp 3 8
-  16 mv)(storex val vpp 4 8 16 nv)(ret(i64->val(or vp 5))))))))))))")
+  56 max_steps 64 mem_bytes 72 caps_mask)(let*((req_p i64(call\"rt_alloc\"56))(req_pp ptr(i64->ptr req_p)))(
+  $x3 req_pp 0 14440 8 5)(storex val req_pp 0 8 16 forms)(storex val req_pp 1 8 16 fn_name)(storex val
+  req_pp 2 8 16 fn_args)(storex val req_pp 3 8 16 caps)(storex val req_pp 4 8 16(nil))(let*((req val(
+  i64->val(or req_p 5)))(rav ptr(alloca 16)))(store val rav 0 req)(store i64 rav 8 stats_i)(let((res_pair
+  val(call-rt\"rt_jit_invoke_tramp\"(sym-addr\"rt_w2s_sb_runner\")2(ptr->i64 rav)1 max_steps mem_bytes
+  caps_mask)))(tc-store sb-stack-limit 0)(sys-void munmap sb_stk 16777216)(if(and(!= want_stats 0)(==($x6
+  stats_i 16)0))(call-void\"rt_w2s_capture_sb_stats\"stats_i))(let*((rp ptr(i64->ptr(-(val->i64 res_pair)5)
+  ))(tag_s val(load val rp 16))(payload val(load val rp 24))(ev_pl val(call\"rt_w2s_cleanup_jit_chain\"
+  saved_chain payload)))($x45(+ tc 280)0 saved_jrs)($x45(+ tc 288)0 saved_jre)($x45(+ tc 296)0 saved_exp)(
+  $x45(+ tc 304)0 saved_ini)($x45(+ tc 480)0 saved_480)($x45(+ tc 488)0 saved_488)($x45(+ tc 400)0
+  saved_chain)($x45(+ tc 424)0 0)(tc-store root-stash saved_stash)($x13 want_stats(tailcall
+  \"rt_w2s_iso_mk_pair\"tag_s ev_pl))(let*((sv val(call-rt\"rt_u64_to_val\"($x6 stats_i 24)))(mv val(call-rt
+  \"rt_u64_to_val\"($x6 stats_i 32)))(nv val(call-rt\"rt_u64_to_val\"($x6 stats_i 40)))(cache val(load val(
+  i64->ptr(-(val->i64 req)5))48)))(if(!=(val->i64 cache)7)(let*((vp i64(call\"rt_alloc\"64))(vpp ptr(
+  i64->ptr vp)))($x3 vpp 0 16488 8 6)(storex val vpp 0 8 16 tag_s)(storex val vpp 1 8 16 ev_pl)(storex val
+  vpp 2 8 16 sv)(storex val vpp 3 8 16 mv)(storex val vpp 4 8 16 nv)(storex val vpp 5 8 16 cache)(ret(
+  i64->val(or vp 5))))(let*((vp i64(call\"rt_alloc\"56))(vpp ptr(i64->ptr vp)))($x3 vpp 0 14440 8 5)(storex
+  val vpp 0 8 16 tag_s)(storex val vpp 1 8 16 ev_pl)(storex val vpp 2 8 16 sv)(storex val vpp 3 8 16 mv)(
+  storex val vpp 4 8 16 nv)(ret(i64->val(or vp 5))))))))))))))")
     (routine "rt_b_xa_jit_sandbox" ((argc i64) (argv ptr)) -> (val) (tailcall "rt_w2s_sb_common" argc argv 0))
     (routine "rt_b_xa_jit_sandbox_stats" ((argc i64) (argv ptr)) -> (val) (tailcall "rt_w2s_sb_common" argc argv 1))))
 
