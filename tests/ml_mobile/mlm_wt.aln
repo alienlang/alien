@@ -578,9 +578,9 @@
       (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt text))
       (list (math-obj tgt dir) (tc/view-obj tgt dir) text)))
 
-  ;; Constants that only the pinned reference blobs still read. No shipping header declares them.
+  ;; Constants and math compatibility enabled only when compiling the pinned reference blobs.
   (def- reference-defs () -> (list str)
-    (list "-DAMPK_WHISPER_MAX_SUPPRESS=128u" "-DAMPK_META_K_WHISPER_EOT=5u" "-DAMPK_META_K_WHISPER_PARAMS=16u"
+    (list "-DAMPK_WT_REFERENCE=1" "-DAMPK_WHISPER_MAX_SUPPRESS=128u" "-DAMPK_META_K_WHISPER_EOT=5u" "-DAMPK_META_K_WHISPER_PARAMS=16u"
           "-DAMPK_WPG_START=0u"))
 
   ;; Isolate the two implementations so mutable state cannot leak between them.

@@ -312,17 +312,38 @@
     (let ((log-us (list 1 2 256 2097152 4194304 8388607 8388608 1060439283 1065353216 1068827890 1068827891
                         1073741824 2139095039 0 2147483648 2147483649 3212836864 2139095040 4286578688 2143289344))
           (exp-us (list 0 2147483648 1 4194304 8388607 8388608 (qv/fb -104.0) (qv/fb -88.722839) (qv/fb -87.5) (qv/fb -0.5)
-                        (qv/fb 0.5) (qv/fb 88.722839) (qv/fb 100.0) 2139095040 4286578688 2143289344)))
+                        (qv/fb 0.5) (qv/fb 2.0) (qv/fb 2.5) (qv/fb 3.0) (qv/fb 4.0) (qv/fb 5.5)
+                        (qv/fb 10.0) (qv/fb 20.0) (qv/fb 50.0) (qv/fb 80.0)
+                        ;; Rounding-sensitive positive inputs: independent rs/exp32 expectations, k=13..108.
+                        1091236138 1115328346 1116520920 1105616412 1101933244 1107710607
+                        1091262101 1114621974 1117069742 1115559435 1099677071 1114636584
+                        (qv/fb 81.35) (qv/fb 82.72) (qv/fb 85.0) (qv/fb 88.0) (qv/fb 88.7)
+                        (qv/fb 88.722839) (qv/fb 100.0) 2139095040 4286578688 2143289344)))
       (qv/concat-all
         (list (umath-lines "LOGF" log-us rs/log32 nil)
               (umath-lines "LOG10" log-us rs/log10-32 nil)
               (umath-lines "SQRT" log-us rs/sqrt32 nil)
               (umath-lines "EXPF" exp-us rs/exp32 nil)))))
 
+  ;; The independent Pure-Alien eight-partial oracle covers all modes and infinite means, including empty inputs.
+  (def- sum-mean-lines ((xs (list f64)) (means (list f64))) -> (list str)
+    (if (null means) nil
+      (append (list (sum-line "SF32" xs (car means)) (sum-line "SSQ" xs (car means))
+                    (sum-line "SSQD" xs (car means)))
+              (sum-mean-lines xs (cdr means)))))
+
+  ;; Every n in 0..33, mode in 0..2 and mean in {+Inf, -Inf, zero, finite}: 408 records.
+  (def- sum-special-lines ((n i64)) -> (list str)
+    (if (fx> n 33) nil
+      (append (sum-mean-lines (qv/rep-f n 1.0 nil)
+                             (list (rn/f32-from-bits 2139095040) (rn/f32-from-bits 4286578688) 0.0 0.3125))
+              (sum-special-lines (fx+ n 1)))))
+
   ;; Generate reduction, RoPE, SiLU, SIMD conversion and unary math records.
   (def math-records () -> (list (list str))
     (list (math-tail-loop (math-tail-lens) 314159265 0 nil)
           (math-edge-lines)
+          (sum-special-lines 0)
           (rope-all-lines)
           (silu-all-lines)
           (f2h4-all-lines)

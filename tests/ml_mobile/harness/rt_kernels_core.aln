@@ -19,21 +19,44 @@
   (extern-c c-fmax "hx_fmax" ((a u32) (b u32)) -> u32)
   (extern-c c-fmin "hx_fmin" ((a u32) (b u32)) -> u32)
   (extern-c c-relu "hx_relu" ((x u32)) -> u32)
-  (extern-c c-exp "hx_exp_f32" ((x u32)) -> u32)
-  (extern-c c-silu "hx_silu_f32" ((x u32)) -> u32)
   (extern-c x-dot-f16 "hx_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u32)) -> u32)
-  (extern-c c-sum "hx_sum_f32" ((x c-ptr) (n u32)) -> u32)
-  (extern-c c-sum-sq "hx_sum_sq_f32" ((x c-ptr) (n u32)) -> u32)
-  (extern-c c-sum-sq-diff "hx_sum_sq_diff_f32" ((x c-ptr) (mean u32) (n u32)) -> u32)
-  (extern-c x-rescale "hx_attn_rescale_f32" ((x c-ptr) (y c-ptr) (a u32) (b u32) (n u32)) -> void)
+  (extern-c x-sum "hx_sum_mode_f32" ((x c-ptr) (mean i64) (n i64) (op i64)) -> i64)
+  (extern-c x-rescale "hx_attn_rescale_f32" ((x c-ptr) (y c-ptr) (a i64) (b i64) (n i64)) -> i64)
   (extern-c x-rope "ampk_tx_rope_head" ((x u64) (out u64) (c u64) (s u64) (hd i64) (mode i64)) -> i64)
-  (extern-c x-silu-row "ampk_silu_swiglu_row_f32" ((x c-ptr) (y c-ptr) (out c-ptr) (n u32)) -> i32)
+  (extern-c x-silu-row "ampk_math_e10_silu_swiglu_row_f32"
+    ((x c-ptr) (nx i64) (y c-ptr) (ny i64) (out c-ptr) (n i64) (has-up i64)) -> i64)
   (extern-c x-store-kv "ampk_tx_kv_row" ((x u64) (dst u64) (n i64) (fmt i64)) -> i64)
-  (extern-c x-simd4-quad "hx_quad" ((x c-ptr) (ev4 c-ptr) (sv4 c-ptr)) -> i32)
   (extern-c x-math-log "hx_math_e10_log_f32" ((x u32)) -> u32)
   (extern-c x-math-log10 "hx_math_e10_log10_f32" ((x u32)) -> u32)
   (extern-c x-math-sqrt "hx_math_e10_sqrt_f32" ((x u32)) -> u32)
   (extern-c x-math-exp "hx_math_e10_exp_f32" ((x u32)) -> u32)
+
+  ;; AArch64 TBI accepts 0xb4 in the high byte. Fill all five destination lanes before the call and exercise
+  ;; both the vector block and the scalar tail. Every expected word differs from the sentinel.
+  (def- check-tagged-rescale ((out int) (src int) (nf i64)) -> i64 !ffi
+    (if (fx= (fe/arch) 1)
+      (let ((tagged (u64-or (u64-and (u64 out) 72057594037927935) 12970366926827028480)))
+        (fill-tagged-rescale out src 0)
+        (x-rescale tagged src 1065353216 1065353216 5)
+        (let ((fail (tagged-rescale-lanes out 0 nf)))
+          (if (fx= fail nf) (puts 1 "[PASS] 0xb4 tagged rescale vector and tail\n") 0)
+          fail))
+      nf))
+
+  ;; Give the destination a nonzero sentinel and the source a distinct input.
+  (def- fill-tagged-rescale ((out int) (src int) (i i64)) -> i64 !ffi
+    (if (fx= i 5) 0
+      (progn
+        (ffi-write-i32 out (fx* i 4) 1065353216)
+        (ffi-write-i32 src (fx* i 4) 1073741824)
+        (fill-tagged-rescale out src (fx+ i 1)))))
+
+  ;; Validate the bit pattern of 1.0 + 2.0 in every destination lane.
+  (def- tagged-rescale-lanes ((out int) (i i64) (nf i64)) -> i64 !ffi
+    (if (fx= i 5) nf
+      (let ((g (ffi-read-u32 out (fx* i 4))))
+        (tagged-rescale-lanes out (fx+ i 1)
+          (if (fx= g 1077936128) nf (report nf "0xb4 tagged rescale" i g 1077936128))))))
 
   ;; Guarded input buffers and individually allocated C-facing scratch buffers.
   (struct KhBufs
@@ -47,13 +70,11 @@
       ((fx= op 1) (c-f32-to-f16 a))
       ((fx= op 2) (c-fmax a b))
       ((fx= op 3) (c-fmin a b))
-      ((fx= op 5) (c-exp a))
-      ((fx= op 6) (c-silu a))
       (t (c-relu a))))
 
   ;; The binary32 word of a sum (op 0), a sum of squares (op 1) or a sum of squared differences from mean word a.
   (def- x-sum-op ((op i64) (x int) (a i64) (n i64)) -> i64 !ffi
-    (cond ((fx= op 0) (c-sum x n)) ((fx= op 1) (c-sum-sq x n)) (t (c-sum-sq-diff x a n))))
+    (x-sum x a n op))
 
   ;; Copy n bytes via ffi-memcpy (guarded against n == 0).
   (def- x-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy d s n) nil) 0)
@@ -350,7 +371,7 @@
                  (nf3 (chk-pair-raw (KhBufs-out-f bs) inpl buf wpos "ROPE" "ROPE_INPL" idx 0 hd nf2)))
             (cons (fx+ pos pay) nf3))))))
 
-  ;; Run SILU/SWIGLU (out-of-place, dst==gate, dst==up, + 4-wide SIMD checks).
+  ;; Run SILU/SWIGLU (out-of-place, dst==gate, dst==up).
   (def- run-silu ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (has-up i64) (n i64) (nf i64)) -> (pair i64 i64) !ffi
     (if (or (fx> n 1024) (fx> has-up 1))
       (cons -1 nf)
@@ -367,12 +388,12 @@
                      (_ (x-memcpy gx (ffi-ptr-add buf pos) xb))
                      (_ (if (fx= has-up 1) (x-memcpy gy (ffi-ptr-add buf (fx+ pos xb)) xb) nil))
                      (_ (guard-f-fill (KhBufs-out-f bs) n 0))
-                     (rc (x-silu-row gx (if (fx= has-up 1) gy 0) (KhBufs-out-f bs) n))
+                     (rc (x-silu-row gx n (if (fx= has-up 1) gy gx) (if (fx= has-up 1) n 0) (KhBufs-out-f bs) n has-up))
                      (nf1 (guard-f-chk (KhBufs-out-f bs) n "SILU wrote past output" idx 0 nf))
                      (nf2 (if (fx= rc want-st) nf1 (report nf1 "SILU status" idx (fxand rc 4294967295) want-st)))
                      (_ (x-memcpy inpl gx xb))
                      (_ (guard-f-fill inpl n 0))
-                     (rc-in (x-silu-row inpl (if (fx= has-up 1) gy 0) inpl n))
+                     (rc-in (x-silu-row inpl n (if (fx= has-up 1) gy inpl) (if (fx= has-up 1) n 0) inpl n has-up))
                      (nf3 (guard-f-chk inpl n "SILU_INPL wrote past output" idx 0 nf2))
                      (nf4 (if (fx= rc-in want-st) nf3 (report nf3 "SILU_INPL status" idx (fxand rc-in 4294967295) want-st))))
                 (if (not (fx= want-st 0))
@@ -383,36 +404,12 @@
                          (nf6 (if (and (fx= has-up 1) (not failed) (fx> n 0))
                                 (progn
                                   (x-memcpy inpl gy xb) (guard-f-fill inpl n 0)
-                                  (let* ((rcu (x-silu-row gx inpl inpl n))
+                                  (let* ((rcu (x-silu-row gx n inpl n inpl n 1))
                                          (na (guard-f-chk inpl n "SWIGLU_INPL_UP wrote past output" idx 0 nf5))
                                          (nb (if (fx= rcu 0) na (report na "SWIGLU_INPL_UP status" idx (fxand rcu 4294967295) 0))))
                                     (chk-u32-bufs inpl (KhBufs-out-f bs) "SWIGLU_INPL_UP" idx 0 n nb)))
-                                nf5))
-                         (nf7 (if (and (fx= has-up 0) (not failed))
-                                (chk-simd4 gx 0 n (KhBufs-aux0 bs) (KhBufs-aux1 bs) idx nf6)
-                                nf6)))
-                    (cons (fx+ p1 xb) nf7))))))))))
-
-  ;; Compare SIMD exp/silu lanes e4/s4 of quad x[j..j+4) against the scalar ampk_exp_f32/ampk_silu_f32 bits;
-  ;; reports the first differing lane (EXP4 before SILU4) and returns the updated failure count.
-  (def- chk-simd4-lanes ((gx int) (j i64) (e4 int) (s4 int) (k i64) (idx i64) (nf i64)) -> i64 !ffi
-    (if (fx>= k 4) nf
-      (let* ((u (ffi-read-u32 gx (fx* (fx+ j k) 4)))
-             (we (x-scalar-op 5 u 0)) (ws (x-scalar-op 6 u 0))
-             (ge (ffi-read-u32 e4 (fx* k 4))) (gs (ffi-read-u32 s4 (fx* k 4))))
-        (cond
-          ((not (fx= ge we)) (report nf "EXP4" idx ge we))
-          ((not (fx= gs ws)) (report nf "SILU4" idx gs ws))
-          (t (chk-simd4-lanes gx j e4 s4 (fx+ k 1) idx nf))))))
-
-  ;; Walk every full quad of x[0..n) through the 4-lane SIMD operations (no-op when the build has no SIMD path),
-  ;; stopping at the first failing quad.
-  (def- chk-simd4 ((gx int) (j i64) (n i64) (e4 int) (s4 int) (idx i64) (nf i64)) -> i64 !ffi
-    (cond
-      ((fx> (fx+ j 4) n) nf)
-      ((fx= (x-simd4-quad (ffi-ptr-add gx (fx* j 4)) e4 s4) 0) nf)
-      (t (let ((r (chk-simd4-lanes gx j e4 s4 0 idx nf)))
-           (if (fx= r nf) (chk-simd4 gx (fx+ j 4) n e4 s4 idx nf) r)))))
+                                nf5)))
+                    (cons (fx+ p1 xb) nf6))))))))))
 
   ;; Run F2H4 store at alignment offset 0..3 with trailing guard canary.
   (def- run-f2h4 ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (off i64) (n i64) (nf i64)) -> (pair i64 i64) !ffi
@@ -634,7 +631,8 @@
                             (if (fx= (x-quant tr 1 (KhBufs-xb bs) 257 (KhBufs-got bs)) 1)
                               nf0
                               (report nf0 "QA256 k = 257 status" 0 0 1)))
-                          (res (progn (gold-set bs 0 (list 0 0 0 0 0)) (records-loop buf 8 nlen tr bs 0 nf1)))
+                          (res (progn (gold-set bs 0 (list 0 0 0 0 0)) (records-loop buf 8 nlen tr bs 0
+                                 (check-tagged-rescale (KhBufs-out-f bs) (KhBufs-aux0 bs) nf1))))
                           (_ (fe/leave regs))
                           (c0 (ffi-read-u64 regs 0)) (s0 (ffi-read-u64 regs 8))
                           (c1 (ffi-read-u64 regs 16)) (s1 (ffi-read-u64 regs 24))
