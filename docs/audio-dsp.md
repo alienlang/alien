@@ -273,7 +273,7 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target>
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln \
   --out-obj <out>/adsp_auv3_render_leaf_s.o \
-  --emit-header <out>/adsp_auv3_render_leaf_s.h
+  --emit-header <out>/adsp_auv3_render_leaf_s.h --emit-struct-defs
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
   --target aarch64-apple-darwin --minos 14.0 \
   --file ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln \

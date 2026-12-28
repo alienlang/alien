@@ -1,12 +1,78 @@
-;;; Checked ABI views and byte transfers for the AUv3 callback bridge.
+;;; Checked ABI views, byte transfers and control-thread lifecycle state for the AUv3 callback bridge.
+;;; Every layout mirrors a C struct by name, and adsp_auv3_render_c.c asserts each mirrored offset and size.
 
 ;; Mirror the native AudioBufferList view. The buffers address is passed back to C for borrowing.
 (struct-layout AuBufferList
   (count u32) (buffers u64))
 
-;; Mirror the prefix of adsp_plugin_desc through the parameter array address.
+;; Mirror one struct adsp_au_buffer.
+(struct-layout Auv3Buffer
+  (num_channels u32) (data_byte_size u32) (data u64))
+
+;; Mirror the initial link field of the portable event node.
+(struct-layout AuEventLink (next u64))
+
+;; Mirror struct adsp_plugin_desc.
 (struct-layout AuDescriptor
-  (abi_version u32) (id u64) (name u64) (count u32) (params u64))
+  (abi_version u32) (id u64) (name u64) (count u32) (params u64) (note_map u64) (state_version u32))
+
+;; Mirror one struct adsp_param_desc.
+(struct-layout Auv3Param
+  (id u32) (name u64) (min_val f64) (max_val f64) (default_val f64))
+
+;; Mirror struct adsp_note_map.
+(struct-layout Auv3NoteMap
+  (voice_count u32) (base_param_id u32) (param_stride u32) (gate_off u32) (freq_off u32) (vel_off u32) (pitch_unit u32))
+
+;; Mirror struct adsp_auv3_adapter, with the kernel vtable as opaque words.
+(struct-layout Auv3Adapter
+  (vt (array u64 18)) (desc u64) (quiesce_timeout_ns u64) (active_ctx u64) (retired_list u64)
+  (param_bits (array u64 64)) (param_dirty_mask u64))
+
+;; Mirror struct adsp_auv3_active_ctx through its two channel pointer tables.
+(struct-layout Auv3Context
+  (gate (array u32 3)) (slab u64) (slab_bytes u32) (slab_mlocked i32) (sample_rate u32) (max_frames u32) (h_max u32)
+  (ring_cap u32) (channels_in u32) (channels_out u32) (in_scratch_mem u64) (out_scratch_mem u64)
+  (in_ptrs (array u64 32)) (out_ptrs (array u64 32)))
+
+;; View the C object behind an address that a checked struct field holds.
+(def- auv3-view ((addr i64)) -> (values (ptr u64) (ptr u32)) (return (values addr addr)))
+
+;; Cache the bounded event prefix and return its size and the head of the remaining suffix.
+(def- auv3-event-prefix ((prefix (slice u8 mut)) (head c-ptr)) -> (values i64 i64)
+  (let ((event i64 head) (count i64 0) (off i64 0))
+    (if (or (slice-null? prefix) (< (len prefix) 8)) (return (values 0 head)))
+    (while (and (!= event 0) (<= off (- (len prefix) 8)))
+      (put-u64! prefix off event)
+      (let-mv ((link (ptr u64)) (_ (ptr u32))) (call-leaf auv3-view event)
+        (set! event (ptr-load-u64 link (shr (offsetof AuEventLink next) 3))))
+      (set! count (+ count 1))
+      (set! off (+ off 8)))
+    (return (values count event))))
+
+;; Borrowed descriptor data and the bounded prefix length consumed by the render machine.
+(struct-layout AuRenderView
+  (params u64) (params_n i64) (note_map u64) (note_map_n i64)
+  (prefix_n i64) (param_count i64) (desc_ok i64))
+
+;; Fill the caller's zeroed view with the descriptor and bounded event prefix.
+;; Return the first event after the prefix so C can continue streaming the suffix.
+(def adsp_s_auv3_prepare ((view (slice u8 mut)) (prefix (slice u8 mut)) (head c-ptr)
+                         (desc (slice u8))) -> i64
+  (if (or (slice-null? view) (< (len view) (sizeof AuRenderView))) (return head))
+  (let-mv ((n i64) (suffix i64)) (call-leaf auv3-event-prefix prefix head)
+    (field-put! AuRenderView prefix_n view 0 n)
+    (if (or (slice-null? desc) (< (len desc) (sizeof AuDescriptor)))
+      (return suffix))
+    (let-mv ((np i64) (bytes i64)) (call-leaf adsp_s_auv3_param_view desc)
+      (let ((note i64 (field-get AuDescriptor note_map desc 0)))
+        (field-put! AuRenderView desc_ok view 0 1)
+        (field-put! AuRenderView params view 0 (field-get AuDescriptor params desc 0))
+        (field-put! AuRenderView params_n view 0 bytes)
+        (field-put! AuRenderView param_count view 0 np)
+        (field-put! AuRenderView note_map view 0 note)
+        (field-put! AuRenderView note_map_n view 0 (if (= note 0) 0 (sizeof Auv3NoteMap)))
+        (return suffix)))))
 
 ;; Read a buffer list only for an active bus. Return the array address and its byte extent.
 (def adsp_s_auv3_buffer_view ((bufs (slice u8)) (channels i64)) -> (values i64 i64)
@@ -14,14 +80,15 @@
     (return (values 0 0)))
   (let ((ptr i64 (field-get AuBufferList buffers bufs 0)))
     (if (= ptr 0) (return (values 0 0)))
-    (return (values ptr (* (field-get AuBufferList count bufs 0) 16)))))
+    (return (values ptr (* (field-get AuBufferList count bufs 0) (sizeof Auv3Buffer))))))
 
 ;; Derive the parameter count and byte extent before borrowing the descriptor array in C.
+;; The view reads nothing past the params field, so a descriptor that ends there is long enough.
 (def adsp_s_auv3_param_view ((desc (slice u8))) -> (values i64 i64)
-  (if (or (slice-null? desc) (< (len desc) (sizeof AuDescriptor)))
+  (if (or (slice-null? desc) (< (len desc) (offsetof AuDescriptor note_map)))
     (return (values 0 0)))
   (let ((count i64 (field-get AuDescriptor count desc 0)))
-    (return (values count (if (= (field-get AuDescriptor params desc 0) 0) 0 (* count 40))))))
+    (return (values count (if (= (field-get AuDescriptor params desc 0) 0) 0 (* count (sizeof Auv3Param)))))))
 
 ;; Clear four vectors per iteration, then clear the remaining bytes.
 (def- auv3-zero ((dst (slice u8 mut))) -> i64
@@ -72,3 +139,86 @@
   (if (= kind 2) (return (call-leaf auv3-copy-disjoint dst src)))
   (slice-memmove! dst 0 src 0 (len dst))
   (return 0))
+
+;; Bind a zeroed adapter to a vtable and an admissible descriptor, then seed every parameter with its
+;; default. Return 0 without writing anything when the descriptor breaks a limit or lacks its arrays.
+(def adsp_s_auv3_init ((ad (slice u8 mut)) (vt (slice u8)) (desc c-ptr) (timeout_ns i64)) -> i64
+  (if (or (slice-null? ad) (slice-null? vt) (= desc 0) (< (len ad) (sizeof Auv3Adapter))
+          (< (len vt) (offsetof Auv3Adapter desc)))
+    (return 0))
+  (let-mv ((d (ptr u64)) (d32 (ptr u32))) (call-leaf auv3-view desc)
+    (let ((count i64 (ptr-load-u32 d32 (shr (offsetof AuDescriptor count) 2)))
+          (params i64 (ptr-load-u64 d (shr (offsetof AuDescriptor params) 3)))
+          (notes i64 (ptr-load-u64 d (shr (offsetof AuDescriptor note_map) 3)))
+          (s i64 0))
+      (if (or (!= (ptr-load-u32 d32 (shr (offsetof AuDescriptor abi_version) 2)) 1)
+              (> count (countof Auv3Adapter param_bits)) (and (> count 0) (= params 0)))
+        (return 0))
+      (if (!= notes 0)
+        (let-mv ((_w (ptr u64)) (nm (ptr u32))) (call-leaf auv3-view notes)
+          (if (> (ptr-load-u32 nm (shr (offsetof Auv3NoteMap voice_count) 2)) 64) (return 0))))
+      (slice-memset! ad 0 0 (sizeof Auv3Adapter))
+      (slice-memcpy! ad (offsetof Auv3Adapter vt) vt 0 (offsetof Auv3Adapter desc))
+      (field-put! Auv3Adapter desc ad 0 desc)
+      (field-put! Auv3Adapter quiesce_timeout_ns ad 0 (if (= timeout_ns 0) 500000000 timeout_ns))
+      (while (< s count)
+        (let-mv ((p (ptr u64)) (_h (ptr u32))) (call-leaf auv3-view (+ params (* s (sizeof Auv3Param))))
+          (field-at-put! Auv3Adapter param_bits ad 0 s (ptr-load-u64 p (shr (offsetof Auv3Param default_val) 3))))
+        (set! s (+ s 1)))
+      (return 1))))
+
+;; Admit the channel counts and block size the kernel reported, and raise the host cap to one kernel block.
+(def adsp_s_auv3_ctx_plan ((ctx (slice u8 mut)) (h_max i64)) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) (sizeof Auv3Context))) (return 0))
+  (let ((mf i64 (field-get Auv3Context max_frames ctx 0)))
+    (if (or (= mf 0) (> (field-get Auv3Context channels_in ctx 0) (countof Auv3Context in_ptrs))
+            (> (field-get Auv3Context channels_out ctx 0) (countof Auv3Context out_ptrs)))
+      (return 0))
+    (field-put! Auv3Context h_max ctx 0 (if (>= h_max mf) h_max mf))
+    (return 1)))
+
+;; Point each channel at its own h_max floats of scratch. Return 0 if the slab or a needed scratch block is missing.
+(def adsp_s_auv3_ctx_wire ((ctx (slice u8 mut))) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) (sizeof Auv3Context))) (return 0))
+  (let ((ci i64 (field-get Auv3Context channels_in ctx 0)) (co i64 (field-get Auv3Context channels_out ctx 0))
+        (in i64 (field-get Auv3Context in_scratch_mem ctx 0)) (out i64 (field-get Auv3Context out_scratch_mem ctx 0))
+        (stride i64 (* (field-get Auv3Context h_max ctx 0) 4)) (c i64 0))
+    (if (or (= (field-get Auv3Context slab ctx 0) 0) (and (> ci 0) (= in 0)) (and (> co 0) (= out 0))) (return 0))
+    (while (< c ci)
+      (field-at-put! Auv3Context in_ptrs ctx 0 c (+ in (* c stride)))
+      (set! c (+ c 1)))
+    (set! c 0)
+    (while (< c co)
+      (field-at-put! Auv3Context out_ptrs ctx 0 c (+ out (* c stride)))
+      (set! c (+ c 1)))
+    (return 1)))
+
+;; Give the `step`th parameter write that brings a fresh kernel up to date: each stored parameter, then a closed
+;; gate for each voice. Step 0 clears the dirty mask before any value is read, so a concurrent set is never lost.
+(def adsp_s_auv3_replay ((ad (slice u8 mut)) (step i64) (id (ptr u32 mut)) (value (ptr f64 mut))) -> i64
+  (if (or (slice-null? ad) (< (len ad) (sizeof Auv3Adapter)) (< step 0)) (return 0))
+  (if (= step 0)
+    (atomic-xchg-u64! ad (offsetof Auv3Adapter param_dirty_mask) 0 :acq-rel))
+  (let-mv ((desc (ptr u64)) (desc32 (ptr u32))) (call-leaf auv3-view (field-get Auv3Adapter desc ad 0))
+    (let ((raw i64 (ptr-load-u32 desc32 (shr (offsetof AuDescriptor count) 2)))
+          (notes i64 (ptr-load-u64 desc (shr (offsetof AuDescriptor note_map) 3))))
+      (let ((count i64 (if (> raw (countof Auv3Adapter param_bits)) (countof Auv3Adapter param_bits) raw)))
+        (if (< step count)
+          (let-mv ((_p (ptr u64)) (param (ptr u32)))
+              (call-leaf auv3-view (+ (ptr-load-u64 desc (shr (offsetof AuDescriptor params) 3))
+                                      (* step (sizeof Auv3Param))))
+            (ptr-put-u32! id 0 (ptr-load-u32 param (shr (offsetof Auv3Param id) 2)))
+            (ptr-put-f64! value 0
+              (bits->f64 (atomic-load-u64 ad (+ (offsetof Auv3Adapter param_bits) (shl step 3)) :relaxed)))
+            (return 1)))
+        (if (= notes 0) (return 0))
+        (let-mv ((_n (ptr u64)) (nm (ptr u32))) (call-leaf auv3-view notes)
+          (let ((v i64 (- step count)) (voices i64 (ptr-load-u32 nm (shr (offsetof Auv3NoteMap voice_count) 2))))
+            (if (>= v (if (> voices 64) 64 voices)) (return 0))
+            (ptr-put-u32! id 0
+              (bit-and (+ (+ (ptr-load-u32 nm (shr (offsetof Auv3NoteMap base_param_id) 2))
+                             (* v (ptr-load-u32 nm (shr (offsetof Auv3NoteMap param_stride) 2))))
+                          (ptr-load-u32 nm (shr (offsetof Auv3NoteMap gate_off) 2)))
+                4294967295))
+            (ptr-put-f64! value 0 0.0)
+            (return 1)))))))
