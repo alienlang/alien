@@ -6,6 +6,7 @@
 
 (module emit_colred
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export colred-kernels emit-colred-ptx-result emit-colred-ptx emit-colred-ptx-header)
 
@@ -18,7 +19,7 @@
   (def- fin-pred ((acc-ty sym) (out-ty sym) (f4-e any)) -> any
     (if (eq acc-ty out-ty)
       (cg/c-testp-finite f4-e)
-      (cg/c-testp-finite (cg/c-cast out-ty acc-ty f4-e))))
+      (gt/g3 "~yC%a%b%c" out-ty acc-ty f4-e)))
 
   ;; Emits the final global store of f4-e (narrowing from acc-ty to out-ty when needed).
   (def- store-out ((acc-ty sym) (out-ty sym) (addr-e any) (f4-e any)) -> (list any)
@@ -27,54 +28,49 @@
 
   ;; Emits nested binary-carry tree collapse of f5 across 7 stack slots st[0..6] matching L_FC/L_S0..L_S6.
   (def- tree-collapse ((acc-ty sym) (bit i64) (slot i64)) -> (list any)
-    (let ((cond-zero (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "j") (cg/c-lit 'u32 bit)) (cg/c-lit 'u32 0)))
-          (add-st (cg/c-set "f5" acc-ty (cg/c-binop acc-ty 'add (cg/c-ra-get acc-ty "st" slot) (cg/c-var acc-ty "f5")))))
+    (let ((cond-zero (gt/g1 "==u+u&uj,U%aU0" bit))
+          (add-st (gt/g2 "Sf5,%a+%a+g%ast,%bv%af5," acc-ty slot)))
       (if (fx>= slot 6)
-        (cg/c-if cond-zero (list (cg/c-ra-set "st" acc-ty slot (cg/c-var acc-ty "f5"))) (list add-st))
-        (cg/c-if cond-zero
-          (list (cg/c-ra-set "st" acc-ty slot (cg/c-var acc-ty "f5")))
-          (list add-st (tree-collapse acc-ty (fxshl bit 1) (fx+ slot 1)))))))
+        (gt/g4 "?%a[
+rst,%b%cv%bf5,][%d]" cond-zero acc-ty slot add-st)
+        (gt/gn "?%a[
+rst,%b%cv%bf5,][%d%e]" (list cond-zero acc-ty slot add-st (tree-collapse acc-ty (fxshl bit 1) (fx+ slot 1)))))))
 
   ;; Emits the non-finite fixup recomputation (serial, tree32, tree128, or tree128w) updating f4.
   (def- colred-fixup-stmts ((acc-ty sym) (src-ty sym) (src-sh i64) (z-e any)) -> (list any)
-    (list
-      (cg/c-let "sptr" 'u64
-        (cg/c-ptr-add (cg/c-var 'u64 "src")
-          (cg/c-binop 'u64 'shl
-            (cg/c-mad 'u64 (cg/c-binop 'u64 'mul (cg/c-var 'u64 "bz") (cg/c-var 'u64 "salen")) (cg/c-var 'u64 "inner") (cg/c-var 'u64 "col"))
-            (cg/c-lit 'u32 src-sh))))
-      (cg/c-let "sstride" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "inner") (cg/c-lit 'u32 src-sh)))
-      (cg/c-if (cg/c-cmp 'eq 'u64 (cg/c-var 'u64 "fmode") (cg/c-lit 'u64 1))
-        (list
-          (cg/c-set "f4" acc-ty z-e)
-          (cg/c-for "k" 'u64 (cg/c-lit 'u64 0) (cg/c-var 'u64 "salen") (cg/c-lit 'u64 1)
-            (list
-              (cg/c-set "f4" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f4") (load-as-acc src-ty acc-ty (cg/c-var 'u64 "sptr"))))
-              (cg/c-set "sptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "sptr") (cg/c-var 'u64 "sstride"))))))
-        (list
-          (cg/c-let "bsh" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u64 (cg/c-var 'u64 "fmode") (cg/c-lit 'u64 3)) (cg/c-lit 'u32 25) (cg/c-lit 'u32 27)))
-          (cg/c-let "lanes" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u64 (cg/c-var 'u64 "fmode") (cg/c-lit 'u64 2)) (cg/c-lit 'u32 32) (cg/c-lit 'u32 128)))
-          (cg/c-let "wmask" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u64 (cg/c-var 'u64 "fmode") (cg/c-lit 'u64 4)) (cg/c-lit 'u32 96) (cg/c-lit 'u32 0)))
-          (cg/c-let "l64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "lanes")))
-          (cg/c-let "lstep" 'u64 (cg/c-binop 'u64 'mul (cg/c-var 'u64 "l64") (cg/c-var 'u64 "sstride")))
-          (cg/c-let "f5" acc-ty z-e)
-          (cg/c-for "j" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "lanes") (cg/c-lit 'u32 1)
-            (list
-              (cg/c-let "rj" 'u32
-                (cg/c-binop 'u32 'bit-or
-                  (cg/c-binop 'u32 'shr (cg/c-brev (cg/c-var 'u32 "j")) (cg/c-var 'u32 "bsh"))
-                  (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "j") (cg/c-var 'u32 "wmask"))))
-              (cg/c-let "k" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "rj")))
-              (cg/c-let "kp" 'u64 (cg/c-mad 'u64 (cg/c-var 'u64 "k") (cg/c-var 'u64 "sstride") (cg/c-var 'u64 "sptr")))
-              (cg/c-set "f5" acc-ty (load-as-acc src-ty acc-ty (cg/c-var 'u64 "kp")))
-              (cg/c-set "k" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "k") (cg/c-var 'u64 "l64")))
-              (cg/c-while (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "k") (cg/c-var 'u64 "salen"))
-                (list
-                  (cg/c-set "kp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "kp") (cg/c-var 'u64 "lstep")))
-                  (cg/c-set "f5" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f5") (load-as-acc src-ty acc-ty (cg/c-var 'u64 "kp"))))
-                  (cg/c-set "k" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "k") (cg/c-var 'u64 "l64")))))
-              (tree-collapse acc-ty 1 0)))
-          (cg/c-set "f4" acc-ty (cg/c-var acc-ty "f5"))))))
+    (gt/gn "[
+Lsptr,wPwsrc,+wLAw+w.wbz,wsalen,winner,wcol,U%a
+Lsstride,w+wLwinner,U%a
+?==wwfmode,W1[
+Sf4,%b%c
+@k,wW0wsalen,W1[
+Sf4,%b+%b+v%bf4,%d
+Ssptr,wPwsptr,wsstride,]][
+Lbsh,uXu==wwfmode,W3U25U27
+Llanes,uXu==wwfmode,W2U32U128
+Lwmask,uXu==wwfmode,W4U96U0
+Ll64,wCwuulanes,
+Llstep,w+w.wl64,wsstride,
+Lf5,%b%c
+@j,uU0ulanes,U1[
+Lrj,u+uo+uR%eubsh,+u&uj,uwmask,
+Lk,wCwuurj,
+Lkp,wAwwk,wsstride,wsptr,
+Sf5,%b%f
+Sk,w+w+wk,wl64,
+&={wwk,wsalen,[
+Skp,wPwkp,wlstep,
+Sf5,%b+%b+v%bf5,%f
+Sk,w+w+wk,wl64,]%g]
+Sf4,%bv%bf5,]]"
+      (list
+        src-sh
+        acc-ty
+        z-e
+        (load-as-acc src-ty acc-ty (cg/c-var 'u64 "sptr"))
+        (cg/c-brev (cg/c-var 'u32 "j"))
+        (load-as-acc src-ty acc-ty (cg/c-var 'u64 "kp"))
+        (tree-collapse acc-ty 1 0))))
 
   ;; Builds one deterministic block-tiled column reduction kernel variant.
   (def- mk-colred-kernel ((name str) (in-ty sym) (acc-ty sym) (out-ty sym) (src-ty sym)) -> cg/CabiKernel
@@ -85,80 +81,79 @@
            (smem-b (if (eq acc-ty 'f64) 2048 1024))
            (rstr (if (eq acc-ty 'f64) 256 128))
            (z-e (cg/c-lit acc-ty 0.0))
-           (nz-e (cg/c-unop acc-ty 'neg (cg/c-lit acc-ty 0.0))))
-      (cg/make-cabikernel name
-        (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-scalar "alen" 'u64)
-              (cg/cparam-scalar "inner" 'u64) (cg/cparam-scalar "rpb" 'u64)
-              (cg/cparam-ptr "src") (cg/cparam-scalar "salen" 'u64) (cg/cparam-scalar "mode" 'u64))
-        nil nil
-        (list (cg/csmem-static "smem" 8 smem-b))
+           (nz-e (gt/g1 "!%anK%a$0," acc-ty)))
+      (gt/gn "N%a[kin,kout,jalen,wjinner,wjrpb,wksrc,jsalen,wjmode,w]__[Ysmem,8%b][
+Rst,%c7
+Ltx,uxt
+Lty,uxT
+Lby,wCwuxY
+Lbz,wCwuxZ
+Lny,wCwuxU
+Lcol,w+w++wLCwuxxU5Cwuutx,
+Lin_col,b={wwcol,winner,
+Lr0,w+w.wby,wrpb,
+Lrend,w+wm+w+wr0,wrpb,walen,
+Lr,w+w+wr0,Cwuuty,
+Lptr,wPwin,+wLAwAwwbz,walen,wr,winner,wcol,U%d
+Lstep,w+wLwinner,U%e
+Lf0,%cX%c=#w+w&wmode,W8W0%f%g
+Lf1,%cv%cf0,
+Lf2,%cv%cf0,
+Lf3,%cv%cf0,
+?bin_col,[
+Lr24,w+w+wr,W24
+&={wwr24,wrend,[
+Lp1,wPwptr,wstep,
+Lp2,wPwp1,wstep,
+Lp3,wPwp2,wstep,
+Sf0,%c+%c+v%cf0,%h
+Sf1,%c+%c+v%cf1,%i
+Sf2,%c+%c+v%cf2,%j
+Sf3,%c+%c+v%cf3,%k
+Sptr,wPwp3,wstep,
+Sr24,w+w+wr24,W32]
+Sr,w+w-wr24,W24
+&={wwr,wrend,[
+Sf0,%c+%c+v%cf0,%h
+Sptr,wPwptr,wstep,
+Sr,w+w+wr,W8]]_
+Sf0,%c+%c++%c+v%cf0,v%cf1,+%c+v%cf2,v%cf3,
+Lsa,u+u+zsmem,+uL+u++uLuty,U5utx,U%l
+T@%cusa,v%cf0,
+B0
+?+b&==uuty,U0bin_col,[
+Lt0,%c+%c+D%c@usa,D%c@+u+usa,U%m
+Lt1,%c+%c+D%c@+u+usa,U%nD%c@+u+usa,U%o
+Lt2,%c+%c+D%c@+u+usa,U%pD%c@+u+usa,U%q
+Lt3,%c+%c+D%c@+u+usa,U%rD%c@+u+usa,U%s
+Lf4,%c+%c++%c+v%ct0,v%ct1,+%c+v%ct2,v%ct3,
+Loptr,wPwout,+wLAwAwwbz,wny,wby,winner,wcol,U%t
+Lfmode,w+w&wmode,W7
+?+b&=#wwfmode,W0!b!%u%v_%w]_]"
         (list
-          (cg/c-reg-array "st" acc-ty 7)
-          (cg/c-let "tx" 'u32 (cg/c-coord 'tid-x)) (cg/c-let "ty" 'u32 (cg/c-coord 'tid-y))
-          (cg/c-let "by" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-y)))
-          (cg/c-let "bz" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-z)))
-          (cg/c-let "ny" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-y)))
-          (cg/c-let "col" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'u32 5)) (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "tx"))))
-          (cg/c-let "in_col" 'bool (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "col") (cg/c-var 'u64 "inner")))
-          (cg/c-let "r0" 'u64 (cg/c-binop 'u64 'mul (cg/c-var 'u64 "by") (cg/c-var 'u64 "rpb")))
-          (cg/c-let "rend" 'u64 (cg/c-binop 'u64 'min (cg/c-binop 'u64 'add (cg/c-var 'u64 "r0") (cg/c-var 'u64 "rpb")) (cg/c-var 'u64 "alen")))
-          (cg/c-let "r" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "r0") (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "ty"))))
-          (cg/c-let "ptr" 'u64
-            (cg/c-ptr-add (cg/c-var 'u64 "in")
-              (cg/c-binop 'u64 'shl (cg/c-mad 'u64 (cg/c-mad 'u64 (cg/c-var 'u64 "bz") (cg/c-var 'u64 "alen") (cg/c-var 'u64 "r")) (cg/c-var 'u64 "inner") (cg/c-var 'u64 "col")) (cg/c-lit 'u32 in-sh))))
-          (cg/c-let "step" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "inner") (cg/c-lit 'u32 (fx+ in-sh 3))))
-          (cg/c-let "f0" acc-ty (cg/c-select acc-ty (cg/c-cmp 'ne 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "mode") (cg/c-lit 'u64 8)) (cg/c-lit 'u64 0)) nz-e z-e))
-          (cg/c-let "f1" acc-ty (cg/c-var acc-ty "f0")) (cg/c-let "f2" acc-ty (cg/c-var acc-ty "f0")) (cg/c-let "f3" acc-ty (cg/c-var acc-ty "f0"))
-          (cg/c-if (cg/c-var 'bool "in_col")
-            (list
-              (cg/c-let "r24" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "r") (cg/c-lit 'u64 24)))
-              (cg/c-while (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "r24") (cg/c-var 'u64 "rend"))
-                (list
-                  (cg/c-let "p1" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "ptr") (cg/c-var 'u64 "step")))
-                  (cg/c-let "p2" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "p1") (cg/c-var 'u64 "step")))
-                  (cg/c-let "p3" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "p2") (cg/c-var 'u64 "step")))
-                  (cg/c-set "f0" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f0") (load-as-acc in-ty acc-ty (cg/c-var 'u64 "ptr"))))
-                  (cg/c-set "f1" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f1") (load-as-acc in-ty acc-ty (cg/c-var 'u64 "p1"))))
-                  (cg/c-set "f2" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f2") (load-as-acc in-ty acc-ty (cg/c-var 'u64 "p2"))))
-                  (cg/c-set "f3" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f3") (load-as-acc in-ty acc-ty (cg/c-var 'u64 "p3"))))
-                  (cg/c-set "ptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "p3") (cg/c-var 'u64 "step")))
-                  (cg/c-set "r24" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "r24") (cg/c-lit 'u64 32)))))
-              (cg/c-set "r" 'u64 (cg/c-binop 'u64 'sub (cg/c-var 'u64 "r24") (cg/c-lit 'u64 24)))
-              (cg/c-while (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "r") (cg/c-var 'u64 "rend"))
-                (list
-                  (cg/c-set "f0" acc-ty (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f0") (load-as-acc in-ty acc-ty (cg/c-var 'u64 "ptr"))))
-                  (cg/c-set "ptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "ptr") (cg/c-var 'u64 "step")))
-                  (cg/c-set "r" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "r") (cg/c-lit 'u64 8))))))
-            nil)
-          (cg/c-set "f0" acc-ty (cg/c-binop acc-ty 'add (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f0") (cg/c-var acc-ty "f1"))
-                                                        (cg/c-binop acc-ty 'add (cg/c-var acc-ty "f2") (cg/c-var acc-ty "f3"))))
-          (cg/c-let "sa" 'u32
-            (cg/c-binop 'u32 'add (cg/c-smem-base "smem")
-              (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-var 'u32 "ty") (cg/c-lit 'u32 5)) (cg/c-var 'u32 "tx")) (cg/c-lit 'u32 acc-sh))))
-          (cg/c-st 'shared acc-ty (cg/c-var 'u32 "sa") (cg/c-var acc-ty "f0"))
-          (cg/c-sync 0)
-          (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "ty") (cg/c-lit 'u32 0)) (cg/c-var 'bool "in_col"))
-            (list
-              (cg/c-let "t0" acc-ty (cg/c-binop acc-ty 'add (cg/c-ld acc-ty 'shared (cg/c-var 'u32 "sa"))
-                                                            (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 rstr)))))
-              (cg/c-let "t1" acc-ty (cg/c-binop acc-ty 'add (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 (fx* 2 rstr))))
-                                                            (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 (fx* 3 rstr))))))
-              (cg/c-let "t2" acc-ty (cg/c-binop acc-ty 'add (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 (fx* 4 rstr))))
-                                                            (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 (fx* 5 rstr))))))
-              (cg/c-let "t3" acc-ty (cg/c-binop acc-ty 'add (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 (fx* 6 rstr))))
-                                                            (cg/c-ld acc-ty 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sa") (cg/c-lit 'u32 (fx* 7 rstr))))))
-              (cg/c-let "f4" acc-ty (cg/c-binop acc-ty 'add (cg/c-binop acc-ty 'add (cg/c-var acc-ty "t0") (cg/c-var acc-ty "t1"))
-                                                            (cg/c-binop acc-ty 'add (cg/c-var acc-ty "t2") (cg/c-var acc-ty "t3"))))
-              (cg/c-let "optr" 'u64
-                (cg/c-ptr-add (cg/c-var 'u64 "out")
-                  (cg/c-binop 'u64 'shl (cg/c-mad 'u64 (cg/c-mad 'u64 (cg/c-var 'u64 "bz") (cg/c-var 'u64 "ny") (cg/c-var 'u64 "by")) (cg/c-var 'u64 "inner") (cg/c-var 'u64 "col")) (cg/c-lit 'u32 out-sh))))
-              (cg/c-let "fmode" 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "mode") (cg/c-lit 'u64 7)))
-              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "fmode") (cg/c-lit 'u64 0))
-                                                  (cg/c-unop 'bool 'not (fin-pred acc-ty out-ty (cg/c-var acc-ty "f4"))))
-                (colred-fixup-stmts acc-ty src-ty src-sh z-e)
-                nil)
-              (store-out acc-ty out-ty (cg/c-var 'u64 "optr") (cg/c-var acc-ty "f4")))
-            nil)))))
+          name
+          smem-b
+          acc-ty
+          in-sh
+          (fx+ in-sh 3)
+          nz-e
+          z-e
+          (load-as-acc in-ty acc-ty (cg/c-var 'u64 "ptr"))
+          (load-as-acc in-ty acc-ty (cg/c-var 'u64 "p1"))
+          (load-as-acc in-ty acc-ty (cg/c-var 'u64 "p2"))
+          (load-as-acc in-ty acc-ty (cg/c-var 'u64 "p3"))
+          acc-sh
+          rstr
+          (fx* 2 rstr)
+          (fx* 3 rstr)
+          (fx* 4 rstr)
+          (fx* 5 rstr)
+          (fx* 6 rstr)
+          (fx* 7 rstr)
+          out-sh
+          (fin-pred acc-ty out-ty (cg/c-var acc-ty "f4"))
+          (colred-fixup-stmts acc-ty src-ty src-sh z-e)
+          (store-out acc-ty out-ty (cg/c-var 'u64 "optr") (cg/c-var acc-ty "f4"))))))
 
   ;; Returns the ordered list of all 5 colred CabiKernel definitions.
   (def colred-kernels () -> (list any)

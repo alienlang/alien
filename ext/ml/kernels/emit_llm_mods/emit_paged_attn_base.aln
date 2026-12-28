@@ -8,6 +8,7 @@
 
 (module emit_paged_attn_base
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_awq_gptq_util :as au)
   (export pa-emit-merge pa-emit-zero-out)
 
@@ -18,95 +19,95 @@
 
   ;; Emits dead-CTA zero-out for partition 0 of an empty sequence (ctx == 0).
   (def pa-emit-zero-out ((bf16 bool) (d-val i64) (gc i64) (nthreads i64)) -> (list any)
-    (let* ((es (if bf16 2 4)) (ld (pa-log2i d-val))
-           (ee (fx* gc d-val)) (nk (fx/ (fx+ ee (fx- nthreads 1)) nthreads))
-           (tx (cg/c-var 'u32 "tx")) (ngv (cg/c-var 'u32 "ngv"))
-           (row (cg/c-var 'u32 "row")) (rdout (cg/c-var 'u64 "out")))
+    (let* ((es (if bf16 2 4))
+           (ld (pa-log2i d-val))
+           (ee (fx* gc d-val))
+           (nk (fx/ (fx+ ee (fx- nthreads 1)) nthreads))
+           (tx (cg/c-var 'u32 "tx")))
       (au/awq-unroll-n nk
         (lambda ((k i64)) -> (list any)
-          (let* ((e (if (fx= k 0) tx (cg/c-binop 'u32 'add tx (cg/c-lit 'u32 (fx* k nthreads)))))
-                 (g (cg/c-binop 'u32 'shr e (cg/c-lit 'u32 ld)))
-                 (d (cg/c-binop 'u32 'bit-and e (cg/c-lit 'u32 (fx- d-val 1))))
-                 (pg (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 g ngv) (cg/c-cmp 'lt 'u32 e (cg/c-lit 'u32 ee))))
-                 (idx (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-binop 'u32 'add row g) (cg/c-lit 'u32 d-val)) (cg/c-cast 'u64 'u32 d)))
-                 (addr (cg/c-ptr-add rdout (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 (if bf16 1 2))))))
+          (let* ((e (if (fx= k 0) tx (gt/g1 "+u+utx,U%a" (fx* k nthreads))))
+                 (g (gt/g2 "+uR%aU%b" e ld))
+                 (d (gt/g2 "+u&%aU%b" e (fx- d-val 1)))
+                 (pg (gt/g3 "+b&={u%aungv,={u%bU%c" g e ee))
+                 (idx (gt/g3 "+w+mwu+u+urow,%aU%bCwu%c" g d-val d))
+                 (addr (gt/g2 "Pwout,+wL%aU%b" idx (if bf16 1 2))))
             (if bf16
-              (cg/c-pred-st pg 'global 'u16 addr (cg/c-lit 'u16 0))
-              (cg/c-pred-st pg 'global 'f32 addr (cg/c-lit 'f32 0.0))))))))
+              (gt/g2 "t%agh%bKh0" pg addr)
+              (gt/g2 "t%agf%bF$0," pg addr)))))))
 
   ;; Emits branch-free 4-warp cross-warp merge of sm_m/sm_l/sm_acc into final output or split-KV partial.
   ;; Uses slot-var ("pidx" for paged_attn, "pslot" for kv_quant).
   (def pa-emit-merge ((bf16 bool) (d-val i64) (gc i64) (slot-var str)) -> (list any)
-    (let* ((ld (pa-log2i d-val)) (ee (fx* gc d-val)) (nk (fx/ (fx+ ee 127) 128))
-           (tx (cg/c-var 'u32 "tx")) (ngv (cg/c-var 'u32 "ngv"))
-           (row (cg/c-var 'u32 "row")) (vp (cg/c-var 'u32 "vp")) (np (cg/c-var 'u32 "np"))
-           (pslot (cg/c-var 'u32 slot-var))
-           (rdout (cg/c-var 'u64 "out")) (rdtmp (cg/c-var 'u64 "tmp"))
-           (rdmp (cg/c-var 'u64 "mp")) (rdlp (cg/c-var 'u64 "lp"))
-           (smm (cg/c-smem-base "sm_m")) (sml (cg/c-smem-base "sm_l")) (sma (cg/c-smem-base "sm_acc"))
-           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688))))
-      (cg/c-seq
-        (list
-          (cg/c-let "__m_p3" 'bool (cg/c-cmp 'eq 'u32 vp (cg/c-lit 'u32 1)))
-          (au/awq-unroll-n nk
-            (lambda ((k i64)) -> (list any)
-              (let ((ev (cg/c-var 'u32 "__me")) (gv (cg/c-var 'u32 "__mg")) (dv (cg/c-var 'u32 "__md"))
-                    (t0 (cg/c-var 'u32 "__mt0")) (t1 (cg/c-var 'u32 "__mt1")) (sa (cg/c-var 'u32 "__msa"))
-                    (mv (cg/c-var 'f32 "__mM")) (lv (cg/c-var 'f32 "__mL")) (av (cg/c-var 'f32 "__mA")))
-                (cg/c-seq
-                  (list
-                    (cg/c-let "__me" 'u32 (if (fx= k 0) tx (cg/c-binop 'u32 'add tx (cg/c-lit 'u32 (fx* k 128)))))
-                    (cg/c-let "__mg" 'u32 (cg/c-binop 'u32 'shr ev (cg/c-lit 'u32 ld)))
-                    (cg/c-let "__md" 'u32 (cg/c-binop 'u32 'bit-and ev (cg/c-lit 'u32 (fx- d-val 1))))
-                    (cg/c-let "__mpg" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 gv ngv) (cg/c-cmp 'lt 'u32 ev (cg/c-lit 'u32 ee))))
-                    (cg/c-set "__mg" 'u32 (cg/c-binop 'u32 'min gv (cg/c-lit 'u32 (fx- gc 1))))
-                    (cg/c-set "__me" 'u32 (cg/c-mad 'u32 gv (cg/c-lit 'u32 d-val) dv))
-                    (cg/c-let "__mt0" 'u32 (cg/c-mad 'u32 gv (cg/c-lit 'u32 4) smm))
-                    (cg/c-let "__mt1" 'u32 (cg/c-mad 'u32 gv (cg/c-lit 'u32 4) sml))
-                    (cg/c-let "__msa" 'u32 (cg/c-mad 'u32 ev (cg/c-lit 'u32 4) sma))
-                    (cg/c-let "__mM" 'f32 ninf) (cg/c-let "__mL" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "__mA" 'f32 (cg/c-lit 'f32 0.0))
-                    (au/awq-unroll-n 4
-                      (lambda ((ww i64)) -> (list any)
-                        (let ((mo (fx* (fx* ww gc) 4)))
-                          (cg/c-set "__mM" 'f32
-                                    (cg/c-binop 'f32 'max-nan mv
-                                                (cg/c-ld 'f32 'shared (if (fx= mo 0) t0 (cg/c-binop 'u32 'add t0 (cg/c-lit 'u32 mo)))))))))
-                    (cg/c-let "__mninf" 'bool (cg/c-cmp 'eq 'f32 mv ninf))
-                    (au/awq-unroll-n 4
-                      (lambda ((ww i64)) -> (list any)
-                        (let ((mo (fx* (fx* ww gc) 4)) (ao (fx* (fx* (fx* ww gc) d-val) 4)))
-                          (cg/c-seq
-                            (list
-                              (cg/c-let "__mw" 'f32 (cg/c-ld 'f32 'shared (if (fx= mo 0) t0 (cg/c-binop 'u32 'add t0 (cg/c-lit 'u32 mo)))))
-                              (cg/c-let "__lw" 'f32 (cg/c-ld 'f32 'shared (if (fx= mo 0) t1 (cg/c-binop 'u32 'add t1 (cg/c-lit 'u32 mo)))))
-                              (cg/c-let "__aw" 'f32 (cg/c-ld 'f32 'shared (if (fx= ao 0) sa (cg/c-binop 'u32 'add sa (cg/c-lit 'u32 ao)))))
-                              (cg/c-let "__wg" 'f32
-                                        (cg/c-select 'f32 (cg/c-var 'bool "__mninf") (cg/c-lit 'f32 0.0)
-                                                     (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'sub (cg/c-var 'f32 "__mw") mv))))
-                              (cg/c-set "__mL" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "__lw") (cg/c-var 'f32 "__wg") lv))
-                              (cg/c-set "__mA" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "__aw") (cg/c-var 'f32 "__wg") av)))))))
-                    (cg/c-let "__mp4" 'bool (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "__mpg") (cg/c-var 'bool "__m_p3")))
-                    (cg/c-let "__mnrm" 'f32
-                              (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 lv (cg/c-lit 'f32 0.0)) (cg/c-lit 'f32 0.0)
-                                           (cg/c-binop 'f32 'div av lv)))
-                    (cg/c-let "__mr" 'u32 (cg/c-binop 'u32 'add row gv))
-                    (cg/c-let "__moa" 'u64
-                              (cg/c-ptr-add rdout
-                                            (cg/c-binop 'u64 'shl
-                                                        (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "__mr") (cg/c-lit 'u32 d-val)) (cg/c-cast 'u64 'u32 dv))
-                                                        (cg/c-lit 'u32 (if bf16 1 2)))))
-                    (if bf16
-                      (cg/c-pred-st (cg/c-var 'bool "__mp4") 'global 'u16 (cg/c-var 'u64 "__moa") (cg/c-f32-to-bf16 (cg/c-var 'f32 "__mnrm")))
-                      (cg/c-pred-st (cg/c-var 'bool "__mp4") 'global 'f32 (cg/c-var 'u64 "__moa") (cg/c-var 'f32 "__mnrm")))
-                    (cg/c-let "__msp" 'bool (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "__mpg") (cg/c-unop 'bool 'not (cg/c-var 'bool "__m_p3"))))
-                    (cg/c-let "__mbi" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "__mr") np) (cg/c-cast 'u64 'u32 pslot)))
-                    (cg/c-let "__md0" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 dv (cg/c-lit 'u32 0)) (cg/c-var 'bool "__msp")))
-                    (cg/c-let "__mbo" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "__mbi") (cg/c-lit 'u32 2)))
-                    (cg/c-pred-st (cg/c-var 'bool "__md0") 'global 'f32 (cg/c-ptr-add rdmp (cg/c-var 'u64 "__mbo")) mv)
-                    (cg/c-pred-st (cg/c-var 'bool "__md0") 'global 'f32 (cg/c-ptr-add rdlp (cg/c-var 'u64 "__mbo")) lv)
-                    (cg/c-let "__mto" 'u64
-                              (cg/c-ptr-add rdtmp
-                                            (cg/c-binop 'u64 'shl
-                                                        (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul (cg/c-var 'u64 "__mbi") (cg/c-lit 'u64 d-val)) (cg/c-cast 'u64 'u32 dv))
-                                                        (cg/c-lit 'u32 2))))
-                    (cg/c-pred-st (cg/c-var 'bool "__msp") 'global 'f32 (cg/c-var 'u64 "__mto") av)))))))))))
+    (let* ((ld (pa-log2i d-val))
+           (ee (fx* gc d-val))
+           (nk (fx/ (fx+ ee 127) 128))
+           (tx (cg/c-var 'u32 "tx"))
+           (pslot (cg/c-var 'u32 slot-var)))
+      (gt/g1 "Q[
+L__m_p3,b==uuvp,U1%a]"
+        (au/awq-unroll-n nk
+          (lambda ((k i64)) -> (list any)
+            (let ((t0 (cg/c-var 'u32 "__mt0"))
+                  (t1 (cg/c-var 'u32 "__mt1"))
+                  (sa (cg/c-var 'u32 "__msa")))
+              (gt/gn "Q[
+L__me,u%a
+L__mg,u+uRu__me,U%b
+L__md,u+u&u__me,U%c
+L__mpg,b+b&={uu__mg,ungv,={uu__me,U%d
+S__mg,u+umu__mg,U%e
+S__me,uAuu__mg,U%fu__md,
+L__mt0,uAuu__mg,U4zsm_m,
+L__mt1,uAuu__mg,U4zsm_l,
+L__msa,uAuu__me,U4zsm_acc,
+L__mM,fcfuU4286578688
+L__mL,fF$0,
+L__mA,fF$0,%g
+L__mninf,b==ff__mM,cfuU4286578688%h
+L__mp4,b+b&b__mpg,b__m_p3,
+L__mnrm,fXf==ff__mL,F$0,F$0,+f/f__mA,f__mL,
+L__mr,u+u+urow,u__mg,
+L__moa,wPwout,+wL+w+mwuu__mr,U%fCwuu__md,U%i%j
+L__msp,b+b&b__mpg,!b!b__m_p3,
+L__mbi,w+w+mwuu__mr,unp,Cwu%k
+L__md0,b+b&==uu__md,U0b__msp,
+L__mbo,w+wLw__mbi,U2
+tb__md0,gfPwmp,w__mbo,f__mM,
+tb__md0,gfPwlp,w__mbo,f__mL,
+L__mto,wPwtmp,+wL+w++w.w__mbi,W%fCwuu__md,U2
+tb__msp,gfw__mto,f__mA,]"
+                (list
+                  (if (fx= k 0) tx (gt/g1 "+u+utx,U%a" (fx* k 128)))
+                  ld
+                  (fx- d-val 1)
+                  ee
+                  (fx- gc 1)
+                  d-val
+                  (au/awq-unroll-n 4
+                    (lambda ((ww i64)) -> (list any)
+                      (let ((mo (fx* (fx* ww gc) 4)))
+                        (gt/g1 "S__mM,f+fXf__mM,Df@%a"
+                          (if (fx= mo 0) t0 (gt/g1 "+u+u__mt0,U%a"
+                                              mo))))))
+                  (au/awq-unroll-n 4
+                    (lambda ((ww i64)) -> (list any)
+                      (let ((mo (fx* (fx* ww gc) 4)) (ao (fx* (fx* (fx* ww gc) d-val) 4)))
+                        (gt/g3 "Q[
+L__mw,fDf@%a
+L__lw,fDf@%b
+L__aw,fDf@%c
+L__wg,fXfb__mninf,F$0,ME+f-f__mw,f__mM,
+S__mL,faff__lw,f__wg,f__mL,
+S__mA,faff__aw,f__wg,f__mA,]"
+                          (if (fx= mo 0) t0 (gt/g1 "+u+u__mt0,U%a"
+                                              mo))
+                          (if (fx= mo 0) t1 (gt/g1 "+u+u__mt1,U%a"
+                                              mo))
+                          (if (fx= ao 0) sa (gt/g1 "+u+u__msa,U%a"
+                                              ao))))))
+                  (if bf16 1 2)
+                  (if bf16
+                    (gt/g "tb__mp4,ghw__moa,Ef__mnrm,")
+                    (gt/g "tb__mp4,gfw__moa,f__mnrm,"))
+                  pslot)))))))))

@@ -5,6 +5,7 @@
 
 (module emit_cuda_cast
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (import emit_p1b_util :as pu)
   (export cuda-cast-kernels emit-cuda-cast-ptx-result emit-cuda-cast-ptx emit-cuda-cast-ptx-header)
@@ -16,127 +17,113 @@
 
   ;; Packs two narrowed lanes into one u32 for a vector store.
   (def- pack-narrow-lanes ((dst-kind sym) (a str) (b str)) -> any
-    (cg/c-prmt (narrow-lane dst-kind a) (narrow-lane dst-kind b) (cg/c-lit 'u32 21520)))
+    (gt/g2 "~q%a%bU21520" (narrow-lane dst-kind a) (narrow-lane dst-kind b)))
 
   ;; Emits one 8-lane conversion from 32-bit u32 input vars (v0..v7) to 16-bit packed v4 store.
   (def- emit-narrow-vec ((dst-kind sym) (src-vars (list str))) -> (list any)
-    (list
-      (cg/c-stv 'global 'u32 4
-                (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "idx") (cg/c-lit 'u32 4)))
-                (list (pack-narrow-lanes dst-kind (nth 0 src-vars) (nth 1 src-vars))
-                      (pack-narrow-lanes dst-kind (nth 2 src-vars) (nth 3 src-vars))
-                      (pack-narrow-lanes dst-kind (nth 4 src-vars) (nth 5 src-vars))
-                      (pack-narrow-lanes dst-kind (nth 6 src-vars) (nth 7 src-vars))))))
+    (gt/g4 "[
+Zgu4Pwout,+wLwidx,U4[%a%b%c%d]]"
+      (pack-narrow-lanes dst-kind (nth 0 src-vars) (nth 1 src-vars))
+      (pack-narrow-lanes dst-kind (nth 2 src-vars) (nth 3 src-vars))
+      (pack-narrow-lanes dst-kind (nth 4 src-vars) (nth 5 src-vars))
+      (pack-narrow-lanes dst-kind (nth 6 src-vars) (nth 7 src-vars))))
 
   ;; Unpacks one 32-bit packed 16-bit word w-var into two f32 bit words (dst0, dst1) for src-kind ('bf16 or 'f16).
   (def- unpack-half-pair ((src-kind sym) (w-var str) (dst0 str) (dst1 str)) -> (list any)
     (let* ((w (cg/c-var 'u32 w-var))
-           (lo-u (cg/c-binop 'u32 'bit-and w (cg/c-lit 'u32 65535)))
-           (hi-u (cg/c-binop 'u32 'shr w (cg/c-lit 'u32 16))))
+           (lo-u (gt/g1 "+u&%aU65535" w))
+           (hi-u (gt/g1 "+uR%aU16" w)))
       (if (eq src-kind 'bf16)
-        (list
-          (cg/c-set dst0 'u32 (cg/c-binop 'u32 'shl lo-u (cg/c-lit 'u32 16)))
-          (cg/c-set dst1 'u32 (cg/c-binop 'u32 'shl hi-u (cg/c-lit 'u32 16))))
-        (list
-          (cg/c-set dst0 'u32 (pu/g-f16-to-f32-nan (cg/c-cast 'u16 'u32 lo-u) lo-u))
-          (cg/c-set dst1 'u32 (pu/g-f16-to-f32-nan (cg/c-cast 'u16 'u32 hi-u) hi-u))))))
+        (gt/g4 "[
+S%au+uL%bU16
+S%cu+uL%dU16]" dst0 lo-u dst1 hi-u)
+        (gt/g4 "[
+S%au%b
+S%cu%d]"
+          dst0
+          (pu/g-f16-to-f32-nan (cg/c-cast 'u16 'u32 lo-u) lo-u)
+          dst1
+          (pu/g-f16-to-f32-nan (cg/c-cast 'u16 'u32 hi-u) hi-u)))))
 
   ;; Emits the vector loop body for one (src-kind, dst-kind) pair.
   (def- emit-vec-body ((src-kind sym) (dst-kind sym)) -> (list any)
-    (let ((idx (cg/c-var 'u64 "idx"))
-          (in-p (cg/c-var 'u64 "in"))
-          (out-p (cg/c-var 'u64 "out"))
-          (v8 (list "v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7")))
+    (let ((v8 (list "v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7")))
       (cond
         ((eq src-kind 'f32)
-         (append
-           (list
-             (cg/c-let "ip" 'u64 (cg/c-ptr-add in-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 5))))
-             (cg/c-ldv 'global-nc 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-var 'u64 "ip"))
-             (cg/c-ldv 'global-nc 'u32 4 (list "v4" "v5" "v6" "v7") (cg/c-ptr-add (cg/c-var 'u64 "ip") (cg/c-lit 'u64 16))))
-           (emit-narrow-vec dst-kind v8)))
+         (gt/g1 "[
+Lip,wPwin,+wLwidx,U5
+VGu4['v0,'v1,'v2,'v3,]wip,
+VGu4['v4,'v5,'v6,'v7,]Pwip,W16*a]" (emit-narrow-vec dst-kind v8)))
         (t
-         (append
+         (gt/gn "[
+VGu4['w0,'w1,'w2,'w3,]Pwin,+wLwidx,U4*a*b*c*d*e]"
            (list
-             (cg/c-ldv 'global-nc 'u32 4 (list "w0" "w1" "w2" "w3")
-                       (cg/c-ptr-add in-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 4)))))
-           (unpack-half-pair src-kind "w0" "v0" "v1")
-           (unpack-half-pair src-kind "w1" "v2" "v3")
-           (unpack-half-pair src-kind "w2" "v4" "v5")
-           (unpack-half-pair src-kind "w3" "v6" "v7")
-           (if (eq dst-kind 'f32)
-             (list
-               (cg/c-let "op" 'u64 (cg/c-ptr-add out-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 5))))
-               (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "op")
-                         (list (cg/c-var 'u32 "v0") (cg/c-var 'u32 "v1") (cg/c-var 'u32 "v2") (cg/c-var 'u32 "v3")))
-               (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (cg/c-var 'u64 "op") (cg/c-lit 'u64 16))
-                         (list (cg/c-var 'u32 "v4") (cg/c-var 'u32 "v5") (cg/c-var 'u32 "v6") (cg/c-var 'u32 "v7"))))
-             (emit-narrow-vec dst-kind v8)))))))
+             (unpack-half-pair src-kind "w0" "v0" "v1")
+             (unpack-half-pair src-kind "w1" "v2" "v3")
+             (unpack-half-pair src-kind "w2" "v4" "v5")
+             (unpack-half-pair src-kind "w3" "v6" "v7")
+             (if (eq dst-kind 'f32)
+               (gt/g "[
+Lop,wPwout,+wLwidx,U5
+Zgu4wop,[uv0,uv1,uv2,uv3,]
+Zgu4Pwop,W16[uv4,uv5,uv6,uv7,]]")
+               (emit-narrow-vec dst-kind v8))))))))
 
   ;; Emits the scalar tail body for one (src-kind, dst-kind) pair at index idx.
   (def- emit-tail-body ((src-kind sym) (dst-kind sym)) -> (list any)
-    (let* ((idx (cg/c-var 'u64 "idx"))
-           (in-p (cg/c-var 'u64 "in"))
-           (out-p (cg/c-var 'u64 "out"))
-           (load-f32-bits
+    (let* ((load-f32-bits
              (cond
                ((eq src-kind 'f32)
-                (list (cg/c-set "s" 'u32 (cg/c-ld 'u32 'global-nc
-                                                  (cg/c-ptr-add in-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 2)))))))
+                (gt/g "[
+Ss,uDuGPwin,+wLwidx,U2]"))
                ((eq src-kind 'bf16)
-                (list
-                  (cg/c-let "sh" 'u16 (cg/c-ld 'u16 'global-nc
-                                               (cg/c-ptr-add in-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))))
-                  (cg/c-set "s" 'u32 (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u16 (cg/c-var 'u16 "sh")) (cg/c-lit 'u32 16)))))
+                (gt/g "[
+Lsh,hDhGPwin,+wLwidx,U1
+Ss,u+uLCuhvhsh,U16]"))
                (t
-                (list
-                  (cg/c-let "sh" 'u16 (cg/c-ld 'u16 'global-nc
-                                               (cg/c-ptr-add in-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))))
-                  (cg/c-set "s" 'u32 (pu/g-f16-to-f32-nan (cg/c-var 'u16 "sh")
-                                                          (cg/c-cast 'u32 'u16 (cg/c-var 'u16 "sh"))))))))
+                (gt/g1 "[
+Lsh,hDhGPwin,+wLwidx,U1
+Ss,u%a]"
+                  (pu/g-f16-to-f32-nan (cg/c-var 'u16 "sh")
+                                       (gt/g "Cuhvhsh,"))))))
            (sv (cg/c-var 'u32 "s"))
            (store-out
              (cond
                ((eq dst-kind 'f32)
-                (list (cg/c-st 'global 'u32 (cg/c-ptr-add out-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 2))) sv)))
+                (gt/g "[
+TguPwout,+wLwidx,U2us,]"))
                ((eq dst-kind 'bf16)
-                (list (cg/c-st 'global 'u16 (cg/c-ptr-add out-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))
-                               (cg/c-cast 'u16 'u32 (pu/g-f32-to-bf16-rne-nan sv)))))
+                (gt/g1 "[
+TghPwout,+wLwidx,U1Chu%a]" (pu/g-f32-to-bf16-rne-nan sv)))
                (t
-                (list (cg/c-st 'global 'u16 (cg/c-ptr-add out-p (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))
-                               (cg/c-cast 'u16 'u32 (pu/g-f32-to-f16-rne-nan sv))))))))
+                (gt/g1 "[
+TghPwout,+wLwidx,U1Chu%a]" (pu/g-f32-to-f16-rne-nan sv))))))
       (append load-f32-bits store-out)))
 
   ;; Builds one parametric CAST kernel for (name, src-kind, dst-kind).
   (def- k-cast ((name str) (src-kind sym) (dst-kind sym)) -> any
-    (let ((idx (cg/c-var 'u64 "idx"))
-          (gtid (cg/c-var 'u64 "gtid"))
-          (stride (cg/c-var 'u64 "stride"))
-          (nvec (cg/c-var 'u64 "nvec"))
-          (n (cg/c-var 'u64 "n")))
-      (cg/make-cabikernel
-        name
-        (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "nvec" 'u64) (cg/cparam-scalar "n" 'u64))
-        nil nil nil
-        (list
-          (cg/c-let "gtid" 'u64 (pu/g-idx-u64))
-          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
-          (cg/c-let "idx" 'u64 gtid)
-          (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "v4" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v5" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "v6" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v7" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "w0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "w1" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "w2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "w3" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "s" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-while (cg/c-cmp 'lt 'u64 idx nvec)
-            (append (emit-vec-body src-kind dst-kind)
-                    (list (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add idx stride)))))
-          (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl nvec (cg/c-lit 'u32 3)) gtid))
-          (cg/c-while (cg/c-cmp 'lt 'u64 idx n)
-            (append (emit-tail-body src-kind dst-kind)
-                    (list (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add idx stride)))))))))
+    (gt/g3 "N%a[kin,kout,jnvec,wjn,w]___[
+Lgtid,w+w+mwuxxxWCwuxt
+Lstride,wmwuxVxW
+Lidx,wwgtid,
+Lv0,uU0
+Lv1,uU0
+Lv2,uU0
+Lv3,uU0
+Lv4,uU0
+Lv5,uU0
+Lv6,uU0
+Lv7,uU0
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Ls,uU0
+&={wwidx,wnvec,[*b
+Sidx,w+w+widx,wstride,]
+Sidx,w+w++wLwnvec,U3wgtid,
+&={wwidx,wn,[*c
+Sidx,w+w+widx,wstride,]]" name (emit-vec-body src-kind dst-kind) (emit-tail-body src-kind dst-kind)))
 
   ;; Returns all 6 CR9 CAST CabiKernel definitions.
   (def cuda-cast-kernels () -> (list any)

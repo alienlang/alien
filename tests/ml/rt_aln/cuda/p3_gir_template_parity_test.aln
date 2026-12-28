@@ -1,0 +1,674 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda/p3_gir_template_parity_test.aln -- Compact GIR templates: decoder, reader errors and PTX parity.
+;;;
+;;; Runner: alien-run
+;;; The line above makes the rt_aln section of run_ml_tests.aln use alien-run, as cuda_ptx_catalog_test does. Both import
+;;; every emitter.
+;;;
+;;; - Rows: one template per builder code with the call it stands for. The template must build the same GIR as the call,
+;;;   and decode to its source text. A second table lists every symbol. Codes that no table has must be errors.
+;;; - Sources: every template in ext/ml/kernels and ext/ml/hopper is decoded and written back to the same characters.
+;;;   The holes must match the arguments of its call, and the printed text must read back as the decoded data.
+;;; - Errors: malformed templates, all proper prefixes of the row templates and all one-byte changes to them either
+;;;   decode or stop with a "gir template" message.
+;;; - PTX: SHA-256 and length of all 181 CUDA and 19 Hopper modules, taken before the emitters used templates. A change
+;;;   that means to alter a module replaces its row with the line that this test prints.
+;;;
+;;; Run from the repository root through the ML rt_aln runner. No GPU is needed.
+
+(import cuda_ptx_catalog :as c)
+(import emit_gir_table :as gt)
+(import hopper_ptx_catalog :as h)
+(import ptx_emit_cabi :as cg)
+(import str :as s)
+
+;; ---- Checks ----
+
+;; Stops the test on a wrong value and counts the check.
+(def- expect ((name str) (got any) (want any)) -> i64
+  (if (equal got want)
+    1
+    (error (cat "p3_gir_template_parity_test FAIL: " name "\n  got  " (format-sexp got) "\n  want " (format-sexp want)))))
+;; Sum of check counts.
+(def- total ((ns (list i64)) (acc i64)) -> i64 (if (null ns) acc (total (cdr ns) (fx+ acc (car ns)))))
+;; Message of a failed attempt, or nil when it returned a value.
+(def- failure ((r any)) -> any (if (eq (at r 0) 'err) (at r 1) nil))
+;; Error message of decoding tm, or nil.
+(def- decode-error ((tm str)) -> any !try (failure (xa-try (lambda () -> any (gt/gir-decode tm)))))
+;; Error message of building tm with the arguments hs, or nil.
+(def- build-error ((tm str) (hs (list any))) -> any !try (failure (xa-try (lambda () -> any (gt/gn tm hs)))))
+;; True when msg is an error of the template reader.
+(def- clean? ((msg any)) -> bool (and (stringp msg) (s/starts-with msg "gir template: ")))
+;; Characters from byte 33 to 126.
+(def- printable () -> str
+  "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")
+;; Character i of a text.
+(def- char ((x str) (i i64)) -> str (sub x i (fx+ i 1)))
+
+;; ---- Codes ----
+
+;; Code, name and operand kinds of every builder: s symbol, n name, e value, - for none.
+(def- op-text () -> str
+  (cat
+    "L c-let nse S c-set nse ? c-if eee @ c-for nseeee & c-while ee Q c-seq e . c-return - B c-sync e "
+    "v c-var sn K c-lit se x c-coord s + c-binop ssee ! c-unop sse = c-cmp ssee # c-cmp-u ssee "
+    "C c-cast sse c c-bitcast sse X c-select seee m c-mul-wide ssee a c-fma seee A c-mad seee "
+    "P c-ptr-add ee p c-idx-u64 ee M c-math se D c-ld sse T c-st ssee V c-ldv sseee Z c-stv sseee "
+    "g c-ra-get sne r c-ra-set nsee s c-ra-slot ne R c-reg-array nse z c-smem-base n k cparam-ptr n "
+    "j cparam-scalar ns N make-cabikernel neeeee Y csmem-static nee e c-bf16-to-f32 e E c-f32-to-bf16 e "
+    "n c-bf16x2-lo-f32 e o c-bf16x2-hi-f32 e H c-pack-bf16x2 ee q c-shfl sseeee d c-pred-ld eessee "
+    "t c-pred-st essee y c-cp-wait e O c-mma ssssseeee J c-ldmatrix seee G c-warp-sum-f32 n "
+    "~a c-cp-commit - ~b c-atom esssee ~c with-minnctapersm ee ~d c-pred-ldv esseee ~e c-pred-stv esseee "
+    "~f c-expf-ieee e ~g c-expf-fast e ~h c-f16-to-f32 e ~i c-f32-to-f16 e ~j c-cp-async seeee "
+    "~k c-mbar-wait ee ~l c-mbar-init ee ~m csmem-extern ne ~n c-red ssee ~o cparam-struct nee "
+    "~p c-pack-b32-u16 ee ~q c-prmt eee ~r c-sync-warp e ~s c-vote ssee ~t c-bf16x2-fma eee "
+    "~u c-cvt-round ssse ~v c-red-scoped sssee ~w c-param-ld sne ~x c-param-ld-dyn sne ~y c-testp-finite e "
+    "~z c-param-addr n ~A c-popc e ~B cparam-raw ns ~C c-membar s ~D c-logf-ieee ne ~E c-clz e "
+    "~F c-pack-f16x2 ee ~G c-e2m1-lane ee ~H c-warp-max-f32 n ~I c-math-f64 se ~J c-mbar-arrive e "
+    "~K c-fence ss ~L c-atom-cas esseee ~M c-dp4a eee ~N c-tf32-rna e ~O c-pack-e4m3x2 ee "
+    "~P c-e4m3x2-to-f16x2 e ~Q c-gelu-erf-exact ne ~R c-gelu-tanh-fast e ~S c-globaltimer -"))
+;; Code and name of every symbol.
+(def- sym-text () -> str
+  (cat
+    "u u32 f f32 w u64 i i32 l i64 b bool h u16 s s32 d f64 y u8 z s8 k bf16 e f16 B b32 S s64 D b64 H b16 "
+    "+ add - sub . mul / div r rem m min M max X max-nan N min-nan & bit-and o bit-or ^ bit-xor ~ bit-not "
+    "! not n neg a abs L shl R shr = eq # ne { lt [ le } gt ] ge J neu K gtu ? nan g global @ shared "
+    "G global-nc C global-cs t tid-x T tid-y x bid-x Y bid-y Z bid-z W bdim-x V gdim-x U gdim-y F bfly "
+    "A up P down E ex2-ftz q sqrt-rn Q ex2-approx 1 rcp-rn 2 rcp-ftz 6 m16n8k16 4 x4 5 x2 c cg I idx O or "
+    "7 any 8 ballot 9 rni $a global-cg $b after $c rsqrt-approx $d gl $e global-relaxed-sys "
+    "$f global-relaxed-gpu $g global-nc-l2-256 $h lg2-approx $i before $j global-release-sys $k ca $l e4m3 "
+    "$m global-acquire $n acq-rel $o gpu $p global-volatile $q global-ca $r tf32 $s relaxed-gpu-global "
+    "$t lg2-ftz $u gdim-z $v bdim-y $w global-acquire-sys $x dynamic-smem-size $y rcp-approx "
+    "$z global-nc-l2-128 $A cta $B m16n8k32 $C global-release-gpu $D global-acquire-gpu $E m16n8k8 $F geu "
+    "$G relaxed-sys $H exch $I sys $J rsqrt-ftz $K rmi $L cos-approx $M sin-approx $N rz $O and "
+    "$P global-cs-l2-256 $Q lane-id $R lanemask-lt $S rn $T rpi $U mul-ftz $V ltu $W leu $X all $Y num "
+    "$Z release-sys $0 acq-rel-gpu $1 global-cv $2 global-wt $3 inc $4 dec $5 tanh-approx "
+    "$6 global-relaxed $7 param $8 generic $9 acq-rel-gpu-global $+ f32-v4 $- global-evict-first-l2-256 "
+    "$/ cluster-ctarank"))
+
+;; Codes of the template language: builders by name with the code and the kinds, and symbols by name.
+(struct Codes (ops (map str (pair str str))) (syms (map str str)))
+;; Builder table from the words of op-text.
+(def- op-map ((ws (list str)) (m (map str (pair str str)))) -> (map str (pair str str))
+  (if (null ws)
+    m
+    (op-map (cdr (cdr (cdr ws))) (put m (car (cdr ws)) (cons (car ws) (car (cdr (cdr ws))))))))
+;; Symbol table from the words of sym-text.
+(def- sym-map ((ws (list str)) (m (map str str))) -> (map str str)
+  (if (null ws) m (sym-map (cdr (cdr ws)) (put m (car (cdr ws)) (car ws)))))
+;; Both tables.
+(def- codes () -> Codes (make-codes (op-map (s/split-ws (op-text)) (map)) (sym-map (s/split-ws (sym-text)) (map))))
+
+;; ---- Writing decoded data back ----
+
+;; True when x is the call or quote named by head.
+(def- form? ((x any) (head sym)) -> bool (and (pairp x) (eq (car x) head)))
+;; True when x is a hole of a decoded template.
+(def- hole? ((x any)) -> bool (and (symbolp x) (s/starts-with (str x) "%")))
+;; Number of the argument that a hole names: %a is 0, %z is 25, %aa is 26.
+(def- hole-index ((x any)) -> i64
+  (let ((n (str x))) (fx+ (fx- (byte n 1) 97) (if (fx= (len n) 3) 26 0))))
+;; Letter of a hole in a template.
+(def- hole-char ((x any)) -> str (char "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" (hole-index x)))
+
+;; Returns the index after text x, which must be at index i of template tm.
+(def- word ((tm str) (i i64) (x str)) -> i64
+  (let ((j (fx+ i (len x))))
+    (if (and (fx<= j (len tm)) (equal (sub tm i j) x))
+      j
+      (error (cat "p3_gir_template_parity_test FAIL: expected " x " at " (str i) " of " tm)))))
+;; Code of a quoted symbol.
+(def- sym-code ((k Codes) (x any)) -> str (get-or (codes-syms k) (str (nth 1 x)) "(no code)"))
+;; Short code of a variable or literal with a plain type, or nil: ty is the quoted type and letters the types that have one.
+(def- typed-code ((k Codes) (ty any) (letters str)) -> any
+  (if (form? ty 'quote) (let ((c (sym-code k ty))) (if (s/contains letters c) c nil)) nil))
+
+;; Index after the float at i, which must have the value x. Sources write floats in several ways.
+(def- float-at ((tm str) (i i64) (x f64)) -> i64
+  (let* ((from (word tm i "$")) (to (string-find tm "," from)))
+    (progn (expect (cat "float at " (str i) " of " tm) (f64 (sub tm from to)) x) (fx+ to 1))))
+;; Index after the integer x at i. A comma follows it exactly when the next value starts with a digit.
+(def- int-at ((tm str) (i i64) (x int)) -> i64
+  (let ((j (word tm i (str x))))
+    (if (and (fx< j (len tm)) (fx= (byte tm j) 44))
+      (if (s/contains "0123456789" (char tm (fx+ j 1))) (fx+ j 1) (error (cat "p3_gir_template_parity_test FAIL: comma in " tm)))
+      j)))
+;; Index after the list items xs at i. Each may have a newline in front.
+(def- items-at ((k Codes) (tm str) (i i64) (xs (list any))) -> i64
+  (cond ((null xs) i)
+        ((fx= (byte tm i) 10) (items-at k tm (fx+ i 1) xs))
+        (t (items-at k tm (value-at k tm i (car xs)) (cdr xs)))))
+;; Index after the groups of an append: spliced holes and lists.
+(def- groups-at ((k Codes) (tm str) (i i64) (xs (list any))) -> i64
+  (cond ((null xs) i)
+        ((fx= (byte tm i) 10) (groups-at k tm (fx+ i 1) xs))
+        ((hole? (car xs)) (groups-at k tm (word tm i (cat "*" (hole-char (car xs)))) (cdr xs)))
+        (t (groups-at k tm (items-at k tm i (cdr (car xs))) (cdr xs)))))
+;; Index after operands xs, whose kinds are kinds from character n on.
+(def- operands-at ((k Codes) (tm str) (i i64) (xs (list any)) (kinds str) (n i64)) -> i64
+  (if (null xs)
+    (progn (expect (cat "number of operands in " tm) (if (equal kinds "-") 0 (len kinds)) n) i)
+    (let* ((x (car xs))
+           (j (cond ((hole? x) (word tm i (cat "%" (hole-char x))))
+                    ((equal (char kinds n) "s") (word tm i (sym-code k x)))
+                    ((equal (char kinds n) "n") (word tm i (cat x ",")))
+                    (t (value-at k tm i x)))))
+      (operands-at k tm j (cdr xs) kinds (fx+ n 1)))))
+;; Index after the template characters of the decoded value x, which must start at i.
+(def- value-at ((k Codes) (tm str) (i i64) (x any)) -> i64
+  (cond ((null x) (word tm i "_"))
+        ((hole? x) (word tm i (cat "%" (hole-char x))))
+        ((integerp x) (int-at tm i x))
+        ((stringp x) (word tm i (cat "'" x ",")))
+        ((form? x 'quote) (word tm i (cat ":" (sym-code k x))))
+        ((form? x 'list) (word tm (items-at k tm (word tm i "[") (cdr x)) "]"))
+        ((form? x 'append) (word tm (groups-at k tm (word tm i "[") (cdr x)) "]"))
+        ((and (form? x 'cg/c-var) (typed-code k (nth 1 x) "ufwilb"))
+         (operands-at k tm (word tm i (sym-code k (nth 1 x))) (cdr (cdr x)) "n" 0))
+        ((and (form? x 'cg/c-lit) (typed-code k (nth 1 x) "ufwi"))
+         (operands-at k tm (word tm i (char "UFWI" (string-find "ufwi" (sym-code k (nth 1 x)) 0))) (cdr (cdr x)) "e" 0))
+        ((pairp x)
+         (let ((op (get-or (codes-ops k) (s/replace-all (str (car x)) "cg/" "") (cons "(no code)" "-"))))
+           (operands-at k tm (word tm i (car op)) (cdr x) (cdr op) 0)))
+        ((eq x t) (word tm i "^"))
+        (t (float-at tm i x))))
+
+;; Decodes tm, writes the data back over it and reads the printed text again. Returns the data.
+(def- round-trip ((k Codes) (tm str)) -> any
+  (let ((x (gt/gir-decode tm)))
+    (progn (expect (cat "end of " tm) (value-at k tm 0 x) (len tm))
+           (expect (cat "printed text of " tm) (car (parse-lisp (gt/gir-decode-template tm))) x)
+           x)))
+
+;; ---- Rows ----
+
+;; A template, the value of the call it stands for, and the source of that call.
+(defmacro row (tm call) (list 'list tm call (list 'quote call)))
+
+;; Source of a row as written: the compiler renames imported functions and quotes floats in macro arguments.
+(def- source ((x any)) -> any
+  (cond ((and (form? x 'quote) (not (symbolp (nth 1 x)))) (nth 1 x))
+        ((pairp x) (cons (source (car x)) (source (cdr x))))
+        ((and (symbolp x) (s/starts-with (str x) "ptx_emit_cabi/")) (sym (s/replace-all (str x) "ptx_emit_cabi/" "cg/")))
+        (t x)))
+
+;; Arguments of the rows: two expressions, a list, a name and a symbol.
+(def- args () -> (list any) (list (cg/c-var 'u32 "x") (cg/c-ptr-add (cg/c-var 'u64 "p") (cg/c-lit 'u32 8)) (list 1 2) "nm" 'u32))
+
+;; Evaluates body with the holes %a to %e bound to the arguments.
+(defmacro with-args (body)
+  (list 'let* '((hs (args)) (%a (nth 0 hs)) (%b (nth 1 hs)) (%c (nth 2 hs)) (%d (nth 3 hs)) (%e (nth 4 hs))) body))
+
+;; Values, variables, literals, lists and splices.
+(def- value-rows () -> (list any)
+  (with-args
+    (list
+      (row "%a" %a) (row "_" nil) (row "^" t) (row "12" 12) (row "-3" -3) (row "$1.5," 1.5) (row "$-2.5e-7," -2.5e-7)
+      (row "$1e30," 1e30) (row "'a b.c$d," "a b.c$d") (row "'," "") (row ":u" 'u32) (row ":$a" 'global-cg)
+      (row "[1,2-3,4$5,6]" (list 1 2 -3 4 5.0 6)) (row "[%e%d\n%a]" (list %e %d %a)) (row "[[1][_]]" (list (list 1) (list nil)))
+      (row "[*c]" (append %c)) (row "[*c%a]" (append %c (list %a))) (row "[%a%b*c*c1]" (append (list %a %b) %c %c (list 1)))
+      (row "[*c[*c]\n*c]" (append %c (list (append %c)) %c))
+      (row "ux," (cg/c-var 'u32 "x")) (row "fx," (cg/c-var 'f32 "x")) (row "wx," (cg/c-var 'u64 "x"))
+      (row "ix," (cg/c-var 'i32 "x")) (row "lx," (cg/c-var 'i64 "x")) (row "bx," (cg/c-var 'bool "x")) (row "u%d" (cg/c-var 'u32 %d))
+      (row "U7" (cg/c-lit 'u32 7)) (row "F$0.5," (cg/c-lit 'f32 0.5)) (row "W4294967296" (cg/c-lit 'u64 4294967296))
+      (row "I-1" (cg/c-lit 'i32 -1)) (row "U%a" (cg/c-lit 'u32 %a)))))
+
+;; Builders with one-character codes.
+(def- op-rows () -> (list any)
+  (with-args
+    (list
+      (row "Lip,w%a" (cg/c-let "ip" 'u64 %a)) (row "S%du%a" (cg/c-set %d 'u32 %a)) (row "?%a[%b]_" (cg/c-if %a (list %b) nil))
+      (row "@i,u%a%b1[*c]" (cg/c-for "i" 'u32 %a %b 1 (append %c))) (row "&%a[%b*c]" (cg/c-while %a (append (list %b) %c)))
+      (row "Q[%a]" (cg/c-seq (list %a))) (row "." (cg/c-return)) (row "B0" (cg/c-sync 0)) (row "v%ex," (cg/c-var %e "x"))
+      (row "Kd$1.5," (cg/c-lit 'f64 1.5)) (row "xt" (cg/c-coord 'tid-x)) (row "+u-%a%b" (cg/c-binop 'u32 'sub %a %b))
+      (row "!fn%a" (cg/c-unop 'f32 'neg %a)) (row "={u%a%b" (cg/c-cmp 'lt 'u32 %a %b)) (row "#[f%a%b" (cg/c-cmp-u 'le 'f32 %a %b))
+      (row "Cwu%a" (cg/c-cast 'u64 'u32 %a)) (row "cfu%a" (cg/c-bitcast 'f32 'u32 %a))
+      (row "Xu%a%bU7" (cg/c-select 'u32 %a %b (cg/c-lit 'u32 7))) (row "mwu%a%b" (cg/c-mul-wide 'u64 'u32 %a %b))
+      (row "af%a%bfz," (cg/c-fma 'f32 %a %b (cg/c-var 'f32 "z"))) (row "Au%a%buz," (cg/c-mad 'u32 %a %b (cg/c-var 'u32 "z")))
+      (row "P%a%b" (cg/c-ptr-add %a %b)) (row "p%a4" (cg/c-idx-u64 %a 4)) (row "Mq%a" (cg/c-math 'sqrt-rn %a))
+      (row "DfG%a" (cg/c-ld 'f32 'global-nc %a)) (row "Tgf%a%b" (cg/c-st 'global 'f32 %a %b))
+      (row "Vgu4['a,'b,]%a" (cg/c-ldv 'global 'u32 4 (list "a" "b") %a)) (row "Z@f2%a[*c]" (cg/c-stv 'shared 'f32 2 %a (append %c)))
+      (row "gfacc,3" (cg/c-ra-get 'f32 "acc" 3)) (row "racc,f3%a" (cg/c-ra-set "acc" 'f32 3 %a)) (row "sacc,0" (cg/c-ra-slot "acc" 0))
+      (row "Racc,f16" (cg/c-reg-array "acc" 'f32 16)) (row "zbuf," (cg/c-smem-base "buf")) (row "kin," (cg/cparam-ptr "in"))
+      (row "jn,w" (cg/cparam-scalar "n" 'u64)) (row "Ybuf,16,4096" (cg/csmem-static "buf" 16 4096))
+      (row "N%d[kin,]___[.]" (cg/make-cabikernel %d (list (cg/cparam-ptr "in")) nil nil nil (list (cg/c-return))))
+      (row "e%a" (cg/c-bf16-to-f32 %a)) (row "E%a" (cg/c-f32-to-bf16 %a)) (row "n%a" (cg/c-bf16x2-lo-f32 %a))
+      (row "o%a" (cg/c-bf16x2-hi-f32 %a)) (row "H%a%b" (cg/c-pack-bf16x2 %a %b))
+      (row "qfF%aU1U31%b" (cg/c-shfl 'f32 'bfly %a (cg/c-lit 'u32 1) (cg/c-lit 'u32 31) %b))
+      (row "d%a'v,@f%bF$0," (cg/c-pred-ld %a "v" 'shared 'f32 %b (cg/c-lit 'f32 0.0)))
+      (row "t%agf%bfv," (cg/c-pred-st %a 'global 'f32 %b (cg/c-var 'f32 "v"))) (row "y1" (cg/c-cp-wait 1))
+      (row "O6BFfu[1][2][3][4]" (cg/c-mma 'm16n8k16 'b32 'bfly 'f32 'u32 (list 1) (list 2) (list 3) (list 4)))
+      (row "J4^%a[*c]" (cg/c-ldmatrix 'x4 t %a (append %c))) (row "Gs," (cg/c-warp-sum-f32 "s")))))
+
+;; Builders with ~ codes.
+(def- tilde-rows () -> (list any)
+  (with-args
+    (list
+      (row "~a" (cg/c-cp-commit)) (row "~b'old,g+u%a%b" (cg/c-atom "old" 'global 'add 'u32 %a %b))
+      (row "~cN%d____[.]4" (cg/with-minnctapersm (cg/make-cabikernel %d nil nil nil nil (list (cg/c-return))) 4))
+      (row "~d%agu4['a,]%b" (cg/c-pred-ldv %a 'global 'u32 4 (list "a") %b))
+      (row "~e%agu4%b[*c]" (cg/c-pred-stv %a 'global 'u32 4 %b (append %c)))
+      (row "~f%a" (cg/c-expf-ieee %a)) (row "~g%a" (cg/c-expf-fast %a)) (row "~h%a" (cg/c-f16-to-f32 %a)) (row "~i%a" (cg/c-f32-to-f16 %a))
+      (row "~jc16%a%b8" (cg/c-cp-async 'cg 16 %a %b 8)) (row "~k%a%b" (cg/c-mbar-wait %a %b)) (row "~l%a%b" (cg/c-mbar-init %a %b))
+      (row "~mbuf,16" (cg/csmem-extern "buf" 16)) (row "~n+f%a%b" (cg/c-red 'add 'f32 %a %b)) (row "~osz,8,64" (cg/cparam-struct "sz" 8 64))
+      (row "~p%a%b" (cg/c-pack-b32-u16 %a %b)) (row "~q%a%bU21520" (cg/c-prmt %a %b (cg/c-lit 'u32 21520))) (row "~r%a" (cg/c-sync-warp %a))
+      (row "~su7%a%b" (cg/c-vote 'u32 'any %a %b)) (row "~t%a%buz," (cg/c-bf16x2-fma %a %b (cg/c-var 'u32 "z")))
+      (row "~u$Nif%a" (cg/c-cvt-round 'rz 'i32 'f32 %a)) (row "~v$G+f%a%b" (cg/c-red-scoped 'relaxed-sys 'add 'f32 %a %b))
+      (row "~wusz,8" (cg/c-param-ld 'u32 "sz" 8)) (row "~xusz,%a" (cg/c-param-ld-dyn 'u32 "sz" %a)) (row "~y%a" (cg/c-testp-finite %a))
+      (row "~zsz," (cg/c-param-addr "sz")) (row "~A%a" (cg/c-popc %a)) (row "~Bsz,w" (cg/cparam-raw "sz" 'u64)) (row "~C$d" (cg/c-membar 'gl))
+      (row "~Dy,%a" (cg/c-logf-ieee "y" %a)) (row "~E%a" (cg/c-clz %a)) (row "~F%a%b" (cg/c-pack-f16x2 %a %b)) (row "~G%a1" (cg/c-e2m1-lane %a 1))
+      (row "~Hs," (cg/c-warp-max-f32 "s")) (row "~I1%a" (cg/c-math-f64 'rcp-rn %a)) (row "~J%a" (cg/c-mbar-arrive %a))
+      (row "~K$n$o" (cg/c-fence 'acq-rel 'gpu)) (row "~L'old,gu%a%bU1" (cg/c-atom-cas "old" 'global 'u32 %a %b (cg/c-lit 'u32 1)))
+      (row "~M%a%bix," (cg/c-dp4a %a %b (cg/c-var 'i32 "x"))) (row "~N%a" (cg/c-tf32-rna %a)) (row "~O%a%b" (cg/c-pack-e4m3x2 %a %b))
+      (row "~P%a" (cg/c-e4m3x2-to-f16x2 %a)) (row "~Qy,%a" (cg/c-gelu-erf-exact "y" %a)) (row "~R%a" (cg/c-gelu-tanh-fast %a))
+      (row "~S" (cg/c-globaltimer)))))
+
+;; Checks a row: the GIR it builds, the data it decodes to, and the way back.
+(def- check-row ((k Codes) (r any)) -> i64
+  (let ((tm (nth 0 r)))
+    (fx+ (expect (cat "GIR of " tm) (gt/gn tm (args)) (nth 1 r))
+         (fx+ (expect (cat "source of " tm) (gt/gir-decode tm) (source (nth 2 r))) (expect (cat "way back of " tm) (round-trip k tm) (gt/gir-decode tm))))))
+;; Checks rows.
+(def- check-rows ((k Codes) (rs (list any)) (n i64)) -> i64
+  (if (null rs) n (check-rows k (cdr rs) (fx+ n (check-row k (car rs))))))
+;; Builder names that rows of a table call.
+(def- heads ((rs (list any)) (m (map str str))) -> (map str str)
+  (if (null rs)
+    m
+    (heads (cdr rs) (let ((x (gt/gir-decode (car (car rs))))) (if (pairp x) (put m (s/replace-all (str (car x)) "cg/" "") "") m)))))
+
+;; Characters from number i on that the reader takes right after prefix.
+(def- taken ((prefix str) (i i64) (acc (list str))) -> (list str) !try
+  (if (fx>= i (len (printable)))
+    (reverse acc)
+    (let* ((x (char (printable) i)) (e (decode-error (cat prefix x))))
+      (taken prefix (fx+ i 1) (if (and (clean? e) (s/contains e "unknown")) acc (cons x acc))))))
+;; Last characters of the codes that are n characters long.
+(def- tails ((cs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (null cs) acc (tails (cdr cs) n (if (fx= (len (car cs)) n) (cons (char (car cs) (fx- n 1)) acc) acc))))
+;; Characters of a text from number i on.
+(def- chars ((x str) (i i64)) -> (list str) (if (fx= i (len x)) nil (cons (char x i) (chars x (fx+ i 1)))))
+;; Checks that exactly these characters may follow prefix.
+(def- check-taken ((prefix str) (more str) (codes (list str))) -> i64 !try
+  (expect (cat "codes after '" prefix "'") (taken prefix 0 nil) (s/sort-strings (append (chars more 0) codes))))
+;; Codes of all builders.
+(def- op-codes ((k Codes) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (op-codes k (cdr names) (cons (car (get-or (codes-ops k) (car names) (cons "" ""))) acc))))
+;; Codes of all symbols.
+(def- sym-codes ((k Codes) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (sym-codes k (cdr names) (cons (get-or (codes-syms k) (car names) "") acc))))
+;; Checks that each symbol code decodes to its name and builds the symbol.
+(def- check-syms ((k Codes) (names (list str)) (n i64)) -> i64
+  (if (null names)
+    n
+    (let* ((x (sym (car names))) (tm (cat ":" (get-or (codes-syms k) (car names) ""))))
+      (check-syms k (cdr names) (fx+ n (fx+ (expect tm (gt/gn tm nil) x) (expect tm (gt/gir-decode tm) (list 'quote x))))))))
+;; Checks that hole i names argument i, for all 52.
+(def- check-holes ((i i64) (hs (list any)) (n i64)) -> i64
+  (if (fx= i 52)
+    n
+    (let ((tm (cat "%" (char "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" i))))
+      (check-holes (fx+ i 1) hs (fx+ n (fx+ (expect tm (gt/gn tm hs) i) (expect tm (hole-index (gt/gir-decode tm)) i)))))))
+;; Integers from i up to n.
+(def- upto ((i i64) (n i64)) -> (list any) (if (fx>= i n) nil (cons i (upto (fx+ i 1) n))))
+
+;; Indented text of a kernel body.
+(def- pretty () -> str
+  (cat "(append\n  (list\n    (cg/c-while\n      (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 \"idx\") (cg/c-var 'u64 \"n\"))\n"
+       "      (append %a\n        (list\n          (cg/c-set \"idx\" 'u64\n"
+       "            (cg/c-binop 'u64 'add (cg/c-var 'u64 \"idx\") (cg/c-var 'u64 \"stride\")))))))\n  %aa)"))
+
+;; Checks the tables, the rows and the printed text.
+(def- test-codes ((k Codes)) -> i64 !try
+  (let* ((names (map-keys (codes-ops k))) (syms (map-keys (codes-syms k))) (ops (op-codes k names nil)) (ss (sym-codes k syms nil))
+         (rs (append (op-rows) (tilde-rows))))
+    (total
+      (list
+        (expect "a row for every builder" (s/sort-strings (map-keys (heads rs (map)))) (s/sort-strings names))
+        (check-taken "" "%[_^-$':ufwilbUFWI0123456789~" (tails ops 1 nil)) (check-taken "~" "" (tails ops 2 nil))
+        (check-taken ":" "%$" (tails ss 1 nil)) (check-taken ":$" "" (tails ss 2 nil))
+        (check-rows k (value-rows) 0) (check-rows k rs 0) (check-syms k syms 0) (check-holes 0 (upto 0 52) 0)
+        (expect "printed text" (gt/gir-decode-template "[\n&={wwidx,wn,[*a\nSidx,w+w+widx,wstride,]*A]") (pretty)))
+      0)))
+
+;; ---- Errors ----
+
+;; Malformed templates and their messages. All fail in the decoder as well.
+(def- bad-rows () -> (list (pair str str))
+  (list
+    (cons "" "ends inside a value: ") (cons "L" "ends inside a value: L") (cons "Lip" "ends inside a value: Lip")
+    (cons "[1" "ends inside a value: [1") (cons "+u" "ends inside a value: +u") (cons "~" "ends inside a value: ~")
+    (cons ":$" "ends inside a value: :$") (cons "[*" "ends inside a value: [*") (cons "'ab" "ends inside a value: 'ab")
+    (cons "$1.5" "ends inside a value: $1.5") (cons "1]" "text after the value: 1]") (cons "ux,ux," "text after the value: ux,ux,")
+    (cons "$1.," "bad number at 3: $1.,") (cons "$x," "bad number at 1: $x,") (cons "$1x," "bad number at 1: $1x,")
+    (cons "$1e," "bad number at 3: $1e,") (cons "$," "bad number at 1: $,") (cons "-x" "bad number at 0: -x")
+    (cons "u," "empty name at 1: u,") (cons "ux[," "bad character in text: 91") (cons "Lx\n,u1" "bad character in text: 10")
+    (cons "*a" "unknown builder code 42") (cons "]" "unknown builder code 93") (cons " 1" "unknown builder code 32")
+    (cons "\n1" "unknown builder code 10") (cons "[1,,2]" "unknown builder code 44") (cons "~~" "unknown builder code ~ 126")
+    (cons "+,-11" "unknown symbol code 44") (cons ":$!" "unknown symbol code $ 33") (cons "%1" "unknown hole code 49")
+    (cons "[*]" "unknown hole code 93")))
+;; Checks the messages of malformed templates.
+(def- check-bad ((rs (list (pair str str))) (n i64)) -> i64 !try
+  (if (null rs)
+    n
+    (let* ((tm (car (car rs))) (want (cat "gir template: " (cdr (car rs)))))
+      (check-bad (cdr rs) (fx+ n (fx+ (expect tm (build-error tm (args)) want) (expect tm (decode-error tm) want)))))))
+;; True when characters i-1 and i are digits, so that a cut or change there leaves another number.
+(def- in-number? ((tm str) (i i64)) -> bool
+  (and (fx> i 0) (s/contains "0123456789" (char tm i)) (s/contains "0123456789" (char tm (fx- i 1)))))
+;; Checks that the first i characters of tm, and fewer, are an error.
+(def- check-cuts ((tm str) (i i64) (n i64)) -> i64 !try
+  (cond ((fx< i 0) n)
+        ((in-number? tm i) (check-cuts tm (fx- i 1) n))
+        (t (check-cuts tm (fx- i 1) (fx+ n (expect (cat "cut at " (str i) " of " tm) (clean? (decode-error (sub tm 0 i))) t))))))
+;; Checks that tm with character i replaced by printable character j, and by those before it, decodes or fails cleanly.
+(def- check-changes ((tm str) (i i64) (j i64) (n i64)) -> i64 !try
+  (cond ((fx= i (len tm)) n)
+        ((fx< j 0) (check-changes tm (fx+ i 1) (fx- (len (printable)) 1) n))
+        (t (let* ((x (cat (sub tm 0 i) (char (printable) j) (sub tm (fx+ i 1) (len tm)))) (e (decode-error x)))
+             (check-changes tm i (fx- j 1) (fx+ n (expect (cat "message for " x) (or (null e) (clean? e)) t)))))))
+;; Checks cuts and changes of the row templates.
+(def- check-damage ((rs (list any)) (n i64)) -> i64 !try
+  (if (null rs)
+    n
+    (let ((tm (car (car rs)))) (check-damage (cdr rs) (fx+ n (fx+ (check-cuts tm (fx- (len tm) 1) 0) (check-changes tm 0 -1 0)))))))
+;; Checks all malformed input.
+(def- test-errors () -> i64 !try
+  (total
+    (list
+      (check-bad (bad-rows) 0) (check-damage (append (value-rows) (append (op-rows) (tilde-rows))) 0)
+      (expect "missing argument" (build-error "%c" (list 1 2)) "gir template: hole without an argument")
+      (expect "missing list" (build-error "[*A]" (args)) "gir template: hole without an argument")
+      (expect "splice of an integer" (build-error "[*a]" (list 5)) "gir template: spliced argument is not a list")
+      (expect "splice of a string" (build-error "[*a]" (list "ab")) "gir template: spliced argument is not a list")
+      (expect "integer past i64" (s/starts-with (build-error "U99999999999999999999" nil) "i64 overflow") t))
+    0))
+
+;; ---- Templates of the emitters ----
+
+;; Counts of the source scan: calls and characters.
+(struct Scan (calls i64) (bytes i64))
+;; Largest hole number in decoded data, or best.
+(def- top-hole ((x any) (best i64)) -> i64
+  (cond ((pairp x) (top-hole (cdr x) (top-hole (car x) best))) ((hole? x) (let ((i (hole-index x))) (if (fx> i best) i best))) (t best)))
+;; Number of different holes in decoded data that are numbered below n.
+(def- used-holes ((x any) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx= i n) acc (used-holes x (fx+ i 1) n (if (uses? x i) (fx+ acc 1) acc))))
+;; True when decoded data has hole i.
+(def- uses? ((x any) (i i64)) -> bool
+  (cond ((pairp x) (or (uses? (car x) i) (uses? (cdr x) i))) ((hole? x) (fx= (hole-index x) i)) (t nil)))
+;; Number of arguments that a template call passes. gn takes a list, which the emitters write as (list ...).
+(def- passed ((call (list any))) -> i64
+  (if (equal (str (car call)) "gt/gn")
+    (let ((xs (nth 2 call))) (if (form? xs 'list) (fx- (length xs) 1) (error (cat "p3_gir_template_parity_test FAIL: arguments of " (format-sexp call)))))
+    (fx- (length call) 2)))
+;; True when x is a call of a template function.
+(def- template-call? ((x any)) -> bool
+  (and (pairp x) (symbolp (car x)) (member (str (car x)) '("gt/g" "gt/g1" "gt/g2" "gt/g3" "gt/g4" "gt/gn"))))
+;; Checks one call and adds it to the counts.
+(def- check-call ((k Codes) (path str) (x (list any)) (n Scan)) -> Scan
+  (let ((tm (nth 1 x)))
+    (progn
+      (expect (cat "literal template in " path) (stringp tm) t)
+      (let ((d (round-trip k tm)) (m (passed x)))
+        (progn (expect (cat path ": arguments of " tm) m (fx+ (top-hole d -1) 1))
+               (expect (cat path ": unused arguments of " tm) (used-holes d 0 m 0) m)
+               (make-scan (fx+ (scan-calls n) 1) (fx+ (scan-bytes n) (len tm))))))))
+;; Checks every template call in source data.
+(def- scan-data ((k Codes) (path str) (x any) (n Scan)) -> Scan
+  (if (pairp x)
+    (scan-data k path (cdr x) (scan-data k path (car x) (if (template-call? x) (check-call k path x n) n)))
+    n))
+;; Checks the sources below a path.
+(def- scan-path ((k Codes) (path str) (n Scan)) -> Scan !fs-ro
+  (cond ((s/ends-with path ".aln")
+         (let ((text (read-file path))) (if (s/contains text "emit_gir_table :as gt") (scan-data k path (parse-lisp text) n) n)))
+        ((s/contains path ".") n)
+        (t (scan-names k path (s/sort-strings (sys-readdir path)) n))))
+;; Checks the entries of a folder.
+(def- scan-names ((k Codes) (dir str) (names (list str)) (n Scan)) -> Scan !fs-ro
+  (if (null names) n (scan-names k dir (cdr names) (scan-path k (cat dir "/" (car names)) n))))
+;; Checks all emitters. The count guards against a scan that finds nothing.
+(def- test-sources ((k Codes)) -> i64 (!io !fs-ro)
+  (let ((n (scan-path k "ext/ml/hopper" (scan-path k "ext/ml/kernels" (make-scan 0 0)))))
+    (progn (print (cat (str (scan-calls n)) " emitter templates, " (str (scan-bytes n)) " characters"))
+           (expect "at least 10000 templates" (fx>= (scan-calls n) 10000) t)
+           (fx* 4 (scan-calls n)))))
+
+;; ---- PTX ----
+
+;; Key, SHA-256 and length of the CUDA modules, first half.
+(def- cuda-ptx-1 () -> str "
+cuda_kernels 2335711841ae7525361a820ee628304b054025e2c31ba6bce027ae583fa84d11 56499
+cuda_kernels_half f109d05dd546710deb6ba59ef920c86288bfe9ecef6dfe37a323554714f6ede8 29711
+cuda_cast a9bf983acc1be0798644d48c5a0c8495da2455b74159065a84985c87f2616c95 35303
+gemm_sym d76281972fbc7e29b13d5218f28dba189b1372bf37592cc171d98c2f6d11257f 125566
+skinny_gemm ce8f946f97899d2f079f3f51be2fd839ba22a6d3357b81f463813b95ca7e6b9b 114616
+skinny_gemm_f32 b76545deed58a31615e44354aaa702709104c9a3e250aa16194e14257333bf42 276552
+skinny_gemm_swiglu 1e70eeaee03e2699e4a6ec3b09a10e179f92599075ffb0d0e4fe61be6d90fbdd 124000
+conv1d_direct 14e5649fd3b86a9fa9486ad08a414b2f9680dff12db388fcb2e906552c6784f4 1896063
+colred 108e0828f7ea5bbd2e62c85e6f067a2a32f45526564f1f3851e89f5d96125722 38936
+xform_ops 8e302b818c6827ca87b816bd4c996b92e15149f4b545127c4a3d802bcd68cf13 681859
+xform_ops_det e76ac498f52c62867fd5e68e79b6d8a4ecff301c067b0953dc7c3791e82585a4 7713
+swish_ln_sm80 637b988cedc320f478bf855e1b2f61c0d3f30f18228ab4a104703d10bd96f0a8 841292
+swish_ln_sm89 dbf2761a6d2aed839c1becaba926e5e46b4ed5ec1b90bc59f61620501d133480 529208
+streams bb25861b04377b5c232aa02c9b332fd904357714e5c301f23f51357726c212ff 13282
+bulk_io d4d973179dd8bfa93c402e0651bf43f0ce7d6e3d53168d7a65ee0fc43d91379f 3171
+safetensors b54809a97cee06c5371d35b82f86043af1d04f296201e3019234473ea3820546 12355
+dw_stream 868929f93c1ab628631b02be5615655fa78a2db8bb84ffe7e3e45732d9f23e33 12208
+plan_ops 0574be64f083a50886776f4feca81d84487c75df2c87f855b589241db8489d14 176850
+plan_recsys 13d8f74d4e50ceae0eb5af62e04358de57407ffdaed13e63c063dd69120109a0 1996235
+plan_recsys_core 8e4846fd100515ce5a8c1bd2505ef31d1a829b81c6c5a0235a00fe57c1397732 265759
+topk_f32 37cc599edb3d3921362a5ccb1154afd9512127dd43a53c648c4ebd06925eacd9 27584
+batch_copy 767de71437dbd8dc3d508fee2af877b32ec4efb341375d6ba032a8510f398753 1949
+topk_fast 6c036ddc0113bea0962abc57fc04e67423ec5ac85d034b0d483c15974f869846 109620
+cublaslt_silu d1e7ff1a8076b8dc6b25cad2da343052d313a320b3d8efda8bdbee846c3bb75f 420766
+cublaslt_fp4 5f6fbefea43b9abac9d879fab63d31cc823653c426734965142ee8b82d2556a2 219875
+cublaslt_fp8_sm80 49a8bc6a489f223253d889864f313107ad598c46ce5d4cc7cfcfdae62f6305cc 39014
+cublaslt_fp8_sm89 a170baec575f6702c2bbe1896973294e9107f0b6b87d408fa7c99fbfd6610551 50121
+flash_attn ba004d7022e1eabf872a5602f9c4aac44ea06adad53633abadd562281c860f89 5927644
+flash_attn_splitk 16564bb373647ca0f2a6e43c9a337a28b8f0d787e281955d768d72b29244a178 144290
+flash_attn_tc_gqa8 8485956f71875054d439760ef307c3c28d64a4cf69ff544b2844d4f3b96fcff8 133516
+flash_b128_bf16 6dba82fae78fb22177bdf52193d940480d2e2ff6545acc162740b4a0ff100538 620281
+flash_b128_fp8 760cdb3c24c2f1d5af16ae11eb9fd57424ffdb06170e53fa62a2d22738bf2bbd 222194
+flash_bwd_v2 a047a5b93976d8b003ba3656e7af4c8f5d74708a6965513eee6e31a53a26a384 416134
+flash_det 0aea2607ec624a32273a06cae6d67c4be338c2e48f1d91b3231dcc10ab48ea24 735506
+flash_fa4_sm100 0b3baa5d861a3f89cbf87a56cef1ec2ee0c90dd3c7657c069b9d68413cec7d45 1739619
+flash_fa4_cg2_sm100 345a69164d61754ca4f1f837038aa4f39fbafe318098b90d4749cbb8ee5e03e2 488011
+paged_attn 6a639e8c8297ad8df015b112ed7590220d7fb67ff4f49b05e7d1d0c1c842ea74 31820
+paged_attn_dec_0 81e4e778f4a8df0e539a685d31cc262f1a458ee727c44f5f024047d050d4e590 26549
+paged_attn_dec_1 3c540292e35e97299819e6c79b86e4734bab4bb8eae1983c7489e7ba4aeb872e 35947
+paged_attn_dec_2 ab60a707d232b8fb07c8370de0c537c47674470e5d1e9ebe1d1e3fadd9cc4b10 59778
+paged_attn_dec_3 89c24c928bd407089d75227a804dac7290dfb332a5b3cdaaf2fff675162750d3 108027
+paged_attn_dec_4 aef6ccd02eab8220c03d858d1e34e2ab4d46b170ca0e01dae00322b0301699b4 35955
+paged_attn_dec_5 f04ac5f164ac0013520b64cd2ff9e90e1b29acffb5303af90af8afb286e0889d 56593
+paged_attn_dec_6 c47f2ac287cb153160ca0f9bdf6080bb436896b2ead7c6fbb175a22358f04ae9 98161
+paged_attn_dec_8 15dde53f8396bdb84a6e1f7b8dcb6f7cb2928cc16b7400e75fa3eaa0f34cb506 30643
+paged_attn_dec_9 6f086752f3b3d26a768fcab6e0e81bdafdef15aae1aa9c217c25ae0fe93210be 40201
+paged_attn_dec_10 010e742f080c0e0379556a8fc0377e449912cb06a0a11556c23c820e410be967 64397
+paged_attn_dec_11 0be16ae17aa15110d13fbd660986db3a0cb6fdf5ba237ac5c276a18356d1f133 41602
+paged_attn_dec_12 26226df628a2f38bd3a4400ee78202504e5c8630d45aa2de60b13097bc11d54f 42898
+paged_attn_dec_13 ed309d81081c1d8fc6a7ad5570c67c8f0b56c9e89a1049306f6e418e57cb03b4 63785
+paged_attn_dec_14 c115c2c2cf62a4dc0b62fdea2f8d55e8ff8c9488f550d7e94962a3b2791485f0 105868
+paged_attn_dec_15 117ce3e2c04f16698fa1e488d62c10d474db39ee759fb7719d89fe21aa7c6ed3 34993
+jagged_attn_g0 7b1829e1f79467fb3c63912e41c92f02406439152059f589942c6c9880fa400b 104526
+jagged_attn_g1 bb2104d4f087ebe1da77302b7d0693af01e88fccb5f5fc1816b0e68644890de3 376515
+jagged_attn_g2 75050e9f3e18d32d060ae175abbf9ce7f9a0b306a75356bf522f466a0a1a6e26 1073773
+jagged_attn_g3 9ae1e0126a2e336a1c6b1d3cca850cb2cc67f2ab384543b81a2c474fe221ff0e 600279
+jagged_attn_g4 324a39c80b00861fa75de95b071423afb135f2c9e13a302e623091b0295fd782 531833
+jagged_attn_g5 c0e2779ba778d5c36a68356bd9b2b9c9c1bc242a74d20abbb07d9462eb300e00 267264
+jagged_attn_g6 1301c24d946cc1d2370546d83b67f6c2826c0c5ce12b2d0c56b4f64d7c66bb54 630723
+jagged_attn_g7 4c00ae1b3150530f349cb3e9f464cac07101ddb346d1870b19dacab56453022c 280784
+jagged_attn_g8 5ae00f3c54ed9891d49699ee2ccbeb7c521292303ac43376447ec6fac9178f09 611665
+jagged_bmm_attn_sm80 3332b16dbb29243e80cd69aff4a0fde5d93319e9ab7bdd5c336aa7ec01f0b62d 2212272
+jagged_bmm_attn_sm89 193e47dcce2fe7900e2d773f49959fca472e357d99df5e33734758f83fe00f65 1117444
+sm90a_wgmma 810c907fdd024760af785bd840defab1d38df6b90af4d3f2b038880bd449de3f 3224959
+sm90a_wgmma_fb_sm89 49383b5da4ab652a28e66972752ac8d4c8c149dbac693920961e4d4b2784c0ca 1787132
+sm90a_wgmma_fb_sm80 a2449f5de9ef1e49bfad3eca0b48bcb3f7d308e1c26e0a38f67c46af0a952386 1957479
+sm90a_f16_gemm_acc 846ea979ee710f20881dc5750471caa1edd09ff295feeb0b4731c01db494e250 128438
+awq_gptq ec87e365409653af76fd34015d253771e0fb3654141a134da1ce4b7b8a1fb230 384407
+w8a8 e735b4f24d420ffcd947b4ef451beb37c3fb71e41d7274df9a47c94cfa3587f6 426163
+nvfp4 d8e93e8fd5b4cc470856527326ae8bda6e18c46388e2f7cd193ecc5fcc0d72a4 1944184
+mxfp4 704716cbfb775fbe43d14aef5df2bd1ecc1912be75f2ba6cee4fbbe6495f5da6 1021647
+sparse24 c88ace81ba411a2380cc34be862efac7e895a522fc639b055f2880e449b0736f 632987
+quant 0a0c4e0926f92164abda1ffb069a8db630eb821279c470e2708b103554e857a4 1948934
+quant_matmul 3caf952ea97c589d52baa22e434bb0b8e9f5d34622348357eedc46a3c2a863ec 19530
+quant_suite bbcd5f01d3988d5e7c03c33116cb2f754a048b03ba569db043d242c9fab85ecd 262061
+quant_w4_turbo 39197fb3d85a6a989749dc1a3c1c76f365466bf49c447f708caf09fb29ac8aca 220670
+fp8_qgemm 657c9e4749ac4ee1a3ac67667f026150f48a65a9e78e708e58df55c2994b74d0 4693
+fp8_qgemm_native 36d07096ee1563f38011adb3915064244222d39a2989ae2d66fbf34eb4635918 24503
+moe 6ebddefd02d489779e1abb3f2a7953c94f7d7282be36c3d9dfb9b1a1fd96ea9f 192026
+moe_w4_tc 771fb3e0ad94fff4b74c9dba10375571184d160ab7b064a67dcbc3499502549f 391307
+q3_bf16_moe 384588adba05f68c76d1bfaf1d95c5c2b5f919e703377dafc06ec29064cd5af8 12721
+qwen3_moe d42de71d8a26e3b9ed326ed647d57977dd4069becd0ef85346950b5afffb10b8 1008347
+qwen3_tp8 6a4f4e8259ce873630273bb65e594866b17523d7aacc7fd1aed2329995ad1ce9 2053
+qwen3_vl_tp8 6c4941e6e4abdfe90a89d59d6d8f6d8aeee4c9abcec372a6b91efa495b7f30cb 2623
+deepseek_mla fddc82ac71ff1f244e4ab7c563dc605e8d0b05a58e50cb0609f29310bf5aeaca 131602
+mla_fp8 cb564c8586167556af89f1c56f7cf96d7f68f77fd5a06e91c0625daadc1283f7 457687
+kimi_fp8 2046d98a23ea549c97cb143f9ab69813a8d97f5aed6d25794f324e26d1ce5fbf 26899
+llama3 60098dbf9bdde2d59acde7f9b879f759b30c9738a3aacf02af7c5e512a524745 571337
+llama3_argmax 03eee711f51a9cb8af4533f683aa6e4b83e7902d482af09fa2256b04a29082ae 8327
+llama3_pp 2b1f9db58fe658cf37d0c81c7d6dc17c23e68b8724ba1b3cd7a3b662f429c616 3127
+llama3_tp4 e647626695c977898fac186244f1cb5f368ff2c92fda2e7ec5a251a149446696 20326
+")
+;; Second half of the CUDA modules.
+(def- cuda-ptx-2 () -> str "
+llama4 81024d209ec8e6d56b4d6dfcee5851386294521ac6c4220fcb49cc1325689b89 120597
+deltanet ad8091f924b348c9ba75f2c8872d9e9e8c873357ed0deed82d3dd59164316b84 483987
+mamba2 891aecec18c21aff4ca11ea1b999a626f84ebca91cbb3a055fca9aba7a90a26c 94846
+kv_quant 1edde0510d82d3ef9ca7e2a28c1db551fbc72575a2991b0220387d1c58dd63d9 73690
+kv_quant_dec_0 ad16561be24eccbf518b675a4e0504fe16771107670b060fbc2e234935de882e 58384
+kv_quant_dec_1 46eb1a2946af6617bd73dceac43f7d95df6f77933b88736c325d28d8b473c546 52280
+kv_quant_dec_2 cd4ac0186abe848d85933b114a49bd9e959381c629413c488f2fac8b1567130a 58733
+kv_quant_dec_3 286d03ca2bbba7c991143cbee3359413ddbb6c670843d14bf8002d0c55449eb5 52628
+kv_quant_dec_4 3fe65a452ccc4cc0438b7bb38e9388a34d627d61ca36c848d748ef8a51253484 59007
+kv_quant_dec_5 853d9d7c24e2d4a60a15c2d97308164e29d28c551fc63145e81e3b6a9c9f7947 52903
+kv_quant_dec_6 caec8359538570ca5cfd1b1d22501b4f10d5b7c2536c472b9b66e3415d2cf6b1 59356
+kv_quant_dec_7 ab9e0c85cdf4d04b1ce10608eca47039fa5c4eec6b3c8d0456dd13b78505b678 53251
+kv_quant_dec_8 1b7bc1a914561535c7829df85e0599359921a6624aef4ee1b498e4d63d080913 44789
+kv_quant_dec_9 b6021e1123c531a059f8a9347aa4be654f65c854294353393cea4c5bf0c0851d 54772
+kv_quant_dec_10 d4ab5490f6a05bcfe51441ca3c07bcf38f9d3c3b7fc4aed8f906c36af3305b45 79894
+kv_quant_dec_11 659b85066b143b6e3b3b523af19bdcf1397d8b4062323e5296d808325e463a41 130725
+kv_quant_dec_12 f627a8f49c3c4c2ac2d5cf726877ac67f98a380bdad093a87305e0cbedc68fc3 64401
+kv_quant_dec_13 ba34e8bcedbf2b9185b2bb80ed493e0487f7bc6e7659e0aeeb1cca5fdd1a5d7c 85471
+kv_quant_dec_14 00ee0b25fdc3a53361f7e8167cfb9275f03577777191c40a1231e0cf13a9fa38 128018
+kv_quant_dec_16 0e3eaec88f18a94c0cc9906dd3547b63adb154a7acfb5236d49315a538786234 46257
+kv_quant_dec_17 35f2aa128f3aa098a86ae87aad9a09bca62973c9e977129551e9f3d032eb4a9c 56240
+kv_quant_dec_18 9368f6c53edb6e62aa73db4619128144f99a57c00dee1c78a6307768531995ba 81362
+kv_quant_dec_19 b821c74094f43873a67948ff66ee76fbffa8fd66e2c466fb2c304f0177e5b58b 132193
+kv_quant_dec_20 d655b68820aa5e6b761fe582a6ed966e7aa1006b8dc1503fbbdaf66e350173a9 65869
+kv_quant_dec_21 0013f5bfa05341f9ff204d5cd0363b4e63dba348d3bb25cc2341f657e74b61e8 86939
+kv_quant_dec_22 6a9143a5c2ebc6ec4ddda3474b845eb2412a624a4fc5ab6ce0e9ebb669c64c59 129486
+kv_quant_dec_24 9361769f98ce53830e89a1be72776ac4713f8af8058ce3728489b00afd0a8c01 50964
+kv_quant_dec_25 c115155da2a04993a99ce1ea49fb3767411ffc1aae6f44dec2dd1fcb3e01dbbd 60947
+kv_quant_dec_26 ef83979fd8920e91ba0806ba54629b6db07fb9c016fb3e29d3a56f51c6391213 86069
+kv_quant_dec_27 ff17ca1267f031c4349c8d24e762abb1cd2420bca51ce7385e62070ea0dbb7c8 136900
+kv_quant_dec_28 1b47d24eccea6ecdf14e1ec484110819c22c595d1cecd3b6df6002dd78e1564d 76836
+kv_quant_dec_29 5f5b4a4194283bd9803b9c7cd463e9accb2bc566eacb35363673ab608b588365 97906
+kv_quant_dec_30 bc017b4bd3135785a3c9bdb9c5204005d34e1a49873f6dac87aa5d2e7d7329af 140453
+kv_quant_dec_32 fb310b5a53773e0940e7098909768f737b15fcc77d116b1c82f9b5106e9bda36 52432
+kv_quant_dec_33 88aa1bea43c9945e9ac64931db92dd1d76a18e802ae5cecba788e8400f8747f0 62415
+kv_quant_dec_34 93667022826cbd7eafdee5f961a67d070781771bd6fbf2f6c6267777b3b62f17 87537
+kv_quant_dec_35 448be29d0ee67a57f7fec917d13ec1c53aefdab1e9a375945d8079b4c5e531ea 138368
+kv_quant_dec_36 0d7da344d53593f2b62e64b47d2edf3853d26ba64fcdadf52da595b507d0baf2 78304
+kv_quant_dec_37 f6f1a2f6abe85abc4115b5a69a2ffcbe1472bedef331bd0a9eca29dc42d4c411 99374
+kv_quant_dec_38 59999d544f989a0c45dbd30c71c47e046a484346a90043199f0ece6f1159842b 141921
+kv_xfer 4d9f369d0f743439adea94f013f79dbad3ba132f6dc90ed6ffc14c18a73e8b6a 22697
+sampling 99fd100f3146c647e16836d26c16e280d9faf499b0b5b51b45a09f632504d545 1184450
+grammar f99e99493c9d710ee56b414a9076bb40aeb1f5f50db258145b3b7ee3a79a0aac 14981
+serve_ext 5515c0381d1b1c0a0a794a0b3343e79758ba4b51d35270e66ac4071830ece208 902561
+lora 9561584e9307281ee82c2d023c042fe673206d3075b22eb69b150f60588998ae 54496
+lora_sgmv 622c244ba37482d685050db571fd7892da86a51235a50758b007e345bc2da26e 31538
+optim e17a6ec13966fb368618159108636180ef8c0bf24afccab5580b6dad9ffe0715 73359
+optim_train 4db395c285b80070aee8233a8fb2d87617689c481e20d5dde3f18745abd0d5ae 52295
+optim_guard 1651a03299545666ef9c133b8e0b4815f8f4977d0ef029f221ac5670336809ad 15125
+shampoo 8cc3f0fddabccf02204726dbe51c60cfae707fff2222ab1be18f19d48512f38f 82070
+pretrain 7a8d571fe4a31329a3a0a03c28859cf1652b52f2933631a64e20319745dc9cfb 636079
+train_fused ce9d8ae768ce6fa2f79a4e112e3dbf69eb3eb76ed4c7220db2206b10e2ebf55c 81270
+ep8_train a4076b299256b5355b0d65467c9cb79e58708080ec6a7d8954356c114a968b4f 56998
+rl 6195fc8fb0646eca53ceb91bf05903c1f5dbcc1e6f02303d3823b1e9849a1ad3 285574
+recsys d1f191d67160a5cc4c7a928eda0a071c43a8d34c7edb3ef5340c81ec272bde45 70742
+recsys_tbe_d64 67048e9102ad3f76ba2a51ff895ff4ed18758b30acd573d9026da74a414914f8 18268
+recsys_v2 e6d5d1ac0dbe87328e6ffebd4ad44cc6e85115f21189db5eace75fd5777368e8 81446
+recsys_quant 1fac14127ea3226951a11cc39bf88ed7f5a33f8849acc8bb5d70a9b831240900 171707
+recsys_e2e a8e29010fd8ce3177e7d47554f9f25b8a2a9de1a80ddc81fe8e2e7f4cc32f129 27817
+recsys_e2e_fp8 9d53d902584b97874c35257db14374be5c987ce8dfc113efaef350671e730422 4839
+dcn_prod 0d5c6491847fe5a4194c5d82fdcb327a6a6d6df6f3ae2df88f3f6d6934240c8b 398761
+interact_bmm d715e73c44b12daa36c887cd72b975aad5397c42505479eea3ddb61649539bb5 24610
+hstu_prefix 96238501c8792d95e0fe654d16fe049965df5c738ea39e361b70f13bf816231d 346841
+hstu_fast 07942569ac9bfd33da879099d57b0c397d49e22e11aa06bb53d34252d604ac28 1061813
+tbe_fast 004f04852c43fa7947cb6292bed52b28e7bcccb965c4d7aaf85f75cbe1fba375 283282
+tbe_fast_sr af6f89b78a154c3a62740c8e388fbde817ff3ce2dd9f02fbb33e5920d68a87a4 246495
+elastic_tbe 92041f0fe7c0b9bcd36cffa9aff094bb4c5d897dea92b55298b29de63f41d9d3 120501
+hybrid_tbe 889d0bd7153737f6c8b5817d864baf316043500b37aae9cd4c2f9988fa8013d5 10245
+ann 6402e2066f26557798dc3fd32f71dba702a59ea8fbc9be564b1433e2abdd2f93 167014
+vision_vit f2cf940408ff76c3f5b3cdd2456355cf55fb9303c098c334f46e859093b1378d 784263
+vit_fused b798e0acffdd09b2b1f84c31a44e1a83724ce7a7ad8e7caa73d4a58f7e0847d5 827300
+vlm 8a723f440438f87dd9386d629557f45274889b99460fa7519a0aedfd015c6bba 41452
+vlm_flash_d80 53c371220db1edb296fffd013dbd69cdbee3f758275ea7bb6c83183907f10e21 148858
+flux 6e69490316ed43e63efd16b5f78898addf9db550df12e4a19fce591653db66dc 526930
+flux_attn 3300b5eead5db0a9c1d40f07ce71d2e9eef7fd0697d4230fa78b0b0d9aa36bd6 369903
+video_dit 2662f3fe41adea260f25bdb4ebd206f2a81f5b28ccf3791ae94e2f9f979dc162 963721
+tts c07a81d0c379c925a7e99d713fa3c844cfeeff16363cba413eaa919a22f35353 955129
+whisper 9504f3355bb7d24ffddfe07dab67ee8b7f31e1d97cde6ca6b426e08b66d6d995 286276
+omni 696857cb540c504932cf56814d98e9165035b524eba421e77849900364a23af9 252635
+omni_talker bfd33e27fbe01a964b5554974d8c7fd933f8f198e25dbf2515f0171f13f216d9 378258
+nccl_opt c032620304a514bae6f674f870e6723696cd6690acb8884671a17f6f89395f29 2599
+nccl_p2p 32c38eae5690fe5a7d4bea1b12aaf28e3752a0371b14ff338fbd52cfdc26bc38 132282
+nccl_p2p_rmsnorm 785045bdd872ea31088f09fe3f4a94ebfb51c15ea74a35817d117afaa97b9a9a 18935
+nccl_bf16_cast 485d5fd1c3c971c36d396fbc727526c7a0f044056f20dc6f3ac375d893214f4a 3904
+dist_fast f3abbf4e76cbb74391976b8bd9ddfec53e396a0d9b1f763230b0eeceeac25e01 57764
+dist_oneshot 4db115e2c9fafcde6192165d069d2b36b3d6a3a0947d7da7e33ad3f11fa75e10 23446
+dist_oneshot_p2p d4b54c68d41dedf4b5e761f7303bfe3380612cbac94e379b91abb2cd4426bb00 30766
+dist_twoshot e2dc28ca3eafbd07922d6edd8ecd8accddfc1d8e49dffb56f378bcb273164eaf 71976
+dist_shm_dma e17eca5c2c8464b6ce4041e7c329973727062a28beeadbd97bad8c368944158c 121516
+dist_8gpu_scale ce009d3bffad27a39017ad301fa6306da81f487c1945e5e7934e2a4c38ebc474 18233
+")
+;; Key, SHA-256 and length of the Hopper modules.
+(def- hopper-ptx () -> str "
+hopper_soc_rms 3900066fcedc19f28e87a183a75035d8cf7edc4eb78ada96c0323c33d911454a 34190
+hopper_soc 0d0c44b88a846dde26b1d5f7a0333a450a1c4e7a47ef99a0d786e3d5d24ebf47 1236930
+h100_b1_flash_decode 0807bde2332acf48fc25d919370d8da6936f6fb4eafadae38cb292bc7283963d 178218
+h100_b1_fp8 56af872300d476eb8cedea844b382033fd274d281eb8137a1bd60d4a809e2d5a 108145
+h100_b1_qkv_rope 4eb0e59ab37ae648b507104edc63457ad099dc5515ae91937bb96474dcd4f0e7 159836
+h100_b1_swiglu c9305f80d1158babe040af526e3bd0746940da7336b9ca7d6ba1838bcae24d72 171907
+h100_b1_swiglu_fast b4969cadde6aa1d5cf59cb51ca21d0ef6a9d235fe52381366e03d621f9f9ef51 40729
+h100_b1_kvq 2fd9abbef2eb5128bf4aff2b24e9c1a1905e4e61bb8f0b781281f69b008e19ac 144167
+h100_b2_moe eeded4c43ac44b5836d4982d098aadce9f797e40531f989cd084cabfa26defc2 186807
+h100_b2_embed c47992e2920bdc6d64dfd78b45b650bc7d759142c6d280f2c314a44e10b2ecc4 1155810
+h100_b2_w4a16 fd780ccc2199d0d472137a9b18647405831b6dfb7e486199a2d671863c63a106 166831
+h100_b2_w8a16_rms 0e0224640968b6030cc52c127109c2b82bf01ee1bf1ba4110aade32f6a74046c 326936
+sm90a_wgmma 810c907fdd024760af785bd840defab1d38df6b90af4d3f2b038880bd449de3f 3224959
+sm89_wgmma_fb 49383b5da4ab652a28e66972752ac8d4c8c149dbac693920961e4d4b2784c0ca 1787132
+sm80_wgmma_fb a2449f5de9ef1e49bfad3eca0b48bcb3f7d308e1c26e0a38f67c46af0a952386 1957479
+fa4_sm100 0b3baa5d861a3f89cbf87a56cef1ec2ee0c90dd3c7657c069b9d68413cec7d45 1739619
+fa4_cg2_sm100 345a69164d61754ca4f1f837038aa4f39fbafe318098b90d4749cbb8ee5e03e2 488011
+scale8 ce009d3bffad27a39017ad301fa6306da81f487c1945e5e7934e2a4c38ebc474 18233
+cuda_cast a9bf983acc1be0798644d48c5a0c8495da2455b74159065a84985c87f2616c95 35303
+")
+;; Checks modules against the golden lines and counts the ones that differ, printing each.
+(def- check-ptx ((family str) (keys (list str)) (want (list str)) (emit any) (bad i64)) -> i64 !io
+  (if (null keys)
+    bad
+    (let* ((r (emit (car keys))) (ptx (if (eq (car r) 'ok) (cdr r) (error (cat "p3_gir_template_parity_test FAIL: " family " " (car keys) ": " (str (cdr r))))))
+           (line (cat (car keys) " " (s/bytes-to-hex (sha256 ptx)) " " (str (len ptx)))))
+      (check-ptx family (cdr keys) (cdr want) emit
+                 (if (equal line (car want)) bad (progn (print (cat "changed " family " module: " line)) (fx+ bad 1)))))))
+;; Checks one catalog.
+(def- test-catalog ((family str) (keys (list str)) (text str) (emit any)) -> i64 !io
+  (let ((want (s/split-lines (s/trim text))))
+    (progn (expect (cat family " modules") (length keys) (length want))
+           (expect (cat family " modules whose PTX changed") (check-ptx family keys want emit 0) 0)
+           (print (cat (str (length keys)) " " family " modules have the expected PTX"))
+           (fx+ 1 (length keys)))))
+
+;; Runs all groups and prints the marker of the test runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((k (codes))
+         (n (total (list (test-codes k) (test-errors) (test-sources k)
+                         (test-catalog "cuda" (c/ptx-catalog-keys) (cat (s/trim (cuda-ptx-1)) (cuda-ptx-2))
+                                       (lambda ((key str)) -> any (c/ptx-catalog-emit key)))
+                         (test-catalog "hopper" (h/hopper-ptx-keys) (hopper-ptx) (lambda ((key str)) -> any (h/hopper-ptx-emit key))))
+                   0)))
+    (print (cat "PASS p3_gir_template_parity_test: " (str n) " checks"))
+    0))

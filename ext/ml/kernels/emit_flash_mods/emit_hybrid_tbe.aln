@@ -5,245 +5,127 @@
 
 (module emit_hybrid_tbe
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
-  (import emit_p1b_util :as pu)
   (export hybrid-tbe-kernels emit-hybrid-tbe-ptx-result emit-hybrid-tbe-ptx emit-hybrid-tbe-ptx-header)
 
   ;; Builds ht_scatter(cache, stage, stride): scatters DMA staging records [slot:u32, row] into GPU cache.
   (def- k-ht-scatter () -> any
-    (let ((s (cg/c-var 'u32 "stride"))
-          (d (cg/c-var 'u64 "d"))
-          (c (cg/c-var 'u64 "c"))
-          (i (cg/c-var 'u32 "i")))
-      (cg/make-cabikernel
-        "ht_scatter"
-        (list (cg/cparam-ptr "cache") (cg/cparam-ptr "stage") (cg/cparam-scalar "stride" 'u32))
-        nil nil nil
-        (list
-          (cg/c-let "d" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "stage")
-                                           (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x)
-                                                          (cg/c-binop 'u32 'add s (cg/c-lit 'u32 4)))))
-          (cg/c-let "slot" 'u32 (cg/c-ld 'u32 'global d))
-          (cg/c-let "c" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "cache")
-                                           (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "slot") s)))
-          (cg/c-for "i" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'tid-x) (cg/c-lit 'u32 2)) s (cg/c-lit 'u32 512)
-            (list
-              (cg/c-let "a" 'u64 (cg/c-cast 'u64 'u32 i))
-              (cg/c-let "w" 'u32 (cg/c-ld 'u32 'global
-                                          (cg/c-ptr-add (cg/c-ptr-add d (cg/c-var 'u64 "a")) (cg/c-lit 'u64 4))))
-              (cg/c-st 'global 'u32 (cg/c-ptr-add c (cg/c-var 'u64 "a")) (cg/c-var 'u32 "w"))))))))
+    (gt/g "Nht_scatter,[kcache,kstage,jstride,u]___[
+Ld,wPwstage,mwuxx+u+ustride,U4
+Lslot,uDugwd,
+Lc,wPwcache,mwuuslot,ustride,
+@i,u+uLxtU2ustride,U512[
+La,wCwuui,
+Lw,uDugPPwd,wa,W4
+TguPwc,wa,uw,]]"))
 
   ;; Builds ht_gather(cache, slots, rows, stride): gathers evicted victim slots into contiguous host DMA buffer.
   (def- k-ht-gather () -> any
-    (let ((s (cg/c-var 'u32 "stride"))
-          (c (cg/c-var 'u64 "c"))
-          (d (cg/c-var 'u64 "d"))
-          (i (cg/c-var 'u32 "i"))
-          (step (cg/c-var 'u32 "step")))
-      (cg/make-cabikernel
-        "ht_gather"
-        (list (cg/cparam-ptr "cache") (cg/cparam-ptr "slots") (cg/cparam-ptr "rows")
-              (cg/cparam-scalar "stride" 'u32))
-        nil nil nil
-        (list
-          (cg/c-let "j" 'u32 (cg/c-coord 'bid-x))
-          (cg/c-let "slot" 'u32 (cg/c-ld 'u32 'global
-                                         (cg/c-ptr-add (cg/c-var 'u64 "slots") (cg/c-idx-u64 (cg/c-var 'u32 "j") 4))))
-          (cg/c-let "c" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "cache")
-                                           (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "slot") s)))
-          (cg/c-let "d" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "rows")
-                                           (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "j") s)))
-          (cg/c-let "step" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'bdim-x) (cg/c-lit 'u32 2)))
-          (cg/c-for "i" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'tid-x) (cg/c-lit 'u32 2)) s step
-            (list
-              (cg/c-let "a" 'u64 (cg/c-cast 'u64 'u32 i))
-              (cg/c-st 'global 'u32 (cg/c-ptr-add d (cg/c-var 'u64 "a"))
-                       (cg/c-ld 'u32 'global (cg/c-ptr-add c (cg/c-var 'u64 "a"))))))))))
+    (gt/g "Nht_gather,[kcache,kslots,krows,jstride,u]___[
+Lj,uxx
+Lslot,uDugPwslots,puj,4
+Lc,wPwcache,mwuuslot,ustride,
+Ld,wPwrows,mwuuj,ustride,
+Lstep,u+uLxWU2
+@i,u+uLxtU2ustride,ustep,[
+La,wCwuui,
+TguPwd,wa,DugPwc,wa,]]"))
 
   ;; Builds ht_fwd(cache, offs, idx, out, stride, dim, half, mean): CSR forward pooling in exact input order.
   (def- k-ht-fwd () -> any
-    (let ((x (cg/c-var 'u32 "x"))
-          (g (cg/c-var 'u32 "g"))
-          (s (cg/c-var 'u32 "stride"))
-          (d (cg/c-var 'u32 "dim"))
-          (is-half (cg/c-var 'bool "is_half"))
-          (col-off (cg/c-var 'u64 "col_off"))
-          (i (cg/c-var 'u32 "i"))
-          (j (cg/c-var 'u32 "j"))
-          (cnt (cg/c-var 'u32 "cnt"))
-          (acc (cg/c-var 'f32 "acc")))
-      (cg/make-cabikernel
-        "ht_fwd"
-        (list (cg/cparam-ptr "cache") (cg/cparam-ptr "offs") (cg/cparam-ptr "idx") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "stride" 'u32) (cg/cparam-scalar "dim" 'u32)
-              (cg/cparam-scalar "half" 'u32) (cg/cparam-scalar "mean" 'u32))
-        nil nil nil
-        (list
-          (cg/c-let "x" 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-y) (cg/c-lit 'u32 128) (cg/c-coord 'tid-x)))
-          (cg/c-if (cg/c-cmp 'ge 'u32 x d) (list (cg/c-return)) nil)
-          (cg/c-let "g" 'u32 (cg/c-coord 'bid-x))
-          (cg/c-let "is_half" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "half") (cg/c-lit 'u32 0)))
-          (cg/c-let "col_off" 'u64
-                    (cg/c-select 'u64 is-half (cg/c-idx-u64 x 2) (cg/c-idx-u64 x 4)))
-          (cg/c-let "op" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "offs") (cg/c-idx-u64 g 4)))
-          (cg/c-let "i" 'u32 (cg/c-ld 'u32 'global (cg/c-var 'u64 "op")))
-          (cg/c-let "j" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "op") (cg/c-lit 'u64 4))))
-          (cg/c-let "cnt" 'u32 (cg/c-binop 'u32 'sub j i))
-          (cg/c-let "acc" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-while (cg/c-cmp 'lt 'u32 i j)
-            (list
-              (cg/c-let "slot" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "idx") (cg/c-idx-u64 i 4))))
-              (cg/c-let "p" 'u64 (cg/c-ptr-add
-                                   (cg/c-ptr-add (cg/c-var 'u64 "cache")
-                                                 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "slot") s))
-                                   col-off))
-              (cg/c-if is-half
-                (list (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add acc
-                                                       (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-var 'u64 "p"))))))
-                (list (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add acc
-                                                       (cg/c-ld 'f32 'global (cg/c-var 'u64 "p"))))))
-              (cg/c-set "i" 'u32 (cg/c-binop 'u32 'add i (cg/c-lit 'u32 1)))))
-          (cg/c-if (cg/c-binop 'bool 'bit-and
-                               (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "mean") (cg/c-lit 'u32 0))
-                               (cg/c-cmp 'ne 'u32 cnt (cg/c-lit 'u32 0)))
-            (list
-              (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'mul acc
-                                               (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) (cg/c-cast 'f32 'u32 cnt)))))
-            nil)
-          (cg/c-let "zoff" 'u64 (cg/c-binop 'u64 'shl
-                                            (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 g d) (cg/c-cast 'u64 'u32 x))
-                                            (cg/c-lit 'u32 2)))
-          (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-var 'u64 "zoff")) acc)))))
+    (gt/g "Nht_fwd,[kcache,koffs,kidx,kout,jstride,ujdim,ujhalf,ujmean,u]___[
+Lx,uAuxYU128xt
+?=]uux,udim,[
+.]_
+Lg,uxx
+Lis_half,b=#uuhalf,U0
+Lcol_off,wXwbis_half,pux,2pux,4
+Lop,wPwoffs,pug,4
+Li,uDugwop,
+Lj,uDugPwop,W4
+Lcnt,u+u-uj,ui,
+Lacc,fF$0,
+&={uui,uj,[
+Lslot,uDugPwidx,pui,4
+Lp,wPPwcache,mwuuslot,ustride,wcol_off,
+?bis_half,[
+Sacc,f+f+facc,eDhgwp,][
+Sacc,f+f+facc,Dfgwp,]
+Si,u+u+ui,U1]
+?+b&=#uumean,U0=#uucnt,U0[
+Sacc,f+f.facc,+f/F$1,Cfuucnt,]_
+Lzoff,w+wL+w+mwuug,udim,Cwuux,U2
+TgfPwout,wzoff,facc,]"))
 
   ;; Builds ht_bwd: CTA-per-row CSR-ordered gradient gather into extern shared sums[] + deterministic RowWiseAdagrad.
   (def- k-ht-bwd () -> any
-    (let ((tid (cg/c-var 'u32 "tid"))
-          (nt (cg/c-var 'u32 "nt"))
-          (sh (cg/c-var 'u32 "sh"))
-          (sbuf (cg/c-var 'u32 "sbuf"))
-          (c (cg/c-var 'u64 "c"))
-          (d (cg/c-var 'u32 "dim"))
-          (s (cg/c-var 'u32 "stride"))
-          (is-half (cg/c-var 'bool "is_half"))
-          (is-mean (cg/c-var 'bool "is_mean"))
-          (head (cg/c-var 'u32 "head"))
-          (x (cg/c-var 'u32 "x"))
-          (occ (cg/c-var 'u32 "occ"))
-          (gg (cg/c-var 'f32 "gg"))
-          (ss (cg/c-var 'f32 "ss"))
-          (tile (cg/c-var 'u32 "tile"))
-          (k (cg/c-var 'u32 "k"))
-          (denom (cg/c-var 'f32 "denom"))
-          (step (cg/c-var 'f32 "step")))
-      (cg/make-cabikernel
-        "ht_bwd"
-        (list (cg/cparam-ptr "cache") (cg/cparam-ptr "offs") (cg/cparam-ptr "unique")
-              (cg/cparam-ptr "links") (cg/cparam-ptr "grad")
-              (cg/cparam-scalar "stride" 'u32) (cg/cparam-scalar "dim" 'u32)
-              (cg/cparam-scalar "half" 'u32) (cg/cparam-scalar "mean" 'u32)
-              (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32))
-        nil nil
-        (list (cg/csmem-extern "sums" 16) (cg/csmem-static "scalar_buf" 4 8))
-        (list
-          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-          (cg/c-let "nt" 'u32 (cg/c-coord 'bdim-x))
-          (cg/c-let "sh" 'u32 (cg/c-smem-base "sums"))
-          (cg/c-let "sbuf" 'u32 (cg/c-smem-base "scalar_buf"))
-          (cg/c-let "is_half" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "half") (cg/c-lit 'u32 0)))
-          (cg/c-let "is_mean" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "mean") (cg/c-lit 'u32 0)))
-          (cg/c-let "up" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "unique") (cg/c-idx-u64 (cg/c-coord 'bid-x) 8)))
-          (cg/c-let "row" 'u32 (cg/c-ld 'u32 'global (cg/c-var 'u64 "up")))
-          (cg/c-let "head" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "up") (cg/c-lit 'u64 4))))
-          (cg/c-let "c" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "cache")
-                                           (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") s)))
-          (cg/c-for "x" 'u32 tid d nt
-            (list
-              (cg/c-let "occ" 'u32 head)
-              (cg/c-let "gg" 'f32 (cg/c-lit 'f32 0.0))
-              (cg/c-while (cg/c-cmp 'ne 'u32 occ (cg/c-lit 'u32 4294967295))
-                (list
-                  (cg/c-let "lp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "links") (cg/c-idx-u64 occ 8)))
-                  (cg/c-let "bag" 'u32 (cg/c-ld 'u32 'global (cg/c-var 'u64 "lp")))
-                  (cg/c-set "occ" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "lp") (cg/c-lit 'u64 4))))
-                  (cg/c-let "gp" 'u64
-                            (cg/c-ptr-add (cg/c-var 'u64 "grad")
-                                          (cg/c-binop 'u64 'shl
-                                                      (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "bag") d)
-                                                                  (cg/c-cast 'u64 'u32 x))
-                                                      (cg/c-lit 'u32 2))))
-                  (cg/c-let "v" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "gp")))
-                  (cg/c-if is-mean
-                    (list
-                      (cg/c-let "op" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "offs") (cg/c-idx-u64 (cg/c-var 'u32 "bag") 4)))
-                      (cg/c-let "bl" 'u32 (cg/c-binop 'u32 'sub
-                                                      (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "op") (cg/c-lit 'u64 4)))
-                                                      (cg/c-ld 'u32 'global (cg/c-var 'u64 "op"))))
-                      (cg/c-set "v" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "v")
-                                                     (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0)
-                                                                 (cg/c-cast 'f32 'u32 (cg/c-var 'u32 "bl"))))))
-                    nil)
-                  (cg/c-set "gg" 'f32 (cg/c-binop 'f32 'add gg (cg/c-var 'f32 "v")))))
-              (cg/c-st 'shared 'f32 (cg/c-mad 'u32 x (cg/c-lit 'u32 4) sh) gg)))
-          (cg/c-sync 0)
-          (cg/c-if (cg/c-cmp 'lt 'u32 tid (cg/c-lit 'u32 32))
-            (list
-              (cg/c-let "leader" 'bool (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0)))
-              (cg/c-let "ss" 'f32 (cg/c-lit 'f32 0.0))
-              (cg/c-for "tile" 'u32 (cg/c-lit 'u32 0) d (cg/c-lit 'u32 32)
-                (list
-                  (cg/c-let "tx" 'u32 (cg/c-binop 'u32 'add tile tid))
-                  (cg/c-let "gsq" 'f32 (cg/c-lit 'f32 0.0))
-                  (cg/c-pred-ld (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "tx") d) "gsq" 'shared 'f32
-                                (cg/c-mad 'u32 (cg/c-var 'u32 "tx") (cg/c-lit 'u32 4) sh) (cg/c-lit 'f32 0.0))
-                  (cg/c-set "gsq" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "gsq") (cg/c-var 'f32 "gsq")))
-                  (cg/c-let "n" 'u32 (cg/c-binop 'u32 'min (cg/c-binop 'u32 'sub d tile) (cg/c-lit 'u32 32)))
-                  (cg/c-for "k" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "n") (cg/c-lit 'u32 1)
-                    (list
-                      (cg/c-let "sv" 'f32 (cg/c-shfl 'f32 'idx (cg/c-var 'f32 "gsq") k
-                                                     (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
-                      (cg/c-if (cg/c-var 'bool "leader")
-                        (list (cg/c-set "ss" 'f32 (cg/c-binop 'f32 'add ss (cg/c-var 'f32 "sv")))) nil)))))
-              (cg/c-if (cg/c-var 'bool "leader")
-                (list
-                  (cg/c-let "ap" 'u64 (cg/c-ptr-add c (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'sub s (cg/c-lit 'u32 4)))))
-                  (cg/c-let "ac" 'f32 (cg/c-binop 'f32 'add
-                                                  (cg/c-ld 'f32 'global (cg/c-var 'u64 "ap"))
-                                                  (cg/c-binop 'f32 'mul ss
-                                                              (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0)
-                                                                          (cg/c-cast 'f32 'u32 d)))))
-                  (cg/c-st 'global 'f32 (cg/c-var 'u64 "ap") (cg/c-var 'f32 "ac"))
-                  (cg/c-let "dn" 'f32 (cg/c-binop 'f32 'add (cg/c-math 'sqrt-rn (cg/c-var 'f32 "ac"))
-                                                  (cg/c-var 'f32 "eps")))
-                  (cg/c-st 'shared 'f32 sbuf (cg/c-var 'f32 "dn"))
-                  (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add sbuf (cg/c-lit 'u32 4))
-                           (cg/c-binop 'f32 'div (cg/c-var 'f32 "lr") (cg/c-var 'f32 "dn"))))
-                nil))
-            nil)
-          (cg/c-sync 1)
-          (cg/c-let "denom" 'f32 (cg/c-ld 'f32 'shared sbuf))
-          (cg/c-let "step" 'f32 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sbuf (cg/c-lit 'u32 4))))
-          (cg/c-let "slow" 'bool
-                    (cg/c-binop 'bool 'bit-or
-                                (cg/c-cmp-u 'geu 'f32 (cg/c-unop 'f32 'abs step) (pu/f32-bits 2139095040))
-                                (cg/c-cmp 'eq 'f32 step (cg/c-lit 'f32 0.0))))
-          (cg/c-for "x" 'u32 tid d nt
-            (list
-              (cg/c-let "gg" 'f32 (cg/c-ld 'f32 'shared (cg/c-mad 'u32 x (cg/c-lit 'u32 4) sh)))
-              (cg/c-if (cg/c-cmp 'ne 'f32 gg (cg/c-lit 'f32 0.0))
-                (list
-                  (cg/c-let "wp" 'u64 (cg/c-ptr-add c (cg/c-select 'u64 is-half (cg/c-idx-u64 x 2) (cg/c-idx-u64 x 4))))
-                  (cg/c-let "v" 'f32 (cg/c-lit 'f32 0.0))
-                  (cg/c-if is-half
-                    (list (cg/c-set "v" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-var 'u64 "wp")))))
-                    (list (cg/c-set "v" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "wp")))))
-                  (cg/c-if (cg/c-var 'bool "slow")
-                    (list (cg/c-set "gg" 'f32 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'div gg denom) (cg/c-var 'f32 "lr"))))
-                    (list (cg/c-set "gg" 'f32 (cg/c-binop 'f32 'mul gg step))))
-                  (cg/c-set "v" 'f32 (cg/c-binop 'f32 'sub (cg/c-var 'f32 "v") gg))
-                  (cg/c-if is-half
-                    (list (cg/c-st 'global 'u16 (cg/c-var 'u64 "wp") (cg/c-f32-to-bf16 (cg/c-var 'f32 "v"))))
-                    (list (cg/c-st 'global 'f32 (cg/c-var 'u64 "wp") (cg/c-var 'f32 "v")))))
-                nil)))))))
+    (gt/g "Nht_bwd,[kcache,koffs,kunique,klinks,kgrad,jstride,ujdim,ujhalf,ujmean,ujlr,fjeps,f]__[~msums,16Yscalar_buf,4,8][
+Ltid,uxt
+Lnt,uxW
+Lsh,uzsums,
+Lsbuf,uzscalar_buf,
+Lis_half,b=#uuhalf,U0
+Lis_mean,b=#uumean,U0
+Lup,wPwunique,pxx8
+Lrow,uDugwup,
+Lhead,uDugPwup,W4
+Lc,wPwcache,mwuurow,ustride,
+@x,uutid,udim,unt,[
+Locc,uuhead,
+Lgg,fF$0,
+&=#uuocc,U4294967295[
+Llp,wPwlinks,puocc,8
+Lbag,uDugwlp,
+Socc,uDugPwlp,W4
+Lgp,wPwgrad,+wL+w+mwuubag,udim,Cwuux,U2
+Lv,fDfgwgp,
+?bis_mean,[
+Lop,wPwoffs,pubag,4
+Lbl,u+u-DugPwop,W4Dugwop,
+Sv,f+f.fv,+f/F$1,Cfuubl,]_
+Sgg,f+f+fgg,fv,]
+T@fAuux,U4ush,fgg,]
+B0
+?={uutid,U32[
+Lleader,b==uutid,U0
+Lss,fF$0,
+@tile,uU0udim,U32[
+Ltx,u+u+utile,utid,
+Lgsq,fF$0,
+d={uutx,udim,'gsq,@fAuutx,U4ush,F$0,
+Sgsq,f+f.fgsq,fgsq,
+Ln,u+um+u-udim,utile,U32
+@k,uU0un,U1[
+Lsv,fqfIfgsq,uk,U31U4294967295
+?bleader,[
+Sss,f+f+fss,fsv,]_]]
+?bleader,[
+Lap,wPwc,Cwu+u-ustride,U4
+Lac,f+f+Dfgwap,+f.fss,+f/F$1,Cfuudim,
+Tgfwap,fac,
+Ldn,f+f+Mqfac,feps,
+T@fusbuf,fdn,
+T@f+u+usbuf,U4+f/flr,fdn,]_]_
+B1
+Ldenom,fDf@usbuf,
+Lstep,fDf@+u+usbuf,U4
+Lslow,b+bo#$Ff!fafstep,cfuU2139095040==ffstep,F$0,
+@x,uutid,udim,unt,[
+Lgg,fDf@Auux,U4ush,
+?=#ffgg,F$0,[
+Lwp,wPwc,Xwbis_half,pux,2pux,4
+Lv,fF$0,
+?bis_half,[
+Sv,feDhgwwp,][
+Sv,fDfgwwp,]
+?bslow,[
+Sgg,f+f.+f/fgg,fdenom,flr,][
+Sgg,f+f.fgg,fstep,]
+Sv,f+f-fv,fgg,
+?bis_half,[
+Tghwwp,Efv,][
+Tgfwwp,fv,]]_]]"))
 
   ;; Returns all 4 Hybrid TBE CabiKernel definitions.
   (def hybrid-tbe-kernels () -> (list any)

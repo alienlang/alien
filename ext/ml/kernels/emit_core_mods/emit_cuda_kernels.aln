@@ -6,6 +6,7 @@
 
 (module emit_cuda_kernels
   (import emit_ptx_common :as pc)
+  (import emit_gir_table :as gt)
   (import ptx_emit_cabi :as cg)
   (import emit_cuda_kernels_half :as half)
   (export emit-cuda-half-ptx emit-cuda-vec-ptx emit-cuda-kernels-ptx-header)
@@ -13,537 +14,370 @@
 
   ;; Builds alien_vec_{add,sub,mul,div,max}_f32 (128-bit v4 + scalar tail).
   (def- k-vec-bin-f32 ((op-name str) (op sym)) -> cg/CabiKernel
-    (let ((a (cg/c-var 'u64 "a")) (b (cg/c-var 'u64 "b"))
-          (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i")))
-      (cg/make-cabikernel
-        (cat "alien_vec_" op-name "_f32")
-        (list (cg/cparam-ptr "a") (cg/cparam-ptr "b") (cg/cparam-ptr "out") (cg/cparam-scalar "n" 'u64))
-        nil nil nil
-        (append
-          (list (cg/c-reg-array "fa" 'f32 4) (cg/c-reg-array "fb" 'f32 4) (cg/c-reg-array "fc" 'f32 4))
-          (half/grid-1d-u64)
-          (cons
-            (half/aligned-nv (cg/c-var 'u64 "n") 2
-                          (cg/c-binop 'u64 'bit-or (cg/c-binop 'u64 'bit-or a b) out))
-            (half/vec-tail-loops
-              2 (cg/c-var 'u64 "n")
-              (list
-                (cg/c-let "o" 'u64 (half/u64-shl i 4))
-                (half/ld-v4 'f32 "fa" 0 (cg/c-ptr-add a (cg/c-var 'u64 "o")))
-                (half/ld-v4 'f32 "fb" 0 (cg/c-ptr-add b (cg/c-var 'u64 "o")))
-                (half/unroll4
-                  (lambda ((k i64)) -> (list any)
-                    (cg/c-ra-set "fc" 'f32 k
-                                 (cg/c-binop 'f32 op (cg/c-ra-get 'f32 "fa" k) (cg/c-ra-get 'f32 "fb" k)))))
-                (half/st-v4 'f32 (cg/c-ptr-add out (cg/c-var 'u64 "o")) "fc" 0))
-              (list
-                (cg/c-let "o" 'u64 (half/u64-shl i 2))
-                (cg/c-st 'global 'f32 (cg/c-ptr-add out (cg/c-var 'u64 "o"))
-                         (cg/c-binop 'f32 op
-                                     (cg/c-ld 'f32 'global (cg/c-ptr-add a (cg/c-var 'u64 "o")))
-                                     (cg/c-ld 'f32 'global (cg/c-ptr-add b (cg/c-var 'u64 "o"))))))))))))
+    (gt/g4 "N%a[ka,kb,kout,jn,w]___[
+Rfa,f4
+Rfb,f4
+Rfc,f4*b%c*d]"
+      (cat "alien_vec_" op-name "_f32")
+      (half/grid-1d-u64)
+      (half/aligned-nv (cg/c-var 'u64 "n") 2
+                    (gt/g "+wo+wowa,wb,wout,"))
+      (half/vec-tail-loops
+        2 (cg/c-var 'u64 "n")
+        (gt/g1 "[
+Lo,w+wLwi,U4
+Vgf4[sfa,0sfa,1sfa,2sfa,3]Pwa,wo,
+Vgf4[sfb,0sfb,1sfb,2sfb,3]Pwb,wo,%a
+Zgf4Pwout,wo,[gffc,0gffc,1gffc,2gffc,3]]"
+          (half/unroll4
+            (lambda ((k i64)) -> (list any)
+              (gt/g2 "rfc,f%a+f%bgffa,%agffb,%a" k op))))
+        (gt/g1 "[
+Lo,w+wLwi,U2
+TgfPwout,wo,+f%aDfgPwa,wo,DfgPwb,wo,]" op))))
 
   ;; Emits 4-lane or 1-lane op dispatch (0:add, 1:sub, 2:mul, else:div) for broadcast kernel.
   (def- bcast-op-dispatch ((v4p bool)) -> (list any)
-    (let* ((op (cg/c-var 'i32 "op"))
-           (apply-op
+    (let* ((apply-op
              (lambda ((sym-op sym)) -> (list any)
                (if v4p
                  (list
                    (half/unroll4
                      (lambda ((k i64)) -> (list any)
-                       (cg/c-ra-set "fc" 'f32 k
-                                    (cg/c-binop 'f32 sym-op (cg/c-ra-get 'f32 "fa" k) (cg/c-ra-get 'f32 "fb" k))))))
-                 (list (cg/c-ra-set "fc" 'f32 0
-                                    (cg/c-binop 'f32 sym-op (cg/c-ra-get 'f32 "fa" 0) (cg/c-ra-get 'f32 "fb" 0))))))))
-      (cg/c-if (cg/c-cmp 'eq 'i32 op (cg/c-lit 'i32 0)) (funcall apply-op 'add)
-        (list
-          (cg/c-if (cg/c-cmp 'eq 'i32 op (cg/c-lit 'i32 1)) (funcall apply-op 'sub)
-            (list
-              (cg/c-if (cg/c-cmp 'eq 'i32 op (cg/c-lit 'i32 2)) (funcall apply-op 'mul)
-                (funcall apply-op 'div))))))))
+                       (gt/g2 "rfc,f%a+f%bgffa,%agffb,%a" k sym-op))))
+                 (gt/g1 "[
+rfc,f0+f%agffa,0gffb,0]" sym-op)))))
+      (gt/g4 "?==iiop,I0%a[
+?==iiop,I1%b[
+?==iiop,I2%c%d]]"
+        (funcall apply-op 'add)
+        (funcall apply-op 'sub)
+        (funcall apply-op 'mul)
+        (funcall apply-op 'div))))
 
   ;; Emits the v4 or scalar 2D row/col loop body for alien_vec_bcast_f32.
   (def- bcast-row-loop ((v4p bool)) -> (list any)
-    (let* ((r (cg/c-var 'u64 "r")) (c (cg/c-var 'u64 "c"))
-           (cols (cg/c-var 'u64 "cols")) (b (cg/c-var 'u64 "b"))
-           (fs (cg/c-var 'f32 "fs"))
+    (let* ((cols (cg/c-var 'u64 "cols"))
            (col-end (if v4p (cg/c-var 'u64 "vc") cols))
            (sh (if v4p 4 2))
-           (ra (cg/c-var 'u64 "ra")) (ro (cg/c-var 'u64 "ro")) (off (cg/c-var 'u64 "o"))
            (load-a (if v4p
-                     (half/ld-v4 'f32 "fa" 0 (cg/c-ptr-add ra off))
-                     (cg/c-ra-set "fa" 'f32 0 (cg/c-ld 'f32 'global (cg/c-ptr-add ra off)))))
+                     (gt/g "Vgf4[sfa,0sfa,1sfa,2sfa,3]Pwra,wo,")
+                     (gt/g "rfa,f0DfgPwra,wo,")))
            (load-b (if v4p
-                     (cg/c-if (cg/c-var 'bool "m2")
-                       (list (half/ld-v4 'f32 "fb" 0 (cg/c-ptr-add b off)))
-                       (list (half/unroll4 (lambda ((k i64)) -> (list any) (cg/c-ra-set "fb" 'f32 k fs)))))
-                     (cg/c-pred-ld (cg/c-var 'bool "m2") (cg/c-ra-slot "fb" 0) 'global 'f32
-                                   (cg/c-ptr-add b off) fs)))
+                     (gt/g1 "?bm2,[
+Vgf4[sfb,0sfb,1sfb,2sfb,3]Pwb,wo,][%a]"
+                       (half/unroll4 (lambda ((k i64)) -> (list any) (gt/g1 "rfb,f%affs," k))))
+                     (gt/g "dbm2,sfb,0gfPwb,wo,ffs,")))
            (swap-ss (if v4p
                       (list
                         (half/unroll4
                           (lambda ((k i64)) -> (list any)
-                            (cg/c-seq
-                              (list
-                                (cg/c-let "t" 'f32 (cg/c-ra-get 'f32 "fa" k))
-                                (cg/c-ra-set "fa" 'f32 k (cg/c-ra-get 'f32 "fb" k))
-                                (cg/c-ra-set "fb" 'f32 k (cg/c-var 'f32 "t")))))))
-                      (list
-                        (cg/c-let "t" 'f32 (cg/c-ra-get 'f32 "fa" 0))
-                        (cg/c-ra-set "fa" 'f32 0 (cg/c-ra-get 'f32 "fb" 0))
-                        (cg/c-ra-set "fb" 'f32 0 (cg/c-var 'f32 "t")))))
+                            (gt/g1 "Q[
+Lt,fgffa,%a
+rfa,f%agffb,%a
+rfb,f%aft,]" k))))
+                      (gt/g "[
+Lt,fgffa,0
+rfa,f0gffb,0
+rfb,f0ft,]")))
            (store-c (if v4p
-                      (half/st-v4 'f32 (cg/c-ptr-add ro off) "fc" 0)
-                      (cg/c-st 'global 'f32 (cg/c-ptr-add ro off) (cg/c-ra-get 'f32 "fc" 0)))))
-      (cg/c-for "r" 'u64 (cg/c-var 'u64 "r0") (cg/c-var 'u64 "rows") (cg/c-var 'u64 "rs")
-        (list
-          (cg/c-if (cg/c-var 'bool "m1")
-            (list (cg/c-set "fs" 'f32 (cg/c-ld 'f32 'global (half/ptr-shl b r 2))))
-            nil)
-          (cg/c-let "rb" 'u64 (half/u64-shl (cg/c-binop 'u64 'mul r cols) 2))
-          (cg/c-let "ra" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-var 'u64 "rb")))
-          (cg/c-let "ro" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-var 'u64 "rb")))
-          (cg/c-for "c" 'u64 (cg/c-var 'u64 "c0") col-end (cg/c-var 'u64 "cs")
-            (list
-              (cg/c-let "o" 'u64 (half/u64-shl c sh))
-              load-a
-              load-b
-              (cg/c-if (cg/c-var 'bool "sw") swap-ss nil)
-              (bcast-op-dispatch v4p)
-              store-c))))))
+                      (gt/g "Zgf4Pwro,wo,[gffc,0gffc,1gffc,2gffc,3]")
+                      (gt/g "TgfPwro,wo,gffc,0"))))
+      (gt/gn "@r,wwr0,wrows,wrs,[
+?bm1,[
+Sfs,fDfgPwb,+wLwr,U2]_
+Lrb,w+wL+w.wr,wcols,U2
+Lra,wPwa,wrb,
+Lro,wPwout,wrb,
+@c,wwc0,%awcs,[
+Lo,w+wLwc,U%b%c%d
+?bsw,%e_%f%g]]" (list col-end sh load-a load-b swap-ss (bcast-op-dispatch v4p) store-c))))
 
   ;; Builds alien_vec_bcast_f32 (2D scalar/row/col broadcast binary f32 with v4 fast path).
   (def- k-vec-bcast-f32 () -> cg/CabiKernel
-    (let ((mode (cg/c-var 'i32 "mode"))
-          (cols (cg/c-var 'u64 "cols")))
-      (cg/make-cabikernel
-        "alien_vec_bcast_f32"
-        (list (cg/cparam-ptr "a") (cg/cparam-ptr "b") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "rows" 'u64) (cg/cparam-scalar "cols" 'u64)
-              (cg/cparam-scalar "mode" 'i32) (cg/cparam-scalar "op" 'i32) (cg/cparam-scalar "swap" 'i32))
-        nil nil nil
-        (append
-          (list (cg/c-reg-array "fa" 'f32 4) (cg/c-reg-array "fb" 'f32 4) (cg/c-reg-array "fc" 'f32 4))
-          (half/grid-2d-u64)
-          (list
-            (cg/c-let "m0" 'bool (cg/c-cmp 'eq 'i32 mode (cg/c-lit 'i32 0)))
-            (cg/c-let "m1" 'bool (cg/c-cmp 'eq 'i32 mode (cg/c-lit 'i32 1)))
-            (cg/c-let "m2" 'bool (cg/c-cmp 'eq 'i32 mode (cg/c-lit 'i32 2)))
-            (cg/c-let "sw" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "swap") (cg/c-lit 'i32 0)))
-            (cg/c-let "fs" 'f32 (cg/c-lit 'f32 0.0))
-            (cg/c-pred-ld (cg/c-var 'bool "m0") "fs" 'global 'f32 (cg/c-var 'u64 "b") (cg/c-lit 'f32 0.0))
-            (cg/c-let "al" 'u64 (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "a") (cg/c-var 'u64 "out")))
-            (cg/c-if (cg/c-var 'bool "m2")
-              (list (cg/c-set "al" 'u64 (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "al") (cg/c-var 'u64 "b"))))
-              nil)
-            (cg/c-let "vc" 'u64 (half/u64-shr cols 2))
-            (cg/c-let "vok" 'bool
-                      (cg/c-cmp 'eq 'u64
-                                (cg/c-binop 'u64 'bit-or
-                                            (cg/c-binop 'u64 'bit-and cols (cg/c-lit 'u64 3))
-                                            (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "al") (cg/c-lit 'u64 15)))
-                                (cg/c-lit 'u64 0)))
-            (cg/c-if (cg/c-var 'bool "vok")
-              (list (bcast-row-loop t))
-              (list (bcast-row-loop nil))))))))
+    (gt/g3 "Nalien_vec_bcast_f32,[ka,kb,kout,jrows,wjcols,wjmode,ijop,ijswap,i]___[
+Rfa,f4
+Rfb,f4
+Rfc,f4*a
+Lm0,b==iimode,I0
+Lm1,b==iimode,I1
+Lm2,b==iimode,I2
+Lsw,b=#iiswap,I0
+Lfs,fF$0,
+dbm0,'fs,gfwb,F$0,
+Lal,w+wowa,wout,
+?bm2,[
+Sal,w+wowal,wb,]_
+Lvc,w+wRwcols,U2
+Lvok,b==w+wo+w&wcols,W3+w&wal,W15W0
+?bvok,[%b][%c]]" (half/grid-2d-u64) (bcast-row-loop t) (bcast-row-loop nil)))
 
   ;; Emits one unary f32 op lane ("exp", "rsqrt", or "silu") applying dst-fn to result expression.
   (def- unary-lane-stmt ((op str) (x any) (dst-fn (fn (any) (list any)))) -> (list any)
     (cond
       ((equal op "exp") (funcall dst-fn (cg/c-expf-ieee x)))
       ((equal op "rsqrt")
-       (funcall dst-fn (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) (cg/c-math 'sqrt-rn x))))
+       (funcall dst-fn (gt/g1 "+f/F$1,Mq%a" x)))
       (t (half/silu-f32-stmts x dst-fn))))
 
   ;; Builds alien_vec_{exp,rsqrt,silu}_f32 (128-bit v4 + scalar tail).
   (def- k-vec-unary-f32 ((op str)) -> cg/CabiKernel
-    (let ((in (cg/c-var 'u64 "in")) (out (cg/c-var 'u64 "out")) (i (cg/c-var 'u64 "i")))
-      (cg/make-cabikernel
-        (cat "alien_vec_" op "_f32")
-        (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-scalar "n" 'u64))
-        nil nil nil
-        (append
-          (list (cg/c-reg-array "fi" 'f32 4) (cg/c-reg-array "fo" 'f32 4))
-          (half/grid-1d-u64)
-          (cons
-            (half/aligned-nv (cg/c-var 'u64 "n") 2 (cg/c-binop 'u64 'bit-or in out))
-            (half/vec-tail-loops
-              2 (cg/c-var 'u64 "n")
-              (list
-                (cg/c-let "o" 'u64 (half/u64-shl i 4))
-                (half/ld-v4 'f32 "fi" 0 (cg/c-ptr-add in (cg/c-var 'u64 "o")))
-                (half/unroll4
-                  (lambda ((k i64)) -> (list any)
-                    (unary-lane-stmt op (cg/c-ra-get 'f32 "fi" k)
-                                     (lambda ((y any)) -> (list any) (cg/c-ra-set "fo" 'f32 k y)))))
-                (half/st-v4 'f32 (cg/c-ptr-add out (cg/c-var 'u64 "o")) "fo" 0))
-              (list
-                (cg/c-let "o" 'u64 (half/u64-shl i 2))
-                (unary-lane-stmt op (cg/c-ld 'f32 'global (cg/c-ptr-add in (cg/c-var 'u64 "o")))
-                                 (lambda ((y any)) -> (list any)
-                                   (cg/c-st 'global 'f32 (cg/c-ptr-add out (cg/c-var 'u64 "o")) y))))))))))
+    (gt/g4 "N%a[kin,kout,jn,w]___[
+Rfi,f4
+Rfo,f4*b%c*d]"
+      (cat "alien_vec_" op "_f32")
+      (half/grid-1d-u64)
+      (half/aligned-nv (cg/c-var 'u64 "n") 2 (gt/g "+wowin,wout,"))
+      (half/vec-tail-loops
+        2 (cg/c-var 'u64 "n")
+        (gt/g1 "[
+Lo,w+wLwi,U4
+Vgf4[sfi,0sfi,1sfi,2sfi,3]Pwin,wo,%a
+Zgf4Pwout,wo,[gffo,0gffo,1gffo,2gffo,3]]"
+          (half/unroll4
+            (lambda ((k i64)) -> (list any)
+              (unary-lane-stmt op (cg/c-ra-get 'f32 "fi" k)
+                               (lambda ((y any)) -> (list any) (cg/c-ra-set "fo" 'f32 k y))))))
+        (gt/g1 "[
+Lo,w+wLwi,U2%a]"
+          (unary-lane-stmt op (gt/g "DfgPwin,wo,")
+                           (lambda ((y any)) -> (list any)
+                             (gt/g1 "TgfPwout,wo,%a" y)))))))
 
   ;; Builds alien_vec_tril_mask_f32 (2D lower-triangular causal mask: 0.0 for col<=row, -Inf for col>row).
   (def- k-vec-tril-mask-f32 () -> cg/CabiKernel
-    (let ((s (cg/c-var 'u64 "s")) (r (cg/c-var 'u64 "r")) (c (cg/c-var 'u64 "c"))
-          (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688))))
-      (cg/make-cabikernel
-        "alien_vec_tril_mask_f32"
-        (list (cg/cparam-ptr "out") (cg/cparam-scalar "s" 'u64))
-        nil nil nil
-        (append
-          (half/grid-2d-u64)
-          (list
-            (cg/c-for "r" 'u64 (cg/c-var 'u64 "r0") s (cg/c-var 'u64 "rs")
-              (list
-                (cg/c-let "rb" 'u64 (cg/c-binop 'u64 'mul r s))
-                (cg/c-for "c" 'u64 (cg/c-var 'u64 "c0") s (cg/c-var 'u64 "cs")
-                  (list
-                    (cg/c-st 'global 'f32
-                             (half/ptr-shl (cg/c-var 'u64 "out") (cg/c-binop 'u64 'add (cg/c-var 'u64 "rb") c) 2)
-                             (cg/c-select 'f32 (cg/c-cmp 'gt 'u64 c r) ninf (cg/c-lit 'f32 0.0))))))))))))
+    (gt/g1 "Nalien_vec_tril_mask_f32,[kout,js,w]___[*a
+@r,wwr0,ws,wrs,[
+Lrb,w+w.wr,ws,
+@c,wwc0,ws,wcs,[
+TgfPwout,+wL+w+wrb,wc,U2Xf=}wwc,wr,cfuU4286578688F$0,]]]" (half/grid-2d-u64)))
 
   ;; Emits the dimension-decode loop body for 64-bit div strided row copy.
   (def- decode-dims-u64 () -> (list any)
-    (let ((d (cg/c-var 'i32 "d")) (rm (cg/c-var 'i64 "rm"))
-          (io (cg/c-var 'i64 "io")) (oo (cg/c-var 'i64 "oo")))
-      (list
-        (cg/c-let "rm" 'i64 (cg/c-cast 'i64 'u64 (cg/c-var 'u64 "r")))
-        (cg/c-let "io" 'i64 (cg/c-var 'i64 "in_off"))
-        (cg/c-let "oo" 'i64 (cg/c-var 'i64 "out_off"))
-        (cg/c-let "d" 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "rank_out") (cg/c-lit 'i32 1)))
-        (cg/c-while (cg/c-cmp 'ge 'i32 d (cg/c-lit 'i32 0))
-          (list
-            (cg/c-let "bo" 'u64 (half/u64-shl (cg/c-cast 'u64 'i32 d) 3))
-            (cg/c-let "dm" 'i64 (cg/c-param-ld-dyn 'i64 "dims" (cg/c-var 'u64 "bo")))
-            (cg/c-let "is" 'i64 (cg/c-param-ld-dyn 'i64 "ist" (cg/c-var 'u64 "bo")))
-            (cg/c-let "os" 'i64 (cg/c-param-ld-dyn 'i64 "ost" (cg/c-var 'u64 "bo")))
-            (cg/c-let "co" 'i64 (cg/c-binop 'i64 'rem rm (cg/c-var 'i64 "dm")))
-            (cg/c-set "rm" 'i64 (cg/c-binop 'i64 'div rm (cg/c-var 'i64 "dm")))
-            (cg/c-set "io" 'i64 (cg/c-mad 'i64 (cg/c-var 'i64 "co") (cg/c-var 'i64 "is") io))
-            (cg/c-set "oo" 'i64 (cg/c-mad 'i64 (cg/c-var 'i64 "co") (cg/c-var 'i64 "os") oo))
-            (cg/c-set "d" 'i32 (cg/c-binop 'i32 'sub d (cg/c-lit 'i32 1))))))))
+    (gt/g "[
+Lrm,lClwwr,
+Lio,llin_off,
+Loo,llout_off,
+Ld,i+i-irank_out,I1
+&=]iid,I0[
+Lbo,w+wLCwiid,U3
+Ldm,l~xldims,wbo,
+Lis,l~xlist,wbo,
+Los,l~xlost,wbo,
+Lco,l+lrlrm,ldm,
+Srm,l+l/lrm,ldm,
+Sio,lAllco,lis,lio,
+Soo,lAllco,los,loo,
+Sd,i+i-id,I1]]"))
 
   ;; Emits the dimension-decode loop body for u32 magic-div strided row copy.
   (def- decode-dims-u32 () -> (list any)
-    (let ((d (cg/c-var 'i32 "d")) (rm (cg/c-var 'u32 "rm"))
-          (io (cg/c-var 'i64 "io")) (oo (cg/c-var 'i64 "oo")))
-      (list
-        (cg/c-let "rm" 'u32 (cg/c-var 'u32 "r"))
-        (cg/c-let "io" 'i64 (cg/c-var 'i64 "in_off"))
-        (cg/c-let "oo" 'i64 (cg/c-var 'i64 "out_off"))
-        (cg/c-let "d" 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "rank_out") (cg/c-lit 'i32 1)))
-        (cg/c-while (cg/c-cmp 'ge 'i32 d (cg/c-lit 'i32 0))
-          (list
-            (cg/c-let "d6" 'u64 (cg/c-cast 'u64 'i32 d))
-            (cg/c-let "b4" 'u64 (half/u64-shl (cg/c-var 'u64 "d6") 2))
-            (cg/c-let "b8" 'u64 (half/u64-shl (cg/c-var 'u64 "d6") 3))
-            (cg/c-let "dm" 'u32 (cg/c-param-ld-dyn 'u32 "dims" (cg/c-var 'u64 "b4")))
-            (cg/c-let "ml" 'u32 (cg/c-param-ld-dyn 'u32 "mult" (cg/c-var 'u64 "b4")))
-            (cg/c-let "sh" 'u32 (cg/c-param-ld-dyn 'u32 "sh2" (cg/c-var 'u64 "b4")))
-            (cg/c-let "is" 'i64 (cg/c-param-ld-dyn 'i64 "ist" (cg/c-var 'u64 "b8")))
-            (cg/c-let "os" 'i64 (cg/c-param-ld-dyn 'i64 "ost" (cg/c-var 'u64 "b8")))
-            (cg/c-let "hi" 'u32 (cg/c-cast 'u32 'u64 (half/u64-shr (cg/c-mul-wide 'u64 'u32 rm (cg/c-var 'u32 "ml")) 32)))
-            (cg/c-let "q" 'u32
-                      (cg/c-binop 'u32 'shr
-                                  (cg/c-binop 'u32 'add
-                                              (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'sub rm (cg/c-var 'u32 "hi")) (cg/c-lit 'u32 1))
-                                              (cg/c-var 'u32 "hi"))
-                                  (cg/c-var 'u32 "sh")))
-            (cg/c-let "co" 'i64
-                      (cg/c-cast 'i64 'u32
-                                 (cg/c-binop 'u32 'sub rm (cg/c-binop 'u32 'mul (cg/c-var 'u32 "q") (cg/c-var 'u32 "dm")))))
-            (cg/c-set "rm" 'u32 (cg/c-var 'u32 "q"))
-            (cg/c-set "io" 'i64 (cg/c-mad 'i64 (cg/c-var 'i64 "co") (cg/c-var 'i64 "is") io))
-            (cg/c-set "oo" 'i64 (cg/c-mad 'i64 (cg/c-var 'i64 "co") (cg/c-var 'i64 "os") oo))
-            (cg/c-set "d" 'i32 (cg/c-binop 'i32 'sub d (cg/c-lit 'i32 1))))))))
+    (gt/g "[
+Lrm,uur,
+Lio,llin_off,
+Loo,llout_off,
+Ld,i+i-irank_out,I1
+&=]iid,I0[
+Ld6,wCwiid,
+Lb4,w+wLwd6,U2
+Lb8,w+wLwd6,U3
+Ldm,u~xudims,wb4,
+Lml,u~xumult,wb4,
+Lsh,u~xush2,wb4,
+Lis,l~xlist,wb8,
+Los,l~xlost,wb8,
+Lhi,uCuw+wRmwuurm,uml,U32
+Lq,u+uR+u++uR+u-urm,uhi,U1uhi,ush,
+Lco,lClu+u-urm,+u.uq,udm,
+Srm,uuq,
+Sio,lAllco,lis,lio,
+Soo,lAllco,los,loo,
+Sd,i+i-id,I1]]"))
 
   ;; Builds alien_vec_copy_row_strided_f32 (u32p = nil) or alien_vec_copy_row_strided_u32_f32 (u32p = t).
   (def- k-copy-row-strided-f32 ((u32p bool)) -> cg/CabiKernel
-    (let* ((inn (cg/c-var 'u64 "inner"))
-           (params
+    (let* ((params
              (if u32p
-               (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
-                     (cg/cparam-scalar "outer_rows" 'u32) (cg/cparam-scalar "inner" 'u64)
-                     (cg/cparam-scalar "in_off" 'i64) (cg/cparam-scalar "out_off" 'i64)
-                     (cg/cparam-scalar "rank_out" 'i32)
-                     (cg/cparam-struct "dims" 4 32) (cg/cparam-struct "mult" 4 32) (cg/cparam-struct "sh2" 4 32)
-                     (cg/cparam-struct "ist" 8 64) (cg/cparam-struct "ost" 8 64))
-               (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
-                     (cg/cparam-scalar "outer_rows" 'u64) (cg/cparam-scalar "inner" 'u64)
-                     (cg/cparam-scalar "in_off" 'i64) (cg/cparam-scalar "out_off" 'i64)
-                     (cg/cparam-scalar "rank_out" 'i32)
-                     (cg/cparam-struct "dims" 8 64) (cg/cparam-struct "ist" 8 64) (cg/cparam-struct "ost" 8 64))))
+               (gt/g "[kin,kout,jouter_rows,ujinner,wjin_off,ljout_off,ljrank_out,i~odims,4,32~omult,4,32~osh2,4,32~oist,8,64~oost,8,64]")
+               (gt/g "[kin,kout,jouter_rows,wjinner,wjin_off,ljout_off,ljrank_out,i~odims,8,64~oist,8,64~oost,8,64]")))
            (row-setup
              (if u32p
-               (list
-                 (cg/c-let "r" 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-y) (cg/c-coord 'tid-y)))
-                 (cg/c-let "rs" 'u32 (cg/c-binop 'u32 'mul (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-y))))
-               (list
-                 (cg/c-let "r0" 'u64
-                           (cg/c-mad 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x))
-                                     (cg/c-cast 'u64 'u32 (cg/c-coord 'bdim-y))
-                                     (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-y))))
-                 (cg/c-let "rs" 'u64
-                           (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x))
-                                       (cg/c-cast 'u64 'u32 (cg/c-coord 'bdim-y)))))))
+               (gt/g "[
+Lr,uAuxxx$vxT
+Lrs,u+u.xVx$v]")
+               (gt/g "[
+Lr0,wAwCwuxxCwux$vCwuxT
+Lrs,w+w.CwuxVCwux$v]")))
            (row-loop
              (if u32p
-               (cg/c-while (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "outer_rows"))
-                 (append (decode-dims-u32)
-                         (half/row-copy-tail "f")
-                         (list
-                           (cg/c-set "r" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "r") (cg/c-var 'u32 "rs")))
-                           (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "rs"))
-                             (list (cg/c-return)) nil))))
-               (cg/c-for "r" 'u64 (cg/c-var 'u64 "r0") (cg/c-var 'u64 "outer_rows") (cg/c-var 'u64 "rs")
-                 (append (decode-dims-u64) (half/row-copy-tail "f"))))))
-      (cg/make-cabikernel
-        (if u32p "alien_vec_copy_row_strided_u32_f32" "alien_vec_copy_row_strided_f32")
-        params nil nil nil
-        (append
-          (list (cg/c-reg-array "f" 'f32 4))
+               (gt/g2 "&={uur,uouter_rows,[*a*b
+Sr,u+u+ur,urs,
+?={uur,urs,[
+.]_]" (decode-dims-u32) (half/row-copy-tail "f"))
+               (gt/g2 "@r,wwr0,wouter_rows,wrs,[*a*b]" (decode-dims-u64) (half/row-copy-tail "f")))))
+      (gt/gn "N%a%b___[
+Rf,f4*c
+Ltx,wCwuxt
+Lvok,b+b&==w+w&winner,W3W0=]wwinner,W%d
+Lvi,w+wRwinner,U2%e]"
+        (list
+          (if u32p "alien_vec_copy_row_strided_u32_f32" "alien_vec_copy_row_strided_f32")
+          params
           row-setup
-          (list
-            (cg/c-let "tx" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)))
-            (cg/c-let "vok" 'bool
-                      (cg/c-binop 'bool 'bit-and
-                                  (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and inn (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
-                                  (cg/c-cmp 'ge 'u64 inn (cg/c-lit 'u64 (if u32p 64 128)))))
-            (cg/c-let "vi" 'u64 (half/u64-shr inn 2))
-            row-loop)))))
-
-  ;; Reduces 4 f32 lanes in reg-array ra[0..3] with binary op ('add or 'max-nan).
-  (def- reduce-ra4 ((ra str) (op sym)) -> any
-    (cg/c-binop 'f32 op
-                (cg/c-binop 'f32 op (cg/c-ra-get 'f32 ra 0) (cg/c-ra-get 'f32 ra 1))
-                (cg/c-binop 'f32 op (cg/c-ra-get 'f32 ra 2) (cg/c-ra-get 'f32 ra 3))))
+          (if u32p 64 128)
+          row-loop))))
 
   ;; Emits the per-row v4 or scalar accumulation loop for alien_vec_reduce_row_f32.
   (def- reduce-row-accum ((v4p bool) (op sym)) -> (list any)
-    (let ((ri (cg/c-var 'u64 "ri")) (t6 (cg/c-var 'u64 "t6"))
-          (c (cg/c-var 'u64 "c")) (ac (cg/c-var 'f32 "ac")))
-      (if v4p
-        (list
-          (cg/c-set "ac" 'f32 (reduce-ra4 "f" op))
-          (cg/c-for "c" 'u64 (cg/c-binop 'u64 'add t6 (cg/c-lit 'u64 128)) (cg/c-var 'u64 "vc") (cg/c-lit 'u64 128)
-            (list
-              (half/ld-v4 'f32 "f" 0 (half/ptr-shl ri c 4))
-              (cg/c-set "ac" 'f32 (cg/c-binop 'f32 op ac (reduce-ra4 "f" op))))))
-        (list
-          (cg/c-for "c" 'u64 (cg/c-binop 'u64 'add t6 (cg/c-lit 'u64 128)) (cg/c-var 'u64 "cols") (cg/c-lit 'u64 128)
-            (list
-              (cg/c-set "ac" 'f32
-                        (cg/c-binop 'f32 op ac (cg/c-ld 'f32 'global (half/ptr-shl ri c 2))))))))))
+    (if v4p
+      (gt/g1 "[
+Sac,f+f%a+f%agff,0gff,1+f%agff,2gff,3
+@c,w+w+wt6,W128wvc,W128[
+Vgf4[sf,0sf,1sf,2sf,3]Pwri,+wLwc,U4
+Sac,f+f%afac,+f%a+f%agff,0gff,1+f%agff,2gff,3]]" op)
+      (gt/g1 "[
+@c,w+w+wt6,W128wcols,W128[
+Sac,f+f%afac,DfgPwri,+wLwc,U2]]" op)))
 
   ;; Builds alien_vec_reduce_row_f32 (128-thread CTA row sum or NaN-propagating max).
   (def- k-reduce-row-f32 () -> cg/CabiKernel
-    (let* ((r (cg/c-var 'u64 "r")) (cols (cg/c-var 'u64 "cols"))
-           (tid (cg/c-var 'u32 "t")) (t6 (cg/c-var 'u64 "t6"))
-           (mxp (cg/c-var 'bool "mx")) (ri (cg/c-var 'u64 "ri"))
-           (sm (cg/c-var 'u32 "sm"))
-           (s0 (cg/c-ld 'f32 'shared sm))
-           (s1 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 4))))
-           (s2 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 8))))
-           (s3 (cg/c-ld 'f32 'shared (cg/c-binop 'u32 'add sm (cg/c-lit 'u32 12)))))
-      (cg/make-cabikernel
-        "alien_vec_reduce_row_f32"
-        (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "rows" 'u64) (cg/cparam-scalar "cols" 'u64) (cg/cparam-scalar "is_max" 'i32))
-        nil nil (list (cg/csmem-static "smem" 4 16))
+    (let* ((mxp (cg/c-var 'bool "mx")))
+      (gt/gn "Nalien_vec_reduce_row_f32,[kin,kout,jrows,wjcols,wjis_max,i]__[Ysmem,4,16][
+Rf,f4
+Lt,uxt
+Lt6,wCwuut,
+Lrs,wCwuxV
+Lsm,uzsmem,
+Lmx,b=#iiis_max,I0
+Lvc,w+wRwcols,U2
+Lvok,b+b&==w+w&wcols,W3W0=]wwvc,W128
+Ll0,b==u+u&ut,U31U0
+Lwo,u+uL+uRut,U5U2
+@r,wCwuxxwrows,wrs,[
+Lri,wPwin,+wL+w.wr,wcols,U2
+Lac,fF$0,
+?+b&bvok,==w+w&wri,W15W0[
+Vgf4[sf,0sf,1sf,2sf,3]Pwri,+wLwt6,U4
+?bmx,%a%b][
+Sac,fDfgPwri,+wLwt6,U2
+?bmx,%c%d]%e
+tbl0,@f+u+usm,uwo,fac,
+B0
+?==uut,U0[
+Lres,fF$0,
+?bmx,[
+Sres,f+fX+fXDf@usm,Df@+u+usm,U4+fXDf@+u+usm,U8Df@+u+usm,U12][
+Sres,f+f++f+Df@usm,Df@+u+usm,U4+f+Df@+u+usm,U8Df@+u+usm,U12]
+TgfPwout,+wLwr,U2fres,]_
+B0]]"
         (list
-          (cg/c-reg-array "f" 'f32 4)
-          (cg/c-let "t" 'u32 (cg/c-coord 'tid-x))
-          (cg/c-let "t6" 'u64 (cg/c-cast 'u64 'u32 tid))
-          (cg/c-let "rs" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)))
-          (cg/c-let "sm" 'u32 (cg/c-smem-base "smem"))
-          (cg/c-let "mx" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "is_max") (cg/c-lit 'i32 0)))
-          (cg/c-let "vc" 'u64 (half/u64-shr cols 2))
-          (cg/c-let "vok" 'bool
-                    (cg/c-binop 'bool 'bit-and
-                                (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and cols (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
-                                (cg/c-cmp 'ge 'u64 (cg/c-var 'u64 "vc") (cg/c-lit 'u64 128))))
-          (cg/c-let "l0" 'bool (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0)))
-          (cg/c-let "wo" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)) (cg/c-lit 'u32 2)))
-          (cg/c-for "r" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x)) (cg/c-var 'u64 "rows")
-                    (cg/c-var 'u64 "rs")
-            (list
-              (cg/c-let "ri" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "in") (half/u64-shl (cg/c-binop 'u64 'mul r cols) 2)))
-              (cg/c-let "ac" 'f32 (cg/c-lit 'f32 0.0))
-              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "vok")
-                                   (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and ri (cg/c-lit 'u64 15)) (cg/c-lit 'u64 0)))
-                (list
-                  (half/ld-v4 'f32 "f" 0 (half/ptr-shl ri t6 4))
-                  (cg/c-if mxp (reduce-row-accum t 'max-nan) (reduce-row-accum t 'add)))
-                (list
-                  (cg/c-set "ac" 'f32 (cg/c-ld 'f32 'global (half/ptr-shl ri t6 2)))
-                  (cg/c-if mxp (reduce-row-accum nil 'max-nan) (reduce-row-accum nil 'add))))
-              (half/shfl-down-reduce "ac" 'add mxp)
-              (cg/c-pred-st (cg/c-var 'bool "l0") 'shared 'f32
-                            (cg/c-binop 'u32 'add sm (cg/c-var 'u32 "wo")) (cg/c-var 'f32 "ac"))
-              (cg/c-sync 0)
-              (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
-                (list
-                  (cg/c-let "res" 'f32 (cg/c-lit 'f32 0.0))
-                  (cg/c-if mxp
-                    (list (cg/c-set "res" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-binop 'f32 'max-nan s0 s1)
-                                                           (cg/c-binop 'f32 'max-nan s2 s3))))
-                    (list (cg/c-set "res" 'f32 (cg/c-binop 'f32 'add (cg/c-binop 'f32 'add s0 s1)
-                                                           (cg/c-binop 'f32 'add s2 s3)))))
-                  (cg/c-st 'global 'f32 (half/ptr-shl (cg/c-var 'u64 "out") r 2) (cg/c-var 'f32 "res")))
-                nil)
-              (cg/c-sync 0)))))))
+          (reduce-row-accum t 'max-nan)
+          (reduce-row-accum t 'add)
+          (reduce-row-accum nil 'max-nan)
+          (reduce-row-accum nil 'add)
+          (half/shfl-down-reduce "ac" 'add mxp)))))
 
   ;; Emits 4 lanes of f[k] = expf_ieee(f[k] - ref) optionally multiplied by inv-e.
   (def- softmax-exp4 ((ref any) (inv-e any)) -> (list any)
     (half/unroll4
       (lambda ((k i64)) -> (list any)
-        (let ((e (cg/c-expf-ieee (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "f" k) ref))))
+        (let ((e (gt/g2 "~f+f-gff,%a%b" k ref)))
           (cg/c-ra-set "f" 'f32 k (if (null inv-e) e (cg/c-binop 'f32 'mul e inv-e)))))))
 
   ;; Emits CTA online-softmax max+sum reduction from ("m", "d") into ("rm", "rd").
   (def- softmax-online-cta-reduce () -> (list any)
-    (let ((l0 (cg/c-var 'bool "l0")) (wo (cg/c-var 'u32 "wo"))
-          (ml (cg/c-var 'f32 "ml")) (rm (cg/c-var 'f32 "rm")) (d (cg/c-var 'f32 "d")))
-      (list
-        (cg/c-let "ml" 'f32 (cg/c-var 'f32 "m"))
+    (let ((l0 (cg/c-var 'bool "l0"))
+          (wo (cg/c-var 'u32 "wo")))
+      (gt/g4 "[
+Lml,ffm,%a%b
+Sd,f+f.fd,Xf==ffml,frm,F$1,~f+f-fml,frm,%c%d]"
         (half/shfl-down-reduce "m" 'max-nan nil)
         (half/smem4-reduce "smem_m" "m" "rm" 'max-nan l0 wo)
-        (cg/c-set "d" 'f32
-                  (cg/c-binop 'f32 'mul d
-                              (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 ml rm)
-                                           (cg/c-lit 'f32 1.0)
-                                           (cg/c-expf-ieee (cg/c-binop 'f32 'sub ml rm)))))
         (half/shfl-down-reduce "d" 'add nil)
         (half/smem4-reduce "smem_d" "d" "rd" 'add l0 wo))))
 
   ;; Emits the 512-column single-pass register-resident fast path of alien_vec_softmax_row_f32.
   (def- softmax-path-512 () -> (list any)
-    (let ((ri (cg/c-var 'u64 "ri")) (ro (cg/c-var 'u64 "ro")) (t6 (cg/c-var 'u64 "t6"))
-          (l0 (cg/c-var 'bool "l0")) (wo (cg/c-var 'u32 "wo"))
-          (rm (cg/c-var 'f32 "rm")) (rd (cg/c-var 'f32 "rd")))
-      (list
-        (cg/c-let "o" 'u64 (half/u64-shl t6 4))
-        (half/ld-v4 'f32 "f" 0 (cg/c-ptr-add ri (cg/c-var 'u64 "o")))
-        (cg/c-let "m" 'f32 (reduce-ra4 "f" 'max-nan))
-        (half/shfl-down-reduce "m" 'max-nan nil)
-        (half/smem4-reduce "smem_m" "m" "rm" 'max-nan l0 wo)
-        (softmax-exp4 rm nil)
-        (cg/c-let "d" 'f32 (reduce-ra4 "f" 'add))
-        (half/shfl-down-reduce "d" 'add nil)
-        (half/smem4-reduce "smem_d" "d" "rd" 'add l0 wo)
-        (half/unroll4
-          (lambda ((k i64)) -> (list any)
-            (cg/c-ra-set "f" 'f32 k (cg/c-binop 'f32 'div (cg/c-ra-get 'f32 "f" k) rd))))
-        (half/st-v4 'f32 (cg/c-ptr-add ro (cg/c-var 'u64 "o")) "f" 0))))
+    (let ((l0 (cg/c-var 'bool "l0"))
+          (wo (cg/c-var 'u32 "wo"))
+          (rm (cg/c-var 'f32 "rm")))
+      (gt/gn "[
+Lo,w+wLwt6,U4
+Vgf4[sf,0sf,1sf,2sf,3]Pwri,wo,
+Lm,f+fX+fXgff,0gff,1+fXgff,2gff,3%a%b%c
+Ld,f+f++f+gff,0gff,1+f+gff,2gff,3%d%e%f
+Zgf4Pwro,wo,[gff,0gff,1gff,2gff,3]]"
+        (list
+          (half/shfl-down-reduce "m" 'max-nan nil)
+          (half/smem4-reduce "smem_m" "m" "rm" 'max-nan l0 wo)
+          (softmax-exp4 rm nil)
+          (half/shfl-down-reduce "d" 'add nil)
+          (half/smem4-reduce "smem_d" "d" "rd" 'add l0 wo)
+          (half/unroll4
+            (lambda ((k i64)) -> (list any)
+              (gt/g1 "rf,f%a+f/gff,%afrd," k)))))))
 
   ;; Emits the online V4 (v4p = t) or online scalar (v4p = nil) 2-pass softmax body.
   (def- softmax-path-online ((v4p bool)) -> (list any)
-    (let* ((ri (cg/c-var 'u64 "ri")) (ro (cg/c-var 'u64 "ro"))
-           (t6 (cg/c-var 'u64 "t6")) (c (cg/c-var 'u64 "c"))
-           (m (cg/c-var 'f32 "m")) (d (cg/c-var 'f32 "d"))
-           (rm (cg/c-var 'f32 "rm")) (rd (cg/c-var 'f32 "rd"))
-           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
+    (let* ((m (cg/c-var 'f32 "m"))
+           (rm (cg/c-var 'f32 "rm"))
            (lim (if v4p (cg/c-var 'u64 "vc") (cg/c-var 'u64 "cols")))
            (p1-body
              (if v4p
-               (list
-                 (half/ld-v4 'f32 "f" 0 (half/ptr-shl ri c 4))
-                 (cg/c-let "mn" 'f32 (cg/c-binop 'f32 'max-nan m (reduce-ra4 "f" 'max-nan)))
-                 (cg/c-if (cg/c-cmp-u 'neu 'f32 (cg/c-var 'f32 "mn") ninf)
-                   (list
-                     (cg/c-set "d" 'f32
-                               (cg/c-binop 'f32 'mul d
-                                           (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 m (cg/c-var 'f32 "mn"))
-                                                        (cg/c-lit 'f32 1.0)
-                                                        (cg/c-expf-ieee (cg/c-binop 'f32 'sub m (cg/c-var 'f32 "mn"))))))
-                     (cg/c-set "m" 'f32 (cg/c-var 'f32 "mn"))
-                     (softmax-exp4 m nil)
-                     (cg/c-set "d" 'f32 (cg/c-binop 'f32 'add d (reduce-ra4 "f" 'add))))
-                   nil))
-               (list
-                 (cg/c-let "x" 'f32 (cg/c-ld 'f32 'global (half/ptr-shl ri c 2)))
-                 (cg/c-let "mn" 'f32 (cg/c-binop 'f32 'max-nan m (cg/c-var 'f32 "x")))
-                 (cg/c-if (cg/c-cmp-u 'neu 'f32 (cg/c-var 'f32 "mn") ninf)
-                   (list
-                     (cg/c-set "d" 'f32
-                               (cg/c-binop 'f32 'mul d
-                                           (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 m (cg/c-var 'f32 "mn"))
-                                                        (cg/c-lit 'f32 1.0)
-                                                        (cg/c-expf-ieee (cg/c-binop 'f32 'sub m (cg/c-var 'f32 "mn"))))))
-                     (cg/c-set "m" 'f32 (cg/c-var 'f32 "mn"))
-                     (cg/c-set "d" 'f32
-                               (cg/c-binop 'f32 'add d
-                                           (cg/c-expf-ieee (cg/c-binop 'f32 'sub (cg/c-var 'f32 "x") m)))))
-                   nil))))
+               (gt/g1 "[
+Vgf4[sf,0sf,1sf,2sf,3]Pwri,+wLwc,U4
+Lmn,f+fXfm,+fX+fXgff,0gff,1+fXgff,2gff,3
+?#Jffmn,cfuU4286578688[
+Sd,f+f.fd,Xf==ffm,fmn,F$1,~f+f-fm,fmn,
+Sm,ffmn,%a
+Sd,f+f+fd,+f++f+gff,0gff,1+f+gff,2gff,3]_]" (softmax-exp4 m nil))
+               (gt/g "[
+Lx,fDfgPwri,+wLwc,U2
+Lmn,f+fXfm,fx,
+?#Jffmn,cfuU4286578688[
+Sd,f+f.fd,Xf==ffm,fmn,F$1,~f+f-fm,fmn,
+Sm,ffmn,
+Sd,f+f+fd,~f+f-fx,fm,]_]")))
            (p2-ss
              (if v4p
-               (list
-                 (cg/c-let "iv" 'f32 (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) rd))
-                 (cg/c-for "c" 'u64 t6 lim (cg/c-lit 'u64 128)
-                   (list
-                     (cg/c-let "o" 'u64 (half/u64-shl c 4))
-                     (half/ld-v4 'f32 "f" 0 (cg/c-ptr-add ri (cg/c-var 'u64 "o")))
-                     (softmax-exp4 rm (cg/c-var 'f32 "iv"))
-                     (half/st-v4 'f32 (cg/c-ptr-add ro (cg/c-var 'u64 "o")) "f" 0))))
-               (list
-                 (cg/c-for "c" 'u64 t6 lim (cg/c-lit 'u64 128)
-                   (list
-                     (cg/c-let "o" 'u64 (half/u64-shl c 2))
-                     (cg/c-let "x" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add ri (cg/c-var 'u64 "o"))))
-                     (cg/c-st 'global 'f32 (cg/c-ptr-add ro (cg/c-var 'u64 "o"))
-                              (cg/c-binop 'f32 'div (cg/c-expf-ieee (cg/c-binop 'f32 'sub (cg/c-var 'f32 "x") rm)) rd))))))))
-      (append
-        (list
-          (cg/c-let "m" 'f32 ninf)
-          (cg/c-let "d" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-for "c" 'u64 t6 lim (cg/c-lit 'u64 128) p1-body))
-        (softmax-online-cta-reduce)
-        p2-ss)))
+               (gt/g2 "[
+Liv,f+f/F$1,frd,
+@c,wwt6,%aW128[
+Lo,w+wLwc,U4
+Vgf4[sf,0sf,1sf,2sf,3]Pwri,wo,%b
+Zgf4Pwro,wo,[gff,0gff,1gff,2gff,3]]]" lim (softmax-exp4 rm (cg/c-var 'f32 "iv")))
+               (gt/g1 "[
+@c,wwt6,%aW128[
+Lo,w+wLwc,U2
+Lx,fDfgPwri,wo,
+TgfPwro,wo,+f/~f+f-fx,frm,frd,]]" lim))))
+      (gt/g4 "[
+Lm,fcfuU4286578688
+Ld,fF$0,
+@c,wwt6,%aW128%b*c*d]" lim p1-body (softmax-online-cta-reduce) p2-ss)))
 
   ;; Builds alien_vec_softmax_row_f32 (128-thread CTA row softmax: 512 fast, online V4, online scalar).
   (def- k-softmax-row-f32 () -> cg/CabiKernel
-    (let ((r (cg/c-var 'u64 "r")) (cols (cg/c-var 'u64 "cols"))
-          (tid (cg/c-var 'u32 "t")) (ri (cg/c-var 'u64 "ri")) (ro (cg/c-var 'u64 "ro")))
-      (cg/make-cabikernel
-        "alien_vec_softmax_row_f32"
-        (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "rows" 'u64) (cg/cparam-scalar "cols" 'u64))
-        nil nil
-        (list (cg/csmem-static "smem_m" 4 16) (cg/csmem-static "smem_d" 4 16))
-        (list
-          (cg/c-reg-array "f" 'f32 4)
-          (cg/c-let "t" 'u32 (cg/c-coord 'tid-x))
-          (cg/c-let "t6" 'u64 (cg/c-cast 'u64 'u32 tid))
-          (cg/c-let "rs" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)))
-          (cg/c-let "vc" 'u64 (half/u64-shr cols 2))
-          (cg/c-let "c5" 'bool (cg/c-cmp 'eq 'u64 cols (cg/c-lit 'u64 512)))
-          (cg/c-let "vok" 'bool
-                    (cg/c-binop 'bool 'bit-and
-                                (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and cols (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
-                                (cg/c-cmp 'ge 'u64 (cg/c-var 'u64 "vc") (cg/c-lit 'u64 128))))
-          (cg/c-let "l0" 'bool (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0)))
-          (cg/c-let "wo" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)) (cg/c-lit 'u32 2)))
-          (cg/c-let "rm" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-let "rd" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-for "r" 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x)) (cg/c-var 'u64 "rows")
-                    (cg/c-var 'u64 "rs")
-            (list
-              (cg/c-let "rb" 'u64 (half/u64-shl (cg/c-binop 'u64 'mul r cols) 2))
-              (cg/c-let "ri" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "in") (cg/c-var 'u64 "rb")))
-              (cg/c-let "ro" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-var 'u64 "rb")))
-              (cg/c-let "al" 'bool
-                        (cg/c-cmp 'eq 'u64
-                                  (cg/c-binop 'u64 'bit-and (cg/c-binop 'u64 'bit-or ri ro) (cg/c-lit 'u64 15))
-                                  (cg/c-lit 'u64 0)))
-              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "c5") (cg/c-var 'bool "al"))
-                (softmax-path-512)
-                (list
-                  (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "vok") (cg/c-var 'bool "al"))
-                    (softmax-path-online t)
-                    (softmax-path-online nil))))
-              (cg/c-sync 0)))))))
+    (gt/g3 "Nalien_vec_softmax_row_f32,[kin,kout,jrows,wjcols,w]__[Ysmem_m,4,16Ysmem_d,4,16][
+Rf,f4
+Lt,uxt
+Lt6,wCwuut,
+Lrs,wCwuxV
+Lvc,w+wRwcols,U2
+Lc5,b==wwcols,W512
+Lvok,b+b&==w+w&wcols,W3W0=]wwvc,W128
+Ll0,b==u+u&ut,U31U0
+Lwo,u+uL+uRut,U5U2
+Lrm,fF$0,
+Lrd,fF$0,
+@r,wCwuxxwrows,wrs,[
+Lrb,w+wL+w.wr,wcols,U2
+Lri,wPwin,wrb,
+Lro,wPwout,wrb,
+Lal,b==w+w&+wowri,wro,W15W0
+?+b&bc5,bal,%a[
+?+b&bvok,bal,%b%c]
+B0]]" (softmax-path-512) (softmax-path-online t) (softmax-path-online nil)))
 
   ;; Returns the ordered list of all 14 RT_CUDA_VEC_PTX CabiKernel definitions.
   (def vec-kernels () -> (list any)

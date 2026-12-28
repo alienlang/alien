@@ -7,267 +7,159 @@
 
 (module emit_safetensors
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export safetensors-kernels emit-safetensors-ptx-result emit-safetensors-ptx emit-safetensors-ptx-header)
 
   ;; Emits a scalar element load from src[idx] for dtype code sdt (0=f32, 1=bf16, 2=f16) into dst-var.
   (def- emit-ldv ((dst-var str) (src any) (idx any) (sdt any)) -> (list any)
-    (let ((p4 (cg/c-ptr-add src (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 2))))
-          (p2 (cg/c-ptr-add src (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))))
-      (cg/c-if (cg/c-cmp 'eq 'i32 sdt (cg/c-lit 'i32 0))
-        (list (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'global p4)))
-        (list
-          (cg/c-let "__h" 'u16 (cg/c-ld 'u16 'global p2))
-          (cg/c-if (cg/c-cmp 'eq 'i32 sdt (cg/c-lit 'i32 1))
-            (list (cg/c-set dst-var 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "__h"))))
-            (list (cg/c-set dst-var 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "__h")))))))))
+    (let ((p4 (gt/g2 "P%a+wL%bU2" src idx))
+          (p2 (gt/g2 "P%a+wL%bU1" src idx)))
+      (gt/g4 "?==i%aI0[
+S%bfDfg%c][
+L__h,hDhg%d
+?==i%aI1[
+S%bfevh__h,][
+S%bf~hvh__h,]]" sdt dst-var p4 p2)))
 
   ;; Emits a scalar element store of f32 val-e to dst[idx] for dtype code ddt (0=f32, 1=bf16, 2=f16).
   (def- emit-stv ((dst any) (idx any) (ddt any) (val-e any)) -> (list any)
-    (let ((p4 (cg/c-ptr-add dst (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 2))))
-          (p2 (cg/c-ptr-add dst (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))))
-      (cg/c-if (cg/c-cmp 'eq 'i32 ddt (cg/c-lit 'i32 0))
-        (list (cg/c-st 'global 'f32 p4 val-e))
-        (list
-          (cg/c-if (cg/c-cmp 'eq 'i32 ddt (cg/c-lit 'i32 1))
-            (list (cg/c-st 'global 'u16 p2 (cg/c-f32-to-bf16 val-e)))
-            (list (cg/c-st 'global 'u16 p2 (cg/c-f32-to-f16 val-e))))))))
+    (let ((p4 (gt/g2 "P%a+wL%bU2" dst idx))
+          (p2 (gt/g2 "P%a+wL%bU1" dst idx)))
+      (gt/g4 "?==i%aI0[
+Tgf%b%c][
+?==i%aI1[
+Tgh%dE%c][
+Tgh%d~i%c]]" ddt p4 val-e p2)))
 
   ;; Builds st_convert: grid-stride f32/bf16/f16 elementwise conversion with RNE rounding.
   (def- k-st-convert () -> cg/CabiKernel
     (let ((src (cg/c-var 'u64 "src"))
           (dst (cg/c-var 'u64 "dst"))
-          (n (cg/c-var 'u64 "n"))
           (sdt (cg/c-var 'i32 "sdt"))
           (ddt (cg/c-var 'i32 "ddt"))
-          (i (cg/c-var 'u64 "i"))
-          (stride (cg/c-var 'u64 "stride")))
-      (cg/make-cabikernel
-        "st_convert"
-        (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst") (cg/cparam-scalar "n" 'u64)
-              (cg/cparam-scalar "sdt" 'i32) (cg/cparam-scalar "ddt" 'i32))
-        256 nil nil
-        (list
-          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bdim-x) (cg/c-coord 'gdim-x)))
-          (cg/c-let "i" 'u64
-            (cg/c-binop 'u64 'add
-              (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
-              (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
-          (cg/c-let "v" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-while (cg/c-cmp 'lt 'u64 i n)
-            (list
-              (emit-ldv "v" src i sdt)
-              (emit-stv dst i ddt (cg/c-var 'f32 "v"))
-              (cg/c-set "i" 'u64 (cg/c-binop 'u64 'add i stride))))))))
+          (i (cg/c-var 'u64 "i")))
+      (gt/g2 "Nst_convert,[ksrc,kdst,jn,wjsdt,ijddt,i]256__[
+Lstride,wmwuxWxV
+Li,w+w+mwuxxxWCwuxt
+Lv,fF$0,
+&={wwi,wn,[%a%b
+Si,w+w+wi,wstride,]]" (emit-ldv "v" src i sdt) (emit-stv dst i ddt (cg/c-var 'f32 "v")))))
 
   ;; Quantizes one f32 weight w-e under scale sc-e into an unsigned 4-bit code in [0, 15].
   (def- quant-code-stmts ((dst-var str) (w-e any) (sc-e any) (pos-p any)) -> (list any)
-    (let ((qv (cg/c-var 'f32 "__q")))
-      (cg/c-seq
-        (list
-          (cg/c-let "__q" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-if pos-p
-            (list (cg/c-set "__q" 'f32 (cg/c-cvt-round 'rni 'f32 'f32 (cg/c-binop 'f32 'div w-e sc-e))))
-            nil)
-          (cg/c-set "__q" 'f32
-            (cg/c-binop 'f32 'min (cg/c-binop 'f32 'max qv (cg/c-lit 'f32 -8.0)) (cg/c-lit 'f32 7.0)))
-          (cg/c-set dst-var 'u32
-            (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'add (cg/c-cast 'i32 'f32 qv) (cg/c-lit 'i32 8))))))))
+    (gt/g4 "Q[
+L__q,fF$0,
+?%a[
+S__q,f~u9ff+f/%b%c]_
+S__q,f+fm+fMf__q,F$-8,F$7,
+S%duCui+i+Ciff__q,I8]" pos-p w-e sc-e dst-var))
 
   ;; Loads e (1, 2, or 4) elements into w0..w3 using streaming vector loads when e == 4.
   (def- emit-quant-loads () -> (list any)
-    (let ((src (cg/c-var 'u64 "src")) (sdt (cg/c-var 'i32 "sdt"))
-          (base (cg/c-var 'u64 "base")) (e (cg/c-var 'u32 "e"))
-          (p4 (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "base") (cg/c-lit 'u32 2))))
-          (p2 (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "base") (cg/c-lit 'u32 1))))
-          (pk0 (cg/c-var 'u32 "pk0")) (pk1 (cg/c-var 'u32 "pk1")))
-      (cg/c-if (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 4))
-        (list
-          (cg/c-if (cg/c-cmp 'eq 'i32 sdt (cg/c-lit 'i32 0))
-            (list (cg/c-ldv 'global-cs 'f32 4 (list "w0" "w1" "w2" "w3") p4))
-            (list
-              (cg/c-ldv 'global-cs 'u32 2 (list "pk0" "pk1") p2)
-              (cg/c-if (cg/c-cmp 'eq 'i32 sdt (cg/c-lit 'i32 1))
-                (list
-                  (cg/c-set "w0" 'f32 (cg/c-bf16x2-lo-f32 pk0))
-                  (cg/c-set "w1" 'f32 (cg/c-bf16x2-hi-f32 pk0))
-                  (cg/c-set "w2" 'f32 (cg/c-bf16x2-lo-f32 pk1))
-                  (cg/c-set "w3" 'f32 (cg/c-bf16x2-hi-f32 pk1)))
-                (list
-                  (cg/c-set "w0" 'f32 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 pk0)))
-                  (cg/c-set "w1" 'f32 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'shr pk0 (cg/c-lit 'u32 16)))))
-                  (cg/c-set "w2" 'f32 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 pk1)))
-                  (cg/c-set "w3" 'f32 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'shr pk1 (cg/c-lit 'u32 16))))))))))
-        (list
-          (emit-ldv "w0" src base sdt)
-          (cg/c-if (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 2))
-            (list (emit-ldv "w1" src (cg/c-binop 'u64 'add base (cg/c-lit 'u64 1)) sdt))
-            nil)))))
+    (let ((src (cg/c-var 'u64 "src"))
+          (sdt (cg/c-var 'i32 "sdt"))
+          (base (cg/c-var 'u64 "base")))
+      (gt/g2 "?==uue,U4[
+?==iisdt,I0[
+VCf4['w0,'w1,'w2,'w3,]Pwsrc,+wLwbase,U2][
+VCu2['pk0,'pk1,]Pwsrc,+wLwbase,U1
+?==iisdt,I1[
+Sw0,fnupk0,
+Sw1,foupk0,
+Sw2,fnupk1,
+Sw3,foupk1,][
+Sw0,f~hChuupk0,
+Sw1,f~hChu+uRupk0,U16
+Sw2,f~hChuupk1,
+Sw3,f~hChu+uRupk1,U16]]][%a
+?==uue,U2[%b]_]" (emit-ldv "w0" src base sdt) (emit-ldv "w1" src (gt/g "+w+wbase,W1") sdt))))
 
   ;; Emits the e == 4 vectorized packing and streaming store path for st_quant_w4.
   (def- emit-quant-pack-e4 () -> (list any)
     (let ((sc (cg/c-var 'f32 "scale"))
-          (posp (cg/c-var 'bool "pos_sc"))
-          (c0 (cg/c-var 'u32 "c0")) (c1 (cg/c-var 'u32 "c1"))
-          (c2 (cg/c-var 'u32 "c2")) (c3 (cg/c-var 'u32 "c3"))
-          (lane (cg/c-var 'u32 "lane")) (nibs (cg/c-var 'u32 "bits")))
-      (cg/c-seq
-        (list
-          (quant-code-stmts "c0" (cg/c-var 'f32 "w0") sc posp)
-          (quant-code-stmts "c1" (cg/c-var 'f32 "w1") sc posp)
-          (quant-code-stmts "c2" (cg/c-var 'f32 "w2") sc posp)
-          (quant-code-stmts "c3" (cg/c-var 'f32 "w3") sc posp)
-          (cg/c-set "bits" 'u32
-            (cg/c-binop 'u32 'bit-or
-              (cg/c-binop 'u32 'bit-or c0 (cg/c-binop 'u32 'shl c1 (cg/c-lit 'u32 4)))
-              (cg/c-binop 'u32 'bit-or
-                (cg/c-binop 'u32 'shl c2 (cg/c-lit 'u32 8))
-                (cg/c-binop 'u32 'shl c3 (cg/c-lit 'u32 12)))))
-          (cg/c-let "oth" 'u32
-            (cg/c-shfl 'u32 'bfly nibs (cg/c-lit 'u32 1) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
-          (cg/c-set "bits" 'u32 (cg/c-binop 'u32 'bit-or nibs (cg/c-binop 'u32 'shl (cg/c-var 'u32 "oth") (cg/c-lit 'u32 16))))
-          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and lane (cg/c-lit 'u32 1)) (cg/c-lit 'u32 0))
-            (list
-              (cg/c-let "widx" 'u64
-                (cg/c-binop 'u64 'add
-                  (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "dst_r") (cg/c-var 'u32 "wpr"))
-                  (cg/c-binop 'u64 'shr
-                    (cg/c-binop 'u64 'add (cg/c-var 'u64 "goff") (cg/c-var 'u64 "loff"))
-                    (cg/c-lit 'u32 3))))
-              (cg/c-st 'global-cs 'u32
-                (cg/c-ptr-add (cg/c-var 'u64 "codes") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "widx") (cg/c-lit 'u32 2)))
-                nibs))
-            nil)))))
+          (posp (cg/c-var 'bool "pos_sc")))
+      (gt/g4 "Q[%a%b%c%d
+Sbits,u+uo+uouc0,+uLuc1,U4+uo+uLuc2,U8+uLuc3,U12
+Loth,uquFubits,U1U31U4294967295
+Sbits,u+uoubits,+uLuoth,U16
+?==u+u&ulane,U1U0[
+Lwidx,w+w+mwuudst_r,uwpr,+wR+w+wgoff,wloff,U3
+TCuPwcodes,+wLwwidx,U2ubits,]_]"
+        (quant-code-stmts "c0" (cg/c-var 'f32 "w0") sc posp)
+        (quant-code-stmts "c1" (cg/c-var 'f32 "w1") sc posp)
+        (quant-code-stmts "c2" (cg/c-var 'f32 "w2") sc posp)
+        (quant-code-stmts "c3" (cg/c-var 'f32 "w3") sc posp))))
 
   ;; Emits the e == 1 or e == 2 packing and streaming store path for st_quant_w4.
   (def- emit-quant-pack-general () -> (list any)
-    (let ((sc (cg/c-var 'f32 "scale")) (posp (cg/c-var 'bool "pos_sc"))
-          (e (cg/c-var 'u32 "e")) (lane (cg/c-var 'u32 "lane"))
-          (bits (cg/c-var 'u32 "bits")) (span (cg/c-var 'u32 "span"))
-          (sh (cg/c-var 'u32 "sh")) (m (cg/c-var 'u32 "m")))
-      (cg/c-seq
-        (list
-          (quant-code-stmts "c0" (cg/c-var 'f32 "w0") sc posp)
-          (cg/c-let "sh" 'u32
-            (cg/c-binop 'u32 'bit-and
-              (cg/c-binop 'u32 'shl (cg/c-var 'u32 "le") (cg/c-lit 'u32 2))
-              (cg/c-lit 'u32 28)))
-          (cg/c-set "bits" 'u32 (cg/c-binop 'u32 'shl (cg/c-var 'u32 "c0") sh))
-          (cg/c-if (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 2))
-            (list
-              (quant-code-stmts "c1" (cg/c-var 'f32 "w1") sc posp)
-              (cg/c-set "bits" 'u32
-                (cg/c-binop 'u32 'bit-or bits
-                  (cg/c-binop 'u32 'shl (cg/c-var 'u32 "c1") (cg/c-binop 'u32 'add sh (cg/c-lit 'u32 4))))))
-            nil)
-          (cg/c-let "span" 'u32 (cg/c-binop 'u32 'div (cg/c-lit 'u32 8) e))
-          (cg/c-let "m" 'u32 (cg/c-lit 'u32 1))
-          (cg/c-while (cg/c-cmp 'lt 'u32 m span)
-            (list
-              (cg/c-set "bits" 'u32
-                (cg/c-binop 'u32 'bit-or bits
-                  (cg/c-shfl 'u32 'bfly bits m (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))
-              (cg/c-set "m" 'u32 (cg/c-binop 'u32 'shl m (cg/c-lit 'u32 1)))))
-          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'rem lane span) (cg/c-lit 'u32 0))
-            (list
-              (cg/c-let "widx" 'u64
-                (cg/c-binop 'u64 'add
-                  (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "dst_r") (cg/c-var 'u32 "wpr"))
-                  (cg/c-binop 'u64 'shr
-                    (cg/c-binop 'u64 'add (cg/c-var 'u64 "goff") (cg/c-var 'u64 "loff"))
-                    (cg/c-lit 'u32 3))))
-              (cg/c-st 'global-cs 'u32
-                (cg/c-ptr-add (cg/c-var 'u64 "codes") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "widx") (cg/c-lit 'u32 2)))
-                bits))
-            nil)))))
+    (let ((sc (cg/c-var 'f32 "scale"))
+          (posp (cg/c-var 'bool "pos_sc")))
+      (gt/g2 "Q[%a
+Lsh,u+u&+uLule,U2U28
+Sbits,u+uLuc0,ush,
+?==uue,U2[%b
+Sbits,u+uoubits,+uLuc1,+u+ush,U4]_
+Lspan,u+u/U8ue,
+Lm,uU1
+&={uum,uspan,[
+Sbits,u+uoubits,quFubits,um,U31U4294967295
+Sm,u+uLum,U1]
+?==u+urulane,uspan,U0[
+Lwidx,w+w+mwuudst_r,uwpr,+wR+w+wgoff,wloff,U3
+TCuPwcodes,+wLwwidx,U2ubits,]_]"
+        (quant-code-stmts "c0" (cg/c-var 'f32 "w0") sc posp)
+        (quant-code-stmts "c1" (cg/c-var 'f32 "w1") sc posp))))
 
   ;; Builds st_quant_w4: warp-per-(row, group) symmetric INT4 quantization with NaN/Inf detection.
   (def- k-st-quant-w4 () -> cg/CabiKernel
-    (let ((rows (cg/c-var 'u32 "rows")) (k (cg/c-var 'u32 "k"))
-          (grp (cg/c-var 'u32 "group")) (roff (cg/c-var 'u32 "row_off"))
-          (lane (cg/c-var 'u32 "lane")) (grps (cg/c-var 'u32 "groups"))
-          (grps64 (cg/c-var 'u64 "groups64")) (tot (cg/c-var 'u64 "total_w"))
-          (warp (cg/c-var 'u64 "warp")) (r (cg/c-var 'u32 "r"))
-          (g (cg/c-var 'u32 "g")) (e (cg/c-var 'u32 "e"))
-          (amax (cg/c-var 'f32 "amax")) (bad (cg/c-var 'bool "bad"))
-          (sc (cg/c-var 'f32 "scale")))
-      (cg/make-cabikernel
-        "st_quant_w4"
-        (list (cg/cparam-ptr "src") (cg/cparam-scalar "sdt" 'i32) (cg/cparam-ptr "codes")
-              (cg/cparam-ptr "scales") (cg/cparam-scalar "rows" 'u32) (cg/cparam-scalar "k" 'u32)
-              (cg/cparam-scalar "group" 'u32) (cg/cparam-scalar "row_off" 'u32) (cg/cparam-ptr "err"))
-        256 nil nil
-        (list
-          (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-coord 'tid-x) (cg/c-lit 'u32 31)))
-          (cg/c-let "groups" 'u32 (cg/c-binop 'u32 'div k grp))
-          (cg/c-let "groups64" 'u64 (cg/c-cast 'u64 'u32 grps))
-          (cg/c-let "total_w" 'u64 (cg/c-mul-wide 'u64 'u32 rows grps))
-          (cg/c-let "warp" 'u64
-            (cg/c-binop 'u64 'shr
-              (cg/c-binop 'u64 'add
-                (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
-                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)))
-              (cg/c-lit 'u32 5)))
-          (cg/c-if (cg/c-cmp 'ge 'u64 warp tot) (list (cg/c-return)) nil)
-          (cg/c-let "r" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "g" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-if (cg/c-cmp 'lt 'u64 tot (cg/c-lit 'u64 4294967296))
-            (list
-              (cg/c-let "w32" 'u32 (cg/c-cast 'u32 'u64 warp))
-              (cg/c-set "r" 'u32 (cg/c-binop 'u32 'div (cg/c-var 'u32 "w32") grps))
-              (cg/c-set "g" 'u32 (cg/c-binop 'u32 'sub (cg/c-var 'u32 "w32") (cg/c-binop 'u32 'mul r grps))))
-            (list
-              (cg/c-let "r64" 'u64 (cg/c-binop 'u64 'div warp grps64))
-              (cg/c-set "r" 'u32 (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "r64")))
-              (cg/c-set "g" 'u32
-                (cg/c-cast 'u32 'u64
-                  (cg/c-binop 'u64 'sub warp (cg/c-binop 'u64 'mul (cg/c-var 'u64 "r64") grps64))))))
-          (cg/c-let "e" 'u32 (cg/c-binop 'u32 'shr grp (cg/c-lit 'u32 5)))
-          (cg/c-let "le" 'u32 (cg/c-binop 'u32 'mul lane e))
-          (cg/c-let "goff" 'u64 (cg/c-mul-wide 'u64 'u32 g grp))
-          (cg/c-let "loff" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "le")))
-          (cg/c-let "base" 'u64
-            (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 r k)
-              (cg/c-binop 'u64 'add (cg/c-var 'u64 "goff") (cg/c-var 'u64 "loff"))))
-          (cg/c-let "w0" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "w1" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-let "w2" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "w3" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-let "pk0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "pk1" 'u32 (cg/c-lit 'u32 0))
-          (emit-quant-loads)
-          (cg/c-let "amax" 'f32
-            (cg/c-binop 'f32 'max-nan
-              (cg/c-binop 'f32 'max-nan (cg/c-unop 'f32 'abs (cg/c-var 'f32 "w0"))
-                (cg/c-unop 'f32 'abs (cg/c-var 'f32 "w1")))
-              (cg/c-binop 'f32 'max-nan (cg/c-unop 'f32 'abs (cg/c-var 'f32 "w2"))
-                (cg/c-unop 'f32 'abs (cg/c-var 'f32 "w3")))))
-          (cg/c-warp-max-f32 "amax")
-          (cg/c-let "bad" 'bool
-            (cg/c-cmp-u 'gtu 'f32 amax (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 2139095039))))
-          (cg/c-let "scale" 'f32 (cg/c-lit 'f32 0.0))
-          (cg/c-if (cg/c-unop 'bool 'not bad)
-            (list (cg/c-set "scale" 'f32 (cg/c-binop 'f32 'div amax (cg/c-lit 'f32 7.0))))
-            nil)
-          (cg/c-let "pos_sc" 'bool (cg/c-cmp 'gt 'f32 sc (cg/c-lit 'f32 0.0)))
-          (cg/c-let "dst_r" 'u32 (cg/c-binop 'u32 'add roff r))
-          (cg/c-let "wpr" 'u32 (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'add k (cg/c-lit 'u32 7)) (cg/c-lit 'u32 3)))
-          (cg/c-let "c0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "c1" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "c2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "c3" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "bits" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-if (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 4))
-            (list (emit-quant-pack-e4))
-            (list (emit-quant-pack-general)))
-          (cg/c-if (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 0))
-            (list
-              (cg/c-let "sidx" 'u64
-                (cg/c-binop 'u64 'add
-                  (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "dst_r") grps)
-                  (cg/c-cast 'u64 'u32 g)))
-              (cg/c-st 'global 'f32
-                (cg/c-ptr-add (cg/c-var 'u64 "scales") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "sidx") (cg/c-lit 'u32 2)))
-                sc)
-              (cg/c-if bad
-                (list (cg/c-red 'or 'b32 (cg/c-var 'u64 "err") (cg/c-lit 'b32 1)))
-                nil))
-            nil)))))
+    (gt/g3 "Nst_quant_w4,[ksrc,jsdt,ikcodes,kscales,jrows,ujk,ujgroup,ujrow_off,ukerr,]256__[
+Llane,u+u&xtU31
+Lgroups,u+u/uk,ugroup,
+Lgroups64,wCwuugroups,
+Ltotal_w,wmwuurows,ugroups,
+Lwarp,w+wR+w+mwuxxxWCwuxtU5
+?=]wwwarp,wtotal_w,[
+.]_
+Lr,uU0
+Lg,uU0
+?={wwtotal_w,W4294967296[
+Lw32,uCuwwwarp,
+Sr,u+u/uw32,ugroups,
+Sg,u+u-uw32,+u.ur,ugroups,][
+Lr64,w+w/wwarp,wgroups64,
+Sr,uCuwwr64,
+Sg,uCuw+w-wwarp,+w.wr64,wgroups64,]
+Le,u+uRugroup,U5
+Lle,u+u.ulane,ue,
+Lgoff,wmwuug,ugroup,
+Lloff,wCwuule,
+Lbase,w+w+mwuur,uk,+w+wgoff,wloff,
+Lw0,fF$0,
+Lw1,fF$0,
+Lw2,fF$0,
+Lw3,fF$0,
+Lpk0,uU0
+Lpk1,uU0%a
+Lamax,f+fX+fX!fafw0,!fafw1,+fX!fafw2,!fafw3,~Hamax,
+Lbad,b#Kffamax,cfuU2139095039
+Lscale,fF$0,
+?!b!bbad,[
+Sscale,f+f/famax,F$7,]_
+Lpos_sc,b=}ffscale,F$0,
+Ldst_r,u+u+urow_off,ur,
+Lwpr,u+uR+u+uk,U7U3
+Lc0,uU0
+Lc1,uU0
+Lc2,uU0
+Lc3,uU0
+Lbits,uU0
+?==uue,U4[%b][%c]
+?==uulane,U0[
+Lsidx,w+w+mwuudst_r,ugroups,Cwuug,
+TgfPwscales,+wLwsidx,U2fscale,
+?bbad,[
+~nOBwerr,KB1]_]_]" (emit-quant-loads) (emit-quant-pack-e4) (emit-quant-pack-general)))
 
   ;; Returns the ordered list of both safetensors CabiKernel definitions.
   (def safetensors-kernels () -> (list any)

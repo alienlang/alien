@@ -6,6 +6,7 @@
 
 (module emit_swish_ln_fast
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_swish_ln_util :as u)
   (export mk-fwd-fast-kernel mk-bwd-dx-fast-kernel)
 
@@ -16,9 +17,9 @@
       (let ((rk (u/u32-v (cat "r" (str k))))
             (i0 (fx+ base-i (fx* 2 k)))
             (i1 (fx+ base-i (fx+ (fx* 2 k) 1))))
-        (cons (cg/c-ra-set "fx" 'f32 i0 (cg/c-bf16x2-lo-f32 rk))
-              (cons (cg/c-ra-set "fx" 'f32 i1 (cg/c-bf16x2-hi-f32 rk))
-                    (unpack-x-loop (fx+ k 1) n-pairs base-i))))))
+        (gt/g4 "[
+rfx,f%an%b
+rfx,f%co%b*d]" i0 rk i1 (unpack-x-loop (fx+ k 1) n-pairs base-i)))))
 
   ;; Builds BF16 pair unpack + residual add statements into fx[base..base+2*n-pairs-1].
   (def- add-res-loop ((k i64) (n-pairs i64) (base-i i64)) -> (list any)
@@ -27,9 +28,9 @@
       (let ((rk (u/u32-v (cat "r" (str k))))
             (i0 (fx+ base-i (fx* 2 k)))
             (i1 (fx+ base-i (fx+ (fx* 2 k) 1))))
-        (cons (cg/c-ra-set "fx" 'f32 i0 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "fx" i0) (cg/c-bf16x2-lo-f32 rk)))
-              (cons (cg/c-ra-set "fx" 'f32 i1 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "fx" i1) (cg/c-bf16x2-hi-f32 rk)))
-                    (add-res-loop (fx+ k 1) n-pairs base-i))))))
+        (gt/g4 "[
+rfx,f%a+f+gffx,%an%b
+rfx,f%c+f+gffx,%co%b*d]" i0 rk i1 (add-res-loop (fx+ k 1) n-pairs base-i)))))
 
   ;; Builds bf16x2 packed expressions from reg-array arr[base..base+2*n-pairs-1].
   (def- pack-bf16-exprs ((arr str) (k i64) (n-pairs i64) (base-i i64)) -> (list any)
@@ -37,8 +38,7 @@
       nil
       (let ((i0 (fx+ base-i (fx* 2 k)))
             (i1 (fx+ base-i (fx+ (fx* 2 k) 1))))
-        (cons (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 arr i0) (cg/c-ra-get 'f32 arr i1))
-              (pack-bf16-exprs arr (fx+ k 1) n-pairs base-i)))))
+        (gt/g4 "[Hgf%a%bgf%a%c*d]" arr i0 i1 (pack-bf16-exprs arr (fx+ k 1) n-pairs base-i)))))
 
   ;; Builds vectorized x + optional res load and optional res_out store for chunks c..n-vecs-1.
   (def- fwd-load-x-stmts ((c i64) (n-vecs i64) (tpr i64) (vec-elems i64)) -> (list any)
@@ -50,35 +50,35 @@
              (n-pairs (fx/ vec-elems 2))
              (rnames (if (fx= vec-elems 8) '("r0" "r1" "r2" "r3") '("r0" "r1")))
              (st-chunk
-               (append
-                 (list (cg/c-ldv 'global 'u32 n-pairs rnames (u/u64-add (u/u64-v "xr") b-off)))
-                 (append
+               (gt/gn "[
+Vgu%a%b+w+wxr,%c*d
+?bp_res,[
+Vgu%a%b+w+wrr,%c*e]_
+?bp_rout,[
+Zgu%a+w+wror,%c%f]_]"
+                 (list
+                   n-pairs
+                   rnames
+                   b-off
                    (unpack-x-loop 0 n-pairs base-i)
-                   (list
-                     (cg/c-if (u/p-v "p_res")
-                       (cons (cg/c-ldv 'global 'u32 n-pairs rnames (u/u64-add (u/u64-v "rr") b-off))
-                             (add-res-loop 0 n-pairs base-i))
-                       nil)
-                     (cg/c-if (u/p-v "p_rout")
-                       (list (cg/c-stv 'global 'u32 n-pairs (u/u64-add (u/u64-v "ror") b-off)
-                                       (pack-bf16-exprs "fx" 0 n-pairs base-i)))
-                       nil))))))
+                   (add-res-loop 0 n-pairs base-i)
+                   (pack-bf16-exprs "fx" 0 n-pairs base-i)))))
         (append st-chunk (fwd-load-x-stmts (fx+ c 1) n-vecs tpr vec-elems)))))
 
   ;; Builds sum accumulation statements over fx[i..n-el-1].
   (def- fwd-sum-stmts ((i i64) (n-el i64)) -> (list any)
     (if (fx>= i n-el)
       nil
-      (cons (cg/c-set "f_sum" 'f32 (cg/c-binop 'f32 'add (u/f32-v "f_sum") (cg/c-ra-get 'f32 "fx" i)))
-            (fwd-sum-stmts (fx+ i 1) n-el))))
+      (gt/g2 "[
+Sf_sum,f+f+ff_sum,gffx,%a*b]" i (fwd-sum-stmts (fx+ i 1) n-el))))
 
   ;; Builds sum-of-squares accumulation statements over fx[i..n-el-1].
   (def- fwd-ssq-stmts ((i i64) (n-el i64)) -> (list any)
     (if (fx>= i n-el)
       nil
-      (let ((d (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "fx" i) (u/f32-v "f_mu"))))
-        (cons (cg/c-set "f_ssq" 'f32 (cg/c-fma 'f32 d d (u/f32-v "f_ssq")))
-              (fwd-ssq-stmts (fx+ i 1) n-el)))))
+      (let ((d (gt/g1 "+f-gffx,%aff_mu," i)))
+        (gt/g2 "[
+Sf_ssq,faf%a%aff_ssq,*b]" d (fwd-ssq-stmts (fx+ i 1) n-el)))))
 
   ;; Builds 4-lane forward SwishLN/RMSNorm transform + amax update statements for sub-base..sub-base+3.
   (def- fwd-xform4-stmts ((j i64) (sub-base i64)) -> (list any)
@@ -87,17 +87,19 @@
       (let* ((idx (fx+ sub-base j))
              (xv (cg/c-ra-get 'f32 "fx" idx))
              (js (str j))
-             (xh (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub xv (u/f32-v "f_mu")) (u/f32-v "f_rstd"))))
-        (append
+             (xh (gt/g1 "+f.+f-%aff_mu,ff_rstd," xv)))
+        (gt/gn "[
+Sfh,faf%af%bf%c%d
+rfx,f%e+f.Xfbp_gated,%fffh,ffsig,
+Sramax,u+uMuramax,+u&cufgffx,%eU2147483647*g]"
           (list
-            (cg/c-set "fh" 'f32 (cg/c-fma 'f32 xh (u/f32-v (cat "fg" js)) (u/f32-v (cat "fb" js))))
+            xh
+            (cat "fg" js)
+            (cat "fb" js)
             (u/gir-sigmoid-f32 "fsig" (u/f32-v "fh"))
-            (cg/c-ra-set "fx" 'f32 idx
-                         (cg/c-binop 'f32 'mul
-                                     (cg/c-select 'f32 (u/p-v "p_gated") xv (u/f32-v "fh"))
-                                     (u/f32-v "fsig")))
-            (u/gir-abs-u32-upd "ramax" (cg/c-ra-get 'f32 "fx" idx)))
-          (fwd-xform4-stmts (fx+ j 1) sub-base)))))
+            idx
+            xv
+            (fwd-xform4-stmts (fx+ j 1) sub-base))))))
 
   ;; Builds forward transform statements for sub-chunks 0..(vec-elems/4)-1 of chunk c.
   (def- fwd-xform-subs ((sub i64) (n-subs i64) (base-i i64) (b-bf16 i64) (b-f32 i64)) -> (list any)
@@ -124,9 +126,14 @@
       (let* ((col-off (fx* c (fx* tpr vec-elems)))
              (b-off (u/u64-lit (fx* col-off 2)))
              (n-pairs (fx/ vec-elems 2)))
-        (cons (cg/c-stv 'global 'u32 n-pairs (u/u64-add (u/u64-v dst-ptr) b-off)
-                        (pack-bf16-exprs arr 0 n-pairs (fx* c vec-elems)))
-              (st-bf16-chunks arr dst-ptr (fx+ c 1) n-vecs tpr vec-elems)))))
+        (gt/gn "[
+Zgu%a+w+w%b%c%d*e]"
+          (list
+            n-pairs
+            dst-ptr
+            b-off
+            (pack-bf16-exprs arr 0 n-pairs (fx* c vec-elems))
+            (st-bf16-chunks arr dst-ptr (fx+ c 1) n-vecs tpr vec-elems))))))
 
   ;; Builds vectorized FP8 store statements for reg-array arr across chunks c..n-vecs-1.
   (def- st-fp8-chunks ((arr str) (c i64) (n-vecs i64) (tpr i64) (vec-elems i64)
@@ -142,122 +149,121 @@
                     (cg/c-ra-get 'f32 arr (fx+ bi 2)) (cg/c-ra-get 'f32 arr (fx+ bi 3))
                     is-e4m3 is-sm89 qi))
              (st-c (if (fx= vec-elems 8)
-                     (list pk0
-                           (u/gir-pack4-fp8 "r1"
-                             (cg/c-ra-get 'f32 arr (fx+ bi 4)) (cg/c-ra-get 'f32 arr (fx+ bi 5))
-                             (cg/c-ra-get 'f32 arr (fx+ bi 6)) (cg/c-ra-get 'f32 arr (fx+ bi 7))
-                             is-e4m3 is-sm89 qi)
-                           (cg/c-stv 'global 'u32 2 (u/u64-add (u/u64-v "fp8r") b-off)
-                                     (list (u/u32-v "r0") (u/u32-v "r1"))))
-                     (list pk0
-                           (cg/c-st 'global 'u32 (u/u64-add (u/u64-v "fp8r") b-off) (u/u32-v "r0"))))))
+                     (gt/g3 "[%a%b
+Zgu2+w+wfp8r,%c[ur0,ur1,]]"
+                       pk0
+                       (u/gir-pack4-fp8 "r1"
+                         (cg/c-ra-get 'f32 arr (fx+ bi 4)) (cg/c-ra-get 'f32 arr (fx+ bi 5))
+                         (cg/c-ra-get 'f32 arr (fx+ bi 6)) (cg/c-ra-get 'f32 arr (fx+ bi 7))
+                         is-e4m3 is-sm89 qi)
+                       b-off)
+                     (gt/g2 "[%a
+Tgu+w+wfp8r,%bur0,]" pk0 b-off))))
         (append st-c (st-fp8-chunks arr (fx+ c 1) n-vecs tpr vec-elems is-e4m3 is-sm89)))))
 
   ;; Builds common row-stride, column-offset, and affine base pointer initialization statements.
   (def- row-col-init-stmts ((warp-per-row bool) (vec-elems i64)) -> (list any)
-    (let ((ctax (cg/c-coord 'bid-x)) (nctax (cg/c-coord 'gdim-x)))
-      (append
-        (if warp-per-row
-          (list
-            (cg/c-let "row" 'u64 (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'add (u/u32-shl ctax 3) (u/u32-v "wid"))))
-            (cg/c-let "step" 'u64 (cg/c-cast 'u64 'u32 (u/u32-shl nctax 3)))
-            (cg/c-let "col0" 'u32 (cg/c-binop 'u32 'mul (u/u32-v "lane") (u/u32-lit vec-elems)))
-            (cg/c-let "p_own" 'bool (cg/c-cmp 'eq 'u32 (u/u32-v "lane") (u/u32-lit 0))))
-          (list
-            (cg/c-let "row" 'u64 (cg/c-cast 'u64 'u32 ctax))
-            (cg/c-let "step" 'u64 (cg/c-cast 'u64 'u32 nctax))
-            (cg/c-let "col0" 'u32 (cg/c-binop 'u32 'mul (u/u32-v "tid") (u/u32-lit vec-elems)))
-            (cg/c-let "p_own" 'bool (cg/c-cmp 'eq 'u32 (u/u32-v "tid") (u/u32-lit 0)))))
-        (list
-          (cg/c-let "c1" 'u64 (cg/c-cast 'u64 'u32 (u/u32-v "col0")))
-          (cg/c-let "c2" 'u64 (u/u64-shl (u/u64-v "c1") 1))
-          (cg/c-let "c4" 'u64 (u/u64-shl (u/u64-v "c1") 2))
-          (cg/c-let "gc" 'u64 (cg/c-select 'u64 (u/p-v "p_wbf32")
-                                           (u/u64-add (u/u64-v "gamma") (u/u64-v "c4"))
-                                           (u/u64-add (u/u64-v "gamma") (u/u64-v "c2"))))
-          (cg/c-let "bc" 'u64 (cg/c-select 'u64 (u/p-v "p_wbf32")
-                                           (u/u64-add (u/u64-v "beta") (u/u64-v "c4"))
-                                           (u/u64-add (u/u64-v "beta") (u/u64-v "c2"))))))))
+    (gt/g1 "[*a
+Lc1,wCwuucol0,
+Lc2,w+wLwc1,U1
+Lc4,w+wLwc1,U2
+Lgc,wXwbp_wbf32,+w+wgamma,wc4,+w+wgamma,wc2,
+Lbc,wXwbp_wbf32,+w+wbeta,wc4,+w+wbeta,wc2,]"
+      (if warp-per-row
+        (gt/g1 "[
+Lrow,wCwu+u++uLxxU3uwid,
+Lstep,wCwu+uLxVU3
+Lcol0,u+u.ulane,U%a
+Lp_own,b==uulane,U0]" vec-elems)
+        (gt/g1 "[
+Lrow,wCwuxx
+Lstep,wCwuxV
+Lcol0,u+u.utid,U%a
+Lp_own,b==uutid,U0]" vec-elems))))
 
   ;; Builds pre-declared scratch register bindings reused across chunks/rows in fast kernels.
   (def- fast-scratch-decls () -> (list any)
-    (let ((z0 (u/f32-bits 0)) (u0 (u/u32-lit 0)) (d0 (u/u64-lit 0)))
-      (list
-        (cg/c-let "wamax" 'u32 u0) (cg/c-let "ramax" 'u32 u0) (cg/c-let "r_b" 'u32 u0)
-        (cg/c-let "r0" 'u32 u0) (cg/c-let "r1" 'u32 u0) (cg/c-let "r2" 'u32 u0) (cg/c-let "r3" 'u32 u0)
-        (cg/c-let "fg0" 'f32 z0) (cg/c-let "fg1" 'f32 z0) (cg/c-let "fg2" 'f32 z0) (cg/c-let "fg3" 'f32 z0)
-        (cg/c-let "fb0" 'f32 z0) (cg/c-let "fb1" 'f32 z0) (cg/c-let "fb2" 'f32 z0) (cg/c-let "fb3" 'f32 z0)
-        (cg/c-let "fh" 'f32 z0) (cg/c-let "fsig" 'f32 z0) (cg/c-let "f_mu" 'f32 z0) (cg/c-let "f_rstd" 'f32 z0)
-        (cg/c-let "f_qinv" 'f32 z0) (cg/c-let "f_rsc" 'f32 z0)
-        (cg/c-let "xr" 'u64 d0) (cg/c-let "fp8r" 'u64 d0) (cg/c-let "t0" 'u64 d0))))
+    (gt/g "[
+Lwamax,uU0
+Lramax,uU0
+Lr_b,uU0
+Lr0,uU0
+Lr1,uU0
+Lr2,uU0
+Lr3,uU0
+Lfg0,fcfuU0
+Lfg1,fcfuU0
+Lfg2,fcfuU0
+Lfg3,fcfuU0
+Lfb0,fcfuU0
+Lfb1,fcfuU0
+Lfb2,fcfuU0
+Lfb3,fcfuU0
+Lfh,fcfuU0
+Lfsig,fcfuU0
+Lf_mu,fcfuU0
+Lf_rstd,fcfuU0
+Lf_qinv,fcfuU0
+Lf_rsc,fcfuU0
+Lxr,wW0
+Lfp8r,wW0
+Lt0,wW0]"))
 
   ;; Builds the amax reduction, dynamic row-scale write, and FP8 store epilogue shared by fast fwd/bwd.
   (def- fast-amax-fp8-tail ((arr str) (warp-per-row bool) (n-vecs i64) (tpr i64) (vec-elems i64)
                             (is-e4m3 bool) (is-sm89 bool)) -> (list any)
     (let ((fp8-max (if is-e4m3 1138753536 1197473792))
-          (need-amax (cg/c-binop 'bool 'bit-or
-                                 (cg/c-binop 'bool 'bit-or (u/p-v "p_gamax") (u/p-v "p_rsc"))
-                                 (cg/c-binop 'bool 'bit-and (u/p-v "p_fp8") (u/p-v "p_dyn")))))
-      (list
-        (cg/c-set "f_qinv" 'f32 (u/f32-v "fp8_inv_scale"))
-        (cg/c-if need-amax
-          (list
-            (if warp-per-row (u/gir-warp-red-max-u32 "ramax") (u/gir-cta-red-max-u32 "ramax" "smem_amax"))
-            (cg/c-set "wamax" 'u32 (cg/c-binop 'u32 'max (u/u32-v "wamax") (u/u32-v "ramax")))
-            (cg/c-if (u/p-v "p_dyn")
-              (list
-                (u/gir-row-scale-from-amax "f_qinv" "f_rsc" "ramax" fp8-max)
-                (cg/c-if (cg/c-binop 'bool 'bit-and (u/p-v "p_rsc") (u/p-v "p_own"))
-                  (list (cg/c-st 'global 'f32 (u/u64-add (u/u64-v "row_scale") (u/u64-shl (u/u64-v "row") 2))
-                                 (u/f32-v "f_rsc")))
-                  nil))
-              nil))
-          nil)
-        (cg/c-if (u/p-v "p_fp8") (st-fp8-chunks arr 0 n-vecs tpr vec-elems is-e4m3 is-sm89) nil))))
+          (need-amax (gt/g "+bo+bobp_gamax,bp_rsc,+b&bp_fp8,bp_dyn,")))
+      (gt/g4 "[
+Sf_qinv,fffp8_inv_scale,
+?%a[%b
+Swamax,u+uMuwamax,uramax,
+?bp_dyn,[%c
+?+b&bp_rsc,bp_own,[
+Tgf+w+wrow_scale,+wLwrow,U2ff_rsc,]_]_]_
+?bp_fp8,%d_]"
+        need-amax
+        (if warp-per-row (u/gir-warp-red-max-u32 "ramax") (u/gir-cta-red-max-u32 "ramax" "smem_amax"))
+        (u/gir-row-scale-from-amax "f_qinv" "f_rsc" "ramax" fp8-max)
+        (st-fp8-chunks arr 0 n-vecs tpr vec-elems is-e4m3 is-sm89))))
 
   ;; Builds the row-loop body of fast BF16 forward kernel.
   (def- fwd-fast-row-body ((width i64) (is-sm89 bool) (warp-per-row bool)
                            (vec-elems i64) (tpr i64) (n-vecs i64) (n-el i64)) -> (list any)
-    (let ((inv-d (u/f32-bits (u/inv-d-bits width))))
-      (append
+    (let ((inv-d (gt/g1 "cfuU%a" (u/inv-d-bits width))))
+      (gt/gn "[
+St0,w+w++w.wrow,W%awc2,
+Sxr,w+w+wx,wt0,
+Srr,w+w+wres,wt0,
+Sror,w+w+wres_out,wt0,
+Syr,w+w+wy_out,wt0,
+Sfp8r,w+w++w+wy_fp8,+w.wrow,W%bwc1,*c
+Sf_mu,fcfuU0
+?!b!bp_rms,[
+Sf_sum,fcfuU0*d%e
+Sf_mu,f+f.ff_sum,%f]_
+Sf_ssq,fcfuU0*g%h
+Sf_ssq,fafff_ssq,%ffeps,%i
+?bp_own,[
+St0,w+wLwrow,U2
+tbp_mean,gf+w+wmean,wt0,ff_mu,
+tbp_rstd,gf+w+wrstd,wt0,ff_rstd,]_
+Sramax,uU0*j
+?bp_y,%k_*l
+Srow,w+w+wrow,wstep,]"
         (list
-          (cg/c-set "t0" 'u64 (u/u64-add (cg/c-binop 'u64 'mul (u/u64-v "row") (u/u64-lit (fx* width 2))) (u/u64-v "c2")))
-          (cg/c-set "xr" 'u64 (u/u64-add (u/u64-v "x") (u/u64-v "t0")))
-          (cg/c-set "rr" 'u64 (u/u64-add (u/u64-v "res") (u/u64-v "t0")))
-          (cg/c-set "ror" 'u64 (u/u64-add (u/u64-v "res_out") (u/u64-v "t0")))
-          (cg/c-set "yr" 'u64 (u/u64-add (u/u64-v "y_out") (u/u64-v "t0")))
-          (cg/c-set "fp8r" 'u64 (u/u64-add (u/u64-add (u/u64-v "y_fp8")
-                                                      (cg/c-binop 'u64 'mul (u/u64-v "row") (u/u64-lit width)))
-                                           (u/u64-v "c1"))))
-        (append
+          (fx* width 2)
+          width
           (fwd-load-x-stmts 0 n-vecs tpr vec-elems)
-          (list
-            (cg/c-set "f_mu" 'f32 (u/f32-bits 0))
-            (cg/c-if (cg/c-unop 'bool 'not (u/p-v "p_rms"))
-              (append
-                (cons (cg/c-set "f_sum" 'f32 (u/f32-bits 0)) (fwd-sum-stmts 0 n-el))
-                (list (if warp-per-row (cg/c-warp-sum-f32 "f_sum") (u/gir-cta-red-sum-f32 "f_sum" "smem_red"))
-                      (cg/c-set "f_mu" 'f32 (cg/c-binop 'f32 'mul (u/f32-v "f_sum") inv-d))))
-              nil)
-            (cg/c-set "f_ssq" 'f32 (u/f32-bits 0)))
-          (append
-            (fwd-ssq-stmts 0 n-el)
-            (list
-              (if warp-per-row (cg/c-warp-sum-f32 "f_ssq") (u/gir-cta-red-sum-f32 "f_ssq" "smem_red"))
-              (cg/c-set "f_ssq" 'f32 (cg/c-fma 'f32 (u/f32-v "f_ssq") inv-d (u/f32-v "eps")))
-              (u/gir-rsqrt-nr "f_rstd" "f_ssq")
-              (cg/c-if (u/p-v "p_own")
-                (list
-                  (cg/c-set "t0" 'u64 (u/u64-shl (u/u64-v "row") 2))
-                  (cg/c-pred-st (u/p-v "p_mean") 'global 'f32 (u/u64-add (u/u64-v "mean") (u/u64-v "t0")) (u/f32-v "f_mu"))
-                  (cg/c-pred-st (u/p-v "p_rstd") 'global 'f32 (u/u64-add (u/u64-v "rstd") (u/u64-v "t0")) (u/f32-v "f_rstd")))
-                nil)
-              (cg/c-set "ramax" 'u32 (u/u32-lit 0)))
-            (append
-              (fwd-xform-stmts 0 n-vecs tpr vec-elems)
-              (cons (cg/c-if (u/p-v "p_y") (st-bf16-chunks "fx" "yr" 0 n-vecs tpr vec-elems) nil)
-                    (append (fast-amax-fp8-tail "fx" warp-per-row n-vecs tpr vec-elems t is-sm89)
-                            (list (cg/c-set "row" 'u64 (u/u64-add (u/u64-v "row") (u/u64-v "step"))))))))))))
+          (fwd-sum-stmts 0 n-el)
+          (if warp-per-row (cg/c-warp-sum-f32 "f_sum") (u/gir-cta-red-sum-f32 "f_sum" "smem_red"))
+          inv-d
+          (fwd-ssq-stmts 0 n-el)
+          (if warp-per-row (cg/c-warp-sum-f32 "f_ssq") (u/gir-cta-red-sum-f32 "f_ssq" "smem_red"))
+          (u/gir-rsqrt-nr "f_rstd" "f_ssq")
+          (fwd-xform-stmts 0 n-vecs tpr vec-elems)
+          (st-bf16-chunks "fx" "yr" 0 n-vecs tpr vec-elems)
+          (fast-amax-fp8-tail "fx" warp-per-row n-vecs tpr vec-elems t is-sm89)))))
 
   ;; Constructs a single-pass register-resident BF16 SwishLN/RMSNorm forward CabiKernel.
   (def mk-fwd-fast-kernel ((width i64) (is-sm89 bool)) -> cg/CabiKernel
@@ -267,48 +273,43 @@
            (n-vecs (fx/ width (fx* tpr vec-elems)))
            (n-el (fx* n-vecs vec-elems))
            (name (cat "alien_swishln_fwd_bf16_d" (str width) "_" (if is-sm89 "sm_89" "sm_80")))
-           (params (list (cg/cparam-ptr "x") (cg/cparam-ptr "res") (cg/cparam-ptr "gamma")
-                         (cg/cparam-ptr "beta") (cg/cparam-ptr "res_out") (cg/cparam-ptr "y_out")
-                         (cg/cparam-ptr "y_fp8") (cg/cparam-ptr "mean") (cg/cparam-ptr "rstd")
-                         (cg/cparam-ptr "row_scale") (cg/cparam-ptr "global_amax")
-                         (cg/cparam-scalar "M" 's64) (cg/cparam-scalar "eps" 'f32)
-                         (cg/cparam-scalar "fp8_inv_scale" 'f32)
-                         (cg/cparam-scalar "mode" 's32) (cg/cparam-scalar "wb_f32" 's32)))
-           (smem (list (cg/csmem-static "smem_red" 16 32) (cg/csmem-static "smem_amax" 16 32)))
-           (mode-u (cg/c-bitcast 'u32 's32 (cg/c-var 's32 "mode")))
+           (params (gt/g "[kx,kres,kgamma,kbeta,kres_out,ky_out,ky_fp8,kmean,krstd,krow_scale,kglobal_amax,jM,Sjeps,fjfp8_inv_scale,fjmode,sjwb_f32,s]"))
+           (smem (gt/g "[Ysmem_red,16,32Ysmem_amax,16,32]"))
            (body
-             (append
+             (gt/gn "[
+Rfx,f%a
+LM_u,wcwS+SMvSM,KS0
+?==wwM_u,W0[
+.]_
+Ltid,uxt
+Lwid,u+uRutid,U5
+Llane,u+u&utid,U31
+Lp_res,b=#wwres,W0
+Lp_rout,b=#wwres_out,W0
+Lp_gam,b=#wwgamma,W0
+Lp_bet,b=#wwbeta,W0
+Lp_y,b=#wwy_out,W0
+Lp_fp8,b=#wwy_fp8,W0
+Lp_mean,b=#wwmean,W0
+Lp_rstd,b=#wwrstd,W0
+Lp_rsc,b=#wwrow_scale,W0
+Lp_gamax,b=#wwglobal_amax,W0
+Lp_gated,b=#u+u&cusvsmode,U1U0
+Lp_rms,b=#u+u&cusvsmode,U2U0
+Lp_wbf32,b=#svswb_f32,Ks0
+Lp_dyn,b=[fffp8_inv_scale,cfuU0
+Lf_sum,fcfuU0
+Lf_ssq,fcfuU0
+Lrr,wW0
+Lror,wW0
+Lyr,wW0*b*c
+&={wwrow,wM_u,%d%e]"
                (list
-                 (cg/c-reg-array "fx" 'f32 n-el)
-                 (u/gir-nonneg-u64 "M_u" "M")
-                 (cg/c-if (cg/c-cmp 'eq 'u64 (u/u64-v "M_u") (u/u64-lit 0)) (list (cg/c-return)) nil)
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr (u/u32-v "tid") (u/u32-lit 5)))
-                 (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (u/u32-v "tid") (u/u32-lit 31)))
-                 (cg/c-let "p_res" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "res") (u/u64-lit 0)))
-                 (cg/c-let "p_rout" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "res_out") (u/u64-lit 0)))
-                 (cg/c-let "p_gam" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "gamma") (u/u64-lit 0)))
-                 (cg/c-let "p_bet" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "beta") (u/u64-lit 0)))
-                 (cg/c-let "p_y" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "y_out") (u/u64-lit 0)))
-                 (cg/c-let "p_fp8" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "y_fp8") (u/u64-lit 0)))
-                 (cg/c-let "p_mean" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "mean") (u/u64-lit 0)))
-                 (cg/c-let "p_rstd" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "rstd") (u/u64-lit 0)))
-                 (cg/c-let "p_rsc" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "row_scale") (u/u64-lit 0)))
-                 (cg/c-let "p_gamax" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "global_amax") (u/u64-lit 0)))
-                 (cg/c-let "p_gated" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and mode-u (u/u32-lit 1)) (u/u32-lit 0)))
-                 (cg/c-let "p_rms" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and mode-u (u/u32-lit 2)) (u/u32-lit 0)))
-                 (cg/c-let "p_wbf32" 'bool (cg/c-cmp 'ne 's32 (cg/c-var 's32 "wb_f32") (cg/c-lit 's32 0)))
-                 (cg/c-let "p_dyn" 'bool (cg/c-cmp 'le 'f32 (u/f32-v "fp8_inv_scale") (u/f32-bits 0)))
-                 (cg/c-let "f_sum" 'f32 (u/f32-bits 0)) (cg/c-let "f_ssq" 'f32 (u/f32-bits 0))
-                 (cg/c-let "rr" 'u64 (u/u64-lit 0)) (cg/c-let "ror" 'u64 (u/u64-lit 0)) (cg/c-let "yr" 'u64 (u/u64-lit 0)))
-               (append
+                 n-el
                  (fast-scratch-decls)
-                 (append
-                   (row-col-init-stmts warp-per-row vec-elems)
-                   (list
-                     (cg/c-while (cg/c-cmp 'lt 'u64 (u/u64-v "row") (u/u64-v "M_u"))
-                       (fwd-fast-row-body width is-sm89 warp-per-row vec-elems tpr n-vecs n-el))
-                     (u/gir-cta-amax-tail warp-per-row)))))))
+                 (row-col-init-stmts warp-per-row vec-elems)
+                 (fwd-fast-row-body width is-sm89 warp-per-row vec-elems tpr n-vecs n-el)
+                 (u/gir-cta-amax-tail warp-per-row)))))
       (cg/make-cabikernel name params nil nil smem body)))
 
   ;; Builds 4-lane backward pass-1 math (xhat, sigmoid, dh, s1/s2, ftk) for sub-base..sub-base+3.
@@ -321,48 +322,50 @@
              (fdy (u/f32-v (cat "fdy" js)))
              (fg (u/f32-v (cat "fg" js)))
              (fb (u/f32-v (cat "fb" js)))
-             (fxh (cg/c-ra-get 'f32 "fxh" idx))
-             (fsig (u/f32-v "fsig"))
-             (f1ms (u/f32-v "f1ms"))
-             (fdys (u/f32-v "f_dys")))
-        (append
+             (fxh (cg/c-ra-get 'f32 "fxh" idx)))
+        (gt/gn "[
+rfxh,f%a+f.+f-%bff_mu,ff_rstd,
+Sfh,faf%c%d%e%f
+Sf1ms,f+f-cfuU1065353216ffsig,
+Sf_dys,f+f.%gffsig,
+Sf_dh,fXfbp_gated,+f.+f.ff_dys,%bff1ms,+f.ff_dys,afffh,ff1ms,cfuU1065353216
+Sf_dxdir,fXfbp_gated,ff_dys,cfuU0
+Sf_dhg,f+f.ff_dh,%d
+Sf_s1,f+f+ff_s1,ff_dhg,
+Sf_s2,fafff_dhg,%cff_s2,
+rftk,f%aafff_dhg,ff_rstd,ff_dxdir,*h]"
           (list
-            (cg/c-ra-set "fxh" 'f32 idx (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub fv (u/f32-v "f_mu")) (u/f32-v "f_rstd")))
-            (cg/c-set "fh" 'f32 (cg/c-fma 'f32 fxh fg fb))
+            idx
+            fv
+            fxh
+            fg
+            fb
             (u/gir-sigmoid-f32 "fsig" (u/f32-v "fh"))
-            (cg/c-set "f1ms" 'f32 (cg/c-binop 'f32 'sub (u/f32-bits 1065353216) fsig))
-            (cg/c-set "f_dys" 'f32 (cg/c-binop 'f32 'mul fdy fsig))
-            (cg/c-set "f_dh" 'f32
-                      (cg/c-select 'f32 (u/p-v "p_gated")
-                                   (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul fdys fv) f1ms)
-                                   (cg/c-binop 'f32 'mul fdys (cg/c-fma 'f32 (u/f32-v "fh") f1ms (u/f32-bits 1065353216)))))
-            (cg/c-set "f_dxdir" 'f32 (cg/c-select 'f32 (u/p-v "p_gated") fdys (u/f32-bits 0)))
-            (cg/c-set "f_dhg" 'f32 (cg/c-binop 'f32 'mul (u/f32-v "f_dh") fg))
-            (cg/c-set "f_s1" 'f32 (cg/c-binop 'f32 'add (u/f32-v "f_s1") (u/f32-v "f_dhg")))
-            (cg/c-set "f_s2" 'f32 (cg/c-fma 'f32 (u/f32-v "f_dhg") fxh (u/f32-v "f_s2")))
-            (cg/c-ra-set "ftk" 'f32 idx (cg/c-fma 'f32 (u/f32-v "f_dhg") (u/f32-v "f_rstd") (u/f32-v "f_dxdir"))))
-          (bwd-p1-lanes (fx+ j 1) sub-base)))))
+            fdy
+            (bwd-p1-lanes (fx+ j 1) sub-base))))))
 
   ;; Builds backward pass-1 sub-chunks 0..(vec-elems/4)-1 for vector chunk c.
   (def- bwd-p1-subs ((sub i64) (n-subs i64) (base-i i64) (b-bf16 i64) (b-f32 i64)) -> (list any)
     (if (fx>= sub n-subs)
       nil
       (let ((s-bf16 (u/u64-lit (fx+ b-bf16 (fx* sub 8)))))
-        (append
+        (gt/gn "[
+Vgu2%a+w+wxr,%b
+Sfv0,fnur0,
+Sfv1,four0,
+Sfv2,fnur1,
+Sfv3,four1,
+Vgu2%a+w+wdyr,%b
+Sfdy0,fnur0,
+Sfdy1,four0,
+Sfdy2,fnur1,
+Sfdy3,four1,%c*d*e]"
           (list
-            (cg/c-ldv 'global 'u32 2 '("r0" "r1") (u/u64-add (u/u64-v "xr") s-bf16))
-            (cg/c-set "fv0" 'f32 (cg/c-bf16x2-lo-f32 (u/u32-v "r0")))
-            (cg/c-set "fv1" 'f32 (cg/c-bf16x2-hi-f32 (u/u32-v "r0")))
-            (cg/c-set "fv2" 'f32 (cg/c-bf16x2-lo-f32 (u/u32-v "r1")))
-            (cg/c-set "fv3" 'f32 (cg/c-bf16x2-hi-f32 (u/u32-v "r1")))
-            (cg/c-ldv 'global 'u32 2 '("r0" "r1") (u/u64-add (u/u64-v "dyr") s-bf16))
-            (cg/c-set "fdy0" 'f32 (cg/c-bf16x2-lo-f32 (u/u32-v "r0")))
-            (cg/c-set "fdy1" 'f32 (cg/c-bf16x2-hi-f32 (u/u32-v "r0")))
-            (cg/c-set "fdy2" 'f32 (cg/c-bf16x2-lo-f32 (u/u32-v "r1")))
-            (cg/c-set "fdy3" 'f32 (cg/c-bf16x2-hi-f32 (u/u32-v "r1")))
-            (u/gir-ld-gb4 (fx+ b-bf16 (fx* sub 8)) (fx+ b-f32 (fx* sub 16))))
-          (append (bwd-p1-lanes 0 (fx+ base-i (fx* sub 4)))
-                  (bwd-p1-subs (fx+ sub 1) n-subs base-i b-bf16 b-f32))))))
+            '("r0" "r1")
+            s-bf16
+            (u/gir-ld-gb4 (fx+ b-bf16 (fx* sub 8)) (fx+ b-f32 (fx* sub 16)))
+            (bwd-p1-lanes 0 (fx+ base-i (fx* sub 4)))
+            (bwd-p1-subs (fx+ sub 1) n-subs base-i b-bf16 b-f32))))))
 
   ;; Builds backward pass-1 across chunks c..n-vecs-1.
   (def- bwd-p1-stmts ((c i64) (n-vecs i64) (tpr i64) (vec-elems i64)) -> (list any)
@@ -377,60 +380,66 @@
   (def- bwd-p2-stmts ((i i64) (n-el i64)) -> (list any)
     (if (fx>= i n-el)
       nil
-      (let ((dx (cg/c-fma 'f32 (u/f32-v "f_nk2") (cg/c-ra-get 'f32 "fxh" i)
-                          (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "ftk" i) (u/f32-v "f_k1")))))
-        (cons (cg/c-ra-set "ftk" 'f32 i dx)
-              (cons (u/gir-abs-u32-upd "ramax" (cg/c-ra-get 'f32 "ftk" i))
-                    (bwd-p2-stmts (fx+ i 1) n-el))))))
+      (let ((dx (gt/g1 "afff_nk2,gffxh,%a+f-gfftk,%aff_k1," i)))
+        (gt/g3 "[
+rftk,f%a%b
+Sramax,u+uMuramax,+u&cufgfftk,%aU2147483647*c]" i dx (bwd-p2-stmts (fx+ i 1) n-el)))))
 
   ;; Builds the row-loop body of fast BF16 backward-dX kernel.
   (def- bwd-fast-row-body ((width i64) (is-sm89 bool) (warp-per-row bool)
                            (vec-elems i64) (tpr i64) (n-vecs i64) (n-el i64)) -> (list any)
-    (let ((inv-d (u/f32-bits (u/inv-d-bits width))))
-      (append
+    (let ((inv-d (gt/g1 "cfuU%a" (u/inv-d-bits width))))
+      (gt/gn "[
+St0,w+wLwrow,U2
+d+b&bp_mean,!b!bp_rms,'f_mu,gf+w+wmean,wt0,cfuU0
+Sf_rstd,fDfg+w+wrstd,wt0,
+St0,w+w++w.wrow,W%awc2,
+Sxr,w+w+wx_in,wt0,
+Sdyr,w+w+wdy,wt0,
+Sdxr,w+w+wdx_out,wt0,
+Sfp8r,w+w++w+wdx_e5m2,+w.wrow,W%bwc1,
+Sf_s1,fcfuU0
+Sf_s2,fcfuU0*c
+Sf_k1,fcfuU0
+?!b!bp_rms,[%d
+Sf_k1,f+f.+f.ff_s1,%eff_rstd,]_%f
+Sf_nk2,f!fn+f.+f.ff_s2,%eff_rstd,
+Sramax,uU0*g
+?bp_dx,%h_*i
+Srow,w+w+wrow,wstep,]"
         (list
-          (cg/c-set "t0" 'u64 (u/u64-shl (u/u64-v "row") 2))
-          (cg/c-pred-ld (cg/c-binop 'bool 'bit-and (u/p-v "p_mean") (cg/c-unop 'bool 'not (u/p-v "p_rms")))
-                        "f_mu" 'global 'f32 (u/u64-add (u/u64-v "mean") (u/u64-v "t0")) (u/f32-bits 0))
-          (cg/c-set "f_rstd" 'f32 (cg/c-ld 'f32 'global (u/u64-add (u/u64-v "rstd") (u/u64-v "t0"))))
-          (cg/c-set "t0" 'u64 (u/u64-add (cg/c-binop 'u64 'mul (u/u64-v "row") (u/u64-lit (fx* width 2))) (u/u64-v "c2")))
-          (cg/c-set "xr" 'u64 (u/u64-add (u/u64-v "x_in") (u/u64-v "t0")))
-          (cg/c-set "dyr" 'u64 (u/u64-add (u/u64-v "dy") (u/u64-v "t0")))
-          (cg/c-set "dxr" 'u64 (u/u64-add (u/u64-v "dx_out") (u/u64-v "t0")))
-          (cg/c-set "fp8r" 'u64 (u/u64-add (u/u64-add (u/u64-v "dx_e5m2")
-                                                      (cg/c-binop 'u64 'mul (u/u64-v "row") (u/u64-lit width)))
-                                           (u/u64-v "c1")))
-          (cg/c-set "f_s1" 'f32 (u/f32-bits 0))
-          (cg/c-set "f_s2" 'f32 (u/f32-bits 0)))
-        (append
+          (fx* width 2)
+          width
           (bwd-p1-stmts 0 n-vecs tpr vec-elems)
-          (list
-            (cg/c-set "f_k1" 'f32 (u/f32-bits 0))
-            (cg/c-if (cg/c-unop 'bool 'not (u/p-v "p_rms"))
-              (list
-                (if warp-per-row (cg/c-warp-sum-f32 "f_s1") (u/gir-cta-red-sum-f32 "f_s1" "smem_red"))
-                (cg/c-set "f_k1" 'f32 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul (u/f32-v "f_s1") inv-d) (u/f32-v "f_rstd"))))
-              nil)
-            (if warp-per-row (cg/c-warp-sum-f32 "f_s2") (u/gir-cta-red-sum-f32 "f_s2" "smem_red"))
-            (cg/c-set "f_nk2" 'f32 (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul (u/f32-v "f_s2") inv-d)
-                                                                    (u/f32-v "f_rstd"))))
-            (cg/c-set "ramax" 'u32 (u/u32-lit 0)))
-          (append
-            (bwd-p2-stmts 0 n-el)
-            (cons (cg/c-if (u/p-v "p_dx") (st-bf16-chunks "ftk" "dxr" 0 n-vecs tpr vec-elems) nil)
-                  (append (fast-amax-fp8-tail "ftk" warp-per-row n-vecs tpr vec-elems nil is-sm89)
-                          (list (cg/c-set "row" 'u64 (u/u64-add (u/u64-v "row") (u/u64-v "step")))))))))))
+          (if warp-per-row (cg/c-warp-sum-f32 "f_s1") (u/gir-cta-red-sum-f32 "f_s1" "smem_red"))
+          inv-d
+          (if warp-per-row (cg/c-warp-sum-f32 "f_s2") (u/gir-cta-red-sum-f32 "f_s2" "smem_red"))
+          (bwd-p2-stmts 0 n-el)
+          (st-bf16-chunks "ftk" "dxr" 0 n-vecs tpr vec-elems)
+          (fast-amax-fp8-tail "ftk" warp-per-row n-vecs tpr vec-elems nil is-sm89)))))
 
   ;; Builds extra scratch variable declarations for fast backward-dX kernels.
   (def- bwd-fast-extra-decls () -> (list any)
-    (let ((z0 (u/f32-bits 0)) (d0 (u/u64-lit 0)))
-      (list
-        (cg/c-let "fv0" 'f32 z0) (cg/c-let "fv1" 'f32 z0) (cg/c-let "fv2" 'f32 z0) (cg/c-let "fv3" 'f32 z0)
-        (cg/c-let "fdy0" 'f32 z0) (cg/c-let "fdy1" 'f32 z0) (cg/c-let "fdy2" 'f32 z0) (cg/c-let "fdy3" 'f32 z0)
-        (cg/c-let "f1ms" 'f32 z0) (cg/c-let "f_dys" 'f32 z0) (cg/c-let "f_dh" 'f32 z0) (cg/c-let "f_dxdir" 'f32 z0)
-        (cg/c-let "f_dhg" 'f32 z0) (cg/c-let "f_s1" 'f32 z0) (cg/c-let "f_s2" 'f32 z0)
-        (cg/c-let "f_k1" 'f32 z0) (cg/c-let "f_nk2" 'f32 z0)
-        (cg/c-let "dyr" 'u64 d0) (cg/c-let "dxr" 'u64 d0))))
+    (gt/g "[
+Lfv0,fcfuU0
+Lfv1,fcfuU0
+Lfv2,fcfuU0
+Lfv3,fcfuU0
+Lfdy0,fcfuU0
+Lfdy1,fcfuU0
+Lfdy2,fcfuU0
+Lfdy3,fcfuU0
+Lf1ms,fcfuU0
+Lf_dys,fcfuU0
+Lf_dh,fcfuU0
+Lf_dxdir,fcfuU0
+Lf_dhg,fcfuU0
+Lf_s1,fcfuU0
+Lf_s2,fcfuU0
+Lf_k1,fcfuU0
+Lf_nk2,fcfuU0
+Ldyr,wW0
+Ldxr,wW0]"))
 
   ;; Constructs a single-pass register-resident BF16 SwishLN/RMSNorm backward-dX CabiKernel.
   (def mk-bwd-dx-fast-kernel ((width i64) (is-sm89 bool)) -> cg/CabiKernel
@@ -440,43 +449,35 @@
            (n-vecs (fx/ width (fx* tpr vec-elems)))
            (n-el (fx* n-vecs vec-elems))
            (name (cat "alien_swishln_bwd_dx_bf16_d" (str width) "_" (if is-sm89 "sm_89" "sm_80")))
-           (params (list (cg/cparam-ptr "dy") (cg/cparam-ptr "x_in") (cg/cparam-ptr "gamma")
-                         (cg/cparam-ptr "beta") (cg/cparam-ptr "mean") (cg/cparam-ptr "rstd")
-                         (cg/cparam-ptr "dx_out") (cg/cparam-ptr "dx_e5m2")
-                         (cg/cparam-ptr "row_scale") (cg/cparam-ptr "global_amax")
-                         (cg/cparam-scalar "M" 's64) (cg/cparam-scalar "fp8_inv_scale" 'f32)
-                         (cg/cparam-scalar "mode" 's32) (cg/cparam-scalar "wb_f32" 's32)))
-           (smem (list (cg/csmem-static "smem_red" 16 32) (cg/csmem-static "smem_amax" 16 32)))
-           (mode-u (cg/c-bitcast 'u32 's32 (cg/c-var 's32 "mode")))
+           (params (gt/g "[kdy,kx_in,kgamma,kbeta,kmean,krstd,kdx_out,kdx_e5m2,krow_scale,kglobal_amax,jM,Sjfp8_inv_scale,fjmode,sjwb_f32,s]"))
+           (smem (gt/g "[Ysmem_red,16,32Ysmem_amax,16,32]"))
            (body
-             (append
+             (gt/gn "[
+Rfxh,f%a
+Rftk,f%a
+LM_u,wcwS+SMvSM,KS0
+?==wwM_u,W0[
+.]_
+Ltid,uxt
+Lwid,u+uRutid,U5
+Llane,u+u&utid,U31
+Lp_gam,b=#wwgamma,W0
+Lp_bet,b=#wwbeta,W0
+Lp_mean,b=#wwmean,W0
+Lp_dx,b=#wwdx_out,W0
+Lp_fp8,b=#wwdx_e5m2,W0
+Lp_rsc,b=#wwrow_scale,W0
+Lp_gamax,b=#wwglobal_amax,W0
+Lp_gated,b=#u+u&cusvsmode,U1U0
+Lp_rms,b=#u+u&cusvsmode,U2U0
+Lp_wbf32,b=#svswb_f32,Ks0
+Lp_dyn,b=[fffp8_inv_scale,cfuU0*b*c*d
+&={wwrow,wM_u,%e%f]"
                (list
-                 (cg/c-reg-array "fxh" 'f32 n-el)
-                 (cg/c-reg-array "ftk" 'f32 n-el)
-                 (u/gir-nonneg-u64 "M_u" "M")
-                 (cg/c-if (cg/c-cmp 'eq 'u64 (u/u64-v "M_u") (u/u64-lit 0)) (list (cg/c-return)) nil)
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr (u/u32-v "tid") (u/u32-lit 5)))
-                 (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (u/u32-v "tid") (u/u32-lit 31)))
-                 (cg/c-let "p_gam" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "gamma") (u/u64-lit 0)))
-                 (cg/c-let "p_bet" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "beta") (u/u64-lit 0)))
-                 (cg/c-let "p_mean" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "mean") (u/u64-lit 0)))
-                 (cg/c-let "p_dx" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "dx_out") (u/u64-lit 0)))
-                 (cg/c-let "p_fp8" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "dx_e5m2") (u/u64-lit 0)))
-                 (cg/c-let "p_rsc" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "row_scale") (u/u64-lit 0)))
-                 (cg/c-let "p_gamax" 'bool (cg/c-cmp 'ne 'u64 (u/u64-v "global_amax") (u/u64-lit 0)))
-                 (cg/c-let "p_gated" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and mode-u (u/u32-lit 1)) (u/u32-lit 0)))
-                 (cg/c-let "p_rms" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and mode-u (u/u32-lit 2)) (u/u32-lit 0)))
-                 (cg/c-let "p_wbf32" 'bool (cg/c-cmp 'ne 's32 (cg/c-var 's32 "wb_f32") (cg/c-lit 's32 0)))
-                 (cg/c-let "p_dyn" 'bool (cg/c-cmp 'le 'f32 (u/f32-v "fp8_inv_scale") (u/f32-bits 0))))
-               (append
+                 n-el
                  (fast-scratch-decls)
-                 (append
-                   (bwd-fast-extra-decls)
-                   (append
-                     (row-col-init-stmts warp-per-row vec-elems)
-                     (list
-                       (cg/c-while (cg/c-cmp 'lt 'u64 (u/u64-v "row") (u/u64-v "M_u"))
-                         (bwd-fast-row-body width is-sm89 warp-per-row vec-elems tpr n-vecs n-el))
-                       (u/gir-cta-amax-tail warp-per-row))))))))
+                 (bwd-fast-extra-decls)
+                 (row-col-init-stmts warp-per-row vec-elems)
+                 (bwd-fast-row-body width is-sm89 warp-per-row vec-elems tpr n-vecs n-el)
+                 (u/gir-cta-amax-tail warp-per-row)))))
       (cg/make-cabikernel name params nil nil smem body))))

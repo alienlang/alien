@@ -6,68 +6,48 @@
 
 (module emit_plan_ops_hstu
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export push-pr-hstu-all! emit-pr-hstu-module)
 
   ;; Typed GIR shorthands.
   (def- vu ((n str)) -> any (cg/c-var 'u32 n))
-  (def- vs ((n str)) -> any (cg/c-var 's32 n))
   (def- v6 ((n str)) -> any (cg/c-var 's64 n))
   (def- vp ((n str)) -> any (cg/c-var 'u64 n))
   (def- vf ((n str)) -> any (cg/c-var 'f32 n))
   (def- vb ((n str)) -> any (cg/c-var 'bool n))
-  (def- lu ((v i64)) -> any (cg/c-lit 'u32 v))
-  (def- ls ((v i64)) -> any (cg/c-lit 's32 v))
-  (def- l6 ((v i64)) -> any (cg/c-lit 's64 v))
-  (def- lp ((v i64)) -> any (cg/c-lit 'u64 v))
-  (def- lf ((v f64)) -> any (cg/c-lit 'f32 v))
-  (def- au ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
-  (def- su ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
-  (def- mu ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
-  (def- a6 ((a any) (b any)) -> any (cg/c-binop 's64 'add a b))
-  (def- s6 ((a any) (b any)) -> any (cg/c-binop 's64 'sub a b))
-  (def- m6 ((a any) (b any)) -> any (cg/c-binop 's64 'mul a b))
-  (def- af ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
-  (def- mf ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
-  (def- bor ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-or a b))
-  (def- band ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-and a b))
 
   ;; Helper producing a 4-slot reg-array destination list for quad q (lanes 4q..4q+3).
   (def- ra-quad-slots ((nm str) (q i64)) -> (list any)
     (let ((b (fx* q 4)))
-      (list (cg/c-ra-slot nm b) (cg/c-ra-slot nm (fx+ b 1))
-            (cg/c-ra-slot nm (fx+ b 2)) (cg/c-ra-slot nm (fx+ b 3)))))
+      (gt/gn "[s%a%bs%a%cs%a%ds%a%e]" (list nm b (fx+ b 1) (fx+ b 2) (fx+ b 3)))))
 
   ;; Helper producing a 4-element reg-array value expression list for quad q.
   (def- ra-quad-vals ((nm str) (q i64)) -> (list any)
     (let ((b (fx* q 4)))
-      (list (cg/c-ra-get 'f32 nm b) (cg/c-ra-get 'f32 nm (fx+ b 1))
-            (cg/c-ra-get 'f32 nm (fx+ b 2)) (cg/c-ra-get 'f32 nm (fx+ b 3)))))
+      (gt/gn "[gf%a%bgf%a%cgf%a%dgf%a%e]" (list nm b (fx+ b 1) (fx+ b 2) (fx+ b 3)))))
 
   ;; Zeroes reg-array nm slots k..15.
   (def- stmts-zero16 ((nm str) (k i64)) -> (list any)
     (if (fx>= k 16)
       nil
-      (cons (cg/c-ra-set nm 'f32 k (lf 0.0)) (stmts-zero16 nm (fx+ k 1)))))
+      (gt/g3 "[
+r%af%bF$0,*c]" nm k (stmts-zero16 nm (fx+ k 1)))))
 
   ;; Loads or stores 16 f32s between reg-array nm and shared memory starting at addr-e strided by v4_st.
   (def- stmts-smem16-go ((is-st bool) (nm str) (q i64)) -> (list any)
     (if (fx>= q 4)
       nil
       (let* ((op (if is-st
-                   (cg/c-stv 'shared 'f32 4 (vu "sm_p") (ra-quad-vals nm q))
-                   (cg/c-ldv 'shared 'f32 4 (ra-quad-slots nm q) (vu "sm_p"))))
+                   (gt/g1 "Z@f4usm_p,%a" (ra-quad-vals nm q))
+                   (gt/g1 "V@f4%ausm_p," (ra-quad-slots nm q))))
              (nxt (stmts-smem16-go is-st nm (fx+ q 1))))
         (if (fx= q 0)
           (cons op nxt)
-          (cons (cg/c-set "sm_p" 'u32 (au (vu "sm_p") (vu "v4_st"))) (cons op nxt))))))
+          (gt/g2 "[
+Ssm_p,u+u+usm_p,uv4_st,%a*b]" op nxt)))))
 
   (def- stmts-smem16 ((is-st bool) (addr-e any) (nm str)) -> (list any)
     (cons (cg/c-set "sm_p" 'u32 addr-e) (stmts-smem16-go is-st nm 0)))
-
-  ;; Computes global byte pointer base + ((seq_s + tok) * hd_stride + head_off) << sh-e.
-  (def- tok-ptr ((base-e any) (tok-e any) (sh-e any)) -> any
-    (let ((elem (cg/c-mad 's64 (a6 (v6 "seq_s") tok-e) (v6 "hd_st") (v6 "hd_off"))))
-      (cg/c-ptr-add base-e (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 elem) sh-e))))
 
   ;; Builds 4 scalar element loads for quad q (f32 or bf16).
   (def- stmts-load-quad-scal ((is-bf16 bool) (dst str) (q i64) (j i64)) -> (list any)
@@ -76,13 +56,19 @@
       (let* ((b (fx+ (fx* q 4) j))
              (cv (vu (cat "c" (str q))))
              (off (fx* j (if is-bf16 2 4)))
-             (ptr (if (fx= off 0) (vp "gp") (cg/c-ptr-add (vp "gp") (lp off))))
+             (ptr (if (fx= off 0) (vp "gp") (gt/g1 "Pwgp,W%a" off)))
              (val (if is-bf16
-                    (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global ptr))
+                    (gt/g1 "eDhg%a" ptr)
                     (cg/c-ld 'f32 'global ptr))))
-        (cons (cg/c-if (cg/c-cmp 'lt 'u32 (if (fx= j 0) cv (au cv (lu j))) (vu "Du"))
-                (list (cg/c-ra-set dst 'f32 b val)) nil)
-              (stmts-load-quad-scal is-bf16 dst q (fx+ j 1))))))
+        (gt/gn "[
+?={u%auDu,[
+r%bf%c%d]_*e]"
+          (list
+            (if (fx= j 0) cv (gt/g2 "+u+%aU%b" cv j))
+            dst
+            b
+            val
+            (stmts-load-quad-scal is-bf16 dst q (fx+ j 1)))))))
 
   ;; Builds vectorized or scalar 16-element global load loop over quads q..3.
   (def- stmts-load-quads ((is-bf16 bool) (is-vec bool) (base-e any) (dst str) (q i64)) -> (list any)
@@ -91,39 +77,40 @@
       (let* ((cv (vu (cat "c" (str q))))
              (pv (vb (cat "pc" (str q))))
              (eb (if is-bf16 2 4))
-             (ptr (cg/c-ptr-add base-e (cg/c-mul-wide 'u64 'u32 cv (lu eb))))
+             (ptr (gt/g3 "P%amwu%bU%c" base-e cv eb))
              (step
                (cond
                  ((and is-vec (not is-bf16))
-                  (list (cg/c-if pv (list (cg/c-ldv 'global 'f32 4 (ra-quad-slots dst q) ptr)) nil)))
+                  (gt/g3 "[
+?%a[
+Vgf4%b%c]_]" pv (ra-quad-slots dst q) ptr))
                  (is-vec
                   (let ((b (fx* q 4)))
-                    (list (cg/c-if pv
-                            (list (cg/c-ldv 'global 'u32 2 (list "bf_u0" "bf_u1") ptr)
-                                  (cg/c-ra-set dst 'f32 b (cg/c-bf16x2-lo-f32 (vu "bf_u0")))
-                                  (cg/c-ra-set dst 'f32 (fx+ b 1) (cg/c-bf16x2-hi-f32 (vu "bf_u0")))
-                                  (cg/c-ra-set dst 'f32 (fx+ b 2) (cg/c-bf16x2-lo-f32 (vu "bf_u1")))
-                                  (cg/c-ra-set dst 'f32 (fx+ b 3) (cg/c-bf16x2-hi-f32 (vu "bf_u1"))))
-                            nil))))
+                    (gt/gn "[
+?%a[
+Vgu2['bf_u0,'bf_u1,]%b
+r%cf%dnubf_u0,
+r%cf%eoubf_u0,
+r%cf%fnubf_u1,
+r%cf%goubf_u1,]_]" (list pv ptr dst b (fx+ b 1) (fx+ b 2) (fx+ b 3)))))
                  (t
                   (cons (cg/c-set "gp" 'u64 ptr) (stmts-load-quad-scal is-bf16 dst q 0))))))
         (append step (stmts-load-quads is-bf16 is-vec base-e dst (fx+ q 1))))))
 
   ;; Complete 16-element global load (zero init + f32/bf16 vec/scalar paths).
   (def- stmts-load16 ((pred-e any) (base-e any) (dst str)) -> (list any)
-    (append
-      (stmts-zero16 dst 0)
+    (gt/gn "[*a
+?%b[
+?bis_bf16,[
+?bd_al4,%c%d][
+?bd_al4,%e%f]]_]"
       (list
-        (cg/c-if pred-e
-          (list
-            (cg/c-if (vb "is_bf16")
-              (list (cg/c-if (vb "d_al4")
-                      (stmts-load-quads t t base-e dst 0)
-                      (stmts-load-quads t nil base-e dst 0)))
-              (list (cg/c-if (vb "d_al4")
-                      (stmts-load-quads nil t base-e dst 0)
-                      (stmts-load-quads nil nil base-e dst 0)))))
-          nil))))
+        (stmts-zero16 dst 0)
+        pred-e
+        (stmts-load-quads t t base-e dst 0)
+        (stmts-load-quads t nil base-e dst 0)
+        (stmts-load-quads nil t base-e dst 0)
+        (stmts-load-quads nil nil base-e dst 0))))
 
   ;; Builds 4 scalar element stores for quad q (f32 or bf16).
   (def- stmts-store-quad-scal ((is-bf16 bool) (src str) (q i64) (j i64)) -> (list any)
@@ -132,12 +119,15 @@
       (let* ((b (fx+ (fx* q 4) j))
              (cv (vu (cat "c" (str q))))
              (off (fx* j (if is-bf16 2 4)))
-             (ptr (if (fx= off 0) (vp "gp") (cg/c-ptr-add (vp "gp") (lp off))))
+             (ptr (if (fx= off 0) (vp "gp") (gt/g1 "Pwgp,W%a" off)))
              (st (if is-bf16
-                   (cg/c-st 'global 'u16 ptr (cg/c-f32-to-bf16 (cg/c-ra-get 'f32 src b)))
-                   (cg/c-st 'global 'f32 ptr (cg/c-ra-get 'f32 src b)))))
-        (cons (cg/c-if (cg/c-cmp 'lt 'u32 (if (fx= j 0) cv (au cv (lu j))) (vu "Du")) (list st) nil)
-              (stmts-store-quad-scal is-bf16 src q (fx+ j 1))))))
+                   (gt/g3 "Tgh%aEgf%b%c" ptr src b)
+                   (gt/g3 "Tgf%agf%b%c" ptr src b))))
+        (gt/g3 "[
+?={u%auDu,[%b]_*c]"
+          (if (fx= j 0) cv (gt/g2 "+u+%aU%b" cv j))
+          st
+          (stmts-store-quad-scal is-bf16 src q (fx+ j 1))))))
 
   ;; Builds vectorized or scalar 16-element global store loop over quads q..3.
   (def- stmts-store-quads ((is-bf16 bool) (is-vec bool) (base-e any) (src str) (q i64)) -> (list any)
@@ -146,562 +136,441 @@
       (let* ((cv (vu (cat "c" (str q))))
              (pv (vb (cat "pc" (str q))))
              (eb (if is-bf16 2 4))
-             (ptr (cg/c-ptr-add base-e (cg/c-mul-wide 'u64 'u32 cv (lu eb))))
+             (ptr (gt/g3 "P%amwu%bU%c" base-e cv eb))
              (step
                (cond
                  ((and is-vec (not is-bf16))
-                  (list (cg/c-if pv (list (cg/c-stv 'global 'f32 4 ptr (ra-quad-vals src q))) nil)))
+                  (gt/g3 "[
+?%a[
+Zgf4%b%c]_]" pv ptr (ra-quad-vals src q)))
                  (is-vec
                   (let ((b (fx* q 4)))
-                    (list (cg/c-if pv
-                            (list (cg/c-stv 'global 'u32 2 ptr
-                                    (list (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src b) (cg/c-ra-get 'f32 src (fx+ b 1)))
-                                          (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ b 2)) (cg/c-ra-get 'f32 src (fx+ b 3))))))
-                            nil))))
+                    (gt/gn "[
+?%a[
+Zgu2%b[Hgf%c%dgf%c%eHgf%c%fgf%c%g]]_]" (list pv ptr src b (fx+ b 1) (fx+ b 2) (fx+ b 3)))))
                  (t
                   (cons (cg/c-set "gp" 'u64 ptr) (stmts-store-quad-scal is-bf16 src q 0))))))
         (append step (stmts-store-quads is-bf16 is-vec base-e src (fx+ q 1))))))
 
   ;; Stores 16 elements of src reg-array to base-e (f32 or bf16) when row is valid.
   (def- stmts-store16 ((is-bf16 bool) (base-e any) (src str)) -> (list any)
-    (list
-      (cg/c-if (vb "row_ok")
-        (list (cg/c-if (vb "d_al4")
-                (stmts-store-quads is-bf16 t base-e src 0)
-                (stmts-store-quads is-bf16 nil base-e src 0)))
-        nil)))
+    (gt/g2 "[
+?brow_ok,[
+?bd_al4,%a%b]_]"
+      (stmts-store-quads is-bf16 t base-e src 0)
+      (stmts-store-quads is-bf16 nil base-e src 0)))
 
   ;; 2-way pipelined 16-element dot product of lhs and rhs reg-arrays into acc-var.
   (def- stmts-dot16-go ((acc str) (tmp str) (lhs str) (rhs str) (k i64)) -> (list any)
     (if (fx>= k 8)
-      (list (cg/c-set acc 'f32 (af (vf acc) (vf tmp))))
+      (gt/g2 "[
+S%af+f+f%af%b]" acc tmp)
       (let ((e (fx* k 2)) (o (fx+ (fx* k 2) 1)))
-        (cons (cg/c-set acc 'f32 (cg/c-fma 'f32 (cg/c-ra-get 'f32 lhs e) (cg/c-ra-get 'f32 rhs e) (vf acc)))
-              (cons (cg/c-set tmp 'f32 (cg/c-fma 'f32 (cg/c-ra-get 'f32 lhs o) (cg/c-ra-get 'f32 rhs o) (vf tmp)))
-                    (stmts-dot16-go acc tmp lhs rhs (fx+ k 1)))))))
+        (gt/gn "[
+S%afafgf%b%cgf%d%cf%a
+S%efafgf%b%fgf%d%ff%e*g]" (list acc lhs e rhs tmp o (stmts-dot16-go acc tmp lhs rhs (fx+ k 1)))))))
 
   (def- stmts-dot16 ((acc str) (tmp str) (lhs str) (rhs str)) -> (list any)
-    (cons (cg/c-set acc 'f32 (mf (cg/c-ra-get 'f32 lhs 0) (cg/c-ra-get 'f32 rhs 0)))
-          (cons (cg/c-set tmp 'f32 (mf (cg/c-ra-get 'f32 lhs 1) (cg/c-ra-get 'f32 rhs 1)))
-                (stmts-dot16-go acc tmp lhs rhs 1))))
+    (gt/gn "[
+S%af+f.gf%b0gf%c0
+S%df+f.gf%b1gf%c1*e]" (list acc lhs rhs tmp (stmts-dot16-go acc tmp lhs rhs 1))))
 
   ;; 16-lane FMA: dst[k] += sc * src[k].
   (def- stmts-fma16 ((dst str) (sc any) (src str) (k i64)) -> (list any)
     (if (fx>= k 16)
       nil
-      (cons (cg/c-ra-set dst 'f32 k (cg/c-fma 'f32 sc (cg/c-ra-get 'f32 src k) (cg/c-ra-get 'f32 dst k)))
-            (stmts-fma16 dst sc src (fx+ k 1)))))
+      (gt/gn "[
+r%af%baf%cgf%d%bgf%a%b*e]" (list dst k sc src (stmts-fma16 dst sc src (fx+ k 1))))))
 
   ;; 16-lane elementwise add: dst[k] += ra_t[k].
   (def- stmts-add16 ((dst str) (k i64)) -> (list any)
     (if (fx>= k 16)
       nil
-      (cons (cg/c-ra-set dst 'f32 k (af (cg/c-ra-get 'f32 dst k) (cg/c-ra-get 'f32 "ra_t" k)))
-            (stmts-add16 dst (fx+ k 1)))))
+      (gt/g3 "[
+r%af%b+f+gf%a%bgfra_t,%b*c]" dst k (stmts-add16 dst (fx+ k 1)))))
 
   ;; Loads a single s32/s64 offset from off[idx] into dst as s64.
   (def- stmts-load-off ((idx-e any) (dst str)) -> (list any)
-    (list
-      (cg/c-let dst 's64 (l6 0))
-      (cg/c-if (vb "is_off64")
-        (list (cg/c-set dst 's64
-                (cg/c-ld 's64 'global (cg/c-ptr-add (vp "off") (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 idx-e) (lu 3))))))
-        (list (cg/c-set dst 's64
-                (cg/c-cast 's64 's32
-                  (cg/c-ld 's32 'global (cg/c-ptr-add (vp "off") (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 idx-e) (lu 2))))))))))
+    (gt/g2 "[
+L%aSKS0
+?bis_off64,[
+S%aSDSgPwoff,+wLCwS%bU3][
+S%aSCSsDsgPwoff,+wLCwS%bU2]]" dst idx-e))
 
   ;; Conditional warp-group butterfly sum reduction of one or two f32 vars for group width G = 1<<lgG.
   (def- stmts-grp-bfly ((v0 str) (v1 str) (k i64)) -> (list any)
     (if (fx>= k 4)
       nil
       (let* ((w (fxshl 1 k))
-             (s0 (cg/c-set v0 'f32 (af (vf v0) (cg/c-shfl 'f32 'bfly (vf v0) (lu w) (lu 31) (lu 4294967295)))))
+             (s0 (gt/g2 "S%af+f+f%aqfFf%aU%bU31U4294967295" v0 w))
              (body (if (fx= (len v1) 0)
                      (list s0)
-                     (list s0 (cg/c-set v1 'f32 (af (vf v1) (cg/c-shfl 'f32 'bfly (vf v1) (lu w) (lu 31) (lu 4294967295))))))))
-        (cons (cg/c-if (cg/c-cmp 'ge 's32 (vs "lgG") (ls (fx+ k 1))) body nil)
-              (stmts-grp-bfly v0 v1 (fx+ k 1))))))
+                     (gt/g3 "[%a
+S%bf+f+f%bqfFf%bU%cU31U4294967295]" s0 v1 w))))
+        (gt/g3 "[
+?=]svslgG,Ks%a%b_*c]" (fx+ k 1) body (stmts-grp-bfly v0 v1 (fx+ k 1))))))
 
   ;; Computes exact SiLU(f4) into f6 and optionally SiLU'(f4) into f8 with +-87 clamping and NaN propagation.
   (def- stmts-silu-eval ((with-grad bool)) -> (list any)
-    (let* ((log2e (cg/c-bitcast 'f32 'u32 (lu 1069066811)))
-           (clamp-hi (cg/c-bitcast 'f32 'u32 (lu 1118699520)))
-           (clamp-lo (cg/c-bitcast 'f32 'u32 (lu 3266183168)))
-           (e-neg (cg/c-math 'ex2-ftz (mf (cg/c-unop 'f32 'neg (cg/c-unop 'f32 'abs (vf "f4"))) log2e))))
-      (append
+    (let* ((e-neg (gt/g "ME+f.!fn!faff4,cfuU1069066811")))
+      (gt/gn "[
+Lea,f%a
+Linv1,fM2+f+fea,F$1,
+Leb,f+f.fea,finv1,
+Lge0,b=]fff4,F$0,
+Lsig,fXfbge0,finv1,feb,
+Sf6,f+f.ff4,fsig,*b
+?=}fff4,cfuU1118699520[
+Sf6,fff4,*c]_
+?={fff4,cfuU3266183168[
+Sf6,fF$0,*d]_
+?#Jfff4,ff4,[
+Sf6,fff4,*e]_]"
         (list
-          (cg/c-let "ea" 'f32 e-neg)
-          (cg/c-let "inv1" 'f32 (cg/c-math 'rcp-ftz (af (vf "ea") (lf 1.0))))
-          (cg/c-let "eb" 'f32 (mf (vf "ea") (vf "inv1")))
-          (cg/c-let "ge0" 'bool (cg/c-cmp 'ge 'f32 (vf "f4") (lf 0.0)))
-          (cg/c-let "sig" 'f32 (cg/c-select 'f32 (vb "ge0") (vf "inv1") (vf "eb")))
-          (cg/c-set "f6" 'f32 (mf (vf "f4") (vf "sig"))))
-        (if with-grad
-          (list
-            (cg/c-let "oms" 'f32 (cg/c-select 'f32 (vb "ge0") (vf "eb") (vf "inv1")))
-            (cg/c-set "f8" 'f32 (mf (vf "sig") (cg/c-fma 'f32 (vf "f4") (vf "oms") (lf 1.0)))))
-          nil)
-        (list
-          (cg/c-if (cg/c-cmp 'gt 'f32 (vf "f4") clamp-hi)
-            (append (list (cg/c-set "f6" 'f32 (vf "f4"))) (if with-grad (list (cg/c-set "f8" 'f32 (lf 1.0))) nil))
+          e-neg
+          (if with-grad
+            (gt/g "[
+Loms,fXfbge0,feb,finv1,
+Sf8,f+f.fsig,afff4,foms,F$1,]")
             nil)
-          (cg/c-if (cg/c-cmp 'lt 'f32 (vf "f4") clamp-lo)
-            (append (list (cg/c-set "f6" 'f32 (lf 0.0))) (if with-grad (list (cg/c-set "f8" 'f32 (lf 0.0))) nil))
-            nil)
-          (cg/c-if (cg/c-cmp-u 'neu 'f32 (vf "f4") (vf "f4"))
-            (append (list (cg/c-set "f6" 'f32 (vf "f4"))) (if with-grad (list (cg/c-set "f8" 'f32 (vf "f4"))) nil))
-            nil)))))
-
-  ;; Rounds f32 var nm through BF16 when is_bf16 is true.
-  (def- stmts-round-bf16 ((nm str)) -> (list any)
-    (list (cg/c-if (vb "is_bf16") (list (cg/c-set nm 'f32 (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 (vf nm))))) nil)))
+          (if with-grad (gt/g "[
+Sf8,fF$1,]") nil)
+          (if with-grad (gt/g "[
+Sf8,fF$0,]") nil)
+          (if with-grad (gt/g "[
+Sf8,fff4,]") nil)))))
 
   ;; Shared 23-parameter C-ABI list for all 3 HSTU kernels.
   (def- hstu-params () -> (list any)
-    (list (cg/cparam-ptr "q") (cg/cparam-ptr "k") (cg/cparam-ptr "v") (cg/cparam-ptr "off")
-          (cg/cparam-ptr "bias") (cg/cparam-ptr "out") (cg/cparam-ptr "do") (cg/cparam-ptr "dbias")
-          (cg/cparam-scalar "totL" 's64)
-          (cg/cparam-scalar "H" 's32) (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "maxS" 's32)
-          (cg/cparam-scalar "bmode" 's32) (cg/cparam-scalar "biasH" 's32)
-          (cg/cparam-scalar "dBb" 's32) (cg/cparam-scalar "dHb" 's32)
-          (cg/cparam-scalar "norm" 's32) (cg/cparam-scalar "causal" 's32)
-          (cg/cparam-scalar "bf16" 's32) (cg/cparam-scalar "off64" 's32)
-          (cg/cparam-scalar "lgG" 's32) (cg/cparam-scalar "smdb" 's32)
-          (cg/cparam-scalar "scale" 'f32)))
+    (gt/g "[kq,kk,kv,koff,kbias,kout,kdo,kdbias,jtotL,SjH,sjD,sjmaxS,sjbmode,sjbiasH,sjdBb,sjdHb,sjnorm,sjcausal,sjbf16,sjoff64,sjlgG,sjsmdb,sjscale,f]"))
 
   ;; Shared bias pointer setup (using 64-bit mul.wide.u32 + add.u64 for dense bias b*H+h).
   (def- hstu-bias-setup () -> (list any)
-    (list
-      (cg/c-let "bias_p" 'u64 (lp 0))
-      (cg/c-let "dbias_p" 'u64 (lp 0))
-      (cg/c-let "ms64" 's64 (cg/c-cast 's64 's32 (vs "maxS")))
-      (cg/c-if (cg/c-cmp 'eq 's32 (vs "bmode") (ls 1))
-        (list
-          (cg/c-let "bh1" 's64
-            (cg/c-cast 's64 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 's32 (vs "biasH") (ls 1)) (lu 0) (vu "head"))))
-          (cg/c-let "bstr1" 's64 (s6 (cg/c-binop 's64 'shl (v6 "ms64") (lu 1)) (l6 1)))
-          (cg/c-let "bo1" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (m6 (v6 "bh1") (v6 "bstr1"))) (lu 2)))
-          (cg/c-set "bias_p" 'u64 (cg/c-ptr-add (vp "bias") (vp "bo1")))
-          (cg/c-set "dbias_p" 'u64 (cg/c-ptr-add (vp "dbias") (vp "bo1"))))
-        (list
-          (cg/c-if (cg/c-cmp 'eq 's32 (vs "bmode") (ls 2))
-            (list
-              (cg/c-let "p_dh" 'bool (cg/c-cmp 'ne 's32 (vs "dHb") (ls 0)))
-              (cg/c-let "p_db" 'bool (cg/c-cmp 'ne 's32 (vs "dBb") (ls 0)))
-              (cg/c-let "hmul" 'u32 (cg/c-select 'u32 (vb "p_dh") (cg/c-bitcast 'u32 's32 (vs "H")) (lu 1)))
-              (cg/c-let "hidx" 'u32 (cg/c-select 'u32 (vb "p_dh") (vu "head") (lu 0)))
-              (cg/c-let "bidx" 'u32 (cg/c-select 'u32 (vb "p_db") (vu "batch") (lu 0)))
-              (cg/c-let "bh2" 'u64
-                (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (vu "bidx") (vu "hmul"))
-                            (cg/c-cast 'u64 'u32 (vu "hidx"))))
-              (cg/c-let "ms2" 's64 (m6 (v6 "ms64") (v6 "ms64")))
-              (cg/c-let "bo2" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (m6 (cg/c-cast 's64 'u64 (vp "bh2")) (v6 "ms2"))) (lu 2)))
-              (cg/c-set "bias_p" 'u64 (cg/c-ptr-add (vp "bias") (vp "bo2")))
-              (cg/c-set "dbias_p" 'u64 (cg/c-ptr-add (vp "dbias") (vp "bo2"))))
-            nil)))))
+    (gt/g "[
+Lbias_p,wW0
+Ldbias_p,wW0
+Lms64,SCSsvsmaxS,
+?==svsbmode,Ks1[
+Lbh1,SCSuXu==svsbiasH,Ks1U0uhead,
+Lbstr1,S+S-+SLvSms64,U1KS1
+Lbo1,w+wLCwS+S.vSbh1,vSbstr1,U2
+Sbias_p,wPwbias,wbo1,
+Sdbias_p,wPwdbias,wbo1,][
+?==svsbmode,Ks2[
+Lp_dh,b=#svsdHb,Ks0
+Lp_db,b=#svsdBb,Ks0
+Lhmul,uXubp_dh,cusvsH,U1
+Lhidx,uXubp_dh,uhead,U0
+Lbidx,uXubp_db,ubatch,U0
+Lbh2,w+w+mwuubidx,uhmul,Cwuuhidx,
+Lms2,S+S.vSms64,vSms64,
+Lbo2,w+wLCwS+S.CSwwbh2,vSms2,U2
+Sbias_p,wPwbias,wbo2,
+Sdbias_p,wPwdbias,wbo2,]_]]"))
 
   ;; Shared HSTU kernel prologue (reg-arrays, warp geometry, offsets, norm, bias, smem layout).
   (def- hstu-prolog ((two-acc bool)) -> (list any)
-    (append
-      (list
-        (cg/c-reg-array "ra_a" 'f32 16)
-        (cg/c-reg-array "ra_b" 'f32 16)
-        (cg/c-reg-array "ra_c" 'f32 16)
-        (cg/c-reg-array "ra_t" 'f32 16))
+    (gt/g4 "[
+Rra_a,f16
+Rra_b,f16
+Rra_c,f16
+Rra_t,f16*a
+Lsm_p,uU0
+Lgp,wW0
+Lbf_u0,uU0
+Lbf_u1,uU0
+Lf4,fF$0,
+Lf5,fF$0,
+Lf6,fF$0,
+Lf7,fF$0,
+Lf8,fF$0,
+Ltid,uxt
+Lhead,uxY
+Lbatch,uxZ
+Lntid,uxW
+LDu,ucusvsD,
+Llgg_u,ucusvslgG,
+LG,u+uLU1ulgg_u,
+Lglane,u+u&utid,+u-uG,U1
+LlgR,uXu==svslgG,Ks4U4U5
+LR,u+uLU1ulgR,
+Lrow_l,u+u&+uRutid,ulgg_u,+u-uR,U1
+Lsh_sp,u+u+ulgg_u,ulgR,
+Lsp_id,u+uRutid,ush_sp,
+Ln_sp,u+uRuntid,ush_sp,
+Lis_sp0,b==uusp_id,U0
+Lhas_sp,b=}uun_sp,U1
+Lis_bf16,b=#svsbf16,Ks0
+Lis_off64,b=#svsoff64,Ks0
+Lis_causal,b=#svscausal,Ks0
+Ld_al4,b==u+u&uDu,U3U0
+Lb64,SCSuubatch,*b*c
+Lseq_len,S+S-vSseq_e,vSseq_s,
+?+bo+bo={SvSseq_s,KS0+bo={SvSseq_e,vSseq_s,=}SvSseq_e,vStotL,+b&=}SvSseq_len,CSsvsmaxS,=#svsbmode,Ks0[
+.]_
+Lhd_st,SmSsvsH,vsD,
+Lel_sh,uXubis_bf16,U1U2
+Linv_n,fF$1,
+?==svsnorm,Ks0[
+Sinv_n,fXf=}svsmaxS,Ks0+f/F$1,CfsvsmaxS,F$0,][
+?==svsnorm,Ks1[
+Sinv_n,fXf=}SvSseq_len,KS0+f/F$1,CfSvSseq_len,F$0,]_]*d
+Lc0,u+uLuglane,U2
+Lg4,u+uLuG,U2
+Lc1,u+u+uc0,ug4,
+Lc2,u+u+uc1,ug4,
+Lc3,u+u+uc2,ug4,
+Lpc0,b={uuc0,uDu,
+Lpc1,b={uuc1,uDu,
+Lpc2,b={uuc2,uDu,
+Lpc3,b={uuc3,uDu,
+Lhd_off,SmSscsuuhead,vsD,
+Lsm_a,uzsmem_pr,
+Lrow_b,u+uLuG,U6
+Llane_b,u+uLuglane,U4
+Lv4_st,u+uLuG,U4
+Lsp_blk,u+u.uR,urow_b,
+Lsm_b,u+u+usm_a,usp_blk,
+Lmy_off,uAuurow_l,urow_b,ulane_b,
+Lsm_rb,u+u+usm_a,+uLusp_blk,U1
+Lmy_red,u+u+usm_rb,+u++u.usp_id,usp_blk,umy_off,
+LR64,SCSuuR,
+Lqt,SCSwmwuxxuR,
+Lqstep,SCSwmwuxVuR,]"
       (if two-acc (list (cg/c-reg-array "ra_y" 'f32 16)) nil)
-      (list
-        (cg/c-let "sm_p" 'u32 (lu 0))
-        (cg/c-let "gp" 'u64 (lp 0))
-        (cg/c-let "bf_u0" 'u32 (lu 0))
-        (cg/c-let "bf_u1" 'u32 (lu 0))
-        (cg/c-let "f4" 'f32 (lf 0.0))
-        (cg/c-let "f5" 'f32 (lf 0.0))
-        (cg/c-let "f6" 'f32 (lf 0.0))
-        (cg/c-let "f7" 'f32 (lf 0.0))
-        (cg/c-let "f8" 'f32 (lf 0.0))
-        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "head" 'u32 (cg/c-coord 'bid-y))
-        (cg/c-let "batch" 'u32 (cg/c-coord 'bid-z))
-        (cg/c-let "ntid" 'u32 (cg/c-coord 'bdim-x))
-        (cg/c-let "Du" 'u32 (cg/c-bitcast 'u32 's32 (vs "D")))
-        (cg/c-let "lgg_u" 'u32 (cg/c-bitcast 'u32 's32 (vs "lgG")))
-        (cg/c-let "G" 'u32 (cg/c-binop 'u32 'shl (lu 1) (vu "lgg_u")))
-        (cg/c-let "glane" 'u32 (cg/c-binop 'u32 'bit-and (vu "tid") (su (vu "G") (lu 1))))
-        (cg/c-let "lgR" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 's32 (vs "lgG") (ls 4)) (lu 4) (lu 5)))
-        (cg/c-let "R" 'u32 (cg/c-binop 'u32 'shl (lu 1) (vu "lgR")))
-        (cg/c-let "row_l" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr (vu "tid") (vu "lgg_u")) (su (vu "R") (lu 1))))
-        (cg/c-let "sh_sp" 'u32 (au (vu "lgg_u") (vu "lgR")))
-        (cg/c-let "sp_id" 'u32 (cg/c-binop 'u32 'shr (vu "tid") (vu "sh_sp")))
-        (cg/c-let "n_sp" 'u32 (cg/c-binop 'u32 'shr (vu "ntid") (vu "sh_sp")))
-        (cg/c-let "is_sp0" 'bool (cg/c-cmp 'eq 'u32 (vu "sp_id") (lu 0)))
-        (cg/c-let "has_sp" 'bool (cg/c-cmp 'gt 'u32 (vu "n_sp") (lu 1)))
-        (cg/c-let "is_bf16" 'bool (cg/c-cmp 'ne 's32 (vs "bf16") (ls 0)))
-        (cg/c-let "is_off64" 'bool (cg/c-cmp 'ne 's32 (vs "off64") (ls 0)))
-        (cg/c-let "is_causal" 'bool (cg/c-cmp 'ne 's32 (vs "causal") (ls 0)))
-        (cg/c-let "d_al4" 'bool (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (vu "Du") (lu 3)) (lu 0)))
-        (cg/c-let "b64" 's64 (cg/c-cast 's64 'u32 (vu "batch"))))
       (stmts-load-off (v6 "b64") "seq_s")
-      (stmts-load-off (a6 (v6 "b64") (l6 1)) "seq_e")
-      (list
-        (cg/c-let "seq_len" 's64 (s6 (v6 "seq_e") (v6 "seq_s")))
-        (cg/c-if (bor (bor (cg/c-cmp 'lt 's64 (v6 "seq_s") (l6 0))
-                           (bor (cg/c-cmp 'lt 's64 (v6 "seq_e") (v6 "seq_s"))
-                                (cg/c-cmp 'gt 's64 (v6 "seq_e") (v6 "totL"))))
-                      (band (cg/c-cmp 'gt 's64 (v6 "seq_len") (cg/c-cast 's64 's32 (vs "maxS")))
-                            (cg/c-cmp 'ne 's32 (vs "bmode") (ls 0))))
-          (list (cg/c-return)) nil)
-        (cg/c-let "hd_st" 's64 (cg/c-mul-wide 's64 's32 (vs "H") (vs "D")))
-        (cg/c-let "el_sh" 'u32 (cg/c-select 'u32 (vb "is_bf16") (lu 1) (lu 2)))
-        (cg/c-let "inv_n" 'f32 (lf 1.0))
-        (cg/c-if (cg/c-cmp 'eq 's32 (vs "norm") (ls 0))
-          (list (cg/c-set "inv_n" 'f32
-                  (cg/c-select 'f32 (cg/c-cmp 'gt 's32 (vs "maxS") (ls 0))
-                    (cg/c-binop 'f32 'div (lf 1.0) (cg/c-cast 'f32 's32 (vs "maxS"))) (lf 0.0))))
-          (list (cg/c-if (cg/c-cmp 'eq 's32 (vs "norm") (ls 1))
-                  (list (cg/c-set "inv_n" 'f32
-                          (cg/c-select 'f32 (cg/c-cmp 'gt 's64 (v6 "seq_len") (l6 0))
-                            (cg/c-binop 'f32 'div (lf 1.0) (cg/c-cast 'f32 's64 (v6 "seq_len"))) (lf 0.0))))
-                  nil))))
-      (hstu-bias-setup)
-      (list
-        (cg/c-let "c0" 'u32 (cg/c-binop 'u32 'shl (vu "glane") (lu 2)))
-        (cg/c-let "g4" 'u32 (cg/c-binop 'u32 'shl (vu "G") (lu 2)))
-        (cg/c-let "c1" 'u32 (au (vu "c0") (vu "g4")))
-        (cg/c-let "c2" 'u32 (au (vu "c1") (vu "g4")))
-        (cg/c-let "c3" 'u32 (au (vu "c2") (vu "g4")))
-        (cg/c-let "pc0" 'bool (cg/c-cmp 'lt 'u32 (vu "c0") (vu "Du")))
-        (cg/c-let "pc1" 'bool (cg/c-cmp 'lt 'u32 (vu "c1") (vu "Du")))
-        (cg/c-let "pc2" 'bool (cg/c-cmp 'lt 'u32 (vu "c2") (vu "Du")))
-        (cg/c-let "pc3" 'bool (cg/c-cmp 'lt 'u32 (vu "c3") (vu "Du")))
-        (cg/c-let "hd_off" 's64 (cg/c-mul-wide 's64 's32 (cg/c-bitcast 's32 'u32 (vu "head")) (vs "D")))
-        (cg/c-let "sm_a" 'u32 (cg/c-smem-base "smem_pr"))
-        (cg/c-let "row_b" 'u32 (cg/c-binop 'u32 'shl (vu "G") (lu 6)))
-        (cg/c-let "lane_b" 'u32 (cg/c-binop 'u32 'shl (vu "glane") (lu 4)))
-        (cg/c-let "v4_st" 'u32 (cg/c-binop 'u32 'shl (vu "G") (lu 4)))
-        (cg/c-let "sp_blk" 'u32 (mu (vu "R") (vu "row_b")))
-        (cg/c-let "sm_b" 'u32 (au (vu "sm_a") (vu "sp_blk")))
-        (cg/c-let "my_off" 'u32 (cg/c-mad 'u32 (vu "row_l") (vu "row_b") (vu "lane_b")))
-        (cg/c-let "sm_rb" 'u32 (au (vu "sm_a") (cg/c-binop 'u32 'shl (vu "sp_blk") (lu 1))))
-        (cg/c-let "my_red" 'u32 (au (vu "sm_rb") (au (mu (vu "sp_id") (vu "sp_blk")) (vu "my_off"))))
-        (cg/c-let "R64" 's64 (cg/c-cast 's64 'u32 (vu "R")))
-        (cg/c-let "qt" 's64 (cg/c-cast 's64 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (vu "R"))))
-        (cg/c-let "qstep" 's64 (cg/c-cast 's64 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (vu "R")))))))
+      (stmts-load-off (gt/g "+S+vSb64,KS1") "seq_e")
+      (hstu-bias-setup)))
 
   ;; Stages one tile from global ptr-e into smem-base-e by split-0 threads.
   (def- stmts-stage-tile ((ptr-e any) (smem-base-e any)) -> (list any)
-    (list
-      (cg/c-if (vb "is_sp0")
-        (append
-          (list (cg/c-let "st_ptr" 'u64 (tok-ptr ptr-e (v6 "kt_tok") (vu "el_sh"))))
-          (stmts-load16 (vb "kt_ok") (vp "st_ptr") "ra_t")
-          (stmts-smem16 t (au smem-base-e (vu "my_off")) "ra_t"))
-        nil)))
+    (gt/g3 "[
+?bis_sp0,[
+Lst_ptr,wP%a+wLCwSAS+S+vSseq_s,vSkt_tok,vShd_st,vShd_off,uel_sh,*b*c]_]"
+      ptr-e
+      (stmts-load16 (vb "kt_ok") (vp "st_ptr") "ra_t")
+      (stmts-smem16 t (gt/g1 "+u+%aumy_off," smem-base-e) "ra_t")))
 
   ;; Split-K shared-memory accumulator reduction for 1 (ra_c) or 2 (ra_c and ra_y) accumulators.
   (def- stmts-split-reduce ((two-acc bool)) -> (list any)
-    (list
-      (cg/c-if (vb "has_sp")
-        (append
-          (list
-            (cg/c-sync 0)
-            (cg/c-if (cg/c-unop 'bool 'not (vb "is_sp0"))
-              (append
-                (stmts-smem16 t (vu "my_red") "ra_c")
-                (if two-acc (stmts-smem16 t (au (vu "my_red") (mu (vu "n_sp") (vu "sp_blk"))) "ra_y") nil))
-              nil)
-            (cg/c-sync 0))
-          (list
-            (cg/c-if (vb "is_sp0")
-              (append
-                (list
-                  (cg/c-for "si" 'u32 (lu 1) (vu "n_sp") (lu 1)
-                    (append
-                      (stmts-smem16 nil (au (cg/c-mad 'u32 (vu "si") (vu "sp_blk") (vu "sm_rb")) (vu "my_off")) "ra_t")
-                      (stmts-add16 "ra_c" 0))))
-                (if two-acc
-                  (list
-                    (cg/c-let "y_off" 'u32 (mu (vu "n_sp") (vu "sp_blk")))
-                    (cg/c-for "si2" 'u32 (lu 1) (vu "n_sp") (lu 1)
-                      (append
-                        (stmts-smem16 nil (au (au (cg/c-mad 'u32 (vu "si2") (vu "sp_blk") (vu "sm_rb")) (vu "my_off")) (vu "y_off")) "ra_t")
-                        (stmts-add16 "ra_y" 0))))
-                  nil))
-              nil)))
-        nil)))
+    (gt/gn "[
+?bhas_sp,[
+B0
+?!b!bis_sp0,[*a*b]_
+B0
+?bis_sp0,[
+@si,uU1un_sp,U1[*c*d]*e]_]_]"
+      (list
+        (stmts-smem16 t (vu "my_red") "ra_c")
+        (if two-acc (stmts-smem16 t (gt/g "+u+umy_red,+u.un_sp,usp_blk,") "ra_y") nil)
+        (stmts-smem16 nil (gt/g "+u+Auusi,usp_blk,usm_rb,umy_off,") "ra_t")
+        (stmts-add16 "ra_c" 0)
+        (if two-acc
+          (gt/g2 "[
+Ly_off,u+u.un_sp,usp_blk,
+@si2,uU1un_sp,U1[*a*b]]"
+            (stmts-smem16 nil (gt/g "+u++u+Auusi2,usp_blk,usm_rb,umy_off,uy_off,") "ra_t")
+            (stmts-add16 "ra_y" 0))
+          nil))))
 
   ;; Adds bias[bi, bj] into f4 when bmode != 0.
   (def- stmts-add-bias ((bi-e any) (bj-e any)) -> (list any)
-    (list
-      (cg/c-if (cg/c-cmp 'ne 's32 (vs "bmode") (ls 0))
-        (list
-          (cg/c-let "b_idx" 's64
-            (cg/c-select 's64 (cg/c-cmp 'eq 's32 (vs "bmode") (ls 1))
-              (s6 (a6 (s6 bi-e bj-e) (v6 "ms64")) (l6 1))
-              (cg/c-mad 's64 bi-e (v6 "ms64") bj-e)))
-          (cg/c-set "f4" 'f32
-            (af (vf "f4")
-                (cg/c-ld 'f32 'global (cg/c-ptr-add (vp "bias_p") (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "b_idx")) (lu 2)))))))
-        nil)))
+    (gt/g2 "[
+?=#svsbmode,Ks0[
+Lb_idx,SXS==svsbmode,Ks1+S-+S++S-%a%bvSms64,KS1AS%avSms64,%b
+Sf4,f+f+ff4,DfgPwbias_p,+wLCwSvSb_idx,U2]_]" bi-e bj-e))
 
   ;; Kernel 11: alien_pr_hstu_fwd.
   (def- mk-hstu-fwd () -> any
     (let* ((j-loop
-             (cg/c-for "j" 'u32 (vu "sp_id") (vu "tlen") (vu "n_sp")
-               (append
-                 (list (cg/c-let "joff" 'u32 (cg/c-mad 'u32 (vu "j") (vu "row_b") (vu "lane_b"))))
-                 (stmts-smem16 nil (au (vu "sm_a") (vu "joff")) "ra_t")
+             (gt/gn "@j,uusp_id,utlen,un_sp,[
+Ljoff,uAuuj,urow_b,ulane_b,*a*b*c
+Lktok,S+S+vSkt,CSuuj,
+?+b&brow_ok,!b!+b&bis_causal,=}SvSktok,vSqtok,[
+Sf4,f+f.ff4,fscale,*d*e
+Sf6,f+f.ff6,finv_n,
+?bis_bf16,[
+Sf6,feEff6,]_*f*g]_]"
+               (list
+                 (stmts-smem16 nil (gt/g "+u+usm_a,ujoff,") "ra_t")
                  (stmts-dot16 "f4" "f5" "ra_a" "ra_t")
                  (stmts-grp-bfly "f4" "" 0)
-                 (list
-                   (cg/c-let "ktok" 's64 (a6 (v6 "kt") (cg/c-cast 's64 'u32 (vu "j"))))
-                   (cg/c-if (band (vb "row_ok")
-                                  (cg/c-unop 'bool 'not (band (vb "is_causal") (cg/c-cmp 'gt 's64 (v6 "ktok") (v6 "qtok")))))
-                     (append
-                       (list (cg/c-set "f4" 'f32 (mf (vf "f4") (vf "scale"))))
-                       (stmts-add-bias (v6 "qtok") (v6 "ktok"))
-                       (stmts-silu-eval nil)
-                       (list (cg/c-set "f6" 'f32 (mf (vf "f6") (vf "inv_n"))))
-                       (stmts-round-bf16 "f6")
-                       (stmts-smem16 nil (au (vu "sm_b") (vu "joff")) "ra_t")
-                       (stmts-fma16 "ra_c" (vf "f6") "ra_t" 0))
-                     nil)))))
+                 (stmts-add-bias (v6 "qtok") (v6 "ktok"))
+                 (stmts-silu-eval nil)
+                 (stmts-smem16 nil (gt/g "+u+usm_b,ujoff,") "ra_t")
+                 (stmts-fma16 "ra_c" (vf "f6") "ra_t" 0))))
            (body
-             (append
-               (hstu-prolog nil)
+             (gt/gn "[*a
+&={SvSqt,vSseq_len,[
+Lqtok,S+S+vSqt,CSuurow_l,
+Lrow_ok,b={SvSqtok,vSseq_len,
+Lqp,wPwq,+wLCwSAS+S+vSseq_s,vSqtok,vShd_st,vShd_off,uel_sh,*b*c
+Lk_end,SXSbis_causal,+SmvSseq_len,+S+vSqt,vSR64,vSseq_len,
+Lkt,SKS0
+&={SvSkt,vSk_end,[
+B0
+Lkt_tok,S+S+vSkt,CSuurow_l,
+Lkt_ok,b={SvSkt_tok,vSseq_len,*d*e
+B0
+Ltlen,uCuS+Sm+S-vSk_end,vSkt,vSR64,%f
+Skt,S+S+vSkt,vSR64,]*g
+?bis_sp0,[
+Lop,wPwout,+wLCwSAS+S+vSseq_s,vSqtok,vShd_st,vShd_off,uel_sh,
+?bis_bf16,%h%i]_
+Sqt,S+S+vSqt,vSqstep,]]"
                (list
-                 (cg/c-while (cg/c-cmp 'lt 's64 (v6 "qt") (v6 "seq_len"))
-                   (append
-                     (list
-                       (cg/c-let "qtok" 's64 (a6 (v6 "qt") (cg/c-cast 's64 'u32 (vu "row_l"))))
-                       (cg/c-let "row_ok" 'bool (cg/c-cmp 'lt 's64 (v6 "qtok") (v6 "seq_len")))
-                       (cg/c-let "qp" 'u64 (tok-ptr (vp "q") (v6 "qtok") (vu "el_sh"))))
-                     (stmts-load16 (vb "row_ok") (vp "qp") "ra_a")
-                     (stmts-zero16 "ra_c" 0)
-                     (list
-                       (cg/c-let "k_end" 's64
-                         (cg/c-select 's64 (vb "is_causal")
-                           (cg/c-binop 's64 'min (v6 "seq_len") (a6 (v6 "qt") (v6 "R64")))
-                           (v6 "seq_len")))
-                       (cg/c-let "kt" 's64 (l6 0))
-                       (cg/c-while (cg/c-cmp 'lt 's64 (v6 "kt") (v6 "k_end"))
-                         (append
-                           (list
-                             (cg/c-sync 0)
-                             (cg/c-let "kt_tok" 's64 (a6 (v6 "kt") (cg/c-cast 's64 'u32 (vu "row_l"))))
-                             (cg/c-let "kt_ok" 'bool (cg/c-cmp 'lt 's64 (v6 "kt_tok") (v6 "seq_len"))))
-                           (stmts-stage-tile (vp "k") (vu "sm_a"))
-                           (stmts-stage-tile (vp "v") (vu "sm_b"))
-                           (list
-                             (cg/c-sync 0)
-                             (cg/c-let "tlen" 'u32
-                               (cg/c-cast 'u32 's64 (cg/c-binop 's64 'min (s6 (v6 "k_end") (v6 "kt")) (v6 "R64"))))
-                             j-loop
-                             (cg/c-set "kt" 's64 (a6 (v6 "kt") (v6 "R64")))))))
-                     (stmts-split-reduce nil)
-                     (list
-                       (cg/c-if (vb "is_sp0")
-                         (list
-                           (cg/c-let "op" 'u64 (tok-ptr (vp "out") (v6 "qtok") (vu "el_sh")))
-                           (cg/c-if (vb "is_bf16")
-                             (stmts-store16 t (vp "op") "ra_c")
-                             (stmts-store16 nil (vp "op") "ra_c")))
-                         nil)
-                       (cg/c-set "qt" 's64 (a6 (v6 "qt") (v6 "qstep"))))))))))
-      (cg/with-minnctapersm
-        (cg/make-cabikernel "alien_pr_hstu_fwd" (hstu-params) 256 nil (list (cg/csmem-extern "smem_pr" 16)) body)
-        1)))
+                 (hstu-prolog nil)
+                 (stmts-load16 (vb "row_ok") (vp "qp") "ra_a")
+                 (stmts-zero16 "ra_c" 0)
+                 (stmts-stage-tile (vp "k") (vu "sm_a"))
+                 (stmts-stage-tile (vp "v") (vu "sm_b"))
+                 j-loop
+                 (stmts-split-reduce nil)
+                 (stmts-store16 t (vp "op") "ra_c")
+                 (stmts-store16 nil (vp "op") "ra_c")))))
+      (gt/g2 "~cNalien_pr_hstu_fwd,%a256_[~msmem_pr,16]%b1" (hstu-params) body)))
 
   ;; Shared backward J-loop head (loads sm_b/sm_a, dual-dot, warp butterfly, causal mask, bias + SiLU/SiLU').
   (def- stmts-bwd-j-body ((is-dkv bool) (inner-ss (list any))) -> (list any)
     (let* ((mask-cmp (if is-dkv 'lt 'gt))
            (bi (if is-dkv (v6 "jtok") (v6 "itok")))
            (bj (if is-dkv (v6 "itok") (v6 "jtok"))))
-      (append
-        (list (cg/c-let "joff" 'u32 (cg/c-mad 'u32 (vu "j") (vu "row_b") (vu "lane_b"))))
-        (stmts-smem16 nil (au (vu "sm_b") (vu "joff")) "ra_t")
-        (stmts-dot16 "f7" "f5" "ra_b" "ra_t")
-        (stmts-smem16 nil (au (vu "sm_a") (vu "joff")) "ra_t")
-        (stmts-dot16 "f4" "f5" "ra_a" "ra_t")
-        (stmts-grp-bfly "f7" "f4" 0)
+      (gt/gn "[
+Ljoff,uAuuj,urow_b,ulane_b,*a*b*c*d*e
+Ljtok,S+S+vSkt,CSuuj,
+?+b&brow_ok,!b!+b&bis_causal,=%fSvSjtok,vSitok,[
+Sf4,f+f.ff4,fscale,*g*h*i]_]"
         (list
-          (cg/c-let "jtok" 's64 (a6 (v6 "kt") (cg/c-cast 's64 'u32 (vu "j"))))
-          (cg/c-if (band (vb "row_ok")
-                         (cg/c-unop 'bool 'not (band (vb "is_causal") (cg/c-cmp mask-cmp 's64 (v6 "jtok") (v6 "itok")))))
-            (append
-              (list (cg/c-set "f4" 'f32 (mf (vf "f4") (vf "scale"))))
-              (stmts-add-bias bi bj)
-              (stmts-silu-eval t)
-              inner-ss)
-            nil)))))
+          (stmts-smem16 nil (gt/g "+u+usm_b,ujoff,") "ra_t")
+          (stmts-dot16 "f7" "f5" "ra_b" "ra_t")
+          (stmts-smem16 nil (gt/g "+u+usm_a,ujoff,") "ra_t")
+          (stmts-dot16 "f4" "f5" "ra_a" "ra_t")
+          (stmts-grp-bfly "f7" "f4" 0)
+          mask-cmp
+          (stmts-add-bias bi bj)
+          (stmts-silu-eval t)
+          inner-ss))))
 
   ;; Kernel 12: alien_pr_hstu_dq.
   (def- mk-hstu-dq () -> any
     (let* ((dq-dbias
-             (list
-               (cg/c-if (band (vb "is_gl0") (cg/c-cmp 'ne 's32 (vs "bmode") (ls 0)))
-                 (list
-                   (cg/c-if (cg/c-cmp 'eq 's32 (vs "bmode") (ls 1))
-                     (list
-                       (cg/c-let "db_i" 's64 (s6 (a6 (s6 (v6 "itok") (v6 "jtok")) (v6 "ms64")) (l6 1)))
-                       (cg/c-if (vb "use_smdb")
-                         (list (cg/c-red-scoped 'shared 'add 'f32
-                                 (au (vu "sm_db") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (v6 "db_i")) (lu 2)))
-                                 (vf "f9")))
-                         (list (cg/c-red 'add 'f32
-                                 (cg/c-ptr-add (vp "dbias_p") (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "db_i")) (lu 2)))
-                                 (vf "f9")))))
-                     (list
-                       (cg/c-let "db_d" 's64 (cg/c-mad 's64 (v6 "itok") (v6 "ms64") (v6 "jtok")))
-                       (cg/c-red 'add 'f32
-                         (cg/c-ptr-add (vp "dbias_p") (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "db_d")) (lu 2)))
-                         (vf "f9")))))
-                 nil)))
+             (gt/g "[
+?+b&bis_gl0,=#svsbmode,Ks0[
+?==svsbmode,Ks1[
+Ldb_i,S+S-+S++S-vSitok,vSjtok,vSms64,KS1
+?buse_smdb,[
+~v@+f+u+usm_db,+uLCuSvSdb_i,U2ff9,][
+~n+fPwdbias_p,+wLCwSvSdb_i,U2ff9,]][
+Ldb_d,SASvSitok,vSms64,vSjtok,
+~n+fPwdbias_p,+wLCwSvSdb_d,U2ff9,]]_]"))
            (dq-j
-             (cg/c-for "j" 'u32 (vu "sp_id") (vu "tlen") (vu "n_sp")
+             (gt/g1 "@j,uusp_id,utlen,un_sp,%a"
                (stmts-bwd-j-body nil
-                 (append
-                   (list
-                     (cg/c-let "f9" 'f32 (mf (mf (vf "f7") (vf "inv_n")) (vf "f8")))
-                     (cg/c-let "f10" 'f32 (mf (vf "f9") (vf "scale"))))
-                   (stmts-round-bf16 "f10")
-                   (stmts-fma16 "ra_c" (vf "f10") "ra_t" 0)
-                   dq-dbias))))
+                 (gt/g2 "[
+Lf9,f+f.+f.ff7,finv_n,ff8,
+Lf10,f+f.ff9,fscale,
+?bis_bf16,[
+Sf10,feEff10,]_*a*b]" (stmts-fma16 "ra_c" (vf "f10") "ra_t" 0) dq-dbias))))
            (body
-             (append
-               (hstu-prolog nil)
+             (gt/gn "[*a
+Lsm_db,uXubhas_sp,+u+usm_rb,+u.un_sp,usp_blk,usm_rb,
+Ln_db,s+s-+sLvsmaxS,U1Ks1
+Luse_smdb,b+b&=#svssmdb,Ks0==svsbmode,Ks1
+?buse_smdb,[
+Lzi,scsuutid,
+&={svszi,vsn_db,[
+T@f+u+usm_db,+uLcusvszi,U2F$0,
+Szi,s+s+vszi,csuuntid,]
+B0]_
+Lis_gl0,b==uuglane,U0
+&={SvSqt,vSseq_len,[
+Litok,S+S+vSqt,CSuurow_l,
+Lrow_ok,b={SvSitok,vSseq_len,
+Lqp,wPwq,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,uel_sh,*b
+Ldp,wPwdo,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,uel_sh,*c*d
+Lk_end,SXSbis_causal,+SmvSseq_len,+S+vSqt,vSR64,vSseq_len,
+Lkt,SKS0
+&={SvSkt,vSk_end,[
+B0
+Lkt_tok,S+S+vSkt,CSuurow_l,
+Lkt_ok,b={SvSkt_tok,vSseq_len,*e*f
+B0
+Ltlen,uCuS+Sm+S-vSk_end,vSkt,vSR64,%g
+Skt,S+S+vSkt,vSR64,]*h
+?bis_sp0,[
+Lop,wPwout,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,U2*i]_
+Sqt,S+S+vSqt,vSqstep,]
+?buse_smdb,[
+B0
+Lfi,scsuutid,
+&={svsfi,vsn_db,[
+Lfbo,u+uLcusvsfi,U2
+Lfv,fDf@+u+usm_db,ufbo,
+?#Jfffv,F$0,[
+~n+fPwdbias_p,Cwuufbo,ffv,]_
+Sfi,s+s+vsfi,csuuntid,]]_]"
                (list
-                 (cg/c-let "sm_db" 'u32
-                   (cg/c-select 'u32 (vb "has_sp") (au (vu "sm_rb") (mu (vu "n_sp") (vu "sp_blk"))) (vu "sm_rb")))
-                 (cg/c-let "n_db" 's32 (cg/c-binop 's32 'sub (cg/c-binop 's32 'shl (vs "maxS") (lu 1)) (ls 1)))
-                 (cg/c-let "use_smdb" 'bool
-                   (band (cg/c-cmp 'ne 's32 (vs "smdb") (ls 0)) (cg/c-cmp 'eq 's32 (vs "bmode") (ls 1))))
-                 (cg/c-if (vb "use_smdb")
-                   (list
-                     (cg/c-let "zi" 's32 (cg/c-bitcast 's32 'u32 (vu "tid")))
-                     (cg/c-while (cg/c-cmp 'lt 's32 (vs "zi") (vs "n_db"))
-                       (list
-                         (cg/c-st 'shared 'f32 (au (vu "sm_db") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (vs "zi")) (lu 2))) (lf 0.0))
-                         (cg/c-set "zi" 's32 (cg/c-binop 's32 'add (vs "zi") (cg/c-bitcast 's32 'u32 (vu "ntid"))))))
-                     (cg/c-sync 0))
-                   nil)
-                 (cg/c-let "is_gl0" 'bool (cg/c-cmp 'eq 'u32 (vu "glane") (lu 0)))
-                 (cg/c-while (cg/c-cmp 'lt 's64 (v6 "qt") (v6 "seq_len"))
-                   (append
-                     (list
-                       (cg/c-let "itok" 's64 (a6 (v6 "qt") (cg/c-cast 's64 'u32 (vu "row_l"))))
-                       (cg/c-let "row_ok" 'bool (cg/c-cmp 'lt 's64 (v6 "itok") (v6 "seq_len")))
-                       (cg/c-let "qp" 'u64 (tok-ptr (vp "q") (v6 "itok") (vu "el_sh"))))
-                     (stmts-load16 (vb "row_ok") (vp "qp") "ra_a")
-                     (list (cg/c-let "dp" 'u64 (tok-ptr (vp "do") (v6 "itok") (vu "el_sh"))))
-                     (stmts-load16 (vb "row_ok") (vp "dp") "ra_b")
-                     (stmts-zero16 "ra_c" 0)
-                     (list
-                       (cg/c-let "k_end" 's64
-                         (cg/c-select 's64 (vb "is_causal")
-                           (cg/c-binop 's64 'min (v6 "seq_len") (a6 (v6 "qt") (v6 "R64")))
-                           (v6 "seq_len")))
-                       (cg/c-let "kt" 's64 (l6 0))
-                       (cg/c-while (cg/c-cmp 'lt 's64 (v6 "kt") (v6 "k_end"))
-                         (append
-                           (list
-                             (cg/c-sync 0)
-                             (cg/c-let "kt_tok" 's64 (a6 (v6 "kt") (cg/c-cast 's64 'u32 (vu "row_l"))))
-                             (cg/c-let "kt_ok" 'bool (cg/c-cmp 'lt 's64 (v6 "kt_tok") (v6 "seq_len"))))
-                           (stmts-stage-tile (vp "k") (vu "sm_a"))
-                           (stmts-stage-tile (vp "v") (vu "sm_b"))
-                           (list
-                             (cg/c-sync 0)
-                             (cg/c-let "tlen" 'u32
-                               (cg/c-cast 'u32 's64 (cg/c-binop 's64 'min (s6 (v6 "k_end") (v6 "kt")) (v6 "R64"))))
-                             dq-j
-                             (cg/c-set "kt" 's64 (a6 (v6 "kt") (v6 "R64")))))))
-                     (stmts-split-reduce nil)
-                     (list
-                       (cg/c-if (vb "is_sp0")
-                         (cons (cg/c-let "op" 'u64 (tok-ptr (vp "out") (v6 "itok") (lu 2)))
-                               (stmts-store16 nil (vp "op") "ra_c"))
-                         nil)
-                       (cg/c-set "qt" 's64 (a6 (v6 "qt") (v6 "qstep"))))))
-                 (cg/c-if (vb "use_smdb")
-                   (list
-                     (cg/c-sync 0)
-                     (cg/c-let "fi" 's32 (cg/c-bitcast 's32 'u32 (vu "tid")))
-                     (cg/c-while (cg/c-cmp 'lt 's32 (vs "fi") (vs "n_db"))
-                       (list
-                         (cg/c-let "fbo" 'u32 (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (vs "fi")) (lu 2)))
-                         (cg/c-let "fv" 'f32 (cg/c-ld 'f32 'shared (au (vu "sm_db") (vu "fbo"))))
-                         (cg/c-if (cg/c-cmp-u 'neu 'f32 (vf "fv") (lf 0.0))
-                           (list (cg/c-red 'add 'f32 (cg/c-ptr-add (vp "dbias_p") (cg/c-cast 'u64 'u32 (vu "fbo"))) (vf "fv")))
-                           nil)
-                         (cg/c-set "fi" 's32 (cg/c-binop 's32 'add (vs "fi") (cg/c-bitcast 's32 'u32 (vu "ntid")))))))
-                   nil)))))
-      (cg/with-minnctapersm
-        (cg/make-cabikernel "alien_pr_hstu_dq" (hstu-params) 256 nil (list (cg/csmem-extern "smem_pr" 16)) body)
-        1)))
+                 (hstu-prolog nil)
+                 (stmts-load16 (vb "row_ok") (vp "qp") "ra_a")
+                 (stmts-load16 (vb "row_ok") (vp "dp") "ra_b")
+                 (stmts-zero16 "ra_c" 0)
+                 (stmts-stage-tile (vp "k") (vu "sm_a"))
+                 (stmts-stage-tile (vp "v") (vu "sm_b"))
+                 dq-j
+                 (stmts-split-reduce nil)
+                 (stmts-store16 nil (vp "op") "ra_c")))))
+      (gt/g2 "~cNalien_pr_hstu_dq,%a256_[~msmem_pr,16]%b1" (hstu-params) body)))
 
   ;; Kernel 13: alien_pr_hstu_dkv.
   (def- mk-hstu-dkv () -> any
     (let* ((dkv-j
-             (cg/c-for "j" 'u32 (vu "sp_id") (vu "tlen") (vu "n_sp")
+             (gt/g1 "@j,uusp_id,utlen,un_sp,%a"
                (stmts-bwd-j-body t
-                 (append
-                   (list
-                     (cg/c-let "f10" 'f32 (mf (mf (mf (vf "f7") (vf "inv_n")) (vf "f8")) (vf "scale")))
-                     (cg/c-set "f6" 'f32 (mf (vf "f6") (vf "inv_n"))))
-                   (stmts-round-bf16 "f6")
-                   (stmts-round-bf16 "f10")
+                 (gt/g3 "[
+Lf10,f+f.+f.+f.ff7,finv_n,ff8,fscale,
+Sf6,f+f.ff6,finv_n,
+?bis_bf16,[
+Sf6,feEff6,]_
+?bis_bf16,[
+Sf10,feEff10,]_*a*b*c]"
                    (stmts-fma16 "ra_c" (vf "f10") "ra_t" 0)
-                   (stmts-smem16 nil (au (vu "sm_b") (vu "joff")) "ra_t")
+                   (stmts-smem16 nil (gt/g "+u+usm_b,ujoff,") "ra_t")
                    (stmts-fma16 "ra_y" (vf "f6") "ra_t" 0)))))
            (body
-             (append
-               (hstu-prolog t)
+             (gt/gn "[*a
+&={SvSqt,vSseq_len,[
+Litok,S+S+vSqt,CSuurow_l,
+Lrow_ok,b={SvSitok,vSseq_len,
+Lkp,wPwk,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,uel_sh,*b
+Lvp0,wPwv,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,uel_sh,*c*d*e
+Lkt,SXSbis_causal,vSqt,KS0
+&={SvSkt,vSseq_len,[
+B0
+Lkt_tok,S+S+vSkt,CSuurow_l,
+Lkt_ok,b={SvSkt_tok,vSseq_len,*f*g
+B0
+Ltlen,uCuS+Sm+S-vSseq_len,vSkt,vSR64,%h
+Skt,S+S+vSkt,vSR64,]*i
+?bis_sp0,[
+Lslab_b,wCwS+S.+SLvStotL,U2vShd_st,
+Ldk_base,wPwout,wslab_b,
+Ldk_p,wPwdk_base,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,U2*j
+Ldv_base,wPwdk_base,wslab_b,
+Ldv_p,wPwdv_base,+wLCwSAS+S+vSseq_s,vSitok,vShd_st,vShd_off,U2*k]_
+Sqt,S+S+vSqt,vSqstep,]]"
                (list
-                 (cg/c-while (cg/c-cmp 'lt 's64 (v6 "qt") (v6 "seq_len"))
-                   (append
-                     (list
-                       (cg/c-let "itok" 's64 (a6 (v6 "qt") (cg/c-cast 's64 'u32 (vu "row_l"))))
-                       (cg/c-let "row_ok" 'bool (cg/c-cmp 'lt 's64 (v6 "itok") (v6 "seq_len")))
-                       (cg/c-let "kp" 'u64 (tok-ptr (vp "k") (v6 "itok") (vu "el_sh"))))
-                     (stmts-load16 (vb "row_ok") (vp "kp") "ra_a")
-                     (list (cg/c-let "vp0" 'u64 (tok-ptr (vp "v") (v6 "itok") (vu "el_sh"))))
-                     (stmts-load16 (vb "row_ok") (vp "vp0") "ra_b")
-                     (stmts-zero16 "ra_c" 0)
-                     (stmts-zero16 "ra_y" 0)
-                     (list
-                       (cg/c-let "kt" 's64 (cg/c-select 's64 (vb "is_causal") (v6 "qt") (l6 0)))
-                       (cg/c-while (cg/c-cmp 'lt 's64 (v6 "kt") (v6 "seq_len"))
-                         (append
-                           (list
-                             (cg/c-sync 0)
-                             (cg/c-let "kt_tok" 's64 (a6 (v6 "kt") (cg/c-cast 's64 'u32 (vu "row_l"))))
-                             (cg/c-let "kt_ok" 'bool (cg/c-cmp 'lt 's64 (v6 "kt_tok") (v6 "seq_len"))))
-                           (stmts-stage-tile (vp "q") (vu "sm_a"))
-                           (stmts-stage-tile (vp "do") (vu "sm_b"))
-                           (list
-                             (cg/c-sync 0)
-                             (cg/c-let "tlen" 'u32
-                               (cg/c-cast 'u32 's64 (cg/c-binop 's64 'min (s6 (v6 "seq_len") (v6 "kt")) (v6 "R64"))))
-                             dkv-j
-                             (cg/c-set "kt" 's64 (a6 (v6 "kt") (v6 "R64")))))))
-                     (stmts-split-reduce t)
-                     (list
-                       (cg/c-if (vb "is_sp0")
-                         (append
-                           (list
-                             (cg/c-let "slab_b" 'u64 (cg/c-cast 'u64 's64 (m6 (cg/c-binop 's64 'shl (v6 "totL") (lu 2)) (v6 "hd_st"))))
-                             (cg/c-let "dk_base" 'u64 (cg/c-ptr-add (vp "out") (vp "slab_b")))
-                             (cg/c-let "dk_p" 'u64 (tok-ptr (vp "dk_base") (v6 "itok") (lu 2))))
-                           (stmts-store16 nil (vp "dk_p") "ra_c")
-                           (list
-                             (cg/c-let "dv_base" 'u64 (cg/c-ptr-add (vp "dk_base") (vp "slab_b")))
-                             (cg/c-let "dv_p" 'u64 (tok-ptr (vp "dv_base") (v6 "itok") (lu 2))))
-                           (stmts-store16 nil (vp "dv_p") "ra_y"))
-                         nil)
-                       (cg/c-set "qt" 's64 (a6 (v6 "qt") (v6 "qstep"))))))))))
-      (cg/with-minnctapersm
-        (cg/make-cabikernel "alien_pr_hstu_dkv" (hstu-params) 256 nil (list (cg/csmem-extern "smem_pr" 16)) body)
-        1)))
+                 (hstu-prolog t)
+                 (stmts-load16 (vb "row_ok") (vp "kp") "ra_a")
+                 (stmts-load16 (vb "row_ok") (vp "vp0") "ra_b")
+                 (stmts-zero16 "ra_c" 0)
+                 (stmts-zero16 "ra_y" 0)
+                 (stmts-stage-tile (vp "q") (vu "sm_a"))
+                 (stmts-stage-tile (vp "do") (vu "sm_b"))
+                 dkv-j
+                 (stmts-split-reduce t)
+                 (stmts-store16 nil (vp "dk_p") "ra_c")
+                 (stmts-store16 nil (vp "dv_p") "ra_y")))))
+      (gt/g2 "~cNalien_pr_hstu_dkv,%a256_[~msmem_pr,16]%b1" (hstu-params) body)))
 
   ;; Compiles and verifies all 3 jagged Flash-HSTU kernels as a standalone PTX 7.0 sm_80 module.
   (def emit-pr-hstu-module () -> str

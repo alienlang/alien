@@ -7,6 +7,7 @@
 
 (module emit_mxfp4_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export mx-mask mx-qnan mx-expf mx-rsqrtf mx-ue8m0-f32 mx-ue8m0-bf2
           mx-e2m1-decode2 mx-decode4-bf2-stmts mx-sum-bf2 mx-dot32-stmts
           mx-acc8-bf2-4-stmts mx-clamped-swiglu mx-warp-sum-f32
@@ -16,94 +17,80 @@
   (def mx-mask () -> any (cg/c-lit 'u32 4294967295))
 
   ;; Quiet NaN f32 bit pattern (0x7fc00000).
-  (def mx-qnan () -> any (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 2143289344)))
+  (def mx-qnan () -> any (gt/g "cfuU2143289344"))
 
   ;; Clamped fast expf(x) matching mxfp4_kernels.cu: ex2.approx.f32(max(x, -88.0f) * log2(e)).
   (def mx-expf ((x any)) -> any
-    (cg/c-math 'ex2-approx
-               (cg/c-binop 'f32 'mul
-                           (cg/c-binop 'f32 'max x (cg/c-lit 'f32 -88.0))
-                           (cg/c-lit 'f32 1.4426950408889634))))
+    (gt/g1 "MQ+f.+fM%aF$-88,F$1.4426950408889634," x))
 
   ;; Exact rsqrtf(x) = 1.0f / sqrt.rn.f32(x) matching mxfp4_kernels.cu.
   (def mx-rsqrtf ((x any)) -> any
-    (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) (cg/c-math 'sqrt-rn x)))
+    (gt/g1 "+f/F$1,Mq%a" x))
 
   ;; Converts OCP UE8M0 byte e (u32 0..255) to exact f32 (0 -> 2^-127, 255 -> qNaN, else 2^(e-127)).
   (def mx-ue8m0-f32 ((e any)) -> any
-    (let* ((sh (cg/c-binop 'u32 'shl e (cg/c-lit 'u32 23)))
-           (s1 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 255))
-                            (cg/c-lit 'u32 2143289344) sh))
-           (s0 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 0))
-                            (cg/c-lit 'u32 4194304) s1)))
+    (let* ((sh (gt/g1 "+uL%aU23" e))
+           (s1 (gt/g2 "Xu==u%aU255U2143289344%b" e sh))
+           (s0 (gt/g2 "Xu==u%aU0U4194304%b" e s1)))
       (cg/c-bitcast 'f32 'u32 s0)))
 
   ;; Converts OCP UE8M0 byte e (u32 0..255) to packed bf16x2 u32 via prmt.b32.
   (def mx-ue8m0-bf2 ((e any)) -> any
-    (let* ((sh (cg/c-binop 'u32 'shl e (cg/c-lit 'u32 7)))
-           (s1 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 255))
-                            (cg/c-lit 'u32 32704) sh))
-           (bf (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 e (cg/c-lit 'u32 0))
-                            (cg/c-lit 'u32 64) s1)))
-      (cg/c-prmt bf bf (cg/c-lit 'u32 4112))))
+    (let* ((sh (gt/g1 "+uL%aU7" e))
+           (s1 (gt/g2 "Xu==u%aU255U32704%b" e sh))
+           (bf (gt/g2 "Xu==u%aU0U64%b" e s1)))
+      (gt/g1 "~q%a%aU4112" bf)))
 
   ;; Decodes 2 OCP E2M1 nibbles in byte8 (u32 0..255) to packed bf16x2 u32 via 3x prmt.b32.
   (def mx-e2m1-decode2 ((byte8 any)) -> any
-    (let* ((mag2 (cg/c-binop 'u32 'bit-and byte8 (cg/c-lit 'u32 119)))
-           (hi2 (cg/c-prmt (cg/c-lit 'u32 1061109504) (cg/c-lit 'u32 1077952576) mag2))
-           (lo2 (cg/c-prmt (cg/c-lit 'u32 3229614080) (cg/c-lit 'u32 3229630464) mag2))
-           (pk (cg/c-prmt lo2 hi2 (cg/c-lit 'u32 20800)))
-           (sgn0 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and byte8 (cg/c-lit 'u32 8)) (cg/c-lit 'u32 12)))
-           (sgn1 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and byte8 (cg/c-lit 'u32 128)) (cg/c-lit 'u32 24))))
-      (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-or pk sgn0) sgn1)))
+    (let* ((mag2 (gt/g1 "+u&%aU119" byte8))
+           (hi2 (gt/g1 "~qU1061109504U1077952576%a" mag2))
+           (lo2 (gt/g1 "~qU3229614080U3229630464%a" mag2))
+           (pk (gt/g2 "~q%a%bU20800" lo2 hi2))
+           (sgn0 (gt/g1 "+uL+u&%aU8U12" byte8))
+           (sgn1 (gt/g1 "+uL+u&%aU128U24" byte8)))
+      (gt/g3 "+uo+uo%a%b%c" pk sgn0 sgn1)))
 
   ;; Decodes 4 OCP E2M1 nibbles (low 16 bits of w16-e) into two bf16x2 vars bf01, bf23.
   (def mx-decode4-bf2-stmts ((w16-e any) (bf01 str) (bf23 str)) -> (list any)
-    (let ((w (cg/c-var 'u32 "__d4_w")) (sel (cg/c-var 'u32 "__d4_sel"))
-          (hi4 (cg/c-var 'u32 "__d4_hi")) (lo4 (cg/c-var 'u32 "__d4_lo")))
-      (cg/c-seq
-        (list
-          (cg/c-let "__d4_w" 'u32 w16-e)
-          (cg/c-let "__d4_sel" 'u32 (cg/c-binop 'u32 'bit-and w (cg/c-lit 'u32 30583)))
-          (cg/c-let "__d4_hi" 'u32 (cg/c-prmt (cg/c-lit 'u32 1061109504) (cg/c-lit 'u32 1077952576) sel))
-          (cg/c-let "__d4_lo" 'u32 (cg/c-prmt (cg/c-lit 'u32 3229614080) (cg/c-lit 'u32 3229630464) sel))
-          (cg/c-set bf01 'u32
-                    (cg/c-binop 'u32 'bit-or
-                                (cg/c-prmt lo4 hi4 (cg/c-lit 'u32 20800))
-                                (cg/c-binop 'u32 'bit-or
-                                            (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and w (cg/c-lit 'u32 8)) (cg/c-lit 'u32 12))
-                                            (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and w (cg/c-lit 'u32 128)) (cg/c-lit 'u32 24)))))
-          (cg/c-set bf23 'u32
-                    (cg/c-binop 'u32 'bit-or
-                                (cg/c-prmt lo4 hi4 (cg/c-lit 'u32 29538))
-                                (cg/c-binop 'u32 'bit-or
-                                            (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and w (cg/c-lit 'u32 2048)) (cg/c-lit 'u32 4))
-                                            (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and w (cg/c-lit 'u32 32768)) (cg/c-lit 'u32 16)))))))))
+    (gt/g3 "Q[
+L__d4_w,u%a
+L__d4_sel,u+u&u__d4_w,U30583
+L__d4_hi,u~qU1061109504U1077952576u__d4_sel,
+L__d4_lo,u~qU3229614080U3229630464u__d4_sel,
+S%bu+uo~qu__d4_lo,u__d4_hi,U20800+uo+uL+u&u__d4_w,U8U12+uL+u&u__d4_w,U128U24
+S%cu+uo~qu__d4_lo,u__d4_hi,U29538+uo+uL+u&u__d4_w,U2048U4+uL+u&u__d4_w,U32768U16]" w16-e bf01 bf23))
 
   ;; Sums the two bf16 lanes of a packed u32 word into f32.
   (def mx-sum-bf2 ((v any)) -> any
-    (cg/c-binop 'f32 'add (cg/c-bf16x2-lo-f32 v) (cg/c-bf16x2-hi-f32 v)))
+    (gt/g1 "+f+n%ao%a" v))
 
   ;; Accumulates 8 MXFP4 nibbles (u32 w-e) against 4 bf16x2 words x0..x3 into acc-var.
   (def- dot8-step ((w-e any) (x0 any) (x1 any) (x2 any) (x3 any) (acc-var str)) -> (list any)
-    (let ((b0 (cg/c-var 'u32 "__d32_b0")) (b1 (cg/c-var 'u32 "__d32_b1"))
-          (ac (cg/c-var 'u32 acc-var)))
-      (cg/c-seq
+    (let ((ac (cg/c-var 'u32 acc-var)))
+      (gt/gn "Q[%a
+S%bu~tu__d32_b0,%c%d
+S%bu~tu__d32_b1,%e%d%f
+S%bu~tu__d32_b0,%g%d
+S%bu~tu__d32_b1,%h%d]"
         (list
           (mx-decode4-bf2-stmts w-e "__d32_b0" "__d32_b1")
-          (cg/c-set acc-var 'u32 (cg/c-bf16x2-fma b0 x0 ac))
-          (cg/c-set acc-var 'u32 (cg/c-bf16x2-fma b1 x1 ac))
-          (mx-decode4-bf2-stmts (cg/c-binop 'u32 'shr w-e (cg/c-lit 'u32 16)) "__d32_b0" "__d32_b1")
-          (cg/c-set acc-var 'u32 (cg/c-bf16x2-fma b0 x2 ac))
-          (cg/c-set acc-var 'u32 (cg/c-bf16x2-fma b1 x3 ac))))))
+          acc-var
+          x0
+          ac
+          x1
+          (mx-decode4-bf2-stmts (gt/g1 "+uR%aU16" w-e) "__d32_b0" "__d32_b1")
+          x2
+          x3))))
 
   ;; Computes 32-weight MXFP4 dot product of reg-array w[0..3] with x[0..15] into dst-f32.
   (def mx-dot32-stmts ((w-ra str) (x-ra str) (dst-f32 str)) -> (list any)
-    (cg/c-seq
+    (gt/gn "Q[
+L__d32_acc,uU0
+L__d32_b0,uU0
+L__d32_b1,uU0%a%b%c%d
+S%ef%f]"
       (list
-        (cg/c-let "__d32_acc" 'u32 (cg/c-lit 'u32 0))
-        (cg/c-let "__d32_b0" 'u32 (cg/c-lit 'u32 0))
-        (cg/c-let "__d32_b1" 'u32 (cg/c-lit 'u32 0))
         (dot8-step (cg/c-ra-get 'u32 w-ra 0) (cg/c-ra-get 'u32 x-ra 0) (cg/c-ra-get 'u32 x-ra 1)
                    (cg/c-ra-get 'u32 x-ra 2) (cg/c-ra-get 'u32 x-ra 3) "__d32_acc")
         (dot8-step (cg/c-ra-get 'u32 w-ra 1) (cg/c-ra-get 'u32 x-ra 4) (cg/c-ra-get 'u32 x-ra 5)
@@ -112,45 +99,49 @@
                    (cg/c-ra-get 'u32 x-ra 10) (cg/c-ra-get 'u32 x-ra 11) "__d32_acc")
         (dot8-step (cg/c-ra-get 'u32 w-ra 3) (cg/c-ra-get 'u32 x-ra 12) (cg/c-ra-get 'u32 x-ra 13)
                    (cg/c-ra-get 'u32 x-ra 14) (cg/c-ra-get 'u32 x-ra 15) "__d32_acc")
-        (cg/c-set dst-f32 'f32 (mx-sum-bf2 (cg/c-var 'u32 "__d32_acc"))))))
+        dst-f32
+        (mx-sum-bf2 (cg/c-var 'u32 "__d32_acc")))))
 
   ;; Helper updating one bf16x2 accumulator cvar from global-nc u32x4 at p-e using b0..b3.
   (def- acc8-lane ((p-e any) (cvar str)) -> (list any)
     (let ((cv (cg/c-var 'u32 cvar)))
-      (list
-        (cg/c-ldv 'global-nc 'u32 4 (list "__a8_x0" "__a8_x1" "__a8_x2" "__a8_x3") p-e)
-        (cg/c-set cvar 'u32 (cg/c-bf16x2-fma (cg/c-var 'u32 "__a8_b0") (cg/c-var 'u32 "__a8_x0") cv))
-        (cg/c-set cvar 'u32 (cg/c-bf16x2-fma (cg/c-var 'u32 "__a8_b1") (cg/c-var 'u32 "__a8_x1") cv))
-        (cg/c-set cvar 'u32 (cg/c-bf16x2-fma (cg/c-var 'u32 "__a8_b2") (cg/c-var 'u32 "__a8_x2") cv))
-        (cg/c-set cvar 'u32 (cg/c-bf16x2-fma (cg/c-var 'u32 "__a8_b3") (cg/c-var 'u32 "__a8_x3") cv)))))
+      (gt/g3 "[
+VGu4['__a8_x0,'__a8_x1,'__a8_x2,'__a8_x3,]%a
+S%bu~tu__a8_b0,u__a8_x0,%c
+S%bu~tu__a8_b1,u__a8_x1,%c
+S%bu~tu__a8_b2,u__a8_x2,%c
+S%bu~tu__a8_b3,u__a8_x3,%c]" p-e cvar cv)))
 
   ;; Accumulates 8 MXFP4 nibbles (u32 w-e) into 1..4 bf16x2 accumulators c0..c3 from p0..p3.
   (def mx-acc8-bf2-4-stmts ((w-e any) (cnt-e any) (p0 any) (p1 any) (p2 any) (p3 any)
                             (c0 str) (c1 str) (c2 str) (c3 str)) -> (list any)
-    (cg/c-seq
-      (append
-        (list
-          (cg/c-let "__a8_b0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "__a8_b1" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "__a8_b2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "__a8_b3" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "__a8_x0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "__a8_x1" 'u32 (cg/c-lit 'u32 0))
-          (cg/c-let "__a8_x2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "__a8_x3" 'u32 (cg/c-lit 'u32 0))
-          (mx-decode4-bf2-stmts w-e "__a8_b0" "__a8_b1")
-          (mx-decode4-bf2-stmts (cg/c-binop 'u32 'shr w-e (cg/c-lit 'u32 16)) "__a8_b2" "__a8_b3"))
-        (append
-          (acc8-lane p0 c0)
-          (list
-            (cg/c-if (cg/c-cmp 'gt 'u32 cnt-e (cg/c-lit 'u32 1)) (acc8-lane p1 c1) nil)
-            (cg/c-if (cg/c-cmp 'gt 'u32 cnt-e (cg/c-lit 'u32 2)) (acc8-lane p2 c2) nil)
-            (cg/c-if (cg/c-cmp 'gt 'u32 cnt-e (cg/c-lit 'u32 3)) (acc8-lane p3 c3) nil))))))
+    (gt/gn "Q[
+L__a8_b0,uU0
+L__a8_b1,uU0
+L__a8_b2,uU0
+L__a8_b3,uU0
+L__a8_x0,uU0
+L__a8_x1,uU0
+L__a8_x2,uU0
+L__a8_x3,uU0%a%b*c
+?=}u%dU1%e_
+?=}u%dU2%f_
+?=}u%dU3%g_]"
+      (list
+        (mx-decode4-bf2-stmts w-e "__a8_b0" "__a8_b1")
+        (mx-decode4-bf2-stmts (gt/g1 "+uR%aU16" w-e) "__a8_b2" "__a8_b3")
+        (acc8-lane p0 c0)
+        cnt-e
+        (acc8-lane p1 c1)
+        (acc8-lane p2 c2)
+        (acc8-lane p3 c3))))
 
   ;; Computes clamped SwiGLU: (clamp(u+bu,-lim,lim)+1) * (min(g+bg,lim) / (1 + expf(-alpha*min(g+bg,lim)))).
   (def mx-clamped-swiglu ((g-e any) (u-e any) (alpha-e any) (lim-e any)) -> any
     (let* ((gv (cg/c-binop 'f32 'min g-e lim-e))
-           (uv (cg/c-binop 'f32 'min (cg/c-binop 'f32 'max u-e (cg/c-unop 'f32 'neg lim-e)) lim-e))
-           (den (cg/c-binop 'f32 'add (cg/c-lit 'f32 1.0)
-                            (mx-expf (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'mul alpha-e gv))))))
-      (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'add uv (cg/c-lit 'f32 1.0))
-                  (cg/c-binop 'f32 'div gv den))))
+           (uv (gt/g2 "+fm+fM%a!fn%b%b" u-e lim-e))
+           (den (gt/g2 "+f+F$1,MQ+f.+fM!fn+f.%a%bF$-88,F$1.4426950408889634," alpha-e gv)))
+      (gt/g3 "+f.+f+%aF$1,+f/%b%c" uv gv den)))
 
   ;; Full 32-lane butterfly warp sum reduction on f32 var in place.
   (def mx-warp-sum-f32 ((vname str)) -> (list any)
@@ -158,50 +149,38 @@
 
   ;; Order-preserving BF16 + expert-id 32-bit key for max.u32 top-k routing (NaN-last, smallest-e tie-break).
   (def mx-bf16-key ((bf16-u32 any) (e-u32 any)) -> any
-    (let* ((mag (cg/c-binop 'u32 'bit-and bf16-u32 (cg/c-lit 'u32 32767)))
-           (neg (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and bf16-u32 (cg/c-lit 'u32 32768)) (cg/c-lit 'u32 0)))
-           (ord-n (cg/c-select 'u32 neg
-                               (cg/c-binop 'u32 'bit-and (cg/c-unop 'u32 'bit-not bf16-u32) (cg/c-lit 'u32 65535))
-                               (cg/c-binop 'u32 'bit-xor bf16-u32 (cg/c-lit 'u32 32768))))
-           (ord-nan (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 mag (cg/c-lit 'u32 32640)) (cg/c-lit 'u32 0) ord-n))
-           (ord (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 mag (cg/c-lit 'u32 0)) (cg/c-lit 'u32 32768) ord-nan)))
-      (cg/c-binop 'u32 'bit-or
-                  (cg/c-binop 'u32 'shl ord (cg/c-lit 'u32 9))
-                  (cg/c-binop 'u32 'sub (cg/c-lit 'u32 256) e-u32))))
+    (let* ((mag (gt/g1 "+u&%aU32767" bf16-u32))
+           (neg (gt/g1 "=#u+u&%aU32768U0" bf16-u32))
+           (ord-n (gt/g2 "Xu%a+u&!u~%bU65535+u^%bU32768" neg bf16-u32))
+           (ord-nan (gt/g2 "Xu=}u%aU32640U0%b" mag ord-n))
+           (ord (gt/g2 "Xu==u%aU0U32768%b" mag ord-nan)))
+      (gt/g2 "+uo+uL%aU9+u-U256%b" ord e-u32)))
 
   ;; Decodes 32-bit bf16_key back to f32 (ord == 0 -> qNaN).
   (def mx-key-to-f32 ((key any)) -> any
-    (let* ((ord (cg/c-binop 'u32 'shr key (cg/c-lit 'u32 9)))
-           (pos (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and ord (cg/c-lit 'u32 32768)) (cg/c-lit 'u32 0)))
-           (bf (cg/c-select 'u32 pos
-                            (cg/c-binop 'u32 'bit-xor ord (cg/c-lit 'u32 32768))
-                            (cg/c-binop 'u32 'bit-and (cg/c-unop 'u32 'bit-not ord) (cg/c-lit 'u32 65535))))
-           (fval (cg/c-bitcast 'f32 'u32 (cg/c-binop 'u32 'shl bf (cg/c-lit 'u32 16)))))
-      (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 ord (cg/c-lit 'u32 0)) (mx-qnan) fval)))
+    (let* ((ord (gt/g1 "+uR%aU9" key))
+           (pos (gt/g1 "=#u+u&%aU32768U0" ord))
+           (bf (gt/g2 "Xu%a+u^%bU32768+u&!u~%bU65535" pos ord))
+           (fval (gt/g1 "cfu+uL%aU16" bf)))
+      (gt/g2 "Xf==u%aU0cfuU2143289344%b" ord fval)))
 
   ;; Updates (bv, be, bok) if candidate (a, ea, oka) is strictly better (NaN-last, smallest-e tie-break).
   (def mx-is-better-stmts ((a-e any) (ea-e any) (oka-e any) (bv str) (be str) (bok str)) -> (list any)
-    (let* ((bvv (cg/c-var 'f32 bv)) (bev (cg/c-var 'u32 be)) (bokv (cg/c-var 'u32 bok))
-           (av (cg/c-var 'f32 "__ib_a")) (eav (cg/c-var 'u32 "__ib_e"))
-           (okav (cg/c-var 'u32 "__ib_ok"))
-           (anan (cg/c-cmp-u 'nan 'f32 av av)) (bnan (cg/c-cmp-u 'nan 'f32 bvv bvv))
-           (val-better (cg/c-binop 'bool 'bit-or
-                                   (cg/c-cmp 'gt 'f32 av bvv)
-                                   (cg/c-binop 'bool 'bit-and
-                                               (cg/c-unop 'bool 'not (cg/c-cmp 'lt 'f32 av bvv))
-                                               (cg/c-cmp 'lt 'u32 eav bev))))
-           (cmp-ok (cg/c-select 'bool (cg/c-binop 'bool 'bit-xor anan bnan) (cg/c-unop 'bool 'not anan) val-better))
-           (better (cg/c-binop 'bool 'bit-and
-                               (cg/c-cmp 'ne 'u32 okav (cg/c-lit 'u32 0))
-                               (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'u32 bokv (cg/c-lit 'u32 0)) cmp-ok))))
-      (cg/c-seq
-        (list
-          (cg/c-let "__ib_a" 'f32 a-e)
-          (cg/c-let "__ib_e" 'u32 ea-e)
-          (cg/c-let "__ib_ok" 'u32 oka-e)
-          (cg/c-if better
-            (list (cg/c-set bv 'f32 av) (cg/c-set be 'u32 eav) (cg/c-set bok 'u32 (cg/c-lit 'u32 1)))
-            nil)))))
+    (let* ((bvv (cg/c-var 'f32 bv))
+           (bev (cg/c-var 'u32 be))
+           (bokv (cg/c-var 'u32 bok))
+           (bnan (cg/c-cmp-u 'nan 'f32 bvv bvv))
+           (val-better (gt/g2 "+bo=}ff__ib_a,%a+b&!b!={ff__ib_a,%a={uu__ib_e,%b" bvv bev))
+           (cmp-ok (gt/g2 "Xb+b^#?ff__ib_a,f__ib_a,%a!b!#?ff__ib_a,f__ib_a,%b" bnan val-better))
+           (better (gt/g2 "+b&=#uu__ib_ok,U0+bo==u%aU0%b" bokv cmp-ok)))
+      (gt/gn "Q[
+L__ib_a,f%a
+L__ib_e,u%b
+L__ib_ok,u%c
+?%d[
+S%eff__ib_a,
+S%fuu__ib_e,
+S%guU1]_]" (list a-e ea-e oka-e better bv be bok))))
 
   ;; Accumulates unrolled items over i .. n-1.
   (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)

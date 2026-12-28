@@ -6,59 +6,41 @@
 
 (module emit_streams
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export streams-kernels emit-streams-ptx-result
           emit-streams-ptx emit-streams-ptx-header)
 
   ;; Shifts u64 expression x left by shift bits (identity when shift is 0).
   (def- shl-opt ((x any) (shift i64)) -> any
-    (if (fx= shift 0) x (cg/c-binop 'u64 'shl x (cg/c-lit 'u32 shift))))
+    (if (fx= shift 0) x (gt/g2 "+wL%aU%b" x shift)))
 
   ;; Builds one fused multi-tensor bucket pack or unpack kernel parameterized by element width.
   (def- k-bucket ((name str) (ty sym) (shift i64) (pack-p bool)) -> cg/CabiKernel
-    (let ((flat (cg/c-var 'u64 "flat"))
-          (ptrs (cg/c-var 'u64 "ptrs"))
-          (offs (cg/c-var 'u64 "offs"))
-          (n-v (cg/c-var 'i32 "n"))
-          (tot (cg/c-var 'u64 "total"))
-          (idx (cg/c-var 'u64 "idx"))
-          (lo (cg/c-var 'i32 "lo"))
-          (hi (cg/c-var 'i32 "hi"))
-          (mid (cg/c-var 'i32 "mid"))
-          (t-addr (cg/c-var 'u64 "t_addr"))
-          (f-addr (cg/c-var 'u64 "f_addr")))
-      (cg/make-cabikernel
+    (let ((idx (cg/c-var 'u64 "idx")))
+      (gt/g4 "N%a[kflat,kptrs,koffs,jn,ijtotal,w]___[
+Lidx,wAwCwuxxCwuxWCwuxt
+?=]wwidx,wtotal,[
+.]_
+Llo,iI0
+Lhi,iin,
+&={i+i+ilo,I1ihi,[
+Lmid,i+iR+i+ilo,ihi,U1
+Lmoff,wDwGPwoffs,+wLCwiimid,U3
+?=[wwmoff,widx,[
+Slo,iimid,][
+Shi,iimid,]]
+Llo_b,w+wLCwiilo,U3
+Lt_off,wDwGPwoffs,wlo_b,
+Lt_ptr,wDwGPwptrs,wlo_b,
+Lt_addr,wPwt_ptr,%b
+Lf_addr,wPwflat,%c%d]"
         name
-        (list (cg/cparam-ptr "flat") (cg/cparam-ptr "ptrs") (cg/cparam-ptr "offs")
-              (cg/cparam-scalar "n" 'i32) (cg/cparam-scalar "total" 'u64))
-        nil nil nil
-        (list
-          (cg/c-let "idx" 'u64
-                    (cg/c-mad 'u64
-                              (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x))
-                              (cg/c-cast 'u64 'u32 (cg/c-coord 'bdim-x))
-                              (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
-          (cg/c-if (cg/c-cmp 'ge 'u64 idx tot) (list (cg/c-return)) nil)
-          (cg/c-let "lo" 'i32 (cg/c-lit 'i32 0))
-          (cg/c-let "hi" 'i32 n-v)
-          (cg/c-while (cg/c-cmp 'lt 'i32 (cg/c-binop 'i32 'add lo (cg/c-lit 'i32 1)) hi)
-            (list
-              (cg/c-let "mid" 'i32 (cg/c-binop 'i32 'shr (cg/c-binop 'i32 'add lo hi) (cg/c-lit 'u32 1)))
-              (cg/c-let "moff" 'u64
-                        (cg/c-ld 'u64 'global-nc
-                                 (cg/c-ptr-add offs (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 mid) (cg/c-lit 'u32 3)))))
-              (cg/c-if (cg/c-cmp 'le 'u64 (cg/c-var 'u64 "moff") idx)
-                (list (cg/c-set "lo" 'i32 mid))
-                (list (cg/c-set "hi" 'i32 mid)))))
-          (cg/c-let "lo_b" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 lo) (cg/c-lit 'u32 3)))
-          (cg/c-let "t_off" 'u64 (cg/c-ld 'u64 'global-nc (cg/c-ptr-add offs (cg/c-var 'u64 "lo_b"))))
-          (cg/c-let "t_ptr" 'u64 (cg/c-ld 'u64 'global-nc (cg/c-ptr-add ptrs (cg/c-var 'u64 "lo_b"))))
-          (cg/c-let "t_addr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "t_ptr")
-                                                (shl-opt (cg/c-binop 'u64 'sub idx (cg/c-var 'u64 "t_off")) shift)))
-          (cg/c-let "f_addr" 'u64 (cg/c-ptr-add flat (shl-opt idx shift)))
-          (if pack-p
-            (cg/c-st 'global ty f-addr (cg/c-ld ty 'global t-addr))
-            (cg/c-st 'global ty t-addr (cg/c-ld ty 'global f-addr)))))))
+        (shl-opt (gt/g "+w-widx,wt_off,") shift)
+        (shl-opt idx shift)
+        (if pack-p
+          (gt/g1 "Tg%awf_addr,D%agwt_addr," ty)
+          (gt/g1 "Tg%awt_addr,D%agwf_addr," ty)))))
 
   ;; Returns the ordered list of all 8 fused bucket pack/unpack CabiKernel definitions.
   (def streams-kernels () -> (list any)

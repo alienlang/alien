@@ -6,6 +6,7 @@
 
 (module emit_rl_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export u32-lit i32-lit u64-lit f32-lit
           v-u32 v-i32 v-u64 v-f32 v-u16
           u32-add u32-sub u32-mul u32-and u32-or u32-shl u32-shr
@@ -115,11 +116,11 @@
   (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (u64-add base idx-u64))
-      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
-      ((fx= elem-bytes 8) (u64-add base (u64-shl idx-u64 (u32-lit 3))))
-      ((fx= elem-bytes 16) (u64-add base (u64-shl idx-u64 (u32-lit 4))))
-      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+w+%a+wL%bU1" base idx-u64))
+      ((fx= elem-bytes 4) (gt/g2 "+w+%a+wL%bU2" base idx-u64))
+      ((fx= elem-bytes 8) (gt/g2 "+w+%a+wL%bU3" base idx-u64))
+      ((fx= elem-bytes 16) (gt/g2 "+w+%a+wL%bU4" base idx-u64))
+      (t (gt/g3 "+w+%a+w.%bW%c" base idx-u64 elem-bytes))))
 
   ;; Flattens a list of statement lists into one flat list in O(N).
   (def- flat-go ((xss (list any)) (acc (list any))) -> (list any)
@@ -137,16 +138,16 @@
 
   ;; Emits warp butterfly max reduction matching CUDA (o > v) ? o : v on f32 variable vname.
   (def rl-warp-max ((vname str)) -> (list any)
-    (let ((v (v-f32 vname)) (m (u32-lit 4294967295)) (c (u32-lit 31)))
+    (let ((v (v-f32 vname)))
       (flat-stmts
-        (list
-          (list (cg/c-let "__wo" 'f32 (f32-lit 0.0)))
+        (gt/g1 "[[
+L__wo,fF$0,]%a]"
           (unroll-stmts 0 5
             (lambda (i)
               (let ((sh (cond ((fx= i 0) 16) ((fx= i 1) 8) ((fx= i 2) 4) ((fx= i 3) 2) (t 1))))
-                (list
-                  (cg/c-set "__wo" 'f32 (cg/c-shfl 'f32 'bfly v (u32-lit sh) c m))
-                  (cg/c-set vname 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__wo") v) (v-f32 "__wo") v))))))))))
+                (gt/g3 "[
+S__wo,fqfF%aU%bU31U4294967295
+S%cfXf=}ff__wo,%af__wo,%a]" v sh vname))))))))
 
   ;; Emits warp butterfly sum reduction on f32 variable vname across all 32 lanes.
   (def rl-warp-sum ((vname str)) -> (list any) (list (cg/c-warp-sum-f32 vname)))
@@ -157,313 +158,275 @@
 
   ;; Loads a single bf16 or f32 element from ptr[idx] into dst-var according to is-bf16-e.
   (def rl-load-elem-stmts ((dst-var str) (ptr-e any) (idx-e any) (is-bf16-e any)) -> (list any)
-    (list
-      (cg/c-if (cg/c-cmp 'ne 'i32 is-bf16-e (i32-lit 0))
-        (list (cg/c-set dst-var 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ptr-off ptr-e idx-e 2)))))
-        (list (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'global (ptr-off ptr-e idx-e 4)))))))
+    (gt/g4 "[
+?=#i%aI0[
+S%bfeDhg+w+%c+wL%dU1][
+S%bfDfg+w+%c+wL%dU2]]" is-bf16-e dst-var ptr-e idx-e))
 
   ;; Zeroes a bf16 or f32 row dlogits[row_off .. row_off + V) across 256 threads (128-bit vectorized when aligned).
   (def rl-zero-row-stmts ((dlogits-e any) (roff-e any) (v-e any) (is-bf16-e any) (tid-e any)) -> (list any)
-    (list
-      (cg/c-if (cg/c-cmp 'ne 'i32 is-bf16-e (i32-lit 0))
-        (list
-          (cg/c-let "__zdst" 'u64 (ptr-off dlogits-e roff-e 2))
-          (cg/c-if (cg/c-binop 'bool 'bit-and
-                               (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 7)) (i32-lit 0))
-                               (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__zdst") (u64-lit 15)) (u64-lit 0)))
-            (list
-              (cg/c-let "__zn4" 'i32 (i32-shr v-e (u32-lit 3)))
-              (cg/c-for "__zj" 'i32 (u32-to-i32 tid-e) (v-i32 "__zn4") (i32-lit 256)
-                (list (cg/c-stv 'global 'u32 4 (ptr-off (v-u64 "__zdst") (i32-to-u64 (v-i32 "__zj")) 16)
-                                (list (u32-lit 0) (u32-lit 0) (u32-lit 0) (u32-lit 0))))))
-            (list
-              (cg/c-for "__zj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                (list (cg/c-st 'global 'u16 (ptr-off (v-u64 "__zdst") (i32-to-u64 (v-i32 "__zj")) 2) (cg/c-lit 'u16 0)))))))
-        (list
-          (cg/c-let "__zdst" 'u64 (ptr-off dlogits-e roff-e 4))
-          (cg/c-if (cg/c-binop 'bool 'bit-and
-                               (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 3)) (i32-lit 0))
-                               (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__zdst") (u64-lit 15)) (u64-lit 0)))
-            (list
-              (cg/c-let "__zn4" 'i32 (i32-shr v-e (u32-lit 2)))
-              (cg/c-for "__zj" 'i32 (u32-to-i32 tid-e) (v-i32 "__zn4") (i32-lit 256)
-                (list (cg/c-stv 'global 'f32 4 (ptr-off (v-u64 "__zdst") (i32-to-u64 (v-i32 "__zj")) 16)
-                                (list (f32-lit 0.0) (f32-lit 0.0) (f32-lit 0.0) (f32-lit 0.0))))))
-            (list
-              (cg/c-for "__zj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                (list (cg/c-st 'global 'f32 (ptr-off (v-u64 "__zdst") (i32-to-u64 (v-i32 "__zj")) 4) (f32-lit 0.0))))))))))
+    (gt/gn "[
+?=#i%aI0[
+L__zdst,w+w+%b+wL%cU1
+?+b&==i+i&%dI7I0==w+w&w__zdst,W15W0[
+L__zn4,i+iR%dU3
+@__zj,iCiu%ei__zn4,I256[
+Zgu4+w+w__zdst,+wLCwii__zj,U4[U0U0U0U0]]][
+@__zj,iCiu%e%dI256[
+Tgh+w+w__zdst,+wLCwii__zj,U1Kh0]]][
+L__zdst,w+w+%b+wL%cU2
+?+b&==i+i&%dI3I0==w+w&w__zdst,W15W0[
+L__zn4,i+iR%dU2
+@__zj,iCiu%ei__zn4,I256[
+Zgf4+w+w__zdst,+wLCwii__zj,U4[F$0,F$0,F$0,F$0,]]][
+@__zj,iCiu%e%dI256[
+Tgf+w+w__zdst,+wLCwii__zj,U2F$0,]]]]" (list is-bf16-e dlogits-e roff-e v-e tid-e)))
 
   ;; Emits row max pass over logits[roff..roff+V) into mx-var (bf16 or f32, 128-bit vectorized when aligned).
   (def- row-max-pass ((logits-e any) (roff-e any) (v-e any) (is-bf16-e any) (tid-e any)) -> (list any)
     (let ((upd (lambda (f-e)
-                 (list (cg/c-let "__mf" 'f32 f-e)
-                       (cg/c-set "__mx" 'f32
-                                 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__mf") (v-f32 "__mx"))
-                                              (v-f32 "__mf") (v-f32 "__mx")))))))
-      (list
-        (cg/c-if (cg/c-cmp 'ne 'i32 is-bf16-e (i32-lit 0))
-          (list
-            (cg/c-let "__lsrc" 'u64 (ptr-off logits-e roff-e 2))
-            (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 7)) (i32-lit 0))
-                                 (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__lsrc") (u64-lit 15)) (u64-lit 0)))
-              (list
-                (cg/c-let "__ln4" 'i32 (i32-shr v-e (u32-lit 3)))
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) (v-i32 "__ln4") (i32-lit 256)
-                  (flat-stmts
-                    (list
-                      (list
-                        (cg/c-let "__u0" 'u32 (u32-lit 0)) (cg/c-let "__u1" 'u32 (u32-lit 0))
-                        (cg/c-let "__u2" 'u32 (u32-lit 0)) (cg/c-let "__u3" 'u32 (u32-lit 0))
-                        (cg/c-ldv 'global 'u32 4 (list "__u0" "__u1" "__u2" "__u3")
-                                  (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 16)))
-                      (unroll-stmts 0 4
-                        (lambda (k)
-                          (let ((uk (v-u32 (cat "__u" (str k)))))
-                            (flat-stmts (list (upd (cg/c-bf16x2-lo-f32 uk)) (upd (cg/c-bf16x2-hi-f32 uk)))))))))))
-              (list
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                  (upd (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 2))))))))
-          (list
-            (cg/c-let "__lsrc" 'u64 (ptr-off logits-e roff-e 4))
-            (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 3)) (i32-lit 0))
-                                 (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__lsrc") (u64-lit 15)) (u64-lit 0)))
-              (list
-                (cg/c-let "__ln4" 'i32 (i32-shr v-e (u32-lit 2)))
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) (v-i32 "__ln4") (i32-lit 256)
-                  (flat-stmts
-                    (list
-                      (list
-                        (cg/c-let "__f0" 'f32 (f32-lit 0.0)) (cg/c-let "__f1" 'f32 (f32-lit 0.0))
-                        (cg/c-let "__f2" 'f32 (f32-lit 0.0)) (cg/c-let "__f3" 'f32 (f32-lit 0.0))
-                        (cg/c-ldv 'global 'f32 4 (list "__f0" "__f1" "__f2" "__f3")
-                                  (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 16)))
-                      (unroll-stmts 0 4 (lambda (k) (upd (v-f32 (cat "__f" (str k))))))))))
-              (list
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                  (upd (cg/c-ld 'f32 'global (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 4)))))))))))
+                 (gt/g1 "[
+L__mf,f%a
+S__mx,fXf=}ff__mf,f__mx,f__mf,f__mx,]" f-e))))
+      (gt/gn "[
+?=#i%aI0[
+L__lsrc,w+w+%b+wL%cU1
+?+b&==i+i&%dI7I0==w+w&w__lsrc,W15W0[
+L__ln4,i+iR%dU3
+@__lj,iCiu%ei__ln4,I256%f][
+@__lj,iCiu%e%dI256%g]][
+L__lsrc,w+w+%b+wL%cU2
+?+b&==i+i&%dI3I0==w+w&w__lsrc,W15W0[
+L__ln4,i+iR%dU2
+@__lj,iCiu%ei__ln4,I256%h][
+@__lj,iCiu%e%dI256%i]]]"
+        (list
+          is-bf16-e
+          logits-e
+          roff-e
+          v-e
+          tid-e
+          (flat-stmts
+            (gt/g1 "[[
+L__u0,uU0
+L__u1,uU0
+L__u2,uU0
+L__u3,uU0
+Vgu4['__u0,'__u1,'__u2,'__u3,]+w+w__lsrc,+wLCwii__lj,U4]%a]"
+              (unroll-stmts 0 4
+                (lambda (k)
+                  (let ((uk (v-u32 (cat "__u" (str k)))))
+                    (flat-stmts (list (upd (cg/c-bf16x2-lo-f32 uk)) (upd (cg/c-bf16x2-hi-f32 uk)))))))))
+          (upd (gt/g "eDhg+w+w__lsrc,+wLCwii__lj,U1"))
+          (flat-stmts
+            (gt/g1 "[[
+L__f0,fF$0,
+L__f1,fF$0,
+L__f2,fF$0,
+L__f3,fF$0,
+Vgf4['__f0,'__f1,'__f2,'__f3,]+w+w__lsrc,+wLCwii__lj,U4]%a]"
+              (unroll-stmts 0 4 (lambda (k) (upd (v-f32 (cat "__f" (str k))))))))
+          (upd (gt/g "Dfg+w+w__lsrc,+wLCwii__lj,U2"))))))
 
   ;; Emits row sum-exp pass over logits[roff..roff+V) relative to __rmax into __se.
   (def- row-sumexp-pass ((logits-e any) (roff-e any) (v-e any) (is-bf16-e any) (tid-e any)) -> (list any)
     (let ((acc (lambda (f-e)
-                 (list (cg/c-set "__se" 'f32
-                                 (f32-add (v-f32 "__se") (cg/c-expf-ieee (f32-sub f-e (v-f32 "__rmax")))))))))
-      (list
-        (cg/c-if (cg/c-cmp 'ne 'i32 is-bf16-e (i32-lit 0))
-          (list
-            (cg/c-let "__lsrc" 'u64 (ptr-off logits-e roff-e 2))
-            (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 7)) (i32-lit 0))
-                                 (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__lsrc") (u64-lit 15)) (u64-lit 0)))
-              (list
-                (cg/c-let "__ln4" 'i32 (i32-shr v-e (u32-lit 3)))
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) (v-i32 "__ln4") (i32-lit 256)
-                  (flat-stmts
-                    (list
-                      (list
-                        (cg/c-let "__u0" 'u32 (u32-lit 0)) (cg/c-let "__u1" 'u32 (u32-lit 0))
-                        (cg/c-let "__u2" 'u32 (u32-lit 0)) (cg/c-let "__u3" 'u32 (u32-lit 0))
-                        (cg/c-ldv 'global 'u32 4 (list "__u0" "__u1" "__u2" "__u3")
-                                  (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 16)))
-                      (unroll-stmts 0 4
-                        (lambda (k)
-                          (let ((uk (v-u32 (cat "__u" (str k)))))
-                            (flat-stmts (list (acc (cg/c-bf16x2-lo-f32 uk)) (acc (cg/c-bf16x2-hi-f32 uk)))))))))))
-              (list
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                  (acc (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 2))))))))
-          (list
-            (cg/c-let "__lsrc" 'u64 (ptr-off logits-e roff-e 4))
-            (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 3)) (i32-lit 0))
-                                 (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__lsrc") (u64-lit 15)) (u64-lit 0)))
-              (list
-                (cg/c-let "__ln4" 'i32 (i32-shr v-e (u32-lit 2)))
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) (v-i32 "__ln4") (i32-lit 256)
-                  (flat-stmts
-                    (list
-                      (list
-                        (cg/c-let "__f0" 'f32 (f32-lit 0.0)) (cg/c-let "__f1" 'f32 (f32-lit 0.0))
-                        (cg/c-let "__f2" 'f32 (f32-lit 0.0)) (cg/c-let "__f3" 'f32 (f32-lit 0.0))
-                        (cg/c-ldv 'global 'f32 4 (list "__f0" "__f1" "__f2" "__f3")
-                                  (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 16)))
-                      (unroll-stmts 0 4 (lambda (k) (acc (v-f32 (cat "__f" (str k))))))))))
-              (list
-                (cg/c-for "__lj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                  (acc (cg/c-ld 'f32 'global (ptr-off (v-u64 "__lsrc") (i32-to-u64 (v-i32 "__lj")) 4)))))))))))
+                 (gt/g1 "[
+S__se,f+f+f__se,~f+f-%af__rmax,]" f-e))))
+      (gt/gn "[
+?=#i%aI0[
+L__lsrc,w+w+%b+wL%cU1
+?+b&==i+i&%dI7I0==w+w&w__lsrc,W15W0[
+L__ln4,i+iR%dU3
+@__lj,iCiu%ei__ln4,I256%f][
+@__lj,iCiu%e%dI256%g]][
+L__lsrc,w+w+%b+wL%cU2
+?+b&==i+i&%dI3I0==w+w&w__lsrc,W15W0[
+L__ln4,i+iR%dU2
+@__lj,iCiu%ei__ln4,I256%h][
+@__lj,iCiu%e%dI256%i]]]"
+        (list
+          is-bf16-e
+          logits-e
+          roff-e
+          v-e
+          tid-e
+          (flat-stmts
+            (gt/g1 "[[
+L__u0,uU0
+L__u1,uU0
+L__u2,uU0
+L__u3,uU0
+Vgu4['__u0,'__u1,'__u2,'__u3,]+w+w__lsrc,+wLCwii__lj,U4]%a]"
+              (unroll-stmts 0 4
+                (lambda (k)
+                  (let ((uk (v-u32 (cat "__u" (str k)))))
+                    (flat-stmts (list (acc (cg/c-bf16x2-lo-f32 uk)) (acc (cg/c-bf16x2-hi-f32 uk)))))))))
+          (acc (gt/g "eDhg+w+w__lsrc,+wLCwii__lj,U1"))
+          (flat-stmts
+            (gt/g1 "[[
+L__f0,fF$0,
+L__f1,fF$0,
+L__f2,fF$0,
+L__f3,fF$0,
+Vgf4['__f0,'__f1,'__f2,'__f3,]+w+w__lsrc,+wLCwii__lj,U4]%a]"
+              (unroll-stmts 0 4 (lambda (k) (acc (v-f32 (cat "__f" (str k))))))))
+          (acc (gt/g "Dfg+w+w__lsrc,+wLCwii__lj,U2"))))))
 
   ;; Computes exact log-sum-exp of logits[roff..roff+V) across 256 threads via smem into dst-var.
   (def rl-row-lse-stmts ((dst-var str) (logits-e any) (roff-e any) (v-e any)
                          (is-bf16-e any) (tid-e any) (sm-name str)) -> (list any)
     (let ((sm (cg/c-smem-base sm-name)))
       (flat-stmts
-        (list
+        (gt/gn "[[
+L__lwarp,u+uR%aU5
+L__llane,u+u&%aU31
+L__mx,fF$-3.402823466e38,]%b%c[
+?==uu__llane,U0[
+T@f+u+%d+uLu__lwarp,U2f__mx,]_
+B0
+?==uu__lwarp,U0%e_
+B0
+L__rmax,fDf@%d
+B0
+L__se,fF$0,]%f[
+G__se,][
+?==uu__llane,U0[
+T@f+u+%d+uLu__lwarp,U2f__se,]_
+B0
+?==uu__lwarp,U0%g_
+B0
+S%hfDf@%d]]"
           (list
-            (cg/c-let "__lwarp" 'u32 (u32-shr tid-e (u32-lit 5)))
-            (cg/c-let "__llane" 'u32 (u32-and tid-e (u32-lit 31)))
-            (cg/c-let "__mx" 'f32 (f32-lit -3.402823466e38)))
-          (row-max-pass logits-e roff-e v-e is-bf16-e tid-e)
-          (rl-warp-max "__mx")
-          (list
-            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "__llane") (u32-lit 0))
-              (list (cg/c-st 'shared 'f32 (u32-add sm (u32-shl (v-u32 "__lwarp") (u32-lit 2))) (v-f32 "__mx")))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "__lwarp") (u32-lit 0))
-              (flat-stmts
-                (list
-                  (list
-                    (cg/c-let "__bm" 'f32 (f32-lit -3.402823466e38))
-                    (cg/c-if (cg/c-cmp 'lt 'u32 (v-u32 "__llane") (u32-lit 8))
-                      (list (cg/c-set "__bm" 'f32 (cg/c-ld 'f32 'shared (u32-add sm (u32-shl (v-u32 "__llane") (u32-lit 2))))))
-                      nil))
-                  (rl-warp-max "__bm")
-                  (list
-                    (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "__llane") (u32-lit 0))
-                      (list (cg/c-st 'shared 'f32 sm (v-f32 "__bm")))
-                      nil))))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-let "__rmax" 'f32 (cg/c-ld 'f32 'shared sm))
-            (cg/c-sync 0)
-            (cg/c-let "__se" 'f32 (f32-lit 0.0)))
-          (row-sumexp-pass logits-e roff-e v-e is-bf16-e tid-e)
-          (rl-warp-sum "__se")
-          (list
-            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "__llane") (u32-lit 0))
-              (list (cg/c-st 'shared 'f32 (u32-add sm (u32-shl (v-u32 "__lwarp") (u32-lit 2))) (v-f32 "__se")))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "__lwarp") (u32-lit 0))
-              (flat-stmts
-                (list
-                  (list
-                    (cg/c-let "__bs" 'f32 (f32-lit 0.0))
-                    (cg/c-if (cg/c-cmp 'lt 'u32 (v-u32 "__llane") (u32-lit 8))
-                      (list (cg/c-set "__bs" 'f32 (cg/c-ld 'f32 'shared (u32-add sm (u32-shl (v-u32 "__llane") (u32-lit 2))))))
-                      nil))
-                  (rl-warp-sum "__bs")
-                  (list
-                    (cg/c-if (cg/c-cmp 'eq 'u32 (v-u32 "__llane") (u32-lit 0))
-                      (list
-                        (cg/c-let "__lgs" 'f32 (f32-lit 0.0))
-                        (cg/c-logf-ieee "__lgs" (v-f32 "__bs"))
-                        (cg/c-st 'shared 'f32 sm (f32-add (v-f32 "__rmax") (v-f32 "__lgs"))))
-                      nil))))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'shared sm)))))))
+            tid-e
+            (row-max-pass logits-e roff-e v-e is-bf16-e tid-e)
+            (rl-warp-max "__mx")
+            sm
+            (flat-stmts
+              (gt/g2 "[[
+L__bm,fF$-3.402823466e38,
+?={uu__llane,U8[
+S__bm,fDf@+u+%a+uLu__llane,U2]_]%b[
+?==uu__llane,U0[
+T@f%af__bm,]_]]" sm (rl-warp-max "__bm")))
+            (row-sumexp-pass logits-e roff-e v-e is-bf16-e tid-e)
+            (flat-stmts
+              (gt/g1 "[[
+L__bs,fF$0,
+?={uu__llane,U8[
+S__bs,fDf@+u+%a+uLu__llane,U2]_][
+G__bs,][
+?==uu__llane,U0[
+L__lgs,fF$0,~D__lgs,f__bs,
+T@f%a+f+f__rmax,f__lgs,]_]]" sm))
+            dst-var)))))
 
   ;; Writes dlogits[roff..roff+V) = w * (exp(logits - lse) - 1_{j == y}) across 256 threads.
   (def rl-write-dlogits-row-stmts ((logits-e any) (dlogits-e any) (roff-e any) (v-e any) (y-e any)
                                    (lse-e any) (w-e any) (is-bf16-e any) (tid-e any)) -> (list any)
     (let ((grad-e (lambda (val-e j-e)
-                    (f32-mul w-e (f32-sub (cg/c-expf-ieee (f32-sub val-e lse-e))
-                                          (cg/c-select 'f32 (cg/c-cmp 'eq 'i32 j-e y-e) (f32-lit 1.0) (f32-lit 0.0)))))))
-      (list
-        (cg/c-if (cg/c-cmp 'ne 'i32 is-bf16-e (i32-lit 0))
-          (list
-            (cg/c-let "__wsrc" 'u64 (ptr-off logits-e roff-e 2))
-            (cg/c-let "__wdst" 'u64 (ptr-off dlogits-e roff-e 2))
-            (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-binop 'bool 'bit-and
-                                             (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 7)) (i32-lit 0))
-                                             (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__wsrc") (u64-lit 15)) (u64-lit 0)))
-                                 (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__wdst") (u64-lit 15)) (u64-lit 0)))
-              (list
-                (cg/c-let "__wn4" 'i32 (i32-shr v-e (u32-lit 3)))
-                (cg/c-for "__wj" 'i32 (u32-to-i32 tid-e) (v-i32 "__wn4") (i32-lit 256)
-                  (flat-stmts
-                    (list
-                      (list
-                        (cg/c-let "__u0" 'u32 (u32-lit 0)) (cg/c-let "__u1" 'u32 (u32-lit 0))
-                        (cg/c-let "__u2" 'u32 (u32-lit 0)) (cg/c-let "__u3" 'u32 (u32-lit 0))
-                        (cg/c-ldv 'global 'u32 4 (list "__u0" "__u1" "__u2" "__u3")
-                                  (ptr-off (v-u64 "__wsrc") (i32-to-u64 (v-i32 "__wj")) 16))
-                        (cg/c-let "__base" 'i32 (i32-shl (v-i32 "__wj") (u32-lit 3))))
-                      (unroll-stmts 0 4
-                        (lambda (k)
-                          (let ((uk (v-u32 (cat "__u" (str k)))))
-                            (list
-                              (cg/c-let (cat "__o" (str k)) 'u32
-                                        (cg/c-pack-bf16x2
-                                          (grad-e (cg/c-bf16x2-lo-f32 uk) (i32-add (v-i32 "__base") (i32-lit (fx* k 2))))
-                                          (grad-e (cg/c-bf16x2-hi-f32 uk) (i32-add (v-i32 "__base") (i32-lit (fx+ (fx* k 2) 1))))))))))
-                      (list (cg/c-stv 'global 'u32 4 (ptr-off (v-u64 "__wdst") (i32-to-u64 (v-i32 "__wj")) 16)
-                                      (list (v-u32 "__o0") (v-u32 "__o1") (v-u32 "__o2") (v-u32 "__o3"))))))))
-              (list
-                (cg/c-for "__wj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                  (list
-                    (cg/c-let "__g" 'f32
-                              (grad-e (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ptr-off (v-u64 "__wsrc") (i32-to-u64 (v-i32 "__wj")) 2)))
-                                      (v-i32 "__wj")))
-                    (cg/c-st 'global 'u16 (ptr-off (v-u64 "__wdst") (i32-to-u64 (v-i32 "__wj")) 2)
-                             (cg/c-f32-to-bf16 (v-f32 "__g"))))))))
-          (list
-            (cg/c-let "__wsrc" 'u64 (ptr-off logits-e roff-e 4))
-            (cg/c-let "__wdst" 'u64 (ptr-off dlogits-e roff-e 4))
-            (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-binop 'bool 'bit-and
-                                             (cg/c-cmp 'eq 'i32 (i32-and v-e (i32-lit 3)) (i32-lit 0))
-                                             (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__wsrc") (u64-lit 15)) (u64-lit 0)))
-                                 (cg/c-cmp 'eq 'u64 (u64-and (v-u64 "__wdst") (u64-lit 15)) (u64-lit 0)))
-              (list
-                (cg/c-let "__wn4" 'i32 (i32-shr v-e (u32-lit 2)))
-                (cg/c-for "__wj" 'i32 (u32-to-i32 tid-e) (v-i32 "__wn4") (i32-lit 256)
-                  (list
-                    (cg/c-let "__f0" 'f32 (f32-lit 0.0)) (cg/c-let "__f1" 'f32 (f32-lit 0.0))
-                    (cg/c-let "__f2" 'f32 (f32-lit 0.0)) (cg/c-let "__f3" 'f32 (f32-lit 0.0))
-                    (cg/c-ldv 'global 'f32 4 (list "__f0" "__f1" "__f2" "__f3")
-                              (ptr-off (v-u64 "__wsrc") (i32-to-u64 (v-i32 "__wj")) 16))
-                    (cg/c-let "__base" 'i32 (i32-shl (v-i32 "__wj") (u32-lit 2)))
-                    (cg/c-stv 'global 'f32 4 (ptr-off (v-u64 "__wdst") (i32-to-u64 (v-i32 "__wj")) 16)
-                              (list (grad-e (v-f32 "__f0") (v-i32 "__base"))
-                                    (grad-e (v-f32 "__f1") (i32-add (v-i32 "__base") (i32-lit 1)))
-                                    (grad-e (v-f32 "__f2") (i32-add (v-i32 "__base") (i32-lit 2)))
-                                    (grad-e (v-f32 "__f3") (i32-add (v-i32 "__base") (i32-lit 3))))))))
-              (list
-                (cg/c-for "__wj" 'i32 (u32-to-i32 tid-e) v-e (i32-lit 256)
-                  (list
-                    (cg/c-st 'global 'f32 (ptr-off (v-u64 "__wdst") (i32-to-u64 (v-i32 "__wj")) 4)
-                             (grad-e (cg/c-ld 'f32 'global (ptr-off (v-u64 "__wsrc") (i32-to-u64 (v-i32 "__wj")) 4))
-                                     (v-i32 "__wj"))))))))))))
+                    (gt/gn "+f.%a+f-~f+f-%b%cXf==i%d%eF$1,F$0," (list w-e val-e lse-e j-e y-e)))))
+      (gt/gn "[
+?=#i%aI0[
+L__wsrc,w+w+%b+wL%cU1
+L__wdst,w+w+%d+wL%cU1
+?+b&+b&==i+i&%eI7I0==w+w&w__wsrc,W15W0==w+w&w__wdst,W15W0[
+L__wn4,i+iR%eU3
+@__wj,iCiu%fi__wn4,I256%g][
+@__wj,iCiu%f%eI256[
+L__g,f%h
+Tgh+w+w__wdst,+wLCwii__wj,U1Ef__g,]]][
+L__wsrc,w+w+%b+wL%cU2
+L__wdst,w+w+%d+wL%cU2
+?+b&+b&==i+i&%eI3I0==w+w&w__wsrc,W15W0==w+w&w__wdst,W15W0[
+L__wn4,i+iR%eU2
+@__wj,iCiu%fi__wn4,I256[
+L__f0,fF$0,
+L__f1,fF$0,
+L__f2,fF$0,
+L__f3,fF$0,
+Vgf4['__f0,'__f1,'__f2,'__f3,]+w+w__wsrc,+wLCwii__wj,U4
+L__base,i+iLi__wj,U2
+Zgf4+w+w__wdst,+wLCwii__wj,U4[%i%j%k%l]]][
+@__wj,iCiu%f%eI256[
+Tgf+w+w__wdst,+wLCwii__wj,U2%m]]]]"
+        (list
+          is-bf16-e
+          logits-e
+          roff-e
+          dlogits-e
+          v-e
+          tid-e
+          (flat-stmts
+            (gt/g1 "[[
+L__u0,uU0
+L__u1,uU0
+L__u2,uU0
+L__u3,uU0
+Vgu4['__u0,'__u1,'__u2,'__u3,]+w+w__wsrc,+wLCwii__wj,U4
+L__base,i+iLi__wj,U3]%a[
+Zgu4+w+w__wdst,+wLCwii__wj,U4[u__o0,u__o1,u__o2,u__o3,]]]"
+              (unroll-stmts 0 4
+                (lambda (k)
+                  (let ((uk (v-u32 (cat "__u" (str k)))))
+                    (gt/g3 "[
+L%auH%b%c]"
+                      (cat "__o" (str k))
+                      (grad-e (cg/c-bf16x2-lo-f32 uk) (gt/g1 "+i+i__base,I%a" (fx* k 2)))
+                      (grad-e (cg/c-bf16x2-hi-f32 uk) (gt/g1 "+i+i__base,I%a"
+                                                        (fx+ (fx* k 2) 1)))))))))
+          (grad-e (gt/g "eDhg+w+w__wsrc,+wLCwii__wj,U1")
+                  (v-i32 "__wj"))
+          (grad-e (v-f32 "__f0") (v-i32 "__base"))
+          (grad-e (v-f32 "__f1") (gt/g "+i+i__base,I1"))
+          (grad-e (v-f32 "__f2") (gt/g "+i+i__base,I2"))
+          (grad-e (v-f32 "__f3") (gt/g "+i+i__base,I3"))
+          (grad-e (gt/g "Dfg+w+w__wsrc,+wLCwii__wj,U2")
+                  (v-i32 "__wj"))))))
 
   ;; Computes GRPO clipped surrogate + Schulman KL weight into dst-w and accumulates metrics[0..3].
   (def rl-grpo-core-stmts ((dst-w str) (lp-e any) (idx-u64 any) (lp-old-ptr any) (lp-ref-ptr any)
                            (adv-ptr any) (metrics-ptr any) (clip-eps any) (beta-kl any) (inv-nv any)) -> (list any)
-    (list
-      (cg/c-let "__lp" 'f32 lp-e)
-      (cg/c-let "__lpo" 'f32 (v-f32 "__lp"))
-      (cg/c-if (cg/c-cmp 'ne 'u64 lp-old-ptr (u64-lit 0))
-        (list (cg/c-set "__lpo" 'f32 (cg/c-ld 'f32 'global (ptr-off lp-old-ptr idx-u64 4))))
-        nil)
-      (cg/c-let "__lpr" 'f32 (cg/c-ld 'f32 'global (ptr-off lp-ref-ptr idx-u64 4)))
-      (cg/c-let "__a" 'f32 (cg/c-ld 'f32 'global (ptr-off adv-ptr idx-u64 4)))
-      (cg/c-let "__lr" 'f32 (f32-sub (v-f32 "__lp") (v-f32 "__lpo")))
-      (cg/c-set "__lr" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__lr") (f32-lit 20.0)) (f32-lit 20.0) (v-f32 "__lr")))
-      (cg/c-set "__lr" 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 (v-f32 "__lr") (f32-lit -20.0)) (f32-lit -20.0) (v-f32 "__lr")))
-      (cg/c-let "__r" 'f32 (cg/c-expf-ieee (v-f32 "__lr")))
-      (cg/c-let "__lo" 'f32 (f32-sub (f32-lit 1.0) clip-eps))
-      (cg/c-let "__hi" 'f32 (f32-add (f32-lit 1.0) clip-eps))
-      (cg/c-let "__rc" 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 (v-f32 "__r") (v-f32 "__lo")) (v-f32 "__lo")
-                                         (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__r") (v-f32 "__hi")) (v-f32 "__hi") (v-f32 "__r"))))
-      (cg/c-let "__s1" 'f32 (f32-mul (v-f32 "__r") (v-f32 "__a")))
-      (cg/c-let "__s2" 'f32 (f32-mul (v-f32 "__rc") (v-f32 "__a")))
-      (cg/c-let "__clip" 'bool (cg/c-cmp 'lt 'f32 (v-f32 "__s2") (v-f32 "__s1")))
-      (cg/c-let "__pg" 'f32 (f32-neg (cg/c-select 'f32 (cg/c-var 'bool "__clip") (v-f32 "__s2") (v-f32 "__s1"))))
-      (cg/c-let "__dpg" 'f32 (cg/c-select 'f32 (cg/c-var 'bool "__clip") (f32-lit 0.0) (f32-neg (v-f32 "__s1"))))
-      (cg/c-let "__del" 'f32 (f32-sub (v-f32 "__lpr") (v-f32 "__lp")))
-      (cg/c-set "__del" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__del") (f32-lit 20.0)) (f32-lit 20.0) (v-f32 "__del")))
-      (cg/c-set "__del" 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 (v-f32 "__del") (f32-lit -20.0)) (f32-lit -20.0) (v-f32 "__del")))
-      (cg/c-let "__ed" 'f32 (cg/c-expf-ieee (v-f32 "__del")))
-      (cg/c-let "__kl" 'f32 (f32-sub (f32-sub (v-f32 "__ed") (v-f32 "__del")) (f32-lit 1.0)))
-      (cg/c-let "__dkl" 'f32 (f32-sub (f32-lit 1.0) (v-f32 "__ed")))
-      (cg/c-let "__tloss" 'f32 (f32-mul (f32-add (v-f32 "__pg") (f32-mul beta-kl (v-f32 "__kl"))) inv-nv))
-      (cg/c-set dst-w 'f32 (f32-mul (f32-neg (f32-add (v-f32 "__dpg") (f32-mul beta-kl (v-f32 "__dkl")))) inv-nv))
-      (rl-atomic-add-f32 metrics-ptr (v-f32 "__tloss"))
-      (rl-atomic-add-f32 (u64-add metrics-ptr (u64-lit 4)) (f32-mul (v-f32 "__kl") inv-nv))
-      (rl-atomic-add-f32 (u64-add metrics-ptr (u64-lit 8)) (f32-mul (v-f32 "__pg") inv-nv))
-      (cg/c-if (cg/c-var 'bool "__clip")
-        (list (rl-atomic-add-f32 (u64-add metrics-ptr (u64-lit 12)) inv-nv))
-        nil))))
+    (gt/gn "[
+L__lp,f%a
+L__lpo,ff__lp,
+?=#w%bW0[
+S__lpo,fDfg+w+%b+wL%cU2]_
+L__lpr,fDfg+w+%d+wL%cU2
+L__a,fDfg+w+%e+wL%cU2
+L__lr,f+f-f__lp,f__lpo,
+S__lr,fXf=}ff__lr,F$20,F$20,f__lr,
+S__lr,fXf={ff__lr,F$-20,F$-20,f__lr,
+L__r,f~ff__lr,
+L__lo,f+f-F$1,%f
+L__hi,f+f+F$1,%f
+L__rc,fXf={ff__r,f__lo,f__lo,Xf=}ff__r,f__hi,f__hi,f__r,
+L__s1,f+f.f__r,f__a,
+L__s2,f+f.f__rc,f__a,
+L__clip,b={ff__s2,f__s1,
+L__pg,f!fnXfb__clip,f__s2,f__s1,
+L__dpg,fXfb__clip,F$0,!fnf__s1,
+L__del,f+f-f__lpr,f__lp,
+S__del,fXf=}ff__del,F$20,F$20,f__del,
+S__del,fXf={ff__del,F$-20,F$-20,f__del,
+L__ed,f~ff__del,
+L__kl,f+f-+f-f__ed,f__del,F$1,
+L__dkl,f+f-F$1,f__ed,
+L__tloss,f+f.+f+f__pg,+f.%gf__kl,%h
+S%if+f.!fn+f+f__dpg,+f.%gf__dkl,%h
+~v$s+f%jf__tloss,
+~v$s+f+w+%jW4+f.f__kl,%h
+~v$s+f+w+%jW8+f.f__pg,%h
+?b__clip,[
+~v$s+f+w+%jW12%h]_]"
+      (list
+        lp-e
+        lp-old-ptr
+        idx-u64
+        lp-ref-ptr
+        adv-ptr
+        clip-eps
+        beta-kl
+        inv-nv
+        dst-w
+        metrics-ptr))))

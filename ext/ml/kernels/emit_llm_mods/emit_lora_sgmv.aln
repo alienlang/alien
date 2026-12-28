@@ -7,34 +7,36 @@
 
 (module emit_lora_sgmv
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_flash_attn_common :as c)
   (export bf16-f32-fma2-stmts bf16-bf16-fma2-stmts emit-lora-sgmv-ptx)
 
   ;; Accumulates packed BF16x2 u32 var pk-v against f32 vars (a0-v, a1-v) into (acc0-v, acc1-v).
   (def bf16-f32-fma2-stmts ((pk-v str) (a0-v str) (a1-v str) (acc0-v str) (acc1-v str)
                             (x-first bool)) -> (list any)
-    (let ((lo (cg/c-bf16x2-lo-f32 (c/vu pk-v)))
-          (hi (cg/c-bf16x2-hi-f32 (c/vu pk-v))))
+    (let ((lo (gt/g1 "nu%a" pk-v))
+          (hi (gt/g1 "ou%a" pk-v)))
       (if x-first
-        (list (cg/c-set acc0-v 'f32 (c/f-fma lo (c/vf a0-v) (c/vf acc0-v)))
-              (cg/c-set acc1-v 'f32 (c/f-fma hi (c/vf a1-v) (c/vf acc1-v))))
-        (list (cg/c-set acc0-v 'f32 (c/f-fma (c/vf a0-v) lo (c/vf acc0-v)))
-              (cg/c-set acc1-v 'f32 (c/f-fma (c/vf a1-v) hi (c/vf acc1-v)))))))
+        (gt/gn "[
+S%afaf%bf%cf%a
+S%dfaf%ef%ff%d]" (list acc0-v lo a0-v acc1-v hi a1-v))
+        (gt/gn "[
+S%afaff%b%cf%a
+S%dfaff%e%ff%d]" (list acc0-v a0-v lo acc1-v a1-v hi)))))
 
   ;; Accumulates packed BF16x2 u32 var xp-v against packed BF16x2 u32 var ap-v into (acc0-v, acc1-v).
   (def bf16-bf16-fma2-stmts ((xp-v str) (ap-v str) (acc0-v str) (acc1-v str)) -> (list any)
-    (list
-      (cg/c-set acc0-v 'f32
-                (c/f-fma (cg/c-bf16x2-lo-f32 (c/vu xp-v)) (cg/c-bf16x2-lo-f32 (c/vu ap-v)) (c/vf acc0-v)))
-      (cg/c-set acc1-v 'f32
-                (c/f-fma (cg/c-bf16x2-hi-f32 (c/vu xp-v)) (cg/c-bf16x2-hi-f32 (c/vu ap-v)) (c/vf acc1-v)))))
+    (gt/g4 "[
+S%afafnu%bnu%cf%a
+S%dfafou%bou%cf%d]" acc0-v xp-v ap-v acc1-v))
 
   ;; Unpacks packed F16x2 u32 var pk-v and accumulates against f32 vars (h0-v, h1-v) into (acc0-v, acc1-v).
   (def- f16-sh-fma2-stmts ((pk-v str) (h0-v str) (h1-v str) (acc0-v str) (acc1-v str)) -> (list any)
-    (let ((lo (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (c/vu pk-v))))
-          (hi (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (c/u-shr (c/vu pk-v) (c/u32 16))))))
-      (list (cg/c-set acc0-v 'f32 (c/f-fma (c/vf h0-v) lo (c/vf acc0-v)))
-            (cg/c-set acc1-v 'f32 (c/f-fma (c/vf h1-v) hi (c/vf acc1-v))))))
+    (let ((lo (gt/g1 "~hChuu%a" pk-v))
+          (hi (gt/g1 "~hChu+uRu%aU16" pk-v)))
+      (gt/gn "[
+S%afaff%b%cf%a
+S%dfaff%e%ff%d]" (list acc0-v h0-v lo acc1-v h1-v hi))))
 
   ;; Emits 4 unrolled packed-half (f16 or bf16) x smem-f32 FMA steps across p0..p3 and lx0..lx7.
   (def- sgmv-sh-quad-stmts ((is-f16 bool) (four-way bool)) -> (list any)
@@ -55,477 +57,397 @@
   ;; Loads 4 typed elements (f32/f16/bf16 selected by f32-p/f16-p predicates) from addr-e into v0..v3.
   (def- sgmv-load4-stmts ((addr-e any) (f32-p str) (f16-p str) (vs (list str))) -> (list any)
     (let ((v0 (nth 0 vs)) (v1 (nth 1 vs)) (v2 (nth 2 vs)) (v3 (nth 3 vs)))
-      (list
-        (cg/c-if (c/vp f32-p)
-          (list (cg/c-ldv 'global 'f32 4 vs addr-e))
-          (list
-            (cg/c-ldv 'global 'u16 4 (list "q0" "q1" "q2" "q3") addr-e)
-            (cg/c-if (c/vp f16-p)
-              (list (cg/c-set v0 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q0")))
-                    (cg/c-set v1 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q1")))
-                    (cg/c-set v2 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q2")))
-                    (cg/c-set v3 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q3"))))
-              (list (cg/c-set v0 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q0")))
-                    (cg/c-set v1 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q1")))
-                    (cg/c-set v2 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q2")))
-                    (cg/c-set v3 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q3"))))))))))
+      (gt/gn "[
+?b%a[
+Vgf4%b%c][
+Vgh4['q0,'q1,'q2,'q3,]%c
+?b%d[
+S%ef~hvhq0,
+S%ff~hvhq1,
+S%gf~hvhq2,
+S%hf~hvhq3,][
+S%efevhq0,
+S%ffevhq1,
+S%gfevhq2,
+S%hfevhq3,]]]" (list f32-p vs addr-e f16-p v0 v1 v2 v3))))
 
   ;; Loads 1 typed scalar element (f32/f16/bf16 selected by f32-p/f16-p) from addr-e into dst-v.
   (def- sgmv-load-scalar-stmts ((addr-e any) (f32-p str) (f16-p str) (dst-v str)) -> (list any)
-    (list
-      (cg/c-if (c/vp f32-p)
-        (list (cg/c-set dst-v 'f32 (cg/c-ld 'f32 'global addr-e)))
-        (list
-          (cg/c-set "q0" 'u16 (cg/c-ld 'u16 'global addr-e))
-          (cg/c-if (c/vp f16-p)
-            (list (cg/c-set dst-v 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q0"))))
-            (list (cg/c-set dst-v 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q0")))))))))
+    (gt/g4 "[
+?b%a[
+S%bfDfg%c][
+Sq0,hDhg%c
+?b%d[
+S%bf~hvhq0,][
+S%bfevhq0,]]]" f32-p dst-v addr-e f16-p))
 
   ;; 4-way independent FMA accumulation of lx0..lx3 * la0..la3 into sum0..sum3.
   (def- sgmv-dot4-stmts () -> (list any)
-    (list (cg/c-set "sum0" 'f32 (c/f-fma (c/vf "lx0") (c/vf "la0") (c/vf "sum0")))
-          (cg/c-set "sum1" 'f32 (c/f-fma (c/vf "lx1") (c/vf "la1") (c/vf "sum1")))
-          (cg/c-set "sum2" 'f32 (c/f-fma (c/vf "lx2") (c/vf "la2") (c/vf "sum2")))
-          (cg/c-set "sum3" 'f32 (c/f-fma (c/vf "lx3") (c/vf "la3") (c/vf "sum3")))))
+    (gt/g "[
+Ssum0,fafflx0,fla0,fsum0,
+Ssum1,fafflx1,fla1,fsum1,
+Ssum2,fafflx2,fla2,fsum2,
+Ssum3,fafflx3,fla3,fsum3,]"))
 
   ;; Folds sum0..sum3 into sum0.
   (def- sgmv-reduce4-stmts () -> (list any)
-    (list (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum1")))
-          (cg/c-set "sum2" 'f32 (c/f-add (c/vf "sum2") (c/vf "sum3")))
-          (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum2")))))
+    (gt/g "[
+Ssum0,f+f+fsum0,fsum1,
+Ssum2,f+f+fsum2,fsum3,
+Ssum0,f+f+fsum0,fsum2,]"))
 
   ;; Builds the inner contraction loops (bf16_v8, f32_v4, generic vec4, scalar) of lora_sgmv_shrink.
   (def- sgmv-shrink-loops () -> (list any)
     (let ((bf16-loop
             (c/flat-concat
-              (list
-                (list
-                  (cg/c-let "j" 'u32 (c/u-shl (c/vu "lane") (c/u32 3)))
-                  (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-mulw (c/vu "j") (c/u32 2))))
-                  (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-mulw (c/vu "j") (c/u32 2))))
-                  (cg/c-while (cg/c-cmp 'lt 'u32 (c/vu "j") (c/vu "k"))
-                    (c/flat-concat
-                      (list
-                        (list (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3") (c/vu64 "xp"))
-                              (cg/c-ldv 'global 'u32 4 (list "r0" "r1" "r2" "r3") (c/vu64 "ap")))
-                        (bf16-bf16-fma2-stmts "p0" "r0" "sum0" "sum1")
-                        (bf16-bf16-fma2-stmts "p1" "r1" "sum2" "sum3")
-                        (bf16-bf16-fma2-stmts "p2" "r2" "sum0" "sum1")
-                        (bf16-bf16-fma2-stmts "p3" "r3" "sum2" "sum3")
-                        (list (cg/c-set "j" 'u32 (c/u-add (c/vu "j") (c/u32 256)))
-                              (cg/c-set "xp" 'u64 (c/u64-add (c/vu64 "xp") (c/u64 512)))
-                              (cg/c-set "ap" 'u64 (c/u64-add (c/vu64 "ap") (c/u64 512))))))))
+              (gt/g2 "[[
+Lj,u+uLulane,U3
+Lxp,w+w+wxrow,mwuuj,U2
+Lap,w+w+warow,mwuuj,U2
+&={uuj,uk,%a]%b]"
+                (c/flat-concat
+                  (gt/g4 "[[
+Vgu4['p0,'p1,'p2,'p3,]wxp,
+Vgu4['r0,'r1,'r2,'r3,]wap,]%a%b%c%d[
+Sj,u+u+uj,U256
+Sxp,w+w+wxp,W512
+Sap,w+w+wap,W512]]"
+                    (bf16-bf16-fma2-stmts "p0" "r0" "sum0" "sum1")
+                    (bf16-bf16-fma2-stmts "p1" "r1" "sum2" "sum3")
+                    (bf16-bf16-fma2-stmts "p2" "r2" "sum0" "sum1")
+                    (bf16-bf16-fma2-stmts "p3" "r3" "sum2" "sum3")))
                 (sgmv-reduce4-stmts))))
           (f32-loop
             (c/flat-concat
-              (list
-                (list
-                  (cg/c-let "j" 'u32 (c/u-shl (c/vu "lane") (c/u32 2)))
-                  (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-mulw (c/vu "j") (c/u32 4))))
-                  (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-mulw (c/vu "j") (c/u32 4))))
-                  (cg/c-while (cg/c-cmp 'lt 'u32 (c/vu "j") (c/vu "k"))
-                    (c/flat-concat
-                      (list
-                        (list (cg/c-ldv 'global 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu64 "xp"))
-                              (cg/c-ldv 'global 'f32 4 (list "la0" "la1" "la2" "la3") (c/vu64 "ap")))
-                        (sgmv-dot4-stmts)
-                        (list (cg/c-set "j" 'u32 (c/u-add (c/vu "j") (c/u32 128)))
-                              (cg/c-set "xp" 'u64 (c/u64-add (c/vu64 "xp") (c/u64 512)))
-                              (cg/c-set "ap" 'u64 (c/u64-add (c/vu64 "ap") (c/u64 512))))))))
+              (gt/g2 "[[
+Lj,u+uLulane,U2
+Lxp,w+w+wxrow,mwuuj,U4
+Lap,w+w+warow,mwuuj,U4
+&={uuj,uk,%a]%b]"
+                (c/flat-concat
+                  (gt/g1 "[[
+Vgf4['lx0,'lx1,'lx2,'lx3,]wxp,
+Vgf4['la0,'la1,'la2,'la3,]wap,]%a[
+Sj,u+u+uj,U128
+Sxp,w+w+wxp,W512
+Sap,w+w+wap,W512]]" (sgmv-dot4-stmts)))
                 (sgmv-reduce4-stmts))))
           (vec-loop
             (c/flat-concat
-              (list
-                (list
-                  (cg/c-for "j" 'u32 (c/u-shl (c/vu "lane") (c/u32 2)) (c/vu "k") (c/u32 128)
-                    (c/flat-concat
-                      (list
-                        (list (cg/c-let "j64" 'u64 (c/u64-u32 (c/vu "j")))
-                              (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-shl (c/vu64 "j64") (c/vu "xs"))))
-                              (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-shl (c/vu64 "j64") (c/vu "as")))))
-                        (sgmv-load4-stmts (c/vu64 "xp") "xf32" "xf16" (list "lx0" "lx1" "lx2" "lx3"))
-                        (sgmv-load4-stmts (c/vu64 "ap") "af32" "af16" (list "la0" "la1" "la2" "la3"))
-                        (sgmv-dot4-stmts)))))
+              (gt/g2 "[[
+@j,u+uLulane,U2uk,U128%a]%b]"
+                (c/flat-concat
+                  (gt/g3 "[[
+Lj64,wCwuuj,
+Lxp,w+w+wxrow,+wLwj64,uxs,
+Lap,w+w+warow,+wLwj64,uas,]%a%b%c]"
+                    (sgmv-load4-stmts (c/vu64 "xp") "xf32" "xf16" (list "lx0" "lx1" "lx2" "lx3"))
+                    (sgmv-load4-stmts (c/vu64 "ap") "af32" "af16" (list "la0" "la1" "la2" "la3"))
+                    (sgmv-dot4-stmts)))
                 (sgmv-reduce4-stmts))))
           (scal-loop
-            (list
-              (cg/c-for "j" 'u32 (c/vu "lane") (c/vu "k") (c/u32 32)
-                (c/flat-concat
-                  (list
-                    (list (cg/c-let "j64" 'u64 (c/u64-u32 (c/vu "j")))
-                          (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-shl (c/vu64 "j64") (c/vu "xs"))))
-                          (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-shl (c/vu64 "j64") (c/vu "as")))))
-                    (sgmv-load-scalar-stmts (c/vu64 "xp") "xf32" "xf16" "lx0")
-                    (sgmv-load-scalar-stmts (c/vu64 "ap") "af32" "af16" "la0")
-                    (list (cg/c-set "sum0" 'f32 (c/f-fma (c/vf "lx0") (c/vf "la0") (c/vf "sum0"))))))))))
-      (list
-        (cg/c-let "k8" 'bool (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "k") (c/u32 7)) (c/u32 0)))
-        (cg/c-if (c/p-and (c/vp "k8") (c/p-and (c/vp "xbf16") (c/vp "abf16")))
-          bf16-loop
-          (list
-            (cg/c-if (c/p-and (c/vp "k8") (c/p-and (c/vp "xf32") (c/vp "af32")))
-              f32-loop
-              (list
-                (cg/c-if (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "k") (c/u32 3)) (c/u32 0))
-                  vec-loop
-                  scal-loop))))))))
+            (gt/g1 "[
+@j,uulane,uk,U32%a]"
+              (c/flat-concat
+                (gt/g2 "[[
+Lj64,wCwuuj,
+Lxp,w+w+wxrow,+wLwj64,uxs,
+Lap,w+w+warow,+wLwj64,uas,]%a%b[
+Ssum0,fafflx0,fla0,fsum0,]]"
+                  (sgmv-load-scalar-stmts (c/vu64 "xp") "xf32" "xf16" "lx0")
+                  (sgmv-load-scalar-stmts (c/vu64 "ap") "af32" "af16" "la0"))))))
+      (gt/g4 "[
+Lk8,b==u+u&uk,U7U0
+?+b&bk8,+b&bxbf16,babf16,%a[
+?+b&bk8,+b&bxf32,baf32,%b[
+?==u+u&uk,U3U0%c%d]]]" bf16-loop f32-loop vec-loop scal-loop)))
 
   ;; Builds lora_sgmv_shrink: multi-adapter shrink H[row, col] = dot(X[row, :], A[id, col, :]).
   (def- kernel-sgmv-shrink () -> cg/CabiKernel
-    (cg/make-cabikernel
-      "lora_sgmv_shrink"
-      (list (cg/cparam-raw "x" 'u64) (cg/cparam-raw "a" 'u64)
-            (cg/cparam-raw "ids" 'u64) (cg/cparam-raw "h" 'u64)
-            (cg/cparam-raw "batch" 'u32) (cg/cparam-raw "adapters" 'u32)
-            (cg/cparam-raw "k" 'u32) (cg/cparam-raw "rank" 'u32)
-            (cg/cparam-raw "xdtype" 'u32) (cg/cparam-raw "adtype" 'u32))
-      nil 128 nil
+    (gt/g1 "Nlora_sgmv_shrink,[~Bx,w~Ba,w~Bids,w~Bh,w~Bbatch,u~Badapters,u~Bk,u~Brank,u~Bxdtype,u~Badtype,u]_128_%a"
       (c/flat-concat
-        (list
-          (list
-            (cg/c-let "row" 'u32 (cg/c-coord 'bid-y))
-            (cg/c-let "tile" 'u32 (cg/c-coord 'bid-x))
-            (cg/c-let "thread" 'u32 (cg/c-coord 'tid-x))
-            (cg/c-let "lane" 'u32 (c/u-and (c/vu "thread") (c/u32 31)))
-            (cg/c-let "warp" 'u32 (c/u-shr (c/vu "thread") (c/u32 5)))
-            (cg/c-let "col" 'u32 (c/u-mad (c/vu "tile") (c/u32 4) (c/vu "warp")))
-            (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "row") (c/vu "batch"))
-                             (cg/c-cmp 'ge 'u32 (c/vu "col") (c/vu "rank")))
-              (list (cg/c-return)) nil)
-            (cg/c-let "id" 'u32
-                      (cg/c-ld 'u32 'global (c/u64-add (c/vu64 "ids") (c/u64-mulw (c/vu "row") (c/u32 4)))))
-            (cg/c-let "hp" 'u64
-                      (c/u64-add (c/u64-add (c/vu64 "h") (c/u64-mulw (c/vu "col") (c/u32 4)))
-                                 (c/u64-shl (c/u64-mulw (c/vu "row") (c/vu "rank")) (c/u32 2))))
-            (cg/c-let "leader" 'bool (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/u32 0)))
-            (cg/c-let "sum0" 'f32 (c/f-zero))
-            (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "id") (c/vu "adapters"))
-              (list (cg/c-pred-st (c/vp "leader") 'global 'f32 (c/vu64 "hp") (c/vf "sum0"))
-                    (cg/c-return))
-              nil)
-            (cg/c-let "xf32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "xdtype") (c/u32 0)))
-            (cg/c-let "xf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "xdtype") (c/u32 7)))
-            (cg/c-let "xbf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "xdtype") (c/u32 8)))
-            (cg/c-let "af32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "adtype") (c/u32 0)))
-            (cg/c-let "af16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "adtype") (c/u32 7)))
-            (cg/c-let "abf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "adtype") (c/u32 8)))
-            (cg/c-let "xs" 'u32 (cg/c-select 'u32 (c/vp "xf32") (c/u32 2) (c/u32 1)))
-            (cg/c-let "as" 'u32 (cg/c-select 'u32 (c/vp "af32") (c/u32 2) (c/u32 1)))
-            (cg/c-let "xrow" 'u64
-                      (c/u64-add (c/vu64 "x") (c/u64-shl (c/u64-mulw (c/vu "row") (c/vu "k")) (c/vu "xs"))))
-            (cg/c-let "arow" 'u64
-                      (c/u64-add (c/vu64 "a")
-                                 (c/u64-shl
-                                   (c/u64-add (c/u64-mul (c/u64-u32 (c/vu "id")) (c/u64-mulw (c/vu "k") (c/vu "rank")))
-                                              (c/u64-mulw (c/vu "col") (c/vu "k")))
-                                   (c/vu "as"))))
-            (cg/c-let "sum1" 'f32 (c/f-zero)) (cg/c-let "sum2" 'f32 (c/f-zero))
-            (cg/c-let "sum3" 'f32 (c/f-zero))
-            (cg/c-let "lx0" 'f32 (c/f-zero)) (cg/c-let "lx1" 'f32 (c/f-zero))
-            (cg/c-let "lx2" 'f32 (c/f-zero)) (cg/c-let "lx3" 'f32 (c/f-zero))
-            (cg/c-let "la0" 'f32 (c/f-zero)) (cg/c-let "la1" 'f32 (c/f-zero))
-            (cg/c-let "la2" 'f32 (c/f-zero)) (cg/c-let "la3" 'f32 (c/f-zero))
-            (cg/c-let "p0" 'u32 (c/u32 0)) (cg/c-let "p1" 'u32 (c/u32 0))
-            (cg/c-let "p2" 'u32 (c/u32 0)) (cg/c-let "p3" 'u32 (c/u32 0))
-            (cg/c-let "r0" 'u32 (c/u32 0)) (cg/c-let "r1" 'u32 (c/u32 0))
-            (cg/c-let "r2" 'u32 (c/u32 0)) (cg/c-let "r3" 'u32 (c/u32 0))
-            (cg/c-let "q0" 'u16 (cg/c-lit 'u16 0)) (cg/c-let "q1" 'u16 (cg/c-lit 'u16 0))
-            (cg/c-let "q2" 'u16 (cg/c-lit 'u16 0)) (cg/c-let "q3" 'u16 (cg/c-lit 'u16 0)))
-          (sgmv-shrink-loops)
-          (c/warp-sum-f32-stmts "sum0")
-          (list (cg/c-pred-st (c/vp "leader") 'global 'f32 (c/vu64 "hp") (c/vf "sum0")))))))
+        (gt/g2 "[[
+Lrow,uxY
+Ltile,uxx
+Lthread,uxt
+Llane,u+u&uthread,U31
+Lwarp,u+uRuthread,U5
+Lcol,uAuutile,U4uwarp,
+?+bo=]uurow,ubatch,=]uucol,urank,[
+.]_
+Lid,uDug+w+wids,mwuurow,U4
+Lhp,w+w++w+wh,mwuucol,U4+wLmwuurow,urank,U2
+Lleader,b==uulane,U0
+Lsum0,fF$0,
+?=]uuid,uadapters,[
+tbleader,gfwhp,fsum0,
+.]_
+Lxf32,b==uuxdtype,U0
+Lxf16,b==uuxdtype,U7
+Lxbf16,b==uuxdtype,U8
+Laf32,b==uuadtype,U0
+Laf16,b==uuadtype,U7
+Labf16,b==uuadtype,U8
+Lxs,uXubxf32,U2U1
+Las,uXubaf32,U2U1
+Lxrow,w+w+wx,+wLmwuurow,uk,uxs,
+Larow,w+w+wa,+wL+w++w.Cwuuid,mwuuk,urank,mwuucol,uk,uas,
+Lsum1,fF$0,
+Lsum2,fF$0,
+Lsum3,fF$0,
+Llx0,fF$0,
+Llx1,fF$0,
+Llx2,fF$0,
+Llx3,fF$0,
+Lla0,fF$0,
+Lla1,fF$0,
+Lla2,fF$0,
+Lla3,fF$0,
+Lp0,uU0
+Lp1,uU0
+Lp2,uU0
+Lp3,uU0
+Lr0,uU0
+Lr1,uU0
+Lr2,uU0
+Lr3,uU0
+Lq0,hKh0
+Lq1,hKh0
+Lq2,hKh0
+Lq3,hKh0]%a%b[
+tbleader,gfwhp,fsum0,]]" (sgmv-shrink-loops) (c/warp-sum-f32-stmts "sum0")))))
 
   ;; Builds the f16 or bf16 B-pool contraction paths (general rank + rank=8) of lora_sgmv_expand.
   (def- sgmv-expand-half-stmts ((is-f16 bool)) -> (list any)
     (let ((gen-path
             (c/flat-concat
-              (list
-                (list
-                  (cg/c-let "sub" 'u32 (c/u-and (c/vu "lane") (c/u32 1)))
-                  (cg/c-let "lcol" 'u32 (c/u-shr (c/vu "lane") (c/u32 1)))
-                  (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "lcol")))
-                  (cg/c-set "sum0" 'f32 (c/f-zero)) (cg/c-set "sum1" 'f32 (c/f-zero))
-                  (cg/c-set "sum2" 'f32 (c/f-zero)) (cg/c-set "sum3" 'f32 (c/f-zero))
-                  (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n"))
-                    (list
-                      (cg/c-let "brow" 'u64
-                                (c/u64-add (c/vu64 "b_ad") (c/u64-shl (c/u64-mulw (c/vu "col") (c/vu "rank")) (c/u32 1))))
-                      (cg/c-for "j" 'u32 (c/u-shl (c/vu "sub") (c/u32 3)) (c/vu "rank") (c/u32 16)
-                        (c/flat-concat
-                          (list
-                            (list
-                              (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3")
-                                        (c/u64-add (c/vu64 "brow") (c/u64-mulw (c/vu "j") (c/u32 2))))
-                              (cg/c-let "sa" 'u32 (c/u-mad (c/vu "j") (c/u32 4) (c/vu "sh_base")))
-                              (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu "sa"))
-                              (cg/c-ldv 'shared 'f32 4 (list "lx4" "lx5" "lx6" "lx7") (c/u-add (c/vu "sa") (c/u32 16))))
-                            (sgmv-sh-quad-stmts is-f16 is-f16)))))
-                    nil))
-                (if is-f16 (sgmv-reduce4-stmts) (list (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum1")))))
-                (list
-                  (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 1)))
-                  (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "sub") (c/u32 0)) 'shared 'f32
-                                (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "lcol")) (c/u32 4) (c/vu "sy_base"))
-                                (c/vf "sum0"))))))
-          (r8-path
-            (list
-              (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "lane")))
-              (cg/c-if (c/p-and (cg/c-cmp 'lt 'u32 (c/vu "lane") (c/u32 16))
-                                (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n")))
+              (gt/g2 "[[
+Lsub,u+u&ulane,U1
+Llcol,u+uRulane,U1
+Lcol,u+u+uwcol0,ulcol,
+Ssum0,fF$0,
+Ssum1,fF$0,
+Ssum2,fF$0,
+Ssum3,fF$0,
+?={uucol,un,[
+Lbrow,w+w+wb_ad,+wLmwuucol,urank,U1
+@j,u+uLusub,U3urank,U16%a]_]%b[
+Ssum0,f+f+fsum0,qfFfsum0,U1U31U4294967295
+t==uusub,U0@fAuAuuwarp,U16ulcol,U4usy_base,fsum0,]]"
                 (c/flat-concat
-                  (list
-                    (list
-                      (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3")
-                                (c/u64-add (c/vu64 "b_ad") (c/u64-mulw (c/vu "col") (c/u32 16))))
-                      (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu "sh_base"))
-                      (cg/c-ldv 'shared 'f32 4 (list "lx4" "lx5" "lx6" "lx7") (c/u-add (c/vu "sh_base") (c/u32 16)))
-                      (cg/c-set "sum0" 'f32 (c/f-zero)) (cg/c-set "sum1" 'f32 (c/f-zero)))
-                    (sgmv-sh-quad-stmts is-f16 nil)
-                    (list
-                      (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum1")))
-                      (cg/c-st 'shared 'f32
-                               (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "lane")) (c/u32 4) (c/vu "sy_base"))
-                               (c/vf "sum0")))))
-                nil))))
-      (list (cg/c-if (c/vp "r8") r8-path gen-path))))
+                  (gt/g1 "[[
+Vgu4['p0,'p1,'p2,'p3,]+w+wbrow,mwuuj,U2
+Lsa,uAuuj,U4ush_base,
+V@f4['lx0,'lx1,'lx2,'lx3,]usa,
+V@f4['lx4,'lx5,'lx6,'lx7,]+u+usa,U16]%a]" (sgmv-sh-quad-stmts is-f16 is-f16)))
+                (if is-f16 (sgmv-reduce4-stmts) (gt/g "[
+Ssum0,f+f+fsum0,fsum1,]")))))
+          (r8-path
+            (gt/g1 "[
+Lcol,u+u+uwcol0,ulane,
+?+b&={uulane,U16={uucol,un,%a_]"
+              (c/flat-concat
+                (gt/g1 "[[
+Vgu4['p0,'p1,'p2,'p3,]+w+wb_ad,mwuucol,U16
+V@f4['lx0,'lx1,'lx2,'lx3,]ush_base,
+V@f4['lx4,'lx5,'lx6,'lx7,]+u+ush_base,U16
+Ssum0,fF$0,
+Ssum1,fF$0,]%a[
+Ssum0,f+f+fsum0,fsum1,
+T@fAuAuuwarp,U16ulane,U4usy_base,fsum0,]]" (sgmv-sh-quad-stmts is-f16 nil))))))
+      (gt/g2 "[
+?br8,%a%b]" r8-path gen-path)))
 
   ;; Builds the f32 B-pool contraction paths (general rank + rank=8) of lora_sgmv_expand.
   (def- sgmv-expand-f32-stmts () -> (list any)
     (let ((gen-path
-            (list
-              (cg/c-let "sub" 'u32 (c/u-and (c/vu "lane") (c/u32 3)))
-              (cg/c-let "lcol" 'u32 (c/u-shr (c/vu "lane") (c/u32 2)))
-              (cg/c-for "pass" 'u32 (c/u32 0) (c/u32 2) (c/u32 1)
-                (c/flat-concat
-                  (list
-                    (list
-                      (cg/c-let "t0" 'u32 (c/u-mad (c/vu "pass") (c/u32 8) (c/vu "lcol")))
-                      (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "t0")))
-                      (cg/c-set "sum0" 'f32 (c/f-zero)) (cg/c-set "sum1" 'f32 (c/f-zero))
-                      (cg/c-set "sum2" 'f32 (c/f-zero)) (cg/c-set "sum3" 'f32 (c/f-zero))
-                      (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n"))
-                        (list
-                          (cg/c-let "brow" 'u64
-                                    (c/u64-add (c/vu64 "b_ad") (c/u64-shl (c/u64-mulw (c/vu "col") (c/vu "rank")) (c/u32 2))))
-                          (cg/c-for "j" 'u32 (c/u-shl (c/vu "sub") (c/u32 2)) (c/vu "rank") (c/u32 16)
-                            (c/flat-concat
-                              (list
-                                (list
-                                  (cg/c-ldv 'global 'f32 4 (list "la0" "la1" "la2" "la3")
-                                            (c/u64-add (c/vu64 "brow") (c/u64-mulw (c/vu "j") (c/u32 4))))
-                                  (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3")
-                                            (c/u-mad (c/vu "j") (c/u32 4) (c/vu "sh_base"))))
-                                (sgmv-dot4-stmts)))))
-                        nil))
-                    (sgmv-reduce4-stmts)
-                    (list
-                      (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 2)))
-                      (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 1)))
-                      (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "sub") (c/u32 0)) 'shared 'f32
-                                    (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "t0")) (c/u32 4) (c/vu "sy_base"))
-                                    (c/vf "sum0"))))))))
+            (gt/g1 "[
+Lsub,u+u&ulane,U3
+Llcol,u+uRulane,U2
+@pass,uU0U2U1%a]"
+              (c/flat-concat
+                (gt/g2 "[[
+Lt0,uAuupass,U8ulcol,
+Lcol,u+u+uwcol0,ut0,
+Ssum0,fF$0,
+Ssum1,fF$0,
+Ssum2,fF$0,
+Ssum3,fF$0,
+?={uucol,un,[
+Lbrow,w+w+wb_ad,+wLmwuucol,urank,U2
+@j,u+uLusub,U2urank,U16%a]_]%b[
+Ssum0,f+f+fsum0,qfFfsum0,U2U31U4294967295
+Ssum0,f+f+fsum0,qfFfsum0,U1U31U4294967295
+t==uusub,U0@fAuAuuwarp,U16ut0,U4usy_base,fsum0,]]"
+                  (c/flat-concat
+                    (gt/g1 "[[
+Vgf4['la0,'la1,'la2,'la3,]+w+wbrow,mwuuj,U4
+V@f4['lx0,'lx1,'lx2,'lx3,]Auuj,U4ush_base,]%a]" (sgmv-dot4-stmts)))
+                  (sgmv-reduce4-stmts)))))
           (r8-path
-            (list
-              (cg/c-let "sub" 'u32 (c/u-and (c/vu "lane") (c/u32 1)))
-              (cg/c-let "lcol" 'u32 (c/u-shr (c/vu "lane") (c/u32 1)))
-              (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "lcol")))
-              (cg/c-set "sum0" 'f32 (c/f-zero))
-              (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n"))
-                (c/flat-concat
-                  (list
-                    (list
-                      (cg/c-let "ip" 'u64
-                                (c/u64-add (c/u64-add (c/vu64 "b_ad") (c/u64-mulw (c/vu "col") (c/u32 32)))
-                                           (c/u64-mulw (c/vu "sub") (c/u32 16))))
-                      (cg/c-ldv 'global 'f32 4 (list "la0" "la1" "la2" "la3") (c/vu64 "ip"))
-                      (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3")
-                                (c/u-mad (c/vu "sub") (c/u32 16) (c/vu "sh_base")))
-                      (cg/c-set "sum1" 'f32 (c/f-zero)) (cg/c-set "sum2" 'f32 (c/f-zero))
-                      (cg/c-set "sum3" 'f32 (c/f-zero)))
-                    (sgmv-dot4-stmts)
-                    (sgmv-reduce4-stmts)))
-                nil)
-              (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 1)))
-              (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "sub") (c/u32 0)) 'shared 'f32
-                            (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "lcol")) (c/u32 4) (c/vu "sy_base"))
-                            (c/vf "sum0")))))
-      (list (cg/c-if (c/vp "r8") r8-path gen-path))))
+            (gt/g1 "[
+Lsub,u+u&ulane,U1
+Llcol,u+uRulane,U1
+Lcol,u+u+uwcol0,ulcol,
+Ssum0,fF$0,
+?={uucol,un,%a_
+Ssum0,f+f+fsum0,qfFfsum0,U1U31U4294967295
+t==uusub,U0@fAuAuuwarp,U16ulcol,U4usy_base,fsum0,]"
+              (c/flat-concat
+                (gt/g2 "[[
+Lip,w+w++w+wb_ad,mwuucol,U32mwuusub,U16
+Vgf4['la0,'la1,'la2,'la3,]wip,
+V@f4['lx0,'lx1,'lx2,'lx3,]Auusub,U16ush_base,
+Ssum1,fF$0,
+Ssum2,fF$0,
+Ssum3,fF$0,]%a%b]" (sgmv-dot4-stmts) (sgmv-reduce4-stmts))))))
+      (gt/g2 "[
+?br8,%a%b]" r8-path gen-path)))
 
   ;; Builds the coalesced output epilogue (f32_v4, bf16_v8, scalar tail) of lora_sgmv_expand.
   (def- sgmv-expand-epilogue-stmts () -> (list any)
     (let ((out-f32-v4
-            (list
-              (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 16)) (list (cg/c-return)) nil)
-              (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3")
-                        (c/u-mad (c/vu "thread") (c/u32 16) (c/vu "sy_base")))
-              (cg/c-let "col" 'u32 (c/u-mad (c/vu "thread") (c/u32 4) (c/vu "col0")))
-              (cg/c-let "off" 'u64
-                        (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/u32 2)))
-              (cg/c-pred-ldv (c/vp "hasbase") 'global 'f32 4 (list "lb0" "lb1" "lb2" "lb3")
-                             (c/u64-add (c/vu64 "base") (c/vu64 "off")))
-              (cg/c-set "lb0" 'f32 (c/f-fma (c/vf "lx0") (c/vf "alpha") (c/vf "lb0")))
-              (cg/c-set "lb1" 'f32 (c/f-fma (c/vf "lx1") (c/vf "alpha") (c/vf "lb1")))
-              (cg/c-set "lb2" 'f32 (c/f-fma (c/vf "lx2") (c/vf "alpha") (c/vf "lb2")))
-              (cg/c-set "lb3" 'f32 (c/f-fma (c/vf "lx3") (c/vf "alpha") (c/vf "lb3")))
-              (cg/c-stv 'global 'f32 4 (c/u64-add (c/vu64 "y") (c/vu64 "off"))
-                        (list (c/vf "lb0") (c/vf "lb1") (c/vf "lb2") (c/vf "lb3")))))
+            (gt/g "[
+?=]uuthread,U16[
+.]_
+V@f4['lx0,'lx1,'lx2,'lx3,]Auuthread,U16usy_base,
+Lcol,uAuuthread,U4ucol0,
+Loff,w+wL+w+mwuurow,un,Cwuucol,U2
+~dbhasbase,gf4['lb0,'lb1,'lb2,'lb3,]+w+wbase,woff,
+Slb0,fafflx0,falpha,flb0,
+Slb1,fafflx1,falpha,flb1,
+Slb2,fafflx2,falpha,flb2,
+Slb3,fafflx3,falpha,flb3,
+Zgf4+w+wy,woff,[flb0,flb1,flb2,flb3,]]"))
           (out-bf16-v8
             (c/flat-concat
-              (list
-                (list
-                  (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 8)) (list (cg/c-return)) nil)
-                  (cg/c-let "sa" 'u32 (c/u-mad (c/vu "thread") (c/u32 32) (c/vu "sy_base")))
-                  (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu "sa"))
-                  (cg/c-ldv 'shared 'f32 4 (list "lx4" "lx5" "lx6" "lx7") (c/u-add (c/vu "sa") (c/u32 16)))
-                  (cg/c-let "col" 'u32 (c/u-mad (c/vu "thread") (c/u32 8) (c/vu "col0")))
-                  (cg/c-let "off" 'u64
-                            (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/u32 1)))
-                  (cg/c-if (c/vp "hasbase")
-                    (c/flat-concat
-                      (list
-                        (list (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3")
-                                        (c/u64-add (c/vu64 "base") (c/vu64 "off"))))
-                        (c/unroll-stmts 0 4 1
-                          (lambda ((k i64)) -> (list any)
-                            (let ((pk (cat "p" (str k)))
-                                  (x0 (cat "lx" (str (fx* 2 k))))
-                                  (x1 (cat "lx" (str (fx+ 1 (fx* 2 k))))))
-                              (list (cg/c-set x0 'f32 (c/f-fma (c/vf x0) (c/vf "alpha") (cg/c-bf16x2-lo-f32 (c/vu pk))))
-                                    (cg/c-set x1 'f32 (c/f-fma (c/vf x1) (c/vf "alpha") (cg/c-bf16x2-hi-f32 (c/vu pk))))))))))
-                    (c/unroll-stmts-1 0 8
-                      (lambda ((k i64)) -> any
-                        (let ((xk (cat "lx" (str k))))
-                          (cg/c-set xk 'f32 (c/f-mul (c/vf xk) (c/vf "alpha"))))))))
-                (list
-                  (cg/c-set "p0" 'u32 (cg/c-pack-bf16x2 (c/vf "lx0") (c/vf "lx1")))
-                  (cg/c-set "p1" 'u32 (cg/c-pack-bf16x2 (c/vf "lx2") (c/vf "lx3")))
-                  (cg/c-set "p2" 'u32 (cg/c-pack-bf16x2 (c/vf "lx4") (c/vf "lx5")))
-                  (cg/c-set "p3" 'u32 (cg/c-pack-bf16x2 (c/vf "lx6") (c/vf "lx7")))
-                  (cg/c-stv 'global 'u32 4 (c/u64-add (c/vu64 "y") (c/vu64 "off"))
-                            (list (c/vu "p0") (c/vu "p1") (c/vu "p2") (c/vu "p3")))))))
+              (gt/g2 "[[
+?=]uuthread,U8[
+.]_
+Lsa,uAuuthread,U32usy_base,
+V@f4['lx0,'lx1,'lx2,'lx3,]usa,
+V@f4['lx4,'lx5,'lx6,'lx7,]+u+usa,U16
+Lcol,uAuuthread,U8ucol0,
+Loff,w+wL+w+mwuurow,un,Cwuucol,U1
+?bhasbase,%a%b][
+Sp0,uHflx0,flx1,
+Sp1,uHflx2,flx3,
+Sp2,uHflx4,flx5,
+Sp3,uHflx6,flx7,
+Zgu4+w+wy,woff,[up0,up1,up2,up3,]]]"
+                (c/flat-concat
+                  (gt/g1 "[[
+Vgu4['p0,'p1,'p2,'p3,]+w+wbase,woff,]%a]"
+                    (c/unroll-stmts 0 4 1
+                      (lambda ((k i64)) -> (list any)
+                        (let ((pk (cat "p" (str k)))
+                              (x0 (cat "lx" (str (fx* 2 k))))
+                              (x1 (cat "lx" (str (fx+ 1 (fx* 2 k))))))
+                          (gt/g3 "[
+S%afaff%afalpha,nu%b
+S%cfaff%cfalpha,ou%b]" x0 pk x1))))))
+                (c/unroll-stmts-1 0 8
+                  (lambda ((k i64)) -> any
+                    (let ((xk (cat "lx" (str k))))
+                      (gt/g1 "S%af+f.f%afalpha," xk)))))))
           (out-tail
-            (list
-              (cg/c-let "col" 'u32 (c/u-add (c/vu "col0") (c/vu "thread")))
-              (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 64))
-                               (cg/c-cmp 'ge 'u32 (c/vu "col") (c/vu "n")))
-                (list (cg/c-return)) nil)
-              (cg/c-set "sum0" 'f32 (cg/c-ld 'f32 'shared (c/u-mad (c/vu "thread") (c/u32 4) (c/vu "sy_base"))))
-              (cg/c-let "ys" 'u32 (cg/c-select 'u32 (c/vp "yf32") (c/u32 2) (c/u32 1)))
-              (cg/c-let "off" 'u64
-                        (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/vu "ys")))
-              (cg/c-let "old" 'f32 (c/f-zero))
-              (cg/c-if (c/vp "hasbase")
-                (sgmv-load-scalar-stmts (c/u64-add (c/vu64 "base") (c/vu64 "off")) "yf32" "yf16" "old")
-                nil)
-              (cg/c-set "sum0" 'f32 (c/f-fma (c/vf "sum0") (c/vf "alpha") (c/vf "old")))
-              (cg/c-let "yp" 'u64 (c/u64-add (c/vu64 "y") (c/vu64 "off")))
-              (cg/c-if (c/vp "yf32")
-                (list (cg/c-st 'global 'f32 (c/vu64 "yp") (c/vf "sum0")))
-                (list
-                  (cg/c-set "q0" 'u16
-                            (cg/c-select 'u16 (c/vp "yf16")
-                                         (cg/c-f32-to-f16 (c/vf "sum0"))
-                                         (cg/c-f32-to-bf16 (c/vf "sum0"))))
-                  (cg/c-st 'global 'u16 (c/vu64 "yp") (cg/c-var 'u16 "q0")))))))
-      (list
-        (cg/c-sync 0)
-        (cg/c-let "hasbase" 'bool (cg/c-cmp 'ne 'u64 (c/vu64 "base") (c/u64 0)))
-        (cg/c-let "yf32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 0)))
-        (cg/c-let "yf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 7)))
-        (cg/c-let "ybf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 8)))
-        (cg/c-let "full" 'bool (cg/c-cmp 'le 'u32 (c/u-add (c/vu "col0") (c/u32 64)) (c/vu "n")))
-        (cg/c-if (c/p-and (c/p-and (c/vp "full") (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "n") (c/u32 3)) (c/u32 0)))
-                          (c/vp "yf32"))
-          out-f32-v4
-          (list
-            (cg/c-if (c/p-and (c/p-and (c/vp "full") (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "n") (c/u32 7)) (c/u32 0)))
-                              (c/vp "ybf16"))
-              out-bf16-v8
-              out-tail))))))
+            (gt/g1 "[
+Lcol,u+u+ucol0,uthread,
+?+bo=]uuthread,U64=]uucol,un,[
+.]_
+Ssum0,fDf@Auuthread,U4usy_base,
+Lys,uXubyf32,U2U1
+Loff,w+wL+w+mwuurow,un,Cwuucol,uys,
+Lold,fF$0,
+?bhasbase,%a_
+Ssum0,faffsum0,falpha,fold,
+Lyp,w+w+wy,woff,
+?byf32,[
+Tgfwyp,fsum0,][
+Sq0,hXhbyf16,~ifsum0,Efsum0,
+Tghwyp,vhq0,]]" (sgmv-load-scalar-stmts (gt/g "+w+wbase,woff,") "yf32" "yf16" "old"))))
+      (gt/g3 "[
+B0
+Lhasbase,b=#wwbase,W0
+Lyf32,b==uuydtype,U0
+Lyf16,b==uuydtype,U7
+Lybf16,b==uuydtype,U8
+Lfull,b=[u+u+ucol0,U64un,
+?+b&+b&bfull,==u+u&un,U3U0byf32,%a[
+?+b&+b&bfull,==u+u&un,U7U0bybf16,%b%c]]" out-f32-v4 out-bf16-v8 out-tail)))
 
   ;; Builds lora_sgmv_expand: SMEM-transposed multi-adapter expand Y[row, col] = base + alpha*(H @ B[id]^T).
   (def- kernel-sgmv-expand () -> cg/CabiKernel
-    (cg/make-cabikernel
-      "lora_sgmv_expand"
-      (list (cg/cparam-raw "h" 'u64) (cg/cparam-raw "b" 'u64)
-            (cg/cparam-raw "ids" 'u64) (cg/cparam-raw "base" 'u64) (cg/cparam-raw "y" 'u64)
-            (cg/cparam-raw "batch" 'u32) (cg/cparam-raw "adapters" 'u32)
-            (cg/cparam-raw "n" 'u32) (cg/cparam-raw "rank" 'u32)
-            (cg/cparam-raw "bdtype" 'u32) (cg/cparam-raw "ydtype" 'u32) (cg/cparam-raw "alpha" 'f32))
-      nil 128 (list (cg/csmem-static "sh" 16 256) (cg/csmem-static "sy" 16 256))
+    (gt/g1 "Nlora_sgmv_expand,[~Bh,w~Bb,w~Bids,w~Bbase,w~By,w~Bbatch,u~Badapters,u~Bn,u~Brank,u~Bbdtype,u~Bydtype,u~Balpha,f]_128[Ysh,16,256Ysy,16,256]%a"
       (c/flat-concat
-        (list
-          (list
-            (cg/c-let "row" 'u32 (cg/c-coord 'bid-y))
-            (cg/c-let "tile" 'u32 (cg/c-coord 'bid-x))
-            (cg/c-let "thread" 'u32 (cg/c-coord 'tid-x))
-            (cg/c-let "col0" 'u32 (c/u-shl (c/vu "tile") (c/u32 6)))
-            (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "row") (c/vu "batch"))
-                             (cg/c-cmp 'ge 'u32 (c/vu "col0") (c/vu "n")))
-              (list (cg/c-return)) nil)
-            (cg/c-let "id" 'u32
-                      (cg/c-ld 'u32 'global (c/u64-add (c/vu64 "ids") (c/u64-mulw (c/vu "row") (c/u32 4)))))
-            (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "id") (c/vu "adapters"))
-              (list
-                (cg/c-let "col" 'u32 (c/u-add (c/vu "col0") (c/vu "thread")))
-                (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 64))
-                                 (cg/c-cmp 'ge 'u32 (c/vu "col") (c/vu "n")))
-                  (list (cg/c-return)) nil)
-                (cg/c-let "hb" 'bool (cg/c-cmp 'ne 'u64 (c/vu64 "base") (c/u64 0)))
-                (cg/c-let "yf" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 0)))
-                (cg/c-let "ys" 'u32 (cg/c-select 'u32 (c/vp "yf") (c/u32 2) (c/u32 1)))
-                (cg/c-let "off" 'u64
-                          (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/vu "ys")))
-                (cg/c-if (c/vp "yf")
-                  (list
-                    (cg/c-let "cp32" 'u32 (c/u32 0))
-                    (cg/c-pred-ld (c/vp "hb") "cp32" 'global 'u32 (c/u64-add (c/vu64 "base") (c/vu64 "off")) (c/u32 0))
-                    (cg/c-st 'global 'u32 (c/u64-add (c/vu64 "y") (c/vu64 "off")) (c/vu "cp32")))
-                  (list
-                    (cg/c-let "cp16" 'u16 (cg/c-lit 'u16 0))
-                    (cg/c-pred-ld (c/vp "hb") "cp16" 'global 'u16 (c/u64-add (c/vu64 "base") (c/vu64 "off")) (cg/c-lit 'u16 0))
-                    (cg/c-st 'global 'u16 (c/u64-add (c/vu64 "y") (c/vu64 "off")) (cg/c-var 'u16 "cp16"))))
-                (cg/c-return))
-              nil)
-            (cg/c-let "sh_base" 'u32 (cg/c-smem-base "sh"))
-            (cg/c-let "sy_base" 'u32 (cg/c-smem-base "sy"))
-            (cg/c-let "hrow" 'u64
-                      (c/u64-add (c/vu64 "h") (c/u64-shl (c/u64-mulw (c/vu "row") (c/vu "rank")) (c/u32 2))))
-            (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "thread") (c/vu "rank"))
-              (list
-                (cg/c-st 'shared 'f32 (c/u-mad (c/vu "thread") (c/u32 4) (c/vu "sh_base"))
-                         (cg/c-ld 'f32 'global (c/u64-add (c/vu64 "hrow") (c/u64-mulw (c/vu "thread") (c/u32 4))))))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-let "lane" 'u32 (c/u-and (c/vu "thread") (c/u32 31)))
-            (cg/c-let "warp" 'u32 (c/u-shr (c/vu "thread") (c/u32 5)))
-            (cg/c-let "wcol0" 'u32 (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "col0")))
-            (cg/c-let "bf32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "bdtype") (c/u32 0)))
-            (cg/c-let "bbf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "bdtype") (c/u32 8)))
-            (cg/c-let "bs" 'u32 (cg/c-select 'u32 (c/vp "bf32") (c/u32 2) (c/u32 1)))
-            (cg/c-let "b_ad" 'u64
-                      (c/u64-add (c/vu64 "b")
-                                 (c/u64-shl (c/u64-mul (c/u64-u32 (c/vu "id")) (c/u64-mulw (c/vu "n") (c/vu "rank")))
-                                            (c/vu "bs"))))
-            (cg/c-let "r8" 'bool (cg/c-cmp 'eq 'u32 (c/vu "rank") (c/u32 8)))
-            (cg/c-let "sum0" 'f32 (c/f-zero)) (cg/c-let "sum1" 'f32 (c/f-zero))
-            (cg/c-let "sum2" 'f32 (c/f-zero)) (cg/c-let "sum3" 'f32 (c/f-zero))
-            (cg/c-let "lx0" 'f32 (c/f-zero)) (cg/c-let "lx1" 'f32 (c/f-zero))
-            (cg/c-let "lx2" 'f32 (c/f-zero)) (cg/c-let "lx3" 'f32 (c/f-zero))
-            (cg/c-let "lx4" 'f32 (c/f-zero)) (cg/c-let "lx5" 'f32 (c/f-zero))
-            (cg/c-let "lx6" 'f32 (c/f-zero)) (cg/c-let "lx7" 'f32 (c/f-zero))
-            (cg/c-let "la0" 'f32 (c/f-zero)) (cg/c-let "la1" 'f32 (c/f-zero))
-            (cg/c-let "la2" 'f32 (c/f-zero)) (cg/c-let "la3" 'f32 (c/f-zero))
-            (cg/c-let "lb0" 'f32 (c/f-zero)) (cg/c-let "lb1" 'f32 (c/f-zero))
-            (cg/c-let "lb2" 'f32 (c/f-zero)) (cg/c-let "lb3" 'f32 (c/f-zero))
-            (cg/c-let "p0" 'u32 (c/u32 0)) (cg/c-let "p1" 'u32 (c/u32 0))
-            (cg/c-let "p2" 'u32 (c/u32 0)) (cg/c-let "p3" 'u32 (c/u32 0))
-            (cg/c-let "q0" 'u16 (cg/c-lit 'u16 0))
-            (cg/c-if (c/vp "bf32")
-              (sgmv-expand-f32-stmts)
-              (list (cg/c-if (c/vp "bbf16")
-                      (sgmv-expand-half-stmts nil)
-                      (sgmv-expand-half-stmts t)))))
+        (gt/g4 "[[
+Lrow,uxY
+Ltile,uxx
+Lthread,uxt
+Lcol0,u+uLutile,U6
+?+bo=]uurow,ubatch,=]uucol0,un,[
+.]_
+Lid,uDug+w+wids,mwuurow,U4
+?=]uuid,uadapters,[
+Lcol,u+u+ucol0,uthread,
+?+bo=]uuthread,U64=]uucol,un,[
+.]_
+Lhb,b=#wwbase,W0
+Lyf,b==uuydtype,U0
+Lys,uXubyf,U2U1
+Loff,w+wL+w+mwuurow,un,Cwuucol,uys,
+?byf,[
+Lcp32,uU0
+dbhb,'cp32,gu+w+wbase,woff,U0
+Tgu+w+wy,woff,ucp32,][
+Lcp16,hKh0
+dbhb,'cp16,gh+w+wbase,woff,Kh0
+Tgh+w+wy,woff,vhcp16,]
+.]_
+Lsh_base,uzsh,
+Lsy_base,uzsy,
+Lhrow,w+w+wh,+wLmwuurow,urank,U2
+?={uuthread,urank,[
+T@fAuuthread,U4ush_base,Dfg+w+whrow,mwuuthread,U4]_
+B0
+Llane,u+u&uthread,U31
+Lwarp,u+uRuthread,U5
+Lwcol0,uAuuwarp,U16ucol0,
+Lbf32,b==uubdtype,U0
+Lbbf16,b==uubdtype,U8
+Lbs,uXubbf32,U2U1
+Lb_ad,w+w+wb,+wL+w.Cwuuid,mwuun,urank,ubs,
+Lr8,b==uurank,U8
+Lsum0,fF$0,
+Lsum1,fF$0,
+Lsum2,fF$0,
+Lsum3,fF$0,
+Llx0,fF$0,
+Llx1,fF$0,
+Llx2,fF$0,
+Llx3,fF$0,
+Llx4,fF$0,
+Llx5,fF$0,
+Llx6,fF$0,
+Llx7,fF$0,
+Lla0,fF$0,
+Lla1,fF$0,
+Lla2,fF$0,
+Lla3,fF$0,
+Llb0,fF$0,
+Llb1,fF$0,
+Llb2,fF$0,
+Llb3,fF$0,
+Lp0,uU0
+Lp1,uU0
+Lp2,uU0
+Lp3,uU0
+Lq0,hKh0
+?bbf32,%a[
+?bbbf16,%b%c]]%d]"
+          (sgmv-expand-f32-stmts)
+          (sgmv-expand-half-stmts nil)
+          (sgmv-expand-half-stmts t)
           (sgmv-expand-epilogue-stmts)))))
 
   ;; Emits and verifies the complete RT_LORA_SGMV_PTX module (lora_sgmv_shrink and lora_sgmv_expand).

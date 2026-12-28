@@ -6,6 +6,7 @@
 
 (module emit_dcn_prod_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export i32-lit u32-lit i64-lit u64-lit f32-lit
           v-i32 v-u32 v-i64 v-u64 v-f32 v-bool
           i32-add i32-sub i32-mul i32-div i32-rem i32-and i32-shl i32-shr
@@ -54,9 +55,9 @@
   ;; Emits i32 bitwise AND.
   (def i32-and ((a any) (b any)) -> any (cg/c-binop 'i32 'bit-and a b))
   ;; Emits i32 left shift by u32 shift amount.
-  (def i32-shl ((a any) (sh i64)) -> any (cg/c-binop 'i32 'shl a (u32-lit sh)))
+  (def i32-shl ((a any) (sh i64)) -> any (gt/g2 "+iL%aU%b" a sh))
   ;; Emits i32 arithmetic right shift by u32 shift amount.
-  (def i32-shr ((a any) (sh i64)) -> any (cg/c-binop 'i32 'shr a (u32-lit sh)))
+  (def i32-shr ((a any) (sh i64)) -> any (gt/g2 "+iR%aU%b" a sh))
 
   ;; Emits u32 addition.
   (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
@@ -65,9 +66,9 @@
   ;; Emits u32 bitwise AND.
   (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
   ;; Emits u32 left shift by u32 shift amount.
-  (def u32-shl ((a any) (sh i64)) -> any (cg/c-binop 'u32 'shl a (u32-lit sh)))
+  (def u32-shl ((a any) (sh i64)) -> any (gt/g2 "+uL%aU%b" a sh))
   ;; Emits u32 logical right shift by u32 shift amount.
-  (def u32-shr ((a any) (sh i64)) -> any (cg/c-binop 'u32 'shr a (u32-lit sh)))
+  (def u32-shr ((a any) (sh i64)) -> any (gt/g2 "+uR%aU%b" a sh))
 
   ;; Emits i64 addition.
   (def i64-add ((a any) (b any)) -> any (cg/c-binop 'i64 'add a b))
@@ -78,7 +79,7 @@
   ;; Emits i64 signed remainder.
   (def i64-rem ((a any) (b any)) -> any (cg/c-binop 'i64 'rem a b))
   ;; Emits i64 left shift by u32 shift amount.
-  (def i64-shl ((a any) (sh i64)) -> any (cg/c-binop 'i64 'shl a (u32-lit sh)))
+  (def i64-shl ((a any) (sh i64)) -> any (gt/g2 "+lL%aU%b" a sh))
 
   ;; Emits strict rounded f32 addition (add.rn.f32, never contracted).
   (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
@@ -94,16 +95,16 @@
   (def f32-max-nan ((a any) (b any)) -> any (cg/c-binop 'f32 'max-nan a b))
 
   ;; Returns -Inf f32 literal (0xff800000).
-  (def neg-inf-f32 () -> any (cg/c-bitcast 'f32 'u32 (u32-lit 4286578688)))
+  (def neg-inf-f32 () -> any (gt/g "cfuU4286578688"))
 
   ;; Computes shared-memory byte address base + elem_idx * 4 for u32 elem_idx.
   (def smem-f32-addr ((base-u32 any) (idx-u32 any)) -> any
-    (u32-add base-u32 (u32-shl idx-u32 2)))
+    (gt/g2 "+u+%a+uL%bU2" base-u32 idx-u32))
 
   ;; Computes u64 global address ptr + idx_i64 * elem_bytes (elem_bytes in 2, 4, 8, 16).
   (def elem-addr ((ptr any) (idx-i64 any) (elem-bytes i64)) -> any
     (let ((sh (cond ((fx= elem-bytes 2) 1) ((fx= elem-bytes 4) 2) ((fx= elem-bytes 8) 3) (t 4))))
-      (cg/c-ptr-add ptr (cg/c-cast 'u64 'i64 (i64-shl idx-i64 sh)))))
+      (gt/g3 "P%aCwl+lL%bU%c" ptr idx-i64 sh)))
 
   ;; Returns 128-bit vector element count for dt ('f32 -> 4, 'bf16 -> 8).
   (def dt-vecw ((dt sym)) -> i64 (if (eq dt 'bf16) 8 4))
@@ -148,165 +149,149 @@
   ;; Loads one scalar f32 or bf16 (promoted to f32) from ptr[idx_i64].
   (def dcn-ld1 ((dt sym) (ptr any) (idx-i64 any)) -> any
     (if (eq dt 'bf16)
-      (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (elem-addr ptr idx-i64 2)))
-      (cg/c-ld 'f32 'global (elem-addr ptr idx-i64 4))))
+      (gt/g2 "eDhgP%aCwl+lL%bU1" ptr idx-i64)
+      (gt/g2 "DfgP%aCwl+lL%bU2" ptr idx-i64)))
 
   ;; Stores one scalar f32 or bf16 (rounded from f32) to ptr[idx_i64].
   (def dcn-st1 ((dt sym) (ptr any) (idx-i64 any) (val any)) -> (list any)
     (if (eq dt 'bf16)
-      (cg/c-st 'global 'u16 (elem-addr ptr idx-i64 2) (cg/c-f32-to-bf16 val))
-      (cg/c-st 'global 'f32 (elem-addr ptr idx-i64 4) val)))
+      (gt/g3 "TghP%aCwl+lL%bU1E%c" ptr idx-i64 val)
+      (gt/g3 "TgfP%aCwl+lL%bU2%c" ptr idx-i64 val)))
 
   ;; Loads 4 elements (16B f32 or 8B bf16) at quad index qi into f32 reg-array dst[0..3].
   (def dcn-ld4 ((dt sym) (ptr any) (qi-i64 any) (dst str) (pk str)) -> (list any)
     (if (eq dt 'bf16)
-      (list
-        (cg/c-ldv 'global 'u32 2 (ra-slots pk 0 2) (elem-addr ptr qi-i64 8))
-        (cg/c-ra-set dst 'f32 0 (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 pk 0)))
-        (cg/c-ra-set dst 'f32 1 (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 pk 0)))
-        (cg/c-ra-set dst 'f32 2 (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 pk 1)))
-        (cg/c-ra-set dst 'f32 3 (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 pk 1))))
-      (list (cg/c-ldv 'global 'f32 4 (ra-slots dst 0 4) (elem-addr ptr qi-i64 16)))))
+      (gt/gn "[
+Vgu2%aP%bCwl+lL%cU3
+r%df0ngu%e0
+r%df1ogu%e0
+r%df2ngu%e1
+r%df3ogu%e1]" (list (ra-slots pk 0 2) ptr qi-i64 dst pk))
+      (gt/g3 "[
+Vgf4%aP%bCwl+lL%cU4]" (ra-slots dst 0 4) ptr qi-i64)))
 
   ;; Stores 4 elements from f32 reg-array src[0..3] to quad index qi (16B f32 or 8B bf16).
   (def dcn-st4 ((dt sym) (ptr any) (qi-i64 any) (src str)) -> (list any)
     (if (eq dt 'bf16)
-      (list
-        (cg/c-stv 'global 'u32 2 (elem-addr ptr qi-i64 8)
-                  (list (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src 0) (cg/c-ra-get 'f32 src 1))
-                        (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src 2) (cg/c-ra-get 'f32 src 3)))))
-      (list (cg/c-stv 'global 'f32 4 (elem-addr ptr qi-i64 16) (ra-gets 'f32 src 0 4)))))
+      (gt/g3 "[
+Zgu2P%aCwl+lL%bU3[Hgf%c0gf%c1Hgf%c2gf%c3]]" ptr qi-i64 src)
+      (gt/g3 "[
+Zgf4P%aCwl+lL%bU4%c]" ptr qi-i64 (ra-gets 'f32 src 0 4))))
 
   ;; Loads one 16-byte vector (4 f32 or 8 bf16) at vector index vi into f32 reg-array dst.
   (def dcn-ldv ((dt sym) (ptr any) (vi-i64 any) (dst str) (pk str)) -> (list any)
     (if (eq dt 'bf16)
-      (cons
-        (cg/c-ldv 'global 'u32 4 (ra-slots pk 0 4) (elem-addr ptr vi-i64 16))
+      (gt/g4 "[
+Vgu4%aP%bCwl+lL%cU4*d]"
+        (ra-slots pk 0 4)
+        ptr
+        vi-i64
         (unroll-n 4
                   (lambda (t)
-                    (list (cg/c-ra-set dst 'f32 (fx* t 2) (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 pk t)))
-                          (cg/c-ra-set dst 'f32 (fx+ (fx* t 2) 1) (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 pk t)))))))
-      (list (cg/c-ldv 'global 'f32 4 (ra-slots dst 0 4) (elem-addr ptr vi-i64 16)))))
+                    (gt/gn "[
+r%af%bngu%c%d
+r%af%eogu%c%d]" (list dst (fx* t 2) pk t (fx+ (fx* t 2) 1))))))
+      (gt/g3 "[
+Vgf4%aP%bCwl+lL%cU4]" (ra-slots dst 0 4) ptr vi-i64)))
 
   ;; Stores one 16-byte vector (4 f32 or 8 bf16) from f32 reg-array src to vector index vi.
   (def dcn-stv ((dt sym) (ptr any) (vi-i64 any) (src str)) -> (list any)
     (if (eq dt 'bf16)
-      (list
-        (cg/c-stv 'global 'u32 4 (elem-addr ptr vi-i64 16)
-                  (list (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src 0) (cg/c-ra-get 'f32 src 1))
-                        (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src 2) (cg/c-ra-get 'f32 src 3))
-                        (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src 4) (cg/c-ra-get 'f32 src 5))
-                        (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src 6) (cg/c-ra-get 'f32 src 7)))))
-      (list (cg/c-stv 'global 'f32 4 (elem-addr ptr vi-i64 16) (ra-gets 'f32 src 0 4)))))
+      (gt/g3 "[
+Zgu4P%aCwl+lL%bU4[Hgf%c0gf%c1Hgf%c2gf%c3Hgf%c4gf%c5Hgf%c6gf%c7]]" ptr vi-i64 src)
+      (gt/g3 "[
+Zgf4P%aCwl+lL%bU4%c]" ptr vi-i64 (ra-gets 'f32 src 0 4))))
 
   ;; Loads vec (1, 4, or 8) f32 values from float pointer ptr starting at element index e-i64.
   (def dcn-ldf32 ((vec i64) (ptr any) (e-i64 any) (dst str)) -> (list any)
     (if (fx= vec 1)
-      (list (cg/c-ra-set dst 'f32 0 (cg/c-ld 'f32 'global (elem-addr ptr e-i64 4))))
+      (gt/g3 "[
+r%af0DfgP%bCwl+lL%cU2]" dst ptr e-i64)
       (unroll-n (fx/ vec 4)
                 (lambda (q)
-                  (list (cg/c-ldv 'global 'f32 4 (ra-slots dst (fx* q 4) 4)
-                                  (elem-addr ptr (i64-add e-i64 (i64-lit (fx* q 4))) 4)))))))
+                  (gt/g4 "[
+Vgf4%aP%bCwl+lL+l+%cKl%dU2]" (ra-slots dst (fx* q 4) 4) ptr e-i64 (fx* q 4))))))
 
   ;; Stores vec (1, 4, or 8) f32 values from reg-array src to float pointer ptr starting at e-i64.
   (def dcn-stf32 ((vec i64) (ptr any) (e-i64 any) (src str)) -> (list any)
     (if (fx= vec 1)
-      (list (cg/c-st 'global 'f32 (elem-addr ptr e-i64 4) (cg/c-ra-get 'f32 src 0)))
+      (gt/g3 "[
+TgfP%aCwl+lL%bU2gf%c0]" ptr e-i64 src)
       (unroll-n (fx/ vec 4)
                 (lambda (q)
-                  (list (cg/c-stv 'global 'f32 4
-                                  (elem-addr ptr (i64-add e-i64 (i64-lit (fx* q 4))) 4)
-                                  (ra-gets 'f32 src (fx* q 4) 4)))))))
+                  (gt/g4 "[
+Zgf4P%aCwl+lL+l+%bKl%cU2%d]" ptr e-i64 (fx* q 4) (ra-gets 'f32 src (fx* q 4) 4))))))
 
   ;; Accurate IEEE log1pf(x) for x >= 0 (Fast2Sum compensation around c-logf-ieee, < 1.5 ULP).
   (def dcn-log1pf-ieee ((dst-var str) (x-e any)) -> (list any)
-    (let ((xv (v-f32 "__l1_x")) (uv (v-f32 "__l1_u")) (rv (v-f32 "__l1_r")) (lv (v-f32 "__l1_l")))
-      (list
-        (cg/c-let "__l1_x" 'f32 x-e)
-        (cg/c-let "__l1_u" 'f32 (f32-add (f32-lit 1.0) xv))
-        (cg/c-let "__l1_l" 'f32 (f32-lit 0.0))
-        (cg/c-if (cg/c-cmp-u 'geu 'f32 xv (f32-lit 16777216.0))
-          (list (cg/c-logf-ieee dst-var xv))
-          (list
-            (cg/c-if (cg/c-cmp 'eq 'f32 uv (f32-lit 1.0))
-              (list (cg/c-set dst-var 'f32 xv))
-              (list
-                (cg/c-let "__l1_r" 'f32
-                          (cg/c-select 'f32 (cg/c-cmp 'ge 'f32 xv (f32-lit 1.0))
-                                       (f32-sub (f32-lit 1.0) (f32-sub uv xv))
-                                       (f32-sub xv (f32-sub uv (f32-lit 1.0)))))
-                (cg/c-logf-ieee "__l1_l" uv)
-                (cg/c-set dst-var 'f32 (f32-add lv (f32-div rv uv))))))))))
+    (gt/g2 "[
+L__l1_x,f%a
+L__l1_u,f+f+F$1,f__l1_x,
+L__l1_l,fF$0,
+?#$Fff__l1_x,F$16777216,[~D%bf__l1_x,][
+?==ff__l1_u,F$1,[
+S%bff__l1_x,][
+L__l1_r,fXf=]ff__l1_x,F$1,+f-F$1,+f-f__l1_u,f__l1_x,+f-f__l1_x,+f-f__l1_u,F$1,~D__l1_l,f__l1_u,
+S%bf+f+f__l1_l,+f/f__l1_r,f__l1_u,]]]" x-e dst-var))
 
   ;; CTA-wide deterministic sum reduction using 33-float shared buffer sh-base, writing into dst-var.
   (def dcn-block-sum-stmts ((val-var str) (dst-var str) (sh-base any)) -> (list any)
-    (let ((tid (v-u32 "__bs_tid")) (lane (v-u32 "__bs_ln")) (w (v-u32 "__bs_w"))
-          (nw (v-u32 "__bs_nw")) (r (v-f32 "__bs_r")))
-      (list
-        (cg/c-let "__bs_tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "__bs_ln" 'u32 (u32-and tid (u32-lit 31)))
-        (cg/c-let "__bs_w" 'u32 (u32-shr tid 5))
-        (cg/c-let "__bs_nw" 'u32 (u32-shr (cg/c-coord 'bdim-x) 5))
-        (cg/c-warp-sum-f32 val-var)
-        (cg/c-if (cg/c-cmp 'eq 'u32 lane (u32-lit 0))
-          (list (cg/c-st 'shared 'f32 (smem-f32-addr sh-base w) (v-f32 val-var)))
-          nil)
-        (cg/c-sync 0)
-        (cg/c-let "__bs_r" 'f32 (f32-lit 0.0))
-        (cg/c-if (cg/c-cmp 'lt 'u32 tid nw)
-          (list (cg/c-set "__bs_r" 'f32 (cg/c-ld 'f32 'shared (smem-f32-addr sh-base tid))))
-          nil)
-        (cg/c-if (cg/c-cmp 'eq 'u32 w (u32-lit 0))
-          (list (cg/c-warp-sum-f32 "__bs_r"))
-          nil)
-        (cg/c-if (cg/c-cmp 'eq 'u32 tid (u32-lit 0))
-          (list (cg/c-st 'shared 'f32 (smem-f32-addr sh-base (u32-lit 32)) r))
-          nil)
-        (cg/c-sync 0)
-        (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'shared (smem-f32-addr sh-base (u32-lit 32))))
-        (cg/c-sync 0))))
+    (gt/g3 "[
+L__bs_tid,uxt
+L__bs_ln,u+u&u__bs_tid,U31
+L__bs_w,u+uRu__bs_tid,U5
+L__bs_nw,u+uRxWU5
+G%a
+?==uu__bs_ln,U0[
+T@f+u+%b+uLu__bs_w,U2f%a]_
+B0
+L__bs_r,fF$0,
+?={uu__bs_tid,u__bs_nw,[
+S__bs_r,fDf@+u+%b+uLu__bs_tid,U2]_
+?==uu__bs_w,U0[
+G__bs_r,]_
+?==uu__bs_tid,U0[
+T@f+u+%b+uLU32U2f__bs_r,]_
+B0
+S%cfDf@+u+%b+uLU32U2
+B0]" val-var sh-base dst-var))
 
   ;; Clamps jagged window [cu[b], cu[b+1]) to [0, nrows) into existing i32 vars s0-nm and e0-nm.
   (def dcn-seq-bounds-stmts ((cu any) (b-i32 any) (nrows any) (s0-nm str) (e0-nm str)) -> (list any)
     (let ((b64 (cg/c-cast 'i64 'i32 b-i32)))
-      (list
-        (cg/c-let "__sb_s" 'i32 (cg/c-ld 'i32 'global (elem-addr cu b64 4)))
-        (cg/c-let "__sb_e" 'i32 (cg/c-ld 'i32 'global (elem-addr cu (i64-add b64 (i64-lit 1)) 4)))
-        (cg/c-set "__sb_s" 'i32
-                  (cg/c-select 'i32 (cg/c-cmp 'lt 'i32 (v-i32 "__sb_s") (i32-lit 0)) (i32-lit 0)
-                               (cg/c-select 'i32 (cg/c-cmp 'gt 'i32 (v-i32 "__sb_s") nrows) nrows (v-i32 "__sb_s"))))
-        (cg/c-set "__sb_e" 'i32
-                  (cg/c-select 'i32 (cg/c-cmp 'lt 'i32 (v-i32 "__sb_e") (v-i32 "__sb_s")) (v-i32 "__sb_s")
-                               (cg/c-select 'i32 (cg/c-cmp 'gt 'i32 (v-i32 "__sb_e") nrows) nrows (v-i32 "__sb_e"))))
-        (cg/c-set s0-nm 'i32 (v-i32 "__sb_s"))
-        (cg/c-set e0-nm 'i32 (v-i32 "__sb_e")))))
+      (gt/gn "[
+L__sb_s,iDigP%aCwl+lL%bU2
+L__sb_e,iDigP%aCwl+lL+l+%bKl1U2
+S__sb_s,iXi={ii__sb_s,I0I0Xi=}ii__sb_s,%c%ci__sb_s,
+S__sb_e,iXi={ii__sb_e,i__sb_s,i__sb_s,Xi=}ii__sb_e,%c%ci__sb_e,
+S%dii__sb_s,
+S%eii__sb_e,]" (list cu b64 nrows s0-nm e0-nm))))
 
   ;; Computes dot(qs_smem[0..D), mat[row, 0..D)) into existing f32 var dst-nm using vec or scalar IO.
   (def dcn-row-dot-stmts ((dt sym) (qs-base any) (mat any) (row-i64 any) (d-i32 any) (vec-i32 any)
                           (dst-nm str) (tmp-ra str) (pk-ra str)) -> (list any)
     (let* ((vw (dt-vecw dt))
            (vsh (if (eq dt 'bf16) 3 2)))
-      (list
-        (cg/c-set dst-nm 'f32 (f32-lit 0.0))
-        (cg/c-let "__rd_e0" 'i64 (i64-mul row-i64 (cg/c-cast 'i64 'i32 d-i32)))
-        (cg/c-if (cg/c-cmp 'ne 'i32 vec-i32 (i32-lit 0))
-          (list
-            (cg/c-let "__rd_nv" 'i32 (i32-shr d-i32 vsh))
-            (cg/c-let "__rd_v0" 'i64 (cg/c-binop 'i64 'shr (v-i64 "__rd_e0") (u32-lit vsh)))
-            (cg/c-for "__rd_j" 'i32 (i32-lit 0) (v-i32 "__rd_nv") (i32-lit 1)
-              (append
-                (dcn-ldv dt mat (i64-add (v-i64 "__rd_v0") (cg/c-cast 'i64 'i32 (v-i32 "__rd_j"))) tmp-ra pk-ra)
-                (unroll-n vw
-                          (lambda (t)
-                            (let ((qidx (u32-add (u32-shl (cg/c-cast 'u32 'i32 (v-i32 "__rd_j")) vsh) (u32-lit t))))
-                              (list (cg/c-set dst-nm 'f32
-                                              (f32-fma (cg/c-ld 'f32 'shared (smem-f32-addr qs-base qidx))
-                                                       (cg/c-ra-get 'f32 tmp-ra t)
-                                                       (v-f32 dst-nm))))))))))
-          (list
-            (cg/c-for "__rd_d" 'i32 (i32-lit 0) d-i32 (i32-lit 1)
-              (list
-                (cg/c-set dst-nm 'f32
-                          (f32-fma (cg/c-ld 'f32 'shared (smem-f32-addr qs-base (cg/c-cast 'u32 'i32 (v-i32 "__rd_d"))))
-                                   (dcn-ld1 dt mat (i64-add (v-i64 "__rd_e0") (cg/c-cast 'i64 'i32 (v-i32 "__rd_d"))))
-                                   (v-f32 dst-nm)))))))))))
+      (gt/gn "[
+S%afF$0,
+L__rd_e0,l+l.%bCli%c
+?=#i%dI0[
+L__rd_nv,i+iR%cU%e
+L__rd_v0,l+lRl__rd_e0,U%e
+@__rd_j,iI0i__rd_nv,I1[*f*g]][
+@__rd_d,iI0%cI1[
+S%afafDf@+u+%h+uLCuii__rd_d,U2%if%a]]]"
+        (list
+          dst-nm
+          row-i64
+          d-i32
+          vec-i32
+          vsh
+          (dcn-ldv dt mat (gt/g "+l+l__rd_v0,Clii__rd_j,") tmp-ra pk-ra)
+          (unroll-n vw
+                    (lambda (t)
+                      (let ((qidx (gt/g2 "+u++uLCuii__rd_j,U%aU%b" vsh t)))
+                        (gt/gn "[
+S%afafDf@+u+%b+uL%cU2gf%d%ef%a]" (list dst-nm qs-base qidx tmp-ra t)))))
+          qs-base
+          (dcn-ld1 dt mat (gt/g "+l+l__rd_e0,Clii__rd_d,")))))))

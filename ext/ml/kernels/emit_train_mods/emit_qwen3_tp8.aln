@@ -6,46 +6,33 @@
 
 (module emit_qwen3_tp8
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export qwen3-tp8-kernels emit-qwen3-tp8-ptx-result emit-qwen3-tp8-ptx emit-qwen3-tp8-ptx-header)
 
   ;; Builds the q3ep_localize kernel rewriting global top-K expert IDs to local EP slots and zeroing non-local dtmp rows.
   (def- k-q3ep-localize () -> cg/CabiKernel
-    (cg/make-cabikernel "q3ep_localize"
-      (list (cg/cparam-ptr "ids") (cg/cparam-ptr "out") (cg/cparam-ptr "dtmp")
-            (cg/cparam-scalar "total" 'u32) (cg/cparam-scalar "e0" 'u32)
-            (cg/cparam-scalar "el" 'u32) (cg/cparam-scalar "D" 'u32))
-      256 nil nil
-      (list
-        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "bx" 'u32 (cg/c-coord 'bid-x))
-        (cg/c-let "nx" 'u32 (cg/c-coord 'gdim-x))
-        (cg/c-let "ny" 'u32 (cg/c-coord 'gdim-y))
-        (cg/c-let "is0" 'bool (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "bx") (cg/c-var 'u32 "tid")) (cg/c-lit 'u32 0)))
-        (cg/c-let "has_dtmp" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "dtmp") (cg/c-lit 'u64 0)))
-        (cg/c-let "i0" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-var 'u32 "bx") (cg/c-lit 'u32 8)) (cg/c-var 'u32 "tid")))
-        (cg/c-let "istep" 'u32 (cg/c-binop 'u32 'shl (cg/c-var 'u32 "nx") (cg/c-lit 'u32 8)))
-        (cg/c-for "p" 'u32 (cg/c-coord 'bid-y) (cg/c-var 'u32 "total") (cg/c-var 'u32 "ny")
-          (list
-            (cg/c-let "poff" 'u64 (cg/c-idx-u64 (cg/c-var 'u32 "p") 4))
-            (cg/c-let "raw" 'u32 (cg/c-ld 'u32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "ids") (cg/c-var 'u64 "poff"))))
-            (cg/c-let "e" 'u32 (cg/c-binop 'u32 'sub (cg/c-var 'u32 "raw") (cg/c-var 'u32 "e0")))
-            (cg/c-let "loc" 'bool (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "e") (cg/c-var 'u32 "el")))
-            (cg/c-if (cg/c-var 'bool "is0")
-              (list
-                (cg/c-let "ov" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "loc") (cg/c-var 'u32 "e") (cg/c-lit 'u32 2147483647)))
-                (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-var 'u64 "poff")) (cg/c-var 'u32 "ov")))
-              nil)
-            (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-unop 'bool 'not (cg/c-var 'bool "loc")) (cg/c-var 'bool "has_dtmp"))
-              (list
-                (cg/c-let "row" 'u64
-                  (cg/c-ptr-add (cg/c-var 'u64 "dtmp")
-                    (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "p") (cg/c-var 'u32 "D")) (cg/c-lit 'u32 2))))
-                (cg/c-for "i" 'u32 (cg/c-var 'u32 "i0") (cg/c-var 'u32 "D") (cg/c-var 'u32 "istep")
-                  (list
-                    (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "row") (cg/c-idx-u64 (cg/c-var 'u32 "i") 4))
-                             (cg/c-lit 'f32 0.0)))))
-              nil))))))
+    (gt/g "Nq3ep_localize,[kids,kout,kdtmp,jtotal,uje0,ujel,ujD,u]256__[
+Ltid,uxt
+Lbx,uxx
+Lnx,uxV
+Lny,uxU
+Lis0,b==u+uoubx,utid,U0
+Lhas_dtmp,b=#wwdtmp,W0
+Li0,u+u++uLubx,U8utid,
+Listep,u+uLunx,U8
+@p,uxYutotal,uny,[
+Lpoff,wpup,4
+Lraw,uDuGPwids,wpoff,
+Le,u+u-uraw,ue0,
+Lloc,b={uue,uel,
+?bis0,[
+Lov,uXubloc,ue,U2147483647
+TguPwout,wpoff,uov,]_
+?+b&!b!bloc,bhas_dtmp,[
+Lrow,wPwdtmp,+wLmwuup,uD,U2
+@i,uui0,uD,uistep,[
+TgfPwrow,pui,4F$0,]]_]]"))
 
   ;; Returns the ordered list of all 1 Qwen3-TP8 CabiKernel definitions.
   (def qwen3-tp8-kernels () -> (list any)

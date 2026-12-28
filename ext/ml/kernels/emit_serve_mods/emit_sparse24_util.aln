@@ -6,6 +6,7 @@
 
 (module emit_sparse24_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export u32-lit u64-lit i32-lit u16-lit f32-lit
           v-u32 v-u64 v-i32 v-u16 v-f32 v-bool
           u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
@@ -106,19 +107,19 @@
   (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (u64-add base idx-u64))
-      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
-      ((fx= elem-bytes 8) (u64-add base (u64-shl idx-u64 (u32-lit 3))))
-      ((fx= elem-bytes 16) (u64-add base (u64-shl idx-u64 (u32-lit 4))))
-      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+w+%a+wL%bU1" base idx-u64))
+      ((fx= elem-bytes 4) (gt/g2 "+w+%a+wL%bU2" base idx-u64))
+      ((fx= elem-bytes 8) (gt/g2 "+w+%a+wL%bU3" base idx-u64))
+      ((fx= elem-bytes 16) (gt/g2 "+w+%a+wL%bU4" base idx-u64))
+      (t (gt/g3 "+w+%a+w.%bW%c" base idx-u64 elem-bytes))))
 
   ;; Computes shared-memory byte address base + elem-idx * elem-bytes.
   (def smem-off ((base any) (idx-u32 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (u32-add base idx-u32))
-      ((fx= elem-bytes 2) (u32-add base (u32-shl idx-u32 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u32-add base (u32-shl idx-u32 (u32-lit 2))))
-      (t (u32-add base (u32-mul idx-u32 (u32-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+u+%a+uL%bU1" base idx-u32))
+      ((fx= elem-bytes 4) (gt/g2 "+u+%a+uL%bU2" base idx-u32))
+      (t (gt/g3 "+u+%a+u.%bU%c" base idx-u32 elem-bytes))))
 
   ;; Converts an f32 value to u16 BF16 or FP16 depending on fp16-p.
   (def cvt-f32-out ((fp16-p bool) (x any)) -> any
@@ -127,7 +128,7 @@
   ;; Packs two f32 values (lo, hi) into one u32 word of bf16x2 or f16x2.
   (def pack2-f32-out ((fp16-p bool) (lo any) (hi any)) -> any
     (if fp16-p
-      (cg/c-pack-b32-u16 (cg/c-f32-to-f16 lo) (cg/c-f32-to-f16 hi))
+      (gt/g2 "~p~i%a~i%b" lo hi)
       (cg/c-pack-bf16x2 lo hi)))
 
   ;; Tail-recursively reverses xs onto acc.

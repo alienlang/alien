@@ -254,6 +254,7 @@
 (def- emitted! ((tmp str) (ordinal i64)) -> str (!fs !fs-ro !exec)
   (let ((script (sh/path-join tmp "emit_case.aln")))
     (write-file (sh/path-join tmp "emit_plan_ops_multi.aln") (read-file "ext/ml/kernels/emit_llm_mods/emit_plan_ops_multi.aln"))
+    (write-file (sh/path-join tmp "emit_gir_table.aln") (read-file "ext/ml/kernels/emit_gir_table.aln"))
     (write-file script
       (cat "(import emit_plan_ops_multi :as m)\n(import ptx_emit_cabi :as cg)\n"
            "(def xa-cli-main () -> i64 !io (let ((r (cg/emit-cabi-module 'sm_80 (list (nth " (str ordinal)

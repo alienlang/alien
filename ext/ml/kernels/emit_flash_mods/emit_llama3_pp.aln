@@ -6,6 +6,7 @@
 
 (module emit_llama3_pp
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export llama3-pp-kernels emit-llama3-pp-ptx-result emit-llama3-pp-ptx emit-llama3-pp-ptx-header)
 
@@ -14,8 +15,8 @@
     (if (fx>= i 4)
       (reverse acc)
       (let* ((wi (cg/c-ra-get 'u32 "w" i))
-             (s0 (cg/c-ra-set "a" 'f32 (fx* i 2) (cg/c-bf16x2-lo-f32 wi)))
-             (s1 (cg/c-ra-set "a" 'f32 (fx+ (fx* i 2) 1) (cg/c-bf16x2-hi-f32 wi))))
+             (s0 (gt/g2 "ra,f%an%b" (fx* i 2) wi))
+             (s1 (gt/g2 "ra,f%ao%b" (fx+ (fx* i 2) 1) wi)))
         (init-bf16-acc8 (fx+ i 1) (cons s1 (cons s0 acc))))))
 
   ;; Emits rank-order add.rn.f32 accumulation of loaded bf16x2 words w[0..3] into a[0..7].
@@ -24,42 +25,30 @@
       (reverse acc)
       (let* ((wi (cg/c-ra-get 'u32 "w" i))
              (i0 (fx* i 2)) (i1 (fx+ i0 1))
-             (s0 (cg/c-ra-set "a" 'f32 i0 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "a" i0) (cg/c-bf16x2-lo-f32 wi))))
-             (s1 (cg/c-ra-set "a" 'f32 i1 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "a" i1) (cg/c-bf16x2-hi-f32 wi)))))
+             (s0 (gt/g2 "ra,f%a+f+gfa,%an%b" i0 wi))
+             (s1 (gt/g2 "ra,f%a+f+gfa,%ao%b" i1 wi)))
         (add-bf16-acc8 (fx+ i 1) (cons s1 (cons s0 acc))))))
 
   ;; Builds the l3pp_rank_sum kernel summing W bf16 partials in strict rank order 0..W-1.
   (def- k-l3pp-rank-sum () -> cg/CabiKernel
-    (cg/make-cabikernel "l3pp_rank_sum"
-      (list (cg/cparam-ptr "part") (cg/cparam-ptr "out")
-            (cg/cparam-scalar "units" 'u32) (cg/cparam-scalar "W" 'u32))
-      256 nil nil
-      (list
-        (cg/c-reg-array "w" 'u32 4)
-        (cg/c-reg-array "a" 'f32 8)
-        (cg/c-let "u0" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 8)) (cg/c-coord 'tid-x)))
-        (cg/c-let "ustep" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'gdim-x) (cg/c-lit 'u32 8)))
-        (cg/c-let "pstride" 'u64 (cg/c-idx-u64 (cg/c-var 'u32 "units") 16))
-        (cg/c-for "u" 'u32 (cg/c-var 'u32 "u0") (cg/c-var 'u32 "units") (cg/c-var 'u32 "ustep")
-          (list
-            (cg/c-let "uoff" 'u64 (cg/c-idx-u64 (cg/c-var 'u32 "u") 16))
-            (cg/c-let "paddr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "part") (cg/c-var 'u64 "uoff")))
-            (cg/c-ldv 'global-nc 'u32 4
-                      (list (cg/c-ra-slot "w" 0) (cg/c-ra-slot "w" 1) (cg/c-ra-slot "w" 2) (cg/c-ra-slot "w" 3))
-                      (cg/c-var 'u64 "paddr"))
-            (cg/c-seq (init-bf16-acc8 0 nil))
-            (cg/c-for "q" 'u32 (cg/c-lit 'u32 1) (cg/c-var 'u32 "W") (cg/c-lit 'u32 1)
-              (list
-                (cg/c-set "paddr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "paddr") (cg/c-var 'u64 "pstride")))
-                (cg/c-ldv 'global-nc 'u32 4
-                          (list (cg/c-ra-slot "w" 0) (cg/c-ra-slot "w" 1) (cg/c-ra-slot "w" 2) (cg/c-ra-slot "w" 3))
-                          (cg/c-var 'u64 "paddr"))
-                (cg/c-seq (add-bf16-acc8 0 nil))))
-            (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-var 'u64 "uoff"))
-                      (list (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "a" 0) (cg/c-ra-get 'f32 "a" 1))
-                            (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "a" 2) (cg/c-ra-get 'f32 "a" 3))
-                            (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "a" 4) (cg/c-ra-get 'f32 "a" 5))
-                            (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "a" 6) (cg/c-ra-get 'f32 "a" 7)))))))))
+    (gt/g2 "Nl3pp_rank_sum,[kpart,kout,junits,ujW,u]256__[
+Rw,u4
+Ra,f8
+Lu0,u+u++uLxxU8xt
+Lustep,u+uLxVU8
+Lpstride,wpuunits,16
+@u,uuu0,uunits,uustep,[
+Luoff,wpuu,16
+Lpaddr,wPwpart,wuoff,
+VGu4[sw,0sw,1sw,2sw,3]wpaddr,
+Q%a
+@q,uU1uW,U1[
+Spaddr,wPwpaddr,wpstride,
+VGu4[sw,0sw,1sw,2sw,3]wpaddr,
+Q%b]
+Zgu4Pwout,wuoff,[Hgfa,0gfa,1Hgfa,2gfa,3Hgfa,4gfa,5Hgfa,6gfa,7]]]"
+      (init-bf16-acc8 0 nil)
+      (add-bf16-acc8 0 nil)))
 
   ;; Returns the ordered list of all 1 Llama-3 PP CabiKernel definitions.
   (def llama3-pp-kernels () -> (list any)
