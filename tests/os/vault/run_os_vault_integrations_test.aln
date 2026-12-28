@@ -852,7 +852,7 @@
              (win (funcall go "nil")) (posix (funcall go "t"))
              (name (cat "a" (bytes-byte 92) "b:c "))
              (_w (write-file (sh/path-join td name) "posix"))
-             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c \") 64)"
+             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c \") 64 0 (my-uid))"
                             " ((res/Ok x) x) ((res/Err e) e))) 0))\n"))
              (t1 (chk t0 (and (alienkey-paths-ok td "\"C:\\\\ws\"" win "wrong: relative:safe") (alienkey-paths-ok td "\"\\\\\\\\srv\\\\share\"" win "wrong: relative:safe"))
                    "tools/alienkey.aln on Windows refuses other separators, streams, shares, devices, NT paths, trailing spaces and dots, and relative stores"))
@@ -863,12 +863,14 @@
           "tools/alienkey.aln on Linux and macOS still accepts all these names")))))
 
 ;; `import` and `restore` read their input file under any spelling, because the user names it and links to it are followed. Store
-;; and output paths stay strict. Runs the whole tool with the current directory of Windows; the odd names are plain files here.
+;; and output paths stay strict. Runs the whole tool with the current directory of Windows; the odd names are plain files here. The
+;; tool refuses these commands on Windows, so that refusal is taken out to reach the path rules behind it.
 (def- run-alienkey-windows-input-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "vlt_cli_win_in_"
     (lambda ((td str)) -> (pair i64 i64)
       (let* ((f (sh/path-join td "ak.aln"))
-             (_ (write-file f (s/replace-all (read-file "tools/alienkey.aln") "(sys-getcwd)" "\"C:\\\\ws\"")))
+             (_ (write-file f (s/replace-all (s/replace-all (read-file "tools/alienkey.aln") "(if (store-cmd-p cmd) (host-err cmd) nil)" "nil")
+                                             "(sys-getcwd)" "\"C:\\\\ws\"")))
              (script (cat "set -u; td=$1; ak() { ./build/alien-run --lib-dir lib \"$td/ak.aln\" \"$@\"; }; export ALIENKEY_PASS='WinInput#42'\n"
                        "no() { m=$1; shift; if e=$(ak \"$@\" 2>&1); then echo \"accepted: $*\"; exit 1; fi; case $e in *\"$m\"*) ;; *) echo \"$*: $e\"; exit 1;; esac; }\n"
                        "in=\"$td/C:\\\\dir\\\\file .csv\"; printf 'name,url,username,password\\nSite,https://site.example,alice,Pw123456!\\n' > \"$in\"\n"
@@ -879,7 +881,7 @@
                        "ln -s \"$in\" \"$td/ln.csv\"; ln -s s \"$td/sl\"; ak import \"$td/r\" csv \"$td/ln.csv\" || exit 1; no ERR_PERM import \"$td/sl\" csv \"$in\"\n"))
              (r (sh/exec-cmd (list "bash" "-c" script "_" td) "")))
         (chk t0 (fx= (at r 0) 0)
-          (cat "tools/alienkey.aln on Windows: import and restore read a file under any spelling, store and output paths do not"
+          (cat "tools/alienkey.aln with Windows path rules: import and restore read a file under any spelling, store and output paths do not"
                (if (fx= (at r 0) 0) "" (cat ": " (at r 1) (at r 2)))))))))
 
 ;; Hardening regressions for tools/alienkey.aln: symlinked ancestors, .., dangling leaf, control bytes,
@@ -887,7 +889,7 @@
 (def- run-alienkey-hardening-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "vlt_cli_hard_"
     (lambda ((td str)) -> (pair i64 i64)
-      (let* ((sh-script (cat "set -eu\n"
+      (let* ((sh-script (cat "set -eu; umask 022\n"
                "ROOT=$(pwd)\n"
                "AK=\"$ROOT/build/alien-run --lib-dir $ROOT/lib $ROOT/tools/alienkey.aln\"\n"
                "export ALIENKEY_PASS='CliMaster#2026!'\n"
@@ -952,6 +954,263 @@
              (cat "alienkey CLI hardening (symlinked ancestors, .., dangling, ctrl, getcwd, ENAMETOOLONG, dir, --cat, FIFO, 0600)"
                   (if (fx= (at rr 0) 0) "" (cat " rc=" (str (at rr 0)) " err=" (at rr 2)))))))))
 
+;; Shell helpers shared by the permission tests. `ak` runs the script $AKS, `no` expects a refusal (exit code 1) whose text has $1,
+;; `mode` expects mode $1 of $2, `names` expects exactly the names $2 in $1, and `st` makes store $1 whose old secrets are in both
+;; slots. $td is the private directory of the test. These checks set the umask they need. The suite itself needs one that
+;; keeps the owner bits, such as 000, 022 or 077. With 0177 or 0277 the test runner can't use the directories it makes.
+(def- alienkey-perm-prelude () -> str
+  (cat "set -u; umask 022; td=$1; AKS=${2:-tools/alienkey.aln}; export ALIENKEY_PASS='PermPass#42' ALIENKEY_SECRET='PermSecret#42'\n"
+    "ak() { ./build/alien-run --lib-dir lib \"$AKS\" \"$@\"; }; die() { echo \"$*\"; exit 1; }\n"
+    "no() { m=$1; shift; e=$(ak \"$@\" 2>&1); r=$?; [ $r = 1 ] || die \"exit $r: $*: $e\"; case $e in *\"$m\"*) ;; *) die \"$*: $e\";; esac; }\n"
+    "mode() { g=$(stat -c %a \"$2\"); [ \"$g\" = \"$1\" ] || die \"$2 has mode $g, not $1\"; }\n"
+    "names() { g=$(ls -A \"$1\" | tr '\\n' ' '); [ \"$g\" = \"$2\" ] || die \"in $1: $g\"; }\n"
+    "st() { rm -rf \"$1\"; { ak init \"$1\" --test-kdf && ak add \"$1\" A u https://a.example && ak add \"$1\" B u https://b.example; } >/dev/null || die \"st $1\"; }\n"))
+
+;; Run the shell code `body` after the prelude with script `aks` as the tool, and count one check `lbl`.
+(def- alienkey-perm-check ((t0 (pair i64 i64)) (td str) (aks str) (body str) (lbl str)) -> (pair i64 i64) (!io !exec)
+  (let ((r (sh/exec-cmd (list "bash" "-c" (cat (alienkey-perm-prelude) body) "_" td aks) "")))
+    (chk t0 (fx= (at r 0) 0) (if (fx= (at r 0) 0) lbl (cat lbl ": " (at r 1) (at r 2))))))
+
+;; Write a copy of tools/alienkey.aln to `name` in `td` with `old` replaced by `new`, and return its path. When `old` is not there,
+;; the copy only fails with code 97, so a renamed call can't turn a simulated fault into a pass.
+(def- alienkey-faulty-copy ((td str) (name str) (old str) (new str)) -> str (!fs !fs-ro)
+  (let* ((f (sh/path-join td name)) (src (read-file "tools/alienkey.aln")) (out (s/replace-all src old new))
+         (_w (write-file f (if (equal out src) "(def xa-cli-main () -> i64 !io (progn (print-err \"fault not applied\") 97))\n" out))))
+    f))
+
+;; Modes of everything tools/alienkey.aln writes, under a umask that hides nothing, the usual one, and a strict one. A loose file at
+;; the output path is replaced, not reused. A umask that takes owner bits and a taken name leave nothing behind.
+(def- run-alienkey-write-mode-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((t1 (alienkey-perm-check t0 td "tools/alienkey.aln"
+               (cat "for u in 000 022 077; do d=\"$td/w$u\"; mkdir \"$d\"; : > \"$d/bk\"; chmod 666 \"$d/bk\"; umask $u\n"
+                    " ak init \"$d/s\" --test-kdf && ak add \"$d/s\" L u https://l.example || die \"umask $u\"\n"
+                    " mode 700 \"$d/s\"; for f in slot0.aosvlt1 slot1.aosvlt1 anchor.txt; do mode 600 \"$d/s/$f\"; done\n"
+                    " rk=$(ak backup \"$d/s\" \"$d/bk\" 2>&1 >/dev/null) || die \"backup: $rk\"; mode 600 \"$d/bk\"\n"
+                    " ALIENKEY_RK1=${rk#RK1=} ak restore \"$d/bk\" \"$d/r\" --test-kdf || die \"restore\"; mode 700 \"$d/r\"\n"
+                    " for f in \"$d\"/r/*; do mode 600 \"$f\"; done; names \"$d\" 'bk r s '; done\n")
+               "tools/alienkey.aln writes stores 0700 and slots, anchor and backups 0600 under umask 000, 022 and 077"))
+         (t2 (alienkey-perm-check t1 td "tools/alienkey.aln"
+               (cat "ak init \"$td/o\" --test-kdf >/dev/null || exit 1; mkdir \"$td/out\"; ak gen 24 >/dev/null\n"
+                    "(umask 0277; no 'with mode 0600 (a new file got 0400' backup \"$td/o\" \"$td/out/bk\") || exit 1; names \"$td/out\" ''\n")
+               "tools/alienkey.aln refuses to write a file when the umask takes owner bits")))
+    (alienkey-perm-check t2 td (alienkey-faulty-copy td "ak_taken.aln" "(fxand (sys-time-ns) 1073741823)" "7")
+      (cat "mkdir \"$td/tk\"; echo mine > \"$td/victim\"; ln -s \"$td/victim\" \"$td/tk/bk.tmp.7\"\n"
+           "no 'ERR_PERM: refusing pre-existing temp path' backup \"$td/o\" \"$td/tk/bk\"; names \"$td/tk\" 'bk.tmp.7 '\n"
+           "rm \"$td/tk/bk.tmp.7\"; echo mine > \"$td/tk/bk.tmp.7\"; no 'refusing pre-existing temp path' backup \"$td/o\" \"$td/tk/bk\"\n"
+           "[ \"$(cat \"$td/victim\" \"$td/tk/bk.tmp.7\")\" = \"$(printf 'mine\\nmine')\" ] || die 'temp path was written'\n")
+      "tools/alienkey.aln never writes to or removes a temporary name that is taken, link or file")))
+
+;; Failed writes, syncs and closes of tools/alienkey.aln: a file that is not surely complete never replaces the old one. Uses the
+;; store $td/o of the tests above.
+(def- run-alienkey-write-fault-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((kept "mkdir -p \"$td/fu\"; echo old > \"$td/fu/bk\"; no 'ERR_IO: write failed' backup \"$td/o\" \"$td/fu/bk\"; names \"$td/fu\" 'bk '; [ \"$(cat \"$td/fu/bk\")\" = old ] || die replaced\n")
+         (t1 (alienkey-perm-check t0 td
+               (alienkey-faulty-copy td "ak_full.aln" "(fd-pwrite fd (if (fx= off 0) data " "(fd-pwrite (if (fx= off 0) fd -1) (if (fx= off 0) (sub data 0 9) ")
+               kept "tools/alienkey.aln keeps the old file when a write stops with an error"))
+         (t2 (alienkey-perm-check t1 td (alienkey-faulty-copy td "ak_sync.aln" "(fd-fsync fd)" "(fd-fsync -1)")
+               kept "tools/alienkey.aln keeps the old file when the new one can't be synced"))
+         (t3 (alienkey-perm-check t2 td (alienkey-faulty-copy td "ak_close.aln" "(fx= (fd-close fd) 0)" "(fx= (fd-close (fx- -1 (fd-close fd))) 0)")
+               kept "tools/alienkey.aln keeps the old file when closing the new one fails"))
+         (t4 (alienkey-perm-check t3 td (alienkey-faulty-copy td "ak_dir.aln" "(fd-fsync-dir (sh/dirname dst))" "(fd-fsync-dir (cat dst \"/none\"))")
+               (cat "no 'slot0.aosvlt1, but could not sync its directory' init \"$td/ds\" --test-kdf; names \"$td/ds\" 'slot0.aosvlt1 '\n"
+                    "no 'bk, but could not sync its directory' backup \"$td/o\" \"$td/dbk\"; rk=$(echo \"$e\" | sed -n 's/^RK1=//p'); AKS=tools/alienkey.aln\n"
+                    "ALIENKEY_RK1=$rk ak restore \"$td/dbk\" \"$td/dr\" --test-kdf || die 'backup without its key'\n")
+               "tools/alienkey.aln reports a directory that can't be synced: no anchor for a new slot, and the key for a new backup"))
+         (t4 (alienkey-perm-check t4 td (sh/path-join td "ak_dir.aln")
+               (cat "bad=$AKS; good=tools/alienkey.aln; s=\"$td/fs\"; u='an old store in this directory can be unusable now'; AKS=$good; ak init \"$s\" --test-kdf >/dev/null || exit 1\n"
+                    "AKS=$bad; no 'so anchor.txt was not updated and the store keeps its old contents' add \"$s\" L u https://l.example; AKS=$good; ak list \"$s\" | grep -q 'Entries (0)' || die 'old store lost'\n"
+                    "AKS=$bad; no \"slot0.aosvlt1, but could not sync its directory, so anchor.txt was not updated; $u\" init \"$s\" --test-kdf --force\n"
+                    "AKS=$good; no 'SHA-256 mismatch' list \"$s\"; ak init \"$s\" --test-kdf --force >/dev/null && ak list \"$s\" >/dev/null || die 'not repaired'\n")
+               "tools/alienkey.aln says that a failed sync leaves the old store unusable with --force, and intact without"))
+         (t4 (alienkey-perm-check t4 td (alienkey-faulty-copy td "ak_anc.aln" "(fd-fsync-dir (sh/dirname dst))" "(if (s/ends-with dst \"anchor.txt\") -5 (fd-fsync-dir (sh/dirname dst)))")
+               "no 'anchor.txt, but could not sync its directory, so a power failure can undo the change; an old store in this directory can be unusable now' init \"$td/fa\" --test-kdf\n"
+               "tools/alienkey.aln says the same when the anchor of a new store can't be synced"))
+         (t5 (alienkey-perm-check t4 td (alienkey-faulty-copy td "ak_short.aln" "(fd-pwrite fd (if (fx= off 0) data " "(fd-pwrite fd (if (fx= off 0) (sub data 0 7) ")
+               "ak init \"$td/sh\" --test-kdf >/dev/null && AKS=tools/alienkey.aln && ak list \"$td/sh\" | grep -q 'Entries (0)' || exit 1\n"
+               "tools/alienkey.aln finishes a write that stops early"))
+         (t6 (alienkey-perm-check t5 td (alienkey-faulty-copy td "ak_rshort.aln" "(fd-pread fd (fx- n (len acc)) " "(fd-pread fd (if (fx> (fx- n (len acc)) 100) 100 (fx- n (len acc))) ")
+               "ak list \"$td/o\" | grep -q 'Entries (0)' || exit 1\n"
+               "tools/alienkey.aln finishes a read that stops early"))
+         (t7 (alienkey-perm-check t6 td (alienkey-faulty-copy td "ak_rfail.aln" "(fd-pread fd (fx- n (len acc)) " "(fd-pread (if (fx= (len acc) 0) fd -1) 9 ")
+               "no 'ERR_IO: cannot read' list \"$td/o\"\n" "tools/alienkey.aln reports a read that fails"))
+         ;; Without the check of the path, only the flag of the open call refuses a link.
+         (t8 (alienkey-perm-check t7 td (alienkey-faulty-copy td "ak_link.aln" "(symlink-ancestor-p p) (res/Err (cat " "nil (res/Err (cat ")
+               "st \"$td/ln\"; mv \"$td/ln/slot0.aosvlt1\" \"$td/ln.t\"; ln -s \"$td/ln.t\" \"$td/ln/slot0.aosvlt1\"; no 'ERR_IO: cannot open' list \"$td/ln\"\n"
+               "tools/alienkey.aln opens no link in place of a slot, even one made after the path was checked")))
+    (alienkey-perm-check t8 td "tools/alienkey.aln"
+      (cat "s=\"$td/cr\"; st \"$s\"; cp -p \"$s/anchor.txt\" \"$td/cr.anchor\"; ak add \"$s\" C u https://c.example >/dev/null || exit 1\n"
+           "cp -p \"$td/cr.anchor\" \"$s/anchor.txt\"; [ \"$(ak list \"$s\" | grep -c example)\" = 2 ] || die 'old store lost'\n")
+      "tools/alienkey.aln opens the old store when a change stopped between slot and anchor")))
+
+;; No change writes to the slot that the anchor on disk names, whatever the number of commits: an import commits each row, so an even
+;; number of rows ends in memory in the slot it started from. Putting the old anchor back must give the old store.
+(def- run-alienkey-live-slot-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((mk (cat "s=\"$td/lv\"; old() { ak list \"$s\" > \"$td/lv.now\" && cmp \"$td/lv.list\" \"$td/lv.now\" || die \"old store lost: $*\"; }\n"
+               "csv() { { echo name,url,username,password; for i in $(seq $1); do echo \"R$i,https://r$i.example,u,Pw123456!\"; done; } > \"$td/lv.csv\"; }\n"
+               ;; A store whose live slot is $1. Remembers its anchor, the live slot and the list of its entries.
+               "at() { st \"$s\"; [ $1 = 0 ] || ak add \"$s\" C u https://c.example >/dev/null || die at; [ \"$(head -n 1 \"$s/anchor.txt\")\" = $1 ] || die \"live slot is not $1\"\n"
+               " cp -p \"$s/anchor.txt\" \"$td/lv.anchor\"; cp \"$s/slot$1.aosvlt1\" \"$td/lv.slot\"; ak list \"$s\" > \"$td/lv.list\" || die at; }\n"))
+         (t1 (alienkey-perm-check t0 td "tools/alienkey.aln"
+               (cat mk "for l in 0 1; do for n in 1 2 3; do at $l; csv $n; ak import \"$s\" csv \"$td/lv.csv\" >/dev/null || die \"import $n\"\n"
+                    " [ \"$(ak list \"$s\" | grep -c 'https://r[0-9].example')\" = $n ] || die \"$n rows not imported\"; [ \"$(head -n 1 \"$s/anchor.txt\")\" = $((1 - l)) ] || die \"same slot, $n rows\"\n"
+                    " cmp \"$s/slot$l.aosvlt1\" \"$td/lv.slot\" || die \"live slot changed, $n rows\"; cp -p \"$td/lv.anchor\" \"$s/anchor.txt\"; old $n rows; done; done\n")
+               "tools/alienkey.aln keeps the old store until the new anchor is written, for an import of 1, 2 and 3 rows"))
+         (t2 (alienkey-perm-check t1 td (alienkey-faulty-copy td "ak_noanc.aln" "(store-write (sh/path-join dir \"anchor.txt\")" "(store-write (cat dir \"/none/anchor.txt\")")
+               (cat mk "bad=$AKS; good=tools/alienkey.aln; export ALIENKEY_NEW_PASS='NewPass#4242'\n"
+                    "stop() { AKS=$bad; no 'none/anchor.txt' \"$@\"; AKS=$good; cmp \"$s/anchor.txt\" \"$td/lv.anchor\" || die \"anchor changed: $*\"; old \"$@\"; }\n"
+                    "for l in 0 1; do AKS=$good; at $l; for n in 0 1 2 3 4; do csv $n; stop import \"$s\" csv \"$td/lv.csv\"; done; stop add \"$s\" D u https://d.example\n"
+                    " stop edit \"$s\" 1 A2 u https://a.example; stop delete \"$s\" 1; stop ssh-keygen \"$s\" K h.example; stop rotate-pass \"$s\"; done\n")
+               "tools/alienkey.aln opens the old store when any command that changes it stops before the anchor")))
+    ;; Another change of the same store runs after this one has read it. The late command must leave each name, mode and hash as that
+    ;; change left them, so no temporary slot file stays behind.
+    (alienkey-perm-check t2 td (alienkey-faulty-copy td "ak_race.aln" "(vs/vlt-store-create-entry be0 sess ent rng)"
+                                 "(progn (sh/exec-cmd (list \"bash\" \"-c\" \"./build/alien-run --lib-dir lib tools/alienkey.aln add \\\"$RACE\\\" R u https://r.example && snap > \\\"$RACE.won\\\"\") \"\") (vs/vlt-store-create-entry be0 sess ent rng))")
+      (cat mk "bad=$AKS; AKS=tools/alienkey.aln; at 0; export RACE=\"$s\"\n"
+           "snap() { (cd \"$RACE\" && ls -A && stat -c '%f %n' -- $(ls -A) && sha256sum -- $(ls -A)); }; export -f snap; AKS=$bad; no 'ERR_CONFLICT: another command changed the store' add \"$s\" L u https://late.example\n"
+           "[ -s \"$s.won\" ] || die 'no snapshot'; snap > \"$s.late\" || die snap; d=$(diff \"$s.won\" \"$s.late\") || die \"late command changed the store directory: $d\"\n"
+           "AKS=tools/alienkey.aln; ak list \"$s\" > \"$td/lv.now\" || die 'store lost'; grep -q r.example \"$td/lv.now\" || die 'other change lost'; ! grep -q late.example \"$td/lv.now\" || die 'late change written'\n")
+      "tools/alienkey.aln writes nothing when the store changed on disk since it was read")))
+
+;; A backup in its own store directory would be overwritten by a change, also by a `restore --force` that then fails. It is refused by
+;; any spelling or link before anything is written.
+(def- run-alienkey-backup-place-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !exec)
+  (alienkey-perm-check t0 td "tools/alienkey.aln"
+    (cat "s=\"$td/bp\"; st \"$s\"; rk=$(ak backup \"$s\" \"$td/bp.bk\" 2>&1 >/dev/null) || die backup; export ALIENKEY_RK1=${rk#RK1=}; mkdir \"$s/sub\" \"$td/bp.out\"\n"
+         "ln -s bp \"$td/bp.dir\"; ln -s bp.l2 \"$td/bp.l1\"; ln -s bp/slot0.aosvlt1 \"$td/bp.l2\"; ln -s \"$td/bp.bk\" \"$s/out\"; sum() { (cd \"$s\" && cksum *.*); }; in='is inside the store directory'\n"
+         "b=$(sum); for f in \"$s/slot0.aosvlt1\" \"$s/new.bk\" \"$s/sub/new.bk\" \"$td/bp.out/../bp//slot1.aosvlt1\"; do no \"$in\" backup \"$s\" \"$f\"; done; [ \"$(sum)\" = \"$b\" ] || die 'backup wrote'\n"
+         ;; The backup now has the name of a slot, where the restore used to replace it.
+         "cp \"$td/bp.bk\" \"$s/slot0.aosvlt1\"; cp \"$td/bp.bk\" \"$s/sub/bk\"; b=$(sum)\n"
+         "for f in \"$s/slot0.aosvlt1\" \"$s/sub/bk\" \"$s/sub/../slot0.aosvlt1\" \"$td/bp.dir/slot0.aosvlt1\" \"$td/bp.l1\"; do\n"
+         " no \"$in\" restore \"$f\" \"$s\" --test-kdf --force; no \"$in\" restore \"$f\" \"$s\" --test-kdf; done; [ \"$(sum)\" = \"$b\" ] || die 'restore wrote'\n"
+         "(r=$PWD; cd \"$s\"; ak() { \"$r/build/alien-run\" --lib-dir \"$r/lib\" \"$r/tools/alienkey.aln\" \"$@\"; }; no \"$in\" restore slot0.aosvlt1 ../bp --test-kdf --force) || exit 1\n"
+         ;; Neither a link in the store to a file outside nor a longer name next to it is inside.
+         "cp \"$td/bp.bk\" \"$td/bp.out/bk\"; for f in \"$s/out\" \"$td/bp.out/bk\"; do ak restore \"$f\" \"$s\" --test-kdf --force >/dev/null && ak list \"$s\" | grep -q b.example || die \"restore $f\"; done\n")
+    "tools/alienkey.aln refuses a backup inside its store directory, by any spelling or link"))
+
+;; A new store of tools/alienkey.aln leaves no slot of an older one, whatever its mode. Without `--force` such a slot is refused, also
+;; when the anchor is gone, because it can still hold secrets.
+(def- run-alienkey-old-slot-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((bk "s=\"$td/f\"; st \"$td/f0\"; rk=$(ak backup \"$td/f0\" \"$td/f.bk\" 2>&1 >/dev/null) || die backup; export ALIENKEY_RK1=${rk#RK1=}\n")
+         (t1 (alienkey-perm-check t0 td "tools/alienkey.aln"
+               (cat "s=\"$td/f\"; for f in slot0 slot1; do for m in 600 644; do st \"$s\"; chmod $m \"$s/$f.aosvlt1\"\n"
+                    " ak init \"$s\" --test-kdf --force >/dev/null || die \"$f $m\"; names \"$s\" 'anchor.txt slot0.aosvlt1 '; mode 600 \"$s/slot0.aosvlt1\"\n"
+                    " ak list \"$s\" | grep -q 'Entries (0)' || die \"list $f $m\"; done; done\n")
+               "tools/alienkey.aln init --force removes the old slots, also with mode 0644"))
+         ;; A backup of one more entry ends in the other slot, so both are the new one once.
+         (t2 (alienkey-perm-check t1 td "tools/alienkey.aln"
+               (cat bk "for k in slot0 slot1; do for m in 600 644; do st \"$s\"; chmod $m \"$s\"/slot?.aosvlt1\n"
+                    " ak restore \"$td/f.bk\" \"$s\" --test-kdf --force >/dev/null || die \"$k $m\"; names \"$s\" \"anchor.txt $k.aosvlt1 \"; mode 600 \"$s/$k.aosvlt1\"\n"
+                    " ak list \"$s\" | grep -q b.example || die \"list $k $m\"; done\n"
+                    " ak add \"$td/f0\" C u https://c.example >/dev/null; rk=$(ak backup \"$td/f0\" \"$td/f.bk\" 2>&1 >/dev/null); ALIENKEY_RK1=${rk#RK1=}; done\n")
+               "tools/alienkey.aln restore --force removes the old slots, also with mode 0644"))
+         (t3 (alienkey-perm-check t2 td "tools/alienkey.aln"
+               (cat bk "for k in slot0 slot1; do for m in 600 644; do st \"$s\"; cp \"$s/$k.aosvlt1\" \"$td/f.old\"; rm \"$s/anchor.txt\"; [ $k = slot0 ] && rm \"$s/slot1.aosvlt1\" || rm \"$s/slot0.aosvlt1\"\n"
+                    " chmod $m \"$s/$k.aosvlt1\"; no ERR_EXIST init \"$s\" --test-kdf; no ERR_EXIST restore \"$td/f.bk\" \"$s\" --test-kdf\n"
+                    " names \"$s\" \"$k.aosvlt1 \"; cmp \"$s/$k.aosvlt1\" \"$td/f.old\" || die changed\n"
+                    " ak init \"$s\" --test-kdf --force >/dev/null || die force; names \"$s\" 'anchor.txt slot0.aosvlt1 '; ak list \"$s\" >/dev/null || die list; done; done\n")
+               "tools/alienkey.aln init and restore refuse a slot without an anchor unless --force is given"))
+         (t4 (alienkey-perm-check t3 td "tools/alienkey.aln"
+               (cat "s=\"$td/f\"; echo mine > \"$td/f.v\"; st \"$s\"; ln -sf \"$td/f.v\" \"$s/slot1.aosvlt1\"; ak init \"$s\" --test-kdf --force >/dev/null || die link\n"
+                    "names \"$s\" 'anchor.txt slot0.aosvlt1 '; [ \"$(cat \"$td/f.v\")\" = mine ] || die 'link followed'\n"
+                    "st \"$s\"; rm \"$s/slot1.aosvlt1\"; mkdir \"$s/slot1.aosvlt1\"; no 'could not remove the old slot' init \"$s\" --test-kdf --force\n")
+               "tools/alienkey.aln removes a link in place of an old slot and reports a slot that it can't remove")))
+    (alienkey-perm-check t4 td (alienkey-faulty-copy td "ak_dropsync.aln" "(fd-fsync-dir (sh/dirname p))" "(fd-fsync-dir \"\")")
+      "st \"$td/f\"; no \"ERR_IO: removed the old slot $td/f/slot1.aosvlt1, but could not sync its directory\" init \"$td/f\" --test-kdf --force\n"
+      "tools/alienkey.aln reports an old slot whose removal can't be synced")))
+
+;; A store with a loose mode is refused by a reader and a writer. Each bit is tried alone. A slot must keep everyone else out, while
+;; the anchor and the directory hold no secret and must only keep others from writing. Input files are read whatever their mode.
+(def- run-alienkey-read-mode-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !exec)
+  (let* ((mk (cat "s=\"$td/s\"; [ -d \"$s\" ] || { ak init \"$s\" --test-kdf && ak add \"$s\" L u https://l.example; } >/dev/null || exit 1\n"
+               "yes() { ak list \"$s\" 2>&1 | grep -q l.example || die \"refused: $*\"; }\n"))
+         (t1 (alienkey-perm-check t0 td "tools/alienkey.aln"
+               (cat mk "for f in slot0.aosvlt1 slot1.aosvlt1; do for m in 601 602 604 610 620 640; do\n"
+                    " chmod $m \"$s/$f\"; no \"$f has mode 0$m, which lets group or others access it; run chmod 600\" list \"$s\"; done\n"
+                    " no ERR_PERM add \"$s\" M u https://m.example; no ERR_PERM audit \"$s\"; no ERR_PERM backup \"$s\" \"$td/none\"; [ ! -e \"$td/none\" ] || die backup\n"
+                    " chmod 400 \"$s/$f\"; yes 400; chmod 600 \"$s/$f\"; yes 600; done\n")
+               "tools/alienkey.aln refuses a slot, active or not, with any access for group or others"))
+         (t2 (alienkey-perm-check t1 td "tools/alienkey.aln"
+               (cat mk "for m in 602 620; do chmod $m \"$s/anchor.txt\"; no \"anchor.txt has mode 0$m, which lets group or others write it; run chmod 600\" list \"$s\"; done\n"
+                    "chmod 644 \"$s/anchor.txt\"; yes anchor 644; chmod 600 \"$s/anchor.txt\"\n"
+                    "for m in 702 720 1777; do chmod $m \"$s\"; no \"which lets group or others write it; run chmod 700\" list \"$s\"; done\n"
+                    "chmod 755 \"$s\"; yes directory 755; chmod 700 \"$s\"\n")
+               "tools/alienkey.aln lets others read the anchor and the store directory, but not write them")))
+    (alienkey-perm-check t2 td "tools/alienkey.aln"
+      (cat mk "mkdir \"$td/open\"; chmod 777 \"$td/open\"; no 'has mode 0777, which lets group or others write it' init \"$td/open\" --test-kdf; names \"$td/open\" ''\n"
+           "printf 'name,url,username,password\\nSite,https://in.example,alice,Pw123456!\\n' > \"$td/in.csv\"; chmod 644 \"$td/in.csv\"\n"
+           "ak import \"$s\" csv \"$td/in.csv\" || die import; rk=$(ak backup \"$s\" \"$td/bk\" 2>&1 >/dev/null) || die backup; chmod 644 \"$td/bk\"\n"
+           "ALIENKEY_RK1=${rk#RK1=} ak restore \"$td/bk\" \"$td/open/r\" --test-kdf && ak list \"$td/open/r\" | grep -q in.example || die restore\n")
+      "tools/alienkey.aln puts no store in a directory that others can write, and reads input files with any mode")))
+
+;; A copy of tools/alienkey.aln for which paths ending in `name` belong to user 4242.
+(def- alienkey-foreign-copy ((td str) (name str)) -> str (!fs !fs-ro)
+  (alienkey-faulty-copy td (cat "ak_own_" name ".aln") "(fx= uid me)" (cat "(fx= (if (s/ends-with p \"" name "\") 4242 uid) me)")))
+
+;; Directory, anchor, both slots and each new file must belong to the effective user. Only root can make files of another user, so the
+;; owner is simulated.
+(def- run-alienkey-owner-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((foreign (cat "[ -d \"$td/own.d\" ] || (AKS=tools/alienkey.aln; st \"$td/own.d\") || exit 1; b=${AKS##*ak_own_}; b=${b%.aln}\n"
+                    "no \"$b belongs to user \" list \"$td/own.d\"; no \"$b belongs to user \" add \"$td/own.d\" M u https://m.example; no \"$b belongs to user \" audit \"$td/own.d\"\n"))
+         (t1 (alienkey-perm-check t0 td (alienkey-foreign-copy td "own.d")
+               (cat foreign "mkdir \"$td/new.own.d\"; no 'own.d belongs to user ' init \"$td/new.own.d\" --test-kdf; names \"$td/new.own.d\" ''\n")
+               "tools/alienkey.aln refuses a store directory of another user"))
+         (t2 (alienkey-perm-check t1 td (alienkey-foreign-copy td "anchor.txt") foreign "tools/alienkey.aln refuses an anchor of another user"))
+         (t3 (alienkey-perm-check t2 td (alienkey-foreign-copy td "slot0.aosvlt1") foreign "tools/alienkey.aln refuses slot 0 of another user"))
+         (t4 (alienkey-perm-check t3 td (alienkey-foreign-copy td "slot1.aosvlt1") foreign "tools/alienkey.aln refuses slot 1 of another user"))
+         (t5 (alienkey-perm-check t4 td (alienkey-foreign-copy td "obk")
+               "mkdir \"$td/ob\"; no 'obk belongs to user ' backup \"$td/o\" \"$td/ob/obk\"; names \"$td/ob\" ''\n"
+               "tools/alienkey.aln writes nothing to a new file that belongs to another user")))
+    (alienkey-perm-check t5 td (alienkey-faulty-copy td "ak_noid.aln" "(list \"id\" \"-u\")" "(list \"false\")")
+      "no 'cannot find out the current user id' list \"$td/o\"; no 'cannot find out the current user id' init \"$td/ni\" --test-kdf; names \"$td/ni\" ''\n"
+      "tools/alienkey.aln refuses a store when it can't find out the current user")))
+
+;; A copy of tools/alienkey.aln for which every open file has mode `m`, as on a mount that does not keep modes. A write would raise,
+;; so the expected refusal shows that the mode is checked first.
+(def- alienkey-fixed-mode-copy ((td str) (name str) (m str)) -> str (!fs !fs-ro)
+  (let* ((f (alienkey-faulty-copy td name "(fd-fstat fd)" (cat "(let ((v (fd-fstat fd))) (vec (at v 0) (at v 1) (at v 2) " m " (at v 4) (at v 5)))")))
+         (_w (write-file f (s/replace-all (read-file f) "(fd-pwrite fd " "(fd-pwrite \"written before the mode check\" "))))
+    f))
+
+;; A copy of tools/alienkey.aln whose current directory is the expression `wd`, and which raises when it reads an input file or the
+;; environment or starts a process.
+(def- alienkey-trap-copy ((td str) (name str) (wd str)) -> str (!fs !fs-ro)
+  (let* ((f (alienkey-faulty-copy td name "(sys-getcwd)" wd))
+         (_w (write-file f (s/replace-all (s/replace-all (s/replace-all (s/replace-all (read-file f) "(sh/getenv " "(error-reached-getenv ") "(sh/exec-cmd " "(error-reached-exec ")
+                               "(read-input-capped in-file)" "(error \"read the input file\")")
+                             "(def- hex-char " "(def- error-reached-getenv ((_n str)) -> str (error \"read the environment\"))\n(def- error-reached-exec ((_a (list str)) (_i str)) -> any (error \"started a process\"))\n(def- hex-char "))))
+    f))
+
+;; Where every file is 0644 or 0444, no file gets a byte and no store opens. On Windows every command but `gen` is refused before it
+;; reads a password, starts a process or touches a file: each of these would raise or show another message here. An environment that
+;; can't be read is a plain refusal too.
+(def- run-alienkey-no-mode-tests ((t0 (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((t1 (alienkey-perm-check t0 td (alienkey-fixed-mode-copy td "ak_644.aln" "33188")
+               (cat "no 'with mode 0600 (a new file got 0644' init \"$td/vn\" --test-kdf; names \"$td/vn\" ''; mkdir \"$td/vo\"\n"
+                    "no 'slot0.aosvlt1 has mode 0644' list \"$td/o\"; no 'has mode 0644' audit \"$td/o\"; no 'has mode 0644' backup \"$td/o\" \"$td/vo/bk\"; names \"$td/vo\" ''\n")
+               "tools/alienkey.aln writes and opens nothing where every file is 0644"))
+         (t2 (alienkey-perm-check t1 td (alienkey-fixed-mode-copy td "ak_444.aln" "33060") "no 'slot0.aosvlt1 has mode 0444' list \"$td/o\"\n"
+               "tools/alienkey.aln opens no store where every file is 0444"))
+         (refused (cat "w() { no \"ERR_PERM: alienkey $1 $why\" \"$@\"; [ \"$(echo \"$e\" | wc -l)\" = 1 ] || die \"$e\"; }; n=\"$td/wn\"; o=\"$td/o\"; b=$(cat \"$o\"/* | cksum)\n"
+                    "for c in list audit health rotate-pass; do w $c \"$o\"; w $c; done; w init \"$n\" --test-kdf; w init \"$o\" --test-kdf --force; w add \"$o\" L u https://l.example; w edit \"$o\" 1 L u https://l.example\n"
+                    "w delete \"$o\" 1; w import \"$o\" csv \"$td/none\"; w get \"$o\" 1; w ssh-keygen \"$o\" L h.example; w ssh-sign \"$o\" 1 h.example ssh-userauth 0123456789abcdef; w backup \"$o\" \"$n\"; w restore \"$td/none\" \"$n\"\n"
+                    "[ ! -e \"$n\" ] && [ \"$(cat \"$o\"/* | cksum)\" = \"$b\" ] || die 'touched a file'; g=$(ak gen 24) && [ ${#g} = 24 ] || die \"gen: $g\"; no Usage nothing\n"))
+         (t3 (alienkey-perm-check t2 td (alienkey-trap-copy td "ak_win.aln" "\"C:\\\\ws\"") (cat "why='is not available on Windows'\n" refused)
+               "tools/alienkey.aln on Windows refuses every command that uses a store, with one message, before anything else"))
+         (t3 (alienkey-perm-check t3 td (alienkey-trap-copy td "ak_nocwd.aln" "(error \"File I/O error\")") (cat "why='cannot read the current directory'\n" refused)
+               "tools/alienkey.aln refuses the same commands when it can't read the current directory")))
+    (alienkey-perm-check t3 td (alienkey-faulty-copy td "ak_noenv.aln" "(sh/getenv env-name)" "(error \"File I/O error\")")
+      "no 'ERR_AUTH: cannot read ALIENKEY_PASS' init \"$td/ne\" --test-kdf; [ ! -e \"$td/ne\" ] || die 'store made'; no 'ERR_AUTH: cannot read ALIENKEY_PASS' audit \"$td/o\"\n"
+      "tools/alienkey.aln refuses plainly when it can't read the environment")))
+
+;; File permission, owner and durability rules of tools/alienkey.aln.
+(def- run-alienkey-permission-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vlt_cli_perm_"
+    (lambda ((td str)) -> (pair i64 i64)
+      (let* ((t1 (run-alienkey-write-fault-tests (run-alienkey-write-mode-tests t0 td) td))
+             (t1 (run-alienkey-backup-place-tests (run-alienkey-live-slot-tests t1 td) td))
+             (t2 (run-alienkey-read-mode-tests (run-alienkey-old-slot-tests t1 td) td)))
+        (run-alienkey-no-mode-tests (run-alienkey-owner-tests t2 td) td)))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
          (t1 (run-whole-bridge-tests t0))
@@ -966,8 +1225,9 @@
          (t9 (run-ssh-and-cli-tests t8))
          (t10 (run-alienkey-hardening-tests t9))
          (t11 (run-alienkey-windows-input-tests (run-alienkey-windows-path-tests t10)))
-         (pass (car t11))
-         (fail (cdr t11)))
+         (t12 (run-alienkey-permission-tests t11))
+         (pass (car t12))
+         (fail (cdr t12)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_integrations_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))

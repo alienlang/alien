@@ -5,11 +5,34 @@
 ;;;   - Safe shebang (`#!/usr/bin/env alien-run`, zero relative CWD hijack).
 ;;;   - Zero secrets in CLI argv (reads `ALIENKEY_PASS`, `ALIENKEY_SECRET`, `ALIENKEY_RK1` from env).
 ;;;   - Fresh OS CSPRNG entropy (`crypto_secret/csprng-bytes`) per draw (zero nonce/salt reuse).
-;;;   - Crash-safe atomic A/B persistence: `mkdir -p -m 700 --`, symlink rejection, writes ONLY the
-;;;     newly committed slot to `.tmp` (`chmod 600`) + atomic `mv -f --`, then `anchor.txt.tmp`
-;;;     (`chmod 600`) + atomic `mv -f --`. Note: on-disk `anchor.txt` provides crash consistency,
-;;;     not hardware anti-rollback (use KVM TPM 2.0 NV or hardware UV for monotonic rollback defense).
-;;;   - Fail-closed `ERR_EXIST` on `init`/`restore` over an existing store (requires explicit `--force`).
+;;;   - A/B persistence: each file is written to a new 0600 temporary file, synced, renamed into place, and its
+;;;     directory synced, first the slot that `anchor.txt` on disk does not name and then `anchor.txt`. A crash
+;;;     or power failure during a change leaves the old or the new store, as far as the disk honors a sync. Not
+;;;     covered: `init` and `restore` with `--force`, which replace the old store, and the directory entries of a
+;;;     new store directory and its parents, which are not synced.
+;;;   - No lock: a change is refused when the store on disk changed since it was read, but two changes that write
+;;;     at the same moment can still damage the store.
+;;;   - A backup must be outside the store directory, also through links, because a change could overwrite it.
+;;;   - `anchor.txt` is no hardware anti-rollback (use KVM TPM 2.0 NV or hardware UV for that).
+;;;   - Permission checks that fail closed with `ERR_PERM`, on the open descriptor for files:
+;;;       writing: a new file must be 0600 and belong to the effective user before any byte goes in.
+;;;       reading: the store directory, `anchor.txt` and slots must belong to the effective user. A slot
+;;;                (encrypted secrets) must grant group and others nothing. The anchor and the directory hold
+;;;                no secret, so others may read them, but must not write them.
+;;;       Input files of `import` and `restore` belong to the user and are read whatever their mode or owner.
+;;;       Directories above the store or a backup are not checked, and missing ones above a store are made with the
+;;;       mode the umask gives, but always with write and search access for you. Whoever owns or can write any of
+;;;       them, up to `/`, can swap the whole store or backup, for example for an older copy. In a sticky directory
+;;;       such as `/tmp` others can't replace what is yours. The secrets stay encrypted and authenticated.
+;;;       Only POSIX modes and owners are checked, no access control lists (ACLs). On macOS and NFSv4 an ACL can
+;;;       still open a 0600 file to others.
+;;;   - Windows: every command that uses a store or backup is refused first, before it reads a password, starts
+;;;     a process or touches a file. Windows has no POSIX modes, and nothing here can set an owner-only access
+;;;     list. The same commands are refused when the current directory can't be read, because it tells Windows apart.
+;;;   - A FAT mount makes up the modes from its options, for some also from the file name (`showexec`). Unless a new
+;;;     file gets 0600, no store or backup can be made there.
+;;;   - Fail-closed `ERR_EXIST` on `init`/`restore` where an anchor or slot exists (requires explicit `--force`,
+;;;     which removes the old slots before it reports success).
 ;;;   - Fail-closed backup collection using real vault UUID (`0600` file, `RK1` emitted on `stderr`).
 ;;;
 ;;; Commands:
@@ -134,6 +157,17 @@
   (or (fx>= (bytes-find-byte p 0 92) 0) (fx>= (bytes-find-byte p 0 58) 0) (string-eq-at p 0 "//") (string-eq-at p 0 "/??/")
       (win-seg-refused-p (split-segs p 0 (len p) nil))))
 
+;; The refusal for `cmd`, a command that uses a store or backup, on Windows; else nil. `sys-getcwd` returns a path that starts with a
+;; drive or `\` there and with `/` on Linux and macOS. It raises when there is no such path: the directory was deleted or unmounted, or
+;; its path is too long. That is refused too, because it can't rule out Windows.
+(def- host-err ((cmd str)) -> (? str) (!fs-ro !try)
+  (let ((wd (xa-try (lambda () (sys-getcwd)))))
+    (cond
+      ((not (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0)))
+       (cat "ERR_PERM: alienkey " cmd " cannot read the current directory (deleted, unmounted, or its path is too long); run it from another one"))
+      ((fx= (byte (at wd 1) 0) 47) nil)
+      (t (cat "ERR_PERM: alienkey " cmd " is not available on Windows, where it cannot keep files private to their owner")))))
+
 ;; `win-spelling-p` unless this is surely not Windows: Linux and macOS report a current directory that starts with `/`, and
 ;; Windows never does. An unreadable current directory counts as Windows.
 (def- win-unsafe-p ((p str)) -> bool (!fs-ro !try)
@@ -226,12 +260,95 @@
          (res/Ok (at rr 1))
          (res/Err (cat "ERR_IO: cannot read " p)))))))
 
-;; Read a file of the store, refusing a symlink as the file or any ancestor.
-(def- read-reg-capped ((p str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
+;; Mode bits that a file with secrets must not have: any access for group or others (077).
+(def- DENY-ACCESS () -> i64 63)
+
+;; Mode bits that a file or directory without secrets must not have: write access for group or others (022).
+(def- DENY-WRITE () -> i64 18)
+
+;; The permission bits of `mode` as four octal digits, as `stat -c %04a` prints them.
+(def- mode-str ((mode i64)) -> str
+  (cat (str (fxand (fxshr mode 9) 7)) (str (fxand (fxshr mode 6) 7)) (str (fxand (fxshr mode 3) 7)) (str (fxand mode 7))))
+
+;; The effective user id, or -1 when `id` cannot tell it.
+(def- my-uid () -> i64 (!exec !try)
+  (let ((r (xa-try (lambda () (sh/exec-cmd (list "id" "-u") "")))))
+    (if (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)) (parse-pos-i64 (at (at r 1) 1)) -1)))
+
+;; The refusal for `p` when `uid`, its owner, is not the user `me`, or `mode` has a bit of `deny`; else nil.
+(def- access-err ((p str) (uid i64) (mode i64) (deny i64) (me i64)) -> (? str)
+  (cond
+    ((fx< me 0) "ERR_PERM: cannot find out the current user id")
+    ((not (fx= uid me)) (cat "ERR_PERM: " p " belongs to user " (str uid) ", not to the current user " (str me)))
+    ((fx= (fxand mode deny) 0) nil)
+    (t (cat "ERR_PERM: " p " has mode " (mode-str mode) ", which lets group or others " (if (fx= deny (DENY-WRITE)) "write" "access")
+            " it; "
+            (if (fx= (fxand mode 61440) 16384) "run chmod 700 on it if only this store uses it (never on a shared directory) and"
+              "run chmod 600 on it if")
+            " you trust its contents (some mounts cannot store this)"))))
+
+;; The refusal for store directory `dir`: no real directory, another owner than `me`, or writable by group or others; else nil.
+(def- dir-access-err ((dir str) (me i64)) -> (? str) !fs-ro
+  (let ((st (fd-fstatat -100 dir 1)))
+    (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)) (access-err dir (at st 2) (at st 3) (DENY-WRITE) me)
+      "ERR_PERM: store path is not a real directory")))
+
+;; Device and inode of what `p` names, following links; else the negative error number.
+(def- file-id ((p str)) -> any !fs-ro
+  (let ((st (fd-fstatat -100 p 0))) (if (vecp st) (cons (at st 0) (at st 1)) st)))
+
+;; `p` after following links in its last segment, at most `hops` of them.
+(def- follow-leaf ((p str) (hops i64)) -> str (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (sys-readlink p)))) (to (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (cond ((or (not (stringp to)) (fx= (len to) 0) (fx<= hops 0)) p)
+          ((fx= (byte to 0) 47) (follow-leaf to (fx- hops 1)))
+          (t (follow-leaf (sh/path-join (sh/dirname p) to) (fx- hops 1))))))
+
+;; Climb from directory `d` through `..`, which the kernel resolves after links: 1 when a directory on the way is the one with identity
+;; `store`, 0 when none is up to `/`, whose identity is `top`, and -1 when one can't be examined.
+(def- climb-to ((d str) (store any) (top any)) -> i64 !fs-ro
+  (let ((id (file-id d)))
+    (cond ((equal id store) 1) ((not (pairp id)) -1) ((equal id top) 0) (t (climb-to (cat d "/..") store top)))))
+
+;; True, after printing the refusal, when backup file `p` is in store directory `dir` or below it, by any spelling or link, or when that
+;; can't be found out. A change of the store could overwrite it there. If `dir` or the directory of `p` doesn't exist, `p` isn't in it.
+(def- backup-inside-p ((p str) (dir str)) -> bool (!io !fs-ro !try)
+  (let* ((store (file-id dir)) (d (sh/dirname (follow-leaf p 40))) (d-id (file-id d))
+         (r (if (or (not (pairp store)) (equal d-id -2) (equal d-id -20)) 0 (climb-to d store (file-id "/")))))
+    (cond ((fx= r 0) nil)
+          ((fx= r 1)
+           (print-err (cat "ERR_ARG: backup file " p " is inside the store directory " dir ", where a change can overwrite it; keep backups outside of it"))
+           t)
+          (t (print-err (cat "ERR_IO: cannot find out whether " p " is inside the store directory " dir)) t))))
+
+;; Read `n` bytes of `fd` after `acc`; nil on an error, which `fd-pread` raises, or an early end.
+(def- read-fd-all ((fd i64) (n i64) (acc str)) -> (? str) (!fs-ro !try)
+  (if (fx>= (len acc) n) acc
+    (let* ((r (xa-try (lambda () (fd-pread fd (fx- n (len acc)) (len acc))))) (b (if (eq (at r 0) 'ok) (at r 1) "")))
+      (if (fx> (len b) 0) (read-fd-all fd n (if (fx= (len acc) 0) b (cat acc b))) nil))))
+
+;; Read `fd`, opened from `p` with stat result `st`: a regular file of `me` without a mode bit of `deny`, of at most max-bytes.
+(def- read-checked-fd ((p str) (fd i64) (st any) (max-bytes i64) (deny i64) (me i64)) -> (res/Result str str) (!fs-ro !try)
+  (cond
+    ((not (vecp st)) (res/Err (cat "ERR_IO: cannot stat " p)))
+    ((not (fx= (fxand (at st 3) 61440) 32768)) (res/Err (cat "ERR_ARG: not a regular file: " p)))
+    (t
+     (let ((pe (access-err p (at st 2) (at st 3) deny me)))
+       (cond
+         ((not (null pe)) (res/Err pe))
+         ((fx> (at st 4) max-bytes) (res/Err (cat "ERR_SIZE: file exceeds " (str max-bytes) " byte cap: " p)))
+         (t (let ((b (read-fd-all fd (at st 4) ""))) (if (null b) (res/Err (cat "ERR_IO: cannot read " p)) (res/Ok b)))))))))
+
+;; Read a file of the store, refusing a symlink as the file or any ancestor, another owner than `me`, and a mode bit of `deny`. All
+;; checks but that of the ancestors look at the open file. It opens without waiting (192 = NOFOLLOW and NONBLOCK), so a FIFO can't hang.
+(def- read-reg-capped ((p str) (max-bytes i64) (deny i64) (me i64)) -> (res/Result str str) (!fs !fs-ro !try)
   (cond
     ((not (safe-path-p p)) (res/Err "ERR_ARG: invalid file path"))
     ((symlink-ancestor-p p) (res/Err (cat "ERR_PERM: refusing symlink path " p)))
-    (t (read-stated p (lstat-try p) max-bytes))))
+    (t
+     (let ((fd (fd-open p 192 0)))
+       (if (fx< fd 0) (res/Err (cat "ERR_IO: cannot open " p " (error " (str fd) ")"))
+         (let* ((r (read-checked-fd p fd (fd-fstat fd) max-bytes deny me)) (_c (fd-close fd))) r))))))
 
 ;; Read the input file of `import` or `restore`, following symlinks.
 (def- read-input-capped ((p str)) -> (res/Result str str) (!fs-ro !try)
@@ -241,8 +358,35 @@
 (def- unlink-quiet ((p str)) -> bool (!fs !try)
   (let ((_u (xa-try (lambda () (sys-unlink p))))) t))
 
-;; Write file atomically with mode 0600 from creation (zero world-readable window), rejecting symlink ancestors/leaves and dirs.
-(def- atomic-write-0600 ((dst str) (data str)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+;; Write all of `data` to `fd` from offset `off`; nil on an error or when nothing more goes in.
+(def- write-fd-all ((fd i64) (data str) (off i64)) -> bool !fs
+  (if (fx>= off (len data)) t
+    (let ((n (fd-pwrite fd (if (fx= off 0) data (sub data off (len data))) off)))
+      (if (fx> n 0) (write-fd-all fd data (fx+ off n)) nil))))
+
+;; Create `tmp`, which must not exist, with mode 0600, write `data` to it and sync it. Mode and owner are read back from the
+;; descriptor first, so nothing goes in where 0600 did not stick (some mounts, a umask that takes owner bits) or the file is not
+;; from user `me`. Leaves no file after an error.
+(def- write-new-0600 ((tmp str) (dst str) (data str) (me i64)) -> (res/Result bool str) (!fs !fs-ro !try)
+  (let ((fd (fd-open tmp 13 384)))
+    (cond
+      ((fx= fd -17) (res/Err "ERR_PERM: refusing pre-existing temp path"))
+      ((fx< fd 0) (res/Err (cat "ERR_IO: write failed for " dst)))
+      (t
+       (let* ((st (fd-fstat fd)) (mode (if (vecp st) (at st 3) 0))
+              (err (cond ((not (fx= mode 33152))
+                          (cat "ERR_PERM: cannot create " dst " with mode 0600 (a new file got " (mode-str mode)
+                               "; some mounts cannot store 0600, and a umask can take owner bits)"))
+                         (t (access-err dst (at st 2) mode (DENY-ACCESS) me))))
+              (wrote (and (null err) (write-fd-all fd data 0)))
+              (synced (and wrote (fx= (fd-fsync fd) 0)))
+              (closed (fx= (fd-close fd) 0)))
+         (if (and synced closed) (res/Ok t)
+           (progn (unlink-quiet tmp) (res/Err (if (null err) (cat "ERR_IO: write failed for " dst) err)))))))))
+
+;; Replace `dst` by a new 0600 file with `data` in one rename, rejecting symlink ancestors/leaves and dirs. Ok nil when the file is in
+;; place but its directory could not be synced, so that a power failure can still undo the rename.
+(def- atomic-write-0600 ((dst str) (data str) (me i64)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
   (cond
     ((or (not (safe-path-p dst)) (bad-leaf-p dst)) (res/Err "ERR_ARG: invalid file path"))
     ((symlink-ancestor-p dst) (res/Err (cat "ERR_PERM: refusing symlink path " dst)))
@@ -254,104 +398,167 @@
           (res/Err (cat "ERR_ARG: target is not a regular file: " dst)))
          (t
           (let ((tmp (cat dst ".tmp." (str (fxand (sys-time-ns) 1073741823)))))
-            (if (entry-exists-p tmp) (res/Err "ERR_PERM: refusing pre-existing temp path")
-              (let ((wr (xa-try (lambda () (bytes-write-file data tmp 384)))))
-                (if (not (eq (at wr 0) 'ok))
-                  (progn (unlink-quiet tmp) (res/Err (cat "ERR_IO: write failed for " dst)))
-                  (let* ((tl (lstat-try tmp))
-                         (mode-ok (and (eq (car tl) 'ok) (not (null (cdr tl)))
-                                       (fx= (fxand (nth 2 (cdr tl)) 61440) 32768)
-                                       (fx= (fxand (nth 2 (cdr tl)) 4095) 384)))
-                         (rn (if mode-ok (xa-try (lambda () (sys-rename tmp dst))) (vec 'err "mode"))))
-                    (if (and mode-ok (eq (at rn 0) 'ok) (eq (at rn 1) t))
-                      (res/Ok t)
-                      (progn (unlink-quiet tmp)
-                             (res/Err (if mode-ok "ERR_IO: atomic rename failed" "ERR_IO: chmod 600 failed")))))))))))))))
+            (match (write-new-0600 tmp dst data me)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _w)
+               (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
+                 (if (and (eq (at rn 0) 'ok) (eq (at rn 1) t)) (res/Ok (fx= (fd-fsync-dir (sh/dirname dst)) 0))
+                   (progn (unlink-quiet tmp) (res/Err "ERR_IO: atomic rename failed")))))))))))))
 
-(def- require-pass ((env-name str)) -> (res/Result str str) !exec
-  (let ((p (sh/getenv env-name)))
-    (if (or (null p) (fx= (len p) 0))
-      (res/Err (cat "ERR_AUTH: set " env-name " environment variable (never pass secrets in CLI argv)"))
-      (res/Ok p))))
+;; The message for a change to `p` that is made (`did` says which) but whose directory could not be synced.
+(def- unsynced-err ((did str) (p str)) -> str
+  (cat "ERR_IO: " did " " p ", but could not sync its directory, so a power failure can undo the change"))
+
+;; What follows from an error after the slot of a new store is in place: an anchor that names the replaced slot no longer matches it.
+(def- UNFINISHED () -> str
+  "; an old store in this directory can be unusable now, and an old slot can remain, so run the command again with --force")
+
+;; `atomic-write-0600` for a file of the store, where an unsynced directory is an error.
+(def- store-write ((dst str) (data str) (me i64)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (match (atomic-write-0600 dst data me)
+    ((res/Err e) (res/Err e))
+    ((res/Ok synced) (if synced (res/Ok t) (res/Err (unsynced-err "wrote" dst))))))
+
+;; Environment variable `env-name`, or "" when it is unset. Reading it starts a process, so an error there is reported, not raised.
+(def- read-env ((env-name str)) -> (res/Result str str) (!exec !try)
+  (let* ((r (xa-try (lambda () (sh/getenv env-name)))) (p (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (cond
+      ((not (eq (at r 0) 'ok)) (res/Err (cat "ERR_AUTH: cannot read " env-name " from the environment on this system")))
+      ((stringp p) (res/Ok p))
+      (t (res/Ok "")))))
+
+;; A secret that must be set in the environment.
+(def- require-pass ((env-name str)) -> (res/Result str str) (!exec !try)
+  (match (read-env env-name)
+    ((res/Err e) (res/Err e))
+    ((res/Ok p)
+     (if (fx= (len p) 0) (res/Err (cat "ERR_AUTH: set " env-name " environment variable (never pass secrets in CLI argv)"))
+       (res/Ok p)))))
 
 (def- cli-policy ((test-kdf bool)) -> abi/VaultPolicy
   (abi/make-vaultpolicy 11 (if test-kdf (abi/AOSVP1-FLAG-TEST-KDF) 0)
     (if test-kdf 64 19456) 65536 (if test-kdf 1 2) 8 1 3 900000 nil nil 0))
 
-;; Crash-safe atomic A/B persistence: writes ONLY the newly committed slot via 0600 tmp+rename, then anchor!
-(def- save-disk-ab ((dir str) (be vs/VaultSlotBackend) (test-kdf bool)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+;; True when `dir` has an anchor or a slot, also a slot without an anchor: it can still hold the secrets of an older store.
+(def- store-files-p ((dir str)) -> bool (!fs-ro !try)
+  (or (entry-exists-p (sh/path-join dir "anchor.txt")) (entry-exists-p (sh/path-join dir "slot0.aosvlt1"))
+      (entry-exists-p (sh/path-join dir "slot1.aosvlt1"))))
+
+;; Remove `p`, the slot of an older store, whatever its mode or owner, and sync the directory. A symlink is removed itself.
+(def- drop-old-slot ((p str)) -> (res/Result bool str) (!fs !fs-ro !try)
+  (if (not (entry-exists-p p)) (res/Ok t)
+    (progn (unlink-quiet p)
+      (cond ((entry-exists-p p) (res/Err (cat "ERR_IO: wrote the new store, but could not remove the old slot " p)))
+            ((fx= (fd-fsync-dir (sh/dirname p)) 0) (res/Ok t))
+            (t (res/Err (unsynced-err "removed the old slot" p)))))))
+
+;; Read and check `anchor.txt` of store `dir`: the anchor, the test KDF flag and the vault UUID.
+(def- load-anchor ((dir str) (me i64)) -> (res/Result (pair vs/VaultStoreAnchor (pair bool str)) str) (!fs !fs-ro !try)
+  (match (read-reg-capped (sh/path-join dir "anchor.txt") 4096 (DENY-WRITE) me)
+    ((res/Err e) (res/Err e))
+    ((res/Ok raw)
+     (let* ((ls (s/split-lines raw))
+            (slot (parse-pos-i64 (arg-at ls 0)))
+            (vgen (parse-pos-i64 (arg-at ls 1)))
+            (sha-r (from-hex (arg-at ls 2)))
+            (uuid-r (from-hex (arg-at ls 4))))
+       (if (or (not (or (fx= slot 0) (fx= slot 1))) (fx< vgen 1) (res/err-p sha-r) (res/err-p uuid-r)
+               (not (fx= (len (res/ok-val sha-r)) 32)) (not (fx= (len (res/ok-val uuid-r)) 16)))
+         (res/Err "ERR_CORRUPT: malformed on-disk anchor.txt")
+         (res/Ok (cons (vs/make-vaultstoreanchor slot vgen (res/ok-val sha-r))
+                       (cons (equal (s/trim (arg-at ls 3)) "1") (res/ok-val uuid-r)))))))))
+
+;; The refusal when `anchor.txt` on disk is not the anchor `old` that this command started from, or can't be read; else nil. Another
+;; command changed the store then, and the slot that `old` leaves free can be the live one.
+(def- anchor-moved-err ((dir str) (old vs/VaultStoreAnchor) (me i64)) -> (? str) (!fs !fs-ro !try)
+  (match (load-anchor dir me)
+    ((res/Err e) e)
+    ((res/Ok a)
+     (let ((now (car a)))
+       (if (and (fx= (vs/vaultstoreanchor-slot now) (vs/vaultstoreanchor-slot old))
+                (fx= (vs/vaultstoreanchor-vault-gen now) (vs/vaultstoreanchor-vault-gen old))
+                (equal (vs/vaultstoreanchor-img-sha256 now) (vs/vaultstoreanchor-img-sha256 old)))
+         nil
+         "ERR_CONFLICT: another command changed the store in the meantime; nothing was written, so run this command again")))))
+
+;; The name of the file for `slot`.
+(def- slot-name ((slot i64)) -> str (if (fx= slot 0) "slot0.aosvlt1" "slot1.aosvlt1"))
+
+;; Write `raw`, the image that `anc` describes, to the file of `slot` and then an anchor that names this slot. With `fresh` the other
+;; slot can only be from an older store and is removed.
+(def- write-slot-anchor ((dir str) (slot i64) (anc vs/VaultStoreAnchor) (raw str) (test-kdf bool) (uuid-h str) (fresh bool) (me i64)) -> (res/Result bool str)
+    (!io !fs !fs-ro !exec !try)
+  (let ((p-slot (sh/path-join dir (slot-name slot))))
+    (match (atomic-write-0600 p-slot raw me)
+      ((res/Err e) (res/Err e))
+      ((res/Ok synced)
+       (if (not synced)
+         (res/Err (cat "ERR_IO: wrote " p-slot ", but could not sync its directory, so anchor.txt was not updated"
+                       (if fresh (UNFINISHED) " and the store keeps its old contents")))
+         (match (store-write (sh/path-join dir "anchor.txt")
+                  (cat (str slot) "\n" (str (vs/vaultstoreanchor-vault-gen anc)) "\n" (to-hex (vs/vaultstoreanchor-img-sha256 anc)) "\n"
+                       (if test-kdf "1" "0") "\n" uuid-h "\n") me)
+           ((res/Err e) (res/Err (if fresh (cat e (UNFINISHED)) e)))
+           ((res/Ok _ok) (if fresh (drop-old-slot (sh/path-join dir (slot-name (fx- 1 slot)))) (res/Ok t)))))))))
+
+;; Persist backend `be`: write its current image, then the anchor. `old` is the anchor that the command loaded from `dir`, or nil for a
+;; new store by `init` or `restore`. The image goes to the slot that `old` does not name, whichever slot it has in `be`: each commit in
+;; memory changes the slot, so after an even number of them it is the live one again. No image contains its slot number.
+(def- save-disk-ab ((dir str) (old (? vs/VaultStoreAnchor)) (be vs/VaultSlotBackend) (test-kdf bool)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
   (let ((anc (vs/vaultslotbackend-anchor be)))
     (cond
       ((not (safe-path-p dir)) (res/Err "ERR_ARG: invalid store directory path"))
       ((symlink-ancestor-p dir) (res/Err "ERR_PERM: refusing symlink store directory or ancestor"))
       ((null anc) (res/Err "ERR_STATE: backend missing anchor"))
       (t
-       (let* ((slot (vs/vaultstoreanchor-slot anc))
-              (vgen (vs/vaultstoreanchor-vault-gen anc))
-              (sha-h (to-hex (vs/vaultstoreanchor-img-sha256 anc)))
-              (s0 (vs/vaultslotbackend-slot0 be))
-              (s1 (vs/vaultslotbackend-slot1 be))
+       (let* ((mem-slot (vs/vaultstoreanchor-slot anc))
+              (raw (if (fx= mem-slot 0) (vs/vaultslotbackend-slot0 be) (vs/vaultslotbackend-slot1 be)))
               (uu0 (vs/vaultslotbackend-vault-uuid be))
               (uuid-h (if (null uu0) "" (to-hex uu0)))
               (mk-rc (at (sh/exec-cmd (list "mkdir" "-p" "-m" "700" "--" dir) "") 0))
-              (dl (lstat-try dir)))
+              (me (my-uid))
+              ;; mkdir leaves an existing directory alone, whatever its mode or owner.
+              (dir-err (dir-access-err dir me)))
          (cond
            ((not (fx= mk-rc 0)) (res/Err (cat "ERR_IO: mkdir -m 700 failed for " dir)))
-           ((or (symlink-ancestor-p dir) (not (eq (car dl) 'ok)) (null (cdr dl))
-                (not (fx= (fxand (nth 2 (cdr dl)) 61440) 16384)))
-            (res/Err "ERR_PERM: store path is not a real directory"))
+           ((symlink-ancestor-p dir) (res/Err "ERR_PERM: store path is not a real directory"))
+           ((not (null dir-err)) (res/Err dir-err))
            ((not (fx= (len uuid-h) 32)) (res/Err "ERR_CORRUPT: backend vault_uuid missing"))
+           ((or (null raw) (fx= (len raw) 0)) (res/Err "ERR_STATE: active slot image empty"))
+           ((null old) (write-slot-anchor dir mem-slot anc raw test-kdf uuid-h t me))
            (t
-            (let* ((active-name (if (fx= slot 0) "slot0.aosvlt1" "slot1.aosvlt1"))
-                   (active-raw (if (fx= slot 0) s0 s1))
-                   (p-slot (sh/path-join dir active-name))
-                   (p-anc (sh/path-join dir "anchor.txt")))
-              (if (or (null active-raw) (fx= (len active-raw) 0))
-                (res/Err "ERR_STATE: active slot image empty")
-                (match (atomic-write-0600 p-slot active-raw)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _ok1)
-                   (atomic-write-0600 p-anc
-                     (cat (str slot) "\n" (str vgen) "\n" sha-h "\n" (if test-kdf "1" "0") "\n" uuid-h "\n")))))))))))))
+            (let ((moved (anchor-moved-err dir old me)))
+              (if (not (null moved)) (res/Err moved)
+                (write-slot-anchor dir (fx- 1 (vs/vaultstoreanchor-slot old)) anc raw test-kdf uuid-h nil me))))))))))
 
-;; Load & verify A/B slots + anchor SHA-256 + exact 32 B sha & 16 B uuid lengths from disk (no symlinks, bounded reads).
-(def- load-disk-ab ((dir str)) -> (res/Result (pair vs/VaultSlotBackend bool) str) (!fs-ro !try)
+;; Load & verify A/B slots + anchor SHA-256 + exact 32 B sha & 16 B uuid lengths from disk (no symlinks, bounded reads, all
+;; owned by the current user, and no slot that others can read or directory, anchor or slot that they can write).
+(def- load-disk-ab ((dir str)) -> (res/Result (pair vs/VaultSlotBackend bool) str) (!fs !fs-ro !exec !try)
   (cond
     ((not (safe-path-p dir)) (res/Err "ERR_ARG: missing or invalid store directory"))
     ((symlink-ancestor-p dir) (res/Err "ERR_PERM: refusing symlink store directory or ancestor"))
     (t
-     (let ((pa (sh/path-join dir "anchor.txt"))
-           (p0 (sh/path-join dir "slot0.aosvlt1"))
-           (p1 (sh/path-join dir "slot1.aosvlt1")))
-       (if (not (entry-exists-p pa))
-         (res/Err (cat "ERR_NOENT: no AlienKey store at " dir))
-         (match (read-reg-capped pa 4096)
-           ((res/Err e) (res/Err e))
-           ((res/Ok anc-raw)
-            (let* ((ls (s/split-lines anc-raw))
-                   (slot (parse-pos-i64 (arg-at ls 0)))
-                   (vgen (parse-pos-i64 (arg-at ls 1)))
-                   (sha-r (from-hex (arg-at ls 2)))
-                   (tkdf (equal (s/trim (arg-at ls 3)) "1"))
-                   (uuid-r (from-hex (arg-at ls 4)))
-                   (r0 (if (entry-exists-p p0) (read-reg-capped p0 (abi/AOSVLT1-MAX-WIRE-BYTES)) (res/Ok "")))
-                   (r1 (if (entry-exists-p p1) (read-reg-capped p1 (abi/AOSVLT1-MAX-WIRE-BYTES)) (res/Ok ""))))
-              (cond
-                ((res/err-p r0) (res/Err (res/err-err r0)))
-                ((res/err-p r1) (res/Err (res/err-err r1)))
-                (t
-                 (let* ((s0 (res/ok-val r0))
-                        (s1 (res/ok-val r1))
-                        (active-raw (if (fx= slot 0) s0 s1)))
-                   (cond
-                     ((or (not (or (fx= slot 0) (fx= slot 1))) (fx< vgen 1) (res/err-p sha-r) (res/err-p uuid-r)
-                          (not (fx= (len (res/ok-val sha-r)) 32)) (not (fx= (len (res/ok-val uuid-r)) 16)))
-                      (res/Err "ERR_CORRUPT: malformed on-disk anchor.txt"))
-                     ((not (cr/ct-eq (cr/sha256 active-raw) (res/ok-val sha-r)))
-                      (res/Err "ERR_CORRUPT: active slot SHA-256 mismatch against anchor"))
-                     (t
-                      (let ((anc (vs/make-vaultstoreanchor slot vgen (res/ok-val sha-r))))
-                        (res/Ok (cons (vs/make-vaultslotbackend (vs/STORE-READY) anc s0 s1 (res/ok-val uuid-r) (vs/CAS-MODE-OK)) tkdf))))))))))))))))
+     (let* ((p0 (sh/path-join dir (slot-name 0)))
+            (p1 (sh/path-join dir (slot-name 1)))
+            (me (my-uid))
+            (dir-err (dir-access-err dir me)))
+       (cond
+         ((not (entry-exists-p (sh/path-join dir "anchor.txt"))) (res/Err (cat "ERR_NOENT: no AlienKey store at " dir)))
+         ((not (null dir-err)) (res/Err dir-err))
+         (t
+          (match (load-anchor dir me)
+            ((res/Err e) (res/Err e))
+            ((res/Ok a)
+             (let ((r0 (if (entry-exists-p p0) (read-reg-capped p0 (abi/AOSVLT1-MAX-WIRE-BYTES) (DENY-ACCESS) me) (res/Ok "")))
+                   (r1 (if (entry-exists-p p1) (read-reg-capped p1 (abi/AOSVLT1-MAX-WIRE-BYTES) (DENY-ACCESS) me) (res/Ok ""))))
+               (cond
+                 ((res/err-p r0) (res/Err (res/err-err r0)))
+                 ((res/err-p r1) (res/Err (res/err-err r1)))
+                 (t
+                  (let* ((anc (car a)) (s0 (res/ok-val r0)) (s1 (res/ok-val r1)))
+                    (if (cr/ct-eq (cr/sha256 (if (fx= (vs/vaultstoreanchor-slot anc) 0) s0 s1)) (vs/vaultstoreanchor-img-sha256 anc))
+                      (res/Ok (cons (vs/make-vaultslotbackend (vs/STORE-READY) anc s0 s1 (cddr a) (vs/CAS-MODE-OK)) (cadr a)))
+                      (res/Err "ERR_CORRUPT: active slot SHA-256 mismatch against anchor"))))))))))))))
 
 (def- print-entries-loop ((es (list ui/VaultEntrySummary))) -> i64 !io
   (if (null es) 0
@@ -394,8 +601,8 @@
   (cond
     ((not (safe-path-p dir)) (print-err "ERR_ARG: init requires <dir>") 1)
     ((symlink-ancestor-p dir) (print-err "ERR_PERM: refusing symlink store directory or ancestor") 1)
-    ((and (not force) (entry-exists-p (sh/path-join dir "anchor.txt")))
-     (print-err (cat "ERR_EXIST: AlienKey store already exists at " dir " (pass --force to overwrite)")) 1)
+    ((and (not force) (store-files-p dir))
+     (print-err (cat "ERR_EXIST: AlienKey store or slot already exists at " dir " (pass --force to overwrite)")) 1)
     (t
      (match (require-pass "ALIENKEY_PASS")
        ((res/Err e) (print-err e) 1)
@@ -409,7 +616,7 @@
             ((res/Ok p)
              (let* ((be1 (car p)) (s1 (cdr p))
                     (_w (vs/vlt-store-lock-wipe! s1)))
-               (match (save-disk-ab dir be1 test-kdf)
+               (match (save-disk-ab dir nil be1 test-kdf)
                  ((res/Err e) (print-err e) 1)
                  ((res/Ok _ok)
                   (print (cat "[OK] Initialized AlienKey A/B store in " dir " (vgen=1)"))
@@ -449,11 +656,11 @@
                        ((res/Ok cr)
                         (let* ((eid (car (car cr))) (be1 (cdr (car cr))) (s1 (cdr cr))
                                (_w (vs/vlt-store-lock-wipe! s1)))
-                          (match (save-disk-ab dir be1 tkdf)
+                          (match (save-disk-ab dir (vs/vaultslotbackend-anchor be0) be1 tkdf)
                             ((res/Err e) (print-err e) 1)
                             ((res/Ok _ok) (print (cat "[OK] Created entry #" (str eid) " (" label ")")) 0))))))))))))))))))
 
-(def- cmd-list ((dir str)) -> i64 (!io !fs-ro !exec !try)
+(def- cmd-list ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (match (require-pass "ALIENKEY_PASS")
     ((res/Err e) (print-err e) 1)
     ((res/Ok pass)
@@ -471,7 +678,7 @@
                    (print (cat "Entries (" (str (len es)) "):"))
                    (print-entries-loop es)))))))))))
 
-(def- cmd-get ((dir str) (eid i64)) -> i64 (!io !fs-ro !exec !try)
+(def- cmd-get ((dir str) (eid i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (fx< eid 1)
     (progn (print-err "ERR_ARG: invalid entry id") 1)
     (match (require-pass "ALIENKEY_PASS")
@@ -494,7 +701,7 @@
                          (progn (print-err "ERR_PERM: Root 8 forbids plaintext reveal of CAT-OS or Passkey secret") 1)
                          (progn (print (abi/vaultplainentry-secret ent)) 0))))))))))))))
 
-(def- cmd-health ((dir str)) -> i64 (!io !fs-ro !exec !try)
+(def- cmd-health ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (match (require-pass "ALIENKEY_PASS")
     ((res/Err e) (print-err e) 1)
     ((res/Ok pass)
@@ -532,7 +739,7 @@
                ((res/Ok cr)
                 (let* ((info (car (car cr))) (be1 (cdr (car cr))) (s1 (cdr cr))
                        (_w (vs/vlt-store-lock-wipe! s1)))
-                  (match (save-disk-ab dir be1 tkdf)
+                  (match (save-disk-ab dir (vs/vaultslotbackend-anchor be0) be1 tkdf)
                     ((res/Err e) (print-err e) 1)
                     ((res/Ok _ok)
                      (print (cat "[OK] SSH key #" (str (vssh/vaultsshkeyinfo-entry-id info))
@@ -542,7 +749,7 @@
                      0)))))))))))))
 
 ;; Mints a live timestamped single-use Root 15 receipt bound to exact (eid, sha256(transcript))!
-(def- cmd-ssh-sign ((dir str) (eid i64) (host str) (purpose str) (chal str)) -> i64 (!io !fs-ro !exec !try)
+(def- cmd-ssh-sign ((dir str) (eid i64) (host str) (purpose str) (chal str)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (or (fx< eid 1) (fx= (len host) 0) (fx= (len chal) 0))
     (progn (print-err "ERR_ARG: ssh-sign requires <dir> <id> <host> <purpose> <challenge>") 1)
     (match (vssh/vlt-ssh-transcript-digest-checked host purpose chal)
@@ -574,8 +781,10 @@
 
 ;; Fail-closed RK1 backup using REAL vault UUID, 0600 atomic write, and RK1 printed to stderr (never stdout)!
 (def- cmd-backup ((dir str) (out-file str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (if (not (safe-path-p out-file)) (progn (print-err "ERR_ARG: backup requires <dir> <out-file>") 1)
-    (match (require-pass "ALIENKEY_PASS")
+  (cond
+    ((not (safe-path-p out-file)) (print-err "ERR_ARG: backup requires <dir> <out-file>") 1)
+    ((backup-inside-p out-file dir) 1)
+    (t (match (require-pass "ALIENKEY_PASS")
       ((res/Err e) (print-err e) 1)
       ((res/Ok pass)
        (match (load-disk-ab dir)
@@ -603,21 +812,23 @@
                                (match (vimp/vlt-backup-export-rk1 uu16 port-es rk-str (mk-os-rng))
                                  ((res/Err e) (print-err e) 1)
                                  ((res/Ok bk)
-                                  (match (atomic-write-0600 out-file bk)
+                                  (match (atomic-write-0600 out-file bk (my-uid))
                                     ((res/Err e) (print-err e) 1)
-                                    ((res/Ok _ok)
+                                    ;; The file is in place, synced or not, and useless without its key.
+                                    ((res/Ok synced)
                                      (print (cat "[OK] Exported " (str (len port-es)) " of " (str (len all-es))
                                                  " entries (" (str (len bk)) " B, 0600) to " out-file))
                                      (print-err (cat "RK1=" rk-str))
-                                     0))))))))))))))))))))))
+                                     (if synced 0 (progn (print-err (unsynced-err "wrote" out-file)) 1)))))))))))))))))))))))))
 
 (def- cmd-restore ((in-file str) (dir str) (test-kdf bool) (force bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((or (not (input-path-p in-file)) (not (safe-path-p dir)))
      (print-err "ERR_ARG: restore requires <in-file> <dir>") 1)
     ((symlink-ancestor-p dir) (print-err "ERR_PERM: refusing symlink store directory or ancestor") 1)
-    ((and (not force) (entry-exists-p (sh/path-join dir "anchor.txt")))
-     (print-err (cat "ERR_EXIST: destination store already exists at " dir " (pass --force to overwrite)")) 1)
+    ((backup-inside-p in-file dir) 1)
+    ((and (not force) (store-files-p dir))
+     (print-err (cat "ERR_EXIST: destination store or slot already exists at " dir " (pass --force to overwrite)")) 1)
     (t
      (match (read-input-capped in-file)
        ((res/Err e) (print-err e) 1)
@@ -641,24 +852,26 @@
                         ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! (cdr p0)))) (print-err e) 1))
                         ((res/Ok p1)
                          (let ((_w (vs/vlt-store-lock-wipe! (cdr p1))))
-                           (match (save-disk-ab dir (car p1) test-kdf)
+                           (match (save-disk-ab dir nil (car p1) test-kdf)
                              ((res/Err e) (print-err e) 1)
                              ((res/Ok _ok)
                               (print (cat "[OK] Restored " (str (len es)) " entries into " dir))
                               0)))))))))))))))))))
 
 ;; Truthful audit: checks disk anchor SHA-256 consistency AND authenticated VMK/header-tag unlock when ALIENKEY_PASS is set!
-(def- cmd-audit ((dir str)) -> i64 (!io !fs-ro !exec !try)
+(def- cmd-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (match (load-disk-ab dir)
     ((res/Err e) (print-err e) 1)
     ((res/Ok lb)
       (let* ((be0 (car lb))
              (tkdf (cdr lb))
              (anc (vs/vaultslotbackend-anchor be0))
-             (pass (sh/getenv "ALIENKEY_PASS")))
+             (pass-r (read-env "ALIENKEY_PASS"))
+             (pass (match pass-r ((res/Err _e) "") ((res/Ok x) x))))
         (cond
+          ((res/err-p pass-r) (print-err (res/err-err pass-r)) 1)
           ((null anc) (progn (print-err "ERR_CORRUPT: missing anchor") 1))
-          ((and (not (null pass)) (fx> (len pass) 0))
+          ((fx> (len pass) 0)
            (match (vs/vlt-store-unlock be0 (cli-policy tkdf) pass (mk-os-rng))
              ((res/Err e) (print-err (cat "ERR_AUTH: authenticated audit failed: " e)) 1)
              ((res/Ok sess)
@@ -686,6 +899,9 @@
     (match (require-pass "ALIENKEY_PASS")
       ((res/Err e) (print-err e) 1)
       ((res/Ok pass)
+       (match (read-env "ALIENKEY_SECRET")
+        ((res/Err e) (print-err e) 1)
+        ((res/Ok new-sec)
        (match (load-disk-ab dir)
          ((res/Err e) (print-err e) 1)
          ((res/Ok lb)
@@ -700,8 +916,7 @@
                          (cid (abi/vaultplainentry-category old)) (ck (abi/vaultplainentry-cred-kind old)))
                     (if (or (fx= cid (ui/VLT-CAT-OS)) (fx= ck (ui/VLT-KIND-SITE-PASSKEY)))
                       (let ((_w (vs/vlt-store-lock-wipe! sess))) (print-err "ERR_PERM: cannot edit CAT-OS or Passkey") 1)
-                      (let* ((new-sec (sh/getenv "ALIENKEY_SECRET"))
-                             (sec (if (and (not (null new-sec)) (fx> (len new-sec) 0)) new-sec (abi/vaultplainentry-secret old)))
+                      (let* ((sec (if (fx> (len new-sec) 0) new-sec (abi/vaultplainentry-secret old)))
                              (pth (if (equal url (abi/vaultplainentry-target old)) (abi/vaultplainentry-path old) ""))
                              (upd (abi/make-vaultplainentry
                                     cid ck (abi/vaultplainentry-conf-cls old) (abi/vaultplainentry-delegable old)
@@ -717,9 +932,9 @@
                           ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! sess))) (print-err e) 1))
                           ((res/Ok p)
                            (let ((_w (vs/vlt-store-lock-wipe! (cdr p))))
-                             (match (save-disk-ab dir (car p) tkdf)
+                             (match (save-disk-ab dir (vs/vaultslotbackend-anchor be0) (car p) tkdf)
                                ((res/Err e) (print-err e) 1)
-                               ((res/Ok _ok) (print (cat "[OK] Updated entry id=" (str eid))) 0)))))))))))))))))))
+                               ((res/Ok _ok) (print (cat "[OK] Updated entry id=" (str eid))) 0)))))))))))))))))))))
 
 (def- cmd-delete ((dir str) (eid i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (fx< eid 1) (progn (print-err "ERR_ARG: delete requires <dir> <id>") 1)
@@ -742,7 +957,7 @@
                       ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! sess))) (print-err e) 1))
                       ((res/Ok p)
                        (let ((_w (vs/vlt-store-lock-wipe! (cdr p))))
-                         (match (save-disk-ab dir (car p) tkdf)
+                         (match (save-disk-ab dir (vs/vaultslotbackend-anchor be0) (car p) tkdf)
                            ((res/Err e) (print-err e) 1)
                            ((res/Ok _ok) (print (cat "[OK] Deleted entry id=" (str eid))) 0)))))))))))))))))
 
@@ -765,14 +980,14 @@
                     ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! sess))) (print-err e) 1))
                     ((res/Ok p)
                      (let ((_w (vs/vlt-store-lock-wipe! (cdr p))))
-                       (match (save-disk-ab dir (car p) nil)
+                       (match (save-disk-ab dir (vs/vaultslotbackend-anchor be0) (car p) nil)
                          ((res/Err e) (print-err e) 1)
                          ((res/Ok _ok)
                           (let* ((anc (vs/vaultslotbackend-anchor (car p)))
                                  (sl (if (null anc) 0 (vs/vaultstoreanchor-slot anc)))
                                  (old-slot (sh/path-join dir (if (fx= sl 0) "slot1.aosvlt1" "slot0.aosvlt1")))
                                  (new-raw (if (fx= sl 0) (vs/vaultslotbackend-slot0 (car p)) (vs/vaultslotbackend-slot1 (car p))))
-                                 (scrub-r (if (and (not (null new-raw)) (sh/file-p old-slot)) (atomic-write-0600 old-slot new-raw) (res/Ok t))))
+                                 (scrub-r (if (and (not (null new-raw)) (sh/file-p old-slot)) (store-write old-slot new-raw (my-uid)) (res/Ok t))))
                             (match scrub-r
                               ((res/Err se) (print-err (cat "ERR_IO: rotated active slot, but stale-slot scrub failed: " se)) 1)
                               ((res/Ok _s) (print (cat "[OK] Rotated master passphrase (prod Argon2id, stale slot scrubbed) for " dir)) 0)))))))))))))))))))
@@ -810,16 +1025,23 @@
                             ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! sess))) (print-err e) 1))
                             ((res/Ok p1)
                              (let ((_w (vs/vlt-store-lock-wipe! (cdr p1))))
-                               (match (save-disk-ab dir (car p1) tkdf)
+                               (match (save-disk-ab dir (vs/vaultslotbackend-anchor be0) (car p1) tkdf)
                                  ((res/Err e) (print-err e) 1)
                                  ((res/Ok _ok)
                                   (print (cat "[OK] Imported " (str (len es)) " entries (delegable=0) from " in-file))
                                   0)))))))))))))))))))))
 
+;; True for a command that uses a store or a backup file: all but `gen`.
+(def- store-cmd-p ((cmd str)) -> bool
+  (not (null (member cmd (list "init" "add" "edit" "delete" "rotate-pass" "import" "list" "get" "health" "ssh-keygen" "ssh-sign"
+                               "backup" "restore" "audit")))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (cmd (arg-at args 0)))
+         (cmd (arg-at args 0))
+         (refusal (if (store-cmd-p cmd) (host-err cmd) nil)))
     (cond
+      ((not (null refusal)) (print-err refusal) 1)
       ((equal cmd "init") (cmd-init (arg-at args 1) (has-flag args "--test-kdf") (has-flag args "--force")))
       ((equal cmd "add")
        (match (opt-val args "--cat" "site")
