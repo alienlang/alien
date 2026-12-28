@@ -1221,18 +1221,8 @@
 
 ;; Source edits that must stop chart generation, each with the message it must give.
 (def ml-overview-mutants ()
-  (let ((h100 "bench/ml/results/h100/results_h100_oss_frameworks.json") (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
+  (let ((b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
     (list
-      (vec h100 "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 9, \"loss\": 1}" "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 9, \"loss\": 2}" "summary_vs_pytorch_strongest_cg.loss")
-      (vec h100 "\"speedup_vs_strongest\": 0.973" "\"speedup_vs_strongest\": 2.0" "disagrees with its PyTorch arms")
-      (vec h100 "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 9, \"loss\": 1}" "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 10, \"loss\": 1}"
-           "summary_vs_pytorch_strongest_cg.tie")
-      (vec h100 "\"classification\": \"tie\"" "\"classification\": \"win\"" "disagrees with its PyTorch arms")
-      (vec h100 "\"classification_vs_strongest\": \"tie\"" "\"classification_vs_strongest\": \"win\"" "summary_vs_pytorch_strongest_cg.win")
-      (vec h100 "\"min_pair_speedup_vs_strongest\"" "\"min_pair_gone\"" "missing JSON key min_pair_speedup_vs_strongest")
-      (vec h100 "\"pytorch_dequant_mm_cg\": {" "\"pytorch_other_cg\": {" "lacks a required PyTorch arm")
-      (vec h100 "\"cell\": \"s512\"" "\"cell\": \"s128\"" "duplicate row llama3_1b/bf16/s128")
-      (vec h100 "\"win\": 45" "\"win\": 44" "summary_vs_pytorch_native_cg.win")
       (vec b300 "\"alien_wins\":32" "\"alien_wins\":38" "summary.alien_wins")
       (vec "bench/ml/results_a100_oss_frameworks.json" "\"jax\":" "\"jax2\":" "missing JSON key jax")
       (vec "bench/ml/results/results_a100_infer.json" "\"decode_aln\":36" "\"decode_aln\":35"
@@ -1249,7 +1239,6 @@
            "a training speedup is outside its interval")
       (vec "bench/ml/diffusion/results.json" "\"alien_ms\":135.86" "\"alien_ms\":271.72"
            "the speedup of dit_256_b1_dpm25 is outside its interval")
-      (vec h100 "\"phase\": \"decode\"" "\"phase\": \"prefill_typo\"" "not on the benchmark grid")
       (vec "bench/ml/embed/results_h100.json" "\"speedup_x\": 1.303" "\"speedup_x\": 2.303"
            "an H100 embedding workload: stored speedup disagrees with its timings")
       (vec "docs/verification-and-security.md" "**Public Theorems:** 113\n" "**Public Theorems:** -113\n"
@@ -1281,18 +1270,115 @@
   (let ((d (cdr (j/decode raw))))
     (j/encode (put d "workloads" (del (get d "workloads") "W1_1B_none")))))
 
-;; Turns the first H100 cell into a lead that one paired block does not confirm, which the collector counts as a tie.
-(def ml-overview-inconclusive (raw)
-  (let* ((d (cdr (j/decode raw)))
-         (cells (get d "cells"))
-         (c (at cells 0))
-         (k (get c "strongest_baseline"))
-         (arm (put (put (get (get c "frameworks") k) "min_pair_speedup" 0.99) "classification" "inconclusive_fast"))
-         (c2 (put (put (put c "frameworks" (put (get c "frameworks") k arm)) "min_pair_speedup_vs_strongest" 0.99)
-               "classification_vs_strongest" "inconclusive_fast"))
-         (sm (get d "summary_vs_pytorch_strongest_cg"))
-         (sm2 (put (put sm "win" (- (get sm "win") 1)) "tie" (+ (get sm "tie") 1))))
-    (j/encode (put (put d "cells" (vec-set cells 0 c2)) "summary_vs_pytorch_strongest_cg" sm2))))
+;; Use only the live chart input path, not its measured values, in the synthetic H100 cases.
+(def- ml-h100-src () "bench/ml/results/h100/results_h100_oss_frameworks.json")
+
+;; An H100 arm stores a speedup against its own paired Alien runs, not the displayed medians.
+(def- ml-h100-arm (ms speedup min-pair cls)
+  (map "median_ms" ms "alien_speedup" speedup "min_pair_speedup" min-pair "classification" cls))
+
+;; Repeat the named arm's measurements on the row, as the collector does.
+(def- ml-h100-select (row key)
+  (let ((arm (get (get row "frameworks") key)))
+    (put (put (put (put row "strongest_baseline" key) "speedup_vs_strongest" (get arm "alien_speedup"))
+      "min_pair_speedup_vs_strongest" (get arm "min_pair_speedup")) "classification_vs_strongest" (get arm "classification"))))
+
+;; Build the complete 3 x 3 x 5 chart grid, with one exact tie at index 12 (1B W4 decode b1).
+(def- ml-h100-cells (i acc)
+  (if (fx= i 45)
+    (apply vec (reverse acc))
+    (let* ((model (nth (fx/ i 15) '("llama3_1b" "llama3_3b" "llama3_8b")))
+           (prec (nth (fxmod (fx/ i 5) 3) '("bf16" "w8a16" "w4a16")))
+           (slot (fxmod i 5))
+           (cell (nth slot '("s128" "s512" "b1" "b8" "b32")))
+           (prefill (fx< slot 2))
+           (best (cond ((equal prec "bf16") "pytorch_compile_cg")
+                   ((equal prec "w8a16") "pytorch_gptfast_postscale_cg")
+                   (prefill "pytorch_dequant_mm_cg") (t "pytorch_int4pack_compile_cg")))
+           (deq "pytorch_dequant_mm_cg")
+           (arms (map "pytorch_native_cg" (ml-h100-arm 20.0 1.25 1.24 "win")
+                   best (if (fx= i 12) (ml-h100-arm 10.0 1.0 1.0 "tie") (ml-h100-arm 10.0 1.1 1.09 "win"))))
+           (fs (if (or (equal prec "bf16") (equal best deq)) arms (put arms deq (ml-h100-arm 15.0 1.2 1.19 "win"))))
+           (row (map "model" model "precision" prec "cell" cell "phase" (if prefill "prefill" "decode")
+                  "frameworks" fs "alien" (map "median_ms" 8.0))))
+      (ml-h100-cells (fx+ i 1) (cons (ml-h100-select row best) acc)))))
+
+;; Supply both collector scorecards independently of the rendered all-arms verdict.
+(def- ml-h100-fixture ()
+  (map "cells" (ml-h100-cells 0 nil)
+    "summary_vs_pytorch_native_cg" (map "win" 45 "tie" 0 "loss" 0)
+    "summary_vs_pytorch_strongest_cg" (map "win" 44 "tie" 1 "loss" 0)))
+
+;; Update one JSON field; integer path components select array entries.
+(def- ml-overview-set (doc path value)
+  (if (null path)
+    value
+    (let ((k (car path)) (ks (cdr path)))
+      (if (fixnump k)
+        (vec-set doc k (ml-overview-set (at doc k) ks value))
+        (put doc k (ml-overview-set (get doc k) ks value))))))
+
+;; Make each H100 input invalid in a different way, with the exact rejection it should reach.
+(def- ml-h100-mutants (doc)
+  (let* ((row (at (get doc "cells") 12))
+         (arms (get row "frameworks"))
+         (deq "pytorch_dequant_mm_cg")
+         (strong "summary_vs_pytorch_strongest_cg")
+         (disagrees "disagrees with its PyTorch arms"))
+    (list
+      (vec "an incorrect strongest-arm loss total" (ml-overview-set doc (list strong "loss") 1) (cat strong ".loss"))
+      (vec "an incorrect strongest-arm tie total" (ml-overview-set doc (list strong "tie") 2) (cat strong ".tie"))
+      (vec "a speedup that differs from its named arm" (ml-overview-set doc '("cells" 0 "speedup_vs_strongest") 2.0) disagrees)
+      (vec "a row classification that changes the win total"
+        (ml-overview-set doc '("cells" 12 "classification_vs_strongest") "win") (cat strong ".win"))
+      (vec "an arm classification that disagrees with its speedup"
+        (ml-overview-set doc (list "cells" 12 "frameworks" deq "classification") "tie") disagrees)
+      (vec "a missing paired speedup key" (ml-overview-set doc '("cells" 12) (del row "min_pair_speedup_vs_strongest"))
+        "missing JSON key min_pair_speedup_vs_strongest")
+      (vec "a missing PyTorch arm" (ml-overview-set doc '("cells" 12 "frameworks") (put (del arms deq) "pytorch_other_cg" (get arms deq))) "lacks a required PyTorch arm")
+      (vec "an out-of-memory record in place of a required scored arm"
+        (ml-overview-set doc (list "cells" 12 "frameworks" deq) (map "unavailable" "out of memory"))
+        "missing JSON key classification")
+      (vec "a duplicate row" (ml-overview-set doc '("cells" 1 "cell") "s128") "duplicate row llama3_1b/bf16/s128")
+      (vec "an incorrect native-arm win total" (ml-overview-set doc '("summary_vs_pytorch_native_cg" "win") 44)
+        "summary_vs_pytorch_native_cg.win")
+      (vec "a phase outside the benchmark grid" (ml-overview-set doc '("cells" 2 "phase") "prefill_typo") "not on the benchmark grid")
+      (vec "a slower arm named fastest" (ml-overview-set doc '("cells" 12 "frameworks" "pytorch_int4pack_compile_cg" "median_ms") 16.0)
+        disagrees))))
+
+;; Check every injected fault even if an earlier one survives.
+(def- ml-h100-reject-mutants (bench env-base root cases fail) (!io !fs !exec !try)
+  (if (null cases)
+    fail
+    (let* ((mut (car cases))
+           (r (ml-overview-with bench env-base root (ml-h100-src) (j/encode (at mut 1))))
+           (want (at mut 2))
+           (ok (and (fx= (at r 0) 1) (s/contains (at r 2) want))))
+      (if (not ok) (print-err (cat "H100 mutant expected " want ": " (combined-out r))) nil)
+      (ml-h100-reject-mutants bench env-base root (cdr cases) (chk ok (cat "H100 chart rejects " (at mut 0)) fail)))))
+
+;; A paired win over the lowest-latency arm is inconclusive when a slower arm wins its own paired run.
+(def- ml-h100-dequant-loss (doc speedup)
+  (let* ((fast "pytorch_int4pack_compile_cg")
+         (m0 (ml-overview-set doc (list "cells" 12 "frameworks" fast) (ml-h100-arm 10.0 1.1 1.09 "win")))
+         (m (ml-overview-set m0 '("cells" 12 "frameworks" "pytorch_dequant_mm_cg") (ml-h100-arm 15.0 speedup speedup "loss")))
+         (row (ml-h100-select (at (get m "cells") 12) fast)))
+    (ml-overview-set m '("cells" 12) (put row "classification_vs_strongest" "inconclusive_fast"))))
+
+;; Dequant becomes fastest by latency; the former tie also becomes a paired win.
+(def- ml-h100-switch (doc)
+  (let* ((key "pytorch_dequant_mm_cg")
+         (m0 (ml-overview-set doc '("cells" 12 "frameworks" "pytorch_int4pack_compile_cg") (ml-h100-arm 10.0 1.3 1.28 "win")))
+         (m (ml-overview-set m0 (list "cells" 12 "frameworks" key "median_ms") 5.0)))
+    (put (ml-overview-set m '("cells" 12) (ml-h100-select (at (get m "cells") 12) key))
+      "summary_vs_pytorch_strongest_cg" (map "win" 45 "tie" 0 "loss" 0))))
+
+;; One losing pair makes a fast median inconclusive, which must be counted as a tie.
+(def- ml-h100-inconclusive (doc)
+  (let* ((key "pytorch_compile_cg")
+         (m (ml-overview-set doc (list "cells" 0 "frameworks" key) (ml-h100-arm 10.0 1.1 0.99 "inconclusive_fast"))))
+    (put (ml-overview-set m '("cells" 0) (ml-h100-select (at (get m "cells") 0) key))
+      "summary_vs_pytorch_strongest_cg" (map "win" 43 "tie" 2 "loss" 0))))
 
 ;; Sets diffusion workload i of raw to Alien time ms, with interval lo to hi and verdict stored beside it.
 (def ml-overview-diffusion (raw i ms lo hi verdict)
@@ -1347,21 +1433,20 @@
   (let* ((bench (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln"))
          (root (sh/path-join tdir "ml-overview"))
          (made (mk-bench-docs-root root))
+         ;; Generate a fresh baseline before any stale-chart assertions, even after a JSON-only refresh.
+         (f0 (chk (and made (ml-h100-live-ok bench env-base root)) "ML overview validates the live H100 schema and scorecards" fail))
          (survivor (ml-overview-survivor bench env-base root (ml-overview-mutants)))
          (_p (if (null survivor) nil (print-err survivor)))
-         (f1 (chk (and made (null survivor)) "ML overview charts reject sources that disagree with their cells" fail))
+         (f1 (chk (and made (null survivor)) "ML overview charts reject sources that disagree with their cells" f0))
          (slow (ml-overview-mutant bench env-base root "bench/ml/results_a100_recsys_fullstack_v2.json"
                  "\"alien_us\":217.99" "\"alien_us\":317.99"))
          (f2 (chk (and (ml-overview-stale-p slow 4) (not (s/contains (at slow 2) "ml-overview-1-light.svg")))
                "ML overview charts go stale when a source timing changes" f1))
          (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json")
-         (h100 "bench/ml/results/h100/results_h100_oss_frameworks.json")
          (train "bench/ml/train/results.json")
          (inv "docs/verification-and-security.md")
          (wins (ml-overview-with bench env-base root b300 (ml-overview-all-wins (ml-overview-read root b300))))
-         (incl (ml-overview-with bench env-base root h100 (ml-overview-inconclusive (ml-overview-read root h100))))
-         (f3 (chk (and (ml-overview-stale-p wins 2) (ml-overview-stale-p incl 1))
-               "ML overview charts accept a suite with no losses and an inconclusive H100 lead" f2))
+         (f3 (chk (ml-overview-stale-p wins 2) "ML overview charts accept a suite with no losses" f2))
          (drop (ml-overview-with bench env-base root train (ml-overview-drop-workload (ml-overview-read root train))))
          (noinv (ml-overview-with bench env-base root inv ""))
          (f4 (chk (and (fx= (at drop 0) 1) (s/contains (at drop 2) "A100 BF16: expected 5 cells, found 4")
@@ -1401,22 +1486,71 @@
          (msg "disagrees with its run blocks")
          (f8 (chk (and (s/contains (at claim1 2) msg) (s/contains (at claim2 2) msg) (s/contains (at noflag 2) msg))
                "ML overview charts reject a diffusion win that its run blocks do not support" f7)))
-    (run-ml-overview-wip bench env-base root f8)))
+    (run-ml-overview-wip bench env-base root (run-ml-h100-group bench env-base root f8))))
 
 ;; Applies each (old . new) edit to txt in order.
 (def ml-overview-edit (txt edits)
   (if (null edits) txt (ml-overview-edit (s/replace-all txt (car (car edits)) (cdr (car edits))) (cdr edits))))
 
-;; Regenerates the charts in root with txt in rel, restores the inputs, and returns Light chart n.
+;; Regenerate from txt, then restore the inputs and charts. Never return a cached SVG after a failed run.
 (def ml-overview-draw (bench env-base root rel txt n) (!io !fs !exec !try)
   (let* ((src (sh/path-join root rel))
          (raw (read-file src))
          (_w (write-file src txt))
-         (_g (ml-overview-regen bench env-base root))
-         (svg (ml-overview-read root (cat "docs/assets/bench/ml-overview-" (str n) "-light.svg")))
+         (g (ml-overview-regen bench env-base root))
+         (svg (if (fx= (at g 0) 0) (ml-overview-read root (cat "docs/assets/bench/ml-overview-" (str n) "-light.svg")) ""))
          (_r (write-file src raw))
-         (_h (ml-overview-regen bench env-base root)))
-    svg))
+         (h (ml-overview-regen bench env-base root)))
+    (if (and (fx= (at g 0) 0) (fx= (at h 0) 0))
+      svg
+      (progn (print-err (cat (combined-out g) (combined-out h))) ""))))
+
+;; Exercise checked-in collector data as-is; chart generation checks both W/T/L scorecards against the rows.
+(def- ml-h100-live-ok (bench env-base root) (!io !fs !exec !try)
+  (let* ((decoded (j/decode (ml-overview-read root (ml-h100-src))))
+         (doc (if (and (equal (car decoded) 'ok) (mapp (cdr decoded))) (cdr decoded) (make-map)))
+         (models (get doc "models"))
+         (cells (get doc "cells"))
+         (light "docs/assets/bench/ml-overview-1-light.svg")
+         (dark "docs/assets/bench/ml-overview-1-dark.svg"))
+    (and (equal (car decoded) 'ok) (equal (get doc "schema_version") 2)
+         (equal (get doc "suite") "h100_oss_frameworks")
+         (mapp models) (fx> (len models) 0) (vecp cells) (fx> (len cells) 0)
+         (progn
+           (write-file (sh/path-join root light) "")
+           (write-file (sh/path-join root dark) "")
+           (let ((r (ml-overview-regen bench env-base root))
+                 (label (cat ">Fastest PyTorch (" (str (len cells)) ")</text>")))
+             (if (fx= (at r 0) 0)
+               (and (s/contains (ml-overview-read root light) label) (s/contains (ml-overview-read root dark) label))
+               (progn (print-err (combined-out r)) nil)))))))
+
+;; Render chart 1 with the given H100 fixture while leaving the live input intact.
+(def- ml-h100-draw (bench env-base root doc) (!io !fs !exec !try)
+  (ml-overview-draw bench env-base root (ml-h100-src) (j/encode doc) 1))
+
+;; Draw controlled wins, ties and losses without reading measurements from the live input.
+(def- run-ml-h100-group (bench env-base root fail) (!io !fs !exec !try)
+  (let* ((doc (ml-h100-fixture))
+         (base (ml-h100-draw bench env-base root doc))
+         (f1 (chk (s/contains base ">H100 45/45 vs native PT, 44W/1T/0L vs best</text>")
+               "ML overview charts draw the synthetic H100 grid" fail))
+         (f2 (ml-h100-reject-mutants bench env-base root (ml-h100-mutants doc) f1))
+         (incl (ml-h100-draw bench env-base root (ml-h100-inconclusive doc)))
+         (f3 (chk (s/contains incl ">H100 45/45 vs native PT, 43W/2T/0L vs best</text>")
+               "ML overview charts accept an inconclusive H100 lead as a tie" f2))
+         (switch (ml-h100-draw bench env-base root (ml-h100-switch doc)))
+         (f4 (chk (and (s/contains switch ">H100 45/45 vs native PT, 45W/0T/0L vs best</text>")
+                       (s/contains switch ">1.10x-1.20x</text>"))
+               "ML overview charts accept a switch in the fastest H100 PyTorch arm" f3))
+         (deq (ml-h100-draw bench env-base root (ml-h100-dequant-loss doc 0.97)))
+         (f5 (chk (and (s/contains deq ">H100 45/45 vs native PT, 44W/0T/1L vs best</text>")
+                       (s/contains deq "1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch"))
+               "ML overview charts score H100 cells against every PyTorch mode" f4))
+         (own (ml-h100-draw bench env-base root (ml-h100-dequant-loss doc 0.92))))
+    (chk (and (s/contains own ">H100 45/45 vs native PT, 44W/0T/1L vs best</text>")
+              (s/contains own ">0.92x-1.10x</text>"))
+      "ML overview charts use H100 paired estimates rather than ratios of medians" f5)))
 
 ;; Regenerates the charts in root with edits applied to rel and returns Light chart n.
 (def ml-overview-redraw (bench env-base root rel edits n) (!io !fs !exec !try)
@@ -1501,26 +1635,10 @@
                "ML overview charts mark a trailing GBDT cell as WIP" f2)))
     (run-ml-overview-ties bench env-base root f3)))
 
-;; Gives the Llama-3 3B W8A16 s512 dequantized arm a paired loss while retaining its PyTorch median.
-(def ml-overview-h100-dequant-loss (raw ratio slowest)
-  (let* ((d (cdr (j/decode raw)))
-         (cells (get d "cells"))
-         (i 21)
-         (c (at cells i))
-         (arms (get c "frameworks"))
-         (key "pytorch_dequant_mm_cg")
-         (arm (put (put (put (get arms key) "alien_speedup" ratio) "min_pair_speedup" slowest) "classification" "loss"))
-         (c2 (put (put c "frameworks" (put arms key arm)) "classification_vs_strongest" "inconclusive_fast"))
-         (summary-key "summary_vs_pytorch_strongest_cg")
-         (sm (get d summary-key))
-         (sm2 (put (put sm "win" (- (get sm "win") 1)) "tie" (+ (get sm "tie") 1))))
-    (j/encode (put (put d "cells" (vec-set cells i c2)) summary-key sm2))))
-
 ;; Valid refreshes near parity must redraw: collectors count 2% and 3% ties, and round speedups before counting wins.
 ;; Eager diffusion must be judged against its own paired Alien runs.
 (def run-ml-overview-ties (bench env-base root fail) (!io !fs !exec !try)
-  (let* ((h100 "bench/ml/results/h100/results_h100_oss_frameworks.json")
-         (erel "bench/ml/embed/results_h100.json")
+  (let* ((erel "bench/ml/embed/results_h100.json")
          (embed (ml-overview-draw bench env-base root erel
                   (ml-overview-embed (ml-overview-read root erel) "pytorch_sorted_compile_cg" 226.923 t
                     "speedup_x" 1.01 "classification" "tie" "summary_vs_sorted_compile_cg") 4))
@@ -1543,30 +1661,19 @@
          ;; One B300 cell exactly at parity is a tie, not a trailing cell; 1072.9416 ms is Alien's stored time.
          (even (ml-overview-redraw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                  '(("\"ms_per_step\":1075.956" . "\"ms_per_step\":1072.9416")) 2))
-         ;; H100 dequantized matmul records a paired loss despite its slower PyTorch median.
-         (deq (ml-overview-draw bench env-base root h100
-                (ml-overview-h100-dequant-loss (ml-overview-read root h100) 0.971 0.970)
-                1))
          (f2b (chk (and (s/contains even ">B300 suite: 31/38 cells above 1.0x, 1 tied</text>")
                         (s/contains even ">6 trail at 0.989x-0.998x: WIP, broaden lead</text>"))
                 "ML overview charts report exact parity as a tie" f2))
-         (f2c (chk (and (s/contains deq ">H100 45/45 vs native PT, 34W/9T/2L vs best</text>")
-                        (s/contains deq "1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch"))
-                "ML overview charts score H100 cells against every PyTorch mode" f2b))
-         ;; Refreshes the collectors can write: a PyTorch arm timed against its own Alien run, a paired speedup that
-         ;; differs from the ratio of the medians, and PyTorch running out of memory.
-         (own (ml-overview-draw bench env-base root h100
-                (ml-overview-h100-dequant-loss (ml-overview-read root h100) 0.920 0.920)
-                1))
+         ;; Training uses a paired estimate that differs from the ratio of the medians; B300 records PyTorch OOM.
          (drift (ml-overview-redraw bench env-base root "bench/ml/train/results.json"
                   '(("\"speedup_vs_pt_chunked\":1.0065" . "\"speedup_vs_pt_chunked\":1.0344")
                     ("\"speedup_block_ci95\":[1.006,1.007]" . "\"speedup_block_ci95\":[0.897,1.171]")) 3))
          (oom (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                 (ml-overview-b300-oom (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json")) 2))
-         (f2d (chk (and (s/contains own "34W/9T/2L vs best") (s/contains drift ">1.02x-1.09x</text>")
-                        (s/contains oom ">All scored cells (35)</text>")
+         (f2c (chk (s/contains drift ">1.02x-1.09x</text>") "ML overview charts accept paired training estimates" f2b))
+         (f2d (chk (and (s/contains oom ">All scored cells (35)</text>")
                         (s/contains oom ">B300 suite, PyTorch could not run 3 | WIP</text>"))
-                "ML overview charts accept paired estimates and explicit out-of-memory records" f2c))
+                "ML overview charts accept explicit out-of-memory records" f2c))
          ;; A 3B cell that trails only PyTorch's standard loss still reaches the chart as WIP.
          (std (ml-overview-draw bench env-base root "bench/ml/train/results.json"
                 (ml-overview-std-loss (ml-overview-read root "bench/ml/train/results.json") "W2_3B_full" 557.2182) 3))
@@ -1597,7 +1704,7 @@
 ;; Deleting a source must fail while any overview chart or the generator module is present, even if chart 1 is gone
 ;; too. Only a partial root with neither may skip the charts.
 (def run-ml-overview-presence (bench env-base root fail) (!io !fs !exec !try)
-  (let* ((src "bench/ml/results/h100/results_h100_oss_frameworks.json")
+  (let* ((src (ml-h100-src))
          (gen (sh/path-join root "tools/scripts/bench_docs/ml_overview_svg.aln"))
          (gone-p (lambda (r) (and (fx= (at r 0) 1) (s/contains (at r 2) src))))
          (_r1 (ml-overview-rm root src))
