@@ -1,148 +1,15 @@
 ;;; tests/media/w5_camera/cases_c_mods/stride_simd.aln -- Huge-stride resize regressions and M5 SIMD row parity.
 
 (module w5_camera.cases_c_mods.stride_simd
-  (import result :as res)
-  (import media_frame :as mf)
-  (import media_row :as mrow)
-  (import media_yuv :as myuv)
-  (import media_resize :as mres)
-  (import w5_camera.common :as h)
-  (import w5_camera.cases_b :as b)
+  (import w5_camera.cases_c_mods.stride_huge :as huge)
+  (import w5_camera.cases_c_mods.simd_parity :as parity)
   (export test-huge-stride-resize test-m5-simd-parity)
 
-  ;; Copies h rows of row-bytes from dense src into strided dst at row stride big-stride.
-  (def- scatter-rows ((dst !u8-vec) (big-stride i64) (src &u8-vec) (row-bytes i64) (r i64) (h i64)) -> !u8-vec
-    (if (fx>= r h)
-      dst
-      (scatter-rows (u8-vec-copy dst (fx* r big-stride) src (fx* r row-bytes) row-bytes)
-                    big-stride src row-bytes (fx+ r 1) h)))
-
-  ;; Returns true iff all h rows of big (at big-stride) equal dense (at row-bytes) byte-for-byte.
-  (def- rows-match-dense? ((big &u8-vec) (big-stride i64) (dense &u8-vec) (row-bytes i64) (r i64) (h i64)) -> bool
-    (cond
-      ((fx>= r h) t)
-      ((u8-vec-eq-range big (fx* r big-stride) dense (fx* r row-bytes) row-bytes)
-       (rows-match-dense? big big-stride dense row-bytes (fx+ r 1) h))
-      (t nil)))
-
-  ;; Verifies one >16 MiB stride case via both mf/frame-make + resize-frame and resize-band-into! (src & dst strides >16 MiB).
-  (def- check-huge-stride-case ((sw i64) (sh i64) (dw i64) (dh i64) (mode mres/ResizeMode)
-                                (big-stride i64) (seed i64)) -> bool
-    (let* ((fl (mf/frame-default-limits))
-           (pl (mf/pipeline-default-limits))
-           (srow (fxshl sw 2))
-           (drow (fxshl dw 2))
-           (dense-src (h/synth-u8 (fx* sh srow) seed))
-           (src-big (scatter-rows (u8-vec-make (fx+ (fx* (fx- sh 1) big-stride) srow) 0)
-                                  big-stride dense-src srow 0 sh))
-           (plan (mres/resize-build-plan sw sh dw dh 4 mode))
-           (ref-band (mres/resize-band-into! plan dense-src 0 srow 0 sh 0 dh (u8-vec-make (fx* dh drow) 0) 0 drow))
-           ((db0 !u8-vec) (u8-vec-make (fx+ (fx* (fx- dh 1) big-stride) drow) 0))
-           ((db1 !u8-vec) (mres/resize-band-into! plan src-big 0 big-stride 0 sh 0 dh db0 0 big-stride))
-           (ok-band1 (rows-match-dense? db1 big-stride ref-band drow 0 dh))
-           ((db2 !u8-vec) (mres/resize-band-into! plan dense-src 0 srow 0 sh 0 dh db1 0 big-stride))
-           (ok-band2 (rows-match-dense? db2 big-stride ref-band drow 0 dh))
-           (p-big (mf/plane-make 0 0 big-stride 4 sw sh 4))
-           (ok-frame
-            (match (mf/frame-make-packed sw sh 'rgba8 dense-src fl)
-              ((res/Err _) nil)
-              ((res/Ok f-dense)
-               (match (mres/resize-frame f-dense dw dh mode fl pl)
-                 ((res/Err _) nil)
-                 ((res/Ok ref-fr)
-                  (match (mf/frame-make sw sh 'rgba8 (h/u8v1 src-big) (vec p-big) fl)
-                    ((res/Err _) nil)
-                    ((res/Ok f-big)
-                     (match (mres/resize-frame f-big dw dh mode fl pl)
-                       ((res/Err _) nil)
-                       ((res/Ok got-fr) (mf/frame-equal? ref-fr got-fr)))))))))))
-      (and ok-band1 ok-band2 ok-frame)))
-
   ;; Regression tests for stride = 16777220 (> 16 MiB) on SWAR fast paths (ResizeArea 8x8->2x2, 6x6->4x4, ResizeBilinear 6x6->4x4).
-  (def test-huge-stride-resize ((errs (list str))) -> (list str)
-    (let ((big-stride 16777220))
-      (->> errs
-        (h/chk (check-huge-stride-case 8 8 2 2 (mres/ResizeArea) big-stride 901) "huge-stride-area-8x8-to-2x2")
-        (h/chk (check-huge-stride-case 6 6 4 4 (mres/ResizeArea) big-stride 902) "huge-stride-area-6x6-to-4x4")
-        (h/chk (check-huge-stride-case 6 6 4 4 (mres/ResizeBilinear) big-stride 903) "huge-stride-bilin-6x6-to-4x4"))))
-
-  ;; Scalar BT.601 gray oracle matching rgba-to-gray-frame over n pixels.
-  (def- check-gray-oracle ((rgba u8-vec) (gray u8-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let* ((p (fxshl i 2))
-             (r (u8-vec-ref rgba p))
-             (g (u8-vec-ref rgba (fx+ p 1)))
-             (b (u8-vec-ref rgba (fx+ p 2)))
-             (exp (fxshr (fx+ (fx+ (fx* r 77) (fx* g 150)) (fx+ (fx* b 29) 128)) 8)))
-        (if (fx= (u8-vec-ref gray i) exp)
-          (check-gray-oracle rgba gray (fx+ i 1) n)
-          nil))))
-
-  ;; Verifies every pixel of an NV12/NV21 -> RGBA8 frame against scalar myuv/yuv-pixel-libyuv oracle.
-  (def- check-nv-libyuv-oracle ((rgba u8-vec) (ybuf u8-vec) (uvbuf u8-vec) (w i64) (h i64) (nv21? bool) (y i64) (x i64)) -> bool
-    (cond
-      ((fx>= y h) t)
-      ((fx>= x w) (check-nv-libyuv-oracle rgba ybuf uvbuf w h nv21? (fx+ y 1) 0))
-      (t (let* ((yv (u8-vec-ref ybuf (fx+ (fx* y w) x)))
-                (ci (fx+ (fx* (fxshr y 1) w) (fxand x -2)))
-                (c0 (u8-vec-ref uvbuf ci))
-                (c1 (u8-vec-ref uvbuf (fx+ ci 1)))
-                (u (if nv21? c1 c0))
-                (v (if nv21? c0 c1))
-                (got (u8-vec-u32-at rgba (fxshl (fx+ (fx* y w) x) 2))))
-           (match (myuv/yuv-pixel-libyuv yv u v)
-             ((res/Err _) nil)
-             ((res/Ok exp)
-              (if (fx= got exp)
-                (check-nv-libyuv-oracle rgba ybuf uvbuf w h nv21? y (fx+ x 1))
-                nil)))))))
+  ;; Forwards test-huge-stride-resize to the stride_huge topic.
+  (def test-huge-stride-resize ((errs (list str))) -> (list str) (huge/test-huge-stride-resize errs))
 
   ;; Regression tests for AVX-512BW 2-row NV12/NV21, AVX-512VNNI 64px+tail RGBA->gray, and multi-row bilin32 parity.
-  (def test-m5-simd-parity ((errs (list str))) -> (list str)
-    (let* ((fl (mf/frame-default-limits))
-           (pl (mf/pipeline-default-limits))
-           (w 128) (h 6)
-           (ybuf (h/synth-u8 (fx* w h) 941))
-           (uvbuf (h/synth-u8 (fx* w (fxshr h 1)) 942))
-           (py (mf/plane-make 0 0 w 1 w h 1))
-           (puv (mf/plane-make 1 0 w 2 (fxshr w 1) (fxshr h 1) 2))
-           (bufs (vec ybuf uvbuf))
-           (pls (vec py puv))
-           (nv12-ok
-            (match (mf/frame-make w h 'nv12 bufs pls fl)
-              ((res/Err _) nil)
-              ((res/Ok f)
-               (match (myuv/yuv-to-rgba f (myuv/YuvLibyuvBt601) fl pl)
-                 ((res/Err _) nil)
-                 ((res/Ok o) (check-nv-libyuv-oracle (mf/frame-buffer o 0) ybuf uvbuf w h nil 0 0))))))
-           (nv21-ok
-            (match (mf/frame-make w h 'nv21 bufs pls fl)
-              ((res/Err _) nil)
-              ((res/Ok f)
-               (match (myuv/yuv-to-rgba f (myuv/YuvLibyuvBt601) fl pl)
-                 ((res/Err _) nil)
-                 ((res/Ok o) (check-nv-libyuv-oracle (mf/frame-buffer o 0) ybuf uvbuf w h t 0 0))))))
-           (gw 130) (gh 4)
-           (rgba-g (h/synth-u8 (fx* (fx* gw gh) 4) 943))
-           (gray-ok
-            (match (mf/frame-make-packed gw gh 'rgba8 rgba-g fl)
-              ((res/Err _) nil)
-              ((res/Ok f)
-               (match (mrow/rgba-to-gray-frame f fl pl)
-                 ((res/Err _) nil)
-                 ((res/Ok g) (check-gray-oracle rgba-g (mf/frame-buffer g 0) 0 (fx* gw gh)))))))
-           (bw 96) (bh 12)
-           (rgba-b (h/synth-u8 (fx* (fx* bw bh) 4) 944))
-           (bilin-ok
-            (match (mf/frame-make-packed bw bh 'rgba8 rgba-b fl)
-              ((res/Err _) nil)
-              ((res/Ok f)
-               (match (mres/resize-frame f 64 8 (mres/ResizeBilinear) fl pl)
-                 ((res/Err _) nil)
-                 ((res/Ok o) (b/check-resize-oracle rgba-b bw bh (mf/frame-buffer o 0) 64 8 4 nil 0 0 0)))))))
-      (->> errs
-        (h/chk nv12-ok "m5-nv12-128x6-libyuv-parity")
-        (h/chk nv21-ok "m5-nv21-128x6-libyuv-parity")
-        (h/chk gray-ok "m5-rgba-gray-130x4-macc-parity")
-        (h/chk bilin-ok "m5-bilin32-96x12-to-64x8-parity")))))
+  ;; Forwards test-m5-simd-parity to the simd_parity topic.
+  (def test-m5-simd-parity ((errs (list str))) -> (list str) (parity/test-m5-simd-parity errs))
+)

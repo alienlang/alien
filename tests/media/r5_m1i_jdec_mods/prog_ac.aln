@@ -1,0 +1,59 @@
+;;; tests/media/r5_m1i_jdec_mods/prog_ac.aln -- Progressive AC fused checks for the Wave M1I suite.
+
+(module r5_m1i_jdec_mods.prog_ac
+  (import media_simd_helpers :as simd)
+  (import r5_m1i_jdec_mods.fixtures :only (chk))
+  (export make-noff-str-loop test-prog-ac-fused)
+
+  ;; Populates 4608B unfused progressive AC Huffman LUT (1b EOB0, 2b 0x10 EOB1, 3b r=0/sz=1, 3b r=1/sz=1).
+  (def- fill-prog-ac-tab! ((v !u8-vec) (i i64)) -> !u8-vec
+    (if (fx>= i 1024) v
+      (let* ((c (fxshr i 7))
+             (e (cond
+                  ((fx< c 4) 1)
+                  ((fx< c 6) (fxor 2 (fxshl 16 6)))
+                  ((fx= c 6) (fxor 3 (fxshl 1 6)))
+                  (t (fxor 3 (fxshl 17 6))))))
+        (fill-prog-ac-tab! (u8-vec-set-u32 v (fxshl i 2) e) (fx+ i 1)))))
+
+  ;; Seeds n progressive blocks at offset 0 with deterministic nonzero s16 coeffs for AC-Refine testing.
+  (def- seed-prog-coef! ((v !u8-vec) (b i64) (n i64)) -> !u8-vec
+    (if (fx>= b n) v
+      (let* ((base (fxshl b 7))
+             ((v1 !u8-vec) (u8-vec-set-u16 v (fx+ base 2) 4))
+             ((v2 !u8-vec) (u8-vec-set-u16 v1 (fx+ base 6) (fxand -4 65535)))
+             ((v3 !u8-vec) (u8-vec-set-u16 v2 (fx+ base 18) 8)))
+        (seed-prog-coef! (u8-vec-set-u16 v3 (fx+ base 34) (fxand -8 65535)) (fx+ b 1) n))))
+
+  ;; Builds a deterministic 0xFF-free byte string of length n for progressive AC scan testing.
+  (def make-noff-str-loop ((i i64) (n i64) (s i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((ns (simd/rng-next s)) (b (fxand ns 254)))
+        (make-noff-str-loop (fx+ i 1) n ns (strbuf-push-byte! sb b)))))
+
+  ;; Verifies flt=19 mode=0 (AC-First) & mode=1 (AC-Refine) fused (blk_rem=300) and unfused (blk_rem=16) parity.
+  (def test-prog-ac-fused ((hw-on bool)) -> str
+    (if (not hw-on) "sw"
+      (let* ((ptab (fill-prog-ac-tab! (u8-vec-make 4608 0) 0))
+             (raw (make-noff-str-loop 0 2048 4242 (strbuf-new 2048)))
+             (st-off (fx* 300 128))
+             (packed (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 20 24) (fxshl 20 40))))))
+             ((d0 !u8-vec) (simd/put-i64-le! (simd/put-i64-le! (u8-vec-make (fx+ st-off 64) 0) (fx+ st-off 32) 300) (fx+ st-off 48) packed))
+             (o-af (u8-vec-png-unfilter-row 19 0 d0 st-off raw (len raw) ptab 0 0))
+             ((d1 !u8-vec) (seed-prog-coef! (u8-vec-make (fx+ st-off 64) 0) 0 300))
+             ((d1s !u8-vec) (simd/put-i64-le! (simd/put-i64-le! d1 (fx+ st-off 32) 300) (fx+ st-off 48) packed))
+             (o-ar (u8-vec-png-unfilter-row 19 1 d1s st-off raw (len raw) ptab 0 0))
+             ;; Also check unfused DRI path (blk_rem = 16 < 256)
+             (st16 (fx* 16 128))
+             (packed16 (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 16 24) (fxshl 16 40))))))
+             ((d2 !u8-vec) (seed-prog-coef! (u8-vec-make (fx+ st16 64) 0) 0 16))
+             ((d2s !u8-vec) (simd/put-i64-le! (simd/put-i64-le! d2 (fx+ st16 32) 16) (fx+ st16 48) packed16))
+             (o-ar16 (u8-vec-png-unfilter-row 19 1 d2s st16 raw (len raw) ptab 0 0))
+             (dig (sha256 (cat (sub (simd/u8->str o-af) 0 st-off) (cat (sub (simd/u8->str o-ar) 0 st-off) (sub (simd/u8->str o-ar16) 0 st16)))))
+             (bits-af (fx- (fxshl (u8-vec-u32-at o-af st-off) 3) (u8-vec-u32-at o-af (fx+ st-off 16)))))
+        (chk (fx= (u8-vec-u32-at o-af (fx+ st-off 56)) 1) "prog-ac-first fused stat==1")
+        (chk (fx= bits-af 503) "prog-ac-first fused exact bit position == 503")
+        (chk (fx= (u8-vec-u32-at o-ar (fx+ st-off 56)) 1) "prog-ac-ref fused stat==1")
+        (chk (fx= (u8-vec-u32-at o-ar16 (fx+ st16 56)) 1) "prog-ac-ref unfused stat==1")
+        (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64)))))
+)

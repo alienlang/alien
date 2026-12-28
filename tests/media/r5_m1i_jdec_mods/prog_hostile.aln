@@ -1,0 +1,63 @@
+;;; tests/media/r5_m1i_jdec_mods/prog_hostile.aln -- Progressive hostile-table checks for the Wave M1I suite.
+
+(module r5_m1i_jdec_mods.prog_hostile
+  (import media_simd_helpers :as simd)
+  (import r5_m1i_jdec_mods.fixtures :only (chk))
+  (import r5_m1i_jdec_mods.prog_ac :only (make-noff-str-loop))
+  (export test-prog-hostile-ptab)
+
+  ;; Fills ptab[0..1023] (4096 B of 4608 B table) with constant u32 entry val.
+  (def- fill-u32-tab! ((v !u8-vec) (i i64) (val i64)) -> !u8-vec
+    (if (fx>= i 1024) v
+      (fill-u32-tab! (u8-vec-set-u32 v (fxshl i 2) val) (fx+ i 1) val)))
+
+  ;; Runs one flt=19 mode (0=AC-First, 1=AC-Refine) call on raw with ptab and nblks; returns (blk, stat, coef-sha256).
+  (def- run-prog-hostile ((mode i64) (nblks i64) (raw str) (ptab u8-vec)) -> str
+    (let* ((st-off (fx* nblks 128))
+           (packed (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl nblks 24) (fxshl nblks 40))))))
+           ((d0 !u8-vec) (simd/put-i64-le! (simd/put-i64-le! (u8-vec-make (fx+ st-off 64) 0) (fx+ st-off 32) nblks) (fx+ st-off 48) packed))
+           (out (u8-vec-png-unfilter-row 19 mode d0 st-off raw (len raw) ptab 0 0))
+           (blk (u8-vec-u32-at out (fx+ st-off 24)))
+           (st (u8-vec-u32-at out (fx+ st-off 56)))
+           (dig (sha256 (sub (simd/u8->str out) 0 st-off))))
+      (cat (str blk) (cat ":" (cat (str st) (cat ":" (simd/to-hex-loop dig 0 8 (strbuf-new 16))))))))
+
+  ;; Verifies exact x86-64 == AArch64 parity on hostile ptab cases (empty+hl0, 1B+fast-only, sym=256/257/65536 across mode 0/1 & fused/unfused).
+  (def test-prog-hostile-ptab ((hw-on bool)) -> str
+    (if (not hw-on) "sw"
+      (let* ((t-hl0 (u8-vec-set-u32 (u8-vec-make 4608 0) 0 32))
+             (t-f1 (fill-u32-tab! (u8-vec-make 4608 0) 0 1))
+             (t-256 (fill-u32-tab! (u8-vec-make 4608 0) 0 (fxor (fxshl 256 6) 1)))
+             (t-257 (fill-u32-tab! (u8-vec-make 4608 0) 0 (fxor (fxshl 257 6) 1)))
+             (t-65k (fill-u32-tab! (u8-vec-make 4608 0) 0 (fxor (fxshl 65536 6) 1)))
+             (s1b (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
+             (sraw (make-noff-str-loop 0 256 9876 (strbuf-new 256)))
+             ;; Case 1: empty "" + ptab[0]=32 (hl==0) => blk=0, stat=2 across mode=0/1, nblks=255/256.
+             (e0-255 (run-prog-hostile 0 255 "" t-hl0))
+             (e0-256 (run-prog-hostile 0 256 "" t-hl0))
+             (e1-255 (run-prog-hostile 1 255 "" t-hl0))
+             (e1-256 (run-prog-hostile 1 256 "" t-hl0))
+             ;; Case 2: 1-byte "\x00" + fast-LUT-only ptab[0..1023]=1 => bc=8<10 slow path => blk=0, stat=2.
+             (b0-255 (run-prog-hostile 0 255 s1b t-f1))
+             (b0-256 (run-prog-hostile 0 256 s1b t-f1))
+             (b1-255 (run-prog-hostile 1 255 s1b t-f1))
+             (b1-256 (run-prog-hostile 1 256 s1b t-f1))
+             ;; Case 3: hostile sym=256, 257, 65536 across mode=0/1 and nblks=16 (unfused) vs 260 (fused bailout).
+             (h0 (cat (run-prog-hostile 0 16 sraw t-256) (cat "|" (run-prog-hostile 0 260 sraw t-256))))
+             (h1 (cat (run-prog-hostile 1 16 sraw t-256) (cat "|" (run-prog-hostile 1 260 sraw t-256))))
+             (h2 (cat (run-prog-hostile 0 16 sraw t-257) (cat "|" (run-prog-hostile 0 260 sraw t-257))))
+             (h3 (cat (run-prog-hostile 1 16 sraw t-257) (cat "|" (run-prog-hostile 1 260 sraw t-257))))
+             (h4 (cat (run-prog-hostile 0 16 sraw t-65k) (cat "|" (run-prog-hostile 0 260 sraw t-65k))))
+             (h5 (cat (run-prog-hostile 1 16 sraw t-65k) (cat "|" (run-prog-hostile 1 260 sraw t-65k))))
+             (all (cat h0 (cat ";" (cat h1 (cat ";" (cat h2 (cat ";" (cat h3 (cat ";" (cat h4 (cat ";" h5)))))))))))
+             (dig (sha256 all)))
+        (chk (equal (sub e0-255 0 4) "0:2:") (cat "empty+hl0 m0 255: " e0-255))
+        (chk (equal (sub e0-256 0 4) "0:2:") (cat "empty+hl0 m0 256: " e0-256))
+        (chk (equal (sub e1-255 0 4) "0:2:") (cat "empty+hl0 m1 255: " e1-255))
+        (chk (equal (sub e1-256 0 4) "0:2:") (cat "empty+hl0 m1 256: " e1-256))
+        (chk (equal (sub b0-255 0 4) "0:2:") (cat "1B+f1 m0 255: " b0-255))
+        (chk (equal (sub b0-256 0 4) "0:2:") (cat "1B+f1 m0 256: " b0-256))
+        (chk (equal (sub b1-255 0 4) "0:2:") (cat "1B+f1 m1 255: " b1-255))
+        (chk (equal (sub b1-256 0 4) "0:2:") (cat "1B+f1 m1 256: " b1-256))
+        (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64)))))
+)

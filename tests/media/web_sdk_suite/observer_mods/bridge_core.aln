@@ -1,0 +1,35 @@
+;;; tests/media/web_sdk_suite/observer_mods/bridge_core.aln -- JS bridge decode/full calls, re-entrancy and memory checks.
+
+(module web_sdk_suite.observer_mods.bridge_core
+  (export js-obs-bridge-core)
+
+  ;; Thin JS bridge observer core: decode/full calls, re-entrancy and memory checks.
+  (def js-obs-bridge-core () -> str
+    (cat "const bridge = (() => {\n"
+    "  const decSdk = new AlienMediaWasm(decB, { expectedProfile: 0 });\n"
+    "  const p0Dis = [\n"
+    "    () => decSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_PNG),\n"
+    "    () => decSdk.cameraGrade(new Uint8Array(64), 4,4,4,4,4,4,0,1),\n"
+    "    () => decSdk.probe(pngFx), () => decSdk.decodeRegion(pngFx, 0,0,2,2),\n"
+    "    () => decSdk.extractMeta(jpegOri6), () => decSdk.decodeThumbnail(jpegOri6, 8,8),\n"
+    "  ].map(capErr);\n"
+    "  const inLimit = [decSdk, fullSdk].map((sdk) => capErr(() => sdk.decode(new Uint8Array(32), { maxInputBytes: 8 })));\n"
+    "  const exif6 = decSdk.exifOrientation(jpegOri6);\n"
+    "  const dAuto = decSdk.decode(jpegOri6, { autoOrient: true }), dRaw = decSdk.decode(jpegOri6, { autoOrient: false });\n"
+    "  const pngEq = u8Eq(decSdk.decode(pngFx).pixels, rgbaPx), wllEq = u8Eq(decSdk.decode(webpLlFx).pixels, rgbaPx);\n"
+    "  const decVp8 = decSdk.decode(webpVp8Fx);\n"
+    "  let reInnerW = 0;\n"
+    "  const reOut = decSdk.decode(pngFx, { get maxWidth() { reInnerW = decSdk.decode(jpegOri6, { autoOrient: true }).width; return 2048; } });\n"
+    "  const mem0 = decSdk.memoryByteLength; decSdk._exports.memory.grow(4); const mem1 = decSdk.memoryByteLength;\n"
+    "  const memGrowEq = u8Eq(decSdk.decode(pngFx).pixels, rgbaPx);\n"
+    "  let loop20Ok = true;\n"
+    "  for (let i = 0; i < 20; i++) if (decSdk.decode(i % 2 === 0 ? pngFx : webpLlFx).pixels[0] !== rgbaPx[0]) loop20Ok = false;\n"
+    "  decSdk.dispose();\n"
+    "  const postDisp = capErr(() => decSdk.decode(pngFx));\n"
+    "  const dispSdk = new AlienMediaWasm(decB, { expectedProfile: 0 });\n"
+    "  const reDisp = capErr(() => dispSdk.decode(pngFx, { get maxWidth() { dispSdk.dispose(); return 2048; } }));\n"
+    "  const smSdk = new AlienMediaWasm(fullB, { expectedProfile: 1, inCap: 16, outCap: 32 }), ovB = new Uint8Array(32);\n"
+    "  const pReg = capErr(() => smSdk.decodeRegion(ovB, -1, 0, 1, 1));\n"
+    "  const pTh = capErr(() => smSdk.decodeThumbnail(ovB, 8, 8, null));\n"
+    "  const pCam = capErr(() => smSdk.cameraGrade(new Uint8Array(0), 16,16,16,16, 4096,4096, 0,1));\n"))
+)
