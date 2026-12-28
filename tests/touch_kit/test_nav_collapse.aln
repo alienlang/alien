@@ -92,6 +92,30 @@
                   "rebound/sync-jump/expand-explicit/from-scroll-y")))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
 
+;; Test the smallest steps: one unit left in the header or the feed is consumed, and nothing is taken from an empty one.
+(def- test-collapse-edges ((rows (list (vec i64)))) -> i64 !io
+  (if (null rows) 0
+    (let* ((row (car rows)) (delta (at row 4)) (hd (at row 5)) (fd (at row 6))
+           (st (k/make-collapsestate (at row 0) 0 (at row 1) (at row 2) (at row 3) 0 0))
+           (label (cat "one-unit step " (str row)))
+           (r (k/collapse-step st delta))
+           (want (cond ((not (fx= hd 0)) (k/CONSUME-HEADER)) ((not (fx= fd 0)) (k/CONSUME-FEED)) (t (k/CONSUME-NONE)))))
+      (fx+ (fx+ (verify-step label st delta want)
+                (chk (and (fx= (k/collapsestep-header-delta-q4 r) hd) (fx= (k/collapsestep-feed-delta-q4 r) fd))
+                     (cat label ": header or feed delta mismatch")))
+           (test-collapse-edges (cdr rows))))))
+
+;; Rows: header span, header offset, feed scroll, feed maximum, delta, then the expected header and feed deltas.
+(def- collapse-edge-rows () -> (list (vec i64))
+  (list (vec 1 0 0 100 1 1 0) (vec 1 1 0 100 1 0 1) (vec 0 0 0 1 1 0 1) (vec 0 0 1 1 1 0 0)
+        (vec 100 0 1 1 -1 0 -1) (vec 100 100 1 1 -1 0 -1) (vec 100 1 0 0 -1 -1 0) (vec 100 0 0 0 -1 0 0)))
+
+;; Test that screen ids run from 1 to 4294967295.
+(def- test-screen-id-range () -> i64 !io
+  (chk (and (not (k/present-id-valid? -1)) (not (k/present-id-valid? 0)) (k/present-id-valid? 1)
+            (k/present-id-valid? 4294967295) (not (k/present-id-valid? 4294967296)))
+       "screen ids are 1..4294967295"))
+
 ;; Helper returning true iff Result is Err matching predicate pred.
 (def- is-pres-err? ((r (res/Result nav/PresentStack nav/PresentErr)) (want i64)) -> bool
   (match r
@@ -287,7 +311,8 @@
 
 ;; Entrypoint executing collapsing scroll, PresentStack, and deep-link tests.
 (def xa-cli-main () -> i64 !io
-  (let ((fails (fx+ (test-collapse-kernel) (fx+ (test-present-stack) (test-deep-link)))))
+  (let ((fails (fx+ (fx+ (test-collapse-kernel) (test-collapse-edges (collapse-edge-rows)))
+                    (fx+ (test-screen-id-range) (fx+ (test-present-stack) (test-deep-link))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_nav_collapse (I_MOB_MIN + 2^40 + PresentStack + deep-link)") 0)
       (progn (print-err (cat "[FAIL] test_nav_collapse: " (str fails) " failures")) 1))))
