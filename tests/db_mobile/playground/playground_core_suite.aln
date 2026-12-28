@@ -1,13 +1,8 @@
-;;; tests/db_mobile/playground/playground_core_suite.aln -- Pure-Alien native suite for the AlienDB Mobile playground core
-;;; modules (examples/db_mobile/playground/pg_fmt, pg_data, pg_layout, pg_view, pg_step, pg_act): JS-parity
-;;; formatters and toFixed(3), BigInt-wrapped ({"$bi": ...}) catalog/seed/schema JSON, PK lanes, sync policy, the O(N)
-;;; BFPRT median (including the anti-median-of-3 killer), the layout and action-id contract, every live UI patch
-;;; (results, chips, modes, notes, busy, boot, seal, SVG footprint bars, tamper, scale), manifest validation, and
-;;; every controller step machine and UI action script driven with scripted op results (strict step shapes).
-;;; Pure (--caps none --strict-types); run by playground_pages_test.aln with those modules on the import path, even when DB_MOBILE_NO_WASM=1. Prints 0 when every group passes,
-;;; else the 1-based failing group index.
+;;; Pure native playground core checks, including formatters, data, views and controller traces.
+;;; playground_pages_test.aln runs this suite with --caps none --strict-types.
 
 (import json :as json)
+(import common_util :only (count-sub-lp))
 (import pg_fmt)
 (import pg_data)
 (import pg_view)
@@ -15,149 +10,128 @@
 (import pg_act)
 
 ;; Render the UI patch for view kind from state JSON text st (raw JSON, "" on malformed state or refusal).
-(def- vraw ((kind i64) (st str)) -> str
-  (let ((pr (json/parse st)))
-    (if (car pr) (view-str kind (cdr pr)) "")))
+(def- vraw ((kind i64) (st str)) -> str (let ((pr (json/parse st))) (if (car pr) (view-str kind (cdr pr)) "")))
+;; Compare each fragment's presence against the expected polarity, in order.
+(def- fragments-match ((s str) (needles (list str)) (present bool)) -> bool
+  (or (null needles)
+      (and (eq (fx>= (string-find s (car needles) 0) 0) present)
+           (fragments-match s (cdr needles) present))))
+;; Require every listed fragment.
+(def- includes ((s str) &rest (needles (list str))) -> bool (fragments-match s needles t))
+;; Forbid every listed fragment.
+(def- excludes ((s str) &rest (needles (list str))) -> bool (fragments-match s needles nil))
+;; Match exactly n non-overlapping occurrences, starting at the beginning.
+(def- occurs ((s str) (needle str) (n i64)) -> bool (fx= (count-sub-lp s needle 0 0) n))
+;; Compare the first offsets of two trace fragments.
+(def- before ((s str) (first str) (second str)) -> bool (< (string-find s first 0) (string-find s second 0)))
 
-;; Count non-overlapping occurrences of needle in s from index i.
-(def- count-sub ((s str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find s needle i)))
-    (if (fx< j 0) acc (count-sub s needle (fx+ j (len needle)) (fx+ acc 1)))))
-
-;; True when every needle occurs in s.
-(def- has-all ((s str) (needles (list str))) -> bool
-  (cond
-    ((null needles) t)
-    ((fx< (string-find s (car needles) 0) 0) nil)
-    (t (has-all s (cdr needles)))))
-
-;; True when no needle occurs in s.
-(def- has-none ((s str) (needles (list str))) -> bool
-  (cond
-    ((null needles) t)
-    ((fx>= (string-find s (car needles) 0) 0) nil)
-    (t (has-none s (cdr needles)))))
-
-;; Run formatter inputs against their exact strings, preserving rounding and overflow edge cases.
-(def- (formats-ok a) ((format (fn (a) str)) (cases (list (pair a str)))) -> bool
-  (or (null cases)
-      (and (equal (format (car (car cases))) (cdr (car cases)))
-           (formats-ok format (cdr cases)))))
-
-;; Number formatters keep JS edge-for-edge parity (formatBytes, latency, toFixed(3), toLocaleString).
+;; Expand rows of arguments plus an expected value into ordered, short-circuiting comparisons.
+(defmacro check-cases (cmp fn &rest rows)
+  (if (null rows) t
+    (let ((rev (reverse (car rows))))
+      `(and (,cmp (,fn ,@(reverse (cdr rev))) ,(car rev)) (check-cases ,cmp ,fn ,@(cdr rows))))))
+;; Bytes, latency, toFixed(3), and digit grouping cover rounding and extreme values.
 (def- g-format () -> bool
-  (and (formats-ok format-bytes-str (list (cons 1536.0 "1.5 KiB") (cons 1.0e15 "953674316.41 MiB")))
-(formats-ok format-latency-str (list (cons 0.456 "456 us") (cons 2.675 "2.67 ms") (cons 1.0e12 "1000000000000.0 ms") (cons (f64-nan) "--")))
-(formats-ok fixed3-str (list (cons 1.0005 "1.000") (cons 0.0005 "0.001") (cons 2.0625 "2.063") (cons 1.2345 "1.234") (cons 123.4565 "123.457") (cons -0.0001 "-0.000") (cons (f64+ 0.1 0.2) "0.300")))
-(formats-ok group3 (list (cons 12345 "12,345") (cons -1234 "-1,234") (cons -1152921504606846976 "-1,152,921,504,606,846,976")))))
-
+  (and (check-cases equal format-bytes-str (1536.0 "1.5 KiB") (1.0e15 "953674316.41 MiB"))
+       (check-cases equal format-latency-str (0.456 "456 us") (2.675 "2.67 ms") (1.0e12 "1000000000000.0 ms") ((f64-nan) "--"))
+       (check-cases equal fixed3-str (1.0005 "1.000") (0.0005 "0.001") (2.0625 "2.063") (1.2345 "1.234") (123.4565 "123.457")
+         (-0.0001 "-0.000") ((f64+ 0.1 0.2) "0.300"))
+       (check-cases equal group3 (12345 "12,345") (-1234 "-1,234") (-1152921504606846976 "-1,152,921,504,606,846,976"))))
 ;; Catalog, seed, and schema JSON carry exact {"$bi": "<n>"} BigInt wrappers; PK lanes and sync policy fail closed.
 (def- g-data () -> bool
-  (let ((ops (catalog-ops-json 0 30))
-        (tail (catalog-ops-json 9990 10)))
-    (and (fx= (count-sub ops "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" 0 0) 30)
-         (has-all ops (list (cat "[{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":{\"$bi\":\"1\"},"
-                                 "\"values\":[{\"$bi\":\"1\"}," "\"AlienDB Mobile OPFS Storage Engine\"")
-                            "{\"pk\":{\"$bi\":\"25\"},\"values\":[{\"$bi\":\"25\"}," "\"}]}}]"))
-         (fx= (count-sub tail "\"kind\"" 0 0) 10) (has-all tail (list "[{\"kind\"" "\"pk\":{\"$bi\":\"10000\"}"))
+  (let ((ops (catalog-ops-json 0 30)) (tail (catalog-ops-json 9990 10)))
+    (and (occurs ops "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" 30)
+         (includes ops (cat "[{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":{\"$bi\":\"1\"},"
+           "\"values\":[{\"$bi\":\"1\"}," "\"AlienDB Mobile OPFS Storage Engine\"")
+           "{\"pk\":{\"$bi\":\"25\"},\"values\":[{\"$bi\":\"25\"}," "\"}]}}]")
+         (occurs tail "\"kind\"" 10) (includes tail "[{\"kind\"" "\"pk\":{\"$bi\":\"10000\"}")
          (fx< (string-find tail "\"pk\":{\"$bi\":\"9990\"}" 0) 0) (equal (catalog-ops-json 0 10001) "")
-         (equal (catalog-ops-json -1 1) "") (equal (catalog-ops-json 5 0) "[]")
-         (has-all (schema-json 0)
-                  (list "\"name\":\"catalog\""
-                        "\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":{\"$bi\":\"256\"}"))
-         (has-all (schema-json 1)
-                  (list "[{\"id\":{\"$bi\":\"1\"},\"name\":\"notes\",\"version\":{\"$bi\":\"1\"}"
-                        "\"syncGranularity\":\"cell\""))
+         (check-cases equal catalog-ops-json (-1 1 "") (5 0 "[]"))
+         (includes (schema-json 0) "\"name\":\"catalog\""
+           "\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":{\"$bi\":\"256\"}")
+         (includes (schema-json 1) "[{\"id\":{\"$bi\":\"1\"},\"name\":\"notes\",\"version\":{\"$bi\":\"1\"}"
+           "\"syncGranularity\":\"cell\"")
          (equal (schema-json 3) "") (equal (replica-seeds-json 2) "")
-         (has-all (replica-seeds-json 1)
-                  (list "\"pk\":{\"$bi\":\"1\"}"
-                        "\"pk\":{\"$bi\":\"3\"},\"values\":[{\"$bi\":\"3\"},\"Bench Targets (Offline B)\""))
-         (equal (pg-recover-pk-lane-a 1152921504606846973) 1152921504606846974)
-         (equal (pg-recover-pk-lane-a 1152921504606846974) -1) (equal (pg-recover-pk-lane-a 5) 100)
-         (equal (pg-recover-pk-lane-a 101) 102) (fx= (pg-sync-next-budget 16 128 120) 8)
-         (fx= (pg-sync-next-budget 16 4 9) 1) (fx= (pg-sync-status-code 1 2 1) 2)
-         (fx= (pg-sync-status-code 0 2 1) 1) (fx= (pg-sync-status-code 0 1 1) 0))))
-
-;; Fill v[i..] from list xs.
-(def- fvec ((xs (list f64)) (v !f64-vec) (i i64)) -> !f64-vec
-  (if (null xs) v (fvec (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+         (includes (replica-seeds-json 1) "\"pk\":{\"$bi\":\"1\"}"
+           "\"pk\":{\"$bi\":\"3\"},\"values\":[{\"$bi\":\"3\"},\"Bench Targets (Offline B)\"")
+         (check-cases equal pg-recover-pk-lane-a (1152921504606846973 1152921504606846974)
+           (1152921504606846974 -1) (5 100) (101 102))
+         (check-cases fx= pg-sync-next-budget (16 128 120 8) (16 4 9 1))
+         (check-cases fx= pg-sync-status-code (1 2 1 2) (0 2 1 1) (0 1 1 0)))))
 
 ;; Fill the 4,096-lane anti-median-of-3 killer sequence (pairs 2i / 2i+1 swapped across halves at odd i).
 (def- killer! ((v !f64-vec) (i i64)) -> !f64-vec
-  (if (fx>= i 2048)
-    v
+  (if (fx>= i 2048) v
     (let* ((odd (fx= (fxmod i 2) 1))
            (a (f64 (if odd (fx+ (fx* i 2) 1) (fx* i 2))))
            (b (f64 (if odd (fx* i 2) (fx+ (fx* i 2) 1))))
            ((v1 !f64-vec) (f64-vec-set v i a)))
       (killer! (f64-vec-set v1 (fx+ 2048 i) b) (fx+ i 1)))))
-
 ;; BFPRT upper median: even counts, all-equal lanes, count bounds, and the 4,096-lane killer sequence.
 (def- g-median () -> bool
-  (and (f64= (median-f64-vec (fvec (list 9.0 1.0 5.0 3.0) (f64-vec-make 4 0.0) 0) 4) 5.0)
-       (f64= (median-f64-vec (fvec (list 7.0 7.0 7.0 7.0 7.0) (f64-vec-make 5 0.0) 0) 5) 7.0)
+  (and (f64= (median-f64-vec (f64-vec-from-list '(9.0 1.0 5.0 3.0)) 4) 5.0)
+       (f64= (median-f64-vec (f64-vec-make 5 7.0) 5) 7.0)
        (not (f64= (median-f64-vec (f64-vec-make 4 1.0) 0) (median-f64-vec (f64-vec-make 4 1.0) 0)))
        (not (f64= (median-f64-vec (f64-vec-make 4 1.0) 5) 1.0))
        (f64= (median-f64-vec (killer! (f64-vec-make 4096 0.0) 0) 4096) 2048.0)))
 
+;; Require each complete JSON string member, retaining the exact wire spelling.
+(defmacro layout-members (patch key &rest values)
+  (if (null values) t
+    `(and (includes ,patch ,(cat "\"" key "\":\"" (car values) "\""))
+          (layout-members ,patch ,key ,@(cdr values)))))
 ;; Layout contract: mount slots, ids, labels, disabled-until-boot controls, and core-owned action ids.
 (def- g-layout () -> bool
   (let ((s (vraw 12 "{}")))
-    (and (has-all s (list "\"pg-top\":[" "\"pg-main\":[" "\"id\":\"boot-status\"" "\"id\":\"search-input\""
-                          "\"id\":\"p1-results\"" "\"id\":\"p2-results\"" "\"id\":\"rep-a-list\""
-                          "\"id\":\"form-rep-b\""
-                          "\"id\":\"seal-form\"" "\"id\":\"p4-hex-preview\"" "\"id\":\"footprint-bars\""
-                          "\"id\":\"m-seal\"" "\"id\":\"offline-toggle\"" "\"id\":\"btn-run-bench\"" "\"t\":\"Top-k: \""
-                          "\"id\":\"btn-seal-write\",\"disabled\":\"\"" "\"id\":\"btn-tamper-test\",\"disabled\":\"\""
-                          "\"id\":\"chip-al\",\"disabled\":\"\"},\"t\":\"al\",\"a\":\"p1:al\""
-                          "\"c\":\"btn mode-btn active\"" "\"a\":\"mode:vector\""
-                          "\"a\":\"p2:fast semantic vector index\""
-                          "\"a\":\"p1\",\"on\":\"input\"" "\"a\":\"p2\",\"on\":\"input\""
-                          "\"a\":\"add:A\",\"on\":\"submit\""
-                          "\"a\":\"write\",\"on\":\"submit\"" "\"a\":\"seal\",\"on\":\"change\"" "\"a\":\"sync\""
-                          "\"a\":\"reset\"" "\"a\":\"scale\"" "\"a\":\"tamper\"" "\"a\":\"bench\""))
-         (fx< (string-find s "data-" 0) 0) (equal (vraw 13 "{}") ""))))
+    (and (includes s "\"pg-top\":[" "\"pg-main\":[")
+         (layout-members s "id" "boot-status" "search-input" "p1-results" "p2-results" "rep-a-list" "form-rep-b"
+           "seal-form" "p4-hex-preview" "footprint-bars" "m-seal" "offline-toggle" "btn-run-bench")
+         (includes s "\"t\":\"Top-k: \"" "\"id\":\"btn-seal-write\",\"disabled\":\"\""
+           "\"id\":\"btn-tamper-test\",\"disabled\":\"\""
+           "\"id\":\"chip-al\",\"disabled\":\"\"},\"t\":\"al\",\"a\":\"p1:al\"" "\"c\":\"btn mode-btn active\""
+           "\"a\":\"mode:vector\"" "\"a\":\"p2:fast semantic vector index\"" "\"a\":\"p1\",\"on\":\"input\""
+           "\"a\":\"p2\",\"on\":\"input\"" "\"a\":\"add:A\",\"on\":\"submit\"" "\"a\":\"write\",\"on\":\"submit\""
+           "\"a\":\"seal\",\"on\":\"change\"")
+         (layout-members s "a" "sync" "reset" "scale" "tamper" "bench")
+         (excludes s "data-") (equal (vraw 13 "{}") ""))))
 
 ;; Panel 1/2 result patches: echo, latency, toFixed(3) scores, empty state, chip/mode classes, and no value writes.
 (def- g-results () -> bool
   (let ((p1 (vraw 2 (cat "{\"query\":\"al\",\"totalReturned\":1,\"latencyMs\":0.5,\"set\":true,\"hits\":[{\"pk\":\"7\","
-                         "\"score\":1.0005,\"title\":\"T\",\"category\":\"C\",\"summary\":\"S\"}]}")))
+          "\"score\":1.0005,\"title\":\"T\",\"category\":\"C\",\"summary\":\"S\"}]}")))
         (empty (vraw 2 "{\"query\":\"\",\"totalReturned\":0,\"latencyMs\":0,\"hits\":[]}"))
-        (p2
-          (vraw 3 "{\"mode\":\"vector\",\"query\":\"q\",\"set\":true,\"latencyMs\":1,\"hits\":[{\"score\":2.0625}]}")))
-    (and (has-all p1 (list "\"p1-query-echo\":\"\\\"al\\\"\"" "\"p1-latency\":\"500 us\"" "\"t\":\"BM25 1.000\""
-                           "\"t\":\"[C] #7 -- S\"" "\"chip-al\":\"chip active\"" "\"chip-wasm\":\"chip\""))
-         (has-all empty (list "\"p1-query-echo\":\"(empty)\"" "\"c\":\"result-empty\""))
-         (has-none (cat p1 empty) (list "\"v\":" "\"value\":"))
-         (has-none empty (list "chip active"))
-         (has-all p2 (list "\"p2-mode-label\":\"Vector ANN (HNSW)\""
-                           "\"mode-vector\":\"btn mode-btn active\"" "\"mode-hybrid\":\"btn mode-btn\""
-                           "\"t\":\"HNSW 2.063\""))
+        (p2 (vraw 3 "{\"mode\":\"vector\",\"query\":\"q\",\"set\":true,\"latencyMs\":1,\"hits\":[{\"score\":2.0625}]}")))
+    (and (includes p1 "\"p1-query-echo\":\"\\\"al\\\"\"" "\"p1-latency\":\"500 us\"" "\"t\":\"BM25 1.000\""
+           "\"t\":\"[C] #7 -- S\"" "\"chip-al\":\"chip active\"" "\"chip-wasm\":\"chip\"")
+         (includes empty "\"p1-query-echo\":\"(empty)\"" "\"c\":\"result-empty\"")
+         (excludes (cat p1 empty) "\"v\":" "\"value\":") (excludes empty "chip active")
+         (includes p2 "\"p2-mode-label\":\"Vector ANN (HNSW)\"" "\"mode-vector\":\"btn mode-btn active\""
+           "\"mode-hybrid\":\"btn mode-btn\"" "\"t\":\"HNSW 2.063\"")
          (equal (vraw 3 "{\"mode\":\"nope\",\"hits\":[]}") ""))))
 
 ;; Replica note chunks, busy labels, scale progress, boot enablement, and tamper verdicts.
 (def- g-state () -> bool
   (let ((notes (vraw 4 (cat "{\"w\":\"A\",\"offset\":100,\"total\":101,\"notes\":[{\"pk\":\"5\",\"title\":\"t\","
-                            "\"body\":\"b\",\"author\":\"Replica A\"}]}")))
+          "\"body\":\"b\",\"author\":\"Replica A\"}]}")))
         (boot (vraw 6 (cat "{\"storageMode\":\"In-Memory Fallback\",\"isOpfs\":false,\"fallbackReason\":\"timeout\","
-                           "\"docCount\":12345,\"vecCount\":9}"))))
-    (and (has-all notes (list "\"na\":{\"rep-a-list\":[" "\"rep-a-count\":\"101 notes\"" "\"a\":\"edit:A:100\""))
+          "\"docCount\":12345,\"vecCount\":9}"))))
+    (and (includes notes "\"na\":{\"rep-a-list\":[" "\"rep-a-count\":\"101 notes\"" "\"a\":\"edit:A:100\"")
          (equal (vraw 7 "{\"id\":\"btn-sync-replicas\",\"on\":true}")
-                "{\"t\":{\"btn-sync-replicas\":\"Syncing...\"},\"d\":{\"btn-sync-replicas\":true}}")
+           "{\"t\":{\"btn-sync-replicas\":\"Syncing...\"},\"d\":{\"btn-sync-replicas\":true}}")
          (equal (vraw 7 "{\"id\":\"btn-sync-replicas\",\"on\":false,\"paused\":true}")
-                "{\"t\":{\"btn-sync-replicas\":\"Resume Sync (ADMC v1)\"},\"d\":{\"btn-sync-replicas\":false}}")
+           "{\"t\":{\"btn-sync-replicas\":\"Resume Sync (ADMC v1)\"},\"d\":{\"btn-sync-replicas\":false}}")
          (equal (vraw 7 "{\"id\":\"btn-scale-10k\",\"on\":false,\"keep\":true}") "{}")
-         (has-all (vraw 7 "{\"id\":\"btn-scale-10k\",\"on\":false,\"docs\":10000}") (list "\"btn-scale-10k\":true"))
-         (has-all (vraw 7 "{\"id\":\"btn-scale-10k\",\"on\":false,\"docs\":10000,\"unflushed\":250}")
-                  (list "\"btn-scale-10k\":false"))
-         (has-all boot (list "\"storage-badge\":\"In-Memory Fallback (timeout)\"" "\"t-doc-count\":\"12,345\""
-                             "\"btn-scale-10k\":true" "\"search-input\":false" "\"chip-vector\":false"
-                             "\"hchip-3\":false" "\"storage-badge\":\"pill pill-warn\""))
-         (has-all (vraw 9 "{\"done\":-1152921504606846976,\"total\":-1234}")
-                  (list "\"t-doc-count\":\"-1,152,921,504,606,846,976 / -1,234\""))
-         (has-all (vraw 10 "{\"rejected\":true,\"code\":\"auth-failed\"}") (list "PASS: Rejected (auth-failed)"))
-         (has-all (vraw 10 "{\"rejected\":false,\"code\":\"unexpected-accept\",\"message\":\"\"}")
-                  (list "\"p4-tamper-status\":\"FAIL: unexpected-accept\"")))))
+         (includes (vraw 7 "{\"id\":\"btn-scale-10k\",\"on\":false,\"docs\":10000}") "\"btn-scale-10k\":true")
+         (includes (vraw 7 "{\"id\":\"btn-scale-10k\",\"on\":false,\"docs\":10000,\"unflushed\":250}")
+           "\"btn-scale-10k\":false")
+         (includes boot "\"storage-badge\":\"In-Memory Fallback (timeout)\"" "\"t-doc-count\":\"12,345\""
+           "\"btn-scale-10k\":true" "\"search-input\":false" "\"chip-vector\":false" "\"hchip-3\":false"
+           "\"storage-badge\":\"pill pill-warn\"")
+         (includes (vraw 9 "{\"done\":-1152921504606846976,\"total\":-1234}")
+           "\"t-doc-count\":\"-1,152,921,504,606,846,976 / -1,234\"")
+         (includes (vraw 10 "{\"rejected\":true,\"code\":\"auth-failed\"}") "PASS: Rejected (auth-failed)")
+         (includes (vraw 10 "{\"rejected\":false,\"code\":\"unexpected-accept\",\"message\":\"\"}")
+           "\"p4-tamper-status\":\"FAIL: unexpected-accept\""))))
 
 ;; Return a minimal valid playground manifest JSON (fake digests) with a 4-entry gzip -9 scorecard (sql.js = sqljs).
 (def- manifest-json ((sqljs str)) -> str
@@ -175,392 +149,304 @@
   (let ((seal (vraw 1 (cat "{\"on\":false,\"loaded\":2048,\"gz\":0,\"m\":" (manifest-json "400") "}")))
         (huge (vraw 1 (cat "{\"on\":false,\"m\":" (manifest-json "2251799813685248") "}")))
         (bare (vraw 1 "{\"on\":false,\"tamper\":\"X\"}")))
-    (and (has-all seal (list "\"p4-module-badge\":\"Paused (2.0 KiB cached)\"" "\"seal-controls\":true"
-                             "\"t\":\"AlienDB local (75% smaller vs sql.js)\""
-                             (cat "{\"g\":\"svg\",\"ns\":\"svg\",\"c\":\"bar-svg\",\"at\":{\"viewBox\":\"0 0 1000 12\","
-                                  "\"preserveAspectRatio\":\"none\",\"aria-hidden\":\"true\"},\"k\":[{\"g\":\"rect\","
-                                  "\"c\":\"bar-track\",\"at\":{\"width\":\"1000\",\"height\":\"12\",\"rx\":\"6\"}},"
-                                  "{\"g\":\"rect\",\"c\":\"bar-fill\",\"at\":{\"width\":\"250\"")
-                             "\"c\":\"bar-fill bar-fill-sqljs\",\"at\":{\"width\":\"1000\""
-                             "\"c\":\"bar-fill bar-fill-seal\",\"at\":{\"width\":\"0\""))
-         (has-all huge (list "\"c\":\"bar-fill bar-fill-sqljs\",\"at\":{\"width\":\"1000\""
-                             "\"c\":\"bar-fill\",\"at\":{\"width\":\"1\""))
-         (fx= (count-sub seal "\"c\":\"bar-row\"" 0 0) 6) (fx= (count-sub bare "\"p4-tamper-status\"" 0 0) 1)
-         (has-all bare (list "Verified Wasm footprint manifest unavailable."))
-         (has-none bare (list "500942" "336384" "235220" "322851" "434980" "90000")))))
+    (and (includes seal "\"p4-module-badge\":\"Paused (2.0 KiB cached)\"" "\"seal-controls\":true"
+           "\"t\":\"AlienDB local (75% smaller vs sql.js)\""
+           (cat "{\"g\":\"svg\",\"ns\":\"svg\",\"c\":\"bar-svg\",\"at\":{\"viewBox\":\"0 0 1000 12\","
+                "\"preserveAspectRatio\":\"none\",\"aria-hidden\":\"true\"},\"k\":[{\"g\":\"rect\","
+                "\"c\":\"bar-track\",\"at\":{\"width\":\"1000\",\"height\":\"12\",\"rx\":\"6\"}},"
+                "{\"g\":\"rect\",\"c\":\"bar-fill\",\"at\":{\"width\":\"250\"")
+           "\"c\":\"bar-fill bar-fill-sqljs\",\"at\":{\"width\":\"1000\""
+           "\"c\":\"bar-fill bar-fill-seal\",\"at\":{\"width\":\"0\"")
+         (includes huge "\"c\":\"bar-fill bar-fill-sqljs\",\"at\":{\"width\":\"1000\""
+           "\"c\":\"bar-fill\",\"at\":{\"width\":\"1\"")
+         (occurs seal "\"c\":\"bar-row\"" 6) (occurs bare "\"p4-tamper-status\"" 1)
+         (includes bare "Verified Wasm footprint manifest unavailable.")
+         (excludes bare "500942" "336384" "235220" "322851" "434980" "90000"))))
 
 ;; True when JSON text s parses into a valid playground manifest document.
-(def- manifest-ok ((s str)) -> bool
-  (let ((pr (json/parse s)))
-    (and (car pr) (valid-manifest-doc-p (cdr pr)))))
-
-;; Reject each invalid manifest without accepting any partial view.
-(def- manifests-refused ((cases (list str))) -> bool
-  (or (null cases) (and (not (manifest-ok (car cases))) (manifests-refused (cdr cases)))))
-
-;; Manifest validation accepts the fixture and rejects a wrong schema, a missing core module, and a bad digest.
+(def- manifest-ok ((s str)) -> bool (let ((pr (json/parse s))) (and (car pr) (valid-manifest-doc-p (cdr pr)))))
+;; Validate the fixture and reject a wrong schema, a missing module, a bad digest and a non-object root.
 (def- g-manifest () -> bool
   (let ((ok (manifest-json "400")))
     (and (manifest-ok ok)
-         (manifests-refused
-           (list (s-replace ok "alien.db_mobile.playground.v1" "wrong")
-                 (s-replace ok "\"playground_core\":" "\"other_core\":")
-                 (s-replace ok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"profile_seal"
-                            "AAAA\"},\"profile_seal")
-                 "[]")))))
+         (check-cases eq manifest-ok
+           ((s-replace ok "alien.db_mobile.playground.v1" "wrong") nil)
+           ((s-replace ok "\"playground_core\":" "\"other_core\":") nil)
+           ((s-replace ok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"profile_seal"
+             "AAAA\"},\"profile_seal") nil) ("[]" nil)))))
 
 ;; Replace the first occurrence of old in s with rep (s unchanged when absent).
 (def- s-replace ((s str) (old str) (rep str)) -> str
   (let ((i (string-find s old 0)))
     (if (fx< i 0) s (cat (sub s 0 i) rep (sub s (fx+ i (len old)) (len s))))))
 
-;; Overlay the members of JSON object delta onto JSON object base (json/parse keeps the last repeated name, exactly
-;; how the bridge merges state deltas).
+;; Merge state deltas as the bridge does, with the last JSON member of a repeated name winning.
 (def- merge-obj ((base str) (delta str)) -> str
-  (cond
-    ((fx<= (len delta) 2) base)
-    ((fx<= (len base) 2) delta)
+  (cond ((fx<= (len delta) 2) base) ((fx<= (len base) 2) delta)
     (t (cat (sub base 0 (fx- (len base) 1)) "," (sub delta 1 (len delta))))))
-
 ;; Advance plan p one step from state JSON s with raw result JSON r, returning the raw core output.
 (def- step1 ((p str) (s str) (r str)) -> str
   (let ((pr (json/parse (cat "{\"p\":" (jq p) ",\"s\":" s ",\"r\":" r "}"))))
-    (cond
-      ((not (car pr)) "")
-      ((equal p "act") (act-str (cdr pr)))
-      (t (step-str (cdr pr))))))
-
+    (cond ((not (car pr)) "") ((equal p "act") (act-str (cdr pr))) (t (step-str (cdr pr))))))
 ;; Classify one core output m: the op JSON of a step, "done:<json>" for a terminal, or "!bad:" for any other shape.
 (def- (out-tag a) ((m a)) -> str
-  (cond
-    ((not (mapp m)) "!bad:")
+  (cond ((not (mapp m)) "!bad:")
     ((and (has m "done") (not (has m "op")) (not (has m "s"))) (cat "done:" (json/stringify (get m "done"))))
     ((and (has m "s") (has m "op") (not (has m "done")) (mapp (get m "s"))) (json/stringify (get m "op")))
     (t "!bad:")))
 
-;; Return the state delta JSON of step output m.
-(def- (out-delta a) ((m a)) -> str
-  (if (and (mapp m) (has m "s")) (json/stringify (get m "s")) "{}"))
-
-;; Drive plan p from state s feeding scripted results rs (then null); returns every op JSON and the final tag
-;; (rethrow and fail ops end the trace, exactly as they throw in the bridge).
+;; Feed scripted results, then null, and emit every op through the first terminal, failure or rethrow.
 (def- drive ((p str) (s str) (r str) (rs (list str)) (acc (list str)) (n i64)) -> (list str)
-  (let* ((out (step1 p s r))
-         (pr (json/parse out))
+  (let* ((pr (json/parse (step1 p s r)))
          (tag (if (car pr) (out-tag (cdr pr)) "!bad:")))
     (if (or (fx> n 4000) (string-eq-at tag 0 "done:") (string-eq-at tag 0 "!bad:") (equal tag "{\"o\":\"rethrow\"}")
             (string-eq-at tag 0 "{\"code\":"))
       (reverse (cons tag acc))
-      (drive p (merge-obj s (out-delta (cdr pr))) (if (null rs) "null" (car rs)) (if (null rs) nil (cdr rs))
-             (cons tag acc) (fx+ n 1)))))
-
+      (let ((m (cdr pr)))
+        (drive p (merge-obj s (if (and (mapp m) (has m "s")) (json/stringify (get m "s")) "{}"))
+               (if (null rs) "null" (car rs)) (if (null rs) nil (cdr rs)) (cons tag acc) (fx+ n 1))))))
 ;; Run plan p from init state s with scripted results rs, joining the trace into one newline-separated string.
-(def- run-plan ((p str) (s str) (rs (list str))) -> str
-  (string-join (drive p s "null" rs nil 0) "\n"))
-
+(def- run-plan ((p str) (s str) (rs (list str))) -> str (string-join (drive p s "null" rs nil 0) "\n"))
+;; Run a controller plan with inline scripted results.
+(defmacro plan (name state &rest results) `(run-plan ,name ,state (list ,@results)))
+;; Run an action whose initial state only names the action.
+(defmacro act (name &rest results) `(plan "act" (cat "{\"a\":" (jq ,name) "}") ,@results))
+;; Drive the playground's Replica A add form with scripted input and operation results.
+(defmacro add-note (&rest results) `(plan "act" "{\"a\":\"add\",\"x\":\"A\"}" ,@results))
+;; Edit the first visible note on the named replica.
+(defmacro edit-note (replica &rest results)
+  `(plan "act" (cat "{\"a\":\"edit\",\"x\":" (jq ,replica) ",\"y\":\"0\"}") ,@results))
+;; Drive replica A scans with the same page size and retention mode.
+(defmacro scan-a (&rest results) `(plan "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" ,@results))
+;; Start the two-replica plan from a fresh state.
+(defmacro replicas (&rest results) `(plan "replicas" "{}" ,@results))
+;; Require the expected argument or capacity error fragment in a trace.
+(def- bad-argument ((trace str)) -> bool (includes trace "\"code\":\"bad-argument\""))
+;; Check cursor or lane exhaustion on the controller's error path.
+(def- capacity-exceeded ((trace str)) -> bool (includes trace "\"code\":\"capacity-exceeded\""))
+;; Check one scan result that cannot produce a usable cursor.
+(def- scan-a-capacity-error ((result str)) -> bool (capacity-exceeded (scan-a result)))
 ;; Return a list of n copies of x.
-(def- reps ((x str) (n i64) (acc (list str))) -> (list str)
-  (if (fx<= n 0) acc (reps x (fx- n 1) (cons x acc))))
-
-;; Strict disjoint shapes, refusals, and the catalog plan: create-on-not-found, 200-doc batches, flush, embed, index,
-;; plus reopen paging and a rethrown foreign open failure.
+(def- reps ((x str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (reps x (fx- n 1) (cons x acc))))
+;; Start from a missing catalog and supply the requested write and embedding results.
+(def- create-catalog ((state str) (results (list str)) (nulls i64)) -> str
+  (run-plan "catalog" state (cons "{\"$err\":\"not-found\"}" (append results (reps "null" nulls nil)))))
+;; Verify refusal shapes, create-on-miss with 200-doc writes, embed/index, reopen paging and errors.
 (def- g-step-catalog () -> bool
-  (let ((new (run-plan "catalog" "{\"docs\":450,\"vec\":16}"
-                       (append (list "{\"$err\":\"not-found\"}" "null" "null" "null" "null" "16" "16" "16" "null")
-                               (reps "null" 17 nil))))
-        (old (run-plan "catalog" "{\"docs\":10,\"vec\":2}"
-                       (list "null" "null" "null"
-                             "{\"n\":512,\"more\":true,\"last\":\"512\",\"next\":\"512\",\"kept\":2}"
-                             "{\"n\":488,\"more\":false,\"last\":\"1000\",\"kept\":2}" "null" "null" "null" "null"))))
+  (let ((new (create-catalog "{\"docs\":450,\"vec\":16}" (list "null" "null" "null" "null" "16" "16" "16" "null") 17))
+        (old (plan "catalog" "{\"docs\":10,\"vec\":2}" "null" "null" "null"
+          "{\"n\":512,\"more\":true,\"last\":\"512\",\"next\":\"512\",\"kept\":2}"
+          "{\"n\":488,\"more\":false,\"last\":\"1000\",\"kept\":2}" "null" "null" "null" "null")))
     (and (equal (step1 "nope" "{}" "null") "") (equal (step1 "catalog" "[]" "null") "")
-         (has-all new (list "{\"c\":1,\"db\":\"cat\",\"name\":\"aliendb_playground_v1_catalog\",\"o\":\"open\"}"
-                            "\"heapBudget\":{\"$bi\":\"16777216\"}" "\"name\":\"catalog\"" "\"keep\":16"
-                            "{\"db\":\"cat\",\"i\":15,\"o\":\"vadd\",\"seq\":{\"$bi\":\"16\"}}"
-                            "\"a\":[{\"$bi\":\"23\"},{\"$bi\":\"100\"}]" "done:{\"docs\":450,\"vecs\":16}"))
-         (fx= (count-sub new "\"o\":\"write\"" 0 0) 3) (fx= (count-sub new "\"kind\":\"insert\"" 0 0) 450)
-         (fx= (count-sub new "\"o\":\"vadd\"" 0 0) 16) (has-none new (list "!bad:" "\"o\":\"scan\""))
-         (has-all old (list "\"after\":null" "\"after\":{\"$bi\":\"512\"}" "done:{\"docs\":1000,\"vecs\":2}"))
-         (has-none old (list "\"o\":\"create\"" "\"o\":\"write\""))
-         (has-all (run-plan "catalog" "{\"docs\":1,\"vec\":1}" (list "{\"$err\":\"quota-exceeded\"}"))
-                  (list "{\"o\":\"rethrow\"}")))))
+         (includes new "{\"c\":1,\"db\":\"cat\",\"name\":\"aliendb_playground_v1_catalog\",\"o\":\"open\"}"
+           "\"heapBudget\":{\"$bi\":\"16777216\"}" "\"name\":\"catalog\"" "\"keep\":16"
+           "{\"db\":\"cat\",\"i\":15,\"o\":\"vadd\",\"seq\":{\"$bi\":\"16\"}}"
+           "\"a\":[{\"$bi\":\"23\"},{\"$bi\":\"100\"}]" "done:{\"docs\":450,\"vecs\":16}")
+         (occurs new "\"o\":\"write\"" 3) (occurs new "\"kind\":\"insert\"" 450)
+         (occurs new "\"o\":\"vadd\"" 16) (excludes new "!bad:" "\"o\":\"scan\"")
+         (includes old "\"after\":null" "\"after\":{\"$bi\":\"512\"}" "done:{\"docs\":1000,\"vecs\":2}")
+         (excludes old "\"o\":\"create\"" "\"o\":\"write\"")
+         (includes (plan "catalog" "{\"docs\":1,\"vec\":1}" "{\"$err\":\"quota-exceeded\"}") "{\"o\":\"rethrow\"}"))))
 
-;; Generic scan paging with a stalled cursor, replica bootstrap + PK-lane recovery (and its fail-closed overflow),
-;; and scaling with 1,000-doc flushes.
+;; Check stalled scan cursors, replica bootstrap and PK recovery, and 1,000-doc scale flushes.
 (def- g-step-data () -> bool
-  (let ((stall (run-plan "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}"
-                         (list "{\"n\":64,\"more\":true,\"last\":\"64\",\"next\":\"64\"}"
-                               "{\"n\":3,\"more\":true,\"last\":\"10\",\"next\":\"5\"}")))
-        (reps-ok (run-plan "replicas" "{}"
-                           (list "null" "null" "{\"n\":2,\"more\":false,\"last\":\"2\"}"
-                                 "{\"n\":3,\"more\":false,\"last\":\"101\"}")))
-        (seed-b (run-plan "replicas" "{}"
-                          (list "null" "{\"$err\":\"not-found\"}" "null" "null" "null" "null" "{\"n\":0}"
-                                "{\"n\":1,\"more\":false,\"last\":\"1152921504606846974\"}")))
-        (scale (run-plan "scale" "{\"i\":900,\"to\":2150,\"since\":0}" nil)))
-    (and (has-all stall (list "done:{\"n\":67}")) (fx= (count-sub stall "\"o\":\"scan\"" 0 0) 2)
-         (has-all reps-ok (list "done:{\"a\":{\"$bi\":\"102\"},\"b\":{\"$bi\":\"103\"}}"))
-         (has-all seed-b (list "\"replicaId\":{\"$bi\":\"202\"}" "\"name\":\"notes\""
-                               "{\"create\":false,\"db\":\"B\",\"g\":{\"$bi\":\"888\"},\"o\":\"join\"}"
-                               "\"physicalTimeMs\":{\"$bi\":\"1005\"}" "\"code\":\"capacity-exceeded\""))
-         (fx= (count-sub scale "\"o\":\"write\"" 0 0) 5) (fx= (count-sub scale "\"o\":\"maint\"" 0 0) 2)
-         (has-all scale
-                  (list "{\"n\":1150,\"o\":\"docs\",\"unflushed\":250}" "{\"n\":2150,\"o\":\"progress\",\"to\":2150}"
-                        "done:{\"docs\":2150}")))))
+  (let ((stall (scan-a "{\"n\":64,\"more\":true,\"last\":\"64\",\"next\":\"64\"}"
+          "{\"n\":3,\"more\":true,\"last\":\"10\",\"next\":\"5\"}"))
+        (reps-ok (replicas "null" "null" (scan-page 2 nil "\"2\"") (scan-page 3 nil "\"101\"")))
+        (seed-b (replicas "null" "{\"$err\":\"not-found\"}" "null" "null" "null" "null" "{\"n\":0}"
+          (scan-page 1 nil "\"1152921504606846974\"")))
+        (scale (plan "scale" "{\"i\":900,\"to\":2150,\"since\":0}")))
+    (and (includes stall "done:{\"n\":67}") (occurs stall "\"o\":\"scan\"" 2)
+         (includes reps-ok "done:{\"a\":{\"$bi\":\"102\"},\"b\":{\"$bi\":\"103\"}}")
+         (includes seed-b "\"replicaId\":{\"$bi\":\"202\"}" "\"name\":\"notes\""
+           "{\"create\":false,\"db\":\"B\",\"g\":{\"$bi\":\"888\"},\"o\":\"join\"}"
+           "\"physicalTimeMs\":{\"$bi\":\"1005\"}" "\"code\":\"capacity-exceeded\"")
+         (occurs scale "\"o\":\"write\"" 5) (occurs scale "\"o\":\"maint\"" 2)
+         (includes scale "{\"n\":1150,\"o\":\"docs\",\"unflushed\":250}" "{\"n\":2150,\"o\":\"progress\",\"to\":2150}"
+           "done:{\"docs\":2150}"))))
 
-;; Sync passes: converged rounds, a resumed paused pass, the round cap, a lost Replica B response, the paused-pass
-;; commit before the fallible listing, and a non-numeric clock (latency null, never a fabricated number).
+;; Check convergence, pause and resume, lost replies, round caps, commit order and invalid clocks.
 (def- g-step-sync () -> bool
-  (let ((conv (run-plan "sync" "{\"pass\":\"7\",\"max\":128,\"budget\":16}"
-                        (list "1.0" "{\"kind\":1,\"wire\":100}" "50" "{\"kind\":3,\"wire\":-1}"
-                              "{\"kind\":2,\"wire\":0}" "null" "4.5" "true")))
-        (cap (run-plan "sync" "{\"pass\":\"9\",\"max\":1,\"budget\":1}"
-                       (list "0.0" "{\"kind\":1,\"wire\":10}" "5" "{\"kind\":1,\"wire\":7}" "null" "2.0" "false")))
-        (lost (run-plan "sync" "{\"pass\":\"3\",\"max\":8,\"budget\":16}"
-                        (list "0" "{\"kind\":1,\"wire\":4}" "-1" "null" "\"x\"" "true"))))
-    (and (has-all conv (list "{\"budget\":{\"$bi\":\"16\"},\"o\":\"pass\",\"pass\":{\"$bi\":\"7\"}}" "{\"o\":\"sb\"}"
-                             "{\"o\":\"sa\"}" "{\"o\":\"pause\",\"pass\":null}" "\"status\":\"converged\""
-                             "\"rounds\":1" "\"wireBytes\":150" "\"latencyMs\":3.5" "\"tm\":{\"syncMs\":3.5}"))
-         (fx= (count-sub conv "\"o\":\"pass\"" 0 0) 2)
-         (< (string-find conv "\"o\":\"pause\"" 0) (string-find conv "{\"o\":\"notes\"}" 0))
-         (has-all cap (list "{\"o\":\"pause\",\"pass\":{\"$bi\":\"9\"}}" "\"status\":\"paused\"" "\"paused\":true"
-                            "\"passId\":{\"$bi\":\"9\"}" "\"budget\":{\"$bi\":\"1\"}"))
-         (has-all lost (list "\"status\":\"diverged\"" "\"rounds\":0" "\"wireBytes\":4" "\"latencyMs\":null")))))
+  (let ((conv (plan "sync" "{\"pass\":\"7\",\"max\":128,\"budget\":16}" "1.0" "{\"kind\":1,\"wire\":100}" "50"
+          "{\"kind\":3,\"wire\":-1}" "{\"kind\":2,\"wire\":0}" "null" "4.5" "true"))
+        (cap (plan "sync" "{\"pass\":\"9\",\"max\":1,\"budget\":1}" "0.0" "{\"kind\":1,\"wire\":10}" "5"
+          "{\"kind\":1,\"wire\":7}" "null" "2.0" "false"))
+        (lost (plan "sync" "{\"pass\":\"3\",\"max\":8,\"budget\":16}" "0" "{\"kind\":1,\"wire\":4}" "-1" "null" "\"x\""
+          "true")))
+    (and (includes conv "{\"budget\":{\"$bi\":\"16\"},\"o\":\"pass\",\"pass\":{\"$bi\":\"7\"}}" "{\"o\":\"sb\"}"
+           "{\"o\":\"sa\"}" "{\"o\":\"pause\",\"pass\":null}" "\"status\":\"converged\"" "\"rounds\":1" "\"wireBytes\":150"
+      "\"latencyMs\":3.5" "\"tm\":{\"syncMs\":3.5}")
+         (occurs conv "\"o\":\"pass\"" 2) (before conv "\"o\":\"pause\"" "{\"o\":\"notes\"}")
+         (includes cap "{\"o\":\"pause\",\"pass\":{\"$bi\":\"9\"}}" "\"status\":\"paused\"" "\"paused\":true"
+           "\"passId\":{\"$bi\":\"9\"}" "\"budget\":{\"$bi\":\"1\"}")
+         (includes lost "\"status\":\"diverged\"" "\"rounds\":0" "\"wireBytes\":4" "\"latencyMs\":null"))))
 
-;; Search on one continuous clock with register-held hits (O(1) state), hybrid RRF over the register pks, k
-;; clamping and refusal, and unknown modes.
+;; Build search validation fixtures by varying mode and the raw k value.
+(def- search-arg ((mode str) (k str)) -> str (plan "search" (cat "{\"mode\":" (jq mode) ",\"q\":\"x\",\"k\":" k "}")))
+;; Exercise the bench plan for a given iteration count and scripted samples.
+(defmacro bench-plan (iters samples)
+  `(run-plan "bench" (cat "{\"iters\":" (str ,iters) ",\"q\":\"x\"}") ,samples))
+;; Check one-clock searches with register-held hits, RRF, and k and mode validation.
 (def- g-step-search () -> bool
-  (let ((p1 (run-plan "search" "{\"mode\":\"p1\",\"q\":\"al\",\"k\":\"6\"}"
-                      (list "{\"n\":2,\"ms\":0.5}" "true" "false")))
-        (hy (run-plan "search" "{\"mode\":\"hybrid\",\"q\":\"sync\",\"k\":\"100000\"}"
-                      (list "null" "{\"n\":1,\"ms\":1.25}" "{\"n\":0,\"ms\":1.75}"))))
-    (and (equal (run-plan "search" "{\"mode\":\"p1\",\"empty\":true,\"k\":\"6\"}" nil)
-                "done:{\"latencyMs\":0,\"totalReturned\":0}")
-         (has-all p1 (list "{\"db\":\"cat\",\"k\":{\"$bi\":\"6\"},\"o\":\"bm25\",\"t0\":1}"
-                           "{\"db\":\"cat\",\"i\":1,\"o\":\"get\"}" "\"totalReturned\":2" "\"tm\":{\"bm25Ms\":0.5}"))
-         (fx= (count-sub p1 "\"o\":\"get\"" 0 0) 2) (has-none p1 (list "\"hits\"" "\"raw\"" "\"q\"" "\"query\""))
-         (has-all hy (list "{\"o\":\"embed\",\"t0\":1}" "\"k\":{\"$bi\":\"20\"}"
-                           "{\"db\":\"cat\",\"k\":{\"$bi\":\"100000\"},\"o\":\"vec\",\"rrf\":1}" "\"mode\":\"hybrid\""
-                           "\"latencyMs\":1.75" "\"tm\":{\"rrfMs\":1.75}"))
-         (has-none hy (list "\"t0\":1,\"o\":\"bm25\"" "\"o\":\"get\""))
-         (has-all (run-plan "search" "{\"mode\":\"nope\",\"q\":\"x\",\"k\":1}" nil) (list "\"code\":\"bad-argument\""))
-         (has-all (run-plan "search" "{\"mode\":\"p1\",\"q\":\"x\",\"k\":\"4611686018427387904\"}" nil)
-                  (list "\"code\":\"bad-argument\""))
-         (has-all (run-plan "search" "{\"mode\":\"p1\",\"q\":\"x\",\"k\":\"0\"}" nil)
-                  (list "\"code\":\"bad-argument\""))
-         (has-all (run-plan "search" "{\"mode\":\"p1\",\"q\":\"x\",\"k\":\"101\"}" nil)
-                  (list "\"k\":{\"$bi\":\"101\"}")))))
-
-;; Bench: iteration bounds, register lanes with one continuous interval for hybrid RRF, upper medians, and strict
-;; finite samples (any null sample makes that lane's median null).
+  (let ((p1 (plan "search" "{\"mode\":\"p1\",\"q\":\"al\",\"k\":\"6\"}" "{\"n\":2,\"ms\":0.5}" "true" "false"))
+        (hy (plan "search" "{\"mode\":\"hybrid\",\"q\":\"sync\",\"k\":\"100000\"}" "null" "{\"n\":1,\"ms\":1.25}"
+          "{\"n\":0,\"ms\":1.75}")))
+    (and (equal (plan "search" "{\"mode\":\"p1\",\"empty\":true,\"k\":\"6\"}")
+      "done:{\"latencyMs\":0,\"totalReturned\":0}")
+         (includes p1 "{\"db\":\"cat\",\"k\":{\"$bi\":\"6\"},\"o\":\"bm25\",\"t0\":1}"
+           "{\"db\":\"cat\",\"i\":1,\"o\":\"get\"}" "\"totalReturned\":2" "\"tm\":{\"bm25Ms\":0.5}")
+         (occurs p1 "\"o\":\"get\"" 2) (excludes p1 "\"hits\"" "\"raw\"" "\"q\"" "\"query\"")
+         (includes hy "{\"o\":\"embed\",\"t0\":1}" "\"k\":{\"$bi\":\"20\"}"
+           "{\"db\":\"cat\",\"k\":{\"$bi\":\"100000\"},\"o\":\"vec\",\"rrf\":1}" "\"mode\":\"hybrid\""
+           "\"latencyMs\":1.75" "\"tm\":{\"rrfMs\":1.75}")
+         (excludes hy "\"t0\":1,\"o\":\"bm25\"" "\"o\":\"get\"")
+         (bad-argument (search-arg "nope" "1")) (bad-argument (search-arg "p1" "\"4611686018427387904\""))
+         (bad-argument (search-arg "p1" "\"0\"")) (includes (search-arg "p1" "\"101\"") "\"k\":{\"$bi\":\"101\"}"))))
+;; Check bench bounds, one-clock RRF and upper medians, including null lanes on invalid samples.
 (def- g-step-bench () -> bool
-  (let ((bench (run-plan "bench" "{\"iters\":2,\"q\":\"x\"}"
-                         (append (reps "{\"n\":1,\"ms\":1}" 8 nil) (list "null" "[[1,3],[2,2],[5,4]]")))))
-    (and (has-all (run-plan "bench" "{\"iters\":0,\"q\":\"x\"}" nil) (list "\"code\":\"bad-argument\""))
-         (has-all (run-plan "bench" "{\"iters\":4097,\"q\":\"x\"}" nil) (list "\"code\":\"bad-argument\""))
-         (has-all bench
-                  (list "\"lap\":0" "\"lap\":1" "{\"o\":\"laps\"}" "\"bm25Ms\":3.0" "\"rrfMs\":5.0" "\"vecMs\":2.0"
-                              "{\"db\":\"cat\",\"k\":{\"$bi\":\"20\"},\"o\":\"bm25\",\"t0\":1}"
-                              "{\"db\":\"cat\",\"k\":{\"$bi\":\"5\"},\"lap\":2,\"o\":\"vec\",\"rrf\":1}"))
-         (fx= (count-sub bench "\"o\":\"bm25\"" 0 0) 4)
-         (has-all
-           (run-plan "bench" "{\"iters\":1,\"q\":\"x\"}" (append (reps "null" 5 nil) (list "[[1,null,2],[2],[null]]")))
-                  (list "\"bm25Ms\":null" "\"vecMs\":2.0" "\"rrfMs\":null")))))
-
-;; Return a note plan init state JSON for replica w with the given raw pk ("" for an insert), next, and clock.
-(def- note-init ((w str) (pk str) (next str) (clock str)) -> str
-  (cat "{\"w\":\"" w "\"," (if (equal pk "") "" (cat "\"pk\":" pk ",")) "\"next\":" next ",\"clock\":" clock
-       ",\"t\":\"T\",\"b\":\"B\"}"))
-
-;; Signed i61 cursor / PK range: the valid minimum and negative cursors without a nextPk, out-of-range cursors and
-;; recovered lanes failing closed (never defaulted), and note writes with explicit lane exhaustion and clock caps.
+  (let ((bench (bench-plan 2 (append (reps "{\"n\":1,\"ms\":1}" 8 nil) (list "null" "[[1,3],[2,2],[5,4]]")))))
+    (and (check-cases eq bad-argument ((bench-plan 0 nil) t) ((bench-plan 4097 nil) t))
+         (includes bench "\"lap\":0" "\"lap\":1" "{\"o\":\"laps\"}" "\"bm25Ms\":3.0" "\"rrfMs\":5.0" "\"vecMs\":2.0"
+           "{\"db\":\"cat\",\"k\":{\"$bi\":\"20\"},\"o\":\"bm25\",\"t0\":1}"
+           "{\"db\":\"cat\",\"k\":{\"$bi\":\"5\"},\"lap\":2,\"o\":\"vec\",\"rrf\":1}")
+         (occurs bench "\"o\":\"bm25\"" 4)
+         (includes (bench-plan 1 (append (reps "null" 5 nil) (list "[[1,null,2],[2],[null]]")))
+           "\"bm25Ms\":null" "\"vecMs\":2.0" "\"rrfMs\":null"))))
+;; Drive a note write with raw pk (empty for insert), next and clock fields.
+(def- note-plan ((w str) (pk str) (next str) (clock str)) -> str
+  (plan "note" (cat "{\"w\":\"" w "\"," (if (equal pk "") "" (cat "\"pk\":" pk ","))
+                    "\"next\":" next ",\"clock\":" clock ",\"t\":\"T\",\"b\":\"B\"}")))
+;; Emit the cursor result at a raw JSON boundary, including counts and continuation state.
+(def- scan-page ((n i64) (more bool) (last str)) -> str
+  (cat "{\"n\":" (str n) ",\"more\":" (if more "true" "false") ",\"last\":" last "}"))
+;; Exercise signed i61 cursors, PK limits, recovery, lane exhaustion and clock caps.
 (def- g-step-range () -> bool
-  (let ((scan "{\"db\":\"A\",\"limit\":64,\"keep\":-1}")
-        (big "\"4611686018427387904\"")
-        (max-a (run-plan "note" (note-init "A" "" "\"1152921504606846974\"" "\"1\"") nil))
-        (max-b (run-plan "note" (note-init "B" "" "\"1152921504606846975\"" "\"1\"") nil)))
-    (and (has-all (run-plan "scan" scan (list "{\"n\":2,\"more\":true,\"last\":\"-5\"}"
-                                              "{\"n\":1,\"more\":false,\"last\":\"-1152921504606846976\"}"))
-                  (list "\"after\":{\"$bi\":\"-5\"}" "done:{\"n\":3}"))
-         (has-all (run-plan "scan" scan (list (cat "{\"n\":1,\"more\":true,\"last\":" big "}")))
-                  (list "\"code\":\"capacity-exceeded\""))
-         (has-all (run-plan "scan" scan (list "{\"n\":1,\"more\":true,\"last\":\"-1152921504606846977\"}"))
-                  (list "\"code\":\"capacity-exceeded\""))
-         (has-all
-           (run-plan "replicas" "{}" (list "null" "null" "{\"n\":0}" (cat "{\"n\":1,\"more\":false,\"last\":" big "}")))
-                  (list "\"code\":\"capacity-exceeded\""))
-         (has-all (run-plan "note" (note-init "A" "\"-1152921504606846976\"" "\"100\"" "\"1\"") nil)
-                  (list "\"pk\":{\"$bi\":\"-1152921504606846976\"}" "\"kind\":\"update\""))
-         (has-all (run-plan "note" (note-init "A" big "\"100\"" "\"1\"") nil) (list "\"code\":\"bad-argument\""))
-         (has-none (run-plan "note" (note-init "A" big "\"100\"" "\"1\"") nil) (list "\"o\":\"write\""))
-         (has-all max-a (list "\"values\":[{\"$bi\":\"1152921504606846974\"}" "\"next\":null"))
-         (has-all max-b (list "\"values\":[{\"$bi\":\"1152921504606846975\"}" "\"next\":null"))
-         (has-all (run-plan "note" (note-init "A" "" "null" "\"1\"") nil) (list "\"code\":\"capacity-exceeded\""))
-         (has-all (run-plan "note" (note-init "A" "" "\"100\"" "\"1152921504606846970\"") nil)
-                  (list "\"code\":\"capacity-exceeded\""))
+  (let ((big "\"4611686018427387904\"")
+        (max-a (note-plan "A" "" "\"1152921504606846974\"" "\"1\""))
+        (max-b (note-plan "B" "" "\"1152921504606846975\"" "\"1\"")))
+    (and (includes (scan-a (scan-page 2 t "\"-5\"")
+           (scan-page 1 nil "\"-1152921504606846976\"")) "\"after\":{\"$bi\":\"-5\"}" "done:{\"n\":3}")
+         (capacity-exceeded (scan-a (scan-page 1 t big)))
+         (capacity-exceeded (scan-a (scan-page 1 t "\"-1152921504606846977\"")))
+         (capacity-exceeded (replicas "null" "null" "{\"n\":0}" (scan-page 1 nil big)))
+         (includes (note-plan "A" "\"-1152921504606846976\"" "\"100\"" "\"1\"")
+           "\"pk\":{\"$bi\":\"-1152921504606846976\"}" "\"kind\":\"update\"")
+         (bad-argument (note-plan "A" big "\"100\"" "\"1\""))
+         (excludes (note-plan "A" big "\"100\"" "\"1\"") "\"o\":\"write\"")
+         (includes max-a "\"values\":[{\"$bi\":\"1152921504606846974\"}" "\"next\":null")
+         (includes max-b "\"values\":[{\"$bi\":\"1152921504606846975\"}" "\"next\":null")
+         (capacity-exceeded (note-plan "A" "" "null" "\"1\""))
+         (capacity-exceeded (note-plan "A" "" "\"100\"" "\"1152921504606846970\""))
          (g-step-args))))
-
-;; A controller plan fixture with its scripted results and expected trace fragment.
-(struct PlanCase (plan str) (state str) (results (list str)) (contains str))
-
-;; Every fixture must produce its own expected trace fragment.
-(def- plan-cases-ok ((cases (list PlanCase))) -> bool
-  (or (null cases)
-      (let* ((c (car cases)) (trace (run-plan (PlanCase-plan c) (PlanCase-state c) (PlanCase-results c))))
-        (and (fx>= (string-find trace (PlanCase-contains c) 0) 0) (plan-cases-ok (cdr cases))))))
-
-;; Strict integer arguments: booleans, fractions, objects (the bridge's invalid marker), negatives, and missing
-;; clocks or counts fail closed instead of being coerced or defaulted.
+;; Strict integer arguments reject booleans, fractions, invalid markers, negatives and missing values.
 (def- g-step-args () -> bool
-  (and (plan-cases-ok (list
-            (make-PlanCase "note" (note-init "A" "true" "\"100\"" "\"1\"") nil "\"code\":\"bad-argument\"")
-            (make-PlanCase "note" (note-init "A" "" "\"100\"" "{\"invalid\":true}") nil "\"code\":\"capacity-exceeded\"")
-            (make-PlanCase "note" (note-init "A" "" "{\"invalid\":true}" "\"1\"") nil "\"code\":\"capacity-exceeded\"")
-            (make-PlanCase "catalog" "{\"docs\":1.5,\"vec\":1}" nil "\"code\":\"bad-argument\"")
-            (make-PlanCase "catalog" "{\"docs\":-1,\"vec\":1}" nil "\"code\":\"bad-argument\"")
-            (make-PlanCase "scale" "{\"i\":0,\"to\":{\"invalid\":true}}" nil "\"code\":\"bad-argument\"")
-            (make-PlanCase "sync" "{\"pass\":\"1\",\"max\":1.5,\"budget\":16}" nil "\"code\":\"bad-argument\"")
-            (make-PlanCase "sync" "{\"pass\":\"0\",\"max\":8,\"budget\":16}" nil "\"code\":\"bad-argument\"")
-            (make-PlanCase "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":1,\"more\":true,\"last\":\"5\",\"next\":{\"invalid\":true}}") "\"code\":\"capacity-exceeded\"")
-            (make-PlanCase "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":2,\"more\":true,\"last\":null}") "\"code\":\"capacity-exceeded\"")
-            (make-PlanCase "scan" "{\"db\":\"A\",\"limit\":64,\"keep\":-1}" (list "{\"n\":1,\"more\":false}") "\"code\":\"capacity-exceeded\"")
-            (make-PlanCase "note" (note-init "C" "" "\"100\"" "\"1\"") nil "\"code\":\"bad-argument\"")))
-(has-none (run-plan "note" (note-init "C" "\"5\"" "\"100\"" "\"1\"") nil) (list "\"o\":\"write\""))
-(g-step-bigint-args)))
-
+  (and (bad-argument (note-plan "A" "true" "\"100\"" "\"1\""))
+       (capacity-exceeded (note-plan "A" "" "\"100\"" "{\"invalid\":true}"))
+       (capacity-exceeded (note-plan "A" "" "{\"invalid\":true}" "\"1\""))
+       (bad-argument (plan "catalog" "{\"docs\":1.5,\"vec\":1}")) (bad-argument (plan "catalog" "{\"docs\":-1,\"vec\":1}"))
+       (bad-argument (plan "scale" "{\"i\":0,\"to\":{\"invalid\":true}}"))
+       (bad-argument (plan "sync" "{\"pass\":\"1\",\"max\":1.5,\"budget\":16}"))
+       (bad-argument (plan "sync" "{\"pass\":\"0\",\"max\":8,\"budget\":16}"))
+       (check-cases eq scan-a-capacity-error
+         ("{\"n\":1,\"more\":true,\"last\":\"5\",\"next\":{\"invalid\":true}}" t)
+         ((scan-page 2 t "null") t) ("{\"n\":1,\"more\":false}" t))
+       (bad-argument (note-plan "C" "" "\"100\"" "\"1\""))
+       (excludes (note-plan "C" "\"5\"" "\"100\"" "\"1\"") "\"o\":\"write\"")
+       (g-step-bigint-args)))
+;; Assert the effective budget from the start of a BigInt-string sync pass.
+(def- sync-budget-ok ((max str) (budget str) (effective str)) -> bool
+  (includes (plan "sync" (cat "{\"pass\":\"7\",\"max\":" (jq max) ",\"budget\":" (jq budget) "}"))
+            (cat "\"budget\":{\"$bi\":\"" effective "\"}")))
 ;; Validated BigInt-string counts ("40", "4", ...) drive the plans exactly like JSON integers (never defaulted).
 (def- g-step-bigint-args () -> bool
-  (let ((seeded (run-plan "catalog" "{\"docs\":\"40\",\"vec\":\"16\"}"
-                       (append (list "{\"$err\":\"not-found\"}" "null" "null" "null" "null" "16")
-                               (reps "null" 18 nil))))
-        (scale (run-plan "scale" "{\"i\":\"0\",\"to\":\"500\",\"since\":\"0\"}" nil))
+  (let ((seeded (create-catalog "{\"docs\":\"40\",\"vec\":\"16\"}" (list "null" "null" "null" "null" "16") 18))
+        (scale (plan "scale" "{\"i\":\"0\",\"to\":\"500\",\"since\":\"0\"}"))
         (bench (run-plan "bench" "{\"iters\":\"5\"}"
-                         (append (reps "{\"n\":1,\"ms\":1}" 20 nil) (list "null" "[[1],[1],[1]]")))))
-    (and (has-all seeded (list "done:{\"docs\":40,\"vecs\":16}")) (fx= (count-sub seeded "\"kind\":\"insert\"" 0 0) 40)
-         (has-all scale (list "{\"n\":500,\"o\":\"progress\",\"to\":500}" "done:{\"docs\":500}"))
-         (let ((big (run-plan "scale" "{\"i\":40,\"to\":1040,\"since\":0}" nil))
+                 (append (reps "{\"n\":1,\"ms\":1}" 20 nil) (list "null" "[[1],[1],[1]]")))))
+    (and (includes seeded "done:{\"docs\":40,\"vecs\":16}") (occurs seeded "\"kind\":\"insert\"" 40)
+         (includes scale "{\"n\":500,\"o\":\"progress\",\"to\":500}" "done:{\"docs\":500}")
+         (let ((big (plan "scale" "{\"i\":40,\"to\":1040,\"since\":0}"))
                (maint "{\"a\":[{\"$bi\":\"11\"},{\"$bi\":\"1\"}],\"db\":\"cat\",\"f\":1,\"o\":\"maint\"}"))
-           (and (< (string-find big "{\"n\":1040,\"o\":\"docs\",\"unflushed\":1000}" 0)
-                   (string-find big maint 0))
-                (< (string-find big maint 0) (string-find big "{\"n\":1040,\"o\":\"progress\",\"to\":1040}" 0))))
-         (let ((tail (run-plan "scale" "{\"i\":40,\"to\":41,\"since\":0}" nil)))
-           (and (< (string-find tail "{\"n\":41,\"o\":\"docs\",\"unflushed\":1}" 0) (string-find tail "\"f\":1" 0))
-                (< (string-find tail "\"f\":1" 0) (string-find tail "{\"n\":41,\"o\":\"progress\",\"to\":41}" 0))
-                (fx= (count-sub tail "\"o\":\"maint\"" 0 0) 1)))
-         (equal (run-plan "scale" "{\"i\":1040,\"to\":1040,\"since\":\"1000\"}" nil)
+           (and (before big "{\"n\":1040,\"o\":\"docs\",\"unflushed\":1000}" maint)
+                (before big maint "{\"n\":1040,\"o\":\"progress\",\"to\":1040}")))
+         (let ((tail (plan "scale" "{\"i\":40,\"to\":41,\"since\":0}")))
+           (and (before tail "{\"n\":41,\"o\":\"docs\",\"unflushed\":1}" "\"f\":1")
+                (before tail "\"f\":1" "{\"n\":41,\"o\":\"progress\",\"to\":41}") (occurs tail "\"o\":\"maint\"" 1)))
+         (equal (plan "scale" "{\"i\":1040,\"to\":1040,\"since\":\"1000\"}")
                 (cat "{\"a\":[{\"$bi\":\"11\"},{\"$bi\":\"1\"}],\"db\":\"cat\",\"f\":1,\"o\":\"maint\"}\n"
-                     "done:{\"docs\":1040}"))
-         (fx= (count-sub bench "\"o\":\"bm25\"" 0 0) 10)
-         (has-all (run-plan "sync" "{\"pass\":\"7\",\"max\":\"128\",\"budget\":\"4\"}" nil)
-                  (list "\"budget\":{\"$bi\":\"4\"}"))
-         (has-all (run-plan "sync" "{\"pass\":\"7\",\"max\":\"128\",\"budget\":\"1\"}" nil)
-                  (list "\"budget\":{\"$bi\":\"1\"}"))
-         (has-all (run-plan "sync" "{\"pass\":\"7\",\"max\":\"2\",\"budget\":\"16\"}" nil)
-                  (list "\"budget\":{\"$bi\":\"2\"}")))))
+                  "done:{\"docs\":1040}"))
+         (occurs bench "\"o\":\"bm25\"" 10)
+         (sync-budget-ok "128" "4" "4") (sync-budget-ok "128" "1" "1") (sync-budget-ok "2" "16" "2"))))
 
 ;; Tamper verdicts, note insert / edit writes on parity lanes, wipe, and the sealed-store open.
 (def- g-step-misc () -> bool
-  (and (has-all (run-plan "tamper" "{}" (list "{\"$err\":\"auth-failed\",\"msg\":\"m\"}"))
-                (list "{\"c\":1,\"db\":\"seal\",\"o\":\"topen\"}"
-                      "done:{\"code\":\"auth-failed\",\"rejected\":true}"))
-       (has-all (run-plan "tamper" "{}" (list "null")) (list "\"code\":\"unexpected-accept\""))
-       (has-all (run-plan "tamper" "{}" (list "{\"$err\":\"foreign-error\"}")) (list "{\"o\":\"rethrow\"}"))
-       (has-all (run-plan "note" "{\"w\":\"A\",\"next\":\"100\",\"clock\":\"5000\",\"t\":\"T\",\"b\":\"B\"}" nil)
-                (list "\"values\":[{\"$bi\":\"100\"},\"T\",\"B\",\"Replica A\"]" "\"physicalTimeMs\":{\"$bi\":\"5010\"}"
-                      "done:{\"clock\":{\"$bi\":\"5010\"},\"next\":{\"$bi\":\"102\"},\"pk\":{\"$bi\":\"100\"}}"))
-       (has-all (run-plan "note" "{\"w\":\"B\",\"pk\":\"5\",\"next\":\"101\",\"clock\":\"1\",\"b\":\"E\"}" nil)
-                (list "\"kind\":\"update\"" "[{\"$bi\":\"3\"},\"Replica B (edited)\"]" "\"next\":{\"$bi\":\"101\"}"))
-       (has-all (run-plan "wipe" "{}" (list "{\"$err\":\"not-found\"}" "null" "null"))
-                (list "aliendb_playground_v1_rep_b" "done:{}"))
-       (has-all (run-plan "wipe" "{}" (list "{\"$err\":\"io-error\"}")) (list "{\"o\":\"rethrow\"}"))
-       (has-all (run-plan "seal" "{}" nil)
-                (list "\"durabilityMode\":\"full\"" "\"name\":\"secrets\"" "\"requireWritable\":true"))))
+  (and (includes (plan "tamper" "{}" "{\"$err\":\"auth-failed\",\"msg\":\"m\"}")
+           "{\"c\":1,\"db\":\"seal\",\"o\":\"topen\"}" "done:{\"code\":\"auth-failed\",\"rejected\":true}")
+       (includes (plan "tamper" "{}" "null") "\"code\":\"unexpected-accept\"")
+       (includes (plan "tamper" "{}" "{\"$err\":\"foreign-error\"}") "{\"o\":\"rethrow\"}")
+       (includes (plan "note" "{\"w\":\"A\",\"next\":\"100\",\"clock\":\"5000\",\"t\":\"T\",\"b\":\"B\"}")
+         "\"values\":[{\"$bi\":\"100\"},\"T\",\"B\",\"Replica A\"]" "\"physicalTimeMs\":{\"$bi\":\"5010\"}"
+         "done:{\"clock\":{\"$bi\":\"5010\"},\"next\":{\"$bi\":\"102\"},\"pk\":{\"$bi\":\"100\"}}")
+       (includes (plan "note" "{\"w\":\"B\",\"pk\":\"5\",\"next\":\"101\",\"clock\":\"1\",\"b\":\"E\"}")
+         "\"kind\":\"update\"" "[{\"$bi\":\"3\"},\"Replica B (edited)\"]" "\"next\":{\"$bi\":\"101\"}")
+       (includes (plan "wipe" "{}" "{\"$err\":\"not-found\"}" "null" "null") "aliendb_playground_v1_rep_b" "done:{}")
+       (includes (plan "wipe" "{}" "{\"$err\":\"io-error\"}") "{\"o\":\"rethrow\"}")
+       (includes (plan "seal" "{}") "\"durabilityMode\":\"full\"" "\"name\":\"secrets\"" "\"requireWritable\":true")))
 
-;; Act scripts: sync success / failure cleanup, cancelled and completed scale, blank and offline note adds, the edit
-;; stamp, the seal prompt + readback, a tamper failure patch, and unknown actions.
+;; Check sync, scale, notes, readback, tamper and search action scripts.
 (def- g-act () -> bool
-  (let ((sync-ok (run-plan "act" "{\"a\":\"sync\"}" nil))
-        (sync-bad (run-plan "act" "{\"a\":\"sync\"}" (list "null" "{\"$err\":\"x\",\"msg\":\"boom\"}")))
-        (scale-c (run-plan "act" "{\"a\":\"scale\"}" (list "null" "{\"cancelled\":true}")))
-        (scale-ok (run-plan "act" "{\"a\":\"scale\"}" (list "null" "{}" "null" "null" "\"q\"" "{\"stale\":true}")))
-        (add
-          (run-plan "act" "{\"a\":\"add\",\"x\":\"A\"}" (list "\"t\"" "\"b\"" "null" "{}" "null" "null" "null" "true")))
-        (edit (run-plan "act" "{\"a\":\"edit\",\"x\":\"B\",\"y\":\"0\"}"
-                        (list "{\"pk\":\"5\",\"body\":\"Old [edited on B @ x]\"}" "\"12:00\"" "{}" "null" "true")))
-        (seal (run-plan "act" "{\"a\":\"seal\"}" (list "null" "{\"sealed\":true,\"env\":true}")))
-        (tamper (run-plan "act" "{\"a\":\"tamper\"}" (list "null" "{\"$err\":\"handle-poisoned\",\"msg\":\"lost\"}"))))
-    (and (g-act-flows sync-ok sync-bad scale-c scale-ok add edit seal tamper) (g-act-cleanup))))
-
-;; Act script failure handling: any failed op (not just calls) triggers cleanup of exactly the buttons this action
-;; marked busy before the original error is rethrown, and boot renders its patch only after panels and notes.
+  (let ((sync-ok (act "sync"))
+        (sync-bad (act "sync" "null" "{\"$err\":\"x\",\"msg\":\"boom\"}"))
+        (scale-c (act "scale" "null" "{\"cancelled\":true}"))
+        (scale-ok (act "scale" "null" "{}" "null" "null" "\"q\"" "{\"stale\":true}"))
+        (add (add-note "\"t\"" "\"b\"" "null" "{}" "null" "null" "null" "true"))
+        (edit (edit-note "B" "{\"pk\":\"5\",\"body\":\"Old [edited on B @ x]\"}" "\"12:00\"" "{}" "null" "true"))
+        (seal (act "seal" "null" "{\"sealed\":true,\"env\":true}"))
+        (tamper (act "tamper" "null" "{\"$err\":\"handle-poisoned\",\"msg\":\"lost\"}")))
+    (and (includes sync-ok "\"st\":{\"id\":\"btn-sync-replicas\",\"on\":true}" "{\"c\":1,\"m\":\"sync\",\"o\":\"call\"}"
+           "{\"ms\":\"latencyMs\",\"o\":\"show\",\"res\":1,\"v\":\"sync\"}" "{\"o\":\"notes\"}" "\"on\":false" "done:{}")
+         (includes sync-bad "\"keep\":false,\"on\":false" "{\"o\":\"rethrow\"}") (excludes sync-bad "\"v\":\"sync\"")
+         (includes scale-c "\"keep\":false" "done:{}") (excludes scale-c "\"final\"" "\"o\":\"val\"")
+         (includes scale-ok "\"st\":{\"final\":true}" "\"keep\":true" "{\"id\":\"search-input\",\"o\":\"val\"}"
+           "\"m\":\"p1\"" "\"q\":\"q\"" "done:{}")
+         (equal (add-note "\"\\u3000 \"" "\"b\"")
+                (cat "{\"id\":\"rep-a-title\",\"o\":\"val\"}\n" "{\"id\":\"rep-a-body\",\"o\":\"val\"}\ndone:{}"))
+         (includes add "{\"b\":\"b\",\"c\":1,\"m\":\"add\",\"o\":\"call\",\"t\":\"t\",\"w\":\"A\"}"
+           "{\"id\":\"rep-a-title\",\"o\":\"setv\",\"v\":\"\"}" "{\"o\":\"notes\",\"st\":\"Diverged\"}"
+           "{\"id\":\"offline-toggle\",\"o\":\"chk\"}" "\"id\":\"btn-rep-a-submit\",\"keep\":false,\"on\":false")
+         (excludes add "\"m\":\"sync\"")
+         (includes edit "\"body\":\"Old [edited on B @ 12:00]\"" "\"pk\":{\"$bi\":\"5\"}"
+           "{\"i\":\"0\",\"o\":\"note\",\"w\":\"B\"}")
+         (includes seal "\"st\":{\"tamper\":\"Ready to verify\"}" "\"ms\":\"latencyMs\"" "{\"o\":\"readback\"}")
+         (excludes seal "seal-secret-input")
+         (includes tamper "{\"err\":1,\"o\":\"show\",\"v\":\"tamper\"}" "{\"o\":\"rethrow\"}")
+         (excludes tamper "lost") (equal (act "nope") "done:{}")
+         (includes (plan "act" "{\"a\":\"p2\",\"x\":\"q\"}" "null" "\"q\"")
+           "{\"id\":\"hybrid-input\",\"o\":\"setv\",\"v\":\"q\"}" "\"m\":\"p2\"" "\"q\":\"q\"")
+         (excludes (plan "act" "{\"a\":\"p2\",\"x\":\"q\"}" "null" "\"q\"") "\"mode\"")
+         (includes (plan "act" "{\"a\":\"mode\",\"x\":\"bm25\"}" "\"q\"") "\"mode\":\"bm25\"")
+         (g-act-cleanup))))
+;; Check that failure clears only its busy controls, and boot renders after panels and notes.
 (def- g-act-cleanup () -> bool
-  (let
-    ((add-bad
-       (run-plan "act" "{\"a\":\"add\",\"x\":\"A\"}" (list "\"t\"" "\"b\"" "null" "{\"$err\":\"x\",\"msg\":\"no\"}")))
-        (refresh-bad
-          (run-plan "act" "{\"a\":\"sync\"}" (list "null" "{}" "null" "{\"$err\":\"foreign-error\",\"msg\":\"r\"}")))
-        (boot (run-plan "act" "{\"a\":\"boot\"}" nil))
-        (restore-bad (run-plan "act" "{\"a\":\"sync\"}"
-                               (list "null" "{\"$err\":\"x\"}" "{\"$err\":\"foreign-error\"}"))))
-    (and (has-all add-bad (list "\"id\":\"btn-rep-a-submit\",\"keep\":false,\"on\":false" "{\"o\":\"rethrow\"}"))
-         (has-none add-bad (list "btn-sync-replicas" "\"o\":\"setv\"" "\"o\":\"notes\""))
-         (has-all refresh-bad (list "\"id\":\"btn-sync-replicas\",\"keep\":false,\"on\":false" "{\"o\":\"rethrow\"}"))
-         (< (string-find boot "\"v\":\"p2\"" 0) (string-find boot "{\"o\":\"show\",\"res\":\"boot\",\"v\":\"boot\"}" 0))
-         (< (string-find boot "\"st\":\"Ready to Sync\"" 0) (string-find boot "\"res\":\"boot\"" 0))
-         (has-none boot (list "\"mode\""))
-         (has-all restore-bad (list "{\"id\":\"btn-sync-replicas\",\"o\":\"enable\"}" "{\"o\":\"rethrow\"}"))
-         (has-none (run-plan "act" "{\"a\":\"sync\"}" (list "null" "{\"$err\":\"x\"}" "null"))
-                   (list "\"o\":\"enable\""))
-         (has-all (run-plan "act" "{\"a\":\"edit\",\"x\":\"A\",\"y\":\"0\"}" (list "{\"pk\":true,\"body\":\"b\"}"))
-                  (list "\"code\":\"bad-argument\"")))))
+  (let ((add-bad (add-note "\"t\"" "\"b\"" "null" "{\"$err\":\"x\",\"msg\":\"no\"}"))
+        (refresh-bad (act "sync" "null" "{}" "null" "{\"$err\":\"foreign-error\",\"msg\":\"r\"}"))
+        (boot (act "boot"))
+        (restore-bad (act "sync" "null" "{\"$err\":\"x\"}" "{\"$err\":\"foreign-error\"}")))
+    (and (includes add-bad "\"id\":\"btn-rep-a-submit\",\"keep\":false,\"on\":false" "{\"o\":\"rethrow\"}")
+         (excludes add-bad "btn-sync-replicas" "\"o\":\"setv\"" "\"o\":\"notes\"")
+         (includes refresh-bad "\"id\":\"btn-sync-replicas\",\"keep\":false,\"on\":false" "{\"o\":\"rethrow\"}")
+         (before boot "\"v\":\"p2\"" "{\"o\":\"show\",\"res\":\"boot\",\"v\":\"boot\"}")
+         (before boot "\"st\":\"Ready to Sync\"" "\"res\":\"boot\"") (excludes boot "\"mode\"")
+         (includes restore-bad "{\"id\":\"btn-sync-replicas\",\"o\":\"enable\"}" "{\"o\":\"rethrow\"}")
+         (excludes (act "sync" "null" "{\"$err\":\"x\"}" "null") "\"o\":\"enable\"")
+         (bad-argument (edit-note "A" "{\"pk\":true,\"body\":\"b\"}")))))
+;; Walk the groups in their published diagnostic order.
+(def- first-failure ((groups (list (fn () bool))) (index i64)) -> i64
+  (cond ((null groups) 0)
+        ((funcall (car groups)) (first-failure (cdr groups) (fx+ index 1)))
+        (t index)))
 
-;; Act script happy and failure flows over pre-computed traces.
-(def- g-act-flows ((sync-ok str) (sync-bad str) (scale-c str) (scale-ok str) (add str) (edit str) (seal str)
-                   (tamper str)) -> bool
-  (and (has-all sync-ok (list "\"st\":{\"id\":\"btn-sync-replicas\",\"on\":true}"
-                              "{\"c\":1,\"m\":\"sync\",\"o\":\"call\"}"
-                              "{\"ms\":\"latencyMs\",\"o\":\"show\",\"res\":1,\"v\":\"sync\"}" "{\"o\":\"notes\"}"
-                              "\"on\":false" "done:{}"))
-       (has-all sync-bad (list "\"keep\":false,\"on\":false" "{\"o\":\"rethrow\"}"))
-       (has-none sync-bad (list "\"v\":\"sync\""))
-       (has-all scale-c (list "\"keep\":false" "done:{}")) (has-none scale-c (list "\"final\"" "\"o\":\"val\""))
-       (has-all scale-ok (list "\"st\":{\"final\":true}" "\"keep\":true" "{\"id\":\"search-input\",\"o\":\"val\"}"
-                               "\"m\":\"p1\"" "\"q\":\"q\"" "done:{}"))
-       (equal (run-plan "act" "{\"a\":\"add\",\"x\":\"A\"}" (list "\"\\u3000 \"" "\"b\""))
-              (cat "{\"id\":\"rep-a-title\",\"o\":\"val\"}\n" "{\"id\":\"rep-a-body\",\"o\":\"val\"}\ndone:{}"))
-       (has-all add (list "{\"b\":\"b\",\"c\":1,\"m\":\"add\",\"o\":\"call\",\"t\":\"t\",\"w\":\"A\"}"
-                          "{\"id\":\"rep-a-title\",\"o\":\"setv\",\"v\":\"\"}" "{\"o\":\"notes\",\"st\":\"Diverged\"}"
-                          "{\"id\":\"offline-toggle\",\"o\":\"chk\"}"
-                          "\"id\":\"btn-rep-a-submit\",\"keep\":false,\"on\":false"))
-       (has-none add (list "\"m\":\"sync\""))
-       (has-all edit (list "\"body\":\"Old [edited on B @ 12:00]\"" "\"pk\":{\"$bi\":\"5\"}"
-                           "{\"i\":\"0\",\"o\":\"note\",\"w\":\"B\"}"))
-       (has-all seal (list "\"st\":{\"tamper\":\"Ready to verify\"}" "\"ms\":\"latencyMs\"" "{\"o\":\"readback\"}"))
-       (has-none seal (list "seal-secret-input"))
-       (has-all tamper (list "{\"err\":1,\"o\":\"show\",\"v\":\"tamper\"}" "{\"o\":\"rethrow\"}"))
-       (has-none tamper (list "lost"))
-       (equal (run-plan "act" "{\"a\":\"nope\"}" nil) "done:{}")
-       (has-all (run-plan "act" "{\"a\":\"p2\",\"x\":\"q\"}" (list "null" "\"q\""))
-                (list "{\"id\":\"hybrid-input\",\"o\":\"setv\",\"v\":\"q\"}" "\"m\":\"p2\"" "\"q\":\"q\""))
-       (has-none (run-plan "act" "{\"a\":\"p2\",\"x\":\"q\"}" (list "null" "\"q\"")) (list "\"mode\""))
-       (has-all (run-plan "act" "{\"a\":\"mode\",\"x\":\"bm25\"}" (list "\"q\"")) (list "\"mode\":\"bm25\""))))
-
-;; Run every group, returning 0 or the 1-based index of the first failing group.
+;; Return the first failing group index, or zero on success.
 (def main () -> i64
-  (cond
-    ((not (g-format)) 1)
-    ((not (g-data)) 2)
-    ((not (g-median)) 3)
-    ((not (g-layout)) 4)
-    ((not (g-results)) 5)
-    ((not (g-state)) 6)
-    ((not (g-seal)) 7)
-    ((not (g-manifest)) 8)
-    ((not (g-step-catalog)) 9)
-    ((not (g-step-data)) 10)
-    ((not (g-step-sync)) 11)
-    ((not (g-step-search)) 12)
-    ((not (g-step-misc)) 13)
-    ((not (g-act)) 14)
-    ((not (g-step-bench)) 15)
-    ((not (g-step-range)) 16)
-    (t 0)))
+  (first-failure (list g-format g-data g-median g-layout g-results g-state g-seal g-manifest
+                       g-step-catalog g-step-data g-step-sync g-step-search g-step-misc g-act g-step-bench g-step-range) 1))
