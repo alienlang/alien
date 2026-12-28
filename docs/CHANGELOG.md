@@ -37,6 +37,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   line numbers and DLL exports remain intact. Its comments distinguish the emitter's exact flag and alignment contract
   from the PE/COFF specification.
 
+- Mutation suites can run in slices. `--shard K --shards N`, or `ALIEN_MUTANT_SHARD=K/N` with a `make verify-*-checked` target,
+  runs every N-th mutant from the K-th one, so N slices run each mutant exactly once. Runs without it still take all of
+  them. One slice is not a full check: `run-mutants.aln` adds axiom queries only for the theorems its mutants aim at, and Arrow
+  IPC splits its 22 runtime kills. Only a complete set of slices covers everything. Runners with their own mutant loop, such as
+  Ogg, MP4 and EBML, ignore the variable. `make check` and `make verify` refuse to start with it. Reports name the slice, and one
+  that killed all of its mutants prints a `[MUTANT-SLICE]` receipt.
+  A new planner packs the targets of `make verify` and these slices onto CI shards by cost, longest first. It refuses a Makefile
+  recipe that runs another suite than its target owes, or only a slice of a target that is planned whole.
+  The Lean CI workflow switches to it in a follow-up, once its provenance gate accepts the new steps.
 - **Thumbnails of progressive JPEG photos work inside the default 16 MiB.** The scaled decoder walks the file once, then
   moves all scans forward together one MCU row at a time, so a 12 or 48 megapixel photo needs one row of coefficients
   and gives the same pixels as libjpeg-turbo. At 1/8 the 48 megapixel test photo takes about half the instructions of

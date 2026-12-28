@@ -232,6 +232,25 @@ filter one suite, and `--json` or `--quiet` for automation. Suites with a `fuzz.
 500,000 iterations by default; use `--fuzz-iters N`, `--fuzz-only` or `--mutants-only` to adjust this.
 Five-part fuzzers require at least 5 iterations (TTF requires 6). TAR and ZIP round up to a multiple
 of 5 and report the actual count in `--fuzz-only --json`.
+`--shard K --shards N` runs every N-th mutant from the K-th one (`0 <= K < N`), so slices `0` to `N-1` run each mutant once.
+`ALIEN_MUTANT_SHARD=K/N` does the same without a flag, as in `ALIEN_MUTANT_SHARD=0/3 make verify-elf-checked`; without
+either, every mutant runs. The Arrow IPC and PDF runners take the same options; the other runners with their own mutant loop,
+such as Ogg, MP4 and EBML, ignore the variable and run every mutant. A slice refuses to combine with `--only`, `--all` or
+`--fuzz-only`, and `make check` and `make verify` refuse to start while the variable is set.
+
+- **Every slice:** the check of the whole catalog, extraction, the clean proof and the fuzz budget or ELF corpus. The Arrow IPC
+  and PDF runners also run all `#print axioms` queries of their proof files in every slice.
+- **Split over the slices:** the mutants and the 22 runtime kills of Arrow IPC. The suites of `run-mutants.aln` also split the
+  `#print axioms` queries that they add for the theorems their mutants aim at. Only a complete set of slices covers all of them.
+- **Reports:** `--json` has `shard` and `shards`, with 0 and 1 for a whole suite. Without it, the summary line names the slice, and a
+  slice that killed all of its mutants ends with a receipt such as `[MUTANT-SLICE] elf 0/3 killed 66 of 196`. With `--json` the
+  receipt goes to stderr.
+
+[`plan_lean_shards.aln`](../tools/ci/plan_lean_shards.aln) can pack the targets of `make verify` and their slices onto CI
+shards by [measured or estimated cost](../tools/ci/lean_shard_costs.txt); `make check-ci-coverage` checks the plan,
+and that the recipe of every split target can't end with success before its slice has run. The planner itself lists the suite
+and the runner that each split target owes. It refuses a recipe that runs another one, and a recipe that runs a slice of a
+target that is planned whole.
 The ELF kernel corpus always runs. The custom codec, f32 math, Zstd FSE/frame, Ogg, MP4, PCAP and
 network packet runners remain separate; use their existing `verify-*` targets.
 

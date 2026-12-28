@@ -440,7 +440,14 @@
          (st (chk "report->json handles non-UTF-8 bytes cleanly & suite-exit-code parity"
                (and (vm/suite-passed? raw-rep) (fx= (vm/suite-exit-code raw-rep) 0)
                     (eq (car jd) 'ok) (fx= (j/jget-int (cdr jd) "killed" -1) 1)
-                    (s/contains (vm/format-summary raw-rep) "killed=1/1")) st)))
+                    (s/contains (vm/format-summary raw-rep) "killed=1/1")) st))
+         (js (j/decode (vm/slice-report->json raw-rep 2 3))) (jw (j/decode (vm/slice-report->json raw-rep 0 1)))
+         (st (chk "a slice is named in the JSON report and the summary line, and the whole suite is slice 0 of 1"
+               (and (eq (car js) 'ok) (fx= (j/jget-int (cdr js) "shard" -1) 2) (fx= (j/jget-int (cdr js) "shards" -1) 3)
+                    (fx= (j/jget-int (cdr js) "killed" -1) 1) (eq (car jw) 'ok) (fx= (j/jget-int (cdr jw) "shard" -1) 0)
+                    (fx= (j/jget-int (cdr jw) "shards" -1) 1) (fx= (j/jget-int (cdr jd) "shards" -1) -1)
+                    (equal (vm/slice-summary raw-rep 2 3) (cat (vm/format-summary raw-rep) " shard=2/3"))
+                    (equal (vm/slice-summary raw-rep 0 1) (vm/format-summary raw-rep))) st)))
     st))
 
 ;; Build n disjoint ThmSpans at lines 4, 8, ..., 4*n in reverse order for Sol M4 O((D+S) log S) tests.

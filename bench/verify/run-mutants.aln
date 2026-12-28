@@ -6,6 +6,7 @@
 (import devtools.mod_path :as mp)
 (import fs_safe :as fs)
 (import sh :as sh)
+(import shard_plan :as sp)
 (import str :as s)
 (import verify_mutants :as vm)
 (import verify_mutants_guard :as guard)
@@ -263,11 +264,44 @@
       ((fx< n 5) "--fuzz-iters must be >= 5")
       (t ""))))
 
+;; IDs of the catalog in order.
+(def- mutant-ids ((ms (list vm/MutantSpec)) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (mutant-ids (cdr ms) (cons (vm/MutantSpec-id (car ms)) acc))))
+
+;; A slice picks mutants. The runtime gate and the clean proof run in every slice, but the axiom queries cover only the
+;; theorems that its mutants aim at.
+(def- check-slice ((e Entry) (opts vm/RunOpts) (sl (pair i64 i64)) (fo bool)) -> str
+  (cond
+    ((fx= (cdr sl) 1) "")
+    (fo "cannot combine --fuzz-only and --shard")
+    ((not (null (vm/RunOpts-only-ids opts))) "cannot combine --only and --shard")
+    ((fx> (cdr sl) (Entry-count e)) "more shards than mutants")
+    (t "")))
+
+;; Name the mutants of slice sl for the engine, after the whole catalog has passed the manifest check.
+(def- slice-opts ((e Entry) (suite vm/MutantSuite) (opts vm/RunOpts) (sl (pair i64 i64))) -> vm/RunOpts !io
+  (if (fx= (cdr sl) 1) opts
+    (let ((ids (sp/slice-items (mutant-ids (vm/MutantSuite-mutants suite) nil) (car sl) (cdr sl))))
+      (if (vm/RunOpts-json-out opts) nil
+        (print (cat "[INFO] " (Entry-name e) " shard " (str (car sl)) "/" (str (cdr sl)) ": " (str (len ids)) " of "
+                    (str (Entry-count e)) " mutants")))
+      (vm/make-RunOpts (vm/RunOpts-lean-bin opts) (vm/RunOpts-jobs opts) ids (vm/RunOpts-json-out opts)
+                       (vm/RunOpts-quiet opts) (vm/RunOpts-alien-bin opts) (vm/RunOpts-alien-lean-bin opts)))))
+
+;; Print the report and, for a slice that killed all of its mutants, the receipt that the CI job looks for. A run with --json
+;; prints it to stderr, so that a part of a suite never passes for the whole one in a log.
+(def- finish-slice ((e Entry) (opts vm/RunOpts) (sl (pair i64 i64)) (rep vm/SuiteReport)) -> i64 !io
+  (let ((rc (vm/print-slice-report rep opts (car sl) (cdr sl))))
+    (if (and (fx= rc 0) (fx> (cdr sl) 1))
+      (let ((line (sp/slice-receipt (Entry-key e) (car sl) (cdr sl) (vm/SuiteReport-killed rep) (Entry-count e))))
+        (if (vm/RunOpts-json-out opts) (print-err line) (print line))) nil)
+    rc))
+
 ;; The engine owns the positive control, extraction, target-pinned kills and exit status.
-(def- execute ((e Entry) (suite vm/MutantSuite) (opts vm/RunOpts) (fo bool) (mo bool) (n i64))
+(def- execute ((e Entry) (suite vm/MutantSuite) (opts vm/RunOpts) (sl (pair i64 i64)) (fo bool) (mo bool) (n i64))
     -> i64 (!io !fs !exec !actors !try)
   ;; TAR and ZIP run five equal groups. Pass and report the same rounded count.
-  (let ((problem (check-options e opts fo mo n))
+  (let ((problem (let ((bad (check-slice e opts sl fo))) (if (equal bad "") (check-options e opts fo mo n) bad)))
         (iters (cond ((fx< n 0) 500000)
                      ((member (Entry-key e) (list "tar" "zip")) (fx* 5 (fx/ (fx+ n 4) 5)))
                      (t n))))
@@ -275,7 +309,7 @@
       (vm/filter-mutants (vm/MutantSuite-mutants suite) (vm/RunOpts-only-ids opts))
       (cond
         ((not (equal problem "")) (fail problem))
-        ((not ok) (vm/print-report (vm/make-SuiteReport (Entry-name e) "" (Entry-count e) 0 0 1 0 nil nil err) opts))
+        ((not ok) (vm/print-slice-report (vm/make-SuiteReport (Entry-name e) "" (Entry-count e) 0 0 1 0 nil nil err) opts (car sl) (cdr sl)))
         (t (let ((rc (runtime-gate e opts iters mo)))
              (cond
                (fo
@@ -284,7 +318,7 @@
                               (str iters) ",\"status\":\"" (if (fx= rc 0) "pass" "fail") "\"}")) nil)
                 rc)
                ((not (fx= rc 0)) rc)
-               (t (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))
+               (t (finish-slice e opts sl (vm/run-mutant-suite suite (slice-opts e suite opts sl)))))))))))
 
 ;; With a suite selector, --list shows individual mutant IDs and pinned targets.
 (def- list-ids ((ms (list vm/MutantSpec))) -> i64 !io
@@ -307,7 +341,7 @@
         (t (Entry-jobs e))))))
 
 ;; Keep one global worker budget: suites do not multiply the engine's parallelism.
-(def- run-selected ((xs (list Entry)) (mode str) (single bool) (args (list str)) (fo bool) (mo bool)
+(def- run-selected ((xs (list Entry)) (mode str) (single bool) (args (list str)) (sl (pair i64 i64)) (fo bool) (mo bool)
                     (iters i64) (total i64)) -> i64 (!io !fs !exec !actors !try)
   (if (null xs)
     (progn (if (equal mode "--check-manifest") (print (cat "[PASS] checked " (str total) " mutants")) nil) 0)
@@ -320,9 +354,9 @@
                        (print (cat (Entry-key e) " " (Entry-name e) " " (str (Entry-count e))))
                        (if single (list-ids (vm/MutantSuite-mutants suite)) 0))
                       (t (bind ((ok bool) (opts vm/RunOpts) (problem str)) (vm/parse-cli-opts args (default-jobs e))
-                           (if ok (execute e suite opts fo mo iters) (fail problem)))))))
+                           (if ok (execute e suite opts sl fo mo iters) (fail problem)))))))
             (if (not (fx= rc 0)) rc
-              (run-selected (cdr xs) mode single args fo mo iters (fx+ total (Entry-count e))))))))))
+              (run-selected (cdr xs) mode single args sl fo mo iters (fx+ total (Entry-count e))))))))))
 
 ;; Re-enter the compiled CLI, not just the option validator, and check the runtime JSON count.
 (def- test-budgets ((keys (list str)) (n i64)) -> bool (!io !exec)
@@ -379,6 +413,14 @@
          (sh/mkdir-p (cat root "/other")) (link-fixture (cat root "/other") "bench")
          (rejects-path? (cat root "/other") "bmp" linked) (test-imports root))))
 
+;; Every runner with slices must refuse options that together would leave nothing to run, or only part of what they name.
+(def- test-conflicts ((runners (list (list str)))) -> bool (!io !exec)
+  (if (null runners) t
+    (let* ((run (lambda ((args (list str))) -> i64 (at (sh/exec-cmd (append (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify") (car runners)) args) "") 0)))
+           (ok (and (fx= (run (list "--fuzz-only" "--mutants-only")) 2) (fx= (run (list "--mutants-only" "--fuzz-only")) 2)
+                    (fx= (run (list "--fuzz-only" "--shard" "0" "--shards" "2")) 2) (fx= (run (list "--mutants-only" "--shard" "0")) 2))))
+      (if ok (test-conflicts (cdr runners)) (progn (print-err (cat (car (car runners)) ": conflicting options accepted")) nil)))))
+
 ;; Require real Lean, even when the shared engine self-test would otherwise allow a skip.
 (def- self-test ((args (list str))) -> i64 (!io !fs !exec !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts args 4)
@@ -397,6 +439,9 @@
          (fail "manifest or companion path checks"))
         ((not (test-budgets (list "bmp" "flac" "gif" "gzip" "lz4" "png" "tar" "wav" "webp" "zip" "zstd") 0))
          (fail "fuzz budget checks"))
+        ((not (test-conflicts (list (list "bench/verify/run-mutants.aln" "--suite" "bmp") (list "bench/verify/arrow_ipc_checked/test-arrow-ipc-mutants.aln")
+                                    (list "bench/verify/pdf_checked/test-pdf-mutants.aln"))))
+         (fail "conflicting option checks"))
         (t (bind ((found bool) (lean str) (detail str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
              (if (not found) (fail detail)
                (progn
@@ -406,11 +451,12 @@
                  (print "[PASS] linked implicit Lean prelude and Alien import rejected (exit 2)")
                  (print "[PASS] 11 fuzz suites: budgets 0..4 rejected (exit 2), 5 passed with fuzz_iters=5")
                  (print "[PASS] tar and zip: budget 6 ran and reported 10 iterations")
+                 (print "[PASS] suite, arrow_ipc and pdf runners: conflicting and incomplete options rejected (exit 2)")
                  (run-alien "tools/scripts/check_mutations.aln"
                    (list "--self-test" "--lean" lean "--jobs" (str (vm/RunOpts-jobs opts))))))))))))
 
 ;; Reject ambiguous modes instead of letting a listing or a filter mask a requested run.
-(def- dispatch ((mode str) (key str) (args (list str)) (fo bool) (mo bool) (iters i64))
+(def- dispatch ((mode str) (key str) (args (list str)) (sl (pair i64 i64)) (fo bool) (mo bool) (iters i64))
     -> i64 (!io !fs !exec !actors !try)
   (let* ((single (not (equal key ""))) (e (lookup-suite (entries) key))
          (fuzz (or fo mo (fx>= iters 0))))
@@ -419,33 +465,34 @@
       ((and single (null e)) (fail (cat "unknown suite: " key)))
       ((and single (member mode (list "--all" "--self-test"))) (fail "conflicting selectors"))
       ((and (not single) (equal mode "")) (fail "select --suite NAME or --all"))
+      ((and (fx> (cdr sl) 1) (not (equal mode ""))) (fail "--shard requires a run of one --suite"))
       ((and (member mode (list "--list" "--check-manifest")) (or fuzz (not (null args))))
        (fail "unexpected run options for inspection"))
       ((and (not single) (or fo (fx>= iters 0) (member "--only" args))) (fail "filter requires --suite"))
       ((equal mode "--self-test") (if fuzz (fail "unexpected fuzz flags") (self-test args)))
-      (t (run-selected (if (null e) (entries) (list e)) mode single args fo mo iters 0)))))
+      (t (run-selected (if (null e) (entries) (list e)) mode single args sl fo mo iters 0)))))
 
 ;; Consume flag/value pairs together so a missing argument cannot swallow a selector.
-(def- parse-args ((xs (list str)) (mode str) (key str) (acc (list str)) (fo bool) (mo bool) (iters i64))
+(def- parse-args ((xs (list str)) (mode str) (key str) (acc (list str)) (sl (pair i64 i64)) (fo bool) (mo bool) (iters i64))
     -> i64 (!io !fs !exec !actors !try)
-  (if (null xs) (dispatch mode key (reverse acc) fo mo iters)
+  (if (null xs) (dispatch mode key (reverse acc) sl fo mo iters)
     (let ((a (car xs)) (rest (cdr xs)))
       (cond
         ((member a (list "--all" "--list" "--check-manifest" "--self-test"))
-         (if (equal mode "") (parse-args rest a key acc fo mo iters) (fail "duplicate or conflicting modes")))
-        ((equal a "--fuzz-only") (parse-args rest mode key acc t mo iters))
-        ((equal a "--mutants-only") (parse-args rest mode key acc fo t iters))
-        ((member a (list "--json" "--quiet")) (parse-args rest mode key (cons a acc) fo mo iters))
+         (if (equal mode "") (parse-args rest a key acc sl fo mo iters) (fail "duplicate or conflicting modes")))
+        ((equal a "--fuzz-only") (parse-args rest mode key acc sl t mo iters))
+        ((equal a "--mutants-only") (parse-args rest mode key acc sl fo t iters))
+        ((member a (list "--json" "--quiet")) (parse-args rest mode key (cons a acc) sl fo mo iters))
         ((not (member a (list "--jobs" "--lean" "--only" "--suite" "--fuzz-iters"))) (fail (cat "unknown option: " a)))
         ((or (null rest) (equal (car rest) "") (s/starts-with (car rest) "-")) (fail (cat "missing value for " a)))
         ((equal a "--suite")
-         (if (equal key "") (parse-args (cdr rest) mode (car rest) acc fo mo iters) (fail "duplicate suite")))
+         (if (equal key "") (parse-args (cdr rest) mode (car rest) acc sl fo mo iters) (fail "duplicate suite")))
         ((and (equal a "--fuzz-iters") (fx>= iters 0)) (fail "duplicate --fuzz-iters"))
         ((equal a "--fuzz-iters")
          (let ((n (vm/parse-uint-token (car rest) 0)))
            (if (or (fx< n 0) (not (equal (str n) (car rest)))) (fail "invalid fuzz budget")
-             (parse-args (cdr rest) mode key acc fo mo n))))
-        (t (parse-args (cdr rest) mode key (cons (car rest) (cons a acc)) fo mo iters))))))
+             (parse-args (cdr rest) mode key acc sl fo mo n))))
+        (t (parse-args (cdr rest) mode key (cons (car rest) (cons a acc)) sl fo mo iters))))))
 
 ;; Script exit codes: zero for success, nonzero for invalid data, failed gates or survivors.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
@@ -454,5 +501,8 @@
       (progn
         (print "run-mutants.aln --suite NAME [--list | --check-manifest] | --all | --list | --check-manifest | --self-test")
         (print "  [--lean PATH] [--jobs N] [--only ID,...] [--json] [--quiet]")
-        (print "  [--mutants-only | --fuzz-only] [--fuzz-iters N]") 0)
-      (parse-args args "" "" nil nil nil -1))))
+        (print "  [--mutants-only | --fuzz-only] [--fuzz-iters N]")
+        (print "  [--shard K --shards N]  every N-th mutant from K, K < N; default from ALIEN_MUTANT_SHARD=K/N") 0)
+      (let ((cut (sp/parse-slice args (sh/getenv-or "ALIEN_MUTANT_SHARD" ""))))
+        (if (null cut) (fail "invalid --shard K --shards N or ALIEN_MUTANT_SHARD=K/N")
+          (parse-args (cdr cut) "" "" nil (car cut) nil nil -1))))))

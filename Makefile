@@ -5322,6 +5322,12 @@ air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-r
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air/air_m6_selfhost.aln
 
+# A mutant slice runs only a part of each suite that reads it, so `check` and `verify`, which stand for all of them, refuse it.
+# `:=` expands at once, so this stops before any prerequisite runs.
+ifneq ($(filter check verify,$(MAKECMDGOALS)),)
+MUTANT_SLICE_GUARD := $(if $(ALIEN_MUTANT_SHARD),$(error ALIEN_MUTANT_SHARD=$(ALIEN_MUTANT_SHARD) would skip mutants; unset it for check and verify, or run one verify-*-checked target))
+endif
+
 # Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
 # runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
 # lean/ir-verify logs, in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), the AlienDB
@@ -5430,8 +5436,10 @@ test-repo-template: build/alien-compiler build/alien build/alien-run build/alien
 
 # Fail-closed CI coverage gate: verifies workflow mirror parity, every Makefile test-* target is wired in CI or
 # hardware/subset allowlisted, and every tests/<domain>/ directory with .aln files is exercised by a test-* target.
+# Also checks that the Lean shard plan runs every `verify` prerequisite and mutant slice exactly once.
 check-ci-coverage: build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln --self-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln
 
 # Fast zero-Lean parallel extraction-drift gate covering 100% of mechanically extracted Lean files and scripts.

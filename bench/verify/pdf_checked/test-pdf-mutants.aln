@@ -31,6 +31,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import devtools.mod_path :as mp)
 (import sh :as sh)
+(import shard_plan :as sp)
 (import str :as s)
 (import pdf_checked :as pdf)
 
@@ -1369,12 +1370,12 @@
        (if (fx> fails 0) fails (run-batches base alien extractor lean roots proof idx jobs ms nil 0))))
     (t (run-batches base alien extractor lean roots proof idx jobs (cdr ms) (cons (car ms) batch) (fx+ n 1)))))
 
-;; Index and check the full catalog once before compiling isolated batches.
+;; Index and check the full catalog once before compiling the isolated batches of slice sl.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (pdf-mutants))
+                        (proof-file str) (jobs i64) (sl (pair i64 i64))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (sp/slice-items (pdf-mutants) (car sl) (cdr sl)))
          (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
+    (if (not (validate-mutant-catalog (pdf-mutants) thm-idx))
       1
       (sh/with-temp-dir "pdf-mutants"
         (lambda ((dir str))
@@ -1383,10 +1384,22 @@
               1
               (run-batches base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs ms nil 0))))))))
 
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only] [--shard K --shards N]`).
+;; ALIEN_MUTANT_SHARD=K/N sets the slice when the flags are absent. A slice picks mutants only.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
+  (let ((cut (sp/parse-slice (cdr (sys-argv)) (sh/getenv-or "ALIEN_MUTANT_SHARD" ""))))
+    (cond
+      ((null cut) (progn (print-err "[FAIL] pdf mutants: invalid --shard K --shards N or ALIEN_MUTANT_SHARD=K/N") 2))
+      ((fx> (cdr (car cut)) (expected-mutant-count)) (progn (print-err "[FAIL] pdf mutants: more shards than mutants") 2))
+      ((and (fx> (cdr (car cut)) 1) (has-flag? (cdr cut) "--fuzz-only"))
+       (progn (print-err "[FAIL] pdf mutants: cannot combine --fuzz-only and --shard") 2))
+      ((and (has-flag? (cdr cut) "--fuzz-only") (has-flag? (cdr cut) "--mutants-only"))
+       (progn (print-err "[FAIL] pdf mutants: conflicting --fuzz-only and --mutants-only") 2))
+      (t (run-cli (cdr cut) (car cut))))))
+
+;; Run the fuzzer, then the mutants of slice sl.
+(def- run-cli ((args (list str)) (sl (pair i64 i64))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((fuzz-only (has-flag? args "--fuzz-only"))
          (mutants-only (has-flag? args "--mutants-only"))
          (fuzz-iters (parse-fuzz-iters-arg args))
          (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
@@ -1406,7 +1419,7 @@
                        (find-manifest-roots (s/split-lines mraw) "PdfCheckedExtracted")
                        ""))
               (proof-file "bench/verify/pdf_checked/PdfCheckedProof.lean")
-              (ms (pdf-mutants)))
+              (ms (sp/slice-items (pdf-mutants) (car sl) (cdr sl))))
          (cond
            ((not (sh/exec-p alien)) (progn (print-err "[FAIL] pdf mutants: build/alien not found") 1))
            ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] pdf mutants: build/alien-lean not found") 1))
@@ -1415,12 +1428,16 @@
            ((not (fx= (at r-ver 0) 0))
             (progn (print-err (cat "[FAIL] pdf mutants: lean not usable: " (at r-ver 2))) 1))
            (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs sl)))
               (if (fx= fails 0)
                 (progn
                   (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production pdf mutants KILLED directly across "
+                              " target-pinned real-production pdf mutants KILLED directly"
+                              (if (fx= (cdr sl) 1) "" (cat " (shard " (str (car sl)) "/" (str (cdr sl)) " of " (str (expected-mutant-count)) ")"))
+                              " across "
                               (str (count-unique-targets ms (make-map) 0)) " public theorems on "
                               (s/trim (at r-ver 1))))
+                  (if (fx= (cdr sl) 1) nil
+                    (print (sp/slice-receipt "pdf" (car sl) (cdr sl) (length ms) (expected-mutant-count))))
                   0)
                 1)))))))))

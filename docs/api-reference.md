@@ -3744,7 +3744,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`shard_plan`:**
   - **File:** [`lib/audit_mods/shard_plan.aln`](../lib/audit_mods/shard_plan.aln)
   - **Capabilities (max):** `pure`
-  - **Key Exports & Role:** One ordered work list for a long script suite, cut into shards (`parse-shard`, `shard-items`, `plan-ok-p`, `run-shard-items`): a plan is accepted only when its shards do every pinned item exactly once.
+  - **Key Exports & Role:** One ordered work list for a long script suite, cut into shards (`parse-shard`, `shard-items`, `plan-ok-p`, `run-shard-items`): a plan is accepted only when its shards do every pinned item exactly once. `parse-slice` and `slice-items` cut any list into `--shard K --shards N` slices, `slice-receipt` is the line that a finished slice prints, and `pack` puts items on the least loaded shard.
 - **`devtools.prof`:**
   - **File:** [`lib/devtools/prof.aln`](../lib/devtools/prof.aln)
   - **Capabilities (max):** `pure` (`--caps none --strict-types`)

@@ -16,6 +16,56 @@
   (sp/run-shard-items "t" (plan) k n
     (lambda ((name str)) -> i64 (cond ((equal name broken) -1) ((equal name "b") 1) (t 0)))))
 
+;; The numbers from i up to n.
+(def- upto ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (upto (fx+ i 1) n))))
+
+;; How many of the n slices of xs from slice k on hold x.
+(def- holders ((x i64) (xs (list i64)) (k i64) (n i64)) -> i64
+  (if (fx>= k n) 0 (fx+ (if (null (member x (sp/slice-items xs k n))) 0 1) (holders x xs (fx+ k 1) n))))
+
+;; The summed length of the n slices of xs from slice k on.
+(def- slices-len ((xs (list i64)) (k i64) (n i64)) -> i64
+  (if (fx>= k n) 0 (fx+ (len (sp/slice-items xs k n)) (slices-len xs (fx+ k 1) n))))
+
+;; True when every element of todo is in exactly one of the n slices of xs.
+(def- each-once ((todo (list i64)) (xs (list i64)) (n i64)) -> bool
+  (or (null todo) (and (fx= (holders (car todo) xs 0 n) 1) (each-once (cdr todo) xs n))))
+
+;; Slices 1 to n of lists with up to m items hold every item once, in no more room than the list has.
+(def- slices-ok ((m i64) (n i64)) -> bool
+  (cond ((fx< m 0) t)
+        ((fx> n 9) (slices-ok (fx- m 1) 1))
+        (t (let ((xs (upto 0 m))) (and (each-once xs xs n) (fx= (slices-len xs 0 n) m) (slices-ok m (fx+ n 1)))))))
+
+;; What parse-slice returns for slice k of n and the other arguments.
+(def- sliced ((k i64) (n i64) (rest (list str))) -> (pair (pair i64 i64) (list str)) (cons (cons k n) rest))
+
+;; n numbers from 0 to 6 that follow x, with many ties.
+(def- noise ((x i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (let ((y (fxmod (fx+ (fx* x 1103) 12345) 65537))) (cons (fxmod y 7) (noise y (fx- n 1))))))
+
+;; The reference for sp/pack: the first shard with the lowest load by a scan over all of them, -1 without shards.
+(def- scan-lightest ((loads (list i64)) (i i64) (best i64) (low i64)) -> i64
+  (cond ((null loads) best)
+        ((or (fx< best 0) (fx< (car loads) low)) (scan-lightest (cdr loads) (fx+ i 1) i (car loads)))
+        (t (scan-lightest (cdr loads) (fx+ i 1) best low))))
+
+(def- add-at ((loads (list i64)) (k i64) (w i64)) -> (list i64)
+  (cond ((null loads) nil) ((fx= k 0) (cons (fx+ (car loads) w) (cdr loads))) (t (cons (car loads) (add-at (cdr loads) (fx- k 1) w)))))
+
+(def- scan-pack ((costs (list i64)) (loads (list i64)) (acc (list (pair str i64)))) -> (pair (list (pair str i64)) (list i64))
+  (if (null costs) (cons (reverse acc) loads)
+    (let ((k (scan-lightest loads 0 -1 0))) (scan-pack (cdr costs) (add-at loads k (car costs)) (cons (cons "x" k) acc)))))
+
+(def- named ((costs (list i64))) -> (list (pair str i64))
+  (if (null costs) nil (cons (cons "x" (car costs)) (named (cdr costs)))))
+
+;; True when sp/pack agrees with the reference for n shards and fewer, with 90 items each.
+(def- packs-ok ((n i64)) -> bool
+  (or (fx< n 0)
+      (let ((loads (noise n n)) (costs (noise (fx+ n 100) 90)))
+        (and (equal (sp/pack (named costs) loads) (scan-pack costs loads nil)) (packs-ok (fx- n 1))))))
+
 ;; The number i counts from, of the first check in xs that fails, or 0.
 (def- first-bad ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-bad (cdr xs) (fx+ i 1))) (t i)))
@@ -58,7 +108,45 @@
       (equal (run 0 3 "") (cons 0 "[SHARD] t 0/3 items=2"))
       (equal (run 0 1 "") (cons 0 "[SHARD] t 0/1 items=4"))
       (equal (run 0 1 "c") (cons 1 "[FAIL] t 0/1 stopped after 2 of 4 items"))
-      (equal (run 2 3 "d") (cons 1 "[FAIL] t 2/3 stopped after 0 of 1 items")))
+      (equal (run 2 3 "d") (cons 1 "[FAIL] t 2/3 stopped after 0 of 1 items"))
+      ;; Slices partition a list, and slice 0 of 1 is the list itself.
+      (equal (sp/slice-items (pinned) 0 1) (pinned))
+      (equal (sp/slice-items (pinned) 1 3) (list "b"))
+      (equal (sp/slice-items (pinned) 0 3) (list "a" "d"))
+      (slices-ok 23 1)
+      ;; Without flags or a variable everything runs. Flags win over the variable, and other arguments keep their order.
+      (equal (sp/parse-slice (list "--jobs" "4") "") (sliced 0 1 (list "--jobs" "4")))
+      (equal (sp/parse-slice (list "--a" "--shard" "2" "--b" "--shards" "12") "") (sliced 2 12 (list "--a" "--b")))
+      (equal (sp/parse-slice (list "--shards" "3" "--shard" "0") "1/2") (sliced 0 3 nil))
+      (equal (sp/parse-slice nil "3/4") (sliced 3 4 nil))
+      ;; Half a slice, a repeated flag, a missing value, a slice out of range and other spellings of a number are errors.
+      (null (sp/parse-slice (list "--shard" "0") ""))
+      (null (sp/parse-slice (list "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "0") "0/2"))
+      (null (sp/parse-slice (list "--shard" "0" "--shards") ""))
+      (null (sp/parse-slice (list "--shard" "0" "--shard" "1" "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "0" "--shards" "4" "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "4" "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "0" "--shards" "0") ""))
+      (null (sp/parse-slice (list "--shard" "-1" "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "01" "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "" "--shards" "4") ""))
+      (null (sp/parse-slice (list "--shard" "0" "--shards" "1000") ""))
+      (null (sp/parse-slice nil "4/4"))
+      (null (sp/parse-slice nil "/4"))
+      (null (sp/parse-slice nil "1/"))
+      (null (sp/parse-slice nil "1"))
+      (null (sp/parse-slice nil "1/2/3"))
+      (null (sp/parse-slice nil "1/4 "))
+      ;; Each item goes to the lightest shard, the first one on a tie, on top of the load the shard starts with.
+      (equal (sp/pack (list (cons "a" 5) (cons "b" 4) (cons "c" 3) (cons "d" 3)) (list 0 0 0))
+             (cons (list (cons "a" 0) (cons "b" 1) (cons "c" 2) (cons "d" 2)) (list 5 4 6)))
+      (equal (sp/pack (list (cons "a" 5) (cons "b" 4)) (list 9 0)) (cons (list (cons "a" 1) (cons "b" 1)) (list 9 9)))
+      (equal (sp/pack nil (list 1 2)) (cons nil (list 1 2)))
+      (equal (sp/pack (list (cons "a" 5)) nil) (cons (list (cons "a" -1)) nil))
+      ;; The heap picks the same shards as a scan over all of them, for 0 to 40 shards and loads with many ties.
+      (packs-ok 40)
+      (equal (sp/slice-receipt "elf" 1 3 65 196) "[MUTANT-SLICE] elf 1/3 killed 65 of 196"))
     1))
 
 ;; Entry point: SHARD_PLAN_OK, or which check failed.

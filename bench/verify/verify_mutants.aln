@@ -32,7 +32,7 @@
           check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
-          format-summary print-report discover-lean run-mutant-suite)
+          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite)
 
   ;; Single unique substring edit against a relative file ("" targets the suite source file).
   (struct MutantEdit (file str) (needle str) (repl str))
@@ -1810,21 +1810,32 @@
                      "elapsed_ms" (MutantOutcome-elapsed-ms o)) "detail" (sanitize-json-str (MutantOutcome-detail o))))
           (fx+ i 1)))))
 
-  ;; Encode SuiteReport as strict RFC 8259 JSON via lib/sjson (safe against non-UTF-8 subprocess output).
-  (def report->json ((rep SuiteReport)) -> str
+  ;; Fields of a SuiteReport for JSON (safe against non-UTF-8 subprocess output).
+  (def- report-map ((rep SuiteReport)) -> (map str any)
     (let ((outs (SuiteReport-outcomes rep)))
-      (j/encode (put (put (put (put (put (put (put (put (put (put (make-map)
+      (put (put (put (put (put (put (put (put (put (put (make-map)
         "suite" (sanitize-json-str (SuiteReport-name rep))) "lean_version" (sanitize-json-str (SuiteReport-lean-version rep)))
         "positive_control" (j/json-bool (SuiteReport-positive-ok rep))) "total" (SuiteReport-total rep))
         "killed" (SuiteReport-killed rep)) "survived" (SuiteReport-survived rep))
         "infra_errors" (SuiteReport-infra-errors rep)) "elapsed_ms" (SuiteReport-elapsed-ms rep))
-        "error" (sanitize-json-str (SuiteReport-error-msg rep))) "mutants" (outcomes->vec outs (vec-make (len outs) nil) 0)))))
+        "error" (sanitize-json-str (SuiteReport-error-msg rep))) "mutants" (outcomes->vec outs (vec-make (len outs) nil) 0))))
+
+  ;; Encode SuiteReport as strict RFC 8259 JSON via lib/sjson.
+  (def report->json ((rep SuiteReport)) -> str (j/encode (report-map rep)))
+
+  ;; The same JSON for slice k of n, so that a part of a suite never reads like the whole one, which is slice 0 of 1.
+  (def slice-report->json ((rep SuiteReport) (k i64) (n i64)) -> str
+    (j/encode (put (put (report-map rep) "shard" k) "shards" n)))
 
   ;; Format a concise one-line human summary for a SuiteReport.
   (def format-summary ((rep SuiteReport)) -> str
     (cat (if (suite-passed? rep) "[PASS]" "[FAIL]") " " (SuiteReport-name rep) ": killed=" (str (SuiteReport-killed rep))
          "/" (str (SuiteReport-total rep)) " survived=" (str (SuiteReport-survived rep))
          " infra_errors=" (str (SuiteReport-infra-errors rep)) " (" (str (SuiteReport-elapsed-ms rep)) " ms)"))
+
+  ;; The same line for slice k of n. The whole suite, slice 0 of 1, has no suffix.
+  (def slice-summary ((rep SuiteReport) (k i64) (n i64)) -> str
+    (cat (format-summary rep) (if (fx= n 1) "" (cat " shard=" (str k) "/" (str n)))))
 
   ;; Print per-mutant human diagnostics when not in JSON or quiet mode.
   (def- print-outcomes ((xs (list MutantOutcome))) -> i64 !io
@@ -1837,11 +1848,19 @@
 
   ;; Emit JSON or human summary report for rep and return its exit code (0 on pass, 1 on failure).
   (def print-report ((rep SuiteReport) (opts RunOpts)) -> i64 !io
-    (if (RunOpts-json-out opts) (progn (print (report->json rep)) (suite-exit-code rep))
+    (emit-report rep opts (report->json rep) (format-summary rep)))
+
+  ;; The same for slice k of n, which the JSON and the last line name.
+  (def print-slice-report ((rep SuiteReport) (opts RunOpts) (k i64) (n i64)) -> i64 !io
+    (emit-report rep opts (slice-report->json rep k n) (slice-summary rep k n)))
+
+  ;; Print the JSON alone, or the outcomes and then the summary line.
+  (def- emit-report ((rep SuiteReport) (opts RunOpts) (json str) (line str)) -> i64 !io
+    (if (RunOpts-json-out opts) (progn (print json) (suite-exit-code rep))
       (progn
         (cond ((not (SuiteReport-positive-ok rep)) (print-err (cat "[FAIL] " (SuiteReport-name rep) ": " (SuiteReport-error-msg rep))))
               ((not (RunOpts-quiet opts)) (print-outcomes (SuiteReport-outcomes rep))) (t 0))
-        (if (suite-passed? rep) (print (format-summary rep)) (print-err (format-summary rep)))
+        (if (suite-passed? rep) (print line) (print-err line))
         (suite-exit-code rep))))
 
   ;; Resolve a user-supplied or env executable path (bare names via PATH, relative via abs-path).

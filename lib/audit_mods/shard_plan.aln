@@ -3,7 +3,7 @@
 ;;; A suite names every work item once, in order, with the shard that owns it. The executor walks exactly the items of its
 ;;; shard, and the coverage check reads the same function, so a checked plan that isn't the running plan can't exist.
 (module shard_plan
-  (export parse-shard shard-items plan-ok-p run-shard-items)
+  (export parse-shard shard-items plan-ok-p run-shard-items parse-slice slice-items slice-receipt pack)
 
   ;; A work item and the shard that owns it.
   (type Item (pair str i64))
@@ -64,6 +64,99 @@
            (fx= (len all) (len pinned))
            (once-each-p pinned (counts all (map)))
            (bundles-ok-p plan bundles))))
+
+  ;; The value of text when it is a plain decimal below 1000 without leading zeros, or -1.
+  (def- small-number ((text str) (i i64) (acc i64)) -> i64
+    (let ((n (len text)))
+      (cond ((or (fx= n 0) (fx> n 3)) -1)
+            ((fx>= i n) (if (equal (str acc) text) acc -1))
+            ((and (fx>= (byte text i) 48) (fx<= (byte text i) 57))
+             (small-number text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48))))
+            (t -1))))
+
+  ;; Slice k of n as (k . n) when both are plain numbers and k < n, or nil.
+  (def- slice-of ((k str) (n str)) -> (? (pair i64 i64))
+    (let ((kn (small-number k 0 0)) (nn (small-number n 0 0)))
+      (if (and (fx>= kn 0) (fx< kn nn)) (cons kn nn) nil)))
+
+  ;; The slice that env names as "k/n", (0 . 1) for "", or nil.
+  (def- env-slice ((env str)) -> (? (pair i64 i64))
+    (let ((at-slash (string-find env "/" 0)))
+      (cond ((equal env "") (cons 0 1))
+            ((fx< at-slash 0) nil)
+            (t (slice-of (sub env 0 at-slash) (sub env (fx+ at-slash 1) (len env)))))))
+
+  ;; Walk args once, taking out each flag with its value. A repeated flag or a flag without a value is nil.
+  (def- take-slice ((args (list str)) (k str) (n str) (env str) (rest (list str))) -> (? (pair (pair i64 i64) (list str)))
+    (cond
+      ((null args)
+       (let ((sl (if (and (equal k "") (equal n "")) (env-slice env) (slice-of k n))))
+         (if (null sl) nil (cons sl (reverse rest)))))
+      ((not (member (car args) (list "--shard" "--shards"))) (take-slice (cdr args) k n env (cons (car args) rest)))
+      ((or (null (cdr args)) (equal (cadr args) "")) nil)
+      ((equal (car args) "--shard") (if (equal k "") (take-slice (cddr args) (cadr args) n env rest) nil))
+      ((equal n "") (take-slice (cddr args) k (cadr args) env rest))
+      (t nil)))
+
+  ;; Read `--shard k --shards n` out of args and return ((k . n) . other args). Without the flags, env ("k/n" or "")
+  ;; decides, and "" is the whole list (0 . 1). Anything incomplete or out of range is nil, never a quiet full or empty run.
+  (def parse-slice ((args (list str)) (env str)) -> (? (pair (pair i64 i64) (list str)))
+    (take-slice args "" "" env nil))
+
+  ;; Every n-th item from item k. Each index has one remainder mod n, so slices 0 to n-1 hold every item exactly once.
+  (def (slice-items a) ((xs (list a)) (k i64) (n i64)) -> (list a) (slice-walk xs k n 0 nil))
+  (def- (slice-walk a) ((xs (list a)) (k i64) (n i64) (i i64) (acc (list a))) -> (list a)
+    (cond ((null xs) (reverse acc))
+          ((fx= i k) (slice-walk (cdr xs) k n (if (fx= (fx+ i 1) n) 0 (fx+ i 1)) (cons (car xs) acc)))
+          (t (slice-walk (cdr xs) k n (if (fx= (fx+ i 1) n) 0 (fx+ i 1)) acc))))
+
+  ;; The line that a runner prints once it has killed every mutant of slice k of n: how many, and how many the whole suite has.
+  ;; A CI job that counts a slice as done only when it finds this line also fails a run that never got to the mutants.
+  (def slice-receipt ((suite str) (k i64) (n i64) (killed i64) (total i64)) -> str
+    (cat "[MUTANT-SLICE] " suite " " (str k) "/" (str n) " killed " (str killed) " of " (str total)))
+
+  ;; Shards as a min-heap by load, then by number: the root is the first shard with the lowest load.
+  (struct Heap (load i64) (shard i64) (left (? Heap)) (right (? Heap)))
+
+  ;; True when the root of h comes before a shard with this load and number.
+  (def- before-p ((h Heap) (load i64) (shard i64)) -> bool
+    (or (fx< (Heap-load h) load) (and (fx= (Heap-load h) load) (fx< (Heap-shard h) shard))))
+
+  ;; The heap of one shard and two heaps. The shard sinks below every root that comes before it.
+  (def- sink ((load i64) (shard i64) (l (? Heap)) (r (? Heap))) -> Heap
+    (cond
+      ((and (not (null l)) (before-p l load shard) (or (null r) (before-p l (Heap-load r) (Heap-shard r))))
+       (make-Heap (Heap-load l) (Heap-shard l) (sink load shard (Heap-left l) (Heap-right l)) r))
+      ((and (not (null r)) (before-p r load shard))
+       (make-Heap (Heap-load r) (Heap-shard r) l (sink load shard (Heap-left r) (Heap-right r))))
+      (t (make-Heap load shard l r))))
+
+  ;; The heap of shards i to i+n-1, whose loads come first in loads, and the loads after them. The halves differ by at most
+  ;; one shard, so the depth is log2 of n.
+  (def- heap-of ((loads (list i64)) (i i64) (n i64)) -> (pair (? Heap) (list i64))
+    (if (fx<= n 0) (cons nil loads)
+      (let* ((half (fx/ (fx- n 1) 2)) (l (heap-of loads i half)) (mid (cdr l))
+             (r (heap-of (cdr mid) (fx+ (fx+ i half) 1) (fx- (fx- n half) 1))))
+        (cons (sink (car mid) (fx+ i half) (car l) (car r)) (cdr r)))))
+
+  ;; Add the load of every shard in h to acc.
+  (def- heap-loads ((h (? Heap)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null h) acc (heap-loads (Heap-right h) (heap-loads (Heap-left h) (put acc (Heap-shard h) (Heap-load h))))))
+
+  ;; The loads of shards k to 0, in front of acc.
+  (def- loads-down ((m (map i64 i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx< k 0) acc (loads-down m (fx- k 1) (cons (get-or m k 0) acc))))
+
+  ;; Give each (name . cost) to the shard with the lowest load, the first one on a tie. The shards start at loads: (plan .
+  ;; final loads). Sort the items by falling cost first for longest-processing-time packing. The plan depends on nothing but
+  ;; the arguments. N items on S shards take O(N log S) steps.
+  (def pack ((items (list Item)) (loads (list i64))) -> (pair (list Item) (list i64))
+    (let ((n (len loads))) (pack-walk items (car (heap-of loads 0 n)) n nil)))
+  (def- pack-walk ((items (list Item)) (h (? Heap)) (n i64) (acc (list Item))) -> (pair (list Item) (list i64))
+    (cond ((null items) (cons (reverse acc) (loads-down (heap-loads h (map)) (fx- n 1) nil)))
+          ((null h) (pack-walk (cdr items) h n (cons (cons (car (car items)) -1) acc)))
+          (t (pack-walk (cdr items) (sink (fx+ (Heap-load h) (cdr (car items))) (Heap-shard h) (Heap-left h) (Heap-right h)) n
+                        (cons (cons (car (car items)) (Heap-shard h)) acc)))))
 
   ;; Run the items in order until one fails. `step` returns 0 for an item that ran, 1 for one it skipped, and anything else
   ;; for a failure it has reported. Returns the names of the finished items.

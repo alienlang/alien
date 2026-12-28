@@ -166,7 +166,7 @@ These scripting-focused modules are part of the broader **390+-module** opt-in `
 - **`shard_plan`:**
   - **File:** [`lib/audit_mods/shard_plan.aln`](audit_mods/shard_plan.aln)
   - **Capabilities (max across exports):** `pure` (`run-shard-items` has the effects of the step it is given)
-  - **Actual Exports & Role:** One ordered work list for a long script suite, cut into shards (`parse-shard` for `--shard k/n`, `shard-items`, `plan-ok-p` against a pinned list, and `run-shard-items`, which returns the completion record the directory runner checks)
+  - **Actual Exports & Role:** One ordered work list for a long script suite, cut into shards (`parse-shard` for `--shard k/n`, `shard-items`, `plan-ok-p` against a pinned list, and `run-shard-items`, which returns the completion record the directory runner checks); `parse-slice` and `slice-items` for `--shard K --shards N` slices of any list, and `slice-receipt`, the line that a finished slice prints; `pack`, which puts items given by falling cost on the least loaded shard
 - **`devtools.prof`:**
   - **File:** [`lib/devtools/prof.aln`](devtools/prof.aln)
   - **Capabilities (max across exports):** `pure` (`--caps none --strict-types`)

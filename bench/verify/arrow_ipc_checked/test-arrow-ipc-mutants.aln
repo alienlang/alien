@@ -35,6 +35,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import devtools.mod_path :as mp)
 (import sh :as sh)
+(import shard_plan :as sp)
 (import str :as s)
 (import arrow_ipc_checked :as ac)
 
@@ -1273,6 +1274,32 @@
 (def- arrow-mutants () -> (list (list str))
   (append (boundary-mutants) (append (arrow-mutants-a) (append (arrow-mutants-b) (append (arrow-mutants-c) (arrow-mutants-d))))))
 
+;; Expected number of mutants that must also fail at run time (22/22).
+(def- expected-runtime-count () -> i64 22)
+
+;; Mutants with a sixth field, the boundary case that must also fail at run time.
+(def- runtime-mutants ((ms (list (list str))) (acc (list (list str)))) -> (list (list str))
+  (cond ((null ms) (reverse acc))
+        ((fx= (len (car ms)) 6) (runtime-mutants (cdr ms) (cons (car ms) acc)))
+        (t (runtime-mutants (cdr ms) acc))))
+
+;; True when the sixth field picks exactly the mutants of want, in their order, so that none loses its runtime kill or gains one.
+(def- runtime-ok-p ((ms (list (list str))) (want (list (list str)))) -> bool
+  (and (fx= (length want) (expected-runtime-count)) (equal (runtime-mutants ms nil) want)))
+
+;; Row m without its last field.
+(def- drop-field ((m (list str))) -> (list str)
+  (if (null (cdr m)) nil (cons (car m) (drop-field (cdr m)))))
+
+;; Self-check of runtime-ok-p: a row that loses, gains, changes or repeats the field, or leaves the list with it, is refused.
+(def- runtime-rule-ok? () -> bool
+  (let* ((want (boundary-mutants)) (ms (arrow-mutants)) (m (car want)) (tail (cdr ms)) (cut (drop-field m)))
+    (and (runtime-ok-p ms want)
+         (not (runtime-ok-p (cons cut tail) want)) (not (runtime-ok-p (cons cut tail) (cons cut (cdr want))))
+         (not (runtime-ok-p (cons cut tail) (cdr want))) (not (runtime-ok-p (cons (append cut (list "x")) tail) want))
+         (not (runtime-ok-p (cons (append m (list "x")) tail) want)) (not (runtime-ok-p tail want))
+         (not (runtime-ok-p (append ms (list (append (car (arrow-mutants-a)) (list "x")))) want)))))
+
 ;; Return first duplicate mutant ID in catalog, or "" if all IDs are unique.
 (def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
   (if (null ms)
@@ -1307,7 +1334,7 @@
         thm
         (find-missing-target (cdr ms) thm-idx)))))
 
-;; Validate catalog size, target coverage, ID/needle uniqueness, and theorem existence before running Lean.
+;; Validate catalog size, target coverage, ID/needle uniqueness, theorem existence and runtime kills before running Lean.
 (def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
   (let ((cnt (length ms))
         (exp (expected-mutant-count))
@@ -1328,6 +1355,9 @@
        (progn (print-err (cat "[FAIL] arrow_ipc mutants: duplicate needle in mutant " dup-ndl)) nil))
       ((fx> (len miss) 0)
        (progn (print-err (cat "[FAIL] arrow_ipc mutants: target theorem not public in proof file: " miss)) nil))
+      ((not (runtime-ok-p ms (boundary-mutants)))
+       (progn (print-err (cat "[FAIL] arrow_ipc mutants: the mutants with a boundary case are not the "
+                              (str (expected-runtime-count)) " boundary mutants")) nil))
       (t t))))
 
 ;; ============================================================================
@@ -1564,14 +1594,15 @@
         (fx+ bf (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx
                                    jobs bsize done1 total (drop-n rem-ms bsize)))))))
 
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+;; Execute all 4 parallel mutant phases for slice sl inside a temp workspace and return total failures.
+;; The catalog check and the positive control always cover the whole suite. The runtime kills are split like the mutants.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (arrow-mutants))
+                        (proof-file str) (jobs i64) (sl (pair i64 i64))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (sp/slice-items (arrow-mutants) (car sl) (cdr sl)))
          (n-ms (length ms))
          (bsize (if (fx< jobs 12) (fx* jobs 2) jobs))
          (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
+    (if (not (validate-mutant-catalog (arrow-mutants) thm-idx))
       1
       (sh/with-temp-dir "arrow-ipc-mutants"
         (lambda ((dir str))
@@ -1579,7 +1610,7 @@
             (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
               1
               (let* ((prep (prep-all-mutants dir ms))
-                     (failures (if (fx> prep 0) prep (check-runtime-kills dir alien (boundary-mutants)))))
+                     (failures (if (fx> prep 0) prep (check-runtime-kills dir alien (runtime-mutants ms nil)))))
                 (if (fx> failures 0)
                   failures
                   (let ((f-exp (run-rc0-batches 0 "phase 1/4 expand" dir base-dir alien alien-lean lean-bin roots proof-file
@@ -1597,10 +1628,22 @@
                               (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx
                                                  jobs bsize 0 n-ms ms))))))))))))))))
 
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only] [--shard K --shards N]`).
+;; ALIEN_MUTANT_SHARD=K/N sets the slice when the flags are absent. A slice picks mutants only.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
+  (let ((cut (sp/parse-slice (cdr (sys-argv)) (sh/getenv-or "ALIEN_MUTANT_SHARD" ""))))
+    (cond
+      ((null cut) (progn (print-err "[FAIL] arrow_ipc mutants: invalid --shard K --shards N or ALIEN_MUTANT_SHARD=K/N") 2))
+      ((fx> (cdr (car cut)) (expected-mutant-count)) (progn (print-err "[FAIL] arrow_ipc mutants: more shards than mutants") 2))
+      ((and (fx> (cdr (car cut)) 1) (has-flag? (cdr cut) "--fuzz-only"))
+       (progn (print-err "[FAIL] arrow_ipc mutants: cannot combine --fuzz-only and --shard") 2))
+      ((and (has-flag? (cdr cut) "--fuzz-only") (has-flag? (cdr cut) "--mutants-only"))
+       (progn (print-err "[FAIL] arrow_ipc mutants: conflicting --fuzz-only and --mutants-only") 2))
+      (t (run-cli (cdr cut) (car cut))))))
+
+;; Run the fuzzers, then the mutants of slice sl.
+(def- run-cli ((args (list str)) (sl (pair i64 i64))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((fuzz-only (has-flag? args "--fuzz-only"))
          (mutants-only (has-flag? args "--mutants-only"))
          (fuzz-iters (parse-fuzz-iters-arg args))
          (fuzz-rc (if mutants-only 0
@@ -1611,6 +1654,7 @@
                         (progn (print-err (cat "[FAIL] PyArrow seed mutations: " (at r 1) (at r 2))) 1))))))
     (cond
       ((not (classifier-ok?)) (progn (print-err "[FAIL] Lean classifier self-check") 1))
+      ((not (runtime-rule-ok?)) (progn (print-err "[FAIL] arrow_ipc mutants: runtime kill self-check") 1))
       ((not (fx= fuzz-rc 0)) fuzz-rc)
       (fuzz-only 0)
       (else
@@ -1626,7 +1670,7 @@
                        (find-manifest-roots (s/split-lines mraw) "ArrowIpcCheckedExtracted")
                        ""))
               (proof-file "bench/verify/arrow_ipc_checked/ArrowIpcCheckedProof.lean")
-              (ms (arrow-mutants)))
+              (ms (sp/slice-items (arrow-mutants) (car sl) (cdr sl))))
          (cond
            ((not (sh/exec-p alien)) (progn (print-err "[FAIL] arrow_ipc mutants: build/alien not found") 1))
            ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] arrow_ipc mutants: build/alien-lean not found") 1))
@@ -1635,12 +1679,16 @@
            ((not (fx= (at r-ver 0) 0))
             (progn (print-err (cat "[FAIL] arrow_ipc mutants: lean not usable: " (at r-ver 2))) 1))
            (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs sl)))
               (if (fx= fails 0)
                 (progn
                   (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production arrow_ipc mutants KILLED across "
+                              " target-pinned real-production arrow_ipc mutants KILLED"
+                              (if (fx= (cdr sl) 1) "" (cat " (shard " (str (car sl)) "/" (str (cdr sl)) " of " (str (expected-mutant-count)) ")"))
+                              " across "
                               (str (count-unique-targets ms (make-map) 0)) " public theorems on "
                               (s/trim (at r-ver 1))))
+                  (if (fx= (cdr sl) 1) nil
+                    (print (sp/slice-receipt "arrow-ipc" (car sl) (cdr sl) (length ms) (expected-mutant-count))))
                   0)
                 1)))))))))
