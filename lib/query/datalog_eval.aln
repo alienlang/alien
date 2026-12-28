@@ -304,64 +304,6 @@
                     (ast/dlstratum-recursive st) rset pmap tab ireg nil nil nil)))
         (compile-all-strata strata (fx+ i 1) n rules pmap tab (cdr cpr) (cons (car cpr) acc)))))
 
-  ;; Remaps one index ID through rm, returning ix if absent.
-  (defmacro remap-ix (rm ix)
-    `(let* ((ri--ix ,ix) (ri--v (map-get ,rm ri--ix))) (if (null ri--v) ri--ix ri--v)))
-
-  ;; Remaps index IDs inside a JoinStep vector without generating struct-with updaters.
-  (def- remap-steps ((steps (vec JoinStep)) (i i64) (n i64) (rm (map i64 i64))
-                     (dst (!vec JoinStep))) -> (vec JoinStep)
-    (if (fx>= i n)
-      dst
-      (let* ((s (vec-ref steps i)) (ix (joinstep-idx-id s))
-             (ns (if (fx>= ix 0)
-                   (make-joinstep (joinstep-pred-id s) (joinstep-arity s) (joinstep-mode s) (remap-ix rm ix)
-                     (joinstep-key-cols s) (joinstep-key-srcs s) (joinstep-chk-cols s) (joinstep-chk-srcs s)
-                     (joinstep-bind-cols s) (joinstep-bind-vars s) (joinstep-conds s) (joinstep-negs s))
-                   s)))
-        (remap-steps steps (fx+ i 1) n rm (vec-set dst i ns)))))
-
-  ;; Remaps index IDs inside a DeltaPlan vector in a single struct allocation per plan.
-  (def- remap-plans ((plans (vec DeltaPlan)) (i i64) (n i64) (rm (map i64 i64))
-                     (dst (!vec DeltaPlan))) -> (vec DeltaPlan)
-    (if (fx>= i n)
-      dst
-      (let* ((pl (vec-ref plans i))
-             (st (deltaplan-steps pl))
-             (sn (vec-len st))
-             (nst (if (fx= sn 0) st (remap-steps st 0 sn rm (vec-make sn (vec-ref st 0)))))
-             (fb2 (deltaplan-fast2 pl))
-             (nfb2 (if (null fb2) nil
-                     (make-fastbin2 (fastbin2-p0 fb2) (fastbin2-mode0 fb2) (fastbin2-p1 fb2) (fastbin2-mode1 fb2)
-                       (remap-ix rm (fastbin2-idx1 fb2)) (fastbin2-kcol0 fb2) (fastbin2-kcol1 fb2)
-                       (fastbin2-hpred fb2) (fastbin2-hsrc0 fb2) (fastbin2-hsrc1 fb2))))
-             (fb3 (deltaplan-fast3 pl))
-             (nfb3 (if (null fb3) nil
-                     (make-fastbin3 (fastbin3-p0 fb3) (fastbin3-mode0 fb3) (fastbin3-p1 fb3) (fastbin3-mode1 fb3)
-                       (remap-ix rm (fastbin3-idx1 fb3)) (fastbin3-ksrc1 fb3) (fastbin3-kcol1 fb3)
-                       (fastbin3-p2 fb3) (fastbin3-mode2 fb3) (remap-ix rm (fastbin3-idx2 fb3))
-                       (fastbin3-ksrc2 fb3) (fastbin3-kcol2 fb3)
-                       (fastbin3-hpred fb3) (fastbin3-hsrc0 fb3) (fastbin3-hsrc1 fb3))))
-             (npl (make-deltaplan (deltaplan-head-pred pl) (deltaplan-head-srcs pl) nst
-                    (deltaplan-init-conds pl) (deltaplan-init-negs pl) nfb2 nfb3)))
-        (remap-plans plans (fx+ i 1) n rm (vec-set dst i npl)))))
-
-  ;; Remaps index IDs inside all CompiledStrata in a single struct allocation per stratum.
-  (def- remap-strata ((cs (vec CompiledStratum)) (i i64) (n i64) (rm (map i64 i64))
-                      (dst (!vec CompiledStratum))) -> (vec CompiledStratum)
-    (if (fx>= i n)
-      dst
-      (let* ((s (vec-ref cs i))
-             (bp (compiledstratum-base-plans s))
-             (dp (compiledstratum-delta-plans s))
-             (bn (vec-len bp))
-             (dn (vec-len dp))
-             (nbp (if (fx= bn 0) bp (remap-plans bp 0 bn rm (vec-make bn (vec-ref bp 0)))))
-             (ndp (if (fx= dn 0) dp (remap-plans dp 0 dn rm (vec-make dn (vec-ref dp 0)))))
-             (ns (make-compiledstratum (compiledstratum-preds s) (compiledstratum-recursive s)
-                   nbp ndp (compiledstratum-agg-rules s))))
-        (remap-strata cs (fx+ i 1) n rm (vec-set dst i ns)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Runtime join execution kernels (Bitmatrix Row-OR / Batched-BA / Sparse-BM / Compact-HT)
   ;; ---------------------------------------------------------------------------
@@ -1580,20 +1522,12 @@
                 (rules (ast/dlplan-rules plan))
                 (strata (ast/dlplan-strata plan))
                 (facts (ast/dlplan-facts plan))
-                (np (vec-len preds))
                 (nvals (ast/dlinterner-count tab))
                 (cpr (compile-all-strata strata 0 (vec-len strata) rules pmap tab
                        (make-idxreg (map) nil 0) nil))
-                (raw-cs (car cpr))
-                (ireg (cdr cpr))
-                (gpr (agg/group-idx-specs (reverse (idxreg-specs ireg)) np))
-                (grouped-specs (car gpr))
-                (rm (cdr gpr))
-                (rcn (vec-len raw-cs))
-                (cstrata (if (or (fx= rcn 0) (fx= (vec-len grouped-specs) 0))
-                           raw-cs
-                           (remap-strata raw-cs 0 rcn rm (vec-make rcn (vec-ref raw-cs 0)))))
-                ((m0a !i32-vec) (ar/arena-init-atoms (ar/arena-new preds grouped-specs vlim) nvals))
+                (cstrata (car cpr))
+                (specs (apply vec (reverse (idxreg-specs (cdr cpr)))))
+                ((m0a !i32-vec) (ar/arena-init-atoms (ar/arena-new preds specs vlim) nvals))
                 ((m0 !i32-vec) (agg/mark-dedup-preds m0a rules pmap))
                 ((m1 !i32-vec) (load-facts-presized m0 facts 0 (vec-len facts)))
                 ((m2 !i32-vec) (ar/sync-all-preds m1))
@@ -1634,10 +1568,8 @@
 
   ;; Returns the DlRel for pred in db, or None if pred does not exist.
   (def dl-query-rel ((db ast/DlDb) (pred str)) -> (r/Option ast/DlRel)
-    (let ((pmap (ast/dldb-pred-map db)))
-      (if (has pmap pred)
-        (r/Some (vec-ref (ast/dldb-rels db) (get pmap pred)))
-        (r/None))))
+    (let ((pid (map-get (ast/dldb-pred-map db) pred)))
+      (if (null pid) (r/None) (r/Some (vec-ref (ast/dldb-rels db) pid)))))
 
   ;; Returns the number of tuples in predicate pred (0 if absent).
   (def dl-rel-count ((db ast/DlDb) (pred str)) -> i64
@@ -1660,4 +1592,4 @@
          (if (not (fx= ar (vec-len pat)))
            (r/Err (cat "datalog: query arity mismatch for " pred
                        " (expected " (str ar) ", got " (str (vec-len pat)) ")"))
-           (r/Ok (agg/filter-query-rows (ast/dl-rel-sorted-rows db rel) pat ar nil))))))))
+           (r/Ok (ast/dl-rel-matching-rows db rel pat))))))))

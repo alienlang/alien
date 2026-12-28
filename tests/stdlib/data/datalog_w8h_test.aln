@@ -770,6 +770,204 @@
   (if (fx>= i n) (strbuf-to-str sb)
     (many-long (fx+ i 1) n (strbuf-push-str! sb (cat (if (fx= i 0) "" ", ") "w(V" (str i) ", _)")))))
 
+;; ---------------------------------------------------------------------------
+;; Row order, query filter, aggregate join index and index registry
+;; ---------------------------------------------------------------------------
+
+;; Advances a 31-bit LCG.
+(def- lcg31 ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; One random value of kind k: 0 small ints, 1 61-bit ints, 2 namespaced texts, 3 deep prefixes, 4 a mix with
+;; integers beyond 61 bits, NUL bytes and empty texts.
+(def- rand-val ((k i64) (s i64)) -> dl/DlVal
+  (let ((x (fxshr s 8)))
+    (cond
+      ((fx= k 0) (dl/dl-int (fx- (fxmod x 300) 20)))
+      ((fx= k 1) (dl/dl-int (fx* (fx- (fxand x 1048575) 524288) 2199023255552)))
+      ((fx= k 2) (dl/dl-str (cat (if (fx= (fxand x 1) 0) "https://a.example/" "http://b.example/") (str (fxmod x 5000)))))
+      ((fx= k 3) (dl/dl-sym (cat (mk-b 97 (fxmod x 90)) (if (fx= (fxand x 1024) 0) "" "b"))))
+      ((fx< (fxmod x 9) 4) (rand-val (fxmod x 9) (fxxor s 77824)))
+      (t (vec-ref (vec (dl/dl-int 1152921504606846976) (dl/dl-int -1152921504606846977) (dl/dl-int 123456789012345678901234567890)
+                       (dl/dl-int 1152921504606846975) (dl/dl-int -1152921504606846976) (dl/dl-str "") (dl/dl-sym "")
+                       (dl/dl-str "a") (dl/dl-str (cat "a" (mk-b 0 1))) (dl/dl-str (cat "a" (mk-b 0 6))) (dl/dl-sym "a") (dl/dl-str (mk-b 255 1)))
+           (fxmod (fxshr x 5) 12))))))
+
+;; Appends n random values of kind k to p.
+(def- rand-vals ((k i64) (s i64) (n i64) (p (pvec dl/DlVal))) -> (pvec dl/DlVal)
+  (if (fx<= n 0) p (rand-vals k (lcg31 s) (fx- n 1) (pvec-push p (rand-val k s)))))
+
+;; Fills v[i..n) with random atom IDs below m.
+(def- rand-ids ((v !i32-vec) (i i64) (n i64) (m i64) (s i64)) -> i32-vec
+  (if (fx>= i n) v (rand-ids (i32-vec-set v i (fxmod (fxshr s 6) m)) (fx+ i 1) n m (lcg31 s))))
+
+;; A one-relation database of n random rows of width ar over m atoms of kind k. Values and rows may repeat.
+(def- rand-db ((k i64) (ar i64) (n i64) (m i64) (s i64)) -> dl/DlDb
+  (ast/make-dldb (ast/make-dlinterner (map) (map) (map) (rand-vals k s m (pvec-empty)) m)
+    (vec (ast/make-dlpredmeta 0 "p" ar)) (map "p" 0)
+    (vec (ast/make-dlrel "p" ar n (rand-ids (i32-vec-make (fx* n ar) 0) 0 (fx* n ar) m (lcg31 (fx+ s 5)))))
+    0 0 n))
+
+;; Decodes cells i-1..lo of the row that starts at lo.
+(def- slow-row ((db dl/DlDb) (t i32-vec) (lo i64) (i i64) (acc (list dl/DlVal))) -> (vec dl/DlVal)
+  (if (fx<= i lo) (apply vec acc)
+    (slow-row db t lo (fx- i 1) (cons (pvec-ref (ast/dlinterner-vals (dl/dl-db-interner db)) (i32-vec-ref t (fx- i 1))) acc))))
+
+;; Decodes rows i-1..0 in storage order.
+(def- slow-rows ((db dl/DlDb) (t i32-vec) (ar i64) (i i64) (acc (list (vec dl/DlVal)))) -> (list (vec dl/DlVal))
+  (if (fx<= i 0) acc (slow-rows db t ar (fx- i 1) (cons (slow-row db t (fx* ar (fx- i 1)) (fx* ar i) nil) acc))))
+
+;; Keeps the rows whose column c equals v, or column c equals column d if d >= 0.
+(def- keep-rows ((rows (list (vec dl/DlVal))) (c i64) (d i64) (v dl/DlVal) (acc (list (vec dl/DlVal)))) -> (list (vec dl/DlVal))
+  (if (null rows) (reverse acc)
+    (let ((w (car rows)))
+      (keep-rows (cdr rows) c d v (if (dl/dl-val-eq (vec-ref w c) (if (fx< d 0) v (vec-ref w d))) (cons w acc) acc)))))
+
+;; Rows of p matching pat, or nil on Err.
+(def- q-rows ((db dl/DlDb) (pat (list dl/DlTerm))) -> (list (vec dl/DlVal))
+  (match (dl/dl-query-list db "p" pat) ((r/Ok x) x) ((r/Err _) nil)))
+
+;; Text of rows as dl-format-db prints relation p.
+(def- sorted-text ((rows (list (vec dl/DlVal))) (sb !strbuf)) -> str
+  (if (null rows) (strbuf-to-str sb)
+    (sorted-text (cdr rows) (strbuf-push-str! sb (cat "p(" (cells-text (car rows) 0 "") ").\n")))))
+
+;; Comma-separated cells i.. of row w.
+(def- cells-text ((w (vec dl/DlVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (vec-len w)) acc
+    (cells-text w (fx+ i 1) (cat acc (if (fx= i 0) "" ", ") (dl/dl-format-val (vec-ref w i))))))
+
+;; Compares sorted rows, text and queries of a random database with a mergesort of the decoded rows.
+(def- order-ok? ((k i64) (ar i64) (n i64) (m i64) (s i64)) -> bool
+  (let* ((db (rand-db k ar n m s))
+         (rel (vec-ref (dl/dl-db-rels db) 0))
+         (want (ast/dl-sort-tuples (slow-rows db (ast/dlrel-tuples rel) ar n nil) ar))
+         (v (pvec-ref (ast/dlinterner-vals (dl/dl-db-interner db)) (fxmod s m)))
+         (x (dl/dl-var "X")) (w (dl/dl-var "_")) (c (dl/dl-const v)))
+    (and (equal (dl/dl-rel-tuples db "p") want)
+         (equal (dl/dl-format-db db) (sorted-text want (strbuf-new 64)))
+         (cond
+           ((fx= ar 1) (equal (q-rows db (list c)) (keep-rows want 0 -1 v nil)))
+           ((fx= ar 2) (and (equal (q-rows db (list w w)) want) (equal (q-rows db (list w c)) (keep-rows want 1 -1 v nil))
+                            (equal (q-rows db (list x x)) (keep-rows want 0 1 v nil))))
+           ((fx= ar 3) (and (equal (q-rows db (list x c x)) (keep-rows (keep-rows want 1 -1 v nil) 0 2 v nil))
+                            (equal (q-rows db (list w x x)) (keep-rows want 1 2 v nil))))
+           (t t)))))
+
+;; Checks order-ok? for every kind and width on row count n, with few, about n and many more atoms than rows.
+(def- orders-ok? ((i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i 60) t)
+    ((order-ok? (fxmod i 5) (fxmod i 4) n (fx+ 1 (vec-ref (vec 6 n (fx+ 40 (fx* n 10))) (fx/ i 20))) (fx+ (fx* i 7919) n)) (orders-ok? (fx+ i 1) n))
+    (t nil)))
+
+;; Appends m facts nm(a, b) with a and b below n.
+(def- rand-facts ((sb !strbuf) (nm str) (i i64) (m i64) (n i64) (s i64)) -> !strbuf
+  (if (fx>= i m) sb
+    (let ((s1 (lcg31 s)))
+      (rand-facts (strbuf-push-str! sb (cat nm "(" (str (fxmod (fxshr s 7) n)) ", " (str (fxmod (fxshr s1 7) n)) ").\n"))
+        nm (fx+ i 1) m n (lcg31 s1)))))
+
+;; Facts e (m rows) and f (m2 rows) over n atoms, followed by rules.
+(def- ef-src ((m i64) (m2 i64) (n i64) (rules str)) -> str
+  (strbuf-to-str (strbuf-push-str! (rand-facts (rand-facts (strbuf-new 4096) "e" 0 m n 11) "f" 0 m2 n 23) rules)))
+
+;; Facts e(i, i), f(i, i), g(i, i, i), g(i, i, i+1) and g(i, i+1, i) modulo n for i below n, followed by rules.
+(def- diag-src ((sb !strbuf) (i i64) (n i64) (rules str)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb rules))
+    (let* ((a (str i)) (b (str (fxmod (fx+ i 1) n))) (aa (cat a ", " a)))
+      (diag-src (strbuf-push-str! sb (cat "e(" aa "). f(" aa "). g(" aa ", " a "). g(" aa ", " b "). g(" a ", " b ", " a ").\n"))
+        (fx+ i 1) n rules))))
+
+;; Whether `c(X, count(Z)) :- e(X, Y), <lit>.` over diag-src counts k (n if k < 0) for every X, for each n up to 30.
+(def- diag-ok? ((lit str) (n i64) (k i64)) -> bool
+  (cond
+    ((fx> n 30) t)
+    ((equal (c-rows (diag-src (strbuf-new 1024) 0 n (cat "c(X, count(Z)) :- e(X, Y), " lit ".\n"))) (same-counts (fx- n 1) (if (fx< k 0) n k) nil))
+     (diag-ok? lit (fx+ n 1) k))
+    (t nil)))
+
+;; Rows (0, k) to (i, k).
+(def- same-counts ((i i64) (k i64) (acc (list (vec dl/DlVal)))) -> (list (vec dl/DlVal))
+  (if (fx< i 0) acc (same-counts (fx- i 1) k (cons (vec (dl/dl-int i) (dl/dl-int k)) acc))))
+
+;; Appends m facts g(a, b, c) with a, b and c below n.
+(def- rand-facts3 ((sb !strbuf) (i i64) (m i64) (n i64) (s i64)) -> !strbuf
+  (if (fx>= i m) sb
+    (rand-facts3 (strbuf-push-str! sb (cat "g(" (str (fxmod (fxshr s 7) n)) ", " (str (fxmod (fxshr s 13) n)) ", " (str (fxmod (fxshr s 19) n)) ").\n"))
+      (fx+ i 1) m n (lcg31 s))))
+
+;; Aggregates over e and g whose innermost literal is g(a, b, c) for argument pattern i of 125 (each of X, Y, Z, W and 3
+;; in every place), on random facts. Compares with a rule j that lists the bindings first. Appends c-text to sb.
+(def- patterns-text ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 125) (strbuf-to-str sb)
+    (let* ((ts (vec "X" "Y" "Z" "W" "3"))
+           (a (fxmod i 5)) (b (fxmod (fx/ i 5) 5)) (c (fx/ i 25)) (three (fx= (fxmod i 2) 1))
+           (vs (cat "X, Y" (if (or (fx= a 2) (fx= b 2) (fx= c 2)) ", Z" "") (if (or three (fx= a 3) (fx= b 3) (fx= c 3)) ", W" "")))
+           (key (vec-ref ts (if (fx< b 4) b 0))) (av (vec-ref ts (if (fx< a 4) a 1)))
+           (head (cat "c(" key ", count(" av "), sum(" av "), max(X)) :- "))
+           (body (cat (if three "e(X, Y), e(Y, W), g(" "e(X, Y), g(") (vec-ref ts a) ", " (vec-ref ts b) ", " (vec-ref ts c) ")"))
+           (n (fx+ 5 (fxmod i 4)))
+           (facts (strbuf-to-str (rand-facts3 (rand-facts (strbuf-new 2048) "e" 0 24 n (fx+ i 11)) 0 60 n (lcg31 (fx+ i 77)))))
+           (one (cat facts head body ".\n")))
+      (if (equal (c-rows one) (c-rows (cat facts "j(" vs ") :- " body ". " head "j(" vs ").\n")))
+        (patterns-text (fx+ i 1) (strbuf-push-str! sb (cat (c-text one 1000000) "\n")))
+        (cat "differs: " head body)))))
+
+;; Evaluates src with at most steps join steps: the error, or steps, atom count and a digest of the atom IDs in c's rows
+;; in storage order.
+(def- c-text ((src str) (steps i64)) -> str
+  (match (dl/dl-eval-src-limits src (dl/dataloglimits-with-max-join-steps (dl/default-datalog-limits) steps))
+    ((r/Err e) e)
+    ((r/Ok db)
+     (cat (str (dl/dl-db-join-steps db)) " " (str (ast/dlinterner-count (dl/dl-db-interner db))) " "
+       (match (dl/dl-query-rel db "c")
+         ((r/None) "")
+         ((r/Some rel) (sub (ast/dl-bytes-hex (sha256 (strbuf-to-str (ids-text (ast/dlrel-tuples rel) 0 (strbuf-new 256))))) 0 16)))))))
+
+;; Sorted rows of c after evaluating src.
+(def- c-rows ((src str)) -> (list (vec dl/DlVal))
+  (match (dl/dl-eval-src src) ((r/Err _) nil) ((r/Ok db) (dl/dl-rel-tuples db "c"))))
+
+;; Tests relation order and queries against the row mergesort, and the aggregate join index: same rows, row order, step
+;; count, budget boundary and first error as scanning every row (expected texts come from the scanning evaluator).
+(def- t-order-and-join-index ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((agg "c(X, count(Z), sum(Z)) :- e(X, Y), f(Y, Z).\n")
+         (two "j(X, Y, Z) :- e(X, Y), f(Y, Z). c(X, count(Z), sum(Z)) :- j(X, Y, Z).\n"))
+    (->> tl
+      (ck "row order of 0, 1, 2, 3, 24, 25 and 80 rows"
+        (and (orders-ok? 0 0) (orders-ok? 0 1) (orders-ok? 0 2) (orders-ok? 0 3) (orders-ok? 0 24) (orders-ok? 0 25) (orders-ok? 0 80)))
+      (ck "row order of 4095 to 4200 rows"
+        (and (order-ok? 0 2 4095 300 3) (order-ok? 1 1 4096 4096 4) (order-ok? 4 2 4100 700 5) (order-ok? 2 1 4200 4200 6)))
+      (ck "aggregate join equals two-step evaluation"
+        (and (equal (c-rows (ef-src 200 150 40 agg)) (c-rows (ef-src 200 150 40 two)))
+             (equal (c-rows (ef-src 60 300 400 agg)) (c-rows (ef-src 60 300 400 two)))
+             (not (null (c-rows (ef-src 60 300 400 agg))))))
+      (ck "aggregate join steps, atoms and row order" (equal (c-text (ef-src 200 150 40 agg) 1000000) "27050 79 69ea965016771a83"))
+      (ck "aggregate join with two bound columns"
+        (equal (c-text (ef-src 300 300 12 "c(X, max(Y), count(Y)) :- e(X, Y), f(Y, X).\n") 1000000) "15636 12 6b1882a6e1b4afd4"))
+      (ck "aggregate join over three literals"
+        (equal (c-text (ef-src 60 60 25 "c(X, count(W)) :- e(X, Y), f(Y, Z), e(W, Z), X != W, !f(X, W).\n") 1000000) "10624 26 ecbc70ecccf2bc42"))
+      (ck "aggregate join over computed counts"
+        (equal (c-text (ef-src 200 200 60 "h(X, count(Y)) :- e(X, Y). g(X, count(Y)) :- f(X, Y). c(N, count(X), sum(Y)) :- h(X, N), g(Y, N).\n") 1000000) "3816 70 9d0deeba009c843b"))
+      (ck "aggregate join step budget boundary"
+        (and (equal (c-text (ef-src 200 150 40 agg) 27050) "27050 79 69ea965016771a83")
+             (equal (c-text (ef-src 200 150 40 agg) 27049) "datalog: max-join-steps exceeded")
+             (equal (c-text (ef-src 200 150 40 agg) 20000) "datalog: max-join-steps exceeded")))
+      (ck "aggregate join first error"
+        (and (equal (c-text (cat (ef-src 200 150 40 "f(39, a).\n") agg) 20000) "datalog: sum requires integer values")
+             (equal (c-text (cat "f(39, a).\n" (ef-src 200 150 40 agg)) 5441) "datalog: sum requires integer values")
+             (equal (c-text (cat "f(39, a).\n" (ef-src 200 150 40 agg)) 5440) "datalog: max-join-steps exceeded")))
+      (ck "aggregate join with a new variable repeated in the innermost literal"
+        (and (diag-ok? "f(Z, Z)" 2 -1) (diag-ok? "g(Z, Z, Y)" 2 2) (diag-ok? "g(Z, Z, X)" 2 2)))
+      (ck "aggregate join for every argument pattern of the innermost literal"
+        (equal (sub (ast/dl-bytes-hex (sha256 (patterns-text 0 (strbuf-new 8192)))) 0 16) "9e2c43c62de54f70"))
+      (ck "aggregate join grouped by a variable of the innermost literal"
+        (equal (c-text (ef-src 200 150 40 "c(Z, count(X)) :- e(X, Y), f(Y, Z).\n") 1000000) "27048 40 a8605635eece46e9"))
+      (ck "interleaved join indexes"
+        (equal (c-text (ef-src 90 90 30 (cat "p(X, Z) :- e(X, Y), f(Y, Z). q(X, Z) :- f(X, Y), e(Z, Y). p(X, Z) :- p(X, Y), q(Y, Z). "
+                                          "q(X, Z) :- q(Y, X), f(Y, W), e(W, Z). c(X, Y) :- p(X, Y), q(Y, X), !e(X, Y).\n")) 1000000) "12931 30 3010b5124317edfd")))))
+
 ;; Joins failure labels for error reporting.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb)
@@ -791,7 +989,8 @@
                (t-chain-strides)
                (ck "empty interner maps resolve rule constants at their original IDs" (sparse-interner-ok?))
                (t-parse-fast)
-               (t-stratify-fast))))
+               (t-stratify-fast)
+               (t-order-and-join-index))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "datalog_w8h_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))

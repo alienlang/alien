@@ -26,7 +26,7 @@
           bm-mask-scan bm-diff-scan4
           bm-build-stats bm-row-ins-slow!
           rel-insert-full-buf rel-insert-full-2
-          idx-sync-one idx-sync-pred sync-all-preds commit-stratum-deltas
+          idx-sync-one sync-all-preds commit-stratum-deltas
           idx-ensure-csr idx-ensure-tbm
           ba-pack-tbm ba-pack-csr ba-pack-hash ba-run-tbm ba-run-csr bin-filt-bulk-run
           copy-slice-i32 fill-i32)
@@ -105,7 +105,7 @@
 
   ;; Offset of relation descriptor p (16 words per predicate).
   ;; Layout: 0:ar 1:cnt 2:tups-ord 3:tups-off 4:ht-off 5:ht-mask 6:ht-ord 7:dstart 8:dend
-  ;;         9:bm-off 10:bm-ord 11:bm-dom 12:bm-stride 13:rsv 14:first-ix 15:cnt-ix
+  ;;         9:bm-off 10:bm-ord 11:bm-dom 12:bm-stride 13:dedup 14..15:unused
   (defmacro rdesc (m p) `(fx+ (i32-vec-ref ,m 7) (fxshl ,p 4)))
 
   ;; Offset of index descriptor ix (16 words per index: 0..9 hash index, 10..15 cached CSR).
@@ -305,9 +305,8 @@
              ((m1 !i32-vec) (i32-vec-set m d ar))
              ((m2 !i32-vec) (i32-vec-set m1 (fx+ d 3) -1))
              ((m3 !i32-vec) (i32-vec-set m2 (fx+ d 4) -1))
-             ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 9) -1))
-             ((m5 !i32-vec) (i32-vec-set m4 (fx+ d 14) -1)))
-        (init-rel-descs m5 preds (fx+ p 1) np))))
+             ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 9) -1)))
+        (init-rel-descs m4 preds (fx+ p 1) np))))
 
   ;; Initializes index descriptors and copies their key-column vectors into static arena storage.
   (def- init-idx-descs ((m !i32-vec) (specs (vec (pair i64 i32-vec))) (ix i64) (ni i64)) -> !i32-vec
@@ -328,13 +327,8 @@
              ((m7 !i32-vec) (i32-vec-set m6 (fx+ id 7) koff))
              ((m8 !i32-vec) (i32-vec-set m7 (fx+ id 8) klen))
              ((m9 !i32-vec) (i32-vec-set m8 (fx+ id 9) (if (fx= klen 1) (i32-vec-ref kcols 0) -1)))
-             ((m9b !i32-vec) (i32-vec-set (i32-vec-set m9 (fx+ id 10) -1) (fx+ id 12) -1))
-             (rd (rdesc m9b pid))
-             (first-ix (i32-vec-ref m9b (fx+ rd 14)))
-             (cnt-ix (i32-vec-ref m9b (fx+ rd 15)))
-             ((m10 !i32-vec) (if (fx< first-ix 0) (i32-vec-set m9b (fx+ rd 14) ix) m9b))
-             ((m11 !i32-vec) (i32-vec-set m10 (fx+ rd 15) (fx+ cnt-ix 1))))
-        (init-idx-descs m11 specs (fx+ ix 1) ni))))
+             ((m10 !i32-vec) (i32-vec-set (i32-vec-set m9 (fx+ id 10) -1) (fx+ id 12) -1)))
+        (init-idx-descs m10 specs (fx+ ix 1) ni))))
 
   ;; Creates a fresh affine relational arena sized to hold metadata and initial slabs.
   (def arena-new ((preds (vec ast/DlPredMeta)) (idx-specs (vec (pair i64 i32-vec)))
@@ -1481,15 +1475,6 @@
   ;; Synchronizes index ix so that all rows [0..delta-end) are indexed incrementally.
   (def idx-sync-one ((m !i32-vec) (ix i64)) -> !i32-vec
     (idx-sync-range m ix (fx+ ix 1)))
-
-  ;; Synchronizes every registered index on predicate pred with its committed delta-end count.
-  (def idx-sync-pred ((m !i32-vec) (pred i64)) -> !i32-vec
-    (let* ((rd (rdesc m pred))
-           (first (i32-vec-ref m (fx+ rd 14)))
-           (cnt (i32-vec-ref m (fx+ rd 15))))
-      (if (or (fx< first 0) (fx<= cnt 0))
-        m
-        (idx-sync-range m first (fx+ first cnt)))))
 
   ;; Finalizes delta-start=0, delta-end=count for predicates p..np-1 (hash indexes sync lazily on first hash probe).
   (def- sync-all-loop ((m !i32-vec) (p i64) (np i64)) -> !i32-vec
