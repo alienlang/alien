@@ -126,6 +126,12 @@
       ((fx= tag 11) (u64->i64 (word64 buf p big)))
       (t (bits->f64 (word64 buf p big)))))
 
+  ;; The array span is already checked; fixed non-boolean items need no per-item result or bounds check.
+  (def- read-scalars ((buf str) (p i64) (big bool) (tag i64) (width i64)
+                      (n i64) (acc (list any))) -> (list any)
+    (if (fx= n 0) (reverse acc)
+      (read-scalars buf (fx+ p width) big tag width (fx- n 1) (cons (scalar buf p tag big) acc))))
+
   ;; Array elements share one tag. Each enclosing array consumes one depth level.
   (def- read-items ((buf str) (p i64) (big bool) (tag i64) (depth i64)
                     (n i64) (fuel i64) (acc (list any))) -> (pair sym any)
@@ -148,6 +154,9 @@
            ((or (fx= depth 0) (fx> kind 12) (fx< n 0) (fx> n fuel))
             (bad-format "invalid GGUF metadata array or item limit exceeded"))
            ((fx> n (fx/ (fx- (len buf) start) (value-min kind))) (short-header))
+           ((or (fx< kind 7) (fx> kind 9))
+            (let* ((width (value-min kind)) (items (read-scalars buf start big kind width n nil)))
+              (rt/ok-val (make-valueread (make-ggufarray kind items) (fx+ start (fx* n width)) (fx- fuel n)))))
            (t (read-items buf start big kind (fx- depth 1) n (fx- fuel n) nil)))))
       ((and (fx= tag 7) (fx> (byte buf p) 1)) (bad-format "invalid GGUF boolean"))
       (t (rt/ok-val (make-valueread (scalar buf p tag big) (fx+ p (value-min tag)) fuel)))))
@@ -405,13 +414,21 @@
   (def- half-at ((src int) (off i64)) -> f64 !ffi
     (f16-bits->f32 (ffi-read-u16 src off)))
 
+  ;; Expand four independent lanes from a little-endian word without four native reads.
+  (defmacro four-bytes (lane out word &rest body)
+    `(progn
+       (let ((,lane (fxand ,word 255)) (,out 0)) ,@body)
+       (let ((,lane (fxand (fxshr ,word 8) 255)) (,out 4)) ,@body)
+       (let ((,lane (fxand (fxshr ,word 16) 255)) (,out 8)) ,@body)
+       (let ((,lane (fxshr ,word 24)) (,out 12)) ,@body)))
+
   ;; Q4 packs the first 16 values in low nibbles and the last 16 in high nibbles.
-  (def- unpack-q4 ((src int) (off i64) (dst int) (out i64) (scale f64) (i i64)) -> i64 !ffi
-    (if (fx= i 16) 0
-      (let* ((q (ffi-read-u8 src (fx+ off i))) (p (fx+ out (fx* 4 i))))
-        (ffi-write-f32 dst p (f64* scale (f64 (fx- (fxand q 15) 8))))
-        (ffi-write-f32 dst (fx+ p 64) (f64* scale (f64 (fx- (fxshr q 4) 8))))
-        (unpack-q4 src off dst out scale (fx+ i 1)))))
+  (def- unpack-q4 ((src int) (off i64) (dst int) (out i64) (scale f64) (end i64)) -> i64 !ffi
+    (if (fx= off end) 0
+      (let ((q (ffi-read-u8 src off)))
+        (ffi-write-f32 dst out (f64* scale (f64 (fx- (fxand q 15) 8))))
+        (ffi-write-f32 dst (fx+ out 64) (f64* scale (f64 (fx- (fxshr q 4) 8))))
+        (unpack-q4 src (fx+ off 1) dst (fx+ out 4) scale end))))
 
   ;; Q4_1, Q5_0 and Q5_1 use the Q4_0 nibble order. Q5 adds one mask bit per lane at hi, and hi 0 means none.
   (def- unpack-q45 ((src int) (off i64) (hi i64) (dst int) (out i64) (scale f64) (low f64) (bias i64) (i i64)) -> i64 !ffi
@@ -422,12 +439,13 @@
         (ffi-write-f32 dst (fx+ out (fx* 4 i)) (if (fx= bias 0) (f64+ x low) x))
         (unpack-q45 src off hi dst out scale low bias (fx+ i 1)))))
 
-  ;; Q8 blocks store n signed 8-bit values after their scale (and, in Q8_1, a sum).
+  ;; Q8 has 32 or 256 signed bytes, so a four-lane load never crosses a block boundary.
   (def- unpack-q8 ((src int) (off i64) (dst int) (out i64) (scale f64) (n i64) (i i64)) -> i64 !ffi
     (if (fx= i n) 0
-      (progn
-        (ffi-write-f32 dst (fx+ out (fx* 4 i)) (f64* scale (f64 (signed (ffi-read-u8 src (fx+ off i)) 8))))
-        (unpack-q8 src off dst out scale n (fx+ i 1)))))
+      (let* ((word (ffi-read-u32 src (fx+ off i))) (p (fx+ out (fx* 4 i))))
+        (four-bytes q j word
+          (ffi-write-f32 dst (fx+ p j) (f64* scale (f64 (fx- (fxxor q 128) 128)))))
+        (unpack-q8 src off dst out scale n (fx+ i 4)))))
 
   ;; Q2_K has 16 groups of 16, with scale and min in the two nibbles.
   (def- q2k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (dmin f64) (g i64)) -> i64 !ffi
@@ -478,45 +496,67 @@
         (let ((tail (ffi-read-u8 src (fx+ p (fx+ g 4)))))
           (fx+ (fxand (fxshr tail (if min? 4 0)) 15) (fxshl (fxshr head 6) 4))))))
 
-  ;; The low nibbles alternate with high nibbles in 32-lane groups; Q5_K adds a bit plane.
-  (def- q45k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (dm f64) (q5? bool) (g i64)) -> i64 !ffi
+  ;; Q4_K shares one 32-byte quant span between two groups with separate scales and mins.
+  (def- q4k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (dm f64) (g i64)) -> i64 !ffi
     (if (fx= g 8) 0
-      (let* ((q (fx+ p (fx+ (if q5? 48 16) (fx* 32 (fxshr g 1)))))
+      (let* ((sp (fx+ p 4)) (odd (fx+ g 1)) (q (fx+ p (fx+ 16 (fx* 16 g))))
+             (d0 (f64* d (f64 (k-scale-min src sp g nil)))) (m0 (f64* dm (f64 (k-scale-min src sp g t))))
+             (d1 (f64* d (f64 (k-scale-min src sp odd nil)))) (m1 (f64* dm (f64 (k-scale-min src sp odd t)))))
+        (q4k-lanes src q dst (fx+ out (fx* g 128)) d0 m0 d1 m1 0)
+        (q4k-groups src p dst out d dm (fx+ g 2)))))
+
+  ;; Process the two nibble planes together, keeping the original multiply and subtract order.
+  (def- q4k-lanes ((src int) (q i64) (dst int) (out i64) (d0 f64) (m0 f64) (d1 f64) (m1 f64)
+                   (i i64)) -> i64 !ffi
+    (if (fx= i 32) 0
+      (let* ((word (ffi-read-u32 src (fx+ q i))) (p (fx+ out (fx* i 4))))
+        (four-bytes v j word
+          (ffi-write-f32 dst (fx+ p j) (f64- (f64* d0 (f64 (fxand v 15))) m0))
+          (ffi-write-f32 dst (fx+ p (fx+ j 128)) (f64- (f64* d1 (f64 (fxshr v 4))) m1)))
+        (q4k-lanes src q dst out d0 m0 d1 m1 (fx+ i 4)))))
+
+  ;; The low nibbles alternate with high nibbles in 32-lane groups; Q5_K adds a bit plane.
+  (def- q5k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (dm f64) (g i64)) -> i64 !ffi
+    (if (fx= g 8) 0
+      (let* ((q (fx+ p (fx+ 48 (fx* 32 (fxshr g 1)))))
              (scale (f64* d (f64 (k-scale-min src (fx+ p 4) g nil))))
              (m (f64* dm (f64 (k-scale-min src (fx+ p 4) g t)))))
-        (q45k-lanes src q (fx+ p 16) dst (fx+ out (fx* g 128)) (fx* 4 (fxand g 1))
-                    (if q5? (fxshl 1 g) 0) scale m 0)
-        (q45k-groups src p dst out d dm q5? (fx+ g 1)))))
+        (q5k-lanes src q (fx+ p 16) dst (fx+ out (fx* g 128)) (fx* 4 (fxand g 1))
+                   (fxshl 1 g) scale m 0)
+        (q5k-groups src p dst out d dm (fx+ g 1)))))
 
-  ;; A zero bit selector means Q4_K, whose first quant byte is not a high plane.
-  (def- q45k-lanes ((src int) (q i64) (hi i64) (dst int) (out i64)
-                    (shift i64) (bit i64) (d f64) (m f64) (j i64)) -> i64 !ffi
+  ;; The selected high-plane bit extends the nibble to a five-bit quant.
+  (def- q5k-lanes ((src int) (q i64) (hi i64) (dst int) (out i64)
+                   (shift i64) (bit i64) (d f64) (m f64) (j i64)) -> i64 !ffi
     (if (fx= j 32) 0
       (let* ((lo (fxand (fxshr (ffi-read-u8 src (fx+ q j)) shift) 15))
-             (v (if (and (not (fx= bit 0)) (not (fx= (fxand (ffi-read-u8 src (fx+ hi j)) bit) 0)))
-                  (fx+ lo 16) lo)))
+             (v (if (fx= (fxand (ffi-read-u8 src (fx+ hi j)) bit) 0) lo (fx+ lo 16))))
         (ffi-write-f32 dst (fx+ out (fx* j 4)) (f64- (f64* d (f64 v)) m))
-        (q45k-lanes src q hi dst out shift bit d m (fx+ j 1)))))
+        (q5k-lanes src q hi dst out shift bit d m (fx+ j 1)))))
 
-  ;; Q6_K has two 128-element halves, each split into four 32-lane planes.
+  ;; In each Q6_K half, group g and g+4 use opposite nibbles of the same 16 bytes.
   (def- q6k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (g i64)) -> i64 !ffi
     (if (fx= g 16) 0
       (let* ((half (fxshr g 3)) (lane (fx* 16 (fxand g 1)))
              (lo (fx+ p (fx+ lane (fx+ (fx* half 64) (fx* 16 (fxand g 2))))))
              (hi (fx+ p (fx+ 128 (fx+ lane (fx* half 32)))))
-             (scale (f64* d (f64 (signed (ffi-read-u8 src (fx+ p (fx+ 192 g))) 8)))))
-        (q6k-lanes src lo hi dst (fx+ out (fx* g 64)) (fxand g 4) (fxand g 6) scale 0)
-        (q6k-groups src p dst out d (fx+ g 1)))))
+             (sp (fx+ p (fx+ 192 g)))
+             (d0 (f64* d (f64 (signed (ffi-read-u8 src sp) 8))))
+             (d1 (f64* d (f64 (signed (ffi-read-u8 src (fx+ sp 4)) 8)))))
+        (q6k-lanes src lo hi dst (fx+ out (fx* g 64)) (fxand g 2) d0 d1 0)
+        (q6k-groups src p dst out d (fx+ g (if (fx= (fxand g 3) 3) 5 1))))))
 
-  ;; Join the low four and high two bits, then remove the bias of 32.
-  (def- q6k-lanes ((src int) (lo i64) (hi i64) (dst int) (out i64)
-                   (sl i64) (sh i64) (d f64) (j i64)) -> i64 !ffi
+  ;; After shifting the high planes into place, take the two 6-bit values from each byte pair.
+  (def- q6k-lanes ((src int) (lo i64) (hi i64) (dst int) (out i64) (sh i64) (d0 f64) (d1 f64)
+                   (j i64)) -> i64 !ffi
     (if (fx= j 16) 0
-      (let* ((a (fxand (fxshr (ffi-read-u8 src (fx+ lo j)) sl) 15))
-             (b (fxand (fxshr (ffi-read-u8 src (fx+ hi j)) sh) 3))
-             (v (fx- (fx+ a (fxshl b 4)) 32)))
-        (ffi-write-f32 dst (fx+ out (fx* j 4)) (f64* d (f64 v)))
-        (q6k-lanes src lo hi dst out sl sh d (fx+ j 1)))))
+      (let* ((low (ffi-read-u8 src (fx+ lo j))) (high (fxshr (ffi-read-u8 src (fx+ hi j)) sh))
+             (a (fxor (fxand low 15) (fxshl (fxand high 3) 4)))
+             (b (fxor (fxshr low 4) (fxand high 48)))
+             (to (fx+ out (fx* j 4))))
+        (ffi-write-f32 dst to (f64* d0 (f64 (fx- a 32))))
+        (ffi-write-f32 dst (fx+ to 256) (f64* d1 (f64 (fx- b 32))))
+        (q6k-lanes src lo hi dst out sh d0 d1 (fx+ j 1)))))
 
   ;; Convert one chunk of complete, little-endian blocks into native slot storage.
   (def- unpack ((src int) (dst int) (blocks i64) (ty i64) (step i64) (out-step i64)
@@ -524,7 +564,7 @@
     (if (fx= blocks 0) 0
       (progn
         (cond
-          ((fx= ty 2) (unpack-q4 src (fx+ i 2) dst out (half-at src i) 0))
+          ((fx= ty 2) (unpack-q4 src (fx+ i 2) dst out (half-at src i) (fx+ i 18)))
           ((fx= ty 3) (unpack-q45 src (fx+ i 4) 0 dst out (half-at src i) (half-at src (fx+ i 2)) 0 0))
           ((fx= ty 6) (unpack-q45 src (fx+ i 6) (fx+ i 2) dst out (half-at src i) 0.0 16 0))
           ((fx= ty 7) (unpack-q45 src (fx+ i 8) (fx+ i 4) dst out (half-at src i) (half-at src (fx+ i 2)) 0 0))
@@ -533,7 +573,8 @@
           ((fx= ty 15) (unpack-q8 src (fx+ i 4) dst out (ffi-read-f32 src i) 256 0))
           ((fx= ty 10) (q2k-groups src i dst out (half-at src (fx+ i 80)) (half-at src (fx+ i 82)) 0))
           ((fx= ty 11) (q3k-groups src i dst out (half-at src (fx+ i 108)) 0))
-          ((or (fx= ty 12) (fx= ty 13)) (q45k-groups src i dst out (half-at src i) (half-at src (fx+ i 2)) (fx= ty 13) 0))
+          ((fx= ty 12) (q4k-groups src i dst out (half-at src i) (half-at src (fx+ i 2)) 0))
+          ((fx= ty 13) (q5k-groups src i dst out (half-at src i) (half-at src (fx+ i 2)) 0))
           ((fx= ty 14) (q6k-groups src i dst out (half-at src (fx+ i 208)) 0))
           ((fx= ty 24) (ffi-write-i32 dst out (signed (ffi-read-u8 src i) 8)))
           ((fx= ty 25) (ffi-write-i32 dst out (signed (ffi-read-u16 src i) 16)))
