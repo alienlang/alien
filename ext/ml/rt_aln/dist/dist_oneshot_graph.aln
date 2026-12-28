@@ -1,0 +1,239 @@
+;; Pure-Alien distributed graph and one-shot command engine.
+;; The embedding runtime supplies live communicator/stream handles, negotiation
+;; results, and a DistOneshotGraphDriver adapter. RPC framing stays with the host.
+(module dist_oneshot_graph
+  (import dist_oneshot_graph_state :as s)
+  (import dist_oneshot_graph_channel :as c)
+  (import dist_oneshot_graph_capture :as g)
+  (export execute)
+
+  ;; Validated integer fields never route through f64, i64, or fixnum arithmetic.
+  (def- between? ((x any) (lo int) (hi int)) -> bool
+    (match x ((: n int) (and (>= n lo) (<= n hi))) (_ nil)))
+
+  ;; Recursively validate the scalar prefix before calling typed handlers.
+  (def- integer-prefix? ((v vec) (i i64) (n i64)) -> bool
+    (or (= i n) (and (between? (at v i) (- 0 (s/u64-end)) (s/u64-end)) (integer-prefix? v (fx+ i 1) n))))
+
+  ;; Membership is expressed in globally agreed device/rank identities.
+  (def- members ((v vec) (i i64) (acc map)) -> (? map)
+    (if (= i (len v)) acc
+      (let ((k (at v i)))
+        (if (or (not (between? k 0 2147483647)) (has acc k)) nil
+          (members v (fx+ i 1) (map-put acc k t))))))
+
+  ;; Communicator handles are unique even for dead groups awaiting explicit close.
+  (def- comm-used? ((groups map) (ids list) (h int)) -> bool
+    (and ids (or (= h (s/group-comm (map-get groups (car ids)))) (comm-used? groups (cdr ids) h))))
+
+  ;; Register a live group with finalized graph eligibility and negotiated host/mask/limits.
+  ;; [pg, comm, rank, members, graph-ok, common-host, bytes, mask, two, timeout-ms].
+  (def- attach-group ((st s/Engine) (a vec)) -> s/Step
+    (let ((id (at a 0)) (h (at a 1)) (rank (at a 2)) (ms (at a 3)) (go (at a 4))
+          (host (at a 5)) (bytes (at a 6)) (mask (at a 7)) (two (at a 8)) (ms-time (at a 9)))
+      (cond
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((or (not (between? id 0 15)) (not (s/handle? h)) (not (vecp ms)) (not (or (null go) (eq go t)))
+           (not (between? rank 0 (- (len ms) 1))) (> (len ms) 65536)
+           (not (or (= host 0) (s/handle? host))) (not (between? bytes 0 (s/os-limit)))
+           (not (between? mask 0 7)) (not (between? two 0 (+ 1 (s/os-limit)))) (not (between? ms-time 0 2147483647))
+           (has (s/engine-groups st) id) (has (s/engine-channels st) id)
+           (comm-used? (s/engine-groups st) (map-keys (s/engine-groups st)) h)) (s/make-Step st (s/invalid) nil))
+        (t
+          (let ((m (members ms 0 (make-map))) (epoch (map-get-or (s/engine-epochs st) id 0)))
+            (if (null m) (s/make-Step st (s/invalid) nil)
+              (s/make-Step (s/put-group st id (s/make-Group h epoch 0 rank ms m host go 0 1 ms-time bytes mask two nil (vec -1 7) -1)) 0 id)))))))
+
+  ;; Apply only consensus results from the host's process-group exchange. Local
+  ;; request verbs do not override this contract or mutate a ready channel.
+  (def- agree-group ((st s/Engine) (a vec)) -> s/Step
+    (let* ((pg (at a 0)) (g (s/live-group st pg)) (gen (at a 1)) (ok (at a 2))
+           (host (at a 3)) (bytes (at a 4)) (mask (at a 5)) (two (at a 6)))
+      (cond
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((or (null g) (not (equal gen (s/group-gen g)))) (s/make-Step st (s/stale) nil))
+        ((or (not (or (null ok) (eq ok t))) (not (or (equal host 0) (s/handle? host)))
+           (not (between? bytes 0 (s/os-limit))) (not (between? mask 0 7)) (not (between? two 0 (+ (s/os-limit) 1))))
+          (s/make-Step st (s/invalid) nil))
+        (t (s/make-Step (s/put-group st pg (s/group-with-two (s/group-with-mask
+             (s/group-with-limit (s/group-with-host (s/group-with-graph-ok g ok) host) bytes) mask) two)) 0 nil)))))
+
+  ;; Close invalidates generations immediately; defer any graph-owned channel.
+  (def- (close-group !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int)) -> s/Step !e
+    (let* ((group (map-get-or (s/engine-groups st) id nil)) (gs (s/engine-graphs st)))
+      (cond
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((null group) (s/make-Step st (s/stale) nil))
+        (t
+          (let* ((a (if (and (has (s/engine-channels st) id) (not (g/group-referenced? gs (map-keys gs) id (s/group-gen group))))
+                      (c/close-channel d st id) (s/drain d st 10000)))
+                 (next (s/step-state a))
+                 (a (if (and (= 0 (s/step-rc a)) (not (s/group-dead group)))
+                      (s/release d next (list (cons 'group-close (vec (s/group-comm group))))) a))
+                 (next (s/step-state a)))
+            (if (not (= 0 (s/step-rc a))) a
+              (s/make-Step (s/engine-with-epochs
+                             (s/engine-with-groups next (map-del (s/engine-groups next) id))
+                             (map-put (s/engine-epochs next) id (+ 1 (s/group-gen group)))) 0 nil)))))))
+
+  ;; Resolve an engine-owned allocation once at view registration, not per replay.
+  (def- span-owner ((bs map) (ids list) (ptr int) (bytes int)) -> int
+    (if (null ids) 0
+      (let ((b (map-get bs (car ids))))
+        (if (and (s/buffer-owned b) (>= ptr (s/buffer-ptr b))
+              (<= (+ ptr bytes) (+ (s/buffer-ptr b) (s/buffer-bytes b))))
+          (car ids) (span-owner bs (cdr ids) ptr bytes)))))
+
+  ;; Independently registered tensor span, with its underlying allocation owner.
+  (def- put-buffer ((st s/Engine) (id int) (ptr int) (bytes int) (dt int) (n int) (owned bool)) -> s/Step
+    (let* ((bs (s/engine-buffers st)) (owner (if owned 0 (span-owner bs (map-keys bs) ptr bytes)))
+           (gen (+ (s/engine-buffer-serial st) 1)) (og (if (= owner 0) 0 (s/buffer-gen (map-get bs owner))))
+           (b (s/make-Buffer ptr bytes dt n owned 0 owner gen og)))
+      (s/make-Step (s/engine-with-buffers (s/engine-with-buffer-serial st gen) (map-put bs id b)) 0 id)))
+
+  ;; No device allocation/registration mutation is allowed during capture.
+  (def- (buffer-open !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int) (ptr int)
+                         (bytes int) (dt int) (n int) (own bool)) -> s/Step !e
+    (cond
+      ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+      ((or (not (s/handle? id)) (has (s/engine-buffers st) id) (= (s/dtype-width dt) 0)
+         (< n 0) (> n 9223372036854775807) (< bytes (* n (s/dtype-width dt))) (not (between? bytes 0 (- (s/u64-end) 1))))
+        (s/make-Step st (s/invalid) nil))
+      ((not own) (if (s/span? ptr bytes) (put-buffer st id ptr bytes dt n nil) (s/make-Step st (s/invalid) nil)))
+      (t (let ((r (s/acquired (s/call-driver d st 'alloc (vec (s/imax 1 bytes))) (s/imax 1 bytes))))
+           (if (= 0 (s/step-rc r)) (put-buffer (s/step-state r) id (s/step-value r) bytes dt n t) r)))))
+
+  ;; Borrowed buffers only unregister. Freeing an unpinned owner also invalidates its views.
+  (def- (buffer-free !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int)) -> s/Step !e
+    (let ((b (map-get-or (s/engine-buffers st) id nil)))
+      (cond
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((null b) (s/make-Step st (s/stale) nil))
+        ((> (s/buffer-pins b) 0) (s/make-Step st (s/pinned) nil))
+        (t (let* ((q (s/drain d st 10000))
+                  (f (if (and (= 0 (s/step-rc q)) (s/buffer-owned b))
+                       (s/release d (s/step-state q) (list (cons 'free (vec (s/buffer-ptr b))))) q))
+                  (next (s/step-state f)))
+             (if (= 0 (s/step-rc f)) (s/make-Step (s/forget-buffer next id b) 0 nil) f))))))
+
+  ;; A driver module can be retired only without capture, graphs, or live channels.
+  (def- (unload !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (h int)) -> s/Step !e
+    (cond
+      ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+      ((not (has (s/engine-modules st) h)) (s/make-Step st (s/stale) nil))
+      ((or (> (map-len (s/engine-graphs st)) 0) (> (map-len (s/engine-channels st)) 0)) (s/make-Step st (s/pinned) nil))
+      (t (let* ((q (s/drain d st 10000))
+                (f (if (= 0 (s/step-rc q)) (s/release d (s/step-state q) (list (cons 'module-unload (vec h)))) q))
+                (next (s/step-state f)))
+           (if (= 0 (s/step-rc f)) (s/make-Step (s/engine-with-modules next (map-del (s/engine-modules next) h)) 0 nil) f)))))
+
+  ;; Translate user transport requests without changing an already materialized channel.
+  (def- transport-mask ((v any)) -> int
+    (cond
+      ((or (eq v 'auto) (equal v "auto")) 7)
+      ((or (eq v 'host) (equal v "host")) 1)
+      ((or (eq v 'p2p) (equal v "p2p")) 2)
+      ((or (eq v 'multimem) (equal v "multimem")) 4)
+      (t -1)))
+
+  ;; Settings apply to the current close generation and are read at the next setup.
+  (def- configure ((st s/Engine) (verb sym) (a vec)) -> s/Step
+    (let* ((pg (at a 0)) (g (s/live-group st pg)) (v (at a 1))
+           (mask (if (= (len a) 3) (transport-mask (at a 2)) 7)))
+      (cond
+        ((null g) (s/make-Step st (s/stale) nil))
+        ((and (eq verb 'dist_graph_marks) (between? v 1 65536))
+          (let ((g (s/group-with-stride g v)))
+            (s/make-Step (s/put-group st pg g) 0 (s/mark-stride st g))))
+        ((and (eq verb 'dist_graph_enable) (between? v 0 1))
+          (s/make-Step (s/put-group st pg (s/group-with-request g (if (= v 0) -1 1))) 0
+            (vec v (if (= (len (s/group-members g)) 1) (= v 1) (s/group-graph-ok g)))))
+        ((and (eq verb 'dist_twoshot) (between? v -1 (+ (s/os-limit) 1)))
+          (let ((next (s/put-group st pg (s/group-with-two-request g v))))
+            (s/make-Step next 0 (c/channel-info next pg))))
+        ((and (eq verb 'dist_oneshot) (between? v -1 (s/os-limit)) (>= mask 0))
+          (let ((next (s/put-group st pg (s/group-with-os-request g (vec v mask)))))
+            (s/make-Step next 0 (c/channel-info next pg))))
+        (t (s/make-Step st (s/invalid) nil)))))
+
+  ;; Reduction language matches sum/mean/max and broadcast uses a rank.
+  (def- reduction ((v any)) -> int
+    (cond
+      ((or (equal v "sum") (eq v 'sum) (equal v 0)) 0)
+      ((or (equal v "mean") (eq v 'mean) (equal v 1)) 1)
+      ((or (equal v "max") (eq v 'max) (equal v 2)) 2)
+      (t -1)))
+
+  ;; Wire collective names and native schedule opcodes share one planner.
+  (def- opcode ((v sym)) -> int
+    (case v
+      ((dist_allreduce dist_allreduce_ptr) 1)
+      ((dist_allgather dist_allgather_ptr) 2)
+      (dist_reducescatter 3)
+      (dist_broadcast 4)
+      (dist_allreduce_multi 8)
+      (else 0)))
+
+  ;; Shape of collective arguments: [pg,seq,in,out,meta?], plus [n,dt] for raw
+  ;; and the per-tensor size vector for an already packed multi-reduction.
+  ;; Signed broadcast roots reach planning so out-of-range roots vote NO.
+  ;; Only slot calls transfer pins to the engine. A raw caller retains the
+  ;; pointed-to allocations until capture has aborted or graph destroy succeeds.
+  (def- (collect-verb !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cmd sym) (a vec)) -> s/Step !e
+    (let* ((op (opcode cmd)) (raw (or (eq cmd 'dist_allreduce_ptr) (eq cmd 'dist_allgather_ptr)))
+           (k (fx+ (if (= op 2) 4 5) (fx+ (if raw 2 0) (if (= op 8) 1 0)))))
+      (if (or (not (= k (len a))) (not (integer-prefix? a 0 4))
+            (and (= op 4) (not (between? (at a 4) -2147483648 2147483647)))
+            (and raw (not (integer-prefix? a (fx- k 2) k))) (and (= op 8) (not (vecp (at a 5)))))
+        (if (= 0 (s/engine-capture st)) (s/make-Step st (s/invalid) nil) (g/abort d st (s/invalid)))
+        (g/collect d st (at a 0) (at a 1) op
+          (cond ((= op 4) (at a 4)) ((= op 2) 0) (t (reduction (at a 4))))
+          (at a 2) (at a 3) (if raw (at a (fx- k 2)) 0) (if raw (at a (fx- k 1)) 0) raw
+          (if (= op 8) (at a 5) (vec))))))
+
+  ;; Graph configuration and run/control verbs have exact decoded arities.
+  (def- (graph-verb !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cmd sym) (a vec)) -> s/Step !e
+    (let ((n (len a)) (bad (s/make-Step st (s/invalid) nil)))
+      (case cmd
+        (cgraph_begin (if (and (or (= n 1) (= n 2)) (integer-prefix? a 0 n))
+                        (g/begin d st (at a 0) (vec-get-or a 1 -1)) bad))
+        (cgraph_end (if (= n 0) (g/end d st) bad))
+        (cgraph_abort (if (= n 0) (g/abort d st 0) bad))
+        (cgraph_free (if (and (= n 1) (s/handle? (at a 0))) (g/free-graph d st (at a 0)) bad))
+        ((cgraph_run cgraph_run_many cgraph_launch) (if (and (>= n 1) (<= n 3) (integer-prefix? a 0 n)
+                                                         (between? (vec-get-or a 2 1) 0 1))
+                                                      (g/run d st (at a 0) (vec-get-or a 1 1) (= (vec-get-or a 2 1) 1)) bad))
+        (dist_graph_drain (if (and (<= n 1) (between? (vec-get-or a 0 0) 0 2147483647))
+                            (if (= 0 (s/engine-capture st)) (s/poll-drain d st (s/imin 25000 (vec-get-or a 0 0)))
+                              (s/make-Step st (s/capturing) nil)) bad))
+        (dist_ts_cap (if (and (= n 1) (between? (at a 0) 0 32))
+                       (s/make-Step (s/engine-with-cap st (at a 0)) 0 (at a 0)) bad))
+        ((dist_graph_marks dist_graph_enable dist_twoshot dist_oneshot)
+          (if (and (or (= n 2) (and (eq cmd 'dist_oneshot) (= n 3))) (integer-prefix? a 0 2))
+            (configure st cmd a) bad))
+        (else (s/make-Step st (s/unknown) nil)))))
+
+  ;; Resource verbs are the embedding seam. No driver dispatch precedes this guard.
+  (def (execute !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cmd sym) (a vec)) -> s/Step !e
+    (let* ((n (len a)) (x (vec-get-or a 0 0)) (bad (s/make-Step st (s/invalid) nil)))
+      (if (not (= 0 (s/engine-cause st))) (s/make-Step st (s/poisoned) nil)
+        (case cmd
+          (group_attach (if (and (= n 10) (integer-prefix? a 0 3) (integer-prefix? a 5 10)) (attach-group st a) bad))
+          (group_agree (if (and (= n 7) (between? x 0 15)) (agree-group st a) bad))
+          (group_close (if (and (= n 1) (between? x 0 15)) (close-group d st x) bad))
+          (channel_setup (if (and (= n 2) (between? x 0 15) (between? (at a 1) 0 1))
+                           (c/setup d st x (= (at a 1) 1)) bad))
+          (channel_close (if (and (= n 1) (between? x 0 15))
+                           (let ((gs (s/engine-graphs st)) (ch (map-get-or (s/engine-channels st) x nil)))
+                             (if (and ch (g/group-referenced? gs (map-keys gs) x (s/channel-gen ch)))
+                               (s/make-Step st (s/pinned) nil) (c/close-channel d st x))) bad))
+          (dist_pg_info (if (and (= n 1) (between? x 0 15) (s/live-group st x)) (s/make-Step st 0 (c/channel-info st x)) bad))
+          (buffer_attach (if (and (= n 5) (integer-prefix? a 0 5))
+                           (buffer-open d st x (at a 1) (at a 2) (at a 3) (at a 4) nil) bad))
+          (buffer_alloc (if (and (= n 4) (integer-prefix? a 0 4))
+                          (buffer-open d st x 0 (at a 1) (at a 2) (at a 3) t) bad))
+          (buffer_free (if (and (= n 1) (s/handle? x)) (buffer-free d st x) bad))
+          (module_attach (if (and (= n 1) (s/handle? x) (= 0 (s/engine-capture st)) (not (has (s/engine-modules st) x)))
+                           (s/make-Step (s/engine-with-modules st (map-put (s/engine-modules st) x t)) 0 x) bad))
+          (module_unload (if (and (= n 1) (s/handle? x)) (unload d st x) bad))
+          (else (if (> (opcode cmd) 0) (collect-verb d st cmd a) (graph-verb d st cmd a))))))))

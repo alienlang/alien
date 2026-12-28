@@ -1,0 +1,500 @@
+;; Distributed CUDA graph capture and verified replay. The driver never owns pins.
+(module dist_oneshot_graph_capture
+  (import dist_oneshot_graph_state :as s)
+  (import dist_oneshot_graph_channel :as c)
+  (export begin end abort free-graph run collect group-referenced?)
+
+  ;; End and run bounded exchanges carry the actual schedule, not allocation IDs.
+  (def- (verify !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int)
+                    (g s/Group) (op int) (hash int) (n int) (repeat int) (ok bool)) -> s/Step !e
+    (let* ((h (if (and (= hash 0) (= repeat 0)) 0
+                (mod (s/hash-word (if (= hash 0) (s/FNV-seed) hash) repeat 8) 9223372036854775808)))
+           (r (s/call-driver d st 'graph-verify
+                (vec (s/engine-stream st) (s/group-comm g) pg (if ok op -1) (s/group-sequence g) h n)))
+           (vote (s/step-value r)) (next (s/step-state r)))
+      (cond
+        ((not (= 0 (s/step-rc r))) (fault-collective d r pg g))
+        ((eq vote 'ok-no) (s/make-Step next (s/rejected) nil))
+        ((and ok (eq vote 'ok-yes))
+          (s/make-Step (s/put-group next pg (s/group-with-sequence g (+ (s/group-sequence g) 1))) 0 nil))
+        (t (fault-collective d (s/make-Step next (s/bad-driver) nil) pg g)))))
+
+  ;; A rejected local capture joins once, only on its original live generation.
+  (def- (join-pending !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine)) -> s/Step !e
+    (let ((p (s/engine-pending st)))
+      (if (null p) (s/make-Step st (s/stale) nil)
+        (let* ((pg (at p 0)) (g (s/live-group st pg)) (next (s/engine-with-pending st nil)))
+          (if (and g (= (s/group-gen g) (at p 1))) (verify d next pg g 21 0 0 0 nil)
+            (s/make-Step next (s/rejected) nil))))))
+
+  ;; The last successful destroy releases channels deferred by group_close.
+  (def- (reap-channels !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (ids list)) -> s/Step !e
+    (if (null ids) (s/make-Step st 0 nil)
+      (let* ((pg (car ids)) (gs (s/engine-graphs st)) (ch (map-get (s/engine-channels st) pg)))
+        (if (or (has (s/engine-groups st) pg) (group-referenced? gs (map-keys gs) pg (s/channel-gen ch)))
+          (reap-channels d st (cdr ids))
+          (let ((r (c/close-channel d st pg)))
+            (if (= 0 (s/step-rc r)) (reap-channels d (s/step-state r) (cdr ids)) r))))))
+
+  ;; Destroy executable and raw handles before releasing events or buffer pins.
+  (def- (discard !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int)) -> s/Step !e
+    (let* ((g (map-get (s/engine-graphs st) id)) (rs (s/graph-resources g))
+           (rs (if (= (s/graph-raw g) 0) rs (cons (cons 'graph-destroy (vec (s/graph-raw g))) rs)))
+           (rs (if (= (s/graph-exec g) 0) rs (cons (cons 'exec-destroy (vec (s/graph-exec g))) rs)))
+           (r (s/release d st rs)))
+      (if (= 0 (s/step-rc r))
+        (let ((next (s/forget-graph (s/step-state r) id)))
+          (reap-channels d next (map-keys (s/engine-channels next)))) r)))
+
+  ;; Consume the capture before freeing anything. Only a live group owes END.
+  (def (abort !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (reason int)) -> s/Step !e
+    (let ((id (s/engine-capture st)))
+      (if (= id 0) (s/make-Step st reason nil)
+        (let* ((g (map-get (s/engine-graphs st) id)) (pg (s/graph-pg g)) (gen (s/graph-gen g))
+               (r (s/call-driver d st 'capture-abort (vec (s/graph-stream g)))))
+          (if (not (= 0 (s/step-rc r))) (s/poison (s/step-state r) (s/step-rc r))
+            (let* ((q (s/engine-with-capture (s/step-state r) 0)) (vg (s/live-group q pg))
+                   (q (if (and vg (= gen (s/group-gen vg))) (s/engine-with-pending q (vec pg gen)) q))
+                   (f (discard d q id)))
+              (if (= 0 (s/step-rc f)) (s/make-Step (s/step-state f) reason nil) f)))))))
+
+  ;; Transition through abort on nonfatal recording errors, never after poison.
+  (def- (capture-failed !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (r s/Step)) -> s/Step !e
+    (if (not (= 0 (s/engine-cause (s/step-state r)))) r
+      (abort d (s/step-state r) (s/step-rc r))))
+
+  ;; Begin does no distributed exchange. A prior rejection must finish END.
+  (def (begin !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int) (pg int)) -> s/Step !e
+    (let ((g (if (= pg -1) nil (s/live-group st pg))) (pending (s/engine-pending st)))
+      (cond
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((and pending (>= (at pending 0) 0)) (s/make-Step st (s/rejected) nil))
+        ((and (not (= pg -1)) (null g)) (s/make-Step (s/engine-with-pending st (vec -1 0)) (s/stale) nil))
+        ((or (not (s/handle? id)) (has (s/engine-graphs st) id) (>= (map-len (s/engine-graphs st)) 257))
+          (s/make-Step (if g (s/engine-with-pending st (vec pg (s/group-gen g))) st) (s/invalid) nil))
+        (t
+          (let* ((st (s/engine-with-pending st nil)) (r (s/drain d st 10000)) (next (s/step-state r))
+                 (gen (if g (s/group-gen g) 0)))
+            (if (not (= 0 (s/step-rc r))) r
+              (let* ((stream (s/engine-stream next)) (x (s/call-driver d next 'capture-begin (vec stream)))
+                     (next (s/step-state x)))
+                (if (not (= 0 (s/step-rc x)))
+                  ;; A live declared group still owes peers a negative END vote.
+                  (if (and g (= 0 (s/engine-cause next)))
+                    (s/make-Step (s/engine-with-pending next (vec pg gen)) (s/step-rc x) nil) x)
+                  (let ((graph (s/make-Graph stream pg gen (not (= pg -1)) 0 0 0 0 (make-map) (make-map)
+                                 nil nil (vec) nil 0 nil t nil 0 nil nil)))
+                    (s/make-Step (s/engine-with-capture (s/put-graph next id graph) id) 0 id))))))))))
+
+  ;; A subgroup cannot add a rank outside the declared verification group.
+  ;; capture-coll invokes this once per successful group, then indexes graph-used.
+  (def- within? ((ms vec) (set map) (i i64)) -> bool
+    (or (= i (len ms)) (and (has set (at ms i)) (within? ms set (fx+ i 1)))))
+
+  ;; Revalidate the verification group and all subgroup generations before replay.
+  (def- used-live? ((st s/Engine) (used map) (ids list)) -> bool
+    (or (null ids)
+      (let ((g (s/live-group st (car ids))))
+        (and g (= (s/group-gen g) (map-get used (car ids))) (used-live? st used (cdr ids))))))
+
+  ;; Empty declarations and older generations cannot hold a group's channel.
+  (def group-referenced? ((graphs map) (ids list) (pg int) (gen int)) -> bool
+    (and ids (let ((g (map-get graphs (car ids))))
+      (or (and (> (s/graph-count g) 0) (= pg (s/graph-pg g)) (= gen (s/graph-gen g)))
+        (= gen (map-get-or (s/graph-used g) pg -1)) (group-referenced? graphs (cdr ids) pg gen)))))
+
+  ;; Validate all saved capture dependencies before detaching a branch.
+  (def- nodes? ((xs any) (i i64)) -> bool
+    (and (vecp xs) (> (len xs) 0) (<= (len xs) 64)
+      (or (= i (len xs)) (and (s/handle? (at xs i)) (nodes? xs (fx+ i 1))))))
+
+  ;; An optional missing snapshot permits end-appending, not bad dependencies.
+  (def- (snapshot !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine)) -> s/Step !e
+    (let ((r (s/call-driver d st 'capture-deps (vec (s/engine-stream st)))))
+      (cond
+        ((not (= 0 (s/engine-cause (s/step-state r)))) r)
+        ((and (= 0 (s/step-rc r)) (nodes? (s/step-value r) 0)) r)
+        (t (s/make-Step (s/step-state r) 0 (vec))))))
+
+  ;; Event ownership is registered before the next CUDA call can fail.
+  (def- (new-event !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int)) -> s/Step !e
+    (let ((r (s/acquired (s/call-driver d st 'event-create (vec 2)) 0)))
+      (if (not (= 0 (s/step-rc r))) r
+        (let* ((next (s/step-state r)) (h (s/step-value r)) (g (map-get (s/engine-graphs next) id))
+               (g (s/graph-with-resources g (cons (cons 'event-destroy (vec h)) (s/graph-resources g)))))
+          (s/make-Step (s/put-graph next id g) 0 h)))))
+
+  ;; An external event is a dependency and remains observable during replay.
+  (def- (record !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (mark int)) -> s/Step !e
+    (if (= mark 0) (s/make-Step st 0 nil)
+      (s/call-driver d st 'event-record (vec (s/engine-stream st) mark 1))))
+
+  ;; A captured collective carries exact pointers and bounded spans.
+  (struct Coll (pg int) (seq int) (op int) (meta int) (src int) (dst int) (n int) (dt int)
+    (in-bytes int) (out-bytes int) (count int) (mode int) (sizes vec) (in-id int) (out-id int))
+
+  ;; Commit only after enqueue and marks have both succeeded.
+  (def- (commit-coll !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int) (p Coll)
+                          (g s/Group) (before int) (after int) (sparse bool)) -> s/Step !e
+    (let ((r (snapshot d st)))
+      (if (not (= 0 (s/step-rc r)))
+        r
+        (let* ((st (s/step-state r))
+               (old (map-get (s/engine-graphs st) id))
+               (pg (coll-pg p))
+               (kind (if (= pg (s/graph-pg old)) (coll-mode p) 0))
+               (sizes (coll-sizes p))
+               (multi (len sizes))
+               (aux
+                 (cond
+                   ((> multi 0) (sizes-hash sizes 0 (s/FNV-seed)))
+                   ((= (coll-mode p) 2) (s/engine-cap st))
+                   (t 0)))
+               (meta (if (> multi 0) (+ (* (mod (s/xor-word aux (/ aux 536870912)) 536870912) 4) (coll-meta p)) (coll-meta p)))
+               (h (s/hash-record (s/graph-hash old) pg (coll-op p) (coll-seq p) (coll-n p) (coll-dt p)
+                    meta kind multi aux))
+               (g0 (s/graph-with-used old (map-put (s/graph-used old) pg (s/group-gen g))))
+               (g0 (s/graph-with-count (s/graph-with-hash g0 h) (+ 1 (s/graph-count g0))))
+               (g0 (s/graph-with-marks g0 (cons (vec pg before after sparse (s/group-wait-ms g)) (s/graph-marks g0))))
+               (g0 (s/graph-with-sparse (s/graph-with-tail g0 (s/step-value r))
+                     (or sparse (and (= after 0) (s/graph-sparse old)))))
+               (g0 (s/graph-with-one-sided g0 (or (s/graph-one-sided g0) (and (> (coll-op p) 1) (< (coll-op p) 5)))))
+               (g0 (s/graph-with-os g0 (or (s/graph-os old) (> (coll-mode p) 0))))
+               (g0 (s/graph-with-all-os g0 (and (s/graph-all-os g0) (> (coll-mode p) 0) (= after 0)))))
+          (s/make-Step (s/put-graph st id g0) 0 (coll-out-id p))))))
+
+  ;; C folds little-endian u64 sizes into aux, then xor-folds bits 29+ into
+  ;; the low 29 bits of meta before appending the reduction's two low bits.
+  ;; Multi-tensor schedules hash each original size, not only the flat extent.
+  (def- sizes-hash ((sizes vec) (i i64) (h int)) -> int
+    (if (= i (len sizes)) h (sizes-hash sizes (fx+ i 1) (s/hash-word h (at sizes i) 8))))
+
+  ;; The raw/slot paths share the same transport and range checks.
+  (def- (enqueue !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (g s/Group) (p Coll)) -> s/Step !e
+    (c/submit d st (coll-pg p) g (coll-op p) (coll-mode p) (coll-src p) (coll-dst p)
+      (coll-in-bytes p) (coll-out-bytes p) (coll-count p) (coll-dt p) (coll-meta p)))
+
+  ;; Abort before a later command can use the communicator or its ready channel.
+  (def- (abort-group !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int) (g s/Group)) -> s/Step !e
+    (let* ((st (s/put-group st pg (s/group-with-dead g t))) (pending (s/engine-pending st))
+           (st (if (and pending (= pg (at pending 0))) (s/engine-with-pending st nil) st))
+           (a (c/signal-abort d st pg))
+           (r (s/call-driver d (s/step-state a) 'group-abort (vec (s/group-comm g)))))
+      (cond
+        ((not (= 0 (s/step-rc r))) (s/poison (s/step-state r) (s/step-rc r)))
+        ((not (= 0 (s/step-rc a))) (s/poison (s/step-state r) (s/step-rc a)))
+        (t r))))
+
+  ;; Ordinary collective errors retire only the affected group and join any work.
+  (def- (fault-collective !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (r s/Step) (pg int) (g s/Group)) -> s/Step !e
+    (let ((st (s/step-state r)))
+      (if (not (= 0 (s/engine-cause st))) r
+        (let ((a (abort-group d st pg g)))
+          (if (not (= 0 (s/step-rc a))) a
+            (let ((q (s/drain d (s/step-state a) (s/group-wait-ms g))))
+              (if (= 0 (s/step-rc q)) (s/make-Step (s/step-state q) (s/step-rc r) (s/step-value r)) q)))))))
+
+  ;; Mark pairs are created before enqueue. A failed collective never records its post mark.
+  (def- (record-coll !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int) (g s/Group) (p Coll)) -> s/Step !e
+    (let* ((cg (map-get (s/engine-graphs st) id))
+           (no-os-mark (and (= (coll-op p) 1) (> (coll-mode p) 0) (not (s/engine-os-marks st))))
+           (stride (s/mark-stride st g))
+           (sparse (and (= (coll-mode p) 0) (= (coll-op p) 1) (> (coll-n p) 0)
+                     (not (= (- stride 1) (mod (s/graph-count cg) stride)))))
+           (marks (not (or no-os-mark sparse)))
+           (a (if marks (new-event d st id) (s/make-Step st 0 0)))
+           (b
+             (cond
+               ((and marks (= 0 (s/step-rc a)))
+                (new-event d (s/step-state a) id))
+               (marks a)
+               (t (s/make-Step (s/step-state a) 0 0))))
+           (pre (if (= 0 (s/step-rc b)) (record d (s/step-state b) (s/step-value a)) b))
+           (op (if (= 0 (s/step-rc pre)) (enqueue d (s/step-state pre) g p) pre))
+           (post (if (= 0 (s/step-rc op)) (record d (s/step-state op) (s/step-value b)) op)))
+      (cond
+        ((= 0 (s/step-rc post)) (commit-coll d (s/step-state post) id p g (s/step-value a) (s/step-value b) sparse))
+        ((and (= 0 (s/step-rc pre)) (not (= 0 (s/step-rc op))) (= 0 (coll-mode p)))
+          (capture-failed d op))
+        (t (capture-failed d post)))))
+
+  ;; Commit the attempted verification group before validating later collectives.
+  (def- (capture-coll !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (g s/Group) (p Coll)) -> s/Step !e
+    (let* ((id (s/engine-capture st)) (cg (map-get (s/engine-graphs st) id)) (pg (coll-pg p))
+           (v (s/graph-pg cg)) (vg (s/live-group st v))
+           (cg (if (= v -1) (s/graph-with-gen (s/graph-with-pg cg pg) (s/group-gen g)) cg))
+           (st (s/put-graph st id cg)))
+      (if (or (not (s/capture-enabled? g)) (>= (s/graph-count cg) 1048576)
+              (and (>= v 0) (not (= v pg)) (not (has (s/graph-used cg) pg))
+                (not (and (s/graph-declared cg) vg (within? (s/group-members g) (s/group-member-set vg) 0)))))
+        (capture-failed d (s/make-Step st (s/invalid) nil))
+        (let* ((st (if (= 0 (coll-in-id p)) st (s/pin st id (coll-in-id p))))
+               (st (if (= 0 (coll-out-id p)) st (s/pin st id (coll-out-id p)))))
+          (record-coll d st id g p)))))
+
+  ;; Match slot dtype and exact shape, then reject truncated/wrapped raw spans.
+  (def- plan ((st s/Engine) (g s/Group) (pg int) (seq int) (op int) (meta int) (src int) (dst int)
+              (n int) (dt int) (a int) (b int) (sizes vec)) -> (? Coll)
+    (let* ((w (len (s/group-members g))) (sh (s/shape op n w)) (sz (s/dtype-width dt))
+           (in (s/live-buffer st a)) (out (s/live-buffer st b)))
+      (if (or (null sh) (= sz 0) (< seq 0) (> seq 9223372036854775807) (> n 9223372036854775807)
+              (and (= op 4) (or (< meta 0) (>= meta w)))
+              (and (or (= op 1) (= op 3) (= op 8)) (or (< meta 0) (> meta 2)))
+              (and (= op 2) (not (= meta 0)))) nil
+        (let* ((ib (* (at sh 0) sz)) (ob (* (at sh 1) sz))
+               (in-ptr (if in (s/buffer-ptr in) src)) (out-ptr (if out (s/buffer-ptr out) dst)))
+          (if (and (s/span? in-ptr ib) (s/span? out-ptr ob)
+                (or (= a 0) (and in (= (s/buffer-dtype in) dt) (= (s/buffer-elements in) n) (<= ib (s/buffer-bytes in))))
+                (or (= b 0) (and out (= (s/buffer-dtype out) dt) (= (s/buffer-elements out) (at sh 1)) (<= ob (s/buffer-bytes out)))))
+            (make-Coll pg seq op meta in-ptr out-ptr n dt ib ob (at sh 2)
+              (c/channel-mode st pg op dt meta in-ptr out-ptr (s/imax ib ob) w) sizes a b)
+            nil)))))
+
+  ;; Packed multi callers supply one already packed slot pair and the original extents.
+  (def- sizes-fit? ((sizes vec) (i i64) (total int) (flat int) (width int)) -> bool
+    (if (= i (len sizes)) (= total flat)
+      (match (at sizes i)
+        ((: n int) (and (>= n 0) (<= n flat)
+                    (let* ((align (/ 16 width)) (next (+ total (* (/ (+ n (- align 1)) align) align))))
+                      (and (<= next flat) (sizes-fit? sizes (fx+ i 1) next flat width)))))
+        (_ nil))))
+
+  ;; A successful allgather returns every rank's proposal, in rank order.
+  (def- proposals-match? ((records any) (proposal vec) (w i64) (i i64)) -> bool
+    (and (vecp records) (= w (len records))
+      (or (= w i) (and (equal proposal (at records i)) (proposals-match? records proposal w (fx+ i 1))))))
+
+  ;; All ranks vote before eager payload dispatch, including NCCL proposals
+  ;; and plan rejections (empty vector). The wire record carries no local address.
+  (def- (approve-eager !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int)
+                            (g s/Group) (p (? Coll))) -> s/Step !e
+    (let ((w (len (s/group-members g))))
+      (if (= w 1) (s/make-Step st (if p 0 (s/invalid)) nil)
+        (let* ((mode (if p (coll-mode p) 0))
+               (proposal (if p (vec (coll-seq p) (coll-op p) (coll-n p) (coll-dt p) (coll-meta p) (coll-sizes p)
+                                 mode (if (= mode 0) 0 (at (c/channel-info st pg) 0))
+                                 (if (= mode 2) (s/engine-cap st) 0)) (vec)))
+               (r (s/call-driver d st 'collective-vote
+                    (vec (s/engine-stream st) (s/group-comm g) w (s/group-wait-ms g) proposal)))
+               (next (s/step-state r)))
+          (cond
+            ((not (= 0 (s/step-rc r))) (fault-collective d r pg g))
+            ((null p) (s/make-Step next (s/invalid) nil))
+            ((proposals-match? (s/step-value r) proposal w 0) (s/make-Step next 0 nil))
+            (t (s/make-Step next (s/rejected) nil)))))))
+
+  ;; Eager NCCL errors retire the group; a partially queued device protocol
+  ;; poisons because an interrupted phase sequence cannot be safely reused.
+  (def- (eager !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int) (g s/Group)
+                    (p (? Coll)) (out int)) -> s/Step !e
+    (let ((a (approve-eager d st pg g p)))
+      (if (or (not (= 0 (s/step-rc a))) (null p)) a
+        (let* ((mode (coll-mode p)) (st (s/step-state a)) (r (enqueue d st g p)) (next (s/step-state r)))
+          (cond
+            ((not (= 0 (s/engine-cause next))) r)
+            ((not (= 0 (s/step-rc r)))
+              (if (= mode 0) (fault-collective d r pg g) (s/poison next (s/step-rc r))))
+            ((= 0 (coll-count p)) (s/make-Step next 0 out))
+            (t
+              (let* ((q (s/call-driver d next 'stream-drain
+                          (vec (s/engine-stream next) (if (= mode 0) (s/group-wait-ms g) (c/os-wait-ms g)))))
+                     (done (if (and (= 0 (s/step-rc q)) (> mode 0)) (c/completion d (s/step-state q) pg) q)))
+                (if (= 0 (s/step-rc done)) (s/make-Step (s/step-state done) 0 out)
+                  (fault-collective d done pg g)))))))))
+
+  ;; Both capture and eager planning validate exact spans before driver submission.
+  (def (collect !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int) (seq int)
+                     (op int) (meta int) (a int) (b int) (n int) (dt int) (raw bool) (sizes vec)) -> s/Step !e
+    (let* ((g (s/live-group st pg)) (source (if raw nil (s/live-buffer st a)))
+           (n (if (and (not raw) source) (s/buffer-elements source) n))
+           (dt (if (and (not raw) source) (s/buffer-dtype source) dt))
+           (bad (or (not (s/handle? a)) (not (s/handle? b))
+                  (and (not raw) (or (null source) (not (has (s/engine-buffers st) b))))
+                  (and (= op 8) (or (<= (s/dtype-width dt) 0) (= (len sizes) 0) (> (len sizes) 512)
+                                 (not (sizes-fit? sizes 0 0 n (s/dtype-width dt)))))))
+           (p (if (and g (not bad)) (plan st g pg seq op meta (if raw a 0) (if raw b 0) n dt
+                                    (if raw 0 a) (if raw 0 b) sizes) nil)))
+      (cond
+        ((s/engine-pending st) (s/make-Step st (s/rejected) nil))
+        ((and g (= 0 (s/engine-capture st))) (eager d st pg g p b))
+        ((or (null p) (null g))
+          (let* ((id (s/engine-capture st)) (r (s/make-Step st (if g (s/invalid) (s/stale)) nil)))
+            (if (= id 0) r
+              (let* ((cg (map-get (s/engine-graphs st) id))
+                     (st (if (and g (= (s/graph-pg cg) -1))
+                           (s/put-graph st id (s/graph-with-gen (s/graph-with-pg cg pg) (s/group-gen g))) st)))
+                (capture-failed d (s/make-Step st (s/step-rc r) nil))))))
+        (t (capture-coll d st g p)))))
+
+  ;; Rejoin saved trailing compute and the just-recorded branch without duplicates.
+  (def- add-tip ((vs vec) (node int) (i i64)) -> vec
+    (cond ((= i (len vs)) (vec-push vs node)) ((= (at vs i) node) vs) (t (add-tip vs node (fx+ i 1)))))
+
+  ;; Once detached, both the operation and the rejoin have to succeed.
+  (def- (anchored !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cg s/Graph) (pg int) (ev int)) -> s/Step !e
+    (let* ((s0 (if (nodes? (s/graph-tail cg) 0) (snapshot d st) (s/make-Step st 0 (vec))))
+           (tip (s/step-value s0)) (anchor (and (= 0 (s/step-rc s0)) (nodes? tip 0)))
+           (detach (if anchor (s/call-driver d (s/step-state s0) 'capture-deps-set
+                                (vec (s/graph-stream cg) (s/graph-tail cg))) s0)))
+      (if (not (= 0 (s/step-rc detach))) detach
+        (let* ((next (s/step-state detach)) (g (s/live-group next pg))
+               (r (cond ((not (= ev 0)) (record d next ev)) ((null g) (s/make-Step next (s/stale) nil))
+                    (t (c/final-barrier d next pg g)))))
+          (if (or (not anchor) (not (= 0 (s/step-rc r)))) r
+            (let ((br (snapshot d (s/step-state r))))
+              (cond
+                ((not (= 0 (s/step-rc br))) br)
+                ((not (and (nodes? (s/step-value br) 0) (= 1 (len (s/step-value br))))) (s/make-Step (s/step-state br) (s/rejected) nil))
+                (t (s/call-driver d (s/step-state br) 'capture-deps-set
+                     (vec (s/graph-stream cg) (add-tip tip (at (s/step-value br) 0) 0)))))))))))
+
+  ;; Sparse tails get an anchored mark. The single-group final barrier is part of the hash.
+  (def- (prepare-end !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int) (cg s/Graph)) -> s/Step !e
+    (let* ((pg (s/graph-pg cg)) (g (s/live-group st pg))
+           (a (if (s/graph-sparse cg) (new-event d st id) (s/make-Step st 0 0)))
+           (ev (s/step-value a))
+           (b (if (and (= 0 (s/step-rc a)) (not (= ev 0))) (anchored d (s/step-state a) cg pg ev) a)))
+      (if (not (= 0 (s/step-rc b))) b
+        (let* ((st (s/step-state b)) (cg (s/graph-with-tail-mark (map-get (s/engine-graphs st) id) ev))
+               (many (or (> (map-len (s/graph-used cg)) 1)
+                       (and (> (s/graph-count cg) 0) (not (has (s/graph-used cg) pg)))))
+               (single (and g (> (s/graph-count cg) 0) (not many)))
+               (bar (and single (has (s/engine-channels st) pg)))
+               (hash (if single (s/hash-word (s/graph-hash cg) (if bar 4294967305 10) 8) (s/graph-hash cg)))
+               (cg (s/graph-with-barrier (s/graph-with-os cg (or (s/graph-os cg) bar)) bar))
+               (st (s/put-graph st id (s/graph-with-commit (s/graph-with-hash cg hash) (or many (and single (not bar)))))))
+          (if bar (anchored d st cg pg 0) (s/make-Step st 0 nil))))))
+
+  ;; An operation inside END that fails still owes peers their END rendezvous.
+  (def- (reject-end !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (r s/Step)) -> s/Step !e
+    (let* ((f (capture-failed d r)) (next (s/step-state f)))
+      (if (not (= 0 (s/engine-cause next))) f
+        (let ((j (join-pending d next)))
+          (if (= 0 (s/engine-cause (s/step-state j))) (s/make-Step (s/step-state j) (s/step-rc f) nil) j)))))
+
+  ;; Instantiation is outside CUDA capture. Failed local work still votes no.
+  (def- (finish-end !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int)) -> s/Step !e
+    (let* ((cg (map-get (s/engine-graphs st) id))
+           (end (s/acquired (s/call-driver d st 'capture-end (vec (s/graph-stream cg))) 0)))
+      (if (not (= 0 (s/step-rc end))) (reject-end d end)
+        (let* ((raw (s/step-value end)) (cg (s/graph-with-raw cg raw))
+               (st (s/put-graph (s/engine-with-capture (s/step-state end) 0) id cg))
+               (x (s/acquired (s/call-driver d st 'graph-instantiate (vec raw)) 0))
+               (st (s/step-state x)))
+          (if (not (= 0 (s/engine-cause st))) x
+            (let* ((cg (if (= 0 (s/step-rc x)) (s/graph-with-exec cg (s/step-value x)) cg))
+                   (st (s/put-graph st id cg)) (pg (s/graph-pg cg)) (vg (s/live-group st pg))
+                   (used (s/graph-used cg))
+                   (valid (and (= 0 (s/step-rc x)) (used-live? st used (map-keys used))))
+                   (v (cond (vg (verify d st pg vg 21 (s/graph-hash cg) (s/graph-count cg) 0 valid))
+                        ((and (= pg -1) valid) (s/make-Step st 0 nil))
+                        (t (s/make-Step st (s/stale) nil)))))
+              (cond
+                ((not (= 0 (s/engine-cause (s/step-state v)))) v)
+                ((and valid (= 0 (s/step-rc v))) (s/make-Step (s/step-state v) 0 id))
+                (t (let ((f (discard d (s/step-state v) id)))
+                     (if (= 0 (s/step-rc f)) (s/make-Step (s/step-state f)
+                       (if (= 0 (s/step-rc x)) (s/step-rc v) (s/step-rc x)) nil) f))))))))))
+
+  ;; Close, instantiate, then verify the schedule before publishing the graph.
+  (def (end !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine)) -> s/Step !e
+    (let ((id (s/engine-capture st)))
+      (if (= id 0) (join-pending d st)
+        (let ((p (prepare-end d st id (map-get (s/engine-graphs st) id))))
+          (if (= 0 (s/step-rc p)) (finish-end d (s/step-state p) id) (reject-end d p))))))
+
+  ;; Even a nonfatal destroy failure leaves pins in quarantine.
+  (def (free-graph !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int)) -> s/Step !e
+    (cond
+      ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+      ((not (has (s/engine-graphs st) id)) (s/make-Step st (s/stale) nil))
+      (t (let ((q (s/drain d st 10000)))
+           (if (= 0 (s/step-rc q)) (discard d (s/step-state q) id) q)))))
+
+  ;; Every failed verified launch aborts every participant, without freeing it.
+  (def- (abort-groups !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (ids list)) -> s/Step !e
+    (if (null ids) (s/make-Step st 0 nil)
+      (let* ((pg (car ids)) (g (s/live-group st pg)))
+        (if (null g) (abort-groups d st (cdr ids))
+          (let ((r (abort-group d st pg g)))
+            (if (= 0 (s/step-rc r)) (abort-groups d (s/step-state r) (cdr ids)) r))))))
+
+  ;; Include V once for distributed graphs, even if only subgroups did work.
+  (def- participants ((cg s/Graph)) -> list
+    (let ((v (s/graph-pg cg)) (u (s/graph-used cg)))
+      (if (or (= (s/graph-count cg) 0) (< v 0) (has u v)) (map-keys u) (cons v (map-keys u)))))
+
+  ;; The exact first failing launch is returned unless abort/drain itself fails.
+  (def- (launch-failed !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (r s/Step) (cg s/Graph) (i int)) -> s/Step !e
+    (let ((st (s/step-state r)))
+      (cond
+        ((not (= 0 (s/engine-cause st))) r)
+        (t (let ((a (abort-groups d st (participants cg))))
+             (if (not (= 0 (s/step-rc a))) a
+               (let ((q (s/drain d (s/step-state a) 10000)))
+                 (if (= 0 (s/step-rc q)) (s/make-Step (s/step-state q) (s/step-rc r) (s/step-value r)) q))))))))
+
+  ;; Issue up to 32 self-clocked launches before the next bounded wait.
+  (def- (launch-chunk !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cg s/Graph)
+                          (i int) (stop int)) -> s/Step !e
+    (if (= i stop) (s/make-Step st 0 nil)
+      (let ((r (s/call-driver d st 'graph-launch (vec (s/graph-exec cg) (s/graph-stream cg)))))
+        (if (= 0 (s/step-rc r)) (launch-chunk d (s/step-state r) cg (+ i 1) stop)
+          (launch-failed d r cg i)))))
+
+  ;; A successful stream wait is followed by error-word readback on each OS lane.
+  (def- (check-channels !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (ids list)) -> s/Step !e
+    (if (null ids) (s/make-Step st 0 nil)
+      (let ((r (if (has (s/engine-channels st) (car ids)) (c/completion d st (car ids)) (s/make-Step st 0 nil))))
+        (if (= 0 (s/step-rc r)) (check-channels d (s/step-state r) (cdr ids)) r))))
+
+  ;; Device error readback fails the replay and aborts every participant before draining.
+  (def- (replay-completion !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cg s/Graph)) -> s/Step !e
+    (let* ((ids (if (s/graph-barrier cg) (participants cg) (map-keys (s/graph-used cg))))
+           (r (if (s/graph-os cg) (check-channels d st ids) (s/make-Step st 0 nil))))
+      (if (= 0 (s/step-rc r)) r (launch-failed d r cg 0))))
+
+  ;; Driver wait uses mark spans, tail mark and group deadlines to bound async progress.
+  (def- (launch-all !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (cg s/Graph)
+                        (marks list) (i int) (repeat int) (chunk int)) -> s/Step !e
+    (if (= i repeat) (s/make-Step st 0 nil)
+      (let* ((j (s/imin (+ i chunk) repeat)) (r (launch-chunk d st cg i j)))
+        (if (not (= 0 (s/step-rc r))) r
+          (let* ((st (s/step-state r))
+                 (q (s/call-driver d st 'graph-wait (vec (s/graph-stream cg) (s/engine-launch-wait st)
+                      marks (s/graph-tail-mark cg) (s/graph-used cg) (s/engine-channels st)))))
+            (if (not (= 0 (s/step-rc q))) (s/poison (s/step-state q) (s/step-rc q))
+              (let ((done (replay-completion d (s/step-state q) cg)))
+                (if (= 0 (s/step-rc done)) (launch-all d (s/step-state done) cg marks j repeat chunk) done))))))))
+
+  ;; A declaration may require END consensus, but only recorded collectives
+  ;; make replay distributed. A distributed local reject still joins RUN.
+  (def (run !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (id int) (repeat int) (sync bool)) -> s/Step !e
+    (let ((cg (map-get-or (s/engine-graphs st) id nil)))
+      (cond
+        ((s/engine-pending st) (s/make-Step st (s/rejected) nil))
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((or (null cg) (= (s/graph-exec cg) 0)) (s/make-Step st (s/stale) nil))
+        (t
+          (let* ((pg (s/graph-pg cg)) (used (s/graph-used cg))
+                 (local (= (s/graph-count cg) 0)) (vg (if local nil (s/live-group st pg)))
+                 (valid (and (or local sync) (> repeat 0) (or local (<= repeat 4096)) (used-live? st used (map-keys used))))
+                 (v (cond
+                      (local (s/make-Step st (if valid 0 (s/invalid)) nil))
+                      ((and vg (= (s/group-gen vg) (s/graph-gen cg)))
+                        (verify d st pg vg 20 (s/graph-hash cg) (s/graph-count cg) repeat valid))
+                      (t (s/make-Step st (s/stale) nil)))))
+            (if (not (= 0 (s/step-rc v))) v
+              (let* ((chunk (if (and (s/graph-all-os cg) (= (map-len used) 1) (has used pg)) 32 1))
+                     (r (if (and local (not sync)) (launch-chunk d (s/step-state v) cg 0 repeat)
+                          (launch-all d (s/step-state v) cg (reverse (s/graph-marks cg)) 0 repeat chunk))))
+                (if (not (= 0 (s/step-rc r))) r
+                  (let* ((st (s/step-state r)) (vg (if local nil (s/live-group st pg)))
+                         (k (if (and vg (s/graph-commit cg))
+                              (verify d st pg vg 22 (s/graph-hash cg) (s/graph-count cg) repeat t)
+                              (s/make-Step st 0 nil))))
+                    (if (= 0 (s/step-rc k))
+                      (s/make-Step (s/put-graph (s/step-state k) id (s/graph-with-runs cg (+ repeat (s/graph-runs cg)))) 0 repeat)
+                      ;; COMMIT rejection is after launch, so retire every participant.
+                      (let ((a (abort-groups d (s/step-state k) (participants cg))))
+                        (if (= 0 (s/step-rc a)) (s/make-Step (s/step-state a) (s/step-rc k) nil) a)))))))))))))

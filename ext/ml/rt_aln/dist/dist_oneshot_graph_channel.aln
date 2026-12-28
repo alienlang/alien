@@ -1,0 +1,320 @@
+;; One-shot setup, ordered voting, peer mappings, and the device epoch protocol.
+(module dist_oneshot_graph_channel
+  (import dist_oneshot_graph_state :as s)
+  (export setup close-channel channel-mode submit final-barrier channel-info os-wait-ms completion signal-abort)
+
+  ;; Setup inputs (including the transport preference) are host agreement results.
+  ;; Each vote has one record per rank, with an authenticated membership ID and
+  ;; opaque handle bytes, never a remote VA or a remote CUDA ordinal.
+  (struct Setup (pg int) (group s/Group) (transport int) (bytes int) (geom vec)
+    (region int) (multicast int) (ctl int) (host int) (hctl int) (peers map) (undo list))
+
+  ;; Device arithmetic follows the double-buffered native layout. Host has
+  ;; separate reduced chunks and flags for a second shot.
+  (def- align ((x int) (n int)) -> int (* (/ (+ x (- n 1)) n) n))
+
+  ;; {slot, flag offset, chunk, reduced offset, second flags, mapped bytes, nonce offset}.
+  (def- geometry ((w int) (b int) (tr int)) -> vec
+    (let* ((slot (align b 256)) (flag (* 2 (* (if (= tr 4) 1 w) slot)))
+           (reg (+ flag (if (= tr 4) 1024 16384)))
+           (chunk (if (= tr 1) (align (+ (/ slot w) 16) 256) 0))
+           (flag2 (+ reg (* (* 2 w) chunk)))
+           (nonce (+ flag2 8192)))
+      (if (= tr 1) (vec slot flag chunk reg flag2 (align (+ nonce 64) 4096) nonce)
+        (vec slot flag 0 0 0 reg 0))))
+
+  ;; Keep only transports advertised by all participants.
+  (def- select-transports ((mask int) (xs list)) -> list
+    (cond
+      ((null xs) nil)
+      ((= 0 (mod (/ mask (car xs)) 2)) (select-transports mask (cdr xs)))
+      (t (cons (car xs) (select-transports mask (cdr xs))))))
+
+  ;; Highest capability first, then the group's agreed host/P2P preference.
+  (def- candidates ((mask int) (p2p bool)) -> list
+    (select-transports mask (if p2p (list 4 2 1) (list 4 1 2))))
+
+  ;; Keep each acquired object reachable in the engine before another call.
+  (def- keep ((st s/Engine) (c Setup)) -> s/Engine
+    (let* ((g (setup-group c)) (z (setup-geom c)) (tr (setup-transport c))
+           (ch (s/make-Channel (s/group-gen g) tr (setup-bytes c) (if (= tr 1) (s/group-two g) 0)
+                 (at z 0) (at z 1) (at z 2) (at z 3) (at z 4) (setup-region c) (setup-multicast c)
+                 (setup-ctl c) (setup-host c) (setup-hctl c) (setup-peers c) (setup-undo c))))
+      (s/engine-with-channels st (map-put (s/engine-channels st) (setup-pg c) ch))))
+
+  ;; Close only after all compute and communication streams are known quiet.
+  (def (close-channel !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int)) -> s/Step !e
+    (let ((ch (map-get-or (s/engine-channels st) pg nil)))
+      (cond
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((null ch) (s/make-Step st 0 nil))
+        (t
+          (let ((q (s/drain d st 10000)))
+            (if (not (= 0 (s/step-rc q))) q
+              (let* ((f (s/release d (s/step-state q) (s/channel-cleanup ch))) (next (s/step-state f)))
+                (if (not (= 0 (s/step-rc f))) f
+                  (s/make-Step (s/engine-with-channels next (map-del (s/engine-channels next) pg)) 0 nil)))))))))
+
+  ;; Setup resources are added immediately, including on the later vote-no path.
+  (def- (get-resource !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)
+                          (op sym) (args vec) (bytes int) (drop-op sym)) -> s/Step !e
+    (let ((r (s/acquired (s/call-driver d st op args) bytes)))
+      (if (not (= (s/step-rc r) 0)) (s/make-Step (s/step-state r) (s/step-rc r) c)
+        (let* ((ptr (s/step-value r))
+               (next (setup-with-undo c (cons (cons drop-op (vec ptr)) (setup-undo c)))))
+          (s/make-Step (keep (s/step-state r) next) 0 (cons next ptr))))))
+
+  ;; Common host abort and GPU epoch control start before any candidate is published.
+  (def- (control !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)) -> s/Step !e
+    (let ((a (get-resource d st c 'alloc (vec 256) 256 'free)))
+      (if (not (= 0 (s/step-rc a))) a
+        (let* ((p (s/step-value a)) (c (setup-with-ctl (car p) (cdr p)))
+               (b (get-resource d (keep (s/step-state a) c) c 'host-alloc (vec 4096) 4096 'host-free)))
+          (if (not (= 0 (s/step-rc b))) b
+            (let* ((v (s/step-value b)) (c (setup-with-host (car v) (cdr v)))
+                   (m (s/acquired (s/call-driver d (keep (s/step-state b) c) 'host-device
+                                   (vec (setup-host c))) 4096)))
+              (if (not (= (s/step-rc m) 0)) (s/make-Step (s/step-state m) (s/step-rc m) c)
+                (let* ((c (setup-with-hctl c (s/step-value m))) (st (keep (s/step-state m) c))
+                       (q (s/call-driver d st 'control-init
+                            (vec (s/engine-stream st) (setup-ctl c) (setup-host c) 1))))
+                  (s/make-Step (s/step-state q) (s/step-rc q) c)))))))))
+
+  ;; The local P2P region must be initialized and drained before exporting it.
+  (def- (prepare-p2p !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)) -> s/Step !e
+    (let* ((n (at (setup-geom c) 5)) (a (get-resource d st c 'alloc (vec n) n 'free)))
+      (if (not (= 0 (s/step-rc a))) a
+        (let* ((p (s/step-value a)) (c (setup-with-region (car p) (cdr p)))
+               (st (keep (s/step-state a) c))
+               (z (s/call-driver d st 'zero (vec (s/engine-stream st) (setup-region c) n)))
+               (q (if (= 0 (s/step-rc z)) (s/drain d (s/step-state z) 10000) z))
+               (x (if (= 0 (s/step-rc q)) (s/call-driver d (s/step-state q) 'ipc-export (vec (setup-region c))) q)))
+          (s/make-Step (s/step-state x) (s/step-rc x) (cons c (s/step-value x)))))))
+
+  ;; Host and multicast transport acquisition are paired with adapter destructors.
+  ;; The adapter authenticates the SHM owner/mode/size and token at nonce offset,
+  ;; or the multicast handle source. The prepare handle owns all later mappings.
+  (def- (prepare !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)) -> s/Step !e
+    (let* ((a (control d st c)) (c (s/step-value a)) (next (s/step-state a)))
+      (cond
+        ((not (= 0 (s/step-rc a))) (s/make-Step next (s/step-rc a) (cons c nil)))
+        ((= (setup-transport c) 2)
+          (let ((p (prepare-p2p d next c)))
+            (if (pairp (s/step-value p)) p
+              (s/make-Step (s/step-state p) (s/step-rc p) (cons c nil)))))
+        (t
+          (let* ((g (setup-group c))
+                 (p (s/call-driver d next 'transport-prepare
+                      (vec (setup-transport c) (setup-pg c) (s/group-gen g) (s/group-rank g)
+                        (len (s/group-members g)) (at (setup-geom c) 5) (at (setup-geom c) 6)))))
+            (if (not (= 0 (s/step-rc p))) (s/make-Step (s/step-state p) (s/step-rc p) (cons c nil))
+              (let* ((v (s/step-value p)) (h (if (vecp v) (vec-get-or v 0 0) 0)))
+                (if (not (s/handle? h)) (s/poison (s/step-state p) (s/bad-driver))
+                  (let ((c (setup-with-undo c (cons (cons 'transport-drop (vec h)) (setup-undo c)))))
+                    (s/make-Step (keep (s/step-state p) c) 0 (cons c (vec-get-or v 1 nil))))))))))))
+
+  ;; P2P cache is per local CUDA context and physical peer device, not rank.
+  (def- (enable-peer !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (device int)) -> s/Step !e
+    (if (has (s/engine-peers st) device) (s/make-Step st 0 nil)
+      (let ((p (s/call-driver d st 'peer-capable (vec device))))
+        (cond
+          ((not (= 0 (s/step-rc p))) p)
+          ((not (equal (s/step-value p) t)) (s/make-Step (s/step-state p) (s/unsupported) nil))
+          (t
+            (let* ((e (s/call-driver d (s/step-state p) 'peer-enable (vec device))) (st (s/step-state e)))
+              (if (not (= 0 (s/step-rc e))) e
+                (s/make-Step (s/engine-with-peers st (map-put (s/engine-peers st) device t)) 0 nil))))))))
+
+  ;; Validate every vote before opening any handle. Match local votes as well.
+  (def- votes-ok? ((rows any) (phase int) (ms vec) (tr int) (tag int) (i i64)) -> bool
+    (and (vecp rows) (= (len ms) (len rows))
+      (or (= i (len ms))
+        (let* ((r (at rows i)) (valid (and (vecp r) (= (len r) 7)))
+               (h (if valid (at r 6) nil)))
+          (and valid (equal (at r 0) 827544399) (equal (at r 1) i)
+            (equal (at r 2) tr) (equal (at r 3) tag) (equal (at r 4) t) (equal (at r 5) (at ms i))
+            (or (not (= phase 1)) (not (= tr 2)) (and (stringp h) (= (len h) 64)))
+            (votes-ok? rows phase ms tr tag (fx+ i 1)))))))
+
+  ;; Collective rendezvous for setup phases 1, 2 (multicast add), and 3 (mapping).
+  (def- (vote !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)
+                   (phase int) (ok bool) (token any)) -> s/Step !e
+    (let* ((g (setup-group c)) (tr (setup-transport c)) (tag (+ (* (setup-bytes c) 256) tr))
+           (rank (s/group-rank g)) (w (len (s/group-members g)))
+           (r (s/call-driver d st 'setup-vote
+                (vec (s/engine-stream st) (s/group-comm g) w phase
+                  (vec 827544399 rank tr tag ok (at (s/group-members g) rank) token)))))
+      (cond
+        ((not (= 0 (s/step-rc r))) (s/poison (s/step-state r) (s/step-rc r)))
+        ((and ok (votes-ok? (s/step-value r) phase (s/group-members g) tr tag 0)) r)
+        (t (s/make-Step (s/step-state r) (s/rejected) nil)))))
+
+  ;; Open peer IPC memory exactly once per rank; close only on an idle stream.
+  (def- (open-peers !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)
+                         (rows vec) (i i64)) -> s/Step !e
+    (let* ((g (setup-group c)) (n (at (setup-geom c) 5)))
+      (cond
+        ((= i (len (s/group-members g))) (s/make-Step st 0 c))
+        ((= i (s/group-rank g))
+          (let ((c (setup-with-peers c (map-put (setup-peers c) i (setup-region c)))))
+            (open-peers d (keep st c) c rows (fx+ i 1))))
+        (t
+          (let* ((row (at rows i))
+                 ;; Resolve the authenticated member to an ordinal in *this* CUDA context.
+                 (a (s/call-driver d st 'peer-device (vec (s/group-comm g) i (at row 5))))
+                 (p (if (not (= 0 (s/step-rc a))) a
+                      (match (s/step-value a)
+                        ((: dev int) (if (and (>= dev 0) (<= dev 2147483647)) (enable-peer d (s/step-state a) dev)
+                                       (s/make-Step (s/step-state a) (s/unsupported) nil)))
+                        (_ (s/make-Step (s/step-state a) (s/bad-driver) nil))))))
+            (if (not (= 0 (s/step-rc p))) (s/make-Step (s/step-state p) (s/step-rc p) c)
+              (let ((o (get-resource d (s/step-state p) c 'ipc-open (vec (at row 6) n 1) n 'ipc-close)))
+                (if (not (= 0 (s/step-rc o))) o
+                  (let* ((v (s/step-value o)) (c (setup-with-peers (car v) (map-put (setup-peers c) i (cdr v)))))
+                    (open-peers d (keep (s/step-state o) c) c rows (fx+ i 1)))))))))))
+
+  ;; For multimem all devices vote yes before mapping. Return local [UC VA, MC VA];
+  ;; host transport returns [region VA, 0]. No address is exchanged in the vote.
+  (def- (map-transport !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup) (rows vec)) -> s/Step !e
+    (let* ((tr (setup-transport c)) (h (at (cdar (setup-undo c)) 0))
+           (r (if (= tr 4)
+                (let ((a (s/call-driver d st 'multicast-add (vec h (at (at rows 0) 6) (at (setup-geom c) 1)))))
+                  (vote d (s/step-state a) c 2 (= 0 (s/step-rc a)) nil))
+                (s/make-Step st 0 nil))))
+      (if (not (= 0 (s/step-rc r))) (s/make-Step (s/step-state r) (s/step-rc r) c)
+        (let* ((n (at (setup-geom c) 5))
+               (o (s/call-driver d (s/step-state r) 'transport-map
+                    (vec h (at (at rows 0) 6) n (at (setup-geom c) 6))))
+               (next (s/step-state o)) (v (s/step-value o)))
+          (cond
+            ((not (= 0 (s/step-rc o))) (s/make-Step next (s/step-rc o) c))
+            ;; The prepare handle owns both maps, including on a vote-no path.
+            ((not (and (vecp v) (= 2 (len v)) (s/span? (at v 0) n)
+                    (if (= tr 4) (and (s/span? (at v 1) n) (not (= (at v 0) (at v 1)))) (equal (at v 1) 0))))
+              (s/make-Step next (s/bad-driver) c))
+            (t (let ((c (setup-with-multicast (setup-with-region c (at v 0)) (at v 1))))
+                 (s/make-Step (keep next c) 0 c))))))))
+
+  ;; Unanimous mapping vote precedes use or unpublishing the shared setup name.
+  (def- (try-channel !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (c Setup)) -> s/Step !e
+    (let ((p (prepare d st c)))
+      (if (not (= 0 (s/engine-cause (s/step-state p)))) p
+        (let* ((pv (s/step-value p)) (c (car pv))
+               (v (vote d (s/step-state p) c 1 (= 0 (s/step-rc p)) (cdr pv)))
+               (mapped (cond
+                         ((= (s/step-rc v) (s/poisoned)) v)
+                         ((not (= 0 (s/step-rc v)))
+                           (if (= (setup-transport c) 4) (vote d (s/step-state v) c 2 nil nil)
+                             (s/make-Step (s/step-state v) (s/rejected) c)))
+                         ((= (setup-transport c) 2) (open-peers d (s/step-state v) c (s/step-value v) 0))
+                         (t (map-transport d (s/step-state v) c (s/step-value v)))))
+               (f (vote d (s/step-state mapped) c 3 (= 0 (s/step-rc mapped)) nil)))
+          (if (and (= (s/step-rc f) 0) (= (setup-transport c) 1) (= (s/group-rank (setup-group c)) 0))
+            (let ((u (s/call-driver d (s/step-state f) 'transport-unlink (vec (at (cdar (setup-undo c)) 0)))))
+              (if (= 0 (s/engine-cause (s/step-state u))) (s/make-Step (s/step-state u) 0 nil) u))
+            f)))))
+
+  ;; A fallback is allowed only after all peers complete the candidate votes.
+  (def- (try-candidates !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine)
+                             (pg int) (g s/Group) (cs list)) -> s/Step !e
+    (if (null cs) (s/make-Step st (s/unsupported) nil)
+      (let* ((tr (car cs)) (w (len (s/group-members g)))
+             (b (if (and (not (= tr 4)) (>= (s/group-mask g) 4))
+                  (s/imin 65536 (s/group-limit g)) (s/group-limit g)))
+             (c (make-Setup pg g tr b (geometry w b tr) 0 0 0 0 0 (make-map) nil))
+             (r (try-channel d (keep st c) c)))
+        (cond
+          ((= 0 (s/step-rc r)) (s/make-Step (s/step-state r) 0 tr))
+          ((not (= (s/rejected) (s/step-rc r))) r)
+          (t (let ((f (close-channel d (s/step-state r) pg)))
+               (if (= 0 (s/step-rc f)) (try-candidates d (s/step-state f) pg g (cdr cs)) f)))))))
+
+  ;; Only the already-negotiated config can trigger setup. Never load during capture.
+  (def (setup !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int) (prefer-p2p bool)) -> s/Step !e
+    (let* ((g (s/live-group st pg)) (ch (map-get-or (s/engine-channels st) pg nil)))
+      (cond
+        ((s/engine-pending st) (s/make-Step st (s/rejected) nil))
+        ((not (= 0 (s/engine-capture st))) (s/make-Step st (s/capturing) nil))
+        ((null g) (s/make-Step st (s/stale) nil))
+        (ch (s/make-Step st 0 (s/channel-transport ch)))
+        ((or (not (s/group-graph-ok g)) (= (s/group-host g) 0) (< (len (s/group-members g)) 2)
+           (> (len (s/group-members g)) 8) (<= (s/group-limit g) 0)) (s/make-Step st (s/unsupported) nil))
+        (t (try-candidates d st pg g (candidates (s/group-mask g) prefer-p2p))))))
+
+  ;; Propose 0=NCCL, 1=one shot, 2=two shots. Packed AllReduce uses the same kernels.
+  ;; Unaligned pointers (either end) and missing/closed channels propose NCCL;
+  ;; this is not a unilateral fallback. Eager votes and END compare the mode.
+  (def channel-mode ((st s/Engine) (pg int) (op int) (dt int) (meta int) (src int) (dst int) (size int) (w int)) -> int
+    (let ((ch (map-get-or (s/engine-channels st) pg nil)))
+      (cond
+        ((or (not (or (= op 1) (= op 8))) (null ch) (<= size 0) (> size (s/channel-limit ch))
+           (not (= 0 (mod src 16))) (not (= 0 (mod dst 16)))
+           (not (or (= dt 0) (= dt 8))) (not (or (= meta 0) (= meta 2)))
+           (and (= 4 (s/channel-transport ch)) (= dt 0) (= meta 2))) 0)
+        ((and (= 1 (s/channel-transport ch)) (>= w 3) (> (s/channel-two ch) 0)
+           (>= size (s/channel-two ch)) (= 0 (mod size 16)) (<= size (* w (s/channel-chunk ch)))) 2)
+        (t 1))))
+
+  ;; Native kernel deadline includes one second of device-side grace.
+  (def- device-wait-ms ((g s/Group)) -> int (+ (s/imin (s/group-wait-ms g) 2592000000) 1000))
+
+  ;; Allow the kernel to publish its deadline error before the host wait expires.
+  (def os-wait-ms ((g s/Group)) -> int (+ (device-wait-ms g) 1000))
+
+  ;; Epoch and parity live in device control state, not in the captured graph.
+  (def- descriptor ((g s/Group) (c s/Channel)) -> vec
+    (vec (s/channel-transport c) (s/channel-region c) (s/channel-ctl c) (s/channel-hctl c)
+      (s/channel-peers c) (s/channel-slot c) (s/channel-flag c) (s/channel-chunk c) (s/channel-reduced c)
+      (s/channel-flag2 c) (s/group-rank g) (len (s/group-members g)) (* (device-wait-ms g) 1000000)
+      (s/channel-multicast c)))
+
+  ;; os-stage takes a plan with op 1 for all-reduce or op 8 for packed all-reduce.
+  ;; Publish is a system release and wait for every rank's epoch. Retire waits
+  ;; for readers before advancing parity.
+  ;; An adapter may fuse these phases into kernels but must preserve the order.
+  (def- (phases !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (ops list) (args vec)) -> s/Step !e
+    (if (null ops) (s/make-Step st 0 nil)
+      (let ((r (s/call-driver d st (car ops) args)))
+        (if (= 0 (s/step-rc r)) (phases d (s/step-state r) (cdr ops) args) r))))
+
+  ;; Dispatch only after all argument and range checks. The adapter owns kernel
+  ;; bodies, NCCL marshalling, and the device-side bounded acquire/release loops.
+  (def (submit !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int) (g s/Group)
+                    (op int) (mode int) (src int) (dst int) (in-bytes int) (out-bytes int)
+                    (count int) (dt int) (meta int)) -> s/Step !e
+    (if (= count 0) (s/make-Step st 0 nil)
+      (let ((stream (s/engine-stream st)))
+        (if (= mode 0)
+          (s/call-driver d st 'nccl-collective (vec stream (s/group-comm g) op src dst in-bytes out-bytes count dt meta))
+          (let* ((ch (map-get (s/engine-channels st) pg))
+                 (plan (vec op src dst in-bytes out-bytes count dt meta mode (s/engine-cap st)))
+                 (ops (if (= mode 2) '(os-stage os-publish os-reduce os-republish os-consume os-retire)
+                        '(os-stage os-publish os-consume os-retire))))
+            (phases d st ops (vec stream (descriptor g ch) plan)))))))
+
+  ;; A late rank must observe a final epoch even if earlier collectives finished.
+  (def (final-barrier !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int) (g s/Group)) -> s/Step !e
+    (let ((ch (map-get (s/engine-channels st) pg)))
+      (s/call-driver d st 'os-final (vec (s/engine-stream st) (descriptor g ch)))))
+
+  ;; CUDA stream success does not prove that peers completed the device protocol.
+  (def (completion !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int)) -> s/Step !e
+    (let* ((ch (map-get (s/engine-channels st) pg))
+           (r (s/call-driver d st 'os-error (vec (s/channel-host ch)))))
+      (if (not (= 0 (s/step-rc r))) r
+        (let ((next (s/step-state r)))
+          (match (s/step-value r)
+            ((: word int) (cond ((= word 0) r)
+                          ((and (> word 0) (<= word 4294967295)) (s/make-Step next (s/device-error) word))
+                          (t (s/make-Step next (s/bad-driver) nil))))
+            (_ (s/make-Step next (s/bad-driver) nil)))))))
+
+  ;; Wake device-side waiters before attempting communicator abort.
+  (def (signal-abort !e) ((d (dyn (s/DistOneshotGraphDriver !e))) (st s/Engine) (pg int)) -> s/Step !e
+    (let ((ch (map-get-or (s/engine-channels st) pg nil)))
+      (if ch (s/call-driver d st 'os-abort (vec (s/channel-host ch))) (s/make-Step st 0 nil))))
+
+  ;; Return actual transport (0 means not ready), agreed bytes, and crossover.
+  (def channel-info ((st s/Engine) (pg int)) -> vec
+    (let ((ch (map-get-or (s/engine-channels st) pg nil)))
+      (if ch (vec (s/channel-transport ch) (s/channel-limit ch) (s/channel-two ch)) (vec 0 0 0)))))
