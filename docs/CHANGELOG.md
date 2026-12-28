@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added a seeded structure-aware fuzz suite for the pure ML runtime's Safetensors, wire, reply, number and PTX cache
+  parsers and all 30 Metal and Vulkan helper exports. It checks 4,458 cases with exact refusals at `-O2`, `-O1` and with
+  a 64 KiB GC nursery, without a C compiler.
 - Added a Linux shared-library test that audits all 92 ML runtime exports and checks all 79 public FFI and DLPack
   calls against the CPU contract. When a candidate is supplied, it also compares results and diagnostics with the C library.
 - Native Alien CPU tests now check fused math, HSTU, table-batched embeddings, BF16 packed logits and pack lifetime,

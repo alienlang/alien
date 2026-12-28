@@ -1,0 +1,333 @@
+;;; Structure-aware fuzzing of all 10 Metal adapter exports through their C ABI.
+;;; Expected values come from the documented contracts, not from the helper formulas. A valid request is checked with
+;;; its complete output, then each span, handle and dimension is broken alone and must give its own status.
+(module p3_io_fuzz_metal
+  (import p3_io_fuzz_kit :as k)
+  (export metal-fuzz)
+
+  ;; ---- Sizes, handles, slots and the pool ----
+
+  ;; Metal size class of x.
+  (def- round! ((f int) (x int)) -> int !ffi (call-c-fn (c-fn (i64) -> i64) f x))
+
+  ;; Size classes as stated values around every 4096*k + 1 boundary, then the same boundaries at random k.
+  (def- round-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (let ((f (car ps)))
+      (+ (k/total (k/maps (lambda ((r (list int))) (k/same (cat "metal round " (str (car r))) (nth 1 r) (round! f (car r))))
+           '((0 16) (1 16) (16 16) (17 32) (2048 2048) (2049 4096) (4095 4096) (4096 4096) (4097 8192) (8191 8192) (8192 8192)
+             (8193 12288) (65535 65536) (65536 65536) (65537 69632) (9223372036854775807 -9223372036854775808)
+             (-4097 -4096) (-4096 -4096) (-4095 -4095) (-1 -1))) 0)
+         (k/rounds 0 n 0 (lambda ((i i64))
+           (let* ((pages (fx+ 2 (k/rnd (k/case-seed 10 i) 1 1048576))) (b (fx* pages 4096)))
+             (k/same (cat "metal round " (str i) " pages " (str pages)) (list b b (fx+ b 4096) (fx+ b 4096))
+               (list (round! f (fx- b 1)) (round! f b) (round! f (fx+ b 1))
+                     (round! f (fx+ b (fx+ 2 (k/rnd (k/case-seed 10 i) 2 4095))))))))))))
+
+  ;; A handle is a nonzero 48-bit generation above a 12-bit index.
+  (def- handle-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 11 i)) (idx (k/rnd seed 1 4096))
+             (old (nth (fxmod i 4) (list (k/rnd seed 2 4294967296) (fx+ 281470681743360 (k/rnd seed 2 4294967294)) 281474976710654
+                                         281474976710655)))
+             (gen (if (= old 281474976710655) 1 (+ old 1))))
+        (k/same (cat "metal handle " (str i)) (list (+ (* gen 4096) idx) (+ (* gen 4096) idx))
+          (list (call-c-fn (c-fn (i64 i64) -> i64) (car ps) idx old)
+                (call-c-fn (c-fn (i64 i64) -> i64) (car ps) (fx+ idx 4096) (+ old 281474976710656))))))))
+
+  ;; Occupied slots with one byte at off marking use, and slot number free unused.
+  (def- slot-table ((seed i64) (j i64) (n i64) (stride i64) (off i64) (free i64)) -> str
+    (if (fx= j n) ""
+      (cat (k/patch-byte (k/noise seed (fx* 64 j) stride) off
+                         (bytes-byte (if (fx= j free) 0 (fx+ 1 (k/rnd seed (fx+ 9000 j) 255)))))
+           (slot-table seed (fx+ j 1) n stride off free))))
+
+  ;; Slot search over the first n1 bytes of x.
+  (def- alloc! ((f int) (x str) (n1 i64) (stride i64) (off i64)) -> int !ffi
+    (car (k/native "metal alloc" (list x) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) f (car bs) n1 stride off)))))
+
+  ;; First free slot, then the same table cut just before that slot ends, and invalid layouts.
+  (def- alloc-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    ;; A handle has 12 index bits, so slot 4095 is the last usable one.
+    (k/rounds 0 n (let ((full (k/repeat-byte 4095 1)))
+                    (k/same "metal alloc index limit" '(4095 -1)
+                      (list (alloc! (car ps) (cat full (bytes-byte 0)) 4096 1 0)
+                            (alloc! (car ps) (cat full (bytes-byte 1) (bytes-byte 0)) 4097 1 0)))) (lambda ((i i64))
+      (let* ((seed (k/case-seed 12 i)) (stride (fx+ 1 (k/rnd seed 1 60))) (off (k/rnd seed 2 stride))
+             (slots (fx+ 1 (k/rnd seed 3 12)))
+             (free (k/rnd seed 4 slots)) (x (slot-table seed 0 slots stride off free)) (f (car ps)))
+        (k/same (cat "metal alloc " (str i)) (list free -1 -1 -1 -1 -1)
+          (list (alloc! f x (len x) stride off) (alloc! f x (fx- (fx* (fx+ free 1) stride) 1) stride off)
+                (alloc! f x (len x) stride stride)
+                (alloc! f x (len x) stride -1) (alloc! f x (len x) 0 0) (alloc! f x (len x) (fx+ (len x) 1) 0)))))))
+
+  ;; Resolves a handle against a whole table.
+  (def- resolve! ((f int) (x str) (h int) (layout int)) -> int !ffi
+    (car (k/native "metal resolve" (list x) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) f h (car bs) (len x) layout)))))
+
+  ;; One live slot in a noisy table. Eight single defects of the slot, handle, table and layout must all be refused.
+  (def- resolve-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 13 i)) (o (k/rnd seed 1 40)) (stride (fx+ o (fx+ 17 (k/rnd seed 2 20))))
+             (slots (fx+ 1 (k/rnd seed 3 12)))
+             (idx (k/rnd seed 4 slots)) (base (fx* idx stride)) (gen (fx+ 1 (k/rnd seed 5 4294967295)))
+             (h (fx+ (fx* gen 4096) idx))
+             (at-buf (fx+ base o)) (at-gen (fx+ at-buf 8)) (at-use (fx+ at-buf 16)) (f (car ps))
+             (layout (lambda ((buf i64)) (fx+ stride (fx+ (fxshl (fx+ o 16) 16) (fx+ (fxshl (fx+ o 8) 24) (fxshl buf 32))))))
+             (x (k/patch-byte (k/noise seed 100 (fx* slots stride)) at-buf
+                              (cat (k/le64 (list (fx+ 1 (k/rnd seed 6 99)) gen)) (bytes-byte 1)))))
+        (k/same (cat "metal resolve " (str i)) (list idx -1 -1 -1 -1 -1 -1 -1 -1)
+          (list (resolve! f x h (layout o)) (resolve! f (k/patch-byte x at-use (bytes-byte 0)) h (layout o))
+                (resolve! f (k/patch-byte x at-buf (k/le64 '(0))) h (layout o))
+                (resolve! f (k/patch-byte x at-gen (k/le64 (list (fx+ gen 1)))) h (layout o))
+                (resolve! f x (+ h 1152921504606846976) (layout o))
+                (resolve! f (sub x 0 (fx- (fx+ base stride) 1)) h (layout o)) (resolve! f x h (layout (fx- stride 7)))
+                ;; A matching generation beyond 48 bits, and the null handle on a live slot of generation 0.
+                (resolve! f (k/patch-byte x at-gen (k/le64 '(281474976710656))) (+ 1152921504606846976 idx) (layout o))
+                (resolve! f (k/patch-byte (k/repeat-byte (len x) 1) (fx+ o 8) (k/le64 '(0))) 0 (layout o))))))))
+
+  ;; Pool search with free choice of byte length, count, layout and size.
+  (def- pool-find! ((f int) (x str) (n1 i64) (cnt i64) (layout i64) (size i64)) -> int !ffi
+    (car (k/native "metal pool find" (list x) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) f (car bs) n1 cnt layout size)))))
+
+  ;; The first of two equal entries wins. Count and byte length each hide it when cut short.
+  (def- pool-find-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 14 i)) (off (k/rnd seed 1 40)) (stride (fx+ off (fx+ 8 (k/rnd seed 2 20))))
+             (cnt (fx+ 2 (k/rnd seed 3 10)))
+             (hit (k/rnd seed 4 (fx- cnt 1))) (size (fx+ 1099511627776 (k/rnd seed 5 65536))) (word (k/le64 (list size)))
+             (x (k/patch-byte (k/patch-byte (k/noise seed 100 (fx* cnt stride)) (fx+ off (fx* hit stride)) word)
+                              (fx+ off (fx* (fx- cnt 1) stride)) word))
+             (lay (fx+ stride (fxshl off 16))) (f (car ps)))
+        (k/same (cat "metal pool find " (str i)) (list hit -1 -1 -1 -1 -1)
+          (list (pool-find! f x (len x) cnt lay size) (pool-find! f x (len x) hit lay size)
+                (pool-find! f x (fx- (fx* (fx+ hit 1) stride) 1) cnt lay size)
+                (pool-find! f x (len x) cnt lay (fx+ size 65536)) (pool-find! f x (len x) -1 lay size)
+                (pool-find! f x (len x) cnt (fx+ stride (fxshl (fx- stride 7) 16)) size)))))))
+
+  ;; Pool admission of one buffer.
+  (def- admit! ((f int) (size int) (cnt i64) (cached int)) -> int !ffi (call-c-fn (c-fn (i64 i64 i64) -> i64) f size cnt cached))
+
+  ;; 128 entries, 64 MiB each and 256 MiB in total, each limit crossed alone by one.
+  (def- admit-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 15 i)) (size (fx+ 1 (k/rnd seed 1 67108864))) (room (fx- 268435456 size)) (f (car ps)))
+        (k/same (cat "metal pool admit " (str i)) '(1 0 0 0 1 0 0)
+          (list (admit! f size 127 room) (admit! f size 127 (fx+ room 1)) (admit! f size 128 0) (admit! f size -1 0)
+                (admit! f 67108864 0 0) (admit! f 67108865 0 0) (admit! f size 0 (- 0 size))))))))
+
+  ;; ---- Header helpers ----
+
+  ;; Simdgroups per query row for the given rows and heads.
+  (def- split! ((f int) (rows int) (heads int)) -> int !ffi (call-c-fn (c-fn (i64 i64) -> i64) f rows heads))
+
+  ;; need is the fewest threadgroup rows that reach 160 threadgroups. One row more or less changes the split.
+  (def- split-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (let ((f (car ps)))
+      (k/rounds 0 n (k/same "metal split limits" '(4 4 1 1 1 1 4) (list (split! f 0 -1) (split! f -1 0) (split! f -1 1)
+                      (split! f 16 4611686018427387904) (split! f 1 160) (split! f 2 -9223372036854775808) (split! f 1 159)))
+                      (lambda ((i i64))
+        (let* ((heads (fx+ 1 (k/rnd (k/case-seed 18 i) 1 159))) (need (fx/ (fx+ 159 heads) heads)))
+          (k/same (cat "metal split " (str i) " heads " (str heads)) '(1 2 2 4)
+            (list (split! f (fx- (fx* 4 need) 3) heads) (split! f (fx- (fx* 4 need) 4) heads)
+                  (split! f (fx- (fx* 2 need) 1) heads) (split! f (fx- (fx* 2 need) 2) heads))))))))
+
+  ;; Checks a copy of (n0 n1 n2) elements. words are source offset and strides, then destination offset and strides.
+  (def- copy! ((f int) (dims (list i64)) (words (list int)) (bytes i64) (src int) (dst int)) -> int !ffi
+    (car (k/native "metal copy" (list (cat (k/le32 (append dims '(4294967295))) (k/le64 words))) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) f (car bs) bytes src dst)))))
+
+  ;; Status of a changed copy whose tensors have no size limit: (dims, changed words, status).
+  (def- copy-rules () -> (list any)
+    '(((4294966784 1 1) () -7) ((1 4294966784 1) () -7) ((1 1 4294966784) () -7) ((1 1 4294966783) () 0)
+      ((3 1 1) ((1 . -9223372036854775808)) -7) ((1 3 1) ((2 . -9223372036854775808)) -7)
+      ((3 1 1) ((4 . -9223372036854775808)) -7) ((1 3 1) ((5 . -9223372036854775808)) -7)
+      ((2 1 1) ((0 . -1) (1 . 1)) -7) ((1 2 1) ((0 . -1) (2 . 1)) -7) ((1 1 2) ((0 . -1)) -7)
+      ((2 1 1) ((3 . -1) (4 . 1)) -7) ((1 2 1) ((3 . -1) (5 . 1)) -7) ((1 1 2) ((3 . -1)) -7)
+      ((1 1 4) ((1 . -1) (2 . -1) (4 . -1) (5 . -1)) 0)))
+
+  ;; A padded copy with exact tensor sizes. Each size, stride and dim is then broken alone.
+  (def- copy-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (let ((f (car ps)))
+      (k/rounds 0 n (k/total (k/maps (lambda ((r (list any)))
+                      (k/same (cat "metal copy rule " (format-sexp r)) (nth 2 r)
+                        (copy! f (car r) (k/with '(0 0 0 0 0 0) 0 (nth 1 r)) 64 -1 -1))) (copy-rules)) 0) (lambda ((i i64))
+        (let* ((seed (k/case-seed 19 i)) (n0 (fx+ 2 (k/rnd seed 1 4))) (n1 (fx+ 2 (k/rnd seed 2 4))) (n2 (fx+ 2 (k/rnd seed 3 6)))
+               (soff (k/rnd seed 4 9)) (s1 (fx+ n2 (k/rnd seed 5 3))) (s0 (fx* n1 s1)) (doff (k/rnd seed 6 9)) (plane (fx* n1 n2))
+               (dims (list n0 n1 n2)) (words (list soff s0 s1 doff plane n2))
+               (src (fx+ soff (fx+ (fx* (fx- n0 1) s0) (fx+ (fx* (fx- n1 1) s1) n2)))) (dst (fx+ doff (fx* n0 plane))))
+          (k/same (cat "metal copy " (str i)) '(0 -2 -2 -2 -2 -2 0 0 0)
+            (list (copy! f dims words 64 src dst) (copy! f dims words 64 (fx- src 1) dst) (copy! f dims words 64 src (fx- dst 1))
+                  (copy! f dims words 63 src dst) (copy! f dims (k/with words 0 (list (cons 5 (fx- n2 1)))) 64 src dst)
+                  (copy! f dims (k/with words 0 (list (cons 4 (fx- plane 1)))) 64 src dst)
+                  (copy! f (list 0 n1 n2) words 64 0 0) (copy! f (list n0 0 n2) words 64 0 0)
+                  (copy! f (list n0 n1 0) words 64 0 0))))))))
+
+  ;; Checks cnt ids in the first n1 bytes of x.
+  (def- ids! ((f int) (x str) (n1 i64) (cnt i64) (vocab i64) (kind i64)) -> int !ffi
+    (car (k/native "metal ids" (list x) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) f (car bs) n1 cnt vocab kind)))))
+
+  ;; One id equal to the vocabulary size, one sign bit, one missing byte, one extra count and unknown kinds.
+  (def- id-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (let ((f (car ps)) (high (k/le32 '(2147483648))))
+      (k/rounds 0 n (k/same "metal id sign" '(1 0 0 0 0 1)
+                      (list (ids! f high 4 1 4294967295 0) (ids! f high 4 1 4294967295 1) (ids! f high 4 -1 9 0)
+                            (ids! f high 4 1 -1 0)
+                            (ids! f high -4 1 4294967295 0) (ids! f high -4 0 0 0))) (lambda ((i i64))
+        (let* ((seed (k/case-seed 35 i)) (kind (fxmod i 3)) (w (if (fx= kind 2) 8 4)) (cnt (fx+ 1 (k/rnd seed 1 20)))
+               (vocab (fx+ 1 (k/rnd seed 2 1000000))) (x (k/id-bytes seed 0 cnt vocab kind)) (size (len x))
+               (at-id (fx* w (k/rnd seed 3 cnt))))
+          (k/same (cat "metal ids " (str i)) '(1 0 0 0 0 0 0 0)
+            (list (ids! f x size cnt vocab kind) (ids! f (k/patch-byte x at-id (k/le32 (list vocab))) size cnt vocab kind)
+                  (ids! f (k/patch-byte x (fx+ at-id (fx- w 1)) (bytes-byte 128)) size cnt vocab kind)
+                  (ids! f x (fx- size 1) cnt vocab kind) (ids! f x size (fx+ cnt 1) vocab kind)
+                  (ids! f x size cnt 4294967296 kind)
+                  (ids! f x size cnt vocab -1) (ids! f x size 1 vocab 3))))))))
+
+  ;; ---- Dispatch planner ----
+
+  ;; A valid request: arguments from byte 96, exact spans from byte 40, parameters, and metadata as (byte . value).
+  (struct Plan (args (list int)) (spans (list i64)) (params (list i64)) (meta (list (pair i64 i64))))
+
+  ;; Valid request for kernel kind with small dims. Spans are the smallest ones the kernel accepts.
+  (def- valid-plan ((kind i64) (seed i64)) -> Plan
+    (let* ((m (fx+ 1 (k/rnd seed 1 20))) (n (fx+ 1 (k/rnd seed 2 20))) (c (fx+ 1 (k/rnd seed 3 20)))
+           (g (fx* 2 (fx+ 1 (k/rnd seed 4 4))))
+           (fa (k/rnd seed 5 2)) (fb (k/rnd seed 6 2)) (bits (if (fx= (k/rnd seed 13 3) 0) 4294967295 (k/rnd seed 7 4294967296)))
+           (w (if (fx= (fxand kind 1) 0) 4 2)))
+      (case kind
+        ((0 1) (make-plan (list m n c (fx* fa 7) (fx- 0 fb)) (list (fx* w (fx* m c)) (fx* w (fx* c n)) (fx* w (fx* m n)))
+                          (list m n c fa fb) nil))
+        ((2 3) (make-plan (list n c (fx* fa 9)) (list (fx* w c) (fx* w (fx* n c)) (fx* w n)) (list n c fa 0) nil))
+        ((4) (make-plan (list n c) (list (fx* 4 c) (fx* n c) (fx* 4 n) (fx* 4 n)) (list n c 1 0) nil))
+        ((5) (make-plan (list n (fx* g m) g) (list (fx* 4 (fx* g m)) (fx* n (fx/ (fx* g m) 2)) (fx* 4 (fx* n m)) (fx* 4 n))
+                        (list n (fx* g m) 1 g) nil))
+        ((6) (make-plan (list m n bits) (list (fx* 4 (fx* m n)) (fx* 4 n) (fx* 4 (fx* m n))) (list m n bits 1) nil))
+        ((7) (make-plan (list m n g c fa)
+                        (list (fx* 4 (fx* m g)) (fx* 2 (fx* (fx+ c n) g)) (fx* 2 (fx* (fx+ c n) g)) (fx* 4 (fx* m g)))
+                        (list m n g fa c) (list (cons 72 (fx* m (fx/ g 2))))))
+        ((8) (make-plan (list m n) (list (fx* 4 (fx* m n)) (fx* 4 (fx* m n))) (list m n) nil))
+        ((9) (let* ((h (fx* n g)) (sk (k/rnd seed 8 (fx+ c 1))) (sk1 (if (fx= sk 0) 1 sk)) (q (fx* 4 (fx* (fx* m h) (fx* 3 5))))
+                    (kv (fx* 4 (fx* (fx* m n) (fx* c 5)))))
+               (make-plan (list m h n 3 sk1 c 5 bits fa) (list q kv kv q) (list m h n 3 sk1 5 bits fa c)
+                          (list (cons 64 (fx* m n)) (cons 72 (fx* g 3))))))
+        ((10 11) (make-plan (list n) (list (fx* 4 n) (fx* 4 n) (fx* 4 n)) (list n) nil))
+        ((12) (let ((id (k/rnd seed 8 3)))
+                (make-plan (list m n c id) (list (fx* 4 (fx* c n)) (fx* m (if (fx= id 2) 8 4)) (fx* 4 (fx* m n))) (list m n c id)
+                           (list (cons 72 (fx* m n))))))
+        ((13) (make-plan (list n) (list (fx* 4 n) (fx* 2 n)) (list n) nil))
+        (else (make-plan (list n) (list (fx* 2 n) (fx* 4 n)) (list n) nil)))))
+
+  ;; The 192-byte request with four distinct handles.
+  (def- request ((kind int) (args (list int)) (spans (list i64))) -> str
+    (k/patch-byte (k/patch-byte (k/patch-byte (k/repeat-byte 192 0) 0 (k/le64 (list kind 1 2 3 4))) 40 (k/le64 spans)) 96
+                  (k/le64 args)))
+
+  ;; The 80-byte output that a dispatch leaves: parameters, metadata, and the caller's pattern everywhere else.
+  (def- planned ((x str) (meta (list (pair i64 i64)))) -> str
+    (if (null meta) x (planned (k/patch-byte x (car (car meta)) (k/le64 (list (cdr (car meta))))) (cdr meta))))
+
+  ;; Copies xs with item i lowered by one.
+  (def- lower ((xs (list i64)) (i i64)) -> (list i64)
+    (if (fx= i 0) (cons (fx- (car xs) 1) (cdr xs)) (cons (car xs) (lower (cdr xs) (fx- i 1)))))
+
+  ;; Plans one request and compares the status, the unchanged request and the whole output.
+  (def- plan! ((f int) (label str) (rc i64) (req str) (rn i64) (on i64) (out str)) -> i64 !ffi
+    (k/same (cat "metal plan " label) (list rc req out)
+      (let ((r (k/native label (list req (k/fill 80)) (lambda ((bs (list int)))
+                 (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) f (car bs) rn (nth 1 bs) on)))))
+        (cons (car r) (cdr r)))))
+
+  ;; Rules besides spans: (kernels, changed arguments, changed handles, status, bytes to zero-fill). Dims at the limit
+  ;; are 4294966783. The spans are unlimited here, so a rule cannot hide behind a span check.
+  (def- rules () -> (list any)
+    '(((0 1) ((1 . 0)) () 1 0) ((0 1) ((1 . 4294966784)) () -7 0) ((0 1) ((2 . 4294966784)) () -7 0)
+      ((0 1) ((0 . 4294966783) (1 . 1) (2 . 4294966783)) () -7 0) ((0 1) ((0 . 1) (1 . 4294966783) (2 . 4294966783)) () -7 0)
+      ((0 1) ((0 . 4294966783) (1 . 4294966783) (2 . 1)) () -7 0) ((0) ((0 . 3) (1 . 5) (2 . 0)) () 2 60)
+      ((1) ((0 . 3) (1 . 5) (2 . 0)) () 2 30)
+      ((2 3) ((1 . 4294966784)) () -7 0) ((2 3) ((0 . 4294966783) (1 . 4294966783)) () -7 0) ((2) ((0 . 3) (1 . 0)) () 2 12)
+      ((3) ((0 . 3) (1 . 0)) () 2 6)
+      ((4) ((1 . 4294966784)) () -7 0) ((4) ((0 . 3) (1 . 0)) () 2 12)
+      ((5) ((2 . 0)) () -2 0) ((5) ((1 . 9) (2 . 3)) () -2 0) ((5) ((1 . 7) (2 . 2)) () -2 0)
+      ((5) ((1 . 4294967297) (2 . 2)) () -7 0)
+      ((5) ((1 . 4294966784) (2 . 2)) () -7 0) ((5) ((0 . 4294966783) (1 . 4294966782) (2 . 2)) () -7 0)
+      ((5) ((0 . 3) (1 . 0)) () 2 12)
+      ((6) ((2 . 4294967296)) () -2 0) ((6) ((1 . 0)) () 1 0) ((6) ((1 . 4294966784)) () -7 0)
+      ((6) ((0 . 4294966783) (1 . 4294966783)) () -7 0)
+      ((7) ((2 . 0)) () 1 0) ((7) ((2 . 1)) () 1 0) ((7) ((2 . 7)) () -2 0) ((7) ((1 . 0)) () -2 0)
+      ((7) ((0 . 1) (2 . 4294966784)) () -7 0)
+      ((7) ((1 . 2) (3 . -1)) () -7 0) ((7) ((1 . -1) (3 . 2)) () -7 0) ((7) ((1 . 1) (3 . 4294966783)) () -7 0)
+      ((7) ((0 . 1) (1 . 1) (2 . 4294966782) (3 . 4294966782)) () -7 0) ((7) ((0 . 4294966783) (2 . 4)) () -7 0)
+      ((8) ((1 . 0)) () 1 0) ((8) ((0 . 1) (1 . 4294966784)) () -7 0) ((8) ((0 . 4294966783) (1 . 4294966783)) () -7 0)
+      ((9) ((7 . 4294967296)) () -2 0) ((9) ((1 . 0)) () 1 0) ((9) ((3 . 0)) () 1 0) ((9) ((6 . 0)) () 1 0)
+      ((9) ((2 . 0)) () -2 0)
+      ((9) ((1 . 4294967297) (2 . 2)) () -7 0) ((9) ((1 . 3) (2 . 2)) () -2 0) ((9) ((4 . 8) (5 . 7)) () -2 0)
+      ((9) ((0 . -9223372036854775808) (1 . 2) (2 . 2)) () -7 0) ((9) ((0 . 1) (1 . 1) (2 . 1) (4 . 1) (5 . 4294966784)) () -7 0)
+      ((9) ((0 . 1) (1 . 1) (2 . 1) (3 . 1) (4 . 1) (5 . 1) (6 . 4294966784)) () -7 0)
+      ((9) ((0 . 65536) (1 . 65536) (2 . 65536)) () -7 0)
+      ((9) ((0 . 4294966783) (1 . 1) (2 . 1) (3 . 4294966783) (4 . 1) (5 . 1) (6 . 2)) () -7 0)
+      ((9) ((0 . 4294966783) (1 . 1) (2 . 1) (3 . 1) (4 . 1) (5 . 4294966783) (6 . 2)) () -7 0)
+      ((9) ((0 . 2147483648) (1 . 1) (2 . 1) (3 . 4294966783) (4 . 1) (5 . 1) (6 . 1)) () -7 0)
+      ((9) ((0 . 2147483648) (1 . 1) (2 . 1) (3 . 1) (4 . 1) (5 . 4294966783) (6 . 1)) () -7 0)
+      ((9) ((0 . 2147483648) (1 . 1) (2 . 1) (3 . 2147483648) (4 . 1) (5 . 1) (6 . 4)) () -7 0)
+      ((9) ((0 . 2147483648) (1 . 1) (2 . 1) (3 . 1) (4 . 1) (5 . 2147483648) (6 . 4)) () -7 0)
+      ((9) ((0 . 1) (1 . 65536) (2 . 1) (3 . 65536) (4 . 1) (5 . 1) (6 . 1)) () -7 0)
+      ((9) ((0 . 2) (1 . 6) (2 . 2) (3 . 3) (4 . 0) (5 . 7) (6 . 4)) () 2 576)
+      ((12) ((3 . 3)) () -2 0) ((12) ((1 . 0)) () 1 0) ((12) ((0 . -9223372036854775808) (1 . 2)) () -7 0)
+      ((12) ((0 . 2) (1 . -9223372036854775808) (2 . 2)) () -7 0) ((12) ((1 . 4) (2 . 4611686018427387904)) () -7 0)
+      ((12) ((0 . 1) (1 . 4294966783) (2 . 4294966783)) () -7 0) ((12) ((0 . 65536) (1 . 65536) (2 . 0)) () -7 0)
+      ((12) () ((2 . 1)) -2 0) ((12) () ((2 . 2)) -2 0) ((13 14) () ((1 . 1)) -2 0)))
+
+  ;; Each rule for each of its kernels, next to the unchanged request that dispatches.
+  (def- rule-checks! ((f int) (rows (list any)) (i i64) (acc i64)) -> i64 !ffi
+    (if (null rows) acc
+      (let* ((r (car rows)) (kinds (car r)) (seed (k/case-seed 17 i)) (kind (car kinds)) (p (valid-plan kind seed))
+             (free '(-1 -1 -1 -1))
+             (who (cat "rule " (str i) " kernel " (str kind) " ")) (good (request kind (plan-args p) free)) (rc (nth 3 r))
+             (bad (k/patch-byte (request kind (k/with (plan-args p) 0 (nth 1 r)) free) 8
+                                (k/le64 (k/with '(1 2 3 4) 0 (nth 2 r)))))
+             (n (fx+ (plan! f (cat who "base") 0 good 192 80 (planned (k/put-words (k/fill 80) 0 (plan-params p)) (plan-meta p)))
+                     (plan! f who rc bad 192 80 (if (fx= rc 2) (planned (k/fill 80) (list (cons 64 (nth 4 r)))) (k/fill 80))))))
+        (rule-checks! f (if (null (cdr kinds)) (cdr rows) (cons (cons (cdr kinds) (cdr r)) (cdr rows))) (fx+ i 1) (fx+ acc n)))))
+
+  ;; Each round takes one of the 15 kernels: exact plan, each span one byte short, zero and oversized first
+  ;; dims, an unknown kernel and short ABI buffers. A refusal must leave the output untouched.
+  (def- plan-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    ;; RMSNorm may omit its weights. The flag in word 3 then clears and the weight span no longer counts.
+    (k/rounds 0 n (+ (rule-checks! (car ps) (rules) 0 0)
+                       (plan! (car ps) "largest dim" 0 (request 11 '(4294966783) '(-1 -1 -1)) 192 80
+                              (k/put-words (k/fill 80) 0 '(4294966783)))
+                       (plan! (car ps) "rmsnorm without weights" 0 (k/patch-byte (request 6 '(3 5 7) '(60 0 60)) 16 (k/le64 '(0)))
+                              192 80
+                         (k/put-words (k/fill 80) 0 '(3 5 7 0)))) (lambda ((i i64))
+      (let* ((seed (k/case-seed 16 i)) (kind (fxmod i 15)) (p (valid-plan kind seed)) (args (plan-args p)) (spans (plan-spans p))
+             (who (cat (str i) " kernel " (str kind) " ")) (f (car ps)) (clean (k/fill 80)) (good (request kind args spans)))
+        (+ (plan! f (cat who "dispatch") 0 good 192 80 (planned (k/put-words clean 0 (plan-params p)) (plan-meta p)))
+           (k/rounds 0 (length spans) 0 (lambda ((s i64))
+                                          (plan! f (cat who "short span " (str s)) -2 (request kind args (lower spans s)) 192 80
+                                                 clean)))
+           (plan! f (cat who "zero dim") 1 (request kind (cons 0 (cdr args)) spans) 192 80 clean)
+           (plan! f (cat who "oversized dim") -7 (request kind (cons 4294966784 (cdr args)) spans) 192 80 clean)
+           (plan! f (cat who "unknown kernel") -2 (request (if (fx= (k/rnd seed 10 2) 0) (fx+ 15 kind) (fx- -1 kind)) args spans)
+                  192 80 clean)
+           (plan! f (cat who "short request") -2 good (k/rnd seed 9 192) 80 clean)
+           (plan! f (cat who "short output") -2 good 192 (k/rnd seed 11 80) clean))))))
+
+  ;; Calls one group of checks with the addresses of the exports it covers.
+  (defmacro covering (names checks lib n) `(k/exercised ,names (,checks (k/addresses ,lib ,names) ,n)))
+
+  ;; Runs n rounds for every Metal export and returns the exports with their check counts.
+  (def metal-fuzz ((lib int) (n i64)) -> (list (pair (list str) i64)) !ffi
+    (list (covering '("mtl_as_round_alloc") round-checks lib n)
+          (covering '("mtl_as_make_handle") handle-checks lib n)
+          (covering '("mtl_as_alloc_slot") alloc-checks lib n)
+          (covering '("mtl_as_resolve_slot") resolve-checks lib n)
+          (covering '("mtl_as_pool_find") pool-find-checks lib n)
+          (covering '("mtl_as_pool_can_admit") admit-checks lib n)
+          (covering '("w5a_md_metal_sdpa_auto_split") split-checks lib n)
+          (covering '("w5a_md_metal_copy3d_check") copy-checks lib n)
+          (covering '("w5a_md_metal_embed_ids_ok") id-checks lib n)
+          (covering '("mtl_as_plan_op") plan-checks lib n))))

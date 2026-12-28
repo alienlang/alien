@@ -1,0 +1,412 @@
+;;; Structure-aware fuzzing of wire frames, V1 reply lines and strict number tokens.
+;;; Every case starts from a valid value with an independently built encoding. Frame mutants are resealed with a
+;;; correct CRC unless the CRC is the target, so length and field checks decide the outcome, not the checksum.
+(module p3_io_fuzz_codecs
+  (import core.exact_f32_parse :as f)
+  (import cpu.rt_iface :as rt)
+  (import io.wire_codec :as w)
+  (import io.wire_reply_v1 :as v)
+  (import p3_io_fuzz_kit :as k)
+  (import result :as r)
+  (export wire-fuzz wire-limits reply-fuzz reply-limits decimal-fuzz token-fuzz token-limits exact-floats)
+
+  ;; ---- Wire frames ----
+
+  ;; Appends the CRC of everything before it.
+  (def- seal ((body str)) -> str (cat body (bytes-u32 (crc32-ieee-str 0 body 0 (len body)))))
+
+  ;; Unsealed frame with free choice of both length fields.
+  (def- frame-body ((magic int) (seq int) (vlen i64) (plen i64) (rest str)) -> str
+    (cat (bytes-u32 magic) (bytes-u64 seq) (bytes-u32 vlen) (bytes-u32 plen) rest))
+
+  ;; Payload of at least two bytes: noise, a NUL-heavy run, or another complete frame.
+  (def- gen-payload ((seed i64)) -> str
+    (case (k/rnd seed 1 3)
+      ((0) (k/noise seed 100 (fx+ 2 (k/rnd seed 2 60))))
+      ((1) (cat (k/repeat-byte (fx+ 1 (k/rnd seed 2 200)) 0) (bytes-byte 255)))
+      (else (seal (frame-body 7 1 4 9 (cat "NEST" (k/noise seed 100 9)))))))
+
+  ;; All decoded fields, in one comparable value.
+  (def- frame-fields ((x w/WireFrame)) -> (list any)
+    (list (w/wireframe-magic x) (w/wireframe-seq x) (w/wireframe-verb x) (w/wireframe-payload x)))
+
+  ;; A frame that must be refused: (image code . message).
+  (def- bad-frame ((kind i64) (seed i64) (body str) (vn i64) (pn i64)) -> (pair str (pair str str))
+    (let* ((good (seal body)) (n (len good)) (sum (fx+ vn pn)) (size '("ERR_FRAME" . "invalid frame size"))
+           (length '("ERR_FRAME" . "frame length mismatch")) (crc '("ERR_CRC" . "frame CRC32 mismatch"))
+           (lens (lambda ((a i64) (b i64)) (k/patch-byte body 12 (cat (bytes-u32 a) (bytes-u32 b)))))
+           (crc-word (sub good (fx- n 4) n)))
+      (case kind
+        ((0) (cons (sub good 0 (k/rnd seed 3 24)) size))
+        ((1) (cons (sub good 0 (fx+ 24 (k/rnd seed 3 (fx- n 24)))) length))
+        ((2) (cons (seal (sub body 0 (fx- (len body) (fx+ 1 (k/rnd seed 3 sum))))) length))
+        ((3) (cons (cat good (k/noise seed 200 (fx+ 1 (k/rnd seed 3 30)))) length))
+        ((4) (cons (seal (cat body (k/noise seed 200 (fx+ 1 (k/rnd seed 3 30))))) length))
+        ((5) (cons (seal (lens 0 sum)) length))
+        ;; Both length fields are wrong, yet their sum is right modulo 2^32.
+        ((6) (cons (seal (lens 4294967295 (fx+ sum 1))) length))
+        ((7) (cons (seal (lens (fx+ vn 2147483648) (fx+ pn 2147483648))) length))
+        ((8) (cons (seal (lens 4294967295 4294967295)) length))
+        ((9) (cons (seal (if (fx= (k/rnd seed 3 2) 0) (lens (fx+ vn 1) pn) (lens vn (fx- pn 1)))) length))
+        ((10) (cons (k/flip good (fx+ (fx- n 4) (k/rnd seed 3 4)) (k/rnd seed 4 8)) crc))
+        ((11) (cons (k/flip good (k/rnd seed 3 12) (k/rnd seed 4 8)) crc))
+        ((12) (cons (k/flip good (fx+ 20 (k/rnd seed 3 sum)) (k/rnd seed 4 8)) crc))
+        ((13) (cons (cat (lens (fx+ vn 1) (fx- pn 1)) crc-word) crc))
+        (else (cons (cat body (bytes-u32 (crc32-ieee-str 0 body 0 20))) crc)))))
+
+  ;; A resealed frame that is valid but means something else: (image . decoded fields).
+  (def- other-frame ((kind i64) (seed i64) (magic int) (seq int) (verb str) (payload str)) -> (pair str (list any))
+    (let ((vn (len verb)) (pn (len payload)))
+      (if (fx= kind 15)
+        (cons (seal (frame-body magic seq (fx+ vn 1) (fx- pn 1) (cat verb payload)))
+              (list magic seq (cat verb (sub payload 0 1)) (sub payload 1 pn)))
+        (let ((other (k/flip payload (k/rnd seed 3 pn) (k/rnd seed 4 8))))
+          (cons (seal (frame-body (- 4294967295 magic) (- 18446744073709551615 seq) vn pn (cat verb other)))
+                (list (- 4294967295 magic) (- 18446744073709551615 seq) verb other))))))
+
+  ;; Three checks per case: the encoder matches the independent image, the image decodes to the same fields,
+  ;; and the mutant gives its exact refusal (15 kinds) or its exact new meaning (2 kinds).
+  (def wire-fuzz ((i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 4 i)) (kind (fxmod i 17)) (label (cat "wire " (str i) " mutation " (str kind)))
+             (magic (nth (k/rnd seed 5 4) (list 0 4294967295 1163412805 (k/rnd seed 6 4294967296))))
+             (seq (nth (k/rnd seed 7 4) (list 0 18446744073709551615 9223372036854775808 (k/rnd seed 8 4294967296))))
+             (verb (cat "V" (k/noise seed 50 (k/rnd seed 9 20)))) (payload (gen-payload seed)) (vn (len verb)) (pn (len payload))
+             (body (frame-body magic seq vn pn (cat verb payload)))
+             (a (k/same (cat label " encode") (seal body) (k/must label (w/wire-encode-frame magic seq verb payload))))
+             (b (k/same (cat label " decode") (list magic seq verb payload)
+                        (frame-fields (k/must label (w/wire-decode-frame (seal body))))))
+             (c (if (fx< kind 15)
+                  (let ((m (bad-frame kind seed body vn pn)))
+                    (k/rejects label (car (cdr m)) (cdr (cdr m)) (w/wire-decode-frame (car m))))
+                  (let ((m (other-frame kind seed magic seq verb payload)))
+                    (k/same label (cdr m) (frame-fields (k/must label (w/wire-decode-frame (car m)))))))))
+        (wire-fuzz (fx+ i 1) n (+ acc a b c)))))
+
+  ;; Frames nested to the given depth.
+  (def- nested ((depth i64) (payload str)) -> str
+    (if (fx= depth 0) payload (nested (fx- depth 1) (k/must "nest" (w/wire-encode-frame 7 1 "NEST" payload)))))
+
+  ;; Unwraps the given number of frames.
+  (def- unnest ((depth i64) (x str)) -> str
+    (if (fx= depth 0) x (unnest (fx- depth 1) (w/wireframe-payload (k/must "unnest" (w/wire-decode-frame x))))))
+
+  ;; The encoder's refusal of one frame.
+  (def- refused ((label str) (msg str) (magic int) (seq int) (verb str) (payload str)) -> i64
+    (k/rejects label "ERR_INVALID_ARG" msg (w/wire-encode-frame magic seq verb payload)))
+
+  ;; The published CRC-32 check value anchors the oracle. Then nesting, field ranges and the size limit of the encoder.
+  (def wire-limits () -> i64
+    (+ (k/same "CRC-32 check value" 3421780262 (crc32-ieee-str 0 "123456789" 0 9))
+       (k/same "128 nested frames" (cat "binary" (bytes-byte 0)) (unnest 128 (nested 128 (cat "binary" (bytes-byte 0)))))
+       (k/same "empty payload" "" (w/wireframe-payload
+                                    (k/must "empty payload" (w/wire-decode-frame (seal (frame-body 1 2 1 0 "V"))))))
+       (refused "magic below range" "frame magic is not u32" -1 0 "V" "")
+       (refused "magic above range" "frame magic is not u32" 4294967296 0 "V" "")
+       (refused "sequence below range" "frame sequence is not u64" 0 -1 "V" "")
+       (refused "sequence above range" "frame sequence is not u64" 0 18446744073709551616 "V" "")
+       (refused "empty verb" "invalid frame size" 0 0 "" "x")
+       (refused "frame of 64 MiB plus one" "invalid frame size" 0 0 "V" (k/repeat-byte 67108840 0))))
+
+  ;; ---- V1 reply lines ----
+
+  ;; Parsed fields, or nil for a refused line. The parser has no reason codes, so every refusal below differs from
+  ;; an accepted line in one place only.
+  (def- reply-fields ((x (? v/V1Reply))) -> (list any)
+    (if (null x) nil (list (v/v1reply-ok x) (v/v1reply-req-id x) (v/v1reply-op-idx x) (v/v1reply-code x) (v/v1reply-text x))))
+
+  ;; One defect in the success line of request id with this text.
+  (def- bad-ok-line ((kind i64) (seed i64) (id i64) (text str)) -> str
+    (let* ((n (str id)) (p (k/rnd seed 3 (fx+ 1 (len text))))
+           (inject (lambda ((x str)) (cat "OK " n " " (sub text 0 p) x (sub text p (len text)) "\n"))))
+      (case kind
+        ((0) (inject "\nERR 1 0 X y"))
+        ((1) (inject (bytes-byte 0)))
+        ((2) (inject (bytes-byte (nth (k/rnd seed 4 5) '(1 9 13 31 127)))))
+        ((3) (cat "OK 0" n " " text "\n"))
+        ((4) (cat "OK +" n " " text "\n"))
+        ((5) (cat "OK " (str (+ 18446744073709551616 id)) " " text "\n"))
+        ((6) (cat "OK -" n " " text "\n"))
+        ((7) (cat "OK " n " \n"))
+        ((8) (cat "ok " n " " text "\n"))
+        (else (cat "OK " n " " text "\n\n")))))
+
+  ;; One defect in the error line with these fields.
+  (def- bad-err-line ((kind i64) (id i64) (op int) (code str) (text str)) -> str
+    (let ((line (lambda ((i str) (o str) (c str)) (cat "ERR " i " " o " " c " " text "\n"))) (n (str id)) (o (str op)))
+      (case kind
+        ((10) (cat "ERR " n " " o " " code "\n"))
+        ((11) (line n "-0" code))
+        ((12) (line n (if (< op 0) "-9223372036854775809" "9223372036854775808") code))
+        ((13) (line n o (cat code (nth (fxmod id 7) '("-" "[" "{" ":" "/" "@" "`")))))
+        ((14) (line n o (cat code (k/repeat-byte (fx- 64 (len code)) 88))))
+        ((15) (cat "ERR " n " " code " " text "\n"))
+        ((16) (line (cat n (bytes-byte 0)) o code))
+        (else (line n o "")))))
+
+  ;; Four checks per case: both formatted lines are byte exact, both parse back to their fields, and one defect
+  ;; in one of them is refused.
+  (def reply-fuzz ((i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 5 i)) (kind (fxmod i 18)) (label (cat "reply " (str i) " mutation " (str kind)))
+             (id (fx+ 1 (k/rnd seed 1 4294967295))) (op (nth (k/rnd seed 2 4) '(0 7 -9223372036854775808 9223372036854775807)))
+             (code (k/pick seed 5 (list "ERR_INVALID_ARG" "BAD_OP2" "xyzXYZ_019" (k/repeat-byte 62 65))))
+             (ctl (bytes-byte (nth (k/rnd seed 6 5) '(0 10 13 31 127))))
+             (raw (cat "x" ctl " y" (bytes-byte 195) ctl)) (text (cat "x? y" (bytes-byte 195) "?"))
+             (ok-line (cat "OK " (str id) " " text "\n")) (err-line (cat "ERR " (str id) " " (str op) " " code " " text "\n"))
+             (a (k/same (cat label " format") (list ok-line err-line)
+                        (list (v/format-v1-ok id raw) (v/format-v1-err id op code raw))))
+             (b (k/same (cat label " OK line") (list t id 0 "" text) (reply-fields (v/parse-v1-reply-line ok-line))))
+             (c (k/same (cat label " ERR line") (list nil id op code text) (reply-fields (v/parse-v1-reply-line err-line))))
+             (bad (if (fx< kind 10) (bad-ok-line kind seed id text) (bad-err-line kind id op code text))))
+        (reply-fuzz (fx+ i 1) n (+ acc a b c (k/same label nil (reply-fields (v/parse-v1-reply-line bad))))))))
+
+  ;; (verb line result poisoned) for request 9: acknowledgements, data verbs, plans and failures.
+  (def- verb-replies () -> (list any)
+    (let ((failed (rt/err-val "ERR_NOT_FOUND" "invalid tensor handle 3")) (nul (cat "a" (bytes-byte 0))))
+      (list (list "SHUTDOWN" "OK 9 BYE\n" (cons 'ok "") t) (list "FREE" "OK 9\n" (cons 'ok 0) nil)
+            (list "FREE" "OK 9 5\n" (cons 'ok 5) nil) (list "FREE" "OK 9 x\n" (cons 'ok "x") nil)
+            (list "FILL" "OK 9 0\n" (cons 'ok 0) nil) (list "FILL" "OK 9\n" (cons 'ok nil) nil)
+            (list "TOK_DECODE" "OK 9 clean\n" (cons 'ok "clean") nil) (list "TOK_DECODE" "OK 9 7\n" (cons 'ok 7) nil)
+            (list "WIRE_FRAME_ENCODE" "ERR 9 0 ERR_UNSUPPORTED binary result can't be sent in a V1 text reply\n" (cons 'ok nul)
+                  nil)
+            (list "PLAN_INFO" "ERR 9 0 ERR_INTERNAL verb result has no V1 reply form\n" (cons 'ok "ops=1") nil)
+            (list "FILL" "ERR 9 0 ERR_STALE_HANDLE stale handle\n" failed nil)
+            (list "FILL" "ERR 9 0 ERR_SESSION_POISONED stale handle\n" failed t)
+            (list "FILL" "ERR 9 0 ERR_INTERNAL malformed verb result\n" (cons 'err "text") nil)
+            (list "FILL" "ERR 9 0 ERR_INTERNAL verb result has no V1 reply form\n" (cons 'ok (cdr failed)) nil))))
+
+  ;; (code message legacy-code legacy-message).
+  (def- legacy-codes () -> (list (list str))
+    '(("ERR_UNKNOWN_VERB" "x" "ERR_PARSE" "unknown verb") ("ERR_POISONED" "x" "ERR_SESSION_POISONED" "x")
+      ("ERR_SESSION_POISONED" "session poisoned: FILL" "ERR_SESSION_POISONED" "session is poisoned")
+      ("ERR_SESSION_POISONED" "x" "ERR_SESSION_POISONED" "x")
+      ("ERR_IO" "session poisoned: FILL" "ERR_IO" "session poisoned: FILL")
+      ("ERR_NOT_FOUND" "unknown or freed plan id 4" "ERR_INVALID_ARG" "unknown plan_id")
+      ("ERR_IO" "invalid tensor handle" "ERR_IO" "invalid tensor handle")))
+
+  ;; Exact lines for binary data, refused values, clamped fields, legacy codes and the 1023-byte limit.
+  (def reply-limits () -> i64
+    (let ((raw (cat "a" (bytes-byte 0) "b")))
+      (+ (k/total (k/maps (lambda ((r (list any)))
+                            (k/same (cat "reply to " (car r)) (nth 1 r) (v/format-v1-reply 9 (car r) (nth 3 r) (nth 2 r))))
+                            (verb-replies)) 0)
+         (k/total (k/maps (lambda ((r (list str))) (k/same (cat "legacy code " (car r) " " (nth 1 r)) (list (nth 2 r) (nth 3 r))
+           (let ((e (v/map-legacy-err-code (car r) (nth 1 r)))) (list (car e) (cdr e))))) (legacy-codes)) 0)
+         (k/same "empty message" "ERR 9 0 X error\n" (v/format-v1-err 9 0 "X" ""))
+         (k/same "negative request id" "OK 0 x\n" (v/format-v1-ok -1 "x"))
+         (k/same "op index above i64" "ERR 1 9223372036854775807 X m\n" (v/format-v1-err 1 9223372036854775808 "X" "m"))
+         (k/same "payload above 8 MiB" "ERR 9 0 ERR_TOO_LARGE reply exceeds the 8 MiB frame limit\n"
+                 (v/format-v1-ok 9 (k/repeat-byte 8388577 65)))
+         (k/same "line without a newline" (list t 5 0 "" "x") (reply-fields (v/parse-v1-reply-line "OK 5 x")))
+         (k/same "lines without a request id" '(nil nil nil nil)
+                 (k/maps (lambda ((x str)) (reply-fields (v/parse-v1-reply-line x))) '("" "\n" "OK abc" "OK ")))
+         (k/same "binary TOK_DECODE reply" "ERR 9 0 ERR_UNSUPPORTED binary result can't be sent in a V1 text reply\n"
+                 (v/format-v1-reply 9 "TOK_DECODE" nil (cons 'ok raw)))
+         (k/same "text reply masks NUL" "OK 9 a?b\n" (v/format-v1-reply 9 "ST_INFO" nil (cons 'ok raw)))
+         (k/same "NUL inside a list item" "OK 9 a%00b 7\n" (v/format-v1-ok 9 (list raw 7)))
+         (k/same "value without a V1 form" "ERR 9 0 ERR_INTERNAL verb result has no V1 reply form\n" (v/format-v1-ok 9 (vec 1 2)))
+         (k/same "poisoned session" "ERR 9 0 ERR_SESSION_POISONED session is poisoned\n"
+                 (v/format-v1-reply 9 "FILL" t (cons 'ok "")))
+         (k/same "malformed result" "ERR 9 0 ERR_INTERNAL malformed verb result\n"
+                 (v/format-v1-reply 9 "FILL" nil (cons 'other "")))
+         (k/same "code with a NUL" "ERR 9 0 ERR_INTERNAL m\n" (v/format-v1-err 9 0 (cat "BAD" (bytes-byte 0)) "m"))
+         (k/same "request id above u64" "OK 0 x\n" (v/format-v1-ok 18446744073709551616 "x"))
+         (k/same "op index clamps" "ERR 1 -9223372036854775808 X m\n" (v/format-v1-err 1 -9223372036854775809 "X" "m"))
+         (k/same "legacy stale handle" '("ERR_STALE_HANDLE" . "stale handle")
+                 (v/map-legacy-err-code "ERR_NOT_FOUND" "invalid tensor handle 7"))
+         (k/same "missing name keeps its code" '("ERR_NOT_FOUND" . "tensor not found")
+                 (v/map-legacy-err-code "ERR_NOT_FOUND" "tensor not found"))
+         (k/same "error line limit" (cat "ERR 1 0 X " (k/repeat-byte 1012 109) "\n")
+                 (v/format-v1-err 1 0 "X" (k/repeat-byte 5000 109)))
+         (k/same "token encoding" (list "%" "a%00%FF%2B" "A.b/c-_9")
+                 (k/maps v/sanitize-v1-token (list "" (cat "a" (bytes-byte 0) (bytes-byte 255) "+") "A.b/c-_9"))))))
+
+  ;; ---- Decimal numbers ----
+
+  ;; Small exact powers of five, which spell binary fractions in decimal.
+  (def- pow5 ((n i64) (acc int)) -> int (if (fx= n 0) acc (pow5 (fx- n 1) (* acc 5))))
+
+  ;; Left-pads digits with zeros.
+  (def- zeros ((x str) (n i64)) -> str (cat (k/repeat-byte (if (fx> n (len x)) (fx- n (len x)) 0) 48) x))
+
+  ;; m / 2^s, spelled as a plain decimal or with an exponent. Both forms are exact.
+  (def- decimal ((form i64) (m i64) (s i64)) -> str
+    (let* ((all (zeros (str (* m (pow5 s 1))) (fx+ s 1))) (cut (fx- (len all) s)))
+      (if (fx= form 0) (cat (sub all 0 cut) "." (sub all cut (len all))) (cat all "e-" (str s)))))
+
+  ;; Breaks one place of a valid decimal and returns (token . binary64 refusal). form 1 has an exponent.
+  (def- bad-decimal ((kind i64) (seed i64) (form i64) (x str)) -> (pair str str)
+    (let ((tail (if (fx= form 0) "invalid f64 suffix" "invalid f64 exponent")) (missing "missing f64 significand digits")
+          (n (len x)))
+      (case kind
+        ((0) (cons (cat x (bytes-byte 0)) tail))
+        ((1) (cons (cat (sub x 0 1) (bytes-byte 0) (sub x 1 n)) "invalid f64 suffix"))
+        ((2) (cons (cat (bytes-byte 0) x) missing))
+        ((3) (cons (cat x (k/pick seed 5 (list " " "f" "," "\n" (bytes-byte 255) "x1"))) tail))
+        ((4) (cons (cat (k/pick seed 5 (list " " "\t" "--" "+-" "x" (bytes-byte 194))) x) missing))
+        ((5) (cons (cat "1.." x) "invalid f64 suffix"))
+        ((6) (cons (cat (sub x 0 1) (k/pick seed 5 '("e" "e+" "E-" "e+-1" "e1.5" "e 1"))) "invalid f64 exponent"))
+        ((7) (cons (k/pick seed 5 '("" "." "+" "-." ".e1" "+.e-1")) missing))
+        ((8) (cons (k/pick seed 5 (list (cat "nan" (bytes-byte 0)) "nan(1)" "infinity" "in" "-nanx" "xnf" "ixf" "inx" "xan" "nxn"
+                                        "nax")) missing))
+        ((9) (cons (k/pick seed 5 (list "0x1.8" "0x1" (cat "0x1" (bytes-byte 0) "p1") "0x1.0q1")) "invalid f64 suffix"))
+        ((10) (cons (k/pick seed 5 (list "0x1p" "0x1p+" (cat "0x1p1" (bytes-byte 0)) "0x1p1.0")) "invalid f64 exponent"))
+        ((11) (cons (k/pick seed 5 '("0x" "0x.p1" "-0xp1")) missing))
+        ;; The neighbours of '0' and '9', at every offset within a run of digits.
+        (else (let ((at-digit (fx+ 1 (k/rnd seed 6 11))))
+                (cons (cat (sub "123456789012" 0 at-digit) (k/pick seed 5 '(":" ";" "<" "=" "?" "/" "*"))
+                           (sub "123456789012" at-digit 12)) "invalid f64 suffix"))))))
+
+  ;; Exact result of a binary32 parse: its bits, or the refusal text.
+  (def- f32-result ((x str)) -> any (match (f/parse-f32-bits x) ((r/Ok bits) bits) ((r/Err msg) msg)))
+
+  ;; Four checks per case: both parsers give the exact value of a valid token, and both refuse its mutant exactly.
+  (def decimal-fuzz ((i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 6 i)) (kind (fxmod i 13)) (form (k/rnd seed 1 2)) (m (k/rnd seed 2 16777217))
+             (s (fx+ 1 (k/rnd seed 3 40)))
+             (x (decimal form m s)) (label (cat "decimal " (str i) " mutation " (str kind) " of " x))
+             (b (bad-decimal kind seed form x))
+             (value (f64/ (f64 m) (f64 (fxshl 1 s))))
+             (a (k/same (cat label " binary32") (f64->f32-bits value) (f32-result x)))
+             (c (k/same (cat label " binary64") (f64->bits value) (f64->bits (k/must label (w/parse-f64-strict x)))))
+             (d (k/same label "invalid binary32 decimal" (f32-result (car b)))))
+        (decimal-fuzz (fx+ i 1) n (+ acc a c d (k/rejects label "ERR_INVALID_ARG" (cdr b) (w/parse-f64-strict (car b))))))))
+
+  ;; Checks both exported binary32 calls against stated bits.
+  (def- bits-check ((x str) (want i64)) -> i64
+    (match (f/parse-f32 x)
+      ((r/Ok value) (k/same (cat "f32 " (sub x 0 (if (fx< (len x) 40) (len x) 40))) (list want want)
+                            (list (f32-result x) (f64->f32-bits value))))
+      ((r/Err msg) (error (cat "P3_IO_FAILED: " msg)))))
+
+  ;; Decimal boundaries with their IEEE-754 bit patterns.
+  (def- edges () -> (list (pair str i64))
+    '(("0" . 0) ("-0" . 2147483648) ("+.5" . 1056964608) ("16777217" . 1266679808) ("16777219" . 1266679810)
+      ("1.000000059604644775390625000001" . 1065353217) ("1.000000178813934326171874999999" . 1065353217)
+      ("1e-45" . 1) ("-1e-46" . 2147483648) ("1e-46" . 0)
+      ("1.17549428075736429172788299103576651332285899275899042768296311842500306496517303855853242566809058189392089843749e-38" .
+       8388607)
+      ("1.1754942807573642917278829910357665133228589927589904276829631184250030649651730385585324256680905818939208984375e-38" .
+       8388608)
+      ("3.40282356779733661637539395458142568447e38" . 2139095039) ("3.40282356779733661637539395458142568448e38" . 2139095040)
+      ("-3.40282356779733661637539395458142568448e38" . 4286578688)
+      ("1e+5" . 1203982336) ("1E-1" . 1036831949) ("00012.50e01" . 1123680256) ("0.000e5" . 0)
+      ("1e999999999999999999999" . 2139095040) ("-1e-999999999999999999999" . 2147483648)))
+
+  ;; Midpoints are (2k+1)*2^-150 for subnormals and (2^24+2k+1)*2^-24 near one, spelled exactly in decimal.
+  ;; Neighbours one unit away force sticky rounding. Bits follow from k alone.
+  (def- ties ((i i64) (factor int) (e str) (e10 str) (base i64) (acc i64)) -> i64
+    (if (fx= i 128) acc
+      (let* ((k (fx+ (fx* i 17) (if (fx= base 0) 0 8388608))) (num (* (fx+ (fx* k 2) 1) factor))
+             (low (fx+ base (fx* i 17))) (even (fx+ low (fxand low 1))))
+        (ties (fx+ i 1) factor e e10 base
+          (+ acc (bits-check (cat (str num) e) even) (bits-check (cat "-" (str num) e) (fxor even 2147483648))
+             (bits-check (cat (str (- (* num 10) 1)) e10) low) (bits-check (cat (str (+ (* num 10) 1)) e10) (fx+ low 1)))))))
+
+  ;; Binary64 tokens with their bit patterns: optional parts, signs, specials, and hexadecimal rounding at the
+  ;; normal, subnormal and overflow boundaries.
+  (def- binary64 () -> (list (pair str int))
+    '((".5" . 4602678819172646912) ("5." . 4617315517961601024) ("+.5e+1" . 4617315517961601024) ("-0" . 9223372036854775808)
+      ("inf" . 9218868437227405312) ("+INF" . 9218868437227405312)
+      ("-Inf" . 18442240474082181120) ("nan" . 9221120237041090560) ("-NaN" . 18444492273895866368) ("0x0p0" . 0)
+      ("-0x0.0p-5" . 9223372036854775808) ("+0x1p0" . 4607182418800017408)
+      ("0X1.8P+1" . 4613937818241073152) ("-0xap-3" . 13831680355561635840) ("0x.8p1" . 4607182418800017408)
+      ("0x00001p0" . 4607182418800017408)
+      ("0x1.00000000000008p0" . 4607182418800017408) ("0x1.00000000000018p0" . 4607182418800017410)
+      ("0x1.000000000000080000000001p0" . 4607182418800017409) ("0x1.00000000000008000010p0" . 4607182418800017409)
+      ("0x0.00000000000000000001p80" . 4607182418800017408) ("0x1.00000000000007ffffp0" . 4607182418800017408)
+      ("0x1.0000000000000cp0" . 4607182418800017409) ("0x1.fffffffffffff8p0" . 4611686018427387904)
+      ("0x123456789abcdef01p-64" . 4607802914748677343)
+      ("0x1p-1022" . 4503599627370496) ("0x1p-1074" . 1) ("0x1.8p-1074" . 2) ("0x1p-1075" . 0) ("0x1.00001p-1075" . 1)
+      ("0x1p-1076" . 0) ("-0x1p-9999999999999999999" . 9223372036854775808)
+      ("0x0.fffffffffffff8p-1022" . 4503599627370496) ("0x1.fffffffffffffp1023" . 9218868437227405311)
+      ("0x1.fffffffffffff7p1023" . 9218868437227405311) ("0x0.0000000001p1063" . 9214364837600034816)))
+
+  ;; Hexadecimal values that round to infinity.
+  (def- hex-overflows () -> (list str)
+    '("0x1p1024" "0x1.fffffffffffff8p1023" "-0x1.fffffffffffffcp1023" "0x2p1023" "0x1p99999999999999999999"
+      "0x10000000000000000000p1000"))
+
+  ;; Boundary table, 1024 rounding cases, binary64 tokens, and sticky tails beyond the 800-digit cutoff.
+  (def exact-floats () -> i64
+    (let ((half (cat "1.000000059604644775390625" (k/repeat-byte 900 48))))
+      (+ (k/total (k/maps (lambda ((p (pair str i64))) (bits-check (car p) (cdr p))) (edges)) 0)
+         (k/total (k/maps (lambda ((p (pair str int)))
+                            (k/same (cat "f64 " (car p)) (cdr p) (f64->bits (k/must (car p) (w/parse-f64-strict (car p))))))
+                            (binary64)) 0)
+         (k/total (k/maps (lambda ((x str)) (k/rejects (cat "f64 " x) "ERR_INVALID_ARG" "f64 overflow" (w/parse-f64-strict x)))
+                          (hex-overflows)) 0)
+         (ties 0 (pow5 150 1) "e-150" "e-151" 0 0) (ties 0 (pow5 24 1) "e-24" "e-25" 1065353216 0)
+         (bits-check half 1065353216) (bits-check (cat half "1") 1065353217) (bits-check (cat "-" half "1") 3212836865))))
+
+  ;; ---- Other strict tokens ----
+
+  ;; Random shape of the given rank with dims below 9.
+  (def- gen-shape ((seed i64) (rank i64)) -> (list i64)
+    (if (fx= rank 0) nil (cons (k/rnd seed (fx+ 30 rank) 9) (gen-shape seed (fx- rank 1)))))
+
+  ;; Breaks a token of one of the five remaining strict parsers.
+  (def- token-mutant ((kind i64) (seed i64) (n i64) (shape str) (sep str)) -> i64
+    (let ((nul (bytes-byte 0)) (dim "invalid or out-of-range dimension") (label (cat "token mutation " (str kind) " of " shape)))
+      (case kind
+        ((0) (k/rejects label "ERR_INVALID_ARG" "invalid or out-of-range i64"
+               (w/parse-i64-strict (k/pick seed 5
+                                           (list (cat (str n) nul) (cat nul (str n)) (cat "--" (str n)) (cat "0x" (str n))
+                                                 (cat (str n) ".0") "" "-")))))
+        ((1) (k/rejects label "ERR_INVALID_ARG" "invalid or out-of-range i64"
+                        (w/parse-i64-strict (str (if (fx= (k/rnd seed 5 2) 0) (+ 9223372036854775808 n)
+                                                     (- -9223372036854775809 n))))))
+        ((2) (k/rejects label "ERR_INVALID_ARG" "invalid or out-of-range u64"
+               (w/parse-u64-strict (k/pick seed 5
+                                           (list (cat (str n) nul) (cat "-" (str n)) (cat "0x" (str n) "g") "0x" "" "1x5" "0x@1"
+                                                 "0x`1" "0xG" "++1" "1844674407370955161x" "18446744073709551616"
+                                                 (str (+ 18446744073709551616 n)) "0x10000000000000000")))))
+        ((3) (k/rejects label "ERR_SHAPE" "shape rank exceeds 8" (w/parse-shape-strict (cat "1x1x1x1x1x1x1x1" sep shape))))
+        ((4) (k/rejects label "ERR_SHAPE" dim
+                        (w/parse-shape-strict (cat shape sep
+                                                   (k/pick seed 5 (list "" "-1" nul "1152921504606846976" "18446744073709551616"
+                                                                        "x2"))))))
+        ((5) (k/rejects label "ERR_SHAPE" "invalid dimension separator"
+                        (w/parse-shape-strict (cat shape (k/pick seed 5 (list nul ";2" ".0" "e1" " "))))))
+        ((6) (k/rejects label "ERR_SHAPE" "shape numel overflow" (w/parse-shape-strict (cat "4294967296" sep "4294967296"))))
+        ((7) (k/rejects label "ERR_DTYPE" "invalid dtype"
+                        (w/parse-dtype-strict (k/pick seed 5 (list (cat "f32" nul) (cat nul "f32") "f33" "" "f32 ")))))
+        (else (k/rejects label "ERR_INVALID_ARG" "invalid bool"
+                         (w/parse-bool-strict (k/pick seed 5 (list (cat "true" nul) "True" "2" "" "01"))))))))
+
+  ;; Three checks per case: valid integers in both spellings, a valid shape, and one exact refusal.
+  (def token-fuzz ((i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 7 i)) (label (cat "token " (str i))) (x (fx+ 1 (k/rnd seed 1 4294967295)))
+             (sep (k/pick seed 2 '("x" ",")))
+             (dims (gen-shape seed (fx+ 1 (k/rnd seed 3 7)))) (shape (string-join (k/nums dims) sep))
+             (a (k/same (cat label " integers") (list x (- 0 x) x)
+                        (list (k/must label (w/parse-i64-strict (cat "+" (str x))))
+                              (k/must label (w/parse-i64-strict (cat "-000" (str x))))
+                              (k/must label (w/parse-u64-strict (str x))))))
+             (b (k/same (cat label " shape") dims (k/must label (w/parse-shape-strict shape)))))
+        (token-fuzz (fx+ i 1) n (+ acc a b (token-mutant (fxmod i 9) seed x shape sep))))))
+
+  ;; Last accepted integers and the small closed vocabularies.
+  (def token-limits () -> i64
+    (+ (k/same "i64 limits" '(9223372036854775807 -9223372036854775808)
+               (list (k/must "max" (w/parse-i64-strict "9223372036854775807"))
+                     (k/must "min" (w/parse-i64-strict "-9223372036854775808"))))
+       (k/same "u64 limits" '(18446744073709551615 18446744073709551615)
+               (list (k/must "max" (w/parse-u64-strict "18446744073709551615"))
+                     (k/must "hex" (w/parse-u64-strict "0XffffFFFFffffFFFF"))))
+       (k/same "u64 below the limit and with a plus" '(18446744073709551599 18446744073709551609 7 175)
+               (k/maps (lambda ((x str)) (k/must x (w/parse-u64-strict x)))
+                       '("18446744073709551599" "18446744073709551609" "+7" "+0xaF")))
+       (k/same "largest dim and plus signs" '((1152921504606846975) (2 3))
+               (k/maps (lambda ((x str)) (k/must x (w/parse-shape-strict x))) '("1152921504606846975" "+2x+3")))
+       (k/same "bools" '(t nil t nil) (k/maps (lambda ((x str)) (k/must x (w/parse-bool-strict x))) '("1" "0" "true" "false")))
+       (k/same "scalar and rank 8" '(nil (1 2 3 4 5 6 7 8))
+               (list (k/must "scalar" (w/parse-shape-strict "scalar"))
+                     (k/must "rank 8" (w/parse-shape-strict "1x2,3x4x5x6x7x8"))))
+       (k/same "dtypes" (list (rt/DT-F32) (rt/DT-BF16) (rt/DT-U8))
+               (k/maps (lambda ((x str)) (k/must x (w/parse-dtype-strict x))) '("f32" "bf16" "u8")))
+       (k/rejects "f64 overflow" "ERR_INVALID_ARG" "f64 overflow" (w/parse-f64-strict "1e309"))
+       (k/rejects "hex f64 overflow" "ERR_INVALID_ARG" "f64 overflow" (w/parse-f64-strict "0x1p1024")))))

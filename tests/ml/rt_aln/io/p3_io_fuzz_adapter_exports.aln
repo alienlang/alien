@@ -1,0 +1,40 @@
+;;; Adapter half of the p3_io_fuzz_adapter corpus: every export of the Metal and Vulkan helper libraries.
+;;; It is a program of its own because the SPIR-V emitter calls closures, which cannot share a program with the
+;;; effectful verb closures of io.safetensors.
+(import p3_io_fuzz_kit :as k)
+(import p3_io_fuzz_metal :as mt)
+(import p3_io_fuzz_spirv :as spv)
+(import p3_io_fuzz_vulkan :as vk)
+(import p3_io_fuzz_vulkan_ops :as vo)
+(import str :as s)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-close "dlclose" ((lib c-ptr)) -> i32)
+
+;; Rounds for each of the 23 groups of exports. 60 rounds visit each of the 15 kernels four times.
+(def- ROUNDS () -> i64 60)
+
+;; Loads one adapter library with all symbols bound.
+(def- library ((path str)) -> int !ffi
+  (let ((lib (dl-open path 2))) (k/check (cat "load " path) (not (= lib 0))) lib))
+
+;; Adds up the checks of the groups.
+(def- checks ((groups (list (pair (list str) i64))) (acc i64)) -> i64
+  (if (null groups) acc (checks (cdr groups) (fx+ acc (cdr (car groups))))))
+
+;; Export names of the groups.
+(def- names ((groups (list (pair (list str) i64)))) -> (list str)
+  (if (null groups) nil (append (car (car groups)) (names (cdr groups)))))
+
+;; Arguments: Metal library, Vulkan library, compiler mode. The second line lists every exercised export, which
+;; the runner compares with the symbol tables of both libraries.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (sys-argv)) (nursery (k/nursery-check (nth 3 args))) (metal (library (nth 1 args))) (vulkan (library (nth 2 args)))
+         (groups (append (mt/metal-fuzz metal (ROUNDS)) (append (vk/vulkan-fuzz vulkan (ROUNDS))
+                   (append (vo/vulkan-ops-fuzz vulkan (ROUNDS)) (list (spv/spirv-fuzz vulkan (ROUNDS)))))))
+         (host (+ nursery (k/same "groups of exports" 23 (length groups))
+                  (k/same "libraries close" '(0 0) (list (dl-close metal) (dl-close vulkan))))))
+    (print (cat "adapters seed=2684 cases=" (str (fx* 23 (ROUNDS))) " checks=" (str (checks groups host)) " exports="
+                (str (length (names groups)))))
+    (print (string-join (s/sort-strings (names groups)) " "))
+    0))
