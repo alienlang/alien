@@ -1269,6 +1269,7 @@
                     (if (fx< n 0) (rf-err v mode url "template: render step budget exceeded")
                       (run-filters rest (TInt n) opts mode url (fx- s1 n)))))
                  ((TMap m) (run-filters rest (TInt (map-len m)) opts mode url s1))
+                 ((TInt n) (run-filters rest (TInt (i64-dec-len n)) opts mode url s1))
                  (_ (run-filters rest (TInt (len (scalar v))) opts mode url s1))))
               ((or (eq kind 'trim) (eq kind 'truncate))
                (let* ((s (scalar v)) (n (len s)) (tr (eq kind 'trim))
