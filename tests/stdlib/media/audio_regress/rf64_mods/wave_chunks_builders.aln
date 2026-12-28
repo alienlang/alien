@@ -1,0 +1,21 @@
+;;; tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_builders.aln -- The 16-bit mono fmt chunk, the unfinalized RF64 WAVE and repeated payloads.
+
+(module audio_regress.rf64_mods.wave_chunks_builders
+  (export mk-fmt16 mk-rf64-tail rep-str)
+
+  ;; Standard 16-bit mono 44.1 kHz fmt chunk.
+  (def mk-fmt16 () -> str
+    (cat "fmt " (bytes-u32 16) (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 4) 1) 1))
+         (bytes-u32 44100) (bytes-u32 88200)
+         (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 4) 2) 16))))
+
+  ;; Builds a minimal RF64 WAVE with ds64 data_size=0, fmt, data (size=0xFFFFFFFF), and arbitrary trailing payload.
+  (def mk-rf64-tail ((tail str)) -> str
+    (let* ((ds64 (cat "ds64" (bytes-u32 28) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u32 0)))
+           (dat (cat "data" (bytes-u32 4294967295))))
+      (cat "RF64" (bytes-u32 4294967295) "WAVE" ds64 (mk-fmt16) dat tail)))
+
+  ;; Repeats string s n times via doubling.
+  (def rep-str ((s str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) s)
+          (t (let ((h (rep-str s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s)))))))

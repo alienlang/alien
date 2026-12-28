@@ -1,0 +1,51 @@
+;;; tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_tiling_response.aln -- Tiled Harris response parity and corner heap growth across tiles.
+
+(module vision_regress.gaussian_harris_mods.harris_tiling_response
+  (export test-harris-tiled-resp-and-heap)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-fv ok-cs fill-lcg))
+  (import vision_regress.gaussian_harris_mods.harris_oracle :only (corners-match-resp?))
+  (import vision_regress.gaussian_harris_mods.harris_tiling_images :only (crop-u8))
+  (import vision_regress.gaussian_harris_mods.harris_tiling_corners :only (cs-prefix-eq?))
+
+  ;; Verifies full tiled response matches untiled crop response bitwise across columns [cx0, cx1) of crop for all rows.
+  (def- resp-crop-match? ((full f64-vec) (w i64) (crop f64-vec) (cw i64) (h i64)
+                          (x0 i64) (cx0 i64) (cx1 i64) (y i64) (x i64)) -> bool
+    (cond
+      ((fx>= y h) t)
+      ((fx>= x cx1) (resp-crop-match? full w crop cw h x0 cx0 cx1 (fx+ y 1) cx0))
+      ((= (f64->bits (f64-vec-ref full (fx+ (fx* y w) (fx+ x0 x))))
+          (f64->bits (f64-vec-ref crop (fx+ (fx* y cw) x))))
+       (resp-crop-match? full w crop cw h x0 cx0 cx1 y (fx+ x 1)))
+      (t nil)))
+
+  ;; Verifies column-tiled Harris response parity, nms=0 response match, and inter-tile exact-full heap boundary (caps 32, 224).
+  (def test-harris-tiled-resp-and-heap () -> bool
+    (let* (;; 16384x66 noise (sigma=21.5 -> r=65 < h=66, slots=131, slots*w=2,146,304 > 2M; seams at 8004 and 16008).
+           (w2 16384) (h2 66) (px2 (fx* w2 h2)) (lim2 (vis/vision-default-limits))
+           (d2 (fill-lcg (u8-vec-make px2 0) 0 px2 424242))
+           (g2 (vis/make-grayimg w2 h2 d2))
+           (gl (vis/make-grayimg 300 h2 (crop-u8 d2 w2 h2 0 300 0 0 (u8-vec-make (fx* 300 h2) 0))))
+           (gm (vis/make-grayimg 600 h2 (crop-u8 d2 w2 h2 7700 600 0 0 (u8-vec-make (fx* 600 h2) 0))))
+           (gr (vis/make-grayimg 600 h2 (crop-u8 d2 w2 h2 15784 600 0 0 (u8-vec-make (fx* 600 h2) 0))))
+           (rmap (ok-fv (vis/vision-harris-response g2 21.5 0.04) "harris-tiled-resp"))
+           (rl (ok-fv (vis/vision-harris-response gl 21.5 0.04) "harris-untiled-resp-l"))
+           (rm (ok-fv (vis/vision-harris-response gm 21.5 0.04) "harris-untiled-resp-m"))
+           (rr (ok-fv (vis/vision-harris-response gr 21.5 0.04) "harris-untiled-resp-r"))
+           ;; Exact-full heap boundary across column tiles (backing 64 -> 192 -> 448 lanes -> caps 32, 224).
+           (g2-32 (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 32 lim2) "harris-g2-cap32"))
+           (g2-224 (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 224 lim2) "harris-g2-cap224"))
+           (g2-ref (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 300 lim2) "harris-g2-cap300")))
+      (assert! (resp-crop-match? rmap w2 rl 300 h2 0 0 220 0 0)
+               "column-tiled Harris response bit-exact vs untiled left edge [0..220)")
+      (assert! (resp-crop-match? rmap w2 rm 600 h2 7700 80 520 0 80)
+               "column-tiled Harris response bit-exact vs untiled seam 0|1 [7780..8220)")
+      (assert! (resp-crop-match? rmap w2 rr 600 h2 15784 80 600 0 80)
+               "column-tiled Harris response bit-exact vs untiled seam 1|2 + right edge [15864..16384)")
+      (assert! (and (fx= (vec-len g2-32) 32) (fx= (vec-len g2-224) 224) (fx= (vec-len g2-ref) 300))
+               "column-tiled Harris g2 nms=0 exact heap-boundary counts")
+      (assert! (and (cs-prefix-eq? g2-32 g2-ref 0 32) (cs-prefix-eq? g2-224 g2-ref 0 224))
+               "column-tiled Harris g2 nms=0 cap 32/224 exact prefixes across inter-tile heap copy")
+      (assert! (corners-match-resp? g2-ref rmap w2 0 300)
+               "column-tiled Harris g2 nms=0 corners match tiled response map bit-for-bit")
+      t)))

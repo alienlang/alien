@@ -1,0 +1,33 @@
+;;; tests/stdlib/media/dsp/fixtures_digest.aln -- SHA-256 digests over the exact bits of dsp outputs.
+
+(module dsp.fixtures_digest
+  (export digest hash-par64!)
+  (import num.dsp :as dsp)
+  (import dsp.fixtures_results :only (okv))
+
+  ;; Appends every lane's IEEE bits to the digest builder.
+  (def- push-vec ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-vec (strbuf-push-f64! sb (f64-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Lowercase hex digit for a nibble.
+  (def- hex-ch ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Lowercase hex of a raw digest.
+  (def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i)) ((s1 !strbuf) (strbuf-push-byte! sb (hex-ch (fxshr b 4)))))
+        (hex-loop s (fx+ i 1) n (strbuf-push-byte! s1 (hex-ch (fxand b 15)))))))
+
+  ;; SHA-256 hex over the exact bits of every vector in vs.
+  (def digest ((vs (list f64-vec)) (sb !strbuf)) -> str
+    (if (null vs)
+      (let ((d (sha256 (strbuf-to-str sb)))) (hex-loop d 0 (len d) (strbuf-new 64)))
+      (digest (cdr vs) (push-vec sb (car vs) 0 (f64-vec-len (car vs))))))
+
+  ;; Filters x through s via dsp-sos-filter and appends the 32-byte SHA-256 of its exact IEEE-754 output bits to sb.
+  (def hash-par64! ((sb !strbuf) (s dsp/Sos) (x f64-vec) (tag str)) -> !strbuf
+    (let* ((y (okv (dsp/dsp-sos-filter s x) tag))
+           (n (f64-vec-len y))
+           (d (sha256 (strbuf-to-str (push-vec (strbuf-new (fx* 8 n)) y 0 n)))))
+      (strbuf-push-str! sb d))))

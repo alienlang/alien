@@ -2455,7 +2455,22 @@
       "tests/stdlib/media/gif_checked_mods/fixtures_probes.aln"
       "tests/stdlib/media/vision_regress/review_mods/stack_pins_ncc_lab.aln"
       "tests/stdlib/media/vision_regress/review_mods/stack_pins_strips_hue.aln"
-      "tests/stdlib/media/vision_regress/review_mods/stack_pins_wasm.aln"))
+      "tests/stdlib/media/vision_regress/review_mods/stack_pins_wasm.aln"
+      "tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_builders.aln"
+      "tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_checks.aln"
+      "tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_fourcc.aln"
+      "tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_limits.aln"
+      "tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_silence.aln"
+      "tests/stdlib/media/bmp_checked_mods/header_errors_codes_formats.aln"
+      "tests/stdlib/media/bmp_checked_mods/header_errors_codes_layout.aln"
+      "tests/stdlib/media/bmp_checked_mods/header_errors_codes_palette.aln"
+      "tests/stdlib/media/dsp/fixtures_digest.aln"
+      "tests/stdlib/media/dsp/fixtures_results.aln"
+      "tests/stdlib/media/dsp/fixtures_signals.aln"
+      "tests/stdlib/media/dsp/fixtures_sos4.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_tiling_corners.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_tiling_images.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_tiling_response.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

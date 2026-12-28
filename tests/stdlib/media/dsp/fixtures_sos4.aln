@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/dsp/fixtures_sos4.aln -- Four-section cascades and the constant, scaled and click inputs that stress them.
+
+(module dsp.fixtures_sos4
+  (export mk-sos4 fill-range! affine-vec! set-p7-clicks! set-bend-clicks!)
+  (import num.dsp :as dsp)
+  (import dsp.fixtures_results :only (oks))
+
+  ;; Builds a 4-section Sos from a flat 24-element coefficient list.
+  (def mk-sos4 ((l (list f64))) -> dsp/Sos
+    (oks (dsp/dsp-sos-new (f64-vec-from-list l)) "s4"))
+
+  ;; Fills dst[i..end) with constant v in place.
+  (def fill-range! ((dst !f64-vec) (i i64) (end i64) (v f64)) -> !f64-vec
+    (if (fx>= i end) dst (fill-range! (f64-vec-set dst i v) (fx+ i 1) end v)))
+
+  ;; Applies affine transform a*dst[i] + b across dst[i..n) in place.
+  (def affine-vec! ((dst !f64-vec) (i i64) (n i64) (a f64) (b f64)) -> !f64-vec
+    (if (fx>= i n) dst (affine-vec! (f64-vec-set dst i (f64+ (f64* a (f64-vec-ref dst i)) b)) (fx+ i 1) n a b)))
+
+  ;; Populates periodic cancelled 1e16 clicks at off+17+8j (j=0..39) for the 14-sample quiet-gap witness P7.
+  (def set-p7-clicks! ((x !f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j 40)
+      x
+      (let* ((idx (fx+ 2046 (fx+ 17 (fx* 8 j))))
+             ((x1 !f64-vec) (f64-vec-set x idx 1.0e16))
+             ((x2 !f64-vec) (f64-vec-set x1 (fx+ idx 1) -1.0e14)))
+        (set-p7-clicks! x2 (fx+ j 1)))))
+
+  ;; Populates cancelled 1e18 clicks every 7 samples starting at base (j=0..n-1) for bend-edge pole 0.8492 witnesses.
+  (def set-bend-clicks! ((x !f64-vec) (base i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n)
+      x
+      (let* ((idx (fx+ base (fx* 7 j)))
+             ((x1 !f64-vec) (f64-vec-set x idx 1.0e18))
+             ((x2 !f64-vec) (f64-vec-set x1 (fx+ idx 1) -8.492e17)))
+        (set-bend-clicks! x2 base (fx+ j 1) n)))))

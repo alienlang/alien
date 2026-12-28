@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/dsp/fixtures_results.aln -- Result unwrappers and tolerance checks for the dsp suite.
+
+(module dsp.fixtures_results
+  (export near? okv okf oks okm err? max-diff)
+  (import result :as res)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+
+  ;; |a - b| <= tol.
+  (def near? ((a f64) (b f64) (tol f64)) -> bool
+    (not (f64> (dc/dsp-fabs (f64- a b)) tol)))
+
+  ;; Unwraps an Ok vector.
+  (def okv ((x (res/Result f64-vec str)) (tag str)) -> f64-vec
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps an Ok scalar.
+  (def okf ((x (res/Result f64 str)) (tag str)) -> f64
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps an Ok cascade.
+  (def oks ((x (res/Result dsp/Sos str)) (tag str)) -> dsp/Sos
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok frames.
+  (def okm ((x (res/Result dsp/DspFrames str)) (tag str)) -> dsp/DspFrames
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; t iff x is an Err.
+  (def err? ((x (res/Result f64-vec str))) -> bool
+    (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; Largest |a[i] - b[i]| over i in [lo, hi).
+  (def max-diff ((a f64-vec) (b f64-vec) (i i64) (hi i64) (m f64)) -> f64
+    (if (fx>= i hi) m (max-diff a b (fx+ i 1) hi (dc/dsp-fmax m (dc/dsp-fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i))))))))

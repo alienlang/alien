@@ -1,0 +1,51 @@
+;;; tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_tiling_corners.aln -- Tiled Harris corners compared with untiled crops at the edges and seams.
+
+(module vision_regress.gaussian_harris_mods.harris_tiling_corners
+  (export cs-prefix-eq? check-harris-tiled-nms)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-cs))
+
+  ;; Checks that corners in full with x in [lo, hi) match corners in crop (offset x0) with x+x0 in [lo, hi) in exact order; returns count or -1.
+  (def- band-corners-match ((full (vec vis/Corner)) (fi i64) (fn i64) (crop (vec vis/Corner)) (ci i64) (cn i64)
+                            (x0 i64) (lo i64) (hi i64) (cnt i64)) -> i64
+    (cond
+      ((and (fx< fi fn) (let ((fx (vis/corner-x (vec-ref full fi)))) (or (fx< fx lo) (fx>= fx hi))))
+       (band-corners-match full (fx+ fi 1) fn crop ci cn x0 lo hi cnt))
+      ((and (fx< ci cn) (let ((gx (fx+ x0 (vis/corner-x (vec-ref crop ci))))) (or (fx< gx lo) (fx>= gx hi))))
+       (band-corners-match full fi fn crop (fx+ ci 1) cn x0 lo hi cnt))
+      ((and (fx>= fi fn) (fx>= ci cn)) cnt)
+      ((or (fx>= fi fn) (fx>= ci cn)) -1)
+      (t (let ((cf (vec-ref full fi)) (cc (vec-ref crop ci)))
+           (if (and (fx= (vis/corner-x cf) (fx+ x0 (vis/corner-x cc)))
+                    (fx= (vis/corner-y cf) (vis/corner-y cc))
+                    (= (f64->bits (vis/corner-response cf)) (f64->bits (vis/corner-response cc))))
+             (band-corners-match full (fx+ fi 1) fn crop (fx+ ci 1) cn x0 lo hi (fx+ cnt 1))
+             -1)))))
+
+  ;; Checks pre[0..n) equals full[0..n) bit-for-bit.
+  (def cs-prefix-eq? ((pre (vec vis/Corner)) (full (vec vis/Corner)) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((ca (vec-ref pre i)) (cb (vec-ref full i)))
+        (if (and (fx= (vis/corner-x ca) (vis/corner-x cb))
+                 (fx= (vis/corner-y ca) (vis/corner-y cb))
+                 (= (f64->bits (vis/corner-response ca)) (f64->bits (vis/corner-response cb))))
+          (cs-prefix-eq? pre full (fx+ i 1) n)
+          nil))))
+
+  ;; Checks tiled corners vs 4 untiled crops (left edge, seam 0|1, seam 1|2, right edge) at one nms radius.
+  (def check-harris-tiled-nms ((g vis/GrayImg) (c0 vis/GrayImg) (c1 vis/GrayImg) (c2 vis/GrayImg) (c3 vis/GrayImg)
+                                (nms i64) (lim vis/VisionLimits) (tag str)) -> (vec vis/Corner)
+    (let* ((full (ok-cs (vis/vision-harris-corners-opts g 11.0 0.04 0.0 nms 100000 lim) (cat tag "-full")))
+           (k0 (ok-cs (vis/vision-harris-corners-opts c0 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c0")))
+           (k1 (ok-cs (vis/vision-harris-corners-opts c1 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c1")))
+           (k2 (ok-cs (vis/vision-harris-corners-opts c2 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c2")))
+           (k3 (ok-cs (vis/vision-harris-corners-opts c3 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c3")))
+           (m0 (band-corners-match full 0 (vec-len full) k0 0 (vec-len k0) 0 0 380 0))
+           (m1 (band-corners-match full 0 (vec-len full) k1 0 (vec-len k1) 15400 15500 15810 0))
+           (m2 (band-corners-match full 0 (vec-len full) k2 0 (vec-len k2) 31050 31150 31460 0))
+           (m3 (band-corners-match full 0 (vec-len full) k3 0 (vec-len k3) 32256 32370 32768 0)))
+      (assert! (fx> m0 0) (cat tag " left-edge tiled==untiled exact"))
+      (assert! (fx> m1 0) (cat tag " seam01 tiled==untiled exact"))
+      (assert! (fx> m2 0) (cat tag " seam12 tiled==untiled exact"))
+      (assert! (fx> m3 0) (cat tag " right-edge tiled==untiled exact"))
+      full)))

@@ -1,0 +1,46 @@
+;;; tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_fourcc.aln -- RF64 piped payloads and the printable byte range of each 4CC position.
+
+(module audio_regress.rf64_mods.wave_chunks_fourcc
+  (export fourcc-cases)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import wav :as wav)
+  (import media_stdlib_helpers :only (bytes-of))
+  (import audio_regress.rf64_mods.wave_chunks_builders :only (mk-rf64-tail rep-str))
+
+  ;; True when an unfinalized RF64 with non-ASCII 4CC bytes (b0..b3) + 17000 JUNK chunks stops before the JUNK flood.
+  (def- non-ascii-stops? ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (junk-flood str)) -> bool
+    (let* ((bad-hdr (cat (bytes-of (list b0 b1 b2 b3)) (bytes-u32 0)))
+           (bs (mk-rf64-tail (cat bad-hdr junk-flood))))
+      (match (wav/wav-inspect bs)
+        ((res/Ok wi) (and (fx= (wav/wavinfo-frames wi) 0) (null (member "JUNK" (wav/wavinfo-chunks wi)))))
+        (_ nil))))
+
+  ;; Checks every (b0 b1 b2 b3) tuple in tuples stops before the JUNK flood.
+  (def- all-non-ascii-stop? ((tuples (list (list i64))) (junk-flood str)) -> bool
+    (if (null tuples) t
+      (let ((t4 (car tuples)))
+        (and (non-ascii-stops? (nth 0 t4) (nth 1 t4) (nth 2 t4) (nth 3 t4) junk-flood)
+             (all-non-ascii-stop? (cdr tuples) junk-flood)))))
+
+  ;; Piped data decodes to no frames, bytes 31 and 127 stop the walk, and space and tilde do not.
+  (def fourcc-cases ((zero-flood str) (junk-flood str)) -> (list (pair bool str))
+    (let* ((pipe-zero (mk-rf64-tail zero-flood))
+           (pipe-pcm (mk-rf64-tail (rep-str (bytes-of (list 1 128 255 0 2 129 254 0)) 20000)))
+           (trail-sp (mk-rf64-tail (cat "    " (bytes-u32 0))))
+           (trail-tilde (mk-rf64-tail (cat "~~~~" (bytes-u32 0))))
+           (all-bounds-ok (all-non-ascii-stop?
+                            (list (list 31 65 65 65) (list 127 65 65 65)
+                                  (list 65 31 65 65) (list 65 127 65 65)
+                                  (list 65 65 31 65) (list 65 65 127 65)
+                                  (list 65 65 65 31) (list 65 65 65 127))
+                            junk-flood)))
+      (list (cons (match (wav/wav-decode pipe-zero) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 piped zero silence must decode 0 frames")
+            (cons (match (wav/wav-decode pipe-pcm) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 piped non-ASCII PCM must decode 0 frames")
+            (cons all-bounds-ok "RF64 non-ASCII byte 31/127 at each 4CC position 0..3 must stop walk")
+            (cons (match (wav/wav-inspect trail-sp) ((res/Ok wi) (not (null (member "    " (wav/wavinfo-chunks wi))))) (_ nil))
+                  "RF64 printable space FourCC must still be walked")
+            (cons (match (wav/wav-inspect trail-tilde) ((res/Ok wi) (not (null (member "~~~~" (wav/wavinfo-chunks wi))))) (_ nil))
+                  "RF64 printable tilde FourCC must still be walked")))))
