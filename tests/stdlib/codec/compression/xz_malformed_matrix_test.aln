@@ -22,6 +22,7 @@
 ;;;
 ;;; Runs with --strict-types --caps none.
 (import compress.xz :as xz)
+(import compress.xz_wire :as wire)
 (import compress.lzma :as lz)
 (import compress.codec_limits :as lim)
 (import compress_bytes :as b)
@@ -706,9 +707,41 @@
          (batch (oracle-loop cs (strbuf-push-u32! (strbuf-new 32768) (length cs)))))
     (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
 
+;; Checks word-at-a-time padding in both directions (incl. exact 8/16/20-byte, 7-byte, and 2-stream cases) and framing bounds.
+(def- wire-boundaries? () -> bool
+  (let* ((s (cat "ABCD" (bytes-u64 0) (bytes-u32 0) "EFGH"))
+         (z8 (bytes-u64 0))
+         (z16 (cat z8 z8))
+         (z20 (cat z16 (bytes-u32 0)))
+         (z7 (cat (bytes-u32 0) (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+         (st1 (match (xz/xz-encode "hi") ((res/Ok bs) bs) ((res/Err _) "")))
+         (st2 (match (xz/xz-encode "yo") ((res/Ok bs) bs) ((res/Err _) "")))
+         (two-ok (match (xz/xz-decode (cat st1 z8 st2)) ((res/Ok out) (equal out "hiyo")) ((res/Err _) nil))))
+    (and two-ok
+         (fx= (wire/skip-padding s 4 4) 16)
+         (fx= (wire/skip-padding s 16 -4) 4)
+         (fx= (wire/skip-padding (cat z8 "EFGH") 0 4) 8)
+         (fx= (wire/skip-padding (cat "ABCD" z8) 12 -4) 4)
+         (fx= (wire/skip-padding (cat "ABCD" z8 "EFGH") 4 4) 12)
+         (fx= (wire/skip-padding (cat "ABCD" z8 "EFGH") 12 -4) 4)
+         (fx= (wire/skip-padding (cat "ABCD" z16 "EFGH") 4 4) 20)
+         (fx= (wire/skip-padding (cat "ABCD" z16 "EFGH") 20 -4) 4)
+         (fx= (wire/skip-padding (cat "ABCD" z20 "EFGH") 4 4) 24)
+         (fx= (wire/skip-padding (cat "ABCD" z20 "EFGH") 24 -4) 4)
+         (fx= (wire/skip-padding z7 0 4) 4)
+         (fx= (wire/skip-padding z7 7 -4) 3)
+         (fx= (wire/skip-padding (bytes-u32 0) 0 4) 4)
+         (fx= (wire/skip-padding (bytes-u32 0) 4 -4) 0)
+         (fx= (wire/stream-check s -1) -1)
+         (fx= (wire/stream-check s 9) -1)
+         (fx>= (wire/stream-check (sub st1 0 12) 0) 0)
+         (not (wire/footer? s 0 -1 4))
+         (not (wire/footer? s 0 9 4)))))
+
 ;; Entry point. The exact count matters, because a group that quietly
 ;; stopped contributing cases would otherwise still print a pass.
 (def main () -> str
   (let ((n (run-cases (cases) 0)))
-    (if (fx= n 211) "XZ_MALFORMED_MATRIX_OK 211 cases ALL_TESTS_PASSED"
-      (error (cat "xz malformed matrix ran " (str n) " cases, want 211")))))
+    (cond ((not (fx= n 211)) (error (cat "xz malformed matrix ran " (str n) " cases, want 211")))
+          ((not (wire-boundaries?)) (error "xz wire framing and padding bounds"))
+          (t "XZ_MALFORMED_MATRIX_OK 211 cases ALL_TESTS_PASSED"))))
