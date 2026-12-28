@@ -1,0 +1,7 @@
+;;; Executes the same bit-exact decoder cases under compact Wasm32 as on native targets.
+(import parquet_decoder_cases :as dc)
+
+;; The package runner requires the exact success line on stdout.
+(def main () -> i64 !io
+  (print (dc/check))
+  0)

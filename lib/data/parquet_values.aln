@@ -379,23 +379,40 @@
                         (i64-vec-set out i (if direct (i64-vec-ref ix k) (i64-vec-ref dv (i64-vec-ref ix k)))) (fx+ i 1) stop))
           (t (gather-ints dv ix direct k defs mx nil out (fx+ i 1) stop))))
 
-  ;; BYTE_STREAM_SPLIT integers: byte j of value k lives at q + j * cnt + k.
-  (def- bss-ints ((s str) (q i64) (cnt i64) (tw i64) (k i64) (defs i64-vec) (mx i64) (dense bool) (out !i64-vec)
-                  (i i64) (stop i64)) -> !i64-vec
+  ;; Reassembles four adjacent byte planes from their shared lane index.
+  (defmacro bss-word (s a cnt)
+    `(fxor (fxor (byte ,s ,a) (fxshl (byte ,s (fx+ ,a ,cnt)) 8))
+           (fxor (fxshl (byte ,s (fx+ ,a (fx* 2 ,cnt))) 16)
+                 (fxshl (byte ,s (fx+ ,a (fx* 3 ,cnt))) 24))))
+
+  ;; INT32 split uses only four planes and sign-extends without a value-dependent branch.
+  (def- bss-ints32 ((out !i64-vec) (s str) (a i64) (cnt i64) (defs i64-vec) (mx i64) (dense bool)
+                    (i i64) (stop i64)) -> !i64-vec
     (cond ((fx= i stop) out)
           ((present? dense defs i mx)
-           (let* ((a (fx+ q k)) (lo (fxor (fxor (byte s a) (fxshl (byte s (fx+ a cnt)) 8))
-                                           (fxor (fxshl (byte s (fx+ a (fx* 2 cnt))) 16) (fxshl (byte s (fx+ a (fx* 3 cnt))) 24))))
-                  (hi (if (fx= tw 4) 0
-                        (fxor (fxor (byte s (fx+ a (fx* 4 cnt))) (fxshl (byte s (fx+ a (fx* 5 cnt))) 8))
-                              (fxor (fxshl (byte s (fx+ a (fx* 6 cnt))) 16) (fxshl (byte s (fx+ a (fx* 7 cnt))) 24))))))
-             (bss-ints s q cnt tw (fx+ k 1) defs mx dense
-                       (i64-vec-set out i (cond ((fx= tw 4) (if (fx< lo 2147483648) lo (fx- lo 4294967296)))
-                                                ((fx< hi 268435456) (fxor (fxshl hi 32) lo))
-                                                ((fx>= hi 4026531840) (fx+ (fxshl (fx- hi 4294967296) 32) lo))
-                                                (t (bytes-i64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0))))
-                       (fx+ i 1) stop)))
-          (t (bss-ints s q cnt tw k defs mx dense out (fx+ i 1) stop))))
+           (let ((lo (bss-word s a cnt)))
+             (bss-ints32 (i64-vec-set out i (fx- (fxxor lo 2147483648) 2147483648))
+                         s (fx+ a 1) cnt defs mx dense (fx+ i 1) stop)))
+          (t (bss-ints32 out s a cnt defs mx dense (fx+ i 1) stop))))
+
+  ;; Direct INT64 reconstruction stays unboxed at -O2 without range tests; -Os still boxes the store.
+  ;; The -Os ordinary INT64 micro-cell cost is a profile tradeoff, not an unboxed-store speed claim.
+  (defmacro bss-put64 (out i s a cnt gap)
+    `(let* ((b# (fx+ ,a ,gap)) (hi# (bss-word ,s b# ,cnt)) (lo# (bss-word ,s ,a ,cnt)))
+       (i64-vec-set ,out ,i (u64->i64 (u64-or (u64-shl hi# 32) lo#)))))
+
+  ;; Dense INT64 split advances the source and destination together without consulting definitions.
+  (def- bss-ints64-dense ((out !i64-vec) (s str) (a i64) (cnt i64) (gap i64) (i i64) (stop i64)) -> !i64-vec
+    (if (fx>= i stop) out
+      (bss-ints64-dense (bss-put64 out i s a cnt gap) s (fx+ a 1) cnt gap (fx+ i 1) stop)))
+
+  ;; Nullable INT64 split advances the source only when an entry is present.
+  (def- bss-ints64 ((out !i64-vec) (s str) (a i64) (cnt i64) (gap i64) (defs i64-vec) (mx i64)
+                    (i i64) (stop i64)) -> !i64-vec
+    (cond ((fx= i stop) out)
+          ((fx= (i64-vec-ref defs i) mx)
+           (bss-ints64 (bss-put64 out i s a cnt gap) s (fx+ a 1) cnt gap defs mx (fx+ i 1) stop))
+          (t (bss-ints64 out s a cnt gap defs mx (fx+ i 1) stop))))
 
   ;; Moves dense values in [lo, lo + k) to their entry positions in [lo, stop), back to front, zeroing nulls; stops
   ;; as soon as the remaining prefix is already in place.
@@ -417,7 +434,9 @@
         ((fx= enc 3) (gather-ints dv (prep-aux pr) t 0 defs mx dense out base stop))
         ((fx= enc 5) (let (((v !i64-vec) (d/fill-in s q k (if (fx= ty 1) 32 64) out base)))
                        (if dense v (spread v defs mx base (fx- stop 1) (fx- (fx+ base k) 1)))))
-        (t (bss-ints s q k (if (fx= ty 1) 4 8) 0 defs mx dense out base stop)))))
+        ((fx= ty 1) (bss-ints32 out s q k defs mx dense base stop))
+        (dense (bss-ints64-dense out s q k (fxshl k 2) base stop))
+        (t (bss-ints64 out s q k (fxshl k 2) defs mx base stop)))))
 
   ;; Fills every page of an integer chunk (BOOLEAN, INT32, INT64) into one vector by entry.
   (def fill-ints ((ps (list Prep)) (ty i64) (dv i64-vec) (defs i64-vec) (mx i64) (out !i64-vec)) -> !i64-vec

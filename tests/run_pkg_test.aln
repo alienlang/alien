@@ -6066,6 +6066,9 @@
           "--opt-notes-fn" "data.parquet_values/dense-double-loop" "--opt-notes-fn" "data.parquet_values/u8-to-i64-loop"
           "--opt-notes-fn" "data.parquet_values/u8-to-f64-loop" "--opt-notes-fn" "data.parquet_values/str-to-i32v-loop"
           "--opt-notes-fn" "data.parquet_values/u8-to-i32v-loop" "--opt-notes-fn" "data.parquet_bytes/plain-offsets-dense"
+          "--opt-notes-fn" "data.parquet_bytes/plain-offsets-dense-tail"
+          "--opt-notes-fn" "data.parquet_delta/mini64" "--opt-notes-fn" "data.parquet_values/bss-ints64-dense"
+          "--opt-notes-fn" "data.parquet_values/bss-ints64" "--opt-notes-fn" "data.parquet_values/bss-ints32"
           "--opt-notes-fn" "data.parquet_par/paste-i64" "--opt-notes-fn" "data.parquet_par/paste-f64"
           "--opt-notes-fn" "data.parquet_par/paste-i32"
           "--lib-dir" "lib" "--file" "lib/data/parquet.aln") nil nil)
@@ -6076,6 +6079,20 @@
       (ra run-modes "parquet_hostile --strict-types --caps io" "tests/stdlib/formats/parquet/parquet_hostile_test.aln" ("--strict-types" "--caps" "io")
         "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "parquet_hostile" "tests/stdlib/formats/parquet/parquet_hostile_test.aln" "io")
+      (r run-marker-check "parquet decoder boundaries build with a 48 MiB heap cap"
+        (alien "-O2" "--strict-types" "--caps" "none" "--gc-max-heap" "50331648" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/parquet/parquet_decoder_cases.aln" "--bin" (tmp "parquet_decoders_o2")) nil nil)
+      (r run-line-check "parquet decoder count bombs and all-bit parity in a 48 MiB heap"
+        ((tmp "parquet_decoders_o2") "--gc-size" "65536" "--call" "parquet_decoder_cases/check") nil "\"PARQUET_DECODERS_OK\"")
+      (r run-line-check "parquet dense count preallocation at nonzero offset and four-byte minimum"
+        ((tmp "parquet_decoders_o2") "--gc-size" "65536" "--call" "parquet_decoder_cases/check-counts") nil "\"PARQUET_COUNTS_OK\"")
+      (r run-marker-check "parquet decoder boundaries build -Os with a 48 MiB heap cap"
+        (alien "-Os" "--strict-types" "--caps" "none" "--gc-max-heap" "50331648" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/parquet/parquet_decoder_cases.aln" "--bin" (tmp "parquet_decoders_os")) nil nil)
+      (r run-line-check "parquet decoder small-page and signed boundaries -Os GC64K"
+        ((tmp "parquet_decoders_os") "--gc-size" "65536" "--call" "parquet_decoder_cases/check") nil "\"PARQUET_DECODERS_OK\"")
+      (r run-line-check "parquet dense count preallocation -Os GC64K"
+        ((tmp "parquet_decoders_os") "--gc-size" "65536" "--call" "parquet_decoder_cases/check-counts") nil "\"PARQUET_COUNTS_OK\"")
       (ra run-modes "parquet_scale 200k rows <120 ms plain, <400 ms snappy, bombs <25 ms" "tests/stdlib/formats/parquet/parquet_scale_test.aln"
         ("--strict-types" "--caps" "io,fs-ro") "PARQUET_SCALE_OK" (o2))
       (r run-marker-check "parquet_scale build -O2 --gc-max-heap 50331648 for the capped-heap and thread gates"
@@ -6096,6 +6113,8 @@
         ("--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (o2 o2gc))
       (rat run-wasm32-compact-marker "parquet_wasm_zstd" "tests/stdlib/formats/parquet/parquet_wasm_zstd_test.aln" ("--strict-types" "--caps" "io")
         "PARQUET_WASM_ZSTD_OK")
+      (rat run-wasm32-compact-exact-line "parquet_decoders" "tests/stdlib/formats/parquet/parquet_decoder_wasm_test.aln"
+        ("--strict-types" "--caps" "io" "--wasm-stack-size" "1024") "PARQUET_DECODERS_OK")
       (ra run-parquet-oracle)))))
 
 ;; The callers of the proved zone-map rules (bench/verify/dw/DwZonePruneProofs.lean), run as part of section dw.

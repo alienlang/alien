@@ -12,6 +12,7 @@
 (import data.thrift_compact :as tc)
 (import data.columnar_wire :as w)
 (import result :as r)
+(import parquet_decoder_cases :as dc)
 
 ;; A Thrift i32 value.
 (def- i32f ((x int)) -> tc/Compact (tc/Number 5 x))
@@ -1339,6 +1340,8 @@
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
+    ((not (equal (dc/check) "PARQUET_DECODERS_OK")) (dc/check))
+    ((not (equal (dc/check-limit) "PARQUET_LIMIT_OK")) "FAIL: nullable PLAIN exact count limit")
     ((not (vector-cap-ok?)) "FAIL: vector cap and dictionary bounds")
     ((not (dict-bomb-ok?)) "FAIL: dictionary count bomb")
     ((not (bogus-doubles-ok?)) "FAIL: bogus DOUBLE chunks")

@@ -53,18 +53,15 @@
                 -1
                 (scan-blocks s first end bits bsize nm (fx- count 1)))))))))
 
-  ;; Stores one reconstructed value; out-of-fixnum 64-bit values go through bytes-i64-at, the only typed route to a
-  ;; full-width lane.
-  (defmacro put-limbs (out i lo hi bits)
-    `(i64-vec-set ,out ,i
-       (cond ((fx= ,bits 32) (if (fx< ,lo 2147483648) ,lo (fx- ,lo 4294967296)))
-             ((fx< ,hi 268435456) (fxor (fxshl ,hi 32) ,lo))
-             ((fx>= ,hi 4026531840) (fx+ (fxshl (fx- ,hi 4294967296) 32) ,lo))
-             (t (bytes-i64-at (cat (bytes-u32 ,lo) (bytes-u32 ,hi)) 0)))))
+  ;; Direct conversion under the store keeps INT64 limbs unboxed at -O2, without range tests or byte strings.
+  ;; At -Os the compiler still boxes this store; ordinary INT64 micro-cells can be slower than the range-tested path.
+  (defmacro put-limbs64 (out i lo hi)
+    `(i64-vec-set ,out ,i (u64->i64 (u64-or (u64-shl ,hi 32) ,lo))))
 
   ;; One validated INT64 miniblock of width at most 32 through a fixnum bit accumulator. The reader refills
   ;; four bytes at a time while it can (the surplus past the miniblock is simply discarded, and slim keeps
-  ;; every wide load inside s) and falls back to single bytes only near the end of the input.
+  ;; every wide load inside s) and falls back to single bytes only near the end of the input. The high limb
+  ;; can accumulate unmasked for a miniblock (at most 65536 additions); the lane store discards bits above 63.
   (def- mini64 ((out !i64-vec) (s str) (i i64) (hi i64) (pos i64) (slim i64) (wd i64) (mask i64)
                 (mlo i64) (mhi i64) (plo i64) (phi i64) (word i64) (nb i64)) -> !i64-vec
     (cond
@@ -77,8 +74,8 @@
                  (fx+ word (fxshl (byte s pos) nb)) (fx+ nb 8))))
       (t (let* ((sum (fx+ plo (fx+ mlo (fxand word mask))))
                 (lo (fxand sum 4294967295))
-                (hi2 (fxand (fx+ phi (fx+ mhi (fxshr sum 32))) 4294967295)))
-           (mini64 (put-limbs out i lo hi2 64) s (fx+ i 1) hi pos slim wd mask mlo mhi lo hi2
+                (hi2 (fx+ phi (fx+ mhi (fxshr sum 32)))))
+           (mini64 (put-limbs64 out i lo hi2) s (fx+ i 1) hi pos slim wd mask mlo mhi lo hi2
                    (fxshr word wd) (fx- nb wd))))))
 
   ;; The INT32 form of mini64: two's-complement wrap needs only the low word.
@@ -98,7 +95,7 @@
 
   ;; Advances miniblocks/blocks and reconstructs every INT64 delta value modulo 2^64 (strictly self-tail-recursive
   ;; so Wasm32 --wasm-no-tail-call runs in O(1) stack).
-  (def- run ((s str) (out !i64-vec) (i i64) (stop i64) (bits i64) (pos i64) (bit i64) (left i64) (wd i64)
+  (def- run ((s str) (out !i64-vec) (i i64) (stop i64) (pos i64) (bit i64) (left i64) (wd i64)
              (mlo i64) (mhi i64) (wp i64) (mi i64) (nm i64) (per i64) (plo i64) (phi i64)) -> !i64-vec
     (cond
       ((fx= i stop) out)
@@ -110,19 +107,19 @@
                 (u (u64-or (i64-vec-ref v (fx- hi 1)) 0))
                 (lo (let ((x (u64-and u 4294967295))) (if (fixnump x) x 0)))
                 (hi3 (let ((x (u64-shr u 32))) (if (fixnump x) x 0))))
-           (run s v hi stop bits pos 0 (fx- left take) wd mlo mhi wp mi nm per lo hi3))
+           (run s v hi stop pos 0 (fx- left take) wd mlo mhi wp mi nm per lo hi3))
          (let* ((dlo (b/bits-at-in s pos bit 32 4294967295))
                 (dhi (b/bits-at-in s pos (fx+ bit 32) (fx- wd 32) (fx- (fxshl 1 (fx- wd 32)) 1)))
                 (sum (fx+ plo (fx+ mlo dlo)))
                 (lo (fxand sum 4294967295))
                 (hi (fxand (fx+ phi (fx+ mhi (fx+ dhi (fxshr sum 32)))) 4294967295)))
-           (run s (put-limbs out i lo hi bits) (fx+ i 1) stop bits pos (fx+ bit wd) (fx- left 1) wd mlo mhi wp mi nm per lo hi))))
+           (run s (put-limbs64 out i lo hi) (fx+ i 1) stop pos (fx+ bit wd) (fx- left 1) wd mlo mhi wp mi nm per lo hi))))
       ((fx< (fx+ mi 1) nm)
-       (run s out i stop bits (fx+ pos (fxshr (fx* per wd) 3)) 0 per (byte s (fx+ wp (fx+ mi 1)))
+       (run s out i stop (fx+ pos (fxshr (fx* per wd) 3)) 0 per (byte s (fx+ wp (fx+ mi 1)))
             mlo mhi wp (fx+ mi 1) nm per plo phi))
       (t (let ((np (fx+ pos (fxshr (fx* per wd) 3))))
            (bind ((q i64) (l i64) (h i64)) (w/read-uvar s np (len s))
-             (run s out i stop bits (fx+ q nm) 0 per (byte s q) (zz-lo l h) (zz-hi l h) q 0 nm per plo phi))))))
+             (run s out i stop (fx+ q nm) 0 per (byte s q) (zz-lo l h) (zz-hi l h) q 0 nm per plo phi))))))
 
   ;; Fills k constant-delta (wd == 0) INT32 values directly into out[i..hi) without calling bits-at.
   (def- fill-delta32-zero ((out !i64-vec) (i i64) (hi i64) (md i64) (prev i64)) -> !i64-vec
@@ -165,8 +162,9 @@
               (let ((lo (zz-lo l h)) (hi (zz-hi l h)))
                 ;; The first value is stored before any block header is read; mi = nm forces a block read next.
                 (if (fx= bits 32)
-                  (run32 s (put-limbs out o lo hi 32) (fx+ o 1) (fx+ o count) f 0 0 0 0 0 0 nm nm (fx/ bsize nm) lo)
-                  (run s (put-limbs out o lo hi bits) (fx+ o 1) (fx+ o count) bits f 0 0 0 0 0 0 nm nm (fx/ bsize nm) lo hi)))))))))
+                  (run32 s (i64-vec-set out o (fx- (fxxor lo 2147483648) 2147483648))
+                         (fx+ o 1) (fx+ o count) f 0 0 0 0 0 0 nm nm (fx/ bsize nm) lo)
+                  (run s (put-limbs64 out o lo hi) (fx+ o 1) (fx+ o count) f 0 0 0 0 0 0 nm nm (fx/ bsize nm) lo hi)))))))))
 
   ;; Fills out[o, o + count) from a DELTA_BINARY_PACKED stream, validating stream geometry before reading.
   (def fill ((s str) (p i64) (count i64) (bits i64) (out !i64-vec) (o i64)) -> !i64-vec
