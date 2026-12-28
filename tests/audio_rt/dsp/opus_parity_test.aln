@@ -9,6 +9,7 @@
 ;;;   4. 20,000 mutated Opus packets and Ogg containers through the Alien decoder (no crash, no non-finite output).
 ;;;   5. 0-ULP bit-exactness oracle on audited `opus_dsp_kernels` (C11 fused and direct x86-64 AVX2 ELF fused
 ;;;      through `opus_kernel_driver.aln`, and Wasm32 SIMD128 unfused through `wasm_oracle_check.aln`).
+;;; Suites 1 and 2 call the staged `libopus.a` through `opus_ref_driver.aln`.
 ;;; Suites 1-3 need the staged libopus and print `[SKIP]` without it. Suites 4 and 5 always run.
 (import result :as res)
 (import sh :as sh)
@@ -26,6 +27,7 @@
 (import audio_rt.emit_c11 :as ec)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt_host_helpers :only (repo-root))
+(import dsp.driver_helpers :only (compile-driver))
 (import wasm_oracle_check :only (ses-init ses-proc ses-check scenario build-case-json run-cases))
 
 ;; Deterministic xorshift32 PRNG step (unsigned 32-bit).
@@ -166,137 +168,28 @@
                               (if dec-ok (fx+ ok-dec 1) ok-dec)
                               (if is-err (fx+ err-cnt 1) err-cnt))))))))
 
-;; C oracle source for 10,000 exact `libopus` 1.5.2 range-coder trials.
-(def- rc-c-oracle-src () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
-    "#include \"celt/entenc.h\"\n#include \"celt/entdec.h\"\n#include \"celt/laplace.h\"\n"
-    "static uint32_t prng_next(uint32_t x){x^=x<<13;x^=x>>17;x^=x<<5;return x;}\n"
-    "int main(int argc, char **argv){\n"
-    "  static const unsigned char icdf[6]={220,170,110,55,18,0};\n"
-    "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 2;\n"
-    "  int mismatches=0, tight_ok=0, ovf=0;\n"
-    "  for(int t=0;t<10000;t++){\n"
-    "    uint32_t s0=prng_next((uint32_t)((uint64_t)t*2654435761ULL+1234567ULL));\n"
-    "    uint32_t stor=((t&1)==0)?(2+(s0&15)):(6+(s0&23));\n"
-    "    int n_ops=4+((s0>>8)&31);\n"
-    "    uint32_t seed=prng_next(s0);\n"
-    "    unsigned char buf[64]; memset(buf,0,sizeof(buf));\n"
-    "    ec_enc enc; ec_enc_init(&enc,buf,stor);\n"
-    "    for(int i=0;i<n_ops;i++){\n"
-    "      uint32_t s1=prng_next(seed), k=s1&7, s2=prng_next(s1), s3=prng_next(s2);\n"
-    "      if(k==0){ec_enc_bit_logp(&enc,s2&1,1+(s3&7)); seed=s3;}\n"
-    "      else if(k==1){ec_enc_icdf(&enc,(int)(s2%6),icdf,8); seed=s2;}\n"
-    "      else if(k==2){uint32_t ft=2+(s2&1023); ec_enc_uint(&enc,s3%ft,ft); seed=s3;}\n"
-    "      else if(k==3){uint32_t b=1+(s2&7); ec_enc_bits(&enc,s3&((1u<<b)-1u),b); seed=s3;}\n"
-    "      else if(k==4){uint32_t ft=2+(s2&31), fl=s3%ft; ec_encode(&enc,fl,fl+1,ft); seed=s3;}\n"
-    "      else if(k==5){uint32_t b=2+(s2&3), ft=1u<<b, fl=s3&(ft-1u); ec_encode_bin(&enc,fl,fl+1,b); seed=s3;}\n"
-    "      else if(k==6){int val=(int)(s2&15)-7; ec_laplace_encode(&enc,&val,4096+(s3&8191),8192); seed=s3;}\n"
-    "      else {uint32_t b=1+(s2&3); ec_enc_bits(&enc,s3&((1u<<b)-1u),b); seed=s3;}\n"
-    "    }\n"
-    "    ec_enc_done(&enc);\n"
-    "    int ref_err = ec_get_error(&enc) != 0 ? 1 : 0;\n"
-    "    int a_stor = fgetc(f), a_err = fgetc(f);\n"
-    "    if(a_stor != (int)stor || a_err != ref_err){ mismatches++; if(a_err==0) fseek(f,a_stor,SEEK_CUR); continue; }\n"
-    "    if(ref_err){ ovf++; continue; }\n"
-    "    unsigned char abuf[64]; if(fread(abuf,1,stor,f)!=stor){mismatches++; break;}\n"
-    "    if(memcmp(abuf,buf,stor)!=0){ mismatches++; } else { tight_ok++; }\n"
-    "  }\n"
-    "  fclose(f);\n"
-    "  printf(\"RC_10K ok=%d ovf=%d mismatches=%d\\n\", tight_ok, ovf, mismatches);\n"
-    "  return mismatches == 0 ? 0 : 1;\n"
-    "}\n"))
+;; Link `opus_ref_driver.aln` with the staged `libopus.a` and return the program, or stop with the diagnostic.
+(def- build-ref-driver ((opus-build str) (work str)) -> str (!fs-ro !exec)
+  (let* ((bin (sh/path-join work "opus_ref"))
+         (r (sh/exec-cmd (list "gcc" "-O2" (compile-driver work "opus_ref_driver") (sh/path-join opus-build "libopus.a")
+                               "-lm" "-o" bin) "")))
+    (if (fx= (at r 0) 0) bin (error (cat "[FAIL] link opus_ref_driver: " (at r 2))))))
 
-;; Execute Suite 1 (10,000 RC trials byte-for-byte vs libopus 1.5.2).
-(def- run-suite-1-rc ((opus-src str) (opus-build str) (work str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((c-path (sh/path-join work "rc_oracle.c"))
-         (bin-path (sh/path-join work "rc_oracle"))
-         (dat-path (sh/path-join work "rc_alien.bin"))
-         (liba (sh/path-join opus-build "libopus.a")))
-    (write-file c-path (rc-c-oracle-src))
-    (let ((cc (sh/exec-cmd (list "gcc" "-O2" (cat "-I" opus-src) (cat "-I" (sh/path-join opus-src "include"))
-                                 (cat "-I" (sh/path-join opus-src "celt")) c-path liba "-lm" "-o" bin-path) "")))
-      (if (not (fx= (at cc 0) 0))
-        (progn (print-err (cat "[FAIL] Suite 1 compile: " (at cc 2))) 1)
-        (bind (bytes ok-dec err-cnt) (run-10k-rc-alien 0 10000 (rc-test-icdf) (strbuf-new 200000) 0 0)
-          (write-file dat-path bytes)
-          (let ((r (sh/exec-cmd (list bin-path dat-path) "")))
-            (print (cat "  Suite 1 (10,000 RC round-trips vs libopus 1.5.2): alien_dec_ok=" (str ok-dec)
-                        "/10000 ovf=" (str err-cnt) " " (s/trim (at r 1))))
-            (if (and (fx= (at r 0) 0) (fx= ok-dec 10000)) 0 1)))))))
+;; Execute Suite 1 (10,000 RC trials: storage, error flag and packet of each equal to libopus 1.5.2 byte for byte).
+(def- run-suite-1-rc ((bin str) (work str)) -> i64 (!io !fs-ro !exec)
+  (bind (bytes ok-dec err-cnt) (run-10k-rc-alien 0 10000 (rc-test-icdf) (strbuf-new 200000) 0 0)
+    (let* ((ref-path (sh/path-join work "rc_libopus.bin"))
+           (r (sh/exec-cmd (list bin "rc" "10000" ref-path) ""))
+           (same (and (fx= (at r 0) 0) (equal bytes (read-file ref-path)))))
+      (print (cat "  Suite 1 (10,000 RC round-trips vs libopus 1.5.2): alien_dec_ok=" (str ok-dec) "/10000 ovf=" (str err-cnt)
+                  " bytes=" (str (len bytes)) (if same " identical" " DIFFER ") (s/trim (at r 2))))
+      (if (and same (fx= ok-dec 10000)) 0 1))))
 
 ;; ===========================================================================
 ;; Suite 2: Bidirectional CELT / SILK / Hybrid Interop vs libopus 1.5.2
 ;; ===========================================================================
 
-;; C helper generating `libopus` packets + decoded references AND decoding Alien-encoded packets.
-(def- interop-c-src () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdlib.h>\n#include <math.h>\n#include \"opus.h\"\n"
-    "static double sig_s(int idx, int ch, int voice){\n"
-    "  double t=(double)idx/48000.0;\n"
-    "  if(voice){\n"
-    "    if(ch==0) return 0.25*sin(2*M_PI*140*t)+0.20*sin(2*M_PI*280*t)+0.15*sin(2*M_PI*560*t);\n"
-    "    return 0.22*sin(2*M_PI*140*t)+0.18*sin(2*M_PI*420*t);\n"
-    "  }\n"
-    "  if(ch==0) return 0.25*sin(2*M_PI*180*t)+0.18*sin(2*M_PI*440*t)+0.14*sin(2*M_PI*1100*t)+0.09*sin(2*M_PI*2900*t)+0.05*sin(2*M_PI*9500*t);\n"
-    "  return 0.22*sin(2*M_PI*220*t)+0.16*sin(2*M_PI*550*t)+0.12*sin(2*M_PI*1400*t)+0.08*sin(2*M_PI*3600*t)+0.04*sin(2*M_PI*10200*t);\n"
-    "}\n"
-    "static void gen(const char *dir, const char *tag, int ch, int app, int sig, int br, int bw, int voice){\n"
-    "  int err=0; OpusEncoder *e=opus_encoder_create(48000,ch,app,&err);\n"
-    "  opus_encoder_ctl(e,OPUS_SET_SIGNAL(sig)); opus_encoder_ctl(e,OPUS_SET_BITRATE(br));\n"
-    "  opus_encoder_ctl(e,OPUS_SET_MAX_BANDWIDTH(bw)); opus_encoder_ctl(e,OPUS_SET_VBR(0));\n"
-    "  OpusDecoder *d=opus_decoder_create(48000,ch,&err);\n"
-    "  char pb[256],pr[256]; snprintf(pb,256,\"%s/ref_%s.bin\",dir,tag); snprintf(pr,256,\"%s/ref_%s.f32\",dir,tag);\n"
-    "  FILE *fp=fopen(pb,\"wb\"), *fr=fopen(pr,\"wb\");\n"
-    "  float in[1920], out[1920]; unsigned char pkt[1276];\n"
-    "  for(int f=0;f<10;f++){\n"
-    "    for(int i=0;i<960;i++) for(int c=0;c<ch;c++) in[i*ch+c]=(float)sig_s(f*960+i,c,voice);\n"
-    "    int nb=opus_encode_float(e,in,960,pkt,sizeof(pkt));\n"
-    "    int ns=opus_decode_float(d,pkt,nb,out,960,0);\n"
-    "    if(nb<=0||ns!=960){fprintf(stderr,\"gen fail %s\\n\",tag); exit(1);}\n"
-    "    fwrite(&nb,4,1,fp); fwrite(pkt,1,nb,fp); fwrite(out,4,960*ch,fr);\n"
-    "  }\n"
-    "  fclose(fp); fclose(fr); opus_encoder_destroy(e); opus_decoder_destroy(d);\n"
-    "}\n"
-    "static int dec_alien(const char *path, int ch, int voice, double min_snr, int dl_lo, int dl_hi){\n"
-    "  int err=0; OpusDecoder *d=opus_decoder_create(48000,ch,&err);\n"
-    "  FILE *fp=fopen(path,\"rb\"); if(!fp) return 1;\n"
-    "  float all[10*1920]; unsigned char pkt[1276];\n"
-    "  for(int f=0;f<10;f++){\n"
-    "    int nb=0; if(fread(&nb,4,1,fp)!=1) return 1;\n"
-    "    if(fread(pkt,1,nb,fp)!=(size_t)nb) return 1;\n"
-    "    int ns=opus_decode_float(d,pkt,nb,all+f*960*ch,960,0);\n"
-    "    if(ns!=960){fclose(fp); opus_decoder_destroy(d); return 1;}\n"
-    "  }\n"
-    "  fclose(fp); opus_decoder_destroy(d);\n"
-    "  double best=-999; int best_dl=-1;\n"
-    "  for(int dl=dl_lo;dl<=dl_hi;dl++){\n"
-    "    double sp=0,ep=0;\n"
-    "    for(int f=2;f<9;f++) for(int i=0;i<960;i++) for(int c=0;c<ch;c++){\n"
-    "      double r=sig_s(f*960+i-dl,c,voice), g=all[(f*960+i)*ch+c]; sp+=r*r; ep+=(r-g)*(r-g);\n"
-    "    }\n"
-    "    double s=10*log10((sp+1e-18)/(ep+1e-18)); if(s>best){ best=s; best_dl=dl; }\n"
-    "  }\n"
-    "  printf(\"  Alien->libopus [%s] ch=%d: SNR=%.2f dB (dl=%d in [%d..%d])\\n\", path, ch, best, best_dl, dl_lo, dl_hi);\n"
-    "  return (best >= min_snr && best_dl >= dl_lo && best_dl <= dl_hi) ? 0 : 1;\n"
-    "}\n"
-    "int main(int argc, char **argv){\n"
-    "  if(argc==3 && argv[1][0]=='g'){\n"
-    "    const char *d=argv[2];\n"
-    "    gen(d,\"celt24m\",1,OPUS_APPLICATION_AUDIO,OPUS_SIGNAL_MUSIC,24000,OPUS_BANDWIDTH_FULLBAND,0);\n"
-    "    gen(d,\"celt64m\",1,OPUS_APPLICATION_AUDIO,OPUS_SIGNAL_MUSIC,64000,OPUS_BANDWIDTH_FULLBAND,0);\n"
-    "    gen(d,\"celt128s\",2,OPUS_APPLICATION_AUDIO,OPUS_SIGNAL_MUSIC,128000,OPUS_BANDWIDTH_FULLBAND,0);\n"
-    "    gen(d,\"silk16m\",1,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,16000,OPUS_BANDWIDTH_WIDEBAND,1);\n"
-    "    gen(d,\"silk24s\",2,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,24000,OPUS_BANDWIDTH_WIDEBAND,1);\n"
-    "    gen(d,\"hyb48m\",1,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,48000,OPUS_BANDWIDTH_FULLBAND,0);\n"
-    "    return 0;\n"
-    "  }\n"
-    "  if(argc==8 && argv[1][0]=='d') return dec_alien(argv[2], atoi(argv[3]), atoi(argv[4]), atof(argv[5]), atoi(argv[6]), atoi(argv[7]));\n"
-    "  return 2;\n"
-    "}\n"))
-
-;; Synthetic test signal matching `sig_s` in `interop-c-src` (`voice-p = t` for voice-band SILK).
+;; Synthetic test signal matching `signal` in `opus_ref_driver.aln` (`voice-p = t` for voice-band SILK).
 (def- interop-pcm-frame ((f i64) (ch i64) (voice-p bool) (i i64) (dst !f64-vec)) -> f64-vec
   (if (fx>= i 960)
     dst
@@ -362,16 +255,16 @@
 ;; Encode 10 frames in Alien and verify `libopus 1.5.2` `opus_decode_float` cleanly decodes them with
 ;; `SNR >= min-snr` and best delay `best_dl in [dl-lo, dl-hi]`.
 (def- check-alien-to-libopus ((bin str) (work str) (tag str) (ch i64) (mode toc/OpusMode)
-                              (bw toc/OpusBw) (br i64) (voice-p bool) (min-snr str)
-                              (dl-lo str) (dl-hi str)) -> i64 (!io !fs !exec)
+                              (bw toc/OpusBw) (br i64) (voice-p bool) (min-snr i64)
+                              (dl-lo i64) (dl-hi i64)) -> i64 (!io !fs !exec)
   (match (opus/opus-encoder-new ch mode bw br)
     ((res/Err e) (progn (print-err e) 1))
     ((res/Ok e0)
      (let* ((out-p (sh/path-join work (cat "alien_" tag ".bin")))
             (raw (enc-10-loop 0 ch voice-p e0 (strbuf-new 4096))))
        (write-file out-p raw)
-       (let ((r (sh/exec-cmd (list bin "d" out-p (str ch) (if voice-p "1" "0") min-snr dl-lo dl-hi) "")))
-         (print (s/trim (at r 1)))
+       (let ((r (sh/exec-cmd (list bin "dec" out-p (str ch) (if voice-p "1" "0") (str min-snr) (str dl-lo) (str dl-hi)) "")))
+         (print (cat "  Alien->libopus [" tag "] ch=" (str ch) ": " (s/trim (cat (at r 1) (at r 2))) " (min " (str min-snr) " dB)"))
          (if (fx= (at r 0) 0) 0 1))))))
 
 ;; Encode 10 frames of `interop-pcm-frame` into `[len(4), pkt(len)]` stream.
@@ -387,30 +280,23 @@
                         (strbuf-push-str! (strbuf-push-u32! sb (len pkt)) pkt))))))))
 
 ;; Execute Suite 2 (Bidirectional CELT + SILK + Hybrid interop vs libopus 1.5.2).
-(def- run-suite-2-interop ((opus-src str) (opus-build str) (work str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((c-path (sh/path-join work "interop.c"))
-         (bin (sh/path-join work "interop"))
-         (liba (sh/path-join opus-build "libopus.a")))
-    (write-file c-path (interop-c-src))
-    (let ((cc (sh/exec-cmd (list "gcc" "-O2" (cat "-I" (sh/path-join opus-src "include")) c-path liba "-lm" "-o" bin) "")))
-      (if (not (fx= (at cc 0) 0))
-        (progn (print-err (cat "[FAIL] Suite 2 compile: " (at cc 2))) 1)
-        (let ((gr (sh/exec-cmd (list bin "g" work) "")))
-          (if (not (fx= (at gr 0) 0))
-            (progn (print-err (cat "[FAIL] Suite 2 gen: " (at gr 2))) 1)
-            (let ((f1 (fx+ (fx+ (check-libopus-to-alien work "celt24m" 1 80.0)
-                                (check-libopus-to-alien work "celt64m" 1 80.0))
-                           (fx+ (check-libopus-to-alien work "celt128s" 2 80.0)
-                                (check-libopus-to-alien work "silk16m" 1 150.0))))
-                  (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 150.0)
-                           (check-libopus-to-alien work "hyb48m" 1 120.0)))
-                  (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil "10.0" "0" "140")
-                                (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil "18.0" "0" "140"))
-                           (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil "18.0" "0" "140")
-                                (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t "25.0" "304" "320"))))
-                  (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t "18.0" "304" "320")
-                           (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil "14.0" "0" "140"))))
-              (fx+ (fx+ f1 f2) (fx+ f3 f4)))))))))
+(def- run-suite-2-interop ((bin str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((gr (sh/exec-cmd (list bin "gen" work) "")))
+    (if (not (fx= (at gr 0) 0))
+      (progn (print-err (cat "[FAIL] Suite 2 gen: " (at gr 2))) 1)
+      (let ((f1 (fx+ (fx+ (check-libopus-to-alien work "celt24m" 1 80.0)
+                          (check-libopus-to-alien work "celt64m" 1 80.0))
+                     (fx+ (check-libopus-to-alien work "celt128s" 2 80.0)
+                          (check-libopus-to-alien work "silk16m" 1 150.0))))
+            (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 150.0)
+                     (check-libopus-to-alien work "hyb48m" 1 120.0)))
+            (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil 10 0 140)
+                          (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil 18 0 140))
+                     (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil 18 0 140)
+                          (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t 25 304 320))))
+            (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t 18 304 320)
+                     (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil 14 0 140))))
+        (fx+ (fx+ f1 f2) (fx+ f3 f4))))))
 
 ;; ===========================================================================
 ;; Suite 3: Official RFC 6716 / RFC 8251 Conformance Vectors (`testvector01..12`)
@@ -722,27 +608,21 @@
 
 ;; Compile the host driver once, then check all 8 CELT MDCT/IMDCT sizes, `pitch_xcorr`, `silk_resamp`,
 ;; the sibling-`SKFrame` `LocPool` preservation regression, and special-value inputs on both native backends.
-(def- run-native-0ulp ((root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((drv (sh/path-join work "opus_kernel_driver.o"))
-         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--verify-ir"
-                               "--caps" "ffi,io,fs,fs-ro" "--lib-dir" (sh/path-join root "lib")
-                               "--file" (sh/path-join root "tests/audio_rt/dsp/opus_kernel_driver.aln")
-                               "--out-obj" drv) ""))
+(def- run-native-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((drv (compile-driver work "opus_kernel_driver"))
          (i960 (make-dspcase (dk/adsp-opus-celt-imdct-960 t) 1 960))
          (m960 (make-dspcase (dk/adsp-opus-celt-mdct-960 t) 1 960))
          (xc (xcorr-case (dk/adsp-opus-pitch-xcorr t))))
-    (if (not (fx= (at r 0) 0))
-      (progn (print-err (cat "[FAIL] Suite 5 driver: " (at r 1) (at r 2))) 1)
-      (->> (check-natives work drv
-             (list (make-dspcase (dk/adsp-opus-celt-imdct-120 t) 1 120) (make-dspcase (dk/adsp-opus-celt-mdct-120 t) 1 120)
-                   (make-dspcase (dk/adsp-opus-celt-imdct-240 t) 1 240) (make-dspcase (dk/adsp-opus-celt-mdct-240 t) 1 240)
-                   (make-dspcase (dk/adsp-opus-celt-imdct-480 t) 1 480) (make-dspcase (dk/adsp-opus-celt-mdct-480 t) 1 480)
-                   i960 m960 xc (make-dspcase (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480)
-                   (make-dspcase (build-sibling-locpool-prog) 1 64))
-             "sin" 0)
-           (check-natives work drv (list i960 m960 xc) "spec")
-           (fx+ (check-planted "native" (native-verdict work drv (xcorr-case (shrunk-xcorr t)) "planted")
-                               "sched=[rc -2] c11=[exit 6 ] x64=[exit 6 ]"))))))
+    (->> (check-natives work drv
+           (list (make-dspcase (dk/adsp-opus-celt-imdct-120 t) 1 120) (make-dspcase (dk/adsp-opus-celt-mdct-120 t) 1 120)
+                 (make-dspcase (dk/adsp-opus-celt-imdct-240 t) 1 240) (make-dspcase (dk/adsp-opus-celt-mdct-240 t) 1 240)
+                 (make-dspcase (dk/adsp-opus-celt-imdct-480 t) 1 480) (make-dspcase (dk/adsp-opus-celt-mdct-480 t) 1 480)
+                 i960 m960 xc (make-dspcase (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480)
+                 (make-dspcase (build-sibling-locpool-prog) 1 64))
+           "sin" 0)
+         (check-natives work drv (list i960 m960 xc) "spec")
+         (fx+ (check-planted "native" (native-verdict work drv (xcorr-case (shrunk-xcorr t)) "planted")
+                             "sched=[rc -2] c11=[exit 6 ] x64=[exit 6 ]")))))
 
 ;; Two accepted sinusoid blocks of `c`, then the header and every persistent region.
 (def- two-blocks ((c DspCase)) -> str
@@ -781,7 +661,7 @@
   (let* ((root (repo-root))
          (wdir (sh/path-join work "wasm\"quoted\\dir"))
          (native (if (native-host-p)
-                   (run-native-0ulp root work)
+                   (run-native-0ulp work)
                    (progn (print "[SKIP] opus_parity_test: native 0-ULP checks need Linux x86-64 with AVX2/FMA and gcc") 0))))
     (if (sh/mkdir-p wdir) nil (error (cat "cannot create " wdir)))
     (->> (run-cases "opus_parity_test" root wdir 12
@@ -799,10 +679,11 @@
     (if (equal v "") fallback v)))
 
 ;; Run suites 4 and 5, plus the three comparator suites when a libopus build is staged (`have-ref`).
-(def- run-opus-parity ((have-ref bool) (opus-src str) (opus-build str) (vec-dir str) (work str))
+(def- run-opus-parity ((have-ref bool) (opus-build str) (vec-dir str) (work str))
     -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((f1 (if have-ref (run-suite-1-rc opus-src opus-build work) 0))
-         (f2 (if have-ref (run-suite-2-interop opus-src opus-build work) 0))
+  (let* ((ref (if have-ref (build-ref-driver opus-build work) ""))
+         (f1 (if have-ref (run-suite-1-rc ref work) 0))
+         (f2 (if have-ref (run-suite-2-interop ref work) 0))
          (f3 (if have-ref (run-suite-3-vectors opus-build vec-dir work) 0))
          (f4 (run-suite-4-fuzz))
          (f5 (run-suite-5-dsp-0ulp work))
@@ -826,4 +707,4 @@
     (if have-ref nil
       (print "[SKIP] opus_parity_test suites 1-3: staged libopus 1.5.2 not found (set ALIEN_OPUS_STAGE_DIR or ALIEN_OPUS_SRC/BUILD/VECTORS, or run bench/audio_rt/fetch_opus.aln)"))
     (sh/with-temp-dir "adsp_opus_parity"
-      (lambda ((work str)) -> i64 (run-opus-parity have-ref opus-src opus-build vec-dir work)))))
+      (lambda ((work str)) -> i64 (run-opus-parity have-ref opus-build vec-dir work)))))
