@@ -1,4 +1,5 @@
-;;; Source-only import isolation plus native and WebAssembly builds of Battery 1 pure modules.
+;;; Source-only import isolation plus native and WebAssembly builds of Battery 1 pure modules, and allocation bounds of
+;;; the HTML builder.
 (import devtools.mod_path :as mp)
 
 ;; Print a module's forms individually so the same reader can consume each declaration.
@@ -193,6 +194,26 @@
              (fx= (trace-count stderr trace 0 0) 1) (fx= (trace-count stderr trace control 0) 1)) t
       (error (cat "FAIL: expected encoder call counts 0, 0, 1\n" (nth 1 ret) stderr)))))
 
+;; Operands that a builder program never uses, labels after an overflow, and exact-fit runs must not waste memory:
+;; modes 0..3 stay under 4 MiB (1 MiB operand included) and exact-fit modes 4..5 stay under 2 MiB (500 KB operand).
+(def- check-builder-allocs ((opt str)) -> bool !exec
+  (let* ((driver (cat "set -eu\n"
+                   "command -v mktemp >/dev/null; command -v rm >/dev/null; test -x ./build/alien\n"
+                   "dir=$(mktemp -d); trap 'rm -rf -- \"$dir\"' EXIT\n"
+                   "./build/alien --strict-types --caps none --lib-dir lib \"$1\" "
+                   "--file tests/web/pure/html_perf_test.aln --out-elf \"$dir/probe\" >&2\n"
+                   "for n in 0 1 2 3 4 5; do\n"
+                   "  out=$(\"$dir/probe\" --gc-stats --call alloc-probe --int-arg \"$n\" 2>&1)\n"
+                   "  bytes=${out##*ALLOC_BYTES=}; bytes=${bytes%% *}\n"
+                   "  printf 'mode %s: %s\\n' \"$n\" \"$out\" >&2\n"
+                   "  lim=4194304; if [ \"$n\" -ge 4 ]; then lim=2097152; fi\n"
+                   "  test \"$bytes\" -gt 0; test \"$bytes\" -le \"$lim\"\n"
+                   "  printf '%s\\n' \"${out%%[!0-9]*}\"\n"
+                   "done\n"))
+         (ret (sys-exec (list "/bin/sh" "-c" driver "html-alloc" opt) "")))
+    (if (and (fx= (car ret) 0) (equal (nth 1 ret) "1048576\n100\n0\n160\n500007\n500043\n")) t
+      (error (cat "FAIL: HTML builder allocations " opt "\n" (nth 1 ret) (nth 2 ret))))))
+
 ;; Structural assertions don't depend on Node, Wasm engines, or external code-search tools.
 (def- run-gates ((opt str)) -> str (!fs-ro !exec)
   (let* ((modules (battery))
@@ -205,7 +226,7 @@
                      (check-static-imports) (crypto-policy-p) (check-crypto (cons "web.static_bundle" modules))))
            (error "FAIL: Wave 7 source gates"))
           ((null (sys-stat "/bin/sh")) (error "FAIL: Wave 7 build gate requires sh"))
-          ((and (build-all modules opt) (check-call-counts opt)) "PASS w7_static_gates_test")
+          ((and (build-all modules opt) (check-call-counts opt) (check-builder-allocs opt)) "PASS w7_static_gates_test")
           (t (error "FAIL: Wave 7 build gate")))))
 
 ;; Keep the source and compilation checks together in the normal optimized gate.

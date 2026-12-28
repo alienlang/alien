@@ -352,6 +352,9 @@
   (OpAttr (name sym) (val str))
   (OpUrl (name sym) (url str))
   (OpId (val str))
+  (OpData (suffix str) (val str))
+  (OpAria (suffix str) (val str))
+  (OpBool (name sym) (on bool))
   (OpEnd)
   (OpText (s str))
   (OpInt (i i64))
@@ -364,6 +367,9 @@
     ((OpAttr n v) (wh/html-sb-attr b n v))
     ((OpUrl n u) (wh/html-sb-attr-url b n u))
     ((OpId v) (wh/html-sb-attr-id b v))
+    ((OpData n v) (wh/html-sb-data b n v))
+    ((OpAria n v) (wh/html-sb-aria b n v))
+    ((OpBool n on) (wh/html-sb-bool b n on))
     ((OpEnd) (wh/html-sb-end-open b))
     ((OpText t1) (wh/html-sb-text b t1))
     ((OpInt i) (wh/html-sb-int b i))
@@ -1447,9 +1453,173 @@
   (and (limits-ok-p (list (OpOpen 'p) (OpOpen 'br) (OpText "a<") (OpOpen 'hr) (OpOpen 'em) (OpAttr 'class "k") (OpText "&") (OpClose) (OpClose)) 0 44)
        (limits-ok-p (list (OpOpen 'title) (OpOpen 'br) (OpText "a") (OpOpen 'br) (OpClose) (OpOpen 'XX) (OpText "no") (OpOpen 'br) (OpClose) (OpOpen 'p) (OpClose)
                           (OpClose) (OpClose) (OpInt 12)) 0 18)
+       (limits-ok-p (list (OpOpen 'a) (OpUrl 'href "/&") (OpData "k" "<") (OpAria "k" "") (OpBool 'open t) (OpBool 'open nil) (OpId "i") (OpAttr 'name "n") (OpClose)) 0 70)
        (limits-ok-p (list (OpOpen 'p) (OpOpen 'em)) 0 16) (limits-ok-p (list (OpOpen 'p) (OpOpen 'br)) 0 11)
        (chk "ignored-void-then-element"
          (equal (fold (run-ops (wh/html-builder-new) (list (OpOpen 'title) (OpOpen 'br) (OpOpen 'p) (OpText "b") (OpClose) (OpText "a")))) "<title>a</title>"))))
+
+;; Bytes and byte count of doc with the refusals its nesting depth, root, form and interactive metadata cause.
+(def- doc-text ((doc wh/SafeHtml)) -> str
+  (let ((b (wh/html-builder-new)))
+    (cat (wh/safehtml-bytes doc) " " (str (wh/safehtml-byte-len doc)) (frag-err doc) (why-not (open-divs b 125) doc) (why-not (open-divs b 126) doc) (why-not (open-divs b 127) doc)
+      (why-not (wh/html-sb-open b 'form) doc) (why-not (wh/html-sb-open b 'a) doc))))
+
+;; doc-text of the finished b, or its error.
+(def- finish-text ((b wh/SafeHtmlBuilder)) -> str
+  (match (wh/html-sb-finish-checked b) ((res/Ok d) (doc-text d)) ((res/Err e) e)))
+
+;; Three runs of prog over vals (interpreted, compiled, then replayed from its plan) after start equal ops applied three
+;; times, for every byte cap from k to n.
+(def- replay-ok-p ((label str) (start (list Op)) (prog str) (vals (vec str)) (ops (list Op)) (k i64) (n i64)) -> bool
+  (or (fx> k n)
+      (let* ((b (run-ops (wh/html-builder-new-with-limit k) start)) (got (wh/html-sb-run (wh/html-sb-run (wh/html-sb-run b prog vals) prog vals) prog vals))
+             (want (run-ops (run-ops (run-ops b ops) ops) ops)))
+        (and (chk (cat label " " (str k)) (equal (finish-text got) (finish-text want)))
+             (replay-ok-p label start prog vals ops (fx+ k 1) n)))))
+
+;; n copies of op x in front of xs.
+(def- op-times ((x Op) (n i64) (xs (list Op))) -> (list Op) (if (fx<= n 0) xs (op-times x (fx- n 1) (cons x xs))))
+
+;; Builder programs replayed from their plan: every segment kind, refused names, pending and void starts and ends, RCDATA,
+;; the depth bound, missing operands and exact byte caps.
+(def- test-plan-replay () -> bool
+  (let* ((v (vec "a<b" "/x?a=1&b" "k" "javascript:1")) (div (dx-o 'div)) (d126 (op-times (OpOpen 'div) 126 nil)) (d127 (op-times (OpOpen 'div) 127 nil)) (d128 (op-times (OpOpen 'div) 128 nil))
+         (row (cat (dx-o 'form) "u" (ac 'action) "$" (dx-a 'class 0) (dx-a 'id 0) "a" (ac 'href) "$" "u" (ac 'class) "$" (dx-o 'br) (dx-a 'title 0) "d%#r%#" (dx-o 'a) "u" (ac 'href) "&" "t#cc" (dx-a 'class 9)))
+         (row-ops (list (OpOpen 'form) (OpUrl 'action "/x?a=1&b") (OpAttr 'class "a<b") (OpId "a<b") (OpAttr 'href "/x") (OpUrl 'class "/x") (OpOpen 'br) (OpAttr 'title "a<b")
+                    (OpData "k" "a<b") (OpAria "k" "a<b") (OpOpen 'a) (OpUrl 'href "javascript:1") (OpText "a<b") (OpClose) (OpClose))))
+    (and
+      (replay-ok-p "replay-row" (list (OpOpen 'p) (OpOpen 'hr)) (sub row 0 (fx- (len row) 3)) v row-ops 0 458)
+      (chk "replay-row-size" (fx= (len (fold (run-ops (wh/html-builder-new) (append row-ops (append row-ops row-ops))))) 444))
+      (replay-ok-p "replay-missing-operand" nil row v (append row-ops (list (OpText (rep-str "z" 9999 (strbuf-new 9999))))) 900 900)
+      (replay-ok-p "replay-ends-pending" (list (OpOpen 'p)) (cat "t#" (dx-o 'em) (dx-a 'class 2)) v (list (OpText "a<b") (OpOpen 'em) (OpAttr 'class "k")) 60 110)
+      (replay-ok-p "replay-ends-void" nil (cat "t#" (dx-o 'img) "u" (ac 'src) "$") v (list (OpText "a<b") (OpOpen 'img) (OpUrl 'src "/x?a=1&b")) 0 110)
+      (replay-ok-p "replay-attr-first" (list (OpOpen 'p)) (cat (dx-a 'class 0) "t%" (dx-o 'span) (dx-o 'em)) v (list (OpAttr 'class "a<b") (OpText "k") (OpOpen 'span) (OpOpen 'em)) 0 180)
+      (replay-ok-p "replay-rcdata" (list (OpOpen 'title)) (cat "t#" div "t#c") v (list (OpText "a<b") (OpOpen 'div) (OpText "no") (OpClose)) 0 50)
+      (replay-ok-p "replay-rcdata-child" nil (cat (dx-o 'title) div "t#cc" div "c") v (list (OpOpen 'title) (OpOpen 'div) (OpText "no") (OpClose) (OpClose) (OpOpen 'div) (OpClose)) 0 80)
+      (replay-ok-p "replay-ends-rcdata" nil (cat div (dx-o 'textarea) "t#") v (list (OpOpen 'div) (OpOpen 'textarea) (OpText "a<b")) 0 130)
+      (replay-ok-p "replay-root" nil (cat (dx-o 'html) (dx-o 'body)) v (list (OpOpen 'html) (OpOpen 'body)) 900 900)
+      (replay-ok-p "replay-meta" nil (cat (dx-o 'meta) (dx-a 'charset 2) (dx-a 'class 0) "d%#" "e" (dx-o 'link) "u" (ac 'href) "$" "e") v
+        (list (OpOpen 'meta) (OpAttr 'charset "k") (OpEnd) (OpOpen 'link) (OpUrl 'href "/x?a=1&b") (OpEnd)) 0 180)
+      (replay-ok-p "replay-depth-128" d126 (cat div div "t#cc") v (list (OpOpen 'div) (OpOpen 'div) (OpText "a<b") (OpClose) (OpClose)) 9999 9999)
+      (replay-ok-p "replay-depth-129" d127 (cat div div "t#cc" "t%") v (list (OpOpen 'div) (OpOpen 'div) (OpText "a<b") (OpClose) (OpClose) (OpText "k")) 9999 9999)
+      (replay-ok-p "replay-at-128" d128 (cat "t#" div "c") v (list (OpText "a<b") (OpOpen 'div) (OpClose)) 9999 9999)
+      (chk "depth-128-bytes" (equal (fold (run-ops (wh/html-builder-new) (append d128 (list (OpText "no") (OpOpen 'p) (OpText "no") (OpClose) (OpClose) (OpText "yes")))))
+        (cat (rep-str "<div>" 128 (strbuf-new 640)) "</div>yes" (rep-str "</div>" 127 (strbuf-new 768)))))
+      (chk "depth-128-rcdata" (in-n-divs-p (run-ops (wh/html-builder-new) (append d127 (list (OpOpen 'title) (OpText "a<") (OpOpen 'br) (OpText "b")))) 127 "<title>a&lt;b</title>"))
+      (replay-ok-p "replay-depth-300" nil (cat (rep-str div 300 (strbuf-new 600)) (rep-str "c" 300 (strbuf-new 300))) v (op-times (OpOpen 'div) 300 (op-times (OpClose) 300 nil)) 9999 9999)
+      (chk "replay-lost-operand" (let ((b (wh/html-sb-run (wh/html-sb-run (wh/html-builder-new) "e" v) "e" v)) (p (cat "t#" (dx-a 'class 1))))
+        (and (equal (fold (wh/html-sb-run (wh/html-sb-run b p v) p v)) "a&lt;ba&lt;b") (equal (fold (wh/html-sb-run (wh/html-sb-run (wh/html-sb-run b p v) p v) p (vec "x"))) ""))))
+      (chk "depth-300-program" (equal (fold (wh/html-sb-run (wh/html-sb-run (wh/html-builder-new) (cat (rep-str div 300 (strbuf-new 600)) (rep-str "c" 300 (strbuf-new 300))) v) "t#" v))
+        (cat (rep-str "<div>" 128 (strbuf-new 640)) (rep-str "</div>" 128 (strbuf-new 768)) "a&lt;b"))))))
+
+;; Every tag of ts, alone, renders with the metadata of the tree renderer through open and close calls and programs.
+(def- tag-meta-ok-p ((ts (list sym))) -> bool
+  (or (null ts)
+      (let* ((t0 (car ts)) (b (wh/html-builder-new)) (p (cat (dx-o t0) "c")) (want (doc-text (wh/html-render-safe (wh/h-el t0 nil nil)))))
+        (and (chk (cat "tag-meta " (str t0)) (and (equal (finish-text (wh/html-sb-open b t0)) want) (equal (finish-text (wh/html-sb-run b p (vec))) want)
+               (equal (finish-text (wh/html-sb-run (wh/html-sb-run b p (vec)) p (vec))) (doc-text (wh/html-render-safe (wh/h-frag (list (wh/h-el t0 nil nil) (wh/h-el t0 nil nil))))))))
+             (tag-meta-ok-p (cdr ts))))))
+
+;; Fast form blocks equal their primitive operations from start for every byte cap from k to n.
+(def- form-blocks-ok-p ((label str) (start (list Op)) (k i64) (n i64)) -> bool
+  (or (fx> k n)
+      (let ((b (run-ops (wh/html-builder-new-with-limit k) start)))
+        (and
+          (chk (cat label " " (str k)) (and
+            (equal (finish-text (wh/html-sb-text (wh/html-sb-form-open b "/a" "PUT" "c<") "z")) (finish-text (run-ops b (list (OpOpen 'form) (OpUrl 'action "/a") (OpAttr 'method "POST")
+              (OpOpen 'input) (OpAttr 'type "hidden") (OpAttr 'name "_method") (OpAttr 'value "PUT") (OpOpen 'input) (OpAttr 'type "hidden") (OpAttr 'name "_csrf") (OpAttr 'value "c<") (OpText "z")))))
+            (equal (finish-text (wh/html-sb-text (wh/html-sb-form-submit b "S&") "z")) (finish-text (run-ops b (list (OpOpen 'button) (OpAttr 'type "submit") (OpText "S&") (OpClose) (OpText "z")))))
+            (equal (finish-text (wh/html-sb-text (wh/html-sb-form-input b "text" "k" "v\"" t) "z")) (finish-text (run-ops b (list (OpOpen 'input) (OpAttr 'type "text") (OpAttr 'name "k") (OpAttr 'value "v\"") (OpId "k") (OpText "z")))))
+            (equal (finish-text (wh/html-sb-form-err b "e")) (finish-text (run-ops b (list (OpOpen 'p) (OpAttr 'class "field-error") (OpText "e") (OpClose)))))))
+          (form-blocks-ok-p label start (fx+ k 1) n)))))
+
+;; Builder state: metadata per tag, form blocks in every context, suppressed void tags, doctype and live root.
+(def- test-builder-state () -> bool
+  (let ((b (wh/html-builder-new)))
+    (and (tag-meta-ok-p '(html head body form a button title textarea p br input))
+         (form-blocks-ok-p "form-blocks" (list (OpOpen 'p) (OpOpen 'br)) 0 190) (form-blocks-ok-p "form-in-form" (list (OpOpen 'form) (OpOpen 'a)) 999 999)
+         (form-blocks-ok-p "form-rcdata" (list (OpOpen 'title)) 999 999) (form-blocks-ok-p "form-dropped" (list (OpOpen 'XX)) 999 999)
+         (form-blocks-ok-p "form-125" (op-times (OpOpen 'div) 125 nil) 9999 9999) (form-blocks-ok-p "form-126" (op-times (OpOpen 'div) 126 nil) 9999 9999)
+         (form-blocks-ok-p "form-127" (op-times (OpOpen 'div) 127 nil) 9999 9999) (form-blocks-ok-p "form-127-void" (op-times (OpOpen 'div) 127 (list (OpOpen 'br))) 9999 9999)
+         (form-blocks-ok-p "form-128" (op-times (OpOpen 'div) 128 nil) 9999 9999)
+         (chk "ignored-void-twice" (equal (fold (run-ops b (list (OpOpen 'textarea) (OpOpen 'br) (OpOpen 'br) (OpText "a") (OpOpen 'div) (OpText "no") (OpClose) (OpClose) (OpText "b")))) "<textarea>a</textarea>b"))
+         (chk "ignored-void-in-dropped" (equal (fold (run-ops b (list (OpOpen 'XX) (OpOpen 'br) (OpClose) (OpText "no") (OpClose) (OpText "a")))) "a"))
+         (chk "rcdata-then-element" (equal (fold (run-ops b (list (OpOpen 'title) (OpClose) (OpOpen 'p) (OpText "a")))) "<title></title><p>a</p>"))
+         (chk "doctype-state" (and (equal (frag-err (wh/html-sb-finish (wh/html-sb-doctype b))) "html-fragment: document root") (equal (fold (wh/html-sb-doctype (wh/html-sb-open b 'XX))) "")
+           (equal (fold (wh/html-sb-doctype (wh/html-sb-text b "x"))) "x") (equal (fold (wh/html-sb-doctype (wh/html-sb-doctype b))) "<!doctype html>")))
+         (chk "live-root-state" (let ((d (wh/html-sb-finish (wh/html-sb-live-root-open b))))
+           (and (depth-is-p (wh/html-sb-finish (wh/html-sb-live-root-open (open-divs b 2))) 3) (equal (wh/safehtml-bytes d) "<div id=\"aw-live-root\"></div>") (equal (frag-err d) "html-fragment: live root container")
+                (equal (finish-text (wh/html-sb-live-root-open (wh/html-builder-new-with-limit 28))) "html-builder: byte limit exceeded")
+                (fx= (wh/safehtml-byte-len (wh/html-sb-finish (wh/html-sb-live-root-open (wh/html-builder-new-with-limit 29)))) 29)))))))
+
+;; True iff <form> is open on the reference stack st, or <a>/<button> when inter is true.
+(def- ref-open-p ((st (list sym)) (inter bool)) -> bool
+  (and (pairp st) (or (if inter (or (eq (car st) 'a) (eq (car st) 'button)) (eq (car st) 'form)) (ref-open-p (cdr st) inter))))
+
+;; acc followed by the close tags of the reference stack st.
+(def- ref-close ((st (list sym)) (acc str)) -> str
+  (if (null st) acc (ref-close (cdr st) (cat acc "</" (str (car st)) ">"))))
+
+;; Every sequence of n more steps (from step k on) keeps b, built by calls, and p, built by the programs ps, at reference
+;; stack st with output acc: both refuse documents fd (a form) and ad (an anchor) exactly inside an open one.
+(def- open-steps-ok-p ((b wh/SafeHtmlBuilder) (p wh/SafeHtmlBuilder) (st (list sym)) (acc str) (ps (vec str)) (fd wh/SafeHtml) (ad wh/SafeHtml) (n i64) (k i64)) -> bool
+  (cond
+    ((fx= k 0)
+     (let ((f (if (ref-open-p st nil) "html-embed: nested form" "")) (a (if (ref-open-p st t) "html-embed: nested interactive element" "")))
+       (and (chk (cat "open-refusal " acc) (and (equal (why-not b fd) f) (equal (why-not p fd) f) (equal (why-not b ad) a) (equal (why-not p ad) a)))
+            (if (fx> n 0) (open-steps-ok-p b p st acc ps fd ad n 1)
+              (let ((want (ref-close st acc))) (chk (cat "open-bytes " want) (and (equal (fold b) want) (equal (fold p) want))))))))
+    ((fx> k 7) t)
+    ((fx= k 5)
+     (and (open-steps-ok-p (wh/html-sb-close b) (wh/html-sb-run p "c" ps) (if (null st) nil (cdr st)) (if (null st) acc (cat acc "</" (str (car st)) ">")) ps fd ad (fx- n 1) 0)
+          (open-steps-ok-p b p st acc ps fd ad n 6)))
+    ((fx= k 6)
+     (let ((x (fold (wh/html-sb-form-open (wh/html-builder-new) "/s" "POST" "t"))))
+       (and (open-steps-ok-p (wh/html-sb-form-open b "/s" "POST" "t") (wh/html-sb-form-open p "/s" "POST" "t") (cons 'form st) (cat acc (sub x 0 (fx- (len x) 7))) ps fd ad (fx- n 1) 0)
+            (open-steps-ok-p b p st acc ps fd ad n 7))))
+    ((fx= k 7)
+     (open-steps-ok-p (run-ops b (list (OpOpen 'a) (OpOpen 'form) (OpOpen 'a) (OpEnd) (OpClose))) (wh/html-sb-run p (at ps 0) ps) (cons 'form (cons 'a st)) (cat acc "<a><form><a></a>")
+       ps fd ad (fx- n 1) 0))
+    (t (let ((tag (case k (1 'form) (2 'a) (3 'button) (else 'p))))
+         (and (open-steps-ok-p (wh/html-sb-end-open (wh/html-sb-open b tag)) (wh/html-sb-run p (at ps k) ps) (cons tag st) (cat acc "<" (str tag) ">") ps fd ad (fx- n 1) 0)
+              (open-steps-ok-p b p st acc ps fd ad n (fx+ k 1)))))))
+
+;; Open forms and links are tracked exactly through nested, closed and replayed elements.
+(def- test-open-elements () -> bool
+  (let* ((b (wh/html-builder-new)) (doc (lambda ((t0 sym)) -> wh/SafeHtml (wh/html-render-safe (wh/h-el t0 nil nil)))) (d (op-times (OpOpen 'a) 100 (op-times (OpOpen 'form) 28 nil)))
+         (ps (vec (cat (dx-o 'a) (dx-o 'form) (dx-o 'a) "ec") (cat (dx-o 'form) "e") (cat (dx-o 'a) "e") (cat (dx-o 'button) "e") (cat (dx-o 'p) "e"))))
+    (and (open-steps-ok-p b b nil "" ps (funcall doc 'form) (funcall doc 'a) 5 0)
+         (chk "open-127-closed" (let ((c (run-ops b (append d (op-times (OpClose) 127 nil)))))
+           (and (equal (why-not c (funcall doc 'form)) "") (equal (why-not c (funcall doc 'a)) "html-embed: nested interactive element") (equal (why-not (wh/html-sb-close c) (funcall doc 'a)) ""))))
+         (chk "embed-after-void" (equal (fold (wh/html-sb-embed (run-ops b (list (OpOpen 'p) (OpOpen 'br))) (funcall doc 'form))) "<p><br><form></form></p>")))))
+
+;; k runs of prog over vals.
+(def- run-times ((b wh/SafeHtmlBuilder) (prog str) (vals (vec str)) (k i64)) -> wh/SafeHtmlBuilder
+  (if (fx= k 0) b (run-times (wh/html-sb-run b prog vals) prog vals (fx- k 1))))
+
+;; k form labels for key.
+(def- label-times ((b wh/SafeHtmlBuilder) (key str) (k i64)) -> wh/SafeHtmlBuilder
+  (if (fx= k 0) b (label-times (wh/html-sb-form-label b key "x") key (fx- k 1))))
+
+;; Allocation probe of gates/w7_static_gates_test.aln: modes 0..3 use one 1 MiB operand (0 alone, 1 20 plan replays
+;; under a 200-byte cap, 2 20 labels on an overflowed builder, 3 20 open-link interpreter replays under a 200-byte
+;; cap); modes 4 and 5 check exact-fit caps with a 500,000-byte operand (4 interpreter closing an open link at cap
+;; 500,007, 5 compiled plan after a pending <div> at its exact cap 500,043).
+(def alloc-probe ((mode i64)) -> i64
+  (if (fx>= mode 4)
+    (let ((txt (rep-str "0123456789" 50000 (strbuf-new 500000))))
+      (if (fx= mode 4)
+        (len (fold (wh/html-sb-run (wh/html-sb-open (wh/html-builder-new-with-limit 500007) 'a) "t#c" (vec txt))))
+        (let* ((prog (cat (dx-o 'p) "t#c"))
+               (b0 (wh/html-sb-open (wh/html-builder-new-with-limit 500043) 'div))
+               (b1 (wh/html-sb-run (wh/html-sb-run b0 prog (vec "")) prog (vec ""))))
+          (len (fold (wh/html-sb-run (wh/html-sb-open b1 'div) prog (vec txt)))))))
+    (let ((big (rep-str "0123456789abcdef" 65536 (strbuf-new 1048576))))
+      (case mode
+        (1 (len (fold (run-times (wh/html-builder-new-with-limit 200) "t#" (vec "x<" big) 20))))
+        (2 (len (fold (label-times (wh/html-sb-text (wh/html-builder-new-with-limit 10) "0123456789a") big 20))))
+        (3 (len (fold (run-times (wh/html-builder-new-with-limit 200) (cat (dx-o 'a) "t#") (vec "x" big) 20))))
+        (else (len big))))))
 
 ;; Entry point: 42 when every check passes (any failure raises a FAIL error).
 (def main () -> i64
@@ -1459,6 +1629,6 @@
            (test-id-table-plan-r2-regress) (test-json-script-words 0) (test-tree-metadata)
            (test-flat-attrs) (test-flat-embed-order) (test-flat-embed-refusal-and-ids) (test-builder-fast-fallback)
            (test-plan-compiler) (test-plan-metadata) (test-plan-cap) (test-plan-embed-cap) (test-embed-rules)
-           (test-builder-limits) (test-builder-edges))
+           (test-builder-limits) (test-builder-edges) (test-plan-replay) (test-builder-state) (test-open-elements))
     42
     1))
