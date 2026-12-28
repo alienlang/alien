@@ -68,11 +68,16 @@
 (def- empties () -> bool
   (let* ((s (ok (sa/sa-build ""))) (f (ok (fm/fm-decode (ok (fm/fm-encode (ok (fm/fm-build "")))))))
          (a (ok (ac/ac-compile (list "" ""))))
+         (none (ok (ac/ac-compile nil))) (nonempty (ok (ac/ac-compile (list "ab" "b"))))
          (d (ok (fst/fst-build (vec (cons "" 7) (cons (bytes-byte 0) 8) (cons (bytes-byte 255) 9))))))
     (and (check (and (fx= (sa/sa-count s "") 1) (fx= (i32-vec-ref (sa/sa-order s) 0) 0)
                      (equal (ok (sa/sa-longest-repeated-substring s)) "") (fx= (fm/fm-count f "") 1)
                      (fx= (i32-vec-ref (ok (fm/fm-locate f "")) 0) 0)) "empty indexes")
-         (check (and (null (ok (ac/ac-find-all a "aaa"))) (null (ok (ac/ac-find-leftmost-longest a "")))
+         (check (and (null (ok (ac/ac-find-all none "aaa"))) (fx= (ok (ac/ac-count none "aaa")) 0)
+                     (null (ok (ac/ac-find-leftmost-longest none "aaa")))
+                     (null (ok (ac/ac-find-all nonempty ""))) (fx= (ok (ac/ac-count nonempty "")) 0)
+                     (null (ok (ac/ac-find-leftmost-longest nonempty "")))
+                     (null (ok (ac/ac-find-all a "aaa"))) (null (ok (ac/ac-find-leftmost-longest a "")))
                      (fx= (ok (ac/ac-count a "aaa")) 0) (equal (ok (ac/ac-replace-all a "aaa" (vec "X" "Y"))) "aaa")) "empty AC")
          (check (and (fx= (len (ok (fst/fst-fuzzy-search d "" 1))) 3)
                      (fx= (len (ok (fst/fst-fuzzy-search d "" 0))) 1)
@@ -666,11 +671,49 @@
   (if (fx= j (len ps)) best
     (let* ((p (at ps j)) (n (len p)))
       (naive-longest s i ps (fx+ j 1)
-        (if (and (fx<= (fx+ i n) (len s)) (or (fx< best 0) (fx> n (len (at ps best)))) (span-eq2 s i p 0)) j best)))))
+        (if (and (fx> n 0) (fx<= (fx+ i n) (len s)) (or (fx< best 0) (fx> n (len (at ps best)))) (span-eq2 s i p 0)) j best)))))
 
 ;; True iff p[k..] occurs in s at byte i + k.
 (def- span-eq2 ((s str) (i i64) (p str) (k i64)) -> bool
   (or (fx= k (len p)) (and (fx= (byte s (fx+ i k)) (byte p k)) (span-eq2 s i p (fx+ k 1)))))
+
+;; Scans every fitting start with scalar byte equality, ignoring empty patterns like the public API.
+(def- naive-pattern-matches ((s str) (p str) (id i64) (i i64) (out (list (list i64)))) -> (list (list i64))
+  (if (or (fx= (len p) 0) (fx> i (fx- (len s) (len p)))) out
+    (naive-pattern-matches s p id (fx+ i 1)
+      (if (span-eq2 s i p 0) (cons (list id i (fx+ i (len p))) out) out))))
+
+;; Keeps every source ID, including identical patterns, in ascending (id, start, end) order.
+(def- naive-matches ((s str) (ps (vec str)) (id i64) (out (list (list i64)))) -> (list (list i64))
+  (if (fx= id (len ps)) (reverse out)
+    (naive-matches s ps (fx+ id 1) (naive-pattern-matches s (at ps id) id 0 out))))
+
+;; Counts tuple multiplicities before sorting so even erroneous repeated tuples cannot disappear.
+(def- match-tuple-map ((hits (list ac/AcMatch)) (out (map (list i64) i64))) -> (map (list i64) i64)
+  (if (null hits) out
+    (let* ((h (car hits)) (key (list (ac/acmatch-pat-id h) (ac/acmatch-start h) (ac/acmatch-end h))))
+      (match-tuple-map (cdr hits) (put out key (fx+ 1 (get-or out key 0)))))))
+
+;; Expands sorted keys with their full multiplicity, preserving the complete match list.
+(def- sorted-match-tuples ((ks (list (list i64))) (counts (map (list i64) i64)) (left i64) (out (list (list i64))))
+    -> (list (list i64))
+  (cond ((null ks) (reverse out))
+        ((fx> left 0) (sorted-match-tuples ks counts (fx- left 1) (cons (car ks) out)))
+        (t (let ((rest (cdr ks)))
+             (sorted-match-tuples rest counts (if (null rest) 0 (get-or counts (car rest) 0)) out)))))
+
+;; Canonicalizes only library output; the scalar reference already emits sorted tuples.
+(def- match-tuples ((hits (list ac/AcMatch))) -> (list (list i64))
+  (let* ((counts (match-tuple-map hits (map))) (ks (map-keys counts)))
+    (sorted-match-tuples ks counts (if (null ks) 0 (get-or counts (car ks) 0)) nil)))
+
+;; Both match APIs and both counters must agree with the independent scalar search, not with each other.
+(def- check-ac-all ((m ac/AcIndex) (ps (vec str)) (s str) (label str)) -> bool
+  (let ((want (naive-matches s ps 0 nil)))
+    (and (check (equal want (match-tuples (ok (ac/ac-find-all m s)))) (cat label " find-all tuples"))
+         (check (equal want (match-tuples (ok (ac/ac-find-all-par m s 4)))) (cat label " parallel tuples"))
+         (check (fx= (len want) (ok (ac/ac-count m s))) (cat label " scalar count"))
+         (check (fx= (len want) (ok (ac/ac-count-par m s 4))) (cat label " parallel count")))))
 
 ;; Matches hits against a scan that tries every pattern at every byte.
 (def- check-leftmost ((s str) (ps (vec str)) (i i64) (hits (list ac/AcMatch))) -> bool
@@ -694,6 +737,74 @@
          (check (check-leftmost dense ps 0 (ok (ac/ac-find-leftmost-longest m dense))) "AC leftmost handoff")
          (check (check-leftmost near ps 0 (ok (ac/ac-find-leftmost-longest m near))) "AC leftmost near misses")
          (check (check-leftmost tiny ps 0 (ok (ac/ac-find-leftmost-longest m tiny))) "AC leftmost below prefilter size"))))
+
+;; Changes each byte's low or high bit while retaining the other bytes of each candidate.
+(def- ac-word-misses ((p str) (mask i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len p)) (strbuf-to-str out)
+    (ac-word-misses p mask (fx+ i 1)
+      (strbuf-push-str! out (cat (sub p 0 i) (bytes-byte (fxxor (byte p i) mask)) (sub p (fx+ i 1) (len p)) "0-")))))
+
+;; Checks every batch row against scalar tuple, count, and leftmost references after the parallel handoff.
+(def- check-ac-batch-rows ((ps (vec str)) (texts (vec str)) (all (vec (list ac/AcMatch)))
+                           (left (vec (list ac/AcMatch))) (counts i64-vec) (i i64)) -> bool
+  (if (fx= i (len texts)) t
+    (let* ((s (at texts i)) (want (naive-matches s ps 0 nil)))
+      (and (check (fx>= (len s) 256) "AC batch row size")
+           (check (equal want (match-tuples (at all i))) "AC batch parallel tuples")
+           (check (fx= (len want) (i64-vec-ref counts i)) "AC batch parallel scalar count")
+           (check (check-leftmost s ps 0 (at left i)) "AC batch parallel leftmost")
+           (check-ac-batch-rows ps texts all left counts (fx+ i 1))))))
+
+;; Four balanced nonempty texts and four workers pass both sequential-fallback thresholds.
+(def- check-ac-batch ((m ac/AcIndex) (ps (vec str)) (s str)) -> bool
+  (let* ((texts (vec s (cat "!" s) (cat s "!") (cat "!" s "!")))
+         (all (ok (ac/ac-find-all-batch-par m texts 4)))
+         (left (ok (ac/ac-find-leftmost-longest-batch-par m texts 4)))
+         (counts (ok (ac/ac-count-batch-par m texts 4))))
+    (and (check (and (fx= (len all) 4) (fx= (len left) 4) (fx= (len counts) 4)) "AC parallel batch row count")
+         (check-ac-batch-rows ps texts all left counts 0))))
+
+;; Pins raw NUL and UTF-8 comparisons at word boundaries, duplicates, overlapping suffixes, and end-of-text hits.
+;; The scalar oracle tests every pattern byte independently of the production word-wide comparison.
+(def- ac-word-widths ((widths (list i64))) -> bool
+  (if (null widths) t
+    (let* ((n (car widths)) (unit (cat "ab" (bytes-byte 0) (bytes-byte 195) (bytes-byte 169) "c"))
+           (p (sub (th/rep unit 24) 0 n))
+           (ps (list p (cat p "0") p (sub p 1 n) (cat p "1") (cat p "2") (cat p "3") (cat p "4")))
+           (m (ok (ac/ac-compile ps)))
+           (text (cat p "0-" (th/rep "z" 8192) (ac-word-misses p 1 0 (strbuf-new (fx* (fx+ n 2) n)))
+                      (ac-word-misses p 128 0 (strbuf-new (fx* (fx+ n 2) n))) (th/rep (cat p "1-") 40) p))
+           (hits (ok (ac/ac-find-leftmost-longest m text))))
+      (and (check (check-leftmost text (apply vec ps) 0 hits) (cat "AC byte comparison width " (str n)))
+           (check-ac-all m (apply vec ps) text (cat "AC word width " (str n)))
+           (check-ac-batch m (apply vec ps) text)
+           (ac-word-widths (cdr widths))))))
+
+;; A large dictionary disables the prefilter; partial prefixes force repeated failure steps and nested terminal suffixes.
+(def- ac-word-dictionary () -> bool
+  (let* ((ps (mk-ac-pats 0 4096 (list "abababababababab" "bababababababab" "abababababababab" "abababababababa"
+                                    "ababababac" "ababac" "abac" "ac" "ababababac")))
+         (m (ok (ac/ac-compile ps)))
+         (s (cat (th/rep "z" 8192) "pat2048xyq-pat2048xyz-pat4095xy-pat4095xyz-"
+                 "ababababababac-ababababaababac-ababababababaxabac-" (th/rep "ab" 128) "-ababababac")))
+    (and (check (check-leftmost s (apply vec ps) 0 (ok (ac/ac-find-leftmost-longest m s))) "AC large dictionary byte oracle")
+         (check-ac-all m (apply vec ps) s "AC large dictionary failure and suffix links"))))
+
+;; Diverse endings keep the prefilter enabled. Three matches cross the actual four-worker chunk boundaries.
+(def- ac-word-parallel () -> bool
+  (let* ((ps (list "abcdefgh" "ijklmnop" "qrstuvwx" "01234567" "abcdefgh" "cdefgh" ""))
+         (m (ok (ac/ac-compile ps)))
+         (near "xbcdefgh-xjklmnop-xrstuvwx-x1234567-abcdxfgh-ijklmnoq-qrstuvwy-01234566-")
+         (s (cat near (th/rep "z" (fx- 16381 (len near))) "abcdefgh"
+                 (th/rep "z" 16376) "ijklmnop" (th/rep "z" 16376) "qrstuvwx"
+                 (th/rep "z" 16371) "01234567")))
+    (and (check (and (fx= (len s) 65536) (span-eq2 s 16381 "abcdefgh" 0)
+                     (span-eq2 s 32765 "ijklmnop" 0) (span-eq2 s 49149 "qrstuvwx" 0)) "AC parallel chunk-crossing fixture")
+         (check-ac-all m (apply vec ps) s "AC prefilter hits, near misses and chunk boundaries")
+         (check (check-leftmost s (apply vec ps) 0 (ok (ac/ac-find-leftmost-longest m s))) "AC prefilter leftmost oracle")
+         (check (check-leftmost "ababa" (vec "" "aba" "" "ba") 0
+                  (ok (ac/ac-find-leftmost-longest (ok (ac/ac-compile (list "" "aba" "" "ba"))) "ababa")))
+                "AC scalar oracle ignores empty patterns"))))
 
 ;; The 66th copy starts at the first unverified byte when the prefilter's work budget expires.
 (def- ac-handoff-boundary () -> bool
@@ -807,7 +918,8 @@
 
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
-  (if (and (fm-skewed-ranks (list 4 16 17 32 33 64 256) 2048) (fm-skewed-ranks (list 32 33 90) 1535) (fm-skewed-ranks (list 33) 1537)
+  (if (and (ac-word-dictionary) (ac-word-parallel) (ac-word-widths (list 6 7 8 15 16 17 31 32 33 63 64 65 127 128 129))
+           (fm-skewed-ranks (list 4 16 17 32 33 64 256) 2048) (fm-skewed-ranks (list 32 33 90) 1535) (fm-skewed-ranks (list 33) 1537)
            (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges) (ac-wasm-stack)
            (ac-quadratic-handoff) (ac-count-flat) (ac-leftmost-prefilter) (ac-handoff-boundary) (ac-right-child)
            (fst-reach-lengths) (fst-fifth-position) (ac-dense-sparse) (ac-admission) (fm-frequent-seed 255 254) (fm-frequent-seed 254 255)
