@@ -1,0 +1,58 @@
+;;; tests/media/jpeg_thumb/regressions_mods/reviews_geometry.aln -- Compact geometry, tall baseline 4:4:4, and discarded-luma-AC regression cases.
+
+(module jpeg_thumb.regressions_mods.reviews_geometry
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok bytes-of jpg-sof jpg-sos))
+  (import jpeg_thumb.fixtures :only (check-all! run-cases! for-vals! build-custom-sof-jpeg))
+  (import jpeg_thumb.parity :only (build-prog-chroma-ac-420))
+  (export test-m1c-compact-probe test-m1c-review-r4-regressions)
+
+  ;; Geometry-only probes must admit compact frames without the legacy full-coefficient memory estimate.
+  (def test-m1c-compact-probe () -> i64 (!io)
+    (let* ((raw (cat (bytes-of '(255 216)) (jpg-sof 194 14000 14000 '(3 1 17 0 2 17 0 3 17 0))
+                     (jpg-sos '(3 1 0 2 0 3 0 0 0 0))))
+           (pr (unwrap-ok (jpg/jpeg-probe-sof-layout-work raw 16384 16384 100000) "compact geometry probe")))
+      (check (fx= (jpg/jpegsoflayout-total-blocks (car pr)) 9187500) "large compact probe block count"))
+    0)
+
+  ;; Checks tall baseline 4:4:4 scaled decode dimensions and neutral DC output across 1/2, 1/4, and 1/8.
+  (def- check-tall-base444 ((h i64) (tag str)) -> i64 (!io)
+    (let ((lim (img/image-default-limits))
+          (j (build-custom-sof-jpeg 192 8 h 3 1 1 1 1 1 1)))
+      (for-vals! sc (2 4 8)
+        (let* ((im (unwrap-ok (jth/jpeg-decode-scaled j sc lim) (cat tag " s" (str sc))))
+               (ew (fx/ 8 sc)) (eh (fx/ h sc))
+               (last-i (fx- (fx* (fx* ew eh) 3) 1)))
+          (check (and (fx= (img/image-width im) ew) (fx= (img/image-height im) eh)
+                      (fx= (img/image-byte-at im 0) 128) (fx= (img/image-byte-at im last-i) 128))
+                 (cat tag " s" (str sc) " dims/dc")))))
+    0)
+
+  ;; Round-4 regressions: tall baseline 4:4:4 O(1)-stack (8x4000, 8x16384) and hardware-independent 4:2:0 discarded Y AC.
+  (def test-m1c-review-r4-regressions () -> i64 (!io)
+    (run-cases! check-tall-base444 (4000 "tall-base444-8x4000") (16384 "tall-base444-8x16384"))
+    ;; Hardware-independent 4:2:0 scale-8 discarded Y AC: replace 4B Y AC (BD 7A F5 EF) with single 0x00, keeping chroma AC.
+    (let* ((lim (img/image-default-limits))
+           (j-ac (build-prog-chroma-ac-420 t))
+           (pos (string-find j-ac (bytes-of '(189 122 245 239)) 0))
+           (_ (check (fx>= pos 0) "r4 find Y AC payload BD7AF5EF"))
+           (j-tr (cat (sub j-ac 0 pos) (bytes-byte 0) (sub j-ac (fx+ pos 4) (len j-ac))))
+           (j-bad (cat (sub j-ac 0 pos) (bytes-byte 254) (sub j-ac (fx+ pos 4) (len j-ac))))
+           (im-bad (unwrap-ok (jth/jpeg-decode-scaled j-bad 8 lim) "r4 420 discarded invalid Y AC"))
+           (pr-bad (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j-bad 8 lim 100000000) "r4 420 direct discarded invalid Y AC"))
+           (im-orig (unwrap-ok (jth/jpeg-decode-scaled j-ac 8 lim) "r4 420 orig s8"))
+           (im-tr (unwrap-ok (jth/jpeg-decode-scaled j-tr 8 lim) "r4 420 trunc Y AC s8"))
+           (pr-orig (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j-ac 8 lim 100000000) "r4 420 direct orig s8"))
+           (pr-tr (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j-tr 8 lim 100000000) "r4 420 direct trunc Y AC s8")))
+      (check-all!
+        ((img/image-equal? im-orig im-tr) "r4 420 trunc Y AC == orig bytes")
+        ((img/image-equal? im-orig im-bad) "r4 420 discarded invalid Y AC == orig bytes")
+        ((img/image-equal? im-orig (car pr-bad)) "r4 420 direct discarded invalid Y AC == orig")
+        ((img/image-equal? im-orig (car pr-orig)) "r4 420 direct orig == scaled")
+        ((img/image-equal? im-orig (car pr-tr)) "r4 420 direct trunc Y AC == orig")
+        ((not (fx= (img/image-byte-at im-tr 2) (img/image-byte-at im-tr 5))) "r4 420 trunc Y AC preserves chroma AC")))
+    0)
+
+)

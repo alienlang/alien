@@ -1,0 +1,93 @@
+;;; tests/stdlib/media/png_checked_mods/validation_errors.aln -- Validator errors -1 through -7 for bounds, signature, chunk integrity, and IHDR.
+
+(module png_checked_mods.validation_errors
+  (import result :as res)
+  (import png_checked :as png)
+  (import png_checked_mods.helpers :only (u8-str set-be32 copy-bytes u8-zeros u8-fill make-ihdr-data
+                                           mk-tag build-png val-def check-sig-flips))
+  (export test-errors-1-to-7)
+
+  ;; Test error codes -1 through -7 (bounds, sig, len/type, truncation, CRC, IHDR struct/content/bombs).
+  (def test-errors-1-to-7 () -> bool
+    (let* ((enc-r (png/png-encode-1x1-rgba-checked 255 128 64 200))
+           (ok (if (res/ok-p enc-r) (res/ok-val enc-r) (u8-vec-make 0 0)))
+           ;; -3: chunk length > 0x7FFFFFFF (2^31), non-alpha chunk type byte, and RFC 2083 s3.3 reserved bit (`tExt`)
+           (bad-len (set-be32 (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 8 2147483648))
+           (bad-type0 (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 12 48))
+           (bad-type3 (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 15 91))
+           (bad-reserved (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0))
+                                          (cons (mk-tag 116 69 120 116) (u8-str "k"))
+                                          (cons 1229209940 (u8-fill 4 1))
+                                          (cons 1229278788 (u8-zeros 0)))))
+           ;; -5: flipped CRC bit in IHDR and IDAT
+           (bad-crc-ihdr (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 32 (fxxor (u8-vec-ref ok 32) 1)))
+           (bad-crc-idat (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 60 (fxxor (u8-vec-ref ok 60) 1)))
+           ;; -6: first chunk not IHDR, duplicate IHDR, bad IHDR len
+           (no-ihdr (build-png (list (cons 1229209940 (u8-zeros 4)) (cons 1229278788 (u8-zeros 0)))))
+           (dup-ihdr (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0))
+                                      (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0))
+                                      (cons 1229209940 (u8-zeros 4))
+                                      (cons 1229278788 (u8-zeros 0)))))
+           (bad-ihdr-len (build-png (list (cons 1229472850 (u8-zeros 12))
+                                          (cons 1229209940 (u8-zeros 4))
+                                          (cons 1229278788 (u8-zeros 0)))))
+           ;; -7: bad dims, bad ct/bd, bad comp, bad filter, bad interlace, Adam7 forbidden
+           (zero-w (build-png (list (cons 1229472850 (make-ihdr-data 0 1 8 6 0 0 0))
+                                    (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+           (bad-ctbd (build-png (list (cons 1229472850 (make-ihdr-data 1 1 4 6 0 0 0))
+                                      (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+           (bad-cm (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 1 0 0))
+                                    (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+           (bad-fm (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 1 0))
+                                    (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+           (bad-im (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 2))
+                                    (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+           (adam7 (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 1))
+                                   (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0))))))
+      (and
+        ;; -1 bad bounds/flags/caps/meta
+        (fx= (png/png-validate ok -1 73 0 16 256 1024 16 1024 1024) -1)
+        (fx= (png/png-validate ok 10 5 0 16 256 1024 16 1024 1024) -1)
+        (fx= (png/png-validate ok 0 74 0 16 256 1024 16 1024 1024) -1)
+        (fx= (val-def ok -1) -1) (fx= (val-def ok 32) -1)
+        (fx= (png/png-validate ok 0 73 0 -1 256 1024 16 1024 1024) -1)
+        (fx= (png/png-validate ok 0 73 0 16 -1 1024 16 1024 1024) -1)
+        (fx= (png/png-validate ok 0 73 0 16 256 -1 16 1024 1024) -1)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 -1 1024 1024) -1)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 16 -1 1024) -1)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 16 1024 -1) -1)
+        (fx= (png/png-meta-rc (png/png-validate-into ok 0 73 0 16 256 1024 16 1024 1024 (i64-vec-make 9 0))) -1)
+        ;; -2 bad signature
+        (fx= (val-def (u8-vec-make 0 0) 0) -2)
+        (fx= (val-def (u8-vec-make 7 0) 0) -2)
+        (check-sig-flips ok 0)
+        ;; -3 bad chunk len/type + RFC 2083 s3.3 reserved bit (`tExt`)
+        (fx= (val-def bad-len 0) -3)
+        (fx= (val-def bad-type0 0) -3)
+        (fx= (val-def bad-type3 0) -3)
+        (fx= (val-def bad-reserved 0) -3)
+        ;; -4 truncated header/payload/missing IEND
+        (fx= (png/png-validate ok 0 8 0 16 256 1024 16 1024 1024) -4)
+        (fx= (png/png-validate ok 0 19 0 16 256 1024 16 1024 1024) -4)
+        (fx= (png/png-validate ok 0 60 0 16 256 1024 16 1024 1024) -4)
+        (fx= (png/png-validate ok 0 61 0 16 256 1024 16 1024 1024) -4)
+        (fx= (png/png-validate ok 0 72 0 16 256 1024 16 1024 1024) -4)
+        ;; -5 CRC mismatch + FLAG-SKIP-CRC / FLAG-VERIFY-CRC override
+        (fx= (val-def bad-crc-ihdr 0) -5)
+        (fx= (val-def bad-crc-idat 0) -5)
+        (fx= (val-def bad-crc-idat 8) 73)
+        (fx= (val-def bad-crc-idat 24) -5)
+        ;; -6 IHDR placement/dup/len
+        (fx= (val-def no-ihdr 0) -6)
+        (fx= (val-def dup-ihdr 0) -6)
+        (fx= (val-def bad-ihdr-len 0) -6)
+        ;; -7 IHDR content & interlace
+        (fx= (val-def zero-w 0) -7)
+        (fx= (val-def bad-ctbd 0) -7)
+        (fx= (val-def bad-cm 0) -7)
+        (fx= (val-def bad-fm 0) -7)
+        (fx= (val-def bad-im 0) -7)
+        (fx> (val-def adam7 0) 0)
+        (fx= (val-def adam7 2) -7))))
+
+)

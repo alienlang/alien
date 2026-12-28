@@ -1,0 +1,121 @@
+;;; tests/media/jpeg_thumb/regressions_mods/reviews_budget.aln -- Progressive JPEG scan and work-budget regressions with tight-budget fixtures.
+
+(module jpeg_thumb.regressions_mods.reviews_budget
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok rep-byte bytes-of jpg-seg jpg-dqt16
+                                             jpg-dht jpg-dht-1 jpg-sof jpg-sos))
+  (import jpeg_thumb.fixtures :only (check-all! check-work-errs! run-cases! jpg-stream def-fx
+                                     check-err-sub-no-work i64v3))
+  (import jpeg_thumb.parity :only (check-skip-ac check-skip-ac-cnt))
+  (export test-m1c-review-r2-regressions test-m1c-review-r3-regressions fx-cb-refine-flip)
+
+  ;; Embedded tight-budget progressive gray DRI JPEG fixture (6577 B).
+  (def-fx fx-budget-gray-dri
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wgALCABgAIABAREA/8QAGQAAAwEBAQAAAAAAAAAAAAAAAwQFAgEA/90ABAAB/9oACAEBAAAABMf/0Hv/0Sf/0pH/02//1Kf/1T//1p//11P/0Df/0W//0lP/03//1Kn/1aH/1nP/10f/0Pf/0ff/0kP/0/f/1Mf/1e//1nP/15f/0Hf/0aX/0s//02v/1A//1ZX/1uf/1+f/0Jv/0aH/0pH/08f/1Jn/1ZP/1pv/1yf/0JH/0T//0nv/02f/1A//1aH/1pv/1zf/0Bf/0an/0g//02P/1Hf/1VP/1sf/1y//0KX/0Y//0lv/02v/1Af/1aP/1pv/11v/0D//0X//0l//02v/1E//1Vv/1q//16v/0O//0Vf/0qn/0+//1D//1W//1lf/16P/0KH/0cf/0qX/00P/1Fv/1Uf/1mf/13//0JH/0aP/0pn/01f/1Gf/1V//1g//10v/0D//0T//0sf/06P/1Kf/1R//1o//11v/0GP/0cf/0lv/09//1A//1W//1kP/1w//0N//0ZP/0uf/04//1Pf/1ZX/1kf/1x//0EP/0av/0nv/05X/1E//1Y//1p3/18//0LH/0av/0t//09//1Df/1Zf/1i//15X/0B//0e//0qn/03v/1Jn/1XP/1pn/19//0E//0a//0pX/06H/1N//1Uf/1n//16f/0FP/0Y//0t//00f/1LH/1ZX/1qv/14//0Bf/0aH/0gf/043/1Df/1e//1pf/11P/0Fv/0T//0nf/03//1N//1an/1qH/18//0Df/0df/0vf/02P/1Kf/1Uv/1t//15f/0Df/0ff/0if/06v/1GP/1Tf/1uf/2gAIAQEAAABDf//Q/wD/0X//0v8A/9N//9T/AP/V"
+    "f//Wf//Xf//Qf//Rf//Sf//Tf//U/wD/1f8A/9Z//9f/AP/Q/wD/0X//0n//03//1H//1X//1n//1/8A/9B//9F//9J//9P/AP/U/wD/1f8A/9b/AP/X/wD/0P8A/9H/AP/Sf//Tf//Uf//Vf//Wf//Xf//Qf//R/wD/0v8A/9N//9T/AP/Vf//Wf//X/wD/0H//0X//0v8A/9N//9T/AP/V/wD/1v8A/9d//9D/AP/R/wD/0v8A/9N//9T/AP/V/wD/1v8A/9d//9B//9F//9J//9P/AP/Uf//Vf//Wf//X/wD/0H//0f8A/9L/AP/T/wD/1P8A/9X/AP/W/wD/1/8A/9B//9H/AP/S/wD/03//1P8A/9V//9Z//9f/AP/Q/wD/0X//0v8A/9N//9T/AP/V/wD/1n//1/8A/9B//9F//9J//9N//9T/AP/Vf//W/wD/13//0H//0X//0v8A/9P/AP/U/wD/1f8A/9Z//9d//9B//9H/AP/S/wD/03//1P8A/9V//9b/AP/X/wD/0P8A/9F//9J//9P/AP/Uf//Vf//Wf//Xf//Qf//Rf//Sf//Tf//Uf//Vf//W/wD/1/8A/9B//9F//9J//9N//9T/AP/Vf//Wf//Xf//Qf//Rf//Sf//Tf//Uf//V/wD/1n//1/8A/9D/AP/Rf//Sf//T/wD/1P8A/9V//9b/AP/X/wD/0H//0f8A/9J//9N//9T/AP/V/wD/1v8A/9d//9B//9F//9L/AP/T/wD/1H//1f8A/9b/AP/Xf//Qf//Rf//Sf//T/wD/1P8A/9V//9b/AP/Xf//Q/wD/0f8A/9L/AP/T/wD/1H//1X//1n//2gAIAQEAAAAyf//Qf//Rf//S/wD/03//1P8A/9V//9b/AP/Xf//Q/wD/0f8A/9L/AP/T/wD/1P8A/9V//9Z//9d//9D/AP/Rf//S/wD/0/8A/9T/AP/Vf//W/wD/1/8A/9B//9H/AP/S/wD/03//"
+    "1H//1f8A/9Z//9f/AP/Q/wD/0f8A/9J//9P/AP/Uf//Vf//Wf//X/wD/0H//0X//0n//03//1P8A/9X/AP/W/wD/13//0P8A/9F//9J//9N//9R//9X/AP/Wf//Xf//Q/wD/0X//0v8A/9N//9R//9X/AP/Wf//Xf//Qf//Rf//S/wD/03//1P8A/9V//9b/AP/X/wD/0P8A/9H/AP/S/wD/03//1H//1X//1v8A/9f/AP/Q/wD/0X//0v8A/9N//9R//9X/AP/W/wD/13//0H//0f8A/9L/AP/T/wD/1H//1X//1v8A/9f/AP/Q/wD/0X//0n//0/8A/9T/AP/Vf//W/wD/1/8A/9B//9F//9J//9N//9T/AP/V/wD/1n//1/8A/9D/AP/Rf//Sf//Tf//Uf//Vf//Wf//X/wD/0P8A/9F//9J//9N//9R//9X/AP/Wf//Xf//Qf//R/wD/0v8A/9P/AP/U/wD/1f8A/9Z//9f/AP/Qf//R/wD/0n//03//1H//1X//1n//1/8A/9B//9F//9L/AP/T/wD/1H//1f8A/9Z//9d//9B//9H/AP/Sf//T/wD/1H//1f8A/9b/AP/X/wD/0H//0X//0v8A/9N//9T/AP/V/wD/1v8A/9d//9B//9F//9L/AP/T/wD/1H//1f8A/9Z//9d//9D/AP/R/wD/0n//0/8A/9T/AP/V/wD/1n//13//0P8A/9F//9J//9N//9R//9V//9b/AP/aAAgBAQAAACF//9B//9F//9J//9P/AP/U/wD/1f8A/9b/AP/Xf//Qf//R/wD/0v8A/9N//9R//9X/AP/W/wD/13//0H//0X//0v8A/9N//9R//9X/AP/W/wD/1/8A/9D/AP/Rf//S/wD/0/8A/9R//9V//9b/AP/Xf//Qf//R/wD/0v8A/9N//9R//9V//9b/AP/X/wD/0H//0X//0n//03//1H//1X//1n//1/8A/9D/AP/R/wD/0n//"
+    "0/8A/9T/AP/V/wD/1n//13//0P8A/9H/AP/S/wD/0/8A/9T/AP/V/wD/1n//13//0P8A/9H/AP/S/wD/0/8A/9R//9V//9b/AP/X/wD/0P8A/9F//9L/AP/T/wD/1H//1X//1n//1/8A/9D/AP/Rf//Sf//Tf//Uf//V/wD/1n//1/8A/9D/AP/Rf//S/wD/03//1H//1f8A/9Z//9f/AP/Qf//Rf//S/wD/0/8A/9T/AP/Vf//Wf//Xf//Qf//R/wD/0n//03//1P8A/9V//9Z//9f/AP/Q/wD/0X//0v8A/9P/AP/Uf//V/wD/1v8A/9f/AP/Q/wD/0f8A/9J//9N//9R//9V//9Z//9f/AP/Qf//R/wD/0v8A/9N//9R//9V//9Z//9f/AP/Qf//Rf//S/wD/03//1P8A/9V//9Z//9d//9B//9H/AP/Sf//T/wD/1H//1X//1v8A/9f/AP/Qf//Rf//S/wD/03//1P8A/9X/AP/Wf//Xf//Qf//R/wD/0n//0/8A/9R//9V//9b/AP/Xf//Qf//Rf//S/wD/0/8A/9T/AP/V/wD/1n//13//0P8A/9H/AP/S/wD/0/8A/9R//9V//9b/AP/Xf//Qf//Rf//S/wD/03//1P8A/9V//9Z//9oACAEBAAAAEH//0P8A/9H/AP/Sf//Tf//U/wD/1f8A/9b/AP/X/wD/0P8A/9H/AP/S/wD/0/8A/9R//9V//9Z//9f/AP/Qf//Rf//S/wD/0/8A/9R//9V//9b/AP/X/wD/0P8A/9F//9J//9P/AP/U/wD/1X//1v8A/9f/AP/Qf//Rf//Sf//T/wD/1H//1f8A/9b/AP/X/wD/0H//0X//0v8A/9P/AP/Uf//V/wD/1v8A/9d//9D/AP/R/wD/0v8A/9N//9R//9V//9Z//9f/AP/Qf//Rf//Sf//T/wD/1P8A/9X/AP/W/wD/1/8A/9D/AP/Rf//S/wD/0/8A/9R//9X/AP/W"
+    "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")
+
+  ;; Embedded tight-budget 10-scan progressive 4:2:0 JPEG fixture (2005 B).
+  (def-fx fx-budget-420-10scan
+    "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")
+
+  ;; Embedded Cb AC refinement counterexample exercises exact native rollback (2005 B).
+  (def fx-cb-refine-flip () -> str
+    ;; Derived byte-exact from fx-budget-420-10scan via 1-byte flip at offset 1471 (0x6f -> 0xf9).
+    (let ((base (fx-budget-420-10scan)))
+      (cat (sub base 0 1471) (bytes-byte 249) (sub base 1472 (len base)))))
+
+  ;; ===========================================================================
+  ;; Wave M1C & M1E Reviewer Audit, Budget, AC-u8 Guard & Lenient EOI Suites
+  ;; ===========================================================================
+  ;; Builds an 8x8 progressive gray JPEG with an invalid DC Huffman code followed by a 20 KiB COM segment.
+  (def- build-bad-dc-huff-20k-com () -> str
+    ;; DC table 0: only 1-bit code 0 -> cat 0; byte 0xFF 0x00 (all 1s) is an invalid Huffman code.
+    (jpg-stream (jpg-dqt16) (jpg-dht-1 0) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0))
+                (bytes-of '(255 0 255 0)) (jpg-seg 254 (rep-byte 20480 67))))
+
+  ;; Round-2 reviewer regressions: TEM/unknown skip-ac markers, truncated full c0, prog-budget-end, dc8 guards, tight budgets, bad DC Huff + 20KB COM.
+  (def test-m1c-review-r2-regressions () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (qt (i64-vec-make 64 16)) (c-zero (u8-vec-make 128 0)) (bw2 (i64v3 2 2 2)) (z8 (u8-vec-make 8 0))
+           (hs-bad (i64v3 2 1 1)) (bw1 (i64-vec-make 1 1)) (hs1 (i64-vec-make 1 1))
+           (bg (fx-budget-gray-dri)) (b420 (fx-budget-420-10scan))
+           (prg (unwrap-ok (jth/jpeg-decode-scaled-work bg 8 lim 124000) "budget_gray_dri @124000"))
+           (dg (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 bg 8 lim 124000) "direct budget_gray_dri @124000")))
+      ;; (1) prog-skip-ac and prog-skip-ac-count reject TEM (0x01), unknown/reserved (0x02, 0xBF), and SOF0 (0xC0); accept COM/APP0/DHT.
+      (run-cases! check-skip-ac
+        ((bytes-of '(18 255 1 255 217)) 5 0 0 0 nil 100 -1 95 "skip-ac rejects TEM 0x01")
+        ((bytes-of '(18 255 2 255 217)) 5 0 0 0 nil 100 -1 95 "skip-ac rejects unknown 0x02")
+        ((bytes-of '(18 255 191 255 217)) 5 0 0 0 nil 100 -1 95 "skip-ac rejects unknown 0xBF")
+        ((bytes-of '(18 255 192 255 217)) 5 0 0 0 nil 100 -1 95 "skip-ac rejects SOF0 0xC0")
+        ((bytes-of '(18 255 254 0 2)) 5 0 0 0 nil 100 1 99 "skip-ac accepts COM 0xFE")
+        ((bytes-of '(18 255 224 0 2)) 5 0 0 0 nil 100 1 99 "skip-ac accepts APP0 0xE0"))
+      (run-cases! check-skip-ac-cnt
+        ((bytes-of '(18 255 1 255 217)) 5 0 0 100 1 -1 95 "skip-ac-cnt rejects TEM 0x01")
+        ((bytes-of '(18 255 2 255 217)) 5 0 0 100 1 -1 95 "skip-ac-cnt rejects unknown 0x02"))
+      ;; (2) Public 4:2:0 renderer c0 length checks; (3) prog-budget-end clamping; (4) dc8-mem & (5) render-dc8 65536 guards.
+      (check-all!
+        ((fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 8 1048576 (u8-vec-make 511 0) c-zero c-zero qt qt qt 2 2 1 1)) 0)
+         "420 renderer rejects truncated full c0=128*n0-1")
+        ((fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 8 1048576 (u8-vec-make 10 0) c-zero c-zero qt qt qt 2 2 1 1)) 0)
+         "420 renderer rejects non-exact compact c0=2*n0+2")
+        ((fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 8 1048576 (u8-vec-make 8 0) c-zero c-zero qt qt qt 2 2 1 1)) 12)
+         "420 renderer accepts exact compact c0=2*n0")
+        ((fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 8 1048576 (u8-vec-make 512 0) c-zero c-zero qt qt qt 2 2 1 1)) 12)
+         "420 renderer accepts full c0=128*n0")
+        ((fx= (jcol/prog-budget-end -1 0 10) -1) "prog-budget-end n<0 => -1")
+        ((fx= (jcol/prog-budget-end 10 -1 10) -1) "prog-budget-end pos<0 => -1")
+        ((fx= (jcol/prog-budget-end 10 11 10) -1) "prog-budget-end pos>n => -1")
+        ((fx= (jcol/prog-budget-end 100 20 15) 35) "prog-budget-end clamps to pos+rw")
+        ((fx= (jcol/prog-budget-end 100 20 500) 100) "prog-budget-end clamps to n")
+        ((fx= (jcol/prog-budget-end 100 20 -1) 100) "prog-budget-end rw=-1 => n")
+        ((not (jcol/prog-dc8-memory-ok? 16 16 3 bw2 bw2 hs-bad 1 16777216)) "dc8-mem rejects mh=1 < hs=2")
+        ((not (jcol/prog-dc8-memory-ok? 65535 8 1 bw1 bw1 hs1 1 16777216)) "dc8-mem rejects tiny bw on w=65535")
+        ((not (jcol/prog-dc8-memory-ok? 16 16 1 bw1 bw1 hs1 0 16777216)) "dc8-mem rejects mh=0")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 65536 8 1 1048576 z8 z8 z8 qt qt qt (i64-vec-make 1 8192) (i64-vec-make 1 1))) 0)
+         "prog-render-dc8 rejects w=65536")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 8 65536 1 1048576 z8 z8 z8 qt qt qt (i64-vec-make 1 1) (i64-vec-make 1 8192))) 0)
+         "prog-render-dc8 rejects h=65536")
+        ;; (6) Tight-budget fixtures succeed at scale 8 with dropped AC charged for framing only.
+        ((img/image-equal? (car prg) (car dg)) "budget_gray_dri @124000 parity"))
+      (if (jcol/prog-idct-r5-hw-ok?)
+        (let* ((pr4 (unwrap-ok (jth/jpeg-decode-scaled-work b420 8 lim 83000) "budget_420_10scan @83000"))
+               (d4 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 b420 8 lim 83000) "direct budget_420_10scan @83000")))
+          (check (img/image-equal? (car pr4) (car d4)) "budget_420_10scan @83000 parity"))
+        0)
+      ;; (7) Invalid DC Huffman before a 20 KiB COM reports the Huffman error once the budget covers the walk to EOI.
+      (check-err-sub-no-work (jth/jpeg-decode-scaled-work (build-bad-dc-huff-20k-com) 8 lim (fx+ 25000 (fx* 9 (jpg/jpeg-marker-work))))
+                             "Huffman" "bad DC Huff + 20KB COM preserves Huffman err"))
+    0)
+
+  ;; Regressions for unbudgeted discarded-AC dry runs and marker-truncated DC before SOS2 with a 20KB AC tail.
+  (def test-m1c-review-r3-regressions () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (dqt (jpg-dqt16))
+           (dc-sos (jpg-sos '(1 1 0 0 0 0)))
+           (ac-sos (jpg-sos '(1 1 0 1 63 0)))
+           ;; R2-P8: 8000x8000 gray (1M blocks), 124,000 bytes of 0xAA with EOB14 AC table under 6,000 work budget.
+           (j-p8 (jpg-stream dqt (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(224 0))
+                             (jpg-sof 194 8000 8000 '(1 1 17 0)) ac-sos (rep-byte 124000 170)))
+           ;; R2-P9: 64x64 gray truncated 8-byte 0x92 DC scan ending at real SOS2 + 20,000-byte AC scan, with work for the walk to EOI and, at 1/2, for the bytes of the AC scan.
+           (j-p9 (jpg-stream dqt (jpg-dht 0 '(1 1) '(0 1)) (jpg-dht-1 16)
+                             (jpg-sof 194 64 64 '(1 1 17 0)) dc-sos (rep-byte 8 146) ac-sos (rep-byte 20000 0))))
+      (check-work-errs!
+        ((jpg/jpeg-decode-prog-scaled-r5 j-p8 8 lim 6000) "R2-P8 direct 8000x8000 124KB AC immediate")
+        ((jth/jpeg-decode-scaled-work j-p8 8 lim 6000) "R2-P8 scaled 8000x8000 124KB AC immediate"))
+      (check-err-sub-no-work (jth/jpeg-decode-scaled-work j-p9 8 lim 45000) "truncated" "R2-P9 s8 preserves truncated error")
+      (check-err-sub-no-work (jth/jpeg-decode-scaled-work j-p9 2 lim 900000) "truncated" "R2-P9 s2 preserves truncated error"))
+    0)
+
+)

@@ -1,0 +1,70 @@
+;;; tests/media/w5_camera/cases_a_mods/yuv_q14.aln -- Independent Q14 pixel oracle and strided-frame comparison helpers.
+
+(module w5_camera.cases_a_mods.yuv_q14
+  (import result :as res)
+  (import media_geom :as mg)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (export q14-oracle-px check-q14-mode fill-pair-u8)
+
+  ;; Independent Q14 reference oracle for YUV modes 0..3.
+  (def q14-oracle-px ((y i64) (u i64) (v i64) (mc i64)) -> i64
+    (let* ((dy (if (or (fx= mc 0) (fx= mc 2)) (fx- y 16) y))
+           (du (fx- u 128))
+           (dv (fx- v 128))
+           (cy (if (or (fx= mc 0) (fx= mc 2)) 19077 16384))
+           (crv (cond ((fx= mc 0) 26149) ((fx= mc 1) 22970) ((fx= mc 2) 29372) (t 25802)))
+           (cgu (cond ((fx= mc 0) -6419) ((fx= mc 1) -5638) ((fx= mc 2) -3494) (t -3069)))
+           (cgv (cond ((fx= mc 0) -13320) ((fx= mc 1) -11700) ((fx= mc 2) -8731) (t -7670)))
+           (cbu (cond ((fx= mc 0) 33050) ((fx= mc 1) 29032) ((fx= mc 2) 34610) (t 30402)))
+           (r (mg/clamp-u8 (fxshr (fx+ (fx+ (fx* cy dy) (fx* crv dv)) 8192) 14)))
+           (g (mg/clamp-u8 (fxshr (fx+ (fx+ (fx+ (fx* cy dy) (fx* cgu du)) (fx* cgv dv)) 8192) 14)))
+           (b (mg/clamp-u8 (fxshr (fx+ (fx+ (fx* cy dy) (fx* cbu du)) 8192) 14))))
+      (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
+
+  ;; Checks every pixel of an RGBA u8-vec (w x h) against constant expected packed pixel want.
+  (def- all-px-eq? ((b u8-vec) (i i64) (npx i64) (wr i64) (wg i64) (wb i64)) -> bool
+    (if (fx>= i npx)
+      t
+      (let ((o (fxshl i 2)))
+        (if (and (fx= (u8-vec-ref b o) wr) (fx= (u8-vec-ref b (fx+ o 1)) wg)
+                 (fx= (u8-vec-ref b (fx+ o 2)) wb) (fx= (u8-vec-ref b (fx+ o 3)) 255))
+          (all-px-eq? b (fx+ i 1) npx wr wg wb)
+          nil))))
+
+  ;; Verifies all 3 public YUV APIs match Q14 oracle across every pixel of an odd 5x5 frame.
+  (def check-q14-mode ((mode myuv/YuvRefMode) (mc i64) (f mf/Frame) (y i64) (u i64) (v i64)) -> bool
+    (let* ((want (q14-oracle-px y u v mc))
+           (wr (fxand want 255))
+           (wg (fxand (fxshr want 8) 255))
+           (wb (fxand (fxshr want 16) 255))
+           (fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (ym (myuv/YuvRef mode))
+           (w (mf/frame-width f))
+           (h (mf/frame-height f))
+           (npx (fx* w h))
+           (nb (fxshl npx 2))
+           (ok1 (match (myuv/yuv-to-rgba f ym fl pl)
+                  ((res/Err _) nil)
+                  ((res/Ok out) (all-px-eq? (mf/frame-buffer out 0) 0 npx wr wg wb))))
+           (ok2 (match (myuv/yuv-to-rgba-into f ym (u8-vec-make nb 0) 0 (fxshl w 2) pl)
+                  ((res/Err _) nil)
+                  ((res/Ok b) (all-px-eq? b 0 npx wr wg wb))))
+           (ok3 (match (myuv/yuv-to-rgba-plan f ym nb 0 (fxshl w 2) pl)
+                  ((res/Err _) nil)
+                  ((res/Ok plan)
+                   (let ((b (myuv/yuv-to-rgba-into-planned plan (u8-vec-make nb 0))))
+                     (all-px-eq? b 0 npx wr wg wb))))))
+      (and ok1 ok2 ok3)))
+
+  ;; Fills n interleaved byte pairs (a, b) into v.
+  (def fill-pair-u8 ((v !u8-vec) (i i64) (n i64) (a i64) (b i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((o (fxshl i 1))
+             ((v0 !u8-vec) (u8-vec-set v o a))
+             ((v1 !u8-vec) (u8-vec-set v0 (fx+ o 1) b)))
+        (fill-pair-u8 v1 (fx+ i 1) n a b))))
+
+)
