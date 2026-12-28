@@ -271,10 +271,16 @@
 
   ;; rt_cuda_sm90a_wgmma_free. RMSNorm state and counters belong to the
   ;; session, so freeing WGMMA modules preserves both. In a poisoned session it
-  ;; only forgets the handles, since the driver must not be called again.
-  (def (rt-cuda-sm90a-wgmma-free !e) ((ctx (c/HCtx !e)) (ws0 c/Sm90))
-      -> c/Sm90 !e
-    (if (not (c/hctx-poisoned ctx)) (free-modules ctx ws0) 0)
+  ;; only forgets the CUDA handles, since the driver must not be called again. A driver
+  ;; library that this session opened is still closed once, because dlclose releases a
+  ;; process-local handle rather than making a CUDA driver call.
+  (def (rt-cuda-sm90a-wgmma-free !e) ((ctx (c/HCtx !e)) (ws0 c/Sm90)) -> c/Sm90 !e
+    (cond
+      ((not (c/hctx-poisoned ctx)) (free-modules ctx ws0))
+      ((= (c/sm90-cu-lib ws0) 0) 0)
+      ((or (c/hctx-capturing ctx) (c/hctx-capture-stuck ctx))
+       (progn (defer-handle ctx (c/sm90-cu-lib ws0)) 0))
+      (t (c/hctx-dlclose ctx (c/sm90-cu-lib ws0))))
     (c/sm90-with-counters (c/sm90-with-rms (c/sm90-new) (c/sm90-rms ws0))
                           (c/sm90-counters ws0)))
 

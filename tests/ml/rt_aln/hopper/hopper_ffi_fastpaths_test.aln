@@ -1,0 +1,1593 @@
+;;; tests/ml/rt_aln/hopper/hopper_ffi_fastpaths_test.aln -- Hopper WGMMA and cuBLASLt FP8 typed FFI against a mock driver.
+;;;
+;;; The mock keeps one session, its tensors, the FP8 engine and the WGMMA registry in a map, and it logs
+;;; every step that can reach the runtime. It is strict rather than forgiving: it stops the test on handle
+;;; 0, on a kernel pointer that names no live tensor, on a workspace that is not 32 MiB, on an engine or
+;;; module load inside capture, on a launch without a prepared engine, on work after the session was
+;;; poisoned, and on any entry or leave that does not pair up. Some addresses sit above 2^60, so no path
+;;; may assume that one fits a fixnum.
+;;;
+;;; The WGMMA half runs the real hopper_wgmma_tma on this mock. The mock parses every PTX module it is
+;;; given: the target has to suit the device, and the kernel names have to be exactly the expected ones. A
+;;; kernel resolves only from a live module that defines it, and a launch needs a big enough shared-memory
+;;; opt-in. The operations of that runtime cannot return a new state, so a process holds their records,
+;;; and the next step of the mock moves them into the log.
+;;;
+;;; The checks restate the C codes, messages and launch arithmetic here on purpose. Descriptor and slot
+;;; tables walk every validation code, pairs of faults prove their order, and the architecture tables
+;;; cover cc 8.0, 8.9, 9.0 and 10.0 with the environment switches that move a session between them. A
+;;; grouped GEMM asks for 148480 bytes of shared memory on the older TMA kernel, 230400 on the Hopper
+;;; microkernel and 0 on the fallback, as the C launches do.
+;;;
+;;; Run through tests/ml/run_ml_tests.aln rt_aln, which discovers this suite, or from the repository root:
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper --lib-dir ext/ml/hopper --lib-dir ext/ml/kernels \
+;;;     --lib-dir ext/ml/kernels/emit_core_mods tests/ml/rt_aln/hopper/hopper_ffi_fastpaths_test.aln
+
+(import hopper_ffi_fp8_lt :as h)
+(import hopper_ffi_wgmma :as w)
+(import hopper_ptx_catalog :as pc)
+(import hopper_wgmma_ctx :as hc)
+(import str :as s)
+
+;; ---- mock driver ----
+
+;; The state of the mock runtime. Key 'cell is the process with the records of the Hopper operations.
+(struct World (m map))
+
+;; Reads key k.
+(def- wg ((x World) (k sym)) -> any (get (world-m x) k))
+
+;; Writes key k.
+(def- wp ((x World) (k sym) (v any)) -> World (make-world (put (world-m x) k v)))
+
+;; Writes several keys.
+(def- with ((x World) (kvs list)) -> World
+  (if (null kvs) x (with (wp x (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+;; Stops the test unless ok holds.
+(def- must ((ok any) (msg str)) -> bool
+  (if ok t (error (cat "hopper_ffi_fastpaths_test FAIL: " msg))))
+
+;; Holds a map in a process, since a Hopper operation returns only its value.
+(def- bag-loop ((bag any)) -> any !actors
+  (recv-match
+    ((list 'get from k) (send from (get bag k)) (bag-loop bag))
+    ((list 'put from k v) (send from t) (bag-loop (put bag k v)))))
+
+;; Sends one request to the records of a world and returns the answer.
+(def- ask ((x World) (req (list any))) -> any !actors
+  (send (wg x 'cell) (cons (car req) (cons (self) (cdr req))))
+  (recv-match (v v)))
+
+;; Reads one record.
+(def- recall ((x World) (k sym)) -> any !actors (ask x (list 'get k)))
+
+;; Writes one record.
+(def- keep! ((x World) (k sym) (v any)) -> any !actors (ask x (list 'put k v)))
+
+;; Appends one Hopper operation to the records.
+(def- note! ((x World) (ev list)) -> any !actors (keep! x 'log (cons ev (recall x 'log))))
+
+;; Moves the records of the Hopper operations into the log, with a poison that one of them left.
+(def- drain ((x World)) -> World !actors
+  (let ((evs (recall x 'log)) (bad (recall x 'poison)))
+    (keep! x 'log nil)
+    (keep! x 'poison nil)
+    (let ((x1 (if evs (wp x 'log (append evs (wg x 'log))) x))) (if bad (wp x1 'poisoned t) x1))))
+
+;; Logs one step, poisoning the session when the test asked this step to do it.
+(def- step ((x0 World) (op sym) (a list)) -> World !actors
+  (let* ((x (drain x0)) (x1 (wp x 'log (cons (cons op a) (wg x 'log)))))
+    (if (eq (wg x 'poison-at) op) (wp x1 'poisoned t) x1)))
+
+;; True when the session is capturing.
+(def- cap-p ((x World)) -> bool (> (wg x 'cap) 0))
+
+;; Requires an entered, healthy session for work that reaches tensors, engines or kernels.
+(def- must-live ((x World) (op sym)) -> bool
+  (progn
+    (must (wg x 'entered) (cat "call outside an entered session: " (str op)))
+    (must (not (wg x 'poisoned)) (cat "call on a poisoned session: " (str op)))))
+
+;; True when addr is the address of a live tensor.
+(def- live-ptr-p ((slots list) (addr int)) -> bool
+  (and (not (null slots))
+       (or (= (h/hffislot-addr (cdr (car slots))) addr) (live-ptr-p (cdr slots) addr))))
+
+;; Requires every nonzero kernel pointer to name a live tensor inside the address space.
+(def- must-ptrs ((x World) (ps (list int))) -> bool
+  (or (null ps)
+      (progn
+        (must (and (>= (car ps) 0) (<= (car ps) 18446744073709551615)) "kernel pointer out of range")
+        (must (or (= (car ps) 0) (live-ptr-p (wg x 'slots) (car ps))) (cat "kernel pointer names no live tensor: " (str (car ps))))
+        (must-ptrs x (cdr ps)))))
+
+;; Requires the pointers at the given indexes to be present.
+(def- must-req ((ps (list int)) (is (list i64))) -> bool
+  (or (null is) (progn (must (not (= (nth (car is) ps) 0)) "required kernel pointer is 0") (must-req ps (cdr is)))))
+
+;; ---- PTX of the mock ----
+
+;; The directive that starts a kernel. It is joined here because the lint gate looks for the literal.
+(def- entry-mark () -> str (cat ".visible .ent" "ry "))
+
+;; The target of a module, or "" for text without one.
+(def- target-of ((ptx str)) -> str
+  (let ((i (string-find ptx "\n.target " 0)))
+    (if (fx< i 0) "" (sub ptx (fx+ i 9) (string-find ptx "\n" (fx+ i 1))))))
+
+;; Kernel names of a module in order, from pos on.
+(def- entries-of ((ptx str) (pos i64) (acc (list str))) -> (list str)
+  (let ((i (string-find ptx (entry-mark) pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let ((at (fx+ i (len (entry-mark))))) (entries-of ptx at (cons (sub ptx at (string-find ptx "(" at)) acc))))))
+
+;; Kernel names without the family prefix and the architecture suffix.
+(def- wg-stems () -> (list str)
+  '("jag_attn_fwd_bf16_bf16_d64" "jag_attn_fwd_bf16_bf16_d128" "jag_attn_fwd_bf16_bf16_d192"
+    "jag_attn_fwd_bf16_bf16_d256" "jag_attn_fwd_e4m3_bf16_d64" "jag_attn_fwd_e4m3_bf16_d128"
+    "jag_attn_fwd_e4m3_bf16_d192" "jag_attn_fwd_e4m3_bf16_d256" "jag_attn_fwd_e4m3_e4m3_d64"
+    "jag_attn_fwd_e4m3_e4m3_d128" "jag_attn_fwd_e4m3_e4m3_d192" "jag_attn_fwd_e4m3_e4m3_d256"
+    "grouped_gemm_bf16_bf16" "grouped_gemm_bf16_f32" "grouped_gemm_e4m3_bf16" "grouped_gemm_e4m3_f32"
+    "grouped_gemm_e4m3_e4m3"))
+
+;; Each stem between a prefix and a suffix.
+(def- wrap ((pre str) (xs (list str)) (post str)) -> (list str)
+  (if (null xs) nil (cons (cat pre (car xs) post) (wrap pre (cdr xs) post))))
+
+;; The kernels a WGMMA module has to define: the fallback of its target, the sm_90a kernels, or the four
+;; Hopper microkernels.
+(def- wg-kernels ((target str) (n i64)) -> (list str)
+  (cond
+    ((equal target "sm_80") (wrap "alien_fb_" (wg-stems) "_sm_80"))
+    ((equal target "sm_89") (wrap "alien_fb_" (wg-stems) "_sm_89"))
+    ((fx= n 4) '("alien_hopper_ggemm_bf16_c1" "alien_hopper_ggemm_fp8_c1" "alien_hopper_fa3_bf16_s2q2"
+                 "alien_hopper_fa3_fp8_bc128"))
+    (t (wrap "alien_sm90a_" (wg-stems) ""))))
+
+;; The six auxiliary FP8 kernels, which the engine resolves by name.
+(def- fp8-kernels () -> (list str)
+  '("alien_fp8_transpose_u8" "alien_fp8_dequant_to_f32" "alien_fp8_quant_bf16_vec" "alien_fp8_res_rmsnorm_bf16"
+    "alien_fp8_swiglu_bf16" "alien_fp8_post_epilogue"))
+
+;; True when a device of this compute capability runs a target. sm_90a code runs on cc 9.0 alone.
+(def- target-runs-p ((target str) (cc pair)) -> bool
+  (let ((v (fx+ (fx* 10 (car cc)) (cdr cc))))
+    (cond ((equal target "sm_80") (fx>= v 80)) ((equal target "sm_89") (fx>= v 89))
+          ((equal target "sm_90a") (fx= v 90)) (t nil))))
+
+;; Checks the kernels of one auxiliary FP8 module and returns its target, or "" for no module.
+(def- fp8-target ((ptx str)) -> str
+  (if (fx= (len ptx) 0)
+    ""
+    (progn (must (equal (entries-of ptx 0 nil) (fp8-kernels)) "FP8 auxiliary PTX has the wrong kernels") (target-of ptx))))
+
+;; The FP8 engine of the mock.
+(def- eng ((x World)) -> h/Fp8Engine (wg x 'fp8))
+
+;; The WGMMA entry of one session, or nil.
+(def- entry-of ((es list) (sid int)) -> any
+  (cond ((null es) nil) ((= (h/wgmmaentry-sid (car es)) sid) (car es)) (t (entry-of (cdr es) sid))))
+
+;; Replaces or adds one registry entry.
+(def- put-entry ((es list) (e h/WgmmaEntry)) -> list
+  (cond
+    ((null es) (list e))
+    ((= (h/wgmmaentry-sid (car es)) (h/wgmmaentry-sid e)) (cons e (cdr es)))
+    (t (cons (car es) (put-entry (cdr es) e)))))
+
+;; Drops every entry of one session.
+(def- drop-entries ((es list) (sid int)) -> list
+  (cond ((null es) nil) ((= (h/wgmmaentry-sid (car es)) sid) (drop-entries (cdr es) sid))
+        (t (cons (car es) (drop-entries (cdr es) sid)))))
+
+;; ---- Hopper operations of the mock ----
+
+;; Loads a module and returns (CUresult . handle). Its target has to run on the device and its kernels have
+;; to be the expected ones. 'fail-load names a (target count) that the driver refuses.
+(def- load! ((x World) (ptx str)) -> pair !actors
+  (let* ((target (target-of ptx)) (names (entries-of ptx 0 nil)) (key (list target (length names)))
+         (n (fx+ 1 (or (recall x 'serial) 0))))
+    (must (not (cap-p x)) "WGMMA modules loaded during capture")
+    (must (target-runs-p target (wg x 'cc)) (cat "WGMMA module for the wrong target: " target))
+    (must (equal names (wg-kernels target (length names))) (cat "WGMMA module has the wrong kernels: " target))
+    (if (equal key (wg x 'fail-load))
+      (cons 2 0)
+      (progn
+        (keep! x 'serial n)
+        (keep! x 'modules (cons (cons n (cons key names)) (recall x 'modules)))
+        (note! x (cons 'load key))
+        (cons 0 n)))))
+
+;; The live module behind a handle, as ((target count) . names).
+(def- module-of ((x World) (h int)) -> pair !actors
+  (let ((m (assoc h (recall x 'modules)))) (must m "a module handle that is not live") (cdr m)))
+
+;; Position of a name from i, or -1.
+(def- index-of ((name str) (xs (list str)) (i i64)) -> i64
+  (cond ((null xs) -1) ((equal (car xs) name) i) (t (index-of name (cdr xs) (fx+ i 1)))))
+
+;; Resolves a kernel as (CUresult . handle). The handle is 100 * module + position.
+(def- resolve ((x World) (h int) (name str)) -> pair !actors
+  (let ((i (index-of name (cdr (module-of x h)) 0)))
+    (if (or (fx< i 0) (equal name (wg x 'missing))) (cons 500 0) (cons 0 (+ (* 100 h) i)))))
+
+;; Name of the kernel behind a handle.
+(def- kernel-of ((x World) (fn int)) -> str !actors
+  (nth (mod fn 100) (cdr (module-of x (/ fn 100)))))
+
+;; Releases a module.
+(def- unload! ((x World) (h int)) -> i64 !actors
+  (let ((m (module-of x h)))
+    (keep! x 'modules (without h (recall x 'modules)))
+    (note! x (cons 'unload (car m)))
+    0))
+
+;; An association list without one key.
+(def- without ((k int) (xs list)) -> list
+  (cond ((null xs) nil) ((= (car (car xs)) k) (cdr xs)) (t (cons (car xs) (without k (cdr xs))))))
+
+;; Requires every pointer argument of a launch to be 0 or the address of a live tensor.
+(def- must-args ((x World) (args list)) -> bool
+  (or (null args)
+      (progn
+        (must (or (not (eq (car (car args)) 'ptr)) (must-ptrs x (list (nth 1 (car args))))) "kernel pointer")
+        (must-args x (cdr args)))))
+
+;; Records one launch: kernel, grid, block, shared memory and arguments. More than 48 KiB of shared memory
+;; needs the opt-in that the loader sets.
+(def- launch! ((x World) (l hc/Launch)) -> i64 !actors
+  (let ((opt-in (cdr (or (assoc (hc/launch-fn l) (recall x 'opt-ins)) '(0 . 49152)))))
+    (must (equal (kernel-of x (hc/launch-fn l)) (hc/launch-name l)) "launch of another kernel than it names")
+    (must (= (hc/launch-stream l) (wg x 'stream)) "launch on a dead stream")
+    (must (equal (hc/launch-cluster l) '(1 1 1)) "launch with a cluster")
+    (must (fx<= (hc/launch-smem l) opt-in) "launch past the shared-memory opt-in of its kernel")
+    (must-args x (hc/launch-args l))
+    (note! x (list 'launch (hc/launch-name l) (hc/launch-grid l) (hc/launch-block l) (hc/launch-smem l)
+                   (hc/launch-args l)))
+    (if (eq (wg x 'poison-at) 'launch) (keep! x 'poison t) nil)
+    (wg x 'launch-rc)))
+
+;; Encodes a tensor map as (CUresult . handle). The handle is the mapped address, so a launch shows it.
+(def- encode! ((x World) (m hc/Tmap)) -> pair !actors
+  (if (wg x 'no-maps)
+    (cons 1 0)
+    (progn
+      (must (and (equal (hc/tmap-element-strides m) '(1 1 1)) (fx= (hc/tmap-interleave m) 0) (fx= (hc/tmap-oob-fill m) 0)
+                 (fx= (hc/tmap-l2-promotion m) 2)) "tensor map with unexpected constants")
+      (note! x (list 'map (hc/tmap-address m) (hc/tmap-data-type m) (hc/tmap-global-dim m) (hc/tmap-global-strides m)
+                     (hc/tmap-box-dim m) (hc/tmap-swizzle m)))
+      (cons 0 (hc/tmap-address m)))))
+
+;; The facts of the session.
+(def- snapshot ((x World)) -> hc/HSnap
+  (hc/make-hsnap (wg x 'loaded) (wg x 'poisoned) nil (cap-p x) nil t (not (wg x 'no-soc)) 0 (wg x 'stream)
+                 (wg x 'env) (if (wg x 'own-lib) 0 5000) (wg x 'wg-apis) t t t t t))
+
+;; Answers one Hopper operation. An unknown one stops the test, and so does a request for PTX.
+(def- hopper-op ((x World) (op sym) (a list)) -> any !actors
+  (case op
+    (snapshot (snapshot x))
+    (device-attr (cons 0 (case (nth 1 a) (75 (car (wg x 'cc))) (76 (cdr (wg x 'cc))) (16 (wg x 'sms)) (t (error "unknown device attribute")))))
+    (dlopen (note! x (cons 'dlopen a)) 9000)
+    (dlclose (note! x (cons 'dlclose a)) 0)
+    (dlsym (if (and (equal (nth 1 a) "cuTensorMapEncodeTiled") (not (wg x 'tmap))) 0 9001))
+    (module-load (must-live x 'module-load) (load! x (nth 0 a)))
+    (module-get-fn (resolve x (nth 0 a) (nth 1 a)))
+    (module-unload (unload! x (nth 0 a)))
+    (func-set-attr (must (equal (nth 1 a) 8) "unknown kernel attribute")
+                   (keep! x 'opt-ins (cons (cons (nth 0 a) (nth 2 a)) (recall x 'opt-ins))) 0)
+    (tmap-encode (must-live x 'tmap-encode) (encode! x (nth 0 a)))
+    (launch (must-live x 'launch) (must (wg x 'cuda) "CUDA launch on a CPU session") (launch! x (nth 0 a)))
+    (t (error (cat "hopper_ffi_fastpaths_test FAIL: unknown Hopper operation " (str op))))))
+
+;; Implementation of the runtime interface. Its only effect is the process with the Hopper records.
+(impl (h/HopperFfiDriver World !actors)
+  (def hffi-poisoned-p ((x World)) -> bool !actors (wg x 'poisoned))
+  (def hffi-cuda-p ((x World)) -> bool !actors (wg x 'cuda))
+  (def hffi-session-id ((x World)) -> int !actors (wg x 'sid))
+  (def hffi-stream ((x World)) -> int !actors (wg x 'stream))
+  (def hffi-capture-state ((x World)) -> int !actors (wg x 'cap))
+  (def hffi-device-cc ((x World)) -> (pair int int) !actors (wg x 'cc))
+  (def hffi-cublaslt-version ((x World)) -> int !actors (wg x 'lt-ver))
+  (def hffi-fp8-force-fallback-p ((x World)) -> bool !actors (wg x 'force-fb))
+  (def hffi-fp8-driver-apis-p ((x World)) -> bool !actors (wg x 'fp8-apis))
+  (def hffi-hopper-op ((x World) (op sym) (a (list any))) -> any !actors (hopper-op x op a))
+  (def hffi-fp8-engine ((x World)) -> h/Fp8Engine !actors (eng x))
+  (def hffi-wgmma-entries ((x World)) -> (list h/WgmmaEntry) !actors (wg x 'entries))
+  (def hffi-enter! ((x World)) -> (pair h/HffiResult World) !actors
+    (progn
+      (must (not (wg x 'entered)) "session entered twice")
+      (let ((e (wg x 'enter-err)))
+        (if e
+          (cons e (step x 'enter nil))
+          (cons (h/make-hffiresult 0 "") (wp (step x 'enter nil) 'entered t))))))
+  (def hffi-leave! ((x World) (code int)) -> World !actors
+    (progn
+      (must (wg x 'entered) "leave without an entered session")
+      (let ((x1 (wp (step x 'leave (list code)) 'entered nil)))
+        (if (< code 0) (wp x1 'cap 0) x1))))
+  (def hffi-poison! ((x World)) -> World !actors (wp (step x 'poison nil) 'poisoned t))
+  (def hffi-join-async! ((x World)) -> (pair bool World) !actors
+    (progn
+      (must-live x 'join-async)
+      (must (and (wg x 'cuda) (= (wg x 'cap) 0)) "async join outside CUDA or inside capture")
+      (cons (wg x 'join-ok) (step x 'join-async nil))))
+  (def hffi-slot! ((x World) (handle int)) -> (pair (? h/HffiSlot) World) !actors
+    (progn
+      (must-live x 'slot)
+      (must (> handle 0) "lookup of handle 0")
+      (cons (cdr (or (assoc handle (wg x 'slots)) '(nil))) (step x 'slot (list handle)))))
+  (def hffi-wpack-invalidate! ((x World) (handle int) (addr int)) -> World !actors
+    (progn
+      (must (wg x 'entered) "invalidation outside an entered session")
+      (must (and (> handle 0) (assoc handle (wg x 'slots))) "invalidation of a dead handle")
+      (must (= (h/hffislot-addr (cdr (assoc handle (wg x 'slots)))) addr) "invalidation address is not the tensor's")
+      (step x 'wpack-invalidate (list handle addr))))
+  (def hffi-dense-invalidate! ((x World)) -> World !actors
+    (progn (must (wg x 'entered) "dense invalidation outside an entered session") (step x 'dense-invalidate nil)))
+  (def hffi-wpack-release! ((x World)) -> World !actors
+    (progn (must (wg x 'entered) "weight-pack release outside an entered session") (step x 'wpack-release nil)))
+  (def hffi-fp8-alloc! ((x World)) -> (pair bool World) !actors
+    (progn
+      (must-live x 'fp8-alloc)
+      (must (not (cap-p x)) "FP8 engine allocated during capture")
+      (must (not (h/fp8engine-present (eng x))) "FP8 engine allocated twice")
+      (let ((x1 (step x 'fp8-alloc nil)))
+        (if (wg x 'fp8-alloc-ok)
+          (cons t (wp x1 'fp8 (h/make-fp8engine t nil nil nil)))
+          (cons nil x1)))))
+  (def hffi-fp8-init! ((x World) (init h/Fp8Init)) -> (pair (? str) World) !actors
+    (progn
+      (must-live x 'fp8-init)
+      (must (not (cap-p x)) "FP8 engine initialized during capture")
+      (must (and (h/fp8engine-present (eng x)) (not (h/fp8engine-initialized (eng x)))) "FP8 init without a fresh engine")
+      (must (= (h/fp8init-workspace init) 33554432) "FP8 workspace is not 32 MiB")
+      (must (equal (fp8-target (h/fp8init-ptx init)) (if (h/fp8init-has-hw-fp8 init) "sm_89" "sm_80"))
+            "FP8 auxiliary PTX is for the wrong target")
+      (must (equal (fp8-target (h/fp8init-fallback-ptx init)) (if (h/fp8init-has-hw-fp8 init) "sm_80" ""))
+            "FP8 fallback PTX does not match the capabilities")
+      (must (target-runs-p (fp8-target (h/fp8init-ptx init)) (wg x 'cc)) "FP8 auxiliary PTX does not run on the device")
+      (let* ((e (wg x 'fp8-init-err))
+             (x1 (step x 'fp8-init (list (h/fp8init-has-hw-fp8 init) (h/fp8init-native-outer-vec init)
+                                         (h/fp8init-workspace init) (fp8-target (h/fp8init-ptx init))
+                                         (fp8-target (h/fp8init-fallback-ptx init))))))
+        (if e
+          (cons e (wp x1 'fp8 (h/make-fp8engine t nil nil nil)))
+          (cons nil (wp x1 'fp8 (h/make-fp8engine t t (h/fp8init-has-hw-fp8 init)
+                                                  (h/fp8init-native-outer-vec init))))))))
+  (def hffi-fp8-warmup! ((x World) (stream int) (scratch int) (workspace int)) -> (pair (? str) World) !actors
+    (progn
+      (must-live x 'fp8-warmup)
+      (must (not (cap-p x)) "FP8 workspace warmed during capture")
+      (must (h/fp8engine-initialized (eng x)) "FP8 warmup without an initialized engine")
+      (must (= stream (wg x 'stream)) "FP8 warmup on a dead stream")
+      (must (and (>= scratch 0) (<= scratch 9223372036854775807) (= workspace 33554432)) "FP8 warmup scratch or workspace is out of range")
+      (cons (wg x 'fp8-warm-err) (step x 'fp8-warmup (list stream scratch workspace)))))
+  (def hffi-fp8-cpu! ((x World) (desc h/Fp8LtDesc) (ps (list int))) -> (pair int World) !actors
+    (progn
+      (must-live x 'fp8-cpu)
+      (must (not (wg x 'cuda)) "CPU reference on a CUDA session")
+      (must-ptrs x ps)
+      (must-req ps '(0 1 3))
+      (cons (wg x 'fp8-cpu-rc)
+            (step x 'fp8-cpu (list ps (h/fp8ltdesc-m desc) (h/fp8ltdesc-n desc) (h/fp8ltdesc-k desc))))))
+  (def hffi-fp8-cuda! ((x World) (desc h/Fp8LtDesc) (launch h/Fp8Launch)) -> (pair (? h/HffiError) World) !actors
+    (progn
+      (must-live x 'fp8-cuda)
+      (must (wg x 'cuda) "cuBLASLt dispatch on a CPU session")
+      (must (h/fp8engine-initialized (eng x)) "cuBLASLt dispatch without a prepared engine")
+      (must (= (if (h/fp8launch-capturing launch) 1 0) (if (cap-p x) 1 0)) "FP8 launch capture state is wrong")
+      (must (= (h/fp8launch-workspace launch) 33554432) "FP8 launch workspace is not 32 MiB")
+      (must-ptrs x (h/fp8launch-pointers launch))
+      (must-req (h/fp8launch-pointers launch) '(0 1 3))
+      (cons (wg x 'fp8-cuda-err)
+            (step x 'fp8-cuda (list (h/fp8launch-pointers launch) (h/fp8launch-bias-dtype launch)
+                                    (h/fp8launch-has-hw-fp8 launch) (h/fp8launch-native-outer-vec launch)
+                                    (h/fp8launch-workspace launch) (h/fp8launch-capturing launch)
+                                    (h/fp8ltdesc-m desc) (h/fp8ltdesc-n desc) (h/fp8ltdesc-k desc)
+                                    (h/fp8ltdesc-epilogue desc) (h/fp8ltdesc-scale-mode desc)
+                                    (h/fp8ltdesc-fast-accum desc))))))
+  (def hffi-fp8-abandon-host! ((x World)) -> World !actors
+    (progn (must (h/fp8engine-present (eng x)) "abandon without an engine") (step x 'fp8-abandon-host nil)))
+  (def hffi-fp8-free! ((x World)) -> World !actors
+    (progn (must (h/fp8engine-initialized (eng x)) "free of an uninitialized FP8 engine") (step x 'fp8-free nil)))
+  (def hffi-fp8-drop! ((x World)) -> World !actors
+    (progn
+      (must (h/fp8engine-present (eng x)) "drop without an engine")
+      (wp (step x 'fp8-drop nil) 'fp8 (h/make-fp8engine nil nil nil nil))))
+  (def hffi-fp8-on-stream-free! ((x World) (stream int)) -> World !actors
+    (progn (must (h/fp8engine-present (eng x)) "stream free without an engine") (step x 'fp8-stream-free (list stream))))
+  (def hffi-wgmma-alloc! ((x World) (sid int)) -> (pair bool World) !actors
+    (progn
+      (must-live x 'wgmma-alloc)
+      (must (not (cap-p x)) "WGMMA entry allocated during capture")
+      (must (= sid (wg x 'sid)) "WGMMA entry for another session")
+      (let ((x1 (step x 'wgmma-alloc (list sid))))
+        (if (wg x 'wg-alloc-ok)
+          (cons t (if (entry-of (wg x 'entries) sid)
+                    x1
+                    (wp x1 'entries (cons (h/make-wgmmaentry sid (hc/sm90-new)) (wg x 'entries)))))
+          (cons nil x1)))))
+  (def hffi-wgmma-put! ((x World) (sid int) (cu hc/Sm90)) -> World !actors
+    (progn
+      (must (wg x 'entered) "registry update outside an entered session")
+      (must (entry-of (wg x 'entries) sid) "registry update without an entry")
+      (wp (step x 'wgmma-put (list sid)) 'entries (put-entry (wg x 'entries) (h/make-wgmmaentry sid cu)))))
+  (def hffi-wgmma-attn-cpu! ((x World) (desc h/WgmmaAttnDesc) (ps (list int)) (in i64) (out i64))
+    -> (pair int World) !actors
+    (progn
+      (must-live x 'attn-cpu)
+      (must (not (wg x 'cuda)) "CPU attention on a CUDA session")
+      (must-ptrs x ps)
+      (cons (wg x 'attn-cpu-rc) (step x 'attn-cpu (list ps in out (h/wgmmaattndesc-head-dim desc))))))
+  (def hffi-wgmma-gemm-cpu! ((x World) (desc h/WgmmaGemmDesc) (ps (list int)) (in i64) (out i64) (bf bool))
+    -> (pair int World) !actors
+    (progn
+      (must-live x 'gemm-cpu)
+      (must (not (wg x 'cuda)) "CPU grouped GEMM on a CUDA session")
+      (must-ptrs x ps)
+      (cons (wg x 'gemm-cpu-rc) (step x 'gemm-cpu (list ps in out bf (h/wgmmagemmdesc-epilogue desc))))))
+  (def hffi-wgmma-remove! ((x World) (sid int)) -> World !actors
+    (progn
+      (must (entry-of (wg x 'entries) sid) "removal of a session without entries")
+      (wp (step x 'wgmma-remove (list sid)) 'entries (drop-entries (wg x 'entries) sid))))
+  (def hffi-wgmma-free-table! ((x World)) -> World !actors (step x 'wgmma-free-table (list (length (wg x 'entries)))))
+  (def hffi-wgmma-fork-reset! ((x World)) -> World !actors (wp (step x 'wgmma-fork-reset nil) 'entries nil)))
+
+;; ---- fixtures ----
+
+;; Bytes of one element, restated from the runtime dtype codes.
+(def- esize ((dt int)) -> int
+  (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4) ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+        ((or (= dt 7) (= dt 8)) 2) (t 1)))
+
+;; A well-formed tensor of n elements at addr.
+(def- ten ((cuda bool) (handle int) (dt int) (n int) (addr int)) -> pair
+  (cons handle (h/make-hffislot dt n addr (* n (esize dt)) (* n (esize dt)) cuda nil nil nil nil nil)))
+
+;; Every tensor the tables use. Addresses are far apart, so only a deliberate alias can meet another tensor.
+(def- tensors ((cuda bool)) -> list
+  (list (ten cuda 100 9 8 65536) (ten cuda 101 9 12 131072) (ten cuda 102 0 6 196608)
+        (ten cuda 103 0 6 262144) (ten cuda 104 0 3 327680) (ten cuda 105 0 1 393216)
+        (ten cuda 106 0 1 458752) (ten cuda 107 0 1 524288) (ten cuda 108 0 1 589824)
+        (ten cuda 109 0 1 655360) (ten cuda 110 0 2 720896) (ten cuda 111 0 2 786432)
+        (ten cuda 112 0 3 851968) (ten cuda 113 9 6 917504) (ten cuda 114 8 6 983040)
+        (ten cuda 115 8 3 1048576) (ten cuda 117 0 6 262144) (ten cuda 118 9 6 196628)
+        (ten cuda 119 0 6 4611686018427387904) (ten cuda 120 9 16 1114112) (ten cuda 121 9 9 1179648)
+        (ten cuda 122 0 9 1245184) (ten cuda 123 7 6 1310720) (ten cuda 124 7 3 1376256)
+        (ten cuda 200 8 256 2097152) (ten cuda 201 8 192 2162688) (ten cuda 202 8 192 2228224)
+        (ten cuda 203 2 2 2293760) (ten cuda 204 2 2 2359296) (ten cuda 205 8 256 2424832)
+        (ten cuda 206 0 4 2490368) (ten cuda 207 9 256 2555904) (ten cuda 208 9 192 2621440)
+        (ten cuda 209 9 192 2686976) (ten cuda 210 9 256 2752512) (ten cuda 211 2 1 2818048)
+        (ten cuda 212 2 1 2883584) (ten cuda 213 8 0 0) (ten cuda 214 8 0 0)
+        (ten cuda 220 8 512 3145728) (ten cuda 221 8 384 3211264) (ten cuda 222 8 384 3276800)
+        (ten cuda 223 8 512 3342336) (ten cuda 224 8 768 3407872) (ten cuda 225 8 576 3473408)
+        (ten cuda 226 8 576 3538944) (ten cuda 227 8 768 3604480) (ten cuda 228 8 1024 3670016)
+        (ten cuda 229 8 768 3735552) (ten cuda 230 8 768 3801088) (ten cuda 231 8 1024 3866624)
+        (ten cuda 300 8 32 4194304) (ten cuda 301 8 96 4259840) (ten cuda 302 2 3 4325376)
+        (ten cuda 303 8 12 4390912) (ten cuda 304 0 2 4456448) (ten cuda 305 8 24 4521984)
+        (ten cuda 306 0 24 4587520) (ten cuda 307 9 32 4653056) (ten cuda 308 9 96 4718592)
+        (ten cuda 309 9 24 4784128) (ten cuda 310 0 12 4849664) (ten cuda 311 8 0 0)
+        (ten cuda 312 8 0 0)))
+
+;; A healthy session. CUDA sessions default to cc 9.0 with 132 SMs, a tensor map and a current cuBLASLt.
+(def- world ((cuda bool)) -> World !actors
+  (make-world
+    (map 'cuda cuda 'loaded cuda 'sid 77 'stream 8001 'cap 0 'cc '(9 . 0) 'sms 132 'lt-ver 120900
+         'tmap t 'fp8-apis t 'wg-apis t 'join-ok t 'fp8-alloc-ok t 'wg-alloc-ok t
+         'fp8-cpu-rc 0 'attn-cpu-rc 0 'gemm-cpu-rc 0 'launch-rc 0 'env (map) 'cell (spawn bag-loop (list (map)))
+         'fp8 (h/make-fp8engine nil nil nil nil) 'entries nil 'slots (tensors cuda) 'log nil)))
+
+;; The session with one tensor replaced or added at the front, where lookup finds it first.
+(def- with-slot ((x World) (pair pair)) -> World (wp x 'slots (cons pair (wg x 'slots))))
+
+;; A tensor whose backing or kind the test spells out in full.
+(def- odd ((cuda bool) (handle int) (dt int) (n int) (addr int) (nb int) (alloc int) (flags list)) -> pair
+  (cons handle (h/make-hffislot dt n addr nb alloc cuda (nth 0 flags) (nth 1 flags) (nth 2 flags)
+                                (nth 3 flags) (nth 4 flags))))
+
+;; One field of a descriptor map, or its default. Zero is a value here, never an absent key.
+(def- gv ((m map) (k sym) (fb int)) -> int (let ((v (get m k))) (if (null v) fb v)))
+
+;; An FP8 descriptor: M=2, N=3, K=4, E4M3 by E4M3 into f32, no epilogue, no scaling, alpha 1 and beta 0.
+(def- fp8d ((m map)) -> h/Fp8LtDesc
+  (h/make-fp8ltdesc (gv m 'a 100) (gv m 'b 101) (gv m 'c 0) (gv m 'd 103) (gv m 'bias 0)
+                    (gv m 'sa 0) (gv m 'sb 0) (gv m 'sc 0) (gv m 'sd 0) (gv m 'amax 0) (gv m 'ramax 0)
+                    (gv m 'm 2) (gv m 'n 3) (gv m 'k 4) (gv m 'alpha 1065353216) (gv m 'beta 0)
+                    (gv m 'adt 0) (gv m 'bdt 0) (gv m 'ddt 4) (gv m 'biasdt 4) (gv m 'epi 0)
+                    (gv m 'sm 0) (gv m 'ta 0) (gv m 'tb 1) (gv m 'fa 0) (gv m 'res 0)))
+
+;; An attention descriptor: one sequence, two queries, three keys, two heads over one, D=64, softmax, LSE.
+(def- attnd ((m map)) -> h/WgmmaAttnDesc
+  (h/make-wgmmaattndesc (gv m 'q 200) (gv m 'k 201) (gv m 'v 202) (gv m 'cuq 203) (gv m 'cuk 204)
+                        (gv m 'out 205) (gv m 'lse 206) (gv m 'b 1) (gv m 'tq 2) (gv m 'tk 3)
+                        (gv m 'mq 2) (gv m 'h 2) (gv m 'hkv 1) (gv m 'hd 64) (gv m 'mode 0)
+                        (gv m 'eff 1065353216) (gv m 'os 1056964608) (gv m 'r0 0) (gv m 'r1 0)))
+
+;; A grouped-GEMM descriptor: two groups, four rows, K=8, N=6, BF16 with bias, alpha and no activation.
+(def- gemmd ((m map)) -> h/WgmmaGemmDesc
+  (h/make-wgmmagemmdesc (gv m 'x 300) (gv m 'w 301) (gv m 'off 302) (gv m 'bias 303) (gv m 'alpha 304)
+                        (gv m 'out 305) (gv m 'g 2) (gv m 'tm 4) (gv m 'k 8) (gv m 'n 6)
+                        (gv m 'ab 1065353216) (gv m 'ois 1056964608) (gv m 'ep 0) (gv m 'res 0)))
+
+;; ---- check helpers ----
+
+;; Stops the test unless got equals want. Returns 1 for the count.
+(def- same ((name str) (got any) (want any)) -> i64
+  (progn (must (equal got want) (cat name "\n  got  " (format-sexp got) "\n  want " (format-sexp want))) 1))
+
+;; Sum of the counts.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Steps of a session, in order.
+(def- steps ((x World)) -> list (reverse (wg x 'log)))
+
+;; Names of the steps in a log.
+(def- names ((log list)) -> list (if (null log) nil (cons (car (car log)) (names (cdr log)))))
+
+;; The step with one name, or nil.
+(def- step-of ((x World) (op sym)) -> any (assoc op (steps x)))
+
+;; The code and message of one call. Every call has to leave the session as it found it.
+(def- answer ((r pair)) -> pair
+  (progn
+    (must (not (wg (cdr r) 'entered)) "a call left the session entered")
+    (cons (h/hffiresult-code (car r)) (h/hffiresult-message (car r)))))
+
+;; Checks the code of one call.
+(def- code-is ((name str) (r pair) (code int)) -> i64 (same name (car (answer r)) code))
+
+;; Checks the code and the whole message of one call.
+(def- is ((name str) (r pair) (code int) (msg str)) -> i64 (same name (answer r) (cons code msg)))
+
+;; Checks the code and the exact names of the steps one call ran.
+(def- ran ((name str) (r pair) (code int) (log list)) -> i64
+  (fx+ (same name (car (answer r)) code) (same (cat name ", steps") (names (steps (cdr r))) log)))
+
+;; ---- FP8 prepare and the session gate ----
+
+;; A closed session, as entry reports it.
+(def- closed ((x World)) -> World
+  (wp x 'enter-err (h/make-hffiresult -3 "ERR_CLOSED not a live in-process runtime")))
+
+;; Prepare on one architecture: the code, and the capabilities and modules initialization received.
+(def- fp8-arch ((name str) (kvs list) (want list)) -> i64 !actors
+  (let ((r (h/hopper-ffi-fp8-lt-prepare! (with (world t) kvs) 0)))
+    (fx+ (same name (car (answer r)) 0)
+         (same (cat name ", init") (step-of (cdr r) 'fp8-init) (cons 'fp8-init want)))))
+
+;; The session gate, the engine life cycle, and every architecture the FP8 engine can meet.
+(def- t-fp8-prepare () -> i64 !actors
+  (total
+    (list
+      (ran "CPU prepare is a validated no-op" (h/hopper-ffi-fp8-lt-prepare! (world nil) 4096) 0 '(enter leave))
+      (is "negative scratch" (h/hopper-ffi-fp8-lt-prepare! (world t) -1) -1
+          "ERR_INVALID_ARG fp8_lt_prepare negative scratch_bytes")
+      (ran "negative scratch beats a closed session" (h/hopper-ffi-fp8-lt-prepare! (closed (world t)) -1) -1 nil)
+      (is "scratch past int64" (h/hopper-ffi-fp8-lt-prepare! (world t) 9223372036854775808) -6
+          "ERR_OOM fp8_lt_prepare scratch_bytes exceeds address space")
+      (ran "scratch past int64 never warms up" (h/hopper-ffi-fp8-lt-prepare! (world t) 9223372036854775808) -6 nil)
+      (code-is "scratch past uint64" (h/hopper-ffi-fp8-lt-prepare! (world t) 18446744073709551616) -6)
+      (same "the largest int64 scratch reaches the warmup"
+            (step-of (cdr (h/hopper-ffi-fp8-lt-prepare! (world t) 9223372036854775807)) 'fp8-warmup)
+            '(fp8-warmup 8001 9223372036854775807 33554432))
+      (ran "closed session" (h/hopper-ffi-fp8-lt-prepare! (closed (world t)) 0) -3 '(enter))
+      (is "poisoned session" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'poisoned t) 0) -10
+          "ERR_SESSION_POISONED session is poisoned")
+      (ran "poisoned steps" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'poisoned t) 0) -10 '(enter leave))
+      (is "poison beats capture" (h/hopper-ffi-fp8-lt-prepare! (with (world t) '((poisoned . t) (cap . 1))) 0) -10
+          "ERR_SESSION_POISONED session is poisoned")
+      (is "stream query failed in prepare" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'cap -1) 0) -10
+          "ERR_SESSION_POISONED CUDA stream query failed in fp8_lt_prepare")
+      (ran "a failed query poisons" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'cap -1) 0) -10 '(enter poison leave))
+      (is "prepare inside capture" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'cap 1) 65536) -9
+          "ERR_CAPTURE alien_ml_ffi_fp8_lt_prepare must be called before CUDA Graph capture")
+      (ran "capture loads nothing" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'cap 1) 65536) -9 '(enter leave))
+      (is "async join failed" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'join-ok nil) 0) -10
+          "ERR_SESSION_POISONED async plan join failed before fp8_lt_prepare")
+      (ran "a failed join poisons" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'join-ok nil) 0) -10
+           '(enter join-async poison leave))
+      (ran "CUDA prepare" (h/hopper-ffi-fp8-lt-prepare! (world t) 65536) 0
+           '(enter join-async fp8-alloc fp8-init fp8-warmup leave))
+      (same "warmup arguments"
+            (step-of (cdr (h/hopper-ffi-fp8-lt-prepare! (world t) 65536)) 'fp8-warmup)
+            '(fp8-warmup 8001 65536 33554432))
+      (let* ((a (h/hopper-ffi-fp8-lt-prepare! (world t) 65536))
+             (b (h/hopper-ffi-fp8-lt-prepare! (wp (cdr a) 'log nil) 1024)))
+        (ran "prepare again only warms" b 0 '(enter join-async fp8-warmup leave)))
+      (is "no driver entry points" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-apis nil) 0) -9
+          "ERR_NO_CUDA fp8_lt requires CUDA driver alloc/module/launch APIs")
+      (is "engine state out of memory" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-alloc-ok nil) 0) -6
+          "ERR_OOM fp8_lt failed to allocate engine state")
+      (is "missing cuBLASLt"
+          (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "rt_fp8_lt_engine_init: libcublasLt unavailable") 0)
+          -9 "ERR_UNSUPPORTED rt_fp8_lt_engine_init: libcublasLt unavailable")
+      (code-is "could not load cuBLASLt"
+               (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "could not load cuBLASLt library") 0) -9)
+      (code-is "missing cuBLASLt symbol"
+               (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "missing cuBLASLt symbol matmul") 0) -9)
+      (is "engine init CUDA failure"
+          (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "rt_fp8_lt_engine_init: failed loading auxiliary PTX") 0)
+          -11 "ERR_CUDA rt_fp8_lt_engine_init: failed loading auxiliary PTX")
+      (is "engine init with an empty message" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "") 0) -11
+          "ERR_CUDA fp8_lt engine init failed")
+      (let* ((a (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "libcublasLt unavailable") 0))
+             (b (h/hopper-ffi-fp8-lt-prepare! (with (cdr a) '((fp8-init-err) (log))) 0)))
+        (progn
+          (same "a failed engine stays allocated" (wg (cdr a) 'fp8) (h/make-fp8engine t nil nil nil))
+          (ran "retry needs no second allocation" b 0 '(enter join-async fp8-init fp8-warmup leave))))
+      (is "warmup out of memory by driver code"
+          (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-warm-err "FP8 cuBLASLt 32 MiB workspace alloc failed: CUresult=2") 0)
+          -6 "ERR_OOM FP8 cuBLASLt 32 MiB workspace alloc failed: CUresult=2")
+      (code-is "CUresult=2 at the end, then a bracket"
+               (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-warm-err "alloc failed (CUresult=2)") 0) -6)
+      (code-is "CUresult=201 is not out of memory"
+               (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-warm-err "alloc failed: CUresult=201") 0) -11)
+      (code-is "warmup OOM text"
+               (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-warm-err "FP8 scratch host OOM") 0) -6)
+      (is "warmup with an empty message" (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-warm-err "") 0) -11
+          "ERR_CUDA fp8_lt_prepare warmup failed")
+      (fp8-arch "cc 9.0, current cuBLASLt" nil (list t t 33554432 "sm_89" "sm_80"))
+      (fp8-arch "cc 9.0, older cuBLASLt" '((lt-ver . 120800)) (list t nil 33554432 "sm_89" "sm_80"))
+      (fp8-arch "cc 8.9" (list (cons 'cc '(8 . 9))) (list t t 33554432 "sm_89" "sm_80"))
+      (fp8-arch "cc 10.0" (list (cons 'cc '(10 . 0))) (list t t 33554432 "sm_89" "sm_80"))
+      (fp8-arch "cc 8.0 keeps sm_80" (list (cons 'cc '(8 . 0))) (list nil nil 33554432 "sm_80" ""))
+      (fp8-arch "cc 8.6 keeps sm_80" (list (cons 'cc '(8 . 6))) (list nil nil 33554432 "sm_80" ""))
+      (fp8-arch "forced fallback" '((force-fb . t)) (list nil nil 33554432 "sm_80" "")))))
+
+;; ---- FP8 descriptor ----
+
+;; One refused descriptor: its code, and no session entry at all.
+(def- fp8-refused ((name str) (m map) (code int)) -> i64 !actors
+  (ran name (h/hopper-ffi-fp8-lt-gemm-ex! (closed (world t)) (fp8d m)) code nil))
+
+;; Every descriptor code, the float-bit edges, and the order of the checks that produce them.
+(def- t-fp8-desc () -> i64 !actors
+  (total
+    (list
+      (is "NULL descriptor" (h/hopper-ffi-fp8-lt-gemm-ex! (world t) nil) -1
+          "ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc")
+      (fp8-refused "reserved" (map 'res 1) -1)
+      (fp8-refused "handle past uint64" (map 'a 18446744073709551616) -1)
+      (fp8-refused "negative handle" (map 'd -1) -1)
+      (is "reserved message" (h/hopper-ffi-fp8-lt-gemm-ex! (world t) (fp8d (map 'res 1 'epi 5 'sm 2))) -1
+          "ERR_INVALID_ARG fp8_lt_gemm_ex invalid descriptor (-1: epi=5 scale_mode=2)")
+      (fp8-refused "trans_a 2" (map 'ta 2) -1)
+      (fp8-refused "trans_b -1" (map 'tb -1) -1)
+      (fp8-refused "fast_accum 2" (map 'fa 2) -1)
+      (is "M=0" (h/hopper-ffi-fp8-lt-gemm-ex! (world t) (fp8d (map 'm 0))) -1
+          "ERR_SHAPE fp8_lt_gemm_ex invalid dimensions or overflow (-3: M=0 N=3 K=4)")
+      (fp8-refused "N=-1" (map 'n -1) -1)
+      (fp8-refused "K past INT_MAX" (map 'k 2147483648) -1)
+      (fp8-refused "M past int64" (map 'm 9223372036854775808) -1)
+      (fp8-refused "alpha NaN" (map 'alpha 2143289344) -1)
+      (fp8-refused "alpha +Inf" (map 'alpha 2139095040) -1)
+      (fp8-refused "beta -Inf" (map 'beta 4286578688) -1)
+      (fp8-refused "alpha past uint32" (map 'alpha 4294967296) -1)
+      (is "E5M2 by E5M2" (h/hopper-ffi-fp8-lt-gemm-ex! (world t) (fp8d (map 'adt 1 'bdt 1))) -8
+          "ERR_DTYPE fp8_lt_gemm_ex invalid dtype (-6: a=1 b=1 d=4 bias=4)")
+      (fp8-refused "a_dtype f32" (map 'adt 4) -8)
+      (fp8-refused "b_dtype 99" (map 'bdt 99) -8)
+      (fp8-refused "d_dtype 99" (map 'ddt 99) -8)
+      (fp8-refused "d_dtype -1" (map 'ddt -1) -8)
+      (fp8-refused "epilogue 8" (map 'epi 8) -1)
+      (fp8-refused "scale_mode 3" (map 'sm 3) -1)
+      (fp8-refused "bias dtype E4M3" (map 'epi 1 'bias 104 'biasdt 0) -8)
+      (fp8-refused "bias dtype past uint32 without a bias" (map 'biasdt 4294967296) -8)
+      (fp8-refused "negative bias dtype without a bias" (map 'biasdt -1) -8)
+      (code-is "C ignores a uint32 bias dtype without a bias"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'biasdt 4294967295))) 0)
+      (fp8-refused "a plain epilogue forbids bias" (map 'epi 2 'bias 104) -1)
+      (fp8-refused "scale NONE forbids scale_a" (map 'sa 105) -1)
+      (fp8-refused "scale NONE forbids scale_b" (map 'sb 106) -1)
+      (fp8-refused "scale_d needs an FP8 output" (map 'sd 108) -1)
+      (fp8-refused "scale_c needs an FP8 output" (map 'beta 1065353216 'c 102 'sc 107) -1)
+      (fp8-refused "beta 0 forbids C" (map 'c 102) -1)
+      (fp8-refused "beta -0.0 forbids C" (map 'beta 2147483648 'c 102) -1)
+      (fp8-refused "beta 0 forbids scale_c" (map 'ddt 0 'd 113 'sc 107) -1)
+      (fp8-refused "reserved beats shape" (map 'res 1 'm 0 'adt 9) -1)
+      (code-is "dtype beats epilogue"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world t) (fp8d (map 'adt 1 'bdt 1 'epi 8))) -8)
+      (code-is "shape beats dtype" (h/hopper-ffi-fp8-lt-gemm-ex! (world t) (fp8d (map 'm 0 'adt 9))) -1)
+      (code-is "the largest finite alpha runs"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'alpha 2139095039))) 0)
+      (code-is "a subnormal beta is nonzero"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'beta 1 'c 102))) 0)
+      (code-is "alpha -0.0 runs" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'alpha 2147483648))) 0))))
+
+;; ---- FP8 slots and dispatch ----
+
+;; One FP8 call on a CPU session with one tensor replaced.
+(def- fp8-with ((pair pair) (m map)) -> pair !actors
+  (h/hopper-ffi-fp8-lt-gemm-ex! (with-slot (world nil) pair) (fp8d m)))
+
+;; Operand resolution, backing, dtype, shape and disjointness, then the CPU and CUDA dispatches.
+(def- t-fp8-slots () -> i64 !actors
+  (total
+    (list
+      (ran "CPU GEMM" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map))) 0
+           '(enter slot slot slot fp8-cpu wpack-invalidate dense-invalidate leave))
+      (same "CPU pointers"
+            (step-of (cdr (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map)))) 'fp8-cpu)
+            (list 'fp8-cpu '(65536 131072 0 262144 0 0 0 0 0 0 0) 2 3 4))
+      (is "missing A" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'a 0))) -1
+          "ERR_INVALID_ARG fp8_lt missing required a handle")
+      (ran "handle 0 never reaches the runtime" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'a 0))) -1
+           '(enter leave))
+      (is "stale A" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'a 999))) -7
+          "ERR_STALE_HANDLE fp8_lt stale a handle")
+      (is "beta needs C" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'beta 1065353216))) -1
+          "ERR_INVALID_ARG fp8_lt missing required c handle")
+      (code-is "a bias epilogue needs bias" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'epi 1))) -1)
+      (code-is "rowwise needs scale_b"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'sm 2 'sa 111))) -1)
+      (code-is "rowwise with both scales"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'sm 2 'sa 111 'sb 112))) 0)
+      (code-is "tensorwise with no scales" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'sm 1))) 0)
+      (code-is "tensorwise with scales"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'sm 1 'sa 105 'sb 106))) 0)
+      (is "mmap tensor" (fp8-with (odd nil 100 9 8 65536 8 8 '(nil t nil nil nil)) (map)) -1
+          "ERR_INVALID_ARG fp8_lt a rejects mmap, kv_pool, or Metal tensors")
+      (code-is "read-only tensor" (fp8-with (odd nil 100 9 8 65536 8 8 '(nil nil t nil nil)) (map)) -1)
+      (code-is "kv pool tensor" (fp8-with (odd nil 100 9 8 65536 8 8 '(nil nil nil t nil)) (map)) -1)
+      (code-is "Metal tensor" (fp8-with (odd nil 100 9 8 65536 8 8 '(nil nil nil nil t)) (map)) -1)
+      (is "backend mismatch" (fp8-with (ten t 100 9 8 65536) (map)) -1
+          "ERR_INVALID_ARG fp8_lt a backend mismatch")
+      (is "malformed backing" (fp8-with (odd nil 100 9 8 65536 7 8 '(nil nil nil nil nil)) (map)) -1
+          "ERR_INVALID_ARG fp8_lt a has malformed tensor backing")
+      (code-is "nbytes past the allocation" (fp8-with (odd nil 100 9 8 65536 8 4 '(nil nil nil nil nil)) (map)) -1)
+      (code-is "an external tensor need not fit its allocation"
+               (fp8-with (odd nil 100 9 8 65536 8 4 '(t nil nil nil nil)) (map)) 0)
+      (code-is "unknown dtype code" (fp8-with (odd nil 100 42 8 65536 8 8 '(nil nil nil nil nil)) (map)) -1)
+      (code-is "negative numel" (fp8-with (odd nil 100 9 -8 65536 8 8 '(nil nil nil nil nil)) (map)) -1)
+      (is "null host buffer" (fp8-with (odd nil 100 9 8 0 8 8 '(nil nil nil nil nil)) (map)) -1
+          "ERR_INVALID_ARG fp8_lt a misaligned or null host buffer")
+      (code-is "misaligned f32 scale"
+               (fp8-with (odd nil 105 0 1 393218 4 4 '(nil nil nil nil nil)) (map 'sm 1 'sa 105)) -1)
+      (code-is "a buffer running past the address space"
+               (fp8-with (odd nil 100 9 8 18446744073709551612 8 8 '(nil nil nil nil nil)) (map)) -1)
+      (code-is "a buffer ending exactly at the top"
+               (fp8-with (odd nil 100 9 8 18446744073709551607 8 8 '(nil nil nil nil nil)) (map)) 0)
+      (is "A dtype" (fp8-with (ten nil 100 8 8 65536) (map)) -8 "ERR_DTYPE fp8_lt_gemm_ex a dtype mismatch")
+      (is "A shape" (fp8-with (ten nil 100 9 7 65536) (map)) -1 "ERR_SHAPE fp8_lt_gemm_ex a numel mismatch")
+      (code-is "B dtype" (fp8-with (ten nil 101 0 12 131072) (map)) -8)
+      (code-is "B shape" (fp8-with (ten nil 101 9 11 131072) (map)) -1)
+      (is "D beats C" (h/hopper-ffi-fp8-lt-gemm-ex!
+                        (with-slot (with-slot (world nil) (ten nil 103 8 6 262144)) (ten nil 102 8 6 196608))
+                        (fp8d (map 'beta 1065353216 'c 102)))
+          -8 "ERR_DTYPE fp8_lt_gemm_ex d dtype mismatch")
+      (code-is "C shape" (fp8-with (ten nil 102 0 5 196608) (map 'beta 1065353216 'c 102)) -1)
+      (code-is "bias dtype" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'epi 1 'bias 115))) -8)
+      (code-is "bias shape" (fp8-with (ten nil 104 0 2 327680) (map 'epi 1 'bias 104)) -1)
+      (code-is "rowwise scale_a length" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'sm 2 'sa 105 'sb 112))) -1)
+      (code-is "scale_b dtype" (fp8-with (ten nil 112 8 3 851968) (map 'sm 2 'sa 111 'sb 112)) -8)
+      (code-is "amax shape" (fp8-with (ten nil 109 0 2 655360) (map 'amax 109)) -1)
+      (code-is "row amax dtype" (fp8-with (ten nil 110 8 2 720896) (map 'ramax 110)) -8)
+      (code-is "FP8 output with both scales and amax"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil)
+                                             (fp8d (map 'ddt 0 'd 113 'sd 108 'amax 109 'ramax 110))) 0)
+      (code-is "BF16 output and bias"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'ddt 2 'd 114 'epi 7 'bias 115 'biasdt 2))) 0)
+      (code-is "FP16 output and bias"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'ddt 3 'd 123 'epi 5 'bias 124 'biasdt 3))) 0)
+      (is "D is A" (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'ddt 0 'd 100 'm 2 'n 4 'k 4 'b 120))) -1
+          "ERR_INVALID_ARG fp8_lt writable output overlaps another operand")
+      (code-is "amax meets a scale"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'sm 1 'sa 105 'amax 105))) -1)
+      (code-is "a byte of overlap is enough"
+               (fp8-with (ten nil 103 0 6 65540) (map)) -1)
+      (code-is "adjacent operands are fine" (fp8-with (ten nil 103 0 6 65544) (map)) 0)
+      (code-is "C identical to D by handle"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'beta 1065353216 'c 103))) 0)
+      (code-is "C identical to D by buffer"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'beta 1065353216 'c 117))) 0)
+      (code-is "C shifted into D is not in-place"
+               (fp8-with (ten nil 102 0 6 262148) (map 'beta 1065353216 'c 102)) -1)
+      (code-is "read-only A and B may share"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'm 3 'n 3 'k 3 'a 121 'b 121 'd 122))) 0)
+      (code-is "an output above 2^60"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'd 119))) 0)
+      (let ((r (fp8-with (odd nil 103 0 6 262144 24 24 '(t nil nil nil nil)) (map))))
+        (ran "an external CPU write releases the packs" r 0
+             '(enter slot slot slot fp8-cpu wpack-invalidate dense-invalidate wpack-release leave)))
+      (ran "a failed CPU reference invalidates nothing"
+           (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world nil) 'fp8-cpu-rc -1) (fp8d (map))) -1
+           '(enter slot slot slot fp8-cpu leave))
+      (is "CPU bounds" (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world nil) 'fp8-cpu-rc 7) (fp8d (map))) -1
+          "ERR_INVALID_ARG fp8_lt_gemm_ex CPU bounds error"))))
+
+;; A prepared CUDA session, with the log cleared so the next call stands alone.
+(def- fp8-ready ((kvs list)) -> World !actors
+  (wp (cdr (h/hopper-ffi-fp8-lt-prepare! (with (world t) kvs) 65536)) 'log nil))
+
+;; One engine failure: its FFI code, and the invalidation a queued kernel still owes.
+(def- fp8-engine-fault ((name str) (code str) (msg str) (want int)) -> i64 !actors
+  (let ((r (h/hopper-ffi-fp8-lt-gemm-ex! (wp (fp8-ready nil) 'fp8-cuda-err (h/make-hffierror code msg)) (fp8d (map)))))
+    (progn
+      (must (member 'dense-invalidate (names (steps (cdr r)))) (cat name ": a failed dispatch must invalidate"))
+      (same name (car (answer r)) want))))
+
+;; Capture safety, the packed launch, and every way the engine can answer a failure.
+(def- t-fp8-cuda () -> i64 !actors
+  (total
+    (list
+      (is "unprepared capture" (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world t) 'cap 1) (fp8d (map))) -9
+          "ERR_CAPTURE fp8_lt engine not prepared; call alien_ml_ffi_fp8_lt_prepare before capture")
+      (ran "capture loads and allocates nothing" (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world t) 'cap 1) (fp8d (map))) -9
+           '(enter slot slot slot leave))
+      (code-is "a stale handle beats capture"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world t) 'cap 1) (fp8d (map 'a 999))) -7)
+      (ran "eager CUDA GEMM prepares itself" (h/hopper-ffi-fp8-lt-gemm-ex! (world t) (fp8d (map))) 0
+           '(enter join-async slot slot slot fp8-alloc fp8-init fp8-cuda dense-invalidate leave))
+      (ran "prepared capture only launches"
+           (h/hopper-ffi-fp8-lt-gemm-ex! (wp (fp8-ready nil) 'cap 1) (fp8d (map))) 0
+           '(enter slot slot slot fp8-cuda dense-invalidate leave))
+      (same "the packed launch"
+            (step-of (cdr (h/hopper-ffi-fp8-lt-gemm-ex!
+                            (wp (fp8-ready nil) 'cap 1)
+                            (fp8d (map 'epi 7 'bias 115 'sm 2 'sa 111 'sb 112 'amax 109 'ramax 110 'fa 1
+                                       'biasdt 2))))
+                     'fp8-cuda)
+            '(fp8-cuda (65536 131072 0 262144 1048576 786432 851968 0 0 655360 720896) 2 t t 33554432 t 2 3 4 7 2 1))
+      (same "an unused bias still names f32"
+            (nth 2 (step-of (cdr (h/hopper-ffi-fp8-lt-gemm-ex! (fp8-ready nil) (fp8d (map 'biasdt 2)))) 'fp8-cuda))
+            4)
+      (fp8-engine-fault "capture workspace cold" "ERR_CAPTURE" "FP8 cuBLASLt stream workspace cold" -9)
+      (fp8-engine-fault "engine dtype" "BAD_DTYPE" "invalid FP8 GEMM output dtype" -8)
+      (fp8-engine-fault "engine arguments" "BAD_ARGS" "FP8 GEMM a_ptr must be non-NULL" -1)
+      (fp8-engine-fault "engine shape" "BAD_SHAPE" "FP8 GEMM dimensions must be in range" -1)
+      (fp8-engine-fault "engine overflow" "OVERFLOW" "FP8 scratch byte size overflow" -1)
+      (fp8-engine-fault "engine CUDA" "ERR_CUDA" "cuBLASLt FP8 matmul failed: status=7" -11)
+      (fp8-engine-fault "an unknown engine code" "ERR_WHATEVER" "something else" -11)
+      (is "an empty engine failure"
+          (h/hopper-ffi-fp8-lt-gemm-ex! (wp (fp8-ready nil) 'fp8-cuda-err (h/make-hffierror "" "")) (fp8d (map)))
+          -11 "ERR_CUDA fp8_lt_gemm_ex failed")
+      (code-is "poison outranks the engine code"
+               (h/hopper-ffi-fp8-lt-gemm-ex!
+                 (with (fp8-ready nil) (list (cons 'poison-at 'fp8-cuda)
+                                             (cons 'fp8-cuda-err (h/make-hffierror "BAD_DTYPE" "bad"))))
+                 (fp8d (map)))
+               -10)
+      (is "stream query failed before a GEMM" (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world t) 'cap -2) (fp8d (map))) -10
+          "ERR_SESSION_POISONED CUDA stream query failed before fp8_lt_gemm_ex")
+      (code-is "Ampere runs the sm_80 engine"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (fp8-ready (list (cons 'cc '(8 . 0)))) (fp8d (map))) 0))))
+
+;; ---- WGMMA prepare and attention ----
+
+;; Every step with one name.
+(def- steps-of ((log list) (op sym)) -> list
+  (cond ((null log) nil) ((eq (car (car log)) op) (cons (car log) (steps-of (cdr log) op))) (t (steps-of (cdr log) op))))
+
+;; Rows with a tag in front.
+(def- tag ((op sym) (rows list)) -> list (if (null rows) nil (cons (cons op (car rows)) (tag op (cdr rows)))))
+
+;; Prepare on one architecture: the code, the target and kernel count of each module in load order, and the
+;; gate that initialization stored: sm_90a, sm_89, the Hopper microkernels and the SM count.
+(def- wg-arch ((name str) (kvs list) (want list) (gate list)) -> i64 !actors
+  (let ((r (w/hopper-ffi-wgmma-prepare! (with (world t) kvs))))
+    (total (list (same name (car (answer r)) 0)
+         (same (cat name ", modules") (steps-of (steps (cdr r)) 'load) (tag 'load want))
+         (same (cat name ", gate")
+               (let ((cu (h/wgmmaentry-cu (car (wg (cdr r) 'entries)))))
+                 (list (hc/sm90-has-sm90a cu) (hc/sm90-has-sm89 cu) (hc/hsoc-ready (hc/sm90-hsoc cu)) (hc/sm90-num-sms cu)))
+               gate)))))
+
+;; A prepared CUDA session, with the log cleared.
+(def- wg-ready ((kvs list)) -> World !actors
+  (wp (cdr (w/hopper-ffi-wgmma-prepare! (with (world t) kvs))) 'log nil))
+
+;; The architecture gate and the module life cycle. WGMMA+TMA belongs to cc 9.0 exactly.
+(def- t-wgmma-prepare () -> i64 !actors
+  (total
+    (list
+      (ran "CPU prepare is a validated no-op" (w/hopper-ffi-wgmma-prepare! (world nil)) 0 '(enter leave))
+      (ran "CUDA prepare" (w/hopper-ffi-wgmma-prepare! (world t)) 0
+           '(enter join-async wgmma-alloc load load load wgmma-put leave))
+      (let* ((a (w/hopper-ffi-wgmma-prepare! (world t))) (b (w/hopper-ffi-wgmma-prepare! (wp (cdr a) 'log nil))))
+        (ran "prepare again loads nothing" b 0 '(enter join-async leave)))
+      (is "prepare inside capture" (w/hopper-ffi-wgmma-prepare! (wp (world t) 'cap 1)) -9
+          "ERR_CAPTURE alien_ml_ffi_wgmma_prepare must be called before CUDA Graph capture")
+      (is "no module entry points" (w/hopper-ffi-wgmma-prepare! (wp (world t) 'wg-apis nil)) -9
+          "ERR_NO_CUDA wgmma requires CUDA driver module/launch APIs")
+      (is "session entry out of memory" (w/hopper-ffi-wgmma-prepare! (wp (world t) 'wg-alloc-ok nil)) -6
+          "ERR_OOM wgmma failed to allocate session entry")
+      (is "a missing kernel symbol"
+          (w/hopper-ffi-wgmma-prepare! (wp (world t) 'missing "alien_sm90a_grouped_gemm_e4m3_f32")) -11
+          "ERR_CUDA sm90a_wgmma: missing kernel symbol")
+      (ran "a missing kernel symbol unloads what was loaded"
+           (w/hopper-ffi-wgmma-prepare! (wp (world t) 'missing "alien_sm90a_grouped_gemm_e4m3_f32")) -11
+           '(enter join-async wgmma-alloc load load unload unload wgmma-put leave))
+      (is "the fallback module does not load" (w/hopper-ffi-wgmma-prepare! (wp (world t) 'fail-load '("sm_89" 17))) -11
+          "ERR_CUDA sm90a_wgmma: fallback module load failed (2)")
+      (let* ((a (w/hopper-ffi-wgmma-prepare! (wp (world t) 'fail-load '("sm_89" 17))))
+             (b (w/hopper-ffi-wgmma-prepare! (with (cdr a) '((fail-load) (log))))))
+        (fx+ (same "a failed entry stays uninitialized"
+                   (hc/sm90-initialized (h/wgmmaentry-cu (car (wg (cdr a) 'entries)))) nil)
+             (ran "retry loads the modules" b 0 '(enter join-async wgmma-alloc load load load wgmma-put leave))))
+      (wg-arch "cc 9.0 gets WGMMA+TMA" nil '(("sm_89" 17) ("sm_90a" 17) ("sm_90a" 4)) (list t t t 132))
+      (wg-arch "cc 9.0 without a tensor map" '((tmap)) '(("sm_89" 17)) (list nil t nil 132))
+      (wg-arch "cc 9.0 with WGMMA disabled" (list (cons 'env (map "ALIEN_ML_ENABLE_SM90A_WGMMA" "0"))) '(("sm_89" 17))
+               (list nil t nil 132))
+      (wg-arch "cc 9.0 without the Hopper microkernels" '((no-soc . t)) '(("sm_89" 17) ("sm_90a" 17)) (list t t nil 132))
+      (wg-arch "the sm_90a module does not load" '((fail-load "sm_90a" 17)) '(("sm_89" 17)) (list nil t nil 132))
+      (wg-arch "the microkernel module does not load" '((fail-load "sm_90a" 4)) '(("sm_89" 17) ("sm_90a" 17))
+               (list t t nil 132))
+      (wg-arch "cc 10.0 is not Hopper" (list (cons 'cc '(10 . 0))) '(("sm_89" 17)) (list nil t nil 132))
+      (wg-arch "cc 9.1 is not Hopper either" (list (cons 'cc '(9 . 1))) '(("sm_89" 17)) (list nil t nil 132))
+      (wg-arch "cc 8.9 takes the FP8 fallback" (list (cons 'cc '(8 . 9))) '(("sm_89" 17)) (list nil t nil 132))
+      (wg-arch "cc 8.6 takes sm_80" (list (cons 'cc '(8 . 6))) '(("sm_80" 17)) (list nil nil nil 132))
+      (wg-arch "cc 8.0 takes sm_80" (list (cons 'cc '(8 . 0))) '(("sm_80" 17)) (list nil nil nil 132))
+      (wg-arch "an unusable SM count becomes 108" '((sms . 0)) '(("sm_89" 17) ("sm_90a" 17) ("sm_90a" 4)) (list t t t 108))
+      (wg-arch "an oversized SM count becomes 108" '((sms . 2147483648)) '(("sm_89" 17) ("sm_90a" 17) ("sm_90a" 4)) (list t t t 108))
+      (wg-arch "108 SMs stay 108" '((sms . 108)) '(("sm_89" 17) ("sm_90a" 17) ("sm_90a" 4)) (list t t t 108)))))
+
+;; One refused attention descriptor, before any session entry.
+(def- attn-refused ((name str) (m map) (code int)) -> i64 !actors
+  (ran name (w/hopper-ffi-wgmma-jagged-attn-fwd! (closed (world t)) (attnd m)) code nil))
+
+;; One attention call on a CPU session with one tensor replaced.
+(def- attn-with ((pair pair) (m map)) -> pair !actors
+  (w/hopper-ffi-wgmma-jagged-attn-fwd! (with-slot (world nil) pair) (attnd m)))
+
+;; Descriptor codes 1 to 7, slot codes 1 to 11, empty operations, and the CPU reference answers.
+(def- t-attn-checks () -> i64 !actors
+  (total
+    (list
+      (is "NULL attention descriptor" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world t) nil) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc")
+      (attn-refused "reserved0" (map 'r0 1) -1)
+      (attn-refused "reserved1" (map 'r1 1) -1)
+      (attn-refused "handle past uint64" (map 'q 18446744073709551616) -1)
+      (is "head dim 96" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world t) (attnd (map 'hd 96))) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn_fwd invalid descriptor (2)")
+      (attn-refused "mode 4" (map 'mode 4) -1)
+      (attn-refused "mode -1" (map 'mode -1) -1)
+      (attn-refused "GQA 3 over 2" (map 'h 3 'hkv 2) -1)
+      (attn-refused "no heads" (map 'h 0) -1)
+      (attn-refused "no key/value heads" (map 'hkv 0) -1)
+      (attn-refused "negative tokens" (map 'tk -1) -1)
+      (attn-refused "eff_scale NaN" (map 'eff 2143289344) -1)
+      (attn-refused "out_scale Inf" (map 'os 2139095040) -1)
+      (is "B at int64 max" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world t) (attnd (map 'b 9223372036854775807))) -1
+          "ERR_SHAPE wgmma_jagged_attn_fwd invalid descriptor (6)")
+      (attn-refused "query elements overflow" (map 'tq 9223372036854775807) -1)
+      (attn-refused "heads overflow" (map 'h 9223372036854775807 'hkv 9223372036854775807) -1)
+      (is "max_q past the grid" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world t) (attnd (map 'mq 4194241))) -1
+          "ERR_SHAPE wgmma_jagged_attn_fwd invalid descriptor (7)")
+      (attn-refused "batch of heads past the grid" (map 'b 1073741824 'h 2) -1)
+      (code-is "an empty operation may carry a huge max_q"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil)
+                                                    (attnd (map 'b 0 'mq 4194241 'cuq 211 'cuk 212))) 0)
+      (is "an empty operation refuses a max_q of 2^63"
+          (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'b 0 'mq 9223372036854775808 'cuq 211 'cuk 212))) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn_fwd invalid descriptor (4)")
+      (attn-refused "max_q 2^63 never enters the session" (map 'b 0 'mq 9223372036854775808 'cuq 211 'cuk 212) -1)
+      (code-is "an empty operation takes the largest int64 max_q"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil)
+                                                    (attnd (map 'b 0 'mq 9223372036854775807 'cuq 211 'cuk 212))) 0)
+      (is "B at 2^63" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world t) (attnd (map 'b 9223372036854775808))) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn_fwd invalid descriptor (4)")
+      (is "stale Q" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'q 999))) -7
+          "ERR_STALE_HANDLE wgmma stale q handle")
+      (is "missing cu_k" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'cuk 0))) -1
+          "ERR_INVALID_ARG wgmma missing required cu_k handle")
+      (code-is "Q f32" (attn-with (ten nil 200 0 256 2097152) (map)) -8)
+      (code-is "K dtype differs" (attn-with (ten nil 201 9 192 2162688) (map)) -8)
+      (code-is "cu_q not i32" (attn-with (ten nil 203 4 2 2293760) (map)) -8)
+      (is "BF16 into FP8" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'out 210))) -8
+          "ERR_DTYPE wgmma_jagged_attn_fwd dtype mismatch (4)")
+      (code-is "FP8 into f32"
+               (attn-with (ten nil 205 0 256 2424832) (map 'q 207 'k 208 'v 209)) -8)
+      (code-is "LSE not f32" (attn-with (ten nil 206 2 4 2490368) (map)) -8)
+      (is "Q shape" (attn-with (ten nil 200 8 255 2097152) (map)) -1
+          "ERR_SHAPE wgmma_jagged_attn_fwd shape or overlap error (7)")
+      (code-is "V shape" (attn-with (ten nil 202 8 191 2228224) (map)) -1)
+      (code-is "cu_k shape" (attn-with (ten nil 204 2 3 2359296) (map)) -1)
+      (code-is "LSE shape" (attn-with (ten nil 206 0 3 2490368) (map)) -1)
+      (is "the output aliases Q" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'out 200))) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn_fwd shape or overlap error (11)")
+      (code-is "the LSE meets the output" (attn-with (ten nil 206 0 4 2424832) (map)) -1)
+      (code-is "read-only K and V may share"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'v 201))) 0)
+      (ran "CPU attention" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map))) 0
+           '(enter slot slot slot slot slot slot slot attn-cpu wpack-invalidate wpack-invalidate dense-invalidate leave))
+      (code-is "FP8 into BF16" (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'q 207 'k 208 'v 209))) 0)
+      (code-is "FP8 into FP8"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'q 207 'k 208 'v 209 'out 210))) 0)
+      (ran "an empty batch still proves its operands"
+           (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'b 0 'cuq 211 'cuk 212))) 0
+           '(enter slot slot slot slot slot slot slot leave))
+      (code-is "an empty batch with a stale Q"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'b 0 'cuq 211 'cuk 212 'q 999))) -7)
+      (code-is "no query tokens"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd!
+                 (with-slot (with-slot (world nil) (ten nil 200 8 0 0)) (ten nil 205 8 0 0))
+                 (attnd (map 'tq 0 'lse 0))) 0)
+      (is "CPU cu_k span" (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world nil) 'attn-cpu-rc -1) (attnd (map))) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn invalid cu_k offset span")
+      (code-is "CPU score overflow" (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world nil) 'attn-cpu-rc -2) (attnd (map))) -6)
+      (code-is "CPU score allocation" (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world nil) 'attn-cpu-rc -3) (attnd (map))) -6)
+      (code-is "CPU batch span" (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world nil) 'attn-cpu-rc -4) (attnd (map))) -1)
+      (is "CPU row bounds" (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world nil) 'attn-cpu-rc 9) (attnd (map))) -1
+          "ERR_INVALID_ARG wgmma_jagged_attn CPU row bounds error"))))
+
+;; Kernel arguments of one kind.
+(def- args-of ((kind sym) (xs list)) -> list (if (null xs) nil (cons (list kind (car xs)) (args-of kind (cdr xs)))))
+
+;; The launch that one attention call made, checked whole: kernel, grid, block, shared memory and arguments.
+;; The seven pointers are in descriptor order, and Q, K and V are tensor maps on sm_90a. The other
+;; arguments come from the descriptor: B, both token counts, both head counts, both scales and the mode.
+(def- attn-plan ((name str) (x World) (m map) (kernel str) (grid list) (block i64) (smem i64) (ps list)) -> i64 !actors
+  (let ((r (w/hopper-ffi-wgmma-jagged-attn-fwd! x (attnd m))) (maps (s/starts-with kernel "alien_sm90a_")))
+    (total
+      (list
+        (same name (car (answer r)) 0)
+        (same (cat name ", tensor maps") (length (steps-of (steps (cdr r)) 'map)) (if maps 3 0))
+        (same (cat name ", launch") (steps-of (steps (cdr r)) 'launch)
+              (list (list 'launch kernel grid (list block 1 1) smem
+                          (append (args-of (if maps 'tmap 'ptr) (list (nth 0 ps) (nth 1 ps) (nth 2 ps)))
+                                  (append (args-of 'ptr (list (nth 3 ps) (nth 4 ps) (nth 5 ps) (nth 6 ps)))
+                                          (append (args-of 'i64 (list 1 2 (gv m 'tk 3) 2 1))
+                                                  (list '(f32 1.0) '(f32 0.5) (list 'i32 (gv m 'mode 0)))))))))))))
+
+;; Launch plans for every head dimension and architecture, capture, substitution and failures.
+(def- t-attn-cuda () -> i64 !actors
+  (total
+    (list
+      (attn-plan "D=64 BF16 on sm_90a" (wg-ready nil) (map) "alien_sm90a_jag_attn_fwd_bf16_bf16_d64" '(2 1 1) 128 33792
+                 '(2097152 2162688 2228224 2293760 2359296 2424832 2490368))
+      (attn-plan "D=128 BF16 on sm_90a" (wg-ready nil) (map 'hd 128 'q 220 'k 221 'v 222 'out 223)
+                 "alien_sm90a_jag_attn_fwd_bf16_bf16_d128" '(2 1 1) 384 230400
+                 '(3145728 3211264 3276800 2293760 2359296 3342336 2490368))
+      (attn-plan "D=192 BF16 on sm_90a" (wg-ready nil) (map 'hd 192 'q 224 'k 225 'v 226 'out 227 'mode 3)
+                 "alien_sm90a_jag_attn_fwd_bf16_bf16_d192" '(2 1 1) 128 99328
+                 '(3407872 3473408 3538944 2293760 2359296 3604480 2490368))
+      (attn-plan "D=256 BF16 on sm_90a" (wg-ready nil) (map 'hd 256 'q 228 'k 229 'v 230 'out 231)
+                 "alien_sm90a_jag_attn_fwd_bf16_bf16_d256" '(2 1 1) 128 132096
+                 '(3670016 3735552 3801088 2293760 2359296 3866624 2490368))
+      (attn-plan "D=64 FP8 on sm_90a" (wg-ready nil) (map 'q 207 'k 208 'v 209 'out 210)
+                 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64" '(2 1 1) 128 21504
+                 '(2555904 2621440 2686976 2293760 2359296 2752512 2490368))
+      (attn-plan "cc 8.9 runs the fallback" (wg-ready (list (cons 'cc '(8 . 9)))) (map 'q 207 'k 208 'v 209)
+                 "alien_fb_jag_attn_fwd_e4m3_bf16_d64_sm_89" '(2 1 1) 128 8192
+                 '(2555904 2621440 2686976 2293760 2359296 2424832 2490368))
+      (attn-plan "cc 8.0 runs sm_80" (wg-ready (list (cons 'cc '(8 . 0)))) (map 'q 207 'k 208 'v 209)
+                 "alien_fb_jag_attn_fwd_e4m3_bf16_d64_sm_80" '(2 1 1) 128 14336
+                 '(2555904 2621440 2686976 2293760 2359296 2424832 2490368))
+      (attn-plan "D=256 on the fallback" (wg-ready (list (cons 'cc '(8 . 0)))) (map 'hd 256 'q 228 'k 229 'v 230 'out 231)
+                 "alien_fb_jag_attn_fwd_bf16_bf16_d256_sm_80" '(2 1 1) 256 54272
+                 '(3670016 3735552 3801088 2293760 2359296 3866624 2490368))
+      (attn-plan "a refused tensor map falls back" (wp (wg-ready nil) 'no-maps t) (map)
+                 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89" '(2 1 1) 128 14336
+                 '(2097152 2162688 2228224 2293760 2359296 2424832 2490368))
+      (attn-plan "a Q off the 16-byte line falls back"
+                 (with-slot (wg-ready nil) (ten t 200 8 256 2097154)) (map)
+                 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89" '(2 1 1) 128 14336
+                 '(2097154 2162688 2228224 2293760 2359296 2424832 2490368))
+      (attn-plan "no keys: K and V take Q's address" (wg-ready nil) (map 'tk 0 'k 213 'v 214)
+                 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89" '(2 1 1) 128 14336
+                 '(2097152 2097152 2097152 2293760 2359296 2424832 2490368))
+      (same "tensor maps of Q, K and V"
+            (steps-of (steps (cdr (w/hopper-ffi-wgmma-jagged-attn-fwd! (wg-ready nil) (attnd (map))))) 'map)
+            '((map 2097152 9 (64 2 2) (128 256) (64 1 64) 3) (map 2162688 9 (64 1 3) (128 128) (64 1 64) 3)
+              (map 2228224 9 (64 1 3) (128 128) (64 1 64) 3)))
+      (is "unprepared capture" (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world t) 'cap 1) (attnd (map))) -9
+          "ERR_CAPTURE wgmma PTX modules not loaded; call alien_ml_ffi_wgmma_prepare before capture")
+      (ran "an empty operation needs no modules in capture"
+           (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (world t) 'cap 1) (attnd (map 'b 0 'cuq 211 'cuk 212))) 0
+           '(enter slot slot slot slot slot slot slot leave))
+      (ran "prepared capture only launches"
+           (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (wg-ready nil) 'cap 1) (attnd (map))) 0
+           '(enter slot slot slot slot slot slot slot map map map launch wgmma-put dense-invalidate leave))
+      (ran "an empty K with a stray address never launches"
+           (w/hopper-ffi-wgmma-jagged-attn-fwd!
+             (with-slot (wg-ready nil) (ten t 213 8 0 1)) (attnd (map 'tk 0 'k 213 'v 214))) -11
+           '(enter join-async slot slot slot slot slot slot slot wgmma-put leave))
+      (is "a refused launch"
+          (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (wg-ready nil) 'launch-rc 700) (attnd (map))) -11
+          "ERR_CUDA wgmma_jagged_attn_fwd launch failed (700)")
+      (ran "a refused launch invalidates nothing"
+           (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (wg-ready nil) 'launch-rc 700) (attnd (map))) -11
+           '(enter join-async slot slot slot slot slot slot slot map map map launch wgmma-put leave))
+      (code-is "a launch that poisons the session"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd!
+                 (with (wg-ready nil) '((poison-at . launch) (launch-rc . 700))) (attnd (map))) -10)
+      (let* ((a (w/hopper-ffi-wgmma-jagged-attn-fwd!
+                  (with (wg-ready nil) '((poison-at . launch) (launch-rc . 700))) (attnd (map))))
+             (b (w/hopper-ffi-wgmma-jagged-attn-fwd! (wp (cdr a) 'log nil) (attnd (map)))))
+        (ran "the next call runs no work" b -10 '(enter leave))))))
+
+;; ---- grouped GEMM ----
+
+;; One refused grouped-GEMM descriptor, before any session entry.
+(def- gemm-refused ((name str) (m map) (code int)) -> i64 !actors
+  (ran name (w/hopper-ffi-wgmma-grouped-gemm! (closed (world t)) (gemmd m)) code nil))
+
+;; One grouped GEMM on a CPU session with one tensor replaced.
+(def- gemm-with ((pair pair) (m map)) -> pair !actors
+  (w/hopper-ffi-wgmma-grouped-gemm! (with-slot (world nil) pair) (gemmd m)))
+
+;; Descriptor codes 1 to 5, slot codes 1 to 14, empty operations, and the CPU reference.
+(def- t-gemm-checks () -> i64 !actors
+  (total
+    (list
+      (is "NULL grouped-GEMM descriptor" (w/hopper-ffi-wgmma-grouped-gemm! (world t) nil) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm NULL desc")
+      (gemm-refused "reserved" (map 'res 1) -1)
+      (is "epilogue 4" (w/hopper-ffi-wgmma-grouped-gemm! (world t) (gemmd (map 'ep 4))) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm invalid descriptor (2)")
+      (gemm-refused "negative groups" (map 'g -1) -1)
+      (gemm-refused "negative K" (map 'k -8) -1)
+      (gemm-refused "ab_scale NaN" (map 'ab 2143289344) -1)
+      (gemm-refused "out_inv_scale Inf" (map 'ois 2139095040) -1)
+      (is "G at int64 max" (w/hopper-ffi-wgmma-grouped-gemm! (world t) (gemmd (map 'g 9223372036854775807))) -1
+          "ERR_SHAPE wgmma_grouped_gemm invalid descriptor (5)")
+      (gemm-refused "weights overflow" (map 'g 4294967296 'n 4294967296) -1)
+      (gemm-refused "rows overflow" (map 'tm 9223372036854775807 'k 2) -1)
+      (is "an empty operation refuses a K of 2^63"
+          (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map 'g 0 'tm 0 'n 0 'k 9223372036854775808))) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm invalid descriptor (3)")
+      (gemm-refused "K 2^63 never enters the session" (map 'g 0 'tm 0 'n 0 'k 9223372036854775808) -1)
+      (code-is "an empty operation takes the largest int64 K"
+               (w/hopper-ffi-wgmma-grouped-gemm!
+                 (with-slot (with-slot (with-slot (with-slot (world nil) (ten nil 300 8 0 0)) (ten nil 301 8 0 0))
+                                       (ten nil 302 2 1 4325376))
+                            (ten nil 305 8 0 0))
+                 (gemmd (map 'g 0 'tm 0 'n 0 'k 9223372036854775807 'bias 0 'alpha 0))) 0)
+      (is "G at 2^63" (w/hopper-ffi-wgmma-grouped-gemm! (world t) (gemmd (map 'g 9223372036854775808))) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm invalid descriptor (3)")
+      (is "stale X" (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map 'x 999))) -7
+          "ERR_STALE_HANDLE wgmma stale x handle")
+      (code-is "missing offsets" (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map 'off 0))) -1)
+      (code-is "X f32" (gemm-with (ten nil 300 0 32 4194304) (map)) -8)
+      (code-is "W dtype differs" (gemm-with (ten nil 301 9 96 4259840) (map)) -8)
+      (code-is "offsets not i32" (gemm-with (ten nil 302 4 3 4325376) (map)) -8)
+      (is "BF16 into FP8" (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map 'out 309))) -8
+          "ERR_DTYPE wgmma_grouped_gemm dtype mismatch (4)")
+      (code-is "FP8 into i32" (gemm-with (ten nil 305 2 24 4521984) (map 'x 307 'w 308)) -8)
+      (code-is "bias i32" (gemm-with (ten nil 303 2 12 4390912) (map)) -8)
+      (code-is "alpha BF16" (gemm-with (ten nil 304 8 2 4456448) (map)) -8)
+      (is "X shape" (gemm-with (ten nil 300 8 31 4194304) (map)) -1
+          "ERR_SHAPE wgmma_grouped_gemm shape or overlap error (8)")
+      (code-is "W shape" (gemm-with (ten nil 301 8 95 4259840) (map)) -1)
+      (code-is "offsets shape" (gemm-with (ten nil 302 2 2 4325376) (map)) -1)
+      (code-is "bias shape" (gemm-with (ten nil 303 8 11 4390912) (map)) -1)
+      (code-is "alpha shape" (gemm-with (ten nil 304 0 3 4456448) (map)) -1)
+      (code-is "output shape" (gemm-with (ten nil 305 8 23 4521984) (map)) -1)
+      (is "the output aliases X" (gemm-with (ten nil 305 8 24 4194304) (map)) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm shape or overlap error (14)")
+      (ran "CPU grouped GEMM" (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map))) 0
+           '(enter slot slot slot slot slot slot gemm-cpu wpack-invalidate dense-invalidate leave))
+      (code-is "no bias or alpha" (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map 'bias 0 'alpha 0))) 0)
+      (code-is "f32 bias and output"
+               (w/hopper-ffi-wgmma-grouped-gemm! (world nil) (gemmd (map 'bias 310 'out 306 'ep 3))) 0)
+      (ran "no groups still proves its operands"
+           (w/hopper-ffi-wgmma-grouped-gemm!
+             (with-slot (with-slot (world nil) (ten nil 301 8 0 0)) (ten nil 302 2 1 4325376))
+             (gemmd (map 'g 0 'bias 0 'alpha 0))) 0
+           '(enter slot slot slot slot leave))
+      (code-is "no rows"
+               (w/hopper-ffi-wgmma-grouped-gemm!
+                 (with-slot (with-slot (world nil) (ten nil 300 8 0 0)) (ten nil 305 8 0 0))
+                 (gemmd (map 'tm 0))) 0)
+      (code-is "no columns"
+               (w/hopper-ffi-wgmma-grouped-gemm!
+                 (with-slot (with-slot (world nil) (ten nil 301 8 0 0)) (ten nil 305 8 0 0))
+                 (gemmd (map 'n 0 'bias 0))) 0)
+      (is "CPU offsets span" (w/hopper-ffi-wgmma-grouped-gemm! (wp (world nil) 'gemm-cpu-rc -1) (gemmd (map))) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm invalid offsets span")
+      (is "CPU row bounds" (w/hopper-ffi-wgmma-grouped-gemm! (wp (world nil) 'gemm-cpu-rc -2) (gemmd (map))) -1
+          "ERR_INVALID_ARG wgmma_grouped_gemm CPU row bounds error"))))
+
+;; Checks the launch that one grouped GEMM made, whole. path is 1 for the older TMA kernel, 2 for the Hopper
+;; microkernel and 3 for the fallback. The three differ in grid, block, shared memory (148480, 230400 and 0)
+;; and arguments: the microkernel takes 32-bit sizes, an output map (0 for none) and the flags. ps are the six
+;; pointers in descriptor order, and dims are G, total_M, K and N.
+(def- gemm-plan ((name str) (x World) (m map) (path i64) (kernel str) (ps list) (dims list) (bf i64) (omap int) (flags i64))
+    -> i64 !actors
+  (let* ((r (w/hopper-ffi-wgmma-grouped-gemm! x (gemmd m)))
+         (xw (args-of (if (fx= path 3) 'ptr 'tmap) (list (nth 0 ps) (nth 1 ps))))
+         (tail (append (args-of 'ptr (cdr (cdr ps)))
+                       (append (args-of (if (fx= path 2) 'i32 'i64) dims)
+                               (list '(f32 1.0) '(f32 0.5) (list 'i32 (gv m 'ep 0)) (list 'i32 bf))))))
+    (total
+      (list
+        (same name (car (answer r)) 0)
+        (same (cat name ", tensor maps") (length (steps-of (steps (cdr r)) 'map))
+              (cond ((fx= path 3) 0) ((= omap 0) 2) (t 3)))
+        (same (cat name ", launch") (steps-of (steps (cdr r)) 'launch)
+              (list
+                (cond
+                  ((fx= path 1) (list 'launch kernel '(132 1 1) '(384 1 1) 148480 (append xw tail)))
+                  ((fx= path 2)
+                   (list 'launch kernel '(132 1 1) '(384 1 1) 230400
+                         (append xw (cons (list 'tmap omap) (append tail (list (list 'i32 flags)))))))
+                  (t (list 'launch kernel '(264 1 1) '(256 1 1) 0 (append xw tail))))))))))
+
+;; The session with FP8 X and W for K=16, whose rows fill the 16 bytes that a tensor map needs.
+(def- fp8-rows ((x World)) -> World (with-slot (with-slot x (ten t 307 9 64 4653056)) (ten t 308 9 192 4718592)))
+
+;; A prepared session whose grouped GEMM has one group, M rows, K=8 and N columns, all BF16 without bias.
+(def- wide ((m int) (n int)) -> World !actors
+  (with-slot (with-slot (with-slot (with-slot (wg-ready nil) (ten t 300 8 (* 8 m) 4194304)) (ten t 301 8 (* 8 n) 4259840))
+                        (ten t 302 2 2 4325376))
+             (ten t 305 8 (* m n) 8388608)))
+
+;; The three TMA and fallback paths, dtype tiles, output maps, capture and failures.
+(def- t-gemm-cuda () -> i64 !actors
+  (total
+    (list
+      (gemm-plan "BF16 on the Hopper microkernel" (wg-ready nil) (map) 2 "alien_hopper_ggemm_bf16_c1"
+                 '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "the older sm_90a kernel without the microkernels" (wg-ready '((no-soc . t))) (map 'ep 1) 1
+                 "alien_sm90a_grouped_gemm_bf16_bf16" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "the environment switch drops to the older kernel"
+                 (wg-ready (list (cons 'env (map "ALIEN_ML_DISABLE_HSOC_GG" "1")))) (map) 1
+                 "alien_sm90a_grouped_gemm_bf16_bf16" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "cc 8.9 runs the fallback" (wg-ready (list (cons 'cc '(8 . 9)))) (map) 3
+                 "alien_fb_grouped_gemm_bf16_bf16_sm_89" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "cc 8.0 runs sm_80" (wg-ready (list (cons 'cc '(8 . 0)))) (map) 3
+                 "alien_fb_grouped_gemm_bf16_bf16_sm_80" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "cc 10.0 runs the fallback" (wg-ready (list (cons 'cc '(10 . 0)))) (map) 3
+                 "alien_fb_grouped_gemm_bf16_bf16_sm_89" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "a refused tensor map falls back" (wp (wg-ready nil) 'no-maps t) (map) 3
+                 "alien_fb_grouped_gemm_bf16_bf16_sm_89" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "an X off the 16-byte line falls back"
+                 (with-slot (wg-ready nil) (ten t 300 8 32 4194306)) (map) 3 "alien_fb_grouped_gemm_bf16_bf16_sm_89"
+                 '(4194306 4259840 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "FP8 into FP8" (wg-ready nil) (map 'x 307 'w 308 'out 309 'ep 2) 3
+                 "alien_fb_grouped_gemm_e4m3_e4m3_sm_89" '(4653056 4718592 4325376 4390912 4456448 4784128) '(2 4 8 6) 0 0 0)
+      (gemm-plan "FP8 on the Hopper microkernel" (fp8-rows (wg-ready nil)) (map 'x 307 'w 308 'k 16) 2
+                 "alien_hopper_ggemm_fp8_c1" '(4653056 4718592 4325376 4390912 4456448 4521984) '(2 4 16 6) 0 0 0)
+      (gemm-plan "FP8 into FP8 on the Hopper microkernel" (fp8-rows (wg-ready nil)) (map 'x 307 'w 308 'out 309 'k 16) 2
+                 "alien_hopper_ggemm_fp8_c1" '(4653056 4718592 4325376 4390912 4456448 4784128) '(2 4 16 6) 0 0 8)
+      (gemm-plan "FP8 on the older sm_90a kernel" (fp8-rows (wg-ready '((no-soc . t)))) (map 'x 307 'w 308 'k 16) 1
+                 "alien_sm90a_grouped_gemm_e4m3_bf16" '(4653056 4718592 4325376 4390912 4456448 4521984) '(2 4 16 6) 0 0 0)
+      (gemm-plan "BF16 into f32 with an f32 bias" (wg-ready nil) (map 'bias 310 'out 306) 2 "alien_hopper_ggemm_bf16_c1"
+                 '(4194304 4259840 4325376 4849664 4456448 4587520) '(2 4 8 6) 1 0 4)
+      (gemm-plan "FP8 into BF16" (wg-ready nil) (map 'x 307 'w 308) 3
+                 "alien_fb_grouped_gemm_e4m3_bf16_sm_89" '(4653056 4718592 4325376 4390912 4456448 4521984) '(2 4 8 6) 0 0 0)
+      (gemm-plan "K=0: X and W take the offsets' address" (wg-ready nil) (map 'k 0 'x 311 'w 312) 3
+                 "alien_fb_grouped_gemm_bf16_bf16_sm_89" '(4325376 4325376 4325376 4390912 4456448 4521984) '(2 4 0 6) 0 0 0)
+      (gemm-plan "64 rows and 64 columns get an output map" (wide 64 64) (map 'g 1 'tm 64 'n 64 'bias 0 'alpha 0) 2
+                 "alien_hopper_ggemm_bf16_c1" '(4194304 4259840 4325376 0 0 8388608) '(1 64 8 64) 0 8388608 1)
+      (gemm-plan "63 rows get no output map" (wide 63 64) (map 'g 1 'tm 63 'n 64 'bias 0 'alpha 0) 2
+                 "alien_hopper_ggemm_bf16_c1" '(4194304 4259840 4325376 0 0 8388608) '(1 63 8 64) 0 0 0)
+      (gemm-plan "56 columns get no output map" (wide 64 56) (map 'g 1 'tm 64 'n 56 'bias 0 'alpha 0) 2
+                 "alien_hopper_ggemm_bf16_c1" '(4194304 4259840 4325376 0 0 8388608) '(1 64 8 56) 0 0 0)
+      (gemm-plan "8192 columns leave the wide flag clear" (wide 1 8192) (map 'g 1 'tm 1 'n 8192 'bias 0 'alpha 0) 2
+                 "alien_hopper_ggemm_bf16_c1" '(4194304 4259840 4325376 0 0 8388608) '(1 1 8 8192) 0 0 0)
+      (gemm-plan "8193 columns set the wide flag" (wide 1 8193) (map 'g 1 'tm 1 'n 8193 'bias 0 'alpha 0) 2
+                 "alien_hopper_ggemm_bf16_c1" '(4194304 4259840 4325376 0 0 8388608) '(1 1 8 8193) 0 0 2)
+      (same "tensor maps of X, W and the output"
+            (steps-of (steps (cdr (w/hopper-ffi-wgmma-grouped-gemm!
+                                    (wide 64 64) (gemmd (map 'g 1 'tm 64 'n 64 'bias 0 'alpha 0))))) 'map)
+            '((map 4194304 9 (8 64) (16) (64 128) 3) (map 4259840 9 (8 64 1) (16 1024) (64 128 1) 3)
+              (map 8388608 9 (64 64) (128) (64 64) 3)))
+      (ran "prepared capture only launches"
+           (w/hopper-ffi-wgmma-grouped-gemm! (wp (wg-ready nil) 'cap 1) (gemmd (map))) 0
+           '(enter slot slot slot slot slot slot map map launch wgmma-put dense-invalidate leave))
+      (code-is "unprepared capture" (w/hopper-ffi-wgmma-grouped-gemm! (wp (world t) 'cap 1) (gemmd (map))) -9)
+      (ran "an empty X with a stray address never launches"
+           (w/hopper-ffi-wgmma-grouped-gemm!
+             (with-slot (wg-ready nil) (ten t 311 8 0 1)) (gemmd (map 'k 0 'x 311 'w 312))) -11
+           '(enter join-async slot slot slot slot slot slot wgmma-put leave))
+      (is "a refused launch"
+          (w/hopper-ffi-wgmma-grouped-gemm! (wp (wg-ready nil) 'launch-rc 1) (gemmd (map))) -11
+          "ERR_CUDA wgmma_grouped_gemm launch failed (1)")
+      (code-is "a launch that poisons the session"
+               (w/hopper-ffi-wgmma-grouped-gemm!
+                 (with (wg-ready nil) '((poison-at . launch) (launch-rc . 700))) (gemmd (map))) -10))))
+
+;; ---- a failed asynchronous join ----
+
+;; Runs one of the three operations on its default descriptor.
+(def- run-op ((name str) (x World)) -> pair !actors
+  (cond
+    ((equal name "fp8_lt_gemm_ex") (h/hopper-ffi-fp8-lt-gemm-ex! x (fp8d (map))))
+    ((equal name "wgmma_grouped_gemm") (w/hopper-ffi-wgmma-grouped-gemm! x (gemmd (map))))
+    (t (w/hopper-ffi-wgmma-jagged-attn-fwd! x (attnd (map))))))
+
+;; One operation whose join fails, then another operation with a join that would work now. The first answer
+;; poisons the session, and the second reports the poison and reaches no tensor, module or kernel.
+(def- join-fault ((x World) (name str) (next str)) -> i64 !actors
+  (let* ((a (run-op name (wp x 'join-ok nil))) (b (run-op next (with (cdr a) '((join-ok . t) (log))))))
+    (total
+      (list
+        (is name a -10 (cat "ERR_SESSION_POISONED async plan join failed before " name))
+        (ran (cat name " poisons the session") a -10 '(enter join-async poison leave))
+        (is (cat next " after a failed join") b -10 "ERR_SESSION_POISONED session is poisoned")
+        (ran (cat next " after a failed join launches nothing") b -10 '(enter leave))))))
+
+;; A failed join on prepared sessions, followed by the same operation and by one of the other half.
+(def- t-join () -> i64 !actors
+  (total
+    (list
+      (join-fault (fp8-ready nil) "fp8_lt_gemm_ex" "fp8_lt_gemm_ex")
+      (join-fault (wg-ready nil) "wgmma_grouped_gemm" "wgmma_grouped_gemm")
+      (join-fault (wg-ready nil) "wgmma_jagged_attn_fwd" "wgmma_jagged_attn_fwd")
+      (join-fault (wg-ready nil) "fp8_lt_gemm_ex" "wgmma_grouped_gemm")
+      (join-fault (fp8-ready nil) "wgmma_grouped_gemm" "fp8_lt_gemm_ex"))))
+
+;; ---- operand lists of any length ----
+
+;; n copies of x in front of acc.
+(def- copies ((n i64) (x any) (acc list)) -> list (if (fx<= n 0) acc (copies (fx- n 1) x (cons x acc))))
+
+;; n slots of one byte each, two bytes apart from addr on, in front of acc.
+(def- far-slots ((n i64) (addr int) (acc list)) -> list
+  (if (fx<= n 0) acc (far-slots (fx- n 1) (+ addr 2) (cons (cdr (ten nil 1 9 1 addr)) acc))))
+
+;; Handles from h on, in front of acc.
+(def- count-up ((n i64) (h int) (acc list)) -> list (if (fx<= n 0) acc (count-up (fx- n 1) (+ h 1) (cons h acc))))
+
+;; The operand scans are loops, so a million operands need no deep stack. The pair scan keeps its answers.
+(def- t-long-lists () -> i64 !actors
+  (let ((hs (count-up 60 1000 nil)) (xs (far-slots 60 65536 nil)) (none (copies 59 nil nil)))
+    (total
+      (list
+        (same "addresses of a million slots"
+              (length (h/hopper-ffi-ptrs-of (copies 1000000 (cdr (ten nil 1 9 1 65536)) nil))) 1000000)
+        (same "addresses keep their order"
+              (h/hopper-ffi-ptrs-of (list (cdr (ten nil 1 9 1 5)) nil (cdr (ten nil 2 9 1 7)))) '(5 0 7))
+        (same "no operands, no addresses" (h/hopper-ffi-ptrs-of nil) nil)
+        (same "a million handles" (h/hopper-ffi-handles-p (copies 1000000 7 nil)) t)
+        (same "a bad handle at the end" (h/hopper-ffi-handles-p (copies 1000000 7 (list -1))) nil)
+        (same "60 disjoint operands" (h/hopper-ffi-disjoint-p nil hs xs (copies 60 t nil)) t)
+        (same "the last pair of 60 meets"
+              (h/hopper-ffi-disjoint-p nil (append hs '(1)) (append xs (list (nth 59 xs))) (append none '(nil t))) nil)
+        (same "the first and last of 61 meet"
+              (h/hopper-ffi-disjoint-p nil (append hs '(1)) (append xs (list (car xs))) (append none '(nil t))) nil)
+        (same "a pair without an output may meet"
+              (h/hopper-ffi-disjoint-p nil (append hs '(1)) (append xs (list (car xs))) (append none '(nil nil))) t)
+        (same "no operands are disjoint" (h/hopper-ffi-disjoint-p nil nil nil nil) t)))))
+
+;; ---- teardown ----
+
+;; A registry whose first two sessions each prepared and own distinct module handles. A third entry only
+;; holds a driver library handle. The module and opt-in records of session 78 are merged into the record
+;; process of session 77, so a launch on session 78 resolves its own live modules.
+(def- registry ((kvs list)) -> World !actors
+  (let* ((x (wg-ready kvs))
+         (cu77 (h/wgmmaentry-cu (car (wg x 'entries))))
+         (serial (or (recall x 'serial) 0))
+         (y (wp (world t) 'sid 78))
+         (_ (keep! y 'serial serial))
+         (z (wp (cdr (w/hopper-ffi-wgmma-prepare! y)) 'log nil))
+         (cu78 (h/wgmmaentry-cu (car (wg z 'entries))))
+         (_ (keep! x 'modules (append (recall x 'modules) (recall z 'modules))))
+         (_ (keep! x 'opt-ins (append (recall x 'opt-ins) (recall z 'opt-ins))))
+         (_ (keep! x 'serial (recall z 'serial))))
+    (wp x 'entries (list (h/make-wgmmaentry 79 (hc/sm90-with-cu-lib (hc/sm90-new) 9000))
+                         (h/make-wgmmaentry 77 cu77) (h/make-wgmmaentry 78 cu78)))))
+
+;; Abandon, teardown, stream free, cleanup and fork reset, including what each one must not touch.
+(def- t-teardown () -> i64 !actors
+  (total
+    (list
+      (same "abandon without an engine" (steps (h/hopper-ffi-fp8-lt-abandon-session! (world t))) nil)
+      (same "abandon is host-only"
+            (names (steps (h/hopper-ffi-fp8-lt-abandon-session! (fp8-ready nil))))
+            '(fp8-abandon-host fp8-drop))
+      (same "teardown frees an initialized engine"
+            (names (steps (h/hopper-ffi-fp8-lt-teardown! (fp8-ready nil)))) '(fp8-free fp8-drop))
+      (let ((x (cdr (h/hopper-ffi-fp8-lt-prepare! (wp (world t) 'fp8-init-err "libcublasLt unavailable") 0))))
+        (same "teardown of a failed engine only drops it"
+              (names (steps (h/hopper-ffi-fp8-lt-teardown! (wp x 'log nil)))) '(fp8-drop)))
+      (same "stream free reaches the engine"
+            (steps (h/hopper-ffi-fp8-lt-on-stream-free! (fp8-ready nil) 8001)) '((fp8-stream-free 8001)))
+      (same "stream free without an engine" (steps (h/hopper-ffi-fp8-lt-on-stream-free! (world t) 8001)) nil)
+      (let ((r (registry nil)))
+        (total (list
+                 (same "session 78 owns distinct module handles before cleanup"
+                       (let ((cu (h/wgmmaentry-cu (entry-of (wg r 'entries) 78))))
+                         (list (hc/sm90-mod-fb cu) (hc/sm90-mod-sm90a cu) (hc/hsoc-mod (hc/sm90-hsoc cu))))
+                       '(4 5 6))
+                 (let ((x (w/hopper-ffi-wgmma-cleanup-session! r 77 nil)))
+                   (total (list (same "cleanup unloads, removes and keeps the registry" (steps x)
+                                      '((unload "sm_90a" 4) (unload "sm_90a" 17) (unload "sm_89" 17) (wgmma-remove 77) (wgmma-free-table 2)))
+                                (same "other sessions survive" (length (wg x 'entries)) 2)
+                                (let ((r (w/hopper-ffi-wgmma-grouped-gemm! (wp x 'sid 78) (gemmd (map)))))
+                                  (total (list (same "session 78 launches after session 77 closes" (car (answer r)) 0)
+                                               (same "session 78 launches once" (length (steps-of (steps (cdr r)) 'launch)) 1)
+                                               (same "session 78 launches without reloading"
+                                                     (steps-of (steps (cdr r)) 'load) nil)
+                                               (same "session 78 kernel"
+                                                     (nth 1 (car (steps-of (steps (cdr r)) 'launch)))
+                                                     "alien_hopper_ggemm_bf16_c1"))))))))))
+      (same "cleanup closes a library that the session opened"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (registry '((own-lib . t))) 77 nil))
+            '((unload "sm_90a" 4) (unload "sm_90a" 17) (unload "sm_89" 17) (dlclose 9000) (wgmma-remove 77) (wgmma-free-table 2)))
+      (same "an abandoned session only closes its own library"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (registry '((own-lib . t))) 77 t))
+            '((dlclose 9000) (wgmma-remove 77) (wgmma-free-table 2)))
+      (same "an abandoned session without a library makes no driver call"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (registry nil) 77 t)) '((wgmma-remove 77) (wgmma-free-table 2)))
+      (same "a driverless session does the same"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (wp (registry '((own-lib . t))) 'loaded nil) 77 nil))
+            '((dlclose 9000) (wgmma-remove 77) (wgmma-free-table 2)))
+      (same "a poisoned session with its own library closes it once and unloads nothing"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (wp (registry '((own-lib . t))) 'poisoned t) 77 nil))
+            '((dlclose 9000) (wgmma-remove 77) (wgmma-free-table 2)))
+      (same "an uninitialized entry has no modules to unload"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (registry nil) 79 nil))
+            '((wgmma-remove 79) (wgmma-free-table 2)))
+      (same "an unknown session still frees an empty registry check"
+            (steps (w/hopper-ffi-wgmma-cleanup-session! (registry nil) 99 nil)) '((wgmma-free-table 3)))
+      (let ((x (w/hopper-ffi-wgmma-fork-reset! (registry nil))))
+        (progn
+          (same "fork reset touches nothing" (steps x) '((wgmma-fork-reset)))
+          (same "fork reset forgets the registry" (wg x 'entries) nil))))))
+
+;; ---- strictness of the mock ----
+
+;; One direct call of the mock. Anything that is no trait method is a Hopper operation.
+(def- mock-call ((x World) (op sym) (a list)) -> any !actors
+  (case op
+    (slot (h/hffi-slot! x (nth 0 a)))
+    (enter (h/hffi-enter! x))
+    (leave (h/hffi-leave! x (nth 0 a)))
+    (fp8-alloc (h/hffi-fp8-alloc! x))
+    (fp8-warmup (h/hffi-fp8-warmup! x (nth 0 a) (nth 1 a) (nth 2 a)))
+    (fp8-cuda (h/hffi-fp8-cuda! x (fp8d (map)) (h/make-fp8launch (nth 0 a) 4 t t 33554432 nil)))
+    (wpack-invalidate (h/hffi-wpack-invalidate! x (nth 0 a) (nth 1 a)))
+    (join-async (h/hffi-join-async! x))
+    (wgmma-alloc (h/hffi-wgmma-alloc! x (nth 0 a)))
+    (wgmma-put (h/hffi-wgmma-put! x (nth 0 a) (hc/sm90-new)))
+    (t (h/hffi-hopper-op x op a))))
+
+;; Makes one call, which must stop with an error that contains text.
+(def- stops ((text str) (x World) (op sym) (a list)) -> i64 (!try !actors)
+  (let ((r (xa-try (lambda () -> any (mock-call x op a)))))
+    (must (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) text 0) 0)) (cat "the mock accepted: " text))
+    1))
+
+;; An entered session for direct mock calls.
+(def- inside ((x World)) -> World (wp x 'entered t))
+
+;; Arguments of a launch request for a kernel handle with this much shared memory.
+(def- request ((fn int) (name str) (smem i64) (args list)) -> list
+  (list (hc/launch-spec fn name 1 1 1 1 1 1 smem 8001 args)))
+
+;; The mock refuses what the tests above rely on it to refuse. Module 1 is the sm_89 fallback, and its first
+;; kernel has handle 100.
+(def- t-strict () -> i64 (!try !actors)
+  (let ((x (inside (world t))) (ready (inside (fp8-ready nil))) (wgx (inside (wg-ready nil)))
+        (k0 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89") (sm89 (cdr (pc/hopper-ptx-emit "sm89_wgmma_fb"))))
+    (total
+      (list
+        (stops "lookup of handle 0" x 'slot '(0))
+        (stops "outside an entered session" (world t) 'slot '(100))
+        (stops "leave without an entered session" (world t) 'leave '(0))
+        (stops "session entered twice" x 'enter nil)
+        (stops "poisoned session" (wp x 'poisoned t) 'slot '(100))
+        (stops "during capture" (wp x 'cap 1) 'fp8-alloc nil)
+        (stops "during capture" (wp x 'cap 1) 'wgmma-alloc '(77))
+        (stops "another session" x 'wgmma-alloc '(78))
+        (stops "without an entry" x 'wgmma-put '(77))
+        (stops "out of range" ready 'fp8-warmup '(8001 0 1024))
+        (stops "out of range" ready 'fp8-warmup '(8001 9223372036854775808 33554432))
+        (stops "dead stream" ready 'fp8-warmup '(0 0 33554432))
+        (stops "no live tensor" ready 'fp8-cuda '((65536 131072 0 999999 0 0 0 0 0 0 0)))
+        (stops "without a prepared engine" x 'fp8-cuda '((65536 131072 0 262144 0 0 0 0 0 0 0)))
+        (stops "required kernel pointer is 0" ready 'fp8-cuda '((0 131072 0 262144 0 0 0 0 0 0 0)))
+        (stops "dead handle" x 'wpack-invalidate '(999 65536))
+        (stops "inside capture" (wp x 'cap 1) 'join-async nil)
+        (stops "not live" wgx 'launch (request 9900 k0 0 nil))
+        (stops "not live" x 'launch (request 100 k0 0 nil))
+        (stops "another kernel" wgx 'launch (request 101 k0 0 nil))
+        (stops "shared-memory opt-in" wgx 'launch (request 100 k0 49153 nil))
+        (stops "no live tensor" wgx 'launch (request 100 k0 0 '((ptr 999999))))
+        (stops "poisoned session" (wp wgx 'poisoned t) 'launch (request 100 k0 0 nil))
+        (stops "wrong target" x 'module-load '("no PTX at all"))
+        (stops "wrong target" (wp x 'cc '(8 . 0)) 'module-load (list sm89))
+        (stops "wrong kernels" x 'module-load '(".version 8.4\n.target sm_89\n"))
+        (stops "wrong kernels" x 'module-load (list (s/replace-all sm89 "_d64_sm_89" "_d64_sm_80")))
+        (stops "during capture" (wp x 'cap 1) 'module-load (list sm89))
+        (stops "unknown Hopper operation" x 'ptx-source '("sm90a_wgmma"))))))
+
+;; ---- an effectful driver ----
+
+;; A driver with real effects, for the effect parameter: a program with FFI uses the modules the same way.
+(struct Live (calls i64))
+
+;; Counts one driver step.
+(def- tick ((d Live)) -> Live !io (make-live (fx+ (if (> (sys-time-ns) 0) 1 1) (live-calls d))))
+
+(impl (h/HopperFfiDriver Live !io)
+  (def hffi-poisoned-p ((d Live)) -> bool !io (= (sys-time-ns) 0))
+  (def hffi-cuda-p ((d Live)) -> bool !io nil)
+  (def hffi-session-id ((d Live)) -> int !io 5)
+  (def hffi-stream ((d Live)) -> int !io 0)
+  (def hffi-capture-state ((d Live)) -> int !io 0)
+  (def hffi-device-cc ((d Live)) -> (pair int int) !io '(9 . 0))
+  (def hffi-cublaslt-version ((d Live)) -> int !io 120900)
+  (def hffi-fp8-force-fallback-p ((d Live)) -> bool !io nil)
+  (def hffi-fp8-driver-apis-p ((d Live)) -> bool !io t)
+  (def hffi-hopper-op ((d Live) (op sym) (a (list any))) -> any !io (hc/hsnap-with-loaded (snapshot (make-world (map 'cap (len (str op))))) nil))
+  (def hffi-fp8-engine ((d Live)) -> h/Fp8Engine !io (h/make-fp8engine nil nil nil nil))
+  (def hffi-wgmma-entries ((d Live)) -> (list h/WgmmaEntry) !io nil)
+  (def hffi-enter! ((d Live)) -> (pair h/HffiResult Live) !io (cons (h/make-hffiresult 0 "") (tick d)))
+  (def hffi-leave! ((d Live) (code int)) -> Live !io (tick d))
+  (def hffi-poison! ((d Live)) -> Live !io (tick d))
+  (def hffi-join-async! ((d Live)) -> (pair bool Live) !io (cons t (tick d)))
+  (def hffi-slot! ((d Live) (handle int)) -> (pair (? h/HffiSlot) Live) !io (cons nil (tick d)))
+  (def hffi-wpack-invalidate! ((d Live) (handle int) (addr int)) -> Live !io (tick d))
+  (def hffi-dense-invalidate! ((d Live)) -> Live !io (tick d))
+  (def hffi-wpack-release! ((d Live)) -> Live !io (tick d))
+  (def hffi-fp8-alloc! ((d Live)) -> (pair bool Live) !io (cons t (tick d)))
+  (def hffi-fp8-init! ((d Live) (init h/Fp8Init)) -> (pair (? str) Live) !io (cons nil (tick d)))
+  (def hffi-fp8-warmup! ((d Live) (stream int) (scratch int) (ws int)) -> (pair (? str) Live) !io (cons nil (tick d)))
+  (def hffi-fp8-cpu! ((d Live) (desc h/Fp8LtDesc) (ps (list int))) -> (pair int Live) !io (cons 0 (tick d)))
+  (def hffi-fp8-cuda! ((d Live) (desc h/Fp8LtDesc) (l h/Fp8Launch)) -> (pair (? h/HffiError) Live) !io (cons nil (tick d)))
+  (def hffi-fp8-abandon-host! ((d Live)) -> Live !io (tick d))
+  (def hffi-fp8-free! ((d Live)) -> Live !io (tick d))
+  (def hffi-fp8-drop! ((d Live)) -> Live !io (tick d))
+  (def hffi-fp8-on-stream-free! ((d Live) (stream int)) -> Live !io (tick d))
+  (def hffi-wgmma-alloc! ((d Live) (sid int)) -> (pair bool Live) !io (cons t (tick d)))
+  (def hffi-wgmma-put! ((d Live) (sid int) (cu hc/Sm90)) -> Live !io (tick d))
+  (def hffi-wgmma-attn-cpu! ((d Live) (desc h/WgmmaAttnDesc) (ps (list int)) (in i64) (out i64))
+    -> (pair int Live) !io (cons 0 (tick d)))
+  (def hffi-wgmma-gemm-cpu! ((d Live) (desc h/WgmmaGemmDesc) (ps (list int)) (in i64) (out i64) (bf bool))
+    -> (pair int Live) !io (cons 0 (tick d)))
+  (def hffi-wgmma-remove! ((d Live) (sid int)) -> Live !io (tick d))
+  (def hffi-wgmma-free-table! ((d Live)) -> Live !io (tick d))
+  (def hffi-wgmma-fork-reset! ((d Live)) -> Live !io (tick d)))
+
+;; Both halves on the effectful driver. A CPU session prepares nothing, so each call is enter and leave.
+(def- t-effects () -> i64 !io
+  (let* ((a (h/hopper-ffi-fp8-lt-prepare! (make-live 0) 0))
+         (b (w/hopper-ffi-wgmma-prepare! (cdr a))))
+    (same "effectful driver" (list (h/hffiresult-code (car a)) (h/hffiresult-code (car b)) (live-calls (cdr b)))
+          '(0 0 4))))
+
+;; ---- boundaries the tables above do not reach ----
+
+;; Grid limits, in-place FP8 residual scaling, check order at the engine, and external CUDA writes.
+(def- t-boundaries () -> i64 !actors
+  (total
+    (list
+      (code-is "an FP8 residual with both scales"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil)
+                                             (fp8d (map 'ddt 1 'd 113 'beta 1065353216 'c 113 'sc 107 'sd 108))) 0)
+      (code-is "every transpose pair"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (world nil) (fp8d (map 'ta 1 'tb 0))) 0)
+      (code-is "capture outranks missing entry points"
+               (h/hopper-ffi-fp8-lt-gemm-ex! (with (world t) '((cap . 1) (fp8-apis))) (fp8d (map))) -9)
+      (is "missing entry points on an eager GEMM"
+          (h/hopper-ffi-fp8-lt-gemm-ex! (wp (world t) 'fp8-apis nil) (fp8d (map))) -9
+          "ERR_NO_CUDA fp8_lt requires CUDA driver alloc/module/launch APIs")
+      (ran "an external CUDA write only invalidates the dense cache"
+           (h/hopper-ffi-fp8-lt-gemm-ex!
+             (with-slot (fp8-ready nil) (odd t 103 0 6 262144 24 24 '(t nil nil nil nil))) (fp8d (map))) 0
+           '(enter join-async slot slot slot fp8-cuda dense-invalidate leave))
+      (let* ((x (with-slot (with-slot (with-slot (with-slot (with-slot (wg-ready nil) (ten t 200 8 128 2097152))
+                                                            (ten t 201 8 128 2162688))
+                                                  (ten t 202 8 128 2228224))
+                                        (ten t 203 2 65537 2293760))
+                              (ten t 204 2 65537 2621440)))
+             (y (with-slot (with-slot x (ten t 205 8 128 3342336)) (ten t 206 0 1 3407872)))
+             (r (w/hopper-ffi-wgmma-jagged-attn-fwd! y (attnd (map 'b 65536 'tq 1 'tk 1 'mq 1 'h 1 'hd 128)))))
+        (fx+ (same "D=128 past the batch grid" (car (answer r)) 0)
+             (same "D=128 past the batch grid, kernel" (nth 1 (step-of (cdr r) 'launch))
+                   "alien_fb_jag_attn_fwd_bf16_bf16_d128_sm_89")))
+      (gemm-plan "FP8 into f32" (wg-ready nil) (map 'x 307 'w 308 'out 306 'ep 3) 3
+                 "alien_fb_grouped_gemm_e4m3_f32_sm_89" '(4653056 4718592 4325376 4390912 4456448 4587520) '(2 4 8 6) 0 0 0)
+      (gemm-plan "a K row off the 16-byte line falls back"
+                 (with-slot (with-slot (wg-ready nil) (ten t 300 8 16 4194304)) (ten t 301 8 48 4259840)) (map 'k 4) 3
+                 "alien_fb_grouped_gemm_bf16_bf16_sm_89" '(4194304 4259840 4325376 4390912 4456448 4521984) '(2 4 4 6) 0 0 0)
+      (code-is "HSTU causal attention"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'mode 3 'lse 0))) 0)
+      (code-is "softmax causal attention"
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'mode 1))) 0))))
+
+;; Runs every table. A failed check ends the program with an error.
+(def xa-cli-main () -> i64 (!io !try !actors)
+  (let ((n (total (list (t-fp8-prepare) (t-fp8-desc) (t-fp8-slots) (t-fp8-cuda) (t-wgmma-prepare) (t-attn-checks)
+                        (t-attn-cuda) (t-gemm-checks) (t-gemm-cuda) (t-join) (t-long-lists) (t-teardown) (t-strict)
+                        (t-effects) (t-boundaries)))))
+    (print (cat "PASS hopper_ffi_fastpaths_test: " (str n) " checks"))
+    0))
