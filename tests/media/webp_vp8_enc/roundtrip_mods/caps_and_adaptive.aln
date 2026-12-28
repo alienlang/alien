@@ -1,4 +1,4 @@
-;;; Exact-fit byte caps, odd RIFF framing, negative rejections, and adaptive skip/odd-width parity.
+;;; Exact-fit byte caps, odd RIFF framing, negative rejections, adaptive skip/odd-width parity, and pinned streams.
 
 (module webp_vp8_enc.roundtrip_mods.caps_and_adaptive
   (export test-caps-and-negatives test-adaptive-skip-and-odd-widths)
@@ -105,7 +105,58 @@
                                                         ((res/Err _) 0) ((res/Ok _) 1)))))))))))
       (fx+ (fx+ f-ev f-od) (fx+ (fx+ f-wk f-cap-wk) (fx+ f-rgba (fx+ f-d16 f-opts))))))
 
-  ;; Verifies adaptive coeff_probs, mb_skip_coeff (all-skip solid + mixed), and odd-width RGB/Gray zero-drift parity.
+  ;; Returns channel c of pixel (x, y) of pinned pattern kind (r is its pseudo-random word): 0 shaded edges with noise, 1 noise,
+  ;; 2 flat shapes, 3 saturated blocks (clamped predictions), 4 fine stripes in alternating directions, 5 falling ramps cut off at 0,
+  ;; 6 a ramp with impulses.
+  (def- pin-px ((kind i64) (x i64) (y i64) (c i64) (r i64)) -> i64
+    (let ((noise (fxand (fxshr r 16) 7)))
+      (case kind
+        (0 (fx+ (fx+ (fxshr (fx+ (fx* x 3) (fx* y (fx+ c 1))) 2) noise)
+                (if (fx= (fxand (fxshr (fx+ x (fx* 2 y)) 4) 3) 0) 90 20)))
+        (1 (fxand (fxshr r 13) 255))
+        (2 (if (fx= (fxand (fx+ (fxshr x 5) (fxshr y 4)) 3) 0) (fx+ 30 (fx* c 40)) 235))
+        (3 (if (fx= (fxand (fx+ (fx/ x 5) (fx+ (fx/ y 3) c)) 1) 0) 0 255))
+        (4 (if (fx= (fxand (fxshr (if (fx= (fxand (fxshr y 4) 1) 0) x (fx+ x y)) 1) 1) 0) 15 (fx+ 190 (fx* c 20))))
+        (5 (let ((v (fx- 230 (fxand (fx+ (fx* x 9) (fx* y (fx+ c 7))) 511)))) (if (fx< v 0) 0 v)))
+        (else (if (fx> (fxand (fxshr r 12) 255) 250) (fxand (fxshr r 20) 255) (fx+ 40 (fx+ (fxshr x 1) (fxshr y 1))))))))
+
+  ;; Fills an interleaved w-pixel-wide image of ch channels with pattern kind.
+  (def- pin-fill! ((kind i64) (w i64) (ch i64) (i i64) (n i64) (r i64) (buf !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((p (fx/ i ch)) (y (fx/ p w)) (v (pin-px kind (fx- p (fx* y w)) y (fx- i (fx* p ch)) r)))
+        (pin-fill! kind w ch (fx+ i 1) n (fxand (fx+ (fx* r 1103515245) 12345) 2147483647)
+                   (u8-vec-set buf i (if (fx> v 255) 255 v))))))
+
+  ;; Chains the streams and errors of one image over the pinned qualities into acc, each also at a cap one byte short.
+  (def- pin-encode ((raw u8-vec) (w i64) (h i64) (ch i64) (qs (list i64)) (acc str)) -> str
+    (if (null qs)
+      acc
+      (let* ((o (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) (car qs)))
+             (enc1 (lambda ((o1 enc/Vp8EncOpts)) -> str
+                     (match (enc/webp-encode-vp8-u8-opts raw w h ch o1) ((res/Ok bs) bs) ((res/Err e) e))))
+             (bs (enc1 o)) (cap (fx- (len bs) 1)))
+        (pin-encode raw w h ch (cdr qs)
+                    (sha256 (cat acc bs (if (fx< cap 1024) "" (enc1 (enc/vp8encopts-with-max-output-bytes o cap)))))))))
+
+  ;; Compares pattern kind, encoded at sizes from 1x1 to 480x360 in gray, RGB, and RGBA, with the first 56 bits of its pinned
+  ;; digest. The large image samples enough tokens to adapt probabilities.
+  (def- check-pinned ((kind i64) (want i64)) -> i64
+    (let* ((one (lambda ((w i64) (h i64) (ch i64) (qs (list i64)) (acc str)) -> str
+                  (let ((n (fx* (fx* w h) ch)))
+                    (pin-encode (pin-fill! kind w ch 0 n (fx+ kind 7) (u8-vec-make n 0)) w h ch qs acc))))
+           (qs (list 0 12 30 50 75 90 97 100))
+           (d0 (one 81 66 1 qs (one 17 33 3 qs (one 1 1 3 qs ""))))
+           (dg (one 480 360 3 (list 20 60 95) (one 161 90 3 qs (one 96 80 4 qs d0)))))
+      (chk (fx= (bytes-u56-at dg 0) want))))
+
+  ;; Verifies that encoded bytes stay what they have always been, across every mode, level class, and byte-cap path.
+  (def- test-pinned-streams () -> i64
+    (fx+ (fx+ (check-pinned 0 7420013364522031) (fx+ (check-pinned 1 54890904935457611) (check-pinned 2 11869522508174633)))
+         (fx+ (check-pinned 3 40713889562030051) (fx+ (check-pinned 4 69551853649289055) (fx+ (check-pinned 5 58664452689040210) (check-pinned 6 46301245763446824))))))
+
+  ;; Verifies adaptive coeff_probs, mb_skip_coeff (all-skip solid + mixed), odd-width RGB/Gray zero-drift parity, and pinned
+  ;; streams.
   (def test-adaptive-skip-and-odd-widths () -> i64
     (let* ((tex (make-synth-rgb 128 96))
            (sol (make-solid-rgb 128 96 90 140 200))
@@ -121,4 +172,4 @@
                                  (fx+ (check-prefilter-zero-drift (make-synth-rgb 33 29) 75)
                                       (fx+ (check-prefilter-zero-drift (make-synth-rgb 65 49) 75)
                                            (check-prefilter-zero-drift (make-gray-ramp 65 49) 75))))))))
-      (fx+ (fx+ f-tex f-sol) f-odd))))
+      (fx+ (fx+ f-tex f-sol) (fx+ f-odd (test-pinned-streams))))))
