@@ -1,0 +1,87 @@
+;;; tests/game/games_web_static_mods/mobile_cross_cmake.aln -- Android CMake ABI routes, generated link rules, and optional NDK builds.
+
+(module games_web_static_mods.mobile_cross_cmake
+  (import sh :as sh)
+  (import str :as s)
+  (import games_web_static_mods.support :only (chk find-tool))
+  (import games_web_static_mods.mobile_cross_elf :only (check-android-elf))
+  (export native-game-source run-android-cmake)
+
+  ;; Return the first existing `<root>/build/cmake/android.toolchain.cmake` from candidate NDK roots, or "".
+  (def- find-ndk-toolchain ((cands (list str))) -> str !fs-ro
+    (if (null cands)
+      ""
+      (let ((root (s/trim (car cands))))
+        (if (equal root "")
+          (find-ndk-toolchain (cdr cands))
+          (let ((tc (sh/path-join root "build/cmake/android.toolchain.cmake")))
+            (if (sh/file-p tc) tc (find-ndk-toolchain (cdr cands))))))))
+
+  ;; The game entry that CMake builds by default.
+  (def native-game-source () -> str "examples/games/saucer_breaker/saucer_breaker_native.aln")
+
+  ;; Configure both CMake ABI routes, audit the linked libraries and build with the NDK when present. Return what ran.
+  (def run-android-cmake ((cm str) (wd str) (x-objs (list str)) (a-objs (list str))) -> str (!io !fs !fs-ro !exec)
+    (let* ((cwd (or (sh/cwd) "."))
+           (a-game (nth 4 a-objs))
+           (x-dir (sh/path-join wd "cmake-x86-64"))
+           (a-dir (sh/path-join wd "cmake-aarch64"))
+           (args (list cm "-G" "Unix Makefiles" "-S" "ext/game/android"
+                       (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))))
+           (rx (sh/exec-cmd (append args (list "-B" x-dir "-DANDROID_ABI=x86_64")) ""))
+           (ra (sh/exec-cmd (append args (list "-B" a-dir "-DANDROID_ABI=arm64-v8a"
+                                              (cat "-DALIEN_GAME_OBJ=" a-game))) ""))
+           (map-p (sh/path-join x-dir "jni_exports.map"))
+           (ld (find-tool "ld.lld"))
+           (re (find-tool "readelf")))
+      (chk (and (fx= (at rx 0) 0) (fx= (at ra 0) 0))
+           (cat "CMake configure Android: " (at rx 2) (at ra 2)))
+      (check-cmake-android x-dir "x86-64" "alien_game.o")
+      (chk (s/contains (read-file (sh/path-join x-dir "CMakeFiles/alien_game_jni.dir/build.make"))
+                       (cat "--file " (sh/path-join cwd (native-game-source)) " --out-obj"))
+           "CMake must build the native game entry by default")
+      (check-cmake-android a-dir "aarch64" (sh/basename a-game))
+      (let ((audited
+              (if (and ld re)
+                (progn
+                  (check-android-elf ld re wd "x86-64" map-p x-objs t)
+                  (check-android-elf ld re wd "aarch64" map-p a-objs nil)
+                  " + CMake rules + linked Android ELF")
+                (progn (print "[SKIP] Android ELF audit: ld.lld or readelf unavailable") " + CMake rules"))))
+        (check-android-ndk cm wd a-game)
+        audited)))
+
+  ;; Check the generated dependencies and link rules for one CMake ABI.
+  (def- check-cmake-android ((dir str) (arch str) (game str)) -> bool !fs-ro
+    (let* ((target-dir (sh/path-join dir "CMakeFiles/alien_game_jni.dir"))
+           (link (read-file (sh/path-join target-dir "link.txt")))
+           (build (read-file (sh/path-join target-dir "build.make"))))
+      (chk (and (s/contains link "ag_agdl_s.o") (s/contains link "ag_state_s.o") (s/contains link "alien_game_jni.o")
+                (s/contains link "alien_game_rt.o") (s/contains link game)
+                (s/contains link "--version-script=") (s/contains link "max-page-size=16384")
+                (s/contains build (cat "--target " arch "-none"))
+                (s/contains build (cat "--target " arch "-linux-android"))
+                (s/contains build "--lib-shared-rt") (s/contains build "--emit-lib-rt"))
+           (cat "CMake Android rules for " arch " must link the bridge, game, leaf and one runtime"))))
+
+  ;; Test actual NDK linkage when the Android toolchain is installed.
+  (def- check-android-ndk ((cm str) (wd str) (game str)) -> bool (!io !fs-ro !exec)
+    (let* ((ndk-cc (or (find-tool "aarch64-linux-android29-clang") ""))
+           (real (if (equal ndk-cc "") "" (s/trim (at (sh/exec-cmd (list "readlink" "-f" ndk-cc) "") 1))))
+           (cc-root (if (equal real "") ""
+                      (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname real))))))))
+           (tc (find-ndk-toolchain (list (or (sh/getenv "ANDROID_NDK_HOME") "")
+                                        (or (sh/getenv "ANDROID_NDK_ROOT") "")
+                                        (or (sh/getenv "ANDROID_NDK") "") (or (sh/getenv "NDK_HOME") "") cc-root)))
+           (dir (sh/path-join wd "cmake-ndk")))
+      (if (equal tc "")
+        (progn (print "[SKIP] test_games_web_static (Android NDK): no Android NDK toolchain") t)
+        (let ((rc (sh/exec-cmd (list cm "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" dir
+                                    (cat "-DCMAKE_TOOLCHAIN_FILE=" tc)
+                                    "-DANDROID_ABI=arm64-v8a" "-DANDROID_PLATFORM=android-29"
+                                    (cat "-DALIEN_GAME_OBJ=" game)) "")))
+          (chk (fx= (at rc 0) 0) (cat "Android NDK CMake configure failed: " (at rc 2)))
+          (let ((rb (sh/exec-cmd (list cm "--build" dir "--parallel" "2") "")))
+            (chk (fx= (at rb 0) 0) (cat "Android NDK CMake build failed: " (at rb 2))))))))
+
+)

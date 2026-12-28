@@ -1,0 +1,79 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/restart_contracts.aln -- Restart padding, exact interval boundaries, and marker wraparound cases.
+
+(module jpeg_enc.cases_wire_mods.restart_contracts
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_wire_mods.restart_markers :only (parse-headers scan-entropy))
+  (import jpeg_enc.cases_wire_mods.restart_huffman :only (extract-dhts unstuff-loop skip-huff-blk))
+  (export test-restart-contracts)
+
+  ;; Checks 16x16 y444 dri=1 witness for FF 00 FF D0 with 1..7 pad bits and round-trip decode.
+  (def- chk-rst-witness ((im16 img/Image) (opt bool) (tag str)) -> i64
+    (let* ((e0 (i64-vec-make 1 0))
+           (opts (je/jpeg-enc-opts 75 'y444 opt 1 65536))
+           (jpg (match (je/jpeg-encode-opts im16 opts)
+                  ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (and (fx= (byte jpg 0) 255) (fx= (byte jpg 1) 216)) (cat tag " SOI"))
+      (bind ((sos-p i64) (dri-v i64)) (parse-headers jpg 2 (len jpg) 0 0)
+        (h/chk (fx= dri-v 1) (cat tag " DRI=1"))
+        (bind ((rc i64) (saw-w bool) (fr i64))
+          (scan-entropy jpg sos-p (len jpg) 0 0 nil -1)
+          (h/chk (fx= rc 3) (cat tag " 3 RST markers"))
+          (h/chk saw-w (cat tag " mandatory FF 00 FF D0"))
+          (let ((hts (extract-dhts jpg 2 (len jpg) e0 e0 e0 e0)))
+            (bind ((ub u8-vec) (un i64)) (unstuff-loop jpg sos-p fr (u8-vec-make (fx- fr sos-p) 0) 0)
+              (let* ((bp1 (skip-huff-blk ub un 0 (vec-ref hts 0) (vec-ref hts 1)))
+                     (bp2 (skip-huff-blk ub un bp1 (vec-ref hts 2) (vec-ref hts 3)))
+                     (bp3 (skip-huff-blk ub un bp2 (vec-ref hts 2) (vec-ref hts 3)))
+                     (rem (fxand bp3 7))
+                     (pad (if (fx= rem 0) 0 (fx- 8 rem))))
+                (h/chk (and (fx>= pad 1) (fx<= pad 7)) (cat tag " pad bits must be 1..7, got " (str pad)))
+                (h/chk (fx= (fx+ bp3 pad) (fxshl un 3)) (cat tag " exact interval 0 bytes")))))
+          (match (jd/jpeg-decode jpg)
+            ((res/Ok dec)
+             (h/chk (and (fx= (img/image-width (jd/jpegdecoded-image dec)) 16)
+                       (fx= (img/image-height (jd/jpegdecoded-image dec)) 16))
+                  (cat tag " decode dims")))
+            ((res/Err e) (error (cat tag " decode failed: " e))))))))
+
+  ;; Checks 16x16 y444 dri=4 exact multiple emits 0 restart markers.
+  (def- chk-rst-exact ((im16 img/Image) (opt bool) (tag str)) -> i64
+    (let* ((opts (je/jpeg-enc-opts 75 'y444 opt 4 65536))
+           (jpg (match (je/jpeg-encode-opts im16 opts)
+                  ((res/Ok s) s) ((res/Err e) (error e)))))
+      (bind ((sos-p i64) (dri-v i64)) (parse-headers jpg 2 (len jpg) 0 0)
+        (h/chk (fx= dri-v 4) (cat tag " DRI=4"))
+        (bind ((rc i64) (_w bool) (_f i64)) (scan-entropy jpg sos-p (len jpg) 0 0 nil -1)
+          (h/chk (fx= rc 0) (cat tag " 0 RST markers for exact multiple"))))))
+
+  ;; Checks 64x64 y444 dri=1 emits 63 restart markers cycling mod 8 and decodes cleanly.
+  (def- chk-rst-64 ((im64 img/Image) (opt bool) (tag str)) -> i64
+    (let* ((opts (je/jpeg-enc-opts 75 'y444 opt 1 262144))
+           (jpg (match (je/jpeg-encode-opts im64 opts)
+                  ((res/Ok s) s) ((res/Err e) (error e)))))
+      (bind ((sos-p i64) (dri-v i64)) (parse-headers jpg 2 (len jpg) 0 0)
+        (h/chk (fx= dri-v 1) (cat tag " DRI=1"))
+        (bind ((rc i64) (_w bool) (_f i64)) (scan-entropy jpg sos-p (len jpg) 0 0 nil -1)
+          (h/chk (fx= rc 63) (cat tag " 63 RST markers"))))
+      (match (jd/jpeg-decode jpg)
+        ((res/Ok dec)
+         (h/chk (and (fx= (img/image-width (jd/jpegdecoded-image dec)) 64)
+                   (fx= (img/image-height (jd/jpegdecoded-image dec)) 64))
+              (cat tag " 64x64 decode")))
+        ((res/Err e) (error (cat tag " decode failed: " e))))))
+
+  ;; Verifies FF 00 FF D0 witness with 1..7 pad bits, dri=4 exact multiple, and 64x64 dri=1 63-RST wrap.
+  (def test-restart-contracts () -> i64
+    (let ((im16 (h/make-rand-img 16 16 3 256))
+          (im64 (h/make-rand-img 64 64 3 4242)))
+      (chk-rst-witness im16 nil "witness-fast")
+      (chk-rst-witness im16 t "witness-opt")
+      (chk-rst-exact im16 nil "dri4-fast")
+      (chk-rst-exact im16 t "dri4-opt")
+      (chk-rst-64 im64 nil "rst63-fast")
+      (chk-rst-64 im64 t "rst63-opt")
+      0))
+)

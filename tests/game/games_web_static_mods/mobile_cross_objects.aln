@@ -1,0 +1,63 @@
+;;; tests/game/games_web_static_mods/mobile_cross_objects.aln -- iOS Mach-O and Android ELF smoke checks and cross-build orchestration.
+
+(module games_web_static_mods.mobile_cross_objects
+  (import sh :as sh)
+  (import games_web_static_mods.support :only (chk find-tool))
+  (import games_web_static_mods.mobile_cross_cmake :only (native-game-source run-android-cmake))
+  (export check-mobile-cross-objs)
+
+  ;; Return t iff path is an ELF64 object for arch: machine 62 is x86-64 and 183 is AArch64.
+  (def- elf64-for? ((path str) (arch str)) -> bool !fs-ro
+    (let ((b (read-file path)))
+      (and (fx>= (len b) 20) (fx= (byte b 0) 127) (string-eq-at b 1 "ELF") (fx= (byte b 4) 2)
+           (fx= (byte b 18) (if (equal arch "aarch64") 183 62)))))
+
+  ;; Compile every object of the Android library for one ABI. This needs only the Alien compiler.
+  (def- compile-android-objs ((wd str) (arch str)) -> (list str) (!fs-ro !exec)
+    (let* ((target (cat arch "-linux-android"))
+           (obj (lambda ((name str)) -> str (sh/path-join wd (cat arch "-" name ".o"))))
+           (leaf (lambda ((src str) (out str)) -> (list str)
+                   (list "build/alien" "--target" (cat arch "-none") "-O2" "--verify-ir" "--hidden" "--allow-static-mut"
+                         "--file" src "--out-obj" out)))
+           (ra (sh/exec-cmd (funcall leaf "ext/game/native/ag_agdl_s.aln" (funcall obj "agdl")) ""))
+           (rs (sh/exec-cmd (funcall leaf "ext/game/native/ag_state_s.aln" (funcall obj "state")) ""))
+           (rg (sh/exec-cmd (list "build/alien" "--target" target "-O2" "--lib" "--lib-shared-rt" "--strict-types"
+                                  "--lib-dir" "lib" "--file" (native-game-source) "--out-obj" (funcall obj "game")) ""))
+           (rb (sh/exec-cmd (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "ag_jni_"
+                                  "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--lib-dir" "lib"
+                                  "--file" "ext/game/android/jni/alien_game_jni.aln" "--out-obj" (funcall obj "bridge")) ""))
+           (rr (sh/exec-cmd (list "build/alien" "--target" target "--lib" "--emit-lib-rt" "--rt-from" (funcall obj "bridge")
+                                  "--rt-from" (funcall obj "game") "--out-obj" (funcall obj "runtime")) ""))
+           (objs (list (funcall obj "bridge") (funcall obj "runtime") (funcall obj "agdl") (funcall obj "state")
+                       (funcall obj "game"))))
+      (chk (and (fx= (at ra 0) 0) (fx= (at rs 0) 0) (fx= (at rg 0) 0) (fx= (at rb 0) 0) (fx= (at rr 0) 0))
+           (cat "Android " arch " compile: " (at ra 2) (at rs 2) (at rg 2) (at rb 2) (at rr 2)))
+      (check-elf-objs objs arch)
+      objs))
+
+  ;; Require an ELF64 header for arch on every object.
+  (def- check-elf-objs ((objs (list str)) (arch str)) -> bool !fs-ro
+    (or (null objs)
+        (progn
+          (chk (elf64-for? (car objs) arch) (cat (car objs) " must be an ELF64 " arch " object"))
+          (check-elf-objs (cdr objs) arch))))
+
+  ;; Preserve the iOS object smoke test and audit the Android build in a private directory. Return what ran.
+  (def check-mobile-cross-objs () -> str (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "ag-mobile-cross-"
+      (lambda ((wd str)) -> str
+        (let* ((ios (sh/path-join wd "game-ios.o"))
+               (r (sh/exec-cmd (list "build/alien" "--target" "aarch64-apple-ios" "-O2" "--lib" "--strict-types"
+                                    "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
+                                    "--out-obj" ios) ""))
+               (_ (chk (fx= (at r 0) 0) (cat "iOS arm64 cross-compile failed: " (at r 2))))
+               (ib (read-file ios))
+               (x-objs (compile-android-objs wd "x86-64"))
+               (a-objs (compile-android-objs wd "aarch64"))
+               (cm (find-tool "cmake")))
+          (chk (and (fx>= (len ib) 4)
+                    (fx= (byte ib 0) 207) (fx= (byte ib 1) 250) (fx= (byte ib 2) 237) (fx= (byte ib 3) 254))
+               "iOS object must carry 64-bit Mach-O LE magic 0xfeedfacf")
+          (if cm (run-android-cmake cm wd x-objs a-objs)
+            (progn (print "[SKIP] Android CMake and ELF audit: cmake unavailable") ""))))))
+)
