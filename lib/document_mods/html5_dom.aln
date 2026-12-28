@@ -662,15 +662,24 @@
           ((attr-rec-eq? m ps (mr m p1) (mr m p2)) (canon-eq m ps (fx+ p1 1) (fx+ p2 1) (fx- c 1)))
           (t (set-reg m res 0))))
 
-  ;; True when x[i..bi) sorts bytewise before y[j..bj) (a proper prefix first).
-  (def- bytes-less? ((x str) (i i64) (bi i64) (y str) (j i64) (bj i64)) -> bool
-    (cond ((fx>= j bj) nil) ((fx>= i bi) t) ((fx< (b-at x i) (b-at y j)) t) ((fx> (b-at x i) (b-at y j)) nil)
-          (t (bytes-less? x (fx+ i 1) bi y (fx+ j 1) bj))))
+  ;; Compares the common prefix in big-endian words, then orders a proper prefix first.
+  (def- bytes-less? ((x str) (i i64) (y str) (j i64) (n i64) (shorter? bool)) -> bool
+    (cond
+      ((fx>= n 4)
+       (let ((a (bytes-u32be-at x i)) (b (bytes-u32be-at y j)))
+         (if (fx= a b) (bytes-less? x (fx+ i 4) y (fx+ j 4) (fx- n 4) shorter?) (fx< a b))))
+      ((fx>= n 2)
+       (let ((a (bytes-u16be-at x i)) (b (bytes-u16be-at y j)))
+         (if (fx= a b) (bytes-less? x (fx+ i 2) y (fx+ j 2) (fx- n 2) shorter?) (fx< a b))))
+      ((fx= n 1) (let ((a (byte x i)) (b (byte y j))) (if (fx= a b) shorter? (fx< a b))))
+      (t shorter?)))
 
   ;; True when attribute record b's name sorts bytewise before attribute record a's name.
   (def- attr-name-less? ((m &i64-vec) (ps ParseSrc) (b i64) (a i64)) -> bool
-    (bytes-less? (ps-str ps (attr-nsrc m b)) (attr-na m b) (attr-nb m b)
-                 (ps-str ps (attr-nsrc m a)) (attr-na m a) (attr-nb m a)))
+    (let* ((wb (mr m (fx+ b 1))) (wa (mr m (fx+ a 1)))
+           (i (fxand wb 268435455)) (j (fxand wa 268435455))
+           (nb (fx- (fxshr wb 28) i)) (na (fx- (fxshr wa 28) j)) (shorter? (fx< nb na)))
+      (bytes-less? (ps-str ps (attr-nsrc m b)) i (ps-str ps (attr-nsrc m a)) j (if shorter? nb na) shorter?)))
 
   ;; Merges the name-sorted runs src[i..mid) and src[mid..hi) of record offsets into dst from k (stable: ties keep the
   ;; left run first, although names are unique within an element).
@@ -685,37 +694,73 @@
              (merge-run (put m (fx+ dst k) b) ps src dst i mid (fx+ j 1) hi (fx+ k 1))
              (merge-run (put m (fx+ dst k) a) ps src dst (fx+ i 1) mid j hi (fx+ k 1)))))))
 
-  ;; One bottom-up merge pass of run width w over the c offsets at src into dst, from lo on.
-  (def- merge-pass ((m !i64-vec) (ps ParseSrc) (src i64) (dst i64) (lo i64) (w i64) (c i64)) -> !i64-vec
-    (if (fx>= lo c) m
-      (let ((mid (if (fx< (fx+ lo w) c) (fx+ lo w) c)) (hi (if (fx< (fx+ lo (fx* 2 w)) c) (fx+ lo (fx* 2 w)) c)))
-        (merge-pass (merge-run m ps src dst lo mid mid hi lo) ps src dst hi w c))))
+  ;; Finds the next run boundary starting at the unchecked offset i. Equal names stay in one run.
+  (def- run-end ((m &i64-vec) (ps ParseSrc) (src i64) (i i64) (c i64) (prev i64)) -> i64
+    (if (fx>= i c) c
+      (let ((next (mr m (fx+ src i))))
+        (if (attr-name-less? m ps next prev) i (run-end m ps src (fx+ i 1) c next)))))
 
-  ;; Merge-sorts the c offsets at src by attribute name in O(c log c), alternating with the scratch region dst; leaves
-  ;; the base of the region holding the sorted offsets in tmp1.
-  (def- merge-sort ((m !i64-vec) (ps ParseSrc) (src i64) (dst i64) (w i64) (c i64)) -> !i64-vec
-    (if (fx>= w c) (set-reg m tmp1 src) (merge-sort (merge-pass m ps src dst 0 w c) ps dst src (fx* w 2) c)))
+  ;; Records the end of each remaining run in a boundary vector with an initial zero.
+  (def- run-ends ((m &i64-vec) (ps ParseSrc) (src i64) (i i64) (c i64) (ends !i64-vec) (n i64)) -> (values i64-vec i64)
+    (if (fx>= i c) (values ends n)
+      (let ((end (run-end m ps src (fx+ i 1) c (mr m (fx+ src i)))))
+        (run-ends m ps src end c (i64-vec-set ends (fx+ n 1) end) (fx+ n 1)))))
 
-  ;; One SipHash quarter-round on 8-word 32-bit-half state st[a..a+1], st[b..b+1] with left-rotate r and optional 32-bit swap of a.
-  (def- sip-qr ((st !i64-vec) (a i64) (b i64) (r i64) (sw bool)) -> !i64-vec
-    (let* ((ah (mr st a)) (al (mr st (fx+ a 1))) (bh (mr st b)) (bl (mr st (fx+ b 1)))
-           (sl (fx+ al bl)) (nh (fxand (fx+ (fx+ ah bh) (fxshr sl 32)) 4294967295)) (nl (fxand sl 4294967295))
-           (r2 (fx- 32 r))
-           (nbh (fxxor (fxand (fxor (fxshl bh r) (fxshr bl r2)) 4294967295) nh))
-           (nbl (fxxor (fxand (fxor (fxshl bl r) (fxshr bh r2)) 4294967295) nl)))
-      (put (put (put (put st a (if sw nl nh)) (fx+ a 1) (if sw nh nl)) b nbh) (fx+ b 1) nbl)))
+  ;; Sorts the runs in [first,last). The children write to the opposite region from their parent.
+  (def- merge-runs ((m !i64-vec) (ps ParseSrc) (src i64) (dst i64) (ends &i64-vec)
+                    (first i64) (last i64) (to-src? bool)) -> !i64-vec
+    (let ((lo (mr ends first)) (hi (mr ends last)))
+      (if (fx= (fx+ first 1) last)
+        (if to-src? m (copy-words m (fx+ src lo) (fx+ dst lo) (fx- hi lo)))
+        (let* ((split (fxshr (fx+ first last) 1)) (mid (mr ends split))
+               ((m1 !i64-vec) (merge-runs m ps src dst ends first split (not to-src?)))
+               ((m2 !i64-vec) (merge-runs m1 ps src dst ends split last (not to-src?))))
+          (if to-src?
+            (merge-run m2 ps dst src lo mid mid hi lo)
+            (merge-run m2 ps src dst lo mid mid hi lo))))))
 
-  ;; Runs n SipRounds over the 8-word SipHash state st.
-  (def- sip-rounds ((st !i64-vec) (n i64)) -> !i64-vec
-    (if (fx<= n 0) st
-      (sip-rounds (sip-qr (sip-qr (sip-qr (sip-qr st 0 2 13 t) 4 6 16 nil) 0 6 21 nil) 4 2 17 t) (fx- n 1))))
+  ;; Stably merges the initial ascending runs without rescanning. A single run needs no scratch allocation or merge.
+  (def- merge-sort ((m !i64-vec) (ps ParseSrc) (src i64) (dst i64) (c i64)) -> !i64-vec
+    (let ((mid (run-end m ps src 1 c (mr m src))))
+      (if (fx>= mid c) (set-reg m tmp1 src)
+        (bind (ends n) (run-ends m ps src mid c (i64-vec-set (i64-vec-make (fx+ c 1) 0) 1 mid) 1)
+          (set-reg (merge-runs m ps src dst ends 0 n t) tmp1 src)))))
 
-  ;; Absorbs one 64-bit block (hi, lo) into SipHash-2-4 state st (updating block counter in st[8]).
+  ;; One full SipRound on four scalar 64-bit state words.
+  (defmacro sip-round (v0 v1 v2 v3 o0 o1 o2 o3 body)
+    `(let* ((a0# (u64+ ,v0 ,v1)) (a1# (u64-xor (u64-rotl ,v1 13) a0#))
+            (a2# (u64+ ,v2 ,v3)) (a3# (u64-xor (u64-rotl ,v3 16) a2#))
+            (,o0 (u64+ (u64-rotl a0# 32) a3#)) (,o3 (u64-xor (u64-rotl a3# 21) ,o0))
+            (b2# (u64+ a2# a1#)) (,o1 (u64-xor (u64-rotl a1# 17) b2#))
+            (,o2 (u64-rotl b2# 32)))
+       ,body))
+
+  ;; Loads a state word from two unsigned 32-bit halves.
+  (defmacro sip-word (st at)
+    `(u64-or (u64-shl (u64 (mr ,st ,at)) 32) (u64 (mr ,st ,(fx+ at 1)))))
+
+  ;; Writes two unsigned 32-bit halves, each guaranteed to fit in a fixnum.
+  (defmacro sip-put (st at word)
+    `(let* ((w# ,word) (hi# (u64-shr w# 32)) (lo# (u64-and w# 4294967295)))
+       (put (put ,st ,at (if (fixnump hi#) hi# 0)) ,(fx+ at 1) (if (fixnump lo#) lo# 0))))
+
+  ;; Finalizes one digest half with four SipRounds.
+  (def- sip-rounds ((st !i64-vec)) -> !i64-vec
+    (let ((v0 (sip-word st 0)) (v1 (sip-word st 2)) (v2 (sip-word st 4)) (v3 (sip-word st 6)))
+      (sip-round v0 v1 v2 v3 a0 a1 a2 a3
+        (sip-round a0 a1 a2 a3 b0 b1 b2 b3
+          (sip-round b0 b1 b2 b3 c0 c1 c2 c3
+            (sip-round c0 c1 c2 c3 d0 d1 d2 d3
+              (sip-put (sip-put (sip-put (sip-put st 0 d0) 2 d1) 4 d2) 6 d3)))))))
+
+  ;; Absorbs one 64-bit block (hi, lo) and advances the block counter.
   (def- sip-block ((st !i64-vec) (hi i64) (lo i64)) -> !i64-vec
-    (let* ((v3h (mr st 6)) (v3l (mr st 7)) (nb (mr st 8))
-           ((s1 !i64-vec) (sip-rounds (put (put (put st 8 (fx+ nb 1)) 6 (fxxor v3h hi)) 7 (fxxor v3l lo)) 2))
-           (v0h (mr s1 0)) (v0l (mr s1 1)))
-      (put (put s1 0 (fxxor v0h hi)) 1 (fxxor v0l lo))))
+    (let* ((word (u64-or (u64-shl (u64 hi) 32) (u64 lo)))
+           (v0 (sip-word st 0)) (v1 (sip-word st 2)) (v2 (sip-word st 4))
+           (v3 (u64-xor (sip-word st 6) word)) (nb (mr st 8)))
+      (sip-round v0 v1 v2 v3 a0 a1 a2 a3
+        (sip-round a0 a1 a2 a3 b0 b1 b2 b3
+          (put (sip-put (sip-put (sip-put (sip-put st 0 (u64-xor b0 word)) 2 b1) 4 b2) 6 b3) 8 (fx+ nb 1))))))
 
   ;; Little-endian value of the bytes x[i..e) (at most 4), shifted in from bit sh.
   (def- le-bytes ((x str) (i i64) (e i64) (sh i64) (acc i64)) -> i64
@@ -755,10 +800,10 @@
            (nb (mr s1 8))
            ((s2 !i64-vec) (sip-block s1 (fxshl (fxand (fx* 8 nb) 255) 24) 0))
            (v2l (mr s2 5))
-           ((s3 !i64-vec) (sip-rounds (put s2 5 (fxxor v2l 238)) 4))
+           ((s3 !i64-vec) (sip-rounds (put s2 5 (fxxor v2l 238))))
            (d0 (sip-out s3))
            (v1l (mr s3 3))
-           ((s4 !i64-vec) (sip-rounds (put s3 3 (fxxor v1l 221)) 4))
+           ((s4 !i64-vec) (sip-rounds (put s3 3 (fxxor v1l 221))))
            (d1 (sip-out s4)))
       (set-reg (set-reg m tmp1 d0) tmp2 d1)))
 
@@ -774,7 +819,7 @@
       (if (or (fx> (nd-get m e idx) 0) (fx< c 1)) m
         (let* (((m1 !i64-vec) (alloc m (fx* 2 (fx+ c 2)))) (cb (reg m1 tmp0)))
           (if (fx= cb (trash)) m1
-            (let* (((m2 !i64-vec) (merge-sort (fill-offsets m1 (fx+ cb 2) blk 0 c) ps (fx+ cb 2) (fx+ cb (fx+ c 4)) 1 c))
+            (let* (((m2 !i64-vec) (merge-sort (fill-offsets m1 (fx+ cb 2) blk 0 c) ps (fx+ cb 2) (fx+ cb (fx+ c 4)) c))
                    (hdr (fx- (reg m2 tmp1) 2))
                    ((m3 !i64-vec) (canon-digest m2 ps (fx+ hdr 2) c))
                    (d0 (reg m3 tmp1)) (d1 (reg m3 tmp2)))
