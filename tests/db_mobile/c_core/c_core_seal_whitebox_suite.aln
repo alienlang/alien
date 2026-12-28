@@ -2,7 +2,7 @@
 ;;; seal_open_segment_from_file & WAL chunking in adm_core.c (unit framing/wipe/OOM + E2E checkpoint/open/WAL).
 
 (import adm_test_ffi :as tf)
-(import adm_abi :only (abi-const))
+(import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size))
 
 (extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
@@ -21,20 +21,22 @@
 (extern-c c-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
 (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
 (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
-(extern-c c-wb-reset "swb_reset" ((track i64) (poison i64) (fail i64) (wipe-min i64)) -> c-ptr)
-(extern-c c-wb-hooks "swb_set_store_hooks" ((size c-ptr) (read c-ptr)) -> void)
-(extern-c c-wb-unit "swb_unit_call" ((open c-ptr) (kind i64) (fn c-str) (fsz u64) (exact bool) (opl c-ptr)) -> i32)
-(extern-c c-wb-capture "swb_capture" ((db c-ptr) (sn c-ptr) (kind i64) (fsz u64)) -> i32)
-(extern-c c-wb-wrap "swb_install_wraps" ((sh c-ptr)) -> void)
-(extern-c c-wb-unwrap "swb_restore_wraps" ((sh c-ptr)) -> void)
-(extern-c c-ckpt-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
-(extern-c c-st-size "adm_store_handle_file_size" ((h c-ptr) (nm c-ptr) (osz c-ptr)) -> i32)
-(extern-c c-st-read "adm_store_handle_read_file" ((h c-ptr) (nm c-ptr) (off u64) (dst c-ptr) (mx u64) (ogot c-ptr)) -> i32)
+(extern-c c-wb-reset "swb_reset" ((track i64) (poison i64) (fail i64) (wipe-min i64)) -> i32)
+(extern-c c-wb-free "swb_free" ((p c-ptr)) -> void)
+(extern-c c-seal-hook "swb_seal_hook" ((k i32)) -> c-ptr)
+(extern-c c-self "pthread_self" () -> u64)
+(extern-c c-mu-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
 
-;; Word i of the C hooks (struct WbWords of c_core_seal_whitebox_shim.c), whose address word 1 of the suites keeps.
+;; A static function of adm_core.c, whose symbol seal_sdk_e2e_suite.aln makes global for this program.
+(abi-extern c-seal-open "seal_open_segment_from_file")
+(abi-extern c-ckpt-hook "adm_test_set_ckpt_post_flush_hook")
+(abi-extern c-st-size "adm_store_handle_file_size")
+(abi-extern c-st-read "adm_store_handle_read_file")
+
+;; Word i of the hooks that run on the engine's thread, as c_core_seal_whitebox_hooks.aln describes them.
 (def- wb ((i i64)) -> int !ffi (ffi-read-i64 (tf/word 1) (fx* 8 i)))
 
-;; Stores v in word i of the C hooks.
+;; Stores v in word i of these hooks.
 (def- wb! ((i i64) (v int)) -> i64 !ffi (ffi-write-i64 (tf/word 1) (fx* 8 i) v) 0)
 
 ;; Recorded blocks that are not freed.
@@ -52,7 +54,7 @@
 ;; Forget the recorded allocations. Record, and fill with A5h, the ones to come; fail the nth one (0: none); note freed blocks of
 ;; at least wipe-min bytes (0: none) that are all zeros.
 (def- track-allocs ((track bool) (poison bool) (fail-nth i64) (wipe-min i64)) -> i64 !ffi
-  (tf/set-word! 1 (c-wb-reset (if track 1 0) (if poison 1 0) fail-nth wipe-min)) 0)
+  (c-wb-reset (if track 1 0) (if poison 1 0) fail-nth wipe-min))
 
 ;; State of the Alien hooks (word 7 of the suites, 144 bytes). Store reads: 0 mode, 8 status, 16 length and 24 fill byte of unit
 ;; reads, 32 bytes to drop, 40 bytes to add to the file size, 48 forced size, 56 target file name, 64 longest read.
@@ -94,7 +96,8 @@
   (let ((want (tf/read-cstr (ffi-read-ptr (hk) 56) 128)) (name (tf/read-cstr nm 256)))
     (cond ((equal want "") nil) ((equal want "log-*") (tf/str-starts-with name "log-")) (t (equal name want)))))
 
-;; C hook of adm_store_handle_file_size.
+;; adm_store_handle_file_size as adm_core.c sees it: the build renames its calls to the exports of this file. The core makes them
+;; on its caller's thread.
 (def- on-size ((h int) (nm int) (osz int)) -> i64 !ffi
   (tf/will-write osz 8 8)
   (let ((hit (target-p nm)))
@@ -107,7 +110,7 @@
 ;; Fills dst with n bytes of value v and reports them as read.
 (def- read-fill ((dst int) (n i64) (v i64) (ogot int)) -> i64 !ffi (tf/mem-set dst v n) (ffi-write-i64 ogot 0 n) 0)
 
-;; C hook of adm_store_handle_read_file.
+;; adm_store_handle_read_file as adm_core.c sees it.
 (def- on-read ((h int) (nm int) (off int) (dst int) (mx-u int) (ogot int)) -> i64 !ffi
   (tf/will-write ogot 8 8)
   (let ((mode (hk-get 0)) (mx (tf/i64-of mx-u)))
@@ -122,6 +125,9 @@
          st))
       ((fx> (hk-get 48) 0) (read-fill dst mx 90 ogot))
       (t (c-st-read h nm off dst mx-u ogot)))))
+
+(abi-export "swb_file_size" on-size "adm_store_handle_file_size" :on-error -1)
+(abi-export "swb_read_file" on-read "adm_store_handle_read_file" :on-error -1)
 
 ;; True iff no byte of p[i..n) is the poison A5h.
 (def- no-poison-p ((p int) (i i64) (n i64)) -> bool !ffi (or (fx>= i n) (and (not (fx= (ffi-read-u8 p i) 165)) (no-poison-p p (fx+ i 1) n))))
@@ -140,10 +146,48 @@
       ((and (fx> rc 0) (<= rc cap)) (tf/mem-set dst 66 rc)))
     rc))
 
+;; Offset of segment_open in a shell.
+(def- open-off () -> i64 !ffi (tf/host-pick (abi-off "AdmShell" "seal_ops.segment_open")))
+
+;; Offset of log_unseal in a shell.
+(def- unseal-off () -> i64 !ffi (tf/host-pick (abi-off "AdmShell" "seal_ops.log_unseal")))
+
+;; A shell without an engine that this thread owns, whose segment_open is the function at open.
+(def- bare-shell ((open int)) -> int !ffi
+  (let ((sh (tf/xalloc (tf/host-pick (abi-size "AdmShell")))))
+    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "use_r1_direct")) 1)
+    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "direct_caller_mode")) 1)
+    (ffi-write-u64 sh (tf/host-pick (abi-off "AdmShell" "owner_tid")) (c-self))
+    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "thread_running")) 1)
+    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "has_seal_ops")) 1)
+    (ffi-write-ptr sh (open-off) open)
+    sh))
+
+;; seal_open_segment_from_file on such a shell and an empty store handle; the length of the plaintext, which it frees, goes to opl.
+(def- open-bare ((open int) (kind i64) (fn str) (fsz i64) (exact bool) (opl int)) -> i64 !ffi
+  (let ((sh (bare-shell open)) (st (tf/xalloc (tf/sizeof-store-handle))) (nm (tf/xalloc-cstr fn)) (opt (tf/xalloc 8)))
+    (ffi-write-u64 opl 0 0)
+    (let ((rc (c-seal-open sh st 1 kind nm fsz exact opt opl)))
+      (c-wb-free (ffi-read-ptr opt 0))
+      (tf/xfree opt) (tf/xfree nm) (tf/xfree st) (tf/xfree sh)
+      rc)))
+
+;; Opens segment sn of db like the engine does and keeps its plaintext in words 10 and 11 of the hooks. Returns the status.
+(def- capture ((db int) (sn int) (kind i64) (fsz int)) -> i64 !ffi
+  (c-seal-open (ffi-read-ptr db (tf/host-pick (abi-off "AdmDbHandle" "shell"))) (ffi-ptr-add db (tf/host-pick (abi-off "AdmDbHandle" "store_h")))
+               (ffi-read-i64 db (tf/host-pick (abi-off "AdmDbHandle" "seal_kr"))) kind sn fsz t
+               (ffi-ptr-add (tf/word 1) 80) (ffi-ptr-add (tf/word 1) 88)))
+
+;; Sends the segment opens and log unseals of shell sh through the hooks, or back to the engine.
+(def- wrap-seal ((sh int)) -> i64 !ffi
+  (wb! 13 (ffi-read-ptr sh (open-off))) (wb! 14 (ffi-read-ptr sh (unseal-off)))
+  (ffi-write-ptr sh (open-off) (c-seal-hook 0)) (ffi-write-ptr sh (unseal-off) (c-seal-hook 1)) 0)
+(def- unwrap-seal ((sh int)) -> i64 !ffi (ffi-write-ptr sh (open-off) (wb 13)) (ffi-write-ptr sh (unseal-off) (wb 14)) 0)
+
 ;; One call of seal_open_segment_from_file on a mock seal engine that returns rc; the plaintext length goes to opl.
 (def- unit-open ((kind i64) (fn str) (fsz i64) (exact bool) (rc i64) (dirty bool) (opl int)) -> i64 !ffi
   (hk-name! 128 fn) (hk-put 72 0) (hk-put 112 rc) (hk-put 120 (if dirty 1 0))
-  (c-wb-unit (ffi-callback mock-open ((kr i64) (kind i64) (req c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64) kind fn fsz exact opl))
+  (open-bare (abi-callback "AdmShell.seal_ops.segment_open" mock-open) kind fn fsz exact opl))
 
 ;; True iff the mock was called n times.
 (def- mock-calls-p ((n i64)) -> bool !ffi (fx= (hk-get 72) n))
@@ -239,7 +283,7 @@
       0
       (let ((sz (tf/xalloc 8)))
         (if (and (fx= (c-st-size (c-db-sth db) sn sz) 0) (> (ffi-read-u64 sz 0) 32)
-                 (fx= (c-wb-capture db sn (if (tf/str-ends-with name "-2.adms") (abi-const "ADM_SEG_KIND_REGISTERS") (abi-const "ADM_SEG_KIND_ROWS"))
+                 (fx= (capture db sn (if (tf/str-ends-with name "-2.adms") (abi-const "ADM_SEG_KIND_REGISTERS") (abi-const "ADM_SEG_KIND_ROWS"))
                                     (ffi-read-u64 sz 0)) 0))
           (hook-reads (mode-short) name 0 0 16)
           0)
@@ -248,7 +292,7 @@
 ;; A checkpoint whose readback of seg-name comes 16 bytes short must fail before the seal engine sees it.
 (def- check-ckpt-short-rb ((chk int) (db int) (seg-name str) (resp int) (rlen int) (lbl str)) -> i64 (!io !ffi)
   (hk-name! 136 seg-name) (wb! 12 0)
-  (c-ckpt-hook (ffi-callback on-flushed ((db c-ptr) (sn c-ptr) (ctx c-ptr)) -> void) 0)
+  (c-ckpt-hook (abi-callback "typedef AdmCkptTestHookFn" on-flushed) 0)
   (let* ((st (c-db-ckpt db resp 262144 rlen)) (captured (not (= (wb 10) 0))) (opens (wb 12)))
     (c-ckpt-hook 0 0) (hook-reads (mode-real) "" 0 0 0)
     (tf/xfree (ffi-read-ptr (tf/word 1) 80)) (wb! 10 0)
@@ -288,7 +332,7 @@
            (sh (ffi-read-ptr osh 0)))
       (tf/chk-ok chk (and (fx= src 0) (not (= sh 0))) "e2e: shell_create")
       (ffi-write-i32 (c-sh-st sh) flt-off 2)
-      (c-wb-wrap sh)
+      (wrap-seal sh)
       (fill-key32 k-did 10 0) (fill-key32 k-ar 50 0) (fill-key32 k-sy 90 0)
       (ffi-write-ptr scfg 0 k-did) (ffi-write-u64 scfg 8 32)
       (ffi-write-ptr scfg 16 k-ar) (ffi-write-u64 scfg 24 32)
@@ -354,7 +398,7 @@
         (tf/chk-ok chk (and (fx= zrc -6) (= db6 0)) "e2e: 0-byte read on >1 MiB unsealed WAL fails closed with ADM_ERR_CORRUPT"))
       (tf/chk-ok chk (fx= (c-db-destroy sh "wb_plain_wal_db") 0) "e2e: destroy wb_plain_wal_db")
       (tf/chk-ok chk (fx= (c-db-destroy sh "wb_seal_db") 0) "e2e: destroy wb_seal_db")
-      (c-wb-unwrap sh)
+      (unwrap-seal sh)
       (tf/chk-ok chk (fx= (c-sh-del sh) 0) "e2e: shell_destroy"))
     (tf/xfree pr) (tf/xfree pt) (tf/xfree cfg) (tf/xfree osh)
     (tf/xfree k-did) (tf/xfree k-ar) (tf/xfree k-sy) (tf/xfree scfg)
@@ -364,10 +408,9 @@
 
 ;; Entrypoint: run unit and E2E seal white-box checks.
 (def main () -> i64 (!io !fs-ro !ffi !try)
-  (let ((chk (tf/chk-new)) (hooks (tf/set-word! 7 (tf/xalloc 144))))
+  (let ((chk (tf/chk-new)) (hooks (tf/set-word! 7 (tf/xalloc 144))) (state (tf/set-word! 1 (tf/xalloc 131264))))
+    (if (fx= (c-mu-init (ffi-ptr-add state 128) 0) 0) nil (error "no mutex for the hooks"))
     (hook-reads (mode-real) "" 0 0 0)
-    (c-wb-hooks (ffi-callback on-size ((h c-ptr) (nm c-ptr) (osz c-ptr)) -> i32)
-                (ffi-callback on-read ((h c-ptr) (nm c-ptr) (off u64) (dst c-ptr) (mx u64) (ogot c-ptr)) -> i32))
     (run-unit-seal-open-tests chk)
     (run-e2e-seal-tests chk)
     (tf/xfree (ffi-read-ptr hooks 56)) (tf/xfree (ffi-read-ptr hooks 128)) (tf/xfree (ffi-read-ptr hooks 136)) (tf/xfree hooks)

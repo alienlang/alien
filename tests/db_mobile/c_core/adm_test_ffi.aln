@@ -4,12 +4,12 @@
 (module adm_test_ffi
   (import adm_abi :only (abi-off abi-width abi-get abi-set! abi-size abi-const))
   (export xalloc xalloc-dirty xfree xalloc-cstr xalloc-bytes mem-copy mem-set mem-eq will-read will-write will-read-field will-write-field read-cstr write-cstr-at
-          str-contains str-starts-with str-ends-with bytes-of repeat-byte word set-word! i64-of
-          host-sysname is-darwin-p is-linux-p clock-monotonic f-fullfsync errno eio enospc enoent eintr-p
+          str-contains str-starts-with str-ends-with bytes-of repeat-byte word set-word! i64-of c-symbol host-pick
+          host-sysname is-darwin-p is-linux-p clock-monotonic f-fullfsync errno set-errno! linux-call eio enospc enoent eintr-p
           o-rdonly o-rdonly-dir o-rdonly-nofollow o-rdwr-nofollow o-wronly o-wronly-append o-create-trunc-rdwr o-create-trunc
           o-create-trunc-wr o-create-excl-wr
           fd-open fd-open-mode fd-openat fd-close fd-write-all fd-is-dir fcntl-cmd unlinkat-p count-open-fds
-          file-exists-p mkdir-700 rmdir-p unlink-p lstat-kind file-size is-reg-0600-nlink1 dev-maj-min getenv
+          file-exists-p mkdir-700 rmdir-p unlink-p lstat-kind file-size is-reg-0600-nlink1 dev-maj-min dev-major dev-minor getenv
           flip-byte-at write-slot-umask0 errno-is-wouldblock flock-try-ex waitpid-eintr kill-child killed-p exited-ok-p
           dirent-name read-dir-checked rm-rf rm-rf-ok write-file-flags write-file-exact mktemp-dir find-ed-dir
           chk-new chk-free chk-inc chk-ok chk-checks chk-fails chk-skips chk-skip-inc
@@ -31,16 +31,19 @@
   (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
   (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
-  (extern-c c-t-openat "adm_t_openat" ((dfd i32) (nm c-str) (flags i32) (mode u32)) -> i32)
-  (extern-c c-t-errno "adm_t_errno" () -> c-ptr)
-  (extern-c c-t-dev-split "adm_t_dev_split" ((dev u64) (out2 c-ptr)) -> void)
-  (extern-c c-t-words "adm_t_words" () -> c-ptr)
+  ;; For macOS only: openat(2) is variadic, and Apple arm64 passes its mode on the stack, where the ninth argument goes.
+  (extern-c c-openat "openat" ((dfd i32) (nm c-str) (flags i32) (mode u32) (x4 i64) (x5 i64) (x6 i64) (x7 i64) (apple-mode i64)) -> i32)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c c-t-word "adm_t_word" ((i i64)) -> u64)
+  (extern-c c-t-word-set "adm_t_word_set" ((i i64) (v u64)) -> i64)
+  (extern-c c-t-syscall "adm_t_syscall" ((nr i64) (a i64) (p c-ptr) (b i64) (c i64)) -> i64)
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-abort "abort" () -> void)
   (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
   (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  ;; For macOS only. Without a third argument even a variadic call passes nothing on the stack.
   (extern-c c-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
   (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
   (extern-c c-unlinkat "unlinkat" ((dfd i32) (nm c-str) (flags i32)) -> i32)
@@ -121,7 +124,7 @@
   ;; code of a fake would be reported. The rule for callbacks, fakes, threads and the helpers of this module: before Alien reads
   ;; or writes through a pointer that comes from the engine, the pointer is checked for the alignment of its C type and the range
   ;; goes through a libc call that the sanitizers intercept. read-cstr, mem-copy, mem-set and mem-eq do the latter themselves;
-  ;; will-read and will-write do both for plain loads and stores. planted_memory.c keeps faults of each kind as a check. The
+  ;; will-read and will-write do both for plain loads and stores. planted_memory.aln keeps faults of each kind as a check. The
   ;; suites' own accesses to a store by the offset of its faults are not covered. ----
 
   ;; Ends the process unless p has alignment align, which its C type requires (1: bytes).
@@ -215,17 +218,18 @@
   (def is-linux-p () -> bool !ffi
     (equal (host-sysname) "Linux"))
 
-  ;; One of the process-wide words: 0 suite threads (adm_test_threads), 1 mock engine or C hooks of the seal suite, 2 checkpoint
-  ;; tamper state, 3 pwrite hook state, 4 host kind, 5 pread limit and 6 limited preads of the wrap suite, 7 the Alien hooks of
-  ;; the wrap and seal suites.
-  (def word ((i i64)) -> int !ffi (ffi-read-u64 (c-t-words) (fx* 8 i)))
+  ;; One of the process-wide words: 0 suite threads (adm_test_threads), 1 mock engine, hooks of the two white-box suites or engine
+  ;; table of the reopen suite, 2 checkpoint tamper state, 3 pwrite hook state, 4 host kind, 5 pread limit and 6 limited preads
+  ;; of the wrap suite, 7 the other hooks of the wrap and seal suites, 8 the function that finds errno, 9 whether the fault suite
+  ;; wraps and hooks the sync calls.
+  (def word ((i i64)) -> int !ffi (c-t-word i))
 
   ;; Stores v in process-wide word i and returns it.
-  (def set-word! ((i i64) (v int)) -> int !ffi (ffi-write-u64 (c-t-words) (fx* 8 i) v) v)
+  (def set-word! ((i i64) (v int)) -> int !ffi (c-t-word-set i v) v)
 
   ;; This host's number of a triple of adm_abi.aln (-1: the row does not apply to it). Word 4 keeps the host kind plus 1.
   (def- host-pick ((v (vec (? i64)))) -> i64 !ffi
-    (let ((k (ffi-read-u8 (c-t-words) 32)))
+    (let ((k (i64-of (word 4))))
       (if (fx= k 0) (progn (set-word! 4 (fx+ (host-kind) 1)) (host-pick v)) (or (at v (fx- k 1)) -1))))
 
   ;; Header-checked open(2) flags; the names spell out all flags of each set except this one, O_CLOEXEC.
@@ -270,8 +274,27 @@
   ;; fcntl(2) command F_FULLFSYNC of macOS; -1 on Linux.
   (def f-fullfsync () -> i64 !ffi (host-pick (abi-const "F_FULLFSYNC")))
 
+  ;; Address of a C symbol of this process, or 0. A variable of the engine is found only in a program linked with -rdynamic.
+  (def c-symbol ((nm str)) -> int !ffi (c-dlsym (if (is-darwin-p) 18446744073709551614 0) nm))
+
+  ;; Address of this thread's errno. Its function has another name on each system. A successful look-up leaves errno alone.
+  (def- errno-ptr () -> int !ffi
+    (let* ((known (word 8))
+           (f (if (= known 0) (set-word! 8 (c-symbol (if (is-darwin-p) "__error" "__errno_location"))) known)))
+      (call-c-fn (c-fn () -> c-ptr) f)))
+
   ;; errno of the last failed call.
-  (def errno () -> i64 !ffi (ffi-read-i32 (c-t-errno) 0))
+  (def errno () -> i64 !ffi (ffi-read-i32 (errno-ptr) 0))
+
+  ;; Sets errno, for a fake that fails like a C function.
+  (def set-errno! ((e i64)) -> i64 !ffi (ffi-write-i32 (errno-ptr) 0 e) 0)
+
+  ;; Linux system call nr with a result like that of its C function: -1 and errno for a failure. openat, fcntl and syscall of the C
+  ;; library are variadic: on x86-64 a caller must set %al, which a call of a fixed extern-c signature does not.
+  (def linux-call ((nr i64) (a i64) (p int) (b i64) (c i64)) -> int !ffi (call-result (c-t-syscall nr a p b c)))
+
+  ;; The result of a C function for the raw result r of a system call.
+  (def- call-result ((r int)) -> int !ffi (if (< r 0) (progn (set-errno! (i64-of (- 0 r))) -1) r))
 
   ;; Errno value of a failed device.
   (def eio () -> i64 (abi-const "EIO"))
@@ -292,10 +315,15 @@
   (def fd-open-mode ((path str) (flags i64) (mode i64)) -> i64 !ffi (fd-openat (host-pick (abi-const "AT_FDCWD")) path flags mode))
 
   ;; Open path relative to directory fd.
-  (def fd-openat ((dfd i64) (nm str) (flags i64) (mode i64)) -> i64 !ffi (c-t-openat dfd nm flags mode))
+  (def fd-openat ((dfd i64) (nm str) (flags i64) (mode i64)) -> i64 !ffi
+    (let ((nr (host-pick (abi-const "SYS_openat"))))
+      (if (fx< nr 0)
+        (c-openat dfd nm flags mode 0 0 0 0 mode)
+        (let* ((p (xalloc-cstr nm)) (r (c-t-syscall nr dfd p flags mode))) (xfree p) (i64-of (call-result r))))))
 
   ;; fcntl(fd, cmd) without a third argument.
-  (def fcntl-cmd ((fd i64) (cmd i64)) -> i64 !ffi (c-fcntl fd cmd))
+  (def fcntl-cmd ((fd i64) (cmd i64)) -> i64 !ffi
+    (let ((nr (host-pick (abi-const "SYS_fcntl")))) (if (fx< nr 0) (c-fcntl fd cmd) (i64-of (linux-call nr fd cmd 0 0)))))
 
   ;; Unlink nm, or remove it if it is a directory, relative to directory fd.
   (def unlinkat-p ((dfd i64) (nm str) (is-dir bool)) -> i64 !ffi (c-unlinkat dfd nm (if is-dir (host-pick (abi-const "AT_REMOVEDIR")) 0)))
@@ -315,7 +343,7 @@
   (def- count-fds-loop ((fd i64) (fgetfd i64) (acc i64)) -> i64 !ffi
     (if (fx>= fd 1024)
       acc
-      (count-fds-loop (fx+ fd 1) fgetfd (if (fx>= (c-fcntl fd fgetfd) 0) (fx+ acc 1) acc))))
+      (count-fds-loop (fx+ fd 1) fgetfd (if (fx>= (fcntl-cmd fd fgetfd) 0) (fx+ acc 1) acc))))
 
   ;; Return the count of open file descriptors in [0..1024).
   (def count-open-fds () -> i64 !ffi
@@ -357,7 +385,7 @@
                           (read-uint p (abi-off "struct stat" "st_dev") (host-pick (abi-width "struct stat" "st_dev"))))
                nil)))
       (xfree p)
-      (ffi-write-i32 (c-t-errno) 0 e)
+      (ffi-write-i32 (errno-ptr) 0 e)
       r))
 
   ;; Metadata of path, following a symlink.
@@ -390,10 +418,21 @@
     (let* ((p (xalloc-dirty (host-pick (abi-size "struct stat")))) (st (stat-of p (c-fstat fd p))))
       (and (not (null st)) (fx= (mode-kind (stat-mode st)) 2))))
 
+  ;; Bits lo to lo + 31 of dev.
+  (def- dev-bits ((dev int) (lo i64)) -> i64 (i64-of (mod (/ dev (fxshl 1 lo)) 4294967296)))
+
+  ;; major() of the 64-bit Linux device number dev: its bits 8 to 19, below its bits 44 to 63.
+  (def dev-major ((dev int)) -> i64 (fxor (fxand (dev-bits dev 8) 4095) (fxand (dev-bits dev 32) 4294963200)))
+
+  ;; minor() of it: its bits 0 to 7, below its bits 20 to 43.
+  (def dev-minor ((dev int)) -> i64 (fxor (fxand (dev-bits dev 0) 255) (fxand (dev-bits dev 12) 4294967040)))
+
   ;; Read Linux st_dev (major, minor) into out2[0..1]; returns true on success.
   (def dev-maj-min ((path str) (out2 int)) -> bool !ffi
     (let ((st (if (is-linux-p) (stat-path path) nil)))
-      (if (null st) nil (progn (c-t-dev-split (stat-dev st) out2) t))))
+      (if (null st)
+        nil
+        (progn (ffi-write-u64 out2 0 (dev-major (stat-dev st))) (ffi-write-u64 out2 8 (dev-minor (stat-dev st))) t))))
 
   ;; Flip byte at offset off in path with XOR mask and fsync; returns true on success.
   (def flip-byte-at ((path str) (off i64) (mask i64)) -> bool !ffi
@@ -446,7 +485,7 @@
     (let ((dp (c-opendir path)))
       (if (= dp 0)
         (cons nil nil)
-        (let* ((res (read-dir-loop dp (c-t-errno) nil)) (crc (c-closedir dp)))
+        (let* ((res (read-dir-loop dp (errno-ptr) nil)) (crc (c-closedir dp)))
           (if (and (car res) (fx= crc 0)) res (cons nil nil))))))
 
   ;; Recursively remove directory entries without following symlinks; propagates errors.

@@ -3,6 +3,7 @@
 (module c_core_runner.c_core_suite_native
   (import sh :as sh)
   (import str :as s)
+  (import c_core.c_core_objs :as objs)
   (import c_core_test_core_s_helpers :as cs)
   (import c_core_test_native_policy :as native)
   (import c_core_runner.c_core_suite_build)
@@ -233,87 +234,111 @@
           (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
           (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))
 
-  ;; Compile c_hostile_fuzz_suite.aln as --lib, link -DADM_FUZZ_LIBFUZZER driver, verify normal/>1MiB==0 & SIGABRT.
-  (def run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (obj (sh/path-join wd "c_hostile_fuzz_lib.o"))
-           (drv (sh/path-join wd "libfuzz_smoke_driver.c"))
-           (exe (sh/path-join wd "c_hostile_fuzz_libfuzzer_smoke")))
-      (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
-                                  "--strict-types" "-O2" "--lib" "--lib-dir" (sh/path-join root "lib")
-                                  "--file" (sh/path-join root "tests/db_mobile/c_core/c_hostile_fuzz_suite.aln")
-                                  "--out-obj" obj) "")
-               "libfuzzer --lib compile" 1
-        (write-file drv
-          (lines
-            "#define _POSIX_C_SOURCE 200809L"
-            "#include <errno.h>" "#include <signal.h>" "#include <stddef.h>" "#include <stdint.h>"
-            "#include <stdio.h>" "#include <stdlib.h>" "#include <string.h>"
-            "#include <sys/wait.h>" "#include <unistd.h>"
-            "extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);"
-            (:fn "static int expect_sigabrt(void (*fn)(void))"
-              "fflush(NULL); pid_t p = fork(); if (p < 0) return 0; if (p == 0) { fn(); _exit(42); }"
-              "int st = 0; pid_t r; do { r = waitpid(p, &st, 0); } while (r < 0 && errno == EINTR);"
-              "return (r == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ? 1 : 0;")
-            "static void case_fail_arg(void) { (void)LLVMFuzzerTestOneInput(NULL, 1u); }"
-            (:fn "static void case_fail_oracle(void)"
-              "static const uint8_t b[] = \"ADMN\";"
-              "setenv(\"ADM_FUZZ_FORCE_FAIL\", \"1\", 1); (void)LLVMFuzzerTestOneInput(b, 4u);")
-            (:fn "int main(void)"
-              "static const uint8_t s1[] = \"ADMN\", s2[] = \"24 1 8:1 / / rw - ext4 /dev/sda1 rw\\n\";"
-              "uint8_t *big = (uint8_t *)calloc(1u, 1048577u);" (:req 1 "big")
-              "int fail = LLVMFuzzerTestOneInput((const uint8_t *)\"\", 0u) ? 2 :"
-              "           LLVMFuzzerTestOneInput(s1, 4u) ? 3 :"
-              "           LLVMFuzzerTestOneInput(s2, sizeof(s2) - 1u) ? 4 :"
-              "           LLVMFuzzerTestOneInput(big, 1048577u) ? 5 : 0;"
-              "free(big); if (fail) return fail;"
-              (:req 6 "expect_sigabrt(case_fail_arg)") (:req 7 "expect_sigabrt(case_fail_oracle)") "return 0;")))
-        (let* ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
-                                                        "ext/db_mobile/core/adm_core.c"
-                                                        "tests/db_mobile/c_core/adm_test_posix_shim.c") nil)
-                             (append (list drv obj hc-obj) (leaf-objs wd))))
-               (defs (list "-DADM_NO_NATIVE_ENGINE" "-DADM_FUZZ_LIBFUZZER")))
-          (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir (list "-O1" "-g") defs)
-                                        (append srcs (list "-pthread" "-lm" "-o" exe))) "")
-                   "libfuzzer smoke link" 1
-            (let ((rr (sh/exec-cmd (list exe) "")))
-              (if (fx= (at rr 0) 0)
-                (progn (print (cat "[PASS] c_hostile_fuzz_libfuzzer_smoke"
-                                   " (normal=0, >1MiB=0, invalid-arg=SIGABRT, oracle-fail=SIGABRT)")) 0)
-                (progn (print-err (cat "[FAIL] libfuzzer smoke rc=" (str (at rr 0)) " " (at rr 2))) 1))))))))
+  ;; Alien driver of the libFuzzer entry. Its argument selects one case: "null" passes a null pointer, "no-start" takes every thread
+  ;; key first, so that the library cannot start, "late-start" gives one of them back, "one" runs a small input, and "all" the
+  ;; accepted ones: none, short, a mountinfo line and over 1 MiB. It returns the sum of the results.
+  (def- fuzz-drv-src () -> str
+    (lines
+      "(extern-c c-fuzz \"LLVMFuzzerTestOneInput\" ((data c-ptr) (size u64)) -> i32)"
+      "(extern-c c-key-new \"pthread_key_create\" ((key c-ptr) (free c-ptr)) -> i32)"
+      "(extern-c c-key-del \"pthread_key_delete\" ((key u32)) -> i32)"
+      "(def- take-keys ((k int)) -> i64 !ffi (if (fx= (c-key-new k 0) 0) (take-keys k) 0))"
+      "(def- run-str ((s str)) -> i64 !ffi"
+      "  (let ((b (ffi-alloc-buf (fx+ (len s) 1)))) (ffi-write-bytes b (len s) s) (c-fuzz b (len s))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((mode (nth 1 (sys-argv))) (k (ffi-alloc-buf 8)))"
+      "    (cond ((equal mode \"null\") (c-fuzz 0 1))"
+      "          ((equal mode \"one\") (run-str \"ADMN\"))"
+      "          ((equal mode \"no-start\") (take-keys k) (run-str \"ADMN\"))"
+      "          ((equal mode \"late-start\") (take-keys k) (c-key-del (ffi-read-u32 k 0)) (run-str \"ADMN\"))"
+      "          (t (fx+ (fx+ (run-str \"\") (run-str \"ADMN\"))"
+      "                  (fx+ (run-str \"24 1 8:1 / / rw - ext4 /dev/sda1 rw\\n\") (c-fuzz (ffi-alloc-buf 1048577) 1048577)))))))"))
 
-  ;; Link each suite of plants, #(suite kind report), with objs and fault kind of planted_memory.c, run it under the command prefix
-  ;; pre and require it to fail with that report, or to pass for kind 0, which plants nothing; returns the number of wrong results.
-  (def- run-plants ((wd str) (link (list str)) (objs (list str)) (pre (list str)) (plants (list (vec any))) (bad i64)) -> i64 (!io !fs-ro !exec)
+  ;; The cases of that driver: argument, whether an oracle fails, exit status. 134 is SIGABRT.
+  (def- fuzz-cases () -> (list (vec any))
+    (list (vec "all" nil 0) (vec "null" nil 134) (vec "one" nil 0) (vec "one" t 134) (vec "no-start" nil 134) (vec "late-start" nil 0)))
+
+  ;; Run the cases xs of driver exe; returns the number of wrong results.
+  (def- run-fuzz-cases ((exe str) (xs (list (vec any))) (bad i64)) -> i64 (!io !exec)
+    (if (null xs)
+      bad
+      (let* ((x (car xs)) (env (if (at x 1) (list (cons "ADM_FUZZ_FORCE_FAIL" "1")) nil))
+             (r (sh/exec-env env (list exe (at x 0)) nil)) (ok (fx= (at r 0) (at x 2))))
+        (if ok nil (print-err (cat "[FAIL] libfuzzer smoke " (at x 0) (if (at x 1) " with a failed oracle" "") ": rc=" (str (at r 0)) ", expected "
+                                   (str (at x 2)) " " (at r 1) (at r 2))))
+        (run-fuzz-cases exe (cdr xs) (if ok bad (fx+ bad 1))))))
+
+  ;; Compile c_hostile_fuzz_suite.aln as --lib and its libFuzzer entry, link them to the driver and run its cases.
+  (def run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (tgt (native/host-alien-target))
+           (alien (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")))
+           (obj (sh/path-join wd "c_hostile_fuzz_lib.o")) (entry (sh/path-join wd "c_hostile_fuzz_entry.o"))
+           (drv (sh/path-join wd "libfuzz_smoke_driver.aln")) (drv-obj (sh/path-join wd "libfuzz_smoke_driver.o"))
+           (exe (sh/path-join wd "c_hostile_fuzz_libfuzzer_smoke")) (_w (write-file drv (fuzz-drv-src))))
+      (run-steps
+        (try-cmd (sh/exec-cmd (append alien (list "--lib" "--lib-prefix" "fuzz_"
+                                                  "--file" (sh/path-join root "tests/db_mobile/c_core/c_hostile_fuzz_suite.aln")
+                                                  "--out-obj" obj)) "") "libfuzzer --lib compile" 1 0)
+        (try-cmd (sh/exec-cmd (objs/fuzz-entry-argv root tgt entry) "") "libfuzzer entry compile" 1 0)
+        (try-cmd (sh/exec-cmd (append alien (list "--file" drv "--out-obj" drv-obj)) "") "libfuzzer driver compile" 1 0)
+        (let ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c") nil)
+                            (append (list drv-obj entry obj (or (ensure-helper root wd "adm_test_state") "") hc-obj) (leaf-objs wd))))
+              (link-fl (append (objs/fuzz-entry-flags (s/contains tgt "apple")) (list "-pthread" "-lm" "-ldl" "-o" exe))))
+          (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_NO_NATIVE_ENGINE")) (append srcs link-fl)) "")
+                   "libfuzzer smoke link" 1 0))
+        (let ((bad (run-fuzz-cases exe (fuzz-cases) 0)))
+          (if (fx= bad 0)
+            (print (cat "[PASS] c_hostile_fuzz_libfuzzer_smoke"
+                        " (normal=0, >1MiB=0, invalid-arg=SIGABRT, oracle-fail=SIGABRT, library-not-started=SIGABRT)"))
+            nil)
+          bad))))
+
+  ;; Link flags of a suite with planted_memory.aln between it and the engine.
+  (def- plant-flags ((unit str)) -> (list str)
+    (append (objs/wrap-flags '(("adm_host_cmd_ptr" . "plant_adm_host_cmd_ptr") ("adm_host_wait_cmd" . "plant_adm_host_wait_cmd")
+                               ("adm_db_set_durability_lost_cb" . "plant_adm_db_set_durability_lost_cb")))
+            (if (equal unit "c_store_wrap_test")
+              (cons "-Wl,--defsym=adm_w_name_errno=plant_on_name" (objs/wrap-flags (store-wraps)))
+              ;; Only the wrap suite has a hook that reads file names.
+              (list "-Wl,--defsym=adm_w_on_name=0"))))
+
+  ;; Run each of plants, #(suite kind report), on the programs whose paths start with exe, under the command prefix pre, and require
+  ;; it to fail with that report, or to pass for kind 0, which plants nothing; returns the number of wrong results.
+  (def- run-plants ((wd str) (exe str) (pre (list str)) (plants (list (vec any))) (bad i64)) -> i64 (!io !fs-ro !exec)
     (if (null plants)
       bad
-      (let* ((unit (at (car plants) 0)) (kind (str (at (car plants) 1))) (report (at (car plants) 2)) (exe (sh/path-join wd (cat "planted_" unit kind)))
-             (suite-objs (if (equal unit "c_store_conformance_test")
-                           (list (sh/path-join wd (cat unit ".o")) (sh/path-join wd "c_store_conformance.o"))
-                           (list (sh/path-join wd (cat unit ".o")))))
-             (rc (sh/exec-cmd (append link (cons (cat "-DADM_PLANT=" kind)
-                                                 (append suite-objs (append objs (list "-pthread" "-lm" "-o" exe))))) ""))
-             (ran (fx= (at rc 0) 0))
-             (env (list (cons "ASAN_OPTIONS" "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1") (cons "TMPDIR" wd)))
-             (rr (if ran (sh/exec-env env (append pre (list exe)) nil) rc))
-             (seen (and ran (if (equal kind "0") (fx= (at rr 0) 0) (not (fx= (at rr 0) 0))) (s/contains (cat (at rr 1) (at rr 2)) report))))
+      (let* ((unit (at (car plants) 0)) (kind (str (at (car plants) 1))) (report (at (car plants) 2))
+             (env (list (cons "ADM_PLANT" kind) (cons "TMPDIR" wd)
+                        (cons "ASAN_OPTIONS" "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1")))
+             (rr (sh/exec-env env (append pre (list (cat exe unit))) nil))
+             (seen (and (if (equal kind "0") (fx= (at rr 0) 0) (not (fx= (at rr 0) 0))) (s/contains (cat (at rr 1) (at rr 2)) report)
+                        ;; ASan prints this when its own report crashes.
+                        (not (s/contains (at rr 2) "nested bug")))))
         (if seen nil (print-err (cat "[FAIL] " unit " with planted fault " kind ", expected " report ": rc=" (str (at rr 0)) " " (at rr 1) (at rr 2))))
-        (run-plants wd link objs pre (cdr plants) (if seen bad (fx+ bad 1))))))
+        (run-plants wd exe pre (cdr plants) (if seen bad (fx+ bad 1))))))
 
-  ;; Build the C side of both suites with use-cc and the sanitizer flags san-fl, and run the plants on it; tag names the objects.
+  ;; Link the suites named by plants with link and objs unless exe already has them; true iff all are there.
+  (def- link-planted ((wd str) (exe str) (link (list str)) (objs (list str)) (plants (list (vec any)))) -> bool (!io !fs-ro !exec)
+    (or (null plants)
+        (let* ((unit (at (car plants) 0)) (out (cat exe unit)))
+          (and (or (sh/file-p out)
+                   (try-cmd (sh/exec-cmd (append link (append (cons (sh/path-join wd (cat unit ".o")) objs)
+                                                              (append (plant-flags unit) (list "-pthread" "-lm" "-ldl" "-o" out)))) "")
+                            (cat "planted " unit " link") nil t))
+               (link-planted wd exe link objs (cdr plants))))))
+
+  ;; Build both suites with use-cc and the sanitizer flags san-fl, and run the plants on them; tag names the objects.
   (def- run-planted-build ((root str) (wd str) (use-cc str) (san-fl (list str)) (hc-obj str) (tag str) (pre (list str)) (plants (list (vec any)))) -> i64
         (!io !fs-ro !exec)
     (let* ((base (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") (cons "-DADM_NO_NATIVE_ENGINE" san-fl)))
-           (srcs (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                       "tests/db_mobile/c_core/c_store_wrap_shim.c"))
-           (objs (shared-c-objs wd tag base (append (map-root-paths root srcs nil) (cons hc-obj (leaf-objs wd))) nil))
-           (link (append base (list "-Wl,--wrap=adm_host_cmd_ptr" "-Wl,--wrap=adm_host_wait_cmd" "-Wl,--wrap=adm_db_set_durability_lost_cb"
-                                    "-Wl,--wrap=adm_wrap_hooks" "-Wl,--wrap=fstatat" "-Wl,--wrap=syscall" "-Wl,--wrap=pread"
-                                    (sh/path-join root "tests/db_mobile/c_core/planted_memory.c")))))
-      (if (null objs) 1 (run-plants wd link objs pre plants 0))))
+           (helpers (resolve-unit-srcs root wd tag (list "adm_test_state" "c_store_conformance_engine" "planted_memory")))
+           (srcs (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c") nil))
+           (all (if (null helpers) nil (shared-c-objs wd tag base (append srcs (append helpers (cons hc-obj (leaf-objs wd)))) nil)))
+           (exe (sh/path-join wd (cat tag "_"))))
+      (if (and (not (null all)) (link-planted wd exe (cons use-cc san-fl) all plants)) (run-plants wd exe pre plants 0) 1)))
 
   ;; The Alien fakes use memory that the engine lends them, but Alien code is not instrumented: prove that ASan, Memcheck and the
-  ;; alignment check see the faults of planted_memory.c.
+  ;; alignment check see the faults of planted_memory.aln.
   (def run-planted-memory-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((san (probe-san cc nil)) (vg (sh/sys-which "valgrind")) (conf "c_store_conformance_test") (wrap "c_store_wrap_test")
            (dead "AddressSanitizer: stack-use-after-return") (freed "AddressSanitizer: heap-use-after-free") (short "AddressSanitizer: heap-buffer-overflow")

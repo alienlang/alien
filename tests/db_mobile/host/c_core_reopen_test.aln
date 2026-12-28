@@ -6,7 +6,6 @@
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
-(import c_core_test_engine_link :as engine)
 
 ;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -29,6 +28,7 @@
           (vec "store_leaf" leaf "lib/db_mobile/adm_store_leaf_s.aln")
           (vec "posix_leaf" leaf "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
           (vec "core_s" leaf "ext/db_mobile/core/adm_core_s.aln")
+          (vec "state" (append leaf (list "--allow-static-mut" "--allow-syscall")) "tests/db_mobile/c_core/adm_test_state.als")
           (vec "suite" (list "--strict-types" "-O2") "tests/db_mobile/host/c_core_reopen_suite.aln"))))
 
 ;; The commands of jobs, each (name environment argv), run five at a time; true iff all succeed. Prints the output of the
@@ -76,7 +76,7 @@
 ;; The command that links variant v from source: the program, or with so the library which the program loads. san is a
 ;; compiler with ASan and its flags.
 (def- link-argv ((root str) (wd str) (cc str) (san (pair str (list str))) (v (vec any)) (so bool)) -> (list str)
-  (let* ((core (sh/path-join root "ext/db_mobile/core")) (test (sh/path-join root "tests/db_mobile/c_core"))
+  (let* ((core (sh/path-join root "ext/db_mobile/core"))
          (objs (paths wd (cons (at v 1) (append (if (at v 3) (list "seal") nil)
                                                 (list "codec" "core_leaf" "store_leaf" "posix_leaf" "core_s"))) ".o")))
     (append (cons (if (at v 4) (car san) cc)
@@ -85,8 +85,7 @@
             (append (if (at v 4) (cdr san) nil)
             (append (if so (list "-fPIC" "-shared") nil)
             (append (paths core (list "adm_store_posix" "adm_core") ".c")
-            (append (if so nil (append (paths test (list "adm_test_posix_shim") ".c")
-                                       (append (paths wd (list "suite") ".o") (engine/engine-link (at v 3)))))
+            (append (if so nil (paths wd (list "state" "suite") ".o"))
             (append objs (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat (at v 0) (if so ".so" "")))))))))))))
 
 ;; The link jobs of vs. A program under ASan loads no library.

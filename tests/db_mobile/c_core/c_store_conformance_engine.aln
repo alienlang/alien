@@ -1,59 +1,54 @@
-;;; C-ABI mock engine for the conformance suite. Hosted callbacks can attach native shell threads.
+;;; tests/db_mobile/c_core/c_store_conformance_engine.aln -- The engine table of the mock shells of c_store_conformance_suite.aln.
+;;;
+;;; A shell runs its engine on a thread of its own, which is foreign to the suite's Alien runtime, so this is a --lib object with
+;;; its own. serve-loop lends its context to a suite thread and returns when that thread is done with it.
 
 (import adm_test_ffi :as tf)
 (import adm_test_threads :as th)
+(import adm_abi :only (abi-callback abi-off abi-size))
 
-;; Return the native state shared with c_store_conformance_mock.aln.
-(def- mk () -> int !ffi (tf/word 1))
+;; The cell shared with c_store_conformance_mock.aln, which describes the state in word 1 of the suites. Its words: 0 context
+;; offered to a suite thread (0: none), 1 index of the last error, 2 finished context (0: none), 3 serve loops in progress.
+;; Every callback announces its reads first, so that ASan reports one that comes after mock-stop.
+(def- cell () -> int !ffi
+  (tf/will-read-field (tf/word 1) 0 8)
+  (let ((c (ffi-read-ptr (tf/word 1) 0)))
+    (th/cell-alive c)
+    c))
 
-;; Keep the shared cell lifetime visible to sanitizers before touching its words.
-(def- shared-cell ((st int)) -> int !ffi
-  (tf/will-read-field st 0 8)
-  (let ((cell (ffi-read-ptr st 0)))
-    (th/cell-alive cell)
-    cell))
+;; Library start: forgets the last error.
+(def- start () -> i64 !ffi (th/cell-put! (cell) 1 0) 0)
 
-;; The profile and successful lifecycle stubs of the mock engine.
-(def- mock-ok () -> i64 0)
-(def- mock-profile () -> i64 1)
+;; Thread detach and library shutdown, which always succeed.
+(def- done () -> i64 0)
 
-;; Clears the error before each shell starts.
-(def- mock-init () -> i64 !ffi
-  (th/cell-put! (shared-cell (mk)) 1 0)
-  0)
+;; Profile level of the mock: core.
+(def- profile () -> i64 1)
 
-;; Returns the stable C string for the error recorded by the serving thread.
-(def- mock-last-error () -> int !ffi
-  (let* ((st (mk)) (err (th/cell-get (shared-cell st) 1)))
-    (cond
-      ((= err 0) 0)
-      ((= err 1) (ffi-read-ptr st 480))
-      ((= err 2) (ffi-read-ptr st 488))
-      (t (ffi-read-ptr st 496)))))
+;; Text of the last error, one of the four at 480 of the state; the first is NULL and the fourth stands for any other index.
+(def- last-error () -> int !ffi
+  (let ((e (th/cell-get (cell) 1))) (ffi-read-ptr (tf/word 1) (fx+ 480 (cond ((= e 0) 0) ((= e 1) 8) ((= e 2) 16) (t 24))))))
 
-;; Lends ctx to a suite thread. The hosted callback can attach the shell's native pthread.
-(def- mock-serve-loop ((ctx int)) -> i64 !ffi
-  (let ((cell (shared-cell (mk))))
-    (th/cell-lock cell)
-    (ffi-write-u64 cell 152 (+ (ffi-read-u64 cell 152) 1))
-    (th/cell-await cell 0 0 t)
-    (ffi-write-ptr cell 128 ctx)
-    (th/cell-notify cell)
-    (th/cell-await cell 2 ctx t)
-    (ffi-write-u64 cell 144 0)
-    (ffi-write-u64 cell 152 (- (ffi-read-u64 cell 152) 1))
-    (th/cell-unlock cell)
+;; Offers ctx as soon as no other context is waiting, then waits until it is finished.
+(def- serve-loop ((ctx int)) -> i64 !ffi
+  (let ((c (cell)))
+    (th/cell-add! c 3 1)
+    (th/cell-swap-when! c 0 0 ctx)
+    (th/cell-lock c)
+    (th/cell-await c 2 ctx t)
+    (ffi-write-u64 c 144 0) (ffi-write-u64 c 152 (- (ffi-read-u64 c 152) 1))
+    (th/cell-unlock c)
     0))
 
-;; Fill AdmEngineOps in the state owned by the standalone suite.
-(def- engine-ops ((st int)) -> i64 !ffi
-  (tf/will-write-field st 432 48)
-  (ffi-write-ptr st 432 (ffi-callback mock-init () -> i32))
-  (ffi-write-ptr st 440 (ffi-callback mock-ok () -> i32))
-  (ffi-write-ptr st 448 (ffi-callback mock-ok () -> i32))
-  (ffi-write-ptr st 456 (ffi-callback mock-last-error () -> c-ptr))
-  (ffi-write-ptr st 464 (ffi-callback mock-profile () -> i64))
-  (ffi-write-ptr st 472 (ffi-callback mock-serve-loop ((ctx c-ptr)) -> i64))
+;; Fills the AdmEngineOps at ops.
+(def- fill-ops ((ops int)) -> i64 !ffi
+  (tf/will-write-field ops 0 (abi-size "AdmEngineOps"))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "lib_init") (abi-callback "AdmEngineOps.lib_init" start))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "thread_detach") (abi-callback "AdmEngineOps.thread_detach" done))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "lib_shutdown") (abi-callback "AdmEngineOps.lib_shutdown" done))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "last_error") (abi-callback "AdmEngineOps.last_error" last-error))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "profile_level") (abi-callback "AdmEngineOps.profile_level" profile))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "serve_loop") (abi-callback "AdmEngineOps.serve_loop" serve-loop))
   0)
 
-(export-c "adm_test_conf_engine_ops" engine-ops ((state c-ptr)) -> void)
+(export-c "conf_fill_ops" fill-ops ((ops c-ptr)) -> i32 :on-error -1)

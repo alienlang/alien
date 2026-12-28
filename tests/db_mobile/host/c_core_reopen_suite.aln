@@ -3,12 +3,13 @@
 ;;; Arguments: the profile level, "seal" or "plain", "san" or "mem", and a shared library of the same core (or "-").
 
 (import adm_test_ffi :as tf)
-(import c_core_int_engine :as ie)
 (import adm_test_threads :as th)
 (import c_core_int_helpers :as h)
+(import adm_abi :only (abi-off))
 
 (extern-c c-ro-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-ro-sh-dir "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c c-ro-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
 (extern-c c-ro-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
 (extern-c c-ro-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
 (extern-c c-ro-create "adm_db_create"
@@ -63,11 +64,15 @@
     (if (= k 0) 0 (progn (tf/xfree (ffi-read-ptr k 0)) (tf/xfree (ffi-read-ptr k 16)) (tf/xfree k)))
     (tf/xfree c)))
 
+;; The table of the linked engine, which the first shell of the process, one with a worker thread, leaves in word 1 of the suites.
+(def- loop-ops () -> int !ffi (tf/word 1))
+
 ;; A new shell of the given kind (0 worker thread, 1 direct, 2 serve loop), or 0.
 (def- shell-new ((c int) (kind i64)) -> int !ffi
   (let* ((out (tf/xalloc 8)) (cfg (ffi-read-ptr c 0))
-         (rc (case kind ((0) (c-ro-sh-new cfg out)) ((1) (c-ro-sh-dir cfg out)) (else (ie/create-with-loop cfg out))))
+         (rc (case kind ((0) (c-ro-sh-new cfg out)) ((1) (c-ro-sh-dir cfg out)) (else (c-ro-sh-ops cfg (loop-ops) out))))
          (sh (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+    (if (and (fx= kind 0) (not (= sh 0)) (= (loop-ops) 0)) (tf/set-word! 1 (h/engine-ops sh)) 0)
     (tf/xfree out)
     sh))
 
@@ -129,9 +134,9 @@
   (let* ((sh (shell-new c kind)) (v (visit c sh "a")))
     (cond ((not (fx= v 0)) v) ((fx= (c-ro-sh-del sh) 0) 0) (t 5))))
 
-;; Attaches this thread to the linked engine and detaches it through ie/thread-detach; true iff both succeed.
+;; Attaches this thread to the engine and detaches it, by the thread_detach entry of the engine table; true iff both succeed.
 (def- attach-detach () -> bool !ffi
-  (and (fx= (c-ro-close-r1 (c-ro-open-r1)) 0) (fx= (ie/thread-detach) 0)))
+  (and (fx= (c-ro-close-r1 (c-ro-open-r1)) 0) (fx= (call-c-fn (c-fn () -> i32) (ffi-read-ptr (loop-ops) (abi-off "AdmEngineOps" "thread_detach"))) 0)))
 
 ;; Uses db, or with db 0 attaches and detaches this thread, until the cell of the context says stop, counting the rounds.
 (def- until-stopped ((c int) (db int)) -> bool !ffi
@@ -739,6 +744,7 @@
       (ctxs-free cs)
       (if (equal so "-") t (check-unload chk c so keys)))
     (ctx-free c)
+    (tf/xfree (loop-ops)) (tf/set-word! 1 0)
     (tf/chk-ok chk (tf/rm-rf-ok dir) "cleanup")
     (let ((n (tf/chk-checks chk)) (bad (tf/chk-fails chk)))
       (tf/chk-free chk)

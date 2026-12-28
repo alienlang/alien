@@ -131,9 +131,9 @@
       (tf/store-parse-mountinfo-class (tf/read-cstr sbuf 513) 8 1)
       0)))
 
-;; One libFuzzer input, for LLVMFuzzerTestOneInput of adm_test_posix_shim.c, which aborts unless this returns 0. The smoke test
-;; plants a failed oracle with the environment variable ADM_FUZZ_FORCE_FAIL.
-(def fuzz-one-input-c ((data int) (sz int)) -> i64 (!io !ffi)
+;; One libFuzzer input: 0, or another number for a failed oracle. The smoke test plants one with the environment variable
+;; ADM_FUZZ_FORCE_FAIL.
+(def- fuzz-status ((data int) (sz int)) -> i64 (!io !ffi)
   (cond
     ((and (= data 0) (> sz 0)) -1)
     ((< sz 0) -1)
@@ -150,7 +150,9 @@
              (tf/xfree scratch) (tf/chk-free chk)
              (if (fx= fails 0) 0 1))))))))
 
-(export-c "adm_fuzz_one_input" fuzz-one-input-c ((data c-ptr) (sz u64)) -> i32 :on-error -1)
+;; What the --lib build gives to c_hostile_fuzz_entry.als, which aborts unless this returns 0. A trap and a library that does not
+;; start return -1.
+(export-c "adm_fuzz_one_input" fuzz-status ((data c-ptr) (size u64)) -> i64 :on-error -1)
 
 ;; Run 120 hostile mutated ADMN manifest slot iterations against live POSIX edition open.
 (def- fuzz-ed-iter ((chk int) (rng int) (st int) (slot int) (edir str) (sh int) (opts int) (h int) (h-sz i64) (cm4 int) (it i64)) -> i64

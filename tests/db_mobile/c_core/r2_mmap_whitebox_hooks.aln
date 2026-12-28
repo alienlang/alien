@@ -1,0 +1,38 @@
+;;; tests/db_mobile/c_core/r2_mmap_whitebox_hooks.aln -- The two engine calls that r2_mmap_whitebox_suite.aln replaces in a shell.
+;;;
+;;; They run on the engine's thread, which is foreign to the suite's Alien runtime, so this is a --lib object with its own.
+;;; Word 1 of the suites keeps their state (56 bytes): 0 and 8 calls of the checkpoint attach and of the load, 16 and 24 address
+;;; and length of a fake reply (0: none), 32 loads that still get it, 40 and 48 the real functions.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-call abi-callback))
+
+;; Copies the fake reply to the cap bytes at dst; returns its length, or -1 when there is no room.
+(def- fake-reply ((s int) (dst int) (cap int)) -> int !ffi
+  (let ((n (ffi-read-i64 s 24)))
+    (if (< cap n) -1 (progn (tf/mem-copy dst (ffi-read-ptr s 16) (tf/i64-of n)) n))))
+
+;; Adds d to the number at off of the state.
+(def- bump ((s int) (off i64) (d i64)) -> i64 !ffi (ffi-write-i64 s off (+ (ffi-read-i64 s off) d)) 0)
+
+;; Checkpoint attach: the fake reply while there is one.
+(def- ckpt-attach ((h int) (np int) (nl int) (tok int) (dst int) (cap int)) -> int !ffi
+  (let ((s (tf/word 1)))
+    (bump s 0 1)
+    (if (> (ffi-read-i64 s 24) 0) (fake-reply s dst cap) (abi-call "AdmShell.r1_ckpt_attach_ext" (ffi-read-ptr s 40) h np nl tok dst cap))))
+
+;; Segment load: the fake reply as often as asked for.
+(def- load-ext ((h int) (np int) (nl int) (tok int) (dst int) (cap int)) -> int !ffi
+  (let ((s (tf/word 1)))
+    (bump s 8 1)
+    (if (and (> (ffi-read-i64 s 24) 0) (> (ffi-read-i64 s 32) 0))
+      (progn (bump s 32 -1) (fake-reply s dst cap))
+      (abi-call "AdmShell.r1_load_ext" (ffi-read-ptr s 48) h np nl tok dst cap))))
+
+;; Address of the checkpoint attach (0) or of the load (1).
+(def- stub ((k i64)) -> int !ffi
+  (if (fx= k 0)
+    (abi-callback "AdmShell.r1_ckpt_attach_ext" ckpt-attach)
+    (abi-callback "AdmShell.r1_load_ext" load-ext)))
+
+(export-c "r2wb_stub" stub ((k i32)) -> c-ptr)

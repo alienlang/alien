@@ -14,7 +14,7 @@
 (import sh :as sh)
 (import str :as s)
 (import shard_plan :as shard)
-(import host.c_core_test_engine_link :as engine)
+(import c_core.c_core_objs :as objs)
 
 ;; Locate Alien checkout root containing lib/db_mobile/profile_seal_native.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -103,10 +103,17 @@
         (let ((r (sh/exec-cmd (append (cc-cmd ctx) (list "-c" (sh/path-join (get ctx "root") src) "-o" obj)) "")))
           (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 compile: " (at r 2))) nil))))))
 
-;; The C objects both native programs share.
+;; Compile helper name of c_core_objs.aln unless wd already holds its object.
+(def- ensure-helper ((ctx (map str str)) (name str)) -> bool (!io !fs-ro !exec)
+  (let ((obj (sh/path-join (get ctx "wd") (cat name ".o"))))
+    (or (sh/file-p obj)
+        (let ((r (sh/exec-cmd (objs/helper-argv (get ctx "root") "x86-64-linux" name obj) "")))
+          (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] seal_sdk_e2e_test " name " compile: " (at r 2))) nil))))))
+
+;; The objects both native programs share.
 (def- ensure-store-objs ((ctx (map str str))) -> bool (!io !fs-ro !exec)
   (and (ensure-c-obj ctx "adm_store_posix" "ext/db_mobile/core/adm_store_posix.c")
-       (ensure-c-obj ctx "adm_test_posix_shim" "tests/db_mobile/c_core/adm_test_posix_shim.c")))
+       (ensure-helper ctx "adm_test_state")))
 
 ;; Everything the sealed end-to-end program links besides adm_core.c.
 (def- ensure-e2e ((ctx (map str str))) -> bool (!io !fs-ro !exec)
@@ -119,8 +126,8 @@
 (def- link-e2e ((ctx (map str str)) (core str) (exe str)) -> (vec any) !exec
   (let ((o (lambda ((name str)) -> str (sh/path-join (get ctx "wd") (cat name ".o")))))
     (sh/exec-cmd (append (cc-cmd ctx)
-                         (append (list core (o "adm_store_posix") (o "adm_test_posix_shim") (o "c_core_integration_suite"))
-                                 (append (engine-objs ctx) (append (engine/engine-link t) (list "-pthread" "-lm" "-o" exe))))) "")))
+                         (append (list core (o "adm_store_posix") (o "adm_test_state") (o "c_core_integration_suite"))
+                                 (append (engine-objs ctx) (append (objs/ext-bytes-flags) (list "-pthread" "-lm" "-ldl" "-o" exe))))) "")))
 
 ;; Run the C11 sealed end-to-end suite against the production adm_core.c.
 (def- run-native-e2e ((ctx (map str str))) -> i64 (!io !exec)
@@ -132,19 +139,28 @@
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 run: " (at rr 1) (at rr 2))) -1))))))
 
-;; Build and run the seal white-box suite, whose shim includes adm_core.c itself.
+;; Compile adm_core.c for the white-box suite: its allocator and two store calls go to exports of Alien objects, and the suite can
+;; call the function that opens a segment.
+(def- ensure-whitebox-core ((ctx (map str str)) (out str)) -> bool (!io !fs-ro !exec)
+  (let ((err (objs/expose-statics (get ctx "root")
+                                  (append (cc-cmd ctx) (list "-Dmalloc=swb_malloc" "-Dfree=swb_free" "-Dadm_store_handle_file_size=swb_file_size"
+                                                             "-Dadm_store_handle_read_file=swb_read_file"))
+                                  (list "seal_open_segment_from_file") out)))
+    (or (null err) (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test core: " err)) nil))))
+
+;; Build and run the seal white-box suite.
 (def- run-whitebox ((ctx (map str str))) -> i64 (!io !fs-ro !exec)
   (let ((o (lambda ((name str)) -> str (sh/path-join (get ctx "wd") (cat name ".o"))))
         (exe (sh/path-join (get ctx "wd") "c_core_seal_whitebox_test")))
-    (if (not (and (ensure-engine ctx) (ensure-store-objs ctx)
+    (if (not (and (ensure-engine ctx) (ensure-store-objs ctx) (ensure-helper ctx "c_core_seal_whitebox_hooks")
+                  (ensure-whitebox-core ctx (o "c_core_seal_whitebox_core"))
                   (ensure-obj ctx "c_core_seal_whitebox_suite" "tests/db_mobile/c_core/c_core_seal_whitebox_suite.aln"
                               (list "--strict-types" "-O2" "--lib-dir" (sh/path-join (get ctx "root") "lib")))))
       -1
       (let ((lrc (sh/exec-cmd (append (cc-cmd ctx)
-                                      (append (list (o "adm_store_posix") (o "adm_test_posix_shim")
-                                                    (sh/path-join (get ctx "root") "tests/db_mobile/c_core/c_core_seal_whitebox_shim.c")
-                                                    (o "c_core_seal_whitebox_suite"))
-                                              (append (engine-objs ctx) (list "-pthread" "-lm" "-o" exe)))) "")))
+                                      (append (list (o "adm_store_posix") (o "adm_test_state") (o "c_core_seal_whitebox_core")
+                                                    (o "c_core_seal_whitebox_hooks") (o "c_core_seal_whitebox_suite"))
+                                              (append (engine-objs ctx) (list "-pthread" "-lm" "-ldl" "-o" exe)))) "")))
         (if (not (fx= (at lrc 0) 0))
           (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test link: " (at lrc 2))) -1)
           (let ((rr (sh/exec-cmd (list exe) "")))
@@ -328,7 +344,8 @@
 ;; Run one item by name: 0 when it passed, 1 when it was skipped, -1 when it failed.
 (def- run-item ((ctx (map str str)) (name str)) -> i64 (!io !fs !fs-ro !exec)
   (cond
-    ((equal name "whitebox") (run-whitebox ctx))
+    ((equal name "whitebox")
+     (if (null (objs/find-objcopy)) (progn (print "[SKIP] c_core_seal_whitebox_test: objcopy or llvm-objcopy not found") 1) (run-whitebox ctx)))
     ((equal name "wasm-interop")
      (if (ensure-seal-objs ctx) (run-native-wasm-interop (get ctx "root") (get ctx "wd") (get ctx "cc")) -1))
     ((not (ensure-e2e ctx)) -1)

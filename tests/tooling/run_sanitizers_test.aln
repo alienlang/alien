@@ -262,16 +262,7 @@
              "--out-obj" (sh/path-join wd "at_host_whitebox_test.o"))
        nil nil 300))
 
-;; Compile the hosted conformance engine once across sanitizer tiers.
-(def- dbm-conf-lib-spec ((wd str)) -> any !exec
-  (vec "db_mobile c_store_conformance_engine.o build"
-       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib" "--lib-prefix" "adm_conf_"
-             "--caps" "ffi,io,fs-ro,try,actors" "--lib-dir" "lib"
-             "--file" "tests/db_mobile/c_core/c_store_conformance_engine.aln"
-             "--out-obj" (sh/path-join wd "dbm_c_store_conformance_lib.o"))
-       nil nil 300))
-
-;; Compile the standalone conformance tests once across sanitizer tiers.
+;; Compile job for the pure-Alien db_mobile c_store_conformance_suite.o (shared across sanitizer tiers).
 (def- dbm-conf-spec ((wd str)) -> any !exec
   (vec "db_mobile c_store_conformance_suite.o build"
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib-dir" "lib"
@@ -279,11 +270,29 @@
              "--out-obj" (sh/path-join wd "dbm_c_store_conformance.o"))
        nil nil 300))
 
+;; Compile job for the process-wide words and system calls of the db_mobile suites (Typed Alien-S).
+(def- dbm-state-spec ((wd str)) -> any !exec
+  (let* ((tgt (dbm-host-target)) (apple (s/contains tgt "apple")))
+    (vec "db_mobile adm_test_state.o build"
+         (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--allow-static-mut" "--verify-ir"
+                       "--file" (if apple "tests/db_mobile/c_core/adm_test_state_apple.als" "tests/db_mobile/c_core/adm_test_state.als")
+                       "--out-obj" (sh/path-join wd "adm_test_state.o"))
+                 (if apple nil (list "--allow-syscall")))
+         nil nil 300)))
+
+;; Compile job for the mock engine table of the db_mobile conformance suite, which runs on the threads of adm_core.c.
+(def- dbm-engine-spec ((wd str)) -> any !exec
+  (vec "db_mobile c_store_conformance_engine.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib" "--lib-prefix" "conf_" "--lib-dir" "lib"
+             "--file" "tests/db_mobile/c_core/c_store_conformance_engine.aln"
+             "--out-obj" (sh/path-join wd "c_store_conformance_engine.o"))
+       nil nil 300))
+
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with Pure-Alien suite + leaf_s objs).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c"
-        "tests/db_mobile/c_core/adm_test_posix_shim.c"
-        (sh/path-join wd "dbm_c_store_conformance_lib.o")
+        (sh/path-join wd "adm_test_state.o")
+        (sh/path-join wd "c_store_conformance_engine.o")
         (sh/path-join wd "dbm_c_store_conformance.o")
         (sh/path-join wd "host_codec_native.o")
         (sh/path-join wd "adm_core_leaf_s.o")
@@ -860,7 +869,7 @@
                                       (cons "-DADM_NO_NATIVE_ENGINE"
                                             (cons "-Iext/db_mobile/core"
                                                   (append (dbm-core-srcs wd)
-                                  (list "-pthread" "-lm" "-o" (art wd t0 "dbm_c_store_conformance"))))))
+                                  (list "-pthread" "-lm" "-ldl" "-o" (art wd t0 "dbm_c_store_conformance"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags)
@@ -920,7 +929,9 @@
                                (cons (dbm-alien-s-spec wd "adm_store_posix_leaf_s"
                                    "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                (cons (dbm-alien-s-spec wd "adm_core_s" "ext/db_mobile/core/adm_core_s.aln")
-                               (append (list (dbm-conf-spec wd) (dbm-conf-lib-spec wd))
+                               (cons (dbm-state-spec wd)
+                               (cons (dbm-engine-spec wd)
+                               (cons (dbm-conf-spec wd)
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_fits.o build"
                                                        "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src"
                                                        "mlm_open_native_fits.o")
@@ -959,7 +970,7 @@
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

@@ -5,9 +5,24 @@
 (import posix_fault_r2_stream :as stream)
 (import posix_fault_r2_corrupt :as corrupt)
 (import posix_fault_sealed :as seal)
+(import posix_fault_process :as proc)
+
+(extern-c real-fsync "__real_fsync" ((fd i32)) -> i32)
+(extern-c real-fdatasync "__real_fdatasync" ((fd i32)) -> i32)
+
+;; Reports a sync that succeeded, which may be where this process has to crash; returns its status rc.
+(def- synced ((fd i64) (data bool) (rc i64)) -> i64 !ffi (if (fx= rc 0) (proc/on-synced fd data) 0) rc)
+
+;; fsync and fdatasync of the whole program, for which the linker calls these.
+(def- on-fsync ((fd i64)) -> i64 !ffi (synced fd nil (real-fsync fd)))
+(def- on-fdatasync ((fd i64)) -> i64 !ffi (synced fd t (real-fdatasync fd)))
+
+(export-c "adm_f_fsync" on-fsync ((fd i32)) -> i32 :on-error -1)
+(export-c "adm_f_fdatasync" on-fdatasync ((fd i32)) -> i32 :on-error -1)
 
 ;; Repeat the store-layer checks, then run each engine crash phase.
 (def main () -> i64 (!io !ffi)
+  (proc/sync-linked!)
   (let* ((chk (fx/checked-alloc 24))
          (store-ok (basic/run chk))
          (stream-ok (stream/run chk))

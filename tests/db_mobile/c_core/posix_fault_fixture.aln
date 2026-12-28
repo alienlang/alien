@@ -20,7 +20,6 @@
   (extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
   (extern-c c-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
   (extern-c c-strtol "strtol" ((s c-ptr) (end c-ptr) (base i32)) -> i64)
-  (extern-c c-hook-pwrite "adm_fault_set_pwrite" ((hook c-ptr)) -> void)
   (extern-c c-alog "adm_store_handle_append_log" ((h c-ptr) (seq u64) (lsn u64) (buf c-ptr) (n u64)) -> i32)
   (extern-c c-flog "adm_store_handle_flush_log" ((h c-ptr) (seq u64) (lsn c-ptr)) -> i32)
   (extern-c c-wf "adm_store_handle_write_file" ((h c-ptr) (name c-str) (off u64) (buf c-ptr) (n u64) (create bool)) -> i32)
@@ -50,7 +49,9 @@
   (def fail-with ((err int) (e i64)) -> i64 !ffi (tf/will-write err 4 4) (ffi-write-i32 err 0 e) -1)
 
   ;; Sends every store pwrite to hook, a callback that finds state with hook-state, until unhook-writes!.
-  (def hook-writes! ((hook int) (state int)) -> i64 !ffi (tf/set-word! 3 state) (c-hook-pwrite hook) 0)
+  ;; The store has the variable for it only in ADM_TEST_FAULT_INJECT builds.
+  (def hook-writes! ((hook int) (state int)) -> i64 !ffi
+    (tf/set-word! 3 state) (ffi-write-ptr (tf/c-symbol "g_adm_test_pwrite_hook") 0 hook) 0)
 
   ;; Gives store writes back to pwrite(2).
   (def unhook-writes! () -> i64 !ffi (hook-writes! 0 0))

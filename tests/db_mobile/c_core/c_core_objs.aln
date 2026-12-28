@@ -1,0 +1,66 @@
+;;; tests/db_mobile/c_core/c_core_objs.aln -- How the runners of the native db_mobile suites build what those suites need beside the
+;;; engine: the helper objects of this directory, linker flags, and an adm_core.c whose static functions can be called.
+
+(module c_core.c_core_objs
+  (import sh :as sh)
+  (import str :as s)
+  (export helper-argv fuzz-entry-argv fuzz-entry-flags wrap-flags ext-bytes-flags find-objcopy expose-statics)
+
+  ;; The --lib objects with a prefix for their lifecycle symbols. They run on threads of the engine.
+  (def- lib-prefixes () -> (list (pair str str))
+    '(("c_store_conformance_engine" . "conf_") ("c_core_seal_whitebox_hooks" . "swb_") ("r2_mmap_whitebox_hooks" . "r2wb_")
+      ("planted_memory" . "plant_")))
+
+  ;; Command that compiles helper name, "adm_test_state" or one of the --lib objects, for target tgt to out.
+  (def helper-argv ((root str) (tgt str) (name str) (out str)) -> (list str)
+    (let* ((lib (assoc name (lib-prefixes))) (apple (and (null lib) (s/contains tgt "apple")))
+           (src (cat "tests/db_mobile/c_core/" name (if apple "_apple" "") (if (null lib) ".als" ".aln"))))
+      (append (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--file" (sh/path-join root src) "--out-obj" out)
+              (if (null lib)
+                (append (list "--alien-s" "--hidden" "--allow-static-mut" "--verify-ir") (if apple nil (list "--allow-syscall")))
+                (list "--strict-types" "--lib" "--lib-prefix" (cdr lib) "--lib-dir" (sh/path-join root "lib"))))))
+
+  ;; Command that compiles the libFuzzer entry for target tgt to out. Its trap calls abort().
+  (def fuzz-entry-argv ((root str) (tgt str) (out str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--trap-mode" "sym:abort" "--verify-ir"
+          "--allow-extern-leaf" "adm_fuzz_one_input:2:gpr"
+          "--file" (sh/path-join root "tests/db_mobile/c_core/c_hostile_fuzz_entry.als") "--out-obj" out))
+
+  ;; Linker flags for the entry: the name that libFuzzer calls, which a leaf cannot have because of its capitals, and the signature
+  ;; mark that a leaf expects beside the function it calls. An export of a --lib object has no such mark. The digest stands for two
+  ;; i64 parameters and an i64 result, so a changed declaration does not link.
+  (def fuzz-entry-flags ((apple bool)) -> (list str)
+    (let ((names '("LLVMFuzzerTestOneInput" "xa_leafsig_adm_fuzz_one_input_718953e6255f8ae1")))
+      (if apple
+        (list (cat "-Wl,-alias,_adm_fuzz_entry,_" (car names)) (cat "-Wl,-alias,_adm_fuzz_entry,_" (cadr names)))
+        (list (cat "-Wl,--defsym=" (car names) "=adm_fuzz_entry") (cat "-Wl,--defsym=" (cadr names) "=adm_fuzz_entry")))))
+
+  ;; Linker flags that send every call of a C function to an Alien export instead; xs pairs their names.
+  (def wrap-flags ((xs (list (pair str str)))) -> (list str)
+    (if (null xs)
+      nil
+      (cons (cat "-Wl,--wrap=" (car (car xs)) ",--defsym=__wrap_" (car (car xs)) "=" (cdr (car xs))) (wrap-flags (cdr xs)))))
+
+  ;; Linker flags for the names under which the integration suite calls the ext-bytes entries of the engine library: extern-c
+  ;; refuses the names of library entries.
+  (def ext-bytes-flags () -> (list str)
+    (list "-Wl,--defsym=int_ext_reg=alien_ext_bytes_register" "-Wl,--defsym=int_ext_unpin=alien_ext_bytes_unpin"
+          "-Wl,--defsym=int_ext_revoke=alien_ext_bytes_revoke" "-Wl,--defsym=int_ext_set_va_cap=alien_ext_bytes_set_va_cap"))
+
+  ;; The tool that expose-statics needs, or nil. A runner looks for it before it compiles anything.
+  (def find-objcopy () -> (? str) (!fs-ro !exec) (or (sh/sys-which "objcopy") (sh/sys-which "llvm-objcopy")))
+
+  ;; Compiles adm_core.c with the compiler command cc and makes its static functions syms global in the object out; the error
+  ;; text, or nil. At -O0 a compiler keeps each static function whole and calls it by the C ABI.
+  (def expose-statics ((root str) (cc (list str)) (syms (list str)) (out str)) -> (? str) (!fs-ro !exec)
+    (let ((oc (find-objcopy)))
+      (if (null oc)
+        "objcopy or llvm-objcopy not found"
+        (let ((r (sh/exec-cmd (append cc (list "-O0" "-c" (sh/path-join root "ext/db_mobile/core/adm_core.c") "-o" out)) "")))
+          (if (fx= (at r 0) 0)
+            (let ((g (sh/exec-cmd (cons oc (append (globalize syms) (list out))) ""))) (if (fx= (at g 0) 0) nil (at g 2)))
+            (at r 2))))))
+
+  ;; objcopy flags that make syms global.
+  (def- globalize ((syms (list str))) -> (list str)
+    (if (null syms) nil (cons (cat "--globalize-symbol=" (car syms)) (globalize (cdr syms))))))

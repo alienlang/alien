@@ -5,12 +5,11 @@
   (import posix_fault_crash :as cr)
   (import posix_fault_disk :as disk)
   (import posix_fault_engine :as eng)
-  (export Crash run-phase run-phase-with-cleanup checkpoint-crash crash-partial crash-before-manifest crash-after-sync verify-partial)
+  (export Crash run-phase run-phase-with-cleanup checkpoint-crash crash-partial crash-before-manifest crash-after-sync verify-partial sync-linked! on-synced)
 
   (extern-c c-pipe "pipe" ((fd c-ptr)) -> i32)
   (extern-c c-fork "fork" () -> i32)
   (extern-c c-exit "_exit" ((status i32)) -> void)
-  (extern-c c-hook-sync "adm_fault_set_sync" ((hook c-ptr)) -> bool)
 
   ;; Isolate engine allocations and report child assertions instead of trusting exit alone.
   (def run-phase ((chk int) (label str) (run (fn (int) int (!io !ffi)))) -> int (!io !ffi)
@@ -58,7 +57,16 @@
         (tf/chk-ok chk (and valid waited (tf/exited-ok-p (ffi-read-i32 status 0))) label)
         (tf/xfree status) (tf/xfree rep) value)))
 
-  ;; Crash policy is Alien-owned; C only notifies it of successful real sync calls.
+  ;; Word 9 of the suites: 0 this program does not wrap the sync calls, 1 it does, 2 sync-hook sees them. True iff they are wrapped.
+  (def- hook-syncs! ((on bool)) -> bool !ffi
+    (if (= (tf/word 9) 0) nil (progn (tf/set-word! 9 (if on 2 1)) t)))
+
+  ;; For the program whose linker sends fsync and fdatasync to on-synced.
+  (def sync-linked! () -> i64 !ffi (tf/set-word! 9 1) 0)
+
+  ;; Called with the descriptor after each successful real sync; data is true for fdatasync.
+  (def on-synced ((fd i64) (data bool)) -> i64 !ffi (if (= (tf/word 9) 2) (sync-hook fd data) 0))
+
   (struct Crash (mode i64) (prefix str) (offset i64) (part i64) (report bool))
 
   ;; Stop after an exact partial pwrite matching the filename prefix and minimum offset.
@@ -136,7 +144,7 @@
       (ffi-write-i32 state 0 wr) (ffi-write-i32 state 4 (crash-mode c))
       (ffi-write-u64 state 8 (crash-offset c)) (ffi-write-u64 state 16 (crash-part c)) (ffi-write-ptr state 24 p)
       (fx/hook-writes! (ffi-callback write-hook ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
-      (c-hook-sync (ffi-callback sync-hook ((fd i32) (data bool)) -> void))
+      (hook-syncs! t)
       0))
 
   ;; Crash before the supplied mutation returns, after the pre-crash writes finish.
@@ -144,7 +152,7 @@
                         (prepare (fn () (pair eng/Engine int) (!io !ffi)))
                         (change (fn ((pair eng/Engine int)) i64 (!io !ffi)))) -> bool (!io !ffi)
     (let ((pipe (fx/checked-alloc 8)))
-      (if (or (and (fx= (crash-mode c) 3) (not (c-hook-sync 0))) (not (fx= (c-pipe pipe) 0)))
+      (if (or (and (fx= (crash-mode c) 3) (not (hook-syncs! nil))) (not (fx= (c-pipe pipe) 0)))
         (progn (tf/xfree pipe) (tf/chk-ok chk nil pipe-label))
         (let ((rd (ffi-read-i32 pipe 0)) (wr (ffi-read-i32 pipe 4)) (pid (c-fork)))
           (tf/xfree pipe)

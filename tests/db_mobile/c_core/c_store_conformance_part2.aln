@@ -342,6 +342,11 @@
       (tf/xfree tp) (tf/xfree pp)
       0))
 
+  ;; True iff each #(device number, major, minor) of xs splits like major() and minor() of the C library split it.
+  (def- dev-split-p ((xs (list (vec int)))) -> bool
+    (or (null xs)
+        (let ((x (car xs))) (and (= (tf/dev-major (at x 0)) (at x 1)) (= (tf/dev-minor (at x 0)) (at x 2)) (dev-split-p (cdr xs))))))
+
   ;; Guard sub-test B: mountinfo 2047/2048 line cap, edge-token matching, unterminated lines, and 64 KiB file cap.
   (def- guard-mountinfo-caps ((chk int) (tmpdir str) (flt-off i64)) -> i64 (!io !ffi)
     (let* ((pfx "10 1 8:1 / /") (sfx " rw - ext4 /dev/sda1 rw\n") (okh "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
@@ -360,6 +365,11 @@
       (tf/chk-ok chk (fx= (tf/store-parse-mountinfo-class "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 1 8:1 / /mnt rw - ext4 /dev/sda1 rw,nob" 8 1) 1) "b13: cut nobarrier line fails closed")
       (tf/chk-ok chk (fx= (tf/store-parse-mountinfo-class "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n99 1 0:42 / /tmp rw - tmpfs tmpfs rw" 8 1) 1) "b13: unterminated trailing line fails closed")
       (tf/chk-ok chk (fx= (tf/store-parse-mountinfo-class "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 1 8:1 / /\n" 8 1) 1) "b13: short matching line (<6 fields) fails closed")
+      ;; Both fields in their old 16-bit places, each first bit beyond them, and all 64 bits.
+      (tf/chk-ok chk (dev-split-p (list (vec 0 0 0) (vec 2049 8 1) (vec 1048575 4095 255) (vec 1048576 0 256) (vec 4293918975 0 1048575)
+                                        (vec 4294967296 0 1048576) (vec 17592186044416 4096 0) (vec 1311768467463790320 305421534 1737075696)
+                                        (vec 18446744073709551615 4294967295 4294967295)))
+                 "b13: major and minor of a device number")
       (if (tf/is-linux-p)
         (let* ((mr (cat tmpdir "/mi_cap_root"))
                (mm (tf/xalloc 16))

@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers, run by c_core_suite.aln.
+;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers and adm_core.c, run by c_core_suite.aln.
 ;;;
 ;;;   build/alien-run --lib-dir lib tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <cc> ...
 ;;;
-;;; Turns every table number into one C11 static assertion and pipes the result to each <cc> -fsyntax-only -Werror. Controls then
-;;; change every number, one row at a time in the source, and each compiler must report each changed row by name.
+;;; Turns every table number and every function type into one C11 static assertion and pipes the result to each <cc> -fsyntax-only
+;;; -Werror. Controls then change every number, and the result and each parameter of every function, one row at a time in the
+;;; source, and each compiler must report each changed row by name.
 
 (import sh :as sh)
 (import str :as s)
@@ -53,15 +54,57 @@
     (let ((r (car rs)))
       (cat (assertions (car r) (car r) (if (null (cddr r)) "==" "<=") (nth 1 r)) (const-lines (cdr rs))))))
 
-;; The translation unit of the table. The product header comes first, so it must also compile on its own.
-(def- source ((tb any)) -> str
-  (cat "#include \"adm_core.h\"\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n"
-       "#include <sys/file.h>\n#include <sys/stat.h>\n#include <sys/utsname.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
-       (struct-lines (nth 0 tb)) (const-lines (nth 1 tb))))
+;; The C types cs as a parameter list.
+(def- params ((cs (list str))) -> str (cond ((null cs) "void") ((null (cdr cs)) (car cs)) (t (cat (car cs) ", " (params (cdr cs))))))
+
+;; C expression for function f of a row: a member (Struct.member), a typedef or a declared function. Only its type matters.
+(def- fn-expr ((f str)) -> str
+  (let ((dot (string-find f "." 0)))
+    (cond ((s/starts-with f "typedef ") (cat "(" (sub f 8 (len f)) ")0"))
+          ((fx< dot 0) (cat "&" f))
+          (t (cat "((" (sub f 0 dot) " *)0)->" (sub f (fx+ dot 1) (len f)))))))
+
+;; The assertion that function f returns ret and takes the parameters ps, and nothing that C could convert to them.
+(def- fn-line ((name str) (f str) (ret str) (ps (list str))) -> str
+  (assertion name (cat "_Generic(" (fn-expr f) ", " ret " (*)(" (params ps) "): 1, default: 0)") "==" 1))
+
+;; The assertions of the function rows.
+(def- fn-lines ((rs (list any))) -> str
+  (if (null rs) "" (let ((r (car rs))) (cat (fn-line (cat "type " (car r)) (car r) (nth 1 r) (nth 2 r)) (fn-lines (cdr rs))))))
+
+;; Another C type of the same size where there is one: the other signedness, or a pointer to const or not.
+(def- drift-type ((c str)) -> str
+  (let ((r (assoc c '(("int64_t" . "uint64_t") ("uint64_t" . "int64_t") ("int32_t" . "uint32_t") ("uint32_t" . "int32_t")
+                      ("size_t" . "int64_t") ("bool" . "uint8_t") ("void" . "int32_t") ("AdmStatus" . "int64_t") ("AdmCkptTestHookFn" . "void *")))))
+    (cond (r (cdr r)) ((s/starts-with c "const ") (sub c 6 (len c))) (t (cat "const " c)))))
+
+;; The types cs with the one at i changed.
+(def- drift-at ((cs (list str)) (i i64)) -> (list str)
+  (if (null cs) nil (cons (if (fx= i 0) (drift-type (car cs)) (car cs)) (drift-at (cdr cs) (fx- i 1)))))
+
+;; The assertions of function row r from parameter i on, each with only that parameter changed.
+(def- drift-params ((r (list any)) (i i64)) -> str
+  (if (fx>= i (len (nth 2 r)))
+    ""
+    (cat (fn-line (cat "type " (car r) " parameter " (str (fx+ i 1))) (car r) (nth 1 r) (drift-at (nth 2 r) i)) (drift-params r (fx+ i 1)))))
+
+;; The assertions of the function rows with one type changed in each: the result, then every parameter.
+(def- drift-fns ((rs (list any))) -> str
+  (if (null rs)
+    ""
+    (let ((r (car rs)))
+      (cat (fn-line (cat "type " (car r) " result") (car r) (drift-type (nth 1 r)) (nth 2 r)) (drift-params r 0) (drift-fns (cdr rs))))))
+
+;; The translation unit of table tb after the product file inc, which comes first, so it must also compile on its own. fns are the
+;; assertions of its function rows.
+(def- source ((inc str) (tb any) (fns str)) -> str
+  (cat "#include \"" inc "\"\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n#include <stdlib.h>\n"
+       "#include <sys/file.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <sys/utsname.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
+       (struct-lines (nth 0 tb)) (const-lines (nth 1 tb)) fns))
 
 ;; Compiles src with cc; returns #(status stdout stderr). No error limit, so that the controls see every report.
 (def- compile-src ((cc str) (dir str) (src str)) -> any !exec
-  (sh/exec-cmd (list cc "-std=c11" "-D_GNU_SOURCE" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
+  (sh/exec-cmd (list cc "-std=c11" "-D_GNU_SOURCE" "-DADM_ENABLE_TEST_HOOKS" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
                      (if (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang") "-ferror-limit=0" "-fmax-errors=0")
                      "-fsyntax-only" "-x" "c" "-") src))
 
@@ -110,22 +153,22 @@
   (let ((u (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
     (cond ((s/contains u "Darwin") "__APPLE__") ((s/contains u "x86_64") "__x86_64__") (t "__aarch64__"))))
 
-;; Checks every compiler; returns the number of failures.
-(def- check-all ((dir str) (ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
+;; Checks table tb of the product file inc with every compiler; returns the number of failures.
+(def- check-all ((dir str) (inc str) (ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
   (if (null ccs)
     bad
-    (let* ((cc (car ccs)) (src (source tb)) (r (compile-src cc dir src)) (ok (fx= (at r 0) 0))
-           (dsrc (source (list (drift-structs (nth 0 tb)) (drift-consts (nth 1 tb))))) (d (compile-src cc dir dsrc))
+    (let* ((cc (car ccs)) (src (source inc tb (fn-lines (nth 2 tb)))) (r (compile-src cc dir src)) (ok (fx= (at r 0) 0))
+           (dsrc (source inc (list (drift-structs (nth 0 tb)) (drift-consts (nth 1 tb))) (drift-fns (nth 2 tb)))) (d (compile-src cc dir dsrc))
            (m (if ok (missed (s/split-lines dsrc) (cat (at d 2) "\n") (this-host) nil 0) 1)))
-      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches adm_core.h and the system headers (" cc ", "
+      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches " inc " and the system headers (" cc ", "
                   (str (count-of src "_Static_assert(" 0 0)) " assertions)" (if ok "" (cat "\n" (at r 2)))))
-      (if (fx= m 0) (print (cat "[PASS] every changed row is rejected (" cc ")")) nil)
-      (check-all dir (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
+      (if (fx= m 0) (print (cat "[PASS] every changed row is rejected (" inc ", " cc ")")) nil)
+      (check-all dir inc (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
 
 ;; Entry: exits 0 iff every compiler accepts the table and rejects every changed row.
 (def xa-cli-main () -> i64 (!io !exec)
   (let ((av (cdr (sys-argv))))
     (cond
       ((or (null av) (null (cdr av))) (print-err "usage: adm_abi_check.aln <core-dir> <cc> ...") 2)
-      ((fx= (check-all (car av) (cdr av) (abi-table) 0) 0) 0)
+      ((fx= (check-all (car av) "adm_core.c" (cdr av) (nth 1 (abi-table)) (check-all (car av) "adm_core.h" (cdr av) (nth 0 (abi-table)) 0)) 0) 0)
       (t 1))))
