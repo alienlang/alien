@@ -1,0 +1,196 @@
+;;; ext/ml/rt_aln/builder/abba_stats.aln -- Paired A-B-B-A bootstrap gate for the pure Alien ML runtime.
+;;; Decides whether a candidate build is close enough to the legacy one, from session blocks. Pure (--caps none).
+;;;
+;;;   (import builder.abba_stats :as ab)     ; with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;;   (ab/evaluate blocks 'latency-median 7) ; (res/Ok Row) or (res/Err "INSUFFICIENT_SAMPLES: ...")
+;;;   (ab/settle first-row reruns)           ; the final verdict after at most one rerun
+;;;   (ab/abba-check-control-drift legacy-arms copy-arms 7) ; (res/Ok Drift) from the control of the same session
+;;;
+;;; The unit is the A-B-B-A session block. Iterations inside one session share a process, a memory layout and a host
+;;; state, so they are not independent, and thousands of them would shrink the interval without adding evidence. A
+;;; Block therefore holds one summary per arm and has no room for single iterations.
+;;;
+;;; Each block gives one ratio, oriented so that lower is always better for the candidate. The point estimate is the
+;;; geometric mean of the ratios, so swapping the arms gives the inverse ratio. The bounds are the 2.5% and 97.5%
+;;; quantiles of 10,000 bootstrap means of the log ratios. stats.sample draws whole blocks from SplitMix64 streams, so a
+;;; seed fixes every digit. Choose the seed, the blocks and the metrics before measuring.
+;;;
+;;; A metric gets at most two looks, the first run and one rerun with twice the blocks. Each look spends a nominal 2.5%,
+;;; so both together have a nominal false-pass rate of 5% under symmetric noise. That rate is not guaranteed. In 20,000
+;;; simulated metrics with a true ratio exactly at the limit, 3.6% passed the first look and 5.0% passed overall with
+;;; normal noise in the log ratios. With exponential noise skewed towards slow blocks it was 7.4% and 9.8%, so skewed
+;;; noise can reach 9 to 10% at the limit.
+;;;
+;;; The control is a byte-for-byte copy of the legacy build, measured like a candidate. It has to look like the legacy
+;;; build, or the host was too unsteady to judge anything. A drifted control makes the rows of its run inconclusive, and
+;;; the caller has to apply that, because evaluate and settle see only the candidate.
+(module builder.abba_stats
+  (import ml.math_pure :as mp)
+  (import result :as res)
+  (import stats.num :as n)
+  (import stats.sample :as ss)
+  (export Arm make-Arm Arm-median Arm-p99 Arm-tput Block make-Block Block-leg Block-cand Metric Verdict
+    Row Row-metric Row-blocks Row-seed Row-point Row-lower Row-upper Row-limit Row-verdict
+    Drift Drift-blocks Drift-seed Drift-median Drift-p99-lower Drift-p99-upper Drift-stable
+    min-blocks max-blocks replicates limit-of ratio-of judge check-count evaluate settle verdict-name row-line
+    control-limit abba-check-control-drift drift-line)
+
+  ;; One arm of one block, over all its iterations: median and p99 latency in any one unit, and throughput.
+  (struct Arm (median f64) (p99 f64) (tput f64))
+  ;; One A-B-B-A session block, the legacy arm A and the candidate arm B.
+  (struct Block (leg Arm) (cand Arm))
+  ;; The three gated ratios.
+  (type Metric (or 'latency-median 'latency-p99 'throughput))
+  ;; The three outcomes, fixed before measuring. verdict-name gives their report spelling.
+  (type Verdict (or 'pass 'fail 'inconclusive-rerun-once))
+  ;; One evaluated metric: the ratio, its one-sided 97.5% bounds, the limit and the verdict of this run alone.
+  (struct Row (metric Metric) (blocks i64) (seed i64) (point f64) (lower f64) (upper f64) (limit f64) (verdict Verdict))
+  ;; The control of one run: its median ratio, the one-sided 97.5% bounds of its p99 ratio, and whether all hold.
+  (struct Drift (blocks i64) (seed i64) (median f64) (p99-lower f64) (p99-upper f64) (stable bool))
+
+  ;; Fewest blocks that count as evidence.
+  (def min-blocks () -> i64 24)
+  ;; Most blocks that fit the buffer of stats.num, which comes back empty past this size.
+  (def max-blocks () -> i64 33554432)
+  ;; Bootstrap resamples per metric.
+  (def replicates () -> i64 10000)
+  ;; Nominal error rate of one look in one direction, 5% over two looks. Skewed noise can double it (see the header).
+  (def- alpha () -> f64 0.025)
+
+  ;; Largest upper bound that passes, on the lower-is-better ratio of ratio-of.
+  (def limit-of ((m Metric)) -> f64
+    (case m ((latency-median) 1.03) ((latency-p99) 1.10) ((throughput) 1.03)))
+
+  ;; Largest median ratio of a stable control. The smallest is its inverse, so it doesn't matter which copy is slower.
+  (def control-limit () -> f64 1.01)
+
+  ;; The ratio of one block. Throughput is legacy over candidate, because more throughput is better.
+  (def ratio-of ((m Metric) (b Block)) -> f64
+    (let ((l (Block-leg b)) (c (Block-cand b)))
+      (case m
+        ((latency-median) (f64/ (Arm-median c) (Arm-median l)))
+        ((latency-p99) (f64/ (Arm-p99 c) (Arm-p99 l)))
+        ((throughput) (f64/ (Arm-tput l) (Arm-tput c))))))
+
+  ;; True for a finite number above zero.
+  (def- positive? ((x f64)) -> bool (and (n/finite? x) (f64> x 0.0)))
+
+  ;; True when an arm can take part in a ratio.
+  (def- arm-ok? ((a Arm)) -> bool (and (positive? (Arm-median a)) (positive? (Arm-p99 a)) (positive? (Arm-tput a))))
+
+  ;; Writes the log ratios to out, or names the first unusable block. No block is ever dropped.
+  (def- log-ratios ((m Metric) (bs (list Block)) (i i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (null bs) (res/Ok out)
+      (let* ((b (car bs)) (r (if (and (arm-ok? (Block-leg b)) (arm-ok? (Block-cand b))) (ratio-of m b) 0.0)))
+        (if (positive? r) (log-ratios m (cdr bs) (fx+ i 1) (f64-vec-set out i (mp/log r)))
+          (res/Err (cat "INVALID_SAMPLE: block " (str i) " needs finite positive values in both arms"))))))
+
+  ;; The verdict of one run. A bad point estimate fails first, whatever the upper bound says. NaN never passes: fle is
+  ;; false for it, so a NaN point or lower bound fails and a NaN upper bound is inconclusive.
+  (def judge ((point f64) (lower f64) (upper f64) (limit f64)) -> Verdict
+    (cond ((or (not (n/fle point limit)) (not (n/fle lower limit))) 'fail)
+          ((not (n/fle upper limit)) 'inconclusive-rerun-once)
+          (t 'pass)))
+
+  ;; Writes every log ratio minus the first one, x0. Equal ratios become zeros, whose sums are exact at any size.
+  (def- shift-logs ((logs &f64-vec) (x0 f64) (i i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i k) out
+      (shift-logs logs x0 (fx+ i 1) k (f64-vec-set out i (f64- (f64-vec-ref logs i) x0)))))
+
+  ;; The log ratios relative to the first one, which unshift adds back. A run has at least min-blocks of them.
+  (def- shifted ((logs f64-vec)) -> f64-vec
+    (let ((k (f64-vec-len logs))) (shift-logs logs (f64-vec-ref logs 0) 0 k (n/fresh-f64 k))))
+
+  ;; The ratio of a mean or quantile of shifted logs. A constant ratio q gives exp(log(q)) for any number of blocks,
+  ;; and near the limits that is q bit for bit.
+  (def- unshift ((logs f64-vec) (x f64)) -> f64 (mp/exp (f64+ x (f64-vec-ref logs 0))))
+
+  ;; Bootstraps the mean shifted log ratio and maps it back to a ratio. Summing the raw logs instead would round a
+  ;; constant ratio at the limit to either side of it, depending on the number of blocks.
+  (def- bound-row ((m Metric) (logs f64-vec) (seed i64)) -> (res/Result Row str)
+    (let ((xs (shifted logs)))
+      (res/result-and-then (ss/mean xs)
+        (lambda (mu)
+          (res/result-and-then (ss/bootstrap-mean xs (replicates) seed)
+            (lambda (means)
+              (res/result-and-then (ss/quantile means (alpha))
+                (lambda (lo)
+                  (res/result-map (ss/quantile means (f64- 1.0 (alpha)))
+                    (lambda (hi)
+                      (let ((p (unshift logs mu)) (l (unshift logs lo)) (u (unshift logs hi)) (limit (limit-of m)))
+                        (make-Row m (f64-vec-len logs) seed p l u limit (judge p l u limit)))))))))))))
+
+  ;; The number of blocks when a run can use it. Too few or too many is a refusal, not a verdict.
+  (def check-count ((k i64)) -> (res/Result i64 str)
+    (cond ((fx< k (min-blocks))
+           (res/Err (cat "INSUFFICIENT_SAMPLES: " (str k) " A-B-B-A blocks, need at least " (str (min-blocks)))))
+          ((fx> k (max-blocks))
+           (res/Err (cat "TOO_MANY_SAMPLES: " (str k) " A-B-B-A blocks, at most " (str (max-blocks)))))
+          (t (res/Ok k))))
+
+  ;; The log ratios of a run, once its number of blocks is accepted.
+  (def- run-logs ((bs (list Block)) (m Metric)) -> (res/Result f64-vec str)
+    (res/result-and-then (check-count (len bs)) (lambda (k) (log-ratios m bs 0 (n/fresh-f64 k)))))
+
+  ;; Evaluates one metric over all blocks of one run, the first or the rerun, with the same bounds.
+  (def evaluate ((bs (list Block)) (m Metric) (seed i64)) -> (res/Result Row str)
+    (res/result-and-then (run-logs bs m) (lambda (logs) (bound-row m logs seed))))
+
+  ;; The final verdict of a metric from its first run and the reruns made so far. Only an inconclusive first run may
+  ;; have a rerun, only one, with the same metric and seed and exactly twice the blocks. A second inconclusive run
+  ;; fails. Any other rerun is an error, so nobody can measure again until a number looks good.
+  (def settle ((first Row) (reruns (list Row))) -> (res/Result Verdict str)
+    (cond
+      ((null reruns) (res/Ok (Row-verdict first)))
+      ((not (eq (Row-verdict first) 'inconclusive-rerun-once))
+       (res/Err (cat "RERUN_REFUSED: the first run is already " (verdict-name (Row-verdict first)))))
+      ((not (null (cdr reruns))) (res/Err "RERUN_REFUSED: at most one rerun"))
+      (t
+       (let ((again (car reruns)))
+         (cond
+           ((not (and (eq (Row-metric again) (Row-metric first)) (fx= (Row-seed again) (Row-seed first))))
+            (res/Err "RERUN_REFUSED: the rerun must keep the metric and the seed"))
+           ((not (fx= (Row-blocks again) (fx* 2 (Row-blocks first))))
+            (res/Err (cat "RERUN_REFUSED: the rerun needs " (str (fx* 2 (Row-blocks first))) " blocks, got "
+                          (str (Row-blocks again)))))
+           (t (res/Ok (if (eq (Row-verdict again) 'pass) 'pass 'fail))))))))
+
+  ;; Report spelling of a verdict. Symbols read in lower case, so the names live here.
+  (def verdict-name ((v Verdict)) -> str
+    (case v ((pass) "PASS") ((fail) "FAIL") ((inconclusive-rerun-once) "INCONCLUSIVE_RERUN_ONCE")))
+
+  ;; One report line. Every number has all its digits, so a line shows why a bound near the limit went either way.
+  (def row-line ((r Row)) -> str
+    (cat "ABBA metric=" (str (Row-metric r)) " blocks=" (str (Row-blocks r)) " replicates=" (str (replicates))
+         " seed=" (str (Row-seed r)) " ratio=" (str (Row-point r)) " lower975=" (str (Row-lower r))
+         " upper975=" (str (Row-upper r)) " limit=" (str (Row-limit r)) " verdict=" (verdict-name (Row-verdict r))))
+
+  ;; Pairs the two arms of the control by session block. A missing partner is an error, so no block is ever dropped.
+  (def- pair-arms ((as (list Arm)) (bs (list Arm)) (acc (list Block))) -> (res/Result (list Block) str)
+    (cond ((and (null as) (null bs)) (res/Ok (reverse acc)))
+          ((or (null as) (null bs)) (res/Err (cat "UNPAIRED_BLOCKS: only one control arm has block " (str (len acc)))))
+          (t (pair-arms (cdr as) (cdr bs) (cons (make-Block (car as) (car bs)) acc)))))
+
+  ;; Checks the control of one run. blocks-a holds the legacy arm and blocks-b its copy, one summary per session block
+  ;; in the same order. The control is stable when its median ratio lies within 1/1.01 and 1.01 and both bounds of its
+  ;; p99 ratio lie within 1/1.10 and 1.10. The median is judged by its point ratio alone.
+  (def abba-check-control-drift ((blocks-a (list Arm)) (blocks-b (list Arm)) (seed i64)) -> (res/Result Drift str)
+    (res/result-and-then (pair-arms blocks-a blocks-b nil)
+      (lambda (bs)
+        (res/result-and-then (run-logs bs 'latency-median)
+          (lambda (logs)
+            (res/result-and-then (ss/mean (shifted logs))
+              (lambda (mu)
+                (res/result-map (evaluate bs 'latency-p99 seed)
+                  (lambda (p99)
+                    (let ((m (unshift logs mu)) (l (Row-lower p99)) (u (Row-upper p99)) (limit (limit-of 'latency-p99)))
+                      (make-Drift (Row-blocks p99) seed m l u
+                        (and (n/fge m (f64/ 1.0 (control-limit))) (n/fle m (control-limit))
+                             (n/fge l (f64/ 1.0 limit)) (n/fle u limit)))))))))))))
+
+  ;; One report line for the control, with all digits like row-line.
+  (def drift-line ((d Drift)) -> str
+    (cat "ABBA control blocks=" (str (Drift-blocks d)) " replicates=" (str (replicates)) " seed=" (str (Drift-seed d))
+         " median-ratio=" (str (Drift-median d)) " median-limit=" (str (control-limit)) " p99-lower975="
+         (str (Drift-p99-lower d)) " p99-upper975=" (str (Drift-p99-upper d)) " p99-limit="
+         (str (limit-of 'latency-p99)) " verdict=" (if (Drift-stable d) "STABLE" "DRIFT"))))

@@ -1,0 +1,350 @@
+;;; tests/ml/rt_aln/p1_abba_stats_test.aln -- Checks the paired A-B-B-A gate of ext/ml/rt_aln/builder/abba_stats.aln.
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, also with -O1 and with
+;;; -O1 --gc-size 65536:
+;;;   build/alien -O2 --caps io --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/p1_abba_stats_test.aln --run xa-cli-main
+;;; Expected bounds come from a separate Python program with its own SplitMix64, resampling and quantile code.
+(import builder.abba_stats :as ab)
+(import ml.math_pure :as mp)
+(import result :as res)
+(import str :as s)
+
+;; Session blocks of one run.
+(type Blocks (list ab/Block))
+;; One measured block in ns: legacy median, p99 and mean, then the same three for the candidate.
+(type Raw (list i64))
+
+;; ---- Measured blocks ----
+;; Both daemons were timed over AF_UNIX sockets. Each block is one run with fresh daemons: 50 warmup and 500 timed
+;; iterations per arm, alternating the order of every pair. The host was a shared x86-64 server without effective CPU
+;; pinning, so these rows show how the gate reads real noise and certify nothing.
+
+;; Socket PING round trip, legacy C daemon against the pure Alien one.
+(def- ping-data () -> (list (list i64))
+  '((15002 26220 16019 13320 31899 14546) (12890 19099 13064 11101 17476 11317) (14887 29035 15833 13766 29665 14436)
+    (14672 22214 14831 13260 29605 13480) (12744 16325 12345 11537 14512 11486) (17852 51989 18735 15749 69095 17824)
+    (12979 17256 12991 11437 15684 11375) (12534 17026 12510 10977 16255 11090) (12604 16455 12570 11056 14612 11102)
+    (13400 18187 13422 11787 19009 12040) (12704 16826 12844 10676 14603 10636) (13590 19740 13798 11713 23756 12114)
+    (14201 24578 14432 12093 23566 12611) (12754 17817 12921 10977 15573 11014) (12770 16144 12744 11097 16304 11162)
+    (13195 22314 13656 11517 18679 11971) (12999 19659 13062 11437 18478 11323) (13070 18428 13195 11071 17707 11201)
+    (12744 17908 12787 11036 14813 11094) (12814 18168 12896 12053 15984 11830) (12669 17035 12836 11017 16836 11124)
+    (16340 20721 16317 14102 17046 13946) (15173 27341 15930 13190 32118 14326) (13300 17897 13253 11417 16405 11482)))
+
+;; FILL, add, sqrt and three FREE requests on 1,024 floats, legacy against pure Alien.
+(def- compute-data () -> (list (list i64))
+  '((88489 126723 91767 81213 152742 87770) (89321 134084 93012 83677 142847 89505) (97163 153563 101132 91228 197269 99501)
+    (86506 152021 92427 79370 159282 89378) (84398 111159 84797 76912 99141 78933) (104724 204260 108540 105415 218972 110895)
+    (83161 107543 83673 74268 116537 77187) (83842 119322 87528 76576 143358 84840) (82941 109095 84918 74368 117618 78245)
+    (93352 137348 96370 87232 147143 91737) (85540 98289 85892 75304 110378 77929) (85505 115275 87240 76922 100102 79058)
+    (88314 145561 91391 82946 149738 87580) (84062 126282 86357 76191 127784 81477) (86221 106321 87582 77968 100523 79766)
+    (85524 111340 86235 77923 110568 79876) (85370 113993 87489 77082 117648 80817) (82936 95976 83758 73942 95566 75900)
+    (82906 126842 85174 75319 133212 79955) (87052 108044 87851 80933 112691 86193) (82871 99581 83835 74984 105611 77755)
+    (89916 119181 93807 78369 138550 87349) (95164 161335 100890 91359 176618 98803) (86126 111279 87345 76241 113031 78846)))
+
+;; The same six requests, legacy daemon against a byte-for-byte copy of itself.
+(def- control-data () -> (list (list i64))
+  '((87598 122546 91581 86201 121905 88424) (85791 108995 86846 85891 101193 86711) (86085 112160 87576 85991 112370 87713)
+    (82725 114835 83735 82891 117508 83979) (88850 137569 92910 87643 126852 90262) (89485 120473 91314 89621 121004 92342)
+    (85200 134144 88503 85279 140784 88893) (82751 107423 83975 82986 109537 86806) (86446 115926 87454 87328 118970 90227)
+    (82315 102586 83872 82075 107623 84195) (82976 111339 84984 82821 115355 86197) (85640 115385 86961 85745 120963 87276)
+    (90026 152311 94645 89907 118861 91988) (84788 108414 85791 85309 109056 86761) (83932 101334 85219 83892 103828 84983)
+    (89191 104569 89320 88915 111119 89154) (82806 100382 83227 83467 105610 84335) (82746 117038 85951 82465 106292 83989)
+    (97853 172843 101953 96992 181456 102993) (85054 120063 85757 84999 113773 85598) (82395 103237 82968 82305 101023 83004)
+    (81404 95855 82103 81875 96958 82451) (86526 121674 89104 86371 118900 88309) (81944 106542 83028 82521 102195 83254)))
+
+;; ---- Helpers ----
+
+;; Counts one passed check, or stops with its name.
+(def- check ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "p1_abba_stats_test: " label))))
+
+;; Total of the counted checks.
+(def- total ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; True when x and want agree to 12 digits.
+(def- near? ((x f64) (want f64)) -> bool
+  (let ((d (f64- x want)) (tol (f64* want 0.000000000001))) (and (f64< d tol) (f64> d (f64- 0.0 tol)))))
+
+;; The seed of every run here, fixed before the daemons were timed.
+(def- seed () -> i64 2684)
+
+;; Evaluates a metric, or stops when the gate refuses the blocks.
+(def- run ((bs Blocks) (m ab/Metric)) -> ab/Row
+  (match (ab/evaluate bs m (seed)) ((res/Ok r) r) ((res/Err e) (error e))))
+
+;; The refusal of a metric, or "" when the gate accepted the blocks.
+(def- refusal ((bs Blocks) (m ab/Metric)) -> str
+  (match (ab/evaluate bs m (seed)) ((res/Ok _) "") ((res/Err e) e)))
+
+;; The settled verdict by its report name, or the refusal.
+(def- settled ((first ab/Row) (reruns (list ab/Row))) -> str
+  (match (ab/settle first reruns) ((res/Ok v) (ab/verdict-name v)) ((res/Err e) e)))
+
+;; One arm from latencies in ns. A closed loop with one request in flight has the inverse mean as its throughput.
+(def- arm ((median f64) (p99 f64) (mean f64)) -> ab/Arm (ab/make-Arm median p99 (f64/ 1000000000.0 mean)))
+
+;; A block whose candidate takes r times as long as a legacy arm that drifts from block to block.
+(def- scaled ((i i64) (r f64)) -> ab/Block
+  (let ((base (f64 (fx+ 10000 (fx* 137 i)))))
+    (ab/make-Block (arm base (f64* 1.7 base) (f64* 1.1 base))
+                   (arm (f64* r base) (f64* r (f64* 1.7 base)) (f64* r (f64* 1.1 base))))))
+
+;; Blocks i..n-1 with geometric mean ratio r. The log ratios spread evenly over -w..w.
+(def- spread ((i i64) (n i64) (r f64) (w f64)) -> Blocks
+  (if (fx>= i n) nil
+    (cons (scaled i (f64* r (mp/exp (f64/ (f64* w (f64 (fx- (fx* 2 i) (fx- n 1)))) (f64 (fx- n 1))))))
+          (spread (fx+ i 1) n r w))))
+
+;; Turns measured rows into blocks.
+(def- measured ((rows (list Raw)) (acc Blocks)) -> Blocks
+  (if (null rows) (reverse acc)
+    (let ((r (car rows)))
+      (measured (cdr rows)
+        (cons (ab/make-Block (arm (f64 (nth 0 r)) (f64 (nth 1 r)) (f64 (nth 2 r)))
+                             (arm (f64 (nth 3 r)) (f64 (nth 4 r)) (f64 (nth 5 r)))) acc)))))
+
+;; Exchanges the arms of every block.
+(def- swapped ((bs Blocks) (acc Blocks)) -> Blocks
+  (if (null bs) (reverse acc)
+    (swapped (cdr bs) (cons (ab/make-Block (ab/Block-cand (car bs)) (ab/Block-leg (car bs))) acc))))
+
+;; One metric against its expected point, bounds and verdict name.
+(def- expect ((label str) (bs Blocks) (m ab/Metric) (point f64) (lower f64) (upper f64) (verdict str)) -> i64
+  (let ((r (run bs m)))
+    (check (cat label ": " (ab/row-line r))
+           (and (near? (ab/Row-point r) point) (near? (ab/Row-lower r) lower) (near? (ab/Row-upper r) upper)
+                (equal (ab/verdict-name (ab/Row-verdict r)) verdict)))))
+
+;; All three metrics of blocks that share one constant ratio, which leaves no interval at all.
+(def- expect-flat ((label str) (r f64) (verdict str)) -> i64
+  (let ((bs (spread 0 24 r 0.0)))
+    (total (list (expect label bs 'latency-median r r r verdict) (expect label bs 'latency-p99 r r r verdict)
+                 (expect label bs 'throughput r r r verdict)) 0)))
+
+;; One arm of every block, the legacy one or the other.
+(def- arms ((bs Blocks) (legacy bool) (acc (list ab/Arm))) -> (list ab/Arm)
+  (if (null bs) (reverse acc)
+    (arms (cdr bs) legacy (cons (if legacy (ab/Block-leg (car bs)) (ab/Block-cand (car bs))) acc))))
+
+;; The control check over blocks whose other arm is the copy.
+(def- drift ((bs Blocks)) -> (res/Result ab/Drift str)
+  (ab/abba-check-control-drift (arms bs t nil) (arms bs nil nil) (seed)))
+
+;; The refusal of the control check, or "" when it gave an answer.
+(def- drift-refusal ((as (list ab/Arm)) (bs (list ab/Arm))) -> str
+  (match (ab/abba-check-control-drift as bs (seed)) ((res/Ok _) "") ((res/Err e) e)))
+
+;; One control against its expected median ratio, p99 bounds and outcome.
+(def- expect-drift ((label str) (bs Blocks) (median f64) (lower f64) (upper f64) (stable bool)) -> i64
+  (match (drift bs)
+    ((res/Ok d) (check (cat label ": " (ab/drift-line d))
+                       (and (near? (ab/Drift-median d) median) (near? (ab/Drift-p99-lower d) lower)
+                            (near? (ab/Drift-p99-upper d) upper) (eq (ab/Drift-stable d) stable))))
+    ((res/Err e) (error e))))
+
+;; Blocks whose median takes m times and whose p99 takes q times as long, both constant.
+(def- skewed ((i i64) (n i64) (m f64) (q f64)) -> Blocks
+  (if (fx>= i n) nil
+    (cons (ab/make-Block (arm 100.0 200.0 100.0) (arm (f64* m 100.0) (f64* q 200.0) 100.0)) (skewed (fx+ i 1) n m q))))
+
+;; The same p99 ratios with equal medians, so only the p99 limits can decide.
+(def- p99-only ((bs Blocks) (acc Blocks)) -> Blocks
+  (if (null bs) (reverse acc)
+    (let ((q (ab/ratio-of 'latency-p99 (car bs))))
+      (p99-only (cdr bs) (cons (ab/make-Block (arm 100.0 200.0 100.0) (arm 100.0 (f64* q 200.0) 100.0)) acc)))))
+
+;; n blocks with the constant p99 ratio q, free of rounding because the legacy p99 is 1.0.
+(def- p99-blocks ((n i64) (q f64) (acc Blocks)) -> Blocks
+  (if (fx= n 0) acc
+    (p99-blocks (fx- n 1) q (cons (ab/make-Block (ab/make-Arm 1.0 1.0 1.0) (ab/make-Arm 1.0 q 1.0)) acc))))
+
+;; A constant p99 ratio, bit for bit in the gate and in the control: the ratio, its bounds and both outcomes.
+(def- exact-p99 ((n i64) (q f64) (verdict str) (stable bool)) -> i64
+  (let* ((bs (p99-blocks n q nil)) (r (run bs 'latency-p99)))
+    (match (drift bs)
+      ((res/Ok d)
+       (fx+ (check (cat "exact p99 ratio " (str q) ": " (ab/row-line r))
+                   (and (f64= (ab/Row-point r) q) (f64= (ab/Row-lower r) q) (f64= (ab/Row-upper r) q)
+                        (equal (ab/verdict-name (ab/Row-verdict r)) verdict)))
+            (check (cat "exact p99 ratio " (str q) ": " (ab/drift-line d))
+                   (and (f64= (ab/Drift-p99-lower d) q) (f64= (ab/Drift-p99-upper d) q)
+                        (eq (ab/Drift-stable d) stable)))))
+      ((res/Err e) (error e)))))
+
+;; ---- Checks ----
+
+;; Constant p99 ratios exactly at each limit, and one ULP outside it. Bootstrap sums of the raw logs round to the wrong
+;; side of the limit at 128 and 192 blocks, and of its outer neighbors at 66 and 76 blocks.
+(def- limit-checks () -> i64
+  (let ((above 1.1000000000000003) (inverse (f64/ 1.0 1.10)) (below 0.909090909090909))
+    (total
+      (list (check "above and below are the neighbors of the limits"
+                   (and (f64= above (f64+ 1.10 0.0000000000000002220446049250313)) (f64> above 1.10)
+                        (f64= below (f64- inverse 0.00000000000000011102230246251565)) (f64< below inverse)))
+            (exact-p99 24 1.10 "PASS" t) (exact-p99 128 1.10 "PASS" t) (exact-p99 192 1.10 "PASS" t)
+            (exact-p99 24 inverse "PASS" t) (exact-p99 128 inverse "PASS" t) (exact-p99 192 inverse "PASS" t)
+            (exact-p99 66 above "FAIL" nil) (exact-p99 76 below "PASS" nil))
+      0)))
+
+;; Constant ratios: equal arms, 5% either way, and both sides of the limits.
+(def- flat-checks () -> i64
+  (let ((slow (spread 0 24 1.05 0.0)) (p99-slow (spread 0 24 1.11 0.0)))
+    (total
+      (list (expect-flat "equal arms" 1.0 "PASS")
+            (expect-flat "5% faster" 0.95 "PASS")
+            (expect "5% slower" slow 'latency-median 1.05 1.05 1.05 "FAIL")
+            (expect "5% slower" slow 'throughput 1.05 1.05 1.05 "FAIL")
+            (expect "5% slower stays inside the p99 limit" slow 'latency-p99 1.05 1.05 1.05 "PASS")
+            (expect "11% slower" p99-slow 'latency-p99 1.11 1.11 1.11 "FAIL")
+            (expect "at the median limit" (spread 0 24 1.03 0.0) 'latency-median 1.03 1.03 1.03 "PASS")
+            (expect "past the median limit" (spread 0 24 1.0301 0.0) 'latency-median 1.0301 1.0301 1.0301 "FAIL")
+            (expect "at the p99 limit" (spread 0 24 1.10 0.0) 'latency-p99 1.10 1.10 1.10 "PASS")
+            (expect "past the p99 limit" (spread 0 24 1.1001 0.0) 'latency-p99 1.1001 1.1001 1.1001 "FAIL")
+            (check "1.053x the throughput gives 0.95"
+                   (near? (ab/ratio-of 'throughput (ab/make-Block (ab/make-Arm 1.0 1.0 950.0) (ab/make-Arm 1.0 1.0 1000.0)))
+                          0.95)))
+      0)))
+
+;; Noise wide enough to cross the limit, the single rerun it allows, and the seed.
+(def- noisy-checks () -> i64
+  (let* ((bs (spread 0 24 1.01 0.239)) (first (run bs 'latency-median)) (quiet (spread 0 24 1.01 0.05))
+         (again (run (spread 0 48 1.01 0.239) 'latency-median)) (good (run (spread 0 48 1.01 0.05) 'latency-median))
+         (bad (run (spread 0 48 1.06 0.05) 'latency-median)) (close (run (spread 0 48 1.0222 0.05) 'latency-median)))
+    (total
+      (list (expect "noisy" bs 'latency-median 1.01 0.9530691810087402 1.0694050916754587 "INCONCLUSIVE_RERUN_ONCE")
+            (expect "noisy throughput" bs 'throughput 1.01 0.9530691810087402 1.0694050916754587 "INCONCLUSIVE_RERUN_ONCE")
+            (expect "same noise inside the p99 limit" bs 'latency-p99 1.01 0.9530691810087402 1.0694050916754587 "PASS")
+            (expect "a point past the limit fails although the interval reaches below it"
+                    (spread 0 24 1.04 0.239) 'latency-median 1.04 0.9813781665832573 1.1011695993489872 "FAIL")
+            (expect "a 95% bound of 1.02899 would pass the first look" (spread 0 24 1.0186 0.05) 'latency-median
+                    1.0186 1.0063112870781126 1.0308520128119014 "INCONCLUSIVE_RERUN_ONCE")
+            (expect "a 95% bound of 1.02938 would pass the rerun" (spread 0 48 1.0222 0.05) 'latency-median
+                    1.0222 1.0138968143381506 1.0306180080434453 "INCONCLUSIVE_RERUN_ONCE")
+            (check "the rerun gets the 97.5% bound too" (equal (settled first (list close)) "FAIL"))
+            (check "a rerun is due" (equal (settled first nil) "INCONCLUSIVE_RERUN_ONCE"))
+            (check "the rerun is inconclusive too" (eq (ab/Row-verdict again) 'inconclusive-rerun-once))
+            (check "a second inconclusive run fails" (equal (settled first (list again)) "FAIL"))
+            (check "a good rerun passes" (equal (settled first (list good)) "PASS"))
+            (check "a bad rerun fails" (equal (settled first (list bad)) "FAIL"))
+            (check "no second rerun" (equal (settled first (list again good)) "RERUN_REFUSED: at most one rerun"))
+            (check "no rerun after a pass"
+                   (equal (settled (run quiet 'latency-median) (list good)) "RERUN_REFUSED: the first run is already PASS"))
+            (check "no rerun after a fail"
+                   (equal (settled (run (spread 0 24 1.06 0.05) 'latency-median) (list good))
+                          "RERUN_REFUSED: the first run is already FAIL"))
+            (check "a rerun doubles the blocks"
+                   (equal (settled first (list (run quiet 'latency-median))) "RERUN_REFUSED: the rerun needs 48 blocks, got 24"))
+            (check "a rerun keeps the metric"
+                   (equal (settled first (list (run (spread 0 48 1.01 0.05) 'throughput)))
+                          "RERUN_REFUSED: the rerun must keep the metric and the seed"))
+            (check "a rerun keeps the seed"
+                   (match (ab/evaluate (spread 0 48 1.01 0.05) 'latency-median 2685)
+                     ((res/Ok r) (equal (settled first (list r)) "RERUN_REFUSED: the rerun must keep the metric and the seed"))
+                     ((res/Err _) nil)))
+            (check "the report names the 97.5% bounds"
+                   (and (s/contains (ab/row-line first) " lower975=0.95") (s/contains (ab/row-line first) " upper975=1.06")))
+            (check "one seed gives one report line" (equal (ab/row-line first) (ab/row-line (run bs 'latency-median))))
+            (check "another seed draws other blocks"
+                   (match (ab/evaluate bs 'latency-median 2685)
+                     ((res/Ok r) (and (f64= (ab/Row-point r) (ab/Row-point first)) (near? (ab/Row-upper r) 1.0712587820302981)
+                                      (not (f64= (ab/Row-upper r) (ab/Row-upper first)))))
+                     ((res/Err _) nil))))
+      0)))
+
+;; Too few blocks and unusable values are refusals, never verdicts.
+(def- refusal-checks () -> i64
+  (let* ((good (arm 100.0 200.0 100.0)) (rest (spread 0 23 1.0 0.0)) (inf (f64/ 1.0 0.0)) (nan (f64- inf inf))
+         (bad? (lambda ((a ab/Arm) (b ab/Arm)) -> bool
+                 (equal (refusal (append rest (list (ab/make-Block a b))) 'latency-median)
+                        "INVALID_SAMPLE: block 23 needs finite positive values in both arms"))))
+    (total
+      (list (check "23 blocks" (equal (refusal rest 'latency-median)
+                                      "INSUFFICIENT_SAMPLES: 23 A-B-B-A blocks, need at least 24"))
+            (check "no blocks" (s/starts-with (refusal nil 'throughput) "INSUFFICIENT_SAMPLES: 0 "))
+            (check "24 blocks" (equal (refusal (spread 0 24 1.0 0.0) 'latency-p99) ""))
+            (check "more blocks than a buffer holds"
+                   (and (equal (match (ab/check-count 33554433) ((res/Ok _) "") ((res/Err e) e))
+                               "TOO_MANY_SAMPLES: 33554433 A-B-B-A blocks, at most 33554432")
+                        (match (ab/check-count 33554432) ((res/Ok k) (fx= k 33554432)) ((res/Err _) nil))))
+            (check "NaN never passes"
+                   (and (eq (ab/judge nan 1.0 1.0 1.03) 'fail) (eq (ab/judge 1.0 nan 1.0 1.03) 'fail)
+                        (eq (ab/judge 1.0 1.0 nan 1.03) 'inconclusive-rerun-once) (eq (ab/judge 1.0 1.0 1.0 1.03) 'pass)))
+            (check "zero latency" (bad? good (arm 0.0 200.0 100.0)))
+            (check "negative p99" (bad? (arm 100.0 -1.0 100.0) good))
+            (check "infinite throughput" (bad? good (ab/make-Arm 100.0 200.0 inf)))
+            (check "NaN median" (bad? (arm nan 200.0 100.0) good)))
+      0)))
+
+;; The measured daemons, the control arm, and the direction of every ratio on real noise.
+(def- measured-checks () -> i64
+  (let* ((ping (measured (ping-data) nil)) (compute (measured (compute-data) nil)) (control (measured (control-data) nil))
+         (back (swapped ping nil)) (there (run ping 'latency-median)) (mirror (run back 'latency-median)))
+    (total
+      (list (expect "ping" ping 'latency-median 0.8759154287168293 0.8674801977384017 0.8857193105472526 "PASS")
+            (expect "ping" ping 'latency-p99 0.9798888656375002 0.9288476452726513 1.0386229021937328 "PASS")
+            (expect "ping" ping 'throughput 0.8825564693755891 0.8721196843294994 0.8939991886437214 "PASS")
+            (expect "six requests" compute 'latency-median 0.9146529992289993 0.904420489338273 0.9264025566279368 "PASS")
+            (expect "six requests" compute 'latency-p99 1.0554887435539217 1.0199891554566471 1.0923760988562097 "PASS")
+            (expect "six requests" compute 'throughput 0.9424482142635496 0.9309622246286076 0.9548190214760547 "PASS")
+            (expect "control arm" control 'latency-median 0.9995993622700089 0.9971512512271071 1.0018845789006647 "PASS")
+            (expect "control arm" control 'latency-p99 0.9921262082510852 0.9637385745274762 1.0154742067872475 "PASS")
+            (expect "control arm" control 'throughput 1.0006460171004863 0.9941299802484298 1.0070057317787882 "PASS")
+            (check "the legacy daemon loses the reverse comparison"
+                   (and (eq (ab/Row-verdict mirror) 'fail) (eq (ab/Row-verdict (run back 'throughput)) 'fail)))
+            (check "swapped arms give the inverse ratio and mirrored bounds"
+                   (and (near? (f64* (ab/Row-point there) (ab/Row-point mirror)) 1.0)
+                        (near? (f64* (ab/Row-lower there) (ab/Row-upper mirror)) 1.0)
+                        (near? (f64* (ab/Row-upper there) (ab/Row-lower mirror)) 1.0))))
+      0)))
+
+;; The control: both sides of the median and p99 limits, real noise, and every refusal.
+(def- drift-checks () -> i64
+  (let* ((control (measured (control-data) nil)) (even (spread 0 24 1.0 0.0)) (legs (arms even t nil))
+         (copies (arms even nil nil)) (zero (append (arms (spread 0 23 1.0 0.0) t nil) (list (arm 0.0 200.0 100.0)))))
+    (total
+      (list (expect-drift "equal copies" even 1.0 1.0 1.0 t)
+            (expect-drift "copy 0.99% slower" (skewed 0 24 1.0099 1.0) 1.0099 1.0 1.0 t)
+            (expect-drift "copy 1.01% slower" (skewed 0 24 1.0101 1.0) 1.0101 1.0 1.0 nil)
+            (expect-drift "copy just above 1/1.01" (skewed 0 24 0.9901 1.0) 0.9901 1.0 1.0 t)
+            (expect-drift "copy at 0.99, below 1/1.01" (skewed 0 24 0.99 1.0) 0.99 1.0 1.0 nil)
+            (expect-drift "p99 just below 1.10" (skewed 0 24 1.0 1.0999) 1.0 1.0999 1.0999 t)
+            (expect-drift "p99 just above 1.10" (skewed 0 24 1.0 1.1001) 1.0 1.1001 1.1001 nil)
+            (expect-drift "p99 just above 1/1.10" (skewed 0 24 1.0 0.9091) 1.0 0.9091 0.9091 t)
+            (expect-drift "p99 just below 1/1.10" (skewed 0 24 1.0 0.909) 1.0 0.909 0.909 nil)
+            (expect-drift "a much faster p99 is drift too" (skewed 0 24 1.0 0.5) 1.0 0.5 0.5 nil)
+            (expect-drift "p99 noise inside both limits" (spread 0 24 1.0 0.3) 1.0 0.9297625137944131 1.0743750357549922 t)
+            (expect-drift "p99 noise past the lower limit alone, where a 95% bound of 0.91272 would hold"
+                          (p99-only (spread 0 24 0.97 0.3) nil) 1.0 0.9018696383805807 1.0421437846823423 nil)
+            (expect-drift "p99 noise past the upper limit alone, where a 95% bound of 1.09464 would hold"
+                          (p99-only (spread 0 24 1.03 0.3) nil) 1.0 0.9576553892082454 1.1066062868276418 nil)
+            (expect-drift "measured control" control 0.9995993622700089 0.9637385745274762 1.0154742067872475 t)
+            (expect-drift "measured control, copies exchanged" (swapped control nil)
+                          (f64/ 1.0 0.9995993622700089) 0.9847615954360823 1.0376257902619523 t)
+            (expect-drift "a faster candidate is no control" (measured (ping-data) nil)
+                          0.8759154287168293 0.9288476452726513 1.0386229021937328 nil)
+            (check "stable report line"
+                   (match (drift even)
+                     ((res/Ok d) (equal (ab/drift-line d)
+                       (cat "ABBA control blocks=24 replicates=10000 seed=2684 median-ratio=" (str 1.0) " median-limit="
+                            (str 1.01) " p99-lower975=" (str 1.0) " p99-upper975=" (str 1.0)
+                            " p99-limit=" (str 1.10) " verdict=STABLE")))
+                     ((res/Err _) nil)))
+            (check "drift report line"
+                   (match (drift (skewed 0 24 1.02 1.0))
+                     ((res/Ok d) (s/ends-with (ab/drift-line d) " verdict=DRIFT")) ((res/Err _) nil)))
+            (check "23 control blocks"
+                   (equal (drift-refusal (cdr legs) (cdr copies)) "INSUFFICIENT_SAMPLES: 23 A-B-B-A blocks, need at least 24"))
+            (check "no control blocks" (s/starts-with (drift-refusal nil nil) "INSUFFICIENT_SAMPLES: 0 "))
+            (check "a copy is missing"
+                   (equal (drift-refusal legs (cdr copies)) "UNPAIRED_BLOCKS: only one control arm has block 23"))
+            (check "a legacy arm is missing"
+                   (equal (drift-refusal (cdr legs) copies) "UNPAIRED_BLOCKS: only one control arm has block 23"))
+            (check "unusable control block"
+                   (equal (drift-refusal legs zero) "INVALID_SAMPLE: block 23 needs finite positive values in both arms")))
+      0)))
+
+;; Runs every check and prints the marker with their number.
+(def xa-cli-main () -> i64 !io
+  (let ((n (total (list (flat-checks) (limit-checks) (noisy-checks) (refusal-checks) (measured-checks) (drift-checks))
+                  0)))
+    (print (cat "P1_ABBA_STATS_OK (" (str n) " checks)"))
+    0))
