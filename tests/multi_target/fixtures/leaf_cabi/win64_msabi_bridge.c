@@ -59,14 +59,17 @@ static MS void s_ReleaseSRW(uintptr_t *l) { __atomic_store_n(l, 0, __ATOMIC_RELE
 static MS int s_SleepCV(void *cv, uintptr_t *l, uint32_t ms, uint32_t fl) {
   (void)cv; (void)ms; (void)fl; s_ReleaseSRW(l); usleep(50); s_AcquireSRW(l); return 1;
 }
-static MS void s_WakeCV(void *cv) { (void)cv; }
+static MS void s_WakeCV(void) {}
 static MS int s_CloseHandle(void *h) { (void)h; return 1; }
 static MS intptr_t s_CreateFileW(void) { t_last_err = 2; return -1; }
-static MS int s_ReadFile(void *h, void *b, uint32_t n, uint32_t *g, void *o) { (void)h; (void)b; (void)n; (void)o; if (g) *g = 0; return 1; }
+static MS int s_ReadFile(void *h, void *b, uint32_t n, uint32_t *g, void *o) { (void)b; (void)n; (void)o; if (h != (void *)0x100) { t_last_err = 6; return 0; } if (g) *g = 0; return 1; }
 static MS int s_WriteFile(void *h, const void *b, uint32_t n, uint32_t *w, void *o) {
-  (void)o; ssize_t r = write((h == (void *)2) ? 2 : 1, b, n); if (w) *w = r > 0 ? (uint32_t)r : 0; return r >= 0;
+  (void)o; if (h != (void *)1 && h != (void *)2) { t_last_err = 6; return 0; } ssize_t r = write(h == (void *)2 ? 2 : 1, b, n); if (w) *w = r > 0 ? (uint32_t)r : 0; return r >= 0;
 }
-static MS void *s_GetStdHandle(int id) { return (void *)(intptr_t)(id == -12 ? 2 : id == -11 ? 1 : 0x100); }
+/* Close clears a standard slot, then looks for another slot sharing its handle. */
+static void *g_std[3] = {(void *)0x100, (void *)1, (void *)2};
+static MS void *s_GetStdHandle(int id) { return id < -12 || id > -10 ? (t_last_err = 87, (void *)-1) : __atomic_load_n(&g_std[-10 - id], __ATOMIC_ACQUIRE); }
+static MS int s_SetStdHandle(int id, void *h) { if (id < -12 || id > -10) { t_last_err = 87; return 0; } __atomic_store_n(&g_std[-10 - id], h, __ATOMIC_RELEASE); return 1; }
 static MS void *s_VirtualAlloc(void *a, size_t sz, uint32_t ty, uint32_t pr) {
   if (ty & 0x2000u) {
     void *m = mmap(a, sz, (ty & 0x1000u) ? win_prot(pr) : PROT_NONE,
@@ -100,17 +103,11 @@ static MS void s_GetFileTime(uint64_t *ft) {
 }
 static MS int s_QPC(int64_t *c) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); *c = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec; return 1; }
 static MS int s_QPF(int64_t *f) { *f = 1000000000LL; return 1; }
-static MS int s_SetFPEx(void *h, int64_t d, int64_t *n, uint32_t m) { (void)h; (void)d; (void)n; (void)m; return 0; }
 static MS void s_Sleep(uint32_t ms) { usleep(ms * 1000u); }
 static MS int s_Switch(void) { sched_yield(); return 1; }
-static MS int s_WSAPoll(void *a, unsigned long n, int t) { (void)a; (void)n; (void)t; return -1; }
-static MS int s_CloseSock(uintptr_t s) { (void)s; return 0; }
 static MS int s_SendTo(uintptr_t s, const char *b, int l, int f, const void *to, int tl) { (void)s; (void)b; (void)l; (void)f; (void)to; (void)tl; return -1; }
-static MS void *s_CreateThread(void *a, size_t s, void *f, void *p, uint32_t fl, uint32_t *id) { (void)a; (void)s; (void)f; (void)p; (void)fl; (void)id; return NULL; }
-static MS uint32_t s_WaitSingle(void *h, uint32_t ms) { (void)h; (void)ms; return 0; }
 static MS void s_GetSysInfo(uint8_t *si) { memset(si, 0, 48); uint32_t n = 4; memcpy(si + 32, &n, 4); }
 static MS int s_BCryptRand(void *a, uint8_t *b, uint32_t n, uint32_t f) { (void)a; (void)f; for (uint32_t i = 0; i < n; i++) b[i] = (uint8_t)(i * 37 + 13); return 0; }
-static MS void s_chkstk(void) {}
 
 void *w64_lookup_import(const char *nm) {
   static const struct { const char *k; void *v; } tbl[] = {
@@ -121,18 +118,18 @@ void *w64_lookup_import(const char *nm) {
     {"SleepConditionVariableSRW", (void *)s_SleepCV}, {"WakeAllConditionVariable", (void *)s_WakeCV},
     {"CloseHandle", (void *)s_CloseHandle}, {"CreateFileW", (void *)s_CreateFileW},
     {"ReadFile", (void *)s_ReadFile}, {"WriteFile", (void *)s_WriteFile},
-    {"GetStdHandle", (void *)s_GetStdHandle}, {"VirtualAlloc", (void *)s_VirtualAlloc},
+    {"GetStdHandle", (void *)s_GetStdHandle}, {"SetStdHandle", (void *)s_SetStdHandle}, {"VirtualAlloc", (void *)s_VirtualAlloc},
     {"VirtualFree", (void *)s_VirtualFree}, {"VirtualProtect", (void *)s_VirtualProtect},
     {"ExitProcess", (void *)s_ExitProcess}, {"GetCurrentThreadId", (void *)s_GetTid},
     {"GetCurrentThreadStackLimits", (void *)s_GetStackLimits}, {"GetEnvironmentVariableA", (void *)s_GetEnvA},
     {"GetProcessTimes", (void *)s_Ret0_5}, {"GetThreadTimes", (void *)s_Ret0_5}, {"MultiByteToWideChar", (void *)s_Ret0_5},
-    {"GetSystemTimePreciseAsFileTime", (void *)s_GetFileTime}, {"SetFilePointerEx", (void *)s_SetFPEx},
+    {"GetSystemTimePreciseAsFileTime", (void *)s_GetFileTime}, {"SetFilePointerEx", (void *)s_Ret0_5},
     {"SwitchToThread", (void *)s_Switch}, {"WSAGetLastError", (void *)s_Ret0_5}, {"VirtualQuery", (void *)s_Ret0_5},
-    {"WSAPoll", (void *)s_WSAPoll}, {"closesocket", (void *)s_CloseSock}, {"sendto", (void *)s_SendTo}, {"recvfrom", (void *)s_SendTo},
+    {"WSAPoll", (void *)s_SendTo}, {"closesocket", (void *)s_Ret0_5}, {"sendto", (void *)s_SendTo}, {"recvfrom", (void *)s_SendTo},
     {"QueryPerformanceFrequency", (void *)s_QPF}, {"QueryPerformanceCounter", (void *)s_QPC},
-    {"Sleep", (void *)s_Sleep}, {"CreateThread", (void *)s_CreateThread},
-    {"WaitForSingleObject", (void *)s_WaitSingle}, {"GetSystemInfo", (void *)s_GetSysInfo},
-    {"BCryptGenRandom", (void *)s_BCryptRand}, {"__chkstk", (void *)s_chkstk}, {NULL, NULL}
+    {"Sleep", (void *)s_Sleep}, {"CreateThread", (void *)s_Ret0_5},
+    {"WaitForSingleObject", (void *)s_Ret0_5}, {"GetSystemInfo", (void *)s_GetSysInfo},
+    {"BCryptGenRandom", (void *)s_BCryptRand}, {"__chkstk", (void *)s_WakeCV}, {NULL, NULL}
   };
   for (int i = 0; i < g_nextra; i++) if (!strcmp(g_extra[i].name, nm)) return g_extra[i].fn;
   for (int i = 0; tbl[i].k; i++) if (!strcmp(tbl[i].k, nm)) return tbl[i].v;
