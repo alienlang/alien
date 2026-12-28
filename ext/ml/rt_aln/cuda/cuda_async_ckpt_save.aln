@@ -1,0 +1,478 @@
+;;; Checkpoint saves: stage tensors, snapshot them to host memory, then write the shard
+;;; to a temp file and rename it into place. A commit returns once its snapshot no longer
+;;; needs the GPU. The write runs in bounded steps that need only the host trait, so the
+;;; owner pumps it between requests, and WAIT, synchronous commits and teardown run it to
+;;; completion. Two snapshot buffers let a second commit start while the first still
+;;; writes. If a second buffer cannot be had, the commit waits for the writer instead.
+
+(module cuda_async_ckpt_save
+  (import cuda_async_ckpt_format :as f)
+  (import cuda_async_ckpt_core :as c)
+  (export init! begin! abort! add! commit! poll! await! job-record writer-busy-p
+          writer-step! flush! pump! quiesce! drop-staging! resolve! aside! msg-walk)
+
+  ;; Path-guard messages shared with the other file verbs.
+  (def msg-walk () -> str "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+  (def- msg-policy () -> str
+    (cat "path must be relative to the session dir or under an allowed root (session dir, /tmp, "
+      "$TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'"))
+  (def- msg-deny () -> str
+    "refusing a daemon-owned location (another session, the kernel cache) or a reserved/dot-file name")
+  (def- msg-replace () -> str "refusing to replace an existing non-regular, symlinked or foreign-owned file")
+
+  ;; Run a host call for its effect and keep the current outcome.
+  (def (aside! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (op sym) (a int) (b int) (s str)) -> (c/Outcome d) !e
+    (let ((q (c/host! (c/clean o) op a b 0 s "")))
+      (c/Outcome-with-driver o (c/Outcome-driver q))))
+  ;; Resolve a path to value = directory fd, extra = flags and data = leaf name.
+  (def (resolve! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (path str) (write bool)) -> (c/Outcome d) !e
+    (let ((q (c/host! o 'path-resolve (if write 1 0) 0 0 path "")))
+      (cond
+        ((and (c/ok-p q) (>= (c/Outcome-value q) 0)) q)
+        ((or (c/ok-p q) (= (c/Outcome-rc q) 2)) (c/refuse q "ERR_IO" (msg-walk)))
+        (t (c/refuse q "ERR_INVALID_ARG" (if (= (c/Outcome-rc q) 3) (msg-deny) (msg-policy)))))))
+  ;; Give back the quota slot and the directory. A negative fd is absent.
+  (def- (release-path! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (p c/PathRef)) -> (c/Outcome d) !e
+    (let ((o (if (c/PathRef-reserved p) (aside! o 'path-unreserve (c/PathRef-dir p) 0 (c/PathRef-leaf p)) o)))
+      (if (< (c/PathRef-dir p) 0) o (aside! o 'close (c/PathRef-dir p) 0 ""))))
+  ;; Only a regular file of the effective user may be replaced. BEGIN permits a missing
+  ;; target; the check before rename fails closed on other stat errors.
+  (def- (check-target! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (p c/PathRef) (final bool)) -> (c/Outcome d) !e
+    (if (c/PathRef-unsafe p) o
+      (let ((q (c/host! o 'stat-at (c/PathRef-dir p) 0 0 (c/PathRef-leaf p) "")))
+        (cond
+          ((not (c/ok-p q))
+           (if (and final (not (= (c/Outcome-rc q) 2))) (c/refuse q "ERR_IO" (msg-walk))
+             (c/Outcome-with-driver o (c/Outcome-driver q))))
+          ((and (= (/ (c/Outcome-value q) 4096) 8) (= (c/Outcome-extra q) 1)) q)
+          (t (c/refuse q "ERR_INVALID_ARG" (msg-replace)))))))
+
+  ;; ---- Staging ----
+  ;; Drop the staging job, its directory and its quota slot.
+  (def (drop-staging! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (let ((sg (c/Session-staging (c/Outcome-session o))))
+      (if (null sg) o
+        (let ((q (release-path! o (c/Staging-path sg))))
+          (c/update q (c/Session-with-staging (c/Outcome-session q) nil))))))
+  ;; Reserve a session-directory file before the job exists.
+  (def- (reserve! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (p c/PathRef) (session-dir bool)) -> (c/Outcome d) !e
+    (if (not session-dir) o
+      (let ((q (c/host! o 'path-reserve (c/PathRef-dir p) 0 0 (c/PathRef-leaf p) "")))
+        (cond
+          ((c/ok-p q) q)
+          ((= (c/Outcome-rc q) 1) (c/refuse q "ERR_INVALID_ARG" "too many files in the session directory (64)"))
+          (t (c/refuse q "ERR_OOM" "CKPT_ASYNC_BEGIN: out of memory tracking session directory files"))))))
+  ;; Open a staging job. value is the job ID.
+  (def (begin! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (owner int) (path str) (step int) (rank int) (world int) (sync bool) (fsync bool)) -> (c/Outcome d)
+    !e
+    (c/then o (c/gate o owner "CKPT_ASYNC_BEGIN")
+      (cond
+        ((or (not (f/u64-p step)) (< rank 0) (>= rank world) (> world 2147483647))
+         (c/refuse o "ERR_INVALID_ARG" "CKPT_ASYNC_BEGIN: invalid step, rank or world size"))
+        ((c/Session-staging (c/Outcome-session o))
+         (c/refuse o "ERR_INVALID_ARG" "CKPT_ASYNC_BEGIN: another checkpoint job is already staging"))
+        (t (c/then o (c/ready! o "CKPT_ASYNC_BEGIN")
+             (c/then o (resolve! o path t)
+               (let* ((flags (c/Outcome-extra o)) (in-session (= (mod (/ flags 2) 2) 1))
+                      (p (c/make-PathRef (c/Outcome-value o) (c/Outcome-data o) (= (mod flags 2) 1) nil))
+                      (q (check-target! o p nil)) (q (if (c/ok-p q) (reserve! q p in-session) q)))
+                 (if (not (c/ok-p q)) (release-path! q p)
+                   (let* ((s (c/Outcome-session q)) (id (+ (c/Session-next-job s) 1))
+                          (sg (c/make-Staging id step rank world sync fsync (c/PathRef-with-reserved p in-session)
+                                nil 0 0 (map))))
+                     (c/value-of (c/update q (c/Session-with-staging (c/Session-with-next-job s id) sg)) id))))))))))
+  ;; The staging job that a typed handle names.
+  (def- staging-of ((s c/Session) (r c/Ref)) -> (? c/Staging)
+    (let ((sg (c/Session-staging s))) (if (and sg (= (c/Staging-job sg) (c/Ref-id r))) sg nil)))
+  ;; Refuse a job ID that is not staging.
+  (def- (no-job d) ((o (c/Outcome d)) (verb str)) -> (c/Outcome d)
+    (c/refuse o "ERR_INVALID_ARG" (cat verb ": no matching staging job")))
+  ;; Discard a staging job. Queued writes are unaffected.
+  (def (abort! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'job "CKPT_ASYNC_ABORT")
+      (if (null (staging-of (c/Outcome-session o) r)) (no-job o "CKPT_ASYNC_ABORT")
+        (c/then o (c/ready! o "CKPT_ASYNC_ABORT") (drop-staging! o)))))
+  ;; A save source needs real memory behind every byte.
+  (def- source ((s c/Session) (h int)) -> (? c/Tensor)
+    (let ((x (c/tensor-live s h)))
+      (if (and x (or (= (c/Tensor-bytes x) 0) (f/span-p (c/Tensor-ptr x) (c/Tensor-bytes x)))) x nil)))
+  ;; Report an ADD failure.
+  (def- (bad-add d) ((o (c/Outcome d)) (why str)) -> (c/Outcome d)
+    (c/refuse o "ERR_INVALID_ARG" (cat "CKPT_ASYNC_ADD: " why)))
+  ;; Stage one tensor after the C planner's checks, in the C planner's order.
+  (def- (stage d) ((o (c/Outcome d)) (sg c/Staging) (name str) (x c/Tensor) (global0 int) (offset int)) -> (c/Outcome d)
+    (let* ((n (c/Tensor-numel x)) (nb (c/Tensor-bytes x)) (es (f/dtype-bytes (c/Tensor-dtype x)))
+           (global (if (= global0 0) n global0)) (total (+ (c/Staging-total sg) nb)))
+      (cond
+        ((>= (c/Staging-count sg) (f/max-tensors)) (bad-add o "tensor limit exceeded"))
+        ((or (< offset 0) (not (f/u64-p global)) (> (+ offset n) global))
+         (bad-add o "shard_offset + shard_numel exceeds global_numel"))
+        ((or (= es 0) (not (= (* n es) nb))) (bad-add o "slot byte-size overflow or mismatch"))
+        ((> total (f/max-payload-bytes)) (bad-add o "checkpoint byte size exceeds limit"))
+        ((has (c/Staging-names sg) name) (bad-add o "duplicate tensor name"))
+        (t (let* ((d (f/make-Desc name (c/Tensor-dtype x) global offset n (c/Staging-total sg) nb))
+                  (k (+ (c/Staging-count sg) 1))
+                  (sg (c/Staging-with-names (c/Staging-with-items sg
+                                              (cons (c/make-Item (c/Tensor-handle x) d) (c/Staging-items sg)))
+                        (put (c/Staging-names sg) name t)))
+                  (sg (c/Staging-with-total (c/Staging-with-count sg k) total)))
+             (c/value-of (c/update o (c/Session-with-staging (c/tensor-touch (c/Outcome-session o) x) sg)) k))))))
+  ;; Add one tensor to a staging job. value is the staged count.
+  (def (add! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (r c/Ref) (name str) (x c/Ref) (global int) (offset int)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'job "CKPT_ASYNC_ADD")
+      (c/then o (c/claim o x 'tensor "CKPT_ASYNC_ADD")
+        (let ((sg (staging-of (c/Outcome-session o) r)))
+          (if (null sg) (no-job o "CKPT_ASYNC_ADD")
+            (c/then o (c/ready! o "CKPT_ASYNC_ADD")
+              (let ((tensor (source (c/Outcome-session o) (c/Ref-id x))))
+                (cond
+                  ((not (f/name-ok-p name)) (bad-add o "tensor name must be 1..63 bytes"))
+                  ((null tensor) (bad-add o "invalid, mmap, or kv_pool tensor handle"))
+                  (t (stage o sg name tensor global offset))))))))))
+
+  ;; ---- Writer ----
+  ;; A finished job leaves the queue in the same step, so an empty queue is idle.
+  (def writer-busy-p ((s c/Session)) -> bool (not (null (c/Session-queue s))))
+  ;; The ring keeps the last 32 jobs.
+  (def job-record ((s c/Session) (id int)) -> (? c/History)
+    (let ((r (get-or (c/Session-history s) (mod id 32) nil))) (if (and r (= (c/History-job r) id)) r nil)))
+  ;; Store a record in its ring slot.
+  (def- remember ((s c/Session) (r c/History)) -> c/Session
+    (c/Session-with-history s (put (c/Session-history s) (mod (c/History-job r) 32) r)))
+  ;; Start a job's history.
+  (def- publish ((s c/Session) (j c/Job)) -> c/Session
+    (c/Session-with-last-snap (c/Session-with-jobs
+      (remember s (c/make-History (c/Job-id j) 'writing (c/Job-file-bytes j) 0 (c/Job-snap j) 0 ""))
+      (+ (c/Session-jobs s) 1)) (c/Job-snap j)))
+  ;; Count written bytes. A synchronous job has no record until it ends.
+  (def- progress ((s c/Session) (j c/Job) (n int)) -> c/Session
+    (let ((r (job-record s (c/Job-id j))))
+      (if (or (c/Job-sync j) (null r)) s (remember s (c/History-with-written r (+ (c/History-written r) n))))))
+  ;; Close a job's history. A failed write keeps its partial progress.
+  (def- conclude ((s0 c/Session) (j c/Job) (disk int) (why str)) -> c/Session
+    (let* ((s (if (c/Job-sync j) (publish s0 j) s0)) (s (c/Session-with-last-disk s disk))
+           (r (job-record s (c/Job-id j))) (good (equal why "")))
+      (if (null r) s
+        (remember s (c/make-History (c/Job-id j) (if good 'done 'error) (c/History-total r)
+          (if good (c/History-total r) (c/History-written r)) (c/History-snap r) disk why)))))
+  ;; Replace the running job.
+  (def- (advance d) ((o (c/Outcome d)) (j c/Job)) -> (c/Outcome d)
+    (let ((s (c/Outcome-session o))) (c/update o (c/Session-with-queue s (cons j (cdr (c/Session-queue s)))))))
+  ;; Read the monotonic clock.
+  (def- (now! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (c/host! (c/clean o) 'clock 0 0 0 "" ""))
+  ;; Turn the quota reservation into a tracked file. An untracked file would outlive the
+  ;; session, so a failed registration removes it again.
+  (def- (track! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (p c/PathRef)) -> (c/Outcome d) !e
+    (if (not (c/PathRef-reserved p)) o
+      (let ((q (c/host! o 'path-commit (c/PathRef-dir p) 0 0 (c/PathRef-leaf p) "")))
+        (if (c/ok-p q) q
+          (aside! (c/refuse q "ERR_IO" "failed to register session directory checkpoint")
+            'unlink (c/PathRef-dir p) 0 (c/PathRef-leaf p))))))
+  ;; End the running job: settle its quota slot, free its snapshot and record the result.
+  (def- (retire! d !e :where (c/CkptHost d !e)) ((o0 (c/Outcome d)) (j c/Job) (why str)) -> (c/Outcome d) !e
+    (let* ((clock (now! o0)) (disk (- (c/Outcome-value clock) (c/Job-started j)))
+           (p (c/Job-path j)) (good (equal why ""))
+           (q (if good (track! (c/clean clock) p) (c/clean clock))) (why (if (c/ok-p q) why (c/Outcome-message q)))
+           (q (release-path! (c/clean q) (if good (c/PathRef-with-reserved p nil) p)))
+           (q (if (c/Job-owned j) (aside! q 'mem-free (c/Job-data j) 0 "") q))
+           (s (c/Outcome-session q)))
+      (c/update q (conclude (c/Session-with-queue s (cdr (c/Session-queue s))) j disk why))))
+  ;; Abandon the temp file, then end the job. The target is untouched.
+  (def- (fail-job! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (j c/Job) (why str)) -> (c/Outcome d) !e
+    (let* ((q (if (< (c/Job-fd j) 0) o (aside! o 'close (c/Job-fd j) 0 "")))
+           (q (if (equal (c/Job-temp j) "") q (aside! q 'unlink (c/PathRef-dir (c/Job-path j)) 0 (c/Job-temp j)))))
+      (retire! q j why)))
+  ;; Create the exclusive temp file beside the target.
+  (def- (open-temp! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (j0 c/Job)) -> (c/Outcome d) !e
+    (let* ((clock (now! o)) (j (c/Job-with-started j0 (c/Outcome-value clock)))
+           (q (c/host! (c/clean clock) 'temp-id 0 0 0 "" ""))
+           (name (f/temp-name (c/PathRef-leaf (c/Job-path j)) (c/Outcome-value q) (c/Outcome-extra q)))
+           (q (if (c/ok-p q) (c/host! q 'create-temp (c/PathRef-dir (c/Job-path j)) 0 0 name "") q)))
+      (if (or (not (c/ok-p q)) (< (c/Outcome-value q) 0)) (retire! q j "failed to create checkpoint temp file")
+        (advance q (c/Job-with-hash (c/Job-with-phase (c/Job-with-temp (c/Job-with-fd j (c/Outcome-value q)) name) 'hash)
+                     (f/digest-start (c/Job-head j) (c/Job-descs j)))))))
+  ;; Smaller exact integer.
+  (def- lo ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Digest at most budget bytes, 64 KiB at a time.
+  (def- (hash-some! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (j c/Job) (budget int)) -> (c/Outcome d) !e
+    (let ((left (- (c/Job-bytes j) (c/Job-done j))))
+      (cond
+        ((= left 0)
+         (advance o (c/Job-with-phase (c/Job-with-done (c/Job-with-head j
+                                                         (f/header-with-digest (c/Job-head j) (c/Job-hash j))) 0) 'head)))
+        ((<= budget 0) (advance o j))
+        (t (let* ((n (lo left (f/verify-chunk))) (q (c/host! o 'mem-read (+ (c/Job-data j) (c/Job-done j)) n 0 "" "")))
+             (if (or (not (c/ok-p q)) (not (= (len (c/Outcome-data q)) n)))
+               (fail-job! q j "checkpoint write or fsync failed")
+               (hash-some! q (c/Job-with-done (c/Job-with-hash j (f/digest (c/Outcome-data q) (c/Job-hash j)))
+                               (+ (c/Job-done j) n)) (- budget n))))))))
+  ;; EINTR repeats a write. A zero or impossible count is a failure.
+  (def- (wrote d) ((o (c/Outcome d)) (n int)) -> int
+    (cond
+      ((not (c/ok-p o)) (if (= (c/Outcome-rc o) 4) 0 -1))
+      ((or (<= (c/Outcome-value o) 0) (> (c/Outcome-value o) n)) -1)
+      (t (c/Outcome-value o))))
+  ;; Write s from byte from onward across partial writes. Only the offset moves, so short
+  ;; writes never copy the rest of the text again.
+  (def- (write-text! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (j c/Job) (s str) (from int)) -> (c/Outcome d) !e
+    (let ((left (- (len s) from)))
+      (if (= left 0) o
+        (let* ((q (c/host! o 'write (c/Job-fd j) from left s "")) (n (wrote q left)))
+          (if (< n 0) (c/refuse q "ERR_IO" "")
+            (write-text! (c/update (c/clean q) (progress (c/Outcome-session q) j n)) j s (+ from n)))))))
+  ;; Issue one payload write of at most 32 MiB.
+  (def- (write-some! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (j c/Job)) -> (c/Outcome d) !e
+    (let ((left (- (c/Job-bytes j) (c/Job-done j))))
+      (if (= left 0) (advance o (c/Job-with-phase j 'seal))
+        (let* ((want (lo left 33554432))
+               (q (c/host! o 'write-mem (c/Job-fd j) (+ (c/Job-data j) (c/Job-done j)) want "" "")) (n (wrote q want)))
+          (if (< n 0) (fail-job! q j "checkpoint write or fsync failed")
+            (advance (c/update (c/clean q) (progress (c/Outcome-session q) j n))
+              (c/Job-with-done j (+ (c/Job-done j) n))))))))
+  ;; Make the temp file durable, close it, check the target again and rename.
+  (def- (seal! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (j c/Job)) -> (c/Outcome d) !e
+    (let* ((p (c/Job-path j)) (q (if (c/Job-fsync j) (c/host! o 'fsync (c/Job-fd j) 0 0 "" "") o)))
+      (if (not (c/ok-p q)) (fail-job! q j "checkpoint write or fsync failed")
+        (let ((q (c/host! q 'close (c/Job-fd j) 0 0 "" "")) (j (c/Job-with-fd j -1)))
+          (if (not (c/ok-p q)) (fail-job! q j "checkpoint write or fsync failed")
+            (let ((q (check-target! q p t)))
+              (if (not (c/ok-p q)) (fail-job! q j (c/Outcome-message q))
+                (let ((q (c/host! q 'rename (c/PathRef-dir p) 0 0 (c/Job-temp j) (c/PathRef-leaf p))))
+                  (if (c/ok-p q) (retire! q j "") (fail-job! q j (msg-replace)))))))))))
+  ;; Advance the oldest job by one bounded step. Write errors go to its record, not to
+  ;; the outcome.
+  (def (writer-step! d !e :where (c/CkptHost d !e)) ((o0 (c/Outcome d))) -> (c/Outcome d) !e
+    (let* ((o (c/clean o0)) (jobs (c/Session-queue (c/Outcome-session o))))
+      (if (null jobs) o
+        (let ((j (car jobs)))
+          (c/clean
+            (case (c/Job-phase j)
+              ((open) (open-temp! o j))
+              ((hash) (hash-some! o j 33554432))
+              ((head)
+               (let ((q (write-text! o j (cat (c/Job-head j) (c/Job-descs j)) 0)))
+                 (if (c/ok-p q) (advance q (c/Job-with-phase j 'data))
+                   (fail-job! q j "checkpoint write or fsync failed"))))
+              ((data) (write-some! o j))
+              (else (seal! o j))))))))
+  ;; Finish every queued write.
+  (def (flush! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (if (writer-busy-p (c/Outcome-session o)) (flush! (writer-step! o)) (c/clean o)))
+  ;; Finish the oldest writes until job id can join the queue. At most two writes are open,
+  ;; with or without data, and the ring slot of id must not belong to a queued job. Aborted
+  ;; jobs use up IDs too, so even a single queued job can be 32 IDs old.
+  (def- (make-room! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (id int)) -> (c/Outcome d) !e
+    (let ((jobs (c/Session-queue (c/Outcome-session o))))
+      (if (or (null jobs) (and (null (cdr jobs)) (< (- id (c/Job-id (car jobs))) 32))) o
+        (make-room! (writer-step! o) id))))
+  ;; Give the writer one step between requests. It needs no GPU, so it also runs on a
+  ;; poisoned or capturing session. value is 1 while work remains.
+  (def (pump! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (owner int)) -> (c/Outcome d) !e
+    (if (not (= owner (c/Session-id (c/Outcome-session o))))
+      (c/refuse (c/clean o) "ERR_INVALID_ARG" "checkpoint pump refused: the session belongs to another owner")
+      (let ((q (writer-step! o))) (c/value-of q (if (writer-busy-p (c/Outcome-session q)) 1 0)))))
+  ;; Finish every write and wait for every stream.
+  (def (quiesce! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (owner int)) -> (c/Outcome d) !e
+    (c/then o (c/gate o owner "checkpoint quiesce")
+      (c/then o (c/idle! o "checkpoint quiesce") (c/drain! (flush! o) "checkpoint quiesce"))))
+
+  ;; ---- Snapshot buffers ----
+  ;; Free the current buffers after every stream drained.
+  (def- (free-old! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (if (null (c/Session-pinned (c/Outcome-session o))) o
+      (c/then o (c/drain! o "CKPT_ASYNC_INIT") (c/free-staging! o))))
+  ;; Set the size of each snapshot buffer; 0 only frees. value is the size and extra is
+  ;; 1 for CUDA memory. The spare buffer is allocated when a commit first needs it.
+  (def (init! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (owner int) (n int)) -> (c/Outcome d) !e
+    (c/then o (c/gate o owner "CKPT_ASYNC_INIT")
+      (if (or (< n 0) (> n 17179869184)) (c/refuse o "ERR_INVALID_ARG" "CKPT_ASYNC_INIT pinned_bytes exceeds limit")
+        (c/then o (c/ready! o "CKPT_ASYNC_INIT")
+          (c/then o (c/idle! o "CKPT_ASYNC_INIT")
+            (c/then o (free-old! (flush! o))
+              (if (= n 0) (c/Outcome-with-extra (c/value-of o 0) 0)
+                (c/then o (c/blame (c/alloc-buf! o n) (cat "CKPT_ASYNC_INIT host allocation failed (" (str n) " bytes)"))
+                  (let ((b (c/make-Buf (c/Outcome-value o) n (= (c/Outcome-extra o) 1))))
+                    (c/value-of (c/update o (c/Session-with-cap (c/Session-with-pinned (c/Outcome-session o) b) n))
+                      n))))))))))
+  ;; Finish writes until no queued job reads this buffer.
+  (def- (reclaim! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (b c/Buf)) -> (c/Outcome d) !e
+    (if (c/buf-busy-p b (c/Session-queue (c/Outcome-session o))) (reclaim! (writer-step! o) b)
+      (c/value-of (c/clean o) (c/Buf-ptr b))))
+  ;; Pick an idle snapshot buffer. value is its pointer.
+  (def- (take-buf! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (a c/Buf)) -> (c/Outcome d) !e
+    (let* ((s (c/Outcome-session o)) (jobs (c/Session-queue s)) (b (c/Session-spare s)))
+      (cond
+        ((not (c/buf-busy-p a jobs)) (c/value-of o (c/Buf-ptr a)))
+        ((null b)
+         (let ((q (c/alloc-buf! o (c/Session-cap s))))
+           (cond
+             ((c/ok-p q)
+              (c/update q (c/Session-with-spare (c/Outcome-session q)
+                (c/make-Buf (c/Outcome-value q) (c/Session-cap s) (= (c/Outcome-extra q) 1)))))
+             ((c/halted-p q) (c/blame q "CKPT_ASYNC_COMMIT: host staging allocation failed"))
+             (t (reclaim! (c/clean q) a)))))
+        ((not (c/buf-busy-p b jobs)) (c/value-of o (c/Buf-ptr b)))
+        (t (reclaim! o a)))))
+
+  ;; ---- Snapshot copies ----
+  ;; Every staged slot must still be live with the size it had when it was added.
+  (def- sources ((s c/Session) (xs (list c/Item)) (acc (list c/Tensor))) -> (? (vec (list c/Tensor)))
+    (if (null xs) (vec acc)
+      (let ((x (source s (c/Item-handle (car xs)))))
+        (if (and x (= (c/Tensor-bytes x) (f/Desc-bytes (c/Item-desc (car xs))))) (sources s (cdr xs) (cons x acc)) nil))))
+  ;; Stamp device sources with the current epoch.
+  (def- touch-all ((s c/Session) (xs (list c/Tensor))) -> c/Session
+    (if (null xs) s (touch-all (c/tensor-touch s (car xs)) (cdr xs))))
+  ;; Commit failures share the verb prefix.
+  (def- (bad-commit d) ((o (c/Outcome d)) (why str)) -> (c/Outcome d) (c/blame o (cat "CKPT_ASYNC_COMMIT: " why)))
+  ;; Wait for the copies queued so far without waiting for later compute work.
+  (def- (fence! d !e :where (c/CkptCuda d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (let ((s (c/Outcome-session o)))
+      (c/then o (c/cu! o 'event-record (c/Session-ev-copy s) (c/Session-copy s) 0 0)
+        (c/wait! o 'event-sync (c/Session-ev-copy s)))))
+  ;; Queue one copy to staging memory and note that the driver now uses it.
+  (def- (queue-copy! d !e :where (c/CkptCuda d !e)) ((o (c/Outcome d)) (dst int) (src int) (n int)) -> (c/Outcome d) !e
+    (c/then o (c/cu! o 'd2h-async dst src (c/Session-copy (c/Outcome-session o)) n)
+      (c/update o (c/Session-with-inflight (c/Outcome-session o) t))))
+  ;; Copy through the bounce buffer in fenced 64 MiB windows.
+  (def- (copy-bounced! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (bounce int) (dst int) (src int) (n int)) -> (c/Outcome d) !e
+    (if (= n 0) o
+      (let ((k (lo n 67108864)))
+        (c/then o (queue-copy! o bounce src k)
+          (c/then o (fence! o)
+            (c/then o (c/host! o 'mem-copy dst bounce k "" "") (copy-bounced! o bounce (+ dst k) (+ src k) (- n k))))))))
+  ;; Copy one tensor. bounce is 0 when the snapshot itself is a DMA target.
+  (def- (copy-one! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (x c/Tensor) (dst int) (async bool) (bounce int)) -> (c/Outcome d) !e
+    (let ((n (c/Tensor-bytes x)) (src (c/Tensor-ptr x)))
+      (cond
+        ((= n 0) o)
+        ((not (c/Tensor-cuda x)) (bad-commit (c/host! o 'mem-copy dst src n "" "") "host copy failed"))
+        ((not async) (bad-commit (c/cu! o 'd2h dst src 0 n) "D2H copy failed"))
+        ((> bounce 0) (bad-commit (copy-bounced! o bounce dst src n) "chunked D2H failed"))
+        (t (let ((q (queue-copy! o dst src n)))
+             (bad-commit q (cat "cuMemcpyDtoHAsync failed (" (str (c/Outcome-rc q)) ")")))))))
+  ;; Copy tensors in payload order.
+  (def- (copy-all! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (xs (list c/Tensor)) (dst int) (async bool) (bounce int)) -> (c/Outcome d) !e
+    (if (null xs) o
+      (c/then o (copy-one! o (car xs) dst async bounce)
+        (copy-all! o (cdr xs) (+ dst (c/Tensor-bytes (car xs))) async bounce))))
+  ;; Order the copy stream after the work that produces the tensors. Without
+  ;; asynchronous copies, wait for that work instead.
+  (def- (order! d !e :where (c/CkptCuda d !e)) ((o (c/Outcome d)) (async bool)) -> (c/Outcome d) !e
+    (let ((s (c/Outcome-session o)))
+      (cond
+        ((not (c/cuda-p s)) o)
+        ((not async) (bad-commit (c/wait! o 'stream-sync (c/Session-stream s)) "stream sync failed"))
+        (t (bad-commit
+             (c/then o (c/cu! o 'event-record (c/Session-ev-compute s) (c/Session-stream s) 0 0)
+               (c/cu! o 'stream-wait-event (c/Session-copy s) (c/Session-ev-compute s) 0 0))
+             "copy-stream event ordering failed")))))
+  ;; Fill the snapshot at base.
+  (def- (fill! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (xs (list c/Tensor)) (base int) (async bool) (direct bool)) -> (c/Outcome d) !e
+    (c/then o (order! o async)
+      (c/then o (if (and async (not direct)) (c/ensure-bounce! o) o)
+        (let* ((b (c/Session-bounce (c/Outcome-session o))) (bounce (if (and async (not direct) b) (c/Buf-ptr b) 0)))
+          (c/then o (copy-all! o xs base async bounce)
+            (if (and async direct) (bad-commit (fence! o) "D2H copy event sync failed") o))))))
+  ;; Memory that never held queued copies is safe to free. The driver may still use
+  ;; anything else after a poison, so that stays allocated and on record.
+  (def- (discard! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (p int) (n int) (driver bool)) -> (c/Outcome d) !e
+    (let ((s (c/Outcome-session o)))
+      (if (and driver (c/Session-poisoned s))
+        (c/update o (c/Session-with-retained s (cons (c/make-Buf p n nil) (c/Session-retained s))))
+        (aside! o 'mem-free p 0 ""))))
+  ;; Snapshot total > 0 bytes. value is the memory and extra is 1 if the job owns it.
+  (def- (snapshot! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (xs (list c/Tensor)) (total int)) -> (c/Outcome d) !e
+    (let* ((s (c/Outcome-session o)) (async (and (c/cuda-p s) (c/Config-async (c/Session-config s))))
+           (a (c/Session-pinned s)))
+      (if (and a (<= total (c/Session-cap s)))
+        (c/then o (take-buf! o a)
+          (let* ((p (c/Outcome-value o)) (q (c/settle! (fill! o xs p async t))))
+            (c/Outcome-with-extra (c/value-of q p) 0)))
+        (let* ((q (c/host! o 'mem-alloc total 0 0 "" "")) (p (c/Outcome-value q)))
+          (if (or (not (c/ok-p q)) (not (f/span-p p total)))
+            (c/refuse q "ERR_OOM" (cat "CKPT_ASYNC_COMMIT: host staging malloc failed (" (str total) " bytes)"))
+            (let ((q (c/settle! (fill! q xs p async nil))))
+              (if (c/ok-p q) (c/Outcome-with-extra (c/value-of q p) 1) (discard! q p total (not async)))))))))
+  ;; Descriptors in payload order.
+  (def- descs ((xs (list c/Item)) (acc (list f/Desc))) -> (list f/Desc)
+    (if (null xs) acc (descs (cdr xs) (cons (c/Item-desc (car xs)) acc))))
+  ;; Queue the write. The job takes over the directory and the quota slot.
+  (def- (submit d) ((o (c/Outcome d)) (sg c/Staging) (snap int) (data int) (owned bool)) -> (c/Outcome d)
+    (let* ((n (c/Staging-count sg)) (total (c/Staging-total sg))
+           (h (f/make-Header 2 n total (c/Staging-step sg) (c/Staging-rank sg) (c/Staging-world sg)
+                (if (c/Staging-fsync sg) 1 0)))
+           (j (c/make-Job (c/Staging-job sg) (c/Staging-path sg) (f/header-bytes h)
+                (f/descs-bytes (descs (c/Staging-items sg) nil))
+                data total owned (c/Staging-fsync sg) (+ (f/payload-offset n) total) snap (c/Staging-sync sg) 'open -1 ""
+                0 0 0))
+           (s (c/Session-with-staging (c/Outcome-session o) nil))
+           (s (c/Session-with-queue s (append (c/Session-queue s) (list j)))))
+      (c/update (c/clean o) (if (c/Job-sync j) s (publish s j)))))
+  ;; Snapshot and queue. Any failure from here on consumes the staging job.
+  (def- (commit-staged! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (sg c/Staging)) ->
+    (c/Outcome d) !e
+    (let* ((q (if (c/Staging-sync sg) (flush! o) (make-room! (c/clean o) (c/Staging-job sg))))
+           (total (c/Staging-total sg)) (start (now! q))
+           (xs (if (= total 0) (vec nil) (sources (c/Outcome-session q) (c/Staging-items sg) nil))) (q (c/clean start)))
+      (if (null xs)
+        (drop-staging! (c/refuse q "ERR_INVALID_ARG" "CKPT_ASYNC_COMMIT: handle changed or freed before commit"))
+        (let* ((q (c/update q (touch-all (c/Outcome-session q) (at xs 0))))
+               (q (if (= total 0) (c/Outcome-with-extra (c/value-of q 0) 0) (snapshot! q (at xs 0) total))))
+          (if (not (c/ok-p q)) (drop-staging! q)
+            (let* ((end (now! q))
+                   (q2 (submit end sg (- (c/Outcome-value end) (c/Outcome-value start)) (c/Outcome-value q)
+                         (= (c/Outcome-extra q) 1))))
+              (c/value-of (if (c/Staging-sync sg) (flush! q2) q2) (c/Staging-job sg))))))))
+  ;; Commit a staging job. value is the job ID, and job-record holds sizes and times. A
+  ;; synchronous commit also reports the write error.
+  (def (commit! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'job "CKPT_ASYNC_COMMIT")
+      (let ((sg (staging-of (c/Outcome-session o) r)))
+        (if (null sg) (no-job o "CKPT_ASYNC_COMMIT")
+          (c/then o (c/ready! o "CKPT_ASYNC_COMMIT")
+            (c/then o (c/idle! o "CKPT_ASYNC_COMMIT")
+              (c/then o (commit-staged! o sg)
+                (let ((rec (job-record (c/Outcome-session o) (c/Staging-job sg))))
+                  (if (and rec (eq (c/History-state rec) 'error))
+                    (c/refuse o "ERR_IO" (cat "CKPT_ASYNC_COMMIT (sync): " (c/History-error rec))) o)))))))))
+
+  ;; ---- Completion ----
+  ;; Refuse an ID that the ring no longer holds.
+  (def- (known d) ((o (c/Outcome d)) (id int)) -> (c/Outcome d)
+    (if (job-record (c/Outcome-session o) id) o (c/refuse o "ERR_INVALID_ARG" "unknown job_id")))
+  ;; Report on a job through its record. A poll also advances the writer by one step, so
+  ;; that a client which only polls still finishes.
+  (def (poll! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'job "CKPT_ASYNC_POLL")
+      (c/then o (c/ready! o "CKPT_ASYNC_POLL")
+        (c/then o (known o (c/Ref-id r)) (writer-step! o)))))
+  ;; Run the writer until the job ends or the deadline passes. No deadline is -1.
+  (def- (await-loop! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (id int) (deadline int) (ms int)) -> (c/Outcome d)
+    !e
+    (c/then o (known o id)
+      (let ((rec (job-record (c/Outcome-session o) id)))
+        (cond
+          ((or (null rec) (eq (c/History-state rec) 'done)) o)
+          ((eq (c/History-state rec) 'error) (c/refuse o "ERR_IO" (cat "CKPT_ASYNC_WAIT failed: " (c/History-error rec))))
+          (t (let ((q (if (< deadline 0) o (now! o))))
+               (if (and (>= deadline 0) (>= (c/Outcome-value q) deadline))
+                 (c/refuse q "ERR_TIMEOUT" (cat "CKPT_ASYNC_WAIT timed out after " (str ms) " ms"))
+                 (await-loop! (writer-step! q) id deadline ms))))))))
+  ;; Wait for a job; 0 ms waits without limit. A timeout leaves the job queued.
+  (def (await! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref) (ms int)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'job "CKPT_ASYNC_WAIT")
+      (c/then o (c/ready! o "CKPT_ASYNC_WAIT")
+        (if (<= ms 0) (await-loop! o (c/Ref-id r) -1 0)
+          (let ((q (now! o))) (await-loop! (c/clean q) (c/Ref-id r) (+ (c/Outcome-value q) (* ms 1000000)) ms))))))
+)

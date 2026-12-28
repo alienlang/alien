@@ -1,0 +1,266 @@
+;;; Wire surface and teardown for asynchronous checkpoints: the CKPT_ASYNC_* and
+;;; CKPT_LOAD_* verbs. Callers pass a verb and its arguments without the version, request
+;;; ID and verb tokens. The five DIST_*, NCCL_* and CKPT_OPTIM_* verbs that shared the C
+;;; header are not checkpoint storage and are not registered here.
+
+(module cuda_async_ckpt
+  (import cuda_async_ckpt_format :as f)
+  (import cuda_async_ckpt_core :as c)
+  (import cuda_async_ckpt_save :as v)
+  (import cuda_async_ckpt_load :as l)
+  (import str :as s)
+  (export Verb verb-tag-register! ckpt-verbs dispatch! session-close! session-fork-drop!
+          WireReply WireReply-status WireReply-payload WireReply-outcome)
+
+  ;; Routing data only: a tag and the accepted argument counts.
+  (struct Verb (tag sym) (min i64) (max i64))
+  ;; status is 1 for success, -1 for failure and 0 for a verb owned elsewhere.
+  (struct (WireReply d) (status i64) (payload str) (outcome (c/Outcome d)))
+  ;; Batch items parsed before the first malformed one, whose index is bad (-1 if none).
+  (struct Batch (items (list (pair str (list int)))) (count int) (bad int))
+
+  ;; A name can have one owner.
+  (def verb-tag-register! ((m (map str Verb)) (name str) (tag sym) (min i64) (max i64)) -> (map str Verb)
+    (if (has m name) (error (cat "duplicate checkpoint verb: " name)) (put m name (make-Verb tag min max))))
+  ;; Add every checkpoint verb to a registry.
+  (def ckpt-verbs ((m (map str Verb))) -> (map str Verb)
+    (let* ((m (verb-tag-register! m "CKPT_ASYNC_INIT" 'init 1 1))
+           (m (verb-tag-register! m "CKPT_ASYNC_BEGIN" 'begin 4 6))
+           (m (verb-tag-register! m "CKPT_ASYNC_ABORT" 'abort 1 1))
+           (m (verb-tag-register! m "CKPT_ASYNC_ADD" 'add 3 5))
+           (m (verb-tag-register! m "CKPT_ASYNC_ADD_MANY" 'add-many 2 257))
+           (m (verb-tag-register! m "CKPT_ASYNC_COMMIT" 'commit 1 1))
+           (m (verb-tag-register! m "CKPT_ASYNC_POLL" 'poll 1 1))
+           (m (verb-tag-register! m "CKPT_ASYNC_WAIT" 'wait 1 2))
+           (m (verb-tag-register! m "CKPT_ASYNC_STAT" 'stat 0 0))
+           (m (verb-tag-register! m "CKPT_LOAD_OPEN" 'open 1 1))
+           (m (verb-tag-register! m "CKPT_LOAD_VERIFY" 'verify 1 1))
+           (m (verb-tag-register! m "CKPT_LOAD_SLICE" 'slice 3 6))
+           (m (verb-tag-register! m "CKPT_LOAD_SLICE_MANY" 'slice-many 2 257)))
+      (verb-tag-register! m "CKPT_LOAD_CLOSE" 'close 1 1)))
+
+  ;; ---- Arguments ----
+  ;; Unsigned 64-bit decimal of at most 24 digits. A missing token takes the default.
+  (def- u64-arg ((xs (list str)) (default int)) -> (? int)
+    (cond
+      ((null xs) default)
+      ((fx> (len (car xs)) 24) nil)
+      (t (let ((n (s/parse-uint (car xs)))) (if (and (integerp n) (f/u64-p n)) n nil)))))
+  ;; Signed decimal within [lo, hi].
+  (def- int-arg ((xs (list str)) (lo int) (hi int) (default int)) -> (? int)
+    (cond
+      ((null xs) default)
+      ((fx> (len (car xs)) 24) nil)
+      (t (let ((n (s/parse-int-strict (car xs)))) (if (and (integerp n) (>= n lo) (<= n hi)) n nil)))))
+  ;; Drop k tokens.
+  (def- skip ((xs (list str)) (k i64)) -> (list str) (if (or (fx= k 0) (null xs)) xs (skip (cdr xs) (fx- k 1))))
+  ;; Parse k required unsigned fields.
+  (def- fields ((xs (list str)) (k i64) (acc (list int))) -> (? (list int))
+    (if (fx= k 0) (reverse acc)
+      (let ((n (if (null xs) nil (u64-arg xs 0)))) (if (null n) nil (fields (cdr xs) (fx- k 1) (cons n acc))))))
+  ;; Parse (name, k fields) items up to the first malformed one.
+  (def- items ((xs (list str)) (k i64) (n int) (acc (list (pair str (list int))))) -> Batch
+    (if (null xs) (make-Batch (reverse acc) n -1)
+      (let ((fs (fields (cdr xs) k nil)))
+        (if (null fs) (make-Batch (reverse acc) n n)
+          (items (skip xs (fx+ k 1)) k (+ n 1) (cons (cons (car xs) fs) acc))))))
+  ;; A batch must hold exactly the declared number of tokens.
+  (def- batch ((xs (list str)) (limit int) (k i64)) -> (? Batch)
+    (let ((n (int-arg xs 1 limit 0)))
+      (if (or (null n) (= n 0) (not (= (len xs) (+ 1 (* n (+ k 1)))))) nil (items (cdr xs) k 0 nil))))
+
+  ;; ---- Replies ----
+  ;; Successful wire reply.
+  (def- (good d) ((o (c/Outcome d)) (payload str)) -> (WireReply d) (make-WireReply 1 payload o))
+  ;; Reply with an outcome that may have failed.
+  (def- (answer d) ((o (c/Outcome d)) (payload str)) -> (WireReply d)
+    (if (c/ok-p o) (good o payload) (make-WireReply -1 "" o)))
+  ;; Malformed arguments never reach a driver.
+  (def- (bad-args d) ((o (c/Outcome d))) -> (WireReply d)
+    (answer (c/refuse o "ERR_PARSE" "invalid arguments for checkpoint/dist verb") ""))
+  ;; Verbs that name only an existing object report bad arguments as a bad object.
+  (def- (bad-object d) ((o (c/Outcome d)) (tag sym) (verb str)) -> (WireReply d)
+    (cond
+      ((eq tag 'abort) (answer (c/refuse o "ERR_INVALID_ARG" (cat verb ": no matching staging job")) ""))
+      ((or (eq tag 'verify) (eq tag 'close))
+       (answer (c/refuse o "ERR_INVALID_ARG" "invalid checkpoint shard id or arguments") ""))
+      (t (bad-args o))))
+  ;; Join integers with spaces.
+  (def- ints ((xs (list int)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (ints (cdr xs) (cons (str (car xs)) acc))))
+  ;; COMMIT reports the job, file size, snapshot time and synchronous disk time.
+  (def- (commit-text d) ((o (c/Outcome d))) -> str
+    (let ((r (v/job-record (c/Outcome-session o) (c/Outcome-value o))))
+      (if (null r) "" (cat (ints (list (c/History-job r) (c/History-total r)) nil) " " (f/ms-text (c/History-snap r)) " "
+                        (f/ms-text (c/History-disk r))))))
+  ;; WAIT omits the byte progress that POLL reports.
+  (def- (job-text d) ((o (c/Outcome d)) (id int) (written bool)) -> str
+    (let ((r (v/job-record (c/Outcome-session o) id)))
+      (if (null r) ""
+        (cat (str (c/History-state r)) " " (if written (cat (str (c/History-written r)) " ") "") (str (c/History-total r))
+          " " (f/ms-text (c/History-snap r)) " " (f/ms-text (c/History-disk r))))))
+  ;; STAT describes the primary snapshot buffer and the writer.
+  (def- stat-text ((x c/Session)) -> str
+    (let ((b (c/Session-pinned x)))
+      (cat (ints (list (c/Session-cap x) (if (and b (c/Buf-cuda b)) 1 0) (c/Session-jobs x) (if (v/writer-busy-p x) 1 0))
+             nil)
+        " " (f/ms-text (c/Session-last-snap x)) " " (f/ms-text (c/Session-last-disk x)))))
+  ;; OPEN returns the slot and the header fields needed for resharding.
+  (def- (open-text d) ((o (c/Outcome d))) -> str
+    (let ((sh (get-or (c/Session-readers (c/Outcome-session o)) (c/Outcome-value o) nil)))
+      (if (null sh) ""
+        (let ((h (c/Shard-header sh)))
+          (ints (list (c/Outcome-value o) (f/Header-step h) (f/Header-rank h) (f/Header-world h) (f/Header-tensors h)
+                  (f/Header-total h)) nil)))))
+
+  ;; ---- Verbs ----
+  ;; Wire integers name objects of the connection's own session.
+  (def- (own d) ((o (c/Outcome d)) (kind sym) (id int)) -> c/Ref (c/own-ref (c/Outcome-session o) kind id))
+  ;; Stage items in order. Items before a failure stay staged.
+  (def- (add-each! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (job int) (xs (list (pair str (list int))))) -> (c/Outcome d) !e
+    (if (null xs) o
+      (let ((a (cdr (car xs))))
+        (c/then o (v/add! o (own o 'job job) (car (car xs)) (own o 'tensor (nth 0 a)) (nth 1 a) (nth 2 a))
+          (add-each! o job (cdr xs))))))
+  ;; Load items in order. Items before a failure stay loaded.
+  (def- (slice-each! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (shard int) (xs (list (pair str (list int))))) -> (c/Outcome d) !e
+    (if (null xs) o
+      (let ((a (cdr (car xs))))
+        (c/then o (l/slice! o (own o 'shard shard) (car (car xs)) (own o 'tensor (nth 0 a)) (nth 1 a) (nth 2 a) (nth 3 a))
+          (slice-each! o shard (cdr xs))))))
+  ;; A malformed item fails the batch after the items before it took effect.
+  (def- (batch-reply d) ((o (c/Outcome d)) (b Batch) (verb str)) -> (WireReply d)
+    (if (or (not (c/ok-p o)) (< (Batch-bad b) 0)) (answer o (str (c/Outcome-value o)))
+      (answer (c/refuse o "ERR_PARSE" (cat verb ": invalid numeric arg at item " (str (Batch-bad b)))) "")))
+  ;; BEGIN path step rank world [sync] [fsync]; fsync defaults to on.
+  (def- (begin-verb! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (owner int) (xs (list str))) -> (WireReply d) !e
+    (let ((step (u64-arg (skip xs 1) 0)) (rank (int-arg (skip xs 2) 0 2147483647 0))
+          (world (int-arg (skip xs 3) 1 2147483647 1))
+          (sync (int-arg (skip xs 4) 0 1 0)) (fsync (int-arg (skip xs 5) 0 1 1)))
+      (if (and step rank world sync fsync (< rank world))
+        (let ((q (v/begin! o owner (car xs) step rank world (= sync 1) (= fsync 1))))
+          (answer q (str (c/Outcome-value q))))
+        (bad-args o))))
+  ;; Save verbs whose first argument is a job ID.
+  (def- (job-verb! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (tag sym) (verb str) (id int) (xs (list str))) -> (WireReply d) !e
+    (let ((r (own o 'job id)))
+      (case tag
+        ((abort) (answer (v/abort! o r) ""))
+        ((commit) (let ((q (v/commit! o r))) (answer q (commit-text q))))
+        ((poll) (let ((q (v/poll! o r))) (answer q (job-text q id t))))
+        ((wait)
+         (let ((ms (int-arg (cdr xs) 0 2147483647 0)))
+           (if (null ms) (bad-args o) (let ((q (v/await! o r ms))) (answer q (job-text q id nil))))))
+        ((add)
+         (let ((h (u64-arg (skip xs 2) 0)) (global (u64-arg (skip xs 3) 0)) (offset (u64-arg (skip xs 4) 0)))
+           (if (and h global offset) (answer (v/add! o r (nth 1 xs) (own o 'tensor h) global offset) "") (bad-args o))))
+        (else
+          (let ((b (batch (cdr xs) 60 3)))
+            (if (null b) (bad-args o)
+              (let ((sg (c/Session-staging (c/Outcome-session o))))
+                (if (or (null sg) (not (= (c/Staging-job sg) id)))
+                  (answer (c/refuse o "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: no matching staging job") "")
+                  (batch-reply (add-each! o id (Batch-items b)) b verb)))))))))
+  ;; Load verbs whose first argument is a shard slot.
+  (def- (shard-verb! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (tag sym) (verb str) (id int) (xs (list str))) -> (WireReply d) !e
+    (let ((r (own o 'shard id)))
+      (case tag
+        ((verify) (let ((q (l/verify! o r))) (answer q (cat "verified " (str (c/Outcome-value q))))))
+        ((close) (answer (l/close! o r) ""))
+        ((slice)
+         (let ((h (u64-arg (skip xs 2) 0)) (dst (u64-arg (skip xs 3) 0)) (src (u64-arg (skip xs 4) 0))
+               (n (u64-arg (skip xs 5) 0)))
+           (if (and h dst src n) (answer (l/slice! o r (nth 1 xs) (own o 'tensor h) dst src n) "") (bad-args o))))
+        (else
+          (let ((b (batch (cdr xs) 48 4)))
+            (cond
+              ((null b) (bad-args o))
+              ((not (has (c/Session-readers (c/Outcome-session o)) id))
+               (answer (c/refuse o "ERR_PARSE" "invalid checkpoint shard id or arguments") ""))
+              (t (let ((q (slice-each! o id (Batch-items b)))) (batch-reply (c/value-of q (Batch-count b)) b verb)))))))))
+  ;; Verbs that create an object or describe the session.
+  (def- (session-verb! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (owner int) (tag sym) (verb str) (xs (list str))) -> (WireReply d) !e
+    (case tag
+      ((init)
+       (let ((n (u64-arg xs 0)))
+         (if (null n) (bad-args o)
+           (let ((q (v/init! o owner n))) (answer q (ints (list (c/Outcome-value q) (c/Outcome-extra q)) nil))))))
+      ((begin) (begin-verb! o owner xs))
+      ((open) (let ((q (l/open! o owner (car xs)))) (answer q (open-text q))))
+      (else (let ((q (c/ready! o verb))) (answer q (stat-text (c/Outcome-session q)))))))
+  ;; Route by static tag. Object verbs parse their ID first.
+  (def- (route! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (owner int) (tag sym) (verb str) (xs (list str))) -> (WireReply d) !e
+    (case tag
+      ((init begin open stat) (session-verb! o owner tag verb xs))
+      ((verify slice slice-many close)
+       (let ((id (int-arg xs 0 31 0))) (if (null id) (bad-object o tag verb) (shard-verb! o tag verb id xs))))
+      (else (let ((id (u64-arg xs 0))) (if (null id) (bad-object o tag verb) (job-verb! o tag verb id xs))))))
+  ;; Run one verb for the connection that owns session ID owner. Ownership, poison and
+  ;; capture flags are checked before the argument list is read.
+  (def (dispatch! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((m (map str Verb)) (o (c/Outcome d)) (owner int) (verb str) (xs (list str))) -> (WireReply d) !e
+    (let ((e (get-or m verb nil)))
+      (if (null e) (make-WireReply 0 "" o)
+        (let ((o (c/gate o owner verb)) (n (len xs)))
+          (cond
+            ((not (c/ok-p o)) (answer o ""))
+            ((or (fx< n (Verb-min e)) (fx> n (Verb-max e))) (bad-object o (Verb-tag e) verb))
+            (t (route! o owner (Verb-tag e) verb xs)))))))
+
+  ;; ---- Teardown ----
+  ;; Prepend a buffer that exists.
+  (def- with-buf ((b (? c/Buf)) (acc (list c/Buf))) -> (list c/Buf) (if (null b) acc (cons b acc)))
+  ;; Keep every driver-visible buffer on record without freeing it.
+  (def- keep-buffers ((x c/Session)) -> c/Session
+    (let ((all (with-buf (c/Session-pinned x) (with-buf (c/Session-spare x)
+                                                (with-buf (c/Session-bounce x) (c/Session-retained x))))))
+      (c/Session-with-cap (c/Session-with-bounce (c/Session-with-spare
+                                                   (c/Session-with-pinned (c/Session-with-retained x all) nil) nil) nil)
+        0)))
+  ;; Free all staging memory and the private stream after a full drain.
+  (def- (release-driver! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (c/then o (c/drain! o "checkpoint teardown")
+      (c/then o (c/free-staging! o)
+        (let ((b (c/Session-bounce (c/Outcome-session o))))
+          (c/then o (c/free-buf! (c/update o (c/Session-with-bounce (c/Outcome-session o) nil)) b)
+            (c/blame (c/drop-lane! o) "failed to destroy checkpoint stream or events"))))))
+  ;; Close a session. Queued writes finish first, because their data already left the GPU.
+  ;; Files and host state are released on any session. A poisoned session closes without a
+  ;; driver call and keeps its buffers on record. During a capture, or after another driver
+  ;; error, the session stays open so that the owner can retry.
+  (def (session-close! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (owner int)) -> (c/Outcome d)
+    !e
+    (let ((s0 (c/Outcome-session o)))
+      (cond
+        ((not (= owner (c/Session-id s0)))
+         (c/refuse (c/clean o) "ERR_INVALID_ARG" "checkpoint teardown refused: the session belongs to another owner"))
+        ((c/Session-closed s0) (c/clean o))
+        (t (let* ((q (c/clean (l/close-all! (v/drop-staging! (v/flush! o)) 0))) (s (c/Outcome-session q)))
+             (if (c/Session-poisoned s) (c/update q (c/Session-with-closed (keep-buffers s) t))
+               (c/then q (release-driver! q)
+                 (let ((s (c/Outcome-session q)))
+                   (c/update q (c/Session-with-closed s t))))))))))
+  ;; Close the descriptors that a queued job holds. The parent still owns the files.
+  (def- (drop-jobs! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (js (list c/Job))) -> (c/Outcome d) !e
+    (if (null js) o
+      (let* ((j (car js)) (dir (c/PathRef-dir (c/Job-path j)))
+             (q (if (< (c/Job-fd j) 0) o (v/aside! o 'close (c/Job-fd j) 0 "")))
+             (q (if (< dir 0) q (v/aside! q 'close dir 0 "")))
+             (q (if (c/Job-owned j) (v/aside! q 'mem-free (c/Job-data j) 0 "") q)))
+        (drop-jobs! q (cdr js)))))
+  ;; Drop inherited state in a fork child. It never calls CUDA, never gives back a parent
+  ;; reservation and never removes a file.
+  (def (session-fork-drop! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d))) -> (c/Outcome d) !e
+    (let* ((s (c/Outcome-session o)) (sg (c/Session-staging s)) (q (drop-jobs! (c/clean o) (c/Session-queue s)))
+           (dir (if sg (c/PathRef-dir (c/Staging-path sg)) -1)) (q (if (< dir 0) q (v/aside! q 'close dir 0 "")))
+           (q (c/clean (l/close-all! q 0))) (s (c/Session-with-queue (c/Session-with-staging (c/Outcome-session q) nil)
+                                                 nil)))
+      (c/update q (c/Session-with-closed (keep-buffers s) t))))
+)

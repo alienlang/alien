@@ -1,0 +1,191 @@
+;;; Checkpoint shard format: ACPT0002 writer layout, ACPT0001 read compatibility,
+;;; the shard digest, elastic slice geometry and temp-file names. Pure and free of
+;;; driver or storage calls. A shard is a 64-byte header, one 128-byte descriptor
+;;; per tensor, then the payload. All integers are little-endian.
+
+(module cuda_async_ckpt_format
+  (export max-tensors max-payload-bytes verify-chunk u64-p span-p dtype-bytes
+          Header make-Header Header-version Header-tensors Header-total Header-step
+          Header-rank Header-world Header-flags header-bytes header-with-digest
+          header-status header-decode payload-offset
+          Desc make-Desc Desc-name Desc-dtype Desc-global Desc-offset Desc-numel Desc-start Desc-bytes
+          descs-bytes Index Index-status Index-tensors index-descs name-ok-p
+          digest-seed digest digest-start chunk-digests
+          Part Part-status Part-bytes Part-dst Part-pos plan-slice
+          Window Window-chunk Window-pos Window-bytes Window-skip Window-take plan-window small
+          temp-name ms-text)
+
+  ;; Matches RtCkptHeader. Reserved words are zero when written, and the digest of a
+  ;; version 2 shard covers whatever they hold when read.
+  (struct Header (version int) (tensors int) (total int) (step int) (rank int) (world int) (flags int))
+  ;; Matches RtCkptTensorDesc. start is relative to the payload, not to the file.
+  (struct Desc (name str) (dtype int) (global int) (offset int) (numel int) (start int) (bytes int))
+  ;; status: 0 valid, 1 unterminated name, 2 corrupt descriptor, 3 duplicate name.
+  (struct Index (status i64) (tensors (map str Desc)))
+  ;; status: 0 valid, 1 missing, 2 dtype, 3 whole-tensor size, 4 bounds, 5 byte overflow.
+  (struct Part (status i64) (bytes int) (dst int) (pos int))
+  ;; One verified chunk and the part of it that a read wants.
+  (struct Window (chunk i64) (pos int) (bytes int) (skip i64) (take i64))
+
+  ;; Largest descriptor table the header may declare.
+  (def max-tensors () -> int 16384)
+  ;; A shard payload is at most 32 GiB.
+  (def max-payload-bytes () -> int 34359738368)
+  ;; Independent guard hashes cover 64 KiB each, a multiple of the digest word.
+  (def verify-chunk () -> int 65536)
+  ;; Wire counts and steps use the full unsigned 64-bit range.
+  (def u64-p ((x int)) -> bool (and (>= x 0) (< x 18446744073709551616)))
+  ;; A half-open byte range starts above null and may end at exactly 2^64.
+  (def span-p ((p int) (n int)) -> bool
+    (and (> p 0) (>= n 0) (< p 18446744073709551616) (<= (+ p n) 18446744073709551616)))
+  ;; Element width of an RtDtype code, or 0 when the code is unknown.
+  (def dtype-bytes ((dtype int)) -> int
+    (cond
+      ((or (= dtype 0) (= dtype 2) (= dtype 3)) 4)
+      ((or (= dtype 1) (= dtype 4) (= dtype 5)) 8)
+      ((or (= dtype 7) (= dtype 8)) 2)
+      ((or (= dtype 6) (= dtype 9)) 1)
+      (t 0)))
+
+  ;; FNV-1a offset basis, which starts every digest and every chunk guard.
+  (def digest-seed () -> int 14695981039346656037)
+  ;; Mix one 64-bit word.
+  (def- mix-word ((h int) (w int)) -> int
+    (let ((m (u64* (u64-xor h w) 11400714785074694791))) (u64-xor m (u64-shr m 33))))
+  ;; Mix one trailing byte.
+  (def- mix-byte ((h int) (b i64)) -> int (u64* (u64-xor h b) 1099511628211))
+  ;; Finish the last partial word.
+  (def- digest-tail ((s str) (i i64) (n i64) (h int)) -> int
+    (if (fx>= i n) h (digest-tail s (fx+ i 1) n (mix-byte h (byte s i)))))
+  ;; Whole words first, then single bytes.
+  (def- digest-words ((s str) (i i64) (n i64) (h int)) -> int
+    (if (fx> (fx+ i 8) n) (digest-tail s i n h)
+      (digest-words s (fx+ i 8) n (mix-word h (bytes-u64-at s i)))))
+  ;; Continue a digest over s. Every part but the last must be a multiple of 8 bytes.
+  (def digest ((s str) (h int)) -> int (digest-words s 0 (len s) h))
+  ;; Finish both hashes of a chunk whose size is not a whole number of words.
+  (def- chunk-tail ((s str) (i i64) (n i64) (h int) (g int)) -> (pair int int)
+    (if (fx>= i n) (cons h g)
+      (let ((b (byte s i))) (chunk-tail s (fx+ i 1) n (mix-byte h b) (mix-byte g b)))))
+  ;; Read each word once for the running digest and the chunk's own guard.
+  (def- chunk-words ((s str) (i i64) (n i64) (h int) (g int)) -> (pair int int)
+    (if (fx> (fx+ i 8) n) (chunk-tail s i n h g)
+      (let ((w (bytes-u64-at s i))) (chunk-words s (fx+ i 8) n (mix-word h w) (mix-word g w)))))
+  ;; Returns (running digest, guard) in one pass over a payload chunk.
+  (def chunk-digests ((s str) (h int)) -> (pair int int) (chunk-words s 0 (len s) h (digest-seed)))
+  ;; Version 1 covers only the payload. Version 2 also covers the header, with the
+  ;; stored digest read as zero, and the descriptor table.
+  (def digest-start ((header str) (descs str)) -> int
+    (if (fx< (bytes-u32-at header 8) 2) (digest-seed)
+      (digest descs (digest (sub header 56 64) (mix-word (digest (sub header 0 48) (digest-seed)) 0)))))
+
+  ;; File offset of the first payload byte.
+  (def payload-offset ((tensors int)) -> int (+ 64 (* tensors 128)))
+  ;; Serialize a header whose digest is not known yet.
+  (def header-bytes ((h Header)) -> str
+    (let* (((b !strbuf) (strbuf-push-str! (strbuf-new 64) (if (= (Header-version h) 1) "ACPT0001" "ACPT0002")))
+           ((b !strbuf) (strbuf-push-u32! b (Header-version h)))
+           ((b !strbuf) (strbuf-push-u32! b (Header-tensors h)))
+           ((b !strbuf) (strbuf-push-u64! b (Header-total h)))
+           ((b !strbuf) (strbuf-push-u64! b (Header-step h)))
+           ((b !strbuf) (strbuf-push-u32! b (Header-rank h)))
+           ((b !strbuf) (strbuf-push-u32! b (Header-world h)))
+           ((b !strbuf) (strbuf-push-u32! b (Header-flags h)))
+           ((b !strbuf) (strbuf-push-u32! b 0))
+           ((b !strbuf) (strbuf-push-u64! b 0))
+           ((b !strbuf) (strbuf-push-u64! b 0)))
+      (strbuf-to-str b)))
+  ;; Patch the digest into a serialized header.
+  (def header-with-digest ((header str) (h int)) -> str
+    (cat (sub header 0 48) (bytes-u64 h) (sub header 56 64)))
+  ;; Read a header that header-status accepted.
+  (def header-decode ((s str)) -> Header
+    (make-Header (bytes-u32-at s 8) (bytes-u32-at s 12) (bytes-u64-at s 16) (bytes-u64-at s 24)
+      (bytes-u32-at s 32) (bytes-u32-at s 36) (bytes-u32-at s 40)))
+  ;; 0 valid, 1 bad header, 2 file size does not match the declared contents.
+  (def header-status ((s str) (size int)) -> i64
+    (if (not (= (len s) 64)) 1
+      (let* ((h (header-decode s)) (magic (sub s 0 8)) (v (Header-version h)))
+        (cond
+          ((not (or (and (equal magic "ACPT0001") (= v 1)) (and (equal magic "ACPT0002") (= v 2)))) 1)
+          ((or (> (Header-tensors h) (max-tensors)) (>= (Header-rank h) (Header-world h))
+               (> (Header-total h) (max-payload-bytes))) 1)
+          ((not (= size (+ (payload-offset (Header-tensors h)) (Header-total h)))) 2)
+          (t 0)))))
+
+  ;; Names occupy 64 bytes with a terminator, so 1 to 63 bytes are usable.
+  (def name-ok-p ((name str)) -> bool
+    (and (fx> (len name) 0) (fx< (len name) 64) (fx< (bytes-find-byte name 0 0) 0)))
+  ;; Zero-fill the unused part of a name field.
+  (def- pad! ((b !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) b (pad! (strbuf-push-byte! b 0) (fx- n 1))))
+  ;; Append one 128-byte descriptor.
+  (def- push-desc! ((b !strbuf) (d Desc)) -> !strbuf
+    (let* (((b !strbuf) (pad! (strbuf-push-str! b (Desc-name d)) (fx- 64 (len (Desc-name d)))))
+           ((b !strbuf) (strbuf-push-u32! b (Desc-dtype d)))
+           ((b !strbuf) (strbuf-push-u32! b 0))
+           ((b !strbuf) (strbuf-push-u64! b (Desc-global d)))
+           ((b !strbuf) (strbuf-push-u64! b (Desc-offset d)))
+           ((b !strbuf) (strbuf-push-u64! b (Desc-numel d)))
+           ((b !strbuf) (strbuf-push-u64! b (Desc-start d)))
+           ((b !strbuf) (strbuf-push-u64! b (Desc-bytes d))))
+      (pad! b 16)))
+  ;; Append the whole table in payload order.
+  (def- push-descs! ((b !strbuf) (ds (list Desc))) -> !strbuf
+    (if (null ds) b (push-descs! (push-desc! b (car ds)) (cdr ds))))
+  ;; Serialize the descriptor table.
+  (def descs-bytes ((ds (list Desc))) -> str (strbuf-to-str (push-descs! (strbuf-new 128) ds)))
+  ;; Exact arithmetic makes the C overflow checks part of the range checks.
+  (def- desc-ok-p ((d Desc) (total int)) -> bool
+    (let ((es (dtype-bytes (Desc-dtype d))))
+      (and (> es 0) (= (* es (Desc-numel d)) (Desc-bytes d))
+           (<= (+ (Desc-start d) (Desc-bytes d)) total)
+           (<= (+ (Desc-offset d) (Desc-numel d)) (Desc-global d)))))
+  ;; Validate descriptors in file order and stop at the first bad one.
+  (def- index-from ((s str) (at0 i64) (total int) (m (map str Desc))) -> Index
+    (if (fx>= at0 (len s)) (make-Index 0 m)
+      (let ((nul (fx- (bytes-find-byte s at0 0) at0)))
+        (if (or (fx< nul 0) (fx> nul 63)) (make-Index 1 m)
+          (let ((d (make-Desc (sub s at0 (fx+ at0 nul)) (bytes-u32-at s (fx+ at0 64)) (bytes-u64-at s (fx+ at0 72))
+                     (bytes-u64-at s (fx+ at0 80)) (bytes-u64-at s (fx+ at0 88)) (bytes-u64-at s (fx+ at0 96))
+                     (bytes-u64-at s (fx+ at0 104)))))
+            (cond
+              ((or (fx= nul 0) (not (desc-ok-p d total))) (make-Index 2 m))
+              ((has m (Desc-name d)) (make-Index 3 m))
+              (t (index-from s (fx+ at0 128) total (put m (Desc-name d) d)))))))))
+  ;; Index a table that holds a whole number of descriptors.
+  (def index-descs ((s str) (total int)) -> Index (index-from s 0 total (map)))
+
+  ;; Refuse a slice without geometry.
+  (def- no-slice ((status i64)) -> Part (make-Part status 0 0 0))
+  ;; A zero count means the whole tensor and then permits no offsets.
+  (def plan-slice ((d (? Desc)) (dtype int) (numel int) (dst int) (src int) (count int) (base int)) -> Part
+    (if (null d) (no-slice 1)
+      (let ((n (if (= count 0) (Desc-numel d) count)) (es (dtype-bytes dtype)))
+        (cond
+          ((not (= dtype (Desc-dtype d))) (no-slice 2))
+          ((and (= count 0) (or (> src 0) (> dst 0) (not (= numel (Desc-numel d))))) (no-slice 3))
+          ((or (> (+ src n) (Desc-numel d)) (> (+ dst n) numel)) (no-slice 4))
+          ((not (u64-p (* dst es))) (no-slice 5))
+          (t (make-Part 0 (* n es) (* dst es) (+ base (+ (Desc-start d) (* src es)))))))))
+  ;; Smaller exact integer.
+  (def- lo ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Narrow a value that a buffer or table size already bounds.
+  (def small ((n int)) -> i64 (if (fixnump n) n (error "checkpoint index out of range")))
+  ;; Map payload byte pos to its guard chunk, given how many bytes are still wanted.
+  (def plan-window ((pos int) (want int) (base int) (total int)) -> Window
+    (let* ((i (/ pos (verify-chunk))) (at0 (* i (verify-chunk))) (n (lo (verify-chunk) (- total at0)))
+           (skip (- pos at0)))
+      (make-Window (small i) (+ base at0) n (small skip) (small (lo want (- n skip))))))
+
+  ;; Hidden staging name: at most 32 bytes of the target, then process and sequence.
+  (def temp-name ((leaf str) (pid int) (tag int)) -> str
+    (cat "." (sub leaf 0 (if (fx> (len leaf) 32) 32 (len leaf))) ".alien-tmp." (str pid) "." (str tag)))
+  ;; Left-pad a fraction of a millisecond to three digits.
+  (def- three ((n int)) -> str (cat (cond ((< n 10) "00") ((< n 100) "0") (t "")) (str n)))
+  ;; Nanoseconds as %.3f milliseconds, ties to even.
+  (def ms-text ((ns int)) -> str
+    (let* ((n (if (< ns 0) 0 ns)) (q (/ n 1000)) (r (mod n 1000))
+           (us (if (or (> r 500) (and (= r 500) (= (mod q 2) 1))) (+ q 1) q)))
+      (cat (str (/ us 1000)) "." (three (mod us 1000)))))
+)

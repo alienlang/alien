@@ -1,0 +1,201 @@
+;;; Checkpoint loads: open and validate a shard, verify its whole digest, then copy
+;;; slices to host or device tensors. Verification keeps one guard hash per 64 KiB of
+;;; payload. Every later read checks its chunks against those guards before a byte
+;;; reaches the caller, so a file that changes after verification is detected.
+
+(module cuda_async_ckpt_load
+  (import cuda_async_ckpt_format :as f)
+  (import cuda_async_ckpt_core :as c)
+  (import cuda_async_ckpt_save :as v)
+  (export open! verify! slice! close! close-all!)
+
+  ;; Lowest free shard slot, or -1 when all 32 are open.
+  (def- free-slot ((m (map int c/Shard)) (i int)) -> int
+    (cond ((= i 32) -1) ((has m i) (free-slot m (+ i 1))) (t i)))
+  ;; Read exactly n bytes across short reads. data is the text; EINTR repeats.
+  (def- (read-exact! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (fd int) (at0 int) (n int) (acc (list str))) -> (c/Outcome d) !e
+    (if (= n 0) (c/Outcome-with-data o (string-join (reverse acc) ""))
+      (let* ((q (c/host! o 'pread fd at0 n "" "")) (k (len (c/Outcome-data q))))
+        (cond
+          ((and (not (c/ok-p q)) (= (c/Outcome-rc q) 4)) (read-exact! (c/clean q) fd at0 n acc))
+          ((or (not (c/ok-p q)) (= k 0) (> k n)) (c/refuse q "ERR_IO" ""))
+          (t (read-exact! q fd (+ at0 k) (- n k) (cons (c/Outcome-data q) acc)))))))
+  ;; Fail an open and close its descriptor.
+  (def- (bad-open! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (fd int) (code str) (why str)) -> (c/Outcome d) !e
+    (v/aside! (c/refuse o code (cat "CKPT_LOAD_OPEN: " why)) 'close fd 0 ""))
+  ;; Read and index the descriptor table, then publish the shard.
+  (def- (open-table! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (slot int) (fd int) (head str)) -> (c/Outcome d) !e
+    (let* ((h (f/header-decode head)) (base (f/payload-offset (f/Header-tensors h)))
+           (q (read-exact! o fd 64 (- base 64) nil)))
+      (if (not (c/ok-p q)) (bad-open! q fd "ERR_IO" "failed reading tensor descriptors")
+        (let* ((ds (c/Outcome-data q)) (ix (f/index-descs ds (f/Header-total h))) (st (f/Index-status ix)))
+          (if (not (= st 0))
+            (bad-open! q fd "ERR_INVALID_ARG"
+              (cond ((= st 1) "unterminated tensor name") ((= st 2) "corrupt descriptor") (t "duplicate tensor name")))
+            (let ((s (c/Outcome-session q)))
+              (c/value-of (c/update q (c/Session-with-readers s (put (c/Session-readers s) slot
+                (c/make-Shard fd head h ds (f/Index-tensors ix) base nil (pvec-empty))))) slot)))))))
+  ;; Check the file type and header of an open descriptor.
+  (def- (open-header! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (slot int) (fd int)) -> (c/Outcome d) !e
+    (let* ((q (c/host! o 'fstat fd 0 0 "" "")) (size (c/Outcome-value q)))
+      (if (or (not (c/ok-p q)) (not (= (/ (c/Outcome-extra q) 4096) 8)) (< size 64))
+        (bad-open! q fd "ERR_IO" "not a valid checkpoint regular file")
+        (let* ((q (read-exact! q fd 0 64 nil)) (st (if (c/ok-p q) (f/header-status (c/Outcome-data q) size) 1)))
+          (if (= st 0) (open-table! q slot fd (c/Outcome-data q))
+            (bad-open! q fd "ERR_INVALID_ARG"
+              (if (= st 2) "checkpoint file size mismatch or truncated" "bad checkpoint header")))))))
+  ;; Open a shard. value is its slot number.
+  (def (open! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (owner int) (path str)) -> (c/Outcome d)
+    !e
+    (c/then o (c/gate o owner "CKPT_LOAD_OPEN")
+      (c/then o (c/ready! o "CKPT_LOAD_OPEN")
+        (let ((slot (free-slot (c/Session-readers (c/Outcome-session o)) 0)))
+          (if (< slot 0) (c/refuse o "ERR_OOM" "CKPT_LOAD_OPEN: too many open shards")
+            (c/then o (v/resolve! o path nil)
+              (let* ((dir (c/Outcome-value o)) (unsafe (= (mod (c/Outcome-extra o) 2) 1))
+                     (q (c/host! o 'open-read dir (if unsafe 0 1) 0 (c/Outcome-data o) ""))
+                     (fd (if (c/ok-p q) (c/Outcome-value q) -1)) (q (v/aside! (c/clean q) 'close dir 0 "")))
+                (if (< fd 0) (c/refuse q "ERR_IO" (v/msg-walk)) (open-header! q slot fd)))))))))
+
+  ;; The open shard that a typed handle names.
+  (def- (shard-of d) ((o (c/Outcome d)) (r c/Ref)) -> (? c/Shard)
+    (get-or (c/Session-readers (c/Outcome-session o)) (c/Ref-id r) nil))
+  ;; Store an updated shard.
+  (def- (keep d) ((o (c/Outcome d)) (r c/Ref) (sh c/Shard)) -> (c/Outcome d)
+    (let ((s (c/Outcome-session o))) (c/update o (c/Session-with-readers s (put (c/Session-readers s) (c/Ref-id r) sh)))))
+  ;; Digest the payload once and collect a guard for each chunk. The shard keeps its
+  ;; previous guards until the whole digest matches.
+  (def- (scan! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (r c/Ref) (sh c/Shard) (done int) (h int) (guards (pvec int))) -> (c/Outcome d) !e
+    (let ((left (- (f/Header-total (c/Shard-header sh)) done)))
+      (if (= left 0)
+        (if (= h (bytes-u64-at (c/Shard-head sh) 48)) (keep o r (c/Shard-with-guards (c/Shard-with-verified sh t) guards))
+          (c/refuse o "ERR_IO" "CKPT_LOAD_VERIFY: checksum mismatch"))
+        (let* ((n (if (< left (f/verify-chunk)) left (f/verify-chunk)))
+               (q (read-exact! o (c/Shard-fd sh) (+ (c/Shard-base sh) done) n nil)))
+          (if (not (c/ok-p q)) (c/refuse q "ERR_IO" "CKPT_LOAD_VERIFY: read failed")
+            (let ((p (f/chunk-digests (c/Outcome-data q) h)))
+              (scan! q r sh (+ done n) (car p) (pvec-push guards (cdr p)))))))))
+  ;; Verify from the first byte, whether or not the shard was verified before.
+  (def- (verify-shard! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref) (sh c/Shard)) -> (c/Outcome d) !e
+    (scan! o r sh 0 (f/digest-start (c/Shard-head sh) (c/Shard-descs sh)) (pvec-empty)))
+  ;; Shard verbs share their refusal text.
+  (def- (no-shard d) ((o (c/Outcome d)) (code str)) -> (c/Outcome d)
+    (c/refuse o code "invalid checkpoint shard id or arguments"))
+  ;; Verify a shard. value is its payload size.
+  (def (verify! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'shard "CKPT_LOAD_VERIFY")
+      (let ((sh (shard-of o r)))
+        (if (null sh) (no-shard o "ERR_INVALID_ARG")
+          (c/then o (c/ready! o "CKPT_LOAD_VERIFY")
+            (c/then o (verify-shard! o r sh) (c/value-of o (f/Header-total (c/Shard-header sh)))))))))
+  ;; Close a shard and free its slot.
+  (def (close! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e)) ((o (c/Outcome d)) (r c/Ref)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'shard "CKPT_LOAD_CLOSE")
+      (let ((sh (shard-of o r)))
+        (if (null sh) (no-shard o "ERR_INVALID_ARG")
+          (c/then o (c/ready! o "CKPT_LOAD_CLOSE") (drop-shard! o (c/Ref-id r) sh))))))
+  ;; Forget one shard.
+  (def- (drop-shard! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (slot int) (sh c/Shard)) -> (c/Outcome d) !e
+    (let* ((q (v/aside! o 'close (c/Shard-fd sh) 0 "")) (s (c/Outcome-session q)))
+      (c/update q (c/Session-with-readers s (del (c/Session-readers s) slot)))))
+  ;; Close every shard from slot i up. Teardown uses this on any session.
+  (def (close-all! d !e :where (c/CkptHost d !e)) ((o (c/Outcome d)) (i int)) -> (c/Outcome d) !e
+    (if (= i 32) o
+      (let ((sh (get-or (c/Session-readers (c/Outcome-session o)) i nil)))
+        (close-all! (if (null sh) o (drop-shard! o i sh)) (+ i 1)))))
+
+  ;; Report a slice failure with the tensor name.
+  (def- (bad-slice d) ((o (c/Outcome d)) (code str) (why str) (name str)) -> (c/Outcome d)
+    (c/refuse o code (cat "CKPT_LOAD_SLICE: " why " for '" name "'")))
+  ;; Copy n payload bytes from pos to host memory, one verified chunk at a time.
+  (def- (read-window! d !e :where (c/CkptHost d !e))
+    ((o (c/Outcome d)) (sh c/Shard) (name str) (dst int) (pos int) (n int)) -> (c/Outcome d) !e
+    (if (= n 0) o
+      (let* ((w (f/plan-window pos n (c/Shard-base sh) (f/Header-total (c/Shard-header sh))))
+             (q (read-exact! o (c/Shard-fd sh) (f/Window-pos w) (f/Window-bytes w) nil)) (s (c/Outcome-data q)))
+        (cond
+          ((not (c/ok-p q)) (bad-slice q "ERR_IO" "pread failed" name))
+          ((not (= (f/digest s (f/digest-seed)) (pvec-ref (c/Shard-guards sh) (f/Window-chunk w))))
+           (bad-slice q "ERR_IO" "checkpoint modified after verification (TOCTOU)" name))
+          (t (let* ((skip (f/Window-skip w)) (k (f/Window-take w))
+                    (q (c/host! q 'mem-write dst 0 0 (sub s skip (+ skip k)) "")))
+               (if (not (c/ok-p q)) (bad-slice q "ERR_IO" "host copy failed" name)
+                 (read-window! q sh name (+ dst k) (+ pos k) (- n k)))))))))
+  ;; Upload one bounce window and wait, because the next window reuses the buffer.
+  (def- (upload! d !e :where (c/CkptCuda d !e)) ((o (c/Outcome d)) (dst int) (bounce int) (n int)) -> (c/Outcome d) !e
+    (let* ((s (c/Outcome-session o)) (async (c/Config-async (c/Session-config s)))
+           (q (if async (c/cu! o 'h2d-async dst bounce (c/Session-stream s) n) (c/cu! o 'h2d dst bounce 0 n))))
+      (cond
+        ((not (c/ok-p q)) (c/blame q (cat "CKPT_LOAD_SLICE: H2D copy failed (" (str (c/Outcome-rc q)) ")")))
+        (async (c/blame (c/wait! q 'stream-sync (c/Session-stream s)) "CKPT_LOAD_SLICE: stream sync failed"))
+        (t q))))
+  ;; Stream a slice to device memory through the bounce buffer.
+  (def- (load-device! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (sh c/Shard) (name str) (bounce int) (dst int) (pos int) (n int)) -> (c/Outcome d) !e
+    (if (= n 0) o
+      (let ((k (if (< n 67108864) n 67108864)))
+        (c/then o (read-window! o sh name bounce pos k)
+          (c/then o (upload! o dst bounce k) (load-device! o sh name bounce (+ dst k) (+ pos k) (- n k)))))))
+  ;; A registered optimizer image changes with its tensor. Reread it only when the load
+  ;; succeeded. An ordinary reread failure leaves its step unknown, which is safe.
+  (def- (refresh! d !e :where (c/CkptCuda d !e)) ((o (c/Outcome d)) (h int) (registered bool)) -> (c/Outcome d) !e
+    (if (not registered) o
+      (let ((q (c/cu! o 'optim-refresh h 0 0 0)))
+        (if (c/Session-poisoned (c/Outcome-session q)) (c/blame q "CKPT_LOAD_SLICE: optimizer state refresh failed")
+          (c/clean q)))))
+  ;; Copy a planned slice. Caches of the destination are invalidated before the first
+  ;; write, because even a failed transfer may have changed it.
+  (def- (transfer! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (sh c/Shard) (name str) (x c/Tensor) (p f/Part)) -> (c/Outcome d) !e
+    (let* ((n (f/Part-bytes p)) (dst (+ (c/Tensor-ptr x) (f/Part-dst p))) (pos (- (f/Part-pos p) (c/Shard-base sh))))
+      (cond
+        ((= n 0) o)
+        ((c/Tensor-cuda x)
+         (c/then o (c/ensure-bounce! o)
+           (let* ((b (c/Session-bounce (c/Outcome-session o)))
+                  (q (c/host! o 'optim-invalidate (c/Tensor-handle x) 0 0 "" ""))
+                  (registered (and (c/ok-p q) (= (c/Outcome-value q) 1))))
+             (c/then o (load-device! (c/clean q) sh name (if b (c/Buf-ptr b) 0) dst pos n)
+               (refresh! o (c/Tensor-handle x) registered)))))
+        ((= (c/Tensor-ptr x) 0) (bad-slice o "ERR_INVALID_ARG" "missing host buffer" name))
+        (t (read-window! (v/aside! o 'pack-invalidate (c/Tensor-handle x) (c/Tensor-ptr x) "") sh name dst pos n)))))
+  ;; Plan a slice against the verified shard.
+  (def- (slice-verified! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (sh c/Shard) (name str) (h int) (dst int) (src int) (count int)) -> (c/Outcome d) !e
+    (let* ((s (c/Outcome-session o)) (x (c/tensor-live s h)))
+      (cond
+        ((null x) (c/refuse o "ERR_INVALID_ARG" "CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle"))
+        ((not (f/name-ok-p name))
+         (c/refuse o "ERR_INVALID_ARG" (cat "CKPT_LOAD_SLICE: tensor '" name "' not found in shard")))
+        (t (let* ((p (f/plan-slice (get-or (c/Shard-tensors sh) name nil) (c/Tensor-dtype x) (c/Tensor-numel x) dst src
+                       count
+                       (c/Shard-base sh))) (st (f/Part-status p)) (o (c/update o (c/tensor-touch s x))))
+             (cond
+               ((= st 1) (bad-slice o "ERR_INVALID_ARG" "not found in shard" name))
+               ((= st 2) (bad-slice o "ERR_INVALID_ARG" "dtype mismatch" name))
+               ((= st 3) (bad-slice o "ERR_INVALID_ARG" "whole-tensor size mismatch" name))
+               ((or (= st 4) (> (+ (f/Part-dst p) (f/Part-bytes p)) (c/Tensor-bytes x)))
+                (bad-slice o "ERR_INVALID_ARG" "slice bounds overflow" name))
+               ((= st 5) (bad-slice o "ERR_INVALID_ARG" "byte offset overflow" name))
+               (t (transfer! o sh name x p))))))))
+  ;; Load count elements from src in the stored tensor to dst in a live tensor. Zero loads
+  ;; the whole tensor. An unverified shard is verified first.
+  (def (slice! d !e :where (c/CkptCuda d !e) (c/CkptHost d !e))
+    ((o (c/Outcome d)) (r c/Ref) (name str) (x c/Ref) (dst int) (src int) (count int)) -> (c/Outcome d) !e
+    (c/then o (c/claim o r 'shard "CKPT_LOAD_SLICE")
+      (c/then o (c/claim o x 'tensor "CKPT_LOAD_SLICE")
+        (let ((sh (shard-of o r)))
+          (cond
+            ((null sh) (no-shard o "ERR_PARSE"))
+            ((or (< dst 0) (< src 0) (< count 0)) (bad-slice o "ERR_INVALID_ARG" "slice bounds overflow" name))
+            (t (c/then o (c/ready! o "CKPT_LOAD_SLICE")
+                 (c/then o (c/idle! o "CKPT_LOAD_SLICE")
+                   (c/then o (if (c/Shard-verified sh) o (verify-shard! o r sh))
+                     (let ((sh (shard-of o r)))
+                       (if (null sh) (no-shard o "ERR_PARSE")
+                         (slice-verified! o sh name (c/Ref-id x) dst src count))))))))))))
+)

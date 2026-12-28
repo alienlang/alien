@@ -1,0 +1,418 @@
+;;; Session state, driver boundaries and error policy for asynchronous checkpoints.
+;;; Every CUDA call goes through cu!, which refuses poisoned, closed and capturing
+;;; sessions and poisons on a sticky CUresult. Host calls (files, plain memory and
+;;; peer registries) go through host! and stay usable on a poisoned session, so that
+;;; finished snapshots still reach the disk. One adapter value implements both traits,
+;;; and every operation returns it with the session, even when the operation failed.
+;;; The caller serializes operations on a session.
+
+(module cuda_async_ckpt_core
+  (import cuda_async_ckpt_format :as f)
+  (export CkptCuda ckpt-cuda-call! CudaReply make-CudaReply CudaReply-rc CudaReply-value
+          CkptHost ckpt-host-call! HostReply make-HostReply HostReply-rc HostReply-value HostReply-extra HostReply-data
+          Config make-Config Config-cuda Config-async Config-pinned
+          Tensor make-Tensor Tensor-handle Tensor-dtype Tensor-numel Tensor-bytes Tensor-cuda
+          Tensor-locked Tensor-ptr Tensor-epoch
+          Buf make-Buf Buf-ptr Buf-bytes Buf-cuda
+          PathRef make-PathRef PathRef-dir PathRef-leaf PathRef-unsafe PathRef-reserved PathRef-with-reserved
+          Item make-Item Item-handle Item-desc
+          Staging make-Staging Staging-job Staging-step Staging-rank Staging-world Staging-sync Staging-fsync
+          Staging-path Staging-items Staging-count Staging-total Staging-names
+          Staging-with-items Staging-with-count Staging-with-total Staging-with-names
+          Job make-Job Job-id Job-path Job-head Job-descs Job-data Job-bytes Job-owned Job-fsync Job-file-bytes
+          Job-snap Job-sync Job-phase Job-fd Job-temp Job-hash Job-done Job-started
+          Job-with-phase Job-with-fd Job-with-temp Job-with-hash Job-with-done Job-with-started Job-with-head
+          History make-History History-job History-state History-total History-written History-snap History-disk
+    History-error
+          History-with-written
+          Shard make-Shard Shard-fd Shard-head Shard-header Shard-descs Shard-tensors Shard-base Shard-verified
+          Shard-guards Shard-with-verified Shard-with-guards
+          Session Session-id Session-config Session-stream Session-copy Session-ev-compute Session-ev-copy
+          Session-ready Session-inflight Session-pinned Session-spare Session-cap Session-bounce Session-retained
+          Session-poisoned Session-poison-rc Session-capturing Session-capture-stuck Session-closed
+          Session-tensors Session-epoch Session-staging Session-next-job Session-queue Session-history
+          Session-jobs Session-last-snap Session-last-disk Session-readers
+          Session-with-pinned Session-with-spare Session-with-cap Session-with-bounce Session-with-retained
+          Session-with-inflight Session-with-closed Session-with-staging Session-with-next-job Session-with-queue
+          Session-with-history Session-with-jobs Session-with-last-snap Session-with-last-disk Session-with-readers
+          SessionIds session-ids session-open
+          Ref Ref-session-id Ref-kind Ref-id own-ref
+          Outcome Outcome-session Outcome-driver Outcome-code Outcome-message Outcome-rc Outcome-value Outcome-extra
+          Outcome-data Outcome-with-driver Outcome-with-extra Outcome-with-data outcome-new then ok-p refuse blame
+    first-error clean update value-of
+          sticky-p cuda-p gate claim poison capture-set epoch-set stream-watch
+          tensor-put tensor-drop tensor-live tensor-touch
+          cu! wait! host! idle! ready! drain! settle! drop-lane!
+          alloc-buf! halted-p free-buf! free-staging! ensure-bounce! buf-busy-p)
+
+  ;; One CUDA call. Arguments are op-specific and unused ones are 0:
+  ;; capture-state(stream) -> 0 when idle; stream-create(flags); stream-sync(stream);
+  ;; stream-destroy(stream); event-create(flags); event-destroy(event);
+  ;; event-record(event, stream); event-sync(event); stream-wait-event(stream, event, flags);
+  ;; d2h-async(host, device, stream, bytes); d2h(host, device, 0, bytes);
+  ;; h2d-async(device, host, stream, bytes); h2d(device, host, 0, bytes);
+  ;; host-alloc(bytes, flags) -> pointer; host-free(pointer);
+  ;; optim-refresh(handle) rereads a registered optimizer image that a load replaced.
+  (struct CudaReply (rc int) (value int))
+  (trait (CkptCuda d !e)
+    (ckpt-cuda-call! ((driver d) (op sym) (a int) (b int) (c int) (n int)) -> (pair d CudaReply) !e))
+  ;; One host call. rc is 0 or an errno, except where noted:
+  ;; clock() -> ns; temp-id() -> pid, process-wide sequence from 1;
+  ;; mem-alloc(bytes) -> pointer; mem-free(p); mem-copy(dst, src, bytes);
+  ;; mem-read(p, bytes) -> data; mem-write(p, 0, 0, data);
+  ;; path-resolve(for-write, 0, 0, path) -> directory fd, flags (1 unrestricted, 2 session
+  ;;   directory), leaf name; rc 1 policy, 2 unreachable, 3 denied (see File safety);
+  ;; path-reserve(dir, 0, 0, leaf) rc 1 quota, 2 memory; path-unreserve; path-commit, which
+  ;;   consumes the reservation even when it fails;
+  ;; stat-at(dir, 0, 0, leaf) -> st_mode, 1 when owned by the effective user;
+  ;; create-temp(dir, 0, 0, name) -> new exclusive fd; open-read(dir, no-follow, 0, leaf) -> fd;
+  ;; fstat(fd) -> size, st_mode; pread(fd, offset, bytes) -> data;
+  ;; write(fd, from, bytes, data) -> count, which writes data[from, from + bytes) in place and
+  ;;   never copies the rest of data; write-mem(fd, p, bytes) -> count;
+  ;; fsync(fd); close(fd); rename(dir, 0, 0, from, to); unlink(dir, 0, 0, name);
+  ;; optim-invalidate(handle) -> 1 when registered; pack-invalidate(handle, p).
+  ;;
+  ;; File safety. The runtime cannot check these rules, so every adapter must keep them. They
+  ;; match rt_path_guard.h and rt_cuda_async_ckpt.h.
+  ;; - Roots: path-resolve takes a relative path from the session directory. An absolute path
+  ;;   must lie under the session directory, /tmp, $TMPDIR (absolute, not "/") or an entry of
+  ;;   $ALIEN_ML_PATH_ROOTS. An empty or overlong path, a NUL byte, a trailing slash, a leaf of
+  ;;   "." and any ".." are rc 1.
+  ;; - Walk: below the root, open each directory with openat and O_DIRECTORY | O_NOFOLLOW |
+  ;;   O_CLOEXEC. A missing, unreadable or symlinked component is rc 2, without saying which.
+  ;;   The leaf is not opened. Every later call uses the returned directory fd and one leaf
+  ;;   name, never the path again.
+  ;; - Denied directories, rc 3: another session's (alien-ml-<uid>-*, .alien-ml-init-*), and for
+  ;;   writes the kernel cache (the configured one and alien-ml-cache-*).
+  ;; - Reserved names, rc 3 for writes: every dot-file, and in the session directory rt.sock,
+  ;;   rpc.shm, b_*.bin, bulk-in.bin, bulk-out.bin, bulk-ubuf-*.bin and bulk-arena-{in,out}.bin.
+  ;; - Only ALIEN_ML_ALLOW_UNSAFE_PATHS=1 lifts the root, walk, directory and name rules. It
+  ;;   sets flag 1, and then open-read gets no-follow 0 and no stat-at guards the target.
+  ;; - stat-at is fstatat with AT_SYMLINK_NOFOLLOW, so a symlink reports its own type and is
+  ;;   refused as a target.
+  ;; - open-read is openat with O_RDONLY | O_NONBLOCK | O_CLOEXEC, and O_NOFOLLOW when no-follow
+  ;;   is 1. O_NONBLOCK keeps a FIFO from blocking the open. The runtime then refuses all but a
+  ;;   regular file by the st_mode of fstat, which must describe the open fd and not the name.
+  ;; - create-temp is openat with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC and mode
+  ;;   0600. An existing name is an error and is never reused or truncated.
+  ;; - rename is renameat with dir on both sides, so the replacement is atomic within one
+  ;;   directory. unlink is unlinkat without flags.
+  ;; - fsync covers the file only. Like C, nothing syncs the directory after the rename, so a
+  ;;   power loss can bring back the old target, but never a partial new one if fsync was on.
+  ;; - close always consumes the fd, even when it fails, and is never retried.
+  (struct HostReply (rc int) (value int) (extra int) (data str))
+  (trait (CkptHost d !e)
+    (ckpt-host-call! ((driver d) (op sym) (a int) (b int) (c int) (s str) (u str)) -> (pair d HostReply) !e))
+
+  ;; async is set when every asynchronous copy and event symbol loaded. pinned is set
+  ;; when cuMemHostAlloc and cuMemFreeHost loaded; otherwise staging uses plain memory.
+  (struct Config (cuda bool) (async bool) (pinned bool))
+  ;; The slot owner registers live tensors. A freed slot gets a new handle generation,
+  ;; so a stale handle misses. locked marks mmap and KV-pool slots.
+  (struct Tensor (handle int) (dtype int) (numel int) (bytes int) (cuda bool) (locked bool) (ptr int) (epoch int))
+  ;; Staging memory the driver may access. cuda selects the matching free call.
+  (struct Buf (ptr int) (bytes int) (cuda bool))
+  ;; A resolved target. reserved holds a slot in the session directory's file quota.
+  (struct PathRef (dir int) (leaf str) (unsafe bool) (reserved bool))
+  ;; A staged tensor keeps its handle, because commit checks the slot again.
+  (struct Item (handle int) (desc f/Desc))
+  ;; At most one job stages at a time. items is in reverse order.
+  (struct Staging (job int) (step int) (rank int) (world int) (sync bool) (fsync bool) (path PathRef)
+    (items (list Item)) (count int) (total int) (names (map str bool)))
+  ;; A queued write owns its snapshot memory and temp file. phase is open, hash, head,
+  ;; data or seal, and done counts payload bytes within the hash and data phases.
+  (struct Job (id int) (path PathRef) (head str) (descs str) (data int) (bytes int) (owned bool) (fsync bool)
+    (file-bytes int) (snap int) (sync bool) (phase sym) (fd int) (temp str) (hash int) (done int) (started int))
+  ;; Wire history. state is writing, done or error; times are nanoseconds.
+  (struct History (job int) (state sym) (total int) (written int) (snap int) (disk int) (error str))
+  ;; An open shard. guards hold one hash per 64 KiB of verified payload.
+  (struct Shard (fd int) (head str) (header f/Header) (descs str) (tensors (map str f/Desc)) (base int)
+    (verified bool) (guards (pvec int)))
+  ;; pinned and spare are the two snapshot buffers. inflight is set while the driver may
+  ;; still access one of them. retained lists buffers that can never be freed safely.
+  (struct Session (id int) (config Config) (stream int) (watched (list int))
+    (ready bool) (copy int) (ev-compute int) (ev-copy int) (inflight bool)
+    (pinned (? Buf)) (spare (? Buf)) (cap int) (bounce (? Buf)) (retained (list Buf))
+    (poisoned bool) (poison-rc int) (capturing bool) (capture-stuck bool) (closed bool)
+    (tensors (map int Tensor)) (epoch int)
+    (staging (? Staging)) (next-job int) (queue (list Job)) (history (map int History))
+    (jobs int) (last-snap int) (last-disk int) (readers (map int Shard)))
+  ;; code is empty on success. rc is the CUresult or errno behind a failure.
+  (struct (Outcome d) (session Session) (driver d) (code str) (message str) (rc int)
+    (value int) (extra int) (data str))
+  ;; Typed handles carry their session. Wire integers gain it from the connection.
+  (struct Ref (session-id int) (kind sym) (id int))
+  ;; One process-wide supply. Never copy it, or two sessions could share an ID.
+  (struct SessionIds (last int))
+
+  ;; No session exists yet. IDs start at 1.
+  (def session-ids () -> SessionIds (make-SessionIds 0))
+  ;; CUDA pointers and handles are nonzero unsigned 64-bit values.
+  (def- handle-p ((x int)) -> bool (and (> x 0) (f/u64-p x)))
+  ;; A CUDA session needs its real compute stream. The ID advances even on refusal.
+  (def session-open ((ids SessionIds) (config Config) (stream int)) -> (pair SessionIds (? Session))
+    (let ((id (+ (SessionIds-last ids) 1)))
+      (cons (make-SessionIds id)
+        (if (and (Config-cuda config) (not (handle-p stream))) nil
+          (make-Session id config (if (Config-cuda config) stream 0) nil nil 0 0 0 nil nil nil 0 nil nil
+            nil 0 nil nil nil (map) 1 nil 0 nil (map) 0 0 0 (map))))))
+  ;; Name an object of this session.
+  (def own-ref ((s Session) (kind sym) (id int)) -> Ref (make-Ref (Session-id s) kind id))
+
+  ;; Start a request without the previous request's result.
+  (def (outcome-new d) ((s Session) (driver d)) -> (Outcome d) (make-Outcome s driver "" "" 0 0 0 ""))
+  ;; True until a step fails.
+  (def (ok-p d) ((o (Outcome d))) -> bool (equal (Outcome-code o) ""))
+  ;; Continue only after success. The name is rebound to the step's outcome.
+  (defmacro then (name expr body)
+    `(let ((,name ,expr)) (if (ok-p ,name) ,body ,name)))
+  ;; Fail without calling a driver.
+  (def (refuse d) ((o (Outcome d)) (code str) (message str)) -> (Outcome d)
+    (Outcome-with-message (Outcome-with-code o code) message))
+  ;; Attach the wire message to a failed step that has none.
+  (def (blame d) ((o (Outcome d)) (message str)) -> (Outcome d)
+    (if (or (ok-p o) (not (equal (Outcome-message o) ""))) o (Outcome-with-message o message)))
+  ;; Forget a failure so that cleanup can run.
+  (def (clean d) ((o (Outcome d))) -> (Outcome d) (outcome-new (Outcome-session o) (Outcome-driver o)))
+  ;; Keep the first failure and the state that cleanup left behind.
+  (def (first-error d) ((primary (Outcome d)) (after (Outcome d))) -> (Outcome d)
+    (Outcome-with-rc (refuse after (Outcome-code primary) (Outcome-message primary)) (Outcome-rc primary)))
+  ;; Replace the session.
+  (def (update d) ((o (Outcome d)) (s Session)) -> (Outcome d) (Outcome-with-session o s))
+  ;; Return one integer result.
+  (def (value-of d) ((o (Outcome d)) (v int)) -> (Outcome d) (Outcome-with-value o v))
+
+  ;; Sticky CUresults end the context. 704 (peer already enabled) and 713 (memory not
+  ;; registered) are ordinary errors.
+  (def sticky-p ((rc int)) -> bool
+    (or (= rc 3) (= rc 4) (= rc 46) (= rc 201) (= rc 214) (= rc 700) (= rc 702) (= rc 709) (= rc 710)
+        (= rc 714) (= rc 715) (= rc 716) (= rc 717) (= rc 718) (= rc 719) (= rc 803) (= rc 810) (= rc 911)))
+  ;; Graph-capture statuses forbid any later call on the stream, including a drain.
+  (def capture-status-p ((rc int)) -> bool (and (>= rc 900) (<= rc 908)))
+  ;; Host-only sessions never call the CUDA trait.
+  (def cuda-p ((s Session)) -> bool (Config-cuda (Session-config s)))
+  ;; The first poison cause wins.
+  (def poison ((s Session) (rc int)) -> Session
+    (if (Session-poisoned s) s (Session-with-poison-rc (Session-with-poisoned s t) rc)))
+  ;; The graph owner mirrors its capture flags here.
+  (def capture-set ((s Session) (capturing bool) (stuck bool)) -> Session
+    (Session-with-capture-stuck (Session-with-capturing s capturing) stuck))
+  ;; Tensor uses are stamped with the computation epoch, which starts at 1.
+  (def epoch-set ((s Session) (epoch int)) -> Session (Session-with-epoch s (if (> epoch 0) epoch 1)))
+  ;; Register a borrowed stream whose work can reach staging memory.
+  (def (stream-watch d) ((o (Outcome d)) (stream int)) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (if (or (not (cuda-p s)) (not (handle-p stream)) (member stream (streams s)))
+        (refuse o "ERR_INVALID_ARG" "invalid checkpoint stream")
+        (update o (Session-with-watched s (cons stream (Session-watched s)))))))
+  ;; Every live stream, in the order used for probes and drains.
+  (def- streams ((s Session)) -> (list int)
+    (cons (Session-stream s)
+      (if (> (Session-copy s) 0) (cons (Session-copy s) (Session-watched s)) (Session-watched s))))
+
+  ;; Slot index and generation are both nonzero in a live handle.
+  (def- tensor-handle-p ((h int)) -> bool (and (handle-p h) (> (/ h 32768) 0) (> (mod h 32768) 0)))
+  ;; Register or replace a live slot.
+  (def (tensor-put d) ((o (Outcome d)) (x Tensor)) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (if (not (tensor-handle-p (Tensor-handle x))) (refuse o "ERR_INVALID_ARG" "invalid tensor handle")
+        (update o (Session-with-tensors s (put (Session-tensors s) (Tensor-handle x) x))))))
+  ;; Forget a freed slot.
+  (def tensor-drop ((s Session) (h int)) -> Session (Session-with-tensors s (del (Session-tensors s) h)))
+  ;; A usable operand is live and unlocked, and its bytes are addressable.
+  (def tensor-live ((s Session) (h int)) -> (? Tensor)
+    (let ((x (if (> h 0) (get-or (Session-tensors s) h nil) nil)))
+      (cond
+        ((null x) nil)
+        ((or (Tensor-locked x) (< (Tensor-numel x) 0)) nil)
+        ((and (> (Tensor-bytes x) 0) (or (Tensor-cuda x) (not (= (Tensor-ptr x) 0)))
+              (not (f/span-p (Tensor-ptr x) (Tensor-bytes x)))) nil)
+        (t x))))
+  ;; Stamp a device use at the current epoch.
+  (def tensor-touch ((s Session) (x Tensor)) -> Session
+    (if (Tensor-cuda x)
+      (Session-with-tensors s (put (Session-tensors s) (Tensor-handle x) (Tensor-with-epoch x (Session-epoch s)))) s))
+
+  ;; Ownership comes first, then poison, then capture. No argument is parsed and no
+  ;; driver is called before all of them pass.
+  (def (gate d) ((o0 (Outcome d)) (owner int) (verb str)) -> (Outcome d)
+    (let* ((o (clean o0)) (s (Outcome-session o)))
+      (cond
+        ((not (= owner (Session-id s)))
+         (refuse o "ERR_INVALID_ARG" (cat verb " refused: the session belongs to another owner")))
+        ((Session-poisoned s)
+         (Outcome-with-rc (refuse o "ERR_SESSION_POISONED" (cat verb " refused: session is poisoned"))
+           (Session-poison-rc s)))
+        ((Session-closed s) (refuse o "ERR_INVALID_ARG" (cat verb " refused: session is closed")))
+        ((captured-p s) (refuse o "ERR_INVALID_ARG" (captured verb)))
+        (t o))))
+  ;; Either flag closes the CUDA boundary.
+  (def- captured-p ((s Session)) -> bool
+    (and (cuda-p s) (or (Session-capturing s) (Session-capture-stuck s))))
+  ;; The wire's capture refusal.
+  (def- captured ((verb str)) -> str (cat verb " is not allowed during CUDA Graph capture"))
+  ;; Check the session and the kind of a typed handle.
+  (def (claim d) ((o (Outcome d)) (r Ref) (kind sym) (verb str)) -> (Outcome d)
+    (then o (gate o (Ref-session-id r) verb)
+      (if (eq (Ref-kind r) kind) o (refuse o "ERR_INVALID_ARG" (cat verb " refused: wrong handle kind")))))
+
+  ;; Last check before the driver. It also covers state that changed within a request.
+  (def- (live d) ((o (Outcome d))) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (cond
+        ((Session-poisoned s)
+         (Outcome-with-rc (refuse o "ERR_SESSION_POISONED" "session is poisoned") (Session-poison-rc s)))
+        ((or (Session-closed s) (not (cuda-p s))) (refuse o "ERR_NO_CUDA" "session has no CUDA driver"))
+        ((captured-p s) (refuse o "ERR_INVALID_ARG" (captured "checkpoint work")))
+        (t o))))
+  ;; Fail a driver call and poison when required.
+  (def- (cuda-failed d) ((o (Outcome d)) (rc int) (fatal bool)) -> (Outcome d)
+    (let ((q (Outcome-with-rc o rc)))
+      (if fatal (refuse (update q (poison (Outcome-session q) rc)) "ERR_SESSION_POISONED" "") (refuse q "ERR_CUDA" ""))))
+  ;; Every operation needs its first operand, and copies and event calls need the second.
+  (def- operands-p ((op sym) (a int) (b int)) -> bool
+    (and (> a 0)
+         (or (> b 0)
+             (not (member op '(event-record stream-wait-event d2h-async d2h h2d-async h2d))))))
+  ;; Shared body of cu! and wait!.
+  (def- (call! d !e :where (CkptCuda d !e))
+    ((o (Outcome d)) (op sym) (a int) (b int) (c int) (n int) (strict bool)) -> (Outcome d) !e
+    (then o (if (operands-p op a b) (live o) (refuse o "ERR_INVALID_ARG" "null CUDA handle or pointer"))
+      (let* ((p (ckpt-cuda-call! (Outcome-driver o) op a b c n)) (r (cdr p)) (rc (CudaReply-rc r))
+             (q (Outcome-with-driver o (car p))))
+        (if (= rc 0) (value-of q (CudaReply-value r)) (cuda-failed q rc (or strict (sticky-p rc)))))))
+  ;; Issue one CUDA call. No later call happens after a sticky error.
+  (def (cu! d !e :where (CkptCuda d !e))
+    ((o (Outcome d)) (op sym) (a int) (b int) (c int) (n int)) -> (Outcome d) !e
+    (call! o op a b c n nil))
+  ;; A failed wait leaves queued work in an unknown state, so any error poisons.
+  (def (wait! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (op sym) (a int)) -> (Outcome d) !e
+    (then o (call! o op a 0 0 0 t) (update o (Session-with-inflight (Outcome-session o) nil))))
+  ;; Issue one host call. A nonzero rc is an ordinary failure.
+  (def (host! d !e :where (CkptHost d !e))
+    ((o (Outcome d)) (op sym) (a int) (b int) (c int) (s str) (u str)) -> (Outcome d) !e
+    (let* ((p (ckpt-host-call! (Outcome-driver o) op a b c s u)) (r (cdr p)) (rc (HostReply-rc r))
+           (q (Outcome-with-driver o (car p)))
+           (q (Outcome-with-data (Outcome-with-extra (value-of q (HostReply-value r)) (HostReply-extra r))
+                (HostReply-data r))))
+      (if (= rc 0) q (Outcome-with-rc (refuse q "ERR_IO" "") rc))))
+
+  ;; Ask the driver, because another owner may be capturing on a stream. A failed probe
+  ;; refuses the request, and a capture status is a capture.
+  (def- (idle-each! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (xs (list int)) (verb str)) -> (Outcome d) !e
+    (if (null xs) o
+      (let ((q (cu! o 'capture-state (car xs) 0 0 0)))
+        (cond
+          ((or (capture-status-p (Outcome-rc q)) (and (ok-p q) (not (= (Outcome-value q) 0))))
+           (refuse q "ERR_INVALID_ARG" (captured verb)))
+          ((ok-p q) (idle-each! q (cdr xs) verb))
+          (t (blame q "failed to query CUDA capture state"))))))
+  ;; Probe every live stream without changing any of them.
+  (def (idle! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (verb str)) -> (Outcome d) !e
+    (if (cuda-p (Outcome-session o)) (idle-each! o (streams (Outcome-session o)) verb) o))
+  ;; Synchronize streams one by one and stop at the first failure.
+  (def- (sync-each! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (xs (list int))) -> (Outcome d) !e
+    (if (null xs) o (then o (wait! o 'stream-sync (car xs)) (sync-each! o (cdr xs)))))
+  ;; Probe all streams, then wait for all of them. Required before any release.
+  (def (drain! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (verb str)) -> (Outcome d) !e
+    (if (cuda-p (Outcome-session o))
+      (then o (idle! o verb) (blame (sync-each! o (streams (Outcome-session o))) "stream sync failed")) o))
+  ;; After a failed copy, wait for the copies already queued. When that is impossible
+  ;; the staging memory stays reachable by the driver, so the session is poisoned.
+  (def (settle! d !e :where (CkptCuda d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (let ((s (Outcome-session o)))
+      (cond
+        ((or (ok-p o) (not (Session-inflight s)) (Session-poisoned s)) o)
+        ((capture-status-p (Outcome-rc o)) (update o (poison s (Outcome-rc o))))
+        (t (first-error o (wait! (clean o) 'stream-sync (Session-copy s)))))))
+
+  ;; A factory that succeeds with a null, out-of-range or aliased handle is broken.
+  (def- (create! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (op sym) (flags int)) -> (Outcome d) !e
+    (then o (cu! o op flags 0 0 0)
+      (let ((s (Outcome-session o)) (h (Outcome-value o)))
+        (if (and (handle-p h) (not (member h (streams s))) (not (= h (Session-ev-compute s)))
+                 (not (= h (Session-ev-copy s)))) o
+          (update (refuse o "ERR_CUDA" "") (poison s 0))))))
+  ;; Destroy the private events and copy stream. The caller drained every stream. A partial
+  ;; lane is not ready, so later work rebuilds it instead of using a null handle.
+  (def (drop-lane! d !e :where (CkptCuda d !e)) ((o0 (Outcome d))) -> (Outcome d) !e
+    (let* ((s (Session-with-ready (Outcome-session o0) nil)) (o (update o0 s)))
+      (cond
+        ((> (Session-ev-compute s) 0)
+         (then o (cu! o 'event-destroy (Session-ev-compute s) 0 0 0)
+           (drop-lane! (update o (Session-with-ev-compute (Outcome-session o) 0)))))
+        ((> (Session-ev-copy s) 0)
+         (then o (cu! o 'event-destroy (Session-ev-copy s) 0 0 0)
+           (drop-lane! (update o (Session-with-ev-copy (Outcome-session o) 0)))))
+        ((> (Session-copy s) 0)
+         (then o (cu! o 'stream-destroy (Session-copy s) 0 0 0)
+           (update o (Session-with-copy (Outcome-session o) 0))))
+        (t o))))
+  ;; Create the missing parts in order and record each one at once, so that teardown can
+  ;; release a partial lane and a later verb can finish it.
+  (def- (build-lane! d !e :where (CkptCuda d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (let* ((s (Outcome-session o)) (why "failed to create async checkpoint events"))
+      (cond
+        ((= (Session-copy s) 0)
+         (then o (blame (create! o 'stream-create 1) "failed to create async checkpoint copy stream")
+           (build-lane! (update o (Session-with-copy (Outcome-session o) (Outcome-value o))))))
+        ((= (Session-ev-compute s) 0)
+         (then o (blame (create! o 'event-create 2) why)
+           (build-lane! (update o (Session-with-ev-compute (Outcome-session o) (Outcome-value o))))))
+        ((= (Session-ev-copy s) 0)
+         (then o (blame (create! o 'event-create 2) why)
+           (build-lane! (update o (Session-with-ev-copy (Outcome-session o) (Outcome-value o))))))
+        (t (update o (Session-with-ready s t))))))
+  ;; The first checkpoint verb creates the nonblocking copy stream and its events.
+  (def (ready! d !e :where (CkptCuda d !e)) ((o (Outcome d)) (verb str)) -> (Outcome d) !e
+    (if (or (not (cuda-p (Outcome-session o))) (Session-ready (Outcome-session o))) o
+      (then o (idle! o verb) (build-lane! o))))
+
+  ;; Plain memory when CUDA cannot pin. The driver may still access it.
+  (def- (alloc-plain! d !e :where (CkptHost d !e)) ((o (Outcome d)) (n int)) -> (Outcome d) !e
+    (let ((q (host! o 'mem-alloc n 0 0 "" "")))
+      (if (and (ok-p q) (f/span-p (Outcome-value q) n)) (Outcome-with-extra q 0) (refuse q "ERR_OOM" ""))))
+  ;; No CUDA call may follow, so no fallback may lead to one.
+  (def (halted-p d) ((o (Outcome d))) -> bool
+    (or (Session-poisoned (Outcome-session o)) (capture-status-p (Outcome-rc o))))
+  ;; Allocate n > 0 bytes. value is the pointer, and extra is 1 for CUDA memory. An
+  ;; ordinary pinning failure falls back to plain memory.
+  (def (alloc-buf! d !e :where (CkptCuda d !e) (CkptHost d !e)) ((o (Outcome d)) (n int)) -> (Outcome d) !e
+    (let ((s (Outcome-session o)))
+      (if (not (and (cuda-p s) (Config-pinned (Session-config s)))) (alloc-plain! o n)
+        (let* ((q (cu! o 'host-alloc n 0 0 0)) (p (Outcome-value q)))
+          (cond
+            ((halted-p q) q)
+            ((or (not (ok-p q)) (= p 0)) (alloc-plain! (clean q) n))
+            ((f/span-p p n) (Outcome-with-extra q 1))
+            (t (update (refuse q "ERR_CUDA" "") (poison (Outcome-session q) 0))))))))
+  ;; Free drained memory. A failed free keeps the pointer on record and is not retried.
+  (def (free-buf! d !e :where (CkptCuda d !e) (CkptHost d !e)) ((o (Outcome d)) (b (? Buf))) -> (Outcome d) !e
+    (if (null b) o
+      (let ((q (if (Buf-cuda b) (cu! o 'host-free (Buf-ptr b) 0 0 0) (host! o 'mem-free (Buf-ptr b) 0 0 "" ""))))
+        (if (ok-p q) q
+          (let ((s (Outcome-session q)))
+            (blame (update q (Session-with-retained s (cons b (Session-retained s))))
+              "failed to free staging memory"))))))
+  ;; Free both snapshot buffers. The writer is idle and the caller drained every stream.
+  (def (free-staging! d !e :where (CkptCuda d !e) (CkptHost d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (let* ((s (Outcome-session o)) (b (Session-spare s))
+           (q (free-buf! (update o (Session-with-cap (Session-with-spare (Session-with-pinned s nil) nil) 0))
+                (Session-pinned s))))
+      (cond
+        ((ok-p q) (free-buf! q b))
+        ((Session-poisoned (Outcome-session q)) (update q (retain (Outcome-session q) b)))
+        (t (first-error q (free-buf! (clean q) b))))))
+  ;; Keep an unfreed buffer on record.
+  (def- retain ((s Session) (b (? Buf))) -> Session
+    (if (null b) s (Session-with-retained s (cons b (Session-retained s)))))
+  ;; The 64 MiB bounce buffer serves large saves and all device loads.
+  (def (ensure-bounce! d !e :where (CkptCuda d !e) (CkptHost d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (if (Session-bounce (Outcome-session o)) o
+      (then o (blame (alloc-buf! o 67108864) "failed to allocate bounce buffer")
+        (update o (Session-with-bounce (Outcome-session o)
+          (make-Buf (Outcome-value o) 67108864 (= (Outcome-extra o) 1)))))))
+  ;; A queued write still reads this snapshot buffer.
+  (def buf-busy-p ((b Buf) (jobs (list Job))) -> bool
+    (and (not (null jobs)) (or (= (Job-data (car jobs)) (Buf-ptr b)) (buf-busy-p b (cdr jobs)))))
+)
