@@ -420,11 +420,10 @@
       -> (res/Result ad/HeapLedger EngErr)
     (check-and-build-heap-ret hl0 head-snap unfl stq pp 0 extra-peak))
 
-  ;; Build exact HeapLedger when releasing charges (flush / checkpoint completion / abort; cannot fail).
-  (def- recompute-heap ((hl0 ad/HeapLedger) (head-snap DbSnap) (unfl (list PubUnflushed))
+  ;; Recalculate released charges; callers keep the live charge unless replacing the head snapshot.
+  (def- recompute-heap ((hl0 ad/HeapLedger) (live i64) (unfl (list PubUnflushed))
                         (stq (list StagedEntry)) (pp PendingPub)) -> ad/HeapLedger
-    (let* ((live (snap-heap-live head-snap))
-           (r1 (sum-unfl-retained unfl 0))
+    (let* ((r1 (sum-unfl-retained unfl 0))
            (r2 (if (fx< r1 0) 0 (sum-staged-retained stq r1)))
            (pch (pending-ckpt-heap pp)))
       (ad/make-heapledger (ad/heapledger-budget hl0) (ad/heapledger-gc-headroom hl0)
@@ -671,8 +670,8 @@
   (def eng-table-row-count ((eng Engine) (tid i64)) -> (res/Result i64 EngErr)
     (if (engine-poisoned eng)
       (res/Err (EngPoisoned))
-      (let ((tbls (dbsnap-tables (engine-pub-snap eng))))
-        (if (not (has tbls tid)) (res/Err (EngNotFound)) (res/Ok (tablesnap-row-count (get tbls tid)))))))
+      (let ((ts (get-or (dbsnap-tables (engine-pub-snap eng)) tid nil)))
+        (if (null ts) (res/Err (EngNotFound)) (res/Ok (tablesnap-row-count ts))))))
 
   ;; Validate one OpPut row via fast-validate-row-enc-bytes with fallback to validate-row-checked; returns unboxed (values crow enc-b).
   (def- validate-put-row ((mt val/MobileTable) (pki i64) (base i64) (row dbt/DbRow)) -> (values (? dbt/DbRow) i64)
@@ -689,26 +688,11 @@
                   ((res/Err _) (values nil 0))
                   ((res/Ok cr) (values cr (val/row-encoded-size mt cr))))))))))
 
-  ;; Resolve row from optional delta hit, tombstones, and RowSegView threading VerifiedCache (flat VblkResult, non-acyclic).
-  (def- run-lookup-seg ((hit (? dbt/DbRow)) (tm (map i64 bool)) (sv (? rsv/RowSegView)) (tid i64) (pk i64)
-                        (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result (pair (? dbt/DbRow) bool) EngErr))
-    (cond
-      ((fx< tid -1) (run-lookup-seg hit tm sv tid pk vc dirty))
-      ((not (null hit)) (vv/make-vblkresult vc dirty nil (res/Ok (cons hit t))))
-      ((or (null sv) (has tm pk)) (vv/make-vblkresult vc dirty nil (res/Ok (cons nil nil))))
-      (t (let* ((rg (rsv/row-seg-get-vcache sv tid pk vc))
-                (d1 (or dirty (vv/vblkresult-dirty rg))))
-           (match (vv/vblkresult-val rg)
-             ((res/Err e) (eng-vblk-err (vv/vblkresult-vcache rg) d1 (vv/vblkresult-corrupt-id rg) (map-codec-err e)))
-             ((res/Ok r) (vv/make-vblkresult (vv/vblkresult-vcache rg) d1 nil (res/Ok (cons r nil)))))))))
-
   ;; Finished single-table run returned from apply-tid-run so apply-ops-cached self-tail-recurses (O(1) Wasm32 stack).
   (struct TidRunOut (tbls (pair TableSnap (list (pair i64 i64)))) (tot-live i64) (ops (list cd/WriteOp)) (rep-acc i64)
     (idx i64) (pidxs (list i64)) (drops (list (pair i64 i64))))
   ;; Apply consecutive WriteOps for table mt in a chunk-direct in-place !vec register loop (base < 0 marks invalid schema).
   ;; The caller derives live-bytes from tot-live, so the loop leaves that field 0.
-  ;; Shared run-lookup-seg + single bottom tail call across OpPut and OpDel eliminates 6 invariant params & 2 backedges.
   (def- apply-tid-run ((mt val/MobileTable) (pki i64) (base i64) (delta (map i64 dbt/DbRow))
                        (chunks (map i64 (vec (? dbt/DbRow))))
                        (cur-cid i64) (cur-cv (!vec (? dbt/DbRow))) (cur-wi bool) (cur-lv i64) (cur-tch i64)
@@ -727,7 +711,8 @@
                (cid-chk (if (fx>= pk-chk 0) (fxshr pk-chk 6) -2))
                (need-sw (and (fx>= pk-chk 0) (not (fx= cid-chk cur-cid))
                              (if is-put (and (fx>= base 0) (dbt/db-i61-valid-p pk-chk))
-                               (and (has chunks cid-chk) (not (null (vec-ref (get chunks cid-chk) (fxand pk-chk 63)))))))))
+                               (let ((cv (get-or chunks cid-chk nil)))
+                                 (and (not (null cv)) (not (null (vec-ref cv (fxand pk-chk 63))))))))))
           (if need-sw
             (bind (df0 cf0 dcsf) (cd/flush-open-cid cur-cid cur-cv cur-wi cur-lv cur-tch delta chunks dirty-cs)
               (bind (nwi nlv) (cd/count-cid-live cid-chk df0 cf0)
@@ -747,12 +732,13 @@
                   (bind (old-r in-d lr-ok vc1 d1 lcid lerr)
                         (if (or (not (null hit)) (null sv) (has tm pk))
                           (values hit (not (null hit)) t vc dirty nil (EngBadArg))
-                          (let* ((lr (run-lookup-seg hit tm sv tid pk vc dirty))
+                          ;; A segment lookup never returns an overlay row; unpack its existing result directly.
+                          (let* ((lr (rsv/row-seg-get-vcache sv tid pk vc))
                                  (vca (vv/vblkresult-vcache lr))
-                                 (da (vv/vblkresult-dirty lr)))
+                                 (da (or dirty (vv/vblkresult-dirty lr))))
                             (match (vv/vblkresult-val lr)
-                              ((res/Err e) (values nil nil nil vca da (vv/vblkresult-corrupt-id lr) e))
-                              ((res/Ok opr) (values (car opr) (cdr opr) t vca da nil (EngBadArg))))))
+                              ((res/Err e) (values nil nil nil vca da (vv/vblkresult-corrupt-id lr) (map-codec-err e)))
+                              ((res/Ok r) (values r nil t vca da nil (EngBadArg))))))
                     (if (not lr-ok)
                       (eng-vblk-err vc1 d1 lcid lerr)
                       (let* ((ex (not (null old-r)))
@@ -1068,8 +1054,8 @@
                         (with-admission ss1 (ad/stage-published (engine-stage-state eng) ptx pby)
                           (let ((max-rec (max-ckpt-staged st2 (snap-ckpt-est-for-fmt psnap (engine-seg-format eng)))))
                             (with-admission sl2 (ad/ledger-advance-durable-frontier sl1 max-rec)
-                              (let ((hl2 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng) nil
-                                                         st2 (engine-pending-pub eng))))
+                              (let* ((hl (engine-heap-ledger eng))
+                                     (hl2 (recompute-heap hl (ad/heapledger-live-bytes hl) nil st2 (engine-pending-pub eng))))
                                 (res/Ok (eng-upd-run eng flsn plsn plsn (engine-next-lsn eng) psnap psnap
                                                      (engine-staged-head-snap eng) st2 nil lsz1 sl2 ss1 hl2
                                                      (engine-v2 eng))))))))))))))))))
@@ -1122,8 +1108,8 @@
                           (max-rec (max-ckpt-staged st1
                                      (max-ckpt-unfl unfl1 (snap-ckpt-est-for-fmt dsnap2 (engine-seg-format eng))))))
                      (with-admission sl1 (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) max-rec)
-                       (let ((hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng) unfl1 st1
-                                                  (engine-pending-pub eng))))
+                       (let* ((hl (engine-heap-ledger eng))
+                              (hl1 (recompute-heap hl (ad/heapledger-live-bytes hl) unfl1 st1 (engine-pending-pub eng))))
                          (res/Ok (eng-upd-run eng f-lsn new-pub-lsn dlsn2 (engine-next-lsn eng) new-pub-snap dsnap2
                                               (engine-staged-head-snap eng) st1 unfl1 (engine-log-sizes eng)
                                               sl1 ss2 hl1 (engine-v2 eng)))))))))))))))
@@ -1374,8 +1360,8 @@
          (if written (eng-err (EngInvalidState))
            (with-admission sl1 (ad/ledger-ckpt-step-done (engine-storage-ledger eng) sb)
              (let* ((pp1 (PubCkpt gen ts cid sn sb t cut cfp cver nlogs nsegs nlsz obs osb olb ret pin sfmt cseq csalt))
-                    (hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
-                                         (engine-pub-unflushed eng) (engine-staged eng) pp1)))
+                    (hl (engine-heap-ledger eng))
+                    (hl1 (recompute-heap hl (ad/heapledger-live-bytes hl) (engine-pub-unflushed eng) (engine-staged eng) pp1)))
                (res/Ok (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng) pp1 sl1 hl1))))))
         (_ (eng-err (EngInvalidState))))))
 
@@ -1385,8 +1371,8 @@
       (match (engine-pending-pub eng)
         ((PubCkpt _ _ _ sn _ written _ _ _ _ _ _ _ _ _ _ _ _ cseq _)
          (with-admission sl1 (ad/ledger-abandon-ckpt (engine-storage-ledger eng))
-           (let* ((hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
-                                       (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
+           (let* ((hl (engine-heap-ledger eng))
+                  (hl1 (recompute-heap hl (ad/heapledger-live-bytes hl) (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
                   (eng1 (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng)
                                       (PubNone) sl1 hl1))
                   (obs0 (if (fx> cseq 0) (list (sl/dbm-cat3 "log-" (cd/u60-to-dec cseq) ".adml")) nil))
@@ -1445,7 +1431,7 @@
         (with-ok mr (eng-on-manifest-published eng gen)
           (let ((eng0 (manifestpubresult-engine mr)) (obs0 (manifestpubresult-obsolete-files mr)))
             (if (not (null rebased))
-              (let* ((hl1 (recompute-heap (engine-heap-ledger eng0) rebased nil nil (PubNone)))
+              (let* ((hl1 (recompute-heap (engine-heap-ledger eng0) (snap-heap-live rebased) nil nil (PubNone)))
                      (eng1 (eng-upd-lay eng0 (engine-rebuild-fence-lsn eng0) (engine-cut-lsn eng0)
                                         (engine-cut-schema-fp eng0) (engine-cut-schema-version eng0)
                                         (engine-manifest-gen eng0) (engine-selected-slot eng0)
@@ -1480,8 +1466,8 @@
                             (asalt (if (fx> cseq 0) csalt (engine-active-log-salt eng)))
                             (nlsz1 (if (fx> cseq 0) nlsz (put nlsz aseq (get-or (engine-log-sizes eng) aseq 0))))
                             (next-flsn (if (fx>= cut (engine-rebuild-fence-lsn eng)) 0 (engine-rebuild-fence-lsn eng)))
-                            (hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
-                                                 (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
+                            (hl (engine-heap-ledger eng))
+                            (hl1 (recompute-heap hl (ad/heapledger-live-bytes hl) (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
                             (new-vers (sg/seg-vers-update-for-segs nsegs (engine-listed-seg-vers eng) sn sfmt))
                             (v2n (vv/eng-v2-with-manifest-vers (engine-v2 eng) new-vers))
                             (eng1 (eng-upd-lay eng next-flsn cut cfp cver pgen ts (engine-last-ckpt-id eng)
