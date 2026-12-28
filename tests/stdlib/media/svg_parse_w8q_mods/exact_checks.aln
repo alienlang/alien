@@ -1,0 +1,101 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/exact_checks.aln --
+;;; O(1)-stack stress, signed-zero bits and the decimal window.
+
+(module svg_parse_w8q_mods.exact_checks
+  (export run-o1-stack-stress verify-signed-zero-bits verify-decimal-window)
+  (import svg_parse :as sp)
+  (import raster_math :as rm)
+  (import raster_path :as rp)
+  (import result :as res)
+  (import svg_parse_w8q_mods.serialize :only (assert-eq rep-str))
+
+  ;; O(1)-stack Wasm32 compact/no-tail-call stress tests: 64 KiB whitespace, 4096 path segments, 2048 points.
+  (def run-o1-stack-stress () -> i64
+    (let* ((ws64 (cat (rep-str (cat " \t\n\r" (bytes-byte 12) "   ") 4096)
+                      "svg-ok"
+                      (rep-str (cat "   " (bytes-byte 12) "\r\n\t ") 4096)))
+           (tr (sp/trim-ws ws64))
+           (sc (sp/skip-ws-comma ws64 0 (len ws64)))
+           (_1 (assert-eq (equal tr "svg-ok") "64KiB trim-ws O(1) stack"))
+           (_2 (assert-eq (fx= sc 32768) "64KiB skip-ws-comma O(1) stack"))
+           (pbig (cat "M 0 0 " (rep-str "l 1 1 " 4095)))
+           (pr (sp/svg-parse-path-d pbig 5000))
+           (_3 (match pr
+                 ((res/Ok p) (assert-eq (fx= (rp/path-count p) 4096) "4096-seg path O(1) stack"))
+                 ((res/Err e) (assert-eq nil (cat "4096-seg path err: " e)))))
+           (ptsbig (rep-str "1.5,2.5 " 2048))
+           (pts (sp/svg-parse-points ptsbig 2048))
+           (nums (sp/svg-parse-number-list ptsbig 4096))
+           (_4 (assert-eq (fx= (length pts) 2048) "2048-pt svg-parse-points O(1) stack"))
+           (_5 (assert-eq (fx= (length nums) 4096) "4096-num svg-parse-number-list O(1) stack")))
+      0))
+
+  ;; True iff f64 x and y have identical 64-bit IEEE-754 bit patterns (distinguishes +0.0 from -0.0).
+  (def- f64-bits-eq? ((x f64) (y f64)) -> bool
+    (u64= (f64->bits x) (f64->bits y)))
+
+  ;; Extracts the first PMove/PLine x coordinate from svg-parse-path-d (returns 1.0 on unexpected parse result).
+  (def- first-cmd-x ((d str)) -> f64
+    (match (sp/svg-parse-path-d d 10)
+      ((res/Ok p)
+       (let ((cs (rp/path-cmds p)))
+         (if (null cs) 1.0
+           (match (car cs)
+             ((rp/PMove x _y) x)
+             ((rp/PLine x _y) x)
+             (_ 1.0)))))
+      ((res/Err _e) 1.0)))
+
+  ;; Verifies exact IEEE-754 signed-zero parity: path-d 1..3-digit -0..-000 -> +0.0; -0000/-0.0/-0e0 and non-path -> -0.0.
+  (def verify-signed-zero-bits () -> i64
+    (let* ((_1 (assert-eq (f64-bits-eq? (first-cmd-x "M -0 1") 0.0) "path-d -0 -> +0.0"))
+           (_2 (assert-eq (f64-bits-eq? (first-cmd-x "M -00 1") 0.0) "path-d -00 -> +0.0"))
+           (_3 (assert-eq (f64-bits-eq? (first-cmd-x "M -000 1") 0.0) "path-d -000 -> +0.0"))
+           (_4 (assert-eq (f64-bits-eq? (first-cmd-x "M -0000 1") -0.0) "path-d -0000 -> -0.0"))
+           (_5 (assert-eq (f64-bits-eq? (first-cmd-x "M -0.0 1") -0.0) "path-d -0.0 -> -0.0"))
+           (_6 (assert-eq (f64-bits-eq? (first-cmd-x "M -0e0 1") -0.0) "path-d -0e0 -> -0.0"))
+           (_7 (assert-eq (f64-bits-eq? (first-cmd-x "M -0. 1") -0.0) "path-d -0. -> -0.0"))
+           (_8 (assert-eq (f64-bits-eq? (first-cmd-x "M -.0 1") -0.0) "path-d -.0 -> -0.0"))
+           (_9 (assert-eq (f64-bits-eq? (first-cmd-x "H -0e") -0.0) "path-d H -0e -> -0.0"))
+           (_10 (assert-eq (f64-bits-eq? (sp/svg-parse-length "-0" 100.0 1.0) -0.0) "length -0 -> -0.0"))
+           (_11 (assert-eq (f64-bits-eq? (sp/svg-parse-f64-default "-0" 1.0) -0.0) "f64-default -0 -> -0.0"))
+           (nl (sp/svg-parse-number-list "-0 -00 -000" 10))
+           (_12 (assert-eq (and (not (null nl)) (f64-bits-eq? (car nl) -0.0)) "numlist -0 -> -0.0"))
+           (pts (sp/svg-parse-points "-0 -00" 10))
+           (_13 (assert-eq (and (not (null pts)) (f64-bits-eq? (car (car pts)) -0.0) (f64-bits-eq? (cdr (car pts)) -0.0))
+                           "points -0 -00 -> -0.0"))
+           (xm (sp/svg-parse-transform "matrix(-0, -0, -0, -0, -0, -0)"))
+           (_14 (assert-eq (and (f64-bits-eq? (rm/matrix-a xm) -0.0) (f64-bits-eq? (rm/matrix-b xm) -0.0)
+                                (f64-bits-eq? (rm/matrix-c xm) -0.0) (f64-bits-eq? (rm/matrix-d xm) -0.0))
+                           "transform matrix -0 -> -0.0")))
+      0))
+
+  ;; True iff svg-parse-length of raw (reference 200, default -9) and its leading-sign twin are bit-exactly v and -v.
+  (def- len-is? ((raw str) (v f64)) -> bool
+    (and (f64-bits-eq? (sp/svg-parse-length raw 200.0 -9.0) v)
+         (f64-bits-eq? (sp/svg-parse-length (cat " -" raw " ") 200.0 -9.0) (f64* -1.0 v))))
+
+  ;; Verifies exponent fallbacks, 'e'-initial units and the exact 14..17-digit decimal window boundary.
+  (def verify-decimal-window () -> i64
+    (let* ((_1 (assert-eq (and (len-is? "1e2" 100.0) (len-is? "1.5E-3" 0.0015) (len-is? ".5e+1" 5.0) (len-is? "5.e1" 50.0))
+                          "exponents"))
+           (_2 (assert-eq (and (len-is? "1em" 16.0) (len-is? "12.5em" 200.0) (len-is? "3EX" 24.0) (len-is? "1e1em" 160.0))
+                          "em/ex units after digits and exponents"))
+           (_3 (assert-eq (and (len-is? "12345678901234" 12345678901234.0) (len-is? "123456789012345" 123456789012345.0)
+                               (len-is? "1234567890123456" 1234567890123456.0) (len-is? "12345678901234567" 12345678901234567.0))
+                          "14..17-digit integers"))
+           (_4 (assert-eq (and (len-is? "1.2345678901234" 1.2345678901234) (len-is? "1.23456789012345" 1.23456789012345)
+                               (len-is? ".1234567890123456" 0.1234567890123456) (len-is? "0000000000000001.5" 1.5)
+                               (len-is? "123456789012345px" 123456789012345.0) (len-is? "1234567890123456em" 19753086241975296.0))
+                          "14..17-digit fractions, leading zeros and units"))
+           (_5 (assert-eq (and (f64-bits-eq? (sp/svg-parse-length "1e" 200.0 -9.0) -9.0)
+                               (f64-bits-eq? (sp/svg-parse-length "e5" 200.0 -9.0) -9.0)
+                               (f64-bits-eq? (sp/svg-parse-length "-." 200.0 -9.0) -9.0)
+                               (f64-bits-eq? (sp/svg-parse-length "+" 200.0 -9.0) -9.0)
+                               (f64-bits-eq? (sp/svg-parse-length "1e999" 200.0 -9.0) -9.0)) "invalid tokens"))
+           (_6 (assert-eq (and (len-is? "1.2345e-05" 0.000012345) (len-is? "3.876e-12" 0.000000000003876)
+                               (len-is? "125.5e+002" 12550.0) (len-is? "1.5e12" 1500000000000.0)
+                               (len-is? "2e-0013" 0.0000000000002) (len-is? "6597343.13044697e2" 659734313.044697))
+                          "2..4-digit exponents and the exact fold cap"))
+           (nl (sp/svg-parse-number-list "1e1-2.5E1,.5.25 12345678901234567 7" 9)))
+      (assert-eq (equal nl (list 10.0 -25.0 0.5 0.25 12345678901234567.0 7.0)) "mixed fast and fallback list"))))

@@ -1,0 +1,123 @@
+;;; tests/stdlib/media/bmp_checked_mods/rle_errors.aln --
+;;; BMP errors -7 to -12 and the full RLE8 and RLE4 stream suite.
+
+(module bmp_checked_mods.rle_errors
+  (export test-errors-7-to-12-and-rle)
+  (import bmp_checked :as bmp)
+  (import bmp_checked_mods.fixtures :only (u8-eq? copy-bytes make-win-bmp make-rle-bmp-imgsz make-rle-bmp
+                                           val-def make-rgb-pattern))
+
+  ;; ==========================================================================
+  ;; 2. Errors -7..-12 & Full RLE8 / RLE4 Anti-CVE Stream Suite
+  ;; ==========================================================================
+
+  (def test-errors-7-to-12-and-rle () -> bool
+    (let* (;; -7: bomb caps + 61-bit overflow guard
+           (ok-4x4 (make-win-bmp 40 4 4 1 24 0 48 0 54 102))
+           (ovf-hdr (make-win-bmp 40 2147483647 2147483647 1 32 0 0 0 54 70))
+           ;; -8: truncated uncompressed pixel array (need 48B, have 47B)
+           (trunc-pix (make-win-bmp 40 4 4 1 24 0 0 0 54 101))
+           ;; -9: valid & adversarial RLE8 / RLE4 command streams
+           ;; Valid RLE8 (8x4): encoded run(3), abs(3, 3B+1pad), run(2), EOL, delta(2,1), abs(4, 4B), EOB
+           (rle8-ok (make-rle-bmp 8 4 1 (list 3 1 0 3 0 1 0 0 2 1 0 0 0 2 2 1 0 4 0 1 0 1 0 1)))
+           ;; Valid RLE4 (8x4, clr_used=2 -> nibbles in 0..1): run(3), abs(5, 3B+1pad), EOL, delta(1,1), abs(3, 2B), EOL, abs(6, 3B+1pad), EOB
+           (rle4-ok (make-rle-bmp 8 4 2 (list 3 16 0 5 1 16 1 0 0 0 0 2 1 1 0 3 1 16 0 0 0 6 1 16 17 0 0 1)))
+           ;; Valid RLE8 ending with EOL on final row (y reaches h) followed immediately by EOB
+           (rle8-eol-eob (make-rle-bmp 2 1 1 (list 2 0 0 0 0 1)))
+           ;; RLE8/RLE4 biSizeImage bounds: EOB after bfOffBits + biSizeImage -> -9 vs inside -> accepted
+           (rle8-imgsz-after-eob (make-rle-bmp-imgsz 4 2 1 2 (list 2 1 0 1)))
+           (rle8-imgsz-in-eob (make-rle-bmp-imgsz 4 2 1 4 (list 2 1 0 1 9 9)))
+           (rle4-imgsz-after-eob (make-rle-bmp-imgsz 4 2 2 2 (list 2 16 0 1)))
+           (rle4-imgsz-in-eob (make-rle-bmp-imgsz 4 2 2 4 (list 2 16 0 1 9 9)))
+           (rle8-imgsz-over-bfsz (make-rle-bmp-imgsz 4 2 1 5 (list 2 1 0 1)))
+           ;; RLE8/RLE4 palette index bounds (clr_used = 2 -> valid indices 0..1)
+           (rle8-pal-run-oob (make-rle-bmp 4 2 1 (list 2 2 0 1)))
+           (rle8-pal-abs-oob (make-rle-bmp 4 2 1 (list 0 3 0 1 2 0 0 1)))
+           (rle8-pal-abs-k4-oob (make-rle-bmp 8 2 1 (list 0 5 0 1 0 1 2 0 0 1)))
+           (rle4-pal-run-hi-oob (make-rle-bmp 4 2 2 (list 1 32 0 1)))
+           (rle4-pal-run-lo-oob (make-rle-bmp 4 2 2 (list 2 2 0 1)))
+           (rle4-pal-run-cnt1-lo-ignored (make-rle-bmp 4 2 2 (list 1 31 0 1)))
+           (rle4-pal-abs-oob (make-rle-bmp 4 2 2 (list 0 3 1 32 0 1)))
+           (rle4-pal-abs-k4-hi-oob (make-rle-bmp 8 2 2 (list 0 6 17 17 32 0 0 1)))
+           (rle4-pal-abs-k5-lo-oob (make-rle-bmp 8 2 2 (list 0 6 17 17 18 0 0 1)))
+           ;; Invalid RLE8/RLE4 cases -> -9
+           (rle8-run-oob (make-rle-bmp 4 2 1 (list 5 1 0 1)))
+           (rle8-eol-oob (make-rle-bmp 2 1 1 (list 0 0 0 0 0 1)))
+           (rle8-delta-trunc (make-rle-bmp 4 4 1 (list 0 2 1)))
+           (rle8-delta-oob-x (make-rle-bmp 4 4 1 (list 2 0 0 2 2 0 0 1)))
+           (rle8-delta-oob-y (make-rle-bmp 4 4 1 (list 0 2 0 4 0 1)))
+           (rle8-abs-trunc (make-rle-bmp 8 2 1 (list 0 3 1 2 3)))
+           (rle8-abs-oob (make-rle-bmp 4 2 1 (list 2 0 0 3 1 2 3 0 0 1)))
+           (rle4-abs-trunc (make-rle-bmp 8 2 2 (list 0 5 1 2 3)))
+           (rle4-abs-oob (make-rle-bmp 4 2 2 (list 2 0 0 3 1 2 0 1)))
+           (rle8-no-eob (make-rle-bmp 4 2 1 (list 4 1 0 0)))
+           (rle8-empty (make-rle-bmp 4 2 1 nil))
+           (rle8-tail1 (make-rle-bmp 4 2 1 (list 0)))
+           ;; -10: biSizeImage desync (> avail or uncompressed >0 && < pixel_bytes)
+           (imgsz-over (make-win-bmp 40 2 2 1 24 0 17 0 54 70))
+           (imgsz-under (make-win-bmp 40 2 2 1 24 0 15 0 54 70))
+           ;; -12: trailing bytes + two chained BMPs
+           (trail (copy-bytes (u8-vec-make 107 99) 0 ok-4x4 0 102))
+           ((chain0 !u8-vec) (copy-bytes (u8-vec-make 204 0) 0 ok-4x4 0 102))
+           (chain (copy-bytes chain0 102 ok-4x4 0 102))
+           ;; -11: encoder dst too small leaves 0xAA-filled buffer untouched
+           (rgb2x2 (make-rgb-pattern 2 2))
+           (small-dst (bmp/bmp-encode-rgb24-into 2 2 rgb2x2 0 (u8-vec-make 69 170) 0))
+           (off-dst (bmp/bmp-encode-rgb24-into 2 2 rgb2x2 0 (u8-vec-make 76 170) 7)))
+      (and
+        ;; -7 bomb caps & exact boundaries + 61-bit overflow guard
+        (fx= (bmp/bmp-validate ok-4x4 0 102 0 4 16 64) 102)
+        (fx= (bmp/bmp-validate ok-4x4 0 102 0 4 15 64) -7)
+        (fx= (bmp/bmp-validate ok-4x4 0 102 0 4 16 63) -7)
+        (fx= (bmp/bmp-validate ovf-hdr 0 70 0 2147483647 1152921504606846975 1152921504606846975) -7)
+        ;; -8 truncated uncompressed pixel array
+        (fx= (val-def trunc-pix 0) -8)
+        ;; -9 RLE8 & RLE4 valid vs adversarial streams
+        (fx= (val-def rle8-ok 0) (u8-vec-len rle8-ok))
+        (fx= (val-def rle4-ok 0) (u8-vec-len rle4-ok))
+        (fx= (val-def rle8-eol-eob 0) (u8-vec-len rle8-eol-eob))
+        (fx= (val-def rle8-imgsz-after-eob 0) -9)
+        (fx= (val-def rle8-imgsz-in-eob 0) (u8-vec-len rle8-imgsz-in-eob))
+        (fx= (val-def rle4-imgsz-after-eob 0) -9)
+        (fx= (val-def rle4-imgsz-in-eob 0) (u8-vec-len rle4-imgsz-in-eob))
+        (fx= (val-def rle8-imgsz-over-bfsz 0) -10)
+        (fx= (val-def rle8-pal-run-oob 0) -9)
+        (fx= (val-def rle8-pal-abs-oob 0) -9)
+        (fx= (val-def rle8-pal-abs-k4-oob 0) -9)
+        (fx= (val-def rle4-pal-run-hi-oob 0) -9)
+        (fx= (val-def rle4-pal-run-lo-oob 0) -9)
+        (fx= (val-def rle4-pal-run-cnt1-lo-ignored 0) (u8-vec-len rle4-pal-run-cnt1-lo-ignored))
+        (fx= (val-def rle4-pal-abs-oob 0) -9)
+        (fx= (val-def rle4-pal-abs-k4-hi-oob 0) -9)
+        (fx= (val-def rle4-pal-abs-k5-lo-oob 0) -9)
+        (fx= (val-def rle8-run-oob 0) -9)
+        (fx= (val-def rle8-eol-oob 0) -9)
+        (fx= (val-def rle8-delta-trunc 0) -9)
+        (fx= (val-def rle8-delta-oob-x 0) -9)
+        (fx= (val-def rle8-delta-oob-y 0) -9)
+        (fx= (val-def rle8-abs-trunc 0) -9)
+        (fx= (val-def rle8-abs-oob 0) -9)
+        (fx= (val-def rle4-abs-trunc 0) -9)
+        (fx= (val-def rle4-abs-oob 0) -9)
+        (fx= (val-def rle8-no-eob 0) -9)
+        (fx= (val-def rle8-empty 0) -9)
+        (fx= (val-def rle8-tail1 0) -9)
+        ;; -10 biSizeImage desync
+        (fx= (val-def imgsz-over 0) -10)
+        (fx= (val-def imgsz-under 0) -10)
+        ;; -11 encoder dst too small + dst untouched
+        (fx= (bmp/bmp-encode-rgb24-size 2 2) 70)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 0 69 0) -11)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 0 76 7) -11)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 0 77 7) 70)
+        (fx= (bmp/bmp-encode-rgb24-check 0 2 rgb2x2 0 70 0) -1)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 1 70 0) -1)
+        (u8-eq? small-dst (u8-vec-make 69 170))
+        (u8-eq? off-dst (u8-vec-make 76 170))
+        ;; -12 trailing bytes rejected without flag=1, accepted + chained with flag=1
+        (fx= (val-def trail 0) -12)
+        (fx= (val-def trail 1) 102)
+        (fx= (bmp/bmp-validate chain 0 204 1 16 256 1024) 102)
+        (fx= (bmp/bmp-validate chain 102 204 0 16 256 1024) 204)
+        (bmp/bmp-valid? ok-4x4 0 102 0 16 256 1024)
+        (not (bmp/bmp-valid? trail 0 107 0 16 256 1024))))))

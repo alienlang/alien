@@ -1,0 +1,183 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/value_sweeps.aln -- Color, length, transform, point, path and style sweeps.
+
+(module svg_parse_w8q_mods.value_sweeps
+  (export all-named-colors sweep-named-colors sweep-color-corpus color-corpus sweep-lengths length-corpus
+          sweep-transforms transform-corpus sweep-points-lists sweep-paths path-corpus sweep-styles)
+  (import svg_parse :as sp)
+  (import svg_parse_w8q_mods.serialize :only (sb-finish rep-str push-f64 push-paint push-mat push-f64-list
+                                              push-pts push-path-res push-style-probes))
+
+  ;; All 148 standard CSS3/SVG 1.1 named colors in canonical alphabetical order.
+  (def all-named-colors () -> (list str)
+    (list "aliceblue" "antiquewhite" "aqua" "aquamarine" "azure" "beige" "bisque" "black" "blanchedalmond"
+          "blue" "blueviolet" "brown" "burlywood" "cadetblue" "chartreuse" "chocolate" "coral" "cornflowerblue"
+          "cornsilk" "crimson" "cyan" "darkblue" "darkcyan" "darkgoldenrod" "darkgray" "darkgreen" "darkgrey"
+          "darkkhaki" "darkmagenta" "darkolivegreen" "darkorange" "darkorchid" "darkred" "darksalmon"
+          "darkseagreen" "darkslateblue" "darkslategray" "darkslategrey" "darkturquoise" "darkviolet" "deeppink"
+          "deepskyblue" "dimgray" "dimgrey" "dodgerblue" "firebrick" "floralwhite" "forestgreen" "fuchsia"
+          "gainsboro" "ghostwhite" "gold" "goldenrod" "gray" "green" "greenyellow" "grey" "honeydew" "hotpink"
+          "indianred" "indigo" "ivory" "khaki" "lavender" "lavenderblush" "lawngreen" "lemonchiffon" "lightblue"
+          "lightcoral" "lightcyan" "lightgoldenrodyellow" "lightgray" "lightgreen" "lightgrey" "lightpink"
+          "lightsalmon" "lightseagreen" "lightskyblue" "lightslategray" "lightslategrey" "lightsteelblue"
+          "lightyellow" "lime" "limegreen" "linen" "magenta" "maroon" "mediumaquamarine" "mediumblue"
+          "mediumorchid" "mediumpurple" "mediumseagreen" "mediumslateblue" "mediumspringgreen" "mediumturquoise"
+          "mediumvioletred" "midnightblue" "mintcream" "mistyrose" "moccasin" "navajowhite" "navy" "oldlace"
+          "olive" "olivedrab" "orange" "orangered" "orchid" "palegoldenrod" "palegreen" "paleturquoise"
+          "palevioletred" "papayawhip" "peachpuff" "peru" "pink" "plum" "powderblue" "purple" "rebeccapurple"
+          "red" "rosybrown" "royalblue" "saddlebrown" "salmon" "sandybrown" "seagreen" "seashell" "sienna"
+          "silver" "skyblue" "slateblue" "slategray" "slategrey" "snow" "springgreen" "steelblue" "tan" "teal"
+          "thistle" "tomato" "turquoise" "violet" "wheat" "white" "whitesmoke" "yellow" "yellowgreen"))
+
+  ;; Uppercases ASCII letters of s for mixed/uppercase color parity checks.
+  (def- ascii-upcase ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (ascii-upcase s (fx+ i 1) (strbuf-push-byte! out (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b))))))
+
+  ;; Tests all 148 named colors in lowercase, uppercase, and whitespace-padded mixed case.
+  (def sweep-named-colors ((xs (list str)) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let* ((nm (car xs))
+             (up (ascii-upcase nm 0 (strbuf-new (len nm))))
+             (pad (cat " \t" (sub up 0 1) (sub nm 1 (len nm)) "\r\n "))
+             ((o1 !strbuf) (push-paint (push-paint (push-paint (strbuf-push-str! out "NC:")
+                                                               (sp/svg-parse-color nm))
+                                                   (sp/svg-parse-color up))
+                                       (sp/svg-parse-color pad))))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-named-colors (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 3))
+          (sweep-named-colors (cdr xs) o1 chunks (fx+ cnt 3))))))
+
+  ;; Runs color corpus covering hex, rgb/rgba, url, keywords, near-misses, and hostile edge cases.
+  (def sweep-color-corpus ((xs (list str)) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let (((o1 !strbuf) (push-paint (strbuf-push-str! out "CL:") (sp/svg-parse-color (car xs)))))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-color-corpus (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+          (sweep-color-corpus (cdr xs) o1 chunks (fx+ cnt 1))))))
+
+  ;; Curated color test inputs including hex, rgb/rgba, CSS4 slash alpha, url(), keywords, and hostile rejects.
+  (def color-corpus () -> (list str)
+    (list "" "   " "#" "#12" "#123" "#1234" "#12345" "#123456" "#1234567" "#12345678" "#123456789"
+          "#f0A" "#F0a8" "#00ff7F" "#112233cc" "#12g" "#12345g" "#1234567g" "none" "NONE" "NoNe" "none "
+          "transparent" "TRANSPARENT" "TransParent" "currentcolor" "currentColor" "CURRENTCOLOR"
+          "url(#g1)" "URL(#g1)" "url( '#grad-2' )" "url( \" #grad3 \" )" "url()" "url(#)" "url(nohash)"
+          "rgb(0,0,0)" "rgb(255, 128, 64)" "RGB(300, -10, 127.6)" "rgb(50%, 25%, 100%)" "rgb(100% 50% 0% / 50%)"
+          "rgba(16, 185, 129, 0.75)" "RGBA(16, 185, 129, 50%)" "rgb(255,0,0,0.5 )" "rgb(255,0,0) junk"
+          "rgb(255,0,0,)" "rgb(255,0,0,1,2)" "rgb(255,0,0) )" "rgb(1e500,0,0)" "rgba(1,2,3)"
+          "red=ff0000;blue" "yellowgreen=9acd32;" "YellowGreen=9ACD32;" "e" "j" "q" "u" "x" "z"
+          "re" "redx" "lightgoldenrodyellowx" "notacolor" "@ed" "[ed"
+          (cat (bytes-byte 8) "rl(#a)") (cat (bytes-byte 8) "gb(1,2,3)")
+          (cat "url" (bytes-byte 8) "#a)") (cat "rgb" (bytes-byte 8) "1,2,3)")
+          (cat "rgba" (bytes-byte 8) "1,2,3,1)")))
+
+  ;; Sweeps svg-parse-length and svg-parse-f64-default across units, decimals, 14/15-digit boundaries, and errors.
+  (def sweep-lengths ((xs (list str)) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let* ((s (car xs))
+             (v1 (sp/svg-parse-length s 200.0 -9.5))
+             (v2 (sp/svg-parse-f64-default s -9.5))
+             ((o1 !strbuf) (push-f64 (push-f64 (strbuf-push-str! out "LN:") v1) v2)))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-lengths (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 2))
+          (sweep-lengths (cdr xs) o1 chunks (fx+ cnt 2))))))
+
+  ;; Curated length and decimal number cases covering every unit, 0-ULP boundary, exponent, and reject path.
+  (def length-corpus () -> (list str)
+    (list "" "  " "0" "-0" "+0" "-0.0" ".5" "-.25" "+.125" "5." "5.px" "10" "10px" "10PX" "10pt" "10PT"
+          "10pc" "1in" "2.5cm" "12mm" "2.5em" "3.0EX" "50%" " 128.5px " "10em" "10e2" "1.5e-3" "-2.5E+2"
+          "12345678901234" "123456789012345" "1.2345678901234" "1.23456789012345" "0.00000000000001"
+          "0.000000000000001" "99999999999999" "1e308in" "1e309" "10unknown" "10 px" "10px junk"
+          "10% extra" "10zz" "." "-" "+" "+." "-." "1.2.3" "abc" "10e" "10e+" "10e-"))
+
+  ;; Sweeps svg-parse-transform across all 6 functions, mixed case, edge counts, overflows, and caps.
+  (def sweep-transforms ((xs (list str)) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let (((o1 !strbuf) (push-mat (strbuf-push-str! out "XF:") (sp/svg-parse-transform (car xs)))))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-transforms (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+          (sweep-transforms (cdr xs) o1 chunks (fx+ cnt 1))))))
+
+  ;; Curated transform inputs.
+  (def transform-corpus () -> (list str)
+    (list "" "  " "translate(10)" "translate(10, 20)" "TRANSLATE(12.5 -34.25)" "translate(1,2,3)" "translate()"
+          "scale(2)" "scale(2, -3.5)" "SCALE(0.5)" "scale()" "rotate(45)" "rotate(45, 100, 100)" "rotate(45, 100)"
+          "ROTATE(-30 10 20)" "skewX(15)" "skewx(-12.5)" "skewY(20)" "SKEWY(5.25)" "skewX(bad)"
+          "matrix(1, 0, 0, 1, 10, 20)" "MATRIX(1 0.25 -0.25 1 48.5 -12.75)" "matrix(1, 2, 3)" "unknown(1,2)"
+          "translate(10,20) scale(2) rotate(30, 5, 5)" "scale(1e200) scale(1e200)" "translate(1,2"
+          "translate(-0, -00)" "matrix(-0, -0, -0, -0, -0, -0)"
+          (rep-str "translate(1, 0) " 70)))
+
+  ;; Sweeps svg-parse-points and svg-parse-number-list across caps, odd counts, delimiters, signed zeros, and hostile inputs.
+  (def sweep-points-lists ((out !strbuf) (cnt i64)) -> (values str i64)
+    (let* ((s1 "10.5,20.25 30.75,40.5 50.0,60.25 -70.5,80.75")
+           (s2 "1 2 3 4 5")
+           (s3 "  , 1.5 , -2.5 \t 3e1 \n .5 ")
+           (s4 "bad 1 2")
+           (s5 "-0 -00 -000 -0000 -0.0 -0e0")
+           ((o1 !strbuf) (push-pts (strbuf-push-str! out "PT:") (sp/svg-parse-points s1 100)))
+           ((o2 !strbuf) (push-pts (strbuf-push-str! o1 "PT:") (sp/svg-parse-points s2 100)))
+           ((o3 !strbuf) (push-pts (strbuf-push-str! o2 "PT:") (sp/svg-parse-points s1 2)))
+           ((o4 !strbuf) (push-pts (strbuf-push-str! o3 "PT:") (sp/svg-parse-points s1 0)))
+           ((o5 !strbuf) (push-pts (strbuf-push-str! o4 "PT:") (sp/svg-parse-points s1 -5)))
+           ((o6 !strbuf) (push-pts (strbuf-push-str! o5 "PT:") (sp/svg-parse-points s2 576460752303423488)))
+           ((o7 !strbuf) (push-pts (strbuf-push-str! o6 "PT:") (sp/svg-parse-points s5 10)))
+           ((o8 !strbuf) (push-f64-list (strbuf-push-str! o7 "NL:") (sp/svg-parse-number-list s1 100)))
+           ((o9 !strbuf) (push-f64-list (strbuf-push-str! o8 "NL:") (sp/svg-parse-number-list s3 100)))
+           ((o10 !strbuf) (push-f64-list (strbuf-push-str! o9 "NL:") (sp/svg-parse-number-list s3 2)))
+           ((o11 !strbuf) (push-f64-list (strbuf-push-str! o10 "NL:") (sp/svg-parse-number-list s4 10)))
+           ((o12 !strbuf) (push-f64-list (strbuf-push-str! o11 "NL:") (sp/svg-parse-number-list s5 10))))
+      (values (strbuf-to-str o12) (fx+ cnt 12))))
+
+  ;; Sweeps svg-parse-path-d across all 20 SVG commands, implicit repeats, arcs, overflows, and segment caps.
+  (def sweep-paths ((xs (list (pair str i64))) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let* ((pr (car xs))
+             ((o1 !strbuf) (push-path-res (strbuf-push-str! out "PD:") (sp/svg-parse-path-d (car pr) (cdr pr)))))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-paths (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+          (sweep-paths (cdr xs) o1 chunks (fx+ cnt 1))))))
+
+  ;; Curated SVG path d="..." cases.
+  (def path-corpus () -> (list (pair str i64))
+    (list (cons "" 100) (cons "  " 100) (cons "10 20" 100)
+          (cons "M 10 20 L 30 40 H 50 V 60 Z" 100)
+          (cons "m 10 20 l 5 -5 h 10 v -10 z" 100)
+          (cons "M 0 0 10 10 20 5 m 1 2 3 4" 100)
+          (cons "M 0 0 C 1 2 3 4 5 6 S 7 8 9 10 c 1 1 2 2 3 3 s 4 4 5 5" 100)
+          (cons "M 0 0 L 10 10 S 20 20 30 30 T 40 40" 100)
+          (cons "M 0 0 Q 10 20 30 40 T 50 60 q 5 5 10 10 t 5 5" 100)
+          (cons "M 10 10 A 25 25 0 01 50 50 a 10 20 30 10 15 -15" 100)
+          (cons "M 12.5,-34.25L108.25,32.5H-40.5V180.25C240.5,210.5,215.25,235.75,185.0,235.75Z" 100)
+          (cons "M 1 2 L 3 4 L 5 6" 2)
+          (cons "M 1e308 0 m 1e308 0" 100)
+          (cons "M 1e308 0 l 1e308 0" 100)
+          (cons "M 1e308 0 h 1e308" 100)
+          (cons "M 0 1e308 v 1e308" 100)
+          (cons "M 1e308 0 c 1e308 0 0 0 0 0" 100)
+          (cons "M 0 0 C 0 0 -1.5e308 0 1.5e308 0 S 0 0 0 0" 100)
+          (cons "M 1e308 0 s 1 1 1e308 0" 100)
+          (cons "M 1e308 0 q 1e308 0 0 0" 100)
+          (cons "M 0 0 Q -1e308 0 1e308 0 T 0 0" 100)
+          (cons "M 1e308 1e308 a 1 1 0 0 1 1e308 1e308" 100)
+          (cons "M -0 1" 100) (cons "M -00 1" 100) (cons "M -000 1" 100)
+          (cons "M -0000 1" 100) (cons "M -0.0 1" 100) (cons "M -0e0 1" 100)
+          (cons "M -0. 1" 100) (cons "M -.0 1" 100) (cons "H -0e" 100)
+          (cons "M 0 0 H -0 V -00 L -000 -0000" 100)))
+
+  ;; Sweeps svg-parse-style-attr across mixed-case keys, empty decls, trailing semicolons, and 128-decl cap.
+  (def sweep-styles ((out !strbuf) (cnt i64)) -> (values str i64)
+    (let* ((ks (list "fill" "stroke" "stroke-width" "opacity" "font-family" "k0" "k127" "k128"))
+           (s1 "  fill: #336699; stroke: darkslategray; stroke-width: 2.5px; opacity: 0.85;  ")
+           (s2 "FILL: CornflowerBlue; ; : noval ; STROKE : #ff00aa ; Font-Family: DejaVu Sans")
+           (s3 (cat "k0:a;" (rep-str "x:1;" 126) "k127:b;k128:c"))
+           ((o1 !strbuf) (push-style-probes (strbuf-push-str! out "ST:") (sp/svg-parse-style-attr s1) ks))
+           ((o2 !strbuf) (push-style-probes (strbuf-push-str! o1 "ST:") (sp/svg-parse-style-attr s2) ks))
+           ((o3 !strbuf) (push-style-probes (strbuf-push-str! o2 "ST:") (sp/svg-parse-style-attr s3) ks)))
+      (values (strbuf-to-str o3) (fx+ cnt 3)))))
