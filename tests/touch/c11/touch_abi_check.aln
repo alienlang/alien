@@ -1,8 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Compare the Alien ABI table against the shared, checked-in C assertions.
-;;; Each compiler preprocesses the active facts in all four build modes and
-;;; compiles the assertions. Only negative controls feed edits to that same
-;;; translation unit through stdin. --facts verifies coverage without compiling.
+;;; Each compiler preprocesses the active facts in all five build modes and
+;;; compiles the assertions. The fifth mode is the freestanding build the
+;;; parity drivers link; clang compiles it for AArch64 with stub shadows, gcc
+;;; for the host. Only negative controls feed edits to that same translation
+;;; unit through stdin. --facts verifies coverage without compiling.
 
 (import sh :as sh)
 (import str :as s)
@@ -47,6 +49,7 @@
   (append (each-of struct-facts (nth 0 tb)) (each const-fact (nth 1 tb)) (each fn-fact (nth 2 tb))))
 
 ;; Build modes (label leaves-out flag ...), with bits 1 for dev-only parts and 2 for the VM.
+;; The freestanding mode is checked separately: clang cross-compiles for AArch64 with runtime stub shadows, gcc for the host.
 (def- modes () -> (list any)
   '(("dev" 0) ("release" 1 "-DALIEN_TOUCH_RELEASE") ("AOT-only" 2 "-DALIEN_TOUCH_AOT_ONLY")
     ("release AOT-only" 3 "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")))
@@ -77,7 +80,13 @@
 ;; Flags for the full build and for the standalone Phase 0 helper build.
 (def- full () -> (list str)
   (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX"))
+(def- full-a64 () -> (list str)
+  (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX"))
 (def- phase0 () -> (list str) (list "-DAM_TEST_ONLY_PHASE0"))
+(def- is-clang? ((cc str)) -> bool (s/contains cc "clang"))
+(def- free-host-flags () -> (list str)
+  (list "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY" "-ffreestanding" "-fno-builtin" "-ffunction-sections"
+        "-fdata-sections" "-O2" "-include" "am_runtime.h" "-include" "am_aot_rt.h"))
 (def- compile ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
   (run-cc cc (append flags (list "-fsyntax-only")) mutant))
 
@@ -88,11 +97,13 @@
     (cat (sub source 0 i) new (sub source (+ i (len old)) (len source)))))
 
 ;; Assertions #(full-build phase0-build) left by preprocessing; none when preprocessing fails.
-(def- active ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
+(def- active-with ((cc str) (fb (list str)) (flags (list str)) (mutant (? str))) -> any !exec
   (let ((run (lambda ((build (list str))) -> str
                (let ((r (run-cc cc (append build flags (list "-DAM_TEST_ABI_FACTS" "-E" "-P")) mutant)))
                  (if (fx= (at r 0) 0) (at r 1) "")))))
-    (vec (run (full)) (run (phase0)))))
+    (vec (run fb) (run (phase0)))))
+(def- active ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
+  (active-with cc (full) flags mutant))
 
 ;; Report the diagnostics of one check and return its failure count.
 (def- report ((what str) (xs (list any))) -> i64 !io
@@ -114,6 +125,59 @@
              (report (cat "the Touch ABI assertions hold" what)
                (append (diagnostics (compile cc (append (full) flags) nil))
                        (diagnostics (compile cc (append (phase0) flags) nil))))))))))
+
+;; Missing predefined macros for the freestanding mode, matched as whole lines in -dM -E output.
+(def- free-missing ((cc str) (flags (list str)) (needs (list any))) -> (list any) !exec
+  (let ((r (run-cc cc (append (full-a64) flags (list "-dM" "-E")) nil)))
+    (if (not (fx= (at r 0) 0)) (list (at r 2))
+      (let ((lines (s/split-lines (at r 1))))
+        (each-of (lambda ((p any)) -> (list any)
+                   (if (member (cat "#" "define " (car p) " " (cdr p)) lines) nil (list (cat (car p) "=" (cdr p)))))
+          needs)))))
+
+;; Preprocess the Touch headers alone with this mode's flags and with -nostdlibinc; fail on error, empty output or drift.
+(def- free-header-diff ((cc str) (flags (list str)) (base (list str))) -> (list any) !exec
+  (let* ((pp (lambda ((fs (list str))) -> any
+               (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios")
+                                    fs (list "-E" "-P" "-x" "c" "/dev/null")) "")))
+         (a (pp flags)) (b (pp (cons "-nostdlibinc" base))))
+    (cond ((not (fx= (at a 0) 0)) (list (at a 2))) ((not (fx= (at b 0) 0)) (list (at b 2)))
+          ((or (fx= (len (s/trim (at a 1))) 0) (fx= (len (s/trim (at b 1))) 0)) (list "empty preprocessed headers"))
+          ((equal (at a 1) (at b 1)) nil)
+          (t (list "Touch headers differ between this mode and -nostdlibinc")))))
+
+;; The freestanding build the parity drivers link: clang targets AArch64 (stub shadows on Linux, -arch arm64 on macOS), gcc the host.
+(def- check-freestanding ((cc str) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((clang (is-clang? cc))
+         (darwin (and clang (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin")))
+         (what (cat " (" cc ", " (if clang "freestanding AArch64" "freestanding host") ")"))
+         (needs (append (if clang (list (cons "__aarch64__" "1")) nil)
+                        (list (cons "__STDC_HOSTED__" "0") (cons "AM_NO_HOST_ALLOC" "1") (cons "ALIEN_TOUCH_AOT_ONLY" "1"))))
+         (ma (if (and clang (not darwin) (sh/dir-p "/usr/include/x86_64-linux-gnu"))
+               (list "-idirafter" "/usr/include/x86_64-linux-gnu") nil)))
+    (if clang nil (print (cat "[SKIP] the AArch64 declarations were not checked with " cc " because this needs clang")))
+    (sh/with-temp-dir "touch-abi"
+      (lambda ((dir str)) -> i64
+        (let* ((base (cond ((not clang) (free-host-flags))
+                           (darwin (append (list "-arch" "arm64" "-mno-outline-atomics") (free-host-flags)))
+                           (t (append (list "--target=aarch64-linux-gnu" "-mno-outline-atomics") (free-host-flags)))))
+               (flags (if (or (not clang) darwin) base
+                        (progn (sh/mkdir-p (cat dir "/bits")) (sh/mkdir-p (cat dir "/gnu"))
+                               (write-file (cat dir "/bits/wordsize.h") "") (write-file (cat dir "/gnu/stubs.h") "")
+                               (append base (append (list "-isystem" dir "-D__WORDSIZE=64") ma))))))
+          (+ bad (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
+                   (misplaced fs 2 (active-with cc (full-a64) flags nil)))
+             (report (cat "the freestanding mode is proved by predefined macros" what) (free-missing cc flags needs))
+             (if only-facts 0
+               (+ (if clang (report (cat "the Touch headers read the same as in a build without a C library" what)
+                              (free-header-diff cc flags base)) 0)
+                  (report (cat "the Touch ABI assertions hold" what)
+                    (append (diagnostics (compile cc (append (full-a64) flags) nil))
+                            (diagnostics (compile cc (append (phase0) flags) nil))))
+                  (let* ((d (car (drifts))) (dl (nth 3 d))
+                         (r (compile cc (append (full-a64) flags) (changed (read-file (abi-source)) (nth 1 d) (nth 2 d)))))
+                    (report (cat "a drifted assertion is rejected" what)
+                      (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) dl)) nil (list dl))))))))))))
 
 ;; Mutate assertion tokens in the checked-in ABI file and require the intended diagnostic.
 (def- drifts () -> (list any)
@@ -204,12 +268,13 @@
             (cons "function that a release build leaves out" (= (built-fn "am_x" 0 3 1) 0))))))
 
 ;; Run the comparison and, unless --facts was requested, the compiler and fault controls.
-(def- check-ccs ((ccs (list str)) (fs (list any)) (source str) (only-facts bool) (bad i64)) -> i64 (!io !exec)
+(def- check-ccs ((ccs (list str)) (fs (list any)) (source str) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null ccs)
     bad
     (let ((cc (car ccs)))
       (check-ccs (cdr ccs) fs source only-facts
-        (+ bad (check-modes cc (modes) fs only-facts 0)
+        (+ bad (if (null fs) (report "the Touch ABI table is not empty" (list (cat "fact count is " (str (len fs))))) 0)
+           (check-modes cc (modes) fs only-facts 0) (check-freestanding cc fs only-facts 0)
            (if only-facts 0
              (report (cat (str (len (drifts))) " drifted assertions are rejected (" cc ")") (accepted cc (drifts) source))))))))
 

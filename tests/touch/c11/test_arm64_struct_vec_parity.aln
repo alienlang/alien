@@ -1,10 +1,13 @@
 ;;; tests/touch/c11/test_arm64_struct_vec_parity.aln -- AArch64 behavioral parity
 ;;; driver (qemu-aarch64): the direct ARM64 module against the C11 module,
-;;; case for case and bit for bit. ../test_arm64_struct_vec_parity.c keeps only
-;;; what Alien cannot state here, which is _start, the exit syscall, the memory
-;;; functions a freestanding link expects, the static storage and the inline
-;;; provenance check, with the assertions for the ABI rows this driver uses.
-;;; A failure is the exit code the C driver used for that same check.
+;;; case for case and bit for bit. The C11 module stays the reference, since it
+;;; comes from the other code generator and clang builds it. ../a64_parity_kernel.als
+;;; holds the static storage and the memory functions a freestanding link expects,
+;;; ../a64_parity_entry.aln emits _start, and touch_abi_check.aln checks the ABI rows
+;;; this driver uses against the headers in its freestanding mode. The suite runs
+;;; that check before it links this driver. A failure is the exit code the C driver
+;;; used for that same check, except 16 for equal vtables and 17 for a kernel
+;;; buffer or stride that no longer matches the table.
 
 (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set call-member))
 
@@ -15,7 +18,8 @@
 (extern-c c-arena "am_parity_arena" ((i i32)) -> c-ptr)
 (extern-c c-words "am_parity_words" () -> c-ptr)
 (extern-c c-vtable "am_parity_vtable" ((i i32)) -> c-ptr)
-(extern-c c-val-obj "am_parity_val_obj" ((ctx c-ptr) (v u64) (tag i32)) -> c-ptr)
+(extern-c c-ctx-bytes "am_parity_ctx_bytes" () -> i64)
+(extern-c c-arena-bytes "am_parity_arena_bytes" () -> i64)
 (extern-c c-rt-car "am_rt_car" ((ctx c-ptr) (p u64) (err c-ptr)) -> u64)
 
 ;; Static arena memory: 0 and 1 are the two 64 KiB arenas, then the spaces and a forged one.
@@ -120,12 +124,12 @@
   (ev-fields mem base-v 0)
   (+ mem (abi-const "AM_TAG_STRUCT")))
 
-;; True iff both results are pairs with the same car, through the inline provenance check.
+;; True iff both results are pairs with the same car. The engine's own am_rt_car does the
+;; provenance check, so a forged or mistagged result fails here rather than being read raw.
+;; Its one extra effect is recording the trap on failure, and the caller ends the stage there.
 (def- same-car ((ca int) (cb int) (oa int) (ob int)) -> bool !ffi
-  (let ((pa (c-val-obj ca oa (abi-const "AM_TAG_PAIR")))
-        (pb (c-val-obj cb ob (abi-const "AM_TAG_PAIR"))))
-    (and (not (= pa 0)) (not (= pb 0))
-         (= (abi-field "AmPairObj" "car" pa) (abi-field "AmPairObj" "car" pb)))))
+  (let* ((ea (word 4 0)) (eb (word 5 0)) (pa (c-rt-car ca oa ea)) (pb (c-rt-car cb ob eb)))
+    (and (fx= (ffi-read-i32 ea 0) 0) (fx= (ffi-read-i32 eb 0) 0) (= pa pb))))
 
 ;; Shift edge cases: each key and the status both engines owe for it.
 (def- shift-cases () -> (list (vec i64))
@@ -245,6 +249,23 @@
     (let ((rc (car (run-update-pair 10000 cap))))
       (if (fx= rc 0) (check-oom (fx+ cap 8)) (fx+ 80 rc)))))
 
+;; Kernel self-checks: the two vtables must differ, and the extents and strides must
+;; match the touch_abi sizes the driver writes with, so a grown record with an updated
+;; table still fails here rather than overrunning the next buffer.
+(def- check-kernel () -> i64 !ffi
+  (cond
+    ((= (c-vtable 0) (c-vtable 1)) 16)
+    ((not (and (fx= (c-ctx-bytes) (fx* 2 (abi-size "AmExecCtx")))
+               (fx= (c-arena-bytes) (fx* 6 (abi-size "AmArena")))
+               (fx= (fx- (c-ctx 1) (c-ctx 0)) (abi-size "AmExecCtx"))
+               (fx= (fx- (c-arena 1) (c-arena 0)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 2) (c-arena 1)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 3) (c-arena 2)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 4) (c-arena 3)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 5) (c-arena 4)) (abi-size "AmArena"))))
+     17)
+    (t 0)))
+
 ;; Checks in the C driver's order, stopping at the first failure as it exited there.
 (def- run-checks ((stage i64)) -> i64 !ffi
   (let ((rc (cond ((fx= stage 0) (check-work 0))
@@ -256,7 +277,7 @@
     (if (or (not (fx= rc 0)) (fx>= stage 4)) rc (run-checks (fx+ stage 1)))))
 
 (def main () -> i64 (!io !ffi)
-  (let* ((full (run-update-pair 10000 65536))
+  (let* ((k (check-kernel)) (full (if (fx= k 0) (run-update-pair 10000 65536) (cons k 0)))
          ;; Exact golden sum across all 10 STUB-MK-STRUCT1..4 and STUB-MK-VEC1..6 fields.
          (head (cond ((not (fx= (car full) 0)) (car full))
                      ((not (= (cdr full) 213263895625)) 20)

@@ -1,16 +1,39 @@
 ;;; tests/touch/str_prefix/str_prefix_a64.aln -- AArch64 driver for str_prefix_cases: direct ARM64 and C11 AOT under
-;;; qemu-aarch64. It links ../test_arm64_struct_vec_parity.c for the start code, the storage and the two vtables.
+;;; qemu-aarch64. It links ../a64_parity_kernel.als for the storage and the two vtables, the _start that
+;;; ../a64_parity_entry.aln emits, and the freestanding ABI check in ../c11/touch_abi_check.aln runs first.
 
 (import str_prefix_cases :as sp)
+(import touch_abi :only (abi-size))
 
 (extern-c c-mem "am_parity_mem" ((i i32)) -> c-ptr)
 (extern-c c-ctx "am_parity_ctx" ((i i32)) -> c-ptr)
 (extern-c c-arena "am_parity_arena" ((i i32)) -> c-ptr)
 (extern-c c-words "am_parity_words" () -> c-ptr)
 (extern-c c-vtable "am_parity_vtable" ((i i32)) -> c-ptr)
+(extern-c c-ctx-bytes "am_parity_ctx_bytes" () -> i64)
+(extern-c c-arena-bytes "am_parity_arena_bytes" () -> i64)
+
+;; The two vtables must differ, and the kernel extents and strides must match the table
+;; sizes, as in the parity driver.
+(def- check-kernel () -> i64 !ffi
+  (cond
+    ((= (c-vtable 0) (c-vtable 1)) 16)
+    ((not (and (fx= (c-ctx-bytes) (fx* 2 (abi-size "AmExecCtx")))
+               (fx= (c-arena-bytes) (fx* 6 (abi-size "AmArena")))
+               (fx= (fx- (c-ctx 1) (c-ctx 0)) (abi-size "AmExecCtx"))
+               (fx= (fx- (c-arena 1) (c-arena 0)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 2) (c-arena 1)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 3) (c-arena 2)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 4) (c-arena 3)) (abi-size "AmArena"))
+               (fx= (fx- (c-arena 5) (c-arena 4)) (abi-size "AmArena"))))
+     17)
+    (t 0)))
 
 ;; Each area holds 65,536 bytes, so 65,528 is the longest string with its header.
 (def main () -> i64 (!io !ffi)
-  (sp/run-cases (sp/make-bench (c-mem 0) (c-mem 1) 65536 (c-arena 0) 0 (c-ctx 0) (c-words))
-                ;; Vtable 0 is direct ARM64 and 1 is C11.
-                (list (sp/aot-engine "direct ARM64" (c-vtable 0)) (sp/aot-engine "C11 AOT (AArch64)" (c-vtable 1))) 65528 20000))
+  (let ((k (check-kernel)))
+    (if (not (fx= k 0))
+      (progn (print "[FAIL] AArch64 parity kernel checks") k)
+      (sp/run-cases (sp/make-bench (c-mem 0) (c-mem 1) 65536 (c-arena 0) 0 (c-ctx 0) (c-words))
+                    ;; Vtable 0 is direct ARM64 and 1 is C11.
+                    (list (sp/aot-engine "direct ARM64" (c-vtable 0)) (sp/aot-engine "C11 AOT (AArch64)" (c-vtable 1))) 65528 20000))))

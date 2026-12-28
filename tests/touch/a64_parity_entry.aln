@@ -1,0 +1,74 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/a64_parity_entry.aln -- Emit the freestanding AArch64 _start object.
+;;;
+;;; The parity drivers link a64_parity_kernel.als for their storage and memory functions.
+;;; Typed Alien-S has no bare entry point (docs/alien-s.md, "Not yet supported"), so this
+;;; script encodes the eight instructions that need the initial stack and writes them as an
+;;; ELF64 relocatable object, the way the other freestanding AArch64 entries in the tree do.
+;;;
+;;; The ABI rows the drivers use are checked by c11/touch_abi_check.aln, whose freestanding
+;;; mode compiles touch_test_abi.c with the freestanding defines and flags. Both AArch64
+;;; suites run that check before they link or run their binary, so no ABI claim lives here.
+;;; This script never dumps or parses the headers, and it holds no C text in its strings.
+;;; Usage: build/alien-run tests/touch/a64_parity_entry.aln OUT.o
+
+(import audio_rt.a64_enc :as a)
+
+;; _start, in eight instructions. Linux leaves argc, argv[], NULL, envp[], NULL and the
+;; auxiliary vector on a 16-byte aligned stack and defines nothing else, so the entry reads
+;; argc, points x1 at argv, walks x2 past argv's NULL to envp, calls main, sign-extends its
+;; int result as the C kernel's sys_exit did, and leaves through exit_group (94).
+(def- entry-code () -> (list i64)
+  (list (a/enc-ldr-imm 1 0 (a/REG-SP) 0)
+        (a/enc-add-imm 1 1 (a/REG-SP) 8 0)
+        (a/enc-add-lsl 1 2 1 0 3)
+        (a/enc-add-imm 1 2 2 8 0)
+        2483027968 ;; bl main, relocated (R_AARCH64_CALL26); the encoder has no bl
+        (a/enc-sxtw 0 0)
+        (a/enc-movz 1 8 94 0)
+        3556769793)) ;; svc #0
+
+;; ELF64 little-endian fields, symbols, relocations and section headers.
+(def- (encode-list b) ((f (fn (b) str)) (xs (list b))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (encode-list f (cdr xs)))))
+(def- le16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+(def- u32s ((xs (list i64))) -> str (bytes-concat (encode-list bytes-u32 xs)))
+(def- u64s ((xs (list i64))) -> str (bytes-concat (encode-list bytes-u64 xs)))
+(def- symbol ((strings str) (name str) (info i64) (sec i64) (value i64) (size i64)) -> str
+  (bytes-concat (list (bytes-u32 (string-find strings (cat name (bytes-byte 0)) 0)) (le16 info) (le16 sec)
+                      (u64s (list value size)))))
+(def- section ((name i64) (kind i64) (flags i64) (off i64) (size i64) (link i64) (info i64) (align i64) (entsz i64)) -> str
+  (bytes-concat (list (u32s (list name kind)) (u64s (list flags 0 off size)) (u32s (list link info))
+                      (u64s (list align entsz)))))
+
+;; The relocatable object: _start in .text, one CALL26 relocation against main, and a
+;; non-executable stack note.
+(def- entry-object () -> str
+  (let* ((z (bytes-byte 0))
+         (st (cat (string-join (list "" "_start" "main") z) z))
+         (sh (cat (string-join (list "" ".text" ".rela.text" ".symtab" ".strtab" ".shstrtab" ".note.GNU-stack") z) z))
+         (text (bytes-concat (encode-list bytes-u32 (entry-code))))
+         (rel (bytes-concat (list (bytes-u64 16) (u32s (list 283 2)) (bytes-u64 0))))
+         (syms (bytes-concat (list (symbol st "" 0 0 0 0) (symbol st "_start" 18 1 0 (len text))
+                                   (symbol st "main" 16 0 0 0))))
+         (text-off 64) (rel-off (fx+ text-off (len text))) (sym-off (fx+ rel-off (len rel)))
+         (st-off (fx+ sym-off (len syms))) (shstr-off (fx+ st-off (len st))) (end (fx+ shstr-off (len sh)))
+         (shoff (fxand (fx+ end 7) -8))
+         (hdr (bytes-concat (list (bytes-u32 1179403647) (bytes-u32 65794) (bytes-u64 0) (le16 1) (le16 183)
+                                  (bytes-u32 1) (u64s (list 0 0 shoff)) (bytes-u32 0)
+                                  (bytes-concat (encode-list le16 (list 64 0 0 64 7 5)))))))
+    (bytes-concat (list hdr text rel syms st sh (sub (bytes-u64 0) 0 (fx- shoff end))
+                        (section 0 0 0 0 0 0 0 0 0)
+                        (section (string-find sh ".text" 0) 1 6 text-off (len text) 0 0 16 0)
+                        (section (string-find sh ".rela.text" 0) 4 64 rel-off (len rel) 3 1 8 24)
+                        (section (string-find sh ".symtab" 0) 2 0 sym-off (len syms) 4 1 8 24)
+                        (section (string-find sh ".strtab" 0) 3 0 st-off (len st) 0 0 1 0)
+                        (section (string-find sh ".shstrtab" 0) 3 0 shstr-off (len sh) 0 0 1 0)
+                        (section (string-find sh ".note.GNU-stack" 0) 1 0 shoff 0 0 0 1 0)))))
+
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 1))
+      (progn (print-err "usage: a64_parity_entry.aln OUT.o") 2)
+      (progn (write-file (car args) (entry-object))
+             (print "[PASS] wrote _start object") 0))))
