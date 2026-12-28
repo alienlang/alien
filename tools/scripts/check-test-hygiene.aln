@@ -820,17 +820,14 @@
     nil
     (let ((p (sh/path-join dir (sub (car ps) (len "tests/ml_mobile/") (len (car ps))))) (rest (mlm-existing texts dir (cdr ps))))
       (if (has texts p) (cons p rest) rest))))
-
-;; Keep the strings that make a compile search a folder of this tree for modules or headers, which the lookups above
-;; would miss. The mock jni.h is included with <> and listed in its suite's inputs.
-(def- mlm-search-flags ((xs (list str))) -> (list str)
+;; Search folders flag except the FP argv list literal in its exact file.
+(def- mlm-search-flags ((p str) (c str) (xs (list str))) -> (list str) (mlm-walk xs (and (equal p "tests/ml_mobile/test_fp_symbols.aln") (s/contains (string-join (s/split-ws c) " ") "(list \"build/alien-run\" \"--lib-dir\" \"lib\" \"--lib-dir\" \"tests/ml_mobile\"")) nil))
+(def- mlm-walk ((xs (list str)) (a bool) (u bool)) -> (list str)
   (cond
     ((null xs) nil)
-    ((or (equal (car xs) "tests/ml_mobile")
-         (and (s/starts-with (car xs) "-Itests/ml_mobile") (not (equal (car xs) "-Itests/ml_mobile/mock_jni"))))
-     (cons (car xs) (mlm-search-flags (cdr xs))))
-    (t (mlm-search-flags (cdr xs)))))
-
+    ((and (equal (car xs) "tests/ml_mobile") a (not u)) (mlm-walk (cdr xs) a t))
+    ((or (equal (car xs) "tests/ml_mobile") (and (s/starts-with (car xs) "-Itests/ml_mobile") (not (equal (car xs) "-Itests/ml_mobile/mock_jni")))) (cons (car xs) (mlm-walk (cdr xs) a u)))
+    (t (mlm-walk (cdr xs) a u))))
 ;; Parse a line-start `#include "..."` directive (allowing spaces after # and include) into a tests/ml_mobile/ path,
 ;; or nil when the line is not a quoted include directive (never matches inside string literals).
 (def- mlm-line-include ((ln str)) -> (? str)
@@ -913,7 +910,7 @@
             (code (mlm-strip raw 0 (len raw) nil nil 0))
             (xs (mlm-quoted code 0 nil)))
        (fx+ (fx+ (mlm-missing-set (mlm-tree-paths xs) (make-map) (cat (car mods) ": helper module quotes a test path outside suite-inputs: "))
-                 (mlm-missing-set (mlm-search-flags xs) (make-map) (cat (car mods) ": search folder the import and include audit does not model: ")))
+                 (mlm-missing-set (mlm-search-flags (car mods) code xs) (make-map) (cat (car mods) ": search folder the import and include audit does not model: ")))
             (mlm-helper-strays texts (cdr mods)))))
     (t (mlm-helper-strays texts (cdr mods)))))
 
@@ -931,7 +928,7 @@
     (fx+ (if (null table) (mlm-fail (cat script ": no suite-inputs table")) 0)
          (fx+ (mlm-unused-groups script code table (mlm-group-keys table))
               (fx+ (fx+ (mlm-missing-set (mlm-tree-paths xs) (make-map) (cat script ": quotes a test path outside suite-inputs: "))
-                        (mlm-missing-set (mlm-search-flags xs) (make-map) (cat script ": search folder the import and include audit does not model: ")))
+                        (mlm-missing-set (mlm-search-flags script code xs) (make-map) (cat script ": search folder the import and include audit does not model: ")))
                    (mlm-helper-strays texts mods))))))
 
 ;; Count the groups that code never uses, or uses only through input-of while listing other than one file.
@@ -1076,10 +1073,18 @@
                               (list "tests/ml_mobile/top.aln" "tests/ml_mobile/fx/b.aln"))
                        (equal (mlm-entry-imports texts (list "tests/ml_mobile/fx/b.aln"))
                               (list "tests/ml_mobile/fx/crypto.aln" "tests/ml_mobile/fx/b.aln"))))
+         (fp-p "tests/ml_mobile/test_fp_symbols.aln")
+         (fp-c "(list \"build/alien-run\" \"--lib-dir\" \"lib\" \"--lib-dir\" \"tests/ml_mobile\" x)")
+         (fp-t (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" "x"))
          (dir-ok (and (null (mlm-headers texts (list "tests/ml_mobile/run/x.c") nil))
                       (equal (mlm-headers texts (list "tests/ml_mobile/y.c") nil) (list "tests/ml_mobile/harness/n.h"))
-                      (equal (mlm-search-flags (list "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness"))
-                             (list "-Itests/ml_mobile/harness")))))
+                      (equal (mlm-search-flags "o" "" (list "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness")) (list "-Itests/ml_mobile/harness"))
+                      (null (mlm-search-flags fp-p fp-c fp-t))
+                      (equal (mlm-search-flags "o" fp-c fp-t) (list "tests/ml_mobile"))
+                      (equal (mlm-search-flags fp-p "(list \"o\" \"--lib-dir\" \"lib\" \"--lib-dir\" \"tests/ml_mobile\" x)" (list "o" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" "x")) (list "tests/ml_mobile"))
+                      (equal (mlm-search-flags fp-p "(cons \"build/alien-run\" nil)" fp-t) (list "tests/ml_mobile"))
+                      (equal (mlm-search-flags fp-p "(def- a () (list \"--lib-dir\")) (def- b () (list \"tests/ml_mobile\"))" (list "--lib-dir" "tests/ml_mobile")) (list "tests/ml_mobile"))
+                      (equal (mlm-search-flags fp-p "(def- a () (list \"-Itests/ml_mobile/harness\")) (def- b () (list \"tests/ml_mobile\"))" (list "-Itests/ml_mobile/harness" "tests/ml_mobile")) (list "-Itests/ml_mobile/harness" "tests/ml_mobile")))))
     (if (and root-ok dir-ok q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
       0
       (mlm-fail "internal ml_mobile scanner self-check failed"))))
