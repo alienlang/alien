@@ -1,0 +1,135 @@
+;;; tests/db_mobile/playground/pages_steps.aln -- JSON step builders and output readers that both step programs of
+;;; playground_pages_test.aln share.
+(module playground.pages_steps
+  (export alien-code arr bi bind-step bpath call-step cb clip db-error dsl-init ex ex2 first-fail is-int is-str ja jq jqs
+          out-code ov ref refs rf rf-opt s-call s-out s-try step st try-step va)
+
+  (import sh :as sh)
+  (import sjson :as j)
+
+  ;; Encode a property path in the JSON step protocol.
+  (defmacro ref (&rest path) (list 'rf (cons 'list path)))
+
+  ;; Encode a JSON array of step operands.
+  (defmacro arr (&rest operands) (list 'ja (cons 'list operands)))
+
+  ;; Encode an operation and its operands as a JSON step.
+  (defmacro step (operation &rest operands) (list 'st operation (cons 'list operands)))
+
+  ;; Bind a fixture value in the step runner environment.
+  (def bind-step ((name str) (value str)) -> str
+    (step "let" (jq name) value))
+
+  ;; Await a call through the step runner's environment and bind its result.
+  (defmacro call-step (name path &rest args) (list 's-call name path (cons 'list args)))
+
+  ;; Bind the outcome of a call, including any caught error.
+  (defmacro try-step (name path &rest args) (list 's-try name path (cons 'list args)))
+
+  ;; Quote x as a JSON string literal.
+  (def jq ((x str)) -> str
+    (j/encode x))
+
+  ;; Serialize raw JSON values xs as a JSON array.
+  (def ja ((xs (list str))) -> str
+    (cat "[" (string-join xs ",") "]"))
+
+  ;; Quote each string of xs as JSON.
+  (def jqs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (jqs (cdr xs) (cons (jq (car xs)) acc))))
+
+  ;; Reference env path p (optional when opt: a missing link yields undefined instead of throwing).
+  (def rf-opt ((p (list str)) (opt bool)) -> str
+    (cat "{\"$r\":" (ja (jqs p nil)) (if opt ",\"$opt\":true}" "}")))
+
+  ;; Reference env path p.
+  (def rf ((p (list str))) -> str
+    (rf-opt p nil))
+
+  ;; Serialize a step-runner BigInt literal from decimal digits.
+  (def bi ((digits str)) -> str
+    (cat "{\"$bi\":" (jq digits) "}"))
+
+  ;; Serialize a one-key step-runner expression {"$k": arg}.
+  (def ex ((k str) (arg str)) -> str
+    (cat "{" (jq (cat "$" k)) ":" arg "}"))
+
+  ;; Expression applying binary step-runner operator k to raw JSON operands a and b.
+  (def ex2 ((k str) (a str) (b str)) -> str
+    (ex k (arr a b)))
+
+  ;; Serialize a step ["op", ...args].
+  (def st ((op str) (args (list str))) -> str
+    (ja (cons (jq op) args)))
+
+  ;; Await fn (env path) over raw JSON args, binding the result to as.
+  (def s-call ((as str) (fn (list str)) (args (list str))) -> str
+    (step "call" (jq as) (ja (jqs fn nil)) (ja args)))
+
+  ;; Await fn like s-call, binding {ok, v} or the caught {ok: false, err, name, raw} to as.
+  (def s-try ((as str) (fn (list str)) (args (list str))) -> str
+    (step "try" (jq as) (ja (jqs fn nil)) (ja args)))
+
+  ;; Emit expression expr under output key k.
+  (def s-out ((k str) (expr str)) -> str
+    (step "out" (jq k) expr))
+
+  ;; Emit the AlienDBError code of try result t under k (absent when t did not throw).
+  (def out-code ((k str) (tv str)) -> str
+    (s-out k (rf-opt (list tv "raw" "code") t)))
+
+  ;; Return the bundle-relative absolute path of file f.
+  (def bpath ((wd str) (f str)) -> str
+    (jq (sh/path-join wd f)))
+
+  ;; Import the bundle modules and read the manifest plus all 4 Wasm modules.
+  (def dsl-init ((wd str)) -> (list str)
+    (list (step "imp" (jq "app") (bpath wd "playground_app.mjs")) (step "imp" (jq "idx") (bpath wd "index.mjs"))
+          (step "read" (jq "mf") (bpath wd "playground_manifest.json") (jq "json"))
+          (step "read" (jq "full") (bpath wd "profile_full.wasm") (jq "bin"))
+          (step "read" (jq "seal") (bpath wd "profile_seal.wasm") (jq "bin"))
+          (step "read" (jq "core") (bpath wd "playground_core.wasm") (jq "bin"))
+          (step "read" (jq "codec") (bpath wd "web_codec.wasm") (jq "bin"))))
+
+  ;; Expression: the code of try result tv when it threw a bundle AlienDBError, else "not-alien-db-error".
+  (def alien-code ((tv str)) -> str
+    (ex "cond" (arr (ex2 "instof" (rf-opt (list tv "raw") t) (ref "idx" "AlienDBError")) (rf-opt (list tv "raw" "code") t) (jq "not-alien-db-error"))))
+
+  ;; Serialize a step-runner callback {"$fn" | "$afn": [args, body steps, return expr, lexical]}.
+  (def cb ((async bool) (args (list str)) (body (list str)) (ret str) (lexical bool)) -> str
+    (ex (if async "afn" "fn") (arr (ja (jqs args nil)) (ja body) ret (if lexical "true" "false"))))
+
+  ;; Reference each env variable name in xs.
+  (def refs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (refs (cdr xs) (cons (ref (car xs)) acc))))
+
+  ;; Expression constructing AlienDBError(code, msg) from the bundle's index.mjs (imported as idx).
+  (def db-error ((code str) (msg str)) -> str
+    (ex2 "new" (ref "idx" "AlienDBError") (arr (jq code) (jq msg))))
+
+  ;; Return field k of decoded output map o, or nil.
+  (def ov ((o any) (k str)) -> any
+    (if (and (mapp o) (has o k)) (get o k) nil))
+
+  ;; Return element i of decoded JSON array v, or nil.
+  (def va ((v any) (i i64)) -> any
+    (if (and (vecp v) (fx>= i 0) (fx< i (len v))) (at v i) nil))
+
+  ;; True when decoded x is the integer n.
+  (def is-int ((x any) (n i64)) -> bool
+    (and (fixnump x) (fx= x n)))
+
+  ;; True when decoded x is the string s.
+  (def is-str ((x any) (s str)) -> bool
+    (and (stringp x) (equal x s)))
+
+  ;; Return the label of the first false check in cs ((label . ok) pairs), or "".
+  (def first-fail ((cs (list any))) -> str
+    (cond
+      ((null cs) "")
+      ((not (cdr (car cs))) (car (car cs)))
+      (t (first-fail (cdr cs)))))
+
+  ;; Return at most the first n bytes of s.
+  (def clip ((s str) (n i64)) -> str
+    (if (fx> (len s) n) (sub s 0 n) s)))
