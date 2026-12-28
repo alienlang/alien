@@ -11,7 +11,6 @@
 (extern-c validate-hdr "ag_agdl_validate_hdr" ((dl c-ptr) (n i64) (meta c-ptr) (m i64)) -> i64)
 (extern-c render-ready "ag_agdl_render_ready" ((dl c-ptr) (n i64) (cap i64)) -> i64)
 (extern-c scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
-(extern-c draw-plan "ag_gles3_draw_plan" ((st c-ptr) (n i64) (vw i64) (vh i64) (out c-ptr) (m i64)) -> i64)
 
 ;; Working memory: +0 input, +8192 output, +16384 scratch.
 (def- at-off ((m int) (o i64)) -> int !ffi (ffi-ptr-add m o))
@@ -116,57 +115,6 @@
   (let ((below (size-ok -1 64)) (above (size-ok 4 64)))
     (or (and (fx= below 0) (fx= above 0)) (miss "unknown size kinds" (list below above)))))
 
-;; Compare one planned pass with the former draw block of stream slot.
-(def- pass-ok ((m int) (off i64) (slot i64) (cnt i64)) -> bool !ffi
-  (let ((p (at-off m (fx+ 8192 off))))
-    (and (fx= (ffi-read-i64-fx p 0) (fx* cnt 28)) (fx= (ffi-read-i64-fx p 8) (fx* slot 1376256))
-         (fx= (ffi-read-u32 p 16) cnt) (fx= (ffi-read-u32 p 20) (if (fx= slot 0) (ffi-read-u32 m 20) 0))
-         (fx= (ffi-read-u32 p 24) (nth slot (list 0 771 1))) (fx= (ffi-read-u32 p 28) 0))))
-
-;; Walk the three streams in draw order. Returns the pass count, or -1 at the first wrong pass.
-(def- passes ((m int) (slot i64) (n i64)) -> i64 !ffi
-  (if (fx= slot 3) n
-    (let ((cnt (ffi-read-u32 m (fx+ 36 (fx* slot 4)))))
-      (cond ((fx= cnt 0) (passes m (fx+ slot 1) n))
-            ((pass-ok m (fx* n 32) slot cnt) (passes m (fx+ slot 1) (fx+ n 1)))
-            (t -1)))))
-
-;; A state or output buffer that is null or too short is an error, and nothing is written.
-(def- check-plan-room ((m int)) -> bool (!io !ffi)
-  (nt/nh-w32! m 36 3)
-  (nt/nh-w32! m 40 3)
-  (nt/nh-w32! m 44 3)
-  (let ((out (at-off m 8192)))
-    (c-memset out 165 96)
-    (let ((no-state (draw-plan m 0 1 1 out 96)) (short-state (draw-plan m 51 1 1 out 96))
-          (no-out (draw-plan m 52 1 1 out 0)) (short-out (draw-plan m 52 1 1 out 95))
-          (null-state (draw-plan 0 52 1 1 out 96)) (null-out (draw-plan m 52 1 1 0 96)))
-      (or (and (fx= no-state -1) (fx= short-state -1) (fx= no-out -1) (fx= short-out -1)
-               (fx= null-state -1) (fx= null-out -1) (fx= (fill-end out 0 96) 96))
-          (miss "plan room" (list no-state short-state no-out short-out null-state null-out))))))
-
-;; Check the plan for random counts and viewports. Bytes past the last pass must stay untouched.
-(def- check-plans ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
-  (if (fx= i 0) t
-    (let* ((counts (list 0 0 3 1 6 49152 49153 2147483648 4294967295 (fxand seed 65535)))
-           (dims (list 1 0 -1 360 640 2147483647 -2147483648))
-           (vw (nt/nh-pick (fxshr seed 3) dims)) (vh (nt/nh-pick (fxshr seed 6) dims))
-           (out (at-off m 8192)))
-      (c-memset out 165 128)
-      (nt/nh-w32! m 20 (nt/nh-pick seed (list 0 1065353216 2143289345 seed)))
-      (nt/nh-w32! m 36 (nt/nh-pick (fxshr seed 1) counts))
-      (nt/nh-w32! m 40 (nt/nh-pick (fxshr seed 5) counts))
-      (nt/nh-w32! m 44 (nt/nh-pick (fxshr seed 9) counts))
-      (let* ((got (draw-plan m 52 vw vh out 96))
-             (want (cond ((or (fx<= vw 0) (fx<= vh 0)) -1)
-                         ((or (fx> (ffi-read-u32 m 36) 49152) (fx> (ffi-read-u32 m 40) 49152)
-                              (fx> (ffi-read-u32 m 44) 49152)) 0)
-                         (t (passes m 0 0))))
-             (used (if (fx> got 0) (fx* got 32) 0)))
-        (if (and (fx= got want) (fx= (fill-end out used 128) 128))
-          (check-plans m (fx- i 1) (nt/nh-rnd seed))
-          (miss "plan" (list vw vh got want)))))))
-
 ;; First offset from i whose byte is not the 0xA5 fill, or n.
 (def- fill-end ((p int) (i i64) (n i64)) -> i64 !ffi
   (if (or (fx>= i n) (not (fx= (ffi-read-u8 p i) 165))) i (fill-end p (fx+ i 1) n)))
@@ -176,6 +124,6 @@
   (let ((m (c-calloc 1 524292)))
     (if (and (not (= m 0))
              (check-unknown-sizes) (check-sizes (edges) 3000 77) (check-frame-edges m) (check-list-edges m)
-             (check-frames m 3986 1234) (check-plan-room m) (check-plans m 3000 99))
-      (progn (print "LEAF_OK cases=19146") 0)
+             (check-frames m 3986 1234))
+      (progn (print "LEAF_OK cases=16140") 0)
       1)))

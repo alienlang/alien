@@ -1,0 +1,73 @@
+;;; Give the Android host mocks the heap of Android 11 on arm64: every pointer from malloc and calloc carries the
+;;; 0xb4 top byte, and free takes only a pointer that kept it. The linker's --wrap option routes the libc calls and
+;;; main here. AArch64 ignores the top byte of an address. On x86-64, the android_tbi_s.aln handlers emulate that.
+
+(extern-c real-malloc "__real_malloc" ((n u64)) -> c-ptr)
+(extern-c real-calloc "__real_calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c real-free "__real_free" ((p c-ptr)) -> void)
+(extern-c real-main "__real_main" () -> i32)
+(extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-state "jni_test_state" () -> c-ptr)
+
+;; The byte 0xb4 in bits 56..63.
+(def- heap-tag () -> int (* 180 72057594037927936))
+
+;; Add d to the count of live blocks in fixture state word +64 and return it.
+(def- live-blocks ((d i64)) -> i64 !ffi
+  (let ((n (fx+ (ffi-read-i64-fx (c-state) 64) d)))
+    (ffi-write-i64 (c-state) 64 n)
+    n))
+
+;; Spend an armed heap failure. Fixture state +120 holds the malloc size that returns null next, and +128 the
+;; calloc byte total; +112 tells the drivers that this heap is the one serving them. A size names the bridge
+;; buffer under test, so a driver allocation of another size cannot take the failure instead.
+(def- heap-fail? ((o i64) (n int)) -> bool !ffi
+  (let* ((st (c-state)) (want (ffi-read-i64-fx st o)))
+    (if (and (fx> want 0) (= n want)) (progn (ffi-write-i64 st o 0) t) nil)))
+
+;; Tag and count a new block. Null stays null.
+(def- tag-block ((p int)) -> int !ffi
+  (if (= p 0) 0 (progn (live-blocks 1) (+ p (heap-tag)))))
+
+;; malloc replacement.
+(def tagged-malloc ((n int)) -> int !ffi (if (heap-fail? 120 n) 0 (tag-block (real-malloc n))))
+
+;; calloc replacement.
+(def tagged-calloc ((n int) (size int)) -> int !ffi (if (heap-fail? 128 (* n size)) 0 (tag-block (real-calloc n size))))
+
+;; free replacement. A pointer without the tag stays allocated, so the final live count reports it.
+(def tagged-free ((p int)) -> i64 !ffi
+  (let ((addr (- p (heap-tag))))
+    (if (and (> addr 0) (< addr 72057594037927936))
+      (progn (real-free addr) (live-blocks -1))
+      0)))
+
+;; Install the named handler when the x86-64 emulation is linked in. The struct is the 152-byte glibc x86-64
+;; sigaction with SA_SIGINFO.
+(def- install ((sig i64) (name str)) -> bool !ffi
+  (let ((h (c-dlsym 0 name)))
+    (or (= h 0)
+        (let ((sa (real-calloc 1 152)))
+          (ffi-write-ptr sa 0 h)
+          (ffi-write-i32 sa 136 4)
+          (let ((rc (c-sigaction sig sa 0)))
+            (real-free sa)
+            (fx= rc 0))))))
+
+;; Run the linked drivers on the tagged heap, then require that every block was freed through its tagged pointer.
+(def tagged-main () -> i64 (!io !ffi)
+  (if (not (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step")))
+    (progn (print-err "[FAIL] android_tagged_heap: sigaction") 1)
+    (let* ((st (c-state)) (_ (ffi-write-i64 st 112 1)) (_0 (ffi-write-i64 st 64 0)) (rc (real-main)) (live (live-blocks 0)))
+      (cond
+        ((not (fx= live 0))
+         (print-err (cat "[FAIL] android_tagged_heap: " (str live) " blocks not freed through a tagged pointer"))
+         1)
+        ((not (fx= rc 0)) 1)
+        (t (print "[PASS] android_tagged_heap: drivers ran on 0xb4-tagged heap pointers") 0)))))
+
+(export-c "tagged_malloc" tagged-malloc ((n u64)) -> c-ptr)
+(export-c "tagged_calloc" tagged-calloc ((n u64) (size u64)) -> c-ptr)
+(export-c "tagged_free" tagged-free ((p c-ptr)) -> void)
+(export-c "tagged_main" tagged-main () -> i32 :on-error 1)

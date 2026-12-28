@@ -25,7 +25,8 @@
   (import game.core :as gcore)
   (import game.draw :as gdraw)
   (import game.worlds :as gworld)
-  (export SbState sb-game-id sb-fixed-dt-us sb-body-desc sb-param-contract sb-schema-hash
+  (export SbState make-sbstate sbstate-sc sbstate-fb sbstate-params sbstate-bricks sbstate-pcols
+          sb-game-id sb-fixed-dt-us sb-body-desc sb-param-contract sb-schema-hash
           sb-init sb-step sb-render sb-telemetry sb-snapshot sb-restore
           sb-state-tick sb-state-score sb-state-world sb-state-lives sb-state-phase
           sb-state-commit-seq sb-state-mutator-gen sb-state-bricks-alive sb-state-accum-us

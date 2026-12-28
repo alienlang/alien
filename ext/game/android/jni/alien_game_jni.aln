@@ -1,0 +1,164 @@
+;;; Android JNI entry points for the AlienGames C ABI.
+
+(import alien_game_gles3 :as gles)
+(import game.android_jni_guard :as guard)
+(import macros :only (when))
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c ag-lib-init "alien_lib_init" () -> i32)
+(extern-c ag-version "ag_abi_version" () -> i32)
+(extern-c ag-init "ag_init" ((seed i32) (w i32) (h i32)) -> i32)
+(extern-c ag-step "ag_step" ((in c-ptr) (n i32) (ovr c-ptr) (ol i32) (dt i32)) -> i32)
+(extern-c ag-render "ag_render" ((out c-ptr) (cap i32)) -> i32)
+(extern-c ag-last-needed "ag_last_needed" () -> i32)
+(extern-c ag-render-ready "ag_agdl_render_ready" ((out c-ptr) (n i64) (cap i64)) -> i64)
+(extern-c ag-synth "ag_synth_sfx_pcm" ((id i64) (rate i64) (out c-ptr) (n i64)) -> i64)
+
+;; The JNI specification fixes these JNINativeInterface slot numbers.
+;; JNIEnv points at the table pointer, and every slot is eight bytes on Android LP64.
+(def- jni-slot ((env int) (slot i64)) -> int !ffi
+  (ffi-read-ptr (ffi-read-ptr env 0) (fx* slot 8)))
+
+;; Read the length of a non-null Java array.
+(def- array-length ((env int) (a int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (jni-slot env 171) env a))
+
+;; Copy a Java byte array to a native buffer and leave any exception pending.
+(def- get-bytes ((env int) (a int) (n i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni-slot env 200) env a 0 n out)
+  0)
+
+;; JNI jboolean is an unsigned byte.
+(def- exception? ((env int)) -> bool !ffi
+  (not (fx= (call-c-fn (c-fn (c-ptr) -> u8) (jni-slot env 228) env) 0)))
+
+;; Initialize the selected game only after verifying its ABI.
+(def- boot ((env int) (cls int) (seed i64) (w i64) (h i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? env) (not (fx= (ag-lib-init) 0)) (not (fx= (ag-version) 1)))
+    -1
+    (ag-init seed w h)))
+
+;; Allocate both halves of the renderer and unwind a failed setup.
+(def- gl-init ((env int) (cls int)) -> int !ffi
+  (let ((ren (c-malloc (gles/renderer-size))))
+    (cond
+      ((ffi-ptr-null? ren) 0)
+      ((not (fx= (gles/init-cpu ren) 0)) (c-free ren) 0)
+      ((not (fx= (gles/init-gl ren) 0)) (gles/destroy-cpu ren) (c-free ren) 0)
+      (t ren))))
+
+;; Copy a bounded AGDL packet for the parser. Draw only on successful parse.
+(def- gl-draw ((env int) (cls int) (handle int) (a int) (w i64) (h i64)) -> i64 !ffi
+  (when (not (or (ffi-ptr-null? env) (ffi-ptr-null? handle) (ffi-ptr-null? a)))
+    (let ((n (array-length env a)))
+      (when (fx= (guard/g18-jni-agdl-retry-ok? n) 1)
+        (let ((buf (c-malloc n)))
+          (when (not (ffi-ptr-null? buf))
+            (get-bytes env a n buf)
+            (when (and (not (exception? env)) (fx>= (gles/parse-agdl handle buf n) 0))
+              (gles/draw-gl handle w h))
+            (c-free buf))))))
+  0)
+
+;; Release GL resources with the current context before releasing the native allocation.
+(def- gl-destroy ((env int) (cls int) (handle int)) -> i64 !ffi
+  (when (not (ffi-ptr-null? handle))
+    (gles/destroy-gl handle)
+    (gles/destroy-cpu handle)
+    (c-free handle))
+  0)
+
+;; Copy a validated render result into a new Java byte array.
+(def- output-array ((env int) (out int) (n i64) (cap i64)) -> int !ffi
+  (if (fx= (ag-render-ready out n cap) 0)
+    0
+    (let ((a (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (jni-slot env 176) env n)))
+      (if (ffi-ptr-null? a)
+        0
+        (progn
+          (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni-slot env 208) env a 0 n out)
+          a)))))
+
+;; Preserve the 8 KiB first render and bounded single retry.
+(def- render-array ((env int) (out int)) -> int !ffi
+  (let ((n (ag-render out 8192)))
+    (if (not (fx= n -6))
+      (output-array env out n 8192)
+      (let* ((cap (ag-last-needed))
+             (heap (if (fx= (guard/g18-jni-agdl-retry-ok? cap) 1) (c-malloc cap) 0)))
+        (if (ffi-ptr-null? heap)
+          0
+          (let ((res (output-array env heap (ag-render heap cap) cap)))
+            (c-free heap)
+            res))))))
+
+;; Marshal both inputs in order, leaving a pending Java exception untouched.
+(def- step-inputs ((env int) (agin int) (agov int) (n i64) (dt i64) (scratch int)) -> int !ffi
+  (get-bytes env agin n scratch)
+  (if (exception? env)
+    0
+    (let* ((raw-ol (if (ffi-ptr-null? agov) 0 (array-length env agov)))
+           (ol (if (fx< raw-ol 0) 0 raw-ol))
+           (ovr (if (fx= ol 0) 0 (ffi-ptr-add scratch 128))))
+      (cond
+        ((fx= (guard/g18-jni-agov-ok? ol) 0) 0)
+        ((and (fx> ol 0) (progn (get-bytes env agov ol ovr) (exception? env))) 0)
+        ((fx< (ag-step scratch n ovr ol dt) 0) 0)
+        (t (render-array env (ffi-ptr-add scratch 2448)))))))
+
+;; Reserve one native work buffer for AGIN, AGOV and the first render.
+(def- step-with-override ((env int) (cls int) (agin int) (agov int) (dt i64)) -> int !ffi
+  (if (or (ffi-ptr-null? env) (ffi-ptr-null? agin))
+    0
+    (let* ((n (array-length env agin))
+           (scratch (if (fx= (guard/g18-jni-agin-ok? n) 1) (c-malloc 10640) 0)))
+      (if (ffi-ptr-null? scratch)
+        0
+        (let ((res (step-inputs env agin agov n dt scratch)))
+          (c-free scratch)
+          (if (or (ffi-ptr-null? res) (exception? env)) 0 res))))))
+
+;; The plain step uses the same path with no override.
+(def- step ((env int) (cls int) (agin int) (dt i64)) -> int !ffi
+  (step-with-override env cls agin 0 dt))
+
+;; Fill the Java short array with native PCM and clear any JNI copy exception.
+(def- synth ((env int) (cls int) (id i64) (rate i64) (pcm int)) -> i64 !ffi
+  (when (not (or (ffi-ptr-null? env) (ffi-ptr-null? pcm) (fx< id 1)))
+    (let ((n (array-length env pcm)))
+      (when (fx= (guard/g18-jni-pcm-len-ok? n) 1)
+        (let ((buf (c-calloc n 2)))
+          (when (not (ffi-ptr-null? buf))
+            (ag-synth id rate buf (fx* n 2))
+            (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni-slot env 210) env pcm 0 n buf)
+            (c-free buf)
+            (when (exception? env)
+              (call-c-fn (c-fn (c-ptr) -> void) (jni-slot env 17) env)))))))
+  0)
+
+;; The Java long handle is the renderer address. Android 11 and later tag bits 56..63 of arm64 heap pointers, which
+;; the checked i64 conversion rejects, so all three handle signatures use c-ptr to pass the 64 bits unchanged.
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeBoot" boot
+          ((env c-ptr) (cls c-ptr) (seed i32) (w i32) (h i32)) -> i32 :on-error -1)
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeGlInit" gl-init
+          ((env c-ptr) (cls c-ptr)) -> c-ptr :on-error 0)
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeGlDrawAgdl" gl-draw
+          ((env c-ptr) (cls c-ptr) (handle c-ptr) (data c-ptr) (w i32) (h i32)) -> void)
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeGlDestroy" gl-destroy
+          ((env c-ptr) (cls c-ptr) (handle c-ptr)) -> void)
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeStepAndRender" step
+          ((env c-ptr) (cls c-ptr) (agin c-ptr) (dt i32)) -> c-ptr)
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeStepWithOvr" step-with-override
+          ((env c-ptr) (cls c-ptr) (agin c-ptr) (agov c-ptr) (dt i32)) -> c-ptr)
+(export-c "Java_org_alienlang_games_AlienGameBridge_nativeSynthSfxPcm" synth
+          ((env c-ptr) (cls c-ptr) (id i32) (rate i32) (pcm c-ptr)) -> void)
+
+(export-c "ag_gles3_struct_size" gles/renderer-size () -> u64)
+(export-c "ag_gles3_init_cpu" gles/init-cpu ((ren c-ptr)) -> i32 :on-error -1)
+(export-c "ag_gles3_destroy_cpu" gles/destroy-cpu ((ren c-ptr)) -> void)
+(export-c "ag_gles3_parse_agdl" gles/parse-agdl ((ren c-ptr) (dl c-ptr) (n u32)) -> i32 :on-error -1)
+(export-c "ag_gles3_init_gl" gles/init-gl ((ren c-ptr)) -> i32 :on-error -1)
+(export-c "ag_gles3_destroy_gl" gles/destroy-gl ((ren c-ptr)) -> void)
+(export-c "ag_gles3_draw_gl" gles/draw-gl ((ren c-ptr) (w i32) (h i32)) -> void)

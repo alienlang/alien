@@ -1,0 +1,60 @@
+;;; Emulate AArch64 Top Byte Ignore for user-space loads and stores on x86-64 Linux.
+;;; A non-canonical address faults on x86-64. The fault handler removes the 0xb4 tag from the address
+;;; registers of that instruction, single-steps it, then puts the tag back. Data registers keep their tags,
+;;; so a tagged pointer that the program stores or returns stays tagged. One thread may touch the tagged heap at a time.
+;;; An Alien function may not run in a signal handler, so the handlers use only static words and one system call.
+
+(static-i64 tagged 0)  ; bit i: ucontext word 5+i held a tag when the instruction first faulted
+(static-i64 strip 0)   ; the subset of those registers stripped for the current attempt, or 0
+(static-i64 fault-pc 0)
+(static-buf saved 120 :align 8) ; original values of the fifteen registers
+
+;; Return a mask of the ucontext words 5..19 (every general register except rsp) that carry the 0xb4 tag.
+(def- tag-mask ((uc (ptr u64 mut))) -> i64
+  (let ((i i64 0) (mask i64 0))
+    (while (< i 15)
+      (let ((v i64 (ptr-load-u64 uc (+ i 5))))
+        (put-u64! saved (* i 8) v)
+        (if (= (bit-and (shr v 56) 255) 180) (set! mask (bit-or mask (shl 1 i)))))
+      (set! i (+ i 1)))
+    (return mask)))
+
+;; Load the saved registers, with the tag removed from the ones in the strip mask.
+(def- load-regs ((uc (ptr u64 mut)) (mask i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 15)
+      (let ((v i64 (load-u64 saved (* i 8))))
+        (if (= (bit-and (shr mask i) 1) 1) (set! v (bit-and v 72057594037927935)))
+        (ptr-put-u64! uc (+ i 5) v))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; SIGSEGV and SIGBUS handler. x86-64 raises SIGBUS when the base register is rbp. Submasks are tried in increasing
+;; order, so the first one that works holds only address registers. A fault that no submask resolves is a real one
+;; and ends the process with status 139.
+(def ag_tbi_on_fault ((sig i64) (info i64) (uc (ptr u64 mut))) -> i64
+  (let ((pc i64 (ptr-load-u64 uc 21)))
+    (if (or (= (static-get strip) 0) (!= pc (static-get fault-pc)))
+      (progn
+        (static-set! tagged (call-leaf tag-mask uc))
+        (static-set! fault-pc pc)
+        (static-set! strip 0)))
+    (let ((next i64 (bit-and (- (static-get strip) (static-get tagged)) (static-get tagged))))
+      (if (= next 0) (return (linux-syscall 231 139)))
+      (static-set! strip next)
+      (call-leaf load-regs uc next)
+      (ptr-put-u64! uc 22 (bit-or (ptr-load-u64 uc 22) 256))
+      (return 0))))
+
+;; SIGTRAP handler. Restore the tag of each stripped register that the instruction did not change.
+(def ag_tbi_on_step ((sig i64) (info i64) (uc (ptr u64 mut))) -> i64
+  (let ((i i64 0) (mask i64 (static-get strip)))
+    (while (< i 15)
+      (let ((v i64 (load-u64 saved (* i 8))))
+        (if (and (= (bit-and (shr mask i) 1) 1)
+                 (= (ptr-load-u64 uc (+ i 5)) (bit-and v 72057594037927935)))
+          (ptr-put-u64! uc (+ i 5) v)))
+      (set! i (+ i 1)))
+    (static-set! strip 0)
+    (ptr-put-u64! uc 22 (bit-and (ptr-load-u64 uc 22) -257))
+    (return 0)))

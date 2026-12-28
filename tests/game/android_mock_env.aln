@@ -1,0 +1,134 @@
+;;; LP64 JNIEnv with fault-counting array callbacks, shared by the Android JNI drivers. Each driver exports the
+;;; mock_* callbacks, and android_jni_callbacks_s.aln lets the linker hand mk-env their addresses, because a
+;;; shared-runtime object cannot make its own callbacks and a static link cannot find them with dlsym.
+
+(module android_mock_env
+  (export wd wd! bump! arr-len arr-data mock-get-array-length mock-get-byte-region mock-set-byte-region
+          mock-set-short-region mock-new-byte-array mock-exception-check mock-exception-clear mk-env free-allocs mk-mock-arr)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-callback "jni_test_callback" ((i i64)) -> c-ptr)
+
+  ;; Mock JNIEnv block (2168 bytes): +0 function table, +8 live NewByteArray count, +16 pending
+  ;; exception, +24 recorded faults, 32 allocation pointers at +32, GetByteArrayRegion calls at +288,
+  ;; at +296 a flag that makes SetByteArrayRegion leave an exception pending, fault controls at +304
+  ;; (GetByteArrayRegion calls left before one raises) and +312 (NewByteArray calls that return null),
+  ;; SetByteArrayRegion and SetShortArrayRegion calls at +320 and +328, and the JNI table at +336.
+  (def wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+
+  ;; Writes one 64-bit word of a mock or fixture block.
+  (def wd! ((p int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p o v) v))
+
+  ;; Records one fault at offset o. A callback cannot abort the way a C assert can, because the
+  ;; trampoline would turn that into a sentinel, so main checks the fault count instead.
+  (def bump! ((p int) (o i64)) -> i64 !ffi (wd! p o (fx+ (wd p o) 1)))
+
+  ;; Length of the 16-byte mock array at a (int32 at +0, data at +8), or 0 for null.
+  (def arr-len ((a int)) -> i64 !ffi (if (= a 0) 0 (ffi-read-i32 a 0)))
+
+  ;; Data pointer of the mock array at a, or null for null.
+  (def arr-data ((a int)) -> int !ffi (if (= a 0) 0 (ffi-read-ptr a 8)))
+
+  ;; Copies l elements of unit bytes between a mock array and buf through libc memcpy, so
+  ;; AddressSanitizer sees both ends and catches undersized engine buffers. Anything outside
+  ;; the array, and any null buffer, records a fault and copies nothing.
+  (def- mock-copy ((env int) (a int) (s i64) (l i64) (buf int) (unit i64) (to-buf bool)) -> i64 !ffi
+    (if (and (not (= a 0)) (not (= buf 0)) (not (= (arr-data a) 0))
+             (fx>= s 0) (fx>= l 0) (fx<= (fx+ s l) (arr-len a)))
+      (let ((span (ffi-ptr-add (arr-data a) (fx* s unit))) (n (fx* l unit)))
+        (if (fx> n 0)
+          (progn (if to-buf (c-memcpy buf span n) (c-memcpy span buf n)) n)
+          0))
+      (bump! env 24)))
+
+  ;; GetArrayLength callback for the LP64 JNI table.
+  (def mock-get-array-length ((env int) (a int)) -> i64 !ffi (progn env (arr-len a)))
+
+  ;; Spend one call of a fault countdown at o. True when this call is the one that was armed.
+  (def- armed? ((env int) (o i64)) -> bool !ffi
+    (let ((n (wd env o)))
+      (if (fx> n 0) (progn (wd! env o (fx- n 1)) (fx= n 1)) nil)))
+
+  ;; Copies bytes out of a mock array, then raises an exception when the countdown at +304 runs out.
+  (def mock-get-byte-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+    (bump! env 288)
+    (let ((rc (mock-copy env a s l buf 1 t)))
+      (if (armed? env 304) (wd! env 16 1) nil)
+      rc))
+
+  ;; Copies bytes into a mock array, then raises an exception when the flag at +296 is set.
+  (def mock-set-byte-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+    (bump! env 320)
+    (if (fx= (wd env 296) 0) nil (wd! env 16 1))
+    (mock-copy env a s l buf 1 nil))
+
+  ;; Copies 16-bit elements into a mock array.
+  (def mock-set-short-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+    (bump! env 328)
+    (mock-copy env a s l buf 2 nil))
+
+  ;; Allocates a tracked zeroed byte array of l bytes, or records a fault for a negative length
+  ;; or past 32 live arrays. An armed call at +312 returns null the way an out-of-memory JVM does.
+  (def mock-new-byte-array ((env int) (l i64)) -> int !ffi
+    (cond
+      ((armed? env 312) 0)
+      ((or (fx< l 0) (fx>= (wd env 8) 32)) (progn (bump! env 24) 0))
+      (t
+       (let ((a (c-calloc 1 16)))
+         (if (= a 0)
+           (progn (bump! env 24) 0)
+           (let ((data (c-calloc (if (fx> l 0) l 1) 1)))
+             (if (= data 0)
+               (progn (c-free a) (bump! env 24) 0)
+               (progn
+                 (ffi-write-i32 a 0 l)
+                 (ffi-write-ptr a 8 data)
+                 (ffi-write-ptr env (fx+ 32 (fx* 8 (wd env 8))) a)
+                 (bump! env 8)
+                 a))))))))
+
+  ;; Reports whether an exception is pending. Returning bool keeps any nonzero
+  ;; flag true where the header declares jboolean.
+  (def mock-exception-check ((env int)) -> bool !ffi (not (fx= (wd env 16) 0)))
+
+  ;; Clears the mock pending-exception flag.
+  (def mock-exception-clear ((env int)) -> i64 !ffi (wd! env 16 0))
+
+  ;; Point one JNI table slot at callback i of the linker-filled table.
+  (def- set-slot! ((table int) (slot i64) (i i64)) -> i64 !ffi
+    (progn (ffi-write-ptr table (fx* slot 8) (c-callback i)) 0))
+
+  ;; Builds a zeroed JNIEnv block whose 229-slot table holds the mock callbacks, or null on allocation failure.
+  ;; The JNI specification fixes the slot numbers.
+  (def mk-env () -> int !ffi
+    (let ((env (c-calloc 1 2168)))
+      (if (= env 0)
+        0
+        (let ((table (ffi-ptr-add env 336)))
+          (ffi-write-ptr env 0 table)
+          (set-slot! table 17 0)
+          (set-slot! table 171 1)
+          (set-slot! table 176 2)
+          (set-slot! table 200 3)
+          (set-slot! table 208 4)
+          (set-slot! table 210 5)
+          (set-slot! table 228 6)
+          env))))
+
+  ;; Frees every tracked NewByteArray result from slot i on, then resets the live count.
+  (def free-allocs ((env int) (i i64)) -> i64 !ffi
+    (if (fx>= i (wd env 8))
+      (wd! env 8 0)
+      (let ((a (ffi-read-ptr env (fx+ 32 (fx* 8 i)))))
+        (c-free (arr-data a))
+        (c-free a)
+        (free-allocs env (fx+ i 1)))))
+
+  ;; Build MockByteArray/MockShortArray struct (16 B: int32 len at +0, ptr data at +8).
+  (def mk-mock-arr ((n i64) (buf int)) -> int !ffi
+    (if (and (fx> n 0) (= buf 0))
+      0
+      (let ((a (c-calloc 1 16)))
+        (if (= a 0) 0 (progn (ffi-write-i32 a 0 n) (ffi-write-ptr a 8 buf) a))))))

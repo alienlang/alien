@@ -6,7 +6,6 @@
 (import deflate :as z)
 (import sjson :as j)
 (import sh :as sh)
-(import san_probe :as sp)
 (import str :as s)
 
 ;; Fail loudly on any broken static, CLI, or cross-compile invariant.
@@ -198,22 +197,53 @@
                (nm (if (null toks) "" (car (reverse toks)))))
           (extract-java-natives (cdr lines) (if (fx> (len nm) 0) (cons nm acc) acc)))))))
 
-;; Verify every declared Java native method has a matching JNI C symbol export.
-(def- check-jni-symbols ((fns (list str)) (jni-src str)) -> bool
-  (if (null fns)
-    t
-    (let ((fn (car fns)))
-      (chk (s/contains jni-src (cat "Java_org_alienlang_games_AlienGameBridge_" fn "("))
-           (cat "missing JNI C export for " fn))
-      (check-jni-symbols (cdr fns) jni-src))))
+;; Read the Java class that loads the bridge.
+(def- java-bridge-source () -> str !fs-ro
+  (read-file "ext/game/android/java/org/alienlang/games/AlienGamesActivity.java"))
 
-;; Check Android Java <-> JNI 7/7 native symbol parity.
+;; List the native names from the Java class that loads the bridge.
+(def- java-natives () -> (list str) !fs-ro
+  (extract-java-natives (s/split-lines (java-bridge-source)) nil))
+
+;; Match every Java method name to an exact ELF export.
+(def- check-jni-symbols ((fns (list str)) (exports (list str))) -> bool
+  (or (null fns)
+      (and (member (cat "Java_org_alienlang_games_AlienGameBridge_" (car fns)) exports)
+           (check-jni-symbols (cdr fns) exports))))
+
+;; Collect the C names of the Java entry points that the bridge source exports.
+(def- bridge-exports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let ((parts (s/split-str (car lines) "\"")))
+      (bridge-exports (cdr lines)
+                      (if (and (s/starts-with (car lines) "(export-c \"Java_") (fx> (len parts) 2))
+                        (cons (nth 1 parts) acc)
+                        acc)))))
+
+;; Describe a mismatch between the seven Java native methods and the bridge exports, or return "".
+(def- jni-parity-error ((java str) (exports (list str))) -> str
+  (let ((fns (extract-java-natives (s/split-lines java) nil)))
+    (cond
+      ((not (fx= (len fns) 7)) (cat "expected 7 Android native JNI methods, got " (str (len fns))))
+      ((not (fx= (len exports) 7)) (cat "expected 7 JNI bridge exports, got " (str (len exports))))
+      ((not (check-jni-symbols fns exports))
+       (cat "Java native methods " (str fns) " do not match the JNI bridge exports " (str exports)))
+      (t ""))))
+
+;; Compare the Java declarations with the bridge source. This needs no build tool, so it runs on every host.
+;; A renamed and a deleted nativeGlDestroy declaration must both be reported.
 (def- check-android-jni () -> bool !fs-ro
-  (let* ((java-src (read-file "ext/game/android/java/org/alienlang/games/AlienGamesActivity.java"))
-         (jni-src (read-file "ext/game/android/jni/alien_game_jni.c"))
-         (fns (extract-java-natives (s/split-lines java-src) nil)))
-    (chk (fx= (len fns) 7) (cat "expected 7 Android native JNI methods, got " (str (len fns))))
-    (check-jni-symbols fns jni-src)))
+  (let* ((java (java-bridge-source))
+         (exports (bridge-exports (s/split-lines (read-file "ext/game/android/jni/alien_game_jni.aln")) nil))
+         (decl "static native void nativeGlDestroy(long handle);")
+         (err (jni-parity-error java exports)))
+    (chk (equal err "") err)
+    (chk (s/contains (jni-parity-error (s/replace-all java decl "static native void nativeGlDispose(long handle);") exports)
+                     "do not match")
+         "the JNI parity check must report a renamed nativeGlDestroy")
+    (chk (s/contains (jni-parity-error (s/replace-all java decl "") exports) "got 6")
+         "the JNI parity check must report a deleted nativeGlDestroy")))
 
 ;; Return the first existing `<root>/build/cmake/android.toolchain.cmake` from candidate NDK roots, or "".
 (def- find-ndk-toolchain ((cands (list str))) -> str !fs-ro
@@ -224,133 +254,6 @@
         (find-ndk-toolchain (cdr cands))
         (let ((tc (sh/path-join root "build/cmake/android.toolchain.cmake")))
           (if (sh/file-p tc) tc (find-ndk-toolchain (cdr cands))))))))
-
-;; Verify native cross-target object emission for iOS arm64 Mach-O (0xfeedfacf LE) and Android arm64 ELF (\x7fELF).
-(def- check-mobile-cross-objs () -> bool (!io !fs !fs-ro !exec)
-  (let* ((_ (sh/mkdir-p "build/games/native"))
-         (ios-o "build/games/native/saucer_breaker_ios_arm64.o")
-         (and-o "build/games/native/saucer_breaker_android_arm64.o")
-         (r1 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-apple-ios" "-O2" "--lib" "--strict-types"
-                                "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
-                                "--out-obj" ios-o) ""))
-         (r2 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-linux-android" "-O2" "--lib" "--strict-types"
-                                "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
-                                "--out-obj" and-o) ""))
-         (ag-x64 "build/games/native/ag_agdl_s_x64.o")
-         (ag-a64 "build/games/native/ag_agdl_s_a64.o")
-         (r3 (sh/exec-cmd (list "./build/alien" "--target" "x86-64-none" "-O2" "--verify-ir" "--hidden"
-                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-x64) ""))
-         (r4 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-none" "-O2" "--verify-ir" "--hidden"
-                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-a64) "")))
-    (chk (fx= (at r1 0) 0) (cat "iOS arm64 cross-compile failed: " (at r1 2)))
-    (chk (fx= (at r2 0) 0) (cat "Android arm64 cross-compile failed: " (at r2 2)))
-    (chk (fx= (at r3 0) 0) (cat "Typed Alien-S x86-64-none ag_agdl_s failed: " (at r3 2)))
-    (chk (fx= (at r4 0) 0) (cat "Typed Alien-S aarch64-none ag_agdl_s failed: " (at r4 2)))
-    (let ((ib (read-file ios-o))
-          (ab (read-file and-o))
-          (gx (read-file ag-x64))
-          (ga (read-file ag-a64))
-          (cm (read-file "ext/game/android/CMakeLists.txt")))
-      (chk (and (fx>= (len ib) 4)
-                (fx= (byte ib 0) 207) (fx= (byte ib 1) 250) (fx= (byte ib 2) 237) (fx= (byte ib 3) 254))
-           "iOS object must carry 64-bit Mach-O LE magic 0xfeedfacf")
-      (chk (and (fx>= (len ab) 4)
-                (fx= (byte ab 0) 127) (fx= (byte ab 1) 69) (fx= (byte ab 2) 76) (fx= (byte ab 3) 70))
-           "Android object must carry 64-bit ELF magic \\x7fELF")
-      (chk (and (fx>= (len gx) 4)
-                (fx= (byte gx 0) 127) (fx= (byte gx 1) 69) (fx= (byte gx 2) 76) (fx= (byte gx 3) 70)
-                (fx>= (len ga) 4)
-                (fx= (byte ga 0) 127) (fx= (byte ga 1) 69) (fx= (byte ga 2) 76) (fx= (byte ga 3) 70))
-           "Typed Alien-S ag_agdl_s objects must carry 64-bit ELF magic \\x7fELF")
-      (chk (and (s/contains cm "ag_agdl_s.aln") (s/contains cm "ag_agdl_s.o")
-                (s/contains cm "--hidden") (s/contains cm "-fvisibility=hidden")
-                (s/contains cm "jni_exports.map") (s/contains cm "--version-script=")
-                (s/contains cm "add_library(alien_game_jni SHARED jni/alien_game_jni.c jni/alien_game_gles3.c \"${AG_AGDL_OBJ}\")"))
-           "Android CMakeLists.txt must compile with --hidden/-fvisibility=hidden + version-script and link ag_agdl_s.o")
-      (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-             (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-             (host-obj (if (equal arch "aarch64") ag-a64 ag-x64))
-             (gles-o "build/games/native/alien_game_gles3_chk.o")
-             (gles-so "build/games/native/libalien_game_gles3_chk.so"))
-        (if (equal os "Linux")
-          (let* ((rc (sh/exec-cmd (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden" "-fPIC" "-c"
-                                        "-Itests/game/mock_jni" "-Iext/game/native"
-                                        "ext/game/android/jni/alien_game_gles3.c" "-o" gles-o) ""))
-                 (rl (if (fx= (at rc 0) 0)
-                       (sh/exec-cmd (list "cc" "-shared" "-Wl,--no-undefined" gles-o host-obj "-lm" "-o" gles-so) "")
-                       rc))
-                 (rd-bin (or (sh/which "readelf") "")))
-            (chk (fx= (at rl 0) 0) (cat "alien_game_gles3.o + ag_agdl_s.o shared link failed: " (at rl 2)))
-            (if (not (equal rd-bin ""))
-              (let* ((rs (sh/exec-cmd (list rd-bin "--dyn-syms" "-W" gles-so) ""))
-                     (ds (at rs 1)))
-                (chk (and (fx= (at rs 0) 0)
-                          (not (s/contains ds "ag_agdl_"))
-                          (not (s/contains ds "ag_gles3_"))
-                          (not (s/contains ds "ag_synth_"))
-                          (not (s/contains ds "ag_udiv"))
-                          (not (s/contains ds "ag_isqrt")))
-                     (cat "libalien_game_gles3_chk.so must export 0 internal ag_* symbols in .dynsym: " ds)))
-              t))
-          t)
-        (let ((cm-bin (or (sh/which "cmake") ""))
-              (cm-dir "build/games/native/cmake_chk")
-              (cm-a64 "build/games/native/cmake_chk_a64")
-              (cwd (or (sh/cwd) ".")))
-          (if (equal cm-bin "")
-            (print "[SKIP] test_games_web_static (CMake configure): cmake not found")
-            (let* ((_ (sh/exec-cmd (list "rm" "-rf" cm-dir cm-a64) ""))
-                   (rcm (sh/exec-cmd (list cm-bin "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" cm-dir
-                                           "-DANDROID_ABI=x86_64"
-                                           (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))
-                                           (cat "-DALIEN_GAME_OBJ=" (sh/path-join cwd and-o))) ""))
-                   (rcm-a (sh/exec-cmd (list cm-bin "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" cm-a64
-                                             "-DANDROID_ABI=arm64-v8a"
-                                             (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))
-                                             (cat "-DALIEN_GAME_OBJ=" (sh/path-join cwd and-o))) ""))
-                   (ltxt-p (sh/path-join cm-dir "CMakeFiles/alien_game_jni.dir/link.txt"))
-                   (bmk-x (sh/path-join cm-dir "CMakeFiles/alien_game_jni.dir/build.make"))
-                   (bmk-a (sh/path-join cm-a64 "CMakeFiles/alien_game_jni.dir/build.make")))
-              (chk (and (fx= (at rcm 0) 0) (fx= (at rcm-a 0) 0))
-                   (cat "CMake configure ext/game/android failed: " (at rcm 2) (at rcm-a 2)))
-              (chk (and (sh/file-p ltxt-p)
-                        (s/contains (read-file ltxt-p) "ag_agdl_s.o")
-                        (s/contains (read-file ltxt-p) "saucer_breaker_android_arm64.o")
-                        (sh/file-p bmk-x) (s/contains (read-file bmk-x) "--target x86-64-none")
-                        (sh/file-p bmk-a) (s/contains (read-file bmk-a) "--target aarch64-none"))
-                   "CMake alien_game_jni rules must dispatch x86-64-none/aarch64-none and link ag_agdl_s.o + game obj"))))
-        (let* ((ndk-cc (or (sh/which "aarch64-linux-android29-clang") ""))
-               (cm-bin (or (sh/which "cmake") ""))
-               (cwd (or (sh/cwd) "."))
-               (ndk-cc-real
-                 (if (equal ndk-cc "")
-                   ""
-                   (let ((rl (sh/exec-cmd (list "readlink" "-f" ndk-cc) "")))
-                     (if (and (fx= (at rl 0) 0) (not (equal (s/trim (at rl 1)) ""))) (s/trim (at rl 1)) ndk-cc))))
-               (cc-root
-                 (if (equal ndk-cc-real "")
-                   ""
-                   (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname ndk-cc-real))))))))
-               (tc-file
-                 (find-ndk-toolchain
-                   (list (or (sh/getenv "ANDROID_NDK_HOME") "")
-                         (or (sh/getenv "ANDROID_NDK_ROOT") "")
-                         (or (sh/getenv "NDK_HOME") "")
-                         cc-root))))
-          (if (or (equal cm-bin "") (equal tc-file ""))
-            (progn (print "[SKIP] test_games_web_static (Android NDK CMake alien_game_jni build): Android NDK toolchain or cmake not found") t)
-            (let* ((ndk-dir "build/games/native/cmake_ndk_a64")
-                   (_ (sh/exec-cmd (list "rm" "-rf" ndk-dir) ""))
-                   (rc (sh/exec-cmd (list cm-bin "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" ndk-dir
-                                          (cat "-DCMAKE_TOOLCHAIN_FILE=" tc-file)
-                                          "-DANDROID_ABI=arm64-v8a" "-DANDROID_PLATFORM=android-29"
-                                          "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-undefined"
-                                          (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))
-                                          (cat "-DALIEN_GAME_OBJ=" (sh/path-join cwd and-o))) ""))
-                   (rb (if (fx= (at rc 0) 0)
-                         (sh/exec-cmd (list cm-bin "--build" ndk-dir "--target" "alien_game_jni") "")
-                         rc)))
-              (chk (fx= (at rb 0) 0) (cat "Android NDK CMake build of alien_game_jni failed: " (at rb 2))))))))))
 
 ;; Probe PATH, then the conventional LLVM prefix (leaf_obj_audit's lookup; sh/which skips user-local toolchains).
 (def- find-tool ((name str)) -> (? str) (!exec !fs-ro)
@@ -372,188 +275,197 @@
 (def- all-java-p ((syms (list str))) -> bool
   (or (null syms) (and (s/starts-with (car syms) "Java_") (all-java-p (cdr syms)))))
 
-;; Link objs under version script map-p (ld.lld --no-undefined-version) and return the exported dynamic symbols.
+;; Link Android objects under the production map, preserving 16 KiB alignment and return the exported dynamic symbols.
 (def- jni-exports ((ld str) (re str) (objs (list str)) (map-p str) (so str)) -> (list str) (!fs-ro !exec)
-  (let* ((link (list ld "-shared" "--no-undefined-version" (cat "--version-script=" map-p) "-o" so))
+  (let* ((link (list ld "-shared" "-z" "max-page-size=16384" "--no-undefined-version" (cat "--version-script=" map-p) "-o" so))
          (rl (sh/exec-cmd (append link objs) ""))
          (_l (chk (fx= (at rl 0) 0) (cat "JNI .so link with " map-p " failed: " (at rl 2))))
          (rs (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
          (_r (chk (fx= (at rs 0) 0) (cat "readelf failed on " so ": " (at rs 2)))))
     (dyn-exports (s/split-lines (at rs 1)) nil)))
 
-;; The CMake map must export only the 7 Java_* methods; without `local: *;` the default-visibility ag_* stub
-;; must leak, and an undefined literal must fail the link. Every output stays under wd.
-(def- run-jni-version-script ((ld str) (re str) (wd str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (ag-o (if (equal arch "aarch64")
-                 "build/games/native/ag_agdl_s_a64.o"
-                 "build/games/native/ag_agdl_s_x64.o"))
-         (jni-o (sh/path-join wd "alien_game_jni.o"))
-         (gles-o (sh/path-join wd "alien_game_gles3.o"))
-         (stub-c (sh/path-join wd "ag_stub.c"))
-         (stub-o (sh/path-join wd "ag_stub.o"))
-         (_s (write-file stub-c "int ag_init(void) { return 0; }\nint ag_step(void) { return 1; }\n"))
-         (cc (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"
-                   "-Itests/game/mock_jni" "-Iext/game/native" "-c"))
-         (c1 (sh/exec-cmd (append cc (list "ext/game/android/jni/alien_game_jni.c" "-o" jni-o)) ""))
-         (c2 (sh/exec-cmd (append cc (list "ext/game/android/jni/alien_game_gles3.c" "-o" gles-o)) ""))
-         (c3 (sh/exec-cmd (append cc (list stub-c "-o" stub-o)) ""))
-         (_c (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0))
-                  (cat "JNI object compile failed: " (at c1 2) (at c2 2) (at c3 2))))
-         (objs (list jni-o gles-o ag-o stub-o))
-         (so (sh/path-join wd "libalien_game_jni.so"))
-         (map-p "build/games/native/cmake_chk/jni_exports.map")
-         (syms (jni-exports ld re objs map-p so))
-         (_e (chk (and (fx= (len syms) 7) (all-java-p syms))
-                  (cat "JNI .so must export exactly 7 Java_* symbols: " (str syms))))
+;; Omitting local visibility leaks game exports; an undefined explicit JNI name fails the link.
+(def- check-jni-map-faults ((ld str) (re str) (wd str) (objs (list str)) (map-p str) (so str))
+    -> bool (!io !fs !fs-ro !exec)
+  (let* ((original (read-file map-p))
          (open-p (sh/path-join wd "no_local_jni_exports.map"))
-         (_o (write-file open-p (s/replace-all (read-file map-p) "  local:\n    *;\n" "")))
+         (_ (write-file open-p (s/replace-all original "  local:\n    *;\n" "")))
          (leaked (jni-exports ld re objs open-p so))
-         (_k (chk (and (fx> (len leaked) 7) (member "ag_init" leaked) (member "ag_step" leaked))
-                  (cat "dropping `local: *;` must leak the ag_* symbols: " (str leaked))))
+         (_ (chk (and (fx> (len leaked) 7) (member "ag_init" leaked) (member "ag_step" leaked))
+                 "dropping local visibility must leak the game ABI"))
          (bad-p (sh/path-join wd "undefined_jni_exports.map"))
-         (_w (write-file bad-p (s/replace-all (read-file map-p) "Java_*;" "Java_*;\n    JNI_OnLoad;")))
-         (rb (sh/exec-cmd (append (list ld "-shared" "--no-undefined-version" (cat "--version-script=" bad-p)
-                                        "-o" so)
-                                  objs) "")))
+         (_ (write-file bad-p (s/replace-all original "Java_*;" "Java_*;\n    JNI_OnLoad;")))
+         (rb (sh/exec-cmd (append (list ld "-shared" "--no-undefined-version"
+                                        (cat "--version-script=" bad-p) "-o" so) objs) "")))
     (chk (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad"))
-         "ld.lld --no-undefined-version must reject an undefined JNI_OnLoad entry")))
-
-;; Run the JNI version-script gate in a private temp dir against the map check-mobile-cross-objs generated.
-(def- check-jni-version-script () -> bool (!io !fs !fs-ro !exec !try)
-  (let ((ld (find-tool "ld.lld"))
-        (re (find-tool "readelf"))
-        (cm (sh/which "cmake"))
-        (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
-    (if (or (not (equal os "Linux")) (null ld) (null re) (null cm))
-      (progn (print "[SKIP] test_games_web_static (JNI version script): Linux, ld.lld, readelf or cmake not found") t)
-      (sh/with-temp-dir "ag-jni-vs-" (lambda ((wd str)) -> bool (run-jni-version-script ld re wd))))))
-
-;; Replace `old` with `rep` in `txt`, failing loudly unless `old` occurs exactly once.
-(def- patch-gl3-once ((txt str) (old str) (rep str)) -> str
-  (let* ((i (string-find txt old 0))
-         (_1 (chk (fx>= i 0) (cat "generated gl3.h missing expected prototype: " old)))
-         (j (string-find txt old (fx+ i (len old))))
-         (_2 (chk (fx< j 0) (cat "generated gl3.h matched prototype more than once: " old))))
-    (cat (sub txt 0 i) rep (sub txt (fx+ i (len old)) (len txt)))))
-
-;; Tighten the compiler-generated `void *` pointer parameters in `gl3.h` to the exact GLES3 typed pointer signatures
-;; so wrong-pointer call mistakes in `alien_game_gles3.c` fail compilation under `-Werror`.
-(def- patch-gl3-header ((h0 str)) -> str
-  (let* ((h1 (patch-gl3-once h0 "void glShaderSource(uint32_t sh, int32_t cnt, void *src, void *lens);"
-                             "void glShaderSource(uint32_t sh, int32_t cnt, const char *const *src, const int32_t *lens);"))
-         (h2 (patch-gl3-once h1 "void glGetShaderiv(uint32_t sh, uint32_t pname, void *val);"
-                             "void glGetShaderiv(uint32_t sh, uint32_t pname, int32_t *val);"))
-         (h3 (patch-gl3-once h2 "void glGetProgramiv(uint32_t prog, uint32_t pname, void *val);"
-                             "void glGetProgramiv(uint32_t prog, uint32_t pname, int32_t *val);"))
-         (h4 (patch-gl3-once h3 "void glGenVertexArrays(int32_t cnt, void *arrs);"
-                             "void glGenVertexArrays(int32_t cnt, uint32_t *arrs);"))
-         (h5 (patch-gl3-once h4 "void glGenBuffers(int32_t cnt, void *bufs);"
-                             "void glGenBuffers(int32_t cnt, uint32_t *bufs);"))
-         (h6 (patch-gl3-once h5 "void glDeleteVertexArrays(int32_t cnt, void *arrs);"
-                             "void glDeleteVertexArrays(int32_t cnt, const uint32_t *arrs);"))
-         (h7 (patch-gl3-once h6 "void glDeleteBuffers(int32_t cnt, void *bufs);"
-                             "void glDeleteBuffers(int32_t cnt, const uint32_t *bufs);"))
-         (h8 (patch-gl3-once h7 "void glBufferData(uint32_t tgt, int64_t sz, void *data, uint32_t usage);"
-                             "void glBufferData(uint32_t tgt, int64_t sz, const void *data, uint32_t usage);"))
-         (h9 (patch-gl3-once h8 "void glVertexAttribPointer(uint32_t idx, int32_t sz, uint32_t ty, uint32_t norm, int32_t stride, void *pointer);"
-                             "void glVertexAttribPointer(uint32_t idx, int32_t sz, uint32_t ty, uint32_t norm, int32_t stride, const void *pointer);")))
-    (patch-gl3-once h9 "void glBufferSubData(uint32_t tgt, int64_t off, int64_t sz, void *data);"
-                    "void glBufferSubData(uint32_t tgt, int64_t off, int64_t sz, const void *data);")))
-
-;; Build and exercise the Android GL calls against compiler-emitted gl3.h prototypes and Pure-Alien GLES3 mocks.
-(def- run-gles3-draw ((cc str) (wd str) (fs-tgt str) (host-tgt str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((hdr-dir (sh/path-join wd "GLES3"))
-         (hdr-p (sh/path-join hdr-dir "gl3.h"))
-         (ag-o (sh/path-join wd "ag_agdl_s.o"))
-         (draw-o (sh/path-join wd "ag_gles3_draw_s.o"))
-         (drv-o (sh/path-join wd "gles3_drv.o"))
-         (bin (sh/path-join wd "test_android_gles3_draw"))
-         (_d (sh/mkdir-p hdr-dir))
-         (ag (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
-                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-o) ""))
-         (draw (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
-                                  "--emit-struct-defs" "--emit-header" (sh/path-join wd "ag_gles3_draw_s.h")
-                                  "--file" "ext/game/native/ag_gles3_draw_s.aln" "--out-obj" draw-o) ""))
-         (drv (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                 "--caps" "ffi,io" "--target" host-tgt "--emit-header" hdr-p
-                                 "--file" "tests/game/test_android_gles3_draw_driver.aln" "--out-obj" drv-o) ""))
-         (_o (chk (and (fx= (at ag 0) 0) (fx= (at draw 0) 0) (fx= (at drv 0) 0))
-                  (cat "GLES3 test Alien objects failed: " (at ag 2) (at draw 2) (at drv 2))))
-         (_h (write-file hdr-p (patch-gl3-header (read-file hdr-p))))
-         (gl-defs (list "-DGLenum=uint32_t" "-DGLuint=uint32_t" "-DGLbitfield=uint32_t"
-                        "-DGLint=int32_t" "-DGLsizei=int32_t" "-DGLintptr=int64_t" "-DGLsizeiptr=int64_t"
-                        "-DGLboolean=uint8_t" "-DGLfloat=float"
-                        "-DGL_FALSE=0" "-DGL_TRUE=1" "-DGL_ONE=1" "-DGL_TRIANGLES=0x0004"
-                        "-DGL_DEPTH_BUFFER_BIT=0x0100" "-DGL_COLOR_BUFFER_BIT=0x4000" "-DGL_LEQUAL=0x0203"
-                        "-DGL_SRC_ALPHA=0x0302" "-DGL_ONE_MINUS_SRC_ALPHA=0x0303" "-DGL_DEPTH_TEST=0x0B71"
-                        "-DGL_BLEND=0x0BE2" "-DGL_FLOAT=0x1406" "-DGL_ARRAY_BUFFER=0x8892"
-                        "-DGL_STREAM_DRAW=0x88E0" "-DGL_FRAGMENT_SHADER=0x8B30" "-DGL_VERTEX_SHADER=0x8B31"
-                        "-DGL_COMPILE_STATUS=0x8B81" "-DGL_LINK_STATUS=0x8B82"))
-         (link (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-D__ANDROID__"
-                                          (cat "-I" wd))
-                                    gl-defs
-                                    (list drv-o ag-o draw-o "ext/game/android/jni/alien_game_gles3.c"
-                                          "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin)) ""))
-         (_l (chk (fx= (at link 0) 0) (cat "GLES3 test link failed: " (at link 2))))
-         (r (sh/exec-timeout 120 nil (list bin) "")))
-    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "[PASS] test_android_gles3_draw"))
-         (cat "GLES3 test failed: " (at r 1) (at r 2)))
-    (print (s/trim (at r 1)))
+         "ld.lld must reject an undefined JNI_OnLoad map entry")
+    (print "[PASS] Android JNI export-map faults caught (2/2)")
     t))
 
-;; Select the host ELF targets for the Android draw test and isolate its generated files.
-(def- check-gles3-draw () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (prefix (cond ((equal arch "x86_64") "x86-64") ((equal arch "aarch64") "aarch64") (t "")))
-         (cc (find-tool "cc")))
-    (if (or (not (equal os "Linux")) (equal prefix "") (null cc))
-      (progn (print "[SKIP] test_android_gles3_draw: requires Linux x86-64 or AArch64 and cc") t)
-      (sh/with-temp-dir "ag-gles3-" (lambda ((wd str)) -> bool
-        (run-gles3-draw cc wd (cat prefix "-none") (cat prefix "-linux")))))))
+;; True when text is a readelf program header list whose PT_LOAD entries all have 16 KiB alignment.
+(def- loads-aligned? ((lines (list str)) (seen i64)) -> bool
+  (if (null lines)
+    (fx> seen 0)
+    (let ((f (s/split-ws (car lines))))
+      (if (and (not (null f)) (equal (car f) "LOAD"))
+        (and (equal (car (reverse f)) "0x4000") (loads-aligned? (cdr lines) (fx+ seen 1)))
+        (loads-aligned? (cdr lines) seen)))))
 
-;; Build the lifecycle test with the draw buffer one byte short. AddressSanitizer must catch it,
-;; which it only does while the mock copies through libc memcpy instead of a foreign-memory copy.
-(def- run-jni-asan-mutant ((cc str) (wd str) (fs-tgt str) (host-tgt str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (read-file "ext/game/android/jni/alien_game_jni.c"))
-         (mutant (s/replace-all src "malloc((size_t)len);" "malloc((size_t)len - 1);"))
-         (mut-c (sh/path-join wd "alien_game_jni_mutant.c"))
-         (_w (write-file mut-c mutant))
-         (_m (chk (not (equal mutant src)) "draw buffer mutant no longer matches alien_game_jni.c"))
-         (ag-o (sh/path-join wd "ag_agdl_s.o"))
-         (fix-o (sh/path-join wd "ag_render_fixture_s.o"))
-         (drv-o (sh/path-join wd "jni_drv.o"))
-         (bin (sh/path-join wd "test_android_jni_mutant"))
-         (r1 (sh/exec-cmd (list "./build/alien" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
-                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-o) ""))
-         (r2 (sh/exec-cmd (list "./build/alien" "--target" fs-tgt "-O2" "--verify-ir"
-                                "--file" "tests/game/ag_render_fixture_s.aln" "--out-obj" fix-o) ""))
-         (r3 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                "--caps" "ffi,io" "--target" host-tgt
-                                "--file" "tests/game/test_android_jni_lifecycle_driver.aln" "--out-obj" drv-o) ""))
-         (_b (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0))
-                  (cat "JNI mutant Alien objects failed: " (at r1 2) (at r2 2) (at r3 2))))
-         (rl (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-g"
-                                "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                                "-Itests/game/mock_jni" "-Iext/game/native" drv-o ag-o fix-o mut-c
-                                "ext/game/android/jni/alien_game_gles3.c"
-                                "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin) ""))
-         (_l (chk (fx= (at rl 0) 0) (cat "JNI mutant link failed: " (at rl 2))))
-         (r (sh/exec-timeout 120 (list (cons "ASAN_OPTIONS" "detect_leaks=0")) (list bin) "")))
-    (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "heap-buffer-overflow"))
-         (cat "ASan must catch the one-byte-short draw buffer, rc=" (str (at r 0)) ": " (at r 1) (at r 2)))))
+;; Count the readelf -sW symbol lines for name, or only those with LOCAL binding.
+(def- symbol-lines ((lines (list str)) (name str) (local-only bool) (n i64)) -> i64
+  (if (null lines)
+    n
+    (let* ((f (s/split-ws (car lines)))
+           (hit (and (fx= (len f) 8) (equal (nth 7 f) name) (or (not local-only) (equal (nth 4 f) "LOCAL")))))
+      (symbol-lines (cdr lines) name local-only (if hit (fx+ n 1) n)))))
 
-;; Run the ASan mutant in a private temp dir on Linux hosts with a working sanitizer compiler.
-(def- check-jni-asan-mutant () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (fs-tgt (cond ((equal arch "x86_64") "x86-64-none") ((equal arch "aarch64") "aarch64-none") (t "")))
-         (host-tgt (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t "")))
-         (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
-    (if (or (not (equal os "Linux")) (equal fs-tgt "") (not (eq (car san) 'ok)))
-      (progn (print "[SKIP] test_games_web_static (JNI ASan mutant): Linux host or sanitizer compiler not available") t)
-      (sh/with-temp-dir "ag-jni-asan-" (lambda ((wd str)) -> bool (run-jni-asan-mutant (cdr san) wd fs-tgt host-tgt))))))
+;; Return t iff path is an ELF64 object for arch: machine 62 is x86-64 and 183 is AArch64.
+(def- elf64-for? ((path str) (arch str)) -> bool !fs-ro
+  (let ((b (read-file path)))
+    (and (fx>= (len b) 20) (fx= (byte b 0) 127) (string-eq-at b 1 "ELF") (fx= (byte b 4) 2)
+         (fx= (byte b 18) (if (equal arch "aarch64") 183 62)))))
+
+;; Compile every object of the Android library for one ABI. This needs only the Alien compiler.
+(def- compile-android-objs ((wd str) (arch str)) -> (list str) (!fs-ro !exec)
+  (let* ((target (cat arch "-linux-android"))
+         (obj (lambda ((name str)) -> str (sh/path-join wd (cat arch "-" name ".o"))))
+         (leaf (lambda ((src str) (out str)) -> (list str)
+                 (list "build/alien" "--target" (cat arch "-none") "-O2" "--verify-ir" "--hidden" "--allow-static-mut"
+                       "--file" src "--out-obj" out)))
+         (ra (sh/exec-cmd (funcall leaf "ext/game/native/ag_agdl_s.aln" (funcall obj "agdl")) ""))
+         (rs (sh/exec-cmd (funcall leaf "ext/game/native/ag_state_s.aln" (funcall obj "state")) ""))
+         (rg (sh/exec-cmd (list "build/alien" "--target" target "-O2" "--lib" "--lib-shared-rt" "--strict-types"
+                                "--lib-dir" "lib" "--file" (native-game-source) "--out-obj" (funcall obj "game")) ""))
+         (rb (sh/exec-cmd (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "ag_jni_"
+                                "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--lib-dir" "lib"
+                                "--file" "ext/game/android/jni/alien_game_jni.aln" "--out-obj" (funcall obj "bridge")) ""))
+         (rr (sh/exec-cmd (list "build/alien" "--target" target "--lib" "--emit-lib-rt" "--rt-from" (funcall obj "bridge")
+                                "--rt-from" (funcall obj "game") "--out-obj" (funcall obj "runtime")) ""))
+         (objs (list (funcall obj "bridge") (funcall obj "runtime") (funcall obj "agdl") (funcall obj "state")
+                     (funcall obj "game"))))
+    (chk (and (fx= (at ra 0) 0) (fx= (at rs 0) 0) (fx= (at rg 0) 0) (fx= (at rb 0) 0) (fx= (at rr 0) 0))
+         (cat "Android " arch " compile: " (at ra 2) (at rs 2) (at rg 2) (at rb 2) (at rr 2)))
+    (check-elf-objs objs arch)
+    objs))
+
+;; Require an ELF64 header for arch on every object.
+(def- check-elf-objs ((objs (list str)) (arch str)) -> bool !fs-ro
+  (or (null objs)
+      (progn
+        (chk (elf64-for? (car objs) arch) (cat (car objs) " must be an ELF64 " arch " object"))
+        (check-elf-objs (cdr objs) arch))))
+
+;; Link one Android ABI with the production version script and audit the ELF exports.
+(def- check-android-elf ((ld str) (re str) (wd str) (arch str) (map-p str) (objs (list str))
+                        (check-mutants bool)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((so (sh/path-join wd (cat arch "-jni.so")))
+         (syms (jni-exports ld re objs map-p so))
+         (fns (java-natives))
+         (hdr (sh/exec-cmd (list re "-hW" so) ""))
+         (symtab (sh/exec-cmd (list re "-sW" so) ""))
+         (phdr (sh/exec-cmd (list re "-lW" so) ""))
+         (sym-lines (s/split-lines (at symtab 1))))
+    (chk (and (fx= (len fns) 7) (fx= (len syms) 7) (all-java-p syms) (check-jni-symbols fns syms))
+         (cat "Android " arch " must export exactly the seven Java natives: " (str syms)))
+    (chk (and (fx= (at hdr 0) 0) (s/contains (at hdr 1) "ELF64")
+              (s/contains (at hdr 1) (if (equal arch "aarch64") "AArch64" "X86-64")))
+         (cat "Android " arch " ELF64 machine"))
+    (chk (and (fx= (at phdr 0) 0) (loads-aligned? (s/split-lines (at phdr 1)) 0))
+         (cat "Android " arch " needs 16 KiB alignment on every PT_LOAD"))
+    (chk (and (fx= (at symtab 0) 0)
+              (fx= (symbol-lines sym-lines "rt_lib_shared_init_mod" nil 0) 1)
+              (fx= (symbol-lines sym-lines "ag_gles3_draw_gl" nil 0) 1)
+              (fx= (symbol-lines sym-lines "ag_gles3_draw_gl" t 0) 1))
+         (cat "Android " arch " needs one shared runtime and a LOCAL ag_gles3_draw_gl"))
+    (if check-mutants (check-jni-map-faults ld re wd objs map-p so) t)
+    (print (cat "[PASS] Android " arch " ELF64: 7 JNI exports, one shared runtime, 16 KiB alignment"))
+    t))
+
+;; The game entry that CMake builds by default.
+(def- native-game-source () -> str "examples/games/saucer_breaker/saucer_breaker_native.aln")
+
+;; Configure both CMake ABI routes, audit the linked libraries and build with the NDK when present. Return what ran.
+(def- run-android-cmake ((cm str) (wd str) (x-objs (list str)) (a-objs (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((cwd (or (sh/cwd) "."))
+         (a-game (nth 4 a-objs))
+         (x-dir (sh/path-join wd "cmake-x86-64"))
+         (a-dir (sh/path-join wd "cmake-aarch64"))
+         (args (list cm "-G" "Unix Makefiles" "-S" "ext/game/android"
+                     (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))))
+         (rx (sh/exec-cmd (append args (list "-B" x-dir "-DANDROID_ABI=x86_64")) ""))
+         (ra (sh/exec-cmd (append args (list "-B" a-dir "-DANDROID_ABI=arm64-v8a"
+                                            (cat "-DALIEN_GAME_OBJ=" a-game))) ""))
+         (map-p (sh/path-join x-dir "jni_exports.map"))
+         (ld (find-tool "ld.lld"))
+         (re (find-tool "readelf")))
+    (chk (and (fx= (at rx 0) 0) (fx= (at ra 0) 0))
+         (cat "CMake configure Android: " (at rx 2) (at ra 2)))
+    (check-cmake-android x-dir "x86-64" "alien_game.o")
+    (chk (s/contains (read-file (sh/path-join x-dir "CMakeFiles/alien_game_jni.dir/build.make"))
+                     (cat "--file " (sh/path-join cwd (native-game-source)) " --out-obj"))
+         "CMake must build the native game entry by default")
+    (check-cmake-android a-dir "aarch64" (sh/basename a-game))
+    (let ((audited
+            (if (and ld re)
+              (progn
+                (check-android-elf ld re wd "x86-64" map-p x-objs t)
+                (check-android-elf ld re wd "aarch64" map-p a-objs nil)
+                " + CMake rules + linked Android ELF")
+              (progn (print "[SKIP] Android ELF audit: ld.lld or readelf unavailable") " + CMake rules"))))
+      (check-android-ndk cm wd a-game)
+      audited)))
+
+;; Check the generated dependencies and link rules for one CMake ABI.
+(def- check-cmake-android ((dir str) (arch str) (game str)) -> bool !fs-ro
+  (let* ((target-dir (sh/path-join dir "CMakeFiles/alien_game_jni.dir"))
+         (link (read-file (sh/path-join target-dir "link.txt")))
+         (build (read-file (sh/path-join target-dir "build.make"))))
+    (chk (and (s/contains link "ag_agdl_s.o") (s/contains link "ag_state_s.o") (s/contains link "alien_game_jni.o")
+              (s/contains link "alien_game_rt.o") (s/contains link game)
+              (s/contains link "--version-script=") (s/contains link "max-page-size=16384")
+              (s/contains build (cat "--target " arch "-none"))
+              (s/contains build (cat "--target " arch "-linux-android"))
+              (s/contains build "--lib-shared-rt") (s/contains build "--emit-lib-rt"))
+         (cat "CMake Android rules for " arch " must link the bridge, game, leaf and one runtime"))))
+
+;; Test actual NDK linkage when the Android toolchain is installed.
+(def- check-android-ndk ((cm str) (wd str) (game str)) -> bool (!io !fs-ro !exec)
+  (let* ((ndk-cc (or (find-tool "aarch64-linux-android29-clang") ""))
+         (real (if (equal ndk-cc "") "" (s/trim (at (sh/exec-cmd (list "readlink" "-f" ndk-cc) "") 1))))
+         (cc-root (if (equal real "") ""
+                    (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname real))))))))
+         (tc (find-ndk-toolchain (list (or (sh/getenv "ANDROID_NDK_HOME") "")
+                                      (or (sh/getenv "ANDROID_NDK_ROOT") "")
+                                      (or (sh/getenv "ANDROID_NDK") "") (or (sh/getenv "NDK_HOME") "") cc-root)))
+         (dir (sh/path-join wd "cmake-ndk")))
+    (if (equal tc "")
+      (progn (print "[SKIP] test_games_web_static (Android NDK): no Android NDK toolchain") t)
+      (let ((rc (sh/exec-cmd (list cm "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" dir
+                                  (cat "-DCMAKE_TOOLCHAIN_FILE=" tc)
+                                  "-DANDROID_ABI=arm64-v8a" "-DANDROID_PLATFORM=android-29"
+                                  (cat "-DALIEN_GAME_OBJ=" game)) "")))
+        (chk (fx= (at rc 0) 0) (cat "Android NDK CMake configure failed: " (at rc 2)))
+        (let ((rb (sh/exec-cmd (list cm "--build" dir "--parallel" "2") "")))
+          (chk (fx= (at rb 0) 0) (cat "Android NDK CMake build failed: " (at rb 2))))))))
+
+;; Preserve the iOS object smoke test and audit the Android build in a private directory. Return what ran.
+(def- check-mobile-cross-objs () -> str (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "ag-mobile-cross-"
+    (lambda ((wd str)) -> str
+      (let* ((ios (sh/path-join wd "game-ios.o"))
+             (r (sh/exec-cmd (list "build/alien" "--target" "aarch64-apple-ios" "-O2" "--lib" "--strict-types"
+                                  "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
+                                  "--out-obj" ios) ""))
+             (_ (chk (fx= (at r 0) 0) (cat "iOS arm64 cross-compile failed: " (at r 2))))
+             (ib (read-file ios))
+             (x-objs (compile-android-objs wd "x86-64"))
+             (a-objs (compile-android-objs wd "aarch64"))
+             (cm (find-tool "cmake")))
+        (chk (and (fx>= (len ib) 4)
+                  (fx= (byte ib 0) 207) (fx= (byte ib 1) 250) (fx= (byte ib 2) 237) (fx= (byte ib 3) 254))
+             "iOS object must carry 64-bit Mach-O LE magic 0xfeedfacf")
+        (if cm (run-android-cmake cm wd x-objs a-objs)
+          (progn (print "[SKIP] Android CMake and ELF audit: cmake unavailable") ""))))))
 
 ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
 (def- check-signed-mutator-cli () -> bool !exec
@@ -580,10 +492,7 @@
           "build/games-site/plasma_rift/index.html" "build/games-site/hyperion_3d/index.html"))
   (check-site-and-html-guards)
   (check-android-jni)
-  (check-mobile-cross-objs)
-  (check-jni-version-script)
-  (check-gles3-draw)
-  (check-jni-asan-mutant)
   (check-signed-mutator-cli)
-  (print "[PASS] test_games_web_static: gzip-9 budgets + worker zero-net + 8 HTML/CSP/PWA/SW guards + 7/7 Android JNI + iOS Mach-O / Android ELF + signed AGMP1 CLI")
+  (print (cat "[PASS] test_games_web_static: gzip-9 budgets + worker zero-net + 8 HTML/CSP/PWA/SW guards + 7/7 Java natives"
+              " match the JNI bridge + iOS Mach-O and Android ELF64 objects" (check-mobile-cross-objs) " + signed AGMP1 CLI"))
   0)

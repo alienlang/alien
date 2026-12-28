@@ -1,0 +1,11 @@
+;;; Addresses of the mock JNIEnv callbacks that each driver exports, in the order android_mock_env.aln puts
+;;; them into the table. A shared-runtime object cannot make its own callbacks, and a static link cannot find
+;;; its exports with dlsym, so the linker fills this table instead.
+
+(const-ptr-table callbacks
+  ((link-addr mock_exception_clear) (link-addr mock_get_array_length) (link-addr mock_new_byte_array)
+   (link-addr mock_get_byte_region) (link-addr mock_set_byte_region) (link-addr mock_set_short_region)
+   (link-addr mock_exception_check)))
+
+;; Address of callback i. The table reference checks the index.
+(def jni_test_callback ((i i64)) -> i64 (return (table-ref callbacks i)))

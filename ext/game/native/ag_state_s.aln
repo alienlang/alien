@@ -1,0 +1,14 @@
+;;; ext/game/native/ag_state_s.aln -- One process-wide pointer for native ag_* game entries.
+;;; Hosted Alien has no state that every host thread can reach: ffi-state-get works only on the runtime's own
+;;; thread, and an ffi-handle belongs to the thread that made it. Android replaces its GL thread with the Activity.
+
+(static-i64 block 0 :atomic)
+
+;; void *ag_state_block(void): the block of the current game, or NULL before the first ag_init.
+(def ag_state_block () -> i64
+  (return (static-atomic-load block)))
+
+;; int64_t ag_state_set_block(void *p): publish p.
+(def ag_state_set_block ((p i64)) -> i64
+  (static-atomic-store! block p)
+  (return 0))
