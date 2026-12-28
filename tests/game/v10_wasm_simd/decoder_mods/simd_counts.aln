@@ -1,0 +1,31 @@
+;;; tests/game/v10_wasm_simd/decoder_mods/simd_counts.aln -- Whole-module counts of bodies that hold SIMD instructions.
+
+(module v10_wasm_simd.decoder_mods.simd_counts
+  (import v10_wasm_simd.parser :only (parse-wasm-module WasmBody WasmBody-bytes WasmMod-bodies WasmMod-has-simd-tg))
+  (import v10_wasm_simd.decoder_mods.body_decode :only (decode-func-body-full))
+  (import v10_wasm_simd.decoder_mods.body_records :only (DecBody-has-v128 DecBody-simd-ops))
+  (import v10_wasm_simd.decoder_mods.simd_preds :only (any-f64x2-p))
+  (export count-simd-bodies)
+
+  ;; ---- Whole-module SIMD counts ----
+
+  ;; Count bodies with SIMD ops, any f64x2/bitmask, and both op-a and op-b.
+  (def- count-simd-loop ((bodies (vec WasmBody)) (i i64) (op-a i64) (op-b i64)
+                         (both i64) (any-simd i64) (any-f64 i64)) -> (vec i64)
+    (if (fx>= i (len bodies))
+      (vec both any-simd any-f64)
+      (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies i))))
+             (ops (DecBody-simd-ops dec))
+             (ks (map-keys ops))
+             (has-any (or (fx> (len ks) 0) (DecBody-has-v128 dec)))
+             (has-f64 (any-f64x2-p ks))
+             (has-both (and (has ops op-a) (has ops op-b))))
+        (count-simd-loop bodies (fx+ i 1) op-a op-b
+          (if has-both (fx+ both 1) both)
+          (if has-any (fx+ any-simd 1) any-simd)
+          (if has-f64 (fx+ any-f64 1) any-f64)))))
+
+  ;; Return (vec both any-simd any-f64x2-or-mask) across entire Wasm module.
+  (def count-simd-bodies ((wasm-bytes str) (op-a i64) (op-b i64)) -> (vec i64)
+    (let ((mod (parse-wasm-module wasm-bytes)))
+      (count-simd-loop (WasmMod-bodies mod) 0 op-a op-b 0 (if (WasmMod-has-simd-tg mod) 1 0) 0))))

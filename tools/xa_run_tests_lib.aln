@@ -1493,6 +1493,18 @@
       "tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_helpers.aln"
       "tests/media/sdk_c_driver/full_profile_mods/orient_thumb_exif.aln"
       "tests/media/sdk_c_driver/full_profile_mods/orient_thumb_preview.aln"
+      "tests/game/e2e_mods/audio_store_mods/audio_dispatch.aln"
+      "tests/game/e2e_mods/audio_store_mods/audio_dsp.aln"
+      "tests/game/e2e_mods/audio_store_mods/worklet_node.aln"
+      "tests/game/e2e_mods/audio_store_mods/worklet_processor.aln"
+      "tests/game/jni_lifecycle_mods/lifecycle_frames.aln"
+      "tests/game/jni_lifecycle_mods/lifecycle_rejects.aln"
+      "tests/game/jni_lifecycle_mods/lifecycle_sound.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/body_decode.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/body_loop.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/body_records.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/named_reach.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/simd_counts.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

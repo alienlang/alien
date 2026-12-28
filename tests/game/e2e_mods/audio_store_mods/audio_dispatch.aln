@@ -1,0 +1,32 @@
+;;; tests/game/e2e_mods/audio_store_mods/audio_dispatch.aln -- Sound dispatch steps: commit_seq dedup, unaligned commands and truncated frames.
+
+(module e2e_mods.audio_store_mods.audio_dispatch
+  (import game_bridge :as b)
+  (export audio-dispatch-steps)
+
+  ;; Dispatch repeated, new, out-of-order, text-first and truncated frames, and record the dispatched count after each.
+  (def audio-dispatch-steps () -> (list any)
+    (list
+      (b/s-let "mkSfx" (b/jfn (list "cs" "id")
+        (list (b/s-new "ab" "ArrayBuffer" (list 60)) (b/s-new "d" "DataView" (list (b/r "ab")))
+              (b/s-call0 (list "d" "setUint32") (list 40 (b/jbitor 10 (b/jshl (b/jbitand (b/r "id") 255) 8)) (b/jt)))
+              (b/s-call0 (list "d" "setFloat32") (list 44 1 (b/jt))) (b/s-call0 (list "d" "setFloat32") (list 48 0.5 (b/jt))))
+        (b/jmap (list (cons "dv" (b/r "d")) (cons "totalBytes" 60) (cons "commitSeq" (b/r "cs"))))))
+      (b/s-call "f42" "mkSfx" (list 42 12))
+      (b/s-let "dc" (b/jvec))
+      (b/s-call0 (list "au" "dispatchFrame") (list (b/r "f42") 1 1)) (b/s-push "dc" (b/rp (list "au" "dispatchedCount")))
+      (b/s-call0 (list "au" "dispatchFrame") (list (b/r "f42") 1 1)) (b/s-push "dc" (b/rp (list "au" "dispatchedCount")))
+      (b/s-call0 (list "au" "dispatchFrame") (list (b/r "f42") 1 0)) (b/s-push "dc" (b/rp (list "au" "dispatchedCount")))
+      (b/s-call "f43" "mkSfx" (list 43 13))
+      (b/s-call0 (list "au" "dispatchFrame") (list (b/r "f43") 1 1)) (b/s-push "dc" (b/rp (list "au" "dispatchedCount")))
+      (b/s-call0 (list "au" "dispatchFrame") (list (b/r "f42") 2 1)) (b/s-push "dc" (b/rp (list "au" "dispatchedCount")))
+      (b/s-new "tb" "ArrayBuffer" (list 80)) (b/s-new "td" "DataView" (list (b/r "tb")))
+      (b/s-call0 (list "td" "setUint32") (list 40 12 (b/jt))) (b/s-call0 (list "td" "setUint32") (list 60 3850 (b/jt)))
+      (b/s-call0 (list "td" "setFloat32") (list 64 1 (b/jt))) (b/s-call0 (list "td" "setFloat32") (list 68 0.5 (b/jt)))
+      (b/s-call0 (list "au" "dispatchFrame") (list (b/jmap (list (cons "dv" (b/r "td")) (cons "totalBytes" 80) (cons "commitSeq" 44))) 2 1))
+      (b/s-push "dc" (b/rp (list "au" "dispatchedCount")))
+      (b/s-new "tfb" "ArrayBuffer" (list 52)) (b/s-new "tfd" "DataView" (list (b/r "tfb")))
+      (b/s-call0 (list "tfd" "setUint32") (list 40 3594 (b/jt)))
+      (b/s-call "truncRc" (list "au" "dispatchFrame") (list (b/jmap (list (cons "dv" (b/r "tfd")) (cons "totalBytes" 120) (cons "commitSeq" 45))) 2 1))
+      (b/s-call0 (list "au" "dispatchAgdl") (list (b/jmap (list (cons "commitSeq" 1) (cons "mutatorGen" 3) (cons "totalBytes" 40)))))))
+)

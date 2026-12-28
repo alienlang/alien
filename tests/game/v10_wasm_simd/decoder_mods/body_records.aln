@@ -1,0 +1,13 @@
+;;; tests/game/v10_wasm_simd/decoder_mods/body_records.aln -- Records of one decoded Wasm function body.
+
+(module v10_wasm_simd.decoder_mods.body_records
+  (export DecBody DecBody-call-sites DecBody-calls DecBody-global-gets DecBody-global-sets DecBody-has-v128
+          DecBody-simd-offs DecBody-simd-ops DecBody-xor-offs make-DecBody make-OffIdx OffIdx OffIdx-idx OffIdx-off)
+
+  ;; ---- Function bodies ----
+
+  ;; Byte offset and target index pair for decoded call/global sites.
+  (struct OffIdx (off i64) (idx i64))
+
+  ;; Full decoded instruction summary for a single Wasm function body.
+  (struct DecBody (simd-ops (map i64 bool)) (simd-offs (map i64 (list i64))) (xor-offs (list i64)) (calls (map i64 bool)) (call-sites (list OffIdx)) (global-gets (list OffIdx)) (global-sets (list OffIdx)) (has-v128 bool)))

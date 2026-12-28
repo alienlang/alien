@@ -1,0 +1,38 @@
+;;; tests/game/jni_lifecycle_mods/lifecycle_rejects.aln -- Corrupt AGDL headers and mismatched render size rejection.
+
+(module jni_lifecycle_mods.lifecycle_rejects
+  (import jni_lifecycle_mods.fixture :only (stub-large))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (export verify-corrupt-agdl verify-total-mismatch)
+
+  (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+  (extern-c c-agdl-scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
+  (extern-c jni-gl-draw "Java_org_alienlang_games_AlienGameBridge_nativeGlDrawAgdl"
+            ((env c-ptr) (cls c-ptr) (h c-ptr) (arr c-ptr) (vw i32) (vh i32)) -> void)
+  (extern-c jni-step "Java_org_alienlang_games_AlienGameBridge_nativeStepAndRender"
+            ((env c-ptr) (cls c-ptr) (agin c-ptr) (dt i32)) -> c-ptr)
+
+  ;; Reject a wrong magic, a wrong version and a truncated header in the parser and the sound scan, then draw each one.
+  (def verify-corrupt-agdl ((env int) (nilp int) (glh int) (f1 int) (f1-ok bool) (bad-raw int) (badv-raw int) (trunc-raw int)
+                            (bad int) (badv int) (trunc int)) -> i64 (!io !ffi)
+    (let* ((_ (ffi-write-i32 badv-raw 0 1279543105)) (_ (ffi-write-i32 badv-raw 4 2)) (_ (ffi-write-i32 badv-raw 12 40))
+           (_ (ffi-write-i32 trunc-raw 0 1279543105)) (_ (ffi-write-i32 trunc-raw 4 1))
+           (vmag (if (= glh 0) 0 (c-parse-agdl glh bad-raw 40))) (smag (c-agdl-scan-sfx bad-raw 40))
+           (vver (if (= glh 0) 0 (c-parse-agdl glh badv-raw 40))) (sver (c-agdl-scan-sfx badv-raw 40))
+           (vtrn (if (= glh 0) 0 (c-parse-agdl glh trunc-raw 16))) (strn (c-agdl-scan-sfx trunc-raw 16))
+           (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh bad 360 560) nil))
+           (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh badv 360 560) nil))
+           (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh trunc 360 560) nil))
+           (_ (if f1-ok (jni-gl-draw env nilp 0 f1 360 560) nil))
+           (e5 (chk (and (fx< vmag 0) (fx= smag -2) (fx< vver 0) (fx= sver -2)
+                         (fx< vtrn 0) (fx= strn -1)) "corrupt magic + bad version + truncated AGDL reject")))
+      e5))
+
+  ;; Refuse a frame whose rendered size differs from the size the game asked for.
+  (def verify-total-mismatch ((env int) (nilp int) (agin int)) -> i64 (!io !ffi)
+    (let* ((_ (stub-large 2))
+           (f-badtot (jni-step env nilp agin 16667))
+           (_ (stub-large 0))
+           (e6 (chk (= f-badtot 0) "M4 JNI total!=n reject")))
+      e6))
+)

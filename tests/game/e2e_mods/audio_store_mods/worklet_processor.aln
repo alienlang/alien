@@ -1,0 +1,30 @@
+;;; tests/game/e2e_mods/audio_store_mods/worklet_processor.aln -- AudioWorkletProcessor steps: registration, core module, cues and music shimmer.
+
+(module e2e_mods.audio_store_mods.worklet_processor
+  (import game_bridge :as b)
+  (export worklet-processor-steps)
+
+  ;; Register the processor under mock globals, send it each message type, and record its silence and parameter ids.
+  (def worklet-processor-steps ((noop (map str any))) -> (list any)
+    (list
+      (b/s-set "global" "sampleRate" 48000)
+      (b/s-set "global" "AudioWorkletProcessor" (b/jfn nil
+        (list (b/s-set "$this" "port" (b/jmap (list (cons "onmessage" (b/jn)) (cons "postMessage" noop))))) (b/jundef)))
+      (b/s-set "global" "registerProcessor" (b/jfn (list "_n" "Cls") (list (b/s-mut "Reg" (b/r "Cls"))) (b/jundef)))
+      (b/s-impq "wkMod" "ext/game/web/game_audio_worklet.mjs" (b/jcat (list "?t=" (b/jnow))))
+      (b/s-new "proc" "Reg" nil)
+      (b/s-call "sfxMod" (list "WebAssembly" "compile") (list (b/r "sfxBytes")))
+      (b/s-read "coreBytes" "build/games-site/assets/alien_games_web_core.wasm" "bin")
+      (b/s-call "coreMod" (list "WebAssembly" "compile") (list (b/r "coreBytes")))
+      (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "init") (cons "module" (b/r "sfxMod")) (cons "core" (b/r "coreMod")))))))))
+      (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "gain") (cons "value" 0))))))))
+      (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "cue") (cons "freq" 440) (cons "dur" 0.1) (cons "gain" 0.9))))))))
+      (b/s-new "oL" "Float32Array" (list 128)) (b/s-new "oR" "Float32Array" (list 128))
+      (b/s-call0 (list "proc" "process") (list (b/jvec) (b/jlist (list (b/jlist (list (b/r "oL") (b/r "oR")))))))
+      (b/s-let "sil" (b/jt))
+      (b/s-for "si" 0 128 (list (b/s-if (b/jor (list (b/jne (b/rp (list "oL" (b/r "si"))) 0) (b/jne (b/rp (list "oR" (b/r "si"))) 0))) (list (b/s-mut "sil" (b/jf))))))
+      (b/s-let "ids" (b/jvec))
+      (b/s-set "proc" "ex" (b/jspread (list (b/rp (list "proc" "ex")) (b/jmap (list (cons "param_set" (b/jfn (list "id" "v") (list (b/s-push "ids" (b/jlist (list (b/r "id") (b/r "v"))))) (b/jundef))))))))
+      (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "mut_gen") (cons "gen" 1))))))))
+      (b/s-let "shimmer" (b/jeq (b/jstr (b/r "ids")) "[[128,0.82],[129,0.35],[18,0.010901041666666667],[82,0.42],[19,0.016333125],[83,0.34]]"))))
+)
