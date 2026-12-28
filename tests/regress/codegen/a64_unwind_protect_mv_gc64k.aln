@@ -1,0 +1,106 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for AArch64 rt_b_unwind_protect MV root-slot clamping under GC64K.
+;; Unused MV lanes x{k} (k >= mv_count) must be clamped to nil before saving into the
+;; 13-root counted frame, both on normal return and non-local return-val exit.
+
+;; Allocate temporary heap objects to force nursery GC cycles during cleanup.
+(def- churn ((n i64) (acc list)) -> list
+  (if (fx<= n 0)
+    acc
+    (churn (fx- n 1) (cons (vec n (str n)) nil))))
+
+;; Return 2 values after string-eq-at so unused MV lanes hold leftover raw pointers.
+(def- body-eq ((k i64)) -> (values str bool)
+  (let* ((s (cat "0123456789abcdef0123456789abcdef" (str k)))
+         (r (string-eq-at s (fxand k 7) "12345")))
+    (values s r)))
+
+;; Return 2 values after bytes-skip-ws so unused MV lanes hold leftover raw pointers.
+(def- body-ws ((k i64)) -> (values str i64)
+  (let* ((s (cat "   hello_world_0123456789_abcdefghij" (str k)))
+         (r (bytes-skip-ws s (fxand k 7))))
+    (values s r)))
+
+;; Return 5 values (mix of heap strings and fixnums) to verify valid lanes survive clamping.
+(def- body-mv5 ((k i64)) -> (values str i64 str i64 str)
+  (let ((s1 (cat "a" (str k)))
+        (s2 (cat "b" (str (fx+ k 1))))
+        (s3 (cat "c" (str (fx+ k 2)))))
+    (values s1 k s2 (fx* k 3) s3)))
+
+;; Return 1..8 values after string-eq-at to exercise mv_count = 1..8 boundaries under GC64K.
+(def- body-mv1 ((k i64)) -> str
+  (let* ((s (cat "0123456789abcdef0123456789abcdef" (str k)))
+         (_ (string-eq-at s (fxand k 7) "12345")))
+    s))
+
+;; Return 3 values (lanes 3..7 inactive and nil-clamped).
+(def- body-mv3 ((k i64)) -> (values str str str)
+  (let* ((s (cat "0123456789abcdef0123456789abcdef" (str k)))
+         (_ (string-eq-at s (fxand k 7) "12345")))
+    (values s (cat "b" (str k)) (cat "c" (str k)))))
+
+;; Return 4 values (lanes 4..7 inactive and nil-clamped).
+(def- body-mv4 ((k i64)) -> (values str str str str)
+  (let* ((s (cat "0123456789abcdef0123456789abcdef" (str k)))
+         (_ (string-eq-at s (fxand k 7) "12345")))
+    (values s (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k)))))
+
+;; Return 6 values (lanes 6..7 inactive and nil-clamped).
+(def- body-mv6 ((k i64)) -> (values str str str str str str)
+  (let* ((s (cat "0123456789abcdef0123456789abcdef" (str k)))
+         (_ (string-eq-at s (fxand k 7) "12345")))
+    (values s (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k)) (cat "e" (str k)) (cat "f" (str k)))))
+
+;; Return 7 values (lane 7 inactive and nil-clamped).
+(def- body-mv7 ((k i64)) -> (values str str str str str str str)
+  (let* ((s (cat "0123456789abcdef0123456789abcdef" (str k)))
+         (_ (string-eq-at s (fxand k 7) "12345")))
+    (values s (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k)) (cat "e" (str k)) (cat "f" (str k)) (cat "g" (str k)))))
+
+;; Return 8 values (all 7 extra lanes active and preserved across GC).
+(def- body-mv8 ((k i64)) -> (values str str str str str str str str)
+  (values (cat "a" (str k)) (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k))
+          (cat "e" (str k)) (cat "f" (str k)) (cat "g" (str k)) (cat "h" (str k))))
+
+;; Sweep mv_count = 1..8 on normal and return-val exits (live-lane preservation + stale-lane GC safety).
+(def- run-all-lanes ((i i64) (acc i64)) -> i64
+  (if (fx>= i 4)
+    acc
+    (let* ((k1 (len (unwind-protect (body-mv1 i) (len (churn 150 nil)))))
+           (k3 (bind (a b c) (unwind-protect (body-mv3 i) (len (churn 150 nil))) (fx+ (len a) (fx+ (len b) (len c)))))
+           (k4 (bind (a b c d) (catch-return (unwind-protect (return-val (body-mv4 i)) (len (churn 150 nil))))
+                 (fx+ (len a) (fx+ (len b) (fx+ (len c) (len d))))))
+           (k6 (bind (a b c d e f) (unwind-protect (body-mv6 i) (len (churn 150 nil)))
+                 (fx+ (len a) (fx+ (len b) (fx+ (len c) (fx+ (len d) (fx+ (len e) (len f))))))))
+           (k7 (bind (a b c d e f g) (catch-return (unwind-protect (return-val (body-mv7 i)) (len (churn 150 nil))))
+                 (fx+ (len a) (fx+ (len b) (fx+ (len c) (fx+ (len d) (fx+ (len e) (fx+ (len f) (len g)))))))))
+           (k8 (bind (a b c d e f g h) (unwind-protect (body-mv8 i) (len (churn 150 nil)))
+                 (fx+ (len a) (fx+ (len b) (fx+ (len c) (fx+ (len d) (fx+ (len e) (fx+ (len f) (fx+ (len g) (len h)))))))))))
+      (run-all-lanes (fx+ i 1) (fx+ acc (fx+ k1 (fx+ k3 (fx+ k4 (fx+ k6 (fx+ k7 k8))))))))))
+
+;; Exercise normal unwind-protect MV return across 8 iterations with GC64K cleanup churn.
+(def- run-normal ((i i64) (acc i64)) -> i64
+  (if (fx>= i 8)
+    acc
+    (let* ((r1 (bind (s r) (unwind-protect (body-eq i) (len (churn 200 nil)))
+                 (fx+ (len s) (if r 1 0))))
+           (r2 (bind (s r) (unwind-protect (body-ws i) (len (churn 200 nil)))
+                 (fx+ (len s) r)))
+           (r3 (bind (a b c d e) (unwind-protect (body-mv5 i) (len (churn 150 nil)))
+                 (fx+ (len a) (fx+ b (fx+ (len c) (fx+ d (len e))))))))
+      (run-normal (fx+ i 1) (fx+ acc (fx+ r1 (fx+ r2 r3)))))))
+
+;; Exercise catch-return / return-val MV exit through unwind-protect with GC64K cleanup churn.
+(def- run-retval ((i i64) (acc i64)) -> i64
+  (if (fx>= i 8)
+    acc
+    (let* ((r1 (bind (s r) (catch-return (unwind-protect (return-val (body-eq i)) (len (churn 200 nil))))
+                 (fx+ (len s) (if r 1 0))))
+           (r2 (bind (a b c d e) (catch-return (unwind-protect (return-val (body-mv5 i)) (len (churn 150 nil))))
+                 (fx+ (len a) (fx+ b (fx+ (len c) (fx+ d (len e))))))))
+      (run-retval (fx+ i 1) (fx+ acc (fx+ r1 r2))))))
+
+;; Return paired sums for normal, return-val, and mv_count = 1..8 unwind-protect MV GC64K loops.
+(def main () -> (list i64)
+  (list (run-normal 0 0) (run-retval 0 0) (run-all-lanes 0 0)))

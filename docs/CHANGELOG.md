@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Runtime / GC (`rt_b_unwind_protect` MV-lane clamping across x86-64, AArch64, and Wasm32):** Clamp unused
+  multi-value return lanes (`k >= mv_count`) to `nil` before saving them into counted GC root slots on
+  `unwind-protect` across x86-64, AArch64, and Wasm32 (preventing stale unboxed register values in native
+  `return-val` lanes or Wasm multi-value scratch lanes from being scanned as heap pointers during cleanup GC),
+  enforce the clamp in `alien-ir-verify` with per-lane clobber tracking, and add `x64`, `a64`, and `wasm32`
+  64K-GC regressions plus `--a64-mv-gc` fuzz coverage.
+
 - Typed Alien-S adds opt-in `v128` multiply-add, signed and unsigned byte dot products, horizontal
   reductions, widening, and packed BF16 and FP16 conversions on x86-64, AArch64, and Wasm32.
   AArch64 uses baseline NEON by default and emits `SDOT` and `UDOT` with `--a64-dotprod`.

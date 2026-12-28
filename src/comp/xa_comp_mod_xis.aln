@@ -991,6 +991,18 @@
 (def- xa-air-m4b-tramp-up-otel-save (otel-p acc)
   (if otel-p (xa-asm acc (mov-rgs 8 77352) (mov-mr 5 -288 8) (mov-rgs 8 77368) (mov-mr 5 -296 8)) acc))
 
+;; Clamp unused MV lanes (`>= mv_count` in r11) to `nil` (7) before saving into `[rbp-56..-104]`.
+(def- xa-air-m4b-tramp-up-sv-mv (acc)
+  (xa-asm acc
+    (mov-ri 0 7)
+    (cmp-ri 11 1) (cmovcc "le" 2 0) (mov-mr 5 -56 2)
+    (cmp-ri 11 2) (cmovcc "le" 1 0) (mov-mr 5 -64 1)
+    (cmp-ri 11 3) (cmovcc "le" 8 0) (mov-mr 5 -72 8)
+    (mov-rgs 10 232) (cmp-ri 11 4) (cmovcc "le" 10 0) (mov-mr 5 -80 10)
+    (mov-rgs 10 240) (cmp-ri 11 5) (cmovcc "le" 10 0) (mov-mr 5 -88 10)
+    (mov-rgs 10 248) (cmp-ri 11 6) (cmovcc "le" 10 0) (mov-mr 5 -96 10)
+    (mov-rgs 10 256) (cmp-ri 11 7) (cmovcc "le" 10 0) (mov-mr 5 -104 10)))
+
 ;; Emit M4b `rt_b_unwind_protect` handler install, body invocation, MV capture, normal path, and unwind entry heads.
 (def- xa-air-m4b-tramp-up-ir-b (acc)
   (let ((rpairs-noct (xa-air-m4b-up-tc-pairs nil nil))
@@ -1015,9 +1027,7 @@
       (mov-mr 5 -40 0) (mov-ri 9 2) (mov-mr 5 -312 9)
       (mov-rgs 11 224) (cmp-rr 11 4) (jcc "ne" ".Lm4b_up_ok_sv")
       (mov-rgs 11 216) (mov-mr 5 -304 11)
-      (mov-mr 5 -56 2) (mov-mr 5 -64 1) (mov-mr 5 -72 8)
-      (mov-rgs 11 232) (mov-mr 5 -80 11) (mov-rgs 11 240) (mov-mr 5 -88 11)
-      (mov-rgs 11 248) (mov-mr 5 -96 11) (mov-rgs 11 256) (mov-mr 5 -104 11)
+      (xa-air-m4b-tramp-up-sv-mv)
       (jmp ".Lm4b_up_ok_rest")
       (label ".Lm4b_up_ok_sv")
       (mov-ri 11 0) (mov-mr 5 -304 11)
@@ -1032,9 +1042,7 @@
       (mov-mr 5 -40 0) (mov-ri 9 1) (mov-mr 5 -312 9)
       (mov-rgs 11 224) (cmp-rr 11 4) (jcc "ne" ".Lm4b_up_ret_sv")
       (mov-rgs 11 216) (mov-mr 5 -304 11)
-      (mov-mr 5 -56 2) (mov-mr 5 -64 1) (mov-mr 5 -72 8)
-      (mov-rgs 11 232) (mov-mr 5 -80 11) (mov-rgs 11 240) (mov-mr 5 -88 11)
-      (mov-rgs 11 248) (mov-mr 5 -96 11) (mov-rgs 11 256) (mov-mr 5 -104 11)
+      (xa-air-m4b-tramp-up-sv-mv)
       (jmp ".Lm4b_up_unw_body")
       (label ".Lm4b_up_ret_sv")
       (mov-ri 11 0) (mov-mr 5 -304 11)

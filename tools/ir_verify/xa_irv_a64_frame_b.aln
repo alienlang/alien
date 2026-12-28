@@ -74,7 +74,6 @@
         (fxand (fxor (at a 16) (at b 16))
           (fxand (fxor (xav-a64-dead-m ha) (fxxor (xav-a64-all-ptr-mask a) -1))
             (fxor (xav-a64-dead-m hb) (fxxor (xav-a64-all-ptr-mask b) -1))))))))
-
 ;; True when `ins` is the receive's `csel d k s "gt"` reviving dead lane k (1..7, still in DLV of `h`) into d: the flags
 ;; satisfy `gt` only when the entry marker equals x29 and the entry count exceeds J >= k (GTV), so a selected x_k holds
 ;; a delivered value, and s (the tagged nil selected otherwise) holds no pointer, static address or dead lane.
@@ -84,7 +83,6 @@
          (and (fixnump d) (fx>= d 0) (fx< d 31) (fixnump k) (fx>= k 1) (fx<= k (fxand (fxshr h 12) 7))
               (not (fx= (fxand h (xav-bit k)) 0)) (fixnump s) (fx>= s 0) (fx< s 31)
               (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (at st 25) (at st 33))) (xav-bit s)) 0)))))
-
 ;; Handler delivery facts after `ins` from state `st` with facts `h` (xav-a64-hdlv-post): a call ends them; a write
 ;; retires the lanes and the marker/count registers it overwrites; a store overlapping TC [216, 232) ends FRESH; a load of
 ;; the marker or count while FRESH records its register (xav-a64-hdlv-loads); the flag facts follow xav-a64-hdlv-flags.
@@ -98,14 +96,12 @@
       (bind (mr cr) (xav-a64-hdlv-loads ins st fresh (fxand (fxshr h 15) keep) (fxand (fxshr h 33) keep))
         (fxor dlv (fxor (if (and fresh (not (xav-a64-hdlv-mv-store-p ins st))) 256 0)
                     (fxor (fxand h 512) (fxor (xav-a64-hdlv-flags ins st h) (fxor (fxshl mr 15) (fxshl cr 33))))))))))
-
 ;; True when store `ins` may write the multi-value count or marker (TC bytes [216, 232) through x28 or a TC pointer).
 (def- xav-a64-hdlv-mv-store-p ((ins list) (st vec)) -> bool
   (bind (is-st base lo hi) (xav-a64-store-span ins)
     (and is-st
          (bind (is-tc toff) (xav-a64-tc-base-off base (at st 14))
            (and is-tc (fx< (fx+ toff lo) 232) (fx> (fx+ toff hi) 216))))))
-
 ;; Entry marker / count registers `(mr cr)` (x0..x17 masks, written registers already retired) after `ins`: while FRESH
 ;; a qword load of the marker [x28 + 224] or the count [x28 + 216] (ldr-x, ldur-x, or either half of an ldp-off with two
 ;; distinct destinations, through x28 or an exact TC pointer) records its destination.
@@ -121,7 +117,6 @@
                  (b2 (if (and (eq op 'ldp-off) (fx< (xav-i2 ins) 18)) (xav-bit (xav-i2 ins)) 0)))
             (values (fxor mr (fxor (if (fx= t0 224) b1 0) (if (fx= t0 216) b2 0)))
               (fxor cr (fxor (if (fx= t0 216) b1 0) (if (fx= t0 208) b2 0))))))))))
-
 ;; Flag facts (EQM, GTV and J of xav-a64-hdlv-post, at their bit positions) after `ins`: `cmp-r m 29` (either order)
 ;; with an entry-marker m in the active frame gives EQM; `ccmp-i c j 4 cc` with an entry-count c gives GTV with J =
 ;; min(j, 7) when `cc` is "eq" under EQM or "gt" under GTV (a failed condition sets NZCV 4, so `gt` fails); `cmp-i c j`
@@ -147,7 +142,6 @@
            (fxor 2048 (fxshl (if (fx< j 7) j 7) 12))
            0)))
       (else 0))))
-
 ;; Return the unique `eslots` key `w < 0` with `sa` bit 2 set in `ea` and clear in `eb`, or `0` if none / multiple.
 (def- xav-a64-disc-uniq-slot ((ea xai-int-int-map) (eb xai-int-int-map)) -> i64
   (map-fold
@@ -159,7 +153,6 @@
         (t 1)))
     0
     ea))
-
 ;; xav-a64-refine-branch plus the receive's marker check (EQM/MKOK), sound multi-value `x0`-discriminant clearing, and
 ;; tag-5 high-half (`clo-gen`) clearing when every address-taken closure's static `x0` return is proven `(x0 & 7) != 5`.
 (def xav-a64-refine-branch-mv ((imap vec) (s i64) (e i64) (st vec) (sa-info vec)) -> (values vec vec)
@@ -207,7 +200,6 @@
                  (values (xav-a64-st-set-bit st-t 31 512)
                    (if (fx= (fxand (at st 31) 256) 0) st-f (xav-a64-st-set-bit st-f 20 16))))
                 (t (values st-t st-f))))))))))
-
 ;;; ---- Inter-procedural static-label (`sa-m` / `fsa-m`) return & pass-through summary ----
 
 ;; Return the GPR return-lane mask (`x0..x7`) of function `nm` (`255` for MV publishers, `rmv-m[nm]` for raw-mv, else 1).
@@ -2025,6 +2017,7 @@
               (is-mv (and (not is-f64) (or (eq op 'blr) (not (stringp tgt)) (not (xav-str-starts-with-p tgt "rt_"))
                                            (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")
                                            (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply"))))
+              (is-up-mv (and (stringp tgt) (equal tgt "rt_b_unwind_protect")))
               (lfm (if (stringp tgt) (get-or lf tgt 0) 0))
               (rmv-raw (fxand (fxshr lfm 20) 255))
               (rr0 (if is-mv (fxor (fxand rr (fxxor 254 -1)) 261888) (fxor rr 262142)))
@@ -2044,7 +2037,7 @@
                        0))
               (pfix1 (fxor pfix0 fmask))
               (am1 (if is-gc (if is-alloc (fxor (xav-bit 27) 1) (xav-bit 27)) (fxand (at st 6) (fxxor 262143 -1))))
-              (mvp (fxand (fxshr lfm 11) 254))
+              (mvp (if is-up-mv 254 (fxand (fxshr lfm 11) 254)))
               (om-pre (at st 15))
               (om0 (xav-a64-gc-om-call-keep om-pre))
               (om1 (if (fx> mvp 0) (put om0 129 mvp) om0))
@@ -2403,10 +2396,16 @@
                         (and ne-p (fx>= r1 0) (fx< r1 31) (fx= (get-or om 147 -1) r1))))
              (r2-fx (and (or (and (fx= (at st0 13) -1) ne-p) (and (fx= (at st0 13) -3) eq-p))
                          (fx>= r2 0) (fx< r2 26) (not (fx= (fxand fxm (xav-bit r2)) 0))))
+             (mv-tag (and (equal cc "gt") (fx>= r1 1) (fx<= r1 7)
+                          (fx= (get-or om 131 -1) r1)
+                          (not (fx= (fxand (get-or om 129 0) (xav-bit r1)) 0))
+                          (or (xav-a64-gc-reg-tag-p r2 rr)
+                              (and (fx>= r2 0) (fx< r2 31)
+                                   (let ((c2 (get-or cs r2 -1))) (or (fx= c2 7) (fx= c2 15)))))))
              (is-pf (or mv-keep (and (or r1-fx (xav-a64-gc-reg-pfix-p r1 pfix))
                                      (or r2-fx (xav-a64-gc-reg-pfix-p r2 pfix)))))
-             (is-tag (or mv-keep (and (or r1-fx (xav-a64-gc-reg-tag-p r1 rr))
-                                      (or r2-fx (xav-a64-gc-reg-tag-p r2 rr)))))
+             (is-tag (or mv-keep mv-tag (and (or r1-fx (xav-a64-gc-reg-tag-p r1 rr))
+                                             (or r2-fx (xav-a64-gc-reg-tag-p r2 rr)))))
              (is-nfx (and (not mv-keep) (not is-pf)
                           (or (xav-a64-gc-reg-nfx-p r1 nfx) (xav-a64-gc-reg-nfx-p r2 nfx))))
              (nf1 (or r1-fx (xav-a64-gc-reg-pfix-p r1 pfix)

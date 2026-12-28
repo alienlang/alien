@@ -1,0 +1,166 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root after make bootstrap and make all.
+;;; Usage: build/alien-run tests/multi_target/wasm32/wasm32_unwind_protect_mv_gc_test.aln [/absolute/private/scratch]
+;;; Verify Wasm32 rt_b_unwind_protect clamps unused MV lanes (1..7) to nil before saving into shadow GC roots
+;;; across -O1, -O2, -Os, --wasm-compact, --wasm-no-tail-call, and --wasm-no-eh (EH + no-EH).
+
+;; Fixture 1: exact stale-MV reproducer (b8 populates $mv_1..$mv_7, churn reclaims nursery, b2 returns 2 values).
+;; Fixture 2: mv_count = 1..8 sweep exercising live-lane preservation and stale-lane GC safety across lanes 1..7.
+(def- up-program () -> str
+  (cat "(def churn ((n i64) (acc list)) -> list\n"
+       "  (if (fx<= n 0) acc (churn (fx- n 1) (cons (vec n (str n) (cat \"xx\" (str n))) nil))))\n"
+       "(def mk-lane ((tag str) (k i64)) -> vec (vec k tag (cat tag (str k)) k))\n"
+       "(def lane-n ((v vec)) -> i64 (len (at v 2)))\n"
+       "(def b8 ((k i64)) -> (values vec vec vec vec vec vec vec vec)\n"
+       "  (values (mk-lane \"a\" k) (mk-lane \"b\" k) (mk-lane \"c\" k) (mk-lane \"d\" k)\n"
+       "          (mk-lane \"e\" k) (mk-lane \"f\" k) (mk-lane \"g\" k) (mk-lane \"h\" k)))\n"
+       "(def b7 ((k i64)) -> (values str str str str str str str)\n"
+       "  (values (cat \"a\" (str k)) (cat \"b\" (str k)) (cat \"c\" (str k)) (cat \"d\" (str k))\n"
+       "          (cat \"e\" (str k)) (cat \"f\" (str k)) (cat \"g\" (str k))))\n"
+       "(def b6 ((k i64)) -> (values str str str str str str)\n"
+       "  (values (cat \"a\" (str k)) (cat \"b\" (str k)) (cat \"c\" (str k))\n"
+       "          (cat \"d\" (str k)) (cat \"e\" (str k)) (cat \"f\" (str k))))\n"
+       "(def b5 ((k i64)) -> (values str str str str str)\n"
+       "  (values (cat \"a\" (str k)) (cat \"b\" (str k)) (cat \"c\" (str k)) (cat \"d\" (str k)) (cat \"e\" (str k))))\n"
+       "(def b4 ((k i64)) -> (values str str str str)\n"
+       "  (values (cat \"a\" (str k)) (cat \"b\" (str k)) (cat \"c\" (str k)) (cat \"d\" (str k))))\n"
+       "(def b3 ((k i64)) -> (values str str str)\n"
+       "  (values (cat \"a\" (str k)) (cat \"b\" (str k)) (cat \"c\" (str k))))\n"
+       "(def b2 ((k i64)) -> (values str i64) (values (cat \"zz\" (str k)) k))\n"
+       "(def b1 ((k i64)) -> str (cat \"only\" (str k)))\n"
+       "(def go-repro ((i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i 40) acc\n"
+       "    (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "      (let ((x (fx+ (lane-n a) (lane-n h))) (y (len (churn 300 nil))))\n"
+       "        (bind (s k) (unwind-protect (b2 i) (len (churn 300 nil)))\n"
+       "          (go-repro (fx+ i 1) (fx+ acc (fx+ x (fx+ y (fx+ (len s) k))))))))))\n"
+       "(def go-lanes ((i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i 12) acc\n"
+       "    (let* ((w0 (bind (a b c d e f g h) (unwind-protect (b8 i) (len (churn 180 nil)))\n"
+       "                 (fx+ (lane-n a) (fx+ (lane-n b) (fx+ (lane-n c) (fx+ (lane-n d) (fx+ (lane-n e) (fx+ (lane-n f) (fx+ (lane-n g) (lane-n h))))))))))\n"
+       "           (_1 (len (churn 61 nil)))\n"
+       "           (w1 (len (unwind-protect (b1 i) (len (churn 400 nil)))))\n"
+       "           (w2 (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "                 (let ((_c (len (churn 61 nil))))\n"
+       "                   (bind (s k) (unwind-protect (b2 i) (len (churn 400 nil))) (fx+ _c (fx+ (len s) (fx+ k (len a))))))))\n"
+       "           (w3 (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "                 (let ((_c (len (churn 61 nil))))\n"
+       "                   (bind (s0 s1 s2) (unwind-protect (b3 i) (len (churn 400 nil))) (fx+ _c (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (lane-n h)))))))))\n"
+       "           (w4 (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "                 (let ((_c (len (churn 61 nil))))\n"
+       "                   (bind (s0 s1 s2 s3) (unwind-protect (b4 i) (len (churn 400 nil))) (fx+ _c (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (len s3)))))))))\n"
+       "           (w5 (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "                 (let ((_c (len (churn 61 nil))))\n"
+       "                   (bind (s0 s1 s2 s3 s4) (unwind-protect (b5 i) (len (churn 400 nil))) (fx+ _c (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (fx+ (len s3) (len s4))))))))))\n"
+       "           (w6 (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "                 (let ((_c (len (churn 61 nil))))\n"
+       "                   (bind (s0 s1 s2 s3 s4 s5) (unwind-protect (b6 i) (len (churn 400 nil))) (fx+ _c (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (fx+ (len s3) (fx+ (len s4) (len s5)))))))))))\n"
+       "           (w7 (bind (a b c d e f g h) (unwind-protect (b8 i) 0)\n"
+       "                 (let ((_c (len (churn 61 nil))))\n"
+       "                   (bind (s0 s1 s2 s3 s4 s5 s6) (unwind-protect (b7 i) (len (churn 400 nil))) (fx+ _c (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (fx+ (len s3) (fx+ (len s4) (fx+ (len s5) (len s6)))))))))))))\n"
+       "      (go-lanes (fx+ i 1) (fx+ acc (fx+ w0 (fx+ w1 (fx+ w2 (fx+ w3 (fx+ w4 (fx+ w5 (fx+ w6 w7))))))))))))\n"
+       "(def main () -> i64 !io (let ((r1 (go-repro 0 0)) (r2 (go-lanes 0 0))) (progn (print r1) (print r2) 0)))\n"))
+
+;; Minimal WASI preview1 host runner for Node and Bun.
+(def- up-wasi-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+       "let instance;\n"
+       "const view = () => new Uint8Array(instance.exports.memory.buffer);\n"
+       "const dv = () => new DataView(instance.exports.memory.buffer);\n"
+       "const wasi = {\n"
+       "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
+       "    const s = dv().getUint32(iov, true), l = dv().getUint32(iov + 4, true);\n"
+       "    fs.writeSync(fd === 2 ? 2 : 1, view().subarray(s, s + l)); t += l; }\n"
+       "    dv().setUint32(nw, t, true); return 0; },\n"
+       "  fd_read(fd, iov, n, nr) { dv().setUint32(nr, 0, true); return 0; },\n"
+       "  args_sizes_get(c, b) { dv().setUint32(c, 0, true); dv().setUint32(b, 0, true); return 0; },\n"
+       "  args_get() { return 0; },\n"
+       "  environ_sizes_get(c, b) { dv().setUint32(c, 0, true); dv().setUint32(b, 0, true); return 0; },\n"
+       "  environ_get() { return 0; },\n"
+       "  clock_time_get(id, prec, out) { dv().setBigUint64(out, 0n, true); return 0; },\n"
+       "  proc_exit(c) { process.exit(c); }};\n"
+       "instance = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: wasi});\n"
+       "instance.exports._start();\n"))
+
+;; Returns stdout of a successful command, or raises with both streams on failure.
+(def- up-ok ((label str) (res (list any))) -> str
+  (if (equal (car res) 0) (nth 1 res)
+    (error (cat label ": failed (" (str (car res)) ")\n" (nth 1 res) (nth 2 res)))))
+
+;; Resolves an engine from /usr/local/bin, /usr/bin, or PATH via `command -v`.
+(def- up-engine ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((local (cat "/usr/local/bin/" name)) (system (cat "/usr/bin/" name)))
+    (cond
+      ((sys-stat local) local)
+      ((sys-stat system) system)
+      (t
+       (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v \"$1\"" "_" name) ""))
+              (out (nth 1 r))
+              (p (if (and (fx> (len out) 0) (fx= (at out (fx- (len out) 1)) 10)) (sub out 0 (fx- (len out) 1)) out)))
+         (if (and (equal (car r) 0) (fx> (len p) 1) (fx= (at p 0) 47) (fx< (string-find p "\n" 0) 0)) p nil))))))
+
+;; Runs one Wasm artifact on one engine and compares stdout against native reference.
+(def- up-run-one ((engine str) (js str) (tag str) (wasm str) (want str)) -> i64 (!exec !io)
+  (let ((r (sys-exec (list engine js wasm) "")))
+    (if (and (equal (car r) 0) (equal (nth 1 r) want))
+      (progn (print (cat "[PASS] " engine " " tag)) 1)
+      (progn (print (cat "[FAIL] " engine " " tag ": rc=" (str (car r)) " out=" (nth 1 r) " err=" (nth 2 r))) 0))))
+
+;; Builds and runs all Wasm32 variants (-O1/-O2/-Os x default/compact/no-tail-call/no-eh) on one engine.
+(def- up-run-list ((engine str) (js str) (cases (list (pair str str))) (want str) (acc i64)) -> i64 (!exec !io)
+  (if (null cases) acc
+    (let ((c (car cases)))
+      (up-run-list engine js (cdr cases) want (fx+ acc (up-run-one engine js (car c) (cdr c) want))))))
+
+;; Compiles each variant `(tag . flags)` to `<dir>/<tag>.wasm` and returns `(tag . path)` pairs.
+(def- up-build-all ((src str) (dir str) (specs (list (pair str (list str)))) (acc (list (pair str str)))) -> (list (pair str str)) (!exec !io)
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (tag (car sp)) (out (cat dir "/" tag ".wasm"))
+           (cmd (append (list "./build/alien" "--target" "wasm32-wasi" "--file" src "--out-obj" out) (cdr sp))))
+      (up-ok (cat "compile " tag) (sys-exec cmd ""))
+      (up-build-all src dir (cdr specs) (cons (cons tag out) acc)))))
+
+;; Resolves caller-provided scratch directory or creates a private temporary one, as `(dir owned?)`.
+(def- up-scratch-dir () -> (list any) (!exec !io !fs-ro)
+  (let ((arg (cadr (sys-argv))))
+    (cond
+      ((null arg)
+       (let ((out (up-ok "mktemp" (sys-exec (list "mktemp" "-d" "/tmp/alien-wasm32-upmv.XXXXXX") ""))))
+         (list (sub out 0 (fx- (len out) 1)) t)))
+      ((and (stringp arg) (> (len arg) 0) (equal (sub arg 0 1) "/") (sys-stat arg)) (list arg nil))
+      (t (error "Pass an absolute private scratch directory")))))
+
+;; Compiles the unwind-protect MV GC fixture for native reference and 8 Wasm32 variants, then checks parity.
+(def xa-cli-main () -> i64 (!exec !io !fs !fs-ro)
+  (let* ((dinfo (up-scratch-dir)) (dir (car dinfo))
+         (src (cat dir "/up_mv_gc.aln")) (js (cat dir "/wasi.mjs")) (nat (cat dir "/nat_o2"))
+         (specs (list
+                  (cons "o1_cmp_ntc" (list "-O1" "--wasm-compact" "--wasm-no-tail-call"))
+                  (cons "o2_cmp_ntc" (list "-O2" "--wasm-compact" "--wasm-no-tail-call"))
+                  (cons "os_cmp_ntc" (list "-Os" "--wasm-compact" "--wasm-no-tail-call"))
+                  (cons "o1_cmp" (list "-O1" "--wasm-compact"))
+                  (cons "o2_cmp" (list "-O2" "--wasm-compact"))
+                  (cons "os_cmp" (list "-Os" "--wasm-compact"))
+                  (cons "o2_def" (list "-O2"))
+                  (cons "o2_noeh_ntc" (list "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call")))))
+    (write-file src (up-program))
+    (write-file js (up-wasi-js))
+    (up-ok "native -O2" (sys-exec (list "./build/alien" "-O2" "--file" src "--out-elf" nat) ""))
+    (let* ((nat-raw (up-ok "run native" (sys-exec (list nat "--gc-size" "65536" "--call" "main") "")))
+           (want (let ((cut (string-find nat-raw "\n0\n" 0)))
+                   (if (fx>= cut 0) (cat (sub nat-raw 0 cut) "\n") nat-raw)))
+           (built (up-build-all src dir specs nil))
+           (nc (len built))
+           (node (up-engine "node"))
+           (bun (up-engine "bun"))
+           (pn (if (null node) (progn (print "[SKIP] wasm32 unwind-protect MV GC: node not found") 0)
+                 (up-run-list node js built want 0)))
+           (pb (if (null bun) (progn (print "[SKIP] wasm32 unwind-protect MV GC: bun not found") 0)
+                 (up-run-list bun js built want 0)))
+           (tot (fx+ (if (null node) 0 nc) (if (null bun) 0 nc)))
+           (pass (fx+ pn pb))
+           (fail (fx- tot pass)))
+      (if (cadr dinfo) (sys-exec (list "rm" "-rf" dir) "") nil)
+      (print (cat "wasm32 unwind-protect MV GC: PASS=" (str pass) " FAIL=" (str fail) " WANT=" want))
+      (if (or (fx> fail 0) (fx= tot 0)) 1 0))))
