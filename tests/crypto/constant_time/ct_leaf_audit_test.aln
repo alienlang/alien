@@ -822,8 +822,18 @@
           "ff8300d1 e82700ad 08e4004f 09e4004f e82740ad ff830091 c0035fd6" "F" "callee-saved/link register not preserved")
     (list "a64 d8/d9 64-bit stp/ldp restored passes"
           "ff4300d1 e827006d 080040fd 090040fd e827406d ff430091 c0035fd6" "P" "")
-    (list "a64 q8 8-byte overwrite of 16-byte slot rejected"
-          "ff4300d1 e803803d 010080d2 e10300f9 e803c03d ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 d8..d15 four stp/ldp pairs restored passes"
+          "ff0301d1 e827006d ea2f016d ec37026d ee3f036d 08e4006f 09e4006f 0ae4006f 0be4006f 0ce4006f 0de4006f 0ee4006f 0fe4006f e827406d ea2f416d ec37426d ee3f436d ff030191 c0035fd6" "P" "")
+    (list "a64 d8..d15 last pair restored in swapped order rejected"
+          "ff0301d1 e827006d ea2f016d ec37026d ee3f036d 08e4006f 09e4006f 0ae4006f 0be4006f 0ce4006f 0de4006f 0ee4006f 0fe4006f e827406d ea2f416d ec37426d ef3b436d ff030191 c0035fd6" "F" "callee-saved/link register not preserved at exit: v14,v15")
+    (list "a64 d8 8-byte overwrite of its 8-byte slot rejected"
+          "ff4300d1 e80300fd 010080d2 e10300f9 e80340fd ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: v8")
+    (list "a64 d8 8-byte store to the neighbor slot keeps d8 passes"
+          "ff4300d1 e80300fd 010080d2 e10700f9 e80340fd ff430091 c0035fd6" "P" "")
+    (list "a64 d8 wrong slot restore rejected"
+          "ff4300d1 e80300fd e90700fd 080040fd e80740fd ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: v8")
+    (list "a64 d8 16-byte q8 reload of an 8-byte slot rejected"
+          "ff4300d1 e80300fd ff0700f9 e803c03d ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: v8")
     (list "a64 q8 4-byte s8 partial load not a restore rejected"
           "ff4300d1 e803803d 08e4004f e80340bd ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
     (list "a64 d8 4-byte s8 partial load not a restore rejected"
@@ -832,8 +842,14 @@
           "e81f184e c0035fd6" "F" "callee-saved/link register not preserved")
     (list "a64 v8.d[0] lower write overwrites d8 rejected"
           "e81f084e c0035fd6" "F" "callee-saved/link register not preserved")
-    (list "a64 q8 8-byte upper overwrite of 16-byte slot rejected"
-          "ff4300d1 e803803d 010080d2 e10700f9 e803c03d ff430091 c0035fd6" "F" "callee-saved/link register not preserved")
+    (list "a64 d8 4-byte upper overwrite of its 8-byte slot rejected"
+          "ff4300d1 e80300fd 010080d2 e10700b9 e80340fd ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: v8")
+    (list "a64 pair store at unbounded stack offset names the store rejected"
+          "e2030091 4200008b 5f7c00a9" "F" "stack store at unbounded or unproved offset" "alien_sha256")
+    (list "a64 pair load at unbounded stack offset names the load rejected"
+          "e2030091 4200008b 440c40a9" "F" "stack load at unbounded or unproved offset" "alien_sha256")
+    (list "a64 ldpsw pair unmodeled rejected"
+          "020c4069 c0035fd6" "F" "unmodeled load/store pair (ldpsw, stgp or unallocated)")
     (list "a64 pair load xzr/xzr equal targets rejected"
           "ff4300d1 ff7f40a8 ff430091 c0035fd6" "F" "pair load with equal target registers")
     (list "a64 ins vector alias and unbounded stack rejected"

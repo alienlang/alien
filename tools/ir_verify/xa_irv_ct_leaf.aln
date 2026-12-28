@@ -13,9 +13,10 @@
 ;;;   4. at every `ret` no vector register (xmm/ymm halves, v0..v31) and no stack cell of the frame holds secret data.
 ;;;      The ECC arithmetic policy also requires all general-purpose registers and flags to be free of secret data.
 ;;;      Every hardware leaf also keeps its callee-saved registers (x86-64 SysV rbx/rbp/r12..r15, AAPCS64
-;;;      x19..x28/x29/x30/d8..d15) restored from exact 8-byte frame slots. Limits: Win64 registers, AAPCS64 x18
-;;;      and released stack memory are NOT checked here; 128-bit q8..q15 saves and upper-half SIMD lane writes
-;;;      (B/H/S/D) are conservatively unsupported by design (no shipped leaf uses them).
+;;;      x19..x28/x29/x30/d8..d15) restored from exact 8-byte frame slots. AAPCS64 preserves only the low 64 bits of
+;;;      v8..v15, so a 128-bit q8..q15 reload never counts as a restore, and any lane write (B/H/S/D) to v8..v15 counts
+;;;      as a clobber even when it leaves d8..d15 intact (fail closed; no shipped leaf needs either). Limits: Win64
+;;;      registers, AAPCS64 x18 and released stack memory are NOT checked here.
 ;;; Trust model: the audit judges binaries that this repository's own compiler built. It is there to catch mistakes in code
 ;;; generation and in hand-written leaves, so it takes symbol names, the ELF entry point and the leaf policies below at
 ;;; their word. It is not a defence against a hostile binary, which could satisfy these checks and still leak.
@@ -268,7 +269,7 @@
   (if (null ks) acc (xcl-call-join st (cdr ks) (xcl-join acc (xcl-cget st (car ks))))))
 
 ;; Value loaded from address class ea with width w; exact 8-byte spills survive only with their cell-only sentinel.
-;; Narrow reloads normalize via `xcl-norm` (195 -> 131, 54 -> 22, 7 -> 4; other partial SP loads become X).
+;; Other reloads normalize via `xcl-norm` (195 -> 131, 54 -> 22, 62 -> 15, 7 -> 4; partial SP loads become X).
 (def xcl-load (st ea (w i64) (pubm bool)) -> i64
   (xcl-load-ex st ea w pubm 0))
 
@@ -399,8 +400,8 @@
       ((or (fx= k 4) pubm) 1)
       (t 2))))
 
-;; Part of a store of v landing in cell at byte o; exact 8-byte spills keep SP/C/NZ kinds with a cell-only sentinel.
-;; Mismatched and narrow reloads normalize via `xcl-norm`, so partial overwrites cannot forge an intact spill.
+;; Part of a store of v landing in cell at byte o; exact 8-byte spills keep SP/C/NZ/cs-id with a cell-only sentinel.
+;; Any other store width or alignment normalizes v (cs-id -> 15), so partial overwrites cannot forge an intact spill.
 (def xcl-cell-v ((v i64) (o i64) (lo i64) (w i64)) -> i64
   (let ((k (xcl-k v)))
     (cond
@@ -908,29 +909,29 @@
            "stack access outside the allocated frame")
           (t nil))))))
 
-;; Execute an AArch64 non-writeback `ldp`/`stp` pair (`wd 8/16`, `(vec k1 k2)` in `ins[10]`) by splitting into two
-;; exact loads/stores so callee-saved GPR (`x19..x30`) and SIMD (`v8..v15` low halves) identities survive spills.
+;; Execute an AArch64 non-writeback pair of x or d registers (`(vec k1 k2)` in `ins[10]`) as two exact 8-byte accesses
+;; so `x19..x30` and `d8..d15` identities survive spills. S and Q pairs have no `ins[10]` and never restore an identity.
 (def- xcl-step-a64-ldpstp (st ins av (pubm bool) (pk i64) (arch str) e0)
   (let* ((mem (at ins 4)) (dir (at mem 4)) (pair (at ins 10))
          (k1 (at pair 0)) (k2 (at pair 1)) (ea (xcl-ea st mem))
-         (ek (at ea 0)) (sp (xcl-rv st (at av 0)))
-         (tw (at mem 3)) (ew (fx/ tw 2)))
+         (ek (at ea 0)) (sp (xcl-rv st (at av 0))))
     (cond
       ((fx= ek 5) (cons st (cons "secret-indexed memory access" e0)))
       ((fx= ek 7) (cons st (cons "clobbered/undefined register used as memory address" e0)))
-      ((and (fx>= pk 4) (fx= ek 1)) (cons st (cons "stack load at unbounded or unproved offset" e0)))
+      ((and (fx>= pk 4) (fx= ek 1))
+       (cons st (cons (if (fx= dir 2) "stack store at unbounded or unproved offset" "stack load at unbounded or unproved offset") e0)))
       ((fx= dir 2)
        (let* ((v1 (if (fx< k1 0) (xcl-pv 0) (xcl-rv st k1)))
               (v2 (if (fx< k2 0) (xcl-pv 0) (xcl-rv st k2)))
               (pol (if (fx> (len av) 4) (at av 4) nil))
-              (ea2 (if (or (fx= ek 0) (fx= ek 2)) (vec ek (fx+ (at ea 1) ew) (if (fx= ek 0) (fx+ (at ea 2) ew) (at ea 2))) ea))
-              (r1 (xcl-store-pol st ea ew v1 sp pol))
-              (r2 (xcl-store-pol (car r1) ea2 ew v2 sp pol))
+              (ea2 (if (or (fx= ek 0) (fx= ek 2)) (vec ek (fx+ (at ea 1) 8) (if (fx= ek 0) (fx+ (at ea 2) 8) (at ea 2))) ea))
+              (r1 (xcl-store-pol st ea 8 v1 sp pol))
+              (r2 (xcl-store-pol (car r1) ea2 8 v2 sp pol))
               (e1 (if (null (cdr r1)) e0 (cons (cdr r1) e0)))
               (e2 (if (null (cdr r2)) e1 (cons (cdr r2) e1))))
          (cons (car r2) e2)))
       (t
-       (let* ((ea2 (if (or (fx= ek 0) (fx= ek 2)) (vec ek (fx+ (at ea 1) ew) (if (fx= ek 0) (fx+ (at ea 2) ew) (at ea 2))) ea))
+       (let* ((ea2 (if (or (fx= ek 0) (fx= ek 2)) (vec ek (fx+ (at ea 1) 8) (if (fx= ek 0) (fx+ (at ea 2) 8) (at ea 2))) ea))
               (pol (if (fx> (len av) 4) (at av 4) nil))
               (bad-c (cond
                        ((and (fx= ek 2) (or (fx= (at ea 2) 19) (fx= (at ea 2) 99) (fx= (at ea 2) 107) (fx= (at ea 2) 123)))
@@ -938,15 +939,15 @@
                        ((and (fx= ek 2) (or (fx= (at ea 2) 131) (xcl-opaque-tcb-p (at ea 2))))
                         "load through untyped/invalid TCB-derived pointer forbidden")
                        ((and (fx= ek 2) (fx= (at ea 2) 11)
-                             (or (fx< (at ea 1) 0) (fx> (fx+ (at ea 1) tw) 131072) (xcl-in-catch-arr-p (at ea 1) tw)))
+                             (or (fx< (at ea 1) 0) (fx> (fx+ (at ea 1) 16) 131072) (xcl-in-catch-arr-p (at ea 1) 16)))
                         "load from OOB TCB offset or write-only catch-record array forbidden")
                        ((and (fx= ek 2) (xcl-tcb-hi-p (at ea 2)) (fx>= (xcl-tcb-hi-off (at ea 2)) 0)
                              (let ((off (fx+ (xcl-tcb-hi-off (at ea 2)) (at ea 1))))
-                               (or (fx< off 4096) (fx> (fx+ off tw) 131072) (xcl-in-catch-arr-p off tw))))
+                               (or (fx< off 4096) (fx> (fx+ off 16) 131072) (xcl-in-catch-arr-p off 16))))
                         "load through shifted TCB register below TCB_HI range, OOB, or into catch-record array forbidden")
                        ((and (fx= ek 2) (fx= (at ea 2) 59)) "load through caller frame pointer forbidden")
-                       ((and (fx= ek 2) (not (null (xcl-cc-ctx-load-err (at ea 2) (at ea 1) tw))))
-                        (xcl-cc-ctx-load-err (at ea 2) (at ea 1) tw))
+                       ((and (fx= ek 2) (not (null (xcl-cc-ctx-load-err (at ea 2) (at ea 1) 16))))
+                        (xcl-cc-ctx-load-err (at ea 2) (at ea 1) 16))
                        ((and (not (null (xcl-cc-leaf-tag pol))) (fx= ek 6))
                         "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)")
                        ((and (fx>= pk 7) (fx= ek 6))
@@ -956,21 +957,21 @@
                        ((and (fx>= pk 6) (fx= ek 2) (xcl-tcb-hi-p (at ea 2)) (fx< (xcl-tcb-hi-off (at ea 2)) 0))
                         "load through untagged shifted TCB register forbidden")
                        ((and (fx= ek 2) (fx= (at ea 2) 35)
-                             (not (null (xcl-shim-p8-buf-load-err st pol (at ea 1) tw))))
-                        (xcl-shim-p8-buf-load-err st pol (at ea 1) tw))
-                       ((and (fx= ek 2) (not (null (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) ew pk))))
-                        (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) ew pk))
-                       ((and (fx= ek 2) (not (null (xcl-tcb-buf-load-err st (at ea2 2) (at ea2 1) ew pk))))
-                        (xcl-tcb-buf-load-err st (at ea2 2) (at ea2 1) ew pk))
+                             (not (null (xcl-shim-p8-buf-load-err st pol (at ea 1) 16))))
+                        (xcl-shim-p8-buf-load-err st pol (at ea 1) 16))
+                       ((and (fx= ek 2) (not (null (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) 8 pk))))
+                        (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) 8 pk))
+                       ((and (fx= ek 2) (not (null (xcl-tcb-buf-load-err st (at ea2 2) (at ea2 1) 8 pk))))
+                        (xcl-tcb-buf-load-err st (at ea2 2) (at ea2 1) 8 pk))
                        (t nil)))
-              (above (and (not pubm) (fx= ek 0) (fx> (fx+ (at ea 2) tw) 0)))
+              (above (and (not pubm) (fx= ek 0) (fx> (fx+ (at ea 2) 16) 0)))
               (arg-ok (and above (not (null pol)) (fx= (at ea 1) (at ea 2))
-                           (xcl-shim-stack-arg-ok-p arch pol (at ea 1) (fx+ (at ea 2) tw))))
+                           (xcl-shim-stack-arg-ok-p arch pol (at ea 1) (fx+ (at ea 2) 16))))
               (e1 (cond ((not (null bad-c)) (cons bad-c e0))
                         ((and above (not arg-ok)) (cons "stack load above the entry stack pointer" e0))
                         (t e0)))
-              (v1 (cond ((or (not (null bad-c)) (and above (not arg-ok))) 2) (arg-ok 1) (t (if pubm (if (xcl-probe-cs-slot-p st ea ew) (xcl-load-ex st ea ew pubm pk) 1) (xcl-load-ex st ea ew pubm pk)))))
-              (v2 (cond ((or (not (null bad-c)) (and above (not arg-ok))) 2) (arg-ok 1) (t (if pubm (if (xcl-probe-cs-slot-p st ea2 ew) (xcl-load-ex st ea2 ew pubm pk) 1) (xcl-load-ex st ea2 ew pubm pk)))))
+              (v1 (cond ((or (not (null bad-c)) (and above (not arg-ok))) 2) (arg-ok 1) (t (if pubm (if (xcl-probe-cs-slot-p st ea 8) (xcl-load-ex st ea 8 pubm pk) 1) (xcl-load-ex st ea 8 pubm pk)))))
+              (v2 (cond ((or (not (null bad-c)) (and above (not arg-ok))) 2) (arg-ok 1) (t (if pubm (if (xcl-probe-cs-slot-p st ea2 8) (xcl-load-ex st ea2 8 pubm pk) 1) (xcl-load-ex st ea2 8 pubm pk)))))
               (st1 (if (fx< k1 0) st (xcl-set st k1 v1)))
               (st2 (if (fx< k2 0) st1 (xcl-set st1 k2 v2))))
          (cons (xcl-set st2 81 -1) e1))))))
@@ -983,7 +984,8 @@
          (pol (if (fx> (len av) 4) (at av 4) nil))
          (pk (if (null pol) 0 (at pol 0)))
          (arch (if (fx> (len av) 5) (at av 5) ""))
-         (is-pair (and (fx= op 0) (equal (at ins 6) "ldp/stp") (vecp (at ins 10)) (not (null (at ins 4)))))
+         (is-pair (and (fx= op 0) (equal (at ins 6) "ldp/stp") (vecp (at ins 10)) (not (null (at ins 4)))
+                       (fx= (at (at ins 4) 3) 16)))
          (tc-err (xcl-shim-tc-reg-err arch pk ins))
          (fe (xcl-a64-frame-err st ins av)))
     (if is-pair
