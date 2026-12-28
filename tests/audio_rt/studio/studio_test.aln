@@ -1,7 +1,6 @@
-;;; tests/audio_rt/studio/studio_test.aln -- End-to-end tests for AlienAudio DSP Studio (build_studio.aln,
-;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 19
-;;; audited wasm32 modules) and emit_kernel.aln (c11, wasm, a64, x64, named & positional CLI, Phase 2).
-;;; Runs via `./build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/studio/studio_test.aln --run main`.
+;;; tests/audio_rt/studio/studio_test.aln -- end to end for AlienAudio DSP Studio across all 19 audited
+;;; Wasm modules, plus emit_kernel.aln on every target and CLI form. Node and Chromium checks print
+;;; [SKIP] when those tools aren't present.
 
 (import sh :as sh)
 (import str :as s)
@@ -11,10 +10,10 @@
 (import flac :as flac)
 (import audio_rt.manifest :as mf)
 (import audio_rt_host_helpers :only (repo-root))
+(import bridges.leaf_suite_helpers :only (need! plant! each all-p first-p))
 
 ;; Fail loudly when `ok` is false.
-(def- assert-true ((ok bool) (msg str)) -> i64
-  (if ok 0 (error (cat "[FAIL] studio_test: " msg))))
+(def- assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] studio_test: " msg)))
 
 ;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
 (def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
@@ -24,20 +23,23 @@
                           args)
                   ""))
 
-;; Replace first occurrence of `old` in `hay` with `rep` (failing if `old` is absent).
+;; Replace an anchor that must occur exactly once, so a mutation can't drift to another site.
 (def- replace-once ((hay str) (old str) (rep str)) -> str
-  (let ((idx (string-find hay old 0)))
-    (if (fx< idx 0)
-      (error (cat "studio_test: replace-once target not found: " old))
-      (cat (sub hay 0 idx) rep (sub hay (fx+ idx (len old)) (len hay))))))
+  (plant! (cat "studio_test: replace-once target must occur once: " old) hay old rep))
 
-;; Re-pin an asset's `bytes` and `sha256` inside `studio_manifest.json` so negative controls test policy, not just hash.
+;; One script invocation with its exact expected exit code.
+(def- expect-rc ((root str) (script str) (args (list str)) (rc i64) (label str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((r (run-script root script args)))
+    (assert-true (fx= (at r 0) rc) (cat label " must exit " (str rc) ", got " (str (at r 0)) ":\n" (at r 1) (at r 2)))
+    r))
+
+;; Re-pin an asset in the manifest so negative controls test policy, not just the hash.
 (def- repin-asset-manifest ((sdir str) (fname str) (old-raw str) (new-raw str)) -> i64 (!fs !fs-ro)
   (let* ((mp (sh/path-join sdir "studio_manifest.json"))
          (m0 (read-file mp))
-         (old-ent (cat "\"" fname "\":{\"bytes\":" (str (len old-raw)) ",\"sha256\":\"" (mf/sha256-hex old-raw) "\"}"))
-         (new-ent (cat "\"" fname "\":{\"bytes\":" (str (len new-raw)) ",\"sha256\":\"" (mf/sha256-hex new-raw) "\"}")))
-    (write-file mp (replace-once m0 old-ent new-ent))
+         (ent (lambda ((raw str)) -> str
+                (cat "\"" fname "\":{\"bytes\":" (str (len raw)) ",\"sha256\":\"" (mf/sha256-hex raw) "\"}"))))
+    (write-file mp (replace-once m0 (ent old-raw) (ent new-raw)))
     0))
 
 ;; Copy a built Studio directory into a fresh temp copy `dst` for mutating negative tests.
@@ -65,82 +67,78 @@
     (repin-asset-manifest dir "index.html" before after)
     (expect-publish-fail root dir needle label)))
 
-;; Test build_studio.aln, publish_pages.aln positive gate, and 8 security/CLI negative controls.
-(def- test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((rb (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sdir)))
-         (_1 (assert-true (fx= (at rb 0) 0) (cat "build_studio failed:\n" (at rb 1) (at rb 2))))
-         (rp (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" sdir)))
-         (_2 (assert-true (fx= (at rp 0) 0) (cat "publish_pages --check-only failed:\n" (at rp 1) (at rp 2))))
-         (man-sha (mf/sha256-hex (read-file (sh/path-join sdir "studio_manifest.json"))))
-         (rp2 (run-script root "examples/audio_rt/studio/publish_pages.aln"
-                          (list "--check-only" "--out-dir" sdir "--expected-manifest-sha" man-sha)))
-         (_3 (assert-true (fx= (at rp2 0) 0) (cat "publish_pages --expected-manifest-sha failed:\n" (at rp2 2))))
-         ;; CLI negative controls: unknown flags & dangling --out-dir MUST exit 2
-         (b-unk (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--bogus")))
-         (_4 (assert-true (fx= (at b-unk 0) 2) (cat "build_studio --bogus must exit 2, got " (str (at b-unk 0)))))
-         (b-dng (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir")))
-         (_5 (assert-true (fx= (at b-dng 0) 2) (cat "build_studio dangling --out-dir must exit 2, got " (str (at b-dng 0)))))
-         (p-unk (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--bogus")))
-         (_6 (assert-true (fx= (at p-unk 0) 2) (cat "publish_pages --bogus must exit 2, got " (str (at p-unk 0)))))
-         (p-dng (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--out-dir")))
-         (_7 (assert-true (fx= (at p-dng 0) 2) (cat "publish_pages dangling --out-dir must exit 2, got " (str (at p-dng 0)))))
-         ;; Symlinked --out-dir must be refused by build_studio.aln
-         (sym-out (sh/path-join tdir "sym_studio_out"))
-         (_ln0 (sh/exec-cmd (list "ln" "-s" sdir sym-out) ""))
-         (b-sym (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sym-out)))
-         (_8 (assert-true (fx= (at b-sym 0) 1) "build_studio must refuse symlinked --out-dir")))
-    ;; Negative 1: commented-out strong CSP + weak active CSP with 'unsafe-inline'
-    (let* ((strong "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'\">")
-           (weak (cat "<!-- " strong " -->\n  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' 'unsafe-inline'\">")))
-      (check-html-mutation root tdir sdir "neg_csp" strong weak "unsafe-inline" "commented-out CSP bypass"))
-    ;; Negative 2: stray extra file in output dir
-    (let* ((d2 (sh/path-join tdir "neg_stray"))
-           (_c (clone-dir sdir d2)))
-      (write-file (sh/path-join d2 "stray.txt") "unexpected")
-      (expect-publish-fail root d2 "inventory mismatch" "stray file in output dir"))
-    ;; Negative 3: symlinked asset in output dir
-    (let* ((d3 (sh/path-join tdir "neg_sym"))
-           (_c (clone-dir sdir d3))
-           (css-p (sh/path-join d3 "studio.css"))
-           (ext-p (sh/path-join tdir "ext_studio.css")))
-      (write-file ext-p (read-file css-p))
-      (sys-unlink css-p)
-      (sh/exec-cmd (list "ln" "-s" ext-p css-p) "")
-      (expect-publish-fail root d3 "symlink" "symlinked asset"))
-    ;; Negative 4: tampered .wasm binary byte
-    (let* ((d4 (sh/path-join tdir "neg_wasm"))
-           (_c (clone-dir sdir d4))
-           (wp (sh/path-join d4 "chorus.unshared.wasm"))
-           (w0 (read-file wp)))
-      (write-file wp (cat w0 "X"))
-      (expect-publish-fail root d4 "byte mismatch" "tampered wasm binary"))
-    (check-html-mutation root tdir sdir "neg_fa" "form-action 'none'" "form-action 'none'; frame-ancestors 'none'"
-                         "frame-ancestors" "forbidden frame-ancestors in meta CSP")
-    (check-html-mutation root tdir sdir "neg_on" "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\""
-                         "event handler" "forbidden onclick= handler")
-    (check-html-mutation root tdir sdir "neg_sc" "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>"
-                         "inline <script>" "forbidden inline script body")
-    (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
-    0))
+;; Every HTML mutation row as (name old new needle label).
+(def- check-html-mutations ((root str) (tdir str) (sdir str) (rows (list (vec str)))) -> bool (!fs !fs-ro !exec)
+  (each (lambda ((d (vec str))) -> bool
+          (progn (check-html-mutation root tdir sdir (at d 0) (at d 1) (at d 2) (at d 3) (at d 4)) t)) rows))
 
-;; Additional adversarial HTML5/CSP/CLI security controls for publish_pages.aln and emit_kernel.aln.
+;; The positive build and publish gates, then the security and CLI negative controls.
+(def- test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (expect-rc root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sdir) 0 "build_studio")
+  (expect-rc root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" sdir) 0
+             "publish_pages --check-only")
+  (expect-rc root "examples/audio_rt/studio/publish_pages.aln"
+             (list "--check-only" "--out-dir" sdir "--expected-manifest-sha"
+                   (mf/sha256-hex (read-file (sh/path-join sdir "studio_manifest.json")))) 0
+             "publish_pages --expected-manifest-sha")
+  (each (lambda ((d (vec str))) -> bool
+          (progn (expect-rc root (at d 0) (list (at d 1)) 2 (at d 2)) t))
+        (list (vec "examples/audio_rt/studio/build_studio.aln" "--bogus" "build_studio --bogus")
+              (vec "examples/audio_rt/studio/build_studio.aln" "--out-dir" "build_studio dangling --out-dir")
+              (vec "examples/audio_rt/studio/publish_pages.aln" "--bogus" "publish_pages --bogus")
+              (vec "examples/audio_rt/studio/publish_pages.aln" "--out-dir" "publish_pages dangling --out-dir")))
+  (let ((sym-out (sh/path-join tdir "sym_studio_out")))
+    (sh/exec-cmd (list "ln" "-s" sdir sym-out) "")
+    (expect-rc root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sym-out) 1
+               "build_studio must refuse symlinked --out-dir, so it"))
+  (let* ((strong "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'\">")
+         (weak (cat "<!-- " strong " -->\n  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' 'unsafe-inline'\">")))
+    (check-html-mutation root tdir sdir "neg_csp" strong weak "unsafe-inline" "commented-out CSP bypass"))
+  (let* ((d2 (sh/path-join tdir "neg_stray"))
+         (_c (clone-dir sdir d2)))
+    (write-file (sh/path-join d2 "stray.txt") "unexpected")
+    (expect-publish-fail root d2 "inventory mismatch" "stray file in output dir"))
+  (let* ((d3 (sh/path-join tdir "neg_sym"))
+         (_c (clone-dir sdir d3))
+         (css-p (sh/path-join d3 "studio.css"))
+         (ext-p (sh/path-join tdir "ext_studio.css")))
+    (write-file ext-p (read-file css-p))
+    (sys-unlink css-p)
+    (sh/exec-cmd (list "ln" "-s" ext-p css-p) "")
+    (expect-publish-fail root d3 "symlink" "symlinked asset"))
+  (let* ((d4 (sh/path-join tdir "neg_wasm"))
+         (_c (clone-dir sdir d4))
+         (wp (sh/path-join d4 "chorus.unshared.wasm"))
+         (w0 (read-file wp)))
+    (write-file wp (cat w0 "X"))
+    (expect-publish-fail root d4 "byte mismatch" "tampered wasm binary"))
+  (check-html-mutations
+    root tdir sdir
+    (list (vec "neg_fa" "form-action 'none'" "form-action 'none'; frame-ancestors 'none'" "frame-ancestors"
+               "forbidden frame-ancestors in meta CSP")
+          (vec "neg_on" "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\"" "event handler" "forbidden onclick= handler")
+          (vec "neg_sc" "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>" "inline <script>"
+               "forbidden inline script body")))
+  (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
+  0)
+
+;; Adversarial HTML5, CSP and CLI controls for publish_pages.aln and emit_kernel.aln.
 (def- test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (check-html-mutation root tdir sdir "neg_slash_on" "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\""
-                       "event handler" "HTML5 slash-separated onclick= bypass")
-  (check-html-mutation root tdir sdir "neg_style_tag" "</head>" "<style>body{background:red}</style></head>"
-                       "forbidden <style>" "inline <style> tag bypass")
-  (check-html-mutation root tdir sdir "neg_proto_rel" "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>"
-                       "protocol-relative" "protocol-relative script URL bypass")
-  (check-html-mutation root tdir sdir "neg_extra_csp" "form-action 'none'" "form-action 'none'; script-src-elem data: blob:"
-                       "exact 8 allowed directives" "extra CSP directive injection")
-  (check-html-mutation root tdir sdir "neg_dup_csp" "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'"
-                       "CSP script-src" "duplicate CSP token bypass")
-  ;; Negative 13: non-hex 64-char `--expected-manifest-sha` MUST exit 2
-  (let* ((bad-sha "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
-         (r-sha (run-script root "examples/audio_rt/studio/publish_pages.aln"
-                            (list "--check-only" "--out-dir" sdir "--expected-manifest-sha" bad-sha))))
-    (assert-true (fx= (at r-sha 0) 2) "non-hex --expected-manifest-sha must exit 2"))
-  ;; Negative 14: `emit_kernel.aln` must refuse existing directory destination BEFORE touching any existing bundle file!
+  (check-html-mutations
+    root tdir sdir
+    (list (vec "neg_slash_on" "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\"" "event handler"
+               "HTML5 slash-separated onclick= bypass")
+          (vec "neg_style_tag" "</head>" "<style>body{background:red}</style></head>" "forbidden <style>"
+               "inline <style> tag bypass")
+          (vec "neg_proto_rel" "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>" "protocol-relative"
+               "protocol-relative script URL bypass")
+          (vec "neg_extra_csp" "form-action 'none'" "form-action 'none'; script-src-elem data: blob:"
+               "exact 8 allowed directives" "extra CSP directive injection")
+          (vec "neg_dup_csp" "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'" "CSP script-src"
+               "duplicate CSP token bypass")))
+  (expect-rc root "examples/audio_rt/studio/publish_pages.aln"
+             (list "--check-only" "--out-dir" sdir "--expected-manifest-sha"
+                   "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") 2 "non-hex --expected-manifest-sha")
   (let* ((d14 (sh/path-join tdir "neg_ek_dir_dest"))
          (r0 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11")))
          (_0 (assert-true (fx= (at r0 0) 0) "setup gain_mix bundle for torn-write test"))
@@ -153,92 +151,51 @@
       (assert-true (not (fx= (at r1 0) 0)) "emit_kernel must fail when destination path is a directory")
       (assert-true (equal (read-file c-path) "SENTINEL_UNTOUCHED\n")
                    "emit_kernel must NOT partially overwrite .c before refusing directory destination")))
-  ;; Negative 15: `emit_kernel.aln` must reject empty named flag values
-  (let ((r-ek1 (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "" "--out" (sh/path-join tdir "ek_empty"))))
-        (r-ek2 (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "gain_mix" "--out" ""))))
-    (assert-true (fx= (at r-ek1 0) 2) "emit_kernel --kernel '' must exit 2")
-    (assert-true (fx= (at r-ek2 0) 2) "emit_kernel --out '' must exit 2"))
+  (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "" "--out" (sh/path-join tdir "ek_empty")) 2
+             "emit_kernel --kernel ''")
+  (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "gain_mix" "--out" "") 2 "emit_kernel --out ''")
   (print "[OK] studio_test: 8 additional HTML5/CSP/atomic-publish adversarial controls PASSED")
   0)
 
-;; Verify `emit_kernel.aln` output files and ELF magic for x64 target.
+;; Verify emit_kernel output, including ELF magic and the manifest for the x64 target.
 (def- check-emit-target ((root str) (tdir str) (kname str) (tgt str) (named-p bool)) -> i64 (!fs-ro !exec)
   (let* ((od (sh/path-join tdir (cat "ek_" kname "_" tgt (if named-p "_n" "_p"))))
-         (args (if named-p
-                 (list "--kernel" kname "--target" tgt "--out" od)
-                 (list kname od tgt)))
-         (r (run-script root "examples/audio_rt/emit_kernel.aln" args))
-         (rc (at r 0))
-         (out (at r 1))
-         (err (at r 2)))
-    (assert-true (fx= rc 0) (cat "emit_kernel " kname " (" tgt ") failed:\n" out "\n" err))
-    (assert-true (s/contains out "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]"))
+         (r (expect-rc root "examples/audio_rt/emit_kernel.aln"
+                       (if named-p (list "--kernel" kname "--target" tgt "--out" od) (list kname od tgt)) 0
+                       (cat "emit_kernel " kname " (" tgt ")"))))
+    (assert-true (s/contains (at r 1) "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]"))
     (if (equal tgt "x64")
       (let* ((ents (sys-readdir od))
-             (obj (find-ends-with ents ".x86_64.o"))
-             (man (find-ends-with ents ".x64.manifest.json")))
-        (assert-true (and (not (equal obj "")) (not (equal man "")))
+             (ends (lambda ((sfx str)) -> str
+                     (first-p (lambda ((x str)) -> bool (s/ends-with x sfx)) ents "")))
+             (obj (ends ".x86_64.o")))
+        (assert-true (and (not (equal obj "")) (not (equal (ends ".x64.manifest.json") "")))
                      (cat "emit_kernel x64 missing .x86_64.o or manifest for " kname))
-        (let ((obj-raw (read-file (sh/path-join od obj))))
-          (assert-true (and (fx>= (len obj-raw) 4) (fx= (byte obj-raw 0) 127) (fx= (byte obj-raw 1) 69)
-                            (fx= (byte obj-raw 2) 76) (fx= (byte obj-raw 3) 70))
+        (let ((raw (read-file (sh/path-join od obj))))
+          (assert-true (and (fx>= (len raw) 4) (fx= (byte raw 0) 127) (equal (sub raw 1 4) "ELF"))
                        (cat "emit_kernel x64 invalid ELF magic for " kname))))
-      0)
-    0))
+      0)))
 
-;; Return the first string in `xs` ending with `sfx`.
-(def- find-ends-with ((xs (list str)) (sfx str)) -> str
-  (cond
-    ((null xs) "")
-    ((s/ends-with (car xs) sfx) (car xs))
-    (t (find-ends-with (cdr xs) sfx))))
-
-;; Test emit_kernel.aln across --list, documented named flags, positional flags, and Phase 2 kernels on all 4 targets.
+;; Emit every documented, Phase 2 and Phase 3 case in its named or positional form.
 (def- test-emit-kernel ((root str) (tdir str)) -> i64 (!io !fs-ro !exec)
-  (let* ((rl (run-script root "examples/audio_rt/emit_kernel.aln" (list "--list")))
-         (lo (at rl 1)))
-    (assert-true (fx= (at rl 0) 0) "emit_kernel --list failed")
-    (assert-true (and (s/contains lo "w7_rnn_vad") (s/contains lo "w10b_full")
-                      (s/contains lo "binaural_hrtf") (s/contains lo "pitch_shift")
-                      (s/contains lo "multiband_comp3") (s/contains lo "chorus")
-                      (s/contains lo "flanger"))
-                 "emit_kernel --list missing Phase 2 kernels")
-    ;; Negative CLI checks
-    (let ((r-unk (run-script root "examples/audio_rt/emit_kernel.aln" (list "--bogus")))
-          (r-dng (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel"))))
-      (assert-true (fx= (at r-unk 0) 2) "emit_kernel --bogus must exit 2")
-      (assert-true (fx= (at r-dng 0) 2) "emit_kernel dangling --kernel must exit 2"))
-    ;; Documented docs/AUDIO-DSP.md named commands
-    (check-emit-target root tdir "w1_biquad8" "a64" t)
-    (check-emit-target root tdir "w3_synth64" "wasm" t)
-    (check-emit-target root tdir "w6_comp_lim" "c11" t)
-    ;; Phase 2 kernels across all 4 targets (c11, wasm, a64, x64) using both named and positional forms
-    (check-emit-target root tdir "chorus" "c11" nil)
-    (check-emit-target root tdir "chorus_unfused" "wasm" nil)
-    (check-emit-target root tdir "chorus" "a64" nil)
-    (check-emit-target root tdir "chorus" "x64" nil)
-    (check-emit-target root tdir "binaural_hrtf" "c11" t)
-    (check-emit-target root tdir "binaural_hrtf" "wasm" t)
-    (check-emit-target root tdir "binaural_hrtf" "a64" t)
-    (check-emit-target root tdir "binaural_hrtf" "x64" t)
-    (check-emit-target root tdir "w7_rnn_vad" "c11" t)
-    (check-emit-target root tdir "w7_rnn_vad" "wasm" t)
-    (check-emit-target root tdir "w7_rnn_vad" "a64" t)
-    (check-emit-target root tdir "w7_rnn_vad" "x64" t)
-    (check-emit-target root tdir "pitch_shift" "c11" t)
-    (check-emit-target root tdir "pitch_shift" "wasm" t)
-    (check-emit-target root tdir "pitch_shift" "a64" t)
-    (check-emit-target root tdir "pitch_shift" "x64" t)
-    (check-emit-target root tdir "multiband_comp3" "c11" t)
-    (check-emit-target root tdir "multiband_comp3" "wasm" t)
-    (check-emit-target root tdir "multiband_comp3" "a64" t)
-    (check-emit-target root tdir "multiband_comp3" "x64" t)
-    ;; Phase 3 kernels + Win64 COFF target
-    (check-emit-target root tdir "fm4_synth" "coff" t)
-    (check-emit-target root tdir "tape_sat" "wasm" t)
-    (check-emit-target root tdir "w8b_neural_ns" "wasm" t)
-    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
-    0))
+  (let ((lo (at (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--list") 0 "emit_kernel --list") 1)))
+    (assert-true (all-p (lambda ((k str)) -> bool (s/contains lo k))
+                        (list "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"))
+                 "emit_kernel --list missing Phase 2 kernels"))
+  (each (lambda ((d (vec str))) -> bool
+          (progn (expect-rc root "examples/audio_rt/emit_kernel.aln" (list (at d 0)) 2 (at d 1)) t))
+        (list (vec "--bogus" "emit_kernel --bogus") (vec "--kernel" "emit_kernel dangling --kernel")))
+  (progn
+    (each (lambda ((d (vec str))) -> bool (progn (check-emit-target root tdir (at d 0) (at d 1) t) t))
+          (list (vec "w1_biquad8" "a64") (vec "w3_synth64" "wasm") (vec "w6_comp_lim" "c11")
+                (vec "fm4_synth" "coff") (vec "tape_sat" "wasm") (vec "w8b_neural_ns" "wasm")))
+    (each (lambda ((d (vec str))) -> bool (progn (check-emit-target root tdir (at d 0) (at d 1) nil) t))
+          (list (vec "chorus" "c11") (vec "chorus_unfused" "wasm") (vec "chorus" "a64") (vec "chorus" "x64")))
+    (each (lambda ((k str)) -> bool
+            (each (lambda ((tgt str)) -> bool (progn (check-emit-target root tdir k tgt t) t)) (list "c11" "wasm" "a64" "x64")))
+          (list "binaural_hrtf" "w7_rnn_vad" "pitch_shift" "multiband_comp3")))
+  (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
+  0)
 
 ;; Require a successful child process and surface its output and failure diagnostics.
 (def- checked-output ((label str) (r (tuple i64 str str))) -> str !io

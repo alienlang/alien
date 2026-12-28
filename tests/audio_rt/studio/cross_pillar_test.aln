@@ -1,19 +1,7 @@
-;;; tests/audio_rt/studio/cross_pillar_test.aln -- Wave P3-4 Cross-Pillar Integration verification suite
-;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 5, Track C):
-;;;   1. AlienOS `os.media` C11 gate (`adsp_os_media_gate.{h,c}`): 4-slot SPSC ring paused-consumer +
-;;;      ring-full drop without overwrite, Boehm fenced C11 seqlock zero `__atomic_*` libcalls audit
-;;;      on x86-64 & AArch64, all 4 revocation timing windows (pre-copy, mid-copy, publish-to-callback,
-;;;      bounded single in-flight block), retry-exhaustion fail-closed mute, checked expiry overflow,
-;;;      concurrent revoke-then-regrant litmus tests on x86-64 (pthreads) & AArch64 (`qemu-aarch64`).
-;;;      The runtime checks are Alien programs in tests/audio_rt/bridges/ (`os_media_gate_driver.aln`,
-;;;      `os_media_threads.aln`, `os_media_litmus_s.als`, `os_media_a64_entry.aln`) linked with the production objects.
-;;;   2. AlienOS `os_media_bridge.aln`: opaque `OsMediaGateBroker` step-publish lifecycle, `os-media-permit-check`,
-;;;      4-source stereo mixer (`latency = 0`), AEC+NS voice-capture (`max_frames = 960, latency = 608`) with
-;;;      kernel-side defense-in-depth mute, 10-block 960-frame carry-over 0-ULP parity, AArch64 NEON & Wasm32 audits.
-;;;   3. AlienBrowser `web_audio_dsp.aln`: cycle, unstable/marginal/oversized IIR (Schur-Cohn), oversized IR/DAG/
-;;;      callback/asset rejection, SOS-factored Web Audio DAG lowering + path-latency accounting + Wasm32 SIMD128
-;;;      audit + live Node.js 0-ULP execution parity.
-;;;   4. AlienGames `examples/games/spatial_audio_demo.aln`: 3D orbiting soundscape WAV generation & validation.
+;;; tests/audio_rt/studio/cross_pillar_test.aln -- cross-pillar integration for the AlienOS media gate,
+;;; the os-media bridge, AlienBrowser Web Audio DSP and the AlienGames spatial demo. The suite audits the
+;;; gate objects on x86-64 and AArch64, runs the concurrent seqlock litmus, checks carry-over and Node
+;;; parity at 0 ULP, exercises broker and DAG rejections, and validates the generated stereo WAV.
 
 (import result :as res)
 (import sh :as sh)
@@ -35,49 +23,38 @@
 (import audio_pcm :as pcm)
 (import wav :as wav)
 (import audio_rt_ref_helpers :only (noise-list f64v start near-abs played))
-(import audio_rt_test_helpers :only (fabs))
+(import audio_rt_test_helpers :only (fabs hex32))
 (import audio_rt_host_helpers :only (repo-root find-qemu tok-at first-defined-dynsym))
+(import bridges.leaf_suite_helpers :only (need! unwrap first-tool alien-s-cmd driver-cmd c-cmd map-l fold-l first-p count-p all-p each range-l))
 
-;; Abort test immediately with diagnostic message if condition `ok` is false.
-(def- need ((ok bool) (msg str)) -> i64
-  (if ok 0 (error (cat "cross_pillar_test: " msg))))
+;; Abort with a diagnostic when `ok` is false.
+(def- need ((ok bool) (msg str)) -> i64 (need! ok (cat "cross_pillar_test: " msg)))
 
-;; Unwrap `(res/Result a str)` or abort with `label`.
-(def- unwrap-str ((label str) (r (res/Result str str))) -> str
-  (match r
-    ((res/Ok v) v)
-    ((res/Err e) (error (cat "cross_pillar_test: " label ": " e)))))
+;; Unwrap a result or abort with `label`.
+(def- (unwrap-str a) ((label str) (r (res/Result a str))) -> a
+  (unwrap (cat "cross_pillar_test: " label ": ") r))
 
-;; Format a 32-bit unsigned integer as 8-character lowercase hex.
-(def- hex-digit ((n i64)) -> str
-  (let ((d (fxand n 15)))
-    (if (fx< d 10) (str d) (sub "abcdef" (fx- d 10) (fx- d 9)))))
+;; Output of an optional audit tool, printing its [SKIP] and answering nil when it's absent.
+(def- tool-out ((tool (? str)) (args (list str)) (skip str) (what str)) -> (? str) (!io !exec)
+  (if-some (bin tool)
+    (let ((r (sh/exec-cmd (cons bin args) "")))
+      (need (fx= (at r 0) 0) (cat what " failed: " (at r 2)))
+      (at r 1))
+    (progn (print skip) nil)))
 
-;; Convert unsigned 32-bit integer `u` to 8-char hex string.
-(def- u32-hex ((u i64)) -> str
-  (cat (hex-digit (fxshr u 28)) (hex-digit (fxshr u 24))
-       (hex-digit (fxshr u 20)) (hex-digit (fxshr u 16))
-       (hex-digit (fxshr u 12)) (hex-digit (fxshr u 8))
-       (hex-digit (fxshr u 4)) (hex-digit u)))
+;; A command that must succeed, with the caller's context.
+(def- must ((what str) (cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (need (fx= (at r 0) 0) (cat what " failed: " (at r 1) (at r 2)))
+    (at r 1)))
 
-;; True when `haystack` contains `needle`.
-(def- contains-p ((hay str) (needle str)) -> bool
-  (not (fx< (string-find hay needle 0) 0)))
+;; Shared Node head that loads the Wasm module named on the command line.
+(def- wasm-head () -> str
+  "import fs from 'node:fs';\nconst ex = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\nconst mem = ex.memory.buffer;\n")
 
-;; Find first available binary among candidate names.
-(def- find-bin ((names (list str))) -> (? str) (!fs-ro !exec)
-  (if (null names) nil
-    (if-some (p (sh/which (car names))) p (find-bin (cdr names)))))
-
-;; Node.js runner for 10-block 960-frame Wasm32 SIMD128 carry-over parity on `adsp_os_media_voice_cap`.
+;; Node runner for 10-block 960-frame Wasm32 SIMD128 carry-over parity.
 (def- vc-wasm-runner-mjs () -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "const wasmPath = process.argv[2];\n"
-    "const bytes = fs.readFileSync(wasmPath);\n"
-    "const mod = new WebAssembly.Module(bytes);\n"
-    "const ex = new WebAssembly.Instance(mod).exports;\n"
-    "const mem = ex.memory.buffer;\n"
+  (cat (wasm-head)
     "if (ex.max_frames() !== 960 || ex.latency_frames() !== 608) process.exit(2);\n"
     "if (ex.init(48000) !== 0) process.exit(3);\n"
     "const in0 = new Float32Array(mem, ex.io_in_offset(0), 960);\n"
@@ -107,12 +84,7 @@
 
 ;; Node.js runner for AlienBrowser lowered Web Audio Stage 0 Wasm32 SIMD128 execution parity.
 (def- wa-wasm-runner-mjs () -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "const wasmPath = process.argv[2];\n"
-    "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
-    "const ex = new WebAssembly.Instance(mod).exports;\n"
-    "const mem = ex.memory.buffer;\n"
+  (cat (wasm-head)
     "if (ex.init(48000) !== 0) process.exit(2);\n"
     "const in0 = new Float32Array(mem, ex.io_in_offset(0), 128);\n"
     "const in1 = new Float32Array(mem, ex.io_in_offset(1), 128);\n"
@@ -133,14 +105,12 @@
 
 ;; Audit `nm -u` output for zero `__atomic_*` and zero `__aarch64_*` libcalls.
 (def- audit-no-atomic-libcalls ((label str) (obj-path str)) -> i64 (!io !fs-ro !exec)
-  (if-some (nm (sh/which "nm"))
-    (let* ((r (sh/exec-cmd (list nm "-u" obj-path) ""))
-           (_1 (need (fx= (at r 0) 0) (cat label " nm -u failed: " (at r 2))))
-           (out (at r 1))
-           (_2 (need (not (contains-p out "__atomic_")) (cat label " forbidden __atomic_* libcall:\n" out)))
-           (_3 (need (not (contains-p out "__aarch64_")) (cat label " forbidden __aarch64_* outline atomic:\n" out))))
-      (progn (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0))
-    (progn (print (cat "  [SKIP] " label ": nm not found")) 0)))
+  (if-some (out (tool-out (sh/which "nm") (list "-u" obj-path) (cat "  [SKIP] " label ": nm not found")
+                          (cat label " nm -u")))
+    (progn (need (not (s/contains out "__atomic_")) (cat label " forbidden __atomic_* libcall:\n" out))
+           (need (not (s/contains out "__aarch64_")) (cat label " forbidden __aarch64_* outline atomic:\n" out))
+           (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0)
+    0))
 
 ;; The six hidden block leaves left in the gate module; permit state is public Typed Alien-S.
 (def- gate-s-expected-syms () -> (list str)
@@ -153,76 +123,56 @@
         "adsp_os_media_permit_read_snapshot" "adsp_os_media_permit_read_valid"
         "adsp_os_media_ring_init" "adsp_os_media_ring_occupancy" "adsp_os_media_ring_dropped"))
 
-;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
+;; First readelf row exposing an `adsp_s_*` symbol outside HIDDEN visibility, or "".
 (def- first-bad-adsp-vis ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    ((and (contains-p (car lines) "adsp_s_")
-          (or (contains-p (car lines) " DEFAULT ") (contains-p (car lines) " PROTECTED ")
-              (not (contains-p (car lines) " HIDDEN "))))
-     (car lines))
-    (t (first-bad-adsp-vis (cdr lines)))))
+  (first-p (lambda ((l str)) -> bool
+             (and (s/contains l "adsp_s_")
+                  (or (s/contains l " DEFAULT ") (s/contains l " PROTECTED ") (not (s/contains l " HIDDEN "))))) lines ""))
 
-;; True when `lines` contains a `GLOBAL` `HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
-(def- has-hidden-sym-line ((lines (list str)) (sym str)) -> bool
-  (cond
-    ((null lines) nil)
-    ((and (contains-p (car lines) " GLOBAL ") (contains-p (car lines) " HIDDEN ")
-          (s/ends-with (s/trim (car lines)) (cat " " sym)))
-     t)
-    (t (has-hidden-sym-line (cdr lines) sym))))
-
-;; Return first expected symbol missing as `GLOBAL HIDDEN` in `lines`, or "" if all are present.
+;; First expected symbol missing as GLOBAL HIDDEN, or "" when the object defines them all that way.
 (def- first-missing-hidden-sym ((lines (list str)) (want (list str))) -> str
-  (cond
-    ((null want) "")
-    ((not (has-hidden-sym-line lines (car want))) (car want))
-    (t (first-missing-hidden-sym lines (cdr want)))))
+  (first-p (lambda ((sym str)) -> bool
+             (equal (first-p (lambda ((l str)) -> bool
+                               (and (s/contains l " GLOBAL ") (s/contains l " HIDDEN ")
+                                    (s/ends-with (s/trim l) (cat " " sym)))) lines "") "")) want ""))
 
-;; Verify `readelf -sW` lists every expected `adsp_s_*` symbol as exact `GLOBAL HIDDEN` (0 DEFAULT/PROTECTED/missing).
+;; Verify readelf lists every expected symbol as GLOBAL HIDDEN, with no exposed adsp_s_* row.
 (def- audit-hidden-syms ((label str) (obj-path str) (want (list str))) -> i64 (!io !fs-ro !exec)
-  (if-some (re (find-bin (list "readelf" "llvm-readelf")))
-    (let* ((r (sh/exec-cmd (list re "-sW" obj-path) ""))
-           (_1 (need (fx= (at r 0) 0) (cat label " readelf -sW failed: " (at r 2))))
-           (lines (s/split-lines (at r 1)))
-           (bad (first-bad-adsp-vis lines))
-           (miss (first-missing-hidden-sym lines want))
-           (_2 (need (equal bad "") (cat label " non-HIDDEN adsp_s_* symbol: " bad)))
-           (_3 (need (equal miss "") (cat label " missing GLOBAL HIDDEN symbol: " miss))))
-      0)
-    (progn (print (cat "  [SKIP] " label " hidden-vis audit: readelf not found")) 0)))
+  (if-some (out (tool-out (first-tool (list "readelf" "llvm-readelf")) (list "-sW" obj-path)
+                          (cat "  [SKIP] " label " hidden-vis audit: readelf not found") (cat label " readelf -sW")))
+    (let ((lines (s/split-lines out)))
+      (need (equal (first-bad-adsp-vis lines) "") (cat label " non-HIDDEN adsp_s_* symbol: " (first-bad-adsp-vis lines)))
+      (need (equal (first-missing-hidden-sym lines want) "")
+            (cat label " missing GLOBAL HIDDEN symbol: " (first-missing-hidden-sym lines want))))
+    0))
 
-;; True when AArch64 disassembly `txt` references forbidden platform registers x18/w18/x28/w28 (ignoring #0x18/#0x28).
+;; True when AArch64 disassembly touches x18/w18/x28/w28, ignoring immediate spellings.
 (def- has-a64-bad-reg ((txt str)) -> bool
-  (or (contains-p txt "\tx18") (contains-p txt " x18") (contains-p txt ",x18") (contains-p txt "[x18")
-      (contains-p txt "\tw18") (contains-p txt " w18") (contains-p txt ",w18")
-      (contains-p txt "\tx28") (contains-p txt " x28") (contains-p txt ",x28") (contains-p txt "[x28")
-      (contains-p txt "\tw28") (contains-p txt " w28") (contains-p txt ",w28")))
+  (or (s/contains txt "\tx18") (s/contains txt " x18") (s/contains txt ",x18") (s/contains txt "[x18")
+      (s/contains txt "\tw18") (s/contains txt " w18") (s/contains txt ",w18")
+      (s/contains txt "\tx28") (s/contains txt " x28") (s/contains txt ",x28") (s/contains txt "[x28")
+      (s/contains txt "\tw28") (s/contains txt " w28") (s/contains txt ",w28")))
 
 ;; Extract disassembly body of `<sym>:` from `objdump -d` lines (until next `>:` header or blank line).
 (def- extract-disasm-fn ((lines (list str)) (hdr str) (in-fn bool) (acc (list str))) -> str
   (cond
     ((null lines) (s/join-nonempty (reverse acc) "\n"))
     ((not in-fn)
-     (if (contains-p (car lines) hdr) (extract-disasm-fn (cdr lines) hdr t nil)
+     (if (s/contains (car lines) hdr) (extract-disasm-fn (cdr lines) hdr t nil)
        (extract-disasm-fn (cdr lines) hdr nil nil)))
-    ((or (equal (s/trim (car lines)) "") (contains-p (car lines) ">:"))
+    ((or (equal (s/trim (car lines)) "") (s/contains (car lines) ">:"))
      (s/join-nonempty (reverse acc) "\n"))
     (t (extract-disasm-fn (cdr lines) hdr t (cons (car lines) acc)))))
 
-;; True when `toks` holds exact mnemonic token `op`, followed by a 64-bit `x*` operand when `need-x`.
+;; True when `toks` holds exact mnemonic `op`, followed by a 64-bit `x*` operand when `need-x`.
 (def- a64-toks-have-op ((toks (list str)) (op str) (need-x bool)) -> bool
-  (cond
-    ((null toks) nil)
-    ((and (equal (car toks) op) (or (not need-x) (s/starts-with (tok-at (cdr toks) 0) "x"))) t)
-    (t (a64-toks-have-op (cdr toks) op need-x))))
+  (cond ((null toks) nil)
+        ((and (equal (car toks) op) (or (not need-x) (s/starts-with (tok-at (cdr toks) 0) "x"))) t)
+        (t (a64-toks-have-op (cdr toks) op need-x))))
 
-;; True when any `objdump -d` line of function body `body` has exact mnemonic `op` (see `a64-toks-have-op`).
+;; True when any line of a function body has exact mnemonic `op`.
 (def- a64-fn-has-op ((lines (list str)) (op str) (need-x bool)) -> bool
-  (cond
-    ((null lines) nil)
-    ((a64-toks-have-op (s/split-ws (car lines)) op need-x) t)
-    (t (a64-fn-has-op (cdr lines) op need-x))))
+  (not (all-p (lambda ((l str)) -> bool (not (a64-toks-have-op (s/split-ws l) op need-x))) lines)))
 
 ;; Probe first AArch64-capable `objdump` binary on PATH (`objdump -i` reports `aarch64`), or "".
 (def- find-a64-objdump () -> str !exec
@@ -231,98 +181,82 @@
                         "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; Verify leaf-only freestanding shared DSO has 0 `JUMP_SLOT` relocs and 0 defined dynamic exports of ANY name.
+;; Verify a leaf-only DSO has no JUMP_SLOT relocs and no defined dynamic exports of any name.
 (def- audit-leaf-dso ((cc-bin str) (label str) (obj-path str) (so-path str)) -> i64 (!io !fs-ro !exec)
-  (let* ((rc (sh/exec-cmd (list cc-bin "-shared" "-nostdlib" "-fPIC" obj-path "-o" so-path) ""))
-         (_0 (need (fx= (at rc 0) 0) (cat label " shared DSO link failed: " (at rc 2))))
-         (_1 (if-some (re (find-bin (list "readelf" "llvm-readelf")))
-               (let* ((rr (sh/exec-cmd (list re "-rW" so-path) ""))
-                      (_a (need (fx= (at rr 0) 0) (cat label " readelf -rW failed")))
-                      (_b (need (not (contains-p (at rr 1) "JUMP_SLOT")) (cat label " has JUMP_SLOT:\n" (at rr 1))))
-                      (rd (sh/exec-cmd (list re "--dyn-syms" "-W" so-path) ""))
-                      (_c (need (fx= (at rd 0) 0) (cat label " readelf --dyn-syms failed")))
-                      (def-dyn (first-defined-dynsym (s/split-lines (at rd 1))))
-                      (_d (need (equal def-dyn "") (cat label " exports defined .dynsym entry: " def-dyn))))
-                 0)
-               (progn (print (cat "  [SKIP] " label " DSO readelf audit: readelf not found")) 0)))
-         (_2 (if-some (nm (sh/which "nm"))
-               (let* ((rn (sh/exec-cmd (list nm "-D" "--defined-only" so-path) ""))
-                      (_a (need (fx= (at rn 0) 0) (cat label " nm -D failed")))
-                      (_b (need (equal (s/trim (at rn 1)) "") (cat label " nm -D defined exports:\n" (at rn 1)))))
-                 0)
-               (progn (print (cat "  [SKIP] " label " DSO nm -D audit: nm not found")) 0))))
-    (progn (print (cat "  [OK] " label ": 0 UND, 6 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym exports")) 0)))
+  (must (cat label " shared DSO link") (list cc-bin "-shared" "-nostdlib" "-fPIC" obj-path "-o" so-path))
+  (let ((re (first-tool (list "readelf" "llvm-readelf"))))
+    (if-some (rel (tool-out re (list "-rW" so-path) (cat "  [SKIP] " label " DSO readelf audit: readelf not found")
+                            (cat label " readelf -rW")))
+      (progn (need (not (s/contains rel "JUMP_SLOT")) (cat label " has JUMP_SLOT:\n" rel))
+             (let ((dyn (or (tool-out re (list "--dyn-syms" "-W" so-path) "" (cat label " readelf --dyn-syms")) "")))
+               (need (equal (first-defined-dynsym (s/split-lines dyn)) "")
+                     (cat label " exports defined .dynsym entry: " (first-defined-dynsym (s/split-lines dyn))))))
+      0))
+  (if-some (out (tool-out (sh/which "nm") (list "-D" "--defined-only" so-path)
+                          (cat "  [SKIP] " label " DSO nm -D audit: nm not found") (cat label " nm -D")))
+    (need (equal (s/trim out) "") (cat label " nm -D defined exports:\n" out)) 0)
+  (print (cat "  [OK] " label ": 0 UND, 6 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym exports"))
+  0)
 
-;; Compile the Typed Alien-S media block leaves for `tgt` and run full binary/disasm audits.
-;; Leaf signatures let the gate steps import these block leaves with link-time ABI checks.
+;; Compile one quoted media-gate module, which all three objects share a source and verifier for.
+(def- compile-gate ((root str) (label str) (tgt str) (out-obj str) (flags (list str)) (tail (list str))) -> str !exec
+  (must (cat "compile " label " (" tgt ")")
+        (alien-s-cmd root flags tgt (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln") out-obj tail)))
+
+;; No undefined symbols in `obj`, with the suite's honest skip when nm isn't present.
+(def- audit-und ((label str) (obj str) (skip str)) -> i64 (!io !fs-ro !exec)
+  (if-some (out (tool-out (sh/which "nm") (list "-u" obj) skip (cat "nm -u " label)))
+    (need (equal (s/trim out) "") (cat label " has UND symbols:\n" out)) 0))
+
+;; Run `check` over AArch64 disassembly, skipping cleanly without a capable objdump.
+(def- (audit-a64 !e) ((obj str) (skip str) (check (fn (str) i64 !e))) -> i64 (!io !exec !e)
+  (let ((od (find-a64-objdump)))
+    (if (equal od "") (progn (print skip) 0)
+      (check (must "AArch64 objdump" (list od "-d" obj))))))
+
+;; Compile the media block leaves with link-time ABI signatures and run the full object audits.
 (def- compile-gate-s-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
-         (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
-                               "--emit-leaf-sigs" "--quoted-def" "media-blocks" "--file" src "--out-obj" out-obj) ""))
-         (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_gate_s (" tgt ") failed: " (at r 1) (at r 2))))
-         (_1 (if-some (nm (sh/which "nm"))
-               (let* ((rn (sh/exec-cmd (list nm "-u" out-obj) ""))
-                      (_a (need (fx= (at rn 0) 0) (cat "nm -u gate_s (" tgt ") failed")))
-                      (_b (need (equal (s/trim (at rn 1)) "") (cat "gate_s (" tgt ") has UND symbols:\n" (at rn 1)))))
-                 0)
-               (progn (print (cat "  [SKIP] adsp_os_media_gate_s " tgt " UND audit: nm not found")) 0)))
-         (_2 (audit-hidden-syms (cat "adsp_os_media_gate_s " tgt) out-obj (gate-s-expected-syms)))
-         (_3 (audit-no-atomic-libcalls (cat "adsp_os_media_gate_s " tgt) out-obj))
-         (_4 (if (equal tgt "aarch64-linux")
-               (let ((od (find-a64-objdump)))
-                 (if (equal od "")
-                   (progn (print "  [SKIP] adsp_os_media_gate_s aarch64 objdump: no AArch64-capable objdump found") 0)
-                   (let* ((ro (sh/exec-cmd (list od "-d" out-obj) ""))
-                          (_a (need (fx= (at ro 0) 0) (cat "AArch64 objdump failed: " (at ro 2))))
-                          (txt (at ro 1))
-                          (lines (s/split-lines txt))
-                          (prod-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_prod_commit>:" nil nil)))
-                          (cons-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_cons_finish>:" nil nil)))
-                          (peek-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_cons_peek>:" nil nil))))
-                     (need (not (equal (s/trim txt) "")) "AArch64 objdump output empty")
-                     (need (a64-fn-has-op prod-fn "stlr" t) "adsp_s_omg_prod_commit missing exact stlr x*")
-                     (need (and (a64-fn-has-op peek-fn "ldar" t) (a64-fn-has-op cons-fn "stlr" t))
-                           "adsp_s_omg_cons_peek/finish missing exact ldar/stlr x*")
-                     (need (not (has-a64-bad-reg txt)) "adsp_os_media_gate_s aarch64 touches forbidden x18/x28")
-                     (print "  [OK] adsp_os_media_gate_s aarch64 objdump: per-fn ldar/stlr verified, 0 x18/x28")
-                     0)))
-               0)))
+  (compile-gate root "adsp_os_media_gate_s" tgt out-obj
+                (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--emit-leaf-sigs" "--quoted-def" "media-blocks") nil)
+  (audit-und (cat "gate_s (" tgt ")") out-obj (cat "  [SKIP] adsp_os_media_gate_s " tgt " UND audit: nm not found"))
+  (audit-hidden-syms (cat "adsp_os_media_gate_s " tgt) out-obj (gate-s-expected-syms))
+  (audit-no-atomic-libcalls (cat "adsp_os_media_gate_s " tgt) out-obj)
+  (if (equal tgt "aarch64-linux")
+    (audit-a64 out-obj "  [SKIP] adsp_os_media_gate_s aarch64 objdump: no AArch64-capable objdump found"
+      (lambda ((txt str)) -> i64
+        (let* ((lines (s/split-lines txt))
+               (fn (lambda ((n str)) -> (list str) (s/split-lines (extract-disasm-fn lines (cat "<" n ">:") nil nil)))))
+          (need (not (equal (s/trim txt) "")) "AArch64 objdump output empty")
+          (need (a64-fn-has-op (fn "adsp_s_omg_prod_commit") "stlr" t) "adsp_s_omg_prod_commit missing exact stlr x*")
+          (need (and (a64-fn-has-op (fn "adsp_s_omg_cons_peek") "ldar" t)
+                     (a64-fn-has-op (fn "adsp_s_omg_cons_finish") "stlr" t))
+                "adsp_s_omg_cons_peek/finish missing exact ldar/stlr x*")
+          (need (not (has-a64-bad-reg txt)) "adsp_os_media_gate_s aarch64 touches forbidden x18/x28")
+          (print "  [OK] adsp_os_media_gate_s aarch64 objdump: per-fn ldar/stlr verified, 0 x18/x28")
+          0)))
     0))
 
-;; Compile the public state exports and check that every C ABI symbol is defined, with no imports.
-;; On AArch64 the private snapshot helper must also carry its acquire fence and load.
+;; Compile the public state exports, checking their C ABI symbols and AArch64 acquire fence.
 (def- compile-gate-state-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
-         (r (sh/exec-cmd (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir" "--emit-leaf-sigs"
-                               "--quoted-def" "media-state" "--file" src "--out-obj" out-obj) ""))
-         (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_state (" tgt ") failed: " (at r 1) (at r 2))))
-         (_1 (audit-no-atomic-libcalls (cat "adsp_os_media_state " tgt) out-obj))
-         (_2 (if-some (nm (sh/which "nm"))
-               (let* ((ru (sh/exec-cmd (list nm "-u" out-obj) ""))
-                      (_a (need (equal (s/trim (at ru 1)) "") (cat "state (" tgt ") has UND symbols:
-" (at ru 1))))
-                      (rn (sh/exec-cmd (list nm "--defined-only" out-obj) ""))
-                      (_b (need (fx= (at rn 0) 0) (cat "nm state (" tgt ") failed")))
-                      (_c (need (syms-present-p (gate-state-expected-syms) (at rn 1))
-                                (cat "state (" tgt ") missing a public export:
-" (at rn 1)))))
-                 0)
-               (progn (print (cat "  [SKIP] adsp_os_media_state " tgt " symbol audit: nm not found")) 0)))
-         (_3 (if (equal tgt "aarch64-linux")
-               (let ((od (find-a64-objdump)))
-                 (if (equal od "")
-                   (progn (print "  [SKIP] adsp_os_media_state aarch64 objdump: none found") 0)
-                   (let* ((ro (sh/exec-cmd (list od "-d" out-obj) ""))
-                          (_a (need (fx= (at ro 0) 0) (cat "AArch64 state objdump failed: " (at ro 2))))
-                          (snap-fn (s/split-lines (extract-disasm-fn (s/split-lines (at ro 1)) "<permit-read>:" nil nil))))
-                     (need (and (a64-fn-has-op snap-fn "dmb" nil) (a64-fn-has-op snap-fn "ldar" t))
-                           "permit snapshot missing exact dmb/ldar x*")
-                     (need (not (has-a64-bad-reg (at ro 1))) "adsp_os_media_state aarch64 touches x18/x28")
-                     (print "  [OK] adsp_os_media_state aarch64 objdump: dmb/ldar verified, 0 x18/x28")
-                     0)))
-               0)))
+  (compile-gate root "adsp_os_media_state" tgt out-obj (list "-O2" "--verify-ir" "--emit-leaf-sigs" "--quoted-def" "media-state") nil)
+  (audit-no-atomic-libcalls (cat "adsp_os_media_state " tgt) out-obj)
+  (let ((nm (sh/which "nm")))
+    (if-some (und (tool-out nm (list "-u" out-obj) (cat "  [SKIP] adsp_os_media_state " tgt " symbol audit: nm not found")
+                            (cat "nm -u state (" tgt ")")))
+      (progn (need (equal (s/trim und) "") (cat "state (" tgt ") has UND symbols:\n" und))
+             (let ((defined (or (tool-out nm (list "--defined-only" out-obj) "" (cat "nm state (" tgt ")")) "")))
+               (need (syms-present-p (gate-state-expected-syms) defined)
+                     (cat "state (" tgt ") missing a public export:\n" defined))))
+      0))
+  (if (equal tgt "aarch64-linux")
+    (audit-a64 out-obj "  [SKIP] adsp_os_media_state aarch64 objdump: none found"
+      (lambda ((txt str)) -> i64
+        (let ((snap (s/split-lines (extract-disasm-fn (s/split-lines txt) "<permit-read>:" nil nil))))
+          (need (and (a64-fn-has-op snap "dmb" nil) (a64-fn-has-op snap "ldar" t))
+                "permit snapshot missing exact dmb/ldar x*")
+          (need (not (has-a64-bad-reg txt)) "adsp_os_media_state aarch64 touches x18/x28")
+          (print "  [OK] adsp_os_media_state aarch64 objdump: dmb/ldar verified, 0 x18/x28")
+          0)))
     0))
 
 ;; The hidden gate steps that decide everything around the caller callbacks.
@@ -330,207 +264,154 @@
   (list "adsp_s_omg_gate_prod_pre" "adsp_s_omg_gate_prod_post" "adsp_s_omg_gate_consume"
         "adsp_s_omg_gate_proc_begin" "adsp_s_omg_gate_proc_prepare" "adsp_s_omg_gate_proc_finish"))
 
-;; Return the first exported definition of any name, ignoring the imported leaves.
-;; Imports stay default visibility on purpose, since --hidden covers only what a module defines.
-(def- first-defined-bad-vis ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    ((and (or (contains-p (car lines) " GLOBAL ") (contains-p (car lines) " WEAK "))
-          (not (contains-p (car lines) " UND ")) (not (contains-p (car lines) " HIDDEN ")))
-     (car lines))
-    (t (first-defined-bad-vis (cdr lines)))))
-
-;; Count defined GLOBAL HIDDEN functions, so an extra hidden step can't slip past the expected list.
-(def- count-hidden-funcs ((lines (list str)) (n i64)) -> i64
-  (cond
-    ((null lines) n)
-    ((and (contains-p (car lines) " FUNC ") (contains-p (car lines) " GLOBAL ")
-          (contains-p (car lines) " HIDDEN ") (not (contains-p (car lines) " UND ")))
-     (count-hidden-funcs (cdr lines) (fx+ n 1)))
-    (t (count-hidden-funcs (cdr lines) n))))
-
-;; Check that the gate steps define exactly the expected hidden functions and export nothing.
+;; The gate steps must define exactly the expected hidden functions and export nothing.
 (def- audit-gate-leaf-syms ((tgt str) (obj-path str)) -> i64 (!io !fs-ro !exec)
-  (if-some (re (find-bin (list "readelf" "llvm-readelf")))
-    (let* ((r (sh/exec-cmd (list re "-sW" obj-path) ""))
-           (_1 (need (fx= (at r 0) 0) (cat "gate leaf readelf failed: " (at r 2))))
-           (lines (s/split-lines (at r 1)))
-           (_2 (need (equal (first-defined-bad-vis lines) "")
-                     (cat "gate leaf " tgt " exports a defined symbol: " (first-defined-bad-vis lines))))
-           (_3 (need (equal (first-missing-hidden-sym lines (gate-leaf-expected-syms)) "")
-                     (cat "gate leaf " tgt " is missing a hidden step")))
-           (_4 (need (fx= (count-hidden-funcs lines 0) (len (gate-leaf-expected-syms)))
-                     (cat "gate leaf " tgt " doesn't define exactly the expected hidden functions"))))
-      0)
-    (progn (print (cat "  [SKIP] adsp_os_media_gate_leaf_s " tgt " symbol audit: readelf not found")) 0)))
-
-;; Reject reserved x18/x28 registers in the AArch64 gate steps, just as the neighboring objects require.
-(def- audit-gate-leaf-a64 ((obj-path str)) -> i64 (!io !exec)
-  (let ((od (find-a64-objdump)))
-    (if (equal od "")
-      (progn (print "  [SKIP] adsp_os_media_gate_leaf_s aarch64 objdump: no AArch64-capable objdump found") 0)
-      (let* ((ro (sh/exec-cmd (list od "-d" obj-path) ""))
-             (_a (need (fx= (at ro 0) 0) (cat "AArch64 gate leaf objdump failed: " (at ro 2))))
-             (_b (need (not (equal (s/trim (at ro 1)) "")) "AArch64 gate leaf objdump output empty"))
-             (_c (need (not (has-a64-bad-reg (at ro 1))) "adsp_os_media_gate_leaf_s aarch64 touches forbidden x18/x28")))
-        (progn (print "  [OK] adsp_os_media_gate_leaf_s aarch64 objdump: 0 x18/x28") 0)))))
-
-;; Compile the gate steps against the block and state leaves, and emit the header the C wrapper includes.
-;; The allowlist is the whole trust boundary: seven leaves, and no other external call can verify.
-(def- compile-gate-leaf-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
-         (allow (cat "adsp_s_omg_prod_begin:3:gpr,adsp_s_omg_prod_copy:4:gpr,adsp_s_omg_prod_commit:6:gpr,"
-                     "adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,adsp_s_omg_u32_op:4:gpr,"
-                     "adsp_os_media_permit_read_valid:5:gpr"))
-         (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
-                               "--allow-extern-leaf" allow "--quoted-def" "media-gate" "--file" src "--out-obj" out-obj
-                               "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_os_media_gate_leaf_s.h")) ""))
-         (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_gate_leaf_s (" tgt ") failed: " (at r 1) (at r 2))))
-         (_1 (audit-gate-leaf-syms tgt out-obj))
-         (_2 (audit-no-atomic-libcalls (cat "adsp_os_media_gate_leaf_s " tgt) out-obj))
-         (_3 (if (equal tgt "aarch64-linux") (audit-gate-leaf-a64 out-obj) 0)))
+  (if-some (out (tool-out (first-tool (list "readelf" "llvm-readelf")) (list "-sW" obj-path)
+                          (cat "  [SKIP] adsp_os_media_gate_leaf_s " tgt " symbol audit: readelf not found") "gate leaf readelf"))
+    (let* ((lines (s/split-lines out))
+           (exposed (first-p (lambda ((l str)) -> bool
+                               (and (or (s/contains l " GLOBAL ") (s/contains l " WEAK "))
+                                    (not (s/contains l " UND ")) (not (s/contains l " HIDDEN ")))) lines ""))
+           (hidden (count-p (lambda ((l str)) -> bool
+                              (and (s/contains l " FUNC ") (s/contains l " GLOBAL ") (s/contains l " HIDDEN ")
+                                   (not (s/contains l " UND ")))) lines)))
+      (need (equal exposed "") (cat "gate leaf " tgt " exports a defined symbol: " exposed))
+      (need (equal (first-missing-hidden-sym lines (gate-leaf-expected-syms)) "") (cat "gate leaf " tgt " is missing a hidden step"))
+      (need (fx= hidden (len (gate-leaf-expected-syms)))
+            (cat "gate leaf " tgt " doesn't define exactly the expected hidden functions")))
     0))
+
+;; Reject reserved registers in the AArch64 gate steps.
+(def- audit-gate-leaf-a64 ((obj-path str)) -> i64 (!io !exec)
+  (audit-a64 obj-path "  [SKIP] adsp_os_media_gate_leaf_s aarch64 objdump: no AArch64-capable objdump found"
+    (lambda ((txt str)) -> i64
+      (need (not (equal (s/trim txt) "")) "AArch64 gate leaf objdump output empty")
+      (need (not (has-a64-bad-reg txt)) "adsp_os_media_gate_leaf_s aarch64 touches forbidden x18/x28")
+      (print "  [OK] adsp_os_media_gate_leaf_s aarch64 objdump: 0 x18/x28")
+      0)))
+
+;; Compile the gate steps against the block and state leaves, whose allowlist is the trust boundary.
+(def- compile-gate-leaf-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
+  (compile-gate root "adsp_os_media_gate_leaf_s" tgt out-obj
+                (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--allow-extern-leaf"
+                      (cat "adsp_s_omg_prod_begin:3:gpr,adsp_s_omg_prod_copy:4:gpr,adsp_s_omg_prod_commit:6:gpr,"
+                           "adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,adsp_s_omg_u32_op:4:gpr,"
+                           "adsp_os_media_permit_read_valid:5:gpr")
+                      "--quoted-def" "media-gate")
+                (list "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_os_media_gate_leaf_s.h")))
+  (audit-gate-leaf-syms tgt out-obj)
+  (audit-no-atomic-libcalls (cat "adsp_os_media_gate_leaf_s " tgt) out-obj)
+  (if (equal tgt "aarch64-linux") (audit-gate-leaf-a64 out-obj) 0))
 
 ;; True when every expected symbol appears in nm output.
 (def- syms-present-p ((syms (list str)) (txt str)) -> bool
-  (or (null syms) (and (contains-p txt (cat " T " (car syms))) (syms-present-p (cdr syms) txt))))
+  (all-p (lambda ((x str)) -> bool (s/contains txt (cat " T " x))) syms))
 
-;; Compile the Typed Alien-S litmus that both targets share. The permit exports it calls are its only externals.
+;; Compile the Typed Alien-S litmus that both targets share.
 (def- compile-litmus-obj ((root str) (tgt str) (out-obj str)) -> i64 !exec
-  (let* ((allow "adsp_os_media_permit_init:1:gpr,adsp_os_media_permit_publish:6:gpr,adsp_os_media_permit_read_snapshot:2:gpr")
-         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--verify-ir" "--emit-leaf-sigs"
-                               "--allow-extern-leaf" allow
-                               "--file" (sh/path-join root "tests/audio_rt/bridges/os_media_litmus_s.als")
-                               "--out-obj" out-obj) "")))
-    (need (fx= (at r 0) 0) (cat "compile os_media_litmus_s (" tgt ") failed: " (at r 1) (at r 2)))))
+  (must (cat "compile os_media_litmus_s (" tgt ")")
+        (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--verify-ir" "--emit-leaf-sigs" "--allow-extern-leaf"
+              "adsp_os_media_permit_init:1:gpr,adsp_os_media_permit_publish:6:gpr,adsp_os_media_permit_read_snapshot:2:gpr"
+              "--file" (sh/path-join root "tests/audio_rt/bridges/os_media_litmus_s.als") "--out-obj" out-obj))
+  0)
 
 ;; Compile one hosted x86-64 bridge module with strict types and IR verification.
 (def- compile-bridge-obj ((root str) (name str) (extra (list str)) (out-obj str)) -> i64 !exec
-  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                      "--target" "x86-64-linux" "-O2" "--strict-types" "--verify-ir")
-                                (append extra (list "--file" (sh/path-join root (cat "tests/audio_rt/bridges/" name))
-                                                    "--out-obj" out-obj))) "")))
-    (need (fx= (at r 0) 0) (cat "compile " name " failed: " (at r 1) (at r 2)))))
+  (must (cat "compile " name)
+        (driver-cmd root (append (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir") extra)
+                    "x86-64-linux" (sh/path-join root (cat "tests/audio_rt/bridges/" name)) out-obj))
+  0)
 
-;; Link the gate driver and its second threads with the given production objects, run it, and return its output
-;; without the final marker, which leaves the voice-capture sample bits.
+;; Link and run the gate driver, returning the voice-capture sample bits before its final marker.
 (def- run-gate-driver ((cc str) (root str) (tmp str) (objs (list str))) -> str !exec
-  (let* ((drv-o (cat tmp "/os_media_gate_driver.o"))
-         (thr-o (cat tmp "/os_media_threads.o"))
-         (lit-o (cat tmp "/os_media_litmus_x64.o"))
-         (bin (cat tmp "/x64_gate_test"))
-         (_1 (compile-bridge-obj root "os_media_gate_driver.aln" (list "--caps" "ffi,io") drv-o))
-         (_2 (compile-bridge-obj root "os_media_threads.aln" (list "--lib" "--lib-prefix" "omt_" "--caps" "ffi") thr-o))
-         (_3 (compile-litmus-obj root "x86-64-linux" lit-o))
-         (rl (sh/exec-cmd (append (list cc drv-o thr-o lit-o) (append objs (list "-lm" "-lpthread" "-o" bin))) ""))
-         (_4 (need (fx= (at rl 0) 0) (cat "link x64 gate driver failed: " (at rl 2))))
-         (rr (sh/exec-cmd (list bin) ""))
-         (mark "X64_GATE_OK\n")
-         (_5 (need (and (fx= (at rr 0) 0) (s/ends-with (at rr 1) mark))
-                   (cat "x64 gate driver failed rc=" (str (at rr 0)) " err=" (at rr 1) (at rr 2)))))
-    (sub (at rr 1) 0 (fx- (len (at rr 1)) (len mark)))))
+  (let* ((drv-o (cat tmp "/os_media_gate_driver.o")) (thr-o (cat tmp "/os_media_threads.o"))
+         (lit-o (cat tmp "/os_media_litmus_x64.o")) (bin (cat tmp "/x64_gate_test")) (mark "X64_GATE_OK\n"))
+    (compile-bridge-obj root "os_media_gate_driver.aln" (list "--caps" "ffi,io") drv-o)
+    (compile-bridge-obj root "os_media_threads.aln" (list "--lib" "--lib-prefix" "omt_" "--caps" "ffi") thr-o)
+    (compile-litmus-obj root "x86-64-linux" lit-o)
+    (must "link x64 gate driver" (append (list cc drv-o thr-o lit-o) objs (list "-lm" "-lpthread" "-o" bin)))
+    (let ((rr (sh/exec-cmd (list bin) "")))
+      (need (and (fx= (at rr 0) 0) (s/ends-with (at rr 1) mark))
+            (cat "x64 gate driver failed rc=" (str (at rr 0)) " err=" (at rr 1) (at rr 2)))
+      (sub (at rr 1) 0 (fx- (len (at rr 1)) (len mark))))))
 
-;; Run Test 1: C11 gate compile + symbol audit + x86-64 harness + 10-block Wasm32 carry-over parity.
+;; The three gate objects for one target, each with its own audits.
+(def- gate-objs ((root str) (tmp str) (tgt str) (tag str)) -> (list str) (!io !fs-ro !exec)
+  (let ((leaf (cat tmp "/adsp_os_media_gate_leaf_" tag ".o")) (blocks (cat tmp "/adsp_os_media_gate_s_" tag ".o"))
+        (state (cat tmp "/adsp_os_media_state_" tag ".o")))
+    (compile-gate-s-obj root tgt blocks)
+    (compile-gate-state-obj root tgt state)
+    (compile-gate-leaf-obj root tgt leaf)
+    (list leaf blocks state)))
+
+;; Test 1: the C11 gate and audits, the x86-64 harness, and 10-block Wasm carry-over parity.
 (def- test-os-media-c11-and-carryover ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cc (find-bin (list "cc" "gcc" "clang")))
-         (_0 (need (not (null cc)) "C11 compiler required for adsp_os_media_gate test"))
-         (cc-bin (or cc "cc"))
+  (let* ((cc (first-tool (list "cc" "gcc" "clang")))
          (root (repo-root))
-         (gate-c (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c"))
-         (inc-root (sh/path-join root "ext/audio_rt"))
-         (inc-nat (sh/path-join root "ext/audio_rt/native"))
-         (gate-s-o (cat tmp "/adsp_os_media_gate_s_x64.o"))
-         (_gs (compile-gate-s-obj root "x86-64-linux" gate-s-o))
-         (state-o (cat tmp "/adsp_os_media_state_x64.o"))
-         (_st (compile-gate-state-obj root "x86-64-linux" state-o))
-         (leaf-o (cat tmp "/adsp_os_media_gate_leaf_x64.o"))
-         (_lf (compile-gate-leaf-obj root "x86-64-linux" leaf-o))
-         (_gd (audit-leaf-dso cc-bin "adsp_os_media_gate_s x86-64 DSO" gate-s-o (cat tmp "/libadsp_gate_s.so")))
          (gate-o (cat tmp "/adsp_os_media_gate_x64.o"))
-         (rc-g (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-I" inc-nat "-I" tmp "-c" gate-c "-o" gate-o) ""))
-         (_1 (need (fx= (at rc-g 0) 0) (cat "compile gate x64 failed: " (at rc-g 2))))
-         (_2 (audit-no-atomic-libcalls "adsp_os_media_gate x86-64" gate-o))
-         ;; Emit unfused C11 for 0-ULP parity against Wasm32 SIMD128 across 10 x 960-frame blocks!
-         (p-mix-u (omb/os-media-mixer-program nil))
-         (p-vc-u (omb/os-media-voice-capture-program nil))
-         (mix-c (cat tmp "/adsp_os_media_mixer.c"))
-         (vc-c (cat tmp "/adsp_os_media_voice_cap.c"))
-         (_3 (write-file mix-c (unwrap-str "emit-c11 mixer" (c11/emit-c11 p-mix-u))))
-         (_4 (write-file vc-c (unwrap-str "emit-c11 voice_cap" (c11/emit-c11 p-vc-u))))
-         (mix-o (cat tmp "/adsp_os_media_mixer.o"))
-         (vc-o (cat tmp "/adsp_os_media_voice_cap.o"))
-         (rc-m (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-ffp-contract=off" "-I" inc-root "-c" mix-c "-o" mix-o) ""))
-         (_4a (need (fx= (at rc-m 0) 0) (cat "compile mixer c11 failed: " (at rc-m 2))))
-         (rc-v (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-ffp-contract=off" "-I" inc-root "-c" vc-c "-o" vc-o) ""))
-         (_4b (need (fx= (at rc-v 0) 0) (cat "compile voice_cap c11 failed: " (at rc-v 2))))
-         (c11-out (run-gate-driver cc-bin root tmp (list gate-o leaf-o gate-s-o state-o mix-o vc-o)))
-         (_5 (need (fx= (len (s/split-lines (s/trim c11-out))) 10) "gate driver must print ten voice-capture lines"))
-         ;; Now compare 10-block 960-frame carry-over outputs 0-ULP against Wasm32 SIMD128 in Node!
-         (vc-wasm-bytes (unwrap-str "emit-wasm vc" (ew/emit-wasm p-vc-u nil)))
-         (_8 (need (null (wa/audit-wasm p-vc-u nil vc-wasm-bytes)) "wasm_audit vc failed"))
-         (vc-wasm-path (cat tmp "/vc_unshared.wasm"))
-         (vc-mjs-path (cat tmp "/vc_run.mjs"))
-         (_9 (write-file vc-wasm-path vc-wasm-bytes))
-         (_10 (write-file vc-mjs-path (vc-wasm-runner-mjs)))
-         (_11 (if-some (node (sh/which "node"))
-                (let* ((rn (sh/exec-cmd (list node vc-mjs-path vc-wasm-path) ""))
-                       (_a (need (fx= (at rn 0) 0) (cat "node vc 10blk failed: " (at rn 2))))
-                       (_b (need (equal (at rn 1) c11-out)
-                                 (cat "10-block 960-frame carry-over parity mismatch!\nC11:\n" c11-out "\nWasm:\n" (at rn 1)))))
-                  (progn (print "  [OK] 10-block 960-frame carry-over parity (C11 unfused == Wasm32 SIMD128 Node, 0-ULP)") 0))
-                (progn (print "  [SKIP] 10-block Wasm32 carry-over Node run: node not found") 0))))
-    (progn (print "[PASS] Test 1: AlienOS C11 gate (4-slot drop, 4 revocation windows, x86-64 litmus, 10-blk carryover)") 0)))
+         (objs (gate-objs root tmp "x86-64-linux" "x64"))
+         (p-vc-u (omb/os-media-voice-capture-program nil)))
+    (need (not (null cc)) "C11 compiler required for adsp_os_media_gate test")
+    (audit-leaf-dso (or cc "cc") "adsp_os_media_gate_s x86-64 DSO" (nth 1 objs) (cat tmp "/libadsp_gate_s.so"))
+    (must "compile gate x64"
+          (c-cmd (or cc "cc") (list "-O2" "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
+                                    "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") "-o" gate-o)))
+    (audit-no-atomic-libcalls "adsp_os_media_gate x86-64" gate-o)
+    (let* ((kernels (map-l (lambda ((d (pair str sc/Program))) -> str
+                             (let ((c (cat tmp "/adsp_os_media_" (car d) ".c")) (o (cat tmp "/adsp_os_media_" (car d) ".o")))
+                               (write-file c (unwrap-str (cat "emit-c11 " (car d)) (c11/emit-c11 (cdr d))))
+                               (must (cat "compile " (car d) " c11")
+                                     (list (or cc "cc") "-std=c11" "-O2" "-ffp-contract=off" "-I"
+                                           (sh/path-join root "ext/audio_rt") "-c" c "-o" o))
+                               o))
+                           (list (cons "mixer" (omb/os-media-mixer-program nil)) (cons "voice_cap" p-vc-u))))
+           (c11-out (run-gate-driver (or cc "cc") root tmp (append (list gate-o) objs kernels)))
+           (wasm (unwrap-str "emit-wasm vc" (ew/emit-wasm p-vc-u nil))))
+      (need (fx= (len (s/split-lines (s/trim c11-out))) 10) "gate driver must print ten voice-capture lines")
+      (need (null (wa/audit-wasm p-vc-u nil wasm)) "wasm_audit vc failed")
+      (write-file (cat tmp "/vc_unshared.wasm") wasm)
+      (write-file (cat tmp "/vc_run.mjs") (vc-wasm-runner-mjs))
+      (if-some (node (sh/which "node"))
+        (let ((out (must "node vc 10blk" (list node (cat tmp "/vc_run.mjs") (cat tmp "/vc_unshared.wasm")))))
+          (need (equal out c11-out)
+                (cat "10-block 960-frame carry-over parity mismatch!\nC11:\n" c11-out "\nWasm:\n" out))
+          (print "  [OK] 10-block 960-frame carry-over parity (C11 unfused == Wasm32 SIMD128 Node, 0-ULP)"))
+        (print "  [SKIP] 10-block Wasm32 carry-over Node run: node not found")))
+    (print "[PASS] Test 1: AlienOS C11 gate (4-slot drop, 4 revocation windows, x86-64 litmus, 10-blk carryover)")
+    0))
 
-;; The AArch64 C compiler command, from clang or a GNU cross compiler, or nil when the host has neither.
-(def- a64-cc () -> (list str) (!fs-ro !exec)
-  (if-some (clang (sh/which "clang")) (list clang "--target=aarch64-linux-gnu")
-    (if-some (gcc (sh/which "aarch64-linux-gnu-gcc")) (list gcc) nil)))
-
-;; Compile the C callback boundary for AArch64 and check that it needs no atomic library calls. Returns the
-;; object for the litmus link, or nil when there is no compiler.
+;; The AArch64 C callback boundary, or nil with its skip when no cross compiler exists.
 (def- compile-a64-gate ((root str) (tmp str)) -> (list str) (!io !fs-ro !exec)
-  (let ((cc (a64-cc)))
+  (let ((cc (if-some (clang (sh/which "clang")) (list clang "--target=aarch64-linux-gnu")
+              (if-some (gcc (sh/which "aarch64-linux-gnu-gcc")) (list gcc) nil))))
     (if (null cc)
       (progn (print "  [SKIP] Test 2 AArch64 C gate compile: clang and aarch64-linux-gnu-gcc not found") nil)
-      (let* ((obj (cat tmp "/adsp_os_media_gate_a64.o"))
-             (r (sh/exec-cmd (append cc (list "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                              "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
-                                              "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") "-o" obj)) ""))
-             (_1 (need (fx= (at r 0) 0) (cat "compile a64 gate failed: " (at r 2))))
-             (_2 (audit-no-atomic-libcalls "adsp_os_media_gate AArch64" obj)))
+      (let ((obj (cat tmp "/adsp_os_media_gate_a64.o")))
+        (must "compile a64 gate"
+              (append cc (list "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
+                               "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") "-o" obj)))
+        (audit-no-atomic-libcalls "adsp_os_media_gate AArch64" obj)
         (list obj)))))
 
-;; Read every object into memory for the static linker.
-(def- read-all ((paths (list str))) -> (list str) !fs-ro
-  (if (null paths) nil (cons (read-file (car paths)) (read-all (cdr paths)))))
-
-;; Run Test 2: AArch64 freestanding compile + zero `__atomic_*` audit + live `qemu-aarch64` concurrent litmus.
-;; The litmus links with the production objects through Alien's own static linker, so it needs only qemu.
+;; Test 2: AArch64 audits and the concurrent seqlock litmus, linked by Alien so it needs only qemu.
 (def- test-a64-seqlock-litmus ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((root (repo-root))
-         (gate-s-o (cat tmp "/adsp_os_media_gate_s_a64.o"))
-         (state-o (cat tmp "/adsp_os_media_state_a64.o"))
-         (leaf-o (cat tmp "/adsp_os_media_gate_leaf_a64.o"))
-         (lit-o (cat tmp "/os_media_litmus_a64.o"))
-         (elf (cat tmp "/a64_litmus.elf"))
-         (_1 (compile-gate-s-obj root "aarch64-linux" gate-s-o))
-         (_2 (compile-gate-state-obj root "aarch64-linux" state-o))
-         (_3 (compile-gate-leaf-obj root "aarch64-linux" leaf-o))
-         (_4 (compile-litmus-obj root "aarch64-linux" lit-o))
-         (objs (append (compile-a64-gate root tmp) (list leaf-o gate-s-o state-o lit-o)))
-         (_5 (write-file elf (unwrap-str "link a64 litmus" (oe/link-elf64-exec (cons (entry/entry-object) (read-all objs)) "_start"))))
-         (_6 (need (fx= (at (sh/exec-cmd (list "chmod" "+x" elf) "") 0) 0) "chmod a64 litmus failed")))
+  (let* ((root (repo-root)) (lit-o (cat tmp "/os_media_litmus_a64.o")) (elf (cat tmp "/a64_litmus.elf"))
+         (objs (gate-objs root tmp "aarch64-linux" "a64")))
+    (compile-litmus-obj root "aarch64-linux" lit-o)
+    (write-file elf (unwrap-str "link a64 litmus"
+                                (oe/link-elf64-exec (cons (entry/entry-object)
+                                                          (map-l (lambda ((f str)) -> str (read-file f))
+                                                                 (append (compile-a64-gate root tmp) objs (list lit-o)))) "_start")))
+    (must "chmod a64 litmus" (list "chmod" "+x" elf))
     (if-some (qemu (find-qemu))
-      (let* ((r (sh/exec-timeout 120 nil (list qemu elf) ""))
-             (rc (at r 0))
-             (_7 (need (fx= rc (entry/pass-status))
-                       (cat "qemu-aarch64 litmus "
-                            (cond ((fx= rc (fx+ (entry/pass-status) 1)) "saw a torn or mixed-generation snapshot")
-                                  ((fx= rc (fx+ (entry/pass-status) 2)) "had too little overlap")
-                                  (t (cat "failed rc=" (str rc) " err=" (at r 2))))))))
-        (progn (print "[PASS] Test 2: AArch64 freestanding symbol audit + concurrent seqlock litmus on qemu-aarch64") 0))
+      (let* ((r (sh/exec-timeout 120 nil (list qemu elf) "")) (rc (at r 0)))
+        (need (fx= rc (entry/pass-status))
+              (cat "qemu-aarch64 litmus "
+                   (cond ((fx= rc (fx+ (entry/pass-status) 1)) "saw a torn or mixed-generation snapshot")
+                         ((fx= rc (fx+ (entry/pass-status) 2)) "had too little overlap")
+                         (t (cat "failed rc=" (str rc) " err=" (at r 2))))))
+        (print "[PASS] Test 2: AArch64 freestanding symbol audit + concurrent seqlock litmus on qemu-aarch64") 0)
       (progn (print "[SKIP] Test 2 (qemu-aarch64 live run): qemu-aarch64 not found") 0))))
 
 (def- larger ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
@@ -550,37 +431,27 @@
          (xs (list (nth 0 l) (nth 0 r) (nth 1 l) (nth 1 r) (nth 2 l) (nth 2 r) (nth 3 l) (nth 3 r))))
     (mixed-ok (played p (start p 48000) (lambda ((k i64)) -> (list (pair i64 f64)) (list (cons 0 0.6) (cons 1 1.7) (cons 2 0.35) (cons 3 1.2) (cons 4 1.3) (cons 5 0.8) (cons 6 0.99))) xs 0 5 (f64-vec-make 1280 0.0)) (blend l n) (blend r n) 0 0.0)))
 
-;; Run Test 3: Pure `os_media_bridge.aln` opaque broker step-publish + permit-check + AArch64/Wasm32 audits.
+;; One broker transition, failing the suite when the step itself errors.
+(def- step ((label str) (gb omb/OsMediaGateBroker) (ev omb/OsMediaBrokerEvent)) -> omb/OsMediaGateStepOut
+  (unwrap (cat label " failed: ") (omb/os-media-broker-step-publish gb ev)))
+
+;; Test 3: the opaque broker lifecycle, permit checks, and AArch64/Wasm audits on both kernels.
 (def- test-os-media-bridge-pure () -> i64 !io
-  (let* ((gb0 (match (omb/os-media-gate-broker-new 1 1 (osm/LED-HARDWIRED) t t 10 20 t 1 t)
-                ((res/Ok b) b)
-                ((res/Err e) (error (cat "broker-new failed: " e)))))
+  (let* ((gb0 (unwrap "broker-new failed: " (omb/os-media-gate-broker-new 1 1 (osm/LED-HARDWIRED) t t 10 20 t 1 t)))
          (_m (need (and (mixer-levels-ok t) (mixer-levels-ok nil)) "mixer must give both sides their own sources, levels and shared limiter"))
          (_1 (need (not (omb/os-media-gate-broker-valid-p gb0)) "boot snapshot must be revoked"))
          (_2 (need (fx= (omb/os-media-gate-broker-seq gb0) 2) "initial even seq=2"))
-         ;; Open MIC session (CLOSED -> PENDING-INDICATOR)
-         (st1 (match (omb/os-media-broker-step-publish
-                       gb0 (omb/BStepOpen (osm/SENSOR-MIC) 1 1 1 10 1 1 (acc/SINK-LOCAL) 50000 10000 0 1 1000))
-                ((res/Ok o) o) ((res/Err e) (error (cat "open failed: " e)))))
+         (st1 (step "open" gb0 (omb/BStepOpen (osm/SENSOR-MIC) 1 1 1 10 1 1 (acc/SINK-LOCAL) 50000 10000 0 1 1000)))
          (gb1 (omb/osmediagatestepout-broker st1))
          (sid (omb/osmediagatestepout-sess-id st1))
          (eep (osm/capturepermit-enable-epoch (omb/os-media-gate-broker-permit gb1)))
-         ;; Enable & Renew (PENDING-INDICATOR -> ACTIVE, mints live permit before POWER-ON)
-         (st2 (match (omb/os-media-broker-step-publish
-                       gb1 (omb/BStepEnableRenew sid t t 1 1 1 1 1005 eep 1 t t t t nil nil nil 1 500 1010))
-                ((res/Ok o) o) ((res/Err e) (error (cat "enable failed: " e)))))
+         (st2 (step "enable" gb1 (omb/BStepEnableRenew sid t t 1 1 1 1 1005 eep 1 t t t t nil nil nil 1 500 1010)))
          (_3 (need (omb/osmediagatestepout-ok st2) (cat "enable rejected: " (omb/osmediagatestepout-detail st2))))
          (gb2 (omb/osmediagatestepout-broker st2))
-         ;; Request POWER-ON (sensor OFF -> ON-REQUESTED)
-         (st3 (match (omb/os-media-broker-step-publish
-                       gb2 (omb/BStepPowerOnReq sid t nil nil nil 1 1015))
-                ((res/Ok o) o) ((res/Err e) (error (cat "power-on failed: " e)))))
+         (st3 (step "power-on" gb2 (omb/BStepPowerOnReq sid t nil nil nil 1 1015)))
          (gb3 (omb/osmediagatestepout-broker st3))
          (cid (omb/osmediagatestepout-cmd-id st3))
-         ;; Power ACK -> SENSOR-ON (rail_ok becomes true -> live capture permit published!)
-         (st4 (match (omb/os-media-broker-step-publish
-                       gb3 (omb/BStepPowerAck (osm/SENSOR-MIC) 20 sid cid 1 1 (osm/SENSOR-ON) 1 1020))
-                ((res/Ok o) o) ((res/Err e) (error (cat "power-ack failed: " e)))))
+         (st4 (step "power-ack" gb3 (omb/BStepPowerAck (osm/SENSOR-MIC) 20 sid cid 1 1 (osm/SENSOR-ON) 1 1020)))
          (_4 (need (omb/osmediagatestepout-ok st4) (cat "power-ack rejected: " (omb/osmediagatestepout-detail st4))))
          (gb5 (omb/osmediagatestepout-broker st4))
          (_5 (need (omb/os-media-gate-broker-valid-p gb5) "live permit must be valid"))
@@ -594,29 +465,22 @@
                    "expired block must fail check"))
          (bad-ident (osm/make-sampleidentity 1 1 1 sid 999 1 1 1 1040 20))
          (_9 (need (not (omb/os-media-permit-check p5 sq5 sq5 0 bad-ident hw5 1040 20)) "wrong sess_epoch must fail"))
-         ;; Revoke via BStepRevokeAll -> synchronously publishes revoked snapshot!
          (rg-before (omb/os-media-gate-broker-rev-gen gb5))
          (seq-before (omb/os-media-gate-broker-seq gb5))
-         (st6 (match (omb/os-media-broker-step-publish gb5 (omb/BStepRevokeAll))
-                ((res/Ok o) o) ((res/Err e) (error (cat "revoke failed: " e)))))
+         (st6 (step "revoke" gb5 (omb/BStepRevokeAll)))
          (gb6 (omb/osmediagatestepout-broker st6))
          (_10 (need (not (omb/os-media-gate-broker-valid-p gb6)) "revoked snapshot must be invalid"))
          (_11 (need (fx> (omb/os-media-gate-broker-rev-gen gb6) rg-before) "rev_gen must bump on revoke"))
          (_12 (need (fx= (omb/os-media-gate-broker-seq gb6) (fx+ seq-before 2)) "seq must advance by 2"))
          (_13 (need (not (omb/os-media-snapshot-valid-p (omb/os-media-gate-broker-snapshot gb6) ident 1040 20))
                     "revoked snapshot must fail validity"))
-         ;; Pause and DisplayRestart transitions also publish revoked snapshots
-         (st7 (match (omb/os-media-broker-step-publish gb5 (omb/BStepPause sid nil))
-                ((res/Ok o) o) ((res/Err e) (error (cat "pause failed: " e)))))
+         (st7 (step "pause" gb5 (omb/BStepPause sid nil)))
          (_14 (need (not (omb/os-media-gate-broker-valid-p (omb/osmediagatestepout-broker st7))) "pause must revoke"))
-         (st8 (match (omb/os-media-broker-step-publish gb5 (omb/BStepDisplayRestart 2))
-                ((res/Ok o) o) ((res/Err e) (error (cat "display-restart failed: " e)))))
+         (st8 (step "display-restart" gb5 (omb/BStepDisplayRestart 2)))
          (_15 (need (not (omb/os-media-gate-broker-valid-p (omb/osmediagatestepout-broker st8))) "display restart must revoke"))
-         ;; Audit AArch64 NEON & Wasm32 SIMD128 on BOTH os.media kernels
          (pm-f (omb/os-media-mixer-program t)) (pm-u (omb/os-media-mixer-program nil))
          (pv-f (omb/os-media-voice-capture-program t)) (pv-u (omb/os-media-voice-capture-program nil))
-         (_16 (need (and (null (sc/program-violations pm-f)) (null (sc/program-violations pm-u))
-                         (null (sc/program-violations pv-f)) (null (sc/program-violations pv-u)))
+         (_16 (need (all-p (lambda ((q sc/Program)) -> bool (null (sc/program-violations q))) (list pm-f pm-u pv-f pv-u))
                     "os_media program-violations failed"))
          (am (unwrap-str "a64 mixer" (ea/emit-a64-elf pm-f)))
          (av (unwrap-str "a64 voice" (ea/emit-a64-elf pv-f)))
@@ -631,413 +495,279 @@
                   (str (len am)) "/" (str (len av)) " B) + Wasm32(" (str (len wm)) "/" (str (len wv)) " B) audits"))
       0)))
 
-;; Build `n` sequential dummy gain nodes for testing the 32-node DAG cap.
-(def- make-n-gain-nodes ((i i64) (n i64) (acc (list wad/WebAudioNode))) -> (list wad/WebAudioNode)
-  (if (fx>= i n) (reverse acc)
-    (make-n-gain-nodes (fx+ i 1) n
-                       (cons (wad/make-webaudionode i (cat "g" (str i)) (wad/WAGain 1.0)
-                                                    (list (if (fx= i 0) -1 (fx- i 1)))) acc))))
+;; Short constructors for graph cases, whose sample rate and fusion never vary here.
+(def- nd ((id i64) (name str) (kind wad/WebAudioNodeKind) (ins (list i64))) -> wad/WebAudioNode
+  (wad/make-webaudionode id name kind ins))
 
-;; Build test stereo input block `b` (128 frames) matching `wa-wasm-runner-mjs`.
-(def- wa-test-input ((ch i64) (b i64) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i 128) (reverse acc)
-    (let* ((k (fx+ (fx* b 128) i))
-           (v (if (fx= ch 0)
-                (fe/f32-round (f64/ (f64* 0.5 (f64- (f64 (fxmod k 16)) 7.5)) 8.0))
-                (fe/f32-round (f64/ (f64* -0.4 (f64- (f64 (fxmod k 12)) 5.5)) 6.0)))))
-      (wa-test-input ch b (fx+ i 1) (cons v acc)))))
+;; A gain node, which carries most of the topology cases.
+(def- gn ((id i64) (name str) (gain f64) (ins (list i64))) -> wad/WebAudioNode (nd id name (wad/WAGain gain) ins))
 
-;; Format stereo output lists as `hexL:hexR,...` for 0-ULP comparison against Node.js.
-(def- format-stereo-hex ((ls (list f64)) (rs (list f64)) (acc (list str))) -> (list str)
-  (if (or (null ls) (null rs)) (reverse acc)
-    (format-stereo-hex (cdr ls) (cdr rs)
-                       (cons (cat (u32-hex (fe/f32-bits (car ls))) ":" (u32-hex (fe/f32-bits (car rs)))) acc))))
+;; A 48 kHz unfused graph with the given callback size, nodes and output.
+(def- graph ((name str) (frames i64) (nodes (list wad/WebAudioNode)) (out i64)) -> wad/WebAudioGraph
+  (wad/make-webaudiograph name 48000 frames nil nodes out))
 
-;; Reference O(V^2 + V*E) Kahn oracle over `(id . inputs)` specs matching original declaration-order tie-breaking.
+;; The graph must not lower.
+(def- reject ((g wad/WebAudioGraph) (msg str)) -> i64 (need (res/err-p (wad/web-audio-lower-graph g)) msg))
+
+;; First sample of a schedule's first stage for unit stereo input.
+(def- stage0-out ((sch wad/WebAudioSchedule)) -> f64
+  (let* ((q (wad/webaudiostage-program (nth 0 (wad/webaudioschedule-stages sch))))
+         (st (cdr (sc/sched-init q (sc/sched-empty q) 48000))))
+    (car (nth 0 (sc/schedout-outs (sc/sched-process q st (list (list 1.0 1.0) (list 1.0 1.0)) 2))))))
+
+;; Test stereo input block `b`, matching the Node runner sample for sample.
+(def- wa-test-input ((ch i64) (b i64)) -> (list f64)
+  (map-l (lambda ((i i64)) -> f64
+           (let ((k (fx+ (fx* b 128) i)))
+             (if (fx= ch 0) (fe/f32-round (f64/ (f64* 0.5 (f64- (f64 (fxmod k 16)) 7.5)) 8.0))
+               (fe/f32-round (f64/ (f64* -0.4 (f64- (f64 (fxmod k 12)) 5.5)) 6.0))))) (range-l 128)))
+
+;; Stereo output as `hexL:hexR` rows for 0-ULP comparison against Node.
+(def- format-stereo-hex ((ls (list f64)) (rs (list f64))) -> (list str)
+  (map-l (lambda ((i i64)) -> str (cat (hex32 (fe/f32-bits (nth i ls))) ":" (hex32 (fe/f32-bits (nth i rs)))))
+         (range-l (if (fx< (len ls) (len rs)) (len ls) (len rs)))))
+
+;; Reference Kahn oracle over `(id . inputs)` specs, keeping declaration-order tie-breaking.
 (def- ref-kahn-count-deg ((ins (list i64)) (seen (list i64)) (acc i64)) -> i64
-  (cond
-    ((null ins) acc)
-    ((or (fx= (car ins) -1) (not (null (member (car ins) seen))))
-     (ref-kahn-count-deg (cdr ins) seen acc))
-    (t (ref-kahn-count-deg (cdr ins) (cons (car ins) seen) (fx+ acc 1)))))
+  (cond ((null ins) acc)
+        ((or (fx= (car ins) -1) (not (null (member (car ins) seen)))) (ref-kahn-count-deg (cdr ins) seen acc))
+        (t (ref-kahn-count-deg (cdr ins) (cons (car ins) seen) (fx+ acc 1)))))
 
-;; Build reference in-degree map from `(id . inputs)` specs.
-(def- ref-kahn-init-deg ((specs (list (pair i64 (list i64)))) (acc (map i64 i64))) -> (map i64 i64)
-  (if (null specs) acc
-    (let ((sp (car specs)))
-      (ref-kahn-init-deg (cdr specs) (put acc (car sp) (ref-kahn-count-deg (cdr sp) nil 0))))))
+;; In-degrees and the initial zero-degree queue, both in declaration order.
+(def- ref-kahn-start ((specs (list (pair i64 (list i64))))) -> (pair (map i64 i64) (list i64))
+  (let ((deg (fold-l (lambda ((m (map i64 i64)) (sp (pair i64 (list i64)))) -> (map i64 i64)
+                       (put m (car sp) (ref-kahn-count-deg (cdr sp) nil 0))) (map) specs)))
+    (cons deg (fold-l (lambda ((q (list i64)) (sp (pair i64 (list i64)))) -> (list i64)
+                        (if (fx= (get deg (car sp)) 0) (append q (list (car sp))) q)) nil specs))))
 
-;; Collect zero-indegree IDs in declaration order for the reference Kahn oracle.
-(def- ref-kahn-zeros ((specs (list (pair i64 (list i64)))) (indeg (map i64 i64)) (acc (list i64))) -> (list i64)
-  (if (null specs) (reverse acc)
-    (let ((nid (car (car specs))))
-      (ref-kahn-zeros (cdr specs) indeg (if (fx= (get indeg nid) 0) (cons nid acc) acc)))))
+;; Relax every edge from `src-id` in declaration order, which fixes the queue flips.
+(def- ref-kahn-relax ((specs (list (pair i64 (list i64)))) (src-id i64) (state (pair (map i64 i64) (list i64))))
+    -> (pair (map i64 i64) (list i64))
+  (fold-l (lambda ((st (pair (map i64 i64) (list i64))) (sp (pair i64 (list i64)))) -> (pair (map i64 i64) (list i64))
+            (if (null (member src-id (cdr sp))) st
+              (let ((d (fx- (get (car st) (car sp)) 1)))
+                (cons (put (car st) (car sp) d) (if (fx= d 0) (append (cdr st) (list (car sp))) (cdr st))))))
+          state specs))
 
-;; Reference O(V) relaxation step scanning `specs` in declaration order.
-(def- ref-kahn-relax ((specs (list (pair i64 (list i64)))) (src-id i64)
-                      (indeg (map i64 i64)) (q (list i64))) -> (pair (map i64 i64) (list i64))
-  (if (null specs) (cons indeg q)
-    (let* ((sp (car specs))
-           (nid (car sp))
-           (has-edge (not (null (member src-id (cdr sp))))))
-      (if (not has-edge)
-        (ref-kahn-relax (cdr specs) src-id indeg q)
-        (let* ((d1 (fx- (get indeg nid) 1))
-               (indeg1 (put indeg nid d1))
-               (q1 (if (fx= d1 0) (append q (list nid)) q)))
-          (ref-kahn-relax (cdr specs) src-id indeg1 q1))))))
+;; The oracle's exact topological order.
+(def- ref-kahn ((specs (list (pair i64 (list i64))))) -> (list i64)
+  (ref-kahn-loop specs (ref-kahn-start specs) nil))
 
-;; Reference Kahn loop producing the exact canonical declaration-order topological sort.
-(def- ref-kahn-loop ((specs (list (pair i64 (list i64)))) (q (list i64))
-                     (indeg (map i64 i64)) (out (list i64))) -> (list i64)
-  (if (null q) (reverse out)
-    (let* ((u (car q))
-           (rp (ref-kahn-relax specs u indeg (cdr q))))
-      (ref-kahn-loop specs (cdr rp) (car rp) (cons u out)))))
+;; Drain the oracle queue.
+(def- ref-kahn-loop ((specs (list (pair i64 (list i64)))) (state (pair (map i64 i64) (list i64))) (out (list i64)))
+    -> (list i64)
+  (if (null (cdr state)) (reverse out)
+    (ref-kahn-loop specs (ref-kahn-relax specs (car (cdr state)) (cons (car state) (cdr (cdr state))))
+                   (cons (car (cdr state)) out))))
 
-;; Convert `(id . inputs)` specs into `WebAudioNode` list preserving declaration order.
-(def- specs-to-wa-nodes ((specs (list (pair i64 (list i64)))) (acc (list wad/WebAudioNode)))
-    -> (list wad/WebAudioNode)
-  (if (null specs) (reverse acc)
-    (let* ((sp (car specs)) (nid (car sp)))
-      (specs-to-wa-nodes (cdr specs)
-        (cons (wad/make-webaudionode nid (cat "n_" (str nid)) (wad/WAGain 1.0) (cdr sp)) acc)))))
+;; Specs as gain nodes, preserving declaration order.
+(def- specs-to-wa-nodes ((specs (list (pair i64 (list i64))))) -> (list wad/WebAudioNode)
+  (map-l (lambda ((sp (pair i64 (list i64)))) -> wad/WebAudioNode
+           (gn (car sp) (cat "n_" (str (car sp))) 1.0 (cdr sp))) specs))
 
-;; Build a layered cross-linked N-node DAG with scrambled declaration order and duplicate inputs.
-(def- build-layered-dag-specs ((i i64) (n i64) (acc (list (pair i64 (list i64)))))
-    -> (list (pair i64 (list i64)))
+;; A layered cross-linked DAG with scrambled declaration order and duplicate inputs.
+(def- build-layered-dag-specs ((i i64) (n i64) (acc (list (pair i64 (list i64))))) -> (list (pair i64 (list i64)))
   (if (fx>= i n) acc
-    (let* ((layer (fx/ i 8))
-           (slot (fx- i (fx* layer 8)))
-           (prev-base (fx* (fx- layer 1) 8))
-           (ins (cond
-                  ((fx= layer 0) (list -1))
-                  ((fx= layer 1) (list (fx+ prev-base slot) (fx+ prev-base (fxand (fx+ slot 3) 7)) (fx+ prev-base slot)))
-                  (t (list (fx+ prev-base slot) (fx+ prev-base (fxand (fx+ slot 5) 7)) (fx- prev-base (fx+ 1 (fxand slot 3))))))))
-      ;; Prepend so higher layers/slots appear earlier in declaration order (exercises tie-breaking & queue flips).
+    (let* ((layer (fx/ i 8)) (slot (fx- i (fx* layer 8))) (prev (fx* (fx- layer 1) 8))
+           (ins (cond ((fx= layer 0) (list -1))
+                      ((fx= layer 1) (list (fx+ prev slot) (fx+ prev (fxand (fx+ slot 3) 7)) (fx+ prev slot)))
+                      (t (list (fx+ prev slot) (fx+ prev (fxand (fx+ slot 5) 7)) (fx- prev (fx+ 1 (fxand slot 3))))))))
       (build-layered-dag-specs (fx+ i 1) n (cons (cons i ins) acc)))))
 
-;; Index topological positions `id -> rank` in O(V).
-(def- topo-pos-map ((ord (list i64)) (idx i64) (acc (map i64 i64))) -> (map i64 i64)
-  (if (null ord) acc
-    (topo-pos-map (cdr ord) (fx+ idx 1) (put acc (car ord) idx))))
+;; Every edge points forward in the order, whose positions this indexes first.
+(def- topo-order-valid-p ((specs (list (pair i64 (list i64)))) (ord (list i64))) -> bool
+  (let ((pos (fold-l (lambda ((m (map i64 i64)) (i i64)) -> (map i64 i64) (put m (nth i ord) i)) (map) (range-l (len ord)))))
+    (and (fx= (len pos) (len ord))
+         (all-p (lambda ((sp (pair i64 (list i64)))) -> bool
+                  (all-p (lambda ((src i64)) -> bool (or (fx= src -1) (fx< (get pos src) (get pos (car sp))))) (cdr sp))) specs))))
 
-;; Check that every upstream input `src != -1` precedes `nid` in `pos`.
-(def- inputs-precede-p ((ins (list i64)) (nid-pos i64) (pos (map i64 i64))) -> bool
-  (cond
-    ((null ins) t)
-    ((fx= (car ins) -1) (inputs-precede-p (cdr ins) nid-pos pos))
-    ((fx< (get pos (car ins)) nid-pos) (inputs-precede-p (cdr ins) nid-pos pos))
-    (t nil)))
-
-;; Verify every edge in `specs` satisfies `pos[src] < pos[dst]`.
-(def- topo-order-valid-p ((specs (list (pair i64 (list i64)))) (pos (map i64 i64))) -> bool
-  (cond
-    ((null specs) t)
-    ((inputs-precede-p (cdr (car specs)) (get pos (car (car specs))) pos)
-     (topo-order-valid-p (cdr specs) pos))
-    (t nil)))
-
-;; Verify O(V+E) Kahn topological sort exact tie-breaking parity against reference oracle and 256/1024-node DAG scaling.
+;; Exact Kahn tie-breaking against the oracle, plus rejections and 2048-node scaling.
 (def- verify-web-audio-kahn-bigo () -> i64 !io
-  (let* (;; 1. Tricky small DAG: out-of-order IDs, multiple roots, diamond joins, duplicate edges
-         (small-specs (list (cons 7 (list -1))
-                            (cons 3 (list 7 7 -1))
-                            (cons 9 (list -1))
-                            (cons 1 (list 9 7))
-                            (cons 5 (list 3 1 3))
-                            (cons 2 (list 9))
-                            (cons 8 (list 2 1))
-                            (cons 4 (list 5 8))
-                            (cons 6 (list 7 2))
-                            (cons 0 (list 6 4))))
-         (small-indeg (ref-kahn-init-deg small-specs (map)))
-         (small-want (ref-kahn-loop small-specs (ref-kahn-zeros small-specs small-indeg nil) small-indeg nil))
-         (small-got (match (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes small-specs nil))
-                      ((res/Ok v) v) ((res/Err e) (error (cat "small kahn failed: " e)))))
-         (_1 (need (equal small-got small-want) "small DAG kahn order mismatch vs reference oracle"))
-         ;; 2. 256-node layered DAG: exact ID-by-ID tie-breaking parity vs reference O(V^2 + V*E) oracle
+  (let* ((small (list (cons 7 (list -1)) (cons 3 (list 7 7 -1)) (cons 9 (list -1)) (cons 1 (list 9 7))
+                      (cons 5 (list 3 1 3)) (cons 2 (list 9)) (cons 8 (list 2 1)) (cons 4 (list 5 8))
+                      (cons 6 (list 7 2)) (cons 0 (list 6 4))))
          (specs256 (build-layered-dag-specs 0 256 nil))
-         (indeg256 (ref-kahn-init-deg specs256 (map)))
-         (want256 (ref-kahn-loop specs256 (ref-kahn-zeros specs256 indeg256 nil) indeg256 nil))
-         (got256 (match (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes specs256 nil))
-                   ((res/Ok v) v) ((res/Err e) (error (cat "256-node kahn failed: " e)))))
-         (_2 (need (fx= (len got256) 256) "256-node kahn order length mismatch"))
-         (_3 (need (equal got256 want256) "256-node DAG kahn order mismatch vs reference oracle"))
-         ;; 3. 256-node cycle rejection (inject back-edge 255 -> 0) with exact ERR_WEB_AUDIO_CYCLE check
-         (cyc256-specs (cons (cons 0 (list -1 255)) (cdr (reverse specs256))))
-         (cyc256-res (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes cyc256-specs nil)))
-         (_4 (need (and (res/err-p cyc256-res) (s/contains (res/err-err cyc256-res) "ERR_WEB_AUDIO_CYCLE"))
-                   "256-node cycle must reject with ERR_WEB_AUDIO_CYCLE"))
-         ;; 4. Duplicate node name rejection via O(1) map lookup in index-nodes
-         (dup-res (wad/web-audio-kahn-topo-sort
-                    (list (wad/make-webaudionode 1 "dup" (wad/WAGain 1.0) (list -1))
-                          (wad/make-webaudionode 2 "dup" (wad/WAGain 1.0) (list 1)))))
-         (_5 (need (and (res/err-p dup-res) (s/contains (res/err-err dup-res) "ERR_WEB_AUDIO_NODE: duplicate node name dup"))
-                   "duplicate node name must reject"))
-         ;; 5. Fan-in lowering with duplicate & distinct stereo inputs via O(F) collect-fan-in + SubAcc reverse
-         (fan-g (wad/make-webaudiograph "fan8" 48000 128 nil
-                  (list (wad/make-webaudionode 0 "a" (wad/WAGain 0.5) (list -1))
-                        (wad/make-webaudionode 1 "b" (wad/WAGain 0.25) (list -1))
-                        (wad/make-webaudionode 2 "sum" (wad/WAGain 1.0) (list 0 1 0 1 0 1 0 1))) 2))
-         (_6 (need (res/ok-p (wad/web-audio-lower-graph fan-g)) "8-way fan-in graph must lower cleanly"))
-         ;; 6. Linear O(V+E) scaling on 2048-node cross-linked DAG (E ~ 6100) with wall-clock bound
-         (specs2048 (build-layered-dag-specs 0 2048 nil))
-         (nodes2048 (specs-to-wa-nodes specs2048 nil))
-         (t0 (sys-time-ns))
-         (got2048 (match (wad/web-audio-kahn-topo-sort nodes2048)
-                    ((res/Ok v) v) ((res/Err e) (error (cat "2048-node kahn failed: " e)))))
-         (ms2048 (fx/ (fx- (sys-time-ns) t0) 1000000))
-         (pos2048 (topo-pos-map got2048 0 (map)))
-         (_7 (need (and (fx= (len got2048) 2048) (fx= (len pos2048) 2048)
-                        (topo-order-valid-p specs2048 pos2048) (fx< ms2048 2000))
-                   (cat "2048-node DAG topological order invalid or slow (ms=" (cat (str ms2048) ")")))))
-    (progn
+         (sort (lambda ((label str) (specs (list (pair i64 (list i64))))) -> (list i64)
+                 (unwrap (cat label " kahn failed: ") (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes specs))))))
+    (need (equal (sort "small" small) (ref-kahn small)) "small DAG kahn order mismatch vs reference oracle")
+    (let ((got (sort "256-node" specs256)))
+      (need (fx= (len got) 256) "256-node kahn order length mismatch")
+      (need (equal got (ref-kahn specs256)) "256-node DAG kahn order mismatch vs reference oracle"))
+    (let ((cyc (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes (cons (cons 0 (list -1 255)) (cdr (reverse specs256))))))
+          (dup (wad/web-audio-kahn-topo-sort (list (gn 1 "dup" 1.0 (list -1)) (gn 2 "dup" 1.0 (list 1))))))
+      (need (and (res/err-p cyc) (s/contains (res/err-err cyc) "ERR_WEB_AUDIO_CYCLE"))
+            "256-node cycle must reject with ERR_WEB_AUDIO_CYCLE")
+      (need (and (res/err-p dup) (s/contains (res/err-err dup) "ERR_WEB_AUDIO_NODE: duplicate node name dup"))
+            "duplicate node name must reject"))
+    (need (res/ok-p (wad/web-audio-lower-graph
+                      (graph "fan8" 128 (list (gn 0 "a" 0.5 (list -1)) (gn 1 "b" 0.25 (list -1))
+                                              (gn 2 "sum" 1.0 (list 0 1 0 1 0 1 0 1))) 2)))
+          "8-way fan-in graph must lower cleanly")
+    (let* ((specs (build-layered-dag-specs 0 2048 nil)) (nodes (specs-to-wa-nodes specs)) (t0 (sys-time-ns))
+           (got (unwrap "2048-node kahn failed: " (wad/web-audio-kahn-topo-sort nodes)))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (need (and (fx= (len got) 2048) (topo-order-valid-p specs got) (fx< ms 2000))
+            (cat "2048-node DAG topological order invalid or slow (ms=" (str ms) ")"))
       (print (cat "  [OK] AlienBrowser Kahn O(V+E) topo-sort: oracle parity (10 & 256), cycle/dup-name/fan-in, 2048-node DAG in "
-                  (cat (str ms2048) " ms")))
+                  (str ms) " ms"))
       0)))
 
-;; Run Test 4: AlienBrowser Web Audio DSP bridge rejections, DAG lowering, Wasm32 audit & Node parity.
+;; Test 4: Web Audio rejections, DAG lowering, Wasm audit and live Node parity.
 (def- test-web-audio-dsp ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* (;; 1. Cycle rejection (2-node & 3-node)
-         (cyc2 (wad/make-webaudiograph "cyc2" 48000 128 nil
-                 (list (wad/make-webaudionode 0 "a" (wad/WAGain 1.0) (list -1 1))
-                       (wad/make-webaudionode 1 "b" (wad/WAGain 1.0) (list 0))) 1))
-         (_1 (need (res/err-p (wad/web-audio-lower-graph cyc2)) "2-node cycle must reject"))
-         (cyc3 (wad/make-webaudiograph "cyc3" 48000 128 nil
-                 (list (wad/make-webaudionode 0 "a" (wad/WAGain 1.0) (list -1 2))
-                       (wad/make-webaudionode 1 "b" (wad/WAGain 1.0) (list 0))
-                       (wad/make-webaudionode 2 "c" (wad/WAGain 1.0) (list 1))) 2))
-         (_2 (need (res/err-p (wad/web-audio-lower-graph cyc3)) "3-node cycle must reject"))
-         ;; 2. Unstable / marginal / oversized IIR rejection (Schur-Cohn)
-         (_3 (need (not (wad/iir-schur-cohn-stable-p (list 1.0 -2.5 1.0) (wad/WEB-AUDIO-POLE-MARGIN))) "deg2 unstable"))
-         (_4 (need (not (wad/iir-schur-cohn-stable-p (list 1.0 0.0 1.0) (wad/WEB-AUDIO-POLE-MARGIN))) "unit circle"))
-         (_5 (need (not (wad/iir-schur-cohn-stable-p (list 1.0 -1.99998 0.99998) (wad/WEB-AUDIO-POLE-MARGIN))) "margin viol"))
-         ;; Unstable deg-4: (1 - 1.2 z^-1)(1 - 0.5 z^-1)(1 + 0.25 z^-2) = 1 - 1.7 z^-1 + 0.85 z^-2 - 0.425 z^-3 + 0.15 z^-4
-         (g-unst (wad/make-webaudiograph "unst" 48000 128 nil
-                   (list (wad/make-webaudionode 0 "iir_bad"
-                           (wad/WAIir (list 1.0) (list 1.0 -1.7 0.85 -0.425 0.15)) (list -1))) 0))
-         (_6 (need (res/err-p (wad/web-audio-lower-graph g-unst)) "deg4 unstable IIR must reject"))
-         ;; Oversized order-21 IIR (22 coeffs)
-         (big-fb (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
-                       0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.01))
-         (_7 (need (res/err-p (wad/iir-factor-sos (list 1.0) big-fb (wad/WEB-AUDIO-POLE-MARGIN))) "order 21 must reject"))
-         (_7b (verify-ord20-odd-delay-iir))
-         ;; 3. Oversized IR (> 48000), oversized DAG (> 32), oversized callback (> 4096), oversized asset (> 3840000)
-         (g-ir (wad/make-webaudiograph "bigir" 48000 128 nil
-                 (list (wad/make-webaudionode 0 "c0" (wad/WAConvolver 48001 0.5 t) (list -1))) 0))
-         (_8 (need (res/err-p (wad/web-audio-lower-graph g-ir)) "IR 48001 must reject"))
-         (g-dag (wad/make-webaudiograph "bigdag" 48000 128 nil (make-n-gain-nodes 0 33 nil) 32))
-         (_9 (need (res/err-p (wad/web-audio-lower-graph g-dag)) "33-node DAG must reject"))
-         (g-cb (wad/make-webaudiograph "bigcb" 48000 4097 nil
-                 (list (wad/make-webaudionode 0 "g0" (wad/WAGain 1.0) (list -1))) 0))
-         (_10 (need (res/err-p (wad/web-audio-lower-graph g-cb)) "max_frames 4097 must reject"))
-         (_11 (need (res/err-p (wad/web-audio-validate-asset 1024 48000 2 3840001 128 4096)) "asset > 3840000 must reject"))
-         ;; 3b. Standalone ConvolverNode rejects max_frames > 128; output-node non-last topo order wires exact output
-         (g-conv-mf (wad/make-webaudiograph "conv_mf" 48000 256 nil
-                      (list (wad/make-webaudionode 0 "c0" (wad/WAConvolver 1024 0.5 t) (list -1))) 0))
-         (_11b (need (res/err-p (wad/web-audio-lower-graph g-conv-mf)) "Convolver max_frames 256 must reject"))
-         (g-out0 (wad/make-webaudiograph "out_first" 48000 128 nil
-                   (list (wad/make-webaudionode 0 "g_out" (wad/WAGain 0.5) (list -1))
-                         (wad/make-webaudionode 1 "g_side" (wad/WAGain 2.0) (list -1))) 0))
-         (sch-out0 (match (wad/web-audio-lower-graph g-out0)
-                     ((res/Ok v) v) ((res/Err e) (error (cat "out_first failed: " e)))))
-         (p-out0 (wad/webaudiostage-program (nth 0 (wad/webaudioschedule-stages sch-out0))))
-         (st-out0 (cdr (sc/sched-init p-out0 (sc/sched-empty p-out0) 48000)))
-         (res-out0 (sc/sched-process p-out0 st-out0 (list (list 1.0 1.0) (list 1.0 1.0)) 2))
-         (_11c (need (f64= (car (nth 0 (sc/schedout-outs res-out0))) 0.5)
-                     "output-node not last in topo order wired wrong branch!"))
-         ;; 3c. Multi-stage handoff regressions: standalone fan-in, cross-stage skip-edge, trailing dead stage,
-         ;; and intermediate StageGraph wiring exact handoff branch rather than last-id
-         (g-conv-fi (wad/make-webaudiograph "conv_fi" 48000 128 nil
-                      (list (wad/make-webaudionode 0 "g0" (wad/WAGain 0.5) (list -1))
-                            (wad/make-webaudionode 1 "c0" (wad/WAConvolver 1024 0.5 t) (list -1 0))) 1))
-         (_11d (need (res/err-p (wad/web-audio-lower-graph g-conv-fi)) "standalone Convolver multi-input fan-in must reject"))
-         (g-skip (wad/make-webaudiograph "skip_edge" 48000 128 nil
-                   (list (wad/make-webaudionode 0 "g0" (wad/WAGain 0.5) (list -1))
-                         (wad/make-webaudionode 1 "c0" (wad/WAConvolver 1024 0.5 t) (list 0))
-                         (wad/make-webaudionode 2 "g1" (wad/WAGain 0.5) (list 0))) 2))
-         (_11e (need (res/err-p (wad/web-audio-lower-graph g-skip)) "cross-stage skip-edge must reject"))
-         (g-trail (wad/make-webaudiograph "trail_dead" 48000 128 nil
-                    (list (wad/make-webaudionode 0 "g0" (wad/WAGain 0.5) (list -1))
-                          (wad/make-webaudionode 1 "c0" (wad/WAConvolver 1024 0.5 t) (list 0))) 0))
-         (_11f (need (res/err-p (wad/web-audio-lower-graph g-trail)) "trailing dead stage after output-node must reject"))
-         (g-mid-br (wad/make-webaudiograph "mid_branch" 48000 128 nil
-                     (list (wad/make-webaudionode 0 "g_fed" (wad/WAGain 0.25) (list -1))
-                           (wad/make-webaudionode 1 "g_dead" (wad/WAGain 2.0) (list -1))
-                           (wad/make-webaudionode 2 "c0" (wad/WAConvolver 1024 0.5 t) (list 0))) 2))
-         (sch-mid (match (wad/web-audio-lower-graph g-mid-br)
-                    ((res/Ok v) v) ((res/Err e) (error (cat "mid_branch failed: " e)))))
-         (p-mid0 (wad/webaudiostage-program (nth 0 (wad/webaudioschedule-stages sch-mid))))
-         (st-mid0 (cdr (sc/sched-init p-mid0 (sc/sched-empty p-mid0) 48000)))
-         (res-mid0 (sc/sched-process p-mid0 st-mid0 (list (list 1.0 1.0) (list 1.0 1.0)) 2))
-         (_11g (need (f64= (car (nth 0 (sc/schedout-outs res-mid0))) 0.25)
-                     "intermediate StageGraph wired last-id instead of exact downstream handoff node!"))
-         ;; 4. Valid full Web Audio DAG: Gain -> Biquad -> 4th-order SOS IIR -> Compressor -> Convolver -> PannerHRTF
-         (fb4 (list 1.0 -0.9 0.65 -0.2 0.05))
-         (ff4 (list 0.1 0.2 0.3 0.2 0.1))
-         (g-ok (wad/make-webaudiograph "wa_full" 48000 128 nil
-                 (list (wad/make-webaudionode 0 "gain0" (wad/WAGain 0.85) (list -1))
-                       (wad/make-webaudionode 1 "lpf0" (wad/WABiquad "lowpass" 2200.0 0.707 0.0) (list 0))
-                       (wad/make-webaudionode 2 "iir0" (wad/WAIir ff4 fb4) (list 1))
-                       (wad/make-webaudionode 3 "comp0" (wad/WACompressor -12.0 4.0 0.005 0.05 2.0 16) (list 2))
-                       (wad/make-webaudionode 4 "conv0" (wad/WAConvolver 48000 0.35 t) (list 3))
-                       (wad/make-webaudionode 5 "pan0" (wad/WAPannerHrtf 24 1 30.0 0.0 1.5) (list 4)))
-                 5))
-         (sch (match (wad/web-audio-lower-graph g-ok)
-                ((res/Ok v) v) ((res/Err e) (error (cat "wa_full lower failed: " e)))))
-         (_12 (need (fx= (wad/webaudioschedule-total-latency sch) 272) "total latency must equal 16+128+128=272"))
-         (_13 (need (fx= (len (wad/webaudioschedule-stages sch)) 3) "expected 3 stages"))
-         (ws (match (wad/web-audio-compile-wasm sch nil)
-               ((res/Ok v) v) ((res/Err e) (error (cat "wa_full wasm compile failed: " e)))))
-         (_14 (need (fx= (len ws) 3) "expected 3 audited Wasm32 stages"))
-         (_14b (verify-web-audio-kahn-bigo))
-         ;; 5. Live Node.js 0-ULP execution parity on Stage 0 (Gain -> Biquad -> SOS IIR -> Compressor)
-         (st0 (nth 0 ws))
-         (p0 (wad/webaudiowasmstage-program st0))
-         (w0 (wad/webaudiowasmstage-wasm-bytes st0))
-         (w0-path (cat tmp "/wa_stage0.wasm"))
-         (m0-path (cat tmp "/wa_run.mjs"))
-         (_15 (write-file w0-path w0))
-         (_16 (write-file m0-path (wa-wasm-runner-mjs)))
-         (_17 (if-some (node (sh/which "node"))
-                (let* ((rn (sh/exec-cmd (list node m0-path w0-path) ""))
-                       (_a (need (fx= (at rn 0) 0) (cat "node wa_stage0 failed: " (at rn 2))))
-                       (st-init (cdr (sc/sched-init p0 (sc/sched-empty p0) 48000)))
-                       (o0 (sc/sched-process p0 st-init (list (wa-test-input 0 0 0 nil) (wa-test-input 1 0 0 nil)) 128))
-                       (o1 (sc/sched-process p0 (sc/schedout-state o0)
-                                             (list (wa-test-input 0 1 0 nil) (wa-test-input 1 1 0 nil)) 128))
-                       (h0 (format-stereo-hex (nth 0 (sc/schedout-outs o0)) (nth 1 (sc/schedout-outs o0)) nil))
-                       (h1 (format-stereo-hex (nth 0 (sc/schedout-outs o1)) (nth 1 (sc/schedout-outs o1)) nil))
-                       (want (cat (s/join-nonempty (append h0 h1) ",") "\n"))
-                       (_b (need (equal (at rn 1) want) "AlienBrowser Stage 0 Wasm32 vs sched 0-ULP mismatch")))
-                  (progn (print (cat "  [OK] AlienBrowser Stage 0 live Node execution 0-ULP bit-exact (" (str (len w0)) " B)")) 0))
-                (progn (print "  [SKIP] AlienBrowser Node execution: node not found") 0))))
-    (progn
-      (print (cat "[PASS] Test 4: AlienBrowser web_audio_dsp (rejections, 3-stage DAG lat=272, Wasm32 audit & Node parity)"))
-      0)))
+  (reject (graph "cyc2" 128 (list (gn 0 "a" 1.0 (list -1 1)) (gn 1 "b" 1.0 (list 0))) 1) "2-node cycle must reject")
+  (reject (graph "cyc3" 128 (list (gn 0 "a" 1.0 (list -1 2)) (gn 1 "b" 1.0 (list 0)) (gn 2 "c" 1.0 (list 1))) 2)
+          "3-node cycle must reject")
+  (each (lambda ((d (pair (list f64) str))) -> bool
+          (progn (need (not (wad/iir-schur-cohn-stable-p (car d) (wad/WEB-AUDIO-POLE-MARGIN))) (cdr d)) t))
+        (list (cons (list 1.0 -2.5 1.0) "deg2 unstable") (cons (list 1.0 0.0 1.0) "unit circle")
+              (cons (list 1.0 -1.99998 0.99998) "margin viol")))
+  (reject (graph "unst" 128 (list (nd 0 "iir_bad" (wad/WAIir (list 1.0) (list 1.0 -1.7 0.85 -0.425 0.15)) (list -1))) 0)
+          "deg4 unstable IIR must reject")
+  (need (res/err-p (wad/iir-factor-sos (list 1.0)
+                                       (sparse 22 (list (cons 0 1.0) (cons 21 0.01)))
+                                       (wad/WEB-AUDIO-POLE-MARGIN))) "order 21 must reject")
+  (verify-ord20-odd-delay-iir)
+  (let ((conv (lambda ((id i64) (frames i64) (ins (list i64))) -> wad/WebAudioNode
+                (nd id "c0" (wad/WAConvolver frames 0.5 t) ins))))
+    (reject (graph "bigir" 128 (list (conv 0 48001 (list -1))) 0) "IR 48001 must reject")
+    (reject (graph "bigdag" 128
+                   (map-l (lambda ((i i64)) -> wad/WebAudioNode
+                            (gn i (cat "g" (str i)) 1.0 (list (if (fx= i 0) -1 (fx- i 1))))) (range-l 33)) 32)
+            "33-node DAG must reject")
+    (reject (graph "bigcb" 4097 (list (gn 0 "g0" 1.0 (list -1))) 0) "max_frames 4097 must reject")
+    (need (res/err-p (wad/web-audio-validate-asset 1024 48000 2 3840001 128 4096)) "asset > 3840000 must reject")
+    (reject (graph "conv_mf" 256 (list (conv 0 1024 (list -1))) 0) "Convolver max_frames 256 must reject")
+    (need (f64= (stage0-out (unwrap "out_first failed: "
+                                    (wad/web-audio-lower-graph
+                                      (graph "out_first" 128 (list (gn 0 "g_out" 0.5 (list -1))
+                                                                   (gn 1 "g_side" 2.0 (list -1))) 0)))) 0.5)
+          "output-node not last in topo order wired wrong branch!")
+    (reject (graph "conv_fi" 128 (list (gn 0 "g0" 0.5 (list -1)) (conv 1 1024 (list -1 0))) 1)
+            "standalone Convolver multi-input fan-in must reject")
+    (reject (graph "skip_edge" 128 (list (gn 0 "g0" 0.5 (list -1)) (conv 1 1024 (list 0)) (gn 2 "g1" 0.5 (list 0))) 2)
+            "cross-stage skip-edge must reject")
+    (reject (graph "trail_dead" 128 (list (gn 0 "g0" 0.5 (list -1)) (conv 1 1024 (list 0))) 0)
+            "trailing dead stage after output-node must reject")
+    (need (f64= (stage0-out (unwrap "mid_branch failed: "
+                                    (wad/web-audio-lower-graph
+                                      (graph "mid_branch" 128 (list (gn 0 "g_fed" 0.25 (list -1))
+                                                                    (gn 1 "g_dead" 2.0 (list -1))
+                                                                    (conv 2 1024 (list 0))) 2)))) 0.25)
+          "intermediate StageGraph wired last-id instead of exact downstream handoff node!"))
+  (let* ((sch (unwrap "wa_full lower failed: "
+                      (wad/web-audio-lower-graph
+                        (graph "wa_full" 128
+                               (list (gn 0 "gain0" 0.85 (list -1))
+                                     (nd 1 "lpf0" (wad/WABiquad "lowpass" 2200.0 0.707 0.0) (list 0))
+                                     (nd 2 "iir0" (wad/WAIir (list 0.1 0.2 0.3 0.2 0.1) (list 1.0 -0.9 0.65 -0.2 0.05)) (list 1))
+                                     (nd 3 "comp0" (wad/WACompressor -12.0 4.0 0.005 0.05 2.0 16) (list 2))
+                                     (nd 4 "conv0" (wad/WAConvolver 48000 0.35 t) (list 3))
+                                     (nd 5 "pan0" (wad/WAPannerHrtf 24 1 30.0 0.0 1.5) (list 4))) 5))))
+         (ws (unwrap "wa_full wasm compile failed: " (wad/web-audio-compile-wasm sch nil))))
+    (need (fx= (wad/webaudioschedule-total-latency sch) 272) "total latency must equal 16+128+128=272")
+    (need (and (fx= (len (wad/webaudioschedule-stages sch)) 3) (fx= (len ws) 3)) "expected 3 audited Wasm32 stages")
+    (verify-web-audio-kahn-bigo)
+    (let ((p0 (wad/webaudiowasmstage-program (nth 0 ws))) (w0 (wad/webaudiowasmstage-wasm-bytes (nth 0 ws))))
+      (write-file (cat tmp "/wa_stage0.wasm") w0)
+      (write-file (cat tmp "/wa_run.mjs") (wa-wasm-runner-mjs))
+      (if-some (node (sh/which "node"))
+        (let* ((out (must "node wa_stage0" (list node (cat tmp "/wa_run.mjs") (cat tmp "/wa_stage0.wasm"))))
+               (o0 (sc/sched-process p0 (cdr (sc/sched-init p0 (sc/sched-empty p0) 48000))
+                                     (list (wa-test-input 0 0) (wa-test-input 1 0)) 128))
+               (o1 (sc/sched-process p0 (sc/schedout-state o0) (list (wa-test-input 0 1) (wa-test-input 1 1)) 128))
+               (hex (lambda ((o sc/SchedOut)) -> (list str)
+                      (format-stereo-hex (nth 0 (sc/schedout-outs o)) (nth 1 (sc/schedout-outs o))))))
+          (need (equal out (cat (s/join-nonempty (append (hex o0) (hex o1)) ",") "\n"))
+                "AlienBrowser Stage 0 Wasm32 vs sched 0-ULP mismatch")
+          (print (cat "  [OK] AlienBrowser Stage 0 live Node execution 0-ULP bit-exact (" (str (len w0)) " B)")))
+        (print "  [SKIP] AlienBrowser Node execution: node not found"))))
+  (print "[PASS] Test 4: AlienBrowser web_audio_dsp (rejections, 3-stage DAG lat=272, Wasm32 audit & Node parity)")
+  0)
 
-;; Convolve polynomial `p` with quadratic `(q0, q1, q2)` (used to verify SOS numerator factorization).
-(def- poly-conv3-at ((pv f64-vec) (np i64) (n2 i64) (q0 f64) (q1 f64) (q2 f64) (k i64) (acc (list f64))) -> (list f64)
-  (if (fx>= k n2) (reverse acc)
-    (let* ((t0 (if (fx< k np) (f64* (f64-vec-ref pv k) q0) 0.0))
-           (t1 (if (and (fx>= k 1) (fx< (fx- k 1) np)) (f64* (f64-vec-ref pv (fx- k 1)) q1) 0.0))
-           (t2 (if (and (fx>= k 2) (fx< (fx- k 2) np)) (f64* (f64-vec-ref pv (fx- k 2)) q2) 0.0)))
-      (poly-conv3-at pv np n2 q0 q1 q2 (fx+ k 1) (cons (f64+ t0 (f64+ t1 t2)) acc)))))
+;; A sparse polynomial of `n` coefficients, so delay cases name only their nonzero terms.
+(def- sparse ((n i64) (terms (list (pair i64 f64)))) -> (list f64)
+  (map-l (lambda ((i i64)) -> f64
+           (cdr (first-p (lambda ((d (pair i64 f64))) -> bool (fx= (car d) i)) terms (cons -1 0.0)))) (range-l n)))
 
-;; Reconstruct numerator polynomial from flat 5-coeff SOS bank `(b0 b1 b2 a1 a2 ...)`.
+;; Reconstruct the numerator from a flat five-coefficient SOS bank.
 (def- sos-recon-num ((sos (list f64)) (acc (list f64))) -> (list f64)
   (if (null sos) acc
-    (let ((b0 (nth 0 sos)) (b1 (nth 1 sos)) (b2 (nth 2 sos)))
-      (sos-recon-num (cdr (cdr (cdr (cdr (cdr sos)))))
-                     (poly-conv3-at (f64-vec-from-list acc) (len acc) (fx+ (len acc) 2) b0 b1 b2 0 nil)))))
+    (sos-recon-num (cdr (cdr (cdr (cdr (cdr sos)))))
+                   (map-l (lambda ((k i64)) -> f64
+                            (let ((at-or (lambda ((i i64)) -> f64 (if (and (fx>= i 0) (fx< i (len acc))) (nth i acc) 0.0))))
+                              (f64+ (f64* (at-or k) (nth 0 sos))
+                                    (f64+ (f64* (at-or (fx- k 1)) (nth 1 sos)) (f64* (at-or (fx- k 2)) (nth 2 sos))))))
+                          (range-l (fx+ (len acc) 2))))))
 
-;; Max absolute coefficient difference between two polynomials (zero-padded).
-(def- poly-diff-max ((a (list f64)) (b (list f64)) (m f64)) -> f64
-  (if (and (null a) (null b)) m
-    (let* ((va (if (null a) 0.0 (car a))) (vb (if (null b) 0.0 (car b)))
-           (d (let ((x (f64- va vb))) (if (f64< x 0.0) (f64- 0.0 x) x))))
-      (poly-diff-max (if (null a) nil (cdr a)) (if (null b) nil (cdr b)) (if (f64> d m) d m)))))
+;; Factor one IIR, check its section count when `sections` is positive, and compare the numerator.
+(def- sos-case ((ff (list f64)) (fb (list f64)) (tol f64) (sections i64) (msg str)) -> (list f64)
+  (let* ((sos (unwrap "" (wad/iir-factor-sos ff fb (wad/WEB-AUDIO-POLE-MARGIN)))) (recon (sos-recon-num sos (list 1.0))))
+    (need (and (or (fx= sections 0) (fx= (fx/ (len sos) 5) sections))
+               (f64< (fold-l (lambda ((m f64) (i i64)) -> f64
+                               (let ((d (fabs (f64- (if (fx< i (len ff)) (nth i ff) 0.0)
+                                                    (if (fx< i (len recon)) (nth i recon) 0.0)))))
+                                 (if (f64> d m) d m))) 0.0 (range-l (if (fx> (len ff) (len recon)) (len ff) (len recon)))) tol)) msg)
+    sos))
 
-;; Regression: order-20 odd-delay IIR numerators fold into <= 10 SOS only when needed, preserving k-del=0/1/2 layout.
+;; Order-20 odd-delay numerators fold into at most ten sections only when the limit requires it.
 (def- verify-ord20-odd-delay-iir () -> i64 (!io)
-  (let* ((m (wad/WEB-AUDIO-POLE-MARGIN))
-         (fb3 (list 1.0 -0.5 0.25 -0.125))
-         (ff1 (list 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
-                    0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.5))
-         (ff3 (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
-                    0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.25))
-         (ff19 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
-                     0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 2.0 -1.0))
-         (ff-k0-odd (list 1.0 0.5))
-         (ff-k1-even (list 0.0 1.0 0.0 0.25))
-         (ff-k2-g8 (list 0.0 0.0 8.0 -72.0))
-         (ff-k1-g8 (list 0.0 8.0 -72.0))
-         (ff-ord18 (list 0.0 8.0 -72.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
-                         0.0 0.0 0.0 0.0 0.0 0.0 0.0 -0.8 7.2))
-         (s1 (match (wad/iir-factor-sos ff1 (list 1.0 -0.5) m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (s3 (match (wad/iir-factor-sos ff3 (list 1.0) m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (s19 (match (wad/iir-factor-sos ff19 (list 1.0) m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (sk0 (match (wad/iir-factor-sos ff-k0-odd fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (sk1e (match (wad/iir-factor-sos ff-k1-even fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (sk2 (match (wad/iir-factor-sos ff-k2-g8 fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (sk1g (match (wad/iir-factor-sos ff-k1-g8 fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (s18 (match (wad/iir-factor-sos ff-ord18 (list 1.0 -0.5) m) ((res/Ok v) v) ((res/Err e) (error e))))
-         (_a (need (and (fx= (fx/ (len s1) 5) 10) (f64< (poly-diff-max ff1 (sos-recon-num s1 (list 1.0)) 0.0) 1.0e-4))
-                   "ord20 k-del=1 SOS count or polynomial mismatch"))
-         (_b (need (and (fx= (fx/ (len s3) 5) 10) (f64< (poly-diff-max ff3 (sos-recon-num s3 (list 1.0)) 0.0) 1.0e-4))
-                   "ord20 k-del=3 SOS count or polynomial mismatch"))
-         (_c (need (and (fx= (fx/ (len s19) 5) 10) (f64< (poly-diff-max ff19 (sos-recon-num s19 (list 1.0)) 0.0) 1.0e-6))
-                   "ord20 k-del=19 SOS count or polynomial mismatch"))
-         (_k0 (need (f64< (poly-diff-max ff-k0-odd (sos-recon-num sk0 (list 1.0)) 0.0) 1.0e-6)
-                    "k-del=0 odd-root numerator must not fold"))
-         (_k1e (need (f64< (poly-diff-max ff-k1-even (sos-recon-num sk1e (list 1.0)) 0.0) 1.0e-6)
-                     "k-del=1 even-root numerator must preserve delay"))
-         (_k2 (need (f64< (poly-diff-max ff-k2-g8 (sos-recon-num sk2 (list 1.0)) 0.0) 1.0e-6)
-                    "k-del=2 gain=8 must keep gain on delay section"))
-         (_k1g (need (and (f64< (poly-diff-max ff-k1-g8 (sos-recon-num sk1g (list 1.0)) 0.0) 1.0e-6)
-                          (f64= (nth 0 sk1g) 0.0) (f64= (nth 1 sk1g) 8.0) (f64= (nth 2 sk1g) 0.0))
-                     "k-del=1 gain=8 zero=9 must stay unfolded on delay section"))
-         (_18 (need (and (fx= (fx/ (len s18) 5) 10) (f64= (nth 0 s18) 0.0) (f64= (nth 1 s18) 8.0)
-                         (f64< (poly-diff-max ff-ord18 (sos-recon-num s18 (list 1.0)) 0.0) 1.0e-2))
-                    "ord18 k-del=1 (10 SOS) must not fold at exact section limit"))
-         (g20 (wad/make-webaudiograph "iir20_lz1" 48000 128 nil
-                (list (wad/make-webaudionode 0 "iir20" (wad/WAIir ff1 (list 1.0 -0.5)) (list -1))) 0))
-         (gk1 (wad/make-webaudiograph "iir_k1_g8" 48000 128 nil
-                (list (wad/make-webaudionode 0 "iirk1" (wad/WAIir ff-k1-g8 fb3) (list -1))) 0))
-         (_d (need (res/ok-p (wad/web-audio-lower-graph g20)) "ord20 k-del=1 graph lowering must succeed"))
-         (_e (need (res/ok-p (wad/web-audio-lower-graph gk1)) "k-del=1 gain=8 graph lowering must succeed")))
-    0))
+  (let ((fb3 (list 1.0 -0.5 0.25 -0.125)) (ff1 (sparse 21 (list (cons 1 1.0) (cons 20 0.5))))
+        (ff-k1-g8 (list 0.0 8.0 -72.0)))
+    (sos-case ff1 (list 1.0 -0.5) 1.0e-4 10 "ord20 k-del=1 SOS count or polynomial mismatch")
+    (sos-case (sparse 21 (list (cons 3 1.0) (cons 20 0.25))) (list 1.0) 1.0e-4 10
+              "ord20 k-del=3 SOS count or polynomial mismatch")
+    (sos-case (sparse 21 (list (cons 19 2.0) (cons 20 -1.0))) (list 1.0) 1.0e-6 10
+              "ord20 k-del=19 SOS count or polynomial mismatch")
+    (sos-case (list 1.0 0.5) fb3 1.0e-6 0 "k-del=0 odd-root numerator must not fold")
+    (sos-case (list 0.0 1.0 0.0 0.25) fb3 1.0e-6 0 "k-del=1 even-root numerator must preserve delay")
+    (sos-case (list 0.0 0.0 8.0 -72.0) fb3 1.0e-6 0 "k-del=2 gain=8 must keep gain on delay section")
+    (let ((sk1g (sos-case ff-k1-g8 fb3 1.0e-6 0 "k-del=1 gain=8 zero=9 must stay unfolded on delay section"))
+          (s18 (sos-case (sparse 19 (list (cons 1 8.0) (cons 2 -72.0) (cons 17 -0.8) (cons 18 7.2)))
+                         (list 1.0 -0.5) 1.0e-2 10 "ord18 k-del=1 (10 SOS) must not fold at exact section limit")))
+      (need (and (f64= (nth 0 sk1g) 0.0) (f64= (nth 1 sk1g) 8.0) (f64= (nth 2 sk1g) 0.0))
+            "k-del=1 gain=8 zero=9 must stay unfolded on delay section")
+      (need (and (f64= (nth 0 s18) 0.0) (f64= (nth 1 s18) 8.0))
+            "ord18 k-del=1 (10 SOS) must not fold at exact section limit"))
+    (need (res/ok-p (wad/web-audio-lower-graph
+                      (graph "iir20_lz1" 128 (list (nd 0 "iir20" (wad/WAIir ff1 (list 1.0 -0.5)) (list -1))) 0)))
+          "ord20 k-del=1 graph lowering must succeed")
+    (need (res/ok-p (wad/web-audio-lower-graph
+                      (graph "iir_k1_g8" 128 (list (nd 0 "iirk1" (wad/WAIir ff-k1-g8 fb3) (list -1))) 0)))
+          "k-del=1 gain=8 graph lowering must succeed")))
 
-;; Measure peak sample magnitude and peak L-R interaural difference across interleaved stereo i16 PCM.
-(def- stereo-stats ((samples i64-vec) (i i64) (n i64) (pk i64) (diff i64)) -> (pair i64 i64)
-  (if (fx>= i n) (cons pk diff)
-    (let* ((l (at samples i))
-           (r (at samples (fx+ i 1)))
-           (al (if (fx< l 0) (fx- 0 l) l))
-           (ar (if (fx< r 0) (fx- 0 r) r))
-           (d (let ((x (fx- l r))) (if (fx< x 0) (fx- 0 x) x)))
-           (pk1 (if (fx> al pk) al pk))
-           (pk2 (if (fx> ar pk1) ar pk1))
-           (diff1 (if (fx> d diff) d diff)))
-      (stereo-stats samples (fx+ i 2) n pk2 diff1))))
+;; Peak magnitude and peak left-right difference across interleaved stereo PCM.
+(def- stereo-stats ((samples i64-vec)) -> (pair i64 i64)
+  (fold-l (lambda ((st (pair i64 i64)) (i i64)) -> (pair i64 i64)
+            (let ((l (at samples (fx* i 2))) (r (at samples (fx+ (fx* i 2) 1)))
+                  (abs (lambda ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))))
+              (cons (if (fx> (car st) (if (fx> (abs l) (abs r)) (abs l) (abs r))) (car st) (if (fx> (abs l) (abs r)) (abs l) (abs r))) (if (fx> (cdr st) (abs (fx- l r))) (cdr st) (abs (fx- l r))))))
+          (cons 0 0) (range-l (fx/ (len samples) 2))))
 
-;; Run Test 5: AlienGames 3D spatial audio showcase WAV generation & stereo spatialization check.
+;; Test 5: the spatial demo WAV and its stereo separation.
 (def- test-games-spatial-demo ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((root (repo-root))
-         (run-bin (sh/path-join root "build/alien-run"))
-         (lib-dir (sh/path-join root "lib"))
-         (demo-path (sh/path-join root "examples/games/spatial_audio_demo.aln"))
-         (wav-path (cat tmp "/spatial_demo.wav"))
-         (r (sh/exec-cmd (list run-bin "--lib-dir" lib-dir demo-path "--" "--out" wav-path "--blocks" "16") ""))
-         (_1 (need (fx= (at r 0) 0) (cat "spatial_audio_demo failed rc=" (str (at r 0)) " err=" (at r 2))))
-         (bytes (read-file wav-path))
-         (info (match (wav/wav-inspect bytes)
-                 ((res/Ok v) v) ((res/Err e) (error (cat "wav-inspect failed: " e)))))
-         (_2 (need (and (fx= (wav/wavinfo-rate info) 48000)
-                        (fx= (wav/wavinfo-channels info) 2)
-                        (fx= (wav/wavinfo-bits info) 16)
-                        (fx= (wav/wavinfo-frames info) 2048))
-                   "WAV header mismatch (expected 48kHz stereo 16-bit 2048 frames)"))
-         (p (match (wav/wav-decode bytes)
-              ((res/Ok v) v) ((res/Err e) (error (cat "wav-decode failed: " e)))))
-         (st (stereo-stats (pcm/pcm-samples p) 0 (len (pcm/pcm-samples p)) 0 0))
-         (_3 (need (fx> (car st) 200) (cat "spatial demo output too quiet: peak=" (str (car st)))))
-         (_4 (need (fx> (cdr st) 50) (cat "spatial demo lacks stereo ILD/ITD separation: diff=" (str (cdr st))))))
-    (progn
+  (let* ((root (repo-root)) (wav-path (cat tmp "/spatial_demo.wav")))
+    (must "spatial_audio_demo" (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                     (sh/path-join root "examples/games/spatial_audio_demo.aln")
+                                     "--" "--out" wav-path "--blocks" "16"))
+    (let* ((bytes (read-file wav-path)) (info (unwrap "wav-inspect failed: " (wav/wav-inspect bytes)))
+           (st (stereo-stats (pcm/pcm-samples (unwrap "wav-decode failed: " (wav/wav-decode bytes))))))
+      (need (and (fx= (wav/wavinfo-rate info) 48000) (fx= (wav/wavinfo-channels info) 2)
+                 (fx= (wav/wavinfo-bits info) 16) (fx= (wav/wavinfo-frames info) 2048))
+            "WAV header mismatch (expected 48kHz stereo 16-bit 2048 frames)")
+      (need (fx> (car st) 200) (cat "spatial demo output too quiet: peak=" (str (car st))))
+      (need (fx> (cdr st) 50) (cat "spatial demo lacks stereo ILD/ITD separation: diff=" (str (cdr st))))
       (print (cat "[PASS] Test 5: AlienGames spatial_audio_demo WAV (" (str (len bytes))
                   " B, peak=" (str (car st)) ", L-R diff=" (str (cdr st)) ")"))
       0)))
 
-;; Main entrypoint executing all 5 cross-pillar verification suites inside a clean temp directory.
+;; All five cross-pillar tests in one clean temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "adsp-xpillar-test"
     (lambda ((tmp str)) -> i64
-      (let* ((_1 (test-os-media-c11-and-carryover tmp))
-             (_2 (test-a64-seqlock-litmus tmp))
-             (_3 (test-os-media-bridge-pure))
-             (_4 (test-web-audio-dsp tmp))
-             (_5 (test-games-spatial-demo tmp)))
-        (progn
-          (print "ALL CROSS-PILLAR TESTS PASSED")
-          0)))))
+      (test-os-media-c11-and-carryover tmp)
+      (test-a64-seqlock-litmus tmp)
+      (test-os-media-bridge-pure)
+      (test-web-audio-dsp tmp)
+      (test-games-spatial-demo tmp)
+      (print "ALL CROSS-PILLAR TESTS PASSED")
+      0)))

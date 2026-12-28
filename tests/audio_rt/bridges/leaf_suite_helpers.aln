@@ -1,0 +1,126 @@
+;;; Shared command, mutant and list plumbing for the platform and studio leaf suites.
+
+(module bridges.leaf_suite_helpers
+  (export each all-p map-l fold-l first-p count-p kill-count count-text plant-once plant!
+          first-missing host-target minos cmd-ok cmd-must alien-s-cmd verify-obj-cmd driver-cmd unwrap
+          need! bad in-dir first-tool c-cmd range-l)
+  (import sh :as sh)
+  (import str :as s)
+  (import result :as res)
+
+  ;; Run `f` on every element for its checks, which stop the suite themselves on failure.
+  (def (each a !e) ((f (fn (a) bool !e)) (xs (list a))) -> bool !e
+    (if (null xs) t (progn (f (car xs)) (each f (cdr xs)))))
+
+  ;; True when `f` holds for every element, stopping at the first failure.
+  (def (all-p a !e) ((f (fn (a) bool !e)) (xs (list a))) -> bool !e
+    (or (null xs) (and (f (car xs)) (all-p f (cdr xs)))))
+
+  ;; Map `f` over `xs`.
+  (def (map-l a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (cons (f (car xs)) (map-l f (cdr xs)))))
+
+  ;; Fold `f` over `xs` from the left.
+  (def (fold-l a b !e) ((f (fn (b a) b !e)) (acc b) (xs (list a))) -> b !e
+    (if (null xs) acc (fold-l f (f acc (car xs)) (cdr xs))))
+
+  ;; First element matching `f`, or `none`.
+  (def (first-p a !e) ((f (fn (a) bool !e)) (xs (list a)) (none a)) -> a !e
+    (cond ((null xs) none) ((f (car xs)) (car xs)) (t (first-p f (cdr xs) none))))
+
+  ;; How many elements match `f`.
+  (def (count-p a !e) ((f (fn (a) bool !e)) (xs (list a))) -> i64 !e
+    (fold-l (lambda ((n i64) (x a)) -> i64 (if (f x) (fx+ n 1) n)) 0 xs))
+
+  ;; Count the rows `f` kills, returning -1 when one survives or can't be built.
+  (def (kill-count a !e) ((f (fn (a) bool !e)) (xs (list a))) -> i64 !e
+    (cond ((null xs) 0)
+          ((f (car xs)) (let ((n (kill-count f (cdr xs)))) (if (fx< n 0) -1 (fx+ n 1))))
+          (t -1)))
+
+  ;; Occurrences of `needle` in `text`, counting overlaps, so an anchor can't match twice.
+  (def count-text ((text str) (needle str)) -> i64 (count-from text needle 0 0))
+
+  ;; The tail loop behind `count-text`.
+  (def- count-from ((text str) (needle str) (pos i64) (n i64)) -> i64
+    (let ((i (string-find text needle pos)))
+      (if (fx< i 0) n (count-from text needle (fx+ i 1) (fx+ n 1)))))
+
+  ;; Replace `old` with `new` when it occurs exactly once, else nil.
+  (def plant-once ((src str) (old str) (new str)) -> (? str)
+    (let ((i (string-find src old 0)))
+      (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0)) nil
+        (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
+
+  ;; Plant one fault, failing with `msg` when its anchor doesn't name one place.
+  (def plant! ((msg str) (src str) (old str) (new str)) -> str
+    (or (plant-once src old new) (error msg)))
+
+  ;; First wanted string that `body` doesn't hold between `prefix` and `suffix`, or "".
+  (def first-missing ((body str) (want (list str)) (prefix str) (suffix str)) -> str
+    (first-p (lambda ((x str)) -> bool (not (s/contains body (cat prefix x suffix)))) want ""))
+
+  ;; Alien host target, allowing arm64 macOS when `darwin`, or "" on an unsupported host.
+  (def host-target ((darwin bool)) -> str !exec
+    (let* ((r (sh/exec-cmd (list "uname" "-sm") "")) (h (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (cond ((equal h "Linux x86_64") "x86-64-linux")
+            ((equal h "Linux aarch64") "aarch64-linux")
+            ((and darwin (equal h "Darwin arm64")) "aarch64-apple-darwin") (t ""))))
+
+  ;; Deployment-target flags each Apple target needs.
+  (def minos ((target str)) -> (list str)
+    (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
+          ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0")) (t nil)))
+
+  ;; True when `cmd` succeeds, printing `label` and its output when it doesn't.
+  (def cmd-ok ((label str) (cmd (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat label (at r 1) (at r 2))) nil))))
+
+  ;; Standard output of `cmd`, failing with `label` and its output when it doesn't succeed.
+  (def cmd-must ((label str) (cmd (list str))) -> str !exec
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat label (at r 1) (at r 2))))))
+
+  ;; Typed Alien-S compile, with `flags` before and `tail` after the paths.
+  (def alien-s-cmd ((root str) (flags (list str)) (tgt str) (src str) (obj str) (tail (list str))) -> (list str)
+    (append (list (sh/path-join root "build/alien") "--alien-s") flags
+            (list "--target" tgt "--file" src "--out-obj" obj) tail))
+
+  ;; Independent strict verifier over the MIR and object a leaf compile emitted.
+  (def verify-obj-cmd ((root str) (flags (list str)) (tgt str) (mir str) (obj str) (tail (list str))) -> (list str)
+    (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv") flags
+            (list "--target" tgt "--air-file" mir) (if (equal obj "") nil (list "--obj-file" obj)) tail))
+
+  ;; Hosted Alien driver compile with the caller's flags.
+  (def driver-cmd ((root str) (flags (list str)) (tgt str) (src str) (obj str)) -> (list str)
+    (append (list (sh/path-join root "build/alien")) flags
+            (list "--target" tgt "--file" src "--out-obj" obj)))
+
+  ;; The value of a result, failing with `label` and the error.
+  (def (unwrap a) ((label str) (r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat label e)))))
+
+  ;; Stop the suite with `msg` when `ok` doesn't hold.
+  (def need! ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))
+
+  ;; Report `msg` and answer false, for checks that already built their diagnostic.
+  (def bad ((msg str)) -> bool !io (progn (print-err msg) nil))
+
+  ;; Paths of `names` inside `dir`.
+  (def in-dir ((dir str) (names (list str))) -> (list str)
+    (map-l (lambda ((n str)) -> str (sh/path-join dir n)) names))
+
+  ;; First of `names` on PATH, or nil.
+  (def first-tool ((names (list str))) -> (? str) (!fs-ro !exec)
+    (if (null names) nil (or (sh/which (car names)) (first-tool (cdr names)))))
+
+  ;; Strict C11 compile command, since every shell and header check wants the same warnings.
+  (def c-cmd ((cc str) (flags (list str))) -> (list str)
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror") flags))
+  ;; The integers from 0 up to `n`, for table cases that name only their size.
+  (def range-l ((n i64)) -> (list i64) (range-from 0 n nil))
+
+  ;; The tail loop behind `range-l`.
+  (def- range-from ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (range-from (fx+ i 1) n (cons i acc)))))

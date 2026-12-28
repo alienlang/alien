@@ -6,18 +6,11 @@
 (import audio_rt_host_helpers :only (compile-aa-duplex-leaf find-tool repo-root))
 (import sh :as sh)
 (import str :as s)
+(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd c-cmd plant-once all-p bad))
 
 ;; Captures build failures distinctly from a rejected mutant.
 (def- command-ok ((cmd (list str))) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd cmd "")))
-    (or (fx= (at r 0) 0)
-        (progn (print-err (cat "[FAIL] " (s/join-nonempty cmd " ") "\n" (at r 1) (at r 2))) nil))))
-
-;; Change one specific operation. Missing or repeated needles fail the test setup.
-(def- patch-once ((src str) (old str) (new str)) -> (? str)
-  (let* ((i (string-find src old 0)) (end (fx+ i (len old))))
-    (if (or (fx< i 0) (fx>= (string-find src old end) 0)) nil
-      (cat (sub src 0 i) new (sub src end (len src))))))
+  (cmd-ok (cat "[FAIL] " (s/join-nonempty cmd " ") "\n") cmd))
 
 ;; Each fault is safe to execute and exercises a different legacy behavior.
 (def- mutants () -> (list (list str))
@@ -59,8 +52,7 @@
 ;; The live check that every channel count fits its byte.
 (def- dims-guard () -> str "(u> (bit-or (bit-or cap far) (bit-or spk send)) 255)")
 
-;; Turn one atomic add at a time into a plain load, add and store. Single-thread parity must still
-;; pass, so only a lost update in the race can kill these.
+;; Turn one atomic add at a time into a plain load, add and store, which only a lost race update can catch.
 (def- plain-mutants () -> (list (list str))
   (list
     (list "plain-add-count" "(atomic-xadd-u64! counters off delta :relaxed)"
@@ -76,14 +68,12 @@
     (list "plain-rendered" "(atomic-xadd-u64! stats (offsetof shim_stats frames_rendered) done :relaxed)"
           "(field-put! shim_stats frames_rendered stats 0 (+ (field-get shim_stats frames_rendered stats 0) done))")))
 
-;; Run the linked driver. On a busy host the threads may barely overlap and a plain add can keep every
-;; update, so plain-add mutants get more tries. The live leaf gets one run and must be exact.
+;; Run the linked driver, giving plain-add mutants more tries because busy threads may barely overlap.
 (def- run-tries ((bin str) (tries i64)) -> (vec any) !exec
   (let ((r (sh/exec-cmd (list bin) "")))
     (if (and (fx= (at r 0) 0) (fx> tries 1)) (run-tries bin (fx- tries 1)) r)))
 
-;; Link a baseline or mutant leaf to the same hosted reference driver. Only the driver's explicit
-;; MISMATCH and exit 1 count as a mutation kill, and only after the lines in pre.
+;; Link a leaf to the reference driver, where only its explicit MISMATCH and exit 1 count as a kill.
 (def- check-run ((cc str) (dir str) (obj str) (name str) (pre str)) -> bool (!io !exec)
   (let ((bin (sh/path-join dir "duplex_compare")))
     (and (command-ok (list cc (sh/path-join dir "driver.o") (sh/path-join dir "shim.o")
@@ -95,24 +85,22 @@
                    (and (fx= (at r 0) 1) (s/starts-with out (cat pre "MISMATCH "))))))
         (if ok
           (progn (print (if (equal name "") (s/trim out) (cat "[KILLED] " name " " (s/trim (sub out (len pre) (len out)))))) t)
-          (progn (print-err (cat "[FAIL] duplex parity (" name ") exit " (str (at r 0)) ": " out (at r 2))) nil))))))
+          (bad (cat "[FAIL] duplex parity (" name ") exit " (str (at r 0)) ": " out (at r 2))))))))
 
 ;; Compile each altered source with the same verification as the unmodified leaf.
 (def- check-mutants ((root str) (dir str) (target str) (cc str) (src str) (pre str) (xs (list (list str)))) -> bool (!io !fs !exec)
-  (or (null xs)
-      (let* ((m (car xs)) (name (car m)) (path (sh/path-join dir "mutant.aln")))
-        (if-some (changed (patch-once src (cadr m) (nth 2 m)))
-          (progn
-            (write-file path changed)
-            (if-some (obj (compile-aa-duplex-leaf root dir target path "mutant"))
-              (and (check-run cc dir obj name pre) (check-mutants root dir target cc src pre (cdr xs)))
-              nil))
-          (progn (print-err (cat "[FAIL] nonunique mutation site: " name)) nil)))))
+  (all-p
+    (lambda ((m (list str))) -> bool
+      (let ((path (sh/path-join dir "mutant.aln")))
+        (if-some (changed (plant-once src (cadr m) (nth 2 m)))
+          (progn (write-file path changed)
+                 (if-some (obj (compile-aa-duplex-leaf root dir target path "mutant"))
+                   (check-run cc dir obj (car m) pre) nil))
+          (bad (cat "[FAIL] nonunique mutation site: " (car m)))))) xs))
 
 ;; Audit both Linux targets and execute differential and mutation cases on the host.
 (def- run-in ((root str) (dir str) (host str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien"))
-         (leaf (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln"))
+  (let* ((leaf (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln"))
          (shim (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
          (driver (sh/path-join root "tests/audio_rt/bridges/aaudio_duplex_leaf_driver.aln"))
          (race (sh/path-join root "tests/audio_rt/bridges/aaudio_duplex_count_race.aln"))
@@ -122,12 +110,12 @@
          (src (read-file leaf))
          (plain (if (one-cpu) nil (plain-mutants))))
     (if (and (not (null x64)) (not (null a64)) (not (null obj))
-             (command-ok (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs" "-O2" "--verify-ir"
-                               "--target" host "--file" shim "--out-obj" (sh/path-join dir "shim.o")))
-             (command-ok (list alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                               "--target" host "--file" driver "--out-obj" (sh/path-join dir "driver.o")))
-             (command-ok (list alien "-O2" "--lib" "--lib-prefix" "aar_" "--strict-types" "--verify-ir" "--caps" "ffi"
-                               "--target" host "--file" race "--out-obj" (sh/path-join dir "race.o")))
+             (command-ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "--emit-leaf-sigs" "-O2" "--verify-ir")
+                                      host shim (sh/path-join dir "shim.o") nil))
+             (command-ok (driver-cmd root (list "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io")
+                                     host driver (sh/path-join dir "driver.o")))
+             (command-ok (driver-cmd root (list "-O2" "--lib" "--lib-prefix" "aar_" "--strict-types" "--verify-ir" "--caps" "ffi")
+                                     host race (sh/path-join dir "race.o")))
              (check-layout root dir host cc leaf)
              (check-run cc dir obj "" "")
              (check-mutants root dir host cc src "" (mutants))
@@ -189,11 +177,10 @@
 ;; Emit the layouts as C types beside the shipped header and compile the assertions.
 (def- check-layout ((root str) (dir str) (host str) (cc str) (leaf str)) -> bool (!io !fs !exec)
   (write-file (sh/path-join dir "layout.c") (layout-source))
-  (and (command-ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--emit-struct-defs" "--target" host
-                         "--file" leaf "--out-obj" (sh/path-join dir "layout.o")
-                         "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h")))
-       (command-ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" (sh/path-join root "ext/audio_rt")
-                         "-I" dir (sh/path-join dir "layout.c")))
+  (and (command-ok (alien-s-cmd root (list "--hidden" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
+                                (list "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h"))))
+       (command-ok (c-cmd cc (list "-fsyntax-only" "-I" (sh/path-join root "ext/audio_rt") "-I" dir
+                                   (sh/path-join dir "layout.c"))))
        (progn (print "[OK] duplex leaf layouts match the C structs") t)))
 
 ;; One CPU cannot overlap the two threads, so plain adds may keep every update there.
@@ -204,11 +191,7 @@
 
 ;; The compiled reference executes on a supported Linux host with a C linker.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((platform (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
-         (target (cond ((equal platform "Linux x86_64") "x86-64-linux")
-                       ((equal platform "Linux aarch64") "aarch64-linux")
-                       (t "")))
-         (cc (find-tool "cc")))
+  (let ((target (host-target nil)) (cc (find-tool "cc")))
     (if (or (equal target "") (null cc))
       (progn (print "[SKIP] aaudio_duplex_leaf_s_test: needs x86-64/AArch64 Linux and cc") 0)
       (sh/with-temp-dir "aaudio-duplex" (lambda ((dir str)) -> i64 (run-in (repo-root) dir target cc))))))

@@ -7,16 +7,14 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (repo-root))
+(import bridges.leaf_suite_helpers :only (cmd-must alien-s-cmd c-cmd plant! kill-count need!))
 
 ;; Stop the suite with a useful message when a check fails.
-(def- need ((ok bool) (msg str)) -> i64
-  (if ok 0 (error (cat "os_media_gate_leaf_s_test: " msg))))
+(def- need ((ok bool) (msg str)) -> i64 (need! ok (cat "os_media_gate_leaf_s_test: " msg)))
 
 ;; Run a command that must succeed, keeping its output around for the failure message.
 (def- must ((label str) (cmd (list str))) -> str !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0) (at r 1)
-      (error (cat "os_media_gate_leaf_s_test: " label " failed:\n" (at r 1) (at r 2))))))
+  (cmd-must (cat "os_media_gate_leaf_s_test: " label " failed:\n") cmd))
 
 ;; The seven leaves a gate step may call, which is the whole --verify-ir trust boundary.
 (def- allow-list () -> str
@@ -25,24 +23,18 @@
        "adsp_os_media_permit_read_valid:5:gpr"))
 
 ;; Compile one leaf module with IR verification, which runs the strict unprivileged verifier inside.
-(def- compile-leaf ((alien str) (tgt str) (src str) (obj str) (extra (list str))) -> i64 !exec
-  (let ((_ (must (cat "compile " src " for " tgt)
-                 (append (list alien "--target" tgt "-O2" "--verify-ir") (append extra (list "--file" src "--out-obj" obj))))))
-    0))
+(def- compile-leaf ((root str) (tgt str) (src str) (obj str) (extra (list str))) -> str !exec
+  (must (cat "compile " src " for " tgt) (alien-s-cmd root (append (list "-O2" "--verify-ir") extra) tgt src obj nil)))
 
 ;; Compile the state, block, and gate modules for one target and return the gate object path.
-;; The header lands beside the objects, where the C wrapper picks it up.
 (def- compile-target ((root str) (tmp str) (tgt str) (tag str)) -> str !exec
-  (let* ((alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
-         (leaf-o (cat tmp "/gate_leaf_" tag ".o"))
-         (_1 (compile-leaf alien tgt src
-                           (cat tmp "/state_" tag ".o") (list "--alien-s" "--quoted-def" "media-state" "--emit-leaf-sigs")))
-         (_2 (compile-leaf alien tgt src
-                           (cat tmp "/gate_s_" tag ".o") (list "--alien-s" "--quoted-def" "media-blocks" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs")))
-         (_3 (compile-leaf alien tgt src leaf-o
-                           (list "--alien-s" "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)
-                                 "--emit-header" (cat tmp "/adsp_os_media_gate_leaf_s.h")))))
+  (let ((src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln")) (leaf-o (cat tmp "/gate_leaf_" tag ".o")))
+    (compile-leaf root tgt src (cat tmp "/state_" tag ".o") (list "--quoted-def" "media-state" "--emit-leaf-sigs"))
+    (compile-leaf root tgt src (cat tmp "/gate_s_" tag ".o")
+                  (list "--quoted-def" "media-blocks" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs"))
+    (compile-leaf root tgt src leaf-o
+                  (list "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)
+                        "--emit-header" (cat tmp "/adsp_os_media_gate_leaf_s.h")))
     leaf-o))
 
 ;; The host harness: an independent model, explicit boundary cases, and seeded operation sequences.
@@ -263,16 +255,10 @@
 ;; Link the harness against one gate object and run it, returning the exit code and combined output.
 (def- run-harness ((cc str) (root str) (tmp str) (leaf-o str) (bin str)) -> (vec any) !exec
   (let* ((_ (must "link harness"
-                  (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                        "-I" (sh/path-join root "ext/audio_rt/native") (cat tmp "/harness.c")
-                        (cat tmp "/gate.o") leaf-o (cat tmp "/gate_s_x64.o") (cat tmp "/state_x64.o") "-o" bin)))
+                  (c-cmd cc (list "-O2" "-I" (sh/path-join root "ext/audio_rt/native") (cat tmp "/harness.c")
+                                  (cat tmp "/gate.o") leaf-o (cat tmp "/gate_s_x64.o") (cat tmp "/state_x64.o") "-o" bin))))
          (r (sh/exec-cmd (list bin) "")))
     (vec (at r 0) (cat (at r 1) (at r 2)))))
-
-;; Count non-overlapping occurrences, so a mutant can't drift onto a second matching site.
-(def- count-of ((text str) (needle str) (pos i64)) -> i64
-  (let ((i (string-find text needle pos)))
-    (if (fx< i 0) 0 (fx+ 1 (count-of text needle (fx+ i (len needle)))))))
 
 ;; Planted semantic faults, one for each authorization, cap, mute, and callback decision.
 (def- mutants () -> (list (vec str))
@@ -291,30 +277,25 @@
          "(call-leaf adsp_s_omg_u32_op out_send far_end n 0)")))
 
 ;; Compile each mutant with IR verification and require the parity harness to reject it.
-;; Verification alone can't catch these faults, which is exactly why the harness has to.
-(def- run-mutants ((cc str) (root str) (tmp str) (src str) (xs (list (vec str))) (killed i64)) -> i64 (!io !fs !exec)
-  (if (null xs)
-    killed
-    (let* ((m (car xs))
-           (_0 (need (fx= (count-of src (at m 1) 0) 1) (cat "mutant site drifted: " (at m 0))))
-           (mpath (cat tmp "/mutant.aln"))
-           (_1 (write-file mpath (s/replace-all src (at m 1) (at m 2))))
-           (_2 (compile-leaf (sh/path-join root "build/alien") "x86-64-linux" mpath (cat tmp "/mutant.o")
-                             (list "--alien-s" "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list))))
-           (r (run-harness cc root tmp (cat tmp "/mutant.o") (cat tmp "/mutant_bin")))
-           (_3 (need (not (fx= (at r 0) 0)) (cat "mutant survived: " (at m 0) "\n" (at r 1)))))
-      (progn (print (cat "  [OK] mutant killed: " (at m 0)))
-             (run-mutants cc root tmp src (cdr xs) (fx+ killed 1))))))
+(def- run-mutants ((cc str) (root str) (tmp str) (src str)) -> i64 (!io !fs !exec)
+  (kill-count
+    (lambda ((m (vec str))) -> bool
+      (let ((mpath (cat tmp "/mutant.aln")))
+        (write-file mpath (plant! (cat "os_media_gate_leaf_s_test: mutant site drifted: " (at m 0)) src (at m 1) (at m 2)))
+        (compile-leaf root "x86-64-linux" mpath (cat tmp "/mutant.o")
+                      (list "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)))
+        (let ((r (run-harness cc root tmp (cat tmp "/mutant.o") (cat tmp "/mutant_bin"))))
+          (need (not (fx= (at r 0) 0)) (cat "mutant survived: " (at m 0) "\n" (at r 1)))
+          (print (cat "  [OK] mutant killed: " (at m 0)))
+          t))) (mutants)))
 
-;; Compile the C wrapper for AArch64 and link it with the three leaf objects when a cross compiler exists.
-;; The link is what enforces the leaf signatures, so verifying the leaves alone wouldn't be enough.
+;; Link the AArch64 C wrapper with the leaves, since the link enforces their signatures.
 (def- check-a64-link ((root str) (tmp str)) -> i64 (!io !exec)
   (if-some (cc (sh/which "aarch64-linux-gnu-gcc"))
     (let* ((_1 (must "compile AArch64 C wrapper"
-                     (list cc "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                           "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
-                           "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
-                           "-o" (cat tmp "/gate_a64.o"))))
+                     (c-cmd cc (list "-ffreestanding" "-O2" "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
+                                     "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
+                                     "-o" (cat tmp "/gate_a64.o")))))
            (_2 (must "link AArch64 gate"
                      (list cc "-r" "-nostdlib" (cat tmp "/gate_a64.o") (cat tmp "/gate_leaf_a64.o")
                            (cat tmp "/gate_s_a64.o") (cat tmp "/state_a64.o") "-o" (cat tmp "/gate_all_a64.o")))))
@@ -339,15 +320,14 @@
           (progn (print "[SKIP] os_media_gate_leaf_s_test parity and mutants: cc not found") 0)
           (let* ((_h (write-file (cat tmp "/harness.c") (harness-c)))
                  (_g (must "compile C wrapper"
-                           (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                 "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
-                                 "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
-                                 "-o" (cat tmp "/gate.o"))))
+                           (c-cmd cc (list "-O2" "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
+                                           "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
+                                           "-o" (cat tmp "/gate.o")))))
                  (r (run-harness cc root tmp leaf-o (cat tmp "/harness")))
                  (_p (need (and (fx= (at r 0) 0) (s/contains (at r 1) "GATE_PARITY_OK"))
                            (cat "parity failed:\n" (at r 1))))
                  (src (read-file (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln")))
-                 (killed (run-mutants cc root tmp src (mutants) 0)))
+                 (killed (run-mutants cc root tmp src)))
             (print (cat "  [OK] " (s/trim (at r 1))))
             (print (cat "[PASS] os_media_gate_leaf_s_test (parity, " (str killed) " mutants killed, both targets verified)"))
             0))))))
