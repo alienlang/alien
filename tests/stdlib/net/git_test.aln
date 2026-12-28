@@ -1356,6 +1356,366 @@
       (check (equal (err (finish-index 3 1 (make-idx-entry 3 16384 o1 0 nil t t nil "d/") "")) "git: sparse index is not supported")
              "sparse directory entry rejected"))))
 
+;; Loader over a plain object map for the generic tree walkers.
+(def- map-load ((m (map str obj/GitObject)) (oid str)) -> (res/Result (pair obj/GitObject (map str obj/GitObject)) str)
+  (let ((o (get m oid))) (if (null o) (res/Err "git: no such object") (res/Ok (cons o m)))))
+
+;; Store tree payload d under key oid.
+(def- put-tree ((m (map str obj/GitObject)) (oid str) (d str)) -> (map str obj/GitObject)
+  (put m oid (obj/make-gitobject (obj/GitTree) oid (len d) d)))
+
+;; Render one change, naming both modes and both OIDs.
+(def- change-line ((st str) (path str) (m1 i64) (m2 i64) (o1 str) (o2 str)) -> str
+  (cat st " " path " " (str m1) " " (str m2) " " (obj/oid-to-hex o1) " " (obj/oid-to-hex o2) "\n"))
+
+;; Render the result of diff-trees-with.
+(def- diff-text ((ds (list rev/GitTreeDiffEntry)) (acc str)) -> str
+  (if (null ds)
+    acc
+    (let ((d (car ds)))
+      (diff-text (cdr ds)
+                 (cat acc (change-line (str (rev/gittreediffentry-status d)) (rev/gittreediffentry-path d)
+                                       (rev/gittreediffentry-old-mode d) (rev/gittreediffentry-new-mode d)
+                                       (rev/gittreediffentry-old-oid d) (rev/gittreediffentry-new-oid d)))))))
+
+;; Reference diff of two parsed trees without subtrees: the plain list merge that the in-place walker must reproduce.
+(def- ref-diff ((as (list obj/GitTreeEntry)) (bs (list obj/GitTreeEntry)) (pfx str) (acc str)) -> str
+  (if (and (null as) (null bs))
+    acc
+    (let ((c (cond ((null as) 1)
+                   ((null bs) -1)
+                   (t (rev/git-tree-name-cmp (obj/gittreeentry-name (car as)) (obj/gittreeentry-mode (car as))
+                                             (obj/gittreeentry-name (car bs)) (obj/gittreeentry-mode (car bs)))))))
+      (cond
+        ((fx< c 0)
+         (let ((e (car as)))
+           (ref-diff (cdr as) bs pfx
+                     (cat acc (change-line "deleted" (cat pfx (obj/gittreeentry-name e)) (obj/gittreeentry-mode e) 0
+                                           (obj/gittreeentry-oid e) "")))))
+        ((fx> c 0)
+         (let ((e (car bs)))
+           (ref-diff as (cdr bs) pfx
+                     (cat acc (change-line "added" (cat pfx (obj/gittreeentry-name e)) 0 (obj/gittreeentry-mode e) ""
+                                           (obj/gittreeentry-oid e))))))
+        (t
+         (let ((a (car as)) (b (car bs)))
+           (ref-diff (cdr as) (cdr bs) pfx
+                     (if (and (fx= (obj/gittreeentry-mode a) (obj/gittreeentry-mode b))
+                              (equal (obj/gittreeentry-oid a) (obj/gittreeentry-oid b)))
+                       acc
+                       (cat acc (change-line "modified" (cat pfx (obj/gittreeentry-name a)) (obj/gittreeentry-mode a)
+                                             (obj/gittreeentry-mode b) (obj/gittreeentry-oid a) (obj/gittreeentry-oid b)))))))))))
+
+;; Diff payloads da and db at the root and below one directory, and require both to match ref-diff, or to fail with the
+;; error parse-tree gives for the first bad payload.
+(def- diff-matches? ((da str) (db str)) -> bool
+  (let* ((sub-of (lambda ((oid str)) -> str (make-tree-entry-bytes "40000" "sub" oid)))
+         (m0 (put-tree (put-tree (map) "aaaaaaaaaaaaaaaaaaaa" da) "bbbbbbbbbbbbbbbbbbbb" db))
+         (m (put-tree (put-tree m0 "AAAAAAAAAAAAAAAAAAAA" (funcall sub-of "aaaaaaaaaaaaaaaaaaaa"))
+                      "BBBBBBBBBBBBBBBBBBBB" (funcall sub-of "bbbbbbbbbbbbbbbbbbbb")))
+         (want (lambda ((pfx str)) -> str
+                 (match (g/parse-tree da)
+                   ((res/Err e) e)
+                   ((res/Ok as) (match (g/parse-tree db) ((res/Err e) e) ((res/Ok bs) (ref-diff as bs pfx "")))))))
+         (got (lambda ((x str) (y str)) -> str
+                (match (rev/diff-trees-with m x y (g/default-limits) map-load)
+                  ((res/Err e) e)
+                  ((res/Ok p) (diff-text (car p) ""))))))
+    (and (equal (funcall got "aaaaaaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbbbbbb") (funcall want ""))
+         (equal (funcall got "AAAAAAAAAAAAAAAAAAAA" "BBBBBBBBBBBBBBBBBBBB") (funcall want "sub/")))))
+
+;; Entry i of the 14-entry sweep tree: every common mode, names of 1 to 30 bytes and OIDs that contain NUL bytes.
+(def- sweep-entry ((i i64)) -> str
+  (make-tree-entry-bytes (case (mod i 7) (0 "100755") (1 "120000") (2 "160000") (3 "100664") (t "100644"))
+                         (sub "abcdefghijklmnopqrstuvwxyz0123" (fxshr i 1) (fx+ (fx+ (fxshr i 1) 1) (fx* i 2)))
+                         (cat (bytes-byte 0) (sub "0123456789abcdefghi" 0 (fx- 18 i)) (repeat-str (bytes-byte 0) (fx+ i 1) (strbuf-new 20)))))
+
+;; Concatenate sweep entries [i..n), with entry k replaced by r.
+(def- sweep-tree ((i i64) (n i64) (k i64) (r str) (acc str)) -> str
+  (if (fx>= i n) acc (sweep-tree (fx+ i 1) n k r (cat acc (if (fx= i k) r (sweep-entry i))))))
+
+;; Replace the mode of tree entry e.
+(def- with-mode ((e str) (mode str)) -> str
+  (cat mode (sub e (bytes-find-byte-in e 0 (len e) 32) (len e))))
+
+;; Change entry k of an n-entry tree in each way that can matter, in both diff directions.
+(def- sweep-diffs ((n i64) (k i64)) -> bool
+  (if (fx>= k n)
+    t
+    (let* ((e (sweep-entry k))
+           (z (len e))
+           (base (sweep-tree 0 n -1 "" ""))
+           (both (lambda ((r str) (label str)) -> bool
+                   (let ((other (sweep-tree 0 n k r "")))
+                     (check (and (diff-matches? base other) (diff-matches? other base)) (cat label " " (str n) "/" (str k)))))))
+      (and
+        (funcall both e "tree diff same")
+        (funcall both "" "tree diff removed")
+        (funcall both (cat (sub e 0 (fx- z 20)) "X" (sub e (fx- z 19) z)) "tree diff first OID byte")
+        (funcall both (cat (sub e 0 (fx- z 1)) "X") "tree diff last OID byte")
+        (funcall both (cat (sub e 0 (fx- z 21)) "~" (sub e (fx- z 21) z)) "tree diff longer name")
+        (funcall both (with-mode e "100644") "tree diff mode 100644")
+        (funcall both (with-mode e "100600") "tree diff legacy mode")
+        (funcall both (with-mode e "0100755") "tree diff zero-padded mode")
+        (funcall both (cat e (make-tree-entry-bytes "100644" "zz" "zzzzzzzzzzzzzzzzzzzz")) "tree diff inserted")
+        (funcall both (sub e 0 (fx- z 1)) "tree diff short OID")
+        (sweep-diffs n (fx+ k 1))))))
+
+;; True iff the recursive listing xs has exactly the entries es of its root tree.
+(def- same-entries? ((xs (list rev/GitTreePathEntry)) (es (list obj/GitTreeEntry))) -> bool
+  (if (or (null xs) (null es))
+    (and (null xs) (null es))
+    (let ((x (car xs)) (e (car es)))
+      (and (fx= (rev/gittreepathentry-mode x) (obj/gittreeentry-mode e))
+           (equal (rev/gittreepathentry-mode-str x) (obj/gittreeentry-mode-str e))
+           (obj/obj-type-eq? (rev/gittreepathentry-kind x) (obj/tree-entry-type (obj/gittreeentry-mode e)))
+           (equal (rev/gittreepathentry-path x) (obj/gittreeentry-name e))
+           (equal (rev/gittreepathentry-oid x) (obj/gittreeentry-oid e))
+           (same-entries? (cdr xs) (cdr es))))))
+
+;; List payload d recursively and require parse-tree's entries, or its exact error; also as the second side of a diff.
+(def- walk-agrees? ((d str)) -> bool
+  (let* ((m (put-tree (put-tree (map) "aaaaaaaaaaaaaaaaaaaa" d) "bbbbbbbbbbbbbbbbbbbb" ""))
+         (ls (rev/ls-tree-recursive-with m "aaaaaaaaaaaaaaaaaaaa" (g/default-limits) map-load))
+         (df (rev/diff-trees-with m "bbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaa" (g/default-limits) map-load)))
+    (match (g/parse-tree d)
+      ((res/Err want)
+       (and (match ls ((res/Err e) (equal e want)) ((res/Ok _) nil)) (match df ((res/Err e) (equal e want)) ((res/Ok _) nil))))
+      ((res/Ok es)
+       (and (match ls ((res/Err _) nil) ((res/Ok p) (same-entries? (car p) es)))
+            (match df ((res/Err _) nil) ((res/Ok p) (fx= (length (car p)) (length es)))))))))
+
+;; Check a tree with an entry that starts with each of heads ("<mode> <name>") between valid ones.
+(def- walk-heads ((heads (list str)) (rest str)) -> bool
+  (or (null heads)
+      (and (check (walk-agrees? (cat rest (car heads) (bytes-byte 0) "0123456789abcdefghij" rest)) (cat "tree walk entry " (car heads)))
+           (walk-heads (cdr heads) rest))))
+
+;; Truncate d at every length in [k..n].
+(def- walk-prefixes ((d str) (k i64)) -> bool
+  (or (fx> k (len d))
+      (and (check (walk-agrees? (sub d 0 k)) (cat "tree walk truncated at " (str k))) (walk-prefixes d (fx+ k 1)))))
+
+;; Outcomes of listing and of diffing (against an empty tree and against another leaf) a chain of n nested trees.
+(def- deep-walks ((n i64)) -> str
+  (let* ((o (g/git-hash-object (obj/GitBlob) "x"))
+         (x (build-nested-tree-chain 1 n o (put-tree (map) "bbbbbbbbbbbbbbbbbbbb" "")))
+         (y (build-nested-tree-chain 1 n (g/git-hash-object (obj/GitBlob) "y") (cdr x)))
+         (diff (lambda ((a str)) -> str
+                 (match (rev/diff-trees-with (cdr y) a (car y) (g/default-limits) map-load)
+                   ((res/Err e) e) ((res/Ok p) (str (length (car p))))))))
+    (cat (match (rev/ls-tree-recursive-with (cdr x) (car x) (g/default-limits) map-load)
+           ((res/Err e) e) ((res/Ok p) (str (length (car p)))))
+         "/" (funcall diff "bbbbbbbbbbbbbbbbbbbb") "/" (funcall diff (car x)))))
+
+;; Check that each non-tree mode sorts before foo- and foo., while foo/ sorts after both and before foo0.
+(def- check-tree-type-conflict ((mode str) (bits i64)) -> bool
+  (let* ((old "aaaaaaaaaaaaaaaaaaaa")
+         (new "bbbbbbbbbbbbbbbbbbbb")
+         (subtree "cccccccccccccccccccc")
+         (before (cat (make-tree-entry-bytes mode "foo" new)
+                      (make-tree-entry-bytes "100644" "foo-!" old)
+                      (make-tree-entry-bytes "100644" "foo.!" old)
+                      (make-tree-entry-bytes "100644" "foo0" old)))
+         (after (cat (make-tree-entry-bytes "100644" "foo-" new)
+                     (make-tree-entry-bytes "100644" "foo." new)
+                     (make-tree-entry-bytes "40000" "foo" subtree)
+                     (make-tree-entry-bytes "100644" "foo0" new)))
+         (m (put-tree
+              (put-tree (put-tree (map) subtree (make-tree-entry-bytes "100644" "leaf" old))
+                        old before)
+              new after))
+         (got (lambda ((from str) (to str)) -> str
+                (match (rev/diff-trees-with m from to (g/default-limits) map-load)
+                  ((res/Err e) e)
+                  ((res/Ok p) (diff-text (car p) ""))))))
+    (and
+      (check (equal (funcall got old new)
+                    (cat (change-line "deleted" "foo" bits 0 new "")
+                         (change-line "added" "foo-" 0 33188 "" new)
+                         (change-line "deleted" "foo-!" 33188 0 old "")
+                         (change-line "added" "foo." 0 33188 "" new)
+                         (change-line "deleted" "foo.!" 33188 0 old "")
+                         (change-line "added" "foo/leaf" 0 33188 "" old)
+                         (change-line "modified" "foo0" 33188 33188 old new)))
+             (cat "tree diff orders " mode " to directory among foo-, foo., and foo0"))
+      (check (equal (funcall got new old)
+                    (cat (change-line "added" "foo" 0 bits "" new)
+                         (change-line "deleted" "foo-" 33188 0 new "")
+                         (change-line "added" "foo-!" 0 33188 "" old)
+                         (change-line "deleted" "foo." 33188 0 new "")
+                         (change-line "added" "foo.!" 0 33188 "" old)
+                         (change-line "deleted" "foo/leaf" 33188 0 old "")
+                         (change-line "modified" "foo0" 33188 33188 new old)))
+             (cat "tree diff orders directory to " mode " among foo-, foo., and foo0")))))
+
+;; Builds 20-byte OID string from tag prefix and decimal index padded to fixed width.
+(def- pad-oid ((pfx str) (k i64)) -> str
+  (let ((s (str k)))
+    (cat pfx (sub "00000000000000000000" 0 (fx- 20 (fx+ (len pfx) (len s)))) s)))
+
+;; Builds 1,024 empty-subtree entries into a single root tree so the 1,024-entry tree cache fills before visiting x/y.
+(def- mk-cache-fill-root ((pfx str) (i i64) (acc !strbuf)) -> str
+  (if (fx>= i 1024)
+    (strbuf-to-str acc)
+    (let* ((nm (cat "d" (sub "0000" 0 (fx- 4 (len (str i)))) (str i)))
+           (oid (pad-oid pfx i)))
+      (mk-cache-fill-root pfx (fx+ i 1) (strbuf-push-str! acc (make-tree-entry-bytes "40000" nm oid))))))
+
+;; Exercises a loader that returns different content on a second load after the 1,024-entry tree cache fills:
+;; uncached pairs must NOT be memoized/replayed, so x gets "x/old" and y gets "y/new" (matches base).
+(def- test-uncached-memo-loader () -> bool
+  (let* ((root-a "rrrrrrrrrrrrrrrrrrr1") (root-b "rrrrrrrrrrrrrrrrrrr2")
+         (sub-a "sssssssssssssssssss1") (sub-b "sssssssssssssssssss2")
+         (blob1 "11111111111111111111") (blob2 "22222222222222222222")
+         (fill-a (mk-cache-fill-root "a" 0 (strbuf-new 32768)))
+         (ra (cat fill-a (make-tree-entry-bytes "40000" "x" sub-a) (make-tree-entry-bytes "40000" "y" sub-a)))
+         (rb (cat (make-tree-entry-bytes "40000" "x" sub-b) (make-tree-entry-bytes "40000" "y" sub-b)))
+         (t-old-a (make-tree-entry-bytes "100644" "old" blob1))
+         (t-old-b (make-tree-entry-bytes "100644" "old" blob2))
+         (t-new-a (make-tree-entry-bytes "100644" "new" blob1))
+         (t-new-b (make-tree-entry-bytes "100644" "new" blob2))
+         (loader (lambda ((st (map str i64)) (oid str)) -> (res/Result (pair obj/GitObject (map str i64)) str)
+                   (let ((seen (if (has st oid) (get st oid) 0)))
+                     (cond
+                       ((equal oid root-a) (res/Ok (cons (obj/make-gitobject (obj/GitTree) root-a (len ra) ra) st)))
+                       ((equal oid root-b) (res/Ok (cons (obj/make-gitobject (obj/GitTree) root-b (len rb) rb) st)))
+                       ((equal oid sub-a)
+                        (let ((d (if (fx= seen 0) t-old-a t-new-a)))
+                          (res/Ok (cons (obj/make-gitobject (obj/GitTree) sub-a (len d) d) (put st oid (fx+ seen 1))))))
+                       ((equal oid sub-b)
+                        (let ((d (if (fx= seen 0) t-old-b t-new-b)))
+                          (res/Ok (cons (obj/make-gitobject (obj/GitTree) sub-b (len d) d) (put st oid (fx+ seen 1))))))
+                       (t (res/Ok (cons (obj/make-gitobject (obj/GitTree) oid 0 "") st)))))))
+         (got (match (rev/diff-trees-with (map) root-a root-b (obj/limits-with-max-tree-entries (g/default-limits) 10000) loader)
+                ((res/Err e) e)
+                ((res/Ok p)
+                 (let ((ds (car p)))
+                   (if (fx= (len ds) 2)
+                     (cat (rev/gittreediffentry-path (car ds)) " " (rev/gittreediffentry-path (car (cdr ds))))
+                     ""))))))
+    (check (equal got "x/old y/new") "uncached subtree pair does not replay stale memo after tree cache fills")))
+
+;; Exercise repeated subtree pairs across different prefixes, including the entry budget fallback.
+(def- test-shared-diff () -> bool
+  (let* ((a "aaaaaaaaaaaaaaaaaaaa") (b "bbbbbbbbbbbbbbbbbbbb")
+         (x "xxxxxxxxxxxxxxxxxxxx") (y "yyyyyyyyyyyyyyyyyyyy")
+         (w "wwwwwwwwwwwwwwwwwwww") (z "zzzzzzzzzzzzzzzzzzzz")
+         (m (put-tree (put-tree (map) x (make-tree-entry-bytes "100644" "file" a))
+                      y (make-tree-entry-bytes "100644" "file" b)))
+         (m1 (put-tree (put-tree m w (make-tree-entry-bytes "40000" "nested" x))
+                       z (make-tree-entry-bytes "40000" "nested" y)))
+         (m2 (put-tree (put-tree m1 a (cat (make-tree-entry-bytes "40000" "a" x)
+                                          (make-tree-entry-bytes "40000" "b" w)
+                                          (make-tree-entry-bytes "40000" "c" w)))
+                       b (cat (make-tree-entry-bytes "40000" "a" y)
+                              (make-tree-entry-bytes "40000" "b" z)
+                              (make-tree-entry-bytes "40000" "c" z))))
+         (paths (lambda ((limit i64)) -> str
+                  (match (rev/diff-trees-with m2 a b (obj/limits-with-max-tree-entries (g/default-limits) limit) map-load)
+                    ((res/Err e) e)
+                    ((res/Ok p)
+                     (let ((ds (car p)))
+                       (if (fx= (len ds) 3)
+                         (cat (rev/gittreediffentry-path (car ds)) " "
+                              (rev/gittreediffentry-path (car (cdr ds))) " "
+                              (rev/gittreediffentry-path (car (cdr (cdr ds)))))
+                         "")))))))
+    (and
+      (check (equal (funcall paths 9) "a/file b/nested/file c/nested/file") "shared diff reuses paths in order")
+      (check (equal (funcall paths 8) "a/file b/nested/file c/nested/file") "shared diff fits exact entry budget")
+      (check (equal (funcall paths 7) "git: tree diff exceeds max-tree-entries") "shared diff charges each visit")
+      (test-uncached-memo-loader))))
+
+;; Check the tree walkers against parse-tree and a list-based reference.
+(def- test-in-place-tree-walks () -> bool
+  (let* ((o "0123456789abcdefghij")
+         (five (sweep-tree 0 5 -1 "" ""))
+         (m (put-tree (put-tree (map) "aaaaaaaaaaaaaaaaaaaa" five) "bbbbbbbbbbbbbbbbbbbb" ""))
+         (at-most (lambda ((n i64)) -> str
+                    (let ((lim (obj/limits-with-max-tree-entries (g/default-limits) n)))
+                      (cat (match (rev/ls-tree-recursive-with m "aaaaaaaaaaaaaaaaaaaa" lim map-load)
+                             ((res/Err e) e) ((res/Ok p) (str (length (car p)))))
+                           "/"
+                           (match (rev/diff-trees-with m "bbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaa" lim map-load)
+                             ((res/Err e) e) ((res/Ok p) (str (length (car p))))))))))
+    (and
+      (sweep-diffs 1 0)
+      (sweep-diffs 2 0)
+      (sweep-diffs 14 0)
+      (check-tree-type-conflict "100644" 33188)
+      (check-tree-type-conflict "120000" 40960)
+      (check-tree-type-conflict "160000" 57344)
+      (walk-prefixes (sweep-tree 0 4 -1 "" "") 0)
+      (walk-heads (list "100644 a" "7 a" "0 a" " a" "100644 " "100644" "10064x a" "12345678 a" "1234567 a" "100644 ." "100644 .."
+                        "100644 ..." "100644 .a" "100644 a/b" "100644 /" "100644  " "100648 a" "100775 abcdefgh/" "160000 abcdefg"
+                        "100000 a" "110000 a" "170000 a" "180000 a" "1/0000 a" "020000 a" "220000 a" "x20000 a" "12000 a" "1200000 a")
+                  five)
+      (check (diff-matches? (cat (make-tree-entry-bytes "100644" "a" o) (make-tree-entry-bytes "100644" "a.c" o))
+                            (make-tree-entry-bytes "100644" "a.c" o))
+             "tree diff shared name prefix")
+      (check (equal (deep-walks 256) "1/1/1") "tree walks 256 levels deep")
+      (check (equal (deep-walks 257) "1/git: tree diff recursion depth exceeded/git: tree diff recursion depth exceeded")
+             "tree walks 257 levels deep")
+      (check (equal (sub (deep-walks 258) 0 34) "git: tree recursion depth exceeded") "tree listing 258 levels deep")
+      (check (equal (funcall at-most 5) "5/5") "tree walk entry limit met")
+      (check (equal (funcall at-most 4) "git: tree exceeds max-tree-entries/git: tree exceeds max-tree-entries")
+             "tree walk entry limit exceeded"))))
+
+;; Check what the pack cache reports after cold, warm and evicting reads of a two-entry delta pack.
+(def- test-pack-cache-accounting () -> bool
+  (let* ((base "0123456789")
+         (d (make-delta 10 11 (cat (delta-copy-op 0 10) (delta-ins-op "X"))))
+         (e0 (cat (encode-pack-hdr 3 10) (zlib/zlib-compress base)))
+         (off1 (fx+ 12 (len e0)))
+         (raw (finish-pack 2 (cat e0 (encode-pack-hdr 6 (len d)) (encode-ofs-delta (len e0)) (zlib/zlib-compress d))))
+         (lim (g/default-limits))
+         (rd (lambda ((off i64) (l obj/GitLimits) (c pk/GitPackCache)) -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+               (pk/pack-read-at-with raw 3 off nil l c 0
+                                     (lambda ((s i64) (o str) (n i64) (ao (map i64 bool)) (ai (map str bool)) (cc pk/GitPackCache))
+                                       -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str) (res/Err "git: no ref")))))
+         (show (lambda ((r (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str))) -> str
+                 (match r
+                   ((res/Err e) e)
+                   ((res/Ok v) (cat (obj/gitobject-data (at v 0)) " " (str (pk/pack-cache-count (at v 2))) " "
+                                    (str (pk/pack-cache-chain-bytes (at v 2))))))))
+         (cold (funcall rd off1 lim (pk/pack-cache-new 8 100)))
+         (warm (match cold ((res/Ok v) (at v 2)) ((res/Err e) (error e))))
+         (base-only (funcall rd 12 lim (pk/pack-cache-new 8 100)))
+         (warm-base (match base-only ((res/Ok v) (at v 2)) ((res/Err e) (error e))))
+         (spent (str (fx+ 10 (len d)))))
+    (and
+      (check (equal (funcall show cold) (cat "0123456789X 2 " spent)) "pack cache cold read")
+      (check (equal (funcall show base-only) "0123456789 1 10") "pack cache warms only the base")
+      (check (equal (funcall show (funcall rd off1 lim warm-base)) (cat "0123456789X 2 " spent))
+             "pack cache cold delta over warm base")
+      (check (equal (funcall show (funcall rd off1 (obj/limits-with-max-decompressed-bytes lim (fx+ 9 (len d))) warm-base))
+                    "git: delta chain exceeds max-decompressed-bytes")
+             "pack cache cold delta counts the warm base against the byte limit")
+      (check (equal (funcall show (funcall rd off1 lim warm)) (cat "0123456789X 2 " spent)) "pack cache warm read")
+      (check (equal (funcall show (funcall rd 12 lim warm)) "0123456789 2 10") "pack cache warm base")
+      (check (equal (funcall show (funcall rd off1 lim (pk/pack-cache-new 1 100))) (cat "0123456789X 1 " spent)) "pack cache evicts by count")
+      (check (equal (funcall show (funcall rd off1 lim (pk/pack-cache-new 8 20))) (cat "0123456789X 1 " spent)) "pack cache evicts by bytes")
+      (check (match (funcall rd off1 lim (pk/pack-cache-new 8 20))
+               ((res/Err _) nil)
+               ((res/Ok v)
+                (let ((c (pk/pack-cache-put (at v 2) 0 (obj/make-gitobject (obj/GitBlob) "" 9 "123456789"))))
+                  (and (fx= (pk/pack-cache-count c) 2)
+                       (fx= (pk/pack-cache-count (pk/pack-cache-put c 1 (obj/make-gitobject (obj/GitBlob) "" 1 "1"))) 1)))))
+             "pack cache counts bytes from zero after evicting")
+      (check (equal (funcall show (funcall rd off1 (obj/limits-with-max-delta-depth lim 0) warm)) "git: delta chain exceeds max-delta-depth")
+             "pack cache warm depth limit")
+      (check (equal (funcall show (funcall rd off1 (obj/limits-with-max-object-bytes lim 10) warm)) "git: pack entry exceeds max-object-bytes")
+             "pack cache warm object limit")
+      (check (equal (funcall show (funcall rd off1 (obj/limits-with-max-decompressed-bytes lim (fx+ 9 (len d))) warm))
+                    "git: delta chain exceeds max-decompressed-bytes")
+             "pack cache warm byte limit")
+      (check (match (pk/pack-cache-get warm (fxor (fxshl 3 40) off1))
+               (nil nil)
+               (o (equal (obj/gitobject-data o) "0123456789X")))
+             "pack cache lookup by key")
+      (check (null (pk/pack-cache-get warm off1)) "pack cache lookup misses another pack id"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1376,6 +1736,9 @@
            (test-index-skip-hash)
            (test-ref-text-trailing-data)
            (test-merge-base-date-order)
-           (test-index-required-extensions))
+           (test-index-required-extensions)
+           (test-in-place-tree-walks)
+           (test-shared-diff)
+           (test-pack-cache-accounting))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))
