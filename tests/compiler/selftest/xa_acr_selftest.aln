@@ -1668,12 +1668,9 @@
     (if x64 (xa-emit-elf-packed code data 0)
       (xa-be-a64-emit-elf code (xa-be-a64-x86data-to-a64-loop data nil) 0))))
 
-;; Fail-closed guard for unknown hook capabilities in xa-acr-src-stub-bad: the required mask is checked
-;; with (fx> req 0) like xa-acr-p-fn-declares-cap-p, so a capability whose bit is unknown (mask 0, e.g.
-;; "bogus-cap" via xa-air-cap-bit) is denied instead of passing because xa-air-cap-allowed-p allows 0.
-;; Known caps are identical before and after: "actors", "io" and ("io" "fs-ro") are accepted when the
-;; stub declares them. This calls xa-acr-src-stub-bad directly, so reverting the guard makes the unknown
-;; case return nil (wrongly accepted) and fail below.
+;; Unknown hook capabilities have mask -1; an absent field has mask 0. Both guards require a positive
+;; mask, since xa-air-cap-allowed-p accepts 0. The absent-field case catches removal of (fx> req 0).
+;; Known "actors", "io" and ("io" "fs-ro") requirements remain accepted with their declarations.
 (def xa-acr-selftest-cap-guard () (!jit !io !try)
   (let* ((s1 (xa-air-m4b-stage1-user '((def- __acr_rt_link (p) !actors (eq p p))) "all" t nil nil))
          (mod1 (nth 2 s1))
@@ -1692,9 +1689,68 @@
       "io+fs-ro hook accepted")
     (xa-acr-st-assert
       (let ((bad (xa-acr-src-stub-bad "__acr_rt_link" (list "rt_acr_link" "bogus-cap" 1) mod1 c1)))
-        (and bad (fx>= (string-find bad "must declare !bogus-cap" 0) 0)))
+        (and bad (fx>= (string-find bad "unknown capability name: bogus-cap" 0) 0)))
       "unknown capability denied fail-closed")
-    "acr-cap-guard-selftest ok (3 known accepted, 1 unknown denied)"))
+    (xa-acr-st-assert
+      (let ((bad (xa-acr-src-stub-bad "__acr_rt_link" (list "rt_acr_link" nil 1) mod1 c1)))
+        (and bad (fx>= (string-find bad "absent capability field" 0) 0)))
+      "absent capability field (mask 0) denied fail-closed")
+    "acr-cap-guard-selftest ok (3 known accepted, unknown + absent denied)"))
+
+;; Check exact field refusals from both guards, never a runtime type error or a false missing !actors.
+(def- xa-acr-st-cap-refusals (cases nm mod counts fn)
+  (if (null cases) t
+    (let* ((c (car cases)) (hk (list "rt_acr_link" (car c) 1))
+           (expected (cat "acr-pass: hook stub " nm " has invalid capability field: " (nth 1 c)))
+           (src (xa-acr-src-stub-bad nm hk mod counts)) (air (xa-acr-p-hook-stub-bad fn hk)))
+      (xa-acr-st-assert (and (equal src expected) (equal air expected))
+        (cat "nameless-capbit: wrong refusal for " (str (car c))))
+      (xa-acr-st-cap-refusals (cdr cases) nm mod counts fn))))
+
+;; An unresolved name must not disappear as bit 0 beside a known hook capability. Exercise both source and
+;; AIR stub guards, either name order, and the mask boundary without inventing a new capability bit.
+(def xa-acr-selftest-nameless-capbit () (!jit !io !try)
+  (let* ((nm "__acr_rt_link")
+         (s1 (xa-air-m4b-stage1-user '((def- __acr_rt_link (p) !actors (eq p p))) "all" t nil nil))
+         (mod1 (nth 2 s1)) (counts (xa-sb-put nm 1 (map)))
+         (fn (xa-air-mk-fn nm (list (list "p" "val")) (list "val") 0 32 nil nil nil nil nil))
+         (req1 (list "actors" "bogus-cap")) (req2 (list "bogus-cap" "actors"))
+         (hk1 (list "rt_acr_link" req1 1)) (hk2 (list "rt_acr_link" req2 1)))
+    (xa-acr-st-assert (not (null (xa-acr-src-stub-bad nm hk1 mod1 counts)))
+      "nameless-capbit: source guard silently dropped unknown bit beside actors")
+    (xa-acr-st-assert (not (null (xa-acr-src-stub-bad nm hk2 mod1 counts)))
+      "nameless-capbit: source guard silently dropped leading unknown bit")
+    (xa-acr-st-assert (not (null (xa-acr-p-hook-stub-bad fn hk1)))
+      "nameless-capbit: AIR guard silently dropped unknown bit beside actors")
+    (xa-acr-st-assert (not (null (xa-acr-p-hook-stub-bad fn hk2)))
+      "nameless-capbit: AIR guard silently dropped leading unknown bit")
+    (xa-acr-st-assert (and (= (xa-acr-p-hook-cap-mask req1) -1) (= (xa-acr-p-hook-cap-mask req2) -1)
+                           (= (xa-acr-p-hook-cap-mask (list "io" "bogus-cap" "fs-ro")) -1)
+                           (= (xa-acr-p-hook-cap-mask (cons "actors" "bogus-cap")) -1)
+                           (= (xa-acr-p-hook-cap-mask (list "actors" nil)) -1))
+      "nameless-capbit: invalid mask must retain a fail-closed sentinel")
+    (xa-acr-st-assert (and (= (xa-acr-p-hook-cap-mask nil) 0) (= (xa-acr-p-hook-cap-mask "actors") 32)
+                           (= (xa-acr-p-hook-cap-mask (list "io" "fs-ro")) 3)
+                           (= (xa-acr-p-hook-cap-mask (list "io" "io" "fs-ro")) 3)
+                           (= (xa-acr-p-hook-cap-mask (list "trace" "actors")) 1056))
+      "nameless-capbit: known masks changed")
+    (xa-acr-st-assert (and (= (xa-acr-p-hook-cap-mask 32) -1)
+                           (= (xa-acr-p-hook-cap-mask "bogus-cap") -1)
+                           (not (xa-acr-p-fn-declares-cap-p fn 32))
+                           (not (xa-acr-p-fn-declares-cap-p fn "bogus-cap"))
+                           (not (xa-acr-p-fn-declares-cap-p fn 2048))
+                           (not (xa-acr-p-fn-declares-cap-p fn (list "actors" 2048))))
+      "nameless-capbit: unnamed scalar capability accepted")
+    (xa-acr-st-cap-refusals
+      (list (list (list "actors" 2048) "non-string capability entry: 2048")
+            (list (list "actors" nil) "non-string capability entry: nil")
+            (list (cons "actors" "x") "improper capability list tail: x")
+            (list 32 "expected a capability name or proper list, got: 32")
+            (list "bogus-cap" "unknown capability name: bogus-cap")
+            (list "" "empty capability name")
+            (list (list "actors" "") "empty capability name")
+            (list nil "absent capability field")) nm mod1 counts fn)
+    "acr-nameless-capbit-selftest ok (source + AIR guards, invalid names/bits, known masks)"))
 
 ;; Every descriptor builtin that a killed cleanup may block in must have a wrapper with its arguments. A name that is
 ;; no builtin, or one without a wrapper, must be an error, because its calls would otherwise stay as they are.
@@ -1739,8 +1795,10 @@
          (r11 (xa-acr-selftest-cap-guard))
          (_11 (xa-acr-c-show-selftest r11))
          (r12 (xa-acr-selftest-cleanup-io))
-         (_12 (xa-acr-c-show-selftest r12)))
-    "acr-selftest-all ok (12/12)"))
+         (_12 (xa-acr-c-show-selftest r12))
+         (r13 (xa-acr-selftest-nameless-capbit))
+         (_13 (xa-acr-c-show-selftest r13)))
+    "acr-selftest-all ok (13/13)"))
 
 ;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
 (def- xa-acr-a64-ir-has-svc-p (ir)

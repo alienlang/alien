@@ -114,21 +114,43 @@
      (error (cat "acr-pass: hook stub " tgt " result is not a single val in " fn-name " (" opstr ")")))
     (t t)))
 
-;; Fold the capability bits of hook capability names cs onto acc (tail-recursive).
+;; Fold named hook capability bits onto acc. An unknown name or improper list returns -1, never bit 0:
+;; otherwise a mixed requirement silently loses its unknown member and passes the positive-mask guard.
 (def- xa-acr-p-hook-cap-mask-acc (cs acc)
-  (if (pairp cs) (xa-acr-p-hook-cap-mask-acc (cdr cs) (fxor acc (xa-air-cap-bit (car cs)))) acc))
+  (cond
+    ((null cs) acc)
+    ((not (pairp cs)) -1)
+    ((not (stringp (car cs))) -1)
+    (t (let ((b (xa-air-cap-bit (car cs))))
+         (if (fx> b 0) (xa-acr-p-hook-cap-mask-acc (cdr cs) (fxor acc b)) -1)))))
 
-;; Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold.
+;; Hook capability mask, or -1 for any unnamed bit/name. Only an absent field is the empty mask; the
+;; source and AIR stub guards reject -1, including when known names occur beside an unknown one.
 (def- xa-acr-p-hook-cap-mask (c)
-  (cond ((null c) 0) ((pairp c) (xa-acr-p-hook-cap-mask-acc c 0)) (t (xa-air-cap-bit c))))
+  (cond ((null c) 0) ((pairp c) (xa-acr-p-hook-cap-mask-acc c 0)) ((not (stringp c)) -1)
+    (t (let ((b (xa-air-cap-bit c))) (if (fx> b 0) b -1)))))
 
-;; Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive).
+;; Format names without assuming a proper string list; malformed fields describe the offending member.
 (def- xa-acr-p-hook-cap-str-acc (cs acc)
-  (if (pairp cs) (xa-acr-p-hook-cap-str-acc (cdr cs) (xa-cat3 acc " !" (car cs))) acc))
+  (cond
+    ((null cs) acc)
+    ((not (pairp cs)) (cat "improper capability list tail: " (str cs)))
+    ((not (stringp (car cs))) (cat "non-string capability entry: " (str (car cs))))
+    ((equal (car cs) "") "empty capability name")
+    ((not (fx> (xa-air-cap-bit (car cs)) 0)) (cat "unknown capability name: " (car cs)))
+    (t (xa-acr-p-hook-cap-str-acc (cdr cs) (if (equal acc "") (car cs) (xa-cat3 acc " !" (car cs)))))))
 
-;; Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics.
+;; Display valid names or a precise reason why any malformed capability field is invalid.
 (def- xa-acr-p-hook-cap-str (c)
-  (cond ((null c) "") ((pairp c) (xa-acr-p-hook-cap-str-acc (cdr c) (car c))) (t c)))
+  (cond ((null c) "absent capability field") ((pairp c) (xa-acr-p-hook-cap-str-acc c ""))
+    ((not (stringp c)) (cat "expected a capability name or proper list, got: " (str c)))
+    (t (xa-acr-p-hook-cap-str-acc (list c) ""))))
+
+;; Invalid requirements are field errors, not missing declarations on an otherwise capable stub.
+(def- xa-acr-p-hook-cap-refusal (nm c)
+  (xa-cat4 "acr-pass: hook stub " nm
+    (if (fx> (xa-acr-p-hook-cap-mask c) 0) " must declare !" " has invalid capability field: ")
+    (xa-acr-p-hook-cap-str c)))
 
 ;; Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
 ;; rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
@@ -258,7 +280,7 @@
   (let ((nm (xa-air-fn-name fn)) (params (xa-air-fn-params fn)))
     (cond
       ((not (xa-acr-p-fn-declares-cap-p fn (nth 1 hk)))
-       (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk))))
+       (xa-acr-p-hook-cap-refusal nm (nth 1 hk)))
       ((not (fx= (xa-list-len params) (nth 2 hk)))
        (cat "acr-pass: hook stub " nm " takes " (str (xa-list-len params)) " parameter(s), expected "
          (str (nth 2 hk))))
@@ -370,7 +392,7 @@
     (cond
       ((not (let ((req (xa-acr-p-hook-cap-mask (nth 1 hk))) (held (xa-acr-p-hook-cap-mask (if (pairp ce) (car ce) nil))))
              (and (fx> req 0) (xa-air-cap-allowed-p req held))))
-       (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk))))
+       (xa-acr-p-hook-cap-refusal nm (nth 1 hk)))
       ((not (fx= np (nth 2 hk)))
        (cat "acr-pass: hook stub " nm " takes " (str np) " parameter(s), expected " (str (nth 2 hk))))
       ((and tt (xa-sb-get-val (cat " ?rest:" nm) (car (cdr tt))))
