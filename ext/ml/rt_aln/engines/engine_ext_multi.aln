@@ -1,0 +1,399 @@
+;;; ext/ml/rt_aln/engines/engine_ext_multi.aln -- EXT_MULTI batch dispatcher of the Pure-Alien ML runtime.
+;;;
+;;; "EXT_MULTI <cmd> ; <cmd> ; ..." runs extension verbs in order in one round trip, and the in-process
+;;; alien_ml_ffi_ext_multi runs the same batch without a socket. This module is the one owner of that verb: the
+;;; semicolon framing, the token and operation limits, the verb policy, the first-failure error, and both reply
+;;; forms. It follows rt_ext_multi_exec in ext/ml/alien_ml_rt.c, alien_ml_ffi_ext_multi and the RT_FFI_E_* mapping
+;;; in ext/ml/alien_ml_rt_lib.c, and the policy list the daemon RPC leaf encodes. Real clients in lib/ml
+;;; join operations with " ; " or send one verb with no separator at all, and both forms come through here.
+;;;
+;;; The runtime supplies the extension verbs through the ExtMultiHandler trait. A trait is what keeps effectful
+;;; closures out of structs and maps, so a program that links this dispatcher can still link the PTX emitters.
+;;; The handler receives the whole token list the C chain receives: "V1", the request id, the verb, then its
+;;; arguments. Its reply payload goes nowhere, because the C dispatcher clears a small and a big reply buffer
+;;; before each operation and answers with the count alone. Nothing accumulates across a batch.
+;;;
+;;; Order matters, and the checks below keep the C order. An over-limit operation is ERR_INVALID_ARG even when
+;;; its verb is malformed, a malformed verb beats a session that an earlier operation poisoned, and too many
+;;; tokens beats the batch limit. Empty segments do not count as operations. The one tightening is control
+;;; bytes: the C daemon refuses NUL and CR and the FFI entry refuses NUL, CR and LF, while this module refuses
+;;; every control byte except the tab that the tokenizer treats as a separator. No client sends the others,
+;;; and an argument should not be able to carry one into a log or a reply.
+;;;
+;;; Two kinds of C error are outside this layer, because the runtime around it owns the resources: a CUDA context
+;;; that ffi_enter cannot bind, and the ERR_OOM replies for the line buffer and the 64 KiB reply buffer. The
+;;; runtime reports the first before it calls ext-multi-ffi, and this module allocates neither buffer.
+;;;
+;;; Scanning is linear. Each byte goes through the control scan, the separator scan and the tokenizer, and each
+;;; token is copied once. There is no reply string to grow, so a 4096-operation batch costs about eight times a
+;;; 512-operation batch rather than sixty-four times.
+
+(module engine_ext_multi
+  (export ExtMultiSession make-extmultisession extmultisession-world extmultisession-poisoned
+          extmultisession-inproc extmultisession-depth extmultisession-closed extmultisession-with-world
+          extmultisession-with-poisoned extmultisession-with-inproc extmultisession-with-depth
+          extmultisession-with-closed ext-multi-session ExtMultiSub make-extmultisub extmultisub-dr
+          extmultisub-code extmultisub-msg extmultisub-payload ext-multi-sub-ok ext-multi-sub-unknown
+          ext-multi-sub-err ExtMultiHandler ext-multi-uses-mmap ext-multi-dispatch ext-multi-join-async
+          ext-multi-on-error ExtMultiReply extmultireply-ok extmultireply-count extmultireply-code
+          extmultireply-msg ExtMultiFfiReply extmultiffireply-status extmultiffireply-count extmultiffireply-err
+          ext-multi-max-ops ext-multi-max-tokens ext-multi-max-verb-bytes ext-multi-max-line-bytes
+          ext-multi-verb-ok ext-multi-disallowed ext-multi-code-status ext-multi-daemon ext-multi-ffi
+          ExtMultiRegistry ext-multi-registry-new ext-multi-register ext-multi-register-ext-multi ext-multi-owner)
+
+  ;; ---- limits and statuses ----
+
+  ;; Operations one batch may run (RT_EXT_MULTI_MAX_OPS).
+  (def ext-multi-max-ops () -> i64 4096)
+  ;; Tokens one operation may carry, verb included. The token table holds 256 and the header takes two.
+  (def ext-multi-max-tokens () -> i64 254)
+  ;; Bytes a wire verb may carry (RT_MAX_VERB_BYTES).
+  (def ext-multi-max-verb-bytes () -> i64 64)
+  ;; Bytes one line may carry (RT_MAX_LINE_BYTES); daemon framing keeps a line below this, the FFI entry at most this.
+  (def ext-multi-max-line-bytes () -> i64 16777216)
+
+  ;; ---- session, handler and replies ----
+
+  ;; One runtime session as this dispatcher sees it: the runtime's own state, whether a backend failure poisoned
+  ;; it, whether it runs in process, how deep EXT_MULTI currently nests, and the closed state (0 live, 1 not a
+  ;; live runtime, 2 shut down). Calls take a session and return the next one.
+  (struct (ExtMultiSession w) (world w) (poisoned bool) (inproc bool) (depth i64) (closed i64))
+  ;; A live session over the runtime state, in process when inproc holds.
+  (def (ext-multi-session w) ((world w) (inproc bool)) -> (ExtMultiSession w)
+    (make-extmultisession world nil inproc 0 0))
+
+  ;; What the extension chain said about one operation. dr follows the C chain: above 0 a handler ran it, 0 no
+  ;; handler owns the verb, below 0 it failed with code and msg. payload is whatever the handler wrote into its
+  ;; reply buffer, which the batch discards.
+  (struct ExtMultiSub (dr i64) (code str) (msg str) (payload str))
+  ;; A handler ran the operation and left payload in its reply buffer.
+  (def ext-multi-sub-ok ((payload str)) -> ExtMultiSub (make-extmultisub 1 "" "" payload))
+  ;; No handler owns the verb.
+  (def ext-multi-sub-unknown () -> ExtMultiSub (make-extmultisub 0 "" "" ""))
+  ;; The operation failed with an error code and message; either may be empty.
+  (def ext-multi-sub-err ((code str) (msg str)) -> ExtMultiSub (make-extmultisub -1 code msg ""))
+
+  ;; The extension chain and the session hooks around it. ext-multi-uses-mmap answers whether an operation names
+  ;; a mapped tensor handle that extension verbs may not touch, ext-multi-dispatch runs one verb through the
+  ;; chain, ext-multi-join-async joins pending asynchronous plan replays before an in-process batch, and
+  ;; ext-multi-on-error aborts an open CUDA Graph capture and joins auxiliary work when a call fails; it answers
+  ;; whether it aborted one. Every method takes and returns the session, so the dispatcher never has to store a
+  ;; closure. A method may poison the session but cannot clear poison that was there before the call.
+  (trait (ExtMultiHandler w !e)
+    (ext-multi-uses-mmap ((world w) (x (ExtMultiSession w)) (verb str) (toks (list str))) -> (pair bool (ExtMultiSession w)) !e)
+    (ext-multi-dispatch ((world w) (x (ExtMultiSession w)) (verb str) (toks (list str))) -> (pair ExtMultiSub (ExtMultiSession w)) !e)
+    (ext-multi-join-async ((world w) (x (ExtMultiSession w))) -> (pair bool (ExtMultiSession w)) !e)
+    (ext-multi-on-error ((world w) (x (ExtMultiSession w))) -> (pair bool (ExtMultiSession w)) !e))
+
+  ;; The daemon reply: ok with the operation count, or an error code and message with a count of 0.
+  (struct ExtMultiReply (ok bool) (count i64) (code str) (msg str))
+  ;; The in-process reply: an RT_FFI_E_* status, the count the caller reads (0 after a failure the entry point
+  ;; reached, -1 when the C entry point would not have touched the caller's count at all), and the last-error
+  ;; text "<code> <message>".
+  (struct ExtMultiFfiReply (status i64) (count i64) (err str))
+
+  ;; A successful reply carrying count operations.
+  (def- reply-ok ((count i64)) -> ExtMultiReply (make-extmultireply t count "" ""))
+  ;; A failed reply; the count stays 0, as the C out_count does.
+  (def- reply-err ((code str) (msg str)) -> ExtMultiReply (make-extmultireply nil 0 code msg))
+
+  ;; ---- verb policy ----
+
+  ;; True when b is an uppercase ASCII letter.
+  (def- upper-p ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
+  ;; True when every byte of v from i on is a letter, a digit or an underscore.
+  (def- verb-rest-ok ((v str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte v i))) (or (upper-p b) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+       (verb-rest-ok v (fx+ i 1) n))
+      (t nil)))
+  ;; True when v is a wire verb: [A-Z][A-Z0-9_]*, at most 64 bytes, and never ending in an underscore, which
+  ;; refuses a bare family prefix such as "L3_". This is rt_verb_token_ok.
+  (def ext-multi-verb-ok ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx> n 0) (fx<= n 64) (not (fx= (byte v (fx- n 1)) 95)) (upper-p (byte v 0)) (verb-rest-ok v 1 n))))
+
+  ;; True when v starts with p.
+  (def- prefix-p ((v str) (p str)) -> bool (and (fx>= (len v) (len p)) (equal (sub v 0 (len p)) p)))
+  ;; True when x is one of xs.
+  (def- one-of ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (one-of x (cdr xs)))))
+  ;; True when the policy keeps v out of a batch. Capture, profiling, shutdown, plans, whole batches and bulk
+  ;; transfers all need their own request, and EXT_MULTI itself is here as well as behind the depth guard. The
+  ;; SHM_ family is out except for the three asynchronous DMA verbs that TP4 engines batch on purpose.
+  (def ext-multi-disallowed ((v str)) -> bool
+    (cond
+      ((fx< (len v) 4) nil)
+      ((or (prefix-p v "CGRAPH_") (prefix-p v "DIST_GRAPH_") (prefix-p v "PROF_")) t)
+      ((prefix-p v "SHM_")
+       (not (one-of v (list "SHM_DMA_AR_ASYNC" "SHM_DMA_AG_ASYNC" "SHM_DMA_RS_ASYNC"))))
+      (t (one-of v (list "EXT_MULTI" "UPLOAD_MULTI" "DOWNLOAD_MULTI" "BATCH_INLINE" "BATCH_RUN" "PLAN_RUN"
+                         "PLAN_PROFILE" "PLAN_CREATE" "PLAN_CREATE_INLINE" "SHUTDOWN")))))
+
+  ;; The RT_FFI_E_* status of an error code, with the GPU codes the EXT_MULTI entry point enables. Everything
+  ;; else, ERR_PARSE and ERR_INTERNAL included, is RT_FFI_E_RPC.
+  (def ext-multi-code-status ((code str)) -> i64
+    (cond
+      ((equal code "ERR_SESSION_POISONED") -10)
+      ((equal code "ERR_STALE_HANDLE") -7)
+      ((equal code "ERR_OOM") -6)
+      ((equal code "ERR_INVALID_ARG") -1)
+      ((or (equal code "ERR_UNSUPPORTED") (equal code "ERR_CAPTURE")) -9)
+      ((equal code "ERR_CUDA") -11)
+      (t -5)))
+
+  ;; ---- registration ----
+  ;; The base tree has no runtime verb table yet, so this module carries the smallest one that can answer who
+  ;; owns a verb. Owners are names and never handlers.
+
+  ;; Verb owners by exact verb.
+  (struct ExtMultiRegistry (owners (map str str)))
+  ;; A registry without verbs.
+  (def ext-multi-registry-new () -> ExtMultiRegistry (make-extmultiregistry (map)))
+  ;; Who owns verb, or nil when nobody does.
+  (def ext-multi-owner ((reg ExtMultiRegistry) (verb str)) -> (? str) (get (extmultiregistry-owners reg) verb))
+  ;; The registry with verb owned by owner, or nil when the verb is malformed, the owner is empty, or somebody
+  ;; already owns the verb. A collision is a wiring bug, so the first owner keeps the verb and the caller sees
+  ;; the refusal.
+  (def ext-multi-register ((reg ExtMultiRegistry) (verb str) (owner str)) -> (? ExtMultiRegistry)
+    (cond
+      ((or (not (ext-multi-verb-ok verb)) (fx= (len owner) 0)) nil)
+      ((has (extmultiregistry-owners reg) verb) nil)
+      (t (make-extmultiregistry (put (extmultiregistry-owners reg) verb owner)))))
+  ;; Registers EXT_MULTI for this module, refusing a registry where another owner already claimed it.
+  (def ext-multi-register-ext-multi ((reg ExtMultiRegistry)) -> (? ExtMultiRegistry)
+    (ext-multi-register reg "EXT_MULTI" "engine_ext_multi"))
+
+  ;; ---- scanning ----
+
+  ;; The control byte in x from i on, as 0 none, 1 NUL, 2 CR or 3 another one, folded into what earlier bytes
+  ;; found. NUL wins over CR and CR over the rest, whatever the order, which is how the daemon framing reports.
+  (def- control-scan ((x str) (i i64) (n i64) (found i64)) -> i64
+    (if (fx>= i n)
+      found
+      (let* ((b (byte x i))
+             (here (cond ((fx= b 0) 1) ((fx= b 13) 2) ((or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))) 0) (t 3))))
+        (control-scan x (fx+ i 1) n
+                      (cond ((fx= here 0) found) ((fx= found 0) here) ((fx< here found) here) (t found))))))
+  ;; The control byte of x, in the same coding.
+  (def- control-of ((x str)) -> i64 (control-scan x 0 (len x) 0))
+  ;; The more specific of two control findings.
+  (def- control-merge ((a i64) (b i64)) -> i64 (cond ((fx= a 0) b) ((fx= b 0) a) ((fx< a b) a) (t b)))
+
+  ;; Index of the next semicolon in x at or after i, or n when the rest is one segment.
+  (def- segment-end ((x str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte x i) 59) i) (t (segment-end x (fx+ i 1) n))))
+  ;; First index at or after i, up to e, that is not a space or a tab.
+  (def- skip-ws ((x str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (let ((b (byte x i))) (or (fx= b 32) (fx= b 9)))) (skip-ws x (fx+ i 1) e) i))
+  ;; End of the token that starts at i: space and tab are the only separators, as they are for split_ws.
+  (def- token-end ((x str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (let ((b (byte x i))) (and (not (fx= b 32)) (not (fx= b 9))))) (token-end x (fx+ i 1) e) i))
+  ;; Tokens of x[i..e) as (count . tokens), or (-1 . nil) as soon as a 255th token starts. Each token is copied
+  ;; once and consed onto the front, so the walk stays linear.
+  (def- tokenize ((x str) (i i64) (e i64) (n i64) (acc (list str))) -> (pair i64 (list str))
+    (let ((a (skip-ws x i e)))
+      (cond
+        ((fx>= a e) (cons n (reverse acc)))
+        ((fx>= n 254) (cons -1 nil))
+        (t (let ((b (token-end x a e))) (tokenize x b e (fx+ n 1) (cons (sub x a b) acc)))))))
+
+  ;; Index of the first NUL byte in x at or after i, or n when there is none.
+  (def- nul-at ((x str) (i i64) (n i64)) -> i64 (if (or (fx>= i n) (fx= (byte x i) 0)) i (nul-at x (fx+ i 1) n)))
+  ;; x up to its first NUL byte and at most cap bytes, which is all that C keeps of a handler's code or message.
+  ;; The scan stops at the cap, so a long text costs no more than a short one.
+  (def- c-str ((x str) (cap i64)) -> str (sub x 0 (nul-at x 0 (if (fx< (len x) cap) (len x) cap))))
+  ;; Pushes the bytes of x from i on, with every control byte as "?".
+  (def- clean-from ((x str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte x i)))
+        (clean-from x (fx+ i 1) n (strbuf-push-byte! out (if (or (fx< b 32) (fx= b 127)) 63 b))))))
+  ;; x as w7rt_fmt_err writes it to the socket: without a line break, so one reply stays one line.
+  (def- wire-clean ((x str)) -> str (clean-from x 0 (len x) (strbuf-new (len x))))
+  ;; The first n bytes of x, which is what a printf precision keeps, even when that splits a UTF-8 character.
+  (def- clip ((x str) (n i64)) -> str (if (fx> (len x) n) (sub x 0 n) x))
+
+  ;; ---- the batch ----
+
+  ;; s, which a handler method returned for the session before, with the depth and the in-process flag that the
+  ;; dispatcher sets. A handler that cleared the depth would otherwise let the next operation nest. Poison is
+  ;; monotonic: s stays poisoned when before was, whatever the handler returned.
+  (def- (pin w) ((before (ExtMultiSession w)) (s (ExtMultiSession w)) (depth i64) (inproc bool)) -> (ExtMultiSession w)
+    (extmultisession-with-poisoned (extmultisession-with-inproc (extmultisession-with-depth s depth) inproc)
+                                   (or (extmultisession-poisoned before) (extmultisession-poisoned s))))
+
+  ;; The first-failure reply for operation idx, in the exact C form: the verb keeps 32 bytes and the message 180.
+  ;; A poisoned session wins over the operation's own code, an empty code becomes ERR_INTERNAL, and an empty
+  ;; message becomes "extension op failed". Codes keep 63 bytes, which is the room the C code buffer has. Both end
+  ;; at their first NUL byte.
+  (def- (op-failure w) ((s (ExtMultiSession w)) (idx i64) (verb str) (code0 str) (msg0 str)) -> ExtMultiReply
+    (let ((code (c-str code0 63)) (msg (c-str msg0 180)))
+      (reply-err (cond ((extmultisession-poisoned s) "ERR_SESSION_POISONED")
+                       ((fx> (len code) 0) code)
+                       (t "ERR_INTERNAL"))
+                 (cat "EXT_MULTI op " (str idx) " (" (clip verb 32) "): "
+                      (if (fx> (len msg) 0) msg "extension op failed")))))
+
+  ;; Runs one allowed operation: the mapped-handle refusal first, since a batched operation must not bypass the
+  ;; single-line check, then the extension chain. The result is (failure or nil . session).
+  (def- (run-op w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (idx i64) (verb str) (toks (list str)) (inproc bool))
+      -> (pair (? ExtMultiReply) (ExtMultiSession w)) !e
+    (let* ((m (ext-multi-uses-mmap (extmultisession-world s) s verb toks)) (s1 (pin s (cdr m) 1 inproc)))
+      (if (car m)
+        (cons (op-failure s1 idx verb "ERR_INVALID_ARG"
+                          "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+              s1)
+        (let* ((d (ext-multi-dispatch (extmultisession-world s1) s1 verb toks)) (sub (car d)) (s2 (pin s1 (cdr d) 1 inproc)))
+          (cond
+            ((fx> (extmultisub-dr sub) 0) (cons nil s2))
+            ((fx= (extmultisub-dr sub) 0) (cons (op-failure s2 idx verb "ERR_PARSE" "not an extension verb") s2))
+            (t (cons (op-failure s2 idx verb (extmultisub-code sub) (extmultisub-msg sub)) s2)))))))
+
+  ;; Gates and runs operation idx. The order is the C order: a malformed verb, then a poisoned session, then an
+  ;; in-process SHM_ verb, then the disallowed list, and only then the handler.
+  (def- (gate-op w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (idx i64) (t0 str) (t1 str) (toks (list str)) (inproc bool))
+      -> (pair (? ExtMultiReply) (ExtMultiSession w)) !e
+    (let ((verb (car toks)))
+      (cond
+        ((not (ext-multi-verb-ok verb)) (cons (op-failure s idx verb "ERR_PARSE" "malformed or overlong verb") s))
+        ((extmultisession-poisoned s) (cons (op-failure s idx verb "ERR_SESSION_POISONED" "session is poisoned") s))
+        ((and inproc (prefix-p verb "SHM_"))
+         (cons (op-failure s idx verb "ERR_UNSUPPORTED" "SHM transport verbs are not available in-process") s))
+        ((ext-multi-disallowed verb) (cons (op-failure s idx verb "ERR_PARSE" "verb not allowed in EXT_MULTI") s))
+        (t (run-op s idx verb (cons t0 (cons t1 toks)) inproc)))))
+
+  ;; Operations of rest from pos on, with idx operations already run. Empty and whitespace-only segments are
+  ;; skipped and do not count. Too many tokens is reported before the batch limit, and the limit before the
+  ;; verb, and the walk stops at the first failure without looking at what follows.
+  (def- (exec-from w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (t0 str) (t1 str) (rest str) (pos i64) (n i64) (idx i64) (inproc bool))
+      -> (pair ExtMultiReply (ExtMultiSession w)) !e
+    (if (fx>= pos n)
+      (cons (reply-ok idx) s)
+      (let* ((e (segment-end rest pos n)) (next (if (fx< e n) (fx+ e 1) n)) (tk (tokenize rest pos e 0 nil)))
+        (cond
+          ((fx< (car tk) 0)
+           (cons (reply-err "ERR_PARSE" (cat "EXT_MULTI op " (str idx) ": too many tokens (max 254)")) s))
+          ((fx= (car tk) 0) (exec-from s t0 t1 rest next n idx inproc))
+          ((fx>= idx 4096)
+           (cons (reply-err "ERR_INVALID_ARG"
+                            (cat "EXT_MULTI op " (str idx) ": batch limit exceeded (max 4096)"))
+                 s))
+          (t (let ((r (gate-op s idx t0 t1 (cdr tk) inproc)))
+               (if (null (car r))
+                 (exec-from (cdr r) t0 t1 rest next n (fx+ idx 1) inproc)
+                 (cons (or (car r) (reply-err "ERR_INTERNAL" "extension op failed")) (cdr r)))))))))
+
+  ;; rt_ext_multi_exec: refuses a nested batch, raises the depth for the whole walk and puts it back on both
+  ;; paths. The callers below add the session checks their entry point makes first.
+  (def- (exec w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (t0 str) (t1 str) (rest str)) -> (pair ExtMultiReply (ExtMultiSession w)) !e
+    (if (fx> (extmultisession-depth s) 0)
+      (cons (reply-err "ERR_PARSE" "EXT_MULTI: nested EXT_MULTI not allowed") s)
+      (let* ((inproc (extmultisession-inproc s))
+             (r (exec-from (pin s s 1 inproc) t0 t1 rest 0 (len rest) 0 inproc)))
+        (cons (car r) (pin s (cdr r) 0 inproc)))))
+
+  ;; ---- daemon entry ----
+
+  ;; A daemon failure with the error hook run, as send_err aborts a capture before it writes. A poisoned session
+  ;; decides the code whatever the batch said, and the depth goes back to what the caller had. The text says when
+  ;; the hook aborted a CUDA Graph capture, and a control byte in the code or the message becomes "?".
+  (def- (daemon-fail w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (code str) (msg str) (depth i64)) -> (pair ExtMultiReply (ExtMultiSession w)) !e
+    (let* ((h (ext-multi-on-error (extmultisession-world s) s)) (s1 (pin s (cdr h) depth (extmultisession-inproc s))))
+      (cons (reply-err (if (extmultisession-poisoned s1) "ERR_SESSION_POISONED" (wire-clean code))
+                       (cat (wire-clean msg) (if (car h) " (CUDA Graph capture aborted)" "")))
+            s1)))
+
+  ;; One daemon EXT_MULTI request, given the header tokens and everything after the verb. Framing has already
+  ;; bounded the whole line, so this entry checks control bytes, then refuses a poisoned session before it
+  ;; parses or dispatches anything. A batch that poisoned the session on its way through is still an error,
+  ;; because send_ok will not acknowledge work a failed synchronization may have dropped.
+  (def (ext-multi-daemon w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (t0 str) (t1 str) (rest str)) -> (pair ExtMultiReply (ExtMultiSession w)) !e
+    (let ((depth (extmultisession-depth s))
+          (bad (control-merge (control-of t0) (control-merge (control-of t1) (control-of rest)))))
+      (cond
+        ((fx= bad 1) (daemon-fail s "ERR_PARSE" "NUL byte not allowed" depth))
+        ((fx= bad 2) (daemon-fail s "ERR_PARSE" "CR not allowed" depth))
+        ((fx= bad 3) (daemon-fail s "ERR_PARSE" "control byte not allowed in EXT_MULTI" depth))
+        ((extmultisession-poisoned s) (daemon-fail s "ERR_SESSION_POISONED" "session is poisoned" depth))
+        (t (let ((r (exec s t0 t1 rest)))
+             (cond
+               ((not (extmultireply-ok (car r))) (daemon-fail (cdr r) (extmultireply-code (car r)) (extmultireply-msg (car r)) depth))
+               ((extmultisession-poisoned (cdr r))
+                (daemon-fail (cdr r) "ERR_SESSION_POISONED"
+                             "CUDA stream synchronization failed; session poisoned" depth))
+               (t r)))))))
+
+  ;; ---- in-process entry ----
+
+  ;; A failure reply whose last-error text keeps 511 bytes, which is the room the thread-local error buffer has.
+  (def- ffi-err ((status i64) (count i64) (text str)) -> ExtMultiFfiReply
+    (make-extmultiffireply status count (clip text 511)))
+  ;; A failure the entry point reached: the hook runs as ffi_leave would, and the count reads 0. As in C the text
+  ;; is complete before the hook runs, so it does not mention an aborted capture.
+  (def- (ffi-fail w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (status i64) (text str) (depth i64))
+      -> (pair ExtMultiFfiReply (ExtMultiSession w)) !e
+    (cons (ffi-err status 0 text) (pin s (cdr (ext-multi-on-error (extmultisession-world s) s)) depth t)))
+
+  ;; alien_ml_ffi_ext_multi over cmds and its byte length. A missing batch with a length and a session that is
+  ;; not live both fail before the call, so the count stays untouched at -1 and no hook runs. After that the
+  ;; order is poison, the line limit, control bytes with one trailing newline forgiven, the asynchronous join,
+  ;; and the batch itself under the header "V1 1". A successful batch reports its count even when an operation
+  ;; poisoned the session, because ffi_leave only aborts work on a negative status. A length past the batch it
+  ;; names is refused here; the C entry point would read past the caller's buffer. The session is in process only
+  ;; during the call: the result has the caller's flag again, so a shared session keeps its SHM_ verbs.
+  (def (ext-multi-ffi w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (cmds (? str)) (cmds-len i64))
+      -> (pair ExtMultiFfiReply (ExtMultiSession w)) !e
+    (let ((depth (extmultisession-depth s)))
+      (cond
+        ((and (null cmds) (not (fx= cmds-len 0)))
+         (cons (ffi-err -1 -1 "ERR_INVALID_ARG NULL cmds with nonzero length") s))
+        ((fx= (extmultisession-closed s) 2)
+         (cons (ffi-err -3 -1 "ERR_CLOSED session was shut down") s))
+        ((not (fx= (extmultisession-closed s) 0))
+         (cons (ffi-err -3 -1 "ERR_CLOSED not a live in-process runtime") s))
+        (t (let ((r (ffi-entered (extmultisession-with-inproc s t) cmds cmds-len depth)))
+             (cons (car r) (pin s (cdr r) depth (extmultisession-inproc s))))))))
+
+  ;; The batch once the call is entered, with the session marked in process.
+  (def- (ffi-entered w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (cmds (? str)) (cmds-len i64) (depth i64))
+      -> (pair ExtMultiFfiReply (ExtMultiSession w)) !e
+    (cond
+      ((extmultisession-poisoned s) (ffi-fail s -10 "ERR_SESSION_POISONED session is poisoned" depth))
+      ((or (fx< cmds-len 0) (fx> cmds-len 16777216))
+       (ffi-fail s -1 "ERR_PARSE EXT_MULTI exceeds max line bytes" depth))
+      ((and (not (null cmds)) (fx> cmds-len (len cmds)))
+       (ffi-fail s -1 "ERR_INVALID_ARG cmds_len exceeds cmds" depth))
+      (t (let* ((raw (if (null cmds) "" (sub cmds 0 cmds-len)))
+                (n (len raw))
+                (line (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+           (if (fx> (control-of line) 0)
+             (ffi-fail s -1 "ERR_PARSE control byte not allowed in EXT_MULTI" depth)
+             (let* ((j (ext-multi-join-async (extmultisession-world s) s)) (s1 (pin s (cdr j) depth t)))
+               ;; A failed join may have lost work, so no later call may use the session.
+               (if (not (car j))
+                 (ffi-fail (extmultisession-with-poisoned s1 t) -10
+                           "ERR_SESSION_POISONED async plan join failed before ext_multi" depth)
+                 (ffi-batch s1 line depth))))))))
+
+  ;; Runs the batch and maps its error the way ffi_gpu_err does: a poisoned session wins, then the batch's code,
+  ;; then ERR_INTERNAL, and the last error reads "<code> <message>".
+  (def- (ffi-batch w !e :where (ExtMultiHandler w !e))
+      ((s (ExtMultiSession w)) (line str) (depth i64)) -> (pair ExtMultiFfiReply (ExtMultiSession w)) !e
+    (let ((r (exec s "V1" "1" line)))
+      (if (extmultireply-ok (car r))
+        (cons (make-extmultiffireply 0 (extmultireply-count (car r)) "") (cdr r))
+        (let ((code (cond ((extmultisession-poisoned (cdr r)) "ERR_SESSION_POISONED")
+                          ((fx> (len (extmultireply-code (car r))) 0) (extmultireply-code (car r)))
+                          (t "ERR_INTERNAL"))))
+          (ffi-fail (cdr r) (ext-multi-code-status code) (cat code " " (extmultireply-msg (car r))) depth))))))
