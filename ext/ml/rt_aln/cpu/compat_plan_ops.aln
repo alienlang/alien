@@ -1,0 +1,1813 @@
+;;; ext/ml/rt_aln/cpu/compat_plan_ops.aln -- CPU verbs for the ten operations that exist only inside static plans
+;;;
+;;; Arguments keep the token order of the plan wire format, without the leading verb. A tensor token is a handle,
+;;; plain or as h:<id>; register and input references are resolved by the plan executor before a verb runs.
+;;;
+;;;   CPU_FUSED             rows cols insn... [-- handle...]                                   -> f32 [rows, cols]
+;;;   PAGED_ATTN_APPEND     q k v k_pool v_pool table len slot nh nk width bs hd scale         -> f32, shape of q
+;;;   LT_GEMM               ep a b bias|none M N K ta tb [dtype]                               -> [M, N]
+;;;                         drelu_bgrad a b dbias mask M N K ta tb [dtype]
+;;;   LT_GEMM_ACC           ep a b bias|none c M N K ta tb [dtype]                             -> [M, N]
+;;;   GRAD_NORM_MULTI       state max_norm flags K grad...                                     -> status
+;;;   EMB_BAG_MULTI         K (sum|mean table indices offsets weights|none out V D L B)...     -> status
+;;;   EMB_BAG_BWD_MULTI     K (sum|mean dout indices offsets weights|none dtable V D L B)...   -> status
+;;;   ROWWISE_ADAGRAD_MULTI state|none lr eps wd flags K (w g acc V D)... [op=<index>]         -> status
+;;;   MUON_GNS_MULTI_STEP   state|none lr mom steps eps wd flags K (w g buf model R C)...      -> status
+;;;   VIEW                  src dtype offset numel                                             -> dtype [numel]
+;;;
+;;; Every verb returns a new handle. A status is u32 [1] holding 0; those verbs write their results in place, and
+;;; they check every table before the first write. Error codes are the ones plans report: ERR_PARSE for a malformed
+;;; line, ERR_STALE_HANDLE for a dead handle, and the operation's own code for operands that do not fit.
+;;;
+;;; Two things differ from a plan line because a verb sees no plan:
+;;;   - CPU_FUSED names inputs by plan input index. List the plan inputs after "--" and input:<index>:<layout>
+;;;     reads that list. input:h:<id>:<layout> names a tensor directly.
+;;;   - ROWWISE_ADAGRAD_MULTI seeds stochastic rounding with its position in the plan. Pass it as op=<index>;
+;;;     the default is 0.
+;;;
+;;; A VIEW shares its source's memory, so later writes to the source show through it. It is read-only: a verb that
+;;; would write to one answers ERR_INVALID_ARG. Source and views may be freed in any order. The memory is released by
+;;; the first verbs of this module that run after the last of them is gone, or with the session.
+;;;
+;;; A tensor that a verb writes must not share a byte with any other operand. Only MUON_GNS_MULTI_STEP makes an
+;;; exception, for a model that is the f32 master itself.
+;;;
+;;; An optimizer state is f32 [64] with these byte offsets: 0 f64 squared sum, 8 u32 non-finite flag, 16 f32 norm,
+;;; 20 f32 found_inf, 24 f32 clip factor, 48 f32 step, 52 f32 loss scale, 72 f32 squared norm, 76 u32 skipped
+;;; steps, 88 f64 learning rate, 96 u8 norm round (1 partial, 2 final, 0 consumed).
+;;;
+;;; CPU_FUSED f32 row sums match the C AVX-512 path: 16 lane-wise accumulators across full chunks, then an
+;;; 8+8 -> 4+4 -> 2+2 -> 1+1 f32 tree fold and scalar remainder. Wide row sums keep their f64 index order.
+;;;
+;;; Kernels here are private and portable, so the module needs only lib/ and cpu.rt_iface.
+
+(module cpu.compat_plan_ops
+  (export register-compat-plan-ops-verbs! compat-plan-op-call compat-plan-op-names compat-readonly-view?)
+  (import cpu.rt_iface :as rt)
+  (import macros :as m)
+  (import ml.math_pure :as math)
+  (import ml.philox :as ph)
+  (import str :as s)
+
+  ;; Modules that bind one C symbol must agree on its signature, so these match the other rt_aln modules.
+  (extern-c c-newlocale "newlocale" ((mask i32) (locale c-str) (base c-ptr)) -> c-ptr)
+  (extern-c c-freelocale "freelocale" ((loc c-ptr)) -> void)
+  (extern-c c-strtof-l "strtof_l" ((s c-ptr) (end c-ptr) (loc c-ptr)) -> f32)
+  (extern-c c-strtod-l "strtod_l" ((s c-ptr) (endptr c-ptr) (loc c-ptr)) -> f64)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+
+  ;; ---- Results, sizes and arguments ----
+
+  ;; Turns a failed precondition into an error, for use as a let-ok step.
+  (def- need ((ok bool) (code str) (msg str)) -> (pair sym any)
+    (if ok (rt/ok-val 0) (rt/err-val code msg)))
+
+  ;; Reports a malformed plan line.
+  (def- bad-line ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_PARSE" msg))
+
+  ;; Product of two sizes, or -1 if either is negative or the product reaches 2^57. The cap leaves room for
+  ;; 8-byte elements, so byte offsets below a checked count never leave fixnum range.
+  (def- size* ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((fx= b 0) 0)
+      ((fx> a (fx/ 144115188075855871 b)) -1)
+      (t (fx* a b))))
+
+  ;; Smaller and larger of two i64 values.
+  (def- fxmin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- fxmax2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; True for a non-empty run of decimal digits.
+  (def- digits? ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) (fx> i 0))
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) nil)
+      (t (digits? s (fx+ i 1)))))
+
+  ;; Fetches a token.
+  (def- text-at ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (let ((r (rt/arg-str args i name)))
+      (if (eq (car r) 'ok) r (bad-line (cat "missing " name)))))
+
+  ;; Parses a signed decimal integer.
+  (def- int-at ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (m/let-ok ((s (text-at args i name)))
+      (let ((neg (and (fx> (len s) 1) (fx= (byte s 0) 45))))
+        (if (not (digits? (if neg (sub s 1 (len s)) s) 0))
+          (bad-line (cat "invalid integer for " name))
+          (let ((r (rt/arg-i64 args i name)))
+            (if (eq (car r) 'ok) r (bad-line (cat name " is out of range"))))))))
+
+  ;; Parses an integer in [lo, hi].
+  (def- int-in ((args (list str)) (i i64) (name str) (lo i64) (hi i64)) -> (pair sym any)
+    (m/let-ok ((v (int-at args i name)))
+      (if (and (fx>= v lo) (fx<= v hi)) (rt/ok-val v) (bad-line (cat name " is out of range")))))
+
+  ;; Value of a digit string, or -1 past the unsigned 64-bit range.
+  (def- u64-of ((s str) (i i64) (acc int)) -> int
+    (cond
+      ((fx>= i (len s)) (if (> acc 18446744073709551615) -1 acc))
+      ((> acc 1844674407370955161) -1)
+      (t (u64-of s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48))))))
+
+  ;; Resolves a handle token to a live host tensor. A handle may be any unsigned 64-bit integer, but no tensor has one
+  ;; that doesn't fit in a fixnum. An empty tensor may have no memory at all.
+  (def- slot-at ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((s (text-at args i name)))
+      (let* ((id (if (and (fx> (len s) 2) (equal (sub s 0 2) "h:")) (sub s 2 (len s)) s))
+             (h (if (digits? id 0) (u64-of id 0 0) -1)))
+        (if (< h 0)
+          (bad-line (cat "invalid handle for " name))
+          (let ((r (if (fixnump h) (rt/rt-tensor-get st h) (rt/err-val "ERR_NOT_FOUND" ""))))
+            (cond
+              ((eq (car r) 'err) (rt/err-val "ERR_STALE_HANDLE" (cat "stale handle for " name)))
+              ((or (rt/tensorslot-is-cuda (cdr r))
+                   (and (fx> (rt/tensorslot-numel (cdr r)) 0) (fx= (rt/tensorslot-host-ptr (cdr r)) 0)))
+               (rt/err-val "ERR_INVALID_ARG" (cat name " must be a host tensor")))
+              (t r)))))))
+
+  ;; Resolves a handle token, or nil for "none".
+  (def- opt-slot-at ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((s (text-at args i name)))
+      (if (equal s "none") (rt/ok-val nil) (slot-at st args i name))))
+
+  ;; Allocates the u32 [1] status tensor of a multi-tensor verb.
+  (def- status-slot ((st rt/RtState)) -> (pair sym any) !ffi
+    (rt/rt-tensor-alloc! st (rt/DT-U32) (list 1) nil))
+
+  ;; A verb's result: the wire handle.
+  (def- done ((s rt/TensorSlot)) -> (pair sym any)
+    (rt/ok-val (rt/tensorslot-handle s)))
+
+  ;; Short accessors, since almost every line below needs one.
+  (def- ptr ((s rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr s))
+  (def- numel ((s rt/TensorSlot)) -> i64 (rt/tensorslot-numel s))
+  (def- dtype ((s rt/TensorSlot)) -> i64 (rt/tensorslot-dtype s))
+
+  ;; Dtype code of an exact lowercase wire name, or -1. The facade also takes aliases, which plans never did.
+  (def- wire-dtype ((name str)) -> i64
+    (let ((dt (rt/dtype-from-str name)))
+      (if (and (fx>= dt 0) (equal (rt/dtype-to-str dt) name)) dt -1)))
+
+  ;; True for a tensor of exactly this dtype and element count.
+  (def- is? ((s rt/TensorSlot) (dt i64) (n i64)) -> bool
+    (and (fx= (dtype s) dt) (fx= (numel s) n)))
+
+  ;; True for the three float formats plans train and pool: f32, bf16 and f16.
+  (def- small-float? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-BF16)) (fx= dt (rt/DT-F16))))
+
+  ;; ---- Scalars ----
+
+  ;; Skips one sign when recognizing program literal spellings.
+  (def- sign-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Magnitude bits of an f64.
+  (def- mag-bits ((x f64)) -> int (u64-and (f64->bits x) 9223372036854775807))
+  ;; True for anything but NaN and the infinities.
+  (def- finite? ((x f64)) -> bool (u64< (mag-bits x) 9218868437227405312))
+  ;; True for NaN only.
+  (def- nan? ((x f64)) -> bool (u64> (mag-bits x) 9218868437227405312))
+  ;; x >= lo, false for NaN.
+  (def- ge? ((x f64) (lo f64)) -> bool (or (f64> x lo) (f64= x lo)))
+  ;; A quiet NaN.
+  (def- qnan () -> f64 (bits->f64 9221120237041090560))
+  ;; Positive infinity.
+  (def- inf () -> f64 (bits->f64 9218868437227405312))
+
+  ;; Integer part of a value whose magnitude is below 2^59.
+  (def- whole ((x f64)) -> i64 (let ((v (f64->int x))) (if (fixnump v) v 0)))
+
+  ;; Hyperparameters use C-locale strtod, including hex floats. Reject partial tokens, ERANGE and non-finite values.
+  (def- num-at ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((s (text-at args i name))
+               ;; One zeroed buffer: an aligned end pointer followed by the NUL-terminated token.
+               (buf (rt/rt-host-alloc! st (fx+ (len s) 9))))
+      (let ((loc (c-newlocale 2 "C" 0)))            ; LC_NUMERIC_MASK
+        (if (= loc 0)
+          (progn (rt/rt-host-free! st buf) (rt/err-val "ERR_OOM" "no memory for the C locale"))
+          (let ((start (fx+ buf 8)) (errno (c-errno)))
+            (ffi-write-bytes start (len s) s)
+            (ffi-write-i32 errno 0 0)
+            (let* ((v (c-strtod-l start buf loc)) (range (fx= (ffi-read-i32 errno 0) 34)) ; ERANGE
+                   (end (ffi-read-ptr buf 0)) (consumed (and (not (= end start)) (= end (fx+ start (len s))))))
+              (c-freelocale loc)
+              (rt/rt-host-free! st buf)
+              (cond
+                ((not consumed) (bad-line (cat "invalid number for " name)))
+                ((or range (not (finite? v))) (bad-line (cat name " is out of range")))
+                (t (rt/ok-val v)))))))))
+
+  ;; True when low[i..) ends a valid C99 nan(<n-char-sequence>) token.
+  (def- nan-tail? ((low str) (i i64)) -> bool
+    (if (fx>= i (len low))
+      nil
+      (let ((c (byte low i)))
+        (cond
+          ((fx= c 41) (fx= (fx+ i 1) (len low)))
+          ((or (fx= c 95) (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)))
+           (nan-tail? low (fx+ i 1)))
+          (t nil)))))
+
+  ;; True when body (unsigned, lowercased) is nan or nan(...).
+  (def- nan-word? ((body str)) -> bool
+    (or (equal body "nan")
+        (and (fx>= (len body) 5) (equal (sub body 0 4) "nan(") (nan-tail? body 4))))
+
+  ;; True when a decimal or hex float token has a non-zero digit before its exponent.
+  (def- nonzero-lit? ((s str) (i i64) (hex bool)) -> bool
+    (if (fx>= i (len s))
+      nil
+      (let ((c (fxor (byte s i) 32)))
+        (cond
+          ((or (fx= c 112) (and (fx= c 101) (not hex))) nil)
+          ((fx= c 120) (nonzero-lit? s (fx+ i 1) t))
+          ((or (and (fx>= c 49) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) t)
+          (t (nonzero-lit? s (fx+ i 1) hex))))))
+
+  ;; Rounds a decimal or C99 hex/nan token once in the C locale whatever the process locale is.
+  (def- text->float ((st rt/RtState) (s str) (wide bool)) -> (pair sym any) !ffi
+    (m/let-ok ((buf (rt/rt-host-alloc! st (fx+ (len s) 1))))
+      (let ((loc (c-newlocale 2 "C" 0)))            ; LC_NUMERIC_MASK
+        (ffi-write-bytes buf (len s) s)
+        (let ((v (cond ((= loc 0) 0.0) (wide (c-strtod-l buf 0 loc)) (t (c-strtof-l buf 0 loc)))))
+          (if (= loc 0) 0 (c-freelocale loc))
+          (rt/rt-host-free! st buf)
+          (if (= loc 0) (rt/err-val "ERR_OOM" "no memory for the C locale") (rt/ok-val v))))))
+
+  ;; Rounds a decimal token to f32 once, in the C locale whatever the process locale is.
+  (def- text->f32 ((st rt/RtState) (s str)) -> (pair sym any) !ffi
+    (text->float st s nil))
+
+  ;; Reads n hexadecimal digits, or -1. 32-bit fields only, so the value stays a fixnum.
+  (def- hex-value ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let* ((b (byte s i))
+             (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                      (t -1))))
+        (if (fx< d 0) -1 (hex-value s (fx+ i 1) end (fx+ (fx* acc 16) d))))))
+
+  ;; Parses a program literal: raw IEEE bits (0x and 8 digits, or 16 for f64), a decimal, a C99 hex float, inf or nan.
+  (def- literal ((st rt/RtState) (s str) (wide bool)) -> (pair sym any) !ffi
+    (let* ((n (len s)) (low (bytes-ascii-downcase s)) (body (sub low (sign-end low 0) n))
+           (neg (and (fx> n 0) (fx= (byte s 0) 45))))
+      (cond
+        ((and (fx= n (if wide 18 10)) (equal (sub low 0 2) "0x")
+              (fx>= (hex-value s 2 10 0) 0) (or (not wide) (fx>= (hex-value s 10 18 0) 0)))
+         (let ((hi (hex-value s 2 10 0)) (lo (if wide (hex-value s 10 18 0) 0)))
+           (cond
+             ((or (fx< hi 0) (fx< lo 0)) (bad-line "invalid literal bits"))
+             (wide (rt/ok-val (bits->f64 (u64-or (u64-shl hi 32) lo))))
+             (t (rt/ok-val (f32-bits->f64 hi))))))
+        ((or (equal body "inf") (equal body "infinity")) (rt/ok-val (if neg (f64- 0.0 (inf)) (inf))))
+        ((nan-word? body) (text->float st s wide))
+        (t
+         ;; Reuse the facade's full decimal/C99 hex grammar and C-locale endptr check.
+         (let ((r (rt/arg-f64 (list s) 0 "literal")))
+           (cond
+             ((and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_OOM")) r)
+             ((eq (car r) 'err) (bad-line "invalid or out-of-range literal"))
+             (t
+              (m/let-ok ((x (if wide r (text->f32 st s))))
+                (if (and (finite? x) (not (and (f64= x 0.0) (nonzero-lit? s 0 nil))))
+                  (rt/ok-val x)
+                  (bad-line "literal is out of range"))))))))))
+
+  ;; ---- Element access ----
+
+  ;; Reads element i of an f32 array.
+  (def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+  ;; Writes element i of an f32 array, rounding to nearest even.
+  (def- f32! ((p i64) (i i64) (x f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) x) 0))
+  ;; Reads element i of an f64 array.
+  (def- f64@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+  ;; Writes element i of an f64 array.
+  (def- f64! ((p i64) (i i64) (x f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx* i 8) x) 0))
+  ;; Reads element i of an f64 array with a byte stride, which is 0 for a repeated value.
+  (def- lane@ ((p i64) (i i64) (stride i64)) -> f64 !ffi (ffi-read-f64 p (fx* i stride)))
+  ;; Reads element i of a bf16 array.
+  (def- bf16@ ((p i64) (i i64)) -> f64 !ffi (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+  ;; Reads element i of an f16 array.
+  (def- f16@ ((p i64) (i i64)) -> f64 !ffi (f16-bits->f32 (ffi-read-u16 p (fx* i 2))))
+
+  ;; Reads element i of an array in any small float format.
+  (def- load-el ((p i64) (dt i64) (i i64)) -> f64 !ffi
+    (cond ((fx= dt (rt/DT-F32)) (f32@ p i)) ((fx= dt (rt/DT-BF16)) (bf16@ p i)) (t (f16@ p i))))
+
+  ;; Writes element i of an array in any small float format, rounding to nearest even.
+  (def- store-el! ((p i64) (dt i64) (i i64) (x f64)) -> i64 !ffi
+    (progn
+      (cond
+        ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) x))
+        ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) (bf16-of (f64->f32-bits x))))
+        (t (ffi-write-u16 p (fx* i 2) (f32->f16-bits x))))
+      0))
+
+  ;; Reads index i of an i32 or i64 tensor. An i64 outside [0, 2^59) becomes -1, which every range check rejects.
+  (def- index@ ((p i64) (wide bool) (i i64)) -> i64 !ffi
+    (if wide
+      (let ((hi (ffi-read-i32 p (fx+ (fx* i 8) 4))))
+        (if (or (fx< hi 0) (fx>= hi 134217728)) -1 (fx+ (fxshl hi 32) (ffi-read-u32 p (fx* i 8)))))
+      (ffi-read-i32 p (fx* i 4))))
+
+  ;; ---- Numeric kernels ----
+
+  ;; Inputs widen to f64, sums run there with fused steps, and each stored f32 is rounded once. A product of two f32
+  ;; values is exact in f64, so the results are the same on every target.
+
+  ;; f32 bits rounded to f16, ties to even. NaN comes out quiet and keeps its sign and top payload.
+  (def- f16-of ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxand (fxshr u 16) 32768) (fxor 32256 (fxand (fxshr u 13) 1023)))
+      (f32->f16-bits (f32-bits->f64 u))))
+  ;; f32 bits rounded to bf16, with the same rules.
+  (def- bf16-of ((u i64)) -> i64
+    (let ((h (fxshr u 16)))
+      (if (fx> (fxand u 2147483647) 2139095040) (fxor h 64) (fxshr (fx+ u (fx+ 32767 (fxand h 1))) 16))))
+
+  ;; Widens elements [i, n) of an f16 array.
+  (def- widen-f16! ((dst i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! dst i (f16-bits->f32 (ffi-read-u16 src (fx* i 2)))) (widen-f16! dst src (fx+ i 1) n))))
+  ;; Widens elements [i, n) of a bf16 array, whose bits are the top half of an f32.
+  (def- widen-bf16! ((dst i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u16 dst (fx* i 4) 0)
+        (ffi-write-u16 dst (fx+ (fx* i 4) 2) (ffi-read-u16 src (fx* i 2)))
+        (widen-bf16! dst src (fx+ i 1) n))))
+  ;; Narrows elements [i, n) to f16 or bf16.
+  (def- narrow-half! ((dst i64) (src i64) (f16 bool) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((u (ffi-read-u32 src (fx* i 4))))
+        (ffi-write-u16 dst (fx* i 2) (if f16 (f16-of u) (bf16-of u)))
+        (narrow-half! dst src f16 (fx+ i 1) n))))
+
+  ;; Adds the products of elements [i, n) to s in order.
+  (def- dot-tail ((x i64) (y i64) (i i64) (n i64) (s f64)) -> f64 !ffi
+    (if (fx>= i n) s (dot-tail x y (fx+ i 1) n (f64-fma (f32@ x i) (f32@ y i) s))))
+
+  ;; One step of a dot product at byte offset k past element i.
+  (def- dot-step ((x i64) (y i64) (i i64) (k i64) (s f64)) -> f64 !ffi
+    (f64-fma (ffi-read-f32 x (fx+ (fx* i 4) k)) (ffi-read-f32 y (fx+ (fx* i 4) k)) s))
+
+  ;; Dot product over elements [i, e), a multiple of 8, in eight interleaved sums that are reduced pairwise.
+  (def- dot-wide ((x i64) (y i64) (i i64) (e i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64)
+                  (s7 f64)) -> f64 !ffi
+    (if (fx>= i e)
+      (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+      (dot-wide x y (fx+ i 8) e (dot-step x y i 0 s0) (dot-step x y i 4 s1) (dot-step x y i 8 s2)
+                (dot-step x y i 12 s3) (dot-step x y i 16 s4) (dot-step x y i 20 s5) (dot-step x y i 24 s6)
+                (dot-step x y i 28 s7))))
+
+  ;; Dot product of two f32 arrays.
+  (def- dot-f32 ((x i64) (y i64) (n i64)) -> f64 !ffi
+    (let ((e (fxand n -8))) (dot-tail x y e n (dot-wide x y 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+
+  ;; Multiplies elements [i, n) by a.
+  (def- scale! ((p i64) (a f64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! p i (f64* a (f32@ p i))) (scale! p a (fx+ i 1) n))))
+
+  ;; Writes the transpose of an m x n f32 matrix from element (i, j) on.
+  (def- transpose! ((dst i64) (src i64) (m i64) (n i64) (i i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= i m) 0)
+      ((fx>= j n) (transpose! dst src m n (fx+ i 1) 0))
+      (t
+       (ffi-write-i32 dst (fx* (fx+ (fx* j m) i) 4) (ffi-read-i32 src (fx* (fx+ (fx* i n) j) 4)))
+       (transpose! dst src m n i (fx+ j 1)))))
+
+  ;; Copies w columns of k elements, stored one after another at b, into k rows of w.
+  (def- pack-columns! ((dst i64) (b i64) (k i64) (w i64) (j i64) (p i64)) -> i64 !ffi
+    (cond
+      ((fx>= j w) 0)
+      ((fx>= p k) (pack-columns! dst (fx+ b (fx* k 4)) k w (fx+ j 1) 0))
+      (t
+       (ffi-write-i32 dst (fx* (fx+ (fx* p w) j) 4) (ffi-read-i32 b (fx* p 4)))
+       (pack-columns! dst b k w j (fx+ p 1)))))
+
+  ;; acc[j] += a0 * b0[j] + a1 * b1[j] + a2 * b2[j] + a3 * b3[j], added in that order.
+  (def- add-rows4! ((acc i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (w i64))
+    -> i64 !ffi
+    (if (fx>= j w)
+      0
+      (progn
+        (ffi-write-f64 acc (fx* j 8)
+                       (f64-fma a3 (f32@ b3 j)
+                                (f64-fma a2 (f32@ b2 j)
+                                         (f64-fma a1 (f32@ b1 j) (f64-fma a0 (f32@ b0 j) (ffi-read-f64 acc (fx* j 8)))))))
+        (add-rows4! acc b0 b1 b2 b3 a0 a1 a2 a3 (fx+ j 1) w))))
+
+  ;; acc[j] += a0 * b0[j].
+  (def- add-row1! ((acc i64) (b0 i64) (a0 f64) (j i64) (w i64)) -> i64 !ffi
+    (if (fx>= j w)
+      0
+      (progn
+        (ffi-write-f64 acc (fx* j 8) (f64-fma a0 (f32@ b0 j) (ffi-read-f64 acc (fx* j 8))))
+        (add-row1! acc b0 a0 (fx+ j 1) w))))
+
+  ;; Adds rows [p, k) of b, each times its element of a. Consecutive elements are as apart in a, and rows bs in b.
+  (def- add-product! ((acc i64) (a i64) (as i64) (b i64) (bs i64) (p i64) (k i64) (w i64)) -> i64 !ffi
+    (let ((row (fx+ b (fx* (fx* p bs) 4))) (step (fx* bs 4)))
+      (cond
+        ((fx>= p k) 0)
+        ((fx>= (fx- k p) 4)
+         (add-rows4! acc row (fx+ row step) (fx+ row (fx* step 2)) (fx+ row (fx* step 3))
+                     (f32@ a (fx* p as)) (f32@ a (fx* (fx+ p 1) as)) (f32@ a (fx* (fx+ p 2) as)) (f32@ a (fx* (fx+ p 3) as))
+                     0 w)
+         (add-product! acc a as b bs (fx+ p 4) k w))
+        (t
+         (add-row1! acc row (f32@ a (fx* p as)) 0 w)
+         (add-product! acc a as b bs (fx+ p 1) k w)))))
+
+  ;; Stores alpha times each sum.
+  (def- store-sums! ((c i64) (acc i64) (alpha f64) (j i64) (w i64)) -> i64 !ffi
+    (if (fx>= j w)
+      0
+      (progn (f32! c j (f64* alpha (ffi-read-f64 acc (fx* j 8)))) (store-sums! c acc alpha (fx+ j 1) w))))
+
+  ;; Fills w columns of output rows [i, m). ars and acs are the row and column strides of op(a).
+  (def- gemm-rows! ((k i64) (alpha f64) (a i64) (ars i64) (acs i64) (b i64) (bs i64) (c i64) (n i64) (acc i64)
+                    (w i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (progn
+        (rt/rt-memset acc 0 (fx* w 8))
+        (add-product! acc (fx+ a (fx* (fx* i ars) 4)) acs b bs 0 k w)
+        (store-sums! (fx+ c (fx* (fx* i n) 4)) acc alpha 0 w)
+        (gemm-rows! k alpha a ars acs b bs c n acc w (fx+ i 1) m))))
+
+  ;; Fills output columns [j, n), 256 at a time so that a block of b stays in cache. ws holds one row of sums, then a
+  ;; packed block of b if that is transposed.
+  (def- gemm-blocks! ((ta bool) (tb bool) (m i64) (n i64) (k i64) (alpha f64) (a i64) (b i64) (c i64) (ws i64)
+                      (j i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (let* ((w (if (fx< (fx- n j) 256) (fx- n j) 256)) (pack (fx+ ws 2048)))
+        (if tb (pack-columns! pack (fx+ b (fx* (fx* j k) 4)) k w 0 0) 0)
+        (gemm-rows! k alpha a (if ta 1 k) (if ta m 1) (if tb pack (fx+ b (fx* j 4))) (if tb w n)
+                    (fx+ c (fx* j 4)) n ws w 0 m)
+        (gemm-blocks! ta tb m n k alpha a b c ws (fx+ j w)))))
+
+  ;; Fills n f32 elements from an array in any small float format.
+  (def- widen! ((dst i64) (src i64) (dt i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (rt/rt-memcpy dst src (fx* n 4)))
+      ((fx= dt (rt/DT-BF16)) (widen-bf16! dst src 0 n))
+      (t (widen-f16! dst src 0 n))))
+
+  ;; Stores n f32 elements in any small float format, rounding to nearest even.
+  (def- narrow! ((dst i64) (dt i64) (src i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (rt/rt-memcpy dst src (fx* n 4)))
+      ((fx= dt (rt/DT-BF16)) (narrow-half! dst src nil 0 n))
+      (t (narrow-half! dst src t 0 n))))
+
+  ;; ---- Overlapping operands ----
+
+  ;; Borrowed tensors can start anywhere in another tensor's memory, so operands are compared as byte ranges. A call
+  ;; lists the two edges of every range [start, start + bytes) as four times the address plus a kind: 0 ends a write,
+  ;; 1 ends a read, 2 starts a read, 3 starts a write. Sorted, ends come before starts at one address, so ranges that
+  ;; only touch don't overlap. User addresses stay below 2^57, which leaves the sums in fixnum range.
+
+  ;; Adds the range of an operand. Absent and empty operands cover no bytes.
+  (def- touch ((edges (list i64)) (s (? rt/TensorSlot)) (write bool)) -> (list i64)
+    (if (or (null s) (fx<= (rt/tensorslot-nbytes s) 0))
+      edges
+      (let* ((a (fx* (ptr s) 4)) (b (fx+ a (fx* (rt/tensorslot-nbytes s) 4))))
+        (cons (fx+ a (if write 3 2)) (cons (fx+ b (if write 0 1)) edges)))))
+
+  ;; Adds operands that are only read.
+  (def- touch-reads ((edges (list i64)) (xs (list (? rt/TensorSlot)))) -> (list i64)
+    (if (null xs) edges (touch-reads (touch edges (car xs) nil) (cdr xs))))
+
+  ;; Walks sorted edges with the number of open reads and writes. A write must open alone, and a read beside no write.
+  (def- edges-ok? ((edges (list i64)) (reads i64) (writes i64)) -> bool
+    (if (null edges) t
+      (case (fxand (car edges) 3)
+        (0 (edges-ok? (cdr edges) reads (fx- writes 1)))
+        (1 (edges-ok? (cdr edges) (fx- reads 1) writes))
+        (2 (if (fx= writes 0) (edges-ok? (cdr edges) (fx+ reads 1) writes) nil))
+        (else (if (fx= (fx+ reads writes) 0) (edges-ok? (cdr edges) reads 1) nil)))))
+
+  ;; True when no written range shares a byte with another range. O(n log n) for n operands.
+  (def- separate? ((edges (list i64))) -> bool
+    (edges-ok? (s/sort-i64s edges) 0 0))
+
+  ;; ---- Shared memory ----
+
+  ;; A view shares its source's memory, and either may be freed first, through rt-tensor-free!, which knows nothing of
+  ;; views. So the first VIEW of a tensor marks it borrowed and hands its memory to a pin: a tensor table slot that is
+  ;; alive but has no handle. No lookup finds a pin, and rt-state-destroy! frees its memory like any other slot's.
+  ;;
+  ;; A ledger says which handle uses which pin. It is an open-addressed table with three i64 per entry: the handle or
+  ;; 0, the pin's slot number or -1 for memory that the runtime doesn't own, and 1 for a view or 0 for a source. Another
+  ;; slot without a handle owns the table. A word in the header area for sibling modules holds that slot's number plus 1.
+  ;;
+  ;; Every verb first looks through a part of the ledger for handles that have died since. When the last handle on a
+  ;; pin is gone, so is the pin.
+  ;;
+  ;; Slot words by byte offset, as cpu.rt_iface lays them out: 8 memory, 56 flags, 128 next free slot. A pin counts its
+  ;; handles in word 16. The ledger's slot has its capacity in 24, its entry count in 32 and its sweep position in 40.
+
+  ;; Header word with the ledger's slot number plus 1.
+  (def- LEDGER-WORD () -> i64 504)
+
+  ;; Reads and writes an i64 at a byte offset.
+  (def- i64@ ((p i64) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
+  (def- i64! ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p off v) 0))
+
+  ;; Address of slot idx. It changes when the tensor table grows.
+  (def- slot-addr ((st rt/RtState) (idx i64)) -> i64 !ffi
+    (fx+ (ffi-read-i64-fx (rt/rtstate-raw st) 64) (fx* idx 144)))
+
+  ;; Takes a slot without a handle from the free list, or returns -1 when the table is full. If the list is empty,
+  ;; allocating and freeing an empty tensor puts a slot on it.
+  (def- take-slot! ((st rt/RtState)) -> i64 !ffi
+    (let ((raw (rt/rtstate-raw st)))
+      (if (fx>= (ffi-read-i64-fx raw 96) 0) 0
+        (let ((r (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 0)))
+          (if (eq (car r) 'ok) (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr r))) r)))
+      (let ((idx (ffi-read-i64-fx raw 96)))
+        (if (fx< idx 0) -1
+          (let ((p (slot-addr st idx)))
+            (ffi-write-i64 raw 96 (i64@ p 128))
+            (rt/rt-memset p 0 144)
+            (i64! p 56 1)
+            idx)))))
+
+  ;; Frees the memory of a slot from take-slot! and puts the slot back on the free list.
+  (def- give-slot! ((st rt/RtState) (idx i64)) -> i64 !ffi
+    (let ((raw (rt/rtstate-raw st)) (p (slot-addr st idx)))
+      (rt/rt-host-free! st (i64@ p 8))
+      (rt/rt-memset p 0 144)
+      (i64! p 128 (ffi-read-i64-fx raw 96))
+      (ffi-write-i64 raw 96 idx)
+      0))
+
+  ;; Address of the ledger's slot, or 0 before the first VIEW.
+  (def- ledger ((st rt/RtState)) -> i64 !ffi
+    (let ((n (ffi-read-i64-fx (rt/rtstate-raw st) (LEDGER-WORD)))) (if (fx= n 0) 0 (slot-addr st (fx- n 1)))))
+
+  ;; First position to try for a handle. Handles count up, and the odd factor spreads them out.
+  (def- home ((h i64) (mask i64)) -> i64
+    (let ((y (fx* (fxand h 268435455) 2654435761))) (fxand (fxxor y (fxshr y 16)) mask)))
+
+  ;; Address of the entry for h, or of the free entry where it belongs. The table is never more than half full.
+  (def- probe ((tab i64) (mask i64) (h i64) (i i64)) -> i64 !ffi
+    (let* ((e (fx+ tab (fx* i 24))) (k (i64@ e 0)))
+      (if (or (fx= k h) (fx= k 0)) e (probe tab mask h (fxand (fx+ i 1) mask)))))
+
+  ;; Entry of a live handle, or 0 if it neither is nor has a view.
+  (def- entry-of ((st rt/RtState) (h i64)) -> i64 !ffi
+    (let ((l (ledger st)))
+      (if (fx= l 0) 0
+        (let* ((mask (fx- (i64@ l 24) 1)) (e (probe (i64@ l 8) mask h (home h mask)))) (if (fx= (i64@ e 0) 0) 0 e)))))
+
+  ;; Adds a handle that has no entry yet, and counts it on its pin.
+  (def- put-entry! ((st rt/RtState) (h i64) (pin i64) (view i64)) -> i64 !ffi
+    (let* ((l (ledger st)) (mask (fx- (i64@ l 24) 1)) (e (probe (i64@ l 8) mask h (home h mask))))
+      (i64! e 0 h) (i64! e 8 pin) (i64! e 16 view)
+      (i64! l 32 (fx+ (i64@ l 32) 1))
+      (if (fx< pin 0) 0 (let ((p (slot-addr st pin))) (i64! p 16 (fx+ (i64@ p 16) 1))))))
+
+  ;; Empties entry gap. Entries after it move back over the hole as long as that keeps them reachable from home.
+  (def- close-gap! ((tab i64) (mask i64) (gap i64) (i i64)) -> i64 !ffi
+    (let* ((e (fx+ tab (fx* i 24))) (hole (fx+ tab (fx* gap 24))) (h (i64@ e 0)) (next (fxand (fx+ i 1) mask)))
+      (cond
+        ((fx= h 0) (rt/rt-memset hole 0 24))
+        ((fx< (fxand (fx- i (home h mask)) mask) (fxand (fx- i gap) mask)) (close-gap! tab mask gap next))
+        (t (rt/rt-memcpy hole e 24) (close-gap! tab mask i next)))))
+
+  ;; Removes entry i, and its pin when this was the last handle on it.
+  (def- drop-entry! ((st rt/RtState) (l i64) (i i64)) -> i64 !ffi
+    (let* ((tab (i64@ l 8)) (mask (fx- (i64@ l 24) 1)) (pin (i64@ tab (fx+ (fx* i 24) 8))))
+      (i64! l 32 (fx- (i64@ l 32) 1))
+      (close-gap! tab mask i (fxand (fx+ i 1) mask))
+      (if (fx< pin 0) 0
+        (let* ((p (slot-addr st pin)) (users (fx- (i64@ p 16) 1)))
+          (if (fx= users 0) (give-slot! st pin) (i64! p 16 users))))))
+
+  ;; Checks the next n entries for dead handles, from where the last sweep stopped.
+  (def- sweep! ((st rt/RtState) (l i64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let* ((i (i64@ l 40)) (h (i64@ (i64@ l 8) (fx* i 24))))
+        (if (or (fx= h 0) (eq (car (rt/rt-tensor-get st h)) 'ok))
+          (progn (i64! l 40 (fxand (fx+ i 1) (fx- (i64@ l 24) 1))) (sweep! st l (fx- n 1)))
+          (progn (drop-entry! st l i) (sweep! st l n))))))
+
+  ;; The sweep before each verb. 64 entries are the whole ledger while it has at most 32 handles, and a constant cost
+  ;; beyond that.
+  (def- release-dead! ((st rt/RtState)) -> i64 !ffi
+    (let ((l (ledger st))) (if (fx= l 0) 0 (sweep! st l 64))))
+
+  ;; Copies entries [i, n) of a table into an empty one.
+  (def- copy-entries! ((dst i64) (mask i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((e (fx+ src (fx* i 24))) (h (i64@ e 0)))
+        (if (fx= h 0) 0 (rt/rt-memcpy (probe dst mask h (home h mask)) e 24))
+        (copy-entries! dst mask src (fx+ i 1) n))))
+
+  ;; Doubles the ledger's table.
+  (def- grow-ledger! ((st rt/RtState) (l i64) (cap i64)) -> (pair sym any) !ffi
+    (m/let-ok ((tab (rt/rt-host-alloc! st (fx* cap 48))))
+      (copy-entries! tab (fx- (fx* cap 2) 1) (i64@ l 8) 0 cap)
+      (rt/rt-host-free! st (i64@ l 8))
+      (i64! l 8 tab) (i64! l 24 (fx* cap 2)) (i64! l 40 0)
+      (rt/ok-val 0)))
+
+  ;; Creates the ledger with room for 64 entries.
+  (def- new-ledger! ((st rt/RtState)) -> (pair sym any) !ffi
+    (m/let-ok ((tab (rt/rt-host-alloc! st 1536)))
+      (let ((idx (take-slot! st)))
+        (if (fx< idx 0)
+          (progn (rt/rt-host-free! st tab) (rt/err-val "ERR_OOM" "tensor table full"))
+          (let ((l (slot-addr st idx)))
+            (i64! l 8 tab) (i64! l 24 64)
+            (ffi-write-i64 (rt/rtstate-raw st) (LEDGER-WORD) (fx+ idx 1))
+            (rt/ok-val 0))))))
+
+  ;; Makes room for two more entries. The table grows only if it stays more than a quarter full without its dead
+  ;; handles, so full sweeps and copies cost O(1) per entry added.
+  (def- reserve-entries! ((st rt/RtState)) -> (pair sym any) !ffi
+    (let* ((l (ledger st)) (cap (if (fx= l 0) 0 (i64@ l 24))))
+      (cond
+        ((fx= l 0) (new-ledger! st))
+        ((fx<= (fx* (fx+ (i64@ l 32) 2) 2) cap) (rt/ok-val 0))
+        (t (sweep! st l cap) (if (fx<= (fx* (i64@ l 32) 4) cap) (rt/ok-val 0) (grow-ledger! st l cap))))))
+
+  ;; Checks the shared view ledger so sibling verbs can reject writes without rejecting writable borrowed sources.
+  (def compat-readonly-view? ((st rt/RtState) (h i64)) -> bool !ffi
+    (let ((e (entry-of st h))) (and (fx> e 0) (fx= (i64@ e 16) 1))))
+
+  ;; Resolves a tensor that the verb writes. Views are read-only.
+  (def- target-at ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((s (slot-at st args i name)))
+      (if (compat-readonly-view? st (rt/tensorslot-handle s))
+        (rt/err-val "ERR_INVALID_ARG" (cat name " is a read-only view")) (rt/ok-val s))))
+
+  ;; ---- CPU_FUSED: program ----
+
+  ;; One instruction. lay bit 0 means the value varies by column, bit 1 by row. deps has a bit for every
+  ;; column-varying instruction this one needs, itself included. src points at an input's first element.
+  (struct Insn (code i64) (a i64) (b i64) (lay i64) (wide bool) (deps i64) (lit f64) (src i64))
+
+  ;; Instruction numbers. ADD through DIV are binary; EXP through GELU are the f32-only activations.
+  (def- op-code ((name str)) -> i64
+    (case name
+      ("input" 0) ("lit" 1) ("sum" 2) ("add" 3) ("sub" 4) ("mul" 5) ("div" 6) ("neg" 7) ("abs" 8) ("sqrt" 9)
+      ("rsqrt" 10) ("relu" 11) ("exp" 12) ("tanh" 13) ("sigmoid" 14) ("silu" 15) ("gelu" 16) ("lit64" 17)
+      ("widen" 18) ("narrow" 19) (else -1)))
+
+  ;; Splits a token at its colons, back to front.
+  (def- fields ((s str) (end i64) (i i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx< i 0) (cons (sub s 0 end) acc))
+      ((fx= (byte s i) 58) (fields s i (fx- i 1) (cons (sub s (fx+ i 1) end) acc)))
+      (t (fields s end (fx- i 1) acc))))
+
+  ;; Column and row extent of a layout.
+  (def- layout-numel ((lay i64) (rows i64) (cols i64)) -> i64
+    (fx* (if (fx= (fxand lay 1) 0) 1 cols) (if (fx= (fxand lay 2) 0) 1 rows)))
+
+  ;; input:<index>:<layout> or input:h:<id>:<layout>.
+  (def- parse-input ((st rt/RtState) (fs (list str)) (i i64) (rows i64) (cols i64) (bound (list str))) -> (pair sym any) !ffi
+    (let* ((direct (and (fx= (length fs) 4) (equal (cadr fs) "h"))) (lay-at (if direct 3 2)))
+      (if (not (or direct (fx= (length fs) 3)))
+        (bad-line "CPU_FUSED input needs an index and a layout")
+        (m/let-ok ((lay (int-in fs lay-at "layout" 0 3))
+                   (k (if direct (rt/ok-val 0) (int-in fs 1 "input index" 0 1152921504606846975)))
+                   (_ (need (or direct (fx< k (length bound))) "ERR_PARSE" "CPU_FUSED input index is out of range"))
+                   (s (if direct (slot-at st fs 2 "input") (slot-at st bound k "input")))
+                   (_ (need (is? s (rt/DT-F32) (layout-numel lay rows cols))
+                            "SHAPE_MISMATCH" "CPU_FUSED input layout or dtype mismatch")))
+          (rt/ok-val (make-insn 0 0 0 lay nil (if (fx= (fxand lay 1) 0) 0 (fxshl 1 i)) 0.0 (ptr s)))))))
+
+  ;; op:<a>:<layout> or op:<a>:<b>:<layout> over earlier instructions. An operand may broadcast into the result,
+  ;; never the other way, and activations keep their f32 kernels, which need a column axis on tall programs.
+  (def- parse-arith ((fs (list str)) (code i64) (i i64) (rows i64) (prog (map i64 Insn))) -> (pair sym any)
+    (let* ((bin (fx<= code 6)) (n (if bin 4 3)))
+      (if (not (fx= (length fs) n))
+        (bad-line (cat "CPU_FUSED " (car fs) " has the wrong number of fields"))
+        (m/let-ok ((a (int-in fs 1 "operand" 0 (fx- i 1)))
+                   (b (if bin (int-in fs 2 "operand" 0 (fx- i 1)) (rt/ok-val a)))
+                   (lay (int-in fs (fx- n 1) "layout" 0 3)))
+          (let* ((x (map-get prog a)) (y (map-get prog b)) (wide (insn-wide x))
+                 (needed (fxor (insn-lay x) (insn-lay y)))
+                 (act (and (fx>= code 12) (fx<= code 16)))
+                 (deps (fxor (insn-deps x) (insn-deps y))))
+            (cond
+              ((not (eq wide (insn-wide y))) (bad-line "CPU_FUSED mixes f32 and f64 operands"))
+              ((or (and (fx= code 18) wide) (and (fx= code 19) (not wide)))
+               (bad-line "CPU_FUSED cast does not match its operand"))
+              ((not (fx= (fxand needed lay) needed)) (bad-line "CPU_FUSED layout drops an operand axis"))
+              ((and act (or wide (and (fx= lay 2) (fx>= rows 16)))) (bad-line "CPU_FUSED activation needs f32 columns"))
+              (t (rt/ok-val (make-insn code a b lay (cond ((fx= code 18) t) ((fx= code 19) nil) (t wide))
+                                       (if (fx= (fxand lay 1) 0) deps (fxor deps (fxshl 1 i))) 0.0 0)))))))))
+
+  ;; Parses instruction i. sums counts the row reductions so far; a program may hold two.
+  (def- parse-insn ((st rt/RtState) (tok str) (i i64) (rows i64) (cols i64) (sums i64) (prog (map i64 Insn))
+                    (bound (list str))) -> (pair sym any) !ffi
+    (let* ((fs (fields tok (len tok) (fx- (len tok) 1) nil)) (code (op-code (car fs))))
+      (cond
+        ((fx< code 0) (bad-line (cat "unknown CPU_FUSED instruction: " tok)))
+        ((fx= code 0) (parse-input st fs i rows cols bound))
+        ((or (fx= code 1) (fx= code 17))
+         (if (not (fx= (length fs) 2)) (bad-line "CPU_FUSED literal needs one value")
+           (m/let-ok ((v (literal st (cadr fs) (fx= code 17))))
+             (rt/ok-val (make-insn code 0 0 0 (fx= code 17) 0 v 0)))))
+        ((fx= code 2)
+         (if (or (not (fx= (length fs) 2)) (fx>= sums 2)) (bad-line "CPU_FUSED allows two sums of one operand")
+           (m/let-ok ((a (int-in fs 1 "operand" 0 (fx- i 1))))
+             (let ((x (map-get prog a)))
+               (if (not (fx= (insn-lay x) 3)) (bad-line "CPU_FUSED sum needs a full matrix operand")
+                 (rt/ok-val (make-insn 2 a a 2 (insn-wide x) 0 0.0 0)))))))
+        (t (parse-arith fs code i rows prog)))))
+
+  ;; Parses the instructions in order.
+  (def- parse-insns ((st rt/RtState) (toks (list str)) (i i64) (rows i64) (cols i64) (sums i64)
+                     (prog (map i64 Insn)) (bound (list str))) -> (pair sym any) !ffi
+    (if (null toks)
+      (rt/ok-val prog)
+      (m/let-ok ((x (parse-insn st (car toks) i rows cols sums prog bound)))
+        (parse-insns st (cdr toks) (fx+ i 1) rows cols (if (fx= (insn-code x) 2) (fx+ sums 1) sums)
+                     (map-put prog i x) bound))))
+
+  ;; ---- CPU_FUSED: execution ----
+
+  ;; Columns evaluated per pass. A register holds this many f64 lanes, so all 32 fit in 128 KiB.
+  (def- LANES () -> i64 512)
+
+  ;; ReLU on the plan's terms: NaN passes through, and -0 becomes +0.
+  (def- relu ((x f64)) -> f64 (if (or (f64> x 0.0) (nan? x)) x 0.0))
+  ;; Flips the sign bit, also of zero and NaN.
+  (def- negate ((x f64)) -> f64 (bits->f64 (u64-xor (f64->bits x) 9223372036854775808)))
+
+  ;; The activations at their limits: NaN passes through, +inf stays, and -inf gives +0.
+  (defmacro at-edges (x expr)
+    `(cond ((finite? ,x) ,expr) ((f64< ,x 0.0) 0.0) (t ,x)))
+
+  ;; Defines one loop over n lanes. Operands are x and y; a stride of 0 repeats a row value. f32 programs round
+  ;; after every instruction, as if each result were its own tensor.
+  (defmacro def-lanes (name expr)
+    `(def- ,name ((o i64) (a i64) (sa i64) (b i64) (sb i64) (wide bool) (i i64) (n i64)) -> i64 !ffi
+       (if (fx>= i n) 0
+         (let* ((x (lane@ a i sa)) (y (lane@ b i sb)) (v ,expr))
+           (f64! o i (if wide v (f32-round v)))
+           (,name o a sa b sb wide (fx+ i 1) n)))))
+
+  (def-lanes lanes-add (f64+ x y))
+  (def-lanes lanes-sub (f64- x y))
+  (def-lanes lanes-mul (f64* x y))
+  (def-lanes lanes-div (f64/ x y))
+  (def-lanes lanes-neg (negate x))
+  (def-lanes lanes-abs (bits->f64 (mag-bits x)))
+  (def-lanes lanes-sqrt (f64sqrt x))
+  (def-lanes lanes-rsqrt (let ((r (f64sqrt x))) (f64/ 1.0 (if wide r (f32-round r)))))
+  (def-lanes lanes-relu (relu x))
+  (def-lanes lanes-exp (math/exp x))
+  (def-lanes lanes-tanh (math/tanh x))
+  (def-lanes lanes-sigmoid (math/sigmoid x))
+  (def-lanes lanes-silu (at-edges x (math/silu x)))
+  (def-lanes lanes-gelu (at-edges x (math/gelu-exact x)))
+  (def-lanes lanes-copy x)
+
+  ;; Loads input lanes from f32 storage.
+  (def- lanes-load ((o i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f64! o i (f32@ src i)) (lanes-load o src (fx+ i 1) n))))
+
+  ;; Stores result lanes to f32 storage.
+  (def- lanes-store ((dst i64) (r i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! dst i (f64@ r i)) (lanes-store dst r (fx+ i 1) n))))
+
+  ;; Address of a register.
+  (def- reg-at ((ws i64) (i i64)) -> i64 (fx+ ws (fx* i (fx* (LANES) 8))))
+
+  ;; Byte stride of an operand: row values repeat across columns.
+  (def- lane-stride ((x Insn)) -> i64 (fx* (fxand (insn-lay x) 1) 8))
+
+  ;; Runs instruction i over n columns starting at col of one row. Sums are handled by run-row-values.
+  (def- run-insn ((prog (map i64 Insn)) (ws i64) (i i64) (row i64) (cols i64) (col i64) (n i64)) -> i64 !ffi
+    (let* ((x (map-get prog i)) (code (insn-code x)) (lay (insn-lay x)) (o (reg-at ws i)) (w (insn-wide x)))
+      (cond
+        ((fx= code 0)
+         (lanes-load o (fx+ (insn-src x) (fx* (case lay (3 (fx+ (fx* row cols) col)) (2 row) (1 col) (else 0)) 4)) 0 n))
+        ((or (fx= code 1) (fx= code 17)) (f64! o 0 (insn-lit x)))
+        (t
+         (let ((a (reg-at ws (insn-a x))) (sa (lane-stride (map-get prog (insn-a x))))
+               (b (reg-at ws (insn-b x))) (sb (lane-stride (map-get prog (insn-b x)))))
+           (case code
+             (3 (lanes-add o a sa b sb w 0 n)) (4 (lanes-sub o a sa b sb w 0 n))
+             (5 (lanes-mul o a sa b sb w 0 n)) (6 (lanes-div o a sa b sb w 0 n))
+             (7 (lanes-neg o a sa b sb w 0 n)) (8 (lanes-abs o a sa b sb w 0 n))
+             (9 (lanes-sqrt o a sa b sb w 0 n)) (10 (lanes-rsqrt o a sa b sb w 0 n))
+             (11 (lanes-relu o a sa b sb w 0 n)) (12 (lanes-exp o a sa b sb w 0 n))
+             (13 (lanes-tanh o a sa b sb w 0 n)) (14 (lanes-sigmoid o a sa b sb w 0 n))
+             (15 (lanes-silu o a sa b sb w 0 n)) (16 (lanes-gelu o a sa b sb w 0 n))
+             (else (lanes-copy o a sa b sb w 0 n))))))))
+
+  ;; Runs the column-varying instructions named in deps, in program order.
+  (def- run-deps ((prog (map i64 Insn)) (ws i64) (deps i64) (i i64) (row i64) (cols i64) (col i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= deps 0) 0)
+      (t
+       (if (fx= (fxand deps 1) 1) (run-insn prog ws i row cols col n) 0)
+       (run-deps prog ws (fxshr deps 1) (fx+ i 1) row cols col n))))
+
+  ;; Zeroes n f64 accumulator lanes starting at i.
+  (def- zero-lanes! ((acc i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f64! acc i 0.0) (zero-lanes! acc (fx+ i 1) n))))
+
+  ;; Accumulates 16-lane f32 chunks into acc[0..15], matching C's AVX-512 lane-wise reduction.
+  (def- add-lanes-16! ((acc i64) (r i64) (i i64) (full i64)) -> i64 !ffi
+    (if (fx>= i full)
+      0
+      (progn
+        (add-chunk-16! acc (fx+ r (fx* i 8)) 0)
+        (add-lanes-16! acc r (fx+ i 16) full))))
+
+  ;; Adds one 16-element f32 chunk lane-wise into acc[0..15].
+  (def- add-chunk-16! ((acc i64) (r i64) (j i64)) -> i64 !ffi
+    (if (fx>= j 16)
+      0
+      (progn
+        (f64! acc j (f32-round (f64+ (f64@ acc j) (f64@ r j))))
+        (add-chunk-16! acc r (fx+ j 1)))))
+
+  ;; Pairwise fold of step lanes with their upper half in f32: 8+8 -> 4+4 -> 2+2 -> 1+1.
+  (def- fold-pair-f32! ((acc i64) (step i64) (j i64)) -> i64 !ffi
+    (if (fx>= j step)
+      0
+      (progn
+        (f64! acc j (f32-round (f64+ (f64@ acc j) (f64@ acc (fx+ j step)))))
+        (fold-pair-f32! acc step (fx+ j 1)))))
+
+  ;; Completes the AVX-512 16-lane pairwise tree fold and returns the scalar f32 sum.
+  (def- fold-lanes-16! ((acc i64)) -> f64 !ffi
+    (fold-pair-f32! acc 8 0)
+    (fold-pair-f32! acc 4 0)
+    (fold-pair-f32! acc 2 0)
+    (f32-round (f64+ (f64@ acc 0) (f64@ acc 1))))
+
+  ;; Adds lanes in index order: f64 for wide operands, else rounding to f32 at every step.
+  (def- add-lanes ((r i64) (wide bool) (i i64) (n i64) (s f64)) -> f64 !ffi
+    (if (fx>= i n) s
+      (let ((v (f64+ s (f64@ r i)))) (add-lanes r wide (fx+ i 1) n (if wide v (f32-round v))))))
+
+  ;; Sums a matrix operand over one row. f32 sums use C's AVX-512 16-lane pairwise tree reduction.
+  (def- row-sum ((prog (map i64 Insn)) (ws i64) (a i64) (acc i64) (row i64) (cols i64) (col i64) (s f64)) -> f64 !ffi
+    (if (fx>= col cols) s
+      (let* ((n (fxmin2 (LANES) (fx- cols col))) (x (map-get prog a)) (r (reg-at ws a)))
+        (run-deps prog ws (insn-deps x) 0 row cols col n)
+        (if (insn-wide x)
+          (row-sum prog ws a acc row cols (fx+ col n) (add-lanes r t 0 n s))
+          (let ((full (fxand n -16)))
+            (if (fx= col 0) (zero-lanes! acc 0 16) 0)
+            (add-lanes-16! acc r 0 full)
+            (if (fx< (fx+ col n) cols)
+              (row-sum prog ws a acc row cols (fx+ col n) 0.0)
+              (add-lanes r nil full n (fold-lanes-16! acc))))))))
+
+  ;; Evaluates the values that are constant across a row, including both sums.
+  (def- run-row-values ((prog (map i64 Insn)) (ws i64) (i i64) (count i64) (row i64) (cols i64)) -> i64 !ffi
+    (if (fx>= i count) 0
+      (let ((x (map-get prog i)))
+        (cond
+          ((fx= (insn-code x) 2)
+           (let ((acc (fx+ ws (fx* count (fx* (LANES) 8)))))
+             (f64! (reg-at ws i) 0 (row-sum prog ws (insn-a x) acc row cols 0 0.0))))
+          ((fx= (fxand (insn-lay x) 1) 0) (run-insn prog ws i row cols 0 1))
+          (t 0))
+        (run-row-values prog ws (fx+ i 1) count row cols))))
+
+  ;; Writes the program result for the columns of one row.
+  (def- run-row ((prog (map i64 Insn)) (ws i64) (out i64) (last i64) (row i64) (cols i64) (col i64)) -> i64 !ffi
+    (if (fx>= col cols) 0
+      (let ((n (fxmin2 (LANES) (fx- cols col))))
+        (run-deps prog ws (insn-deps (map-get prog last)) 0 row cols col n)
+        (lanes-store (fx+ out (fx* (fx+ (fx* row cols) col) 4)) (reg-at ws last) 0 n)
+        (run-row prog ws out last row cols (fx+ col n)))))
+
+  ;; Runs the program row by row.
+  (def- run-program ((prog (map i64 Insn)) (ws i64) (out i64) (count i64) (row i64) (rows i64) (cols i64)) -> i64 !ffi
+    (if (fx>= row rows) 0
+      (progn
+        (run-row-values prog ws 0 count row cols)
+        (run-row prog ws out (fx- count 1) row cols 0)
+        (run-program prog ws out count (fx+ row 1) rows cols))))
+
+  ;; Splits the tokens at "--" into instructions and bound inputs.
+  (def- split-bound ((toks (list str)) (acc (list str))) -> (pair (list str) (list str))
+    (cond
+      ((null toks) (cons (reverse acc) nil))
+      ((equal (car toks) "--") (cons (reverse acc) (cdr toks)))
+      (t (split-bound (cdr toks) (cons (car toks) acc)))))
+
+  ;; CPU_FUSED: one bounded elementwise program over a rows x cols result, with row sums.
+  (def- plan-cpu-fused ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((rows (int-in args 0 "rows" 1 17179869184)) (cols (int-in args 1 "cols" 1 17179869184)))
+      (let* ((parts (split-bound (cddr args) nil)) (toks (car parts)) (count (length toks)) (total (size* rows cols)))
+        (m/let-ok ((_ (need (and (fx>= total 0) (fx<= total 17179869184) (or (fx= rows 1) (fx= (fxand cols 15) 0)))
+                            "ERR_PARSE" "CPU_FUSED dimensions are too large or not a multiple of 16 columns"))
+                   (_ (need (and (fx>= count 1) (fx<= count 32)) "ERR_PARSE" "CPU_FUSED needs 1 to 32 instructions"))
+                   (prog (parse-insns st toks 0 rows cols 0 (map) (cdr parts))))
+          (let* ((last (map-get prog (fx- count 1))) (lay (insn-lay last)))
+            (m/let-ok ((_ (need (and (not (insn-wide last)) (or (fx= lay 3) (and (fx= rows 1) (fx= lay 1))))
+                                "ERR_PARSE" "CPU_FUSED must end in a full f32 result"))
+                       (ws (rt/rt-host-ws! st (fx+ (fx* count (fx* (LANES) 8)) 128)))
+                       (out (rt/rt-tensor-alloc! st (rt/DT-F32) (list rows cols) nil)))
+              (run-program prog ws (ptr out) count 0 rows cols)
+              (done out)))))))
+
+  ;; ---- PAGED_ATTN_APPEND ----
+
+  ;; Validated decode step: pool geometry, the page table, and the token count n including the new one.
+  (struct Decode (k i64) (v i64) (table i64) (nk i64) (bs i64) (hd i64) (n i64) (scale f64))
+
+  ;; Number of physical blocks in a pool of [blocks, nk, bs, hd] f32, stored with that shape or flat, or -1.
+  (def- pool-blocks ((s rt/TensorSlot) (nk i64) (bs i64) (hd i64)) -> i64
+    (let ((sh (rt/tensorslot-shape s)) (block (size* (size* nk bs) hd)))
+      (cond
+        ((or (not (fx= (dtype s) (rt/DT-F32))) (fx<= block 0) (not (fx= (fxmod (numel s) block) 0))) -1)
+        ((or (fx= (length sh) 1) (and (fx= (length sh) 4) (equal (cdr sh) (list nk bs hd)))) (fx/ (numel s) block))
+        (t -1))))
+
+  ;; True when pages [i, used) of the table name blocks of the pool.
+  (def- pages-ok? ((table i64) (blocks i64) (i i64) (used i64)) -> bool !ffi
+    (or (fx>= i used)
+        (let ((p (ffi-read-i32 table (fx* i 4))))
+          (and (fx>= p 0) (fx< p blocks) (pages-ok? table blocks (fx+ i 1) used)))))
+
+  ;; Element offset of one head's row for logical position i.
+  (def- kv-row ((c Decode) (head i64) (i i64)) -> i64 !ffi
+    (let ((bs (decode-bs c)))
+      (fx* (fx+ (fx* (fx+ (fx* (ffi-read-i32 (decode-table c) (fx* (fx/ i bs) 4)) (decode-nk c)) head) bs) (fxmod i bs))
+           (decode-hd c))))
+
+  ;; Copies the new token's K and V rows of every head into the pools.
+  (def- append-token! ((c Decode) (k i64) (v i64) (head i64)) -> i64 !ffi
+    (if (fx>= head (decode-nk c)) 0
+      (let* ((bytes (fx* (decode-hd c) 4)) (dst (fx* (kv-row c head (fx- (decode-n c) 1)) 4)) (src (fx* head bytes)))
+        (rt/rt-memcpy (fx+ (decode-k c) dst) (fx+ k src) bytes)
+        (rt/rt-memcpy (fx+ (decode-v c) dst) (fx+ v src) bytes)
+        (append-token! c k v (fx+ head 1)))))
+
+  ;; Writes the scores of one query row and returns their maximum. A score of -inf masks its key; any other
+  ;; non-finite score makes the maximum NaN.
+  (def- decode-scores! ((c Decode) (q i64) (head i64) (ws i64) (i i64) (top f64)) -> f64 !ffi
+    (if (fx>= i (decode-n c)) top
+      (let* ((hd (decode-hd c)) (k (fx+ (decode-k c) (fx* (kv-row c head i) 4)))
+             (s (f64* (dot-f32 q k hd) (decode-scale c))))
+        (f64! ws i s)
+        (decode-scores! c q head ws (fx+ i 1)
+                        (cond ((nan? top) top) ((finite? s) (if (f64> s top) s top)) ((f64< s 0.0) top) (t (qnan)))))))
+
+  ;; acc += p * v over f64 accumulators and an f32 row.
+  (def- add-scaled-row! ((acc i64) (v i64) (p f64) (j i64) (d i64)) -> i64 !ffi
+    (if (fx>= j d) 0 (progn (f64! acc j (f64+ (f64@ acc j) (f64* p (f32@ v j)))) (add-scaled-row! acc v p (fx+ j 1) d))))
+
+  ;; Accumulates the weighted values of the unmasked keys and returns the total weight.
+  (def- decode-values! ((c Decode) (head i64) (ws i64) (acc i64) (top f64) (i i64) (total f64)) -> f64 !ffi
+    (if (fx>= i (decode-n c)) total
+      (let ((s (f64@ ws i)))
+        (if (not (finite? s))
+          (decode-values! c head ws acc top (fx+ i 1) total)
+          (let ((p (math/exp (f64- s top))))
+            (add-scaled-row! acc (fx+ (decode-v c) (fx* (kv-row c head i) 4)) p 0 (decode-hd c))
+            (decode-values! c head ws acc top (fx+ i 1) (f64+ total p)))))))
+
+  ;; Writes acc / total, or one value everywhere when there is nothing to average.
+  (def- decode-store! ((out i64) (acc i64) (total f64) (empty f64) (j i64) (d i64)) -> i64 !ffi
+    (if (fx>= j d) 0
+      (progn
+        (f32! out j (if (f64> total 0.0) (f64/ (f64@ acc j) total) empty))
+        (decode-store! out acc total empty (fx+ j 1) d))))
+
+  ;; Attends every query head over positions [0, n). Consecutive query heads share a KV head.
+  (def- decode-heads! ((c Decode) (q i64) (out i64) (ws i64) (nh i64) (h i64)) -> i64 !ffi
+    (if (fx>= h nh) 0
+      (let* ((hd (decode-hd c)) (row (fx* (fx* h hd) 4)) (head (fx/ h (fx/ nh (decode-nk c))))
+             (acc (fx+ ws (fx* (decode-n c) 8)))
+             (top (decode-scores! c (fx+ q row) head ws 0 (f64- 0.0 (inf)))))
+        (rt/rt-memset acc 0 (fx* hd 8))
+        (decode-store! (fx+ out row) acc (if (finite? top) (decode-values! c head ws acc top 0 0.0) 0.0)
+                       (if (nan? top) (qnan) 0.0) 0 hd)
+        (decode-heads! c q out ws nh (fx+ h 1)))))
+
+  ;; Checks the write position against the page table, then appends and attends. The context length includes the
+  ;; new token, so slot must be (table[(len - 1) / bs], (len - 1) mod bs).
+  (def- append-and-attend ((st rt/RtState) (q rt/TensorSlot) (k rt/TensorSlot) (v rt/TensorSlot) (c Decode)
+                           (slot i64) (blocks i64) (width i64) (nh i64)) -> (pair sym any) !ffi
+    (let* ((n (decode-n c)) (bs (decode-bs c)) (table (decode-table c)) (page (if (fx> n 0) (fx/ (fx- n 1) bs) -1)))
+      (m/let-ok ((_ (need (and (fx> n 0) (fx< page width) (fx= (ffi-read-i32 slot 4) (fxmod (fx- n 1) bs))
+                               (fx= (ffi-read-i32 slot 0) (ffi-read-i32 table (fx* page 4))))
+                          "BAD_ARGS" "decode write slot does not match context"))
+                 (_ (need (pages-ok? table blocks 0 (fx+ page 1)) "BAD_ARGS" "decode page outside the KV pool"))
+                 (ws (rt/rt-host-ws! st (fx* (fx+ n (decode-hd c)) 8)))
+                 (out (rt/rt-tensor-alloc! st (rt/DT-F32) (rt/tensorslot-shape q) nil)))
+        (append-token! c (ptr k) (ptr v) 0)
+        (decode-heads! c (ptr q) (ptr out) ws nh 0)
+        (done out))))
+
+  ;; PAGED_ATTN_APPEND: stores one token's K and V in the paged pools, then decodes that token.
+  (def- plan-paged-append ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_ (need (fx= (length args) 14) "ERR_PARSE" "PAGED_ATTN_APPEND expects 14 arguments"))
+               (nh (int-in args 8 "nh" 1 2147483647)) (nk (int-in args 9 "nk" 1 2147483647))
+               (width (int-in args 10 "width" 1 2147483647)) (bs (int-in args 11 "block size" 1 64))
+               (hd (int-in args 12 "head dim" 1 2147483647)) (sc (text-at args 13 "scale")) (scale (literal st sc nil))
+               (_ (need (and (fx= (fxand bs (fx- bs 1)) 0) (fx= (fxmod nh nk) 0) (f64> scale 0.0) (finite? scale))
+                        "ERR_PARSE" "PAGED_ATTN_APPEND geometry or scale is invalid"))
+               (q (slot-at st args 0 "q")) (k (slot-at st args 1 "k")) (v (slot-at st args 2 "v"))
+               (kp (target-at st args 3 "k_pool")) (vp (target-at st args 4 "v_pool")) (tb (slot-at st args 5 "table"))
+               (ln (slot-at st args 6 "len")) (sl (slot-at st args 7 "slot")))
+      (let ((blocks (pool-blocks kp nk bs hd)) (i32 (rt/DT-I32)) (f32 (rt/DT-F32)) (kv (size* nk hd)))
+        (m/let-ok ((_ (need (and (fx> blocks 0) (fx= blocks (pool-blocks vp nk bs hd)) (is? q f32 (size* nh hd))
+                                 (is? k f32 kv) (is? v f32 kv) (is? tb i32 width) (is? ln i32 1) (is? sl i32 2))
+                            "BAD_SHAPE" "invalid paged decode geometry"))
+                   ;; The page table is read again after the append, so an append must not be able to change it.
+                   (_ (need (separate? (touch-reads (touch (touch nil kp t) vp t) (list q k v tb ln sl)))
+                            "ALIAS_ERR" "a KV pool aliases another operand")))
+          (append-and-attend st q k v
+                             (make-decode (ptr kp) (ptr vp) (ptr tb) nk bs hd (ffi-read-i32 (ptr ln) 0) scale)
+                             (ptr sl) blocks width nh)))))
+
+  ;; ---- LT_GEMM and LT_GEMM_ACC ----
+
+  ;; What follows the product: the activation (0 none, 1 relu, 2 gelu, 3 silu), whether a bias is required, and
+  ;; the gradient form (none, or the bias gradient of B, of A, or of B behind a ReLU mask).
+  (struct Epilogue (act i64) (bias bool) (grad sym))
+
+  ;; Epilogue names. The tf32 suffix picks a GPU path and changes nothing here.
+  (def- epilogue ((name str)) -> (? Epilogue)
+    (let* ((n (len name)) (tf (and (fx> n 5) (equal (sub name (fx- n 5) n) "_tf32"))))
+      (case (if tf (sub name 0 (fx- n 5)) name)
+        ("none" (make-epilogue 0 nil 'none)) ("bias" (make-epilogue 0 t 'none))
+        ("relu" (make-epilogue 1 nil 'none)) ("relu_bias" (make-epilogue 1 t 'none))
+        ("gelu" (make-epilogue 2 nil 'none)) ("gelu_bias" (make-epilogue 2 t 'none))
+        ("silu" (make-epilogue 3 nil 'none)) ("silu_bias" (make-epilogue 3 t 'none))
+        ("bgradb" (make-epilogue 0 t 'b)) ("bgrada" (make-epilogue 0 t 'a))
+        ("drelu_bgrad" (make-epilogue 0 t 'mask))
+        (else nil))))
+
+  ;; One checked GEMM call. extra is C for LT_GEMM_ACC, the mask for drelu_bgrad, else nil.
+  (struct Gemm (ep Epilogue) (a rt/TensorSlot) (b rt/TensorSlot) (bias (? rt/TensorSlot)) (extra (? rt/TensorSlot))
+               (m i64) (n i64) (k i64) (ta bool) (tb bool) (odt i64))
+
+  ;; Tanh GELU as plans define it: exact limits past |x| = 10, and NaN passes through.
+  (def- gelu-tanh ((x f64)) -> f64
+    (cond
+      ((or (nan? x) (f64> x 10.0)) x)
+      ((f64< x -10.0) (if (finite? x) -0.0 0.0))
+      (t (math/gelu-tanh x))))
+
+  ;; Applies ReLU (1), GELU (2) or SiLU (3) to n f32 values in place.
+  (def- activate! ((g i64) (act i64) (i i64) (n i64)) -> i64 !ffi
+    (if (or (fx>= i n) (fx= act 0)) 0
+      (let ((x (f32@ g i)))
+        (f32! g i (case act (1 (relu x)) (2 (gelu-tanh x)) (else (at-edges x (math/silu x)))))
+        (activate! g act (fx+ i 1) n))))
+
+  ;; Rounds n f32 values to a half format, where the product of half inputs is stored before its epilogue.
+  (def- quantize! ((g i64) (dt i64) (i i64) (n i64)) -> i64 !ffi
+    (if (or (fx>= i n) (fx= dt (rt/DT-F32))) 0
+      (let ((x (f32@ g i)))
+        (f32! g i (if (fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (bf16-of (f64->f32-bits x)) 16))
+                    (f16-bits->f32 (f32->f16-bits x))))
+        (quantize! g dt (fx+ i 1) n))))
+
+  ;; g[i] += s[i mod w] with one f32 rounding; w = n adds a whole matrix, w = N a bias to every row.
+  (def- add-cyclic! ((g i64) (s i64) (dt i64) (w i64) (j i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((k (if (fx= j w) 0 j)))
+        (f32! g i (f64+ (f32@ g i) (load-el s dt k)))
+        (add-cyclic! g s dt w (fx+ k 1) (fx+ i 1) n))))
+
+  ;; f32 sum of k elements from base, step apart.
+  (def- strided-sum ((p i64) (dt i64) (base i64) (step i64) (i i64) (k i64) (s f64)) -> f64 !ffi
+    (if (fx>= i k) s
+      (strided-sum p dt (fx+ base step) step (fx+ i 1) k (f32-round (f64+ s (load-el p dt base))))))
+
+  ;; Writes a bias gradient: element o is the sum over K of op(B)[., o] or op(A)[o, .].
+  (def- bias-grad! ((dst rt/TensorSlot) (x rt/TensorSlot) (by-row bool) (w i64) (k i64) (o i64)) -> i64 !ffi
+    (if (fx>= o w) 0
+      (progn
+        (store-el! (ptr dst) (dtype dst) o
+                   (strided-sum (ptr x) (dtype x) (if by-row (fx* o k) o) (if by-row 1 w) 0 k 0.0))
+        (bias-grad! dst x by-row w k (fx+ o 1)))))
+
+  ;; Bytes in one mask row: a bit per column, padded to 128 columns.
+  (def- mask-stride ((n i64)) -> i64 (fx* (fx/ (fx+ n 127) 128) 16))
+
+  ;; Zeroes the masked-out elements of column c and returns the f32 column sum.
+  (def- mask-column! ((g i64) (mask i64) (stride i64) (m i64) (n i64) (c i64) (r i64) (s f64)) -> f64 !ffi
+    (if (fx>= r m) s
+      (let* ((i (fx+ (fx* r n) c)) (bits (ffi-read-u8 mask (fx+ (fx* r stride) (fxshr c 3))))
+             (x (if (fx= (fxand (fxshr bits (fxand c 7)) 1) 1) (f32@ g i) 0.0)))
+        (f32! g i x)
+        (mask-column! g mask stride m n c (fx+ r 1) (f32-round (f64+ s x))))))
+
+  ;; Applies the ReLU mask and writes each column sum to the bias gradient.
+  (def- masked-grad! ((dst rt/TensorSlot) (g i64) (mask i64) (m i64) (n i64) (c i64)) -> i64 !ffi
+    (if (fx>= c n) 0
+      (progn
+        (store-el! (ptr dst) (dtype dst) c (mask-column! g mask (mask-stride n) m n c 0 0.0))
+        (masked-grad! dst g mask m n (fx+ c 1)))))
+
+  ;; Epilogue of a finished product g, in f32. Parsing guarantees the bias of a gradient form and the mask of a
+  ;; masked one; the null branches only narrow their types.
+  (def- finish-gemm! ((x Gemm) (g i64) (mn i64)) -> i64 !ffi
+    (let* ((ep (gemm-ep x)) (grad (epilogue-grad ep)) (bias (gemm-bias x)) (extra (gemm-extra x))
+           (m (gemm-m x)) (n (gemm-n x)) (k (gemm-k x)))
+      (cond
+        ((eq grad 'none)
+         (if (null bias) 0 (add-cyclic! g (ptr bias) (dtype bias) n 0 0 mn))
+         (if (null extra) 0 (add-cyclic! g (ptr extra) (dtype extra) mn 0 0 mn))
+         (activate! g (epilogue-act ep) 0 mn))
+        ((null bias) 0)
+        ((eq grad 'b) (bias-grad! bias (gemm-b x) (gemm-tb x) n k 0))
+        ((eq grad 'a) (bias-grad! bias (gemm-a x) (not (gemm-ta x)) m k 0))
+        ((null extra) 0)
+        (t (masked-grad! bias g (ptr extra) m n 0)))))
+
+  ;; Multiplies in f32 workspace, then stores in the output format. f32 operands are read where they are.
+  (def- run-gemm ((st rt/RtState) (x Gemm) (mk i64) (kn i64) (mn i64)) -> (pair sym any) !ffi
+    (let* ((a (gemm-a x)) (b (gemm-b x)) (dt (dtype a)) (half (not (fx= dt (rt/DT-F32))))
+           (m (gemm-m x)) (n (gemm-n x)) (k (gemm-k x)) (ta (gemm-ta x)) (tb (gemm-tb x))
+           (sums (fx+ 2048 (if tb (fx* (fx* k (fxmin2 n 256)) 4) 0))))
+      (m/let-ok ((ws (rt/rt-host-ws! st (fx+ sums (fx* (fx+ mn (if half (fx+ mk kn) 0)) 4))))
+                 (out (rt/rt-tensor-alloc! st (gemm-odt x) (list m n) nil)))
+        (let* ((g (fx+ ws sums)) (ap (if half (fx+ g (fx* mn 4)) (ptr a))) (bp (if half (fx+ g (fx* (fx+ mn mk) 4)) (ptr b))))
+          (if half (progn (widen! ap (ptr a) dt mk) (widen! bp (ptr b) dt kn)) 0)
+          (gemm-blocks! ta tb m n k 1.0 ap bp g ws 0)
+          (quantize! g dt 0 mn)
+          (finish-gemm! x g mn)
+          (narrow! (ptr out) (gemm-odt x) g mn)
+          (done out)))))
+
+  ;; Dtype and element count of an optional operand, or -1.
+  (def- opt-dtype ((s (? rt/TensorSlot))) -> i64 (if (null s) -1 (dtype s)))
+  (def- opt-numel ((s (? rt/TensorSlot))) -> i64 (if (null s) -1 (numel s)))
+
+  ;; Checks dtypes, sizes and aliases, in the order plans report them.
+  (def- check-gemm ((st rt/RtState) (x Gemm) (acc bool)) -> (pair sym any) !ffi
+    (let* ((a (gemm-a x)) (b (gemm-b x)) (bias (gemm-bias x)) (extra (gemm-extra x))
+           (m (gemm-m x)) (n (gemm-n x)) (k (gemm-k x)) (grad (epilogue-grad (gemm-ep x))) (writes (not (eq grad 'none)))
+           (mk (size* m k)) (kn (size* k n)) (mn (size* m n)) (width (if (eq grad 'a) m n))
+           (masked (eq grad 'mask)) (mask-bytes (size* m (mask-stride n)))
+           (bdt (opt-dtype bias)) (bn (opt-numel bias)) (xdt (opt-dtype extra)) (xn (opt-numel extra)))
+      (m/let-ok ((_ (need (and (fx= (dtype a) (dtype b)) (small-float? (dtype a)) (or (null bias) (small-float? bdt))
+                               (or (not acc) (small-float? xdt)))
+                          "BAD_DTYPE" "LT_GEMM needs matching f32 / bf16 / f16 host A and B"))
+                 (_ (need (and (fx>= mk 0) (fx>= kn 0) (fx>= mn 0) (fx>= (numel a) mk) (fx>= (numel b) kn)
+                               (or (null bias) (fx>= bn width))
+                               ;; A bias gradient in another format than A must have exactly one element per sum.
+                               (or (not writes) (fx= bdt (dtype a)) (fx= bn width))
+                               (or (not acc) (fx>= xn mn)))
+                          "SHAPE_MISMATCH" "LT_GEMM bias / shape mismatch"))
+                 (_ (need (or (not writes) (separate? (touch-reads (touch nil bias t) (list a b extra))))
+                          "SHAPE_MISMATCH" "LT_GEMM bias gradient aliases an operand"))
+                 (_ (need (or (not masked) (and (fx= xdt (rt/DT-U8)) (fx>= mask-bytes 0) (fx>= xn mask-bytes)))
+                          "SHAPE_MISMATCH" "LT_GEMM drelu_bgrad aux mismatch")))
+        (run-gemm st x mk kn mn))))
+
+  ;; Parses the output dtype at token i, or takes the default when the line ends before it.
+  (def- out-dtype ((args (list str)) (i i64) (default i64)) -> (pair sym any)
+    (if (fx= (length args) i) (rt/ok-val default)
+      (m/let-ok ((s (text-at args i "dtype")))
+        (let ((dt (wire-dtype s)))
+          (if (small-float? dt) (rt/ok-val dt) (bad-line "LT_GEMM output must be f32, bf16 or f16"))))))
+
+  ;; Parses the operands and dimensions of a line whose epilogue is known.
+  (def- parse-gemm ((st rt/RtState) (args (list str)) (acc bool) (ep Epilogue)) -> (pair sym any) !ffi
+    (let* ((masked (eq (epilogue-grad ep) 'mask)) (d (if (or acc masked) 5 4)) (n (length args)) (dim 2147483647))
+      (m/let-ok ((_ (need (or (not acc) (eq (epilogue-grad ep) 'none)) "ERR_PARSE" "LT_GEMM_ACC takes no gradient epilogue"))
+                 (_ (need (or (fx= n (fx+ d 5)) (fx= n (fx+ d 6))) "ERR_PARSE" "wrong number of LT_GEMM arguments"))
+                 (bias-tok (text-at args 3 "bias"))
+                 (_ (need (eq (epilogue-bias ep) (not (equal bias-tok "none")))
+                          "ERR_PARSE" "LT_GEMM epilogue and bias disagree"))
+                 (m (int-in args d "M" 1 dim)) (nn (int-in args (fx+ d 1) "N" 1 dim)) (k (int-in args (fx+ d 2) "K" 1 dim))
+                 (ta (int-in args (fx+ d 3) "ta" 0 1)) (tb (int-in args (fx+ d 4) "tb" 0 1))
+                 (a (slot-at st args 1 "a")) (odt (out-dtype args (fx+ d 5) (dtype a))) (b (slot-at st args 2 "b"))
+                 (bias (if (eq (epilogue-grad ep) 'none) (opt-slot-at st args 3 "bias")
+                         (target-at st args 3 "bias gradient")))
+                 (extra (if (or acc masked) (slot-at st args 4 (if acc "c" "mask")) (rt/ok-val nil))))
+        (check-gemm st (make-gemm ep a b bias extra m nn k (fx= ta 1) (fx= tb 1) odt) acc))))
+
+  ;; Parses and runs either GEMM verb. LT_GEMM_ACC adds C and takes no gradient epilogue.
+  (def- plan-gemm ((st rt/RtState) (args (list str)) (acc bool)) -> (pair sym any) !ffi
+    (m/let-ok ((name (text-at args 0 "epilogue")))
+      (let ((ep (epilogue name)))
+        (if (null ep) (bad-line (cat "unknown LT_GEMM epilogue: " name)) (parse-gemm st args acc ep)))))
+
+  ;; LT_GEMM: a product with an optional bias and activation, or with a bias gradient.
+  (def- plan-lt-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (plan-gemm st args nil))
+
+  ;; LT_GEMM_ACC: the same with C added before the activation.
+  (def- plan-lt-gemm-acc ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (plan-gemm st args t))
+
+  ;; ---- GRAD_NORM_MULTI ----
+
+  ;; True for a tensor that can hold an optimizer state.
+  (def- state-ok? ((s rt/TensorSlot)) -> bool
+    (and (fx= (dtype s) (rt/DT-F32)) (fx>= (numel s) 64)))
+
+  ;; Collects the gradients, which share one of f32 and bf16 and must not overlap the state. edges starts with the
+  ;; state's range.
+  (def- grad-slots ((st rt/RtState) (toks (list str)) (edges (list i64)) (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (if (null toks)
+      (m/let-ok ((_ (need (separate? edges) "ERR_INVALID_ARG" "invalid/mixed/aliased grad"))) (rt/ok-val (reverse acc)))
+      (m/let-ok ((g (slot-at st toks 0 "grad"))
+                 (_ (need (and (or (fx= (dtype g) (rt/DT-F32)) (fx= (dtype g) (rt/DT-BF16)))
+                               (or (null acc) (fx= (dtype g) (dtype (car acc)))))
+                          "ERR_INVALID_ARG" "invalid/mixed/aliased grad")))
+        (grad-slots st (cdr toks) (touch edges g nil) (cons g acc)))))
+
+  ;; Adds the squares of the scaled gradient in f64, and sets bad to 1 on any non-finite value.
+  (def- norm-loop ((p i64) (dt i64) (inv f64) (i i64) (n i64) (sum f64) (bad i64)) -> (values f64 i64) !ffi
+    (if (fx>= i n) (values sum bad)
+      (let ((g (f32-round (f64* (load-el p dt i) inv))))
+        (norm-loop p dt inv (fx+ i 1) n (f64+ (f64* g g) sum) (if (finite? g) bad 1)))))
+
+  ;; Accumulates every gradient into the state.
+  (def- accumulate-norm! ((state i64) (grads (list rt/TensorSlot)) (inv f64)) -> i64 !ffi
+    (if (null grads) 0
+      (mv-let (sum bad) (norm-loop (ptr (car grads)) (dtype (car grads)) inv 0 (numel (car grads))
+                                   (ffi-read-f64 state 0) (ffi-read-u32 state 8))
+        (ffi-write-f64 state 0 sum)
+        (ffi-write-i32 state 8 bad)
+        (accumulate-norm! state (cdr grads) inv))))
+
+  ;; Clip factor min(1, max_norm / (norm + 1e-6)), or 1 without a limit. A NaN norm gives NaN.
+  (def- clip-factor ((norm f64) (max-norm f64)) -> f64
+    (if (not (f64> max-norm 0.0)) 1.0
+      (let ((c (f32-round (f64* (f32-round (f64/ 1.0 (f32-round (f64+ norm (f32-round 0.000001))))) (f32-round max-norm)))))
+        (if (or (nan? c) (f64< c 1.0)) c 1.0))))
+
+  ;; Publishes the norm, the found_inf flag and the clip factor, and resets the accumulator for the next round.
+  (def- finalize-norm! ((state i64) (max-norm f64)) -> i64 !ffi
+    (let* ((sum (ffi-read-f64 state 0)) (norm (f32-round (f64sqrt sum))))
+      (ffi-write-f32 state 16 norm)
+      (ffi-write-f32 state 72 sum)
+      (ffi-write-f32 state 20 (if (fx= (ffi-read-u32 state 8) 0) 0.0 1.0))
+      (ffi-write-f32 state 24 (clip-factor norm max-norm))
+      (ffi-write-f64 state 0 0.0)
+      (ffi-write-i32 state 8 0)
+      (ffi-write-u8 state 96 2)
+      0))
+
+  ;; GRAD_NORM_MULTI: global gradient norm over K tensors. Flag 1 divides by the loss scale; flag 2 only
+  ;; accumulates, so that a later call can add more tensors to the same norm.
+  (def- plan-grad-norm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((max-norm (num-at st args 1 "max_norm")) (flags (int-in args 2 "flags" 0 3)) (k (int-in args 3 "K" 1 512))
+               (_ (need (and (fx= (length args) (fx+ k 4)) (ge? max-norm 0.0) (finite? (f32-round max-norm)))
+                        "ERR_PARSE" "bad GRAD_NORM_MULTI arguments"))
+               (state (target-at st args 0 "state"))
+               (_ (need (state-ok? state) "ERR_INVALID_ARG" "optimizer state must be f32[64]"))
+               (grads (grad-slots st (cdr (cdr (cdr (cdr args)))) (touch nil state t) nil))
+               (out (status-slot st)))
+      (let ((p (ptr state)))
+        (accumulate-norm! p grads (if (fx= (fxand flags 1) 0) 1.0 (f32-round (f64/ 1.0 (ffi-read-f32 p 52)))))
+        (if (fx= (fxand flags 2) 0) (finalize-norm! p max-norm) (ffi-write-u8 p 96 1))
+        (done out))))
+
+  ;; ---- EMB_BAG_MULTI and EMB_BAG_BWD_MULTI ----
+
+  ;; One checked bag table. src is the table going forward and the bag gradient going backward.
+  (struct Bags (mean bool) (src rt/TensorSlot) (ix rt/TensorSlot) (offs rt/TensorSlot) (psw (? rt/TensorSlot))
+               (out rt/TensorSlot) (v i64) (d i64) (l i64) (b i64))
+
+  ;; True for the two index formats.
+  (def- index-dtype? ((s rt/TensorSlot)) -> bool
+    (or (fx= (dtype s) (rt/DT-I32)) (fx= (dtype s) (rt/DT-I64))))
+
+  ;; True when the operands of a table fit its dimensions. Weights exist only for sums, and a table gradient is
+  ;; always f32.
+  (def- bags-ok? ((t0 Bags) (bwd bool)) -> bool
+    (let* ((vd (size* (bags-v t0) (bags-d t0))) (bd (size* (bags-b t0) (bags-d t0))) (l (bags-l t0))
+           (src (bags-src t0)) (out (bags-out t0)) (psw (bags-psw t0)))
+      (and (fx>= vd 0) (fx>= bd 0) (fx>= (size* l 1) 0) (fx>= (size* (bags-b t0) 1) 0)
+           (small-float? (dtype src)) (small-float? (dtype out)) (or (not bwd) (fx= (dtype out) (rt/DT-F32)))
+           (index-dtype? (bags-ix t0)) (index-dtype? (bags-offs t0))
+           (fx= (numel src) (if bwd bd vd)) (fx= (numel out) (if bwd vd bd))
+           (fx>= (numel (bags-ix t0)) l) (fx> (numel (bags-offs t0)) (bags-b t0))
+           (or (null psw) (and (not (bags-mean t0)) (small-float? (dtype psw)) (fx>= (numel psw) l))))))
+
+  ;; Parses one table from its ten tokens. L = -1 means every index.
+  (def- parse-bags ((st rt/RtState) (toks (list str)) (bwd bool)) -> (pair sym any) !ffi
+    (m/let-ok ((mode (text-at toks 0 "mode"))
+               (_ (need (or (equal mode "sum") (equal mode "mean")) "ERR_PARSE" "bag mode must be sum or mean"))
+               (v (int-at toks 6 "V")) (d (int-at toks 7 "D")) (l (int-at toks 8 "L")) (b (int-at toks 9 "B"))
+               (_ (need (and (fx>= v 0) (fx>= d 0) (fx>= l -1) (fx>= b 0)) "ERR_PARSE" "negative bag dimension"))
+               (src (slot-at st toks 1 "table")) (ix (slot-at st toks 2 "indices")) (offs (slot-at st toks 3 "offsets"))
+               (psw (opt-slot-at st toks 4 "weights")) (out (target-at st toks 5 "out")))
+      (let ((t0 (make-bags (equal mode "mean") src ix offs psw out v d (if (fx< l 0) (numel ix) l) b)))
+        (if (bags-ok? t0 bwd) (rt/ok-val t0) (rt/err-val "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table")))))
+
+  ;; Drops n elements.
+  (def- skip ((xs (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null xs)) xs (skip (cdr xs) (fx- n 1))))
+
+  ;; First n elements.
+  (def- take ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Parses every table and checks that no written buffer overlaps another operand of the call.
+  (def- parse-all-bags ((st rt/RtState) (toks (list str)) (bwd bool) (edges (list i64)) (acc (list Bags))) -> (pair sym any) !ffi
+    (if (null toks)
+      (if (separate? edges) (rt/ok-val (reverse acc)) (rt/err-val "ERR_INVALID_ARG" "overlapping EMB_BAG_MULTI buffers"))
+      (m/let-ok ((t0 (parse-bags st toks bwd)))
+        (parse-all-bags st (skip toks 10) bwd
+                        (touch-reads (touch edges (bags-out t0) t) (list (bags-src t0) (bags-ix t0) (bags-offs t0) (bags-psw t0)))
+                        (cons t0 acc)))))
+
+  ;; Defines dst[c] += src[c] * a * b over f32 dst, rounding to f32 at every step. load decodes the source format.
+  (defmacro def-add-row (name load)
+    `(def- ,name ((dst i64) (src i64) (a f64) (b f64) (c i64) (d i64)) -> i64 !ffi
+       (if (fx>= c d) 0
+         (progn
+           (f32! dst c (f64+ (f32@ dst c) (f32-round (f64* (f32-round (f64* (,load src c) a)) b))))
+           (,name dst src a b (fx+ c 1) d)))))
+
+  (def-add-row add-row-f32 f32@)
+  (def-add-row add-row-bf16 bf16@)
+  (def-add-row add-row-f16 f16@)
+
+  ;; Adds row r of a table in any small float format.
+  (def- add-row! ((dst i64) (src rt/TensorSlot) (r i64) (a f64) (b f64) (d i64)) -> i64 !ffi
+    (let* ((dt (dtype src)) (p (fx+ (ptr src) (fx* (fx* r d) (rt/dtype-size dt)))))
+      (cond
+        ((fx= dt (rt/DT-F32)) (add-row-f32 dst p a b 0 d))
+        ((fx= dt (rt/DT-BF16)) (add-row-bf16 dst p a b 0 d))
+        (t (add-row-f16 dst p a b 0 d)))))
+
+  ;; Pools positions [p, e) of bag b: table rows into dst going forward, the bag gradient into table rows going
+  ;; backward. Indices outside the table are skipped.
+  (def- bag-rows! ((t0 Bags) (bwd bool) (dst i64) (b i64) (scale f64) (p i64) (e i64)) -> i64 !ffi
+    (if (fx>= p e) 0
+      (let* ((ix (bags-ix t0)) (r (index@ (ptr ix) (fx= (dtype ix) (rt/DT-I64)) p)) (d (bags-d t0)) (psw (bags-psw t0))
+             (w (if (null psw) 1.0 (load-el (ptr psw) (dtype psw) p))))
+        (cond
+          ((or (fx< r 0) (fx>= r (bags-v t0))) 0)
+          (bwd (add-row! (fx+ dst (fx* (fx* r d) 4)) (bags-src t0) b scale w d))
+          (t (add-row! dst (bags-src t0) r w 1.0 d)))
+        (bag-rows! t0 bwd dst b scale (fx+ p 1) e))))
+
+  ;; Runs bags [b, B). An empty, reversed or out-of-range bag pools nothing; going forward it is still written, as
+  ;; zeros. row is a D-wide f32 accumulator. mean divides by the bag length, counting skipped indices.
+  (def- run-bags! ((t0 Bags) (bwd bool) (row i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (bags-b t0)) 0
+      (let* ((offs (bags-offs t0)) (wide (fx= (dtype offs) (rt/DT-I64)))
+             (s (index@ (ptr offs) wide b)) (e (index@ (ptr offs) wide (fx+ b 1)))
+             (live (and (fx>= s 0) (fx<= e (bags-l t0)) (fx< s e)))
+             (scale (if (and live (bags-mean t0) (fx> (fx- e s) 1)) (f32-round (f64/ 1.0 (f32-round (f64 (fx- e s))))) 1.0))
+             (d (bags-d t0)) (out (bags-out t0)))
+        (if bwd
+          (if live (bag-rows! t0 t (ptr out) b scale s e) 0)
+          (progn
+            (rt/rt-memset row 0 (fx* d 4))
+            (if live (bag-rows! t0 nil row b 1.0 s e) 0)
+            (if (f64= scale 1.0) 0 (scale! row scale 0 d))
+            (narrow! (fx+ (ptr out) (fx* (fx* b d) (rt/dtype-size (dtype out)))) (dtype out) row d)))
+        (run-bags! t0 bwd row (fx+ b 1)))))
+
+  ;; Runs every table. A table gradient starts from zero even when no bag reaches it.
+  (def- run-all-bags! ((ts (list Bags)) (bwd bool) (row i64)) -> i64 !ffi
+    (if (null ts) 0
+      (progn
+        (if bwd (rt/rt-memset (ptr (bags-out (car ts))) 0 (rt/tensorslot-nbytes (bags-out (car ts)))) 0)
+        (if (fx= (bags-d (car ts)) 0) 0 (run-bags! (car ts) bwd row 0))
+        (run-all-bags! (cdr ts) bwd row))))
+
+  ;; Widest row among the tables that have bags. The others write nothing, so their width costs no workspace.
+  (def- widest ((ts (list Bags)) (d i64)) -> i64
+    (if (null ts) d (widest (cdr ts) (if (fx= (bags-b (car ts)) 0) d (fxmax2 d (bags-d (car ts)))))))
+
+  ;; Parses and runs either embedding-bag verb.
+  (def- plan-bags ((st rt/RtState) (args (list str)) (bwd bool)) -> (pair sym any) !ffi
+    (m/let-ok ((k (int-in args 0 "K" 1 192))
+               (_ (need (fx= (length args) (fx+ (fx* k 10) 1)) "ERR_PARSE" "bad EMB_BAG_MULTI arguments"))
+               (ts (parse-all-bags st (cdr args) bwd nil nil))
+               (_ (need (fx>= (size* (widest ts 0) 1) 0) "ERR_INVALID_ARG" "EMB_BAG_MULTI row is too wide"))
+               (row (rt/rt-host-ws! st (if bwd 0 (fx* (widest ts 0) 4))))
+               (out (status-slot st)))
+      (run-all-bags! ts bwd row)
+      (done out)))
+
+  ;; EMB_BAG_MULTI: pools K embedding tables into caller-owned outputs.
+  (def- plan-emb-bag ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (plan-bags st args nil))
+
+  ;; EMB_BAG_BWD_MULTI: scatters K bag gradients into dense table gradients.
+  (def- plan-emb-bag-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (plan-bags st args t))
+
+  ;; ---- ROWWISE_ADAGRAD_MULTI ----
+
+  ;; One checked table: weights and gradients [v, d], one accumulator per row.
+  (struct RowTable (w rt/TensorSlot) (g rt/TensorSlot) (acc rt/TensorSlot) (v i64) (d i64))
+
+  ;; Hyperparameters in f32, and the Philox counter and key of a stochastic-rounding step on f16 weights.
+  (struct RowStep (lr f64) (eps f64) (wd f64) (f16 bool) (tick i64) (key (pair i64 i64)))
+
+  ;; Parses the tables. Weights are f16 with flag 2 and f32 without; gradients and accumulators are f32.
+  (def- parse-row-tables ((st rt/RtState) (toks (list str)) (f16 bool) (edges (list i64)) (acc (list RowTable))) -> (pair sym any) !ffi
+    (cond
+      ((and (null toks) (separate? edges)) (rt/ok-val (reverse acc)))
+      ((null toks) (rt/err-val "ERR_INVALID_ARG" "overlapping ROWWISE_ADAGRAD_MULTI buffers"))
+      (t
+       (m/let-ok ((v (int-at toks 3 "V")) (d (int-at toks 4 "D"))
+                  (_ (need (and (fx>= v 0) (fx>= d 0)) "ERR_PARSE" "negative ROWWISE_ADAGRAD_MULTI dimension"))
+                  (w (target-at st toks 0 "weights")) (g (slot-at st toks 1 "grad")) (a (target-at st toks 2 "accumulator"))
+                  (_ (need (and (is? w (if f16 (rt/DT-F16) (rt/DT-F32)) (size* v d)) (is? g (rt/DT-F32) (size* v d))
+                                (is? a (rt/DT-F32) v))
+                           "ERR_INVALID_ARG" "invalid ROWWISE_ADAGRAD_MULTI table")))
+         (parse-row-tables st (skip toks 5) f16 (touch (touch (touch edges w t) a t) g nil)
+                           (cons (make-rowtable w g a v d) acc))))))
+
+  ;; SplitMix64 finalizer step: multiply after folding the high bits down.
+  (def- mix ((z int) (shift i64) (mul int)) -> int
+    (u64* (u64-xor z (u64-shr z shift)) mul))
+
+  ;; Narrows a u64 below 2^32 to i64.
+  (def- word ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Philox key of table i for the plan operation at index op. Both halves come from one 64-bit hash of the
+  ;; position and the table shape, so every table of every operation draws its own stream.
+  (def- table-key ((op i64) (i i64) (v i64) (d i64)) -> (pair i64 i64)
+    (let* ((z0 (u64-xor (u64-xor (u64-xor (u64-shl op 32) (u64* i 13787848793156543929)) (u64-shl v 21)) d))
+           (z2 (mix (mix z0 30 13787848793156543929) 27 10723151780598845931))
+           (seed (u64-xor 11400714819323198485 (u64-xor z2 (u64-shr z2 31)))))
+      (cons (word (u64-and seed 4294967295)) (fxxor (word (u64-shr seed 32)) 1381450052))))
+
+  ;; Rounds an f32 value to one of its two f16 neighbors, up with probability equal to the lost fraction. Below
+  ;; 2^-14 the value counts steps of 2^-24, and its fraction is compared with 24 random bits; an exact tie needs
+  ;; more than half of one random step to round up.
+  (def- f16-sr ((x f64) (rnd i64)) -> i64
+    (let* ((u (f64->f32-bits x)) (mag (fxand u 2147483647)) (sign (fxand (fxshr u 16) 32768)))
+      (cond
+        ((fx> mag 2139095040) (fxor (fxor sign 32256) (fxshr (fxand mag 8388607) 13)))
+        ((fx>= mag 947912704) (fxor sign (fxmin2 31744 (fx- (fxshr (fx+ mag (fxand rnd 8191)) 13) 114688))))
+        (t
+         (let* ((steps (f64* (f32-bits->f64 mag) 16777216.0)) (q (whole steps))
+                (lost (f64* (f64- steps (f64 q)) 16777216.0)) (su (whole lost)) (sk (fxshr rnd 8)))
+           (fxor sign (if (or (fx> su sk) (and (fx= su sk) (f64> (f64- lost (f64 su)) 0.5))) (fx+ q 1) q)))))))
+
+  ;; Column c of a row's gradient with coupled weight decay.
+  (def- row-grad ((s RowStep) (w i64) (g i64) (c i64)) -> f64 !ffi
+    (let ((gv (f32@ g c)))
+      (if (f64= (rowstep-wd s) 0.0) gv
+        (f32-round (f64+ gv (f32-round (f64* (rowstep-wd s) (if (rowstep-f16 s) (f16@ w c) (f32@ w c)))))))))
+
+  ;; Adds the squares of a row into 32 interleaved f32 sums. Returns whether any raw gradient is non-zero.
+  (def- square-lanes! ((s RowStep) (w i64) (g i64) (ls i64) (c i64) (d i64) (live bool)) -> bool !ffi
+    (if (fx>= c d) live
+      (let ((ge (row-grad s w g c)) (lane (fxand c 31)))
+        (f32! ls lane (f64+ (f32@ ls lane) (f32-round (f64* ge ge))))
+        (square-lanes! s w g ls (fx+ c 1) d (or live (not (f64= (f32@ g c) 0.0)))))))
+
+  ;; Folds the upper half of the sums onto the lower half until one is left: 16, 8, 4, 2, 1.
+  (def- fold-lanes ((ls i64) (half i64) (i i64)) -> f64 !ffi
+    (cond
+      ((fx= half 0) (f32@ ls 0))
+      ((fx>= i half) (fold-lanes ls (fxshr half 1) 0))
+      (t (f32! ls i (f64+ (f32@ ls i) (f32@ ls (fx+ i half)))) (fold-lanes ls half (fx+ i 1)))))
+
+  ;; Moves the weights of one row. The step size is shared by the row unless lr / denom overflows or vanishes,
+  ;; in which case each column divides on its own.
+  (def- update-row! ((s RowStep) (w i64) (g i64) (r i64) (denom f64) (step f64) (shared bool) (c i64) (d i64)) -> i64 !ffi
+    (if (fx>= c d) 0
+      (let* ((ge (row-grad s w g c)) (f16 (rowstep-f16 s))
+             (move (f32-round (if shared (f64* ge step) (f64* (rowstep-lr s) (f32-round (f64/ ge denom))))))
+             (x (f32-round (f64- (if f16 (f16@ w c) (f32@ w c)) move))))
+        (if f16
+          (ffi-write-u16 w (fx* c 2)
+                         (f16-sr x (car (ph/philox-4x32-10
+                                          (list (fxand c 4294967295) (fxand r 4294967295) (fxshr r 32) (rowstep-tick s))
+                                          (rowstep-key s)))))
+          (ffi-write-f32 w (fx* c 4) x))
+        (update-row! s w g r denom step shared (fx+ c 1) d))))
+
+  ;; Updates rows [r, V). Without weight decay a row whose gradient is all zero is left alone.
+  (def- update-rows! ((s RowStep) (x RowTable) (ls i64) (r i64)) -> i64 !ffi
+    (if (fx>= r (rowtable-v x)) 0
+      (let* ((d (rowtable-d x)) (w (fx+ (ptr (rowtable-w x)) (fx* (fx* r d) (if (rowstep-f16 s) 2 4))))
+             (g (fx+ (ptr (rowtable-g x)) (fx* (fx* r d) 4))) (ap (ptr (rowtable-acc x))))
+        (rt/rt-memset ls 0 128)
+        (if (or (square-lanes! s w g ls 0 d nil) (not (f64= (rowstep-wd s) 0.0)))
+          (let* ((sq (fold-lanes ls 16 0)) (old (f32@ ap r))
+                 (new (if (f64= sq 0.0) old (f32-round (f64+ old (f32-round (f64/ sq (f32-round (f64 d))))))))
+                 (denom (f32-round (f64+ (f32-round (f64sqrt new)) (rowstep-eps s))))
+                 (step (f32-round (f64/ (rowstep-lr s) denom)))
+                 (shared (and (finite? step) (or (f64= (rowstep-lr s) 0.0) (not (f64= step 0.0))))))
+            (if (f64= sq 0.0) 0 (f32! ap r new))
+            (update-row! s w g r denom step shared 0 d))
+          0)
+        (update-rows! s x ls (fx+ r 1)))))
+
+  ;; Updates every table, giving each its own random stream.
+  (def- update-tables! ((s RowStep) (xs (list RowTable)) (op i64) (i i64) (ls i64)) -> i64 !ffi
+    (if (null xs) 0
+      (let ((x (car xs)))
+        (if (or (fx= (rowtable-v x) 0) (fx= (rowtable-d x) 0)) 0
+          (update-rows! (if (rowstep-f16 s) (rowstep-with-key s (table-key op i (rowtable-v x) (rowtable-d x))) s) x ls 0))
+        (update-tables! s (cdr xs) op (fx+ i 1) ls))))
+
+  ;; Counter word of a stochastic-rounding step: the optimizer step plus the skipped steps, modulo 2^32.
+  (def- rounding-tick ((state i64)) -> i64 !ffi
+    (let ((step (ffi-read-f32 state 48)))
+      (fxand (fx+ (if (and (ge? step 0.0) (not (f64> step 16777216.0))) (whole step) 0) (ffi-read-u32 state 76))
+             4294967295)))
+
+  ;; Plan position from a trailing op=<index> token.
+  (def- op-index ((args (list str)) (n i64)) -> (pair sym any)
+    (if (fx= (length args) n) (rt/ok-val 0)
+      (m/let-ok ((s (text-at args n "op index")))
+        (if (and (fx= (length args) (fx+ n 1)) (fx> (len s) 3) (equal (sub s 0 3) "op="))
+          (int-in (list (sub s 3 (len s))) 0 "op index" 0 65535)
+          (bad-line "bad ROWWISE_ADAGRAD_MULTI arguments")))))
+
+  ;; ROWWISE_ADAGRAD_MULTI: one Adagrad step with a single accumulator per row, over K tables. Flag 1 takes the
+  ;; learning rate from the state; flag 2 trains f16 weights with stochastic rounding.
+  (def- plan-row-adagrad ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((lr (num-at st args 1 "lr")) (eps (num-at st args 2 "eps")) (wd (num-at st args 3 "wd"))
+               (flags (int-in args 4 "flags" 0 3)) (k (int-in args 5 "K" 1 384))
+               (op (op-index args (fx+ (fx* k 5) 6))) (state-tok (text-at args 0 "state"))
+               (_ (need (and (ge? lr 0.0) (ge? wd 0.0) (f64> (f32-round eps) 0.0) (finite? (f32-round lr))
+                             (finite? (f32-round eps)) (finite? (f32-round wd))
+                             (or (fx= flags 0) (not (equal state-tok "none"))))
+                        "ERR_PARSE" "bad ROWWISE_ADAGRAD_MULTI arguments"))
+               (state (opt-slot-at st args 0 "state"))
+               (_ (need (or (null state) (state-ok? state)) "ERR_INVALID_ARG" "optimizer state must be f32[64]"))
+               (tables (parse-row-tables st (take (skip args 6) (fx* k 5) nil) (fx= (fxand flags 2) 2)
+                                         (touch nil state nil) nil))
+               (ls (rt/rt-host-ws! st 128))
+               (out (status-slot st)))
+      (let ((f16 (fx= (fxand flags 2) 2)) (sp (if (null state) 0 (ptr state))))
+        (update-tables! (make-rowstep (f32-round (if (fx= (fxand flags 1) 1) (ffi-read-f64 sp 88) lr))
+                                      (f32-round eps) (f32-round wd) f16 (if f16 (rounding-tick sp) 0) (cons 0 0))
+                        tables op 0 ls)
+        (done out))))
+
+  ;; ---- MUON_GNS_MULTI_STEP ----
+
+  ;; One checked tensor: f32 master weights and momentum, and a gradient and model copy in f32 or bf16.
+  (struct MuonTensor (w rt/TensorSlot) (g rt/TensorSlot) (buf rt/TensorSlot) (model rt/TensorSlot) (r i64) (c i64))
+
+  ;; Hyperparameters in f32, the gradient clip factor, and whether a non-finite norm skips the update.
+  (struct MuonStep (lr f64) (mom f64) (iters i64) (eps f64) (wd f64) (flags i64) (clip f64) (skip bool))
+
+  ;; True when a flag bit is set: 1 use the clip factor, 4 Nesterov, 8 zero gradients, 32 learning rate from the
+  ;; state, 64 leave the norm round for a later step, 128 scale updates to a fixed RMS.
+  (def- flag? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
+
+  ;; Rounds to bf16 and back.
+  (def- bf16r ((x f64)) -> f64 (f32-bits->f64 (fxshl (bf16-of (f64->f32-bits x)) 16)))
+
+  ;; dst[j] += x * q[j], rounding the product and the sum to f32.
+  (def- axpy-r! ((dst i64) (q i64) (x f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (progn (f32! dst j (f64+ (f32@ dst j) (f32-round (f64* x (f32@ q j))))) (axpy-r! dst q x (fx+ j 1) n))))
+
+  ;; Accumulates one product row in order of k.
+  (def- gemm-row! ((o i64) (p i64) (q i64) (k i64) (kd i64) (n i64)) -> i64 !ffi
+    (if (fx>= k kd) 0
+      (progn (axpy-r! o (fx+ q (fx* (fx* k n) 4)) (f32@ p k) 0 n) (gemm-row! o p q (fx+ k 1) kd n))))
+
+  ;; o[j] = bf16(alpha * o[j] + beta * r[j]); r = 0 drops the second term.
+  (def- blend-row! ((o i64) (r i64) (alpha f64) (beta f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (let* ((v (f32-round (f64* alpha (f32@ o j)))))
+        (f32! o j (bf16r (if (fx= r 0) v (f32-round (f64+ v (f32-round (f64* beta (f32@ r j))))))))
+        (blend-row! o r alpha beta (fx+ j 1) n))))
+
+  ;; O = bf16(alpha * P Q + beta * R) over row-major f32 storage, P [rows, kd] and Q [kd, n]. Sums run over k in
+  ;; order with f32 rounding, so results are independent of the host.
+  (def- gemm-r! ((o i64) (p i64) (q i64) (r i64) (alpha f64) (beta f64) (i i64) (rows i64) (kd i64) (n i64)) -> i64 !ffi
+    (if (fx>= i rows) 0
+      (let* ((row (fx* (fx* i n) 4)) (op (fx+ o row)))
+        (rt/rt-memset op 0 (fx* n 4))
+        (gemm-row! op (fx+ p (fx* (fx* i kd) 4)) q 0 kd n)
+        (blend-row! op (if (fx= r 0) 0 (fx+ r row)) alpha beta 0 n)
+        (gemm-r! o p q r alpha beta (fx+ i 1) rows kd n))))
+
+  ;; Newton-Schulz iterations X <- 3.4445 X - 4.775 A X + 2.0315 A^2 X with A = X X^T, which drive the singular
+  ;; values of the m x n matrix X toward 1. xt, a and b are scratch. Returns the buffer holding the result.
+  (def- newton-schulz! ((x i64) (y i64) (xt i64) (a i64) (b i64) (m i64) (n i64) (it i64)) -> i64 !ffi
+    (if (fx= it 0) x
+      (progn
+        (transpose! xt x m n 0 0)
+        (gemm-r! a x xt 0 1.0 0.0 0 m n m)
+        (gemm-r! b a a a (f32-round 2.0315) (f32-round -4.775) 0 m m m)
+        (gemm-r! y b x x 1.0 (f32-round 3.4445) 0 m m n)
+        (newton-schulz! y x xt a b m n (fx- it 1)))))
+
+  ;; Clipped gradient element.
+  (def- muon-grad ((s MuonStep) (g i64) (dt i64) (i i64)) -> f64 !ffi
+    (f32-round (f64* (load-el g dt i) (muonstep-clip s))))
+
+  ;; Update direction from the gradient and the new momentum: the momentum, or its Nesterov lookahead.
+  (def- muon-dir ((s MuonStep) (g f64) (buf f64)) -> f64
+    (if (flag? (muonstep-flags s) 4) (f32-round (f64+ g (f32-round (f64* (muonstep-mom s) buf)))) buf))
+
+  ;; Advances the momentum and returns the f64 sum of squares of the update direction.
+  (def- momentum! ((s MuonStep) (g i64) (dt i64) (buf i64) (i i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx>= i n) sum
+      (let* ((gv (muon-grad s g dt i)) (bv (f32-round (f64+ (f32-round (f64* (muonstep-mom s) (f32@ buf i))) gv)))
+             (u (muon-dir s gv bv)))
+        (f32! buf i bv)
+        (momentum! s g dt buf (fx+ i 1) n (f64+ sum (f64* u u))))))
+
+  ;; Position of element i in X, which is the transpose of a tall R x C matrix and the matrix itself otherwise.
+  (def- wide-index ((i i64) (r i64) (c i64)) -> i64
+    (if (fx> r c) (fx+ (fx* (fxmod i c) r) (fx/ i c)) i))
+
+  ;; Fills X with the update direction divided by its Frobenius norm, in bf16.
+  (def- normalize! ((s MuonStep) (g i64) (dt i64) (buf i64) (x i64) (r i64) (c i64) (inv f64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((u (muon-dir s (muon-grad s g dt i) (f32@ buf i))))
+        (f32! x (wide-index i r c) (bf16r (f32-round (f64* u inv))))
+        (normalize! s g dt buf x r c inv (fx+ i 1) n))))
+
+  ;; Caps a factor at the largest f32, so that it never turns a zero into NaN.
+  (def- cap-f32 ((x f64)) -> f64 (if (f64< x 3.4028234663852886e38) x 3.4028234663852886e38))
+
+  ;; Update length per tensor: 0.2 sqrt(max(R, C)) for a fixed RMS, else sqrt(max(1, R / C)).
+  (def- muon-scale ((r i64) (c i64) (flags i64)) -> f64
+    (if (flag? flags 128)
+      (f32-round (f64* (f32-round 0.2) (f32-round (f64sqrt (f32-round (f64 (fxmax2 r c)))))))
+      (let ((q (f32-round (f64/ (f32-round (f64 r)) (f32-round (f64 c))))))
+        (f32-round (f64sqrt (if (f64> q 1.0) q 1.0))))))
+
+  ;; Applies decoupled weight decay and the orthogonal update, then stores the model copy.
+  (def- apply-update! ((w i64) (model i64) (dt i64) (x i64) (r i64) (c i64) (keep f64) (step f64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((v (f32-round (f64- (f32-round (f64* (f32@ w i) keep)) (f32-round (f64* step (f32@ x (wide-index i r c))))))))
+        (f32! w i v)
+        (if (and (nan? v) (fx= dt (rt/DT-BF16))) (ffi-write-u16 model (fx* i 2) 32767) (store-el! model dt i v))
+        (apply-update! w model dt x r c keep step (fx+ i 1) n))))
+
+  ;; Workspace elements for one tensor: X, its successor and its transpose, and two m x m matrices.
+  (def- muon-work ((r i64) (c i64)) -> i64
+    (let ((mn (size* r c)) (mm (size* (fxmin2 r c) (fxmin2 r c))))
+      (if (or (fx< mn 0) (fx< mm 0)) -1 (fx+ (fx* mn 3) (fx* mm 2)))))
+
+  ;; Steps one tensor.
+  (def- muon-tensor! ((s MuonStep) (x MuonTensor) (ws i64)) -> i64 !ffi
+    (let* ((r (muontensor-r x)) (c (muontensor-c x)) (mn (fx* r c)) (m (fxmin2 r c)) (n (fxmax2 r c))
+           (g (ptr (muontensor-g x))) (dt (dtype (muontensor-g x))) (buf (ptr (muontensor-buf x)))
+           (bytes (fx* mn 4)) (a (fx+ ws (fx* bytes 3)))
+           (norm (f64sqrt (momentum! s g dt buf 0 mn 0.0))))
+      (normalize! s g dt buf ws r c (f64/ 1.0 (f64+ norm (muonstep-eps s))) 0 mn)
+      (let ((q (newton-schulz! ws (fx+ ws bytes) (fx+ ws (fx* bytes 2)) a (fx+ a (fx* (fx* m m) 4)) m n (muonstep-iters s)))
+            (keep (f32-round (f64- 1.0 (cap-f32 (f32-round (f64* (muonstep-lr s) (muonstep-wd s)))))))
+            (step (cap-f32 (f32-round (f64* (muonstep-lr s) (muon-scale r c (muonstep-flags s)))))))
+        (apply-update! (ptr (muontensor-w x)) (ptr (muontensor-model x)) dt q r c keep step 0 mn))))
+
+  ;; Steps every tensor. A skipped step still clears the gradients when asked to.
+  (def- muon-tensors! ((s MuonStep) (xs (list MuonTensor)) (ws i64)) -> i64 !ffi
+    (if (null xs) 0
+      (let ((g (muontensor-g (car xs))))
+        (if (muonstep-skip s) 0 (muon-tensor! s (car xs) ws))
+        (if (flag? (muonstep-flags s) 8) (rt/rt-memset (ptr g) 0 (rt/tensorslot-nbytes g)) 0)
+        (muon-tensors! s (cdr xs) ws))))
+
+  ;; Parses the tensors. The model may be the master itself when the gradient is f32. Returns the largest
+  ;; workspace together with the list.
+  (def- parse-muon ((st rt/RtState) (toks (list str)) (zero bool) (edges (list i64)) (work i64) (acc (list MuonTensor))) -> (pair sym any) !ffi
+    (cond
+      ((and (null toks) (separate? edges)) (rt/ok-val (cons work (reverse acc))))
+      ((null toks) (rt/err-val "ERR_INVALID_ARG" "overlapping MUON_GNS_MULTI_STEP buffers"))
+      (t
+       (m/let-ok ((r (int-in toks 4 "rows" 1 1073741824)) (c (int-in toks 5 "cols" 1 1073741824))
+                  (w (target-at st toks 0 "master")) (g (if zero (target-at st toks 1 "grad") (slot-at st toks 1 "grad")))
+                  (b (target-at st toks 2 "momentum")) (md (target-at st toks 3 "model")))
+         (let* ((mn (size* r c)) (f32 (rt/DT-F32)) (gd (dtype g)) (need-work (muon-work r c))
+                (same (and (fx= gd f32) (fx= (ptr md) (ptr w)))))
+           (m/let-ok ((_ (need (and (fx<= mn 2147483647) (fx>= need-work 0) (is? w f32 mn) (is? b f32 mn)
+                                    (or (fx= gd f32) (fx= gd (rt/DT-BF16))) (is? g gd mn) (is? md gd mn))
+                               "ERR_INVALID_ARG" "invalid MUON_GNS_MULTI_STEP tensors")))
+             (parse-muon st (skip toks 6) zero
+                         (touch (touch (touch (touch edges w t) g zero) b t) (if same nil md) t)
+                         (fxmax2 work need-work) (cons (make-muontensor w g b md r c) acc))))))))
+
+  ;; Step settings after reading the state: flag 1 takes the clip factor and the skip flag from the last norm
+  ;; round, and flag 32 the learning rate, where a value outside [0, 1e38] counts as 0.
+  (def- muon-settings ((state i64) (lr f64) (mom f64) (iters i64) (eps f64) (wd f64) (flags i64)) -> MuonStep !ffi
+    (let* ((slr (if (flag? flags 32) (ffi-read-f64 state 88) lr))
+           (use (flag? flags 1)))
+      (make-muonstep (if (and (ge? slr 0.0) (not (f64> slr 1e38))) (f32-round slr) 0.0) (f32-round mom) iters
+                     (f32-round eps) (f32-round wd) flags (if use (ffi-read-f32 state 24) 1.0)
+                     (and use (not (f64= (ffi-read-f32 state 20) 0.0))))))
+
+  ;; True when the hyperparameters keep every f32 conversion finite and the f32 epsilon normal.
+  (def- muon-hyper? ((lr f64) (mom f64) (ns f64) (eps f64) (wd f64)) -> bool
+    (and (ge? lr 0.0) (ge? 1e38 lr) (ge? mom 0.0) (f64< mom 1.0) (ge? ns 1.0) (ge? 12.0 ns)
+         (f64= ns (f64 (whole ns))) (ge? eps 1e-37) (ge? 1e38 eps) (ge? wd 0.0) (ge? 1e38 wd)))
+
+  ;; MUON_GNS_MULTI_STEP: momentum, Newton-Schulz orthogonalization and a decayed weight step over K matrices.
+  ;; Using the clip factor needs a finished GRAD_NORM_MULTI round, which the step consumes.
+  (def- plan-muon ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((lr (num-at st args 1 "lr")) (mom (num-at st args 2 "momentum")) (ns (num-at st args 3 "steps"))
+               (eps (num-at st args 4 "eps")) (wd (num-at st args 5 "wd")) (flags (int-in args 6 "flags" 0 237))
+               (k (int-in args 7 "K" 1 427)) (state-tok (text-at args 0 "state"))
+               (_ (need (and (fx= (fxand flags 237) flags) (fx= (length args) (fx+ (fx* k 6) 8))
+                             (muon-hyper? lr mom ns eps wd)
+                             (or (fx= (fxand flags 33) 0) (not (equal state-tok "none"))))
+                        "ERR_PARSE" "bad MUON_GNS_MULTI_STEP arguments"))
+               (state (if (equal state-tok "none") (rt/ok-val nil) (target-at st args 0 "state")))
+               (_ (need (or (null state) (state-ok? state)) "ERR_INVALID_ARG" "optimizer state must be f32[64]")))
+      (let* ((use (flag? flags 1)) (consume (and use (not (flag? flags 64)))) (sp (if (null state) 0 (ptr state))))
+        (m/let-ok ((parsed (parse-muon st (skip args 8) (flag? flags 8) (touch nil state consume) 0 nil))
+                   (_ (need (or (not use) (fx= (fxand (ffi-read-u8 sp 96) 3) 2))
+                            "ERR_INVALID_ARG" "USE_NORM requires a fresh finalized GRAD_NORM_MULTI"))
+                   (ws (rt/rt-host-ws! st (fx* (car parsed) 4)))
+                   (out (status-slot st)))
+          (muon-tensors! (muon-settings sp lr mom (whole ns) eps wd flags) (cdr parsed) ws)
+          (if consume (ffi-write-u8 sp 96 (fxand (ffi-read-u8 sp 96) 252)) 0)
+          (done out)))))
+
+  ;; ---- VIEW ----
+
+  ;; Makes the tensor for elements [off, off + n) of src. If src owns its memory, a new pin takes that over. If src is a
+  ;; view or has one, the pin exists. Memory that the runtime only borrows stays its owner's concern, and an empty view
+  ;; needs none. Everything that can fail comes before the first change.
+  (def- open-view ((st rt/RtState) (src rt/TensorSlot) (off i64) (n i64)) -> (pair sym any) !ffi
+    (m/let-ok ((_ (reserve-entries! st)))
+      (let* ((h (rt/tensorslot-handle src)) (e (entry-of st h)) (new (and (fx> n 0) (not (rt/tensorslot-borrowed src))))
+             (pin (cond ((fx= n 0) -1) (new (take-slot! st)) ((fx= e 0) -1) (t (i64@ e 8))))
+             (at (if (fx= n 0) 0 (fx+ (ptr src) (fx* off (rt/dtype-size (dtype src))))))
+             (r (if (and new (fx< pin 0)) (rt/err-val "ERR_OOM" "tensor table full")
+                  (rt/rt-tensor-alloc-borrowed! st (dtype src) (list n) at))))
+        (cond
+          ((eq (car r) 'ok)
+           (if (not new) 0
+             (progn
+               (rt/rt-tensor-mark-borrowed! st h)
+               (i64! (slot-addr st pin) 8 (ptr src))
+               (put-entry! st h pin 0)))
+           (put-entry! st (rt/tensorslot-handle (cdr r)) pin 1)
+           (done (cdr r)))
+          (t (if (and new (fx>= pin 0)) (give-slot! st pin) 0) r)))))
+
+  ;; VIEW: elements [offset, offset + numel) of a tensor in place, under the same dtype.
+  (def- plan-view ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_ (need (fx= (length args) 4) "ERR_PARSE" "VIEW expects source dtype offset numel"))
+               (off (int-at args 2 "offset")) (n (int-at args 3 "numel"))
+               (_ (need (and (fx>= off 0) (fx>= n 0)) "ERR_PARSE" "negative VIEW bounds"))
+               (dt (rt/ok-val (wire-dtype (cadr args))))
+               (_ (need (fx>= dt 0) "ERR_PARSE" "unknown VIEW dtype"))
+               (src (slot-at st args 0 "source"))
+               (_ (need (and (fx= dt (dtype src)) (fx<= off (numel src)) (fx<= n (fx- (numel src) off)))
+                        "ERR_INVALID_ARG" "bad VIEW dtype or bounds")))
+      (open-view st src off n)))
+
+  ;; ---- Dispatch ----
+
+  ;; The ten verbs, in the order of the table at the top of this file.
+  (def compat-plan-op-names () -> (list str)
+    (list "CPU_FUSED" "PAGED_ATTN_APPEND" "LT_GEMM" "LT_GEMM_ACC" "GRAD_NORM_MULTI" "EMB_BAG_MULTI"
+          "EMB_BAG_BWD_MULTI" "ROWWISE_ADAGRAD_MULTI" "MUON_GNS_MULTI_STEP" "VIEW"))
+
+  ;; Runs one verb through a direct call, so callers need no !dyn. The result is ('ok . handle) or ('err . RtErr). As in
+  ;; verb-dispatch, poison comes before every other check and exempts only SHUTDOWN, which this module doesn't have.
+  (def compat-plan-op-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+       (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      ((not (member verb (compat-plan-op-names))) (rt/err-val "ERR_UNKNOWN_VERB" verb))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_INVALID_ARG" "CPU plan operation on a CUDA session"))
+      (t
+       (release-dead! st)
+       (case verb
+         ("CPU_FUSED" (plan-cpu-fused st args))
+         ("PAGED_ATTN_APPEND" (plan-paged-append st args))
+         ("LT_GEMM" (plan-lt-gemm st args))
+         ("LT_GEMM_ACC" (plan-lt-gemm-acc st args))
+         ("GRAD_NORM_MULTI" (plan-grad-norm st args))
+         ("EMB_BAG_MULTI" (plan-emb-bag st args))
+         ("EMB_BAG_BWD_MULTI" (plan-emb-bag-bwd st args))
+         ("ROWWISE_ADAGRAD_MULTI" (plan-row-adagrad st args))
+         ("MUON_GNS_MULTI_STEP" (plan-muon st args))
+         (else (plan-view st args))))))
+
+  ;; Registers one handler per name, each passing its own name on to compat-plan-op-call.
+  (def- bind-names! ((reg rt/VerbRegistry) (names (list str))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null names)
+      reg
+      (let ((verb (car names)))
+        (bind-names!
+          (rt/verb-register! reg verb
+            (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (compat-plan-op-call st verb args)))
+          (cdr names)))))
+
+  ;; Returns reg with the ten verbs installed.
+  (def register-compat-plan-ops-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (bind-names! reg (compat-plan-op-names))))
