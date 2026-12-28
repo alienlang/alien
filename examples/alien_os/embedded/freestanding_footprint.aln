@@ -49,8 +49,8 @@
          (base (get layout "entry"))
          (result (elf/bytes-at-symbol raw layout "afs_result" ".data" 1))
          (addr (elf/symbol-address layout "afs_result"))
-         (probe-addr (if probe (elf/symbol-address layout "xfn_footprint_probe") 0))
-         (leaf (if probe (elf/bytes-at-symbol raw layout "xfn_footprint_probe" ".text" 2) ""))
+         (probe-addr (if probe (elf/symbol-address layout "afs_footprint_probe") 0))
+         (leaf (if probe (elf/bytes-at-symbol raw layout "afs_footprint_probe" ".text" 2) ""))
          (expected-leaf (if (not probe) "" (s/hex-to-bytes (if x64 "488d4701c3" "00040091c0035fd6"))))
          (expected-entry (if x64 (x64-entry base addr probe-addr) (a64-entry base addr probe-addr)))
          (static (if (and x64 probe) 8 0)))
@@ -109,7 +109,7 @@
          (align (if x64 "1" "4"))
          (verify (sh/path-join root "build/alien-ir-verify")))
     (require (sh/exec-p verify) "build/alien-ir-verify missing; run make first")
-    (tools/exec-ok (list alien "--target" tgt "--file" src "--leaf-align" align "--sym-prefix" "xfn_"
+    (tools/exec-ok (list alien "--target" tgt "--file" src "--leaf-align" align "--sym-prefix" "afs_"
                          "--out-bin" raw "--emit-symmap" sym-path "--emit-mir" mir
                          "--verify-ir" "--ir-verify-bin" verify))
     (let ((sm (parse-symmap sym-path)))
@@ -128,7 +128,7 @@
          (sm (compile-fs-leaves root alien src x64 raw sym-path mir))
          (leaves (get sm "leaves")))
     (require (and (vecp leaves) (fx= (vec-len leaves) 1)
-                  (equal (get (at leaves 0) "symbol") "xfn_footprint_probe")
+                  (equal (get (at leaves 0) "symbol") "afs_footprint_probe")
                   (fx= (get (at leaves 0) "offset") 0))
              "unexpected probe symmap entry")
     (let ((verified (tools/exec-ok (list verify "--target" tgt "--strict-unpriv" "--air-file" mir))))
@@ -137,9 +137,9 @@
                "unexpected strict MIR verifier result")
       (write-file (sh/path-join dir "probe.verify") verified))
     (write-file wrapper
-      (cat ".section .text.afs_leaves,\"ax\",%progbits\n.globl xfn_footprint_probe\n"
-           ".type xfn_footprint_probe, %function\nxfn_footprint_probe:\n.incbin " (json/stringify raw) "\n"
-           ".size xfn_footprint_probe, .-xfn_footprint_probe\n.section .note.GNU-stack,\"\",%progbits\n"))
+      (cat ".section .text.afs_leaves,\"ax\",%progbits\n.globl afs_footprint_probe\n"
+           ".type afs_footprint_probe, %function\nafs_footprint_probe:\n.incbin " (json/stringify raw) "\n"
+           ".size afs_footprint_probe, .-afs_footprint_probe\n.section .note.GNU-stack,\"\",%progbits\n"))
     wrapper))
 
 ;; Compile the shared result record and verify the retained object against its MIR.
@@ -181,7 +181,7 @@
     (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst objs))
     (let* ((raw (read-file dst)) (layout (elf/audit-image raw target)) (metrics (audit-code raw layout x64 probe 4096)))
       (if probe
-        (require (equal (elf/bytes-at-symbol raw layout "xfn_footprint_probe" ".text" 2)
+        (require (equal (elf/bytes-at-symbol raw layout "afs_footprint_probe" ".text" 2)
                         (read-file (sh/path-join dir "probe.bin"))) "linked leaf byte provenance mismatch")
         t)
       (let ((out (put (put metrics "elf_sha256" (tools/sha256-file dst)) "map_sha256" (tools/sha256-file (cat dst ".map")))))
@@ -320,10 +320,10 @@
              (raw (read-file dst))
              (layout (elf/audit-image raw target))
              (_ (check-no-libc-edges dst raw))
-             (b1 (elf/bytes-at-symbol raw layout "xfn_t0_chain_alive" ".text" 2))
-             (b2 (elf/bytes-at-symbol raw layout "xfn_t0_hwm_next" ".text" 2))
-             (b3 (elf/bytes-at-symbol raw layout "xfn_t0_entry_visible_core" ".text" 2))
-             (b4 (elf/bytes-at-symbol raw layout "xfn_t0_fs_allowed_core" ".text" 2))
+             (b1 (elf/bytes-at-symbol raw layout "afs_t0_chain_alive" ".text" 2))
+             (b2 (elf/bytes-at-symbol raw layout "afs_t0_hwm_next" ".text" 2))
+             (b3 (elf/bytes-at-symbol raw layout "afs_t0_entry_visible_core" ".text" 2))
+             (b4 (elf/bytes-at-symbol raw layout "afs_t0_fs_allowed_core" ".text" 2))
              (expected-bin (read-file raw-bin))
              (_ (require (and (fx> (len b1) 0) (fx> (len b2) 0) (fx> (len b3) 0) (fx> (len b4) 0)
                               (equal (bytes-concat (list b1 b2 b3 b4)) expected-bin))

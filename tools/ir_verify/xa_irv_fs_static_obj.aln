@@ -5,7 +5,8 @@
 ;;; S_ZEROFILL zero-fill, PROGBITS data, SHF_TLS, non-executable .note.GNU-stack, W^X), exact symbol bijection in
 ;;; static sections (STB_LOCAL, STB_GLOBAL+STV_HIDDEN, N_EXT|N_PEXT), ISA-gated direct and Local-Exec TLS relocation
 ;;; types bound to row :tls flags, paired AArch64 HI/LO relocations, instruction-byte checks at every TLS and direct
-;;; relocation site, and O(sections + symbols + relocations) vector/hash-map indexing.
+;;; relocation site, and O(sections + symbols + relocations) vector/hash-map indexing. Read-only data and call relocations
+;;; get the same type and site checks, and an `R_*_NONE` is rejected (it names a symbol that a linker may leave unresolved).
 ;;; Pure, xav-sdo- namespace.
 
 ;; Little-endian unsigned read of `n` bytes at `off` of `s` (0 when out of range; callers bounds-check first).
@@ -103,6 +104,100 @@
           (cons (vec (xav-sdo-cstr-lim s (fx+ stro no) (fx+ stro strsz)) (at s (fx+ p 4)) (at s (fx+ p 5))
                      (xav-sdo-le s (fx+ p 6) 2) (xav-sdo-le s (fx+ p 8) 8) (xav-sdo-le s (fx+ p 16) 8))
                 acc))))))
+
+;;; ---- Reserved names ----
+
+;; True when object symbol `s` lies in a namespace of the runtime, the compiler or C, which no leaf may define or import.
+(def xav-sdo-reserved-p ((s str)) -> bool
+  (or (equal s "main")
+      (xav-list-any-p (lambda ((p str)) -> bool (xav-str-starts-with-p s p))
+        '("rt_" "_" "xa_" "m4b_" "acr_" "xfn_" "xfn:" "alien_" "xbx_" "xjtbl_" "xstr_" "xglb_" "xpc_" "l_xa_"))))
+;; True when `s` is a public C name of the ML or data warehouse library, which only `(attrs (link-name ...))` can give a leaf.
+(def xav-sdo-public-ns-p ((s str)) -> bool
+  (or (and (fx> (len s) 9) (xav-str-starts-with-p s "alien_ml_")) (and (fx> (len s) 6) (xav-str-starts-with-p s "rt_dw_"))))
+;; Error of a global definition named `s` in a staged object, or "": `fn-p` for code, `sig-p` for an empty ABI companion.
+(def- xav-sdo-def-name-err ((s str) (fn-p bool) (sig-p bool)) -> str
+  (if (or (not (xav-sdo-reserved-p s)) (and fn-p (xav-sdo-public-ns-p s))
+          (and sig-p (or (xav-str-starts-with-p s "xa_leafsig_") (xav-str-starts-with-p s "xa_dsig_")))) ""
+    (cat "object defines reserved symbol " s)))
+;; First such error among ELF64 symbols `i..n-1`. A function with a reserved name must be in the code section `ci`, and a companion in
+;; some section, so neither may be absolute or common (`SHN_LORESERVE` and up).
+(def- xav-sdo-elf-names-err ((syms vec) (i i64) (n i64) (ci i64)) -> str
+  (if (fx>= i n) ""
+    (let* ((y (at syms i)) (ty (fxand (at y 1) 15))
+           (e (if (or (= (at y 3) 0) (fx= (fxshr (at y 1) 4) 0)) "" (xav-sdo-def-name-err (at y 0) (and (fx= ty 2) (= (at y 3) ci)) (and (fx= ty 0) (< (at y 3) 65280) (= (at y 5) 0))))))
+      (if (equal e "") (xav-sdo-elf-names-err syms (fx+ i 1) n ci) e))))
+;; Mach-O symbol `y` without the `_` in front of every C name.
+(def- xav-sdo-mo-cname ((y vec)) -> str (let ((nm (at y 0))) (if (xav-str-starts-with-p nm "_") (sub nm 1 (len nm)) nm)))
+;; True when Mach-O symbol `y` has the `_` that a C reference to it would have.
+(def- xav-sdo-mo-us-p ((y vec)) -> bool (xav-str-starts-with-p (at y 0) "_"))
+;; True when Mach-O symbol `y` is not debug metadata and is defined.
+(def- xav-sdo-mo-def-p ((y vec)) -> bool (and (not (xav-sdo-mo-stab-p y)) (not (fx= (fxand (at y 1) 14) 0))))
+;; True when Mach-O symbol `y` is defined in a section (`N_SECT`, so neither absolute, indirect nor prebound), one of `secs`, at an
+;; address inside it or at its end.
+(def- xav-sdo-mo-sect-p ((y vec) (secs vec)) -> bool
+  (and (fx= (fxand (at y 1) 238) 14) (fx>= (at y 2) 1) (fx<= (at y 2) (vec-len secs))
+       (let ((h (at secs (fx- (at y 2) 1)))) (and (>= (at y 3) (at h 2)) (<= (at y 3) (+ (at h 2) (at h 3)))))))
+;; True when Mach-O symbol `y` names an address of code section `tord`.
+(def- xav-sdo-mo-code-p ((y vec) (tord i64) (secs vec)) -> bool
+  (and (fx= (at y 2) tord) (xav-sdo-mo-sect-p y secs) (let ((h (at secs (fx- tord 1)))) (< (at y 3) (+ (at h 2) (at h 3))))))
+;; Length of the companion prefix of `s`, or 0.
+(def- xav-sdo-sig-pfx ((s str)) -> i64 (cond ((xav-str-starts-with-p s "xa_leafsig_") 11) ((xav-str-starts-with-p s "xa_dsig_") 8) (t 0)))
+;; True when Mach-O symbol `y` may own a companion: external, a leaf in the code section `tord` or a static, which `sts` maps to its
+;; section when the dump declares and exports it, with a name that it may have, and without flags. The one exception is
+;; that the writer of modules without statics keeps all code in one atom, so there each leaf after the first has `N_ALT_ENTRY`.
+(def- xav-sdo-mo-own-p ((y vec) (tord i64) (secs vec) (sts map)) -> bool
+  (let ((s (xav-sdo-mo-cname y)))
+    (and (or (fx= (at y 1) 15) (fx= (at y 1) 31)) (or (xav-sdo-mo-code-p y tord secs) (and (xav-sdo-mo-sect-p y secs) (equal (at y 2) (get-or sts s nil)))) (or (= (at y 4) 0) (and (= (at y 4) 512) (fx= (at y 2) tord) (> (at y 3) 0)))
+         (or (not (xav-sdo-reserved-p s)) (and (fx= (at y 2) tord) (xav-sdo-public-ns-p s))))))
+;; Owners among Mach-O symbols `i..n-1`, as `#(names code-addresses)` or an error string when two exported
+;; symbols have one C name. `nm` maps a C name to `(section . address)`, or to nil when the symbol may own nothing or lacks the `_`.
+(def- xav-sdo-mo-owners ((syms vec) (i i64) (n i64) (tord i64) (secs vec) (sts map) (nm map) (am map)) -> any
+  (if (fx>= i n) (vec nm am)
+    (let* ((y (at syms i)) (s (xav-sdo-mo-cname y)) (us (xav-sdo-mo-us-p y)) (code (and us (xav-sdo-mo-code-p y tord secs)))
+           (ext (and (xav-sdo-mo-def-p y) (fx= (fxand (at y 1) 1) 1))))
+      (cond
+        ((and ext (has nm s)) (cat "object defines " s " twice"))
+        ((not (xav-sdo-mo-own-p y tord secs sts))
+         ;; The companion of a static is at the start of the code, where a private leaf, which has a local symbol, may be.
+         (xav-sdo-mo-owners syms (fx+ i 1) n tord secs sts (if ext (put nm s nil) nm)
+           (if (and code (fx= (at y 1) 14) (= (at y 3) 0) (= (at y 4) 0) (not (xav-sdo-reserved-p s))) (put am 0 t) am)))
+        (t (xav-sdo-mo-owners syms (fx+ i 1) n tord secs sts (put nm s (if us (cons (at y 2) (at y 3)) nil)) (if code (put am (at y 3) t) am)))))))
+;; True when Mach-O symbol `y` is an empty ABI companion and not code of its own. An ELF companion has no type and size 0, but
+;; `nlist_64` has no size. So a Mach-O companion must be the second name of an address: a private extern with `N_ALT_ENTRY` alone,
+;; at the exported leaf that `xa_leafsig_LEAF_HASH` names, or at some leaf when `xa_dsig_STATIC_HASH` names an exported static.
+;; `ow` comes from `xav-sdo-mo-owners`.
+(def- xav-sdo-mo-sig-p ((y vec) (tord i64) (ow vec)) -> bool
+  (let* ((s (xav-sdo-mo-cname y)) (k (xav-sdo-sig-pfx s)) (e (fx- (len s) 17)))
+    (and (fx> k 0) (xav-sdo-mo-us-p y) (fx= (at y 1) 31) (fx= (at y 2) tord) (= (at y 4) 512) (fx> e k) (fx= (byte s e) 95)
+         (xaw-all-p s (fx+ e 1) (len s) "0123456789abcdef")
+         (let ((o (get-or (at ow 0) (sub s k e) nil)))
+           (and (pairp o) (if (fx= k 11) (and (fx= (car o) tord) (= (cdr o) (at y 3))) (and (not (fx= (car o) tord)) (has (at ow 1) (at y 3)))))))))
+;; First such error among Mach-O symbols `syms`, or a symbol that is neither undefined nor defined in one of the sections `secs`.
+;; Code is in section `tord`, and `sts` maps the C name of each declared and exported static to its section.
+(def- xav-sdo-mo-names-err ((syms vec) (tord i64) (secs vec) (sts map)) -> str
+  (let* ((n (vec-len syms)) (ow (xav-sdo-mo-owners syms 0 n tord secs sts (map) (map)))) (if (stringp ow) ow (xav-sdo-mo-names-loop syms 0 n tord secs ow))))
+(def- xav-sdo-mo-names-loop ((syms vec) (i i64) (n i64) (tord i64) (secs vec) (ow vec)) -> str
+  (if (fx>= i n) ""
+    (let* ((y (at syms i)) (df (xav-sdo-mo-def-p y))
+           (e (if (or (not df) (fx= (fxand (at y 1) 1) 0)) ""
+                (xav-sdo-def-name-err (xav-sdo-mo-cname y) (xav-sdo-mo-code-p y tord secs) (xav-sdo-mo-sig-p y tord ow)))))
+      (cond ((not (equal e "")) e) ((and df (not (xav-sdo-mo-sect-p y secs))) (cat "Mach-O symbol " (at y 0) " is not defined in a section of the object"))
+            (t (xav-sdo-mo-names-loop syms (fx+ i 1) n tord secs ow))))))
+;; Error when a leaf of Alien-S MIR dump `form` has a reserved symbol name after prefix `pfx` (nil for none), or "". The
+;; label of a leaf is its name, on x86-64 after `xfn:`, and after `xfn_` in the dumps of hand-linked images. The CPU probe, whose exact
+;; instructions `xav-v5-prelude` checks, is the compiler's own local symbol.
+(def xav-sdo-mir-names-err ((form any) (pfx any)) -> str
+  (if (not (and (pairp form) (xav-sd-plist-p form) (fx>= (xav-list-len form) 5) (xav-sd-plist-p (nth 4 form))
+                (or (equal (nth 1 form) "x64-alien-s") (equal (nth 1 form) "a64-alien-s")))) ""
+    (let ((p (if (stringp pfx) pfx "")))
+      (xav-list-fold
+        (lambda ((e str) fe) -> str
+          (if (or (not (equal e "")) (not (and (pairp fe) (stringp (car fe))))) e
+            (let* ((l (car fe)) (raw (if (or (xav-str-starts-with-p l "xfn:") (xav-str-starts-with-p l "xfn_")) (sub l 4 (len l)) l)))
+              (if (or (equal l "xfn:xa_cpu_x64_probe") (not (xav-sdo-reserved-p (cat p raw)))) e
+                (cat "leaf defines reserved symbol " p raw)))))
+        "" (nth 4 form)))))
 
 ;; Map symbol name -> list of symbol indices over vector `syms`.
 (def- xav-sdo-sym-map ((syms vec) (i i64) (n i64) (m map)) -> map
@@ -286,7 +381,6 @@
        (if x64 (or (= rt 2) (= rt 4)) (or (= rt 282) (= rt 283))))
       ((= shn 0)
        (cond
-         ((= rt 0) t)
          ((has eo-sm snm) t)
          (x64 (or (= rt 4)
                   (and (= rt 2) (>= off 1) (<= (+ off 4) (len code))
@@ -296,6 +390,22 @@
          (t (or (= rt 282) (= rt 283)))))
       (t nil))))
 
+;; Error of one ELF64 relocation of type `rt` at `off` whose symbol `sym` names no static, or "": the symbol and type must pass
+;; `xav-sdo-other-rela-ok-p`, `.rodata` (`ro-p`) needs a direct address form, and a call or jump field must still be zero.
+(def- xav-sdo-elf-plain-err ((sym vec) (rt i64) (off i64) (c str) (x64 bool) (ro-p bool) (ok bool)) -> str
+  (let ((w (if (and (>= off 0) (<= (+ off 4) (len c))) (xav-sdo-le c off 4) -1)))
+    (cond
+      ((= rt 0) (cat (if x64 "R_X86_64_NONE" "R_AARCH64_NONE") " relocation at " (str off) " is forbidden (a linker may ignore its symbol)"))
+      ((not ok)
+       (cat "unrecognized or unauthorized .rela.text relocation (r_type " (str rt) ", sym '" (at sym 0) "', shndx " (str (at sym 3)) ") at offset " (str off)))
+      ((and ro-p (fx< (if x64 (xav-sdo-x64-direct-rd c off) (xav-sdo-a64-site-rd c off rt)) 0))
+       (cat "relocation type " (str rt) " at " (str off) " is not " (if x64 "a lea" "an ADRP/ADD") " of .rodata"))
+      ((and x64 (= rt 4) (not (and (= w 0) (>= off 1) (or (fx= (at c (- off 1)) 232) (fx= (at c (- off 1)) 233)))))
+       (cat "relocation type 4 at " (str off) " is not a PLT32 call or jump"))
+      ((and (not x64) (or (= rt 282) (= rt 283)) (not (= w 335544320)) (not (and (= rt 283) (= w 2483027968))))
+       (cat "relocation type " (str rt) " at " (str off) " is not a CALL26/JUMP26 branch"))
+      (t ""))))
+
 ;; Check every relocation in `.rela<text>` in O(R); verifies ISA-gated types, :tls binding, site opcodes, A64 pairing,
 ;; rejects unrecognized/unauthorized data relocations, and records `(vec off lbl rd)` static sites for ordered MIR binding.
 (def- xav-sdo-elf-relas ((s str) (p i64) (end i64) (syms vec) (srows map) (code str) (x64 bool) (ci i64) (ro-idx i64) (pt-idx i64) (eo-sm map)
@@ -303,17 +413,24 @@
   (if (fx>= p end)
     (let ((pe (if x64 "" (xav-sdo-check-pairs hi-m lo-m))))
       (if (equal pe "") (vec cnt seen "" sites) (vec nil seen pe nil)))
-    (let* ((off (xav-sdo-le s p 8)) (info (xav-sdo-le s (fx+ p 8) 8)) (add (xav-sdo-s64 s (fx+ p 16)))
-           (rt (mod info 4294967296)) (si (/ info 4294967296))
+    (let* ((off (xav-sdo-le s p 8))
+           (info (xav-sdo-le s (fx+ p 8) 8))
+           (add (xav-sdo-s64 s (fx+ p 16)))
+           (rt (mod info 4294967296))
+           (si (/ info 4294967296))
            (sym (if (and (>= si 0) (< si (vec-len syms))) (at syms si) nil))
            (om (if (null sym) nil (get-or srows (at sym 3) nil))))
       (cond
         ((null sym) (vec nil seen "relocation references an out-of-range symbol" nil))
         ((null om)
-         (if (or (xav-sdo-other-rela-ok-p sym rt off code x64 ci ro-idx pt-idx eo-sm) (and x64 (xav-v5-environ-rela-p sym rt add off code srows)))
-           (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64 ci ro-idx pt-idx eo-sm cnt seen hi-m lo-m sites)
-           (vec nil seen (cat "unrecognized or unauthorized .rela.text relocation (r_type " (str rt) ", sym '" (at sym 0)
-                              "', shndx " (str (at sym 3)) ") at offset " (str off)) nil)))
+         (let* ((ro-p (and (fx>= ro-idx 0) (= (at sym 3) ro-idx)))
+                (e (xav-sdo-elf-plain-err sym rt off code x64 ro-p (or (xav-sdo-other-rela-ok-p sym rt off code x64 ci ro-idx pt-idx eo-sm)
+                                                                       (and x64 (xav-v5-environ-rela-p sym rt add off code srows)))))
+                (pr-p (and ro-p (not x64)))
+                (tag (if pr-p (vec (cat "ro:" (str (+ (at sym 4) add))) (xav-sdo-a64-site-rd code off rt) nil) nil)))
+           (if (not (equal e "")) (vec nil seen e nil)
+             (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64 ci ro-idx pt-idx eo-sm cnt seen
+               (if (and pr-p (= rt 275)) (put hi-m off tag) hi-m) (if (and pr-p (= rt 277)) (put lo-m off tag) lo-m) sites))))
         ((has seen off) (vec nil seen (cat "duplicate static relocation at code offset " (str off)) nil))
         (t
          (let* ((sty (fxand (at sym 1) 15))
@@ -502,6 +619,7 @@
           ((not (equal e-8a "")) e-8a)
           ((not (equal (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)) ""))
            (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)))
+          ((not (equal (xav-sdo-elf-names-err syms 1 nsyms ci) "")) (xav-sdo-elf-names-err syms 1 nsyms ci))
           (t (let* ((de (xav-sdo-elf-data s secs nm syms rl ci sm (at rr 2) x64))
                     (r (if (equal de "") (xav-sdo-elf-rsecs s secs 1 nsecs syms (at rr 1) ci ro-idx pt-idx eo-sm x64 (map) (map) nil)
                          (vec nil de nil))))
@@ -560,7 +678,7 @@
           (xav-sdo-mo-lcs s (fx+ p sz) end (fx- n 1) flen secs st))
          (t (vec (cat "Mach-O disallowed load command " (str cmd) " (LC_LINKER_OPTION and unknown commands are forbidden)") nil nil)))))))
 
-;; Decode `n` nlist_64 entries `#(name type sect value)` with bounded string-table reads; returns `(cons list err)`.
+;; Decode `n` nlist_64 entries `#(name type sect value desc)` with bounded string-table reads; returns `(cons list err)`.
 (def- xav-sdo-mo-syms ((s str) (p i64) (n i64) (stro i64) (strsz i64) (acc list)) -> (pair list str)
   (if (fx<= n 0)
     (cons (reverse acc) "")
@@ -569,7 +687,7 @@
         (cons nil "Mach-O symbol string offset out of bounds")
         (xav-sdo-mo-syms s (fx+ p 16) (fx- n 1) stro strsz
           (cons (vec (xav-sdo-cstr-lim s (fx+ stro no) (fx+ stro strsz)) (at s (fx+ p 4)) (at s (fx+ p 5))
-                     (xav-sdo-le s (fx+ p 8) 8))
+                     (xav-sdo-le s (fx+ p 8) 8) (xav-sdo-le s (fx+ p 6) 2))
                 acc))))))
 
 ;; N_STAB entries carry debug metadata and may use arbitrary section and value fields.
@@ -622,12 +740,20 @@
            (t (xav-sdo-mo-chk-secs secs ord n dsecs (put om key ord)))))
         (t (cons om (cat "unexpected Mach-O section " sg "," sn " (outside __TEXT,__text/__const and __DATA,__data/__bss)")))))))
 
+;; `(segment . section)` of the Mach-O section that holds static `row`.
+(def- xav-sdo-mo-row-sec ((row vec)) -> (pair str str)
+  (let ((sec (at row 1)))
+    (cond ((equal sec ".bss") '("__DATA" . "__bss")) ((equal sec ".data") '("__DATA" . "__data")) ((equal sec ".rodata") '("__TEXT" . "__const"))
+          ((equal sec ".data.rel.ro") '("__DATA_CONST" . "__const")) (t '("__DATA" . "__const")))))
+;; Section number of each exported static of `rows` by C name.
+(def- xav-sdo-mo-exports ((rows map) (om map)) -> map
+  (map-fold (lambda ((m map) _k v) -> map
+              (let ((sc (xav-sdo-mo-row-sec v))) (if (has (at v 4) "export") (put m (at v 6) (get-or om (cat (car sc) ":" (cdr sc)) 0)) m)))
+    (map) rows))
 ;; Check one row against Mach-O sections and symbols in O(1).
 (def- xav-sdo-mo-row ((row vec) (secs vec) (om map) (syms vec) (sm map)) -> str
   (let* ((lbl (at row 0)) (fs (at row 4)) (zero (has fs "zero"))
-         (sec (at row 1))
-         (sn (cond ((equal sec ".bss") "__bss") ((equal sec ".data") "__data") (t "__const")))
-         (seg (cond ((equal sec ".rodata") "__TEXT") ((equal sec ".data.rel.ro") "__DATA_CONST") (t "__DATA")))
+         (sec (at row 1)) (sc (xav-sdo-mo-row-sec row)) (seg (car sc)) (sn (cdr sc))
          (ord (get-or om (cat seg ":" sn) 0)) (h (if (fx> ord 0) (at secs (fx- ord 1)) nil))
          (hits (get-or sm (cat "_" (at row 6)) nil)) (sym (if (and (pairp hits) (null (cdr hits))) (at syms (car hits)) nil)))
     (cond
@@ -659,8 +785,12 @@
          (cat "Mach-O undeclared symbol " (at sym 0) " defined in __DATA section"))
         (t (xav-sdo-mo-undecl-syms syms (fx+ i 1) n dord bord rord lblm))))))
 
-;; Check `__text` relocations against static symbols: r_length==2, r_pcrel, instruction bytes, PAGE21/PAGEOFF12 pairing,
-;; and collect PAGE21 `(vec raddr lbl rd)` sites for ordered MIR binding.
+;; True when code offset `off` holds a `bl` or `b` whose branch field is still zero.
+(def- xav-sdo-mo-branch-p ((c str) off) -> bool
+  (and (>= off 0) (<= (+ off 4) (len c)) (= (mod off 4) 0) (let ((w (xav-sdo-le c off 4))) (or (= w 2483027968) (= w 335544320)))))
+;; Check `__text` relocations: static and constant data (`"ro:..."` labels) need r_length==2, r_pcrel, instruction bytes and
+;; PAGE21/PAGEOFF12 pairing, and everything else must be a BRANCH26. Collects PAGE21 `(vec raddr lbl rd)` sites of statics for
+;; ordered MIR binding.
 (def- xav-sdo-mo-rels ((s str) (p i64) (n i64) (syms vec) (code str) (lblm map) (tord i64)
                        (cnt map) (seen map) (hi-m map) (lo-m map) (sites list)) -> vec
   (if (fx<= n 0)
@@ -677,7 +807,12 @@
          (vec nil "section-relative Mach-O relocation outside __TEXT,__text BRANCH26 is forbidden" nil))
         ((and (= ext 1) (or (null sym) (xav-sdo-mo-stab-p sym)))
          (vec nil "Mach-O relocation must reference an in-range non-debug symbol" nil))
-        ((null lbl) (xav-sdo-mo-rels s (fx+ p 8) (fx- n 1) syms code lblm tord cnt seen hi-m lo-m sites))
+        ((null lbl)
+         (cond
+           ((not (and (= ty 2) (= pcrel 1) (= rlen 2)))
+            (vec nil (cat "Mach-O relocation type " (str ty) " at " (str raddr) " against code or an undefined symbol is not BRANCH26") nil))
+           ((not (xav-sdo-mo-branch-p code raddr)) (vec nil (cat "Mach-O BRANCH26 relocation at " (str raddr) " is not at a BL or B with a zero field") nil))
+           (t (xav-sdo-mo-rels s (fx+ p 8) (fx- n 1) syms code lblm tord cnt seen hi-m lo-m sites))))
         ((has seen raddr) (vec nil (cat "duplicate Mach-O static relocation at " (str raddr)) nil))
         ((not (= rlen 2)) (vec nil (cat "Mach-O static relocation at " (str raddr) " has r_length != 2") nil))
         ((not (or (= ty 3) (= ty 4)))
@@ -693,7 +828,12 @@
                  (put cnt lbl (fx+ (get-or cnt lbl 0) 1)) (put seen raddr t)
                  (if (= ty 3) (put hi-m raddr tag) hi-m)
                  (if (= ty 4) (put lo-m raddr tag) lo-m)
-                 (if (= ty 3) (cons (vec raddr lbl rd) sites) sites))))))))))
+                 (if (and (= ty 3) (not (xav-str-starts-with-p lbl "ro:"))) (cons (vec raddr lbl rd) sites) sites))))))))))
+;; Add a `"ro:NAME"` label to `m` for each symbol of section `kord` (`__TEXT,__const`) that has no label yet.
+(def- xav-sdo-mo-const-lbls ((syms vec) (i i64) (n i64) (kord i64) (m map)) -> map
+  (if (or (fx>= i n) (fx<= kord 0)) m
+    (let ((sym (at syms i)))
+      (xav-sdo-mo-const-lbls syms (fx+ i 1) n kord (if (and (fx= (at sym 2) kord) (not (has m (at sym 0)))) (put m (at sym 0) (cat "ro:" (at sym 0))) m)))))
 
 ;; Full ARM64 Mach-O64 MH_OBJECT check in O(sections + symbols + relocations).
 (def- xav-sdo-macho ((s str) (rows map) (cnt map) (seq list)) -> str
@@ -740,17 +880,19 @@
                  (e1 (if (equal (cdr si) "") (xav-sdo-mo-rows rl secs om syms (car si)) (cdr si)))
                  (di (get-or om "__DATA_CONST:__const" 0))
                  (e2 (if (equal e1 "") (xav-sdo-mo-undecl-syms syms 0 nsyms (get-or om "__DATA:__data" 0) (get-or om "__DATA:__bss" 0) di lblm) e1))
-                 (to (get-or om "__TEXT:__text" 0))
+                 (to (get-or om "__TEXT:__text" 0)) (kord (get-or om "__TEXT:__const" 0))
                  (th (if (fx> to 0) (at secs (fx- to 1)) nil))
                  (de (if (fx> di 0)
                        (xav-sdo-mo-data-rels s (at secs (fx- di 1)) syms (xav-sdo-data-slots rl ".data.rel.ro") to lblm 0 (map))
-                       "")))
+                       ""))
+                 (ne (xav-sdo-mo-names-err syms to secs (xav-sdo-mo-exports rows om))))
             (cond
               ((not (equal e2 "")) e2)
               ((null th) "Mach-O object has no __TEXT,__text section")
               ((not (equal de "")) de)
+              ((not (equal ne "")) ne)
               (t (let* ((code (sub s (at th 4) (fx+ (at th 4) (at th 3))))
-                        (r (xav-sdo-mo-rels s (at th 6) (at th 7) syms code lblm to (map) (map) (map) (map) nil)))
+                        (r (xav-sdo-mo-rels s (at th 6) (at th 7) syms code (xav-sdo-mo-const-lbls syms 0 nsyms kord lblm) to (map) (map) (map) (map) nil)))
                    (if (not (equal (at r 1) "")) (at r 1)
                      (let ((ce (xav-sdo-counts (map-keys rows) cnt (at r 0) 2)))
                        (if (not (equal ce "")) ce (xav-sdo-seq-ok seq (xav-sdo-order-sites (at r 2)) 0)))))))))))))

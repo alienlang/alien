@@ -119,7 +119,7 @@
 (def xav-ext-val-pmask ((v i64)) -> i64
   (let ((ng (xav-ext-val-ngpr v))) (fxor (fxand (fxshr v 29) 65535) (if (fx> ng 0) (fxand (xav-ext-val-bmask v) (fxshl 1 (fx- ng 1))) 0))))
 
-;; Parse comma-separated `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM[:pN]],...>` list into `m`.
+;; Parse comma-separated `--allow-extern-leaf <sym[:ngpr[:gpr|void|fp[:nfp]]][:bM[:pN]],...>` list into `m`.
 (def- xav-parse-allow-extern-loop ((s str) (i i64) (n i64) (m map)) -> (pair bool any)
   (let* ((c (xav-ext-leaf-find-byte s i n 44))
          (tok (sub s i (if (fx< c 0) n c)))

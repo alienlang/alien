@@ -183,7 +183,7 @@
     ((xwf-ident-byte-p (at s i)) (xwf-ident-p s (fx+ i 1)))
     (t nil)))
 
-;; Parse one `[mod.]sym:params->results` allowlist entry into `(key . (vec params results))` (valtype byte lists),
+;; Parse one `[mod.]sym:params->results` allowlist entry into `(list module name (vec params results))` (valtype byte lists),
 ;; or a string error. Exactly one `->`, no whitespace, and balanced optional parentheses per side.
 (def- xwf-parse-extc-entry ((ent str)) -> any
   (let* ((ci (string-find ent ":" 0))
@@ -200,18 +200,18 @@
        (cat "invalid --allow-extern-c entry (expected [mod.]sym:params->results): " ent))
       ((or (fx< ai 0) (not (car ps)) (not (car rs)))
        (cat "invalid --allow-extern-c signature (expected e.g. puts:i32->i32 or f:()->()): " ent))
-      (t (cons (cat md "." nm) (vec (cdr ps) (cdr rs)))))))
+      (t (list md nm (vec (cdr ps) (cdr rs)))))))
 
-;; Fold allowlist entries into map `acc` (key -> function type), rejecting conflicting duplicates.
+;; Fold allowlist entries into import table `acc` of function types, rejecting conflicting duplicates.
 (def- xwf-extc-loop ((ents list) (acc any)) -> any
   (if (null ents)
     acc
-    (let ((r (xwf-parse-extc-entry (car ents))))
+    (let* ((r (xwf-parse-extc-entry (car ents))) (old (if (stringp r) nil (xwf-imp-get acc (nth 0 r) (nth 1 r)))))
       (cond
         ((stringp r) r)
-        ((and (has acc (car r)) (not (xwf-sig-eq (get acc (car r)) (cdr r))))
-         (cat "conflicting --allow-extern-c signatures for " (car r)))
-        (t (xwf-extc-loop (cdr ents) (put acc (car r) (cdr r))))))))
+        ((and (not (null old)) (not (xwf-sig-eq old (nth 2 r))))
+         (cat "conflicting --allow-extern-c signatures for " (nth 0 r) "." (nth 1 r)))
+        (t (xwf-extc-loop (cdr ents) (xwf-imp-put acc (nth 0 r) (nth 1 r) (nth 2 r))))))))
 
 ;; Rejoin comma segments: a segment containing `:` opens an entry, any other continues the open entry's signature
 ;; (so `write:i32,i64->i64,puts:i32->i32` yields two entries). Each entry accumulates its reversed segments, joined once.
@@ -221,9 +221,38 @@
     ((or (null acc) (fx>= (string-find (car segs) ":" 0) 0)) (xwf-merge-segs (cdr segs) (cons (list (car segs)) acc)))
     (t (xwf-merge-segs (cdr segs) (cons (cons (car segs) (cons "," (car acc))) (cdr acc))))))
 
+;; `xwf-merge-segs` for `--allow-wasm-import`: a segment with a dot opens an entry, because a signature never contains one.
+(def- xwf-merge-segs-arrow ((segs list) (acc list)) -> list
+  (cond
+    ((null segs) (xwf-join-entries acc nil))
+    ((or (null acc) (fx>= (string-find (car segs) "." 0) 0)) (xwf-merge-segs-arrow (cdr segs) (cons (list (car segs)) acc)))
+    (t (xwf-merge-segs-arrow (cdr segs) (cons (cons (car segs) (cons "," (car acc))) (cdr acc))))))
+
 ;; Join each reversed-segment entry of reversed `acc` once, restoring entry order.
 (def- xwf-join-entries ((acc list) (out list)) -> list
   (if (null acc) out (xwf-join-entries (cdr acc) (cons (bytes-concat (reverse (car acc))) out))))
+
+;; True when every byte of `s[i..)` may appear in an `--allow-wasm-import` module name (`[A-Za-z0-9_$.:/@-]`).
+(def- xwf-module-p ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) (fx> i 0)) ((or (xwf-ident-byte-p (at s i)) (and (fx>= (at s i) 45) (fx<= (at s i) 58)) (fx= (at s i) 64)) (xwf-module-p s (fx+ i 1))) (t nil)))
+;; Last index `<= i` of byte `c` in `s`, or -1.
+(def- xwf-rfind ((s str) (i i64) (c i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (at s i) c) i) (t (xwf-rfind s (fx- i 1) c))))
+;; Import tables are nested maps `{module -> {name -> value}}`. A joined `module.name` key would confuse the name `b.foo` of
+;; module `a` with the name `foo` of module `a.b`, because the binary format allows dots in both.
+(def- xwf-imp-get ((tbl any) (md str) (nm str)) -> any (let ((m (if (mapp tbl) (get-or tbl md nil) nil))) (if (mapp m) (get-or m nm nil) nil)))
+;; Import table `tbl` with `v` for the name `nm` of module `md`.
+(def- xwf-imp-put ((tbl any) (md str) (nm str) (v any)) -> any (let ((m (get-or tbl md nil))) (put tbl md (put (if (mapp m) m (map)) nm v))))
+;; Parse `--allow-wasm-import` entries `MODULE.NAME:params->results` into import table `acc` of function types, or an error
+;; string. A module name may hold dots and colons, so the name starts after the last dot before the signature.
+(def- xwf-wimp-loop ((ents list) (acc any)) -> any
+  (if (null ents) acc
+    (let* ((e (car ents)) (ai (string-find e "->" 0)) (ci (if (fx< ai 0) -1 (xwf-rfind e (fx- ai 1) 58))) (di (xwf-rfind e (fx- ci 1) 46))
+           (ok (and (fx> di 0) (xwf-module-p (sub e 0 di) 0) (xwf-ident-p (sub e (fx+ di 1) ci) 0)))
+           (ps (if ok (xwf-parse-side (sub e (fx+ ci 1) ai)) (cons nil nil))) (rs (if ok (xwf-parse-side (sub e (fx+ ai 2) (len e))) (cons nil nil))))
+      (cond
+        ((not (and (car ps) (car rs))) (cat "invalid --allow-wasm-import entry (expected MODULE.NAME:params->results): " e))
+        ((not (null (xwf-imp-get acc (sub e 0 di) (sub e (fx+ di 1) ci)))) (cat "duplicate --allow-wasm-import entry for " (sub e 0 ci)))
+        (t (xwf-wimp-loop (cdr ents) (xwf-imp-put acc (sub e 0 di) (sub e (fx+ di 1) ci) (vec (cdr ps) (cdr rs)))))))))
 
 ;; Parse a `--allow-extern-c` value (`none` or comma-separated entries) into an allowlist map or error string.
 (def xwf-parse-extc ((v str)) -> any
@@ -263,7 +292,7 @@
 ;; True for the alien-ir-verify flags owned by the Wasm32 verifier (each requires `--verify-wasm-fs`).
 (def xwf-flag-p ((a str)) -> bool
   (or (equal a "--verify-wasm-fs") (equal a "--allow-static-mut") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics")
-      (equal a "--allow-extern-c") (equal a "--wasm-feature") (equal a "--allow-bounded-recursion")
+      (equal a "--allow-extern-c") (equal a "--allow-wasm-import") (equal a "--wasm-feature") (equal a "--allow-bounded-recursion")
       (equal a "--max-stack-bytes") (equal a "--max-recursion-depth") (equal a "--wasm-trap-import")
       (equal a "--wasm-kind") (equal a "--wasm-fs-self-test")))
 
@@ -278,7 +307,7 @@
       ((equal a "--allow-bounded-recursion") (list t rem (put cfg "allow-bounded-recursion" t)))
       ((equal a "--wasm-fs-self-test") (list t rem (put cfg "wasm-fs-self-test" t)))
       ((null v) (list nil nil (cat "missing value for " a)))
-      ((has cfg (cat "wfs:" a)) (list nil nil (cat "duplicate " a " flag")))
+      ((and (has cfg (cat "wfs:" a)) (not (equal a "--allow-wasm-import"))) (list nil nil (cat "duplicate " a " flag")))
       (t (xwf-parse-valued a v r2 (put cfg (cat "wfs:" a) t))))))
 
 ;; Validate and store one valued Wasm32 verifier flag: `(list ok rest cfg-or-error)`.
@@ -287,6 +316,9 @@
     ((equal a "--verify-wasm-fs") (list t r2 (put cfg "wasm-fs" v)))
     ((equal a "--allow-extern-c")
      (let ((m (xwf-parse-extc v))) (if (stringp m) (list nil nil m) (list t r2 (put cfg "allow-extern-c" m)))))
+    ((equal a "--allow-wasm-import")
+     (let ((m (xwf-wimp-loop (xwf-merge-segs-arrow (xwf-split v 44 0 0 nil) nil) (if (has cfg "allow-wasm-import") (get cfg "allow-wasm-import") (map)))))
+       (if (stringp m) (list nil nil m) (list t r2 (put cfg "allow-wasm-import" m)))))
     ((equal a "--wasm-feature")
      (if (equal v "relaxed-simd") (list t r2 (put cfg "wasm-relaxed-simd" t))
        (list nil nil (cat "unsupported --wasm-feature value (expected relaxed-simd): " v))))
@@ -312,9 +344,9 @@
         (tv (get cfg "target-val")))
     (cond
       ((and (null wfs) (or (get cfg "allow-wasm-grow") (get cfg "allow-wasm-atomics")
-                           (has cfg "allow-extern-c") (get cfg "wasm-relaxed-simd")
+                           (has cfg "allow-extern-c") (has cfg "allow-wasm-import") (get cfg "wasm-relaxed-simd")
                            (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
-       "Wasm32 policy flags (--allow-wasm-grow, --allow-wasm-atomics, --allow-extern-c, --wasm-feature, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
+       "Wasm32 policy flags (--allow-wasm-grow, --allow-wasm-atomics, --allow-extern-c, --allow-wasm-import, --wasm-feature, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
       ((has cfg "max-recursion-depth") "--max-recursion-depth is unsupported and fails closed")
       ((and (or (get cfg "wasm-target") wfs (get cfg "wasm-fs-self-test"))
             (or (get cfg "allow-priv-isa") (get cfg "allow-crc32")))
@@ -353,6 +385,7 @@
       (xwf-mput "grow" (not (null (get cfg "allow-wasm-grow"))))
       (xwf-mput "atomics" (not (null (get cfg "allow-wasm-atomics"))))
       (xwf-mput "extc" (get cfg "allow-extern-c"))
+      (xwf-mput "wimp" (get cfg "allow-wasm-import"))
       (xwf-mput "relaxed" (not (null (get cfg "wasm-relaxed-simd"))))
       (xwf-mput "br" br-p)
       (xwf-mput "max-stack" (cond (stk-set (get cfg "max-stack-bytes")) (br-p 65536) (t -1)))
@@ -448,18 +481,25 @@
        (if (xwf-sig-eq (at (get m "types") a) (vec nil nil))
          (put m "trap" (xwf-mget m "nfimp"))
          (xwf-die (cat "trap import env." nm " must have type ()->()"))))
-      ((fx= kind 0) (xwf-check-foreign md nm a m extc))
+      ((fx= kind 0) (xwf-check-foreign md nm a m extc (get pol "wimp")))
       (t (xwf-die (cat "forbidden import " md "." nm " (kind " (str kind) ")"))))))
 
-;; Validate a foreign function import by `(module, name, func kind, full signature)` against `--allow-extern-c`.
-(def- xwf-check-foreign ((md str) (nm str) (ti i64) (m any) (extc any)) -> any
+;; Validate a foreign function import by `(module, name, func kind, full signature)` against `--allow-wasm-import` (`wimp`:
+;; host functions only, with no table or indirect call) or `--allow-extern-c`.
+(def- xwf-check-foreign ((md str) (nm str) (ti i64) (m any) (extc any) (wimp any)) -> any
   (let* ((key (cat md "." nm))
          (ty (at (get m "types") ti))
-         (want (if (null extc) nil (get extc key))))
+         (want (xwf-imp-get extc md nm)) (host (xwf-imp-get wimp md nm)))
     (cond
+      ((not (null host))
+       (if (xwf-sig-eq ty host)
+         (put (put m "foreign" (put (get m "foreign") (xwf-mget m "nfimp") key)) "hostf" (put (if (mapp (get m "hostf")) (get m "hostf") (map)) (xwf-mget m "nfimp") t))
+         (xwf-die (cat "foreign import " key " has signature " (xwf-sig-disp ty) " but --allow-wasm-import allows " (xwf-sig-disp host)))))
+      ((not (xwf-ident-p nm 0))
+       (xwf-die (cat "unallowlisted foreign import " key " (func " (xwf-sig-disp ty) "); no allowlist entry can name \"" nm "\" of module \"" md "\"")))
       ((null extc)
-       (xwf-die (cat "unallowlisted foreign import " key " (func " (xwf-sig-disp ty) "); foreign imports require --allow-extern-c "
-                     nm ":" (xwf-sig-disp ty))))
+       (xwf-die (cat "unallowlisted foreign import " key " (func " (xwf-sig-disp ty) "); foreign imports require --allow-wasm-import "
+                     key ":" (xwf-sig-disp ty) " or --allow-extern-c " nm ":" (xwf-sig-disp ty))))
       ((null want) (xwf-die (cat "foreign import " key " (func " (xwf-sig-disp ty) ") is not in the --allow-extern-c allowlist")))
       ((not (xwf-sig-eq ty want))
        (xwf-die (cat "foreign import " key " has signature " (xwf-sig-disp ty) " but --allow-extern-c allows "
@@ -522,14 +562,15 @@
            (kind (xwf-byte b (cdr nr) e))
            (d (xwf-import-desc b (fx+ (cdr nr) 1) e kind m pol))
            (key (cat (car mr) "." (car nr)))
-           (m1 (if (has seen key) (xwf-die (cat "duplicate import " key))
+           (m1 (if (xwf-imp-get seen (car mr) (car nr)) (xwf-die (cat "duplicate import " key))
                  (xwf-check-import (car mr) (car nr) kind (at d 1) (at d 2) m pol)))
            (m2 (cond
                  ((fx= kind 0)
                   (let ((fi (xwf-mget m1 "nfimp")))
                     (->> m1 (xwf-mput "fty" (cons (at d 1) (get m1 "fty"))) (xwf-mput "nfimp" (fx+ fi 1))
                       (xwf-mput "nfuncs" (fx+ fi 1)) (xwf-mput "fname" (put (get m1 "fname") fi key))
-                      (xwf-mput "inm" (put (get m1 "inm") (xwf-imp-key 0 fi) (car nr))))))
+                      (xwf-mput "inm" (put (get m1 "inm") (xwf-imp-key 0 fi) (car nr)))
+                      (xwf-mput "imd" (put (if (mapp (get m1 "imd")) (get m1 "imd") (map)) fi (car mr))))))
                  ((fx= kind 1)
                   (put (put m1 "ntimp" (fx+ (xwf-mget m1 "ntimp") 1))
                        "inm" (put (get m1 "inm") (xwf-imp-key 1 (xwf-mget m1 "ntimp")) (car nr))))
@@ -538,7 +579,7 @@
                     (xwf-mput "ngimp" (fx+ (xwf-mget m1 "ngimp") 1))
                     (xwf-mput "inm" (put (get m1 "inm") (xwf-imp-key 3 (xwf-mget m1 "ngimp")) (car nr)))))
                  (t m1))))
-      (xwf-imports-loop b s (at d 0) e (fx- n 1) m2 pol (put seen key t)))))
+      (xwf-imports-loop b s (at d 0) e (fx- n 1) m2 pol (xwf-imp-put seen (car mr) (car nr) t)))))
 
 ;; O(1) key of import `idx` within the function (0), table (1), or global (3) import space for the name map `inm`.
 (def- xwf-imp-key ((kind i64) (idx i64)) -> i64
@@ -1259,11 +1300,29 @@
     (t idx)))
 
 ;; An undefined function (0) / table (1) / global (3) symbol with an explicit name must name its import exactly, so
-;; the linker can never bind an allowlisted import slot to a differently named definition.
+;; the linker can never bind an allowlisted import slot to a differently named definition. A function symbol may also be
+;; `module.name`, which keeps the same name of two modules apart, and the symbol of a host import (`--allow-wasm-import`)
+;; must be: without it `wasm-ld` knows the import by its bare field name, and merges equal names of two modules.
 (def- xwf-undef-name ((sy vec) (space i64) (idx i64) (m any) (what str)) -> i64
-  (let ((nm (at sy 2)) (want (get (get m "inm") (xwf-imp-key space idx))))
-    (if (or (null nm) (equal nm want)) idx
-      (xwf-die (cat "undefined " what " symbol " nm " does not name its import " (str want))))))
+  (let* ((nm (at sy 2)) (want (get (get m "inm") (xwf-imp-key space idx)))
+         (full (if (fx= space 0) (cat (get (get m "imd") idx) "." want) want)) (hf (get m "hostf")))
+    (cond
+      ((and (fx= space 0) (mapp hf) (has hf idx) (not (equal nm full)))
+       (xwf-die (cat "host import " full " needs the explicit symbol name " full ", got " (if (null nm) "none" nm))))
+      ((or (null nm) (equal nm want) (equal nm full)) idx)
+      (t (xwf-die (cat "undefined " what " symbol " nm " does not name its import " (str want)))))))
+
+;; Name under which `wasm-ld` knows global symbol `sy`: its own, or the field name of its import when it is undefined and has
+;; none. Nil for a section symbol and a defined local symbol, which other objects can't see.
+(def- xwf-link-name ((sy vec) (m any)) -> any
+  (let* ((kind (at sy 0)) (fl (at sy 1)) (undef (not (fx= (fxand fl 16) 0))))
+    (cond
+      ((and (not undef) (not (fx= (fxand fl 2) 0))) nil)
+      ((or (stringp (at sy 2)) (not undef)) (at sy 2))
+      (t (get-or (get m "inm") (xwf-imp-key (case kind (0 0) (2 3) (else 1)) (at sy 3)) nil)))))
+;; First host import among function imports `i..n-1` without a symbol of its own in set `seen`, or -1.
+(def- xwf-host-unnamed ((hf any) (seen any) (i i64) (n i64)) -> i64
+  (cond ((or (not (mapp hf)) (fx>= i n)) -1) ((and (has hf i) (not (has seen i))) i) (t (xwf-host-unnamed hf seen (fx+ i 1) n))))
 
 ;; No symbol may be `BINDING_WEAK` (1): a weak definition can be replaced by another object and a weak import can
 ;; silently resolve to null. No symbol may be `WASM_SYM_EXPORTED` (32): exports are the linker's CLI decision. Defined
@@ -1288,11 +1347,12 @@
          (local-p (not (fx= (fxand fl 2) 0))))
     (xwf-sym-flags sy undef)
     (cond
-      ((and (not undef) (not local-p) (stringp nm) (has names nm)) (xwf-die (cat "duplicate global symbol " nm)))
+      ((let ((ln (xwf-link-name sy m))) (and (stringp ln) (has names ln))) (xwf-die (cat "duplicate global symbol " (xwf-link-name sy m))))
+      ((and (not undef) (not local-p) (stringp nm) (null (get pol "extc")) (xav-sdo-reserved-p nm)) (xwf-die (cat "object defines reserved symbol " nm)))
       ((fx= kind 0)
        (let ((f (xwf-sym-index (at sy 3) (xwf-mget m "nfuncs") (xwf-mget m "nfimp") undef "function")))
          (if undef
-           (progn (xwf-undef-name sy 0 f m "function") m)
+           (progn (xwf-undef-name sy 0 f m "function") (put m "fsym" (put (if (mapp (get m "fsym")) (get m "fsym") (map)) f t)))
            (let ((m1 (put m "fname" (put (get m "fname") f nm))))
              (if local-p m1 (put m1 "exp-fns" (put (get m1 "exp-fns") f t)))))))
       ((fx= kind 1)
@@ -1317,13 +1377,14 @@
       (t (let ((ti (xwf-sym-index (at sy 3) (xwf-mget m "ntab") (xwf-mget m "ntimp") undef "table")))
            (if undef (progn (xwf-undef-name sy 1 ti m "table") m) m))))))
 
-;; Validate every linking symbol in O(S) with a hash-indexed global-name set.
+;; Validate every linking symbol in O(S) with a hash-indexed set of the global names, defined and undefined, then require a
+;; symbol for every host import.
 (def- xwf-check-syms ((sv vec) (i i64) (m any) (pol any) (names any)) -> any
   (if (fx>= i (vec-len sv))
-    m
-    (let* ((sy (at sv i)) (fl (at sy 1)) (nm (at sy 2))
-           (glob-def (and (fx= (fxand fl 18) 0) (stringp nm))))
-      (xwf-check-syms sv (fx+ i 1) (xwf-check-sym sy m pol names) pol (if glob-def (put names nm t) names)))))
+    (let ((u (xwf-host-unnamed (get m "hostf") (if (mapp (get m "fsym")) (get m "fsym") (map)) 0 (xwf-mget m "nfimp"))))
+      (if (fx< u 0) m (xwf-die (cat "host import " (get (get m "imd") u) "." (get (get m "inm") (xwf-imp-key 0 u)) " has no symbol"))))
+    (let* ((sy (at sv i)) (m1 (xwf-check-sym sy m pol names)) (ln (xwf-link-name sy m)))
+      (xwf-check-syms sv (fx+ i 1) m1 pol (if (stringp ln) (put names ln t) names)))))
 
 ;; Object data segments must be named `.rodata.*` by WASM_SEGMENT_INFO unless `--allow-static-mut` is passed.
 (def- xwf-check-data-policy ((m any) (pol any)) -> any
@@ -2239,13 +2300,14 @@
 
 ;; Conservatively handle an opaque call (`call_indirect`, `return_call_indirect`, or foreign import): every tracked
 ;; argument in `[lo, hi)` is bound with `wr-mode = 1` (rejecting `__heap_base`/`.rodata`/undefined provenance) and
-;; propagated to the return value.
-(def- xwf-call-opaque ((trk list) (lo i64) (hi i64) (m any) (ms vec) (bs vec) (ret any)) -> vec
+;; propagated to the return value. An `--allow-wasm-import` host function gets `wr-mode = 0`: it may receive read-only data,
+;; because the integrator vouches that it writes only through writable arguments.
+(def- xwf-call-opaque ((trk list) (lo i64) (hi i64) (wr i64) (m any) (ms vec) (bs vec) (ret any)) -> vec
   (if (not (and (pairp trk) (fx>= (at (car trk) 0) lo)))
     (vec ms bs ret)
     (let* ((e (car trk)) (pos (at e 0)) (dpv (if (fx< pos hi) (xwf-pv-derive (at e 1)) nil))
-           (c1 (if (vecp dpv) (xwf-bind-addr (vec 0 0 0 0) 1 dpv 1 m ms bs) (cons ms bs))))
-      (xwf-call-opaque (cdr trk) lo hi m (car c1) (cdr c1) (if (vecp dpv) (xwf-pv-or ret dpv) ret)))))
+           (c1 (if (vecp dpv) (xwf-bind-addr (vec 0 0 0 wr) 1 dpv wr m ms bs) (cons ms bs))))
+      (xwf-call-opaque (cdr trk) lo hi wr m (car c1) (cdr c1) (if (vecp dpv) (xwf-pv-or ret dpv) ret)))))
 
 ;; Handle `call` (16), `call_indirect` (17), `return_call` (18), and `return_call_indirect` (19).
 (def- xwf-stk-call ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (ms vec) (bs vec)) -> (pair vec vec)
@@ -2257,7 +2319,7 @@
          (csum (if (and (not ind-p) (fx>= (at r 1) nfi)) (get (at ms 4) (fx- (at r 1) nfi)) nil))
          (cr (if (vecp csum)
                (xwf-call-args trk (xwf-max base p0) csum m ms bs nil)
-               (xwf-call-opaque trk (xwf-max base p0) (fx+ p0 k) m ms bs nil)))
+               (xwf-call-opaque trk (xwf-max base p0) (fx+ p0 k) (if (and (not ind-p) (mapp (get m "hostf")) (has (get m "hostf") (at r 1))) 0 1) m ms bs nil)))
          (ms2 (at cr 0)) (bs2 (at cr 1)) (rv (at cr 2)) (rest (xwf-trk-below trk nh)))
     (if tail-p
       (let ((b3 (if (null rv) bs2 (xwf-bs-with bs2 7 (xwf-pv-or (at bs2 7) rv)))))
@@ -2822,6 +2884,7 @@
     (print "  --allow-static-mut  With --verify-wasm-fs: permit mutable globals and non-.rodata data segments")
     (print "  --allow-wasm-grow   With --verify-wasm-fs: permit memory.grow")
     (print "  --allow-wasm-atomics With --verify-wasm-fs: permit native Wasm32 0xFE atomic opcodes, shared memory (with max), and +atomics")
+    (print "  --allow-wasm-import <MODULE.NAME:params->results,...>  With --verify-wasm-fs: allowlist host function imports (repeatable)")
     (print "  --allow-extern-c <[mod.]sym:params->results,...|none>  With --verify-wasm-fs: allowlist foreign function")
     (print "                      imports by exact Wasm signature (i32|i64|f32|f64, no spaces; `none` for an empty list)")
     (print "                      and permit indirect calls / one funcref table (env.__indirect_function_table)")

@@ -2,6 +2,7 @@
 ;;; --self-test`): sdata-table row validation, bounds/alignment/atomic proofs, escape and laundering bans, frame-slot
 ;;; aliasing, interprocedural context calls (regular and tail), stack-passed slice arguments, ISR transitivity, and
 ;;; positive loop/slice-sub/atomic shapes, each as a positive/negative kill-case pair on x86-64 and AArch64 MIR dumps.
+;;; The last section has the same kind of cases for the 32-bit C value audit of `xa_irv_fs_abi.aln`.
 ;;; Case dump texts spell double quotes as `'` (see xav-sd-q).
 
 ;; Dump text `s` with every `'` replaced by a double quote.
@@ -1044,11 +1045,12 @@
       (list "sd-mxcsr-in-static-pos" (xav-sd-x1 "(15 0 'xsd_b') (477 0 4) (476 0 8) (163 0 0) (21)" (xav-sd-rb)) ok ""))))
 
 ;; Allowlist for the external-leaf cases: `e0`, `e1`, `e2`, `e7`, and `e9` take that many integers, `ed` returns an FP number, `eb`
-;; takes a `:borrowed` slice, `ep` a `:borrowed` struct pointer and a number, and `eu` and `ev` (`:borrowed` slice) declare no argument count.
+;; takes a `:borrowed` slice, `ep` a `:borrowed` struct pointer and a number, `en` returns `void`, and `eu` and `ev` (`:borrowed`
+;; slice) declare no argument count.
 (def- xav-sd-ext () -> vec
   (let ((p (lambda ((n i64) (fp bool) (b i64) (o i64)) -> i64 (xav-ext-val-pack-p (xav-ext-val-pack-b n fp 0 b) o))))
     (vec t t nil "x86-64-none" t nil nil nil nil
-      (put (put (put (put (put (put (put (put (put (put (map) "e0" (funcall p 0 nil 0 0)) "e1" (funcall p 1 nil 0 0)) "e2" (funcall p 2 nil 0 0)) "e7" (funcall p 7 nil 0 0))
+      (put (put (put (put (put (put (put (put (put (put (put (map) "en" (xav-ext-val-pack-v (funcall p 0 nil 0 0) t)) "e0" (funcall p 0 nil 0 0)) "e1" (funcall p 1 nil 0 0)) "e2" (funcall p 2 nil 0 0)) "e7" (funcall p 7 nil 0 0))
         "e9" (funcall p 9 nil 0 0)) "ed" (funcall p 0 t 0 0)) "eb" (funcall p 2 nil 1 0)) "ep" (funcall p 2 nil 1 1)) "eu" (funcall p -1 nil 0 0)) "ev" (funcall p -1 nil 1 0)))))
 ;; A static address that stays in a register or spill slot which an allowlisted leaf doesn't read is not passed to it, but it
 ;; stays tainted. One in an argument is passed, and so is any for a leaf without a declared count or outside the allowlist.
@@ -1061,6 +1063,9 @@
       (list "sd-ext-left-at-ret" (xav-sd-x1 "(15 1 'xsd_c') (4 7 1) (9 'e1') (21)" c) ok "caller-saved register 1")
       (list "sd-ext-left-used" (xav-sd-x1 "(15 1 'xsd_c') (4 7 1) (9 'e1') (2 0 1 0) (163 1 1) (21)" c) ok "unknown row or offset")
       (list "sd-ext-fp-keeps-rax" (xav-sd-x1 "(15 0 'xsd_c') (9 'ed') (21)" c) ok "caller-saved register 0")
+      (list "sd-ext-void-keeps-rax" (xav-sd-x1 "(15 0 'xsd_c') (9 'en') (21)" c) ok "caller-saved register 0")
+      (list "sd-ext-void-cleared-pos" (xav-sd-x1 "(15 0 'xsd_c') (9 'en') (4 0 0) (21)" c) ok "")
+      (list "sd-ext-int-overwrites-rax-pos" (xav-sd-x1 "(15 0 'xsd_c') (9 'e0') (21)" c) ok "")
       (list "sd-ext-arg0" (xav-sd-x1 "(15 7 'xsd_c') (9 'e1') (163 7 7) (21)" c) ok (cat nb "e1"))
       (list "sd-ext-arg1" (xav-sd-x1 "(15 6 'xsd_c') (4 7 1) (9 'e2') (163 6 6) (21)" c) ok (cat nb "e2"))
       (list "sd-ext-arg-derived" (xav-sd-x1 "(15 0 'xsd_c') (14 7 0 4) (9 'e1') (163 7 7) (21)" c) ok (cat nb "e1"))
@@ -1098,6 +1103,8 @@
       (list "sd-ext-a64-write-after-pos" (xav-sd-a1 (funcall fr "(adr-lbl 19 'xsd_c') (movz 0 1 0) (bl 'e1') (str-x 0 19 0)") c) ok "")
       (list "sd-ext-a64-left-in-x16-pos" (xav-sd-a1 (funcall fr "(adr-lbl 16 'xsd_c') (ldr-x 0 16 0) (bl 'e1') (movz 16 0 0)") c) ok "")
       (list "sd-ext-a64-left-at-ret" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e1')") c) ok "caller-saved register 1")
+      (list "sd-ext-a64-void-keeps-x0" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_c') (bl 'en')") c) ok "caller-saved register 0")
+      (list "sd-ext-a64-void-cleared-pos" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_c') (bl 'en') (movz 0 0 0)") c) ok "")
       (list "sd-ext-a64-left-used" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e1') (ldr-x 0 1 0) (movz 1 0 0)") c) ok "unknown row or offset")
       (list "sd-ext-a64-arg0" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_c') (bl 'e1')") c) ok (cat nb "e1"))
       (list "sd-ext-a64-arg1" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e2') (movz 1 0 0)") c) ok (cat nb "e2"))
@@ -1140,9 +1147,351 @@
     ((not (car (car rs))) (car rs))
     (t (xav-sd-suites (cdr rs) (cons (cat (if (null acc) "" ", ") (cdr (car rs))) acc)))))
 
+;;; ---- 32-bit C values (`xa_irv_fs_abi.aln`) ----
+;;; A case is `(label isa rets rows body expected)`: `body` is function `f` (whose parameter words `rows` gives first), `rets` its
+;;; `tier2-v1` result list, and `expected` part of the error, or "" when the audit must pass. Imports: `i1` and `iw` take one
+;;; integer (`iw` returns `u32`), `i7` takes 7 and `i9` 9, `iv` returns `void`, and `iu` declares no argument count.
+
+;; ` i64` for each of `n` parameters.
+(def- xab-i64s ((n i64)) -> str (if (fx<= n 0) "" (cat " i64" (xab-i64s (fx- n 1)))))
+;; Run the audit on one case and return its error text.
+(def- xab-case-run ((c list)) -> str
+  (let* ((x64 (equal (nth 1 c) "x64")) (nm (if x64 "xfn:f" "f"))
+         (txt (xav-sd-q (cat (if x64 "(xa-air-mir-dump-v2 'x64-alien-s' nil nil ((" "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil ((") "'" nm "' 0 0 t ((" (if x64 "0 '" "lbl '") nm "') " (nth 4 c)
+                 ") nil (ev 1 (air-fn 'f') (tier2-v1 (sig (params" (xab-i64s (if (equal (nth 0 c) "words-short") 2 (fx- (string-find (nth 3 c) "'" 1) 1))) ") (rets" (nth 2 c) ") legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (abi-table ('" nm "' " (nth 3 c)
+                 ") ('" (if x64 "xfn:" "") "g' 'ww' 'u32') ('" (if x64 "xfn:" "") "h' 'x' nil) ('iw' nil 'u32')))")))
+         (pr (try-parse-lisp txt)) (p (lambda ((n i64)) -> i64 (xav-ext-val-pack-b n nil 0 0)))
+         (exts (put (put (put (put (put (put (map) "i1" (funcall p 1)) "iw" (funcall p 1)) "i7" (funcall p 7)) "i9" (funcall p 9)) "iv" (xav-ext-val-pack-v (funcall p 0) t)) "iu" (funcall p -1))))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1)))) "parse error"
+      (let* ((ab (xab-split (car (at pr 1)))) (oe (xab-ops-err (car ab))) (e (if (null oe) (xab-audit (car ab) (cdr ab) exts nil) oe))) (if (null e) "" e)))))
+
+;; Results: an undefined half may not be returned in any integer lane, and a tail jump keeps the promise of the leaf.
+(def- xab-cases-ret () -> list
+  (let ((u "undefined upper half"))
+    (list
+      (list "ret-i64" "x64" " i64" "'w' nil" "(1 0 7) (21)" u) (list "ret-i64-full-pos" "x64" " i64" "'x' nil" "(1 0 7) (21)" "")
+      (list "ret-i64-extended-pos" "x64" " i64" "'w' nil" "(56 0 7) (21)" "") (list "ret-void-pos" "x64" "" "'w' nil" "(1 0 7) (21)" "")
+      (list "ret-f64-pos" "x64" " f64" "'w' nil" "(1 0 7) (21)" "") (list "ret-lane2" "x64" " i64 i64" "'w' nil" "(4 0 1) (1 2 7) (21)" u)
+      (list "ret-lane2-pos" "x64" " i64 i64" "'w' nil" "(4 0 1) (56 2 7) (21)" "") (list "ret-ext-u32-as-i64" "x64" " i64" "'x' nil" "(12 4 8) (9 'iw') (11 4 8) (21)" u)
+      (list "ret-ext-u32-extended-pos" "x64" " i64" "'x' nil" "(12 4 8) (9 'iw') (56 0 0) (11 4 8) (21)" "")
+      (list "ret-ext-u32-raw" "x64" " i64" "'x' 'u32'" "(12 4 8) (9 'iw') (11 4 8) (21)" "not zero-extended from u32")
+      (list "ret-local-u32-pos" "x64" " i64" "'x' 'u32'" "(4 6 1) (12 4 8) (9 'xfn:g') (11 4 8) (21)" "")
+      (list "tail-ext-u32" "x64" " i64" "'x' 'u32'" "(7 'iw')" "tail jump to iw does not return u32") (list "tail-ext-u32-as-i64" "x64" " i64" "'x' nil" "(7 'iw')" "tail jump to iw returns an undefined upper half")
+      (list "tail-ext-u32-as-void-pos" "x64" "" "'x' nil" "(7 'iw')" "") (list "tail-local-u32-pos" "x64" " i64" "'x' 'u32'" "(4 6 1) (7 'xfn:g')" "")
+      (list "tail-local-i64" "x64" " i64" "'x' 'u32'" "(7 'xfn:h')" "tail jump to xfn:h does not return u32") (list "tail-local-i32" "x64" " i64" "'x' 'i32'" "(4 6 1) (7 'xfn:g')" "tail jump to xfn:g does not return i32")
+      (list "cond-tail-ext-u32" "x64" " i64" "'x' 'u32'" "(4 0 1) (28 7 7) (5 'e' 'iw') (21)" "tail jump to iw does not return u32")
+      (list "words-short" "x64" " i64" "'x' nil" "(4 0 1) (21)" "abi-table lists 1 integer words, but the signature has 2")
+      (list "a64-ret-i64" "a64" " i64" "'w' nil" "(ret)" u) (list "a64-ret-i64-extended-pos" "a64" " i64" "'w' nil" "(sbfm 0 0 0 31) (ret)" "") (list "a64-ret-void-pos" "a64" "" "'w' nil" "(ret)" "")
+      (list "a64-ret-lane2" "a64" " i64 i64" "'xw' nil" "(ret)" u) (list "a64-ret-ext-u32" "a64" " i64" "'x' nil" "(stp-pre 29 30 31 -2) (bl 'iw') (ldp-post 29 30 31 2) (ret)" u)
+      (list "a64-tail-ext-u32-as-i64" "a64" " i64" "'x' nil" "(b 'iw')" "tail jump to iw returns an undefined upper half") (list "a64-tail-local-u32-pos" "a64" " i64" "'x' 'u32'" "(movz 1 1 0) (b 'g')" ""))))
+
+;; Calls: every declared argument word must be fully defined, in a register or on the stack.
+(def- xab-cases-call () -> list
+  (let ((r "call passes a 32-bit C value without extending it") (s "call passes a 32-bit C value on the stack without extending it") (a "call passes the address of a stack slot with an undefined upper half")
+        (x (lambda ((s str)) -> str (cat "(12 4 24) " s " (4 0 0) (11 4 24) (21)"))) (f (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -4) " s " (movz 0 0 0) (ldp-post 29 30 31 4) (ret)"))))
+    (list
+      (list "arg-ext" "x64" " i64" "'w' nil" (funcall x "(9 'i1')") r) (list "arg-ext-pos" "x64" " i64" "'w' nil" (funcall x "(56 7 7) (9 'i1')") "")
+      (list "arg-ext-beyond-count-pos" "x64" " i64" "'xw' nil" (funcall x "(9 'i1')") "") (list "arg-local" "x64" " i64" "'xw' nil" (funcall x "(9 'xfn:g')") r)
+      (list "arg-no-count" "x64" " i64" "'xw' nil" (funcall x "(9 'iu')") r) (list "arg-tail" "x64" " i64" "'w' nil" "(7 'i1')" r) (list "arg-cond-tail" "x64" " i64" "'w' nil" "(4 0 1) (28 6 6) (5 'e' 'i1') (21)" r)
+      (list "arg7" "x64" " i64" "'w' nil" (funcall x "(3 4 0 7) (4 7 1) (9 'i7')") s) (list "arg7-extended-pos" "x64" " i64" "'w' nil" (funcall x "(56 0 7) (3 4 0 0) (4 7 1) (9 'i7')") "")
+      (list "arg7-not-an-arg-pos" "x64" " i64" "'w' nil" (funcall x "(3 4 8 7) (4 7 1) (9 'i7')") "") (list "arg9-third-word" "x64" " i64" "'w' nil" (funcall x "(3 4 16 7) (4 7 1) (9 'i9')") s)
+      (list "arg7-low-half-stored-pos" "x64" " i64" "'w' nil" (funcall x "(3 4 0 7) (4 7 1) (136 4 4 7) (9 'i7')") "") (list "arg7-tail" "x64" " i64" "'w' nil" "(3 4 8 7) (4 7 1) (7 'i7')" s)
+      (list "arg7-reused-by-callee" "x64" " i64" "'w' 'u32'" "(12 4 24) (56 0 7) (3 4 0 0) (4 7 1) (9 'i7') (2 0 4 0) (11 4 24) (21)" "not zero-extended from u32")
+      (list "arg-slot-address" "x64" " i64" "'w' nil" (funcall x "(3 4 8 7) (14 7 4 8) (9 'i1')") a) (list "arg-other-slot-address-pos" "x64" " i64" "'w' nil" (funcall x "(3 4 8 7) (14 7 4 16) (9 'i1')") "")
+      (list "a64-arg" "a64" " i64" "'w' nil" (funcall f "(bl 'i1')") r) (list "a64-arg-pos" "a64" " i64" "'w' nil" (funcall f "(sbfm 0 0 0 31) (bl 'i1')") "") (list "a64-arg-tail" "a64" " i64" "'w' nil" "(b 'i1')" r)
+      (list "a64-arg9" "a64" " i64" "'w' nil" (funcall f "(str-x 0 31 0) (movz 0 1 0) (bl 'i9')") s) (list "a64-arg9-pair" "a64" " i64" "'xw' nil" (funcall f "(stp-off 1 0 31 0) (movz 0 1 0) (movz 1 1 0) (bl 'i9')") s)
+      (list "a64-arg9-extended-pos" "a64" " i64" "'w' nil" (funcall f "(sbfm 9 0 0 31) (str-x 9 31 0) (movz 0 1 0) (bl 'i9')") "") (list "a64-arg9-tail" "a64" " i64" "'w' nil" "(str-x 0 31 0) (movz 0 1 0) (b 'i9')" s))))
+
+;; Frame addresses and unknown argument counts next to a partly defined slot. The first case is a 16-byte stack buffer whose second
+;; word holds an unextended parameter, the second one an import that may take a seventh argument.
+(def- xab-cases-reach () -> list
+  (let ((a "call passes the address of a stack slot with an undefined upper half") (n "call with an unknown argument count may pass a 32-bit C value on the stack")
+        (f (lambda ((s str)) -> str (cat "(18 5) (1 5 4) (20 0) " s " (1 4 5) (19 5) (21)"))) (g (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -6) " s " (movz 0 0 0) (ldp-post 29 30 31 6) (ret)")))
+        (zs " (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (9 'iu')") (w7 "'xxxxxxw' nil"))
+    (list
+      (list "buffer-second-word" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (14 0 5 -96) (3 5 -88 7) (1 7 0) (142 0 0 0) (4 1 1) (39 0 0 1) (4 6 16) (9 'xfn:g')") a)
+      (list "buffer-second-word-extended-pos" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (14 0 5 -96) (56 7 7) (3 5 -88 7) (1 7 0) (142 0 0 0) (4 1 1) (39 0 0 1) (4 6 16) (9 'xfn:g')") "")
+      (list "buffer-far-word" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (3 5 -16 7) (14 7 5 -96) (4 6 16) (9 'xfn:g')") a)
+      (list "slot-below-buffer-pos" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -80) (4 6 16) (9 'xfn:g')") "")
+      (list "buffer-inside-slot" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -84) (4 6 16) (9 'xfn:g')") a)
+      (list "unknown-offset" "x64" " i64" "'wx' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -80) (23 7 6) (9 'i1')") a)
+      (list "unknown-offset-clean-frame-pos" "x64" " i64" "'xx' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -80) (23 7 6) (9 'i1')") "")
+      (list "unknown-offset-tail" "x64" " i64" "'wx' nil" "(3 4 -16 7) (14 7 4 -8) (23 7 6) (7 'i1')" a)
+      (list "incoming-word-pos" "x64" " i64" w7 (funcall f "(12 4 88) (14 7 5 -96) (9 'i1')") "") (list "incoming-word-address" "x64" " i64" w7 (funcall f "(12 4 88) (14 7 5 16) (9 'i1')") a)
+      (list "no-count-stack-word" "x64" " i64" "'w' nil" (funcall f (cat "(12 4 24) (3 4 0 7)" zs)) n) (list "no-count-other-slot" "x64" " i64" "'w' nil" (funcall f (cat "(12 4 24) (3 4 16 7)" zs)) n)
+      (list "no-count-extended-pos" "x64" " i64" "'w' nil" (funcall f (cat "(12 4 24) (56 7 7) (3 4 0 7)" zs)) "") (list "no-count-tail" "x64" " i64" "'w' nil" "(3 4 -16 7) (4 7 0) (7 'iu')" n)
+      (list "a64-buffer-second-word" "a64" " i64" "'w' nil" (funcall g "(str-x 0 31 24) (add-i 0 31 16) (bl 'i1')") a) (list "a64-slot-below-buffer-pos" "a64" " i64" "'w' nil" (funcall g "(str-x 0 31 16) (add-i 0 31 24) (bl 'i1')") "")
+      (list "a64-unknown-offset" "a64" " i64" "'wx' nil" (funcall g "(str-x 0 31 16) (add-i 0 31 24) (add-r 0 0 1) (bl 'i1')") a)
+      (list "a64-incoming-word-pos" "a64" " i64" "'xxxxxxxxw' nil" (funcall g "(add-i 0 31 16) (bl 'i1')") "") (list "a64-incoming-word-address" "a64" " i64" "'xxxxxxxxw' nil" (funcall g "(add-i 0 31 48) (bl 'i1')") a)
+      (list "a64-no-count-stack-word" "a64" " i64" "'w' nil" (funcall g "(str-x 0 31 0) (movz 0 0 0) (bl 'iu')") n) (list "a64-no-count-extended-pos" "a64" " i64" "'w' nil" (funcall g "(and-bm 0 0 0 31) (str-x 0 31 0) (bl 'iu')") ""))))
+
+;; AArch64 `sbfm` that ends below bit 63, as the peephole writes `(x * k) >> n`: bit `imms` is the sign only if the source fits.
+(def- xab-cases-sbfx () -> list
+  (let ((z "not zero-extended from u32") (m (lambda ((s str)) -> str (cat "(and-bm 0 0 0 31) " s " (ret)"))))
+    (list
+      (list "a64-mul10-shr4-pos" "a64" " i64" "'w' 'u32'" (funcall m "(add-r-lsl 0 0 0 2) (sbfm 0 0 3 62)") "") (list "a64-mul6-shr3-pos" "a64" " i64" "'w' 'u32'" (funcall m "(add-r-lsl 0 0 0 1) (sbfm 0 0 2 62)") "")
+      (list "a64-mul12-shr5-pos" "a64" " i64" "'w' 'u32'" (funcall m "(add-r-lsl 0 0 0 1) (sbfm 0 0 3 61)") "")
+      (list "a64-sbfx62-fits-pos" "a64" " i64" "'w' 'u32'" (funcall m "(ubfm 1 0 34 33) (sbfm 0 1 40 62)") "") (list "a64-sbfx62-too-wide" "a64" " i64" "'w' 'u32'" (funcall m "(ubfm 1 0 33 32) (sbfm 0 1 40 62)") z)
+      (list "a64-sbfx31-too-wide" "a64" " i64" "'w' 'u32'" (funcall m "(sbfm 0 0 4 31)") z) (list "a64-sbfx32-fits-pos" "a64" " i64" "'w' 'u32'" (funcall m "(sbfm 0 0 4 32)") "")
+      (list "a64-sbfx62-unknown-source" "a64" " i64" "'x' 'u32'" "(sbfm 0 0 40 62) (ret)" z) (list "a64-sbfx62-undefined-source" "a64" " i64" "'w' 'u32'" "(sbfm 0 0 3 62) (ret)" z))))
+
+;; x86-64 sign masks of vectors, which are 32-bit writes of at most 32 bits.
+(def- xab-cases-mask () -> list
+  (let ((c (lambda ((nm str) (ins str) (ty str) (want str)) -> list (list (cat nm "-as-" ty (if (equal want "") "-pos" "")) "x64" " i64" (cat "'x' '" ty "'") (cat ins " (21)") want)))
+        (u "not zero-extended from u32") (s "not sign-extended from i32"))
+    (list
+      (funcall c "vpmovmskb" "(132 0 0)" "u32" "") (funcall c "vpmovmskb" "(132 0 0)" "i32" s) (funcall c "vpmovmskb-other-register" "(132 1 0) (1 0 7)" "u32" u) (funcall c "vpmovmskb-shifted" "(132 0 0) (34 0 1)" "u32" u)
+      (funcall c "pmovmskb" "(84 0 0)" "i32" "") (funcall c "vmovmskps" "(271 0 0)" "i32" "") (funcall c "vmovmskpd" "(272 0 0)" "u32" "") (funcall c "movmskps" "(396 0 0)" "u32" "") (funcall c "movmskpd" "(397 0 0)" "i32" "")
+      (funcall c "vmovmskps-shifted" "(271 0 0) (34 0 24)" "u32" "") (funcall c "vmovmskps-shifted" "(271 0 0) (34 0 24)" "i32" s) (funcall c "vmovmskps-shifted-out" "(271 0 0) (34 0 25)" "u32" u))))
+
+;; AArch64 moves out of FP/SIMD registers: which of them leave a canonical 32-bit value in the result register.
+(def- xab-cases-fmov () -> list
+  (let ((c (lambda ((nm str) (ins str) (ty str) (want str)) -> list (list (cat "a64-" nm "-as-" ty (if (equal want "") "-pos" "")) "a64" " i64" (cat "'x' '" ty "'") (cat ins " (ret)") want)))
+        (u "not zero-extended from u32") (s "not sign-extended from i32"))
+    (list
+      (funcall c "fmov-w" "(fmov-xs 0 0)" "u32" "") (funcall c "fmov-w" "(fmov-xs 0 0)" "i32" s) (funcall c "fmov-w-sxtw" "(fmov-xs 0 0) (sbfm 0 0 0 31)" "i32" "")
+      (funcall c "fmov-x" "(fmov-xd 0 0)" "u32" u) (funcall c "fmov-x" "(fmov-xd 0 0)" "i32" s)
+      (funcall c "smov-s" "(v-smov-s 0 0 2)" "i32" "") (funcall c "smov-s" "(v-smov-s 0 0 2)" "u32" u) (funcall c "smov-h" "(v-smov-h 0 0 2)" "i32" "") (funcall c "smov-b" "(v-smov-b 0 0 2)" "i32" "") (funcall c "smov-b" "(v-smov-b 0 0 2)" "u32" u)
+      (funcall c "umov-s" "(v-umov-s 0 0 2)" "u32" "") (funcall c "umov-s" "(v-umov-s 0 0 2)" "i32" s) (funcall c "umov-h" "(v-umov-h 0 0 2)" "u32" "") (funcall c "umov-h" "(v-umov-h 0 0 2)" "i32" "") (funcall c "umov-b" "(v-umov-b 0 0 2)" "i32" "")
+      (funcall c "umov-d" "(v-umov-d 0 0 1)" "u32" u) (funcall c "umov-d" "(v-umov-d 0 0 1)" "i32" s) (funcall c "fmov-w-then-add" "(fmov-xs 0 0) (add-i 0 0 1)" "u32" u)
+      (funcall c "fmov-w-other-register" "(fmov-xs 1 0) (fmov-xd 0 0)" "u32" u) (list "a64-fmov-from-w-pos" "a64" " i64" "'w' 'u32'" "(fmov-sx 0 0) (fmov-xs 0 0) (ret)" ""))))
+
+;; Loops: a sum that every pass masks keeps its 32-bit range at the loop header, and one that some pass leaves alone does not.
+;; `x` and `a` build a loop of `rdi & 63` or `x0 & 63` passes from its set-up and body.
+(def- xab-cases-loop () -> list
+  (let ((x (lambda ((z str) (b str)) -> str (cat "(31 7 63) (163 1 1) " z " (8 2) (0 3) " b " (11 1 1) (0 2) (22 1 7) (6 'l' 3) (21)")))
+        (a (lambda ((z str) (b str)) -> str (cat "(and-bm 2 0 0 5) (movz 3 0 0) " z " (b 2) (lbl 3) " b " (add-i 3 3 1) (lbl 2) (cmp-r 3 2) (bcond 'lt' 3) (ret)")))
+        (u "not zero-extended from u32") (s "not sign-extended from i32") (w "'x' 'u32'") (i "'x' 'i32'"))
+    (list
+      (list "loop-mask-pos" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1) (31 0 100000)") "") (list "loop-mask-i32-pos" "x64" " i64" i (funcall x "(163 0 0)" "(23 0 1) (31 0 100000)") "")
+      (list "loop-mask-32-bits-pos" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1) (56 0 0)") "") (list "loop-mask-32-bits-as-i32" "x64" " i64" i (funcall x "(163 0 0)" "(23 0 1) (56 0 0)") s)
+      (list "loop-sign-extended-pos" "x64" " i64" i (funcall x "(163 0 0)" "(24 0 1) (34 0 32) (36 0 32)") "") (list "loop-sign-extended-as-u32" "x64" " i64" w (funcall x "(163 0 0)" "(24 0 1) (34 0 32) (36 0 32)") u)
+      (list "loop-no-mask" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1)") u) (list "loop-no-mask-i32" "x64" " i64" i (funcall x "(163 0 0)" "(23 0 1)") s) (list "loop-counts-down" "x64" " i64" i (funcall x "(163 0 0)" "(24 0 1)") s)
+      (list "loop-mask-too-wide" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1) (34 0 31) (35 0 31)") u) (list "loop-start-not-masked" "x64" " i64" "'xx' 'u32'" (funcall x "(1 0 6)" "(23 0 1) (31 0 100000)") u)
+      (list "loop-mask-on-one-path" "x64" " i64" "'xx' 'u32'" (funcall x "(163 0 0)" "(23 0 1) (28 6 6) (5 'e' 4) (31 0 100000) (0 4)") u) (list "loop-mask-on-both-paths-pos" "x64" " i64" "'xx' 'u32'" (funcall x "(163 0 0)" "(23 0 1) (28 6 6) (5 'e' 4) (31 0 100000) (8 5) (0 4) (31 0 255) (0 5)") "")
+      (list "loop-mask-before-add" "x64" " i64" "'xx' 'u32'" (funcall x "(163 0 0)" "(31 0 100000) (23 0 6)") u) (list "loop-spilled-pos" "x64" " i64" w (funcall x "(163 0 0) (3 4 -16 0)" "(2 0 4 -16) (23 0 1) (31 0 100000) (3 4 -16 0)") "")
+      (list "loop-undefined-half" "x64" " i64" "'xw' 'u32'" (funcall x "(163 0 0)" "(1 0 6)") u)
+      (list "a64-loop-mask-pos" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3) (and-bm 0 0 0 15)") "") (list "a64-loop-mask-register-pos" "a64" " i64" w (funcall a "(movz 0 0 0) (movz 1 34464 0) (movk 1 1 1)" "(add-r 0 0 3) (and-r 0 0 1)") "")
+      (list "a64-loop-mask-32-bits-pos" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3) (and-bm 0 0 0 31)") "") (list "a64-loop-sign-extended-pos" "a64" " i64" i (funcall a "(movz 0 0 0)" "(sub-r 0 0 3) (sbfm 0 0 0 31)") "")
+      (list "a64-loop-no-mask" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3)") u) (list "a64-loop-no-mask-i32" "a64" " i64" i (funcall a "(movz 0 0 0)" "(add-r 0 0 3)") s) (list "a64-loop-mask-33-bits" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3) (and-bm 0 0 0 32)") u)
+      (list "a64-loop-start-not-masked" "a64" " i64" w (funcall a "" "(add-r 0 0 3) (and-bm 0 0 0 15)") u) (list "a64-loop-undefined-half" "a64" " i64" "'xw' 'u32'" (funcall a "(movz 0 0 0)" "(mov-rr 0 1)") u))))
+
+;; Stack slots: only a whole reload may copy an undefined half, so it never gets into an FP/SIMD register or turns into a
+;; defined value. Then shift counts, which are their low 6 bits, and the forms of bit counts.
+(def- xab-cases-slot () -> list
+  (let ((l "load of a stack slot reads the undefined upper half") (u "undefined upper half") (sp "(3 4 -16 7) ") (sa "(stp-pre 29 30 31 -4) (str-x 0 31 16) ") (ea " (ldp-post 29 30 31 4) (ret)"))
+    (list
+      (list "fp-load-movq" "x64" " i64" "'w' nil" (cat sp "(95 0 4 -16) (80 0 0) (21)") l) (list "fp-move-movq" "x64" " i64" "'w' nil" "(79 0 7) (80 0 0) (21)" u)
+      (list "fp-load-low-half-pos" "x64" " i64" "'w' nil" (cat sp "(4 0 0) (135 0 4 -16) (21)") "") (list "load-high-half" "x64" " i64" "'w' nil" (cat sp "(135 0 4 -12) (21)") l)
+      (list "load-misaligned" "x64" " i64" "'w' nil" (cat sp "(4 0 1) (3 4 -8 0) (2 0 4 -14) (21)") l) (list "load-whole-kept" "x64" " i64" "'w' nil" (cat sp "(2 0 4 -16) (21)") "result register has the undefined upper half")
+      (list "load-whole-extended-pos" "x64" " i64" "'w' nil" (cat sp "(2 0 4 -16) (56 0 0) (21)") "") (list "low-half-overwritten" "x64" " i64" "'w' nil" (cat sp "(4 1 5) (136 4 -16 1) (2 0 4 -16) (21)") u)
+      (list "high-half-overwritten-pos" "x64" " i64" "'w' nil" (cat sp "(4 1 5) (136 4 -12 1) (2 0 4 -16) (21)") "") (list "indexed-unknown" "x64" " i64" "'wx' nil" (cat sp "(14 8 4 -16) (40 0 8 6) (21)") l)
+      (list "string-copy" "x64" " i64" "'w' nil" (cat sp "(14 6 4 -16) (4 1 8) (54) (4 0 0) (21)") l)
+      (list "flags-setcc" "x64" " i64" "'w' nil" "(4 0 0) (11 7 5) (140 'e' 0) (141 0) (21)" "condition depends on the undefined upper half") (list "flags-setcc-pos" "x64" " i64" "'x' nil" "(4 0 0) (11 7 5) (140 'e' 0) (141 0) (21)" "")
+      (list "a64-fp-load" "a64" " i64" "'w' nil" (cat sa "(ldr-d 0 31 16) (fmov-xd 0 0)" ea) l) (list "a64-fp-pair-load" "a64" " i64" "'w' nil" (cat sa "(ldp-d-off 0 1 31 1) (fmov-xd 0 1)" ea) l)
+      (list "a64-fp-move" "a64" " i64" "'w' nil" "(fmov-dx 0 0) (fmov-xd 0 0) (ret)" u) (list "a64-load-high-half" "a64" " i64" "'w' nil" (cat sa "(ldr-w 0 31 20)" ea) l)
+      (list "a64-load-low-half-pos" "a64" " i64" "'w' nil" (cat sa "(ldr-w 0 31 16)" ea) "") (list "a64-reload-pair" "a64" " i64" "'w' nil" (cat sa "(ldp-off 1 0 31 1)" ea) "result register has the undefined upper half")
+      (list "shl-count-pos" "x64" " i64" "'xw' nil" "(1 1 6) (1 0 7) (57 0) (21)" "") (list "sar-count-pos" "x64" " i64" "'xw' nil" "(1 1 6) (1 0 7) (67 0) (21)" "")
+      (list "shr-count-u32-pos" "x64" " i64" "'ww' 'u32'" "(1 1 6) (56 0 7) (58 0) (21)" "") (list "shr-value" "x64" " i64" "'ww' 'u32'" "(1 1 6) (1 0 7) (58 0) (21)" "not zero-extended from u32")
+      (list "shr-count-garbage" "x64" " i64" "'xw' nil" "(1 1 6) (35 1 28) (1 0 7) (58 0) (21)" "reads the undefined upper half")
+      (list "a64-shift-counts-pos" "a64" " i64" "'xw' nil" "(lslv 0 0 1) (lsrv 0 0 1) (asrv 0 0 1) (ret)" "") (list "a64-shr-count-u32-pos" "a64" " i64" "'ww' 'u32'" "(and-bm 0 0 0 31) (lsrv 0 0 1) (ret)" "")
+      (list "a64-shr-count-garbage" "a64" " i64" "'xw' nil" "(ubfm 1 1 28 63) (lsrv 0 0 1) (ret)" "reads the undefined upper half")
+      (list "mul255-shr-pos" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (24 0 7) (36 0 33) (21)" "") (list "mul255-other-register" "x64" " i64" "'wx' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (24 0 6) (36 0 33) (21)" "not zero-extended from u32")
+      (list "mul255-changed-between" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (11 7 1) (24 0 7) (36 0 33) (21)" "not zero-extended from u32")
+      (list "mul255-copies-pos" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 1 7) (34 1 8) (1 11 7) (1 0 1) (24 0 11) (36 0 33) (21)" "") (list "mul255-over-label" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (0 1) (24 0 7) (36 0 33) (21)" "not zero-extended from u32")
+      (list "a64-mul-shr-pos" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0 31) (ubfm 1 0 51 50) (sub-r-lsl 0 1 0 8) (sbfm 0 0 32 63) (ret)" "") (list "a64-mul-negative" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0 31) (ubfm 1 0 60 59) (sub-r-lsl 0 1 0 8) (sbfm 0 0 32 63) (ret)" "not zero-extended from u32")
+      (list "clz-pos" "x64" " i64" "'x' 'u32'" "(4 11 127) (139 0 7) (76 'e' 0 11) (33 0 63) (21)" "") (list "clz-ne-pos" "x64" " i64" "'x' 'u32'" "(4 0 127) (139 11 7) (76 'ne' 0 11) (33 0 63) (21)" "")
+      (list "clz-old-destination" "x64" " i64" "'xw' 'u32'" "(1 0 6) (139 0 7) (21)" "not zero-extended from u32") (list "clz-undefined-source" "x64" " i64" "'w' nil" "(139 0 7) (4 0 0) (21)" "reads the undefined upper half"))))
+
+;; Flags that `add edi, 5` computes from an undefined half: they stay unusable after `ins` unless that sets the flag which condition
+;; `cc` reads. `k` runs `setCC al` and `j` a jump after `ins`, both with `rsi` = 3, `rcx` = 0 and `rdx` = 0.
+(def- xab-cases-flags () -> list
+  (let* ((e "condition depends on the undefined upper half") (b "branch depends on the undefined upper half") (pre "(4 0 0) (4 1 0) (4 2 0) (4 6 3) (11 7 5) ")
+         (x (lambda ((nm str) (body str) (want str)) -> list (list (cat "flags-" nm (if (equal want "") "-pos" "")) "x64" " i64" "'w' 'u32'" body want)))
+         (k (lambda ((nm str) (ins str) (cc str) (want str)) -> list (funcall x (cat nm "-" cc) (cat pre ins " (140 '" cc "' 0) (141 0) (21)") want)))
+         (j (lambda ((nm str) (ins str) (cc str) (want str)) -> list (funcall x (cat nm "-j" cc) (cat pre ins " (5 '" cc "' 9) (4 0 1) (0 9) (31 0 1) (21)") want)))
+         (keep (list '("none" . "") '("pmovmskb" . "(84 1 0)") '("vpmovmskb" . "(132 1 0)") '("movmskpd" . "(397 1 0)") '("not" . "(62 6)") '("mov32" . "(56 1 6)") '("shl0" . "(34 6 0)") '("shr0" . "(35 6 0)") '("sar0" . "(36 6 0)") '("shl64" . "(34 6 64)")
+                 '("shl32-0" . "(285 6 0)") '("shr32-32" . "(286 6 32)") '("shl-cl" . "(57 6)") '("sar-cl" . "(67 6)") '("shlx" . "(384 1 6 1)") '("ror0" . "(183 6 0)") '("mov" . "(1 1 6)") '("mov-imm" . "(4 1 9)") '("lea" . "(14 1 6 1)") '("lea32" . "(287 1 6 6 0)")
+                 '("load" . "(2 1 6 0)") '("store" . "(3 6 0 1)") '("push-pop" . "(18 6) (19 1)") '("pause" . "(75)") '("movq" . "(80 1 0)") '("addsd" . "(86 0 1)") '("bswap" . "(207 6)") '("crc32" . "(405 1 6 8)") '("mulx" . "(410 1 8 6)")
+                 '("rdtsc" . "(68)") '("lock-xchg" . "(73 6 0 1)") '("div" . "(65 6)") '("label" . "(0 5)") '("unknown" . "(9998 1)")))
+         (sets (list '("cmp" . "(10 6 5)") '("add" . "(11 6 1)") '("test" . "(28 6 6)") '("and" . "(31 6 7)") '("xor32" . "(163 1 1)") '("xor-self" . "(27 1 1)") '("neg" . "(61 6)") '("popcnt" . "(69 1 6)") '("ucomisd" . "(91 0 1)") '("add32" . "(266 6 1)") '("lock-xadd" . "(72 6 0 1)")
+                 '("lock-cmpxchg" . "(74 6 0 1)") '("shl1" . "(34 6 1)") '("sar1" . "(36 6 1)") '("masked-and" . "(1 1 7) (31 1 255)") '("sub-mem" . "(190 6 1 0 0 24)") '("cmp-mem" . "(388 6 6 0)")))
+         ;; `pushfq` into the result after body `body`, and after `ins` from flags of an undefined half, or from flags never set.
+         (p (lambda ((nm str) (body str) (want str)) -> list (funcall x (cat "pushfq-" nm) (cat body " (425) (19 0) (56 0 0) (21)") want)))
+         (pe "pushfq copies a flag that depends on the undefined upper half") (pu "pushfq copies a flag that is not set after the function entry, a call or a syscall") (p0 "(4 0 0) (4 1 0) (4 2 0) (4 6 3) ") (dn "(4 6 3) (10 6 5) ")
+         (pk (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) pe) (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) pu) acc))))
+         (ps (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) "") (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) "") acc))))
+         (all (lambda ((acc list) (c (pair str str))) -> list (cons (funcall k (car c) (cdr c) "s" e) (cons (funcall k (car c) (cdr c) "b" e) (cons (funcall j (car c) (cdr c) "l" b) acc)))))
+         (set (lambda ((acc list) (c (pair str str))) -> list (cons (funcall k (car c) (cdr c) "s" "") (cons (funcall k (car c) (cdr c) "o" "") (cons (funcall j (car c) (cdr c) "be" "") acc))))))
+    (append (xav-list-fold ps (xav-list-fold pk (xav-list-fold set (xav-list-fold all nil keep) sets) keep) sets)
+      (list
+        ;; `pushfq` copies every flag, so each must be set on every path since the entry, a call or a `syscall`, from defined bits.
+        (funcall p "entry" "" pu) (funcall p "after-cmp" dn "") (funcall p "twice" (cat dn "(425) (19 1)") "") (funcall p "after-call" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g')") pu) (funcall p "after-import" (cat dn "(12 4 8) (4 7 0) (9 'i1')") pu) (funcall p "after-syscall" (cat dn "(4 0 39) (53)") pu)
+        (funcall p "after-call-cmp" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g') (11 4 8)") "") (funcall p "after-syscall-cmp" (cat dn "(4 0 39) (53) (10 6 5)") "") (funcall p "undefined-half" "(11 7 5)" pe) (funcall p "extended-half" "(56 7 7) (11 7 5)" "") (funcall p "shl32-carry" "(34 7 32)" pu) (funcall p "cmp-shl32-carry" (cat dn "(34 7 32)") pe)
+        (funcall p "some-unset" "(4 6 3) (37 6 6)" pu) (funcall p "some-undefined" (cat pre "(37 6 6)") pe) (funcall p "over-label" "(0 5)" pu) (funcall p "set-over-label" (cat dn "(0 5)") "")
+        (funcall p "syscall-on-one-path" (cat dn "(5 'e' 9) (4 0 39) (53) (0 9)") pu) (funcall p "undefined-on-one-path" (cat dn "(5 'e' 9) (11 7 5) (0 9)") pe) (funcall p "set-on-both-paths" (cat dn "(5 'e' 9) (4 0 39) (53) (28 6 6) (0 9)") "")
+        ;; Instructions that set some flags: the others may keep their old value.
+        (funcall k "shl3" "(34 6 3)" "e" "") (funcall k "shl3" "(34 6 3)" "b" "") (funcall k "shl3" "(34 6 3)" "o" e) (funcall k "shl3" "(34 6 3)" "l" e) (funcall k "imul" "(37 6 6)" "o" "") (funcall k "imul" "(37 6 6)" "e" e) (funcall k "bt" "(263 6 1)" "b" "") (funcall k "bt" "(263 6 1)" "e" e)
+        (funcall k "bsf" "(78 1 6)" "e" "") (funcall k "bsf" "(78 1 6)" "s" e) (funcall k "bsf-mov" "(78 1 6) (1 8 1)" "s" e) (funcall k "bsf-lea" "(78 1 6) (14 8 1 1)" "e" "") (funcall k "bsf-lea" "(78 1 6) (14 8 1 1)" "b" e) (funcall k "tzcnt" "(189 1 6)" "b" "") (funcall k "tzcnt" "(189 1 6)" "s" e)
+        (funcall k "ror" "(183 6 9)" "b" "") (funcall k "ror" "(183 6 9)" "e" e) (funcall k "bzhi" "(392 1 6 1)" "s" "") (funcall k "unlisted-condition" "(37 6 6)" "p" e)
+        ;; `shl` leaves the lowest undefined bit in CF, and `sar` of the result sets every flag again.
+        (funcall x "shl32-carry" "(4 0 0) (34 7 32) (140 'b' 0) (141 0) (21)" e) (funcall x "shl32-below" "(4 0 0) (34 7 32) (140 'be' 0) (141 0) (21)" e) (funcall x "shl32-overflow" "(4 0 0) (34 7 32) (140 'l' 0) (141 0) (21)" e) (funcall x "shl32-sign" "(4 0 0) (34 7 32) (140 's' 0) (141 0) (21)" "") (funcall x "shl33-carry" "(4 0 0) (34 7 33) (140 'b' 0) (141 0) (21)" "")
+        (funcall x "shl32-sar-carry" "(4 0 0) (34 7 32) (36 7 32) (140 'b' 0) (141 0) (21)" "") (funcall x "shl32-carry-kept" "(4 0 0) (34 7 32) (4 7 1) (140 'b' 0) (141 0) (21)" e) (funcall x "shl32-carry-adc" "(4 0 0) (34 7 32) (29 0 0) (21)" e)
+        ;; The set survives a jump, a branch on a usable flag and a join.
+        (funcall x "over-jump" (cat pre "(8 5) (0 5) (62 6) (140 's' 0) (141 0) (21)") e) (funcall x "after-branch" (cat pre "(34 6 3) (5 'e' 9) (4 0 1) (0 9) (140 'o' 0) (141 0) (21)") e)
+        (funcall x "one-path" (cat pre "(28 6 6) (5 'e' 9) (11 7 5) (0 9) (140 's' 0) (141 0) (21)") e) (funcall x "both-paths-set" (cat pre "(28 6 6) (5 'e' 9) (11 7 5) (28 6 6) (0 9) (140 's' 0) (141 0) (21)") "")
+        (funcall x "after-call" "(4 6 1) (56 7 7) (12 4 8) (9 'xfn:g') (4 0 0) (140 'b' 0) (141 0) (11 4 8) (21)" e) (funcall x "after-call-set" "(4 6 1) (56 7 7) (12 4 8) (9 'xfn:g') (28 0 0) (140 'e' 0) (141 0) (11 4 8) (21)" "")
+        ;; Masks and register pairs without their operands.
+        (funcall x "mask-without-operands" "(84) (21)" "malformed instruction or missing operand: (84)") (funcall x "mask-without-source" "(84 0) (21)" "missing operand: (84 0)") (funcall x "mask32-without-source" "(132 0) (21)" "missing operand: (132 0)")
+        (funcall x "and-without-source" "(26 7) (21)" "missing operand: (26 7)") (funcall x "empty-instruction" "() (21)" "malformed instruction")
+        (list "a64-bitmask-without-fields" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0) (ret)" "missing operand: (and-bm 0 0 0)") (list "a64-test-without-fields" "a64" " i64" "'w' 'u32'" "(tst-bm 0 0) (ret)" "missing operand: (tst-bm 0 0)")))))
+
+;;; ---- Reserved names, relocation sites and whole dumps ----
+
+;; Reserved leaf names in a dump, with and without a prefix, and reserved global definitions in ELF64 and Mach-O64 objects.
+(def- xav-sd-names-selftest () -> (pair bool str)
+  (let* ((d (lambda ((mode str) (l str) (p any)) -> str (xav-sdo-mir-names-err (list 'r mode nil nil (list (list "xfn:ok" 0 0 t nil) (list l 0 0 t nil))) p)))
+         (x "x64-alien-s") (a "a64-alien-s") (r "defines reserved symbol ")
+         (el (lambda ((nm str) (info i64) (shn i64) (sz i64)) -> str (xav-sdo-elf-names-err (vec (vec "" 0 0 0 0 0) (vec nm info 0 shn 0 sz)) 1 2 1)))
+         ;; Mach-O symbols `ys` in an object with 96 bytes of code, 32 of data, 16 of constants and 16 more of data, whose dump declares and
+         ;; exports static `d` in section 2 and `k` in section 3.
+         (er (lambda ((ys vec)) -> str (xav-sdo-mo-names-err ys 1 (vec (vec "__text" "__TEXT" 0 96) (vec "__data" "__DATA" 96 32) (vec "__const" "__TEXT" 128 16) (vec "__bss" "__DATA" 144 16)) (map-from-pairs (list '("d" . 2) '("k" . 3))))))
+         (mo (lambda ((nm str) (ty i64) (sect i64)) -> str (funcall er (vec (vec nm ty sect 0 0)))))
+         ;; A leaf `_f` at 32, another at 0 and a static `_d`, next to one more symbol.
+         (co (lambda ((nm str) (ty i64) (sect i64) (v i64) (desc i64)) -> str (funcall er (vec (vec nm ty sect v desc) (vec "_g" 14 1 0 0) (vec "_f" 15 1 32 0) (vec "_d" 31 2 96 0) (vec "_u" 1 0 0 0)))))
+         (h "_0123456789abcdef") (ls (cat "_xa_leafsig_f" h)) (ds (cat "_xa_dsig_d" h))
+         ;; The leaf companion of `_f`, and the static companion of `_d` at `v`, next to the symbols `ys` alone.
+         (ow (lambda ((ys list)) -> str (funcall er (apply vec (cons (vec ls 31 1 32 512) ys)))))
+         (od (lambda ((v i64) (ys list)) -> str (funcall er (apply vec (cons (vec ds 31 1 v 512) ys)))))
+         ;; The static companion of `nm` at leaf `_f`, next to a symbol of that name.
+         (os (lambda ((nm str) (ty i64) (sect i64) (v i64)) -> str (funcall er (vec (vec (cat "_xa_dsig_" (if (equal (sub nm 0 1) "_") (sub nm 1 (len nm)) nm) h) 31 1 32 512) (vec nm ty sect v 0) (vec "_f" 15 1 32 0))))) (ns "is not defined in a section of the object")
+         ;; Code of its own under each reserved prefix, plain and with the marks of a companion.
+         (moc (xav-list-fold (lambda ((acc list) p) -> list
+                  (let ((s (cat p "victim" h)))
+                    (cons (list (cat "macho code " s) (funcall mo (cat "_" s) 15 1) (cat "defines reserved symbol " s)) (cons (list (cat "macho hidden code " s) (funcall mo (cat "_" s) 31 1) (cat "defines reserved symbol " s))
+                      (cons (list (cat "macho marked code " s) (funcall co (cat "_" s) 31 1 48 512) (cat "defines reserved symbol " s)) acc))))) nil
+                '("xa_leafsig_" "xa_dsig_" "xa_" "rt_" "_" "m4b_" "acr_" "xfn_" "alien_" "xbx_" "xjtbl_" "xstr_" "xglb_" "xpc_" "l_xa_")))
+         (pre (map-fold (lambda ((acc list) k _v) -> list (cons (list (cat "x64 " k) (xav-sdo-mir-names-err (list 'r "x64-alien-s" nil nil (list (list (cat "xfn:" (sub k 1 (len k))) 0 0 t nil))) (sub k 0 1)) (cat "leaf defines reserved symbol " k)) acc)) nil
+                (map-from-pairs (list '("rt_f" . t) '("xa_f" . t) '("m4b_f" . t) '("acr_f" . t) '("xfn_f" . t) '("xfn:f" . t) '("alien_f" . t) '("xbx_f" . t) '("xjtbl_f" . t) '("xstr_f" . t) '("xglb_f" . t) '("xpc_f" . t) '("l_xa_f" . t) '("main" . t) '("xa_leafsig_f" . t))))))
+    (xav-sd-obj-loop "reserved name cases"
+      (append pre moc (list
+        (list "x64 t_gc_run after r" (funcall d x "xfn:t_gc_run" "r") (cat r "rt_gc_run")) (list "x64 t_gc_run" (funcall d x "xfn:t_gc_run" nil) "") (list "x64 other prefix" (funcall d x "xfn:t_gc_run" "q_") "")
+        (list "a64 t_gc_run after r" (funcall d a "t_gc_run" "r") (cat r "rt_gc_run")) (list "a64 t_gc_run" (funcall d a "t_gc_run" nil) "") (list "a64 underscore" (funcall d a "_f" nil) (cat r "_f")) (list "image label" (funcall d a "xfn_f" nil) "") (list "image label of a reserved name" (funcall d x "xfn_rt_f" nil) (cat r "rt_f")) (list "prefix that completes xfn_" (funcall d a "fn_f" "x") (cat r "xfn_f"))
+        (list "public name from a prefix" (funcall d x "xfn:lien_ml_f" "a") (cat r "alien_ml_f")) (list "CPU probe" (funcall d x "xfn:xa_cpu_x64_probe" "r") "") (list "a64 CPU probe name" (funcall d a "xa_cpu_x64_probe" nil) r)
+        (list "hosted dump" (funcall d "hello" "rt_f" nil) "")
+        (list "elf function" (funcall el "rt_gc_run" 18 1 4) (cat r "rt_gc_run")) (list "elf hidden object" (funcall el "xa_x" 17 2 8) (cat r "xa_x")) (list "elf weak function" (funcall el "main" 34 1 4) (cat r "main"))
+        (list "elf local function" (funcall el "rt_gc_run" 2 1 4) "") (list "elf undefined" (funcall el "rt_prim_oob" 16 0 0) "") (list "elf companion" (funcall el "xa_leafsig_f_0" 16 1 0) "")
+        (list "elf absolute function" (funcall el "alien_ml_f" 18 65521 4) r) (list "elf common function" (funcall el "rt_dw_f" 18 65522 4) r) (list "elf function in data" (funcall el "alien_ml_f" 18 2 4) r) (list "elf absolute companion" (funcall el "xa_leafsig_f_0" 16 65521 0) r) (list "elf companion in data" (funcall el "xa_dsig_f_0" 16 3 0) "")
+        (list "elf companion with code" (funcall el "xa_leafsig_f_0" 18 1 4) r) (list "elf companion with a size" (funcall el "xa_leafsig_f_0" 16 1 4) r)
+        (list "elf alien_ml function" (funcall el "alien_ml_f" 18 1 4) "") (list "elf rt_dw function" (funcall el "rt_dw_f" 18 1 4) "") (list "elf alien_ml object" (funcall el "alien_ml_f" 17 2 4) r) (list "elf bare alien_ml_" (funcall el "alien_ml_" 18 1 4) r)
+        (list "macho function" (funcall mo "_rt_gc_run" 15 1) (cat r "rt_gc_run")) (list "macho hidden function" (funcall mo "_alien_x" 31 1) (cat r "alien_x")) (list "macho C underscore" (funcall mo "__f" 15 1) (cat r "_f"))
+        (list "macho plain" (funcall mo "_f" 15 1) "") (list "macho local" (funcall mo "_rt_gc_run" 14 1) "") (list "macho undefined" (funcall mo "_rt_prim_oob" 1 0) "") (list "macho leaf companion" (funcall co ls 31 1 32 512) "") (list "macho static companion" (funcall co ds 31 1 0 512) "")
+        (list "macho companion without N_ALT_ENTRY" (funcall co ls 31 1 32 0) r) (list "macho companion with another flag" (funcall co ls 31 1 32 640) r) (list "macho exported companion" (funcall co ls 15 1 32 512) r)
+        (list "macho companion at another leaf" (funcall co ls 31 1 0 512) r) (list "macho companion of no leaf" (funcall co (cat "_xa_leafsig_e" h) 31 1 32 512) r) (list "macho companion of an import" (funcall co (cat "_xa_leafsig_u" h) 31 1 0 512) r)
+        (list "macho companion without a hash" (funcall co "_xa_leafsig_f_0" 31 1 32 512) r) (list "macho companion in data" (funcall co ls 31 2 32 512) r) (list "macho leaf companion of a static" (funcall co (cat "_xa_leafsig_d" h) 31 1 64 512) r)
+        (list "macho static companion of a leaf" (funcall co (cat "_xa_dsig_f" h) 31 1 32 512) r) (list "macho static companion on its own code" (funcall co ds 31 1 16 512) r)
+        (list "macho owner exported" (funcall ow (list (vec "_f" 15 1 32 0))) "") (list "macho owner hidden" (funcall ow (list (vec "_f" 31 1 32 0))) "")
+        (list "macho owner local" (funcall ow (list (vec "_f" 14 1 32 0))) r) (list "macho owner private and local" (funcall ow (list (vec "_f" 30 1 32 0))) r)
+        (list "macho owner reserved local" (funcall co (cat "_xa_leafsig_rt_hack" h) 31 1 0 512) r)
+        (list "macho owner reserved local present" (funcall er (vec (vec (cat "_xa_leafsig_rt_hack" h) 31 1 32 512) (vec "_rt_hack" 14 1 32 0))) r)
+        (list "macho owner public library name" (funcall er (vec (vec (cat "_xa_leafsig_alien_ml_f" h) 31 1 32 512) (vec "_alien_ml_f" 15 1 32 0))) "")
+        (list "macho owner N_INDR" (funcall ow (list (vec "_f" 11 1 32 0))) r) (list "macho owner N_INDR without a section" (funcall ow (list (vec "_f" 11 0 32 0))) r)
+        (list "macho owner N_ABS" (funcall ow (list (vec "_f" 3 1 32 0))) r) (list "macho owner N_ABS without a section" (funcall ow (list (vec "_f" 3 0 32 0))) r) (list "macho owner N_PBUD" (funcall ow (list (vec "_f" 13 1 32 0))) r)
+        (list "macho owner later leaf of one atom" (funcall ow (list (vec "_f" 15 1 32 512))) "")
+        (list "macho owner N_ALT_ENTRY at the start" (funcall er (vec (vec ls 31 1 0 512) (vec "_f" 15 1 0 512))) r) (list "macho owner N_ALT_ENTRY local" (funcall ow (list (vec "_f" 14 1 32 512))) r)
+        (list "macho owner N_ALT_ENTRY reserved" (funcall er (vec (vec (cat "_xa_leafsig_xa_dsig_f" h) 31 1 32 512) (vec "_xa_dsig_f" 31 1 32 512))) r) (list "macho owner weak" (funcall ow (list (vec "_f" 15 1 32 128))) r)
+        (list "macho owner N_ALT_ENTRY and weak" (funcall ow (list (vec "_f" 15 1 32 640))) r) (list "macho static owner N_ALT_ENTRY" (funcall od 32 (list (vec "_d" 31 2 96 512) (vec "_f" 15 1 32 0))) r) (list "macho owner debug entry" (funcall ow (list (vec "_f" 47 1 32 0))) r) (list "macho owner in data" (funcall ow (list (vec "_f" 31 2 32 0))) r)
+        (list "macho owner without underscore" (funcall ow (list (vec "f" 15 1 32 0))) r)
+        (list "macho owner twice" (funcall ow (list (vec "_f" 15 1 0 0) (vec "_f" 15 1 32 0))) "object defines f twice") (list "macho owner twice, other order" (funcall ow (list (vec "_f" 15 1 32 0) (vec "_f" 15 1 0 0))) "object defines f twice")
+        (list "macho owner twice, with and without underscore" (funcall ow (list (vec "_f" 15 1 0 0) (vec "f" 15 1 32 0))) "object defines f twice") (list "macho owner in code and data" (funcall ow (list (vec "_f" 15 1 32 0) (vec "_f" 31 2 32 0))) "object defines f twice")
+        (list "macho owner next to a local of its name" (funcall ow (list (vec "_f" 15 1 0 0) (vec "_f" 14 1 32 0))) r)
+        (list "macho static owner at an exported leaf" (funcall od 32 (list (vec "_d" 31 2 96 0) (vec "_f" 15 1 32 0))) "") (list "macho static owner at a private first leaf" (funcall od 0 (list (vec "_d" 31 2 96 0) (vec "_g" 14 1 0 0))) "")
+        (list "macho static owner at a later private leaf" (funcall od 32 (list (vec "_d" 31 2 96 0) (vec "_g" 14 1 32 0))) r) (list "macho static owner at a reserved local" (funcall od 0 (list (vec "_d" 31 2 96 0) (vec "_rt_hack" 14 1 0 0))) r)
+        (list "macho static owner local" (funcall od 32 (list (vec "_d" 14 2 96 0) (vec "_f" 15 1 32 0))) r) (list "macho static owner N_ABS" (funcall od 32 (list (vec "_d" 3 2 96 0) (vec "_f" 15 1 32 0))) r) (list "macho static owner N_INDR" (funcall od 32 (list (vec "_d" 11 2 96 0) (vec "_f" 15 1 32 0))) r)
+        (list "macho static owner undeclared" (funcall os "_v" 31 2 96) r) (list "macho static owner undeclared, in constants" (funcall os "_v" 15 3 128) r) (list "macho static owner in section 0" (funcall os "_d" 31 0 96) r) (list "macho static owner in section 99" (funcall os "_d" 31 99 96) r)
+        (list "macho static owner in another section" (funcall os "_d" 31 3 128) r) (list "macho static owner past its section" (funcall os "_d" 31 2 144) r) (list "macho static owner declared in constants" (funcall os "_k" 31 3 128) "") (list "macho static owner declared in constants, but in data" (funcall os "_k" 31 2 96) r)
+        (list "macho static owner without underscore" (funcall os "d" 31 2 96) r) (list "macho static companion without underscore" (funcall er (vec (vec (cat "xa_dsig_d" h) 31 1 32 512) (vec "_d" 31 2 96 0) (vec "_f" 15 1 32 0))) r)
+        (list "macho static companion at a leaf without underscore" (funcall er (vec (vec ds 31 1 32 512) (vec "_d" 31 2 96 0) (vec "f" 15 1 32 0))) r) (list "macho leaf companion without underscore" (funcall er (vec (vec (cat "xa_leafsig_f" h) 31 1 32 512) (vec "_f" 15 1 32 0))) r)
+        (list "macho N_ABS library name" (funcall mo "_alien_ml_f" 3 1) (cat r "alien_ml_f")) (list "macho N_INDR library name" (funcall mo "_rt_dw_f" 11 1) (cat r "rt_dw_f")) (list "macho N_PBUD library name" (funcall mo "_rt_dw_f" 13 1) (cat r "rt_dw_f")) (list "macho library name in data" (funcall mo "_rt_dw_f" 15 2) (cat r "rt_dw_f"))
+        (list "macho library name past the code" (funcall er (vec (vec "_alien_ml_f" 15 1 96 0))) (cat r "alien_ml_f")) (list "macho N_ABS plain name" (funcall mo "_f" 3 1) ns) (list "macho N_INDR local" (funcall mo "_f" 10 1) ns) (list "macho symbol in section 0" (funcall mo "_f" 15 0) ns) (list "macho symbol in section 5" (funcall mo "_f" 15 5) ns)
+        (list "macho debug entry in section 99" (funcall mo "_f" 36 99) "")
+        (list "macho companion that replaces its leaf" (funcall er (vec (vec ls 31 1 0 512))) r) (list "macho rt_dw function" (funcall mo "_rt_dw_f" 15 1) "")))
+      0)))
+
+;; Relocations that name no static must sit at the field of the instruction they belong to: call and jump sites, and addresses of
+;; read-only data.
+(def- xav-sd-site-selftest () -> (pair bool str)
+  (let* ((z (bytes-u32 0)) (call (cat (bytes-byte 144) (bytes-byte 232) z (bytes-byte 233) z)) (lea (cat (bytes-byte 72) (bytes-byte 141) (bytes-byte 61) z))
+         (a64 (cat (bytes-u32 3573751839) (bytes-u32 2483027968) (bytes-u32 335544320) (bytes-u32 2415919111) (bytes-u32 2432696551)))
+         (u (vec "g" 16 0 0 0 0)) (e (lambda ((c str) (x64 bool) (rt i64) (off i64) (ro bool)) -> str (xav-sdo-elf-plain-err u rt off c x64 ro t)))
+         (m (lambda ((off i64)) -> str (at (xav-sdo-mo-rels (cat (bytes-u32 off) (bytes-u32 (fxor 754974720 0))) 0 1 (vec (vec "_g" 1 0 0)) a64 (map) 1 (map) (map) (map) (map) nil) 1)))
+         (no "is not a PLT32 call or jump") (nb "is not a CALL26/JUMP26 branch") (nr "of .rodata") (nm "is not at a BL or B"))
+    (xav-sd-obj-loop "relocation site cases"
+      (list
+        (list "x64 call" (funcall e call t 4 2 nil) "") (list "x64 jump" (funcall e call t 4 7 nil) "") (list "x64 opcode byte" (funcall e call t 4 1 nil) no) (list "x64 inside the field" (funcall e call t 4 3 nil) no)
+        (list "x64 start of code" (funcall e call t 4 0 nil) no) (list "x64 past the end" (funcall e call t 4 9 nil) no) (list "x64 call field not zero" (funcall e (cat (bytes-byte 232) (bytes-u32 5)) t 4 1 nil) no)
+        (list "x64 lea" (funcall e lea t 2 3 t) "") (list "x64 lea opcode" (funcall e lea t 2 2 t) nr) (list "x64 data relocation at a call" (funcall e call t 2 2 t) nr)
+        (list "x64 NONE" (funcall e call t 0 2 nil) "is forbidden") (list "a64 NONE" (funcall e a64 nil 0 4 nil) "is forbidden")
+        (list "a64 bl" (funcall e a64 nil 283 4 nil) "") (list "a64 b" (funcall e a64 nil 282 8 nil) "") (list "a64 ret" (funcall e a64 nil 283 0 nil) nb) (list "a64 jump type at bl" (funcall e a64 nil 282 4 nil) nb) (list "a64 between words" (funcall e a64 nil 283 6 nil) nb)
+        (list "a64 adrp" (funcall e a64 nil 275 12 t) "") (list "a64 add" (funcall e a64 nil 277 16 t) "") (list "a64 page type at add" (funcall e a64 nil 275 16 t) nr) (list "a64 offset type at adrp" (funcall e a64 nil 277 12 t) nr) (list "a64 page type at bl" (funcall e a64 nil 275 4 t) nr)
+        (list "macho bl" (funcall m 4) "") (list "macho b" (funcall m 8) "") (list "macho ret" (funcall m 0) nm) (list "macho adrp" (funcall m 12) nm) (list "macho between words" (funcall m 6) nm) (list "macho past the end" (funcall m 20) nm))
+      0)))
+
+;; Parse result of a dump with one x86-64 leaf `f(i64) -> i64` named `nm` with body `body`, and `abi` after its functions.
+(def- xav-sd-dump-parse ((nm str) (body str) (abi str)) -> any
+  (try-parse-lisp (xav-sd-q (cat "(xa-air-mir-dump-v2 'x64-alien-s' nil nil (('xfn:" nm "' 0 32 t ((0 'xfn:" nm "') (18 5) (1 5 4) (20 0) (12 4 24) " body " (1 4 5) (19 5) (21)) nil (ev 1 (air-fn '" nm
+    "') (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))" abi ")"))))
+;; Error text of the whole verifier with `--allow-priv-isa` on such a dump, or with `elf` of `--verify-elf-mir` for an empty image.
+(def- xav-sd-dump-priv ((body str) (abi str) (elf bool)) -> str (!fs !exec)
+  (let ((pr (xav-sd-dump-parse "f" body abi)) (rt (xav-rt-with-allow-priv-isa (xav-make-rt-tables-opts t))))
+    (cond
+      ((not (and (vecp pr) (eq (at pr 0) 'ok))) "parse error")
+      (elf (xav-fs-elf-bind-form-rt "" (car (at pr 1)) "" "" rt))
+      (t (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) rt nil t (vec t nil nil "x86-64-none" t nil nil nil nil (map) nil)) (if ok "" msg))))))
+;; `pushfq`, a table without rows, and masks without operands, which an ELF check must refuse before any pass reads them.
+(def- xav-sd-priv-selftest () -> (pair bool str) (!fs !exec)
+  (let ((w " (abi-table ('xfn:f' 'w' nil))") (pf "(425) (19 0)") (e "malformed abi-table: it has no rows") (m "malformed instruction or missing operand: ") (man "requires authenticated (fs-elf-manifest-v1 ...)"))
+    (xav-sd-obj-loop "privileged and ELF dump cases"
+      (list
+        (list "pushfq of undefined flags" (xav-sd-dump-priv (cat "(11 7 5) " pf) w nil) "pushfq copies a flag that depends on the undefined upper half") (list "pushfq after cmp" (xav-sd-dump-priv (cat "(4 6 3) (10 6 5) " pf) w nil) "")
+        (list "pushfq of undefined flags in an ELF" (xav-sd-dump-priv (cat "(11 7 5) " pf) w t) "pushfq copies a flag that depends on the undefined upper half") (list "pushfq after cmp in an ELF" (xav-sd-dump-priv (cat "(4 6 3) (10 6 5) " pf) w t) man)
+        (list "abi-table without rows" (xav-sd-dump-priv "(4 0 0)" " (abi-table)" nil) e) (list "abi-table without rows in an ELF" (xav-sd-dump-priv "(4 0 0)" " (abi-table)" t) e) (list "abi-table with a string for rows in an ELF" (xav-sd-dump-priv "(4 0 0)" " (abi-table . '')" t) e)
+        (list "no abi-table" (xav-sd-dump-priv "(4 0 0)" "" nil) "") (list "no abi-table in an ELF" (xav-sd-dump-priv "(4 0 0)" "" t) man)
+        (list "mask without operands in an ELF" (xav-sd-dump-priv "(84)" w t) (cat m "(84)")) (list "mask without source in an ELF" (xav-sd-dump-priv "(84 0)" w t) (cat m "(84 0)"))
+        (list "vector mask without operands in an ELF" (xav-sd-dump-priv "(132)" "" t) (cat m "(132)")) (list "AVX mask without source in an ELF" (xav-sd-dump-priv "(271 0)" "" t) (cat m "(271 0)")))
+      0)))
+
+;; Error text of the whole verifier on one x86-64 leaf `f(i64) -> i64` named `nm` with body `body`, `--allow-extern-leaf` list
+;; `ext` and `--sym-prefix` `pfx`.
+(def- xav-sd-dump-run ((nm str) (body str) (ext str) (pfx any) (abi str)) -> str
+  (let* ((pr (xav-sd-dump-parse nm body abi)) (em (xav-parse-allow-extern-leaf ext nil)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (car em))) "parse error"
+      (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) (xav-rt-with-ext-leaves (xav-make-rt-tables-opts t) (cdr em)) nil t (vec t nil nil "x86-64-none" t nil nil nil nil (cdr em) pfx))
+        (if ok "" msg)))))
+;; Whole dumps: the result register after a `void` call, a 32-bit value for an import without a declared argument count, and a
+;; leaf name that turns into a runtime name behind its prefix.
+(def- xav-sd-dump-selftest () -> (pair bool str)
+  (let ((v "call-clobbered register passed in rax to <return>") (zs " (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (9 'iu')") (w " (abi-table ('xfn:f' 'w' nil))"))
+    (xav-sd-obj-loop "whole dump cases"
+      (list
+        (list "result after an i64 call" (xav-sd-dump-run "f" "(9 'iv')" "iv:0:gpr" nil "") "") (list "result after a void call" (xav-sd-dump-run "f" "(9 'iv')" "iv:0:void" nil "") v)
+        (list "copied result after a void call" (xav-sd-dump-run "f" "(9 'iv') (1 1 0) (4 0 0) (1 0 1)" "iv:0:void" nil "") "rax") (list "result set after a void call" (xav-sd-dump-run "f" "(9 'iv') (4 0 1)" "iv:0:void" nil "") "")
+        (list "seventh word for an unknown count" (xav-sd-dump-run "f" (cat "(3 4 0 7)" zs) "iu" nil w) "call with an unknown argument count") (list "extended seventh word" (xav-sd-dump-run "f" (cat "(56 7 7) (3 4 0 7)" zs) "iu" nil w) "")
+        (list "sign mask without operands" (xav-sd-dump-run "f" "(84)" "iu" nil w) "malformed instruction or missing operand") (list "vector sign mask without operands" (xav-sd-dump-run "f" "(132)" "iu" nil "") "malformed instruction or missing operand")
+        (list "t_gc_run" (xav-sd-dump-run "t_gc_run" "(4 0 1)" "iu" nil "") "") (list "t_gc_run after prefix r" (xav-sd-dump-run "t_gc_run" "(4 0 1)" "iu" "r" "") "leaf defines reserved symbol rt_gc_run"))
+      0)))
+
+;; Run every case of the audit, after `n` earlier cases.
+(def- xab-self-loop ((cs list) (n i64)) -> (pair bool str)
+  (if (null cs) (cons t (cat "32-bit C values " (str n) "/" (str n)))
+    (let* ((c (car cs)) (want (nth 5 c)) (got (xab-case-run c)))
+      (if (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0)) (xab-self-loop (cdr cs) (fx+ n 1))
+        (cons nil (cat "32-bit C value self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
+
 ;; Entry point for the validator suite.
-(def xav-sd-selftest () -> (pair bool str)
+(def xav-sd-selftest () -> (pair bool str) (!fs !exec)
   (xav-sd-suites
     (list (xav-sd-self-loop (xav-sd-cases) 0) (xav-sd-macho-symbol-selftest) (xav-sd-elf-obj-selftest) (xav-sd-coff-obj-selftest)
-          (xav-sd-mo-obj-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest))
+          (xav-sd-mo-obj-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest)
+          (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest))
     nil))

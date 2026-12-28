@@ -435,6 +435,23 @@
         (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "EO_NS_COMPAT_OK"))
              "live x86-64 eo-ns: extern-object beside def (7037), def- (8037), and struct-layout (1637)")))))
 
+;; Compile an exported leaf with `(link-name nm)` for target `tgt`: it must define `nm` when `ok`, or be rejected as reserved.
+(def- link-chk ((alien str) (tmp str) (tgt str) (nm str) (ok bool)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((f (sh/path-join tmp "ln_ns.als")) (o (sh/path-join tmp "ln_ns.o"))
+         (_w (sh/write-atomic f (cat "(def f () -> i64 (attrs (link-name \"" nm "\")) (return 1))\n") nil)) (r (comp alien tgt "-O2" (list "--allow-extern-c") f o)))
+    (if ok (chk (and (fx= (at r 0) 0) (s/contains (read-file o) nm)) (cat tgt ": (link-name \"" nm "\") exports that symbol"))
+      (neg-chk r (cat "reserved link-name C symbol: " nm) (cat tgt ": (link-name \"" nm "\") rejected")))))
+;; `alien_ml_NAME` and `rt_dw_NAME` are public library names that an export may take. Every other `alien_` and `rt_` name stays
+;; reserved, and so do these for an import.
+(def- test-link-namespaces ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((lk (lambda ((nm str) (ok bool)) -> bool (link-chk alien tmp "x86-64-none" nm ok))) (f (sh/path-join tmp "ln_imp.als")) (o (sh/path-join tmp "ln_imp.o"))
+         (imp (lambda ((nm str)) -> bool
+                (let ((_w (sh/write-atomic f (cat "(extern-data d \"" nm "\")\n(def f () -> i64 (return (extern-addr d)))\n") nil)))
+                  (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c") f o) (cat "reserved extern-data C symbol: " nm) (cat "neg: (extern-data d \"" nm "\") rejected"))))))
+    (and (lk "alien_ml_foo" t) (lk "rt_dw_bar" t) (link-chk alien tmp "aarch64-apple-ios" "alien_ml_foo" t) (link-chk alien tmp "x86-64-pc-windows-msvc" "rt_dw_bar" t)
+         (lk "alien_foo" nil) (lk "rt_bar" nil) (lk "alien_ml_" nil) (lk "rt_dw_" nil) (lk "alien_ml" nil) (lk "alien_mlx_foo" nil) (lk "rt_dwx" nil)
+         (lk "_alien_ml_foo" nil) (lk "__rt_dw_bar" nil) (lk "xa_alien_ml_foo" nil) (lk "alien_ML_foo" nil) (imp "alien_ml_foo") (imp "rt_dw_bar"))))
+
 ;; Main test entrypoint for Wave S3-1c-pre (`const-cstr`, `extern-data`/`extern-addr`, `(attrs (link-name ...))`).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -446,8 +463,9 @@
                        (d (test-cross-targets alien tmp))
                        (e (test-site-verifiers tmp))
                        (f (test-negatives alien tmp))
-                       (g (test-eo-namespace-compat alien tmp)))
-                   (and a b c d e f g))))))
+                       (g (test-eo-namespace-compat alien tmp))
+                       (h (test-link-namespaces alien tmp)))
+                   (and a b c d e f g h))))))
     (if ok
       (progn (print "[PASS] alien_s_extern_data_test: all checks passed") 0)
       (progn (print "[FAIL] alien_s_extern_data_test: one or more checks failed") 1))))

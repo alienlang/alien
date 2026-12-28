@@ -1545,7 +1545,7 @@
                  (if (xav-sd-tp-p v) (xav-sd-taint-if v)
                    (let* ((sh (fx- 64 i3)) (m (- (xav-sd-pow2 (fx+ i4 1)) 1))
                           (hi0 (if (and (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) m)) (at v 2) m))
-                          (al (xav-sd-almul (xav-sd-almin (xav-sd-al v) (xav-sd-pow2 (fx+ i4 1))) (xav-sd-pow2 sh))))
+                          (al (xav-sd-almul (xav-sd-almin (xav-sd-al v) (xav-sd-pow2 (if (fx< i4 12) (fx+ i4 1) 12))) (xav-sd-pow2 sh))))
                      (xav-sd-ivx 0 (* hi0 (xav-sd-pow2 sh)) nil al nil))))
                 (t (xav-sd-taint-if v)))))
       (csel (xav-sd-sel st i4 i2 i3 t))
@@ -2171,11 +2171,12 @@
 ;; Call to an allowlisted `--allow-extern-leaf` whose declared integer words or `:borrowed` arguments are known (`ev`). A static
 ;; pointer may be passed only as a `:borrowed` slice in registers, with a verified length. By the C calling convention the leaf
 ;; reads no other register and no frame slot that isn't an argument, so a static address left there is not passed. It isn't
-;; forgotten either: a register that held one is still tainted after the call, unless the leaf returns an integer in it.
+;; forgotten either: a register that held one is still tainted after the call, unless the leaf returns an integer in it. A
+;; `void` leaf, like one with an FP result, may leave `rax` or `x0` alone.
 (def- xav-sd-call-ext ((st vec) (tgt str) (ev i64) (g vec) (w vec) (ctx vec) (tail bool)) -> vec
   (let* ((x64 (at g 3)) (spr (xav-sd-spr x64)) (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
          (bmask (fxand (xav-ext-val-bmask ev) (fxxor 65535 (xav-ext-val-pmask ev)))) (ngpr (xav-ext-val-ngpr ev))
-         (mclob (if (xav-ext-val-fp-ret-p ev) 0 (xav-bit 0)))
+         (mclob (if (or (xav-ext-val-fp-ret-p ev) (xav-ext-val-void-p ev)) 0 (xav-bit 0)))
          (spv (xav-sd-get st spr)) (rf (if (xav-sd-fr-p spv) (at spv 1) nil))
          (nstk (if (fx< ngpr 0) -1 (xav-sd-almx 0 (fx- ngpr (if x64 6 8))))) (sb (if (and x64 tail (not (null rf)) (fx> nstk 0)) (+ rf 8) rf))
          (chk (fxand (xav-sd-ext-reads ngpr x64 tail) (fxxor 2147483647 (xav-sd-bor-reg-mask bmask ngpr x64 0 0))))
@@ -2800,21 +2801,33 @@
 (def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
   (let ((r (xav-sd-audit-ext form sdf nil))) (cons (at r 0) (at r 1))))
 
-;; Run the AVX-512 rules, the static + S3-8d profile audit and then the Tier-B dump verifier on the rewritten core form. A Win64 dump first
-;; passes the Win64 rules, and both passes then see its ABI bridge; the staged COFF object is checked against the original dump.
-(def xav-sd-verify-form (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
-  (if (or (xaw-form-p form) (xaw-target-p (at sdf 3)))
-    (xav-sd-verify-w64 form rt-tbls req-arch sdf)
-    (let* ((v5 (xav-simd-prelude form (at sdf 3) rt-tbls (at sdf 0)))
-           (a (if (equal (at v5 1) "") (xav-sd-audit-ext (at v5 0) sdf (xav-rt-allow-priv-isa-p rt-tbls)) (vec nil (at v5 1) nil nil))))
-      (if (null (at a 0))
-        (values nil (at a 1) 0 0 0)
-        (let ((rt1 (append (append rt-tbls (at v5 2)) (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
-          (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p))))))
+;; Run the AVX2 and AVX-512 rules, the 32-bit C ABI audit (on a trailing `(abi-table ...)`), the static + S3-8d profile audit, and then
+;; the Tier-B dump verifier on the rewritten core form. A Win64 dump first passes the Win64 rules, and all passes then see its
+;; ABI bridge; the staged COFF object is checked against the original dump. Last, no leaf may have a reserved name.
+(def xav-sd-verify-form (form0 (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
+  (let* ((ab (xab-split form0)) (form (car ab)) (oe (xab-ops-err form)))
+    (cond
+      ((stringp oe) (values nil oe 0 0 0))
+      ((or (xaw-form-p form) (xaw-target-p (at sdf 3))) (xav-sd-verify-w64 form (cdr ab) rt-tbls req-arch sdf))
+      (t
+       (let ((v5 (xav-simd-prelude form (at sdf 3) rt-tbls (at sdf 0))))
+         (if (not (equal (at v5 1) "")) (values nil (at v5 1) 0 0 0)
+           (let ((ae (xab-audit (car (xav-arr-split-meta (car (xav-sd-split (car (xav-arr-split-meta (at v5 0))))))) (cdr ab) (xav-rt-ext-leaves rt-tbls) nil)))
+             (if (stringp ae) (values nil ae 0 0 0)
+               (bind (ok msg af mf mi) (xav-sd-verify-native (at v5 0) (append rt-tbls (at v5 2)) req-arch fs-target-p sdf)
+                 (let ((ne (if ok (xav-sdo-mir-names-err form (if (fx> (vec-len sdf) 10) (at sdf 10) nil)) "")))
+                   (if (equal ne "") (values ok msg af mf mi) (values nil ne af mf mi))))))))))))
+;; ELF64 and Mach-O64 route of `xav-sd-verify-form`, after the AVX2 and AVX-512 rules.
+(def- xav-sd-verify-native (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
+  (let ((a (xav-sd-audit-ext form sdf (xav-rt-allow-priv-isa-p rt-tbls))))
+    (if (null (at a 0))
+      (values nil (at a 1) 0 0 0)
+      (let ((rt1 (append rt-tbls (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
+        (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p)))))
 
 ;; Win64 route of `xav-sd-verify-form`: target and dump mode must agree, `sdf` slots 11 and 12 hold the trap mode and the
 ;; DLL export list. No rule here covers S3-8a pointer, slice, table or object metadata, so a dump that has any is rejected.
-(def- xav-sd-verify-w64 (form (rt-tbls list) req-arch (sdf vec)) -> (values bool str i64 i64 i64)
+(def- xav-sd-verify-w64 (form ab-rows (rt-tbls list) req-arch (sdf vec)) -> (values bool str i64 i64 i64)
   (let* ((tm (if (fx> (vec-len sdf) 11) (at sdf 11) nil)) (exps (xaw-parse-exports (if (fx> (vec-len sdf) 12) (at sdf 12) nil))) (exts (xav-rt-ext-leaves rt-tbls))
          (br (xav-rt-p3-br-policy rt-tbls)))
     (cond
@@ -2827,9 +2840,10 @@
       (t
        (let ((w (xaw-verify form exts tm)))
          (if (not (null (at w 0))) (values nil (cat "[x64-win64-alien-s MIR] " (at w 0)) 0 0 0)
-           (let* ((rt1 (append (xav-rt-with-ext-leaves rt-tbls (xaw-sysv-exts exts)) (list (list 'p3-br (nth 0 br) (nth 1 br) (nth 2 br) (at w 3)) (cons 'w64-objs (at w 4)))))
+           (let* ((ae (xab-audit (car (xav-sd-split (at w 2))) ab-rows (xaw-sysv-exts exts) (at w 4)))
+                  (rt1 (append (xav-rt-with-ext-leaves rt-tbls (xaw-sysv-exts exts)) (list (list 'p3-br (nth 0 br) (nth 1 br) (nth 2 br) (at w 3)) (cons 'w64-objs (at w 4)))))
                   (a (xav-sd-audit (at w 2) (vec t (at sdf 1) nil "x86-64-linux" nil nil nil nil nil (xaw-sysv-exts exts)))) (obj (at sdf 7)))
-             (if (null (car a)) (values nil (cdr a) 0 0 0)
+             (if (or (stringp ae) (null (car a))) (values nil (if (stringp ae) (cat "[win64 bridge] " ae) (cdr a)) 0 0 0)
                (bind (ok msg af mf mi) (xav-verify-dump-form-bound-rt (car a) rt1 req-arch nil)
                  (cond
                    ((not ok) (values nil (cat "[win64 bridge] " msg) af mf mi))

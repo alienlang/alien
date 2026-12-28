@@ -1,7 +1,9 @@
 ;;; src/obj/xa_obj_fs_static.aln -- Typed Alien-S relocatable object writers for modules that declare static storage:
 ;;; multi-section ELF64 ET_REL (`.rodata`, `.data`, `.bss`, `.tdata`, `.tbss`, allowlisted `:section`s with alignment
 ;;; up to 4096) and ARM64 Mach-O64 MH_OBJECT (`__TEXT,__const`, `__DATA,__data`, `__DATA,__bss` S_ZEROFILL), direct and
-;;; Local-Exec TLS reference encoders, and fail-closed read-back verification. Stage-0 compliant, xa-fs-s3-.
+;;; Local-Exec TLS reference encoders, and fail-closed read-back verification. The last sections hold the Wasm32 object
+;;; read-back check, the imports of host functions from named modules, and the atomic publication of outputs. Stage-0
+;;; compliant, xa-fs-s3-.
 
 ;;; ============================================================================
 ;;; 1. Byte helpers and static reference encoders (called from the authoritative freestanding encoder)
@@ -71,7 +73,7 @@
 ;;; 2. Shared symbol gathering
 ;;; ============================================================================
 ;;; A symbol entry is a vector: 0 name  1 section index (0 = undefined)  2 value (section offset)  3 size
-;;;   4 type ('func 'obj 'tls 'none)  5 global-p (`'weak` for `environ`)  6 hidden-p  7 static MIR label (nil for non-static symbols)
+;;;   4 type ('func 'obj 'tls 'none, or 'sig for an ABI companion)  5 global-p (`'weak` for `environ`)  6 hidden-p  7 static MIR label (nil for non-static symbols)
 ;;; Static relocations resolve through the label -> symbol-index map, never through the flat name map, so a leaf,
 ;;; trap, or const-table symbol can never capture a static's relocation.
 
@@ -284,16 +286,13 @@
          (sig-globs (xa-fs-s3-build-sig-globs lay leaves secs emit-sigs-p is-x64 stbl nil))
          (globs (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil)
                   (xa-append-fast (xa-fs-s3-static-syms secs 0 2 nil nil) sig-globs)))
-         (ux (xa-fs-s3-collect-all-unds is-x64 ext-p trap-sym r4s sctx ext-set stbl))
-         (unds (car ux))
-         (none-r4s (cdr ux))
-         (r4s-all (if (null none-r4s) r4s (xa-append-fast r4s none-r4s)))
+         (unds (xa-fs-s3-collect-all-unds ext-p trap-sym r4s sctx ext-set))
          (first-g (fx+ (fx+ 2 nsec) (xa-list-len locs)))
          (named (xa-append-fast locs (xa-append-fast globs unds)))
          (sym-ix (xa-fs-s3-sym-index named (fx+ 2 nsec) (map)))
          (lbl-ix (xa-fs-s3-lbl-index named (fx+ 2 nsec) (map)))
          (lbl-m (xa-fs-s3-lbl-map secs 0 (map)))
-         (rels (xa-fs-s3-elf-rels r4s-all sym-ix lbl-ix lbl-m sec-sym0 ro-pos nil))
+         (rels (xa-fs-s3-elf-rels r4s sym-ix lbl-ix lbl-m sec-sym0 ro-pos nil))
          (lay-m (if (fx>= pt-pos 0) (xa-fs-s3-lay-off-map lay (map)) nil))
          (pt-pr (if (fx>= pt-pos 0)
                   (xa-fs-s3-build-pt-elf is-x64 (at (nth pt-pos secs) 4) lay-m ro-off-m sym-ix lbl-m sec-sym0 ro-pos nil nil)
@@ -669,36 +668,32 @@
     (t (let ((r (xa-fs-s3-add-und-as (car ext-p) (if (equal (car ext-p) "environ") 'weak t) unds seen)))
          (xa-fs-s3-add-und-spec (cdr ext-p) trap-sym (car r) (cdr r))))))
 
-;; Collect referenced `extern-leaf` symbols from `r4s` into `(list unds seen none-r4s)`. Only x86-64 gets a
-;; `R_X86_64_NONE` leaf-signature relocation, because every AArch64 calling leaf already carries the real
-;; JUMP26/BRANCH26 branch in `r4s` and older LLD releases discard `R_AARCH64_NONE` anyway.
-(def- xa-fs-s3-add-extleaf-unds (is-x64 r4s ext-set stbl unds seen nr)
+;; Collect referenced `extern-leaf` symbols and their signature companions from `r4s` into `(unds . seen)`. Every calling
+;; leaf already carries a real branch to each companion in `r4s`, because older LLD releases discard `R_*_NONE`.
+(def- xa-fs-s3-add-extleaf-unds (r4s ext-set unds seen)
   (if (null r4s)
-    (list unds seen nr)
+    (cons unds seen)
     (let* ((sym (nth 2 (car r4s)))
            (ex (if (and (mapp ext-set) (stringp sym)) (get ext-set sym) nil)))
       (cond
         ((pairp ex)
          (let* ((r1 (xa-fs-s3-add-und sym unds seen))
-                (sig (nth 7 ex))
-                (had-sig (has (cdr r1) sig))
-                (r2 (xa-fs-s3-add-und sig (car r1) (cdr r1))))
-           (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r2) (cdr r2)
-             (if (or had-sig (not is-x64)) nr (cons (list 0 0 sig 0) nr)))))
+                (r2 (xa-fs-s3-add-und (nth 7 ex) (car r1) (cdr r1))))
+           (xa-fs-s3-add-extleaf-unds (cdr r4s) ext-set (car r2) (cdr r2))))
         ((eq ex 'ext-d)
          (let ((r1 (xa-fs-s3-add-und sym unds seen)))
-           (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r1) (cdr r1) nr)))
-        (t (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl unds seen nr))))))
+           (xa-fs-s3-add-extleaf-unds (cdr r4s) ext-set (car r1) (cdr r1))))
+        (t (xa-fs-s3-add-extleaf-unds (cdr r4s) ext-set unds seen))))))
 
 ;; Collect `extern-object` `UND` symbols and their non-`:linker` `xa_dsig_*` companions, which the code already references
 ;; (`xa-fs-s3-inject-dsigs`).
-(def- xa-fs-s3-add-eo-unds (eos unds seen nr)
+(def- xa-fs-s3-add-eo-unds (eos unds seen)
   (if (null eos)
-    (list unds seen nr)
+    (reverse unds)
     (let* ((eo (car eos)) (lsym (at eo 1)) (dsig (at eo 7))
            (r1 (xa-fs-s3-add-und lsym unds seen))
            (r2 (if (stringp dsig) (xa-fs-s3-add-und dsig (car r1) (cdr r1)) r1)))
-      (xa-fs-s3-add-eo-unds (cdr eos) (car r2) (cdr r2) nr))))
+      (xa-fs-s3-add-eo-unds (cdr eos) (car r2) (cdr r2)))))
 
 ;; Unreachable branches to the distinct `xa_dsig_*` companions of `eos`, and `es` with each companion marked `'sig`.
 (def- xa-fs-s3-dsig-stub (is-x64 eos es acc)
@@ -721,13 +716,11 @@
                 (sz (if is-x64 (fx+ 2 (fx* 5 n)) (fx+ 4 (fx* 4 n)))))
            (cons (reverse (cons (cons (fx+ (car p) sz) (xa-append-fast (cdr p) stub)) (cdr rv))) (cdr sr)))))))
 
-;; Gather all deduplicated `UND` symbols and `R_*_NONE` signature relocations for `xa-fs-s3-build-elf-ex`.
-(def- xa-fs-s3-collect-all-unds (is-x64 ext-p trap-sym r4s sctx ext-set stbl)
+;; Gather all deduplicated `UND` symbols of a static-bearing object.
+(def- xa-fs-s3-collect-all-unds (ext-p trap-sym r4s sctx ext-set)
   (let* ((r0 (xa-fs-s3-add-und-spec ext-p trap-sym nil (map)))
-         (r1 (xa-fs-s3-add-extleaf-unds is-x64 r4s ext-set stbl (car r0) (cdr r0) nil))
-         (eos (if (and (vecp sctx) (fx> (vec-len sctx) 16)) (vec-ref sctx 16) nil))
-         (r2 (xa-fs-s3-add-eo-unds eos (nth 0 r1) (nth 1 r1) (nth 2 r1))))
-    (cons (reverse (nth 0 r2)) (reverse (nth 2 r2)))))
+         (r1 (xa-fs-s3-add-extleaf-unds r4s ext-set (car r0) (cdr r0))))
+    (xa-fs-s3-add-eo-unds (if (and (vecp sctx) (fx> (vec-len sctx) 16)) (vec-ref sctx 16) nil) (car r1) (cdr r1))))
 
 ;; Encode one `const-ptr-table`'s entries into `(cons byte-chunks-rev elf-relas-rev)`.
 (def- xa-fs-s3-pt-elf-ents (is-x64 ents cur-off lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos chunks rels)
@@ -845,10 +838,170 @@
        (xa-fs-s3-build-macho-core td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v
          (reverse (xa-fs-s3-macho-dsig-secs secs nil nil))))
       (t
-       (let* ((ux (xa-fs-s3-collect-all-unds nil ext-p trap-sym r4s sctx ext-set stbl))
-              (und-names (xa-fs-s3-und-names (car ux) nil))
+       (let* ((und-names (xa-fs-s3-und-names (xa-fs-s3-collect-all-unds ext-p trap-sym r4s sctx ext-set) nil))
               (sig-globs (reverse (xa-fs-s3-macho-dsig-secs secs emit-sigs-p
                                     (if (and emit-sigs-p (pairp leaves)) (xa-fs-s3-macho-leaf-sigs lay leaves stbl nil) nil)))))
          (xa-fs-s3-build-macho-core td code-bytes r4s oob-off trap-sym und-names lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v sig-globs))))))
 
 (def- xa-fs-s3-und-names (unds acc) (if (null unds) (reverse acc) (xa-fs-s3-und-names (cdr unds) (cons (at (car unds) 0) acc))))
+
+;;; ============================================================================
+;;; 6. Wasm32 object read-back check
+;;; ============================================================================
+
+;; Read unsigned LEB128 from binary string `bs` starting at `pos`, returning `(val . next-pos)`.
+(def- xa-fs-wasm-rd-uleb (bs pos n val sh)
+  (if (or (fx>= pos n) (fx> sh 35))
+    (error "freestanding wasm32-none: truncated or invalid ULEB128 in emitted .o")
+    (let* ((b (char-code-at bs pos)) (v (+ val (* (fxand b 127) (fxshl 1 sh)))))
+      (if (fx= (fxand b 128) 0) (cons v (fx+ pos 1)) (xa-fs-wasm-rd-uleb bs (fx+ pos 1) n v (fx+ sh 7))))))
+
+;; Verify emitted Wasm32 relocatable `.o` sections structurally (magic, no MEMORY/EXPORT, linking + reloc.CODE present).
+(def- xa-fs-wasm-verify-secs (bs pos n seen-link seen-reloc want-reloc)
+  (cond
+    ((fx= pos n)
+     (cond
+       ((not seen-link) (error "freestanding wasm32-none: emitted .o missing linking custom section"))
+       ((and want-reloc (not seen-reloc)) (error "freestanding wasm32-none: emitted .o missing reloc.CODE custom section"))
+       (t t)))
+    ((fx> pos n) (error "freestanding wasm32-none: emitted .o section overran EOF"))
+    (t
+     (let* ((sid (char-code-at bs pos))
+            (sr (xa-fs-wasm-rd-uleb bs (fx+ pos 1) n 0 0))
+            (slen (car sr)) (p0 (cdr sr)) (p1 (fx+ p0 slen)))
+       (cond
+         ((or (fx= sid 5) (fx= sid 7))
+          (error "freestanding wasm32-none: relocatable .o must not define MEMORY or EXPORT section"))
+         ((fx> p1 n) (error "freestanding wasm32-none: truncated section in emitted .o"))
+         ((fx= sid 0)
+          (let* ((nr (xa-fs-wasm-rd-uleb bs p0 p1 0 0))
+                 (cnm (sub bs (cdr nr) (fx+ (cdr nr) (car nr)))))
+            (xa-fs-wasm-verify-secs bs p1 n (or seen-link (equal cnm "linking"))
+              (or seen-reloc (equal cnm "reloc.CODE")) want-reloc)))
+         (t (xa-fs-wasm-verify-secs bs p1 n seen-link seen-reloc want-reloc)))))))
+
+;; Verify emitted Wasm32 relocatable `.o` binary header and section structure fail-closed.
+(def xa-fs-wasm-verify-obj (bs want-reloc)
+  (cond
+    ((or (fx< (len bs) 8)
+         (not (equal (sub bs 0 8) (bytes-concat (list (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))))
+     (error "freestanding wasm32-none: invalid WebAssembly magic/version in emitted .o"))
+    (t (xa-fs-wasm-verify-secs bs 8 (len bs) nil nil want-reloc))))
+
+;;; ============================================================================
+;;; 7. Wasm32 host imports (`(extern-leaf f ... :module "m")`)
+;;; ============================================================================
+;;; Each host function a leaf calls becomes one function import with module `m` and name `f`, after the optional `env` trap
+;;; import, and one undefined function symbol `m.f` with `WASM_SYM_EXPLICIT_NAME`, which tells `wasm-ld` to keep the import as
+;;; written. The symbol names the module because `wasm-ld` merges symbols by name, and two modules may export the same name.
+;;; `f` is a C identifier without a dot, so distinct pairs have distinct symbols.
+
+;; Symbol of the host import `nm` of module `md`.
+(def xa-fs-s3-wasm-imp-sym (md nm) (cat md (cat "." nm)))
+
+;; True when every byte of `s[i..n)` may appear in a Wasm import module name (`[A-Za-z0-9_$.:/@-]`).
+(def- xa-fs-s3-wasm-mod-chars-p (s i n)
+  (if (fx>= i n) t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 45) (fx<= c 58)) (and (fx>= c 64) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 36))
+        (xa-fs-s3-wasm-mod-chars-p s (fx+ i 1) n) nil))))
+
+;; Validate the `:module` of every `extern-leaf`: required on wasm32-none, where no object carries a signature companion
+;; that could check a leaf of another module, and rejected elsewhere. Returns `t`.
+(def xa-fs-s3-chk-ext-modules (exts is-wasm)
+  (if (null exts) t
+    (let ((m (nth 9 (car exts))) (nm (nth 0 (car exts))))
+      (cond
+        ((and is-wasm (null m)) (error (cat "freestanding: extern-leaf " nm " needs :module \"name\" on wasm32-none (only host imports are supported)")))
+        ((null m) (xa-fs-s3-chk-ext-modules (cdr exts) is-wasm))
+        ((not is-wasm) (error (cat "freestanding: extern-leaf " nm " :module requires --target wasm32-none")))
+        ((not (and (stringp m) (fx> (len m) 0) (fx<= (len m) 128) (xa-fs-s3-wasm-mod-chars-p m 0 (len m))))
+         (error (cat "freestanding: extern-leaf " nm " has an invalid :module name (expected 1..128 bytes of [A-Za-z0-9_$.:/@-])")))
+        (t (xa-fs-s3-chk-ext-modules (cdr exts) is-wasm))))))
+
+;; Index the direct call targets of blocks `i..n-1` into `m`.
+(def- xa-fs-s3-wasm-blk-callees (blks i n m)
+  (if (fx>= i n) m
+    (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-fs-s3-wasm-blk-callees blks (fx+ i 1) n (xa-fs-s3-wasm-inst-callees iv 0 (xa-air-v-ninsts iv) m)))))
+;; Index the `call.rt` targets of instructions `i..n-1` into `m`.
+(def- xa-fs-s3-wasm-inst-callees (iv i n m)
+  (if (fx>= i n) m
+    (let ((ins (xa-air-v-inst-at iv i)))
+      (xa-fs-s3-wasm-inst-callees iv (fx+ i 1) n
+        (if (equal (str (xa-air-inst-op ins)) "call.rt") (put m (str (xa-air-v-callee-name (xa-air-inst-args ins))) t) m)))))
+;; Index the direct call targets of every AIR-L function in `fns`.
+(def- xa-fs-s3-wasm-callees (fns m)
+  (if (null fns) m
+    (let ((blks (xa-air-fn-blocks (car fns)))) (xa-fs-s3-wasm-callees (cdr fns) (xa-fs-s3-wasm-blk-callees blks 0 (xa-air-v-nblks blks) m)))))
+;; Host imports that `fns` really call, in declaration order, as leaf records with the module name in slot 7.
+(def xa-fs-s3-wasm-used-exts (exts fns)
+  (if (null exts) nil (xa-fs-s3-wasm-pick-exts exts (xa-fs-s3-wasm-callees fns (map)) nil)))
+;; Keep the imports of `exts` whose local name is in `m`.
+(def- xa-fs-s3-wasm-pick-exts (exts m acc)
+  (if (null exts) (reverse acc)
+    (let* ((e (car exts)) (f (nth 0 e)))
+      (xa-fs-s3-wasm-pick-exts (cdr exts) m (if (has m f) (cons (list f (nth 1 e) (nth 2 e) (nth 3 e) nil t (nth 4 e) (nth 9 e)) acc) acc)))))
+
+;; List `xs` without its first `n` elements.
+(def xa-fs-s3-drop (xs n) (if (or (null xs) (fx<= n 0)) xs (xa-fs-s3-drop (cdr xs) (fx- n 1))))
+
+;; Resolve each call of host import `k`, compiled as `(r-fn k-n)`, to `(r-imp function-index symbol-index)` in all bodies.
+(def xa-fs-s3-wasm-bind-exts (bodies fn0 sy0 n acc)
+  (if (null bodies) (reverse acc)
+    (let ((b (car bodies)))
+      (xa-fs-s3-wasm-bind-exts (cdr bodies) fn0 sy0 n (cons (list (nth 0 b) (xa-fs-s3-wasm-bind-toks (nth 1 b) fn0 sy0 n nil) (nth 2 b)) acc)))))
+;; Resolve the host import calls of one token list.
+(def- xa-fs-s3-wasm-bind-toks (ts fn0 sy0 n acc)
+  (if (null ts) (reverse acc)
+    (let ((x (car ts)))
+      (xa-fs-s3-wasm-bind-toks (cdr ts) fn0 sy0 n
+        (cons (if (and (pairp x) (eq (car x) 'r-fn) (fx< (nth 1 x) 0))
+                (let ((k (fx+ n (nth 1 x)))) (list 'r-imp (fx+ fn0 k) (fx+ sy0 k)))
+                x) acc)))))
+
+;; Append one `IMPORT` entry per host import, with type indices `tis`, onto reversed bytes `acc`.
+(def xa-fs-s3-wasm-enc-imps (exts tis acc)
+  (if (null exts) acc
+    (xa-fs-s3-wasm-enc-imps (cdr exts) (cdr tis)
+      (xa-obj-wasm-uleb (car tis) (cons 0 (xa-fs-wasm-name-pub (nth 1 (car exts)) (xa-fs-wasm-name-pub (nth 7 (car exts)) acc)))))))
+;; Append one undefined, explicitly named function symbol (flags 0x50) per host import; returns `(acc . symbol-name-map)`.
+(def xa-fs-s3-wasm-enc-imp-syms (exts fi si acc smap)
+  (if (null exts) (cons acc smap)
+    (let ((f (xa-fs-s3-wasm-imp-sym (nth 7 (car exts)) (nth 1 (car exts)))))
+      (xa-fs-s3-wasm-enc-imp-syms (cdr exts) (fx+ fi 1) (fx+ si 1)
+        (xa-fs-wasm-name-pub f (xa-obj-wasm-uleb fi (cons 80 (cons 0 acc)))) (put smap si f)))))
+
+;;; ============================================================================
+;;; 8. Atomic staging and publication of output files
+;;; ============================================================================
+
+;; Best-effort unlink of all staged temp file paths in `tmps`.
+(def- xa-fs-cleanup-tmps (tmps) (!fs-rw !try)
+  (if (null tmps)
+    nil
+    (let ((_u (xa-try (lambda () (sys-unlink (car tmps)))))) (xa-fs-cleanup-tmps (cdr tmps)))))
+
+;; Write each `(dst . content)` into a private sibling temp file, returning `((tmp . dst) ...)` in order.
+(def xa-fs-stage-files (outputs ts idx staged) (!fs-rw !try)
+  (if (null outputs)
+    (reverse staged)
+    (let* ((it (car outputs)) (dst (car it)) (content (cdr it))
+           (tmp (cat dst (cat ".xa-fs-tmp." (cat ts (cat "." (str idx))))))
+           (r (xa-try (lambda () (write-file tmp content)))))
+      (if (and (vecp r) (eq (vec-ref r 0) 'ok))
+        (xa-fs-stage-files (cdr outputs) ts (fx+ idx 1) (cons (cons tmp dst) staged))
+        (progn
+          (xa-fs-cleanup-tmps (cons tmp (xa-ffi-cstr-saved-regs staged nil)))
+          (error (cat "freestanding: failed staging output " (cat dst (cat ": " (str (if (vecp r) (vec-ref r 1) r)))))))))))
+
+;; Atomically publish all staged `(tmp . dst)` files via `sys-rename`, cleaning up remaining temps on error.
+(def xa-fs-publish-staged (staged) (!fs-rw !try)
+  (if (null staged)
+    t
+    (let* ((it (car staged)) (tmp (car it)) (dst (cdr it)) (r (xa-try (lambda () (sys-rename tmp dst)))))
+      (if (and (vecp r) (eq (vec-ref r 0) 'ok))
+        (xa-fs-publish-staged (cdr staged))
+        (progn
+          (xa-fs-cleanup-tmps (xa-ffi-cstr-saved-regs staged nil))
+          (error (cat "freestanding: failed publishing output " (cat dst (cat ": " (str (if (vecp r) (vec-ref r 1) r)))))))))))

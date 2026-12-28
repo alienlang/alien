@@ -373,6 +373,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   enforce the clamp in `alien-ir-verify` with per-lane clobber tracking, and add `x64`, `a64`, and `wasm32`
   64K-GC regressions plus `--a64-mv-gc` fuzz coverage.
 
+- **Typed Alien-S leaves speak more of the C ABI:** a leaf or an `extern-leaf` can take and return `i32` and `u32` and
+  can return `void`, on x86-64 (Linux and Windows), AArch64 (Linux and Apple) and Wasm32. On Wasm32, `extern-leaf` takes
+  `:module "name"` for host imports, and `(static-addr buf)` gives the host a buffer's address. `alien-ir-verify` now
+  rejects code that depends on the undefined upper half of a 32-bit C value, or that passes one to a call. In a module
+  with such types, `(x64-rdflags)` must follow a flag-setting instruction, as `pushfq` copies every flag. A new list,
+  `--allow-wasm-import`, names the host functions a module may use. An exported leaf may take a public `alien_ml_NAME`
+  or `rt_dw_NAME` through `link-name`, while every other `alien_` and `rt_` name stays reserved. That now holds for the
+  final name: `--sym-prefix r` no longer turns a leaf `t_gc_run` into `rt_gc_run`, and `link-name` refuses a leading
+  `_`. On x86-64 a wrong `extern-leaf` type no longer depends on a relocation that LLD 18 ignores to fail the link,
+  which costs 7 bytes in a leaf that calls one import. See the
+  [guide](alien-s.md#multi-leaf-modules-struct-layout-and-call-leaf).
+
 - Typed Alien-S adds opt-in `v128` multiply-add, signed and unsigned byte dot products, horizontal
   reductions, widening, and packed BF16 and FP16 conversions on x86-64, AArch64, and Wasm32.
   AArch64 uses baseline NEON by default and emits `SDOT` and `UDOT` with `--a64-dotprod`.

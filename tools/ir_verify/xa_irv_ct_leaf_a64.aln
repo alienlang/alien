@@ -1531,7 +1531,7 @@
 (def xav-amir-obj-lo ((lo i64) (rsp i64) (rt-tbls any) (fn-name str)) -> i64
   (let ((om (xav-rt-w64-objs rt-tbls))) (if (null om) rsp (let ((o (xav-w64-obj-of lo (car (get-or om fn-name '(nil)))))) (if (null o) lo (car o))))))
 ;; Span of `os` whose slot holds `lo`, or nil.
-(def- xav-w64-obj-of ((lo i64) (os list)) -> any
+(def xav-w64-obj-of ((lo i64) (os list)) -> any
   (cond ((null os) nil) ((and (fx>= lo (car (car os))) (fx< lo (car (cdr (car os))))) (car os)) (t (xav-w64-obj-of lo (cdr os)))))
 ;; True when the Win64 pass proved fact `bit` of every `ins` in `fn-name`: 1 an index that is a multiple of the access width,
 ;; 2 a store of zero.

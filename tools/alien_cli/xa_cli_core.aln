@@ -1989,6 +1989,7 @@
       (cond
         ((not (null bk)) (xac-parse-args-loop rest (put opts bk t)))
         ((equal sk "lib-dir") (xac-take-lib-dir rest opts))
+        ((equal sk "allow-wasm-import") (xac-take-csv-str a rest opts sk))
         ((xac-starts-with-p a "--lib-dir=") (xac-take-lib-dir (cons (sub a 10 (len a)) rest) opts))
         ((not (null sk)) (xac-take-str a rest opts sk))
         ((not (null uk)) (xac-take-uint a rest opts uk))

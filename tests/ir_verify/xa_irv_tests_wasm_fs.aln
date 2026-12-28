@@ -693,7 +693,7 @@
            "not dominated by verified unsigned depth guard"))))
 
 (def xwt-cases () -> list
-  (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
+  (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-host-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
                   (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-wide) (xwt-cases-wide-neg) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
                   (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-r4) (xwt-cases-r5)
                   (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-fe-cmpxchg) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names)
@@ -721,6 +721,41 @@
            (xwt-obj (xwt-leaf-items) (xwt-framed-items) imp (list (list 0 48 0)) 0 (xwt-feats-base) nil 2) ext
            "exported function symbol #0 is forbidden"))))
 
+;; Object that imports `nm` of module `md` with type `i32 -> i32`, and symbol `sy` for it, or none when `sy` is nil.
+(def- xwt-obj-host ((md str) (nm str) (sy any)) -> any
+  (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec md nm 0 (list 1))) (if (null sy) nil (list (append (list 0 80 0) (xwt-name sy)))) 0 (xwt-feats-base) nil 2))
+;; Object that imports `na` of module `ma` and `nb` of module `mb`, with symbol records `sys`.
+(def- xwt-obj-host2-syms ((ma str) (na str) (mb str) (nb str) (sys list)) -> any
+  (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec ma na 0 (list 1)) (vec mb nb 0 (list 1))) sys 0 (xwt-feats-base) nil 2))
+;; Symbol record of undefined function import `i` with flags `fl` and name `nm`, or without a name when `nm` is nil.
+(def- xwt-fsym ((i i64) (fl i64) (nm any)) -> list (append (list 0 fl i) (if (null nm) nil (xwt-name nm))))
+;; `xwt-obj-host2-syms` with the symbols `module.name`.
+(def- xwt-obj-host2 ((ma str) (na str) (mb str) (nb str)) -> any
+  (xwt-obj-host2-syms ma na mb nb (list (xwt-fsym 0 80 (cat ma "." na)) (xwt-fsym 1 80 (cat mb "." nb)))))
+;; Host imports and their symbols: `wasm-ld` merges symbols by name, so each one must name its module and be unique.
+(def- xwt-cases-host-sym () -> list
+  (let ((o (lambda (a b) -> any (xwt-obj-host2-syms "left" "get" "right" "get" (append (if (null a) nil (list a)) (if (null b) nil (list b))))))
+        (al (list "--allow-wasm-import" "left.get:i32->i32,right.get:i32->i32")) (l (xwt-fsym 0 80 "left.get")) (r (xwt-fsym 1 80 "right.get")) (d "duplicate global symbol ")
+        (x (lambda ((sys list)) -> any (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil sys 0 (xwt-feats-base) nil 2)))
+        (e (lambda ((sys list)) -> any (xwt-obj-host2-syms "env" "get" "other" "get" sys))) (ec (list "--allow-extern-c" "env.get:i32->i32,other.get:i32->i32")))
+    (list
+      (vec "obj host symbols with their modules" (funcall o l r) al nil)
+      (vec "obj host symbols with bare field names" (funcall o (xwt-fsym 0 80 "get") (xwt-fsym 1 80 "get")) al "host import left.get needs the explicit symbol name left.get, got get")
+      (vec "obj host symbols without names" (funcall o (xwt-fsym 0 16 nil) (xwt-fsym 1 16 nil)) al "host import left.get needs the explicit symbol name left.get, got none")
+      (vec "obj second host symbol with its bare field name" (funcall o l (xwt-fsym 1 80 "get")) al "host import right.get needs the explicit symbol name right.get, got get")
+      (vec "obj second host symbol without a name" (funcall o l (xwt-fsym 1 16 nil)) al "right.get, got none")
+      (vec "obj host import without a symbol" (funcall o l nil) al "host import right.get has no symbol")
+      (vec "obj one host import with two symbols" (xwt-obj-host2-syms "left" "get" "right" "get" (list l l r)) al (cat d "left.get"))
+      (vec "obj one host import with two symbols, one marked local" (xwt-obj-host2-syms "left" "get" "right" "get" (list l (xwt-fsym 0 82 "left.get") r)) al (cat d "left.get"))
+      (vec "obj definition with the name of a host symbol" (xwt-obj-host2-syms "left" "get" "right" "get" (list l r (xwt-fsym 2 4 "left.get"))) al (cat d "left.get"))
+      (vec "obj host symbol with the name of a definition" (xwt-obj-host2-syms "left" "get" "right" "get" (list (xwt-fsym 2 4 "left.get") l r)) al (cat d "left.get"))
+      (vec "obj local definition with the name of a host symbol" (xwt-obj-host2-syms "left" "get" "right" "get" (list l r (xwt-fsym 2 2 "left.get"))) al nil)
+      (vec "obj foreign symbols with one field name" (funcall e (list (xwt-fsym 0 80 "get") (xwt-fsym 1 80 "get"))) ec (cat d "get")) (vec "obj foreign symbols without names" (funcall e (list (xwt-fsym 0 16 nil) (xwt-fsym 1 16 nil))) ec (cat d "get"))
+      (vec "obj foreign symbols, one with its module" (funcall e (list (xwt-fsym 0 16 nil) (xwt-fsym 1 80 "other.get"))) ec nil)
+      (vec "obj two definitions with one name" (funcall x (list (xwt-fsym 0 4 "f") (xwt-fsym 1 4 "f"))) nil (cat d "f"))
+      (vec "obj definition of a runtime name" (funcall x (list (xwt-fsym 0 4 "rt_gc_run"))) nil "object defines reserved symbol rt_gc_run") (vec "obj local definition of a runtime name" (funcall x (list (xwt-fsym 0 2 "rt_gc_run"))) nil nil)
+      (vec "obj --allow-wasm-import twice" (funcall o l r) (list "--allow-wasm-import" "left.get:i32->i32" "--allow-wasm-import" "right.get:i32->i32") nil)
+      (vec "obj --allow-wasm-import twice, first list first" (funcall o l r) (list "--allow-wasm-import" "left.get:i32->i32" "--allow-wasm-import" "wrong.get:i32->i32") "unallowlisted foreign import right.get"))))
 ;; Relocatable-object cases (strict framed object, policy kills, relocation mutants).
 (def- xwt-cases-obj () -> list
   (list
@@ -757,6 +792,19 @@
          (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" "puts" 0 (list 1)))
                   (list (append (list 0 80 0) (xwt-name "puts"))) 0 (xwt-feats-base) nil 2)
          (list "--allow-extern-c" "puts:i32->i32") nil)
+    (vec "obj host import" (xwt-obj-host "touch.host" "log" "touch.host.log") (list "--allow-wasm-import" "touch.host.log:i32->i32") nil)
+    (vec "obj host import with a dot in its name" (xwt-obj-host "touch" "host.log" nil) (list "--allow-wasm-import" "touch.host.log:i32->i32")
+         "no allowlist entry can name \"host.log\" of module \"touch\"")
+    (vec "obj host import of module a.b by name b.foo of module a" (xwt-obj-host "a" "b.foo" nil) (list "--allow-wasm-import" "a.b.foo:i32->i32") "unallowlisted foreign import")
+    (vec "obj host import of another module" (xwt-obj-host "touch" "log" nil) (list "--allow-wasm-import" "touch.host.log:i32->i32") "unallowlisted foreign import touch.log")
+    (vec "obj foreign import with a dot in its name" (xwt-obj-host "env" "x.puts" nil) (list "--allow-extern-c" "env.x:i32->i32,x.puts:i32->i32") "unallowlisted foreign import env.x.puts")
+    (vec "obj host import symbol with its module" (xwt-obj-host "left" "get" "left.get") (list "--allow-wasm-import" "left.get:i32->i32") nil)
+    (vec "obj host import symbol with another module" (xwt-obj-host "left" "get" "right.get") (list "--allow-wasm-import" "left.get:i32->i32")
+         "host import left.get needs the explicit symbol name left.get, got right.get")
+    (vec "obj same name from two modules" (xwt-obj-host2 "left" "get" "right" "get") (list "--allow-wasm-import" "left.get:i32->i32,right.get:i32->i32") nil)
+    (vec "obj same name from two modules, one listed" (xwt-obj-host2 "left" "get" "right" "get") (list "--allow-wasm-import" "left.get:i32->i32") "unallowlisted foreign import right.get")
+    (vec "obj one import twice" (xwt-obj-host2 "left" "get" "left" "get") (list "--allow-wasm-import" "left.get:i32->i32") "duplicate import left.get")
+    (vec "obj host allowlist entry twice" (xwt-obj-host "left" "get" nil) (list "--allow-wasm-import" "left.get:i32->i32,left.get:i32->i32") "duplicate --allow-wasm-import entry for left.get")
     (vec "obj shared memory import" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 3 (xwt-feats-base) nil 2) nil
          "shared/atomic imported memory is forbidden")
     (vec "obj +atomics target feature"
@@ -1858,8 +1906,8 @@
         (base (xwt-base-cfg t)))
     (cond
       ((stringp m1) (cat "valid allowlist rejected: " m1))
-      ((not (and (equal (xwf-sig-disp (get m1 "env.puts")) "(i32)->(i32)") (equal (xwf-sig-disp (get m1 "env.write")) "(i32,i64)->(i64)")
-                 (equal (xwf-sig-disp (get m1 "env.f")) "()->()")))
+      ((not (and (equal (xwf-sig-disp (xwf-imp-get m1 "env" "puts")) "(i32)->(i32)") (equal (xwf-sig-disp (xwf-imp-get m1 "env" "write")) "(i32,i64)->(i64)")
+                 (equal (xwf-sig-disp (xwf-imp-get m1 "env" "f")) "()->()")))
        "allowlist canonicalization mismatch")
       ((stringp (xwf-parse-extc "none")) "explicit none allowlist rejected")
       ((not (xwt-all-rejected (list "" " " "bad" "a:i32->i32,a:i64->i64" "x:i8->i32" "puts: i32->i32" "puts:((i32)->i32"
@@ -1868,6 +1916,8 @@
        "malformed --allow-extern-c value accepted")
       ((not (stringp (xwt-policy (list "--max-recursion-depth" "8") t))) "--max-recursion-depth accepted")
       ((not (mapp (xwt-policy (list "--allow-bounded-recursion") t))) "--allow-bounded-recursion rejected")
+      ((not (stringp (xwt-policy (list "--allow-wasm-import" "a.b:->" "--allow-wasm-import" "a.b:->") t))) "--allow-wasm-import accepted one entry twice")
+      ((not (stringp (xwt-policy (list "--wasm-kind" "obj" "--wasm-kind" "obj") t))) "repeated --wasm-kind accepted")
       ((not (stringp (xwt-policy (list "--wasm-feature" "relaxed-simd") t))) "relaxed-simd accepted without --allow-fp-simd")
       ((not (stringp (xwf-check-cfg (put base "arch-val" "x86-64")))) "--arch accepted with --verify-wasm-fs")
       ((not (stringp (xwf-check-cfg (put base "file" "x.aln")))) "--file accepted with --verify-wasm-fs")

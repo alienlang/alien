@@ -441,8 +441,9 @@
     (if is-x64
       (let* ((tail-sym (get syms "modb_wrap_tail"))
              (tbytes (sub b (at tsec 0) (fx+ (at tsec 0) (at tsec 1)))))
-        (xm-check (cat label " x64 modb_wrap_tail 5-byte sibling jmp (0xE9)")
-          (and (vecp tail-sym) (fx= (at tail-sym 4) 5) (fx= (byte tbytes (at tail-sym 5)) 233))))
+        (xm-check (cat label " x64 modb_wrap_tail 5-byte sibling jmp (0xE9), then an unreachable ud2 + jmp signature stub")
+          (and (vecp tail-sym) (fx= (at tail-sym 4) 12) (fx= (byte tbytes (at tail-sym 5)) 233)
+               (fx= (rd-u16 tbytes (fx+ (at tail-sym 5) 5)) 2831) (fx= (byte tbytes (fx+ (at tail-sym 5) 7)) 233))))
       (let ((tbytes (sub b (at tsec 0) (fx+ (at tsec 0) (at tsec 1)))))
         (xm-check (cat label " AArch64 .text 0 x18 / 0 x28 machine words")
           (a64-scan-words-clean-p tbytes 0 (len tbytes)))))
@@ -863,7 +864,7 @@
       "(export-c \"win_caller\" call-win ((x i64) (y i64)) -> i64)"))
   (let ((w32f (cat d "/w32_ext.aln")) (wf (cat d "/win_xmod.aln")) (wo (cat d "/win_xmod.obj")))
     (compile-cases! alien d
-      (:fail "reject extern-leaf on wasm32-none (fail closed)" "extern-leaf is not supported on wasm32-none"
+      (:fail "reject extern-leaf without :module on wasm32-none (fail closed)" "extern-leaf ext_add needs :module"
         "wasm32-none" "" nil w32f "bad_w32_none.o")
       (:fail "reject --allow-extern-leaf on wasm32-none (fail closed)" "--allow-extern-leaf is not supported on wasm32-none"
         "wasm32-none" "" '("--allow-extern-leaf" "ext_add:2") w32f "bad_w32_al.o"))
@@ -899,8 +900,8 @@
     (:case "undeclared" "(def f ((x i64)) -> i64 (return (call-leaf no_such_leaf x)))\n" nil "unknown call-leaf callee")
     (:case "arity-few" "(extern-leaf g ((a i64) (b i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf g x)))\n" nil "argument count mismatch")
     (:case "arity-many" "(extern-leaf g ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf g x 2)))\n" nil "argument count mismatch")
-    (:case "bad-scalar-i32" "(extern-leaf g ((a i32)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "expected i64|u64|f32|f64")
-    (:case "bad-scalar-u32-ret" "(extern-leaf g ((a i64)) -> u32)\n(def f ((x i64)) -> i64 (return x))\n" nil "expected (extern-leaf")
+    (:case "bad-scalar-u16" "(extern-leaf g ((a u16)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "expected i64|u64|i32|u32")
+    (:case "bad-scalar-u16-ret" "(extern-leaf g ((a i64)) -> u16)\n(def f ((x i64)) -> i64 (return x))\n" nil "expected (extern-leaf")
     (:case "fp-mismatch" "(extern-leaf g ((a f32)) -> f64)\n(def f ((x f64)) -> f64 (return (call-leaf g x)))\n" '("--allow-fp-simd") "expected f32, got f64")
     (:case "fp-no-flag" "(extern-leaf g ((a f64)) -> f64)\n(def f ((x i64)) -> i64 (return x))\n" nil "requires --allow-fp-simd")
     (:case "ptr-elem-mismatch" "(extern-leaf g ((p (ptr u64))) -> i64)\n(def f ((p (ptr u32))) -> i64 (return (call-leaf g p)))\n" nil "pointer element type mismatch")
@@ -1546,6 +1547,14 @@
         (mir-dump-x64 t (list (mir-x64-fn t "f" 32 8 "(9 \"ext_fp1\") (9 \"ext_fp2\")" sff2)))))
     t))
 
+;; Number of `ud2` + `jmp` signature stubs in x86-64 disassembly `od`, from offset `i`, or -1 when `xa_leafsig_` occurs anywhere else,
+;; as the label of code would.
+(def- xm-sig-stubs ((od str) (i i64) (n i64)) -> i64
+  (let ((p (string-find od "<xa_leafsig_" i)))
+    (if (fx< p 0) (if (fx>= (string-find od "xa_leafsig_" i) 0) -1 n)
+      (let* ((e (string-find od "\n" p)) (w (sub od (if (fx> p 160) (fx- p 160) 0) p)) (u (string-find w "ud2\n" 0)))
+        (if (and (fx>= u 0) (fx> e p) (fx= (byte od (fx- e 1)) 62) (fx= (string-find w "\n" (fx+ u 4)) -1) (fx>= (string-find w "jmp" (fx+ u 4)) 0)) (xm-sig-stubs od e (fx+ n 1)) -1)))))
+
 ;; Suite 8b: R4 Compile & Linker Seal (H1/H1 non-FP x64 local calls, H2/H3/H1 GNU ld.bfd PIE & DSO, M1 qdef roots, L1/L4).
 (def- test-suite8b-r4-compile ((alien str) (req-all bool) (d str) (skips i64)) -> i64 (!io !fs !exec)
   (let ((cc (xm-find-cc)) (ar-bin (xm-find-ar)) (objdump (xm-find-tool "objdump")) (objd (xm-find-tool "llvm-objdump"))
@@ -1603,7 +1612,8 @@
           (let ((dy (xm-ok "R4 H2 objdump -T cross-mod .so" (list objdump "-T" so-bfd)))
                 (od (xm-ok "R4 H2 llvm-objdump -d cross-mod PIE" (list objd "-d" ex-pie))))
             (xm-check "R4 H2 cross-mod .so .dynsym has 0 xa_leafsig_ entries" (and (s/contains dy "call_fill") (not (s/contains dy "xa_leafsig_"))))
-            (xm-check "R4 H2 cross-mod PIE llvm-objdump has 0 xa_leafsig_ pollution" (and (s/contains od "<fill_f32>:") (not (s/contains od "xa_leafsig_")))))
+            (xm-check "R4 H2 cross-mod PIE llvm-objdump names xa_leafsig_ only as the target of the ud2 + jmp stub"
+              (and (s/contains od "<fill_f32>:") (s/contains od "<call_fill>:") (fx= (xm-sig-stubs od 0 0) 1))))
           nil)
         skips)
       (xm-skip-or-fail req-all "R4 H2 GNU ld.bfd -fPIE/-shared -Wl,-z,defs cross-mod link" "cc -fuse-ld=bfd or ar not available" skips))))

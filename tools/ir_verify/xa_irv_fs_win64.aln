@@ -1,6 +1,6 @@
 ;;; tools/ir_verify/xa_irv_fs_win64.aln -- Independent Win64 rules for freestanding Typed Alien-S MIR
 ;;; (`"x64-win64-alien-s"` dumps, docs/designs/compiler/alien-s-windows-coff.md Section 7.1).
-;;;   1. policy: `--trap-mode`, `--export-dll`, and ordered `SYM:win64:SLOTS:RET:DIGEST` imports, never taken from the dump
+;;;   1. policy: `--trap-mode`, `--export-dll`, and ordered `SYM:win64:SLOTS:RET:DIGEST` imports (RET `i|s|d|v`), never taken from the dump
 ;;;   2. canonical shape: exact prologue with its own size table, exact epilogues, constant `rsp`, no `rbp`, local branches,
 ;;;      one trap block form per mode, and the instruction-for-instruction `xa_fs_chkstk` body
 ;;;   3. W1-W5 dataflow: saved non-volatile registers, call clobbers, home space, initialized positional arguments, bounded
@@ -42,7 +42,7 @@
     (if (not (fx= (xav-list-len ps) 5)) nil
       (let* ((sl (nth 2 ps)) (rt (nth 3 ps)) (h (nth 4 ps)))
         (if (and (xaw-sym-ok-p (nth 0 ps)) (equal (nth 1 ps) "win64") (fx> (len sl) 0) (fx<= (len sl) 16)
-                 (or (equal sl "-") (xaw-all-p sl 0 (len sl) "isd")) (fx= (len rt) 1) (xaw-all-p rt 0 1 "isd")
+                 (or (equal sl "-") (xaw-all-p sl 0 (len sl) "isd")) (fx= (len rt) 1) (xaw-all-p rt 0 1 "isdv")
                  (fx= (len h) 16) (xaw-all-p h 0 16 "0123456789abcdef"))
           (cons (nth 0 ps) (vec (if (equal sl "-") "" sl) rt h))
           nil)))))
@@ -91,13 +91,15 @@
         ((and (or (equal h "slice") (equal h "ptr")) (or (not (fx= (xav-list-len ps) 3)) (fx= (xaw-elem-w (nth 1 ps)) 0))) (cons nil nil))
         ((equal h "slice") (xaw-kinds-slots (cdr ks) (cons 'n (cons (list 'slice (xaw-elem-w (nth 1 ps))) acc))))
         ((equal h "ptr") (xaw-kinds-slots (cdr ks) (cons (list 'ptr (xaw-elem-w (nth 1 ps))) acc)))
-        ((not (null (member k '("i64" "u64" "usize" "isize" "c-ptr")))) (xaw-kinds-slots (cdr ks) (cons 'i acc)))
+        ((not (null (member k '("i64" "u64" "i32" "u32" "usize" "isize" "c-ptr")))) (xaw-kinds-slots (cdr ks) (cons 'i acc)))
         (t (cons nil nil))))))
 ;; Byte width of element type `e`, or 0 for a struct or an unknown type.
 (def- xaw-elem-w ((e str)) -> i64
   (cond ((not (null (member e '("u16" "i16")))) 2) ((not (null (member e '("u32" "i32" "f32")))) 4)
         ((not (null (member e '("u64" "i64" "f64" "usize" "isize" "c-ptr")))) 8) ((not (null (member e '("u8" "i8")))) 1) (t 0)))
-;; Return lanes of signature text `...->T` or `...->(values T0 T1)`: a list of `i` / `s` / `d`, or nil if malformed.
+;; True when signature text `sig` returns `void`.
+(def- xaw-sig-void-p ((sig str)) -> bool (let ((e (string-find sig ")->" 0))) (and (fx>= e 0) (equal (sub sig (fx+ e 3) (len sig)) "void"))))
+;; Return lanes of signature text `...->T` or `...->(values T0 T1)`: a list of `i` / `s` / `d`, or nil for `void` or if malformed.
 (def- xaw-sig-rets ((sig str)) -> list
   (let* ((e (string-find sig ")->" 0)) (r (if (fx< e 0) "" (sub sig (fx+ e 3) (len sig)))) (n (len r)))
     (if (and (fx> n 9) (xav-str-starts-with-p r "(values ") (fx= (byte r (fx- n 1)) 41))
@@ -321,7 +323,7 @@
               (ob (xaw-objs (cdr (xaw-field w "objs")) (if (null sv) 0 (fx+ (cdr (car (reverse sv))) 16)) fs nil)))
          (cond
            ((not (equal (at p 7) "")) (cat nm ": " (at p 7)))
-           ((or (not (car sl)) (null rl) (fx> (xav-list-len (cdr sl)) 16)) (cat nm ": malformed signature"))
+           ((or (not (car sl)) (and (null rl) (not (xaw-sig-void-p sig))) (fx> (xav-list-len (cdr sl)) 16)) (cat nm ": malformed signature"))
            ((not (and (pairp sy) (fx= (xav-list-len sy) 3) (stringp (nth 1 sy)))) (cat nm ": malformed symbol record"))
            ((and (not (null (nth 2 sy))) (fx> (xav-list-len rl) 1)) (cat nm ": public leaf returns (values ...)"))
            ((null lm) (cat nm ": duplicate label"))
@@ -815,10 +817,19 @@
 ;; Error in the symbols of dump `form` with records `rs`, or nil.
 (def- xaw-syms-err ((form list) (rs list) (exts any) (tm any)) -> any
   (let ((ts (xaw-ro-list form)))
-    (if (stringp ts) ts (xaw-names-err (xaw-def-names rs ts (xaw-drop form 5)) (xaw-taken exts tm)))))
+    (if (stringp ts) ts
+      (let ((e (xaw-names-err (xaw-def-names rs ts (xaw-drop form 5)) (xaw-taken exts tm)))) (if (null e) (xaw-reserved-err rs) e)))))
+;; First leaf of `rs` whose object symbol is reserved, as an error, or nil. A public library name can only come from the
+;; `link-name` of an exported leaf. The dump does not record that attribute, so a public name that ends with the leaf's own name
+;; (its label without `xfn:`) counts as the work of a prefix.
+(def- xaw-reserved-err ((rs list)) -> any
+  (if (null rs) nil
+    (let* ((r (car rs)) (l (at r 0)) (n (if (xav-str-starts-with-p l "xfn:") (sub l 4 (len l)) l)) (s (at r 14)))
+      (if (or (equal l "xa_fs_chkstk") (not (xav-sdo-reserved-p s)) (and (xav-sdo-public-ns-p s) (at r 15) (not (xav-str-ends-with-p s n)))) (xaw-reserved-err (cdr rs))
+        (cat "leaf " n " defines reserved symbol " s)))))
 ;; Call signatures `{name -> #(slots return-lanes)}` of the module's functions and the policy's imports.
 (def- xaw-sigs ((rs list) (exts any)) -> map
-  (let ((m (if (mapp exts) (map-fold (lambda ((m map) k x) -> map (put m k (vec (xaw-letters (at x 0) 0 nil) (xaw-letters (at x 1) 0 nil)))) (map) exts) (map))))
+  (let ((m (if (mapp exts) (map-fold (lambda ((m map) k x) -> map (put m k (vec (xaw-letters (at x 0) 0 nil) (if (equal (at x 1) "v") nil (xaw-letters (at x 1) 0 nil))))) (map) exts) (map))))
     (xav-list-fold (lambda ((m map) r) -> map (if (equal (at r 0) "xa_fs_chkstk") m (put m (at r 0) (vec (at r 7) (at r 8))))) m rs)))
 ;; Label states of every function of `rs` except the helper, as `{name -> states}`, or the first dataflow error.
 (def- xaw-flows ((rs list) (sigs map) (acc map)) -> any
@@ -1227,4 +1238,4 @@
   (if (not (mapp exts)) (map)
     (map-fold (lambda ((m map) k x) -> map
                 (let ((nf (xav-list-fold (lambda ((a i64) s) -> i64 (if (eq s 'i) a (fx+ a 1))) 0 (xaw-letters (at x 0) 0 nil))))
-                  (put m k (xav-ext-val-pack-b (fx- (len (at x 0)) nf) (not (equal (at x 1) "i")) (if (fx> nf 8) 8 nf) 0)))) (map) exts)))
+                  (put m k (xav-ext-val-pack-v (xav-ext-val-pack-b (fx- (len (at x 0)) nf) (or (equal (at x 1) "s") (equal (at x 1) "d")) (if (fx> nf 8) 8 nf) 0) (equal (at x 1) "v"))))) (map) exts)))

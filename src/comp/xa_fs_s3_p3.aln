@@ -1,5 +1,6 @@
 ;;; src/comp/xa_fs_s3_p3.aln -- Typed Alien-S ergonomics & `-Os` code-size passes:
-;;;   1. Extended scalar types (usize/isize/i32/u32/c-ptr), (values T0 T1) multi-word returns, and typed let-mv
+;;;   1. Extended scalar types (usize/isize/i32/u32/c-ptr/void), (values T0 T1) multi-word returns, typed let-mv, 32-bit
+;;;      C parameters
 ;;;   2. Overlap-safe byte-slice bulk ops (slice-memcpy!, slice-memmove!, slice-memset!, slice-memcmp)
 ;;;   3. Language-guarded --emit-struct-defs C99/C11/C++20 headers and exported (values ...) typedef structs
 ;;;   4. O(E) cost-gated small def- inlining at -Os with spill/size guards, verification, and dead-callee pruning
@@ -11,12 +12,13 @@
 ;;; 1. Extended Scalar Types, (values T0 T1) Multi-Word Returns & Typed let-mv
 ;;; ============================================================================
 
-;; True when any AIR function in `lfuncs` carries a 2-word `raw-mv` return signature (`(len rets) == 2`).
-(def xa-fs-p3-lfuncs-has-raw-mv-p (lfuncs)
+;; True when any AIR function in `lfuncs` returns nothing or two words, so its x86-64 dump entry needs `tier2-v1` evidence
+;; of its return lanes (`(len rets) != 1`).
+(def xa-fs-p3-lfuncs-ret-ev-p (lfuncs)
   (cond
     ((null lfuncs) nil)
-    ((fx= (xa-list-len (xa-air-fn-rets (car lfuncs))) 2) t)
-    (t (xa-fs-p3-lfuncs-has-raw-mv-p (cdr lfuncs)))))
+    ((not (fx= (xa-list-len (xa-air-fn-rets (car lfuncs))) 1)) t)
+    (t (xa-fs-p3-lfuncs-ret-ev-p (cdr lfuncs)))))
 
 ;; True when `ty` is a Typed Alien-S target-width or 32/64-bit integer/pointer scalar type for `(values ...)` / `let-mv`.
 (def- xa-fs-p3-mv-int-ty-p (ty)
@@ -34,9 +36,9 @@
 ;; True when the leaf result uses the native C aggregate return ABI.
 (def xa-fs-p3-sret-ty-p (ty) (xa-ffi-raw-c-struct-form-p ty))
 
-;; Recognize scalar, pair and native C aggregate result declarations.
+;; Recognize `void`, scalar, pair and native C aggregate result declarations.
 (def xa-fs-p3-ret-ty-p (ty)
-  (or (xa-air-rt-s-scalar-ty-p ty) (xa-fs-p3-values-ty-p ty) (xa-fs-p3-sret-ty-p ty)))
+  (or (eq ty 'void) (xa-air-rt-s-scalar-ty-p ty) (xa-fs-p3-values-ty-p ty) (xa-fs-p3-sret-ty-p ty)))
 
 ;; True when `ty` is a 64-bit GPR-class scalar eligible for native exported C-ABI homogeneous pair returns.
 (def- xa-fs-p3-gpr64-export-ty-p (ty)
@@ -56,13 +58,15 @@
 (def xa-fs-p3-v2-scalar-ty (ty)
   (cond ((eq ty 'f32) 'f32) ((eq ty 'f64) 'f64) (t 'i64)))
 
-;; Map a Typed Alien-S return type (scalar or `(values T0 T1)`) to its Alien-S v2 return-type list.
+;; Map a Typed Alien-S return type (`void`, scalar, or `(values T0 T1)`) to its Alien-S v2 return-type list.
 (def xa-fs-p3-v2-ret-tys (rty)
-  (if (xa-fs-p3-values-ty-p rty)
-    (list (xa-fs-p3-v2-scalar-ty (nth 1 rty)) (xa-fs-p3-v2-scalar-ty (nth 2 rty)))
-    (list (xa-fs-p3-v2-scalar-ty rty))))
+  (cond
+    ((eq rty 'void) nil)
+    ((xa-fs-p3-values-ty-p rty) (list (xa-fs-p3-v2-scalar-ty (nth 1 rty)) (xa-fs-p3-v2-scalar-ty (nth 2 rty))))
+    (t (list (xa-fs-p3-v2-scalar-ty rty)))))
 
-;; Live-at-`ret` GPR bitmask for AArch64 dead-mov elimination (`3` = `x0,x1` for 2-GPR `raw-mv`, else `1` = `x0`).
+;; Live-at-`ret` GPR bitmask for AArch64 dead-mov elimination (`3` = `x0,x1` for 2-GPR `raw-mv`, else `1` = `x0`, which a
+;; `void` leaf clears).
 (def xa-fs-p3-a64-live-ret-mask (rty)
   (if (and (xa-fs-p3-values-ty-p rty) (not (xa-fs-p3-fp-ty-p (nth 1 rty))) (not (xa-fs-p3-fp-ty-p (nth 2 rty))))
     3 1))
@@ -117,7 +121,7 @@
   (cond
     ((not (xa-fs-p3-ret-ty-p rty))
      (error (cat "Alien-S: unsupported return type in "
-              (cat fn-nm (cat " (expected (values T0 T1) or i64|u64|f32|f64|usize|isize|c-ptr, got "
+              (cat fn-nm (cat " (expected (values T0 T1) or void|i64|u64|f32|f64|i32|u32|usize|isize|c-ptr, got "
                               (cat (format-sexp rty) ")"))))))
     ((xa-fs-p3-sret-ty-p rty)
      (let ((ty (xa-ffi-parse-c-struct-type rty fn-nm)))
@@ -243,8 +247,8 @@
           (xa-air-rt-s-elim-all-pub (nth 1 r) names) (nth 2 r) (xa-air-rt-s-brk-elim-pub (nth 3 r) brk names))))
 
 ;; Finish lowering an Alien-S v2 `s-let-mv-call` into a `raw-mv` `call.rt` instruction and bind its result slots.
-(def xa-fs-p3-finish-let-mv-call (extra vals st)
-  (let* ((bs (nth 0 extra)) (fnm (nth 1 extra)) (sync-p (nth 2 extra))
+(def xa-fs-p3-finish-let-mv-call (extra vals0 st0)
+  (let* ((jr (xa-fs-p3-join-halves vals0 st0)) (vals (car jr)) (st (cdr jr)) (bs (nth 0 extra)) (fnm (nth 1 extra)) (sync-p (nth 2 extra))
          (ops (cons (list 'imm-sym fnm) (xa-air-wproof-term-idxs vals nil)))
          (mr (xa-air-rt-fresh-mv-dsts bs "mv_" st nil nil))
          (attrs (xa-fs-p3-call-leaf-mv-attrs vals (xa-fs-p3-mv-bs-reps bs nil) sync-p))
@@ -265,6 +269,20 @@
 ;; True when `opt-size` token indicates a `wasm32-none` target (`'w32` or `'w32-os`).
 (def xa-fs-p3-opt-wasm-p (opt-size) (or (eq opt-size 'w32) (eq opt-size 'w32-os)))
 
+;; True when source expression `e` already has the canonical 64-bit form of 32-bit type `ty`: a literal in range, a local of
+;; that type, or a call of a leaf that returns it.
+(def- xa-fs-p3-w32-canon-p (e ty env)
+  (cond
+    ((not (xa-fs-p3-w32-ty-p ty)) nil)
+    ((and (symbolp e) (not (null e)) (not (eq e t)) (null (xa-air-rt-s-lit-val e))) (eq (xa-fs-p3-get-nty (symbol-to-string e) env) ty))
+    ((and (pairp e) (eq (car e) 'call-leaf) (pairp (cdr e)) (symbolp (cadr e)))
+     (let* ((ft (xa-sb-get-val "xa-s-fns" env)) (fe (if (null ft) nil (xa-sb-get (symbol-to-string (cadr e)) ft)))) (and (pairp fe) (eq (nth 1 (cdr fe)) ty))))
+    (t (let ((lv (xa-air-rt-s-lit-val e)))
+         (and (not (null lv)) (>= (cdr lv) (if (eq ty 'i32) -2147483648 0)) (<= (cdr lv) (if (eq ty 'i32) 2147483647 4294967295)))))))
+;; Expand initializer or return expression `e` of integer type `ty`, extending it unless it is canonical already.
+(def xa-fs-p3-expand-int-as (e ty env fs is-wasm)
+  (let ((v (xa-air-rt-s-expr e 'i64 env fs))) (if (xa-fs-p3-w32-canon-p e ty env) v (xa-fs-p3-norm-scalar-expr ty v is-wasm))))
+
 ;; Expand one return expression `e` for declared lane type `ty`, accepting typed `(ptr T [mut])` variables cleanly
 ;; when `ty` is a compatible `(ptr T [mut])` or `c-ptr`, and normalizing narrow/Wasm32 return lanes.
 (def- xa-fs-p3-expand-ret-val (e ty env fs is-wasm)
@@ -273,11 +291,12 @@
               (let ((en (xa-sb-get (symbol-to-string e) env)))
                 (if (null en) nil (cdr en)))
               nil)))
-    (if (and (pairp b) (eq (car b) 'ptr))
-      (let* ((bm (xa-sb-get-val "xa-s-bor-params" env))
-             (_bor (if (and (mapp bm) (symbolp e) (has bm (xa-air-rt-s-name e)))
-                     (error "Alien-S: cannot return :borrowed pointer parameter") t))
-             (_ok
+    (cond
+      ((and (pairp b) (eq (car b) 'ptr))
+       (let* ((bm (xa-sb-get-val "xa-s-bor-params" env))
+              (_bor (if (and (mapp bm) (symbolp e) (has bm (xa-air-rt-s-name e)))
+                      (error "Alien-S: cannot return :borrowed pointer parameter") t))
+              (_ok
                (cond
                  ((null pi) t)
                  ((not (eq (nth 4 b) (car pi)))
@@ -286,8 +305,9 @@
                  ((and (cdr pi) (not (nth 2 b)))
                   (error (cat "Alien-S: cannot return read-only pointer as " (format-sexp ty))))
                  (t t))))
-        (xa-fs-p3-norm-scalar-expr ty (nth 3 b) is-wasm))
-      (xa-fs-p3-norm-scalar-expr ty (xa-air-rt-s-expr e (xa-fs-p3-v2-scalar-ty ty) env fs) is-wasm))))
+         (xa-fs-p3-norm-scalar-expr ty (nth 3 b) is-wasm)))
+      ((xa-fs-p3-fp-ty-p ty) (xa-air-rt-s-expr e ty env fs))
+      (t (xa-fs-p3-expand-int-as e ty env fs is-wasm)))))
 
 ;; Select the physical store type for a field in a C aggregate result.
 (def- xa-fs-p3-sret-store-ty (ty width)
@@ -328,12 +348,15 @@
     (cons 'let* (cons (cons (list ptr 'ptr '(i64->ptr xa-s-sret)) (car parts))
                   (xa-append-fast (cdr parts) (list ret))))))
 
-;; Expand a scalar, pair or indirect C aggregate return.
+;; Expand `(return ...)` for a Typed Alien-S leaf: `(return)` in a `void` leaf, one scalar, `(values T0 T1)`, or an indirect
+;; C aggregate.
 (def xa-fs-p3-expand-return (x env fs brk)
   (let* ((ret-ty (or (xa-sb-get-val "xa-s-ret-ty" env) 'i64))
          (is-wasm (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))
          (n (xa-list-len x)))
     (cond
+      ((eq ret-ty 'void)
+       (if (fx= n 1) (list '(ret) fs t brk) (error "Alien-S: void leaf returns no value; use (return)")))
       ((xa-fs-p3-sret-ty-p ret-ty)
        (list (xa-fs-p3-expand-sret ret-ty (cdr x) env fs) fs t brk))
       ((xa-fs-p3-values-ty-p ret-ty)
@@ -350,6 +373,186 @@
       ((fx= n 2)
        (list (list 'ret (xa-fs-p3-expand-ret-val (nth 1 x) ret-ty env fs is-wasm)) fs t brk))
       (t (error "Alien-S: scalar leaf return expects exactly 1 expression")))))
+
+;; True when `ty` is a 32-bit C integer. No native C ABI defines the upper half of its register or stack slot.
+(def xa-fs-p3-w32-ty-p (ty) (or (eq ty 'i32) (eq ty 'u32)))
+
+;; True when a leaf parameter of type `ty` must be extended on entry. Wasm32 passes a real `i32`, which its prologue extends.
+(def xa-fs-p3-w32-param-p (ty env)
+  (and (xa-fs-p3-w32-ty-p ty) (not (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))))
+
+;; Bounds facts of the extended `i32`/`u32` parameters in `ps`, so an unsigned index needs no sign check.
+(def xa-fs-p3-w32-param-facts (ps fs)
+  (if (null ps) fs
+    (let ((nm (symbol-to-string (car (car ps)))) (ty (nth 1 (car ps))) (z (xa-air-rt-s-zero)))
+      (xa-fs-p3-w32-param-facts (cdr ps)
+        (cond
+          ((eq ty 'u32) (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add fs z nm 0) nm z 4294967295))
+          ((eq ty 'i32) (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add fs z nm 2147483648) nm z 2147483647))
+          (t fs))))))
+
+;; Expand `call-leaf` argument `a` for a parameter of 32-bit type `k`. A literal outside the type is a compile error, and
+;; any other out-of-range value traps on every target (the Wasm32 backend emits that check itself).
+(def xa-fs-p3-narrow-arg (a k env fs)
+  (let ((e (xa-air-rt-s-expr a 'i64 env fs)) (lv (xa-air-rt-s-lit-val a)))
+    (cond
+      ((or (xa-fs-p3-w32-canon-p a k env) (and (null lv) (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))) e)
+      ((not (null lv)) (error (cat "Alien-S: call-leaf argument " (cat (str (cdr lv)) (cat " is out of range for " (symbol-to-string k))))))
+      (t (list 'xa-s-narrow-arg (symbol-to-string k) e)))))
+
+;; Lower `(xa-s-narrow-arg TY v)`: trap `bounds` unless 64-bit `v` is representable in 32-bit type `TY`.
+(def xa-fs-p3-lower-narrow-arg (tys v st)
+  (if (equal tys "u32")
+    (cons (cons v "i64") (xa-air-rt-s-guarded (list (list "l.ugt" v (xa-air-iop 4294967295))) st))
+    (let* ((a (xa-air-rt-emit1 "na_" "i64" "l.shl" (list v (xa-air-iop 32)) st))
+           (b (xa-air-rt-emit1 "na_" "i64" "l.sar" (list (car (car a)) (xa-air-iop 32)) (cdr a))))
+      (cons (cons v "i64") (xa-air-rt-s-guarded (list (list "l.ne" (car (car b)) v)) (cdr b))))))
+
+;; Extend the 32-bit result of a native `extern-leaf` call: only its low half is defined by the C ABI. A leaf of this
+;; module already returns the extended value, and Wasm32 extends every `i32` result.
+(def xa-fs-p3-norm-ext-ret (ret-ty ext-p env call)
+  (if (and ext-p (xa-fs-p3-w32-param-p ret-ty env)) (xa-fs-p3-norm-scalar-expr ret-ty call nil) call))
+
+;; Close expanded leaf body `r` = `(stmts facts exits brk)`: control may reach the end of a `void` leaf, which returns there.
+(def xa-fs-p3-close-void (ret-ty r)
+  (if (and (eq ret-ty 'void) (not (nth 2 r))) (xa-append-fast (nth 0 r) '((ret))) (nth 0 r)))
+
+;;; Apple arm64 packs stack arguments at their natural alignment, so two `i32`/`u32` arguments after the 8 integer registers
+;;; share one 8-byte slot, while ELF AArch64, SysV and Win64 give each its own slot. An `f32` or `f64` argument travels in a
+;;; register and takes no stack space, so the integer stack arguments alone decide the layout, even with an FP argument between
+;;; the two. Leaf entry and `call-leaf` both model such a pair as one 64-bit word, so the backend and `alien-ir-verify` still
+;;; see plain 8-byte slots. Every packer and counter below reads `xa-fs-p3-apple-halves`, the one place that knows the rule.
+
+;; True when lexical `env` compiles for Mach-O64 (Apple arm64).
+(def- xa-fs-p3-apple-env-p (env)
+  (let ((sctx (xa-sb-get-val "xa-s-sctx" env))) (and (vecp sctx) (eq (vec-ref sctx 5) 'macho))))
+;; Kinds of parameter metadata entries `ps` = `((name kind ...) ...)`.
+(def- xa-fs-p3-meta-kinds (ps acc) (if (null ps) (reverse acc) (xa-fs-p3-meta-kinds (cdr ps) (cons (nth 1 (car ps)) acc))))
+;; True when the next integer argument of `ks` is a 32-bit one.
+(def- xa-fs-p3-next-w32-p (ks)
+  (cond ((null ks) nil) ((xa-fs-p3-fp-ty-p (car ks)) (xa-fs-p3-next-w32-p (cdr ks))) (t (xa-fs-p3-w32-ty-p (car ks)))))
+;; For each parameter kind of `ks`, `lo` or `hi` when it is the first or second half of a shared Apple stack word, else nil.
+;; `ng` counts the integer words so far, and `open` says that the last one still waits for its second half.
+(def- xa-fs-p3-apple-halves (ks ng open acc)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (cond
+        ((xa-fs-p3-fp-ty-p k) (xa-fs-p3-apple-halves (cdr ks) ng open (cons nil acc)))
+        (open (xa-fs-p3-apple-halves (cdr ks) ng nil (cons 'hi acc)))
+        ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
+         (xa-fs-p3-apple-halves (cdr ks) (fx+ ng 2) nil (cons nil acc)))
+        ((and (fx>= ng 8) (xa-fs-p3-w32-ty-p k) (xa-fs-p3-next-w32-p (cdr ks)))
+         (xa-fs-p3-apple-halves (cdr ks) (fx+ ng 1) t (cons 'lo acc)))
+        (t (xa-fs-p3-apple-halves (cdr ks) (fx+ ng 1) nil (cons nil acc)))))))
+
+;; Kinds of leaf ABI words `ws` = `((name type) ...)`: the raw word of a 32-bit parameter counts as `u32`.
+(def- xa-fs-p3-word-kinds (ws acc)
+  (if (null ws) (reverse acc)
+    (let ((s (symbol-to-string (car (car ws)))))
+      (xa-fs-p3-word-kinds (cdr ws) (cons (if (and (fx> (len s) 9) (string-eq-at s 0 "xa-s-arg-")) 'u32 (nth 1 (car ws))) acc)))))
+;; Drop every `hi` word of leaf ABI words `ws` (halves `hs`), and bind it to the upper half of the `lo` word before it.
+;; Returns `(cons words second-half-binds)`.
+(def- xa-fs-p3-apple-pack-words (ws hs lo acc bs)
+  (cond
+    ((null ws) (cons (reverse acc) (reverse bs)))
+    ((eq (car hs) 'hi) (xa-fs-p3-apple-pack-words (cdr ws) (cdr hs) nil acc (xa-cl3 (car (car ws)) 'i64 (list 'shr lo 32) bs)))
+    (t (xa-fs-p3-apple-pack-words (cdr ws) (cdr hs) (if (eq (car hs) 'lo) (car (car ws)) lo) (cons (car ws) acc) bs))))
+;; Finish parsed leaf parameters `p` = `(env abi-words entry-binds)` for the target: `(list env words binds pack-binds)`.
+(def xa-fs-p3-finish-params (p sctx)
+  (if (not (and (vecp sctx) (eq (vec-ref sctx 5) 'macho))) (list (nth 0 p) (nth 1 p) (nth 2 p) nil)
+    (let ((r (xa-fs-p3-apple-pack-words (nth 1 p) (xa-fs-p3-apple-halves (xa-fs-p3-word-kinds (nth 1 p) nil) 0 nil nil) nil nil nil)))
+      (list (nth 0 p) (car r) (nth 2 p) (cdr r)))))
+;; Wrap leaf statements `ss` in the parallel entry binds of finished parameters `p`, after any split of packed words.
+(def xa-fs-p3-wrap-params (p ss)
+  (let ((s1 (if (null (nth 2 p)) ss (list (cons 'let (cons (nth 2 p) ss))))))
+    (if (null (nth 3 p)) s1 (list (cons 'let (cons (nth 3 p) s1))))))
+
+;; Mark the halves of shared Apple stack words among the expanded `call-leaf` argument words `es` of parameter kinds `ks`.
+;; Nothing is joined yet, so every argument is still evaluated in source order.
+(def xa-fs-p3-pack-args (ks es env)
+  (if (xa-fs-p3-apple-env-p env) (xa-fs-p3-apple-mark-args ks (xa-fs-p3-apple-halves ks 0 nil nil) es nil) es))
+;; Tail-recursive body of `xa-fs-p3-pack-args`.
+(def- xa-fs-p3-apple-mark-args (ks hs es acc)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (cond
+        ((not (null (car hs))) (xa-fs-p3-apple-mark-args (cdr ks) (cdr hs) (cdr es) (cons (list 'xa-s-half-arg (car hs) (car es)) acc)))
+        ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
+         (xa-fs-p3-apple-mark-args (cdr ks) (cdr hs) (cdr (cdr es)) (cons (cadr es) (cons (car es) acc))))
+        (t (xa-fs-p3-apple-mark-args (cdr ks) (cdr hs) (cdr es) (cons (car es) acc)))))))
+;; Join the marked halves of evaluated call operands `vals` = `((op . type) ...)`, once all of them have been evaluated: each
+;; `hi` operand moves into the upper half of the `lo` operand before it. Returns `(cons vals state)`.
+(def xa-fs-p3-join-halves (vals st) (if (xa-fs-p3-has-half-p vals) (xa-fs-p3-join-halves-loop vals nil st) (cons vals st)))
+;; True when `vals` has a marked operand.
+(def- xa-fs-p3-has-half-p (vals) (cond ((null vals) nil) ((equal (cdr (car vals)) "lo") t) (t (xa-fs-p3-has-half-p (cdr vals)))))
+;; Operand after `lo` in `vals` that is its second half.
+(def- xa-fs-p3-find-hi (vals) (cond ((null vals) (error "internal compiler error: half of a packed stack argument is missing")) ((equal (cdr (car vals)) "hi") (car (car vals))) (t (xa-fs-p3-find-hi (cdr vals)))))
+;; Tail-recursive body of `xa-fs-p3-join-halves`.
+(def- xa-fs-p3-join-halves-loop (vals acc st)
+  (cond
+    ((null vals) (cons (reverse acc) st))
+    ((equal (cdr (car vals)) "hi") (xa-fs-p3-join-halves-loop (cdr vals) acc st))
+    ((equal (cdr (car vals)) "lo")
+     (let* ((a (xa-air-rt-emit1 "pk_" "i64" "l.and" (list (car (car vals)) (xa-air-iop 4294967295)) st))
+            (b (xa-air-rt-emit1 "pk_" "i64" "l.shl" (list (xa-fs-p3-find-hi (cdr vals)) (xa-air-iop 32)) (cdr a)))
+            (c (xa-air-rt-emit1 "pk_" "i64" "l.or" (list (car (car a)) (car (car b))) (cdr b))))
+       (xa-fs-p3-join-halves-loop (cdr vals) (cons (cons (car (car c)) "i64") acc) (cdr c))))
+    (t (xa-fs-p3-join-halves-loop (cdr vals) (cons (car vals) acc) st))))
+
+;; Leaf records `ls` for the MIR dump: on Apple arm64 (`apple`) each parameter pair that shares one stack word keeps only its
+;; first entry, so that the position of a later `(ptr S)`, slice or `:borrowed` parameter counts words as the dump does.
+(def xa-fs-p3-pack-leaves (ls apple) (if apple (xa-fs-p3-pack-leaves-loop ls nil) ls))
+;; Tail-recursive body of `xa-fs-p3-pack-leaves`.
+(def- xa-fs-p3-pack-leaves-loop (ls acc)
+  (if (null ls) (reverse acc)
+    (let* ((lf (car ls)) (ps (nth 2 lf)))
+      (xa-fs-p3-pack-leaves-loop (cdr ls)
+        (cons (cons (nth 0 lf) (cons (nth 1 lf) (cons (xa-fs-p3-drop-hi ps (xa-fs-p3-apple-halves (xa-fs-p3-meta-kinds ps nil) 0 nil nil) nil) (cdr (cdr (cdr lf)))))) acc)))))
+;; `ps` without the entries whose half in `hs` is `hi`.
+(def- xa-fs-p3-drop-hi (ps hs acc)
+  (if (null ps) (reverse acc) (xa-fs-p3-drop-hi (cdr ps) (cdr hs) (if (eq (car hs) 'hi) acc (cons (car ps) acc)))))
+
+;; One letter per integer ABI word of parameter metadata `ps` for the `(abi-table ...)`: `w` for a word whose upper half C
+;; leaves undefined, `x` for a full word (a packed Apple pair fills its word).
+(def- xa-fs-p3-abi-words (ps apple)
+  (let ((ks (xa-fs-p3-meta-kinds ps nil))) (xa-fs-p3-abi-words-loop ks (if apple (xa-fs-p3-apple-halves ks 0 nil nil) nil) nil)))
+;; Tail-recursive body of `xa-fs-p3-abi-words` over kinds `ks` with halves `hs` (nil off Apple).
+(def- xa-fs-p3-abi-words-loop (ks hs acc)
+  (if (null ks) (bytes-concat (reverse acc))
+    (let ((k (car ks)) (h (if (null hs) nil (car hs))))
+      (xa-fs-p3-abi-words-loop (cdr ks) (if (null hs) nil (cdr hs))
+        (cond
+          ((or (eq h 'hi) (xa-fs-p3-fp-ty-p k)) acc)
+          ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice))) (cons "xx" acc))
+          ((and (null h) (xa-fs-p3-w32-ty-p k)) (cons "w" acc))
+          (t (cons "x" acc)))))))
+;; `(abi-table ...)` row of a function named `nm` with word letters `ws` (nil for an `extern-leaf`) and return type `rt`.
+(def- xa-fs-p3-abi-row (nm ws rt)
+  (bytes-concat (list "\n (" (xa-ir-sexp-esc nm) " " (if (null ws) "nil" (xa-ir-sexp-esc ws)) " " (cond ((eq rt 'i32) "\"i32\")") ((eq rt 'u32) "\"u32\")") (t "nil)")))))
+;; Rows of the module's `leaves`, whose MIR names start with `pfx`. On x86-64 (`is-x64`) the hidden result address of a C
+;; aggregate return is the first integer word; AArch64 passes it in `x8`, outside the parameter words.
+(def- xa-fs-p3-abi-leaf-rows (leaves is-x64 apple acc)
+  (if (null leaves) acc
+    (let ((lf (car leaves)))
+      (xa-fs-p3-abi-leaf-rows (cdr leaves) is-x64 apple
+        (cons (xa-fs-p3-abi-row (if is-x64 (cat "xfn:" (nth 0 lf)) (nth 0 lf))
+                (cat (if (and is-x64 (xa-fs-p3-sret-ty-p (nth 6 lf))) "x" "") (xa-fs-p3-abi-words (nth 2 lf) apple)) (nth 6 lf))
+          acc)))))
+;; Rows of the external leaves with a 32-bit result, before `acc`.
+(def- xa-fs-p3-abi-ext-rows (exts acc)
+  (if (null exts) acc
+    (xa-fs-p3-abi-ext-rows (cdr exts) (if (xa-fs-p3-w32-ty-p (nth 4 (car exts))) (cons (xa-fs-p3-abi-row (nth 1 (car exts)) nil (nth 4 (car exts))) acc) acc))))
+;; True when a leaf in `ls` has a 32-bit parameter or result (slot `ri` holds the return type).
+(def- xa-fs-p3-any-w32-p (ls ri)
+  (cond ((null ls) nil) ((or (xa-fs-p3-w32-ty-p (nth ri (car ls))) (xa-fs-p3-any-w32-param-p (nth 2 (car ls)))) t) (t (xa-fs-p3-any-w32-p (cdr ls) ri))))
+;; True when parameter metadata `ps` has a 32-bit entry.
+(def- xa-fs-p3-any-w32-param-p (ps) (cond ((null ps) nil) ((xa-fs-p3-w32-ty-p (nth 1 (car ps))) t) (t (xa-fs-p3-any-w32-param-p (cdr ps)))))
+;; True when the module uses a 32-bit C type, so its dump needs an `(abi-table ...)` and the result lanes of every leaf.
+(def xa-fs-p3-abi-table-p (leaves exts) (or (xa-fs-p3-any-w32-p leaves 6) (xa-fs-p3-any-w32-p exts 4)))
+;; Append `(abi-table ...)` to MIR dump `mir` for `alien-ir-verify` when the module uses a 32-bit C type.
+(def xa-fs-p3-abi-mir (mir leaves exts is-x64 apple)
+  (if (not (xa-fs-p3-abi-table-p leaves exts)) mir
+    (xa-fs-s3-mir-append mir (cat "(abi-table" (cat (bytes-concat (reverse (xa-fs-p3-abi-leaf-rows leaves is-x64 apple (xa-fs-p3-abi-ext-rows exts nil)))) ")")))))
 
 ;;; ============================================================================
 ;;; 2. Overlap-Safe Byte-Slice Bulk Ops (GPR-Only, Overflow-Safe, Wasm32-Safe)
@@ -1101,7 +1304,7 @@
     ((eq ty 'u64) "uint64_t ") ((eq ty 'i64) "int64_t ")
     ((eq ty 'u32) "uint32_t ") ((eq ty 'i32) "int32_t ")
     ((eq ty 'usize) "size_t ") ((eq ty 'isize) "ptrdiff_t ")
-    ((eq ty 'c-ptr) "void *") ((eq ty 'f32) "float ") ((eq ty 'f64) "double ")
+    ((eq ty 'c-ptr) "void *") ((eq ty 'f32) "float ") ((eq ty 'f64) "double ") ((eq ty 'void) "void ")
     (t "int64_t ")))
 
 ;; Emit a C `typedef struct` for an exported native `(values T0 T1)` return type, returning `(list c-ret-type typedef-str glob-m')`.
@@ -2320,10 +2523,10 @@
     (if (not did-inl)
       (list lmod0 leaves0
         (if is-wasm
-          (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
+          (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br ext-leaves)
           (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set)))
       (let* ((r0 (if is-wasm
-                   (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
+                   (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br ext-leaves)
                    (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set)))
              (lmod1-opt (xa-fs-opt-lmod-pub lmod1 o2-p opt-size (vec-ref cfg 2) is-wasm))
              (vr1 (xa-air-verify-mod-driver-opts lmod1-opt t nil (cdr (vec-ref cfg 27))))
@@ -2332,7 +2535,7 @@
                       (nth 3 ro-pack) (xa-fs-s3-hw-isr-set leaves1 (map)) (vec-ref cfg 16) allow-fp
                       (vec-ref cfg 27) (vec-ref cfg 31) (xa-tgt-apple-p (vec-ref cfg 0))))
              (r1 (if is-wasm
-                   (xa-fs-wasm-compile-mod-ex lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
+                   (xa-fs-wasm-compile-mod-ex lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br ext-leaves)
                    (xa-fs-compile-backend-pub lmod1-opt leaves1 priv1 cfg ro-pack ext-leaves ext-set)))
              (sz1 (if is-wasm (len (nth 1 r1)) (len (nth 0 (nth 3 r1)))))
              (sz0 (if is-wasm (len (nth 1 r0)) (len (nth 0 (nth 3 r0)))))

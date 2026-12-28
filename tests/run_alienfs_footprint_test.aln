@@ -519,7 +519,7 @@
                   "fixture load accounting")
          (rejected (list "--audit-image" wrong probe "probe" "4096") "wrong architecture")
          (rejected (list "--audit-image" target evil "probe" "4096") "unexpected section .evil")
-         (rejected (list "--audit-image" target base "probe" "4096") "missing symbol xfn_footprint_probe")
+         (rejected (list "--audit-image" target base "probe" "4096") "missing symbol afs_footprint_probe")
          (rejected (list "--audit-image" target bad-leaf "probe" "4096") "linked probe leaf differs")
          (rejected (list "--audit-image" target ro-bss "probe" "4096") "unexpected rodata or bss content")
          (rejected (list "--audit-image" target no-guard "baseline" "4096") "bad stack or guard reservation")

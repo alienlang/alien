@@ -1642,16 +1642,13 @@
          (ld1 (if (null oob-off) ld0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func) ld0)))
          (ldefs (xa-append-fast ld1 ro-ldefs))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
-         (exts0 (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))))
-         ;; AArch64 already carries a real JUMP26 per calling leaf, keyed by the same layout digests; only x86-64 needs NONE relocs.
-         (es (if is-x64 (xa-fs-append-elf-sigs-stbl trelocs r4s exts0 ext-set stbl) (list trelocs r4s exts0 ext-set)))
-         (trels2 (nth 0 es)) (r4s2 (nth 1 es)) (exts (nth 2 es)) (ext-set2 (nth 3 es))
+         (exts (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))))
          (b0 (xa-append-fast
-               (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes ro-bytes 0 trels2 nil ldefs gdefs exts)
+               (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes ro-bytes 0 trelocs nil ldefs gdefs exts)
                (list (list sec-name leaf-align ex-m1))))
          (bundle (if (fx> ro-sz 0) (xa-obj-mark-ro-ok b0) b0))
          (obj-bytes (xa-obj-elf-emit bundle)))
-    (xa-fs-verify-emitted-obj-relas obj-bytes r4s2 sec-name is-x64 trap-sym ro-bytes ext-set2)))
+    (xa-fs-verify-emitted-obj-relas obj-bytes r4s sec-name is-x64 trap-sym ro-bytes ext-set)))
 
 ;; Convert private `def-` entries in layout list into `xa-obj-mk-sym` local definitions.
 (def- xa-fs-layout-to-ldefs (lay acc)
@@ -1936,7 +1933,7 @@
          (tail (cat ")" (cat s-part (cat e-part ")\n")))))
     (if (equal isa "x86-64")
       (let ((v2-p (or allow-br (pairp ext-leaves) (xa-fs-lfuncs-has-fs-stack-p lfuncs)
-                      (xa-fs-p3-lfuncs-has-raw-mv-p lfuncs) (xa-fs-exts-has-fs-stack-p ext-leaves))))
+                      (xa-fs-p3-lfuncs-ret-ev-p lfuncs) (xa-fs-p3-abi-table-p leaves ext-leaves))))
         (bytes-concat (list (if v2-p "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
                               "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n")
                             (xa-fs-mir-x64-entries prepped leaves lfuncs (xa-air-sroa-defs-dsts leaves (map)) v2-p smap-p stbl aa-set nil) tail)))
@@ -1947,35 +1944,7 @@
 ;;; 7. Atomic Sibling-Temp Staging, Publication, and Main CLI Entrypoint
 ;;; ============================================================================
 
-;; Best-effort unlink of all staged temp file paths in `tmps`.
-(def- xa-fs-cleanup-tmps (tmps) (!fs-rw !try)
-  (if (null tmps)
-    nil
-    (let ((_u (xa-try (lambda () (sys-unlink (car tmps)))))) (xa-fs-cleanup-tmps (cdr tmps)))))
-
-;; Write each `(dst . content)` into a private sibling temp file, returning `((tmp . dst) ...)` in order.
-(def- xa-fs-stage-files (outputs ts idx staged) (!fs-rw !try)
-  (if (null outputs)
-    (reverse staged)
-    (let* ((it (car outputs)) (dst (car it)) (content (cdr it))
-           (tmp (cat dst (cat ".xa-fs-tmp." (cat ts (cat "." (str idx))))))
-           (r (xa-try (lambda () (write-file tmp content)))))
-      (if (and (vecp r) (eq (vec-ref r 0) 'ok))
-        (xa-fs-stage-files (cdr outputs) ts (fx+ idx 1) (cons (cons tmp dst) staged))
-        (progn
-          (xa-fs-cleanup-tmps (cons tmp (xa-ffi-cstr-saved-regs staged nil)))
-          (error (cat "freestanding: failed staging output " (cat dst (cat ": " (str (if (vecp r) (vec-ref r 1) r)))))))))))
-
-;; Atomically publish all staged `(tmp . dst)` files via `sys-rename`, cleaning up remaining temps on error.
-(def- xa-fs-publish-staged (staged) (!fs-rw !try)
-  (if (null staged)
-    t
-    (let* ((it (car staged)) (tmp (car it)) (dst (cdr it)) (r (xa-try (lambda () (sys-rename tmp dst)))))
-      (if (and (vecp r) (eq (vec-ref r 0) 'ok))
-        (xa-fs-publish-staged (cdr staged))
-        (progn
-          (xa-fs-cleanup-tmps (xa-ffi-cstr-saved-regs staged nil))
-          (error (cat "freestanding: failed publishing output " (cat dst (cat ": " (str (if (vecp r) (vec-ref r 1) r)))))))))))
+;; (`xa-fs-stage-files` and `xa-fs-publish-staged` live in `src/obj/xa_obj_fs_static.aln`.)
 
 ;; Build direct `fn-lbl-map` mapping each leaf raw name to `(list raw nil abi-words)` for both x86-64 and AArch64.
 (def- xa-fs-build-lmap (leaves is-x64 m)
@@ -2145,12 +2114,11 @@
                 (or is-macho (xa-tgt-android-p (vec-ref cfg 0))) smap-p))
          (has-oob (xa-fs-any-oob-p prepped is-x64))
          (prepped-tls (xa-fs-s3-tls-expand prepped is-x64 ro-pack))
-         ;; Every AArch64 object, ELF64 and Mach-O64 alike, gets the unreachable signature branch, and the struct table keeps its
-         ;; `xa_leafsig_*` names keyed by the layout digests. LLD 18 discards R_AARCH64_NONE, so that relocation can't enforce an
-         ;; ELF signature, while a JUMP26/BRANCH26 must resolve on every linker.
+         ;; ELF64 and Mach-O64 leaves get an unreachable branch to each signature companion, whose `xa_leafsig_*` name the struct
+         ;; table keys by the layout digests; Win64 uses /INCLUDE directives.
          (chk-p (and w64 (xa-w64-chk-used-p prepped)))
-         (mi0 (if is-x64 (cons (if chk-p (append prepped-tls (list (xa-w64-chk-prep))) prepped-tls) ext-set)
-                (xa-fs-macho-inject-atom-sigs-stbl prepped-tls ext-set
+         (mi0 (if w64 (cons (if chk-p (append prepped-tls (list (xa-w64-chk-prep))) prepped-tls) ext-set)
+                (xa-fs-inject-atom-sigs prepped-tls ext-set is-x64
                   (if (fx> (xa-list-len ro-pack) 4) (vec-ref (vec-ref (vec-ref (nth 4 ro-pack) 0) 19) 0) nil))))
          ;; `xa_dsig_*` companions of extern objects get the same kind of branch on both ISAs.
          (mi (xa-fs-s3-inject-dsigs mi0 is-x64 ro-pack))
@@ -2215,10 +2183,11 @@
          (outs nil)
          (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
          (outs (if (stringp emit-mir)
-                 (let ((mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) ro-pack)
-                              (xa-fs-s3-mir-ex2 (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man stbl
-                                                  (xa-fs-s3-aa-fn-set sctx structs leaves prepped is-x64)) ro-pack sctx structs leaves ext-leaves lay prepped))))
-                   (cons (cons emit-mir (xa-s3-v512-mir mir leaves ext-leaves)) outs)) outs))
+                 (let* ((apple (xa-tgt-apple-p td)) (lvs (xa-fs-p3-pack-leaves leaves apple)) (exl (xa-fs-p3-pack-leaves ext-leaves apple))
+                        (mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) ro-pack)
+                               (xa-fs-s3-mir-ex2 (xa-fs-build-mir isa prepped lvs lfuncs exl (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man stbl
+                                                   (xa-fs-s3-aa-fn-set sctx structs lvs prepped is-x64)) ro-pack sctx structs lvs exl lay prepped))))
+                   (cons (cons emit-mir (xa-fs-p3-abi-mir (xa-s3-v512-mir mir leaves ext-leaves) leaves ext-leaves is-x64 apple)) outs)) outs))
          (outs (if want-sym
                  (let* ((mo (if (and (stringp sobj) (xa-tgt-apple-p td)) sobj macho-obj))
                         (sym-pair (if (stringp mo) (xa-fs-macho-extract-symmap-info mo) (cons code-bytes (if w64 (xa-fs-coff-symmap-rels (cdr cobj) nil) r4s))))
@@ -2583,8 +2552,7 @@
          (structs (car meta))
          (leaves (cdr meta))
          (ext-leaves (xa-fs-scan-ext-leaves-stbl forms allow-fp (xa-fs-structs-to-stbl structs (map)) (xa-w64-td-p td) nil))
-         (_exwasm (if (and is-wasm (pairp ext-leaves))
-                    (error "freestanding: extern-leaf is not supported on wasm32-none") t))
+         (_exmod (xa-fs-s3-chk-ext-modules ext-leaves is-wasm))
          (_exout (if (and (pairp ext-leaves)
                           (or (not (stringp (vec-ref cfg 4))) (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
                    (error "freestanding: extern-leaf requires --out-obj (not --out-elf or --out-bin)") t))

@@ -5,7 +5,7 @@
 _start:
 .ifdef .Laudit_probe
     mov x0, #41
-    bl xfn_footprint_probe
+    bl afs_footprint_probe
     sub x0, x0, #42
     adr x1, afs_result
     str w0, [x1]
