@@ -164,11 +164,13 @@
   (json-str-go txt 0 (len txt) (strbuf-push-byte! (strbuf-new (fx+ (len txt) 8)) 34)))
 
 ;; Build an env-prefixed argv; protects executable paths containing '=' (GNU env parses them as VAR=VAL even after --).
+;; The simulator seed never belongs in a benchmark, since it forces one ACR worker whatever WORKERS says, so
+;; every arm launched this way starts without it. The W6 client isn't launched here and clears it separately.
 (def- env-cmd ((sets (list str)) (argv (list str))) -> (list str)
   (let ((cmd (if (and (pairp argv) (fx>= (bytes-find-byte (car argv) 0 61) 0))
                (append (list "nice" "-n" "0" "--") argv)
                argv)))
-    (cons "env" (cons "--" (append sets cmd)))))
+    (append (list "env" "-u" "ALIEN_ACR_SIM_SEED" "--") (append sets cmd))))
 
 ;; Format f64 to 2 decimal places using lib/bench.
 (def- f2 ((v f64)) -> str (b/fmt-f64-2 v))
@@ -296,10 +298,10 @@
   (build-alien-arm work "alien-w3-w7" "alien_w3_w7.aln" "alien_w3_w7" '("--acr" "--otel"))
   (build-alien-arm work "alien-w6-off" "alien_w6_http.aln" "alien_w6_off" '("--acr" "--no-otel"))
   (build-alien-arm work "alien-w6-otel" "alien_w6_http.aln" "alien_w6_otel" '("--acr" "--otel"))
+  (build-alien-arm work "w6-loadgen" "w6_loadgen.aln" "w6_loadgen" '("--acr"))
   (if has-cpp
     (progn
-      (print "[BUILD] Compiling C++20 (-O3 -march=native) baselines and W6 loadgen...")
-      (build-cpp-arm work "cpp-loadgen" "w6_loadgen.cpp" "w6_loadgen" nil)
+      (print "[BUILD] Compiling C++20 (-O3 -march=native) baselines...")
       (build-cpp-arm work "cpp-w1-disabled" "baseline_cpp.cpp" "cpp_w1_disabled" '("-DOTEL_DISABLED"))
       (build-cpp-arm work "cpp-w1-uninst" "baseline_cpp.cpp" "cpp_w1_uninst" '("-DOTEL_UNINST"))
       (build-cpp-arm work "cpp-bench" "baseline_cpp.cpp" "cpp_bench" nil))
@@ -631,12 +633,44 @@
          ",\"alien\":{\"us_per_batch\":" (f2 a-us) ",\"m_spans_per_sec\":" (f2 a-ms) "}"
          ",\"cpp\":" (cdr c-pair) ",\"go\":" (cdr g-pair) "}")))
 
+;; W6 trial shape, in one place so the invocation, the count check, and the JSON cannot drift apart.
+(def- w6-clients () -> i64 16)
+
+;; Measured requests each W6 client sends, after its warmup.
+(def- w6-reqs-per-client () -> i64 2500)
+
+;; Warmup requests each W6 client sends before the barrier.
+(def- w6-warmup () -> i64 200)
+
+;; ACR workers for the W6 client, matching the four the Alien server gets and the four physical cores in its
+;; usual eight-logical-CPU range. The runner sets this outright rather than letting the caller's environment
+;; pick a client width that the published numbers never mention, and it unsets the simulator seed for the
+;; same reason, since a seed would force one worker while the JSON still said four.
+(def- w6-client-workers () -> i64 4)
+
+;; Nursery the runner asks for on the W6 client's behalf. The runtime clamps initial nurseries to 256 KiB, so
+;; this buys its largest and lowers collection pressure, though a long trial can still collect.
+(def- w6-client-nursery-kb () -> i64 8192)
+
+;; Measured requests in one W6 trial, which every client report has to match exactly.
+(def- w6-reqs-per-trial () -> i64
+  (fx* (w6-clients) (w6-reqs-per-client)))
+
+;; Check a W6 report against the trial that was asked for, returning it unchanged. Throughput and percentiles
+;; mean nothing if the client quietly ran a shorter trial, so a wrong request count fails the whole run.
+(def- check-w6-result ((tag str) (m (map str str))) -> (map str str)
+  (let ((reqs (must-res-i64 (cat "w6:" tag) m "reqs")))
+    (if (fx= reqs (w6-reqs-per-trial))
+      m
+      (error (cat "FAIL w6:" tag ": load generator reported reqs=" (str reqs)
+                  ", expected " (str (w6-reqs-per-trial)))))))
+
 ;; Run one W6 server+loadgen trial with positional shell args (zero interpolation) and process-group cleanup on EXIT/INT/TERM.
 (def- run-w6-one ((work str) (srv-argv (list str)) (expect-tp i64) (srv-cores str) (cli-cores str) (ts str)) -> (map str str) (!io !exec)
   (let* ((log (cat work "/w6_srv.log"))
          (loadgen (cat work "/w6_loadgen"))
          (tag (string-join srv-argv " "))
-         (sh-code (cat "LOG=$1; LOADGEN=$2; EXP=$3; TS=$4; SC=$5; CC=$6; shift 6; "
+         (sh-code (cat "LOG=$1; LOADGEN=$2; EXP=$3; TS=$4; SC=$5; CC=$6; CL=$7; RQ=$8; WU=$9; WK=${10}; NU=${11}; shift 11; "
                        "rm -f -- \"$LOG\"; "
                        "if [ -n \"$TS\" ] && [ -n \"$SC\" ]; then set -- \"$TS\" -c \"$SC\" \"$@\"; fi; "
                        "if command -v setsid >/dev/null 2>&1; then setsid \"$@\" >\"$LOG\" 2>&1 & "
@@ -649,13 +683,17 @@
                        "if grep -q '^READY ' <\"$LOG\" 2>/dev/null; then "
                        "PORT=$(awk '/^READY /{print $2; exit}' <\"$LOG\"); break; fi; sleep 0.05; done; "
                        "if [ -z \"$PORT\" ]; then cat -- \"$LOG\" >&2; exit 1; fi; "
-                       "if [ -n \"$TS\" ] && [ -n \"$CC\" ]; then \"$TS\" -c \"$CC\" \"$LOADGEN\" \"$PORT\" \"$EXP\" 16 2500 200; "
-                       "else \"$LOADGEN\" \"$PORT\" \"$EXP\" 16 2500 200; fi")))
-    (->> srv-argv
-      (append
-        (list "sh" "-c" sh-code "_" log loadgen (str expect-tp) ts srv-cores cli-cores))
-      (must-cmd (cat "w6:" tag))
-      (must-result-map (cat "w6:" tag)))))
+                       "if [ -n \"$TS\" ] && [ -n \"$CC\" ]; then "
+                       "env -u ALIEN_ACR_SIM_SEED ALIEN_ACR_WORKERS=\"$WK\" ALIEN_ACR_NURSERY_KB=\"$NU\" \"$TS\" -c \"$CC\" \"$LOADGEN\" \"$PORT\" \"$EXP\" \"$CL\" \"$RQ\" \"$WU\"; "
+                       "else env -u ALIEN_ACR_SIM_SEED ALIEN_ACR_WORKERS=\"$WK\" ALIEN_ACR_NURSERY_KB=\"$NU\" \"$LOADGEN\" \"$PORT\" \"$EXP\" \"$CL\" \"$RQ\" \"$WU\"; fi")))
+    (check-w6-result tag
+      (->> srv-argv
+        (append
+          (list "sh" "-c" sh-code "_" log loadgen (str expect-tp) ts srv-cores cli-cores
+                (str (w6-clients)) (str (w6-reqs-per-client)) (str (w6-warmup))
+                (str (w6-client-workers)) (str (w6-client-nursery-kb))))
+        (must-cmd (cat "w6:" tag))
+        (must-result-map (cat "w6:" tag))))))
 
 ;; Median throughput and latency percentiles for one W6 HTTP configuration.
 (struct W6Stats (rps f64) (p50 f64) (p99 f64))
@@ -695,30 +733,32 @@
          "\"all\":{\"rps\":" (f2 all-rps) ",\"p50_us\":" (f2 (w6stats-p50 all)) ",\"p99_us\":" (f2 (w6stats-p99 all)) "},"
          "\"overhead_1pct_pct\":" (f2 ov-pct) "}")))
 
-;; Run W6 (End-to-End HTTP/1.1 + W3C Propagation) across Alien, C++, and Go.
+;; Run W6 (End-to-End HTTP/1.1 + W3C Propagation) across Alien, C++, and Go. The shared load generator is
+;; Pure Alien, so a missing g++ skips only the C++ server arm.
 (def- bench-w6 ((work str) (runs i64) (ts str) (srv-cores str) (cli-cores str)
                 (has-cpp bool) (has-go bool)) -> str (!io !exec)
   (print "[RUN] W6: End-to-End HTTP/1.1 + W3C Propagation (off, 1% Ratio, 100% sampled, 40k reqs/trial)...")
-  (if (not has-cpp)
-    (progn
-      (print "[SKIP] W6: g++ required to compile shared w6_loadgen")
-      "\"w6\":\"skipped\"")
-    (let* ((a-off (run-w6-median work (env-cmd (list "ALIEN_ACR_WORKERS=4") (list (cat work "/alien_w6_off") "--" "off" "0")) 0 srv-cores cli-cores ts runs 0 nil))
-           (a-r1 (run-w6-median work (env-cmd (list "ALIEN_ACR_WORKERS=4") (list (cat work "/alien_w6_otel") "--" "ratio1" "0")) 1 srv-cores cli-cores ts runs 0 nil))
-           (a-all (run-w6-median work (env-cmd (list "ALIEN_ACR_WORKERS=4") (list (cat work "/alien_w6_otel") "--" "all" "0")) 1 srv-cores cli-cores ts runs 0 nil))
-           (c-off (run-w6-median work (list (cat work "/cpp_bench") "w6_server" "off" "0") 0 srv-cores cli-cores ts runs 0 nil))
-           (c-r1 (run-w6-median work (list (cat work "/cpp_bench") "w6_server" "ratio1" "0") 1 srv-cores cli-cores ts runs 0 nil))
-           (c-all (run-w6-median work (list (cat work "/cpp_bench") "w6_server" "all" "0") 1 srv-cores cli-cores ts runs 0 nil))
-           (g-json (if has-go
-                     (w6-lang-json "Go   "
-                       (run-w6-median work (env-cmd (list "GOMAXPROCS=4") (list (cat work "/go_bench") "w6_server" "off" "0")) 0 srv-cores cli-cores ts runs 0 nil)
-                       (run-w6-median work (env-cmd (list "GOMAXPROCS=4") (list (cat work "/go_bench") "w6_server" "ratio1" "0")) 1 srv-cores cli-cores ts runs 0 nil)
-                       (run-w6-median work (env-cmd (list "GOMAXPROCS=4") (list (cat work "/go_bench") "w6_server" "all" "0")) 1 srv-cores cli-cores ts runs 0 nil))
-                     "\"skipped\"")))
-      (cat "\"w6\":{\"reqs_per_trial\":40000,\"clients\":16,"
-           "\"alien\":" (w6-lang-json "Alien" a-off a-r1 a-all) ","
-           "\"cpp\":" (w6-lang-json "C++  " c-off c-r1 c-all) ","
-           "\"go\":" g-json "}"))))
+  (let* ((a-json (w6-lang-json "Alien"
+                   (run-w6-median work (env-cmd (list "ALIEN_ACR_WORKERS=4") (list (cat work "/alien_w6_off") "--" "off" "0")) 0 srv-cores cli-cores ts runs 0 nil)
+                   (run-w6-median work (env-cmd (list "ALIEN_ACR_WORKERS=4") (list (cat work "/alien_w6_otel") "--" "ratio1" "0")) 1 srv-cores cli-cores ts runs 0 nil)
+                   (run-w6-median work (env-cmd (list "ALIEN_ACR_WORKERS=4") (list (cat work "/alien_w6_otel") "--" "all" "0")) 1 srv-cores cli-cores ts runs 0 nil)))
+         (c-json (if has-cpp
+                   (w6-lang-json "C++  "
+                     (run-w6-median work (list (cat work "/cpp_bench") "w6_server" "off" "0") 0 srv-cores cli-cores ts runs 0 nil)
+                     (run-w6-median work (list (cat work "/cpp_bench") "w6_server" "ratio1" "0") 1 srv-cores cli-cores ts runs 0 nil)
+                     (run-w6-median work (list (cat work "/cpp_bench") "w6_server" "all" "0") 1 srv-cores cli-cores ts runs 0 nil))
+                   (progn (print "[SKIP] W6 C++: g++ not found") "\"skipped\"")))
+         (g-json (if has-go
+                   (w6-lang-json "Go   "
+                     (run-w6-median work (env-cmd (list "GOMAXPROCS=4") (list (cat work "/go_bench") "w6_server" "off" "0")) 0 srv-cores cli-cores ts runs 0 nil)
+                     (run-w6-median work (env-cmd (list "GOMAXPROCS=4") (list (cat work "/go_bench") "w6_server" "ratio1" "0")) 1 srv-cores cli-cores ts runs 0 nil)
+                     (run-w6-median work (env-cmd (list "GOMAXPROCS=4") (list (cat work "/go_bench") "w6_server" "all" "0")) 1 srv-cores cli-cores ts runs 0 nil))
+                   "\"skipped\"")))
+    (cat "\"w6\":{\"reqs_per_trial\":" (str (w6-reqs-per-trial)) ",\"clients\":" (str (w6-clients))
+         ",\"client\":\"w6_loadgen.aln\",\"client_workers\":" (str (w6-client-workers)) ","
+         "\"alien\":" a-json ","
+         "\"cpp\":" c-json ","
+         "\"go\":" g-json "}")))
 
 ;; Count valid W7a trials (ok_ctx == actors and scope_oom_drops == 0) across all runs.
 (def- count-w7a-valid ((xs (list (pair i64 (map str str)))) (acc i64)) -> i64

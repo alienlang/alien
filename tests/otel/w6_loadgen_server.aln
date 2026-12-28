@@ -1,0 +1,187 @@
+;;; tests/otel/w6_loadgen_server.aln -- Recording loopback server for w6_loadgen_test.aln (not a suite).
+;;; Usage: w6_loadgen_server <mode> <clients> <record-prefix>
+;;; It prints READY <port>, serves exactly that many connections, and writes each connection's request bytes
+;;; to <record-prefix>.<index> before it exits. Fault modes keep the socket open, so a client that waits for
+;;; the server to close hangs instead of passing by accident. Every read and write carries a timeout.
+
+(import acr_net :as net)
+(import str :as s)
+
+(export xa-cli-main)
+
+;; One connection's assignment: what to answer, and where its request bytes belong.
+(struct Conn (fd i64) (mode str) (record str))
+
+;; Answer modes whose bytes stay in the client's buffer after they are refused. The server sends them once and
+;; then only drains, because a client that still needs more bytes to reach its verdict has not failed closed.
+(def- terminal-mode-p ((mode str)) -> bool
+  (or (equal mode "huge-body") (equal mode "body-over")
+      (equal mode "huge-header") (equal mode "header-over") (equal mode "close")))
+
+;; Write data on fd, giving up after timeout-ms. A client that stopped reading is the point of several modes,
+;; so a refused or timed-out write is not a server failure.
+(def- write-bytes ((fd i64) (data str) (timeout-ms i64)) -> bool !io
+  (not (null (net/acr-tcp-write-opt fd data timeout-ms))))
+
+;; Read and discard until the client closes or the timeout passes, which holds the socket open meanwhile.
+(def- drain ((fd i64)) -> bool !io
+  (let ((chunk (net/acr-tcp-read-opt fd 16384 15000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      t
+      (drain fd))))
+
+;; Read one request, returning (wire . leftover) or ("" . "") once the client is gone. Requests are small and
+;; the client waits for each response, so joining chunks directly stays cheap here.
+(def- read-request ((fd i64) (buf str)) -> (pair str str) !io
+  (let ((end (string-find buf "\r\n\r\n" 0)))
+    (if (fx>= end 0)
+      (cons (sub buf 0 (fx+ end 4)) (sub buf (fx+ end 4) (len buf)))
+      (let ((chunk (net/acr-tcp-read-opt fd 4096 15000)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          (cons "" "")
+          (read-request fd (if (fx= (len buf) 0) chunk (cat buf chunk))))))))
+
+;; Trace id from a request's traceparent, or zeros when the header is missing or short.
+(def- request-tid ((wire str)) -> str
+  (let ((p (string-find wire "traceparent: " 0)))
+    (if (and (fx>= p 0) (fx<= (fx+ p 48) (len wire)))
+      (sub wire (fx+ p 16) (fx+ p 48))
+      "00000000000000000000000000000000")))
+
+;; Span id from a request's traceparent, or zeros when the header is missing or short.
+(def- request-sid ((wire str)) -> str
+  (let ((p (string-find wire "traceparent: " 0)))
+    (if (and (fx>= p 0) (fx<= (fx+ p 65) (len wire)))
+      (sub wire (fx+ p 49) (fx+ p 65))
+      "0000000000000000")))
+
+;; A well-formed response carrying tid and sid, with the status and body of the mode.
+(def- span-response ((status str) (tid str) (sid str) (body str)) -> str
+  (cat "HTTP/1.1 " status "\r\nContent-Type: text/plain\r\ntraceparent: 00-" tid
+       "-" sid "-01\r\nContent-Length: " (str (len body))
+       "\r\nConnection: keep-alive\r\n\r\n" body))
+
+;; The usual response, whose span id no client uses because a server starts its own span.
+(def- plain-response ((status str) (tid str) (body str)) -> str
+  (span-response status tid "aaaaaaaaaaaaaaaa" body))
+
+;; A response whose header block, closing blank line included, is exactly total bytes.
+(def- padded-response ((tid str) (total i64)) -> str
+  (let ((prefix (cat "HTTP/1.1 200 OK\r\ntraceparent: 00-" tid
+                     "-aaaaaaaaaaaaaaaa-01\r\nContent-Length: 5\r\nX-Pad: ")))
+    (cat prefix (s/repeat "a" (fx- (fx- total 4) (len prefix))) "\r\n\r\nhello")))
+
+;; A header declaring declared body bytes, followed by only some of them. A client that checks the declaration
+;; needs none of the rest, while one that reads first waits on a socket this server keeps open.
+(def- declared-body ((tid str) (declared i64) (sent i64)) -> str
+  (cat "HTTP/1.1 200 OK\r\ntraceparent: 00-" tid "-aaaaaaaaaaaaaaaa-01\r\nContent-Length: "
+       (str declared) "\r\nConnection: keep-alive\r\n\r\n" (s/repeat "x" sent)))
+
+;; Send data in small pieces with a pause between them, so the client's reads really do land mid-header and
+;; the closing blank line really does straddle two chunks.
+(def- write-split ((fd i64) (data str) (i i64)) -> bool (!io !actors)
+  (if (fx>= i (len data))
+    t
+    (let ((next (if (fx< (fx+ i 13) (len data)) (fx+ i 13) (len data))))
+      (write-bytes fd (sub data i next) 5000)
+      (recv-timeout 2)
+      (write-split fd data next))))
+
+;; Delay for request i of a 200-request trial: 130 fast answers, 60 at 15 ms, 8 at 35 ms, then single
+;; answers at 65 and 115 ms. The p99 rank therefore holds neither the maximum nor the p90 band, and the slow
+;; answers sit in the middle of the run so arrival order can't produce the right percentiles either.
+(def- delay-ms ((i i64)) -> i64
+  (cond
+    ((and (fx>= i 40) (fx< i 100)) 15)
+    ((and (fx>= i 100) (fx< i 108)) 35)
+    ((fx= i 108) 65)
+    ((fx= i 109) 115)
+    (t 0)))
+
+;; Answer request i on this connection, in whatever way its mode asks for.
+(def- answer ((c Conn) (i i64) (wire str)) -> bool (!io !actors)
+  (let* ((fd (conn-fd c))
+         (mode (conn-mode c))
+         (tid (request-tid wire)))
+    (cond
+      ((equal mode "close") t)
+      ((equal mode "status") (write-bytes fd (plain-response "500 Broken" tid "hello") 5000))
+      ((equal mode "bad-trace")
+       (write-bytes fd (plain-response "200 OK" "00000000000000000000000000000000" "hello") 5000))
+      ((equal mode "same-span")
+       (write-bytes fd (span-response "200 OK" tid (request-sid wire) "hello") 5000))
+      ((equal mode "empty") (write-bytes fd (plain-response "200 OK" tid "") 5000))
+      ((equal mode "split") (write-split fd (plain-response "200 OK" tid "hello") 0))
+      ((equal mode "max-header") (write-bytes fd (padded-response tid 65536) 5000))
+      ((equal mode "header-over") (write-bytes fd (padded-response tid 65537) 5000))
+      ((equal mode "huge-header")
+       (write-bytes fd (cat "HTTP/1.1 200 OK\r\nX-Pad: " (s/repeat "a" 4194304)) 1000))
+      ((equal mode "max-body") (write-bytes fd (declared-body tid 16777216 16777216) 15000))
+      ((equal mode "body-over") (write-bytes fd (declared-body tid 16777217 65536) 5000))
+      ((equal mode "huge-body") (write-bytes fd (declared-body tid 68000000 65536) 5000))
+      (t (progn
+           (if (equal mode "delay") (recv-timeout (delay-ms i)) nil)
+           (write-bytes fd (plain-response "200 OK" tid "hello") 5000))))))
+
+;; Serve one connection from request i, recording every wire. Repeating modes answer until the client closes,
+;; since it sends another request after a refused warmup and would otherwise wait for an answer nobody sends.
+(def- serve ((c Conn) (i i64) (buf str) (wires (list str))) -> (list str) (!io !actors)
+  (let ((got (read-request (conn-fd c) buf)))
+    (cond
+      ((fx= (len (car got)) 0) wires)
+      ((terminal-mode-p (conn-mode c))
+       (answer c i (car got))
+       (if (equal (conn-mode c) "close") nil (drain (conn-fd c)))
+       (cons (car got) wires))
+      (t (progn
+           (answer c i (car got))
+           (serve c (fx+ i 1) (cdr got) (cons (car got) wires)))))))
+
+;; One connection actor. It writes its record before closing, so the driver's wait on this process is enough
+;; to know the records are complete.
+(def- connection-actor ((c Conn)) -> bool (!io !fs !actors)
+  (recv-match ('start t))
+  (let ((wires (serve c 0 "" nil)))
+    (write-file (conn-record c) (bytes-concat (reverse wires)))
+    (net/acr-tcp-close (conn-fd c))
+    t))
+
+;; Accept connections i..n-1, monitoring a handler for each. A missing client is an error, not a quiet pass.
+(def- accept-all ((lfd i64) (mode str) (record str) (i i64) (n i64)) -> bool (!io !fs !actors)
+  (if (fx>= i n)
+    t
+    (let ((fd (net/acr-tcp-accept-opt lfd 15000)))
+      (if (null fd)
+        (error (cat "w6_loadgen_server: client " (str i) " never connected"))
+        (let ((p (spawn connection-actor (list (make-conn fd mode (cat record "." (str i)))))))
+          (monitor p)
+          (send p 'start)
+          (accept-all lfd mode record (fx+ i 1) n))))))
+
+;; Wait for n handlers to finish, refusing an abnormal exit so a lost record cannot look like an empty one.
+(def- await-handlers ((n i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (recv-match
+      ((list 'down _p reason)
+       (if (eq reason 'normal)
+         (await-handlers (fx- n 1))
+         (error (cat "w6_loadgen_server: connection handler exited " (str reason))))))))
+
+;; Entry point: listen on an ephemeral loopback port, announce it, then serve the requested connections.
+(def xa-cli-main () -> i64 (!io !fs !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (len args) 3)
+      (progn (print-err "Usage: w6_loadgen_server <mode> <clients> <record-prefix>") 2)
+      (let* ((mode (nth 0 args))
+             (n (int (nth 1 args)))
+             (record (nth 2 args))
+             (lp (net/acr-tcp-listen-opt 0)))
+        (if (null lp)
+          (progn (print-err "w6_loadgen_server: cannot listen on loopback") 1)
+          (progn
+            (print (cat "READY " (str (cdr lp))))
+            (accept-all (car lp) mode record 0 n)
+            (net/acr-tcp-close (car lp))
+            (await-handlers n)
+            0))))))
