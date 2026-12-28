@@ -5,7 +5,7 @@
   (import str :as s)
   (import common.mlm_toolchain :as tc)
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj plan-obj nolibc-objs leaf-obj counters-obj counters-path
-          wasm-mem-obj fenv-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
+          audit-gap wasm-mem-objs fenv-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
           build-metal-apple-e3-obj build-fs-core-pair build-open-native-pair)
@@ -121,8 +121,18 @@
 
   (def counters-path ((dir str)) -> str (!io !exec) (cat dir "/rt_interpose.aln-" (tc/host-alien-target) ".o"))
 
-  ;; Wasm32 shares the byte operations but needs neither syscall nor static authority.
-  (def wasm-mem-obj ((src str) (dir str)) -> str !exec (harness-obj src "wasm32-none" dir nil))
+  ;; Why this host cannot build the allocation audits, or nil when it can. Finds objcopy the way common.mlm_interpose does.
+  (def audit-gap () -> (? str) (!io !fs-ro !exec)
+    (let ((override (sh/getenv-or "LLVM_OBJCOPY" "")))
+      (cond
+        ((not (equal (car (tc/host-os-arch)) "Linux")) "GNU ld --wrap unavailable on this OS")
+        ((or (sh/exec-p override) (sh/which override) (sh/which "llvm-objcopy") (sh/which "objcopy")) nil)
+        (t "objcopy or llvm-objcopy not found"))))
+
+  ;; Wasm32 shares the byte operations, with no syscall or static authority. region adds the staging memory, the pointer
+  ;; width, memset and memcmp.
+  (def wasm-mem-objs ((mem str) (region str) (dir str)) -> (list str) !exec
+    (list (harness-obj mem "wasm32-none" dir nil) (harness-obj region "wasm32-none" dir nil)))
 
   ;; Standalone runtime links without open_native_fits.o need its portable layout leaf.
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec

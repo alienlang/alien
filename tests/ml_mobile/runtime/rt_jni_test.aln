@@ -65,14 +65,14 @@
 (def- k-w-copy () -> i64 0)
 ;; AMPK_TOK_PARSE_SPECIAL tokenize flag.
 (def- k-tok-parse-special () -> i64 1)
-;; Host FE_INVALID flag bit (1 on LP64 Linux/Darwin hosts; pinned on the compiled host by _Static_assert in ampk_jni_test.c).
+;; Host FE_INVALID flag bit (1 on LP64 Linux/Darwin hosts; pinned on the compiled host by mlm_abi_pins.aln).
 (def- k-fe-invalid () -> i64 1)
 ;; Whisper synthetic fixture audio window length (samples).
 (def- k-speech-aw () -> i64 1600)
 
 ;; ---- Mock JNINativeInterface_ callbacks (1856 B function table + 256 B scratch string) ----
 
-;; Byte offsets of the three functions the bridge calls, pinned by ampk_jni_test.c.
+;; Byte offsets of the three functions the bridge calls, pinned by mlm_abi_pins.aln.
 (def- jni-new-string () -> i64 1336)
 (def- jni-buf-addr () -> i64 1840)
 (def- jni-buf-cap () -> i64 1848)
@@ -1176,7 +1176,7 @@
 
 ;; The last diagnostic belongs to one thread. Another thread that calls nativeLastError after a failure here must read an
 ;; empty one, and leave ours. The thread runs no Alien code: its start routine and its NewStringUTF, which copies the text
-;; over the environment that it receives, are the two C functions of ampk_jni_test.c.
+;; over the environment that it receives, are the two C functions of the "jni" probe of mlm_c_probes.aln.
 (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
 (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
@@ -1184,7 +1184,7 @@
 (extern-c c-join "pthread_join" ((id u64) (ret c-ptr)) -> i32)
 (def- check-thread ((c int)) -> bool !ffi
   (let* ((env (fc/xalloc (fx+ 512 (jni-table-size)))) (id (ffi-ptr-add env 256)) (table (ffi-ptr-add env 512)) (lib (c-dlopen 0 2))
-         (entry (c-dlsym lib "ampk_test_last_error")) (copy (c-dlsym lib "ampk_test_new_string")))
+         (entry (c-dlsym lib "hx_jni_last_error")) (copy (c-dlsym lib "hx_jni_new_string")))
     (s! c (o-quiet) 1)
     (jni-append c 0 0 0)
     (ffi-write-ptr env 0 table)

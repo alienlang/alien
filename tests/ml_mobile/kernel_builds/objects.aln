@@ -6,6 +6,7 @@
   (import test_kernel_asm :as ka)
   (import str :as s)
   (import mlm_test_common :as tc)
+  (import common.mlm_symbols :as sym)
   (import kernel_builds.common :only (units base-flags skip compile-alien-kobj host-arm-p resolve-cc host-isa))
   (import kernel_builds.runtime :only (native-expected-tier fenv-report-want fenv-report))
 
@@ -157,8 +158,7 @@
             (progn (print-err (cat "[FAIL] harness output after short writes: rc " (str (at r 0)) " " (at r 2))) 1))))))
 
   ;; Link native FP-environment and dispatch tests against shipped libampk.a and run them; returns failure count.
-  (def- archive-link-tests ((dir str) (fenv-src str) (dispatch-src str)
-                            (hostile-src str) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (def- archive-link-tests ((dir str) (fenv-src str) (dispatch-src str) (hostile-src str) (tier-in (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (lib (cat dir "/shipped/libampk.a")))
       (if (null cc)
         (skip "archive link test: no C compiler (clang, gcc) found")
@@ -172,15 +172,17 @@
                (fc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at fac 0) 0)) fac)
                      (t (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa nil) (cons (tc/fenv-obj hostile-src tgt dir) flink))))) ""))))
                (dc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at dac 0) 0)) dac)
-                     (t (let ((da (append (host-isa nil) (append dispatch-main dlink))))
+                     (t (let ((da (append (host-isa nil) (append tier-in dlink))))
                           (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" da))) ""))))))
           (fx+ (if (equal tgt "")
-                 (skip "FP environment test linked against libampk.a: unsupported host alien target")
+                 (skip "FP environment and dispatch tests linked against libampk.a: unsupported host alien target")
                  (fenv-report-want "FP environment test linked against libampk.a" fc (list fbin "scalar")
                      "(tier scalar)"))
-               (if (equal (native-expected-tier) "")
-                 (skip "dispatch test linked against libampk.a: the host DotProd probe is unavailable")
-                 (fenv-report "dispatch test linked against libampk.a" dc (list dbin (native-expected-tier)))))))))
+               (cond
+                 ((equal tgt "") 0)
+                 ((equal (native-expected-tier) "")
+                  (skip "dispatch test linked against libampk.a: the host DotProd probe is unavailable"))
+                 (t (fenv-report "dispatch test linked against libampk.a" dc (list dbin (sym/write-symbols dbin) (native-expected-tier))))))))))
 
   ;; Disassemble each object and count its forbidden instructions: (count . error message or "").
   (def scan-objs ((od str) (dir str) (objs (list str)) (arm bool) (acc i64)) -> (pair i64 str) (!io !fs-ro !exec)
@@ -290,7 +292,7 @@
   ;; Audit the objects make ml-mobile-runtime ships on this host, then rebuild them with -ffp-contract=fast
   ;; (and FMA allowed, under clang) to prove the decoded scan sees fused instructions. Returns the failure count.
   (def run-shipped-audit ((dir str) (open-src str) (metal-src str) (out-src str) (short-write-src str)
-                           (fenv-src str) (dispatch-src str) (hostile-src str) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+                           (fenv-src str) (dispatch-src str) (hostile-src str) (tier-in (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")) (ar (sh/sys-which "ar"))
           (cc (resolve-cc)))
       (cond
@@ -318,7 +320,7 @@
                                    (list "x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
                                          "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") dir)))
                          (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark)))
-                              (fx+ (short-write-test dir out-src short-write-src) (archive-link-tests dir fenv-src dispatch-src hostile-src dispatch-main))))))
+                              (fx+ (short-write-test dir out-src short-write-src) (archive-link-tests dir fenv-src dispatch-src hostile-src tier-in))))))
                   (fx+ (fx+ (layout-fixtures) (if (null cl) 0 (decoded-canaries cl od dir)))
                   (cond
                     ((null cl) (skip "shipped-object audit canary: clang not found"))

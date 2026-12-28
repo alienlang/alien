@@ -32,9 +32,8 @@
   (list (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "format-nolibc" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
-        (cons "format-wasm" (list "tests/ml_mobile/harness/harness_wasm.c"
-                                  "tests/ml_mobile/harness/rt_format_wasm.aln"))
+        (cons "format-wasm" (list "tests/ml_mobile/harness/rt_format_wasm.aln"))
+        (cons "wasm-region" (list "tests/ml_mobile/harness/rt_wasm_region.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
@@ -731,8 +730,8 @@
              (total (fx+ (fx+ (fx+ expect-fails (fx+ (xh/native dir) (check-constants))) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
                          (fx+ (fx+ (fx/run-native "format" "clang" opts hosted fix want dir) (fx/run-native "format" "gcc" opts hosted fix want dir))
                               (fx+ (fx+ (fx/run-ubsan "format" hosted fix want dir) (fx/run-asan "format" hosted fix want dir))
-                                   (fx+ (fx+ (fx/run-aarch64 "format" (inputs-of "format-nolibc") (input-of "mem") (input-of "io") fix want dir)
-                                             (fx+ (run-canaries dir) (fx/run-wasm "format" (inputs-of "format-wasm") (input-of "mem") (input-of "wasm-driver") fix want dir)))
+                                   (fx+ (fx+ (fx/run-aarch64 "format" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir)
+                                             (fx+ (run-canaries dir) (fx/run-wasm "format" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir)))
                                         (fx+ (run-mutations fix expected dir) (fx/run-archive "format" hosted fix want dir)))))))
              (fails (tc/fails-of total))
              (skips (tc/skips-of total)))

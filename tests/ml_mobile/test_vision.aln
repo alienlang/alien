@@ -39,6 +39,7 @@
 (import ml_mobile.ggml_stream :as gm)
 (import ml_mobile.packer_speech :as ps)
 (import mlm_abi_check :as abi)
+(import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
@@ -46,7 +47,6 @@
   (list (cons "rt-vis" (list "tests/ml_mobile/runtime/rt_vision_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
-        (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_vision_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
@@ -1025,12 +1025,12 @@
 
 ;; E2E of one package on every build and thread count against the expected signature (and hot_allocs=0 on Linux):
 ;; failures.
-(def- e2e-pkg ((dir str) (nm str) (want str) (bin str) (ubin str) (gbin (? str)) (other str) (is-linux bool)) -> i64
+(def- e2e-pkg ((dir str) (nm str) (want str) (bin str) (ubin str) (gbin (? str)) (other str) (audited bool)) -> i64
     (!io !exec)
   (let ((p (fx dir nm)))
-    (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " t1")) (list bin "vision-e2e" p "1" other) want is-linux)
-         (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " t2")) (list bin "vision-e2e" p "2") want is-linux)
-              (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " t4")) (list bin "vision-e2e" p "4") want is-linux)
+    (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " t1")) (list bin "vision-e2e" p "1" other) want audited)
+         (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " t2")) (list bin "vision-e2e" p "2") want audited)
+              (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " t4")) (list bin "vision-e2e" p "4") want audited)
                    (fx+ (check-e2e-run (cat "vision-e2e " (cat nm " ubsan")) (list ubin "vision-e2e" p "2") want nil)
                         (if (null gbin) 0 (check-e2e-run (cat "vision-e2e " (cat nm " gcc")) (list gbin "vision-e2e" p
                             "2") want nil))))))))
@@ -1046,7 +1046,7 @@
 ;; Synthetic E2E matrix: reference equality on F16 and Q8_0 layout 0 towers, layout parity, threads, builds, hot
 ;; allocations and the NaN-fault path. Returns (failures . (sig-sigs . clip-sigs)): sig_f16's (sig fa fe) and the
 ;; Q8_0 CLIP tower's (sig xa fa fe ff) for the cross-target checks.
-(def- run-e2e-matrix ((dir str) (pk (list (pair str str))) (bin str) (ubin str) (gbin (? str)) (rt-obj str) (is-linux
+(def- run-e2e-matrix ((dir str) (pk (list (pair str str))) (bin str) (ubin str) (gbin (? str)) (rt-obj str) (audited
     bool) (full bool) (cl str))
   -> (pair i64 (pair (list str) (list str))) (!io !fs-ro !exec)
   (let* ((rsf (ref-sigs (pkg-of pk "sig_f16"))) (rsq (ref-sigs (pkg-of pk "sig_q8l0")))
@@ -1059,16 +1059,16 @@
           (car rcq) (car ccq))))
              (_r (if ref-ok nil (print-err (cat "[FAIL] vision E2E C != ref_vision: " (string-join (list (car rsf) (car
                  csf) (car rsq) (car csq) (car rcf) (car ccf) (car rcq) (car ccq)) " ")))))
-             (hot-ok (or (not is-linux) (all-zero (list (at-s csf 3) (at-s csq 3) (at-s ccf 3) (at-s ccq 3)))))
+             (hot-ok (or (not audited) (all-zero (list (at-s csf 3) (at-s csq 3) (at-s ccf 3) (at-s ccq 3)))))
              (_h (if hot-ok nil (print-err "[FAIL] vision hot interval: ampk_image_embed allocated")))
-             (f1 (fx+ (e2e-pkg dir "sig_f16" (car csf) bin ubin gbin (fx dir "vad") is-linux)
-                      (e2e-pkg dir "clip_f16" (car ccf) bin ubin gbin (fx dir "vad") is-linux)))
-             (f2 (fx+ (fx+ (e2e-pkg dir "sig_q8l0" (car csq) bin ubin gbin (fx dir "vad") is-linux)
-                           (e2e-pkg dir "sig_q8l1" (car csq) bin ubin gbin (fx dir "vad") is-linux))
-                      (fx+ (e2e-pkg dir "sig_q8l2" (car csq) bin ubin gbin (fx dir "vad") is-linux)
-                           (fx+ (e2e-pkg dir "clip_q8l0" (car ccq) bin ubin gbin (fx dir "vad") is-linux)
-                                (fx+ (e2e-pkg dir "clip_q8l1" (car ccq) bin ubin gbin (fx dir "vad") is-linux)
-                                     (e2e-pkg dir "clip_q8l2" (car ccq) bin ubin gbin (fx dir "vad") is-linux))))))
+             (f1 (fx+ (e2e-pkg dir "sig_f16" (car csf) bin ubin gbin (fx dir "vad") audited)
+                      (e2e-pkg dir "clip_f16" (car ccf) bin ubin gbin (fx dir "vad") audited)))
+             (f2 (fx+ (fx+ (e2e-pkg dir "sig_q8l0" (car csq) bin ubin gbin (fx dir "vad") audited)
+                           (e2e-pkg dir "sig_q8l1" (car csq) bin ubin gbin (fx dir "vad") audited))
+                      (fx+ (e2e-pkg dir "sig_q8l2" (car csq) bin ubin gbin (fx dir "vad") audited)
+                           (fx+ (e2e-pkg dir "clip_q8l0" (car ccq) bin ubin gbin (fx dir "vad") audited)
+                                (fx+ (e2e-pkg dir "clip_q8l1" (car ccq) bin ubin gbin (fx dir "vad") audited)
+                                     (e2e-pkg dir "clip_q8l2" (car ccq) bin ubin gbin (fx dir "vad") audited))))))
              (ff (if (car (run-pass "vision-fault" (list bin "vision-fault" (fx dir "sig_fault") (fx dir "sig_f16")))) 0
                  1))
              (r-u (sh/exec-cmd (list bin) ""))
@@ -1086,7 +1086,7 @@
                                " 0/1/2 agree; threads 1/2/4, Clang/GCC/UBSan")
                            (cat (if full ", -O0/-O3/-Os" "") (cat
                                "; argument errors, UNSUPPORTED on VAD, NaN-weight NONFINITE handling"
-                                                                 (if is-linux ", 0 hot allocs" "")))))))))
+                                                                 (if audited ", 0 hot allocs" "")))))))))
           nil)
         (cons tot (cons (list (car csf) (at-s csf 2) (at-s csf 4)) (list (car ccq) (at-s ccq 1) (at-s ccq 2) (at-s ccq
             4) (at-s ccq 5))))))))
@@ -1111,7 +1111,7 @@
 ;; ---- AArch64, WebAssembly, FFI and JNI ----
 
 ;; Build and run the freestanding AArch64 vision harness on every tier: failures plus skip marks.
-(def- run-a64 ((dir str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
+(def- run-a64 ((dir str) (ssig str) (csig str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((null cl) (tc/skip "vision AArch64 E2E parity: clang not found"))
@@ -1140,7 +1140,7 @@
                             "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                            (input-of "a64-bridge")))
+                            (cp/probe "meta" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
@@ -1829,7 +1829,7 @@
 
 ;; Hosted builds, differential ops, the E2E matrix and the cross-target checks: total (failures + skip marks).
 (def- run-native ((dir str) (pk (list (pair str str))) (full bool)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
+  (let* ((gap (tc/audit-gap))
          (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
          (gcc-raw (sh/sys-which "gcc"))
          (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1)
@@ -1844,7 +1844,7 @@
            (cond
              ((fx> (tc/fails-of r-ao) 0) 1)
              ((fx= (len rt-obj) 0) (run-native-no-alien-obj dir pk r-ao))
-             (t (let* ((b-cl (build-hosted cl "-O2" nil is-linux rt-obj dir "clang"))
+             (t (let* ((b-cl (build-hosted cl "-O2" nil (null gap) rt-obj dir "clang"))
                        (b-ub (build-hosted cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined"
                            "-fsanitize-trap=undefined") nil rt-obj dir "ubsan"))
                        (b-gc (if (null gcc-opt) (cons nil "") (build-hosted gcc-opt "-O2" nil nil rt-obj dir "gcc"))))
@@ -1855,9 +1855,8 @@
                            (e-gc (if (null gcc-opt) nil (cdr b-gc)))
                            (fd (run-diff dir (append (list e-cl e-ub) (if (null e-gc) nil (list e-gc)))))
                            (sk-g (if (null gcc-opt) (tc/skip "vision GCC-O2 parity: gcc not found") 0))
-                           (sk-a (if is-linux 0 (tc/skip
-                               "vision zero-alloc hot interval: GNU ld --wrap unavailable on this OS")))
-                           (me (run-e2e-matrix dir pk e-cl e-ub e-gc rt-obj is-linux full cl))
+                           (sk-a (if (null gap) 0 (tc/skip (cat "vision zero-alloc hot interval: " gap))))
+                           (me (run-e2e-matrix dir pk e-cl e-ub e-gc rt-obj (null gap) full cl))
                            (ss (car (cdr me))) (cs (cdr (cdr me))))
                       (if (or (null ss) (null cs))
                         (fx+ 1 (fx+ fd (car me)))

@@ -1,6 +1,7 @@
 ;;; tests/ml_mobile/harness/rt_kernels_core.aln -- Shared Pure-Alien KHV1 bit-exact kernel harness core
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2). Decodes and replays all 24 KHV1 binary record
-;;; tags across hosted x86-64, freestanding AArch64, and Wasm32 via tests/ml_mobile/harness/kernels_bridge.c.
+;;; tags across hosted x86-64, freestanding AArch64, and Wasm32. The header-only operations of ampk_math.h are called
+;;; directly: the "math" probe of mlm_c_probes.aln makes those static inline functions linkable.
 
 (module rt_kernels_core
   (export kh-harness-run)
@@ -9,23 +10,49 @@
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
   (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
   (import rt_fenv_bracket :as fe)
-  (extern-c x-scalar-op "kh_scalar_op" ((op i32) (a u32) (b u32)) -> u32)
-  (extern-c x-dot-f16 "kh_dot_f16" ((w c-ptr) (x c-ptr) (n u32)) -> u32)
-  (extern-c x-sum-op "kh_sum_op" ((op i32) (x c-ptr) (a u32) (n u32)) -> u32)
-  (extern-c x-arsc "kh_arsc" ((x c-ptr) (y c-ptr) (a u32) (b u32) (n u32)) -> void)
-  (extern-c x-rope "kh_rope" ((x c-ptr) (out c-ptr) (c c-ptr) (s c-ptr) (hd u32) (mode u32)) -> void)
-  (extern-c x-silu-row "kh_silu_row" ((x c-ptr) (y c-ptr) (out c-ptr) (n u32)) -> i32)
-  (extern-c x-simd4-quad "kh_simd4_quad" ((x c-ptr) (ev4 c-ptr) (sv4 c-ptr)) -> i32)
-  (extern-c x-store-f16 "kh_store_f16" ((x c-ptr) (dst c-ptr) (n u32)) -> i32)
-  (extern-c x-math-log "ampk_math_e10_log_f32" ((x f32)) -> f32)
-  (extern-c x-math-log10 "ampk_math_e10_log10_f32" ((x f32)) -> f32)
-  (extern-c x-math-sqrt "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
-  (extern-c x-math-exp "ampk_math_e10_exp_f32" ((x f32)) -> f32)
+  ;; Every float crosses as its binary32 word, in entries that the "math" probe adds: an f32 import converts to f64, which
+  ;; quiets a signaling NaN, so a kernel that returned one would pass for a kernel that returned the quiet one. A size_t
+  ;; count is declared u32, the width it has on Wasm32.
+  (extern-c c-f16-to-f32 "hx_f16_to_f32" ((h u32)) -> u32)
+  (extern-c c-f32-to-f16 "hx_f32_to_f16" ((x u32)) -> u32)
+  (extern-c c-fmax "hx_fmax" ((a u32) (b u32)) -> u32)
+  (extern-c c-fmin "hx_fmin" ((a u32) (b u32)) -> u32)
+  (extern-c c-relu "hx_relu" ((x u32)) -> u32)
+  (extern-c c-exp "hx_exp_f32" ((x u32)) -> u32)
+  (extern-c c-silu "hx_silu_f32" ((x u32)) -> u32)
+  (extern-c x-dot-f16 "hx_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u32)) -> u32)
+  (extern-c c-sum "hx_sum_f32" ((x c-ptr) (n u32)) -> u32)
+  (extern-c c-sum-sq "hx_sum_sq_f32" ((x c-ptr) (n u32)) -> u32)
+  (extern-c c-sum-sq-diff "hx_sum_sq_diff_f32" ((x c-ptr) (mean u32) (n u32)) -> u32)
+  (extern-c x-rescale "hx_attn_rescale_f32" ((x c-ptr) (y c-ptr) (a u32) (b u32) (n u32)) -> void)
+  (extern-c x-rope "ampk_rope_head_f32" ((x c-ptr) (out c-ptr) (c c-ptr) (s c-ptr) (hd u32) (mode u32)) -> void)
+  (extern-c x-silu-row "ampk_silu_swiglu_row_f32" ((x c-ptr) (y c-ptr) (out c-ptr) (n u32)) -> i32)
+  (extern-c x-store-f16 "ampk_store_f16_row" ((x c-ptr) (dst c-ptr) (n u32)) -> i32)
+  (extern-c x-simd4-quad "hx_quad" ((x c-ptr) (ev4 c-ptr) (sv4 c-ptr)) -> i32)
+  (extern-c x-math-log "hx_math_e10_log_f32" ((x u32)) -> u32)
+  (extern-c x-math-log10 "hx_math_e10_log10_f32" ((x u32)) -> u32)
+  (extern-c x-math-sqrt "hx_math_e10_sqrt_f32" ((x u32)) -> u32)
+  (extern-c x-math-exp "hx_math_e10_exp_f32" ((x u32)) -> u32)
 
   ;; Guarded input buffers and individually allocated C-facing scratch buffers.
   (struct KhBufs
     (xb int) (yb int) (wb int) (ab int) (aux0 int) (aux1 int) (out-f int)
     (wq3 int) (wh3 int) (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int))
+
+  ;; The scalar operation op on binary32 words. A binary16 word is an integer.
+  (def- x-scalar-op ((op i64) (a i64) (b i64)) -> i64 !ffi
+    (cond
+      ((fx= op 0) (c-f16-to-f32 a))
+      ((fx= op 1) (c-f32-to-f16 a))
+      ((fx= op 2) (c-fmax a b))
+      ((fx= op 3) (c-fmin a b))
+      ((fx= op 5) (c-exp a))
+      ((fx= op 6) (c-silu a))
+      (t (c-relu a))))
+
+  ;; The binary32 word of a sum (op 0), a sum of squares (op 1) or a sum of squared differences from mean word a.
+  (def- x-sum-op ((op i64) (x int) (a i64) (n i64)) -> i64 !ffi
+    (cond ((fx= op 0) (c-sum x n)) ((fx= op 1) (c-sum-sq x n)) (t (c-sum-sq-diff x a n))))
 
   ;; Copy n bytes via ffi-memcpy (guarded against n == 0).
   (def- x-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy d s n) nil) 0)
@@ -257,7 +284,7 @@
                  (nf3 (chk-pair-raw (KhBufs-out-f bs) inpl buf wpos "ROPE" "ROPE_INPL" idx 0 hd nf2)))
             (cons (fx+ pos pay) nf3))))))
 
-  ;; Run SILU/SWIGLU (out-of-place, dst==gate, dst==up, + AArch64/Wasm32 4-wide SIMD checks).
+  ;; Run SILU/SWIGLU (out-of-place, dst==gate, dst==up, + 4-wide SIMD checks).
   (def- run-silu ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (has-up i64) (n i64) (nf i64)) -> (pair i64 i64) !ffi
     (if (or (fx> n 1024) (fx> has-up 1))
       (cons -1 nf)
@@ -312,7 +339,7 @@
           ((not (fx= gs ws)) (report nf "SILU4" idx gs ws))
           (t (chk-simd4-lanes gx j e4 s4 (fx+ k 1) idx nf))))))
 
-  ;; Walk every full quad of x[0..n) through the raw 4-lane SIMD bridge (no-op when the build has no SIMD path),
+  ;; Walk every full quad of x[0..n) through the 4-lane SIMD operations (no-op when the build has no SIMD path),
   ;; stopping at the first failing quad.
   (def- chk-simd4 ((gx int) (j i64) (n i64) (e4 int) (s4 int) (idx i64) (nf i64)) -> i64 !ffi
     (cond
@@ -416,7 +443,7 @@
                       (gy (ffi-ptr-add (KhBufs-yb bs) (fx* (fx- (k-max-f) n) 4)))
                       (_ (x-memcpy gx (ffi-ptr-add buf (fx+ p 8)) xb))
                       (_ (x-memcpy gy (ffi-ptr-add buf (fx+ p (fx+ 8 xb))) xb))
-                      (_ (x-arsc gx gy a b n))
+                      (_ (x-rescale gx gy a b n))
                       (nf1 (chk-u32-raw gx buf (fx+ p (fx+ 8 (fx* xb 2))) "ARSC" idx 0 n nf)))
                  (cons (fx+ p (fx+ 8 (fx* xb 3))) nf1)))))
           ((fx= tag 19) (run-rope buf p nlen bs idx aux n nf))
@@ -435,12 +462,10 @@
            (if (or (not (fx= aux 0)) (not (fx= n 0)) (fx< (fx- nlen p) 8)) (cons -1 nf)
              (let* ((a (ffi-read-u32 buf p))
                     (w (ffi-read-u32 buf (fx+ p 4)))
-                    (af (f32-bits->f64 a))
-                    (gf (cond ((fx= tag 25) (x-math-log af))
-                              ((fx= tag 26) (x-math-log10 af))
-                              ((fx= tag 27) (x-math-sqrt af))
-                              (t (x-math-exp af))))
-                    (g (f64->f32-bits gf))
+                    (g (cond ((fx= tag 25) (x-math-log a))
+                             ((fx= tag 26) (x-math-log10 a))
+                             ((fx= tag 27) (x-math-sqrt a))
+                             (t (x-math-exp a))))
                     (nm (cond ((fx= tag 25) "LOGF") ((fx= tag 26) "LOG10") ((fx= tag 27) "SQRT") (t "EXPF"))))
                (cons (fx+ p 8) (if (fx= g w) nf (report nf nm idx g w))))))
           (t (cons -1 nf))))))

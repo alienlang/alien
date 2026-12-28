@@ -20,6 +20,7 @@
 (import sh :as sh)
 (import str :as s)
 (import mlm_abi_check :as abi)
+(import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 (import mlm_xxh64 :as xh)
 (import runtime.suite_fixtures)
@@ -27,8 +28,7 @@
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))
-        (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
+  (list (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
@@ -40,7 +40,6 @@
         (cons "rt-st" (list "tests/ml_mobile/runtime/rt_runtime_state.aln"))
         (cons "rt-hot" (list "tests/ml_mobile/runtime/rt_hot_alloc.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
-        (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_runtime_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
@@ -64,7 +63,7 @@
 
 ;; Build all host variants and compare their outputs on the validated fixture set.
 (def- run-runtime-checks ((dir str) (nv i64) (full bool)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
+  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux")) (gap (tc/audit-gap))
          (llama-p (cat dir "/synth_llama.ampk")) (llama2-p (cat dir "/synth_llama_l2.ampk"))
          (q8kv-p (cat dir "/synth_q8kv.ampk")) (kq0-p (cat dir "/synth_kquant_l0.ampk"))
          (kq3-p (cat dir "/synth_kquant_l3.ampk")) (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
@@ -79,18 +78,18 @@
          (gcc-opt (sh/sys-which "gcc"))
          (cl (if (null cl-opt) "" cl-opt))
          (b (build-runtime-bins (input-of "open-native") (input-of "metal-native") (input-of "rt-al")
-                                (input-of "rt-st") (input-of "rt-hot") (input-of "harness") (input-of "pool-cb")
-                                (input-of "interpose") (input-of "counters") cl gcc-opt tgt is-linux dir)))
+                                (input-of "rt-st") (input-of "rt-hot") (input-of "pool-cb")
+                                (input-of "interpose") (input-of "counters") cl gcc-opt tgt (null gap) dir)))
     (if (or (equal cl "")
             (and (not (equal tgt ""))
                  (or (not (car (rtbins-main b))) (not (car (rtbins-main-ub b))) (not (car (rtbins-state b)))
-                     (not (car (rtbins-state-ub b))) (and is-linux (not (car (rtbins-hot b)))))))
+                     (not (car (rtbins-state-ub b))) (and (null gap) (not (car (rtbins-hot b)))))))
       1
       (let* ((abin (cdr (rtbins-main b))) (aubin (cdr (rtbins-main-ub b)))
              (gbin (if (car (rtbins-gcc b)) (cdr (rtbins-gcc b)) ""))
              (sbin (cdr (rtbins-state b))) (subin (cdr (rtbins-state-ub b))) (hbin (cdr (rtbins-hot b)))
              (has-al (not (equal abin "")))
-             (has-hot (and is-linux (not (equal hbin ""))))
+             (has-hot (and (null gap) (not (equal hbin "")))) (has-seal (and is-linux has-al))
              (fw2 (run-rt-ffi-checks (input-of "rt-mod") (input-of "rt-e2e") (input-of "rt-unit")
                                      (input-of "rt-guard") (input-of "rt-shared") (input-of "interpose") (input-of "counters")
                                      (inputs-of "guard-fixtures") cl dir nv
@@ -106,11 +105,12 @@
                  "--admission" llama-p)) (cons t "")))
              (r-hot (if has-hot (run-expect-marker "hot-alloc" "[PASS] hot-interval zero-alloc:" (list hbin
                  "--hot-alloc" llama-p)) (cons t "")))
-             (r-sealed (if has-hot (run-sealed-fd (input-of "rt-e2e") cl tgt dir llama-p) (cons t "")))
+             (r-sealed (if has-seal (run-sealed-fd (input-of "rt-e2e") cl tgt dir llama-p) (cons t "")))
              (f-hot-skip (cond
                            (has-hot 0)
                            ((not is-linux) (tc/skip
                                "hot-interval zero-alloc and sealed fd: GNU ld --wrap not available on this OS"))
+                           (has-seal (tc/skip (cat "hot-interval zero-alloc: " (or gap "no harness"))))
                            (t (tc/skip
                                "hot-interval zero-alloc and sealed fd: unsupported host target for Alien native object link"))))
              (f-al-skip (if has-al 0 (tc/skip
@@ -161,7 +161,7 @@
                         g5-refs))
                     (cons 0 (cons "" ""))))
              (fa64 (if has-al
-                     (run-a64-e2e (input-of "a64-aln") (input-of "a64-bridge") (input-of "mem")
+                     (run-a64-e2e (input-of "a64-aln") (input-of "mem")
                                   (input-of "io") (input-of "open-native") (input-of "metal-native")
                                   llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
                                   sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
@@ -199,4 +199,10 @@
 
 ;; Refuse to run with a harness literal that differs from the headers.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ;; For tests/tooling/run_sanitizers_test.aln, which links the pool audit itself.
+      ((and (fx= (len args) 2) (equal (car args) "--emit-pool-probe"))
+       (print (cat "[PASS] wrote " (cp/probe "pool" (cadr args)))) 0)
+      ((abi/layouts-ok-p "") (run-cli))
+      (t 1))))

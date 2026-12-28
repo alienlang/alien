@@ -1,13 +1,13 @@
-;;; Shared KHV1 and dispatch vtable selection. Alien calls the integer-returning and void kernels
-;;; through their tier slots with the target's size_t width. Native UBSan builds take the typed C
-;;; calls for the quantizers and layout dots, so the sanitizer checks each implementation, and C
-;;; always keeps the binary32 returns,
-;;; because widening a float through the Alien FFI would quiet a signaling NaN. On dual-module
-;;; Wasm32 the host appends the C module's functions to this module's table and reports the base
-;;; index through hx_fn_base; natively that base is zero and a slot already holds an address.
+;;; Shared KHV1 and dispatch vtable selection. Alien calls every kernel through its tier slot, with the target's size_t
+;;; width. Native UBSan builds go through the "typed" probe of mlm_c_probes.aln instead, so the sanitizer checks the type of
+;;; the implementation behind each slot and not just its declaration. A binary32 result returns as its word, so that a
+;;; signaling NaN stays one: natively through rt_f32_abi.aln, on Wasm32 through that probe. On dual-module Wasm32 the host appends the C module's
+;;; functions to this module's table and reports the base index through hx_fn_base; natively that base is zero and a slot
+;;; already holds an address.
 (module rt_tier_calls
   (export x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-q8-4r x-dot-q8-l2-rg x-dot-qk-mt x-dot-qk-4r)
-  (extern-c ptr-width "hx_ptr_width" () -> i32)
+  (import rt_f32_abi :as f32)
+  (extern-c ptr-width "hx_ptr_width" () -> i64)
   (extern-c fn-base "hx_fn_base" () -> u32)
   (extern-c typed-calls "hx_typed_calls" () -> i32)
   (extern-c invoke-quant "hx_quant" ((fn c-ptr) (x c-ptr) (k u32) (out c-ptr)) -> i32)
@@ -21,9 +21,6 @@
   ;; offset, width and function type on both ABIs.
   (def- slot-at ((w i64) (tr int) (idx i64)) -> int !ffi
     (if (fx= w 4) (ffi-read-u32 tr (fx* idx 4)) (ffi-read-ptr tr (fx* idx 8))))
-
-  ;; Absolute slot including name at 0, for the C entries that take the raw slot value.
-  (def- slot ((tr int) (idx i64)) -> int !ffi (slot-at (ptr-width) tr idx))
 
   ;; The pointer width and a callable slot: a Wasm32 slot names the C module's table, so it moves
   ;; by the base the host appended that table at. A null slot stays null; Alien records the FFI error and the host reports it.
@@ -39,15 +36,25 @@
         ((fx= (typed-calls) 1) (invoke-quant (cdr c) x k out))
         (t (call-c-fn (c-fn (c-ptr u64 c-ptr) -> u64) (cdr c) x k out)))))
 
-  ;; Dispatch order: f32, Q8_0, Q4_0, Q4_K, Q6_K. Preserve NaN payloads as words.
+  ;; Whether C has to call a slot that returns a float: in a UBSan build, and on Wasm32, where Alien would convert the float.
+  (def- c-calls ((w i64)) -> bool !ffi (or (fx= w 4) (fx= (typed-calls) 1)))
+
+  ;; Dispatch order: f32, Q8_0, Q4_0, Q4_K, Q6_K. The result is its binary32 word.
   (def x-dot1 ((tr int) (op i64) (a int) (b int) (n i64)) -> i64 !ffi
-    (if (fx= op 0) (invoke-f32 (slot tr 21) a b n)
-      (invoke-qa (slot tr (cond ((fx= op 1) 3) ((fx= op 2) 5) ((fx= op 3) 13) ((fx= op 4) 16)
-                                (t (error "invalid dot op")))) a b n)))
+    (let* ((w (ptr-width))
+           (f (slot-at w tr (cond ((fx= op 0) 21) ((fx= op 1) 3) ((fx= op 2) 5) ((fx= op 3) 13) ((fx= op 4) 16)
+                                  (t (error "invalid dot op"))))))
+      (cond
+        ((not (c-calls w)) (f32/word (call-c-fn (c-fn (c-ptr c-ptr u64) -> f64) f a b n)))
+        ((fx= op 0) (invoke-f32 f a b n))
+        (t (invoke-qa f a b n)))))
 
   ;; K-quant split header/layout-3 dots.
   (def x-dot-l3 ((tr int) (q6 i64) (q int) (h int) (a int) (nb i64)) -> i64 !ffi
-    (invoke-l3 (slot tr (if (fx= q6 0) 14 17)) q h a nb))
+    (let* ((w (ptr-width)) (f (slot-at w tr (if (fx= q6 0) 14 17))))
+      (if (c-calls w)
+        (invoke-l3 f q h a nb)
+        (f32/word (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> f64) f q h a nb)))))
 
   ;; Single-token layout-1 dots.
   (def x-dot-l1 ((tr int) (q4 i64) (q int) (s int) (a int) (nb i64) (out int)) -> i64 !ffi

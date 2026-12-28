@@ -1,30 +1,41 @@
 ;;; tests/ml_mobile/harness/rt_w7_harness.aln -- Pure-Alien Wave 7 native differential, hostile-fenv, and
 ;;; benchmark harness for Alien-native Q8_0 kernels (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12).
-;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv.c, and minimal w7_bridge.c across
+;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv.c, and fenv_hostile.aln across
 ;;; hosted x86-64 (clang/gcc) and freestanding zero-libc AArch64 (qemu-aarch64).
 
 (import rt_io :only (x-guarded x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))
-(extern-c x-lib-ctrl "w7b_lib_ctrl" ((op i32)) -> i32)
+(import rt_f32_abi :as f32)
+;; Alien reserves alien_lib_init and alien_lib_shutdown in every object it emits, so the link names the library's own
+;; entries w7_lib_init and w7_lib_shutdown (--defsym).
+(extern-c x-init "w7_lib_init" () -> i32)
+(extern-c x-shut "w7_lib_shutdown" () -> i32)
 (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 (extern-c x-max-nb-i32 "alien_q8_0_max_nb_i32" () -> i64)
 (extern-c x-gemv-c "alien_q8_0_gemv" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (out c-ptr)) -> i64)
 (extern-c x-gemv-nc "alien_q8_0_gemv_nocopy" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (out c-ptr)) -> i64)
 (extern-c x-bench-res-d "alien_q8_0_bench_resident"
           ((w c-ptr) (a c-ptr) (m i64) (nb i64) (iters i64) (mode i64)) -> f64)
-(extern-c x-dot1 "w7b_dot_one" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (nb i64)) -> u32)
+;; Each f64 result stands for a C float (rt_f32_abi.aln), because hostile runs call these outside the FENV bracket.
+(extern-c c-dot-row "alien_q8_0_dot_row" ((w c-ptr) (a c-ptr) (nb i64)) -> f64)
+(extern-c c-dot-nocopy "alien_q8_0_dot_row_nocopy" ((w c-ptr) (a c-ptr) (nb i64)) -> f64)
+(extern-c c-dot-i32 "alien_q8_0_dot_row_i32" ((w c-ptr) (a c-ptr) (nb i64)) -> f64)
+(extern-c c-noop "alien_q8_0_noop" ((x i64)) -> i64)
+(extern-c c-copy-only "alien_q8_0_copy_only" ((w c-ptr) (a c-ptr) (nb i64)) -> i64)
+(extern-c c-bench-gemv "alien_q8_0_bench_gemv_resident"
+          ((w c-ptr) (a c-ptr) (m i64) (nb i64) (iters i64) (out c-ptr)) -> i64)
 (import rt_fenv_bracket :as fe)
-(extern-c x-bench-loop "w7b_bench_loop" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (m u64) (nb u64)
-                                         (iters u64) (out-f c-ptr) (out-s8 c-ptr)) -> u64)
 
-;; Initialize the linked Wave 7 library. Alien reserves alien_lib_init in every object it emits,
-;; so the C bridge names the library lifecycle for this harness.
-(def- x-init () -> i64 !ffi (x-lib-ctrl 0))
-;; Shut down the linked Wave 7 Alien --lib kernel library.
-(def- x-shut () -> i64 !ffi (x-lib-ctrl 1))
 ;; Return C string pointer for ampk_tier.name (LP64 offset 0, pinned in mlm_abi_pins.aln).
 (def- x-tier-name ((tr int)) -> int !ffi (if (= tr 0) 0 (ffi-read-ptr tr 0)))
 ;; Return 1 when ampk_tier.dot_q8_0 (LP64 offset 24, pinned in mlm_abi_pins.aln) is non-NULL.
 (def- x-tier-has-dot ((tr int)) -> i64 !ffi (if (and (not (= tr 0)) (not (= (ffi-read-ptr tr 24) 0))) 1 0))
+;; One dot product as its binary32 word: the tier's dot_q8_0 (kind 0), or the library's copying (1), zero-copy (2) or i32
+;; vector (3) entry.
+(def- x-dot1 ((kind i64) (tr int) (w int) (a int) (nb i64)) -> i64 !ffi
+  (f32/word (cond ((fx= kind 0) (call-c-fn (c-fn (c-ptr c-ptr u64) -> f64) (ffi-read-ptr tr 24) w a nb))
+                  ((fx= kind 1) (c-dot-row w a nb))
+                  ((fx= kind 2) (c-dot-nocopy w a nb))
+                  (t (c-dot-i32 w a nb)))))
 ;; Copy n bytes via ffi-memcpy (no-op when n <= 0).
 (def- x-copy ((dst int) (src int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy dst src n) nil) 0)
 ;; Dispatch copy (kind=0) or nocopy (kind=1) Alien Q8_0 GEMV entrypoint.
@@ -372,11 +383,56 @@
       (run-hostile-modes (cdr modes) raw nbytes tr w-buf a-buf out-c out-a out-nc want-row bench-want
                          (fx+ fails (PackSt-fails st)) (fx+ checks (PackSt-checks st))))))
 
-;; Print one [BENCH] telemetry line matching w7_harness format.
-(def- print-bench ((tag str) (dt int) (iters i64) (emulated bool)) -> i64 !io
+;; The f64 sum of iters dot products of kind (x-dot1) over the m rows of w in turn. A binary32 result is exact in f64.
+(def- dot-sum ((kind i64) (tr int) (w int) (a int) (m i64) (nb i64) (r i64) (left i64) (acc f64)) -> f64 !ffi
+  (if (fx= left 0)
+    acc
+    (dot-sum kind tr w a m nb (if (fx= (fx+ r 1) m) 0 (fx+ r 1)) (fx- left 1)
+             (f64+ acc (f32-bits->f64 (x-dot1 kind tr (ffi-ptr-add w (fx* r (fx* nb 34))) a nb))))))
+
+;; iters calls of the empty library function, or of the one that only copies row r of w.
+(def- noop-loop ((i i64) (iters i64)) -> i64 !ffi (if (fx= i iters) 0 (progn (c-noop i) (noop-loop (fx+ i 1) iters))))
+(def- copy-loop ((w int) (a int) (m i64) (nb i64) (i i64) (iters i64)) -> i64 !ffi
+  (if (fx= i iters) 0
+    (progn (c-copy-only (ffi-ptr-add w (fx* (fxmod i m) (fx* nb 34))) a nb) (copy-loop w a m nb (fx+ i 1) iters))))
+
+;; The tier's dot product of rows r..m of w, each stored in out.
+(def- tier-rows ((tr int) (w int) (a int) (r i64) (m i64) (nb i64) (out int)) -> i64 !ffi
+  (if (fx= r m) 0
+    (progn (ffi-write-i32 out (fx* r 4) (x-dot1 0 tr (ffi-ptr-add w (fx* r (fx* nb 34))) a nb))
+           (tier-rows tr w a (fx+ r 1) m nb out))))
+
+;; iters matrix-vector products: the tier's (kind 7), or the library's copying (9) or zero-copy (10) entry. Returns every
+;; library status or-ed together.
+(def- gemv-loop ((kind i64) (tr int) (w int) (a int) (m i64) (nb i64) (left i64) (out int) (rc i64)) -> i64 !ffi
+  (if (fx= left 0)
+    rc
+    (gemv-loop kind tr w a m nb (fx- left 1) out
+               (fxor rc (if (fx= kind 7) (tier-rows tr w a 0 m nb out) (x-gemv (fx- kind 9) w a m nb out))))))
+
+;; Time iters runs of one benchmark, by number, and return the nanoseconds. out8 receives the bits of the f64
+;; sum for 2..6 and the status otherwise. These loops are Alien, so each call from here also crosses the Alien-to-C boundary and
+;; call_crossing_noop is that crossing plus the library's own entry. The C loops of earlier results did not have that cost.
+(def- x-bench-loop ((kind i64) (tr int) (w int) (a int) (m i64) (nb i64) (iters i64) (out int) (out8 int)) -> i64 (!io !ffi)
+  (let* ((t0 (sys-time-ns))
+         (res (cond
+                ((fx= kind 0) (noop-loop 0 iters))
+                ((fx= kind 1) (copy-loop w a m nb 0 iters))
+                ((fx= kind 2) (f64->bits (dot-sum 0 tr w a m nb 0 iters 0.0)))
+                ((or (fx= kind 3) (fx= kind 4)) (x-bench-res w a m nb iters (fx- kind 3)))
+                ((or (fx= kind 5) (fx= kind 6)) (f64->bits (dot-sum (fx- kind 4) tr w a m nb 0 iters 0.0)))
+                ((fx= kind 8) (c-bench-gemv w a m nb iters out))
+                (t (gemv-loop kind tr w a m nb iters out 0))))
+         (dt (fx- (sys-time-ns) t0)))
+    (ffi-write-u64 out8 0 (mod res 18446744073709551616))
+    dt))
+
+;; Print one [BENCH] telemetry line. calls says how many Alien-to-C calls the time includes, which tells it from the timings of
+;; the old C loops.
+(def- print-bench ((tag str) (calls str) (dt int) (iters i64) (emulated bool)) -> i64 !io
   (let ((per (if (fx> iters 0) (/ dt iters) 0)))
     (print (bytes-concat (list "[BENCH] " tag "=" (str per) " ns/op (total=" (str dt)
-                               " ns, iters=" (str iters)
+                               " ns, iters=" (str iters) ", alien_to_c_calls=" calls
                                (if emulated ") (emulated under qemu-aarch64)" ")"))))
     0))
 
@@ -411,31 +467,31 @@
                     (_ (x-copy w braw wbytes)) (_ (x-copy a (ffi-ptr-add braw wbytes) abytes))
                     (nl (fx= (fe/arch) 1))
                     (noop-n (if nl 50000 2000000)) (dot-n (if nl 500 10000)) (gemv-n (if nl 10 200))
-                    (_ (print-bench "call_crossing_noop" (x-bench-loop 0 tr w a 64 64 noop-n 0 s8) noop-n emulated))
-                    (_ (print-bench "copy_only_k2048" (x-bench-loop 1 tr w a 64 64 dot-n 0 s8) dot-n emulated))
-                    (_ (print-bench "tier_dot_k2048" (x-bench-loop 2 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (_ (print-bench "call_crossing_noop" "1/op" (x-bench-loop 0 tr w a 64 64 noop-n 0 s8) noop-n emulated))
+                    (_ (print-bench "copy_only_k2048" "1/op" (x-bench-loop 1 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (_ (print-bench "tier_dot_k2048" "1/op" (x-bench-loop 2 tr w a 64 64 dot-n 0 s8) dot-n emulated))
                     (ref-sum (ffi-read-u64 s8 0))
                     (_ (x-bench-loop 2 tr w a 4 64 dot-n 0 s8))
                     (ref-sum-i32 (ffi-read-u64 s8 0))
-                    (_ (print-bench "alien_resident_u8_dot_k2048"
+                    (_ (print-bench "alien_resident_u8_dot_k2048" "1/run"
                                     (x-bench-loop 3 tr w a 64 64 dot-n 0 s8) dot-n emulated))
                     (r-u8 (ffi-read-u64 s8 0))
-                    (_ (print-bench "alien_resident_i32_simd_dot_k2048"
+                    (_ (print-bench "alien_resident_i32_simd_dot_k2048" "1/run"
                                     (x-bench-loop 4 tr w a 4 64 dot-n 0 s8) dot-n emulated))
                     (r-i32 (ffi-read-u64 s8 0))
-                    (_ (print-bench "alien_e2e_copy_dot_k2048" (x-bench-loop 5 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (_ (print-bench "alien_e2e_copy_dot_k2048" "1/op" (x-bench-loop 5 tr w a 64 64 dot-n 0 s8) dot-n emulated))
                     (r-e2e (ffi-read-u64 s8 0))
-                    (_ (print-bench "alien_e2e_nocopy_dot_k2048"
+                    (_ (print-bench "alien_e2e_nocopy_dot_k2048" "1/op"
                                     (x-bench-loop 6 tr w a 64 64 dot-n 0 s8) dot-n emulated))
                     (r-nc (ffi-read-u64 s8 0))
-                    (_ (print-bench "tier_gemv_64x2048" (x-bench-loop 7 tr w a 64 64 gemv-n out-c s8) gemv-n emulated))
-                    (_ (print-bench "alien_resident_gemv_64x2048"
+                    (_ (print-bench "tier_gemv_64x2048" "64/op" (x-bench-loop 7 tr w a 64 64 gemv-n out-c s8) gemv-n emulated))
+                    (_ (print-bench "alien_resident_gemv_64x2048" "1/run"
                                     (x-bench-loop 8 tr w a 64 64 gemv-n out-res s8) gemv-n emulated))
                     (rc-res (ffi-read-u64 s8 0))
-                    (_ (print-bench "alien_e2e_copy_gemv_64x2048"
+                    (_ (print-bench "alien_e2e_copy_gemv_64x2048" "1/op"
                                     (x-bench-loop 9 tr w a 64 64 gemv-n out-a s8) gemv-n emulated))
                     (rc-e2e (ffi-read-u64 s8 0))
-                    (_ (print-bench "alien_e2e_nocopy_gemv_64x2048"
+                    (_ (print-bench "alien_e2e_nocopy_gemv_64x2048" "1/op"
                                     (x-bench-loop 10 tr w a 64 64 gemv-n out-nc s8) gemv-n emulated))
                     (rc-nc (ffi-read-u64 s8 0))
                     (_ (ffi-write-f32 zbuf 0 -1.0)) (_ (ffi-write-f32 zbuf 4 -1.0))

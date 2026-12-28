@@ -70,7 +70,7 @@ tests/ml_mobile/mlm_wt_cases.aln builds,fmt,size
 tests/ml_mobile/harness/wt_abi_bridge.aln builds,fmt,size
 tests/ml_mobile/harness/wt_abi_native.aln builds,fmt,size
 tests/ml_mobile/harness/wt_abi_wasm.aln builds,fmt,size
-tests/ml_mobile/harness/kernels_bridge.c kernels,size
+tests/ml_mobile/mlm_c_probes.aln kernels,builds,runtime,mobile,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_kernels_core.aln kernels,fmt,size
 tests/ml_mobile/harness/rt_tier_calls.aln kernels,builds,fmt,size
 tests/ml_mobile/harness/rt_fenv_bracket.aln kernels,builds,w7_kernels,fmt,size
@@ -78,7 +78,7 @@ tests/ml_mobile/harness/rt_kernels_harness.aln kernels,fmt,size
 tests/ml_mobile/harness/rt_kernels_wasm.aln kernels,fmt,size
 tests/ml_mobile/kernels_pack.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_fenv_test.aln builds,fmt,size
-tests/ml_mobile/harness/dispatch_bridge.c builds,size
+tests/ml_mobile/common/mlm_symbols.aln builds,fmt,size
 tests/ml_mobile/harness/rt_dispatch_core.aln builds,fmt,size
 tests/ml_mobile/harness/rt_dispatch_test.aln builds,fmt,size
 tests/ml_mobile/harness/rt_dispatch_wasm.aln builds,fmt,size
@@ -86,8 +86,9 @@ tests/ml_mobile/harness/rt_guard_common.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_rg.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_test.aln builds,fmt,size
 tests/ml_mobile/harness/fenv_hostile.aln kernels,builds,w7_kernels,fmt,size
-tests/ml_mobile/harness/harness_io.h kernels,builds,format,plan,tokenizer,size
-tests/ml_mobile/harness/mlm_a64_bridge.c runtime,speech,vision,size
+tests/ml_mobile/harness/rt_clock.aln w7_kernels,fmt,size
+tests/ml_mobile/harness/rt_tier_facts.aln kernels,builds,fmt,size
+tests/ml_mobile/harness/rt_f32_abi.aln kernels,builds,runtime,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_a64_common.aln runtime,speech,vision,fmt,size
 tests/ml_mobile/harness/rt_runtime_a64.aln runtime,fmt,size
 tests/ml_mobile/harness/rt_speech_a64.aln speech,fmt,size
@@ -110,7 +111,6 @@ tests/ml_mobile/harness/rt_tok_harness.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_wasm.aln tokenizer,fmt,size
 tests/ml_mobile/test_mobile.aln mobile,fmt,size
 tests/ml_mobile/bench_sampler_test.aln mobile,fmt,size
-tests/ml_mobile/ampk_jni_test.c mobile,size
 tests/ml_mobile/runtime/rt_jni_test.aln mobile,fmt,size
 tests/ml_mobile/mock_jni/jni.h abi,mobile,size
 tests/ml_mobile/test_wasm.aln wasm,fmt,size
@@ -144,7 +144,6 @@ tests/ml_mobile/speech/common.aln runtime,speech,fmt,size
 tests/ml_mobile/speech/cases_a.aln runtime,speech,fmt,size
 tests/ml_mobile/speech/cases_b.aln runtime,speech,fmt,size
 tests/ml_mobile/speech/cases_c.aln runtime,speech,fmt,size
-tests/ml_mobile/runtime/speech_harness.c speech,size
 tests/ml_mobile/runtime/rt_mini_diff.aln speech,vision,fmt,size
 tests/ml_mobile/runtime/rt_speech_diff.aln speech,fmt,size
 tests/ml_mobile/runtime/rt_speech_e2e.aln speech,fmt,size
@@ -174,7 +173,6 @@ tests/ml_mobile/runtime/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_runtime_alien.aln runtime,packer,fmt,size
 tests/ml_mobile/runtime/rt_runtime_state.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_hot_alloc.aln runtime,fmt,size
-tests/ml_mobile/runtime_harness.c runtime,size
 tests/ml_mobile/runtime/rt_pool_callbacks.aln runtime,fmt,size
 tests/ml_mobile/common/mlm_interpose.aln builds,runtime,tokenizer,speech,vision,fmt,size
 # source-checks: tests/ml_mobile/runtime/alloc_interpose.als fmt,size
@@ -184,13 +182,12 @@ tests/ml_mobile/runtime/rt_ip_control.aln runtime,speech,vision,fmt,size
 tests/ml_mobile/harness/rt_format_core.aln format,plan,fmt,size
 tests/ml_mobile/harness/rt_format_harness.aln format,plan,fmt,size
 tests/ml_mobile/harness/rt_format_wasm.aln format,plan,fmt,size
-tests/ml_mobile/harness/harness_wasm.c kernels,builds,format,plan,tokenizer,size
+tests/ml_mobile/harness/rt_wasm_region.aln kernels,builds,format,plan,tokenizer,fmt,size
 tests/ml_mobile/harness/rt_wasm_alloc.aln kernels,builds,format,plan,tokenizer,fmt,size
 tests/ml_mobile/harness/wasm_harness.js kernels,builds,format,plan,tokenizer
 tests/ml_mobile/test_w7_kernels.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_lib_entry.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_compiler_gaps.aln w7_kernels,fmt,size
-tests/ml_mobile/w7_bridge.c w7_kernels,size
 tests/ml_mobile/harness/rt_w7_harness.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_pack.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_audit.aln plan,wasm,w7_kernels,fmt,size

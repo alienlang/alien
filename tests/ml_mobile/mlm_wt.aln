@@ -654,16 +654,13 @@
                       (skip (cat "sanitized differential: " (cdr san)))))
                  (c (if (and ld node)
                       (let* ((src (car wasm-inputs)) (bridge (cat dir "/abi.wasm"))
-                             (mem (tc/wasm-mem-obj (cadr wasm-inputs) dir))
-                             (cmd (list cc "--target=wasm32" "-ffreestanding" "-Oz"
-                                        "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-msimd128" "-mbulk-memory"))
-                             (shim (c-objs cmd (cddr wasm-inputs) (cat dir "/wasm-shim") 0)))
+                             (mem (tc/wasm-mem-objs (cadr wasm-inputs) (nth 2 wasm-inputs) dir)))
                         (checked (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
                                        "--wasm-min-pages" "128" "--lib-dir" "lib" "--lib-dir" (sh/dirname src)
                                        "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--file" src "--out-obj" bridge))
                         (replay cc ld node dir "wasm32" (list "--target=wasm32" "-ffreestanding" "-Oz"
                                                              "-msimd128" "-mbulk-memory") bridge
-                                (append (list mem (math-obj wasm dir) (tc/view-obj wasm dir)) shim)
+                                (append mem (list (math-obj wasm dir) (tc/view-obj wasm dir)))
                                 (list (tc/wt-obj "tok" wasm dir) (tc/wt-obj "whisper" wasm dir))
                                 (list (ref-leaf dir wasm "tok" tok-ref) (ref-leaf dir wasm "whisper" wt-ref)) old ps))
                       (skip "Wasm32 differential: wasm-ld or node not found"))))

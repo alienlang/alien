@@ -16,7 +16,7 @@
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           plan-obj layout-obj build-whisper wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
-          counters-path wasm-mem-obj fenv-obj strip-index first-diff at-list compare-verdicts canary-run
+          counters-path wasm-mem-objs fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
           skip-core-imm)
@@ -199,8 +199,11 @@
   (def fenv-obj ((src str) (tgt str) (dir str)) -> str !exec
     (native/fenv-obj src tgt dir))
 
-  (def wasm-mem-obj ((src str) (dir str)) -> str !exec
-    (native/wasm-mem-obj src dir))
+  (def wasm-mem-objs ((mem str) (region str) (dir str)) -> (list str) !exec
+    (native/wasm-mem-objs mem region dir))
+
+  (def audit-gap () -> (? str) (!io !fs-ro !exec)
+    (native/audit-gap))
 
   (def strip-index ((ls (list str)) (acc (list str))) -> (list str)
     (harness/strip-index ls acc))

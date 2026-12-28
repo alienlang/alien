@@ -1,11 +1,12 @@
 ;;; tests/ml_mobile/harness/rt_runtime_a64.aln -- Pure-Alien freestanding AArch64 whole-model E2E bit-exact
-;;; parity driver (linked with the freestanding startup + mlm_a64_bridge.c under qemu-aarch64). Verifies tier
+;;; parity driver (linked with the freestanding startup + the "meta" probe of mlm_c_probes.aln, under qemu-aarch64). Verifies tier
 ;;; layout-1 Q4_0/Q8_0, F16 4x3 GEMM, and expdiff_row_f32 inside ampk_fenv_enter/ampk_fenv_leave
 ;;; brackets (hostile-FPCR test runs with zero FP ops outside the bracket), then runs prefill(68) +
 ;;; 3 decodes + reset(0) + 68*append.
 
 (import ml.bin_codec :as bc)
 (import rt_a64_common :as a)
+(import rt_f32_abi :as f32)
 
 ;; Direct AMPK runtime & fenv C API declarations (ext/ml_mobile/include/ampk_fenv.h, ampk_kernels.h, ampk_rt_internal.h).
 (extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
@@ -32,6 +33,8 @@
 (extern-c x-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c x-free "free" ((p c-ptr)) -> void)
 (extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c x-memset "memset" ((dst c-ptr) (v u64) (n u64)) -> c-ptr)
+(extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 
 ;; Key k as a uint32_t argument with garbage in the upper register half.
 (def- dirty ((k i64)) -> int (+ k 16045690981097406464))
@@ -50,6 +53,15 @@
 (def- reuse-ok ((n i64)) -> bool !ffi
   (or (fx= n 0) (let ((p (x-calloc 1 8))) (x-free p) (and (not (= p 0)) (reuse-ok (fx- n 1))))))
 
+;; True iff memset writes only the low byte of its int over exactly n bytes and returns dst, and memcmp compares unsigned
+;; bytes, stops after n and yields a negative, zero or positive int. b is 64 writable bytes.
+(def- mem-self-check ((b int)) -> bool !ffi
+  (let* ((c (ffi-ptr-add b 32)) (r (x-memset b (dirty 385) 9)) (_ (x-memset c 129 9))
+         (ok (and (= r b) (= (ffi-read-u64 b 0) 9331882296111890817) (= (ffi-read-u64 b 8) 129) (fx= (x-memcmp b c 32) 0)
+                  (progn (ffi-write-u8 b 3 127) (fx< (x-memcmp b c 9) 0)) (fx> (x-memcmp c b 9) 0) (fx= (x-memcmp b c 3) 0))))
+    (x-memset b 0 64)
+    (and ok (= (ffi-read-u64 b 0) 0) (= (ffi-read-u64 c 8) 0))))
+
 ;; Thread-local values are kept per key and refused out of range, all 16 keys can be created, calloc blocks are
 ;; distinct, zeroed, reusable and reject an overflowing size, and only a whole live mapping can be unmapped.
 (def- nolibc-self-check () -> bool !ffi
@@ -62,14 +74,14 @@
                   (fx= (x-key-set (dirty 16) b) 22) (= (x-key-get (dirty 16)) 0) (fx= (exhaust-keys k k2) 15)
                   (fx= (x-getattr 1 b) 38) (fx= (x-getstack b b 0) 22) (fx= (x-getstack b b k) 38)
                   (progn (ffi-write-u64 b 0 1) (and (fx= (x-join 1 b) 0) (= (ffi-read-u64 b 0) 0) (fx= (x-join 1 0) 0)))
-                  (= (x-calloc 4294967297 4294967296) 0) (reuse-ok 300) (fx= (x-munmap 1 4096) -1)
+                  (= (x-calloc 4294967297 4294967296) 0) (mem-self-check b) (reuse-ok 300) (fx= (x-munmap 1 4096) -1)
                   (fx= (x-munmap (ffi-ptr-add b 1048576) 64) -1) (fx= (x-munmap b 65) -1) (= (ffi-read-ptr b 0) 0))))
     (x-free b) (x-free k)
     ok))
 
-;; Two extern C forwarders from tests/ml_mobile/harness/mlm_a64_bridge.c.
-(extern-c x-dot-f16 "a64_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> u32)
-(extern-c x-expdiff "a64_expdiff_f32" ((a u32) (b u32)) -> u32)
+;; Static inline functions of ampk_math.h, linkable through the "meta" probe. Each f64 stands for a C float (rt_f32_abi.aln).
+(extern-c c-dot-f16 "ampk_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> f64)
+(extern-c c-expdiff "ampk_expdiff_f32" ((a f64) (b f64)) -> f64)
 
 ;; Convert IEEE binary32 bit pattern to IEEE binary16 bits (bit-exact RNE via lib/ml/bin_codec.aln).
 (def- f32->f16-bits ((bits i64)) -> i64
@@ -179,7 +191,7 @@
     ((fx>= tk 3) (chk-f16-cells sv wf16 x o8 n (fx+ r 1) 0))
     (t (progn
          (x-fenv-enter sv)
-         (let ((wb (x-dot-f16 (ffi-ptr-add wf16 (fx* (fx* r n) 2)) (ffi-ptr-add x (fx* tk 512)) n)))
+         (let ((wb (f32/word (c-dot-f16 (ffi-ptr-add wf16 (fx* (fx* r n) 2)) (ffi-ptr-add x (fx* tk 512)) n))))
            (x-fenv-leave sv)
            (if (fx= (ffi-read-u32 o8 (fx* (fx+ (fx* r 3) tk) 4)) wb)
              (chk-f16-cells sv wf16 x o8 n r (fx+ tk 1))
@@ -212,7 +224,7 @@
                 (t (let ((u (ffi-read-u32 x (fx* j 4)))) (if (f32-bits-lt-2 u) u (f32-1-5)))))))
       (ffi-write-i32 sc (fx* j 4) xb)
       (x-fenv-enter sv)
-      (let ((eb (x-expdiff xb (f32-2))))
+      (let ((eb (f32/word (c-expdiff (f32/arg xb) (f32/arg (f32-2))))))
         (x-fenv-leave sv)
         (ffi-write-i32 scr (fx* j 4) eb)
         (init-expdiff sv x sc scr (fx+ j 1))))))

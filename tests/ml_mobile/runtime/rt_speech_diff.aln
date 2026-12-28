@@ -1,6 +1,5 @@
 ;;; tests/ml_mobile/runtime/rt_speech_diff.aln -- Pure-Alien Wave 5 speech single-op differential tester.
-;;; Replaces hosted diff-ops in tests/ml_mobile/runtime/speech_harness.c, executing all 14 op families
-;;; through the white-box mini_env bridge against ref_speech.aln vectors.
+;;; Executes all 14 op families through the white-box mini_env bridge against ref_speech.aln vectors.
 
 (module rt_speech_diff
   (import rt_ffi_common :as fc)
@@ -9,7 +8,9 @@
 
   (extern-c c-exec-audio "ampk_exec_audio_encode" ((m c-ptr)) -> i32)
   (extern-c c-exec-vad "ampk_exec_vad_step" ((m c-ptr)) -> i32)
-  (extern-c c-sp-cross-attn "ampk_wb_sp_cross_attn" ((m c-ptr) (views c-ptr) (sc u32) (nq u32)) -> i32)
+  ;; scale is a C float. It is declared f64 because an f32 argument is converted from f64, which quiets a signaling NaN.
+  ;; Both native ABIs pass a float in the low half of the register that an f64 fills, so the word in its low half arrives as is.
+  (extern-c c-cross-attn "ampk_exec_cross_attn" ((m c-ptr) (views c-ptr) (layer u32) (scale f64) (nq u32)) -> i32)
   (extern-c c-exec-logit-rules "ampk_exec_logit_rules" ((m c-ptr) (hlen u32)) -> i32)
   (extern-c c-grammar-state "ampk_whisper_grammar_state"
             ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
@@ -534,7 +535,7 @@
                                        (and (md/check-rc "CROSS_KV without ENCODER_KV"
                                                          (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 8)
                                             (md/check-rc "CROSS_ATTN without ENCODER_KV"
-                                                         (c-sp-cross-attn (md/mini-model e) vs sc-u nq) 8)
+                                                         (c-cross-attn (md/mini-model e) vs 0 (bits->f64 sc-u) nq) 8)
                                             (not (fx= (md/mini-set-role e (role-ekv) pekv0 (fx* 2 ekv-sz)) 0))
                                             (md/check-rc "CROSS_KV" (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 0)
                                             (md/check-u8-exact "CROSS_KV" pekv wkv ekv-sz)
@@ -542,7 +543,7 @@
                                             (not (fx= (md/mini-set-role e (role-ekv) pekv ekv-sz) 0))
                                             (md/mini-view-pair e vs v2 v3)
                                             (md/check-rc "CROSS_ATTN"
-                                                         (c-sp-cross-attn (md/mini-model e) vs sc-u nq) 0)
+                                                         (c-cross-attn (md/mini-model e) vs 0 (bits->f64 sc-u) nq) 0)
                                             (md/check-u32-bits "CROSS_ATTN" po wo qn))))))))
                 (fc/xfree wkv)
                 (fc/xfree wo)

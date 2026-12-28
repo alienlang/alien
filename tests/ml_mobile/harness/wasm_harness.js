@@ -45,10 +45,10 @@ if (at) {
   for (let i = 0; i < ct.length; i++) if (ct.get(i)) at.set(fnBase + i, ct.get(i));
 }
 a.alien_lib_init();
-if (typeof c.hx_stack_low !== 'function') fail('harness: missing hx_stack_low export');
+if (!(c.__stack_low instanceof WebAssembly.Global)) fail('harness: missing __stack_low export');
 if (typeof a.alien_wasm_alloc !== 'function') fail('harness: missing alien_wasm_alloc export');
 const buf = c.hx_wasm_buffer() >>> 0, argPtr = c.hx_wasm_arg_buffer() >>> 0;
-const stack = c.hx_stack_low() >>> 0, scratch = c.hx_scratch_base() >>> 0, cap = c.hx_scratch_cap() >>> 0;
+const stack = c.__stack_low.value >>> 0, scratch = c.hx_scratch_base() >>> 0, cap = c.hx_scratch_cap() >>> 0;
 const low = Math.min(buf, argPtr, stack, scratch), end = Math.ceil((scratch + cap) / 65536) * 65536;
 // Pin through the last C page. The second allocation must immediately follow the probe and its header.
 const probe = 4194304, base = a.alien_wasm_alloc(probe) >>> 0, next = base + probe + 16;
@@ -58,7 +58,16 @@ if (low < 67108864 || stack >= scratch || !cap || !base || next > 67108864 || en
 }
 if ((a.alien_wasm_alloc(end - next) >>> 0) !== next) fail(`harness: failed to pin C region [${low}, ${end})`);
 if (typeof a.alien_wasm_free === 'function') a.alien_wasm_free(base, probe);
-const data = input === '-' ? null : fs.readFileSync(input);
+// IN "@symbols" stands for a "NAME ADDRESS" line per exported data symbol and per exported function in the table.
+function symbols() {
+  const lines = [];
+  for (const [name, x] of Object.entries(c)) {
+    if (x instanceof WebAssembly.Global) lines.push(name + ' ' + (x.value >>> 0));
+    if (typeof x === 'function') for (let i = 0; i < ct.length; i++) if (ct.get(i) === x) lines.push(name + ' ' + i);
+  }
+  return Buffer.from(lines.join('\n'));
+}
+const data = input === '-' ? null : input === '@symbols' ? symbols() : fs.readFileSync(input);
 if (data && data.length > c.hx_wasm_capacity()) fail('input file is larger than the wasm buffer', 2);
 if (data) new Uint8Array(memory.buffer, buf, data.length).set(data);
 new Uint8Array(memory.buffer, argPtr, arg.length).set(arg);

@@ -1,21 +1,13 @@
 ;;; tests/ml_mobile/harness/rt_dispatch_core.aln -- Shared Pure-Alien CPU dispatch and active-tier
 ;;; bit-exact parity core (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.1 and 10.2).
-;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32 (SIMD128 / Relaxed-SIMD)
-;;; through the minimal C11 bridge tests/ml_mobile/harness/dispatch_bridge.c.
+;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32 (SIMD128 / Relaxed-SIMD). Each entry point
+;;; supplies what its C ABI does differently: ampk_cpu_features by value, and the address of every kernel by name.
 
 (module rt_dispatch_core
   (export run-dispatch-test)
   (import rt_out :only (x-puts))
 
-  (extern-c x-scalar-tier "dt_scalar_tier" () -> c-ptr)
-  (extern-c x-feats "dt_detect_feats" () -> i32)
-  (extern-c x-sel-det "dt_select_detected" () -> c-ptr)
-  (extern-c x-sel-frc "dt_select_forced" ((mask i32)) -> c-ptr)
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
-  (extern-c x-supported "dt_tier_supported" ((t c-ptr) (mask i32)) -> i32)
-  (extern-c x-sym-count "dt_sym_count" () -> i32)
-  (extern-c x-sym-name "dt_sym_name" ((i i32)) -> c-ptr)
-  (extern-c x-sym-addr "dt_sym_addr" ((i i32)) -> u64)
   (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-q8-4r x-dot-q8-l2-rg x-dot-qk-mt x-dot-qk-4r))
 
   ;; Read pointer slot idx from base ptr p. psz is sizeof(void *), 4 on Wasm32 and 8 on LP64; each entry point
@@ -30,8 +22,8 @@
   (def- x-set-ptr ((psz i64) (ap int) (idx i64) (p int)) -> i64 !ffi
     (if (fx= psz 4) (ffi-write-i32 ap (fx* idx 4) p) (ffi-write-ptr ap (fx* idx 8) p)) 0)
 
-  ;; Return independent canonical address of ampk_tier_scalar (not via ampk_find_tier; ABI pinned in mlm_abi_pins.aln).
-  (def- x-scalar () -> int !ffi (x-scalar-tier))
+  ;; The scalar tier, the reference for every other one. chk-tier-tables runs first and pins its table.
+  (def- x-scalar () -> int !ffi (x-find-tier "scalar"))
 
   ;; Return C name pointer of tier t (slot 0 of ampk_tier).
   (def- x-tname ((psz i64) (tr int)) -> int !ffi (read-ptr-at psz tr 0))
@@ -609,15 +601,15 @@
         (t nil))))
 
   ;; Count supported-matrix rows whose raw native probe differs from the expectation (a missing tier counts).
-  (def- chk-supported-rows ((rows (list SuppRow)) (bad i64)) -> i64 !ffi
+  (def- chk-supported-rows ((supported (fn (int i64) i64 !ffi)) (rows (list SuppRow)) (bad i64)) -> i64 !ffi
     (if (null rows) bad
       (let* ((r (car rows)) (nm (SuppRow-tier r))
              (tr (if (equal nm "") 0 (x-find-tier nm)))
-             (ok (and (or (equal nm "") (not (= tr 0))) (fx= (x-supported tr (SuppRow-mask r)) (SuppRow-want r)))))
-        (if ok (chk-supported-rows (cdr rows) bad)
+             (ok (and (or (equal nm "") (not (= tr 0))) (fx= (funcall supported tr (SuppRow-mask r)) (SuppRow-want r)))))
+        (if ok (chk-supported-rows supported (cdr rows) bad)
           (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: supported matrix row tier=" (if (equal nm "") "NULL" nm)
                                              " mask=" (str (SuppRow-mask r)) " want=" (str (SuppRow-want r)) "\n")))
-                 (chk-supported-rows (cdr rows) (fx+ bad 1)))))))
+                 (chk-supported-rows supported (cdr rows) (fx+ bad 1)))))))
 
   ;; ampk_tier slot names (field order) used to build expected kernel symbol names.
   (def- slot-bases () -> (vec str)
@@ -644,32 +636,45 @@
     (cond ((equal c "s") "scalar") ((equal c "n") "neon") ((equal c "d") "dotprod") ((equal c "i") "i8mm")
           ((equal c "w") "wasm") ((equal c "r") "wasm_relaxed") (t "")))
 
-  ;; Name -> address map of every kernel symbol the bridge reports for this build.
-  (def- sym-map ((i i64) (n i64) (m (map str int))) -> (map str int) !ffi
-    (if (fx>= i n) m
-      (let ((nm (ffi-read-cstr (x-sym-name i) 128)))
-        (sym-map (fx+ i 1) n (if (null nm) m (put m nm (x-sym-addr i)))))))
+  ;; The decimal number that starts at byte i of s.
+  (def- dec-at ((s str) (i i64) (acc int)) -> int
+    (let ((d (if (fx< i (len s)) (fx- (byte s i) 48) -1)))
+      (if (or (fx< d 0) (fx> d 9)) acc (dec-at s (fx+ i 1) (+ (* acc 10) d)))))
 
-  ;; Count slots of tier tr whose raw slot address differs from its expected symbol's address (NULL when "-").
-  (def- chk-tier-slots ((psz i64) (tname str) (tr int) (codes str) (syms (map str int)) (k i64) (bad i64)) -> i64 !ffi
+  ;; Name -> address map of the "NAME ADDRESS" lines of s from byte i on, which the entry point got from the artifact itself.
+  (def- sym-map ((s str) (i i64) (m (map str int))) -> (map str int)
+    (let ((sp (string-find s " " i)))
+      (if (fx< sp 0) m
+        (let ((nl (string-find s "\n" sp)) (m2 (put m (sub s i sp) (dec-at s (fx+ sp 1) 0))))
+          (if (fx< nl 0) m2 (sym-map s (fx+ nl 1) m2))))))
+
+  ;; How far the running image lies from its symbol addresses: the table that ampk_find_tier returns against ampk_tier_scalar.
+  ;; It is 0 unless the host links a position-independent executable, and a multiple of 4096 there. -1 stands for anything
+  ;; else. A wrong scalar table also puts every expected kernel address off, so chk-tier-slots reports it.
+  (def- load-bias ((syms (map str int)) (is32 bool)) -> int !ffi
+    (let* ((at-link (get-or syms "ampk_tier_scalar" 0)) (d (- (x-find-tier "scalar") at-link)))
+      (if (and (not (= at-link 0)) (or (= d 0) (and (not is32) (> d 0) (= (mod d 4096) 0)))) d -1)))
+
+  ;; Count slots of tier tr whose raw slot address differs from its expected symbol's address plus bias (NULL when "-").
+  (def- chk-tier-slots ((psz i64) (tname str) (tr int) (codes str) (syms (map str int)) (bias int) (k i64) (bad i64)) -> i64 !ffi
     (if (fx>= k 21) bad
       (let* ((sfx (code-suffix (sub codes k (fx+ k 1))))
              (want-name (if (equal sfx "") "NULL" (cat (at (slot-bases) k) (cat "_" sfx))))
              (want (if (equal sfx "") 0 (get-or syms want-name -1)))
              (got (x-slot psz tr k)))
-        (if (and (not (= want -1)) (= got want))
-          (chk-tier-slots psz tname tr codes syms (fx+ k 1) bad)
+        (if (and (not (= want -1)) (= got (if (= want 0) 0 (+ want bias))))
+          (chk-tier-slots psz tname tr codes syms bias (fx+ k 1) bad)
           (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: tier " tname " slot " (str k) " is not " want-name "\n")))
-                 (chk-tier-slots psz tname tr codes syms (fx+ k 1) (fx+ bad 1)))))))
+                 (chk-tier-slots psz tname tr codes syms bias (fx+ k 1) (fx+ bad 1)))))))
 
   ;; Count wrong tier-table entries across every tier compiled into this target.
-  (def- chk-tier-tables ((psz i64) (tiers (list (pair str str))) (syms (map str int)) (bad i64)) -> i64 !ffi
+  (def- chk-tier-tables ((psz i64) (tiers (list (pair str str))) (syms (map str int)) (bias int) (bad i64)) -> i64 !ffi
     (if (null tiers) bad
       (let* ((nm (car (car tiers))) (tr (x-find-tier nm)))
-        (chk-tier-tables psz (cdr tiers) syms
+        (chk-tier-tables psz (cdr tiers) syms bias
                          (if (= tr 0)
                            (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: tier " nm " missing from the registry\n"))) (fx+ bad 1))
-                           (chk-tier-slots psz nm tr (cdr (car tiers)) syms 0 bad))))))
+                           (chk-tier-slots psz nm tr (cdr (car tiers)) syms bias 0 bad))))))
 
   ;; The build in the artifact itself, from the kernel symbols it carries. The expectation never
   ;; enters here: a relaxed module whose selector returns wasm_simd128 still has to pass the
@@ -684,36 +689,43 @@
       ((not (= (get-or syms "ampk_quant_a8_32_scalar" 0) 0)) 0)
       (t -1)))
 
-  ;; Full dispatch test body shared by native and Wasm32 entrypoints.
+  ;; Full dispatch test body shared by native and Wasm32 entrypoints. sym-text holds the "NAME ADDRESS" lines of the artifact.
+  ;; In a feature mask bit 0 is ASIMDDP and bit 1 is I8MM; detected is what ampk_cpu_detect reports, and select and supported
+  ;; call ampk_select_tier and ampk_tier_supported with the features that ampk_cpu_from_hwcap makes of a mask. select takes
+  ;; -1 for the result of ampk_cpu_detect itself.
   (def (run-dispatch-test !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
-                               (psz i64) (want str) (has-feats bool) (want-dp i64) (want-i8 i64))
-    -> i64 (!ffi !e)
-    (let* ((syms (sym-map 0 (x-sym-count) (map))) (tk (target-kind psz syms))
+                               (psz i64) (detected i64) (select (fn (i64) int !ffi))
+                               (supported (fn (int i64) i64 !ffi)) (sym-text str) (want str) (has-feats bool) (want-dp i64) (want-i8 i64)) -> i64 (!ffi !e)
+    (let* ((syms (sym-map sym-text 0 (map)))
+           (tk (target-kind psz syms))
+           (bias (load-bias syms (fx= psz 4)))
            (none (cond ((fx= tk 1) "neon") ((fx= tk 3) "wasm_relaxed") ((fx= tk 2) "wasm_simd128") (t "scalar")))
            (dp (if (fx= tk 1) "dotprod" none))
            (i8 none)
            (both (if (fx= tk 1) "i8mm" none))
-           (b0 (if (fx< tk 0)
-                 (progn (puts 2 "[FAIL] dispatch: the artifact carries no kernel symbols for this pointer width\n") 1)
-                 (expect-tier psz "on this CPU" (x-sel-det) want)))
-           (b1 (if (not has-feats) b0
-                 (let ((fm (x-feats)))
-                   (if (and (fx= (fxand fm 1) want-dp) (fx= (fxand (fxshr fm 1) 1) want-i8))
-                     b0
-                     (progn (puts 2 "[FAIL] dispatch: detected features differ from the CPU model's (DotProd, I8MM)\n")
-                            (fx+ b0 1))))))
+           (b0 (cond
+                 ((fx< tk 0) (puts 2 "[FAIL] dispatch: the artifact carries no kernel symbols for this pointer width\n") 1)
+                 ((< bias 0) (puts 2 "[FAIL] dispatch: ampk_find_tier(\"scalar\") is not ampk_tier_scalar\n") 1)
+                 (t (expect-tier psz "on this CPU" (funcall select -1) want))))
+           (b1
+             (cond
+               ((not has-feats) b0)
+               ((fx= detected (fx+ want-dp (fx* want-i8 2))) b0)
+               (t
+                (progn (puts 2 "[FAIL] dispatch: detected features differ from the CPU model's (DotProd, I8MM)\n")
+                       (fx+ b0 1)))))
            (b2 (fx+ b1
-                    (fx+ (fx+ (expect-tier psz "forced mask: no features" (x-sel-frc 0) none)
-                              (expect-tier psz "forced mask: DotProd" (x-sel-frc 1) dp))
-                         (fx+ (expect-tier psz "forced mask: I8MM without DotProd" (x-sel-frc 2) i8)
-                              (fx+ (expect-tier psz "forced mask: DotProd and I8MM" (x-sel-frc 3) both)
+                    (fx+ (fx+ (expect-tier psz "forced mask: no features" (funcall select 0) none)
+                              (expect-tier psz "forced mask: DotProd" (funcall select 1) dp))
+                         (fx+ (expect-tier psz "forced mask: I8MM without DotProd" (funcall select 2) i8)
+                              (fx+ (expect-tier psz "forced mask: DotProd and I8MM" (funcall select 3) both)
                                    (expect-tier psz "registry lookup" (x-find-tier want) want))))))
-           (bs (chk-supported-rows (supported-rows tk) 0))
+           (bs (chk-supported-rows supported (supported-rows tk) 0))
            (_ (if (not (fx= bs 0)) (puts 2 "[FAIL] dispatch: ampk_tier_supported feature matrix mismatch\n") 0))
-           (bt (chk-tier-tables psz (tier-codes tk) syms 0))
+           (bt (chk-tier-tables psz (tier-codes tk) syms bias 0))
            (_ (if (not (fx= bt 0)) (puts 2 "[FAIL] dispatch: a tier table entry points at the wrong function\n") 0))
            (b3 (fx+ b2 (fx+ bs bt)))
-           (b4 (if (fx= b3 0) (run-tier alloc-fn free-fn psz (x-sel-det)) b3)))
+           (b4 (if (fx= b3 0) (run-tier alloc-fn free-fn psz (funcall select -1)) b3)))
       (if (not (fx= b4 0))
         1
         (progn

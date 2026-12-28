@@ -5,7 +5,8 @@
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
-  (import kernel_builds.common :only (base-flags skip compile-alien-kobj host-os-arch host-isa host-dotprod native-tiers))
+  (import common.mlm_symbols :as sym)
+  (import kernel_builds.common :only (base-flags skip compile-alien-kobj tier-call-inputs host-os-arch host-isa host-dotprod native-tiers))
 
   ;; The guard canary: guard_test --canary sets up a guard page, prints "guard canary armed", then reads past the
   ;; buffer and must die from SIGSEGV or SIGBUS (exit 139, 135 or 138; core dumps off, so no core file lands in the
@@ -49,22 +50,23 @@
         ((fx= dp 0) "neon")
         (t ""))))
 
-  ;; Build and run Pure-Alien fenv_test, dispatch_test, and guard_test natively with every available compiler at -O2.
+  ;; Build and run Pure-Alien fenv_test, dispatch_test, and guard_test natively with every available compiler at -O2. tier-in
+  ;; is what tier-call-inputs built for this host.
   (def run-fenv-native ((dir str) (fenv-src str) (guard-src str) (dispatch-src str)
-                         (hostile-src str) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+                         (hostile-src str) (tier-in (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((fobj (cat dir "/rt-fenv-native.o")) (gobj (cat dir "/rt-guard-native.o"))
            (dobj (cat dir "/rt-dispatch-native.o")) (tgt (tc/host-alien-target))
            (e10s (if (equal tgt "") nil (cdr (tc/build-e10-leaves tgt "scalar" dir))))
            (fac (compile-alien-kobj tgt fenv-src fobj)) (gac (compile-alien-kobj tgt guard-src
                gobj))
            (dac (compile-alien-kobj tgt dispatch-src dobj)))
-      (fx+ (fenv-native-cc "clang" dir tgt e10s fobj fac gobj gac dobj dac hostile-src dispatch-main)
-           (fenv-native-cc "gcc" dir tgt e10s fobj fac gobj gac dobj dac hostile-src dispatch-main))))
+      (fx+ (fenv-native-cc "clang" dir tgt e10s fobj fac gobj gac dobj dac hostile-src tier-in)
+           (fenv-native-cc "gcc" dir tgt e10s fobj fac gobj gac dobj dac hostile-src tier-in))))
 
   ;; One native fenv_test, dispatch_test, and guard_test build and run, or a SKIP line.
   (def- fenv-native-cc ((name str) (dir str) (tgt str) (e10s (list str)) (fobj str) (fac (vec any))
                         (gobj str) (gac (vec any)) (dobj str) (dac (vec any))
-                        (hostile-src str) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+                        (hostile-src str) (tier-in (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/sys-which name)))
       (cond
         ((null cc) (skip (cat "FP environment, dispatch and guard tests " (cat name (cat ": " (cat name " not found"))))))
@@ -87,26 +89,28 @@
                          flink)))) ""))))
                (gbin (cat dir (cat "/guard-test-" name)))
                (glink (append (append e10s (list dp i8 obj gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
-               (gsrcs (append (native-units) (append dispatch-main glink)))
+               (gsrcs (append (native-units) (append tier-in glink)))
                (c4 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at gac 0) 0)) gac)
                      (t (sh/exec-cmd (cons cc (append base gsrcs)) ""))))
                (dbin (cat dir (cat "/dispatch-test-" name)))
                (dlink (append (append e10s (list dp i8 obj dobj)) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
                (c3 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at dac 0) 0)) dac)
-                     (t (let ((da (append (native-units) (append dispatch-main dlink))))
+                     (t (let ((da (append (native-units) (append tier-in dlink))))
                           (sh/exec-cmd (cons cc (append base da)) ""))))))
           (fx+ (fx+ (if has-al
                       (fx+ (fenv-native-tiers name c2 bin (native-tiers))
                            (fx+ (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)) (guard-canary name c4
                                (list gbin))))
-                      (skip (cat "FP environment and guard tests " (cat name ": unsupported host alien target"))))
+                      (skip (cat "FP environment, dispatch and guard tests " (cat name ": unsupported host alien target"))))
                     (if (fx= (host-dotprod) -1)
                       (skip (cat "FP environment and guard tests " (cat name
                           ", dotprod tier: the host DotProd probe is unavailable")))
                       0))
-               (if (equal (native-expected-tier) "")
-                 (skip (cat "dispatch test " (cat name ": the host DotProd probe is unavailable")))
-                 (fenv-report (cat "dispatch test " name) c3 (list dbin (native-expected-tier))))))))))
+               (cond
+                 ((not has-al) 0)
+                 ((equal (native-expected-tier) "")
+                  (skip (cat "dispatch test " (cat name ": the host DotProd probe is unavailable"))))
+                 (t (fenv-report (cat "dispatch test " name) c3 (list dbin (sym/write-symbols dbin) (native-expected-tier)))))))))))
 
   ;; The baseline executor units a native build links (the DotProd unit is compiled on its own).
   (def- native-units () -> (list str)
@@ -132,7 +136,7 @@
     (fenv-report-want label c argv ""))
 
   ;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags and its Alien .o.
-  (def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (aln-o str) (bin str)
+  (def- build-a64-test-flags ((cl str) (lld str) (mains (list str)) (extra (list str)) (aln-o str) (bin str)
                              (mem-src str) (io-src str)) -> (vec any)
       (!io !fs-ro !exec)
     (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector")
@@ -150,18 +154,18 @@
            (tail (append e10a (tc/nolibc-objs mem-src io-src (sh/dirname bin))
                          (list aln-o dp i8 fenv "-o" bin)))
            (srcs (append (cons "-nostdlib" (cons "-static" (cons (cat "--ld-path=" lld) (native-units))))
-                         (cons main-src tail))))
+                         (append mains tail))))
       (if (not (fx= (at c3 0) 0)) c3
         (sh/exec-cmd (cons cl (append (base-flags) (append tgt srcs))) ""))))
 
   ;; Link one freestanding AArch64 test program at -O2.
-  (def- build-a64-test ((cl str) (lld str) (main-src str) (aln-o str) (bin str)
+  (def- build-a64-test ((cl str) (lld str) (mains (list str)) (aln-o str) (bin str)
                         (mem-src str) (io-src str)) -> (vec any) (!io !fs-ro !exec)
-    (build-a64-test-flags cl lld main-src (list "-O2") aln-o bin mem-src io-src))
+    (build-a64-test-flags cl lld mains (list "-O2") aln-o bin mem-src io-src))
 
   ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
   (def run-a64-tests ((dir str) (fenv-src str) (hostile-src str) (dispatch-src str) (guard-src str)
-                        (dispatch-main str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
+                        (facts-src str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
@@ -169,17 +173,18 @@
             "FP environment, dispatch and guard tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
         ((null qemu) (skip "FP environment, dispatch and guard tests AArch64: qemu-aarch64 not found"))
         (t (let* ((fa64 (cat dir "/rt-fenv-a64.o")) (fac (compile-alien-kobj "aarch64-linux" fenv-src fa64))
-                  (fbin (cat dir "/fenv-test-a64"))
-                  (fc (if (fx= (at fac 0) 0) (build-a64-test cl lld (tc/fenv-obj hostile-src "aarch64-linux" dir) fa64 fbin mem-src io-src) fac))
+                  (fbin (cat dir "/fenv-test-a64")) (tier-in (tier-call-inputs facts-src "aarch64-linux" dir))
+                  (fc (if (fx= (at fac 0) 0) (build-a64-test cl lld (list (tc/fenv-obj hostile-src "aarch64-linux" dir)) fa64 fbin mem-src io-src) fac))
                   (da64 (cat dir "/rt-dispatch-a64.o")) (dac (compile-alien-kobj "aarch64-linux" dispatch-src
                       da64))
-                  (dbin (cat dir "/dispatch-test-a64")) (dc (if (fx= (at dac 0) 0) (build-a64-test cl lld dispatch-main da64 dbin mem-src io-src) dac))
+                  (dbin (cat dir "/dispatch-test-a64")) (dc (if (fx= (at dac 0) 0) (build-a64-test cl lld tier-in da64 dbin mem-src io-src) dac))
+                  (dsym (sym/write-symbols dbin))
                   (ga64 (cat dir "/rt-guard-a64.o")) (gac (compile-alien-kobj "aarch64-linux" guard-src
                       ga64))
-                  (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld dispatch-main ga64 gbin mem-src io-src) gac))
+                  (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld tier-in ga64 gbin mem-src io-src) gac))
                   (gubin (cat dir "/guard-test-a64-ubsan"))
                   (ubf (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-                  (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld dispatch-main ubf ga64
+                  (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld tier-in ubf ga64
                       gubin mem-src io-src) gac)))
              (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon"
                  "dotprod" "i8mm"))
@@ -194,9 +199,9 @@
                            "dotprod") "(tier dotprod)")
                             (fenv-report-want "FP environment test aarch64 i8mm" fc (list qemu "-cpu" "max" fbin "i8mm")
                                 "(tier i8mm)")))
-                  (fx+ (fenv-report "dispatch test aarch64 cortex-a53" dc (list qemu "-cpu" "cortex-a53" dbin "neon" "0"
+                  (fx+ (fenv-report "dispatch test aarch64 cortex-a53" dc (list qemu "-cpu" "cortex-a53" dbin dsym "neon" "0"
                       "0"))
-                       (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin
+                       (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin dsym
                            "dotprod" "1" "0"))
-                            (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "i8mm" "1"
+                            (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin dsym "i8mm" "1"
                                 "1")))))))))))

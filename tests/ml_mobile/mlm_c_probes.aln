@@ -1,0 +1,160 @@
+;;; tests/ml_mobile/mlm_c_probes.aln -- The C that no Alien source can stand for, written into a suite's scratch directory. It
+;;; holds no test logic, only what a C compiler alone can make:
+;;;   typed  one call per kernel signature, whose function type UBSan checks
+;;;   math   the static inline functions of ampk_math.h as linkable functions, an entry on binary32 words for each one with a
+;;;          float in its signature, and one for the two operations on vector registers
+;;;   pool   the callbacks of the pool audit with the C function type that UBSan checks
+;;;   jni    the start routine and the NewStringUTF of a thread that runs no Alien code
+;;;   meta   the math functions, and a linkable entry for each of the two static functions of ampk_meta_tail.h
+;;; Everything else that the harnesses need is Alien or Typed Alien-S.
+
+(module mlm_c_probes
+  (import sh :as sh)
+  (export probe)
+
+  ;; The kernel signatures: name, result, function type of ampk_kernels.h and parameters. A count is uint32_t, so that one
+  ;; import fits both widths of size_t.
+  (def- signatures () -> (list (list str))
+    '(("quant" "int" "ampk_quant_a8_32_fn" "const float *" "uint32_t" "uint8_t *")
+      ("dot_f32" "float" "ampk_dot_f32_fn" "const float *" "const float *" "uint32_t")
+      ("dot_qa" "float" "ampk_dot_qa8_fn" "const uint8_t *" "const uint8_t *" "uint32_t")
+      ("dot_l3" "float" "ampk_dot_qa8_l3_fn" "const uint8_t *" "const uint8_t *" "const uint8_t *" "uint32_t")
+      ("dot_l1" "void" "ampk_dot_qa8_l1_fn" "const uint8_t *" "const uint8_t *" "const uint8_t *" "uint32_t" "float *")
+      ("dot_mt" "void" "ampk_dot_qa8_l1_mt_fn" "const uint8_t *" "const uint8_t *" "const uint8_t *const *" "uint32_t"
+       "uint32_t" "float *")))
+
+  ;; The functions of ampk_math.h that take or return a float: name without its ampk_ prefix, result and parameters.
+  (def- float-functions () -> (list (list str))
+    '(("f16_to_f32" "float" "uint16_t") ("f32_to_f16" "uint32_t" "float")
+      ("fmax" "float" "float" "float") ("fmin" "float" "float" "float") ("relu" "float" "float")
+      ("exp_f32" "float" "float") ("silu_f32" "float" "float")
+      ("dot_f16_f32" "float" "const uint8_t *" "const float *" "uint32_t")
+      ("sum_f32" "float" "const float *" "uint32_t") ("sum_sq_f32" "float" "const float *" "uint32_t")
+      ("sum_sq_diff_f32" "float" "const float *" "float" "uint32_t")
+      ("attn_rescale_f32" "void" "float *" "const float *" "float" "float" "uint32_t")
+      ("math_e10_log_f32" "float" "float") ("math_e10_log10_f32" "float" "float")
+      ("math_e10_sqrt_f32" "float" "float") ("math_e10_exp_f32" "float" "float")))
+
+  ;; The parameters from number i on, declared or passed. A float parameter is declared as its binary32 word.
+  (def- params ((tys (list str)) (i i64) (declared bool)) -> (list str)
+    (if (null tys)
+      nil
+      (let ((a (cat "a" (str i))) (word (equal (car tys) "float")))
+        (cons (cond (declared (cat (if word "uint32_t" (car tys)) " " a)) (word (cat "ampk_bits_f32(" a ")")) (t a))
+              (params (cdr tys) (fx+ i 1) declared)))))
+
+  ;; The C function hx_NAME, which passes its parameters on to callee. A float crosses as its binary32 word: Alien would
+  ;; convert it to an f64, which quiets a signaling NaN. A void function has to call in a statement, not in a return.
+  (def- entry ((name str) (result str) (callee str) (before (list str)) (tys (list str))) -> str
+    (let ((word (equal result "float")) (call (cat callee "(" (string-join (params tys 0 nil) ", ") ")")))
+      (cat (if word "uint32_t" result) " hx_" name "(" (string-join (append before (params tys 0 t)) ", ") ") { "
+           (cond ((equal result "void") call) (word (cat "return ampk_f32_bits(" call ")")) (t (cat "return (" result ")" call)))
+           "; }")))
+
+  ;; One entry per kernel signature, which calls its first argument with the others.
+  (def- typed-lines ((rows (list (list str)))) -> (list str)
+    (if (null rows)
+      nil
+      (let ((r (car rows)))
+        (cons (entry (car r) (nth 1 r) (if (equal (car r) "quant") "HX_QUANT(f)" "f") (list (cat (nth 2 r) " f")) (cdr (cddr r)))
+              (typed-lines (cdr rows))))))
+
+  ;; One entry per function of ampk_math.h with a float in its signature.
+  (def- word-lines ((rows (list (list str)))) -> (list str)
+    (if (null rows)
+      nil
+      (let ((r (car rows)))
+        (cons (entry (car r) (nth 1 r) (cat "ampk_" (car r)) nil (cddr r)) (word-lines (cdr rows))))))
+
+  ;; Tells rt_tier_calls.aln whether this build checks function types. With AMPK_TEST_WRONG_QUANT_RETURN the quantizer entry
+  ;; calls a function whose result is signed, which UBSan has to refuse.
+  (def- typed-head () -> (list str)
+    (list "#include \"ampk_kernels.h\""
+          "#ifndef __has_feature"
+          "#define __has_feature(x) 0"
+          "#endif"
+          "int hx_typed_calls(void) { return __has_feature(undefined_behavior_sanitizer); }"
+          "#ifdef AMPK_TEST_WRONG_QUANT_RETURN"
+          "static ptrdiff_t wrong_quant(const float *x, size_t k, uint8_t *out) {"
+          "    return (ptrdiff_t)ampk_quant_a8_32_scalar(x, k, out); }"
+          "#define HX_QUANT(f) (f = (ampk_quant_a8_32_fn)wrong_quant)"
+          "#else"
+          "#define HX_QUANT(f) f"
+          "#endif"))
+
+  ;; The pool calls its task through ampk_par_task_fn, and UBSan checks the type of a C function only. So each callback of
+  ;; rt_pool_callbacks.aln gets a C entry: 0 is huge, 1 noop, 2 exact, and any other number has none.
+  (def- pool-lines () -> (list str)
+    (append
+      (list "#include <stddef.h>" "#include \"ampk.h\"" "#include \"ampk_rt_internal.h\"")
+      (pool-entries (list "huge" "noop" "exact"))
+      (list "ampk_par_task_fn mlm_pool_audit_cb(uint32_t kind) {"
+            "    static const ampk_par_task_fn cb[3] = {hx_pool_huge, hx_pool_noop, hx_pool_exact};"
+            "    return kind < 3u ? cb[kind] : NULL; }")))
+
+  ;; The declaration and the entry of each pool callback.
+  (def- pool-entries ((names (list str))) -> (list str)
+    (if (null names)
+      nil
+      (let ((leaf (cat "mlm_pool_" (car names))) (tys (list "void *" "uint32_t" "uint32_t" "uint32_t")))
+        (cons (cat "int " leaf "(" (string-join tys ", ") ");")
+              (cons (entry (cat "pool_" (car names)) "int" leaf nil tys) (pool-entries (cdr names)))))))
+
+  ;; For a thread that runs no Alien code: a start routine that calls nativeLastError on the environment it is given, and a
+  ;; NewStringUTF that copies the text over that environment.
+  (def- jni-lines () -> (list str)
+    (list "#include <jni.h>"
+          "#include <stddef.h>"
+          "#include <string.h>"
+          "jstring Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv *env, jclass cls);"
+          "void *hx_jni_last_error(void *env) { return Java_com_alienlang_ampk_Ampk_nativeLastError((JNIEnv *)env, NULL); }"
+          "jstring hx_jni_new_string(JNIEnv *env, const char *text) { return strcpy((char *)env, text); }"))
+
+  ;; The system headers, included first so that they keep their static functions.
+  (def- system-lines () -> (list str)
+    (list "#include <float.h>"
+          "#include <stddef.h>"
+          "#include <stdint.h>"
+          "#if defined(__aarch64__)"
+          "#include <arm_neon.h>"
+          "#elif defined(__wasm_simd128__)"
+          "#include <wasm_simd128.h>"
+          "#endif"
+          "#pragma GCC diagnostic ignored \"-Wattributes\""))
+
+  ;; ampk_math.h with its functions made external. It has no static object, so only the linkage changes.
+  (def- math-lines () -> (list str)
+    (append (system-lines) (list "#define static" "#define inline" "#include \"ampk_math.h\"" "#undef static" "#undef inline")))
+
+  ;; ampk_meta_tail.h stays as it is: its error texts are a static array of a function, and callers keep a pointer into it.
+  (def- tail-lines () -> (list str)
+    (list "#include \"ampk_meta_tail.h\""
+          "int hx_meta_tail(const uint8_t *tail, uint64_t n, uint32_t vocab, uint32_t kind, ampk_err *e) {"
+          "    return ampk_validate_meta_tail(tail, n, vocab, kind, e); }"
+          "int hx_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t end, ampk_err *e) {"
+          "    return ampk_validate_loaded_sections(m, r1, end, e); }"))
+
+  ;; An Alien call cannot pass a vector register. Returns 0 when this build has no 4-lane path.
+  (def- quad-lines () -> (list str)
+    (list "#if defined(AMPK_HAVE_V4)"
+          "int hx_quad(const float *x, float *e, float *s) {"
+          "    ampk_v4f_st(e, ampk_exp_f32x4(ampk_v4f_ld(x))); ampk_v4f_st(s, ampk_silu_f32x4(ampk_v4f_ld(x))); return 1; }"
+          "#else"
+          "int hx_quad(const float *x, float *e, float *s) { (void)x; (void)e; (void)s; return 0; }"
+          "#endif"))
+
+  ;; The lines of probe `name`.
+  (def- probe-lines ((name str)) -> (list str)
+    (cond
+      ((equal name "typed") (append (typed-head) (typed-lines (signatures))))
+      ((equal name "math") (append (math-lines) (word-lines (float-functions)) (quad-lines)))
+      ((equal name "pool") (pool-lines))
+      ((equal name "jni") (jni-lines))
+      ((equal name "meta") (append (math-lines) (tail-lines)))
+      (t (error (cat "unknown C probe " name)))))
+
+  ;; Write probe `name` into scratch directory `dir`; returns its path.
+  (def probe ((name str) (dir str)) -> str !fs
+    (let ((out (sh/path-join dir (cat "mlm_probe_" name ".c"))))
+      (write-file out (cat (string-join (probe-lines name) "\n") "\n"))
+      out)))

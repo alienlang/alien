@@ -17,11 +17,10 @@
 
 ;; Resolve the fixtures once from the audited suite input table.
 (def- harness-inputs ()
-  (kh/make-inputs (inputs-of "harness-hosted")
+  (kh/make-inputs (input-of "tier-facts")
                   (input-of "mem")
                   (input-of "io")
-                  (inputs-of "harness-nolibc")
-                  (inputs-of "harness-wasm")
+                  (input-of "wasm-region")
                   (input-of "harness-aln")
                   (input-of "harness-wasm-aln")
                   (input-of "wasm-driver")
@@ -32,21 +31,16 @@
   (qv/concat-all (append (qv/quant-records) (append (mv/math-records) (qv/comparison-records)))))
 
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
-;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
+;; reads only this table, and the builds below take every tests/ml_mobile path from it through input-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness-hosted" (list "tests/ml_mobile/harness/kernels_bridge.c"))
+  (list (cons "tier-facts" (list "tests/ml_mobile/harness/rt_tier_facts.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "harness-nolibc" (list "tests/ml_mobile/harness/kernels_bridge.c"))
-        (cons "harness-wasm" (list "tests/ml_mobile/harness/kernels_bridge.c"
-                                   "tests/ml_mobile/harness/harness_wasm.c"))
+        (cons "wasm-region" (list "tests/ml_mobile/harness/rt_wasm_region.aln"))
         (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_kernels_harness.aln"))
         (cons "harness-wasm-aln" (list "tests/ml_mobile/harness/rt_kernels_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
-
-;; The files of one input group; an unknown group is an error.
-(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; The one file of a single-file group; a group with any other count is an error.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -81,7 +75,7 @@
                              (fx+ (fx+ (qv/check-ref-hostile) (kp/self-test-kernels-pack dir))
                                   (fx+ (qv/check-zero-rules) (qv/check-plus-zero-start)))))
              (lines (all-lines))
-             (p-rc (kp/pack-kernel-lines lines vfile))
+             (p-rc (fx+ (kp/pack-kernel-lines lines vfile) (kh/write-nan-records dir)))
              (_ (if (fx= p-rc 0) (print (cat "[INFO] wrote " (cat (str (len lines)) (cat " KHV1 vector records to "
                  vfile)))) nil))
              (bad-cases (if (fx= p-rc 0) (kp/emit-bad-khv1 dir) nil))
@@ -93,7 +87,8 @@
                     ((not (fx= p-rc 0)) 0)
                     ((null cc) (tc/skip "harness negative cases: no C compiler (clang, gcc) found"))
                     (t (let ((hb (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2")))))
-                         (kh/run-khv1-negatives (list hb) nil "native harness" bad-cases)))))
+                         (fx+ (kh/run-khv1-negatives (list hb) nil "native harness" bad-cases)
+                              (kh/run-nan-records (list hb) nil "native harness" dir))))))
              (fails (fx+ (fx+ (fx+ ref-fails p-rc) native)
                          (if (not (fx= p-rc 0))
                            0

@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/harness/rt_vision_a64.aln -- Pure-Alien freestanding AArch64 SigLIP/CLIP vision E2E
-;;; parity driver (linked with the freestanding startup + mlm_a64_bridge.c under qemu-aarch64).
+;;; parity driver (linked with the freestanding startup + the "meta" probe of mlm_c_probes.aln, under qemu-aarch64).
 
 (import rt_a64_common :as a)
 

@@ -27,9 +27,8 @@
   (list (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "format-nolibc" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
-        (cons "format-wasm" (list "tests/ml_mobile/harness/harness_wasm.c"
-                                  "tests/ml_mobile/harness/rt_format_wasm.aln"))
+        (cons "format-wasm" (list "tests/ml_mobile/harness/rt_format_wasm.aln"))
+        (cons "wasm-region" (list "tests/ml_mobile/harness/rt_wasm_region.aln"))
         (cons "view-oracle" (list "tests/ml_mobile/runtime/rt_view.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
 
@@ -627,8 +626,8 @@
                               (fx+ (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0)))
                          (fx+ (fx+ (fx/run-native "plan" "clang" opts hosted fix want bin-dir) (fx/run-native "plan" "gcc" opts hosted fix want bin-dir))
                               (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want bin-dir) (fx/run-asan "plan" hosted fix want bin-dir))
-                                   (fx+ (fx+ (fx/run-aarch64 "plan" (inputs-of "format-nolibc") (input-of "mem") (input-of "io") fix want dir)
-                                             (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "mem") (input-of "wasm-driver") fix want dir))
+                                   (fx+ (fx+ (fx/run-aarch64 "plan" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir)
+                                             (fx/run-wasm "plan" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir))
                                         (fx+ (fx+ (run-mutations fix expected dir) (fx+ archive vg))
                                              (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
              (fails (tc/fails-of (+ total views probes)))

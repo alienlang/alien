@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/harness/rt_speech_a64.aln -- Pure-Alien freestanding AArch64 Whisper and Silero VAD E2E
-;;; parity driver (linked with the freestanding startup + mlm_a64_bridge.c under qemu-aarch64).
+;;; parity driver (linked with the freestanding startup + the "meta" probe of mlm_c_probes.aln, under qemu-aarch64).
 ;;; Deliberate CLI hardening over the retired C driver: argv[1] must be exact "whisper" or "vad"
 ;;; (unrecognized modes exit 2 rather than falling through to VAD).
 
@@ -15,7 +15,7 @@
 (def- role-entry ((m int) (tab i64) (role i64)) -> int !ffi
   (if (or (= m 0) (fx< role 0) (fx> role 13)) 0 (ffi-read-u64 m (fx+ tab (fx* role 8)))))
 
-;; Build Whisper prompt header tokens from ampk_whisper_meta pointer wm (offsets pinned in mlm_a64_bridge.c).
+;; Build Whisper prompt header tokens from ampk_whisper_meta pointer wm (offsets pinned in mlm_abi_pins.aln).
 (def- whisper-hdr-wm ((wm int) (use-prev bool) (use-nots bool) (out int) (cap i64)) -> i64 !ffi
   (if (or (= wm 0) (= out 0) (fx< cap 7) (fx= (ffi-read-u32 wm 0) 0))
     -1

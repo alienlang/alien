@@ -1,4 +1,4 @@
-;;; tests/ml_mobile/runtime/rt_runtime_alien.aln -- Native Alien FFI test harness retiring runtime_harness.c's
+;;; tests/ml_mobile/runtime/rt_runtime_alien.aln -- Native Alien FFI test harness for
 ;;; --e2e (synthetic/real-layout E2E bit-exact parity across path/fd/forward-reader, prefill/append/reset),
 ;;; --evidence (worker kernel stack depth & Linux RssAnon+VmSwap memory evidence), and --ffi (handle-table
 ;;; generation ABA, atomic prefill, sNaN FP-env invariance, error clearing, and 24-round concurrent race).

@@ -16,6 +16,7 @@
   (import ml_mobile.whisper_pack_io :as wio)
   (import ml_mobile.packer_speech :as ps)
   (import mlm_abi_check :as abi)
+  (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
   (import test_speech_host :as shost)
   (import speech.common :as h)
@@ -58,7 +59,7 @@
   ;; ---- AArch64 and WebAssembly builders & runners ----
 
   ;; Build & run freestanding AArch64 speech E2E across scalar, neon, dotprod, i8mm under qemu-aarch64.
-  (def run-a64-speech ((inputs (list (pair str (list str)))) (dir str) (sig-en str) (sig-mu str) (v100 str)) -> i64 (!io !fs-ro !exec)
+  (def run-a64-speech ((inputs (list (pair str (list str)))) (dir str) (sig-en str) (sig-mu str) (v100 str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (tc/skip "speech AArch64 E2E parity: clang not found"))
@@ -86,7 +87,7 @@
                               "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
                               "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                               "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                              (tc/input-from "a64-bridge" inputs)))
+                              (cp/probe "meta" dir)))
                   (e10r (if (fx= (at c2b 0) 0)
                           (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
                   (c3 (if (fx= (at (car e10r) 0) 0)

@@ -1,0 +1,5 @@
+;;; Typed Alien-S Linux AArch64 clock for the freestanding W7 harness, whose sys-time-ns calls it by its C name.
+
+;; int clock_gettime(clockid_t, struct timespec *): -1 on failure; there is no errno.
+(def clock_gettime ((clock i64) (ts c-ptr)) -> i64
+  (return (if (= (linux-syscall 113 (bit-and clock 0xffffffff) ts) 0) 0 -1)))
