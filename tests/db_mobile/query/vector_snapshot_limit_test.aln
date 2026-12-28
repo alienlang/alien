@@ -1,0 +1,40 @@
+;;; Exercise the large ADMV fallback in its own process so the snapshot fits in the Wasm32 heap.
+
+(import result :as res)
+(import db_mobile.vector :as vc)
+
+;; Bind successful results in order, failing the current check on the first error.
+(defmacro with-ok (bindings body)
+  (if (null bindings) body
+    `(match ,(cadr (car bindings))
+       ((res/Ok ,(car (car bindings))) (with-ok ,(cdr bindings) ,body))
+       ((res/Err _) nil))))
+
+;; Check the snapshot length, row count, and CRC beyond the byte-vector freeze limit.
+(def- check-admv-export-size ((vs vc/VecSidecar) (n i64) (size i64)) -> bool
+  (let ((raw (vc/vec-seg-encode vs)))
+    (and (fx= (len raw) size)
+         (fx= (bytes-u32-at raw 8) n)
+         (fx= (bytes-u32-at raw (fx- size 4)) (bytes-crc32c raw 0 (fx- size 4))))))
+
+;; Reuse the fixture's immutable graph across logical shards, each with a different key and token.
+(def- export-shards ((tmpl vc/VecShard) (i i64) (shards (list vc/VecShard)) (tokens (map i64 vc/VecToken)))
+    -> (values (list vc/VecShard) (map i64 vc/VecToken))
+  (if (fx<= i 0) (values shards tokens)
+    (export-shards tmpl (fx- i 1)
+      (cons (vc/vec-shard-make i (vc/vec-shard-hnsw tmpl) (vec i) (map) 1) shards)
+      (put tokens i (vc/make-vectoken i 1)))))
+
+;; One additional dim-4096 row takes ADMV over the 64 MiB freeze limit.
+(def- admv-export-size-boundary-p () -> bool
+  (with-ok ((empty (vc/vec-sidecar-new (vc/MetricL2) 4096 300000000))
+            (seed (vc/vec-put empty 1 (vec-make 4096 0.25) (vc/make-vectoken 1 1))))
+    (let ((tmpl (car (vc/vec-sidecar-shards (vc/vec-promote-delta seed)))))
+      (bind (shards tokens) (export-shards tmpl 4090 nil (map))
+        (with-ok ((below (vc/vec-sidecar-from-shards (vc/MetricL2) 4096 300000000 shards tokens))
+                  (above (vc/vec-put below 4091 (vec-make 4096 0.25) (vc/make-vectoken 4091 1))))
+          (check-admv-export-size above 4091 67125144))))))
+
+;; Return zero only when the over-limit snapshot has the expected wire bytes.
+(def main () -> i64
+  (if (admv-export-size-boundary-p) 0 1))

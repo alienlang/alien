@@ -1,0 +1,45 @@
+;;; Exercise the large ADMH fallback. This is separate from the ADMV case in vector_snapshot_limit_test.aln because
+;;; one Wasm32 heap has room for the encoder's buffers at this size only once.
+
+(import result :as res)
+(import db.vector :as dv)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vs)
+
+;; Check the snapshot length, row count, edge total, last key record, and CRC beyond the byte-vector freeze limit.
+(def- check-admh-export-size ((raw str) (n i64) (edges i64) (size i64)) -> bool
+  (let ((goff (bytes-u32-at raw 52))
+        (poff (bytes-u32-at raw 56)))
+    (and (fx= (len raw) size)
+         (fx= (bytes-u32-at raw 40) n)
+         (fx= (bytes-u32-at raw (fx+ goff (fx* n 5))) edges)
+         (fx= (bytes-i64-at raw (fx+ poff (fx* (fx- n 1) 24))) n)
+         (fx= (bytes-u32-at raw (fx- size 4)) (bytes-crc32c raw 0 (fx- size 4))))))
+
+;; Number the rows from one.
+(def- ordinal-pks ((i i64) (n i64) (pks (!vec i64))) -> (vec i64)
+  (if (fx>= i n) pks (ordinal-pks (fx+ i 1) n (vec-set pks i (fx+ i 1)))))
+
+;; Set the degree of each five-lane layer-0 block, letting the edge runs of all rows overlap in one small slab.
+(def- overlap-runs ((i i64) (n i64) (degree i64) (graph !i32-vec)) -> i32-vec
+  (if (fx>= i n) graph (overlap-runs (fx+ i 1) n degree (i32-vec-set graph (fx* i 5) degree))))
+
+;; Sixty-four runs of 2^18 edges take ADMH just over the 64 MiB freeze limit from a 1 MiB synthetic graph.
+;; The graph is not searchable, but the encoder copies its edges like any other.
+(def- admh-export-size-boundary-p () -> bool
+  (let ((pks (ordinal-pks 0 64 (vec-make 64 0))))
+    (match (vs/admv-index-build-f32 1 1 (vc/MetricL2) 1 2 1 pks
+             (vec-make 64 (f32-vec-make 1 0.25)) (vec-make 64 (vc/make-vectoken 0 0)))
+      ((res/Err _) nil)
+      ((res/Ok small)
+       (let* ((h (vs/admv-index-hnsw small))
+              (graph (overlap-runs 0 64 262144 (i32-vec-make 262464 0)))
+              (shard (vc/vec-shard-make 1 (dv/hnsw-with-slabs h (dv/hnsw-flat h) graph) pks (map) 64)))
+         (match (vs/admv-index-from-shard 1 1 (vc/MetricL2) 1 shard (map))
+           ((res/Err _) nil)
+           ((res/Ok idx)
+            (check-admh-export-size (vs/admv-encode-base-only idx) 64 16777216 67112076))))))))
+
+;; Return zero only when the over-limit snapshot has the expected wire bytes.
+(def main () -> i64
+  (if (admh-export-size-boundary-p) 0 1))
