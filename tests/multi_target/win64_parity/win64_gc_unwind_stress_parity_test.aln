@@ -1,0 +1,269 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare Linux and Win64 PE32+ at -O1 and -O2, with stock and 64 KiB nurseries.
+;;; Each phase runs in a fresh process and must match a fixed transcript and exercise the collector.
+;;; The large allocation phase checks every byte and bounds the target process's peak working set.
+;;; Use --no-skip or ALIEN_REQUIRE_WINE=1 to require Wine. Hosted CI=true ALIEN_NO_SKIP=1 can
+;;; skip Windows execution and still compile the COFF files and run all Linux phases.
+;;; Tool overrides: WIN64_RUN, ALIEN_WINE or WINE, WINESERVER, WIN64_LINK (obj exe), or
+;;; LLD_LINK with WIN64_IMPORT_LIBS. MinGW import libraries are discovered if no list is supplied.
+;;; A detached supervisor owns the scratch directory and a sibling private Wine prefix.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :as mt)
+(import win64_parity_harness :as h)
+
+(struct Sandbox (dir str) (prefix str))
+(struct Phase (name str) (count i64) (minor i64) (linux-small-minor i64) (major i64))
+
+;; The suite supplies its own prefix, so ignore only the caller's WINEPREFIX diagnostic.
+(def- tool-errors ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((rest (tool-errors (cdr lines))))
+      (if (s/starts-with (car lines) "WINEPREFIX ") rest (cons (car lines) rest)))))
+
+;; This suite always owns its Wine prefix, so a server is required even if WINEPREFIX is set.
+(def- missing-tool ((ts h/Tools)) -> str
+  (cond
+    ((equal (h/tools-runner ts) "") "wine not found")
+    ((equal (h/tools-server ts) "") "wineserver not found")
+    ((equal (h/missing ts) "") "")
+    (t (cat (h/missing ts) " not found"))))
+
+;; Linux reports GC counts at exit. Each 64 KiB floor is above stock and below the small-nursery count.
+;; Large buffers also require major reclamation.
+(def- phases () -> (list Phase)
+  (list (make-phase "unwind" 194 2 500 0)
+        (make-phase "calls" 20 1 16 0)
+        (make-phase "tail" 3000000 2 100 0)
+        (make-phase "remembered" 64 50 2000 0)
+        (make-phase "large" 32 2 200 1)))
+
+;; The supervisor owns creation and removal. It survives launcher-only and process-group signals.
+;; Every timed command has a private token. Kill matching timeout groups and individually find
+;; descendants that left them. Leave wineserver to its own -k and -w protocol. Wine keys its Linux
+;; socket directory by the prefix device and inode, and can leave the lock file there after exit.
+(def- supervisor-script () -> str
+  (cat "suite=$1 parent=$2 root=$3 server=$4\n"
+       "unset ALIEN_PARITY_DIR\ndir= prefix= socket_dir= suite_group=\n"
+       "stat_of() { IFS= read -r st 2>/dev/null <\"/proc/$1/stat\" || return 1\n"
+       "  set -- ${st##*) }; state=$1 owner=$2 group=$3\n"
+       "  case $state in ''|Z|X|x) return 1;; esac\n}\n"
+       "parent_alive() { stat_of \"$suite\" && [ \"$owner\" = \"$parent\" ] && stat_of \"$parent\"; }\n"
+       "workers() {\n"
+       "  for e in $(grep -lszxF \"ALIEN_PARITY_DIR=$dir\" /proc/[0-9]*/environ 2>/dev/null); do\n"
+       "    p=${e#/proc/}; p=${p%/environ}; stat_of \"$p\" || continue\n"
+       "    IFS= read -r name 2>/dev/null <\"/proc/$p/comm\" || continue\n"
+       "    case $name in wineserver*) continue;; esac\n"
+       "    if [ \"$name\" = timeout ] && [ \"$p\" = \"$group\" ] && [ \"$group\" != \"$suite_group\" ]; then\n"
+       "      printf '%s\\n' \"-$group\"\n"
+       "    fi\n"
+       "    printf '%s\\n' \"$p\"\n"
+       "  done\n}\n"
+       "stop_server() {\n"
+       "  [ -n \"$prefix\" ] || return 0\n"
+       "  if [ -z \"$socket_dir\" ]; then rm -rf -- \"$prefix\"; return; fi\n"
+       "  export WINEARCH=win64 WINEPREFIX=\"$prefix\" WINESERVER=\"$server\" TMPDIR=\"$dir/wine-tmp\"\n"
+       "  timeout -k 3 15 \"$server\" -k >/dev/null 2>&1; k=$?\n"
+       "  timeout -k 3 15 \"$server\" -w >/dev/null 2>&1; w=$?\n"
+       "  case \"$k $w\" in '0 0'|'1 0')\n"
+       "    if [ -e \"$socket_dir\" ]; then\n"
+       "      [ -d \"$socket_dir\" ] && [ ! -L \"$socket_dir\" ] &&\n"
+       "        rm -f -- \"$socket_dir/lock\" \"$socket_dir/socket\" && rmdir -- \"$socket_dir\" || return 1\n"
+       "    fi\n"
+       "    rm -rf -- \"$prefix\";; esac\n}\n"
+       "cleanup() {\n"
+       "  trap '' INT TERM HUP\n"
+       "  [ -n \"$dir\" ] || return 0\n"
+       "  marked=$(workers); groups=\n"
+       "  for id in $marked; do case $id in -*) groups=\"$groups $id\";; esac; done\n"
+       "  if [ -n \"$marked\" ]; then\n"
+       "    /bin/kill -TERM -- $marked 2>/dev/null; sleep 0.2\n"
+       "    marked=$(workers)\n"
+       "    if [ -n \"$groups$marked\" ]; then /bin/kill -KILL -- $groups $marked 2>/dev/null; fi\n"
+       "  fi\n"
+       "  stop_server\n"
+       "  if [ -n \"$launcher_dir\" ] && { [ ! -e \"$dir/stop\" ] || ! parent_alive; }; then\n"
+       "    rm -rf -- \"$launcher_dir\"\n"
+       "  fi\n"
+       "  rm -rf -- \"$dir\"\n"
+       "}\n"
+       "trap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\n"
+       "stat_of \"$suite\" || exit 1\nsuite_group=$group\nparent_alive || exit 1\n"
+       "launcher_dir=; script=$(readlink \"/proc/$suite/exe\"); case $script in\n"
+       "  \"$root\"/alien-run.??????/script) launcher_dir=${script%/*};; esac\n"
+       "dir=$(mktemp -d \"$root/alien-gc-unwind.XXXXXX\") || exit 1\n"
+       "if [ -n \"$server\" ]; then\n"
+       "  mkdir -m 700 -- \"$dir/wine-tmp\" || exit 1\n"
+       "  prefix=$(mktemp -d \"$root/alien-gc-unwind-wine.XXXXXX\") || exit 1\n"
+       "  identity=$(stat -c '%d %i' -- \"$prefix\") && uid=$(id -ru) || exit 1\n"
+       "  set -- $identity; socket_dir=$(printf '/tmp/.wine-%s/server-%x-%x' \"$uid\" \"$1\" \"$2\")\n"
+       "fi\n"
+       "parent_alive || exit 1\nprintf '%s\\n%s\\n' \"$dir\" \"$prefix\"\nexec >/dev/null\n"
+       "while stat_of \"$suite\" && [ ! -e \"$dir/stop\" ]; do\n"
+       "  if ! parent_alive; then\n"
+       "    kill -TERM \"$suite\" 2>/dev/null; sleep 0.2\n"
+       "    if stat_of \"$suite\" && ! parent_alive; then kill -KILL \"$suite\" 2>/dev/null; fi\n"
+       "    break\n"
+       "  fi\n"
+       "  sleep 0.1\n"
+       "done\n"))
+
+;; The detached shell closes its handshake pipe before it starts watching the suite.
+(def- start-supervisor ((parent str) (root str) (server str)) -> Sandbox (!exec !try)
+  (let* ((r (sh/exec-cmd
+              (list "/bin/sh" "-c" "setsid /bin/sh -c \"$1\" sh \"$PPID\" \"$2\" \"$3\" \"$4\" </dev/null 2>/dev/null &"
+                "sh" (supervisor-script) parent root server) ""))
+         (nl (string-find (at r 1) "\n" 0)))
+    (if (or (not (fx= (at r 0) 0)) (fx<= nl 0))
+      (error (cat "could not start cleanup supervisor: " (at r 2)))
+      (make-sandbox (sub (at r 1) 0 nl) (s/rstrip-nl (sub (at r 1) (fx+ nl 1) (len (at r 1))))))))
+
+;; Ask the owner to stop, and wait until it has removed scratch and the prefix.
+(def- stop-supervisor ((box Sandbox)) -> bool (!exec !fs-ro)
+  (let* ((dir (sandbox-dir box))
+         (prefix (sandbox-prefix box))
+         (r (sh/exec-cmd
+              (list "timeout" "-k" "2" "45" "/bin/sh" "-c"
+                ": >\"$1/stop\" || exit 1\nwhile [ -d \"$1\" ]; do sleep 0.1; done"
+                "sh" dir) "")))
+    (and (fx= (at r 0) 0) (null (sys-lstat dir)) (or (equal prefix "") (null (sys-lstat prefix))))))
+
+;; Redirect both streams before starting Wine, whose background services could keep a pipe open.
+(def- command ((box Sandbox) (stem str) (seconds str) (argv (list str))) -> (tuple i64 str str) (!fs-ro !exec !try)
+  (let* ((dir (sandbox-dir box))
+         (out (cat stem ".out"))
+         (err (cat stem ".err"))
+         (r (sh/exec-env (list (cons "ALIEN_PARITY_DIR" dir) (cons "TMPDIR" dir))
+              (append (list "/bin/sh" "-c"
+                        "out=$1 err=$2 seconds=$3; shift 3\nexec timeout -k 3 \"$seconds\" \"$@\" </dev/null >\"$out\" 2>\"$err\""
+                        "sh" out err seconds) argv) "")))
+    (vec (at r 0) (sh/read-file-or out "") (cat (at r 2) (sh/read-file-or err "")))))
+
+;; Build a native ELF or Win64 COFF from the same workload and the matching probe.
+(def- compile-fixture ((box Sandbox) (opt str) (small bool) (win bool) (source str) (dest str)) -> bool
+  (!io !fs-ro !exec !try)
+  (let* ((argv (list "build/alien" "--lib-dir" "lib" opt "--file" source))
+         ;; --gc-size takes a byte count. 65536 bytes is 64 KiB.
+         (sized (if small (append argv (list "--gc-size" "65536")) argv))
+         (cmd (if win (append sized (list "--target" "win64" "--out-obj" dest))
+                (append sized (list "--bin" dest))))
+         (r (command box dest "90" cmd)))
+    (if (fx= (at r 0) 0) t
+      (progn (print (cat "[FAIL] compile " (sh/basename dest) "\n" (at r 1) (at r 2))) nil))))
+
+;; Link the object and verify it is an x86-64 PE32+ executable.
+(def- link-fixture ((box Sandbox) (ts h/Tools) (obj str) (exe str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((libs (h/tools-libs ts))
+         (files (if (null libs) (list obj exe) (append (list (cat "/out:" exe) obj) libs)))
+         (r (command box exe "60" (append (h/tools-linker ts) files))))
+    (if (and (fx= (at r 0) 0) (h/amd64-exe? (sh/read-file-or exe ""))) t
+      (progn (print (cat "[FAIL] link x86-64 PE32+ " (sh/basename exe) "\n" (at r 1) (at r 2))) nil))))
+
+;; Check the exact transcript and exit status. GC and peak memory are independently measured on each target.
+(def- run-phase ((box Sandbox) (ts h/Tools) (exe str) (win bool) (small bool) (phase Phase)) -> bool
+  (!io !fs-ro !exec !try)
+  (let* ((name (phase-name phase))
+         (label (cat (sh/basename exe) " " name))
+         (args (list exe "--" name))
+         (argv (if win
+                 (append (list "env" (cat "WINEPREFIX=" (sandbox-prefix box)) (cat "WINESERVER=" (h/tools-server ts))
+                           (cat "TMPDIR=" (sandbox-dir box) "/wine-tmp") "WINEARCH=win64" "WINEDEBUG=-all" "WINEDLLOVERRIDES=mscoree,mshtml="
+                           (h/tools-runner ts)) args)
+                 (append (list "env" "ALIEN_GC_STATS=1") args)))
+         (r (command box (cat exe "." name) "90" argv))
+         (err (at r 2))
+         (minor (mt/parse-kv-int err "MINOR="))
+         (major (mt/parse-kv-int err "MAJOR="))
+         (nursery (mt/parse-kv-int err "NURSERY="))
+         (peak (mt/parse-kv-int err "PEAK_KIB="))
+         (minor-floor (if (and small (not win)) (phase-linux-small-minor phase) (phase-minor phase)))
+         (ok (and (fx= (at r 0) 0) (equal (at r 1) (cat name "=" (str (phase-count phase)) "\n"))
+                  (fx>= minor minor-floor) (fx>= major (phase-major phase))
+                  (or (not win) (if small (fx= nursery 65536) (fx> nursery 65536)))
+                  (fx> peak 0) (fx<= peak 163840))))
+    (if ok
+      (print (cat "[PASS] " label " minor=" (str minor) " major=" (str major) " peak_KiB=" (str peak)
+               (if win (cat " nursery=" (str nursery)) "")))
+      (print (cat "[FAIL] " label " exit=" (str (at r 0)) " expected minor>=" (str minor-floor)
+               "\nstdout: " (at r 1) "\nstderr: " err)))
+    ok))
+
+;; Run remaining phases even when an independent phase fails.
+(def- run-phases ((box Sandbox) (ts h/Tools) (exe str) (win bool) (small bool) (left (list Phase))) -> (list i64)
+  (!io !fs-ro !exec !try)
+  (if (null left) (list 0 0 0)
+    (let* ((ok (run-phase box ts exe win small (car left)))
+           (rest (run-phases box ts exe win small (cdr left))))
+      (list (fx+ (nth 0 rest) (if ok 1 0)) (fx+ (nth 1 rest) (if ok 0 1)) 0))))
+
+;; Add pass, fail, and skip totals from independent builds or runs.
+(def- plus ((a (list i64)) (b (list i64))) -> (list i64)
+  (list (fx+ (nth 0 a) (nth 0 b)) (fx+ (nth 1 a) (nth 1 b)) (fx+ (nth 2 a) (nth 2 b))))
+
+;; Each cell has the same transcript oracle. A Linux/Win64 or O1/O2 difference fails at least one cell.
+(def- cell ((box Sandbox) (ts h/Tools) (opt str) (small bool) (live bool)) -> (list i64)
+  (!io !fs-ro !exec !try)
+  (let* ((base (cat (sandbox-dir box) "/" (sub opt 1 3) (if small "-64k" "-stock")))
+         (elf (cat base "-linux"))
+         (obj (cat base "-win64.obj"))
+         (exe (cat base "-win64.exe"))
+         (linux (if (compile-fixture box opt small nil (cat (sandbox-dir box) "/linux.aln") elf)
+                  (run-phases box ts elf nil small (phases)) (list 0 1 0)))
+         (win (cond
+                ((not (compile-fixture box opt small t (cat (sandbox-dir box) "/win64.aln") obj)) (list 0 1 0))
+                ((not live) (list 0 0 0))
+                ((link-fixture box ts obj exe) (run-phases box ts exe t small (phases)))
+                (t (list 0 1 0)))))
+    (plus linux win)))
+
+;; Assemble platform adapters in scratch and run default and small nursery builds at both optimization levels.
+(def- suite ((box Sandbox) (ts h/Tools) (missing str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((root "tests/multi_target/fixtures/win64_gc_unwind_stress_parity/")
+         (stress (read-file (cat root "stress.aln")))
+         (live (equal missing "")))
+    (write-file (cat (sandbox-dir box) "/linux.aln") (cat (read-file (cat root "linux_probe.aln")) stress))
+    (write-file (cat (sandbox-dir box) "/win64.aln") (cat (read-file (cat root "win_probe.aln")) stress))
+    (let ((counts (plus (plus (cell box ts "-O1" nil live) (cell box ts "-O1" t live))
+                    (plus (cell box ts "-O2" nil live) (cell box ts "-O2" t live)))))
+      (if live counts (mt/tally3-skip-reason counts "Win64 execution" missing)))))
+
+;; Always wait for cleanup, even if an Alien exception interrupted a phase.
+(def- run-suite ((parent str) (root str) (ts h/Tools) (missing str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((box (start-supervisor parent root (if (equal missing "") (h/tools-server ts) "")))
+         (r (xa-try (lambda () -> (list i64) (suite box ts missing))))
+         (counts (if (eq (at r 0) 'ok) (at r 1)
+                   (progn (print (cat "[FAIL] suite: " (str (at r 1)))) (list 0 1 0))))
+         (clean (stop-supervisor box))
+         (checked (mt/tally3-check counts "cleanup removed scratch and the private Wine prefix" clean))
+         (failed (nth 1 checked))
+         (skips (nth 2 checked)))
+    (if clean nil (print (cat "scratch=" (sandbox-dir box) " prefix=" (sandbox-prefix box))))
+    (print (cat (cond ((fx> failed 0) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+             " win64_gc_unwind_stress_parity_test: PASS=" (str (nth 0 checked))
+             " FAIL=" (str failed) " SKIP=" (str skips)))
+    (if (fx= failed 0) 0 1)))
+
+;; Validate CLI arguments and TMPDIR before starting the supervisor or any workload.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((parent (h/parent-pid))
+         (args (cdr (sys-argv)))
+         (flag (equal args (list "--no-skip")))
+         (tmp (mt/env-or "TMPDIR" "/tmp"))
+         (root (and (not (s/contains tmp "\n")) (sh/realpath-existing tmp))))
+    (cond
+      ((not (or (null args) flag)) (print-err "usage: win64_gc_unwind_stress_parity_test.aln [--no-skip]") 2)
+      ((or (null root) (s/contains root "\n") (not (sh/dir-p root)))
+       (print-err "[FAIL] TMPDIR must be an existing directory without a newline") 1)
+      ((or (equal parent "") (equal parent "1") (equal (mt/which-or-empty "setsid") "")
+           (equal (mt/which-or-empty "timeout") ""))
+       (print-err "[FAIL] cleanup requires a live parent, /proc, setsid and timeout") 1)
+      (t
+       (let ((wrong (tool-errors (h/wrong-names))))
+         (if (pairp wrong)
+           (progn (print-err (cat "[FAIL] " (string-join wrong "\n[FAIL] "))) 1)
+           (let* ((ts (h/find-tools))
+                  (missing (missing-tool ts)))
+             (if (and (h/strict? args) (not (equal missing "")))
+               (progn (print (cat "[FAIL] " missing " (Win64 execution required)")) 1)
+               (run-suite parent root ts missing)))))))))

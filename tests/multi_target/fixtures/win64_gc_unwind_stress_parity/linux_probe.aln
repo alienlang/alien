@@ -1,0 +1,13 @@
+;;; Linux provides GC counters at exit with ALIEN_GC_STATS=1.
+
+(import str :as s)
+
+;; Report this process's actual peak resident set from the Linux kernel.
+(def- report-runtime () -> nil (!fs-ro !io)
+  (let* ((status (read-file "/proc/self/status"))
+         (pos (string-find status "\nVmHWM:" 0))
+         (start (if (fx< pos 0) 0 (fx+ pos 7)))
+         (end (string-find status "\n" start))
+         (fields (s/split-ws (sub status start end))))
+    (if (fx< pos 0) (print-err "no peak resident memory") (print-err (cat "PEAK_KIB=" (car fields))))
+    nil))
