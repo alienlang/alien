@@ -1,0 +1,1442 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_streams.aln -- CUDA streams and collectives.
+;;;
+;;; The twenty-five stream, event and NCCL verbs from rt_cuda_streams.h, plus
+;;; the pool helpers that capture, distribution and teardown call directly.
+;;; Native maps and lists hold the pool. Distribution ownership, DMA, P2P and
+;;; cuBLAS stay named hooks because those modules own the corresponding state.
+
+(module cuda.cuda_kv_streams
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (in-p find-byte map-list any-p find-idx max min mf sdt snum sptr drv-rc drv-v))
+  (import cuda.cuda_kv_quant :as kvq)
+  (import emit_streams :as stm-emit)
+  (export kv-streams-verb-names kv-streams-try-dispatch cuda-streams-ensure!
+          cuda-streams-resolve cuda-streams-cap-reset! cuda-streams-has-unjoined-p
+          cuda-streams-capture-count cuda-stream-live-p cuda-streams-ensure-copy!
+          cuda-streams-sync-copy cuda-streams-wait-comm cuda-streams-rejoin-captured!
+          cuda-streams-cleanup-unjoined cuda-streams-drain-all cuda-streams-park!
+          cuda-streams-shutdown! cuda-streams-lane-allreduce-range)
+
+  ;; Pool state map, or nil before creation.
+  (def- stm-state (st) (!io !dyn !ffi !actors) (c/subsys-get st "streams" nil))
+
+  ;; Stores pool state.
+  (def- stm-put! (st ss) (!io !dyn !ffi !actors) (c/subsys-put! st "streams" ss) ss)
+
+  ;; Updates one pool field.
+  (def- stm-set! (st k v) (!io !dyn !ffi !actors) (stm-put! st (put (stm-state st) k v)))
+
+  ;; Pool field with a default.
+  (def- stm-get (st k d) (!io !dyn !ffi !actors) (c/mget (stm-state st) k d))
+
+  ;; Fresh capture DAG.
+  (def- stm-dag-new ()
+    (put (put (put (put (put (map) "seq" 0) "work" (c/list-pad nil 17 0))
+              "joined" (c/list-pad nil 17 0)) "ev-seq" (c/list-pad nil 64 0))
+         "ev-src" (c/list-pad nil 64 -1)))
+
+  ;; Fresh pool. Slot zero stays unused in both user pools.
+  (def- stm-new (default-s)
+    (put (put (put (put (put (put (put (put (put (put (put (map)
+      "default" default-s) "active" 0) "streams" (c/list-pad nil 16 0))
+      "events" (c/list-pad nil 64 0)) "recorded" (c/list-pad nil 64 nil))
+      "comm" 0) "lanes" (c/list-pad nil 16 0)) "lane-seq" (c/list-pad nil 16 0))
+      "lane-ev" (c/list-pad nil 16 0)) "dag" (stm-dag-new)) "parked" nil))
+
+  ;; CUDA error result.
+  (def- stm-cuda-err (msg r) (c/kv-errf "ERR_CUDA" msg (str r)))
+
+  ;; Fences a stream through distribution tracking and clears matching DMA.
+  (def- stm-sync-handle (st s) (!io !dyn !ffi !actors)
+    (let ((r (c/hook! st "dist-fence" (list s nil))))
+      (cond ((c/kv-err-p r) r)
+            ((not r) (c/kv-err "ERR_SESSION_POISONED" "CUDA stream fence failed"))
+            (t (c/hook! st "stream-synced" (list s)) (c/kv-ok "")))))
+
+  ;; Creates pool state without promoting it, joining default work once.
+  (def- stm-pool (st) (!io !dyn !ffi !actors)
+    (cond ((c/poisoned-p st) (c/poisoned-err))
+          ((or (not (c/rt-is-cuda st)) (<= (c/rt-stream st) 0))
+           (c/kv-err "ERR_NO_CUDA" "CUDA streams require --backend cuda"))
+          ((stm-state st) (c/kv-ok (stm-state st)))
+          (t (let ((r (if (c/rt-capturing-p st) (c/kv-ok "")
+                          (stm-sync-handle st (c/rt-stream st)))))
+               (if (c/kv-err-p r) r
+                   (let* ((d (or (c/hook! st "dlpack-saved-stream" nil) (c/rt-stream st)))
+                          (pr (c/cu! st "cuCtxGetStreamPriorityRange" nil))
+                          (ss (stm-new d)))
+                     (stm-put! st (if (and (pairp pr) (= (car pr) 0)
+                                           (<= (c/nth-or pr 2) (c/nth-or pr 1)))
+                                      (put (put ss "prio-least" (c/nth-or pr 1))
+                                           "prio-greatest" (c/nth-or pr 2)) ss))
+                     (c/kv-ok (stm-state st))))))))
+
+  ;; Promotes the pool, syncing an existing unpromoted default stream.
+  (def cuda-streams-ensure! (st) (!io !dyn !ffi !actors)
+    (let ((fresh (not (stm-state st))) (r (stm-pool st)))
+      (cond ((c/kv-err-p r) r)
+            ((c/hook! st "has-user-streams?" nil) r)
+            (t (let ((s (if (or fresh (c/rt-capturing-p st)) (c/kv-ok "")
+                            (stm-sync-handle st (c/rt-stream st)))))
+                 (if (c/kv-err-p s) s
+                     (progn (c/hook! st "has-user-streams!" (list t)) r)))))))
+
+  ;; Driver stream creation. Priority creation isn't retried, a user stream may
+  ;; retry as blocking, and a lane never does.
+  (def- stm-create-raw (st prio lane) (!io !dyn !ffi !actors)
+    (let* ((lo (stm-get st "prio-greatest" 0)) (hi (stm-get st "prio-least" 0))
+           (p (c/clamp prio lo hi))
+           (r (c/cu! st "cuStreamCreateWithPriority" (list 1 p))))
+      (cond ((and (pairp r) (= (car r) 0) (drv-v r)) r)
+            ((c/hook! st "cu-has-priority-streams?" nil) r)
+            (t (let ((a (c/cu! st "cuStreamCreate" (list 1))))
+                 (if (or lane (= (drv-rc a) 0)) a
+                     (c/cu! st "cuStreamCreate" (list 0))))))))
+
+  ;; Checked raw stream creation.
+  (def- stm-create (st prio lane) (!io !dyn !ffi !actors)
+    (let ((r (stm-create-raw st prio lane)))
+      (if (and (pairp r) (= (car r) 0) (drv-v r) (not (= (drv-v r) 0)))
+        (c/kv-ok (drv-v r))
+        (stm-cuda-err "stream creation failed: " (drv-rc r)))))
+
+  ;; Opens shared communication stream.
+  (def- stm-comm-open (st) (!io !dyn !ffi !actors)
+    (if (not (= (stm-get st "comm" 0) 0)) (c/kv-ok (stm-get st "comm" 0))
+        (let ((r (stm-create st (stm-get st "prio-greatest" 0) nil)))
+          (if (c/kv-err-p r) r (progn (stm-set! st "comm" (cdr r)) r)))))
+
+  ;; Persistent handoff event under a pool key, created on first use.
+  (def- stm-handoff-ready (st key tag) (!io !dyn !ffi !actors)
+    (if (not (= (stm-get st key 0) 0))
+      (c/kv-ok (stm-get st key 0))
+      (let* ((cr (c/cu! st "cuEventCreate" (list 2))) (ev (stm-new-handle cr)))
+        (if (= ev 0)
+          (c/kv-errf "ERR_CUDA_OP" tag " event create failed: " (str (drv-rc cr)))
+          (progn (stm-set! st key ev) (c/kv-ok ev))))))
+
+  ;; Records a ready handoff event on src and makes dst wait for it.
+  (def- stm-handoff-ev (st ev src dst tag) (!io !dyn !ffi !actors)
+    (let* ((r (drv-rc (c/cu! st "cuEventRecord" (list ev src))))
+           (r2 (if (= r 0) (drv-rc (c/cu! st "cuStreamWaitEvent" (list dst ev 0))) r)))
+      (if (= r2 0) (c/kv-ok "")
+          (c/kv-errf "ERR_CUDA_OP" tag " handoff failed: " (str r2)))))
+
+  ;; Joins private lanes into comm in group order.
+  (def- stm-join-lanes (st i) (!io !dyn !ffi !actors)
+    (cond ((= i 16) (c/kv-ok ""))
+          (t (let ((s (nth i (stm-get st "lanes" nil))) (comm (stm-get st "comm" 0)))
+               (if (or (= s 0) (= s comm)) (stm-join-lanes st (+ i 1))
+                   (let ((r (stm-handoff-lane st i s comm)))
+                     (if (c/kv-err-p r) r (stm-join-lanes st (+ i 1)))))))))
+
+  ;; Lane join with its persistent event.
+  (def- stm-handoff-lane (st i src dst) (!io !dyn !ffi !actors)
+    (let* ((ev0 (nth i (stm-get st "lane-ev" nil)))
+           (cr (if (= ev0 0) (c/cu! st "cuEventCreate" (list 2)) nil))
+           (ev (if (= ev0 0) (or (drv-v cr) 0) ev0)))
+      (cond
+        ((= ev 0)
+         (c/kv-errf "ERR_CUDA_OP" "comm lane join event create failed: "
+                    (str (drv-rc cr))))
+        (t
+         (stm-set! st "lane-ev" (c/list-set (stm-get st "lane-ev" nil) i ev))
+         (let* ((r (c/cu! st "cuEventRecord" (list ev src)))
+                (r2 (if (= (drv-rc r) 0)
+                        (c/cu! st "cuStreamWaitEvent" (list dst ev 0)) r)))
+           (if (= (drv-rc r2) 0) (c/kv-ok "")
+               (c/kv-errf "ERR_CUDA_OP" "comm lane join handoff failed: "
+                          (str (drv-rc r2)))))))))
+
+  ;; Resolves -2 current, -1 comm, 0 default, or a live user stream.
+  (def cuda-streams-resolve (st sid) (!io !dyn !ffi !actors)
+    (let ((r (stm-pool st)))
+      (cond ((c/kv-err-p r) r)
+            ((= sid 0) (c/kv-ok (stm-get st "default" 0)))
+            ((= sid -2) (c/kv-ok (c/rt-stream st)))
+            ((and (>= sid 1) (< sid 16) (not (= (nth sid (stm-get st "streams" nil)) 0)))
+             (c/kv-ok (nth sid (stm-get st "streams" nil))))
+            ((= sid -1) (let ((o (stm-comm-open st)))
+                          (if (c/kv-err-p o) o
+                              (let ((j (if (c/rt-capturing-p st) (c/kv-ok "")
+                                           (stm-join-lanes st 0))))
+                                (if (c/kv-err-p j) j o)))))
+            (t (c/kv-errf "ERR_INVALID_ARG" "invalid stream id: " (str sid))))))
+
+  ;; Capture slot for a stream.
+  (def- stm-cap-slot (st s) (!io !dyn !ffi !actors)
+    (cond ((or (not (stm-state st)) (= s 0)) -1)
+          ((= s (stm-get st "default" 0)) 0)
+          (t (let ((i (stm-find-stream (stm-get st "streams" nil) s 1)))
+               (cond ((>= i 0) i)
+                     ((and (not (= (stm-get st "comm" 0) 0)) (= s (stm-get st "comm" 0))) 16)
+                     (t -1))))))
+
+  ;; User stream index.
+  (def- stm-find-stream (xs s i)
+    (cond ((>= i 16) -1) ((= (nth i xs) s) i) (t (stm-find-stream xs s (+ i 1)))))
+
+  ;; Capture DAG transition: 1 set, 2 record, 3 wait.
+  (def- stm-dag! (st op eid slot origin-p) (!io !dyn !ffi !actors)
+    (let ((d (stm-get st "dag" (stm-dag-new))))
+      (stm-set! st "dag"
+        (cond ((= op 1) (stm-dag-work d slot origin-p))
+              ((= op 2) (if (and (>= eid 1) (< eid 64))
+                            (put (put d "ev-src" (c/list-set (get d "ev-src") eid slot))
+                                 "ev-seq" (c/list-set (get d "ev-seq") eid
+                                            (if (and (>= slot 0) (<= slot 16))
+                                              (nth slot (get d "work")) 0))) d))
+              (t (stm-dag-wait (stm-dag-work d slot origin-p) eid slot))))))
+
+  ;; Marks new work on a non-origin capture stream.
+  (def- stm-dag-work (d slot origin-p)
+    (if (and (not origin-p) (>= slot 0) (<= slot 16))
+      (let ((seq (+ (get d "seq") 1)))
+        (put (put d "seq" seq) "work" (c/list-set (get d "work") slot seq))) d))
+
+  ;; Records that an event's source has joined through its recorded sequence.
+  (def- stm-dag-wait (d eid slot)
+    (if (and (>= eid 1) (< eid 64))
+      (let ((src (nth eid (get d "ev-src"))) (seq (nth eid (get d "ev-seq"))))
+        (if (and (>= src 0) (<= src 16) (not (= src slot))
+                 (> seq (nth src (get d "joined"))))
+          (put d "joined" (c/list-set (get d "joined") src seq)) d)) d))
+
+  ;; Resets capture DAG.
+  (def cuda-streams-cap-reset! (st) (!io !dyn !ffi !actors)
+    (if (stm-state st) (stm-set! st "dag" (stm-dag-new)) nil))
+
+  ;; True when captured non-origin work hasn't joined.
+  (def cuda-streams-has-unjoined-p (st) (!io !dyn !ffi !actors)
+    (let ((o (or (c/hook! st "cap-origin-stream" nil) 0)))
+      (and (stm-state st) (not (= o 0))
+           (stm-unjoined-go (stm-get st "dag" (stm-dag-new)) (stm-cap-slot st o) 0))))
+
+  ;; Worker for unjoined check.
+  (def- stm-unjoined-go (d origin i)
+    (and (<= i 16)
+         (or (and (not (= i origin)) (> (nth i (get d "work")) (nth i (get d "joined"))))
+             (stm-unjoined-go d origin (+ i 1)))))
+
+  ;; Distinct nonzero handles, optionally skipping one.
+  (def- stm-dedup (xs skip acc)
+    (cond ((null xs) (reverse acc))
+          ((or (= (car xs) 0) (= (car xs) skip) (in-p (car xs) acc))
+           (stm-dedup (cdr xs) skip acc))
+          (t (stm-dedup (cdr xs) skip (cons (car xs) acc)))))
+
+
+  ;; Local streams: current, default, users and comm.
+  (def- stm-local (st) (!io !dyn !ffi !actors)
+    (if (not (stm-state st)) (list (c/rt-stream st))
+        (append (list (c/rt-stream st) (stm-get st "default" 0))
+                (c/drop-n (stm-get st "streams" nil) 1)
+                (list (stm-get st "comm" 0)))))
+
+  ;; Capture count upper bound.
+  (def cuda-streams-capture-count (st) (!io !dyn !ffi !actors)
+    (let ((aux (or (c/hook! st "aux-stream" nil) 0)))
+      (if (not (stm-state st))
+        (if (and (not (= aux 0)) (not (= aux (c/rt-stream st)))) 2 1)
+        (max 1 (len (stm-dedup (append (stm-local st) (list aux)) 0 nil))))))
+
+  ;; Live stream predicate.
+  (def cuda-stream-live-p (st s) (!io !dyn !ffi !actors)
+    (and (integerp s) (> s 0)
+         (or (= s (c/rt-stream st))
+        (and (c/hook! st "dlpack-active?" nil)
+             (= s (or (c/hook! st "dlpack-saved-stream" nil) -1)))
+        (and (not (= s 0))
+             (or (= s (or (c/hook! st "aux-stream" nil) -1))
+                 (= s (or (c/hook! st "aux-saved-stream" nil) -1))
+                 (= s (or (c/hook! st "cap-origin-stream" nil) -1))))
+        (and (stm-state st)
+             (or (= s (stm-get st "default" 0))
+                 (and (not (= (stm-get st "comm" 0) 0)) (= s (stm-get st "comm" 0)))
+                 (>= (stm-find-stream (stm-get st "streams" nil) s 1) 0))))))
+
+  ;; Event id validity. Zero is optional only for collective ends.
+  (def- stm-event-p (st eid) (!io !dyn !ffi !actors)
+    (and (>= eid 1) (< eid 64) (not (= (nth eid (stm-get st "events" nil)) 0))))
+
+  ;; Collective event pair, reporting wait before done.
+  (def- stm-event-pair (st wait done) (!io !dyn !ffi !actors)
+    (cond ((and (not (= wait 0)) (not (stm-event-p st wait)))
+           (c/kv-errf "ERR_INVALID_ARG" "invalid wait event id: " (str wait)))
+          ((and (not (= done 0)) (not (stm-event-p st done)))
+           (c/kv-errf "ERR_INVALID_ARG" "invalid done event id: " (str done)))
+          (t (c/kv-ok ""))))
+
+  ;; Stream waits for an event.
+  (def- stm-wait-ev (st s eid) (!io !dyn !ffi !actors)
+    (if (= eid 0) (c/kv-ok "")
+        (let ((r (drv-rc (c/cu! st "cuStreamWaitEvent"
+                                (list s (nth eid (stm-get st "events" nil)) 0)))))
+          (if (= r 0) (c/kv-ok "") (stm-cuda-err "cuStreamWaitEvent failed: " r)))))
+
+  ;; Records tracking first, then the optional user event.
+  (def- stm-record-ev (st s eid) (!io !dyn !ffi !actors)
+    (c/hook! st "track-done" (list s))
+    (if (= eid 0) (c/kv-ok "")
+        (let ((r (drv-rc (c/cu! st "cuEventRecord"
+                                (list (nth eid (stm-get st "events" nil)) s)))))
+          (if (not (= r 0)) (stm-cuda-err "cuEventRecord failed: " r)
+              (progn (stm-set! st "recorded"
+                       (c/list-set (stm-get st "recorded" nil) eid t)) (c/kv-ok ""))))))
+
+  ;; First free slot at or after one.
+  (def- stm-free (xs i n)
+    (cond ((>= i n) -1) ((= (nth i xs) 0) i) (t (stm-free xs (+ i 1) n))))
+
+  ;; STREAM_CREATE or EVENT_CREATE.
+  (def- stm-create-verb (st vid a0) (!io !dyn !ffi !actors)
+    (if (= vid 1)
+      (let ((id (stm-free (stm-get st "streams" nil) 1 16)))
+        (if (< id 0) (c/kv-err "ERR_OOM" "stream pool full (max 15)")
+            (let ((r (stm-create st a0 nil)))
+              (if (c/kv-err-p r) r
+                  (progn (stm-set! st "streams"
+                           (c/list-set (stm-get st "streams" nil) id (cdr r)))
+                         (c/kv-ok (str id)))))))
+      (let ((id (stm-free (stm-get st "events" nil) 1 64)))
+        (if (< id 0) (c/kv-err "ERR_OOM" "event pool full (max 63)")
+            (let ((r (c/cu! st "cuEventCreate" (list a0))))
+              (if (or (not (= (drv-rc r) 0)) (not (drv-v r)))
+                (stm-cuda-err "cuEventCreate failed: " (drv-rc r))
+                (progn (stm-set! st "events" (c/list-set (stm-get st "events" nil) id (drv-v r)))
+                       (stm-set! st "recorded" (c/list-set (stm-get st "recorded" nil) id nil))
+                       (c/kv-ok (str id)))))))))
+
+  ;; Sets current stream in core and cuBLAS.
+  (def- stm-activate (st target) (!io !dyn !ffi !actors)
+    (let ((r (c/hook! st "cublas-set-stream" (list target))))
+      (cond ((c/kv-err-p r) r)
+            ((and (integerp r) (not (= r 0)))
+             (c/kv-err "ERR_CUDA" "cublasSetStream_v2 failed"))
+            (t (c/hook! st "rt-stream-set!" (list target)) (c/kv-ok "")))))
+
+  ;; STREAM_SET and STREAM_CAP_SET.
+  (def- stm-set-verb (st vid sid) (!io !dyn !ffi !actors)
+    (let ((r (cuda-streams-resolve st sid)))
+      (if (c/kv-err-p r) r (stm-set2 st vid sid (cdr r)))))
+
+  ;; Promotion, join check, activation and DAG update.
+  (def- stm-set2 (st vid sid target) (!io !dyn !ffi !actors)
+    (let* ((origin (or (c/hook! st "cap-origin-stream" nil) 0))
+           (promote (and (= vid 2) (not (= target (stm-get st "default" 0)))))
+           (sync (if (and promote (not (c/hook! st "has-user-streams?" nil)))
+                     (stm-sync-handle st (stm-get st "default" 0)) (c/kv-ok ""))))
+      (cond ((c/kv-err-p sync) sync)
+            (t (if promote (c/hook! st "has-user-streams!" (list t)) nil)
+               (cond ((and (= vid 3) (not (= target origin))
+                           (not (c/ctx0 st "rt-mock?" nil))
+                           (not (stm-joined-p st target)))
+                      (c/kv-err "ERR_INVALID_ARG"
+                                "STREAM_CAP_SET: stream is not joined to active CUDA Graph capture"))
+                     (t (let ((old (c/rt-stream st)) (a (stm-activate st target)))
+                          (cond ((c/kv-err-p a) a)
+                                (t (if (= vid 2) (c/hook! st "track-detach" (list old)) nil)
+                                   (cond ((and (= vid 2) (c/ctx0 st "rt-poisoned?" nil))
+                                          (c/kv-err "ERR_SESSION_POISONED" "caller DMA drain failed"))
+                                         (t (if (not (= sid -2)) (stm-set! st "active" sid) nil)
+                                            (if (= vid 3)
+                                              (stm-dag! st 1 0 (stm-cap-slot st target)
+                                                        (= target origin)) nil)
+                                            (c/kv-ok ""))))))))))))
+
+  ;; CUDA says the stream joined this capture.
+  (def- stm-joined-p (st s) (!io !dyn !ffi !actors)
+    (let ((r (c/cu! st "cuStreamGetCaptureInfo_v2" (list s)))
+          (oid (or (c/hook! st "cap-origin-id" nil) 0)))
+      (and (pairp r) (= (car r) 0) (= (c/nth-or r 1) 1)
+           (or (= oid 0) (= (c/nth-or r 2) oid)))))
+
+  ;; STREAM_SYNC, including poison and DMA checks.
+  (def- stm-sync-verb (st sid) (!io !dyn !ffi !actors)
+    (if (and (= sid -1) (= (stm-get st "comm" 0) 0)) (c/kv-ok "")
+        (let ((r (cuda-streams-resolve st sid)))
+          (cond ((c/kv-err-p r) r)
+                (t (let ((s (stm-sync-handle st (cdr r))))
+                     (cond ((c/kv-err-p s) s)
+                           (t (c/hook! st "streams-on-sync" (list (cdr r)))
+                              (let ((p (c/hook! st "capture-check-poison" (list -1))))
+                                (cond ((c/kv-err-p p) p)
+                                      ((and (= sid 0) (not (c/hook! st "dma-sync-all" nil)))
+                                       (c/kv-err (if (c/ctx0 st "rt-poisoned?" nil)
+                                                   "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT")
+                                                 "STREAM_SYNC: SHM DMA channel fault or CUDA stream error"))
+                                      (t (c/kv-ok ""))))))))))))
+
+  ;; STREAM_FREE after workspace callbacks.
+  (def- stm-free-verb (st sid) (!io !dyn !ffi !actors)
+    (cond ((or (< sid 1) (>= sid 16) (= (nth sid (stm-get st "streams" nil)) 0))
+           (c/kv-errf "ERR_INVALID_ARG" "invalid or non-freeable stream id: " (str sid)))
+          (t (let* ((ds (nth sid (stm-get st "streams" nil))) (s (stm-sync-handle st ds)))
+               (if (c/kv-err-p s) s (stm-free2 st sid ds))))))
+
+  ;; Restores default where needed, destroys, then reports workspace failure.
+  (def- stm-free2 (st sid ds) (!io !dyn !ffi !actors)
+    (let ((a (if (= (c/rt-stream st) ds)
+                 (let ((r (stm-activate st (stm-get st "default" 0))))
+                   (if (c/kv-err-p r) r (progn (stm-set! st "active" 0) r))) (c/kv-ok ""))))
+      (cond ((c/kv-err-p a) a)
+            (t (c/hook! st "stream-freeing" (list ds (stm-get st "default" 0)))
+               (c/hook! st "streams-on-sync" (list ds))
+               (let ((pa (or (c/hook! st "paged-attn-on-stream-free" (list ds)) 0))
+                     (kv (kvq/cuda-kv-quant-on-stream-free! st ds)))
+                 (let ((dr (drv-rc (c/cu! st "cuStreamDestroy_v2" (list ds)))))
+                   (stm-set! st "streams" (c/list-set (stm-get st "streams" nil) sid 0))
+                   (cond ((not (= dr 0)) (stm-cuda-err "cuStreamDestroy_v2 failed: " dr))
+                         ((or (not (= pa 0)) (not (= kv 0)))
+                          (stm-cuda-err "stream workspace cuMemFree_v2 failed: "
+                                        (if (not (= pa 0)) pa kv)))
+                         (t (c/kv-ok "")))))))))
+
+  ;; EVENT_RECORD and STREAM_WAIT_EVENT, with capture DAG updates.
+  (def- stm-event-verb (st vid a0 a1) (!io !dyn !ffi !actors)
+    (let ((eid (if (= vid 8) a0 a1)) (sid (if (= vid 8) a1 a0)))
+      (cond ((not (stm-event-p st eid))
+             (c/kv-errf "ERR_INVALID_ARG" "invalid event id: " (str eid)))
+            (t (let ((r (cuda-streams-resolve st sid)))
+                 (cond ((c/kv-err-p r) r)
+                       (t (let ((x (if (= vid 8) (stm-record-ev st (cdr r) eid)
+                                       (stm-wait-ev st (cdr r) eid))))
+                            (cond ((c/kv-err-p x) x)
+                                  (t (if (c/rt-capturing-p st)
+                                       (stm-dag! st (if (= vid 8) 2 3) eid
+                                                 (stm-cap-slot st (cdr r))
+                                                 (and (= vid 9)
+                                                      (= (cdr r) (or (c/hook! st "cap-origin-stream" nil) -1)))) nil)
+                                     (c/kv-ok "")))))))))))
+
+  ;; EVENT_SYNC, EVENT_ELAPSED_MS and EVENT_FREE.
+  (def- stm-event-end (st vid a0 a1) (!io !dyn !ffi !actors)
+    (cond ((and (= vid 10) (not (stm-event-p st a0)))
+           (c/kv-errf "ERR_INVALID_ARG" "invalid event id: " (str a0)))
+          ((and (= vid 11)
+                (not (and (stm-event-p st a0) (stm-event-p st a1)
+                          (nth a0 (stm-get st "recorded" nil))
+                          (nth a1 (stm-get st "recorded" nil)))))
+           (c/kv-errf "ERR_INVALID_ARG" "invalid or unrecorded event ids: "
+                      (str a0) " " (str a1)))
+          ((= vid 12) (if (not (stm-event-p st a0))
+                        (c/kv-errf "ERR_INVALID_ARG" "invalid event id: " (str a0))
+                        (let ((ev (nth a0 (stm-get st "events" nil))))
+                          (stm-set! st "events" (c/list-set (stm-get st "events" nil) a0 0))
+                          (stm-set! st "recorded" (c/list-set (stm-get st "recorded" nil) a0 nil))
+                          (let ((r (drv-rc (c/cu! st "cuEventDestroy_v2" (list ev)))))
+                            (if (= r 0) (c/kv-ok "")
+                                (stm-cuda-err "cuEventDestroy_v2 failed: " r))))))
+          (t (stm-event-sync st vid a0 a1))))
+
+  ;; Event synchronization poisons on driver failure.
+  (def- stm-event-sync (st vid a0 a1) (!io !dyn !ffi !actors)
+    (let ((r (drv-rc (c/cu! st "cuEventSynchronize"
+                            (list (nth (if (= vid 10) a0 a1) (stm-get st "events" nil)))))))
+      (cond ((not (= r 0)) (c/ctx0 st "rt-poison!" nil)
+             (c/kv-errf "ERR_SESSION_POISONED" "cuEventSynchronize failed: " (str r)))
+            ((= vid 10) (let ((p (c/hook! st "capture-check-poison" (list -1))))
+                          (if (c/kv-err-p p) p (c/kv-ok ""))))
+            (t (let ((e (c/cu! st "cuEventElapsedTime"
+                               (list (nth a0 (stm-get st "events" nil))
+                                     (nth a1 (stm-get st "events" nil))))))
+                 (if (not (= (drv-rc e) 0))
+                   (stm-cuda-err "cuEventElapsedTime failed: " (drv-rc e))
+                   (c/kv-ok (stm-fmt6 (drv-v e)))))))))
+
+  ;; Six decimal places, matching the wire reply.
+  (def- stm-fmt6 (x)
+    (let* ((v (if (f64p x) x 0.0)) (neg (f64< v 0.0))
+           (a (if neg (f64- 0.0 v) v)) (n (int (f64+ (f64* a 1000000.0) 0.5)))
+           (frac (mod n 1000000)) (fs (str frac)))
+      (cat (if neg "-" "") (str (/ n 1000000)) "."
+           (sub "000000" 0 (- 6 (len fs))) fs)))
+
+  ;; Pool verbs 1 through 12.
+  (def- stm-pool-rpc (st vid a0 a1) (!io !dyn !ffi !actors)
+    (let ((r (if (and (>= vid 2) (<= vid 4)) (stm-pool st) (cuda-streams-ensure! st))))
+      (cond ((c/kv-err-p r) r)
+            ((or (= vid 1) (= vid 7)) (stm-create-verb st vid a0))
+            ((or (= vid 2) (= vid 3)) (stm-set-verb st vid a0))
+            ((= vid 4) (c/kv-ok (str (stm-get st "active" 0))))
+            ((= vid 5) (stm-sync-verb st a0))
+            ((= vid 6) (stm-free-verb st a0))
+            ((or (= vid 8) (= vid 9)) (stm-event-verb st vid a0 a1))
+            (t (stm-event-end st vid a0 a1)))))
+
+  ;; Lazily creates H2D and D2H streams plus four handoff events.
+  (def cuda-streams-ensure-copy! (st) (!io !dyn !ffi !actors)
+    (cond ((or (not (c/rt-is-cuda st)) (c/ctx0 st "rt-poisoned?" nil)
+               (c/rt-capturing-p st)) nil)
+          ((c/kv-err-p (stm-pool st)) nil)
+          ((stm-get st "copy-ready" nil) (stm-copy-values st))
+          (t (let ((a (stm-copy-make st (list "h2d" "d2h") t)))
+               (if (not a) nil
+                   (let ((b (stm-copy-make st
+                              (list "h2d-done" "d2h-ready" "d2h-done" "comp-done") nil)))
+                     (if b (progn (stm-set! st "copy-ready" t) (stm-copy-values st)) nil)))))))
+
+  ;; Copy resource values.
+  (def- stm-copy-values (st) (!io !dyn !ffi !actors)
+    (list (stm-get st "h2d" 0) (stm-get st "d2h" 0) (stm-get st "h2d-done" 0)
+          (stm-get st "d2h-ready" 0) (stm-get st "d2h-done" 0) (stm-get st "comp-done" 0)))
+
+  ;; Creates missing copy streams or events in order.
+  (def- stm-copy-make (st ks stream-p) (!io !dyn !ffi !actors)
+    (cond ((null ks) t)
+          ((not (= (stm-get st (car ks) 0) 0)) (stm-copy-make st (cdr ks) stream-p))
+          (t (let ((r (if stream-p (stm-create st (stm-get st "prio-least" 0) nil)
+                          (let ((e (c/cu! st "cuEventCreate" (list 2))))
+                            (if (= (drv-rc e) 0) (c/kv-ok (drv-v e)) (c/kv-err "x" "x"))))))
+               (if (c/kv-err-p r) nil
+                   (progn (stm-set! st (car ks) (cdr r))
+                          (stm-copy-make st (cdr ks) stream-p)))))))
+
+  ;; Syncs handles in order, stopping at the first failure.
+  (def- stm-sync-list (st xs) (!io !dyn !ffi !actors)
+    (cond ((null xs) t)
+          ((= (car xs) 0) (stm-sync-list st (cdr xs)))
+          (t (and (not (c/kv-err-p (stm-sync-handle st (car xs))))
+                  (stm-sync-list st (cdr xs))))))
+
+  ;; Drains copy streams if present.
+  (def cuda-streams-sync-copy (st) (!io !dyn !ffi !actors)
+    (or (not (stm-state st))
+        (stm-sync-list st (list (stm-get st "h2d" 0) (stm-get st "d2h" 0)))))
+
+  ;; Communication streams and timeout metadata from pool and groups.
+  (def- stm-comm-info (st) (!io !dyn !ffi !actors)
+    (let* ((gs (or (c/hook! st "dist-groups" nil) nil))
+           (pool (if (stm-state st)
+                     (cons (stm-get st "comm" 0) (stm-get st "lanes" nil)) nil))
+           (all (stm-dedup (append pool (stm-group-streams gs)) 0 nil)))
+      (list all (max 5000 (stm-group-timeout gs 0)) gs)))
+
+  ;; Active local group communication streams.
+  (def- stm-group-streams (gs)
+    (if (null gs) nil
+        (cons (if (and (mf (car gs) "active" nil) (not (mf (car gs) "foreign" nil)))
+                (mf (car gs) "nccl-comm-stream" 0) 0)
+              (stm-group-streams (cdr gs)))))
+
+  ;; Largest live NCCL timeout.
+  (def- stm-group-timeout (gs acc)
+    (if (null gs) acc
+        (stm-group-timeout (cdr gs)
+          (if (and (mf (car gs) "active" nil) (mf (car gs) "is-nccl" nil)
+                   (or (not (= (mf (car gs) "nccl-comm" 0) 0)) (mf (car gs) "aborted" nil)))
+            (max acc (mf (car gs) "timeout-ms" 0)) acc))))
+
+  ;; Polls communication streams. Only teardown aborts groups, then retries.
+  (def cuda-streams-wait-comm (st teardown) (!io !dyn !ffi !actors)
+    (cond ((not (c/rt-is-cuda st)) t)
+          ((c/ctx0 st "rt-poisoned?" nil) nil)
+          (t (let* ((info (stm-comm-info st)) (xs (nth 0 info))
+                    (ov (c/ctx1 st "rt-env" "ALIEN_ML_NCCL_TIMEOUT_MS" nil))
+                    (timeout (stm-timeout ov teardown (nth 1 info))))
+               (cond ((null xs) t)
+                     ((stm-poll-all st xs timeout) t)
+                     ((not teardown) nil)
+                     (t (c/hook! st "nccl-abort-groups" (list (nth 2 info)))
+                        (if (stm-poll-all st xs 10000) t
+                            (progn (c/ctx0 st "rt-poison!" nil) nil))))))))
+
+  ;; Timeout override with the old nonnegative rule.
+  (def- stm-timeout (s teardown cur)
+    (let ((v (if s (c/parse-i64 s) nil)))
+      (if (and (integerp v) (>= v 0) (or (not teardown) (> v 0))) v cur)))
+
+  ;; One bounded poll per stream through P2P's clock-aware hook.
+  (def- stm-poll-all (st xs budget) (!io !dyn !ffi !actors)
+    (or (null xs)
+        (and (not (c/hook! st "p2p-poll-cu" (list (car xs) budget)))
+             (stm-poll-all st (cdr xs) budget))))
+
+  ;; Rejoins side streams and restores capture origin.
+  (def cuda-streams-rejoin-captured! (st) (!io !dyn !ffi !actors)
+    (let ((origin (or (c/hook! st "cap-origin-stream" nil) 0)))
+      (if (= origin 0) nil
+          (progn (stm-rejoin-list st (stm-dedup (stm-local st) origin nil) origin)
+                 (if (stm-state st)
+                   (stm-set! st "active" (or (c/hook! st "cap-origin-sid" nil) 0)) nil)
+                 (c/hook! st "rt-stream-set!" (list origin))
+                 (c/hook! st "cublas-set-stream" (list origin)) t))))
+
+  ;; Event-joins each joined side stream.
+  (def- stm-rejoin-list (st xs origin) (!io !dyn !ffi !actors)
+    (if (null xs) nil
+        (progn (if (or (c/ctx0 st "rt-mock?" nil) (stm-joined-p st (car xs)))
+                 (let ((ev (or (c/hook! st "cap-rejoin-event" nil) 0)))
+                   (if (= ev 0) nil
+                       (progn (c/cu! st "cuEventRecord" (list ev (car xs)))
+                              (c/cu! st "cuStreamWaitEvent" (list origin ev 0))))) nil)
+               (stm-rejoin-list st (cdr xs) origin))))
+
+  ;; Ends stray captures. True means stuck or unverifiable.
+  (def cuda-streams-cleanup-unjoined (st origin) (!io !dyn !ffi !actors)
+    (let* ((extra (if (stm-state st)
+                      (append (list (stm-get st "h2d" 0) (stm-get st "d2h" 0))
+                              (stm-get st "lanes" nil)) nil))
+           (xs (stm-dedup (append (list origin (c/rt-stream st)
+                                        (or (c/hook! st "aux-stream" nil) 0)
+                                        (or (c/hook! st "nvfp4-aux-stream" nil) 0))
+                                  (stm-local st) extra) 0 nil)))
+      (if (stm-state st) (stm-set! st "active" (or (c/hook! st "cap-origin-sid" nil) 0)) nil)
+      (if (not (= origin 0)) (c/hook! st "rt-stream-set!" (list origin)) nil)
+      (or (null xs) (stm-cleanup-list st xs nil))))
+
+  ;; Capture cleanup worker.
+  (def- stm-cleanup-list (st xs stuck) (!io !dyn !ffi !actors)
+    (if (null xs) stuck
+        (let ((r (c/cu! st "cuStreamGetCaptureInfo_v2" (list (car xs)))))
+          (cond ((or (not (pairp r)) (not (= (car r) 0)))
+                 (stm-cleanup-list st (cdr xs) t))
+                ((= (c/nth-or r 1) 0) (stm-cleanup-list st (cdr xs) stuck))
+                (t (let ((e (c/cu! st "cuStreamEndCapture" (list (car xs)))))
+                     (if (drv-v e) (c/cu! st "cuGraphDestroy" (list (drv-v e))) nil)
+                     (let ((a (c/cu! st "cuStreamGetCaptureInfo_v2" (list (car xs)))))
+                       (stm-cleanup-list st (cdr xs)
+                         (or stuck (not (pairp a)) (not (= (car a) 0))
+                             (not (= (c/nth-or a 1) 0)))))))))))
+
+  ;; Drains comm and local work, freeing parked blocks only after proof.
+  (def cuda-streams-drain-all (st teardown) (!io !dyn !ffi !actors)
+    (and (not (c/ctx0 st "rt-poisoned?" nil))
+         (cuda-streams-wait-comm st teardown)
+         (stm-sync-list st (stm-dedup (append (stm-local st)
+                                              (if (stm-state st)
+                                                (list (stm-get st "h2d" 0) (stm-get st "d2h" 0)) nil)
+                                              (or (c/hook! st "side-streams" nil) nil)) 0 nil))
+         (or (not teardown) (c/hook! st "plan-join-async-all" nil))
+         (progn (stm-free-parked st) t)))
+
+  ;; Frees parked allocations.
+  (def- stm-free-parked (st) (!io !dyn !ffi !actors)
+    (if (and (stm-state st) (not (c/rt-capturing-p st)))
+      (progn (stm-free-ptrs st (stm-get st "parked" nil)) (stm-set! st "parked" nil)) nil))
+
+  ;; Frees pointers in order.
+  (def- stm-free-ptrs (st xs) (!io !dyn !ffi !actors)
+    (if (null xs) nil
+        (progn (if (not (= (car xs) 0)) (c/cu! st "cuMemFree_v2" (list (car xs))) nil)
+               (stm-free-ptrs st (cdr xs)))))
+
+  ;; Parks a busy allocation for later release.
+  (def cuda-streams-park! (st p) (!io !dyn !ffi !actors)
+    (and (integerp p) (> p 0) (stm-state st)
+         (progn (stm-set! st "parked" (append (stm-get st "parked" nil) (list p))) t)))
+
+  ;; NCCL reduction operation.
+  (def- stm-nccl-op (s)
+    (cond ((equal s "sum") 0) ((equal s "prod") 1) ((equal s "max") 2)
+          ((equal s "min") 3) ((or (equal s "mean") (equal s "avg")) 4) (t -1)))
+
+  ;; Active NCCL group.
+  (def- stm-nccl-pg (st pg-id what) (!io !dyn !ffi !actors)
+    (let ((r (cuda-streams-ensure! st)))
+      (cond ((c/kv-err-p r) r)
+            (t (let ((pg (c/hook! st "dist-get-group" (list pg-id))))
+                 (cond ((c/kv-err-p pg) pg)
+                       ((or (not (mapp pg)) (not (= (mf pg "pg-id" -1) pg-id))
+                            (< pg-id 0) (>= pg-id 16) (<= (mf pg "world-size" 0) 0)
+                            (< (mf pg "rank" -1) 0) (>= (mf pg "rank" 0) (mf pg "world-size" 0))
+                            (not (mf pg "is-nccl" nil)) (<= (mf pg "nccl-comm" 0) 0))
+                        (c/kv-errf "ERR_INVALID_ARG" what " requires an active nccl process group"))
+                       (t (c/kv-ok pg))))))))
+
+  ;; Single collective plan as (count p2p-op), or negative code.
+  (def- stm-plan-coll (kind world root op dt-ok a b)
+    (cond ((or (not a) (not b)) -1)
+          ((or (not (c/tensorslot-is-cuda a)) (not (c/tensorslot-is-cuda b))) -2)
+          ((not (= (sdt a) (sdt b))) -3)
+          ((not dt-ok) -4)
+          (t (let ((p2p (cond ((= op 0) 0) ((= op 4) 1) ((= op 2) 2) (t -1))))
+               (cond ((= kind 1) (cond ((< op 0) -5) ((not (= (snum a) (snum b))) -6)
+                                       (t (list (snum a) p2p))))
+                     ((= kind 2) (if (or (< (snum a) 0) (<= world 0)
+                                          (not (= (snum b) (* (snum a) world)))) -6
+                                     (list (snum a) -1)))
+                     ((= kind 3) (cond ((< op 0) -5)
+                                       ((or (<= world 0) (< (snum a) 0)
+                                            (not (= (mod (snum a) world) 0))
+                                            (not (= (snum b) (/ (snum a) world)))) -6)
+                                       (t (list (snum b) p2p))))
+                     ((= kind 4) (if (or (< root 0) (>= root world)
+                                          (not (= (snum a) (snum b)))) -6 (list (snum a) -1)))
+                     ((= kind 5) (cond ((= (sptr a) (sptr b)) -7)
+                                       ((or (<= world 0) (< (snum a) 0)
+                                            (not (= (snum a) (snum b)))
+                                            (not (= (mod (snum a) world) 0))) -6)
+                                       (t (list (/ (snum a) world) -1))))
+                     (t -6))))))
+
+  ;; Validates tensors and returns slots, NCCL dtype, op and plan.
+  (def- stm-validate-coll (st kind pg ih oh op-str root) (!io !dyn !ffi !actors)
+    (let* ((a (c/tensor-get st ih)) (b (c/tensor-get st oh))
+           (ndt (if a (c/hook! st "dtype-to-nccl" (list (sdt a))) nil))
+           (op (if op-str (stm-nccl-op op-str) 0))
+           (pl (stm-plan-coll kind (mf pg "world-size" 0) root op
+                              (and a (integerp ndt) (>= ndt 0)) a b)))
+      (if (integerp pl)
+        (c/kv-errf (if (= pl -1) "ERR_STALE_HANDLE" "ERR_INVALID_ARG")
+                   "collective kind " (str kind) " validation failed (code=" (str pl) ")")
+        (c/kv-ok (list a b ndt (if (>= op 0) op 0) pl)))))
+
+  ;; Lane for a group, falling back only to comm.
+  (def- stm-lane (st id) (!io !dyn !ffi !actors)
+    (cond ((or (< id 0) (>= id 16))
+           (c/kv-errf "ERR_INVALID_ARG" "invalid pg_id " (str id) " for comm lane"))
+          ((not (= (nth id (stm-get st "lanes" nil)) 0))
+           (c/kv-ok (nth id (stm-get st "lanes" nil))))
+          (t (let ((o (stm-comm-open st)))
+               (if (c/kv-err-p o) o
+                   (let* ((r (stm-create st (stm-get st "prio-greatest" 0) t))
+                          (s (if (c/kv-err-p r) (cdr o) (cdr r))))
+                     (stm-set! st "lanes" (c/list-set (stm-get st "lanes" nil) id s))
+                     (c/kv-ok s)))))))
+
+  ;; Lane collective launch with event ends and sequence.
+  (def- stm-lane-launch (st pg kind a b count ndt op root wait done) (!io !dyn !ffi !actors)
+    (let* ((id (mf pg "pg-id" 0)) (lr (stm-lane st id)))
+      (cond ((c/kv-err-p lr) lr)
+            (t (let ((s (cdr lr)) (w (stm-wait-ev st (cdr lr) wait)))
+                 (cond ((c/kv-err-p w) w)
+                       (t (stm-set! st "lane-seq"
+                            (c/list-set (stm-get st "lane-seq" nil) id
+                                        (+ (nth id (stm-get st "lane-seq" nil)) 1)))
+                          (let ((r (if (<= count 0) (c/kv-ok "")
+                                       (progn (if (= s (stm-get st "comm" 0))
+                                                (c/hook! st "track-stream" (list id s)) nil)
+                                              (c/hook! st "dist-nccl-launch"
+                                                       (list pg kind a b count ndt op root s))))))
+                            (if (c/kv-err-p r)
+                              (progn (c/hook! st "track-done" (list s)) r)
+                              (stm-record-ev st s done))))))))))
+
+  ;; Async single collective.
+  (def- stm-async-coll (st kind pg-id ih oh op root wait done) (!io !dyn !ffi !actors)
+    (let ((g (stm-nccl-pg st pg-id "async NCCL")))
+      (cond ((c/kv-err-p g) g)
+            ((c/kv-err-p (stm-event-pair st wait done)) (stm-event-pair st wait done))
+            (t (let ((v (stm-validate-coll st kind (cdr g) ih oh op root)))
+                 (if (c/kv-err-p v) v
+                     (let ((x (cdr v)))
+                       (stm-lane-launch st (cdr g) kind (sptr (nth 0 x)) (sptr (nth 1 x))
+                                        (nth 0 (nth 4 x)) (nth 2 x) (nth 3 x) root
+                                        wait done))))))))
+
+  ;; Capture collective: P2P, then SHM DMA, then NCCL.
+  (def- stm-capture-coll (st kind pg-id ih oh op) (!io !dyn !ffi !actors)
+    (let ((g (stm-nccl-pg st pg-id "capture collective")))
+      (if (c/kv-err-p g) g
+          (let ((v (stm-validate-coll st kind (cdr g) ih oh op 0)))
+            (if (c/kv-err-p v) v (stm-capture2 st kind (cdr g) (cdr v)))))))
+
+  ;; Capture path selection.
+  (def- stm-capture2 (st kind pg x) (!io !dyn !ffi !actors)
+    (let* ((pl (nth 4 x)) (s (c/rt-stream st)))
+      (cond ((= (nth 0 pl) 0) (c/kv-ok "noop"))
+            ((and (= kind 1) (>= (nth 1 pl) 0)
+                  (c/hook! st "p2p-ar-eligible?" (list pg (nth 0 x) (nth 1 pl))))
+             (let ((r (c/hook! st "p2p-ar-launch" (list pg (nth 0 x) (nth 1 x) (nth 1 pl) s))))
+               (if (c/kv-err-p r) r (c/kv-ok "p2p"))))
+            (t (let ((d (c/hook! st "dma-cap-coll"
+                                (list pg kind (nth 0 x) (nth 1 x) (nth 1 pl) s))))
+                 (cond ((c/kv-err-p d) d)
+                       ((and (integerp d) (> d 0)) (c/kv-ok "shm_dma"))
+                       ((and (integerp d) (< d 0))
+                        (c/kv-err "ERR_DIST_NCCL" "capture DMA collective failed"))
+                       (t (stm-capture-nccl st kind pg x s))))))))
+
+  ;; Direct NCCL capture launch.
+  (def- stm-capture-nccl (st kind pg x s) (!io !dyn !ffi !actors)
+    (let ((pre (c/hook! st "nccl-before-launch" (list pg))))
+      (cond ((c/kv-err-p pre) pre)
+            (t (let* ((name (nth (- kind 1) (list "ncclAllReduce" "ncclAllGather" "ncclReduceScatter")))
+                      (args (if (= kind 2)
+                              (list (sptr (nth 0 x)) (sptr (nth 1 x)) (nth 0 (nth 4 x))
+                                    (nth 2 x) (mf pg "nccl-comm" 0) s)
+                              (list (sptr (nth 0 x)) (sptr (nth 1 x)) (nth 0 (nth 4 x))
+                                    (nth 2 x) (nth 3 x) (mf pg "nccl-comm" 0) s)))
+                      (r (drv-rc (c/nccl! st name args))))
+                 (c/hook! st "track-done" (list s))
+                 (cond ((= r 0) (c/kv-ok "nccl"))
+                       (t (if (not (c/rt-capturing-p st))
+                            (c/hook! st "nccl-abort-comm" (list (mf pg "pg-id" 0))) nil)
+                          (c/kv-errf "ERR_DIST_NCCL" "capture NCCL op " (str kind)
+                                     " failed: " (str r)))))))))
+
+  ;; Fused capture allreduce and RMSNorm validation code.
+  (def- stm-plan-ar-rms (ss rows cols eps has-res)
+    (cond ((or (= rows 0) (< cols 8) (not (= (u64-and cols 7) 0))
+               (not (and (c/finite-f64-p eps) (not (f64< eps 0.0))))) -1)
+          ((< (* rows cols) 0) -2)
+          ((or (not (nth 0 ss)) (not (nth 2 ss)) (not (nth 3 ss))
+               (and has-res (not (nth 1 ss)))) -3)
+          ((any-p (lambda (i) (and (nth i ss)
+                                   (or (not (c/tensorslot-is-cuda (nth i ss)))
+                                       (not (= (sdt (nth i ss)) 8))))) (list 0 1 2 3)) -4)
+          ((or (not (= (snum (nth 0 ss)) (* rows cols)))
+               (not (= (snum (nth 3 ss)) (* rows cols)))
+               (not (= (snum (nth 2 ss)) cols))
+               (and has-res (not (= (snum (nth 1 ss)) (* rows cols))))) -5)
+          ((not (= (u64-and (u64-or (sptr (nth 0 ss))
+                                (u64-or (sptr (nth 2 ss))
+                                      (u64-or (sptr (nth 3 ss)) (sptr (nth 1 ss))))) 15) 0)) -6)
+          ((c/overlap-p (nth 2 ss) (nth 3 ss)) -7)
+          ((and (not (= (sptr (nth 0 ss)) (sptr (nth 3 ss))))
+                (c/overlap-p (nth 0 ss) (nth 3 ss))) -8)
+          ((and has-res (not (= (sptr (nth 1 ss)) (sptr (nth 3 ss))))
+                (c/overlap-p (nth 1 ss) (nth 3 ss))) -9)
+          (t 0)))
+
+  ;; Slots for handles.
+  (def- stm-slots (st hs) (!io !dyn !ffi !actors)
+    (if (null hs) nil (cons (c/tensor-get st (car hs)) (stm-slots st (cdr hs)))))
+
+  ;; NCCL_ALLREDUCE_RMSNORM_CAPTURE.
+  (def- stm-ar-rms (st pg-id hs rows cols eps) (!io !dyn !ffi !actors)
+    (let ((g (stm-nccl-pg st pg-id "NCCL_ALLREDUCE_RMSNORM_CAPTURE")))
+      (if (c/kv-err-p g) g
+          (let* ((ss (stm-slots st hs))
+                 (rc (stm-plan-ar-rms ss rows cols eps (not (= (nth 1 hs) 0)))))
+            (if (not (= rc 0))
+              (c/kv-errf (if (= rc -3) "ERR_STALE_HANDLE" "ERR_INVALID_ARG")
+                         "NCCL_ALLREDUCE_RMSNORM_CAPTURE invalid args/shape/alignment/alias (code="
+                         (str rc) ")")
+              (stm-ar-rms2 st (cdr g) pg-id hs ss rows cols eps))))))
+
+  ;; DMA fused path or reduction plus RMSNorm.
+  (def- stm-ar-rms2 (st pg pg-id hs ss rows cols eps) (!io !dyn !ffi !actors)
+    (let ((d (c/hook! st "dma-cap-ar-rmsnorm" (list pg ss rows cols eps (c/rt-stream st)))))
+      (cond ((c/kv-err-p d) d)
+            ((and (integerp d) (> d 0)) (c/kv-ok "shm_dma_fused"))
+            ((and (nth 1 ss) (c/overlap-p (nth 1 ss) (nth 3 ss)))
+             (c/kv-err "ERR_INVALID_ARG"
+                       "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual and out"))
+            ((not (c/hook! st "dma-rmsnorm-ready?" (list pg)))
+             (c/kv-err "ERR_NO_CUDA" "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm module unavailable"))
+            (t (let ((ar (stm-capture-coll st 1 pg-id (nth 0 hs) (nth 3 hs) "sum")))
+                 (cond ((c/kv-err-p ar) ar)
+                       (t (if (or (equal (cdr ar) "shm_dma") (equal (cdr ar) "p2p"))
+                            (c/hook! st "nccl-track-fallback" (list pg)) nil)
+                          (let ((ok (c/hook! st "dma-cap-rmsnorm-fallback"
+                                             (list pg-id (cdr ar) (sptr (nth 3 ss))
+                                                   (sptr (nth 1 ss)) (sptr (nth 2 ss))
+                                                   (sptr (nth 3 ss)) rows cols eps
+                                                   (c/rt-stream st)))))
+                            (c/hook! st "track-done" (list (c/rt-stream st)))
+                            (if ok (c/kv-ok (cat "fallback_" (cdr ar)))
+                                (c/kv-err "ERR_CUDA"
+                                          "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm launch failed"))))))))))
+
+  ;; Bucket allreduce plan, or (err-code idx).
+  (def- stm-bucket-ar-plan (pairs) (stm-bar-go pairs 0 nil nil 0 0 t 0 nil))
+
+  ;; Worker preserving first error and nonempty order.
+  (def- stm-bar-go (pairs i dt ne tn tb inplace amask outs)
+    (cond ((null pairs)
+           (if (stm-dup-p outs) (list -5 0)
+               (put (put (put (put (put (put (map) "ne" (reverse ne))
+                          "dt" (or dt 0)) "numel" tn) "bytes" tb)
+                          "inplace" inplace) "amask" amask)))
+          (t (let ((a (nth 0 (car pairs))) (b (nth 1 (car pairs))))
+               (cond ((or (not a) (not b)) (list -1 i))
+                     ((or (not (c/tensorslot-is-cuda a)) (not (c/tensorslot-is-cuda b)))
+                      (list -2 i))
+                     ((or (not (= (sdt a) (sdt b))) (not (= (snum a) (snum b)))
+                          (< (snum a) 0) (< (c/tensorslot-nbytes a) 0)) (list -3 i))
+                     ((and dt (not (= dt (sdt a)))) (list -4 i))
+                     ((= (snum a) 0)
+                      (stm-bar-go (cdr pairs) (+ i 1) (or dt (sdt a)) ne tn tb
+                                  inplace amask outs))
+                     (t (stm-bar-go (cdr pairs) (+ i 1) (or dt (sdt a)) (cons i ne)
+                                    (+ tn (snum a)) (+ tb (c/tensorslot-nbytes a))
+                                    (and inplace (= (sptr a) (sptr b)))
+                                    (u64-or amask (u64-or (c/tensorslot-nbytes a)
+                                                      (u64-or (sptr a) (sptr b))))
+                                    (cons (sptr b) outs))))))))
+
+  ;; Duplicate integer check.
+  (def- stm-dup-p (xs) (and xs (or (in-p (car xs) (cdr xs)) (stm-dup-p (cdr xs)))))
+
+  ;; FSDP bucket plan.
+  (def- stm-bucket-fsdp-plan (pairs kind world)
+    (if (or (<= world 0) (and (not (= kind 2)) (not (= kind 3)))) (list -3 0)
+        (stm-fsdp-go pairs kind world 0 nil nil nil)))
+
+  ;; FSDP worker.
+  (def- stm-fsdp-go (pairs kind world i ne counts outs)
+    (cond ((null pairs) (if (stm-dup-p outs) (list -5 0)
+                            (put (put (map) "ne" (reverse ne)) "counts" (reverse counts))))
+          (t (let* ((a (nth 0 (car pairs))) (b (nth 1 (car pairs)))
+                    (cnt (if a (if (= kind 2) (snum a) (snum b)) 0)))
+               (cond ((or (not a) (not b)) (list -1 i))
+                     ((or (not (c/tensorslot-is-cuda a)) (not (c/tensorslot-is-cuda b))
+                          (not (= (sdt a) (sdt b)))) (list -2 i))
+                     ((or (< (snum a) 0)
+                          (and (= kind 2) (not (= (snum b) (* (snum a) world))))
+                          (and (= kind 3) (or (not (= (mod (snum a) world) 0))
+                                              (not (= (snum b) (/ (snum a) world))))))
+                      (list -3 i))
+                     ((= cnt 0) (stm-fsdp-go (cdr pairs) kind world (+ i 1) ne counts outs))
+                     (t (stm-fsdp-go (cdr pairs) kind world (+ i 1) (cons i ne)
+                                     (cons cnt counts) (cons (sptr b) outs))))))))
+
+  ;; Bucket PTX thunk.
+  (def- stm-ptx () (stm-emit/emit-streams-ptx))
+
+  ;; Flat staging buffer, syncing comm before growth. The record forgets the
+  ;; old buffer as soon as it's freed. If the bigger allocation then fails,
+  ;; neither a smaller bucket nor shutdown can touch the freed address.
+  (def- stm-flat (st need) (!io !dyn !ffi !actors)
+    (cond ((and (not (= (stm-get st "flat" 0) 0)) (<= need (stm-get st "flat-cap" 0)))
+           (c/kv-ok (stm-get st "flat" 0)))
+          (t (let ((s (if (= (stm-get st "flat" 0) 0) (c/kv-ok "")
+                          (stm-sync-handle st (stm-get st "comm" 0)))))
+               (cond ((c/kv-err-p s) s)
+                     (t (if (not (= (stm-get st "flat" 0) 0))
+                          (progn (c/cu! st "cuMemFree_v2" (list (stm-get st "flat" 0)))
+                                 (stm-set! st "flat" 0) (stm-set! st "flat-cap" 0)) nil)
+                        (let* ((sz (c/align-up need 256))
+                               (r (c/cu! st "cuMemAlloc_v2" (list sz))))
+                          (if (or (not (= (drv-rc r) 0)) (not (drv-v r)))
+                            (c/kv-errf "ERR_OOM" "failed to alloc " (str sz)
+                                       " bytes for NCCL bucket staging buffer (err="
+                                       (str (drv-rc r)) ")")
+                            (progn (stm-set! st "flat" (drv-v r))
+                                   (stm-set! st "flat-cap" sz) (c/kv-ok (drv-v r)))))))))))
+
+  ;; Sixteen metadata ring slots. A slot enters the record only once it's
+  ;; complete, so after a failure the finished ones stay usable, shutdown can
+  ;; free them, and the next attempt resumes at the first missing slot.
+  (def- stm-meta-ring (st) (!io !dyn !ffi !actors)
+    (cond ((stm-get st "meta-ready" nil) (c/kv-ok ""))
+          ((>= (len (stm-get st "meta-dev" nil)) 16)
+           (stm-set! st "meta-flight" (c/list-pad nil 16 nil))
+           (stm-set! st "meta-idx" 0) (stm-set! st "meta-ready" t) (c/kv-ok ""))
+          (t (let ((r (stm-meta-slot st 12296)))
+               (if (c/kv-err-p r) r (stm-meta-ring st))))))
+
+  ;; Allocates one slot of 3 * 512 + 1 words: host memory, which stays pageable
+  ;; when it can't be pinned, device memory and an event. A slot that can't be
+  ;; completed gives back what it already got.
+  (def- stm-meta-slot (st bytes) (!io !dyn !ffi !actors)
+    (let* ((h (stm-new-handle (c/cu! st "cuMemHostAlloc" (list bytes 0))))
+           (d (stm-new-handle (c/cu! st "cuMemAlloc_v2" (list bytes))))
+           (e0 (if (> d 0) (stm-new-handle (c/cu! st "cuEventCreate" (list 2))) 0))
+           (e (if (and (> d 0) (= e0 0))
+                (stm-new-handle (c/cu! st "cuEventCreate" (list 0))) e0)))
+      (cond ((= e 0)
+             (stm-free-ptrs st (list d))
+             (if (> h 0) (c/cu! st "cuMemFreeHost" (list h)) nil)
+             (if (= d 0)
+               (c/kv-err "ERR_OOM" "failed to alloc bucket device metadata")
+               (c/kv-err "ERR_CUDA" "failed to create bucket ring event")))
+            (t (stm-push! st "meta-host" h) (stm-push! st "meta-pinned" (> h 0))
+               (stm-push! st "meta-dev" d) (stm-push! st "meta-ev" e) (c/kv-ok "")))))
+
+  ;; Handle from a create call, or 0 when the call failed.
+  (def- stm-new-handle (r)
+    (if (and (= (drv-rc r) 0) (integerp (drv-v r)) (> (drv-v r) 0)) (drv-v r) 0))
+
+  ;; Appends to a list field of the pool.
+  (def- stm-push! (st k v) (!io !dyn !ffi !actors)
+    (stm-set! st k (append (stm-get st k nil) (list v))))
+
+  ;; Metadata words and layout for nonempty pairs.
+  (def- stm-meta-words (pairs ne inplace amask flat)
+    (let* ((wsh (cond ((= (u64-and amask 7) 0) 3) ((= (u64-and amask 3) 0) 2)
+                      ((= (u64-and amask 1) 0) 1) (t 0)))
+           (srcs (map-list (lambda (i) (sptr (nth 0 (nth i pairs)))) ne))
+           (dsts (map-list (lambda (i) (sptr (nth 1 (nth i pairs)))) ne))
+           (offs (stm-offs pairs ne wsh 0 nil)) (m (len ne)))
+      (list (append srcs (if inplace nil dsts) offs) wsh
+            (if inplace 0 (* m 8)) (* m (if inplace 1 2) 8)
+            (nth m offs) (c/ceil-div (nth m offs) 256))))
+
+  ;; Word offsets including final total.
+  (def- stm-offs (pairs ne wsh cur acc)
+    (if (null ne) (reverse (cons cur acc))
+        (stm-offs pairs (cdr ne) wsh
+                  (+ cur (/ (c/tensorslot-nbytes (nth 0 (nth (car ne) pairs)))
+                            (u64-shl 1 wsh))) (cons cur acc))))
+
+  ;; Bucket allreduce.
+  (def- stm-bucket-ar (st pg op wait done pairs) (!io !dyn !ffi !actors)
+    (let ((pl (stm-bucket-ar-plan pairs)))
+      (cond ((not (mapp pl))
+             (c/kv-errf (cond ((= (nth 0 pl) -1) "ERR_STALE_HANDLE")
+                              ((= (nth 0 pl) -6) "ERR_OOM") (t "ERR_INVALID_ARG"))
+                        "bucket allreduce validation failed (code=" (str (nth 0 pl))
+                        " idx=" (str (nth 1 pl)) ")"))
+            (t (let ((ndt (c/hook! st "dtype-to-nccl" (list (get pl "dt")))))
+                 (cond ((or (not (integerp ndt)) (< ndt 0))
+                        (c/kv-err "ERR_INVALID_ARG" "unsupported NCCL dtype for bucket allreduce"))
+                       (t (let ((o (stm-comm-open st)))
+                            (cond ((c/kv-err-p o) o)
+                                  (t (let ((w (stm-wait-ev st (cdr o) wait)))
+                                       (if (c/kv-err-p w) w
+                                           (stm-bucket-ar2 st pg op done pairs pl ndt)))))))))))))
+
+  ;; Empty, single and staged bucket paths.
+  (def- stm-bucket-ar2 (st pg op done pairs pl ndt) (!io !dyn !ffi !actors)
+    (let ((ne (get pl "ne"))
+          (comm (stm-get st "comm" 0)))
+      (cond
+        ((null ne) (stm-record-ev st comm done))
+        ((= (len ne) 1)
+         (c/hook! st "track-stream" (list (mf pg "pg-id" 0) comm))
+         (let* ((p (nth (car ne) pairs))
+                (r (c/hook! st "dist-nccl-launch"
+                           (list pg 1 (sptr (nth 0 p)) (sptr (nth 1 p))
+                                 (get pl "numel") ndt op 0 comm))))
+           (if (c/kv-err-p r) r (stm-record-ev st comm done))))
+        (t (let ((f (stm-flat st (get pl "bytes"))))
+             (if (c/kv-err-p f) f
+                 (let ((r (if (c/ctx0 st "rt-mock?" nil)
+                              (stm-bucket-mock st pg op pairs pl ndt)
+                              (stm-bucket-real st pg op pairs pl ndt))))
+                   (if (c/kv-err-p r) r (stm-record-ev st comm done)))))))))
+
+  ;; Mock copies around collective.
+  (def- stm-bucket-mock (st pg op pairs pl ndt) (!io !dyn !ffi !actors)
+    (c/hook! st "track-stream" (list (mf pg "pg-id" 0) (stm-get st "comm" 0)))
+    (let ((a (stm-mock-d2d st pairs (get pl "ne") 0 nil)))
+      (cond ((c/kv-err-p a) a)
+            (t (let ((r (c/hook! st "dist-nccl-launch"
+                                (list pg 1 (stm-get st "flat" 0) (stm-get st "flat" 0)
+                                      (get pl "numel") ndt op 0 (stm-get st "comm" 0)))))
+                 (if (c/kv-err-p r) r (stm-mock-d2d st pairs (get pl "ne") 0 t)))))))
+
+  ;; Mock pack or unpack copies.
+  (def- stm-mock-d2d (st pairs ne off unpack) (!io !dyn !ffi !actors)
+    (if (null ne) (c/kv-ok "")
+        (let* ((s (nth (if unpack 1 0) (nth (car ne) pairs)))
+               (flat (+ (stm-get st "flat" 0) off))
+               (r (drv-rc (c/cu! st "cuMemcpyDtoDAsync_v2"
+                                 (list (if unpack (sptr s) flat) (if unpack flat (sptr s))
+                                       (c/tensorslot-nbytes s) (stm-get st "comm" 0))))))
+          (if (not (= r 0)) (stm-cuda-err "mock bucket D2D failed: " r)
+              (stm-mock-d2d st pairs (cdr ne) (+ off (c/tensorslot-nbytes s)) unpack)))))
+
+  ;; PTX pack, collective and unpack with metadata ring.
+  (def- stm-bucket-real (st pg op pairs pl ndt) (!io !dyn !ffi !actors)
+    (let ((p (c/ptx-fn st "streams_bucket" stm-ptx "alien_bucket_pack_u64")))
+      (cond ((c/kv-err-p p) p)
+            (t (let ((m (stm-meta-ring st)))
+                 (if (c/kv-err-p m) m (stm-bucket-real1 st pg op pairs pl ndt)))))))
+
+  ;; Drains comm when the slot can't take an async upload.
+  (def- stm-bucket-real1 (st pg op pairs pl ndt) (!io !dyn !ffi !actors)
+    (let* ((idx (stm-get st "meta-idx" 0)) (async (nth idx (stm-get st "meta-pinned" nil))))
+      (cond ((and async (not (stm-get st "meta-drain" nil)))
+             (stm-bucket-real2 st pg op pairs pl ndt idx async))
+            ((cuda-streams-wait-comm st nil)
+             (stm-set! st "meta-drain" nil)
+             (stm-bucket-real2 st pg op pairs pl ndt idx async))
+            (t (c/kv-err (if (c/ctx0 st "rt-poisoned?" nil)
+                           "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT")
+                         "cannot drain comm stream before bucket metadata upload")))))
+
+  ;; Consumes ring slot, uploads metadata, launches kernels.
+  (def- stm-bucket-real2 (st pg op pairs pl ndt idx async) (!io !dyn !ffi !actors)
+    (stm-set! st "meta-idx" (u64-and (+ idx 1) 15))
+    (let ((sync (if (nth idx (stm-get st "meta-flight" nil))
+                    (drv-rc (c/cu! st "cuEventSynchronize"
+                                   (list (nth idx (stm-get st "meta-ev" nil))))) 0)))
+      (cond ((not (= sync 0)) (c/ctx0 st "rt-poison!" nil)
+             (c/kv-errf "ERR_SESSION_POISONED" "bucket ring event sync failed: " (str sync)))
+            (t (stm-set! st "meta-flight" (c/list-set (stm-get st "meta-flight" nil) idx nil))
+               (let* ((meta (stm-meta-words pairs (get pl "ne") (get pl "inplace")
+                                            (u64-or (get pl "amask") (stm-get st "flat" 0))
+                                            (stm-get st "flat" 0)))
+                      (dev (nth idx (stm-get st "meta-dev" nil)))
+                      (hr (drv-rc (if async
+                                    (c/cu! st "cuMemcpyHtoDAsync_v2"
+                                           (list dev (nth 0 meta) (* (len (nth 0 meta)) 8)
+                                                 (stm-get st "comm" 0)))
+                                    (c/cu! st "cuMemcpyHtoD_v2"
+                                           (list dev (nth 0 meta) (* (len (nth 0 meta)) 8)))))))
+                 (cond ((not (= hr 0)) (stm-cuda-err "bucket metadata HtoD failed: " hr))
+                       (t (stm-bucket-real3 st pg op pl ndt idx async meta dev))))))))
+
+  ;; Metadata fence and three launches.
+  (def- stm-bucket-real3 (st pg op pl ndt idx async meta dev) (!io !dyn !ffi !actors)
+    (let ((fence (if async
+                   (drv-rc (c/cu! st "cuEventRecord"
+                                  (list (nth idx (stm-get st "meta-ev" nil))
+                                        (stm-get st "comm" 0))))
+                   (drv-rc (c/default-stream-sync! st)))))
+      (cond ((not (= fence 0))
+             (if async (stm-set! st "meta-drain" (not (cuda-streams-wait-comm st nil)))
+                 (c/ctx0 st "rt-poison!" nil))
+             (c/kv-errf (if (c/ctx0 st "rt-poisoned?" nil) "ERR_SESSION_POISONED" "ERR_CUDA")
+                        (if async "bucket metadata event record failed: "
+                            "bucket metadata HtoD sync failed: ") (str fence)))
+            (t (if async (stm-set! st "meta-flight"
+                           (c/list-set (stm-get st "meta-flight" nil) idx t)) nil)
+               (c/hook! st "track-stream" (list (mf pg "pg-id" 0) (stm-get st "comm" 0)))
+               (let* ((w (nth (nth 1 meta) (list "u8" "u16" "u32" "u64"))) (m (len (get pl "ne")))
+                      (a (stm-bucket-k st (cat "alien_bucket_pack_" w) meta dev dev m "pack")))
+                 (cond ((c/kv-err-p a) a)
+                       (t (let ((r (c/hook! st "dist-nccl-launch"
+                                           (list pg 1 (stm-get st "flat" 0) (stm-get st "flat" 0)
+                                                 (get pl "numel") ndt op 0 (stm-get st "comm" 0)))))
+                            (if (c/kv-err-p r) r
+                                (stm-bucket-k st (cat "alien_bucket_unpack_" w) meta
+                                              (+ dev (nth 2 meta)) dev m "unpack"))))))))))
+
+  ;; One bucket kernel.
+  (def- stm-bucket-k (st name meta ptrs dev m what) (!io !dyn !ffi !actors)
+    (c/launch! st "streams_bucket" stm-ptx name (nth 5 meta) 1 1 256 0
+               (stm-get st "comm" 0)
+               (list (c/ptr-arg (stm-get st "flat" 0)) (c/ptr-arg ptrs)
+                     (c/ptr-arg (+ dev (nth 3 meta))) (c/i32-arg m)
+                     (c/u64-arg (nth 4 meta)))
+               (cat "bucket " what " PTX")))
+
+  ;; Grouped FSDP bucket.
+  (def- stm-bucket-fsdp (st pg kind op wait done pairs) (!io !dyn !ffi !actors)
+    (let* ((pl (stm-bucket-fsdp-plan pairs kind (mf pg "world-size" 0))))
+      (cond ((not (mapp pl))
+             (c/kv-errf (if (= (nth 0 pl) -1) "ERR_STALE_HANDLE" "ERR_INVALID_ARG")
+                        "FSDP bucket validation failed (code=" (str (nth 0 pl))
+                        " idx=" (str (nth 1 pl)) ")"))
+            (t (let ((o (stm-comm-open st)))
+                 (if (c/kv-err-p o) o
+                     (let ((w (stm-wait-ev st (cdr o) wait)))
+                       (cond ((c/kv-err-p w) w)
+                             ((null (get pl "ne")) (stm-record-ev st (cdr o) done))
+                             (t (stm-fsdp-launch st pg kind op done pairs pl))))))))))
+
+  ;; NCCL group around FSDP operations.
+  (def- stm-fsdp-launch (st pg kind op done pairs pl) (!io !dyn !ffi !actors)
+    (c/hook! st "track-stream" (list (mf pg "pg-id" 0) (stm-get st "comm" 0)))
+    (let* ((group (> (len (get pl "ne")) 1))
+           (start (if group (drv-rc (c/nccl! st "ncclGroupStart" nil)) 0))
+           (r
+             (if (= start 0)
+               (let* ((x (stm-fsdp-ops st pg kind op pairs (get pl "ne") (get pl "counts")))
+                      (e (if group (drv-rc (c/nccl! st "ncclGroupEnd" nil)) 0)))
+                 (if (not (= x 0)) x e))
+               start)))
+      (cond ((not (= r 0)) (c/hook! st "nccl-abort-comm" (list (mf pg "pg-id" 0)))
+             (c/kv-errf "ERR_DIST_NCCL" "grouped FSDP async NCCL op " (str kind)
+                        " failed: " (str r)))
+            (t (stm-record-ev st (stm-get st "comm" 0) done)))))
+
+  ;; FSDP operation list.
+  (def- stm-fsdp-ops (st pg kind op pairs ne counts) (!io !dyn !ffi !actors)
+    (if (null ne) 0
+        (let* ((p (nth (car ne) pairs)) (ndt (c/hook! st "dtype-to-nccl" (list (sdt (nth 0 p)))))
+               (args (if (= kind 2)
+                       (list (sptr (nth 0 p)) (sptr (nth 1 p)) (car counts) ndt
+                             (mf pg "nccl-comm" 0) (stm-get st "comm" 0))
+                       (list (sptr (nth 0 p)) (sptr (nth 1 p)) (car counts) ndt op
+                             (mf pg "nccl-comm" 0) (stm-get st "comm" 0))))
+               (r (drv-rc (c/nccl! st (if (= kind 2) "ncclAllGather" "ncclReduceScatter") args))))
+          (if (= r 0) (stm-fsdp-ops st pg kind op pairs (cdr ne) (cdr counts)) r))))
+
+  ;; Dtype support check for FSDP inputs, with index.
+  (def- stm-fsdp-dtypes (st pairs i) (!io !dyn !ffi !actors)
+    (cond ((null pairs) (c/kv-ok ""))
+          ((and (nth 0 (car pairs))
+                (let ((d (c/hook! st "dtype-to-nccl" (list (sdt (nth 0 (car pairs)))))))
+                  (or (not (integerp d)) (< d 0))))
+           (c/kv-errf "ERR_INVALID_ARG" "unsupported NCCL dtype in FSDP bucket at index " (str i)))
+          (t (stm-fsdp-dtypes st (cdr pairs) (+ i 1)))))
+
+  ;; Bucket entry.
+  (def- stm-bucket (st kind pg-id op-str wait done pairs) (!io !dyn !ffi !actors)
+    (let ((g (stm-nccl-pg st pg-id (if (= kind 1) "bucket allreduce" "bucket FSDP collective")))
+          (op (if (= kind 2) 0 (stm-nccl-op op-str))))
+      (cond ((c/kv-err-p g) g)
+            ((< op 0) (c/kv-errf "ERR_INVALID_ARG" "unsupported async NCCL op: " (or op-str "")))
+            ((c/kv-err-p (stm-event-pair st wait done)) (stm-event-pair st wait done))
+            ((= kind 1) (stm-bucket-ar st (cdr g) op wait done pairs))
+            ((c/kv-err-p (stm-fsdp-dtypes st pairs 0)) (stm-fsdp-dtypes st pairs 0))
+            (t (stm-bucket-fsdp st (cdr g) kind op wait done pairs)))))
+
+  ;; Stream and NCCL verbs in classification order.
+  (def- stm-names ()
+    (list nil "STREAM_CREATE" "STREAM_SET" "STREAM_CAP_SET" "STREAM_GET" "STREAM_SYNC"
+          "STREAM_FREE" "EVENT_CREATE" "EVENT_RECORD" "STREAM_WAIT_EVENT" "EVENT_SYNC"
+          "EVENT_ELAPSED_MS" "EVENT_FREE" "NCCL_COMM_SYNC" "NCCL_ALLREDUCE_ASYNC"
+          "NCCL_ALLGATHER_ASYNC" "NCCL_REDUCESCATTER_ASYNC" "NCCL_BROADCAST_ASYNC"
+          "NCCL_BUCKET_ALLREDUCE_ASYNC" "NCCL_BUCKET_ALLREDUCE_OUT_ASYNC"
+          "NCCL_BUCKET_ALLGATHER_ASYNC" "NCCL_BUCKET_REDUCESCATTER_ASYNC"
+          "NCCL_ALLREDUCE_CAPTURE" "NCCL_ALLGATHER_CAPTURE" "NCCL_REDUCESCATTER_CAPTURE"
+          "NCCL_ALLREDUCE_RMSNORM_CAPTURE"))
+
+  ;; Signed arguments, or nil.
+  (def- stm-ints (args idx)
+    (let ((xs (map-list (lambda (i) (c/parse-i32 (nth i args))) idx)))
+      (if (any-p (lambda (x) (not (integerp x))) xs) nil xs)))
+
+  ;; Unsigned handle arguments.
+  (def- stm-handles (args idx)
+    (let ((xs (map-list (lambda (i) (c/parse-u64 (nth i args))) idx)))
+      (if (any-p (lambda (x) (not (integerp x))) xs) nil xs)))
+
+  ;; Dispatch parse error in old shape.
+  (def- stm-parse-err (verb rc)
+    (c/kv-errf (cond ((= rc -1) "ERR_PARSE") ((= rc -4) "ERR_NO_CUDA")
+                     ((= rc -5) "ERR_SESSION_POISONED") (t "ERR_INVALID_ARG"))
+               verb " invalid arguments or state (code=" (str rc) ")"))
+
+  ;; Pool argument parse and state gates.
+  (def- stm-try-pool (st vid verb args) (!io !dyn !ffi !actors)
+    (let ((n (len args)))
+      (cond ((or (= vid 1) (= vid 7))
+             (cond ((> n 1) (stm-parse-err verb -1))
+                   ((and (= n 1) (not (integerp (c/parse-i32 (car args))))) (stm-parse-err verb -1))
+                   ((and (= vid 7) (= n 1) (< (c/parse-i32 (car args)) 0)) (stm-parse-err verb -1))
+                   (t (stm-pool-rpc st vid (if (= n 1) (c/parse-i32 (car args)) 0) 0))))
+            ((= vid 4) (if (= n 0) (stm-pool-rpc st vid 0 0) (stm-parse-err verb -1)))
+            ((or (= vid 8) (= vid 9) (= vid 11))
+             (let ((xs (if (= n 2) (stm-ints args (list 0 1)) nil)))
+               (if xs (stm-pool-rpc st vid (nth 0 xs) (nth 1 xs)) (stm-parse-err verb -1))))
+            (t (let ((a (if (= n 1) (c/parse-i32 (car args)) nil))
+                     (cap (c/rt-capturing-p st)) (aux (c/hook! st "aux-forked?" nil)))
+                 (cond ((not (integerp a)) (stm-parse-err verb -1))
+                       ((and (= vid 3) (< a 0)) (stm-parse-err verb -1))
+                       ((or (and (= vid 2) (or cap aux))
+                            (and (= vid 3) (or (not cap) aux))
+                            (and (or (= vid 6) (= vid 12)) cap)) (stm-parse-err verb -2))
+                       (t (stm-pool-rpc st vid a 0))))))))
+
+  ;; Handle CSV with exact count.
+  (def- stm-csv-handles (s n)
+    (let ((xs (c/csv-split s)))
+      (if (and xs (= (len xs) n))
+        (let ((vs (map-list (lambda (x) (c/parse-u64 x)) xs)))
+          (if (any-p (lambda (x) (not (integerp x))) vs) nil vs)) nil)))
+
+  ;; One handle list, CSV or flat.
+  (def- stm-handle-list (args start n csv)
+    (if csv
+      (let ((xs (stm-csv-handles (c/nth-or args start) n)))
+        (if xs (c/kv-ok xs) (c/kv-err "ERR_PARSE" "invalid bucket handle CSV")))
+      (let ((xs (stm-flat-handles args start n 0 nil))) xs)))
+
+  ;; Flat handles with bad index.
+  (def- stm-flat-handles (args start n i acc)
+    (if (= i n) (c/kv-ok (reverse acc))
+        (let ((v (c/parse-u64 (c/nth-or args (+ start i)))))
+          (if (integerp v) (stm-flat-handles args start n (+ i 1) (cons v acc))
+              (c/kv-errf "ERR_PARSE" "bad handle token at bucket index " (str i))))))
+
+  ;; Comma presence.
+  (def- stm-comma-p (s) (and (stringp s) (>= (find-byte s 44 0) 0)))
+
+  ;; Bucket header, lists and launch.
+  (def- stm-try-bucket (st vid verb args) (!io !dyn !ffi !actors)
+    (let* ((has-op (not (= vid 20))) (two (not (= vid 18)))
+           (hdr (if has-op 5 4)) (wi (if has-op 2 1)) (nargs (len args)))
+      (cond ((< nargs (+ hdr (if two 2 1))) (stm-parse-err verb -1))
+            (t (let ((xs (stm-ints args (list 0 wi (+ wi 1) (+ wi 2)))))
+                 (cond ((not xs) (stm-parse-err verb -1))
+                       ((or (< (nth 3 xs) 1) (> (nth 3 xs) 512)) (stm-parse-err verb -2))
+                       (t (stm-try-bucket2 st vid verb args xs hdr two has-op))))))))
+
+  ;; Bucket list shape.
+  (def- stm-try-bucket2 (st vid verb args xs hdr two has-op) (!io !dyn !ffi !actors)
+    (let* ((n (nth 3 xs)) (nargs (len args))
+           (csv (if two
+                  (and (= nargs (+ hdr 2))
+                       (or (= n 1) (and (stm-comma-p (nth hdr args))
+                                        (stm-comma-p (nth (+ hdr 1) args)))))
+                  (and (= nargs (+ hdr 1)) (or (= n 1) (stm-comma-p (nth hdr args)))))))
+      (cond ((and (not csv) (not (= nargs (+ hdr (if two (* n 2) n)))))
+             (stm-parse-err verb -1))
+            (t (let ((a (stm-handle-list args hdr n csv)))
+                 (cond ((c/kv-err-p a) a)
+                       (t (let ((b (if two (stm-handle-list args (+ hdr (if csv 1 n)) n csv) a)))
+                            (if (c/kv-err-p b) b
+                                (stm-bucket st (cond ((<= vid 19) 1) ((= vid 20) 2) (t 3))
+                                            (nth 0 xs) (if has-op (nth 1 args) nil)
+                                            (nth 1 xs) (nth 2 xs)
+                                            (stm-pairs st (cdr a) (cdr b))))))))))))
+
+  ;; Tensor pairs in request order.
+  (def- stm-pairs (st as bs) (!io !dyn !ffi !actors)
+    (if (null as) nil
+        (cons (list (c/tensor-get st (car as)) (c/tensor-get st (car bs)))
+              (stm-pairs st (cdr as) (cdr bs)))))
+
+  ;; Collective dispatch.
+  (def- stm-try-coll (st vid verb args) (!io !dyn !ffi !actors)
+    (cond ((= vid 13)
+           (cond ((not (= (len args) 0)) (stm-parse-err verb -1))
+                 ((not (c/rt-is-cuda st)) (stm-parse-err verb -4))
+                 ((c/ctx0 st "rt-poisoned?" nil) (stm-parse-err verb -5))
+                 ((not (and (c/hook! st "dma-sync-all" nil) (cuda-streams-wait-comm st nil)))
+                  (c/kv-err (if (c/ctx0 st "rt-poisoned?" nil)
+                              "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT")
+                            "NCCL_COMM_SYNC failed or timed out"))
+                 (t (if (and (stm-state st) (not (= (stm-get st "comm" 0) 0)))
+                      (c/hook! st "streams-on-sync" (list (stm-get st "comm" 0))) nil)
+                    (c/kv-ok ""))))
+          ((and (>= vid 14) (<= vid 17)) (stm-try-async st vid verb args))
+          ((and (>= vid 18) (<= vid 21)) (stm-try-bucket st vid verb args))
+          ((= vid 25) (stm-try-rms st verb args))
+          (t (stm-try-capture st vid verb args))))
+
+  ;; Async collective arguments.
+  (def- stm-try-async (st vid verb args) (!io !dyn !ffi !actors)
+    (let* ((want (if (= vid 15) 5 6))
+           (pg (if (= (len args) want) (c/parse-i32 (nth 0 args)) nil))
+           (hs (if (= (len args) want) (stm-handles args (list 1 2)) nil))
+           (xs (cond ((not (= (len args) want)) nil)
+                     ((= vid 15) (stm-ints args (list 3 4)))
+                     ((= vid 17) (stm-ints args (list 4 5 3)))
+                     (t (stm-ints args (list 4 5))))))
+      (if (or (not (integerp pg)) (not hs) (not xs)) (stm-parse-err verb -1)
+          (stm-async-coll st (- vid 13) pg (nth 0 hs) (nth 1 hs)
+                          (if (or (= vid 14) (= vid 16)) (nth 3 args) nil)
+                          (if (= vid 17) (nth 2 xs) 0) (nth 0 xs) (nth 1 xs)))))
+
+  ;; Capture collective arguments.
+  (def- stm-try-capture (st vid verb args) (!io !dyn !ffi !actors)
+    (let ((want (if (= vid 23) 3 4)))
+      (if (or (not (= (len args) want)) (not (integerp (c/parse-i32 (nth 0 args))))
+              (not (stm-handles args (list 1 2)))) (stm-parse-err verb -1)
+          (stm-capture-coll st (- vid 21) (c/parse-i32 (nth 0 args))
+                            (nth 0 (stm-handles args (list 1 2)))
+                            (nth 1 (stm-handles args (list 1 2)))
+                            (if (= vid 23) nil (nth 3 args))))))
+
+  ;; RMSNorm capture arguments.
+  (def- stm-try-rms (st verb args) (!io !dyn !ffi !actors)
+    (cond ((or (not (= (len args) 8)) (not (integerp (c/parse-i32 (nth 0 args))))
+               (not (stm-handles args (list 1 2 3 4 5 6)))) (stm-parse-err verb -1))
+          ((not (c/parse-f64-strict (nth 7 args)))
+           (c/kv-err "ERR_PARSE" "NCCL_ALLREDUCE_RMSNORM_CAPTURE invalid eps"))
+          (t (let ((hs (stm-handles args (list 1 2 3 4 5 6))))
+               (stm-ar-rms st (c/parse-i32 (nth 0 args)) (c/take-n hs 4)
+                           (nth 4 hs) (nth 5 hs) (c/f32-of (c/parse-f64 (nth 7 args))))))))
+
+  ;; Dispatches an exact stream, event or NCCL verb. Other modules own
+  ;; NCCL_ names too, so a name this table doesn't hold returns nil even
+  ;; during capture, where the C classifier used to claim the whole prefix.
+  (def kv-streams-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (let ((vid (find-idx (lambda (x) (and x (equal x verb))) (stm-names))))
+      (cond ((< vid 1) nil)
+            ((and (c/rt-capturing-p st) (>= vid 13) (or (< vid 22) (> vid 25)))
+             (c/kv-errf "ERR_INVALID_ARG" verb " is not allowed during CUDA Graph capture"))
+            ((and (c/rt-capturing-p st) (or (= vid 5) (= vid 10) (= vid 11)))
+             (c/kv-errf "ERR_INVALID_ARG" verb " is not allowed during CUDA Graph capture"))
+            ((<= vid 12) (stm-try-pool st vid verb args))
+            (t (stm-try-coll st vid verb args)))))
+
+  ;; Shutdown. On a poisoned session only the pool record goes away, since
+  ;; teardown shouldn't synchronize behind the fault that poisoned it, and
+  ;; the handles belong to process teardown from there. A capture that's
+  ;; open or stuck quarantines its handles instead of destroying them.
+  ;; Otherwise the pool drains first, handles go away either way, and device
+  ;; memory is freed only after a proved drain. The session is poisoned after
+  ;; the destroys when the drain failed, which leaves the same net state as C
+  ;; without asking the driver gate to pass work on a poisoned session.
+  (def cuda-streams-shutdown! (st) (!io !dyn !ffi !actors)
+    (cond ((not (stm-state st)) nil)
+          ((c/poisoned-p st) (c/subsys-put! st "streams" nil) t)
+          (t (let* ((cap (or (c/rt-capturing-p st) (c/hook! st "capture-stuck?" nil)))
+                    (drained (and (c/hook! st "can-drain" nil)
+                                  (cuda-streams-drain-all st t)))
+                    (ss (stm-state st))
+                    (streams (stm-dedup (append (c/drop-n (c/mget ss "streams" nil) 1)
+                                                (list (c/mget ss "comm" 0)
+                                                      (c/mget ss "h2d" 0)
+                                                      (c/mget ss "d2h" 0))
+                                                (c/mget ss "lanes" nil)) 0 nil))
+                    (events (stm-dedup (append (c/mget ss "events" nil)
+                                               (c/mget ss "lane-ev" nil)
+                                               (c/mget ss "meta-ev" nil)
+                                               (list (c/mget ss "h2d-done" 0)
+                                                     (c/mget ss "d2h-ready" 0)
+                                                     (c/mget ss "d2h-done" 0)
+                                                     (c/mget ss "comp-done" 0)
+                                                     (c/mget ss "range-pre" 0)
+                                                     (c/mget ss "range-post" 0))) 0 nil)))
+               (if cap
+                 (stm-defer-list st (append streams events))
+                 (progn (stm-destroy-list st "cuStreamDestroy_v2" streams)
+                        (stm-destroy-list st "cuEventDestroy_v2" events)
+                        (if drained
+                          (progn (stm-free-ptrs st (cons (c/mget ss "flat" 0)
+                                                         (append (c/mget ss "meta-dev" nil)
+                                                                 (c/mget ss "parked" nil))))
+                                 (stm-destroy-list st "cuMemFreeHost"
+                                                   (c/mget ss "meta-host" nil)))
+                          nil)
+                        (if (not drained) (c/ctx0 st "rt-poison!" nil) nil)))
+               (c/subsys-put! st "streams" nil) t))))
+
+  ;; Quarantines handles that a stuck capture won't let anyone destroy.
+  (def- stm-defer-list (st xs) (!io !dyn !ffi !actors)
+    (if (null xs) nil
+        (progn (c/hook! st "defer-stuck-handle" (list (car xs)))
+               (stm-defer-list st (cdr xs)))))
+
+  ;; Destroys live driver handles in order.
+  (def- stm-destroy-list (st name xs) (!io !dyn !ffi !actors)
+    (if (null xs) nil
+        (progn (if (and (integerp (car xs)) (> (car xs) 0))
+                 (c/cu! st name (list (car xs))) nil)
+               (stm-destroy-list st name (cdr xs)))))
+
+  ;; Lane allreduce over a raw range, used by pretraining.
+  (def cuda-streams-lane-allreduce-range (st pg-id ptr count ndt op wait done join) (!io !dyn !ffi !actors)
+    (if (or (not (integerp count)) (< count 0)
+            (and (> count 0) (or (not (integerp ptr)) (<= ptr 0))))
+      (c/kv-err "ERR_INVALID_ARG" "lane allreduce needs a live range for a positive count")
+      (stm-lane-range st pg-id ptr count ndt op wait done join)))
+
+  ;; Range allreduce after its range checked out.
+  (def- stm-lane-range (st pg-id ptr count ndt op wait done join) (!io !dyn !ffi !actors)
+    (let ((g (stm-nccl-pg st pg-id "lane allreduce")))
+      (cond ((c/kv-err-p g) g)
+            ((c/kv-err-p (stm-event-pair st wait done)) (stm-event-pair st wait done))
+            (t (let ((lr (stm-lane st pg-id)))
+                 (if (c/kv-err-p lr) lr
+                     (stm-lane-range2 st (cdr g) pg-id ptr count ndt op wait done join (cdr lr))))))))
+
+  ;; Both handoff events exist before anything is queued. If the second one
+  ;; were created after the collective, a failed create would leave the
+  ;; compute stream unordered behind an allreduce that's already running.
+  (def- stm-lane-range2 (st pg id ptr count ndt op wait done join s) (!io !dyn !ffi !actors)
+    (let* ((e1 (if join (stm-handoff-ready st "range-pre" "range_pre_ev") (c/kv-ok 0)))
+           (e2 (cond ((c/kv-err-p e1) e1)
+                     (join (stm-handoff-ready st "range-post" "range_post_ev"))
+                     (t (c/kv-ok 0))))
+           (pre (cond ((c/kv-err-p e2) e2)
+                      (join (stm-handoff-ev st (cdr e1) (c/rt-stream st) s
+                                            "PT_AR_RANGE pre-join"))
+                      (t (c/kv-ok ""))))
+           (w (if (c/kv-err-p pre) pre (stm-wait-ev st s wait))))
+      (if (c/kv-err-p w) w
+          (stm-lane-range3 st pg id ptr count ndt op done join s (cdr e2)))))
+
+  ;; Range allreduce launch, post-join and completion event.
+  (def- stm-lane-range3 (st pg id ptr count ndt op done join s post-ev) (!io !dyn !ffi !actors)
+    (stm-set! st "lane-seq"
+      (c/list-set (stm-get st "lane-seq" nil) id (+ (nth id (stm-get st "lane-seq" nil)) 1)))
+    (let ((r (if (<= count 0) 0
+                 (progn (if (= s (stm-get st "comm" 0))
+                          (c/hook! st "track-stream" (list id s)) nil)
+                        (drv-rc (c/nccl! st "ncclAllReduce"
+                                         (list ptr ptr count ndt op (mf pg "nccl-comm" 0) s)))))))
+      (cond ((not (= r 0)) (c/hook! st "nccl-abort-comm" (list id))
+             (c/hook! st "track-done" (list s))
+             (c/kv-errf "ERR_DIST_NCCL" "ncclAllReduce (lane range) failed: " (str r)))
+            (t (let ((post (if join
+                             (stm-handoff-ev st post-ev s (c/rt-stream st)
+                                             "PT_AR_RANGE post-join") (c/kv-ok ""))))
+                 (if (c/kv-err-p post)
+                   (progn (c/hook! st "track-done" (list s)) post)
+                   (stm-record-ev st s done)))))))
+
+  ;; The twenty-five verbs this module owns.
+  (def kv-streams-verb-names () (c/drop-n (stm-names) 1))
+)

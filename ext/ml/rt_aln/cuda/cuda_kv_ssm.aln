@@ -1,0 +1,644 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_ssm.aln -- Mamba-2 and direct conv1d.
+;;;
+;;; The twelve M2_* verbs from rt_cuda_mamba2.h and the five C1D_* verbs from
+;;; rt_cuda_conv1d_direct.h, including the measured tile and split-K cost
+;;; model. PTX comes from emit_mamba2 and emit_conv1d_direct, and every driver
+;;; effect goes through the gated actor context in cuda_kv_ctx.
+
+(module cuda.cuda_kv_ssm
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (map-list any-p find-idx max min sdt snum sptr parg fits-p fits-all-p ov-range-p ov-any-p mulok ptrs-of u32s))
+  (import emit_mamba2 :as m2-emit)
+  (import emit_conv1d_direct :as c1d-emit)
+  (export kv-ssm-verb-names kv-ssm-try-dispatch)
+
+  ;; PTX thunk for Mamba-2.
+  (def- m2-ptx () (m2-emit/emit-mamba2-ptx))
+
+  ;; Verb table: name, slots, ints, trailing kind, optional mask, argument count.
+  (def- m2-table ()
+    (list (list "M2_CONV1D_SILU_PREFILL" 5 6 0 4 11)
+          (list "M2_CONV1D_SILU_STEP" 5 4 0 4 9)
+          (list "M2_SSD_SCAN_PREFILL" 7 9 0 0 16)
+          (list "M2_GROUP_RMSNORM_GATED" 4 5 1 0 10)
+          (list "M2_SSD_STEP" 10 8 1 768 19)
+          (list "M2_RELU2_BF16" 2 0 2 0 3)
+          (list "M2_NOPE_KV_WRITE_BF16" 5 5 0 0 10)
+          (list "M2_NOPE_PREFILL_QKV_BF16" 7 6 0 0 13)
+          (list "M2_BHSD_TO_BSD_BF16" 2 4 0 0 6)
+          (list "M2_STEP_PREP" 4 2 3 0 7)
+          (list "M2_BF16_GEMV" 3 2 0 0 5)))
+
+  ;; Kernel entry names in module order.
+  (def- m2-names ()
+    (list "m2_conv1d_silu_prefill_z0" "m2_conv1d_silu_prefill_init" "m2_conv1d_silu_step"
+          "m2_ssd_scan_prefill" "m2_group_rmsnorm_gated" "m2_ssd_step_direct"
+          "m2_ssd_step_split" "m2_relu2_bf16" "m2_nope_kv_write_bf16"
+          "m2_nope_prefill_qkv_bf16" "m2_bhsd_to_bsd_bf16" "m2_step_prep"
+          "m2_bf16_gemv_m1"))
+
+  ;; Loads the module before capture.
+  (def- m2-ensure (st) (!io !dyn !ffi !actors)
+    (cond ((c/subsys-get st "m2-ready" nil) (c/kv-ok ""))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_CAPTURE" "run M2_PREPARE before CUDA Graph capture"))
+          (t (let ((r (c/ptx-fn st "mamba2" m2-ptx "m2_conv1d_silu_prefill_z0")))
+               (if (c/kv-err-p r) r
+                   (let ((x (c/subsys-put! st "m2-ready" t))) (c/kv-ok "")))))))
+
+  ;; Plan map from grid, flags and auxiliary value.
+  (def- plan4 (gx gy gz flags v0)
+    (put (put (put (put (put (map) "gx" (if (= gx 0) 1 gx)) "gy" (if (= gy 0) 1 gy))
+              "gz" (if (= gz 0) 1 gz)) "flags" flags) "v0" v0))
+
+  ;; Conv1d prefill and step planning.
+  (def- m2-plan-conv (op ss p)
+    (let* ((bc (nth 0 p)) (sc (if (= op 0) (nth 1 p) 1))
+           (cc (nth (if (= op 0) 2 1) p)) (ps (nth (if (= op 0) 3 2) p))
+           (xoff (nth (if (= op 0) 4 3) p)) (hi (if (= op 0) (nth 5 p) 0))
+           (ncs (mulok bc 3 cc)))
+      (cond ((or (< bc 1) (> bc 65535) (< sc 1) (> sc 4194304) (< cc 1) (> cc 1048576)
+                 (< ps 1) (< xoff 0) (> (+ xoff cc) ps) (and (not (= hi 0)) (not (= hi 1)))) nil)
+            ((or (< (mulok bc sc ps) 0) (< ncs 0)) nil)
+            ((not (and (fits-all-p ss (list (list 0 8 (* bc sc ps)) (list 1 8 (* cc 4))
+                                            (list 3 8 ncs) (list 4 8 (* bc sc cc))))
+                       (or (not (nth 2 ss)) (fits-p ss 2 8 cc)))) nil)
+            ((not (= (u64-and (sptr (nth 1 ss)) 7) 0)) nil)
+            ((ov-any-p ss (list (list 3 0 5) (list 4 0 3))) nil)
+            ((= op 1) (plan4 (c/ceil-div cc 256) bc 1 0 0))
+            ((and (= hi 0) (<= sc 4194240))
+             (put (plan4 (c/ceil-div cc 256) bc (c/ceil-div sc 64) 0 0) "fn" 0))
+            (t (put (plan4 (c/ceil-div cc 256) bc 1 (if (= hi 0) 1 0) (* ncs 2)) "fn" 1)))))
+
+  ;; SSD scan and grouped RMSNorm planning.
+  (def- m2-plan-scan-norm (op ss p)
+    (if (= op 2)
+      (let* ((bc (nth 0 p)) (sc (nth 1 p)) (hc (nth 2 p)) (pv (nth 3 p)) (nv (nth 4 p))
+             (gv (nth 5 p)) (ps (nth 6 p)) (dto (nth 7 p)) (iz (nth 8 p))
+             (din (* hc pv)) (cconv (+ din (* gv nv 2))))
+        (cond ((or (< bc 1) (> bc 65535) (< sc 1) (> sc 4194304) (< hc 1) (> hc 65535)
+                   (< pv 1) (> pv 1024) (< nv 1) (> nv 128) (< gv 1) (> gv hc)
+                   (not (= (mod hc gv) 0)) (< ps 1) (< dto 0) (> (+ dto hc) ps)
+                   (and (not (= iz 0)) (not (= iz 1)))) nil)
+              ((not (fits-all-p ss (list (list 0 8 (* bc sc cconv)) (list 1 8 (* bc sc ps))
+                                         (list 2 8 hc) (list 3 8 hc) (list 4 8 hc)
+                                         (list 5 0 (* bc hc pv nv)) (list 6 8 (* bc sc din))))) nil)
+              ((and (= (u64-and nv 3) 0) (not (= (u64-and (sptr (nth 5 ss)) 15) 0))) nil)
+              ((ov-any-p ss (list (list 5 0 7) (list 6 0 5))) nil)
+              (t (plan4 (c/ceil-div pv 16) hc bc 0 0))))
+      (let* ((mv (nth 0 p)) (dv (nth 1 p)) (ng (nth 2 p)) (zst (nth 3 p)) (zoff (nth 4 p)))
+        (cond ((or (< mv 1) (> mv 16777216) (< dv 1) (< ng 1) (not (= (mod dv ng) 0))
+                   (< zst 1) (< zoff 0) (> (+ zoff dv) zst) (> (* mv ng) 2147483647)) nil)
+              ((not (fits-all-p ss (list (list 0 8 (* mv dv)) (list 1 8 (* mv zst))
+                                         (list 2 8 dv) (list 3 8 (* mv dv))))) nil)
+              ((or (and (not (eq (nth 3 ss) (nth 0 ss)))
+                        (not (= (c/tensorslot-handle (nth 3 ss)) (c/tensorslot-handle (nth 0 ss))))
+                        (c/overlap-p (nth 3 ss) (nth 0 ss)))
+                   (c/overlap-p (nth 3 ss) (nth 1 ss)) (c/overlap-p (nth 3 ss) (nth 2 ss))) nil)
+              (t (plan4 (* mv ng) 1 1 0 0))))))
+
+  ;; SSD step, including the split workspace choice.
+  (def- m2-plan-step (ss p)
+    (let* ((bc (nth 0 p)) (hc (nth 1 p)) (pv (nth 2 p)) (nv (nth 3 p)) (gv (nth 4 p))
+           (ps (nth 5 p)) (zoff (nth 6 p)) (dto (nth 7 p)) (din (* hc pv))
+           (cconv (+ din (* gv nv 2))) (gs (if (= gv 0) 0 (* (/ hc gv) pv))))
+      (cond ((or (< bc 1) (> bc 65535) (< hc 1) (> hc 65535) (< pv 1) (> pv 1024)
+                 (< nv 1) (> nv 128) (< gv 1) (> gv hc) (not (= (mod hc gv) 0))
+                 (< ps 1) (< zoff 0) (< dto 0) (> (+ zoff din) ps) (> (+ dto hc) ps)) nil)
+            ((not (fits-all-p ss (list (list 0 8 (* bc cconv)) (list 1 8 (* bc ps))
+                                       (list 2 8 hc) (list 3 8 hc) (list 4 8 hc)
+                                       (list 5 8 din) (list 6 0 (* bc hc pv nv))
+                                       (list 7 8 (* bc din))))) nil)
+            ((and (= (u64-and nv 3) 0) (not (= (u64-and (sptr (nth 6 ss)) 15) 0))) nil)
+            ((ov-any-p ss (list (list 6 0 8) (list 7 0 6))) nil)
+            (t (let ((split (and (> (/ hc gv) 1) (nth 8 ss) (nth 9 ss)
+                                 (or (< (* bc gv) 64) (> gs 2048)))))
+                 (cond ((and (not split) (> gs 2048)) nil)
+                       ((and split (or (not (fits-all-p ss (list (list 8 0 (* bc (+ din hc)))
+                                                                 (list 9 -2 (* bc gv)))))
+                                       (ov-any-p ss (list (list 8 0 10) (list 9 0 8))))) nil)
+                       ((> (* bc (if split hc gv)) 2147483647) nil)
+                       (t (plan4 (* bc (if split hc gv)) 1 1 (if split 1 0) 0))))))))
+
+  ;; Remaining Mamba-2 ops.
+  (def- m2-plan-rest (op ss p)
+    (cond ((= op 5)
+           (let ((nel (nth 0 p)))
+             (cond ((or (<= nel 0) (> nel 17179869184)
+                        (not (fits-all-p ss (list (list 0 8 nel) (list 1 8 nel))))) nil)
+                   ((and (not (= (c/tensorslot-handle (nth 1 ss)) (c/tensorslot-handle (nth 0 ss))))
+                         (c/overlap-p (nth 1 ss) (nth 0 ss))) nil)
+                   ((and (>= nel 8) (or (not (= (u64-and (sptr (nth 0 ss)) 15) 0))
+                                        (not (= (u64-and (sptr (nth 1 ss)) 15) 0)))) nil)
+                   (t (plan4 (min 65535 (max 1 (c/ceil-div (c/ceil-div nel 8) 256))) 1 1 0 0)))))
+          ((<= op 7) (m2-plan-kv op ss p))
+          ((= op 8)
+           (let ((tok (* (nth 0 p) (nth 2 p))) (nel (* (nth 0 p) (nth 2 p) (nth 1 p) (nth 3 p))))
+             (if (or (any-p (lambda (x) (< x 1)) p) (> tok 2147483647)
+                     (not (fits-all-p ss (list (list 0 8 nel) (list 1 8 nel))))
+                     (c/overlap-p (nth 0 ss) (nth 1 ss))) nil (plan4 tok 1 1 0 0))))
+          ((= op 9)
+           (let ((bc (nth 0 p)) (mb (nth 1 p)))
+             (if (or (< bc 1) (> bc 1024) (< mb 1)
+                     (not (fits-all-p ss (list (list 0 2 bc) (list 1 2 (* bc mb))
+                                               (list 2 2 bc) (list 3 2 bc) (list 4 -2 1))))
+                     (not (c/slots-distinct-p ss))) nil (plan4 1 1 1 0 0))))
+          (t (m2-plan-gemv ss p))))
+
+  ;; NoPE KV write and prefill planning.
+  (def- m2-plan-kv (op ss p)
+    (let* ((bc (nth 0 p)) (sc (if (= op 7) (nth 1 p) 1))
+           (hq (nth (if (= op 7) 2 1) p)) (hkv (nth (if (= op 7) 3 2) p))
+           (dv (nth (if (= op 7) 4 3) p)) (bs (nth (if (= op 7) 5 4) p))
+           (tok (* bc sc)) (kblk (* hkv dv bs))
+           (kc (if (= op 7) 5 3)) (vc (if (= op 7) 6 4)))
+      (cond ((or (< bc 1) (> bc 65535) (< sc 1) (> sc 4194304) (< hq 1) (< hkv 1) (< dv 1)
+                 (not (= bs 16)) (> tok 2147483647)) nil)
+            (t (let ((msl (* (min (/ (snum (nth kc ss)) kblk) (/ (snum (nth vc ss)) kblk)) bs)))
+                 (cond ((or (< msl 1)
+                            (not (fits-all-p ss
+                                   (append (list (list 0 8 (* tok (+ hq (* hkv 2)) dv))
+                                                 (list 1 2 tok) (list 2 8 (* tok hq dv))
+                                                 (list kc 8 0) (list vc 8 0))
+                                           (if (= op 7) (list (list 3 8 (* tok hkv dv))
+                                                              (list 4 8 (* tok hkv dv))) nil))))) nil)
+                       ((ov-any-p ss (map-list (lambda (i) (list i 0 (len ss)))
+                                                 (c/drop-n (list 0 1 2 3 4 5 6) 2))) nil)
+                       (t (plan4 tok 1 1 0 (min msl 4294967295)))))))))
+
+  ;; BF16 GEMV planning.
+  (def- m2-plan-gemv (ss p)
+    (let ((nv (nth 0 p)) (kv (nth 1 p)) (odt (sdt (nth 2 ss))))
+      (cond ((or (< nv 1) (< kv 8) (not (= (u64-and kv 7) 0))) nil)
+            ((or (not (fits-all-p ss (list (list 0 8 kv) (list 1 8 (* nv kv)))))
+                 (and (not (= odt 8)) (not (= odt 0))) (not (fits-p ss 2 odt nv))) nil)
+            ((or (not (= (u64-and (sptr (nth 0 ss)) 15) 0))
+                 (not (= (u64-and (sptr (nth 1 ss)) 15) 0))
+                 (c/overlap-p (nth 2 ss) (nth 0 ss)) (c/overlap-p (nth 2 ss) (nth 1 ss))) nil)
+            (t (plan4 (c/ceil-div nv 4) 1 1 (if (= odt 0) 1 0) 0)))))
+
+  ;; Op planner dispatch.
+  (def- m2-plan (op ss p)
+    (cond ((<= op 1) (m2-plan-conv op ss p))
+          ((<= op 3) (m2-plan-scan-norm op ss p))
+          ((= op 4) (m2-plan-step ss p))
+          (t (m2-plan-rest op ss p))))
+
+  ;; Kernel argument words in PTX order for an op. Prefill's has_init integer
+  ;; chooses the kernel and the state clear, so the kernel itself doesn't
+  ;; take it.
+  (def- m2-args (op ss p extra pl)
+    (let* ((slots (map-list (lambda (s) (parg s)) ss))
+           (ints (map-list (lambda (x) (c/u32-arg x)) p))
+           (words (append slots ints (list extra))))
+      (cond ((and (= op 4) (= (get pl "flags") 0))
+             (append (c/take-n slots 8) ints (list extra)))
+            ((= op 9) (list (nth 0 slots) (nth 1 slots) (nth 2 slots) (nth 3 slots)
+                            extra (nth 0 ints) (nth 1 ints)))
+            ((= op 5) (list (nth 0 slots) (nth 1 slots) extra))
+            ((or (= op 6) (= op 7) (= op 10)) (append slots ints (list extra)))
+            ((or (= op 3) (= op 4)) words)
+            ((= op 0) (append slots (c/take-n ints 5)))
+            (t (append slots ints)))))
+
+  ;; Refusal messages, parsed and planned variants.
+  (def- m2-refuse (op parsed verb)
+    (c/kv-errf "ERR_INVALID_ARG" verb
+      (if parsed
+        (nth op (list ": invalid dims/shape/alignment/aliasing"
+                      ": invalid dims/shape/alignment/aliasing"
+                      ": invalid dims/shape/alignment/aliasing" ": invalid dims/shape/aliasing"
+                      ": invalid dims/shape/alignment/aliasing"
+                      ": invalid numel/shape/alignment/aliasing" ": invalid dims/shape/aliasing"
+                      ": invalid dims/shape/aliasing" ": invalid dims or distinct bf16 slots"
+                      ": invalid dims/i32 slots/aliasing"
+                      ": invalid dims/slots/alignment/aliasing"))
+        (nth op (list ": bad handles or integers" ": bad handles or integers"
+                      ": bad handles or integers" ": bad args" ": bad args"
+                      " expects x out numel>=1" ": bad args" ": bad args" ": bad args"
+                      ": bad args" ": bad args")))))
+
+  ;; Parses slots, integers and the trailing argument, then launches.
+  (def- m2-exec (st op spec verb args) (!io !dyn !ffi !actors)
+    (let* ((ns (nth 1 spec)) (ni (nth 2 spec)) (kind (nth 3 spec))
+           (ss (c/slots-at st args 0 ns (nth 4 spec))) (p (c/ints-at args ns ni)))
+      (cond ((or (eq ss 'bad) (and (> ni 0) (not p))
+                 (any-p (lambda (s) (and s (= (sptr s) 0))) (if (eq ss 'bad) nil ss)))
+             (m2-refuse op nil verb))
+            (t (m2-exec2 st op spec verb args ss (or p nil))))))
+
+  ;; Trailing epsilon, count or tensor, plus planning.
+  (def- m2-exec2 (st op spec verb args ss p) (!io !dyn !ffi !actors)
+    (let* ((ns (nth 1 spec)) (ni (nth 2 spec)) (kind (nth 3 spec)) (x (+ ns ni))
+           (eps (if (= kind 1) (c/parse-f64-strict (nth x args)) nil))
+           (cnt (if (= kind 2) (c/parse-u64 (nth x args)) nil))
+           (extra-slot (if (= kind 3) (c/slot-or-nil st (nth x args) nil) nil)))
+      (cond ((or (and (= kind 1) (or (not eps) (not (c/finite-f64-p eps)) (f64< eps 0.0)))
+                 (and (= kind 2) (not (integerp cnt))) (eq extra-slot 'bad))
+             (m2-refuse op nil verb))
+            (t (let* ((ss2 (if (= kind 3) (append ss (list extra-slot)) ss))
+                      (p2 (if (= kind 2) (list cnt) p)) (pl (m2-plan op ss2 p2)))
+                 (if (not pl) (m2-refuse op t verb)
+                     (m2-exec3 st op verb ss2 p pl eps cnt extra-slot)))))))
+
+  ;; Optional state clear and the launch itself.
+  (def- m2-exec3 (st op verb ss p pl eps cnt extra-slot) (!io !dyn !ffi !actors)
+    (let ((e (m2-ensure st)))
+      (cond
+        ((c/kv-err-p e) e)
+        ((and (= op 0) (= (get pl "flags") 1) (> (get pl "v0") 0)
+              (not (= (c/cu! st "cuMemsetD8Async"
+                        (list (sptr (nth 3 ss)) 0 (get pl "v0") (c/rt-stream st))) 0)))
+         (c/kv-err "ERR_CUDA" "M2_CONV1D_SILU_PREFILL: memset conv_state failed"))
+        (t
+         (let* ((split (if (= op 4) (get pl "flags") 0))
+                (fn (if (= op 0) (get pl "fn")
+                        (+ op split (if (> op 4) 2 1))))
+                (extra (cond (eps (c/f32-arg eps))
+                             ((integerp cnt) (c/u64-arg cnt))
+                             (extra-slot (parg extra-slot))
+                             ((= op 10) (c/u32-arg (get pl "flags")))
+                             (t (c/u32-arg (get pl "v0")))))
+                (r (c/launch! st "mamba2" m2-ptx (nth fn (m2-names))
+                     (get pl "gx") (get pl "gy") (get pl "gz")
+                     (if (= op 10) 128 256) 0 (c/rt-stream st)
+                     (m2-args op (if extra-slot (c/take-n ss 4) ss) p extra pl)
+                     (cat "cuLaunchKernel(mamba2 fn " (str fn) ")"))))
+           r)))))
+
+  ;; Dispatches an exact M2_ verb, or nil for any other name.
+  (def- m2-try (st verb args) (!io !dyn !ffi !actors)
+    (let ((i (find-idx (lambda (r) (equal (car r) verb)) (m2-table))))
+      (cond ((equal verb "M2_PREPARE")
+             (cond ((not (= (len args) 0))
+                    (c/kv-errf "ERR_PARSE" verb " expects 0 arguments"))
+                   ((not (c/sm80-p st))
+                    (c/kv-err "ERR_UNSUPPORTED"
+                              "M2 kernels require a real NVIDIA CUDA device with sm_80 or newer"))
+                   (t (m2-ensure st))))
+            ((< i 0) nil)
+            ((not (= (len args) (nth 5 (nth i (m2-table)))))
+             (c/kv-errf "ERR_PARSE" verb " expects " (str (nth 5 (nth i (m2-table)))) " arguments"))
+            ((not (c/sm80-p st))
+             (c/kv-err "ERR_UNSUPPORTED"
+                       "M2 kernels require a real NVIDIA CUDA device with sm_80 or newer"))
+            (t (m2-exec st i (nth i (m2-table)) verb args)))))
+
+  ;; PTX thunk for conv1d.
+  (def- c1d-ptx () (c1d-emit/emit-conv1d-direct-ptx))
+
+  ;; Tile rows.
+  (def- c1d-bm (ti) (if (< ti 2) 128 64))
+  ;; Tile columns.
+  (def- c1d-bn (ti) (cond ((= ti 0) 96) ((= ti 2) 128) (t 64)))
+  ;; Measured relative tile efficiency.
+  (def- c1d-eff (ti) (nth ti (list 1.0 0.9 0.85 0.7)))
+
+  ;; Dynamic shared memory for a tile and channel stage width.
+  (def- c1d-smem (ti kv dil bk)
+    (* (+ (* (if (= kv 1) 3 2) (+ (c1d-bm ti) (* (- kv 1) dil))) (* 3 (c1d-bn ti))) bk 4))
+
+  ;; Chooses (tile . split) by modeled time, preferring tiles that divide N.
+  (def- c1d-pick (sms max-smem force tv nv ci kv dil ny ws-cap)
+    (let ((a (c1d-pick-pass sms max-smem force tv nv ci kv dil ny ws-cap 0 0 nil)))
+      (or a (c1d-pick-pass sms max-smem force tv nv ci kv dil ny ws-cap 1 0 nil))))
+
+  ;; One pass over tiles.
+  (def- c1d-pick-pass (sms max-smem force tv nv ci kv dil ny ws-cap pass ti best)
+    (if (= ti 4) best
+        (let* ((fs (if (and (>= force 0) (< force 4)) (c1d-smem force kv dil 16) -1))
+               (fok (and (>= fs 0) (<= fs max-smem)))
+               (skip (or (and fok (not (= ti force)))
+                         (and (= pass 0) (not (= (mod nv (c1d-bn ti)) 0)))
+                         (> (c1d-smem ti kv dil 16) max-smem)))
+               (b2 (if skip best
+                       (c1d-pick-splits sms tv nv ci kv ny ws-cap ti 1 best))))
+          (c1d-pick-pass sms max-smem force tv nv ci kv dil ny ws-cap pass (+ ti 1) b2))))
+
+  ;; Split factors for one tile; tile 0 has no split-K kernels.
+  (def- c1d-pick-splits (sms tv nv ci kv ny ws-cap ti s best)
+    (let ((lim (if (= ti 0) 1 16)) (maxws (if (and (> ny 0) (> ws-cap 0)) (/ ws-cap ny) 0)))
+      (cond ((or (> s lim) (> s (/ ci 16))) best)
+            ((and (> s 1) (> s maxws)) best)
+            (t (let ((ns (c1d-cost sms tv nv ci kv ti s)))
+                 (c1d-pick-splits sms tv nv ci kv ny ws-cap ti (+ s 1)
+                   (if (or (not best) (f64< ns (nth 2 best))) (list ti s ns) best)))))))
+
+  ;; Modeled nanoseconds: waves of work plus split reduction traffic.
+  (def- c1d-cost (sms tv nv ci kv ti s)
+    (let* ((es (if (> sms 0) sms 108)) (slots (f64* 2.0 (f64 es)))
+           (ctas (f64* (f64 (c/ceil-div tv (c1d-bm ti))) (f64 (c/ceil-div nv (c1d-bn ti)))))
+           (macs (f64/ (f64* (f64* (f64* (f64 (c1d-bm ti)) (f64 (c1d-bn ti))) (f64 kv))
+                             (f64 ci)) (f64 s)))
+           (waves (f64-ceil (f64/ (f64* ctas (f64 s)) slots)))
+           (base (f64* (f64/ (f64* (f64* waves 2.0) macs)
+                             (f64* (c1d-eff ti) (f64/ 25000000000000.0 216.0)))
+                       1000000000.0)))
+      (if (> s 1)
+        (f64+ base (f64+ (f64* (f64/ (f64* (f64* (f64 (+ s 2)) (f64 tv)) (f64* (f64 nv) 4.0))
+                                     1300000000000.0) 1000000000.0) 4000.0))
+        base)))
+
+  ;; Device limits cached at prepare time.
+  (def- c1d-ensure (st) (!io !dyn !ffi !actors)
+    (cond ((or (not (c/rt-is-cuda st)) (c/ctx0 st "rt-mock?" nil))
+           (c/kv-err "ERR_NO_CUDA" "C1D kernels require a physical CUDA backend"))
+          ((c/subsys-get st "c1d-ready" nil) (c/kv-ok ""))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_CAPTURE" "call C1D_PREPARE before CUDA Graph capture"))
+          (t (let ((r (c/ptx-fn st "conv1d_direct" c1d-ptx "c1d_conv_128x96_x3")))
+               (if (c/kv-err-p r) r (c1d-ensure2 st))))))
+
+  ;; Shared memory opt-in, SM count, forced tile and function attributes. The
+  ;; limits are stored only after every function resolved and took its
+  ;; attribute, so a failed setup leaves nothing behind and the next verb
+  ;; tries again.
+  (def- c1d-ensure2 (st) (!io !dyn !ffi !actors)
+    (let* ((o (c/cu! st "cuDeviceGetAttribute" (list 97 (c/ctx0 st "rt-device-id" 0))))
+           (s (c/cu! st "cuDeviceGetAttribute" (list 16 (c/ctx0 st "rt-device-id" 0))))
+           (optin (if (and (pairp o) (= (car o) 0) (> (c/nth-or o 1) 0)) (c/nth-or o 1) 49152))
+           (env (c/ctx1 st "rt-env" "ALIEN_C1D_TILE" nil))
+           (r (c1d-setup-fns! st (c1d-names) 0 optin)))
+      (if (c/kv-err-p r)
+        r
+        (progn
+          (c/subsys-put! st "c1d-smem" optin)
+          (c/subsys-put! st "c1d-sms" (if (and (pairp s) (= (car s) 0) (> (c/nth-or s 1) 0))
+                                        (c/nth-or s 1) 108))
+          (c/subsys-put! st "c1d-force"
+            (if (and env (= (len env) 1) (>= (byte env 0) 48) (< (byte env 0) 52))
+              (- (byte env 0) 48) -1))
+          (c/subsys-put! st "c1d-ready" t)
+          (c/kv-ok "")))))
+
+  ;; Resolves every function of the module and raises the shared memory limit
+  ;; on the twelve that use dynamic shared memory: the eleven conv kernels in
+  ;; front and the fused residual kernel at the end. The first failure stops
+  ;; the setup, since a launch past 48 KiB would fail later without it.
+  (def- c1d-setup-fns! (st xs i optin) (!io !dyn !ffi !actors)
+    (if (null xs)
+      (c/kv-ok "")
+      (let* ((r (c/ptx-fn st "conv1d_direct" c1d-ptx (car xs)))
+             (rc (cond ((c/kv-err-p r) (c/rterr-msg (cdr r)))
+                       ((and (> optin 49152) (or (< i 11) (= i 14)))
+                        (c/drv-rc (c/cu! st "cuFuncSetAttribute" (list (cdr r) 8 optin))))
+                       (t 0))))
+        (if (equal rc 0)
+          (c1d-setup-fns! st (cdr xs) (+ i 1) optin)
+          (c/kv-errf "ERR_CUDA" "c1d module setup (" (car xs) ") failed: " (str rc))))))
+
+  ;; Kernel names in module order.
+  (def- c1d-names ()
+    (list "c1d_conv_128x96_x3" "c1d_conv_128x64_x3" "c1d_conv_64x128_x3" "c1d_conv_64x64_x3"
+          "c1d_conv_128x96_x1" "c1d_conv_128x64_x1" "c1d_conv_64x128_x1" "c1d_conv_64x64_x1"
+          "c1d_conv_128x96k32_x3" "c1d_conv_128x64k32_x3" "c1d_conv_64x128k32_x3"
+          "c1d_splitk_epi" "c1d_final_conv" "c1d_window_attn" "c1d_res_64x96k32_x3"))
+
+  ;; Raw slots at token positions; one bad handle clears every descriptor.
+  (def- c1d-slots (st args pos) (!io !dyn !ffi !actors)
+    (let ((ss (c1d-slots-go st args pos nil)))
+      (if (any-p (lambda (s) (or (eq s 'bad) (and s (not (c/tensorslot-is-cuda s))))) ss)
+        (c/list-pad nil (len pos) nil) ss)))
+
+  ;; Worker for c1d-slots.
+  (def- c1d-slots-go (st args pos acc) (!io !dyn !ffi !actors)
+    (if (null pos) (reverse acc)
+        (let ((h (c/parse-u64 (nth (car pos) args))))
+          (c1d-slots-go st args (cdr pos)
+            (cons (cond ((not (integerp h)) 'bad) ((= h 0) nil)
+                        (t (or (c/tensor-get st h) 'bad))) acc)))))
+
+  ;; Handles for capture recording.
+  (def- c1d-capture! (st args pos) (!io !dyn !ffi !actors)
+    (let* ((hs (map-list (lambda (i) (or (c/parse-u64 (nth i args)) 0)) pos))
+           (r (c/hook! st "cuda-capture-slots" (list hs))))
+      (if (c/kv-err-p r) r (c/kv-ok ""))))
+
+  ;; F32 slot check with optionality.
+  (def- c1d-ok-p (ss i opt need)
+    (if (not (c/nth-or ss i)) opt (fits-p ss i 0 need)))
+
+  ;; C1D_CONV plan or a negative code in the old precedence.
+  (def- c1d-plan-conv (st ss d) (!io !dyn !ffi !actors)
+    (let* ((tv (nth 0 d)) (lv (nth 1 d)) (ci (nth 2 d)) (nv (nth 3 d)) (kv (nth 4 d))
+           (dil (nth 5 d)) (pad (nth 6 d)) (oc (nth 7 d)) (epi (nth 8 d)) (mode (nth 9 d))
+           (nx (* lv ci)) (nw (* nv kv ci)) (ny (* tv nv)))
+      (cond ((or (< tv 1) (> tv 67108864) (< lv 1) (> lv 67108864) (< ci 16) (> ci 16384)
+                 (not (= (u64-and ci 15) 0)) (< nv 8) (> nv 65536) (not (= (u64-and nv 7) 0))
+                 (< kv 1) (> kv 16) (< dil 1) (> dil 64) (< pad 0) (> pad (* (- kv 1) dil))
+                 (and (not (= epi 0)) (not (= epi 1)))
+                 (and (not (= mode 1)) (not (= mode 3)))) -1)
+            ((not (and (c1d-ok-p ss 0 nil nx) (c1d-ok-p ss 1 nil nw) (c1d-ok-p ss 2 t nv)
+                       (c1d-ok-p ss 3 t ny) (c1d-ok-p ss 4 t nv) (c1d-ok-p ss 5 t ci)
+                       (c1d-ok-p ss 6 t ci) (c1d-ok-p ss 9 nil ny) (c1d-ok-p ss 10 t ny)
+                       (c1d-ok-p ss 11 t 1))) -3)
+            ((not (eq (if (nth 5 ss) t nil) (if (nth 6 ss) t nil))) -4)
+            ((or (not (c1d-ok-p ss 7 t (if (> oc 0) oc 1)))
+                 (not (c1d-ok-p ss 8 t (if (> oc 0) oc 1)))
+                 (not (eq (if (nth 7 ss) t nil) (if (nth 8 ss) t nil)))) -5)
+            ((and (nth 7 ss) (or (< oc 2) (not (= (u64-and oc 1) 0)) (not (= (mod nv oc) 0)))) -6)
+            ((and (nth 10 ss) (not (nth 7 ss))) -7)
+            ((and (nth 4 ss) (not (nth 3 ss))) -8)
+            (t (c1d-plan-conv2 st ss d ny)))))
+
+  ;; Aliasing, tile choice and split-K for conv.
+  (def- c1d-plan-conv2 (st ss d ny) (!io !dyn !ffi !actors)
+    (let* ((tv (nth 0 d)) (ci (nth 2 d)) (nv (nth 3 d)) (kv (nth 4 d)) (dil (nth 5 d))
+           (oc (nth 7 d)) (mode (nth 9 d)) (max-smem (c/subsys-get st "c1d-smem" 49152))
+           (ins (list 0 1 2 4 5 6 7 8)))
+      (cond ((any-p (lambda (i) (or (c/overlap-p (nth 9 ss) (nth i ss))
+                                      (c/overlap-p (nth 10 ss) (nth i ss)))) ins) -9)
+            ((or (c/overlap-p (nth 10 ss) (nth 9 ss)) (c/overlap-p (nth 10 ss) (nth 3 ss))) -10)
+            ((ov-range-p ss 11 0 11) -11)
+            ((and (nth 3 ss) (c/overlap-p (nth 9 ss) (nth 3 ss))
+                  (not (= (sptr (nth 3 ss)) (sptr (nth 9 ss))))) -12)
+            (t (let ((pick (c1d-pick (c/subsys-get st "c1d-sms" 108) max-smem
+                                     (c/subsys-get st "c1d-force" -1) tv nv ci kv dil ny
+                                     (if (nth 11 ss) (snum (nth 11 ss)) 0))))
+                 (if (not pick) -13 (c1d-plan-conv3 ss d ny pick max-smem)))))))
+
+  ;; Kernel, grid and shared memory once a tile is chosen.
+  (def- c1d-plan-conv3 (ss d ny pick max-smem)
+    (let* ((ti (nth 0 pick)) (ns (nth 1 pick)) (tv (nth 0 d)) (ci (nth 2 d))
+           (nv (nth 3 d)) (kv (nth 4 d)) (dil (nth 5 d)) (mode (nth 9 d))
+           (rb (if (> ns 1) (c/ceil-div (/ ny 2) 256) 1)) (sm32 (c1d-smem ti kv dil 32))
+           (k32 (and (= mode 3) (> kv 1) (= (u64-and ci 31) 0) (<= ns (/ ci 32)) (< ti 3)
+                     (<= sm32 81920) (<= sm32 max-smem))))
+      (cond ((and (> ns 1) (or (= rb 0) (> rb 2147483647))) -14)
+            (t (list (if k32 (+ 8 ti) (+ ti (if (= mode 1) 4 0)))
+                     (c/ceil-div tv (c1d-bm ti)) (c/ceil-div nv (c1d-bn ti)) ns
+                     (if k32 sm32 (c1d-smem ti kv dil 16))
+                     (if (nth 7 ss) (nth 7 d) nv) rb ti)))))
+
+  ;; Error tables by code.
+  (def- c1d-err (verb rc msgs)
+    (c/kv-errf "ERR_INVALID_ARG" verb ": " (nth (- (- 0 rc) 1) msgs)))
+
+  ;; C1D_CONV.
+  (def- c1d-conv (st args) (!io !dyn !ffi !actors)
+    (let ((d (c/ints-at args 12 10)))
+      (if (not d) (c/kv-err "ERR_INVALID_ARG" "C1D_CONV: integer parse error")
+          (let* ((pos (list 0 1 2 3 4 5 6 7 8 9 10 11)) (ss (c1d-slots st args pos))
+                 (pl (c1d-plan-conv st ss d)))
+            (cond ((integerp pl)
+                   (c1d-err "C1D_CONV" pl
+                     (list "need 1<=T,L<=2^26, 16<=Ci<=16384 (multiple of 16), 8<=N<=65536 (multiple of 8), 1<=K<=16, 1<=dil<=64, 0<=pad<=(K-1)*dil, epi 0|1, mode 1|3"
+                           "size overflow" "slot dtype/size mismatch"
+                           "sa and sib must be given together"
+                           "oa/oib slot mismatch (both or neither, >= oc elements)"
+                           "output snake needs an even oc dividing N"
+                           "y2 requires an output snake (oa, oib)" "gamma requires a residual"
+                           "output aliases an input" "y2 aliases y or res"
+                           "ws aliases an operand" "res partially overlaps y"
+                           "(K-1)*dil too large for shared memory" "split-K grid too large")))
+                  (t (let ((cap (c1d-capture! st args pos)))
+                       (if (c/kv-err-p cap) cap (c1d-conv2 st ss d pl)))))))))
+
+  ;; Conv launch and split-K epilogue.
+  (def- c1d-conv2 (st ss d pl) (!io !dyn !ffi !actors)
+    (let ((r (c/launch! st "conv1d_direct" c1d-ptx (nth (nth 0 pl) (c1d-names))
+               (nth 1 pl) (nth 2 pl) (nth 3 pl) 256 (nth 4 pl) (c/rt-stream st)
+               (append (ptrs-of ss (list 0 1 2 3 4 5 6 7 8 9 10))
+                       (u32s (c/take-n d 7))
+                       (list (c/i32-arg (nth 5 pl)) (c/i32-arg (nth 8 d)) (parg (nth 11 ss))
+                             (c/i32-arg (nth 3 pl)) (c/ptr-arg 0) (c/ptr-arg 0)
+                             (c/ptr-arg 0) (c/ptr-arg 0)))
+               (cat "c1d kernel " (nth (nth 0 pl) (c1d-names))))))
+      (if (or (c/kv-err-p r) (<= (nth 3 pl) 1)) r
+          (c/launch! st "conv1d_direct" c1d-ptx "c1d_splitk_epi" (nth 6 pl) 1 1 256 0
+            (c/rt-stream st)
+            (list (parg (nth 11 ss)) (c/i32-arg (nth 3 pl)) (parg (nth 2 ss))
+                  (parg (nth 3 ss)) (parg (nth 4 ss)) (parg (nth 7 ss)) (parg (nth 8 ss))
+                  (parg (nth 9 ss)) (parg (nth 10 ss)) (c/i32-arg (nth 0 d))
+                  (c/i32-arg (nth 3 d)) (c/i32-arg (nth 5 pl)) (c/i32-arg (nth 8 d)))
+            "c1d_splitk_epi"))))
+
+  ;; C1D_FINAL.
+  (def- c1d-final (st args) (!io !dyn !ffi !actors)
+    (let ((tv (c/parse-i32 (nth 2 args))) (cv (c/parse-i32 (nth 3 args))))
+      (cond ((or (not (integerp tv)) (not (integerp cv)))
+             (c/kv-err "ERR_INVALID_ARG" "C1D_FINAL: integer parse error"))
+            (t (let* ((ss (c1d-slots st args (list 0 1 4 5)))
+                      (rc (cond ((or (< tv 1) (> tv 67108864) (< cv 1) (> cv 4096)) -1)
+                                ((or (not (and (c1d-ok-p ss 0 nil (* tv cv)) (c1d-ok-p ss 1 nil tv)
+                                               (c1d-ok-p ss 2 nil (* cv 7)) (c1d-ok-p ss 3 nil 1)))
+                                     (ov-range-p ss 1 0 4)) -3)
+                                (t 0))))
+                 (if (not (= rc 0))
+                   (c1d-err "C1D_FINAL" rc
+                     (list "need 1<=T<=2^26, 1<=C<=4096" "size overflow"
+                           "slot dtype/size/aliasing mismatch" "grid too large"))
+                   (let ((cap (c1d-capture! st args (list 0 1 4 5))))
+                     (if (c/kv-err-p cap) cap
+                         (c/launch! st "conv1d_direct" c1d-ptx "c1d_final_conv"
+                           (c/ceil-div tv 8) 1 1 256 0 (c/rt-stream st)
+                           (list (parg (nth 0 ss)) (parg (nth 1 ss)) (c/i32-arg tv)
+                                 (c/i32-arg cv) (parg (nth 2 ss)) (parg (nth 3 ss)))
+                           "c1d_final_conv")))))))))
+
+  ;; C1D_WATTN. The scale can be any finite single, up to FLT_MAX.
+  (def- c1d-wattn (st args) (!io !dyn !ffi !actors)
+    (let* ((d (c/ints-at args 2 3)) (scale (c/parse-f64-strict (nth 5 args))))
+      (cond ((or (not d) (not scale) (not (c/finite-f64-p scale))
+                 (f64< 3.4028234663852886e38
+                       (if (f64< scale 0.0) (f64- 0.0 scale) scale)))
+             (c/kv-err "ERR_INVALID_ARG" "C1D_WATTN: integer/float parse error"))
+            (t (let* ((tv (nth 0 d)) (hv (nth 1 d)) (win (nth 2 d))
+                      (ss (c1d-slots st args (list 0 1)))
+                      (rc (cond ((or (< tv 1) (> tv 16777216) (< hv 1) (> hv 256) (< win 1)
+                                     (> win 96) (not (f64< 0.0 (c/f32-of scale)))) -1)
+                                ((or (not (c1d-ok-p ss 0 nil (* tv 3 hv 64)))
+                                     (not (c1d-ok-p ss 1 nil (* tv hv 64)))
+                                     (c/overlap-p (nth 0 ss) (nth 1 ss))) -3)
+                                (t 0))))
+                 (if (not (= rc 0))
+                   (c1d-err "C1D_WATTN" rc
+                     (list "need 1<=T<=2^24, 1<=H<=256, 1<=window<=96, finite scale>0"
+                           "size overflow" "slot dtype/size/aliasing mismatch" "grid too large"))
+                   (let ((cap (c1d-capture! st args (list 0 1))))
+                     (if (c/kv-err-p cap) cap
+                         (c/launch! st "conv1d_direct" c1d-ptx "c1d_window_attn"
+                           (c/ceil-div (* tv hv) 4) 1 1 128 0 (c/rt-stream st)
+                           (append (ptrs-of ss (list 0 1)) (u32s d)
+                                   (list (c/f32-arg scale)))
+                           "c1d_window_attn")))))))))
+
+  ;; C1D_RES.
+  (def- c1d-res (st args) (!io !dyn !ffi !actors)
+    (let ((d (c/ints-at args 11 5)))
+      (if (not d) (c/kv-err "ERR_INVALID_ARG" "C1D_RES: integer parse error")
+          (let* ((ss (c1d-slots st args (list 0 1 2 3 4 5 6 7 8 9 10)))
+                 (pl (c1d-plan-res st ss d)))
+            (cond ((integerp pl)
+                   (c1d-err "C1D_RES" pl
+                     (list "need 1<=T<=2^26, C=96, 1<=K<=16, 1<=dil<=64, 0<=pad<=(K-1)*dil"
+                           "size overflow" "slot dtype/size mismatch (na/nib together; y2 needs na)"
+                           "output aliases an input" "y2 aliases x"
+                           "(K-1)*dil too large for shared memory")))
+                  (t (let ((cap (c1d-capture! st args (list 0 1 2 3 4 5 6 7 8 9 10))))
+                       (if (c/kv-err-p cap) cap (c1d-res2 st ss d pl)))))))))
+
+  ;; Residual unit plan.
+  (def- c1d-plan-res (st ss d) (!io !dyn !ffi !actors)
+    (let* ((tv (nth 0 d)) (cv (nth 1 d)) (kv (nth 2 d)) (dil (nth 3 d)) (pad (nth 4 d))
+           (nx (* tv cv)))
+      (cond ((or (< tv 1) (> tv 67108864) (not (= cv 96)) (< kv 1) (> kv 16)
+                 (< dil 1) (> dil 64) (< pad 0) (> pad (* (- kv 1) dil))) -1)
+            ((or (not (and (c1d-ok-p ss 0 nil nx) (c1d-ok-p ss 1 nil (* cv kv cv))
+                           (c1d-ok-p ss 2 nil cv) (c1d-ok-p ss 3 nil cv) (c1d-ok-p ss 4 nil cv)
+                           (c1d-ok-p ss 5 nil (* cv cv)) (c1d-ok-p ss 6 nil cv)
+                           (c1d-ok-p ss 7 nil nx) (c1d-ok-p ss 8 t cv) (c1d-ok-p ss 9 t cv)
+                           (c1d-ok-p ss 10 t nx)))
+                 (not (eq (if (nth 8 ss) t nil) (if (nth 9 ss) t nil)))
+                 (and (nth 10 ss) (not (nth 8 ss)))) -3)
+            ((any-p (lambda (i) (or (c/overlap-p (nth 7 ss) (nth i ss))
+                                      (c/overlap-p (nth 10 ss) (nth i ss))))
+                      (list 0 1 2 3 4 5 6 8 9)) -4)
+            ((c/overlap-p (nth 10 ss) (nth 7 ss)) -5)
+            (t (let ((smem (max (* (+ (* (if (= kv 1) 3 2) (+ 64 (* (- kv 1) dil))) 288) 128)
+                                36864)))
+                 (if (> smem (c/subsys-get st "c1d-smem" 49152)) -6
+                     (list (c/ceil-div tv 64) smem)))))))
+
+  ;; Residual launch with the fused operand layout.
+  (def- c1d-res2 (st ss d pl) (!io !dyn !ffi !actors)
+    (c/launch! st "conv1d_direct" c1d-ptx "c1d_res_64x96k32_x3" (nth 0 pl) 1 1 256
+      (nth 1 pl) (c/rt-stream st)
+      (append (list (parg (nth 0 ss)) (parg (nth 1 ss)) (parg (nth 2 ss)) (parg (nth 7 ss))
+                    (c/ptr-arg 0) (c/ptr-arg 0) (c/ptr-arg 0) (parg (nth 3 ss))
+                    (parg (nth 4 ss)) (parg (nth 7 ss)) (parg (nth 10 ss)))
+              (u32s (list (nth 0 d) (nth 0 d) (nth 1 d) (nth 1 d) (nth 2 d) (nth 3 d)
+                          (nth 4 d) (nth 1 d) 0))
+              (list (c/ptr-arg 0) (c/i32-arg 1) (parg (nth 5 ss)) (parg (nth 6 ss))
+                    (parg (nth 8 ss)) (parg (nth 9 ss))))
+      "c1d_res"))
+
+  ;; Dispatches an exact C1D_ verb, or nil for any other name.
+  (def- c1d-try (st verb args) (!io !dyn !ffi !actors)
+    (let ((row (c/nth-or (list (cons "C1D_PREPARE" 0) (cons "C1D_CONV" 22)
+                               (cons "C1D_RES" 16) (cons "C1D_WATTN" 6)
+                               (cons "C1D_FINAL" 6))
+                         (find-idx (lambda (r) (equal (car r) verb))
+                                     (list (cons "C1D_PREPARE" 0) (cons "C1D_CONV" 22)
+                                           (cons "C1D_RES" 16) (cons "C1D_WATTN" 6)
+                                           (cons "C1D_FINAL" 6))))))
+      (cond ((not row) nil)
+            ((not (= (len args) (cdr row)))
+             (c/kv-errf "ERR_PARSE" verb ": wrong argument count " (str (len args))))
+            (t (let ((e (c1d-ensure st)))
+                 (cond ((c/kv-err-p e) e)
+                       ((equal verb "C1D_PREPARE") (c/kv-ok ""))
+                       ((equal verb "C1D_CONV") (c1d-conv st args))
+                       ((equal verb "C1D_RES") (c1d-res st args))
+                       ((equal verb "C1D_WATTN") (c1d-wattn st args))
+                       (t (c1d-final st args))))))))
+
+  ;; The seventeen verbs this module owns.
+  (def kv-ssm-verb-names ()
+    (append (cons "M2_PREPARE" (map-list (lambda (r) (car r)) (m2-table)))
+            (list "C1D_PREPARE" "C1D_CONV" "C1D_RES" "C1D_WATTN" "C1D_FINAL")))
+
+  ;; Tries Mamba-2 and then conv1d, returning nil when neither owns the verb.
+  (def kv-ssm-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (or (m2-try st verb args) (c1d-try st verb args)))
+)

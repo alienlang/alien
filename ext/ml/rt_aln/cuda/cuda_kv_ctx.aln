@@ -1,0 +1,679 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_ctx.aln -- The runtime context that every CUDA
+;;; KV, SSM, streams, graph and serve-ext module shares.
+;;;
+;;; The context is an actor, named by the "__pid" entry of a map. The runtime
+;;; actor owns the FFI, the tensor table and the other modules, while this
+;;; program stores no effectful closure at all. That separation matters,
+;;; because a stored effectful closure makes the compiler reject the dynamic
+;;; calls inside the PTX emitters, and these modules link the real DeltaNet,
+;;; grammar, KV-quant and Mamba-2 emitters into one program. A mock actor
+;;; stands in during tests.
+;;;
+;;; Messages have the shape (reply-pid . (op args)), and the actor answers with
+;;; one value. The ops fall into four groups:
+;;;   queries   rt-is-cuda, rt-capturing?, rt-poisoned?, rt-mock?, rt-stream,
+;;;             rt-sm-arch, rt-device-id, rt-session-id, rt-now-us, rt-now-ms,
+;;;             rt-env name, rt-tensor-get handle. These leave the runtime as
+;;;             they found it.
+;;;   records   rt-sleep-us n, rt-subsys-get key and rt-subsys-put! key value hold each
+;;;             module's own state, so teardown can drop it without touching a
+;;;             device. rt-poison! marks the session poisoned.
+;;;   driver    "cu" (name args) and "nccl" (name args) perform one driver
+;;;             call under its C name, without output pointers. A call with
+;;;             outputs answers (status value ...), and the rest answer the
+;;;             status. "launch-ptx!" launches a resolved function, while
+;;;             "ptx-lookup!" and "ptx-load-fn!" resolve one.
+;;;   hooks     "hook" (name args) runs work that another runtime module owns,
+;;;             such as distribution tracking, cuBLAS or safetensors. A hook
+;;;             that can fail answers (cons 'ok value) or (cons 'err RtErr).
+;;;
+;;; Every driver call, launch and effectful hook passes the gate in this file.
+;;; On a poisoned session nothing reaches the driver, because the C runtime
+;;; allows only SHUTDOWN once a session is poisoned. A required handle, stream
+;;; or address of 0 is refused with status 400 before the call, a size that
+;;; must be positive is refused when it isn't, and a create call that reports
+;;; success with handle 0 counts as a failure. The one NULL stream that C uses
+;;; on purpose, the legacy default stream in the bucket metadata sync, has its
+;;; own named helper instead of weakening the gate.
+;;;
+;;; Handles, addresses and byte counts are exact integers throughout, never
+;;; 61-bit fixnums. In Alien the integer 0 is true in a condition, so this
+;;; code compares numbers explicitly instead of testing them for truthiness.
+
+(module cuda.cuda_kv_ctx
+  (import cuda.cuda_kv_float :as fl)
+  (export RtErr make-rterr rterr-code rterr-msg TensorSlot make-tensorslot
+          tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+          tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr
+          tensorslot-pinned dtype-size dtype-from-str dtype-to-str kv-ok kv-err
+          kv-errf kv-err-p kv-ok-p kv-payload ctx0 ctx1 ctx2 ctx3 cu! nccl! hook!
+          default-stream-sync! poisoned-p poisoned-err subsys-get subsys-put!
+          rt-is-cuda rt-capturing-p rt-stream rt-sm-arch sm80-p tensor-get ptx-fn
+          launch! launch-rc ptr-arg u32-arg i32-arg i64-arg u64-arg f32-arg
+          parse-i64 parse-u64 parse-i32 parse-f64 parse-f64-strict parse-f32-bits
+          finite-f64-p f32-of ints-at
+          u64s-at nth-or slots-at slot-or-nil csv-split csv-ints ceil-div align-up
+          pow2-ceil clamp ptr-overlap-p overlap-p slots-distinct-p mget join-ints
+          join-strs starts-with-p i64s-str hex-str list-set list-pad take-n drop-n
+          map-list all-p any-p find-idx max min mf sdt snum sptr sbytes parg drv-rc
+          drv-v i64-ctz find-byte in-p bit-p fits-p fits-all-p ov-range-p ov-any-p
+          mulok ptrs-of u32s free-ptrs! off-tok)
+
+  ;; Error record shared by every verb handler.
+  (struct RtErr (code str) (msg str))
+
+  ;; A tensor as the runtime reports it. Handles, counts and addresses keep
+  ;; their full 64-bit width, so they use int rather than the 61-bit i64.
+  (struct TensorSlot (handle int) (dtype i64) (numel int) (nbytes int)
+          (shape (list int)) (is-cuda bool) (host-ptr int) (dev-ptr int) (pinned bool))
+
+  ;; Successful result carrying the reply payload.
+  (def kv-ok (v) (cons 'ok v))
+
+  ;; Failed result with a frozen error code and message.
+  (def kv-err (code msg) (cons 'err (make-rterr code msg)))
+
+  ;; Failed result whose message joins the given pieces without separators.
+  (def kv-errf (code &rest pieces) (kv-err code (apply cat pieces)))
+
+  ;; True when a result is an error.
+  (def kv-err-p (r) (and (pairp r) (eq (car r) 'err)))
+
+  ;; True when a result succeeded.
+  (def kv-ok-p (r) (and (pairp r) (eq (car r) 'ok)))
+
+  ;; Payload of a successful result.
+  (def kv-payload (r) (cdr r))
+
+  ;; Refusal of a poisoned session, in the words of the C runtime's gate.
+  (def poisoned-err () (kv-err "ERR_SESSION_POISONED" "session is poisoned"))
+
+  ;; Byte size of a dtype code, or 0 for a code that doesn't exist.
+  (def dtype-size (dt)
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+          ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 6) (= dt 9)) 1)
+          ((or (= dt 7) (= dt 8)) 2)
+          (t 0)))
+
+  ;; Dtype code for a wire name, or -1.
+  (def dtype-from-str (s)
+    (cond ((equal s "f32") 0) ((equal s "f64") 1) ((equal s "i32") 2)
+          ((equal s "u32") 3) ((equal s "i64") 4) ((equal s "u64") 5)
+          ((equal s "bool") 6) ((equal s "f16") 7) ((equal s "bf16") 8)
+          ((equal s "u8") 9) (t -1)))
+
+  ;; Wire name for a dtype code.
+  (def dtype-to-str (dt)
+    (if (and (>= dt 0) (<= dt 9))
+      (nth dt (list "f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8"))
+      "?"))
+
+  ;; ---- the actor transport ----
+
+  ;; The context actor, or nil when the caller didn't supply a context.
+  (def- ctx-pid (st) (if (mapp st) (get st "__pid") nil))
+
+  ;; One synchronous request to the context actor.
+  (def- ctx-call (st op args) (!io !dyn !ffi !actors)
+    (send (ctx-pid st) (cons (self) (list op args))) (recv))
+
+  ;; True once a CUDA fault poisoned the session. A missing context counts as
+  ;; poisoned, because no driver call could run anyway.
+  (def poisoned-p (st) (!io !dyn !ffi !actors)
+    (if (ctx-pid st) (ctx-call st "rt-poisoned?" nil) t))
+
+  ;; A runtime op by name. Workspace acquisition is a driver effect, so a
+  ;; poisoned session gets 0 there, which every caller already treats as an
+  ;; allocation failure. Queries and local records always run.
+  (def- ctx-op (st k args dflt) (!io !dyn !ffi !actors)
+    (cond ((not (ctx-pid st)) dflt)
+          ((and (equal k "rt-ws-acquire!") (poisoned-p st)) 0)
+          (t (ctx-call st k args))))
+
+  ;; Runtime op with no arguments.
+  (def ctx0 (st k dflt) (!io !dyn !ffi !actors) (ctx-op st k nil dflt))
+  ;; Runtime op with one argument.
+  (def ctx1 (st k a dflt) (!io !dyn !ffi !actors) (ctx-op st k (list a) dflt))
+  ;; Runtime op with two arguments.
+  (def ctx2 (st k a b dflt) (!io !dyn !ffi !actors) (ctx-op st k (list a b) dflt))
+  ;; Runtime op with three arguments.
+  (def ctx3 (st k a b c dflt) (!io !dyn !ffi !actors) (ctx-op st k (list a b c) dflt))
+
+  ;; ---- the driver gate ----
+
+  ;; True when args holds a live value at every listed position: an exact
+  ;; integer above 0. Device addresses that C keeps in a uint64 can pass 2^63,
+  ;; so the check doesn't impose a signed bound.
+  (def- handles-ok-p (args is)
+    (or (null is)
+        (let ((v (nth-or args (car is))))
+          (and (integerp v) (> v 0) (handles-ok-p args (cdr is))))))
+
+  ;; True when every listed size is a positive exact integer.
+  (def- sizes-ok-p (args is) (handles-ok-p args is))
+
+  ;; Positions that a driver call needs as live handles, streams or addresses,
+  ;; followed by the positions that must be positive sizes. Device ordinals
+  ;; aren't listed, because device 0 is a real device.
+  (def- driver-reqs (name)
+    (cond ((in-p name (list "cuCtxGetStreamPriorityRange" "cuDeviceGetAttribute"
+                            "cuEventCreate" "cuStreamCreate" "cuStreamCreateWithPriority"
+                            "ncclGroupStart" "ncclGroupEnd"))
+           (list nil nil))
+          ((in-p name (list "cuMemAlloc_v2" "cuMemHostAlloc")) (list nil (list 0)))
+          ((in-p name (list "cuEventDestroy_v2" "cuEventQuery" "cuEventSynchronize"
+                            "cuFuncGetParamInfo" "cuFuncSetAttribute" "cuGraphDestroy"
+                            "cuGraphGetNodes" "cuGraphKernelNodeGetParams_v2"
+                            "cuGraphMemcpyNodeGetParams" "cuGraphMemsetNodeGetParams"
+                            "cuGraphNodeGetType" "cuKernelGetParamInfo" "cuMemFreeHost"
+                            "cuMemFree_v2" "cuStreamDestroy_v2" "cuStreamEndCapture"
+                            "cuStreamGetCaptureInfo_v2" "cuStreamQuery"
+                            "cuStreamSynchronize" "ncclCommGetAsyncError"))
+           (list (list 0) nil))
+          ((in-p name (list "cuEventElapsedTime" "cuEventRecord" "cuStreamWaitEvent"
+                            "cuGraphExecKernelNodeSetParams_v2"))
+           (list (list 0 1) nil))
+          ((in-p name (list "cuGraphExecMemcpyNodeSetParams"
+                            "cuGraphExecMemsetNodeSetParams"))
+           (list (list 0 1 3) nil))
+          ((equal name "cuPointerGetAttribute") (list (list 1) nil))
+          ((equal name "cuMemcpyHtoD_v2") (list (list 0) (list 2)))
+          ((equal name "cuMemcpyDtoH_v2") (list (list 0) (list 1)))
+          ((equal name "cuMemcpyHtoDAsync_v2") (list (list 0 3) (list 2)))
+          ((equal name "cuMemcpyDtoHAsync_v2") (list (list 0 2) (list 1)))
+          ((equal name "cuMemcpyDtoDAsync_v2") (list (list 0 1 3) (list 2)))
+          ((in-p name (list "cuMemsetD8Async" "cuMemsetD32Async"))
+           (list (list 0 3) (list 2)))
+          ((in-p name (list "ncclSend" "ncclRecv")) (list (list 0 4 5) (list 1)))
+          ((equal name "ncclAllGather") (list (list 0 1 4 5) (list 2)))
+          ((in-p name (list "ncclAllReduce" "ncclReduceScatter" "ncclBroadcast"))
+           (list (list 0 1 5 6) (list 2)))
+          (t nil)))
+
+  ;; True for a call whose value is a new handle or address.
+  (def- creates-p (name)
+    (in-p name (list "cuMemAlloc_v2" "cuMemHostAlloc" "cuStreamCreate"
+                     "cuStreamCreateWithPriority" "cuEventCreate" "cuStreamEndCapture")))
+
+  ;; A success that carries no handle becomes status 400, so a caller that
+  ;; only looks at the status can't go on to use handle 0.
+  (def- no-null (r)
+    (if (and (pairp r) (integerp (car r)) (= (car r) 0)
+             (let ((v (nth-or r 1))) (or (not (integerp v)) (<= v 0))))
+      (list 400 0) r))
+
+  ;; One gated driver call. An unknown driver name is a programming error in
+  ;; this module, so the gate refuses it rather than passing it along.
+  (def- driver! (st op name args) (!io !dyn !ffi !actors)
+    (let ((reqs (driver-reqs name)))
+      (cond ((poisoned-p st) 999)
+            ((or (null reqs) (not (handles-ok-p args (nth 0 reqs)))
+                 (not (sizes-ok-p args (nth 1 reqs))))
+             (if (creates-p name) (list 400 0) 400))
+            (t (let ((r (ctx-call st op (list name args))))
+                 (if (creates-p name) (no-null r) r))))))
+
+  ;; One CUDA driver call through the gate.
+  (def cu! (st name args) (!io !dyn !ffi !actors) (driver! st "cu" name args))
+
+  ;; One NCCL call through the gate.
+  (def nccl! (st name args) (!io !dyn !ffi !actors) (driver! st "nccl" name args))
+
+  ;; Synchronizes the legacy default stream, which CUDA spells NULL. The C
+  ;; bucket code does this after a synchronous metadata upload, and it's the
+  ;; only call in these modules where stream 0 means something real.
+  (def default-stream-sync! (st) (!io !dyn !ffi !actors)
+    (if (poisoned-p st) 999 (ctx-call st "cu" (list "cuStreamSynchronize" (list 0)))))
+
+  ;; Hooks that only read state. Everything else can reach a device, so the
+  ;; gate treats it as an effect.
+  (def- query-hook-p (name)
+    (in-p name (list "aux-forked?" "aux-saved-stream" "aux-stream" "can-drain"
+                     "cap-origin-id" "cap-origin-sid" "cap-origin-stream"
+                     "cap-rejoin-event" "capture-stuck?" "cu-context"
+                     "cu-has-priority-streams?" "cuda-capture-slots" "dist-get-group"
+                     "dist-groups" "dist-p2p-group" "dlpack-active?" "dlpack-saved-stream"
+                     "dma-rmsnorm-ready?" "dtype-to-nccl" "has-user-streams?"
+                     "llama3-default-splits" "llama3-model" "nvfp4-aux-stream" "os-error"
+                     "p2p-ar-eligible?" "query-sms" "safetensors-file" "side-streams")))
+
+  ;; Hooks that contain a fault rather than start work. C aborts a
+  ;; communicator after poisoning the session, so the gate lets these run.
+  (def- cleanup-hook-p (name)
+    (in-p name (list "nccl-abort-comm" "nccl-abort-groups" "track-done")))
+
+  ;; One cross-module hook call. A poisoned session still answers queries, so
+  ;; teardown can tell what it holds, and it still aborts communicators, but
+  ;; no hook that starts device work runs.
+  (def hook! (st name args) (!io !dyn !ffi !actors)
+    (cond ((not (ctx-pid st)) nil)
+          ((and (not (query-hook-p name)) (not (cleanup-hook-p name)) (poisoned-p st)) nil)
+          (t (ctx-call st "hook" (list name args)))))
+
+  ;; ---- runtime state ----
+
+  ;; This subsystem's state record from the runtime.
+  (def subsys-get (st k dflt) (!io !dyn !ffi !actors)
+    (let ((v (ctx1 st "rt-subsys-get" k nil))) (if (null v) dflt v)))
+
+  ;; Stores this subsystem's state record back into the runtime.
+  (def subsys-put! (st k v) (!io !dyn !ffi !actors) (ctx2 st "rt-subsys-put!" k v v))
+
+  ;; True when a CUDA session is live.
+  (def rt-is-cuda (st) (!io !dyn !ffi !actors) (ctx0 st "rt-is-cuda" nil))
+
+  ;; True while a CUDA graph capture is open.
+  (def rt-capturing-p (st) (!io !dyn !ffi !actors) (ctx0 st "rt-capturing?" nil))
+
+  ;; Current compute stream.
+  (def rt-stream (st) (!io !dyn !ffi !actors) (ctx0 st "rt-stream" 0))
+
+  ;; Device architecture string such as "sm_90".
+  (def rt-sm-arch (st) (!io !dyn !ffi !actors) (ctx0 st "rt-sm-arch" ""))
+
+  ;; True for a real sm_80 or newer device, matching the old supported checks.
+  (def sm80-p (st) (!io !dyn !ffi !actors)
+    (let ((a (rt-sm-arch st)))
+      (and (rt-is-cuda st) (not (ctx0 st "rt-mock?" nil)) (stringp a) (>= (len a) 5)
+           (equal (sub a 0 3) "sm_")
+           (let ((n (parse-i64 (sub a 3 (len a)))))
+             (and (integerp n) (>= n 80))))))
+
+  ;; The tensor for a handle, or nil. Handle 0 never reaches the runtime, and
+  ;; a record that doesn't describe the handle asked for, carries negative
+  ;; counts, or claims device elements without an address isn't a tensor these
+  ;; modules can use. An empty device tensor may have no address, because an
+  ;; empty collective is a legitimate no-op.
+  (def tensor-get (st h) (!io !dyn !ffi !actors)
+    (if (or (not (integerp h)) (<= h 0))
+      nil
+      (let ((s (ctx1 st "rt-tensor-get" h nil)))
+        (if (and s (= (tensorslot-handle s) h) (>= (tensorslot-numel s) 0)
+                 (>= (tensorslot-nbytes s) 0) (> (dtype-size (tensorslot-dtype s)) 0)
+                 (or (not (tensorslot-is-cuda s)) (> (tensorslot-dev-ptr s) 0)
+                     (= (tensorslot-numel s) 0)))
+          s nil))))
+
+  ;; ---- PTX ----
+
+  ;; Resolves a kernel function, emitting the module only on a cache miss.
+  ;; The runtime caches whole modules, so a lookup for another entry of a
+  ;; loaded module answers a handle without loading anything. Capture paths
+  ;; depend on that, because a module load during capture isn't allowed.
+  ;; The thunk is a pure emitter, and the text it produces goes to the runtime
+  ;; actor, which loads it and answers (cons 'ok handle) or an error. Passing
+  ;; the thunk along instead would put a closure in the message and leave the
+  ;; runtime to guess which emitter a module key meant.
+  (def ptx-fn (st mod-key thunk name) (!io !dyn !ffi !actors)
+    (cond ((poisoned-p st) (poisoned-err))
+          (t (let ((hit (ctx-call st "ptx-lookup!" (list mod-key name))))
+               (if (and (integerp hit) (> hit 0))
+                 (kv-ok hit)
+                 (let ((text (thunk)))
+                   (if (or (not (stringp text)) (= (len text) 0))
+                     (kv-errf "ERR_CUDA" "PTX emitter produced nothing for " name)
+                     (ptx-loaded (ctx-call st "ptx-load-fn!" (list mod-key name text))
+                                 name))))))))
+
+  ;; A load answer, with handle 0 treated as the failure it is.
+  (def- ptx-loaded (r name)
+    (cond ((kv-err-p r) r)
+          ((and (kv-ok-p r) (integerp (cdr r)) (> (cdr r) 0)) r)
+          (t (kv-errf "ERR_CUDA" "PTX module loader returned no function for " name))))
+
+  ;; Launches through the gate and returns the driver status. The function and
+  ;; stream must be live, every grid dimension must be positive, and the block
+  ;; must fit a CUDA block. These kernels all use one-dimensional blocks, so
+  ;; the other two dimensions stay 1 here rather than at each call site.
+  (def launch-rc (st fn gx gy gz bx smem stream args) (!io !dyn !ffi !actors)
+    (cond ((poisoned-p st) 999)
+          ((or (not (handles-ok-p (list fn stream) (list 0 1)))
+               (not (sizes-ok-p (list gx gy gz bx) (list 0 1 2 3)))
+               (> gy 65535) (> gz 65535) (> gx 2147483647) (> bx 1024)
+               (not (integerp smem)) (< smem 0) (> smem 262144))
+           400)
+          (t (ctx-call st "launch-ptx!" (list fn gx gy gz bx 1 1 smem stream args)))))
+
+  ;; Launches one kernel by name, turning loader and driver failures into results.
+  (def launch! (st mod-key thunk name gx gy gz bx smem stream args tag)
+      (!io !dyn !ffi !actors)
+    (let ((r (ptx-fn st mod-key thunk name)))
+      (if (kv-err-p r)
+        r
+        (let ((rc (launch-rc st (cdr r) gx gy gz bx smem stream args)))
+          (if (and (integerp rc) (not (= rc 0)))
+            (kv-errf "ERR_CUDA" tag " launch failed: " (str rc))
+            (kv-ok ""))))))
+
+  ;; Device pointer launch argument.
+  (def ptr-arg (v) (list 'ptr v))
+  ;; Unsigned 32-bit launch argument, reduced the way a C cast would reduce it.
+  (def u32-arg (v) (list 'u32 (mod v 4294967296)))
+  ;; Signed 32-bit launch argument.
+  (def i32-arg (v) (list 'i32 v))
+  ;; Signed 64-bit launch argument.
+  (def i64-arg (v) (list 'i64 v))
+  ;; Unsigned 64-bit launch argument.
+  (def u64-arg (v) (list 'u64 v))
+  ;; Single precision launch argument, rounded exactly once here.
+  (def f32-arg (v) (list 'f32 (f32-round v)))
+
+  ;; ---- wire parsing ----
+
+  ;; Index of the first non-digit of s at or after i.
+  (def- digits-end (s i)
+    (if (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57)) (digits-end s (+ i 1)) i))
+
+  ;; The digits of s from i to its end as an exact integer, or nil. The length
+  ;; cap keeps a hostile token from building an enormous integer.
+  (def- digits-from (s i)
+    (if (or (>= i (len s)) (> (- (len s) i) 20) (< (digits-end s i) (len s)))
+      nil
+      (int (sub s i (len s)))))
+
+  ;; Protocol uint64: digits only, without a sign, a separator or overflow.
+  ;; The C parser rejects a leading '+', so this one does too.
+  (def parse-u64 (s)
+    (if (stringp s)
+      (let ((v (digits-from s 0)))
+        (if (or (not (integerp v)) (> v 18446744073709551615)) nil v))
+      nil))
+
+  ;; Protocol int64, INT64_MIN included.
+  (def parse-i64 (s)
+    (if (or (not (stringp s)) (= (len s) 0))
+      nil
+      (let* ((neg (= (byte s 0) 45))
+             (v (digits-from s (if neg 1 0))))
+        (cond ((not (integerp v)) nil)
+              (neg (if (> v 9223372036854775808) nil (- 0 v)))
+              ((> v 9223372036854775807) nil)
+              (t v)))))
+
+  ;; Protocol C int.
+  (def parse-i32 (s)
+    (let ((n (parse-i64 s)))
+      (if (and (integerp n) (>= n -2147483648) (<= n 2147483647)) n nil)))
+
+  ;; Float tokens, parsed by cuda_kv_float exactly as strtod and strtof do.
+  ;; Callers that need a finite value check finite-f64-p, as the C handlers did.
+  (def parse-f64 (s) (fl/parse-f64 s))
+
+  ;; Same value, but nil where strtod sets ERANGE, for handlers that check errno.
+  (def parse-f64-strict (s) (fl/parse-f64-strict s))
+
+  ;; Single precision bits rounded once from the token, for the strtof callers.
+  (def parse-f32-bits (s) (fl/parse-f32-bits s))
+
+  ;; True when a float is neither infinite nor NaN.
+  (def finite-f64-p (x)
+    (and (f64p x) (f64= x x) (f64< x (f64 "inf")) (f64< (f64 "-inf") x)))
+
+  ;; Rounds a double to single precision.
+  (def f32-of (x) (f32-round x))
+
+  ;; Element i of xs or nil, without trapping on short lists.
+  (def nth-or (xs i)
+    (cond ((or (null xs) (not (integerp i)) (< i 0)) nil)
+          ((= i 0) (car xs))
+          (t (nth-or (cdr xs) (- i 1)))))
+
+  ;; First n elements.
+  (def take-n (xs n)
+    (if (or (null xs) (<= n 0)) nil (cons (car xs) (take-n (cdr xs) (- n 1)))))
+
+  ;; All but the first n elements.
+  (def drop-n (xs n)
+    (if (or (null xs) (<= n 0)) xs (drop-n (cdr xs) (- n 1))))
+
+  ;; Parses n signed 32-bit integers starting at off, or nil if any is malformed.
+  (def ints-at (args off n) (ints-at-go args off n nil nil))
+
+  ;; Parses n unsigned integers starting at off, or nil.
+  (def u64s-at (args off n) (ints-at-go args off n nil t))
+
+  ;; Shared integer list parser.
+  (def- ints-at-go (args off n acc unsigned-p)
+    (if (= n 0)
+      (reverse acc)
+      (let ((v (if unsigned-p (parse-u64 (nth-or args off)) (parse-i32 (nth-or args off)))))
+        (if (integerp v) (ints-at-go args (+ off 1) (- n 1) (cons v acc) unsigned-p) nil))))
+
+  ;; One tensor argument. Handle 0 means an absent slot only where the verb
+  ;; allows one, and it's refused everywhere else.
+  (def slot-or-nil (st tok optional-p) (!io !dyn !ffi !actors)
+    (let ((h (parse-u64 tok)))
+      (cond ((not (integerp h)) 'bad)
+            ((= h 0) (if optional-p nil 'bad))
+            (t (let ((s (tensor-get st h)))
+                 (if (and s (tensorslot-is-cuda s) (> (tensorslot-dev-ptr s) 0)) s 'bad))))))
+
+  ;; Resolves n tensor arguments with an optionality mask, or 'bad.
+  (def slots-at (st args off n opt-mask) (!io !dyn !ffi !actors)
+    (slots-at-go st args off n opt-mask 0 nil))
+
+  ;; Worker for slots-at.
+  (def- slots-at-go (st args off n opt-mask i acc) (!io !dyn !ffi !actors)
+    (if (= i n)
+      (reverse acc)
+      (let ((s (slot-or-nil st (nth-or args (+ off i))
+                            (not (= (u64-and opt-mask (u64-shl 1 i)) 0)))))
+        (if (eq s 'bad)
+          'bad
+          (slots-at-go st args off n opt-mask (+ i 1) (cons s acc))))))
+
+  ;; Splits a handle+offset token into (handle . offset), or nil.
+  (def off-tok (tok)
+    (if (not (stringp tok))
+      nil
+      (let ((p (find-byte tok 43 0)))
+        (cond ((< p 0) (let ((h (parse-u64 tok))) (if (integerp h) (cons h 0) nil)))
+              ((or (= p 0) (>= p 64) (>= (+ p 1) (len tok))) nil)
+              (t (let ((h (parse-u64 (sub tok 0 p)))
+                       (o (parse-u64 (sub tok (+ p 1) (len tok)))))
+                   (if (and (integerp h) (integerp o)) (cons h o) nil)))))))
+
+  ;; Splits a comma separated token.
+  (def csv-split (s) (if (or (not (stringp s)) (= (len s) 0)) nil (csv-go s 0 0 nil)))
+
+  ;; Worker for csv-split.
+  (def- csv-go (s i start acc)
+    (cond ((>= i (len s)) (reverse (cons (sub s start i) acc)))
+          ((= (byte s i) 44) (csv-go s (+ i 1) (+ i 1) (cons (sub s start i) acc)))
+          (t (csv-go s (+ i 1) start acc))))
+
+  ;; Comma separated integers, or nil when one element is malformed.
+  (def csv-ints (s)
+    (let ((xs (csv-split s))) (if xs (csv-ints-go xs nil) nil)))
+
+  ;; Worker for csv-ints.
+  (def- csv-ints-go (xs acc)
+    (if (null xs)
+      (reverse acc)
+      (let ((v (parse-i64 (car xs))))
+        (if (integerp v) (csv-ints-go (cdr xs) (cons v acc)) nil))))
+
+  ;; ---- shared planning helpers ----
+
+  ;; Maps a pure function over a list.
+  (def map-list ((f (fn (any) any)) xs)
+    (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+  ;; True when every element satisfies f.
+  (def all-p ((f (fn (any) any)) xs) (or (null xs) (and (f (car xs)) (all-p f (cdr xs)))))
+
+  ;; True when some element satisfies f.
+  (def any-p ((f (fn (any) any)) xs) (and xs (or (f (car xs)) (any-p f (cdr xs)))))
+
+  ;; Index of the first element satisfying f, or -1.
+  (def find-idx ((f (fn (any) any)) xs) (find-idx-go f xs 0))
+
+  ;; Worker for find-idx.
+  (def- find-idx-go ((f (fn (any) any)) xs i)
+    (cond ((null xs) -1) ((f (car xs)) i) (t (find-idx-go f (cdr xs) (+ i 1)))))
+
+  ;; Larger of two integers.
+  (def max (a b) (if (> a b) a b))
+  ;; Smaller of two integers.
+  (def min (a b) (if (< a b) a b))
+
+  ;; Map value for a key, or a default when the key is absent or nil.
+  (def mget (m k dflt) (let ((v (if (mapp m) (get m k) nil))) (if (null v) dflt v)))
+
+  ;; Record field with a default.
+  (def mf (m k d) (mget m k d))
+
+  ;; Dtype of a slot, or -1.
+  (def sdt (s) (if s (tensorslot-dtype s) -1))
+  ;; Element count of a slot, or 0.
+  (def snum (s) (if s (tensorslot-numel s) 0))
+  ;; Device pointer of a slot, or 0.
+  (def sptr (s) (if s (tensorslot-dev-ptr s) 0))
+  ;; Byte size of a slot, or 0.
+  (def sbytes (s) (if s (tensorslot-nbytes s) 0))
+  ;; Pointer argument for a slot.
+  (def parg (s) (ptr-arg (sptr s)))
+
+  ;; Driver result code from an integer or list result.
+  (def drv-rc (r) (cond ((integerp r) r) ((pairp r) (car r)) (t 1)))
+
+  ;; Second driver value.
+  (def drv-v (r) (if (pairp r) (nth-or r 1) nil))
+
+  ;; Count of trailing zero bits for a nonzero mask.
+  (def i64-ctz (v) (if (= (u64-and v 1) 1) 0 (+ 1 (i64-ctz (u64-shr v 1)))))
+
+  ;; Index of byte b in s from i, or -1.
+  (def find-byte (s b i)
+    (cond ((>= i (len s)) -1) ((= (byte s i) b) i) (t (find-byte s b (+ i 1)))))
+
+  ;; True when x appears in xs, comparing strings and integers by value.
+  (def in-p (x xs) (and xs (or (equal x (car xs)) (in-p x (cdr xs)))))
+
+  ;; True when bit i is set.
+  (def bit-p (m i) (not (= (u64-and m (u64-shl 1 i)) 0)))
+
+  ;; Ceiling division for a positive divisor.
+  (def ceil-div (a b) (if (<= a 0) 0 (/ (+ a (- b 1)) b)))
+
+  ;; Rounds up to a multiple of a.
+  (def align-up (v a) (* (ceil-div v a) a))
+
+  ;; Smallest power of two at least v, capped at 2^30.
+  (def pow2-ceil (v) (pow2-go v 1))
+
+  ;; Worker for pow2-ceil.
+  (def- pow2-go (v p) (if (or (>= p v) (>= p 1073741824)) p (pow2-go v (* p 2))))
+
+  ;; Clamps v into [lo, hi].
+  (def clamp (v lo hi) (cond ((< v lo) lo) ((> v hi) hi) (t v)))
+
+  ;; True when two byte ranges overlap; empty ranges never do. The comparison
+  ;; uses exact integers, so an address near the top of the space can't wrap
+  ;; around and look disjoint.
+  (def ptr-overlap-p (a an b bn)
+    (and (> an 0) (> bn 0) (> a 0) (> b 0) (< a (+ b bn)) (< b (+ a an))))
+
+  ;; True when two present slots overlap in device memory.
+  (def overlap-p (a b)
+    (and a b (ptr-overlap-p (tensorslot-dev-ptr a) (tensorslot-nbytes a)
+                            (tensorslot-dev-ptr b) (tensorslot-nbytes b))))
+
+  ;; True when slot x overlaps any slot in xs.
+  (def- alias-any-p (x xs)
+    (cond ((null xs) nil) ((overlap-p x (car xs)) t) (t (alias-any-p x (cdr xs)))))
+
+  ;; True when all present slots are pairwise disjoint.
+  (def slots-distinct-p (xs)
+    (cond ((null xs) t)
+          ((alias-any-p (car xs) (cdr xs)) nil)
+          (t (slots-distinct-p (cdr xs)))))
+
+  ;; True when slot i is a live device slot with the dtype and capacity the
+  ;; kernel needs. A dtype of -2 means i32 or u32. The byte check matters as
+  ;; well as the element check, because a planner that only counts elements
+  ;; would accept a record whose allocation is shorter than it claims.
+  (def fits-p (ss i dt need)
+    (let ((s (nth-or ss i)))
+      (and s (tensorslot-is-cuda s) (> (tensorslot-dev-ptr s) 0) (>= need 0)
+           (cond ((= dt -2) (or (= (sdt s) 2) (= (sdt s) 3)))
+                 ((>= dt 0) (= (sdt s) dt)) (t t))
+           (>= (snum s) need) (>= (sbytes s) (* need (dtype-size (sdt s)))))))
+
+  ;; Every (index dtype need) requirement holds.
+  (def fits-all-p (ss reqs)
+    (all-p (lambda (r) (fits-p ss (nth 0 r) (nth 1 r) (nth 2 r))) reqs))
+
+  ;; True when slot i overlaps another slot in [lo, hi).
+  (def ov-range-p (ss i lo hi)
+    (and (< lo hi)
+         (or (and (not (= lo i)) (overlap-p (nth-or ss i) (nth-or ss lo)))
+             (ov-range-p ss i (+ lo 1) hi))))
+
+  ;; True when any listed output overlaps its range.
+  (def ov-any-p (ss specs)
+    (any-p (lambda (s) (ov-range-p ss (nth 0 s) (nth 1 s) (nth 2 s))) specs))
+
+  ;; Exact product, or -1 when it wouldn't fit the int64 the C planners used.
+  ;; Every negative factor is refused on its own, because two of them would
+  ;; multiply to a positive size that describes no tensor.
+  (def mulok (&rest xs)
+    (let ((v (apply * xs)))
+      (if (or (any-p (lambda (x) (< x 0)) xs) (> v 9223372036854775807)) -1 v)))
+
+  ;; Pointer arguments for slot indices.
+  (def ptrs-of (ss idx) (map-list (lambda (i) (parg (nth-or ss i))) idx))
+
+  ;; Unsigned integer arguments.
+  (def u32s (p) (map-list (lambda (x) (u32-arg x)) p))
+
+  ;; Frees the live device pointers in order, skipping the ones that were
+  ;; never allocated. Handle 0 is true in a condition, so the test compares it.
+  (def free-ptrs! (st xs) (!io !dyn !ffi !actors)
+    (if (null xs)
+      nil
+      (progn (if (and (integerp (car xs)) (> (car xs) 0))
+               (cu! st "cuMemFree_v2" (list (car xs))) nil)
+             (free-ptrs! st (cdr xs)))))
+
+  ;; Joins strings with a separator.
+  (def join-strs (xs sep)
+    (cond ((null xs) "")
+          ((null (cdr xs)) (car xs))
+          (t (cat (car xs) sep (join-strs (cdr xs) sep)))))
+
+  ;; Space separated integers, which is the usual reply payload shape.
+  (def join-ints (xs)
+    (cond ((null xs) "") ((null (cdr xs)) (str (car xs)))
+          (t (cat (str (car xs)) " " (join-ints (cdr xs))))))
+
+  ;; Integers as a reply payload.
+  (def i64s-str (&rest xs) (join-ints xs))
+
+  ;; Lowercase hex without a prefix, as %x printed it.
+  (def hex-str (v) (if (= v 0) "0" (hex-go v "")))
+
+  ;; Worker for hex-str.
+  (def- hex-go (v acc)
+    (if (= v 0)
+      acc
+      (hex-go (/ v 16)
+              (cat (nth (mod v 16) (list "0" "1" "2" "3" "4" "5" "6" "7"
+                                         "8" "9" "a" "b" "c" "d" "e" "f")) acc))))
+
+  ;; True when s starts with pre.
+  (def starts-with-p (s pre)
+    (and (stringp s) (>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+  ;; Functional list update, padding with nil where needed.
+  (def list-set (xs i v)
+    (cond ((= i 0) (cons v (if xs (cdr xs) nil)))
+          ((null xs) (cons nil (list-set nil (- i 1) v)))
+          (t (cons (car xs) (list-set (cdr xs) (- i 1) v)))))
+
+  ;; Pads or truncates a list to n elements.
+  (def list-pad (xs n v)
+    (cond ((<= n 0) nil)
+          ((null xs) (cons v (list-pad nil (- n 1) v)))
+          (t (cons (car xs) (list-pad (cdr xs) (- n 1) v))))))

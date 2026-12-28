@@ -1,0 +1,229 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_float.aln -- strtod and strtof in pure Alien.
+;;;
+;;; The C handlers hand their float tokens to strtod, except SV_SET_F32, which
+;;; calls strtof. Both round once, from the exact value, so the single
+;;; precision result can't come from a double that was already rounded.
+;;;
+;;; A token of any length parses in linear time. The parser keeps 800
+;;; significant decimal digits and appends one more '1' when a nonzero digit
+;;; was dropped. No halfway point between two doubles needs more than 768
+;;; digits, so that sticky digit always settles the rounding direction. The
+;;; kept digits form an exact integer ratio, which is rounded half to even.
+;;;
+;;; Accepted syntax is what strtod consumes in the C locale: leading white
+;;; space, one sign, decimal or 0x hexadecimal mantissas, inf, infinity, nan
+;;; and nan(chars), in any letter case. The whole token has to be consumed,
+;;; because every caller checked *end.
+
+(module cuda.cuda_kv_float
+  (export parse-f64 parse-f64-strict parse-f32-bits)
+
+  ;; Formats as (stored mantissa bits, exponent bias, sign bit).
+  (def- fmt64 () (list 52 1023 9223372036854775808))
+  ;; Single precision format.
+  (def- fmt32 () (list 23 127 2147483648))
+
+  ;; Double from a token, or nil when the token is malformed. Overflow gives
+  ;; an infinity and underflow a zero or subnormal, as strtod returns them.
+  (def parse-f64 (s)
+    (let ((r (parse-fp s (fmt64)))) (if r (bits->f64 (car r)) nil)))
+
+  ;; Double from a token, or nil when strtod would also have set ERANGE. The
+  ;; handlers that cleared and checked errno use this one.
+  (def parse-f64-strict (s)
+    (let ((r (parse-fp s (fmt64)))) (if (and r (not (cdr r))) (bits->f64 (car r)) nil)))
+
+  ;; Single precision bits from a token, rounded once, or nil.
+  (def parse-f32-bits (s)
+    (let ((r (parse-fp s (fmt32)))) (if r (car r) nil)))
+
+  ;; Byte i of s, or -1 past the end.
+  (def- byte-or (s i) (if (< i (len s)) (byte s i) -1))
+
+  ;; First index at or after i that isn't C white space.
+  (def- skip-space (s i)
+    (let ((c (byte-or s i)))
+      (if (or (= c 32) (and (>= c 9) (<= c 13))) (skip-space s (+ i 1)) i)))
+
+  ;; ASCII lower case.
+  (def- lower (c) (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+
+  ;; Value of a digit in the base, or -1.
+  (def- digit-val (c base)
+    (let ((l (lower c)))
+      (cond ((and (>= c 48) (<= c 57)) (if (< (- c 48) base) (- c 48) -1))
+            ((and (= base 16) (>= l 97) (<= l 102)) (- l 87))
+            (t -1))))
+
+  ;; First index at or after i that isn't a digit in the base.
+  (def- digits-end (s i base)
+    (if (>= (digit-val (byte-or s i) base) 0) (digits-end s (+ i 1) base) i))
+
+  ;; True when s from i to its end spells the lower case word.
+  (def- word-p (s i w)
+    (and (= (- (len s) i) (len w)) (word-go s i w 0)))
+  ;; Worker for word-p.
+  (def- word-go (s i w k)
+    (or (= k (len w))
+        (and (= (lower (byte s (+ i k))) (byte w k)) (word-go s i w (+ k 1)))))
+
+  ;; Parses a token to (bits . erange-p), or nil.
+  (def- parse-fp (s fmt)
+    (if (not (stringp s))
+      nil
+      (let* ((i (skip-space s 0)) (c (byte-or s i)) (neg (= c 45))
+             (j (if (or neg (= c 43)) (+ i 1) i))
+             (r (parse-abs s j (lower (byte-or s j)) fmt)))
+        (if (and r neg) (cons (+ (car r) (nth 2 fmt)) (cdr r)) r))))
+
+  ;; Magnitude of an unsigned token starting at j.
+  (def- parse-abs (s j c fmt)
+    (cond ((= c 105)
+           (if (or (word-p s j "inf") (word-p s j "infinity")) (cons (inf-bits fmt) nil) nil))
+          ((= c 110) (parse-nan s j fmt))
+          ((and (= c 48) (= (lower (byte-or s (+ j 1))) 120)) (parse-num s (+ j 2) 16 fmt))
+          (t (parse-num s j 10 fmt))))
+
+  ;; Infinity bits of a format.
+  (def- inf-bits (fmt)
+    (* (+ (* 2 (nth 1 fmt)) 1) (pow-int 2 (nth 0 fmt))))
+
+  ;; A quiet NaN. glibc stores nan(chars) as the payload when the characters
+  ;; are one complete strtoull number in base 0, and ignores them otherwise.
+  (def- parse-nan (s j fmt)
+    (let* ((half (pow-int 2 (- (nth 0 fmt) 1))) (quiet (+ (inf-bits fmt) half)) (n (len s)))
+      (cond ((word-p s j "nan") (cons quiet nil))
+            ((and (> n (+ j 4)) (word-p (sub s j (+ j 4)) 0 "nan(") (= (byte s (- n 1)) 41)
+                  (= (nan-chars-end s (+ j 4)) (- n 1)))
+             (let ((v (nan-payload s (+ j 4) (- n 1))))
+               (cons (+ quiet (mod v half)) (> v 18446744073709551615))))
+            (t nil))))
+
+  ;; First index at or after i that isn't a letter, a digit or an underscore.
+  (def- nan-chars-end (s i)
+    (let ((c (byte-or s i)) (l (lower (byte-or s i))))
+      (if (or (and (>= c 48) (<= c 57)) (and (>= l 97) (<= l 122)) (= c 95))
+        (nan-chars-end s (+ i 1)) i)))
+
+  ;; NaN payload from s in [a, b), or 0 when it isn't a complete number. A
+  ;; result past 64 bits means that strtoull overflowed.
+  (def- nan-payload (s a b)
+    (let* ((zero (and (< a b) (= (byte s a) 48)))
+           (hex (and zero (> b (+ a 2)) (= (lower (byte s (+ a 1))) 120))))
+      (cond (hex (payload-go s (+ a 2) b 16 0))
+            (zero (payload-go s a b 8 0))
+            (t (payload-go s a b 10 0)))))
+
+  ;; Worker for nan-payload. A number past 64 bits saturates like strtoull,
+  ;; to 2^65 - 1 here so that the caller can also see the ERANGE. strtoull sets
+  ;; it before it meets a bad character, so such a token gives 2^65, whose
+  ;; payload bits are 0. The glibc fix for bug 32045 dropped errno for both.
+  (def- payload-go (s i b base acc)
+    (if (>= i b)
+      acc
+      (let ((d (digit-val (byte s i) base)))
+        (if (< d 0) (if (> acc 18446744073709551615) 36893488147419103232 0)
+            (payload-go s (+ i 1) b base
+                        (if (> acc 18446744073709551615) acc
+                            (let ((v (+ (* acc base) d)))
+                              (if (> v 18446744073709551615) 36893488147419103231 v))))))))
+
+  ;; A decimal or hexadecimal number starting at i. The digits split into an
+  ;; integer part [i, a) and a fraction [b, e), with at least one digit.
+  (def- parse-num (s i base fmt)
+    (let* ((a (digits-end s i base)) (dot (= (byte-or s a) 46))
+           (b (if dot (+ a 1) a)) (e (if dot (digits-end s b base) a))
+           (x (if (= (+ (- a i) (- e b)) 0) nil
+                  (parse-exp s e (if (= base 16) 112 101)))))
+      (if (not (integerp x))
+        nil
+        (let* ((ds (if (= e b) (sub s i a) (cat (sub s i a) (sub s b e))))
+               (z (nonzero-at ds 0)))
+          (if (= z (len ds))
+            (cons 0 nil)
+            (scale-digits ds z base (- (- a i) z) x fmt))))))
+
+  ;; First index at or after i that holds something other than '0'.
+  (def- nonzero-at (s i) (if (= (byte-or s i) 48) (nonzero-at s (+ i 1)) i))
+
+  ;; Exponent from index i to the end of the token, 0 when it stops there, or
+  ;; nil when anything else follows the mantissa.
+  (def- parse-exp (s i mark)
+    (cond ((= i (len s)) 0)
+          ((not (= (lower (byte s i)) mark)) nil)
+          (t (let* ((c (byte-or s (+ i 1))) (neg (= c 45))
+                    (j (if (or neg (= c 43)) (+ i 2) (+ i 1))))
+               (if (or (= j (len s)) (< (digits-end s j 10) (len s)))
+                 nil
+                 (let ((v (exp-go s j 0))) (if neg (- 0 v) v)))))))
+
+  ;; Exponent digits, saturating far above any token length so that a huge
+  ;; exponent can't build a huge integer, and can't be cancelled by one either.
+  (def- exp-go (s i acc)
+    (if (= i (len s)) acc
+        (exp-go s (+ i 1) (min-int (+ (* acc 10) (- (byte s i) 48)) 1000000000000000))))
+
+  ;; Smaller integer.
+  (def- min-int (a b) (if (< a b) a b))
+
+  ;; Rounds the digits of ds from z, whose radix point sits pt digits after z.
+  (def- scale-digits (ds z base pt x fmt)
+    (let* ((keep (if (= base 16) 32 800)) (end (min-int (len ds) (+ z keep)))
+           (sticky (< (nonzero-at ds end) (len ds)))
+           (kept (if sticky (cat (sub ds z end) "1") (sub ds z end)))
+           (k (len kept)))
+      (if (= base 16)
+        (round-power (hex-int kept 0 0) 2 (+ (* 4 (- pt k)) x) 3000 fmt)
+        ;; The point alone decides the magnitude, whatever k is.
+        (let ((p (+ pt x)))
+          (cond ((> p 400) (cons (inf-bits fmt) t))
+                ((< p -400) (cons 0 t))
+                (t (round-power (int kept) 10 (- p k) 3000 fmt)))))))
+
+  ;; Hexadecimal digits as an integer.
+  (def- hex-int (s i acc)
+    (if (= i (len s)) acc (hex-int s (+ i 1) (+ (* acc 16) (digit-val (byte s i) 16)))))
+
+  ;; Rounds m * b^e, treating exponents past the limit as overflow or
+  ;; underflow before they build an integer that large.
+  (def- round-power (m b e limit fmt)
+    (cond ((> e limit) (cons (inf-bits fmt) t))
+          ((< e (- 0 limit)) (cons 0 t))
+          ((>= e 0) (round-ratio (* m (pow-int b e)) 1 fmt))
+          (t (round-ratio m (pow-int b (- 0 e)) fmt))))
+
+  ;; Integer power by squaring.
+  (def- pow-int (b e)
+    (cond ((= e 0) 1)
+          ((= (mod e 2) 1) (* b (pow-int b (- e 1))))
+          (t (let ((h (pow-int b (/ e 2)))) (* h h)))))
+
+  ;; Bit length of a positive integer.
+  (def- bit-len (v acc)
+    (if (< v 4294967296) (+ acc (- 64 (i64-clz v))) (bit-len (/ v 4294967296) (+ acc 32))))
+
+  ;; Nearest value to num/den with ties to even, as (bits . erange-p). The
+  ;; quotient carries the implicit bit, so adding it to the biased exponent
+  ;; also handles a carry into the next binade, and subnormals need no case.
+  (def- round-ratio (num den fmt)
+    (let* ((mb (nth 0 fmt)) (bias (nth 1 fmt)) (emin (- 1 bias))
+           (g (- (bit-len num 0) (bit-len den 0)))
+           (x (if (>= (scale-up num (- 0 g)) (scale-up den g)) g (- g 1)))
+           (top (if (< x emin) emin x)) (u (- top mb))
+           (n (scale-up num (- 0 u))) (d (scale-up den u))
+           (q (/ n d)) (r (- n (* q d)))
+           (up (or (> (* 2 r) d) (and (= (* 2 r) d) (= (mod q 2) 1))))
+           (bits (+ (* (+ top (- bias 1)) (pow-int 2 mb)) (if up (+ q 1) q))))
+      (if (>= bits (inf-bits fmt))
+        (cons (inf-bits fmt) t)
+        (cons bits (and (< x emin) (> r 0) (tiny-p num den mb emin))))))
+
+  ;; v * 2^k for a positive k, else v.
+  (def- scale-up (v k) (if (> k 0) (* v (pow-int 2 k)) v))
+
+  ;; True when an inexact result below the normal range counts as underflow.
+  ;; x86-64 detects tininess after rounding, so a value that would round up to
+  ;; the smallest normal number at full precision doesn't set ERANGE.
+  (def- tiny-p (num den mb emin)
+    (< (* num (pow-int 2 (- (+ mb 2) emin)))
+       (* den (- (pow-int 2 (+ mb 2)) 1)))))

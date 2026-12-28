@@ -1,0 +1,587 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_deltanet.aln -- DeltaNet attention and MoE.
+;;;
+;;; The seventeen DN_* verbs from rt_cuda_deltanet.h: hybrid norms and
+;;; recurrence, gated attention, MoE routing, W4 experts and expert loading.
+;;; PTX comes from emit_deltanet. Safetensors files and uploads stay named
+;;; hooks because that module owns the files.
+
+(module cuda.cuda_kv_deltanet
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (map-list any-p find-idx max sdt snum sptr fits-p fits-all-p ov-range-p ptrs-of u32s free-ptrs! bit-p))
+  (import emit_deltanet :as dn-emit)
+  (export kv-deltanet-verb-names kv-deltanet-try-dispatch)
+
+  ;; PTX thunk for DeltaNet.
+  (def- dn-ptx () (dn-emit/emit-deltanet-ptx))
+
+  ;; Verb table: name, arguments, slots, ints, optional mask, float mode.
+  (def- dn-table ()
+    (list (list "DN_PREPARE" 0 0 0 0 0)
+          (list "DN_ADD_ZCRMSNORM_BF16" 8 5 2 10 1)
+          (list "DN_ADD_GATED_SHARED_ZCRMSNORM_BF16" 11 8 2 92 1)
+          (list "DN_CONV1D_SILU_DECODE" 11 5 6 16 0)
+          (list "DN_CONV1D_SILU_PREFILL" 12 4 8 0 0)
+          (list "DN_RECURRENCE_STEP" 14 7 7 64 0)
+          (list "DN_GATED_RMSNORM_BF16" 10 4 5 0 1)
+          (list "DN_GATED_QKNORM_PROPE_KV_DECODE" 16 9 6 0 1)
+          (list "DN_GATED_QKNORM_PROPE_KV_PREFILL" 17 9 7 0 1)
+          (list "DN_PAGED_ATTN_GATED_DECODE" 18 10 7 2 2)
+          (list "DN_CAUSAL_ATTN_GATED_PREFILL" 14 6 7 2 2)
+          (list "DN_MOE_ROUTER_GEMV_BF16" 6 3 3 0 0)
+          (list "DN_MOE_ROUTE_TOPK" 7 3 4 0 0)
+          (list "DN_MOE_GROUP" 6 3 3 0 0)
+          (list "DN_MOE_W4_GATE_UP_SILU" 12 7 5 48 0)
+          (list "DN_MOE_W4_DOWN_ACC" 14 9 5 224 0)
+          (list "DN_LOAD_MOE_LAYER_W4" 9 4 4 0 0)))
+
+  ;; Kernel names in module order.
+  (def- dn-names ()
+    (list "dn_add_zcrmsnorm_bf16" "dn_add_gated_shared_zcrmsnorm_bf16"
+          "dn_conv1d_silu_decode" "dn_conv1d_silu_prefill"
+          "dn_recurrence_k128_bf16" "dn_recurrence_k128_f32"
+          "dn_recurrence_k64_bf16" "dn_recurrence_k64_f32"
+          "dn_recurrence_k32_bf16" "dn_recurrence_k32_f32"
+          "dn_gated_rmsnorm_bf16" "dn_gated_qknorm_prope_kv_decode"
+          "dn_gated_qknorm_prope_kv_prefill" "dn_pa_split_d256"
+          "dn_pa_split_d128" "dn_pa_split_d64" "dn_pa_reduce_gate_bf16"
+          "dn_causal_prefill_d256" "dn_causal_prefill_d128" "dn_causal_prefill_d64"
+          "dn_moe_route_topk_f32" "dn_moe_group_tokens"
+          "dn_moe_w4_gate_up_silu_direct" "dn_moe_w4_down_acc_direct"
+          "dn_moe_w4_gate_up_silu_grouped" "dn_moe_w4_down_grouped"
+          "dn_moe_reduce_topk_bf16" "dn_moe_router_gemv"))
+
+
+  ;; True when an output mask overlaps itself or an input mask.
+  (def- alias-masks-p (ss out-m in-m)
+    (any-p (lambda (i)
+               (and (bit-p out-m i)
+                    (any-p (lambda (j)
+                               (and (not (= i j))
+                                    (or (and (> j i) (bit-p out-m j)) (bit-p in-m j))
+                                    (c/overlap-p (c/nth-or ss i) (c/nth-or ss j))))
+                             (list 0 1 2 3 4 5 6 7 8 9))))
+             (list 0 1 2 3 4 5 6 7 8 9)))
+
+  ;; Same tensor identity.
+  (def- same-p (ss i j)
+    (and (c/nth-or ss i) (c/nth-or ss j)
+         (= (c/tensorslot-handle (nth i ss)) (c/tensorslot-handle (nth j ss)))))
+
+  ;; Overlap that an exact in-place tensor doesn't excuse.
+  (def- ov-not-same-p (ss i j)
+    (and (not (same-p ss i j)) (c/overlap-p (c/nth-or ss i) (c/nth-or ss j))))
+
+  ;; Optional slot fits when present.
+  (def- opt-fits-p (ss i dt need) (or (not (c/nth-or ss i)) (fits-p ss i dt need)))
+
+  ;; Sixteen byte alignment.
+  (def- al16-p (ss i) (and (c/nth-or ss i) (= (u64-and (sptr (nth i ss)) 15) 0)))
+
+  ;; Packed W4 words, rows rounded to a 16 row tile.
+  (def- w4-words (n k) (* (* (c/ceil-div n 16) 16) (/ k 8)))
+
+  ;; Plan result: launches plus auxiliary values.
+  (def- dn-plan-ok (launches aux) (cons launches aux))
+
+  ;; Norm verbs 1 and 2.
+  (def- dn-plan-norm (vi ss p fok)
+    (let ((nt (nth 0 p)) (dim (nth 1 p)))
+      (cond ((or (< nt 1) (> nt 1048576) (< dim 1) (> dim 65536) (not fok)) -1)
+            ((= vi 1)
+             (cond ((not (and (fits-all-p ss (list (list 0 8 (* nt dim)) (list 2 8 dim)
+                                                   (list 4 8 (* nt dim))))
+                              (opt-fits-p ss 1 8 (* nt dim)) (opt-fits-p ss 3 8 (* nt dim)))) -2)
+                   ((or (and (nth 3 ss) (or (ov-not-same-p ss 3 0)
+                                            (c/overlap-p (nth 3 ss) (nth 1 ss))
+                                            (c/overlap-p (nth 3 ss) (nth 2 ss))
+                                            (c/overlap-p (nth 3 ss) (nth 4 ss))))
+                        (ov-range-p ss 4 0 3)) -3)
+                   (t (dn-plan-ok (list (list 0 (c/ceil-div nt 4) 1 128)) (list 0)))))
+            (t (cond ((not (and (fits-all-p ss (list (list 0 8 (* nt dim)) (list 1 8 (* nt dim))
+                                                     (list 5 8 dim) (list 7 8 (* nt dim))))
+                                (opt-fits-p ss 6 8 (* nt dim))
+                                (or (not (nth 2 ss))
+                                    (and (nth 3 ss) (nth 4 ss)
+                                         (fits-all-p ss (list (list 2 8 (* nt dim))
+                                                              (list 3 8 (* nt dim))
+                                                              (list 4 8 dim))))))) -2)
+                     ((or (and (nth 6 ss) (or (ov-not-same-p ss 6 0)
+                                              (ov-range-p ss 6 1 6)
+                                              (c/overlap-p (nth 6 ss) (nth 7 ss))))
+                          (ov-range-p ss 7 0 3) (ov-not-same-p ss 7 3)
+                          (c/overlap-p (nth 7 ss) (nth 4 ss))
+                          (c/overlap-p (nth 7 ss) (nth 5 ss))) -3)
+                     (t (dn-plan-ok (list (list 1 (c/ceil-div nt 4) 1 128)) (list 0))))))))
+
+  ;; Conv1d decode and prefill.
+  (def- dn-plan-conv (vi ss p)
+    (let* ((nb (nth 0 p)) (ns (if (= vi 4) (nth 1 p) 1))
+           (hk (nth (if (= vi 4) 2 1) p)) (hv (nth (if (= vi 4) 3 2) p))
+           (dk (nth (if (= vi 4) 4 3) p)) (dv (nth (if (= vi 4) 5 4) p))
+           (kc (nth (if (= vi 4) 6 5) p)) (rst (if (= vi 4) (nth 7 p) 0))
+           (cd (+ (* hk dk 2) (* hv dv))) (qd (+ (* hk dk 2) (* hv dv 2))))
+      (cond ((or (< nb 1) (> nb (if (= vi 4) 1024 4096)) (< ns 1) (> ns 262144)
+                 (< hk 1) (> hk 128) (< hv hk) (> hv 256) (not (= (mod hv hk) 0))
+                 (< dk 1) (> dk 512) (< dv 1) (> dv 512) (< kc 1) (> kc 8)
+                 (and (not (= rst 0)) (not (= rst 1)))) -1)
+            ((not (and (fits-all-p ss (list (list 0 8 (* nb ns qd)) (list 1 8 (* cd kc))
+                                            (list 2 8 (* nb cd kc)) (list 3 8 (* nb ns cd))))
+                       (or (= vi 4) (opt-fits-p ss 4 2 nb)))) -2)
+            ((alias-masks-p ss 12 (if (= vi 4) 3 19)) -3)
+            (t (dn-plan-ok (list (list (if (= vi 4) 3 2)
+                                       (c/ceil-div (if (= vi 4) (* nb cd) (* nb cd)) 256) 1 256))
+                           (list 0))))))
+
+  ;; Recurrence step.
+  (def- dn-plan-rec (ss p)
+    (let* ((nb (nth 0 p)) (ns (nth 1 p)) (hk (nth 2 p)) (hv (nth 3 p)) (dk (nth 4 p))
+           (dv (nth 5 p)) (rst (nth 6 p)) (cd (+ (* hk dk 2) (* hv dv))) (bs (* nb ns))
+           (adt (sdt (nth 2 ss))) (odt (sdt (nth 5 ss))))
+      (cond ((or (< nb 1) (> nb 1024) (< ns 1) (> ns 262144) (< hk 1) (> hk 128)
+                 (< hv hk) (> hv 256) (not (= (mod hv hk) 0))
+                 (and (not (= dk 32)) (not (= dk 64)) (not (= dk 128)))
+                 (< dv 8) (> dv 512) (not (= (u64-and dv 7) 0))
+                 (and (not (= rst 0)) (not (= rst 1)))) -1)
+            ((or (and (not (= adt 8)) (not (= adt 0))) (not (= (sdt (nth 3 ss)) adt))
+                 (and (not (= odt 8)) (not (= odt 0)))
+                 (not (and (fits-all-p ss (list (list 0 8 (* bs cd)) (list 1 8 (* bs hv 2))
+                                                (list 2 adt hv) (list 3 adt hv)
+                                                (list 4 0 (* nb hv dv dk))
+                                                (list 5 odt (* bs hv dv))))
+                           (opt-fits-p ss 6 2 nb) (al16-p ss 4)))) -2)
+            ((alias-masks-p ss 48 79) -3)
+            ((> (* nb hv) 65535) -4)
+            (t (dn-plan-ok (list (list (+ (cond ((= dk 128) 4) ((= dk 64) 6) (t 8))
+                                          (if (= odt 8) 0 1))
+                                       (/ dv 8) (* nb hv) 128))
+                           (list (if (= adt 0) 1 0)))))))
+
+  ;; Gated RMSNorm.
+  (def- dn-plan-gnorm (ss p fok)
+    (let* ((nt (nth 0 p)) (hk (nth 1 p)) (hv (nth 2 p)) (dk (nth 3 p)) (dv (nth 4 p))
+           (odt (sdt (nth 0 ss))) (vd (* hv dv)) (qd (+ (* hk dk 2) (* vd 2))))
+      (cond ((or (< nt 1) (> nt 1048576) (< hk 1) (> hk 128) (< hv hk) (> hv 256)
+                 (not (= (mod hv hk) 0)) (< dk 1) (> dk 512) (< dv 1) (> dv 512) (not fok)) -1)
+            ((or (and (not (= odt 8)) (not (= odt 0)))
+                 (not (fits-all-p ss (list (list 0 odt (* nt vd)) (list 1 8 (* nt qd))
+                                           (list 2 8 dv) (list 3 8 (* nt vd)))))) -2)
+            ((or (ov-not-same-p ss 3 0) (and (same-p ss 3 0) (not (= odt 8)))
+                 (c/overlap-p (nth 3 ss) (nth 1 ss)) (c/overlap-p (nth 3 ss) (nth 2 ss))) -3)
+            (t (dn-plan-ok (list (list 10 (c/ceil-div (* nt hv) 4) 1 128))
+                           (list (if (= odt 0) 1 0)))))))
+
+  ;; QK norm, partial RoPE and KV write.
+  (def- dn-plan-qk (vi ss p fok)
+    (let* ((pre (= vi 8)) (nb (nth 0 p)) (ns (if pre (nth 1 p) 1))
+           (hq (nth (if pre 2 1) p)) (hkv (nth (if pre 3 2) p))
+           (dim (nth (if pre 4 3) p)) (rot (nth (if pre 5 4) p))
+           (bs (nth (if pre 6 5) p)) (nt (* nb ns)) (qkv (+ (* hq 2) (* hkv 2)))
+           (blk (* hkv dim bs)) (rows (if pre ns nb))
+           (gx (c/ceil-div (* nt (+ hq (* hkv 2))) 4)))
+      (cond ((or (< nb 1) (> nb (if pre 1024 4096)) (< ns 1) (> ns 262144) (< hq 1) (> hq 128)
+                 (< hkv 1) (> hkv hq) (not (= (mod hq hkv) 0)) (< dim 32) (> dim 512)
+                 (not (= (u64-and dim 31) 0)) (< rot 2) (> rot dim) (not (= (u64-and rot 1) 0))
+                 (< bs 1) (> bs 256) (not fok)) -1)
+            ((or (not (fits-all-p ss (list (list 0 8 (* nt qkv dim)) (list 1 8 dim)
+                                           (list 2 8 dim) (list 3 0 (* rows (/ rot 2)))
+                                           (list 4 0 (* rows (/ rot 2))) (list 5 2 nt)
+                                           (list 6 8 (* nt hq dim)))))
+                 (not (= (sdt (nth 7 ss)) 8)) (not (= (sdt (nth 8 ss)) 8))
+                 (<= (snum (nth 7 ss)) 0) (not (= (snum (nth 7 ss)) (snum (nth 8 ss))))
+                 (< (snum (nth 7 ss)) blk) (not (= (mod (snum (nth 7 ss)) blk) 0))) -2)
+            ((> (/ (snum (nth 7 ss)) (* hkv dim)) 2147483647) -4)
+            ((alias-masks-p ss 448 63) -3)
+            ((> gx 2147483647) -4)
+            (t (dn-plan-ok (list (list (if pre 12 11) gx 1 128))
+                           (list (/ (snum (nth 7 ss)) (* hkv dim))))))))
+
+  ;; Paged gated decode and causal gated prefill share most checks. The
+  ;; kernels take the cache's block count as a u32, so a count past 32 bits is
+  ;; refused rather than passed on wrapped.
+  (def- dn-plan-attn (vi ss p fok)
+    (let* ((dec (= vi 9)) (nb (nth 0 p)) (ns (if dec 1 (nth 1 p)))
+           (hq (nth (if dec 1 2) p)) (hkv (nth (if dec 2 3) p))
+           (dim (nth (if dec 3 4) p)) (bs (nth (if dec 4 5) p))
+           (mbps (nth (if dec 5 6) p)) (msp (if dec (nth 6 p) 1))
+           (bhq (* nb hq)) (blk (* hkv bs dim)) (nq (* nb ns hq dim)))
+      (cond ((or (< nb 1) (> nb 1024) (< ns 1) (> ns 262144) (< hq 1) (> hq 128)
+                 (< hkv 1) (> hkv hq) (not (= (mod hq hkv) 0))
+                 (and (not (= dim 64)) (not (= dim 128)) (not (= dim 256)))
+                 (< bs 1) (> bs 256) (< mbps 1) (> mbps 65536)
+                 (and dec (or (< msp 1) (> msp 32)))
+                 (and (not dec) (> ns (* mbps bs))) (not fok)) -1)
+            ((or (> bhq 65535)
+                 (not (and (fits-p ss 0 8 nq)
+                           (opt-fits-p ss 1 8 (* nb ns (+ (* hq 2) (* hkv 2)) dim))
+                           (fits-p ss 4 2 (* nb mbps))))
+                 (not (= (sdt (nth 2 ss)) 8)) (not (= (sdt (nth 3 ss)) 8))
+                 (<= (snum (nth 2 ss)) 0) (not (= (snum (nth 2 ss)) (snum (nth 3 ss))))
+                 (< (snum (nth 2 ss)) blk) (not (= (mod (snum (nth 2 ss)) blk) 0))
+                 (not (dn-attn-tail-p dec ss nb bhq dim msp nq))) -2)
+            ((> (/ (snum (nth 2 ss)) blk) 4294967295) -4)
+            ((alias-masks-p ss (if dec 960 32) (if dec 63 31)) -3)
+            (dec (dn-plan-ok (list (list (cond ((= dim 256) 13) ((= dim 128) 14) (t 15))
+                                         msp bhq 128)
+                                   (list 16 bhq 1 128))
+                             (list (/ (snum (nth 2 ss)) blk))))
+            (t (dn-plan-ok (list (list (cond ((= dim 256) 17) ((= dim 128) 18) (t 19))
+                                       (c/ceil-div ns 4) bhq 128))
+                           (list (/ (snum (nth 2 ss)) blk)))))))
+
+  ;; Output and workspace slots for attention.
+  (def- dn-attn-tail-p (dec ss nb bhq dim msp nq)
+    (if dec
+      (and (al16-p ss 0) (al16-p ss 2) (al16-p ss 3)
+           (fits-all-p ss (list (list 5 2 nb) (list 6 0 (* bhq msp dim))
+                                (list 7 0 (* bhq msp)) (list 8 0 (* bhq msp))
+                                (list 9 8 nq))))
+      (fits-p ss 5 8 nq)))
+
+  ;; Router, top-k and grouping.
+  (def- dn-plan-route (vi ss p)
+    (let ((nt (nth 0 p)) (ne (nth 1 p)))
+      (cond ((= vi 11)
+             (let ((dim (nth 2 p)) (odt (sdt (nth 2 ss))))
+               (cond ((or (< nt 1) (> nt 65535) (< ne 1) (> ne 512) (< dim 8) (> dim 65536)
+                          (not (= (u64-and dim 7) 0))) -1)
+                     ((or (and (not (= odt 0)) (not (= odt 8)))
+                          (not (and (fits-all-p ss (list (list 0 8 (* nt dim))
+                                                         (list 1 8 (* ne dim))
+                                                         (list 2 odt (* nt ne))))
+                                    (al16-p ss 0) (al16-p ss 1)))) -2)
+                     ((alias-masks-p ss 4 3) -3)
+                     (t (dn-plan-ok (list (list 27 ne nt 64)) (list (if (= odt 8) 1 0)))))))
+            ((= vi 12)
+             (let ((k (nth 2 p)) (nm (nth 3 p)))
+               (cond ((or (< nt 1) (> nt 1048576) (< ne 1) (> ne 512) (< k 1) (> k 16)
+                          (> k ne) (and (not (= nm 0)) (not (= nm 1)))) -1)
+                     ((not (fits-all-p ss (list (list 0 0 (* nt ne)) (list 1 2 (* nt k))
+                                                (list 2 0 (* nt k))))) -2)
+                     ((alias-masks-p ss 6 1) -3)
+                     (t (dn-plan-ok (list (list 20 (c/ceil-div nt 4) 1 128)) (list 0))))))
+            (t (let ((k (nth 2 p)))
+                 (cond ((or (< nt 1) (> nt 262144) (< ne 1) (> ne 512) (< k 1) (> k 16)) -1)
+                       ((not (and (fits-p ss 0 2 (* nt k)) (fits-p ss 1 -2 (+ ne 1))
+                                  (fits-p ss 2 -2 (* nt k)))) -2)
+                       ((alias-masks-p ss 6 1) -3)
+                       (t (dn-plan-ok (list (list 21 1 1 256)) (list 0)))))))))
+
+  ;; Grouped or direct W4 MoE gate/up and down.
+  (def- dn-plan-moe (vi ss p)
+    (if (= vi 14)
+      (let* ((nt (nth 0 p)) (idim (nth 1 p)) (dim (nth 2 p)) (ne (nth 3 p)) (k (nth 4 p))
+             (tk (* nt k)) (pe (w4-words (* idim 2) dim))
+             (grp (and (or (nth 4 ss) (nth 5 ss)) (> nt 4))))
+        (cond ((or (< nt 1) (> nt 65536) (< idim 8) (> idim 65536) (not (= (u64-and idim 7) 0))
+                   (< dim 128) (> dim 65536) (not (= (u64-and dim 127) 0))
+                   (< ne 1) (> ne 512) (< k 1) (> k 16)) -1)
+              ((not (and (fits-all-p ss (list (list 0 8 (* nt dim)) (list 1 3 (* ne pe))
+                                              (list 2 0 (* ne idim 2 (/ dim 128)))
+                                              (list 3 2 tk) (list 6 8 (* tk idim))))
+                         (al16-p ss 1) (al16-p ss 0))) -2)
+              ((alias-masks-p ss 64 15) -3)
+              ((not grp) (if (> tk 65535) -4
+                             (dn-plan-ok (list (list 22 (c/ceil-div (/ idim 8) 2) tk 64))
+                                         (list 0))))
+              ((or (not (nth 4 ss)) (not (nth 5 ss)) (not (fits-p ss 4 -2 (+ ne 1)))
+                   (not (fits-p ss 5 -2 tk)) (alias-masks-p ss 48 79)) -5)
+              (t (dn-plan-ok (list (list 21 1 1 256)
+                                   (list 24 (c/ceil-div (/ idim 8) 4) ne 128)) (list 1)))))
+      (dn-plan-down ss p)))
+
+  ;; W4 down projection with optional grouping and reduce.
+  (def- dn-plan-down (ss p)
+    (let* ((nt (nth 0 p)) (dim (nth 1 p)) (idim (nth 2 p)) (ne (nth 3 p)) (k (nth 4 p))
+           (tk (* nt k)) (grp (and (or (nth 5 ss) (nth 6 ss) (nth 7 ss)) (> nt 4))))
+      (cond ((or (< nt 1) (> nt 65535) (< dim 16) (> dim 65536) (not (= (u64-and dim 15) 0))
+                 (< idim 128) (> idim 65536) (not (= (u64-and idim 127) 0))
+                 (< ne 1) (> ne 512) (< k 1) (> k 16)) -1)
+            ((not (and (fits-all-p ss (list (list 0 8 (* tk idim))
+                                            (list 1 3 (* ne (w4-words dim idim)))
+                                            (list 2 0 (* ne dim (/ idim 128)))
+                                            (list 3 2 tk) (list 4 0 tk)
+                                            (list 8 8 (* nt dim))))
+                       (al16-p ss 1) (al16-p ss 0))) -2)
+            ((alias-masks-p ss 256 31) -3)
+            ((not grp) (dn-plan-ok (list (list 23 (/ dim 8) nt 128)) (list 0)))
+            ((or (not (nth 5 ss)) (not (nth 6 ss)) (not (nth 7 ss))
+                 (not (fits-p ss 5 -2 (+ ne 1))) (not (fits-p ss 6 -2 tk))
+                 (not (fits-p ss 7 0 (* tk dim))) (alias-masks-p ss 128 383)
+                 (c/overlap-p (nth 8 ss) (nth 5 ss)) (c/overlap-p (nth 8 ss) (nth 6 ss))) -5)
+            (t (dn-plan-ok (list (list 25 (c/ceil-div (/ dim 8) 4) ne 128)
+                                 (list 26 (c/ceil-div dim 256) nt 256)) (list 1))))))
+
+  ;; Planner dispatch for launch verbs.
+  (def- dn-plan (vi ss p fok)
+    (cond ((<= vi 2) (dn-plan-norm vi ss p fok))
+          ((<= vi 4) (dn-plan-conv vi ss p))
+          ((= vi 5) (dn-plan-rec ss p))
+          ((= vi 6) (dn-plan-gnorm ss p fok))
+          ((<= vi 8) (dn-plan-qk vi ss p fok))
+          ((<= vi 10) (dn-plan-attn vi ss p fok))
+          ((<= vi 13) (dn-plan-route vi ss p))
+          (t (dn-plan-moe vi ss p))))
+
+  ;; Pointer arguments for slot indices.
+
+  (def- dn-args (vi ss p aux flt)
+    (let ((all (append (ptrs-of ss (c/take-n (list 0 1 2 3 4 5 6 7 8 9) (len ss))) (u32s p)))
+          (a0 (c/u32-arg (car aux))))
+      (cond ((or (= vi 1) (= vi 2)) (list (append all (list flt))))
+            ((or (= vi 5) (= vi 11)) (list (append all (list a0))))
+            ((= vi 6) (list (append all (list flt a0))))
+            ((or (= vi 7) (= vi 8) (= vi 10)) (list (append all (list a0 flt))))
+            ((= vi 9) (list (append (ptrs-of ss (list 0 2 3 4 5 6 7 8)) (u32s p)
+                                    (list a0 flt))
+                            (append (ptrs-of ss (list 6 7 8 1 9))
+                                    (u32s (list (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p)
+                                                (nth 6 p))))))
+            ((= vi 14) (dn-moe-args vi ss p aux))
+            ((= vi 15) (dn-moe-args vi ss p aux))
+            (t (list all)))))
+
+  ;; Direct and grouped MoE arguments.
+  (def- dn-moe-args (vi ss p aux)
+    (cond
+      ((= vi 14)
+       (if (= (car aux) 0)
+         (list (append (ptrs-of ss (list 0 1 2 3 6)) (u32s p)))
+         (list (append (ptrs-of ss (list 3 4 5)) (u32s (list (nth 0 p) (nth 3 p) (nth 4 p))))
+               (append (ptrs-of ss (list 0 1 2 4 5 6)) (u32s p)))))
+      ((= (car aux) 0)
+       (list (append (ptrs-of ss (list 0 1 2 3 4 8)) (u32s p))))
+      (t
+       (list (append (ptrs-of ss (list 0 1 2 4 5 6 7)) (u32s p))
+             (append (ptrs-of ss (list 7 8))
+                     (u32s (list (nth 0 p) (nth 1 p) (nth 4 p))))))))
+
+  ;; Error detail by planner code.
+  (def- dn-err-detail (rc)
+    (cond ((= rc -2) "dtype/shape/alignment mismatch")
+          ((= rc -3) "output aliasing error")
+          ((= rc -4) "grid or cache count overflow")
+          ((= rc -5) "invalid grouped workspace")
+          (t "invalid args")))
+
+  ;; Loads DeltaNet before capture.
+  (def- dn-ensure (st) (!io !dyn !ffi !actors)
+    (cond ((c/subsys-get st "dn-ready" nil) (c/kv-ok ""))
+          ((not (c/sm80-p st))
+           (c/kv-err "ERR_UNSUPPORTED" "DN kernels require an sm_80+ NVIDIA CUDA device"))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_INVALID_ARG" "DN_PREPARE must be called before CUDA Graph capture"))
+          (t (let ((r (c/ptx-fn st "deltanet" dn-ptx "dn_add_zcrmsnorm_bf16")))
+               (if (c/kv-err-p r) r
+                   (let ((x (c/subsys-put! st "dn-ready" t))) (c/kv-ok "")))))))
+
+  ;; Runs planned launches in order.
+  (def- dn-run (st launches argss) (!io !dyn !ffi !actors)
+    (if (null launches) (c/kv-ok "")
+        (let* ((l (car launches))
+               (r (c/launch! st "deltanet" dn-ptx (nth (nth 0 l) (dn-names))
+                    (nth 1 l) (nth 2 l) 1 (nth 3 l) 0 (c/rt-stream st) (car argss)
+                    (cat "DN kernel " (str (nth 0 l))))))
+          (if (c/kv-err-p r) r (dn-run st (cdr launches) (cdr argss))))))
+
+  ;; One launch verb: slots, integers, optional float, plan, launches.
+  (def- dn-exec (st vi verb spec args) (!io !dyn !ffi !actors)
+    (let* ((ns (nth 2 spec)) (ni (nth 3 spec)) (fm (nth 5 spec))
+           (ss (dn-slots st args ns (nth 4 spec) 0 nil)) (p (c/ints-at args ns ni)))
+      (cond ((and (pairp ss) (eq (car ss) 'bad))
+             (c/kv-errf "ERR_INVALID_ARG" verb ": invalid slot argument " (str (cdr ss))))
+            ((not p) (c/kv-errf "ERR_INVALID_ARG" verb ": invalid integer argument"))
+            (t (let* ((flt (if (> fm 0) (c/parse-f64 (nth (+ ns ni) args)) nil))
+                      (fok (or (= fm 0)
+                               (and flt (c/finite-f64-p flt)
+                                    (if (= fm 1) (not (f64< flt 0.0)) (f64< 0.0 flt)))))
+                      (pl (dn-plan vi ss p fok)))
+                 (cond ((integerp pl)
+                        (c/kv-errf "ERR_INVALID_ARG" verb ": " (dn-err-detail pl)))
+                       (t (let ((e (dn-ensure st)))
+                            (if (c/kv-err-p e) e
+                                (dn-run st (car pl)
+                                        (dn-args vi ss p (cdr pl)
+                                                 (c/f32-arg (or flt 0.0)))))))))))))
+
+  ;; Slot arguments, reporting the first bad index.
+  (def- dn-slots (st args n mask i acc) (!io !dyn !ffi !actors)
+    (if (= i n) (reverse acc)
+        (let ((s (c/slot-or-nil st (nth i args) (bit-p mask i))))
+          (if (or (eq s 'bad) (and s (= (sptr s) 0))) (cons 'bad i)
+              (dn-slots st args n mask (+ i 1) (cons s acc))))))
+
+  ;; Expert tensor name: (kind . expert) or nil.
+  (def- dn-moe-tensor (name layer nexp)
+    (let ((q (split-dot name)))
+      (if (or (not (= (len q) 8)) (not (equal (nth 0 q) "model"))
+              (not (equal (nth 1 q) "layers")) (not (equal (nth 3 q) "mlp"))
+              (not (equal (nth 4 q) "experts")) (not (equal (nth 7 q) "weight")))
+        nil
+        (let ((li (canon-int (nth 2 q))) (e (canon-int (nth 5 q)))
+              (kind (cond ((equal (nth 6 q) "gate_proj") 1)
+                          ((equal (nth 6 q) "up_proj") 2)
+                          ((equal (nth 6 q) "down_proj") 3) (t 0))))
+          (if (and (integerp li) (= li layer) (integerp e) (< e nexp) (> kind 0))
+            (cons kind e) nil)))))
+
+  ;; Dot split that keeps empty fields.
+  (def- split-dot (s) (split-char-go s 46 0 0 nil))
+
+  ;; Character split worker.
+  (def- split-char-go (s ch i start acc)
+    (cond ((>= i (len s)) (reverse (cons (sub s start i) acc)))
+          ((= (byte s i) ch) (split-char-go s ch (+ i 1) (+ i 1)
+                                            (cons (sub s start i) acc)))
+          (t (split-char-go s ch (+ i 1) start acc))))
+
+  ;; Canonical unsigned integer without leading zeros.
+  (def- canon-int (s)
+    (let ((v (c/parse-u64 s)))
+      (if (and v (equal (str v) s)) v nil)))
+
+  ;; DN_LOAD_MOE_LAYER_W4 buffer plan, or a negative code.
+  (def- dn-load-plan (ss ly ne idim dim)
+    (let* ((gu (w4-words (* idim 2) dim)) (dn (w4-words dim idim))
+           (gus (* idim 2 (/ dim 128))) (dns (* dim (/ idim 128))))
+      (cond ((or (< ly 0) (< ne 1) (> ne 512) (< idim 128) (> idim 65536)
+                 (not (= (u64-and idim 127) 0)) (< dim 128) (> dim 65536)
+                 (not (= (u64-and dim 127) 0))) -1)
+            ((not (and (fits-all-p ss (list (list 0 3 (* ne gu)) (list 1 0 (* ne gus))
+                                            (list 2 3 (* ne dn)) (list 3 0 (* ne dns))))
+                       (al16-p ss 0) (al16-p ss 2))) -2)
+            ((alias-masks-p ss 15 0) -3)
+            (t (list gu dn gus dns (* idim dim 4)
+                     (max (* dim (/ idim 8)) (* idim 2 (/ dim 8))))))))
+
+  ;; Indexes gate, up and down tensors by expert in one scan.
+  (def- dn-moe-index (tensors layer ne acc)
+    (if (null tensors) acc
+        (let ((m (dn-moe-tensor (c/mget (car tensors) "name" "") layer ne)))
+          (dn-moe-index (cdr tensors) layer ne
+            (if m (put acc (cat (str (car m)) ":" (str (cdr m))) (car tensors)) acc)))))
+
+  ;; DN_LOAD_MOE_LAYER_W4.
+  (def- dn-load-moe (st args) (!io !dyn !ffi !actors)
+    (let* ((f (c/hook! st "safetensors-file" (list (nth 0 args))))
+           (p (c/ints-at args 1 4)) (ss (c/slots-at st args 5 4 0)))
+      (cond ((c/rt-capturing-p st)
+             (c/kv-err "ERR_CAPTURE" "DN_LOAD_MOE_LAYER_W4 cannot run during CUDA Graph capture"))
+            ((or (not f) (c/kv-err-p f) (not p) (eq ss 'bad)
+                 (any-p (lambda (s) (= (sptr s) 0)) ss))
+             (c/kv-err "ERR_INVALID_ARG"
+                       "DN_LOAD_MOE_LAYER_W4 expects fid layer E(<=512) I(%128) D(%128) pgu sgu pdn sdn"))
+            (t (let ((pl (dn-load-plan ss (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p))))
+                 (if (integerp pl)
+                   (c/kv-errf "ERR_INVALID_ARG" "DN_LOAD_MOE_LAYER_W4: " (dn-err-detail pl))
+                   (dn-load2 st f p ss pl)))))))
+
+  ;; Modules, temporaries and the error flag.
+  (def- dn-load2 (st f p ss pl) (!io !dyn !ffi !actors)
+    (let* ((a (c/hook! st "safetensors-ensure-module" nil))
+           (b (if (c/kv-err-p a) a (c/hook! st "w4t-ensure-module" nil))))
+      (if (c/kv-err-p b) b
+          (let ((raw (c/cu! st "cuMemAlloc_v2" (list (nth 4 pl))))
+                (cb (c/cu! st "cuMemAlloc_v2" (list (* (nth 5 pl) 4))))
+                (er (c/cu! st "cuMemAlloc_v2" (list 4))))
+            (cond ((any-p (lambda (r) (or (not (pairp r)) (not (= (car r) 0)))) (list raw cb er))
+                   (free-ptrs! st (list (or (c/nth-or raw 1) 0) (or (c/nth-or cb 1) 0)
+                                        (or (c/nth-or er 1) 0)))
+                   (c/kv-err "ERR_OOM"
+                             "DN_LOAD_MOE_LAYER_W4: temporary device buffer allocation failed"))
+                  ((not (= (c/cu! st "cuMemsetD32Async"
+                              (list (c/nth-or er 1) 0 1 (c/rt-stream st))) 0))
+                   (free-ptrs! st (list (c/nth-or raw 1) (c/nth-or cb 1) (c/nth-or er 1)))
+                   (c/kv-err "ERR_CUDA" "DN_LOAD_MOE_LAYER_W4: cuMemsetD32Async failed"))
+                  (t (dn-load3 st f p ss pl (c/nth-or raw 1) (c/nth-or cb 1)
+                               (c/nth-or er 1))))))))
+
+  ;; Every expert, then the non-finite flag and cleanup.
+  (def- dn-load3 (st f p ss pl raw cb er) (!io !dyn !ffi !actors)
+    (let* ((idx (dn-moe-index (c/mget f "tensors" nil) (nth 0 p) (nth 1 p) (map)))
+           (r (dn-load-experts st idx p ss pl raw cb er 0))
+           (out (if (c/kv-err-p r) r (dn-load-flag st p er))))
+      (if (c/kv-err-p r) (c/hook! st "cuda-sync" nil) nil)
+      (free-ptrs! st (list raw cb er))
+      (if (c/kv-err-p out) out
+          (let ((x (c/hook! st "safetensors-loaded-add" (list (* (nth 1 p) 3)))))
+            (c/kv-ok "")))))
+
+  ;; Error flag readback after a load.
+  (def- dn-load-flag (st p er) (!io !dyn !ffi !actors)
+    (let ((r (c/cu! st "cuMemcpyDtoHAsync_v2" (list er 4 (c/rt-stream st)))))
+      (cond ((or (not (pairp r)) (not (= (car r) 0))
+                 (not (= (c/hook! st "cuda-sync" nil) 0)))
+             (let ((x (c/ctx0 st "rt-poison!" nil)))
+               (c/kv-err "ERR_SESSION_POISONED" "DN_LOAD_MOE_LAYER_W4: error-flag readback failed")))
+            ((not (= (or (c/nth-or (c/nth-or r 1) 0) 0) 0))
+             (c/kv-errf "ERR_INVALID_ARG" "DN_LOAD_MOE_LAYER_W4: non-finite expert weights in layer "
+                        (str (nth 0 p))))
+            (t (c/kv-ok "")))))
+
+  ;; Expert loop.
+  (def- dn-load-experts (st idx p ss pl raw cb er e) (!io !dyn !ffi !actors)
+    (if (= e (nth 1 p)) (c/kv-ok "")
+        (let ((tg (get idx (cat "1:" (str e)))) (tu (get idx (cat "2:" (str e))))
+              (td (get idx (cat "3:" (str e)))))
+          (cond ((or (not tg) (not tu) (not td))
+                 (c/kv-errf "ERR_NOT_FOUND" "DN_LOAD_MOE_LAYER_W4: missing expert " (str e)
+                            " weight in layer " (str (nth 0 p))))
+                ((not (and (dn-exp-ok-p tg (nth 2 p) (nth 3 p))
+                           (dn-exp-ok-p tu (nth 2 p) (nth 3 p))
+                           (dn-exp-ok-p td (nth 3 p) (nth 2 p))))
+                 (c/kv-errf "ERR_INVALID_ARG" "DN_LOAD_MOE_LAYER_W4: bad shape/dtype for expert "
+                            (str e) " layer " (str (nth 0 p))))
+                (t (let ((r (dn-load-one st p ss pl raw cb er e tg tu td)))
+                     (if (c/kv-err-p r) r
+                         (dn-load-experts st idx p ss pl raw cb er (+ e 1)))))))))
+
+  ;; One safetensors matrix has the expected rank, shape and float dtype.
+  (def- dn-exp-ok-p (t2 a b)
+    (and (= (c/mget t2 "rank" 0) 2) (equal (c/mget t2 "shape" nil) (list a b))
+         (>= (c/mget t2 "float-code" -1) 0)))
+
+  ;; Upload, quantize and pack one expert through safetensors hooks.
+  (def- dn-load-one (st p ss pl raw cb er e tg tu td) (!io !dyn !ffi !actors)
+    (let* ((idim (nth 2 p)) (dim (nth 3 p))
+           (pgu (+ (sptr (nth 0 ss)) (* e (nth 0 pl) 4)))
+           (sgu (+ (sptr (nth 1 ss)) (* e (nth 2 pl) 4)))
+           (pdn (+ (sptr (nth 2 ss)) (* e (nth 1 pl) 4)))
+           (sdn (+ (sptr (nth 3 ss)) (* e (nth 3 pl) 4)))
+           (gqw (* idim (/ dim 128) 32)) (dqw (* dim (/ idim 128) 32))
+           (steps (list (list "safetensors-upload" tg raw)
+                        (list "safetensors-quant" raw (c/mget tg "float-code" 0) cb sgu
+                              idim dim 128 0 er gqw)
+                        (list "safetensors-upload" tu raw)
+                        (list "safetensors-quant" raw (c/mget tu "float-code" 0) cb sgu
+                              idim dim 128 idim er gqw)
+                        (list "w4t-pack" cb pgu (* idim 2) dim dim (nth 0 pl))
+                        (list "safetensors-upload" td raw)
+                        (list "safetensors-quant" raw (c/mget td "float-code" 0) cb sdn
+                              dim idim 128 0 er dqw)
+                        (list "w4t-pack" cb pdn dim idim idim (nth 1 pl)))))
+      (dn-hook-steps st steps)))
+
+  ;; Hook steps in order, stopping at the first error.
+  (def- dn-hook-steps (st steps) (!io !dyn !ffi !actors)
+    (if (null steps) (c/kv-ok "")
+        (let ((r (c/hook! st (caar steps) (cdar steps))))
+          (if (c/kv-err-p r) r (dn-hook-steps st (cdr steps))))))
+
+  ;; Dispatches an exact DN_ verb, or nil for any other name.
+  (def kv-deltanet-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (let ((i (find-idx (lambda (r) (equal (car r) verb)) (dn-table))))
+      (cond ((< i 0) nil)
+            ((not (= (len args) (nth 1 (nth i (dn-table)))))
+             (c/kv-errf "ERR_PARSE" verb " expects " (str (nth 1 (nth i (dn-table)))) " arguments"))
+            ((not (c/sm80-p st))
+             (c/kv-err "ERR_UNSUPPORTED" "DN kernels require an sm_80+ NVIDIA CUDA device"))
+            ((= i 0) (let* ((a (dn-ensure st))
+                            (b (if (c/kv-err-p a) a (c/hook! st "llama3-ensure-module" nil)))
+                            (d (if (c/kv-err-p b) b (c/hook! st "w4t-ensure-module" nil))))
+                       (if (c/kv-err-p d) d (c/kv-ok ""))))
+            ((= i 16) (dn-load-moe st args))
+            (t (dn-exec st i verb (nth i (dn-table)) args)))))
+
+  ;; The seventeen verbs this module owns.
+  (def kv-deltanet-verb-names () (map-list (lambda (r) (car r)) (dn-table)))
+)

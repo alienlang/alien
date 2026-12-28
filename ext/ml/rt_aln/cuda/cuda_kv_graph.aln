@@ -1,0 +1,457 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_graph.aln -- CUDA graph pointer patching.
+;;;
+;;; The rt_cuda_cg_patch.h helper API, which owns no wire verbs. The driver
+;;; context returns node parameters as maps: kernel params carry
+;;; layout-independent u64 words per parameter, while copy and memset maps use
+;;; the CUDA field names in kebab case.
+;;;
+;;; Costs match C for B buffers, N nodes and S sites. A scan holds the buffer
+;;; intervals in one balanced tree sorted by (lo last buffer), which takes
+;;; O(B log B) to build. Matching an address, killing a buffer and asking
+;;; whether one is alive each take O(log B), and poisoning a range takes
+;;; O(log B) per buffer it kills. Indexing is linear in B + N + S. A finished
+;;; patch keeps vectors, so a retarget costs only the sites of its buffer.
+
+(module cuda.cuda_kv_graph
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (in-p all-p max mf drv-rc drv-v))
+  (export cuda-cg-patch-create cuda-cg-patch-retarget cuda-cg-patch-commit!
+          cuda-cg-patch-ptr-device-p cuda-cg-patch-free!)
+
+  ;; Candidate intervals as (lo last buffer) in sorted order, or 'bad when a
+  ;; candidate is malformed.
+  (def- cgp-candidates (desc i iv)
+    (if (null desc)
+      (cgp-sort-iv iv (len iv))
+      (let* ((d (car desc)) (base (mf d "base" 0)) (span (mf d "span" 0))
+             (lim (mf d "limit" 0)))
+        (cond ((not (mf d "cand" nil)) (cgp-candidates (cdr desc) (+ i 1) iv))
+              ((or (<= span 0) (< base 0) (< lim 0) (not (cgp-range-ok-p base span))) 'bad)
+              ((or (= base 0) (= lim 0) (> lim span)) (cgp-candidates (cdr desc) (+ i 1) iv))
+              (t (cgp-candidates (cdr desc) (+ i 1)
+                                 (cons (list base (+ base span -1) i) iv)))))))
+
+  ;; True when a nonempty range ends inside the 64-bit address space. Its last
+  ;; byte may be 2^64 - 1, as in w4a_cgp_closed_range.
+  (def- cgp-range-ok-p (lo bytes) (<= (+ lo bytes) 18446744073709551616))
+
+  ;; Merge sort of the first n intervals.
+  (def- cgp-sort-iv (xs n)
+    (cond ((<= n 0) nil)
+          ((= n 1) (list (car xs)))
+          (t (let ((h (/ n 2)))
+               (cgp-merge-iv (cgp-sort-iv xs h) (cgp-sort-iv (c/drop-n xs h) (- n h)) nil)))))
+
+  ;; Merges two sorted interval lists onto a reversed accumulator.
+  (def- cgp-merge-iv (a b acc)
+    (cond ((and (null a) (null b)) (reverse acc))
+          ((or (null b) (and a (cgp-iv-less-p (car a) (car b))))
+           (cgp-merge-iv (cdr a) b (cons (car a) acc)))
+          (t (cgp-merge-iv a (cdr b) (cons (car b) acc)))))
+
+  ;; Interval order by (lo last buffer).
+  (def- cgp-iv-less-p (x y)
+    (cond ((not (= (nth 0 x) (nth 0 y))) (< (nth 0 x) (nth 0 y)))
+          ((not (= (nth 1 x) (nth 1 y))) (< (nth 1 x) (nth 1 y)))
+          (t (< (nth 2 x) (nth 2 y)))))
+
+  ;; Interval tree over sorted leaves [a, b). A leaf is (vec lo last alive
+  ;; buffer) and a branch is (vec lo last alive left right). Slot 0 is the
+  ;; first lo below the node, slot 1 the largest last, and slot 2 the largest
+  ;; last among live buffers, or -1 when none is alive.
+  (def- cgp-tree (iv a b)
+    (if (= (- b a) 1)
+      (let ((x (vec-ref iv a))) (vec (nth 0 x) (nth 1 x) (nth 1 x) (nth 2 x)))
+      (let ((m (cgp-mid a b))) (cgp-branch (cgp-tree iv a m) (cgp-tree iv m b)))))
+
+  ;; Split point of a leaf range.
+  (def- cgp-mid (a b) (/ (+ a b) 2))
+
+  ;; Branch over two subtrees.
+  (def- cgp-branch (l r)
+    (vec (vec-ref l 0) (max (vec-ref l 1) (vec-ref r 1)) (max (vec-ref l 2) (vec-ref r 2)) l r))
+
+  ;; True for a leaf.
+  (def- cgp-leaf-p (tr) (= (vec-len tr) 4))
+
+  ;; Leftmost buffer whose interval holds q, dead ones included, or -1. The
+  ;; left half wins whenever one of its intervals reaches q. If none of those
+  ;; starts by q, nothing further right does either, so there's no backtracking.
+  (def- cgp-match (tr q)
+    (cond ((or (> (vec-ref tr 0) q) (< (vec-ref tr 1) q)) -1)
+          ((cgp-leaf-p tr) (vec-ref tr 3))
+          ((>= (vec-ref (vec-ref tr 3) 1) q) (cgp-match (vec-ref tr 3) q))
+          (t (cgp-match (vec-ref tr 4) q))))
+
+  ;; Kills every live interval that meets [lo, last], except the one kept.
+  (def- cgp-tree-poison (tr lo last keep)
+    (cond ((or (< (vec-ref tr 2) lo) (< (vec-ref tr 2) 0) (> (vec-ref tr 0) last)) tr)
+          ((not (cgp-leaf-p tr))
+           (cgp-branch (cgp-tree-poison (vec-ref tr 3) lo last keep)
+                       (cgp-tree-poison (vec-ref tr 4) lo last keep)))
+          ((= (vec-ref tr 3) keep) tr)
+          (t (cgp-dead-leaf tr))))
+
+  ;; The same leaf with its buffer dead.
+  (def- cgp-dead-leaf (tr) (vec (vec-ref tr 0) (vec-ref tr 1) -1 (vec-ref tr 3)))
+
+  ;; Kills the leaf at position i of [a, b).
+  (def- cgp-tree-kill (tr a b i)
+    (if (cgp-leaf-p tr)
+      (cgp-dead-leaf tr)
+      (let ((m (cgp-mid a b)))
+        (if (< i m)
+          (cgp-branch (cgp-tree-kill (vec-ref tr 3) a m i) (vec-ref tr 4))
+          (cgp-branch (vec-ref tr 3) (cgp-tree-kill (vec-ref tr 4) m b i))))))
+
+  ;; True when the leaf at position i of [a, b) is alive.
+  (def- cgp-tree-live-p (tr a b i)
+    (if (cgp-leaf-p tr)
+      (>= (vec-ref tr 2) 0)
+      (let ((m (cgp-mid a b)))
+        (if (< i m) (cgp-tree-live-p (vec-ref tr 3) a m i)
+            (cgp-tree-live-p (vec-ref tr 4) m b i)))))
+
+  ;; Leaf position of each candidate buffer.
+  (def- cgp-positions (iv i acc)
+    (if (null iv) acc (cgp-positions (cdr iv) (+ i 1) (put acc (nth 2 (car iv)) i))))
+
+  ;; Kills one buffer.
+  (def- cgp-kill (p b)
+    (let ((i (get (get p "pos") b)))
+      (if (integerp i)
+        (put p "tree" (cgp-tree-kill (get p "tree") 0 (get p "n-iv") i)) p)))
+
+  ;; True when buffer b can still take a site.
+  (def- cgp-live-p (p b)
+    (let ((i (get (get p "pos") b)))
+      (and (integerp i) (cgp-tree-live-p (get p "tree") 0 (get p "n-iv") i))))
+
+  ;; Poisons buffers overlapping a range, keeping one. A range that wraps past
+  ;; 2^64 could have touched anything, so it poisons all of them.
+  (def- cgp-poison-range (p lo bytes keep)
+    (cond ((or (get p "all-poisoned") (= bytes 0)) p)
+          ((or (< bytes 0) (not (cgp-range-ok-p lo bytes))) (put p "all-poisoned" t))
+          (t (put p "tree" (cgp-tree-poison (get p "tree") lo (+ lo bytes -1) keep)))))
+
+  ;; Scanning can stop.
+  (def- cgp-done-p (p)
+    (or (get p "all-poisoned") (> (mf p "opaque" 0) 0) (< (vec-ref (get p "tree") 2) 0)))
+
+  ;; Adds a checked site of the current node. Returns (patch any-p).
+  (def- cgp-add-site (p v extent b node where)
+    (if (or (= b -1) (not (cgp-live-p p b)))
+      (list p nil)
+      (let* ((d (vec-ref (get p "desc") b)) (delta (- v (mf d "base" 0))))
+        (if (or (< delta 0) (>= delta (mf d "limit" 0)) (> (+ delta extent) (mf d "limit" 0)))
+          (list (cgp-kill p b) nil)
+          (list (put p "new" (cons (list node where b delta) (get p "new"))) t)))))
+
+  ;; Moves the current node's surviving sites into the patch and keeps the
+  ;; node, or drops both when none survived or the scan is over. Sites and
+  ;; nodes accumulate in reverse.
+  (def- cgp-finish (p node)
+    (let ((kept (if (cgp-done-p p) nil (cgp-live-sites p (get p "new") nil))) (q (put p "new" nil)))
+      (if (null kept)
+        q
+        (put (put (put q "sites" (append (reverse kept) (get p "sites")))
+                  "nodes" (cons node (get p "nodes")))
+             "n-nodes" (+ (get p "n-nodes") 1)))))
+
+  ;; Sites whose buffers survive, reversed onto acc.
+  (def- cgp-live-sites (p xs acc)
+    (cond ((null xs) acc)
+          ((cgp-live-p p (nth 2 (car xs))) (cgp-live-sites p (cdr xs) (cons (car xs) acc)))
+          (t (cgp-live-sites p (cdr xs) acc))))
+
+  ;; Kernel parameter layout through driver, or nil.
+  (def- cgp-layout (st kp i acc) (!io !dyn !ffi !actors)
+    (if (= i 1024) nil
+        (let ((r (cond ((not (= (mf kp "func" 0) 0))
+                        (c/cu! st "cuFuncGetParamInfo" (list (mf kp "func" 0) i)))
+                       ((not (= (mf kp "kern" 0) 0))
+                        (c/cu! st "cuKernelGetParamInfo" (list (mf kp "kern" 0) i)))
+                       (t 801))))
+          (cond ((= (drv-rc r) 1) (reverse acc))
+                ((not (= (drv-rc r) 0)) nil)
+                (t (cgp-layout st kp (+ i 1)
+                               (cons (list (c/nth-or r 1) (c/nth-or r 2)) acc)))))))
+
+  ;; Layout bounds: under 1024 params, no empty or oversized parameter.
+  (def- cgp-layout-ok-p (xs)
+    (and xs (< (len xs) 1024)
+         (all-p (lambda (x) (and (> (nth 1 x) 0) (>= (nth 0 x) 0) (<= (nth 0 x) 32768)
+                                 (<= (+ (nth 0 x) (nth 1 x)) 32768))) xs)))
+
+  ;; Scans u64 words in kernel parameters.
+  (def- cgp-scan-words (p layout params node)
+    (if (or (null layout) (cgp-done-p p))
+      p
+      (cgp-scan-words (cgp-scan-param p (car layout) (if params (car params) nil) 0 node)
+                      (cdr layout) (if params (cdr params) nil) node)))
+
+  ;; One parameter's complete u64 words.
+  (def- cgp-scan-param (p lay words k node)
+    (if (or (> (+ k 8) (nth 1 lay)) (cgp-done-p p))
+      p
+      (let* ((v (or (if words (car words) nil) 0)) (b (cgp-match (get p "tree") v))
+             (p2 (if (>= b 0) (nth 0 (cgp-add-site p v 0 b node (+ (nth 0 lay) k))) p)))
+        (cgp-scan-param p2 lay (if words (cdr words) nil) (+ k 8) node))))
+
+  ;; Kernel node scan. Opaque kernels refuse the whole patch later.
+  (def- cgp-scan-kernel (st p node) (!io !dyn !ffi !actors)
+    (if (cgp-done-p p) p
+        (let* ((r (c/cu! st "cuGraphKernelNodeGetParams_v2" (list node)))
+               (kp (drv-v r)) (layout (if (mapp kp) (cgp-layout st kp 0 nil) nil)))
+          (cond ((or (not (= (drv-rc r) 0)) (not (mapp kp)) (not (mf kp "params" nil))
+                     (mf kp "extra" nil) (not (cgp-layout-ok-p layout)))
+                 (put p "opaque" (+ (mf p "opaque" 0) 1)))
+                (t (cgp-finish (cgp-scan-words p layout (mf kp "params" nil) (get p "n-nodes"))
+                               (put (put (put (put (map) "node" node) "type" 0) "dirty" nil)
+                                    "kp" (put kp "layout" layout))))))))
+
+  ;; Conservative copy extent for one side, or nil on overflow-shaped values.
+  (def- cgp-copy-extent (mc side)
+    (let* ((pre (if (= side 0) "src" "dst"))
+           (x (mf mc (cat pre "-x") 0)) (y (mf mc (cat pre "-y") 0))
+           (z (mf mc (cat pre "-z") 0)) (pitch (mf mc (cat pre "-pitch") 0))
+           (height (mf mc (cat pre "-height") 0)) (wb (mf mc "width-bytes" 0))
+           (mh (mf mc "height" 0)) (md (mf mc "depth" 0))
+           (rows (+ y (if (= mh 0) 0 (- mh 1))
+                    (* (+ z (if (= md 0) 0 (- md 1))) (max height mh))))
+           (ext (+ x (* rows (max pitch wb)) wb)))
+      (if (or (< x 0) (< y 0) (< z 0) (< wb 0) (< pitch 0) (< height 0)
+              (< mh 0) (< md 0) (< ext 0) (> ext 18446744073709551615)) nil ext)))
+
+  ;; Memset extent.
+  (def- cgp-memset-extent (ms)
+    (let ((ext (+ (* (if (= (mf ms "height" 0) 0) 0 (- (mf ms "height" 0) 1))
+                     (mf ms "pitch" 0))
+                  (* (mf ms "width" 0) (mf ms "element-size" 0)))))
+      (if (or (< ext 0) (< (mf ms "pitch" 0) 0) (< (mf ms "width" 0) 0)
+              (< (mf ms "height" 0) 0) (< (mf ms "element-size" 0) 0)
+              (> ext 18446744073709551615)) nil ext)))
+
+  ;; Address scan with overlap poisoning.
+  (def- cgp-scan-addr (p idx where base extent)
+    (cond ((cgp-done-p p) (list p nil))
+          ((not (integerp extent)) (list (put p "all-poisoned" t) nil))
+          (t (let* ((b (cgp-match (get p "tree") base))
+                    (p2 (cgp-poison-range p base (if (= extent 0) 1 extent) b)))
+               (if (cgp-done-p p2) (list p2 nil) (cgp-add-site p2 base extent b idx where))))))
+
+  ;; Copy or memset node. Returns (patch refuse-p).
+  (def- cgp-scan-mem (st p node memset-p) (!io !dyn !ffi !actors)
+    (if (cgp-done-p p) (list p nil)
+        (let* ((r (c/cu! st (if memset-p "cuGraphMemsetNodeGetParams"
+                                "cuGraphMemcpyNodeGetParams") (list node)))
+               (pr (drv-v r)))
+          (if (or (not (= (drv-rc r) 0)) (not (mapp pr))) (list p t)
+              (cgp-scan-mem2 p node memset-p pr)))))
+
+  ;; Memory node sites and retention.
+  (def- cgp-scan-mem2 (p node memset-p pr)
+    (let* ((idx (get p "n-nodes"))
+           (r (if memset-p (cgp-scan-addr p idx 0 (mf pr "dst" 0) (cgp-memset-extent pr))
+                  (cgp-scan-copy p idx pr 0 nil))))
+      (list (cgp-finish (nth 0 r)
+                        (put (put (put (put (map) "node" node) "type" (if memset-p 2 1)) "dirty" nil)
+                             (if memset-p "ms" "mc") pr))
+            nil)))
+
+  ;; Device and unified copy sides.
+  (def- cgp-scan-copy (p idx mc side any)
+    (cond ((or (= side 2) (cgp-done-p p)) (list p any))
+          (t (let ((mt (mf mc (if (= side 0) "src-type" "dst-type") 0)))
+               (if (and (not (= mt 2)) (not (= mt 4)))
+                 (cgp-scan-copy p idx mc (+ side 1) any)
+                 (let ((r (cgp-scan-addr p idx side
+                                         (mf mc (if (= side 0) "src-dev" "dst-dev") 0)
+                                         (cgp-copy-extent mc side))))
+                   (cgp-scan-copy (nth 0 r) idx mc (+ side 1) (or any (nth 1 r)))))))))
+
+  ;; Graph node list scan. Host, empty and event nodes are inert.
+  (def- cgp-scan-nodes (st p xs) (!io !dyn !ffi !actors)
+    (cond ((or (null xs) (cgp-done-p p)) (list p t))
+          (t (let ((r (c/cu! st "cuGraphNodeGetType" (list (car xs)))))
+               (cond ((not (= (drv-rc r) 0)) (list p nil))
+                     ((= (drv-v r) 0) (cgp-scan-nodes st (cgp-scan-kernel st p (car xs)) (cdr xs)))
+                     ((or (= (drv-v r) 1) (= (drv-v r) 2))
+                      (let ((x (cgp-scan-mem st p (car xs) (= (drv-v r) 2))))
+                        (if (nth 1 x) (list (nth 0 x) nil)
+                            (cgp-scan-nodes st (nth 0 x) (cdr xs)))))
+                     ((in-p (drv-v r) (list 3 5 6 7)) (cgp-scan-nodes st p (cdr xs)))
+                     (t (list p nil)))))))
+
+  ;; Groups the surviving sites by buffer, and records which nodes they use.
+  ;; The scan left the sites reversed, so consing restores their order.
+  (def- cgp-group (p sites groups used)
+    (if (null sites)
+      (cons groups used)
+      (let* ((s (car sites)) (b (nth 2 s)))
+        (if (cgp-live-p p b)
+          (cgp-group p (cdr sites) (put groups b (cons s (or (get groups b) nil)))
+                     (put used (nth 0 s) t))
+          (cgp-group p (cdr sites) groups used)))))
+
+  ;; Compacts the used nodes in order. Returns (nodes . new index by old).
+  (def- cgp-compact (nodes i used kept remap)
+    (cond ((null nodes) (cons kept remap))
+          ((get used i)
+           (cgp-compact (cdr nodes) (+ i 1) used (pvec-push kept (car nodes))
+                        (put remap i (pvec-len kept))))
+          (t (cgp-compact (cdr nodes) (+ i 1) used kept remap))))
+
+  ;; Site order by buffer plus node compaction. The scan can kill a buffer
+  ;; after it already recorded sites for it. Those sites leave the index
+  ;; before anything is counted, so every surviving buffer's first and count
+  ;; describe the final site order.
+  (def- cgp-index (p desc)
+    (let* ((gu (cgp-group p (get p "sites") (map) (map)))
+           (cr (cgp-compact (reverse (get p "nodes")) 0 (cdr gu) (pvec-empty) (map))))
+      (cgp-index-go (put (map) "graph" (get p "graph")) desc 0 (car gu) (cdr cr) (car cr)
+                    nil nil nil (pvec-empty) nil 0)))
+
+  ;; Walks the buffers in order, laying out the sites of each. A buffer
+  ;; without a surviving site is dead.
+  (def- cgp-index-go (q desc b groups remap nodes ok first count cur sites at)
+    (if (null desc)
+      (put (put (put (put (put (put q "ok" (apply vec (reverse ok)))
+             "first" (apply vec (reverse first))) "count" (apply vec (reverse count)))
+             "sites" (apply vec (reverse sites))) "nodes" nodes) "cur" cur)
+      (let* ((ss (or (get groups b) nil)) (n (len ss)))
+        (cgp-index-go q (cdr desc) (+ b 1) groups remap nodes (cons (> n 0) ok)
+                      (cons at first) (cons n count)
+                      (pvec-push cur (mf (car desc) "base" 0))
+                      (cgp-remap ss remap sites) (+ at n)))))
+
+  ;; Pushes sites onto a reversed list under their compacted node indices.
+  (def- cgp-remap (ss remap acc)
+    (if (null ss)
+      acc
+      (let ((s (car ss)))
+        (cgp-remap (cdr ss) remap (cons (cons (get remap (nth 0 s)) (cdr s)) acc)))))
+
+  ;; Creates a patch, destroying the graph on refusal.
+  (def cuda-cg-patch-create (st graph desc) (!io !dyn !ffi !actors)
+    (if (or (not (integerp graph)) (<= graph 0) (c/poisoned-p st))
+      nil
+      (cgp-create st graph desc)))
+
+  ;; Patch creation for a live graph on a healthy session. A refusal destroys
+  ;; the graph, because the caller handed ownership over either way.
+  (def- cgp-create (st graph desc) (!io !dyn !ffi !actors)
+    (let* ((iv (if (and desc (not (c/ctx0 st "rt-mock?" nil))) (cgp-candidates desc 0 nil) nil))
+           (r (if (pairp iv) (c/cu! st "cuGraphGetNodes" (list graph)) nil))
+           (nodes (if r (drv-v r) nil))
+           (sc (if (and nodes (= (drv-rc r) 0))
+                 (cgp-scan-nodes st (cgp-start graph desc iv) nodes) nil))
+           (p (if (and sc (nth 1 sc)) (nth 0 sc) nil))
+           (q (if (and p (not (cgp-done-p p)) (get p "sites")) (cgp-index p desc) nil)))
+      (if (and q (> (vec-len (get q "sites")) 0))
+        (put q "node-sets" 0)
+        (progn (c/cu! st "cuGraphDestroy" (list graph)) nil))))
+
+  ;; Scan state before the first node.
+  (def- cgp-start (graph desc iv)
+    (let ((n (len iv)))
+      (put (put (put (put (put (put (put (put (put (put (map)
+        "graph" graph) "desc" (apply vec desc)) "tree" (cgp-tree (apply vec iv) 0 n))
+        "n-iv" n) "pos" (cgp-positions iv 0 (map))) "new" nil) "sites" nil)
+        "nodes" nil) "n-nodes" 0) "opaque" 0)))
+
+  ;; Preflighted retarget. Returns updated patch, or nil without mutation.
+  (def cuda-cg-patch-retarget (p b target)
+    (cond ((or (not p) (not (integerp target)) (<= target 0)
+               (< b 0) (>= b (vec-len (get p "ok"))) (not (vec-ref (get p "ok") b))) nil)
+          ((= (pvec-ref (get p "cur") b) target) p)
+          (t (let* ((lo (vec-ref (get p "first") b)) (hi (+ lo (vec-ref (get p "count") b))))
+               (if (not (cgp-sites-ok-p p target lo hi)) nil
+                   (put (put p "nodes" (cgp-retarget-nodes (get p "nodes") (get p "sites")
+                                                           target lo hi))
+                        "cur" (pvec-set (get p "cur") b target)))))))
+
+  ;; True when sites [i, hi) can all move to target without wrapping.
+  (def- cgp-sites-ok-p (p target i hi)
+    (or (>= i hi)
+        (and (cgp-site-ok-p p (vec-ref (get p "sites") i))
+             (< (+ target (nth 3 (vec-ref (get p "sites") i))) 18446744073709551616)
+             (cgp-sites-ok-p p target (+ i 1) hi))))
+
+  ;; Site node and location bounds.
+  (def- cgp-site-ok-p (p s)
+    (and (>= (nth 0 s) 0) (< (nth 0 s) (pvec-len (get p "nodes")))
+         (let ((ty (mf (pvec-ref (get p "nodes") (nth 0 s)) "type" -1)))
+           (and (>= ty 0) (<= ty 2) (or (not (= ty 1)) (<= (nth 1 s) 1))
+                (or (not (= ty 2)) (= (nth 1 s) 0))))))
+
+  ;; Applies sites [i, hi) to node parameter maps.
+  (def- cgp-retarget-nodes (nodes sites target i hi)
+    (if (>= i hi) nodes
+        (let* ((s (vec-ref sites i)) (n (pvec-ref nodes (nth 0 s))) (v (+ target (nth 3 s)))
+               (n2 (cond ((= (mf n "type" -1) 0)
+                          (put n "kp" (put (get n "kp") "params"
+                                           (cgp-set-word (get (get n "kp") "layout")
+                                                         (mf (get n "kp") "params" nil)
+                                                         (nth 1 s) v))))
+                         ((= (mf n "type" -1) 1)
+                          (put n "mc" (put (get n "mc")
+                                           (if (= (nth 1 s) 0) "src-dev" "dst-dev") v)))
+                         (t (put n "ms" (put (get n "ms") "dst" v))))))
+          (cgp-retarget-nodes (pvec-set nodes (nth 0 s) (put n2 "dirty" t))
+                              sites target (+ i 1) hi))))
+
+  ;; Sets a kernel word by blob offset.
+  (def- cgp-set-word (layout params where v)
+    (cond ((null layout) params)
+          ((and (>= where (nth 0 (car layout)))
+                (< where (+ (nth 0 (car layout)) (nth 1 (car layout)))))
+           (cons (c/list-set (car params) (/ (- where (nth 0 (car layout))) 8) v) (cdr params)))
+          (t (cons (car params) (cgp-set-word (cdr layout) (cdr params) where v)))))
+
+  ;; Commits dirty nodes. Returns (patch ok-p).
+  (def cuda-cg-patch-commit! (st p exec) (!io !dyn !ffi !actors)
+    (cond ((not p) (list nil t))
+          ((or (not (integerp exec)) (<= exec 0) (c/poisoned-p st)) (list p nil))
+          (t (cgp-commit-go st p exec 0 t))))
+
+  ;; Commit worker.
+  (def- cgp-commit-go (st p exec i ok) (!io !dyn !ffi !actors)
+    (if (= i (pvec-len (get p "nodes"))) (list p ok)
+        (let ((n (pvec-ref (get p "nodes") i)))
+          (if (not (get n "dirty")) (cgp-commit-go st p exec (+ i 1) ok)
+              (let ((r (drv-rc (cond ((= (mf n "type" -1) 0)
+                                      (c/cu! st "cuGraphExecKernelNodeSetParams_v2"
+                                             (list exec (get n "node") (get n "kp"))))
+                                     ((= (mf n "type" -1) 1)
+                                      (c/cu! st "cuGraphExecMemcpyNodeSetParams"
+                                             (list exec (get n "node") (get n "mc")
+                                                   (or (c/hook! st "cu-context" nil) 0))))
+                                     (t (c/cu! st "cuGraphExecMemsetNodeSetParams"
+                                               (list exec (get n "node") (get n "ms")
+                                                     (or (c/hook! st "cu-context" nil) 0))))))))
+                (c/hook! st "cg-patch-node-set" nil)
+                (cgp-commit-go st (put (put p "nodes"
+                                            (pvec-set (get p "nodes") i (put n "dirty" nil)))
+                                       "node-sets" (+ (mf p "node-sets" 0) 1))
+                               exec (+ i 1) (and ok (= r 0))))))))
+
+  ;; Pointer lies in a device allocation on this device.
+  (def cuda-cg-patch-ptr-device-p (st p v nbytes) (!io !dyn !ffi !actors)
+    (and p (integerp v) (> v 0) (integerp nbytes) (> nbytes 0)
+         (let ((a (c/cu! st "cuPointerGetAttribute" (list 2 v)))
+               (o (c/cu! st "cuPointerGetAttribute" (list 9 v)))
+               (b (c/cu! st "cuPointerGetAttribute" (list 11 v)))
+               (s (c/cu! st "cuPointerGetAttribute" (list 12 v))))
+           (and (= (drv-rc a) 0) (= (drv-v a) 2) (= (drv-rc o) 0)
+                (= (drv-v o) (c/ctx0 st "rt-device-id" 0))
+                (= (drv-rc b) 0) (= (drv-rc s) 0)
+                (>= v (drv-v b)) (<= (+ (- v (drv-v b)) nbytes) (drv-v s))))))
+
+  ;; Destroys or quarantines a patch graph.
+  (def cuda-cg-patch-free! (st p) (!io !dyn !ffi !actors)
+    (cond ((or (not p) (<= (mf p "graph" 0) 0) (c/poisoned-p st)) nil)
+          ((or (c/rt-capturing-p st) (c/hook! st "capture-stuck?" nil))
+           (c/hook! st "defer-stuck-handle" (list (get p "graph"))) t)
+          (t (c/cu! st "cuGraphDestroy" (list (get p "graph"))) t)))
+)

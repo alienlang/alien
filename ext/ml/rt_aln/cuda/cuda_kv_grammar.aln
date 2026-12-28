@@ -1,0 +1,289 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_grammar.aln -- Grammar constrained decoding.
+;;;
+;;; The seven GRAMMAR_* verbs from rt_cuda_grammar.h. PTX comes from
+;;; emit_grammar, and every driver effect goes through the gated actor
+;;; context in cuda_kv_ctx.
+
+(module cuda.cuda_kv_grammar
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (map-list any-p find-idx max min find-byte))
+  (import emit_grammar :as gr-emit)
+  (export kv-grammar-verb-names kv-grammar-try-dispatch grammar-prepare-capture!)
+
+  ;; PTX thunk for grammar kernels.
+  (def- gr-ptx () (gr-emit/emit-grammar-ptx))
+
+
+  ;; Resolves an offset tensor argument to (present ptr bytes slot), or 'bad.
+  (def- off-slot (st tok optional dt1 dt2 need) (!io !dyn !ffi !actors)
+    (cond ((equal tok "0") (if optional (list nil 0 0 nil) 'bad))
+          (t (let ((ho (c/off-tok tok)))
+               (if (not ho) 'bad
+                   (let ((s (c/tensor-get st (car ho))))
+                     (cond ((or (<= (car ho) 0) (< need 0) (not s)
+                                (not (c/tensorslot-is-cuda s))
+                                (<= (c/tensorslot-dev-ptr s) 0)) 'bad)
+                           ((and (>= dt1 0) (not (= (c/tensorslot-dtype s) dt1))
+                                 (not (and (>= dt2 0) (= (c/tensorslot-dtype s) dt2)))) 'bad)
+                           ((or (> (cdr ho) (c/tensorslot-numel s))
+                                (> need (- (c/tensorslot-numel s) (cdr ho)))
+                                (> (* (+ (cdr ho) need)
+                                      (c/dtype-size (c/tensorslot-dtype s)))
+                                   (c/tensorslot-nbytes s))) 'bad)
+                           (t (let ((es (c/dtype-size (c/tensorslot-dtype s))))
+                                (list t (+ (c/tensorslot-dev-ptr s) (* (cdr ho) es))
+                                      (* need es) s))))))))))
+
+  ;; Loads the grammar module before capture.
+  (def- gr-ensure (st) (!io !dyn !ffi !actors)
+    (cond ((c/subsys-get st "grammar-ready" nil) (c/kv-ok ""))
+          ((not (c/rt-is-cuda st)) (c/kv-err "ERR_UNSUPPORTED" "GRAMMAR verbs require CUDA"))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_CUDA"
+                     "GRAMMAR module must be prepared before CUDA Graph capture (call GRAMMAR_PREPARE)"))
+          (t (let ((r (c/ptx-fn st "grammar" gr-ptx "grammar_apply_mask_f32")))
+               (if (c/kv-err-p r) r
+                   (let ((x (c/subsys-put! st "grammar-ready" t))) (c/kv-ok "")))))))
+
+  ;; Scalar bounds and grid for one grammar op, or a negative code.
+  (def- gr-plan (op p)
+    (let ((p0 (nth 0 p)) (p1 (nth 1 p)) (p2 (nth 2 p)) (p3 (nth 3 p)))
+      (cond ((= op 3) (if (or (< p0 1) (> p0 256) (< p1 1) (> p1 65536)) -1
+                          (list 0 (* p1 p0) 0 1 nil)))
+            ((or (< p0 1) (> p0 65535) (< p1 1) (> p1 16777216)
+                 (< p2 1) (> p2 1048576) (< p3 1) (> p3 65536)) -1)
+            ((= op 2) (list 0 (* p2 p1) 0 (c/ceil-div p0 256) nil))
+            (t (let* ((words (c/ceil-div p1 32))
+                      (vreq (if (= op 1) (= (u64-and p1 7) 0) (= (u64-and p1 3) 0)))
+                      (work (if vreq (/ p1 (if (= op 1) 8 4)) p1))
+                      (gx (min 128 (max 1 (c/ceil-div work 256)))))
+                 (list words (* p0 p1) (* p2 words) gx vreq))))))
+
+  ;; Slot requirements: optional, dtype, alternate dtype, elements, token index.
+  (def- gr-reqs (op p pl)
+    (let ((p0 (nth 0 p)) (p3 (nth 3 p)) (n0 (nth 1 pl)) (n1 (nth 2 pl)))
+      (cond ((<= op 1) (list (list nil (if (= op 1) 8 0) -1 n0 0) (list nil 2 -1 p3 1)
+                             (list nil 3 2 n1 2) (list t 2 -1 p0 3) (list t 2 3 1 8)))
+            ((= op 2) (list (list nil 2 -1 p3 0) (list nil 2 -1 p0 1)
+                            (list nil 2 -1 n0 2) (list t 2 -1 p0 3) (list t 2 3 1 8)))
+            (t (list (list nil 2 -1 p0 0) (list nil 2 -1 p0 1) (list nil 2 -1 p0 2)
+                     (list t 2 -1 n0 3) (list t 3 2 1 4))))))
+
+  ;; Resolves requirements in order, reporting the first bad slot by index.
+  (def- gr-slots (st args reqs i acc) (!io !dyn !ffi !actors)
+    (if (null reqs)
+      (reverse acc)
+      (let* ((r (car reqs))
+             (d (off-slot st (nth (nth 4 r) args) (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))
+        (if (eq d 'bad) (cons 'bad i)
+            (gr-slots st args (cdr reqs) (+ i 1) (cons d acc))))))
+
+  ;; Range overlap between resolved grammar arguments.
+  (def- gr-ov (a b) (c/ptr-overlap-p (nth 1 a) (nth 2 a) (nth 1 b) (nth 2 b)))
+
+  ;; Alignment and aliasing checks, returning a negative code or 0.
+  (def- gr-check (op p pl ds)
+    (cond ((= op 3) (if (pairwise-ov-p ds) -4 0))
+          ((and (not (nth 0 (nth 3 ds))) (< (nth 3 p) (nth 0 p))) -1)
+          ((and (<= op 1) (nth 4 pl) (not (= (u64-and (nth 1 (nth 0 ds)) 15) 0))) -2)
+          ((and (<= op 1)
+                (or (not (= (u64-and (nth 1 (nth 2 ds)) 3) 0))
+                    (not (= (u64-and (nth 1 (nth 1 ds)) 3) 0))
+                    (and (nth 0 (nth 3 ds)) (not (= (u64-and (nth 1 (nth 3 ds)) 3) 0)))
+                    (and (nth 0 (nth 4 ds)) (not (= (u64-and (nth 1 (nth 4 ds)) 3) 0))))) -3)
+          ((any-p (lambda (d) (gr-ov (nth 0 ds) d)) (cdr ds)) -4)
+          ((any-p (lambda (d) (gr-ov (nth 4 ds) d)) (c/take-n (cdr ds) 3)) -5)
+          (t 0)))
+
+  ;; True when any pair overlaps.
+  (def- pairwise-ov-p (ds)
+    (and ds (or (any-p (lambda (d) (gr-ov (car ds) d)) (cdr ds))
+                (pairwise-ov-p (cdr ds)))))
+
+
+  ;; One grammar kernel verb.
+  (def- gr-op (st op args) (!io !dyn !ffi !actors)
+    (let* ((tag (nth op (list "GRAMMAR_APPLY_MASK" "GRAMMAR_APPLY_MASK"
+                              "GRAMMAR_ADVANCE_STATE" "GRAMMAR_DECODE_FEED")))
+           (sc0 (if (= op 3) 5 4)) (nsc (if (= op 3) 2 4))
+           (raw (c/u64s-at args sc0 nsc)))
+      (cond ((or (not raw) (any-p (lambda (x) (> x 4294967295)) raw))
+             (gr-scalar-err tag op))
+            (t (let* ((p (c/list-pad raw 4 0)) (pl (gr-plan op p)))
+                 (cond ((and (integerp pl) (= pl -1)) (gr-scalar-err tag op))
+                       ((integerp pl)
+                        (c/kv-errf "ERR_INVALID_ARG" tag ": "
+                                   (nth op (list "dimension overflow" "dimension overflow"
+                                                 "next_state table overflow"
+                                                 "history size overflow"))))
+                       (t (gr-op2 st op args tag p pl))))))))
+
+  ;; Scalar bounds error for an op.
+  (def- gr-scalar-err (tag op)
+    (c/kv-errf "ERR_INVALID_ARG" tag ": "
+               (nth op (list "bad scalar bounds (B, V, num_states, max_seqs)"
+                             "bad scalar bounds (B, V, num_states, max_seqs)"
+                             "bad scalar bounds"
+                             "bad scalar bounds (1 <= B <= 256, 1 <= max_steps <= 65536)"))))
+
+  ;; Slots, checks and launch for a grammar op.
+  (def- gr-op2 (st op args tag p pl) (!io !dyn !ffi !actors)
+    (let ((ds (gr-slots st args (gr-reqs op p pl) 0 nil)))
+      (cond ((and (pairp ds) (eq (car ds) 'bad))
+             (c/kv-errf "ERR_INVALID_ARG" tag ": "
+                        (nth (cdr ds) (nth op (gr-slot-msgs)))))
+            (t (let ((rc (gr-check op p pl ds)))
+                 (if (not (= rc 0)) (gr-check-err op tag rc)
+                     (let ((e (gr-ensure st)))
+                       (if (c/kv-err-p e) e (gr-launch st op tag p pl ds)))))))))
+
+  ;; Bad slot messages per op and slot.
+  (def- gr-slot-msgs ()
+    (let ((mask (list "invalid logits tensor or bounds" "invalid state_ids tensor or bounds"
+                      "invalid bitmask tensor or bounds" "invalid row_map tensor or bounds"
+                      "invalid err_out tensor"))
+          (feed (c/list-pad (list "invalid tensor argument") 5 "invalid tensor argument")))
+      (list mask mask
+            (list "invalid state_ids tensor" "invalid sampled_tok tensor"
+                  "invalid next_state tensor" "invalid row_map tensor" "invalid err_out tensor")
+            feed)))
+
+  ;; Alignment and aliasing error messages.
+  (def- gr-check-err (op tag rc)
+    (c/kv-err "ERR_INVALID_ARG"
+      (cond ((= op 3) "GRAMMAR_DECODE_FEED: overlapping buffers")
+            ((= rc -1) (cat tag ": max_seqs must be >= B when row_map is 0"))
+            ((= rc -2) "GRAMMAR_APPLY_MASK: logits pointer must be 16-byte aligned for vectorized path")
+            ((= rc -3) "GRAMMAR_APPLY_MASK: misaligned auxiliary buffer")
+            ((= rc -4) (cat tag ": " (if (= op 2) "state_ids aliases input/err buffer"
+                                         "logits aliases auxiliary buffer")))
+            (t (cat tag ": err_out aliases input buffer")))))
+
+  ;; Kernel name, grid and arguments for a grammar op.
+  (def- gr-launch (st op tag p pl ds) (!io !dyn !ffi !actors)
+    (let ((name (nth op (list "grammar_apply_mask_f32" "grammar_apply_mask_bf16"
+                              "grammar_advance_state" "grammar_decode_feed")))
+          (ptrs (map-list (lambda (d) (c/ptr-arg (nth 1 d))) ds)))
+      (c/launch! st "grammar" gr-ptx name (nth 3 pl) (if (<= op 1) (nth 0 p) 1) 1 256 0
+        (c/rt-stream st)
+        (cond ((<= op 1) (append (c/take-n ptrs 4)
+                                 (list (c/u32-arg (nth 0 p)) (c/u32-arg (nth 1 p))
+                                       (c/u32-arg (nth 0 pl)) (c/u32-arg (nth 2 p))
+                                       (c/u32-arg (nth 3 p)) (nth 4 ptrs))))
+              ((= op 2) (append (c/take-n ptrs 4)
+                                (list (c/u32-arg (nth 0 p)) (c/u32-arg (nth 1 p))
+                                      (c/u32-arg (nth 2 p)) (c/u32-arg (nth 3 p))
+                                      (nth 4 ptrs))))
+              (t (append ptrs (list (c/u32-arg (nth 0 p)) (c/u32-arg (nth 1 p))))))
+        tag)))
+
+  ;; GRAMMAR_SET_STATES: validated synchronous upload.
+  (def- gr-set-states (st args) (!io !dyn !ffi !actors)
+    (let ((ns (c/parse-u64 (nth 2 args))) (csv (nth 1 args)))
+      (cond ((c/rt-capturing-p st)
+             (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_SET_STATES cannot run during CUDA Graph capture"))
+            ((or (not ns) (< ns 1) (> ns 1048576))
+             (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_SET_STATES: invalid num_states"))
+            ((= (len csv) 0) (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_SET_STATES: empty state list"))
+            ((> (len (c/csv-split csv)) 65536)
+             (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_SET_STATES: too many states"))
+            (t (gr-set2 st args ns (c/csv-split csv))))))
+
+  ;; State values in order, or the first bad token as (malformed . 0) or
+  ;; (range . value). C calls a token malformed only when it's empty or 32
+  ;; bytes long. One that isn't a number, or that passes int64, goes out with
+  ;; the range error and value 0.
+  (def- gr-states (parts ns acc)
+    (if (null parts)
+      (cons 'ok (reverse acc))
+      (let ((s (car parts)))
+        (if (or (= (len s) 0) (>= (len s) 32))
+          (cons 'malformed 0)
+          (let ((v (gr-state-int s)))
+            (cond ((not (integerp v)) (cons 'range 0))
+                  ((or (< v 0) (>= v ns)) (cons 'range v))
+                  (t (gr-states (cdr parts) ns (cons v acc)))))))))
+
+  ;; One state token as an int64, or nil. Leading zeros don't count toward the
+  ;; digit cap of the shared parser, because C accumulates them away.
+  (def- gr-state-int (s)
+    (let* ((neg (= (byte s 0) 45)) (z (gr-zeros-end s (if neg 1 0))))
+      (c/parse-i64 (cat (if neg "-" "") (sub s z (len s))))))
+
+  ;; Index of the first digit that matters, keeping the last one.
+  (def- gr-zeros-end (s i)
+    (if (and (< (+ i 1) (len s)) (= (byte s i) 48)) (gr-zeros-end s (+ i 1)) i))
+
+  ;; Destination, values and upload for set-states.
+  (def- gr-set2 (st args ns parts) (!io !dyn !ffi !actors)
+    (let ((dst (off-slot st (nth 0 args) nil 2 -1 (len parts))))
+      (cond
+        ((eq dst 'bad)
+         (c/kv-err "ERR_INVALID_ARG"
+                   "GRAMMAR_SET_STATES: invalid dst slot or insufficient capacity"))
+        (t
+         (let* ((ps (gr-states parts ns nil)) (vs (cdr ps)))
+           (cond ((eq (car ps) 'malformed)
+                  (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_SET_STATES: malformed integer"))
+                 ((eq (car ps) 'range)
+                  (c/kv-errf "ERR_INVALID_ARG" "GRAMMAR_SET_STATES: state_id " (str vs)
+                             " out of range [0, " (str ns) ")"))
+                 ((or (not (= (c/hook! st "cuda-sync" nil) 0))
+                      (not (= (c/cu! st "cuMemcpyHtoD_v2"
+                                (list (nth 1 dst) vs (* (len vs) 4))) 0)))
+                  (c/kv-err "ERR_CUDA" "GRAMMAR_SET_STATES HtoD failed"))
+                 (t (c/kv-ok ""))))))))
+
+  ;; GRAMMAR_CHECK_ERR: read and clear the device fault mask. The stream drains
+  ;; first, since a kernel that's still queued may be about to set the mask, and
+  ;; a failed sync reads nothing.
+  (def- gr-check-err-verb (st args) (!io !dyn !ffi !actors)
+    (let ((d (off-slot st (nth 0 args) nil 2 3 1)))
+      (cond ((c/rt-capturing-p st)
+             (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_CHECK_ERR cannot run during CUDA Graph capture"))
+            ((eq d 'bad) (c/kv-err "ERR_INVALID_ARG" "GRAMMAR_CHECK_ERR: invalid err_out tensor"))
+            (t (let* ((s (c/hook! st "cuda-sync" nil))
+                      (r (if (and (integerp s) (= s 0))
+                           (c/cu! st "cuMemcpyDtoH_v2" (list (nth 1 d) 4)) nil)))
+                 (cond ((or (not (pairp r)) (not (= (car r) 0)))
+                        (c/kv-err "ERR_CUDA" "GRAMMAR_CHECK_ERR DtoH failed"))
+                       (t (let ((flag (or (c/nth-or (c/nth-or r 1) 0) 0)))
+                            (if (= flag 0) (c/kv-ok "")
+                                (let ((x (c/cu! st "cuMemcpyHtoD_v2" (list (nth 1 d) (list 0) 4))))
+                                  (c/kv-errf "ERR_INVALID_ARG"
+                                    "GRAMMAR_CHECK_ERR: device OOB fault (mask=0x"
+                                    (c/hex-str flag) ": "
+                                    (if (not (= (u64-and flag 1) 0)) "oob_state_or_seq " "")
+                                    (if (not (= (u64-and flag 2) 0)) "oob_token " "")
+                                    (if (not (= (u64-and flag 4) 0)) "invalid_transition" "")
+                                    ")")))))))))))
+
+  ;; Grammar verb table: name and argument count.
+  (def- gr-table ()
+    (list (cons "GRAMMAR_PREPARE" 0) (cons "GRAMMAR_APPLY_MASK_F32" 9)
+          (cons "GRAMMAR_APPLY_MASK_BF16" 9) (cons "GRAMMAR_ADVANCE_STATE" 9)
+          (cons "GRAMMAR_DECODE_FEED" 7) (cons "GRAMMAR_SET_STATES" 3)
+          (cons "GRAMMAR_CHECK_ERR" 1)))
+
+  ;; Dispatches an exact GRAMMAR_ verb, or nil for any other name.
+  (def kv-grammar-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (let ((i (find-idx (lambda (r) (equal (car r) verb)) (gr-table))))
+      (cond ((< i 0) nil)
+            ((not (= (len args) (cdr (nth i (gr-table)))))
+             (c/kv-errf "ERR_PARSE" verb " expects " (str (cdr (nth i (gr-table)))) " arguments"))
+            ((not (c/rt-is-cuda st))
+             (c/kv-err "ERR_UNSUPPORTED" "GRAMMAR kernels require a live CUDA device"))
+            ((= i 0) (gr-ensure st))
+            ((<= i 4) (gr-op st (- i 1) args))
+            ((= i 5) (gr-set-states st args))
+            (t (gr-check-err-verb st args)))))
+
+  ;; Best effort grammar prepare before capture, as the graph code called it.
+  (def grammar-prepare-capture! (st) (!io !dyn !ffi !actors)
+    (if (and (c/rt-is-cuda st) (not (c/rt-capturing-p st))
+             (not (c/subsys-get st "grammar-ready" nil)))
+      (gr-ensure st) nil))
+
+  ;; The seven verbs this module owns.
+  (def kv-grammar-verb-names () (map-list (lambda (r) (car r)) (gr-table)))
+)
