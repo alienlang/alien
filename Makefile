@@ -735,7 +735,8 @@ build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/devtools/mod_path.aln lib/result.aln lib/sh.aln lib/str.aln \
 	lib/mvc/schema.aln lib/mvc/core.aln lib/mvc/changeset.aln lib/db/types.aln \
 	lib/json.aln lib/json_scan.aln lib/regex_mods/regex.aln lib/regex_mods/regex_syntax.aln lib/regex_mods/regex_dfa.aln \
-	lib/touch/fe_builtins.aln lib/touch/fe_sexpr.aln lib/touch/runtime_mods/codec.aln lib/touch/proto_ids.aln
+	lib/touch/fe_builtins.aln lib/touch/fe_sexpr.aln lib/touch/runtime_mods/codec.aln lib/touch/proto_ids.aln \
+	lib/common_util.aln lib/macros.aln lib/db/rowpack.aln lib/mvc/rowpack.aln
 build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-mvc,$(MVC_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -748,7 +749,8 @@ PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/s
 	lib/os/sys.aln lib/os/access.aln lib/os/access_profiles.aln lib/os/access_cert.aln \
 	lib/os/boot_mods/boot_access.aln lib/os/boot_mods/boot_sm.aln lib/os/boot_mods/boot_m5_sm.aln lib/os/boot_mods/boot_codec.aln lib/os/boot_mods/boot_blob.aln \
 	lib/os/boot_mods/boot_sig.aln lib/os/boot_mods/boot_kdf.aln lib/os/boot_mods/boot_ctl.aln lib/os/boot_mods/boot_policy.aln lib/os/boot_mods/boot_policy_wire.aln \
-	lib/os/keystore_mods/keystore_be.aln lib/os/keystore.aln lib/os/keystore_mods/keystore_user.aln lib/os/pkg_install.aln lib/os/boot_mods/boot_ops_v2.aln
+	lib/os/keystore_mods/keystore_be.aln lib/os/keystore.aln lib/os/keystore_mods/keystore_user.aln lib/os/pkg_install.aln lib/os/boot_mods/boot_ops_v2.aln \
+	lib/algorithms_mods/base64.aln lib/algorithms_mods/base64_ct.aln
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -5390,6 +5392,7 @@ test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/acr tools/scripts/check-test-hygiene.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/tool_inputs_test.aln
 
 # Pure-Alien end-to-end verification of tools/repo-template/ (hook install, valid push, and all fail-closed checks).
 test-repo-template: build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
