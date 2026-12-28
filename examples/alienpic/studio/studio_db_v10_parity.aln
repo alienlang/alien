@@ -12,6 +12,8 @@
 ;;;      and canonical ADMF (.write-failed) binary wire bytes emitted for exact byte-for-byte
 ;;;      comparison against ext/db_mobile/web/admp_codec.mjs.
 
+(import studio_abi :only (abi-off abi-size))
+
 (extern-c c-shell-create-ops "adm_shell_create_with_ops"
           ((cfg c-ptr) (ops c-ptr) (out-shell c-ptr)) -> i32)
 (extern-c c-shell-destroy "adm_shell_destroy" ((shell c-ptr)) -> i32)
@@ -27,8 +29,11 @@
            (cb (c-fn ((uctx c-ptr) (s c-ptr) (q c-ptr) (g u64)) -> void))
            (uctx c-ptr)) -> i32)
 (extern-c c-crc32c "adm_crc32c" ((buf c-ptr) (n u64)) -> u32)
-(extern-c c-bind-worker-ops "studio_db_v10_bind_worker_ops" ((ops c-ptr)) -> void)
+;; The worker callbacks (studio_db_v10_worker.aln), and the end of their Alien library: detach this thread, then shut down.
+(extern-c c-bind-worker-ops "studio_db_v10_bind_worker_ops" ((ops c-ptr)) -> i32)
 (extern-c c-worker-count "studio_db_v10_worker_count" ((slot i64)) -> i64)
+(extern-c c-worker-lib-detach "studio_dbw_alien_lib_thread_detach" () -> i32)
+(extern-c c-worker-lib-shutdown "studio_dbw_alien_lib_shutdown" () -> i32)
 
 ;; Engine callback (main thread): increments init call counter in ffi-state and returns ADM_OK (0).
 (def- stub-lib-init () -> i64 !ffi
@@ -263,6 +268,9 @@
       ((not (fx= e-n 1)) (fail "foreign worker pthread did not enter last_error exactly once" e-n))
       ((not (fx= dw-n 1)) (fail "foreign worker pthread did not enter thread_detach exactly once" dw-n))
       ((not (fx= dm-n 2)) (fail "main thread did not enter thread_detach once on create and once on destroy" dm-n))
+      ((not (fx= (c-worker-lib-detach) 0)) (fail "main thread did not detach from the worker library" -1))
+      ;; Shutdown refuses while any thread is attached, so this also shows that the worker pthread left nothing behind.
+      ((not (fx= (c-worker-lib-shutdown) 0)) (fail "a thread is still attached to the worker library" -1))
       (t 0))))
 
 ;; CLI entrypoint: run native shell smoke, bridge hint contract, and CRC32C/ADMF wire fixture export.
@@ -273,19 +281,18 @@
       (let* ((root-dir (car args))
              (_st (ffi-state-set (vec 0 0)))
              (root-p (alloc-cstr root-dir))
-             (cfg (ffi-alloc-buf 32))
-             (ops (ffi-alloc-buf 48))
+             (cfg (ffi-alloc-buf (abi-size "AdmConfig")))
+             (ops (ffi-alloc-buf (abi-size "AdmEngineOps")))
              (sh-out (ffi-alloc-buf 8)))
-        (ffi-write-ptr cfg 0 root-p)
-        (ffi-write-ptr cfg 8 root-p)
-        (ffi-write-u64 cfg 16 8388608)
-        (ffi-write-i32 cfg 24 4)
-        (ffi-write-i32 cfg 28 0)
-        (ffi-write-ptr ops 0 (ffi-callback stub-lib-init () -> i32))
-        (ffi-write-ptr ops 16 (ffi-callback stub-lib-shutdown () -> i32))
-        (ffi-write-ptr ops 32 (ffi-callback stub-profile-level () -> i64))
-        (c-bind-worker-ops ops)
-        (let* ((rc-cr (c-shell-create-ops cfg ops sh-out))
+        (ffi-write-ptr cfg (abi-off "AdmConfig" "root_dir") root-p)
+        (ffi-write-ptr cfg (abi-off "AdmConfig" "container_dir") root-p)
+        (ffi-write-u64 cfg (abi-off "AdmConfig" "process_budget_bytes") 8388608)
+        (ffi-write-i32 cfg (abi-off "AdmConfig" "max_open_slots") 4)
+        (ffi-write-i32 cfg (abi-off "AdmConfig" "reserved") 0)
+        (ffi-write-ptr ops (abi-off "AdmEngineOps" "lib_init") (ffi-callback stub-lib-init () -> i32))
+        (ffi-write-ptr ops (abi-off "AdmEngineOps" "lib_shutdown") (ffi-callback stub-lib-shutdown () -> i32))
+        (ffi-write-ptr ops (abi-off "AdmEngineOps" "profile_level") (ffi-callback stub-profile-level () -> i64))
+        (let* ((rc-cr (if (fx= (c-bind-worker-ops ops) 0) (c-shell-create-ops cfg ops sh-out) -1))
                (shell (ffi-read-ptr sh-out 0))
                (init-n (at (ffi-state-get) 0))
                (final-rc
@@ -302,9 +309,12 @@
                             (let ((r3 (build-crc-and-admf)))
                               (if (not (fx= (car r3) 0))
                                 (destroy-and-return shell (car r3))
-                                (let* ((rc-d (c-shell-destroy shell))
+                                ;; The callback records its call when it returns, which must wait for the shutdown below.
+                                (let* ((early (c-worker-count 0))
+                                       (rc-d (c-shell-destroy shell))
                                        (sd-n (at (ffi-state-get) 1)))
                                   (cond
+                                    ((not (fx= early 0)) (fail "worker serve_loop returned before shutdown" early))
                                     ((not (fx= rc-d 0)) (fail "adm_shell_destroy" rc-d))
                                     ((not (fx= sd-n 1)) (fail "expected lib_shutdown called once" sd-n))
                                     (t
@@ -315,7 +325,7 @@
                                            (print (cat (cdr r3) "\nWORKER_OPS=serve:1,last_err:1,detach:1,ctx:1"))
                                            0))))))))))))))))
           (ffi-free-buf sh-out 8)
-          (ffi-free-buf ops 48)
-          (ffi-free-buf cfg 32)
+          (ffi-free-buf ops (abi-size "AdmEngineOps"))
+          (ffi-free-buf cfg (abi-size "AdmConfig"))
           (ffi-free-buf root-p (fx+ (len root-dir) 1))
           final-rc)))))

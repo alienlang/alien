@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/studio/studio_abi_check.aln -- Compares studio_abi.aln with the production C headers.
+;;;
+;;; clang parses the headers alone and prints the layout of every struct in them (-fdump-record-layouts-complete), once for
+;;; the host and once for AArch64, where adsp_fp_a64.h declares its state. No C is written or generated for this. A layout
+;;; block alone doesn't say which typedef an unnamed struct belongs to, so each row is resolved by name first: a filtered
+;;; -ast-dump gives the RecordDecl of that exact tag or typedef, the typedef has to point at that very record, and the
+;;; record's tag or source location then selects the one matching layout block. An unrelated struct that happens to keep
+;;; the old layout can't stand in for the named one. The AMPK kernel typedefs and the mock enum constants come from a full
+;;; -ast-dump, and the mock macros and the FPCR bits that adsp_a64_fp_enter clears are read from the preprocessor, where
+;;; the check parses every term of the mask and fails closed on anything it doesn't recognize.
+;;;
+;;; Usage: studio_abi_check.aln <clang>
+
+(import sh :as sh)
+(import str :as s)
+(import studio_abi :only (abi-rows ampk-fn-types fpcr-clear-mask mock-enum-constants mock-macro-constants))
+
+;; Run argv and return its stdout. A failure ends the check, so an empty dump can't pass.
+(def- output ((argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "FAIL [studio_abi_check]: " (string-join argv " ") "\n" (at r 2))))))
+
+;; Fail with msg unless ok.
+(def- need! ((ok bool) (msg str)) -> bool !io (if ok t (error (cat "FAIL [studio_abi_check]: " msg))))
+
+;; What clang prints for the headers hs in the given mode, with the given target and include flags.
+(def- clang-headers ((clang str) (mode (list str)) (flags (list str)) (hs (list str))) -> str (!io !exec)
+  (output (append (cons clang mode) (append flags (append (each-header hs) (list "-x" "c" "/dev/null"))))))
+(def- each-header ((hs (list str))) -> (list str)
+  (if (null hs) nil (cons "-include" (cons (car hs) (each-header (cdr hs))))))
+(def- layouts-mode () -> (list str) (list "-std=c11" "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete"))
+(def- ast-mode () -> (list str) (list "-std=c11" "-fsyntax-only" "-Xclang" "-ast-dump"))
+(def- macros-mode () -> (list str) (list "-std=c11" "-E" "-dM"))
+
+;; True when lines starts with the marker of an exact name and then a decl of the given kind. clang's filter matches
+;; substrings, so a dump of ampk_tier also holds ampk_tier_scalar, and only the exact marker counts here.
+(def- decl-at? ((lines (list str)) (name str) (kind str)) -> bool
+  (and (not (null (cdr lines))) (equal (car lines) (cat "Dumping " name ":")) (s/starts-with (cadr lines) kind)))
+(def- decl-rest ((lines (list str)) (name str) (kind str)) -> (list str)
+  (cond ((null lines) nil) ((decl-at? lines name kind) (cdr lines)) (t (decl-rest (cdr lines) name kind))))
+(def- decl-count ((lines (list str)) (name str) (kind str)) -> i64
+  (if (null lines) 0 (fx+ (if (decl-at? lines name kind) 1 0) (decl-count (cdr lines) name kind))))
+
+;; The clang node address of a decl or record line, which is how a typedef says which record it names.
+(def- decl-ptr ((line str)) -> str (nth 1 (s/split-ws line)))
+
+;; The source location a decl line starts with, as file:line:column.
+(def- decl-location ((name str) (line str)) -> str
+  (let* ((p (s/index-of line "<")) (q (s/index-of line ">"))
+         (inner (if (and (fx>= p 0) (fx> q p))
+                  (sub line (fx+ p 1) q)
+                  (error (cat "FAIL [studio_abi_check]: no location for " name ": " line))))
+         (c (s/index-of inner ",")))
+    (if (fx< c 0) inner (sub inner 0 c))))
+
+;; Lines after any elaborated type sugar. Clang 21 and Apple Clang print an ElaboratedType between a typedef and its
+;; RecordType, where newer Clang prints the RecordType alone, so only that sugar may stand in between.
+(def- without-elaborated ((lines (list str))) -> (list str)
+  (if (and (not (null lines)) (s/contains (car lines) "ElaboratedType")) (without-elaborated (cdr lines)) lines))
+
+;; The layout header of the struct that name names, either its tag or the location of its unnamed record. The dump has
+;; to hold one record for the name, an unnamed record has to come with a typedef, and a typedef has to name a struct of
+;; that name and point at that record, so an alias, a renamed struct or a second definition all fail here.
+(def- record-key ((clang str) (flags (list str)) (hs (list str)) (name str)) -> str (!io !exec)
+  (let* ((mode (append (ast-mode) (list "-Xclang" (cat "-ast-dump-filter=" name))))
+         (lines (s/split-lines (clang-headers clang mode flags hs)))
+         (rec (decl-rest lines name "RecordDecl "))
+         (td (decl-rest lines name "TypedefDecl ")))
+    (need! (fx= (decl-count lines name "RecordDecl ") 1) (cat name " doesn't name one struct"))
+    (need! (fx<= (decl-count lines name "TypedefDecl ") 1) (cat name " has more than one typedef"))
+    (let* ((line (car rec)) (unnamed (s/contains line " struct definition")))
+      (need! (or unnamed (s/contains line (cat " struct " name " definition")))
+             (cat name " is a struct with another tag: " line))
+      (need! (or (not unnamed) (not (null td))) (cat name " is unnamed and has no typedef"))
+      (if (null td)
+        nil
+        (progn
+          (need! (fx>= (len td) 3) (cat "the typedef of " name " names no record"))
+          (need! (s/contains (car td) (cat " " name " 'struct " name "'"))
+                 (cat "the typedef of " name " doesn't name it: " (car td)))
+          (let ((rt (cons (car td) (without-elaborated (cdr td)))))
+            (need! (fx>= (len rt) 3) (cat "the typedef of " name " names no record"))
+            (need! (and (s/contains (nth 1 rt) "RecordType") (s/contains (nth 2 rt) "-Record ")
+                        (equal (decl-ptr (nth 2 rt)) (decl-ptr line)))
+                   (cat "the typedef of " name " points at another record")))))
+      (if unnamed (cat "struct (unnamed at " (decl-location name line) ")") (cat "struct " name)))))
+
+;; Blocks whose top line is the given layout header.
+(def- blocks-with ((blocks (list str)) (header str)) -> (list str)
+  (cond ((null blocks) nil)
+        ((s/contains (car blocks) header) (cons (car blocks) (blocks-with (cdr blocks) header)))
+        (t (blocks-with (cdr blocks) header))))
+
+;; The one layout block of dump that belongs to the struct name names.
+(def- layout-block ((clang str) (flags (list str)) (hs (list str)) (dump str) (name str)) -> str (!io !exec)
+  (let* ((key (record-key clang flags hs name))
+         (found (blocks-with (s/split-str dump "*** Dumping AST Record Layout") (cat "\n         0 | " key "\n"))))
+    (need! (fx= (len found) 1) (cat name " has " (str (len found)) " layout blocks for " key))
+    (car found)))
+
+;; Each row with the layout block of its own struct.
+(def- resolved ((clang str) (flags (list str)) (hs (list str)) (dump str) (rows (list (list str))))
+    -> (list (pair (list str) str)) (!io !exec)
+  (if (null rows)
+    nil
+    (cons (cons (car rows) (layout-block clang flags hs dump (car (car rows))))
+          (resolved clang flags hs dump (cdr rows)))))
+
+;; The rows of one target. adsp_a64_fp_state exists only on AArch64, and every other row is a host row.
+(def- rows-for ((rows (list (list str))) (a64 bool)) -> (list (list str))
+  (cond ((null rows) nil)
+        ((equal (equal (car (car rows)) "adsp_a64_fp_state") a64) (cons (car rows) (rows-for (cdr rows) a64)))
+        (t (rows-for (cdr rows) a64))))
+
+;; The line that clang prints for a member text "offset C-type member".
+(def- member-line ((m str)) -> str
+  (let ((e (s/index-of m " "))) (cat (s/pad-left (sub m 0 e) 10 " ") " |   " (sub m (fx+ e 1) (len m)) "\n")))
+
+;; True when the row's own block has its size and all its members.
+(def- row-matches? ((row (list str)) (block str)) -> bool
+  (has-all? block (cons (cat "[sizeof=" (nth 1 row) ",") (map-line (cddr row)))))
+(def- map-line ((ms (list str))) -> (list str) (if (null ms) nil (cons (member-line (car ms)) (map-line (cdr ms)))))
+(def- has-all? ((block str) (lines (list str))) -> bool
+  (cond ((null lines) t) ((s/contains block (car lines)) (has-all? block (cdr lines))) (t nil)))
+
+;; Names of the rows that their own block doesn't match.
+(def- missing ((pairs (list (pair (list str) str)))) -> (list str)
+  (cond ((null pairs) nil)
+        ((row-matches? (car (car pairs)) (cdr (car pairs))) (missing (cdr pairs)))
+        (t (cons (car (car (car pairs))) (missing (cdr pairs))))))
+
+;; Faulty copies of a row: another size, and for each member another offset, type or name.
+(def- faulty-rows ((name str) (size str) (before (list str)) (ms (list str))) -> (list (list str))
+  (if (null ms)
+    (list (cons name (cons (cat size "0") (reverse before))))
+    (let* ((m (car ms)) (e (s/index-of m " ")) (n (s/last-index-of m " "))
+           (with (lambda ((bad str)) -> (list str) (cons name (cons size (append (reverse before) (cons bad (cdr ms))))))))
+      (cons (with (cat (str (fx+ (s/parse-uint (sub m 0 e)) 4)) (sub m e (len m))))
+            (cons (with (cat (sub m 0 n) " *" (sub m n (len m))))
+                  (cons (with (cat m "_x")) (faulty-rows name size (cons m before) (cdr ms))))))))
+(def- pair-rows ((rows (list (list str))) (block str)) -> (list (pair (list str) str))
+  (if (null rows) nil (cons (cons (car rows) block) (pair-rows (cdr rows) block))))
+(def- all-faulty ((pairs (list (pair (list str) str)))) -> (list (pair (list str) str))
+  (if (null pairs)
+    nil
+    (let ((row (car (car pairs))))
+      (append (pair-rows (faulty-rows (nth 0 row) (nth 1 row) nil (cddr row)) (cdr (car pairs)))
+              (all-faulty (cdr pairs))))))
+
+;; TypedefDecl lines of an exact typedef. An alias of it, like ampk_quant_a8_256_fn, quotes the name instead of
+;; declaring it, so it doesn't count.
+(def- typedef-lines ((lines (list str)) (name str)) -> (list str)
+  (cond ((null lines) nil)
+        ((and (s/contains (car lines) "TypedefDecl ") (s/contains (car lines) (cat " " name " '")))
+         (cons (car lines) (typedef-lines (cdr lines) name)))
+        (t (typedef-lines (cdr lines) name))))
+
+;; Check that each typedef's own line ends with its name and canonical type, which pins the return type and every
+;; parameter type of the function pointer.
+(def- check-typedefs ((rows (list (list str))) (lines (list str))) -> bool !io
+  (if (null rows)
+    t
+    (let* ((name (nth 0 (car rows))) (found (typedef-lines lines name)))
+      (need! (fx= (len found) 1) (cat name " doesn't have one TypedefDecl"))
+      (need! (s/ends-with (car found) (cat " " name " '" (nth 1 (car rows)) "'"))
+             (cat name " has another type: " (car found)))
+      (check-typedefs (cdr rows) lines))))
+
+;; True when a line declares the exact enum constant.
+(def- enum-at? ((line str) (name str)) -> bool
+  (and (s/contains line "EnumConstantDecl ") (s/ends-with line (cat " " name " 'int'"))))
+(def- enum-rest ((lines (list str)) (name str)) -> (list str)
+  (cond ((null lines) nil) ((enum-at? (car lines) name) lines) (t (enum-rest (cdr lines) name))))
+(def- enum-count ((lines (list str)) (name str)) -> i64
+  (if (null lines) 0 (fx+ (if (enum-at? (car lines) name) 1 0) (enum-count (cdr lines) name))))
+
+;; Check each enum constant against the value clang computed for it. An implicit value, which clang prints no
+;; ConstantExpr for, fails rather than passing unchecked.
+(def- check-enums ((rows (list (list str))) (lines (list str))) -> bool !io
+  (if (null rows)
+    t
+    (let* ((name (nth 0 (car rows))) (rest (enum-rest lines name)))
+      (need! (fx= (enum-count lines name) 1) (cat name " isn't one enum constant"))
+      (need! (fx>= (len rest) 3) (cat name " has no printed value"))
+      (need! (s/ends-with (nth 2 rest) (cat "value: Int " (nth 1 (car rows))))
+             (cat name " isn't " (nth 1 (car rows)) ": " (nth 2 rest)))
+      (check-enums (cdr rows) lines))))
+
+;; The body of macro name in preprocessor output, after its "#define <name> " prefix.
+(def- definition-body ((name str) (lines (list str))) -> str
+  (let ((prefix (cat "#define " name " ")))
+    (cond ((null lines) (error (cat "FAIL [studio_abi_check]: no macro " name)))
+          ((s/starts-with (car lines) prefix) (sub (car lines) (len prefix) (len (car lines))))
+          (t (definition-body name (cdr lines))))))
+
+;; A decimal integer in full. Empty text, a leading zero that C would read as octal, a sign, a suffix or any other
+;; character is an error, and so is a value too wide to hold, so nothing is ever partly read.
+(def- digits-value ((text str) (what str)) -> i64
+  (if (or (fx= (len text) 0) (fx> (len text) 15) (and (fx> (len text) 1) (fx= (byte text 0) 48)))
+    (error (cat "FAIL [studio_abi_check]: " what " isn't a decimal integer: " text))
+    (digits-from text 0 0 what)))
+(def- digits-from ((text str) (i i64) (acc i64) (what str)) -> i64
+  (cond ((fx= i (len text)) acc)
+        ((and (fx>= (byte text i) 48) (fx<= (byte text i) 57))
+         (digits-from text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48)) what))
+        (t (error (cat "FAIL [studio_abi_check]: " what " isn't a decimal integer: " text)))))
+
+;; True when the "(" at the start of text closes only at its end.
+(def- outer-from? ((text str) (i i64) (depth i64)) -> bool
+  (let ((d (fx+ depth (cond ((fx= (byte text i) 40) 1) ((fx= (byte text i) 41) -1) (t 0)))))
+    (cond ((fx= i (fx- (len text) 1)) (fx= d 0)) ((fx<= d 0) nil) (t (outer-from? text (fx+ i 1) d)))))
+(def- strip-outer ((text str)) -> str
+  (let ((t (s/trim text)))
+    (if (and (fx>= (len t) 2) (fx= (byte t 0) 40) (fx= (byte t (fx- (len t) 1)) 41) (outer-from? t 0 0))
+      (strip-outer (sub t 1 (fx- (len t) 1)))
+      t)))
+
+;; A macro integer in full: decimal digits with an optional U, or a negative decimal. Anything else is an error.
+(def- macro-int ((text str) (what str)) -> i64
+  (cond ((s/starts-with text "-") (fx- 0 (digits-value (sub text 1 (len text)) what)))
+        ((s/ends-with text "U") (digits-value (sub text 0 (fx- (len text) 1)) what))
+        (t (digits-value text what))))
+(def- check-macros ((rows (list (list str))) (lines (list str))) -> bool !io
+  (if (null rows)
+    t
+    (let* ((name (nth 0 (car rows))) (body (strip-outer (definition-body name lines))))
+      (need! (fx= (macro-int body name) (macro-int (nth 1 (car rows)) name))
+             (cat name " isn't " (nth 1 (car rows)) ": " body))
+      (check-macros (cdr rows) lines))))
+
+;; The value of "<digits>ull", which is the only suffix the mask grammar knows.
+(def- ull-value ((text str)) -> i64
+  (if (s/ends-with text "ull")
+    (digits-value (sub text 0 (fx- (len text) 3)) "ADSP_A64_FPCR_CLEAR_MASK")
+    (error (cat "FAIL [studio_abi_check]: ADSP_A64_FPCR_CLEAR_MASK has an unknown term: " text))))
+
+;; One term of the mask, read in full: "(<digits>ull << <digits>)" or a plain decimal literal with an optional ull.
+;; A suffix like 1u, an extra operator, a nested expression or trailing characters all end in an error, and a shift
+;; that wouldn't fit an i64 is one too, so a term the check doesn't understand can't slip past it.
+(def- mask-term ((text str)) -> i64
+  (let ((term (s/trim text))
+        (what "ADSP_A64_FPCR_CLEAR_MASK"))
+    (cond
+      ((s/starts-with term "(")
+       (if (not (s/ends-with term ")"))
+         (error (cat "FAIL [studio_abi_check]: " what " has an unknown term: " term))
+         (let ((parts (s/split-str (sub term 1 (fx- (len term) 1)) "<<")))
+           (if (not (fx= (len parts) 2))
+             (error (cat "FAIL [studio_abi_check]: " what " has an unknown term: " term))
+             (let* ((k (ull-value (s/trim (nth 0 parts)))) (n (digits-value (s/trim (nth 1 parts)) what)))
+               (if (or (fx> n 59) (fx> k (fxshl 1 (fx- 59 n))))
+                 (error (cat "FAIL [studio_abi_check]: " what " shifts too far: " term))
+                 (fxshl k n)))))))
+      ((s/ends-with term "ull") (ull-value term))
+      (t (digits-value term what)))))
+(def- or-terms ((terms (list str)) (acc i64)) -> i64
+  (if (null terms) acc (or-terms (cdr terms) (fxor acc (mask-term (car terms))))))
+
+;; The mask itself: the macro body without its balanced outer parentheses, split on "|", with every term read above.
+;; A mask of more than one term has to carry those parentheses, since ~ADSP_A64_FPCR_CLEAR_MASK would otherwise
+;; complement only its first term. strip-outer changes the body exactly when balanced outer parentheses enclose it.
+(def- fpcr-mask ((lines (list str))) -> i64 !io
+  (let* ((body (s/trim (definition-body "ADSP_A64_FPCR_CLEAR_MASK" lines)))
+         (inner (strip-outer body))
+         (terms (s/split-str inner "|")))
+    (need! (or (fx<= (len terms) 1) (not (equal inner body)))
+           "ADSP_A64_FPCR_CLEAR_MASK has more than one term and no outer parentheses")
+    (or-terms terms 0)))
+
+;; Check every struct by name, that no faulty row passes against its own struct, the AMPK typedefs, the mock constants
+;; and the FPCR clear mask.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (need! (fx= (len args) 1) "usage: studio_abi_check.aln <clang>")
+    (let* ((clang (car args))
+           (a64 (list "--target=aarch64-linux-gnu" "-ffreestanding" "-Iext/audio_rt"))
+           (host (list "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/db_mobile/core"))
+           (touch (list "-Iext/touch/core" "-Iext/touch/ios"))
+           (host-hs (list "AMUIKitMockRuntime.h" "ampk_kernels.h" "ampk_validate.h" "adm_core.h"))
+           (rows (abi-rows))
+           (pairs (append (resolved clang host host-hs (clang-headers clang (layouts-mode) host host-hs) (rows-for rows nil))
+                          (resolved clang a64 (list "adsp_fp_a64.h")
+                                    (clang-headers clang (layouts-mode) a64 (list "adsp_fp_a64.h")) (rows-for rows t))))
+           (bad (missing pairs))
+           (faults (all-faulty pairs))
+           (kernels (s/split-lines (clang-headers clang (ast-mode) (list "-Iext/ml_mobile/include") (list "ampk_kernels.h"))))
+           (mock-ast (s/split-lines (clang-headers clang (ast-mode) touch (list "AMUIKitMockRuntime.h"))))
+           (mock-macros (s/split-lines (clang-headers clang (macros-mode) touch (list "AMUIKitMockRuntime.h"))))
+           (mask (fpcr-mask (s/split-lines (clang-headers clang (macros-mode) a64 (list "adsp_fp_a64.h"))))))
+      (need! (null bad) (cat "layout differs from the C headers: " (string-join bad " ")))
+      (need! (fx= (len (missing faults)) (len faults)) "a faulty row passed")
+      (check-typedefs (ampk-fn-types) kernels)
+      (check-enums (mock-enum-constants) mock-ast)
+      (check-macros (mock-macro-constants) mock-macros)
+      (need! (fx= mask (fpcr-clear-mask)) (cat "ADSP_A64_FPCR_CLEAR_MASK is " (str mask)))
+      (print (cat "[PASS] studio_abi: " (str (len rows)) " structs by exact tag or typedef match the C headers, "
+                  (str (len faults)) " faulty rows rejected, " (str (len (ampk-fn-types)))
+                  " AMPK function pointer typedefs, "
+                  (str (fx+ (len (mock-enum-constants)) (len (mock-macro-constants))))
+                  " mock constants, FPCR clear mask " (str mask)))
+      0)))

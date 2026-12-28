@@ -2,9 +2,11 @@
 ;;; examples/alienpic/studio/studio_a64_fp_emit.aln -- Pure-Alien EM_AARCH64 ELF64 ET_REL emitter
 ;;; providing the minimal freestanding Linux AArch64 _start trampoline (with envp=x2=NULL per AAPCS64),
 ;;; pthread stack-query stubs, and single-precision FMUL probe for studio_a64_dsp_oracle.aln.
-;;; Hardware FPCR/FPSR accessors and adsp_a64_fp_enter/leave are linked directly from production
-;;; ext/audio_rt/adsp_fp_a64.h via studio_ml_abi_emit.aln --a64-fp.
+;;; Hardware FPCR/FPSR accessors and adsp_a64_fp_enter/leave come from production ext/audio_rt/adsp_fp_a64.h, which
+;;; studio_runner.aln compiles as it is. adsp_a64_fp_enter returns its 24-byte state through the address in x8, which an
+;;; Alien C call can't set, so studio_a64_fp_enter moves its pointer argument there and jumps on.
 
+(import audio_rt.a64_enc :as a)
 (import audio_rt.obj_common :as oc)
 
 ;; Append a list of 32-bit AArch64 instruction words (little-endian) to !strbuf.
@@ -48,30 +50,26 @@
       al)
     es))
 
-;; Compute NUL-terminated string-table offsets for a list of symbol names starting at off.
-(def- sym-offsets ((names (list str)) (off i64)) -> (list i64)
-  (if (null names)
-    nil
-    (cons off (sym-offsets (cdr names) (fx+ off (fx+ (len (car names)) 1))))))
+;; Global symbols after the null symbol: name, st_info (18 function, 16 undefined), section index, .text offset, size.
+(struct ElfSym (name str) (info i64) (shndx i64) (val i64) (size i64))
+(def- syms () -> (list ElfSym)
+  (list (make-ElfSym "_start" 18 1 0 24) (make-ElfSym "main" 16 0 0 0) (make-ElfSym "pthread_self" 18 1 32 8)
+        (make-ElfSym "pthread_getattr_np" 18 1 24 8) (make-ElfSym "pthread_attr_getstack" 18 1 24 8)
+        (make-ElfSym "pthread_attr_destroy" 18 1 32 8) (make-ElfSym "studio_a64_fmul_u32" 18 1 40 20)
+        (make-ElfSym "studio_a64_fp_enter" 18 1 60 8) (make-ElfSym "adsp_a64_fp_enter" 16 0 0 0)))
 
-;; Emit the 7 global ELF64 symbols matching the assembled .text offsets.
-(def- build-symtab ((offs (list i64))) -> str
-  (strbuf-to-str
-    (push-sym!
-      (push-sym!
-        (push-sym!
-          (push-sym!
-            (push-sym!
-              (push-sym!
-                (push-sym!
-                  (push-sym! (strbuf-new 224) 0 0 0 0 0)
-                  (nth 0 offs) 18 1 0 24)
-                (nth 1 offs) 16 0 0 0)
-              (nth 2 offs) 18 1 32 8)
-            (nth 3 offs) 18 1 24 8)
-          (nth 4 offs) 18 1 24 8)
-        (nth 5 offs) 18 1 32 8)
-      (nth 6 offs) 18 1 40 20)))
+;; Append the symbol table entries of ss, whose names start at offset off of the string table, and append those names.
+(def- push-syms! ((sb !strbuf) (ss (list ElfSym)) (off i64)) -> !strbuf
+  (if (null ss)
+    sb
+    (let ((y (car ss)))
+      (push-syms! (push-sym! sb off (ElfSym-info y) (ElfSym-shndx y) (ElfSym-val y) (ElfSym-size y))
+                  (cdr ss) (fx+ off (fx+ (len (ElfSym-name y)) 1))))))
+(def- sym-names ((ss (list ElfSym))) -> (list str) (if (null ss) nil (cons (ElfSym-name (car ss)) (sym-names (cdr ss)))))
+
+;; Append a relocation of type rtype at .text offset off against symbol number sym.
+(def- push-rela! ((sb !strbuf) (off i64) (sym i64) (rtype i64)) -> !strbuf
+  (oc/push-u64! (oc/push-u64! (oc/push-u64! sb off) (fxor (fxshl sym 32) rtype)) 0))
 
 ;; Emit the 64-byte ELF64 ET_REL EM_AARCH64 file header pointing to shoff.
 (def- build-ehdr ((shoff i64)) -> str
@@ -126,31 +124,25 @@
 
 ;; Assemble the complete freestanding AArch64 ELF64 ET_REL boot/fmul helper object bytes.
 (def- build-a64-fp-obj () -> str
-  ;; .text instruction layout (60 B total):
+  ;; .text instruction layout (68 B total):
   ;;   0: _start (24B): ldr x0,[sp]; add x1,sp,#8; mov x2,#0; bl main; mov x8,#94; svc #0
   ;;  24: stub_neg1 (8B): mov w0,#-1; ret
   ;;  32: stub_zero (8B): mov w0,#0; ret
   ;;  40: studio_a64_fmul_u32 (20B): fmov s0,w0; fmov s1,w1; fmul s0,s0,s1; fmov w0,s0; ret
+  ;;  60: studio_a64_fp_enter (8B): mov x8,x0; b adsp_a64_fp_enter
   (let* ((text-ws (list 4181722080 2432705505 3531603970 2483027968 3531606984 3556769793
                         310378496 3596551104
                         1384120320 3596551104
-                        505872384 505872417 505481216 505806848 3596551104))
+                        505872384 505872417 505481216 505806848 3596551104
+                        (a/enc-orr-reg 1 8 (a/REG-ZR) 0) (a/enc-b 0)))
          (text (strbuf-to-str (push-words! (strbuf-new 80) text-ws)))
          (tlen (len text))
          (z (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
          (shstr (cat z ".text" z ".rela.text" z ".symtab" z ".strtab" z ".shstrtab" z ".note.GNU-stack" z))
-         (syms (list "_start" "main" "pthread_self" "pthread_getattr_np"
-                     "pthread_attr_getstack" "pthread_attr_destroy"
-                     "studio_a64_fmul_u32"))
-         (strtab (cat z (string-join syms z) z))
-         (symtab (build-symtab (sym-offsets syms 1)))
-         ;; R_AARCH64_CALL26 (283) at .text+12 targeting sym index 2 ("main").
-         (rela (strbuf-to-str
-                 (oc/push-u64!
-                   (oc/push-u64!
-                     (oc/push-u64! (strbuf-new 32) 12)
-                     (fxor (fxshl 2 32) 283))
-                   0)))
+         (strtab (cat z (string-join (sym-names (syms)) z) z))
+         (symtab (strbuf-to-str (push-syms! (push-sym! (strbuf-new 256) 0 0 0 0 0) (syms) 1)))
+         ;; R_AARCH64_CALL26 (283) to "main", and R_AARCH64_JUMP26 (282) to "adsp_a64_fp_enter".
+         (rela (strbuf-to-str (push-rela! (push-rela! (strbuf-new 48) 12 2 283) 64 9 282)))
          (off-text 64)
          (off-rela (fx+ off-text tlen))
          (off-sym (fx+ off-rela (len rela)))

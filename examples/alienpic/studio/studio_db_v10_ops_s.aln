@@ -1,38 +1,43 @@
-;;; examples/alienpic/studio/studio_db_v10_ops_s.aln -- Freestanding Typed Alien-S zero-GC
-;;; foreign-pthread worker callbacks for studio_db_v10_parity.aln.
-;;; Compiled via `build/alien --alien-s --hidden --out-obj` with zero GC, zero libc, and zero
-;;; thread-affinity traps so ext/db_mobile/core/adm_core.c's worker pthread safely records
-;;; checked 64-bit atomic entry counts (slot 0=worker serve_loop, 1=worker last_error,
-;;; 2=worker thread_detach, 3=worker non-NULL ctx, 4=main thread_detach).
+;;; examples/alienpic/studio/studio_db_v10_ops_s.aln -- Lock-free call record of the AlienDB engine callbacks in
+;;; studio_db_v10_worker.aln, as Typed Alien-S. Alien heaps are private to a thread, so the counts that AlienDB's worker
+;;; pthread leaves for the main thread live here. A callback passes the pthread it runs on, and a thread other than the one
+;;; that began the record is the worker.
 
-;; Atomically increment slot 0 (worker serve_loop) and slot 3 (non-NULL ctx observed) when on foreign thread.
-(def studio_db_ops_on_serve ((counters (slice u8 mut)) (ctx_nonnull i64) (is_foreign i64)) -> i64
-  (if (< (len counters) 40) (return -1))
-  (if (!= is_foreign 0)
-    (let ((_s i64 (atomic-xadd-u64! counters 0 1)))
-      (if (!= ctx_nonnull 0)
-        (let ((_c i64 (atomic-xadd-u64! counters 24 1)))
-          (return 0)))))
+;; Counts, one u64 each: 0 worker serve_loop, 1 worker last_error, 2 worker thread_detach, 3 worker serve_loop with a
+;; context, 4 main thread_detach. Then, at byte 40, the main thread.
+(static-buf db_ops_words 48 :align 8)
+
+;; Clear the counts and make self the main thread. No worker may be running.
+(def studio_db_ops_begin ((self u64)) -> i64
+  (slice-memset! db_ops_words 0 0 40)
+  (atomic-store-rel-u64! db_ops_words 40 self)
   (return 0))
 
-;; Atomically increment slot 1 when last_error executes on the foreign worker pthread.
-(def studio_db_ops_on_last_error ((counters (slice u8 mut)) (is_foreign i64)) -> i64
-  (if (< (len counters) 40) (return -1))
-  (if (!= is_foreign 0)
-    (let ((_e i64 (atomic-xadd-u64! counters 8 1)))
-      (return 0)))
-  (return 0))
+;; Add 1 to count slot.
+(def- db_ops_count ((slot i64)) -> i64
+  (let ((_old i64 (atomic-xadd-u64! db_ops_words (shl slot 3) 1)))
+    (return 0)))
 
-;; Atomically increment slot 2 (foreign worker thread_detach) or slot 4 (main thread_detach).
-(def studio_db_ops_on_detach ((counters (slice u8 mut)) (is_foreign i64)) -> i64
-  (if (< (len counters) 40) (return -1))
-  (if (!= is_foreign 0)
-    (let ((_dw i64 (atomic-xadd-u64! counters 16 1)))
-      (return 0))
-    (let ((_dm i64 (atomic-xadd-u64! counters 32 1)))
-      (return 0))))
+;; 1 when self isn't the main thread.
+(def- db_ops_worker ((self u64)) -> i64
+  (return (if (= (atomic-load-acq-u64 db_ops_words 40) self) 0 1)))
 
-;; Acquire-load 64-bit counter slot (0..4).
-(def studio_db_ops_read_counter ((counters (slice u8)) (slot i64)) -> i64
-  (if (or (< (len counters) 40) (< slot 0) (>= slot 5)) (return -1))
-  (return (atomic-load-acq-u64 counters (shl slot 3))))
+;; Record serve_loop, and whether it got a context.
+(def studio_db_ops_on_serve ((has_ctx i64) (self u64)) -> i64
+  (if (= (call-leaf db_ops_worker self) 0) (return 0))
+  (if (!= has_ctx 0) (call-leaf db_ops_count 3))
+  (return (call-leaf db_ops_count 0)))
+
+;; Record last_error.
+(def studio_db_ops_on_last_error ((self u64)) -> i64
+  (if (= (call-leaf db_ops_worker self) 0) (return 0))
+  (return (call-leaf db_ops_count 1)))
+
+;; Record thread_detach, for the worker or for the main thread.
+(def studio_db_ops_on_detach ((self u64)) -> i64
+  (return (call-leaf db_ops_count (if (= (call-leaf db_ops_worker self) 0) 4 2))))
+
+;; Count number slot, or -1 for another slot.
+(def studio_db_ops_read_counter ((slot i64)) -> i64
+  (if (or (< slot 0) (>= slot 5)) (return -1))
+  (return (atomic-load-acq-u64 db_ops_words (shl slot 3))))
