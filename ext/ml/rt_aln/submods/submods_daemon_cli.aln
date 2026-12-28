@@ -1,0 +1,579 @@
+;;; ext/ml/rt_aln/submods/submods_daemon_cli.aln -- Daemon CLI, framing, and lifecycle traits.
+;;;
+;;; Phase-3A compatibility boundary: daemon-parse-cli and daemon-exact-policy match the C
+;;; daemon in ext/ml/alien_ml_rt.c, whose main accepts only --serve, --backend, and
+;;; --device, creates an owned AF_UNIX session socket, enters SHM only through SHM_ENTER,
+;;; and lets only SHUTDOWN through a poisoned session. The separately named standalone
+;;; parser adds explicit stdio, Unix, and SHM selection, --help/--version, and the QUIT
+;;; alias. Keeping those extensions out of the exact parser is deliberate, because accepting
+;;; them there would change arguments the C daemon rejects with exit code 1. There is no TCP
+;;; transport: like the C daemon, access control is the mode of a local socket or ring, and
+;;; the V1 protocol has no login that could protect a network port.
+;;; This module stores no closures and has no effects; adapters implement the two
+;;; effect-polymorphic traits, while counters, sizes, request ids, and handles stay int.
+
+(module submods_daemon_cli
+  (import result :as res)
+  (export DaemonEnv make-daemonenv daemonenv-p daemonenv-device-id daemonenv-deterministic
+    daemonenv-tf32 daemonenv-cu-pool-max-mb daemonenv-tmpdir daemonenv-rt-transport
+    daemonenv-rt-path daemon-empty-env
+    DaemonCfg make-daemoncfg daemoncfg-p daemoncfg-backend daemoncfg-backend-id
+    daemoncfg-device-id daemoncfg-device-set daemoncfg-deterministic daemoncfg-tf32
+    daemoncfg-pool-cap-bytes daemoncfg-pool-env-warning daemoncfg-serve-seen daemoncfg-tmpdir
+    DaemonCliErr make-daemonclierr daemonclierr-p daemonclierr-message
+    daemonclierr-exit-code daemonclierr-arg-index
+    TransportSpec make-transportspec transportspec-p transportspec-kind transportspec-path
+    transportspec-owned transportspec-shm-cap transportspec-with-kind daemon-transport-ok
+    DaemonStandalone make-daemonstandalone daemonstandalone-p daemonstandalone-action
+    daemonstandalone-config daemonstandalone-transport
+    DaemonPolicy make-daemonpolicy daemonpolicy-p daemonpolicy-max-line daemonpolicy-allow-quit
+    daemonpolicy-sun-path-cap daemonpolicy-drop-non-v1 daemonpolicy-with-max-line
+    DaemonFlags make-daemonflags daemonflags-p daemonflags-poisoned daemonflags-capturing
+    daemonflags-inproc daemonflags-shm-active daemonflags-shm-owned
+    daemonflags-shm-cap
+    DaemonRequest make-daemonrequest daemonrequest-p daemonrequest-req-id daemonrequest-verb
+    daemonrequest-rest daemonrequest-line daemonrequest-hybrid-keep daemonrequest-shm
+    daemonrequest-append-out
+    DaemonReply make-daemonreply daemonreply-p daemonreply-kind daemonreply-payload
+    daemonreply-code daemonreply-message daemonreply-op-idx daemonreply-running daemonreply-raw
+    DaemonSession make-daemonsession daemonsession-p daemonsession-session-dir
+    daemonsession-sock-path daemonsession-dir-fd daemonsession-lock-fd
+    daemonsession-actual-backend daemonsession-shm-path daemonsession-shm-cap
+    daemonsession-shm-owned daemonsession-with-sock-path
+    DaemonStart make-daemonstart daemonstart-p daemonstart-ok daemonstart-exit-code
+    daemonstart-stdout-text daemonstart-stderr-text daemonstart-session daemonstart-stage
+    DaemonEndpoint make-daemonendpoint daemonendpoint-p daemonendpoint-kind daemonendpoint-path
+    daemonendpoint-owned daemonendpoint-session-dir daemonendpoint-dir-fd daemonendpoint-lock-fd
+    daemonendpoint-shm-path daemonendpoint-shm-cap daemonendpoint-shm-owned
+    DaemonIo make-daemonio daemonio-p daemonio-status daemonio-fd daemonio-data daemonio-n
+    daemonio-error
+    DaemonOpen make-daemonopen daemonopen-p daemonopen-ok daemonopen-listener-fd
+    daemonopen-client-fd daemonopen-endpoint daemonopen-error daemonopen-stage
+    DaemonOutcome make-daemonoutcome daemonoutcome-p daemonoutcome-exit-code
+    daemonoutcome-clients daemonoutcome-requests daemonoutcome-errors daemonoutcome-bytes-in
+    daemonoutcome-bytes-out daemonoutcome-shutdown daemonoutcome-with-exit-code
+    daemonoutcome-with-clients daemonoutcome-with-requests daemonoutcome-with-errors
+    daemonoutcome-with-bytes-in daemonoutcome-with-bytes-out daemonoutcome-with-shutdown
+    DaemonHeader make-daemonheader daemonheader-p daemonheader-ok daemonheader-v1
+    daemonheader-req-ok daemonheader-req-id daemonheader-verb daemonheader-rest
+    daemonheader-hybrid-keep daemonheader-shm daemonheader-shutdown daemonheader-download
+    DaemonFrame make-daemonframe daemonframe-p daemonframe-kind daemonframe-line
+    DaemonFrameSt make-daemonframest daemonframest-p daemonframest-blocks daemonframest-tail
+    daemonframest-tail-used daemonframest-used daemonframest-pend-nul daemonframest-pend-cr
+    daemon-frame-block-bytes
+    DaemonTransport dt-arm-parent-death dt-install-signals dt-stop-requested dt-emit dt-open
+    dt-accept dt-recv dt-send dt-close dt-enter-shm dt-exit-shm dt-close-shm dt-unlink-session
+    dt-unlink-path dt-rmdir-session
+    DaemonRuntime dr-init-state dr-open-backend dr-create-session dr-shutdown-backend dr-flags
+    dr-hybrid-note dr-pool-reclaim dr-bulk-guard dr-dispatch dr-shm-binary dr-error-cleanup
+    dr-client-departed dr-cleanup-globals dr-release-session
+    daemon-max-line-bytes daemon-max-blob-read-bytes daemon-max-tensor-blob-bytes
+    daemon-max-blobs daemon-max-verb-bytes daemon-listen-backlog daemon-socket-mode
+    daemon-session-dir-mode daemon-shm-default-cap daemon-exact-policy daemon-standalone-policy
+    daemon-exact-transport daemon-parse-cli daemon-parse-standalone-cli daemon-help-text
+    daemon-version-text daemon-parse-bounded-u64 daemon-session-base daemon-sock-path-ok
+    daemon-ready-line daemon-backend-failure daemon-empty-session daemon-empty-endpoint
+    daemon-ok-reply daemon-err-reply daemon-verb-ok daemon-handle-shape-ok daemon-blob-read-ok
+    daemon-tensor-blob-ok daemon-blob-table-ok daemon-parse-header daemon-clean-wire
+    daemon-fmt-ok daemon-fmt-err daemon-capture-note daemon-frame-new daemon-frame-feed
+    daemon-shm-text daemon-fd-present daemon-int)
+
+  ;; Converts a small local index to the exact integer used at public boundaries.
+  (def daemon-int ((n i64)) -> int n)
+  ;; The C receive buffer cap includes the LF, so a complete line has at most one fewer byte.
+  (def daemon-max-line-bytes () -> int 16777216)
+  ;; Regular session blobs are refused above the C read cap before allocation.
+  (def daemon-max-blob-read-bytes () -> int 268435456)
+  ;; Tensor blobs use the wider C cap and still need full-width arithmetic.
+  (def daemon-max-tensor-blob-bytes () -> int 4294967296)
+  ;; The session blob table has this many slots in the C runtime.
+  (def daemon-max-blobs () -> int 2048)
+  ;; A verb token longer than this can't buy dispatcher work by growing without bound.
+  (def daemon-max-verb-bytes () -> i64 64)
+  ;; listen uses this backlog after bind and chmod succeed.
+  (def daemon-listen-backlog () -> i64 4)
+  ;; Mode 0600 keeps the session socket private to its owner.
+  (def daemon-socket-mode () -> i64 384)
+  ;; Mode 0700 keeps session files out of reach of other local users.
+  (def daemon-session-dir-mode () -> i64 448)
+  ;; Each SHM request and response region defaults to four mebibytes.
+  (def daemon-shm-default-cap () -> int 4194304)
+
+  ;; Environment values are captured once by the entry adapter; nil means unset, unlike an empty value.
+  (struct DaemonEnv (device-id (? str)) (deterministic (? str)) (tf32 (? str))
+    (cu-pool-max-mb (? str)) (tmpdir (? str)) (rt-transport (? str)) (rt-path (? str)))
+  ;; An entirely unset environment is useful for exact parsers and deterministic adapters.
+  (def daemon-empty-env () -> DaemonEnv (make-daemonenv nil nil nil nil nil nil nil))
+  ;; Final backend and device settings after CLI and applicable environment fallback.
+  (struct DaemonCfg (backend str) (backend-id i64) (device-id int) (device-set bool)
+    (deterministic bool) (tf32 bool) (pool-cap-bytes int) (pool-env-warning (? str)) (serve-seen bool)
+    (tmpdir (? str)))
+  ;; CLI failures carry the exact diagnostic, exit code, and rejected argument index when one exists.
+  (struct DaemonCliErr (message str) (exit-code i64) (arg-index i64))
+  ;; Transport selection stays data until an adapter opens it, which keeps parsing pure.
+  (struct TransportSpec (kind sym) (path str) (owned bool) (shm-cap int))
+  ;; Standalone parsing returns a serve configuration or a terminal help/version action.
+  (struct DaemonStandalone (action sym) (config DaemonCfg) (transport TransportSpec))
+  ;; Session policy makes the exact and standalone gates explicit without hidden globals; drop-non-v1
+  ;; closes a stream client at its first line that isn't a V1 request, where C answers and reads on.
+  (struct DaemonPolicy (max-line int) (allow-quit bool) (sun-path-cap i64) (drop-non-v1 bool))
+  ;; Runtime flags that the loop must inspect before it parses arguments or dispatches a verb.
+  (struct DaemonFlags (poisoned bool) (capturing bool) (inproc bool) (shm-active bool)
+    (shm-owned bool) (shm-cap int))
+  ;; One validated V1 request; rest is untouched until the runtime handler receives it. append-out is
+  ;; set only for a request chained to a 0x03 frame that asks for its output bytes after the reply.
+  (struct DaemonRequest (req-id int) (verb str) (rest str) (line str) (hybrid-keep bool) (shm bool)
+    (append-out bool))
+  ;; A handler reply is data, so the loop owns poisoning, capture notes, formatting, and partial sends.
+  ;; Kinds are ok, err, raw, enter-shm, and detach-shm; dr-shm-binary may also return chain or chain-read.
+  (struct DaemonReply (kind sym) (payload str) (code str) (message str) (op-idx int)
+    (running bool) (raw str))
+  ;; Session paths and descriptors created by the runtime adapter, with -1 for absent descriptors.
+  (struct DaemonSession (session-dir str) (sock-path str) (dir-fd i64) (lock-fd i64)
+    (actual-backend str) (shm-path str) (shm-cap int) (shm-owned bool))
+  ;; Startup stages return both output streams because backend failures write to stdout and stderr.
+  (struct DaemonStart (ok bool) (exit-code i64) (stdout-text str) (stderr-text str)
+    (session DaemonSession) (stage sym))
+  ;; Open endpoint ownership decides unlink and unmap; a borrowed path never becomes owned by use.
+  ;; owned is true only for a path this daemon has bound, so another daemon's socket is never unlinked.
+  (struct DaemonEndpoint (kind sym) (path str) (owned bool) (session-dir str) (dir-fd i64)
+    (lock-fd i64) (shm-path str) (shm-cap int) (shm-owned bool))
+  ;; One transport operation; status distinguishes data, EOF, EINTR, allocation failure, and errors.
+  (struct DaemonIo (status sym) (fd i64) (data str) (n int) (error str))
+  ;; Listener or direct-client opening returns descriptors and ownership together. On failure, stage names
+  ;; the step that failed (socket, bind, chmod, or listen); the path counts as bound only after bind.
+  (struct DaemonOpen (ok bool) (listener-fd i64) (client-fd i64) (endpoint DaemonEndpoint)
+    (error str) (stage sym))
+  ;; Exact run totals use int, including byte counts that can pass a fixnum over a long session.
+  (struct DaemonOutcome (exit-code i64) (clients int) (requests int) (errors int)
+    (bytes-in int) (bytes-out int) (shutdown bool))
+  ;; The three-token V1 header classification mirrors the C header leaf's flags.
+  (struct DaemonHeader (ok bool) (v1 bool) (req-ok bool) (req-id int) (verb str) (rest str)
+    (hybrid-keep bool) (shm bool) (shutdown bool) (download bool))
+  ;; A framed stream event is either a clean line or the first-priority bad byte in that line.
+  (struct DaemonFrame (kind sym) (line str))
+  ;; A partial line is newest-first blocks plus a short tail of small pieces. The tail is joined when it
+  ;; reaches one block, so even one-byte receives hold about the line's size, not a node per piece.
+  (struct DaemonFrameSt (blocks (list str)) (tail (list str)) (tail-used i64) (used i64)
+    (pend-nul bool) (pend-cr bool))
+
+  ;; Transport adapters own descriptors and signal state; the trait never stores a callback or FFI closure.
+  ;; dt-recv's cap is an upper bound, not a size to allocate. In shm mode the result's n is the ring's
+  ;; request length; when it exceeds cap the adapter leaves data empty instead of reading past the ring.
+  ;; dt-send writes data from byte off without copying the tail, and returns how many bytes it accepted.
+  (trait (DaemonTransport a !e)
+    (dt-arm-parent-death ((x a)) -> (tuple a bool) !e)
+    (dt-install-signals ((x a)) -> a !e)
+    (dt-stop-requested ((x a)) -> (tuple a bool) !e)
+    (dt-emit ((x a) (stream sym) (data str)) -> a !e)
+    (dt-open ((x a) (spec TransportSpec) (session DaemonSession)) -> (tuple a DaemonOpen) !e)
+    (dt-accept ((x a) (listener i64)) -> (tuple a DaemonIo) !e)
+    (dt-recv ((x a) (fd i64) (cap int) (mode sym)) -> (tuple a DaemonIo) !e)
+    (dt-send ((x a) (fd i64) (data str) (off i64) (mode sym)) -> (tuple a DaemonIo) !e)
+    (dt-close ((x a) (fd i64)) -> a !e)
+    (dt-enter-shm ((x a) (fd i64)) -> (tuple a DaemonIo) !e)
+    (dt-exit-shm ((x a) (fd i64)) -> a !e)
+    (dt-close-shm ((x a) (endpoint DaemonEndpoint)) -> a !e)
+    (dt-unlink-session ((x a) (endpoint DaemonEndpoint)) -> a !e)
+    (dt-unlink-path ((x a) (path str)) -> a !e)
+    (dt-rmdir-session ((x a) (path str)) -> a !e))
+
+  ;; Runtime adapters own the integrated session and one shared dispatch function for every transport.
+  ;; dr-shm-binary runs an upload, download, or 0x03 update. When a 0x03 frame also carries a V1 line and
+  ;; the update succeeded, it returns kind chain (or chain-read if the frame wants the output bytes) with
+  ;; that line in raw; the loop then runs the line through the same gate as any other request.
+  (trait (DaemonRuntime a !e)
+    (dr-init-state ((x a) (cfg DaemonCfg)) -> (tuple a DaemonStart) !e)
+    (dr-open-backend ((x a) (cfg DaemonCfg)) -> (tuple a DaemonStart) !e)
+    (dr-create-session ((x a) (cfg DaemonCfg) (spec TransportSpec) (session DaemonSession)) -> (tuple a DaemonStart) !e)
+    (dr-shutdown-backend ((x a)) -> a !e)
+    (dr-flags ((x a)) -> (tuple a DaemonFlags) !e)
+    (dr-hybrid-note ((x a) (keep bool)) -> a !e)
+    (dr-pool-reclaim ((x a) (verb str)) -> a !e)
+    (dr-bulk-guard ((x a) (verb str)) -> a !e)
+    (dr-dispatch ((x a) (request DaemonRequest)) -> (tuple a DaemonReply) !e)
+    (dr-shm-binary ((x a) (frame str)) -> (tuple a DaemonReply) !e)
+    (dr-error-cleanup ((x a)) -> (tuple a bool) !e)
+    (dr-client-departed ((x a)) -> a !e)
+    (dr-cleanup-globals ((x a)) -> a !e)
+    (dr-release-session ((x a)) -> a !e))
+
+  ;; The exact policy preserves the 16 MiB cap, Linux sun_path size, and SHUTDOWN-only poison gate.
+  (def daemon-exact-policy () -> DaemonPolicy
+    (make-daemonpolicy (daemon-max-line-bytes) nil 108 nil))
+  ;; Standalone mode keeps the same limits, adds QUIT, and drops a client that doesn't speak V1.
+  (def daemon-standalone-policy () -> DaemonPolicy
+    (make-daemonpolicy (daemon-max-line-bytes) t 108 t))
+  ;; The C daemon always opens the socket below its newly created owned session directory.
+  (def daemon-exact-transport () -> TransportSpec
+    (make-transportspec 'unix "" t (daemon-shm-default-cap)))
+  ;; Only local transports can be served; any other kind, TCP included, is refused before startup.
+  (def daemon-transport-ok ((kind sym)) -> bool
+    (or (eq kind 'unix) (eq kind 'stdio) (eq kind 'shm)))
+  ;; POSIX descriptors are absent only below zero; descriptor zero is ordinary stdin or a socket.
+  (def daemon-fd-present ((fd i64)) -> bool (fx>= fd 0))
+  ;; A session placeholder is used only before the runtime creates real paths and descriptors.
+  (def daemon-empty-session () -> DaemonSession
+    (make-daemonsession "" "" -1 -1 "cpu" "" (daemon-shm-default-cap) nil))
+  ;; An unopened endpoint owns nothing and names no descriptors.
+  (def daemon-empty-endpoint () -> DaemonEndpoint
+    (make-daemonendpoint 'none "" nil "" -1 -1 "" (daemon-shm-default-cap) nil))
+  ;; Builds an ordinary successful handler reply without exposing reply plumbing to adapters.
+  (def daemon-ok-reply ((payload str)) -> DaemonReply
+    (make-daemonreply 'ok payload "" "" 0 t ""))
+  ;; Builds a handler error at operation zero, the shape most runtime handlers return.
+  (def daemon-err-reply ((code str) (message str)) -> DaemonReply
+    (make-daemonreply 'err "" code message 0 t ""))
+
+  ;; Scans every digit in O(n), while retaining only a bounded accumulator after overflow.
+  (def- bounded-loop ((s str) (i i64) (n i64) (cap int) (acc int) (over bool)) -> (? int)
+    (if (fx>= i n)
+      (if over nil acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (let* ((next (if over acc (+ (* acc 10) (fx- c 48))))
+                 (next-over (or over (> next cap))))
+            (bounded-loop s (fx+ i 1) n cap (if next-over (+ cap 1) next) next-over))))))
+  ;; Parses unsigned decimal digits only; signs, spaces, suffixes, and huge values fail in linear time.
+  (def daemon-parse-bounded-u64 ((s str) (cap int)) -> (? int)
+    (if (or (fx= (len s) 0) (< cap 0)) nil (bounded-loop s 0 (len s) cap 0 nil)))
+  ;; Request ids use the full C u64 range, including leading zeroes.
+  (def- parse-u64 ((s str)) -> (? int)
+    (daemon-parse-bounded-u64 s 18446744073709551615))
+  ;; A CLI diagnostic always ends in one LF and uses exit code one in the C daemon.
+  (def- cli-err ((message str) (index i64)) -> DaemonCliErr
+    (make-daemonclierr (cat "[alien-ml-rt] " message "\n") 1 index))
+  ;; Backend ids retain the C leaf's auto, cpu, cuda, metal, and vulkan order.
+  (def- backend-id ((s str)) -> i64
+    (cond
+      ((equal s "auto") 0)
+      ((equal s "cpu") 1)
+      ((equal s "cuda") 2)
+      ((equal s "metal") 3)
+      ((equal s "vulkan") 4)
+      (t -1)))
+  ;; Only CUDA, Metal, and Vulkan names may carry a colon ordinal.
+  (def- named-device-colon ((s str) (name str)) -> (? (tuple str int))
+    (let ((prefix (cat name ":")))
+      (if (string-eq-at s 0 prefix)
+        (let ((n (daemon-parse-bounded-u64 (sub s (len prefix) (len s)) 2147483647)))
+          (if (null n) nil (vec name n)))
+        nil)))
+  ;; Named devices match rt_parse_device_name, including rejection of cpu:0 and auto:0.
+  (def- named-device ((s str)) -> (? (tuple str int))
+    (cond
+      ((or (equal s "cpu") (equal s "auto") (equal s "cuda") (equal s "metal") (equal s "vulkan"))
+       (vec s 0))
+      (t (let ((a (named-device-colon s "cuda")))
+           (if a a (let ((b (named-device-colon s "metal")))
+                     (if b b (named-device-colon s "vulkan"))))))))
+
+  ;; Internal CLI scan state records value positions because backend/device precedence depends on them.
+  (struct CliScan (backend-idx i64) (device-idx i64) (serve bool) (err (? DaemonCliErr))
+    (kind sym) (path str) (action sym))
+  ;; Control bytes can't appear in a standalone path, even when a caller builds strings directly.
+  (def- clean-token-loop ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((c (byte s i)))
+        (and (fx>= c 32) (not (fx= c 127)) (clean-token-loop s (fx+ i 1))))))
+  ;; Paths must be nonempty, bounded, and free of controls; Unix paths must also leave room for NUL.
+  (def- path-ok ((kind sym) (s str)) -> bool
+    (and (fx> (len s) 0) (clean-token-loop s 0)
+         (if (eq kind 'unix) (fx< (len s) 108) (fx< (len s) 4096))))
+  ;; Selecting a second transport is an immediate standalone CLI error.
+  (def- scan-transport ((scan CliScan) (kind sym) (path str) (index i64)) -> CliScan
+    (cond
+      ((not (eq (cliscan-kind scan) 'none))
+       (cliscan-with-err scan (cli-err "only one transport may be selected" index)))
+      ((and (or (eq kind 'unix) (eq kind 'shm)) (not (path-ok kind path)))
+       (cliscan-with-err scan (cli-err (cat "invalid --" (str kind) " path: " path) index)))
+      (t (cliscan-with-path (cliscan-with-kind scan kind) path))))
+  ;; One scanner preserves exact backend/device rules and gates every extension on standalone mode.
+  (def- scan-cli ((args (list str)) (i i64) (n i64) (standalone bool) (scan CliScan)) -> CliScan
+    (cond
+      ((cliscan-err scan) scan)
+      ((fx>= i n) scan)
+      (t (let ((a (nth i args)))
+           (cond
+             ((equal a "--serve") (scan-cli args (fx+ i 1) n standalone (cliscan-with-serve scan t)))
+             ((equal a "--backend")
+              (if (fx>= (fx+ i 1) n)
+                (cliscan-with-err scan (cli-err "--backend requires a value" i))
+                (scan-cli args (fx+ i 2) n standalone (cliscan-with-backend-idx scan (fx+ i 1)))))
+             ((equal a "--device")
+              (if (or (fx>= (fx+ i 1) n) (fx>= (cliscan-device-idx scan) 0))
+                (cliscan-with-err scan (cli-err "--device requires exactly one device name or ordinal" i))
+                (scan-cli args (fx+ i 2) n standalone (cliscan-with-device-idx scan (fx+ i 1)))))
+             ((and standalone (or (equal a "--help") (equal a "--version")))
+              (if (fx= n 1)
+                (cliscan-with-action scan (if (equal a "--help") 'help 'version))
+                (cliscan-with-err scan (cli-err (cat a " takes no other arguments") i))))
+             ((and standalone (equal a "--stdio"))
+              (scan-cli args (fx+ i 1) n standalone (scan-transport scan 'stdio "" i)))
+             ((and standalone (or (equal a "--unix") (equal a "--shm")))
+              (if (fx>= (fx+ i 1) n)
+                (cliscan-with-err scan (cli-err (cat a " requires a path") i))
+                (scan-cli args (fx+ i 2) n standalone
+                  (scan-transport scan (if (equal a "--unix") 'unix 'shm) (nth (fx+ i 1) args) i))))
+             (t (cliscan-with-err scan (cli-err (cat "unknown argument: " a) i))))))))
+  ;; The C leaf rejects more than 256 arguments as an unknown first argument before scanning values.
+  (def- scan-start ((args (list str)) (standalone bool)) -> CliScan
+    (let ((empty (make-cliscan -1 -1 nil nil 'none "" 'serve)) (n (len args)))
+      (if (fx> n 256)
+        (cliscan-with-err empty (cli-err (cat "unknown argument: " (nth 0 args)) 0))
+        (scan-cli args 0 n standalone empty))))
+  ;; Exact "1" is the only true spelling for deterministic and TF32 environment flags.
+  (def- env-one ((s (? str))) -> bool (and (stringp s) (equal s "1")))
+  ;; A malformed pool cap doesn't stop startup; the daemon warns and leaves the pool unbounded.
+  (def- pool-env ((env DaemonEnv)) -> (tuple int (? str))
+    (let ((s (or (daemonenv-cu-pool-max-mb env) "")))
+      (if (or (null s) (equal s ""))
+        (vec 0 nil)
+        (let ((mb (if (fx<= (len s) 9) (daemon-parse-bounded-u64 s 16777216) nil)))
+          (if (null mb)
+            (vec 0 (cat "[alien-ml-rt] ignoring malformed ALIEN_ML_CU_POOL_MAX_MB=" s "\n"))
+            (vec (* mb 1048576) nil))))))
+  ;; Finalization follows C order: device, backend, Vulkan ordinal, device environment, then flags.
+  (def- finalize-cfg ((args (list str)) (env DaemonEnv) (scan CliScan))
+      -> (res/Result DaemonCfg DaemonCliErr)
+    (let ((scan-err (cliscan-err scan)))
+      (if scan-err
+        (res/Err scan-err)
+        (let* ((bidx (cliscan-backend-idx scan)) (didx (cliscan-device-idx scan))
+               (backend0 (if (fx>= bidx 0) (nth bidx args) "auto"))
+               (darg (if (fx>= didx 0) (nth didx args) ""))
+               (named (if (fx>= didx 0) (named-device darg) nil))
+               (ordinal (if (and (fx>= didx 0) (null named))
+                          (daemon-parse-bounded-u64 darg 2147483647) nil)))
+          (if (and (fx>= didx 0) (null named) (null ordinal))
+            (res/Err (cli-err (cat "invalid --device value: " darg) didx))
+            (let* ((backend (if (and named (fx> didx bidx)) (at named 0) backend0))
+                   (device0 (cond (named (at named 1)) (ordinal ordinal) (t 0)))
+                   (dset0 (cond (named (not (equal (at named 0) "auto"))) ((fx>= didx 0) t) (t nil)))
+                   (bid (backend-id backend)) (env-dev (or (daemonenv-device-id env) ""))
+                   (use-env (and (not dset0) (or (fx= bid 0) (fx= bid 2))
+                                 (stringp env-dev) (fx> (len env-dev) 0)))
+                   (env-ordinal (if use-env (daemon-parse-bounded-u64 env-dev 2147483647) nil))
+                   (pool (pool-env env)))
+              (cond
+                ((fx< bid 0) (res/Err (cli-err (cat "invalid --backend value: " backend) bidx)))
+                ((and (fx= bid 4) (not (= device0 0)))
+                 (res/Err (cli-err "only vulkan:0 (the highest-ranked compute device) is supported" didx)))
+                ((and use-env (null env-ordinal))
+                 (res/Err (cli-err (cat "invalid ALIEN_ML_DEVICE_ID: " env-dev) -1)))
+                (t (res/Ok (make-daemoncfg backend bid (if use-env (or env-ordinal 0) device0)
+                             (or dset0 use-env) (env-one (daemonenv-deterministic env))
+                             (env-one (daemonenv-tf32 env)) (at pool 0) (at pool 1)
+                             (cliscan-serve scan) (daemonenv-tmpdir env)))))))))))
+  ;; The Phase-3A parser accepts exactly the C daemon's arguments, so standalone flags remain errors here.
+  (def daemon-parse-cli ((args (list str)) (env DaemonEnv)) -> (res/Result DaemonCfg DaemonCliErr)
+    (finalize-cfg args env (scan-start args nil)))
+  ;; Help names the standalone extensions without implying that the exact C-compatible parser accepts them.
+  (def daemon-help-text () -> str
+    (cat "Usage: alien-ml-rt [--serve] [--backend auto|cpu|cuda|metal|vulkan] [--device DEVICE]\n"
+         "Standalone transports: --stdio | --unix PATH | --shm PATH\n"
+         "Environment: ALIEN_ML_DEVICE_ID, ALIEN_ML_DETERMINISTIC, ALIEN_ML_TF32, "
+         "ALIEN_ML_CU_POOL_MAX_MB, ALIEN_ML_RT_TRANSPORT, ALIEN_ML_RT_PATH\n"))
+  ;; The standalone version is intentionally a CLI contract version, not an invented runtime release.
+  (def daemon-version-text () -> str "alien-ml-rt daemon-cli-v1\n")
+  ;; Transport environment fallback is standalone-only and never overrides an explicit transport.
+  (def- standalone-transport ((env DaemonEnv) (scan CliScan))
+      -> (res/Result TransportSpec DaemonCliErr)
+    (let* ((flagged (not (eq (cliscan-kind scan) 'none))) (env-kind (or (daemonenv-rt-transport env) ""))
+           (kind (cond (flagged (cliscan-kind scan))
+                       ((or (null env-kind) (equal env-kind "")) 'unix)
+                       ((equal env-kind "stdio") 'stdio)
+                       ((equal env-kind "unix") 'unix)
+                       ((equal env-kind "shm") 'shm)
+                       (t 'invalid)))
+           (path (if flagged (cliscan-path scan) (or (daemonenv-rt-path env) "")))
+           (session-unix (and (eq kind 'unix) (equal path ""))))
+      (cond
+        ((eq kind 'invalid)
+         (res/Err (cli-err (cat "invalid ALIEN_ML_RT_TRANSPORT: " env-kind) -1)))
+        ((and (or (eq kind 'shm) (and (eq kind 'unix) (not session-unix))) (not (path-ok kind path)))
+         (res/Err (cli-err (cat "invalid " (str kind) " path: " path) -1)))
+        (t (res/Ok (make-transportspec kind path (not (eq kind 'stdio)) (daemon-shm-default-cap)))))))
+  ;; Help and version carry this inert configuration, because they never start a backend.
+  (def- idle-cfg () -> DaemonCfg (make-daemoncfg "auto" 0 0 nil nil nil 0 nil nil nil))
+  ;; Standalone parsing shares backend/device precedence, then adds transports and terminal actions.
+  ;; Help and version return before any environment value is read, so a bad one can't hide them.
+  (def daemon-parse-standalone-cli ((args (list str)) (env DaemonEnv))
+      -> (res/Result DaemonStandalone DaemonCliErr)
+    (let* ((scan (scan-start args t)) (action (cliscan-action scan)))
+      (if (and (null (cliscan-err scan)) (not (eq action 'serve)))
+        (res/Ok (make-daemonstandalone action (idle-cfg) (daemon-exact-transport)))
+        (match (finalize-cfg args env scan)
+          ((res/Err e) (res/Err e))
+          ((res/Ok c)
+           (match (standalone-transport env scan)
+             ((res/Err e) (res/Err e))
+             ((res/Ok spec) (res/Ok (make-daemonstandalone 'serve c spec)))))))))
+
+  ;; A roomy /dev/shm wins; otherwise only an absolute TMPDIR replaces /tmp.
+  (def daemon-session-base ((dev-shm-available int) (tmpdir (? str))) -> str
+    (cond
+      ((>= dev-shm-available 67108864) "/dev/shm")
+      ((and (stringp tmpdir) (fx> (len tmpdir) 0) (fx= (byte tmpdir 0) 47))
+       tmpdir)
+      (t "/tmp")))
+  ;; sockaddr_un needs a terminating NUL, so equality with its capacity is already too long.
+  (def daemon-sock-path-ok ((policy DaemonPolicy) (path str)) -> bool
+    (and (fx> (len path) 0) (fx< (len path) (daemonpolicy-sun-path-cap policy))))
+  ;; READY is one flushed stdout line naming the socket, session directory, and actual backend.
+  (def daemon-ready-line ((session DaemonSession)) -> str
+    (cat "READY " (daemonsession-sock-path session) " " (daemonsession-session-dir session)
+         " " (daemonsession-actual-backend session) "\n"))
+  ;; Backend startup failures retain the C stdout token, stderr prefix, and distinct exit codes.
+  (def daemon-backend-failure ((kind sym) (why str)) -> DaemonStart
+    (let* ((metal-why (if (equal why "") "Metal unavailable" why))
+           (code (cond ((eq kind 'metal) "ERR_NO_METAL")
+                       ((eq kind 'vulkan-unavailable) "ERR_NO_VULKAN UNAVAILABLE")
+                       ((eq kind 'vulkan) "ERR_VULKAN")
+                       ((eq kind 'cuda-unavailable) "ERR_NO_CUDA UNAVAILABLE")
+                       (t "ERR_CUDA_INIT_FAIL")))
+           (exit-code (cond ((eq kind 'metal) 3) ((eq kind 'vulkan-unavailable) 4) (t 1)))
+           (out (if (eq kind 'metal) (cat code " " metal-why "\n") (cat code ": " why "\n")))
+           (err-why (if (eq kind 'metal) metal-why why)))
+      (make-daemonstart nil exit-code out (cat "[alien-ml-rt] " code ": " err-why "\n")
+        (daemon-empty-session) 'backend)))
+
+  ;; Verb bytes follow [A-Z][A-Z0-9_]*, never end in underscore, and stop at 64 bytes.
+  (def- verb-loop ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 65) (fx<= c 90))
+                 (and (fx> i 0) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 95))))
+             (verb-loop s (fx+ i 1))))))
+  ;; Validates the complete verb token before any guard or dispatcher scans it.
+  (def daemon-verb-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) (daemon-max-verb-bytes))
+         (not (fx= (byte s (fx- (len s) 1)) 95)) (verb-loop s 0)))
+  ;; Handle zero, slot zero, generation zero, and generations beyond the mask aren't live handles.
+  (def daemon-handle-shape-ok ((h int)) -> bool
+    (and (> h 0) (not (= (mod h 32768) 0)) (> (/ h 32768) 0)
+         (<= (/ h 32768) 35184372088831)))
+  ;; Blob reads require a nonnegative regular-file size within the exact read cap.
+  (def daemon-blob-read-ok ((n int)) -> bool (and (>= n 0) (<= n (daemon-max-blob-read-bytes))))
+  ;; Tensor blob sizes keep the wider cap without narrowing to a fixnum.
+  (def daemon-tensor-blob-ok ((n int)) -> bool (and (>= n 0) (<= n (daemon-max-tensor-blob-bytes))))
+  ;; A new blob needs both a free table slot and a nonzero, non-wrapping id.
+  (def daemon-blob-table-ok ((active int) (next-id int)) -> bool
+    (and (>= active 0) (< active (daemon-max-blobs)) (> next-id 0)
+         (<= next-id 18446744073709551615)))
+
+  ;; Header tokens split only on space and tab, exactly as the C header leaf does.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-ws s (fx+ i 1)) i))
+  ;; Finds a token end without treating other control bytes as separators.
+  (def- token-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (not (fx= (byte s i) 0)) (not (fx= (byte s i) 32))
+             (not (fx= (byte s i) 9)))
+      (token-end s (fx+ i 1)) i))
+  ;; Parses three header tokens and classifies hybrid, SHM, shutdown, and download flags. As in C, the
+  ;; download flag covers exactly DOWNLOAD and DOWNLOAD_INLINE: bulk verbs such as DOWNLOAD_MULTI are
+  ;; dispatched during a capture, and their own handler refuses them with its own message.
+  (def daemon-parse-header ((line str)) -> DaemonHeader
+    (let* ((a0 (skip-ws line 0)) (a1 (token-end line a0)) (b0 (skip-ws line a1))
+           (b1 (token-end line b0)) (c0 (skip-ws line b1)) (c1 (token-end line c0))
+           (ok (and (fx> a1 a0) (fx> b1 b0) (fx> c1 c0) (fx< a1 (len line)) (fx< b1 (len line))))
+           (verb (if ok (sub line c0 c1) "")) (rid (if ok (parse-u64 (sub line b0 b1)) nil)))
+      (make-daemonheader ok (and ok (equal (sub line a0 a1) "V1")) (not (null rid))
+        (if rid rid 0) verb (if ok (sub line (skip-ws line c1) (len line)) "")
+        (or (equal verb "HYBRID_TBE_DENSE") (equal verb "HYBRID_TBE_PREFETCH"))
+        (and (fx>= (len verb) 4) (string-eq-at verb 0 "SHM_"))
+        (equal verb "SHUTDOWN")
+        (or (equal verb "DOWNLOAD") (equal verb "DOWNLOAD_INLINE")))))
+
+  ;; Scans bytes [i, n) with zero allocation and returns the first NUL/control/DEL index, or n if clean.
+  (def- clean-scan ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i)))
+        (if (or (fx= c 0) (fx< c 32) (fx= c 127)) i (clean-scan s (fx+ i 1) n)))))
+  ;; Copies contiguous clean slices and replaces each control/DEL byte with "?", stopping at NUL or n.
+  (def- clean-runs ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (let* ((j (clean-scan s i n))
+           (acc2 (if (fx> j i) (cons (sub s i j) acc) acc)))
+      (if (or (fx>= j n) (fx= (byte s j) 0))
+        (string-join (reverse acc2) "")
+        (clean-runs s (fx+ j 1) n (cons "?" acc2)))))
+  ;; Sanitizes at most limit bytes in one pass: clean text is returned without copying.
+  (def- clean-wire-max ((s str) (limit i64)) -> str
+    (let* ((n (if (fx< (len s) limit) (len s) limit))
+           (first (clean-scan s 0 n)))
+      (cond ((fx= first (len s)) s)
+            ((fx= first n) (sub s 0 n))
+            ((fx= (byte s first) 0) (sub s 0 first))
+            (t (clean-runs s (fx+ first 1) n
+                 (if (fx> first 0) (list "?" (sub s 0 first)) (list "?")))))))
+  ;; Sanitizes one reply field in one pass; clean strings are returned directly without allocation.
+  (def daemon-clean-wire ((s str)) -> str (clean-wire-max s (len s)))
+  ;; An OK reply omits the payload space only when the C-visible payload is empty.
+  (def daemon-fmt-ok ((req-id int) (payload str)) -> str
+    (let ((clean (daemon-clean-wire payload)))
+      (if (equal clean "") (cat "OK " (str req-id) "\n") (cat "OK " (str req-id) " " clean "\n"))))
+  ;; The capture note is appended inside the 1024-byte error buffer, before the LF.
+  (def daemon-capture-note () -> str " (CUDA Graph capture aborted)")
+  ;; Appends cleaned text to the C error cap without scanning past the remaining room (at most 1022 bytes).
+  (def- append-capped ((out str) (s str)) -> str
+    (let ((room (fx- 1022 (len out))))
+      (if (fx<= room 0) out (cat out (clean-wire-max s room)))))
+  ;; Formats ERR with the C buffer truncation, code/message spacing, and optional capture note.
+  (def daemon-fmt-err ((req-id int) (op-idx int) (code str) (message str) (cap-aborted bool)) -> str
+    (let* ((a (append-capped (cat "ERR " (str req-id) " " (str op-idx) " ") code))
+           (b (if (fx< (fx+ (len a) 1) 1023) (cat a " ") a))
+           (c (append-capped b message)) (room (fx- 1022 (len c))))
+      (cat c (if (and cap-aborted (fx> room 0))
+               (sub (daemon-capture-note) 0 (if (fx< room 29) room 29)) "")
+           "\n")))
+
+  ;; Small pieces are joined into a block of at least this many bytes, one page.
+  (def daemon-frame-block-bytes () -> i64 4096)
+  ;; A new stream framer has no partial line and no pending bad byte.
+  (def daemon-frame-new () -> DaemonFrameSt (make-daemonframest nil nil 0 0 nil nil))
+  ;; Joins newest-first pieces in wire order; a lone piece needs no copy.
+  (def- join-rev ((pieces (list str))) -> str
+    (if (and pieces (null (cdr pieces))) (car pieces) (string-join (reverse pieces) "")))
+  ;; Stores the unterminated end of a chunk. A byte is copied once into a block and once into its line.
+  (def- frame-keep ((st DaemonFrameSt) (piece str) (nul bool) (cr bool)) -> DaemonFrameSt
+    (let* ((blocks (daemonframest-blocks st)) (tail0 (daemonframest-tail st))
+           (tail (if (equal piece "") tail0 (cons piece tail0)))
+           (tail-used (fx+ (daemonframest-tail-used st) (len piece)))
+           (used (fx+ (daemonframest-used st) (len piece))))
+      (if (fx>= tail-used (daemon-frame-block-bytes))
+        (make-daemonframest (cons (join-rev tail) blocks) nil 0 used nul cr)
+        (make-daemonframest blocks tail tail-used used nul cr))))
+  ;; Scans one received chunk once, preserving bad-byte priority across arbitrary recv boundaries.
+  (def- frame-loop ((st DaemonFrameSt) (chunk str) (i i64) (start i64)
+                    (has-nul bool) (has-cr bool) (events (list DaemonFrame)))
+      -> (tuple DaemonFrameSt (list DaemonFrame))
+    (if (fx>= i (len chunk))
+      (vec (frame-keep st (sub chunk start (len chunk))
+             (or (daemonframest-pend-nul st) has-nul) (or (daemonframest-pend-cr st) has-cr))
+           (reverse events))
+      (let ((c (byte chunk i)))
+        (if (fx= c 10)
+          (let* ((line (join-rev (cons (sub chunk start i)
+                                       (append (daemonframest-tail st) (daemonframest-blocks st)))))
+                 (kind (cond ((or (daemonframest-pend-nul st) has-nul) 'nul)
+                             ((or (daemonframest-pend-cr st) has-cr) 'cr)
+                             (t 'line))))
+            (frame-loop (daemon-frame-new) chunk (fx+ i 1) (fx+ i 1) nil nil
+              (cons (make-daemonframe kind line) events)))
+          (frame-loop st chunk (fx+ i 1) start (or has-nul (fx= c 0)) (or has-cr (fx= c 13)) events)))))
+  ;; Feeds one recv result and returns every complete line in wire order.
+  (def daemon-frame-feed ((st DaemonFrameSt) (chunk str))
+      -> (tuple DaemonFrameSt (list DaemonFrame))
+    (frame-loop st chunk 0 0 nil nil nil))
+  ;; Finds SHM text faults in one pass after stripping at most one trailing LF.
+  (def- shm-scan ((s str) (i i64) (n i64) (nul bool) (cr bool) (lf bool)) -> sym
+    (if (fx>= i n)
+      (cond (nul 'nul) (cr 'cr) (lf 'lf) (t 'line))
+      (let ((c (byte s i)))
+        (shm-scan s (fx+ i 1) n (or nul (fx= c 0)) (or cr (fx= c 13)) (or lf (fx= c 10))))))
+  ;; SHM text is one private request, not a stream, so embedded LF is invalid.
+  (def daemon-shm-text ((frame str)) -> DaemonFrame
+    (let* ((n0 (len frame)) (n (if (and (fx> n0 0) (fx= (byte frame (fx- n0 1)) 10)) (fx- n0 1) n0))
+           (line (sub frame 0 n)))
+      (make-daemonframe (shm-scan line 0 n nil nil nil) line))))

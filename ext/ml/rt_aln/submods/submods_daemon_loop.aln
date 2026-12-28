@@ -1,0 +1,490 @@
+;;; ext/ml/rt_aln/submods/submods_daemon_loop.aln -- Transport accept loop and session lifecycle.
+;;;
+;;; One state machine serves the exact AF_UNIX daemon and the standalone transports, so
+;;; socket, stdio, and SHM requests, including a line chained to a binary SHM frame, can't
+;;; drift into separate verb gates. TCP is refused because nothing here authenticates it. The
+;;; loop owns framing, the poison and capture guards, reply formatting, partial writes,
+;;; and teardown order. Runtime adapters own the integrated session and dispatch table,
+;;; including blob reads, which therefore can't run for a verb refused by the loop.
+
+(module submods_daemon_loop
+  (import result :as res)
+  (import submods_daemon_cli :as d)
+  (export daemon-run-exact daemon-run-standalone daemon-run-config daemon-serve-client
+    daemon-handle-line daemon-cleanup daemon-outcome-new)
+
+  ;; A fresh outcome is a successful run with no clients, requests, errors, or bytes.
+  (def daemon-outcome-new () -> d/DaemonOutcome (d/make-daemonoutcome 0 0 0 0 0 0 nil))
+  ;; Client totals stay exact because a daemon may accept clients for its whole lifetime.
+  (def- add-clients ((o d/DaemonOutcome)) -> d/DaemonOutcome
+    (d/daemonoutcome-with-clients o (+ (d/daemonoutcome-clients o) 1)))
+  ;; Request totals count every clean framed line, including headers the loop refuses.
+  (def- add-requests ((o d/DaemonOutcome)) -> d/DaemonOutcome
+    (d/daemonoutcome-with-requests o (+ (d/daemonoutcome-requests o) 1)))
+  ;; Error totals count replies written by the loop, not transport disconnects.
+  (def- add-errors ((o d/DaemonOutcome)) -> d/DaemonOutcome
+    (d/daemonoutcome-with-errors o (+ (d/daemonoutcome-errors o) 1)))
+  ;; Inbound bytes come from recv results, so partial and discarded trailing bytes remain visible.
+  (def- add-in ((o d/DaemonOutcome) (n int)) -> d/DaemonOutcome
+    (d/daemonoutcome-with-bytes-in o (+ (d/daemonoutcome-bytes-in o) n)))
+  ;; Outbound bytes count accepted partial writes rather than bytes the loop hoped to send.
+  (def- add-out ((o d/DaemonOutcome) (n int)) -> d/DaemonOutcome
+    (d/daemonoutcome-with-bytes-out o (+ (d/daemonoutcome-bytes-out o) n)))
+
+  ;; Partial writes and EINTR retry; zero, negative, oversized, or failed writes end send_all. Only the
+  ;; offset moves, so a reply that leaves in many small pieces is never copied again.
+  (def- (send-loop a !e :where (d/DaemonTransport a !e))
+      ((x a) (fd i64) (data str) (off i64) (mode sym) (o d/DaemonOutcome))
+      -> (tuple a bool d/DaemonOutcome) !e
+    (if (fx>= off (len data))
+      (vec x t o)
+      (let* ((r (d/dt-send x fd data off mode)) (io (at r 1))
+             (status (d/daemonio-status io)) (n (d/daemonio-n io)))
+        (cond
+          ((eq status 'eintr) (send-loop (at r 0) fd data off mode o))
+          ((and (or (eq status 'ok) (eq status 'data)) (> n 0)
+                (<= n (d/daemon-int (fx- (len data) off))) (fixnump n))
+           (send-loop (at r 0) fd data (fx+ off n) mode (add-out o n)))
+          (t (vec (at r 0) nil o))))))
+  ;; SHM response overflow becomes the ring's fixed internal error after capture cleanup.
+  (def- (send-wire a r !e !f :where (d/DaemonTransport a !e)
+                                    (d/DaemonRuntime r !f))
+    ((x a) (y r) (fd i64) (mode sym) (shm-cap int) (data str) (o d/DaemonOutcome)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (if (and (eq mode 'shm) (> (d/daemon-int (len data)) shm-cap))
+      (let* ((c (d/dr-error-cleanup y))
+             (fixed (d/daemon-fmt-err 0 0 "ERR_INTERNAL" "response exceeds shm_resp_cap" (at c 1)))
+             (n (if (and (fixnump shm-cap) (fx< shm-cap (len fixed))) shm-cap (len fixed)))
+             (s (send-loop x fd (sub fixed 0 (if (fx< n 0) 0 n)) 0 mode (add-errors o))))
+        (vec (at s 0) (at c 0) (at s 2)))
+      (let ((s (send-loop x fd data 0 mode o))) (vec (at s 0) y (at s 2)))))
+  ;; send_err aborts capture and joins auxiliary work first, then lets poisoning win the code.
+  (def- (send-error a r !e !f :where (d/DaemonTransport a !e)
+                                     (d/DaemonRuntime r !f))
+    ((x a) (y r) (fd i64) (mode sym) (shm-cap int) (req int) (op int) (code str)
+     (message str) (o d/DaemonOutcome)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let* ((c (d/dr-error-cleanup y)) (fr (d/dr-flags (at c 0)))
+           (actual (cond ((d/daemonflags-poisoned (at fr 1)) "ERR_SESSION_POISONED")
+                         ((equal code "") "ERR_INTERNAL")
+                         (t code))))
+      (send-wire x (at fr 0) fd mode shm-cap
+        (d/daemon-fmt-err req op actual message (at c 1)) (add-errors o))))
+  ;; Ring framing errors abort capture but don't rewrite their parse code through send_err.
+  (def- (send-shm-framing a r !e !f :where (d/DaemonTransport a !e)
+                                           (d/DaemonRuntime r !f))
+    ((x a) (y r) (fd i64) (shm-cap int) (message str) (o d/DaemonOutcome)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let* ((c (d/dr-error-cleanup y))
+           (text (d/daemon-fmt-err 0 0 "ERR_PARSE" message (at c 1)))
+           (n (if (and (fixnump shm-cap) (fx< shm-cap (len text))) shm-cap (len text)))
+           (s (send-loop x fd (sub text 0 (if (fx< n 0) 0 n)) 0 'shm (add-errors o))))
+      (vec (at s 0) (at c 0) (at s 2))))
+
+  ;; Handler replies still pass the poisoned-OK refusal before the loop changes transport mode.
+  (def- (finish-reply a r !e !f :where (d/DaemonTransport a !e)
+                                       (d/DaemonRuntime r !f))
+    ((x a) (y r) (fd i64) (mode sym) (shm-cap int) (req int) (reply d/DaemonReply)
+     (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (let ((kind (d/daemonreply-kind reply)))
+      (cond
+        ((eq kind 'err)
+         (let ((s (send-error x y fd mode shm-cap req (d/daemonreply-op-idx reply)
+                    (d/daemonreply-code reply) (d/daemonreply-message reply) o)))
+           (vec (at s 0) (at s 1) (if (d/daemonreply-running reply) 'continue 'closed) (at s 2))))
+        ((eq kind 'raw)
+         (let ((s (send-wire x y fd mode shm-cap (d/daemonreply-raw reply) o)))
+           (vec (at s 0) (at s 1) (if (d/daemonreply-running reply) 'continue 'closed) (at s 2))))
+        ((or (eq kind 'ok) (eq kind 'enter-shm) (eq kind 'detach-shm))
+         (let* ((fr (d/dr-flags y))
+                (s (if (d/daemonflags-poisoned (at fr 1))
+                     (send-error x (at fr 0) fd mode shm-cap req 0 "ERR_SESSION_POISONED"
+                       "CUDA stream synchronization failed; session poisoned" o)
+                     (send-wire x (at fr 0) fd mode shm-cap
+                       (d/daemon-fmt-ok req (d/daemonreply-payload reply)) o))))
+           (vec (at s 0) (at s 1)
+                (cond ((eq kind 'enter-shm) 'enter-shm)
+                      ((eq kind 'detach-shm) 'detach-shm)
+                      ((d/daemonreply-running reply) 'continue)
+                      (t 'closed))
+                (at s 2))))
+        (t (let ((s (send-error x y fd mode shm-cap req 0 "ERR_INTERNAL" "unknown handler reply" o)))
+             (vec (at s 0) (at s 1) 'continue (at s 2)))))))
+
+  ;; A stream client that sent something other than V1 is dropped when the policy says so. A web page can
+  ;; hide V1 lines in a request body, and they must not run after the HTTP header lines were refused.
+  (def- non-v1-action ((policy d/DaemonPolicy) (mode sym)) -> sym
+    (if (and (d/daemonpolicy-drop-non-v1 policy) (eq mode 'stream)) 'drop 'continue))
+  ;; The verb gate follows C order and refuses poisoned or captured work before argument parsing.
+  ;; Only the exact SHUTDOWN token passes poisoning in Phase-3A; standalone policy may add QUIT.
+  (def- (gate-line a r !e !f :where (d/DaemonTransport a !e)
+                                            (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (mode sym) (shm-cap int) (line str)
+     (append-out bool) (o0 d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (let* ((o (add-requests o0)) (h (d/daemon-parse-header line)))
+      (if (or (not (d/daemonheader-ok h)) (not (d/daemonheader-v1 h)))
+        (let ((s (send-error x y fd mode shm-cap 0 0 "ERR_PARSE" "expected V1 <req_id> <VERB>" o)))
+          (vec (at s 0) (at s 1) (non-v1-action policy mode) (at s 2)))
+        (let ((y1 (d/dr-hybrid-note y (d/daemonheader-hybrid-keep h))))
+          (if (not (d/daemonheader-req-ok h))
+            (let ((s (send-error x y1 fd mode shm-cap 0 0 "ERR_PARSE" "invalid req_id" o)))
+              (vec (at s 0) (at s 1) 'continue (at s 2)))
+            (let ((req (d/daemonheader-req-id h)) (verb (d/daemonheader-verb h)))
+              (if (not (d/daemon-verb-ok verb))
+                (let* ((y2 (d/dr-bulk-guard y1 "")) (fr (d/dr-flags y2))
+                       (poisoned (d/daemonflags-poisoned (at fr 1)))
+                       (s (send-error x (at fr 0) fd mode shm-cap req 0
+                            (if poisoned "ERR_SESSION_POISONED" "ERR_PARSE")
+                            (if poisoned "session is poisoned" "malformed or overlong verb") o)))
+                  (vec (at s 0) (at s 1) 'continue (at s 2)))
+                (let* ((y2 (if (or (equal verb "DIST_DESTROY") (equal verb "DIST_P2P_AR_FREE"))
+                             y1 (d/dr-pool-reclaim y1 verb)))
+                       (fr0 (d/dr-flags y2)))
+                  (if (and (d/daemonflags-inproc (at fr0 1)) (d/daemonheader-shm h))
+                    (let ((s (send-error x (at fr0 0) fd mode shm-cap req 0 "ERR_UNSUPPORTED"
+                               "SHM transport verbs are not available in-process" o)))
+                      (vec (at s 0) (at s 1) 'continue (at s 2)))
+                    (let* ((y3 (d/dr-bulk-guard (at fr0 0) verb)) (fr (d/dr-flags y3))
+                           (flags (at fr 1))
+                           (shutdown (or (d/daemonheader-shutdown h)
+                                         (and (d/daemonpolicy-allow-quit policy) (equal verb "QUIT")))))
+                      (cond
+                        ((and (d/daemonflags-poisoned flags) (not shutdown))
+                         (let ((s (send-error x (at fr 0) fd mode shm-cap req 0
+                                    "ERR_SESSION_POISONED" "session is poisoned" o)))
+                           (vec (at s 0) (at s 1) 'continue (at s 2))))
+                        ((and (d/daemonflags-capturing flags) (d/daemonheader-download h))
+                         (let ((s (send-error x (at fr 0) fd mode shm-cap req 0 "ERR_CAPTURE"
+                                    "download is not allowed during CUDA Graph capture" o)))
+                           (vec (at s 0) (at s 1) 'continue (at s 2))))
+                        (shutdown
+                         (let ((s (send-wire x (at fr 0) fd mode shm-cap (d/daemon-fmt-ok req "BYE")
+                                    (d/daemonoutcome-with-shutdown o t))))
+                           (vec (at s 0) (at s 1) 'shutdown (at s 2))))
+                        (t (let ((r0 (d/dr-dispatch (at fr 0)
+                                       (d/make-daemonrequest req verb (d/daemonheader-rest h) line
+                                         (d/daemonheader-hybrid-keep h) (d/daemonheader-shm h)
+                                         append-out))))
+                             (finish-reply x (at r0 0) fd mode shm-cap req (at r0 1) o))))))))))))))
+
+  ;; Runs one complete request line. The action is continue, enter-shm, detach-shm, drop, or a stop.
+  (def (daemon-handle-line a r !e !f :where (d/DaemonTransport a !e)
+                                            (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (mode sym) (shm-cap int) (line str)
+     (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (gate-line x y policy fd mode shm-cap line nil o))
+
+  ;; Checks and runs one private text request, whether it filled the frame or was chained to an update.
+  (def- (shm-text a r !e !f :where (d/DaemonTransport a !e)
+                                   (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (shm-cap int) (frame str) (append-out bool)
+     (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (let* ((text (d/daemon-shm-text frame)) (kind (d/daemonframe-kind text)))
+      (if (eq kind 'line)
+        (gate-line x y policy fd 'shm shm-cap (d/daemonframe-line text) append-out o)
+        (let ((s (send-shm-framing x y fd shm-cap
+                   (cond ((eq kind 'nul) "NUL byte not allowed")
+                         ((eq kind 'cr) "CR not allowed")
+                         (t "embedded LF not allowed")) o)))
+          (vec (at s 0) (at s 1) 'continue (at s 2))))))
+  ;; Binary frames have no request id. A line chained to an update has one, so it goes through the
+  ;; gate, and a session change that skipped the gate is an adapter fault rather than a reply.
+  (def- (shm-binary a r !e !f :where (d/DaemonTransport a !e)
+                                     (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (shm-cap int) (frame str)
+     (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (let* ((b (d/dr-shm-binary y frame)) (reply (at b 1)) (kind (d/daemonreply-kind reply)))
+      (cond
+        ((or (eq kind 'chain) (eq kind 'chain-read))
+         (shm-text x (at b 0) policy fd shm-cap (d/daemonreply-raw reply) (eq kind 'chain-read) o))
+        ((or (eq kind 'enter-shm) (eq kind 'detach-shm))
+         (let ((s (send-error x (at b 0) fd 'shm shm-cap 0 0 "ERR_INTERNAL"
+                    "binary frame changed the session" (add-requests o))))
+           (vec (at s 0) (at s 1) 'continue (at s 2))))
+        (t (finish-reply x (at b 0) fd 'shm shm-cap 0 reply (add-requests o))))))
+  ;; SHM requests are private frames; binary kinds go to the runtime and every V1 line shares the verb
+  ;; gate. The ring's length field is checked before the data, so an oversized request is never built.
+  (def- (shm-loop a r !e !f :where (d/DaemonTransport a !e)
+                                   (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (shm-cap int) (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (let ((stop (d/dt-stop-requested x)))
+      (if (at stop 1)
+        (vec (d/dt-exit-shm (at stop 0) fd) y 'closed o)
+        (let* ((r0 (d/dt-recv (at stop 0) fd shm-cap 'shm)) (io (at r0 1))
+               (status (d/daemonio-status io)) (frame (d/daemonio-data io)))
+          (cond
+            ((eq status 'eintr) (shm-loop (at r0 0) y policy fd shm-cap o))
+            ((not (or (eq status 'ok) (eq status 'data)))
+             (vec (d/dt-exit-shm (at r0 0) fd) y 'closed o))
+            ((or (> (d/daemonio-n io) shm-cap) (> (d/daemon-int (len frame)) shm-cap))
+             (let ((s (send-shm-framing (at r0 0) y fd shm-cap "request exceeds shm_req_cap"
+                        (add-in o (d/daemon-int (len frame))))))
+               (shm-loop (at s 0) (at s 1) policy fd shm-cap (at s 2))))
+            (t (let* ((o1 (add-in o (d/daemon-int (len frame))))
+                      (binary (and (fx> (len frame) 0) (fx>= (byte frame 0) 1) (fx<= (byte frame 0) 3)))
+                      (s (if binary
+                           (shm-binary (at r0 0) y policy fd shm-cap frame o1)
+                           (shm-text (at r0 0) y policy fd shm-cap frame nil o1)))
+                      (action (at s 2)))
+                 (cond
+                   ((or (eq action 'continue) (eq action 'enter-shm))
+                    (shm-loop (at s 0) (at s 1) policy fd shm-cap (at s 3)))
+                   ((eq action 'detach-shm)
+                    (vec (d/dt-exit-shm (at s 0) fd) (at s 1) 'detached (at s 3)))
+                   (t (vec (d/dt-exit-shm (at s 0) fd) (at s 1) action (at s 3)))))))))))
+
+  ;; Buffered stream lines run in order, including lines after a SHM session detaches.
+  (def- (process-events a r !e !f :where (d/DaemonTransport a !e)
+                                         (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (shm-cap int) (events (list d/DaemonFrame))
+     (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (if (null events)
+      (vec x y 'continue o)
+      (let* ((event (car events)) (kind (d/daemonframe-kind event)))
+        (if (not (eq kind 'line))
+          (let ((s (send-error x y fd 'stream shm-cap 0 0 "ERR_PARSE"
+                     (if (eq kind 'nul) "NUL byte not allowed" "CR not allowed") o)))
+            (if (eq (non-v1-action policy 'stream) 'drop)
+              (vec (at s 0) (at s 1) 'drop (at s 2))
+              (process-events (at s 0) (at s 1) policy fd shm-cap (cdr events) (at s 2))))
+          (let ((s (daemon-handle-line x y policy fd 'stream shm-cap (d/daemonframe-line event) o)))
+            (cond
+              ((eq (at s 2) 'continue)
+               (process-events (at s 0) (at s 1) policy fd shm-cap (cdr events) (at s 3)))
+              ((eq (at s 2) 'detach-shm)
+               (process-events (at s 0) (at s 1) policy fd shm-cap (cdr events) (at s 3)))
+              ((eq (at s 2) 'enter-shm)
+               (let* ((entered (d/dt-enter-shm (at s 0) fd)) (io (at entered 1)))
+                 (if (not (or (eq (d/daemonio-status io) 'ok) (eq (d/daemonio-status io) 'data)))
+                   (vec (at entered 0) (at s 1) 'closed (at s 3))
+                   (let* ((fr (d/dr-flags (at s 1)))
+                          (cap (if (> (d/daemonflags-shm-cap (at fr 1)) 0)
+                                 (d/daemonflags-shm-cap (at fr 1)) shm-cap))
+                          (ring (shm-loop (at entered 0) (at fr 0) policy fd cap (at s 3))))
+                     (if (eq (at ring 2) 'detached)
+                       (process-events (at ring 0) (at ring 1) policy fd shm-cap (cdr events) (at ring 3))
+                       ring)))))
+              (t s)))))))
+
+  ;; Stream clients accept partial lines, pipelining, EOF, and signals without rescanning old bytes.
+  (def- (stream-loop a r !e !f :where (d/DaemonTransport a !e)
+                                      (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (fd i64) (shm-cap int) (st d/DaemonFrameSt)
+     (o d/DaemonOutcome)) -> (tuple a r sym d/DaemonOutcome) (!e !f)
+    (let ((stop (d/dt-stop-requested x)))
+      (if (at stop 1)
+        (vec (at stop 0) y 'continue o)
+        (let* ((cap (- (d/daemonpolicy-max-line policy) (d/daemon-int (d/daemonframest-used st))))
+               (r0 (d/dt-recv (at stop 0) fd cap 'stream)) (io (at r0 1))
+               (status (d/daemonio-status io)) (chunk (d/daemonio-data io)))
+          (cond
+            ((eq status 'eintr) (stream-loop (at r0 0) y policy fd shm-cap st o))
+            ((not (or (eq status 'ok) (eq status 'data))) (vec (at r0 0) y 'continue o))
+            ((fx= (len chunk) 0) (vec (at r0 0) y 'continue o))
+            ((> (d/daemon-int (len chunk)) cap)
+             (let ((s (send-error (at r0 0) y fd 'stream shm-cap 0 0 "ERR_INTERNAL"
+                        "line scanner failed" (add-in o (d/daemon-int (len chunk))))))
+               (vec (at s 0) (at s 1) 'continue (at s 2))))
+            (t (let* ((fed (d/daemon-frame-feed st chunk))
+                      (s (process-events (at r0 0) y policy fd shm-cap (at fed 1)
+                           (add-in o (d/daemon-int (len chunk))))))
+                 (cond
+                   ((not (eq (at s 2) 'continue)) s)
+                   ((>= (d/daemon-int (d/daemonframest-used (at fed 0)))
+                        (d/daemonpolicy-max-line policy))
+                    (let ((e (send-error (at s 0) (at s 1) fd 'stream shm-cap 0 0 "ERR_PARSE"
+                               "line exceeds max bytes" (at s 3))))
+                      (vec (at e 0) (at e 1) 'continue (at e 2))))
+                   (t (stream-loop (at s 0) (at s 1) policy fd shm-cap (at fed 0) (at s 3)))))))))))
+  ;; Serves one client; a false running result means shutdown or a SHM disconnect stops the daemon.
+  ;; A client on any other kind of endpoint is returned unread, and the caller closes it.
+  (def (daemon-serve-client a r !e !f :where (d/DaemonTransport a !e)
+                                             (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (endpoint d/DaemonEndpoint) (fd i64) (o d/DaemonOutcome)) -> (tuple a r bool d/DaemonOutcome) (!e !f)
+    (let* ((kind (d/daemonendpoint-kind endpoint)) (cap (d/daemonendpoint-shm-cap endpoint))
+           (s (cond ((not (d/daemon-transport-ok kind)) (vec x y 'drop o))
+                    ((eq kind 'shm) (shm-loop x y policy fd cap o))
+                    (t (stream-loop x y policy fd cap (d/daemon-frame-new) o))))
+           (action (at s 2)))
+      (vec (at s 0) (at s 1)
+           (or (eq action 'continue) (eq action 'detached) (eq action 'drop)) (at s 3))))
+
+  ;; Final cleanup follows C order and skips every descriptor or path this daemon doesn't own.
+  (def (daemon-cleanup a r !e !f :where (d/DaemonTransport a !e)
+                                        (d/DaemonRuntime r !f))
+    ((x a) (y r) (endpoint d/DaemonEndpoint) (listener i64) (client i64)) -> (tuple a r) (!e !f)
+    (let* ((fr (d/dr-flags y)) (y1 (d/dr-cleanup-globals (at fr 0)))
+           (x1 (if (or (d/daemonendpoint-shm-owned endpoint) (d/daemonflags-shm-owned (at fr 1)))
+                 (d/dt-close-shm x endpoint) x))
+           (x2 (if (d/daemon-fd-present client) (d/dt-close x1 client) x1))
+           (x3 (if (d/daemon-fd-present listener) (d/dt-close x2 listener) x2))
+           (y2 (d/dr-release-session y1))
+           (x4 (if (d/daemon-fd-present (d/daemonendpoint-dir-fd endpoint))
+                 (d/dt-unlink-session x3 endpoint) x3))
+           (x5 (if (and (d/daemonendpoint-owned endpoint) (eq (d/daemonendpoint-kind endpoint) 'unix)
+                        (not (equal (d/daemonendpoint-path endpoint) ""))
+                        (not (equal (d/daemonendpoint-path endpoint)
+                                    (cat (d/daemonendpoint-session-dir endpoint) "/rt.sock"))))
+                 (d/dt-unlink-path x4 (d/daemonendpoint-path endpoint)) x4))
+           (x6 (if (d/daemon-fd-present (d/daemonendpoint-lock-fd endpoint))
+                 (d/dt-close x5 (d/daemonendpoint-lock-fd endpoint)) x5))
+           (x7 (if (d/daemon-fd-present (d/daemonendpoint-dir-fd endpoint))
+                 (d/dt-close x6 (d/daemonendpoint-dir-fd endpoint)) x6))
+           (x8 (if (not (equal (d/daemonendpoint-session-dir endpoint) ""))
+                 (d/dt-rmdir-session x7 (d/daemonendpoint-session-dir endpoint)) x7)))
+      (vec x8 y2)))
+  ;; Departed clients have capture aborted and auxiliary work joined before their descriptor closes.
+  (def- (finish-client a r !e !f :where (d/DaemonTransport a !e)
+                                        (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (endpoint d/DaemonEndpoint) (fd i64) (o d/DaemonOutcome)) -> (tuple a r bool d/DaemonOutcome) (!e !f)
+    (let* ((s (daemon-serve-client x y policy endpoint fd o)) (y1 (d/dr-client-departed (at s 1))))
+      (vec (d/dt-close (at s 0) fd) y1 (at s 2) (at s 3))))
+  ;; The accept loop retries EINTR, accepts another client after EOF, and stops on shutdown or OOM.
+  (def- (accept-loop a r !e !f :where (d/DaemonTransport a !e)
+                                      (d/DaemonRuntime r !f))
+    ((x a) (y r) (policy d/DaemonPolicy) (endpoint d/DaemonEndpoint) (listener i64)
+     (o d/DaemonOutcome)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let ((stop (d/dt-stop-requested x)))
+      (if (at stop 1)
+        (vec (at stop 0) y o)
+        (let* ((r0 (d/dt-accept (at stop 0) listener)) (io (at r0 1))
+               (status (d/daemonio-status io)) (fd (d/daemonio-fd io)))
+          (cond
+            ((eq status 'eintr) (accept-loop (at r0 0) y policy endpoint listener o))
+            ((eq status 'oom)
+             (vec (if (d/daemon-fd-present fd) (d/dt-close (at r0 0) fd) (at r0 0)) y o))
+            ((or (not (or (eq status 'ok) (eq status 'data))) (not (d/daemon-fd-present fd)))
+             (vec (at r0 0) y o))
+            (t (let ((s (finish-client (at r0 0) y policy endpoint fd (add-clients o))))
+                 (if (at s 2)
+                   (accept-loop (at s 0) (at s 1) policy endpoint listener (at s 3))
+                   (vec (at s 0) (at s 1) (at s 3))))))))))
+  ;; Startup diagnostics go to the stream the C daemon used, preserving stdout tokens for supervisors.
+  (def- (emit-start a !e :where (d/DaemonTransport a !e)) ((x a) (s d/DaemonStart)) -> a !e
+    (let* ((x1 (if (equal (d/daemonstart-stdout-text s) "") x
+                 (d/dt-emit x 'stdout (d/daemonstart-stdout-text s))))
+           (x2 (if (equal (d/daemonstart-stderr-text s) "") x1
+                 (d/dt-emit x1 'stderr (d/daemonstart-stderr-text s)))))
+      x2))
+  ;; An explicit path wins; otherwise the socket lives in the session directory.
+  (def- socket-path ((spec d/TransportSpec) (s d/DaemonSession)) -> str
+    (if (equal (d/transportspec-path spec) "") (d/daemonsession-sock-path s) (d/transportspec-path spec)))
+  ;; Merges what the adapter opened with the session that already exists. The session's directory and lock
+  ;; come from its own record, so an open failure that reports no endpoint still releases them. The socket
+  ;; path is owned only when bound says so: a refused path may belong to another daemon.
+  (def- owned-endpoint ((spec d/TransportSpec) (s d/DaemonSession) (e d/DaemonEndpoint) (bound bool))
+      -> d/DaemonEndpoint
+    (let ((session-ring (equal (d/daemonendpoint-shm-path e) "")))
+      (d/make-daemonendpoint (d/transportspec-kind spec) (d/daemonendpoint-path e)
+        (and bound (d/daemonendpoint-owned e)) (d/daemonsession-session-dir s)
+        (d/daemonsession-dir-fd s) (d/daemonsession-lock-fd s)
+        (if session-ring (d/daemonsession-shm-path s) (d/daemonendpoint-shm-path e))
+        (if session-ring (d/daemonsession-shm-cap s) (d/daemonendpoint-shm-cap e))
+        (if session-ring (d/daemonsession-shm-owned s) (d/daemonendpoint-shm-owned e)))))
+  ;; Startup failures after the session exists print one line, close what was opened, and exit one.
+  (def- (abort-start a r !e !f :where (d/DaemonTransport a !e)
+                                      (d/DaemonRuntime r !f))
+    ((x a) (y r) (endpoint d/DaemonEndpoint) (listener i64) (client i64) (message str))
+      -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let* (((x1 a) (if (equal message "") x (d/dt-emit x 'stderr message)))
+           (c (daemon-cleanup x1 y endpoint listener client)))
+      (vec (at c 0) (at c 1) (d/daemonoutcome-with-exit-code (daemon-outcome-new) 1))))
+  ;; Opens the transport for a created session, serves it, and always ends in the one cleanup path.
+  (def- (run-session a r !e !f :where (d/DaemonTransport a !e)
+                                      (d/DaemonRuntime r !f))
+    ((x a) (y r) (spec d/TransportSpec) (policy d/DaemonPolicy) (session d/DaemonSession))
+      -> (tuple a r d/DaemonOutcome) (!e !f)
+    (if (and (eq (d/transportspec-kind spec) 'unix)
+             (not (d/daemon-sock-path-ok policy (socket-path spec session))))
+      (abort-start x y (owned-endpoint spec session (d/daemon-empty-endpoint) nil) -1 -1
+        "[alien-ml-rt] sock_path exceeds sun_path\n")
+      (let* ((opened (d/dt-open x spec session)) (open (at opened 1)) (raw (d/daemonopen-endpoint open))
+             (listener (d/daemonopen-listener-fd open)) (client (d/daemonopen-client-fd open))
+             (stage (d/daemonopen-stage open))
+             (endpoint (owned-endpoint spec session raw
+                         (or (d/daemonopen-ok open) (eq stage 'chmod) (eq stage 'listen)))))
+        (cond
+          ((not (d/daemonopen-ok open))
+           (abort-start (at opened 0) y endpoint listener client (d/daemonopen-error open)))
+          ((not (eq (d/daemonendpoint-kind raw) (d/transportspec-kind spec)))
+           (abort-start (at opened 0) y endpoint listener client
+             "[alien-ml-rt] opened transport doesn't match the request\n"))
+          (t (let* ((ready (d/daemon-ready-line
+                             (d/daemonsession-with-sock-path session (d/daemonendpoint-path endpoint))))
+                    ((x1 a) (if (eq (d/transportspec-kind spec) 'stdio) (at opened 0)
+                              (d/dt-emit (at opened 0) 'stdout ready)))
+                    ((served (tuple a r d/DaemonOutcome))
+                      (cond
+                        ((d/daemon-fd-present listener)
+                         (accept-loop x1 y policy endpoint listener (daemon-outcome-new)))
+                        ((d/daemon-fd-present client)
+                         (let ((s (finish-client x1 y policy endpoint client
+                                    (add-clients (daemon-outcome-new)))))
+                           (vec (at s 0) (at s 1) (at s 3))))
+                        (t (vec x1 y (d/daemonoutcome-with-exit-code (daemon-outcome-new) 1)))))
+                    (c (daemon-cleanup (at served 0) (at served 1) endpoint listener -1)))
+               (vec (at c 0) (at c 1) (at served 2))))))))
+  ;; Starts the runtime and session for a parsed configuration, then serves it.
+  (def- (start-session a r !e !f :where (d/DaemonTransport a !e)
+                                        (d/DaemonRuntime r !f))
+    ((x a) (y r) (cfg d/DaemonCfg) (spec d/TransportSpec) (policy d/DaemonPolicy)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let* ((warning (d/daemoncfg-pool-env-warning cfg))
+           (init (d/dr-init-state y cfg))
+           ((x0 a) (if (and (d/daemonstart-ok (at init 1)) (stringp warning))
+                     (d/dt-emit x 'stderr (or warning "")) x)))
+      (if (not (d/daemonstart-ok (at init 1)))
+        (vec (emit-start x0 (at init 1)) (at init 0)
+             (d/daemonoutcome-with-exit-code (daemon-outcome-new) (d/daemonstart-exit-code (at init 1))))
+        (let ((backend (d/dr-open-backend (at init 0) cfg)))
+          (if (not (d/daemonstart-ok (at backend 1)))
+            (vec (emit-start x0 (at backend 1)) (at backend 0)
+                 (d/daemonoutcome-with-exit-code (daemon-outcome-new)
+                   (d/daemonstart-exit-code (at backend 1))))
+            (let ((session0 (d/dr-create-session (at backend 0) cfg spec
+                              (d/daemonstart-session (at backend 1)))))
+              (if (not (d/daemonstart-ok (at session0 1)))
+                (vec (emit-start x0 (at session0 1)) (d/dr-shutdown-backend (at session0 0))
+                     (d/daemonoutcome-with-exit-code (daemon-outcome-new) 1))
+                (run-session x0 (at session0 0) spec policy (d/daemonstart-session (at session0 1))))))))))
+  ;; Runs startup, transport service, and cleanup. An unsupported transport fails before anything starts.
+  (def (daemon-run-config a r !e !f :where (d/DaemonTransport a !e)
+                                           (d/DaemonRuntime r !f))
+    ((x a) (y r) (cfg d/DaemonCfg) (spec d/TransportSpec) (policy d/DaemonPolicy)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (if (d/daemon-transport-ok (d/transportspec-kind spec))
+      (start-session x y cfg spec policy)
+      (vec (d/dt-emit x 'stderr (cat "[alien-ml-rt] unsupported transport: "
+                                     (str (d/transportspec-kind spec)) "\n"))
+           y (d/daemonoutcome-with-exit-code (daemon-outcome-new) 1))))
+  ;; Parent death is armed before signals, and an already-changed parent exits zero without cleanup.
+  (def- (prepare-process a !e :where (d/DaemonTransport a !e)) ((x a)) -> (tuple a bool) !e
+    (let ((armed (d/dt-arm-parent-death x)))
+      (if (at armed 1) armed (vec (d/dt-install-signals (at armed 0)) nil))))
+  ;; The exact entry parses only C arguments and always serves its owned session socket.
+  (def (daemon-run-exact a r !e !f :where (d/DaemonTransport a !e)
+                                          (d/DaemonRuntime r !f))
+    ((x a) (y r) (args (list str)) (env d/DaemonEnv)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let ((p (prepare-process x)))
+      (if (at p 1)
+        (vec (at p 0) y (daemon-outcome-new))
+        (match (d/daemon-parse-cli args env)
+          ((res/Err e)
+           (vec (d/dt-emit (at p 0) 'stderr (d/daemonclierr-message e)) y
+                (d/daemonoutcome-with-exit-code (daemon-outcome-new) (d/daemonclierr-exit-code e))))
+          ((res/Ok cfg)
+           (daemon-run-config (at p 0) y cfg (d/daemon-exact-transport) (d/daemon-exact-policy)))))))
+  ;; The standalone entry adds terminal actions and explicit transports without changing exact mode.
+  (def (daemon-run-standalone a r !e !f :where (d/DaemonTransport a !e)
+                                               (d/DaemonRuntime r !f))
+    ((x a) (y r) (args (list str)) (env d/DaemonEnv)) -> (tuple a r d/DaemonOutcome) (!e !f)
+    (let ((p (prepare-process x)))
+      (if (at p 1)
+        (vec (at p 0) y (daemon-outcome-new))
+        (match (d/daemon-parse-standalone-cli args env)
+          ((res/Err e)
+           (vec (d/dt-emit (at p 0) 'stderr (d/daemonclierr-message e)) y
+                (d/daemonoutcome-with-exit-code (daemon-outcome-new) (d/daemonclierr-exit-code e))))
+          ((res/Ok s)
+           (cond
+             ((eq (d/daemonstandalone-action s) 'help)
+              (vec (d/dt-emit (at p 0) 'stdout (d/daemon-help-text)) y (daemon-outcome-new)))
+             ((eq (d/daemonstandalone-action s) 'version)
+              (vec (d/dt-emit (at p 0) 'stdout (d/daemon-version-text)) y (daemon-outcome-new)))
+             (t (daemon-run-config (at p 0) y (d/daemonstandalone-config s)
+                  (d/daemonstandalone-transport s) (d/daemon-standalone-policy))))))))))

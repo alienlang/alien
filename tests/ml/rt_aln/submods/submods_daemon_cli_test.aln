@@ -1,0 +1,907 @@
+;;; tests/ml/rt_aln/submods/submods_daemon_cli_test.aln -- Daemon CLI and session loop tests.
+;;; The mocks are strict about queues, descriptors, dispatch counts, and event order. Exact
+;;; mode tests pin the C daemon's smaller surface, while standalone tests cover its extensions.
+
+(import result :as res)
+(import submods_daemon_cli :as d)
+(import submods_daemon_loop :as l)
+
+;; The tally keeps a check count beside failures so the final line can't hide an empty suite.
+(struct Tally (n i64) (failures (list str)))
+;; Records one check without stopping, which lets one run show every broken boundary.
+(def- check ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-failures tl) (cons label (tally-failures tl)))))
+;; Builds a repeated string from chunks, avoiding quadratic concatenation for huge numeric inputs.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (repeat-str s (fx- n 1) (cons s acc))))
+;; Builds a repeated argument list for the exact scanner's argument-count boundary.
+(def- repeat-args ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-args s (fx- n 1) (cons s acc))))
+;; Searches for a literal substring in small test output.
+(def- contains-loop ((s str) (needle str) (i i64)) -> bool
+  (cond
+    ((fx> (fx+ i (len needle)) (len s)) nil)
+    ((string-eq-at s i needle) t)
+    (t (contains-loop s needle (fx+ i 1)))))
+;; Literal substring test used for diagnostics and ordered wire output.
+(def- contains ((s str) (needle str)) -> bool (contains-loop s needle 0))
+;; Counts one runtime log entry, which is how the suite proves handlers weren't called.
+(def- count-log ((xs (list str)) (want str) (n i64)) -> i64
+  (if (null xs) n (count-log (cdr xs) want (if (equal (car xs) want) (fx+ n 1) n))))
+
+;; The transport mock consumes scripted accepts and receives in order and records real output bytes.
+;; reply-len and reply-pos follow one reply, so bad-sends counts any retry that got a copied suffix.
+(struct Mt (log (list str)) (recvs (list d/DaemonIo)) (accepts (list d/DaemonIo))
+  (open d/DaemonOpen) (parent bool) (stop-at i64) (stop-calls i64) (send-chunk i64)
+  (send-eintr i64) (pieces (list str)) (out str) (err str)
+  (reply-len i64) (reply-pos i64) (bad-sends i64) (sends i64))
+;; All bytes the peer accepted, joined once so the mock itself stays linear.
+(def- mt-sent ((x Mt)) -> str (string-join (reverse (mt-pieces x)) ""))
+;; The runtime mock owns flags and a small verb table; every guard and dispatch is visible in its log.
+(struct Mr (log (list str)) (flags d/DaemonFlags) (init d/DaemonStart) (backend d/DaemonStart)
+  (session d/DaemonStart) (dispatches i64) (binaries i64))
+;; Adds a transport event to the reversed mock log.
+(def- tlog ((x Mt) (s str)) -> Mt (mt-with-log x (cons s (mt-log x))))
+;; Adds a runtime event to the reversed mock log.
+(def- rlog ((x Mr) (s str)) -> Mr (mr-with-log x (cons s (mr-log x))))
+;; A data receive or accept result with no descriptor.
+(def- io-data ((s str)) -> d/DaemonIo (d/make-daemonio 'data -1 s (d/daemon-int (len s)) ""))
+;; A status-only transport result.
+(def- io-status ((s sym)) -> d/DaemonIo (d/make-daemonio s -1 "" 0 ""))
+;; An accepted descriptor, including the important descriptor zero.
+(def- io-fd ((fd i64)) -> d/DaemonIo (d/make-daemonio 'ok fd "" 0 ""))
+
+(impl (d/DaemonTransport Mt)
+  ;; Records parent-death arming before the loop may install signals.
+  (def dt-arm-parent-death ((x Mt)) -> (tuple Mt bool) (vec (tlog x "parent") (mt-parent x)))
+  ;; Records signal installation.
+  (def dt-install-signals ((x Mt)) -> Mt (tlog x "signals"))
+  ;; Stop becomes true at a scripted call number, or never when stop-at is zero.
+  (def dt-stop-requested ((x Mt)) -> (tuple Mt bool)
+    (let ((n (fx+ (mt-stop-calls x) 1)))
+      (vec (mt-with-stop-calls x n) (and (fx> (mt-stop-at x) 0) (fx>= n (mt-stop-at x))))))
+  ;; Keeps stdout and stderr separate because READY and backend tokens have exact streams.
+  (def dt-emit ((x Mt) (stream sym) (data str)) -> Mt
+    (let ((x1 (tlog x (cat "emit:" (str stream)))))
+      (if (eq stream 'stdout) (mt-with-out x1 (cat (mt-out x1) data))
+        (mt-with-err x1 (cat (mt-err x1) data)))))
+  ;; Returns the configured endpoint and records the parsed transport it was asked to open.
+  (def dt-open ((x Mt) (spec d/TransportSpec) (session d/DaemonSession)) -> (tuple Mt d/DaemonOpen)
+    (vec (tlog x (cat "open:" (str (d/transportspec-kind spec)) ":" (d/transportspec-path spec))) (mt-open x)))
+  ;; An empty accept queue is a hard accept error, just as an unscripted socket failure would be.
+  (def dt-accept ((x Mt) (listener i64)) -> (tuple Mt d/DaemonIo)
+    (let ((x1 (tlog x (cat "accept:" (str listener)))))
+      (if (null (mt-accepts x1)) (vec x1 (io-status 'error))
+        (vec (mt-with-accepts x1 (cdr (mt-accepts x1))) (car (mt-accepts x1))))))
+  ;; An empty receive queue is EOF; scripted chunks retain their exact boundaries.
+  (def dt-recv ((x Mt) (fd i64) (cap int) (mode sym)) -> (tuple Mt d/DaemonIo)
+    (if (null (mt-recvs x)) (vec x (io-status 'eof))
+      (vec (mt-with-recvs x (cdr (mt-recvs x))) (car (mt-recvs x)))))
+  ;; Sends may return EINTR and then accept only a configured prefix of what is left after off.
+  (def dt-send ((x Mt) (fd i64) (data str) (off i64) (mode sym)) -> (tuple Mt d/DaemonIo)
+    (if (fx> (mt-send-eintr x) 0)
+      (vec (mt-with-send-eintr x (fx- (mt-send-eintr x) 1)) (io-status 'eintr))
+      (let* ((open (fx< (mt-reply-pos x) (mt-reply-len x))) (left (fx- (len data) off))
+             (good (if open (and (fx= off (mt-reply-pos x)) (fx= (len data) (mt-reply-len x))) (fx= off 0)))
+             (n (if (and (fx> (mt-send-chunk x) 0) (fx< (mt-send-chunk x) left)) (mt-send-chunk x) left))
+             (x1 (mt-with-pieces x (cons (sub data off (fx+ off n)) (mt-pieces x))))
+             (x2 (mt-with-reply-pos (mt-with-reply-len x1 (len data)) (fx+ off n)))
+             (x3 (mt-with-sends x2 (fx+ (mt-sends x2) 1))))
+        (vec (if good x3 (mt-with-bad-sends x3 (fx+ (mt-bad-sends x3) 1)))
+             (d/make-daemonio 'ok fd "" (d/daemon-int n) "")))))
+  ;; Close records the descriptor, so descriptor zero can't disappear through an absent-fd mistake.
+  (def dt-close ((x Mt) (fd i64)) -> Mt (tlog x (cat "close:" (str fd))))
+  ;; Entering the ring succeeds unless a test scripts a different transport.
+  (def dt-enter-shm ((x Mt) (fd i64)) -> (tuple Mt d/DaemonIo)
+    (vec (tlog x (cat "enter-shm:" (str fd))) (io-fd fd)))
+  ;; Leaving the ring covers detach, disconnect, and shutdown cleanup at the transport edge.
+  (def dt-exit-shm ((x Mt) (fd i64)) -> Mt (tlog x (cat "exit-shm:" (str fd))))
+  ;; SHM close is expected only for an owned mapping.
+  (def dt-close-shm ((x Mt) (endpoint d/DaemonEndpoint)) -> Mt
+    (tlog x (cat "close-shm:" (d/daemonendpoint-shm-path endpoint))))
+  ;; Session unlink goes through the owned directory descriptor in a real adapter.
+  (def dt-unlink-session ((x Mt) (endpoint d/DaemonEndpoint)) -> Mt
+    (tlog x (cat "unlink-session:" (str (d/daemonendpoint-dir-fd endpoint)))))
+  ;; Path unlink is only for a standalone socket this daemon created itself.
+  (def dt-unlink-path ((x Mt) (path str)) -> Mt (tlog x (cat "unlink-path:" path)))
+  ;; The session directory goes last, after its descriptors close.
+  (def dt-rmdir-session ((x Mt) (path str)) -> Mt (tlog x (cat "rmdir:" path))))
+
+;; The C bulk verbs, which handle_line dispatches during a capture for their handler to refuse.
+(def- bulk-verbs () -> (list str)
+  (list "UPLOAD_MULTI" "UPLOAD_MULTI_INTO" "DOWNLOAD_MULTI" "DOWNLOAD_MULTI_ARENA"
+        "DOWNLOAD_MULTI_INLINE" "DOWNLOAD_MULTI_ARENA_WAIT" "DOWNLOAD_MULTI_ARENA_ASYNC" "UL_RUN_DL"))
+;; True when xs holds s.
+(def- has-str ((xs (list str)) (s str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) s) t) (t (has-str (cdr xs) s))))
+;; The mock verb table makes poisoning, blobs, SHM, errors, stops, and unknown verbs observable.
+(def- mock-reply ((verb str) (rest str) (id int) (append-out bool) (f d/DaemonFlags)) -> d/DaemonReply
+  (cond
+    ((has-str (bulk-verbs) verb)
+     (if (d/daemonflags-capturing f)
+       (d/daemon-err-reply "ERR_CAPTURE" "bulk I/O is not allowed during CUDA Graph capture")
+       (d/daemon-ok-reply "bulk")))
+    ((equal verb "PING") (d/daemon-ok-reply "PONG"))
+    ((equal verb "BLOB_READ") (d/daemon-ok-reply "blob"))
+    ((equal verb "SHM_ENTER") (d/make-daemonreply 'enter-shm "SHM_READY" "" "" 0 t ""))
+    ((and (equal verb "SHM_DETACH") (not (equal rest "")))
+     (d/daemon-err-reply "ERR_PARSE" "SHM_DETACH takes no args"))
+    ((and (equal verb "SHM_DETACH") (not (d/daemonflags-shm-active f)))
+     (d/daemon-err-reply "ERR_INVALID_ARG" "SHM_DETACH requires active SHM session"))
+    ((equal verb "SHM_DETACH") (d/make-daemonreply 'detach-shm "SHM_DETACHED" "" "" 0 t ""))
+    ((equal verb "FAIL") (d/make-daemonreply 'err "" "ERR_CUDA" "boom" 3 t ""))
+    ((equal verb "POISON_FAIL") (d/daemon-err-reply "ERR_CUDA" "launch failed"))
+    ((equal verb "BIG") (d/daemon-ok-reply (repeat-str "x" 90 nil)))
+    ((equal verb "HUGE") (d/daemon-ok-reply (repeat-str "0123456789abcdef" 131072 nil)))
+    ((equal verb "PLAN_RUN")
+     (if append-out (d/make-daemonreply 'raw "" "" "" 0 t (cat "OK " (str id) " 5\nBYTES")) (d/daemon-ok-reply "5")))
+    ((equal verb "POISON_ME") (d/daemon-ok-reply "must-not-appear"))
+    ((equal verb "STOP_OK") (d/make-daemonreply 'ok "last" "" "" 0 nil ""))
+    ((equal verb "STOP_ERR") (d/make-daemonreply 'err "" "ERR_IO" "last" 0 nil ""))
+    ((equal verb "STOP_RAW") (d/make-daemonreply 'raw "" "" "" 0 nil "RAW\n"))
+    ((or (equal verb "DOWNLOAD") (equal verb "DOWNLOAD_INLINE") (equal verb "DIST_DESTROY"))
+     (d/daemon-ok-reply "done"))
+    (t (d/daemon-err-reply "ERR_PARSE" "unknown verb"))))
+;; Entering and leaving the ring change the active flag, and two verbs poison the session.
+(def- mock-flags ((f d/DaemonFlags) (verb str) (reply d/DaemonReply)) -> d/DaemonFlags
+  (let ((kind (d/daemonreply-kind reply)))
+    (d/make-daemonflags
+      (or (d/daemonflags-poisoned f) (equal verb "POISON_ME") (equal verb "POISON_FAIL"))
+      (d/daemonflags-capturing f) (d/daemonflags-inproc f)
+      (or (eq kind 'enter-shm) (and (d/daemonflags-shm-active f) (not (eq kind 'detach-shm))))
+      (d/daemonflags-shm-owned f) (d/daemonflags-shm-cap f))))
+;; A 0x03 frame: flags, body length, reserved zeros, the update, then an optional chained request.
+(def- bulk-frame ((flags i64) (body str) (line str)) -> str
+  (cat (bytes-byte 3) (bytes-byte flags) (repeat-str (bytes-byte 0) 2 nil) (bytes-byte (len body))
+       (repeat-str (bytes-byte 0) 7 nil) body line))
+
+(impl (d/DaemonRuntime Mr)
+  ;; State initialization can be scripted to fail before backend work.
+  (def dr-init-state ((x Mr) (cfg d/DaemonCfg)) -> (tuple Mr d/DaemonStart)
+    (vec (rlog x "init") (mr-init x)))
+  ;; Backend opening carries its C exit code and both output streams.
+  (def dr-open-backend ((x Mr) (cfg d/DaemonCfg)) -> (tuple Mr d/DaemonStart)
+    (vec (rlog x (cat "backend:" (d/daemoncfg-backend cfg))) (mr-backend x)))
+  ;; Session creation is separate so its failure can check backend shutdown.
+  (def dr-create-session ((x Mr) (cfg d/DaemonCfg) (spec d/TransportSpec) (s d/DaemonSession))
+      -> (tuple Mr d/DaemonStart)
+    (vec (rlog x "session") (mr-session x)))
+  ;; Backend-only shutdown is distinct from full session cleanup.
+  (def dr-shutdown-backend ((x Mr)) -> Mr (rlog x "shutdown-backend"))
+  ;; Flags are read directly; logging them would drown the guard order these tests inspect.
+  (def dr-flags ((x Mr)) -> (tuple Mr d/DaemonFlags) (vec x (mr-flags x)))
+  ;; Hybrid invalidation happens after V1 recognition and before request-id refusal.
+  (def dr-hybrid-note ((x Mr) (keep bool)) -> Mr (rlog x (if keep "hybrid:keep" "hybrid:drop")))
+  ;; Pool reclaim records its verb, including the scoped teardown verbs that must skip it.
+  (def dr-pool-reclaim ((x Mr) (verb str)) -> Mr (rlog x (cat "pool:" verb)))
+  ;; The bulk guard sees an empty verb for malformed tokens, just as C does.
+  (def dr-bulk-guard ((x Mr) (verb str)) -> Mr (rlog x (cat "guard:" verb)))
+  ;; Dispatch is the only handler entry, so its count proves poisoned arguments and blobs stayed untouched.
+  (def dr-dispatch ((x Mr) (request d/DaemonRequest)) -> (tuple Mr d/DaemonReply)
+    (let* ((verb (d/daemonrequest-verb request)) (rest (d/daemonrequest-rest request)) (f (mr-flags x))
+           (append-out (d/daemonrequest-append-out request))
+           (reply (mock-reply verb rest (d/daemonrequest-req-id request) append-out f)))
+      (vec (mr-with-flags
+             (mr-with-dispatches (rlog x (cat (if append-out "append:" "dispatch:") verb ":" rest))
+               (fx+ (mr-dispatches x) 1))
+             (mock-flags f verb reply))
+           reply)))
+  ;; Binary SHM frames have their own runtime entry. Uploads answer with exact bytes; a 0x03 update that
+  ;; succeeds hands back its chained line; "B" plays an adapter that tries to detach on its own.
+  (def dr-shm-binary ((x Mr) (frame str)) -> (tuple Mr d/DaemonReply)
+    (vec (mr-with-binaries (rlog x "binary") (fx+ (mr-binaries x) 1))
+         (if (not (fx= (byte frame 0) 3))
+           (if (equal (sub frame 1 (len frame)) "B")
+             (d/make-daemonreply 'detach-shm "SHM_DETACHED" "" "" 0 t "")
+             (d/make-daemonreply 'raw "" "" "" 0 t "BINOK\n"))
+           (let* ((from (fx+ 12 (byte frame 4))) (body (sub frame 12 from)) (line (sub frame from (len frame))))
+             (cond
+               ((equal body "bad") (d/daemon-err-reply "ERR_INVALID_ARG" "bad update"))
+               ((equal line "") (d/make-daemonreply 'raw "" "" "" 0 t "OK 11\n"))
+               (t (d/make-daemonreply (if (fx= (byte frame 1) 1) 'chain-read 'chain)
+                    "" "" "" 0 t line)))))))
+  ;; Error cleanup aborts an open capture once and reports whether it actually did so.
+  (def dr-error-cleanup ((x Mr)) -> (tuple Mr bool)
+    (let* ((f (mr-flags x)) (was (d/daemonflags-capturing f)))
+      (vec (mr-with-flags (rlog x "error-cleanup")
+             (d/make-daemonflags (d/daemonflags-poisoned f) nil (d/daemonflags-inproc f)
+               (d/daemonflags-shm-active f) (d/daemonflags-shm-owned f) (d/daemonflags-shm-cap f))) was)))
+  ;; A departed client gets capture abort and auxiliary join before its descriptor closes.
+  (def dr-client-departed ((x Mr)) -> Mr (rlog x "departed"))
+  ;; Global runtime cleanup starts final teardown.
+  (def dr-cleanup-globals ((x Mr)) -> Mr (rlog x "globals"))
+  ;; Session resources are released after descriptors and before session files are unlinked.
+  (def dr-release-session ((x Mr)) -> Mr (rlog x "release")))
+
+;; A normal owned session with a small SHM cap keeps overflow tests fast.
+(def- test-session ((cap int)) -> d/DaemonSession
+  (d/make-daemonsession "/tmp/sess" "/tmp/sess/rt.sock" 7 8 "cpu" "/tmp/sess/rpc.shm" cap t))
+;; A successful startup stage carrying the test session.
+(def- start-ok ((cap int)) -> d/DaemonStart
+  (d/make-daemonstart t 0 "" "" (test-session cap) 'session))
+;; A fresh runtime mock with ordinary flags and successful startup.
+(def- mr-new () -> Mr
+  (make-mr nil (d/make-daemonflags nil nil nil nil nil 64) (start-ok 64) (start-ok 64) (start-ok 64) 0 0))
+;; The exact owned Unix endpoint opened by the transport mock.
+(def- unix-open ((listener i64) (cap int)) -> d/DaemonOpen
+  (d/make-daemonopen t listener -1
+    (d/make-daemonendpoint 'unix "/tmp/sess/rt.sock" t "/tmp/sess" 7 8 "/tmp/sess/rpc.shm" cap t)
+    "" 'listen))
+;; A direct endpoint for stdio or SHM, with no listener to accept from.
+(def- direct-open ((kind sym) (path str) (fd i64) (cap int)) -> d/DaemonOpen
+  (d/make-daemonopen t -1 fd
+    (d/make-daemonendpoint kind path (eq kind 'shm) "/tmp/sess" 7 8 "/tmp/sess/rpc.shm" cap
+      (eq kind 'shm)) "" 'open))
+;; A fresh transport mock opening the exact Unix listener on descriptor nine.
+(def- mt-new () -> Mt (make-mt nil nil nil (unix-open 9 64) nil 0 0 0 0 nil "" "" 0 0 0 0))
+;; Scripts accepts and receives without rebuilding every mock field at each call site.
+(def- script ((x Mt) (accepts (list d/DaemonIo)) (recvs (list d/DaemonIo))) -> Mt
+  (mt-with-recvs (mt-with-accepts x accepts) recvs))
+;; Returns a parsed exact config or a marker config whose backend makes failure obvious.
+(def- cfg-or-bad ((r (res/Result d/DaemonCfg d/DaemonCliErr))) -> d/DaemonCfg
+  (match r ((res/Ok c) c)
+    ((res/Err e) (d/make-daemoncfg (cat "bad:" (d/daemonclierr-message e)) -1 -1 nil nil nil 0 nil nil nil))))
+;; Returns an exact CLI error message, or an empty string when parsing unexpectedly succeeds.
+(def- cfg-error ((r (res/Result d/DaemonCfg d/DaemonCliErr))) -> str
+  (match r ((res/Ok c) "") ((res/Err e) (d/daemonclierr-message e))))
+;; Parses exact arguments in an empty environment.
+(def- exact ((args (list str))) -> (res/Result d/DaemonCfg d/DaemonCliErr)
+  (d/daemon-parse-cli args (d/daemon-empty-env)))
+;; Returns a standalone error message, or an empty string on success.
+(def- standalone-error ((r (res/Result d/DaemonStandalone d/DaemonCliErr))) -> str
+  (match r ((res/Ok s) "") ((res/Err e) (d/daemonclierr-message e))))
+;; Extracts a standalone result; failures become a version action that assertions won't confuse with serve.
+(def- standalone-or-bad ((r (res/Result d/DaemonStandalone d/DaemonCliErr))) -> d/DaemonStandalone
+  (match r ((res/Ok s) s)
+    ((res/Err e) (d/make-daemonstandalone 'bad (cfg-or-bad (exact nil)) (d/daemon-exact-transport)))))
+;; An environment with only the device fallback set.
+(def- env-device ((s (? str))) -> d/DaemonEnv (d/make-daemonenv s nil nil nil nil nil nil))
+;; An environment with only the standalone transport and path set.
+(def- env-transport ((kind str) (path (? str))) -> d/DaemonEnv
+  (d/make-daemonenv nil nil nil nil nil kind path))
+;; The runtime mock in the middle of a CUDA Graph capture, or poisoned.
+(def- mr-state ((poisoned bool) (capturing bool)) -> Mr
+  (mr-with-flags (mr-new) (d/make-daemonflags poisoned capturing nil nil nil 64)))
+;; Serves scripted clients in exact mode with the given runtime.
+(def- run-exact ((x Mt) (y Mr)) -> (tuple Mt Mr d/DaemonOutcome)
+  (l/daemon-run-config x y (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+;; Serves scripted clients on an explicit standalone socket path.
+(def- run-unix ((x Mt) (y Mr)) -> (tuple Mt Mr d/DaemonOutcome)
+  (l/daemon-run-standalone x y (list "--unix" "/tmp/mine.sock") (d/daemon-empty-env)))
+
+;; Every standalone spelling must stay unknown in exact mode, including help.
+(def- exact-rejects ((args (list (list str))) (tl Tally)) -> Tally
+  (if (null args) tl
+    (exact-rejects (cdr args)
+      (check (cat "exact rejects " (nth 0 (car args)))
+        (contains (cfg-error (exact (car args))) (cat "unknown argument: " (nth 0 (car args)))) tl))))
+;; Exact CLI boundaries cover precedence, duplicates, huge numbers, environment scope, and exits.
+(def- cli-tests ((tl Tally)) -> Tally
+  (let* ((base (cfg-or-bad (exact nil))) (serve (cfg-or-bad (exact (list "--serve" "--serve"))))
+         (late-device (cfg-or-bad (exact (list "--backend" "bogus" "--device" "cuda:2"))))
+         (late-backend (cfg-or-bad (exact (list "--backend" "cpu" "--backend" "cuda" "--device" "3"))))
+         (env (cfg-or-bad (d/daemon-parse-cli nil (env-device "0007"))))
+         (cpu-env (cfg-or-bad (d/daemon-parse-cli (list "--backend" "cpu") (env-device "bogus"))))
+         (auto-env (cfg-or-bad (d/daemon-parse-cli (list "--device" "auto") (env-device "5"))))
+         (flags (cfg-or-bad (d/daemon-parse-cli nil
+                              (d/make-daemonenv nil "1" "yes" "12" nil nil nil))))
+         (pool-bad (cfg-or-bad (d/daemon-parse-cli nil
+                                 (d/make-daemonenv nil nil nil "12MB" nil nil nil)))))
+    (->> (exact-rejects (list (list "--stdio") (list "--unix" "/tmp/x") (list "--tcp")
+                              (list "--shm" "/tmp/x") (list "--port" "1") (list "--help")
+                              (list "--version") (list "serve") (list "--backend=cpu")) tl)
+      (check "exact defaults" (and (equal (d/daemoncfg-backend base) "auto")
+                                   (= (d/daemoncfg-device-id base) 0)
+                                   (not (d/daemoncfg-device-set base))))
+      (check "serve repeats" (d/daemoncfg-serve-seen serve))
+      (check "later named device replaces backend" (and (equal (d/daemoncfg-backend late-device) "cuda")
+                                                         (= (d/daemoncfg-device-id late-device) 2)))
+      (check "later backend wins" (and (equal (d/daemoncfg-backend late-backend) "cuda")
+                                       (= (d/daemoncfg-device-id late-backend) 3)))
+      (check "backend after bad named value still validates"
+        (contains (cfg-error (exact (list "--device" "cuda:2" "--backend" "bogus"))) "invalid --backend"))
+      (check "device duplicate" (contains (cfg-error (exact (list "--device" "1" "--device" "2")))
+                                  "exactly one"))
+      (check "backend missing" (equal (cfg-error (exact (list "--backend")))
+                                      "[alien-ml-rt] --backend requires a value\n"))
+      (check "device missing" (contains (cfg-error (exact (list "--device"))) "exactly one"))
+      (check "cpu colon rejected" (contains (cfg-error (exact (list "--device" "cpu:0"))) "invalid --device"))
+      (check "auto colon rejected" (contains (cfg-error (exact (list "--device" "auto:0"))) "invalid --device"))
+      (check "negative device" (contains (cfg-error (exact (list "--device" "-1"))) "invalid --device"))
+      (check "plus device" (contains (cfg-error (exact (list "--device" "+1"))) "invalid --device"))
+      (check "device int max" (= (d/daemoncfg-device-id (cfg-or-bad (exact (list "--device" "2147483647"))))
+                                 2147483647))
+      (check "device past int max" (contains (cfg-error (exact (list "--device" "2147483648"))) "invalid"))
+      (check "huge device linear refusal"
+        (contains (cfg-error (exact (list "--device" (repeat-str "9" 20000 nil)))) "invalid --device"))
+      (check "many leading zeroes" (= (d/daemoncfg-device-id
+                                         (cfg-or-bad (exact (list "--device" (cat (repeat-str "0" 5000 nil) "7"))))) 7))
+      (check "vulkan ordinal" (contains (cfg-error (exact (list "--device" "vulkan:1"))) "only vulkan:0"))
+      (check "metal ordinal parses for runtime" (= (d/daemoncfg-device-id
+                                                     (cfg-or-bad (exact (list "--device" "metal:2")))) 2))
+      (check "too many args" (equal (cfg-error (exact (repeat-args "--serve" 257 nil)))
+                                    "[alien-ml-rt] unknown argument: --serve\n"))
+      (check "256 args accepted" (equal (cfg-error (exact (repeat-args "--serve" 256 nil))) ""))
+      (check "env device" (and (= (d/daemoncfg-device-id env) 7) (d/daemoncfg-device-set env)))
+      (check "cpu ignores bad env device" (equal (d/daemoncfg-backend cpu-env) "cpu"))
+      (check "auto device permits env" (= (d/daemoncfg-device-id auto-env) 5))
+      (check "bad env device" (contains (cfg-error (d/daemon-parse-cli nil (env-device "-2")))
+                                         "invalid ALIEN_ML_DEVICE_ID"))
+      (check "empty env device ignored" (not (d/daemoncfg-device-set
+                                                (cfg-or-bad (d/daemon-parse-cli nil (env-device ""))))))
+      (check "env flags exact one" (and (d/daemoncfg-deterministic flags) (not (d/daemoncfg-tf32 flags))))
+      (check "pool cap bytes" (= (d/daemoncfg-pool-cap-bytes flags) 12582912))
+      (check "pool warning" (and (= (d/daemoncfg-pool-cap-bytes pool-bad) 0)
+                                 (contains (or (d/daemoncfg-pool-env-warning pool-bad) "") "12MB")))
+      (check "pool long spelling malformed"
+        (stringp (d/daemoncfg-pool-env-warning (cfg-or-bad (d/daemon-parse-cli nil
+                                                    (d/make-daemonenv nil nil nil "0000000001" nil nil nil)))))))))
+;; Standalone tests cover transports, paths, conflicts, actions, and environment fallback.
+(def- standalone-tests ((tl Tally)) -> Tally
+  (let* ((parse (lambda (args) (d/daemon-parse-standalone-cli args (d/daemon-empty-env))))
+         (kind-of (lambda (r) (d/transportspec-kind (d/daemonstandalone-transport (standalone-or-bad r)))))
+         (unix (d/daemonstandalone-transport (standalone-or-bad (parse (list "--unix" "/tmp/rt.sock")))))
+         (env-shm (d/daemon-parse-standalone-cli nil (env-transport "shm" "/tmp/ring")))
+         (long107 (cat "/" (repeat-str "a" 106 nil))) (long108 (cat "/" (repeat-str "a" 107 nil))))
+    (->> tl
+      (check "stdio spec" (eq (kind-of (parse (list "--stdio"))) 'stdio))
+      (check "unix spec" (and (eq (d/transportspec-kind unix) 'unix)
+                              (equal (d/transportspec-path unix) "/tmp/rt.sock")
+                              (d/transportspec-owned unix)))
+      (check "shm spec" (eq (kind-of env-shm) 'shm))
+      (check "default is the session socket" (eq (kind-of (parse nil)) 'unix))
+      (check "transport conflict" (contains (standalone-error (parse (list "--stdio" "--shm" "/tmp/x")))
+                                            "only one transport"))
+      (check "unix path 107" (equal (standalone-error (parse (list "--unix" long107))) ""))
+      (check "unix path 108" (contains (standalone-error (parse (list "--unix" long108))) "invalid"))
+      (check "path control" (contains (standalone-error (parse (list "--shm" (cat "/tmp/" (bytes-byte 10) "x"))))
+                                      "invalid"))
+      (check "help extra" (contains (standalone-error (parse (list "--help" "--stdio"))) "takes no other"))
+      (check "flag beats bad env transport"
+        (eq (kind-of (d/daemon-parse-standalone-cli (list "--stdio") (env-transport "bogus" nil))) 'stdio))
+      (check "bad env transport"
+        (contains (standalone-error (d/daemon-parse-standalone-cli nil (env-transport "pipe" nil)))
+                  "ALIEN_ML_RT_TRANSPORT")))))
+;; Runs one terminal action in the given environment: exact text, exit zero, and no runtime work.
+(def- action-ok ((arg str) (env d/DaemonEnv) (want str)) -> bool
+  (let ((run (l/daemon-run-standalone (mt-new) (mr-new) (list arg) env)))
+    (and (equal (mt-out (at run 0)) want) (equal (mt-err (at run 0)) "")
+         (fx= (d/daemonoutcome-exit-code (at run 2)) 0) (null (mr-log (at run 1))))))
+;; Help and version must work in exactly the environments that make serving fail.
+(def- action-tests ((envs (list d/DaemonEnv)) (n i64) (tl Tally)) -> Tally
+  (if (null envs) tl
+    (let* ((env (car envs)) (serve (l/daemon-run-standalone (mt-new) (mr-new) nil env)))
+      (action-tests (cdr envs) (fx+ n 1)
+        (->> tl
+          (check (cat "M6 --help ignores bad env " (str n)) (action-ok "--help" env (d/daemon-help-text)))
+          (check (cat "M6 --version ignores bad env " (str n)) (action-ok "--version" env (d/daemon-version-text)))
+          (check (cat "M6 serving still refuses bad env " (str n))
+            (and (fx= (d/daemonoutcome-exit-code (at serve 2)) 1) (null (mr-log (at serve 1)))
+                 (contains (mt-err (at serve 0)) "invalid "))))))))
+;; The kind of the first line when it arrives in two receives.
+(def- split-kind ((a str) (b str)) -> sym
+  (let ((fed (d/daemon-frame-feed (at (d/daemon-frame-feed (d/daemon-frame-new) a) 0) b)))
+    (d/daemonframe-kind (nth 0 (at fed 1)))))
+;; Pure boundaries pin headers, sanitization, truncation, framing, handles, blobs, and startup text.
+(def- pure-tests ((tl Tally)) -> Tally
+  (let* ((h (d/daemon-parse-header (cat " \tV1\t18446744073709551615  SHM_ENTER \targs")))
+         (framed0 (d/daemon-frame-feed (d/daemon-frame-new) (cat "a" (bytes-byte 13) "b")))
+         (framed1 (d/daemon-frame-feed (at framed0 0) (cat (bytes-byte 0) "c\nnext\npart")))
+         (err (d/daemon-fmt-err 9 -2 "ERR_PARSE" (repeat-str "x" 2000 nil) t)))
+    (->> tl
+      (check "u64 request id" (and (d/daemonheader-req-ok h)
+                                   (= (d/daemonheader-req-id h) 18446744073709551615)
+                                   (d/daemonheader-shm h) (equal (d/daemonheader-rest h) "args")))
+      (check "request id overflow" (not (d/daemonheader-req-ok
+                                           (d/daemon-parse-header "V1 18446744073709551616 PING"))))
+      (check "H1 download flag" (and (d/daemonheader-download (d/daemon-parse-header "V1 2 DOWNLOAD x"))
+                                     (d/daemonheader-download (d/daemon-parse-header "V1 2 DOWNLOAD_INLINE x"))
+                                     (not (d/daemonheader-download
+                                            (d/daemon-parse-header "V1 2 DOWNLOAD_MULTI x")))))
+      (check "verb boundaries" (and (d/daemon-verb-ok "A") (d/daemon-verb-ok (repeat-str "A" 64 nil))
+                                    (not (d/daemon-verb-ok (repeat-str "A" 65 nil)))
+                                    (not (d/daemon-verb-ok "A_")) (not (d/daemon-verb-ok "1A"))
+                                    (not (d/daemon-verb-ok "A-B"))))
+      (check "clean wire" (equal (d/daemon-clean-wire (cat "a" (bytes-byte 10) (bytes-byte 13)
+                                                           (bytes-byte 127) (bytes-byte 200)
+                                                           (bytes-byte 0) "hidden"))
+                                 (cat "a???" (bytes-byte 200))))
+      (check "ok empty payload" (equal (d/daemon-fmt-ok 7 "") "OK 7\n"))
+      (check "err truncation" (and (fx= (len err) 1023) (fx= (byte err 1022) 10)
+                                   (string-eq-at err 0 "ERR 9 -2 ERR_PARSE ")))
+      (check "frame bad priority" (and (eq (d/daemonframe-kind (nth 0 (at framed1 1))) 'nul)
+                                       (eq (d/daemonframe-kind (nth 1 (at framed1 1))) 'line)
+                                       (fx= (d/daemonframest-used (at framed1 0)) 4)))
+      (check "bad bytes survive a receive boundary"
+        (and (eq (split-kind (cat "a" (bytes-byte 13)) "b\n") 'cr) (eq (split-kind "a" (cat (bytes-byte 13) "\n")) 'cr)
+             (eq (split-kind (cat "a" (bytes-byte 0)) (cat "b" (bytes-byte 13) "\n")) 'nul)
+             (eq (split-kind "a" "b\n") 'line)))
+      (check "shm embedded lf" (eq (d/daemonframe-kind (d/daemon-shm-text "a\nb\n")) 'lf))
+      (check "shm one lf" (equal (d/daemonframe-line (d/daemon-shm-text "V1 1 PING\n")) "V1 1 PING"))
+      (check "fd zero present" (and (d/daemon-fd-present 0) (not (d/daemon-fd-present -1))))
+      (check "handle zero refused" (and (not (d/daemon-handle-shape-ok 0))
+                                         (not (d/daemon-handle-shape-ok 1))
+                                         (not (d/daemon-handle-shape-ok 32768))
+                                         (d/daemon-handle-shape-ok 32769)))
+      (check "blob caps" (and (d/daemon-blob-read-ok 268435456) (not (d/daemon-blob-read-ok 268435457))
+                              (d/daemon-tensor-blob-ok 4294967296)
+                              (not (d/daemon-blob-table-ok 2048 1)) (not (d/daemon-blob-table-ok 0 0))))
+      (check "session base" (and (equal (d/daemon-session-base 67108864 "/x") "/dev/shm")
+                                 (equal (d/daemon-session-base 0 "/x") "/x")
+                                 (equal (d/daemon-session-base 0 "relative") "/tmp")))
+      (check "ready" (equal (d/daemon-ready-line (test-session 64)) "READY /tmp/sess/rt.sock /tmp/sess cpu\n"))
+      (check "metal exit" (fx= (d/daemonstart-exit-code (d/daemon-backend-failure 'metal "")) 3))
+      (check "vulkan exit" (fx= (d/daemonstart-exit-code
+                                  (d/daemon-backend-failure 'vulkan-unavailable "none")) 4))
+      (check "constants" (and (= (d/daemon-max-line-bytes) 16777216) (fx= (d/daemon-listen-backlog) 4)
+                              (fx= (d/daemon-socket-mode) 384) (fx= (d/daemon-session-dir-mode) 448))))))
+
+;; Full runs check lifecycle and output together, because either one alone can hide a broken loop.
+(def- loop-tests ((tl Tally)) -> Tally
+  (let* ((mt0 (mt-with-send-eintr (mt-with-send-chunk
+                                     (script (mt-new) (list (io-status 'eintr) (io-fd 0))
+                                       (list (io-status 'eintr) (io-data "V1 1 PI")
+                                             (io-data "NG\nV1 2 SHUTDOWN ignored args\nV1 3 PING\n"))) 3) 1))
+         (run (l/daemon-run-exact mt0 (mr-new) (list "--serve" "--backend" "cpu") (d/daemon-empty-env)))
+         (eof-mt (script (mt-new) (list (io-fd 4) (io-fd 5))
+                   (list (io-data "V1 1 PING") (io-status 'eof) (io-data "V1 2 SHUTDOWN\n"))))
+         (eof (l/daemon-run-config eof-mt (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport)
+                (d/daemon-exact-policy)))
+         (small (d/daemonpolicy-with-max-line (d/daemon-exact-policy) 16))
+         (over (l/daemon-run-config (script (mt-new) (list (io-fd 4)) (list (io-data "1234567890123456")))
+                 (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) small))
+         (frame (l/daemon-run-config
+                  (script (mt-new) (list (io-fd 4))
+                    (list (io-data (cat "bad" (bytes-byte 0) "x\nbad" (bytes-byte 13)
+                                        "x\nV1 4 PING\n"))))
+                  (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy))))
+    (->> tl
+      (check "exact run output" (and (equal (mt-out (at run 0)) "READY /tmp/sess/rt.sock /tmp/sess cpu\n")
+                                     (equal (mt-sent (at run 0)) "OK 1 PONG\nOK 2 BYE\n")
+                                     (fx= (mr-dispatches (at run 1)) 1)
+                                     (= (d/daemonoutcome-clients (at run 2)) 1)))
+      (check "exact teardown transport order"
+        (equal (reverse (mt-log (at run 0)))
+               (list "parent" "signals" "open:unix:" "emit:stdout" "accept:9" "accept:9"
+                     "close:0" "close-shm:/tmp/sess/rpc.shm" "close:9" "unlink-session:7"
+                     "close:8" "close:7" "rmdir:/tmp/sess")))
+      (check "exact teardown runtime order"
+        (equal (reverse (mr-log (at run 1)))
+               (list "init" "backend:cpu" "session" "hybrid:drop" "pool:PING" "guard:PING"
+                     "dispatch:PING:" "hybrid:drop" "pool:SHUTDOWN" "guard:SHUTDOWN" "departed"
+                     "globals" "release")))
+      (check "eof accepts another client" (and (= (d/daemonoutcome-clients (at eof 2)) 2)
+                                               (equal (mt-sent (at eof 0)) "OK 2 BYE\n")))
+      (check "overlong client only" (contains (mt-sent (at over 0)) "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
+      (check "nul cr then ping" (and (contains (mt-sent (at frame 0)) "NUL byte not allowed")
+                                     (contains (mt-sent (at frame 0)) "CR not allowed")
+                                     (contains (mt-sent (at frame 0)) "OK 4 PONG"))))))
+;; Guard tests check dispatch counts beside exact wire bytes, so a guard that moves or vanishes shows up.
+(def- guard-tests ((tl Tally)) -> Tally
+  (let* ((poisoned (mr-with-flags (mr-new) (d/make-daemonflags t nil nil nil nil 64)))
+         (poison (l/daemon-run-config
+                   (script (mt-new) (list (io-fd 4))
+                     (list (io-data (cat "V1 1 PING\nV1 2 BLOB_READ 0\nV1 3 DOWNLOAD 0\n"
+                                         "V1 4 SHM_ENTER\nV1 5 QUIT\nV1 6 WHAT_EVER x\n"
+                                         "V1 7 SHUTDOWN now\n"))))
+                   poisoned (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (quit (l/daemon-serve-client (script (mt-new) nil (list (io-data "V1 1 QUIT\n"))) poisoned
+                 (d/daemon-standalone-policy) (d/daemonopen-endpoint (unix-open 9 64)) 0
+                 (l/daemon-outcome-new)))
+         (inproc (l/daemon-run-config (script (mt-new) (list (io-fd 4)) (list (io-data "V1 1 SHM_ENTER\n")))
+                   (mr-with-flags (mr-new) (d/make-daemonflags nil nil t nil nil 64)) (cfg-or-bad (exact nil))
+                   (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (mixed (l/daemon-run-config
+                  (script (mt-new) (list (io-fd 4))
+                    (list (io-data (cat "hello\nV1 nope PING\nV1 3 bad-verb\nV1 4 NOPE\n"
+                                        "V1 5 DIST_DESTROY\nV1 6 FAIL\nV1 7 POISON_ME\n"))))
+                  (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy))))
+    (->> tl
+      (check "poison zero handlers" (and (fx= (mr-dispatches (at poison 1)) 0)
+                                         (= (d/daemonoutcome-errors (at poison 2)) 6)
+                                         (contains (mt-sent (at poison 0)) "OK 7 BYE\n")
+                                         (not (contains (mt-sent (at poison 0)) "PONG"))))
+      (check "standalone quit poisoned" (and (not (at quit 2)) (equal (mt-sent (at quit 0)) "OK 1 BYE\n")))
+      (check "inproc shm before guard" (and (contains (mt-sent (at inproc 0)) "ERR_UNSUPPORTED")
+                                            (fx= (count-log (mr-log (at inproc 1)) "guard:SHM_ENTER" 0) 0)))
+      (check "header and verb errors" (and (contains (mt-sent (at mixed 0)) "expected V1")
+                                           (contains (mt-sent (at mixed 0)) "invalid req_id")
+                                           (fx= (count-log (mr-log (at mixed 1)) "guard:" 0) 1)
+                                           (contains (mt-sent (at mixed 0)) "unknown verb")))
+      (check "pool scoped teardown skip" (fx= (count-log (mr-log (at mixed 1)) "pool:DIST_DESTROY" 0) 0))
+      (check "handler error op" (contains (mt-sent (at mixed 0)) "ERR 6 3 ERR_CUDA boom\n"))
+      (check "poisoning handler can't return ok" (and (contains (mt-sent (at mixed 0))
+                                                                  "ERR 7 0 ERR_SESSION_POISONED")
+                                                      (not (contains (mt-sent (at mixed 0)) "must-not-appear")))))))
+;; SHM tests cover detach with buffered stream work, disconnect, binary frames, and both caps.
+(def- shm-tests ((tl Tally)) -> Tally
+  (let* ((ring (l/daemon-run-config
+                 (script (mt-new) (list (io-fd 4))
+                   (list (io-data "V1 1 SHM_ENTER\nV1 9 PING\n") (io-data "V1 2 PING\n")
+                         (io-data (cat (bytes-byte 1) "binary")) (io-data "a\nb\n")
+                         (io-data "V1 3 SHM_DETACH\n")))
+                 (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (gone (l/daemon-run-config
+                 (script (mt-new) (list (io-fd 4) (io-fd 5))
+                   (list (io-data "V1 1 SHM_ENTER\n") (io-status 'eof)))
+                 (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (caps (l/daemon-run-config
+                 (script (mt-new) (list (io-fd 4))
+                   (list (io-data "V1 1 SHM_ENTER\n") (io-data (repeat-str "x" 65 nil))
+                         (io-data "V1 2 BIG\n") (io-data "V1 3 SHM_DETACH\n")))
+                 (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy))))
+    (->> tl
+      (check "shm detach resumes buffered stream"
+        (equal (mt-sent (at ring 0))
+               (cat "OK 1 SHM_READY\nOK 2 PONG\nBINOK\nERR 0 0 ERR_PARSE embedded LF not allowed\n"
+                    "OK 3 SHM_DETACHED\nOK 9 PONG\n")))
+      (check "shm binary once" (fx= (mr-binaries (at ring 1)) 1))
+      (check "shm disconnect stops daemon" (= (d/daemonoutcome-clients (at gone 2)) 1))
+      (check "shm request cap" (contains (mt-sent (at caps 0)) "request exceeds shm_req_cap"))
+      (check "shm response cap" (contains (mt-sent (at caps 0)) "response exceeds shm_resp_cap")))))
+;; Startup and transport tests cover direct fd zero, signals, OOM, failures, and ownership.
+(def- lifecycle-tests ((tl Tally)) -> Tally
+  (let* ((stdio (l/daemon-run-standalone
+                  (mt-with-open (script (mt-new) nil (list (io-data "V1 1 QUIT\n")))
+                    (direct-open 'stdio "" 0 64))
+                  (mr-new) (list "--stdio") (d/daemon-empty-env)))
+         (shm (l/daemon-run-standalone
+                (mt-with-open (script (mt-new) nil (list (io-data "V1 1 SHUTDOWN\n")))
+                  (direct-open 'shm "/tmp/ring" 0 64))
+                (mr-new) (list "--shm" "/tmp/ring") (d/daemon-empty-env)))
+         (parent (l/daemon-run-exact (mt-with-parent (mt-new) t) (mr-new) nil (d/daemon-empty-env)))
+         (backend (l/daemon-run-config (mt-new)
+                    (mr-with-backend (mr-new) (d/daemon-backend-failure 'metal ""))
+                    (cfg-or-bad (exact (list "--backend" "metal"))) (d/daemon-exact-transport)
+                    (d/daemon-exact-policy)))
+         (session-fail (l/daemon-run-config (mt-new)
+                         (mr-with-session (mr-new)
+                           (d/make-daemonstart nil 1 "" "[alien-ml-rt] session dir failed: full\n"
+                             (d/daemon-empty-session) 'session))
+                         (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (oom (l/daemon-run-config (script (mt-new) (list (d/make-daemonio 'oom 0 "" 0 "")) nil)
+                (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (borrowed (d/make-daemonendpoint 'unix "/tmp/other.sock" nil "" -1 -1 "" 64 nil))
+         (owned (d/make-daemonendpoint 'unix "/tmp/mine.sock" t "" -1 -1 "" 64 nil))
+         (clean-borrowed (l/daemon-cleanup (mt-new) (mr-new) borrowed -1 -1))
+         (clean-owned (l/daemon-cleanup (mt-new) (mr-new) owned -1 -1))
+         (clean-shm (l/daemon-cleanup (mt-new)
+                      (mr-with-flags (mr-new) (d/make-daemonflags nil nil nil nil t 64))
+                      borrowed -1 -1))
+         (stopped (l/daemon-run-config (mt-with-stop-at (mt-new) 1) (mr-new) (cfg-or-bad (exact nil))
+                    (d/daemon-exact-transport) (d/daemon-exact-policy))))
+    (->> tl
+      (check "stdio fd zero no ready" (and (equal (mt-out (at stdio 0)) "")
+                                           (contains (mt-log-string (at stdio 0)) "close:0")
+                                           (equal (mt-sent (at stdio 0)) "OK 1 BYE\n")))
+      (check "shm direct fd zero" (and (contains (mt-log-string (at shm 0)) "close:0")
+                                      (contains (mt-log-string (at shm 0)) "close-shm")))
+      (check "parent changed exits before signals" (and (fx= (d/daemonoutcome-exit-code (at parent 2)) 0)
+                                                        (equal (reverse (mt-log (at parent 0))) (list "parent"))))
+      (check "backend failure streams" (and (fx= (d/daemonoutcome-exit-code (at backend 2)) 3)
+                                            (contains (mt-out (at backend 0)) "ERR_NO_METAL Metal unavailable")
+                                            (contains (mt-err (at backend 0)) "[alien-ml-rt] ERR_NO_METAL:")))
+      (check "session failure shuts backend" (fx= (count-log (mr-log (at session-fail 1))
+                                                               "shutdown-backend" 0) 1))
+      (check "accept oom closes fd zero" (contains (mt-log-string (at oom 0)) "close:0"))
+      (check "borrowed socket not unlinked" (not (contains (mt-log-string (at clean-borrowed 0)) "unlink")))
+      (check "owned socket unlinked" (contains (mt-log-string (at clean-owned 0)) "unlink-path:/tmp/mine.sock"))
+      (check "runtime-created shm still unmapped" (contains (mt-log-string (at clean-shm 0)) "close-shm"))
+      (check "signal stop before accept" (and (= (d/daemonoutcome-clients (at stopped 2)) 0)
+                                             (contains (mt-log-string (at stopped 0)) "rmdir:/tmp/sess"))))))
+;; Joins a mock log in event order for ownership assertions that don't need exact equality.
+(def- mt-log-string ((x Mt)) -> str (string-join (reverse (mt-log x)) "|"))
+;; A failed open at the given stage, with whatever endpoint the adapter had by then.
+(def- open-failure ((stage sym) (endpoint d/DaemonEndpoint)) -> d/DaemonOpen
+  (d/make-daemonopen nil -1 -1 endpoint "[alien-ml-rt] bind/listen failed: denied\n" stage))
+;; Long socket and open failures still use full cleanup, unlike backend failures.
+(def- failure-tests ((tl Tally)) -> Tally
+  (let* ((foreign (d/make-daemonendpoint 'unix "/tmp/live.sock" t "" -1 -1 "" 64 nil))
+         (long-session (d/make-daemonstart t 0 "" ""
+                         (d/make-daemonsession "/tmp/sess" (cat "/" (repeat-str "a" 107 nil)) 7 8
+                           "cpu" "/tmp/sess/rpc.shm" 64 t) 'session))
+         (long (l/daemon-run-config (mt-new) (mr-with-session (mr-new) long-session)
+                 (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (open-fail (l/daemon-run-config
+                      (mt-with-open (mt-new)
+                        (d/make-daemonopen nil 9 -1
+                          (d/make-daemonendpoint 'unix "/tmp/sess/rt.sock" t "/tmp/sess" 7 8
+                            "/tmp/sess/rpc.shm" 64 t)
+                          "[alien-ml-rt] bind/listen failed: denied\n" 'listen))
+                      (mr-new) (cfg-or-bad (exact nil)) (d/daemon-exact-transport) (d/daemon-exact-policy)))
+         (unbound (l/daemon-run-config
+                    (mt-with-open (mt-new) (open-failure 'bind foreign))
+                    (mr-new) (cfg-or-bad (exact nil)) (d/make-transportspec 'unix "/tmp/live.sock" t 64)
+                    (d/daemon-standalone-policy)))
+         (bound (l/daemon-run-config
+                  (mt-with-open (mt-new) (open-failure 'listen foreign))
+                  (mr-new) (cfg-or-bad (exact nil)) (d/make-transportspec 'unix "/tmp/live.sock" t 64)
+                  (d/daemon-standalone-policy)))
+         (refused (l/daemon-run-config (mt-new) (mr-new) (cfg-or-bad (exact nil))
+                    (d/make-transportspec 'unix "/tmp/live.sock" t 64)
+                    (d/make-daemonpolicy 64 nil 10 nil))))
+    (->> tl
+      (check "sun path failure cleanup" (and (fx= (d/daemonoutcome-exit-code (at long 2)) 1)
+                                             (contains (mt-err (at long 0)) "sock_path exceeds sun_path")
+                                             (contains (mt-log-string (at long 0)) "rmdir:/tmp/sess")))
+      (check "open failure cleanup" (and (fx= (d/daemonoutcome-exit-code (at open-fail 2)) 1)
+                                         (contains (mt-log-string (at open-fail 0)) "close:9")
+                                         (fx= (count-log (mr-log (at open-fail 1)) "release" 0) 1)))
+      (check "a path another daemon bound is never unlinked"
+        (and (not (contains (mt-log-string (at unbound 0)) "unlink-path"))
+             (not (contains (mt-log-string (at refused 0)) "unlink-path"))
+             (contains (mt-log-string (at unbound 0)) "rmdir:/tmp/sess")
+             (contains (mt-log-string (at refused 0)) "rmdir:/tmp/sess")))
+      (check "a path this daemon bound is unlinked"
+        (contains (mt-log-string (at bound 0)) "unlink-path:/tmp/live.sock")))))
+
+;; One capture case. A gated verb never reaches its handler; a bulk verb does, and its handler refuses.
+(def- capture-case ((verb str) (dispatches i64) (reply str) (tl Tally)) -> Tally
+  (let ((run (run-exact (script (mt-new) (list (io-fd 4)) (list (io-data (cat "V1 7 " verb " 0\nV1 8 PING\n"))))
+                        (mr-state nil t))))
+    (check (cat "H1 capture " verb)
+      (and (equal (mt-sent (at run 0)) (cat reply "OK 8 PONG\n"))
+           (fx= (count-log (mr-log (at run 1)) (cat "dispatch:" verb ":0") 0) dispatches))
+      tl)))
+;; Every bulk verb passes the gate and gets the bulk handler's own refusal, as in C.
+(def- capture-bulk ((verbs (list str)) (tl Tally)) -> Tally
+  (if (null verbs) tl
+    (capture-bulk (cdr verbs)
+      (capture-case (car verbs) 1
+        "ERR 7 0 ERR_CAPTURE bulk I/O is not allowed during CUDA Graph capture (CUDA Graph capture aborted)\n" tl))))
+;; Near misses keep their own handler replies: the gate compares whole tokens.
+(def- capture-near ((verbs (list str)) (tl Tally)) -> Tally
+  (if (null verbs) tl
+    (capture-near (cdr verbs)
+      (capture-case (car verbs) 1 "ERR 7 0 ERR_PARSE unknown verb (CUDA Graph capture aborted)\n" tl))))
+;; The capture gate table: exactly DOWNLOAD and DOWNLOAD_INLINE stop before dispatch.
+(def- capture-tests ((tl Tally)) -> Tally
+  (let* ((refusal "ERR 7 0 ERR_CAPTURE download is not allowed during CUDA Graph capture (CUDA Graph capture aborted)\n")
+         (idle (run-exact (script (mt-new) (list (io-fd 4))
+                            (list (io-data "V1 1 DOWNLOAD_INLINE 0\nV1 2 DOWNLOAD_MULTI 0\n"))) (mr-new)))
+         (chained (run-exact (script (mt-new) (list (io-fd 4))
+                               (list (io-data "V1 1 SHM_ENTER\n") (io-data "V1 2 DOWNLOAD_INLINE 0")))
+                             (mr-with-flags (mr-new) (d/make-daemonflags nil t nil nil nil 200)))))
+    (->> tl
+      (capture-case "DOWNLOAD" 0 refusal)
+      (capture-case "DOWNLOAD_INLINE" 0 refusal)
+      (capture-bulk (bulk-verbs))
+      (capture-near (list "DOWNLOADS" "DOWNLOAD_INLIN" "DOWNLOAD_INLINE2" "DOWNLOAD_INLINE_X" "XDOWNLOAD"))
+      (check "H1 no refusal outside a capture" (equal (mt-sent (at idle 0)) "OK 1 done\nOK 2 bulk\n"))
+      (check "H1 gate holds on the ring"
+        (and (contains (mt-sent (at chained 0)) "ERR 2 0 ERR_CAPTURE download is not allowed")
+             (fx= (mr-dispatches (at chained 1)) 1))))))
+
+;; A mock whose open result is a TCP endpoint, as a wrong or older adapter might return.
+(def- tcp-open ((listener i64) (client i64)) -> d/DaemonOpen
+  (d/make-daemonopen t listener client
+    (d/make-daemonendpoint 'tcp "0.0.0.0:9000" nil "/tmp/sess" 7 8 "/tmp/sess/rpc.shm" 64 nil) "" 'listen))
+;; There is no TCP mode to reach: not by flag, environment, transport spec, or adapter.
+(def- tcp-tests ((tl Tally)) -> Tally
+  (let* ((fails (lambda (args env want) (contains (standalone-error (d/daemon-parse-standalone-cli args env)) want)))
+         (none (d/daemon-empty-env)) (wire (list (io-data "V1 1 PING\nV1 2 BLOB_READ 0\n")))
+         (spec (l/daemon-run-config (script (mt-new) (list (io-fd 6)) wire) (mr-new) (cfg-or-bad (exact nil))
+                 (d/transportspec-with-kind (d/daemon-exact-transport) 'tcp) (d/daemon-standalone-policy)))
+         (listener (run-exact (mt-with-open (script (mt-new) (list (io-fd 6)) wire) (tcp-open 9 -1)) (mr-new)))
+         (client (l/daemon-run-standalone (mt-with-open (script (mt-new) nil wire) (tcp-open -1 6)) (mr-new)
+                   (list "--stdio") none))
+         (served (l/daemon-serve-client (script (mt-new) nil wire) (mr-new) (d/daemon-standalone-policy)
+                   (d/daemonopen-endpoint (tcp-open -1 6)) 6 (l/daemon-outcome-new))))
+    (->> tl
+      (check "M1 --tcp is unknown" (fails (list "--tcp" "--port" "9000") none "unknown argument: --tcp"))
+      (check "M1 --host is unknown" (fails (list "--host" "0.0.0.0") none "unknown argument: --host"))
+      (check "M1 --port is unknown" (fails (list "--port" "9000") none "unknown argument: --port"))
+      (check "M1 tcp environment refused" (fails nil (env-transport "tcp" nil) "invalid ALIEN_ML_RT_TRANSPORT: tcp"))
+      (check "M1 help offers no tcp" (not (contains (d/daemon-help-text) "tcp")))
+      (check "M1 tcp spec fails before startup"
+        (and (fx= (d/daemonoutcome-exit-code (at spec 2)) 1) (null (mr-log (at spec 1)))
+             (equal (reverse (mt-log (at spec 0))) (list "emit:stderr"))
+             (contains (mt-err (at spec 0)) "unsupported transport: tcp")))
+      (check "M1 tcp listener closed unserved"
+        (and (fx= (d/daemonoutcome-exit-code (at listener 2)) 1) (fx= (mr-dispatches (at listener 1)) 0)
+             (equal (mt-out (at listener 0)) "") (equal (mt-sent (at listener 0)) "")
+             (not (contains (mt-log-string (at listener 0)) "accept"))
+             (fx= (count-log (mt-log (at listener 0)) "close:9" 0) 1)))
+      (check "M1 tcp client closed unread"
+        (and (fx= (mr-dispatches (at client 1)) 0) (equal (mt-sent (at client 0)) "")
+             (fx= (len (mt-recvs (at client 0))) 1)
+             (fx= (count-log (mt-log (at client 0)) "close:6" 0) 1)))
+      (check "M1 serve-client refuses a tcp endpoint"
+        (and (at served 2) (fx= (mr-dispatches (at served 1)) 0) (fx= (len (mt-recvs (at served 0))) 1))))))
+;; A web page can send V1 lines in a request body. Standalone mode closes at the first header line; the
+;; next client is still served. Exact mode answers and reads on, because C does.
+(def- non-v1-tests ((tl Tally)) -> Tally
+  (let* ((cr (bytes-byte 13)) (body "V1 1 PING\nV1 2 BLOB_READ 0\nV1 3 SHUTDOWN\n")
+         (two (lambda (first) (script (mt-new) (list (io-fd 4) (io-fd 5))
+                                (list (io-data first) (io-data "V1 9 PING\nV1 10 QUIT\n")))))
+         (http (run-unix (two (cat "POST / HTTP/1.1" cr "\nHost: x" cr "\n" cr "\n" body)) (mr-new)))
+         (bare (run-unix (two (cat "POST / HTTP/1.1\n" body)) (mr-new)))
+         (v2 (run-unix (two (cat "V2 1 PING\n" body)) (mr-new)))
+         (nul (run-unix (two (cat (bytes-byte 0) "\n" body)) (mr-new)))
+         (exact-v2 (run-exact (script (mt-new) (list (io-fd 4)) (list (io-data "V2 1 PING\nV1 2 PING\n"))) (mr-new)))
+         (closed (lambda (run want)
+                   (and (equal (mt-sent (at run 0)) (cat want "OK 9 PONG\nOK 10 BYE\n"))
+                        (fx= (mr-dispatches (at run 1)) 1) (= (d/daemonoutcome-clients (at run 2)) 2)
+                        (fx= (count-log (mt-log (at run 0)) "close:4" 0) 1)))))
+    (->> tl
+      (check "M1 http request closed" (closed http "ERR 0 0 ERR_PARSE CR not allowed\n"))
+      (check "M1 non-v1 line closed" (closed bare "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+      (check "M1 v2 line closed" (closed v2 "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+      (check "M1 nul line closed" (closed nul "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+      (check "exact mode reads on after a non-v1 line, as C does"
+        (equal (mt-sent (at exact-v2 0)) "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\nOK 2 PONG\n")))))
+
+;; Enters the ring, runs the given frames, then finds one more buffered stream request after a detach.
+(def- run-ring ((frames (list str)) (y Mr)) -> (tuple Mt Mr d/DaemonOutcome)
+  (run-exact (script (mt-new) (list (io-fd 4))
+               (cons (io-data "V1 1 SHM_ENTER\nV1 9 PING\n") (map-data frames nil))) y))
+;; Wraps each frame in a data receive.
+(def- map-data ((xs (list str)) (acc (list d/DaemonIo))) -> (list d/DaemonIo)
+  (if (null xs) (reverse acc) (map-data (cdr xs) (cons (io-data (car xs)) acc))))
+;; SHM_DETACH keeps its request id on every path, and a chained line can't skip the shared gate.
+(def- detach-tests ((tl Tally)) -> Tally
+  (let* ((sent (lambda (run) (mt-sent (at run 0)))) (ready "OK 1 SHM_READY\n") (back "OK 9 PONG\n")
+         (chained (run-ring (list (bulk-frame 0 "" "V1 5 SHM_DETACH")) (mr-new)))
+         (updated (run-ring (list (bulk-frame 0 "up" "V1 5 SHM_DETACH\n")) (mr-new)))
+         (extra (run-ring (list (bulk-frame 0 "" "V1 6 SHM_DETACH now") "V1 7 SHM_DETACH") (mr-new)))
+         (idle (run-exact (script (mt-new) (list (io-fd 4)) (list (io-data "V1 8 SHM_DETACH\nV1 9 PING\n"))) (mr-new)))
+         (poisoned (l/daemon-serve-client (script (mt-new) nil (list (io-data (bulk-frame 0 "" "V1 5 SHM_DETACH"))))
+                      (mr-state t nil) (d/daemon-exact-policy) (d/daemonopen-endpoint (direct-open 'shm "/tmp/ring" 4 200))
+                      4 (l/daemon-outcome-new)))
+         (failed (run-ring (list (bulk-frame 0 "bad" "V1 5 SHM_DETACH") (bulk-frame 0 "up" "")) (mr-new)))
+         (bypass (run-ring (list (cat (bytes-byte 1) "B") "V1 2 PING") (mr-new)))
+         (broken (run-ring (list (bulk-frame 0 "" (cat "V1 5 PING" (bytes-byte 13)))) (mr-new)))
+         (read (run-ring (list (bulk-frame 1 "up" "V1 5 PLAN_RUN 1") (bulk-frame 0 "up" "V1 6 PLAN_RUN 1")) (mr-new)))
+         (shutdown (run-ring (list (bulk-frame 0 "" "V1 5 SHUTDOWN")) (mr-new))))
+    (->> tl
+      (check "M2 chained detach keeps id and resumes socket"
+        (and (equal (sent chained) (cat ready "OK 5 SHM_DETACHED\n" back))
+             (fx= (count-log (mr-log (at chained 1)) "guard:SHM_DETACH" 0) 1)
+             (fx= (count-log (mt-log (at chained 0)) "exit-shm:4" 0) 1)))
+      (check "M2 detach chained to an update" (equal (sent updated) (cat ready "OK 5 SHM_DETACHED\n" back)))
+      (check "M2 detach argument error keeps id"
+        (equal (sent extra) (cat ready "ERR 6 0 ERR_PARSE SHM_DETACH takes no args\nOK 7 SHM_DETACHED\n" back)))
+      (check "M2 detach without a ring keeps id"
+        (equal (sent idle) (cat "ERR 8 0 ERR_INVALID_ARG SHM_DETACH requires active SHM session\n" back)))
+      (check "M2 poisoned chained detach keeps id"
+        (and (equal (mt-sent (at poisoned 0)) "ERR 5 0 ERR_SESSION_POISONED session is poisoned\n")
+             (fx= (mr-dispatches (at poisoned 1)) 0)))
+      (check "M2 failed update skips its line"
+        (and (equal (sent failed) (cat ready "ERR 0 0 ERR_INVALID_ARG bad update\nOK 11\n"))
+             (fx= (mr-dispatches (at failed 1)) 1)))
+      (check "M2 binary frame can't detach on its own"
+        (equal (sent bypass) (cat ready "ERR 0 0 ERR_INTERNAL binary frame changed the session\nOK 2 PONG\n")))
+      (check "M2 chained line is validated" (contains (sent broken) "ERR 0 0 ERR_PARSE CR not allowed\n"))
+      (check "M2 output bytes only when asked" (equal (sent read) (cat ready "OK 5 5\nBYTESOK 6 5\n")))
+      (check "M2 chained shutdown" (and (equal (sent shutdown) (cat ready "OK 5 BYE\n"))
+                                        (d/daemonoutcome-shutdown (at shutdown 2)))))))
+;; The ring's length field alone refuses an oversized request, even above 32 bits and with no data.
+(def- ring-length-tests ((tl Tally)) -> Tally
+  (let ((run (run-exact (script (mt-new) (list (io-fd 4))
+                          (list (io-data "V1 1 SHM_ENTER\n") (d/make-daemonio 'ok -1 "" 65 "")
+                                (d/make-daemonio 'ok -1 "" 4294967296 "") (io-data "V1 2 PING"))) (mr-new))))
+    (check "shm length field checked before data"
+      (equal (mt-sent (at run 0))
+             (cat "OK 1 SHM_READY\nERR 0 0 ERR_PARSE request exceeds shm_req_cap\n"
+                  "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\nOK 2 PONG\n")) tl)))
+
+;; The socket can't be created or bound after the session exists. Whatever the adapter reports, the
+;; lock, the directory descriptor, the files, and the directory go exactly once and in C order.
+(def- bind-case ((stage sym) (x0 Mt) (run (tuple Mt Mr d/DaemonOutcome)) (tl Tally)) -> Tally
+  (->> tl
+    (check (cat "M3 " (str stage) " failure releases lock and directory")
+      (equal (reverse (mt-log (at run 0)))
+             (append (reverse (mt-log x0))
+               (list "open:unix:" "emit:stderr" "close-shm:/tmp/sess/rpc.shm" "unlink-session:7" "close:8"
+                     "close:7" "rmdir:/tmp/sess"))))
+    (check (cat "M3 " (str stage) " failure exits one with the runtime released")
+      (and (fx= (d/daemonoutcome-exit-code (at run 2)) 1)
+           (equal (mt-err (at run 0)) "[alien-ml-rt] bind/listen failed: denied\n") (equal (mt-out (at run 0)) "")
+           (equal (reverse (mr-log (at run 1))) (list "init" "backend:auto" "session" "globals" "release"))))))
+;; Injects a failure at both early stages with the empty endpoint an adapter has at that point.
+(def- bind-tests ((tl Tally)) -> Tally
+  (let ((run (lambda (stage) (run-exact (mt-with-open (mt-new) (open-failure stage (d/daemon-empty-endpoint)))
+                                        (mr-new)))))
+    (->> tl
+      (bind-case 'socket (mt-new) (run 'socket))
+      (bind-case 'bind (mt-new) (run 'bind)))))
+
+;; Loop states a single happy path can't show: retries, stops, poison, and handlers that end the daemon.
+(def- edge-tests ((tl Tally)) -> Tally
+  (let* ((one (lambda (recvs) (script (mt-new) (list (io-fd 4)) recvs)))
+         (sent (lambda (run) (mt-sent (at run 0))))
+         (split (run-exact (one (list (io-data "V1 1 PI") (io-status 'eintr) (io-data "NG\n"))) (mr-new)))
+         (poison (run-exact (one (list (io-data "V1 1 POISON_FAIL\n"))) (mr-new)))
+         (stop-with (lambda (verb) (run-exact (script (mt-new) (list (io-fd 4) (io-fd 5))
+                                                (list (io-data (cat "V1 1 " verb "\nV1 2 PING\n")))) (mr-new))))
+         (stream (run-exact (mt-with-stop-at (one (list (io-data "V1 1 PING\n"))) 2) (mr-new)))
+         (ring (run-exact (mt-with-stop-at (one (list (io-data "V1 1 SHM_ENTER\n") (io-data "V1 2 PING"))) 3) (mr-new)))
+         (path (run-unix (mt-with-open (one nil)
+                           (d/make-daemonopen t 9 -1
+                             (d/make-daemonendpoint 'unix "/tmp/mine.sock" t "" -1 -1 "" 64 nil) "" 'listen)) (mr-new))))
+    (->> tl
+      (check "partial line survives eintr" (equal (sent split) "OK 1 PONG\n"))
+      (check "poison wins a handler's error code"
+        (equal (sent poison) "ERR 1 0 ERR_SESSION_POISONED launch failed\n"))
+      (check "ok reply can stop the daemon" (and (equal (sent (stop-with "STOP_OK")) "OK 1 last\n")
+                                                 (= (d/daemonoutcome-clients (at (stop-with "STOP_OK") 2)) 1)))
+      (check "error reply can stop the daemon" (equal (sent (stop-with "STOP_ERR")) "ERR 1 0 ERR_IO last\n"))
+      (check "raw reply can stop the daemon" (equal (sent (stop-with "STOP_RAW")) "RAW\n"))
+      (check "signal stops a stream client" (and (equal (sent stream) "")
+                                                 (contains (mt-log-string (at stream 0)) "close:4")))
+      (check "signal stops a ring client" (and (equal (sent ring) "OK 1 SHM_READY\n")
+                                               (contains (mt-log-string (at ring 0)) "exit-shm:4")))
+      (check "ready names the opened path; cleanup uses the session record"
+        (and (equal (mt-out (at path 0)) "READY /tmp/mine.sock /tmp/sess cpu\n")
+             (contains (mt-log-string (at path 0)) "unlink-session:7|unlink-path:/tmp/mine.sock|close:8|close:7|rmdir"))))))
+
+;; Feeds s in pieces of k bytes and returns the framer, still without a newline.
+(def- feed-pieces ((st d/DaemonFrameSt) (s str) (i i64) (k i64)) -> d/DaemonFrameSt
+  (if (fx>= i (len s)) st
+    (let ((j (if (fx< (fx+ i k) (len s)) (fx+ i k) (len s))))
+      (feed-pieces (at (d/daemon-frame-feed st (sub s i j)) 0) s j k))))
+;; Strings held by a partial line.
+(def- held ((st d/DaemonFrameSt)) -> i64
+  (fx+ (len (d/daemonframest-blocks st)) (len (d/daemonframest-tail st))))
+;; Fragmentation changes neither the line nor what is held: blocks of a page plus one short tail.
+(def- piece-tests ((s str) (sizes (list i64)) (tl Tally)) -> Tally
+  (if (null sizes) tl
+    (let* ((st (feed-pieces (d/daemon-frame-new) s 0 (car sizes))) (fed (d/daemon-frame-feed st "\nrest"))
+           (frame (nth 0 (at fed 1))) (block (d/daemon-frame-block-bytes)))
+      (piece-tests s (cdr sizes)
+        (->> tl
+          (check (cat "M5 exact line from pieces of " (str (car sizes)))
+            (and (equal (d/daemonframe-line frame) s) (eq (d/daemonframe-kind frame) 'line)
+                 (fx= (d/daemonframest-used (at fed 0)) 4)))
+          (check (cat "M5 bounded pieces of " (str (car sizes)))
+            (and (fx= (d/daemonframest-used st) (len s))
+                 (fx<= (held st) (fx+ (fx/ (len s) block) block)))))))))
+;; Time limits sit far above linear work and far below quadratic work, so a busy host can't trip them.
+(def- time-ok ((t0 int) (t1 int) (limit-ms int)) -> bool (< (- t1 t0) (* limit-ms 1000000)))
+;; A 2 MiB reply leaves four bytes at a time, and a 1 MiB line arrives one byte at a time. Copying what is
+;; left, or what has arrived, at every step would move over 500 GB in either case.
+(def- scale-tests ((tl Tally)) -> Tally !io
+  (let* ((x0 (mt-with-send-eintr (mt-with-send-chunk
+                                   (script (mt-new) (list (io-fd 4)) (list (io-data "V1 1 HUGE\n"))) 4) 3))
+         (t0 (sys-time-ns)) (run (run-exact x0 (mr-new))) (t1 (sys-time-ns))
+         (big2m (repeat-str "0123456789abcdef" 131072 nil))
+         (want (cat "OK 1 " big2m "\n"))
+         (dirty2m (cat big2m (bytes-byte 10) "tail" (bytes-byte 0) "ignored"))
+         (dirty-ok (d/daemon-clean-wire dirty2m))
+         (huge-err (d/daemon-fmt-err 7 0 "ERR_IO" big2m nil))
+         (line (repeat-str "V1 1 PING argum " 65536 nil))
+         (t2 (sys-time-ns)) (st (feed-pieces (d/daemon-frame-new) line 0 1))
+         (fed (d/daemon-frame-feed st "\n")) (t3 (sys-time-ns)))
+    (->> (piece-tests (repeat-str "abcdefghijklm" 4001 nil) (list 1 2 7 4095 4096 4097 60000) tl)
+      (check "M4 exact bytes across partial sends" (equal (mt-sent (at run 0)) want))
+      (check "R3-M1 2 MiB dirty reply coalesces runs and stops at NUL"
+        (and (fx= (len dirty-ok) (fx+ (len big2m) 5))
+             (equal (sub dirty-ok (len big2m) (len dirty-ok)) "?tail")))
+      (check "R3-M1 2 MiB error truncates to C cap without scanning past 1022 bytes"
+        (and (fx= (len huge-err) 1023) (fx= (byte huge-err 1022) 10)
+             (string-eq-at huge-err 0 "ERR 7 0 ERR_IO 0123456789abcdef")))
+      (check "M4 the offset moves and the reply is never copied"
+        (and (fx= (mt-bad-sends (at run 0)) 0) (fx= (mt-sends (at run 0)) 524290)
+             (= (d/daemonoutcome-bytes-out (at run 2)) (d/daemon-int (len want)))))
+      (check "M4 partial sends take linear time" (time-ok t0 t1 4000))
+      (check "M5 exact 1 MiB line from single bytes" (equal (d/daemonframe-line (nth 0 (at fed 1))) line))
+      (check "M5 1 MiB of single bytes held in blocks" (fx= (held st) 256))
+      (check "M5 single bytes take linear time" (time-ok t2 t3 4000)))))
+
+;; Environments that make serving fail, one for each value the standalone parser refuses.
+(def- bad-envs () -> (list d/DaemonEnv)
+  (list (env-device "bogus") (env-device "-1") (env-transport "tcp" nil) (env-transport "shm" nil)
+        (d/make-daemonenv "9999999999" "x" "x" "12MB" "relative" "pipe" "")))
+;; Runs every section and prints one runner-friendly result with the exact check count.
+(def main () -> i64 !io
+  (let* ((tl0 (failure-tests (lifecycle-tests (shm-tests (guard-tests
+               (loop-tests (pure-tests (standalone-tests (cli-tests (make-tally 0 nil))))))))))
+         (tl1 (edge-tests (bind-tests (ring-length-tests (detach-tests
+                (non-v1-tests (tcp-tests (capture-tests (action-tests (bad-envs) 1 tl0)))))))))
+         (tl (scale-tests tl1)) (failures (tally-failures tl)))
+    (if (null failures)
+      (progn (print (cat "SUBMODS_DAEMON_CLI_TEST_PASS checks=" (str (tally-n tl)))) 0)
+      (progn (print (cat "SUBMODS_DAEMON_CLI_TEST_FAIL checks=" (str (tally-n tl)) "\n"
+                         (string-join (reverse failures) "\n"))) 1))))
+;; alien-run uses the same entry as compiled test binaries.
+(def xa-cli-main () -> i64 !io (main))
