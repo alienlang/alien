@@ -509,6 +509,66 @@
          (fx= (rl/raft-log-find-last-term cp 1) -1)
          (fx= (rl/raft-log-find-last-term cp 2) 200))))
 
+;; Compare the whole slice with indexed lookups, including index, term, kind and payload.
+(def- slice-matches-p ((lg rl/RaftLog) (xs (list rl/LogEntry)) (i i64) (left i64)) -> bool
+  (cond
+    ((fx= left 0) (null xs))
+    ((null xs) nil)
+    ((not (and (rl/logentry-p (car xs)) (rl/raft-entry-eq-p (car xs) (rl/raft-log-entry-at lg i)))) nil)
+    (t (slice-matches-p lg (cdr xs) (fx+ i 1) (fx- left 1)))))
+
+;; Check both sides of packed chunk boundaries, the first tail slot and an interior tail slice.
+(def- test-slice-boundaries () -> bool
+  (let* ((ps (list 1 2 3))
+         (snap (rl/make-raftlog 7 1 "snapshot" ps (pvec-empty) 0))
+         (packed (propose-u16-range snap 1 8 71))
+         (noop (rl/raft-log-append-one packed (rl/make-logentry 2 72 (rl/EntryNoop) "")))
+         (lg (propose-u16-range noop 2 73 85))
+         (wrapped (rl/make-raftlog 7 1 "snapshot" ps (rl/raftlog-entries lg) (rl/raftlog-count lg))))
+    (cond
+      ((not (slice-matches-p lg (rl/raft-log-slice lg 38 4) 38 4)) (error "FAIL: packed chunk edge"))
+      ((not (slice-matches-p lg (rl/raft-log-slice lg 68 5) 68 5)) (error "FAIL: slice ends at first tail slot"))
+      ((not (and (slice-matches-p lg (rl/raft-log-slice lg 68 8) 68 8)
+                 (slice-matches-p lg (rl/raft-log-slice lg 74 5) 74 5))) (error "FAIL: slice in packed log tail"))
+      ((not (and (slice-matches-p wrapped (rl/raft-log-slice wrapped 38 4) 38 4)
+                 (slice-matches-p wrapped (rl/raft-log-slice wrapped 68 8) 68 8)
+                 (slice-matches-p wrapped (rl/raft-log-slice wrapped 74 5) 74 5))) (error "FAIL: slice in wrapped log"))
+      ((not (and (slice-matches-p lg (rl/raft-log-slice-bytes lg 71 8 58) 71 2)
+                 (slice-matches-p lg (rl/raft-log-slice-bytes lg 71 8 36) 71 1)
+                 (slice-matches-p lg (rl/raft-log-slice-bytes lg 73 5 74) 73 2)
+                 (slice-matches-p wrapped (rl/raft-log-slice-bytes wrapped 71 8 58) 71 2))) (error "FAIL: slice byte budget"))
+      (t t))))
+
+;; Stop at an oversized tail entry even when the later entries would fit.
+(def- test-tail-byte-stop () -> bool
+  (let* ((empty (rl/make-raftlog 0 0 "" (list 1 2 3) (pvec-empty) 0))
+         (lg (rl/raft-log-append-list empty
+               (list (rl/make-logentry 1 1 (rl/EntryNormal) "a")
+                     (rl/make-logentry 1 2 (rl/EntryNormal) "b")
+                     (rl/make-logentry 1 3 (rl/EntryNormal) "this oversized entry cannot fit in the remaining wire budget")
+                     (rl/make-logentry 1 4 (rl/EntryNormal) "c")
+                     (rl/make-logentry 1 5 (rl/EntryNormal) "d")))))
+    (slice-matches-p lg (rl/raft-log-slice-bytes lg 1 5 110) 1 2)))
+
+;; Queue a read without sending its replication messages to the other voters.
+(def- queue-read ((n rf/RaftNode) (id i64)) -> rf/RaftNode
+  (bind ((n2 rf/RaftNode) (_out (list rl/RaftRpc)) (ready (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+    (rf/raft-step n (rf/InReadIndex id))
+    (if (null ready) n2 (error "FAIL: read did not queue"))))
+
+;; Check FIFO readiness when a higher-term leader rejects the queued reads.
+(def- test-rejected-reads-fifo () -> bool
+  (let* ((leader (elect-leader-for (list 1 2 3) (list 2)))
+         (n (queue-read (queue-read (queue-read leader 30) 10) 20))
+         (msg (rl/make-raftrpc 2 1 (rl/BodyAppendReq (rl/make-appendreq 2 2 0 0 0 1 nil)))))
+    (bind ((nf rf/RaftNode) (_out (list rl/RaftRpc)) (ready (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n (rf/InRpc msg))
+      (and (fx= (rf/raftnode-pending-read-count n) 3)
+           (fx= (rf/raftnode-pending-read-count nf) 0)
+           (match ready
+             ((list (rf/ReadyReadRejected 30 _) (rf/ReadyReadRejected 10 _) (rf/ReadyReadRejected 20 _)) t)
+             (_ nil))))))
+
 ;; Compare every Ready item to the corresponding stored entry, including kind, term and payload.
 (def- ready-range-p ((ready (list rf/ReadyItem)) (lg rl/RaftLog) (i i64) (end i64)) -> bool
   (cond
@@ -565,5 +625,8 @@
     ((not (test-multinode-quorum-select)) (error "FAIL: multinode quorum select"))
     ((not (test-try-append-dc0-parity)) (error "FAIL: try-append dc==0 parity"))
     ((not (test-chunk-term-and-slice)) (error "FAIL: chunk term and slice"))
+    ((not (test-slice-boundaries)) (error "FAIL: slice boundary entries"))
+    ((not (test-tail-byte-stop)) (error "FAIL: tail slice skipped an oversized entry"))
+    ((not (test-rejected-reads-fifo)) (error "FAIL: rejected read FIFO order"))
     ((not (test-commit-catch-up)) (error "FAIL: commit catch-up parity"))
     (t "RAFT_OPT_REGRESS_OK ALL_TESTS_PASSED")))

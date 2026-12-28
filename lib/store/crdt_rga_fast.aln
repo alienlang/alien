@@ -899,7 +899,7 @@
   ;; Builds each `(u8-vec . meta60)` piece cell in [i..n) for mode 0 (8B+tag8), 1 (16B), or 2 (32B+tag8).
   (def- cut-flat-loop ((buf u8-vec) (mode i64) (dead u8-vec) (i i64) (n i64) (sz i64)
                        (ser i64) (nxt i64) (acc (list (pair u8-vec i64)))) -> (pair (list (pair u8-vec i64)) i64)
-    (if (fx>= i n) (cons (reverse acc) ser)
+    (if (fx>= i n) (cons (reverse-items acc nil) ser)
       (let* ((e (if (fx> (fx+ i sz) n) n (fx+ i sz))) (m (fx- e i)) (sh (fx+ 3 mode))
              (wide (not (fx= mode 0))) (hdrb (if (fx= mode 1) 8 56))
              (sb (fxshl i sh)) (mb (fxshl m sh)) (dm (pack-dead dead i e i 0))
@@ -913,7 +913,7 @@
   ;; Streams an empty-doc insert of k code points directly into <= sz blocks (56B hdr+tag8 for 8B/32B, 8B hdr for 16B).
   (def stream-empty-blks ((r i64) (s i64) (l i64) (rem i64) (orig i64) (txt str) (bi i64) (pk i64)
                           (ascii bool) (mode i64) (sz i64) (ser i64) (acc (list (pair u8-vec i64)))) -> (pair (list (pair u8-vec i64)) i64)
-    (if (fx<= rem 0) (cons (reverse acc) ser)
+    (if (fx<= rem 0) (cons (reverse-items acc nil) ser)
       (let* ((m (if (fx> rem sz) sz rem)) (wide (not (fx= mode 0))) (hdrb (if (fx= mode 1) 8 56))
              (endp (fx+ hdrb (fxshl m (fx+ 3 mode))))
              ((b0 !u8-vec) (set-hdr (u8-vec-make endp 0) ser wide m))
@@ -981,19 +981,24 @@
   ;; Chunks of v[s..e) consed in order onto acc.
   (def chunks-range ((v (&vec i32-vec)) (s i64) (e i64) (acc (list i32-vec))) -> (list i32-vec)
     (if (fx<= e s) acc (chunks-range v s (fx- e 1) (cons (vec-ref v (fx- e 1)) acc))))
-
   ;; Extracts serials of piece cell list ps in order.
-  (def pieces-sers ((ps (list (pair u8-vec i64))) (acc (list i64))) -> (list i64)
-    (if (null ps) (reverse acc)
-      (pieces-sers (cdr ps) (cons (fxshr (u8-vec-u32-at (car (car ps)) 0) 1) acc))))
-
+  (def pieces-sers ((ps (list (pair u8-vec i64))) (acc (list i64))) -> (list i64) (pieces-sers-onto ps acc nil))
+  ;; Collect serials directly in front of an existing suffix.
+  (def- pieces-sers-onto ((ps (list (pair u8-vec i64))) (acc (list i64)) (suffix (list i64))) -> (list i64)
+    (if (null ps) (reverse-items acc suffix)
+      (pieces-sers-onto (cdr ps) (cons (fxshr (u8-vec-u32-at (car (car ps)) 0) 1) acc) suffix)))
+  ;; Build a fresh forward prefix with a shared suffix.
+  (def- (reverse-items a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (reverse-items (cdr xs) (cons (car xs) acc))))
   ;; Chunks of at most half-cmax serials each over serial list ss.
-  (def regroup-sers ((ss (list i64)) (cur (list i64)) (k i64) (half-cmax i64)
-                     (acc (list i32-vec))) -> (list i32-vec)
+  (def regroup-sers ((ss (list i64)) (cur (list i64)) (k i64) (half-cmax i64) (acc (list i32-vec))) -> (list i32-vec)
+    (regroup-sers-onto ss cur k half-cmax acc nil))
+  ;; Group the serials and join the resulting chunks to the untouched suffix.
+  (def- regroup-sers-onto ((ss (list i64)) (cur (list i64)) (k i64) (half-cmax i64) (acc (list i32-vec)) (suffix (list i32-vec))) -> (list i32-vec)
     (cond
-      ((null ss) (reverse (if (null cur) acc (cons (i32-vec-from-list (reverse cur)) acc))))
-      ((fx>= k half-cmax) (regroup-sers ss nil 0 half-cmax (cons (i32-vec-from-list (reverse cur)) acc)))
-      (t (regroup-sers (cdr ss) (cons (car ss) cur) (fx+ k 1) half-cmax acc))))
+      ((null ss) (reverse-items (if (null cur) acc (cons (i32-vec-from-list (reverse-items cur nil)) acc)) suffix))
+      ((fx>= k half-cmax) (regroup-sers-onto ss nil 0 half-cmax (cons (i32-vec-from-list (reverse-items cur nil)) acc) suffix))
+      (t (regroup-sers-onto (cdr ss) (cons (car ss) cur) (fx+ k 1) half-cmax acc suffix))))
 
   ;; Builds cvis i32-vec matching serial chunks vector cs and flat 60-bit bmeta.
   (def build-cvis-sers ((cs (vec i32-vec)) (bmeta &i64-vec) (i i64) (dst !i32-vec)) -> !i32-vec
@@ -1723,7 +1728,7 @@
 
   ;; True when every replica in ks has the same pending count in got and want.
   (def prep-match? ((ks (list i64)) (got (map i64 i64)) (want (map i64 i64))) -> bool
-    (or (null ks) (and (fx= (get-or got (car ks) 0) (get-or want (car ks) 0)) (prep-match? (cdr ks) got want))))
+    (or (null ks) (and (fx= (or (map-get got (car ks)) 0) (or (map-get want (car ks)) 0)) (prep-match? (cdr ks) got want))))
 
   ;; Pops closed ancestor subtrees from the RGA preorder stack until origin o is at the top, or nil if closed.
   (def pop-to-origin ((stk (list (pair i64 i64))) (o i64)) -> (list (pair i64 i64))
@@ -1884,14 +1889,15 @@
                   (index-multi-blks (cdr pieces) rm01 rm23 r rsl wbl last-s (case rsl (0 a0) (1 a1) (2 a2) (3 a3) (t cur-wt)) ov-a whi-a)
               (let* ((nt0 (if (fx= rsl 0) wt-b a0)) (nt1 (if (fx= rsl 1) wt-b a1))
                      (nt2 (if (fx= rsl 2) wt-b a2)) (nt3 (if (fx= rsl 3) wt-b a3))
-                     (nsl (sers-range bs 0 bi (append (pieces-sers pieces nil) (sers-range bs (fx+ bi 1) (i32-vec-len bs) nil)))))
-                (if (fx<= (length nsl) cmax)
+                     (nsl (sers-range bs 0 bi (pieces-sers-onto pieces nil (sers-range bs (fx+ bi 1) (i32-vec-len bs) nil)))))
+                (if (fx<= (len nsl) cmax)
                   (let* ((nbs (i32-vec-from-list nsl)) ((cs0 (!vec i32-vec)) (vec-sub cs 0 (vec-len cs)))
                          ((cv0 !i32-vec) (vec-sub cv 0 (i32-vec-len cv))) (ncs (vec-set cs0 ci nbs)))
                     (make-splitout ncs (i32-vec-set cv0 ci (fx+ (i32-vec-ref cv ci) k)) (cbvis-build-flat ncs nbmeta)
                       nbufs nbmeta (patch-binfo-sers bi0 nbs ci bi nser) nser sbase wb0 wb1 wb2 wb3 nt0 nt1 nt2 nt3 whi-b wovl-b))
-                  (let* ((mid (regroup-sers nsl nil 0 (fxshr cmax 1) nil))
-                         (ncs (apply vec (chunks-range cs 0 ci (append mid (chunks-range cs (fx+ ci 1) (vec-len cs) nil)))))
+                  (let* ((suffix (chunks-range cs (fx+ ci 1) (vec-len cs) nil))
+                         (mid (regroup-sers-onto nsl nil 0 (fxshr cmax 1) nil suffix))
+                         (ncs (apply vec (chunks-range cs 0 ci mid)))
                          (ncv (build-cvis-sers ncs nbmeta 0 (i32-vec-make (vec-len ncs) 0))))
                     (make-splitout ncs ncv (cbvis-build-flat ncs nbmeta) nbufs nbmeta
                       (patch-binfo-sers-from (vec-sub bi0 0 (i64-vec-len bi0)) ncs 0 nser) nser sbase
@@ -1899,7 +1905,7 @@
 
   ;; Collects (replica . seq) pairs for overflow replicas listed in ks.
   (def vc-hi-pairs ((ks (list i64)) (m (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null ks) acc (vc-hi-pairs (cdr ks) m (cons (cons (car ks) (get-or m (car ks) 0)) acc))))
+    (if (null ks) acc (vc-hi-pairs (cdr ks) m (cons (cons (car ks) (or (map-get m (car ks)) 0)) acc))))
 
   ;; Active real replica ids across interned slots 0..3 and overflow vchi.
   (def all-vc-keys-raw ((rm01 i64) (rm23 i64) (vc0 i64) (vc1 i64) (vc2 i64) (vc3 i64) (vchi (map i64 i64))) -> (list i64)
@@ -1910,7 +1916,7 @@
 
   ;; Looks up slot-or-overflow scalar for replica r (cold rga-check helper).
   (def- slot-map-get ((rm01 i64) (rm23 i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (hi (map i64 i64)) (r i64)) -> i64
-    (case (rslot rm01 rm23 r) (0 v0) (1 v1) (2 v2) (3 v3) (t (get-or hi r 0))))
+    (case (rslot rm01 rm23 r) (0 v0) (1 v1) (2 v2) (3 v3) (t (or (map-get hi r) 0))))
 
   ;; Validates elements [j..n) of one block for causal order, key replica, tombstone agreement, and subtree order.
   (def- check-origin-els-raw ((b u8-vec) (wide bool) (dm i64) (omap (map i64 i64)) (j i64) (n i64) (rm01 i64) (rm23 i64)
@@ -1924,7 +1930,7 @@
               ((and targeted (not dead)) (res/Err "deleted element still visible"))
               ((and dead (not targeted)) (res/Err "tombstone without delete record"))
               ((and (not (fx= o 0)) (not (map-has seen o))) (res/Err "element before its origin"))
-              ((and (not (fx= o 0)) (fx<= l (get-or seen o 0))) (res/Err "element stamp not above its origin"))
+              ((and (not (fx= o 0)) (fx<= l (or (map-get seen o) 0))) (res/Err "element stamp not above its origin"))
               ((or (fx< s 1) (fx> s (slot-map-get rm01 rm23 vc0 vc1 vc2 vc3 vchi r))) (res/Err "element seq exceeds vc"))
               ((fx> l (slot-map-get rm01 rm23 rl0 rl1 rl2 rl3 rlhi r)) (res/Err "element stamp exceeds rlam"))
               (t (let ((st (pop-to-origin stk o)))

@@ -328,7 +328,7 @@
 
   ;; Generate canonical server ID list (1 2 ... n).
   (def- gen-ids ((i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx> i n) (reverse acc) (gen-ids (fx+ i 1) n (cons i acc))))
+    (if (fx> i n) (reverse-ids acc nil) (gen-ids (fx+ i 1) n (cons i acc))))
 
   ;; Create a fresh n-node deterministic Raft cluster simulator.
   (def sim-new ((n-nodes i64) (cfg rf/RaftConfig) (net NetConfig) (seed i64)) -> (r/Result SimCluster str)
@@ -463,45 +463,43 @@
       o
       (let* ((term (rf/raftnode-current-term nd))
              (nid (rf/raftnode-id nd))
-             (lbt (safetyoracle-leaders-by-term o)))
-        (if (and (has lbt term) (not (fx= (get lbt term) nid)))
-          (set-violation o (cat "Election Safety violated in term " (str term) ": leaders "
-                                (str (get lbt term)) " and " (str nid)))
-          (let* ((o1 (safetyoracle-with-leaders-by-term o (put lbt term nid)))
-                 (lg (rf/raftnode-log nd))
-                 (li (rl/raft-log-last-index lg))
-                 (pmax (get-or (safetyoracle-leader-max-index o1) term 0)))
-            (if (fx< li pmax)
-              (set-violation o1 (cat "Leader Append-Only violated: leader " (str nid) " term " (str term)
-                                     " log shrank from " (str pmax) " to " (str li)))
-              (let ((pmap (get-or (safetyoracle-leader-entries o1) term (map))))
-                (bind ((pmap2 (map i64 rl/LogEntry)) (err str))
-                  (check-leader-append-loop lg (fx+ (rl/raftlog-snap-index lg) 1) li pmap term nid)
-                  (if (fx> (len err) 0)
-                    (set-violation o1 err)
-                    (safetyoracle-with-leader-entries
-                      (safetyoracle-with-leader-max-index o1 (put (safetyoracle-leader-max-index o1) term li))
-                      (put (safetyoracle-leader-entries o1) term pmap2)))))))))))
+             (lbt (safetyoracle-leaders-by-term o))
+             (leader (map-get lbt term)))
+        (if (and (or (not (null leader)) (map-has lbt term)) (not (fx= leader nid)))
+        (set-violation o (cat "Election Safety violated in term " (str term) ": leaders "
+                              (str leader) " and " (str nid)))
+        (let* ((o1 (safetyoracle-with-leaders-by-term o (map-put lbt term nid)))
+               (lg (rf/raftnode-log nd))
+               (li (rl/raft-log-last-index lg))
+               (pmax (let ((m (map-get (safetyoracle-leader-max-index o1) term))) (if (null m) 0 m))))
+          (if (fx< li pmax)
+            (set-violation o1 (cat "Leader Append-Only violated: leader " (str nid) " term " (str term)
+                                   " log shrank from " (str pmax) " to " (str li)))
+            (let ((pmap (let ((m (map-get (safetyoracle-leader-entries o1) term))) (if (null m) (map) m))))
+              (bind ((pmap2 (map i64 rl/LogEntry)) (err str))
+                (check-leader-append-loop lg (fx+ (rl/raftlog-snap-index lg) 1) li pmap term nid)
+                (if (fx> (len err) 0)
+                  (set-violation o1 err)
+                  (safetyoracle-with-leader-entries
+                    (safetyoracle-with-leader-max-index o1 (map-put (safetyoracle-leader-max-index o1) term li))
+                    (map-put (safetyoracle-leader-entries o1) term pmap2)))))))))))
 
   ;; Check Invariant 3 (Log Matching) between two logs a and b from index hi down to lo (hoisted snap indices, zero Option boxes).
   (def- log-match-scan ((la rl/RaftLog) (lb rl/RaftLog) (si-a i64) (si-b i64) (idx i64) (lo i64)
                         (matched bool) (ia i64) (ib i64)) -> str
     (if (fx< idx lo)
       ""
-      (let ((ta (rl/raft-log-term la idx))
-            (tb (rl/raft-log-term lb idx)))
+      (let* ((ta (rl/raft-log-term la idx))
+             (tb (rl/raft-log-term lb idx))
+             (same-term (fx= ta tb)))
         (cond
-          (matched
-           (cond
-             ((not (fx= ta tb))
-              (cat "Log Matching violated between nodes " (str ia) " and " (str ib) " at index " (str idx)))
-             ((and (fx> idx si-a) (fx> idx si-b))
-              (if (not (rl/raft-entry-eq-p (rl/raft-log-entry-at la idx) (rl/raft-log-entry-at lb idx)))
-                (cat "Log Matching payload mismatch between nodes " (str ia) " and " (str ib) " at index " (str idx))
-                (log-match-scan la lb si-a si-b (fx- idx 1) lo t ia ib)))
-             (t (log-match-scan la lb si-a si-b (fx- idx 1) lo t ia ib))))
-          ((and (fx> ta 0) (fx= ta tb))
-           (log-match-scan la lb si-a si-b idx lo t ia ib))
+          ((and matched (not same-term))
+           (cat "Log Matching violated between nodes " (str ia) " and " (str ib) " at index " (str idx)))
+          ((or matched (and same-term (fx> ta 0)))
+           (if (and (fx> idx si-a) (fx> idx si-b)
+                    (not (rl/raft-entry-eq-p (rl/raft-log-entry-at la idx) (rl/raft-log-entry-at lb idx))))
+             (cat "Log Matching payload mismatch between nodes " (str ia) " and " (str ib) " at index " (str idx))
+             (log-match-scan la lb si-a si-b (fx- idx 1) lo t ia ib)))
           (t (log-match-scan la lb si-a si-b (fx- idx 1) lo nil ia ib))))))
 
   ;; Verify Log Matching between target node slot and every other node slot in the cluster.
@@ -616,7 +614,7 @@
                                        (simnodeslot-persisted sl) idx sh)))
            (process-ready-items (cdr items) sl2 o2 term prop-rej)))
         ((rf/ReadyReadIndex rid ridx)
-         (let* ((fl (get-or (safetyoracle-read-floors o) rid 0))
+         (let* ((fl (or (map-get (safetyoracle-read-floors o) rid) 0))
                 (o1 (if (fx< ridx fl)
                       (set-violation o (cat "Linearizable ReadIndex violated: read " (str rid)
                                             " returned stale index " (str ridx) " < floor " (str fl)))
@@ -900,14 +898,22 @@
   ;; Randomized Jepsen-style chaos campaign driver
   ;; ---------------------------------------------------------------------------
 
+  ;; Select a node from a nonempty list using the bounded RNG index.
+  (def- node-at ((i i64) (ids (list i64))) -> i64
+    (if (fx= i 0) (car ids) (node-at (fx- i 1) (cdr ids))))
+
+  ;; Reverse collected node ids into their original traversal order.
+  (def- reverse-ids ((ids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids) acc (reverse-ids (cdr ids) (cons (car ids) acc))))
+
   ;; Split ids into two groups using bitmask mask (ensuring both sides non-empty when >= 2 ids).
   (def- split-mask ((ids (list i64)) (mask i64) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
     (cond
       ((null ids)
        (if (or (null a) (null b))
-         (let ((all (append a b)))
+         (let ((all (if (null a) b a)))
            (if (null all) (cons nil nil) (cons (list (car all)) (cdr all))))
-         (cons (reverse a) (reverse b))))
+         (cons (reverse-ids a nil) (reverse-ids b nil))))
       ((fx= (fxand mask 1) 1)
        (split-mask (cdr ids) (fxshr mask 1) (cons (car ids) a) b))
       (t (split-mask (cdr ids) (fxshr mask 1) a (cons (car ids) b)))))
@@ -956,7 +962,7 @@
              (let* ((pr (split-mask ids (fx+ 1 (rng-pick r2 (fx- (fxshl 1 mbits) 1))) nil nil)))
                (values (sim-partition-asymmetric (sim-heal-all sim) (car pr) (cdr pr)) r2)))
             ((fx< kind 65)
-             (let ((victim (nth (rng-pick r2 n) ids)))
+             (let ((victim (node-at (rng-pick r2 n) ids)))
                (values (sim-isolate-node (sim-heal-all sim) victim) r2)))
             ((fx< kind 82)
              (let ((crashed (first-crashed sim ids)))
@@ -964,7 +970,7 @@
                  ((and (fx> crashed 0) (fx= (fxand (rng-pick r2 2) 1) 0))
                   (values (sim-restart-node sim crashed) r2))
                  ((fx> (count-alive sim ids 0) 1)
-                  (values (sim-crash-node sim (nth (rng-pick r2 n) ids)) r2))
+                  (values (sim-crash-node sim (node-at (rng-pick r2 n) ids)) r2))
                  (t (values (restart-all sim ids) r2)))))
             (t
              (values (restart-all (sim-heal-all sim) ids) r2)))))))
@@ -980,7 +986,7 @@
   ;; Return elements of all that do not appear in sorted peer list ps.
   (def- ids-not-in ((all (list i64)) (ps (list i64)) (acc (list i64))) -> (list i64)
     (cond
-      ((null all) (reverse acc))
+      ((null all) (reverse-ids acc nil))
       ((rl/raft-peers-contains ps (car all)) (ids-not-in (cdr all) ps acc))
       (t (ids-not-in (cdr all) ps (cons (car all) acc)))))
 
@@ -997,9 +1003,9 @@
            (if rem?
              (if (fx<= (len ps) 2)
                sim
-               (let ((victim (nth (rng-pick (rng-next r) (len ps)) ps)))
+               (let ((victim (node-at (rng-pick (rng-next r) (len ps)) ps)))
                  (sim-propose-conf-change sim ldr (rl/make-confchange (rl/ConfRemoveNode) victim))))
-             (let ((add-id (nth (rng-pick (rng-next r) (len outs)) outs)))
+             (let ((add-id (node-at (rng-pick (rng-next r) (len outs)) outs)))
                (sim-propose-conf-change sim ldr (rl/make-confchange (rl/ConfAddNode) add-id)))))))))
 
   ;; Initiate a leadership transfer from ldr to a random other peer in ldr's active configuration.
@@ -1012,7 +1018,7 @@
          (let ((others (rl/raft-peers-remove (rf/raftnode-peers nd) ldr)))
            (if (null others)
              (values sim 0)
-             (values (sim-transfer-leader sim ldr (nth (rng-pick r (len others)) others)) 1)))))))
+             (values (sim-transfer-leader sim ldr (node-at (rng-pick r (len others)) others)) 1)))))))
 
   ;; Run the active fault-injection chaos loop for left ticks (with membership changes & leader transfers).
   (def- chaos-phase-loop ((sim SimCluster) (cfg ChaosConfig) (seed i64) (tick i64) (left i64)
@@ -1050,7 +1056,7 @@
                            (let* ((ldr (sim-find-leader s4c))
                                   (tgt (if (and (fx> ldr 0) (fx= (fxand (rng-pick r5 2) 1) 0))
                                          ldr
-                                         (nth (rng-pick r5 (len ids)) ids))))
+                                         (node-at (rng-pick r5 (len ids)) ids))))
                              (sim-read-index s4c tgt (fx+ rid 1)))
                            s4c)))
                 (chaos-phase-loop s5 cfg seed (fx+ tick 1) (fx- left 1) r5 (fx+ rid 2)

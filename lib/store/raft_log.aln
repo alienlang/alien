@@ -863,21 +863,36 @@
         (if (fx> cost rem) (values -1 rem acc)
           (slice-chunk-bytes ch si1 (fx+ i 1) end (fx- rem cost) (cons e acc))))))
 
-  ;; Collect entries from slot i up to end within rem, resolving each full chunk from the spine only once.
+  ;; Prepend n entries from the newest-first tail without rewalking the list.
+  (def- prepend-tail ((xs (list LogEntry)) (n i64) (acc (list LogEntry))) -> (list LogEntry)
+    (if (fx<= n 0) acc (prepend-tail (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Charge the forward tail until the next entry exceeds the remaining wire budget.
+  (def- charge-tail ((xs (list LogEntry)) (rem i64) (acc (list LogEntry))) -> (list LogEntry)
+    (if (null xs) (reverse acc)
+      (let* ((e (car xs)) (cost (fx+ 21 (len (logentryimpl-data e)))))
+        (if (fx> cost rem) (reverse acc)
+          (charge-tail (cdr xs) (fx- rem cost) (cons e acc))))))
+
+  ;; Collect within rem, resolving chunks once and bounding the tail by the 21-byte minimum.
   (def- slice-bytes-loop ((lg RaftLog) (si1 i64) (bc i64) (i i64) (end i64) (rem i64) (acc (list LogEntry))) -> (list LogEntry)
     (cond
-      ((fx>= i end) (reverse acc))
+      ((or (fx>= i end) (fx< rem 21)) (reverse acc))
       ((fx< i bc)
        (let* ((seg-end (let ((ce (fx+ (fxand i -32) 32))) (if (fx< ce end) ce end)))
               (ch (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))))
          (bind ((i2 i64) (rem2 i64) (acc2 (list LogEntry))) (slice-chunk-bytes ch si1 i seg-end rem acc)
            (if (fx< i2 0) (reverse acc2) (slice-bytes-loop lg si1 bc i2 end rem2 acc2)))))
-      (t
-       (let* ((e (log-slot-entry lg i (fx+ si1 i))) (cost (fx+ 21 (len (logentryimpl-data e)))))
-         (if (fx> cost rem) (reverse acc)
-           (slice-bytes-loop lg si1 bc (fx+ i 1) end (fx- rem cost) (cons e acc)))))))
+      ((fx>= (raftlogimpl-pk lg) 0)
+       (let* ((n (fx- end i))
+              (tail-end (if (fx< rem (fx* 21 n)) (fx+ i (fx/ rem 21)) end))
+              (xs (drop-entries (raftlogimpl-tail lg) (fx- (fxshr (raftlogimpl-pk lg) 9) tail-end))))
+         (charge-tail (prepend-tail xs (fx- tail-end i) nil) rem acc)))
+      (t (let* ((e (pvec-ref (logsnap-raw (raftlogimpl-snap lg)) i)) (cost (fx+ 21 (len (logentryimpl-data e)))))
+           (if (fx> cost rem) (reverse acc)
+             (slice-bytes-loop lg si1 bc (fx+ i 1) end (fx- rem cost) (cons e acc)))))))
 
-  ;; Shared bounds and chunk-segment collection for both public slice forms.
+  ;; Collect a budgeted slice after validating its requested index and count.
   (def- log-slice-impl ((lg RaftLog) (from-idx i64) (max-n i64) (rem i64)) -> (list LogEntry)
     (let ((si (raftlog-snap-index lg)) (cnt (log-eff-count lg)))
       (if (or (fx<= max-n 0) (fx<= from-idx si)) nil
@@ -888,10 +903,35 @@
               (if (fx= take 1) acc
                 (slice-bytes-loop lg (fx+ si 1) (log-chunked-bc lg cnt) d (fx+ start take)
                                   (fx- rem (fx+ 21 (len (logentryimpl-data first)))) acc))))))))
+  ;; Prepend a contiguous chunk segment in forward order.
+  (def- prepend-chunk ((ch LogChunk) (si1 i64) (i i64) (start i64) (acc (list LogEntry))) -> (list LogEntry)
+    (if (fx< i start) acc
+      (prepend-chunk ch si1 (fx- i 1) start (cons (raft-log-chunk-entry ch (fxand i 31) (fx+ si1 i)) acc))))
+  ;; Assemble the slice from right to left, resolving each packed chunk once.
+  (def- slice-backward ((lg RaftLog) (si1 i64) (i i64) (start i64) (acc (list LogEntry))) -> (list LogEntry)
+    (cond
+      ((fx< i start) acc)
+      ((fx< (raftlogimpl-pk lg) 0)
+       (slice-backward lg si1 (fx- i 1) start (cons (log-slot-entry lg i (fx+ si1 i)) acc)))
+      (t (let* ((base (fxand i -32)) (lo (if (fx< base start) start base))
+                (ch (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))))
+           (slice-backward lg si1 (fx- lo 1) start (prepend-chunk ch si1 i lo acc))))))
 
-  ;; Return up to max-n uncompacted entries. The largest fixnum exceeds the wire size of any stored log.
+  ;; Return up to max-n uncompacted entries without wire-size accounting.
   (def raft-log-slice ((lg RaftLog) (from-idx i64) (max-n i64)) -> (list LogEntry)
-    (log-slice-impl lg from-idx max-n (raft-fixnum-max)))
+    (let ((si (raftlog-snap-index lg)) (cnt (log-eff-count lg)))
+      (if (or (fx<= max-n 0) (fx<= from-idx si)) nil
+        (let ((d (fx- from-idx si)))
+          (if (or (fx<= d 0) (fx> d cnt)) nil
+            (let* ((start (fx- d 1)) (avail (fx- cnt start)) (take (if (fx< max-n avail) max-n avail))
+                   (last (fx- (fx+ start take) 1)) (bc (log-chunked-bc lg cnt)) (si1 (fx+ si 1)))
+              (cond
+                ((fx= take 1) (list (log-slot-entry lg start from-idx)))
+                ((or (fx< (raftlogimpl-pk lg) 0) (fx< last bc)) (slice-backward lg si1 last start nil))
+                (t (let* ((lo (if (fx< start bc) bc start))
+                          (xs (drop-entries (raftlogimpl-tail lg) (fx- (fx- cnt 1) last)))
+                          (acc (prepend-tail xs (fx+ (fx- last lo) 1) nil)))
+                     (slice-backward lg si1 (fx- lo 1) start acc))))))))))
 
   ;; Return up to max-n uncompacted entries starting at from-idx whose encoded wire size fits in max-bytes,
   ;; always returning at least 1 entry when one exists at from-idx.

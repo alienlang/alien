@@ -188,11 +188,11 @@
 
   ;; Kind byte of a frame whose size, CRC and header check out, or an Err text.
   (def- check-frame ((lim rga/CrdtLimits) (s str)) -> (or str i64)
-    (let ((n (len s)))
+    (let* ((n (len s)) (end (fx- n 4)))
       (cond
         ((fx< n 10) "crdt: frame too short")
         ((fx> n (frame-cap lim)) "crdt: frame exceeds max-frame-bytes")
-        ((not (fx= (bytes-u32-at s (fx- n 4)) (crc/crc32 (sub s 0 (fx- n 4))))) "crdt: frame CRC-32 mismatch")
+        ((not (fx= (bytes-u32-at s end) (crc32-ieee-str 0 s 0 end))) "crdt: frame CRC-32 mismatch")
         ((not (string-eq-at s 0 "ACRD")) "crdt: bad frame magic")
         ((not (fx= (byte s 4) 1)) "crdt: unsupported frame version")
         ((not (or (fx= (byte s 5) 1) (fx= (byte s 5) 2))) "crdt: unknown frame kind")

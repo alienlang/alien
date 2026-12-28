@@ -47,7 +47,7 @@
   (def- sort-ints ((xs (list i64))) -> (list i64)
     (if (or (null xs) (null (cdr xs)))
       xs
-      (let ((h (halve xs (length xs))))
+      (let ((h (halve xs (len xs))))
         (_cu/qos-merge (sort-ints (car h)) (sort-ints (cdr h)) nil))))
 
   ;; Splits xs into its first n/2 elements and the rest.
@@ -77,6 +77,10 @@
   ;; Causal order between two vector clocks.
   (data VcOrd (Before) (After) (Equal) (Concurrent))
 
+  ;; Restore entry order with a module-local loop in place of reverse.
+  (def- (reverse-items a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (reverse-items (cdr xs) (cons (car xs) acc))))
+
   ;; Vector clock: replica id -> counter (absent means 0; zero entries are never stored).
   (struct VClock (m (map i64 i64)))
 
@@ -86,7 +90,7 @@
 
   ;; Counter of replica r (0 when absent).
   (def vc-get ((v VClock) (r i64)) -> i64
-    (get-or (vclock-m v) r 0))
+    (or (map-get (vclock-m v) r) 0))
 
   ;; v with replica r's counter set to c (Err when r or c is out of range).
   (def vc-set ((v VClock) (r i64) (c i64)) -> (res/Result VClock str)
@@ -108,7 +112,7 @@
   (def- max-clock-map ((a (map i64 i64)) (b (map i64 i64))) -> (map i64 i64)
     (let ((a-small (fx< (len a) (len b))))
       (map-fold (lambda ((acc (map i64 i64)) (k i64) (x i64)) -> (map i64 i64)
-                  (if (fx> x (get-or acc k 0)) (put acc k x) acc))
+                  (if (fx> x (or (map-get acc k) 0)) (put acc k x) acc))
                 (if a-small b a) (if a-small a b))))
 
   ;; True when every counter of a is at most b's.
@@ -129,7 +133,7 @@
     (let ((am (vclock-m a)) (bm (vclock-m b)))
       (and (fx= (len am) (len bm))
            (map-fold (lambda ((same bool) (r i64) (c i64)) -> bool
-                       (and same (fx= c (get-or bm r 0)))) t am))))
+                       (and same (fx= c (or (map-get bm r) 0)))) t am))))
 
   ;; Entries as (replica . counter) pairs in ascending replica order.
   (def vc-entries ((v VClock)) -> (list (pair i64 i64))
@@ -137,7 +141,7 @@
 
   ;; Pairs for the listed replicas.
   (def- vc-entries-of ((ks (list i64)) (m (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null ks) (reverse acc) (vc-entries-of (cdr ks) m (cons (cons (car ks) (get-or m (car ks) 0)) acc))))
+    (if (null ks) (reverse-items acc nil) (vc-entries-of (cdr ks) m (cons (cons (car ks) (or (map-get m (car ks)) 0)) acc))))
 
   ;; Clock from (replica . counter) pairs (later duplicates win), or Err on an out-of-range entry.
   (def vc-from-entries ((es (list (pair i64 i64)))) -> (res/Result VClock str)
@@ -201,7 +205,7 @@
 
   ;; m with replica r's total raised by k.
   (def- bump ((m (map i64 int)) (r i64) (k int)) -> (map i64 int)
-    (put m r (+ (get-or m r 0) k)))
+    (put m r (+ (or (map-get m r) 0) k)))
 
   ;; Counter after replica r adds k >= 0 (Err when r is out of range or k is negative).
   (def pn-inc ((c PNCounter) (r i64) (k int)) -> (res/Result PNCounter str)
@@ -228,7 +232,7 @@
   ;; Pointwise maximum of exact-integer maps via unordered map-fold.
   (def- max-int-map ((b (map i64 int)) (acc (map i64 int))) -> (map i64 int)
     (map-fold (lambda ((m (map i64 int)) (k i64) (x int)) -> (map i64 int)
-                (if (> x (get-or m k 0)) (put m k x) m))
+                (if (> x (or (map-get m k) 0)) (put m k x) m))
               acc b))
 
   ;; Join of two counters (pointwise maximum of both totals).
@@ -238,7 +242,7 @@
 
   ;; True when both totals agree for every replica of xs.
   (def- int-maps-agree ((ks (list i64)) (a (map i64 int)) (b (map i64 int))) -> bool
-    (cond ((null ks) t) ((not (= (get-or a (car ks) 0) (get-or b (car ks) 0))) nil) (t (int-maps-agree (cdr ks) a b))))
+    (cond ((null ks) t) ((not (= (or (map-get a (car ks)) 0) (or (map-get b (car ks)) 0))) nil) (t (int-maps-agree (cdr ks) a b))))
 
   ;; True when a and b hold the same per-replica totals.
   (def pn-equal ((a PNCounter) (b PNCounter)) -> bool
@@ -273,11 +277,11 @@
 
   ;; Set after replica r adds e with a fresh dot (Err when r is out of range or its counter is exhausted).
   (def orset-add ((s ORSet) (r i64) (e str)) -> (res/Result ORSet str)
-    (let ((c (fx+ (get-or (orset-vv s) r 0) 1)))
+    (let ((c (fx+ (or (map-get (orset-vv s) r) 0) 1)))
       (cond
         ((not (crdt-valid-replica-p r)) (res/Err "crdt: replica id out of range"))
         ((fx> c (crdt-max-counter)) (res/Err "crdt: counter exhausted"))
-        (t (res/Ok (make-orset (put (orset-live s) e (put (get-or (orset-live s) e (map)) (dot r c) t))
+        (t (res/Ok (make-orset (put (orset-live s) e (put (or (map-get (orset-live s) e) (map)) (dot r c) t))
                                (put (orset-vv s) r c)))))))
 
   ;; Set after removing e: every add of e this replica has observed is dropped (a concurrent unseen add survives).
@@ -294,7 +298,7 @@
 
   ;; True when dot d is covered by version vector vv.
   (def- seen ((vv (map i64 i64)) (d i64)) -> bool
-    (fx<= (dot-c d) (get-or vv (dot-r d) 0)))
+    (fx<= (dot-c d) (or (map-get vv (dot-r d)) 0)))
 
   ;; Dots of da (listed in ks) kept by the merge: present in db too, or not yet seen by the other side's vv.
   (def- keep-dots ((ks (list i64)) (db (map i64 bool)) (ovv (map i64 i64)) (acc (map i64 bool))) -> (map i64 bool)
@@ -326,7 +330,7 @@
   (def- live-agree ((es (list str)) (a ORSet) (b ORSet)) -> bool
     (cond
       ((null es) t)
-      ((not (dots-equal (get-or (orset-live a) (car es) (map)) (get-or (orset-live b) (car es) (map)))) nil)
+      ((not (dots-equal (or (map-get (orset-live a) (car es)) (map)) (or (map-get (orset-live b) (car es)) (map)))) nil)
       (t (live-agree (cdr es) a b))))
 
   ;; True when two dot sets hold the same dots.
@@ -403,7 +407,7 @@
   ;; Pairs of the live listed keys.
   (def- lww-pairs ((ks (list str)) (m (map str LwwEntry)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ks)
-      (reverse acc)
+      (reverse-items acc nil)
       (let ((x (get m (car ks))))
         (lww-pairs (cdr ks) m (if (or (null x) (lwwentry-dead x)) acc (cons (cons (car ks) (lwwentry-val x)) acc))))))
 

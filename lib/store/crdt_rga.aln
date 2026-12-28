@@ -144,13 +144,13 @@
     (let ((ix (rgatext-idx d)))
       (case (rslot-in (rgaidx-rm01 ix) (rgaidx-rm23 ix) r)
         (0 (rgatext-vc0 d)) (1 (rgaidx-vc1 ix)) (2 (rgaidx-vc2 ix)) (3 (rgaidx-vc3 ix))
-        (t (get-or (coldrga-vchi (rgaidx-cold ix)) r 0)))))
+        (t (or (map-get (coldrga-vchi (rgaidx-cold ix)) r) 0)))))
   ;; Last integrated Lamport stamp of replica r in d (0 when absent).
   (def- rlam-get ((d RgaText) (r i64)) -> i64
     (let ((ix (rgatext-idx d)))
       (case (rslot-in (rgaidx-rm01 ix) (rgaidx-rm23 ix) r)
         (0 (rgatext-rl0 d)) (1 (rgaidx-rl1 ix)) (2 (rgaidx-rl2 ix)) (3 (rgaidx-rl3 ix))
-        (t (get-or (coldrga-rlhi (rgaidx-cold ix)) r 0)))))
+        (t (or (map-get (coldrga-rlhi (rgaidx-cold ix)) r) 0)))))
   ;; Interns replica r into d's (rm01, rm23) if not already in overflow maps and a free slot exists.
   (def- ensure-rslot ((d RgaText) (r i64)) -> (values i64 i64 i64)
     (let* ((ix (rgatext-idx d)) (rm01 (rgaidx-rm01 ix)) (rm23 (rgaidx-rm23 ix)) (sl (rslot-in rm01 rm23 r)))
@@ -912,7 +912,7 @@
       (cond ((map-has pend k) (res/Ok d))
             ((fx>= (coldrga-npend c) (crdtlimits-max-pending (coldrga-lim c))) (res/Err "crdt: too many pending ops"))
             ((and (not (map-has pr r)) (fx>= (map-len pr) (max-pending-replicas))) (res/Err "crdt: too many replicas with pending ops"))
-            (t (res/Ok (with-pend-state d (map-put pend k op) (map-put pr r (fx+ (get-or pr r 0) 1))
+            (t (res/Ok (with-pend-state d (map-put pend k op) (map-put pr r (fx+ (or (map-get pr r) 0) 1))
                          (fx+ (coldrga-npend c) 1) (fx+ (coldrga-npins c) (if is-ins 1 0))))))))
 
   ;; Queues each UTF-8 code point of an insert op directly without building an intermediate unit-ops list.
@@ -931,7 +931,7 @@
   (def- unqueue ((d RgaText) (r i64) (s i64)) -> RgaText
     (let* ((c (d-cold d)) (k (pid r s)) (pend (coldrga-pending c)) (op (map-get pend k)))
       (if (null op) d
-        (let* ((pr (coldrga-prep c)) (cnt (fx- (get-or pr r 0) 1)))
+        (let* ((pr (coldrga-prep c)) (cnt (fx- (or (map-get pr r) 0) 1)))
           (with-pend-state d (map-del pend k) (if (fx<= cnt 0) (map-del pr r) (map-put pr r cnt))
             (fx- (coldrga-npend c) 1) (fx- (coldrga-npins c) (if (ins-p op) 1 0)))))))
 
@@ -1541,11 +1541,11 @@
   ;; Collects n visible element ids from (ci, bi, off) onto acc (reversed).
   (def- vis-ids ((d RgaText) (ci i64) (bi i64) (off i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0)
-      (reverse acc)
+      (reverse-onto acc nil)
       (let* ((cs (rgatext-chunks d)) (ser (i32-vec-ref (vec-ref cs ci) bi)) (b (d-buf d ser)) (cnt (blk-cnt b)))
         (if (fx>= off cnt)
           (bind ((nci i64) (nbi i64)) (next-blk cs ci bi)
-            (if (fx< nci 0) (reverse acc) (vis-ids d nci nbi 0 n acc)))
+            (if (fx< nci 0) (reverse-onto acc nil) (vis-ids d nci nbi 0 n acc)))
           (let ((dead (dead-at? (meta-dead (d-meta d ser)) off)))
             (vis-ids d ci bi (fx+ off 1) (if dead n (fx- n 1))
               (if dead acc (cons (blk-id b off) acc))))))))
@@ -1553,7 +1553,7 @@
   ;; Deletes the targets in order as local delete ops when pending ops exist.
   (def- del-loop ((d RgaText) (xs (list i64)) (acc (list RgaOp))) -> (res/Result (pair RgaText (list RgaOp)) str)
     (if (null xs)
-      (res/Ok (cons d (reverse acc)))
+      (res/Ok (cons d (reverse-onto acc nil)))
       (let* ((r (rgaidx-replica (rgatext-idx d))) (op (RgaDel r (fx+ (rgatext-vc0 d) 1) (fx+ (rgatext-clock d) 1) (car xs))))
         (match (rga-apply-op d op)
           ((res/Err e) (res/Err e))
@@ -1591,7 +1591,7 @@
            (s0 (fx+ vc0 1)) (l0 (fx+ clk 1)) (lim-c (fx- (cr/crdt-max-counter) 1)))
       (if (fx<= n 0)
         (res/Ok (cons (mk-clean-doc clk vc0 rl0 nvna ndels cs cv dops
-                        (rgaidx-with-cbvis (rgaidx-with-bmeta ix bm) cb)) (reverse acc)))
+                        (rgaidx-with-cbvis (rgaidx-with-bmeta ix bm) cb)) (reverse-onto acc nil)))
         (bind ((m i64) (got i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
               (del-blk-scan b (del-live-from meta (blk-cnt b) off) n (rgaidx-replica ix) s0 l0 0 0 acc dops)
           (cond
@@ -1625,7 +1625,7 @@
             (cond
               ((fx= got 0)
                (bind ((nci i64) (nbi i64) (ns i64) (nb u8-vec) (nmeta i64) (cvn (? u8-vec))) (del-next-blk d1 ci bi b)
-                 (if (or (fx<= n 0) (fx< nci 0)) (res/Ok (cons d1 (reverse acc))) (del-direct d1 nci nbi ns nb nmeta 0 n acc cvn))))
+                 (if (or (fx<= n 0) (fx< nci 0)) (res/Ok (cons d1 (reverse-onto acc nil))) (del-direct d1 nci nbi ns nb nmeta 0 n acc cvn))))
               ((or (fx> (fx+ s0 (fx- got 1)) lim-c) (fx> (fx+ l0 (fx- got 1)) lim-c)) (res/Err "crdt: op seq or stamp out of range"))
               (t (let* ((last-s (fx+ s0 (fx- got 1))) (last-l (fx+ l0 (fx- got 1))) (nm (fx- (fxor meta m) (fxshl got 54)))
                         (clk (let ((c0 (rgatext-clock d1))) (if (fx> last-l c0) last-l c0))) (nv (fxshr nm 54))
@@ -1636,7 +1636,7 @@
                         (d2 (make-rgatext clk last-s last-l (fx- (rgatext-nvna d1) got) (fx+ (rgatext-ndels d1) got)
                               (rgatext-chunks d1) (cvis-bump1 (rgatext-cvis d1) ci (fx- 0 got))
                               (fx+ (fxor (rgatext-linfo d1) (ser-bit ser)) 18014398509481984) nld dops1 ix1)))
-                   (if (fx= got n) (res/Ok (cons d2 (reverse acc1))) (del-direct d2 ci bi ser b nm (blk-cnt b) (fx- n got) acc1 ncv32))))))))))
+                   (if (fx= got n) (res/Ok (cons d2 (reverse-onto acc1 nil))) (del-direct d2 ci bi ser b nm (blk-cnt b) (fx- n got) acc1 ncv32))))))))))
 
   ;; 6-param zero-TLS-spill compact builder for 1- or 2-cp same-block local delete (unboxed ev + minimal live spills!).
   (def- del-commit-fast ((d RgaText) (vpg i64) (nm i64) (cv32 (? u8-vec)) (ldops1 (list i64)) (ops (list RgaOp)))
@@ -1714,10 +1714,14 @@
          (fx= (rgatext-clock a) (rgatext-clock b)) (equal (rga-digest a) (rga-digest b))))
   ;; An open insert run: replica, first seq, first stamp, origin, code points (newest first), byte/cp counts, last id.
   (struct Run (r i64) (s i64) (l i64) (o i64) (cps (list i64)) (nb i64) (nc i64) (last i64))
+  ;; Prepend the reversed prefix to the shared suffix in one pass.
+  (def- (reverse-onto a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (reverse-onto (cdr xs) (cons (car xs) acc))))
+
   ;; Closes run u (if any) into one insert op using !strbuf.
   (def- flush-run ((u (? Run)) (acc (list RgaOp))) -> (list RgaOp)
     (if (null u) acc
-      (cons (RgaIns (run-r u) (run-s u) (run-l u) (run-o u) (strbuf-to-str (push-cp-list (strbuf-new (run-nb u)) (reverse (run-cps u))))) acc)))
+      (cons (RgaIns (run-r u) (run-s u) (run-l u) (run-o u) (strbuf-to-str (push-cp-list (strbuf-new (run-nb u)) (reverse-onto (run-cps u) nil)))) acc)))
   ;; Walks elements j..n of one 8B/32B block emitting maximal insert runs not covered by vc using omap.
   (def- ins-blk ((b u8-vec) (wide bool) (j i64) (n i64) (vc cr/VClock) (omap (map i64 i64)) (mx i64)
                  (run (? Run)) (acc (list RgaOp))) -> (pair (? Run) (list RgaOp))
@@ -1753,16 +1757,30 @@
                                            (and (fx= (rga-op-replica a) (rga-op-replica b)) (fx< (rga-op-seq a) (rga-op-seq b))))))))
   ;; The first k ops of xs and the rest.
   (def- split-ops ((xs (list RgaOp)) (k i64) (acc (list RgaOp))) -> (pair (list RgaOp) (list RgaOp))
-    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (split-ops (cdr xs) (fx- k 1) (cons (car xs) acc))))
-  ;; Merge of two sorted op lists.
+    (if (fx<= k 0) (cons (reverse-onto acc nil) xs) (split-ops (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Merge of two sorted op lists, sharing the untouched suffix.
   (def- merge-ops ((a (list RgaOp)) (b (list RgaOp)) (acc (list RgaOp))) -> (list RgaOp)
-    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+    (cond ((null a) (reverse-onto acc b)) ((null b) (reverse-onto acc a))
           ((op-before (car b) (car a)) (merge-ops a (cdr b) (cons (car b) acc)))
           (t (merge-ops (cdr a) b (cons (car a) acc)))))
-  ;; Merge sort of ops by op-before.
+
+  ;; Reuse the known half sizes throughout the merge sort.
+  (def- sort-ops-n ((xs (list RgaOp)) (n i64)) -> (list RgaOp)
+    (if (fx<= n 1) xs
+      (let* ((k (fxshr n 1)) (h (split-ops xs k nil)))
+        (merge-ops (sort-ops-n (car h) k) (sort-ops-n (cdr h) (fx- n k)) nil))))
+
+  ;; Count once and detect already reverse-ordered histories. A tie needs the stable sort.
+  (def- sort-ops-scan ((xs (list RgaOp)) (n i64) (descending bool)) -> (values i64 bool)
+    (if (null (cdr xs)) (values n descending)
+      (sort-ops-scan (cdr xs) (fx+ n 1) (and descending (op-before (car (cdr xs)) (car xs))))))
+
+  ;; Sort ops by op-before, reversing strictly descending histories directly.
   (def- sort-ops ((xs (list RgaOp))) -> (list RgaOp)
-    (if (or (null xs) (null (cdr xs))) xs
-      (let ((h (split-ops xs (fx/ (length xs) 2) nil))) (merge-ops (sort-ops (car h)) (sort-ops (cdr h)) nil))))
+    (if (null xs) nil
+      (bind ((n i64) (descending bool)) (sort-ops-scan xs 1 t)
+        (if descending (if (fx= n 1) xs (reverse-onto xs nil)) (sort-ops-n xs n)))))
 
   ;; Check the local counter first, and skip history only when the entire clock is covered.
   (def- history-covered? ((d RgaText) (vc cr/VClock)) -> bool
@@ -1792,7 +1810,9 @@
   (def rga-merge ((a RgaText) (b RgaText)) -> (res/Result RgaText str)
     (let ((ma (crdtlimits-max-op-bytes (coldrga-lim (d-cold a)))) (mb (crdtlimits-max-op-bytes (coldrga-lim (d-cold b))))
           (pb (coldrga-pending (d-cold b))))
-      (rga-apply-ops a (append (rga-diff-since-with b (rga-vclock a) (if (fx< ma mb) ma mb)) (sort-ops (pending-of (map-keys pb) pb nil))))))
+      (let ((ops (rga-diff-since-with b (rga-vclock a) (if (fx< ma mb) ma mb))))
+        (if (fx= (map-len pb) 0) (rga-apply-ops a ops)
+          (rga-apply-ops a (reverse-onto (reverse-onto ops nil) (sort-ops (pending-of (map-keys pb) pb nil))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Invariant checking
@@ -1875,7 +1895,7 @@
                 ((fx<= s have) "stale pending op")
                 ((and (fx= s (fx+ have 1)) (fx<= (rga-op-lamport op) (rlam-get d r))) "pending op stamp not above rlam")
                 ((and (fx= s (fx+ have 1)) (bind ((st i64) (_a i64) (_b i64) (_c i64)) (readiness d op 1) (not (fx= st 2)))) "undrained pending op")
-                (t (check-pending d (cdr ks) (fx+ n 1) (if (ins-p op) (fx+ ni 1) ni) (map-put pc r (fx+ (get-or pc r 0) 1)))))))))
+                (t (check-pending d (cdr ks) (fx+ n 1) (if (ins-p op) (fx+ ni 1) ni) (map-put pc r (fx+ (or (map-get pc r) 0) 1)))))))))
   ;; Validates serial chunks cs[ci..], accumulating (values err nall nvis).
   (def- check-chunks ((d RgaText) (bufs (vec u8-vec)) (bmeta i64-vec) (cbvis u8-vec) (ci i64) (nall i64) (nvis i64)) -> (values (? str) i64 i64)
     (let ((cs (rgatext-chunks d)))
@@ -1923,7 +1943,7 @@
       (st-with-blk0 d (st-perm-buf b (blk-wide b) perm 0 nb0) (pack-meta (meta-vis m) (st-perm-dead (meta-dead m) perm 0 0)) 0)))
   ;; Replaces id slots of block 0, or truncates buf to mismatch cnt if ids is shorter (selftest helper).
   (def- st-with-ids ((d RgaText) (ids (list i64))) -> RgaText
-    (let* ((ser0 (i32-vec-ref (vec-ref (rgatext-chunks d) 0) 0)) (b (d-buf d ser0)) (m (d-meta d ser0)) (w (blk-wide b)) (n (length ids)))
+    (let* ((ser0 (i32-vec-ref (vec-ref (rgatext-chunks d) 0) 0)) (b (d-buf d ser0)) (m (d-meta d ser0)) (w (blk-wide b)) (n (len ids)))
       (if (fx= n (blk-cnt b)) (st-with-blk0 d (st-patch-ids (vec-sub b 0 (u8-vec-len b)) w ids 0) m 0)
         (st-with-blk0 d (u8-vec-copy (u8-vec-make (fx+ 56 (if w (fxshl n 5) (fxshl n 3))) 0) 0 b 0 8) m 0))))
 
