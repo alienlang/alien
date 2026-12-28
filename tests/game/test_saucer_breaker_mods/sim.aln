@@ -1,0 +1,26 @@
+;;; tests/game/test_saucer_breaker_mods/sim.aln -- Saucer Breaker simulation and telemetry checks.
+
+(module test_saucer_breaker_mods.sim
+  (export check-sim)
+  (import saucer_breaker :as sb)
+  (import test_saucer_breaker_mods.packets :only (make-agin step-n))
+
+  (def check-sim () -> i64
+    (let* ((st0 (sb/sb-init 1337 360 640))
+           (in-launch (make-agin 4 4 180.0 0))
+           (in-steer (make-agin 2 0 180.0 0))
+           (r1 (sb/sb-step st0 in-launch "" 16667))
+           (st1 (cdr r1))
+           (st2 (step-n st1 in-steer 120))
+           (dl (sb/sb-render st2))
+           (tel (sb/sb-telemetry st2)))
+      (cond
+        ((not (fx= (car r1) 1)) 101)
+        ((not (fx= (sb/sb-state-phase st1) 1)) 102)
+        ((not (fx= (sb/sb-state-tick st2) 121)) 103)
+        ((not (fx= (len tel) 512)) 104)
+        ((fx< (len dl) 40) 105)
+        ((not (fx= (bytes-u32-at dl 0) 1279543105)) 106)
+        ((not (fx= (bytes-u32-at dl 12) (len dl))) 107)
+        (t 0))))
+)

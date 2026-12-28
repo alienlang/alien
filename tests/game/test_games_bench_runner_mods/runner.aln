@@ -1,0 +1,36 @@
+;;; tests/game/test_games_bench_runner_mods/runner.aln -- Stand-in and full runs for test_games_bench_runner.aln.
+
+(module test_games_bench_runner_mods.runner
+  (export check-stand-in run-all)
+  (import sh :as sh)
+  (import bench_runner.support :only (Ctx chk ctx-dir ctx-elf make-ctx))
+  (import bench_runner.bridge :only (check-bridge check-numbers))
+  (import bench_runner.checkout :only (make-checkout))
+  (import bench_runner.reports :only (check-forwarding check-full check-go-lookup check-goldens check-skips goldens))
+  (import bench_runner.faults :only (check-faults check-interrupts check-plants faults latency-faults plants))
+  (import bench_runner.refusals :only (check-controls-first check-refusals))
+  (import bench_runner.stdio :only (check-stdio-errors))
+  (import bench_runner.live :only (check-live check-tmpdir-in-checkout check-tmpdir-with-spaces))
+  (import test_games_bench_runner_mods.builds :only (check-builds))
+
+  ;; ---- Entry point ----
+
+  ;; Groups that need only the compiled benchmark and a stand-in checkout.
+  (def check-stand-in ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let ((fake (sh/path-join (ctx-dir ctx) "checkout")))
+      (and (make-checkout ctx fake) (check-full ctx fake) (check-skips ctx fake) (check-goldens ctx fake (goldens) 0)
+           (check-go-lookup ctx fake) (check-forwarding ctx fake) (check-plants ctx fake (plants))
+           (check-interrupts ctx fake (list "INT" "TERM" "KILL"))
+           (check-faults ctx fake (append (faults) (latency-faults)) 0) (check-refusals ctx fake)
+           (check-stdio-errors ctx fake))))
+
+  ;; Run every group in dir, stopping at the first failure. A given benchmark program (built) limits the run to the
+  ;; stand-in groups, which use a copy of it in dir.
+  (def run-all ((root str) (node str) (built (? str)) (dir str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((ctx (make-ctx root (sh/path-join dir "games_bench") node dir)))
+      (if (null built)
+        (and (check-builds ctx) (check-bridge ctx) (check-numbers ctx) (check-stand-in ctx)
+             (check-controls-first ctx (sh/path-join dir "checkout")) (check-tmpdir-in-checkout ctx)
+             (check-tmpdir-with-spaces ctx) (check-live ctx))
+        (and (chk (sh/cp-file built (ctx-elf ctx)) "copy the benchmark") (check-stand-in ctx)))))
+)

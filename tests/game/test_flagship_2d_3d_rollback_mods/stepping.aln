@@ -1,0 +1,14 @@
+;;; tests/game/test_flagship_2d_3d_rollback_mods/stepping.aln -- Repeated stepping for Plasma Rift and Hyperion 3D.
+
+(module test_flagship_2d_3d_rollback_mods.stepping
+  (export step-pr step-h3)
+  (import plasma_rift :as pr)
+  (import hyperion_3d :as h3)
+  (import test_flagship_2d_3d_rollback_mods.packets :only (mk-agin))
+
+  (def step-pr ((st pr/PlasmaState) (n i64)) -> pr/PlasmaState
+    (if (fx<= n 0) st (step-pr (cdr (pr/pr-step st (mk-agin 0 180.0 480.0) "" 16667)) (fx- n 1))))
+
+  (def step-h3 ((st h3/HyperionState) (n i64)) -> h3/HyperionState
+    (if (fx<= n 0) st (step-h3 (cdr (h3/h3-step st (mk-agin 0 180.0 420.0) "" 16667)) (fx- n 1))))
+)

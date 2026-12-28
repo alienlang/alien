@@ -1,0 +1,23 @@
+;;; tests/game/test_games_bench_runner_mods/cli.aln -- Checkout root and argument parsing for test_games_bench_runner.aln.
+
+(module test_games_bench_runner_mods.cli
+  (export repo-root built-arg)
+  (import sh :as sh)
+
+  ;; Checkout of this script, or the working directory for a compiled copy.
+  (def repo-root () -> str (!fs-ro !exec)
+    (let ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+          (cwd (sh/cwd)))
+      (cond
+        ((equal (sh/basename script) "test_games_bench_runner.aln")
+         (sh/dirname (sh/dirname (sh/dirname script))))
+        ((null cwd) ".")
+        (t cwd))))
+
+  ;; Benchmark program named by --stand-in, or nil without arguments.
+  (def built-arg ((args (list str))) -> (? str)
+    (cond
+      ((null args) nil)
+      ((and (equal (car args) "--stand-in") (fx= (len args) 2)) (nth 1 args))
+      (t (error "usage: test_games_bench_runner.aln [--stand-in BENCHMARK]"))))
+)

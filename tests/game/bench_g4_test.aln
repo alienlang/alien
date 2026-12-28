@@ -18,82 +18,11 @@
 ;;;   - the process scan on a planted /proc with 6,000 entries, and a scratch directory that is replaced during a run
 ;;;   - one live run in this checkout, whose compile times must fit its duration
 ;;; Needs Node, and builds the games first when they are missing.
+;;; The builds, runs, and CLI helpers live by topic under tests/game/bench_g4_test_mods/.
 
 (import sh :as sh)
-(import bench_g4.support :only (Ctx StrList build chk ctx-elf ctx-fake fake has-text make-ctx pass skip strict
-                                work))
-(import bench_g4.bridge :only (check-bridge check-oracle impostors))
-(import bench_g4.checkout :only (make-checkout))
-(import bench_g4.places :only (check-commands check-node check-places check-tmpdir check-usage files-refused
-                               in-checkout-p))
-(import bench_g4.faults :only (check-detached check-ends check-faults check-replaced check-scan
-                               check-stuck-scratch edits-json faults output-faults))
-(import bench_g4.stdio :only (check-isolation check-stdio-errors))
-(import bench_g4.live :only (check-live))
-
-;; Compile both programs and all modules.
-(def- check-builds ((c Ctx)) -> bool (!io !fs-ro !exec)
-  (let (((pure StrList) (list "--caps" "none" "--lib" "--out-obj" (work c "lib.o"))))
-    (and (build c "bench/games/bench_g4_core.aln" pure)
-         (build c "tests/game/bench_g4_core_checks.aln" pure)
-         (build c "bench/games/games_bench_host.aln" (list "--lib" "--out-obj" (work c "lib.o")))
-         (build c "bench/games/bench_g4.aln" (list "--out-elf" (ctx-elf c)))
-         (build c "tests/game/bench_g4_test.aln" (list "--out-elf" (work c "suite")))
-         (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none"))))
-
-;; Run the pure checks at each level. Exit status and printed result must both be 0. They take a few seconds, and the
-;; time limit is far below the minutes that a quadratic selection needs for their 200,000 items.
-(def- check-core ((c Ctx) (levels StrList)) -> bool (!io !fs-ro !exec)
-  (if (null levels)
-    (pass "pure checks at -O1 and -O2")
-    (let* ((r (sh/exec-timeout 60 nil
-                (strict c "tests/game/bench_g4_core_checks.aln" (list (car levels) "--caps" "none" "--run" "main")) ""))
-           (out (at r 1)))
-      (and (chk (and (fx= (at r 0) 0) (or (equal out "0\n") (has-text out "\n0\n")))
-                (cat "bench_g4_core_checks " (car levels) ": " out (at r 2)))
-           (check-core c (cdr levels))))))
-
-;; ---- Entry point ----
-
-;; Command prefix that drops root DAC capabilities so permission checks run with zero skips under unshare -r.
-(def- probe-unpriv () -> StrList (!fs-ro !exec)
-  (let* ((sp (or (sh/sys-which "setpriv") "/usr/bin/setpriv"))
-         (caps (list sp "--inh-caps=-all" "--bounding-set=-all" "--ambient-caps=-all"))
-         (nobody (list sp "--reuid=65534" "--regid=65534" "--clear-groups")))
-    (cond
-      ((fx= (at (sh/exec-timeout 10 nil (append caps (list "/bin/true")) "") 0) 0) caps)
-      ((fx= (at (sh/exec-timeout 10 nil (append nobody (list "/bin/true")) "") 0) 0) nobody)
-      (t nil))))
-
-;; Run every group in dir, stopping at the first failure. Refuses TMPDIR inside any Alien checkout before running any
-;; test that could touch tracked bench/games/results_g4.json. Under root/unshare -r, permission checks drop
-;; capabilities via setpriv so every check runs with zero skips.
-(def- run-all ((root str) (node str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (if (in-checkout-p dir)
-    (chk nil (cat "TMPDIR must be outside any Alien checkout: " dir))
-    (let* ((root-user (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
-           (unpriv (if root-user (probe-unpriv) nil))
-           (unpriv-ok (or (not root-user) (not (null unpriv))))
-           (c (make-ctx root (sh/path-join dir "bench_g4") node dir (sh/path-join dir "check out's") unpriv)))
-      (sh/mkdir-p (ctx-fake c))
-      (and (check-builds c) (check-core c (list "-O1" "-O2")) (check-bridge c) (check-oracle c) (make-checkout c)
-           (check-commands c) (check-places c) (check-tmpdir c unpriv-ok) (check-node c unpriv-ok)
-           (files-refused c (impostors))
-           (check-faults c (faults) 0)
-           (progn (write-file (fake c "g4b.json") (edits-json)) (check-faults c (output-faults) 0))
-           (sys-unlink (fake c "g4b.json"))
-           (if unpriv-ok
-             (check-stuck-scratch c)
-             (skip "stuck scratch directory check: running as root without setpriv")) (check-ends c) (check-detached c)
-           (check-scan c)
-           (check-replaced c) (check-usage c unpriv-ok) (check-isolation c) (check-stdio-errors c) (check-live c)))))
-
-;; Checkout of this script, or the working directory for a compiled copy.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")))
-    (if (equal (sh/basename script) "bench_g4_test.aln")
-      (sh/dirname (sh/dirname (sh/dirname (or (sh/abs-path script) ""))))
-      (or (sh/cwd) "."))))
+(import bench_g4_test_mods.runner :only (run-all))
+(import bench_g4_test_mods.cli :only (repo-root))
 
 ;; Run the suite in a private directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
