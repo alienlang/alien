@@ -1,0 +1,184 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/tool_inputs_test.aln -- The Makefile lists every module that five of its tools import
+;;;
+;;; It covers alien-runner, alien-mvc, alien-pkg, alien-tv and alien-surface, which `build/alien` builds from one entry file
+;;; and its imports. The Makefile names their sources as prerequisites and again in the tool cache key. An imported
+;;; module that is missing from the first keeps the old binary in build/, and from the second brings it back from the cache.
+;;; The test follows the imports and compares them with both lists as make expands them.
+;;; Usage: ./tests/tooling/tool_inputs_test.aln
+
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+
+;; A tool: its target, its entry file, and whether its recipe uses the tool cache.
+(struct Tool (target str) (entry str) (cached bool))
+
+(def- tools () -> (list Tool)
+  (list (make-tool "build/alien-runner" "tools/xa_run_tests.aln" t) (make-tool "build/alien-mvc" "tools/mvc/alien_mvc.aln" t)
+        (make-tool "build/alien-pkg" "tools/scripts/alien-pkg.aln" t) (make-tool "build/alien-tv" "tools/tv/alien_tv_driver.aln" t)
+        (make-tool "build/alien-surface" "tools/xa_surface.aln" t)))
+
+;; Add every word to the set acc.
+(def- word-set ((words (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null words) acc (word-set (cdr words) (put acc (car words) t))))
+
+;; First line of the plan that contains a or b, or nil. The plan ends where make prints its data base.
+(def- line-with ((lines (list str)) (a str) (b str)) -> (? str)
+  (cond
+    ((or (null lines) (s/starts-with (car lines) "# Make data base")) nil)
+    ((or (s/contains (car lines) a) (s/contains (car lines) b)) (car lines))
+    (t (line-with (cdr lines) a b))))
+
+;; First line that starts with p, or nil.
+(def- line-from ((lines (list str)) (p str)) -> (? str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) p) (car lines))
+    (t (line-from (cdr lines) p))))
+
+;; The command line in the plan of make that compiles entry, or nil.
+(def- recipe-of ((lines (list str)) (entry str)) -> (? str)
+  (line-with lines (cat "--file " entry " ") (cat "--file \"" entry "\" ")))
+
+;; True when shell text x holds plain words only, so it cannot reach past the end of a list into the next command.
+(def- plain-words-p ((x str)) -> bool
+  (not (or (s/contains x "(") (s/contains x "&") (s/contains x ";") (s/contains x "|") (s/contains x "$"))))
+
+;; Files in the cache key of a recipe, or nil when it has no key list that starts with entry and ends.
+(def- key-files ((recipe str) (entry str)) -> any
+  (let* ((mark "src_sha=$(_hash_files ") (i (string-find recipe (cat mark entry) 0)))
+    (if (fx< i 0)
+      nil
+      (let* ((from (fx+ i (len mark))) (to (string-find recipe ")" from)))
+        (if (or (fx< to 0) (not (plain-words-p (sub recipe from to)))) nil (word-set (s/split-ws (sub recipe from to)) (map)))))))
+
+;; Values of --lib-dir among words, in order.
+(def- lib-dirs ((words (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((or (null words) (null (cdr words))) (reverse acc))
+    ((equal (car words) "--lib-dir") (lib-dirs (cddr words) (cons (cadr words) acc)))
+    (t (lib-dirs (cdr words) acc))))
+
+;; One problem when a --lib-dir of the recipe is not a plain word that names a folder. The search would skip it silently.
+(def- dir-problem ((recipe str) (dirs (list str))) -> (list str) !fs-ro
+  (cond
+    ((s/contains recipe "--lib-dir=") (list "write --lib-dir and its folder as two words"))
+    ((null dirs) nil)
+    ((or (s/contains (car dirs) "\"") (s/contains (car dirs) "'") (s/contains (car dirs) "$") (s/contains (car dirs) "\\") (not (sh/dir-p (car dirs))))
+     (list (cat "cannot search --lib-dir " (car dirs))))
+    (t (dir-problem recipe (cdr dirs)))))
+
+;; One problem when the set listed, called what, lacks some of files.
+(def- unlisted ((what str) (files (list str)) (listed (map str bool)) (lost (list str))) -> (list str)
+  (cond
+    ((pairp files) (unlisted what (cdr files) listed (if (has listed (car files)) lost (cons (car files) lost))))
+    ((null lost) nil)
+    (t (list (cat what " lack " (string-join lost " "))))))
+
+;; Everything wrong with a tool, given its recipe, the line of its prerequisites and every file it reads. files holds the
+;; entry too, so fewer than two mean that the scan found no import. A file after `|` only has to exist, so it does not count.
+(def- problems ((tool Tool) (recipe (? str)) (rule (? str)) (files (list str))) -> (list str)
+  (cond
+    ((null recipe) (list "make plans no command that compiles the entry"))
+    ((null rule) (list "make prints no rule for it"))
+    ((fx< (length files) 2) (list "the scan found no import"))
+    (t
+     (let* ((key (key-files recipe (tool-entry tool)))
+            (pre (unlisted "the prerequisites" files (word-set (s/split-ws (car (s/split-char rule 124))) (map)) nil)))
+       (append pre
+         (cond
+           ((not (tool-cached tool)) (if (s/contains recipe "_hash_files") (list "it has a cache key now, so mark it as cached here") nil))
+           ((null key) (list "the recipe has no complete list of cache key files"))
+           (t (unlisted "the cache key files" files key nil))))))))
+
+;; Names of the modules that top-level forms import, also inside `(module ...)`, in front of acc.
+(def- imports (forms acc)
+  (cond
+    ((not (pairp forms)) acc)
+    ((not (pairp (car forms))) (imports (cdr forms) acc))
+    ((eq (car (car forms)) 'import) (imports (cdr forms) (cons (str (nth 1 (car forms))) acc)))
+    ((eq (car (car forms)) 'module) (imports (cdr forms) (imports (cdr (car forms)) acc)))
+    (t (imports (cdr forms) acc))))
+
+;; Files of the named modules in front of acc, with the search state for the next names. A name without a file raises.
+(def- module-files (srch names acc) (!fs-ro !try)
+  (if (null names)
+    (cons srch acc)
+    (let ((r (mp/find-module srch (car names))))
+      (match (cdr r)
+        ((mp/Found p) (module-files (car r) (cdr names) (cons p acc)))
+        (_ (error (cat "cannot resolve import " (car names))))))))
+
+;; Every module file reachable from the files in todo, each once.
+(def- closure (srch todo seen acc) (!fs-ro !try)
+  (cond
+    ((null todo) acc)
+    ((has seen (car todo)) (closure srch (cdr todo) seen acc))
+    (t
+     (let ((r (module-files srch (imports (parse-lisp (read-file (car todo))) nil) (cdr todo))))
+       (closure (car r) (cdr r) (put seen (car todo) t) (cons (car todo) acc))))))
+
+;; Arguments that make plan every tool as if its entry had changed.
+(def- plan-args ((rows (list Tool)) (acc (list str))) -> (list str)
+  (if (null rows) acc (plan-args (cdr rows) (cons "-W" (cons (tool-entry (car rows)) (cons (tool-target (car rows)) acc))))))
+
+;; Lines one run of make prints for all tools: their plans, then all rules. No settings of an outer make apply.
+(def- make-lines ((make str) (rows (list Tool))) -> (list str) (!io !exec)
+  (let ((r (sh/exec-cmd (append (list "env" "-u" "MAKEFLAGS" "-u" "MFLAGS" "-u" "GNUMAKEFLAGS" "-u" "MAKEFILES" "-u" "COMPILER" "-u" "ALN_TOOLS_COMPILER" make "-pn" "NO_CACHE=0")
+                          (plan-args rows nil)) "")))
+    (if (fx= (at r 0) 0) (s/split-lines (at r 1)) (progn (print-err (cat "make failed: " (at r 2))) nil))))
+
+;; Number of tools with a problem.
+(def- check ((lines (list str)) (rows (list Tool)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null rows)
+    fails
+    (let* ((tool (car rows)) (entry (tool-entry tool)) (recipe (recipe-of lines entry))
+           (dirs (if (null recipe) nil (lib-dirs (s/split-ws recipe) nil))) (odd (if (null recipe) nil (dir-problem recipe dirs)))
+           (files (if (or (null recipe) (pairp odd)) nil
+                    (closure (mp/open-search (sub entry 0 (s/last-index-of entry "/")) dirs) (list entry) (map) nil)))
+           (bad (if (pairp odd) odd (problems tool recipe (line-from lines (cat (tool-target tool) ": ")) files))))
+      (if (null bad)
+        (print (cat "[OK] " (tool-target tool) ": all " (str (length files)) " sources are listed"))
+        (print-err (cat "[FAIL] " (tool-target tool) ": " (string-join bad "; "))))
+      (check lines (cdr rows) (if (null bad) fails (fx+ fails 1))))))
+
+;; Faults that the comparison must report, and two rules it must accept. `none` names the module after `|` only. Rows are (label cached recipe rule files want).
+(def- controls () -> (list any)
+  (let ((r "src_sha=$(_hash_files e.aln\tlib/m.aln build/alien) && build/alien --lib-dir lib --file \"e.aln\" --bin x")
+        (short "src_sha=$(_hash_files e.aln build/alien) && build/alien --lib-dir lib --file e.aln --bin x")
+        (plain "build/alien --lib-dir lib --file e.aln --out-elf x")
+        (both "build/x: e.aln lib/m.aln | build") (none "build/x: e.aln | build lib/m.aln") (fs (list "e.aln" "lib/m.aln")))
+    (list (list "complete" t r both fs 0) (list "complete, no cache" nil plain both fs 0)
+          (list "missing prerequisite" t r none fs 1) (list "missing prerequisite, no cache" nil plain none fs 1)
+          (list "missing key file" t short both fs 1) (list "missing in both" t short none fs 2)
+          (list "nothing scanned" t r both (list "e.aln") 1) (list "key list without its end" t (s/replace-all r ")" "") both fs 1)
+          (list "key list that runs into the next command" t (s/replace-all r ") &&" " && k=$(printf x) &&") both fs 1)
+          (list "no key list" t plain both fs 1) (list "unexpected key list" nil r both fs 1)
+          (list "no recipe" t nil both fs 1) (list "no rule" t r nil fs 1))))
+
+;; Number of controls with another number of problems than wanted.
+(def- check-controls ((rows (list any)) (fails i64)) -> i64 !io
+  (if (null rows)
+    fails
+    (let* ((c (car rows)) (got (length (problems (make-tool "build/x" "e.aln" (nth 1 c)) (nth 2 c) (nth 3 c) (nth 4 c)))) (ok (fx= got (nth 5 c))))
+      (if ok nil (print-err (cat "[FAIL] control `" (nth 0 c) "`: " (str got) " problems, expected " (str (nth 5 c)))))
+      (check-controls (cdr rows) (if ok fails (fx+ fails 1))))))
+
+;; Number of recipes whose --lib-dir is judged wrongly. Only the first is plain.
+(def- check-dirs ((dirs (list str)) (plain bool) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null dirs)
+    fails
+    (let* ((recipe (cat "build/alien " (car dirs) " --lib-dir lib")) (ok (equal plain (null (dir-problem recipe (lib-dirs (s/split-ws recipe) nil))))))
+      (if ok nil (print-err (cat "[FAIL] control `" (car dirs) "` is judged wrongly")))
+      (check-dirs (cdr dirs) nil (if ok fails (fx+ fails 1))))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((make (sh/which "make"))
+        (bad (fx+ (check-controls (controls) 0)
+                  (check-dirs (list "--lib-dir tools" "--lib-dir \"tools\"" "--lib-dir 'tools'" "--lib-dir $D" "--lib-dir to\\ols" "--lib-dir none/here" "--lib-dir=tools") t 0))))
+    (cond
+      ((fx> bad 0) 1)
+      ((null make) (progn (print "[SKIP] tool inputs: make not found") 0))
+      ((fx= (check (make-lines make (tools)) (tools) 0) 0) (progn (print "TOOL_INPUTS_PASSED") 0))
+      (t 1))))
