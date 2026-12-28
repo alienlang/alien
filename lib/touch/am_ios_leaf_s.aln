@@ -853,6 +853,175 @@
           (let-mv ((b (ptr u32 mut)) (bs i64)) (call-leaf ios_base tr (ptr-load-u32 n 0)) (if (!= bs 0) (set! r (- r 1)))))))
     (return r)))
 
+;; One operation on the index at tree word `w` (4 ids, 8 fields, 12 lists), keeping its count in step.
+(def- ios_idx ((tr (ptr u32 mut)) (w i64) (op i64) (key i64) (val i64)) -> i64
+  (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (bit-or (ptr-load-u32 tr w) (shl (ptr-load-u32 tr (+ w 1)) 32)))
+    (let ((r i64 (call-leaf am_ios_s_index_op e (bit-or (ptr-load-u32 tr (+ w 2)) (shl op 32)) key val)))
+      (if (> r 0)
+        (if (= op 1)
+          (ptr-put-u32! tr (+ w 3) (bit-and (+ (ptr-load-u32 tr (+ w 3)) 1) 4294967295))
+          (if (= op 2) (ptr-put-u32! tr (+ w 3) (bit-and (- (ptr-load-u32 tr (+ w 3)) 1) 4294967295)))))
+      (return r))))
+
+;; Node `i` of `tr`, whether or not its id index still names it.
+(def- ios_slot ((tr (ptr u32)) (i i64)) -> (values (ptr u32 mut) i64)
+  (return (values (+ (call-leaf ios_w64 tr 2) (* i 320)) i)))
+
+;; Set the owns-children byte of `n` to `v`, leaving the marks beside it alone.
+(def- ios_owns ((n (ptr u32 mut)) (v i64)) -> i64
+  (ptr-put-u32! n 18 (bit-or (bit-and (ptr-load-u32 n 18) 4294902015) (shl v 8))) (return 0))
+
+;; Empty the staged tree for reuse. C has already freed every child array the tree owns, so this only clears the
+;; indexes: a dense id index is zeroed in one walk, a sparse one loses just the ids this patch staged, and a field
+;; or list entry goes only when it still names the node that claimed it. The arrays and their capacities stay.
+(def- ios_discard ((tr (ptr u32 mut))) -> i64
+  (let ((cnt i64 (ptr-load-u32 tr 22)) (cap i64 (ptr-load-u32 tr 6)) (i i64 0) (ign i64 0) (base i64 (call-leaf ios_w64 tr 2)))
+    (let ((dense i64 (if (>= cnt (shr cap 2)) 1 0)))
+      (if (and (= dense 1) (> cnt 0))
+        (let-mv ((d (ptr i64 mut)) (s (ptr i64))) (call-leaf ios_ptr64 (call-leaf ios_w64 tr 4) 0)
+          (while (< i cap) (ptr-put-i64! d i 0) (set! i (+ i 1)))
+          (set! i 0)))
+      (while (< i cnt)
+        (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ base (* i 320)))
+          (let ((id i64 (ptr-load-u32 n 0)) (kind i64 (bit-and (ptr-load-u32 n 4) 255)))
+            (if (= dense 0) (set! ign (call-leaf ios_idx tr 4 2 id 0)))
+            (if (and (= kind 6) (= (call-leaf ios_idx tr 8 0 (ptr-load-u32 n 5) 0) id))
+              (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))
+            (if (and (= kind 9) (= (call-leaf ios_idx tr 12 0 (ptr-load-u32 n 26) 0) id))
+              (set! ign (call-leaf ios_idx tr 12 2 (ptr-load-u32 n 26) 0)))))
+        (set! i (+ i 1)))
+      (ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0) (ptr-put-u32! tr 24 0) (ptr-put-u32! tr 33 0)
+      (ptr-put-u32! tr 0 0) (ptr-put-u32! tr 1 0) (return 0))))
+
+;; Erase committed node `i`: drop its field or list claim, then move the last node into the gap. The child array
+;; comes back to the caller, because only C can free it.
+(def- ios_erase ((tr (ptr u32 mut)) (i i64)) -> i64
+  (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_slot tr i)
+    (let ((kind i64 (bit-and (ptr-load-u32 n 4) 255)) (kids i64 (call-leaf ios_w64 n 22)) (ign i64 0))
+      (if (= kind 6) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))
+      (if (= kind 9) (set! ign (call-leaf ios_idx tr 12 2 (ptr-load-u32 n 26) 0)))
+      (let-mv ((nodes (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (call-leaf ios_w64 tr 2))
+        (let-mv ((ids (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (call-leaf ios_w64 tr 4))
+          (let ((rem i64 (call-leaf am_ios_s_node_life nodes ids tr i
+                                     (bit-or (ptr-load-u32 tr 22) (shl (ptr-load-u32 tr 6) 32)) 3)))
+            (if (>= rem 0) (progn (ptr-put-u32! tr 22 rem) (ptr-put-u32! tr 7 rem))))))
+      (return kids))))
+
+;; Publish a staged tree that has a committed base. Tombstones go first, so a later node can take a freed slot, and
+;; every child array publication retires is parked in the staged node that displaced it, marked as owned: the C
+;; discard that follows then frees exactly the arrays the old code freed, and no array is lost or freed twice.
+;; C has reserved room for the published count and for both claim indexes before the first callback ran.
+(def- ios_publish ((live (ptr u32 mut)) (stage (ptr u32 mut))) -> i64
+  (let ((cnt i64 (ptr-load-u32 stage 22)) (i i64 0) (ign i64 0) (base i64 (call-leaf ios_w64 stage 2)) (lbase i64 (call-leaf ios_w64 live 2)))
+    (while (< i cnt)
+      (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ base (* i 320)))
+        (if (= (bit-and (ptr-load-u32 n 4) 255) 13)
+          (let ((sl i64 (call-leaf ios_idx live 4 0 (ptr-load-u32 n 0) 0)))
+            (if (> sl 0)
+              (let ((kids i64 (call-leaf ios_erase live (- sl 1))))
+                (ptr-put-u32! n 22 (bit-and kids 4294967295)) (ptr-put-u32! n 23 (bit-and (shr kids 32) 4294967295))
+                (set! ign (call-leaf ios_owns n 1)))))))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i cnt)
+      (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ base (* i 320)))
+        (let ((kind i64 (bit-and (ptr-load-u32 n 4) 255)) (id i64 (ptr-load-u32 n 0)) (di i64 -1) (old i64 0) (retire i64 0))
+          (if (!= kind 13)
+            (progn
+              (if (!= (ptr-load-u32 n 11) 0)
+                (progn
+                  (set! di (ptr-load-u32 live 22))
+                  (ptr-put-u32! live 22 (+ di 1))
+                  (set! ign (call-leaf ios_idx live 4 1 id (+ di 1)))
+                  (if (= kind 6) (set! ign (call-leaf ios_idx live 8 1 (ptr-load-u32 n 5) id)))
+                  (if (= kind 9) (set! ign (call-leaf ios_idx live 12 1 (ptr-load-u32 n 26) id))))
+                (let ((sl i64 (call-leaf ios_idx live 4 0 id 0)))
+                  (if (= sl 0) (return -1))
+                  (set! di (- sl 1))
+                  (set! retire (bit-and (shr (ptr-load-u32 n 18) 8) 255))))
+              (let-mv ((d (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (+ lbase (* di 320)))
+                (if (!= retire 0) (set! old (call-leaf ios_w64 d 22)))
+                (set! ign (call-leaf ios_copy (ptr-addr d) (ptr-addr n)))
+                (set! ign (call-leaf ios_commit d)))
+              (if (!= retire 0)
+                (progn
+                  (ptr-put-u32! n 22 (bit-and old 4294967295))
+                  (ptr-put-u32! n 23 (bit-and (shr old 32) 4294967295))
+                  (set! ign (call-leaf ios_owns n 1)))
+                (set! ign (call-leaf ios_owns n 0)))))))
+      (set! i (+ i 1)))
+    (set! i 24)
+    (while (<= i 33) (ptr-put-u32! live i (ptr-load-u32 stage i)) (set! i (+ i 1)))
+    (return 0)))
+
+;; Publication and discard for ShadowTree (words above; 160 bytes, pinned beside the struct). Mode 0 empties
+;; `stage` for reuse and ignores `live`. Mode 1 publishes `stage` into `live`: a tree with no base is compacted and
+;; swapped whole, so the old committed tree becomes the stage the caller discards, while an overlay merges as
+;; ios_publish describes. Retired child arrays stay marked as owned by the stage for C to free.
+(def am_ios_s_tree_publish ((live (ptr u32 mut)) (stage (ptr u32 mut)) (mode i64)) -> i64
+  (if (ptr-null? stage) (return -1))
+  (if (= mode 0) (return (call-leaf ios_discard stage)))
+  (if (or (!= mode 1) (ptr-null? live)) (return -1))
+  (if (!= (call-leaf ios_w64 stage 0) 0) (return (call-leaf ios_publish live stage)))
+  (let-mv ((nodes (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (call-leaf ios_w64 stage 2))
+    (let-mv ((ids (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (call-leaf ios_w64 stage 4))
+      (let ((nc i64 (call-leaf am_ios_s_node_life nodes ids stage (ptr-load-u32 stage 22) (ptr-load-u32 stage 6) 4))
+            (i i64 0))
+        (if (>= nc 0) (progn (ptr-put-u32! stage 22 nc) (ptr-put-u32! stage 7 nc)))
+        (while (< i 40)
+          (let ((tmp i64 (ptr-load-u32 live i)))
+            (ptr-put-u32! live i (ptr-load-u32 stage i)) (ptr-put-u32! stage i tmp))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; What pass 2 should do with one decoded op of a synced staged tree, where meta[0] is its index in the patch.
+;; Returns 1 for an op the deferred plan or the presentation already covers, including a property of a text field
+;; that the field supersedes after its create, 0 for an op C sends to its callback, and -1 for an opcode pass 1
+;; could not have produced. A scroll bind that is still current also fills meta[1..3] with the bind incarnation,
+;; the scroll generation of a lazy list and the jump sequence that applies; other ops leave those words zero.
+(def am_ios_s_pass2_op ((cand (ptr u32 mut)) (op (ptr u32)) (meta (ptr i64 mut))) -> i64
+  (if (or (ptr-null? cand) (ptr-null? op) (ptr-null? meta)) (return -1))
+  (let ((k i64 (bit-and (ptr-load-u32 op 0) 255))
+        (next i64 (bit-and (+ (ptr-load-i64 meta 0) 1) 4294967295)))
+    (ptr-put-i64! meta 1 0) (ptr-put-i64! meta 2 0) (ptr-put-i64! meta 3 0)
+    (if (or (= k 3) (and (>= k 13) (<= k 15))) (return 1))
+    (if (or (= k 8) (= k 9))
+      (let ((a i64 (ptr-load-u32 op 2)))
+        (if (> a (ptr-load-u32 cand 22)) (return -1))
+        (if (= a 0) (return 0))
+        (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_slot cand (- a 1))
+          (return (if (and (= (bit-and (ptr-load-u32 n 4) 255) 6) (> next (ptr-load-u32 n 11))) 1 0)))))
+    (if (= k 11)
+      (progn
+        (if (= (ptr-load-u32 op 2) 6)
+          (let-mv ((n (ptr u32 mut)) (sl i64)) (call-leaf ios_find cand (ptr-load-u32 op 1))
+            (if (and (!= sl 0) (>= next (ptr-load-u32 n 11)))
+              (let ((lazy i64 (if (= (bit-and (ptr-load-u32 n 4) 255) 9) 1 0)))
+                (ptr-put-i64! meta 1 (call-leaf ios_w64 n 42))
+                (ptr-put-i64! meta 2 (if (= lazy 1) (ptr-load-u32 n 40) 0))
+                (ptr-put-i64! meta 3 (if (= lazy 1) (ptr-load-u32 n 41) (ptr-load-u32 n 13)))))))
+        (return 0)))
+    (return (if (and (>= k 1) (<= k 12)) 0 -1))))
+
+;; Bounds for the two arrays C grows while a patch is staged, so allocation stays there and overflow does not.
+;; Mode 0 keeps an index of capacity `cap` at most half full for `need` keys. Mode 1 takes a child count with the
+;; owns-children flag in bit 32, and it asks for a private array even when the borrowed one had room. Both return
+;; 0 when nothing is needed, -1 when the request cannot be served, and 2^32 + the capacity to allocate otherwise.
+(def am_ios_s_reserve_plan ((cap i64) (need i64) (mode i64)) -> i64
+  (if (or (< cap 0) (> cap 4294967295)) (return -1))
+  (if (= mode 0)
+    (progn
+      (if (or (< need 0) (> need 2147483647)) (return -1))
+      (if (<= need (shr cap 1)) (return 0))
+      (let ((c i64 (call-leaf am_ios_s_grow_cap cap (* need 2) 16 2147483648 8)))
+        (return (if (> c 0) (+ c 4294967296) -1)))))
+  (if (!= mode 1) (return -1))
+  (let ((n i64 (bit-and need 4294967295)) (owns i64 (bit-and (shr need 32) 1)))
+    (if (and (= owns 1) (<= n cap)) (return 0))
+    (if (<= n cap) (return (+ cap 4294967296)))
+    (let ((c i64 (call-leaf am_ios_s_grow_cap cap n 4 65536 4)))
+      (return (if (> c 0) (+ c 4294967296) -1)))))
+
 ;; A modal control identifies the top of its stack prefix. Zero is never a valid one-based slot.
 (def am_ios_s_modal_tag ((ids (ptr u32)) (count i64)) -> i64
   (if (or (ptr-null? ids) (< count 1) (> count 8)) (return 0))

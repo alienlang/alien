@@ -83,11 +83,12 @@
       (if (or (equal target "") (null cc))
         (progn (print (cat "[SKIP] test_ios_leaf_s (" stem "): no host target or C compiler")) 1)
         (let* ((alien (sh/path-join root "build/alien"))
+               (rel (if (equal stem "ios_publish_cases") "ios_publish/ios_publish_cases" stem))
                (drv (sh/path-join wd (cat stem ".o")))
                (bin (sh/path-join wd stem))
                (co (sh/exec-cmd (list alien "--target" target "--lib-dir" (sh/path-join root "lib")
                                       "--strict-types" "--caps" "ffi,io" "-O2"
-                                      "--file" (sh/path-join root (cat "tests/touch/leaf_s/" stem ".aln"))
+                                      "--file" (sh/path-join root (cat "tests/touch/leaf_s/" rel ".aln"))
                                       "--out-obj" drv) ""))
                (li (if (fx= (at co 0) 0)
                      (sh/exec-cmd (list cc drv leaf-obj "-lm" "-o" bin) "") co))
@@ -212,7 +213,49 @@
                         (progn (print "[SKIP] test_ios_leaf_s (ios_nsv_c_cases, Valgrind): valgrind not found") 1)
                         0))))))))
 
-  ;; The mock cases against their own object, then the native-service cases against the app leaf.
+  ;; Faults in publication, discard, pass-2 dispatch and the reserve bounds, in the same form for
+  ;; ios_publish_cases.aln. Its oracle is the C those leaves replaced, so a fault has to show as a difference
+  ;; in a tree, in the arrays a side would free, or in a plan.
+  (def- publish-mutants () -> (list (vec str))
+    (list
+          (vec "index half full" "1" "(<= need (shr cap 1))" "(< need (shr cap 1))")
+          (vec "index growth" "1" "(* need 2) 16 2147483648 8" "need 16 2147483648 8")
+          (vec "children already owned" "2" "(and (= owns 1) (<= n cap))" "(<= n cap)")
+          (vec "borrowed children with room" "2" "(if (<= n cap) (return (+ cap 4294967296)))"
+               "(if (<= n cap) (return 0))")
+          (vec "children cap" "2" "cap n 4 65536 4" "cap n 4 65537 4")
+          (vec "deferred opcodes" "3" "(and (>= k 13) (<= k 15))" "(and (>= k 13) (<= k 14))")
+          (vec "field property boundary" "3" "(> next (ptr-load-u32 n 11))" "(>= next (ptr-load-u32 n 11))")
+          (vec "property slot guard" "3" "(> a (ptr-load-u32 cand 22))" "(> a (+ (ptr-load-u32 cand 22) 1))")
+          (vec "scroll bind boundary" "4" "(>= next (ptr-load-u32 n 11))" "(> next (ptr-load-u32 n 11))")
+          (vec "bind incarnation" "4" "(ptr-put-i64! meta 1 (call-leaf ios_w64 n 42))"
+               "(ptr-put-i64! meta 1 0)")
+          (vec "lazy scroll generation" "4" "(ptr-put-i64! meta 2 (if (= lazy 1) (ptr-load-u32 n 40) 0))"
+               "(ptr-put-i64! meta 2 (ptr-load-u32 n 40))")
+          (vec "bind jump sequence" "4"
+               "(ptr-put-i64! meta 3 (if (= lazy 1) (ptr-load-u32 n 41) (ptr-load-u32 n 13)))"
+               "(ptr-put-i64! meta 3 (ptr-load-u32 n 41))")
+          (vec "dense discard" "5" "(>= cnt (shr cap 2))" "(>= cnt (shr cap 1))")
+          (vec "field claim check" "5" "(= (call-leaf ios_idx tr 8 0 (ptr-load-u32 n 5) 0) id)" "(= 1 1)")
+          (vec "discard clears the root" "5" "(ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0) (ptr-put-u32! tr 24 0)"
+               "(ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0)")
+          (vec "index count on erase" "5" "(bit-and (- (ptr-load-u32 tr (+ w 3)) 1) 4294967295)"
+               "(ptr-load-u32 tr (+ w 3))")
+          (vec "erased child array" "6" "(return kids)" "(return 0)")
+          (vec "replaced child array" "6" "(set! retire (bit-and (shr (ptr-load-u32 n 18) 8) 255))"
+               "(set! retire 0)")
+          (vec "erased field claim" "7"
+               "(if (= kind 6) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))\n      (if (= kind 9)"
+               "(if (= kind 7) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))\n      (if (= kind 9)")
+          (vec "new field claim" "7" "(if (= kind 6) (set! ign (call-leaf ios_idx live 8 1"
+               "(if (= kind 7) (set! ign (call-leaf ios_idx live 8 1")
+          (vec "new list claim" "7" "(if (= kind 9) (set! ign (call-leaf ios_idx live 12 1"
+               "(if (= kind 8) (set! ign (call-leaf ios_idx live 12 1")
+          (vec "published roots" "7" "(while (<= i 33)" "(while (< i 33)")
+          (vec "published node marks" "7" "(set! ign (call-leaf ios_commit d))" "(set! ign 0)")
+          (vec "whole tree swap" "8" "(while (< i 40)" "(while (< i 39)")))
+
+  ;; The mock cases against their own object, then the other cases against the app leaf.
   (def leaf-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((m (cases-check root wd "ios_mock_cases" (mock-leaf-obj root wd)
                           "ext/touch/ios/am_mock_leaf_s.aln" (mock-mutants) 300)))
@@ -221,5 +264,10 @@
                               (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
                               "lib/touch/am_ios_leaf_s.aln" (nsv-mutants) 400)))
           (if (fx< n 0) -1
-            (let ((c (nsv-c-check root wd))) (if (fx< c 0) -1 (fx+ m (fx+ n c)))))))))
+            (let ((c (nsv-c-check root wd)))
+              (if (fx< c 0) -1
+                (let ((p (cases-check root wd "ios_publish_cases"
+                                      (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
+                                      "lib/touch/am_ios_leaf_s.aln" (publish-mutants) 500)))
+                  (if (fx< p 0) -1 (fx+ m (fx+ n (fx+ c p))))))))))))
 )

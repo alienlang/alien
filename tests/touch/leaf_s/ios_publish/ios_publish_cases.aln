@@ -1,0 +1,458 @@
+;;; Drive publication, discard, pass-2 op dispatch and array reserve bounds in am_ios_leaf_s.aln against the
+;;; C code they replaced, transcribed below as the oracle. The oracle still calls the leaf index and node
+;;; lifecycle operations, because the C did too; everything around them is written out again here. Each random
+;;; scenario builds a live and a staged tree once, copies the pair, runs one side through the leaf and the other
+;;; through the oracle, and then compares both trees word for word, their nodes and indexes byte for byte, and
+;;; the child arrays each side would free. Child and text pointers are invented addresses that nothing reads,
+;;; which is what makes a lost or double free show up as a plain difference. A failed check exits with its id.
+
+(extern-c c-publish "am_ios_s_tree_publish" ((live c-ptr) (stage c-ptr) (mode i64)) -> i64)
+(extern-c c-pass2 "am_ios_s_pass2_op" ((cand c-ptr) (op c-ptr) (meta c-ptr)) -> i64)
+(extern-c c-reserve "am_ios_s_reserve_plan" ((cap i64) (need i64) (mode i64)) -> i64)
+(extern-c c-index "am_ios_s_index_op" ((e c-ptr) (cap-op i64) (key i64) (val i64)) -> i64)
+(extern-c c-life "am_ios_s_node_life" ((n c-ptr) (ids c-ptr) (src c-ptr) (a i64) (b i64) (mode i64)) -> i64)
+(extern-c c-grow "am_ios_s_grow_cap" ((cur i64) (need i64) (init i64) (mx i64) (sz i64)) -> i64)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; A pair holds the live tree, then the staged tree 32 KiB later. Each tree keeps 32 nodes at 1024 and its id,
+;; field and list indexes at 12288, 14336 and 16384. Scratch holds the generator and the scenario shape in its
+;; first words, the two free lists at 1024 and 2048, the staged descriptors at 4096, an op at 8192, its meta
+;; words at 8448 and a spare tree for the oracle swap at 16384.
+(def- u ((p int) (w i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 w)))
+(def- u! ((p int) (w i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* 4 w) (if (> v 2147483647) (- v 4294967296) v)) 0))
+(def- adr ((p int) (w i64)) -> int !ffi (ffi-read-ptr p (fx* 4 w)))
+(def- adr! ((p int) (w i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr p (fx* 4 w) v) 0))
+(def- word ((s int) (i i64)) -> i64 !ffi (ffi-read-i64 s (fx* 8 i)))
+(def- word! ((s int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 s (fx* 8 i) v) 0))
+(def- kind ((n int)) -> i64 !ffi (fxand (u n 4) 255))
+(def- owns ((n int)) -> i64 !ffi (fxand (fxshr (u n 18) 8) 255))
+(def- node ((tr int) (i i64)) -> int !ffi (ffi-ptr-add (adr tr 2) (* i 320)))
+(def- stage-of ((pair int)) -> int !ffi (ffi-ptr-add pair 32768))
+
+;; Exit with `id` unless `ok`, in the format of the shared mutant loop.
+(def- ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "IOS LEAF FAIL " (str id) " line " (str id))) (c-exit id) 1)))
+
+;; Next xorshift32 value below `n`.
+(def- rnd ((s int) (n i64)) -> i64 !ffi
+  (let* ((a (word s 0)) (b (fxand (fxxor a (fxshl a 13)) 4294967295)) (c (fxxor b (fxshr b 17)))
+         (d (fxand (fxxor c (fxshl c 5)) 4294967295)))
+    (word! s 0 d)
+    (mod (fxshr d 4) n)))
+
+;; The C index helpers: a get, or a put or erase that keeps the count in step.
+(def- idx ((tr int) (w i64) (op i64) (key i64) (val i64)) -> i64 !ffi
+  (let ((r (c-index (adr tr w) (+ (u tr (+ w 2)) (* op 4294967296)) key val)))
+    (if (> r 0)
+      (cond ((= op 1) (u! tr (+ w 3) (+ (u tr (+ w 3)) 1)))
+            ((= op 2) (u! tr (+ w 3) (- (u tr (+ w 3)) 1))))
+      0)
+    r))
+
+;; Record one child array the C would have freed, including a null one.
+(def- free! ((f int) (v int)) -> i64 !ffi
+  (let ((n (word f 0))) (ffi-write-ptr f (* 8 (+ n 1)) v) (word! f 0 (+ n 1)) 0))
+
+;; Insertion sort of the free list, because the leaf frees at discard and the C freed as it went.
+(def- sort-one ((f int) (i i64) (v i64)) -> i64 !ffi
+  (if (or (= i 0) (<= (word f i) v)) (word! f (+ i 1) v)
+    (progn (word! f (+ i 1) (word f i)) (sort-one f (- i 1) v))))
+(def- sort-frees ((f int) (i i64)) -> i64 !ffi
+  (if (> i (word f 0)) 0 (progn (sort-one f (- i 1) (word f i)) (sort-frees f (+ i 1)))))
+
+;;; The replaced C, in the order it ran: discard, erase, then publish.
+
+(def- old-discard-loop ((tr int) (f int) (dense bool) (i i64)) -> i64 !ffi
+  (if (= i (u tr 22)) 0
+    (let ((n (node tr i)))
+      (if dense 0 (idx tr 4 2 (u n 0) 0))
+      (if (= (owns n) 0) 0 (free! f (adr n 22)))
+      (if (and (= (kind n) 6) (= (idx tr 8 0 (u n 5) 0) (u n 0))) (idx tr 8 2 (u n 5) 0) 0)
+      (if (and (= (kind n) 9) (= (idx tr 12 0 (u n 26) 0) (u n 0))) (idx tr 12 2 (u n 26) 0) 0)
+      (old-discard-loop tr f dense (+ i 1)))))
+
+;; stage_discard as the C had it, dense zeroing and all.
+(def- old-discard ((tr int) (f int)) -> i64 !ffi
+  (let ((dense (>= (u tr 22) (fxshr (u tr 6) 2))))
+    (if (and dense (> (u tr 22) 0)) (c-memset (adr tr 4) 0 (* (u tr 6) 8)) 0)
+    (old-discard-loop tr f dense 0)
+    (u! tr 22 0) (u! tr 7 0) (u! tr 24 0) (u! tr 33 0) (adr! tr 0 0) 0))
+
+;; tree_erase for the live node in slot `i`.
+(def- old-erase ((tr int) (f int) (i i64)) -> i64 !ffi
+  (let ((n (node tr i)))
+    (if (= (kind n) 6) (idx tr 8 2 (u n 5) 0) 0)
+    (if (= (kind n) 9) (idx tr 12 2 (u n 26) 0) 0)
+    (free! f (adr n 22))
+    (let ((rem (c-life (adr tr 2) (adr tr 4) 0 i (+ (u tr 22) (* (u tr 6) 4294967296)) 3)))
+      (if (>= rem 0) (progn (u! tr 22 rem) (u! tr 7 rem)) 0))
+    0))
+
+(def- old-tombs ((live int) (st int) (f int) (i i64)) -> i64 !ffi
+  (if (= i (u st 22)) 0
+    (progn
+      (if (= (kind (node st i)) 13)
+        (let ((sl (idx live 4 0 (u (node st i) 0) 0))) (if (> sl 0) (old-erase live f (- sl 1)) 0))
+        0)
+      (old-tombs live st f (+ i 1)))))
+
+;; One staged node into the live tree: appended and indexed when it was created, copied over its old self when not.
+(def- old-one ((live int) (st int) (f int) (i i64)) -> i64 !ffi
+  (let ((n (node st i)))
+    (if (= (kind n) 13) 0
+      (let ((di
+             (if (> (u n 11) 0)
+               (let ((d (u live 22)))
+                 (u! live 22 (+ d 1)) (idx live 4 1 (u n 0) (+ d 1))
+                 (if (= (kind n) 6) (idx live 8 1 (u n 5) (u n 0)) 0)
+                 (if (= (kind n) 9) (idx live 12 1 (u n 26) (u n 0)) 0)
+                 d)
+               (let ((d (- (idx live 4 0 (u n 0) 0) 1)))
+                 (if (= (owns n) 0) 0 (free! f (adr (node live d) 22)))
+                 d))))
+        (c-memcpy (node live di) n 320)
+        (c-life (node live di) 0 0 0 0 2)
+        (u! n 18 (fxand (u n 18) 4294902015))
+        0))))
+
+(def- old-merge ((live int) (st int) (f int) (i i64)) -> i64 !ffi
+  (if (= i (u st 22)) 0 (progn (old-one live st f i) (old-merge live st f (+ i 1)))))
+(def- old-roots ((live int) (st int) (i i64)) -> i64 !ffi
+  (if (> i 32) 0 (progn (u! live i (u st i)) (old-roots live st (+ i 1)))))
+
+;; stage_publish and the discard after it. A tree with no base swaps whole with the live one.
+(def- old-publish ((s int) (live int) (st int) (f int)) -> i64 !ffi
+  (progn
+    (if (= (adr st 0) 0)
+      (let ((nc (c-life (adr st 2) (adr st 4) 0 (u st 22) (u st 6) 4)) (tmp (ffi-ptr-add s 16384)))
+        (if (>= nc 0) (progn (u! st 22 nc) (u! st 7 nc)) 0)
+        (c-memcpy tmp live 160) (c-memcpy live st 160) (c-memcpy st tmp 160) 0)
+      (progn
+        (old-tombs live st f 0) (old-merge live st f 0) (old-roots live st 24) (u! live 33 (u st 33))))
+    (old-discard st f)))
+
+;; The shipped wrapper: the leaf publishes, C frees whatever the stage then owns, and the leaf empties it.
+(def- collect-frees ((tr int) (f int) (i i64)) -> i64 !ffi
+  (if (= i (u tr 22)) 0
+    (progn (if (= (owns (node tr i)) 0) 0 (free! f (adr (node tr i) 22)))
+           (collect-frees tr f (+ i 1)))))
+(def- new-publish ((live int) (st int) (f int)) -> i64 !ffi
+  (let ((rc (c-publish live st 1)))
+    (collect-frees st f 0) (c-publish 0 st 0) rc))
+
+;;; Scenario building. Nodes carry a byte pattern under the fields that matter, so a short copy cannot hide.
+
+;; An empty tree with its arrays in place and the capacities the scenario asked for.
+(def- fresh! ((tr int) (idcap i64)) -> i64 !ffi
+  (progn
+    (c-memset tr 0 160) (c-memset (ffi-ptr-add tr 1024) 165 10240)
+    (c-memset (ffi-ptr-add tr 12288) 0 6144)
+    (adr! tr 2 (ffi-ptr-add tr 1024)) (adr! tr 4 (ffi-ptr-add tr 12288))
+    (adr! tr 8 (ffi-ptr-add tr 14336)) (adr! tr 12 (ffi-ptr-add tr 16384))
+    (u! tr 6 idcap) (u! tr 10 32) (u! tr 14 32) (u! tr 23 24) (u! tr 38 4294967295) 0))
+
+;; One node with plausible fields. Field and list keys derive from the id, so claims never collide by accident.
+(def- fill! ((s int) (n int) (id i64) (k i64) (created i64) (kid i64)) -> i64 !ffi
+  (progn
+    (c-memset n (fxand (+ (* id 31) (rnd s 251)) 255) 320)
+    (u! n 0 id) (u! n 1 (rnd s 1000)) (u! n 2 (rnd s 9)) (u! n 3 (+ 4 (rnd s 30)))
+    (u! n 4 (+ k (* 256 (+ 1 (rnd s 4))) (* 65536 (+ 1 (rnd s 20)))))
+    (u! n 5 (+ 1000 id)) (u! n 11 created) (u! n 12 (rnd s 40)) (u! n 13 (+ 1 (rnd s 100000)))
+    (u! n 17 (rnd s 100000))
+    (u! n 18 (+ (rnd s 2) 256 (* 65536 (rnd s 2)) (* 16777216 (rnd s 2))))
+    (u! n 19 (+ (rnd s 2) (* 256 (rnd s 2)) (* 65536 (rnd s 2)) (* 16777216 (rnd s 2))))
+    (ffi-write-i64 n 88 kid) (ffi-write-i64 n 96 (+ 2097152 (* id 16)))
+    (u! n 26 (+ 2000 id)) (u! n 40 (+ 1 (rnd s 100000))) (u! n 41 (+ 1 (rnd s 100000)))
+    (u! n 42 (rnd s 1000000000)) (u! n 43 (rnd s 256)) 0))
+
+;; A kind, weighted toward the fields and lists that claim an index entry.
+(def- some-kind ((s int)) -> i64 !ffi (at (vec 1 4 6 9 8 12 6 9) (rnd s 8)))
+
+;; Claim the field or list index for a node that needs one.
+(def- claim! ((tr int) (n int)) -> i64 !ffi
+  (cond ((= (kind n) 6) (idx tr 8 1 (u n 5) (u n 0)))
+        ((= (kind n) 9) (idx tr 12 1 (u n 26) (u n 0)))
+        (t 0)))
+
+(def- build-live ((s int) (tr int) (i i64) (n i64) (base i64)) -> i64 !ffi
+  (if (= i n) 0
+    (let* ((id (+ base (* i 37))) (kid (if (= (rnd s 4) 0) 0 (+ 1048576 (* id 64)))))
+      (fill! s (node tr i) id (some-kind s) (+ 1 (rnd s 30)) kid)
+      (idx tr 4 1 id (+ i 1)) (claim! tr (node tr i))
+      (build-live s tr (+ i 1) n base))))
+
+;; Roots, modal stack and the step words, left distinct so a swap or a copy has to carry all of them.
+(def- dress! ((s int) (tr int) (tag i64)) -> i64 !ffi
+  (progn
+    (u! tr 24 (rnd s 100000)) (u! tr 25 (rnd s 100000)) (u! tr 26 (rnd s 100000))
+    (u! tr 32 (rnd s 100000)) (u! tr 33 (rnd s 9)) (u! tr 34 (rnd s 6)) (u! tr 35 (rnd s 40))
+    (u! tr 36 (+ 40 (rnd s 40))) (u! tr 37 (rnd s 40)) (u! tr 39 tag) 0))
+
+;; Stale entries no node claims. A dense discard has to clear them with the rest, and a sparse one has to keep them.
+(def- stale! ((s int) (tr int) (i i64)) -> i64 !ffi
+  (if (= i (word s 6)) 0
+    (progn (idx tr 4 1 (+ 900000 (* i 7919) (rnd s 100)) 1) (stale! s tr (+ i 1)))))
+
+;; Descriptor `i`: what to stage (1 tombstone, 2 existing, 3 new) and which live node or new ordinal it means.
+(def- desc ((s int) (i i64)) -> int !ffi (ffi-ptr-add s (+ 4096 (* i 32))))
+(def- desc! ((s int) (i i64) (type i64) (ref i64)) -> i64 !ffi
+  (progn (word! (desc s i) 0 type) (word! (desc s i) 1 ref) 0))
+
+;; Decide each live node's fate, then queue the new ones. Returns how many descriptors there are.
+(def- decide ((s int) (i i64) (n i64) (at i64)) -> i64 !ffi
+  (if (= i n) at
+    (let ((r (rnd s 10)))
+      (cond ((< r 3) (decide s (+ i 1) n at))
+            ((< r 5) (progn (desc! s at 1 i) (decide s (+ i 1) n (+ at 1))))
+            (t (progn (desc! s at 2 i) (decide s (+ i 1) n (+ at 1))))))))
+(def- decide-new ((s int) (i i64) (n i64) (at i64)) -> i64 !ffi
+  (if (= i n) at (progn (desc! s at 3 i) (decide-new s (+ i 1) n (+ at 1)))))
+
+;; Stage one descriptor into slot `slot`, the way pass 1 leaves it: a tombstone keeps its keys but loses its
+;; children, an existing node may own a private child array or still borrow the live one, and a new node claims
+;; its field or list in the staged index.
+(def- stage-one ((s int) (live int) (st int) (d int) (slot i64)) -> i64 !ffi
+  (let ((type (word d 0)) (ref (word d 1)) (n (node st slot)))
+    (cond
+      ((= type 3)
+       (let ((id (+ 500000 (* ref 53) (word s 5))))
+         (fill! s n id (some-kind s) (+ 1 (rnd s 30)) (if (= (rnd s 4) 0) 0 (+ 4000000 (* slot 64) (word s 5))))
+         (if (= (rnd s 3) 0) (u! n 18 (fxand (u n 18) 4294902015)) 0)
+         (idx st 4 1 id (+ slot 1)) (claim! st n) 0))
+      (t
+       (let ((src (node live ref)))
+         (c-memcpy n src 320)
+         (cond
+           ((= type 1)
+            (progn (u! n 4 (+ (fxand (u n 4) 4294967040) 13)) (adr! n 22 0)
+                   (u! n 18 (fxand (u n 18) 4294902015))))
+           (t
+            (progn
+              (u! n 11 0) (u! n 1 (rnd s 1000)) (u! n 7 (rnd s 100000)) (u! n 12 (rnd s 40))
+              (u! n 19 (+ (rnd s 2) (* 256 (rnd s 2)) (* 65536 (rnd s 2))))
+              (if (= (rnd s 2) 0)
+                (u! n 18 (fxand (u n 18) 4294902015))
+                (ffi-write-i64 n 88 (+ 3000000 (* slot 64) (word s 5)))))))
+         (idx st 4 1 (u n 0) (+ slot 1))
+         ;; A claim the staged node does not hold, so discard cannot just drop the key it carries.
+         (if (and (= type 2) (= (rnd s 3) 0))
+           (cond ((= (kind n) 6) (idx st 8 1 (u n 5) 999999))
+                 ((= (kind n) 9) (idx st 12 1 (u n 26) 999999))
+                 (t 0))
+           0)
+         0)))))
+
+;; Stage every descriptor, rotated and sometimes reversed, so tombstones and new nodes land in any order.
+(def- stage-all ((s int) (live int) (st int) (total i64) (off i64) (rev bool) (k i64)) -> i64 !ffi
+  (if (= k total) 0
+    (let* ((j (mod (+ off k) total)) (d (desc s (if rev (- total 1 j) j))))
+      (stage-one s live st d k)
+      (stage-all s live st total off rev (+ k 1)))))
+
+;; Mirror the live arrays into the stage, as tree_sync does before an overlay call.
+(def- sync! ((live int) (st int)) -> i64 !ffi
+  (progn (c-memcpy (ffi-ptr-add st 64) (ffi-ptr-add live 16) 16) (adr! st 20 (adr live 2)) 0))
+
+;; Point a copied tree at its own arrays, and at `live` when it has a base.
+(def- rebase! ((tr int) (live int)) -> i64 !ffi
+  (progn
+    (adr! tr 2 (ffi-ptr-add tr 1024)) (adr! tr 4 (ffi-ptr-add tr 12288))
+    (adr! tr 8 (ffi-ptr-add tr 14336)) (adr! tr 12 (ffi-ptr-add tr 16384))
+    (if (= live 0) 0 (progn (adr! tr 0 live) (sync! live tr)))
+    0))
+
+;; A live tree and an overlay stage over it, sized so publication has the room C reserves for it.
+(def- scenario-overlay ((s int) (pair int)) -> i64 !ffi
+  (let* ((live pair) (st (stage-of pair)) (n (rnd s 13)) (base (+ 1 (rnd s 10000))) (fresh-n (rnd s 6)))
+    (word! s 5 (rnd s 1000))
+    (fresh! live 64) (fresh! st (at (vec 32 64 128) (rnd s 3)))
+    (build-live s live 0 n base) (u! live 22 n) (dress! s live 111)
+    (let* ((total (decide-new s 0 fresh-n (decide s 0 n 0))))
+      (adr! st 0 live)
+      (if (= total 0) 0 (stage-all s live st total (rnd s total) (= (rnd s 2) 0) 0))
+      (u! st 22 total) (word! s 6 (rnd s 3)) (stale! s st 0) (dress! s st 222) (sync! live st) 0)))
+
+;; A stage with no base, tombstones included, over whatever the live tree held.
+(def- build-fresh ((s int) (st int) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0
+    (let* ((id (+ 700000 (* i 41) (word s 5))) (m (node st i)))
+      (fill! s m id (some-kind s) (+ 1 (rnd s 30)) (if (= (rnd s 4) 0) 0 (+ 5000000 (* i 64) (word s 5))))
+      (idx st 4 1 id (+ i 1)) (claim! st m)
+      (if (< (rnd s 10) 3)
+        (progn (u! m 4 (+ (fxand (u m 4) 4294967040) 13)) (adr! m 22 0)
+               (u! m 18 (fxand (u m 18) 4294902015)))
+        0)
+      (build-fresh s st (+ i 1) n))))
+(def- scenario-fresh ((s int) (pair int)) -> i64 !ffi
+  (let* ((live pair) (st (stage-of pair)) (n (rnd s 13)) (m (rnd s 15)))
+    (word! s 5 (rnd s 1000))
+    (fresh! live (at (vec 32 64 128) (rnd s 3))) (fresh! st (at (vec 32 64 128) (rnd s 3)))
+    (build-live s live 0 n (+ 1 (rnd s 10000))) (u! live 22 n) (word! s 6 (rnd s 3)) (stale! s live 0) (dress! s live 111)
+    (build-fresh s st 0 m) (u! st 22 m) (dress! s st 222) 0))
+
+;;; Comparison: scalars and pointer positions in the tree, then the arrays themselves.
+
+(def- same-words ((a int) (b int) (ws (list i64))) -> bool !ffi
+  (or (null ws) (and (= (u a (car ws)) (u b (car ws))) (same-words a b (cdr ws)))))
+(def- ptr-tag ((pair int) (tr int) (w i64)) -> int !ffi
+  (let ((p (adr tr w))) (if (= p 0) -1 (- p pair))))
+(def- same-ptrs ((pa int) (pb int) (a int) (b int) (ws (list i64))) -> bool !ffi
+  (or (null ws)
+      (and (= (ptr-tag pa a (car ws)) (ptr-tag pb b (car ws))) (same-ptrs pa pb a b (cdr ws)))))
+(def- same-tree ((pa int) (pb int) (off i64) (nodes bool)) -> bool !ffi
+  (let ((a (ffi-ptr-add pa off)) (b (ffi-ptr-add pb off)))
+    (and (same-words a b (list 6 7 10 11 14 15 18 19 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39))
+         (same-ptrs pa pb a b (list 0 2 4 8 12 16 20))
+         (or (not nodes) (= (c-memcmp (ffi-ptr-add a 1024) (ffi-ptr-add b 1024) 10240) 0))
+         (= (c-memcmp (ffi-ptr-add a 12288) (ffi-ptr-add b 12288) 6144) 0))))
+(def- same-frees ((a int) (b int) (i i64)) -> bool !ffi
+  (or (> i (word a 0)) (and (= (word a i) (word b i)) (same-frees a b (+ i 1)))))
+
+;; Copy the scenario, run both sides, and require the same trees and the same freed arrays. `mode` picks a plain
+;; discard of the stage or a publication followed by one.
+(def- one-case ((s int) (pa int) (pb int) (mode i64) (state i64) (frees i64)) -> i64 (!io !ffi)
+  (let* ((fa (ffi-ptr-add s 1024)) (fb (ffi-ptr-add s 2048)) (based (not (= (adr (stage-of pa) 0) 0))))
+    (c-memcpy pb pa 65536)
+    (rebase! pb 0) (rebase! (stage-of pb) (if based pb 0))
+    (word! fa 0 0) (word! fb 0 0)
+    (if (= mode 0)
+      (progn (collect-frees (stage-of pa) fa 0) (c-publish 0 (stage-of pa) 0) (old-discard (stage-of pb) fb))
+      (progn (ck! state (= (new-publish pa (stage-of pa) fa) 0)) (old-publish s pb (stage-of pb) fb)))
+    (sort-frees fa 1) (sort-frees fb 1)
+    (ck! frees (and (= (word fa 0) (word fb 0)) (same-frees fa fb 1)))
+    ;; A published overlay leaves its retired arrays parked in the dead stage slots, where the C left the
+    ;; arrays it had already freed. The free list above is what pins those slots; nothing reads them again.
+    (ck! state (and (same-tree pa pb 0 t) (same-tree pa pb 32768 (not (and (= mode 1) based)))))))
+
+(def- tree-cases ((s int) (pa int) (pb int) (fresh bool) (mode i64) (state i64) (frees i64) (n i64)) -> i64
+  (!io !ffi)
+  (if (= n 0) 0
+    (progn
+      (if fresh (scenario-fresh s pa) (scenario-overlay s pa))
+      (one-case s pa pb mode state frees)
+      (tree-cases s pa pb fresh mode state frees (- n 1)))))
+
+;;; Pass-2 dispatch. The oracle is the switch the C used to run before it called a callback.
+
+;; The overlay lookup: a staged tombstone hides its live node, so there is no falling back to it.
+(def- find-node ((live int) (st int) (id i64)) -> int !ffi
+  (let ((sl (idx st 4 0 id 0)))
+    (cond ((> sl 0) (if (= (kind (node st (- sl 1))) 13) 0 (node st (- sl 1))))
+          (t (let ((b (idx live 4 0 id 0))) (if (> b 0) (node live (- b 1)) 0))))))
+
+;; What the C switch did with an op, written as the same three answers and the same bind words.
+(def- old-pass2 ((live int) (st int) (op int) (i i64) (meta int)) -> i64 !ffi
+  (let ((k (fxand (u op 0) 255)) (next (fxand (+ i 1) 4294967295)))
+    (word! meta 1 0) (word! meta 2 0) (word! meta 3 0)
+    (cond
+      ((or (= k 3) (= k 13) (= k 14) (= k 15)) 1)
+      ((or (= k 8) (= k 9))
+       (let ((a (u op 2)))
+         (if (and (> a 0) (= (kind (node st (- a 1))) 6) (> next (u (node st (- a 1)) 11))) 1 0)))
+      ((= k 11)
+       (progn
+         (if (= (u op 2) 6)
+           (let ((n (find-node live st (u op 1))))
+             (if (and (not (= n 0)) (>= next (u n 11)))
+               (progn
+                 (word! meta 1 (ffi-read-i64 n 168))
+                 (word! meta 2 (if (= (kind n) 9) (u n 40) 0))
+                 (word! meta 3 (if (= (kind n) 9) (u n 41) (u n 13))))
+               0))
+           0)
+         0))
+      ((and (>= k 1) (<= k 12)) 0)
+      (t -1))))
+
+;; One op over the current scenario: any opcode, a property slot in range, and an index that often sits on a
+;; create boundary or wraps past the end of the patch.
+(def- pass2-one ((s int) (pair int)) -> i64 (!io !ffi)
+  (let* ((live pair) (st (stage-of pair)) (op (ffi-ptr-add s 8192)) (meta (ffi-ptr-add s 8448))
+         (want (ffi-ptr-add s 8480)) (k (rnd s 19)) (cnt (u st 22)))
+    (c-memset op 0 136)
+    (u! op 0 k)
+    (u! op 1 (cond ((and (> cnt 0) (< (rnd s 3) 2)) (u (node st (rnd s cnt)) 0))
+                   ((> (u live 22) 0) (u (node live (rnd s (u live 22))) 0))
+                   (t (+ 800000 (rnd s 1000)))))
+    (u! op 2 (cond ((or (= k 8) (= k 9)) (rnd s (+ cnt 1)))
+                   ((= k 11) (at (vec 6 6 2 18 4294967295) (rnd s 5)))
+                   (t (rnd s 100000))))
+    (u! op 3 (rnd s 100000)) (u! op 5 (rnd s 120))
+    (let ((i (cond ((= (rnd s 12) 0) 4294967295)
+                   ((and (> cnt 0) (< (rnd s 2) 1)) (u (node st (rnd s cnt)) 11))
+                   (t (rnd s 40)))))
+      (word! meta 0 i) (word! meta 1 77) (word! meta 2 78) (word! meta 3 79)
+      (let ((got (c-pass2 st op meta)) (exp (old-pass2 live st op i want)))
+        (ck! (if (= k 11) 4 3)
+             (and (= got exp) (= (word meta 0) i) (= (word meta 1) (word want 1))
+                  (= (word meta 2) (word want 2)) (= (word meta 3) (word want 3))))))))
+
+(def- pass2-ops ((s int) (pair int) (n i64)) -> i64 (!io !ffi)
+  (if (= n 0) 0 (progn (pass2-one s pair) (pass2-ops s pair (- n 1)))))
+(def- pass2-cases ((s int) (pair int) (n i64)) -> i64 (!io !ffi)
+  (if (= n 0) 0
+    (progn (scenario-overlay s pair) (pass2-ops s pair 10) (pass2-cases s pair (- n 1)))))
+
+;;; Reserve bounds, against the arithmetic index_reserve and children_write used to do.
+
+;; A capacity worth asking about, and a need that often sits on a boundary of it.
+(def- some-cap ((s int)) -> i64 !ffi
+  (at (vec 0 1 2 3 4 16 32 1024 65536 2147483648 4294967295) (rnd s 11)))
+(def- some-need ((s int) (cap i64)) -> i64 !ffi
+  (cond ((= (rnd s 4) 0) (+ (fxshr cap 1) (rnd s 3) -1))
+        ((= (rnd s 4) 0) (+ cap (rnd s 3) -1))
+        ((= (rnd s 6) 0) (at (vec 0 1 65535 65536 65537 2147483647 2147483648 4294967295) (rnd s 8)))
+        (t (rnd s 200000))))
+
+(def- reserve-one ((s int)) -> i64 (!io !ffi)
+  (let* ((cap (some-cap s)) (need (some-need s cap)) (owns (rnd s 2)))
+    (ck! 1 (= (c-reserve cap need 0)
+              (cond ((or (< need 0) (> need 2147483647)) -1)
+                    ((<= need (fxshr cap 1)) 0)
+                    (t (let ((c (c-grow cap (* need 2) 16 2147483648 8))) (if (> c 0) (+ c 4294967296) -1))))))
+    (ck! 2 (= (c-reserve cap (+ (fxand need 4294967295) (* owns 4294967296)) 1)
+              (let ((n (fxand need 4294967295)))
+                (cond ((and (= owns 1) (<= n cap)) 0)
+                      ((<= n cap) (+ cap 4294967296))
+                      (t (let ((c (c-grow cap n 4 65536 4))) (if (> c 0) (+ c 4294967296) -1)))))))))
+(def- reserve-cases ((s int) (n i64)) -> i64 (!io !ffi)
+  (if (= n 0) 0 (progn (reserve-one s) (reserve-cases s (- n 1)))))
+
+;; Refusals the C could not reach but a leaf still has to survive, plus the exact edges of both reserve modes.
+(def- edges ((s int) (pair int)) -> i64 (!io !ffi)
+  (let ((op (ffi-ptr-add s 8192)) (meta (ffi-ptr-add s 8448)))
+    (scenario-overlay s pair)
+    (c-memset op 0 136) (word! meta 0 0)
+    (ck! 9 (and (= (c-publish 0 0 0) -1) (= (c-publish 0 (stage-of pair) 1) -1)
+                (= (c-publish pair (stage-of pair) 2) -1) (= (c-publish pair (stage-of pair) -1) -1)
+                (= (c-pass2 0 op meta) -1) (= (c-pass2 pair 0 meta) -1) (= (c-pass2 pair op 0) -1)
+                (= (c-reserve 16 8 2) -1) (= (c-reserve -1 8 0) -1) (= (c-reserve 4294967296 8 0) -1)
+                (= (c-reserve 16 -1 0) -1)))
+    (ck! 1 (and (= (c-reserve 16 8 0) 0) (= (c-reserve 16 9 0) (+ 32 4294967296))
+                (= (c-reserve 0 0 0) 0) (= (c-reserve 0 1 0) (+ 16 4294967296))
+                (= (c-reserve 0 1073741824 0) (+ 2147483648 4294967296)) (= (c-reserve 0 1073741825 0) -1)))
+    (ck! 2 (and (= (c-reserve 0 0 1) 4294967296) (= (c-reserve 0 4294967296 1) 0)
+                (= (c-reserve 4 4 1) (+ 4 4294967296)) (= (c-reserve 4 (+ 4 4294967296) 1) 0)
+                (= (c-reserve 4 (+ 5 4294967296) 1) (+ 8 4294967296))
+                (= (c-reserve 0 65536 1) (+ 65536 4294967296)) (= (c-reserve 0 65537 1) -1)))
+    ;; A property slot past the stage was an out-of-bounds read in C; the leaf refuses it instead.
+    (u! op 0 8) (u! op 2 (+ (u (stage-of pair) 22) 1))
+    (ck! 3 (= (c-pass2 (stage-of pair) op meta) -1))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((a (c-calloc 1 262144)) (pb (ffi-ptr-add a 65536)) (s (ffi-ptr-add a 131072)))
+    (word! s 0 305419896)
+    (edges s a)
+    (reserve-cases s 4000)
+    (pass2-cases s a 500)
+    (tree-cases s a pb nil 0 5 5 1500)
+    (tree-cases s a pb nil 1 7 6 2500)
+    (tree-cases s a pb t 1 8 8 1000)
+    (print (cat "[OK] test_ios_leaf_s publish: 14000 reserve, pass-2, discard, overlay and full-tree cases"
+                " against the replaced C"))
+    0))

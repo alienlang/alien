@@ -23,6 +23,10 @@ int64_t am_ios_s_grow_cap(int64_t cur, int64_t need, int64_t init, int64_t max_c
 int64_t am_ios_s_pending_rm(uint32_t *scrolls, uint32_t *idx, int64_t icap, int64_t cnt, int64_t slot);
 int64_t am_ios_s_pending_op(uint32_t *scrolls, uint32_t *idx, const uint32_t *extra, int64_t *meta, int64_t mode);
 int64_t am_ios_s_node_find(const uint32_t *tr, int64_t id);
+/* Mode 0 discards the stage, mode 1 publishes it and parks retired child arrays there for C to free. */
+int64_t am_ios_s_tree_publish(uint32_t *live, uint32_t *stage, int64_t mode);
+int64_t am_ios_s_pass2_op(uint32_t *cand, const uint32_t *op, int64_t *meta);
+int64_t am_ios_s_reserve_plan(int64_t cap, int64_t need, int64_t mode);
 /* One allocation-free ShadowTree step (tr.step, tr.arg): 2^62 + kind asks C to grow one array and call again. */
 int64_t am_ios_s_tree_walk(uint32_t *tr, uint32_t *op);
 int64_t am_ios_s_node_life(uint32_t *nodes, uint32_t *ids, const uint32_t *src, int64_t a, int64_t b, int64_t mode);
