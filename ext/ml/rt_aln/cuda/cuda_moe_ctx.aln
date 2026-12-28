@@ -1,0 +1,717 @@
+;;; ext/ml/rt_aln/cuda/cuda_moe_ctx.aln -- Dependency-injected runtime
+;;; context for the Pure-Alien CUDA MoE, expert-parallel training and 2:4
+;;; sparse runtime. This file owns no driver state and imports nothing: the
+;;; caller supplies every effect through `st`, so the same handlers run
+;;; against the real driver and against a mock in tests.
+;;;
+;;; The shape follows the frozen phase-1 runtime interface. A result is
+;;; `(cons 'ok value)` or `(cons 'err (make-rterr code message))`. Pointers,
+;;; streams, events, modules and functions are plain integers where 0 means
+;;; null, and tensor handles are opaque generation-tagged integers above
+;;; zero. A tensor slot carries the `TensorSlot` fields in their interface
+;;; order, and handlers reach slots only through the accessors below, so the
+;;; core can swap in its own struct without touching the handlers.
+;;;
+;;; `st` is any type that implements the trait MoeDriver. moe-op runs one named
+;;; operation with its argument list, and moe-has tells whether the driver
+;;; provides an operation at all. It is a trait and not a table of closures
+;;; because the compiler rejects the dynamic calls inside the PTX emitters in
+;;; any program that stores an effectful closure, and the core has to link this
+;;; module and those emitters into one binary. The instance decides the
+;;; effects, so a mock can stay pure while the real driver uses FFI. The
+;;; operations and their arguments are:
+;;;
+;;;   rt-is-cuda, rt-cuda-loaded, rt-capturing, rt-capture-aborted,
+;;;   rt-is-mock, rt-poisoned?        () -> bool
+;;;   rt-device-id, rt-stream, rt-active-stream-id  () -> i64
+;;;   rt-sm-arch                      () -> str, for example "sm_90"
+;;;   rt-device-props                 () -> (cc-major cc-minor sm-count
+;;;                                            max-optin-smem)
+;;;   rt-poison!                      () -> bool
+;;;   rt-tensor-get                   (handle) -> slot or nil
+;;;   rt-tensor-alloc!                (dtype numel) -> result of slot
+;;;   rt-tensor-free!                 (handle) -> bool
+;;;   rt-ws-acquire!                  (key bytes) -> result of pointer;
+;;;                                     the key names a buffer that lives
+;;;                                     across calls, "" asks for scratch. The
+;;;                                     caller releases both exactly once with
+;;;                                     rt-ws-release!
+;;;   rt-ws-release!                  (key pointer bytes) -> bool
+;;;   ptx-get-fn!                     (module-key name) -> result of function
+;;;   ptx-set-fn-attr!                (function attr value) -> result
+;;;   launch-ptx!                     (function gx gy gz bx by bz smem
+;;;                                    stream arg-specs) -> result
+;;;   cu-memset!                      (pointer bytes) -> result
+;;;   cu-memcpy-d2d!                  (dst src bytes) -> result
+;;;   cu-read-i32s, cu-write-i32s!    (pointer count), (pointer values)
+;;;   cu-read-bytes, cu-write-bytes!  (pointer bytes), (pointer string)
+;;;   cu-stream-sync!                 () -> result
+;;;   cu-event-record!, cu-event-sync!, cu-event-elapsed-ms
+;;;   cublas-gemm!, cublas-gemm-batched!, cublaslt-gemm!
+;;;                                   (spec association list) -> result
+;;;   nccl-group                      (group-id) -> result of group
+;;;   nccl-allgather!, nccl-alltoall!, nccl-alltoallv!
+;;;                                   (spec association list) -> result
+;;;   dist-begin-collective!, dist-end-collective!, dist-join-poisoned!
+;;;   dist-preflight-entered          () -> bool, true once a collective has
+;;;                                     reached its schedule exchange, where a
+;;;                                     poisoned join can no longer help. The
+;;;                                     driver sets it and never clears it
+;;;   dist-clear-preflight!           () -> result; clears that flag. This
+;;;                                     module calls it before each collective
+;;;                                     and each poisoned join. When it fails
+;;;                                     no collective starts, and the module
+;;;                                     aborts the communicator instead of
+;;;                                     joining
+;;;   dist-abort-comm!                (group) -> any, optional; aborts the
+;;;                                     communicator so the peers stop waiting
+;;;   capture-slots!                  (handles) -> result
+;;;   st-file                         (file-id) -> file or nil
+;;;   st-lookup                       (file name) -> tensor or nil
+;;;   st-upload!, st-upload-strided!  (spec) -> result
+;;;   st-note-loaded!                 (file count) -> bool
+;;;   env-get                         (name) -> string or nil
+;;;   state-get, state-put!           (key default), (key value)
+;;;
+;;; The `ptx-get-fn!` operation is where the core wires the existing Pure-Alien
+;;; emitters in directly, one emitter per module key: `moe` from
+;;; emit_moe.aln, `moe-w4-tc` from emit_moe_w4_tc.aln, `qwen3-moe` from
+;;; emit_qwen3_moe.aln, `q3-bf16` from emit_q3_bf16_moe.aln, `ep8-train`
+;;; from emit_ep8_train.aln and `sparse24` from emit_sparse24.aln. Keys for
+;;; modules other subsystems own, such as the safetensors quantizer, come
+;;; from those subsystems the same way. The handlers pass only the key,
+;;; because emitting a module costs real time and the core should pay it on
+;;; the first load alone.
+;;;
+;;; Three rules hold for every operation that can reach the driver, and this
+;;; file enforces them in one place, driver-refusal. A poisoned session runs
+;;; none of them, not even a free. A required handle, stream or address of 0
+;;; never leaves this file. A success that carries handle 0 is a failure.
+;;;
+;;; Module state lives behind `state-get` and `state-put!` instead of in
+;;; globals. The session owns that store, which keeps two sessions from
+;;; seeing each other's counters and lets a test start from a clean slate.
+
+(module cuda_moe_ctx
+  (export MoeDriver moe-op moe-has make-rterr rterr-code rterr-msg ok-result err-result ok-p err-p
+          result-value DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL
+          DT-F16 DT-BF16 DT-U8 dtype-size dtype-from-str dtype-to-str
+          make-slot slot-handle slot-dtype slot-numel slot-nbytes slot-shape
+          slot-cuda-p slot-host-ptr slot-dev-ptr slot-pinned-p
+          ctx-has ctx-call ctx-bool ctx-int ctx-missing live-comm-p
+          rt-is-cuda rt-cuda-loaded rt-capturing rt-capture-aborted
+          rt-is-mock rt-poisoned-p rt-poison! rt-stream rt-active-stream-id
+          rt-sm-arch rt-device-props sm80-plus-p st-cuda-ok-p
+          state-get state-put! env-get
+          tensor-get tensor-alloc! tensor-free! ws-acquire! ws-release!
+          memset! memcpy-d2d! read-i32s write-i32s! read-bytes
+          write-bytes! stream-sync! capture-slots!
+          ptx-fn! launch! launch-named! set-fn-attr!
+          cublas-gemm! cublas-gemm-batched! cublaslt-gemm!
+          nccl-group nccl-allgather! nccl-alltoall! nccl-alltoallv!
+          dist-begin! dist-end! dist-join-poisoned! dist-clear-preflight! sync-err
+          st-file st-lookup st-upload! st-upload-strided! st-note-loaded!
+          parse-i64 parse-u64 parse-int parse-f64 arg-i64 arg-u64 arg-f64
+          arg-str ints-at handles-at slots-at slot-at optional-slot-at tensor-at
+          fits-p overlap-p aligned-p ceil-div round-up prod-ok
+          in-range-p join-ints join-strs fmt-f64-6 nth-or take-n drop-n
+          list-set iota map-list fold-list any-p all-p sum-by prefix-p
+          bad bad-each spec-get)
+
+  ;; The runtime as this module sees it: one entry point for operations and one
+  ;; for asking whether an operation exists.
+  (trait (MoeDriver rt !e)
+    (moe-op ((x rt) (op sym) (args any)) -> any !e)
+    (moe-has ((x rt) (op sym)) -> bool))
+
+  ;; Builds the error half of a result, keeping the code and message apart.
+  (def make-rterr (code msg) -> any  (list code msg))
+
+  ;; Reads the error code, which the wire sends ahead of the message.
+  (def rterr-code (e) -> any  (at e 0))
+
+  ;; Reads the error message.
+  (def rterr-msg (e) -> any  (at e 1))
+
+  ;; Wraps a successful value.
+  (def ok-result (v) -> any  (cons 'ok v))
+
+  ;; Wraps a failure from its code and message.
+  (def err-result (code msg) -> any  (cons 'err (make-rterr code msg)))
+
+  ;; Tells whether a result succeeded.
+  (def ok-p (r) -> any  (and r (eq (car r) 'ok)))
+
+  ;; Tells whether a result failed.
+  (def err-p (r) -> any  (and r (eq (car r) 'err)))
+
+  ;; Reads the value of a successful result, or nil for a failure.
+  (def result-value (r) -> any  (if (ok-p r) (cdr r) nil))
+
+  ;; The frozen dtype codes. They match the wire, so they never renumber.
+  (def DT-F32 () -> any  0)
+  (def DT-F64 () -> any  1)
+  (def DT-I32 () -> any  2)
+  (def DT-U32 () -> any  3)
+  (def DT-I64 () -> any  4)
+  (def DT-U64 () -> any  5)
+  (def DT-BOOL () -> any  6)
+  (def DT-F16 () -> any  7)
+  (def DT-BF16 () -> any  8)
+  (def DT-U8 () -> any  9)
+
+  ;; Element size in bytes, or 0 for a code outside the table.
+  (def dtype-size (dt) -> any
+    (if (and (>= dt 0) (<= dt 9))
+      (at (list 4 8 4 4 8 8 1 2 2 1) dt)
+      0))
+
+  ;; Wire spelling of a dtype code, or nil when the code is unknown.
+  (def dtype-to-str (dt) -> any
+    (if (and (>= dt 0) (<= dt 9))
+      (at (list "f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8") dt)
+      nil))
+
+  ;; Parses a wire dtype spelling, returning nil for anything unrecognized.
+  (def dtype-from-str (s) -> any  (dtype-from-go s 0))
+
+  ;; Walks the dtype table looking for an exact spelling match.
+  (def- dtype-from-go (s i) -> any
+    (cond ((> i 9) nil)
+          ((equal s (dtype-to-str i)) i)
+          (t (dtype-from-go s (+ i 1)))))
+
+  ;; Builds a slot in TensorSlot field order, for mocks and adapters alike.
+  (def make-slot (handle dtype numel nbytes shape is-cuda host-ptr dev-ptr pinned) -> any
+    (list handle dtype numel nbytes shape is-cuda host-ptr dev-ptr pinned))
+
+  ;; Slot accessors, named after the TensorSlot fields they read.
+  (def slot-handle (s) -> any  (at s 0))
+  (def slot-dtype (s) -> any  (at s 1))
+  (def slot-numel (s) -> any  (at s 2))
+  (def slot-nbytes (s) -> any  (at s 3))
+  (def slot-shape (s) -> any  (at s 4))
+  (def slot-cuda-p (s) -> any  (at s 5))
+  (def slot-host-ptr (s) -> any  (at s 6))
+  (def slot-dev-ptr (s) -> any  (at s 7))
+  (def slot-pinned-p (s) -> any  (at s 8))
+
+  ;; Tells whether the driver provides an operation.
+  (def (ctx-has rt !e :where (MoeDriver rt !e)) ((st rt) (name any)) -> any !e  (moe-has st name))
+
+  ;; Reports a context that cannot serve an operation the handler needs.
+  (def ctx-missing (name) -> any
+    (err-result "ERR_INTERNAL"
+                (cat "runtime context does not provide " (str name))))
+
+  ;; Runs a context operation with an argument list, failing closed when
+  ;; the context doesn't provide it or driver-refusal rejects it.
+  (def (ctx-call rt !e :where (MoeDriver rt !e)) ((st rt) (name any) (args any)) -> any !e
+    (or (driver-refusal st name args)
+        (if (moe-has st name) (no-null name args (moe-op st name args)) (ctx-missing name))))
+
+  ;; Runs an operation whose absence only means its default. A driver
+  ;; operation that driver-refusal rejects is skipped, which is right for the
+  ;; releases that come through here.
+  (def- (ctx-or rt !e :where (MoeDriver rt !e)) ((st rt) (name any) (args any) (default any)) -> any !e
+    (if (and (moe-has st name) (null (driver-refusal st name args))) (moe-op st name args) default))
+
+  ;; The error of a driver operation that must not run, or nil. Session flags,
+  ;; module state and host-side collective control are not driver operations:
+  ;; a rank of a poisoned session still has to tell its peers.
+  (def- (driver-refusal rt !e :where (MoeDriver rt !e)) ((st rt) (name any) (args any)) -> any !e
+    (let ((need (required-args name)))
+      (cond ((null need) nil)
+            ((and (moe-has st 'rt-poisoned?) (moe-op st 'rt-poisoned? nil))
+             (err-result "ERR_SESSION_POISONED" "session is poisoned"))
+            ((null-at-p args (cdr need))
+             (err-result "ERR_CUDA" (cat (str name) " got a null handle or address")))
+            ((and (cdr need) (= (car (cdr need)) 0) (pairp (at args 0)) (null-spec-p (at args 0)))
+             (err-result "ERR_CUDA" (cat (str name) " got a null address in its spec")))
+            (t nil))))
+
+  ;; For a driver operation, a list of the word driver and the positions of
+  ;; the arguments that must not be 0. Nil for any other operation.
+  (def- required-args (name) -> any
+    (case name
+      ((rt-tensor-alloc! rt-ws-acquire! ptx-get-fn! cu-stream-sync! cu-a2a-elapsed-ms capture-slots!) (list 'driver))
+      ((rt-tensor-free! ptx-set-fn-attr! cu-memset! cu-read-i32s cu-write-i32s! cu-read-bytes cu-write-bytes! cu-event-record!
+        cu-event-sync! cu-event-elapsed-ms cublas-gemm! cublas-gemm-batched! cublaslt-gemm! nccl-allgather! nccl-alltoall!
+        nccl-alltoallv! nccl-allreduce! st-upload! st-upload-strided!)
+       (list 'driver 0))
+      (rt-ws-release! (list 'driver 1))
+      (cu-memcpy-d2d! (list 'driver 0 1))
+      (launch-ptx! (list 'driver 0 8))
+      (else nil)))
+
+  ;; True when one of the arguments at these positions is missing or 0. The
+  ;; integer 0 counts as true in a condition, so it is compared.
+  (def- null-at-p (args is) -> any
+    (and is (or (null-p (nth-or args (car is) nil)) (null-at-p args (cdr is)))))
+
+  ;; True for a handle or address that is missing or 0.
+  (def- null-p (v) -> any (or (null v) (equal v 0)))
+
+  ;; True when a spec, or a spec in its list of parts, names an operand with a
+  ;; null address or handle.
+  (def- null-spec-p (s) -> any
+    (any-p (lambda (kv)
+             (cond ((member (car kv) '(a b c dst send recv send-ptr recv-ptr)) (null-p (cdr kv)))
+                   ((eq (car kv) 'ops) (any-p (lambda (q) (null-spec-p q)) (cdr kv)))
+                   (t nil)))
+           s))
+
+  ;; Turns a success without a usable handle into a failure. A tensor may lack
+  ;; an address only when it has no elements.
+  (def- no-null (name args r) -> any
+    (cond ((not (ok-p r)) r)
+          ((or (eq name 'ptx-get-fn!) (eq name 'rt-ws-acquire!))
+           (if (null-p (cdr r)) (err-result "ERR_CUDA" (cat (str name) " returned a null handle")) r))
+          ((eq name 'rt-tensor-alloc!)
+           (let ((s (cdr r)))
+             (if (or (null s) (null-p (slot-handle s))
+                     (and (null-p (slot-dev-ptr s)) (> (at args 1) 0)))
+               (err-result "ERR_OOM" "device allocation returned no memory")
+               r)))
+          (t r)))
+
+  ;; True when a process group has a live communicator. Its handle may read
+  ;; as 0 after an abort, and 0 counts as true in a condition.
+  (def live-comm-p (group) -> any (and group (not (null-p (spec-get group 'comm)))))
+
+  ;; Reads a boolean context flag, treating a missing flag as false.
+  (def (ctx-bool rt !e :where (MoeDriver rt !e)) ((st rt) (name any)) -> any !e  (if (ctx-or st name nil nil) t nil))
+
+  ;; Reads an integer context value, treating a missing value as 0.
+  (def (ctx-int rt !e :where (MoeDriver rt !e)) ((st rt) (name any)) -> any !e  (ctx-or st name nil 0))
+
+  ;; Session flags the dispatch guards consult, in the order they check them.
+  (def (rt-is-cuda rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-bool st 'rt-is-cuda))
+  (def (rt-cuda-loaded rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-bool st 'rt-cuda-loaded))
+  (def (rt-capturing rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-bool st 'rt-capturing))
+  (def (rt-capture-aborted rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-bool st 'rt-capture-aborted))
+  (def (rt-is-mock rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-bool st 'rt-is-mock))
+  (def (rt-poisoned-p rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-bool st 'rt-poisoned?))
+  (def (rt-stream rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-int st 'rt-stream))
+  (def (rt-active-stream-id rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-int st 'rt-active-stream-id))
+
+  ;; Marks the session unusable after an unrecoverable driver failure.
+  (def (rt-poison! rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e
+    (ctx-or st 'rt-poison! nil nil))
+
+  ;; The device architecture spelling, empty when there's no device.
+  (def (rt-sm-arch rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e
+    (ctx-or st 'rt-sm-arch nil ""))
+
+  ;; Compute capability, SM count and opt-in shared memory for the device.
+  (def (rt-device-props rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e
+    (ctx-or st 'rt-device-props nil (list 0 0 0 0)))
+
+  ;; Tells whether the device runs the sm_80 and later kernels. A mock
+  ;; device doesn't count, matching the guard the kernels carried before.
+  (def (sm80-plus-p rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e
+    (let ((arch (rt-sm-arch st)))
+      (and (rt-is-cuda st) (rt-cuda-loaded st) (not (rt-is-mock st))
+           (> (len arch) 3) (equal (sub arch 0 3) "sm_")
+           (let ((n (parse-int (sub arch 3 (len arch)))))
+             (and (not (null n)) (>= n 80))))))
+
+  ;; The safetensors upload guard, which is the same device floor.
+  (def (st-cuda-ok-p rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (sm80-plus-p st))
+
+  ;; Reads module state, falling back to the caller's default.
+  (def (state-get rt !e :where (MoeDriver rt !e)) ((st rt) (key any) (default any)) -> any !e
+    (ctx-or st 'state-get (list key default) default))
+
+  ;; Stores module state for the rest of the session.
+  (def (state-put! rt !e :where (MoeDriver rt !e)) ((st rt) (key any) (value any)) -> any !e
+    (ctx-or st 'state-put! (list key value) nil))
+
+  ;; Reads an environment variable through the context, or nil.
+  (def (env-get rt !e :where (MoeDriver rt !e)) ((st rt) (name any)) -> any !e
+    (ctx-or st 'env-get (list name) nil))
+
+  ;; Looks up a live tensor by handle. Handle 0 is never one.
+  (def (tensor-get rt !e :where (MoeDriver rt !e)) ((st rt) (handle any)) -> any !e
+    (if (null-p handle) nil (ctx-or st 'rt-tensor-get (list handle) nil)))
+
+  ;; Allocates a device tensor, returning a result of its slot.
+  (def (tensor-alloc! rt !e :where (MoeDriver rt !e)) ((st rt) (dtype any) (numel any)) -> any !e
+    (ctx-call st 'rt-tensor-alloc! (list dtype numel)))
+
+  ;; Frees a tensor the handler allocated, ignoring null handles.
+  (def (tensor-free! rt !e :where (MoeDriver rt !e)) ((st rt) (handle any)) -> any !e
+    (if (not (null-p handle)) (ctx-or st 'rt-tensor-free! (list handle) nil) nil))
+
+  ;; Acquires scratch, cached under a key or temporary for the empty key.
+  (def (ws-acquire! rt !e :where (MoeDriver rt !e)) ((st rt) (key any) (bytes any)) -> any !e
+    (ctx-call st 'rt-ws-acquire! (list key bytes)))
+
+  ;; Releases temporary scratch back to the core.
+  (def (ws-release! rt !e :where (MoeDriver rt !e)) ((st rt) (key any) (pointer any) (bytes any)) -> any !e
+    (if (not (null-p pointer))
+      (ctx-or st 'rt-ws-release! (list key pointer bytes) nil)
+      nil))
+
+  ;; Zeroes a device range on the session stream.
+  (def (memset! rt !e :where (MoeDriver rt !e)) ((st rt) (pointer any) (bytes any)) -> any !e
+    (ctx-call st 'cu-memset! (list pointer bytes)))
+
+  ;; Copies a device range on the session stream.
+  (def (memcpy-d2d! rt !e :where (MoeDriver rt !e)) ((st rt) (dst any) (src any) (bytes any)) -> any !e
+    (ctx-call st 'cu-memcpy-d2d! (list dst src bytes)))
+
+  ;; Reads device metadata words back to the host.
+  (def (read-i32s rt !e :where (MoeDriver rt !e)) ((st rt) (pointer any) (count any)) -> any !e
+    (ctx-call st 'cu-read-i32s (list pointer count)))
+
+  ;; Stages host metadata words onto the device.
+  (def (write-i32s! rt !e :where (MoeDriver rt !e)) ((st rt) (pointer any) (values any)) -> any !e
+    (ctx-call st 'cu-write-i32s! (list pointer values)))
+
+  ;; Reads raw device bytes, for metadata that isn't plain words.
+  (def (read-bytes rt !e :where (MoeDriver rt !e)) ((st rt) (pointer any) (bytes any)) -> any !e
+    (ctx-call st 'cu-read-bytes (list pointer bytes)))
+
+  ;; Stages raw bytes onto the device.
+  (def (write-bytes! rt !e :where (MoeDriver rt !e)) ((st rt) (pointer any) (data any)) -> any !e
+    (ctx-call st 'cu-write-bytes! (list pointer data)))
+
+  ;; Synchronizes the session stream.
+  (def (stream-sync! rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e  (ctx-call st 'cu-stream-sync! nil))
+
+  ;; Pins slots a graph capture references, a no-op outside capture and for a
+  ;; driver without graphs. A poisoned session is an error in every case: a
+  ;; success would let the caller go on to launch.
+  (def (capture-slots! rt !e :where (MoeDriver rt !e)) ((st rt) (handles any)) -> any !e
+    (or (driver-refusal st 'capture-slots! (list handles))
+        (if (moe-has st 'capture-slots!) (moe-op st 'capture-slots! (list handles)) (ok-result nil))))
+
+  ;; The error of a failed synchronization or synchronous copy, by the rule of
+  ;; rt_moe_sync_ok in the C runtime. A collective timeout keeps its code and
+  ;; text, because the session is healthy and the caller may retry. A poisoned
+  ;; session says so. Anything else is a plain driver error.
+  (def (sync-err rt !e :where (MoeDriver rt !e)) ((st rt) (r any) (msg any)) -> any !e
+    (let ((code (rterr-code (cdr r))))
+      (cond ((or (rt-poisoned-p st) (equal code "ERR_SESSION_POISONED"))
+             (err-result "ERR_SESSION_POISONED" msg))
+            ((equal code "ERR_DIST_TIMEOUT") r)
+            (t (err-result "ERR_CUDA" msg)))))
+
+  ;; Resolves a kernel entry of a module the core emits and loads on first use.
+  (def (ptx-fn! rt !e :where (MoeDriver rt !e)) ((st rt) (module-key any) (name any)) -> any !e
+    (ctx-call st 'ptx-get-fn! (list module-key name)))
+
+  ;; Launches a resolved function with the interface's argument specs.
+  (def (launch! rt !e :where (MoeDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (gz any) (bx any) (by any) (bz any) (smem any) (specs any)) -> any !e
+    (ctx-call st 'launch-ptx!
+              (list fn gx gy gz bx by bz smem (rt-stream st) specs)))
+
+  ;; Resolves an entry by name and launches it, which is how every handler
+  ;; here launches: the core caches modules and functions, so resolving
+  ;; per call costs a map lookup.
+  (def (launch-named! rt !e :where (MoeDriver rt !e)) ((st rt) (module-key any) (name any) (gx any) (gy any) (gz any) (bx any) (smem any) (specs any)) -> any !e
+    (let ((r (ptx-fn! st module-key name)))
+      (if (err-p r)
+        r
+        (launch! st (cdr r) gx gy gz bx 1 1 smem specs))))
+
+  ;; Sets a function attribute, such as the opt-in shared memory size.
+  (def (set-fn-attr! rt !e :where (MoeDriver rt !e)) ((st rt) (fn any) (attr any) (value any)) -> any !e
+    (ctx-call st 'ptx-set-fn-attr! (list fn attr value)))
+
+  ;; Dense, batched and Lt matrix products, each described by a spec list.
+  (def (cublas-gemm! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'cublas-gemm! (list s)))
+  (def (cublas-gemm-batched! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'cublas-gemm-batched! (list s)))
+  (def (cublaslt-gemm! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'cublaslt-gemm! (list s)))
+
+  ;; Resolves a distributed group by its wire id.
+  (def (nccl-group rt !e :where (MoeDriver rt !e)) ((st rt) (group-id any)) -> any !e  (ctx-call st 'nccl-group (list group-id)))
+
+  ;; Collectives, each described by a spec list the core translates.
+  (def (nccl-allgather! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'nccl-allgather! (list s)))
+  (def (nccl-alltoall! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'nccl-alltoall! (list s)))
+  (def (nccl-alltoallv! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'nccl-alltoallv! (list s)))
+
+  ;; Opens a collective sequence so failures can reject together.
+  (def (dist-begin! rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e
+    (ctx-or st 'dist-begin-collective! nil nil))
+
+  ;; Closes a collective sequence, aborting the group when asked.
+  (def (dist-end! rt !e :where (MoeDriver rt !e)) ((st rt) (group-id any)) -> any !e
+    (ctx-or st 'dist-end-collective! (list group-id) nil))
+
+  ;; Joins one collective poisoned, so peers don't wait on a failed rank.
+  (def (dist-join-poisoned! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e
+    (ctx-call st 'dist-join-poisoned! (list s)))
+
+  ;; Forgets that an earlier collective reached its exchange. This fails when
+  ;; the driver has no such operation: with a stale flag this rank would skip
+  ;; its poisoned join and leave the peers waiting.
+  (def (dist-clear-preflight! rt !e :where (MoeDriver rt !e)) ((st rt)) -> any !e
+    (ctx-call st 'dist-clear-preflight! nil))
+
+  ;; Opens an uploaded safetensors file by its wire id.
+  (def (st-file rt !e :where (MoeDriver rt !e)) ((st rt) (file-id any)) -> any !e
+    (ctx-or st 'st-file (list file-id) nil))
+
+  ;; Finds a tensor in a safetensors file by name.
+  (def (st-lookup rt !e :where (MoeDriver rt !e)) ((st rt) (file any) (name any)) -> any !e
+    (ctx-or st 'st-lookup (list file name) nil))
+
+  ;; Uploads a contiguous file range to the device.
+  (def (st-upload! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'st-upload! (list s)))
+
+  ;; Uploads strided rows, for a column slice of a stored tensor.
+  (def (st-upload-strided! rt !e :where (MoeDriver rt !e)) ((st rt) (s any)) -> any !e  (ctx-call st 'st-upload-strided! (list s)))
+
+  ;; Credits tensors a loader finished, for the core's accounting.
+  (def (st-note-loaded! rt !e :where (MoeDriver rt !e)) ((st rt) (file any) (count any)) -> any !e
+    (ctx-or st 'st-note-loaded! (list file count) nil))
+
+  ;; Reads one field of a spec, or nil when the field is absent.
+  (def spec-get (s key) -> any
+    (let ((hit (assoc key s)))
+      (if hit (cdr hit) nil)))
+
+  ;; Parses protocol integers: ASCII digits with an optional leading minus,
+  ;; no plus sign, separators or locale, and no trailing junk.
+  (def- parse-digits (s i n acc) -> any
+    (if (>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (>= c 48) (<= c 57))
+          (parse-digits s (+ i 1) n (+ (* acc 10) (- c 48)))
+          nil))))
+
+  ;; Strict signed 64-bit parse, returning nil outside the range.
+  (def parse-i64 (s) -> any
+    (let ((n (if (stringp s) (len s) 0)))
+      (if (= n 0)
+        nil
+        (let* ((neg (= (byte s 0) 45))
+               (start (if neg 1 0))
+               (mag (if (< start n) (parse-digits s start n 0) nil)))
+          (cond ((null mag) nil)
+                (neg (if (<= mag 9223372036854775808) (- 0 mag) nil))
+                ((<= mag 9223372036854775807) mag)
+                (t nil))))))
+
+  ;; Strict unsigned 64-bit parse, which accepts no sign at all.
+  (def parse-u64 (s) -> any
+    (let ((n (if (stringp s) (len s) 0)))
+      (if (= n 0)
+        nil
+        (let ((v (parse-digits s 0 n 0)))
+          (if (and (not (null v)) (<= v 18446744073709551615)) v nil)))))
+
+  ;; Strict 32-bit signed parse, the width most wire dimensions use.
+  (def parse-int (s) -> any
+    (let ((v (parse-i64 s)))
+      (if (and (not (null v)) (>= v -2147483648) (<= v 2147483647)) v nil)))
+
+  ;; Scans a decimal float's mantissa and exponent, rejecting junk, hex
+  ;; spellings and the infinite or not-a-number words the wire never sends.
+  (def- f64-syntax-p (s) -> any
+    (let ((n (len s)))
+      (and (> n 0) (f64-scan s 0 n 0 0 0))))
+
+  ;; One pass over sign, digits, point and exponent, in that order.
+  (def- f64-scan (s i n digits phase exp-digits) -> any
+    (if (>= i n)
+      (and (> digits 0) (or (< phase 2) (> exp-digits 0)))
+      (let ((c (byte s i)))
+        (cond
+          ((and (>= c 48) (<= c 57))
+           (f64-scan s (+ i 1) n
+                     (if (< phase 2) (+ digits 1) digits) phase
+                     (if (>= phase 2) (+ exp-digits 1) exp-digits)))
+          ((and (or (= c 43) (= c 45)) (or (= i 0) (= phase 2)))
+           (f64-scan s (+ i 1) n digits (if (= phase 2) 3 phase) exp-digits))
+          ((and (= c 46) (= phase 0))
+           (f64-scan s (+ i 1) n digits 1 exp-digits))
+          ((and (or (= c 101) (= c 69)) (< phase 2) (> digits 0))
+           (f64-scan s (+ i 1) n digits 2 exp-digits))
+          (t nil)))))
+
+  ;; Strict finite float parse: no leading space, no trailing junk, and a
+  ;; magnitude that stays finite in binary64.
+  (def parse-f64 (s) -> any
+    (if (and (stringp s) (f64-syntax-p s))
+      (let ((v (f64 s)))
+        (if (and (not (f64> v 1.7976931348623157e308))
+                 (not (f64< v -1.7976931348623157e308))
+                 (or (f64< v 0.0) (f64= v 0.0) (f64> v 0.0)))
+          v
+          nil))
+      nil))
+
+  ;; Positional argument readers. Each returns nil for a bad token, so a
+  ;; handler can answer with its own parse error.
+  (def arg-i64 (args i) -> any  (parse-i64 (nth-or args i "")))
+  (def arg-u64 (args i) -> any  (parse-u64 (nth-or args i "")))
+  (def arg-f64 (args i) -> any  (parse-f64 (nth-or args i "")))
+  (def arg-str (args i) -> any  (nth-or args i ""))
+
+  ;; Reads a list element, or a default when the index falls outside.
+  (def nth-or (xs i default) -> any
+    (if (and (>= i 0) (< i (len xs))) (at xs i) default))
+
+  ;; Parses a run of 32-bit integers, or nil if any token is bad.
+  (def ints-at (args start count) -> any  (ints-go args start count nil))
+
+  ;; Accumulates the integer run left to right.
+  (def- ints-go (args i count acc) -> any
+    (if (= count 0)
+      (reverse acc)
+      (let ((v (parse-int (nth-or args i ""))))
+        (if (null v) nil (ints-go args (+ i 1) (- count 1) (cons v acc))))))
+
+  ;; Parses a run of handles, or nil if any token is bad.
+  (def handles-at (args start count) -> any  (handles-go args start count nil))
+
+  ;; Accumulates the handle run left to right.
+  (def- handles-go (args i count acc) -> any
+    (if (= count 0)
+      (reverse acc)
+      (let ((v (parse-u64 (nth-or args i ""))))
+        (if (null v) nil (handles-go args (+ i 1) (- count 1) (cons v acc))))))
+
+  ;; Resolves one required CUDA slot, rejecting null and host tensors.
+  (def (slot-at rt !e :where (MoeDriver rt !e)) ((st rt) (args any) (i any)) -> any !e
+    (let ((h (arg-u64 args i)))
+      (if (or (null h) (= h 0))
+        nil
+        (let ((s (tensor-get st h)))
+          (if (and s (slot-cuda-p s) (> (slot-dev-ptr s) 0)) s nil)))))
+
+  ;; Resolves a handle with no residency check, for handlers whose own
+  ;; validation reports host or stale tensors with a specific message.
+  (def (tensor-at rt !e :where (MoeDriver rt !e)) ((st rt) (args any) (i any)) -> any !e
+    (let ((h (arg-u64 args i)))
+      (if (null h) nil (tensor-get st h))))
+
+  ;; Resolves a slot the wire may leave null, as (ok-p . slot-or-nil).
+  (def (optional-slot-at rt !e :where (MoeDriver rt !e)) ((st rt) (args any) (i any)) -> any !e
+    (let ((h (arg-u64 args i)))
+      (cond ((null h) (cons nil nil))
+            ((= h 0) (cons t nil))
+            (t (let ((s (slot-at st args i)))
+                 (cons (not (null s)) s))))))
+
+  ;; Resolves a run of required slots, or nil when any one is bad.
+  (def (slots-at rt !e :where (MoeDriver rt !e)) ((st rt) (args any) (start any) (count any)) -> any !e  (slots-go st args start count nil))
+
+  ;; Accumulates the slot run left to right.
+  (def- (slots-go rt !e :where (MoeDriver rt !e)) ((st rt) (args any) (i any) (count any) (acc any)) -> any !e
+    (if (= count 0)
+      (reverse acc)
+      (let ((s (slot-at st args i)))
+        (if (null s) nil (slots-go st args (+ i 1) (- count 1) (cons s acc))))))
+
+  ;; Tells whether a slot holds at least the elements a kernel will touch.
+  (def fits-p (s dtype numel) -> any
+    (and s (= (slot-dtype s) dtype) (>= (slot-numel s) numel)))
+
+  ;; Byte-range overlap between two slots. An absent slot overlaps nothing,
+  ;; which lets optional operands share this check.
+  (def overlap-p (a b) -> any
+    (and a b
+         (< (slot-dev-ptr a) (+ (slot-dev-ptr b) (slot-nbytes b)))
+         (< (slot-dev-ptr b) (+ (slot-dev-ptr a) (slot-nbytes a)))))
+
+  ;; Pointer alignment, which vectorized kernels require of their operands.
+  (def aligned-p (s bytes) -> any
+    (and s (= (mod (slot-dev-ptr s) bytes) 0)))
+
+  ;; Ceiling division for grid sizing, staying exact for large counts.
+  (def ceil-div (a b) -> any  (/ (+ a (- b 1)) b))
+
+  ;; Rounds a count up to a multiple of the tile width.
+  (def round-up (a b) -> any  (* (ceil-div a b) b))
+
+  ;; Tells whether every factor is positive and the product stays within a
+  ;; limit. Alien integers don't wrap, so the check compares the true
+  ;; product instead of guessing where fixed-width arithmetic would break.
+  (def prod-ok (factors limit) -> any
+    (and (all-p (lambda (x) (> x 0)) factors)
+         (<= (fold-list (lambda (a x) (* a x)) 1 factors) limit)))
+
+  ;; Inclusive range check, the shape of most dimension guards.
+  (def in-range-p (v lo hi) -> any  (and (>= v lo) (<= v hi)))
+
+  ;; Joins strings with a separator.
+  (def join-strs (xs sep) -> any
+    (cond ((null xs) "")
+          ((null (cdr xs)) (car xs))
+          (t (cat (car xs) sep (join-strs (cdr xs) sep)))))
+
+  ;; Formats integers the way reply payloads carry them, space separated.
+  (def join-ints (xs) -> any  (join-strs (map-list (lambda (x) (str x)) xs) " "))
+
+  ;; Fixed six-decimal float formatting, matching the stats payload. Values
+  ;; here are timings, so they're never negative and never huge.
+  (def fmt-f64-6 (v) -> any
+    (let* ((neg (f64< v 0.0))
+           (a (if neg (f64- 0.0 v) v))
+           (scaled (f64->int (f64-trunc (f64+ (f64* a 1000000.0) 0.5))))
+           (whole (/ scaled 1000000))
+           (frac (- scaled (* whole 1000000)))
+           (fs (str frac)))
+      (cat (if neg "-" "") (str whole) "."
+           (sub "00000" 0 (- 6 (len fs))) fs)))
+
+  ;; Keeps a prefix, tolerating a list shorter than the count.
+  (def take-n (xs n) -> any
+    (if (or (<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (- n 1)))))
+
+  ;; Drops a prefix, tolerating a list shorter than the count.
+  (def drop-n (xs n) -> any
+    (if (or (<= n 0) (null xs)) xs (drop-n (cdr xs) (- n 1))))
+
+  ;; Replaces one element, keeping the list's length.
+  (def list-set (xs i v) -> any
+    (cond ((null xs) nil)
+          ((= i 0) (cons v (cdr xs)))
+          (t (cons (car xs) (list-set (cdr xs) (- i 1) v)))))
+
+  ;; The integers from 0 up to but not including n.
+  (def iota (n) -> any  (iota-go 0 n nil))
+
+  ;; Builds the range in order without quadratic appends.
+  (def- iota-go (i n acc) -> any
+    (if (>= i n) (reverse acc) (iota-go (+ i 1) n (cons i acc))))
+
+  ;; Maps a function over a list, preserving order.
+  (def (map-list !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+  ;; Folds a list from the left.
+  (def (fold-list !e) ((f (fn (any any) any !e)) (acc any) (xs any)) -> any !e
+    (if (null xs) acc (fold-list f (f acc (car xs)) (cdr xs))))
+
+  ;; Tells whether any element satisfies the predicate.
+  (def (any-p !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (and xs (or (f (car xs)) (any-p f (cdr xs)))))
+
+  ;; Tells whether every element satisfies the predicate.
+  (def (all-p !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (or (null xs) (and (f (car xs)) (all-p f (cdr xs)))))
+
+  ;; Sums a function over a list, exactly: these integers never wrap.
+  (def sum-by ((f (fn (any) any)) (xs any)) -> any
+    (if (null xs) 0 (+ (f (car xs)) (sum-by f (cdr xs)))))
+
+  ;; String prefix check for verb routing.
+  (def prefix-p (s pre) -> any
+    (and (>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+  ;; The step itself when it failed, else nil. A sequence of driver steps is
+  ;; (or (bad step1) (bad step2) ... ok), which stops at the first failure,
+  ;; because a kernel sequence must not keep launching after the driver said
+  ;; no. No step is ever stored as a closure.
+  (def bad (r) -> any  (if (err-p r) r nil))
+
+  ;; Runs a step for each element and returns the first failure, or nil.
+  (def (bad-each !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (if (null xs) nil (let ((r (f (car xs)))) (if (err-p r) r (bad-each f (cdr xs)))))))

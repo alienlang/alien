@@ -1,0 +1,1524 @@
+;;; ext/ml/rt_aln/cuda/cuda_moe_serving.aln -- Serving-side MoE kernels in
+;;; Pure Alien: 2:4 structured sparse products, zero-repack tensor-core
+;;; grouped experts, and Qwen3 dense and MoE serving with its four-bit
+;;; expert loader.
+;;;
+;;; Every handler takes the dependency-injected runtime context described
+;;; in cuda_moe_ctx.aln and returns nil for verbs it doesn't own, or a
+;;; (pair sym any) result carrying the reply payload or the exact error.
+;;; Validation and launch planning live here as ordinary Alien over lists,
+;;; because nothing about a grid size needs a packed byte layout.
+
+(module cuda_moe_serving
+  (import cuda_moe_ctx :as c)
+  (export sp24-verb-names sp24-dispatch sp24-prepare-capture! sp24-shutdown!
+          dstc-verb-names dstc-dispatch
+          q3-verb-names q3-dispatch q3-xf-fast-gemv-vec q3-xf-fast-gemv-scalar
+          q3-xf-fast-gemv-mma q3-xf-fast-norm-f32 q3-xf-fast-norm-bf16
+          q3-xf-fast-swiglu q3-xf-fast-gemv-mma-vec
+          q3-resolve-all! q3-table-find st-quant-ensure! q3-stored-ok-p
+          q3-st-launch!)
+
+  ;; ------------------------------------------------------------------
+  ;; 2:4 structured sparse tensor cores (SP24_*)
+  ;;
+  ;; The kernels prune a dense half-precision weight to two survivors per
+  ;; four along K, rebuild it exactly, and multiply through the hardware
+  ;; sparse matrix instruction. This section keeps the host decisions the
+  ;; kernels can't make for themselves: which tile shape fits the problem
+  ;; and the device's shared memory, when split-K is worth a second reduce
+  ;; pass, and whether every operand is big, aligned and disjoint enough
+  ;; to touch.
+
+  ;; The four sparse verbs, in dispatcher order.
+  (def sp24-verb-names () -> any
+    (list "SP24_PRUNE_COMPRESS" "SP24_DECOMPRESS"
+          "SP24_GEMM_BF16" "SP24_GEMM_FP16"))
+
+  ;; Kernel entry names, bf16 first and fp16 second within each pair.
+  (def- sp24-entries () -> any
+    (list "sp24_prune_compress_bf16" "sp24_prune_compress_fp16"
+          "sp24_decompress_bf16" "sp24_decompress_fp16"
+          "sp24_gemm_bf16_128x128" "sp24_gemm_fp16_128x128"
+          "sp24_gemm_bf16_128x64" "sp24_gemm_fp16_128x64"
+          "sp24_gemm_bf16_64x64_gen" "sp24_gemm_fp16_64x64_gen"
+          "sp24_gemm_bf16_128x64_sk" "sp24_gemm_fp16_128x64_sk"
+          "sp24_sk_reduce_bf16" "sp24_sk_reduce_fp16"))
+
+  ;; Shared memory the 128x128 and 128x64 tiles ask for, plus the split-K
+  ;; partial buffer size in f32 elements.
+  (def- sp24-smem-128 () -> any  76800)
+  (def- sp24-smem-64 () -> any  52224)
+  (def- sp24-sk-elems () -> any  4194304)
+
+  ;; Resolves every entry up front so a broken module fails once at warmup
+  ;; instead of halfway through a captured graph.
+  (def- (sp24-resolve-all! rt !e :where (c/MoeDriver rt !e)) ((st rt) (names any)) -> any !e
+    (if (null names)
+      (c/ok-result nil)
+      (let ((r (c/ptx-fn! st 'sparse24 (car names))))
+        (if (c/err-p r)
+          (c/err-result "ERR_CUDA" "missing function in RT_SP24_PTX")
+          (sp24-resolve-all! st (cdr names))))))
+
+  ;; Raises the opt-in shared-memory limit on the tiles that need it, and
+  ;; only where the device actually grants that much.
+  (def- (sp24-set-attrs! rt !e :where (c/MoeDriver rt !e)) ((st rt) (optin any)) -> any !e
+    (let ((big (if (>= optin (sp24-smem-128)) (list 4 5) nil))
+          (mid (if (>= optin (sp24-smem-64)) (list 6 7 10 11) nil)))
+      (or (c/bad-each (lambda (i) (let ((r (c/ptx-fn! st 'sparse24 (at (sp24-entries) i))))
+                  (if (c/err-p r) (c/ok-result nil)
+                    (progn (c/set-fn-attr! st (cdr r) 8 (sp24-smem-128))
+                           (c/ok-result nil))))) big) (c/bad-each (lambda (i) (let ((r (c/ptx-fn! st 'sparse24 (at (sp24-entries) i))))
+                  (if (c/err-p r) (c/ok-result nil)
+                    (progn (c/set-fn-attr! st (cdr r) 8 (sp24-smem-64))
+                           (c/ok-result nil))))) mid) (c/ok-result nil))))
+
+  ;; Warms the module and caches the device facts the planner needs. A
+  ;; failed split-K allocation isn't fatal here; the planner just stops
+  ;; offering split-K, and the plain tiles still cover every shape.
+  (def- (sp24-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((not (and (c/rt-is-cuda st) (c/rt-cuda-loaded st)))
+       (c/err-result "ERR_CUDA" "SP24 ops require an active CUDA session"))
+      ((c/state-get st 'sp24-ctx nil) (c/ok-result (c/state-get st 'sp24-ctx nil)))
+      ((c/rt-capturing st)
+       (c/err-result "ERR_INVALID_ARG"
+                     "SP24 module must be warmed up once before CUDA Graph capture"))
+      ((and (> (at (c/rt-device-props st) 0) 0)
+            (< (at (c/rt-device-props st) 0) 8))
+       (c/err-result "ERR_CUDA" "SP24 hardware mma.sp requires Ampere sm_80+"))
+      (t (let* ((props (c/rt-device-props st))
+                (sms (if (> (at props 2) 0) (at props 2) 108))
+                (optin (if (> (at props 3) 0) (at props 3) 49152))
+                (r (sp24-resolve-all! st (sp24-entries))))
+           (if (c/err-p r)
+             r
+             (progn
+               (sp24-set-attrs! st optin)
+               (let* ((ws (c/ws-acquire! st "sp24-splitk" (* (sp24-sk-elems) 4)))
+                      (cx (list sms optin
+                                (if (c/ok-p ws) (cdr ws) 0)
+                                (if (c/ok-p ws) (sp24-sk-elems) 0))))
+                 (c/state-put! st 'sp24-ctx cx)
+                 (c/ok-result cx))))))))
+
+  ;; Gives the split-K buffer back at session end. The context goes first, so
+  ;; a second shutdown finds nothing to free.
+  (def (sp24-shutdown! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (let ((cx (c/state-get st 'sp24-ctx nil)))
+      (c/state-put! st 'sp24-ctx nil)
+      (if (and cx (> (at cx 3) 0))
+        (progn (c/stream-sync! st)
+               (c/ws-release! st "sp24-splitk" (at cx 2) (* (at cx 3) 4)))
+        nil)
+      t))
+
+  ;; Warms the module ahead of capture when the session can, staying silent
+  ;; otherwise because capture preparation is best effort.
+  (def (sp24-prepare-capture! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (if (and (c/rt-is-cuda st) (c/rt-cuda-loaded st)
+             (not (c/rt-is-mock st)) (not (c/rt-capturing st)))
+      (progn (sp24-ensure! st) t)
+      nil))
+
+  ;; One operand's residency, size and alignment, as the planner's error
+  ;; class: 3 for too small or not a live CUDA tensor, 4 for alignment.
+  (def- sp24-slot-check (s need-bytes) -> any
+    (cond ((or (null s) (not (c/slot-cuda-p s)) (= (c/slot-dev-ptr s) 0)
+               (< (c/slot-nbytes s) need-bytes)) 3)
+          ((not (= (mod (c/slot-dev-ptr s) 16) 0)) 4)
+          (t 0)))
+
+  ;; The first error class among the operands, with size reported before
+  ;; alignment so a tensor that's both wrong gets the more useful message.
+  (def- sp24-checks-err (checks) -> any
+    (cond ((c/any-p (lambda (x) (= x 3)) checks) 3)
+          ((c/any-p (lambda (x) (= x 4)) checks) 4)
+          (t 0)))
+
+  ;; Tells whether the listed outputs stay clear of every other operand.
+  (def- sp24-disjoint-p (slots out-idxs) -> any
+    (c/all-p
+      (lambda (i)
+        (c/all-p (lambda (j)
+                   (or (= i j)
+                       (not (c/overlap-p (at slots i) (at slots j)))))
+                 (c/iota (len slots))))
+      out-idxs))
+
+  ;; Turns a planner error class into the wire error it always carried.
+  (def- sp24-plan-err (cls) -> any
+    (c/err-result
+      "ERR_INVALID_ARG"
+      (at (list "SP24 dtype mismatch"
+                "SP24 invalid dims or size overflow"
+                "SP24 slot too small"
+                "SP24 requires 16B alignment"
+                "SP24 output must not alias inputs"
+                "SP24 grid overflow")
+          (- (if (and (>= cls 1) (<= cls 6)) cls 2) 1))))
+
+  ;; Byte sizes of the compressed values, the warp-layout metadata and the
+  ;; dense weight, which every sparse shape derives from N and K.
+  (def- sp24-sizes (n k) -> any
+    (let ((npad2 (* (/ (+ n 15) 16) 8)))
+      (list (* n (/ k 2) 2) (* npad2 (/ k 16) 4) (* n k 2) npad2)))
+
+  ;; Plans a prune or a decompress. Both walk one thread per metadata word,
+  ;; so they share a grid; they differ in which operand is dense and which
+  ;; operands count as outputs for the aliasing check.
+  (def- (sp24-codec! rt !e :where (c/MoeDriver rt !e)) ((st rt) (op any) (slots any) (n any) (k any)) -> any !e
+    (let ((cxr (sp24-ensure! st)))
+      (cond
+        ((c/err-p cxr) cxr)
+        ((or (< n 1) (> n 16777216) (< k 32) (> k 16777216)
+             (not (= (mod k 32) 0)))
+         (sp24-plan-err 2))
+        (t (sp24-codec-go! st op slots n k)))))
+
+  ;; Validates the codec operands and launches, once the module is warm.
+  (def- (sp24-codec-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (op any) (slots any) (n any) (k any)) -> any !e
+    (let* ((sizes (sp24-sizes n k))
+           (dt0 (if (at slots 0) (c/slot-dtype (at slots 0)) -1))
+           (dti (cond ((= dt0 (c/DT-BF16)) 0) ((= dt0 (c/DT-F16)) 1) (t -1)))
+           (dts (c/map-list (lambda (s) (if s (c/slot-dtype s) -1)) slots))
+           (want-dts (if (= op 0) (list dt0 dt0 (c/DT-U32))
+                       (list dt0 (c/DT-U32) dt0)))
+           (needs (if (= op 0)
+                    (list (at sizes 2) (at sizes 0) (at sizes 1))
+                    (list (at sizes 0) (at sizes 1) (at sizes 2))))
+           (checks (list (sp24-slot-check (at slots 0) (at needs 0))
+                         (sp24-slot-check (at slots 1) (at needs 1))
+                         (sp24-slot-check (at slots 2) (at needs 2))))
+           (gx (/ (+ (* (at sizes 3) (/ k 16)) 255) 256)))
+      (cond
+        ((or (< dti 0) (c/any-p (lambda (s) (null s)) slots)
+             (not (equal dts want-dts)))
+         (sp24-plan-err 1))
+        ((> (sp24-checks-err checks) 0) (sp24-plan-err (sp24-checks-err checks)))
+        ((not (sp24-disjoint-p slots (if (= op 0) (list 1 2) (list 2))))
+         (sp24-plan-err 5))
+        ((or (= gx 0) (> gx 2147483647)) (sp24-plan-err 6))
+        (t (let ((r (c/launch-named!
+                      st 'sparse24 (at (sp24-entries) (+ (* op 2) dti))
+                      gx 1 1 256 0
+                      (list (list 'ptr (c/slot-dev-ptr (at slots 0)))
+                            (list 'ptr (c/slot-dev-ptr (at slots 1)))
+                            (list 'ptr (c/slot-dev-ptr (at slots 2)))
+                            (list 'i32 n) (list 'i32 k)))))
+             (if (c/err-p r)
+               (c/err-result "ERR_CUDA"
+                             (if (= op 0) "SP24_PRUNE_COMPRESS launch failed"
+                               "SP24_DECOMPRESS launch failed"))
+               (c/ok-result "")))))))
+
+  ;; Picks the split-K factor, or 0 when the shape doesn't want one. Skinny
+  ;; outputs leave most SMs idle with plain tiles, so the planner splits K
+  ;; until about three blocks per SM are in flight, capped by K itself, by
+  ;; the partial buffer and by sixteen.
+  (def- sp24-split-k (cx m n k) -> any
+    (let ((sms (at cx 0)) (optin (at cx 1)) (skel (at cx 3)) (oel (* m n)))
+      (if (not (and (<= m 128) (= (mod n 128) 0) (= (mod k 64) 0) (>= k 1024)
+                    (> (at cx 2) 0) (>= optin (sp24-smem-64)) (> skel 0)
+                    (> sms 0) (> oel 0)))
+        0
+        (let* ((blocks (* (/ n 128) (/ (+ m 63) 64)))
+               (cap0 (if (< (/ k 256) (/ skel oel)) (/ k 256) (/ skel oel)))
+               (cap (if (> cap0 16) 16 cap0))
+               (want (/ (+ (* sms 3) (- blocks 1)) blocks))
+               (sk (if (> want cap) cap want)))
+          (if (>= sk 2) sk 0)))))
+
+  ;; Plans and launches the sparse product: split-K for skinny outputs, the
+  ;; big tiles when M, N, K and shared memory all line up, and the general
+  ;; 64x64 tile for everything else.
+  (def- (sp24-gemm! rt !e :where (c/MoeDriver rt !e)) ((st rt) (edt any) (slots any) (m any) (n any) (k any)) -> any !e
+    (let ((cxr (sp24-ensure! st)))
+      (cond
+        ((c/err-p cxr) cxr)
+        ((or (< n 1) (> n 16777216) (< k 32) (> k 16777216)
+             (not (= (mod k 32) 0)) (< m 1) (> m 16777216))
+         (sp24-plan-err 2))
+        (t (sp24-gemm-go! st (cdr cxr) edt slots m n k)))))
+
+  ;; Validates the product operands, then hands off to tile selection.
+  (def- (sp24-gemm-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (cx any) (edt any) (slots any) (m any) (n any) (k any)) -> any !e
+    (let* ((sizes (sp24-sizes n k))
+           (dts (c/map-list (lambda (s) (if s (c/slot-dtype s) -1)) slots))
+           (checks (list (sp24-slot-check (at slots 0) (* m k 2))
+                         (sp24-slot-check (at slots 1) (at sizes 0))
+                         (sp24-slot-check (at slots 2) (at sizes 1))
+                         (sp24-slot-check (at slots 3) (* m n 2)))))
+      (cond
+        ((or (c/any-p (lambda (s) (null s)) slots)
+             (not (equal dts (list edt edt (c/DT-U32) edt))))
+         (sp24-plan-err 1))
+        ((> (sp24-checks-err checks) 0) (sp24-plan-err (sp24-checks-err checks)))
+        ((not (sp24-disjoint-p slots (list 3))) (sp24-plan-err 5))
+        (t (sp24-gemm-launch! st cx (if (= edt (c/DT-F16)) 1 0) slots m n k)))))
+
+  ;; Launches the chosen tile, with a reduce pass after split-K partials.
+  (def- (sp24-gemm-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (cx any) (dti any) (slots any) (m any) (n any) (k any)) -> any !e
+    (let* ((ptrs (c/map-list c/slot-dev-ptr slots))
+           (sk (sp24-split-k cx m n k))
+           (optin (at cx 1)))
+      (if (> sk 0)
+        (let* ((oel (* m n))
+               (fgx0 (/ (+ (/ (+ oel 3) 4) 255) 256))
+               (r (c/launch-named!
+                    st 'sparse24 (at (sp24-entries) (+ 10 dti))
+                    (/ n 128) (/ (+ m 63) 64) sk 128 (sp24-smem-64)
+                    (list (list 'ptr (at ptrs 0)) (list 'ptr (at ptrs 1))
+                          (list 'ptr (at ptrs 2)) (list 'ptr (at cx 2))
+                          (list 'i32 m) (list 'i32 n) (list 'i32 k)))))
+          (if (c/err-p r)
+            (c/err-result "ERR_CUDA" "SP24_GEMM split-K launch failed")
+            (let ((r2 (c/launch-named!
+                        st 'sparse24 (at (sp24-entries) (+ 12 dti))
+                        (if (= fgx0 0) 1 fgx0) 1 1 256 0
+                        (list (list 'ptr (at cx 2)) (list 'ptr (at ptrs 3))
+                              (list 'i32 oel) (list 'i32 sk)))))
+              (if (c/err-p r2)
+                (c/err-result "ERR_CUDA" "SP24_GEMM split-K reduce failed")
+                (c/ok-result "")))))
+        (let* ((tile (cond
+                       ((and (= (mod k 64) 0) (= (mod n 128) 0)
+                             (= (mod m 128) 0) (>= m 1536)
+                             (>= optin (sp24-smem-128)))
+                        (list (+ 4 dti) (/ n 128) (/ m 128) (sp24-smem-128)))
+                       ((and (= (mod k 64) 0) (= (mod n 128) 0)
+                             (= (mod m 64) 0) (>= m 256)
+                             (>= optin (sp24-smem-64)))
+                        (list (+ 6 dti) (/ n 128) (/ m 64) (sp24-smem-64)))
+                       (t (list (+ 8 dti) (/ (+ n 63) 64) (/ (+ m 63) 64)
+                                38400)))))
+          (if (or (= (at tile 2) 0) (> (at tile 2) 65535)
+                  (= (at tile 1) 0) (> (at tile 1) 2147483647))
+            (sp24-plan-err 6)
+            (let ((r (c/launch-named!
+                       st 'sparse24 (at (sp24-entries) (at tile 0))
+                       (at tile 1) (at tile 2) 1 128 (at tile 3)
+                       (list (list 'ptr (at ptrs 0)) (list 'ptr (at ptrs 1))
+                             (list 'ptr (at ptrs 2)) (list 'ptr (at ptrs 3))
+                             (list 'i32 m) (list 'i32 n) (list 'i32 k)))))
+              (if (c/err-p r)
+                (c/err-result "ERR_CUDA" "SP24_GEMM launch failed")
+                (c/ok-result ""))))))))
+
+  ;; Routes the sparse verbs. Any other verb stays unhandled, so that later
+  ;; dispatchers get their chance.
+  (def (sp24-dispatch rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (cond
+      ((not (member verb (sp24-verb-names))) nil)
+      ((or (equal verb "SP24_PRUNE_COMPRESS") (equal verb "SP24_DECOMPRESS"))
+       (let ((dims (c/ints-at args 3 2)))
+         (if (or (not (= (len args) 5)) (null dims))
+           (c/err-result "ERR_PARSE" "SP24 codec op expects 3 slots and N K")
+           (sp24-codec! st (if (equal verb "SP24_PRUNE_COMPRESS") 0 1)
+                        (list (c/tensor-at st args 0) (c/tensor-at st args 1)
+                              (c/tensor-at st args 2))
+                        (at dims 0) (at dims 1)))))
+      ((or (equal verb "SP24_GEMM_BF16") (equal verb "SP24_GEMM_FP16"))
+       (let ((dims (c/ints-at args 4 3)))
+         (if (or (not (= (len args) 7)) (null dims))
+           (c/err-result "ERR_PARSE"
+                         "SP24_GEMM_{BF16,FP16} expects x w_comp w_meta y M N K")
+           (let ((cap (c/capture-slots!
+                        st (c/map-list
+                             (lambda (i) (let ((h (c/arg-u64 args i)))
+                                           (if (null h) 0 h)))
+                             (list 0 1 2 3)))))
+             (if (c/err-p cap)
+               cap
+               (sp24-gemm! st (if (equal verb "SP24_GEMM_FP16")
+                                (c/DT-F16) (c/DT-BF16))
+                           (list (c/tensor-at st args 0) (c/tensor-at st args 1)
+                                 (c/tensor-at st args 2) (c/tensor-at st args 3))
+                           (at dims 0) (at dims 1) (at dims 2)))))))
+      (t nil)))
+
+  ;; ------------------------------------------------------------------
+  ;; Zero-repack tensor-core W4A16 grouped experts (DSTC_*)
+  ;;
+  ;; The kernels read the existing four-bit expert stacks in place, so the
+  ;; only real choice here is the token pass shape: eight tokens per pass
+  ;; for batched decode, thirty-two once experts hold eight pairs each on
+  ;; average, a split-K variant when routing is too sparse even for that,
+  ;; and a general down kernel when the intermediate width won't stage.
+  ;; DSTC_COUNT reports how often each shape ran, which is how the engines
+  ;; prove their dispatch did what they expected.
+
+  ;; The five tensor-core verbs.
+  (def dstc-verb-names () -> any
+    (list "DSTC_PREPARE" "DSTC_MOE_GU" "DSTC_MOE_DN" "DSTC_ROUTE"
+          "DSTC_COUNT"))
+
+  ;; Entries in module order; launch errors name the index, so the order
+  ;; is part of the behavior and not just a loading convenience.
+  (def- dstc-entries () -> any
+    (list "ds_moe_w4_tc_group" "ds_moe_w4_tc_gu_n8" "ds_moe_w4_tc_gu_n8_sk2"
+          "ds_moe_w4_tc_gu_n32" "ds_moe_w4_tc_dn_n8" "ds_moe_w4_tc_dn_n32"
+          "ds_moe_w4_tc_dn_any" "ds_moe_w4_tc_reduce" "ds_moe_w4_tc_route"))
+
+  ;; Loads the module once per session, and never during capture.
+  (def- (dstc-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((c/state-get st 'dstc-loaded nil) (c/ok-result nil))
+      ((c/rt-capturing st)
+       (c/err-result "ERR_CAPTURE" "run DSTC_PREPARE before CUDA Graph capture"))
+      (t (let ((r (dstc-resolve-all! st (dstc-entries))))
+           (if (c/err-p r)
+             (c/err-result "ERR_CUDA" "tensor-core W4 MoE module load failed")
+             (progn
+               (or (c/bad-each (lambda (i) (let ((f (c/ptx-fn! st 'moe-w4-tc (at (dstc-entries) i))))
+                         (if (c/ok-p f) (c/set-fn-attr! st (cdr f) 9 100) nil)
+                         (c/ok-result nil))) (list 2 5)) (c/ok-result nil))
+               (c/state-put! st 'dstc-loaded t)
+               (c/ok-result nil)))))))
+
+  ;; Resolves each entry so load failures surface at prepare time.
+  (def- (dstc-resolve-all! rt !e :where (c/MoeDriver rt !e)) ((st rt) (names any)) -> any !e
+    (if (null names)
+      (c/ok-result nil)
+      (let ((r (c/ptx-fn! st 'moe-w4-tc (car names))))
+        (if (c/err-p r) r (dstc-resolve-all! st (cdr names))))))
+
+  ;; Launches one entry by index, keeping the indexed error message. The
+  ;; driver status isn't part of the frozen interface, so the message ends
+  ;; at the kernel index rather than inventing a code.
+  (def- (dstc-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (gz any) (bx any) (specs any)) -> any !e
+    (let ((r (c/launch-named! st 'moe-w4-tc (at (dstc-entries) fn)
+                              gx gy gz bx 0 specs)))
+      (if (c/err-p r)
+        (c/err-result "ERR_CUDA"
+                      (cat "tensor-core W4 MoE kernel " (str fn)
+                           " launch failed"))
+        (c/ok-result ""))))
+
+  ;; Adds one to a launch counter bucket.
+  (def- (dstc-count! rt !e :where (c/MoeDriver rt !e)) ((st rt) (bucket any)) -> any !e
+    (let ((counts (c/state-get st 'dstc-counts (list 0 0 0 0))))
+      (c/state-put! st 'dstc-counts
+                    (c/list-set counts bucket (+ (at counts bucket) 1)))))
+
+  ;; Parses dimensions against per-field ranges, all or nothing.
+  (def- dstc-ints (args start ranges) -> any
+    (let ((vs (c/ints-at args start (len ranges))))
+      (if (and vs
+               (c/all-p (lambda (i)
+                          (c/in-range-p (at vs i) (at (at ranges i) 0)
+                                        (at (at ranges i) 1)))
+                        (c/iota (len ranges))))
+        vs
+        nil)))
+
+  ;; Slot fit with the alignment these kernels need. A dtype of -1 accepts
+  ;; either integer word type, which is how offsets and pairs arrive.
+  (def- dstc-fits-p (s dt need) -> any
+    (and s
+         (if (< dt 0)
+           (or (= (c/slot-dtype s) (c/DT-I32)) (= (c/slot-dtype s) (c/DT-U32)))
+           (= (c/slot-dtype s) dt))
+         (>= (c/slot-numel s) need)
+         (= (mod (c/slot-dev-ptr s) 16) 0)))
+
+  ;; Outputs must clear the inputs before them and each other.
+  (def- dstc-disjoint-p (slots n-in first-out n-out) -> any
+    (c/all-p
+      (lambda (i)
+        (let ((oi (+ first-out i)))
+          (and (c/all-p (lambda (j)
+                          (not (c/overlap-p (at slots oi) (at slots j))))
+                        (c/iota n-in))
+               (c/all-p (lambda (j)
+                          (or (<= j i)
+                              (not (c/overlap-p (at slots oi)
+                                                (at slots (+ first-out j))))))
+                        (c/iota n-out)))))
+      (c/iota n-out)))
+
+  ;; Validates the packed expert stack, its scales and the routing metadata
+  ;; both projections share. Rows and columns swap meaning between gate-up
+  ;; and down, and the metadata sits one slot later for down.
+  (def- dstc-stack-ok-p (slots tot rows cols e o-idx) -> any
+    (and (= (mod rows 16) 0) (= (mod cols 128) 0) (<= tot 2147483647)
+         (dstc-fits-p (at slots 1) (c/DT-U32) (* e rows (/ cols 8)))
+         (dstc-fits-p (at slots 2) (c/DT-F32) (* e rows (/ cols 128)))
+         (dstc-fits-p (at slots 3) (c/DT-I32) tot)
+         (dstc-fits-p (at slots o-idx) -1 (+ e 1))
+         (dstc-fits-p (at slots (+ o-idx 1)) -1 tot)))
+
+  ;; Pointer specs for a run of slots, in slot order.
+  (def- dstc-ptrs (slots idxs) -> any
+    (c/map-list (lambda (i) (list 'ptr (c/slot-dev-ptr (at slots i)))) idxs))
+
+  ;; Unsigned word specs for dimensions and counts.
+  (def- dstc-u32s (vs) -> any  (c/map-list (lambda (v) (list 'u32 v)) vs))
+
+  ;; Gate-up plus SiLU: group the routed pairs by expert, then run the pass
+  ;; shape the average occupancy calls for. Hot experts get up to eight
+  ;; parallel pass phases instead of serial passes in one block.
+  (def- (dstc-gu! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((e1 "DSTC_MOE_GU expects x packed_gu scales_gu ids offs pairs inter T(<=65535) I(%64) D(%128) E(<=512) K(<=16)")
+           (slots (c/slots-at st args 0 7))
+           (v (dstc-ints args 7 (list (list 1 65535) (list 64 65536)
+                                      (list 128 65536) (list 1 512)
+                                      (list 1 16)))))
+      (if (or (null slots) (null v)
+              (not (= (mod (at v 1) 64) 0)) (not (= (mod (at v 2) 128) 0)))
+        (c/err-result "ERR_INVALID_ARG" e1)
+        (let* ((tt (at v 0)) (ii (at v 1)) (dd (at v 2)) (ee (at v 3))
+               (kk (at v 4)) (tot (* tt kk)))
+          (cond
+            ((not (and (dstc-stack-ok-p slots tot (* 2 ii) dd ee 4)
+                       (dstc-fits-p (at slots 0) (c/DT-BF16) (* tt dd))
+                       (dstc-fits-p (at slots 6) (c/DT-BF16) (* tot ii))))
+             (c/err-result "ERR_INVALID_ARG"
+                           "DSTC_MOE_GU: slot dtype / size / 16-byte alignment mismatch"))
+            ((not (dstc-disjoint-p slots 4 4 3))
+             (c/err-result "ERR_INVALID_ARG"
+                           "DSTC_MOE_GU: offs / pairs / inter must be distinct and must not alias an input"))
+            (t (dstc-gu-launch! st args slots v tot)))))))
+
+  ;; Launches grouping and the chosen gate-up shape, then counts it.
+  (def- (dstc-gu-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any) (slots any) (v any) (tot any)) -> any !e
+    (let ((ready (dstc-ready! st args 7)))
+      (if (c/err-p ready)
+        ready
+        (let* ((tt (at v 0)) (ii (at v 1)) (dd (at v 2)) (ee (at v 3))
+               (kk (at v 4))
+               (n32 (>= tot (* ee 8)))
+               (pass (if n32 32 8))
+               (gz0 (/ (+ tt (- pass 1)) pass))
+               (gz (if (> gz0 8) 8 gz0))
+               (sk2 (and (not n32) (= (mod dd 512) 0) (>= dd 2048) (< tot ee)))
+               (fn (cond (n32 3) (sk2 2) (t 1)))
+               (r (dstc-launch! st 0 1 1 1 256
+                                (append (dstc-ptrs slots (list 3 4 5))
+                                        (dstc-u32s (list tot ee))))))
+          (if (c/err-p r)
+            r
+            (let ((r2 (dstc-launch!
+                        st fn (if sk2 (/ ii 32) (/ ii 64)) ee gz 128
+                        (append (dstc-ptrs slots (list 0 1 2 4 5 6))
+                                (dstc-u32s (list tt ii dd ee kk 0 4294967295))))))
+              (if (c/ok-p r2)
+                (progn (dstc-count! st (cond (n32 1) (sk2 3) (t 0))) r2)
+                r2)))))))
+
+  ;; Module plus capture pinning, the pair every launch verb needs first.
+  (def- (dstc-ready! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any) (n any)) -> any !e
+    (let ((r (dstc-ensure! st)))
+      (if (c/err-p r)
+        r
+        (c/capture-slots!
+          st (c/map-list (lambda (i) (let ((h (c/arg-u64 args i)))
+                                       (if (null h) 0 h)))
+                         (c/iota n))))))
+
+  ;; Down projection and the top-k sum. An intermediate width past 512 can't
+  ;; stage its rows once, so it takes the general K-loop kernel instead.
+  (def- (dstc-dn! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((e1 "DSTC_MOE_DN expects inter packed_dn scales_dn ids wts offs pairs dtmp out T(<=65535) D(%128) I(%128) E(<=512) K(<=16)")
+           (slots (c/slots-at st args 0 9))
+           (v (dstc-ints args 9 (list (list 1 65535) (list 128 65536)
+                                      (list 128 65536) (list 1 512)
+                                      (list 1 16)))))
+      (if (or (null slots) (null v)
+              (not (= (mod (at v 1) 128) 0)) (not (= (mod (at v 2) 128) 0)))
+        (c/err-result "ERR_INVALID_ARG" e1)
+        (let* ((tt (at v 0)) (dd (at v 1)) (ii (at v 2)) (ee (at v 3))
+               (kk (at v 4)) (tot (* tt kk)))
+          (cond
+            ((not (and (dstc-stack-ok-p slots tot dd ii ee 5)
+                       (dstc-fits-p (at slots 0) (c/DT-BF16) (* tot ii))
+                       (dstc-fits-p (at slots 4) (c/DT-F32) tot)
+                       (dstc-fits-p (at slots 7) (c/DT-F32) (* tot dd))
+                       (dstc-fits-p (at slots 8) (c/DT-BF16) (* tt dd))))
+             (c/err-result "ERR_INVALID_ARG"
+                           "DSTC_MOE_DN: slot dtype / size / 16-byte alignment mismatch"))
+            ((not (dstc-disjoint-p slots 7 7 2))
+             (c/err-result "ERR_INVALID_ARG"
+                           "DSTC_MOE_DN: dtmp / out must be distinct and must not alias an input"))
+            (t (dstc-dn-launch! st args slots v tot)))))))
+
+  ;; Launches the down shape and the reduce, counting only full success.
+  (def- (dstc-dn-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any) (slots any) (v any) (tot any)) -> any !e
+    (let ((ready (dstc-ready! st args 9)))
+      (if (c/err-p ready)
+        ready
+        (let* ((tt (at v 0)) (dd (at v 1)) (ii (at v 2)) (ee (at v 3))
+               (kk (at v 4)) (n32 (>= tot (* ee 8)))
+               (shape (if (> ii 512)
+                        (list 6 (/ dd 128) 1 2)
+                        (let* ((rows (if n32 256 512))
+                               (pass (if n32 32 8))
+                               (gz0 (/ (+ tt (- pass 1)) pass)))
+                          (list (if n32 5 4) (/ (+ dd (- rows 1)) rows)
+                                (if (> gz0 8) 8 gz0) (if n32 1 0)))))
+               (r (dstc-launch!
+                    st (at shape 0) (at shape 1) ee (at shape 2) 128
+                    (append (dstc-ptrs slots (list 0 1 2 4 5 6 7))
+                            (dstc-u32s (list tt dd ii ee kk 0 4294967295))))))
+          (if (c/err-p r)
+            r
+            (let ((r2 (dstc-launch!
+                        st 7 (/ (+ (/ dd 4) 255) 256) tt 1 256
+                        (append (dstc-ptrs slots (list 7 3 8))
+                                (dstc-u32s (list tt dd ee kk))))))
+              (if (c/ok-p r2) (progn (dstc-count! st (at shape 3)) r2) r2)))))))
+
+  ;; Grouped top-k routing with a block argmax. The scale must be finite and
+  ;; in (0, 1e6], and the group geometry has to divide the experts evenly.
+  (def- (dstc-route! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((e1 "DSTC_ROUTE expects logits bias ids wts T E(<=512) ngroup(|E, E/ngroup>=2) topk_group(<=ngroup) K(<=16, <=topk_group*E/ngroup) norm(0|1) rscale>0")
+           (slots (c/slots-at st args 0 4))
+           (d (dstc-ints args 4 (list (list 1 16777216) (list 2 512)
+                                      (list 1 64) (list 1 64) (list 1 16)
+                                      (list 0 1))))
+           (rs (c/arg-f64 args 10)))
+      (cond
+        ((or (null slots) (null d) (null rs))
+         (c/err-result "ERR_INVALID_ARG" e1))
+        ((or (> (at d 3) (at d 2)) (not (f64> rs 0.0))
+             (f64> rs 1000000.0)
+             (not (= (mod (at d 1) (at d 2)) 0))
+             (< (/ (at d 1) (at d 2)) 2)
+             (> (at d 4) (* (at d 3) (/ (at d 1) (at d 2)))))
+         (c/err-result "ERR_INVALID_ARG" e1))
+        ((not (and (dstc-fits-p (at slots 0) (c/DT-F32) (* (at d 0) (at d 1)))
+                   (dstc-fits-p (at slots 1) (c/DT-F32) (at d 1))
+                   (dstc-fits-p (at slots 2) (c/DT-I32) (* (at d 0) (at d 4)))
+                   (dstc-fits-p (at slots 3) (c/DT-F32) (* (at d 0) (at d 4)))))
+         (c/err-result "ERR_INVALID_ARG"
+                       "DSTC_ROUTE: f32 logits[T*E] bias[E], i32 ids / f32 wts [T*K] required"))
+        ((not (dstc-disjoint-p slots 2 2 2))
+         (c/err-result "ERR_INVALID_ARG"
+                       "DSTC_ROUTE: ids / wts must be distinct and must not alias an input"))
+        (t (let ((ready (dstc-ready! st args 4)))
+             (if (c/err-p ready)
+               ready
+               (dstc-launch! st 8 (at d 0) 1 1 512
+                             (append (dstc-ptrs slots (list 0 1 2 3))
+                                     (dstc-u32s (list (at d 1) (at d 2)
+                                                      (at d 3) (at d 4)
+                                                      (at d 5)))
+                                     (list (list 'f32 rs))))))))))
+
+  ;; Routes the tensor-core verbs. The device guard runs before argument
+  ;; counts, exactly as it did before, so a CPU session hears one message.
+  (def (dstc-dispatch rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (cond
+      ((not (member verb (dstc-verb-names))) nil)
+      ((not (c/st-cuda-ok-p st))
+       (c/err-result "ERR_UNSUPPORTED" (cat verb " requires a CUDA device")))
+      ((or (equal verb "DSTC_PREPARE") (equal verb "DSTC_COUNT"))
+       (cond ((not (= (len args) 0))
+              (c/err-result "ERR_PARSE" (cat verb " takes no arguments")))
+             ((equal verb "DSTC_PREPARE")
+              (let ((r (dstc-ensure! st)))
+                (if (c/err-p r) r (c/ok-result ""))))
+             (t (c/ok-result
+                  (c/join-ints (c/state-get st 'dstc-counts
+                                            (list 0 0 0 0)))))))
+      ((equal verb "DSTC_MOE_GU") (or (dstc-arity verb args 12) (dstc-gu! st args)))
+      ((equal verb "DSTC_MOE_DN") (or (dstc-arity verb args 14) (dstc-dn! st args)))
+      (t (or (dstc-arity verb args 11) (dstc-route! st args)))))
+
+  ;; The dispatcher's message for a wrong argument count, or nil.
+  (def- dstc-arity (verb args n) -> any
+    (if (= (len args) n)
+      nil
+      (c/err-result "ERR_PARSE"
+                    (cat verb " expects " (str n) " arguments, got "
+                         (str (len args))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Qwen3 dense and MoE serving (Q3_*)
+  ;;
+  ;; Serving shapes swing from one decode token to a full prefill chunk, and
+  ;; the expert kernels come in direct, grouped, tensor-core and wide
+  ;; flavors for exactly that reason. This section makes the choice the
+  ;; same way it always did: grouped only when the caller supplied grouping
+  ;; buffers and there are more than two tokens, tensor-core tiles by token
+  ;; count, and the wide kernels when occupancy (or Q3_MOE_WIDE) asks for
+  ;; them. The loader quantizes a stored expert layer to four bits on the
+  ;; device, slice by slice if the caller wants only part of it.
+
+  ;; The twelve serving verbs, in dispatcher order.
+  (def q3-verb-names () -> any
+    (list "Q3_PREPARE" "Q3_QKNORM_ROPE_KV_WRITE_BF16" "Q3_QKNORM_QKV_BF16"
+          "Q3_MOE_ROUTE_TOPK" "Q3_MOE_GROUP" "Q3_MOE_W4_GATE_UP_SILU"
+          "Q3_MOE_W4_DOWN_ACC" "Q3_LOAD_MOE_LAYER_W4"
+          "Q3_MOE_ROUTER_GEMV_BF16" "Q3_MOE_WIDE"
+          "Q3_MOE_BF16_GATE_UP_SILU" "Q3_MOE_BF16_DOWN_ACC"))
+
+  ;; Fast transformer dispatch modes. These were the whole content of the
+  ;; bf16 GEMV header: an enum the fast engine picks kernels by, with no
+  ;; verbs of its own.
+  (def q3-xf-fast-gemv-vec () -> any  0)
+  (def q3-xf-fast-gemv-scalar () -> any  1)
+  (def q3-xf-fast-gemv-mma () -> any  2)
+  (def q3-xf-fast-norm-f32 () -> any  3)
+  (def q3-xf-fast-norm-bf16 () -> any  4)
+  (def q3-xf-fast-swiglu () -> any  5)
+  (def q3-xf-fast-gemv-mma-vec () -> any  6)
+
+  ;; Entries in module order, since launch errors name the index.
+  (def- q3-entries () -> any
+    (list "q3_qknorm_rope_kv_write_bf16" "q3_qknorm_qkv_bf16"
+          "q3_moe_route_topk_f32" "q3_moe_route_topk_bf16"
+          "q3_moe_group_tokens" "q3_moe_w4_gate_up_silu_direct"
+          "q3_moe_w4_down_acc_direct" "q3_moe_w4_gate_up_silu_tc"
+          "q3_moe_w4_down_tc" "q3_moe_reduce_topk_bf16"
+          "q3_moe_router_gemv_bf16" "q3_moe_w4_gate_up_silu_tc16"
+          "q3_moe_w4_down_tc16" "q3_moe_w4_gate_up_silu_tc32"
+          "q3_moe_w4_down_tc32" "q3_moe_w4_gate_up_silu_tcw"
+          "q3_moe_w4_down_tcw" "q3_moe_reduce_topk_ids_bf16"))
+
+  ;; Shared memory the wide kernels stage, and the entries that want the
+  ;; full shared-memory carveout.
+  (def- q3-wide-smem () -> any  (* 3 64 136 2))
+
+  ;; Resolves a module's entries, returning the first failure.
+  (def (q3-resolve-all! rt !e :where (c/MoeDriver rt !e)) ((st rt) (key any) (names any)) -> any !e
+    (if (null names)
+      (c/ok-result nil)
+      (let ((r (c/ptx-fn! st key (car names))))
+        (if (c/err-p r) r (q3-resolve-all! st key (cdr names))))))
+
+  ;; Loads the serving module and records whether the device granted the
+  ;; wide kernels their shared memory, because the routing policy needs to
+  ;; know before it ever picks them.
+  (def- (q3-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((c/state-get st 'q3-loaded nil) (c/ok-result nil))
+      ((not (c/sm80-plus-p st))
+       (c/err-result "ERR_UNSUPPORTED"
+                     "Q3 kernels require an sm_80+ NVIDIA CUDA device"))
+      ((c/rt-capturing st)
+       (c/err-result "ERR_INVALID_ARG"
+                     "Q3_PREPARE must be called before CUDA Graph capture"))
+      ((c/err-p (q3-resolve-all! st 'qwen3-moe (q3-entries)))
+       (c/err-result "ERR_CUDA" "loading Q3 PTX module failed"))
+      (t (progn
+           (or (c/bad-each (lambda (i) (let ((f (c/ptx-fn! st 'qwen3-moe (at (q3-entries) i))))
+                     (if (c/ok-p f) (c/set-fn-attr! st (cdr f) 9 100) nil)
+                     (c/ok-result nil))) (list 7 8 11 12 13 14 15 16)) (c/ok-result nil))
+           (c/state-put!
+             st 'q3-wide-ok
+             (and (q3-wide-attr! st 15) (q3-wide-attr! st 16)))
+           (c/state-put! st 'q3-loaded t)
+           (c/ok-result nil)))))
+
+  ;; Asks for one wide kernel's shared memory, reporting whether it stuck.
+  (def- (q3-wide-attr! rt !e :where (c/MoeDriver rt !e)) ((st rt) (i any)) -> any !e
+    (let ((f (c/ptx-fn! st 'qwen3-moe (at (q3-entries) i))))
+      (and (c/ok-p f)
+           (c/ok-p (c/set-fn-attr! st (cdr f) 8 (q3-wide-smem))))))
+
+  ;; The bf16 active-expert module, loaded on its own schedule.
+  (def- (q3-bf16-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((c/state-get st 'q3-bf16-loaded nil) (c/ok-result nil))
+      ((not (c/sm80-plus-p st))
+       (c/err-result "ERR_UNSUPPORTED"
+                     "Q3 BF16 MoE kernels require an sm_80+ NVIDIA CUDA device"))
+      ((c/rt-capturing st)
+       (c/err-result "ERR_INVALID_ARG"
+                     "Q3_PREPARE must be called before CUDA Graph capture"))
+      ((c/err-p (q3-resolve-all! st 'q3-bf16
+                                 (list "q3_moe_bf16_gate_up_silu"
+                                       "q3_moe_bf16_down_acc")))
+       (c/err-result "ERR_CUDA" "loading Q3 BF16 MoE PTX module failed"))
+      (t (progn (c/state-put! st 'q3-bf16-loaded t) (c/ok-result nil)))))
+
+  ;; The dense engine, which another subsystem owns and only Q3_PREPARE warms.
+  ;; Its entries resolve through the same context, so nothing here knows how
+  ;; they're emitted.
+  (def- (q3-l3-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((c/state-get st 'q3-l3-loaded nil) (c/ok-result nil))
+      ((c/rt-capturing st)
+       (c/err-result "ERR_CAPTURE" "run L3_PREPARE before CUDA Graph capture"))
+      ((c/err-p (q3-resolve-all!
+                  st 'llama3
+                  (list "l3_w4_gemv_m1" "l3_w4_gemm_m16" "l3_w4_gemm_m32"
+                        "l3_w4_gemm_m64" "l3_w4_gemm_m64_fast"
+                        "l3_w4_gemm_sk_m64_fast" "l3_w4_dequant" "l3_step_prep"
+                        "l3_randn" "l3_add_rmsnorm_bf16"
+                        "l3_rope_kv_write_bf16" "l3_rope_kv_write_int8"
+                        "l3_rope_kv_write_fp8" "l3_swiglu_fused_bf16")))
+       (c/err-result "ERR_CUDA" "cuModuleLoadDataEx(llama3) failed"))
+      (t (progn (c/state-put! st 'q3-l3-loaded t) (c/ok-result nil)))))
+
+  ;; The four-bit packer, which the layer loader needs as well.
+  (def- (q3-w4t-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((c/state-get st 'q3-w4t-loaded nil) (c/ok-result nil))
+      ((c/rt-capturing st)
+       (c/err-result "ERR_CUDA" "W4T kernels could not be loaded before capture"))
+      ((c/err-p (q3-resolve-all!
+                  st 'w4t
+                  (list "w4t_pack" "w4t_gemv_f16" "w4t_gemv_bf16"
+                        "w4t_gemv_general" "w4t_mmv_f16" "w4t_mmv_bf16")))
+       (c/err-result "ERR_CUDA" "cuModuleLoadDataEx(W4T) failed"))
+      (t (progn (c/state-put! st 'q3-w4t-loaded t) (c/ok-result nil)))))
+
+  ;; One launch by entry index, keeping the indexed error message. The
+  ;; driver status isn't in the frozen interface, so it isn't invented.
+  (def- (q3-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (bx any) (smem any) (specs any)) -> any !e
+    (let ((r (c/launch-named! st 'qwen3-moe (at (q3-entries) fn)
+                              gx gy 1 bx smem specs)))
+      (if (c/err-p r)
+        (c/err-result "ERR_CUDA" (cat "Q3 kernel " (str fn) " launch failed"))
+        (c/ok-result ""))))
+
+  ;; Wide-kernel policy: never for tiny batches or when the device refused
+  ;; the shared memory, always when forced on, and in auto mode only once
+  ;; experts average thirty-two pairs each.
+  (def- (q3-use-wide-p rt !e :where (c/MoeDriver rt !e)) ((st rt) (tt any) (kk any) (ee any)) -> any !e
+    (let ((mode (c/state-get st 'q3-wide-mode 0)))
+      (and (> tt 32) (not (= mode 2)) (c/state-get st 'q3-wide-ok nil)
+           (or (= mode 1) (>= (* tt kk) (* ee 32))))))
+
+  ;; Resolves slots where some positions may be null. The result keeps a
+  ;; nil in each absent spot, or is nil outright when anything's bad.
+  (def- (q3-slots rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any) (n any) (optional any)) -> any !e
+    (let ((rs (c/map-list
+                (lambda (i)
+                  (if (c/any-p (lambda (j) (= j i)) optional)
+                    (c/optional-slot-at st args i)
+                    (let ((s (c/slot-at st args i)))
+                      (cons (not (null s)) s))))
+                (c/iota n))))
+      (if (c/all-p (lambda (r) (car r)) rs)
+        (c/map-list (lambda (r) (cdr r)) rs)
+        nil)))
+
+  ;; Slot fit without alignment, since these kernels load unaligned-safe.
+  ;; A dtype of -2 accepts either integer word type.
+  (def- q3-fits-p (s dt need) -> any
+    (and s
+         (if (= dt -2)
+           (or (= (c/slot-dtype s) (c/DT-I32)) (= (c/slot-dtype s) (c/DT-U32)))
+           (= (c/slot-dtype s) dt))
+         (>= (c/slot-numel s) need)))
+
+  ;; Tells whether one operand overlaps any other in a range of slots.
+  (def- q3-overlaps-p (slots i lo hi) -> any
+    (c/any-p (lambda (j)
+               (and (not (= j i)) (c/overlap-p (at slots i) (at slots j))))
+             (c/drop-n (c/iota hi) lo)))
+
+  ;; Pointer specs where an absent optional slot becomes a null pointer.
+  (def- q3-ptrs (slots idxs) -> any
+    (c/map-list (lambda (i)
+                  (list 'ptr (if (at slots i) (c/slot-dev-ptr (at slots i)) 0)))
+                idxs))
+
+  ;; Unsigned dimension specs.
+  (def- q3-u32s (vs) -> any  (c/map-list (lambda (v) (list 'u32 v)) vs))
+
+  ;; Packed four-bit words for a matrix, rows rounded to a sixteen tile.
+  (def- q3-w4t-words (rows cols) -> any  (* (* (/ (+ rows 15) 16) 16) (/ cols 8)))
+
+  ;; QK norm, rotary embedding and the paged KV write in one pass. The cache
+  ;; tensors must agree on size and hold whole blocks, which is also where
+  ;; the slot count the kernel bounds-checks against comes from.
+  (def- (q3-qknorm-kv! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((bad "Q3_QKNORM_ROPE_KV_WRITE_BF16 expects qkv qnw|0 knw|0 cos sin slots q_out kc vc B Hq Hkv D bs eps")
+           (slots (q3-slots st args 9 (list 1 2)))
+           (p (c/ints-at args 9 5))
+           (eps (c/arg-f64 args 14)))
+      (if (or (null slots) (null p) (null eps) (f64< eps 0.0))
+        (c/err-result "ERR_INVALID_ARG" bad)
+        (let* ((bb (at p 0)) (hq (at p 1)) (hkv (at p 2)) (dd (at p 3))
+               (bs (at p 4)) (nh (+ hq (* 2 hkv))) (blk (* hkv bs dd))
+               (err (c/err-result
+                      "ERR_INVALID_ARG"
+                      "Q3_QKNORM_ROPE_KV_WRITE_BF16: dims/dtype/shape/aliasing error")))
+          (cond
+            ((not (and (c/in-range-p bb 1 1048576) (c/in-range-p hq 1 1024)
+                       (c/in-range-p hkv 1 1024) (c/in-range-p dd 2 4096)
+                       (= (mod dd 2) 0) (c/in-range-p bs 1 1024)))
+             err)
+            ((not (and (q3-fits-p (at slots 0) (c/DT-BF16) (* bb nh dd))
+                       (or (null (at slots 1))
+                           (q3-fits-p (at slots 1) (c/DT-BF16) dd))
+                       (or (null (at slots 2))
+                           (q3-fits-p (at slots 2) (c/DT-BF16) dd))
+                       (q3-fits-p (at slots 3) (c/DT-F32) (* bb (/ dd 2)))
+                       (q3-fits-p (at slots 4) (c/DT-F32) (* bb (/ dd 2)))
+                       (q3-fits-p (at slots 5) (c/DT-I32) bb)
+                       (q3-fits-p (at slots 6) (c/DT-BF16) (* bb hq dd))
+                       (q3-fits-p (at slots 7) (c/DT-BF16) 1)
+                       (q3-fits-p (at slots 8) (c/DT-BF16) 1)
+                       (= (c/slot-numel (at slots 7)) (c/slot-numel (at slots 8)))
+                       (= (mod (c/slot-numel (at slots 7)) blk) 0)))
+             err)
+            ((> (* (/ (c/slot-numel (at slots 7)) blk) bs) 2147483647) err)
+            ((or (c/overlap-p (at slots 6) (at slots 7))
+                 (c/overlap-p (at slots 6) (at slots 8))
+                 (c/overlap-p (at slots 7) (at slots 8))
+                 (q3-overlaps-p slots 6 0 6) (q3-overlaps-p slots 7 0 6)
+                 (q3-overlaps-p slots 8 0 6))
+             err)
+            (t (let ((r (q3-ensure! st)))
+                 (if (c/err-p r)
+                   r
+                   (q3-launch!
+                     st 0 (/ (+ (* bb nh) 3) 4) 1 128 0
+                     (append (q3-ptrs slots (c/iota 9))
+                             (q3-u32s (list bb hq hkv dd bs
+                                            (* (/ (c/slot-numel (at slots 7))
+                                                  blk)
+                                               bs)))
+                             (list (list 'f32 eps))))))))))))
+
+  ;; In-place QK norm over the fused QKV projection.
+  (def- (q3-qknorm-qkv! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((slots (q3-slots st args 3 (list 1 2)))
+           (p (c/ints-at args 3 4))
+           (eps (c/arg-f64 args 7))
+           (err (c/err-result "ERR_INVALID_ARG"
+                              "Q3_QKNORM_QKV_BF16: dims/shape/aliasing error")))
+      (if (or (null slots) (null p) (null eps) (f64< eps 0.0))
+        (c/err-result "ERR_INVALID_ARG"
+                      "Q3_QKNORM_QKV_BF16 expects qkv qnw|0 knw|0 T Hq Hkv D eps")
+        (let* ((tt (at p 0)) (hq (at p 1)) (hkv (at p 2)) (dd (at p 3)))
+          (cond
+            ((not (and (c/in-range-p tt 1 1048576) (c/in-range-p hq 1 1024)
+                       (c/in-range-p hkv 1 1024) (c/in-range-p dd 2 4096)
+                       (= (mod dd 2) 0)))
+             err)
+            ((not (and (q3-fits-p (at slots 0) (c/DT-BF16)
+                                  (* tt (+ hq (* 2 hkv)) dd))
+                       (or (null (at slots 1))
+                           (q3-fits-p (at slots 1) (c/DT-BF16) dd))
+                       (or (null (at slots 2))
+                           (q3-fits-p (at slots 2) (c/DT-BF16) dd))
+                       (not (c/overlap-p (at slots 0) (at slots 1)))
+                       (not (c/overlap-p (at slots 0) (at slots 2)))))
+             err)
+            (t (let ((r (q3-ensure! st)))
+                 (if (c/err-p r)
+                   r
+                   (q3-launch! st 1 (/ (+ (* tt (+ hq hkv)) 3) 4) 1 128 0
+                               (append (q3-ptrs slots (list 0 1 2))
+                                       (q3-u32s p)
+                                       (list (list 'f32 eps))))))))))))
+
+  ;; Top-k routing, with the logits dtype picking the entry.
+  (def- (q3-route! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((slots (q3-slots st args 3 nil))
+           (p (c/ints-at args 3 4))
+           (err (c/err-result
+                  "ERR_INVALID_ARG"
+                  "Q3_MOE_ROUTE_TOPK: dims/dtype/shape/aliasing error")))
+      (if (or (null slots) (null p))
+        (c/err-result "ERR_INVALID_ARG"
+                      "Q3_MOE_ROUTE_TOPK expects logits topk_ids topk_weights T E K_top norm")
+        (let* ((tt (at p 0)) (ee (at p 1)) (kk (at p 2))
+               (ldt (c/slot-dtype (at slots 0))))
+          (cond
+            ((not (and (c/in-range-p tt 1 1048576) (c/in-range-p ee 1 256)
+                       (c/in-range-p kk 1 16) (<= kk ee)
+                       (or (= (at p 3) 0) (= (at p 3) 1))))
+             err)
+            ((not (and (or (= ldt (c/DT-BF16)) (= ldt (c/DT-F32)))
+                       (q3-fits-p (at slots 0) ldt (* tt ee))
+                       (q3-fits-p (at slots 1) (c/DT-I32) (* tt kk))
+                       (q3-fits-p (at slots 2) (c/DT-F32) (* tt kk))
+                       (not (c/overlap-p (at slots 1) (at slots 2)))
+                       (not (c/overlap-p (at slots 1) (at slots 0)))
+                       (not (c/overlap-p (at slots 2) (at slots 0)))))
+             err)
+            (t (let ((r (q3-ensure! st)))
+                 (if (c/err-p r)
+                   r
+                   (q3-launch! st (if (= ldt (c/DT-BF16)) 3 2)
+                               (/ (+ tt 3) 4) 1 128 0
+                               (append (q3-ptrs slots (list 0 1 2))
+                                       (q3-u32s p)))))))))))
+
+  ;; Groups routed pairs by expert into offsets and sorted pairs.
+  (def- (q3-group! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((slots (q3-slots st args 3 nil))
+           (p (c/ints-at args 3 3))
+           (err (c/err-result "ERR_INVALID_ARG"
+                              "Q3_MOE_GROUP: dims/dtype/shape/aliasing error")))
+      (if (or (null slots) (null p))
+        (c/err-result "ERR_INVALID_ARG"
+                      "Q3_MOE_GROUP expects topk_ids exp_offsets sorted_pairs T E K_top")
+        (let* ((tt (at p 0)) (ee (at p 1)) (kk (at p 2)) (tot (* tt kk)))
+          (cond
+            ((not (and (c/in-range-p tt 1 262144) (c/in-range-p ee 1 256)
+                       (c/in-range-p kk 1 16)))
+             err)
+            ((not (and (q3-fits-p (at slots 0) (c/DT-I32) tot)
+                       (q3-fits-p (at slots 1) -2 (+ ee 1))
+                       (q3-fits-p (at slots 2) -2 tot)
+                       (not (c/overlap-p (at slots 1) (at slots 2)))
+                       (not (c/overlap-p (at slots 1) (at slots 0)))
+                       (not (c/overlap-p (at slots 2) (at slots 0)))))
+             err)
+            (t (let ((r (q3-ensure! st)))
+                 (if (c/err-p r)
+                   r
+                   (q3-launch! st 4 1 1 1024 0
+                               (append (q3-ptrs slots (list 0 1 2))
+                                       (q3-u32s p)))))))))))
+
+  ;; Four-bit gate-up plus SiLU, direct for decode and grouped beyond it.
+  ;; Grouped launches regroup first, because the caller may have rerouted.
+  (def- (q3-gu! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((slots (q3-slots st args 7 (list 4 5)))
+           (p (c/ints-at args 7 5))
+           (err (c/err-result
+                  "ERR_INVALID_ARG"
+                  "Q3_MOE_W4_GATE_UP_SILU: dims/dtype/shape/aliasing mismatch")))
+      (if (or (null slots) (null p))
+        (c/err-result "ERR_INVALID_ARG"
+                      "Q3_MOE_W4_GATE_UP_SILU expects x packed_gu scales_gu topk_ids offs|0 pairs|0 inter T I D E K_top")
+        (let* ((tt (at p 0)) (ii (at p 1)) (dd (at p 2)) (ee (at p 3))
+               (kk (at p 4)) (tot (* tt kk))
+               (grp (and (> tt 2) (at slots 4) (at slots 5))))
+          (cond
+            ((not (and (c/in-range-p tt 1 65536) (c/in-range-p ii 8 65536)
+                       (= (mod ii 8) 0) (c/in-range-p dd 128 65536)
+                       (= (mod dd 128) 0) (c/in-range-p ee 1 256)
+                       (c/in-range-p kk 1 16) (<= kk ee)))
+             err)
+            ((not (and (q3-fits-p (at slots 0) (c/DT-BF16) (* tt dd))
+                       (q3-fits-p (at slots 1) (c/DT-U32)
+                                  (* ee (q3-w4t-words (* 2 ii) dd)))
+                       (q3-fits-p (at slots 2) (c/DT-F32)
+                                  (* ee (* 2 ii) (/ dd 128)))
+                       (q3-fits-p (at slots 3) (c/DT-I32) tot)
+                       (q3-fits-p (at slots 6) (c/DT-BF16) (* tot ii))
+                       (not (q3-overlaps-p slots 6 0 4))))
+             err)
+            ((and grp
+                  (not (and (q3-fits-p (at slots 4) -2 (+ ee 1))
+                            (q3-fits-p (at slots 5) -2 tot)
+                            (not (q3-overlaps-p slots 4 0 7))
+                            (not (q3-overlaps-p slots 5 0 7)))))
+             err)
+            ((and (not grp) (> tot 65535)) err)
+            (t (q3-gu-launch! st slots p tot grp)))))))
+
+  ;; Launches the direct, grouped or wide gate-up shape.
+  (def- (q3-gu-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (slots any) (p any) (tot any) (grp any)) -> any !e
+    (let ((r (q3-ensure! st)))
+      (if (c/err-p r)
+        r
+        (let* ((tt (at p 0)) (ii (at p 1)) (ee (at p 3)) (kk (at p 4)))
+          (if (not grp)
+            (q3-launch! st 5 (/ ii 8) tot 128 0
+                        (append (q3-ptrs slots (list 0 1 2 3 6)) (q3-u32s p)))
+            (let ((g (q3-launch! st 4 1 1 1024 0
+                                 (append (q3-ptrs slots (list 3 4 5))
+                                         (q3-u32s (list tt ee kk))))))
+              (if (c/err-p g)
+                g
+                (let ((specs (append (q3-ptrs slots (list 0 1 2 4 5 6))
+                                     (q3-u32s p))))
+                  (if (q3-use-wide-p st tt kk ee)
+                    (q3-launch! st 15 (/ (+ (/ ii 8) 5) 6)
+                                (+ (/ (+ tot 63) 64) ee) 192 (q3-wide-smem)
+                                specs)
+                    (q3-launch! st (cond ((<= tt 16) 11) ((<= tt 32) 13) (t 7))
+                                (/ (+ (/ ii 8) 3) 4) ee 128 0 specs))))))))))
+
+  ;; Four-bit down projection with the weighted top-k sum. The ids-aware
+  ;; reduce skips zeroing the temporary, which is why the memset is
+  ;; conditional rather than routine.
+  (def- (q3-dn! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((slots (q3-slots st args 9 (list 5 6 7)))
+           (p (c/ints-at args 9 5))
+           (err (c/err-result
+                  "ERR_INVALID_ARG"
+                  "Q3_MOE_W4_DOWN_ACC: dims/dtype/shape/aliasing mismatch")))
+      (if (or (null slots) (null p))
+        (c/err-result "ERR_INVALID_ARG"
+                      "Q3_MOE_W4_DOWN_ACC expects inter packed_dn scales_dn ids wts offs|0 pairs|0 down_tmp|0 out T D I E K_top")
+        (let* ((tt (at p 0)) (dd (at p 1)) (ii (at p 2)) (ee (at p 3))
+               (kk (at p 4)) (tot (* tt kk))
+               (grp (and (> tt 2) (at slots 5) (at slots 6) (at slots 7))))
+          (cond
+            ((not (and (c/in-range-p tt 1 65536) (c/in-range-p dd 16 65536)
+                       (= (mod dd 16) 0) (c/in-range-p ii 128 65536)
+                       (= (mod ii 128) 0) (c/in-range-p ee 1 256)
+                       (c/in-range-p kk 1 16) (<= kk ee) (<= tt 65535)))
+             err)
+            ((not (and (q3-fits-p (at slots 0) (c/DT-BF16) (* tot ii))
+                       (q3-fits-p (at slots 1) (c/DT-U32)
+                                  (* ee (q3-w4t-words dd ii)))
+                       (q3-fits-p (at slots 2) (c/DT-F32) (* ee dd (/ ii 128)))
+                       (q3-fits-p (at slots 3) (c/DT-I32) tot)
+                       (q3-fits-p (at slots 4) (c/DT-F32) tot)
+                       (q3-fits-p (at slots 8) (c/DT-BF16) (* tt dd))
+                       (not (q3-overlaps-p slots 8 0 5))))
+             err)
+            ((and grp
+                  (not (and (q3-fits-p (at slots 5) -2 (+ ee 1))
+                            (q3-fits-p (at slots 6) -2 tot)
+                            (q3-fits-p (at slots 7) (c/DT-F32) (* tot dd))
+                            (not (q3-overlaps-p slots 5 0 9))
+                            (not (q3-overlaps-p slots 6 0 9))
+                            (not (q3-overlaps-p slots 7 0 9)))))
+             err)
+            (t (q3-dn-launch! st slots p tot grp)))))))
+
+  ;; Launches grouping, the down shape and the matching reduce.
+  (def- (q3-dn-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (slots any) (p any) (tot any) (grp any)) -> any !e
+    (let ((r (q3-ensure! st)))
+      (if (c/err-p r)
+        r
+        (let* ((tt (at p 0)) (dd (at p 1)) (ee (at p 3)) (kk (at p 4))
+               (ids-red (= (mod dd 4) 0)))
+          (if (not grp)
+            (q3-launch! st 6 (/ dd 8) tt 128 0
+                        (append (q3-ptrs slots (list 0 1 2 3 4 8))
+                                (q3-u32s p)))
+            (let ((g (q3-launch! st 4 1 1 1024 0
+                                 (append (q3-ptrs slots (list 3 5 6))
+                                         (q3-u32s (list tt ee kk))))))
+              (cond
+                ((c/err-p g) g)
+                ((and (not ids-red)
+                      (c/err-p (c/memset! st (c/slot-dev-ptr (at slots 7))
+                                          (* tot dd 4))))
+                 (c/err-result "ERR_CUDA"
+                               "Q3_MOE_W4_DOWN_ACC: cuMemsetD32Async(down_tmp) failed"))
+                (t (q3-dn-grouped! st slots p tot ids-red)))))))))
+
+  ;; The grouped down kernel plus its reduce, wide when policy says so. The
+  ;; wide down kernel keeps a 128-thread block, unlike wide gate-up.
+  (def- (q3-dn-grouped! rt !e :where (c/MoeDriver rt !e)) ((st rt) (slots any) (p any) (tot any) (ids-red any)) -> any !e
+    (let* ((tt (at p 0))
+           (dd (at p 1))
+           (ee (at p 3))
+           (kk (at p 4))
+           (wide (q3-use-wide-p st tt kk ee))
+           (r (q3-launch! st (if wide 16
+                               (cond ((<= tt 16) 12) ((<= tt 32) 14) (t 8)))
+                          (/ (+ (/ dd 8) 7) 8)
+                          (if wide (+ (/ (+ tot 63) 64) ee) ee)
+                          128 (if wide (q3-wide-smem) 0)
+                          (append (q3-ptrs slots (list 0 1 2 4 5 6 7))
+                                  (q3-u32s p)))))
+      (cond
+        ((c/err-p r) r)
+        (ids-red
+         (q3-launch! st 17 (/ (+ (/ dd 4) 255) 256) tt 256 0
+                     (append (q3-ptrs slots (list 7 3 8))
+                             (q3-u32s (list tt dd kk ee)))))
+        (t
+         (q3-launch! st 9 (/ (+ dd 255) 256) tt 256 0
+                     (append (q3-ptrs slots (list 7 8))
+                             (q3-u32s (list tt dd kk))))))))
+
+  ;; Router matrix-vector product in bf16.
+  (def- (q3-router-gemv! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((slots (q3-slots st args 3 nil))
+           (p (c/ints-at args 3 3))
+           (err (c/err-result
+                  "ERR_INVALID_ARG"
+                  "Q3_MOE_ROUTER_GEMV_BF16: dims/dtype/shape/aliasing mismatch")))
+      (if (or (null slots) (null p))
+        (c/err-result "ERR_INVALID_ARG"
+                      "Q3_MOE_ROUTER_GEMV_BF16 expects x gate_w logits T E D")
+        (let* ((tt (at p 0)) (ee (at p 1)) (dd (at p 2)))
+          (cond
+            ((not (and (c/in-range-p tt 1 65535) (c/in-range-p ee 1 256)
+                       (>= dd 8) (= (mod dd 8) 0)))
+             err)
+            ((not (and (q3-fits-p (at slots 0) (c/DT-BF16) (* tt dd))
+                       (q3-fits-p (at slots 1) (c/DT-BF16) (* ee dd))
+                       (q3-fits-p (at slots 2) (c/DT-F32) (* tt ee))
+                       (not (c/overlap-p (at slots 2) (at slots 0)))
+                       (not (c/overlap-p (at slots 2) (at slots 1)))))
+             err)
+            (t (let ((r (q3-ensure! st)))
+                 (if (c/err-p r)
+                   r
+                   (q3-launch! st 10 ee tt 64 0
+                               (append (q3-ptrs slots (list 0 1 2))
+                                       (q3-u32s p)))))))))))
+
+  ;; Pure bf16 active-expert kernels. Capture failures mark the graph
+  ;; failed through the context, because a partial graph must not replay.
+  (def- (q3-bf16! rt !e :where (c/MoeDriver rt !e)) ((st rt) (kind any) (args any)) -> any !e
+    (let* ((ns (if (= kind 0) 4 5))
+           (verb (if (= kind 0) "Q3_MOE_BF16_GATE_UP_SILU"
+                   "Q3_MOE_BF16_DOWN_ACC"))
+           (expect (if (= kind 0)
+                     "Q3_MOE_BF16_GATE_UP_SILU expects x eids w_gu act T K(<=16) E(<=256) FF(<=65536,%8) D(<=65536,%8)"
+                     "Q3_MOE_BF16_DOWN_ACC expects act eids weights w_dn y T K(<=16) E(<=256) FF(<=65536,%8) D(<=65536,%8)"))
+           (d (c/ints-at args ns 5))
+           (slots (c/slots-at st args 0 ns)))
+      (cond
+        ((or (null d) (null slots)
+             (not (and (c/in-range-p (at d 0) 1 65535)
+                       (c/in-range-p (at d 1) 1 16)
+                       (c/in-range-p (at d 2) 1 256)
+                       (c/in-range-p (at d 3) 8 65536) (= (mod (at d 3) 8) 0)
+                       (c/in-range-p (at d 4) 8 65536)
+                       (= (mod (at d 4) 8) 0))))
+         (q3-bf16-fail! st (c/err-result "ERR_INVALID_ARG" expect)))
+        ((and (= kind 0) (> (* (at d 0) (at d 1)) 65535))
+         (q3-bf16-fail!
+           st (c/err-result
+                "ERR_INVALID_ARG"
+                "Q3_MOE_BF16_GATE_UP_SILU: T*K exceeds gridDim.y limit 65535")))
+        ((not (q3-bf16-fits-p kind slots d))
+         (q3-bf16-fail! st (c/err-result
+                             "ERR_INVALID_ARG"
+                             (cat verb ": dtype/shape/aliasing mismatch"))))
+        (t (q3-bf16-launch! st kind verb ns slots d args)))))
+
+  ;; Marks an open capture failed, then returns the error unchanged.
+  (def- (q3-bf16-fail! rt !e :where (c/MoeDriver rt !e)) ((st rt) (r any)) -> any !e
+    (progn
+      (if (and (c/rt-capturing st) (c/ctx-has st 'capture-mark-failed!))
+        (c/ctx-call st 'capture-mark-failed! nil)
+        nil)
+      r))
+
+  ;; Operand fits and output disjointness for both bf16 shapes.
+  (def- q3-bf16-fits-p (kind slots d) -> any
+    (let* ((tt (at d 0)) (kk (at d 1)) (ee (at d 2)) (ff (at d 3))
+           (dd (at d 4)) (tot (* tt kk)))
+      (if (= kind 0)
+        (and (q3-fits-p (at slots 0) (c/DT-BF16) (* tt dd))
+             (q3-fits-p (at slots 1) (c/DT-I32) tot)
+             (q3-fits-p (at slots 2) (c/DT-BF16) (* ee (* 2 ff) dd))
+             (q3-fits-p (at slots 3) (c/DT-BF16) (* tot ff))
+             (not (q3-overlaps-p slots 3 0 3)))
+        (and (q3-fits-p (at slots 0) (c/DT-BF16) (* tot ff))
+             (q3-fits-p (at slots 1) (c/DT-I32) tot)
+             (q3-fits-p (at slots 2) (c/DT-F32) tot)
+             (q3-fits-p (at slots 3) (c/DT-BF16) (* ee dd ff))
+             (q3-fits-p (at slots 4) (c/DT-BF16) (* tt dd))
+             (not (q3-overlaps-p slots 4 0 4))))))
+
+  ;; Pins capture slots when capturing, then launches with unsigned dims.
+  (def- (q3-bf16-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (kind any) (verb any) (ns any) (slots any) (d any) (args any)) -> any !e
+    (let* ((r (q3-bf16-ensure! st))
+           (pin (if (and (c/ok-p r) (c/rt-capturing st))
+                  (c/capture-slots! st (c/map-list (lambda (i) (c/arg-u64 args i)) (c/iota ns)))
+                  r)))
+      (cond
+        ((c/err-p r) r)
+        ((c/err-p pin)
+         (q3-bf16-fail!
+           st (if (equal (c/rterr-code (cdr pin)) "ERR_SESSION_POISONED")
+                pin
+                (c/err-result "ERR_INVALID_ARG" (cat verb ": capture slot pin failed")))))
+        (t (let ((lr (c/launch-named!
+                       st 'q3-bf16
+                       (if (= kind 0) "q3_moe_bf16_gate_up_silu"
+                         "q3_moe_bf16_down_acc")
+                       (if (= kind 0) (/ (+ (at d 3) 31) 32)
+                         (/ (+ (at d 4) 7) 8))
+                       (if (= kind 0) (* (at d 0) (at d 1)) (at d 0))
+                       1 128 0
+                       (append (q3-ptrs slots (c/iota ns))
+                               (q3-u32s d)))))
+             (if (c/err-p lr)
+               (q3-bf16-fail!
+                 st (c/err-result "ERR_CUDA"
+                                  (cat "Q3 BF16 MoE kernel " (str kind)
+                                       " launch failed")))
+               (c/ok-result "")))))))
+
+  ;; Loads and four-bit quantizes one expert layer from a stored checkpoint.
+  ;; The long forms slice experts (e0) and the intermediate width (i0 within
+  ;; I_full), which is how tensor-parallel shards take their piece. Stored
+  ;; tensors arrive through the context as association lists with rank,
+  ;; shape, dtype, float-code, elem-size, begin, end and data-off fields.
+  (def- (q3-load! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (cond
+      ((c/rt-capturing st)
+       (c/err-result "ERR_INVALID_ARG"
+                     "Q3_LOAD_MOE_LAYER_W4 is not allowed during CUDA Graph capture"))
+      ((not (c/st-cuda-ok-p st))
+       (c/err-result "ERR_UNSUPPORTED"
+                     "Q3_LOAD_MOE_LAYER_W4 requires an sm_80+ CUDA device"))
+      (t (let* ((file (c/st-file st (at args 0)))
+                (p0 (c/ints-at args 1 4))
+                (slots (c/slots-at st (c/drop-n args 5) 0 4))
+                (e0 (if (>= (len args) 10) (c/parse-int (at args 9)) 0))
+                (tail (if (= (len args) 12) (c/ints-at args 10 2) nil)))
+           (cond
+             ((or (null file) (null p0) (null slots))
+              (c/err-result "ERR_INVALID_ARG"
+                            "Q3_LOAD_MOE_LAYER_W4 expects fid layer E I D pgu sgu pdn sdn [e0 [i0 I_full]]"))
+             ((and (>= (len args) 10) (null e0))
+              (c/err-result "ERR_INVALID_ARG" "Q3_LOAD_MOE_LAYER_W4: bad e0"))
+             ((and (= (len args) 12) (null tail))
+              (c/err-result "ERR_INVALID_ARG" "Q3_LOAD_MOE_LAYER_W4: bad i0/I_full"))
+             (t (q3-load-go! st file slots
+                             (list (at p0 0) (at p0 1) (at p0 2) (at p0 3) e0
+                                   (if tail (at tail 0) 0)
+                                   (if tail (at tail 1) (at p0 2))))))))))
+
+  ;; Validates the layer shape and destinations, then allocates staging.
+  (def- (q3-load-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (slots any) (p any)) -> any !e
+    (let* ((ly (at p 0)) (ee (at p 1)) (ii (at p 2)) (dd (at p 3))
+           (e0 (at p 4)) (i0 (at p 5)) (ifv (at p 6))
+           (err (c/err-result
+                  "ERR_INVALID_ARG"
+                  "Q3_LOAD_MOE_LAYER_W4: dim / slice / buffer mismatch"))
+           (guw (q3-w4t-words (* 2 ii) dd)) (dnw (q3-w4t-words dd ii))
+           (gus (* (* 2 ii) (/ dd 128))) (dns (* dd (/ ii 128))))
+      (cond
+        ((not (and (c/in-range-p e0 0 4096) (>= i0 0) (>= ifv 1) (>= ly 0)
+                   (c/in-range-p ee 1 256) (c/in-range-p ii 128 1048576)
+                   (= (mod ii 128) 0) (c/in-range-p dd 128 1048576)
+                   (= (mod dd 128) 0) (<= (+ i0 ii) ifv)))
+         err)
+        ((not (and (q3-fits-p (at slots 0) (c/DT-U32) (* ee guw))
+                   (q3-fits-p (at slots 1) (c/DT-F32) (* ee gus))
+                   (q3-fits-p (at slots 2) (c/DT-U32) (* ee dnw))
+                   (q3-fits-p (at slots 3) (c/DT-F32) (* ee dns))
+                   (not (q3-overlaps-p slots 0 1 4))
+                   (not (q3-overlaps-p slots 1 2 4))
+                   (not (c/overlap-p (at slots 2) (at slots 3)))))
+         err)
+        (t (let ((r (or (c/bad (st-quant-ensure! st)) (q3-w4t-ensure! st))))
+             (if (c/err-p r)
+               r
+               (q3-load-staged! st file slots p
+                                (list guw dnw gus dns
+                                      (* ii dd 4)
+                                      (* (if (> (* dd (/ ii 8))
+                                                (* (* 2 ii) (/ dd 8)))
+                                             (* dd (/ ii 8))
+                                             (* (* 2 ii) (/ dd 8)))
+                                         4)))))))))
+
+  ;; The safetensors quantizer alone. The training loader needs nothing else,
+  ;; and must work in a build that lacks the dense engine or the packer.
+  (def (st-quant-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (let ((r (q3-resolve-all! st 'safetensors
+                              (list "st_convert" "st_quant_w4"))))
+      (if (c/err-p r)
+        (c/err-result "ERR_CUDA" "cuModuleLoadDataEx(safetensors) failed")
+        (c/ok-result nil))))
+
+  ;; Allocates raw, codes and error-flag staging, runs the experts, and
+  ;; always releases staging. A set error flag means non-finite weights.
+  (def- (q3-load-staged! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (slots any) (p any) (sizes any)) -> any !e
+    (let* ((raw (c/ws-acquire! st "" (at sizes 4)))
+           (cbuf (if (c/ok-p raw) (c/ws-acquire! st "" (at sizes 5)) raw))
+           (eflag (if (c/ok-p cbuf) (c/ws-acquire! st "" 4) cbuf)))
+      (if (c/err-p eflag)
+        (progn (q3-load-free! st (list raw cbuf eflag) sizes)
+               (c/err-result "ERR_OOM"
+                             "Q3_LOAD_MOE_LAYER_W4: temporary device buffer allocation failed"))
+        (let* ((stage (list (cdr raw) (cdr cbuf) (cdr eflag)))
+               (r (if (c/err-p (c/memset! st (at stage 2) 4))
+                    (c/err-result "ERR_CUDA"
+                                  "Q3_LOAD_MOE_LAYER_W4: cuMemsetD32Async failed")
+                    (q3-load-experts! st file slots p sizes stage 0)))
+               (done (if (c/err-p r) r (q3-load-check! st stage (at p 0)))))
+          (if (and (c/err-p done) (not (c/rt-poisoned-p st)))
+            (c/stream-sync! st)
+            nil)
+          (q3-load-free! st (list raw cbuf eflag) sizes)
+          (if (c/ok-p done)
+            (progn (c/st-note-loaded! st file (* (at p 1) 3)) done)
+            done)))))
+
+  ;; Releases whichever staging buffers were acquired.
+  (def- (q3-load-free! rt !e :where (c/MoeDriver rt !e)) ((st rt) (rs any) (sizes any)) -> any !e
+    (progn
+      (if (c/ok-p (at rs 0)) (c/ws-release! st "" (cdr (at rs 0)) (at sizes 4)) nil)
+      (if (and (c/ok-p (at rs 1)) (not (eq (at rs 1) (at rs 0))))
+        (c/ws-release! st "" (cdr (at rs 1)) (at sizes 5)) nil)
+      (if (and (c/ok-p (at rs 2)) (not (eq (at rs 2) (at rs 1))))
+        (c/ws-release! st "" (cdr (at rs 2)) 4) nil)))
+
+  ;; Reads the quantizer's error flag. A failed readback poisons the
+  ;; session, since the device state is no longer knowable.
+  (def- (q3-load-check! rt !e :where (c/MoeDriver rt !e)) ((st rt) (stage any) (ly any)) -> any !e
+    (let ((r (c/read-i32s st (at stage 2) 1)))
+      (cond
+        ((or (c/err-p r) (c/err-p (c/stream-sync! st)))
+         (progn (c/rt-poison! st)
+                (c/err-result "ERR_SESSION_POISONED"
+                              "Q3_LOAD_MOE_LAYER_W4: error-flag readback failed")))
+        ((not (= (at (cdr r) 0) 0))
+         (c/err-result "ERR_INVALID_ARG"
+                       (cat "Q3_LOAD_MOE_LAYER_W4: non-finite expert weights in layer "
+                            (str ly))))
+        (t (c/ok-result "")))))
+
+  ;; Walks the experts in order, stopping at the first problem.
+  (def- (q3-load-experts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (slots any) (p any) (sizes any) (stage any) (e any)) -> any !e
+    (if (>= e (at p 1))
+      (c/ok-result "")
+      (let ((r (q3-load-expert! st file slots p sizes stage e)))
+        (if (c/err-p r)
+          r
+          (q3-load-experts! st file slots p sizes stage (+ e 1))))))
+
+  ;; One expert's gate, up and down weights: upload, quantize into codes,
+  ;; pack. The down upload goes strided when this shard holds a slice.
+  (def- (q3-load-expert! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (slots any) (p any) (sizes any) (stage any) (e any)) -> any !e
+    (let* ((ly (at p 0)) (ii (at p 2)) (dd (at p 3)) (e0 (at p 4))
+           (i0 (at p 5)) (ifv (at p 6))
+           (base (cat "model.layers." (str ly) ".mlp.experts."
+                      (str (+ e0 e)) "."))
+           (tg (c/st-lookup st file (cat base "gate_proj.weight")))
+           (tu (c/st-lookup st file (cat base "up_proj.weight")))
+           (td (c/st-lookup st file (cat base "down_proj.weight"))))
+      (cond
+        ((or (null tg) (null tu) (null td))
+         (c/err-result "ERR_NOT_FOUND"
+                       (cat "Q3_LOAD_MOE_LAYER_W4: missing expert "
+                            (str (+ e0 e)) " weight in layer " (str ly))))
+        ((not (and (q3-stored-ok-p tg ifv dd) (q3-stored-ok-p tu ifv dd)
+                   (q3-stored-ok-p td dd ifv)))
+         (c/err-result "ERR_INVALID_ARG"
+                       (cat "Q3_LOAD_MOE_LAYER_W4: bad shape/dtype for expert "
+                            (str e) " layer " (str ly))))
+        (t (q3-load-expert-go! st file slots p sizes stage e
+                               (list tg tu td))))))
+
+  ;; A stored matrix must be two-dimensional, float, and the full shape.
+  (def q3-stored-ok-p (t rows cols) -> any
+    (and (= (c/spec-get t 'rank) 2) (>= (c/spec-get t 'float-code) 0)
+         (equal (c/spec-get t 'shape) (list rows cols))))
+
+  ;; The upload and quantize sequence for one expert, in kernel order.
+  (def- (q3-load-expert-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (slots any) (p any) (sizes any) (stage any) (e any) (ts any)) -> any !e
+    (let* ((ii (at p 2)) (dd (at p 3)) (i0 (at p 5)) (ifv (at p 6))
+           (dst-pgu (+ (c/slot-dev-ptr (at slots 0)) (* e (at sizes 0) 4)))
+           (dst-sgu (+ (c/slot-dev-ptr (at slots 1)) (* e (at sizes 2) 4)))
+           (dst-pdn (+ (c/slot-dev-ptr (at slots 2)) (* e (at sizes 1) 4)))
+           (dst-sdn (+ (c/slot-dev-ptr (at slots 3)) (* e (at sizes 3) 4)))
+           (raw (at stage 0)) (cbuf (at stage 1)) (eflag (at stage 2))
+           (tg (at ts 0)) (tu (at ts 1)) (td (at ts 2)))
+      (or (c/bad (q3-upload-rows! st file tg (* i0 dd) (* ii dd) raw)) (c/bad (q3-quant! st raw tg cbuf dst-sgu ii dd 0 eflag)) (c/bad (q3-upload-rows! st file tu (* i0 dd) (* ii dd) raw)) (c/bad (q3-quant! st raw tu cbuf dst-sgu ii dd ii eflag)) (c/bad (q3-pack! st cbuf dst-pgu (* 2 ii) dd (at sizes 0))) (c/bad (if (= ii ifv)
+              (c/st-upload!
+                st (list (cons 'file file) (cons 'tensor td)
+                         (cons 'src-off (+ (c/spec-get td 'data-off)
+                                           (c/spec-get td 'begin)))
+                         (cons 'bytes (- (c/spec-get td 'end)
+                                         (c/spec-get td 'begin)))
+                         (cons 'dst raw)))
+              (c/st-upload-strided!
+                st (list (cons 'file file) (cons 'tensor td)
+                         (cons 'src-off (+ (c/spec-get td 'data-off)
+                                           (c/spec-get td 'begin)))
+                         (cons 'rows dd)
+                         (cons 'src-row-bytes (* ifv (c/spec-get td 'elem-size)))
+                         (cons 'col-off (* i0 (c/spec-get td 'elem-size)))
+                         (cons 'row-bytes (* ii (c/spec-get td 'elem-size)))
+                         (cons 'dst-row-bytes (* ii (c/spec-get td 'elem-size)))
+                         (cons 'dst raw))))) (c/bad (q3-quant! st raw td cbuf dst-sdn dd ii 0 eflag)) (c/bad (q3-pack! st cbuf dst-pdn dd ii (at sizes 1))) (c/ok-result nil))))
+
+  ;; Uploads a contiguous element range of a stored tensor.
+  (def- (q3-upload-rows! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (t any) (elem-off any) (elems any) (dst any)) -> any !e
+    (c/st-upload!
+      st (list (cons 'file file) (cons 'tensor t)
+               (cons 'src-off (+ (c/spec-get t 'data-off)
+                                 (c/spec-get t 'begin)
+                                 (* elem-off (c/spec-get t 'elem-size))))
+               (cons 'bytes (* elems (c/spec-get t 'elem-size)))
+               (cons 'dst dst))))
+
+  ;; Quantizes staged rows to four-bit codes and group scales. The launch
+  ;; covers one thread per code word group, like the shared staging launch.
+  (def- (q3-quant! rt !e :where (c/MoeDriver rt !e)) ((st rt) (raw any) (t any) (cbuf any) (scales any) (rows any) (cols any) (roff any) (eflag any)) -> any !e
+    (q3-st-launch! st 'safetensors "st_quant_w4" (* rows (/ cols 128) 32)
+                   (list (list 'ptr raw)
+                         (list 'i32 (c/spec-get t 'float-code))
+                         (list 'ptr cbuf) (list 'ptr scales)
+                         (list 'u32 rows) (list 'u32 cols) (list 'u32 128)
+                         (list 'u32 roff) (list 'ptr eflag))))
+
+  ;; Packs codes into the tensor-core word layout.
+  (def- (q3-pack! rt !e :where (c/MoeDriver rt !e)) ((st rt) (cbuf any) (dst any) (rows any) (cols any) (words any)) -> any !e
+    (q3-st-launch! st 'w4t "w4t_pack" words
+                   (list (list 'ptr cbuf) (list 'ptr dst) (list 'u32 rows)
+                         (list 'u32 cols) (list 'u32 cols))))
+
+  ;; The staging launch shape: 256 threads a block, grid capped, and zero
+  ;; threads is a successful no-op.
+  (def (q3-st-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (key any) (name any) (threads any) (specs any)) -> any !e
+    (if (= threads 0)
+      (c/ok-result "")
+      (let* ((gx (+ (/ (- threads 1) 256) 1))
+             (r (c/launch-named! st key name
+                                 (if (> gx 2147483647) 2147483647 gx)
+                                 1 1 256 0 specs)))
+        (if (c/err-p r)
+          (c/err-result "ERR_CUDA" "safetensors kernel launch failed")
+          (c/ok-result "")))))
+
+  ;; Routes the serving verbs. Argument counts are checked before the
+  ;; device guard, and the loader alone accepts its longer forms. The table
+  ;; is exact: Q3_EP_ verbs share the prefix but belong to the LLM module.
+  (def (q3-dispatch rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let ((table (list (list "Q3_PREPARE" 0)
+                       (list "Q3_QKNORM_ROPE_KV_WRITE_BF16" 15)
+                       (list "Q3_QKNORM_QKV_BF16" 8)
+                       (list "Q3_MOE_ROUTE_TOPK" 7)
+                       (list "Q3_MOE_GROUP" 6)
+                       (list "Q3_MOE_W4_GATE_UP_SILU" 12)
+                       (list "Q3_MOE_W4_DOWN_ACC" 14)
+                       (list "Q3_LOAD_MOE_LAYER_W4" 9)
+                       (list "Q3_MOE_ROUTER_GEMV_BF16" 6)
+                       (list "Q3_MOE_WIDE" 1)
+                       (list "Q3_MOE_BF16_GATE_UP_SILU" 9)
+                       (list "Q3_MOE_BF16_DOWN_ACC" 10))))
+      (cond
+        ((null (q3-table-find table verb)) nil)
+        ((not (or (= (len args) (at (q3-table-find table verb) 1))
+                  (and (equal verb "Q3_LOAD_MOE_LAYER_W4")
+                       (or (= (len args) 10) (= (len args) 12)))))
+         (c/err-result "ERR_PARSE"
+                       (cat verb " expects "
+                            (str (at (q3-table-find table verb) 1))
+                            " arguments")))
+        ((not (c/sm80-plus-p st))
+         (c/err-result "ERR_UNSUPPORTED"
+                       "Q3 kernels require an sm_80+ NVIDIA CUDA device"))
+        (t (q3-dispatch-go! st verb args)))))
+
+  ;; Finds a verb's arity row.
+  (def q3-table-find (table verb) -> any
+    (cond ((null table) nil)
+          ((equal (at (car table) 0) verb) (car table))
+          (t (q3-table-find (cdr table) verb))))
+
+  ;; The verb itself, once arity and device checks pass.
+  (def- (q3-dispatch-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (cond
+      ((equal verb "Q3_PREPARE")
+       (let ((r (or (c/bad (q3-ensure! st)) (c/bad (q3-l3-ensure! st)) (c/bad (q3-w4t-ensure! st)) (c/bad (q3-bf16-ensure! st)) (c/ok-result nil))))
+         (if (c/err-p r) r (c/ok-result ""))))
+      ((equal verb "Q3_QKNORM_ROPE_KV_WRITE_BF16") (q3-qknorm-kv! st args))
+      ((equal verb "Q3_QKNORM_QKV_BF16") (q3-qknorm-qkv! st args))
+      ((equal verb "Q3_MOE_ROUTE_TOPK") (q3-route! st args))
+      ((equal verb "Q3_MOE_GROUP") (q3-group! st args))
+      ((equal verb "Q3_MOE_W4_GATE_UP_SILU") (q3-gu! st args))
+      ((equal verb "Q3_MOE_W4_DOWN_ACC") (q3-dn! st args))
+      ((equal verb "Q3_LOAD_MOE_LAYER_W4") (q3-load! st args))
+      ((equal verb "Q3_MOE_ROUTER_GEMV_BF16") (q3-router-gemv! st args))
+      ((equal verb "Q3_MOE_BF16_GATE_UP_SILU") (q3-bf16! st 0 args))
+      ((equal verb "Q3_MOE_BF16_DOWN_ACC") (q3-bf16! st 1 args))
+      (t (cond ((equal (at args 0) "off")
+                (progn (c/state-put! st 'q3-wide-mode 2) (c/ok-result "")))
+               ((equal (at args 0) "on")
+                (progn (c/state-put! st 'q3-wide-mode 1) (c/ok-result "")))
+               ((equal (at args 0) "auto")
+                (progn (c/state-put! st 'q3-wide-mode 0) (c/ok-result "")))
+               (t (c/err-result "ERR_INVALID_ARG"
+                                "Q3_MOE_WIDE expects off|on|auto")))))))

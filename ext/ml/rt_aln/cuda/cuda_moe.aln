@@ -1,0 +1,2805 @@
+;;; ext/ml/rt_aln/cuda/cuda_moe.aln -- Pure-Alien CUDA MoE, expert-parallel
+;;; training and 2:4 sparse runtime, replacing the host logic that lived in
+;;; rt_cuda_moe.h, rt_cuda_moe_w4_tc.h, rt_cuda_qwen3_moe.h,
+;;; rt_cuda_ep8_train.h, rt_cuda_sparse24.h, q3_bf16_dispatch.h and
+;;; rt_cuda_bf16_gemv.h.
+;;;
+;;; This file carries routed experts with grouped products and four-rank
+;;; expert parallelism, plus the training forward and backward with their
+;;; cache modes. Serving kernels sit in cuda_moe_serving.aln, and every
+;;; driver effect goes through the context in cuda_moe_ctx.aln, so the core
+;;; snaps this in by supplying its own operations and wiring each module
+;;; key to the matching Pure-Alien PTX emitter.
+;;;
+;;; Two deliberate differences from the old host code are worth knowing.
+;;; Launch errors don't carry the driver status number, because the frozen
+;;; interface returns a result rather than a status, and inventing a code
+;;; would be worse than omitting it. Module state also lives in the session
+;;; rather than in globals, which retires the cross-session ownership check
+;;; the training module needed when one process held every session.
+
+(module cuda_moe
+  (import cuda_moe_ctx :as c)
+  (import cuda_moe_serving :as s)
+  (export cuda-moe-verb-names cuda-moe-try-dispatch cuda-moe-register-verbs!
+          cuda-moe-shutdown! cuda-moe-verb-tag cuda-moe-verb-p
+          moe-verb-names ep8-verb-names)
+
+  ;; ------------------------------------------------------------------
+  ;; Routed experts, grouped products and expert parallelism (MOE_*)
+  ;;
+  ;; These verbs allocate their own outputs and answer with handles, so the
+  ;; section is as much about ownership as geometry: every internal tensor
+  ;; is released on every path, a failed verb drops the outputs it was
+  ;; building, and the dispatcher synchronizes before answering because the
+  ;; device pool is shared across streams. Input sizes must match exactly.
+  ;; A roomier tensor than the shape implies is a mismatch here, not slack,
+  ;; since these kernels derive every bound from the shape alone.
+  ;;
+  ;; The four-rank expert-parallel forward runs three verified collectives
+  ;; in one call. A rank that fails locally before a collective's exchange
+  ;; joins that collective poisoned, so its peers fail the same exchange
+  ;; instead of hanging, and destinations are allocated before exchanges
+  ;; so memory pressure stays a local problem.
+
+  ;; Every verb the dispatcher recognizes.
+  (def moe-verb-names () -> any
+    (list "MOE_EP_FAULT" "MOE_EP_FORWARD" "MOE_FORWARD" "MOE_ROUTER_TOPK"
+          "MOE_PERMUTE_FWD" "MOE_PERMUTE_BWD" "MOE_UNPERMUTE_COMBINE"
+          "MOE_UNPERMUTE_BWD" "MOE_ROUTER_BWD" "MOE_GROUPED_GEMM_F32"
+          "MOE_GROUPED_GEMM_BF16" "MOE_GROUPED_GEMM_BWD_F32"
+          "MOE_GROUPED_GEMM_BWD_BF16"))
+
+  ;; Entries in module order. The move kernels come in fours (wide f32, wide
+  ;; bf16, scalar f32, scalar bf16), which the kind arithmetic relies on.
+  (def- moe-entries () -> any
+    (list "moe_route_f32" "moe_route_bf16" "moe_aux_parts" "moe_prefix"
+          "moe_layout" "moe_layout_det" "moe_permute_f32x4"
+          "moe_permute_bf16x8" "moe_permute_f32" "moe_permute_bf16"
+          "moe_combine_f32x4" "moe_combine_bf16x8" "moe_combine_f32"
+          "moe_combine_bf16" "moe_unperm_bwd_f32x4" "moe_unperm_bwd_bf16x8"
+          "moe_unperm_bwd_f32" "moe_unperm_bwd_bf16" "moe_router_bwd"
+          "moe_swiglu_f32" "moe_swiglu_bf16" "moe_swiglu_bwd_f32"
+          "moe_swiglu_bwd_bf16" "moe_copy_spans"))
+
+  ;; Loads the module once per session.
+  (def- (moe-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (if (c/state-get st 'moe-loaded nil)
+      (c/ok-result nil)
+      (let ((r (s/q3-resolve-all! st 'moe (moe-entries))))
+        (if (c/err-p r)
+          (c/err-result "ERR_CUDA" "MoE PTX load failed")
+          (progn (c/state-put! st 'moe-loaded t) (c/ok-result nil))))))
+
+  ;; Grid blocks for a work count, capped where the kernels' stride loops
+  ;; take over. Zero work means no launch at all.
+  (def- moe-blocks (work tile) -> any
+    (if (= work 0)
+      0
+      (let ((b (/ (+ work (- tile 1)) tile)))
+        (if (> b 65535) 65535 b))))
+
+  ;; Launches one entry, treating an empty grid as success.
+  (def- (moe-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (bx any) (specs any)) -> any !e
+    (if (= gx 0)
+      (c/ok-result "")
+      (let ((r (c/launch-named! st 'moe (at (moe-entries) fn) gx gy 1 bx 0
+                                specs)))
+        (if (c/err-p r)
+          (c/err-result "ERR_CUDA" "MoE kernel launch failed")
+          (c/ok-result "")))))
+
+  ;; Pointer and signed-dimension specs.
+  (def- moe-ptr (p) -> any  (list 'ptr p))
+  (def- moe-i32s (vs) -> any  (c/map-list (lambda (v) (list 'i32 v)) vs))
+
+  ;; The dispatch guards' shared errors.
+  (def- moe-err (cls) -> any
+    (let* ((rows
+             (list
+               (list -1 "ERR_CAPTURE"
+                     "MOE_EP_FORWARD cannot run during CUDA Graph capture")
+               (list -2 "ERR_CAPTURE_ABORTED"
+                     "CUDA Graph capture aborted: call CGRAPH_END before MOE_EP_FORWARD")
+               (list -3 "ERR_NO_CUDA" "MoE requires a CUDA session")
+               (list -4 "ERR_INVALID_ARG"
+                     "MoE is not available during CUDA Graph capture")
+               (list -5 "ERR_INVALID_ARG" "invalid MoE router dimensions")
+               (list -6 "ERR_INVALID_ARG"
+                     "invalid MoE permute/combine dimensions")
+               (list -7 "ERR_INVALID_ARG"
+                     "invalid MoE router backward arguments")
+               (list -8 "ERR_STALE_HANDLE" "stale MoE tensor handle")
+               (list -9 "ERR_INVALID_ARG"
+                     "MoE tensor dtype, device, or size mismatch")))
+           (row (moe-row-find rows cls)))
+      (c/err-result (at row 1) (at row 2))))
+
+  ;; Finds an error row by class.
+  (def- moe-row-find (rows cls) -> any
+    (if (= (at (car rows) 0) cls) (car rows) (moe-row-find (cdr rows) cls)))
+
+  ;; Validates one input exactly: live, on the device, the right dtype and
+  ;; precisely the implied size. A dtype of -1 accepts f32 or bf16, and the
+  ;; caller passes a concrete dtype where the old code meant "same as the
+  ;; first input". Returns the slot or an error class.
+  (def- (moe-slot rt !e :where (c/MoeDriver rt !e)) ((st rt) (handle any) (dt any) (numel any)) -> any !e
+    (let ((s (c/tensor-get st handle)))
+      (cond ((null s) -8)
+            ((or (not (c/slot-cuda-p s))
+                 (if (< dt 0)
+                   (not (or (= (c/slot-dtype s) (c/DT-F32))
+                            (= (c/slot-dtype s) (c/DT-BF16))))
+                   (not (= (c/slot-dtype s) dt)))
+                 (not (= (c/slot-numel s) numel))
+                 (and (> numel 0) (= (c/slot-dev-ptr s) 0)))
+             -9)
+            (t s))))
+
+  ;; Validates a run of (handle dtype numel) specs, returning slots or the
+  ;; first error class. Later specs may name dtype -2 for "like the first".
+  (def- (moe-slots rt !e :where (c/MoeDriver rt !e)) ((st rt) (specs any)) -> any !e  (moe-slots-go st specs nil))
+
+  ;; Walks the specs, remembering the first slot's dtype.
+  (def- (moe-slots-go rt !e :where (c/MoeDriver rt !e)) ((st rt) (specs any) (acc any)) -> any !e
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (dt (if (= (at sp 1) -2)
+                   (if acc (c/slot-dtype (at (reverse acc) 0)) -9)
+                   (at sp 1)))
+             (s (moe-slot st (at sp 0) dt (at sp 2))))
+        (if (and (not (pairp s)) (not (null s)) (< s 0))
+          s
+          (moe-slots-go st (cdr specs) (cons s acc))))))
+
+  ;; Tells an error class apart from a slot list.
+  (def- moe-bad-p (x) -> any  (and (not (null x)) (not (pairp x))))
+
+  ;; Allocates an output tensor, keeping the core's own failure.
+  (def- (moe-alloc! rt !e :where (c/MoeDriver rt !e)) ((st rt) (dt any) (numel any)) -> any !e  (c/tensor-alloc! st dt numel))
+
+  ;; Allocates a list of (dtype numel) outputs, or frees the partial set and
+  ;; returns the failure, so callers never track half-built state.
+  (def- (moe-alloc-all! rt !e :where (c/MoeDriver rt !e)) ((st rt) (specs any)) -> any !e  (moe-alloc-go! st specs nil))
+
+  ;; Accumulates allocations with cleanup on the first failure.
+  (def- (moe-alloc-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (specs any) (acc any)) -> any !e
+    (if (null specs)
+      (c/ok-result (reverse acc))
+      (let ((r (moe-alloc! st (at (car specs) 0) (at (car specs) 1))))
+        (if (c/err-p r)
+          (progn (moe-drop-slots! st acc) r)
+          (moe-alloc-go! st (cdr specs) (cons (cdr r) acc))))))
+
+  ;; Releases tensors by slot, skipping absent ones.
+  (def- (moe-drop-slots! rt !e :where (c/MoeDriver rt !e)) ((st rt) (slots any)) -> any !e
+    (or (c/bad-each (lambda (s) (progn (if s (c/tensor-free! st (c/slot-handle s)) nil) (c/ok-result nil))) slots) (c/ok-result nil)))
+
+  ;; Releases tensors by handle.
+  (def- (moe-drop-handles! rt !e :where (c/MoeDriver rt !e)) ((st rt) (hs any)) -> any !e
+    (or (c/bad-each (lambda (h) (progn (c/tensor-free! st h) (c/ok-result nil))) hs) (c/ok-result nil)))
+
+  ;; Router shape: experts and top-k are small, tokens may be zero.
+  (def- moe-route-shape-p (tokens experts topk) -> any
+    (and (>= tokens 0) (c/in-range-p experts 1 128) (c/in-range-p topk 1 8)
+         (<= topk experts) (<= (* tokens topk) 2147483647)))
+
+  ;; Move shape, which bounds top-k the same way and needs a real width.
+  (def- moe-move-shape-p (tokens topk dim) -> any
+    (and (moe-route-shape-p tokens 128 topk) (> dim 0)))
+
+  ;; Vector width and kind for a row move. Rows that divide by the wide
+  ;; width take the vectorized kernel; the rest move scalars.
+  (def- moe-move-kind (bf16 dim) -> any
+    (let* ((w (if bf16 8 4)) (wide (= (mod dim w) 0)))
+      (list (cond ((and wide bf16) 1) (wide 0) (bf16 3) (t 2))
+            (if wide w 1))))
+
+  ;; Routing: top-k per token, per-expert counts, the auxiliary-loss parts,
+  ;; a prefix scan into offsets, and the pair layout. Seven outputs come
+  ;; back, and the counts start zeroed because the router atomically adds.
+  (def- (moe-route! rt !e :where (c/MoeDriver rt !e)) ((st rt) (lh any) (tt any) (ee any) (kk any)) -> any !e
+    (cond
+      ((not (and (c/rt-is-cuda st) (c/rt-cuda-loaded st))) (moe-err -3))
+      ((c/rt-capturing st) (moe-err -4))
+      ((not (moe-route-shape-p tt ee kk)) (moe-err -5))
+      (t (let ((s (moe-slot st lh -1 (* tt ee))))
+           (if (moe-bad-p s) (moe-err s) (moe-route-go! st s tt ee kk))))))
+
+  ;; Allocates the routing outputs and launches the four kernels.
+  (def- (moe-route-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (logits any) (tt any) (ee any) (kk any)) -> any !e
+    (let* ((rts (* tt kk))
+           (eb (/ (+ ee 31) 32))
+           (tb (if (< tt 512) (/ (+ tt 15) 16) 32))
+           (parts (* eb tb))
+           (det (c/ctx-bool st 'rt-deterministic))
+           (outs (moe-alloc-all!
+                   st (list (list (c/DT-I32) rts) (list (c/DT-F32) rts)
+                            (list (c/DT-F32) (* tt ee)) (list (c/DT-I32) ee)
+                            (list (c/DT-I32) (+ ee 1)) (list (c/DT-I32) rts)
+                            (list (c/DT-F32) 1) (list (c/DT-I32) (+ ee parts))))))
+      (if (c/err-p outs)
+        outs
+        (let* ((dev (cdr outs))
+               (p (c/map-list c/slot-dev-ptr dev))
+               (scale (if (and (> tt 0) (> kk 0))
+                        (f64/ (f64 ee) (f64* (f64 tt) (f64* (f64 tt) (f64 kk))))
+                        0.0))
+               (r (or (c/bad (moe-ensure! st)) (c/bad (if (= (* ee 4) 0) (c/ok-result "")
+                                (let ((z (c/memset! st (at p 3) (* ee 4))))
+                                  (if (c/err-p z)
+                                    (c/err-result "ERR_CUDA" "MoE clear failed")
+                                    z)))) (and (> tt 0) (or (c/bad (moe-launch!
+                              st (if (= (c/slot-dtype logits) (c/DT-BF16)) 1 0)
+                              (let ((g (/ (+ tt 3) 4))) (if (> g 432) 432 g))
+                              1 128
+                              (append (list (moe-ptr (c/slot-dev-ptr logits))
+                                            (moe-ptr (at p 0)) (moe-ptr (at p 1))
+                                            (moe-ptr (at p 2)) (moe-ptr (at p 3)))
+                                      (moe-i32s (list tt ee kk))))) (c/bad (moe-launch! st 2 eb tb 128
+                                         (append (list (moe-ptr (at p 2))
+                                                       (moe-ptr (at p 3))
+                                                       (moe-ptr (+ (at p 7)
+                                                                   (* ee 4))))
+                                                 (moe-i32s (list tt ee))
+                                                 (list (list 'f32 scale))))))) (c/bad (moe-launch! st 3 1 1 128
+                                       (append (list (moe-ptr (at p 3))
+                                                     (moe-ptr (+ (at p 7)
+                                                                 (* ee 4)))
+                                                     (moe-ptr (at p 4))
+                                                     (moe-ptr (at p 7))
+                                                     (moe-ptr (at p 6)))
+                                               (moe-i32s (list ee rts parts))))) (c/bad (moe-launch! st (if det 5 4)
+                                       (if det ee (moe-blocks rts 256))
+                                       1 256
+                                       (append (list (moe-ptr (at p 0))
+                                                     (moe-ptr (if det (at p 4)
+                                                                (at p 7)))
+                                                     (moe-ptr (at p 5)))
+                                               (moe-i32s (list rts))))) (c/ok-result nil))))
+          (moe-drop-slots! st (list (at dev 7)))
+          (if (c/err-p r)
+            (progn (moe-drop-slots! st (c/take-n dev 7)) r)
+            (c/ok-result (c/take-n dev 7)))))))
+
+  ;; Permute into expert order, or combine back with routing weights. A null
+  ;; weights handle makes combine the unit-weight inverse, which is the
+  ;; permute gradient. Permute zeroes its output first, since unrouted rows
+  ;; are never written.
+  (def- (moe-move! rt !e :where (c/MoeDriver rt !e)) ((st rt) (combine any) (xh any) (mh any) (wh any) (tt any) (kk any) (dd any)) -> any !e
+    (cond
+      ((not (and (c/rt-is-cuda st) (c/rt-cuda-loaded st))) (moe-err -3))
+      ((c/rt-capturing st) (moe-err -4))
+      ((not (moe-move-shape-p tt kk dd)) (moe-err -6))
+      (t (let* ((rts (* tt kk))
+                (s (moe-slot st xh -1 (* (if combine rts tt) dd)))
+                (m (if (moe-bad-p s) s (moe-slot st mh (c/DT-I32) rts)))
+                (w (if (and combine wh (> wh 0) (not (moe-bad-p m)))
+                     (moe-slot st wh (c/DT-F32) rts)
+                     nil)))
+           (cond ((moe-bad-p s) (moe-err s))
+                 ((moe-bad-p m) (moe-err m))
+                 ((moe-bad-p w) (moe-err w))
+                 (t (moe-move-go! st combine s m w tt kk dd rts)))))))
+
+  ;; Allocates and launches one row move.
+  (def- (moe-move-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (combine any) (s any) (m any) (w any) (tt any) (kk any) (dd any) (rts any)) -> any !e
+    (let* ((dt (c/slot-dtype s))
+           (oel (* (if combine tt rts) dd))
+           (kind (moe-move-kind (= dt (c/DT-BF16)) dd))
+           (outs (moe-alloc-all! st (list (list dt oel)))))
+      (if (c/err-p outs)
+        outs
+        (let* ((out (at (cdr outs) 0))
+               (r (or (c/bad (moe-ensure! st)) (c/bad (if (or combine (= oel 0))
+                          (c/ok-result "")
+                          (let ((z (c/memset! st (c/slot-dev-ptr out)
+                                              (* oel (c/dtype-size dt)))))
+                            (if (c/err-p z)
+                              (c/err-result "ERR_CUDA" "MoE clear failed")
+                              z)))) (c/bad (moe-launch!
+                          st (+ (if combine 10 6) (at kind 0))
+                          (moe-blocks (/ oel (at kind 1)) 256) 1 256
+                          (if combine
+                            (append (list (moe-ptr (c/slot-dev-ptr s))
+                                          (moe-ptr (c/slot-dev-ptr m))
+                                          (moe-ptr (if w (c/slot-dev-ptr w) 0))
+                                          (moe-ptr (c/slot-dev-ptr out)))
+                                    (moe-i32s (list tt kk dd)))
+                            (append (list (moe-ptr (c/slot-dev-ptr s))
+                                          (moe-ptr (c/slot-dev-ptr m))
+                                          (moe-ptr (c/slot-dev-ptr out)))
+                                    (moe-i32s (list rts kk dd)))))) (c/ok-result nil))))
+          (if (c/err-p r)
+            (progn (moe-drop-slots! st (cdr outs)) r)
+            (c/ok-result (cdr outs)))))))
+
+  ;; Unpermute backward: sorted-row gradients plus the weight gradients the
+  ;; combine consumed, one block per routed pair.
+  (def- (moe-unperm-bwd! rt !e :where (c/MoeDriver rt !e)) ((st rt) (hs any) (tt any) (kk any) (dd any)) -> any !e
+    (if (not (moe-move-shape-p tt kk dd))
+      (moe-err -6)
+      (let* ((rts (* tt kk))
+             (slots (moe-slots st (list (list (at hs 0) -1 (* tt dd))
+                                       (list (at hs 1) -2 (* rts dd))
+                                       (list (at hs 2) (c/DT-I32) rts)
+                                       (list (at hs 3) (c/DT-F32) rts)))))
+        (if (moe-bad-p slots)
+          (moe-err slots)
+          (let* ((dt (c/slot-dtype (at slots 0)))
+                 (kind (moe-move-kind (= dt (c/DT-BF16)) dd))
+                 (outs (moe-alloc-all! st (list (list dt (* rts dd))
+                                                (list (c/DT-F32) rts)))))
+            (if (c/err-p outs)
+              outs
+              (let ((r (or (c/bad (moe-ensure! st)) (c/bad (if (= (* rts dd) 0)
+                               (c/ok-result "")
+                               (c/memset! st (c/slot-dev-ptr (at (cdr outs) 0))
+                                          (* rts dd (c/dtype-size dt))))) (c/bad (moe-launch!
+                               st (+ 14 (at kind 0)) rts 1 128
+                               (append
+                                 (c/map-list (lambda (s)
+                                               (moe-ptr (c/slot-dev-ptr s)))
+                                             (append slots (cdr outs)))
+                                 (moe-i32s (list rts kk dd))))) (c/ok-result nil))))
+                (if (c/err-p r)
+                  (progn (moe-drop-slots! st (cdr outs)) r)
+                  (c/ok-result (cdr outs))))))))))
+
+  ;; Router backward through the softmax, scaled by the auxiliary gradient.
+  ;; The scale folds the load-balancing coefficient in here so the kernel
+  ;; stays a plain Jacobian product.
+  (def- (moe-router-bwd! rt !e :where (c/MoeDriver rt !e)) ((st rt) (hs any) (tt any) (ee any) (kk any) (aux any) (finite any)) -> any !e
+    (if (or (not (moe-route-shape-p tt ee kk)) (not finite))
+      (moe-err -7)
+      (let* ((rts (* tt kk))
+             (slots (moe-slots st (list (list (at hs 0) (c/DT-F32) (* tt ee))
+                                       (list (at hs 1) (c/DT-I32) rts)
+                                       (list (at hs 2) (c/DT-F32) rts)
+                                       (list (at hs 3) (c/DT-I32) ee)
+                                       (list (at hs 4) (c/DT-F32) rts)))))
+        (if (moe-bad-p slots)
+          (moe-err slots)
+          (let* ((outs (moe-alloc-all! st (list (list (c/DT-F32) (* tt ee)))))
+                 (scale (if (and (> tt 0) (> kk 0))
+                          (f64/ (f64* aux (f64 ee))
+                                (f64* (f64 tt) (f64* (f64 tt) (f64 kk))))
+                          0.0)))
+            (if (c/err-p outs)
+              outs
+              (let ((r (or (c/bad (moe-ensure! st)) (c/bad (moe-launch!
+                                   st 18 (/ (+ tt 3) 4) 1 128
+                                   (append
+                                     (c/map-list
+                                       (lambda (s) (moe-ptr (c/slot-dev-ptr s)))
+                                       (append slots (cdr outs)))
+                                     (moe-i32s (list tt ee kk))
+                                     (list (list 'f32 scale))))) (c/ok-result nil))))
+                (if (c/err-p r)
+                  (progn (moe-drop-slots! st (cdr outs)) r)
+                  (c/ok-result (cdr outs))))))))))
+
+  ;; Reads and validates the small expert schedule. Forged offsets must not
+  ;; turn into unchecked matrix addresses, so this runs before any product.
+  (def- (moe-read-offsets rt !e :where (c/MoeDriver rt !e)) ((st rt) (handle any) (rows any) (experts any)) -> any !e
+    (cond
+      ((or (< rows 0) (not (c/in-range-p experts 1 128)))
+       (c/err-result "ERR_INVALID_ARG" "invalid MoE offset dimensions"))
+      (t (let ((s (moe-slot st handle (c/DT-I32) (+ experts 1))))
+           (cond
+             ((moe-bad-p s) (moe-err s))
+             (t (let* ((sync (c/stream-sync! st))
+                       (r (if (c/err-p sync) sync
+                            (c/read-i32s st (c/slot-dev-ptr s) (+ experts 1)))))
+                  (cond
+                    ((c/err-p sync)
+                     (c/sync-err st sync "MoE offset synchronization failed"))
+                    ((c/err-p r) (c/sync-err st r "MoE offset copy failed"))
+                    ((or (not (= (at (cdr r) 0) 0))
+                         (not (= (at (cdr r) experts) rows)))
+                     (c/err-result
+                       "ERR_INVALID_ARG"
+                       "MoE offsets must start at zero and end at row count"))
+                    ((not (c/all-p (lambda (i)
+                                     (<= (at (cdr r) i) (at (cdr r) (+ i 1))))
+                                   (c/iota experts)))
+                     (c/err-result "ERR_INVALID_ARG"
+                                   "MoE offsets must be nondecreasing"))
+                    (t (c/ok-result (cdr r)))))))))))
+
+  ;; Operands and shape of a matrix product. The caller adds the scales, each
+  ;; once: the core reads the first entry of a key, so a second one is lost.
+  (def- gemm-shape (dt a b cc m n k ta tb) -> any
+    (list (cons 'dtype dt) (cons 'a a) (cons 'b b) (cons 'c cc)
+          (cons 'm m) (cons 'n n) (cons 'k k) (cons 'trans-a ta)
+          (cons 'trans-b tb)))
+
+  ;; One plain product described for the core, which owns the cuBLAS call.
+  (def- moe-gemm-spec (dt a b cc m n k ta tb) -> any
+    (append (gemm-shape dt a b cc m n k ta tb)
+            (list (cons 'alpha 1.0) (cons 'beta 0.0))))
+
+  ;; Runs products in order, naming cuBLAS in any failure.
+  (def- (moe-run-gemms! rt !e :where (c/MoeDriver rt !e)) ((st rt) (ops any)) -> any !e
+    (let ((r (or (c/bad-each (lambda (op) (c/cublas-gemm! st op)) ops) (c/ok-result nil))))
+      (if (c/err-p r)
+        (c/err-result "ERR_CUBLAS" (c/rterr-msg (cdr r)))
+        (c/ok-result ""))))
+
+  ;; Nonempty experts as (expert start count), the schedule every grouped
+  ;; path shares.
+  (def- moe-active (offsets experts) -> any
+    (c/fold-list
+      (lambda (acc e)
+        (let ((n (- (at offsets (+ e 1)) (at offsets e))))
+          (if (> n 0) (append acc (list (list e (at offsets e) n))) acc)))
+      nil (c/iota experts)))
+
+  ;; Serial per-expert projection products.
+  (def- moe-project-ops (dt x weights y offsets experts cols depth) -> any
+    (let ((es (c/dtype-size dt)))
+      (c/map-list
+        (lambda (a)
+          (moe-gemm-spec dt (+ x (* (at a 1) depth es))
+                         (+ weights (* (at a 0) cols depth es))
+                         (+ y (* (at a 1) cols es))
+                         (at a 2) cols depth nil t))
+        (moe-active offsets experts))))
+
+  ;; Projects every nonempty expert, grouped when the shape and the library
+  ;; allow it. A grouped call the library doesn't support isn't an error:
+  ;; the core reports that as ERR_UNSUPPORTED and the serial products run
+  ;; instead, exactly as the old status-code fallback did.
+  (def- (moe-project! rt !e :where (c/MoeDriver rt !e)) ((st rt) (grouped any) (dt any) (x any) (weights any) (y any) (offsets any) (experts any) (cols any) (depth any)) -> any !e
+    (let ((ops (moe-project-ops dt x weights y offsets experts cols depth)))
+      (if (not grouped)
+        (moe-run-gemms! st ops)
+        (let ((r (c/cublas-gemm-batched!
+                   st (list (cons 'dtype dt) (cons 'ops ops)
+                            (cons 'cols cols) (cons 'depth depth)))))
+          (cond ((c/ok-p r) (c/ok-result ""))
+                ((equal (c/rterr-code (cdr r)) "ERR_UNSUPPORTED")
+                 (moe-run-gemms! st ops))
+                ((equal (c/rterr-code (cdr r)) "ERR_INTERNAL")
+                 (moe-run-gemms! st ops))
+                (t (c/err-result "ERR_CUBLAS" "MoE cuBLAS grouped GEMM failed")))))))
+
+  ;; SwiGLU grid, vectorized only when the width and both pointers allow.
+  (def- moe-swiglu-blocks (dt rows hidden a b) -> any
+    (let* ((n (* rows hidden)) (w (if (= dt (c/DT-BF16)) 8 4))
+           (wide (and (= (mod hidden w) 0) (= (mod a 16) 0) (= (mod b 16) 0))))
+      (moe-blocks (if wide (/ n w) n) 256)))
+
+  ;; The experts themselves: packed gate-up, one fused activation over all
+  ;; rows, then down. Grouped products need enough active experts, aligned
+  ;; widths, and either modest weights or enough rows to amortize them.
+  (def- (moe-experts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (dt any) (x any) (gate any) (down any) (y any) (offsets any) (rows any) (experts any) (dim any) (hidden any)) -> any !e
+    (cond
+      ((= rows 0) (c/ok-result ""))
+      ((not (c/ctx-bool st 'rt-cublas-loaded))
+       (c/err-result "ERR_UNSUPPORTED" "MoE grouped GEMM requires cuBLAS"))
+      (t (let* ((n (* rows hidden))
+                (stage (moe-alloc-all! st (list (list dt (* n 2))
+                                                (list dt n)))))
+           (if (c/err-p stage)
+             stage
+             (let* ((gu (c/slot-dev-ptr (at (cdr stage) 0)))
+                    (act (c/slot-dev-ptr (at (cdr stage) 1)))
+                    (active (len (moe-active offsets experts)))
+                    (grouped (and (>= active 4) (= (mod dim 8) 0)
+                                  (= (mod hidden 8) 0)
+                                  (or (< (* dim hidden) 16777216)
+                                      (<= rows (* active 64)))))
+                    (r (or (c/bad (moe-ensure! st)) (c/bad (moe-project! st grouped dt x gate gu offsets
+                                           experts (* hidden 2) dim)) (c/bad (moe-launch!
+                               st (+ 19 (if (= dt (c/DT-BF16)) 1 0))
+                               (moe-swiglu-blocks dt rows hidden gu act)
+                               1 256
+                               (list (moe-ptr gu) (moe-ptr act)
+                                     (list 'u64 n) (list 'i32 hidden)))) (c/bad (moe-project! st grouped dt act down y offsets
+                                           experts dim hidden)) (c/ok-result nil))))
+               (moe-drop-slots! st (cdr stage))
+               r))))))
+
+  ;; Grouped dimension check with exact overflow arithmetic. Alien integers
+  ;; don't wrap, so the limits compare true products against the i64 range
+  ;; the old fixed-width checks protected.
+  (def- moe-grouped-dims (rows experts dim hidden) -> any
+    (and (>= rows 0) (c/in-range-p experts 1 128) (>= dim 1)
+         (c/in-range-p hidden 1 1073741823)
+         (<= (* experts dim) 9223372036854775807)
+         (<= (* rows dim) 9223372036854775807)
+         (<= (* experts dim hidden 2) 9223372036854775807)))
+
+  ;; Shared grouped preparation: dims, exact inputs, validated offsets.
+  (def- (moe-grouped-prep rt !e :where (c/MoeDriver rt !e)) ((st rt) (dt any) (in any) (bwd any) (rows any) (experts any) (dim any) (hidden any)) -> any !e
+    (if (not (moe-grouped-dims rows experts dim hidden))
+      (c/err-result "ERR_INVALID_ARG" "invalid MoE expert dimensions")
+      (let* ((gu (* experts dim hidden 2)) (data (* rows dim))
+             (slots (moe-slots
+                      st (append
+                           (list (list (at in 0) dt data)
+                                 (list (at in (if bwd 1 2)) dt
+                                       (if bwd data gu))
+                                 (list (at in 3) dt (if bwd gu (/ gu 2))))
+                           (if bwd (list (list (at in 4) dt (/ gu 2))) nil)))))
+        (if (moe-bad-p slots)
+          (moe-err slots)
+          (let ((offs (moe-read-offsets st (at in (if bwd 2 1)) rows experts)))
+            (if (c/err-p offs)
+              offs
+              (c/ok-result (list slots (cdr offs) gu data))))))))
+
+  ;; Grouped experts over caller-sorted rows.
+  (def- (moe-grouped! rt !e :where (c/MoeDriver rt !e)) ((st rt) (dt any) (in any) (rows any) (experts any) (dim any) (hidden any)) -> any !e
+    (let ((prep (moe-grouped-prep st dt in nil rows experts dim hidden)))
+      (if (c/err-p prep)
+        prep
+        (let* ((slots (at (cdr prep) 0))
+               (outs (moe-alloc-all! st (list (list dt (* rows dim))))))
+          (if (c/err-p outs)
+            outs
+            (let ((r (moe-experts! st dt (c/slot-dev-ptr (at slots 0))
+                                   (c/slot-dev-ptr (at slots 1))
+                                   (c/slot-dev-ptr (at slots 2))
+                                   (c/slot-dev-ptr (at (cdr outs) 0))
+                                   (at (cdr prep) 1) rows experts dim hidden)))
+              (if (c/err-p r)
+                (progn (moe-drop-slots! st (cdr outs)) r)
+                (c/ok-result (cdr outs)))))))))
+
+  ;; Zero runs for empty experts' weight gradients, coalesced so a long
+  ;; empty stretch costs one memset per gradient rather than one per expert.
+  (def- (moe-zero-runs! rt !e :where (c/MoeDriver rt !e)) ((st rt) (offsets any) (experts any) (dim any) (hidden any) (es any) (dgate any) (ddown any)) -> any !e
+    (or (c/bad-each (lambda (run) (or (c/bad (c/memset! st (+ dgate (* (at run 0) dim hidden es 2))
+                                 (* (at run 1) dim hidden es 2))) (c/bad (c/memset! st (+ ddown (* (at run 0) dim hidden es))
+                                 (* (at run 1) dim hidden es))) (c/ok-result nil))) (moe-empty-runs offsets experts 0 nil)) (c/ok-result nil)))
+
+  ;; Contiguous empty-expert runs as (first length).
+  (def- moe-empty-runs (offsets experts e acc) -> any
+    (cond ((>= e experts) (reverse acc))
+          ((not (= (at offsets e) (at offsets (+ e 1))))
+           (moe-empty-runs offsets experts (+ e 1) acc))
+          (t (let ((end (moe-empty-end offsets experts (+ e 1))))
+               (moe-empty-runs offsets experts end
+                               (cons (list e (- end e)) acc))))))
+
+  ;; The end of one empty run.
+  (def- moe-empty-end (offsets experts e) -> any
+    (if (and (< e experts) (= (at offsets e) (at offsets (+ e 1))))
+      (moe-empty-end offsets experts (+ e 1))
+      e))
+
+  ;; Grouped backward. Gate-up and the activation are recomputed from the
+  ;; caller's inputs, empty experts get zeroed gradients, and every product
+  ;; accumulates in f32 through the core's cuBLAS wrapper.
+  (def- (moe-grouped-bwd! rt !e :where (c/MoeDriver rt !e)) ((st rt) (dt any) (in any) (rows any) (experts any) (dim any) (hidden any)) -> any !e
+    (let ((prep (moe-grouped-prep st dt in t rows experts dim hidden)))
+      (if (c/err-p prep)
+        prep
+        (let* ((slots (at (cdr prep) 0)) (offsets (at (cdr prep) 1))
+               (gu-elems (at (cdr prep) 2))
+               (outs (moe-alloc-all! st (list (list dt (* rows dim))
+                                              (list dt gu-elems)
+                                              (list dt (/ gu-elems 2))))))
+          (if (c/err-p outs)
+            outs
+            (let ((r (moe-zero-runs!
+                       st offsets experts dim hidden (c/dtype-size dt)
+                       (c/slot-dev-ptr (at (cdr outs) 1))
+                       (c/slot-dev-ptr (at (cdr outs) 2)))))
+              (cond ((c/err-p r)
+                     (progn (moe-drop-slots! st (cdr outs)) r))
+                    ((= rows 0) (c/ok-result (cdr outs)))
+                    (t (moe-bwd-go! st dt slots offsets (cdr outs)
+                                    rows experts dim hidden)))))))))
+
+  ;; The backward products and activations, with staging always released.
+  (def- (moe-bwd-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (dt any) (slots any) (offsets any) (outs any) (rows any) (experts any) (dim any) (hidden any)) -> any !e
+    (let* ((n (* rows hidden))
+           (stage (moe-alloc-all! st (list (list dt (* n 2)) (list dt n)
+                                           (list dt n)))))
+      (if (c/err-p stage)
+        (progn (moe-drop-slots! st outs) stage)
+        (let* ((p (c/map-list c/slot-dev-ptr slots))
+               (o (c/map-list c/slot-dev-ptr outs))
+               (s (c/map-list c/slot-dev-ptr (cdr stage)))
+               (bf (if (= dt (c/DT-BF16)) 1 0))
+               (r (or (c/bad (moe-ensure! st)) (c/bad (moe-project! st nil dt (at p 0) (at p 2) (at s 0)
+                                      offsets experts (* hidden 2) dim)) (c/bad (moe-launch! st (+ 19 bf)
+                                     (moe-swiglu-blocks dt rows hidden
+                                                        (at s 0) (at s 1))
+                                     1 256
+                                     (list (moe-ptr (at s 0)) (moe-ptr (at s 1))
+                                           (list 'u64 n) (list 'i32 hidden)))) (c/bad (moe-run-gemms!
+                          st (moe-bwd-ops dt offsets experts dim hidden
+                                          (at p 1) (at p 3) (at s 2) (at s 1)
+                                          (at o 2) hidden dim dim hidden nil))) (c/bad (moe-launch! st (+ 21 bf)
+                                     (moe-swiglu-blocks dt rows hidden
+                                                        (at s 0) (at s 2))
+                                     1 256
+                                     (list (moe-ptr (at s 0)) (moe-ptr (at s 2))
+                                           (list 'u64 n) (list 'i32 hidden)))) (c/bad (moe-run-gemms!
+                          st (moe-bwd-ops dt offsets experts dim hidden
+                                          (at s 0) (at p 2) (at o 0) (at p 0)
+                                          (at o 1) dim (* hidden 2)
+                                          (* hidden 2) dim t))) (c/ok-result nil))))
+          (moe-drop-slots! st (cdr stage))
+          (if (c/err-p r)
+            (progn (moe-drop-slots! st outs) r)
+            (c/ok-result outs))))))
+
+  ;; One backward phase: per expert, the activation gradient product and
+  ;; the weight gradient product. Phase two reads the gate-up buffer the
+  ;; SwiGLU backward overwrote, since each lane owned its pair.
+  (def- moe-bwd-ops (dt offsets experts dim hidden a0 w0 out0 x0 dw0
+                        c1 d1 c2 d2 phase2) -> any
+    (let ((es (c/dtype-size dt)))
+      (c/fold-list
+        (lambda (acc a)
+          (let* ((e (at a 0)) (start (at a 1)) (cnt (at a 2))
+                 (xb (* start dim es)) (ab (* start hidden es))
+                 (gb (* start hidden es 2))
+                 (dwb (* e dim hidden es)) (gwb (* e dim hidden es 2))
+                 (ao (if phase2 gb xb)) (wo (if phase2 gwb dwb))
+                 (xo (if phase2 xb ab)))
+            (append acc
+                    (list (moe-gemm-spec dt (+ a0 ao) (+ w0 wo) (+ out0 xo)
+                                         cnt c1 d1 nil nil)
+                          (moe-gemm-spec dt (+ a0 ao) (+ x0 xo) (+ dw0 wo)
+                                         c2 d2 cnt t nil)))))
+        nil (moe-active offsets experts))))
+
+  ;; Copy spans in one launch. The kernel takes its schedule by value, so
+  ;; the spec carries the span list itself and the core packs it; a source
+  ;; of -1 zeroes the destination.
+  (def- (moe-copy-spans! rt !e :where (c/MoeDriver rt !e)) ((st rt) (spans any)) -> any !e
+    (cond ((null spans) (c/ok-result ""))
+          ((> (len spans) 132)
+           (c/err-result "ERR_INVALID_ARG"
+                         "MoE dispatch span count exceeds limit"))
+          (t (let* ((largest (c/fold-list (lambda (a s)
+                                            (if (> (at s 2) a) (at s 2) a))
+                                          0 spans))
+                    (gx0 (moe-blocks largest 16384))
+                    (gx (if (> gx0 32) 32 gx0)))
+               (if (= gx 0)
+                 (c/ok-result "")
+                 (let ((r (moe-ensure! st)))
+                   (if (c/err-p r)
+                     r
+                     (moe-launch! st 23 gx (len spans) 256
+                                  (list (list 'spans spans))))))))))
+
+  ;; One verified collective, tracking which sequence a failure must join.
+  ;; The core says whether the exchange was reached through its flag, because
+  ;; only the core knows how far the protocol got. The flag is cleared before
+  ;; the call: one left from an earlier collective would turn a failure before
+  ;; this exchange into one after it, and the peers would wait for a join that
+  ;; never comes.
+  (def- (moe-ep-coll! rt !e :where (c/MoeDriver rt !e)) ((st rt) (seq any) (then any) (thunk (fn () any !e))) -> any !e
+    (progn
+      (c/state-put! st 'moe-ep-next seq)
+      (let ((clear (c/dist-clear-preflight! st)))
+        (if (c/err-p clear)
+          clear
+          (let ((r (thunk)))
+            (cond ((c/ok-p r)
+                   (progn (c/state-put! st 'moe-ep-next then) r))
+                  ((c/ctx-bool st 'dist-preflight-entered)
+                   (progn (c/state-put! st 'moe-ep-next -1) r))
+                  (t r)))))))
+
+  ;; The one-shot test fault for a stage, consumed as it fires.
+  (def- (moe-ep-fault! rt !e :where (c/MoeDriver rt !e)) ((st rt) (stage any)) -> any !e
+    (if (= (c/state-get st 'moe-ep-fault 0) stage)
+      (progn
+        (c/state-put! st 'moe-ep-fault 0)
+        (c/err-result
+          "ERR_MOE_FAULT_INJECTED"
+          (cat "injected local MoE EP failure at stage "
+               (at (list "none" "pre" "dispatch" "combine" "post") stage)
+               " (MOE_EP_FAULT)")))
+      nil))
+
+  ;; Pack or unpack spans between sorted rows and per-peer padded buckets.
+  ;; Packing also zeroes each bucket's padding, so peers never read stale
+  ;; rows. The result is (ok . spans), where an empty list is the valid plan
+  ;; of a rank without tokens, or the plan error for invalid offsets.
+  (def- moe-ep-pack-spans (peer-buf sorted offsets local cap rb reverse) -> any
+    (if (or (not (= (at offsets 0) 0)) (< local 0) (> local 32))
+      (moe-ep-plan-err)
+      (moe-ep-pack-go peer-buf sorted offsets local cap rb reverse 0 nil)))
+
+  ;; The error of a span plan that would leave its buffers.
+  (def- moe-ep-plan-err () -> any
+    (c/err-result "ERR_INVALID_ARG" "MoE EP span plan failed"))
+
+  ;; One peer bucket at a time.
+  (def- moe-ep-pack-go (peer-buf sorted offsets local cap rb reverse peer acc) -> any
+    (if (>= peer 4)
+      (c/ok-result acc)
+      (let* ((base (* peer local))
+             (o0 (at offsets base))
+             (seg (c/take-n (c/drop-n offsets base) (+ local 1)))
+             (ok (and (c/all-p (lambda (i) (<= (at seg i) (at seg (+ i 1))))
+                               (c/iota local))
+                      (c/all-p (lambda (v) (and (>= v 0) (<= (- v o0) cap)))
+                               seg)))
+             (n (- (at seg local) o0))
+             (pp (+ peer-buf (* peer cap rb)))
+             (xx (+ sorted (* o0 rb))))
+        (if (not ok)
+          (moe-ep-plan-err)
+          (moe-ep-pack-go
+            peer-buf sorted offsets local cap rb reverse (+ peer 1)
+            (append acc
+                    (if (= n 0) nil
+                      (list (if reverse (list pp xx (* n rb))
+                              (list xx pp (* n rb)))))
+                    (if (or reverse (= (- cap n) 0)) nil
+                      (list (list -1 (+ pp (* n rb)) (* (- cap n) rb))))))))))
+
+  ;; Reorder spans between per-peer buckets and expert-contiguous rows. The
+  ;; gathered counts say how each expert's rows split across peers, and the
+  ;; combine direction zeroes bucket padding on the way back. The result has
+  ;; the form of moe-ep-pack-spans.
+  (def- moe-ep-reorder-spans (counts peer-buf exp-buf first local cap rb
+                                     expert-offs reverse) -> any
+    (if (or (< local 0) (> local 32) (not (= (at expert-offs 0) 0)))
+      (moe-ep-plan-err)
+      (let ((r (moe-ep-reorder-go counts peer-buf exp-buf first local cap rb
+                                  expert-offs reverse 0
+                                  (list 0 cap (* 2 cap) (* 3 cap)) nil)))
+        (cond
+          ((null r) (moe-ep-plan-err))
+          ((not reverse) (c/ok-result (at r 1)))
+          (t (c/ok-result
+               (append (at r 1)
+                       (c/fold-list
+                         (lambda (acc peer)
+                           (let ((used (at (at r 0) peer))
+                                 (lim (* (+ peer 1) cap)))
+                             (if (= (- lim used) 0)
+                               acc
+                               (append acc (list (list -1 (+ peer-buf (* used rb))
+                                                       (* (- lim used) rb)))))))
+                         nil (c/iota 4)))))))))
+
+  ;; One expert at a time, peer cursors threaded through.
+  (def- moe-ep-reorder-go (counts peer-buf exp-buf first local cap rb offs
+                                  reverse ex cursors acc) -> any
+    (if (>= ex local)
+      (list cursors acc)
+      (let ((r (moe-ep-reorder-expert counts peer-buf exp-buf first cap rb
+                                      reverse ex (at offs ex) (at offs (+ ex 1))
+                                      0 cursors acc)))
+        (if (null r)
+          nil
+          (moe-ep-reorder-go counts peer-buf exp-buf first local cap rb offs
+                             reverse (+ ex 1) (at r 0) (at r 1))))))
+
+  ;; One expert's rows from each peer, checking every count against both
+  ;; the bucket capacity and the expert's own extent.
+  (def- moe-ep-reorder-expert (counts peer-buf exp-buf first cap rb reverse
+                                      ex erow eend peer cursors acc) -> any
+    (cond
+      ((>= peer 4) (if (= erow eend) (list cursors acc) nil))
+      (t (let* ((n (at counts (+ (* peer 133) 5 first ex)))
+                (prow (at cursors peer)))
+           (if (or (< n 0) (> n (- (* (+ peer 1) cap) prow))
+                   (> n (- eend erow)) (< erow 0))
+             nil
+             (let ((pp (+ peer-buf (* prow rb)))
+                   (xx (+ exp-buf (* erow rb))))
+               (moe-ep-reorder-expert
+                 counts peer-buf exp-buf first cap rb reverse ex (+ erow n)
+                 eend (+ peer 1) (c/list-set cursors peer (+ prow n))
+                 (append acc
+                         (if (= n 0) nil
+                           (list (if reverse (list xx pp (* n rb))
+                                   (list pp xx (* n rb)))))))))))))
+
+  ;; Runs the spans of one EP stage plan, or passes on the plan's error. A
+  ;; plan without spans is a success that launches nothing.
+  (def- (moe-ep-stage! rt !e :where (c/MoeDriver rt !e)) ((st rt) (plan any)) -> any !e
+    (if (c/err-p plan) plan (moe-copy-spans! st (cdr plan))))
+
+  ;; Verifies the gathered metadata. Every rank holds identical bytes, so a
+  ;; disagreement here aborts consistently everywhere, while this rank's
+  ;; own counts not covering its routes stays a local error. Returns
+  ;; (class capacity source-offsets expert-offsets).
+  (def- moe-ep-verify (counts s dt rank) -> any
+    (let* ((ee (at s 1)) (local (/ ee 4))
+           (hdr (list ee (at s 3) (at s 4) (at s 2) dt)))
+      (if (not (and (c/in-range-p ee 4 128) (= (mod ee 4) 0)
+                    (c/in-range-p rank 0 3)
+                    (c/all-p (lambda (peer)
+                               (equal (c/take-n (c/drop-n counts (* peer 133)) 5)
+                                      hdr))
+                             (c/iota 4))
+                    (c/all-p (lambda (i)
+                               (or (< (mod i 133) 5)
+                                   (>= (mod i 133) (+ 5 ee))
+                                   (>= (at counts i) 0)))
+                             (c/iota (* 4 133)))))
+        (list -1 0 nil nil)
+        (let* ((buckets
+                 (c/map-list
+                   (lambda (peer)
+                     (c/map-list
+                       (lambda (dest)
+                         (c/fold-list
+                           (lambda (a j) (+ a (at counts (+ (* peer 133) 5 j))))
+                           0 (c/take-n (c/drop-n (c/iota ee) (* dest local))
+                                       local)))
+                       (c/iota 4)))
+                   (c/iota 4)))
+               (cap (c/fold-list (lambda (a row)
+                                   (c/fold-list (lambda (b v)
+                                                  (if (> v b) v b)) a row))
+                                 0 buckets))
+               (sent (c/map-list (lambda (row)
+                                   (c/fold-list (lambda (a v) (+ a v)) 0 row))
+                                 buckets))
+               (dests (c/map-list
+                        (lambda (d)
+                          (c/fold-list (lambda (a peer)
+                                         (+ a (at (at buckets peer) d)))
+                                       0 (c/iota 4)))
+                        (c/iota 4)))
+               (src (moe-prefix (c/map-list
+                                  (lambda (j)
+                                    (at counts (+ (* rank 133) 5 j)))
+                                  (c/iota ee)))))
+          (cond
+            ((c/any-p (lambda (v) (> v 2147483647)) (append sent dests))
+             (list -1 0 nil nil))
+            ((not (= (at src ee) (* (at s 0) (at s 2))))
+             (list 0 cap nil nil))
+            (t (list 1 cap src
+                     (moe-prefix
+                       (c/map-list
+                         (lambda (j)
+                           (c/fold-list
+                             (lambda (a peer)
+                               (+ a (at counts (+ (* peer 133) 5
+                                                  (* rank local) j))))
+                             0 (c/iota 4)))
+                         (c/iota local))))))))))
+
+  ;; Prefix offsets with a leading zero.
+  (def- moe-prefix (ns) -> any
+    (reverse (c/fold-list (lambda (acc n) (cons (+ (car acc) n) acc))
+                          (list 0) ns)))
+
+  ;; Puts the token counts of this rank behind the five header words of its
+  ;; metadata. A rank without tokens has no counts, and the header is zero.
+  (def- (moe-ep-put-counts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (send any) (count-h any) (experts any)) -> any !e
+    (if (= count-h 0)
+      (c/ok-result "")
+      (let ((r (c/memcpy-d2d! st (+ (c/slot-dev-ptr send) 20)
+                              (c/slot-dev-ptr (c/tensor-get st count-h))
+                              (* experts 4))))
+        (if (c/err-p r) (c/sync-err st r "MoE dispatch copy failed") r))))
+
+  ;; The expert-parallel exchange: metadata all-gather, dispatch all-to-all,
+  ;; local experts, combine all-to-all. Only fixed-size metadata crosses
+  ;; the host, and destinations exist before each exchange.
+  (def- (moe-ep-experts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (s any) (sorted any) (gate any) (down any) (count-h any)) -> any !e
+    (let* ((rank (c/spec-get group 'rank))
+           (meta (moe-alloc-all! st (list (list (c/DT-I32) 133)
+                                          (list (c/DT-I32) (* 133 4))))))
+      (if (c/err-p meta)
+        meta
+        (let* ((send (at (cdr meta) 0))
+               (gathered (at (cdr meta) 1))
+               (hdr (append (list (at s 1) (at s 3) (at s 4) (at s 2) dt)
+                            (c/map-list (lambda (i) 0) (c/iota 128))))
+               (r
+                 (or (c/bad (c/write-i32s! st (c/slot-dev-ptr send) hdr))
+                   (c/bad (moe-ep-put-counts! st send count-h (at s 1)))
+                   (moe-ep-fault! st 1)
+                   (c/bad (moe-ep-coll!
+                            st seq (+ seq 1)
+                            (lambda ()
+                              (c/nccl-allgather!
+                                st (list (cons 'group-id pg-id)
+                                         (cons 'seq seq)
+                                         (cons 'send (c/slot-handle send))
+                                         (cons 'recv (c/slot-handle gathered)))))))
+                   (c/ok-result nil))))
+          (if (c/err-p r)
+            (progn (moe-drop-slots! st (cdr meta)) r)
+            (moe-ep-gathered! st group pg-id seq dt s sorted gate down
+                              (cdr meta)))))))
+
+  ;; Reads the gathered counts and decides: consistent abort, local
+  ;; coverage error, one header-only exchange for an empty batch, or the
+  ;; real dispatch. The empty case still exchanges once so a peer whose
+  ;; readback failed rejects together with everyone else.
+  (def- (moe-ep-gathered! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (s any) (sorted any) (gate any) (down any) (meta any)) -> any !e
+    (let ((r (c/read-i32s st (c/slot-dev-ptr (at meta 1)) (* 133 4))))
+      (if (c/err-p r)
+        (progn (moe-drop-slots! st meta)
+               (c/sync-err st r "MoE count readback failed"))
+        (let* ((counts (cdr r))
+               (v (moe-ep-verify counts s dt (c/spec-get group 'rank))))
+          (moe-drop-slots! st meta)
+          (cond
+            ((< (at v 0) 0)
+             (progn
+               (if (c/ctx-has st 'dist-abort-consistent!)
+                 (c/ctx-call st 'dist-abort-consistent! (list group))
+                 nil)
+               (c/state-put! st 'moe-ep-next -1)
+               (c/err-result
+                 "ERR_DIST_SCHEDULE_MISMATCH"
+                 "MoE ranks disagree on the layer shape or token count metadata is invalid")))
+            ((= (at v 0) 0)
+             (c/err-result "ERR_INVALID_ARG"
+                           "MoE token counts do not cover this rank's routes"))
+            ((= (at v 1) 0)
+             (moe-ep-coll!
+               st (+ seq 1) -1
+               (lambda ()
+                 (c/ctx-call st 'dist-preflight!
+                             (list (list (cons 'group-id pg-id)
+                                         (cons 'kind 5)
+                                         (cons 'seq (+ seq 1))))))))
+            (t (moe-ep-dispatch! st group pg-id seq dt s sorted gate down
+                                 counts v)))))))
+
+  ;; Dispatch, local experts and combine over padded per-peer buckets.
+  (def- (moe-ep-dispatch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (s any) (sorted any) (gate any) (down any) (counts any) (v any)) -> any !e
+    (let* ((ee (at s 1)) (dim (at s 3)) (hidden (at s 4))
+           (local (/ ee 4)) (rank (c/spec-get group 'rank))
+           (first (* rank local)) (cap (at v 1))
+           (rows (at (at v 3) local)) (rb (* dim (c/dtype-size dt)))
+           (padded (* cap 4 dim)))
+      (if (or (> padded 9223372036854775807) (< rows 0))
+        (c/err-result "ERR_INVALID_ARG" "MoE dispatch size overflow")
+        (let ((bufs (moe-alloc-all! st (list (list dt padded)
+                                             (list dt padded)))))
+          (if (c/err-p bufs)
+            bufs
+            (let* ((send (at (cdr bufs) 0)) (recv (at (cdr bufs) 1))
+                   (r (or (c/bad (moe-ep-stage!
+                              st (moe-ep-pack-spans (c/slot-dev-ptr send)
+                                                    sorted (at v 2) local
+                                                    cap rb nil))) (c/bad (let ((f (moe-ep-fault! st 2)))
+                              (if f f (c/ok-result "")))) (c/bad (moe-ep-a2a! st pg-id (+ seq 1) (+ seq 2)
+                                         send recv)) (c/ok-result nil))))
+              (if (c/err-p r)
+                (progn (moe-drop-slots! st (cdr bufs)) r)
+                (moe-ep-local! st group pg-id seq dt s sorted gate down counts
+                               v (cdr bufs) rows rb padded))))))))
+
+  ;; One all-to-all as a tracked collective.
+  (def- (moe-ep-a2a! rt !e :where (c/MoeDriver rt !e)) ((st rt) (pg-id any) (seq any) (then any) (send any) (recv any)) -> any !e
+    (moe-ep-coll!
+      st seq then
+      (lambda ()
+        (c/nccl-alltoall! st (list (cons 'group-id pg-id) (cons 'seq seq)
+                                   (cons 'send (c/slot-handle send))
+                                   (cons 'recv (c/slot-handle recv)))))))
+
+  ;; Runs this rank's expert shard, then sends the rows home.
+  (def- (moe-ep-local! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (s any) (sorted any) (gate any) (down any) (counts any) (v any) (bufs any) (rows any) (rb any) (padded any)) -> any !e
+    (let* ((ee (at s 1)) (dim (at s 3)) (hidden (at s 4))
+           (local (/ ee 4)) (first (* (c/spec-get group 'rank) local))
+           (cap (at v 1)) (send (at bufs 0)) (recv (at bufs 1))
+           (xy (if (> rows 0)
+                 (moe-alloc-all! st (list (list dt (* rows dim))
+                                          (list dt (* rows dim))))
+                 (c/ok-result nil))))
+      (if (c/err-p xy)
+        (progn (moe-drop-slots! st bufs) xy)
+        (let* ((x (if (cdr xy) (c/slot-dev-ptr (at (cdr xy) 0)) 0))
+               (y (if (cdr xy) (c/slot-dev-ptr (at (cdr xy) 1)) 0))
+               (r (or (and (> rows 0) (or (c/bad (moe-ep-stage!
+                              st (moe-ep-reorder-spans
+                                   counts (c/slot-dev-ptr recv) x first local
+                                   cap rb (at v 3) nil))) (c/bad (moe-experts! st dt x gate down y (at v 3) rows
+                                          local dim hidden)))) (c/bad (moe-ep-stage!
+                            st (moe-ep-reorder-spans
+                                 counts (c/slot-dev-ptr send) y first local
+                                 cap rb (at v 3) t))) (c/bad (let ((f (moe-ep-fault! st 3)))
+                            (if f f (c/ok-result "")))) (c/ok-result nil))))
+          (if (c/err-p r)
+            (progn (moe-drop-slots! st (append bufs (cdr xy))) r)
+            (moe-ep-combine! st pg-id seq dt s sorted v bufs (cdr xy)
+                             rb padded))))))
+
+  ;; The combine exchange and the unpack back into sorted rows.
+  (def- (moe-ep-combine! rt !e :where (c/MoeDriver rt !e)) ((st rt) (pg-id any) (seq any) (dt any) (s any) (sorted any) (v any) (bufs any) (xy any) (rb any) (padded any)) -> any !e
+    (let* ((local (/ (at s 1) 4)) (cap (at v 1)))
+      (moe-drop-slots! st (list (at bufs 1)))
+      (let ((returned (moe-alloc-all! st (list (list dt padded)))))
+        (if (c/err-p returned)
+          (progn (moe-drop-slots! st (append (list (at bufs 0)) xy)) returned)
+          (let ((r (or (c/bad (moe-ep-a2a! st pg-id (+ seq 2) -1 (at bufs 0)
+                                      (at (cdr returned) 0))) (c/bad (moe-ep-stage!
+                           st (moe-ep-pack-spans
+                                (c/slot-dev-ptr (at (cdr returned) 0)) sorted
+                                (at v 2) local cap rb t))) (c/bad (let ((f (moe-ep-fault! st 4)))
+                           (if f f (c/ok-result "")))) (c/ok-result nil))))
+            (moe-drop-slots! st (append (cdr returned) (list (at bufs 0)) xy))
+            r)))))
+
+  ;; Layer shape check, returning the local expert count and exact input
+  ;; sizes, or an error class for shape versus overflow.
+  (def- moe-layer-dims (ep s) -> any
+    (let* ((tt (at s 0)) (ee (at s 1)) (kk (at s 2)) (dim (at s 3))
+           (hidden (at s 4)) (e (if ep (/ ee 4) ee)))
+      (cond
+        ((not (and (moe-route-shape-p tt ee kk) (>= dim 1)
+                   (c/in-range-p hidden 1 1073741823)
+                   (or (not ep) (= (mod ee 4) 0))))
+         -1)
+        ((or (> (* e dim hidden 2) 9223372036854775807)
+             (> (* tt dim) 9223372036854775807)
+             (> (* tt ee) 9223372036854775807))
+         -2)
+        (t (list e (* tt dim) (* tt ee) (* e dim hidden 2)
+                 (* e dim hidden))))))
+
+  ;; A whole MoE layer: route, permute, experts locally or across four
+  ;; ranks, combine. Zero tokens still run the EP exchanges, because peers
+  ;; may hold rows; locally they just allocate the empty output.
+  (def- (moe-layer! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (ins any) (s any)) -> any !e
+    (let ((dims (moe-layer-dims group s)))
+      (if (moe-bad-p dims)
+        (c/err-result "ERR_INVALID_ARG"
+                      (if (= dims -2) "MoE expert weight size overflow"
+                        "invalid MoE layer or expert shard shape"))
+        (let ((slots (moe-slots
+                       st (list (list (at ins 0) (if group -1 dt) (at dims 1))
+                                (list (at ins 1) -1 (at dims 2))
+                                (list (at ins 2) (if group -2 dt) (at dims 3))
+                                (list (at ins 3) (if group -2 dt)
+                                      (at dims 4))))))
+          (cond
+            ((moe-bad-p slots) (moe-err slots))
+            ((not (or (= (c/slot-dtype (at slots 0)) (c/DT-F32))
+                      (= (c/slot-dtype (at slots 0)) (c/DT-BF16))))
+             (c/err-result "ERR_INVALID_ARG" "MoE layer requires f32 or bf16"))
+            (t (moe-layer-go! st group pg-id seq
+                              (c/slot-dtype (at slots 0)) ins s slots
+                              (at dims 0))))))))
+
+  ;; Routes and permutes when there are tokens, then runs the experts.
+  (def- (moe-layer-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (ins any) (s any) (slots any) (e any)) -> any !e
+    (let* ((tt (at s 0))
+           (route (if (> tt 0) (moe-route! st (at ins 1) tt (at s 1) (at s 2))
+                    (c/ok-result nil))))
+      (if (c/err-p route)
+        route
+        (let ((sorted (if (> tt 0)
+                        (moe-move! st nil (at ins 0)
+                                   (c/slot-handle (at (cdr route) 5)) 0
+                                   tt (at s 2) (at s 3))
+                        (c/ok-result nil))))
+          (if (c/err-p sorted)
+            (progn (moe-drop-slots! st (cdr route)) sorted)
+            (moe-layer-experts! st group pg-id seq dt s slots e
+                                (cdr route) (cdr sorted)))))))
+
+  ;; Experts plus combine, releasing every internal tensor either way.
+  (def- (moe-layer-experts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (dt any) (s any) (slots any) (e any) (route any) (sorted any)) -> any !e
+    (let* ((tt (at s 0))
+           (kk (at s 2))
+           (dim (at s 3))
+           (hidden (at s 4))
+           (sorted-slot (if sorted (at sorted 0) nil))
+           (local-y nil)
+           (r (cond
+                (group
+                 (moe-ep-experts!
+                   st group pg-id seq dt s
+                   (if sorted-slot (c/slot-dev-ptr sorted-slot) 0)
+                   (c/slot-dev-ptr (at slots 2)) (c/slot-dev-ptr (at slots 3))
+                   (if route (c/slot-handle (at route 3)) 0)))
+                ((> tt 0)
+                 (let ((offs (moe-read-offsets
+                               st (c/slot-handle (at route 4)) (* tt kk)
+                               (at s 1))))
+                   (if (c/err-p offs)
+                     offs
+                     (let ((y (moe-alloc-all! st (list (list dt (* tt kk dim))))))
+                       (if (c/err-p y)
+                         y
+                         (progn
+                           (c/state-put! st 'moe-layer-y (cdr y))
+                           (moe-experts! st dt (c/slot-dev-ptr sorted-slot)
+                                         (c/slot-dev-ptr (at slots 2))
+                                         (c/slot-dev-ptr (at slots 3))
+                                         (c/slot-dev-ptr (at (cdr y) 0))
+                                         (cdr offs) (* tt kk) e dim hidden)))))))
+                (t (c/ok-result ""))))
+           (y (c/state-get st 'moe-layer-y nil))
+           (done (cond
+                   ((c/err-p r) r)
+                   ((> tt 0)
+                    (moe-move! st t
+                               (c/slot-handle (if group sorted-slot
+                                                (at y 0)))
+                               (c/slot-handle (at route 5))
+                               (c/slot-handle (at route 1))
+                               tt kk dim))
+                   (t (moe-alloc-all! st (list (list dt 0)))))))
+      (c/state-put! st 'moe-layer-y nil)
+      (if y (moe-drop-slots! st y) nil)
+      (moe-drop-slots! st (append (if sorted sorted nil)
+                                  (if route route nil)))
+      done))
+
+  ;; Completion: poison wins, then a synchronization every verb pays so the
+  ;; next call can't recycle a released allocation on another stream. An
+  ;; earlier error keeps its own message, and a collective timeout or a
+  ;; poisoned session keeps its code.
+  (def- (moe-finish! rt !e :where (c/MoeDriver rt !e)) ((st rt) (r any)) -> any !e
+    (cond
+      ((c/rt-poisoned-p st)
+       (if (c/ok-p r)
+         (c/err-result "ERR_SESSION_POISONED" "session is poisoned")
+         r))
+      (t (let ((sync (c/stream-sync! st)))
+           (if (and (c/err-p sync) (or (c/ok-p r) (c/rt-poisoned-p st)))
+             (c/sync-err st sync "MoE completion failed")
+             r)))))
+
+  ;; Aborts the communicator of a group, so its peers fail instead of waiting
+  ;; for this rank. A driver without this operation leaves them to their
+  ;; timeout.
+  (def- (moe-ep-abort! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any)) -> any !e
+    (if (c/ctx-has st 'dist-abort-comm!)
+      (c/ctx-call st 'dist-abort-comm! (list group))
+      nil))
+
+  ;; Joins the pending collective poisoned after a local EP failure, unless
+  ;; the environment asked for the old abort behavior. With a flag that
+  ;; can't be cleared the driver would skip the join and the peers would wait,
+  ;; so then the communicator is aborted instead.
+  (def- (moe-ep-reject! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any)) -> any !e
+    (let ((next (c/state-get st 'moe-ep-next -1)))
+      (cond
+        ((or (null group) (< next 0) (not (member (c/spec-get group 'aborted) '(nil 0)))
+             (not (c/live-comm-p group)))
+         nil)
+        ((equal (c/env-get st "ALIEN_ML_DIST_REJECT_TOGETHER") "0")
+         (moe-ep-abort! st group))
+        ((c/err-p (c/dist-clear-preflight! st)) (moe-ep-abort! st group))
+        (t (c/dist-join-poisoned! st (list (cons 'group-id pg-id)
+                                           (cons 'seq next)))))))
+
+  ;; The auxiliary scalar, which may spell a non-finite value: that parses,
+  ;; then fails the router-backward check rather than the parse.
+  (def- moe-aux (tok) -> any
+    (cond ((c/parse-f64 tok) (list (c/parse-f64 tok) t))
+          ((or (equal tok "nan") (equal tok "inf") (equal tok "-inf")
+               (equal tok "+inf") (equal tok "NaN") (equal tok "Inf"))
+           (list 0.0 nil))
+          (t nil)))
+
+  ;; Handles and shape for a standard verb, all or nothing. Handles must be
+  ;; nonzero on the wire even where the kernel would accept null internally.
+  (def- moe-verb-args (args nin nshape aux-p) -> any
+    (if (not (= (len args) (+ nin nshape (if aux-p 1 0))))
+      nil
+      (let ((hs (c/handles-at args 0 nin))
+            (shape (c/ints-at args nin nshape))
+            (aux (if aux-p (moe-aux (at args (+ nin nshape))) (list 0.0 t))))
+        (if (and hs shape aux (c/all-p (lambda (h) (> h 0)) hs))
+          (list hs shape aux)
+          nil))))
+
+  ;; Runs a standard verb and formats its handles, dropping outputs when
+  ;; completion fails.
+  (def- (moe-standard! rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let* ((row (moe-verb-row verb))
+           (parsed (moe-verb-args args (at row 1) (at row 2) (= (at row 0) 4))))
+      (if (null parsed)
+        (c/err-result "ERR_PARSE" "invalid arguments for MoE verb")
+        (let* ((hs (at parsed 0)) (sh (at parsed 1)) (aux (at parsed 2))
+               (op (at row 0))
+               (r (cond
+                    ((= op 0) (moe-route! st (at hs 0) (at sh 0) (at sh 1)
+                                          (at sh 2)))
+                    ((= op 1) (moe-move! st nil (at hs 0) (at hs 1) 0
+                                         (at sh 0) (at sh 1) (at sh 2)))
+                    ((= op 7) (moe-move! st t (at hs 0) (at hs 1) 0
+                                         (at sh 0) (at sh 1) (at sh 2)))
+                    ((= op 2) (moe-move! st t (at hs 0) (at hs 1) (at hs 2)
+                                         (at sh 0) (at sh 1) (at sh 2)))
+                    ((= op 3) (moe-unperm-bwd! st hs (at sh 0) (at sh 1)
+                                               (at sh 2)))
+                    ((= op 4) (moe-router-bwd! st hs (at sh 0) (at sh 1)
+                                               (at sh 2) (at aux 0)
+                                               (at aux 1)))
+                    ((= op 5) (moe-grouped! st (at row 4) hs (at sh 0)
+                                            (at sh 1) (at sh 2) (at sh 3)))
+                    (t (moe-grouped-bwd! st (at row 4) hs (at sh 0) (at sh 1)
+                                         (at sh 2) (at sh 3))))))
+          (moe-answer! st r)))))
+
+  ;; Synchronizes and turns output slots into the handle payload.
+  (def- (moe-answer! rt !e :where (c/MoeDriver rt !e)) ((st rt) (r any)) -> any !e
+    (let ((done (moe-finish! st r)))
+      (if (c/err-p done)
+        (progn (if (c/ok-p r) (moe-drop-slots! st (cdr r)) nil) done)
+        (c/ok-result (c/join-ints (c/map-list c/slot-handle (cdr r)))))))
+
+  ;; Verb table: operation, inputs, shape fields, outputs and dtype.
+  (def- moe-verb-row (verb) -> any
+    (let* ((rows (list (list "MOE_ROUTER_TOPK" 0 1 3 7 0)
+                       (list "MOE_PERMUTE_FWD" 1 2 3 1 0)
+                       (list "MOE_PERMUTE_BWD" 7 2 3 1 0)
+                       (list "MOE_UNPERMUTE_COMBINE" 2 3 3 1 0)
+                       (list "MOE_UNPERMUTE_BWD" 3 4 3 2 0)
+                       (list "MOE_ROUTER_BWD" 4 5 3 1 0)
+                       (list "MOE_GROUPED_GEMM_F32" 5 4 4 1 0)
+                       (list "MOE_GROUPED_GEMM_BF16" 5 4 4 1 8)
+                       (list "MOE_GROUPED_GEMM_BWD_F32" 6 5 4 3 0)
+                       (list "MOE_GROUPED_GEMM_BWD_BF16" 6 5 4 3 8)))
+           (hit (s/q3-table-find rows verb)))
+      (if hit (cdr hit) nil)))
+
+  ;; Layer arguments. The local form names its dtype; the EP form names the
+  ;; group and sequence instead and infers the dtype from the input.
+  (def- (moe-forward! rt !e :where (c/MoeDriver rt !e)) ((st rt) (ep any) (args any)) -> any !e
+    (if ep
+      (moe-ep-forward! st args)
+      (let* ((dt (if args (c/dtype-from-str (at args 0)) nil))
+             (hs (if (= (len args) 10) (c/handles-at args 1 4) nil))
+             (s (if (= (len args) 10) (c/ints-at args 5 5) nil)))
+        (if (or (null dt) (null hs) (null s))
+          (c/err-result "ERR_PARSE" "MOE_FORWARD bad args")
+          (moe-answer! st (moe-layer! st nil 0 0 dt hs s))))))
+
+  ;; The EP layer, with reject-together around every local failure after
+  ;; the group and sequence are known.
+  (def- (moe-ep-forward! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((pg-id (if (>= (len args) 2) (c/parse-int (at args 0)) nil))
+          (seq (if (>= (len args) 2) (c/parse-i64 (at args 1)) nil)))
+      (cond
+        ((or (< (len args) 2) (null pg-id) (null seq) (< seq 0)
+             (> seq 9223372036854775804))
+         (c/err-result "ERR_PARSE"
+                       "MOE_EP_FORWARD expects pg seq x logits gate_up down T E K D F"))
+        (t (let ((gr (c/nccl-group st pg-id)))
+             (cond
+               ((c/err-p gr) gr)
+               ((not (= (c/spec-get (cdr gr) 'world) 4))
+                (c/err-result "ERR_INVALID_ARG"
+                              "MoE expert parallelism requires four NCCL ranks"))
+               (t (moe-ep-forward-go! st (cdr gr) pg-id seq args))))))))
+
+  ;; Parses the rest inside the collective sequence, so even a bad argument
+  ;; list rejects together with the peers.
+  (def- (moe-ep-forward-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (pg-id any) (seq any) (args any)) -> any !e
+    (progn
+      (c/state-put! st 'moe-ep-next seq)
+      (c/dist-begin! st)
+      (let* ((hs (if (= (len args) 11) (c/handles-at args 2 4) nil))
+             (s (if (= (len args) 11) (c/ints-at args 6 5) nil))
+             (r (cond
+                  ((or (null hs) (null s))
+                   (c/err-result "ERR_PARSE" "MOE_EP_FORWARD bad args"))
+                  ((not (= (c/rt-active-stream-id st) 0))
+                   (c/err-result
+                     "ERR_INVALID_ARG"
+                     "MoE expert parallelism requires the default session stream"))
+                  (t (moe-layer! st group pg-id seq 0 hs s)))))
+        (if (c/err-p r) (moe-ep-reject! st group pg-id) nil)
+        (c/dist-end! st pg-id)
+        (moe-answer! st r))))
+
+  ;; Routes the MoE verbs in the old guard order. The match is exact, so the
+  ;; MOE_EP_N_ verbs of the eight-GPU module pass through. The fault verb runs
+  ;; before device checks and EP capture guards come next. The one-shot fault
+  ;; clears after every EP forward, whatever happened.
+  (def (moe-dispatch rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (cond
+      ((not (member verb (moe-verb-names))) nil)
+      ((equal verb "MOE_EP_FAULT")
+       (let ((stage (if (= (len args) 1)
+                      (moe-fault-stage (at args 0))
+                      nil)))
+         (if (null stage)
+           (c/err-result "ERR_PARSE"
+                         "MOE_EP_FAULT expects none|pre|dispatch|combine|post")
+           (progn (c/state-put! st 'moe-ep-fault stage) (c/ok-result "")))))
+      ((and (equal verb "MOE_EP_FORWARD") (c/rt-is-cuda st)
+            (c/rt-capturing st))
+       (progn (c/state-put! st 'moe-ep-fault 0) (moe-err -1)))
+      ((and (equal verb "MOE_EP_FORWARD") (c/rt-is-cuda st)
+            (c/rt-capture-aborted st))
+       (progn (c/state-put! st 'moe-ep-fault 0) (moe-err -2)))
+      ((not (and (c/rt-is-cuda st) (c/rt-cuda-loaded st)))
+       (progn (if (equal verb "MOE_EP_FORWARD")
+                (c/state-put! st 'moe-ep-fault 0) nil)
+              (moe-err -3)))
+      ((c/rt-capturing st)
+       (progn (if (equal verb "MOE_EP_FORWARD")
+                (c/state-put! st 'moe-ep-fault 0) nil)
+              (moe-err -4)))
+      ((moe-verb-row verb) (moe-standard! st verb args))
+      ((equal verb "MOE_EP_FORWARD")
+       (let ((r (moe-forward! st t args)))
+         (c/state-put! st 'moe-ep-fault 0)
+         r))
+      ((equal verb "MOE_FORWARD") (moe-forward! st nil args))
+      (t nil)))
+
+  ;; Fault stage by name.
+  (def- moe-fault-stage (name) -> any
+    (cond ((equal name "none") 0)
+          ((equal name "pre") 1)
+          ((equal name "dispatch") 2)
+          ((equal name "combine") 3)
+          ((equal name "post") 4)
+          (t nil)))
+
+  ;; ------------------------------------------------------------------
+  ;; Expert-parallel training (EP8T_*)
+  ;;
+  ;; One to sixteen ranks train a layer whose experts stay four-bit packed,
+  ;; with optional LoRA adapters in bf16 and f32 LoRA gradients. The
+  ;; forward routes, gathers counts, builds a schedule from them, exchanges
+  ;; exactly the rows each rank owns, and runs its expert shard; the
+  ;; backward either reuses cached activations or rematerializes them from
+  ;; a communication checkpoint, which is what the three cache modes mean.
+  ;; Plans live in sixty-four session slots and a backward must present the
+  ;; same key its forward stored, so a stale plan can't silently train the
+  ;; wrong shape.
+
+  ;; The eight training verbs.
+  (def ep8-verb-names () -> any
+    (list "EP8T_PREPARE" "EP8T_COMM_STATS" "EP8T_LOAD_MOE_SHARD_W4"
+          "EP8T_W4_QUANT_SYNTH" "EP8T_AUXFREE_BIAS_UPD" "EP8T_MOE_EP_FWD"
+          "EP8T_MOE_EP_BWD" "EP8T_RELEASE_CACHES"))
+
+  ;; Entries in module order.
+  (def- ep8-entries () -> any
+    (list "ep8t_route_fwd" "ep8t_route_bwd" "ep8t_aux_loss_calc"
+          "ep8t_auxfree_bias_upd" "ep8t_build_perm" "ep8t_gather_rows_bf16"
+          "ep8t_copy_spans_bf16" "ep8t_combine_fwd_bf16"
+          "ep8t_combine_bwd_bf16" "ep8t_scatter_dx_bf16"
+          "ep8t_w4_dequant_bf16" "ep8t_w4_quant_g128" "ep8t_swiglu_fwd_bf16"
+          "ep8t_swiglu_bwd_bf16"))
+
+  ;; Loads the module. Ownership is the session's own state here, so the
+  ;; old cross-session busy check has nothing left to guard.
+  (def- (ep8-ensure! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((c/state-get st 'ep8-loaded nil) (c/ok-result nil))
+      ((not (c/sm80-plus-p st))
+       (c/err-result "ERR_UNSUPPORTED"
+                     "EP8T kernels require an sm_80+ CUDA device"))
+      ((c/err-p (s/q3-resolve-all! st 'ep8-train (ep8-entries)))
+       (c/err-result "ERR_CUDA" "cuModuleLoadDataEx(ep8t) failed"))
+      (t (progn (c/state-put! st 'ep8-loaded t) (c/ok-result nil)))))
+
+  ;; One launch with the grid bounds the driver would enforce anyway, named
+  ;; here so an impossible schedule reads as an argument error.
+  (def- (ep8-launch! rt !e :where (c/MoeDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (bx any) (specs any)) -> any !e
+    (cond
+      ((or (= gx 0) (= gy 0)) (c/ok-result ""))
+      ((or (> gx 2147483647) (> gy 65535))
+       (c/err-result "ERR_INVALID_ARG"
+                     (cat "EP8T kernel grid overflow (gx=" (str gx)
+                          " gy=" (str gy) ")")))
+      (t (let ((r (c/launch-named! st 'ep8-train (at (ep8-entries) fn)
+                                   gx gy 1 bx 0 specs)))
+           (if (c/err-p r)
+             (c/err-result "ERR_CUDA" "EP8T kernel launch failed")
+             (c/ok-result ""))))))
+
+  ;; Buffer cache: one association list in session state, keyed by scratch
+  ;; or plan-cache name. Buffers grow with a quarter of headroom and fall
+  ;; back to the exact size, because training shapes creep upward and a
+  ;; failed optimistic allocation shouldn't fail the step.
+  (def- ep8-buf-find (bufs key) -> any
+    (cond ((null bufs) nil)
+          ((equal (at (car bufs) 0) key) (car bufs))
+          (t (ep8-buf-find (cdr bufs) key))))
+
+  ;; The cache without one buffer.
+  (def- ep8-bufs-without (bufs key) -> any
+    (cond ((null bufs) nil)
+          ((equal (at (car bufs) 0) key) (ep8-bufs-without (cdr bufs) key))
+          (t (cons (car bufs) (ep8-bufs-without (cdr bufs) key)))))
+
+  ;; Ensures a named buffer of at least the requested bytes. A buffer that is
+  ;; too small leaves the cache before it is freed and before the new one is
+  ;; allocated. So when both allocations fail, no later call can use the freed
+  ;; address and shutdown can't free it again.
+  (def- (ep8-buf! rt !e :where (c/MoeDriver rt !e)) ((st rt) (key any) (need any)) -> any !e
+    (let* ((want (if (> need 16) need 16))
+           (grow (+ want (/ want 4)))
+           (bufs (c/state-get st 'ep8-bufs nil))
+           (hit (ep8-buf-find bufs key)))
+      (if (and hit (>= (at hit 2) want))
+        (c/ok-result (at hit 1))
+        (progn
+          (if hit
+            (progn (c/stream-sync! st)
+                   (c/state-put! st 'ep8-bufs (ep8-bufs-without bufs key))
+                   (c/ws-release! st key (at hit 1) (at hit 2)))
+            nil)
+          (let* ((r0 (c/ws-acquire! st key grow))
+                 (r (if (c/ok-p r0) r0 (c/ws-acquire! st key want)))
+                 (cap (if (c/ok-p r0) grow want)))
+            (if (c/err-p r)
+              r
+              (progn
+                (c/state-put! st 'ep8-bufs (cons (list key (cdr r) cap) (ep8-bufs-without bufs key)))
+                (c/ok-result (cdr r)))))))))
+
+  ;; The pointer of a cached buffer, or 0 when it was never allocated.
+  (def- (ep8-buf-ptr rt !e :where (c/MoeDriver rt !e)) ((st rt) (key any)) -> any !e
+    (let ((hit (ep8-buf-find (c/state-get st 'ep8-bufs nil) key)))
+      (if hit (at hit 1) 0)))
+
+  ;; Releases buffers whose names pass a predicate, synchronizing first when
+  ;; anything real is going away.
+  (def- (ep8-release-bufs! rt !e :where (c/MoeDriver rt !e)) ((st rt) (keep-p (fn (any) any !e)) (sync-p any)) -> any !e
+    (let* ((bufs (c/state-get st 'ep8-bufs nil))
+           (gone (c/fold-list (lambda (a b)
+                                (if (keep-p (at b 0)) a
+                                  (append a (list b))))
+                              nil bufs)))
+      (if (and sync-p gone (c/rt-is-cuda st) (not (c/rt-poisoned-p st)))
+        (c/stream-sync! st)
+        nil)
+      (or (c/bad-each (lambda (b) (progn (c/ws-release! st (at b 0) (at b 1) (at b 2)) (c/ok-result nil))) gone) (c/ok-result nil))
+      (c/state-put! st 'ep8-bufs
+                    (c/fold-list (lambda (a b)
+                                   (if (keep-p (at b 0))
+                                     (append a (list b)) a))
+                                 nil bufs))))
+
+  ;; Plans: sixty-four slots, each nil or (valid cache comm key schedule).
+  (def- (ep8-plans rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (c/state-get st 'ep8-plans (c/map-list (lambda (i) nil) (c/iota 64))))
+
+  ;; Reads one plan slot.
+  (def- (ep8-plan rt !e :where (c/MoeDriver rt !e)) ((st rt) (i any)) -> any !e  (at (ep8-plans st) i))
+
+  ;; Stores one plan slot.
+  (def- (ep8-plan-put! rt !e :where (c/MoeDriver rt !e)) ((st rt) (i any) (plan any)) -> any !e
+    (c/state-put! st 'ep8-plans (c/list-set (ep8-plans st) i plan)))
+
+  ;; Plan field readers, tolerant of an empty slot.
+  (def- ep8-plan-valid (p) -> any  (and p (at p 0)))
+  (def- ep8-plan-cache (p) -> any  (and p (at p 1)))
+  (def- ep8-plan-comm (p) -> any  (and p (at p 2)))
+
+  ;; Buffer name for a plan cache entry.
+  (def- ep8-cache-key (slot name) -> any
+    (cat "ep8-plan-" (str slot) "-" name))
+
+  ;; Cleanup modes the old code had: one plan's communication cache, every
+  ;; cache, idle communication caches before a prepare, and shutdown.
+  (def- (ep8-cleanup! rt !e :where (c/MoeDriver rt !e)) ((st rt) (mode any) (slot any)) -> any !e
+    (cond
+      ((= mode 0)
+       (progn
+         (ep8-release-bufs!
+           st (lambda (k) (not (ep8-comm-key-p k slot))) nil)
+         (let ((p (ep8-plan st slot)))
+           (if p (ep8-plan-put! st slot (list (at p 0) (at p 1) nil
+                                              (at p 3) (at p 4)))
+             nil))))
+      ((= mode 3)
+       (ep8-release-bufs!
+         st (lambda (k)
+              (not (c/any-p (lambda (i)
+                              (and (not (ep8-plan-comm (ep8-plan st i)))
+                                   (ep8-comm-key-p k i)))
+                            (c/iota 64))))
+         t))
+      (t (progn
+           (ep8-release-bufs!
+             st (lambda (k) (and (= mode 2) (c/prefix-p k "ep8-scr-"))) t)
+           (c/state-put! st 'ep8-plans
+                         (c/map-list (lambda (i) nil) (c/iota 64)))))))
+
+  ;; Tells whether a buffer belongs to a plan's communication cache.
+  (def- ep8-comm-key-p (k slot) -> any
+    (and (c/prefix-p k (cat "ep8-plan-" (str slot) "-"))
+         (c/any-p (lambda (n) (equal k (ep8-cache-key slot n)))
+                  (list "c-recv" "c-ret" "c-probs" "c-ids" "c-wts" "c-perm"))))
+
+  ;; Session teardown. Pending timings are drained first, so that they can't
+  ;; show up in the counters after the reset.
+  (def- (ep8-shutdown! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (progn (ep8-drain-stats! st) (ep8-cleanup! st 4 0) t))
+
+  ;; Folds pending event timings into the stats, when the core times them.
+  (def- (ep8-drain-stats! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (if (c/ctx-has st 'cu-a2a-elapsed-ms)
+      (let ((ms (c/ctx-call st 'cu-a2a-elapsed-ms nil)))
+        (if (c/ok-p ms)
+          (c/state-put! st 'ep8-a2a-ms
+                        (f64+ (c/state-get st 'ep8-a2a-ms 0.0) (cdr ms)))
+          nil))
+      nil))
+
+  ;; Slot fit with no alignment demand; these kernels handle their own.
+  (def- ep8-fits-p (s dt need) -> any
+    (and s (= (c/slot-dtype s) dt) (>= (c/slot-numel s) need)))
+
+  ;; Outputs clear of inputs and each other. Absent slots overlap nothing.
+  (def- ep8-no-alias-p (slots out-lo n-out in-lo n-in) -> any
+    (c/all-p
+      (lambda (i)
+        (let ((oi (+ out-lo i)))
+          (and (c/all-p (lambda (j)
+                          (or (<= j i)
+                              (not (c/overlap-p (at slots oi)
+                                                (at slots (+ out-lo j))))))
+                        (c/iota n-out))
+               (c/all-p (lambda (j)
+                          (not (c/overlap-p (at slots oi)
+                                            (at slots (+ in-lo j)))))
+                        (c/iota n-in)))))
+      (c/iota n-out)))
+
+  ;; Quantizes a synthetic bf16 or f32 matrix to four-bit codes and scales.
+  (def- (ep8-quant-synth! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((n (c/parse-int (at args 3))) (k (c/parse-int (at args 4)))
+           (slots (c/slots-at st args 0 3)))
+      (cond
+        ((or (null n) (null k))
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_W4_QUANT_SYNTH expects w_src codes_u32 scales_f32 N K(%128)"))
+        ((null slots)
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_W4_QUANT_SYNTH: invalid tensor handle"))
+        ((not (and (>= n 1) (>= k 128) (= (mod k 128) 0)
+                   (or (= (c/slot-dtype (at slots 0)) (c/DT-BF16))
+                       (= (c/slot-dtype (at slots 0)) (c/DT-F32)))
+                   (ep8-fits-p (at slots 0) (c/slot-dtype (at slots 0)) (* n k))
+                   (ep8-fits-p (at slots 1) (c/DT-U32) (* n (/ k 8)))
+                   (ep8-fits-p (at slots 2) (c/DT-F32) (* n (/ k 128)))
+                   (not (c/overlap-p (at slots 1) (at slots 2)))
+                   (not (c/overlap-p (at slots 1) (at slots 0)))
+                   (not (c/overlap-p (at slots 2) (at slots 0)))
+                   (<= (/ (+ (* n (/ k 128)) 7) 8) 2147483647)))
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_W4_QUANT_SYNTH: invalid args, dtype, shape, or aliasing"))
+        (t (let ((r (ep8-ensure! st)))
+             (if (c/err-p r)
+               r
+               (ep8-launch! st 11 (/ (+ (* n (/ k 128)) 7) 8) 1 256
+                            (list (moe-ptr (c/slot-dev-ptr (at slots 0)))
+                                  (list 'u32 (if (= (c/slot-dtype (at slots 0))
+                                                    (c/DT-BF16)) 1 0))
+                                  (moe-ptr (c/slot-dev-ptr (at slots 1)))
+                                  (moe-ptr (c/slot-dev-ptr (at slots 2)))
+                                  (list 'u32 n) (list 'u32 k)))))))))
+
+  ;; The auxiliary-loss-free router bias update.
+  (def- (ep8-bias-upd! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((e (c/parse-int (at args 2)))
+           (gamma (c/parse-f64 (at args 3)))
+           (max-abs (c/parse-f64 (at args 4)))
+           (slots (c/slots-at st args 0 2)))
+      (cond
+        ((or (null e) (null gamma) (null max-abs))
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_AUXFREE_BIAS_UPD expects counts_i32 bias_f32 E gamma max_abs"))
+        ((null slots)
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_AUXFREE_BIAS_UPD: invalid tensor handle"))
+        ((not (and (c/in-range-p e 1 256) (not (f64< gamma 0.0))
+                   (f64> max-abs 0.0)
+                   (or (= (c/slot-dtype (at slots 0)) (c/DT-I32))
+                       (= (c/slot-dtype (at slots 0)) (c/DT-U32)))
+                   (ep8-fits-p (at slots 0) (c/slot-dtype (at slots 0)) e)
+                   (ep8-fits-p (at slots 1) (c/DT-F32) e)
+                   (not (c/overlap-p (at slots 0) (at slots 1)))))
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_AUXFREE_BIAS_UPD: invalid args, dtype, shape, or aliasing"))
+        (t (let ((r (ep8-ensure! st)))
+             (if (c/err-p r)
+               r
+               (ep8-launch! st 3 1 1 256
+                            (list (moe-ptr (c/slot-dev-ptr (at slots 0)))
+                                  (moe-ptr (c/slot-dev-ptr (at slots 1)))
+                                  (list 'u32 e) (list 'f32 gamma)
+                                  (list 'f32 max-abs)))))))))
+
+  ;; Streams this rank's expert shard from a checkpoint and quantizes each
+  ;; projection on the device, gate, up and down in that order.
+  (def- (ep8-load-shard! rt !e :where (c/MoeDriver rt !e)) ((st rt) (args any)) -> any !e
+    (cond
+      ((c/rt-capturing st)
+       (c/err-result "ERR_INVALID_ARG"
+                     "EP8T_LOAD_MOE_SHARD_W4 is not allowed during CUDA Graph capture"))
+      ((not (c/st-cuda-ok-p st))
+       (c/err-result "ERR_UNSUPPORTED"
+                     "EP8T kernels require an sm_80+ CUDA device"))
+      (t (let* ((r (ep8-ensure! st))
+                (file (c/st-file st (at args 0)))
+                (ia (c/ints-at args 1 5))
+                (slots (c/slots-at st (c/drop-n args 6) 0 6)))
+           (cond
+             ((c/err-p r) r)
+             ((or (null file) (null ia))
+              (c/err-result "ERR_INVALID_ARG"
+                            "EP8T_LOAD_MOE_SHARD_W4 expects fid layer e_start E_local I(%128) D(%128) gc gs uc us dc ds"))
+             ((null slots)
+              (c/err-result "ERR_INVALID_ARG"
+                            "EP8T_LOAD_MOE_SHARD_W4: invalid tensor handle"))
+             ((not (ep8-shard-dims-p ia slots))
+              (c/err-result "ERR_INVALID_ARG"
+                            "EP8T_LOAD_MOE_SHARD_W4: invalid args, dtype, shape, or aliasing"))
+             (t (let ((m (s/st-quant-ensure! st)))
+                  (if (c/err-p m) m (ep8-load-staged! st file ia slots)))))))))
+
+  ;; Shard dimensions and destination fits, all six buffers disjoint.
+  (def- ep8-shard-dims-p (ia slots) -> any
+    (let* ((el (at ia 2)) (ii (at ia 3)) (dd (at ia 4))
+           (gcw (* ii (/ dd 8))) (gsc (* ii (/ dd 128)))
+           (dcw (* dd (/ ii 8))) (dsc (* dd (/ ii 128))))
+      (and (>= (at ia 0) 0) (c/in-range-p (at ia 1) 0 1000000)
+           (c/in-range-p el 1 256) (>= ii 128) (= (mod ii 128) 0)
+           (>= dd 128) (= (mod dd 128) 0)
+           (ep8-fits-p (at slots 0) (c/DT-U32) (* el gcw))
+           (ep8-fits-p (at slots 1) (c/DT-F32) (* el gsc))
+           (ep8-fits-p (at slots 2) (c/DT-U32) (* el gcw))
+           (ep8-fits-p (at slots 3) (c/DT-F32) (* el gsc))
+           (ep8-fits-p (at slots 4) (c/DT-U32) (* el dcw))
+           (ep8-fits-p (at slots 5) (c/DT-F32) (* el dsc))
+           (ep8-no-alias-p slots 0 6 0 0))))
+
+  ;; Staging, the expert loop, and the non-finite check. When only the first
+  ;; allocation succeeds it goes back at once.
+  (def- (ep8-load-staged! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (ia any) (slots any)) -> any !e
+    (let* ((raw (c/ws-acquire! st "" (* (at ia 3) (at ia 4) 4)))
+           (eflag (if (c/ok-p raw) (c/ws-acquire! st "" 4) raw)))
+      (if (c/err-p eflag)
+        (progn
+          (if (c/ok-p raw)
+            (progn (c/stream-sync! st)
+                   (c/ws-release! st "" (cdr raw) (* (at ia 3) (at ia 4) 4)))
+            nil)
+          (c/err-result "ERR_OOM" "EP8T_LOAD_MOE_SHARD_W4: temp allocation failed"))
+        (let* ((r (if (c/err-p (c/memset! st (cdr eflag) 4))
+                    (c/err-result "ERR_CUDA"
+                                  "EP8T_LOAD_MOE_SHARD_W4: cuMemsetD32Async failed")
+                    (ep8-load-jobs! st file ia slots (cdr raw) (cdr eflag) 0)))
+               (done (if (c/err-p r) r
+                       (ep8-load-check! st (cdr eflag) (at ia 0)))))
+          (if (and (c/err-p done) (not (c/rt-poisoned-p st)))
+            (c/stream-sync! st) nil)
+          (c/ws-release! st "" (cdr raw) (* (at ia 3) (at ia 4) 4))
+          (c/ws-release! st "" (cdr eflag) 4)
+          (if (c/ok-p done)
+            (progn (c/st-note-loaded! st file (* (at ia 2) 3)) done)
+            done)))))
+
+  ;; The quantizer's error flag, with poisoning on a failed readback.
+  (def- (ep8-load-check! rt !e :where (c/MoeDriver rt !e)) ((st rt) (eflag any) (ly any)) -> any !e
+    (let ((r (c/read-i32s st eflag 1)))
+      (cond
+        ((or (c/err-p r) (c/err-p (c/stream-sync! st)))
+         (progn (c/rt-poison! st)
+                (c/err-result "ERR_SESSION_POISONED"
+                              "EP8T_LOAD_MOE_SHARD_W4: error-flag readback failed")))
+        ((not (= (at (cdr r) 0) 0))
+         (c/err-result "ERR_INVALID_ARG"
+                       (cat "EP8T_LOAD_MOE_SHARD_W4: non-finite expert weight in layer "
+                            (str ly))))
+        (t (c/ok-result "")))))
+
+  ;; Expert projections in flat order, stopping at the first problem.
+  (def- (ep8-load-jobs! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (ia any) (slots any) (raw any) (eflag any) (flat any)) -> any !e
+    (if (>= flat (* (at ia 2) 3))
+      (c/ok-result "")
+      (let ((r (ep8-load-job! st file ia slots raw eflag
+                              (/ flat 3) (mod flat 3))))
+        (if (c/err-p r) r
+          (ep8-load-jobs! st file ia slots raw eflag (+ flat 1))))))
+
+  ;; One stored projection: find it, check it, upload it whole, quantize
+  ;; into this expert's slice of the codes and scales.
+  (def- (ep8-load-job! rt !e :where (c/MoeDriver rt !e)) ((st rt) (file any) (ia any) (slots any) (raw any) (eflag any) (le any) (pr any)) -> any !e
+    (let* ((ly (at ia 0)) (e (+ (at ia 1) le)) (ii (at ia 3)) (dd (at ia 4))
+           (rows (if (< pr 2) ii dd)) (cols (if (< pr 2) dd ii))
+           (cw (if (< pr 2) (* ii (/ dd 8)) (* dd (/ ii 8))))
+           (sc (if (< pr 2) (* ii (/ dd 128)) (* dd (/ ii 128))))
+           (name (cat "model.layers." (str ly) ".mlp.experts." (str e) "."
+                      (at (list "gate_proj.weight" "up_proj.weight"
+                                "down_proj.weight") pr)))
+           (t (c/st-lookup st file name)))
+      (cond
+        ((null t)
+         (c/err-result "ERR_NOT_FOUND"
+                       (cat "EP8T_LOAD_MOE_SHARD_W4: missing expert " (str e)
+                            " in layer " (str ly))))
+        ((not (s/q3-stored-ok-p t rows cols))
+         (c/err-result "ERR_INVALID_ARG"
+                       (cat "EP8T_LOAD_MOE_SHARD_W4: bad shape/dtype for expert "
+                            (str e))))
+        (t (or (c/bad (c/st-upload!
+                   st (list (cons 'file file) (cons 'tensor t)
+                            (cons 'src-off (+ (c/spec-get t 'data-off)
+                                              (c/spec-get t 'begin)))
+                            (cons 'bytes (- (c/spec-get t 'end)
+                                            (c/spec-get t 'begin)))
+                            (cons 'dst raw)))) (c/bad (s/q3-st-launch!
+                   st 'safetensors "st_quant_w4" (* rows (/ cols 128) 32)
+                   (list (moe-ptr raw) (list 'i32 (c/spec-get t 'float-code))
+                         (moe-ptr (+ (c/slot-dev-ptr (at slots (* pr 2)))
+                                     (* le cw 4)))
+                         (moe-ptr (+ (c/slot-dev-ptr (at slots (+ (* pr 2) 1)))
+                                     (* le sc 4)))
+                         (list 'u32 rows) (list 'u32 cols) (list 'u32 128)
+                         (list 'u32 0) (moe-ptr eflag)))) (c/ok-result nil))))))
+
+  ;; A matrix product for the core. Empty dimensions are a successful no-op,
+  ;; which is how ranks with no routed rows stay in step.
+  (def- (ep8-gemm! rt !e :where (c/MoeDriver rt !e)) ((st rt) (a any) (b any) (cc any) (m any) (n any) (k any) (ta any) (tb any) (alpha any) (beta any) (c-f32 any) (strides any) (batch any)) -> any !e
+    (cond
+      ((or (<= m 0) (<= n 0) (<= k 0) (< batch 0)) (c/ok-result ""))
+      ((not (c/ctx-bool st 'rt-cublas-loaded))
+       (c/err-result "ERR_UNSUPPORTED" "EP8T requires cuBLAS GEMM API"))
+      (t (let ((r (c/cublas-gemm!
+                    st (append (gemm-shape (c/DT-BF16) a b cc m n k ta tb)
+                               (list (cons 'alpha alpha) (cons 'beta beta)
+                                     (cons 'c-dtype (if c-f32 (c/DT-F32)
+                                                      (c/DT-BF16)))
+                                     (cons 'strides strides)
+                                     (cons 'batch batch)
+                                     (cons 'compute 'f32))))))
+           (if (c/err-p r)
+             (c/err-result "ERR_CUDA"
+                           (cat "EP8T cuBLAS GEMM failed (B=" (str batch)
+                                " M=" (str m) " N=" (str n) " K=" (str k) ")"))
+             (c/ok-result ""))))))
+
+  ;; Variable-length all-to-all over bf16 rows, with no padding: a local
+  ;; copy for this rank's own bucket and ring-ordered peer transfers through
+  ;; the core. Stats count only bytes that actually crossed.
+  (def- (ep8-a2a! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (send any) (send-cnt any) (send-off any) (recv any) (recv-cnt any) (recv-off any) (d any)) -> any !e
+    (let* ((w (if group (c/spec-get group 'world) 1))
+           (rank (if group (c/spec-get group 'rank) 0))
+           (rb (* d 2)))
+      (cond
+        ((not (and (c/in-range-p w 1 16) (c/in-range-p rank 0 (- w 1))
+                   (c/all-p (lambda (v) (>= v 0))
+                            (append send-cnt send-off recv-cnt recv-off))))
+         (c/err-result "ERR_INVALID_ARG" "EP8T alltoallv schedule invalid"))
+        (t (let ((self (if (> (at send-cnt rank) 0)
+                         (c/memcpy-d2d! st (+ recv (* (at recv-off rank) rb))
+                                        (+ send (* (at send-off rank) rb))
+                                        (* (at send-cnt rank) rb))
+                         (c/ok-result ""))))
+             (cond
+               ((c/err-p self)
+                (c/err-result "ERR_CUDA" "EP8T alltoallv self copy failed"))
+               ((= w 1) (c/ok-result ""))
+               ((not (c/live-comm-p group))
+                (c/err-result "ERR_UNSUPPORTED"
+                              "EP8T alltoallv requires live NCCL P2P communicator"))
+               (t (ep8-a2a-peers! st group w rank send send-cnt send-off
+                                  recv recv-cnt recv-off d rb))))))))
+
+  ;; The peer transfers in ring order, then the stats.
+  (def- (ep8-a2a-peers! rt !e :where (c/MoeDriver rt !e)) ((st rt) (group any) (w any) (rank any) (send any) (sc any) (so any) (recv any) (rc any) (ro any) (d any) (rb any)) -> any !e
+    (let* ((ops (c/map-list
+                  (lambda (k)
+                    (let ((to (mod (+ rank k) w)) (fr (mod (- rank k) w)))
+                      (list (cons 'to to)
+                            (cons 'send-ptr (+ send (* (at so to) rb)))
+                            (cons 'send-numel (* (at sc to) d))
+                            (cons 'from fr)
+                            (cons 'recv-ptr (+ recv (* (at ro fr) rb)))
+                            (cons 'recv-numel (* (at rc fr) d)))))
+                  (c/drop-n (c/iota w) 1)))
+           (r (c/nccl-alltoallv! st (list (cons 'group group)
+                                          (cons 'dtype (c/DT-BF16))
+                                          (cons 'ops ops)))))
+      (if (c/err-p r)
+        (progn
+          (if (c/ctx-has st 'dist-abort-comm!)
+            (c/ctx-call st 'dist-abort-comm! (list group)) nil)
+          (c/err-result "ERR_DIST_NCCL"
+                        "EP8T variable-length alltoallv ncclSend/ncclRecv failed"))
+        (progn
+          (c/state-put! st 'ep8-a2a-bytes
+                        (+ (c/state-get st 'ep8-a2a-bytes 0)
+                           (c/fold-list
+                             (lambda (a p)
+                               (if (= p rank) a (+ a (* (at sc p) rb))))
+                             0 (c/iota w))))
+          (c/state-put! st 'ep8-a2a-calls
+                        (+ (c/state-get st 'ep8-a2a-calls 0) 1))
+          (c/ok-result "")))))
+
+  ;; Rows that rank p routes to expert j of e.
+  (def- ep8-count (counts e p j) -> any (at counts (+ (* p e) j)))
+
+  ;; The routing schedule from every rank's counts: send and receive
+  ;; buckets, expert offsets, and the span table that reorders received
+  ;; rows into expert-contiguous (or padded batched) layout. Batched
+  ;; products win only when the padding stays within four times the rows.
+  (def- (ep8-schedule rt !e :where (c/MoeDriver rt !e)) ((st rt) (counts any) (w any) (rank any) (e any) (el any) (d any) (inter any)) -> any !e
+    (let* ((global (c/map-list
+                     (lambda (j)
+                       (c/sum-by (lambda (p) (ep8-count counts e p j)) (c/iota w)))
+                     (c/iota e)))
+           (src-offs (moe-prefix (c/map-list
+                                   (lambda (j) (ep8-count counts e rank j))
+                                   (c/iota e))))
+           (send-cnt (c/map-list
+                       (lambda (p)
+                         (c/sum-by (lambda (le)
+                                     (ep8-count counts e rank (+ (* p el) le)))
+                                   (c/iota el)))
+                       (c/iota w)))
+           (recv-cnt (c/map-list
+                       (lambda (p)
+                         (c/sum-by (lambda (le)
+                                     (ep8-count counts e p (+ (* rank el) le)))
+                                   (c/iota el)))
+                       (c/iota w)))
+           (per-expert (c/map-list
+                         (lambda (le)
+                           (c/sum-by (lambda (p)
+                                       (ep8-count counts e p (+ (* rank el) le)))
+                                     (c/iota w)))
+                         (c/iota el)))
+           (total (c/sum-by (lambda (v) v) recv-cnt))
+           (c-max (c/fold-list (lambda (a v) (if (> v a) v a)) 0 per-expert))
+           (batched (and (> el 1) (> total 0) (> c-max 0)
+                         (c/ctx-bool st 'rt-cublas-batched)
+                         (<= (* el c-max) (+ (* total 4) 256))))
+           (rows (if batched (* el c-max) total))
+           (exp-offs (moe-prefix per-expert)))
+      (if (or (c/any-p (lambda (v) (or (< v 0) (> v 67108864))) counts)
+              (> total 2147483647) (> rows 2147483647)
+              (c/any-p (lambda (v) (> v 2147483647))
+                       (append global send-cnt recv-cnt per-expert)))
+        nil
+        (list (cons 'total-recv total)
+              (cons 'c-max (if batched c-max 0))
+              (cons 'batched batched)
+              (cons 'local-rows rows)
+              (cons 'send-cnt send-cnt)
+              (cons 'send-off (c/take-n (moe-prefix send-cnt) w))
+              (cons 'recv-cnt recv-cnt)
+              (cons 'recv-off (c/take-n (moe-prefix recv-cnt) w))
+              (cons 'exp-offs exp-offs)
+              (cons 'src-offs src-offs)
+              (cons 'global-counts global)
+              (cons 'spans (ep8-spans counts e w rank el batched c-max exp-offs
+                                      (c/take-n (moe-prefix recv-cnt) w)))
+              (cons 'recv-bytes (if (> total 0) (* total d 2) 16))
+              (cons 'local-d-bytes (if (> rows 0) (* rows d 2) 16))
+              (cons 'inter-bytes (if (> rows 0) (* rows inter 2) 16))
+              (cons 'wtmp-bytes (* (if batched el 1) inter d 2))
+              (cons 'swiglu-gx (moe-blocks (* rows inter) 256))))))
+
+  ;; Span table: for each peer bucket in order, where each expert's received
+  ;; rows start, where they belong, and how many there are.
+  (def- ep8-spans (counts e w rank el batched c-max exp-offs recv-off) -> any
+    (let ((cur (c/map-list (lambda (le)
+                             (if batched (* le c-max) (at exp-offs le)))
+                           (c/iota el))))
+      (ep8-spans-go counts e w rank el 0 recv-off cur nil)))
+
+  ;; One peer at a time, expert cursors threaded through.
+  (def- ep8-spans-go (counts e w rank el peer recv-off cur acc) -> any
+    (if (>= peer w)
+      acc
+      (let ((r (ep8-spans-peer counts e rank el peer (at recv-off peer) 0 cur acc)))
+        (ep8-spans-go counts e w rank el (+ peer 1) recv-off (at r 0) (at r 1)))))
+
+  ;; One peer's bucket, expert by expert.
+  (def- ep8-spans-peer (counts e rank el peer rcur le cur acc) -> any
+    (if (>= le el)
+      (list cur acc)
+      (let ((n (ep8-count counts e peer (+ (* rank el) le))))
+        (ep8-spans-peer
+          counts e rank el peer (+ rcur n) (+ le 1)
+          (c/list-set cur le (+ (at cur le) n))
+          (if (> n 0) (append acc (list (list rcur (at cur le) n))) acc)))))
+
+  ;; Argument layout for the training verbs. Scalars bracket the slots: the
+  ;; group, sequence and plan first, then handles, then the shape, with the
+  ;; LoRA scale before norm_topk and the auxiliary scale last.
+  (def- ep8-parse-moe (bwd args) -> any
+    (let* ((pre (if bwd 3 4)) (n-sl (if bwd 28 24))
+           (base (+ pre n-sl))
+           (ints (append (c/ints-at args 0 1) (list 0)))
+           (pg (c/parse-int (at args 0)))
+           (seq (c/parse-i64 (at args 1)))
+           (plan (c/parse-int (at args 2)))
+           (cache (if bwd 0 (c/parse-int (at args 3))))
+           (shape (c/ints-at args base 6))
+           (norm (c/parse-int (at args (+ base 7))))
+           (alpha (c/parse-f64 (at args (+ base 6))))
+           (aux (c/parse-f64 (at args (+ base 8)))))
+      (if (or (null pg) (null seq) (null plan) (null cache) (null shape)
+              (null norm) (null alpha) (null aux)
+              (not (c/in-range-p plan 0 63))
+              (and (not bwd) (not (c/in-range-p cache 0 2)))
+              (c/any-p (lambda (a) (> (len a) 31))
+                       (append (c/take-n args pre)
+                               (c/take-n (c/drop-n args base) 6)
+                               (list (at args (+ base 7))))))
+        nil
+        (list pg seq plan cache shape norm alpha aux pre n-sl))))
+
+  ;; Which handles may be null: the router bias and the auxiliary outputs
+  ;; forward, and every LoRA buffer when the rank is zero.
+  (def- ep8-optional-p (bwd r i) -> any
+    (or (and (= r 0) (c/in-range-p i 9 14))
+        (and (not bwd) (or (= i 2) (= i 22) (= i 23)))
+        (and bwd (= r 0) (c/in-range-p i 22 27))))
+
+  ;; Shape, slot and aliasing validation. Returns an error class or the
+  ;; derived sizes both directions share.
+  (def- ep8-validate (bwd w shape norm aux slots plan key-ok) -> any
+    (let* ((tt (at shape 0)) (d (at shape 1)) (inter (at shape 2))
+           (e (at shape 3)) (k (at shape 4)) (r (at shape 5))
+           (el (if (> w 0) (/ e w) 0)) (tk (* tt k)))
+      (cond
+        ((not (and (c/in-range-p w 1 16) (c/in-range-p tt 1 262144)
+                   (c/in-range-p d 128 65536) (= (mod d 128) 0)
+                   (c/in-range-p inter 128 65536) (= (mod inter 128) 0)
+                   (c/in-range-p e 1 256) (= (mod e w) 0)
+                   (c/in-range-p k 1 16) (<= k e) (c/in-range-p r 0 256)
+                   (or (= norm 0) (= norm 1)) (not (f64< aux 0.0))
+                   (<= (* tk w (if (> d inter) d inter) 2) 68719476736)))
+         -1)
+        ((and bwd (not (and (ep8-plan-valid plan)
+                            (or (ep8-plan-cache plan) (ep8-plan-comm plan))
+                            key-ok)))
+         -2)
+        ((not (ep8-base-slots-p bwd tt d inter e el slots)) -3)
+        ((not (if bwd
+                (and (ep8-fits-p (at slots 15) (c/DT-F32) (* tt e))
+                     (ep8-fits-p (at slots 16) (c/DT-I32) tk)
+                     (ep8-fits-p (at slots 17) (c/DT-F32) tk)
+                     (ep8-fits-p (at slots 18) (c/DT-I32) tk)
+                     (ep8-fits-p (at slots 19) (c/DT-BF16) (* tk d))
+                     (ep8-fits-p (at slots 20) (c/DT-BF16) (* tt d))
+                     (ep8-fits-p (at slots 21) (c/DT-F32) (* e d))
+                     (ep8-no-alias-p slots 20 8 0 20))
+                (and (ep8-fits-p (at slots 15) (c/DT-F32) (* tt e))
+                     (ep8-fits-p (at slots 16) (c/DT-I32) tk)
+                     (ep8-fits-p (at slots 17) (c/DT-F32) tk)
+                     (ep8-fits-p (at slots 18) (c/DT-I32) tk)
+                     (ep8-fits-p (at slots 19) (c/DT-I32) tk)
+                     (ep8-fits-p (at slots 20) (c/DT-BF16) (* tk d))
+                     (ep8-fits-p (at slots 21) (c/DT-BF16) (* tt d))
+                     (or (null (at slots 22))
+                         (ep8-fits-p (at slots 22) (c/DT-F32) 1))
+                     (or (null (at slots 23))
+                         (ep8-fits-p (at slots 23) (c/DT-I32) e))
+                     (ep8-no-alias-p slots 15 9 0 15))))
+         -3)
+        ((and (> r 0) (not (ep8-lora-slots-p bwd slots el r d inter))) -4)
+        (t (list el tk (* tk d 2) (* tt e 4) (/ (+ tt 3) 4))))))
+
+  ;; Inputs both directions share: tokens, router, packed experts.
+  (def- ep8-base-slots-p (bwd tt d inter e el slots) -> any
+    (let ((gcw (* inter (/ d 8))) (gsc (* inter (/ d 128)))
+          (dcw (* d (/ inter 8))) (dsc (* d (/ inter 128))))
+      (and (ep8-fits-p (at slots 0) (c/DT-BF16) (* tt d))
+           (ep8-fits-p (at slots 1) (c/DT-BF16) (* e d))
+           (ep8-fits-p (at slots 3) (c/DT-U32) (* el gcw))
+           (ep8-fits-p (at slots 4) (c/DT-F32) (* el gsc))
+           (ep8-fits-p (at slots 5) (c/DT-U32) (* el gcw))
+           (ep8-fits-p (at slots 6) (c/DT-F32) (* el gsc))
+           (ep8-fits-p (at slots 7) (c/DT-U32) (* el dcw))
+           (ep8-fits-p (at slots 8) (c/DT-F32) (* el dsc))
+           (if bwd
+             (ep8-fits-p (at slots 2) (c/DT-BF16) (* tt d))
+             (or (null (at slots 2)) (ep8-fits-p (at slots 2) (c/DT-F32) e))))))
+
+  ;; LoRA adapters and, backward, their f32 gradients.
+  (def- ep8-lora-slots-p (bwd slots el r d inter) -> any
+    (let ((nrd (* el r d)) (nri (* el r inter))
+          (sizes (list (* el r d) (* el r inter) (* el r d) (* el r inter)
+                       (* el r inter) (* el r d))))
+      (and (c/all-p (lambda (i)
+                      (ep8-fits-p (at slots (+ 9 i)) (c/DT-BF16) (at sizes i)))
+                    (c/iota 6))
+           (or (not bwd)
+               (c/all-p (lambda (i)
+                          (ep8-fits-p (at slots (+ 22 i)) (c/DT-F32)
+                                      (at sizes i)))
+                        (c/iota 6))))))
+
+  ;; Preparation shared by both directions: scalars, group, slots, the
+  ;; backward key check, validation and the module.
+  (def- (ep8-prep rt !e :where (c/MoeDriver rt !e)) ((st rt) (bwd any) (args any)) -> any !e
+    (cond
+      ((c/rt-capturing st)
+       (c/err-result "ERR_INVALID_ARG"
+                     "EP8T_MOE_EP is not allowed during CUDA Graph capture"))
+      ((null (ep8-parse-moe bwd args))
+       (c/err-result "ERR_PARSE" "EP8T_MOE_EP: bad scalar arguments"))
+      (t (let* ((sv (ep8-parse-moe bwd args))
+                (pg-id (at sv 0))
+                (gr (if (>= pg-id 0) (c/nccl-group st pg-id)
+                      (c/ok-result nil))))
+           (if (c/err-p gr)
+             gr
+             (ep8-prep-go st bwd args sv (cdr gr)))))))
+
+  ;; Slots and validation once the scalars and group are known.
+  (def- (ep8-prep-go rt !e :where (c/MoeDriver rt !e)) ((st rt) (bwd any) (args any) (sv any) (group any)) -> any !e
+    (let* ((w (if group (c/spec-get group 'world) 1))
+           (rank (if group (c/spec-get group 'rank) 0))
+           (shape (at sv 4)) (pre (at sv 8)) (n-sl (at sv 9))
+           (rs (c/map-list
+                 (lambda (i)
+                   (if (ep8-optional-p bwd (at shape 5) i)
+                     (c/optional-slot-at st args (+ pre i))
+                     (let ((s (c/slot-at st args (+ pre i))))
+                       (cons (not (null s)) s))))
+                 (c/iota n-sl)))
+           (plan (ep8-plan st (at sv 2)))
+           (key (list w rank (at shape 3)
+                      (if (> w 0) (/ (at shape 3) w) 0)
+                      (at shape 0) (at shape 1) (at shape 2) (at shape 4)))
+           (key-ok (and plan
+                        (equal (list (at (at plan 3) 0) (at (at plan 3) 1)
+                                     (at (at plan 3) 2) (at (at plan 3) 4)
+                                     (at (at plan 3) 5) (at (at plan 3) 6)
+                                     (at (at plan 3) 7))
+                               (list w rank (at shape 3) (at shape 0)
+                                     (at shape 1) (at shape 2) (at shape 4))))))
+      (cond
+        ((not (c/all-p (lambda (r) (car r)) rs))
+         (c/err-result "ERR_STALE_HANDLE" "EP8T_MOE_EP: invalid handle"))
+        (t (let* ((slots (c/map-list (lambda (r) (cdr r)) rs))
+                  (v (ep8-validate bwd w shape (at sv 5) (at sv 7) slots
+                                   plan key-ok)))
+             (cond
+               ((moe-bad-p v)
+                (c/err-result
+                  "ERR_INVALID_ARG"
+                  (at (list "EP8T_MOE: invalid dims/hyperparams"
+                            "EP8T_MOE_EP_BWD: missing or mismatched cached forward plan"
+                            "EP8T_MOE_EP: dtype/shape/aliasing mismatch"
+                            "EP8T_MOE_EP: LoRA buffer shape mismatch")
+                      (- (- 0 v) 1))))
+               (t (or (c/bad (ep8-ensure! st))
+                      (c/ok-result
+                        (list (cons 'sv sv) (cons 'group group) (cons 'w w)
+                              (cons 'rank rank) (cons 'slots slots)
+                              (cons 'ptrs (c/map-list
+                                            (lambda (s)
+                                              (if s (c/slot-dev-ptr s) 0))
+                                            slots))
+                              (cons 'key key) (cons 'mp v)
+                              (cons 'bwd bwd)))))))))))
+
+  ;; A named scratch buffer, by its old index so cache names stay stable.
+  (def- (ep8-scr! rt !e :where (c/MoeDriver rt !e)) ((st rt) (i any) (bytes any)) -> any !e  (ep8-buf! st (cat "ep8-scr-" (str i)) bytes))
+
+  ;; Scratch for one direction, in the order the execution reads it. The
+  ;; variable tail (LoRA temporaries, span table, rematerialized
+  ;; activations) is appended only when the shape needs it.
+  (def- (ep8-stage-bufs! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (mode any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv))
+           (shape (at sv 4))
+           (mp (c/spec-get x 'mp))
+           (plan (ep8-plan st (at sv 2)))
+           (sc (at plan 4))
+           (bwd (c/spec-get x 'bwd))
+           (r (at shape 5))
+           (rows (c/spec-get sc 'local-rows))
+           (reqs (if bwd
+                   (ep8-bwd-reqs sv shape mp sc mode r rows)
+                   (ep8-fwd-reqs sv shape mp sc mode r rows)))
+           (rs (c/map-list (lambda (q) (ep8-buf! st (at q 0) (at q 1)))
+                           reqs)))
+      (if (c/any-p c/err-p rs)
+        (c/err-result "ERR_OOM" "EP8T_MOE_EP: stage buffer allocation failed")
+        (c/ok-result (c/map-list (lambda (q) (cdr q)) rs)))))
+
+  ;; Forward buffer requests: received rows, local layout, down output,
+  ;; activations, dequantized weights, then the variable tail. Cache mode
+  ;; one puts the activations in the plan instead of scratch.
+  (def- ep8-fwd-reqs (sv shape mp sc mode r rows) -> any
+    (let ((cache (= mode 1)) (slot (at sv 2)))
+      (append
+        (list (list "ep8-scr-4" (c/spec-get sc 'recv-bytes))
+              (list (if cache (ep8-cache-key slot "c-local-x") "ep8-scr-8")
+                    (c/spec-get sc 'local-d-bytes))
+              (list "ep8-scr-9" (c/spec-get sc 'local-d-bytes))
+              (list (if cache (ep8-cache-key slot "c-gate") "ep8-scr-10")
+                    (c/spec-get sc 'inter-bytes))
+              (list (if cache (ep8-cache-key slot "c-up") "ep8-scr-11")
+                    (c/spec-get sc 'inter-bytes))
+              (list (if cache (ep8-cache-key slot "c-act") "ep8-scr-12")
+                    (c/spec-get sc 'inter-bytes))
+              (list "ep8-scr-5" (c/spec-get sc 'wtmp-bytes)))
+        (if (and (> r 0) (> rows 0))
+          (list (list "ep8-scr-6" (* rows r 2))) nil)
+        (if (> (len (c/spec-get sc 'spans)) 0)
+          (list (list "ep8-scr-2" (* (len (c/spec-get sc 'spans)) 12)))
+          nil))))
+
+  ;; Backward requests, including rematerialized activations when the plan
+  ;; came from a communication checkpoint.
+  (def- ep8-bwd-reqs (sv shape mp sc mode r rows) -> any
+    (let ((tt (at shape 0)) (e (at shape 3)) (tk (at mp 1)))
+      (append
+        (list (list "ep8-scr-13" (* tk 4))
+              (list "ep8-scr-14" (at mp 2))
+              (list "ep8-scr-15" (* tt e 2))
+              (list "ep8-scr-16" (* e 4))
+              (list "ep8-scr-17" (c/spec-get sc 'recv-bytes))
+              (list "ep8-scr-18" (c/spec-get sc 'local-d-bytes))
+              (list "ep8-scr-19" (c/spec-get sc 'local-d-bytes))
+              (list "ep8-scr-20" (c/spec-get sc 'inter-bytes))
+              (list "ep8-scr-21" (c/spec-get sc 'inter-bytes))
+              (list "ep8-scr-22" (c/spec-get sc 'inter-bytes))
+              (list "ep8-scr-23" (at mp 2))
+              (list "ep8-scr-5" (c/spec-get sc 'wtmp-bytes)))
+        (if (and (> r 0) (> rows 0))
+          (list (list "ep8-scr-7" (* rows r 2))
+                (list "ep8-scr-6" (* rows r 2)))
+          nil)
+        (if (> (len (c/spec-get sc 'spans)) 0)
+          (list (list "ep8-scr-2" (* (len (c/spec-get sc 'spans)) 12)))
+          nil)
+        (if (not (= mode 0))
+          (list (list "ep8-scr-8" (c/spec-get sc 'local-d-bytes))
+                (list "ep8-scr-10" (c/spec-get sc 'inter-bytes))
+                (list "ep8-scr-11" (c/spec-get sc 'inter-bytes))
+                (list "ep8-scr-12" (c/spec-get sc 'inter-bytes)))
+          nil))))
+
+  ;; Binds the stage: where activations live, the six projection contexts,
+  ;; and whether this forward checkpoints its communication state.
+  (def- (ep8-stage rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (mode any) (bufs any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (bwd (c/spec-get x 'bwd))
+           (plan (ep8-plan st (at sv 2))) (sc (at plan 4))
+           (r (at shape 5)) (rows (c/spec-get sc 'local-rows))
+           (base (if bwd 12 7))
+           (scratch (if (and (> r 0) (> rows 0)) (if bwd 2 1) 0))
+           (span-i (+ base scratch))
+           (rm (+ span-i (if (> (len (c/spec-get sc 'spans)) 0) 1 0)))
+           (remat (and bwd (not (= mode 0))))
+           (slot (at sv 2))
+           (acts (cond ((not bwd) (list (at bufs 1) (at bufs 3) (at bufs 4)
+                                        (at bufs 5)))
+                       (remat (list (at bufs rm) (at bufs (+ rm 1))
+                                    (at bufs (+ rm 2)) (at bufs (+ rm 3))))
+                       (t (list (ep8-buf-ptr st (ep8-cache-key slot "c-local-x"))
+                                (ep8-buf-ptr st (ep8-cache-key slot "c-gate"))
+                                (ep8-buf-ptr st (ep8-cache-key slot "c-up"))
+                                (ep8-buf-ptr st (ep8-cache-key slot "c-act"))))))
+           (ckpt (and (= mode 2) (not bwd)
+                      (not (equal (c/env-get st "ALIEN_ML_EP8_FORCE_REMAT")
+                                  "1")))))
+      (list (cons 'bufs bufs) (cons 'acts acts)
+            (cons 'spans-ptr (if (> (len (c/spec-get sc 'spans)) 0)
+                               (at bufs span-i) 0))
+            (cons 'zero-words (if (c/spec-get sc 'batched)
+                                (/ (* rows (at shape 1)) 2) 0))
+            (cons 'iterations (if (c/spec-get sc 'batched) 1 (at (at plan 3) 3)))
+            (cons 'ckpt ckpt)
+            (cons 'save-bytes (if (and ckpt (> (c/spec-get sc 'total-recv) 0))
+                                (* (c/spec-get sc 'total-recv) (at shape 1) 2)
+                                0))
+            (cons 'wtmp (at bufs (- base 1)))
+            (cons 'htmp (if (> scratch 0) (at bufs (- span-i 1)) 0))
+            (cons 'gtmp (if (= scratch 2) (at bufs 12) 0))
+            (cons 'proj
+                  (append
+                    (list (list (at acts 0) (at acts 1) 0)
+                          (list (at acts 0) (at acts 2) 0)
+                          (list (at acts 3) (at bufs 2) 0))
+                    (if bwd
+                      (list (list (at acts 3) (at bufs 5) (at bufs 7))
+                            (list (at acts 0) (at bufs 8) (at bufs 6))
+                            (list (at acts 0) (at bufs 9) (at bufs 6)))
+                      (list (list 0 0 0) (list 0 0 0) (list 0 0 0))))))))
+
+  ;; One projection kind across experts: dequantize the packed weights, then
+  ;; the dense product and whatever LoRA products the direction needs.
+  ;; Batched layout does every expert in one strided call each.
+  (def- (ep8-proj! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (kind any)) -> any !e
+    (or (c/bad-each (lambda (le) (ep8-proj-one! st x stage kind le)) (c/iota (c/spec-get stage 'iterations))) (c/ok-result nil)))
+
+  ;; One expert's (or the whole batch's) dequantize and products.
+  (def- (ep8-proj-one! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (kind any) (le any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4))
+           (plan (ep8-plan st (at sv 2))) (sc (at plan 4))
+           (el (at (at plan 3) 3)) (d (at shape 1)) (inter (at shape 2))
+           (r (at shape 5)) (bat (c/spec-get sc 'batched))
+           (cm (c/spec-get sc 'c-max))
+           (offs (c/spec-get sc 'exp-offs))
+           (m (if bat cm (- (at offs (+ le 1)) (at offs le)))))
+      (if (<= m 0)
+        (c/ok-result "")
+        (ep8-proj-go! st x stage kind le m (if bat 0 (at offs le))))))
+
+  ;; Byte offset of one expert, which a batched call covers with strides.
+  (def- ep8-off (bat v) -> any (if bat 0 v))
+
+  ;; The products themselves, with strides only where batching needs them.
+  (def- (ep8-proj-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (kind any) (le any) (m any) (r0 any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (plan (ep8-plan st (at sv 2))) (sc (at plan 4))
+           (el (at (at plan 3) 3)) (d (at shape 1)) (inter (at shape 2))
+           (r (at shape 5)) (alpha (at sv 6)) (bat (c/spec-get sc 'batched))
+           (bwd (>= kind 3)) (dn (or (= kind 2) (= kind 3)))
+           (n-out (if dn d inter)) (k-in (if dn inter d))
+           (cw (* n-out (/ k-in 8))) (scw (* n-out (/ k-in 128)))
+           (ctx (at (c/spec-get stage 'proj) kind))
+           (c-idx (at (list 3 5 7 7 3 5) kind))
+           (a-idx (at (list 9 11 13 13 9 11) kind))
+           (da-idx (cond ((= kind 3) 26) ((= kind 4) 22) (t 24)))
+           (codes (+ (at ptrs c-idx) (ep8-off bat (* le cw 4))))
+           (scales (+ (at ptrs (+ c-idx 1)) (ep8-off bat (* le scw 4))))
+           (a16 (if (> r 0) (+ (at ptrs a-idx) (ep8-off bat (* le r k-in 2))) 0))
+           (b16 (if (> r 0) (+ (at ptrs (+ a-idx 1))
+                               (ep8-off bat (* le n-out r 2))) 0))
+           (da (if (and bwd (> r 0))
+                 (+ (at ptrs da-idx) (ep8-off bat (* le r k-in 4))) 0))
+           (db (if (and bwd (> r 0))
+                 (+ (at ptrs (+ da-idx 1)) (ep8-off bat (* le n-out r 4))) 0))
+           (xp (+ (at ctx 0) (ep8-off bat (* r0 k-in 2))))
+           (yp (+ (at ctx 1) (ep8-off bat (* r0 n-out 2))))
+           (dxp (+ (at ctx 2) (ep8-off bat (* r0 k-in 2))))
+           (wtmp (c/spec-get stage 'wtmp)) (htmp (c/spec-get stage 'htmp))
+           (gtmp (c/spec-get stage 'gtmp))
+           (batch (if bat el 0))
+           (lora (and (> r 0) (not (f64= alpha 0.0)))))
+      (or (c/bad (ep8-launch! st 10
+                               (moe-blocks (* (if bat (* el n-out) n-out)
+                                              (/ k-in 8)) 256)
+                               1 256
+                               (list (moe-ptr codes) (moe-ptr scales)
+                                     (moe-ptr wtmp)
+                                     (list 'u32 (if bat (* el n-out) n-out))
+                                     (list 'u32 k-in))))
+        (if (not bwd)
+          (or (c/bad (ep8-gemm! st xp wtmp yp m n-out k-in nil t 1.0 0.0 nil
+                              (list (* m k-in) (* n-out k-in) (* m n-out)) batch))
+              (and lora
+                   (or (c/bad (ep8-gemm! st xp a16 htmp m r k-in nil t 1.0 0.0 nil
+                              (list (* m k-in) (* r k-in) (* m r)) batch))
+                       (c/bad (ep8-gemm! st htmp b16 yp m n-out r nil t alpha 1.0 nil
+                              (list (* m r) (* n-out r) (* m n-out)) batch)))))
+          (or (c/bad (ep8-gemm! st yp wtmp dxp m k-in n-out nil nil 1.0 (if (= kind 5) 1.0 0.0) nil
+                              (list (* m n-out) (* n-out k-in) (* m k-in)) batch))
+              (and lora
+                   (or (c/bad (ep8-gemm! st yp b16 gtmp m r n-out nil nil 1.0 0.0 nil
+                              (list (* m n-out) (* n-out r) (* m r)) batch))
+                       (c/bad (ep8-gemm! st gtmp a16 dxp m k-in r nil nil alpha 1.0 nil
+                              (list (* m r) (* r k-in) (* m k-in)) batch))
+                       (c/bad (ep8-gemm! st xp a16 htmp m r k-in nil t 1.0 0.0 nil
+                              (list (* m k-in) (* r k-in) (* m r)) batch))
+                       (c/bad (ep8-gemm! st yp htmp db n-out r m t nil alpha 0.0 t
+
+                              (list (* m n-out) (* m r) (* n-out r)) batch))
+                       (c/bad (ep8-gemm! st gtmp xp da r k-in m t nil alpha 0.0 t
+                              (list (* m r) (* m k-in) (* r k-in)) batch))))))
+        (c/ok-result nil))))
+
+  ;; Memset with the caller's message, in words like the old launch.
+  (def- (ep8-zero! rt !e :where (c/MoeDriver rt !e)) ((st rt) (ptr any) (words any) (msg any)) -> any !e
+    (let ((r (c/memset! st ptr (* words 4))))
+      (if (c/err-p r) (c/err-result "ERR_CUDA" msg) r)))
+
+  ;; Uploads host schedule words, spans flattened to triples.
+  (def- (ep8-upload! rt !e :where (c/MoeDriver rt !e)) ((st rt) (ptr any) (values any) (msg any)) -> any !e
+    (let ((r (c/write-i32s! st ptr values)))
+      (if (c/err-p r) (c/err-result "ERR_CUDA" msg) r)))
+
+  ;; Span move between received and local layout, zeroing padded local rows
+  ;; first when the destination is the local layout.
+  (def- (ep8-move! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (a any) (b any) (reverse any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv))
+           (sc (at (ep8-plan st (at sv 2)) 4))
+           (spans (c/spec-get sc 'spans))
+           (zw (c/spec-get stage 'zero-words)))
+      (or
+        (and (not reverse)
+          (not (= zw 0))
+          (c/bad (ep8-zero! st b zw
+(if (= b (at (c/spec-get stage 'acts) 0))
+"EP8T: zero padded local_x failed"
+"EP8T_MOE_EP_BWD: zero padded local_dy failed"))))
+        (and (not (null spans)) (c/bad (ep8-launch! st 6 (len spans) 1 256
+(list (moe-ptr a) (moe-ptr b)
+(moe-ptr (c/spec-get stage 'spans-ptr))
+(list 'u32 (len spans))
+(list 'u32 (at (at sv 4) 1))
+(list 'u32 (if reverse 1 0))))))
+        (c/ok-result nil))))
+
+  ;; The local expert block: reorder in, gate and up, SwiGLU.
+  (def- (ep8-local! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (recv any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (sc (at (ep8-plan st (at sv 2)) 4))
+           (acts (c/spec-get stage 'acts))
+           (elems (* (c/spec-get sc 'local-rows) (at (at sv 4) 2))))
+      (or (c/bad (ep8-move! st x stage recv (at acts 0) nil)) (c/bad (ep8-proj! st x stage 0)) (c/bad (ep8-proj! st x stage 1)) (and (not (= elems 0)) (c/bad (ep8-launch! st 12 (c/spec-get sc 'swiglu-gx) 1 256
+                                 (list (moe-ptr (at acts 1))
+                                       (moe-ptr (at acts 2))
+                                       (moe-ptr (at acts 3))
+                                       (list 'u64 elems))))) (c/ok-result nil))))
+
+  ;; Optional communication checkpoint. A failed save isn't an error: the
+  ;; partial cache goes away and the backward rematerializes instead.
+  (def- (ep8-checkpoint! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (first any) (mp any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (slot (at sv 2))
+           (ptrs (c/spec-get x 'ptrs)) (tk (at mp 1)))
+      (cond
+        ((and first (= (c/spec-get stage 'save-bytes) 0)) t)
+        (t (let* ((reqs (if first
+                          (list (list (ep8-cache-key slot "c-recv")
+                                      (c/spec-get stage 'save-bytes)
+                                      (at (c/spec-get stage 'bufs) 0)))
+                          (list (list (ep8-cache-key slot "c-ret") (at mp 2)
+                                      (at ptrs 20))
+                                (list (ep8-cache-key slot "c-probs") (at mp 3)
+                                      (at ptrs 15))
+                                (list (ep8-cache-key slot "c-ids") (* tk 4)
+                                      (at ptrs 16))
+                                (list (ep8-cache-key slot "c-wts") (* tk 4)
+                                      (at ptrs 17))
+                                (list (ep8-cache-key slot "c-perm") (* tk 4)
+                                      (at ptrs 18)))))
+                  (r (or (c/bad-each (lambda (q) (let ((b (ep8-buf! st (at q 0) (at q 1))))
+                               (if (c/err-p b) b
+                                 (c/memcpy-d2d! st (cdr b) (at q 2)
+                                                (at q 1))))) reqs) (c/ok-result nil))))
+             (if (c/ok-p r)
+               t
+               (progn (if (not (c/rt-poisoned-p st)) (c/stream-sync! st) nil)
+                      (ep8-cleanup! st 0 slot)
+                      nil)))))))
+
+  ;; Forward execution: dispatch, experts, combine, with the checkpoint
+  ;; taken around the exchanges when the caller asked for one.
+  (def- (ep8-fwd-exec! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (send any) (mp any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (sc (at (ep8-plan st (at sv 2)) 4)) (bufs (c/spec-get stage 'bufs))
+           (group (c/spec-get x 'group)))
+      (c/state-put! st 'ep8-saved nil)
+      (or (ep8-span-upload st stage sc) (c/bad (ep8-a2a! st group send (c/spec-get sc 'send-cnt)
+                        (c/spec-get sc 'send-off) (at bufs 0)
+                        (c/spec-get sc 'recv-cnt) (c/spec-get sc 'recv-off)
+                        (at shape 1))) (and (c/spec-get stage 'ckpt) (c/bad (progn (c/state-put! st 'ep8-saved
+                                         (ep8-checkpoint! st x stage t mp))
+                           (c/ok-result "")))) (c/bad (ep8-local! st x stage (at bufs 0))) (c/bad (ep8-proj! st x stage 2)) (c/bad (ep8-move! st x stage (at bufs 0) (at bufs 2) t)) (c/bad (ep8-a2a! st group (at bufs 0) (c/spec-get sc 'recv-cnt)
+                        (c/spec-get sc 'recv-off) (at ptrs 20)
+                        (c/spec-get sc 'send-cnt) (c/spec-get sc 'send-off)
+                        (at shape 1))) (and (c/spec-get stage 'ckpt) (c/bad (progn
+                      (if (c/state-get st 'ep8-saved nil)
+                        (c/state-put! st 'ep8-saved
+                                      (ep8-checkpoint! st x stage nil mp))
+                        nil)
+                      (c/ok-result "")))) (c/bad (ep8-launch! st 7 (at shape 0) 1 256
+                           (list (moe-ptr (at ptrs 20)) (moe-ptr (at ptrs 18))
+                                 (moe-ptr (at ptrs 17)) (moe-ptr (at ptrs 21))
+                                 (list 'u32 (at shape 0))
+                                 (list 'u32 (at shape 1))
+                                 (list 'u32 (at shape 4))))) (c/ok-result nil))))
+
+  ;; Uploads the span table when there is one.
+  (def- (ep8-span-upload rt !e :where (c/MoeDriver rt !e)) ((st rt) (stage any) (sc any)) -> any !e (and (not (null (c/spec-get sc 'spans))) (c/bad (ep8-upload! st (c/spec-get stage 'spans-ptr)
+                           (c/fold-list (lambda (a s) (append a s)) nil
+                                        (c/spec-get sc 'spans))
+                           "EP8T_MOE_EP: span upload failed"))))
+
+  ;; Backward execution. Rematerialization reruns the local forward first;
+  ;; then combine and router gradients, the dispatch of dy, expert
+  ;; gradients, and the scatter back into token order plus the router term.
+  (def- (ep8-bwd-exec! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (stage any) (mode any) (mp any) (aux-coeff any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (sc (at (ep8-plan st (at sv 2)) 4)) (bufs (c/spec-get stage 'bufs))
+           (acts (c/spec-get stage 'acts)) (group (c/spec-get x 'group))
+           (slot (at sv 2)) (from-comm (not (= mode 0)))
+           (ret (if from-comm (ep8-buf-ptr st (ep8-cache-key slot "c-ret"))
+                  (at ptrs 19)))
+           (probs (if from-comm (ep8-buf-ptr st (ep8-cache-key slot "c-probs"))
+                    (at ptrs 15)))
+           (ids (if from-comm (ep8-buf-ptr st (ep8-cache-key slot "c-ids"))
+                  (at ptrs 16)))
+           (wts (if from-comm (ep8-buf-ptr st (ep8-cache-key slot "c-wts"))
+                  (at ptrs 17)))
+           (perm (if from-comm (ep8-buf-ptr st (ep8-cache-key slot "c-perm"))
+                   (at ptrs 18)))
+           (tt (at shape 0)) (d (at shape 1)) (inter (at shape 2))
+           (e (at shape 3)) (k (at shape 4)) (norm (at sv 5))
+           (elems (* (c/spec-get sc 'local-rows) inter)))
+      (or (ep8-span-upload st stage sc) (and from-comm (c/bad (ep8-local! st x stage
+                                (ep8-buf-ptr st
+                                             (ep8-cache-key slot "c-recv"))))) (c/bad (ep8-launch! st 8 tt k 256
+                           (list (moe-ptr (at ptrs 2)) (moe-ptr ret)
+                                 (moe-ptr perm) (moe-ptr wts)
+                                 (moe-ptr (at bufs 1)) (moe-ptr (at bufs 0))
+                                 (list 'u32 tt) (list 'u32 d) (list 'u32 k)))) (and aux-coeff (c/bad (ep8-upload! st (at bufs 3) (c/spec-get sc 'global-counts)
+                                 "EP8T_MOE_EP_BWD: gcnt upload failed"))) (c/bad (ep8-launch! st 1 (at mp 4) 1 128
+                           (list (moe-ptr probs) (moe-ptr ids) (moe-ptr wts)
+                                 (moe-ptr (at bufs 0))
+                                 (moe-ptr (if aux-coeff (at bufs 3) 0))
+                                 (moe-ptr (at bufs 2))
+                                 (list 'u32 tt) (list 'u32 e) (list 'u32 k)
+                                 (list 'u32 norm)
+                                 (list 'f32 (if aux-coeff aux-coeff 0.0))))) (c/bad (ep8-gemm! st (at bufs 2) (at ptrs 0) (at ptrs 21) e d tt
+                         t nil 1.0 0.0 t (list 0 0 0) 0)) (c/bad (ep8-a2a! st group (at bufs 1) (c/spec-get sc 'send-cnt)
+                        (c/spec-get sc 'send-off) (at bufs 4)
+                        (c/spec-get sc 'recv-cnt) (c/spec-get sc 'recv-off) d)) (c/bad (ep8-move! st x stage (at bufs 4) (at bufs 5) nil)) (ep8-zero-lora-grads st x) (c/bad (ep8-proj! st x stage 3)) (and (not (= elems 0)) (c/bad (ep8-launch! st 13 (c/spec-get sc 'swiglu-gx) 1 256
+                                 (list (moe-ptr (at acts 1))
+                                       (moe-ptr (at acts 2))
+                                       (moe-ptr (at bufs 7))
+                                       (moe-ptr (at bufs 8))
+                                       (moe-ptr (at bufs 9))
+                                       (list 'u64 elems))))) (c/bad (ep8-proj! st x stage 4)) (c/bad (ep8-proj! st x stage 5)) (c/bad (ep8-move! st x stage (at bufs 4) (at bufs 6) t)) (c/bad (ep8-a2a! st group (at bufs 4) (c/spec-get sc 'recv-cnt)
+                        (c/spec-get sc 'recv-off) (at bufs 10)
+                        (c/spec-get sc 'send-cnt) (c/spec-get sc 'send-off) d)) (c/bad (ep8-launch! st 9 tt 1 256
+                           (list (moe-ptr (at bufs 10)) (moe-ptr perm)
+                                 (moe-ptr (at ptrs 20)) (list 'u32 tt)
+                                 (list 'u32 d) (list 'u32 k)))) (c/bad (ep8-gemm! st (at bufs 2) (at ptrs 1) (at ptrs 20) tt d e
+                         nil nil 1.0 1.0 nil (list 0 0 0) 0)) (c/ok-result nil))))
+
+  ;; Zeroes LoRA gradients before the products accumulate into them. A zero
+  ;; rank has no gradients, so nothing runs.
+  (def- (ep8-zero-lora-grads rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any)) -> any !e (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (el (at (c/spec-get x 'mp) 0)) (r (at shape 5))
+           (nrd (* el r (at shape 1))) (nri (* el r (at shape 2)))
+           (sizes (list nrd nri nrd nri nri nrd))) (and (not (= r 0)) (c/bad-each (lambda (i) (ep8-zero! st (at ptrs (+ 22 i)) (at sizes i)
+                                   "EP8T_MOE_EP_BWD: zero LoRA grads failed")) (c/iota 6)))))
+
+  ;; Routing and planning: router product, top-k, the counts gather, the
+  ;; schedule, auxiliary loss, permutation and the gather into send order.
+  (def- (ep8-fwd-route! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (logits any) (src-offs any) (send any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (mp (c/spec-get x 'mp)) (w (c/spec-get x 'w))
+           (tt (at shape 0)) (d (at shape 1)) (e (at shape 3))
+           (k (at shape 4)) (aux (at sv 7)))
+      (cond
+        ((and (> w 1) (at ptrs 22) (not (= (at ptrs 22) 0)) (f64> aux 0.0)
+              (= (at sv 1) 9223372036854775807))
+         (c/err-result "ERR_INVALID_ARG"
+                       "EP8T_MOE_EP_FWD: auxiliary collective sequence overflow"))
+        (t (let ((tmp (moe-alloc-all! st (list (list (c/DT-I32) e)
+                                               (list (c/DT-F32) e)))))
+             (if (c/err-p tmp)
+               (c/err-result "ERR_OOM" (c/rterr-msg (cdr tmp)))
+               (ep8-fwd-route-go! st x logits src-offs send (cdr tmp))))))))
+
+  ;; The router launch and counts exchange, with temporaries tracked in
+  ;; state so the caller can release them on every path.
+  (def- (ep8-fwd-route-go! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (logits any) (src-offs any) (send any) (tmp any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (mp (c/spec-get x 'mp)) (w (c/spec-get x 'w))
+           (tt (at shape 0)) (d (at shape 1)) (inter (at shape 2))
+           (e (at shape 3)) (k (at shape 4))
+           (cnt (c/slot-dev-ptr (at tmp 0))) (psum (c/slot-dev-ptr (at tmp 1)))
+           (r (or (c/bad (ep8-zero! st cnt e "EP8T_MOE_EP_FWD: memset failed")) (c/bad (ep8-zero! st psum e "EP8T_MOE_EP_FWD: memset failed")) (c/bad (ep8-gemm! st (at ptrs 0) (at ptrs 1) logits tt e d
+                               nil t 1.0 0.0 t (list 0 0 0) 0)) (c/bad (ep8-launch! st 0 (at mp 4) 1 128
+                                 (list (moe-ptr logits) (moe-ptr (at ptrs 2))
+                                       (moe-ptr (at ptrs 15))
+                                       (moe-ptr (at ptrs 16))
+                                       (moe-ptr (at ptrs 17)) (moe-ptr cnt)
+                                       (moe-ptr psum) (list 'u32 tt)
+                                       (list 'u32 e) (list 'u32 k)
+                                       (list 'u32 (at sv 5))))) (c/ok-result nil))))
+      (c/state-put! st 'ep8-tmp tmp)
+      (if (c/err-p r)
+        r
+        (ep8-fwd-counts! st x logits src-offs send tmp))))
+
+  ;; Gathers counts, builds and stores the schedule, then finishes routing.
+  (def- (ep8-fwd-counts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (logits any) (src-offs any) (send any) (tmp any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (w (c/spec-get x 'w))
+           (e (at shape 3))
+           (counts (if (> w 1)
+                     (ep8-gather-counts! st x tmp)
+                     (c/read-i32s st (c/slot-dev-ptr (at tmp 0)) e))))
+      (cond
+        ((c/err-p counts)
+         (if (> w 1) counts
+           (c/err-result "ERR_CUDA"
+                         "EP8T_MOE_EP_FWD: local counts readback failed")))
+        (t (let ((sc (ep8-schedule st (cdr counts) w (c/spec-get x 'rank)
+                                   e (at (c/spec-get x 'mp) 0)
+                                   (at shape 1) (at shape 2))))
+             (if (null sc)
+               (c/err-result "ERR_INTERNAL"
+                             "EP8T_MOE_EP_FWD: schedule build failed")
+               (progn
+                 (ep8-plan-put! st (at sv 2)
+                                (list nil nil nil (c/spec-get x 'key) sc))
+                 (ep8-fwd-aux! st x src-offs send tmp sc))))))))
+
+  ;; The counts all-gather and readback.
+  (def- (ep8-gather-counts! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (tmp any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (e (at (at sv 4) 3)) (w (c/spec-get x 'w))
+           (g (moe-alloc-all! st (list (list (c/DT-I32) (* w e))))))
+      (if (c/err-p g)
+        (c/err-result "ERR_OOM" (c/rterr-msg (cdr g)))
+        (progn
+          (c/state-put! st 'ep8-tmp
+                        (append (c/state-get st 'ep8-tmp nil) (cdr g)))
+          (let ((r (c/nccl-allgather!
+                     st (list (cons 'group-id (at sv 0)) (cons 'seq (at sv 1))
+                              (cons 'send (c/slot-handle (at tmp 0)))
+                              (cons 'recv (c/slot-handle (at (cdr g) 0)))))))
+            (if (c/err-p r)
+              r
+              (let ((back (c/read-i32s st (c/slot-dev-ptr (at (cdr g) 0))
+                                       (* w e))))
+                (if (c/err-p back)
+                  (c/err-result "ERR_CUDA"
+                                "EP8T_MOE_EP_FWD: all_counts readback failed")
+                  back))))))))
+
+  ;; Global counts out, auxiliary loss with its own all-reduce, then the
+  ;; permutation and gather.
+  (def- (ep8-fwd-aux! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (src-offs any) (send any) (tmp any) (sc any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv))
+           (shape (at sv 4))
+           (ptrs (c/spec-get x 'ptrs))
+           (w (c/spec-get x 'w))
+           (e (at shape 3))
+           (aux (at sv 7))
+           (cnt (c/slot-dev-ptr (at tmp 0))))
+      (c/state-put! st 'ep8-gpsum (c/slot-dev-ptr (at tmp 1)))
+      (let ((r
+              (or
+                (and (not (= (at ptrs 23) 0)) (c/bad (ep8-upload! st (at ptrs 23)
+                                       (c/spec-get sc 'global-counts)
+                                       "EP8T_MOE_EP_FWD: gcnt_out upload failed")))
+                (and (not (= (at ptrs 22) 0))
+                  (f64> aux 0.0)
+                  (or (and (= (at ptrs 23) 0) (c/bad (ep8-upload!
+st cnt (c/spec-get sc 'global-counts)
+"EP8T_MOE_EP_FWD: aux counts upload failed"))) (and (> w 1) (c/bad (ep8-aux-reduce! st x tmp)))))
+                (c/ok-result nil))))
+        (if (c/err-p r) r (ep8-fwd-perm! st x src-offs send tmp sc)))))
+
+  ;; Sums probability mass across ranks for the auxiliary loss.
+  (def- (ep8-aux-reduce! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (tmp any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (e (at (at sv 4) 3))
+           (g (moe-alloc-all! st (list (list (c/DT-F32) e)))))
+      (if (c/err-p g)
+        (c/err-result "ERR_OOM" (c/rterr-msg (cdr g)))
+        (progn
+          (c/state-put! st 'ep8-tmp
+                        (append (c/state-get st 'ep8-tmp nil) (cdr g)))
+          (c/state-put! st 'ep8-gpsum (c/slot-dev-ptr (at (cdr g) 0)))
+          (c/ctx-call st 'nccl-allreduce!
+                      (list (list (cons 'group-id (at sv 0))
+                                  (cons 'seq (+ (at sv 1) 1))
+                                  (cons 'op "sum")
+                                  (cons 'send (c/slot-handle (at tmp 1)))
+                                  (cons 'recv
+                                        (c/slot-handle (at (cdr g) 0))))))))))
+
+  ;; Auxiliary loss or its zero, source offsets, permutation, gather.
+  (def- (ep8-fwd-perm! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any) (src-offs any) (send any) (tmp any) (sc any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4)) (ptrs (c/spec-get x 'ptrs))
+           (mp (c/spec-get x 'mp)) (w (c/spec-get x 'w))
+           (tt (at shape 0)) (d (at shape 1)) (e (at shape 3))
+           (k (at shape 4)) (aux (at sv 7)) (tk (at mp 1)))
+      (or (cond ((= (at ptrs 22) 0) nil) ((f64> aux 0.0) (c/bad (ep8-launch! st 2 1 1 256
+                                  (list (moe-ptr (if (not (= (at ptrs 23) 0))
+                                                   (at ptrs 23)
+                                                   (c/slot-dev-ptr (at tmp 0))))
+                                        (moe-ptr (c/state-get st 'ep8-gpsum 0))
+                                        (moe-ptr (at ptrs 22))
+                                        (list 'u32 e) (list 'u32 (* tt w))
+                                        (list 'u32 k) (list 'f32 aux))))) (t (c/bad (ep8-zero! st (at ptrs 22) 1
+                                  "EP8T_MOE_EP_FWD: zero aux_out failed")))) (c/bad (ep8-upload! st src-offs (c/spec-get sc 'src-offs)
+                           "EP8T_MOE_EP_FWD: src_offs upload failed")) (c/bad (ep8-launch! st 4 1 1 256
+                           (list (moe-ptr (at ptrs 16)) (moe-ptr src-offs)
+                                 (moe-ptr (at ptrs 18)) (moe-ptr (at ptrs 19))
+                                 (list 'u32 tk) (list 'u32 e)))) (c/bad (ep8-launch! st 5 tk 1 256
+                           (list (moe-ptr (at ptrs 0)) (moe-ptr (at ptrs 19))
+                                 (moe-ptr send) (list 'u32 tk)
+                                 (list 'u32 d) (list 'u32 k)))) (c/ok-result nil))))
+
+  ;; The training forward: route and plan, stage, execute, then publish the
+  ;; plan. Cache mode two answers with whether the checkpoint stuck.
+  (def- (ep8-fwd! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv))
+           (mp (c/spec-get x 'mp))
+           (shape (at sv 4)))
+      (ep8-plan-put! st (at sv 2) nil)
+      (c/state-put! st 'ep8-tmp nil)
+      (let* ((logits (ep8-scr! st 0 (at mp 3)))
+             (offs (if (c/ok-p logits) (ep8-scr! st 1 (* (+ (at shape 3) 1) 4))
+                     logits))
+             (send (if (c/ok-p offs) (ep8-scr! st 3 (at mp 2)) offs)))
+        (if (c/err-p send)
+          (c/err-result "ERR_OOM" "EP8T_MOE_EP_FWD: temporary allocation failed")
+          (let* ((r (ep8-fwd-route! st x (cdr logits) (cdr offs) (cdr send)))
+                 (done (if (c/err-p r) r
+                         (let ((bufs (ep8-stage-bufs! st x (at sv 3))))
+                           (if (c/err-p bufs)
+                             bufs
+                             (ep8-fwd-exec! st x
+                                            (ep8-stage st x (at sv 3)
+                                                       (cdr bufs))
+                                            (cdr send) mp))))))
+            (if (c/err-p done)
+              (progn
+                (if (not (c/rt-poisoned-p st)) (c/stream-sync! st) nil)
+                (ep8-cleanup! st 0 (at sv 2))
+                (moe-drop-slots! st (c/state-get st 'ep8-tmp nil))
+                done)
+              (progn
+                (let ((p (ep8-plan st (at sv 2))))
+                  (ep8-plan-put! st (at sv 2)
+                                 (list t (= (at sv 3) 1)
+                                       (c/state-get st 'ep8-saved nil)
+                                       (at p 3) (at p 4))))
+                (moe-drop-slots! st (c/state-get st 'ep8-tmp nil))
+                (c/ok-result (if (= (at sv 3) 2)
+                               (if (c/state-get st 'ep8-saved nil) "1" "0")
+                               "")))))))))
+
+  ;; The training backward. The auxiliary coefficient folds the global
+  ;; token count in here, and the plan retires whatever happens.
+  (def- (ep8-bwd-run! rt !e :where (c/MoeDriver rt !e)) ((st rt) (x any)) -> any !e
+    (let* ((sv (c/spec-get x 'sv)) (shape (at sv 4))
+           (plan (ep8-plan st (at sv 2)))
+           (from-comm (and (ep8-plan-comm plan) (not (ep8-plan-cache plan))))
+           (mode (if from-comm 1 0))
+           (tg (f64 (* (at shape 0) (c/spec-get x 'w))))
+           (coeff (if (f64> (at sv 7) 0.0)
+                    (f64/ (f64* (at sv 7) (f64 (at shape 3)))
+                          (f64* tg (f64* tg (f64 (at shape 4)))))
+                    nil))
+           (bufs (ep8-stage-bufs! st x mode))
+           (r (if (c/err-p bufs)
+                bufs
+                (ep8-bwd-exec! st x (ep8-stage st x mode (cdr bufs)) mode
+                               (c/spec-get x 'mp) coeff))))
+      (if (and (c/err-p r) (not (c/rt-poisoned-p st)))
+        (c/stream-sync! st) nil)
+      (ep8-plan-put! st (at sv 2)
+                     (list nil nil nil (at plan 3) (at plan 4)))
+      (if (c/err-p r) r (c/ok-result ""))))
+
+  ;; Routes the training verbs. Statistics answer before the device guard,
+  ;; since reading counters shouldn't need a kernel.
+  (def (ep8-dispatch rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let ((table (list (list "EP8T_PREPARE" 0) (list "EP8T_COMM_STATS" 1)
+                       (list "EP8T_LOAD_MOE_SHARD_W4" 12)
+                       (list "EP8T_W4_QUANT_SYNTH" 5)
+                       (list "EP8T_AUXFREE_BIAS_UPD" 5)
+                       (list "EP8T_MOE_EP_FWD" 37)
+                       (list "EP8T_MOE_EP_BWD" 40)
+                       (list "EP8T_RELEASE_CACHES" 0))))
+      (cond
+        ((null (s/q3-table-find table verb)) nil)
+        ((not (= (len args) (at (s/q3-table-find table verb) 1)))
+         (c/err-result "ERR_PARSE"
+                       (cat verb " expects "
+                            (str (at (s/q3-table-find table verb) 1))
+                            " arguments")))
+        ((equal verb "EP8T_COMM_STATS")
+         (let ((reset (c/parse-int (at args 0))))
+           (if (or (null reset) (not (or (= reset 0) (= reset 1))))
+             (c/err-result "ERR_PARSE" "EP8T_COMM_STATS expects 0 or 1")
+             (progn
+               (ep8-drain-stats! st)
+               (let ((payload (cat (c/fmt-f64-6
+                                     (c/state-get st 'ep8-a2a-ms 0.0))
+                                   " " (str (c/state-get st 'ep8-a2a-bytes 0))
+                                   " " (str (c/state-get st 'ep8-a2a-calls 0)))))
+                 (if (= reset 1)
+                   (progn (c/state-put! st 'ep8-a2a-ms 0.0)
+                          (c/state-put! st 'ep8-a2a-bytes 0)
+                          (c/state-put! st 'ep8-a2a-calls 0))
+                   nil)
+                 (c/ok-result payload))))))
+        ((not (c/sm80-plus-p st))
+         (c/err-result "ERR_UNSUPPORTED"
+                       "EP8T kernels require an sm_80+ NVIDIA CUDA device"))
+        ((equal verb "EP8T_PREPARE")
+         (progn (ep8-cleanup! st 3 0)
+                (let ((r (ep8-ensure! st)))
+                  (if (c/err-p r) r (c/ok-result "")))))
+        ((equal verb "EP8T_RELEASE_CACHES")
+         (progn (ep8-cleanup! st 2 0) (c/ok-result "")))
+        ((equal verb "EP8T_LOAD_MOE_SHARD_W4") (ep8-load-shard! st args))
+        ((equal verb "EP8T_W4_QUANT_SYNTH") (ep8-quant-synth! st args))
+        ((equal verb "EP8T_AUXFREE_BIAS_UPD") (ep8-bias-upd! st args))
+        (t
+         (let* ((bwd (equal verb "EP8T_MOE_EP_BWD"))
+                (x (ep8-prep st bwd args)))
+           (cond
+             ((c/err-p x) x)
+             (bwd (ep8-bwd-run! st (cdr x)))
+             (t (ep8-fwd! st (cdr x)))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; The module's face to the runtime
+  ;;
+  ;; Routing follows the old extension chain's order where it matters:
+  ;; sparse and tensor-core verbs first, then serving, training and the
+  ;; general MoE verbs. Each family matches its own verb list exactly.
+
+  ;; Every verb this module owns, across all five families.
+  (def cuda-moe-verb-names () -> any
+    (append (s/sp24-verb-names) (s/dstc-verb-names) (s/q3-verb-names)
+            (ep8-verb-names) (moe-verb-names)))
+
+  ;; True when this module owns a verb. The match is exact: a name that only
+  ;; shares a prefix belongs to another module, or to none.
+  (def cuda-moe-verb-p (verb) -> any
+    (not (null (member verb (cuda-moe-verb-names)))))
+
+  ;; Tries one verb, returning nil when no family owns it so the caller can
+  ;; keep walking its chain, or the family's result. A poisoned session
+  ;; refuses every verb before its arguments are read, releases and counters
+  ;; included, like the gate of the C runtime.
+  (def (cuda-moe-try-dispatch rt !e :where (c/MoeDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (cond ((not (cuda-moe-verb-p verb)) nil)
+          ((c/rt-poisoned-p st)
+           (c/err-result "ERR_SESSION_POISONED" "session is poisoned"))
+          (t (or (s/sp24-dispatch st verb args) (s/dstc-dispatch st verb args)
+                 (s/q3-dispatch st verb args) (ep8-dispatch st verb args)
+                 (moe-dispatch st verb args)))))
+
+  ;; Dispatch tag of this module in the runtime's verb map.
+  (def cuda-moe-verb-tag () -> i64 102)
+
+  ;; Adds every verb with this module's tag to a verb map. The result is
+  ;; (ok . map), or (err . message) when a verb already has an entry; then no
+  ;; map comes back, so a runtime can't start with a verb that two modules
+  ;; own. The tag is data and not a handler: a stored effectful closure would
+  ;; keep the core from linking the PTX emitters.
+  (def cuda-moe-register-verbs! ((reg (map str any))) -> (pair sym any)
+    (register-loop reg (cuda-moe-verb-names)))
+
+  ;; Registers the remaining names.
+  (def- register-loop ((reg (map str any)) (ns any)) -> (pair sym any)
+    (cond ((null ns) (cons 'ok reg))
+          ((has reg (car ns)) (cons 'err (cat "duplicate verb " (car ns))))
+          (t (register-loop (put reg (car ns) (cuda-moe-verb-tag)) (cdr ns)))))
+
+  ;; Every key of module state and its value in a fresh session. A counter or
+  ;; mode needs its real default here: a stored nil is not a missing key.
+  (def- state-defaults () -> any
+    (list (cons 'sp24-ctx nil) (cons 'dstc-loaded nil)
+          (cons 'dstc-counts (list 0 0 0 0)) (cons 'q3-loaded nil)
+          (cons 'q3-bf16-loaded nil) (cons 'q3-l3-loaded nil)
+          (cons 'q3-w4t-loaded nil) (cons 'q3-wide-ok nil)
+          (cons 'q3-wide-mode 0) (cons 'moe-loaded nil) (cons 'moe-ep-fault 0)
+          (cons 'moe-ep-next -1) (cons 'moe-layer-y nil) (cons 'ep8-loaded nil)
+          (cons 'ep8-bufs nil)
+          (cons 'ep8-plans (c/map-list (lambda (i) nil) (c/iota 64)))
+          (cons 'ep8-saved nil) (cons 'ep8-tmp nil) (cons 'ep8-gpsum 0)
+          (cons 'ep8-a2a-ms 0.0) (cons 'ep8-a2a-bytes 0)
+          (cons 'ep8-a2a-calls 0)))
+
+  ;; Session teardown: the training caches and the split-K buffer go back, all
+  ;; module state returns to its defaults, and the core unloads the modules it
+  ;; cached on this module's behalf. A poisoned session, or one with a graph
+  ;; capture still open, can't free and only forgets its records.
+  ;;
+  ;; The core must abort any open graph capture before it calls this function.
+  ;; Otherwise the 16 MiB split-K buffer is forgotten without being freed, and
+  ;; nothing can free it later.
+  (def (cuda-moe-shutdown! rt !e :where (c/MoeDriver rt !e)) ((st rt)) -> any !e
+    (progn
+      (if (or (c/rt-poisoned-p st) (c/rt-capturing st))
+        nil
+        (progn (ep8-shutdown! st) (s/sp24-shutdown! st)))
+      (c/bad-each (lambda (kv) (progn (c/state-put! st (car kv) (cdr kv)) (c/ok-result nil)))
+                  (state-defaults))
+      t)))
