@@ -1,0 +1,232 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_db_wal_parity_test.aln -- AlienDB commits, recovers and reads
+;;; back the same bytes on Linux and Windows x64, on a Windows drive
+;;; The older storage suite compares the database codecs and opens a buffered database through Wine's Z:
+;;; mapping of the host temporary directory. That leaves the part an application actually depends on
+;;; untested on Windows, so this suite puts its databases on drive C: inside the Wine prefix and runs
+;;; AlienDB in Tier 2, the mode that holds a file lock and writes through a persistent write-ahead log
+;;; descriptor. Tier 2 also tries to preallocate extents and calls the data sync on every commit, but
+;;; this suite claims neither for Windows: the fallocate there returns -38, which disables preallocation
+;;; for the handle, and no run without a power cut can observe whether a sync reached the disk. What the
+;;; checks do show is that the calls surface no error and the bytes and recovery agree. Beside it, a typed
+;;; table over 4 KiB pages grows far past its buffer pool, crashes with its dirty marker set in the log
+;;; and a stale covering-index entry, and answers through the pool and then
+;;; through read-only mappings, while the SQL engine works through thousands of rows of joins, aggregates,
+;;; indexes and transactions. Alien has no single interface that runs SQL over an on-disk database, and the
+;;; suite doesn't invent one.
+;;; Recovery is checked at measured places rather than in the easy case. Each log is cut exactly at a frame
+;;; boundary, one byte short, halfway through its last frame and three bytes into it, and left with
+;;; rubbish after a whole frame. The AlienDB log is also zeroed, and a flipped byte inside a whole frame
+;;; of it has to be refused instead. A commit that no checkpoint ever held then travels in both directions,
+;;; because the harness compares every exported file byte for byte and has each system open, commit to and
+;;; checkpoint a copy the other one wrote.
+;;; Each program checks answers it computes from its generator alone, then its output on Linux at -O1 is
+;;; compared byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2. The shared
+;;; harness in win64_parity_harness.aln finds the tools, checks the objects and programs, and cleans up
+;;; its scratch directory and any private prefix after a signal. Its own test covers all of that.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_db_wal_parity_test.aln [--no-skip]
+;;; Env: as for the harness. Temporary files of the Windows programs go on drive C: too.
+
+(import sh :as sh)
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check))
+
+;; Programs below fixtures/win64_db_wal_parity, slowest compile first.
+(def- programs () -> (list str) (list "sql_workload" "pager_table" "disk_tier2"))
+
+;; Files a program leaves in the database it exports, or none for the SQL program, which has no files.
+(def- exported ((name str)) -> (list str)
+  (cond
+    ((equal name "disk_tier2") (list "MANIFEST" "LOCK" "ckpt.2.adbc" "wal.2.adbw"))
+    ((equal name "pager_table") (list "schema.aps" "pager.db" "pager.wal" "heap.dat"))
+    (t nil)))
+
+;; Tree the Windows programs work in, as they spell it and as this host reaches it. Its name is the scratch
+;; directory's, which is the one thing about this run no other run shares, so a prefix the caller gave
+;; can't hand this suite a database somebody else left there. The databases go on drive C: because Z: is
+;; Wine's mapping of the host, and a database there would prove much less about Windows file semantics.
+(def- win-root ((env h/Env)) -> str (cat "C:/" (sh/basename (h/env-dir env))))
+(def- host-win-root ((env h/Env)) -> str
+  (cat (h/env-prefix env) "/drive_c/" (sh/basename (h/env-dir env))))
+
+;; Work directory of a build, as the program itself spells it, and as this host reaches it.
+(def- work-name ((name str) (opt str) (win bool)) -> str
+  (cat "work-" name opt (if win "-win" "-linux")))
+(def- host-work ((env h/Env) (b h/Build)) -> str
+  (cat (if (h/build-win b) (host-win-root env) (h/env-dir env)) "/"
+    (work-name (h/build-name b) (h/build-opt b) (h/build-win b))))
+
+;; One build, with the directory its program should write in. The SQL program gets none.
+(def- build ((env h/Env) (name str) (opt str) (win bool)) -> h/Build
+  (h/make-build name opt win
+    (h/make-more "" nil nil
+      (if (null (exported name)) nil
+        (list "--" "write"
+          (cat (if win (win-root env) (h/env-dir env)) "/" (work-name name opt win))))
+      0)))
+
+;; The builds of every program at one level and target.
+(def- builds ((env h/Env) (names (list str)) (opt str) (win bool)) -> (list h/Build)
+  (if (null names) nil (cons (build env (car names) opt win) (builds env (cdr names) opt win))))
+
+;; Command that starts Wine with its temporary directory on drive C:. The harness gives every command the
+;; host scratch directory as TMPDIR, which is right for the compiler; a Windows program would reach that
+;; through Z:, so env sets it again on the inside of that.
+(def- runner ((env h/Env) (tools h/Tools)) -> (list str)
+  (let ((tmp (cat (win-root env) "/tmp")))
+    (list "/usr/bin/env" (cat "TMPDIR=" tmp) (cat "TEMP=" tmp) (cat "TMP=" tmp) (h/tools-runner tools))))
+
+;; ---- The files, and handing them to the other system ----
+
+;; True when two files hold the same bytes and neither is empty, except for a lock file, which is empty by
+;; design and still has to be there.
+(def- same-file? ((name str) (a str) (b str)) -> bool (!fs-ro !try)
+  (let ((x (sh/read-file-or a "!missing")) (y (sh/read-file-or b "!missing")))
+    (and (not (equal x "!missing")) (fx= (h/first-diff x y 0) -1)
+      (or (fx> (len x) 0) (equal name "LOCK")))))
+
+;; True when every name in xs appears in ys.
+(def- all-named? ((xs (list str)) (ys (list str))) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-named? (cdr xs) ys))))
+
+;; True when a directory holds exactly these entries. Directory order is the filesystem's business, so
+;; this compares the two listings as sets, which is what makes an unexpected extra file fail rather
+;; than slip past a comparison that only ever looked at the files it expected.
+(def- exactly-these? ((dir str) (names (list str))) -> bool (!fs-ro !try)
+  (let ((got (sys-readdir dir)))
+    (and (not (null got)) (fx= (len got) (len names))
+      (all-named? names got) (all-named? got names))))
+
+;; Reject an exported database whose directory holds anything beyond its known files, or misses one.
+;; The SQL program exports no database, so it has no directory to judge.
+(def- check-export-listing ((st (list i64)) (env h/Env) (b h/Build)) -> (list i64) (!io !fs-ro !try)
+  (let ((names (exported (h/build-name b))))
+    (if (null names) st
+      (tally3-check st (cat (h/label b) " exported exactly its database files")
+        (exactly-these? (cat (host-work env b) "/export") names)))))
+
+;; The listing check for a list of builds, for the Linux -O1 baseline the others are compared against.
+(def- check-export-listings ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st (check-export-listings (check-export-listing st env (car bs)) env (cdr bs))))
+
+;; Compare every exported file of two builds.
+(def- check-files ((st (list i64)) (env h/Env) (want h/Build) (got h/Build) (names (list str)))
+    -> (list i64) (!io !fs-ro !try)
+  (if (null names) st
+    (let ((name (car names)))
+      (check-files
+        (tally3-check st (cat (h/label got) " wrote the same " name " as " (h/label want))
+          (same-file? name (cat (host-work env want) "/export/" name)
+            (cat (host-work env got) "/export/" name)))
+        env want got (cdr names)))))
+
+;; Compare the exported databases of a list of builds with the Linux -O1 one of the same program, the
+;; listing of each directory included.
+(def- check-exports ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let ((b (car bs)))
+      (check-exports
+        (check-files (check-export-listing st env b) env (build env (h/build-name b) "-O1" nil) b
+          (exported (h/build-name b)))
+        env (cdr bs)))))
+
+;; The file comparison must reject a real database with one byte changed and one that's missing, or it
+;; could be passing everything the programs write.
+(def- tampered-file-ok ((env h/Env)) -> bool (!fs !fs-ro !try)
+  (let* ((real (cat (host-work env (build env "pager_table" "-O1" nil)) "/export/pager.db"))
+         (bytes (sh/read-file-or real ""))
+         (copy (cat (h/env-dir env) "/tampered.db")))
+    (and (fx> (len bytes) 100000)
+      (bytes-write-file
+        (cat (sub bytes 0 5000) (bytes-byte (fxxor (byte bytes 5000) 1)) (sub bytes 5001 (len bytes)))
+        copy 420)
+      (same-file? "pager.db" real real)
+      (not (same-file? "pager.db" real copy))
+      (not (same-file? "pager.db" real (cat (h/env-dir env) "/nosuch.db"))))))
+
+;; Copy a database the harness is about to hand to a program, so verifying it never mutates the original.
+(def- copy-tree ((env h/Env) (from str) (to str) (base str)) -> bool (!fs-ro !exec !try)
+  (fx= (at (h/run-file env nil 60 base (list "cp" "-R" "--" from to)) 0) 0))
+
+;; Open a copy with one build, commit to it and checkpoint it. The copy's path comes in as that program
+;; spells it, which for a Windows program is on drive C:.
+(def- verify-output ((env h/Env) (tools h/Tools) (b h/Build) (path str) (tag str))
+    -> str (!io !fs-ro !exec !try)
+  (let ((r (h/run-file env (if (h/build-win b) (h/wine-vars env tools) nil) 180 (cat (h/env-dir env) "/" tag)
+             (append (if (h/build-win b) (runner env tools) nil)
+               (list (h/file-of env b ".exe") "--" "verify" path)))))
+    (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+      (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) ""))))
+
+;; Hand one exported database in both directions. A Linux copy of the Linux database is the baseline, so a
+;; verify that fails the same way everywhere still has something to be wrong against.
+(def- check-import ((st (list i64)) (env h/Env) (tools h/Tools) (name str) (opt str))
+    -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((l (build env name opt nil)) (wn (build env name opt t))
+         (tag (cat "import-" name opt))
+         (lexport (cat (host-work env l) "/export")) (wexport (cat (host-work env wn) "/export"))
+         (ll (cat (h/env-dir env) "/" tag "-ll")) (wl (cat (h/env-dir env) "/" tag "-wl"))
+         (lw (cat (host-win-root env) "/" tag "-lw"))
+         (copied (and (copy-tree env lexport ll (cat (h/env-dir env) "/" tag "-c1"))
+                   (copy-tree env lexport lw (cat (h/env-dir env) "/" tag "-c2"))
+                   (copy-tree env wexport wl (cat (h/env-dir env) "/" tag "-c3"))))
+         (want (if copied (verify-output env tools l ll (cat tag "-ll")) ""))
+         (st1 (tally3-check st (cat opt " " name " Linux opens its own copy") (h/same? want want))))
+    (if (equal want "") st1
+      (let ((st2 (tally3-check st1
+                   (cat opt " " name " Windows opens, commits to and checkpoints the Linux database")
+                   (h/same? want (verify-output env tools wn (cat (win-root env) "/" tag "-lw") (cat tag "-lw"))))))
+        (tally3-check st2
+          (cat opt " " name " Linux opens, commits to and checkpoints the Windows database")
+          (h/same? want (verify-output env tools l wl (cat tag "-wl"))))))))
+
+;; Both databases, at both levels.
+(def- check-imports ((st (list i64)) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (check-import (check-import (check-import (check-import st env tools "disk_tier2" "-O1")
+                                  env tools "disk_tier2" "-O2")
+                  env tools "pager_table" "-O1")
+    env tools "pager_table" "-O2"))
+
+;; ---- The suite ----
+
+;; Start Wine, give the Windows programs their tree on C:, run them, compare the files they wrote, hand
+;; each database to the other system, and remove the tree again. That removal is this function's last
+;; step, so it only covers a run that reaches it. A signal or an error that ends the run earlier still
+;; leaves the harness supervisor to remove the scratch directory and a private prefix with its tree, but
+;; the supervisor doesn't own a prefix the caller gave, and such a prefix can keep this run's uniquely
+;; named tree. A later run won't reuse that name, though, so the leftover can confuse nobody.
+(def- check-windows ((st (list i64)) (env h/Env) (bs (list h/Build)) (tools h/Tools) (wants (map str str)))
+    -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((boot (h/run-file env (h/wine-vars env tools) 180 (cat (h/env-dir env) "/wine-boot")
+                 (append (runner env tools) (list "cmd" "/c" "exit 0"))))
+         (st0 (h/check-run st "the Wine prefix starts" boot))
+         (_tmp (sh/mkdir-p (cat (host-win-root env) "/tmp")))
+         (st1 (check-imports
+                (check-exports
+                  (h/check-outputs st0 env bs (h/wine-vars env tools) (runner env tools) wants) env bs)
+                env tools))
+         (_gone (sh/rm-rf (host-win-root env))))
+    (tally3-check st1 "the tree on drive C: is gone" (not (sh/dir-p (host-win-root env))))))
+
+;; Compile everything and run the Linux programs, then link and run the Windows ones as far as the tools
+;; allow. The harness counts the skip when they don't.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs))
+         (l1 (builds env names "-O1" nil)) (l2 (builds env names "-O2" nil))
+         (w1 (builds env names "-O1" t)) (w2 (builds env names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1))
+         (st0 (h/check-compiled (list 0 0 0) env all
+                (h/compile-all env "tests/multi_target/fixtures/win64_db_wal_parity" all)))
+         (ref (h/references st0 env l1 (map)))
+         (st1 (tally3-check (check-export-listings (car ref) env l1)
+                "a tampered real output fails the comparison"
+                (h/tampered-ok (get-or (cdr ref) "disk_tier2" ""))))
+         (st2 (tally3-check (check-exports (h/check-outputs st1 env l2 nil nil (cdr ref)) env l2)
+                "a tampered real database fails the file comparison" (tampered-file-ok env))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-windows st3 env wins tools (cdr ref)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_db_wal_parity" (cdr (sys-argv)) 520 suite))
