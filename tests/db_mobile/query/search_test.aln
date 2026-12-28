@@ -44,4 +44,5 @@
     ((not (d/g-measure-merges 40 11)) 20)
     ((not (d/g-torn-entries)) 21)
     ((not (d/g-dead-overlong-rewrite)) 22)
+    ((not (d/g-rank-cap)) 23)
     (t 0)))

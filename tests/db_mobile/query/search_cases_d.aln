@@ -16,7 +16,7 @@
   (import search_cases_a :as a)
   (import search_cases_b :as b)
   (import search_cases_c :as c)
-  (export g-merge-price-bounds g-merge-price-exact g-merge-picks g-merge-sweep g-measure-merges g-torn-entries g-dead-overlong-rewrite)
+  (export g-merge-price-bounds g-merge-price-exact g-merge-picks g-merge-sweep g-measure-merges g-torn-entries g-dead-overlong-rewrite g-rank-cap)
 
   ;; Group 16: on pseudo-random mapped segments with interleaved PKs, shared prefixes, deletes, and gaps over 128 docs, the
   ;; merged payload stays inside the summed prices, those stay below twice the payload, and the budgeted merge of all live docs
@@ -247,6 +247,37 @@
                    (measured-ok-p sd m c) (measured-ok-p sd c mm) (measured-ok-p sd cm m) (measured-ok-p sd mm cm)
                    (torn-ok-p sd cm m s 12) (g-measure-merges (fx- round 1) (c/lcg (fx+ s round))))))))))
 
+  ;; Rows with one shared prefix and signed rank extremes on opposite sides of the one-byte ordinal boundary.
+  (def- rank-cap-rows ((i i64) (step i64) (n i64) (missing bool) (acc (list (pair i64 (vec dbt/DbVal)))))
+      -> (list (pair i64 (vec dbt/DbVal)))
+    (if (fx> i n)
+      (reverse acc)
+      (let ((r (cond ((fx= i 1) (dbt/DbInt -1152921504606846976))
+                     ((fx= i n) (if missing (dbt/DbNull) (dbt/DbInt 1152921504606846975)))
+                     (t (dbt/DbInt 0)))))
+        (rank-cap-rows (fx+ i step) step n missing (cons (cons i (h/mk-doc i (dbt/DbText "x") (dbt/DbNull) r)) acc)))))
+
+  ;; Count n docs alone and as two interleaved mapped segments, using the encoder as the byte-count oracle.
+  (def- rank-cap-size ((n i64) (desc bool) (missing bool)) -> i64
+    (let* ((sd (h/mk-sdef t desc))
+           (r (h/with-ok ((all (sr/search-bulk-load sd (rank-cap-rows 1 1 n missing nil)))
+                         (odd (sr/search-bulk-load sd (rank-cap-rows 1 2 n missing nil))))
+                (let* ((one (car (sr/search-index-segs all)))
+                       (segs (sr/search-index-segs (flush-rows odd (rank-cap-rows 2 2 n missing nil))))
+                       (a (c/remap-seg sd (car segs))) (b (c/remap-seg sd (car (cdr segs))))
+                       (bytes (sme/search-merged-bytes sd one nil 67108772)))
+                  (if (and (not (null a)) (not (null b)) (measured-ok-p sd one nil) (measured-ok-p sd a b)
+                           (fx= bytes (sme/search-merged-bytes sd b a 67108772)))
+                    bytes
+                    -1)))))
+      (if (null r) -1 r)))
+
+  ;; At 201 docs, dropping the first doc rather than the last leaves a one-byte larger top list. Missing ranks go last.
+  (def g-rank-cap () -> bool
+    (let ((a (rank-cap-size 199 nil nil)) (b (rank-cap-size 200 nil nil)) (c (rank-cap-size 201 nil nil)))
+      (and (fx> a 0) (fx> b 0) (fx> c 0) (fx= a (rank-cap-size 199 t nil)) (fx= b (rank-cap-size 200 t nil))
+           (fx= (fx+ c 1) (rank-cap-size 201 t nil)) (fx= c (rank-cap-size 201 t t)))))
+
   ;; True iff the walk ends inside its limit, or one past it, when byte flips tear a mapped segment (tail-rec).
   (def- torn-ok-p ((sd sr/SearchDef) (sg sr/SearchSeg) (other sr/SearchSeg) (s i64) (left i64)) -> bool
     (let ((att (sr/searchseg-mapped sg)))
@@ -310,24 +341,34 @@
   (def- flush-docs-2 ((e sr/SearchIndex) (txt str)) -> sr/SearchIndex
     (flush-rows e (list (cons 1 (h/mk-doc 1 (dbt/DbText txt) (dbt/DbNull) (dbt/DbInt 1))))))
 
-  ;; True iff a field mask of seven varint bytes, inside the span of its term, counts as corrupt. Ten docs give the only term
-  ;; 30 bytes of postings; one posting is left, with the mask in front of a byte that would end it.
-  (def- long-mask-refused-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
+  ;; Accept a five-byte packed mask and count its physical bytes. Reject it if truncated or made six bytes long.
+  (def- long-mask-ok-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
     (let* ((m (h/with-ok ((x (a/insert-n-fast 1 10 e "x")))
                 (c/remap-seg sd (car (sr/search-index-segs (sr/search-flush-delta x))))))
            (att (if (null m) nil (sr/searchseg-mapped m))))
       (if (or (null m) (null att))
         nil
         (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v)) (s (ext-bytes-to-str raw 0 (ext-bytes-len raw)))
-               (st (entry-at v 0 (entry-start v))) (b (strbuf-push-byte! (strbuf-new 9) 0))
-               (one (splice s (fx+ (i64-vec-ref st 4) 1) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 1))))
-               (good (splice one (i64-vec-ref st 5) (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! b 1) 0)))))
-          (and (fx= (i64-vec-ref st 7) 10) (fx< (size-over sd m good nil) 1000)
-               (fx= (size-over sd m (splice one (i64-vec-ref st 5) (mask-bytes 6 (strbuf-push-byte! (strbuf-new 9) 0))) nil) 67108773))))))
+               (st (entry-at v 0 (entry-start v))) (p (i64-vec-ref st 5)) (suffix (i64-vec-ref st 4))
+               (one (splice s (fx+ suffix 1) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 1))))
+               (normal (splice one p (strbuf-to-str (strbuf-push-byte!
+                                                       (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 0) 1) 0))))
+               (five (splice one p (mask-bytes 3))) (six (splice one p (mask-bytes 4))) (seven (splice one p (mask-bytes 5)))
+               (short (splice five (fx+ suffix 3) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 4))))
+               (good (size-over sd m normal nil)))
+          (and (fx= (i64-vec-ref st 7) 10) (fx> good 0) (fx< good 1000)
+               (fx= (size-over sd m five nil) (fx+ good 4))
+               (fx= (size-over sd m six nil) 67108773) (fx= (size-over sd m seven nil) 67108773)
+               (fx= (size-over sd m short nil) 67108773))))))
 
-  ;; n continuation bytes, then the byte 1 (tail-rec).
-  (def- mask-bytes ((n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0) (strbuf-to-str (strbuf-push-byte! sb 1)) (mask-bytes (fx- n 1) (strbuf-push-byte! sb 128))))
+  ;; A posting of ordinal zero, with a mask of value one in n+2 bytes and then a one-byte TF.
+  (def- mask-bytes ((n i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (mask-cont! n (strbuf-push-byte!
+                                                                      (strbuf-push-byte! (strbuf-new 9) 0) 129)) 0) 0)))
+
+  ;; Append n continuation bytes (tail-rec).
+  (def- mask-cont! ((n i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= n 0) sb (mask-cont! (fx- n 1) (strbuf-push-byte! sb 128))))
 
   ;; True iff the walk counts terms up to 1 MiB and refuses a live overlong term on either side, even with a dead copy opposite.
   (def- long-term-ok-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
@@ -346,7 +387,7 @@
   (def g-torn-entries () -> bool
     (let ((sd (h/mk-sdef t t)))
       (h/with-ok ((e (sr/search-index-new sd)))
-        (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-refused-p sd e) (long-term-ok-p sd e)))))
+        (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-ok-p sd e) (long-term-ok-p sd e)))))
 
   ;; Maintenance refuses after deleting PK 66, which leaves the overlong term live. Deleting PK 65 instead lets it finish
   ;; with a segment that stores.

@@ -5,7 +5,7 @@
 ;;; - Two sorted dictionaries are walked side by side. Each side keeps only its current term, in one half of a 2 MiB buffer,
 ;;;   and the length of the prefix that it shares with the last term written, so front-coded entries are counted from
 ;;;   lengths alone and a term of 1 MiB that shares all but one byte costs one byte of work.
-;;; - Beyond the buffer the walk needs 24 bytes per document: its new ordinal, one scratch slot, and its static rank. A
+;;; - Beyond the buffer the walk needs 16 bytes per document: its new ordinal, one scratch slot, and its static rank. A
 ;;;   segment in memory adds the encoded bytes of the current list. A plain segment also needs a list and vector of its
 ;;;   prefix keys, with scratch space proportional to the number of prefixes.
 ;;; - The count stops as soon as it passes a limit, and corrupt bytes count as over the limit.
@@ -26,11 +26,10 @@
     (sg srch/SearchSeg) (v (? sa/SearchSegView)) (nt i64) (np i64) (start i64) (terms (vec str)) (prefs (vec str)))
 
   ;; The whole walk over segments a and b; without a second segment b is a again, with nb = 0 docs, and the walk
-  ;; starts at its end. `new` holds the ordinal in the merged segment
-  ;; of each doc of a, then of b, or -1 for a deleted doc. `rank` holds the rank key of each of the n merged ordinals (a
-  ;; larger key ranks first), then 1 or 0 for docs with or without a rank value. `over` is the first size over the limit.
+  ;; starts at its end. `new` holds the ordinal in the merged segment of each doc of a, then of b, or -1 for a deleted doc.
+  ;; `rank` holds the biased rank keys, with larger keys first. `over` is the first size over the limit.
   (struct Walk
-    (a Side) (b Side) (new i32-vec) (na i64) (nb i64) (nf i64) (n i64) (rank i64-vec) (over i64))
+    (a Side) (b Side) (new i32-vec) (na i64) (nb i64) (nf i64) (rank i64-vec) (over i64))
 
   ;; Longest term, and half of the term buffer.
   (def- HALF () -> i64 1048576)
@@ -38,13 +37,12 @@
   (def- NO-UVARINT () -> i64 8796093022208)
 
   ;; Read one LEB128 varint of at most 5 bytes as `value * 8 + length`; 2^43 when it does not end before `end` (tail-rec).
+  ;; Start with shift 3 and acc 1; the low three bits carry the byte count throughout.
   (def- packed-uvarint ((raw ext-bytes) (off i64) (end i64) (shift i64) (acc i64)) -> i64
-    (if (or (fx>= off end) (fx> shift 28))
+    (if (or (fx>= off end) (fx> shift 31))
       (NO-UVARINT)
-      (let* ((b (ext-bytes-u8-at raw off)) (acc1 (fx+ acc (fxshl (fxand b 127) shift))))
-        (if (fx< b 128)
-          (fx+ (fx* acc1 8) (fx+ (fx/ shift 7) 1))
-          (packed-uvarint raw (fx+ off 1) end (fx+ shift 7) acc1)))))
+      (let* ((b (ext-bytes-u8-at raw off)) (packed (fx+ acc (fxshl (fxand b 127) shift))))
+        (if (fx< b 128) packed (packed-uvarint raw (fx+ off 1) end (fx+ shift 7) (fx+ packed 1))))))
 
   ;; Read the dictionary entry of term i of v into st[b..b+8): index, position behind the entry, term length, bytes shared
   ;; with the term before (0 for the first term of a block, which is stored in full), position of the other bytes, postings
@@ -52,10 +50,10 @@
   ;; dictionary only the index changes, to the term count; for corrupt bytes it becomes -2.
   (def read-entry! ((v sa/SearchSegView) (b i64) (st !i64-vec)) -> !i64-vec
     (let* ((i (fx+ (i64-vec-ref st b) 1)) (raw (sa/searchsegview-raw v)) (end (sa/searchsegview-block-index-off v))
-           (pos (i64-vec-ref st (fx+ b 1))) (h (if (fx= (fxand i 15) 0) 0 (packed-uvarint raw pos end 0 0)))
-           (sh (fxshr h 3)) (p1 (fx+ pos (fxand h 7))) (l (packed-uvarint raw p1 end 0 0)) (p2 (fx+ p1 (fxand l 7)))
-           (p3 (fx+ p2 (fxshr l 3))) (d (packed-uvarint raw p3 end 0 0)) (p4 (fx+ p3 (fxand d 7)))
-           (o (packed-uvarint raw p4 end 0 0)) (p5 (fx+ p4 (fxand o 7))) (z (packed-uvarint raw p5 end 0 0))
+           (pos (i64-vec-ref st (fx+ b 1))) (h (if (fx= (fxand i 15) 0) 0 (packed-uvarint raw pos end 3 1)))
+           (sh (fxshr h 3)) (p1 (fx+ pos (fxand h 7))) (l (packed-uvarint raw p1 end 3 1)) (p2 (fx+ p1 (fxand l 7)))
+           (p3 (fx+ p2 (fxshr l 3))) (d (packed-uvarint raw p3 end 3 1)) (p4 (fx+ p3 (fxand d 7)))
+           (o (packed-uvarint raw p4 end 3 1)) (p5 (fx+ p4 (fxand o 7))) (z (packed-uvarint raw p5 end 3 1))
            (n (fx+ sh (fxshr l 3))) (po (fx+ (sa/searchsegview-postings-off v) (fxshr o 3))) (pe (fx+ po (fxshr z 3))))
       (cond
         ((fx>= i (sa/searchsegview-term-count v)) (i64-vec-set st b i))
@@ -82,20 +80,21 @@
         (number-docs a (if on-a (fx+ ia 1) ia) na b (if on-a ib (fx+ ib 1)) nb (if dead n (fx+ n 1))
                      (i32-vec-set out (if on-a ia (fx+ na ib)) (if dead -1 n))))))
 
-  ;; Store the rank key of docs [i..end) of a and b, counted through, under their merged ordinals, of which there are n
-  ;; (tail-rec).
-  (def- fill-ranks ((a srch/SearchSeg) (na i64) (b srch/SearchSeg) (i i64) (end i64) (new i32-vec) (n i64)
+  ;; Store the biased rank keys under the merged ordinals (tail-rec). Bias the signed 61-bit rank to [0, 2^61), then add
+  ;; 2^61 for docs with rank values, so one unsigned comparison orders both fields without loss.
+  (def- fill-ranks ((a srch/SearchSeg) (na i64) (b srch/SearchSeg) (i i64) (end i64) (new i32-vec)
                     (rk srch/StaticRankSpec) (out !i64-vec)) -> !i64-vec
     (if (fx>= i end)
       out
       (let ((o (i32-vec-ref new i)) (col (srch/staticrankspec-has-col rk)))
-        (fill-ranks a na b (fx+ i 1) end new n rk
+        (fill-ranks a na b (fx+ i 1) end new rk
                     (if (fx< o 0)
                       out
                       (let* ((de (if (fx< i na) (srch/seg-doc-at a i) (srch/seg-doc-at b (fx- i na))))
-                             (k (if col (srch/docentry-rank-val de) (srch/docentry-decoded-sum de))))
-                        (i64-vec-set (i64-vec-set out o (if (and col (srch/staticrankspec-desc rk)) k (fx- -1 k)))
-                                     (fx+ n o) (if (or (not col) (srch/docentry-has-rank de)) 1 0))))))))
+                             (k (if col (srch/docentry-rank-val de) (srch/docentry-decoded-sum de)))
+                             (rank (if (and col (srch/staticrankspec-desc rk)) k (fx- -1 k)))
+                             (band (if (or (not col) (srch/docentry-has-rank de)) 3 1)))
+                        (i64-vec-set out o (u64->i64 (u64+ rank (u64-shl band 60))))))))))
 
   ;; Position behind one varint for each set bit of fmask, or past `end` when they do not end before it (tail-rec).
   (def- skip-tfs ((raw ext-bytes) (pos i64) (end i64) (fmask i64)) -> i64
@@ -112,8 +111,8 @@
     (let* ((na (walk-na w)) (base (fx* s na)) (slot (fx+ (fx+ na (walk-nb w)) (fx* s 2))))
       (if (or (fx= left 0) (and (fx< left 0) (fx>= pos end)))
         (i32-vec-set (i32-vec-set ords slot k) (fx+ slot 1) bytes)
-        (let* ((g (packed-uvarint raw pos end 0 0)) (ord (fx+ prev (fx+ (fxshr g 3) 1))) (p1 (fx+ pos (fxand g 7)))
-               (f (if fields (packed-uvarint raw p1 end 0 0) 0)) (p2 (skip-tfs raw (fx+ p1 (fxand f 7)) end (fxshr f 3))))
+        (let* ((g (packed-uvarint raw pos end 3 1)) (ord (fx+ prev (fx+ (fxshr g 3) 1))) (p1 (fx+ pos (fxand g 7)))
+               (f (if fields (packed-uvarint raw p1 end 3 1) 0)) (p2 (skip-tfs raw (fx+ p1 (fxand f 7)) end (fxshr f 3))))
           (if (or (fx>= ord (if (fx= s 0) na (walk-nb w))) (fx>= f (NO-UVARINT)) (fx> p2 end))
             (i32-vec-set ords slot -1)
             (let* ((o (i32-vec-ref (walk-new w) (fx+ base ord))) (live (fx>= o 0)))
@@ -287,42 +286,39 @@
                     (_cu/imin (fx+ pd (ext-bytes-u32-at raw (fx+ e 20))) (fx- (ext-bytes-len raw) 4))
                     (ext-bytes-u32-at raw (fx+ e 16)) nil 0 -1 0 ords)))))
 
-  ;; True iff merged ordinal x comes behind y in static rank order (section 7.4: docs without a value last, then by PK), or
-  ;; x is the empty slot -1.
+  ;; True iff x ranks behind y (section 7.4: docs without a value last, then by PK).
   (def- worse-p ((w Walk) (x i64) (y i64)) -> bool
-    (if (or (fx< x 0) (fx< y 0))
-      (fx< x 0)
-      (let* ((r (walk-rank w)) (n (walk-n w)) (has (fx- (i64-vec-ref r (fx+ n x)) (i64-vec-ref r (fx+ n y))))
-             (kx (i64-vec-ref r x)) (ky (i64-vec-ref r y)))
-        (cond ((not (fx= has 0)) (fx< has 0)) ((fx= kx ky) (fx> x y)) (t (fx< kx ky))))))
+    (let* ((r (walk-rank w)) (kx (i64-vec-ref r x)) (ky (i64-vec-ref r y)))
+      (if (u64= kx ky) (fx> x y) (u64< kx ky))))
 
-  ;; Let entry i of the 200-entry heap at h sink until no child is worse (tail-rec).
-  (def- sink! ((w Walk) (h i64) (i i64) (ords !i32-vec)) -> !i32-vec
+  ;; Fill the hole at i in the top-200 heap, promoting worse children until x can be written (tail-rec).
+  (def- sink! ((w Walk) (h i64) (i i64) (x i64) (ords !i32-vec)) -> !i32-vec
     (let ((l (fx+ (fx* i 2) 1)))
       (if (fx>= l 200)
-        ords
-        (let* ((c (if (and (fx< l 199) (worse-p w (i32-vec-ref ords (fx+ h (fx+ l 1))) (i32-vec-ref ords (fx+ h l))))
-                    (fx+ l 1)
-                    l))
-               (x (i32-vec-ref ords (fx+ h i))) (y (i32-vec-ref ords (fx+ h c))))
-          (if (worse-p w y x) (sink! w h c (i32-vec-set (i32-vec-set ords (fx+ h i) y) (fx+ h c) x)) ords)))))
+        (i32-vec-set ords (fx+ h i) x)
+        (let* ((r (_cu/imin (fx+ l 1) 199)) (a (i32-vec-ref ords (fx+ h l))) (b (i32-vec-ref ords (fx+ h r)))
+               (right (worse-p w b a)) (y (if right b a)))
+          (if (worse-p w y x)
+            (sink! w h (if right r l) x (i32-vec-set ords (fx+ h i) y))
+            (i32-vec-set ords (fx+ h i) x))))))
 
-  ;; Keep the 200 best of the collected ordinals [i..n), counted over both sides, in the heap at h. The heap starts with
-  ;; empty slots: i runs from -200 to 0 to write them (tail-rec).
+  ;; Heapify the first 200 ordinals backwards (i = -200..-1), then admit each remaining ordinal if it ranks better.
   (def- best-200! ((w Walk) (h i64) (ca i64) (i i64) (n i64) (ords !i32-vec)) -> !i32-vec
-    (cond
-      ((fx>= i n) ords)
-      ((fx< i 0) (best-200! w h ca (fx+ i 1) n (i32-vec-set ords (fx+ h (fx+ i 200)) -1)))
-      (t
-       (let ((x (i32-vec-ref ords (if (fx< i ca) i (fx+ (walk-na w) (fx- i ca))))))
-         (best-200! w h ca (fx+ i 1) n
-                    (if (worse-p w x (i32-vec-ref ords h)) ords (sink! w h 0 (i32-vec-set ords h x))))))))
+    (if (fx>= i n)
+      ords
+      (let* ((init (fx< i 0)) (j (if init (fx- -1 i) i))
+             (x (i32-vec-ref ords (if (fx< j ca) j (fx+ (walk-na w) (fx- j ca))))))
+        (best-200! w h ca (if (fx= i -1) 200 (fx+ i 1)) n
+                   (if (or init (not (worse-p w x (i32-vec-ref ords h))))
+                     (sink! w h (if init j 0) x ords)
+                     ords)))))
 
-  ;; Varint bytes of the ordinals ords[i..end), without empty slots (tail-rec).
-  (def- ord-bytes ((ords &i32-vec) (i i64) (end i64) (acc i64)) -> i64
+  ;; Varint bytes of logical ordinals [i..end), skipping the gap before the second span (tail-rec).
+  (def- ord-bytes ((ords &i32-vec) (i i64) (end i64) (split i64) (skip i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
-      (let ((o (i32-vec-ref ords i))) (ord-bytes ords (fx+ i 1) end (if (fx< o 0) acc (fx+ acc (su/uvarint-hdr-len o)))))))
+      (let ((o (i32-vec-ref ords (if (fx< i split) i (fx+ i skip)))))
+        (ord-bytes ords (fx+ i 1) end split skip (fx+ acc (su/uvarint-hdr-len o))))))
 
   ;; Count the prefix index and its lists behind prefixes i of a and j of b (tail-rec).
   (def- walk-prefs ((w Walk) (i i64) (j i64) (ords !i32-vec) (acc i64)) -> i64
@@ -338,8 +334,10 @@
                 (ca (i32-vec-ref o2 z)) (n (fx+ ca (i32-vec-ref o2 (fx+ z 2)))) (g (list-bytes w o2)))
            (if (fx< g 0)
              over
-             (let* ((h (fx+ z 4)) ((o3 !i32-vec) (best-200! w h ca -200 n o2))
-                    (top (ord-bytes o3 h (fx+ h 200) (if (fx= n 0) acc (fx+ (fx+ acc 28) g)))))
+             (let* ((h (fx+ z 4)) (base (if (fx= n 0) acc (fx+ (fx+ acc 28) g)))
+                    ;; If all docs fit, their total size is independent of rank order.
+                    (heap (fx> n 200)) ((o3 !i32-vec) (if heap (best-200! w h ca -200 n o2) o2))
+                    (top (ord-bytes o3 0 (_cu/imin n 200) (if heap 0 ca) (if heap h (fx- (walk-na w) ca)) base)))
                (walk-prefs w (if on-a (fx+ i 1) i) (if on-b (fx+ j 1) j) o3 top))))))))
 
   ;; The side of segment sg.
@@ -368,8 +366,8 @@
            (nf (vec-len (srch/searchdef-fields sd)))
            (docs (fx* n (sa/doc-stride nf)))
            (over (fx+ limit 1))
-           (rank (fill-ranks a na b 0 nd new n (srch/searchdef-rank sd) (i64-vec-make (fx* 2 n) 0)))
-           (w (make-walk da db new na nb nf n rank over))
+           (rank (fill-ranks a na b 0 nd new (srch/searchdef-rank sd) (i64-vec-make n 0)))
+           (w (make-walk da db new na nb nf rank over))
            (skip (if (null b0) (NO-UVARINT) 0))
            (prefs (walk-prefs w 0 skip (i32-vec-make (fx+ nd 204) 0) docs))
            ((s0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 18 0) 0 -1) 1 (side-start da)))
