@@ -14,6 +14,7 @@
 ;;;      200/412/404, ApiServeDevLoopback /openapi.json, and alien-mvc gen openapi|client --check zero-drift)
 
 (import result :as res)
+(import sh :as sh)
 (import acr_net :as net)
 (import acr_supervisor :as sup)
 (import acr_tls :as tls)
@@ -96,6 +97,41 @@
   (let* ((st (read-file "/proc/self/stat"))
          (sp (bytes-find-byte st 0 32)))
     (if (fx> sp 0) (sub st 0 sp) "")))
+
+;; Linux clears the parent-death signal on fork. Set it at each subprocess boundary we own.
+(def- owned-argv ((argv (list str))) -> (list str) !fs-ro
+  (if (sh/exec-p "/usr/bin/setpriv")
+    (append (list "/usr/bin/setpriv" "--pdeathsig" "KILL") argv)
+    argv))
+
+;; Keep capture and exit status intact while tying a command to this process.
+(def- exec-owned ((argv (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (owned-argv argv) ""))
+
+;; The compiler is a child of the driver. Use the driver's normal override to arm that boundary too.
+(def- compiler-options ((tmp-root str)) -> (list str) !fs-ro
+  (let ((compiler (cat tmp-root "/.w65-compiler")))
+    (if (sh/exec-p compiler) (list "--compiler" compiler) nil)))
+
+;; Preserve the MVC CLI and driver while tying the driver's nested compiler to its parent.
+(def- mvc-generator ((tmp-root str) (args (list str))) -> (list str) (!fs-ro !exec)
+  (let ((driver (cat tmp-root "/.w65-mvc-alien")))
+    (append (if (and (sh/exec-p driver) (equal (sh/getenv-or "ALIEN_MVC_ALIEN" "") ""))
+              (list "/usr/bin/env" (cat "ALIEN_MVC_ALIEN=" driver) "./build/alien-mvc")
+              (list "./build/alien-mvc"))
+            args)))
+
+;; Both launchers exec in place, so they stay in the outer process group without adding a supervisor.
+(def- prepare-owned-tools ((tmp-root str)) -> bool (!fs !fs-ro)
+  (if (sh/exec-p "/usr/bin/setpriv")
+    (or (and (bytes-write-file "#!/bin/sh\nexec /usr/bin/setpriv --pdeathsig KILL ./build/alien-compiler \"$@\"\n"
+               (cat tmp-root "/.w65-compiler") 448)
+             (bytes-write-file
+               (cat "#!/bin/sh\nexec /usr/bin/setpriv --pdeathsig KILL ./build/alien "
+                    "--compiler \"${0%/*}/.w65-compiler\" \"$@\"\n")
+               (cat tmp-root "/.w65-mvc-alien") 448))
+        (error "mvc_w65_saas_test FAIL: unable to write compiler launchers"))
+    t))
 
 ;; Read until EOF or deadline from a plain TCP fd.
 (def- tcp-read-all ((fd i64) (acc (list str)) (dl-ns i64)) -> str !io
@@ -570,24 +606,25 @@
          (r-met (tls-raw-req port pub (cat "GET /metrics HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n")))
          (out (prod/mvc-prod-drain-stop h 2500))
          ;; 5. alien-mvc new --prod scaffold generates, compiles (--acr --strict-types -O2), and passes --self-test!
-         (cli-new (sys-exec (list "./build/alien-mvc" "new" "saasprod" "--prod" "--dir" tmp-root) ""))
+         (cli-new (exec-owned (list "./build/alien-mvc" "new" "saasprod" "--prod" "--dir" tmp-root)))
          (prod-app (cat tmp-root "/saasprod/app.aln"))
          (prod-bin (cat tmp-root "/saasprod/app"))
-         (cli-build (sys-exec (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
-                                    "--file" prod-app "--out-elf" prod-bin) ""))
-         (cli-run (if (fx= (at cli-build 0) 0) (sys-exec (list prod-bin "--" "--self-test") "") cli-build))
+         (cli-build (exec-owned (append (list "./build/alien") (compiler-options tmp-root)
+                                  (list "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                    "--file" prod-app "--out-elf" prod-bin))))
+         (cli-run (if (fx= (at cli-build 0) 0) (exec-owned (list prod-bin "--" "--self-test")) cli-build))
          ;; HIGH-1 & M-3: serve mode MUST fail closed with exit 1 when secret is unset/short or TLS cert/key missing
          (srv-unset (if (fx= (at cli-build 0) 0)
-                      (sys-exec (list "env" "-u" "ALIEN_MVC_SECRET" "-u" "ALIEN_MVC_TLS_CERT"
-                                      "-u" "ALIEN_MVC_TLS_KEY" prod-bin) "")
+                      (exec-owned (list "/usr/bin/env" "-u" "ALIEN_MVC_SECRET" "-u" "ALIEN_MVC_TLS_CERT"
+                                    "-u" "ALIEN_MVC_TLS_KEY" prod-bin))
                       (vec 0 "" "")))
          (srv-short (if (fx= (at cli-build 0) 0)
-                      (sys-exec (list "env" "-u" "ALIEN_MVC_TLS_CERT" "-u" "ALIEN_MVC_TLS_KEY"
-                                      "ALIEN_MVC_SECRET=short" prod-bin) "")
+                      (exec-owned (list "/usr/bin/env" "-u" "ALIEN_MVC_TLS_CERT" "-u" "ALIEN_MVC_TLS_KEY"
+                                    "ALIEN_MVC_SECRET=short" prod-bin))
                       (vec 0 "" "")))
          (srv-notls (if (fx= (at cli-build 0) 0)
-                      (sys-exec (list "env" "-u" "ALIEN_MVC_TLS_CERT" "-u" "ALIEN_MVC_TLS_KEY"
-                                      "ALIEN_MVC_SECRET=0123456789abcdef0123456789abcdef" prod-bin) "")
+                      (exec-owned (list "/usr/bin/env" "-u" "ALIEN_MVC_TLS_CERT" "-u" "ALIEN_MVC_TLS_KEY"
+                                    "ALIEN_MVC_SECRET=0123456789abcdef0123456789abcdef" prod-bin))
                       (vec 0 "" ""))))
     (storage/storage-stop bs)
     (mail/mail-preview-stop mt)
@@ -1751,7 +1788,7 @@
     3))
 
 ;; Verify ApiServeDevLoopback /openapi.json live on loopback dev HTTP AND zero-drift alien-mvc gen openapi|client --check.
-(def- test-w7-openapi-loopback-and-drift () -> i64 (!io !actors !try !fs-ro !fs !exec)
+(def- test-w7-openapi-loopback-and-drift ((tmp-root str)) -> i64 (!io !actors !try !fs-ro !fs !exec)
   (let* ((jwt-key (sys-random-bytes 32))
          (jwt (mw/make-jwtprofile (mw/PinHs256) jwt-key "saas" "saas-api" 900))
          (rts (match (w7-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
@@ -1786,16 +1823,16 @@
          ;; Zero-drift checks against checked-in flagship SaaS OpenAPI 3.1 spec & TypeScript SDK (run in parallel):
          ((oa-parent (pid (pair sym i64))) (self))
          (_p1 (spawn (lambda () -> bool
-                       (let ((r (sys-exec (list "./build/alien-mvc" "gen" "openapi"
+                       (let ((r (exec-owned (mvc-generator tmp-root (list "gen" "openapi"
                                                 "--file" "examples/mvc/alienmvc_saas_api.aln"
                                                 "--routes-from" "examples/mvc/alienmvc_saas.aln"
-                                                "--check" "examples/mvc/alienmvc_saas_openapi.json") "")))
+                                                "--check" "examples/mvc/alienmvc_saas_openapi.json")))))
                          (send oa-parent (cons 'oa (at r 0))) t)) nil))
          (_p2 (spawn (lambda () -> bool
-                       (let ((r (sys-exec (list "./build/alien-mvc" "gen" "client" "--lang" "ts"
+                       (let ((r (exec-owned (mvc-generator tmp-root (list "gen" "client" "--lang" "ts"
                                                 "--file" "examples/mvc/alienmvc_saas_api.aln"
                                                 "--routes-from" "examples/mvc/alienmvc_saas.aln"
-                                                "--check" "examples/mvc/alienmvc_saas_client.ts") "")))
+                                                "--check" "examples/mvc/alienmvc_saas_client.ts")))))
                          (send oa-parent (cons 'ts (at r 0))) t)) nil))
          (r-a (recv-match ((cons k v) :when (or (eq k 'oa) (eq k 'ts)) (cons k v))))
          (r-b (recv-match ((cons k v) :when (or (eq k 'oa) (eq k 'ts)) (cons k v))))
@@ -1923,29 +1960,91 @@
     (tls/acr-tls-close (recv-match ((Kept c) c) ((:after 1000) (error "FAIL: no idle connection"))))
     4))
 
-;; Entry point executing all Wave 6.5 & Wave 7 SaaS end-to-end integration test suites and returning 42.
-(def main () -> i64 (!io !actors !try !fs-ro !fs !exec)
-  (let* ((env-root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
-         (own-tmp (equal env-root ""))
-         (tmp-root (if own-tmp (cat "/tmp/alien_w65_test_" (str (net/acr-monotonic-ns))) env-root))
-         (_mk (if own-tmp (sys-mkdir tmp-root) t))
-         (kp (tls/acr-tls-self-signed-cert))
+;; Pin the procfs path to this binary across the setpriv exec. No command creates a new group.
+(def- case-argv ((id str) (tmp-root str)) -> (list str) !fs-ro
+  (owned-argv (list (cat "/proc/" (self-pid-str) "/exe") "--call" "main" "--" "--case" id tmp-root)))
+
+;; The opted-in webhook path emits one known warning. Reject any other stderr at its source.
+(def- run-saas-case ((tmp-root str)) -> i64 (!fs-ro !exec)
+  (let* ((r (sh/exec-cmd (case-argv "saas-workflow" tmp-root) ""))
+         (warning "WARNING: webhook loopback test gate is enabled; never enable it in production\n")
+         (expected (if (equal (sh/getenv-or "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "") "1") warning "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "12\n") (equal (at r 2) expected))
+      12
+      (error (cat "SaaS workflow exit " (str (at r 0)) ", stdout " (format-sexp (at r 1))
+               ", stderr " (format-sexp (at r 2)))))))
+
+;; Run one case in a fresh process so signal handlers, sockets, and mailboxes are local to the case.
+(def- run-case ((id str) (tmp-root str)) -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (let* ((kp (tls/acr-tls-self-signed-cert))
          (cert (car kp))
          (priv (cdr kp))
-         (pub (or (tls/acr-tls-cert-pubkey cert) ""))
-         (c1 (test-plain-h1-peer-and-proxy))
-         (c2 (test-tls-h1-h2-peer-and-proxy cert priv pub))
-         (c3 (test-live-metrics-and-dev tmp-root))
-         (c4 (test-sigterm-and-outcome-preservation tmp-root cert priv pub))
-         (c5 (test-full-saas-and-cli-prod tmp-root cert priv pub))
-         (c6 (test-m2-l8-no-leaks-and-idempotency cert priv pub))
-         (c7 (test-cross-tenant-isolation tmp-root cert priv pub))
-         (c8 (test-m4-browser-and-sse-isolation))
-         (c9 (test-w7-saas-batteries-live tmp-root cert priv pub))
-         (c10 (test-mvc-serve-prod-ex cert priv pub))
-         (c11 (test-w7-openapi-loopback-and-drift))
-         (c12 (test-shutdown-outcomes cert priv pub))
-         (total (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 c12)))))))))))))
-    (if own-tmp (sys-exec (list "rm" "-rf" "--" tmp-root) "") nil)
+         (pub (or (tls/acr-tls-cert-pubkey cert) "")))
+    (cond
+      ((equal id "c1") (test-plain-h1-peer-and-proxy))
+      ((equal id "c2") (test-tls-h1-h2-peer-and-proxy cert priv pub))
+      ((equal id "c3") (test-live-metrics-and-dev tmp-root))
+      ((equal id "c4") (test-sigterm-and-outcome-preservation tmp-root cert priv pub))
+      ((equal id "c5") (run-saas-case tmp-root))
+      ((equal id "saas-workflow") (test-full-saas-and-cli-prod tmp-root cert priv pub))
+      ((equal id "c6") (test-m2-l8-no-leaks-and-idempotency cert priv pub))
+      ((equal id "c7") (test-cross-tenant-isolation tmp-root cert priv pub))
+      ((equal id "c8") (test-m4-browser-and-sse-isolation))
+      ((equal id "c9") (test-w7-saas-batteries-live tmp-root cert priv pub))
+      ((equal id "c10") (test-mvc-serve-prod-ex cert priv pub))
+      ((equal id "c11") (test-w7-openapi-loopback-and-drift tmp-root))
+      ((equal id "c12") (test-shutdown-outcomes cert priv pub))
+      (t (error (cat "mvc_w65_saas_test FAIL: unknown case " id))))))
+
+(type suite-case (tuple str i64))
+(type suite-job (tuple suite-case (list str) (? (list (pair str str))) (? str) (? i64)))
+(type suite-result (tuple suite-case i64 str str i64))
+
+;; Pass nil as the inner timeout so jobs and their subprocesses inherit the runner's process group.
+(def- case-jobs ((tmp-root str) (cases (list suite-case))) -> (list suite-job) !fs-ro
+  (if (null cases)
+    nil
+    (let ((c (car cases)))
+      (cons (vec c (case-argv (at c 0) tmp-root) nil nil nil) (case-jobs tmp-root (cdr cases))))))
+
+;; Count only successful children with exact stdout and no stderr.
+(def- count-results ((results (list suite-result)) (total i64)) -> i64
+  (if (null results)
+    total
+    (let* ((r (car results))
+           (c (at r 0))
+           (expected (at c 1)))
+      (if (and (fx= (at r 1) 0) (equal (at r 2) (cat (str expected) "\n")) (equal (at r 3) ""))
+        (count-results (cdr results) (fx+ total expected))
+        (error (cat "mvc_w65_saas_test FAIL: " (at c 0) " expected " (str expected)
+                   " checks, exit " (str (at r 1)) ", stdout " (format-sexp (at r 2))
+                   ", stderr " (format-sexp (at r 3))))))))
+
+;; Accept a positive decimal environment cap. Fall back to the CPU count for invalid values.
+(def- case-workers ((cpus i64) (raw str)) -> i64
+  (let ((n (string-to-number raw)))
+    (if (and (fixnump n) (fx> n 0) (fx< n cpus)) n cpus)))
+
+;; Schedule the longest cases first, within the effective CPU count and optional MVC_TEST_JOBS cap.
+(def- run-suite ((tmp-root str)) -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (let* ((cases (list (vec "c5" 12) (vec "c11" 8) (vec "c9" 19) (vec "c6" 16)
+                 (vec "c3" 8) (vec "c7" 8) (vec "c12" 4) (vec "c4" 11)
+                 (vec "c10" 3) (vec "c2" 7) (vec "c8" 11) (vec "c1" 7)))
+         (_tools (prepare-owned-tools tmp-root))
+         (workers (case-workers (sh/nproc) (sh/getenv-or "MVC_TEST_JOBS" "")))
+         ((results (list suite-result)) (sh/run-parallel workers (case-jobs tmp-root cases)))
+         (total (count-results results 0)))
+    (chk "suite-check-count" (fx= total 114))
     (print (cat "PASS mvc_w65_saas_test (" (str total) " checks)"))
     42))
+
+;; Dispatch a child case or run the complete suite with an isolated scratch root.
+(def main () -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (match (cli-args)
+    ((list "--case" id tmp-root) (run-case id tmp-root))
+    (nil
+      (let ((root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR")))
+        (if (equal root "")
+          (sh/with-temp-dir "alien-w65" run-suite)
+          (run-suite root))))
+    (_ (error "mvc_w65_saas_test FAIL: invalid case arguments"))))
