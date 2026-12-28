@@ -1,0 +1,389 @@
+;;; tests/ml/rt_aln/core/p3_flash_xform_fixture.aln
+;;;
+;;; Canonical kernel inventory for the Pure-Alien replacement of
+;;; tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln, reduced from the
+;;; 346 recorded legacy trace groups (format ml-verb-traces-v1, revision
+;;; 8fc01e3a4e58ce3a5a6332c73ef651b456c7fadb, 293370 dispatch records). Each
+;;; row states name, emitting module, target, recorded launch block
+;;; shape set, recorded shared-memory byte set, parameter count,
+;;; emitter parameter widths, observed widths, architecture mask
+;;; (sm_80=1 sm_89=2 sm_90=4 sm_100=8), recorded launch geometry count
+;;; over all 293370 records, and the cuLaunchKernelEx flag.
+;;; Parameter widths: 8 = 8 bytes, 4 = 4 bytes, F = 128-byte aligned
+;;; tensor-map descriptor. Observed width bits mark recordings where
+;;; the dispatcher passed a value wider than 32 bits.
+;;; Emission-time hashes are recomputed by the test; the recorded emitted
+;;; byte lengths appear as (name . bytes) pairs.
+
+(module p3_flash_xform_fixture
+  (export flash-rows flash-names record-verbs function-attrs module-bytes)
+
+  ;; One row per emitted entry, in (module, name) order; 131 entries.
+  (def flash-rows () -> (list str)
+    (list
+      "n=flash_decode_gqa16_bf16_d128 m=b128bf16 t=sm_80 b=256,1,1 s=0 a=9 w=888884444 o=111110000 g=8 x=2 tp=0"
+      "n=flash_decode_gqa8_bf16_d128 m=b128bf16 t=sm_80 b=256,1,1 s=0 a=9 w=888884444 o=111110000 g=8 x=2 tp=0"
+      "n=flash_fwd_bf16_b128_bshd_d128 m=b128bf16 t=sm_80 b=256,1,1 s=65536 a=12 w=888888444444 o=111111000000 g=8 x=1 tp=0"
+      "n=flash_fwd_bf16_b128_d128 m=b128bf16 t=sm_80 b=256,1,1 s=65536 a=12 w=888888444444 o=111111000000 g=8 x=2 tp=0"
+      "n=alien_fp8_transpose_v_128 m=b128fp8 t=sm_89 b=32,8,1 s=0 a=3 w=884 o=110 g=14 x=8 tp=0"
+      "n=flash_fwd_fp8_b128_d128 m=b128fp8 t=sm_89 b=256,1,1 s=32768 a=12 w=888884444444 o=111110000000 g=14 x=5 tp=0"
+      "n=flash_train_bwd_bf16_bshd_d128_v2 m=bwdv2 t=sm_80 b=256,1,1 s=150016 a=15 w=888888888444444 o=111111111000000 g=15 x=1 tp=0"
+      "n=flash_train_bwd_bf16_d128_v2 m=bwdv2 t=sm_80 b=256,1,1 s=150016 a=15 w=888888888444444 o=111111111000000 g=15 x=2 tp=0"
+      "n=fa4_fwd_cg2_bf16_bhsd_d128 m=cg2 t=sm_100f b=384,1,1 s=231424 a=16 w=FFF8888884444444 o=1111111110000000 g=8 x=1 tp=1"
+      "n=fa4_fwd_cg2_bf16_bshd_d128 m=cg2 t=sm_100f b=384,1,1 s=231424 a=16 w=FFF8888884444444 o=1111111110000000 g=8 x=1 tp=1"
+      "n=fa4_fwd_cg2_fp8_bhsd_d128 m=cg2 t=sm_100f b=384,1,1 s=165888 a=16 w=FFF8888844444444 o=1111111100000000 g=8 x=1 tp=1"
+      "n=flash_det_dq_bf16_bshd_d128 m=det t=sm_80 b=128,1,1 s=98304 a=13 w=8888888444444 o=1111111000000 g=15 x=2 tp=0"
+      "n=flash_det_dq_bf16_bshd_d64 m=det t=sm_80 b=128,1,1 s=49152 a=13 w=8888888444444 o=1111111000000 g=15 x=2 tp=0"
+      "n=flash_det_dq_bf16_d128 m=det t=sm_80 b=128,1,1 s=98304 a=13 w=8888888444444 o=1111111000000 g=15 x=3 tp=0"
+      "n=flash_det_dq_bf16_d64 m=det t=sm_80 b=128,1,1 s=49152 a=13 w=8888888444444 o=1111111000000 g=15 x=3 tp=0"
+      "n=flash_det_dq_f32_d64 m=det t=sm_80 b=128,1,1 s=87808 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=flash_det_kv_bf16_bshd_d128 m=det t=sm_80 b=128,1,1 s=49536 a=14 w=88888888444444 o=11111111000000 g=15 x=2 tp=0"
+      "n=flash_det_kv_bf16_bshd_d64 m=det t=sm_80 b=128,1,1 s=33536 a=14 w=88888888444444 o=11111111000000 g=15 x=2 tp=0"
+      "n=flash_det_kv_bf16_d128 m=det t=sm_80 b=128,1,1 s=49536 a=14 w=88888888444444 o=11111111000000 g=15 x=3 tp=0"
+      "n=flash_det_kv_bf16_d64 m=det t=sm_80 b=128,1,1 s=33536 a=14 w=88888888444444 o=11111111000000 g=15 x=3 tp=0"
+      "n=fa4_bwd_bf16_bhsd_d128 m=fa4 t=sm_100f b=320,1,1 s=232448 a=16 w=FFFFF88884444444 o=1111111110000000 g=8 x=3 tp=0"
+      "n=fa4_bwd_bf16_bshd_d128 m=fa4 t=sm_100f b=320,1,1 s=232448 a=16 w=FFFFF88884444444 o=1111111110000000 g=8 x=2 tp=0"
+      "n=fa4_fwd_bf16_bhsd_b256_d128 m=fa4 t=sm_100f b=320,1,1 s=0 a=13 w=FFF8884444444 o= g=0 x=0 tp=0"
+      "n=fa4_fwd_bf16_bhsd_d128 m=fa4 t=sm_100f b=192,1,1 s=165888 a=13 w=FFF8884444444 o=1111110000000 g=8 x=1 tp=0"
+      "n=fa4_fwd_bf16_bshd_b256_d128 m=fa4 t=sm_100f b=320,1,1 s=0 a=13 w=FFF8884444444 o= g=0 x=0 tp=0"
+      "n=fa4_fwd_bf16_bshd_d128 m=fa4 t=sm_100f b=192,1,1 s=165888 a=13 w=FFF8884444444 o=1111110000000 g=8 x=1 tp=0"
+      "n=fa4_fwd_fp8_bhsd_b256_d128 m=fa4 t=sm_100f b=320,1,1 s=0 a=13 w=FFF8844444444 o= g=0 x=0 tp=0"
+      "n=fa4_fwd_fp8_bhsd_d128 m=fa4 t=sm_100f b=192,1,1 s=149504 a=13 w=FFF8844444444 o=1111100000000 g=8 x=4 tp=0"
+      "n=flash_decode_bf16_d128 m=flash t=sm_80 b=1024,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=5 tp=0"
+      "n=flash_decode_bf16_d32 m=flash t=sm_80 b=1024,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_decode_bf16_d64 m=flash t=sm_80 b=1024,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=2 tp=0"
+      "n=flash_decode_f32_d128 m=flash t=sm_80 b=1024,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_decode_f32_d32 m=flash t=sm_80 b=1024,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_decode_f32_d64 m=flash t=sm_80 b=1024,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_fwd_bf16_d128 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888844444484 o=1111100000010 g=15 x=3 tp=0"
+      "n=flash_fwd_bf16_d32 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_fwd_bf16_d64 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_fwd_f32_d128 m=flash t=sm_80 b=128,1,1 s=81920 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_fwd_f32_d32 m=flash t=sm_80 b=256,1,1 s=28672 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_fwd_f32_d64 m=flash t=sm_80 b=256,1,1 s=49152 a=13 w=8888844444484 o=1111100000000 g=15 x=1 tp=0"
+      "n=flash_ieee_bwd_f32_d64 m=flash t=sm_80 b=128,1,1 s=61312 a=15 w=888888888444444 o=111111111000000 g=15 x=1 tp=0"
+      "n=flash_ieee_fwd_f32_d64 m=flash t=sm_80 b=128,1,1 s=68608 a=12 w=888888444444 o=111111000000 g=15 x=2 tp=0"
+      "n=flash_train_bwd_bf16_bshd_d128 m=flash t=sm_80 b=128,1,1 s=61056 a=15 w=888888888444444 o=111111111000000 g=15 x=2 tp=0"
+      "n=flash_train_bwd_bf16_bshd_d64 m=flash t=sm_80 b=128,1,1 s=47360 a=15 w=888888888444444 o=111111111000000 g=15 x=2 tp=0"
+      "n=flash_train_bwd_bf16_d128 m=flash t=sm_80 b=128,1,1 s=61056 a=15 w=888888888444444 o=111111111000000 g=15 x=3 tp=0"
+      "n=flash_train_bwd_bf16_d64 m=flash t=sm_80 b=128,1,1 s=47360 a=15 w=888888888444444 o=111111111000000 g=15 x=3 tp=0"
+      "n=flash_train_fwd_bf16_bshd_d128 m=flash t=sm_80 b=128,1,1 s=81920 a=12 w=888888444444 o=111111000000 g=15 x=2 tp=0"
+      "n=flash_train_fwd_bf16_bshd_d64 m=flash t=sm_80 b=128,1,1 s=40960 a=12 w=888888444444 o=111111000000 g=15 x=2 tp=0"
+      "n=flash_train_fwd_bf16_d128 m=flash t=sm_80 b=128,1,1 s=81920 a=12 w=888888444444 o=111111000000 g=15 x=2 tp=0"
+      "n=flash_train_fwd_bf16_d64 m=flash t=sm_80 b=128,1,1 s=40960 a=12 w=888888444444 o=111111000000 g=15 x=2 tp=0"
+      "n=flash_train_prep_bf16 m=flash t=sm_80 b=256,1,1 s=0 a=9 w=888888448 o=111111000 g=15 x=6 tp=0"
+      "n=s3_flash_delta_bf16 m=flash t=sm_80 b=128,1,1 s=0 a=5 w=88844 o=11100 g=15 x=1 tp=0"
+      "n=s3_flash_delta_f32 m=flash t=sm_80 b=128,1,1 s=0 a=5 w=88844 o=11100 g=15 x=1 tp=0"
+      "n=s3_flash_dkv_bf16_128 m=flash t=sm_80 b=128,1,1 s=0 a=14 w=88888888444444 o=11111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dkv_bf16_32 m=flash t=sm_80 b=128,1,1 s=0 a=14 w=88888888444444 o=11111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dkv_bf16_64 m=flash t=sm_80 b=128,1,1 s=0 a=14 w=88888888444444 o=11111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dkv_f32_128 m=flash t=sm_80 b=128,1,1 s=0 a=14 w=88888888444444 o=11111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dkv_f32_32 m=flash t=sm_80 b=128,1,1 s=0 a=14 w=88888888444444 o=11111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dkv_f32_64 m=flash t=sm_80 b=128,1,1 s=0 a=14 w=88888888444444 o=11111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dq_bf16_128 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dq_bf16_32 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dq_bf16_64 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dq_f32_128 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dq_f32_32 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=s3_flash_dq_f32_64 m=flash t=sm_80 b=128,1,1 s=0 a=13 w=8888888444444 o=1111111000000 g=15 x=1 tp=0"
+      "n=alien_hopper_res_rmsnorm_bf16_d8192 m=hopperrms t=sm_90a b=512,1,1 s=0 a=8 w=88888444 o= g=0 x=0 tp=0"
+      "n=alien_hopper_res_rmsnorm_bf16_gen m=hopperrms t=sm_90a b=256,1,1 s=0 a=9 w=888884444 o=111010000 g=4 x=2 tp=0"
+      "n=alien_sk_argmax_p1 m=skbase t=sm_80 b=256,1,1 s=0 a=7 w=8884444 o=1110000 g=15 x=28 tp=0"
+      "n=alien_sk_argmax_p2 m=skbase t=sm_80 b=128,1,1 s=0 a=10 w=8884448444 o=1110001000 g=15 x=7 tp=0"
+      "n=alien_sk_bf16_w4 m=skbase t=sm_80 b=128,1,1 s=0 a=10 w=8888844444 o= g=0 x=0 tp=0"
+      "n=alien_sk_bf16_w8 m=skbase t=sm_80 b=256,1,1 s=0 a=10 w=8888844444 o=1111100000 g=15 x=15 tp=0"
+      "n=alien_sk_f32 m=skbase t=sm_80 b=128,1,1 s=0 a=9 w=888884444 o=111000000 g=15 x=13 tp=0"
+      "n=alien_sk_f32_gemv_nn m=skf32 t=sm_80 b=128,1,1 s=0 a=9 w=888444444 o=111000000 g=4 x=1 tp=0"
+      "n=alien_sk_f32_gemv_nt m=skf32 t=sm_80 b=128,1,1 s=0 a=9 w=888444444 o=111000000 g=15 x=8 tp=0"
+      "n=alien_sk_f32_nn_16x16 m=skf32 t=sm_80 b=256,1,1 s=0 a=12 w=888444444444 o=111000000000 g=15 x=5 tp=0"
+      "n=alien_sk_f32_nn_16x32 m=skf32 t=sm_80 b=128,1,1 s=0 a=12 w=888444444444 o= g=0 x=0 tp=0"
+      "n=alien_sk_f32_nt_16x16 m=skf32 t=sm_80 b=256,1,1 s=0 a=12 w=888444444444 o=111000000000 g=15 x=8 tp=0"
+      "n=alien_sk_f32_nt_16x32 m=skf32 t=sm_80 b=128,1,1 s=0 a=12 w=888444444444 o= g=0 x=0 tp=0"
+      "n=alien_sk_bf16_gemm_swiglu_128x80 m=sksw t=sm_80 b=256,1,1 s=0 a=6 w=888444 o= g=0 x=0 tp=0"
+      "n=alien_sk_bf16_gemm_swiglu_m32 m=sksw t=sm_80 b=256,1,1 s=0 a=6 w=888444 o=111000 g=7 x=7 tp=0"
+      "n=alien_sk_rope_qkv_bshd m=sksw t=sm_80 b=128,1,1 s=0 a=13 w=8888884444444 o=1111110000000 g=15 x=42 tp=0"
+      "n=flash_decode_splitk_bf16_d128_g1 m=splitk t=sm_80 b=256,1,1 s=0 a=10 w=8888884444 o=1111110000 g=15 x=2 tp=0"
+      "n=flash_decode_splitk_bf16_d128_g2 m=splitk t=sm_80 b=256,1,1 s=0 a=10 w=8888884444 o=1111110000 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_bf16_d128_g4 m=splitk t=sm_80 b=256,1,1 s=0 a=10 w=8888884444 o=1111110000 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_bf16_d64_g1 m=splitk t=sm_80 b=256,1,1 s=0 a=10 w=8888884444 o=1111110000 g=15 x=2 tp=0"
+      "n=flash_decode_splitk_bf16_d64_g2 m=splitk t=sm_80 b=256,1,1 s=0 a=10 w=8888884444 o=1111110000 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_bf16_d64_g4 m=splitk t=sm_80 b=256,1,1 s=0 a=10 w=8888884444 o=1111110000 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_reduce_bf16_d128_g1 m=splitk t=sm_80 b=256,1,1 s=0 a=7 w=8888844 o=1111100 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_reduce_bf16_d128_g2 m=splitk t=sm_80 b=256,1,1 s=0 a=7 w=8888844 o=1111100 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_reduce_bf16_d128_g4 m=splitk t=sm_80 b=256,1,1 s=0 a=7 w=8888844 o=1111100 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_reduce_bf16_d64_g1 m=splitk t=sm_80 b=256,1,1 s=0 a=7 w=8888844 o=1111100 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_reduce_bf16_d64_g2 m=splitk t=sm_80 b=256,1,1 s=0 a=7 w=8888844 o=1111100 g=15 x=1 tp=0"
+      "n=flash_decode_splitk_reduce_bf16_d64_g4 m=splitk t=sm_80 b=256,1,1 s=0 a=7 w=8888844 o=1111100 g=15 x=1 tp=0"
+      "n=flash_decode_tc_gqa16_d128_bf16 m=tcgqa t=sm_80 b=64,1,1 s=0 a=11 w=88888888444 o=11111111000 g=15 x=3 tp=0"
+      "n=flash_decode_tc_gqa8_d128_bf16 m=tcgqa t=sm_80 b=64,1,1 s=0 a=11 w=88888888444 o=11111111000 g=15 x=2 tp=0"
+      "n=flash_decode_tc_gqa8_reduce_d128_bf16 m=tcgqa t=sm_80 b=128,1,1 s=0 a=6 w=888884 o=111110 g=15 x=2 tp=0"
+      "n=alien_xf_act_bwd m=xform t=sm_80 b=128,1,1 s=0 a=9 w=888884444 o=111110000 g=15 x=7 tp=0"
+      "n=alien_xf_adamw m=xform t=sm_80 b=256,1,1 s=0 a=13 w=8888888444444 o=1111101000000 g=15 x=13 tp=0"
+      "n=alien_xf_argmax m=xform t=sm_80 b=256,1,1 s=0 a=9 w=884448444 o=110001000 g=15 x=6 tp=0"
+      "n=alien_xf_attn_bwd_dkdv m=xform t=sm_80 b=256,1,1 s=0 a=13 w=8888888844444 o=1111111100000 g=15 x=53 tp=0"
+      "n=alien_xf_attn_bwd_dq m=xform t=sm_80 b=256,1,1 s=0 a=13 w=8888888844444 o=1111111100000 g=15 x=53 tp=0"
+      "n=alien_xf_attn_fwd m=xform t=sm_80 b=256,1,1 s=0 a=10 w=8888844444 o=1111100000 g=15 x=32 tp=0"
+      "n=alien_xf_bias_act m=xform t=sm_80 b=128,1,1 s=0 a=8 w=88884444 o=11110000 g=15 x=8 tp=0"
+      "n=alien_xf_cast m=xform t=sm_80 b=256,1,1 s=0 a=4 w=8884 o=1100 g=15 x=12 tp=0"
+      "n=alien_xf_decode_attn m=xform t=sm_80 b=128,1,1 s=644|648|652|656|668|672|704|768|896|1148|1152|1156|1664|1668|4736|4740|17024|17028|33408 a=14 w=88888444444444 o=11111000000000 g=15 x=42 tp=0"
+      "n=alien_xf_embed_bwd m=xform t=sm_80 b=128,1,1 s=0 a=9 w=888444444 o=111000000 g=15 x=48 tp=0"
+      "n=alien_xf_embed_fwd m=xform t=sm_80 b=128,1,1 s=0 a=13 w=8888444444884 o=1111000000110 g=15 x=18 tp=0"
+      "n=alien_xf_fast m=xform t=sm_80 b=32,1,1|64,1,1|128,1,1|256,1,1|512,1,1|1024,1,1 s=0 a=11 w=88888444444 o=11111000000 g=15 x=52 tp=0"
+      "n=alien_xf_grad_sumsq m=xform t=sm_80 b=256,1,1 s=0 a=3 w=888 o=101 g=15 x=13 tp=0"
+      "n=alien_xf_kv_append m=xform t=sm_80 b=256,1,1 s=0 a=18 w=888888884444444444 o=111111110000000000 g=15 x=29 tp=0"
+      "n=alien_xf_norm_fwd m=xform t=sm_80 b=32,8,1|64,4,1|96,2,1|128,2,1|160,1,1|512,1,1|544,1,1|1024,1,1 s=0 a=13 w=8888888844444 o=1111111100000 g=15 x=20 tp=0"
+      "n=alien_xf_norm_fwd_v4 m=xform t=sm_80 b=32,1,1 s=0 a=13 w=8888888844444 o=1111111100000 g=15 x=3 tp=0"
+      "n=alien_xf_norm_fwd_v8 m=xform t=sm_80 b=1024,1,1 s=0 a=13 w=8888888844444 o=1111111100000 g=15 x=2 tp=0"
+      "n=alien_xf_opt_begin m=xform t=sm_80 b=32,1,1 s=0 a=4 w=8888 o=1111 g=15 x=1 tp=0"
+      "n=alien_xf_pos_advance m=xform t=sm_80 b=32,1,1 s=0 a=2 w=84 o=10 g=15 x=1 tp=0"
+      "n=alien_xf_rmsnorm_bwd m=xform t=sm_80 b=32,8,1|64,4,1|160,1,1|512,1,1|544,1,1|1024,1,1 s=0|5120|8192|16384|17408|32768 a=11 w=88888888444 o=11111111000 g=15 x=17 tp=0"
+      "n=alien_xf_rmsnorm_dw_v4 m=xform t=sm_80 b=32,8,1 s=0 a=8 w=88884444 o=11110000 g=15 x=12 tp=0"
+      "n=alien_xf_rmsnorm_dw_v8 m=xform t=sm_80 b=32,8,1 s=0 a=8 w=88884444 o=11110000 g=15 x=1 tp=0"
+      "n=alien_xf_rmsnorm_dx_v4 m=xform t=sm_80 b=32,1,1|64,1,1|256,1,1|1024,1,1 s=0 a=10 w=8888888444 o=1111111000 g=15 x=26 tp=0"
+      "n=alien_xf_rmsnorm_dx_v8 m=xform t=sm_80 b=1024,1,1 s=0 a=10 w=8888888444 o=1111111000 g=15 x=2 tp=0"
+      "n=alien_xf_rope m=xform t=sm_80 b=256,1,1 s=0 a=22 w=8888888844444444484444 o=1111111100000000010000 g=15 x=38 tp=0"
+      "n=alien_xf_rope_bf16_v8 m=xform t=sm_80 b=128,1,1 s=0 a=20 w=88888888444444448444 o=11111111000000001000 g=15 x=64 tp=0"
+      "n=alien_xf_rope_v4 m=xform t=sm_80 b=256,1,1 s=0 a=22 w=8888888844444444484444 o=1111111100000000010000 g=15 x=79 tp=0"
+      "n=alien_xf_softmax_bwd m=xform t=sm_80 b=256,1,1 s=0 a=7 w=8888444 o=1110000 g=15 x=1 tp=0"
+      "n=alien_xf_softmax_fwd m=xform t=sm_80 b=256,1,1 s=0 a=10 w=8884444844 o=1100000100 g=15 x=13 tp=0"
+      "n=alien_xf_swiglu_bwd m=xform t=sm_80 b=128,1,1 s=0 a=10 w=8888844444 o=1111100000 g=15 x=22 tp=0"
+      "n=alien_xf_swiglu_bwd_v4 m=xform t=sm_80 b=256,1,1 s=0 a=10 w=8888844444 o=1111100000 g=15 x=16 tp=0"
+      "n=alien_xf_swiglu_fwd m=xform t=sm_80 b=128,1,1 s=0 a=7 w=8884444 o=1110000 g=15 x=35 tp=0"
+      "n=alien_xf_swiglu_fwd_v4 m=xform t=sm_80 b=256,1,1 s=0 a=7 w=8884444 o=1110000 g=15 x=24 tp=0"
+      "n=alien_xf_xent_fwd_bwd m=xform t=sm_80 b=256,1,1 s=0 a=9 w=888844844 o=111100100 g=15 x=4 tp=0"
+      "n=alien_xf_embed_bwd_det m=xformdet t=sm_80 b=128,1,1 s=0 a=9 w=888444444 o=111000000 g=15 x=38 tp=0"
+      ))
+
+  ;; Kernel names, alphabetical; 131 names, 4 distinct targets.
+  (def flash-names () -> (list str)
+    (list
+      "alien_fp8_transpose_v_128"
+      "alien_hopper_res_rmsnorm_bf16_d8192"
+      "alien_hopper_res_rmsnorm_bf16_gen"
+      "alien_sk_argmax_p1"
+      "alien_sk_argmax_p2"
+      "alien_sk_bf16_gemm_swiglu_128x80"
+      "alien_sk_bf16_gemm_swiglu_m32"
+      "alien_sk_bf16_w4"
+      "alien_sk_bf16_w8"
+      "alien_sk_f32"
+      "alien_sk_f32_gemv_nn"
+      "alien_sk_f32_gemv_nt"
+      "alien_sk_f32_nn_16x16"
+      "alien_sk_f32_nn_16x32"
+      "alien_sk_f32_nt_16x16"
+      "alien_sk_f32_nt_16x32"
+      "alien_sk_rope_qkv_bshd"
+      "alien_xf_act_bwd"
+      "alien_xf_adamw"
+      "alien_xf_argmax"
+      "alien_xf_attn_bwd_dkdv"
+      "alien_xf_attn_bwd_dq"
+      "alien_xf_attn_fwd"
+      "alien_xf_bias_act"
+      "alien_xf_cast"
+      "alien_xf_decode_attn"
+      "alien_xf_embed_bwd"
+      "alien_xf_embed_bwd_det"
+      "alien_xf_embed_fwd"
+      "alien_xf_fast"
+      "alien_xf_grad_sumsq"
+      "alien_xf_kv_append"
+      "alien_xf_norm_fwd"
+      "alien_xf_norm_fwd_v4"
+      "alien_xf_norm_fwd_v8"
+      "alien_xf_opt_begin"
+      "alien_xf_pos_advance"
+      "alien_xf_rmsnorm_bwd"
+      "alien_xf_rmsnorm_dw_v4"
+      "alien_xf_rmsnorm_dw_v8"
+      "alien_xf_rmsnorm_dx_v4"
+      "alien_xf_rmsnorm_dx_v8"
+      "alien_xf_rope"
+      "alien_xf_rope_bf16_v8"
+      "alien_xf_rope_v4"
+      "alien_xf_softmax_bwd"
+      "alien_xf_softmax_fwd"
+      "alien_xf_swiglu_bwd"
+      "alien_xf_swiglu_bwd_v4"
+      "alien_xf_swiglu_fwd"
+      "alien_xf_swiglu_fwd_v4"
+      "alien_xf_xent_fwd_bwd"
+      "fa4_bwd_bf16_bhsd_d128"
+      "fa4_bwd_bf16_bshd_d128"
+      "fa4_fwd_bf16_bhsd_b256_d128"
+      "fa4_fwd_bf16_bhsd_d128"
+      "fa4_fwd_bf16_bshd_b256_d128"
+      "fa4_fwd_bf16_bshd_d128"
+      "fa4_fwd_cg2_bf16_bhsd_d128"
+      "fa4_fwd_cg2_bf16_bshd_d128"
+      "fa4_fwd_cg2_fp8_bhsd_d128"
+      "fa4_fwd_fp8_bhsd_b256_d128"
+      "fa4_fwd_fp8_bhsd_d128"
+      "flash_decode_bf16_d128"
+      "flash_decode_bf16_d32"
+      "flash_decode_bf16_d64"
+      "flash_decode_f32_d128"
+      "flash_decode_f32_d32"
+      "flash_decode_f32_d64"
+      "flash_decode_gqa16_bf16_d128"
+      "flash_decode_gqa8_bf16_d128"
+      "flash_decode_splitk_bf16_d128_g1"
+      "flash_decode_splitk_bf16_d128_g2"
+      "flash_decode_splitk_bf16_d128_g4"
+      "flash_decode_splitk_bf16_d64_g1"
+      "flash_decode_splitk_bf16_d64_g2"
+      "flash_decode_splitk_bf16_d64_g4"
+      "flash_decode_splitk_reduce_bf16_d128_g1"
+      "flash_decode_splitk_reduce_bf16_d128_g2"
+      "flash_decode_splitk_reduce_bf16_d128_g4"
+      "flash_decode_splitk_reduce_bf16_d64_g1"
+      "flash_decode_splitk_reduce_bf16_d64_g2"
+      "flash_decode_splitk_reduce_bf16_d64_g4"
+      "flash_decode_tc_gqa16_d128_bf16"
+      "flash_decode_tc_gqa8_d128_bf16"
+      "flash_decode_tc_gqa8_reduce_d128_bf16"
+      "flash_det_dq_bf16_bshd_d128"
+      "flash_det_dq_bf16_bshd_d64"
+      "flash_det_dq_bf16_d128"
+      "flash_det_dq_bf16_d64"
+      "flash_det_dq_f32_d64"
+      "flash_det_kv_bf16_bshd_d128"
+      "flash_det_kv_bf16_bshd_d64"
+      "flash_det_kv_bf16_d128"
+      "flash_det_kv_bf16_d64"
+      "flash_fwd_bf16_b128_bshd_d128"
+      "flash_fwd_bf16_b128_d128"
+      "flash_fwd_bf16_d128"
+      "flash_fwd_bf16_d32"
+      "flash_fwd_bf16_d64"
+      "flash_fwd_f32_d128"
+      "flash_fwd_f32_d32"
+      "flash_fwd_f32_d64"
+      "flash_fwd_fp8_b128_d128"
+      "flash_ieee_bwd_f32_d64"
+      "flash_ieee_fwd_f32_d64"
+      "flash_train_bwd_bf16_bshd_d128"
+      "flash_train_bwd_bf16_bshd_d128_v2"
+      "flash_train_bwd_bf16_bshd_d64"
+      "flash_train_bwd_bf16_d128"
+      "flash_train_bwd_bf16_d128_v2"
+      "flash_train_bwd_bf16_d64"
+      "flash_train_fwd_bf16_bshd_d128"
+      "flash_train_fwd_bf16_bshd_d64"
+      "flash_train_fwd_bf16_d128"
+      "flash_train_fwd_bf16_d64"
+      "flash_train_prep_bf16"
+      "s3_flash_delta_bf16"
+      "s3_flash_delta_f32"
+      "s3_flash_dkv_bf16_128"
+      "s3_flash_dkv_bf16_32"
+      "s3_flash_dkv_bf16_64"
+      "s3_flash_dkv_f32_128"
+      "s3_flash_dkv_f32_32"
+      "s3_flash_dkv_f32_64"
+      "s3_flash_dq_bf16_128"
+      "s3_flash_dq_bf16_32"
+      "s3_flash_dq_bf16_64"
+      "s3_flash_dq_f32_128"
+      "s3_flash_dq_f32_32"
+      "s3_flash_dq_f32_64"
+      ))
+
+  ;; The 40 request verbs with a real inventory-kernel launch before the reply.
+  ;; Counting anything that looks like a call on the whole line yielded 47.
+  (def record-verbs () -> (list str)
+    (list
+      "CUDA_BF16_GATE_UP_SWIGLU"
+      "CUDA_BF16_GEMV"
+      "CUDA_RMS_NORM_RESIDUAL"
+      "FLASH_ATTN_BWD"
+      "FLASH_ATTN_FP8_FWD"
+      "FLASH_ATTN_FWD"
+      "FLASH_ATTN_IEEE_BWD"
+      "FLASH_ATTN_IEEE_FWD"
+      "FLASH_ATTN_TRAIN_BWD"
+      "FLASH_ATTN_TRAIN_FWD"
+      "XFORM_ACT_BWD"
+      "XFORM_ADAMW"
+      "XFORM_ARGMAX"
+      "XFORM_ATTN_BWD"
+      "XFORM_ATTN_FWD"
+      "XFORM_BIAS_ACT"
+      "XFORM_CAST"
+      "XFORM_DECODE_ATTN"
+      "XFORM_EMBED_BWD"
+      "XFORM_EMBED_FWD"
+      "XFORM_GELU_BWD"
+      "XFORM_GELU_FWD"
+      "XFORM_GEMM"
+      "XFORM_GEMM_SWIGLU"
+      "XFORM_GRAD_SUMSQ"
+      "XFORM_KV_APPEND"
+      "XFORM_LAYERNORM_FWD"
+      "XFORM_OPT_BEGIN"
+      "XFORM_POS_ADVANCE"
+      "XFORM_RESIDUAL_RMSNORM_FWD"
+      "XFORM_RMSNORM_BWD"
+      "XFORM_RMSNORM_FWD"
+      "XFORM_ROPE_BWD"
+      "XFORM_ROPE_FWD"
+      "XFORM_ROPE_QKV_BSHD"
+      "XFORM_SOFTMAX_BWD"
+      "XFORM_SOFTMAX_FWD"
+      "XFORM_SWIGLU_BWD"
+      "XFORM_SWIGLU_FWD"
+      "XFORM_XENT_FWD_BWD"
+      ))
+
+  ;; All 27 distinct (entry attribute-id value) records from cuFuncSetAttribute.
+  ;; Only attribute 8 was observed; a loaded kernel need not have launched.
+  (def function-attrs () -> (list any)
+    '(("fa4_bwd_bf16_bhsd_d128" 8 232448)
+      ("fa4_bwd_bf16_bshd_d128" 8 232448)
+      ("fa4_fwd_bf16_bhsd_b256_d128" 8 199680)
+      ("fa4_fwd_bf16_bhsd_d128" 8 165888)
+      ("fa4_fwd_bf16_bshd_b256_d128" 8 199680)
+      ("fa4_fwd_bf16_bshd_d128" 8 165888)
+      ("fa4_fwd_cg2_bf16_bhsd_d128" 8 231424)
+      ("fa4_fwd_cg2_bf16_bshd_d128" 8 231424)
+      ("fa4_fwd_cg2_fp8_bhsd_d128" 8 165888)
+      ("fa4_fwd_fp8_bhsd_b256_d128" 8 166912)
+      ("fa4_fwd_fp8_bhsd_d128" 8 149504)
+      ("flash_det_dq_bf16_bshd_d128" 8 98304)
+      ("flash_det_dq_bf16_d128" 8 98304)
+      ("flash_det_dq_f32_d64" 8 87808)
+      ("flash_det_kv_bf16_bshd_d128" 8 49536)
+      ("flash_det_kv_bf16_d128" 8 49536)
+      ("flash_fwd_bf16_b128_bshd_d128" 8 65536)
+      ("flash_fwd_bf16_b128_d128" 8 65536)
+      ("flash_fwd_f32_d128" 8 81920)
+      ("flash_ieee_bwd_f32_d64" 8 61312)
+      ("flash_ieee_fwd_f32_d64" 8 68608)
+      ("flash_train_bwd_bf16_bshd_d128" 8 61056)
+      ("flash_train_bwd_bf16_bshd_d128_v2" 8 150016)
+      ("flash_train_bwd_bf16_d128" 8 61056)
+      ("flash_train_bwd_bf16_d128_v2" 8 150016)
+      ("flash_train_fwd_bf16_bshd_d128" 8 81920)
+      ("flash_train_fwd_bf16_d128" 8 81920)))
+
+  ;; (module-name . emitted bytes) for the fifteen emitted modules.
+  (def module-bytes () -> (list any)
+    (list
+        (cons "b128bf16" 620281)
+        (cons "b128fp8" 222194)
+        (cons "bwdv2" 416134)
+        (cons "cg2" 488011)
+        (cons "det" 735506)
+        (cons "fa4" 1739619)
+        (cons "flash" 5927644)
+        (cons "hopperrms" 34190)
+        (cons "skbase" 114616)
+        (cons "skf32" 276552)
+        (cons "sksw" 124000)
+        (cons "splitk" 144290)
+        (cons "tcgqa" 133516)
+        (cons "xform" 681859)
+        (cons "xformdet" 7713)
+      ))
+)
