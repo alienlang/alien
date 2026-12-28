@@ -694,7 +694,7 @@
 
 (def xwt-cases () -> list
   (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
-                  (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
+                  (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-wide) (xwt-cases-wide-neg) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
                   (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-r4) (xwt-cases-r5)
                   (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-fe-cmpxchg) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names)
                   (xwt-cases-br) (xwt-cases-br-r6))
@@ -996,6 +996,77 @@
            nil "negative i32.const base -4")
       (vec "obj rodata address carried into loop parameters"
            (xwt-obj-ro (list 65 0 3 (vec 6 1 1) 26 65 (vec 4 0 3) 32 0 13 0 11 26 66 7 11)) nil "carried into loop parameters"))))
+
+;; `i32.const w0; (i32.const wi; i32.xor)*` over `n` plain integers of 2^27 and up, whose immediates take five bytes
+;; like a relocated address.
+(def- xwt-wide-xor ((n i64) (acc list)) -> list
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= n 1) (cons 65 (cons (vec 99 134217728 0) acc)))
+    (t (xwt-wide-xor (fx- n 1) (cons 65 (cons (vec 99 (fx+ 134217727 n) 0) (cons 115 acc)))))))
+
+;; `n` relocated addresses of symbol 3 merged by `select` onto the address already on the stack.
+(def- xwt-sel-addrs ((n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xwt-sel-addrs (fx- n 1) (cons 65 (cons (vec 4 0 3) (cons 32 (cons 0 (cons 27 acc))))))))
+
+;; Plain five-byte integers are not addresses: any number may merge into one operand, also next to relocated addresses,
+;; in loop parameters, and in linked modules (which carry no relocations).
+(def- xwt-cases-wide () -> list
+  (let ((ret (list 173 11)) (ld (list 40 2 4 26 66 7 11)))
+    (list
+      (vec "obj 16 wide integers merged" (xwt-obj-ro (xwt-wide-xor 16 ret)) nil nil)
+      (vec "obj 17 wide integers merged" (xwt-obj-ro (xwt-wide-xor 17 ret)) nil nil)
+      (vec "obj 200 wide integers merged" (xwt-obj-ro (xwt-wide-xor 200 ret)) nil nil)
+      (vec "obj 40 wide integers folded into a local across a loop"
+           (xwt-obj-ro (append (list 3 64 32 0) (xwt-wide-xor 40 (list 115 33 0 32 0 13 0 11 32 0 173 11)))) nil nil)
+      (vec "obj 40 wide integers in a stored value"
+           (xwt-obj-ro (append (list 32 0) (xwt-wide-xor 40 (list 54 2 0 66 7 11)))) nil nil)
+      (vec "obj derived wide integer carried into loop parameters"
+           (xwt-obj-ro (list 65 0 3 (vec 6 1 1) 26 65 (vec 99 134217728 0) 65 1 115 32 0 13 0 11 173 11)) nil nil)
+      (vec "obj 40 wide integers beside an in-bounds rodata load"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 26 65 (vec 4 0 3)) ld))) nil nil)
+      (vec "obj 16 relocated addresses and 40 wide integers merged into a stored value"
+           (xwt-obj-ro (append (list 32 0 65 (vec 4 0 3)) (xwt-sel-addrs 15 (xwt-wide-xor 40 (list 115 54 2 0 66 7 11))))) nil nil)
+      (vec "linked 200 wide integers merged" (xwt-linked-leaf (xwt-wide-xor 200 ret)) nil nil))))
+
+;; Wide integers never hide a relocated address: each fixture merges 40 of them into the operand or places them before it.
+;; Out-of-bounds, `.rodata` store, forged addend or placeholder, constant-base, double-relocation and over-16 cases fail.
+(def- xwt-cases-wide-neg () -> list
+  (let ((ro "read-only data symbol ro") (st (list 65 5 54 2 0 66 7 11)) (ld64 (list 40 2 64 26 66 7 11))
+        (ma (list 40 2 (vec 3 0 3) 26 66 7 11)) (a (vec 4 0 3)) (cap "i32.const addresses merge into one operand"))
+    (list
+      (vec "obj 40 wide integers xored into a rodata address before a store"
+           (xwt-obj-ro (append (list 65 a) (xwt-wide-xor 40 (cons 115 st)))) nil ro)
+      (vec "obj rodata address xored into 40 wide integers before a store"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 65 a 115) st))) nil ro)
+      (vec "obj select of 40 wide integers or a rodata address before a store"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 65 a 32 0 27) st))) nil ro)
+      (vec "obj select of 40 wide integers or a rodata address loading past the symbol"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 65 a 32 0 27) ld64))) nil
+           "relocated 4-byte access at addend 0 + offset 64 overruns data symbol ro")
+      (vec "obj wide placeholder relocated to rodata loading past the symbol"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 26 65 (vec 4 134217728 3)) ld64))) nil
+           "relocated 4-byte access at addend 0 + offset 64 overruns data symbol ro")
+      (vec "obj wide placeholder relocated to rodata before a store"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 26 65 (vec 4 134217728 3)) st))) nil ro)
+      (vec "obj relocated address with a wide addend"
+           (xwt-obj-ro (xwt-wide-xor 40 (list 65 (vec 4 134217728 3 134217728) 115 173 11))) nil
+           "relocation addend 134217728 is outside data symbol ro")
+      (vec "obj relocated address with a negative wide addend"
+           (xwt-obj-ro (xwt-wide-xor 40 (list 65 (vec 4 0 3 -134217728) 115 173 11))) nil "relocation addend -134217728 is negative")
+      (vec "obj wide integer base under a relocated memarg"
+           (xwt-obj-ro (append (list 65 (vec 99 134217728 0)) ma)) nil
+           "relocated 4-byte access at addend 0 + offset 134217728 overruns data symbol ro")
+      (vec "obj negative wide integer base under a relocated memarg"
+           (xwt-obj-ro (append (list 65 (vec 99 -134217729 0)) ma)) nil "negative i32.const base -134217729")
+      (vec "obj select of 40 wide integers or a rodata address under a relocated memarg"
+           (xwt-obj-ro (xwt-wide-xor 40 (append (list 65 a 32 0 27) ma))) nil "double-relocate one access")
+      (vec "obj 17 relocated addresses merged" (xwt-obj-ro (cons 65 (cons a (xwt-sel-addrs 16 (list 173 11))))) nil cap)
+      (vec "obj 17 relocated addresses and 40 wide integers merged into a stored value"
+           (xwt-obj-ro (append (list 32 0 65 a) (xwt-sel-addrs 16 (xwt-wide-xor 40 (list 115 54 2 0 66 7 11))))) nil cap)
+      (vec "obj derived rodata address carried into loop parameters"
+           (xwt-obj-ro (list 65 0 3 (vec 6 1 1) 26 65 a 65 (vec 99 134217728 0) 115 32 0 13 0 11 173 11)) nil
+           "carried into loop parameters"))))
 
 ;; Structured-reachability cases: a reachable `unreachable` inside a committed frame must follow a verified restore.
 (def- xwt-cases-reach () -> list

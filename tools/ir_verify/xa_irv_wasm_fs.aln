@@ -5,8 +5,8 @@
 ;;; section plus the relocatable `linking` v2, `reloc.CODE`/`reloc.DATA`, and `target_features` custom sections.
 ;;; Policy authority is the CLI alone (`--strict-unpriv` plus explicit opt-ins): module metadata never widens what is
 ;;; accepted. This is a structural and policy decoder: operand-stack typing is left to the engine's own validator, and
-;;; an arity-exact abstract operand-stack pass only binds each merged `i32.const` address provenance to the memory
-;;; accesses consuming it.
+;;; an arity-exact abstract operand-stack pass only binds each merged relocated `i32.const` address (and every constant
+;;; base) to the memory accesses consuming it.
 
 (import wasm_checked :as wc)
 
@@ -1828,11 +1828,15 @@
 (def- xwf-ps-pv ((pp any)) -> any
   (if (and (pairp pp) (xwf-ps-any-p (car pp))) (vec nil 0 0 0 t (car pp) nil (cdr pp)) nil))
 
-;; Provenance of one `i32.const v` at padded CODE site `s` (-1 when unpadded):
-;; `(vec sites kmin kmax nsites no-k pset esites epset)`, where `sites` lists distinct relocatable (5-byte padded)
-;; constant sites, `kmin`/`kmax` bound known constant origins when `no-k` is nil, `pset` tracks parameter indices
-;; flowing into the value, `esites` lists sites whose exact address value was preserved unchanged across identity
-;; transfers (`local.set`/`tee`/`get`, `global.set`/`get`, `select`, structured block/if/loop, identity calls), and
+;; CODE offset `s` of a 5-byte `i32.const` immediate when `reloc.CODE` relocates it, else -1. Integers at or above 2^27
+;; in magnitude also take five bytes, but only a relocated immediate can become a static-data address.
+(def- xwf-rel-site ((s i64) (m any)) -> i64
+  (if (and (fx>= s 0) (has (get m "rel") s)) s -1))
+
+;; Provenance of one `i32.const v` at relocated CODE site `s` (-1 for a plain integer):
+;; `(vec sites kmin kmax nsites no-k pset esites epset)`, where `sites` lists distinct relocated constant
+;; sites, `kmin`/`kmax` bound known constant origins when `no-k` is nil, `pset` tracks parameter indices flowing into the value,
+;; `esites` lists sites whose exact address value was preserved unchanged across identity transfers (`local.set`/`tee`/`get`, `global.set`/`get`, `select`, structured block/if/loop, identity calls), and
 ;; `epset` lists parameter indices preserved unchanged across identity transfers.
 (def- xwf-pv-const ((v i64) (s i64)) -> vec
   (if (fx>= s 0) (vec (list s) v v 1 nil 0 (list s) 0) (vec nil v v 0 nil 0 nil 0)))
@@ -1946,7 +1950,7 @@
   (cond
     ((null xs) (cons acc n))
     ((xwf-memq (car xs) acc) (xwf-sites-union (cdr xs) acc n))
-    ((fx>= n 16) (xwf-die "more than 16 relocatable i32.const addresses merge into one operand (select/block results)"))
+    ((fx>= n 16) (xwf-die "more than 16 relocated i32.const addresses merge into one operand (select/block results)"))
     (t (xwf-sites-union (cdr xs) (cons (car xs) acc) (fx+ n 1)))))
 
 ;; Pointwise join of two local-taint maps `a` and `b`.
@@ -2277,7 +2281,7 @@
         (if (xwf-pv-sub-p spv old) ms
           (vec (at ms 0) (at ms 1) (at ms 2) (put gm g (xwf-pv-or old spv)) (at ms 4) t))))))
 
-;; Abstract operand-stack interpretation of body `iv` from record `i`: propagates relocatable `i32.const` and parameter
+;; Abstract operand-stack interpretation of body `iv` from record `i`: propagates relocated `i32.const` and parameter
 ;; provenance through arithmetic, bitwise, conversions, SIMD (including `v128.load*_lane`), `select`, locals, non-SP
 ;; globals (sites + per-global param summaries), structured control flow (per-loop local/global fixpoint), `memory.copy`
 ;; src+dest, and direct/indirect/foreign calls, rejecting direct, stack/register, local, global, and call-propagated
@@ -2320,7 +2324,7 @@
          (xwf-stk-loop iv j (cdr tk) nh ctl m
            (if (fx= (at r 1) (at bs 10)) ms (xwf-ms-set-glob ms (at r 1) tv))
            (if (or (fx= (at r 1) (at bs 10)) (not (vecp tv))) bs (xwf-bs-add-gwr bs (at r 1) (at tv 5) (at tv 7))))))
-      ((fx= op 65) (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) (at r 2))) trk) (fx+ h 1) ctl m ms bs))
+      ((fx= op 65) (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) (xwf-rel-site (at r 2) m))) trk) (fx+ h 1) ctl m ms bs))
       ((or (fx= op 27) (fx= op 28))
        (let* ((p0 (fx- h 3)) (nh (xwf-max base p0)) (tk (xwf-trk-take trk nh (xwf-max p0 base) (fx+ p0 1) nil)))
          (xwf-stk-loop iv j (if (null (car tk)) (cdr tk) (cons (vec nh (car tk)) (cdr tk))) (fx+ nh 1) ctl m ms bs)))
@@ -2681,9 +2685,7 @@
                 (af2 (if (fx>= tf 0) (put af tf t) af)))
            (xwf-reloc-loop b (cdr ar) e (fx- n 1) code-p (fx+ off w) d2 cov rel af2 m pol)))))))
 
-;; Pre-collect all `reloc.CODE` offsets into `rel` before validating entries so reverse-order interprocedural and
-;; loop-carried double relocations (`R_WASM_MEMORY_ADDR_LEB` at a lower CODE offset than its `i32.const` origin)
-;; are always caught.
+;; Collect the offsets of `n` `reloc.CODE` entries into `rel`.
 (def- xwf-reloc-collect ((b u8-vec) (p i64) (e i64) (n i64) (rel any)) -> any
   (if (fx<= n 0)
     rel
@@ -2692,6 +2694,17 @@
            (xr (xwf-u32 b (cdr orr) e))
            (ar (if (or (fx= ty 3) (fx= ty 4) (fx= ty 5)) (xwf-s32 b (cdr xr) e) (cons 0 (cdr xr)))))
       (xwf-reloc-collect b (cdr ar) e (fx- n 1) (put rel (car orr) t)))))
+
+;; Offsets relocated by every stored `reloc.CODE` section in `rs`, collected before the stack pass and before entries
+;; are validated, so an `i32.const` is tracked exactly when it is relocated and reverse-order interprocedural and
+;; loop-carried double relocations (`R_WASM_MEMORY_ADDR_LEB` at a lower CODE offset than its `i32.const` origin) are
+;; always caught.
+(def- xwf-reloc-offs ((b u8-vec) (rs list) (rel any)) -> any
+  (cond
+    ((null rs) rel)
+    ((not (equal (at (car rs) 0) "reloc.CODE")) (xwf-reloc-offs b (cdr rs) rel))
+    (t (let* ((r (car rs)) (e (at r 2)) (cr (xwf-count b (cdr (xwf-u32 b (at r 1) e)) e "reloc.CODE")))
+         (xwf-reloc-offs b (cdr rs) (xwf-reloc-collect b (cdr cr) e (car cr) rel))))))
 
 ;; Validate every stored relocation section, returning `m` with the covered index-site count in `covered` and updated `addr-fns`.
 (def- xwf-check-relocs ((b u8-vec) (rs list) (m any) (pol any) (seen any)) -> any
@@ -2704,8 +2717,7 @@
         ((has seen (at r 0)) (xwf-die (cat "duplicate " (at r 0) " section")))
         ((not (fx= (car sr) want)) (xwf-die (cat (at r 0) " targets section " (str (car sr)) " (expected " (str want) ")")))
         (t
-         (let* ((rel0 (if code-p (xwf-reloc-collect b (cdr cr) e (car cr) (map)) (map)))
-                (lr (xwf-reloc-loop b (cdr cr) e (car cr) code-p 0 0 0 rel0 (get m "addr-fns") m pol)))
+         (let ((lr (xwf-reloc-loop b (cdr cr) e (car cr) code-p 0 0 0 (get m "rel") (get m "addr-fns") m pol)))
            (xwf-end-at (at lr 0) e (at r 0))
            (xwf-check-relocs b (cdr rs)
              (put (put m "covered" (fx+ (xwf-mget m "covered") (at lr 1))) "addr-fns" (at lr 2))
@@ -2739,7 +2751,7 @@
   (let* ((obj-p (equal (get pol "kind") "obj"))
          (m1 (xwf-post-structure m0 pol))
          (m2 (if obj-p (xwf-check-syms (get m1 "syms") 0 m1 pol (map)) m1))
-         (m3 (xwf-check-data-policy m2 pol))
+         (m3 (xwf-mput "rel" (xwf-reloc-offs b (get m2 "relocs") (map)) (xwf-check-data-policy m2 pol)))
          (av (xwf-audit-all (get m3 "bodies") m3 pol nil (map) 0 0))
          (aud (at av 0))
          (ob (xwf-order-bodies (get m3 "bodies") aud m3))

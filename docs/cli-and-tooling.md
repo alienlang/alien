@@ -3101,8 +3101,10 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   in place and are restored for the `else` arm, `local.tee` keeps its value, and stack-polymorphic exits cut
   to the frame base), so each `i32.const` is bound to the instruction that pops it, however the operands
   above it are computed (`i32.add`, `i64.extend_i32_u`, loads, `nop`, `local.tee`, nested blocks).
-  Each tracked value carries a merged provenance: the set of relocatable `i32.const` sites it may come from
-  (at most 16, failing closed beyond) and the range of every constant merged into it. `select` merges its
+  Each tracked value carries a merged provenance: the set of relocated `i32.const` addresses it may come from
+  (at most 16, failing closed beyond) and the range of every constant merged into it. An `i32.const` counts as an
+  address only when `reloc.CODE` relocates it: a plain integer of `2^27` and up also takes five bytes, but any number
+  of those may merge. `select` merges its
   two value operands; `br`, `br_if`, and `br_table` merge the values they carry into the target block or
   `if` result, `end` merges those with the fall-through results (and, for an `if` without `else`, the
   parameters its implicit else arm passes through), and a tracked value carried into loop parameters by a
