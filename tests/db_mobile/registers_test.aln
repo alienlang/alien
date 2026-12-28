@@ -429,6 +429,75 @@
                (and (eq (dead-p j) (fx= (at row 4) 1)) (fx= (rg/regver-hlc (rg/livereg-ver j)) 9)))))
          (digest 5 7) (not (digest 5 8)) (not (digest 5 6)) (not (digest 6 7)) (not (digest 4 7)))))
 
+
+;; Columns c0..c11 of one wide table: text, nullable except for the key and `req` (-1: none).
+(def- wide-cols ((i i64) (pki i64) (req i64)) -> (list dbt/ColDef)
+  (if (fx= i 12) nil
+    (cons (dbt/make-coldef (cat "c" (str i)) (if (fx= i pki) 'i64 'str) (and (not (fx= i pki)) (not (fx= i req))) "")
+          (wide-cols (fx+ i 1) pki req))))
+
+;; Column ids by position: 5, 10, .. 60 ascending, or the same ids in descending order.
+(def- wide-ids ((i i64) (down bool) (out (!vec i64))) -> (vec i64)
+  (if (fx= i 12) out (wide-ids (fx+ i 1) down (vec-set out i (fx* 5 (if down (fx- 12 i) (fx+ i 1)))))))
+
+;; The register cr for each id.
+(def- same-cols ((cr rg/CellReg) (ids (list i64))) -> (map i64 rg/CellReg)
+  (if (null ids) (map) (put (same-cols cr (cdr ids)) (car ids) cr)))
+
+;; Validate row pk of the wide table, whose keys run from 0 to 7, with the register cr for each id.
+(def- wide-row-code ((pki i64) (req i64) (down bool) (alive bool) (pk i64) (cr rg/CellReg) (ids (list i64))) -> i64
+  (let* ((v (rg/make-regver 100 1))
+         (sc (dbt/make-tableschema 1 "wide" 1 (cat "c" (str pki)) (wide-cols 0 pki req) nil 'cell))
+         (lims (vec-set (vec-make 12 (val/col-limit-bytes 8)) pki (val/col-limit-int-range 0 7)))
+         (tbl (val/make-mobiletable sc (wide-ids 0 down (vec-make 12 0)) lims (val/SyncCell) nil 0))
+         (cols (same-cols cr ids)))
+    (err-code (rg/cell-row-validate tbl (if alive (alive-cells pk v cols) (deleted-cells pk v cols))))))
+
+;; The same for row 7 and a current one-byte text.
+(def- wide-code ((pki i64) (req i64) (down bool) (alive bool) (ids (list i64))) -> i64
+  (wide-row-code pki req down alive 7 (text-cell (rg/make-regver 100 1) "x") ids))
+
+;; Group 7: rows with few registers in a wide table. Each known id is found wherever its column is and in whichever order
+;; the ids run; an id without a column, a register on the key and an absent required column of a live row are refused.
+(def- g-sparse-wide-rows () -> bool
+  (all-of (list nil t)
+    (lambda ((down bool)) -> bool
+      (all-of (list 0 6 11)
+        (lambda ((pki i64)) -> bool
+          (let* ((id-at (lambda ((i i64)) -> i64 (fx* 5 (if down (fx- 12 i) (fx+ i 1)))))
+                 (ok (lambda ((req i64) (alive bool) (ids (list i64)) (code i64)) -> bool
+                       (fx= (wide-code pki req down alive ids) code))))
+            (and (ok -1 t nil 0) (ok -1 t (list (id-at 1)) 0) (ok -1 t (list (id-at 10)) 0)
+                 (ok -1 t (list (id-at 1) (id-at 10)) 0) (ok -1 nil (list (id-at 5)) 0) (ok 5 nil nil 0)
+                 (ok 5 t (list (id-at 5)) 0) (ok 5 t nil 5) (ok 5 t (list (id-at 1)) 5) (ok 5 t (list (id-at 10)) 5)
+                 (ok -1 t (list 1) 5) (ok -1 t (list 33) 5) (ok -1 t (list 99) 5) (ok -1 nil (list 99) 5)
+                 (ok -1 t (list (id-at 1) 33) 5) (ok -1 t (list (id-at pki)) 5)
+                 (ok -1 nil (list (id-at pki)) 5))))))))
+
+;; Group 8: which clock an error comes from and when a stamp counts, the longest text of a column, a bad key or version
+;; in a sparse row, and equality of liveness registers.
+(def- g-bounds-and-errors () -> bool
+  (let* ((c-max (fx- (rg/HLC-CEILING-MS) 1)) (h (rg/make-hlc 1000 5)) (last (rg/make-hlc c-max 65535))
+         (bad (rg/make-hlc -1 0)) (v (rg/make-regver 100 1))
+         (up (rg/make-livereg v (rg/LiveAlive))) (down (rg/make-livereg v (rg/LiveDeleted))))
+    (and (err= (rg/hlc-succ bad) 2) (err= (rg/hlc-local-event bad 5) 2) (err= (rg/hlc-local-event h -1) 1)
+         (err= (rg/hlc-write-version bad 1000 h t 1) 2) (err= (rg/hlc-write-version h 1000 bad t 1) 2)
+         (err= (rg/hlc-write-version last 1000 h t 1) 3) (err= (rg/hlc-write-version h -1 h t 1) 1)
+         (ok-with (rg/hlc-write-version h 2000 last nil 1)
+           (lambda ((r rg/WriteVerResult)) -> bool
+             (and (clock-is (rg/writeverresult-local-clock r) 2000 0)
+                  (fx= (rg/regver-hlc (rg/writeverresult-version r)) 131072000))))
+         (ok-with (rg/hlc-receive h last 1000 0)
+           (lambda ((r rg/HlcReceiveResult)) -> bool
+             (and (rg/hlcreceiveresult-quarantined r) (not (rg/hlcreceiveresult-ceiling-clamped r)) (recv-clock r 1000 5))))
+         (fx= (wide-row-code 0 -1 nil t 7 (text-cell v "12345678") (list 10)) 0)
+         (fx= (wide-row-code 0 -1 nil t 7 (text-cell v "123456789") (list 10)) 5)
+         (fx= (wide-row-code 0 -1 nil nil 8 (text-cell v "x") (list 60)) 5)
+         (fx= (wide-row-code 0 -1 nil nil 7 (text-cell (rg/make-regver 100 0) "x") (list 60)) 5)
+         (rg/livereg-eq-p up up) (rg/livereg-eq-p down down) (not (rg/livereg-eq-p up down))
+         (not (rg/livereg-eq-p down up)) (not (rg/livereg-eq-p up (rg/make-livereg (rg/make-regver 100 2) (rg/LiveAlive)))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64 (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix
-                                   g-live-join-and-digest) 1))
+(def main () -> i64
+  (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix
+                    g-live-join-and-digest g-sparse-wide-rows g-bounds-and-errors) 1))
