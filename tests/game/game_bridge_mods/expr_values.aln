@@ -1,0 +1,68 @@
+;;; Reference, conversion and special-value expressions for the game bridge.
+
+(module game_bridge_mods.expr_values
+  (export r rp ropt b64 hex u8 ab utf8 hexof utf8of jstr jfill jparse bi num sstr sbool jnan jinf jundef jnow)
+  (import game_bridge_mods.json_values :only (j1 jlist jt))
+
+  ;; Expression constructors.
+  (def r ((name str)) -> (map str any) (j1 "$r" name))
+
+  ;; Reference a nested path.
+  (def rp ((path (list any))) -> (map str any) (j1 "$r" (jlist path)))
+
+  ;; Reference a nested path that may be missing.
+  (def ropt ((path (list any))) -> (map str any) (put (j1 "$r" (jlist path)) "$opt" (jt)))
+
+  ;; Decode a base64 expression to bytes.
+  (def b64 ((v any)) -> (map str any) (j1 "$b64" v))
+
+  ;; Decode a hexadecimal expression to bytes.
+  (def hex ((v any)) -> (map str any) (j1 "$hex" v))
+
+  ;; Create an unsigned byte array.
+  (def u8 ((v any)) -> (map str any) (j1 "$u8" v))
+
+  ;; Create an ArrayBuffer from bytes.
+  (def ab ((v any)) -> (map str any) (j1 "$ab" v))
+
+  ;; Encode a string as UTF-8 bytes.
+  (def utf8 ((v any)) -> (map str any) (j1 "$utf8" v))
+
+  ;; Encode bytes as hexadecimal text.
+  (def hexof ((v any)) -> (map str any) (j1 "$hexof" v))
+
+  ;; Decode UTF-8 bytes as text.
+  (def utf8of ((v any)) -> (map str any) (j1 "$utf8of" v))
+
+  ;; Serialize a value to JSON text.
+  (def jstr ((v any)) -> (map str any) (j1 "$json" v))
+
+  ;; Fill an array with copies of a value.
+  (def jfill ((n any) (v any)) -> (map str any) (j1 "$fill" (vec n v)))
+
+  ;; Parse JSON text.
+  (def jparse ((v any)) -> (map str any) (j1 "$parse" v))
+
+  ;; Convert a value to a BigInt.
+  (def bi ((v any)) -> (map str any) (j1 "$bi" v))
+
+  ;; Convert a value to a Number.
+  (def num ((v any)) -> (map str any) (j1 "$num" v))
+
+  ;; Convert a value to a string.
+  (def sstr ((v any)) -> (map str any) (j1 "$str" v))
+
+  ;; Convert a value to a boolean.
+  (def sbool ((v any)) -> (map str any) (j1 "$bool" v))
+
+  ;; Construct a NaN expression.
+  (def jnan () -> (map str any) (j1 "$nan" 1))
+
+  ;; Construct a signed infinity expression.
+  (def jinf ((sign i64)) -> (map str any) (j1 "$inf" sign))
+
+  ;; Construct the undefined value.
+  (def jundef () -> (map str any) (j1 "$undef" 1))
+
+  ;; Read the current time in milliseconds.
+  (def jnow () -> (map str any) (j1 "$now" 1)))

@@ -1,0 +1,74 @@
+;;; VP8X, ALPH, key-frame snapshots and media decode integration.
+
+(module webp_vp8_suite.container_mods.alpha_animation
+  (export test-vp8x-alph-anim)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import media_decode :as md)
+  (import webp :as webp)
+  (import webp_vp8.build :only (mk-vp8-sk4 riff-webp mk-vp8x riff-chunk bytes-u8 sum-fails chk-err check solid-vp8l-payload mk-anim-webp mk-anmf))
+
+  ;; Group 4: VP8X, ALPH (raw, preproc=1, preproc=2/3 reject, comp=2/3 reject, VP8L), key-frame bypass,
+  ;; copy-on-yield snapshot, single-frame animated decode, and H1 media_decode integration.
+  (def test-vp8x-alph-anim () -> i64 (!io)
+    (let* ((vp8-4x4 (mk-vp8-sk4))
+           ;; 4a. ALPH preprocessing 2 and 3 MUST be rejected before allocation
+           (w-pre2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 32) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+           (w-pre3 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 48) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+           (w-comp2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 2) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+           (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
+           (w-pre1 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 16) raw-a16)) (riff-chunk "VP8 " vp8-4x4)))))
+           (f-alph (sum-fails
+                     (list
+                       (chk-err (webp/webp-decode w-pre2) "webp: invalid ALPH preprocessing" "ALPH preproc=2")
+                       (chk-err (webp/webp-decode w-pre3) "webp: invalid ALPH preprocessing" "ALPH preproc=3")
+                       (chk-err (webp/webp-decode w-comp2) "webp: invalid ALPH compression" "ALPH comp=2")
+                       (check (match (webp/webp-decode w-pre1)
+                                ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 3) 16))
+                                ((res/Err _) nil)) "ALPH preproc=1 accept"))
+                     0))
+           ;; 4b. Key-frame blend-bypass: (255, 0, 0, 3) with blend=0 MUST preserve R=255 (not 254!)
+           (vp8l-2x2 (solid-vp8l-payload 2 2 255 0 0 3))
+           (anim-kf (mk-anim-webp 18 4 4 0
+                      (cat (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" vp8l-2x2))
+                           (cat (mk-anmf 2 2 2 2 20 0 1 (riff-chunk "VP8L" vp8l-2x2))
+                                (mk-anmf 0 2 2 2 30 0 1 (riff-chunk "VP8L" vp8l-2x2))))))
+           ;; Case 4: full-canvas VP8L with header alpha_is_used bit cleared (bit 28 = 0) but decoded alpha=3, blend=0
+           (hd-no-a (fxand (c/u32le vp8l-2x2 1) (fxxor 4294967295 268435456)))
+           (vp8l-no-a (cat (sub vp8l-2x2 0 1) (cat (bytes-u32 hd-no-a) (sub vp8l-2x2 5 (len vp8l-2x2)))))
+           (anim-kf4 (mk-anim-webp 18 2 2 0
+                       (cat (mk-anmf 0 0 2 2 10 1 0 (riff-chunk "VP8L" (solid-vp8l-payload 2 2 10 20 30 255)))
+                            (mk-anmf 0 0 2 2 20 0 0 (riff-chunk "VP8L" vp8l-no-a)))))
+           (f-kf (fx+ (match (webp/webp-decode-anim anim-kf (webp/webp-anim-default-limits))
+                        ((res/Err e) (progn (print (cat "FAIL kf-chain: " e)) 1))
+                        ((res/Ok an)
+                         (let* ((frs (webp/webpanimation-frames an))
+                                (b0 (img/image-bytes (webp/webpframe-image (nth 0 frs))))
+                                (b1 (img/image-bytes (webp/webpframe-image (nth 1 frs))))
+                                (b2 (img/image-bytes (webp/webpframe-image (nth 2 frs)))))
+                           ;; Verify key-frame bypass R=255 on all 3 frames AND copy-on-yield snapshot isolation (b0[0] still 255!)
+                           (check (and (fx= (u8-vec-ref b0 0) 255) (fx= (u8-vec-ref b0 3) 3)
+                                       (fx= (u8-vec-ref b1 0) 0) (fx= (u8-vec-ref b1 40) 255) (fx= (u8-vec-ref b1 43) 3)
+                                       (fx= (u8-vec-ref b2 40) 0) (fx= (u8-vec-ref b2 32) 255) (fx= (u8-vec-ref b2 35) 3))
+                                  "key-frame 3-chain bypass + copy-on-yield snapshot"))))
+                      (match (webp/webp-decode-anim anim-kf4 (webp/webp-anim-default-limits))
+                        ((res/Err e) (progn (print (cat "FAIL kf4: " e)) 1))
+                        ((res/Ok an)
+                         (let ((b1 (img/image-bytes (webp/webpframe-image (nth 1 (webp/webpanimation-frames an))))))
+                           (check (and (fx= (u8-vec-ref b1 0) 255) (fx= (u8-vec-ref b1 3) 3))
+                                  "key-frame case 4 full-canvas VP8L alpha_is_used=0 bypass"))))))
+           ;; 4c. Single-frame webp-decode on animated WebP + H1 media_decode integration
+           (simple-vp8 (riff-webp (riff-chunk "VP8 " vp8-4x4)))
+           (mlim (md/media-default-limits))
+           (f-h1 (sum-fails
+                   (list
+                     (check (match (webp/webp-decode anim-kf)
+                              ((res/Ok im) (and (fx= (img/image-width im) 4) (fx= (u8-vec-ref (img/image-bytes im) 0) 255)))
+                              ((res/Err _) nil)) "single-frame webp-decode on anim")
+                     (check (match (md/decode-image-raster-limits-only simple-vp8 mlim) ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes VP8")
+                     (check (match (md/decode-image-raster-limits-only anim-kf mlim) ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes ANIM")
+                     (chk-err (md/decode-image simple-vp8 mlim) "media: unsupported-budget" "H1 decode-image fail-closed on webp")
+                     (chk-err (md/thumbnail simple-vp8 2 2 mlim) "media: unsupported-budget" "H1 thumbnail fail-closed on webp"))
+                   0)))
+      (fx+ f-alph (fx+ f-kf f-h1)))))

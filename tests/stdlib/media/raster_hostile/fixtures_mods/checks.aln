@@ -1,0 +1,29 @@
+;;; Hostile-input assertion, result and glyph advance checks.
+
+(module raster_hostile.fixtures_mods.checks
+  (export assert! no-raise! is-err? adv-parity-range?)
+  (import result :as res)
+  (import ttf :as ttf)
+
+  ;; Asserts cond is true or raises with failure message.
+  (def assert! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "HOSTILE ASSERT FAILED: " msg))))
+
+  ;; Runs a thunk inside xa-try and asserts it never raises.
+  (def no-raise! ((tag str) (th (fn () bool))) -> bool !try
+    (let ((rv (xa-try th)))
+      (if (eq (at rv 0) 'ok)
+        (assert! (at rv 1) (cat tag ": predicate returned false"))
+        (error (cat "UNEXPECTED RAISE in " (cat tag (cat ": " (str (at rv 1)))))))))
+
+  ;; True iff Result is Err.
+  (def (is-err? a) ((x (res/Result a str))) -> bool
+    (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff ttf-glyph-advance equals the advance of the full GlyphMetrics lookup for gid.
+  (def- adv-parity? ((f ttf/TtfFont) (gid i64)) -> bool
+    (fx= (ttf/ttf-glyph-advance f gid) (ttf/glyphmetrics-advance-width (ttf/ttf-glyph-metrics f gid))))
+
+  ;; True iff adv-parity? holds for every glyph ID in [gid, hi].
+  (def adv-parity-range? ((f ttf/TtfFont) (gid i64) (hi i64)) -> bool
+    (cond ((fx> gid hi) t) ((adv-parity? f gid) (adv-parity-range? f (fx+ gid 1) hi)) (t nil))))

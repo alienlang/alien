@@ -1,0 +1,93 @@
+;;; VP8L bit fields, prefix codes, random pixels and transform streams.
+
+(module common_mods.vp8l_stream
+  (export rnd pick bits bits-str tree-one tree-full sym8 sym9 pixels sub-image up stream ll-head one-colour tiles)
+  (import webp_transform :as wtr)
+
+  ;; Next state of a 31-bit linear congruential generator.
+  (def rnd ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; A value in 0..n-1 from state s.
+  (def pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 8) n))
+
+  ;; ---------------------------------------------------------------------------
+  ;; VP8L stream writer: a list of fields x | n (n bits of x, least significant first), kept in reverse
+  ;; ---------------------------------------------------------------------------
+  ;; Appends an n-bit field to the reversed list.
+  (def bits ((x i64) (n i64) (acc (list i64))) -> (list i64) (cons (fxor (fxshl x 6) n) acc))
+
+  ;; Total length of the fields in bits.
+  (def- bits-len ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (bits-len (cdr xs) (fx+ n (fxand (car xs) 63)))))
+
+  ;; Writes the reversed fields from bit p down.
+  (def- bits-fill! ((xs (list i64)) (p i64) (v !u8-vec)) -> !u8-vec
+    (if (null xs) v
+      (let* ((q (fx- p (fxand (car xs) 63))) (o (fxshr q 3)) (x (fxor (u8-vec-u32-at v o) (fxshl (fxshr (car xs) 6) (fxand q 7)))))
+        (bits-fill! (cdr xs) q (u8-vec-set-u32 v o x)))))
+
+  ;; The fields as bytes, with 40 zero bytes behind them.
+  (def bits-str ((xs (list i64))) -> str
+    (let* ((n (bits-len xs 0)) (v (bits-fill! xs n (u8-vec-make (fx+ (fxshr (fx+ n 7) 3) 40) 0)))) (bytes-from-tvec v 0 (u8-vec-len v))))
+
+  ;; The low n bits of x reversed.
+  (def- rev ((x i64) (n i64) (acc i64)) -> i64 (if (fx= n 0) acc (rev (fxshr x 1) (fx- n 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+  ;; A prefix code with the single symbol s (no bits per symbol).
+  (def tree-one ((s i64) (acc (list i64))) -> (list i64) (bits s 8 (bits 5 3 acc)))
+
+  ;; Code lengths of symbols i..n-1: 8 below n8, 9 for the four symbols of nines, else 0.
+  (def- tree-lens ((i i64) (n i64) (n8 i64) (nines (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((fx>= i n) acc)
+          ((fx< i n8) (tree-lens (fx+ i 1) n n8 nines (bits 1 2 acc)))
+          ((and (pairp nines) (fx= i (car nines))) (tree-lens (fx+ i 1) n n8 (cdr nines) (bits 3 2 acc)))
+          (t (tree-lens (fx+ i 1) n n8 nines (bits 0 1 acc)))))
+
+  ;; A prefix code over n symbols: n8 symbols of 8 bits, then those of nines with 9 bits (n8 = 256 without them, 254 with four).
+  (def tree-full ((n i64) (n8 i64) (nines (list i64)) (acc (list i64))) -> (list i64)
+    (let* ((a (bits 9 4 (bits 0 1 acc))) (b (bits 0 9 (bits 1 3 (bits 0 6 a)))) (d (bits 0 15 b)))
+      (tree-lens 0 n n8 nines (bits 0 1 (bits 2 3 (bits 2 3 d))))))
+
+  ;; The 8-bit code of symbol s, and the 9-bit code of the k-th longer symbol.
+  (def sym8 ((s i64) (acc (list i64))) -> (list i64) (bits (rev s 8 0) 8 acc))
+
+  ;; Write the 9-bit prefix code for a longer symbol.
+  (def sym9 ((k i64) (acc (list i64))) -> (list i64) (bits (rev (fx+ 508 k) 9 0) 9 acc))
+
+  ;; n random pixels: green below g, and red, blue and alpha when rba.
+  (def pixels ((n i64) (g i64) (rba bool) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc
+      (let* ((s1 (rnd s)) (a (sym8 (pick s1 g) acc)) (s2 (rnd s1)) (s3 (rnd s2)) (s4 (rnd s3)))
+        (pixels (fx- n 1) g rba s4 (if rba (sym8 (pick s4 256) (sym8 (pick s3 256) (sym8 (pick s2 256) a))) a)))))
+
+  ;; The prefix codes of an image whose greens, or whole pixels when rba, are free.
+  (def- trees ((rba bool) (acc (list i64))) -> (list i64)
+    (let ((g (tree-full 280 256 nil acc)))
+      (tree-one 0 (if rba (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 256 256 nil g))) (tree-one 255 (tree-one 9 (tree-one 40 g)))))))
+
+  ;; An image of n random pixels inside a transform (no color cache).
+  (def sub-image ((n i64) (g i64) (rba bool) (s i64) (acc (list i64))) -> (list i64) (pixels n g rba s (trees rba (bits 0 1 acc))))
+
+  ;; Ceil(n / 2^k).
+  (def up ((n i64) (k i64)) -> i64 (fxshr (fx+ n (fx- (fxshl 1 k) 1)) k))
+
+  ;; Writes the transforms named by the characters of ops (p, c, g, or 1..4 for a palette of 2, 4, 16, 200 colours) for a w-wide image,
+  ;; then the main image. Tiles have 2^tb pixels. lead is 1 for a full stream and 0 for an ALPH one.
+  (def stream ((ops str) (i i64) (w i64) (h i64) (tb i64) (s i64) (acc (list i64))) -> str
+    (if (fx= i (len ops))
+      (bits-str (pixels (fx* w h) 256 t s (trees t (bits 0 2 (bits 0 1 acc)))))
+      (let* ((k (byte ops i)) (s1 (rnd (fx+ s i))) (tiles (fx* (up w tb) (up h tb))) (a (bits 1 1 acc)))
+        (cond
+          ((fx= k 112) (stream ops (fx+ i 1) w h tb s1 (sub-image tiles 14 nil s1 (bits (fx- tb 2) 3 (bits 0 2 a)))))
+          ((fx= k 99) (stream ops (fx+ i 1) w h tb s1 (sub-image tiles 256 t s1 (bits (fx- tb 2) 3 (bits 1 2 a)))))
+          ((fx= k 103) (stream ops (fx+ i 1) w h tb s1 (bits 2 2 a)))
+          (t (let ((n (cond ((fx= k 49) 2) ((fx= k 50) 4) ((fx= k 51) 16) (t 200))))
+               (stream ops (fx+ i 1) (up w (wtr/bundle-bits n)) h tb s1 (sub-image n 256 t s1 (bits (fx- n 1) 8 (bits 3 2 a))))))))))
+
+  ;; VP8L header fields of a w x h image.
+  (def ll-head ((w i64) (h i64)) -> (list i64) (bits 0 3 (bits 1 1 (bits (fx- h 1) 14 (bits (fx- w 1) 14 (bits 47 8 nil))))))
+
+  ;; Prefix codes of one colour (0 bits per pixel), and a stream of them without cache or meta-image.
+  (def one-colour ((g i64) (r i64) (b i64) (acc (list i64))) -> (list i64) (tree-one 0 (tree-one 255 (tree-one b (tree-one r (tree-one g acc))))))
+
+  ;; A tile transform of kind k with 2^tb tiles that all hold the colour v.
+  (def tiles ((k i64) (tb i64) (v i64) (acc (list i64))) -> (list i64) (one-colour v v v (bits 0 1 (bits (fx- tb 2) 3 (bits k 2 (bits 1 1 acc)))))))
