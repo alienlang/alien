@@ -4,8 +4,8 @@
 ;;; runtime_build overlay, zero-UND / zero-leak symbol audit, and Clang trapping UBSan
 ;;; host-parity suite for all 4 Wave 4 Lane C Freestanding Typed Alien-S leaf modules:
 ;;;   - ext/ml/kernels/rt_w4c_mla_serve_leaves.aln   (rt_cuda_deepseek_mla.h, rt_cuda_serve_ext.h)
-;;;   - ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln (rt_cuda_omni.h, rt_cuda_mamba2.h)
-;;;   - ext/ml/kernels/rt_w4c_mig_recsysv2_leaves.aln (rt_cuda_cluster_migrate.h, rt_cuda_recsys_v2.h)
+;;;   - ext/ml/kernels/rt_tail_mods/rt_w4c_omni_mamba2_leaves.aln (rt_cuda_omni.h, rt_cuda_mamba2.h)
+;;;   - ext/ml/kernels/rt_tail_mods/rt_w4c_mig_recsysv2_leaves.aln (rt_cuda_cluster_migrate.h, rt_cuda_recsys_v2.h)
 ;;;   - ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln   (rt_cuda_qwen3_moe.h, rt_cuda_dcn_prod.h)
 
 (import fs_safe :as fs-safe)
@@ -454,8 +454,8 @@
           (let* ((cr (fs-safe/realpath-m raw-tmp))
                  (tmp (if (car cr) (cdr cr) raw-tmp))
                  (o1 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_mla_serve_leaves.aln" "xa-w4c-mla-serve-leaves-src" (sh/path-join tmp "w4c_ms.o")))
-                 (o2 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln" "xa-w4c-omni-mamba2-leaves-src,xa-w4c-om-frame-src" (sh/path-join tmp "w4c_om.o")))
-                 (o3 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_mig_recsysv2_leaves.aln" "xa-w4c-mig-recsysv2-leaves-src" (sh/path-join tmp "w4c_mr.o")))
+                 (o2 (build-leaf! ar al vf "ext/ml/kernels/rt_tail_mods/rt_w4c_omni_mamba2_leaves.aln" "xa-w4c-omni-mamba2-leaves-src,xa-w4c-om-frame-src" (sh/path-join tmp "w4c_om.o")))
+                 (o3 (build-leaf! ar al vf "ext/ml/kernels/rt_tail_mods/rt_w4c_mig_recsysv2_leaves.aln" "xa-w4c-mig-recsysv2-leaves-src" (sh/path-join tmp "w4c_mr.o")))
                  (o4 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln" "xa-w4c-qwen3-dcn-leaves-src" (sh/path-join tmp "w4c_qd.o")))
                  (objs (list o1 o2 o3 o4))
                  (_a (audit-symbols! objs))

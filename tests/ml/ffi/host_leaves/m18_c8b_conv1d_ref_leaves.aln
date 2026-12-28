@@ -1,5 +1,5 @@
 ;;; tests/ml/ffi/host_leaves/m18_c8b_conv1d_ref_leaves.aln -- Test-only Typed Alien-S reference model and corpus for the
-;;; eight c8b_c1d_* leaves in ext/ml/kernels/rt_c8b_conv1d_leaves.aln. Never linked into the runtime.
+;;; eight c8b_c1d_* leaves in ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln. Never linked into the runtime.
 ;;;
 ;;; c8bt_c1d_case(i, rec) fills one case and returns its operation, or 0 after the last case. The C shim in
 ;;; m18_c8b_audio_omni_tts_fs_fixtures.aln makes the real C-ABI call. c8bt_c1d_check(rec, rc) judges the result.

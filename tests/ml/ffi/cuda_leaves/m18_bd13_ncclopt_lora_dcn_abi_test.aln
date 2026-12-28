@@ -2,7 +2,7 @@
 ;;; Production C11 caller, differential fuzz, hostile-input totality, Valgrind Memcheck,
 ;;; Clang trapping UBSan (incl. float-divide-by-zero), and 50-mutant campaign for Wave BD13:
 ;;;   - ext/ml/rt_nccl_opt.h      + ext/ml/kernels/rt_dist_llm_leaves.aln
-;;;   - ext/ml/rt_cuda_lora.h     + ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln
+;;;   - ext/ml/rt_cuda_lora.h     + ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln
 ;;;   - ext/ml/rt_cuda_dcn_prod.h + ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln
 ;;; Set ALIEN_ML_BD13_MUTANTS=1 to run the full 50-mutant GCC SSP + Valgrind + Clang UBSan gate.
 
@@ -1375,35 +1375,35 @@
     (list "nccl-hdr-cap-unpack-off" "rt_nccl_opt.h"
           "rt_nccl_multi_phase(st, true, false, use_kernel, base + (CUdeviceptr)ep.unpack_off,"
           "rt_nccl_multi_phase(st, true, false, use_kernel, base,")
-    ;; 18..27: ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln
-    (list "lora-leaf-arch-75-accept" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    ;; 18..27: ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln
+    (list "lora-leaf-arch-75-accept" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(if (< v 80) (return -1))"
           "(if (< v 70) (return -1))")
-    (list "lora-leaf-f16-negzero-alpha" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-f16-negzero-alpha" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(if (= (bit-and au32 2147483647) 0)"
           "(if (= au32 0)")
-    (list "lora-leaf-split-f16-scale" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-split-f16-scale" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(sc i64 (if (= out_dt 7) 1157627904 1065353216))"
           "(sc i64 1065353216)")
-    (list "lora-leaf-combine-f16-unsc" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-combine-f16-unsc" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(unsc i64 (if (= out_dt 7) 973078528 1065353216))"
           "(unsc i64 1065353216)")
-    (list "lora-leaf-dequant-pitch-zero" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-dequant-pitch-zero" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(pitch i64 (if (!= (bit-and k (- (shl 1 sh) 1)) 0) (shr k 3) 0))"
           "(pitch i64 0)")
-    (list "lora-leaf-bwd-db-no-trans" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-bwd-db-no-trans" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(bit-or 1 (bit-or (shl (+ wo 5) 8) (bit-or 65536 dt_sh)))"
           "(bit-or 1 (bit-or (shl (+ wo 5) 8) dt_sh))")
-    (list "lora-leaf-bwd-da-no-trans" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-bwd-da-no-trans" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(bit-or 8 (bit-or 65536 dt_sh))"
           "(bit-or 8 dt_sh)")
-    (list "lora-leaf-bwd-da-alpha-one" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-bwd-da-alpha-one" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(field-get W4eCSlot dev_ptr slots 400) scratch retry au32))"
           "(field-get W4eCSlot dev_ptr slots 400) scratch retry 1065353216))")
-    (list "lora-leaf-sgmv-base-zero" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-sgmv-base-zero" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           "(bp i64 (if (!= hb 0) (field-get W4eCSlot dev_ptr slots 160) 0))"
           "(bp i64 0)")
-    (list "lora-leaf-sgmv-alias-ok" "kernels/rt_w4e_cuda_ops_leaves.aln"
+    (list "lora-leaf-sgmv-alias-ok" "kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln"
           (cat "(if (or (= op (field-get W4eCSlot dev_ptr slots 0))\n"
                "                      (= op (field-get W4eCSlot dev_ptr slots 40))\n"
                "                      (= op (field-get W4eCSlot dev_ptr slots 80)))\n"

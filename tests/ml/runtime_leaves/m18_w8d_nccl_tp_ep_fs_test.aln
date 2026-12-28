@@ -1349,7 +1349,7 @@
       (check-file-caps! (cdr files) cap))))
 
 (def- gate5-size-caps! () -> bool (!io !fs-ro)
-  (check-file-caps! (list "ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_a.aln"
+  (check-file-caps! (list "ext/ml/kernels/rt_tail_mods/rt_w8d_nccl_tp_ep_leaves_a.aln"
                           "ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_b.aln"
                           "ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_c.aln")
                     1500)

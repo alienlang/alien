@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_c8b_audio_omni_tts_fs_test.aln
 ;;; Comprehensive Wave C8B certification suite for freestanding zero-UND hidden Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_c8b_conv1d_leaves.aln      (11 hidden c8b_c1d_* exports)
+;;;   - ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln (11 hidden c8b_c1d_* exports)
 ;;;   - ext/ml/kernels/rt_c8b_tts_leaves.aln         (8 hidden c8b_tts_* exports)
 ;;;   - ext/ml/kernels/rt_c8b_audio_omni_leaves.aln (11 hidden c8b_{wh,om,ot}_* exports)
 ;;; Gates:
@@ -914,7 +914,7 @@
                         (ub (resolve-trapping-ubsan! tmp))
                         (cc (car ub))
                         (o1 (build-and-audit-3targets! ar al vf tmp "rt_c8b_conv1d_leaves"
-                                                       "ext/ml/kernels/rt_c8b_conv1d_leaves.aln" (c1d-syms)))
+                                                       "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln" (c1d-syms)))
                         (o2 (build-and-audit-3targets! ar al vf tmp "rt_c8b_tts_leaves"
                                                        "ext/ml/kernels/rt_c8b_tts_leaves.aln" (tts-syms)))
                         (o3 (build-and-audit-3targets! ar al vf tmp "rt_c8b_audio_omni_leaves"
@@ -926,7 +926,7 @@
                                                            "tests/ml/ffi/host_leaves/m18_c8b_audio_omni_ref_leaves.aln"
                                                            (list "c8bt_ao_case" "c8bt_ao_check" "c8bt_ao_mel")))
                         (objs (list o1 o2 o3))
-                        (src-mt (max-mtime (list "ext/ml/kernels/rt_c8b_conv1d_leaves.aln"
+                        (src-mt (max-mtime (list "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln"
                                                  "ext/ml/kernels/rt_c8b_tts_leaves.aln"
                                                  "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln"
                                                  "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))

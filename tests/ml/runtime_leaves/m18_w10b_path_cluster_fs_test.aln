@@ -1464,7 +1464,7 @@
 
 (def- gate5-caps! () -> bool (!io !fs-ro)
   (check-file-and-defs! (list "ext/ml/kernels/rt_cuda_mods/rt_w10b_path_cluster_leaves_a.aln"
-                              "ext/ml/kernels/rt_w10b_path_cluster_leaves_b.aln"
+                              "ext/ml/kernels/rt_tail_mods/rt_w10b_path_cluster_leaves_b.aln"
                               "ext/ml/kernels/rt_cuda_mods/rt_w10b_path_cluster_leaves_c.aln"
                               "tests/ml/runtime_leaves/m18_w10b_path_cluster_fs_test.aln"))
   (print "[PASS] Gate 5: all 4 Wave 10B .aln files <= 1,500 LOC and every outer/inner def/def- <= 150 LOC")

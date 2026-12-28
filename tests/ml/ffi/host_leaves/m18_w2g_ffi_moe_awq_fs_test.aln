@@ -5,7 +5,7 @@
 ;;;   - ext/ml/kernels/rt_w2g_ffi_leaves.aln (w2gf_as_*)
 ;;;   - ext/ml/kernels/rt_w2g_moe_leaves.aln (w2gm_as_*)
 ;;;   - ext/ml/kernels/rt_w2g_pretrain_leaves.aln (w2gp_as_*)
-;;;   - ext/ml/kernels/rt_w2g_awq_leaves.aln (w2ga_as_*)
+;;;   - ext/ml/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln (w2ga_as_*)
 
 (import sh :as sh)
 (import str :as s)
@@ -2513,7 +2513,7 @@
                                       "xa-w2gp-layout-src,xa-w2gp-core-src,xa-w2gp-gemm-src,xa-w2gp-norm-src,xa-w2gp-misc-src,xa-w2gp-rope-src,xa-w2gp-emb-src"
                                       "rt_w2g_pretrain_leaves.o"))
                               (awq-o (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_w2g_awq_leaves.aln"
+                                       tmp "ext/ml/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln"
                                        "xa-w2ga-layout-src,xa-w2ga-codec-src,xa-w2ga-sym-src,xa-w2ga-util-src,xa-w2ga-ops-a-src,xa-w2ga-ops-b-src,xa-w2ga-ops-c-src,xa-w2ga-st-src"
                                        "rt_w2g_awq_leaves.o"))
                               (objs (list ffi-o moe-o pt-o awq-o))

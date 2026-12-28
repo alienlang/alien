@@ -1324,7 +1324,7 @@
 
 (def- gate5-caps! () -> bool (!io !fs-ro)
   (check-file-caps! (list "ext/ml/kernels/rt_w8c_dist_leaves_a.aln"
-                          "ext/ml/kernels/rt_w8c_dist_leaves_b.aln"
+                          "ext/ml/kernels/rt_tail_mods/rt_w8c_dist_leaves_b.aln"
                           "ext/ml/kernels/rt_w8c_dist_leaves_c.aln")
                     1500)
   (print "[PASS] Gate 5: all 3 rt_w8c_dist_leaves_{a,b,c}.aln modules are <= 1,500 LOC")
