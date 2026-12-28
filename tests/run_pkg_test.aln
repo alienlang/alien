@@ -760,11 +760,12 @@
       (progn (print "[FAIL] text.textidx_sais/fill-i32-loop: expected active loop_vec target and i32 vector store")
              (cons (car checked) (fx+ (cdr checked) 1))))))
 
-;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
+;; Returns the Alien CLI flags of a test mode, optionally with a 64 KiB nursery.
 (def mode-flags (mode)
   (cond
     ((eq mode 'o1) (list "-O1"))
     ((eq mode 'o2) (list "-O2"))
+    ((eq mode 'os) (list "-Os"))
     ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
     (t (list "-O2" "--gc-size" "65536"))))
 
@@ -773,6 +774,7 @@
   (cond
     ((eq mode 'o1) "-O1")
     ((eq mode 'o2) "-O2")
+    ((eq mode 'os) "-Os")
     ((eq mode 'o1gc) "-O1 GC64K")
     (t "-O2 GC64K")))
 
@@ -5474,7 +5476,10 @@
       (ra run-opt-fallback-dual "dw.exec_scan (9 @opt-hot)" "lib/dw/exec_scan.aln")
       (ra run-opt-fallback-dual "dw.codec_arrow (8 @opt-hot)" "lib/dw/codec_arrow.aln")
       (ra run-opt-fallback-dual "dw.exec_join (15 @opt-hot)" "lib/dw/exec_join.aln")))
-    (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 35 / 35 PASS" all)))
+    (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 35 / 35 PASS" all)
+      (ra run-modes "HTAP delta lifecycle, compaction and boundaries" "tests/db/w13_htap_dw_delta_test.aln" nil "PASS: w13_htap_dw_delta_test" (o1 o2 os))
+      (rat run-peak-live-cases-rt "HTAP alternating oversized dictionaries" "tests/db/w13_htap_dw_delta_test.aln" nil
+        ("sparse-dict-alloc") "HTAP_SPARSE_DICT_OK" (mem 10485760 10485760 0) (o1 o2 os))))
     (sec (list "dw" "dw_core" "dw_core_a") '((ra run-modes "dw_q4_lut adversarial stress --strict-types" "tests/dw/dw_q4_lut_stress_test.aln" ("--strict-types") "DW_Q4_LUT_STRESS_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r54" "tests/dw/dw_r54_regress_test.aln")

@@ -615,7 +615,61 @@
     (and (dict-runs ds (list 0 0 0 1 0 0) 9)
          (dict-runs ds (list 0 0 1 1 1 0 0 1 0) 57)
          (dict-runs ds (list 1 0 0 2 2 0 1 2) 5)
+         (dict-runs ds (list 1 0 0 2 2 0 1 2) 6)
          (dict-runs ds (list 0 0 1 0 0) 700))))
+
+;; Four rows, including a NULL with an invalid code and two codes for the same string.
+(def- sparse-dict-chunk ((name str)) -> c/DwChunk
+  (let* ((dict (s/dw-pvec-from-list (tab (lambda ((i i64)) -> str (if (fx= i 4095) "shared" name)) 4095 nil)))
+         (col (c/ChunkStrDict (i32-vec-from-list (list 4095 -1 0 1)) dict (i64-vec-make 1 13))))
+    (c/make-dwchunk 4 (pvec-push (pvec-empty) col))))
+
+;; A dense dictionary run shares one remap across different chunk sizes.
+(def- test-dense-dict-run () -> bool
+  (let* ((sc (s/make-dwschema "modes" (pvec-push (pvec-empty) (s/make-dwcoldef "d" (s/DwStrDict) t)) (pvec-empty) 0))
+         (dict (s/dw-pvec-from-list (list "b" "a" "b")))
+         (chunk (lambda ((codes (list i64)) (bm (? i64-vec))) -> c/DwChunk
+                  (c/make-dwchunk (length codes) (pvec-push (pvec-empty) (c/ChunkStrDict (i32-vec-from-list codes) dict bm)))))
+         (chs (s/dw-pvec-from-list (list (chunk (list 2 0 1) nil)
+                                       (chunk (list 1 3) (i64-vec-make 1 1)) (chunk (list 1 2 0) nil))))
+         (dt (dw-ok (dd/dw-delta-ingest-stripe (kern-open sc) 1 (raw-stripe sc chs))))
+         (names (vec "b" "b" "a" "a" nil "a" "b" "b"))
+         (rows (tab (lambda ((i i64)) -> (pvec s/DwVal)
+                      (let ((st (at names i)))
+                        (pvec-push (pvec-empty) (if (null st) (s/DwValNull) (s/DwValStr st))))) 7 nil))
+         (want (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) sc (s/dw-pvec-from-list rows) 0))))
+    (check (equal (dd/dwdeltatable-base-stripes (dd/dw-delta-compact dt)) want) "dense shared dictionary run")))
+
+;; The first chunk cannot afford a remap, and its smaller successor shares that same oversized dictionary.
+(def- test-sparse-dict-run () -> bool
+  (let* ((sc (s/make-dwschema "sparse-run" (pvec-push (pvec-empty) (s/make-dwcoldef "d" (s/DwStrDict) t)) (pvec-empty) 0))
+         (dict (s/dw-pvec-from-list (list "a" "a" "a" "a" "a" "a" "a" "b" "c")))
+         (a (c/make-dwchunk 3 (pvec-push (pvec-empty)
+              (c/ChunkStrDict (i32-vec-from-list (list 8 99 7)) dict (i64-vec-make 1 5)))))
+         (b (c/make-dwchunk 1 (pvec-push (pvec-empty) (c/ChunkStrDict (i32-vec-make 1 0) dict nil))))
+         (dt (dw-ok (dd/dw-delta-ingest-stripe (kern-open sc) 1 (raw-stripe sc (s/dw-pvec-from-list (list a b))))))
+         (rows (s/dw-pvec-from-list (list (pvec-push (pvec-empty) (s/DwValStr "c")) (pvec-push (pvec-empty) (s/DwValNull))
+                                     (pvec-push (pvec-empty) (s/DwValStr "b")) (pvec-push (pvec-empty) (s/DwValStr "a")))))
+         (want (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) sc rows 0))))
+    (check (equal (dd/dwdeltatable-base-stripes (dd/dw-delta-compact dt)) want) "smaller chunk after oversized shared dictionary")))
+
+;; Alternate two large shared dictionaries. The pkg runner bounds allocations for this case in isolation.
+(def sparse-dict-alloc () -> str
+  (let* ((sc (s/make-dwschema "sparse" (pvec-push (pvec-empty) (s/make-dwcoldef "d" (s/DwStrDict) t)) (pvec-empty) 0))
+         (a (sparse-dict-chunk "a")) (b (sparse-dict-chunk "b"))
+         (chs (s/dw-pvec-from-list (tab (lambda ((i i64)) -> c/DwChunk (if (fx= (fxand i 1) 0) a b)) 511 nil)))
+         (dt (dw-ok (dd/dw-delta-ingest-stripe (kern-open sc) 1 (raw-stripe sc chs))))
+         (got (dd/dwdeltatable-base-stripes (dd/dw-delta-compact dt)))
+         (rows (s/dw-pvec-from-list (tab (lambda ((i i64)) -> (pvec s/DwVal)
+                   (pvec-push (pvec-empty)
+                     (case (fxand i 3)
+                       (0 (s/DwValStr "shared"))
+                       (1 (s/DwValNull))
+                       (else (s/DwValStr (if (fx= (fxand i 4) 0) "a" "b")))))) 2047 nil)))
+         (want (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) sc rows 0))))
+    (if (check (equal got want) "alternating oversized dictionaries must match row builder")
+      "HTAP_SPARSE_DICT_OK"
+      "FAIL")))
 
 ;; The 16 MiB column cap splits stripes at the exact row, and equal dictionaries in separate chunks count once.
 (def- test-kernel-byte-caps () -> bool
@@ -631,6 +685,48 @@
          (check (equal (capped-rows (s/DwStrDict) nil 3 (lambda ((_i i64)) -> c/DwColChunk (dict 0))) (list 12)) "equal dictionaries count once")
          (check (equal (capped-rows (s/DwStrDict) nil 3 (lambda ((i i64)) -> c/DwColChunk (dict (fx* i 4)))) (list 8 4))
                 "distinct dictionaries add up"))))
+
+;; Four distinct values totaling 16 MiB minus `overhead` bytes; only the last value is shortened.
+(def- boundary-dict ((full (pvec str)) (overhead i64)) -> (pvec str)
+  (let ((pad (pvec-ref full 0)))
+    (pvec-push full (sub pad 0 (fx- (len pad) overhead)))))
+
+;; Four entry lengths plus the entry count cost 20 bytes; row codes and an optional NULL word use the rest.
+(def- test-dict-col-cap ((full (pvec str)) (nullable bool)) -> bool
+  (let* ((rows (if nullable 6 5))
+         (dict (boundary-dict full (fx+ 20 (fx+ (fx* rows 4) (if nullable 8 0)))))
+         (codes (i32-vec-from-list (if nullable (list 0 1 2 3 -1 0 0) (list 0 1 2 3 0 0))))
+         (bm (if nullable (i64-vec-make 1 111) nil))
+         (col (c/ChunkStrDict codes dict bm)))
+    (check (equal (capped-rows (s/DwStrDict) nullable 1 (lambda ((_i i64)) -> c/DwColChunk col)) (list rows 1))
+           (if nullable "dictionary with NULLs at the 16 MiB cap" "dictionary at the 16 MiB cap"))))
+
+;; At five rows the i64 column costs 40 bytes and each dictionary costs cap minus 20 bytes.
+;; Both dictionaries still fit the column cap at six rows, so the aggregate test must split the stripe.
+(def- test-dict-stripe-cap ((full (pvec str)) (extra i64)) -> bool
+  (let* ((sc (s/make-dwschema "stripe-cap" (s/dw-pvec-from-list
+                (list (s/make-dwcoldef "n" (s/DwI64) nil) (s/make-dwcoldef "a" (s/DwStrDict) nil) (s/make-dwcoldef "b" (s/DwStrDict) nil)))
+                (pvec-empty) 0))
+         (codes (i32-vec-from-list (list 0 1 2 3 0 0)))
+         (cols (s/dw-pvec-from-list (list (c/ChunkI64 (i64-vec-make 6 0) nil)
+                (c/ChunkStrDict codes (boundary-dict full 60) nil) (c/ChunkStrDict codes (boundary-dict full (fx- 60 extra)) nil))))
+         (st (raw-stripe sc (pvec-push (pvec-empty) (c/make-dwchunk 6 cols))))
+         (dt (dw-ok (dd/dw-delta-ingest-stripe (kern-open sc) 1 st)))
+         (sts (dd/dwdeltatable-base-stripes (dd/dw-delta-compact dt)))
+         (got (tab (lambda ((i i64)) -> i64 (c/dwstripe-rows (pvec-ref sts i))) (fx- (pvec-len sts) 1) nil)))
+    (check (equal got (if (fx= extra 0) (list 5 1) (list 4 2)))
+           (if (fx= extra 0) "dictionary aggregate at the 32 MiB cap" "dictionary aggregate one byte over the 32 MiB cap"))))
+
+;; Make three distinct 4 MiB values once for all dictionary byte-limit cases.
+(def- full-dict-values () -> (pvec str)
+  (let* ((pad (bytes-from-tvec (u8-vec-make 4194304 120) 0 4194304)) (tail (sub pad 1 (len pad))))
+    (s/dw-pvec-from-list (list pad (cat "a" tail) (cat "b" tail)))))
+
+;; Check exact, rather than rounded, column and stripe byte limits.
+(def- test-exact-dict-caps () -> bool
+  (let ((full (full-dict-values)))
+    (and (test-dict-col-cap full nil) (test-dict-col-cap full t)
+         (test-dict-stripe-cap full 0) (test-dict-stripe-cap full 1))))
 
 ;; Hostile rows and stripes: exact error text, dictionary errors before earlier columns, and boundary acceptance.
 (def- test-kernel-errors () -> bool
@@ -683,7 +779,11 @@
          (_ (test-alndw1-suppression-validity))
          (_ (test-kernel-parity))
          (_ (test-kernel-dict-runs))
+         (_ (test-dense-dict-run))
+         (_ (test-sparse-dict-run))
+         (_ (sparse-dict-alloc))
          (_ (test-kernel-byte-caps))
+         (_ (test-exact-dict-caps))
          (_ (test-kernel-errors)))
     (print "PASS: w13_htap_dw_delta_test (lifecycle, parity, DwStrDict, compaction, fencing, ADBW WAL, kernel parity)\n")
     0))
