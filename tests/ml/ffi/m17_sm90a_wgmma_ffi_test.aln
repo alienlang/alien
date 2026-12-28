@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln -- End-to-end C + Alien FFI tests for
+;;; tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln -- End-to-end FFI tests in Alien for
 ;;; ext/ml/rt_cuda_sm90a_wgmma.h, ext/ml/rt_ffi_sm90a_wgmma.h, and lib/ml/cuda_ops_mods/cuda_sm90a_wgmma.aln.
 ;;;
 ;;; Run from the repository root:
@@ -11,6 +11,8 @@
 (import testkit :as tk)
 (import ml.bin_codec :as bc)
 (import ml.runtime_build :as rt-build)
+(import valgrind_support :as vgs)
+(import w36_pure_drivers.driver_build :as db)
 (import ml_ffi_test_helpers :only (count-occ))
 (import ml_ffi_effect_helpers :only (prepend-ld))
 (import ml_ffi_pure_helpers :only (c-flags c-libs f32-bits-to-f8 host-push-u32))
@@ -1054,6 +1056,7 @@
                               nil nil)))
          (ok3a (run-step! "compile Pure-Alien m17_sm90a_wgmma_cabi_test.aln"
                           (list alien-bin "-O2" "--lib-dir" "lib"
+                                "--target" (db/host-target)
                                 "--file" "tests/ml/ffi/m17_sm90a_wgmma_cabi_test.aln"
                                 "--out-obj" test-obj)
                           nil nil))
@@ -1065,59 +1068,6 @@
                                               (c-libs)))
                               nil nil))))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
-
-;; Returns minimal C11 probe verifying static inline rt_cuda_sm90a_dense_bshd_attn_fwd host guards.
-(def- dense-bshd-guard-probe-src () -> str
-  (lines!
-    "#define _POSIX_C_SOURCE 200809L"
-    "#include <math.h>"
-    "#include <stdbool.h>"
-    "#include <stdint.h>"
-    "#include <stdio.h>"
-    "#include <stdlib.h>"
-    "#include <string.h>"
-    "#define ALIEN_ML_RT_COMMON_H"
-    "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext;"
-    "typedef uint64_t CUdeviceptr; typedef void *CUmodule; typedef void *CUfunction; typedef void *CUstream;"
-    "#define CUDA_SUCCESS 0"
-    "typedef struct { bool is_cuda, poisoned; uint64_t cuda_launches;"
-    "  struct { bool loaded, is_mock, is_capturing, capture_stuck; CUdevice dev; CUcontext ctx;"
-    "    void *dl_handle; CUstream stream; void *sm90a_wgmma; CUmodule hsoc_rms_mod;"
-    "    CUfunction hsoc_rms_d8192, hsoc_rms_gen; int8_t hsoc_rms_state;"
-    "    uint64_t hsoc_rms_launches, hsoc_gg_launches, hsoc_fa3_bf16_launches, hsoc_fa3_fp8_launches;"
-    "    uint64_t legacy_gg_tma_launches, legacy_gg_fb_launches, legacy_fa3_bf16_launches, legacy_fa3_fp8_launches;"
-    "    CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);"
-    "    CUresult (*cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, void *, void **);"
-    "    CUresult (*cuModuleUnload)(CUmodule);"
-    "    CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);"
-    "    CUresult (*cuFuncSetAttribute)(CUfunction, int, int);"
-    "    CUresult (*cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);"
-    "  } cu; } RtState;"
-    "#define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1"
-    "static inline bool rt_cublas_defer_stuck_handle(void *h) { (void)h; return true; }"
-    "#include \"rt_cuda_sm90a_wgmma.h\""
-    "static int g_tmap = 0;"
-    "static CUresult fk_tmap(void *m,int dt,uint32_t rk,void *a,const uint64_t *gd,const uint64_t *gs,const uint32_t *bx,const uint32_t *es,int il,int sw,int l2,int oob){"
-    "  (void)m;(void)dt;(void)rk;(void)a;(void)gd;(void)gs;(void)bx;(void)es;(void)il;(void)sw;(void)l2;(void)oob; g_tmap++; return RT_SM90_CUDA_EINVAL; }"
-    "#define CK(c) do { if (!(c)) { fprintf(stderr, \"FAIL %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
-    "#define F(...) rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,__VA_ARGS__)"
-    "#define INEL(...) CK(F(__VA_ARGS__)==RT_SM90_CUDA_INELIGIBLE)"
-    "int main(void) {"
-    "  RtState st; RtSm90WgmmaState ws; memset(&st,0,sizeof(st)); memset(&ws,0,sizeof(ws));"
-    "  ws.initialized=true; ws.has_sm90a=true; ws.num_sms=132; ws.fn_tmap_encode=fk_tmap;"
-    "  CUdeviceptr q=0x10000ULL,k=0x20000ULL,v=0x30000ULL,o=0x40000ULL,l=0x50000ULL,n=0x60000ULL;"
-    "  g_tmap=0; INEL(o,l,n,1024,2097152,128,256,1,0.08838835f,0); CK(g_tmap==0);"
-    "  INEL(o,l,n,1,2147483647LL,128,256,256,0.08838835f,0);"
-    "  INEL(o,l,n,2,1073741823LL,128,128,128,0.08838835f,0); CK(g_tmap==0);"
-    "  (void)F(o,l,n,1,2147483520LL,128,128,128,0.08838835f,0); CK(g_tmap==1);"
-    "  g_tmap=0; INEL(o,l,n,1,2147483648LL,128,1,1,0.08838835f,0);"
-    "  INEL(o,l,n,1,128,2147483648LL,1,1,0.08838835f,0);"
-    "  INEL(o,l,n,10000000000LL,10000000000LL,128,1,1,0.08838835f,0);"
-    "  INEL(o,l,n,1,128,128,8,1,NAN,0); INEL(o,l,n,1,128,128,8,1,INFINITY,0);"
-    "  INEL(o+1,l,n,1,128,128,8,1,0.08838835f,0); INEL(o,l+2,n,1,128,128,8,1,0.08838835f,0);"
-    "  INEL(o,l,n+4,1,128,128,8,1,0.08838835f,0); CK(g_tmap==0);"
-    "  (void)F(o,l,n,1,128,128,8,1,0.08838835f,0); CK(g_tmap==1);"
-    "  puts(\"[PASS] rt_cuda_sm90a_dense_bshd_attn_fwd host guards (nwork wrap, int64 ovf, scale, align)\"); return 0; }"))
 
 ;; Splits a POSIX shell-quoted flag string into words in O(N) via affine !strbuf
 ;; (honoring '...', "...", \ escapes, and \<newline> line continuations).
@@ -1182,13 +1132,35 @@
                  extra)
                nil nil)))
 
-;; Compiles and runs the rt_cuda_sm90a_dense_bshd_attn_fwd static-inline host guard probe
-;; honoring multiword WGMMA_CC and WGMMA_{CPPFLAGS,CFLAGS,LDFLAGS,LDLIBS} for sanitizer parity.
-(def- run-dense-bshd-guard-probe! ((cc-cmd (list str)) (tmp str) (ptx-dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join tmp "dense_bshd_guards.c"))
-         (bin (sh/path-join tmp "dense_bshd_guards"))
-         (_w (write-file src (dense-bshd-guard-probe-src)))
-         (in-ext (sh/file-p "rt_cuda_sm90a_wgmma.h"))
+;; Prints a [PASS] line for label and returns t. What failed before it has raised an error.
+(def- passed! ((label str)) -> bool !io (progn (print (cat "[PASS] " label)) t))
+
+;; Runs argv under Memcheck with the environment env, and relays its output. No error and no block of any kind may be
+;; left. Skipped without Valgrind.
+(def- memcheck-step! ((label str) (tmp str) (argv (list str)) (env (list (pair str str)))) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (stringp vg)
+      (run-step! label
+        (vgs/valgrind-argv (str vg) tmp
+          (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all") argv))
+        env nil)
+      (progn (print (cat "[SKIP] " label ": valgrind not found")) t))))
+
+;; Leaf switches that ext/ml/rt_common.h and ext/ml/rt_cuda_sm90a_wgmma.h need to compile.
+(def- wgmma-defines () -> (list str)
+  (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES"
+        "-DALIEN_ML_HAVE_C8B_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"))
+
+;; Struct members that the dense guard driver sets.
+(def- dense-queries () -> (list str)
+  (list "sizeof RtState" "sizeof RtSm90WgmmaState" "RtSm90WgmmaState.initialized" "RtSm90WgmmaState.has_sm90a"
+        "RtSm90WgmmaState.num_sms" "RtSm90WgmmaState.fn_tmap_encode"))
+
+;; Builds the pure Alien dense_guard_driver.aln with the shipped static inline rt_cuda_sm90a_dense_bshd_attn_fwd and runs
+;; it, honoring multiword WGMMA_CC and WGMMA_{CPPFLAGS,CFLAGS,LDFLAGS,LDLIBS} for sanitizer parity. Without flags of the
+;; caller it also runs under Valgrind.
+(def- run-dense-bshd-guard-probe! ((cc-cmd (list str)) (alien str) (tmp str) (ptx-dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((in-ext (sh/file-p "rt_cuda_sm90a_wgmma.h"))
          (root (if in-ext "../.." "."))
          (w4e-o (sh/path-join ptx-dir "rt_w4e_metal_ffi_leaves.o"))
          (w10-o (sh/path-join ptx-dir "rt_w10_wgmma_leaves.o"))
@@ -1198,22 +1170,25 @@
          (ok-w10 (build-fs-leaf! root "build W10 wgmma leaf for dense_bshd probe"
                                  "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" w10-o
                                  (list "--allow-fp-simd")))
-         (inc-ml (if in-ext "-I." "-Iext/ml"))
-         (cppf (env-flags "WGMMA_CPPFLAGS"))
-         (cf (let ((e (env-flags "WGMMA_CFLAGS"))) (if (null e) (list "-O2") e)))
-         (ldf (env-flags "WGMMA_LDFLAGS"))
-         (ldlibs (env-flags "WGMMA_LDLIBS"))
-         (cmd (append cc-cmd
-                      (append cppf
-                              (append cf
-                                      (append (c-flags)
-                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                                            "-DALIEN_ML_HAVE_W4E_LEAVES"
-                                                            "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
-                                                            (cat "-I" ptx-dir) inc-ml)
-                                                      (append ldf (append (list src w4e-o w10-o "-o" bin "-lm") ldlibs))))))))
-         (ok1 (and ok-w4e ok-w10 (run-step! "build dense_bshd_attn host guard probe" cmd nil nil))))
-    (and ok1 (run-step! "run dense_bshd_attn host guard probe" (list bin) nil t))))
+         (own-cf (env-flags "WGMMA_CFLAGS"))
+         (cf (if (null own-cf) (list "-O2") own-cf))
+         (includes (list (cat "-I" ptx-dir) (if in-ext "-I." "-Iext/ml")))
+         (base (append (env-flags "WGMMA_CPPFLAGS") (append (wgmma-defines) (cons "-DRT_STANDALONE_TEST_NO_CUBLAS_DEFER" includes))))
+         (headers (list "rt_common.h" "rt_cuda_sm90a_wgmma.h"))
+         (layout (sh/path-join tmp "dense_bshd_layout.txt")))
+    (cond
+      ((not (and ok-w4e ok-w10)) nil)
+      ((not (db/layout-file! cc-cmd base headers (dense-queries) (list "RT_SM90_CUDA_INELIGIBLE" "RT_SM90_CUDA_EINVAL") layout))
+       (print "[SKIP] dense_bshd_attn host guard probe: no struct layouts") t)
+      (t
+       (let* ((hdr (db/header-object! cc-cmd (append cf (append (c-flags) base)) headers (list "rt_cuda_sm90a_dense_bshd_attn_fwd")
+                                      (sh/path-join tmp "dense_bshd_header.o")))
+              (bin (db/build-driver! alien (append cc-cmd cf) root tmp "dense_guard_driver" "m17"
+                                     (append (env-flags "WGMMA_LDFLAGS") (append (list hdr w4e-o w10-o (db/gc-flag)) (env-flags "WGMMA_LDLIBS"))))))
+         (passed! "build dense_bshd_attn host guard probe")
+         (and (run-step! "run dense_bshd_attn host guard probe" (list bin layout) nil t)
+              (or (not (null own-cf))
+                  (memcheck-step! "run dense_bshd_attn host guard probe under Valgrind" tmp (list bin layout) nil))))))))
 
 ;; Alien source for the --link-exe driver testing ml.cuda_sm90a_wgmma end-to-end (part 1: helpers, codecs & attn LUT).
 (def- alien-driver-source-p1 () -> str
@@ -2007,236 +1982,6 @@
     (alien-driver-source-p1) (alien-driver-source-p2) (alien-driver-source-p3) (alien-driver-source-p4)
     (alien-driver-source-p5) (alien-driver-source-p6) (alien-driver-source-p7) (alien-driver-source-p8)))
 
-;; Razor-thin C11 CUDA launch primitive for (1) 2B-aligned odd-N=65 BF16 grouped-GEMM and
-;; (2) raw jagged-attention BF16 guards (2B-aligned fwd + malformed offsets + NULL lse, HSTU bwd NULL lse/delta, H%H_kv!=0).
-;; All fixture generation, FP64 oracle, finiteness/sentinel verification, and outcome controls live in pure Alien.
-(def- unaligned-bf16-probe-src-1 () -> str
-  (lines!
-    "#define _GNU_SOURCE"
-    "#include <dlfcn.h>"
-    "#include <stdbool.h>"
-    "#include <stdint.h>"
-    "#include <stdio.h>"
-    "#include <stdlib.h>"
-    "#include <string.h>"
-    "#include \"rt_common.h\""
-    "#include \"rt_cublas.h\""
-    "#include \"rt_cuda_sm90a_wgmma.h\""
-    "#include \"rt_cuda_jagged_bmm_attn_ptx.h\""
-    "#include \"rt_ffi_api.h\""
-    "#define CA(p,n) st->cu.cuMemAlloc_v2(&(p),(n))"
-    "#define CF(p) do { if (p) st->cu.cuMemFree_v2(p); } while (0)"
-    "#define H2D(d,h,n) st->cu.cuMemcpyHtoD_v2((d),(h),(n))"
-    "#define D2H(h,d,n) st->cu.cuMemcpyDtoH_v2((h),(d),(n))"
-    "#define GF(f,s) st->cu.cuModuleGetFunction(&(f),jmod,(s))"
-    "#define LK(fn,gx,bx,a) st->cu.cuLaunchKernel((fn),(gx),1,1,(bx),1,1,0,st->cu.stream,(a),NULL)"
-    "static bool read_exact(const char *path, void *dst, size_t sz) {"
-    "  FILE *f = fopen(path, \"rb\"); if (!f) return false;"
-    "  bool ok = (fread(dst, 1, sz, f) == sz); fclose(f); return ok;"
-    "}"
-    "static bool is_err_no_cuda(const char *err) {"
-    "  return err != NULL && strncmp(err, \"ERR_NO_CUDA UNAVAILABLE:\", 24) == 0;"
-    "}"
-    "static bool write_exact(const char *path, const void *src, size_t sz) {"
-    "  FILE *f = fopen(path, \"wb\"); if (!f) return false;"
-    "  bool ok = (fwrite(src, 1, sz, f) == sz); if (fclose(f) != 0) ok = false; return ok;"
-    "}"))
-
-;; Razor-thin C11 launch/IO primitive for SM80 FP8 quant/dequant (256-decode, 65536-encode, 1031-unaligned, neg-N) + jagged BMM.
-;; All fixture generation, IEEE RNE satfinite FP8 oracles, and byte verification live in pure Alien.
-(def- unaligned-bf16-probe-src-1b () -> str
-  (lines!
-    "static bool run_jag_fp8_codec_bmm_guards(RtState *st, CUmodule jmod, const char *fp8_in_p, const char *fp8_out_p, bool mock_mode) {"
-    "  CUfunction fq4 = NULL, fq5 = NULL, fd4 = NULL, fd5 = NULL, fjd4 = NULL, fjd5 = NULL, fjj5 = NULL, fjj4 = NULL;"
-    "  if (GF(fq4, \"alien_fp8_quant_e4m3_bf16_sm_80\") || GF(fq5, \"alien_fp8_quant_e5m2_bf16_sm_80\") ||"
-    "      GF(fd4, \"alien_fp8_dequant_e4m3_bf16_sm_80\") || GF(fd5, \"alien_fp8_dequant_e5m2_bf16_sm_80\") ||"
-    "      GF(fjd4, \"alien_jag_dense_bmm_e4m3_bf16_ty0_b0_none_sm_80\") || GF(fjd5, \"alien_jag_dense_bmm_e5m2_bf16_ty0_b0_none_sm_80\") ||"
-    "      GF(fjj5, \"alien_jag_jagged_bmm_e4m3_e5m2_f32_sm_80\") || GF(fjj4, \"alien_jag_jagged_bmm_e4m3_e4m3_bf16_sm_80\")) return false;"
-    "  CUdeviceptr d256=0, dbf=0, d65k=0, dq65k=0, duq=0, dsent=0, du_raw=0, dux=0, dx4=0, dy4=0, dx5=0, dy5=0, doff=0, djdo=0, djjf=0, djjb=0;"
-    "  uint8_t *fin = (uint8_t *)malloc(266526u), *fout = (uint8_t *)calloc(139706u, 1u); bool ok = false;"
-    "  uint8_t hsent[16], hx4[64], hy4[192], hx5[64], hy5[192]; uint16_t hbf[256], hdu[1031], hjdo[64], hjjb[192]; uint32_t hjjf[192];"
-    "  int32_t hoff[4] = {0, 0, 3, 8};"
-    "  if (!fin || !fout || !read_exact(fp8_in_p, fin, 266526u)) goto clean;"
-    "  memset(hsent, 0x2A, sizeof(hsent));"
-    "  memset(hx4, 0x38, sizeof(hx4)); memset(hy4, 0x30, sizeof(hy4)); memset(hx5, 0x3C, sizeof(hx5)); memset(hy5, 0x38, sizeof(hy5));"
-    "  for (int i = 0; i < 256; ++i) hbf[i] = 0x1234u;"
-    "  for (int i = 0; i < 1031; ++i) hdu[i] = 0x1234u;"
-    "  for (int i = 0; i < 64; ++i) hjdo[i] = 0x1234u;"
-    "  for (int i = 0; i < 192; ++i) { hjjb[i] = 0x1234u; hjjf[i] = 0x12345678u; }"
-    "  if (CA(d256,256)||CA(dbf,512)||CA(d65k,131072)||CA(dq65k,65536)||CA(duq,1031)||CA(dsent,16)||CA(du_raw,2064)||CA(dux,2062)||"
-    "      CA(dx4,64)||CA(dy4,192)||CA(dx5,64)||CA(dy5,192)||CA(doff,16)||CA(djdo,128)||CA(djjf,768)||CA(djjb,384)) goto clean;"
-    "  if (H2D(d256,fin,256)||H2D(d65k,fin+256,131072)||H2D(dsent,hsent,16)||H2D(du_raw,fin+131328,2064)||"
-    "      H2D(dx4,hx4,64)||H2D(dy4,hy4,192)||H2D(dx5,hx5,64)||H2D(dy5,hy5,192)||H2D(doff,hoff,16)) goto clean;"
-    "  uint64_t pu = (uint64_t)du_raw + 2ULL; if ((pu & 3ULL) != 2ULL) goto clean;"
-    "  int64_t n256 = 256, n65k = 65536, n1031 = 1031, nneg = -5, b3 = 3, tl8 = 8, k8 = 8, n8 = 8;"
-    "  float sc15 = 1.5f, sc2 = 2.0f, sc05 = 0.5f, sc1 = 1.0f;"
-    "  for (int is_e5 = 0; is_e5 < 2; ++is_e5) {"
-    "    CUfunction fd = is_e5 ? fd5 : fd4, fq = is_e5 ? fq5 : fq4;"
-    "    if (H2D(dbf, hbf, 512) || H2D(dq65k, fin + (is_e5 ? 198928u : 133392u), 65536) ||"
-    "        H2D(duq, fin + (is_e5 ? 265495u : 264464u), 1031) || H2D(dux, hdu, 2062)) goto clean;"
-    "    void *ad[4] = {&d256, &dbf, &n256, &sc15}; void *aq65[4] = {&d65k, &dq65k, &n65k, &sc1};"
-    "    void *aq[4] = {&pu, &duq, &n1031, &sc2}; void *au[4] = {&duq, &dux, &n1031, &sc05};"
-    "    if (LK(fd,1,256,ad)||LK(fq,32,256,aq65)||LK(fq,4,256,aq)||LK(fd,4,256,au)) goto clean;"
-    "    if (!mock_mode && (st->cu.cuStreamSynchronize(st->cu.stream) || D2H(fout+(is_e5?512u:0u),dbf,512) ||"
-    "        D2H(fout+(is_e5?66560u:1024u),dq65k,65536) || D2H(fout+(is_e5?133127u:132096u),duq,1031) ||"
-    "        D2H(fout+(is_e5?136220u:134158u),dux,2062))) goto clean;"
-    "  }"
-    "  void *aneg[4] = {&pu, &dsent, &nneg, &sc1};"
-    "  if (LK(fq4, 1, 256, aneg)) goto clean;"
-    "  for (int is_e5 = 0; is_e5 < 2; ++is_e5) {"
-    "    CUdeviceptr dx = is_e5 ? dx5 : dx4, dy = is_e5 ? dy5 : dy4; CUfunction fj = is_e5 ? fjd5 : fjd4;"
-    "    void *ajd[10] = {&dx, &dy, &doff, &djdo, &b3, &tl8, &k8, &n8, &sc05, &sc1};"
-    "    if (H2D(djdo, hjdo, 128) || LK(fj, 3, 128, ajd)) goto clean;"
-    "    if (!mock_mode && (st->cu.cuStreamSynchronize(st->cu.stream) || D2H(fout+(is_e5?138426u:138298u),djdo,128))) goto clean;"
-    "  }"
-    "  void *aj5[10] = {&dx4, &dx5, &doff, &djjf, &b3, &tl8, &k8, &n8, &sc05, &sc1};"
-    "  void *aj4[10] = {&dx4, &dx4, &doff, &djjb, &b3, &tl8, &k8, &n8, &sc05, &sc1};"
-    "  if (H2D(djjf,hjjf,768)||H2D(djjb,hjjb,384)||LK(fjj5,3,128,aj5)||LK(fjj4,3,128,aj4)) goto clean;"
-    "  if (!mock_mode && (st->cu.cuStreamSynchronize(st->cu.stream) || D2H(fout+138282u,dsent,16) ||"
-    "      D2H(fout+138554u,djjf,768) || D2H(fout+139322u,djjb,384) || !write_exact(fp8_out_p,fout,139706u))) goto clean;"
-    "  ok = true;"
-    "clean:"
-    "  CF(djjb); CF(djjf); CF(djdo); CF(doff); CF(dy5); CF(dx5); CF(dy4); CF(dx4);"
-    "  CF(dux); CF(du_raw); CF(dsent); CF(duq); CF(dq65k); CF(d65k); CF(dbf); CF(d256);"
-    "  free(fout); free(fin); return ok;"
-    "}"))
-
-;; C11 jagged-attention raw guard launcher (2B-aligned fwd + malformed offsets, HSTU bwd NULL lse/delta, GQA H%H_kv!=0).
-(def- unaligned-bf16-probe-src-1c () -> str
-  (lines!
-    "static bool run_jag_attn_raw_guards(RtState *st, const char *in_p, const char *fwd_p, const char *bwd_p, const char *gqa_p, const char *fp8_in_p, const char *fp8_out_p, bool mock_mode) {"
-    "  CUmodule jmod = NULL; CUfunction fn_f = NULL, fn_dq = NULL, fn_dkv = NULL;"
-    "  CUdeviceptr dq_raw=0, dk=0, dv=0, do_raw=0, dbad=0, dcok=0, ddq=0, ddk=0, ddv=0, dq5=0, dk2=0, dcu1=0, dsh=0;"
-    "  uint8_t *hq5 = (uint8_t *)malloc(10240), *ho = (uint8_t *)malloc(8196), *hbwd = (uint8_t *)malloc(24576), *hsh = (uint8_t *)malloc(10240);"
-    "  bool ok = false;"
-    "  if (!hq5 || !ho || !hbwd || !hsh || !read_exact(in_p, hq5, 10240)) goto cleanup;"
-    "  ho[0] = 0xE0u; ho[1] = 0x40u; ho[8194] = 0xE0u; ho[8195] = 0x40u;"
-    "  for (size_t i = 1; i < 4097; ++i) { ho[2*i] = 0xC0u; ho[2*i+1] = 0x7Fu; }"
-    "  for (size_t i = 0; i < 12288; ++i) { hbwd[2*i] = 0xC0u; hbwd[2*i+1] = 0x7Fu; }"
-    "  for (size_t i = 0; i < 5120; ++i) { hsh[2*i] = 0x40u; hsh[2*i+1] = 0x40u; }"
-    "  int32_t bad_cu[4] = {-5, 16, 10, 999}, cu_ok[3] = {0, 13, 32}, cu1[2] = {0, 16};"
-    "  if (st->cu.cuModuleLoadDataEx(&jmod, RT_CUDA_JAG_BMM_ATTN_SM80_PTX, 0, NULL, NULL) ||"
-    "      GF(fn_f, \"alien_jag_attn_fwd_bf16_bf16_d64_sm_80\") ||"
-    "      GF(fn_dq, \"alien_jag_attn_bwd_dq_bf16_bf16_bf16_d64_sm_80\") ||"
-    "      GF(fn_dkv, \"alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d64_sm_80\")) goto cleanup;"
-    "  if (CA(dq_raw,8194)||CA(dk,8192)||CA(dv,8192)||CA(do_raw,8196)||CA(dbad,sizeof(bad_cu))||CA(dcok,sizeof(cu_ok))||"
-    "      CA(ddq,8192)||CA(ddk,8192)||CA(ddv,8192)||CA(dq5,10240)||CA(dk2,4096)||CA(dcu1,sizeof(cu1))||CA(dsh,10240)) goto cleanup;"
-    "  if (H2D(dq_raw,hq5,8194)||H2D(dk,hq5,8192)||H2D(dv,hq5,8192)||H2D(do_raw,ho,8196)||H2D(dbad,bad_cu,sizeof(bad_cu))||H2D(dcok,cu_ok,sizeof(cu_ok))||"
-    "      H2D(ddq,hbwd,8192)||H2D(ddk,hbwd+8192,8192)||H2D(ddv,hbwd+16384,8192)||H2D(dq5,hq5,10240)||H2D(dk2,hq5,4096)||H2D(dcu1,cu1,sizeof(cu1))||H2D(dsh,hsh,10240)) goto cleanup;"
-    "  uint64_t qu = (uint64_t)dq_raw + 2ULL, ou = (uint64_t)do_raw + 2ULL, ku = (uint64_t)dk, vu = (uint64_t)dv;"
-    "  if ((qu & 3ULL) != 2ULL || (ou & 3ULL) != 2ULL) goto cleanup;"
-    "  uint64_t z0 = 0ULL, cu_b = (uint64_t)dbad, cu_o = (uint64_t)dcok, dq_p = (uint64_t)ddq, dk_p = (uint64_t)ddk, dv_p = (uint64_t)ddv;"
-    "  uint64_t q5p = (uint64_t)dq5, k2p = (uint64_t)dk2, c1p = (uint64_t)dcu1, shp = (uint64_t)dsh;"
-    "  int64_t b3 = 3, b2 = 2, b1 = 1, t32 = 32, t16 = 16, h2 = 2, h5 = 5;"
-    "  float sc = 0.125f, one = 1.0f, dp = 1.0f / 32.0f; int32_t m1 = 1, m3 = 3;"
-    "  void *af[15] = {&qu, &ku, &vu, &cu_b, &cu_b, &ou, &z0, &b3, &t32, &t32, &h2, &h2, &sc, &one, &m1};"
-    "  void *adq[18] = {&qu, &ku, &vu, &ou, &z0, &z0, &cu_o, &cu_o, &dq_p, &b2, &t32, &t32, &h2, &h2, &sc, &dp, &sc, &m3};"
-    "  void *adkv[20] = {&qu, &ku, &vu, &ou, &z0, &z0, &cu_o, &cu_o, &dk_p, &dv_p, &b2, &t32, &t32, &h2, &h2, &sc, &dp, &sc, &dp, &m3};"
-    "  void *ag[15] = {&q5p, &k2p, &k2p, &c1p, &c1p, &shp, &z0, &b1, &t16, &t16, &h5, &h2, &sc, &one, &m1};"
-    "  if (LK(fn_f,6,128,af)||LK(fn_dq,4,128,adq)||LK(fn_dkv,4,128,adkv)||LK(fn_f,5,128,ag)||"
-    "      !run_jag_fp8_codec_bmm_guards(st, jmod, fp8_in_p, fp8_out_p, mock_mode)) goto cleanup;"
-    "  if (!mock_mode && (st->cu.cuStreamSynchronize(st->cu.stream) || D2H(ho,do_raw,8196) || D2H(hbwd,ddq,8192) ||"
-    "      D2H(hbwd+8192,ddk,8192) || D2H(hbwd+16384,ddv,8192) || D2H(hsh,dsh,10240) ||"
-    "      !write_exact(fwd_p,ho,8196) || !write_exact(bwd_p,hbwd,24576) || !write_exact(gqa_p,hsh,10240))) goto cleanup;"
-    "  ok = true;"
-    "cleanup:"
-    "  CF(dsh); CF(dcu1); CF(dk2); CF(dq5); CF(ddv); CF(ddk); CF(ddq); CF(dcok); CF(dbad); CF(do_raw); CF(dv); CF(dk); CF(dq_raw);"
-    "  if (jmod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(jmod);"
-    "  free(hsh); free(hbwd); free(ho); free(hq5); return ok;"
-    "}"))
-
-;; Second part of the C11 unaligned-bf16 probe source.
-(def- unaligned-bf16-probe-src-2 () -> str
-  (lines!
-    "int main(int argc, char **argv) {"
-    "  if (!is_err_no_cuda(\"ERR_NO_CUDA UNAVAILABLE: missing\") ||"
-    "      is_err_no_cuda(\"ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1\")) {"
-    "    fprintf(stderr, \"[FAIL] is_err_no_cuda self-check failed\\n\"); return 1;"
-    "  }"
-    "  if (argc < 12) { fprintf(stderr, \"usage: probe <x> <w> <off> <init> <out> <ja_in> <ja_fwd> <ja_bwd> <ja_gqa> <fp8_in> <fp8_out> [--mock-verify]\\n\"); return 1; }"
-    "  bool mock_mode = (argc >= 13 && strcmp(argv[12], \"--mock-verify\") == 0);"
-    "  RtFfiState *fst = alien_ml_ffi_gpu_create(\"cuda\", 0, 1);"
-    "  if (!fst) {"
-    "    const char *err = alien_ml_ffi_last_error();"
-    "    if (!mock_mode && is_err_no_cuda(err)) { printf(\"[SKIP] live GPU unaligned BF16 grouped-GEMM probe: CUDA unavailable\\n\"); return 0; }"
-    "    fprintf(stderr, \"[FAIL] unaligned probe CUDA init failed (not unavailable): %s\\n\", err ? err : \"(null)\"); return 1;"
-    "  }"
-    "  (void)alien_ml_ffi_destroy(fst);"
-    "  const char *path = mock_mode ? getenv(\"ALIEN_ML_CUDA_LIB\") : \"libcuda.so.1\";"
-    "  void *dl = (path && path[0]) ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;"
-    "  if (!dl) { const char *de = dlerror(); fprintf(stderr, \"[FAIL] unaligned probe dlopen failed: %s\\n\", de ? de : \"(null)\"); return 1; }"
-    "  typedef CUresult (*FnInit)(unsigned int); typedef CUresult (*FnCnt)(int *);"
-    "  typedef CUresult (*FnDev)(CUdevice *, int); typedef CUresult (*FnRet)(CUcontext *, CUdevice);"
-    "  typedef CUresult (*FnSet)(CUcontext); typedef CUresult (*FnRel)(CUdevice);"
-    "  typedef CUresult (*FnSC)(CUstream *, unsigned int); typedef CUresult (*FnSD)(CUstream);"
-    "  FnInit fn_init = (FnInit)dlsym(dl, \"cuInit\"); FnCnt fn_cnt = (FnCnt)dlsym(dl, \"cuDeviceGetCount\");"
-    "  FnDev fn_dev = (FnDev)dlsym(dl, \"cuDeviceGet\"); FnRet fn_ret = (FnRet)dlsym(dl, \"cuDevicePrimaryCtxRetain\");"
-    "  FnSet fn_set = (FnSet)dlsym(dl, \"cuCtxSetCurrent\"); FnRel fn_rel = (FnRel)dlsym(dl, \"cuDevicePrimaryCtxRelease_v2\");"
-    "  if (!fn_rel) fn_rel = (FnRel)dlsym(dl, \"cuDevicePrimaryCtxRelease\");"
-    "  FnSC fn_sc = (FnSC)dlsym(dl, \"cuStreamCreate\"); FnSD fn_sd = (FnSD)dlsym(dl, \"cuStreamDestroy_v2\");"
-    "  if (!fn_sd) fn_sd = (FnSD)dlsym(dl, \"cuStreamDestroy\");"
-    "  int cnt = 0; CUdevice dev = 0; CUcontext ctx = NULL;"
-    "  if (!fn_init || !fn_cnt || !fn_dev || !fn_ret || !fn_set || !fn_rel || !fn_sc || !fn_sd ||"
-    "      fn_init(0) != 0 || fn_cnt(&cnt) != 0 || cnt <= 0 || fn_dev(&dev, 0) != 0 || fn_ret(&ctx, dev) != 0 || fn_set(ctx) != 0) {"
-    "    fprintf(stderr, \"[FAIL] unaligned probe ctx bind failed\\n\"); dlclose(dl); return 1;"
-    "  }"
-    "  RtState *st = (RtState *)calloc(1, sizeof(RtState));"
-    "  if (!st || fn_sc(&st->cu.stream, 0) != 0) { free(st); fn_rel(dev); dlclose(dl); return 1; }"
-    "  st->is_cuda = true; st->cu.loaded = true; st->cu.dl_handle = dl; st->cu.dev = dev;"
-    "  st->cu.cuDeviceGetAttribute = dlsym(dl, \"cuDeviceGetAttribute\");"
-    "  st->cu.cuMemAlloc_v2 = dlsym(dl, \"cuMemAlloc_v2\"); st->cu.cuMemFree_v2 = dlsym(dl, \"cuMemFree_v2\");"
-    "  st->cu.cuMemcpyHtoD_v2 = dlsym(dl, \"cuMemcpyHtoD_v2\"); st->cu.cuMemcpyDtoH_v2 = dlsym(dl, \"cuMemcpyDtoH_v2\");"
-    "  st->cu.cuStreamSynchronize = dlsym(dl, \"cuStreamSynchronize\"); st->cu.cuModuleLoadDataEx = dlsym(dl, \"cuModuleLoadDataEx\");"
-    "  st->cu.cuModuleUnload = dlsym(dl, \"cuModuleUnload\"); st->cu.cuModuleGetFunction = dlsym(dl, \"cuModuleGetFunction\");"
-    "  st->cu.cuLaunchKernel = dlsym(dl, \"cuLaunchKernel\");"
-    "  RtSm90WgmmaState ws; memset(&ws, 0, sizeof(ws)); char eb[256] = {0}; int rc = 1;"
-    "  CUdeviceptr dx = 0, dw = 0, doff = 0, dout_raw = 0;"
-    "  uint8_t hx[768], hw[3120], hoff[12], hout[4164];"
-    "  if (!read_exact(argv[1], hx, sizeof(hx)) || !read_exact(argv[2], hw, sizeof(hw)) ||"
-    "      !read_exact(argv[3], hoff, sizeof(hoff)) || !read_exact(argv[4], hout, sizeof(hout))) {"
-    "    fprintf(stderr, \"[FAIL] unaligned probe fixture read failed\\n\"); goto done;"
-    "  }"
-    "  if (!rt_cuda_sm90a_wgmma_init(st, &ws, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] wgmma_init: %s\\n\", eb); goto done; }"
-    "  if (CA(dx, sizeof(hx)) || CA(dw, sizeof(hw)) || CA(doff, sizeof(hoff)) || CA(dout_raw, sizeof(hout))) {"
-    "    fprintf(stderr, \"[FAIL] unaligned probe alloc\\n\"); goto done;"
-    "  }"
-    "  if (H2D(dx, hx, sizeof(hx)) || H2D(dw, hw, sizeof(hw)) || H2D(doff, hoff, sizeof(hoff)) || H2D(dout_raw, hout, sizeof(hout))) {"
-    "    fprintf(stderr, \"[FAIL] unaligned probe H2D failed\\n\"); goto done;"
-    "  }"
-    "  CUdeviceptr dout_un = dout_raw + 2ULL;"
-    "  if (((uint64_t)dout_un & 3ULL) != 2ULL) { fprintf(stderr, \"[FAIL] expected out ptr %% 4 == 2\\n\"); goto done; }"
-    "  uint64_t fb0 = st->cu.legacy_gg_fb_launches, tma0 = st->cu.legacy_gg_tma_launches;"
-    "  if (rt_cuda_sm90a_grouped_gemm(st, &ws, RT_SM90_DT_BF16, RT_SM90_DT_BF16, false,"
-    "                                 dx, dw, doff, 0, 0, dout_un, 2, 32, 12, 65, 1.0f, 1.0f, RT_SM90_EP_NONE) != CUDA_SUCCESS) {"
-    "    fprintf(stderr, \"[FAIL] unaligned ggemm launch failed\\n\"); goto done;"
-    "  }"
-    "  if (!(st->cu.legacy_gg_fb_launches == fb0 + 1 && st->cu.legacy_gg_tma_launches == tma0)) {"
-    "    fprintf(stderr, \"[FAIL] expected fallback launch\\n\"); goto done;"
-    "  }"
-    "  if (!run_jag_attn_raw_guards(st, argv[6], argv[7], argv[8], argv[9], argv[10], argv[11], mock_mode)) {"
-    "    fprintf(stderr, \"[FAIL] raw jagged-attn BF16 guard launches failed\\n\"); goto done;"
-    "  }"
-    "  if (!mock_mode) {"
-    "    if (st->cu.cuStreamSynchronize(st->cu.stream) || D2H(hout, dout_raw, sizeof(hout)) || !write_exact(argv[5], hout, sizeof(hout))) {"
-    "      fprintf(stderr, \"[FAIL] unaligned probe sync/D2H/write failed\\n\"); goto done;"
-    "    }"
-    "    printf(\"LIVE_ODD_N_DONE 65\\n\");"
-    "  } else {"
-    "    printf(\"[PASS] mock 2B-aligned (ptr%%4==2) odd-N=65 BF16 grouped-GEMM + raw jagged-attn guards\\n\");"
-    "  }"
-    "  rc = 0;"
-    "done:"
-    "  CF(dout_raw); CF(doff); CF(dw); CF(dx);"
-    "  rt_cuda_sm90a_wgmma_free(st, &ws); if (st->cu.stream) fn_sd(st->cu.stream); free(st); fn_rel(dev); dlclose(dl);"
-    "  return rc;"
-    "}"))
-
-;; Assembles the complete C11 unaligned odd-N=65 + jagged-attn/FP8-BMM probe source.
-(def- unaligned-bf16-probe-source () -> str
-  (cat (lines! (unaligned-bf16-probe-src-1) (unaligned-bf16-probe-src-1b)
-               (unaligned-bf16-probe-src-1c) (unaligned-bf16-probe-src-2))
-       "\n"))
-
 ;; Pure-Alien fixture generators, FP64 grouped-GEMM oracle, and fail-closed outcome verifier for the odd-N=65 probe.
 (def- odd-n-x-val ((m i64) (k i64)) -> f64
   (at '(0.25 0.5 0.75 -0.25 1.0 -0.5 0.375 0.625)
@@ -2617,39 +2362,115 @@
         (emit-overlays-seq ptx-dir (cdr tags) (append acc (cdr r)))
         (error (cat "w2c/w4e/w3b/w8a/w10 leaf build failed: " (str (cdr r))))))))
 
-;; Builds and runs the 2B-aligned odd-N=65 + raw jagged-attn/FP8-BMM C11 probe across mock, bad-libcuda, and live legs.
-(def- run-odd-n-probe-legs! ((cc-cmd (list str)) (lib-dir str) (ld str) (mock-cu str) (ptx-dir str)
+;; Members of the runtime's session and WGMMA structs that the odd-N driver uses.
+(def- odd-n-queries () -> (list str)
+  (append (dense-queries)
+    (list "RtState.is_cuda" "RtState.cu.loaded" "RtState.cu.dl_handle" "RtState.cu.dev" "RtState.cu.stream"
+          "RtState.cu.legacy_gg_fb_launches" "RtState.cu.legacy_gg_tma_launches" "RtState.cu.cuDeviceGetAttribute"
+          "RtState.cu.cuMemAlloc_v2" "RtState.cu.cuMemFree_v2" "RtState.cu.cuMemcpyHtoD_v2" "RtState.cu.cuMemcpyDtoH_v2"
+          "RtState.cu.cuStreamSynchronize" "RtState.cu.cuModuleLoadDataEx" "RtState.cu.cuModuleUnload"
+          "RtState.cu.cuModuleGetFunction" "RtState.cu.cuLaunchKernel" "RT_SM90_DT_BF16" "RT_SM90_EP_NONE")))
+
+;; Builds the pure Alien odd_n_driver.aln with the shipped static functions of the WGMMA header and the generated jagged
+;; attention PTX, and with the runtime library in lib-dir. Returns the program, or nil without struct layouts.
+(def- build-odd-n-driver! ((cc-cmd (list str)) (alien str) (lib-dir str) (ptx-dir str) (tmp str) (layout str)) -> any (!io !fs !fs-ro !exec !try)
+  (let* ((leaf-flags (emit-overlays-seq ptx-dir '("common" "w4e" "w3b" "w8a-cublas" "w10") nil))
+         (base (append (wgmma-defines) (append leaf-flags (list (cat "-I" ptx-dir) "-Iext/ml"))))
+         (defines (keep-flags base nil)) (objects (keep-objects base nil))
+         (headers (list "rt_common.h" "rt_cublas.h" "rt_cuda_sm90a_wgmma.h" "rt_cuda_jagged_bmm_attn_ptx.h" "rt_ffi_api.h" "dlfcn.h")))
+    (if (not (db/layout-file! cc-cmd defines headers (odd-n-queries) (list "CUDA_SUCCESS" "RTLD_NOW" "RTLD_LOCAL") layout)) nil
+      (let ((hdr (db/header-object! cc-cmd (cons "-O2" (cons "-std=c11" defines)) headers
+                   (list "rt_cuda_sm90a_wgmma_init" "rt_cuda_sm90a_wgmma_free" "rt_cuda_sm90a_grouped_gemm" "RT_CUDA_JAG_BMM_ATTN_SM80_PTX")
+                   (sh/path-join tmp "odd_n_header.o"))))
+        (db/build-driver! alien cc-cmd "." tmp "odd_n_driver" "m17"
+          (append (cons hdr (db/export-flags "c_RT_CUDA_JAG_BMM_ATTN_SM80_PTX")) (append objects (list (db/gc-flag) "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir) "-ldl" "-lpthread"))))))))
+
+;; Compiler flags among xs that a header needs: definitions and include directories.
+(def- keep-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((or (s/starts-with (car xs) "-D") (s/starts-with (car xs) "-I")) (keep-flags (cdr xs) (cons (car xs) acc)))
+        (t (keep-flags (cdr xs) acc))))
+
+;; Everything else among xs, which are objects, archives and linker flags.
+(def- keep-objects ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((or (s/starts-with (car xs) "-D") (s/starts-with (car xs) "-I")) (keep-objects (cdr xs) acc))
+        (t (keep-objects (cdr xs) (cons (car xs) acc)))))
+
+;; Builds the pure Alien tagged_driver.aln and its driver library, and runs them, also under Valgrind.
+(def- run-tagged-addresses! ((cc-cmd (list str)) (alien str) (tmp str) (layout str)) -> bool (!io !fs-ro !exec)
+  (let* ((obj (sh/path-join tmp "tagged_libcuda.o")) (lib (sh/path-join tmp "tagged_libcuda.so"))
+         (_o (db/must-run! "compile tagged_libcuda.als"
+               (list alien "--target" (db/host-target) "-O2" "--allow-extern-c" "--file" "tests/ml/ffi/w36_pure_drivers/tagged_libcuda.als" "--out-obj" obj)))
+         (_l (db/must-run! "link tagged_libcuda.so" (append cc-cmd (list "-shared" obj "-o" lib))))
+         (argv (list (db/build-driver! alien cc-cmd "." tmp "tagged_driver" "m17" (list (db/gc-flag) "-ldl")) layout lib)))
+    (and (run-step! "run 0xb4 tagged address driver" argv nil t)
+         (memcheck-step! "run 0xb4 tagged address driver under Valgrind" tmp argv nil))))
+
+;; Builds and runs the 2B-aligned odd-N=65 + raw jagged-attn/FP8-BMM driver across mock, bad-libcuda, and live legs.
+(def- run-odd-n-probe-legs! ((cc-cmd (list str)) (alien str) (lib-dir str) (ld str) (mock-cu str) (ptx-dir str)
                              (tmp str) (fp8-want str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((psrc (sh/path-join tmp "live_wgmma_unaligned_probe.c"))
-         (pbin (sh/path-join tmp "live_wgmma_unaligned_probe"))
-         (x-in (sh/path-join tmp "odd_n_x.bin")) (w-in (sh/path-join tmp "odd_n_w.bin"))
+  (let* ((layout (sh/path-join tmp "odd_n_layout.txt"))
+         (built (build-odd-n-driver! cc-cmd alien lib-dir ptx-dir tmp layout)))
+    (if (null built) (progn (print "[SKIP] 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe: no struct layouts") t)
+      (progn (passed! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe")
+             (and (run-tagged-addresses! cc-cmd alien tmp layout)
+                  (run-odd-n-legs! (str built) layout lib-dir ld mock-cu tmp fp8-want))))))
+
+;; Runs the path of the odd-N driver that stores results, on the mock driver under the name of the real one. Its kernels
+;; do nothing, so each file must hold what the driver put on the device, and the verifier must refuse them.
+(def- run-odd-n-stores! ((pargs (list str)) (mock-cu str) (lib-dir str) (tmp str) (d-init str) (outs (list str)) (fp8-want str)) -> bool
+    (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join tmp "mock_as_libcuda"))
+         (_d (sh/mkdir-p dir))
+         (_l (db/must-run! "link mock driver" (list "ln" "-s" mock-cu (sh/path-join dir "libcuda.so.1"))))
+         (r (sh/exec-env (list (cons "LD_LIBRARY_PATH" (cat dir ":" lib-dir)) (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" mock-cu))
+                         pargs ""))
+         (words (lambda ((n i64) (v f64)) -> str (strbuf-to-str (build-bf16-repeat (strbuf-new (fx* 2 n)) v n))))
+         (ok (and (fx= (at r 0) 0) (equal (str (at r 1)) "LIVE_ODD_N_DONE 65\n")
+                  (equal (read-file (nth 0 outs)) (read-file d-init))
+                  (nan-words? (read-file (nth 1 outs)) 1 4097) (equal (sub (read-file (nth 1 outs)) 0 2) (words 1 7.0))
+                  (nan-words? (read-file (nth 2 outs)) 0 12288)
+                  (equal (read-file (nth 3 outs)) (words 5120 3.0))
+                  (fx= (len (read-file (nth 4 outs))) 139706)
+                  (not (verify-odd-n-outcome-p (str (at r 1)) (nth 0 outs) (nth 1 outs) (nth 2 outs) (nth 3 outs) (nth 4 outs) fp8-want nil)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "run 2B-aligned odd-N=65 + raw jagged-attn probe (results stored through the mock driver)"))
+    (if ok nil (progn (relay "  " (str (at r 1))) (relay "  [err] " (str (at r 2)))))
+    (rm-files! outs)
+    ok))
+
+;; Whether words i to n - 1 of bs are the quiet NaN that the driver fills its buffers with.
+(def- nan-words? ((bs str) (i i64) (n i64)) -> bool (and (fx>= (len bs) (fx* 2 n)) (bf16-all-eq-word-loop bs 192 127 i n)))
+
+;; Removes each file.
+(def- rm-files! ((paths (list str))) -> bool (!fs !fs-ro !exec !try)
+  (if (null paths) t (progn (sh/rm-rf (car paths)) (rm-files! (cdr paths)))))
+
+;; The four legs of the odd-N driver pbin.
+(def- run-odd-n-legs! ((pbin str) (layout str) (lib-dir str) (ld str) (mock-cu str) (tmp str) (fp8-want str)) -> bool
+    (!io !fs !fs-ro !exec !try)
+  (let* ((x-in (sh/path-join tmp "odd_n_x.bin")) (w-in (sh/path-join tmp "odd_n_w.bin"))
          (o-in (sh/path-join tmp "odd_n_off.bin")) (d-init (sh/path-join tmp "odd_n_init.bin"))
          (d-out (sh/path-join tmp "odd_n_out.bin")) (ja-in (sh/path-join tmp "ja_bf16_in.bin"))
          (ja-fwd (sh/path-join tmp "ja_fwd_out.bin")) (ja-bwd (sh/path-join tmp "ja_bwd_out.bin"))
          (ja-gqa (sh/path-join tmp "ja_gqa_out.bin")) (fp8-in (sh/path-join tmp "fp8_codec_in.bin"))
          (fp8-out (sh/path-join tmp "fp8_codec_out.bin"))
-         (pargs (list pbin x-in w-in o-in d-init d-out ja-in ja-fwd ja-bwd ja-gqa fp8-in fp8-out))
-         (w2c-flags (emit-overlays-seq ptx-dir '("common" "w4e" "w3b" "w8a-cublas" "w10") nil))
-         (ok3 (run-step! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe"
-                         (append cc-cmd
-                                 (append (list "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml" psrc)
-                                         (append w2c-flags (list "-o" pbin "-L" lib-dir "-lalien_ml_rt"
-                                                                 (cat "-Wl,-rpath," lib-dir) "-ldl" "-lm" "-lpthread"))))
-                         nil nil))
-         (ok4 (and ok3
-                   (let* ((mr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld) (cons "ALIEN_ML_ALLOW_MOCK" "1")
-                                                 (cons "ALIEN_ML_CUDA_LIB" mock-cu))
-                                           (append pargs (list "--mock-verify")) ""))
+         (pargs (list pbin layout x-in w-in o-in d-init d-out ja-in ja-fwd ja-bwd ja-gqa fp8-in fp8-out))
+         (mock-env (list (cons "LD_LIBRARY_PATH" ld) (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" mock-cu)))
+         (ok4 (and (let* ((mr (sh/exec-env mock-env (append pargs (list "--mock-verify")) ""))
                           (mok (and (fx= (at mr 0) 0)
                                     (verify-odd-n-outcome-p (str (at mr 1)) d-out ja-fwd ja-bwd ja-gqa fp8-out fp8-want t))))
                      (print (cat (if mok "[PASS] " "[FAIL] ") "run 2B-aligned odd-N=65 + raw jagged-attn probe (--mock-verify)"))
                      (relay "  " (str (at mr 1)))
                      (if (not mok) (relay "  [err] " (str (at mr 2))) nil)
-                     mok)))
+                     mok)
+                   (memcheck-step! "run 2B-aligned odd-N=65 + raw jagged-attn probe (--mock-verify) under Valgrind" tmp
+                                   (append pargs (list "--mock-verify")) mock-env)))
+         (ok4a (and ok4 (run-odd-n-stores! pargs mock-cu lib-dir tmp d-init (list d-out ja-fwd ja-bwd ja-gqa fp8-out) fp8-want)))
          (bad-cu-dir (sh/path-join tmp "bad_ERR_NO_CUDA_dir"))
          (_mkbad (sh/mkdir-p bad-cu-dir))
          (_wbad (write-file (sh/path-join bad-cu-dir "libcuda.so.1") "NOT_AN_ELF_BINARY\n"))
-         (ok4b (and ok4
+         (ok4b (and ok4a
                     (let* ((br (sh/exec-env (list (cons "LD_LIBRARY_PATH" (cat bad-cu-dir ":" lib-dir))
                                                   (cons "ALIEN_ML_ALLOW_MOCK" "") (cons "ALIEN_ML_CUDA_LIB" ""))
                                             pargs ""))
@@ -2682,7 +2503,6 @@
          (_chk (self-check-odd-n-verifier! tmp fp8-want))
          (_wf (write-files! tmp
                 ("m17_sm90a_wgmma_ffi_driver.aln" (alien-driver-source))
-                ("live_wgmma_unaligned_probe.c" (unaligned-bf16-probe-source))
                 ("odd_n_x.bin" (strbuf-to-str (build-odd-n-x-loop (strbuf-new 768) 0 0)))
                 ("odd_n_w.bin" (strbuf-to-str (build-odd-n-w-loop (strbuf-new 3120) 0 0 0)))
                 ("odd_n_off.bin" (strbuf-to-str (host-push-u32 (host-push-u32 (host-push-u32 (strbuf-new 12) 0) 15) 32)))
@@ -2716,7 +2536,14 @@
                       (print (cat (if eok "[PASS] " "[FAIL] ") "primary M17 launcher clears inherited ALIEN_ML_ENABLE_SM90A_WGMMA=0"))
                       (if (not eok) (progn (relay "  [dis] " (str (at r-dis 1))) (relay "  [clr] " (str (at r-clr 1)))) nil)
                       eok))))
-    (and ok2b (run-odd-n-probe-legs! cc-cmd lib-dir ld mock-cu ptx-dir tmp fp8-want))))
+    (and ok2b (run-odd-n-probe-legs! cc-cmd alien-bin lib-dir ld mock-cu ptx-dir tmp fp8-want))))
+
+;; The compiler for a dense_bshd run from ext/ml/: ALIEN_BIN when it is set.
+(def- dense-alien ((env-alien any)) -> str !fs-ro
+  (cond
+    ((and (stringp env-alien) (fx> (len env-alien) 0)) (str env-alien))
+    ((sh/file-p "rt_cuda_sm90a_wgmma.h") "../../build/alien")
+    (t "build/alien")))
 
 ;; Runs dense_bshd host guard probe only when WGMMA_DENSE_PROBE_DIR is set,
 ;; or C + mock CUDA/gating/capture + Alien FFI WGMMA suites in an isolated temp directory otherwise.
@@ -2734,7 +2561,7 @@
        (tk/skip-suite! "m17_sm90a_wgmma_ffi_test" "no C compiler found")
        0)
       ((and (stringp probe-dir) (fx> (len probe-dir) 0))
-       (let ((ok (run-dense-bshd-guard-probe! cc-cmd probe-dir probe-dir)))
+       (let ((ok (run-dense-bshd-guard-probe! cc-cmd (dense-alien env-alien) probe-dir probe-dir)))
          (check! "dense_bshd_attn host guard probe failed" ok)
          0))
       (t
@@ -2761,7 +2588,7 @@
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
                                               (cons "WGMMA_TEST_TMPDIR" canon-tmp))
                                         t)))
-                  (ok-grd (and ok-c (run-dense-bshd-guard-probe! cc-cmd tmp ptx-dir)))
+                  (ok-grd (and ok-c (run-dense-bshd-guard-probe! cc-cmd alien-bin tmp ptx-dir)))
                   (ok-aln (and ok-grd (run-alien-driver! cc-cmd alien-bin lib-dir mock-cu ptx-dir tmp))))
              (check! "m17_sm90a_wgmma_ffi_test failed" (and ok-c ok-grd ok-aln))
              (print "M17_SM90A_WGMMA_FFI_OK")

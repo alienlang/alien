@@ -1,0 +1,232 @@
+;;; Checks of the CPU BF16 planning leaves through their C ABI: exact values at the edges, the planner against a reference
+;;; for 100,000 random requests in all four rounding modes, full coverage by the workers, and hostile lengths.
+;;; m18_w9a_cpu_bf16_fs_test.aln builds it, runs it with guard bytes and under Valgrind, and pins the number of checks.
+;;;
+;;; Arguments: a layout file with the values of the FE_ macros, and "guard" for guard bytes behind the output blocks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.bf16_leaves :as b)
+(import w36_pure_drivers.c_layout :as c)
+
+(extern-c c-round "fesetround" ((mode i32)) -> i32)
+(extern-c c-seed "bf16_seed" ((mode i64)) -> i64)
+(extern-c c-request "bf16_request" ((i i64) (o c-ptr) (n i64)) -> i64)
+
+;; Whether the call f, given a new output block of n bytes, returns rc and leaves the pairs (word . value) of ws there.
+(def- gives? ((f (fn (int) i64 !ffi)) (n i64) (rc i64) (ws (list (pair i64 int)))) -> bool !ffi
+  (k/scope (let ((o (b/out n))) (and (fx= (f o) rc) (words? o ws)))))
+
+;; Whether the block at o holds each value of ws in its word.
+(def- words? ((o int) (ws (list (pair i64 int)))) -> bool !ffi
+  (or (null ws) (and (= (k/w o (car (car ws))) (cdr (car ws))) (words? o (cdr ws)))))
+
+;; Whether the call f fails when it is given a block of n bytes.
+(def- refuses? ((f (fn (int) i64 !ffi)) (n i64)) -> bool !ffi (k/scope (fx< (f (b/out n)) 0)))
+
+;; One plain call of each leaf.
+(def- check-each-leaf () -> bool !ffi
+  (k/chk! "round page" (and (= (b/round-page 1) 4096) (= (b/round-page 4096) 4096) (= (b/round-page 0) 0)))
+  (k/chk! "scratch capacity" (and (= (b/grow-cap 0) 4096) (= (b/grow-cap 4096) 8192)))
+  (k/chk! "huge page span" (gives? (lambda ((o int)) -> i64 (b/page-span 4096 8388608 4096 o 16)) 16 1 '((0 . 4096) (1 . 8388608))))
+  (k/chk! "packed weight bytes" (gives? (lambda ((o int)) -> i64 (b/wpack-bytes 64 128 o 8)) 8 1 '((0 . 16384))))
+  (k/chk! "work range" (gives? (lambda ((o int)) -> i64 (b/range 10 1 3 o 16)) 16 0 '((0 . 3) (1 . 6))))
+  (k/scope
+    (k/chk! "finite values" (fx= (b/nonfinite (k/u32s '(1073758080 0 0 0)) 16 4 1 2) 0))
+    (k/chk! "infinity" (fx= (b/nonfinite (k/u32s '(2139111296 0 0 0)) 16 4 1 2) 1)))
+  (k/chk! "pool workers" (and (fx= (b/workers 8 4 16) 4) (fx= (b/workers 1 8 16) 1)))
+  (k/chk! "pool workers up to the cap" (fx= (b/workers 32 32 16) 16))
+  (k/chk! "setup without packing A" (gives? (lambda ((o int)) -> i64 (b/setup 1024 1024 1024 0 8 67108864 o 88)) 88 1 '((0 . 1))))
+  (k/chk! "setup with odd K" (gives? (lambda ((o int)) -> i64 (b/setup 1024 1024 1025 0 8 67108864 o 88)) 88 2 '((0 . 2))))
+  (k/chk! "shard" (gives? (lambda ((o int)) -> i64 (b/shard 128 256 8 0 1 4 o 32)) 32 1 '((0 . 32) (1 . 64))))
+  (k/scope
+    (let ((o (b/out 88)))
+      (k/chk! "direct plan" (and (fx= (b/direct 1024 1024 1024 16 0 0 8 0 o 88) 1) (>= (k/w o 9) 1)))))
+  (k/chk! "gemv range" (gives? (lambda ((o int)) -> i64 (b/gemv-range 128 1 4 o 16)) 16 1 '((0 . 32) (1 . 64))))
+  (k/chk! "gemv workers" (and (fx= (b/gemv-cap 4096 4096 16) 16) (fx= (b/gemv-cap 32 4096 16) 1)))
+  (k/chk! "packed weight plan" (gives? (lambda ((o int)) -> i64 (b/wpb-plan 4 4096 4096 8 o 72)) 72 0 '((4 . 8))))
+  (k/chk! "packed weight range" (gives? (lambda ((o int)) -> i64 (b/wpb-range 64 1 8 o 16)) 16 0 '((0 . 8) (1 . 16)))))
+
+;; Sizes at page borders and at the end of the 64-bit range.
+(def- check-sizes () -> bool !ffi
+  (k/chk! "round page 0 and 1" (and (= (b/round-page 0) 0) (= (b/round-page 1) 4096)))
+  (k/chk! "round page 4096 and 4097" (and (= (b/round-page 4096) 4096) (= (b/round-page 4097) 8192)))
+  (k/chk! "round page past 2^64" (= (b/round-page -11) 0))
+  (k/chk! "capacity 0 and 4096" (and (= (b/grow-cap 0) 4096) (= (b/grow-cap 4096) 8192)))
+  (k/chk! "capacity past 2^64" (= (b/grow-cap (k/imin)) 0))
+  (k/chk! "span at null" (gives? (lambda ((o int)) -> i64 (b/page-span 0 8388608 4096 o 16)) 16 0 nil))
+  (k/chk! "span below 4 MiB" (gives? (lambda ((o int)) -> i64 (b/page-span 4096 4194303 4096 o 16)) 16 0 nil))
+  (k/chk! "span at an odd address"
+    (gives? (lambda ((o int)) -> i64 (b/page-span 4097 4194304 4096 o 16)) 16 1 '((0 . 8192) (1 . 4190208))))
+  (k/chk! "span past 2^64" (gives? (lambda ((o int)) -> i64 (b/page-span -4096 4194304 4096 o 16)) 16 0 nil))
+  (k/chk! "weights 33 by 3" (gives? (lambda ((o int)) -> i64 (b/wpack-bytes 33 3 o 8)) 8 1 '((0 . 512))))
+  (k/chk! "weights 0 by 3" (gives? (lambda ((o int)) -> i64 (b/wpack-bytes 0 3 o 8)) 8 0 nil))
+  (k/chk! "weights past 2^63" (gives? (lambda ((o int)) -> i64 (b/wpack-bytes (k/imax) (k/imax) o 8)) 8 0 nil)))
+
+;; Three rows of 72 finite values, in the seven patterns from both zeros and subnormals to the largest values.
+(def- finite-rows () -> int !ffi
+  (let ((p (k/buf 432)) (vs #(0 32768 1 32769 16256 32639 65407)))
+    (k/times (i 0 216) (ffi-write-u16 p (fx* 2 i) (vec-ref vs (fxmod i 7))))
+    p))
+
+;; Every row length to 67 with an infinity or NaN of each sign in the last value of the last row, the same lengths alone
+;; in a block that ends with the row, and a stride that a single row must ignore.
+(def- check-nonfinite () -> bool !ffi
+  (k/times (d 1 68)
+    (k/scope
+      (let ((p (finite-rows)) (at (fx* 2 (fx+ 143 d))))
+        (k/chk! "all finite" (fx= (b/nonfinite p 432 72 3 d) 0))
+        (k/chk! "one finite row" (fx= (b/nonfinite (k/copy! (k/buf (fx* 2 d)) p (fx* 2 d)) (fx* 2 d) d 1 d) 0))
+        (k/each (v '(32640 65408 32704 32641 65409 65535))
+          (ffi-write-u16 p at v)
+          (k/chk! "one nonfinite value" (fx= (b/nonfinite p 432 72 3 d) 1))
+          (ffi-write-u16 p at 32639)))))
+  (k/scope
+    (let ((one (k/buf 2)) (nan (k/buf 2)))
+      (ffi-write-u16 one 0 16256)
+      (ffi-write-u16 nan 0 32704)
+      (k/chk! "finite row with a huge stride" (fx= (b/nonfinite one 2 (k/imax) 1 1) 0))
+      (k/chk! "NaN row with a huge stride" (fx= (b/nonfinite nan 2 (k/imax) 1 1) 1)))))
+
+;; Splits near 2^63, where a 64-bit product or bound would wrap.
+(def- check-splits () -> bool !ffi
+  (let ((top (k/imax)))
+    (k/chk! "next to last worker"
+      (gives? (lambda ((o int)) -> i64 (b/range (- top 1) (- top 2) top o 16)) 16 0 (list (cons 0 (- top 3)) (cons 1 (- top 2)))))
+    (k/chk! "last worker" (gives? (lambda ((o int)) -> i64 (b/range (- top 1) (- top 1) top o 16)) 16 0 (list (cons 1 (- top 1)))))
+    (k/scope
+      (let ((o (b/out 16)))
+        (k/chk! "last panel worker" (and (fx= (b/wpb-range top 7 8 o 16) 0) (= (k/w o 1) top) (> (k/w o 0) 0)))))))
+
+;; Panels of 64 columns that n columns need.
+(def- panels ((n i64)) -> i64 (fx/ (fx+ n 63) 64))
+
+;; Plans one random request, and compares its grid with the reference when sums obey rounding mode rm.
+(def- check-request ((i i64) (rm i64) (rounds bool)) -> bool !ffi
+  (k/scope
+    (let ((r (k/buf 32)) (o (b/out 88)))
+      (c-request i r 32)
+      (let* ((n (k/wfx r 1)) (nt (k/wfx r 3)) (np (panels n)))
+        (k/chk! "random plan" (fx>= (b/direct (k/w r 0) n (k/w r 2) np 0 0 nt rm o 88) 0))
+        (if rounds (progn (k/tally! 1 (+ (k/tally 1) 1)) (k/chk! "random grid" (= (k/w o 0) (b/ref-grid r np nt)))) t)))))
+
+;; The tie at 604 by 453 and 25,000 random requests in rounding mode number i, which C knows as fe and the leaf as rm.
+(def- check-mode ((i i64) (fe i64) (rm i64)) -> bool !ffi
+  (k/scope
+    (k/chk! "set rounding mode" (fx= (c-round fe) 0))
+    (let ((rounds (b/sums-round? rm)) (sizes (k/i64s (list 604 453 1024))) (o (b/out 88)))
+      (if rounds (k/tally! 2 (+ (k/tally 2) 1)) nil)
+      (k/chk! "tie plan" (fx= (b/direct 604 453 1024 (panels 453) 0 0 7 rm o 88) 1))
+      (k/chk! "tie grid" (= (k/w o 0) (if (fx= i 0) 7 1)))
+      (if rounds (progn (k/tally! 1 (+ (k/tally 1) 1)) (k/chk! "tie grid of the reference" (= (k/w o 0) (b/ref-grid sizes (panels 453) 7)))) nil)
+      (c-seed i)
+      (k/times (j 0 25000) (check-request j rm rounds)))))
+
+;; All four rounding modes, then back to nearest.
+(def- check-modes ((l (map str (pair i64 i64)))) -> bool !ffi
+  (k/chk! "7 by 1 grid"
+    (gives? (lambda ((o int)) -> i64 (b/direct 856 642 512 (panels 642) 0 0 7 0 o 88)) 88 1 '((0 . 7) (1 . 1) (8 . 0))))
+  (check-mode 0 (c/const l "FE_TONEAREST") 0)
+  (check-mode 1 (c/const l "FE_UPWARD") 1)
+  (check-mode 2 (c/const l "FE_DOWNWARD") 2)
+  (check-mode 3 (c/const l "FE_TOWARDZERO") 2)
+  (k/chk! "restore rounding mode" (fx= (c-round (c/const l "FE_TONEAREST")) 0)))
+
+;; Thread counts and rounding modes that the planner refuses at once, and one count of 65,536 that it accepts.
+(def- check-plan-limits () -> bool !ffi
+  (k/chk! "most threads" (refuses? (lambda ((o int)) -> i64 (b/direct 1024 1024 512 16 0 0 (k/imax) 0 o 88)) 88))
+  (k/chk! "10^8 threads" (refuses? (lambda ((o int)) -> i64 (b/direct 1024 1024 512 16 0 0 100000000 0 o 88)) 88))
+  (k/chk! "rounding mode -1" (refuses? (lambda ((o int)) -> i64 (b/direct 1024 1024 512 16 0 0 8 -1 o 88)) 88))
+  (k/chk! "rounding mode 3" (refuses? (lambda ((o int)) -> i64 (b/direct 1024 1024 512 16 0 0 8 3 o 88)) 88))
+  (k/chk! "65,536 threads"
+    (k/scope (fx>= (b/direct 1048576 4194304 512 65536 0 0 65536 0 (b/out 88) 88) 0))))
+
+;; Setup routes, and the area that the eight workers of a direct plan cover together.
+(def- check-setup () -> bool !ffi
+  (k/chk! "route 1"
+    (gives? (lambda ((o int)) -> i64 (b/setup 2048 2048 2048 0 8 67108864 o 88)) 88 1 '((0 . 1) (4 . 32) (2 . 1024))))
+  (k/chk! "route 2 for a transposed A"
+    (gives? (lambda ((o int)) -> i64 (b/setup 2048 2048 2048 1 8 67108864 o 88)) 88 2 '((0 . 2) (3 . 4))))
+  (k/chk! "route 0 for a small budget" (gives? (lambda ((o int)) -> i64 (b/setup 1024 1024 1024 0 8 1024 o 88)) 88 0 '((0 . 0))))
+  (k/tally! 3 0)
+  (k/times (th 0 8)
+    (k/scope
+      (let* ((o (b/out 88)) (rc (b/direct 2048 2048 2048 32 0 th 8 0 o 88)))
+        (k/chk! "worker of a direct plan"
+          (and (fx= rc 1) (= (* (k/w o 0) (k/w o 1)) 8) (= (k/w o 8) (if (= (k/w o 1) 1) 0 1))))
+        (k/tally! 3 (+ (k/tally 3) (* (- (k/w o 3) (k/w o 2)) (- (k/w o 5) (k/w o 4))))))))
+  (k/chk! "workers cover the product" (= (k/tally 3) 65536)))
+
+;; The length of the range in words i and i + 1 that f stores in n bytes when it returns want, else 0.
+(def- length-of ((f (fn (int) i64 !ffi)) (n i64) (want i64) (i i64)) -> int !ffi
+  (k/scope (let ((o (b/out n))) (if (fx= (f o) want) (- (k/w o (fx+ i 1)) (k/w o i)) 0))))
+
+;; Sum of g over the workers 0 to 7.
+(def- over-workers ((g (fn (i64) int !ffi)) (th i64) (acc int)) -> int !ffi
+  (if (fx>= th 8) acc (over-workers g (fx+ th 1) (+ acc (g th)))))
+
+;; Shards by rows and by columns, and matrix-vector rows, that add up to the whole.
+(def- check-coverage () -> bool !ffi
+  (let ((rows (over-workers (lambda ((th i64)) -> int (length-of (lambda ((o int)) -> i64 (b/shard 257 513 17 0 th 8 o 32)) 32 1 0)) 0 0))
+        (cols (over-workers (lambda ((th i64)) -> int (length-of (lambda ((o int)) -> i64 (b/shard 257 513 17 1 th 8 o 32)) 32 1 2)) 0 0))
+        (gemv (over-workers (lambda ((th i64)) -> int (length-of (lambda ((o int)) -> i64 (b/gemv-range 513 th 8 o 16)) 16 1 0)) 0 0)))
+    (k/chk! "shards cover rows, columns and products" (and (= rows 257) (= cols 513) (= gemv 513)))))
+
+;; Plans with packed weights for few, many and very many rows, bad sizes, and ranges that cover 33 panels.
+(def- check-packed-plans () -> bool !ffi
+  (k/scope
+    (let ((o (b/out 72)) (p (b/out 72)))
+      (k/chk! "chunks of three rows"
+        (and (fx= (b/wpb-plan 4 4096 4096 8 o 72) 0) (= (mod (k/w o 5) 3) 0) (>= (k/w o 5) 3) (<= (k/w o 5) 9)))
+      (k/chk! "fused conversion"
+        (and (fx= (b/wpb-plan 64 4096 4096 8 p 72) 0) (= (k/w p 5) 0) (= (k/w p 6) 1) (<= (k/w p 2) (k/w p 0))))))
+  (k/chk! "short blocks for many rows" (gives? (lambda ((o int)) -> i64 (b/wpb-plan 200000 64 512 8 o 72)) 72 0 '((2 . 128))))
+  (k/chk! "no rows or no columns"
+    (and (refuses? (lambda ((o int)) -> i64 (b/wpb-plan 0 64 64 8 o 72)) 72) (refuses? (lambda ((o int)) -> i64 (b/wpb-plan 4 0 64 8 o 72)) 72)))
+  (k/tally! 3 0)
+  (k/times (th 0 8)
+    (k/scope
+      (let ((o (b/out 16)))
+        (k/chk! "panel range" (fx= (b/wpb-range 33 th 8 o 16) 0))
+        (k/tally! 3 (+ (k/tally 3) (- (k/w o 1) (k/w o 0)))))))
+  (k/chk! "ranges cover the panels" (= (k/tally 3) 33)))
+
+;; Negative lengths, null pointers and sizes out of range in the first half of the leaves. z is a block of 128 zeros.
+(def- check-hostile-ranges ((z int)) -> bool !ffi
+  (k/chk! "2^40 workers" (fx< (b/wpb-plan 4 64 64 1099511627776 z 72) 0))
+  (k/chk! "range" (and (fx< (b/range 10 0 1 z -1) 0) (fx< (b/range 10 0 1 0 16) 0) (fx< (b/range 10 1 1 z 16) 0)))
+  (k/chk! "span" (and (fx< (b/page-span 4096 8388608 4096 z -1) 0) (fx< (b/page-span 4096 8388608 4096 0 16) 0)))
+  (k/chk! "weights" (and (fx< (b/wpack-bytes 64 64 z -1) 0) (fx< (b/wpack-bytes 64 64 0 8) 0)))
+  (k/chk! "values"
+    (and (fx< (b/nonfinite z -1 4 1 2) 0) (fx< (b/nonfinite 0 16 4 1 2) 0) (fx< (b/nonfinite z 2 4 2 2) 0)))
+  (k/chk! "values with a hostile stride or length"
+    (and (fx< (b/nonfinite z 16 (k/imax) 2 2) 0) (fx< (b/nonfinite z (k/imin) 4 1 2) 0)))
+  (k/chk! "one worker at least" (and (fx= (b/workers 0 8 16) 1) (fx= (b/workers 32 8 0) 1))))
+
+;; The same for the planners.
+(def- check-hostile-plans ((z int)) -> bool !ffi
+  (k/chk! "setup" (and (fx< (b/setup 64 64 64 0 4 67108864 z -1) 0) (fx< (b/setup 64 64 64 0 4 67108864 0 88) 0)))
+  (k/chk! "shard"
+    (and (fx< (b/shard 64 64 2 0 0 1 z -1) 0) (fx< (b/shard 64 64 2 0 0 0 z 32) 0) (fx< (b/shard 64 64 2 0 0 1 0 32) 0)))
+  (k/chk! "direct plan"
+    (and (fx< (b/direct 64 64 64 1 0 0 1 0 z -1) 0) (fx< (b/direct 64 64 64 1 0 0 1 0 0 88) 0) (fx< (b/direct 0 64 64 1 0 0 1 0 z 88) 0)))
+  (k/chk! "gemv range" (and (fx< (b/gemv-range 64 0 1 z -1) 0) (fx< (b/gemv-range 64 0 0 z 16) 0) (fx< (b/gemv-range 64 0 1 0 16) 0)))
+  (k/chk! "gemv workers" (and (fx< (b/gemv-cap 64 64 0) 0) (fx= (b/gemv-cap (k/imax) (k/imax) 16) 16)))
+  (k/chk! "packed weight plan"
+    (and (fx< (b/wpb-plan 4 64 64 4 z -1) 0) (fx< (b/wpb-plan 4 64 64 4 0 72) 0) (fx< (b/wpb-plan (k/imax) 64 (k/imax) 4 z 72) 0)))
+  (k/chk! "packed weight range"
+    (and (fx< (b/wpb-range 8 0 1 z -1) 0) (fx< (b/wpb-range 8 0 0 z 16) 0) (fx< (b/wpb-range 8 0 1 0 16) 0))))
+
+;; Runs everything. The last line tells how many checks ran without the comparisons with the reference, how many of
+;; those ran, and in how many modes sums obeyed the rounding mode.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((av (sys-argv)))
+    (b/guard! (and (fx> (len av) 2) (equal (nth 2 av) "guard")))
+    (check-each-leaf)
+    (print "[OK] each BF16 leaf called through the C ABI")
+    (check-sizes) (check-nonfinite) (check-splits) (check-modes (c/load (nth 1 av)))
+    (check-plan-limits) (check-setup) (check-coverage) (check-packed-plans)
+    (b/guard! nil)
+    (k/scope (let ((z (k/zbuf 128))) (check-hostile-ranges z) (check-hostile-plans z)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "BF16_PARITY_OK checks=" (str (- (k/checks) (k/tally 1))) " reference=" (str (k/tally 1)) " modes=" (str (k/tally 2))))
+    0))

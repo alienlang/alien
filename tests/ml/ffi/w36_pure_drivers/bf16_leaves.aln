@@ -1,0 +1,105 @@
+;;; The exports of ext/ml/kernels/rt_core_mods/rt_cpu_bf16_ffi_leaves.aln as the C callers see them, and an independent
+;;; reference for the thread grid that the prepacked planner picks. Offsets and lengths are in bytes.
+;;;
+;;; Each output buffer is a block of its own. Under Valgrind it has exactly the size that the leaf is told. Guarded runs
+;;; add 32 bytes with a known pattern, and every call checks them, so an overrun shows without Valgrind too.
+
+(module w36_pure_drivers.bf16_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (export guard! out round-page grow-cap page-span wpack-bytes range nonfinite workers setup shard direct gemv-range gemv-cap
+          wpb-plan wpb-range sums-round? ref-grid)
+
+  ;; Turns the guard bytes of all later blocks on or off.
+  (def guard! ((on bool)) -> int !ffi (k/tally! 0 (if on 1 0)))
+
+  ;; Pattern of the guard bytes.
+  (def- mark () -> i64 165)
+
+  ;; An output block of n undefined bytes, with guard bytes behind it if they are on.
+  (def out ((n i64)) -> int !ffi
+    (if (= (k/tally 0) 0) (k/buf n)
+      (let ((p (k/buf (fx+ n 32)))) (k/fill-byte! (+ p n) (mark) 32) p)))
+
+  ;; The status rc of a call that was given n bytes at p, after a check of the guard bytes behind them.
+  (def- kept ((rc i64) (p int) (n i64)) -> i64 !ffi
+    (cond
+      ((or (= (k/tally 0) 0) (= p 0) (fx< n 1)) rc)
+      ((k/filled? p (mark) n (fx+ n 32)) rc)
+      (t (error (cat "driver check failed: write behind " (str n) " bytes")))))
+
+  (extern-c c-round-page "bf16ffi_as_ws_round_page" ((b i64)) -> i64)
+  ;; Bytes b rounded up to whole pages, or 0 when that wraps.
+  (def round-page ((b int)) -> int !ffi (c-round-page b))
+  (extern-c c-grow-cap "bf16ffi_as_scratch_grow_cap" ((b i64)) -> i64)
+  ;; Scratch capacity for b bytes, or 0 when it wraps.
+  (def grow-cap ((b int)) -> int !ffi (c-grow-cap b))
+  (extern-c c-page-span "bf16ffi_as_hugepage_span" ((pa i64) (b i64) (pg i64) (o c-ptr) (n i64)) -> i64)
+  ;; Whole pages inside b bytes at address pa, as start and length at o.
+  (def page-span ((pa int) (b int) (pg int) (o int) (n i64)) -> i64 !ffi (kept (c-page-span pa b pg o n) o n))
+  (extern-c c-wpack-bytes "bf16ffi_as_wpack_bf16_bytes" ((n i64) (kk i64) (o c-ptr) (on i64)) -> i64)
+  ;; Bytes of packed n by kk weights, at o.
+  (def wpack-bytes ((n int) (kk int) (o int) (on i64)) -> i64 !ffi (kept (c-wpack-bytes n kk o on) o on))
+  (extern-c c-range "bf16ffi_as_work_range" ((total i64) (tid i64) (nt i64) (o c-ptr) (n i64)) -> i64)
+  ;; Items of worker tid among nt, as first and end at o.
+  (def range ((total int) (tid int) (nt int) (o int) (n i64)) -> i64 !ffi (kept (c-range total tid nt o n) o n))
+  (extern-c c-nonfinite "bf16ffi_as_hstu_rhs_nonfinite" ((p c-ptr) (n i64) (stride i64) (rows i64) (d i64)) -> i64)
+  ;; Whether d values in some of the rows at p hold an infinity or a NaN.
+  (def nonfinite ((p int) (n int) (stride int) (rows int) (d int)) -> i64 !ffi (c-nonfinite p n stride rows d))
+  (extern-c c-workers "bf16ffi_as_pool_workers" ((most i64) (pool i64) (cap i64)) -> i64)
+  ;; Workers to use of a pool.
+  (def workers ((most int) (pool int) (cap int)) -> i64 !ffi (c-workers most pool cap))
+  (extern-c c-setup "bf16ffi_as_pp_setup"
+    ((m i64) (n i64) (kk i64) (ta i64) (nt i64) (budget i64) (o c-ptr) (on i64)) -> i64)
+  ;; Route and buffer sizes of a prepacked product: mode, kc, kcp, npcb, npan, ngrp, the byte counts of A, B, the
+  ;; accumulator and the total, and nt.
+  (def setup ((m int) (n int) (kk int) (ta int) (nt int) (budget int) (o int) (on i64)) -> i64 !ffi
+    (kept (c-setup m n kk ta nt budget o on) o on))
+  (extern-c c-shard "bf16ffi_as_pp_shard"
+    ((m i64) (n i64) (np i64) (col i64) (tid i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Rows m0 to m1 and columns n0 to n1 of worker tid.
+  (def shard ((m int) (n int) (np int) (col int) (tid int) (nt int) (o int) (on i64)) -> i64 !ffi
+    (kept (c-shard m n np col tid nt o on) o on))
+  (extern-c c-direct "bf16ffi_as_pp_directa_plan"
+    ((m i64) (n i64) (kk i64) (np i64) (col i64) (tid i64) (nt i64) (rm i64) (o c-ptr) (on i64)) -> i64)
+  ;; Share of worker tid without packing A, under rounding mode rm: tc, tr, m0, m1, p0, p1, pack_p0, pack_p1,
+  ;; need_barrier, np_blk and live.
+  (def direct ((m int) (n int) (kk int) (np int) (col int) (tid int) (nt int) (rm int) (o int) (on i64)) -> i64 !ffi
+    (kept (c-direct m n kk np col tid nt rm o on) o on))
+  (extern-c c-gemv-range "bf16ffi_as_gemv_slice" ((n i64) (tid i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Rows of worker tid in a matrix-vector product.
+  (def gemv-range ((n int) (tid int) (nt int) (o int) (on i64)) -> i64 !ffi (kept (c-gemv-range n tid nt o on) o on))
+  (extern-c c-gemv-cap "bf16ffi_as_gemv_dispatch_cap" ((n i64) (kk i64) (cap i64)) -> i64)
+  ;; Workers that a matrix-vector product deserves.
+  (def gemv-cap ((n int) (kk int) (cap int)) -> i64 !ffi (c-gemv-cap n kk cap))
+  (extern-c c-wpb-plan "bf16ffi_as_wpb_gemm_plan" ((m i64) (n i64) (kk i64) (pn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan with packed weights: kp, abytes, bf_kc, np, gt, chunk, fuse_cvt, strips64 and strips32.
+  (def wpb-plan ((m int) (n int) (kk int) (pn int) (o int) (on i64)) -> i64 !ffi (kept (c-wpb-plan m n kk pn o on) o on))
+  (extern-c c-wpb-range "bf16ffi_as_wpb_worker_range" ((np i64) (tid i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Panels of worker tid.
+  (def wpb-range ((np int) (tid int) (nt int) (o int) (on i64)) -> i64 !ffi (kept (c-wpb-range np tid nt o on) o on))
+
+  ;; Whether double sums obey the rounding mode of leaf code rm (0 nearest, 1 up, 2 down or to zero). Valgrind rounds
+  ;; to nearest always. The terms come from memory, so no compiler can add them beforehand.
+  (def sums-round? ((rm i64)) -> bool !ffi
+    (k/scope
+      (let* ((p (k/f64s (list 1.0 1e-20))) (one (ffi-read-f64 p 0)) (tiny (ffi-read-f64 p 8)))
+        (cond ((fx= rm 0) t) ((fx= rm 1) (f64> (f64+ one tiny) one)) (t (f64< (f64- one tiny) one))))))
+
+  ;; Threads along N that give the least cost for the sizes M, N and K at p, with np panels and nt threads, in double
+  ;; arithmetic under the current rounding mode. The sizes come from memory for the same reason. For 604 by 453 on 7
+  ;; threads two costs tie at 3624/7, and the last rounding decides.
+  (def ref-grid ((p int) (np int) (nt i64)) -> i64 !ffi
+    (if (or (fx< nt 4) (< np 4)) 1
+      (grid-from (k/wfx p 0) (f64 (k/wfx p 0)) (f64 (k/wfx p 1)) (f64 (k/wfx p 2)) np nt 1 1 1e30)))
+
+  ;; Tries d threads along N, and all larger counts. best is the least cost so far, and tc the count that has it.
+  (def- grid-from ((m i64) (vm f64) (vn f64) (vk f64) (np int) (nt i64) (d i64) (tc i64) (best f64)) -> i64
+    (cond
+      ((fx> d nt) tc)
+      ((or (not (fx= (fxmod nt d) 0)) (> d np) (fx> (fx/ nt d) (fx/ m 6))) (grid-from m vm vn vk np nt (fx+ d 1) tc best))
+      (t
+       (let ((ms (f64/ vm (f64 (fx/ nt d)))))
+         (if (and (fx> d 1) (f64> (f64* ms (f64* vk 2.0)) 4194304.0)) (grid-from m vm vn vk np nt (fx+ d 1) tc best)
+           (let ((cost (f64+ (f64* ms 0.75) (f64/ vn (f64 d)))))
+             (if (f64< cost best) (grid-from m vm vn vk np nt (fx+ d 1) d cost)
+               (grid-from m vm vn vk np nt (fx+ d 1) tc best)))))))))

@@ -1,0 +1,45 @@
+;;; Runs a whole session of cuda_calls.aln on tagged_libcuda.als, where every address and handle has the top byte 0xb4,
+;;; as tagged ones on ARM64 do. Read as signed they are negative, and the next call refuses them as c-ptr or u64.
+;;;
+;;; Arguments: a layout file and the library.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.c_layout :as c)
+(import w36_pure_drivers.cuda_calls :as g)
+
+;; Address low with the top byte 0xb4.
+(def- tagged ((low i64)) -> int (+ (* 180 72057594037927936) low))
+
+;; Whether member q of the state at st gives back v.
+(def- kept! ((l (map str (pair i64 i64))) (st int) (q str) (v int)) -> bool !ffi
+  (c/set-field! l st q v)
+  (k/chk! (cat q " gives back " (str v)) (= (c/get-field l st q) v)))
+
+;; Addresses and counters keep all 64 bits. Four-byte members keep their sign.
+(def- check-fields! ((l (map str (pair i64 i64)))) -> bool !ffi
+  (let ((st (c/new l "RtState")))
+    (k/each (q (list "RtState.cu.stream" "RtState.cu.cuLaunchKernel" "RtState.cu.legacy_gg_fb_launches"))
+      (kept! l st q (tagged 65536))
+      (kept! l st q (k/u64max)))
+    (kept! l st "RtState.cu.dev" -1)))
+
+;; Every call that hands out an address or a handle, and every call that takes one back.
+(def- check-session! ((l (map str (pair i64 i64))) (path str)) -> bool !ffi
+  (let* ((s (g/open-gpu! l path)) (p (g/alloc! s 16)) (m (g/load-module! s (k/cstr ""))) (f (g/function-in s m "kernel")))
+    (k/chk! "stream" (= (c/get-field l (g/Gpu-st s) "RtState.cu.stream") (tagged 196608)))
+    (k/chk! "address" (= p (tagged 65536)))
+    (k/chk! "module" (= m (tagged 262144)))
+    (k/chk! "kernel" (= f (tagged 327680)))
+    (g/launch! s "the kernel" f 1 1 (list (g/i64p p)))
+    (g/sync! s)
+    (g/free! s p)
+    (g/unload! s m)
+    (g/close-gpu! s)))
+
+;; Runs both checks.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (l (c/load (nth 1 av))))
+    (k/scope (check-fields! l) (check-session! l (nth 2 av)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "[PASS] addresses and handles with the top byte 0xb4: " (str (k/checks)) " checks"))
+    0))

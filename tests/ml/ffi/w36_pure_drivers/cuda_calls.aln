@@ -1,0 +1,146 @@
+;;; Calls of a CUDA driver library through the function pointers of the runtime's RtState, for odd_n_driver.aln. Every
+;;; status is checked, also those of calls that only clean up.
+
+(module w36_pure_drivers.cuda_calls
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w36_pure_drivers.c_layout :as c)
+  (export Gpu Gpu-st Gpu-l own-symbol open-gpu! close-gpu! alloc! free! upload! download! sync! load-module! unload! function-in launch! i64p i32p f32p)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlerror "dlerror" () -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; A session on device dev: the driver library, the RtState at st and its layout.
+  (struct Gpu (l (map str (pair i64 i64))) (st int) (lib int) (dev i64))
+
+  ;; Fails with the message of the probe unless ok.
+  (def- need! ((what str) (ok bool)) -> bool !ffi (k/chk! (cat "[FAIL] unaligned probe " what) ok))
+
+  ;; Function names[0] of library lib, or the first of the other names that it has. 0 if it has none.
+  (def- symbol ((lib int) (names (list str))) -> int !ffi
+    (if (null names) 0 (let ((p (c-dlsym lib (car names)))) (if (= p 0) (symbol lib (cdr names)) p))))
+
+  ;; Address of the global nm of this program, which the linker must have exported.
+  (def own-symbol ((nm str)) -> int !ffi
+    (let* ((self (c-dlopen 0 2)) (p (if (= self 0) 0 (c-dlsym self nm))))
+      (need! (cat "has no " nm) (not (= p 0)))
+      (need! "dlclose of itself" (fx= (c-dlclose self) 0))
+      p))
+
+  ;; The same, but one of the names must exist.
+  (def- entry ((lib int) (names (list str))) -> int !ffi
+    (let ((p (symbol lib names))) (need! (cat "ctx bind failed: no " (car names)) (not (= p 0))) p))
+
+  ;; The driver functions that a session calls, each an RtState member of the same name.
+  (def- session-calls () -> (list str)
+    (list "cuDeviceGetAttribute" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuStreamSynchronize"
+          "cuModuleLoadDataEx" "cuModuleUnload" "cuModuleGetFunction" "cuLaunchKernel"))
+
+  ;; Stores the functions names of the library in the RtState at st.
+  (def- bind! ((l (map str (pair i64 i64))) (st int) (lib int) (names (list str))) -> bool !ffi
+    (if (null names) t
+      (progn (c/set-field! l st (cat "RtState.cu." (car names)) (symbol lib (list (car names)))) (bind! l st lib (cdr names)))))
+
+  ;; Loads library path and retains and binds the primary context of device 0. Returns the library and the device.
+  (def- bind-device! ((l (map str (pair i64 i64))) (path str)) -> (pair int i64) !ffi
+    (k/scope
+      (let ((lib (if (equal path "") 0 (c-dlopen (k/cstr path) (fx+ (c/const l "RTLD_NOW") (c/const l "RTLD_LOCAL")))))
+            (count (k/i32s '(0))) (dev (k/i32s '(0))) (ctx (k/i64s '(0))))
+        (need! (cat "dlopen failed: " (if (= lib 0) (k/cstr-at (c-dlerror) 512) "")) (not (= lib 0)))
+        (need! "cuInit" (fx= (call-c-fn (c-fn (u32) -> i32) (entry lib '("cuInit")) 0) 0))
+        (need! "cuDeviceGetCount" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry lib '("cuDeviceGetCount")) count) 0))
+        (need! "device count" (fx> (k/i32-at count 0) 0))
+        (need! "cuDeviceGet" (fx= (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib '("cuDeviceGet")) dev 0) 0))
+        (need! "context" (fx= (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib '("cuDevicePrimaryCtxRetain")) ctx (k/i32-at dev 0)) 0))
+        (need! "current context" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry lib '("cuCtxSetCurrent")) (ffi-read-ptr ctx 0)) 0))
+        (cons lib (k/i32-at dev 0)))))
+
+  ;; Opens the driver library path on device 0, with a new stream. The library must have every function that the end of
+  ;; the session needs, too.
+  (def open-gpu! ((l (map str (pair i64 i64))) (path str)) -> Gpu !ffi
+    (let* ((bound (bind-device! l path)) (lib (car bound)) (st (c/new l "RtState")))
+      (entry lib '("cuDevicePrimaryCtxRelease_v2" "cuDevicePrimaryCtxRelease"))
+      (entry lib '("cuStreamDestroy_v2" "cuStreamDestroy"))
+      (k/scope
+        (let ((stream (k/i64s '(0))))
+          (need! "cuStreamCreate" (fx= (call-c-fn (c-fn (c-ptr u32) -> i32) (entry lib '("cuStreamCreate")) stream 0) 0))
+          (c/set-field! l st "RtState.cu.stream" (ffi-read-ptr stream 0))))
+      (c/fill! l st (list (cons "RtState.is_cuda" 1) (cons "RtState.cu.loaded" 1) (cons "RtState.cu.dl_handle" lib)
+                          (cons "RtState.cu.dev" (cdr bound))))
+      (bind! l st lib (session-calls))
+      (make-Gpu l st lib (cdr bound))))
+
+  ;; Destroys the stream, releases the context and closes the library.
+  (def close-gpu! ((g Gpu)) -> bool !ffi
+    (let ((stream (c/get-field (Gpu-l g) (Gpu-st g) "RtState.cu.stream")) (lib (Gpu-lib g)))
+      (if (= stream 0) nil
+        (need! "cuStreamDestroy"
+          (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry lib '("cuStreamDestroy_v2" "cuStreamDestroy")) stream) 0)))
+      (need! "context release"
+        (fx= (call-c-fn (c-fn (i32) -> i32) (entry lib '("cuDevicePrimaryCtxRelease_v2" "cuDevicePrimaryCtxRelease")) (Gpu-dev g)) 0))
+      (need! "dlclose" (fx= (c-dlclose lib) 0))))
+
+  ;; Driver function nm of the session.
+  (def- call-of ((g Gpu) (nm str)) -> int !ffi
+    (let ((p (c/get-field (Gpu-l g) (Gpu-st g) (cat "RtState.cu." nm)))) (need! nm (not (= p 0))) p))
+
+  ;; n bytes of device memory.
+  (def alloc! ((g Gpu) (n i64)) -> int !ffi
+    (k/scope
+      (let ((p (k/i64s '(0))))
+        (need! "alloc" (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (call-of g "cuMemAlloc_v2") p n) 0))
+        (need! "alloc address" (not (= (ffi-read-ptr p 0) 0)))
+        (ffi-read-ptr p 0))))
+
+  ;; Frees device memory.
+  (def free! ((g Gpu) (p int)) -> bool !ffi (need! "free" (fx= (call-c-fn (c-fn (u64) -> i32) (call-of g "cuMemFree_v2") p) 0)))
+
+  ;; Copies n bytes from the host to the device.
+  (def upload! ((g Gpu) (to int) (from int) (n i64)) -> bool !ffi
+    (need! "H2D failed" (fx= (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (call-of g "cuMemcpyHtoD_v2") to from n) 0)))
+
+  ;; Copies n bytes from the device to the host.
+  (def download! ((g Gpu) (to int) (from int) (n i64)) -> bool !ffi
+    (need! "D2H failed" (fx= (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (call-of g "cuMemcpyDtoH_v2") to from n) 0)))
+
+  ;; Waits for the stream.
+  (def sync! ((g Gpu)) -> bool !ffi
+    (need! "sync failed"
+      (fx= (call-c-fn (c-fn (c-ptr) -> i32) (call-of g "cuStreamSynchronize") (c/get-field (Gpu-l g) (Gpu-st g) "RtState.cu.stream")) 0)))
+
+  ;; Loads the PTX text at ptx.
+  (def load-module! ((g Gpu) (ptx int)) -> int !ffi
+    (k/scope
+      (let ((m (k/i64s '(0))))
+        (need! "module load failed"
+          (fx= (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) (call-of g "cuModuleLoadDataEx") m ptx 0 0 0) 0))
+        (need! "module" (not (= (ffi-read-ptr m 0) 0)))
+        (ffi-read-ptr m 0))))
+
+  ;; Unloads module m.
+  (def unload! ((g Gpu) (m int)) -> bool !ffi
+    (need! "module unload" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (call-of g "cuModuleUnload") m) 0)))
+
+  ;; Kernel nm of module m.
+  (def function-in ((g Gpu) (m int) (nm str)) -> int !ffi
+    (k/scope
+      (let ((f (k/i64s '(0))))
+        (need! (cat "kernel " nm)
+          (fx= (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (call-of g "cuModuleGetFunction") f m nm) 0))
+        (need! (cat "address of " nm) (not (= (ffi-read-ptr f 0) 0)))
+        (ffi-read-ptr f 0))))
+
+  ;; Kernel parameters: a 64-bit word, a 32-bit integer and a float, each in a block of exactly its size.
+  (def i64p ((v int)) -> int !ffi (k/i64s (list v)))
+  ;; A 32-bit integer.
+  (def i32p ((v i64)) -> int !ffi (k/i32s (list v)))
+  ;; A float.
+  (def f32p ((v f64)) -> int !ffi (k/f32s (list v)))
+
+  ;; Launches kernel f with a grid of gx blocks of bx threads and the parameters at args.
+  (def launch! ((g Gpu) (what str) (f int) (gx i64) (bx i64) (args (list int))) -> bool !ffi
+    (need! (cat "launch of " what)
+      (fx= (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (call-of g "cuLaunchKernel")
+             f gx 1 1 bx 1 1 0 (c/get-field (Gpu-l g) (Gpu-st g) "RtState.cu.stream") (k/i64s args) 0)
+           0))))
