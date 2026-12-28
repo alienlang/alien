@@ -202,18 +202,15 @@
       (and (pairp ts) (pairp (cdr ts)) (d/ci= (d/tok-text (car ts)) "CREATE") (d/ci= (d/tok-text (cadr ts)) "VIRTUAL"))))
 
   ;; Table record (or the reason it cannot be read) of a "table" schema entry; a table with more than
-  ;; maxcols columns is refused before any per-column work.
+  ;; maxcols columns is refused by a byte scan before any tokenizing or per-column work.
   (def- table-entry ((e SqliteSchemaEntry) (maxcols i64)) -> (res/Result SqliteTable str)
     (let ((sql (sqliteschemaentry-sql e)))
       (cond ((null sql) (res/Err (cat "sqlite: table " (sqliteschemaentry-name e) " has no CREATE statement")))
             ((virtual-sql? sql) (res/Err (cat "sqlite: virtual table " (sqliteschemaentry-name e) " has no B-tree")))
             ((fx< (sqliteschemaentry-rootpage e) 1) (res/Err (cat "sqlite: table " (sqliteschemaentry-name e) " has an invalid root page")))
-            (t (match (d/parse-create-layout sql)
+            (t (match (d/parse-create-layout-limits sql maxcols)
                  ((res/Err m) (res/Err m))
-                 ((res/Ok layout)
-                  (let ((td (d/createlayout-table layout)))
-                    (if (fx> (length (d/tabledef-cols td)) maxcols) (res/Err "sqlite: column limit exceeded")
-                      (res/Ok (table-of td layout (sqliteschemaentry-rootpage e) sql))))))))))
+                 ((res/Ok layout) (res/Ok (table-of (d/createlayout-table layout) layout (sqliteschemaentry-rootpage e) sql))))))))
 
   ;; Adds the table entries of es to the table map (later duplicates are ignored).
   (def- tables-loop ((es (list SqliteSchemaEntry)) (maxcols i64) (m (map str (res/Result SqliteTable str))))

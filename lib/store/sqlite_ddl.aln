@@ -8,7 +8,8 @@
           coldef-collate
           TableDef make-tabledef tabledef-p tabledef-name tabledef-cols tabledef-pk tabledef-without-rowid
           CreateLayout createlayout-table createlayout-collations createlayout-strict parse-create-layout
-          parse-create-table affinity-of affinity-name default-value text-to-number ci=)
+          parse-create-layout-limits parse-create-table affinity-of affinity-name default-value text-to-number ci=
+          column-limit-exceeded?)
   (import result :as res)
   (import store.sqlite_record :as r)
   (import store.sqlite_num :as n)
@@ -531,6 +532,229 @@
     (match (parse-create-layout sql)
       ((res/Ok layout) (res/Ok (createlayout-table layout)))
       ((res/Err msg) (res/Err msg))))
+
+  ;; Parses a CREATE TABLE, refusing when the fast scan proves the column limit or the full parse is wide.
+  (def parse-create-layout-limits ((sql str) (maxcols i64)) -> (res/Result CreateLayout str)
+    (if (column-limit-exceeded? sql maxcols)
+      (res/Err "sqlite: column limit exceeded")
+      (match (parse-create-layout sql)
+        ((res/Ok layout) (if (fx> (length (tabledef-cols (createlayout-table layout))) maxcols)
+                             (res/Err "sqlite: column limit exceeded") (res/Ok layout)))
+        ((res/Err msg) (res/Err msg)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fail-fast column limit: count columns with one byte scan, no tokens.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Index after a line comment starting at i, or -1 when the comment runs past n. Windowed like the
+  ;; tokenizer (512-byte chunks), so a long run of comments costs O(N) sandbox fuel, not O(N^2).
+  (def- cc-line-comment ((s str) (i i64) (n i64)) -> i64
+    (let ((j (find-byte-win s i n 10)))
+      (if (fx< j 0) -1 (fx+ j 1))))
+
+  ;; Index after a block comment starting at i, or -1 when unterminated.
+  (def- cc-block-comment ((s str) (i i64) (n i64)) -> i64
+    (let ((j (string-find s "*/" (fx+ i 2))))
+      (if (fx< j 0) -1 (fx+ j 2))))
+
+  ;; Index after whitespace and comments from i, or -1 when a comment is unterminated. Loops over the
+  ;; whole run, so whitespace, line comments and block comments in any combination are all skipped.
+  (def- cc-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) i)
+          (t (let ((c (byte s i)))
+               (cond ((or (fx= c 32) (and (fx>= c 9) (fx<= c 13))) (cc-skip-ws s (fx+ i 1) n))
+                     ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 45))
+                      (let ((e (cc-line-comment s (fx+ i 2) n))) (if (fx< e 0) -1 (cc-skip-ws s e n))))
+                     ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+                      (let ((e (cc-block-comment s i n))) (if (fx< e 0) -1 (cc-skip-ws s e n))))
+                     (t i))))))
+
+  ;; Index after the quoted run whose opening quote is at i, or -1 when unterminated.
+  ;; Handles doubled escapes for ' " and `; brackets end at the first ].
+  (def- cc-skip-quoted ((s str) (i i64) (n i64)) -> i64
+    (let ((q (if (fx= (byte s i) 91) 93 (byte s i))))
+      (cc-quoted-scan s (fx+ i 1) n q (not (fx= (byte s i) 91)))))
+
+  ;; Scan for the closing quote from i, passing doubled escapes. Windowed like the tokenizer, so a
+  ;; quoted run of 16,000 doubled quotes costs O(N) sandbox fuel, not O(N^2).
+  (def- cc-quoted-scan ((s str) (i i64) (n i64) (q i64) (dbl bool)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((k (find-byte-win s i n q)))
+        (cond ((fx< k 0) -1)
+              ((and dbl (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) q)) (cc-quoted-scan s (fx+ k 2) n q dbl))
+              (t (fx+ k 1))))))
+
+  ;; True when s[i..] starts with uppercase keyword kw and the next byte is not an identifier byte.
+  (def- cc-keyword-at? ((s str) (i i64) (n i64) (kw str)) -> bool
+    (let* ((k (len kw)) (e (fx+ i k)))
+      (if (fx> e n)
+        nil
+        (let ((wb (if (fx< e n) (byte s e) 32)))
+          (and (not (id-char? wb)) (cc-keyword-body s i k kw 0))))))
+
+  ;; Byte-wise ASCII case-insensitive body compare of s[i..i+k) and kw.
+  (def- cc-keyword-body ((s str) (i i64) (k i64) (kw str) (j i64)) -> bool
+    (if (fx>= j k)
+      t
+      (let* ((a (byte s (fx+ i j))) (b (byte kw j)))
+        (and (or (fx= a b) (fx= (fxand a 223) b)) (cc-keyword-body s i k kw (fx+ j 1))))))
+
+  ;; True when the item whose first byte is at or after raw is a table constraint rather than a column.
+  ;; Quoted names are columns; bare PRIMARY/FOREIGN/UNIQUE/CHECK/CONSTRAINT start constraints.
+  (def- cc-is-constraint? ((s str) (raw i64) (n i64)) -> bool
+    (let ((i (cc-skip-ws s raw n)))
+      (if (or (fx< i 0) (fx>= i n) (let ((c (byte s i))) (or (fx= c 34) (fx= c 39) (fx= c 96) (fx= c 91))))
+        nil
+        (or (cc-keyword-at? s i n "PRIMARY") (cc-keyword-at? s i n "FOREIGN") (cc-keyword-at? s i n "UNIQUE")
+            (cc-keyword-at? s i n "CHECK") (cc-keyword-at? s i n "CONSTRAINT")))))
+
+  ;; Index after a bare or quoted name whose first token is at or after raw, or -1 when missing.
+  (def- cc-skip-name ((s str) (raw i64) (n i64)) -> i64
+    (let ((i (cc-skip-ws s raw n)))
+      (if (or (fx< i 0) (fx>= i n))
+        -1
+        (let ((c (byte s i)))
+          (cond ((or (fx= c 34) (fx= c 39) (fx= c 96) (fx= c 91)) (cc-skip-quoted s i n))
+                ((or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx>= c 128))
+                 (scan-swar s (fx+ i 1) n 0))
+                (t -1))))))
+
+  ;; Index after IF NOT EXISTS at i, or i when absent, or -1 when the clause is cut off.
+  (def- cc-skip-if-not-exists ((s str) (i i64) (n i64)) -> i64
+    (if (not (cc-keyword-at? s i n "IF"))
+      i
+      (let ((j (cc-skip-ws s (fx+ i 2) n)))
+        (if (or (fx< j 0) (fx>= j n) (not (cc-keyword-at? s j n "NOT")))
+          -1
+          (let ((k (cc-skip-ws s (fx+ j 3) n)))
+            (if (or (fx< k 0) (fx>= k n) (not (cc-keyword-at? s k n "EXISTS")))
+              -1
+              (cc-skip-ws s (fx+ k 6) n)))))))
+
+  ;; Index after [schema.]table_name at or after raw, or -1 when missing.
+  (def- cc-skip-table-name ((s str) (raw i64) (n i64)) -> i64
+    (let ((e (cc-skip-name s raw n)))
+      (if (fx< e 0)
+        -1
+        (let ((j (cc-skip-ws s e n)))
+          (cond
+            ((or (fx< j 0) (fx>= j n)) e)
+            ((fx= (byte s j) 46) (cc-skip-name s (fx+ j 1) n))
+            (t e))))))
+
+  ;; Index of the '(' directly after the table name in CREATE [TEMP] TABLE [IF NOT EXISTS] [schema.]name,
+  ;; or -1 when the text is not that shape or a comment is unterminated.
+  (def- cc-header-open ((s str) (n i64)) -> i64
+    (let ((i (cc-skip-ws s 0 n)))
+      (if (or (fx< i 0) (fx>= i n) (not (cc-keyword-at? s i n "CREATE")))
+        -1
+        (let ((j (cc-skip-ws s (fx+ i 6) n)))
+          (if (or (fx< j 0) (fx>= j n))
+            -1
+            (let ((after-temp
+                    (cond ((cc-keyword-at? s j n "TEMPORARY") (cc-skip-ws s (fx+ j 9) n))
+                          ((cc-keyword-at? s j n "TEMP") (cc-skip-ws s (fx+ j 5) n))
+                          (t j))))
+              (if (or (fx< after-temp 0) (fx>= after-temp n) (not (cc-keyword-at? s after-temp n "TABLE")))
+                -1
+                (let ((after-table (cc-skip-ws s (fx+ after-temp 5) n)))
+                  (if (fx< after-table 0)
+                    -1
+                    (let ((after-ifne (cc-skip-if-not-exists s after-table n)))
+                      (if (fx< after-ifne 0)
+                        -1
+                        (let ((after-name (cc-skip-table-name s after-ifne n)))
+                          (if (or (fx< after-name 0) (fx>= after-name n))
+                            -1
+                            (let ((k (cc-skip-ws s after-name n)))
+                              (if (and (fx>= k 0) (fx< k n) (fx= (byte s k) 40)) k -1)))))))))))))))
+
+  ;; True when the item starting at or after raw starts with a bare or quoted name. Empty items (a comma
+  ;; or ')' first), digit or punctuation starts, and unterminated comments are malformed, so the full
+  ;; parse must decide.
+  (def- cc-item-start-ok? ((s str) (raw i64) (n i64)) -> bool
+    (let ((i (cc-skip-ws s raw n)))
+      (if (or (fx< i 0) (fx>= i n))
+        nil
+        (let ((c (byte s i)))
+          (or (fx= c 34)
+            (fx= c 39)
+            (fx= c 96)
+            (fx= c 91)
+            (and (fx>= c 65) (fx<= c 90))
+            (and (fx>= c 97) (fx<= c 122))
+            (fx= c 95)
+            (fx>= c 128))))))
+
+  ;; Scans the body from i inside depth 1, counting columns before any table constraint. True only
+  ;; when the matching ')' is reached cleanly, no column follows a constraint, and the count
+  ;; passes maxcols; false for malformed or unclosed text (the full parse decides).
+  (def- cc-scan-body ((s str) (i i64) (n i64) (depth i64) (cols i64) (maxcols i64) (item-start i64) (seen-cons bool)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      (t
+       (let ((c (byte s i)))
+         (cond
+           ((or (fx= c 34) (fx= c 39) (fx= c 96) (fx= c 91))
+            (let ((e (cc-skip-quoted s i n))) (if (fx< e 0) nil (cc-scan-body s e n depth cols maxcols item-start seen-cons))))
+           ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 45))
+            (let ((e (cc-line-comment s (fx+ i 2) n))) (if (fx< e 0) nil (cc-scan-body s e n depth cols maxcols item-start seen-cons))))
+           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+            (let ((e (cc-block-comment s i n))) (if (fx< e 0) nil (cc-scan-body s e n depth cols maxcols item-start seen-cons))))
+           ((fx= c 40) (cc-scan-body s (fx+ i 1) n (fx+ depth 1) cols maxcols item-start seen-cons))
+           ((fx= c 41)
+            (if (fx= depth 1)
+              (cond
+                ((cc-is-constraint? s item-start n) (fx> cols maxcols))
+                (seen-cons nil)
+                (t (fx> (fx+ cols 1) maxcols)))
+              (cc-scan-body s (fx+ i 1) n (fx- depth 1) cols maxcols item-start seen-cons)))
+           ((and (fx= depth 1) (fx= c 44))
+            (cond
+              ((cc-is-constraint? s item-start n)
+               (if (cc-item-start-ok? s (fx+ i 1) n)
+                 (cc-scan-body s (fx+ i 1) n depth cols maxcols (fx+ i 1) t)
+                 nil))
+              (seen-cons nil)
+              ((cc-item-start-ok? s (fx+ i 1) n)
+               (cc-scan-body s (fx+ i 1) n depth (fx+ cols 1) maxcols (fx+ i 1) seen-cons))
+              (t nil)))
+           ((and (fx= depth 1)
+                 (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx>= c 128)))
+            (let ((e (scan-swar s (fx+ i 1) n 0)))
+              (if (and (fx= (fx- e i) 7) (cc-keyword-at? s i n "DEFAULT"))
+                (let ((j (cc-skip-ws s e n)))
+                  (cond
+                    ((or (fx< j 0)
+                       (fx>= j n)
+                       (fx= (byte s j) 44)
+                       (fx= (byte s j) 41))
+                     nil)
+                    ((and (fx< j n) (or (fx= (byte s j) 43) (fx= (byte s j) 45)))
+                     (let ((q2 (cc-skip-ws s (fx+ j 1) n)))
+                       (if (or (fx< q2 0)
+                             (fx>= q2 n)
+                             (fx= (byte s q2) 44)
+                             (fx= (byte s q2) 41))
+                         nil
+                         (cc-scan-body s e n depth cols maxcols item-start seen-cons))))
+                    (t
+                     (cc-scan-body s e n depth cols maxcols item-start seen-cons))))
+                (cc-scan-body s e n depth cols maxcols item-start seen-cons))))
+           (t (cc-scan-body s (fx+ i 1) n depth cols maxcols item-start seen-cons)))))))
+
+  ;; True only when the CREATE TABLE in sql is well-formed, its '(' follows the table name directly,
+  ;; the matching ')' exists, no column follows a table constraint, and the column count passes
+  ;; maxcols. False means not exceeded or malformed (the full parse decides).
+  (def column-limit-exceeded? ((sql str) (maxcols i64)) -> bool
+    (let* ((n (len sql))
+           (o (cc-header-open sql n)))
+      (cond
+        ((fx< o 0) nil)
+        ((cc-item-start-ok? sql (fx+ o 1) n)
+         (cc-scan-body sql (fx+ o 1) n 1 0 maxcols (fx+ o 1) nil))
+        (t nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; DEFAULT values (sqlite3ValueFromExpr with the column affinity)
