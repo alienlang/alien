@@ -4,7 +4,7 @@
 ;;; Checks strict compilation of the pure evaluators, repository corpus and chart
 ;;; freshness, on-disk bundle and SVG verification, Git history and signed repair,
 ;;; and the Section 4 protocol fixtures.
-;;; Usage: test_bench_protocol.aln [--fast|--full] [--from-gen-charts] SCRATCH_DIR
+;;; Usage: test_bench_protocol.aln [--fast|--full] [--jobs N] [--from-gen-charts] SCRATCH_DIR
 
 (import bench_fx.mlm_bench_fx_base :as fb)
 (import bench_fx.mlm_bench_fx_cohorts :as fcoh)
@@ -44,41 +44,174 @@
            (_ (sh/mkdir-p dir))
            (out (sh/path-join dir (cat name ".o"))))
       (cons (vec mod (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none"
-                          "--file" mod "--lib" "--out-obj" out) nil nil nil)
+                          "--file" mod "--lib" "--out-obj" out) (list (cons "TMPDIR" dir)) nil nil)
             (pure-mod-jobs (cdr mods) scratch)))))
 
 ;; Retain failure counts and print compiler diagnostics in module order.
 (def- pure-mod-fails ((results (list (vec any))) (fails i64)) -> i64 !io
   (if (null results) fails
     (let ((r (car results)))
-      (if (fx= (at r 1) 0)
+      (if (and (fx= (at r 1) 0) (not (s/contains (at r 2) "[FAIL]"))
+               (not (s/contains (at r 3) "[FAIL]")))
         (pure-mod-fails (cdr results) fails)
         (progn
           (print-err (cat "[FAIL] pure build " (at r 0) ": " (at r 3)))
           (pure-mod-fails (cdr results) (fx+ fails 1)))))))
 
 ;; Strictly compile all 7 pure evaluator modules, then report the aggregate result.
-(def- check-pure-mods ((mods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((fails (pure-mod-fails (sh/run-parallel 4 (pure-mod-jobs mods (sh/path-join scratch "pure"))) 0)))
+(def- check-pure-mods ((mods (list str)) (scratch str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((fails (pure-mod-fails (sh/run-parallel jobs (pure-mod-jobs mods (sh/path-join scratch "pure"))) 0)))
     (if (fx= fails 0)
       (print "[PASS] bench_protocol pure modules: all 7 bench_*.aln modules build with --strict-types --caps none")
       nil)
     fails))
 
-;; Parse CLI args: [--fast|--full] [--from-gen-charts] SCRATCH_DIR -> #(ok from-gc scratch).
+;; Reject malformed and non-fixnum limits before creating any scratch directory.
+(def- valid-jobs-value ((sv str)) -> (? i64)
+  (let ((n (s/parse-pos-int sv)))
+    (if (and (not (null n)) (fixnump n) (fx>= n 1))
+      (if (fx> n 16) 16 n) nil)))
+
+;; Validate every --jobs occurrence; a valid CLI limit overrides the environment.
+(def- job-limit-loop ((args (list str)) (limit (? i64))) -> (? i64) !exec
+  (cond
+    ((null args)
+     (if (not (null limit)) limit
+       (let ((env (sh/getenv "MLM_TEST_JOBS")))
+         (if (null env) 4 (valid-jobs-value env)))))
+    ((equal (car args) "--jobs")
+     (if (null (cdr args)) nil
+       (let ((n (valid-jobs-value (cadr args))))
+         (if (null n) nil (job-limit-loop (cddr args) n)))))
+    (t (job-limit-loop (cdr args) limit))))
+
+;; One existing fixture group per worker, in the baseline reporting order.
+(def- worker-ids () -> (list str) (list "disk" "history" "pairing" "quality" "cohorts" "screens"))
+
+;; The parent predicts history skips using the same preflight as the history suite.
+(def- worker-markers ((id str)) -> (list str) (!fs-ro !exec)
+  (list (cond
+    ((equal id "disk") "[PASS] bench_protocol on-disk --check-dir e2e,")
+    ((equal id "history")
+     (cond ((null (sh/which "git")) "[SKIP] bench_protocol git history: git not found")
+           ((null (sh/which "ssh-keygen")) "[SKIP] bench_protocol git history: ssh-keygen not found")
+           (t "[PASS] bench_protocol CI git-history append-only,")))
+    ((equal id "pairing") "[PASS] bench_protocol pairing, exclusions,")
+    ((equal id "quality") "[PASS] bench_protocol quality gates: LLM,")
+    ((equal id "cohorts") "[PASS] bench_protocol stats, JCS,")
+    ((equal id "screens") "[PASS] bench_protocol paging, memory,")
+    (t (error "unknown bench_protocol worker")))))
+
+;; Freeze all expectations before any worker executes.
+(def- worker-plan ((ids (list str))) -> (list (vec any)) (!fs-ro !exec)
+  (if (null ids) nil (cons (vec (car ids) (worker-markers (car ids))) (worker-plan (cdr ids)))))
+
+;; Count only complete verdict lines, keeping their order for comparison to the parent plan.
+(def- verdict-lines ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((ln (s/trim (car lines))))
+      (if (or (s/starts-with ln "[PASS]") (s/starts-with ln "[SKIP]"))
+        (cons ln (verdict-lines (cdr lines))) (verdict-lines (cdr lines))))))
+
+;; The number of unavailable checks is derived from the parent plan, not the worker tally.
+(def- planned-skips ((markers (list str))) -> i64
+  (if (null markers) 0
+    (fx+ (if (s/starts-with (car markers) "[SKIP]") 1 0) (planned-skips (cdr markers)))))
+
+;; Exact cardinality and ordered prefixes prevent missing, extra, duplicate or substituted verdicts.
+(def- verdicts-match-p ((lines (list str)) (markers (list str))) -> bool
+  (cond
+    ((null markers) (null lines))
+    ((null lines) nil)
+    (t (and (s/starts-with (car lines) (car markers))
+            (verdicts-match-p (cdr lines) (cdr markers))))))
+
+;; Replay output unchanged, but trust only one terminated final tally and the independently planned verdicts.
+(def- report-job ((r (vec any)) (id str) (markers (list str))) -> i64 !io
+  (let* ((raw (at r 2)) (err (at r 3))
+         (lines (reverse (s/split-lines raw)))
+         (last (if (null lines) "" (car lines)))
+         (parts (s/split-ws last))
+         (form (and (fx= (len parts) 8) (equal (nth 0 parts) "job")
+                    (equal (nth 1 parts) "tally") (equal (nth 2 parts) id)
+                    (equal (nth 4 parts) "checks") (equal (nth 6 parts) "skips")))
+         (tally (if form (s/parse-uint (nth 3 parts)) nil))
+         (checks (if form (s/parse-uint (nth 5 parts)) nil))
+         (skips (if form (s/parse-uint (nth 7 parts)) nil))
+         (want-skips (planned-skips markers))
+         (tail (cat last "\n"))
+         (ended (and form (s/ends-with raw tail)))
+         (body (if ended (sub raw 0 (fx- (len raw) (len tail))) raw))
+         (verdicts (verdict-lines (s/split-lines body)))
+         (complete (and ended (equal (at r 0) id) (fx= (at r 1) 0)
+                        (not (null tally)) (not (null checks)) (not (null skips))
+                        (equal tally 0) (equal checks (len markers))
+                        (equal skips want-skips) (fx= (planned-skips verdicts) want-skips)
+                        (verdicts-match-p verdicts markers)
+                        (null (verdict-lines (s/split-lines err)))
+                        (not (s/contains body "job tally")) (not (s/contains err "job tally"))
+                        (not (s/contains raw "[FAIL]")) (not (s/contains err "[FAIL]")))))
+    (write-stdout (if complete body raw))
+    (if (equal err "") nil (print-err (if (s/ends-with err "\n") (sub err 0 (fx- (len err) 1)) err)))
+    (if complete 0
+      (progn (print-err (cat "[FAIL] bench_protocol job " id ": missing or invalid completion tally/verdicts")) 1))))
+
+;; Execute one original fixture group and append a private, ID-bound completion record.
+(def- bp-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((id (nth 0 args)) (scratch (nth 1 args)) (gen-bin (nth 2 args))
+         (markers (worker-markers id))
+         (fails (cond
+           ((equal id "disk") (disk/check-on-disk-e2e gen-bin scratch))
+           ((equal id "history") (hist/check-git-history-bp09 gen-bin (input-of "gen-charts") (inputs-of "pure-mods") scratch))
+           ((equal id "pairing") (fpair/run-pairing-and-svg-fixtures gen-bin scratch))
+           ((equal id "quality") (fqual/run-quality-fixtures gen-bin scratch (input-of "corpus")))
+           ((equal id "cohorts") (fcoh/run-cohort-and-exec-fixtures gen-bin scratch))
+           ((equal id "screens") (fscr/run-screens-and-manifest-fixtures gen-bin scratch))
+           (t (error "unknown bench_protocol worker")))))
+    (print (cat "job tally " id " " (str fails) " checks " (str (len markers))
+                " skips " (str (planned-skips markers))))
+    (if (fx= fails 0) 0 1)))
+
+;; Each fixture group owns its build output and TMPDIR, sharing only the read-only generator.
+(def- bp-specs ((ids (list str)) (dir str) (gen-bin str)) -> (list (vec any)) (!io !fs !exec)
+  (if (null ids) nil
+    (let* ((id (car ids)) (scratch (sh/path-join dir id)) (_ (sh/mkdir-p scratch)))
+      (cons (vec id (list (car (sys-argv)) "--bp-worker" id scratch gen-bin)
+                      (list (cons "TMPDIR" scratch)) nil 900)
+            (bp-specs (cdr ids) dir gen-bin)))))
+
+;; Require exactly one result for each submitted ID, with no additions or omissions.
+(def- bp-tally ((results (list (vec any))) (plan (list (vec any)))) -> i64 !io
+  (cond
+    ((null plan) (if (null results) 0 (progn (print-err "[FAIL] bench_protocol: extra worker result") 1)))
+    ((null results) (print-err "[FAIL] bench_protocol: missing worker result") 1)
+    (t (fx+ (report-job (car results) (at (car plan) 0) (at (car plan) 1))
+            (bp-tally (cdr results) (cdr plan))))))
+
+;; Clean only suite-owned directories on both normal completion and exceptional failure.
+(def- run-workers ((jobs i64) (scratch str) (gen-bin str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir-in scratch "bpjobs."
+    (lambda ((dir str))
+      (let* ((plan (worker-plan (worker-ids)))
+             (results (sh/run-parallel jobs (bp-specs (worker-ids) dir gen-bin))))
+        (bp-tally results plan)))))
+
+;; Parse CLI args: [--fast|--full] [--jobs N] [--from-gen-charts] SCRATCH_DIR -> #(ok from-gc scratch).
 (def- parse-args ((args (list str)) (from-gc bool) (scratch (? str))) -> (vec any)
   (cond
     ((null args) (vec (not (null scratch)) from-gc scratch))
     ((or (equal (car args) "--fast") (equal (car args) "--full")) (parse-args (cdr args) from-gc scratch))
     ((equal (car args) "--from-gen-charts") (parse-args (cdr args) t scratch))
+    ((equal (car args) "--jobs")
+     (if (pairp (cdr args)) (parse-args (cddr args) from-gc scratch) (vec nil from-gc scratch)))
     ((s/starts-with (car args) "-") (vec nil from-gc scratch))
     (t (parse-args (cdr args) from-gc (car args)))))
 
 ;; Main suite entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((p (parse-args (cdr (sys-argv)) nil nil)))
+(def- run-cli ((args (list str)) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((p (parse-args args nil nil)))
     (if (not (at p 0))
-      (progn (print-err "usage: test_bench_protocol.aln [--fast|--full] [--from-gen-charts] SCRATCH_DIR") 2)
+      (progn (print-err "usage: test_bench_protocol.aln [--fast|--full] [--jobs N] [--from-gen-charts] SCRATCH_DIR") 2)
       (let* ((from-gc (at p 1))
              (scratch (at p 2))
              (_ (sh/mkdir-p scratch))
@@ -86,7 +219,7 @@
              (corpus-p (input-of "corpus"))
              (models-p (input-of "models"))
              (pmods (inputs-of "pure-mods"))
-             (f-pure (if from-gc 0 (check-pure-mods pmods scratch)))
+             (f-pure (if from-gc 0 (check-pure-mods pmods scratch jobs)))
              (mdec (sj/decode (read-file models-p)))
              (f-mod (fb/check-true "models-v13-pin-schema"
                                    (and (eq (car mdec) 'ok) (mapp (cdr mdec))
@@ -103,12 +236,16 @@
                         (:expr f-pure)
                         (:expr f-mod)
                         (:ok "gen-charts-repo-check" repo-r)
-                        (:expr (disk/check-on-disk-e2e gen-bin scratch))
-                        (:expr (hist/check-git-history-bp09 gen-bin gen-src pmods scratch))
-                        (:expr (fpair/run-pairing-and-svg-fixtures gen-bin scratch))
-                        (:expr (fqual/run-quality-fixtures gen-bin scratch corpus-p))
-                        (:expr (fcoh/run-cohort-and-exec-fixtures gen-bin scratch))
-                        (:expr (fscr/run-screens-and-manifest-fixtures gen-bin scratch)))))
+                        (:expr (run-workers jobs scratch gen-bin)))))
             (if (fx= tot 0)
               (progn (print "[PASS] bench_protocol: ampk-bench-v13 protocol, 7 pure modules, on-disk e2e + BP-30/33/36/37 + 14 attacks, 21 git-history tests, & 195 Section 4 fixtures") 0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))
+
+;; Refuse invalid limits before touching caller scratch, including later duplicate --jobs flags.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--bp-worker")) (bp-worker (cdr args))
+      (let ((jobs (job-limit-loop args nil)))
+        (if (null jobs)
+          (progn (print-err "usage: test_bench_protocol.aln [--fast|--full] [--jobs N] [--from-gen-charts] SCRATCH_DIR") 2)
+          (run-cli args (or jobs 4)))))))
