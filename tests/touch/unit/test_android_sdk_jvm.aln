@@ -1,0 +1,45 @@
+#!/usr/bin/env alien-run
+;;; Run the live SDK probes using the host JNI build inputs, or generate them in private scratch with --build.
+;;; Usage: alien-run --no-cache --lib-dir lib --lib-dir tests/touch tests/touch/unit/test_android_sdk_jvm.aln {JNI_BUILD_DIR|--build} [--mutants]
+
+(import sh :as sh)
+(import str :as s)
+(import android_sdk.jvm :as sdk)
+(import android_sdk.jni_build :as jni)
+
+;; Resolve tools on PATH (including symlinks into the JDK) or return nil.
+(def- tool ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((path (sh/which name)))
+    (if (null path) nil
+      (let ((r (sh/exec-cmd (list "realpath" path) "")))
+        (if (= (at r 0) 0) (s/trim (at r 1)) nil)))))
+
+;; Prefer a complete JAVA_HOME when set, so javac, JNI headers and java match.
+(def- jdk-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((home (sh/getenv "JAVA_HOME")))
+    (if (and home (sh/safe-exe-p (cat home "/bin/" name))) (cat home "/bin/" name) (tool name))))
+
+;; Build only when requested, so a missing supplied input is still a failure.
+(def- run-sdk ((wd str) (input str) (javac str) (java str) (cc str) (replay bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (str (sh/cwd))) (build (equal input "--build"))
+         (dir (sh/path-join (if build wd root) (if build "inputs" input))))
+    (if (and build (< (jni/build-inputs root dir) 0)) -1
+      (sdk/run-jvm-suite root wd dir javac java cc replay))))
+
+;; Missing tools are skips, but an incomplete build input or a failing test is not.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (replay (equal (cdr args) (list "--mutants")))
+         (javac (jdk-tool "javac")) (java (jdk-tool "java")) (cc (or (sh/which "clang") (sh/which "gcc"))))
+    (cond
+      ((not (or (and (= (len args) 1) (not (equal (car args) "--mutants"))) replay))
+       (print-err "[FAIL] Android SDK JVM: expected JNI_BUILD_DIR or --build, followed by optional --mutants") 1)
+      ((or (null javac) (null java) (null cc) (null (jni/binutils "nm")) (null (jni/binutils "objcopy")) (null (jni/binutils "objdump")))
+       (print "[SKIP] Android SDK JVM: javac/java, clang/gcc, nm, objcopy or objdump not found") 0)
+      ((not (sh/file-p (cat (sh/dirname (sh/dirname javac)) "/include/jni.h")))
+       (print "[SKIP] Android SDK JVM: jni.h not found") 0)
+      (t
+       (let ((rc (sh/with-temp-dir "android-sdk-jvm" (lambda ((wd str)) -> i64
+                   (run-sdk wd (car args) javac java cc replay)))))
+         (cond ((< rc 0) 1)
+               ((= rc 0) (print "[PASS] test_android_sdk_jvm") 0)
+               (t (print "[PASS-WITH-SKIPS] test_android_sdk_jvm") 0)))))))

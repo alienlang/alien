@@ -1,0 +1,1128 @@
+#!/usr/bin/env alien-run
+;;; Compile the shipped Android SDK leaves with Typed Alien-S cases and audit the four target objects.
+;;; Run from the repo root. --full adds Memcheck and exhaustive binary32 rounding.
+;;; Groups start with zeroed 128-word buffers a, b, c and a text buffer txt aliased as words by raw.
+;;; none and none8 are null; i, n and v are scratch locals. Fixture statements extend plain Alien-S:
+;;; - (sdk leaf arg...) calls am_sdk_s_<leaf>.
+;;; - (is want expr) checks a value. (put p at word...) stores words, and (mem p at word...) checks them.
+;;; - (txt "bytes") stores bytes at txt and their number in n.
+;;; - (for (name...) (row...) statement...) substitutes each row into the statements.
+;;; - (checks leaf (want arg...) ...) gives return-only vectors for the same leaf.
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as digest)
+(import android_sdk.object_audit :as audit)
+(import android_sdk.native_faults :as faults)
+(import android_sdk.state_streams :as streams)
+(import android_sdk.motion_streams :as motion)
+(import android_sdk.stats_stream :as stats)
+(import android_sdk.transform_cases :as xform)
+(import android_sdk.layout_cases :as layout)
+(import android_sdk.native_style_cases :as style)
+(import android_sdk.viewport_cases :as viewport)
+
+;; Text admission, the measure cache, colors, sizes and scalar text properties.
+(def- text-cases () -> any
+  '(;; All 65,536 code units: 95 ASCII, 431 Latin and 24 punctuation units pass. Their sum pins which ones.
+    (while (< i 65536)
+      (put raw 0 i)
+      (if (= (sdk is_simple_ltr txt 1) 1) (progn (set! n (+ n 1)) (set! v (+ v i))))
+      (set! i (+ i 1)))
+    (is 550 n) (is 366816 v) (put raw 0 0x20280061)
+    (for (want p count) ((1 txt 1) (0 txt 2) (0 txt -1) (0 txt 2147483648) (1 none8 0) (0 none8 1))
+      (is want (sdk is_simple_ltr p count)))
+    (checks tcache_hash (20462255 1 449 6400 2 12345) (-1045491 -1 -2 -3 -4 -5))
+    ;; Four ways fill in turn, the fifth put evicts the first, and a clear empties the bucket.
+    (for (op size way)
+      ((0 449 0) (1 449 0) (0 449 1) (1 450 1) (1 451 2) (1 449 3) (0 449 9) (1 452 0) (0 449 8) (0 452 1) (3 449 -1))
+      (is way (sdk tcache_op a 13 op 77 -1 size 6400 2)))
+    (mem a 0 (bit-or 77 (shl -1 32)) (bit-or 452 (shl 6400 32)) (bit-or 2 (shl 1 32)))
+    (for (h f w m) ((78 -1 6400 2) (77 1 6400 2) (77 -1 6401 2) (77 -1 6400 3)) (is 0 (sdk tcache_op a 13 0 h f 452 w m)))
+    (is 0 (sdk tcache_op a 13 2 0 0 0 0 0)) (mem a 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+    (checks tcache_op (-1 a 12 0 0 0 0 0 0) (-1 none 13 0 0 0 0 0 0))
+    (for (want op x y)
+      ((-15654349 0 0x112233FF 0) (8453888 0 0x80FF0000 0) (25165824 2 0 0) (8388608 2 16777216 0) (16777216 2 134217728 0)
+       (25165824 2 1073741824 0) (1024 3 0 0) (256 3 1 0) (256 3 256 0) (512 3 257 0) (2048 3 2047 0) (2048 3 5000 0)
+       (-536870912 4 -536870913 0) (536870911 4 536870912 0) (-7 4 -7 0) (0 5 -1 0) (5 5 10 5) (10 5 10 0)
+       (536870911 5 536870912 0) (16 6 15 0) (32 6 32 0) (128 6 129 0) (0 7 599 0) (1 7 600 0) (2147483647 8 0 0) (3 8 3 0)
+       (8388627 9 0 0) (17 9 1 0) (8388629 9 2 0) (1 10 1 0) (1 10 5 0) (1 10 6 0) (1 10 7 0) (1 10 9 0) (1 10 21 0) (0 10 8 0)
+       (0 10 99 0) (2 10 100 0) (2 10 104 0) (0 10 105 0) (2 10 106 0) (2 10 107 0) (0 10 108 0) (0 11 1 0))
+      (is want (sdk color_math_op op x y)))
+    ;; Darkness matches the double arithmetic of Java for all 2^24 colors.
+    (set! i 0)
+    (while (< i 16777216)
+      (if (!= (sdk color_math_op 1 i 0) (call-leaf ref_dark i)) (is -1 i))
+      (set! i (+ i 1)))
+    ;; Bit 40 of a plan marks it valid. Bits 32 to 39 are the action and the low word is its payload.
+    (for (prop val input act payload)
+      ((2 0x112233FF 0 12 0xFF112233) (4 599 0 13 0) (4 600 0 13 1) (14 0 0 14 2147483647) (14 2 0 14 2) (15 0 0 15 8388627)
+       (15 1 0 15 17) (15 2 0 15 8388629) (30 1 131072 16 33) (30 2 0 16 2) (30 4 0 16 129) (30 0 131072 16 131073) (30 3 5 16 1)
+       (31 1 0 17 6) (31 2 0 17 5) (31 3 0 17 3) (31 4 0 17 4) (31 5 0 17 0))
+      (is (bit-or (shl (+ 256 act) 32) payload) (sdk text_prop_plan prop val input))
+      (is (bit-or (shl (+ 256 act) 32) payload) (sdk scalar_plan 9 prop val input)))
+    (for (prop) ((0) (1) (3) (16) (29) (32)) (is 0 (sdk text_prop_plan prop 1 0)))))
+
+;; Material 3 chrome: role names, ownership flags, role changes, and the state that a role writes.
+(def- chrome-cases () -> any
+  '((for (id name)
+      ((1 "chrome:root") (2 "chrome:nav") (3 "chrome:tabbar") (4 "chrome:tab_active") (5 "chrome:chip") (6 "chrome:chip_active")
+       (7 "chrome:action_btn") (8 "chrome:fab") (9 "chrome:card") (10 "chrome:glass_pill") (11 "chrome:heart_burst")
+       (0 "chrome:bogus") (0 "chrome:nax") (0 "chromE:nav") (0 "chrome-nav") (0 "chrome:tab_activE") (0 "chrome:navs") (0 "nav"))
+      (txt name)
+      (is id (sdk chrome_role_id txt n)))
+    (is 0 (sdk chrome_role_id none8 10))
+    (txt "chrome:abcdefghij")
+    (for (want len lo hi)
+      ((1 17 0x6867666564636261 0x6A69) (0 17 0x6867666564636261 0x6B69) (1 16 0x6867666564636261 0x6A69) (1 7 0 0) (0 6 0 0)
+       (0 24 0 0))
+      (is want (sdk match_suffix txt len len lo hi)))
+    (checks match_suffix (0 txt 17 16 0x6867666564636261 0x6A69) (0 none8 10 10 7758190 0))
+    ;; Flags: 1 background, 2 radius, 4 border, 8 elevation, 16 tinted, 32 rounded clip, 64 tap feedback.
+    (for (role flags) ((-1 0) (0 0) (1 0) (2 9) (3 9) (4 83) (5 71) (6 87) (7 81) (8 75) (9 47) (10 45) (11 8) (12 0))
+      (is flags (sdk chrome_flags role)))
+    (for (want old new other)
+      ((8 0 0 0) (84 0 4 0) (72 0 5 1) (43 4 0 0) (59 4 0 1) (84 4 4 0) (123 4 5 1) (119 4 6 0) (106 2 3 0) (72 5 5 1))
+      (is want (sdk chrome_transition old new other)))
+    (for (want mode role)
+      ((257 0 4) (257 0 6) (257 0 7) (256 0 5) (256 0 4294967300) (258 1 0) (256 2 4) (258 2 5) (0 3 4) (0 -1 4) (0 4294967297 4))
+      (is want (sdk chrome_walk mode role)) (is want (sdk scalar_plan 10 mode role 0)))
+    (is 0 (sdk node_reset a 36 5)) (mem a 0 5 4096 0 0 0 0 0 0 0 0 0 0xBF800000 0 0 0xBF800000 -1 0 0 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+    (checks node_reset (-1 a 35 5) (-1 none 36 5))
+    ;; Words 1, 3, 5, 7 and 9 are flags, background, border color, border width and radius. b is elevation, tint and dark.
+    (for (role dark act flags bg edge width rad elev tint tint-dark)
+      ((1 1 0 4096 0 0 0 0 0 0 0) (2 0 9 4097 -67585 0 0 0 0 0 0) (2 1 9 4097 -15461864 0 0 0 0 0 0)
+       (3 0 9 4097 -791049 0 0 0 12 0 0) (3 1 9 4097 -14606554 0 0 0 12 0 0) (4 0 5 4105 -1515784 0 0 16 0 -14870229 0)
+       (4 1 5 4105 -11910056 0 0 16 0 -1515784 1) (5 0 1 4111 -67585 -8817538 3 8 0 0 0) (5 1 1 4111 -15461864 -7106663 3 8 0 0 0)
+       (6 0 5 4105 -1515784 0 0 8 0 -14870229 0) (6 1 5 4105 -11910056 0 0 8 0 -1515784 1)
+       (7 0 5 4097 -1515784 0 0 0 0 -14870229 0) (7 1 5 4097 -13423295 0 0 0 0 -1515784 1) (8 0 9 4105 -1384961 0 0 16 24 0 0)
+       (8 1 9 4105 -11585653 0 0 16 24 0 0) (9 0 9 4111 -527622 -3488560 2 16 6 0 0) (9 1 9 4111 -14606554 -11975345 2 16 6 0 0)
+       (10 0 9 4103 -652403936 1090519039 2 0 16 0 0) (10 1 9 4103 -652403936 1090519039 2 0 16 0 0) (11 0 8 4096 0 0 0 0 32 0 0)
+       (12 0 0 4096 0 0 0 0 0 0 0))
+      (sdk node_reset a 36 5) (put b 0 9 9 9) (is act (sdk chrome_apply a 36 role dark 8 16 3 2 b))
+      (mem a 1 flags role bg 0 edge 0 width 0 rad 0) (mem b 0 elev tint tint-dark))
+    ;; The root follows the luminance of its own background. A selected chip drops the outline.
+    (for (own bg dark) ((-16777216 -15461864 1) (-1 -67585 0))
+      (put a 1 4097 0 own) (is 3 (sdk chrome_apply a 36 1 0 8 16 3 2 b)) (mem a 1 4097 1 bg) (mem b 0 0 0 dark))
+    (put a 1 4111 0 1 1 1 1 9 1) (is 5 (sdk chrome_apply a 36 6 0 8 16 3 2 b)) (mem a 1 4107 6 -1515784 1 1 1 0 1 8)
+    ;; Role -1 restores the app values (words 4, 6, 8 and 10). Its dark argument is the old role.
+    (for (from to old act) ((4351 4351 9 16) (4111 4096 5 0) (4175 4164 8 16) (4256 4266 4 0) (4112 4113 0 0))
+      (put a 1 from 9 1 2 3 4 5 6 7 8) (is act (sdk chrome_apply a 36 -1 old 0 0 0 0 b)) (mem a 1 to 9 2 2 4 4 6 6 8 8))
+    ;; Sizes from the density: 8 and 16 dp radii as float bits, and 1 and 0.75 dp borders of at least one pixel.
+    (for (role density width rad)
+      ((5 0x40000000 2 0x41800000) (9 0x40000000 2 0x42000000) (5 0x40400000 3 0x41C00000) (9 0x40400000 2 0x42400000)
+       (9 0x3F000000 1 0x41000000))
+      (sdk node_reset a 36 5) (is (sdk chrome_apply c 36 role 0 0 0 0 0 b) (sdk chrome_apply_d a 36 role 0 density b)) (mem a 7 width 0 rad))
+    (for (p len q) ((none 36 b) (a 35 b) (a 36 none))
+      (is 0 (sdk chrome_apply p len 2 0 8 16 3 2 q)) (is 0 (sdk chrome_apply_d p len 2 0 0x40000000 q)))
+    ;; Every tint plan against the branches of the Java it replaced.
+    (set! i -4)
+    (while (< i 8200)
+      (if (!= (sdk m3_tint_plan i) (call-leaf ref_tint i)) (is -1 i))
+      (set! i (+ i 1)))
+    (checks m3_tint_plan (0 (+ 4 (shl 1 32))) (0 -9223372036854775808) (0 9223372036854775807) (0 -8188))))
+
+;; Node properties, and the background and clip plans that read them.
+(def- prop-cases () -> any
+  '(;; Each write runs twice on a fresh node: act is the first plan and again the second, where equal values change nothing.
+    (for (role from prop val extra act again flags out0 out1 at word)
+      ((0 4096 1 0x112233FF 0 1 0 4113 -15654349 0 3 -15654349) (1 4096 1 0x112233FF 0 3 2 4113 -15654349 1 3 -15654349)
+       (1 4096 1 -1 0 3 2 4113 -1 0 4 -1) (2 4096 1 0x112233FF 0 0 0 4112 -15654349 0 4 -15654349)
+       (2 4096 1 -1 0 0 0 4112 -1 0 3 0) (0 4096 5 0 77 1 0 4232 0 0 9 77) (4 4096 5 0 77 0 0 4224 0 0 10 77)
+       (4 4096 5 0 77 0 0 4224 0 0 9 0) (0 4096 6 0 3 1 0 4164 0 0 7 3) (5 4096 6 0 3 0 0 4160 0 0 8 3)
+       (5 4096 6 0 3 0 0 4160 0 0 7 0) (0 4096 7 0x112233FF 0 1 0 4130 0 0 5 -15654349)
+       (5 4096 7 0x112233FF 0 0 0 4128 0 0 6 -15654349) (5 4096 7 -1 0 0 0 4128 0 0 5 0) (0 4096 9 5 0 16 16 4352 0 0 17 5)
+       (0 4096 11 0 0 8 8 0 0 0 0 5) (0 0 11 1 0 8 8 4096 0 0 0 5) (0 4096 18 1 0 0 0 36864 1 0 29 1)
+       (0 4096 18 2 0 0 0 36864 2 0 29 2) (0 4096 18 3 0 0 0 36864 0 0 29 3) (0 4096 19 6 0 0 0 4096 0 0 30 6)
+       (0 4096 20 1 0 64 64 135168 0 0 0 5) (0 135168 20 0 0 64 64 4096 0 0 0 5) (0 4096 21 7 0 0 0 6144 0 0 28 7)
+       (0 4096 22 9 0 8 8 4096 0 0 31 9) (0 4096 23 9 0 4 4 4096 0 0 18 9) (0 4096 24 9 0 4 4 4096 0 0 19 9)
+       (0 4096 25 9 0 4 4 4096 0 0 20 9) (0 4096 26 9 0 4 4 4096 0 0 21 9) (0 4096 27 9 0 0 0 4096 0 0 22 9)
+       (0 4096 28 9 0 0 0 4096 0 0 23 9) (0 4096 29 9 0 0 0 4096 0 0 27 9) (0 4096 30 4 0 0 0 4096 129 0 0 5)
+       (0 4096 31 1 0 0 0 4096 6 0 0 5) (0 4096 2 1 0 0 0 4096 0 0 0 5) (0 4113 -1 0 0 1 1 4096 0 0 0 5)
+       (2 4113 -1 0 0 0 0 4097 0 0 0 5) (0 4232 -5 0 0 1 1 4096 0 0 0 5) (4 4232 -5 0 0 0 0 4104 0 0 0 5)
+       (0 4164 -6 0 0 1 1 4096 0 0 0 5) (5 4164 -6 0 0 0 0 4100 0 0 0 5) (0 4130 -7 0 0 1 1 4096 0 0 0 5)
+       (5 4130 -7 0 0 0 0 4098 0 0 0 5) (0 4352 -9 0 0 48 48 4096 0 1 17 0) (2 4352 -9 0 0 48 48 4096 0 0 17 0)
+       (0 6144 -21 0 0 0 0 4096 0 0 28 0) (0 4096 -2 0 0 0 0 4096 0 0 0 5))
+      (sdk node_reset a 36 5) (put a 1 from role) (put a 17 1) (put a 28 1) (is act (sdk prop_int_raw a 36 prop val extra b))
+      (mem a 1 flags role) (mem a at word) (mem b 0 out0 out1) (is again (sdk prop_int_op a 36 prop val extra b)))
+    ;; Another value is a new plan.
+    (for (prop) ((1) (5) (6) (7))
+      (sdk node_reset a 36 5)
+      (for (val again) ((3 1) (4 1) (4 0)) (is again (sdk prop_int_raw a 36 prop val val b))))
+    ;; With a tag in the high word, extra is the density: 8 dp is 16 px at density 2. Bit 8 marks a valid plan.
+    (for (prop val act at word)
+      ((1 -1 257 3 -1) (5 128 257 9 0x41800000) (6 16 257 7 2) (7 -1 257 5 -1) (9 5 272 17 5) (18 1 384 29 1) (20 1 320 0 5)
+       (29 5 256 27 5) (2 1 0 0 5) (8 1 0 0 5) (17 1 0 0 5) (30 1 0 0 5) (-1 0 0 0 5))
+      (sdk node_reset a 36 5) (is act (sdk prop_int_op a 36 prop val (bit-or (shl 1 32) 0x40000000) b)) (mem a at word))
+    (for (p len q) ((none 36 b) (a 35 b) (a 36 none))
+      (is 0 (sdk prop_int_raw p len 9 5 0 q)) (is 0 (sdk prop_int_op p len 9 5 (shl 1 32) q)) (is 0 (sdk bg_clip_plan p len 1 10 q)))
+    ;; Background plans: 0 keep, 1 clear, 2 solid color, 3 shape. Bit 7 of the new dirty flags is the background.
+    (for (flags bg edge width rad dirty in act nd out1 out2 out3 out4 mode color)
+      ((4096 0 0 0 0 1 0 0 1 9 9 9 9 0 0) (69632 0 0 0 0 129 2 1 1 9 9 9 9 0 0) (4096 0 0 0 0 1 10 1 129 9 9 9 9 0 0)
+       (4097 -1 0 0 0 1 0 2 129 -1 9 9 9 1 -1) (4097 -1 0 5 0x80000000 1 0 2 129 -1 9 9 9 1 -1)
+       (4111 5 6 2 0x41000000 1 0 3 129 5 0x41000000 2 6 2 5) (4111 5 6 2 0x41000000 1 2 3 1 5 0x41000000 2 6 2 5)
+       (4100 5 6 2 0 1 0 3 129 0 0 2 -16777216 2 0) (4104 5 6 2 0x41000000 1 0 3 129 0 0x41000000 0 0 2 0)
+       (4104 5 6 2 0x41000000 1 32 0 1 9 9 9 9 0 0) (4100 5 6 -2 0 1 0 0 1 9 9 9 9 0 0))
+      (sdk node_reset a 36 5) (put a 1 flags 0 bg 0 edge 0 width 0 rad) (put b 0 9 9 9 9 9) (is act (sdk bg_clip_plan a 36 dirty in b))
+      (mem b 0 nd out1 out2 out3 out4) (mem a 1 (bit-and flags (bit-not 65536))) (mem a 12 mode color)
+      ;; The same plan again is a no-op while the drawable is still there.
+      (is 0 (sdk bg_clip_plan a 36 dirty (if (= mode 0) (bit-and in 32) (bit-or in 2)) b)))
+    ;; A solid background is set again for another color, and after a shape of the same color.
+    (sdk node_reset a 36 5)
+    (for (color mode act) ((5 1 2) (6 1 2) (6 2 2) (6 1 0))
+      (put a 1 4097 0 color)
+      (if (= mode 2) (progn (put a 12 2 6 7 7 7)))
+      (is act (sdk bg_clip_plan a 36 0 0 b)) (mem a 12 1 color 0 0 0))
+    (put a 1 4111 0 5 0 6 0 2 0 0x41000000) (sdk bg_clip_plan a 36 0 0 b) (is 3 (sdk bg_clip_plan a 36 0 0 b))
+    (for (at was) ((3 5) (5 6) (7 2) (9 0x41000000))
+      (put a at 0x41800000) (is 3 (sdk bg_clip_plan a 36 0 2 b)) (put a at was) (is 3 (sdk bg_clip_plan a 36 0 2 b)))
+    (put a 1 4096) (is 1 (sdk bg_clip_plan a 36 128 0 b)) (mem a 12 0 0 0xBF800000 -1 0)
+    ;; Clip plans: 1 round, 2 rectangle, 3 remove, 4 remove a group clip. Bit 8 is the clip and bit 9 its property.
+    (for (role flags rad was dirty in act nd now)
+      ((0 4104 0x41000000 0xBF800000 1 5 1 257 0x41000000) (0 4104 0x41000000 0x41000000 1 5 0 1 0x41000000)
+       (9 4104 0x41000000 0 1 1 1 257 0x41000000) (0 4104 0x41000000 0xBF800000 512 1 1 768 0x41000000)
+       (0 4104 0x41000000 0xBF800000 1 1 0 1 0) (5 4104 0x41000000 0xBF800000 1 1 0 1 0) (0 4096 0x41000000 0x41000000 257 5 3 1 0)
+       (0 4096 0 0xBF800000 257 17 3 1 0) (0 4096 0 0xBF800000 512 1 2 768 0) (0 4096 0 0 512 1 0 512 0)
+       (0 4096 0 0 512 33 2 768 0) (0 4096 0 0 256 33 4 256 0) (0 4096 0 0 1 33 0 1 0) (0 4104 0x41000000 0x41000000 512 33 0 512 0x41000000))
+      (put a 1 flags role) (put a 9 rad 0 was) (is act (sdk bg_clip_plan a 36 dirty in b)) (mem b 0 nd) (mem a 11 now))))
+
+;; Float arithmetic on raw bits, checked against the hardware, then easing and transforms.
+(def- float-cases () -> any
+  '((for (want bits)
+      ((1 0x3F800000) (1 1) (1 0x7F800000) (0 0x7F800001) (0 0x7FC00000) (0 0x80000000) (0 0xBF800000) (0 0) (1 0x5A3F800000))
+      (is want (sdk f32_pos bits)))
+    (for (want x y)
+      ((1 0 0x80000000) (0 0x7FC00000 0x7FC00000) (1 0x3F800000 0x3F800000) (0 0x3F800000 0xBF800000) (0 0 1)
+       (1 0x7F800000 0x7F800000))
+      (is want (sdk f32_eq x y)))
+    ;; The fast run crosses every sign and exponent; the full run checks every binary32 encoding.
+    (while (< i 4294967296)
+      (if (!= (sdk f32_round i) (call-leaf ref_round i)) (is -1 i))
+      (set! i (+ i (call-leaf round_stride))))
+    (for (want bits)
+      ((1 0x3F000000) (0 0xBF000000) (0 0x3EFFFFFF) (3 0x40200000) (-2 0xC0200000) (8388609 0x4B000001) (2147483647 0x4F000000)
+       (-2147483648 0xCF000000) (0 0x7FC00000) (2147483647 0x7F800000) (-2147483648 0xFF800000) (16777216 0x4B800000) (-16777216 0xCB800000))
+      (is want (sdk f32_round bits)))
+    (for (want bits)
+      ((1 0x3FE0000000000000) (0 0xBFE0000000000000) (0 0x3FDFFFFFFFFFFFFF) (3 0x4004000000000000) (-2 0xC004000000000000)
+       (4503599627370497 0x4330000000000001) (9007199254740992 0x4340000000000000) (-9007199254740992 0xC340000000000000)
+       (0 0x7FF8000000000000) (9223372036854775807 0x7FF0000000000000) (-9223372036854775808 0xFFF0000000000000)
+       (9223372036854775807 0x43E0000000000000) (0 1))
+      (is want (sdk f64_round bits)))
+    ;; Products and complements in [0, 1], down to subnormal results.
+    (set! i 0)
+    (while (< i 1065353216)
+      (set! v (- 1065353216 (urem (* i 7919) 1065353216))) (is (f32->bits (f32* (bits->f32 i) (bits->f32 v))) (sdk f32_mul i v))
+      (is (f32->bits (f32- 1.0 (bits->f32 i))) (sdk f32_one_minus i)) (set! i (+ i 1021)))
+    (is 0x00800000 (sdk f32_mul 0x007FFFFF 0x3F800001))
+    (for (want bits)
+      ((0x3F800000 0) (0x3F800000 0x80000000) (0x3F800000 0xBF000000) (0 0x3F800000) (0 0x40000000) (0x3F7FFFEF 0x358637BD))
+      (is want (sdk f32_one_minus bits)))
+    (for (want x y)
+      ((9007199254740992 18014398509481984 9007199254740992) (-9007199254740992 -18014398509481984 9007199254740992)
+       (1 -1 -9007199254740992) (0 1 9007199254740991) (-1 -1 9007199254740992) (81064793292668928 36028797018963968 40532396646334464))
+      (is want (sdk mul_q54 x y)))
+    ;; Ease in-out and decelerate are exact. The two springs are within one unit in the last place.
+    (set! i 0)
+    (while (<= i 65536)
+      (set! v (f32->bits (f32* (i64->f32 i) 0.0000152587890625))) (is (call-leaf ref_ease 1 v) (sdk anim_ease_f32 1 v))
+      (is (call-leaf ref_ease 10 v) (sdk anim_ease_f32 10 v)) (set! i (+ i 1)))
+    ;; Off the power-of-two grid, products hit round-half-even with full mantissas.
+    (set! i 1)
+    (while (< i 65537)
+      (set! v (f32->bits (f32/ (i64->f32 i) 65537.0)))
+      (is (call-leaf ref_ease 1 v) (sdk anim_ease_f32 1 v)) (set! i (+ i 2)))
+    (for (curve u want)
+      ((2 0x3D000000 0x3C8D1919) (2 0x3E000000 0x3E497F2E) (2 0x3E800000 0x3F019805) (2 0x3F000000 0x3F63A071)
+       (2 0x3F400000 0x3F7E41AC) (2 0x3F7FFFFF 0x3F80A33B) (2 0x40000000 0x3F80A33B) (3 0x3D000000 0x3C916191)
+       (3 0x3E000000 0x3E5F1C0B) (3 0x3E800000 0x3F17DB1C) (3 0x3F000000 0x3F8532B5) (3 0x3F400000 0x3F88BA5B) (3 0x3F7FFFFF 0x3F81725D))
+      (if (u> (+ (- (sdk anim_ease_f32 curve u) want) 1) 2) (is want (sdk anim_ease_f32 curve u))))
+    (for (curve u want)
+      ((0 0x40400000 0x40400000) (7 0xC0400000 0xC0400000) (1 0xBF000000 0) (1 0x7FC00000 0x3F800000) (2 0 0) (3 0x80000000 0)
+       (10 0x40000000 0x3F800000))
+      (is want (sdk anim_ease_f32 curve u)))
+    (is 1 (if (and (> (sdk anim_ease_f32 2 0x33000001) 0) (< (sdk anim_ease_f32 3 0x33000001) 0x33800000)) 1 0))
+    ;; Setters are bits 0 to 3 (x, y, rotation, scale) and the new dirty flags start at bit 4.
+    (for (want tx ty rot sc cx cy cr sx sy dirty)
+      ((0 0 0 0 0x3F800000 0 0 0 0x3F800000 0x3F800000 0) (975 1 1 1 1 0 0 0 0x3F800000 0x3F800000 0) (960 1 1 1 1 1 1 1 1 1 0)
+       (15 0 0 0 0x3F800000 1 1 1 1 1 60) (0 0 0 0 0x3F800000 1 1 1 1 1 0)
+       (0 0x80000000 0 0 0x3F800000 0 0 0 0x3F800000 0x3F800000 4) (520 0 0 0 0x40000000 0 0 0 0x40000000 0x3F800000 0)
+       (520 0 0 0 0x40000000 0 0 0 0x3F800000 0x40000000 0) (65 1 0 0 0x3F800000 0 0 0 0x3F800000 0x3F800000 0)
+       (130 0 1 0 0x3F800000 0 0 0 0x3F800000 0x3F800000 0) (260 0 0 1 0x3F800000 0 0 0 0x3F800000 0x3F800000 0)
+       (16 0 0 0 0x3F800000 1 1 1 1 1 1) (3088 0 0 0 0x3F800000 0 0 0 0x3F800000 0x3F800000 201))
+      (is want (sdk xform_apply tx ty rot sc cx cy cr sx sy dirty)))
+    ;; An animation frame: halfway from -5 -4 -3 -2 to -1 0 1 2, over the live values 3 4 5 6 7.
+    (for (dirty want) ((0 4195279) (262143 8388607) (64 4196303))
+      (put a 0 0xC0A00000 0xC0800000 0xC0400000 0xC0000000 0xBF800000 0 0x3F800000 0x40000000
+        0x40400000 0x40800000 0x40A00000 0x40C00000 0x40E00000)
+      (is want (sdk pool_typo_op a 13 18 1 0x3F000000 dirty))
+      (mem a 0 0xC0A00000 0xC0800000 0xC0400000 0xC0000000 0xBF800000 0 0x3F800000 0x40000000
+        0xC0400000 0xC0000000 0xBF800000 0 0x40E00000)
+      (is (- want 7) (sdk anim_frame a 13 1 0x3F000000 dirty)))
+    ;; Every curve moves each value by its easing, and plans the setters like a direct transform.
+    (for (curve u)
+      ((0 0x3F000000) (1 0x3E800000) (1 0x3F800000) (2 0x3E800000) (3 0x3E800000) (3 0x3F400000) (10 0x3E800000) (10 0))
+      (put a 0 0x3F800000 0 0x41000000 0x3F800000 0x40400000 0x40800000 0 0x40000000 0 0 0 0x3F800000 0x3F800000)
+      (set! v (sdk anim_ease_f32 curve u)) (set! n (sdk anim_frame a 13 curve u 0))
+      (mem a 8 (f32->bits (f32+ 1.0 (f32* 2.0 (bits->f32 v)))) (f32->bits (f32* 4.0 (bits->f32 v)))
+        (f32->bits (f32+ 8.0 (f32* -8.0 (bits->f32 v)))) (f32->bits (f32+ 1.0 (bits->f32 v))) 0x3F800000)
+      (is (bit-or 4194304 (sdk xform_apply (ptr-load-i64 a 8) (ptr-load-i64 a 9) (ptr-load-i64 a 10)
+      (ptr-load-i64 a 11) 0 0 0 0x3F800000 0x3F800000 0)) n))
+    ;; A node at rest needs no setter.
+    (for (curve) ((1) (2) (3) (10))
+      (put a 0 0 0 0 0x3F800000 0 0 0 0x3F800000 0 0 0 0x3F800000 0x3F800000) (is 4194304 (sdk anim_frame a 13 curve 0x3E800000 0)))
+    (for (len curve u dirty) ((12 1 0 0) (14 1 0 0) (13 4294967297 0 0) (13 1 4294967295 0) (13 1 0 -1) (13 1 0 262144))
+      (is -1 (sdk anim_frame a len curve u dirty)) (is -1 (sdk pool_typo_op a len 18 curve u dirty)))
+    (is -1 (sdk anim_frame none 13 1 0 0)) (put a 12 4294967296) (is -1 (sdk anim_frame a 13 1 0 0)) (put a 12 -2147483649)
+    (is -1 (sdk anim_frame a 13 1 0 0))))
+
+;; Transform and opacity plans of a node, the view and text pools, and the theme reset.
+(def- view-cases () -> any
+  '(;; Words 18 to 21 are scale, x, y and rotation, 22 and 23 duration and curve, 24 and 25 the frame.
+    (for (init ms rot sc in act)
+      ((0 200 0 256 0 4) (0 200 32 256 1 6) (512 0 32 256 0 5) (512 0 32 256 9 6) (512 200 0 256 4 0) (512 200 32 256 4 1)
+       (512 200 0 128 0 7) (512 200 0 256 2 10) (512 200 0 256 3 10))
+      (sdk node_reset a 36 5) (put a 1 init) (put a 18 sc 0 0 rot ms 3) (is act (sdk xform_op a 36 0 1 2 3 4 in b)))
+    ;; The last plan runs, so equal targets keep it, and a new target or duration restarts it.
+    (mem a 1 1536) (mem a 32 (bit-or 1 (shl 2 32)) (bit-or 3 (shl 4 32)) (bit-or 200 (shl 3 32)))
+    (checks xform_op (0 a 36 0 1 2 3 4 3 b) (10 a 36 0 1 2 3 5 3 b) (10 a 36 0 1 3 3 5 3 b))
+    (put a 1 512) (is 10 (sdk xform_op a 36 0 1 3 3 5 3 b)) (put a 22 201) (is 10 (sdk xform_op a 36 0 1 3 3 5 3 b))
+    ;; Selection after new text: a caret at the end stays there, else both ends clamp.
+    (for (len from to new act lo hi)
+      ((5 5 5 9 1 9 9) (5 2 2 9 0 2 2) (5 -1 2 9 1 9 9) (5 2 -1 9 1 9 9) (5 1 4 3 0 1 3) (5 4 5 3 0 3 3) (5 4 2 9 0 4 4))
+      (is act (sdk xform_op a 36 1 len from to new 0 b)) (mem b 0 lo hi))
+    ;; Tap feedback: only for buttons, toggles or roles with feedback, and only from the identity transform.
+    (for (want kind role sc tx ty rot busy alert)
+      ((1 5 0 256 0 0 0 0 0) (1 7 0 256 0 0 0 0 0) (0 2 0 256 0 0 0 0 0) (1 2 5 256 0 0 0 0 0) (0 2 2 256 0 0 0 0 0)
+       (1 2 0 256 0 0 0 0 1) (0 5 0 256 0 0 0 1 1) (0 5 0 255 0 0 0 0 0) (0 5 0 256 1 0 0 0 0) (0 5 0 256 0 1 0 0 0) (0 5 0 256 0 0 1 0 0))
+      (put a 0 kind 0 role) (put a 18 sc tx ty rot) (is want (sdk xform_op a 36 2 busy alert 0 0 0 b)))
+    ;; A new frame or density is a change, and a transformed or dirty node also moves its pivot.
+    (sdk node_reset a 36 5)
+    (for (want w h density dirty sc rot)
+      ((1 0 0 0 0 256 0) (1 160 80 2 0 256 0) (0 160 80 2 64 256 0) (1 161 80 2 0 256 0) (1 161 81 2 0 256 0) (1 161 81 3 0 256 0)
+       (3 9 9 3 64 256 0) (3 8 9 3 0 128 0) (3 7 9 3 0 256 1))
+      (put a 18 sc 0 0 rot) (is want (sdk xform_op a 36 3 w h density dirty 0 b)))
+    (mem a 24 7 9 3)
+    ;; Density 2, x 2 px, 2 degrees, scale 0.5, frame 20 by 10 px. Bits 4 to 7 are setters and dirty flags follow.
+    (for (ms in cx cr sc act piv)
+      ((0 0 0 0 0x3F800000 29909 20) (0 0 0x40000000 0x40000000 0x3F000000 29701 20) (0 1024 0 0 0x3F800000 29908 9)
+       (200 2 0 0 0x3F800000 11 20) (200 2 0x40000000 0x40000000 0x3F000000 1 20) (200 0 0 0 0x3F800000 29911 20))
+      (sdk node_reset a 36 5) (put a 1 512) (put a 18 128 16 0 32 ms 0 160 80) (put b 4 9 9)
+      (is act (sdk compositor_plan a 36 0x40000000 cx 0 cr sc sc in b)) (mem b 0 0x40000000 0 0x40000000 0x3F000000 piv (if (= piv 9) 9 10)))
+    ;; A translation alone leaves the pivot alone, and a negative frame has its pivot at 0.
+    (for (x y rot act piv) ((16 0 0 1044 9) (0 16 0 2084 9) (0 0 32 20549 0))
+      (sdk node_reset a 36 5) (put a 1 512) (put a 18 256 x y rot 0 0 -160 -80) (put b 4 9 9)
+      (is act (sdk compositor_plan a 36 0x40000000 0 0 0 0x3F800000 0x3F800000 0 b)) (mem b 4 piv piv))
+    ;; Opacity: 1 cancel, 2 set now, 4 animate for b0 ms. Bit 3 on are the dirty flags.
+    (for (init ms to from flags dirty act dur)
+      ((512 200 0x3F000000 0x3F800000 2 0 12 200) (512 200 0x3F000000 0x3F800000 0 0 12 150)
+       (512 100 0x3F000000 0x3F800000 0 0 12 100) (0 200 0x3F000000 0x3F800000 2 0 11 9) (512 0 0x3F000000 0x3F800000 2 6 59 9)
+       (512 200 0x3F000000 0x3F000000 2 0 8 9) (512 200 0x3F800000 0x3F800000 2 7 48 9) (512 200 0x3F800000 0x3F000000 2 6 48 9)
+       (512 200 0x3F800000 0x3F000000 3 0 12 200) (512 200 0x3F800000 0x3F000000 2 1 12 200) (0 200 0x3F800000 0x3F000000 2 0 1 9)
+       (0 200 0x3F800000 0x3F000000 2 1 3 9) (512 200 0x3F800000 0x3F800000 3 0 12 200))
+      (put a 1 init) (put a 22 ms) (put b 0 9) (is act (sdk alpha_plan a 36 to from flags dirty b)) (mem b 0 dur))
+    (put b 0 9) (is (shl 0x3FFFFFF 3) (sdk alpha_plan a 36 0 0 0 -1 b)) (mem b 0 9)
+    (for (p len q) ((none 36 b) (a 35 b) (a 36 none))
+      (is 40 (sdk alpha_plan p len 0 0 0 5 q)) (is 0 (sdk xform_op p len 1 1 1 1 1 0 q))
+      (is 0 (sdk compositor_plan p len 0x40000000 0 0 0 0 0 0 q)))
+    ;; Pool counts: take, give back, halve and total. Text 1, box 2, image 3, button 4, spacer 5.
+    (for (pool cap) ((0 256) (1 96) (2 96) (3 96) (4 96) (5 32) (6 128) (7 96))
+      (put a 0 0 0 0 0 0 0 0 0) (is -1 (sdk pool_typo_op a 8 0 pool 0 0)) (mem a pool 0) (put a pool (- cap 1))
+      (is (- cap 1) (sdk pool_typo_op a 8 1 pool 0 0))
+      (checks pool_typo_op (-1 a 8 1 pool 0 0) (cap a 8 3 0 0 0))
+      (is (- cap 1) (sdk pool_typo_op a 8 0 pool 0 0)) (is (shr (- cap 1) 1) (sdk pool_typo_op a 8 2 pool 0 0)))
+    (for (kind box pool cap) ((4 0 1 96) (7 0 3 96) (5 0 4 96) (11 0 5 32) (1 1 2 96) (1 0 -1 96))
+      (put a 0 7 7 7 7 7 7 7 7) (is pool (sdk pool_typo_op a 8 4 kind box 0))
+      (is (bit-or (if (= pool -1) 2 pool) 56) (sdk pool_typo_op a 8 5 kind 0 0)) (put a 1 cap cap cap cap cap)
+      (is -1 (sdk pool_typo_op a 8 4 kind box 0)) (put a 1 0 0 0 0 0) (is (if (= pool -1) 2 pool) (sdk pool_typo_op a 8 5 kind 0 0)))
+    ;; A bad count cannot be offered or popped. In op 5 the bare pool ID has no slot bits.
+    (for (count) ((-5) (97))
+      (put a 0 9 count 9 9 9 9 9 9)
+      (is -1 (sdk pool_typo_op a 8 4 4 0 0)) (mem a 0 9 count 9 9 9 9 9 9)
+      (is 1 (sdk pool_typo_op a 8 5 4 0 0)) (mem a 0 9 count 9 9 9 9 9 9))
+    (put a 0 -1)
+    (for (op) ((0) (1) (2) (3) (9)) (is -1 (sdk pool_typo_op a 8 op 0 0 0)))
+    (put a 1 0)
+    (checks pool_typo_op (-1 a 8 1 8 0 0) (-1 a 7 1 1 0 0) (-1 none 8 1 1 0 0))
+    ;; Text state: theme face 0, gravity 7 and two lines. Each setter runs only for a new value.
+    (is 0 (sdk pool_typo_op a 10 10 0 7 2)) (mem a 0 0 7 2 0 0 -16777216 2 7 0 0)
+    (for (op x y first) ((11 28 1 1) (11 29 1 1) (11 29 2 1) (12 5 0 1) (12 5 1 1) (12 6 1 1) (13 1 0 1) (14 3 0 1) (15 8 0 1))
+      (is first (sdk pool_typo_op a 10 op 0 x y)) (is 0 (sdk pool_typo_op a 10 op 0 x y)))
+    (mem a 3 29 2 6 3 8 1 3) (is 1 (sdk pool_typo_op a 10 13 0 0 0)) (mem a 8 0 1)
+    ;; Reset to the theme: 1 color, 2 face, 4 lines, 8 gravity. The tagged form uses 16, 32 and 64 for theme values.
+    ;; Rows: theme face and lines, live lines, gravity, face and flags, then button, colors changed, face changed.
+    (for (theme max lines gravity face flags button colors changed raw-act act)
+      ((0 2 2 7 0 0 0 0 0 0 256) (0 2 3 8 1 1 0 0 0 15 271) (0 2 3 8 1 1 1 0 0 15 286) (1 2 3 8 0 1 0 0 0 15 335)
+       (1 2 3 8 0 1 1 0 0 15 350) (0 2 2 7 0 0 1 0 0 0 256) (0 2 2 7 0 0 1 1 0 1 272) (0 2 2 7 0 0 0 0 1 2 258)
+       (0 2 2 7 0 2 0 0 0 2 258) (1 -1 4 7 2 0 0 0 0 6 354))
+      (put a 0 theme 7 max 28 29 (if (= flags 1) 5 -16777216) lines gravity face flags)
+      (is raw-act (sdk pool_typo_op a 10 16 changed button colors)) (put a 5 (if (= flags 1) 5 -16777216) lines gravity face flags)
+      (is act (sdk pool_typo_op a 10 17 changed button colors))
+      (mem a 0 theme 7 max 28 29 (if (= button 1) (if (= flags 1) 5 -16777216) -16777216)
+        max 7 theme (if (= button 1) 0 (bit-and flags 1))))
+    ;; A reset would visibly change the live text values, even when all three arguments are zero.
+    (put a 0 1 7 2 28 29 5 4 8 2 3)
+    (set! i -1)
+    (while (< i 10)
+      (is 0 (sdk pool_typo_op a i 17 0 0 0)) (mem a 0 1 7 2 28 29 5 4 8 2 3)
+      (set! i (+ i 1)))
+    (for (bad) ((-9223372036854775808) (-1) (2) (4294967297) (9223372036854775807))
+      (is 0 (sdk pool_typo_op a 10 17 bad 0 0)) (mem a 0 1 7 2 28 29 5 4 8 2 3)
+      (is 0 (sdk pool_typo_op a 10 17 0 bad 0)) (mem a 0 1 7 2 28 29 5 4 8 2 3)
+      (is 0 (sdk pool_typo_op a 10 17 0 0 bad)) (mem a 0 1 7 2 28 29 5 4 8 2 3))))
+
+;; Images, bundled assets, modals, child layout and benchmark statistics.
+(def- layout-cases () -> any
+  '(;; A PNG header, IHDR and IDAT. acTL before IDAT marks an animated one. A negative result asks for bytes from there.
+    (put raw 0 0x0A1A0A0D474E5089 0x5244484900000000 0 0x54414449)
+    (for (want len total) ((1 32 32) (-8 8 32) (-20 20 32) (-20 16 32) (0 8 23) (0 2 32) (0 32 31))
+      (is want (sdk img_asset_op txt len 0 0 total 0 b)))
+    (put raw 1 0x4C54636100000000) (is 0 (sdk img_asset_op txt 32 0 0 32 0 b)) (put raw 1 0x5244484900000080)
+    (is 0 (sdk img_asset_op txt 32 0 0 32 0 b)) (put raw 0 0xFFD8FF) (is 1 (sdk img_asset_op txt 3 0 0 0 0 b)) (put raw 0 0xFED8FF)
+    (is 0 (sdk img_asset_op txt 3 0 0 0 0 b))
+    (for (want head len total)
+      ((-20 0x5244484900000000 8 32) (-277 0x5244484901010000 8 300) (0 0x5244484901010000 8 276) (1 0x5441444900000000 8 32)
+       (0 0x4C54636100000000 8 32) (0 0x5441444900000080 8 32) (0 0x5441444900000000 7 32) (0 0x5441444900000000 8 19)
+       (1 0x5441444900000000 8 20) (-20 0x5244484900000000 8 20) (0 0x5244484900000200 8 532) (-532 0x5244484900020000 8 532))
+      (put raw 0 head) (is want (sdk img_asset_op txt len 0 8 total 0 b)))
+    (for (want w h max)
+      ((4 2048 2048 512) (2 2047 2048 512) (1 2048 1023 512) (1 0 9 1) (1 9 0 1) (1 9 9 0) (1073741824 4294967296 4294967296 3))
+      (is want (sdk img_asset_op none8 0 1 w h max b)))
+    (for (w h side long sample) ((4000 3000 1000 1000 4) (3000 4000 1001 1001 2) (100 50 200 100 1))
+      (is 1 (sdk img_asset_op none8 0 2 w h side b)) (mem b 0 long sample))
+    (for (want w h side dw dh)
+      ((1 1000 500 100 100 50) (1 3 1000 100 1 100) (1 7 3 5 5 2) (0 100 50 100 9 9) (0 0 0 1 9 9) (0 9 9 0 9 9))
+      (put b 0 9 9) (is want (sdk img_asset_op none8 0 3 w h side b)) (mem b 0 dw dh))
+    (for (want path)
+      ((1 "folder/name.png") (1 ".hidden/file") (1 "a.b/2.0.webp") (1 "...") (0 "") (0 "/a") (0 "a//b") (0 "b/") (0 ".") (0 "..")
+       (0 "a/..") (0 "./b") (0 "x/../b") (0 "x\\b") (0 "x:y") (0 "a\nb"))
+      (txt path)
+      (is want (sdk img_asset_op txt n 4 0 0 0 b)))
+    ;; Embedded NUL and the other 31 C0 controls must not terminate or pass a length-delimited path.
+    (set! i 0)
+    (while (< i 32)
+      (put raw 0 (bit-or 0x620061 (shl i 8))) (is 0 (sdk img_asset_op txt 3 4 0 0 0 b))
+      (set! i (+ i 1)))
+    ;; DEL, and a C1 control as UTF-8. The same byte after another lead byte is a letter.
+    (for (want bytes len) ((0 0x7F61 2) (0 0x85C261 3) (0 0x80C261 3) (1 0xA0C261 3) (1 0x85C361 3) (0 0x1F61 2) (1 0x2061 2))
+      (put raw 0 bytes) (is want (sdk img_asset_op txt len 4 0 0 0 b)))
+    (for (want name digits base)
+      ((1 "photo_42" 2 42) (1 "a_b_007" 3 7) (1 "a_100000" 6 100000) (0 "a_100001" 9 9) (0 "photo_" 9 9) (0 "_42" 9 9)
+       (0 "photo42" 9 9) (0 "a_4x" 9 9) (0 "a_/" 9 9))
+      (put b 0 9 9)
+      (txt name)
+      (is want (sdk img_asset_op txt n 5 0 0 0 b)) (mem b 0 digits base))
+    (for (want w h budget)
+      ((16777216 2048 2048 16777216) (0 2049 2048 16777216) (0 2147483648 1 9223372036854775807)
+       (0 1 2147483648 9223372036854775807) (0 2147483647 2147483647 4294967296) (4 1 1 4) (0 1 1 3) (0 0 1 9) (0 1 0 9)
+       (4294967296 1073741824 1 4294967296) (0 2147483647 2147483647 9223372036854775807) (0 1 1 -9223372036854775808))
+      (is want (sdk img_asset_op none8 0 6 w h budget none)))
+    (for (op) ((0) (4) (5) (7)) (is 0 (sdk img_asset_op none8 9 op 0 0 0 b)))
+    ;; Word 35 holds the loaded and the pending bucket, and bit 19 marks a bundled image.
+    (for (op x y act flags word)
+      ((2 513 1 0 524288 513) (5 768 0 0 524288 3298534883841) (6 0 0 1 524288 3298534883841) (5 1024 0 0 524288 4398046511617)
+       (6 0 0 0 524288 4398046511617) (4 1 0 0 524288 4398046511617) (3 1 0 0 524288 513) (5 768 0 0 524288 3298534883841)
+       (1 0 0 0 524288 513) (1 1 0 0 0 513) (6 0 0 0 0 513) (3 0 0 1 524288 0) (3 1 0 0 524288 0) (4 1 0 1 524288 0)
+       (2 -1 0 0 524288 4294967295) (4 1 0 1 524288 0) (0 0 0 1 0 0) (2 256 0 0 0 256) (4 0 0 1 524288 0))
+      (put a 24 6400 3200) (is act (sdk asset_op a 36 op x y 0x40000000)) (mem a 1 flags) (mem a 35 word))
+    (put a 1 12058625) (put a 35 3298534883840) (is 3 (sdk asset_op a 36 7 0 0 0)) (mem a 1 1) (mem a 35 512)
+    ;; A Wave 3 image is staged (bit 20), maybe pinned by a hit (21), then committed (23) and shown once.
+    (for (op act flags)
+      ((9 0 1) (11 0 1) (8 1 1048577) (8 0 1048577) (10 0 3145729) (9 3 8388609) (9 0 8388609) (11 1 1) (11 0 1) (8 1 1048577)
+       (9 1 8388609) (7 0 1) (8 1 1048577) (7 2 1))
+      (is act (sdk asset_op a 36 op 0 0 0)) (mem a 1 flags))
+    (is 1 (sdk image_commit_op a 36 8))
+    (put a 1 524289) (put a 35 513)
+    (is -1 (sdk asset_op a 35 0 0 0 0)) (mem a 1 524289) (mem a 35 513)
+    (is -1 (sdk asset_op none 36 0 0 0 0))
+    (for (p len op) ((none 36 8) (a 35 8) (a 36 12) (a 36 -1))
+      (is -1 (sdk asset_op p len op 0 0 0)) (is -1 (sdk image_commit_op p len op)))
+    ;; Modal stacks of (kind, screen, root): a push returns the old and new roots, and a pop the reverse.
+    ;; For a pop the row after the current prefix is not part of the comparison. Preserve the original
+    ;; stack for pushes and use a separate candidate with deliberately different bytes after the prefix.
+    (put a 0 1 10 100 1 20 200) (put c 0 1 10 100 1 20 200 1 30 300)
+    (put raw 0 1 10 100 2 99 999)
+    (is 2 (sdk modal_diff a 2 raw 1 0 7 b)) (mem b 0 200 100)
+    (for (want from to nav root x y)
+      ((1 2 3 0 7 200 300) (1 0 1 0 7 7 100) (1 1 2 0 7 100 200) (2 2 1 0 7 200 100) (2 1 0 0 7 100 7) (0 1 1 0 7 9 9)
+       (0 0 2 0 7 9 9) (0 1 2 1 7 9 9) (0 -1 0 0 7 9 9))
+      (put b 0 9 9) (is want (sdk modal_diff a from c to nav root b)) (mem b 0 x y))
+    (for (at bad from to)
+      ((0 2 1 2) (1 11 1 2) (2 101 1 2) (0 2 2 1) (1 11 2 1) (2 101 2 1) (3 2 2 1) (3 2 2 3) (4 21 2 3) (5 201 2 3))
+      (put a 0 1 10 100 1 20 200) (put a at bad) (is 0 (sdk modal_diff a from c to 0 7 b)))
+    (put c 3 2)
+    (checks modal_diff (0 a 1 c 2 0 7 b) (0 none 1 c 2 0 7 b) (0 a 1 c 2 0 7 none))
+    (for (op x y z o0 o1 o2 o3)
+      ((0 1 0 1 -18 28 280 1) (0 1 0 0 28 -12 220 0) (0 0 1 0 0 0 220 1) (0 0 0 1 0 0 280 1) (1 1 1001 24 500 0 1000 9)
+       (1 1 1 24 1 0 2 9) (1 0 1001 24 -1 24 1001 9) (1 2 100 24 -1 0 640 9))
+      (put b 0 9 9 9 9) (is 1 (sdk modal_geom op x y z 0 b)) (mem b 0 o0 o1 o2 o3))
+    (checks modal_geom (0 2 0 0 0 0 b) (0 0 0 0 0 0 none))
+    ;; Child measure: b0 own params, b1 any params, b2 layout requested. A child that is already measured is skipped.
+    (for (want rw rh flags cw ch ow oh)
+      ((1 50 -5 1 0 0 50 0) (0 50 -5 1 50 0 50 0) (1 50 -5 5 50 0 50 0) (1 50 -5 1 50 1 50 0) (1 -1 -2 2 0 0 300 0)
+       (1 -2 -1 2 0 0 0 400) (1 7 8 2 0 0 7 8) (1 1 1 2 0 0 1 1) (0 7 8 0 0 0 0 0))
+      (is want (sdk layout_op 1 rw rh flags 0 300 400 cw ch b)) (mem b 0 ow oh))
+    (for (own x l tp r bt) ((1 5 5 6 55 66) (0 1 0 0 300 60) (0 0 0 0 40 30))
+      (is 1 (sdk layout_op 2 (if (= own 1) 50 -1) 60 own x 6 40 (if (= x 1) 60 30) (bit-or 300 (shl 400 32)) b)) (mem b 0 l tp r bt))
+    (is 1 (sdk layout_op 2 50 -1 0 1 6 40 30 (bit-or 300 (shl 400 32)) b)) (mem b 0 0 0 40 400)
+    (checks layout_op (0 0 0 0 0 0 0 0 0 0 b) (0 1 5 5 1 0 0 0 5 5 none))
+    ;; Child frames: 0 keep, 1 offset, 2 child layout, 3 parent layout, 4 params only, 5 new params.
+    (for (want x y w h meas bounds flags)
+      ((0 1 -2 30 40 0 0 1) (5 1 -2 30 40 0 0 0) (1 2 -2 30 40 30 30 1) (1 1 -3 30 40 30 30 5) (4 2 -2 30 40 31 30 1)
+       (4 2 -2 30 40 30 31 1) (3 2 -2 30 40 31 30 5) (3 2 -2 30 40 30 30 7) (2 1 -2 31 40 0 0 1) (2 1 -2 30 41 0 0 1)
+       (4 1 -2 31 40 0 0 3) (2 1 -2 31 40 0 0 7) (2 1 -2 -1 40 0 0 1))
+      (is want (sdk child_frame_plan x y w h (bit-or 1 (shl -2 32)) (bit-or 30 (shl 40 32)) (bit-or meas (shl 40 32))
+      (bit-or bounds (shl 40 32)) flags)))
+    (is 0 (sdk child_frame_plan 0 0 -5 -6 0 0 0 0 1)) (put a 0 5 3 9 1) (is 4 (sdk bench_stats a 4 b)) (mem a 0 1 3 5 9)
+    (mem b 0 5 9 9 1 9 18)
+    (for (x y z w sum)
+      ((9223372036854775807 9223372036854775807 1 1 9223372036854775807)
+       (-9223372036854775808 -9223372036854775808 1 1 -9223372036854775808)
+       (-9223372036854775808 9223372036854775807 -9223372036854775808 9223372036854775807 -2)
+       (9223372036854775807 1 0 0 9223372036854775807) (-9223372036854775808 -1 0 0 -9223372036854775808))
+      (put a 0 x y z w) (is 4 (sdk bench_stats a 4 b)) (mem b 5 sum))
+    ;; 0 to 112 in the order of multiples of 37 come back sorted.
+    (set! i 0)
+    (while (< i 113) (ptr-put-i64! a i (urem (* i 37) 113)) (set! i (+ i 1)))
+    (is 113 (sdk bench_stats a 113 b))
+    (while (> i 0) (set! i (- i 1)) (is i (ptr-load-i64 a i)))
+    (mem b 0 56 107 111 0 112 6328)
+    (for (p len q) ((none 1 b) (a 0 b) (a -1 b) (a 16777217 b) (a 1 none)) (is -1 (sdk bench_stats p len q)))))
+
+;; Density arithmetic, the activity viewport, and scrolling.
+(def- scroll-cases () -> any
+  '((for (want op x y density)
+      ((32 2 0 0 0x40000000) (16 2 0 0 0x3F400000) (128 2 0 0 0x41200000) (2 3 3 0 0x40000000) (1 3 3 0 0x3F000000)
+       (3 3 4 0 0x40400000) (0x41800000 4 8 0 0x40000000) (1024 5 6400 3200 0x40000000) (1024 5 3200 6400 0x40000000)
+       (512 6 36 10000000 0) (512 6 36 9999999 0) (512 6 36 1 0) (256 6 3 1000000 0) (0 6 36 0 0) (0x40280000 7 420 0 5)
+       (0x40200000 7 0 0x40200000 5) (5 7 0 0x7FC00000 5) (5 7 -1 0xBF800000 5) (60 8 800 320 0x40000000) (0 8 320 800 0x40000000)
+       (67108864 8 0 -9223372036854775808 0x40000000) (0 8 -9223372036854775808 9223372036854775807 0x40000000)
+       (67108864 8 9223372036854775807 -5 0x40000000) (67108864 8 9223372036854775807 5 0x40000000) (100 8 -800 -1600 0x40000000)
+       (256 11 14 0 0) (257 11 15 0 0) (257 11 39 0 0) (258 11 40 0 0) (-791049 12 0 0 0) (-14869728 12 1 0 0) (0 12 2 0 0)
+       (0 12 -1 0 0) (256 13 0 0 0) (256 13 1 0 0) (257 13 2 0 0) (260 13 5 0 0) (255 13 5 1 0) (256 13 5 2 0) (0 13 5 3 0)
+       (0 13 5 -1 0) (0 13 -1 0 0) (0 13 2147483648 0 0) (2147483902 13 2147483647 0 0) (0 14 1 1 1))
+      (is want (sdk scalar_plan op x y density)))
+    ;; Buckets change at 1800 and 3600 px/s, in both directions and without overflow.
+    (for (want dy ms)
+      ((0 17 10) (256 18 10) (256 35 10) (512 36 10) (-256 -18 10) (-512 -36 10) (0 0 5) (0 9 0) (0 9 -1) (0 12 7) (256 13 7)
+       (256 25 7) (512 26 7) (256 24 11) (512 40 11) (256 39 11) (512 9 2) (-512 -9223372036854775808 1)
+       (512 9223372036854775807 1) (0 1 9223372036854775807))
+      (is want (sdk scroll_vel_q4 dy ms)))
+    (for (want px scale)
+      ((16 3 48) (-8 -3 96) (610 100 42) (-610 -100 42) (3 1 96) (-3 -1 96) (2 1 128) (536870896 33554431 16)
+       (-2147483649 33554432 16) (-536870912 -33554432 16) (-2147483649 -33554433 16) (-2147483649 1 15) (-2147483649 1 129)
+       (-2147483649 36028797018963968 128) (-2147483649 -36028797018963968 128) (1 1 256) (17 7 104) (2 1 104) (-2 -1 104))
+      (is (if (= scale 256) -2147483649 want) (sdk px_q4_rational px scale)))
+    (for (w h max lo hi) ((100 50 500 500 400) (100 50 0 800 400) (-1 -1 0 0 0) (100 50 900 800 400))
+      (is (bit-or lo (shl hi 32)) (sdk measured_q4 w h max 0x40000000)))
+    ;; All 64 pairs span both saturation edges, zero and ordinary positive and negative differences.
+    (put raw 0 -9223372036854775808 -9223372036854775807 -1 0 1 536870912 9223372036854775806 9223372036854775807)
+    (while (< i 64)
+      (let ((x i64 (ptr-load-i64 raw (bit-and i 7))) (y i64 (ptr-load-i64 raw (shr i 3))))
+        (is (call-leaf ref_delta x y) (sdk sat_sub x y)))
+      (set! i (+ i 1)))
+    (checks sat_sub (5 8 3) (-9223372036854775808 -2 9223372036854775807) (1 -1 -2) (1 -9223372036854775807 -9223372036854775808))
+    ;; Insets top 10, bottom 20, left 30, right 40 and IME 50 in 100 by 200 px, by density or by exact ratio.
+    (put a 0 10 20 30 40 50 -1 -1 -1 -1 -1 -1 -1 0 0 0 0 0 0 0 -1 -1 0)
+    (for (density flags o0 o1 o2 o3 o4 o5 o6 o7)
+      ((0x40000000 0 32 800 1600 80 160 240 320 400) (0x40280000 2 42 610 1219 61 122 183 244 305)
+       (0x7FC00000 2 16 1600 3200 160 320 480 640 800) (0x41200000 2 128 200 400 20 40 60 80 100)
+       (0x3F400000 2 16 1600 3200 160 320 480 640 800))
+      (is 1 (sdk viewport_plan a 22 100 200 flags density b)) (mem b 0 o0 o1 o2 o3 o4 o5 o6 o7) (mem a 12 100 200 10 20 30 40 50))
+    (checks viewport_plan (-1 a 22 100 200 2 0x7F800000 b) (-1 a 22 1073741824 200 2 0x3F800000 b))
+    (for (w h) ((0 200) (100 0))
+      (put a 12 9 8 7 6 5 4 3) (put b 0 9 8 7 6 5 4 3 2)
+      (is -1 (sdk viewport_plan a 22 w h 0 0x40000000 b))
+      (mem a 12 9 8 7 6 5 4 3) (mem b 0 9 8 7 6 5 4 3 2))
+    (for (top bot left right ime c0 c1 c2 c3 c4)
+      ((500 5 500 5 500 200 0 100 0 200) (150 100 60 100 0 150 50 60 40 0) (-1 -1 -1 -1 -9223372036854775808 0 0 0 0 0)
+       (9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 200 0 100 0 200))
+      (put a 0 top bot left right ime) (is 1 (sdk viewport_plan a 22 100 200 0 0x40000000 b)) (mem a 14 c0 c1 c2 c3 c4))
+    ;; Host operations: 0 apply, 1 commit, 2 layout, 3 schedule. Word 21 is posted (1) and invalidate (2).
+    (put a 0 10 20 30 40 50)
+    (for (op w h flags act state)
+      ((3 1 1 0 2 0) (3 0 0 0 0 0) (3 0 1 0 1 1) (3 0 1 0 0 1) (2 100 200 0 0 1) (0 1 1 0 1 0) (1 0 0 0 0 0) (2 100 200 0 0 0)
+       (2 0 5 0 0 0) (2 5 0 0 0 0) (3 1 0 0 0 2) (0 1 1 0 3 0) (0 1 1 0 0 0) (0 1 1 1 3 0) (3 1 1 0 1 3) (0 1 1 4 -2 2)
+       (0 1 1 2 3 0) (2 101 200 0 1 1) (0 1 1 0 1 0) (4 0 0 0 -1 0))
+      (is act (sdk viewport_op a 22 op w h flags 0x40000000 b)) (mem a 21 state))
+    (mem a 5 100 200 10 20 30 40 50)
+    (for (at) ((0) (1) (2) (3) (4))
+      (put a at 5)
+      (checks viewport_op (1 a 22 0 100 200 0 0x40000000 b) (0 a 22 1 0 0 0 0 b))
+      (is 0 (sdk viewport_op a 22 0 100 200 0 0x40000000 b)))
+    (for (w h) ((0 5) (5 0))
+      (put a 19 -1 -1 3)
+      (is -2 (sdk viewport_op a 22 0 w h 0 0x40000000 b)) (mem a 21 2))
+    (for (p len q) ((none 22 b) (a 18 b) (a 22 none))
+      (is -1 (sdk viewport_op p len 0 5 5 0 0x40000000 q)) (is -1 (sdk viewport_plan p len 5 5 0 0x40000000 q)))
+    (is -1 (sdk viewport_op a 21 0 5 5 0 0x40000000 b))
+    ;; The scroll host at density 2, where 8 q4 are a pixel. Word 0 is flags, 2 the last jump, 6 the committed offset.
+    (for (op x y z act flags at word)
+      ((0 800 5 0 100 2 6 800) (0 800 4 0 -1 2 2 5) (0 1600 0 0 200 2 2 5) (0 80 3 1 10 2 2 3) (0 80 9 3 10 2 6 80)
+       (0 88 9 2 11 2 2 3) (0 80 0 4 -2 2 6 88) (0 80 0 -1 -2 2 6 88) (1 50 200 100 50 2 13 0) (1 -5 200 100 0 2 13 0)
+       (1 150 200 100 150 66 13 150) (1 50 0 100 -1 66 13 50) (1 150 200 100 150 66 13 150) (2 0 100 0 -1 66 13 150)
+       (2 200 100 0 100 2 13 150) (2 200 100 0 -1 2 13 150) (3 800 360 0 0 2 8 800) (4 1600 100 0 1 2 5 1600)
+       (3 800 360 0 1 2 9 360) (6 1 5 0 0 2 6 88) (6 0 5 0 1 2 6 5) (5 0 0 0 -2 2 6 5) (8 0 0 0 -2 2 6 5))
+      (is act (sdk scroll_host_op c 14 op x y z 0x40000000 b)) (mem c 0 flags) (mem c at word))
+    (mem b 0 360 200 0 0)
+    ;; A pending offset waits while the surface is smaller than its last size.
+    (put c 10 300) (put c 0 66)
+    (checks scroll_host_op (100 c 14 2 200 100 0 0x40000000 b) (150 c 14 2 260 100 0 0x40000000 b))
+    (mem c 0 2) (put c 0 66) (is 150 (sdk scroll_host_op c 14 2 200 -5 0 0x40000000 b)) (put c 9 0) (put b 0 9 9 9 9)
+    (is 1 (sdk scroll_host_op c 14 4 1600 0 0 0x40000000 b)) (mem b 0 1 200 0 0)
+    ;; Offsets, the viewport and the velocity after 10 ms. The first sample and a jump have none.
+    (for (px ns want-y vel)
+      ((100 1000000000 800 0) (136 1010000000 1088 512) (101 1020000000 808 -256) (84 1030000000 672 0) (-5 1031000000 0 -512)
+       (-9223372036854775808 1041000000 0 -512) (9223372036854775807 1051000000 2147483647 512) (-9223372036854775808 1061000000 0 -512))
+      (is 1 (sdk scroll_host_op c 14 7 px ns 400 0x40000000 b)) (mem b 0 want-y 800 vel) (mem c 11 px ns) (mem c 0 50) (mem c 7 want-y))
+    (put c 8 0) (is 1 (sdk scroll_host_op c 14 7 100 1070000000 400 0x40000000 b)) (mem b 1 3200)
+    (is 1 (sdk scroll_host_op c 14 6 0 7 0 0x40000000 b)) (mem c 0 34)
+    ;; A lazy list: 100 rows of 160 from offset 320, capped at 8,000 q4.
+    (put c 0 1 0 0 0 0 0 0 0 640 360 0 0 0 0)
+    (for (count row base want gen jump act px content flags)
+      ((100 160 320 800 7 9 60 1000 16000 7) (100 160 320 800 7 9 -1 1000 16000 7) (100 160 320 800 7 8 -1 1000 16000 7)
+       (100 160 320 800 8 9 60 1000 16000 7) (100 160 328 800 8 9 59 1000 16000 7) (100 160 328 0 8 10 0 1000 16000 7)
+       (10 160 328 0 8 10 -1 200 1600 7) (9223372036854775807 2 328 0 8 10 -1 1000 9223372036854775807 7)
+       (9223372036854775807 -2 328 0 8 10 -1 0 -9223372036854775808 7) (-3 -5 328 0 8 10 -1 2 15 7) (0 5 328 0 8 10 -1 0 0 7))
+      (is act (sdk list_window_op c 14 count row base 320 want gen jump 8000 50 0x40000000 b)) (mem b 0 360 px base 320) (mem c 0 flags gen)
+      (mem c 3 base 320 content want) (mem c 10 px))
+    (mem c 2 10) (is 1 (sdk scroll_host_op c 14 3 0 361 0 0x40000000 b)) (mem b 0 361 0 328 320)
+    (checks scroll_host_op (0 c 14 3 0 361 0 0x40000000 b) (0 c 14 4 5 361 0 0x40000000 b))
+    (is 0 (sdk list_window_op c 14 100 160 0 320 800 8 10 8000 50 0x40000000 b)) (mem c 0 15)
+    ;; Without a window a new width changes nothing. The first window always moves to its offset.
+    (put c 0 1) (is 0 (sdk scroll_host_op c 14 3 640 360 0 0x40000000 b)) (put c 0 8) (put c 9 0)
+    (is 100 (sdk list_window_op c 14 100 160 0 320 800 8 10 8000 0 0x40000000 b)) (mem b 0 1) (mem c 0 6)
+    (for (p len q) ((none 14 b) (c 13 b) (c 14 none))
+      (is -2 (sdk scroll_host_op p len 3 0 0 0 0x40000000 q)) (is -2 (sdk list_window_op p len 0 0 0 0 0 0 0 0 0 0x40000000 q)))))
+
+;; Text field revisions, surfaces, and gestures from binding to dispatch.
+(def- input-cases () -> any
+  '(;; A text update needs both its revision and its text. 2 applies it, and 1 drops an echo or a stale one.
+    (for (op x y z act at word)
+      ((0 5 0 0 0 1 5) (1 0 0 0 2 0 5) (1 0 0 0 0 2 2) (0 5 0 0 1 2 0) (0 4 0 0 0 2 1) (1 0 0 0 1 0 5) (2 10 0 0 0 0 10)
+       (2 9 0 0 0 0 10) (0 -1 0 0 0 1 4294967295) (1 0 0 0 2 0 4294967295) (4 1 0 0 0 7 1) (3 1 9 10 0 5 9) (3 0 7 8 1 3 7)
+       (4 9 0 0 1 4 8) (4 0 0 0 0 7 0) (3 1 9 11 0 6 11) (5 6 -1 -1 1 7 0) (5 2 -1 -1 1 7 0) (5 3 -1 -1 1 7 0) (5 4 -1 -1 1 7 0)
+       (5 5 -1 -1 0 7 0) (5 0 66 1 1 7 0) (5 0 66 0 0 7 0) (5 0 65 1 0 7 0) (6 0 0 0 -1 7 0) (-1 0 0 0 -1 7 0))
+      (is act (sdk text_rev_op a 8 op x y z)) (mem a at word))
+    (checks text_rev_op (0 a 3 2 0 0 0) (-1 a 2 2 0 0 0) (-1 a 7 3 0 0 0) (-1 none 8 0 0 0 0))
+    (put a 0 -1 -1 0 0)
+    (for (op w h base act o0 o1 o2 o3)
+      ((0 720 -5 7 1 720 0 7 8) (0 720 0 9 0 720 0 9 8) (0 4294968016 0 9 0 720 0 9 8) (0 720 1 9 1 720 1 9 8)
+       (1 0 0 9 0 -1 -1 0 0) (2 0 0 9 -1 -1 -1 0 0) (-1 0 0 9 -1 -1 -1 0 0))
+      (is act (sdk surface_op a 4 op w h base 8)) (mem a 0 o0 o1 o2 o3))
+    (checks surface_op (-1 a 3 1 0 0 0 0) (-1 none 4 1 0 0 0 0))
+    ;; 1 long press, 2 swipe (left, right, up, down), 3 refresh. Bits of can: the same kinds. in: 4 scrolls, 8 refreshing.
+    (for (want ms x y can in sy dir arg0 arg2 el)
+      ((1 500 128 -128 7 0 0 0 0 0 500) (0 499 128 0 1 0 0 0 0 0 0) (0 500 129 0 1 0 0 0 0 0 0) (0 500 0 129 1 0 0 0 0 0 0)
+       (0 500 0 0 6 0 0 0 0 0 0) (3 100 512 1024 4 0 0 0 1024 0 100) (3 100 -512 1024 6 0 0 0 1024 0 100)
+       (0 100 0 1023 4 0 0 0 0 0 0) (0 100 513 1024 4 0 0 0 0 0 0) (0 100 0 1024 4 8 0 0 0 0 0) (0 100 0 1024 4 0 1 0 0 0 0)
+       (0 100 0 -1024 4 0 0 0 0 0 0) (2 100 768 384 2 0 0 2 768 384 100) (2 500 -768 384 2 4 0 1 -768 384 500)
+       (2 1 384 -768 2 0 0 3 384 -768 1) (2 100 0 768 2 0 0 4 0 768 100) (0 100 0 768 2 4 0 0 0 0 0) (0 100 768 385 2 0 0 0 0 0 0)
+       (0 100 767 0 2 0 0 0 0 0 0) (0 0 768 0 2 0 0 0 0 0 0) (0 501 768 0 2 0 0 0 0 0 0) (0 -1 768 0 2 0 0 0 0 0 0)
+       (0 100 768 0 0 0 0 0 0 0 0) (0 100 536870912 0 2 0 0 0 0 0 0) (2 100 536870911 0 2 0 0 2 536870911 0 100)
+       (0 100 0 -536870913 2 0 0 0 0 0 0))
+      (put b 0 9 9 9 9) (is want (sdk gesture_classify 1000 (+ 1000 ms) 50 60 (+ 50 x) (+ 60 y) can in sy b)) (mem b 0 dir arg0 arg2 el))
+    (checks gesture_classify (0 -9223372036854775808 9223372036854775807 0 0 0 0 7 0 0 b)
+      (0 0 100 -9223372036854775808 0 9223372036854775807 0 2 0 0 b) (0 0 100 0 9223372036854775807 0 -9223372036854775808 2 0 0 b)
+      (0 0 600 0 0 0 0 7 0 0 none))
+    ;; The touch state: pointer, time, x, y and flags (1 moved, 2 long press fired, 4 more pointers).
+    (for (op pid ms x y in act ptr state)
+      ((0 7 100 16 48 1 3 7 0) (2 0 110 144 48 0 0 7 0) (3 0 0 0 0 0 1 7 2) (3 0 0 0 0 0 0 7 2) (2 0 120 16 48 1 5 -1 2)
+       (0 7 100 16 48 0 1 7 0) (2 0 110 145 48 0 1 7 1) (3 0 0 0 0 0 0 7 1) (2 0 120 16 48 1 9 -1 1) (0 7 100 16 48 1 3 7 0)
+       (2 0 110 16 -81 0 1 7 1) (0 7 100 16 48 1 3 7 0) (1 0 0 0 0 0 1 -1 4) (2 0 120 16 48 1 1 -1 4) (0 7 100 16 48 1 3 7 0)
+       (2 0 120 16 48 1 9 -1 0) (3 0 0 0 0 0 0 -1 0) (4 0 0 0 0 0 0 -1 0))
+      (is act (sdk touch_fsm_op a 5 op pid ms x y in b)) (mem a 0 ptr 100 16 48 state))
+    ;; UP also returns whether the pointer moved.
+    (for (x moved) ((16 0) (800 1))
+      (checks touch_fsm_op (1 a 5 0 7 100 16 48 0 b) (9 a 5 2 0 120 x 48 1 b))
+      (mem b 0 moved))
+    (checks touch_fsm_op (0 a 4 0 0 0 0 0 0 b) (0 none 5 0 0 0 0 0 0 b) (0 a 5 0 0 0 0 0 0 none))
+    ;; Bindings are (handler, epoch) pairs from word 5: long press 3, swipe 11, refresh 12, dismiss 7.
+    (for (kind handler in act raw-act at)
+      ((3 9 0 258 1 5) (11 9 0 258 1 7) (12 9 0 258 1 9) (7 9 0 256 2 11) (3 0 0 257 0 5) (18 1 0 266 -1 0) (2 1 0 265 -1 0)
+       (2 0 0 263 -1 0) (2 0 4 264 -1 0) (5 1 0 262 -1 0) (5 0 0 261 -1 0) (6 1 1 259 -1 0) (6 1 6 256 -1 0) (4 1 2 260 -1 0)
+       (4 1 5 256 -1 0) (1 1 7 256 -1 0))
+      (is 0 (sdk gesture_op a 13 0 0 0 0 0 0 b)) (mem a 0 -1 0 0 0 0 0 1 0 1 0 1 0 1) (put a 0 4 4 4 4 4)
+      (is act (sdk gesture_op a 13 6 kind handler 44 in 1 b)) (mem a 0 (if (>= at 5) (if (= at 11) 4 -1) 4))
+      (mem a 4 (if (>= at 5) (if (= at 11) 4 0) 4))
+      (if (>= at 5) (progn (mem a at handler 44)))
+      (is raw-act (sdk gesture_op a 13 1 kind handler 44 0 0 b)))
+    (is 256 (sdk bind_op a 13 7 0 44 0 1)) (mem a 11 0 1)
+    ;; Rejected binds must not change any of the 13 words, even in the delegated op 6 path.
+    (put a 0 17 18 19 20 21 22 23 24 25 26 27 28 29)
+    (set! i 0)
+    (while (< i 13) (put c i (ptr-load-i64 a i)) (set! i (+ i 1)))
+    (for (p len in version) ((none 13 0 1) (a 12 0 1) (a 13 8 1) (a 13 -1 1) (a 13 0 2))
+      (is -1 (sdk bind_op p len 3 1 1 in version))
+      (set! i 0)
+      (while (< i 13)
+        (let ((word i64 (ptr-load-i64 c i))) (mem a i word) (put a i word))
+        (set! i (+ i 1))))
+    (for (p len in version out)
+      ((none 13 0 1 b) (a 12 0 1 b) (a 13 0 0 b) (a 13 0 2 b) (a 13 8 1 b) (a 13 -1 1 b) (a 13 0 1 none))
+      (is -1 (sdk gesture_op p len 6 3 1 1 in version out))
+      (set! i 0)
+      (while (< i 13)
+        (let ((word i64 (ptr-load-i64 c i))) (mem a i word) (put a i word))
+        (set! i (+ i 1))))
+    (checks bind_op (265 a 13 2 -9223372036854775808 44 0 1) (262 a 13 5 -9223372036854775808 44 0 1))
+    ;; With no long press or other handler, either negative handler alone still installs the listener.
+    (for (kind slot) ((11 7) (12 9))
+      (is 0 (sdk gesture_op a 13 0 0 0 0 0 0 b))
+      (is 258 (sdk bind_op a 13 kind -9223372036854775808 44 0 1)) (mem a slot -9223372036854775808 44))
+    ;; Handler and epoch are opaque 64-bit values. A bind does not write a gesture result.
+    (for (handler epoch) ((-9223372036854775808 9223372036854775807) (9223372036854775807 -9223372036854775808))
+      (put b 0 9 8 7 6)
+      (is 258 (sdk bind_op a 13 3 handler epoch 0 1)) (mem a 5 handler epoch) (mem b 0 9 8 7 6)
+      (put a 7 0 1)
+      (is 258 (sdk gesture_op a 13 6 11 handler epoch 0 1 b)) (mem a 7 handler epoch) (mem b 0 9 8 7 6))))
+
+;; MotionEvent samples: raw float pixels to a planned gesture, committed only when the plan holds.
+(def- motion-cases () -> any
+  '((sdk gesture_op a 13 0 0 0 0 0 0 b)
+    (put a 5 77 1 78 1 79 1)
+    ;; q4 samples. In flags: 1 up, 2 enabled, 4 scrolls, 8 refreshing.
+    (for (op x0 x1 x2 x3 x4 act state)
+      ((2 4 1000 0 0 1 3 0) (4 1100 0 0 0 0 0 0) (4 1500 0 0 3 0 9 0) (2 4 1000 0 0 0 1 0) (5 0 0 0 0 0 1 2) (4 1500 0 0 3 0 5 2)
+       (2 4 1000 0 0 1 3 0) (3 0 0 0 0 0 1 4) (4 1500 0 0 3 0 1 4) (2 4 1000 0 0 1 3 0) (4 1100 0 1024 3 0 25 1)
+       (2 4 1000 0 0 1 3 0) (4 1100 0 1024 11 0 17 1) (2 4 1000 0 0 1 3 0) (4 1100 0 1024 7 1 1 1) (2 4 1000 0 0 1 3 0)
+       (4 1100 800 0 1 0 1 1) (2 4 1000 0 0 1 3 0) (4 1100 800 0 7 0 17 1))
+      (is act (sdk gesture_op a 13 op x0 x1 x2 x3 x4 b)) (mem a 4 state) (mem a 5 77 1 78 1 79 1 0 1))
+    (mem b 0 2 800 0 100)
+    ;; A move clears the result. Without a long press handler, holding still is no gesture.
+    (is 1 (sdk gesture_op a 13 4 1100 800 0 0 0 b)) (mem b 0 0 0 0 0) (put a 5 0)
+    (checks gesture_op (1 a 13 2 4 1000 0 0 1 b) (1 a 13 4 1500 0 0 3 0 b))
+    (put a 5 77)
+    (for (op) ((-1) (7)) (is -1 (sdk gesture_op a 13 op 0 0 0 0 0 b)))
+    (for (p len q) ((none 13 b) (a 12 b) (a 13 none))
+      (is -1 (sdk gesture_op p len 0 0 0 0 0 0 q)) (is -1 (sdk gesture_sample p len 0 0 0 0 0 q)))
+    (checks gesture_sample (-1 a 13 0 0 0 16 0 b) (-1 a 13 0 0 0 -1 0 b))
+    ;; Physical samples at density 2: x -1.5 px and y 0.5 px round to pixels first, so they are -8 and 8 q4.
+    ;; The low bits are pointer 1, enabled 2, scrolls 4, refreshing 8, node 16 and tag 128. The action and pointer 31 follow.
+    (for (op ms x y facts sy act ptr state)
+      ((7 5 -1077936128 0x3F000000 0x1F0092 0 259 31 0) (8 0 0 0 0 0 257 31 2) (8 0 0 0 0 0 256 31 2)
+       (7 9 -1077936128 0x3F000000 0x193 0 261 -1 2) (7 5 -1077936128 0x3F000000 0x1F0090 0 257 31 0) (7 9 0 0 0x192 0 256 31 0)
+       (7 9 0x42BD0000 0x3F000000 0x193 0 273 -1 1) (7 5 -1077936128 0x3F000000 0x1F0092 0 259 31 0)
+       (7 6 0x41800000 0x3F000000 0x293 0 257 31 1) (7 9 0x41800000 0x3F000000 0x193 0 257 -1 1)
+       (7 5 -1077936128 0x3F000000 0x1F0092 0 259 31 0) (7 6 0x41700000 0x3F000000 0x293 0 256 31 0)
+       (7 505 0x41700000 0x3F000000 0x193 0 265 -1 0) (7 5 0 0 0x1F0092 0 259 31 0) (7 6 0 0 0x592 0 257 -1 4)
+       (7 5 0 0 0x1F0092 0 259 31 0) (7 6 0 0 0x392 0 257 -1 4) (7 5 0 0 0x1F0092 0 259 31 0) (7 9 0 0x43000000 0x193 0 281 -1 1)
+       (7 5 0 0 0x1F0092 0 259 31 0) (7 9 0 0x43000000 0x19B 0 273 -1 1) (7 5 0 0 0x1F0092 0 259 31 0)
+       (7 9 0 0x43000000 0x197 5 257 -1 1) (7 5 0 0 0x1F0092 0 259 31 0) (7 9 0 0x43000000 0x183 0 257 -1 1))
+      (is act (sdk motion_plan a 13 op ms x y (if (= op 8) 0 (bit-or (shl 0x40000000 32) facts)) sy b c 13)) (mem a 0 ptr)
+      (mem a 4 state 77 1 78 1 79 1 0 1))
+    ;; An infinite density maps every pixel to 0. Malformed facts, coordinates and arguments change nothing.
+    (put b 0 9 9 9 9) (is 259 (sdk gesture_op a 13 4 5 -1077936128 0x3F000000 (bit-or (shl 0x7F800000 32) 0x1F0092) 0 b))
+    (mem a 0 31 5 0 0 0 77) (mem b 0 0 0 0 0) (is 257 (sdk gesture_op a 13 4 9 0x42BD0000 0x3F000000 (bit-or (shl 0x7F800000 32) 0x193) 0 b))
+    (for (density facts)
+      ((0 128) (0x40000000 0) (0x40000000 0x1F0093) (0x40000000 0x1F00B2) (0x40000000 0x1F00D2) (0x40000000 0x3F0092)
+       (0x7F800001 0x1F0092) (0xC0000000 0x1F0092))
+      (is -1 (sdk gesture_op a 13 4 5 0 0 (bit-or (shl density 32) facts) 0 b))
+      (is -1 (sdk motion_plan a 13 7 5 0 0 (bit-or (shl density 32) facts) 0 b c 13)))
+    (checks gesture_op (-1 a 13 4 5 0xBFC00000 0 (bit-or (shl 0x40000000 32) 0x1F0092) 0 b)
+      (-1 a 13 4 5 0 0xBFC00000 (bit-or (shl 0x40000000 32) 0x1F0092) 0 b))
+    (for (p len op ms x y facts sy q r count)
+      ((none 13 8 0 0 0 0 0 b c 13) (a 12 8 0 0 0 0 0 b c 13) (a 13 8 0 0 0 0 0 none c 13) (a 13 8 0 0 0 0 0 b none 13)
+       (a 13 8 0 0 0 0 0 b c 12) (a 13 9 0 0 0 0 0 b c 13) (a 13 8 1 0 0 0 0 b c 13) (a 13 8 0 1 0 0 0 b c 13)
+       (a 13 8 0 0 1 0 0 b c 13) (a 13 8 0 0 0 1 0 b c 13) (a 13 8 0 0 0 0 1 b c 13) (a 13 7 0 0 0 3 0 b c 13))
+      (is -1 (sdk motion_plan p len op ms x y facts sy q r count)))
+    (mem a 0 -1 5 0 0 0 77 1 78 1 79 1 0 1)))
+
+;; Wide independent arithmetic references cover raw patterns and native-only arguments that JNI normalizes.
+(def- arithmetic-cases () -> any
+  '((set! v 88172645463325252)
+    (while (< i (call-leaf sample_count 200000 50000000))
+      (set! v (call-leaf next_bits v)) (is (call-leaf ref_round64 v) (sdk f64_round v)) (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 2000000)
+      (set! v (call-leaf next_bits v)) (set! n (- (urem v 4000000) 2000000)) (set! v (call-leaf next_bits v))
+      (is (call-leaf ref_rational n (urem v 140)) (sdk px_q4_rational n (urem v 140))) (set! i (+ i 1)))
+    (for (px scale) ((0 0) (1 15) (1 16) (-1 128) (1 129) (3 48) (-3 96) (33554432 16)
+                     (-33554432 16) (36028797018963967 128) (-36028797018963967 128) (36028797018963968 128) (-36028797018963968 128))
+      (is (call-leaf ref_rational px scale) (sdk px_q4_rational px scale)))
+    (for (density) ((0x3F400000) (0x3F800000) (0x3FC00000) (0x40000000) (0x40280000) (0x40300000) (0x40600000)
+                    ((f32->bits 1.3312501)) ((f32->bits 7.77)))
+      (set! i (- 0 (call-leaf sample_count 4096 2097152)))
+      (while (<= i (call-leaf sample_count 4096 2097152))
+        (is (call-leaf ref_round (f32->bits (f32* (f32/ (i64->f32 i) 16.0) (bits->f32 density))))
+          (sdk scalar_plan 0 i 0 density))
+        (is (call-leaf ref_round (f32->bits (f32* (f32/ (i64->f32 i) (bits->f32 density)) 16.0)))
+          (sdk scalar_plan 1 i 0 density))
+        (set! i (+ i 1)))
+      (set! i -64)
+      (while (<= i 40000)
+        (let* ((d f32 (bits->f32 density)) (w i64 (call-leaf q4_px i d)) (h i64 (call-leaf q4_px (sdiv i 2) d)))
+          (is (sdk color_math_op 3 (call-leaf larger w h) 0) (sdk scalar_plan 5 i (sdiv i 2) density)))
+        (set! i (+ i 97)))
+      (let* ((d f32 (bits->f32 density)) (dd f64 (f32->f64 d))
+             (b1 i64 (call-leaf larger 1 (f64->i64 (f64+ dd 0.5))))
+             (b075 i64 (call-leaf larger 1 (f64->i64 (f64+ (f64* dd 0.75) 0.5))))
+             (r8 i64 (f32->bits (f32* d 8.0))) (r16 i64 (f32->bits (f32* d 16.0)))
+             (role i64 -1))
+        (while (<= role 11)
+          (for (dark) ((0) (1))
+            (sdk node_reset a 36 5) (put a 1 4337 0 -16752508 7) (put a 10 9)
+            (set! i 0)
+            (while (< i 36) (put c i (ptr-load-i64 a i)) (set! i (+ i 1)))
+            (put b 0 9 8 7) (put raw 0 9 8 7)
+            (set! n (sdk chrome_apply c 36 role dark r8 r16 b1 b075 raw))
+            (is n (sdk chrome_apply_d a 36 role dark density b))
+            (set! i 0)
+            (while (< i 36) (mem a i (ptr-load-i64 c i)) (set! i (+ i 1)))
+            (mem b 0 (ptr-load-i64 raw 0) (ptr-load-i64 raw 1) (ptr-load-i64 raw 2)))
+          (set! role (+ role 1)))))))
+
+;; Every group with its name, in run order.
+(def- groups () -> (list (pair str any))
+  (append
+    (list (cons "text" (text-cases)) (cons "chrome" (chrome-cases)) (cons "props" (prop-cases)) (cons "floats" (float-cases))
+          (cons "views" (view-cases)) (cons "layout" (layout-cases)) (cons "scroll" (scroll-cases)) (cons "input" (input-cases))
+          (cons "motion" (motion-cases)) (cons "arithmetic" (arithmetic-cases)) (cons "transform" (xform/transform-cases))
+          (cons "layout-references" (layout/layout-cases)) (cons "viewport-references" (viewport/viewport-cases))
+          (cons "viewport host stream" (viewport/viewport-host-cases)))
+    (append (style/native-style-cases) (append (streams/state-streams)
+      (append (motion/motion-streams) (list (cons "benchmark statistics stream" (stats/stats-cases))))))))
+
+;; Helpers of the cases. trap is the form of a system call, and out is the number of write.
+(def- helpers ((trap str) (out i64) (stride i64)) -> any
+  `((def- round_stride () -> i64 (return ,stride))
+    (def- sample_count ((fast i64) (full i64)) -> i64 (return ,(if (= stride 1) 'full 'fast)))
+    ;; A fixed xorshift stream shared with the replaced native suite.
+    (def- next_bits ((seed i64)) -> i64
+      (let* ((a i64 (bit-xor seed (shl seed 13))) (b i64 (bit-xor a (shr a 7))))
+        (return (bit-xor b (shl b 17)))))
+    (def- words ((x i64) (y i64)) -> (values (ptr i64 mut) (ptr i64 mut)) (return (values x y)))
+    ;; Initialize scratch explicitly so Memcheck need not infer definedness from raw brk growth.
+    (def- clear_scratch ((start i64) (n i64)) -> i64
+      (let-mv ((p (ptr i64 mut)) (q (ptr i64 mut))) (call-leaf words start 0)
+        (let ((i i64 0))
+          (while (< i n) (ptr-put-i64! p i 0) (set! i (+ i 1)))
+          (return 0))))
+    (def- text ((x i64) (y i64)) -> (values (ptr u8 mut) (ptr i64 mut)) (return (values x y)))
+    (def- poke ((d (ptr u8 mut)) (x (slice u8))) -> i64
+      (let ((i i64 0))
+        (while (< i (len x)) (ptr-put-u8! d i (at x i)) (set! i (+ i 1)))
+        (return (len x))))
+    ;; Word 0 of a group counts its failures. The first eight write id, want and got to standard output.
+    (def- check ((m i64) (id i64) (want i64) (got i64)) -> i64
+      (if (= want got) (return 0))
+      (let-mv ((p (ptr i64 mut)) (q (ptr i64 mut))) (call-leaf words m m)
+        (ptr-put-i64! p 0 (+ (ptr-load-i64 p 0) 1))
+        (if (> (ptr-load-i64 p 0) 8) (return 0))
+        (ptr-put-i64! p 1 id)
+        (ptr-put-i64! p 2 want)
+        (ptr-put-i64! p 3 got)
+        (return (,(symbol trap) ,out 1 (+ m 8) 24 0))))
+    ;; Java's `0.299 * r + 0.587 * g + 0.114 * b < 0.28`, over channels divided by 255.0.
+    (def- ref_dark ((c i64)) -> i64
+      (let* ((r f64 (f64/ (i64->f64 (bit-and (shr c 16) 255)) 255.0)) (g f64 (f64/ (i64->f64 (bit-and (shr c 8) 255)) 255.0))
+             (b f64 (f64/ (i64->f64 (bit-and c 255)) 255.0)))
+        (return (f64-lt (f64+ (f64+ (f64* 0.299 r) (f64* 0.587 g)) (f64* 0.114 b)) 0.28))))
+    ;; Math.round(float): the floor of x + 0.5 in double arithmetic, which is exact here.
+    (def- ref_round ((b i64)) -> i64
+      (let ((mag i64 (bit-and b 0x7FFFFFFF)) (neg_p i64 (bit-and b 0x80000000)))
+        (if (> mag 0x7F800000) (return 0))
+        (if (>= mag 0x4F000000) (return (if (!= neg_p 0) -2147483648 2147483647)))
+        (let* ((x f64 (f64+ (f32->f64 (bits->f32 b)) 0.5)) (q i64 (f64->i64 x)))
+          (return (- q (f64-lt x (i64->f64 q)))))))
+    ;; Round the fractional part after truncation so values just below a half do not double-round.
+    (def- ref_round64 ((bits i64)) -> i64
+      (let ((mag i64 (bit-and bits 0x7FFFFFFFFFFFFFFF)))
+        (if (> mag 0x7FF0000000000000) (return 0))
+        (if (>= mag 0x43E0000000000000) (return (if (< bits 0) -9223372036854775808 9223372036854775807)))
+        (let* ((x f64 (bits->f64 bits)) (q i64 (f64->i64 x)) (fraction f64 (f64- x (i64->f64 q))))
+          (return (+ q (- 1 (+ (f64-lt fraction 0.5) (f64-lt fraction -0.5))))))))
+    ;; Convert using the signed remainder and round exact halves away from zero.
+    (def- ref_rational ((px i64) (scale i64)) -> i64
+      (if (or (< scale 16) (> scale 128) (< px -36028797018963967) (> px 36028797018963967)) (return -2147483649))
+      (let* ((num i64 (* px 256)) (base i64 (sdiv num scale)) (rem i64 (* 2 (srem num scale)))
+             (q i64 (+ base (- (if (>= rem scale) 1 0) (if (<= rem (- 0 scale)) 1 0)))))
+        (return (if (or (< q -536870912) (> q 536870911)) -2147483649 q))))
+    ;; u * u * (3 - 2u) for curve 1, and 1 - (1 - u)^3 for curve 10.
+    (def- ref_ease ((curve i64) (u i64)) -> i64
+      (let* ((x f32 (bits->f32 u)) (y f32 (f32- 1.0 x)))
+        (return (if (= curve 1) (f32->bits (f32* (f32* x x) (f32- 3.0 (f32* 2.0 x)))) (f32->bits (f32- 1.0 (f32* (f32* y y) y)))))))
+    ;; The Java branches for the tint of one view: mode 0 tint, 1 restore, 2 app foreground.
+    (def- ref_tint ((in i64)) -> i64
+      (let* ((mode i64 (bit-and in 3)) (image i64 (bit-and in 8)) (icon i64 (if (= (bit-and in 192) 192) 1 0))
+             (fg i64 (if (= (bit-and in 320) 320) 1 0)) (filter i64 (bit-and (shr in 9) 1)))
+        (cond ((or (< in 0) (> in 8191) (= mode 3)) (return 0))
+              ((and (= mode 1) (!= image 0)) (return (if (= (+ icon fg) 2) 6 (if (!= (bit-and in 2048) 0) 2 0))))
+              ((= mode 1)
+               (return (if (and (!= (bit-and in 32) 0) (= fg 0)) 8 (if (!= (bit-and in 48) 0) 16 (if (!= (bit-and in 4) 0) 32 0)))))
+              ((!= (bit-and in 4) 0) (return 16))
+              ((and (!= image 0) (= mode 0) (or (= (bit-and in 64) 0) (= icon 1)))
+               (return (+ filter (if (= (bit-and in 1024) 0) 2 0))))
+              ((and (!= image 0) (= mode 2) (= icon 1)) (return (+ filter (if (or (= filter 1) (= (bit-and in 4096) 0)) 6 0))))
+              (t (return 0)))))))
+
+;; The symbol called name.
+(def- symbol ((name str)) -> any (car (parse-lisp name)))
+
+;; f on each item of xs. The improper tail of a pair is kept.
+(def- each ((f (fn (any) any)) (xs any)) -> any
+  (if (pairp xs) (cons (funcall f (car xs)) (each f (cdr xs))) xs))
+
+;; x with each name replaced by the value beside it.
+(def- replace ((x any) (names any) (vals any)) -> any
+  (cond ((pairp x) (each (lambda ((y any)) -> any (replace y names vals)) x))
+        ((or (null names) (null x)) x)
+        ((eq x (car names)) (car vals))
+        (t (replace x (cdr names) (cdr vals)))))
+
+;; One store or check of each word from p[k] on.
+(def- word-forms ((op any) (p any) (at any) (k i64) (words any) (id i64)) -> any
+  (if (null words) nil
+    (let ((i `(+ ,at ,k)) (x (expand (car words) id)))
+      (cons (if (eq op 'put) `(ptr-put-i64! ,p ,i ,x) `(call-leaf check m ,id ,x (ptr-load-i64 ,p ,i)))
+            (word-forms op p at (+ k 1) (cdr words) id)))))
+
+;; The body of a `for`, once per row. A failure reports the number of its row in the low byte of id.
+(def- row-forms ((names any) (rows any) (body any) (id i64)) -> any
+  (cond ((null rows) nil)
+        ((not (= (len names) (len (car rows))))
+         (error (cat "test_android_sdk_pure: row " (str (car rows)) " does not fit " (str names))))
+        (t (append (each (lambda ((x any)) -> any (expand (replace x names (car rows)) id)) body)
+                   (row-forms names (cdr rows) body (+ id 1))))))
+
+;; The return value is the first column; remaining columns are the leaf arguments.
+(def- check-rows ((leaf any) (rows any) (id i64)) -> any
+  (if (null rows) nil
+    (let ((r (car rows)))
+      (cons (expand `(is ,(car r) (sdk ,leaf ,@(cdr r))) id) (check-rows leaf (cdr rows) (+ id 1))))))
+
+;; Plain Alien-S for a case statement or expression.
+(def- expand ((x any) (id i64)) -> any
+  (let ((op (if (pairp x) (car x) nil)) (deep (lambda ((y any)) -> any (expand y id))))
+    (cond ((not (pairp x)) x)
+          ((eq op 'sdk) `(call-leaf ,(symbol (cat "am_sdk_s_" (str (cadr x)))) ,@(each deep (cdr (cdr x)))))
+          ((eq op 'is) `(call-leaf check m ,id ,(expand (cadr x) id) ,(expand (nth 2 x) id)))
+          ((or (eq op 'put) (eq op 'mem)) `(progn ,@(word-forms op (cadr x) (nth 2 x) 0 (cdr (cdr (cdr x))) id)))
+          ((eq op 'txt) `(set! n (call-leaf poke txt (bytes ,(cadr x)))))
+          ((eq op 'for) `(progn ,@(row-forms (cadr x) (nth 2 x) (cdr (cddr x)) id)))
+          ((eq op 'checks) `(progn ,@(check-rows (cadr x) (cddr x) id)))
+          (t (each deep x)))))
+
+;; Statement k of group g reports as g * 65536 + k * 256 + row.
+(def- statements ((xs any) (id i64)) -> any
+  (if (null xs) nil (cons (expand (car xs) id) (statements (cdr xs) (+ id 256)))))
+
+;; The leaf that runs one group over its own memory at m, and returns its failures.
+(def- group-leaf ((g i64) (cases any)) -> any
+  `(def- ,(symbol (cat "group" (str g))) ((m i64)) -> i64
+     (let-mv ((a (ptr i64 mut)) (b (ptr i64 mut))) (call-leaf words (+ m 1024) (+ m 2048))
+       (let-mv ((c (ptr i64 mut)) (none (ptr i64 mut))) (call-leaf words (+ m 3072) 0)
+         (let-mv ((txt (ptr u8 mut)) (raw (ptr i64 mut))) (call-leaf text (+ m 4096) (+ m 4096))
+           (let-mv ((none8 (ptr u8 mut)) (count (ptr i64 mut))) (call-leaf text 0 m)
+             (let ((i i64 0) (n i64 0) (v i64 0))
+               ,@(statements cases (* g 65536))
+               (return (ptr-load-i64 count 0)))))))))
+
+;; Calls of every group from g on, at 8 KiB each. The final group also owns the merge buffers.
+(def- group-calls ((g i64) (count i64)) -> any
+  (if (= g count) nil
+    (cons `(set! bad (+ bad (call-leaf ,(symbol (cat "group" (str g))) (+ m ,(* g 8192))))) (group-calls (+ g 1) count))))
+
+;; The leaf of each group.
+(def- group-leaves ((gs (list (pair str any))) (g i64)) -> any
+  (if (null gs) nil (cons (group-leaf g (cdr (car gs))) (group-leaves (cdr gs) (+ g 1)))))
+
+;; The entry allocates scratch plus two guard pages, and exits with the first boundary failure code.
+(def- program ((a64 bool) (full bool) (page i64)) -> any
+  (let* ((trap (if a64 "a64-svc0" "x64-syscall0")) (sys (symbol trap)) (brk (if a64 214 12))
+         (protect (if a64 226 10)) (quit (if a64 93 60)) (gs (groups)) (size (+ (* 8192 (len gs)) (* 3 4099 8))))
+    (append (append (helpers trap (if a64 64 1) (if full 1 4093))
+              (append (xform/transform-helpers) (append (layout/layout-helpers) (append (viewport/viewport-helpers) (streams/state-helpers)))))
+      (append (group-leaves gs 0)
+        `((def sdk_pure_main () -> i64
+            (let* ((m i64 (bit-and (+ (,sys ,brk 0 0 0 0) 15) -16))
+                   (base i64 (bit-and (+ m ,(+ size (- page 1))) ,(- 0 page)))
+                   (first i64 (+ base ,page)) (second i64 (+ base ,(* 3 page)))
+                   (end i64 (+ base ,(* 4 page))) (bad i64 0))
+              (if (!= (,sys ,brk end 0 0 0) end) (return (,sys ,quit 2 0 0 0)))
+              (if (or (!= (,sys ,protect first ,page 0 0) 0) (!= (,sys ,protect second ,page 0 0) 0))
+                (return (,sys ,quit 3 0 0 0)))
+              (let ((guard i64 (call-leaf sdk_guard_cases first second)))
+                (if (!= guard 0) (return (,sys ,quit guard 0 0 0))))
+              (call-leaf clear_scratch m ,(/ size 8))
+              ,@(group-calls 0 (len gs))
+              (return (,sys ,quit (if (= bad 0) 0 1) 0 0 0)))))))))
+
+;; Print a failure and return 1, or return 0 when ok holds.
+(def- expect ((ok bool) (what str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_android_sdk_pure: " what)) 1)))
+
+;; Run a command and return 1 with its output when it fails.
+(def- run ((what str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv ""))) (expect (= (at r 0) 0) (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
+
+;; The little-endian word at i as hexadecimal digits.
+(def- word-hex ((x str) (i i64) (k i64) (acc str)) -> str
+  (if (= k 8) (cat "0x" acc) (word-hex x i (+ k 1) (cat (s/bytes-to-hex (sub x (+ i k) (+ i k 1))) acc))))
+
+;; Name each failed check of the output, which is 24 bytes per failure.
+(def- report ((out str) (i i64) (bad i64)) -> i64 !io
+  (if (> (+ i 24) (len out)) bad
+    (let* ((id (+ (byte out i) (* 256 (+ (byte out (+ i 1)) (* 256 (byte out (+ i 2))))))) (group (nth (/ id 65536) (groups)))
+           (form (str (nth (mod (/ id 256) 256) (cdr group)))))
+      (report out (+ i 24)
+        (+ bad (expect nil (cat (car group) ", row " (str (mod id 256)) ": want " (word-hex out (+ i 8) 0 "")
+                                ", got " (word-hex out (+ i 16) 0 "") " in " (sub form 0 (if (> (len form) 300) 300 (len form))))))))))
+
+;; Names of the leaves that the source exports.
+(def- leaf-names ((parts (list str))) -> (list str)
+  (if (null parts) nil (cons (car (s/split-ws (car parts))) (leaf-names (cdr parts)))))
+
+;; Count the leaves that no case calls.
+(def- check-covered ((names (list str)) (cases str) (bad i64)) -> i64 !io
+  (if (null names) bad
+    (check-covered (cdr names) cases
+      (+ bad (expect (or (s/contains cases (cat "(sdk " (car names) " "))
+                         (s/contains cases (cat "(checks " (car names) " "))) (cat "no case calls " (car names)))))))
+
+;; Build a freestanding probe with the same flags for the baseline and each mutant.
+(def- compile-cases ((file str) (exe str) (a64 bool)) -> (? str) (!io !fs !exec)
+  (if (= 0 (run "leaf cases do not build"
+            (list "build/alien" "--target" (if a64 "aarch64-none" "x86-64-none") "-O2" "--allow-fp-simd" "--allow-syscall"
+                  "--file" file "--out-elf" exe "--entry" "sdk_pure_main")))
+    (progn (sh/chmod "+x" exe) exe) nil))
+
+;; Compile and run the same cases over a sampled or exhaustive f32 domain.
+(def- build-cases ((dir str) (src str) (a64 bool) (full bool)) -> (? str) (!io !fs !fs-ro !exec)
+  (let* ((file (cat dir (if full "/full.als" "/cases.als"))) (exe (cat dir (if full "/full" "/cases")))
+         (pg (sh/exec-cmd (list "getconf" "PAGESIZE") "")) (page (or (s/parse-int-strict (s/trim (at pg 1))) 0)))
+    (if (not (and (= (at pg 0) 0) (>= page 4096) (= (fxand page (- page 1)) 0)))
+      (progn (print-err "[FAIL] Android SDK guard pages: getconf PAGESIZE failed") nil)
+      (progn
+        (write-file file (cat src "\n" (read-file "tests/touch/unit/android_sdk/guard_cases.als") "\n"
+                              (string-join (map-str (program a64 full page)) "\n") "\n"))
+        (compile-cases file exe a64)))))
+
+;; Require zero exit and byte-exact output. Decode assertion records on failure.
+(def- check-case-exit ((r (vec any)) (name str)) -> i64 !io
+  (+ (report (at r 1) 0 0)
+     (expect (and (= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) ""))
+             (cat name " stopped with rc=" (str (at r 0)) "\n" (at r 2)))))
+
+;; Memcheck is opt-in through PATH. Do not rediscover it in HOME or through relative PATH entries.
+(def- find-memcheck ((dirs (list str))) -> (? str) (!fs-ro !exec)
+  (if (null dirs) nil
+    (let* ((dir (car dirs)) (path (sh/path-join dir "valgrind")))
+      (if (and (s/starts-with dir "/") (sh/safe-exe-p path)) path (find-memcheck (cdr dirs))))))
+
+;; Run the sampled corpus under Memcheck, then exhaust the 32-bit rounding domain natively.
+(def- full-cases ((dir str) (src str) (a64 bool) (exe str)) -> (vec i64) (!io !fs !fs-ro !exec)
+  (let* ((vg (find-memcheck (s/split-str (or (sh/getenv "PATH") "") ":")))
+         (mem (if (null vg) (progn (print "[SKIP] Android SDK Memcheck: valgrind not found") 0)
+                (let ((bad (check-case-exit
+                             (sh/exec-timeout 120 (list (cons "DEBUGINFOD_URLS" ""))
+                               (list (str vg) "-q" "--error-exitcode=97" "--leak-check=full" exe) "") "Memcheck")))
+                  (if (= bad 0) (print "[OK] Android SDK Memcheck: 0 errors, 0 leaks") nil)
+                  bad)))
+         (full-exe (build-cases dir src a64 t))
+         (bad (if (null full-exe) 1
+                (check-case-exit (sh/exec-timeout 240 nil (list (str full-exe)) "") "exhaustive f32 cases"))))
+    (if (= bad 0) (print "[OK] Android SDK: exhaustive 2^32 f32_round sweep") nil)
+    (vec (+ mem bad) (if (null vg) 1 0))))
+
+;; Build and run the shipped leaves on the native Linux host. Return failures, skips, and baseline-ran.
+(def- check-leaves ((dir str) (src str) (names (list str)) (full bool)) -> (vec i64) (!io !fs !fs-ro !exec)
+  (let* ((os (sh/exec-cmd (list "uname" "-sm") "")) (a64 (s/contains (at os 1) "aarch64"))
+         (gaps (check-covered names (str (groups)) 0)))
+    (if (not (s/starts-with (at os 1) "Linux"))
+      (progn (print "[SKIP] test_android_sdk_pure: leaf cases: Linux not found") (vec gaps 1 0))
+      (let ((exe (build-cases dir src a64 nil)))
+        (if (null exe) (vec (+ gaps 1) 0 0)
+          (let* ((bad (check-case-exit (sh/exec-timeout 60 nil (list (str exe)) "") "leaf cases"))
+                 (extra (if (and full (= bad 0)) (full-cases dir src a64 (str exe)) (vec 0 0))))
+            (vec (+ gaps bad (at extra 0)) (at extra 1) 1)))))))
+
+;; The text of each form.
+(def- map-str ((forms any)) -> (list str)
+  (if (null forms) nil (cons (str (car forms)) (map-str (cdr forms)))))
+
+;; Pin all 56 generated C ABI declarations, including the leaves not called directly by JNI.
+(def- prototype-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (prototype-lines (cdr lines) (if (s/starts-with (car lines) "int64_t am_sdk_s_") (cons (car lines) acc) acc))))
+
+;; Compare only the declarations, not unrelated generic header comments.
+(def- same-prototypes ((header str)) -> bool
+  (let* ((lines (prototype-lines (s/split-lines header) nil))
+         (sha (digest/sha256-hex (cat (string-join lines "\n") "\n"))))
+    (equal sha "cfd74ec90687affbabf687b46a199ec61dc8339d89aa2e61221b83bd85d14546")))
+
+;; Build and verify each shipping object. All must emit the same header and retain the existing public ABI.
+(def- check-objects ((dir str) (names (list str)) (targets (list (list str))) (header str) (bad i64) (skips i64))
+  -> (vec i64) (!io !fs-ro !exec)
+  (if (null targets) (vec bad skips)
+    (let* ((h (cat dir "/am_sdk_leaf_s.h")) (tgt (car (car targets))) (obj (cat dir "/" tgt ".o"))
+           (built (run (cat tgt " object")
+                    (append (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                  "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--emit-header" h
+                                  "--out-obj" obj "--target")
+                            (car targets))))
+           (txt (if (= built 0) (read-file h) ""))
+           (a64 (s/starts-with tgt "aarch64")) (abi (if (= built 0) (audit/audit-object obj names a64) -1)))
+      (if (or (= abi 0) (= abi 2))
+        (print (cat "[OK] Android SDK " tgt ": ELF64, 56 hidden, 0 UND" (if (and a64 (= abi 0)) ", no x18/x28" ""))) nil)
+      (check-objects dir names (cdr targets) txt
+        (+ bad built (expect (>= abi 0) (cat tgt " object audit"))
+           (expect (or (equal header "") (equal header txt)) (cat tgt " header differs"))
+           (expect (same-prototypes txt) (cat tgt " C ABI prototypes differ from the reference")))
+        (+ skips (if (> abi 0) 1 0))))))
+
+;; Compare the mutation roster to the actual difference between SDK exports and JNI call sites.
+(def- non-jni ((names (list str)) (jni str)) -> (list str)
+  (if (null names) nil
+    (let ((rest (non-jni (cdr names) jni)))
+      (if (s/contains jni (cat "am_sdk_s_" (car names) "(")) rest (cons (car names) rest)))))
+
+;; Extract the leaf name from each mutation row.
+(def- fault-names ((rows (list (vec str)))) -> (list str)
+  (if (null rows) nil (cons (at (car rows) 0) (fault-names (cdr rows)))))
+
+;; Exit 1 plus an assertion record is a kill. A crash, timeout or build failure is not.
+(def- replay-faults ((dir str) (src str) (rows (list (vec str))) (a64 bool)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null rows) 0
+    (let* ((row (car rows)) (name (at row 0)) (mutated (faults/plant-fault src row))
+           (file (cat dir "/mutant.als"))
+           (exe (if mutated (progn (write-file file mutated) (compile-cases file (cat dir "/mutant") a64)) nil))
+           (r (if exe (sh/exec-timeout 60 nil (list (str exe)) "") (vec -1 "" ""))))
+      (if (and (= (at r 0) 1) (>= (len (at r 1)) 24) (= (mod (len (at r 1)) 24) 0) (equal (at r 2) ""))
+        (progn (print (cat "[OK] SDK non-JNI mutant killed: " name)) (replay-faults dir src (cdr rows) a64))
+        (expect nil (cat "SDK non-JNI mutant survived or drifted: " name " (rc=" (str (at r 0)) ")"))))))
+
+;; Reject duplicate or stale rows, and do not replay faults on a skipped baseline.
+(def- check-faults ((dir str) (names (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rows (faults/non-jni-faults)) (jni (read-file "ext/touch/android/sdk/gen_sdk_jni.aln"))
+         (want (non-jni names jni)) (got (fault-names rows))
+         (a64 (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64")))
+    (if (not (and (= (len want) 22) (= (len got) 22) (equal (s/sort-strings want) (s/sort-strings got))))
+      (expect nil "SDK non-JNI mutation roster does not match the shipped JNI boundary")
+      (let ((bad (replay-faults dir (read-file (cat dir "/cases.als")) rows a64)))
+        (if (= bad 0) (print "[OK] Android SDK: 22/22 non-JNI leaf faults killed") nil)
+        bad))))
+
+;; Every check in one scratch folder. Returns the number of failures.
+(def- run-all ((dir str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "ext/touch/android/sdk/am_sdk_leaf_s.aln"))
+         (mutants (member "--mutants" (cdr (sys-argv))))
+         (names (leaf-names (cdr (s/split-str src "\n(def am_sdk_s_"))))
+         (cases (check-leaves dir src names full))
+         (objs (check-objects dir names
+                 (list (list "x86-64-linux") (list "aarch64-linux") (list "aarch64-linux-android" "--android-api" "28")
+                       (list "x86-64-linux-android" "--android-api" "28")) "" 0 0))
+         (bad (if (and mutants (= (at cases 0) 0) (= (at cases 2) 1)) (check-faults dir names) 0)))
+    (if (= (+ (at cases 0) (at objs 0) bad) 0)
+      (progn (print (if (= (+ (at cases 1) (at objs 1)) 0) "[PASS] test_android_sdk_pure" "[PASS-WITH-SKIPS] test_android_sdk_pure")) 0)
+      1)))
+
+;; Entry point, from the root of the checkout.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (or (null args) (equal args (list "--full")) (equal args (list "--mutants"))
+            (equal args (list "--full" "--mutants")))
+      (sh/with-temp-dir "android-sdk-pure" (lambda ((dir str)) -> i64
+        (run-all dir (equal (car args) "--full"))))
+      (progn (print-err "usage: test_android_sdk_pure.aln [--full] [--mutants]") 1))))

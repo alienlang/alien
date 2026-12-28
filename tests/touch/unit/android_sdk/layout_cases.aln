@@ -1,0 +1,93 @@
+;;; Native layout oracles for full signed-width input, independently of JNI's argument narrowing.
+(module android_sdk.layout_cases
+  (export layout-helpers layout-cases)
+
+  ;; Explicitly clamp like the original LayoutParams implementation.
+  (def layout-helpers () -> any
+    '((def- i32_arg ((x i64)) -> i64 (return (sar (shl x 32) 32)))
+      (def- pair32 ((x i64) (y i64)) -> i64 (return (bit-or (bit-and x 0xFFFFFFFF) (shl y 32))))
+      (def- nonneg ((x i64)) -> i64 (return (if (< x 0) 0 x)))
+      (def- resolve_size ((requested i64) (parent i64) (flags i64)) -> i64
+        (cond ((!= (bit-and flags 1) 0) (return (call-leaf nonneg requested)))
+              ((= (bit-and flags 2) 0) (return 0))
+              ((= requested -1) (return parent))
+              (t (return (call-leaf nonneg requested)))))
+      (def- pick_dim ((p (ptr i64)) (seed i64) (snap i64)) -> i64
+        (return (if (= (bit-and seed 1) 1) snap (ptr-load-i64 p (bit-and (shr seed 1) 7)))))
+      (def- px_q4 ((p i64) (d f32)) -> i64
+        (return (call-leaf ref_round (f32->bits (f32* (f32/ (i64->f32 p) d) 16.0)))))
+      (def- clamp_q4 ((q i64) (m i64)) -> i64
+        (let ((q0 i64 (call-leaf nonneg q)))
+          (if (and (> m 0) (< m q0)) (set! q0 m))
+          (return (if (> q0 536870911) 536870911 q0))))
+      (def- frame_action ((w i64) (h i64) (positions i64) (layout i64) (measured i64) (actual i64)
+                          (wanted i64) (flags i64)) -> i64
+        (let ((idle i64 (bit-and flags 4)) (requested i64 (bit-and flags 2))
+              (size i64 (call-leaf pair32 (call-leaf nonneg w) (call-leaf nonneg h))))
+          (cond ((= (bit-and flags 1) 0) (return 5))
+                ((and (= layout size) (= positions wanted)) (return 0))
+                ((!= layout size) (return (if (or (!= idle 0) (= requested 0)) 2 4)))
+                ((and (= requested 0) (= measured size) (= actual size)) (return 1))
+                (t (return (if (!= idle 0) 3 4))))))))
+
+  ;; Preserve the old 2M-case reference families and assert every child action was reached.
+  (def- child-cases () -> any
+    '((put c 0 -2147483648 -5 -1 0 3 7 4096 2147483647)
+      (set! i 0)
+      (while (< i (call-leaf sample_count 20000 2000000))
+        (set! v (call-leaf next_bits v))
+        (let ((x i64 (ptr-load-i64 c (bit-and v 7))) (y i64 (ptr-load-i64 c (bit-and (shr v 3) 7)))
+              (w i64 (ptr-load-i64 c (bit-and (shr v 6) 7))) (h i64 (ptr-load-i64 c (bit-and (shr v 9) 7)))
+              (f i64 (bit-and (shr v 12) 7)))
+          (set! v (call-leaf next_bits v))
+          (let* ((cw i64 (call-leaf nonneg w)) (ch i64 (call-leaf nonneg h))
+                 (pos i64 (call-leaf pair32 (call-leaf pick_dim c v x) (call-leaf pick_dim c (shr v 4) y)))
+                 (lay i64 (call-leaf pair32 (call-leaf pick_dim c (shr v 8) cw) (call-leaf pick_dim c (shr v 12) ch)))
+                 (msr i64 (call-leaf pair32 (call-leaf pick_dim c (shr v 16) cw) (call-leaf pick_dim c (shr v 20) ch)))
+                 (act i64 (call-leaf pair32 (call-leaf pick_dim c (shr v 24) cw) (call-leaf pick_dim c (shr v 28) ch)))
+                 (want i64 (call-leaf frame_action w h pos lay msr act (call-leaf pair32 x y) f)))
+            (is want (sdk child_frame_plan x y w h pos lay msr act f)) (put a want (+ (ptr-load-i64 a want) 1))))
+        (set! i (+ i 1)))
+      (for (act) ((0) (1) (2) (3) (4) (5))
+        (is 1 (if (> (ptr-load-i64 a act) (call-leaf sample_count 10 1000)) 1 0)))
+      (set! i 0)
+      (while (< i (call-leaf sample_count 20000 2000000))
+        (set! v (call-leaf next_bits v))
+        (let* ((rw i64 (ptr-load-i64 c (bit-and v 7))) (rh i64 (ptr-load-i64 c (bit-and (shr v 3) 7)))
+               (pw i64 (ptr-load-i64 c (+ 3 (urem (shr v 6) 5)))) (ph i64 (ptr-load-i64 c (+ 3 (urem (shr v 21) 5))))
+               (f i64 (bit-and (shr v 36) 7)) (cw i64 (call-leaf resolve_size rw pw f)) (ch i64 (call-leaf resolve_size rh ph f))
+               (mw i64 (call-leaf pick_dim c (shr v 39) cw)) (mh i64 (call-leaf pick_dim c (shr v 43) ch)))
+          (put b 0 -9 -9) (is (if (and (= (bit-and f 4) 0) (= mw cw) (= mh ch)) 0 1) (sdk layout_op 1 rw rh f 0 pw ph mw mh b))
+          (mem b 0 cw ch))
+        (set! i (+ i 1)))
+      (is 0 (sdk layout_op 1 5 5 1 0 0 0 5 5 none))))
+
+  ;; A wider-than-Java product oracle and the full slow-path width clamp.
+  (def- image-measured-cases () -> any
+    '((put c 0 -2147483648 -1 0 1 2047 2048 2049 46341 65536 2147483647)
+      (put c 16 0x3F400000 0x3F800000 0x3FC00000 0x40000000 0x40280000 0x40300000 0x40600000
+        (f32->bits 1.3312501) (f32->bits 7.77))
+      (set! i 0)
+      (while (< i (call-leaf sample_count 20000 2000000))
+        (set! v (call-leaf next_bits v))
+        (let* ((x i64 (if (< i 100) (ptr-load-i64 c (urem i 10)) (- (urem v 4300) 100)))
+               (y i64 (if (< i 100) (ptr-load-i64 c (udiv i 10)) (if (= (bit-and i 1) 1) x (- (urem (shr v 32) 4300) 100))))
+               (budget i64 (if (= (bit-and i 2) 2) 16777216 (- (urem (call-leaf next_bits v) 70000000) 100)))
+               (need f64 (f64* 4.0 (f64* (i64->f64 x) (i64->f64 y)))))
+          (is (if (and (> x 0) (> y 0) (= (f64-le need (i64->f64 budget)) 1)) (f64->i64 need) 0)
+            (sdk img_asset_op none8 0 6 x y budget none)))
+        (set! i (+ i 1)))
+      (set! i 0)
+      (while (< i (call-leaf sample_count 20000 2000000))
+        (set! v (call-leaf next_bits v))
+        (let* ((w i64 (if (= (bit-and i 2) 0) (call-leaf i32_arg v) (- (urem v 5000) 10)))
+               (h i64 (if (= (bit-and i 2) 0) (call-leaf i32_arg (shr v 32)) (- (urem (shr v 32) 5000) 10)))
+               (mx i64 (if (= (bit-and i 1) 1) (- (urem v 100000) 1000) (call-leaf i32_arg (call-leaf next_bits v))))
+               (db i64 (ptr-load-i64 c (+ 16 (urem (shr v 13) 9)))) (d f32 (bits->f32 db)))
+          (is (call-leaf pair32 (call-leaf clamp_q4 (call-leaf px_q4 w d) mx) (call-leaf clamp_q4 (call-leaf px_q4 h d) 0))
+            (sdk measured_q4 w h mx db)))
+        (set! i (+ i 1)))))
+
+  ;; Both native groups use distinct buffers but one deterministic seed per group.
+  (def layout-cases () -> any
+    (cons '(set! v 88172645463325252) (append (child-cases) (image-measured-cases)))))

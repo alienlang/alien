@@ -1,0 +1,96 @@
+(module android_sdk.java_source
+  (import sh :as sh)
+  (export j-code! paths! exec-bind! exec-ok! let-ok! emit-java)
+
+  ;; Fail expansion on malformed fixture rows.
+  (def- m-arity (ctx form want)
+    (if (fx= (len form) want) t (error (cat ctx ": wrong arity in " (str form)))))
+
+  ;; Emit a labeled assertion or a JNI result check.
+  (def- j-row (tag r)
+    (cond
+      ((eq tag ':chk)
+       (m-arity "j-code! :chk" r 2)
+       (let ((c (car r))) (cat "    chk(" (if (pairp c) (bytes-concat c) c) ", \"" (cadr r) "\");\n")))
+      ((eq tag ':tmc)
+       (m-arity "j-code! :tmc" r 3)
+       (cat "    chk(TextMeasureCache." (car r) " == " (cadr r) ", \"" (nth 2 r) "\");\n"))
+      (t (error (cat "j-code!: unknown tag " (str tag))))))
+
+  ;; Measure a probe loop using the same allocation counter and iteration count as the no-op control.
+  (def- alloc-row (x)
+    (m-arity "j-code! :alloc" x 5)
+    (let* ((min-v (nth 1 x)) (max-v (nth 2 x)) (lbl (nth 3 x)) (body (nth 4 x))
+           (upd-max (if (stringp max-v) (cat " if (d > " max-v ") " max-v " = d;") "")))
+      (cat "      long " lbl "0 = stmx.getThreadAllocatedBytes(tid);\n"
+           "      for (int k = 0; k < 100000; k++) { " body " }\n"
+           "      long " lbl "1 = stmx.getThreadAllocatedBytes(tid); chk(" lbl "0 >= 0L && "
+           lbl "1 >= " lbl "0, \"" lbl " >= 0\");\n"
+           "      d = (" lbl "1 - " lbl "0) - (m1 - m0); if (d < " min-v ") " min-v " = d;" upd-max "\n")))
+
+  ;; Join rows in one pass without rebuilding a growing prefix.
+  (def- j-rows (tag rows acc)
+    (if (null rows) (bytes-concat (reverse acc)) (j-rows tag (cdr rows) (cons (j-row tag (car rows)) acc))))
+
+  ;; Named steps keep batch setup, teardown and exact exits in the same order as the trace rows.
+  (def- trace-step (row)
+    (if (stringp row) row
+      (let ((tag (car row)) (args (cdr row)))
+        (cond ((eq tag 'backend) (m-arity "backend" args 0)
+               "AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));")
+              ((eq tag 'begin) (m-arity "begin" args 0) "b.beginApplyBatch();")
+              ((eq tag 'end) (m-arity "end" args 0) "b.endApplyBatch();")
+              ((eq tag 'destroy) (m-arity "destroy" args 0) "b.destroy();")
+              ((eq tag 'ok) (m-arity "ok" args 0) "return 0;")
+              ((eq tag 'exit) (m-arity "exit" args 2)
+               (cat "if (" (cadr args) ") return " (str (car args)) ";"))
+              (t (error (cat "unknown Java trace step: " (str tag))))))))
+
+  ;; A trace uses a shared indent and emits one Java line per row.
+  (def- trace-lines (pad rows acc)
+    (if (null rows) (bytes-concat (reverse acc))
+      (trace-lines pad (cdr rows) (cons (cat pad (trace-step (car rows)) "\n") acc))))
+
+  ;; Coalesce adjacent literals while preserving the position of runtime splices.
+  (def- j-items (items lits acc)
+    (if (null items)
+      (reverse (if (null lits) acc (cons (bytes-concat (reverse lits)) acc)))
+      (let* ((x (car items)) (tag (if (pairp x) (car x) nil)))
+        (cond ((stringp x) (j-items (cdr items) (cons (cat x "\n") lits) acc))
+              ((eq tag ':alloc) (j-items (cdr items) (cons (alloc-row x) lits) acc))
+              ((or (eq tag ':chk) (eq tag ':tmc)) (j-items (cdr items) (cons (j-rows tag (cdr x) nil) lits) acc))
+              ((eq tag ':trace)
+               (j-items (cdr items) (cons (trace-lines (cadr x) (cddr x) nil) lits) acc))
+              (t (j-items (cdr items) nil (cons x (if (null lits) acc (cons (bytes-concat (reverse lits)) acc)))))))))
+
+  ;; Build Java source from lines and assertion rows without copying each literal at run time.
+  (defmacro j-code! (&rest items)
+    (let ((parts (j-items items nil nil)))
+      (if (and (pairp parts) (null (cdr parts)) (stringp (car parts))) (car parts) (cons 'cat parts))))
+
+  ;; Join a shared directory with each file name without evaluating the base twice.
+  (def- path-forms (base rels acc)
+    (if (null rels) (reverse acc) (path-forms base (cdr rels) (cons `(sh/path-join ,base ,(car rels)) acc))))
+  (defmacro paths! (base &rest rels)
+    (let ((b `b#)) `(let ((,b ,base)) (list ,@(path-forms b rels nil)))))
+
+  ;; Print stdout and stderr on a command failure; return -1 to short-circuit the gate.
+  (defmacro exec-bind! (r-var cmd fail-tag &rest body)
+    `(let ((,r-var (sh/exec-cmd ,cmd "")))
+       (if (= (at ,r-var 0) 0) (progn ,@body)
+         (progn (print-err (cat "[FAIL] " ,fail-tag ":\n" (at ,r-var 1) (at ,r-var 2))) -1))))
+  (defmacro exec-ok! (cmd fail-tag &rest body)
+    (let ((r `r#)) `(exec-bind! ,r ,cmd ,fail-tag ,@body)))
+
+  ;; Bind successful gate results in order, stopping at the first negative result.
+  (def- m-let-ok (tmp binds body)
+    (if (null binds) (cons 'progn body)
+      (let* ((b (car binds)) (_ (m-arity "let-ok! binding" b 2))
+             (v (if (eq (car b) '_) tmp (car b))) (rest (m-let-ok tmp (cdr binds) body)))
+        `(let ((,v ,(cadr b))) (if (fx< ,v 0) -1 ,rest)))))
+  (defmacro let-ok! (binds &rest body) (let ((tmp `r#)) (m-let-ok tmp binds body)))
+
+  ;; Write a Java source file and create its package directory if needed.
+  (def emit-java ((dir str) (rel str) (body str)) -> i64 (!fs !exec)
+    (let ((p (sh/path-join dir rel)))
+      (sh/mkdir-p (sh/dirname p)) (write-file p body) 0)))

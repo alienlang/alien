@@ -1,0 +1,377 @@
+;;; Reopen, asset, editor, IME and clip JVM probes.
+
+(module android_sdk.reopen
+  (import android_sdk.java_source :only (j-code!))
+  (export jvm-reopen-probes jvm-reopen-later-probes jvm-reopen-nested-probe jvm-reopen-setter-probe jvm-late-reentry-probes jvm-moved-restore-probe jvm-asset-paths jvm-native-events jvm-editor-focus jvm-ime-retries jvm-ime-detach jvm-ime-retire jvm-clip-hosts jvm-rounded-box)
+
+  (def jvm-reopen-probes () -> str
+    (j-code!
+      "  /* 249: a nested drain paints the later node, whose callback reopens a batch and stages it again. */"
+      "  private static int reopenPaintProbe(Context ctx) {" "    for (boolean abort : new boolean[]{false, true}) {"
+      (:trace "      " (backend) "AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");"
+      "Runnable[] h1 = armBg(b, 900), h2 = armBg(b, 901);" (begin) "b.setPropInt(900, AmProtocol.PROP_BG_RGBA, 0x333333FF);"
+      "b.setPropInt(901, AmProtocol.PROP_BG_RGBA, 0x333333FF);" "boolean low = slotOf(bg, 900) < slotOf(bg, 901);" "long late = low ? 901 : 900;"
+      "Runnable[] first = low ? h1 : h2, second = low ? h2 : h1;" "b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x010101FF);" "first[0] = () -> {")
+      (:trace "        " (begin) (end))
+      "      };" "      second[0] = () -> {"
+      (:trace "        " (begin) "b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x444444FF);")
+      (:trace "      " "};" (end) "chk(first[0] == null && second[0] == null, \"hooks not reached\");"
+      "chk((Integer) field(b, \"applyBatchDepth\") == 1, \"batch not reopened\");" "AndroidViewTypes.NodeRecord rec = recOf(b, late);"
+      "if (colorOf(rec.view.getBackground()) != 0xFF010101 || !rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)")
+      "          || !bg.contains(late)) return 249;"
+      (:trace "      " "if (abort) b.onCandidateAborted();" "else b.endApplyBatch();"
+      (exit 249 "!painted(b, late, 0xFF444444) || !bg.isEmpty()") (destroy))
+      (:trace "    " "}" (ok))
+      "  }" "  /* 251: the callback destroys and recreates the later node in a batch it leaves open. */"
+      "  private static int reopenRecreateProbe(Context ctx) {"
+      (:trace "    " (backend) "AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");"
+      "Runnable[] h1 = armBg(b, 902), h2 = armBg(b, 903);" (begin) "b.setPropInt(902, AmProtocol.PROP_BG_RGBA, 0x333333FF);"
+      "b.setPropInt(903, AmProtocol.PROP_BG_RGBA, 0x333333FF);" "boolean low = slotOf(bg, 902) < slotOf(bg, 903);" "long late = low ? 903 : 902;"
+      "Runnable[] first = low ? h1 : h2;" "first[0] = () -> {")
+      (:trace "      " (begin) "b.destroyView(late);" "armBg(b, late);" "b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x444444FF);")
+      (:trace "    " "};" (end) "AndroidViewTypes.NodeRecord rec = recOf(b, late);"
+      "if (first[0] != null || colorOf(rec.view.getBackground()) != 0")
+      "        || !rec.hasFlag(TextMeasureCache.NF_BG_DIRTY) || !bg.contains(late)) return 251;"
+      (:trace "    " (end) (exit 251 "!painted(b, late, 0xFF444444) || !bg.isEmpty()")
+      "Runnable[] a1 = armAsset(b, ctx, 904), a2 = armAsset(b, ctx, 905);"
+      "AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");" (begin)
+      "b.setPropString(904, AmProtocol.PROP_ASSET_ID, \"drain904\");" "b.setPropString(905, AmProtocol.PROP_ASSET_ID, \"drain905\");"
+      "boolean head = slotOf(assets, 904) < slotOf(assets, 905);" "long tail = head ? 905 : 904;" "Runnable[] armed = head ? a1 : a2;"
+      "SHOWN.clear();" "armed[0] = () -> {")
+      (:trace "      " (begin) "b.destroyView(tail);" "armAsset(b, ctx, tail);"
+      "b.setPropString(tail, AmProtocol.PROP_ASSET_ID, \"drain\" + tail);")
+      (:trace "    " "};" (end) (exit 251 "armed[0] != null || SHOWN.containsKey(tail) || !assets.contains(tail)") (end)
+      (exit 251 "!Integer.valueOf(12).equals(SHOWN.get(tail)) || !assets.isEmpty()") (destroy) (ok))
+      "  }"))
+
+  ;; The asset drain stops the same way, and a batch left open by an earlier drain holds back the later ones.
+  (def jvm-reopen-later-probes () -> str
+    (j-code!
+      "  /* 250: a nested drain shows 12px on the later node, whose write reopens a batch and stages 24px. */"
+      "  private static int reopenAssetProbe(Context ctx) {" "    for (boolean abort : new boolean[]{false, true}) {"
+      (:trace "      " (backend) "AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");"
+      "Runnable[] h1 = armAsset(b, ctx, 906), h2 = armAsset(b, ctx, 907);" (begin)
+      "b.setPropString(906, AmProtocol.PROP_ASSET_ID, \"drain906\");" "b.setPropString(907, AmProtocol.PROP_ASSET_ID, \"drain907\");"
+      "boolean low = slotOf(assets, 906) < slotOf(assets, 907);" "long late = low ? 907 : 906;"
+      "Runnable[] first = low ? h1 : h2, second = low ? h2 : h1;" "cacheAsset(b, recOf(b, late), \"swap\" + late, 24);" "SHOWN.clear();"
+      "first[0] = () -> {")
+      (:trace "        " (begin) (end))
+      "      };" "      second[0] = () -> {"
+      (:trace "        " (begin) "b.setPropString(late, AmProtocol.PROP_ASSET_ID, \"swap\" + late);")
+      (:trace "      " "};" (end) "chk(first[0] == null && second[0] == null, \"hooks not reached\");"
+      "chk((Integer) field(b, \"applyBatchDepth\") == 1, \"batch not reopened\");"
+      (exit 250 "SHOWN.get(late) != 12 || !assets.contains(late)") "if (abort) b.onCandidateAborted();" "else b.endApplyBatch();"
+      (exit 250 "SHOWN.get(late) != (abort ? 12 : 24) || !assets.isEmpty()") (destroy))
+      (:trace "    " "}" (ok))
+      "  }" "  /* 252: a background callback leaves a batch open, so the asset drain that follows must not run. */"
+      "  private static int reopenBetweenProbe(Context ctx) {"
+      (:trace "    " (backend) "AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");"
+      "Runnable[] hook = armBg(b, 908);" "armAsset(b, ctx, 909);" (begin)
+      "b.setPropInt(908, AmProtocol.PROP_BG_RGBA, 0x333333FF);" "b.setPropString(909, AmProtocol.PROP_ASSET_ID, \"drain909\");"
+      "SHOWN.clear();" "hook[0] = () -> b.beginApplyBatch();" (end)
+      (exit 252 "hook[0] != null || SHOWN.containsKey(909L) || !assets.contains(909)") (end)
+      (exit 252 "!Integer.valueOf(12).equals(SHOWN.get(909L)) || !assets.isEmpty()") (destroy) (ok))
+      "  }" "  /* A publish owes a tint walk; a background callback (253) or a tint callback (254) leaves a batch open. The"
+      "   * walk stops and stays owed, so the publish after that batch tints the rest. */" "  private static int reopenTintProbe(Context ctx) {"
+      "    for (int code = 253; code <= 254; code++) {"
+      (:trace "      " (backend) "tab(b, 910);" "tab(b, 912);" "Runnable[] h1 = pair(b, ctx, 910), h2 = pair(b, ctx, 912);"
+      "AmProtocol.LongTable tinted = (AmProtocol.LongTable) field(b, \"tintedChromeNodes\");"
+      "boolean low = slotOf(tinted, 910) < slotOf(tinted, 912);" "long late = low ? 912 : 910;"
+      "Runnable[] hook = code == 253 ? armBg(b, 914) : low ? h1 : h2;" "if (code == 253) {")
+      (:trace "        " (begin) "b.setPropInt(914, AmProtocol.PROP_BG_RGBA, 0x333333FF);")
+      (:trace "      " "}" "hook[0] = () -> b.beginApplyBatch();" "b.onCommitPublished(1, 1, 1);"
+      "chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"tint batch not reopened\");"
+      "if (textColor(b, late + 1) != 0xFF123456 || !(Boolean) field(b, \"chromeDirty\")) return code;" (end)
+      "b.onCommitPublished(2, 2, 2);" "if (textColor(b, late + 1) != 0xFF1D192B) return code;" (destroy))
+      (:trace "    " "}" (ok))
+      "  }"))
+
+  ;; A publish tint callback leaves a batch open: the walk stops before a nested tab's text, directly or one level
+  ;; down (31). An ordinary batch still styles a new role at once (34); it runs first to own that failure.
+  (def jvm-reopen-nested-probe () -> str
+    (j-code!
+      "  private static int ordinaryBatchProbe(Context ctx) {"
+      (:trace "    " (backend) "b.createView(834, AmProtocol.VIEW_BOX);" "appText(b, 834);" (begin)
+      "b.setPropString(834, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");" (exit 34 "textColor(b, 835) != 0xFF1D192B") (end)
+      (destroy) (ok))
+      "  }" "  private static int reopenNestedProbe(Context ctx) {" "    for (boolean deep : new boolean[]{false, true}) {"
+      (:trace "      " (backend) "tab(b, 830);" "tab(b, 832);" "Runnable[] hook = armTint(b, ctx, deep ? 832 : 830);"
+      "b.createView(833, AmProtocol.VIEW_TEXT);" "b.insertChild(832, 833, 1);" "b.insertChild(830, 832, 1);"
+      "AmProtocol.LongTable tinted = (AmProtocol.LongTable) field(b, \"tintedChromeNodes\");"
+      "chk(slotOf(tinted, 830) < slotOf(tinted, 832), \"outer tab must drain first\");" "hook[0] = () -> {")
+      (:trace "        " (begin) "b.setPropInt(833, AmProtocol.PROP_FG_RGBA, 0x551122FF);")
+      (:trace "      " "};" "b.onCommitPublished(1, 1, 1);"
+      "chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"nested batch not reopened\");"
+      (exit 31 "textColor(b, 833) != 0xFF551122") "b.onCandidateAborted();" (exit 31 "textColor(b, 833) != 0xFF551122")
+      "b.onCommitPublished(2, 2, 2);" (exit 31 "textColor(b, 833) != 0xFF1D192B") (destroy))
+      (:trace "    " "}" (ok))
+      "  }"))
+
+  ;; The same stop between an image's getters and setters: a batch opened by getColorFilter (32) or by
+  ;; clearColorFilter (33) leaves the tint owed.
+  (def jvm-reopen-setter-probe () -> str
+    (j-code!
+      "  private static int reopenSetterProbe(Context ctx) {" "    for (boolean clear : new boolean[]{false, true}) {"
+      (:trace "      " (backend) "AndroidViewTypes.NodeRecord owner = tab(b, 836);" "Runnable[] hook = new Runnable[1];"
+      "FilterImage iv = new FilterImage(ctx, clear) {")
+      "        @Override" "        public android.graphics.ColorFilter getColorFilter() {" "          if (!clear) runOnce(hook);"
+      "          return super.getColorFilter();" "        }" "        @Override" "        public void clearColorFilter() {"
+      "          super.clearColorFilter();" "          runOnce(hook);" "        }"
+      (:trace "      " "};" "((android.view.ViewGroup) owner.view).addView(iv);" "hook[0] = () -> b.beginApplyBatch();"
+      "b.onCommitPublished(1, 1, 1);" "chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"setter batch not reopened\");"
+      "if (iv.getImageTintList() != null) return clear ? 33 : 32;" (end) "b.onCommitPublished(2, 2, 2);"
+      "if (iv.getImageTintList() != AndroidViewTypes.M3_TINT_LIGHT) return clear ? 33 : 32;" (destroy))
+      (:trace "    " "}" (ok))
+      "  }"))
+
+  ;; Late reentry probes: a field's text color getters reopen a batch (35..37 = 34 + mask: isStateful 1,
+  ;; getDefaultColor 2), a tint getter reopens one and throws (38), a restore write publishes or re-themes the
+  ;; leaving tab (21..23 = 20 + mask: publish 1, theme 2) or throws, which keeps the tab listed (26) and, after
+  ;; a re-theme, restyles it (11..17 = 10 + mask: plain 1, after a nested publish 2, nested throwing write 4).
+  (def jvm-late-reentry-probes () -> str
+    (j-code!
+      "  private static int fieldColorProbe(Context ctx) {" "    int mask = 0;" "    for (int kind = 2; kind < 4; kind++) {"
+      (:trace "      " (backend) "tab(b, 830);" "b.createView(831, AmProtocol.VIEW_TEXT_FIELD);" "b.insertChild(830, 831, 0);"
+      "Runnable[] hook = new Runnable[1];" "((android.widget.TextView) recOf(b, 831).view).setTextColor(hooked(kind, hook));" "hook[0] = () -> {")
+      (:trace "        " (begin) "b.setPropInt(831, AmProtocol.PROP_FG_RGBA, 0x551122FF);")
+      "      };" "      b.onCommitPublished(1, 1, 1);" "      chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1,"
+      "          \"field color getter not reached\");"
+      (:trace "      " "if (textColor(b, 831) != 0xFF551122) mask |= kind - 1;" (end) "b.onCommitPublished(2, 2, 2);"
+      "chk(textColor(b, 831) == 0xFF1D192B, \"field not tinted after the batch\");" (destroy))
+      "    }" "    return mask == 0 ? 0 : 34 + mask;" "  }" "  private static int throwingTintProbe(Context ctx) {"
+      (:trace "    " (backend) "AndroidViewTypes.NodeRecord owner = tab(b, 836);" "Runnable[] hook = new Runnable[1];"
+      "FilterImage iv = new FilterImage(ctx, false) {")
+      "      @Override" "      public android.graphics.ColorFilter getColorFilter() {" "        runOnce(hook);"
+      "        return super.getColorFilter();" "      }" "    };" "    ((android.view.ViewGroup) owner.view).addView(iv);"
+      "    IllegalStateException boom = new IllegalStateException(\"tint getter\");" "    hook[0] = () -> {"
+      (:trace "      " (begin) "throw boom;")
+      "    };" "    Throwable seen = null;" "    try {" "      b.onCommitPublished(1, 1, 1);" "    } catch (IllegalStateException e) {"
+      "      seen = e;"
+      (:trace "    " "}"
+      "chk(seen == boom && (Integer) field(b, \"applyBatchDepth\") == 1, \"tint getter throw not propagated\");"
+      (exit 38 "!(Boolean) field(b, \"chromeDirty\")") (end) "b.onCommitPublished(2, 2, 2);"
+      (exit 38 "iv.getImageTintList() != AndroidViewTypes.M3_TINT_LIGHT") (destroy) (ok))
+      "  }" "  private static int restoreReentryProbe(Context ctx) {" "    int mask = 0;" "    for (boolean theme : new boolean[]{false, true}) {"
+      (:trace "      " (backend) "darkener(b, 920);" "Runnable[] hook = pairTab(b, ctx, 922);"
+      "android.view.ViewGroup box = (android.view.ViewGroup) recOf(b, 922).view;"
+      "hook[0] = theme ? () -> b.setPropInt(920, AmProtocol.PROP_BG_RGBA, 0x101010FF) : () -> {")
+      "        b.setPropInt(923, AmProtocol.PROP_FG_RGBA, 0x123456FF);" "        b.onCommitPublished(2, 2, 2);" "      };"
+      "      b.setPropString(922, AmProtocol.PROP_A11Y_ROLE, \"button\");"
+      "      chk(hook[0] == null && (Boolean) field(b, \"isDarkSurface\") == theme, \"restore write not reentered\");"
+      "      if (((android.widget.TextView) box.getChildAt(0)).getCurrentTextColor() != 0xFF000000"
+      "          || textColor(b, 923) != 0xFF123456) mask |= theme ? 2 : 1;" "      b.destroy();" "    }" "    return mask == 0 ? 0 : 20 + mask;"
+      "  }" "  private static int throwingRestoreProbe(Context ctx) {"
+      (:trace "    " (backend) "Runnable dark = darkener(b, 924);" "Runnable[] hook = pairTab(b, ctx, 926);"
+      "IllegalStateException boom = new IllegalStateException(\"restore write\");" "hook[0] = () -> {")
+      "      throw boom;" "    };" "    Throwable seen = null;" "    try {" "      b.setPropString(926, AmProtocol.PROP_A11Y_ROLE, \"button\");"
+      "    } catch (IllegalStateException e) {" "      seen = e;" "    }"
+      "    chk(seen == boom && recOf(b, 926).chromeRoleId() == 4, \"restore throw not propagated\");" "    dark.run();"
+      "    if (!((AmProtocol.LongSet) field(b, \"tintedChromeNodes\")).contains(926)" "        || textColor(b, 927) != 0xFFE8DEF8) return 26;"
+      (:trace "    " (destroy) (ok))
+      "  }" "  /* The second of three texts turns the theme dark mid-restore and throws: without a publish, with one,"
+      "   * then through a nested role write on the same tab whose own restore throws too. */"
+      "  private static int themedRestoreProbe(Context ctx) {" "    int mask = 0;" "    for (int kind = 0; kind < 3; kind++) {"
+      (:trace "      " "final int k = kind;" (backend) "Runnable dark = darkener(b, 930);"
+      "Runnable[] hook = pairTab(b, ctx, 932);" "b.createView(934, AmProtocol.VIEW_TEXT);" "b.insertChild(932, 934, 0);"
+      "b.onCommitPublished(2, 2, 2);" "IllegalStateException boom = new IllegalStateException(\"themed restore\");" "hook[0] = () -> {")
+      "        if (k == 1) dark.run();" "        else b.setPropInt(930, AmProtocol.PROP_BG_RGBA, 0x101010FF);" "        if (k == 2) {"
+      "          hook[0] = () -> {" "            throw boom;" "          };" "          b.setPropString(932, AmProtocol.PROP_A11Y_ROLE, \"button\");"
+      "        }" "        throw boom;" "      };" "      Throwable seen = null;" "      try {"
+      "        b.setPropString(932, AmProtocol.PROP_A11Y_ROLE, \"button\");" "      } catch (IllegalStateException e) {" "        seen = e;" "      }"
+      "      chk(hook[0] == null && seen == boom && (Boolean) field(b, \"isDarkSurface\"), \"themed throw lost\");"
+      "      b.onCommitPublished(3, 3, 3);" "      android.view.ViewGroup box = (android.view.ViewGroup) recOf(b, 932).view;"
+      "      boolean stale = box.getChildCount() != 3 || colorOf(box.getBackground()) != 0xFF4A4458;"
+      "      for (int i = 0; i < box.getChildCount(); i++) {"
+      "        stale |= ((android.widget.TextView) box.getChildAt(i)).getCurrentTextColor() != 0xFFE8DEF8;"
+      (:trace "      " "}" "if (stale) mask |= 1 << kind;" (destroy))
+      "    }" "    return mask == 0 ? 0 : 10 + mask;" "  }"))
+
+  ;; A restore callback moves the unvisited sibling into a plain box, returning (mask 1) or throwing (mask 2): its
+  ;; app color must survive the next publish (27..29 = 26 + mask), and no restore walk stays counted (30).
+  (def jvm-moved-restore-probe () -> str
+    (j-code!
+      "  private static int movedRestoreProbe(Context ctx) {" "    int mask = 0;" "    for (boolean fail : new boolean[]{false, true}) {"
+      (:trace "      " (backend) "Runnable[] hook = pairTab(b, ctx, 936);" "b.createView(938, AmProtocol.VIEW_BOX);"
+      "IllegalStateException boom = new IllegalStateException(\"moved restore\");" "hook[0] = () -> {")
+      "        b.removeChild(936, 937);" "        b.insertChild(938, 937, 0);" "        if (fail) throw boom;" "      };"
+      "      Throwable seen = null;" "      try {" "        b.setPropString(936, AmProtocol.PROP_A11Y_ROLE, \"button\");"
+      "      } catch (IllegalStateException e) {" "        seen = e;" "      }" "      chk(hook[0] == null && seen == (fail ? boom : null)"
+      "          && recOf(b, 937).view.getParent() == recOf(b, 938).view, \"sibling not moved mid-restore\");"
+      (:trace "      " (exit 30 "(Integer) field(b, \"tintRestoreDepth\") != 0") "b.onCommitPublished(2, 2, 2);"
+      "if (textColor(b, 937) != 0xFF123456) mask |= fail ? 2 : 1;" (destroy))
+      "    }" "    return mask == 0 ? 0 : 26 + mask;" "  }"))
+
+  ;; Test nested identifiers through JNI and observe the exact AssetManager path, without a decode worker.
+  (def jvm-asset-paths () -> str
+    (j-code!
+      "  private static int assetPaths(AndroidViewBackend b, Context ctx) {" "    b.createView(6, AmProtocol.VIEW_IMAGE); b.beginApplyBatch();"
+      "    int before = ctx.getResources().lookups;"
+      "    for (String path : new String[]{\"raw/hero\", \"pkg:type/name\", \"pkg:hero\", \"icon:pkg:hero\"})"
+      "      b.setPropString(6, AmProtocol.PROP_ASSET_ID, path);"
+      (:trace "    " (exit 202 "ctx.getResources().lookups != before") "b.setPropString(6, AmProtocol.PROP_ASSET_ID, \"hero\");"
+      "if (ctx.getResources().lookups != before + 1")
+      "        || ((android.widget.ImageView)b.getMountedView(6)).getDrawable() == null) return 203;" "    b.destroyView(6); b.endApplyBatch();"
+      "    String file = \"folder/name.png\";" "    for (String good : new String[]{file, \"a/b/c\", \"caf\\u00e9/thumb_01\", \".icons/photo.webp\"})"
+      "      if (TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(good), 4, 0, 0, 0, null) != 1) return 2;"
+      "    for (String bad : new String[]{\"\", \"/a\", \"a/\", \"a//b\", \".\", \"..\", \"./a\", \"../a\"," "        \"a/.\", \"a/..\","
+      "        \"a/./b\", \"a/../b\", \"a\\\\b\", \"c:/x\", \"x:y\", \"a\\0b\", \"a\\nb\", \"a\\177b\", \"a\\205b\"})"
+      "      if (TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(bad), 4, 0, 0, 0, null) != 0) return 3;" "    try {"
+      "      java.lang.reflect.Method decode = AndroidViewBackend.class.getDeclaredMethod("
+      "          \"decodeAndCacheBundledAsset\", String.class, int.class," "          AndroidViewTypes.NodeRecord.class, long.class);"
+      (:trace "      " "decode.setAccessible(true);" "decode.invoke(b, file, 64, null, 0L);"
+      (exit 4 "!file.equals(ctx.getAssets().last)"))
+      (:trace "    " "} catch (ReflectiveOperationException e) { throw new AssertionError(e); }" (ok))
+      "  }"))
+
+  ;; Drive the public factory and listener, including an unrelated dismissal, a rebind and a stale emitter.
+  (def jvm-native-events () -> str
+    (j-code!
+      "  private static void enqueue(NativeEventEmitter e) {" "    android.os.Handler.worker = true;"
+      "    try { e.emit(6, 1, 2, null); } finally { android.os.Handler.worker = false; }" "  }" "  private static void deliver() {"
+      "    while (!android.os.Handler.UI.isEmpty()) android.os.Handler.UI.remove().run();" "  }"
+      "  private static int nativeEvents(AndroidViewBackend b, Context ctx) {" "    NativeEventEmitter[] saved = new NativeEventEmitter[1];"
+      "    b.getNativeViewRegistry().register(\"map\", new NativeViewFactory<View>() {"
+      "      public View create(String k, String conf, NativeEventEmitter e) { saved[0] = e; return new View(ctx); }"
+      "      public void updateConfig(View v, String cfg) {} public void destroy(View v) {}" "    });"
+      "    java.util.List<String> seen = new java.util.ArrayList<>();" "    com.alien.touch.AlienViewBackend backend = b;"
+      "    backend.setNativeEventListener((id,h,c,x,y,s,e) ->"
+      "        seen.add(id + \":\" + h + \":\" + c + \":\" + x + \":\" + y + \":\" + s + \":\" + e));"
+      (:trace "    " "b.createView(7, AmProtocol.VIEW_NATIVE);" "b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\");"
+      "NativeEventEmitter first = saved[0];" "b.bindEvent(7, AmProtocol.EV_DISMISS_MODAL, 55, 2);" "first.emit(2, 1, 3, null);"
+      "b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 99, 3);" "b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\");"
+      "first.emit(4, 0xffffffffL, -7, \"ok\");" (exit 5 "!seen.equals(java.util.Arrays.asList(\"7:99:4:-1:-7:ok:3\"))")
+      "enqueue(first); b.onCommitPublished(1, 4, 1); deliver();" (exit 204 "seen.size() != 1") "enqueue(first);"
+      (exit 205 "android.os.Handler.UI.size() != 1") "b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 88, 3); deliver();"
+      "enqueue(first); b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 0, 4); deliver();"
+      "enqueue(first); b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 77, 4); deliver();"
+      "enqueue(first); b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 77, 4); deliver();" (exit 206 "seen.size() != 1")
+      "b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 88, 3); enqueue(first); deliver();"
+      "enqueue(first); b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"missing\");"
+      "b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\"); deliver();" "enqueue(saved[0]);"
+      "b.destroyView(7); b.createView(7, AmProtocol.VIEW_NATIVE);" "b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 77, 4);"
+      "b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\");" "deliver(); first.emit(6, 1, 2, null);"
+      (exit 6 "seen.size() != 2 || !seen.get(1).equals(\"7:88:6:1:2::4\")") (ok))
+      "  }"))
+
+  ;; The UI loop can drain before the window gains focus, after a blur or after a node is replaced.
+  (def jvm-editor-focus () -> str
+    (j-code!
+      "  private static int editorFocus(AndroidViewBackend b, Context ctx) {"
+      (:trace "    " "b.createView(8, AmProtocol.VIEW_TEXT_FIELD);" "View et = b.getMountedView(8);"
+      "et.attached = et.window = false; et.defer = true;" "b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1);"
+      "et.attached = true; et.drain();" (exit 7 "ctx.ime.shows != 0") "et.onWindowFocusChanged(true); et.drain();"
+      (exit 8 "ctx.ime.shown != et || ctx.ime.shows != 1") "b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1); et.drain();"
+      (exit 9 "ctx.ime.shows != 2") "b.setPropInt(8, AmProtocol.PROP_FOCUSED, 0);"
+      (exit 10 "ctx.ime.hides != 1 || ctx.ime.shown != null || et.isFocused()") "b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1);"
+      "b.setPropInt(8, AmProtocol.PROP_FOCUSED, 0); et.drain();" "b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1);"
+      "b.destroyView(8); et.drain();" (exit 11 "ctx.ime.shows != 2 || ctx.ime.hides != 1 || et.isFocused()") (ok))
+      "  }"))
+
+  ;; Step the request, input connection and retry separately so loss of focus can intervene between turns.
+  (def jvm-ime-retries () -> str
+    (j-code!
+      "  private static int imeRetries(AndroidViewBackend b, Context ctx) {"
+      (:trace "    " "b.createView(11, AmProtocol.VIEW_TEXT_FIELD); b.createView(12, AmProtocol.VIEW_TEXT_FIELD);"
+      "View et = b.getMountedView(11), other = b.getMountedView(12); et.defer = true; et.attached = true;"
+      "AndroidViewTypes.TextFieldState st = recOf(b, 11).textField;" "int n = ctx.ime.shows; ctx.ime.refusals = 1;"
+      "b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.drain();"
+      (exit 207 "ctx.ime.shows != n+2 || ctx.ime.shown != et || st.pendingIme != null")
+      "ctx.ime.refusals = 20; b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.drain();"
+      "et.onWindowFocusChanged(true); et.drain();" (exit 208 "ctx.ime.shows != n+5 || st.pendingIme != null")
+      "b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();" "b.setPropInt(11, AmProtocol.PROP_FOCUSED, 0); et.drain();"
+      (exit 209 "ctx.ime.shows != n+6 || et.isFocused() || st.pendingIme != null")
+      "b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();"
+      "b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn();" (exit 210 "ctx.ime.shows != n+7")
+      "et.turn(); et.turn(); et.clearFocus(); other.requestFocus(); et.drain();"
+      (exit 211 "ctx.ime.shows != n+8 || et.isFocused() || st.pendingIme != null")
+      "other.clearFocus(); b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); other.requestFocus(); et.drain();"
+      (exit 212 "et.isFocused() || ctx.ime.shows != n+8 || st.pendingIme != null")
+      "other.clearFocus(); b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();"
+      "b.destroyView(11); et.drain(); b.destroyView(12); ctx.ime.refusals = 0;" "return ctx.ime.shows == n+9 && st.pendingIme == null ? 0 : 213;")
+      "  }"))
+
+  ;; Detach an editor or its parent before the next IME turn, with and without an existing keyboard.
+  (def jvm-ime-detach () -> str
+    (j-code!
+      "  private static int imeDetach(AndroidViewBackend b, Context ctx) {" "    for (int mode = 0; mode < 6; mode++) {"
+      "      b.createView(20, AmProtocol.VIEW_BOX); b.createView(21, AmProtocol.VIEW_BOX);"
+      "      b.createView(22, AmProtocol.VIEW_TEXT_FIELD); b.insertChild(21, 22, 0);"
+      "      if (mode < 3) { b.insertChild(20, 21, 0); b.setRoot(20); }"
+      "      else b.presentStackEntries(new PresentationEntry[]{new PresentationEntry(1, 21,"
+      "          mode == 5 ? AmProtocol.PRES_SHEET : AmProtocol.PRES_ALERT, null)});"
+      (:trace "      " "if (mode == 5) android.app.Dialog.all.get(android.app.Dialog.all.size() - 1).traverse();"
+      "View et = b.getMountedView(22); et.defer = true;" "b.setPropInt(22, AmProtocol.PROP_FOCUSED, 1); et.drain();"
+      (exit 214 "ctx.ime.shown != et") "int hides = ctx.ime.hides, shows = ctx.ime.shows;"
+      "ctx.ime.refusals = 1; b.setPropInt(22, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();" "if (mode == 0) b.removeChild(21, 22);"
+      "else if (mode == 1) b.removeChild(20, 21);" "else if (mode == 2) b.setRoot(0);" "else if (mode == 3) b.presentStackEntries(null);"
+      "else b.presentStackWithTransition(null, null);" "if (ctx.ime.hides != hides+1 || ctx.ime.shown != null || et.isFocused()) return 215 + mode;"
+      "et.attached = true; et.onWindowFocusChanged(true); et.drain();"
+      (exit 221 "recOf(b, 22).textField.pendingIme != null || ctx.ime.shows != shows+1")
+      "b.destroyView(22); b.destroyView(21); b.destroyView(20);")
+      "    }" "    b.createView(23, AmProtocol.VIEW_BOX); b.createView(24, AmProtocol.VIEW_TEXT_FIELD);"
+      "    b.insertChild(23, 24, 0); View et = b.getMountedView(24); et.defer = true;"
+      "    b.setPropInt(24, AmProtocol.PROP_FOCUSED, 1); b.removeChild(23, 24); b.insertChild(23, 24, 0);"
+      "    et.drain(); if (et.isFocused() || recOf(b, 24).textField.pendingIme != null) return 222;"
+      "    b.destroyView(24); b.destroyView(23); return 0;" "  }"))
+
+  ;; Retiring an ancestor first must still hide the IME. Swapped ids cover both hash-slot retirement orders.
+  (def jvm-ime-retire () -> str
+    (j-code!
+      "  private static int imeRetire(AndroidViewBackend b, Context ctx) {" "    for (int mode = 0; mode < 6; mode++) {"
+      (:trace "      " "int parent = 1 + mode % 2, editor = 3 - parent;"
+      "b.createView(parent, mode / 2 == 1 ? AmProtocol.VIEW_SCROLL_VIEW : AmProtocol.VIEW_BOX);" "b.createView(editor, AmProtocol.VIEW_TEXT_FIELD);"
+      "b.insertChild(parent, editor, 0); b.setRoot(parent);" "View host = b.getMountedView(parent), et = b.getMountedView(editor);"
+      "int shows = ctx.ime.shows, hides = ctx.ime.hides;" "b.setPropInt(editor, AmProtocol.PROP_FOCUSED, 1); et.drain();"
+      (exit 231 "ctx.ime.shows != shows+1 || ctx.ime.shown != et || !host.hasFocus()")
+      "if (mode < 4) b.clearAll(); else b.destroyView(parent);"
+      (exit 232 "ctx.ime.hides != hides+1 || ctx.ime.shown != null || et.isFocused()")
+      "b.destroyView(editor); b.destroyView(parent);" (exit 233 "field(b, \"imeTarget\") != null"))
+      (:trace "    " "}" (ok))
+      "  }"))
+
+  ;; All content hosts share the outer mask. Scroll hosts independently pin the inner viewport to bounds.
+  (def jvm-clip-hosts () -> str
+    (j-code!
+      "  private static int clipHosts(AndroidViewBackend b) {"
+      "    for (int kind : new int[]{AmProtocol.VIEW_BOX, AmProtocol.VIEW_IMAGE, AmProtocol.VIEW_NATIVE,"
+      "        AmProtocol.VIEW_SCROLL_VIEW, AmProtocol.VIEW_LAZY_LIST}) {" "      b.createView(15, kind); View host = b.getMountedView(15);"
+      "      b.setPropInt(15, AmProtocol.PROP_CLIP, 1); b.setPropInt(15, AmProtocol.PROP_RADIUS_Q4, 32);"
+      "      b.setPropInt(15, AmProtocol.PROP_BORDER_W_Q4, 16);" "      b.setPropInt(15, AmProtocol.PROP_BORDER_RGBA, 0x112233ff);"
+      "      if (!host.getClipToOutline() || !(host.getOutlineProvider()" "          instanceof AndroidViewTypes.RoundRectOutlineProvider)"
+      "          || !(host.getForeground() instanceof GradientDrawable)"
+      "          || ((GradientDrawable) host.getForeground()).strokeW != 2) return 223;"
+      "      AndroidViewTypes.AlienScrollView sv = recOf(b, 15).scrollView;" "      if (sv != null) for (int clip : new int[]{1, 0, 1}) {"
+      "        b.setPropInt(15, AmProtocol.PROP_CLIP, clip);" "        if (!sv.getClipChildren() || !sv.getClipToPadding() || !sv.getClipToOutline()"
+      "            || sv.getOutlineProvider() != android.view.ViewOutlineProvider.BOUNDS"
+      "            || !sv.surface.getClipChildren() || !sv.surface.getClipToPadding()"
+      "            || host.getClipToOutline() != (clip == 1)) return 224;" "      }" "      b.destroyView(15);"
+      (:trace "    " "}" (ok))
+      "  }"))
+
+  ;; Assert the foreground stroke and the actual outline across both property orders, clearing and reuse.
+  (def jvm-rounded-box () -> str
+    (j-code!
+      "  private static int androidQa(Context ctx) {" "    AndroidViewBackend b = new AndroidViewBackend(ctx, windowRoot(ctx));"
+      "    b.setProfile(AmProtocol.PROFILE_UI_V1);" "    int code = assetPaths(b, ctx);" "    if (code == 0) code = nativeEvents(b, ctx);"
+      "    if (code == 0) code = editorFocus(b, ctx);" "    if (code == 0) code = imeRetries(b, ctx);" "    if (code == 0) code = imeDetach(b, ctx);"
+      "    if (code == 0) code = imeRetire(b, ctx);" "    if (code != 0) return code;" "    b.createView(9, AmProtocol.VIEW_BOX);"
+      "    View box = b.getMountedView(9);" "    b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 32);" "    b.setPropInt(9, AmProtocol.PROP_CLIP, 1);"
+      "    if (!box.getClipToOutline() || !(box.getOutlineProvider()" "        instanceof AndroidViewTypes.RoundRectOutlineProvider)) return 12;"
+      "    AndroidViewTypes.RoundRectOutlineProvider p =" "        (AndroidViewTypes.RoundRectOutlineProvider) box.getOutlineProvider();"
+      "    b.setPropInt(9, AmProtocol.PROP_BORDER_W_Q4, 16);" "    b.setPropInt(9, AmProtocol.PROP_BORDER_RGBA, 0x112233ff);"
+      "    GradientDrawable edge = (GradientDrawable) box.getForeground();"
+      "    if (edge == null || edge.strokeW != 2 || edge.strokeColor != 0xff112233 || edge.color != 0"
+      "        || ((GradientDrawable) box.getBackground()).strokeW != 0) return 13;"
+      (:trace "    " "b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 64);"
+      (exit 14 "box.getOutlineProvider() != p || p.radius != 8 || edge.radius != 8") "b.setPropInt(9, AmProtocol.PROP_CLIP, 0);"
+      (exit 15 "box.getClipToOutline()") "b.setPropInt(9, AmProtocol.PROP_CLIP, 1);"
+      "b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 0);"
+      "if (!box.getClipToOutline() || box.getOutlineProvider() != android.view.ViewOutlineProvider.BOUNDS)")
+      "      return 16;"
+      (:trace "    " "b.setPropInt(9, AmProtocol.PROP_BORDER_W_Q4, 0);" (exit 17 "box.getForeground() != null")
+      "b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 64);" "b.setPropInt(9, AmProtocol.PROP_BORDER_W_Q4, 16);"
+      "b.destroyView(9); b.createView(10, AmProtocol.VIEW_BOX);"
+      (exit 18 "b.getMountedView(10) != box || box.getForeground() != null || box.getClipToOutline()")
+      "code = clipHosts(b); b.destroy(); return code;")
+      "  }"))
+)

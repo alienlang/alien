@@ -1,0 +1,605 @@
+;;; tests/touch/android_stubs.aln -- Android framework classes in Java, for host tests on machines without an Android SDK.
+;;; host_sources_test.aln compiles the shipped Java against them, after host_source_stubs.aln makes them as strict as the
+;;; platform. android_back_gate.aln runs the production host on them. They keep just enough behavior for that: view tree,
+;;; focus, layout, animator end callbacks and Back dispatch.
+;;;
+;;; A package is (name class...), and a class is (header member...). A string member is a Java line. The tags are :imp
+;;; import, :int static final int, :gs getter and setter of (type Name field), :bgs the same for a boolean (Name field),
+;;; :get getter (type name expression), :ret method (type signature expression), :noop and :pnoop empty public and
+;;; protected methods, and :wctor the (Context) constructor of the class.
+
+(module android_stubs
+  (import sh :as sh)
+  (import str :as s)
+  (export write-stubs)
+
+  ;; The classes of android.R, android.animation, android.os, and android.util.
+  (def- anim-os-stubs () -> any
+    '(("android"
+         ("public final class R"
+           "  public static final class drawable { public static final int ic_menu_add = 101; }" "  public static final class attr {"
+           "    public static final int state_pressed = 1, progressBarStyleHorizontal = 2;" "  }"
+           "  public static final class style { public static final int Theme_Translucent_NoTitleBar = 1; }"))
+       ("android.animation"
+         ("public class Animator"
+           "  public interface AnimatorListener {" "    void onAnimationEnd(Animator a); void onAnimationCancel(Animator a);" "  }"
+           (:noop "cancel()" "start()"))
+         ("public abstract class AnimatorListenerAdapter implements Animator.AnimatorListener"
+           (:noop "onAnimationEnd(Animator a)" "onAnimationCancel(Animator a)"))
+         ("public class ValueAnimator extends Animator"
+           (:imp "java.util.*")
+           "  public interface AnimatorUpdateListener { void onAnimationUpdate(ValueAnimator a); }" "  public static boolean animatorsEnabled = true;"
+           "  public static boolean areAnimatorsEnabled() {" "    if (android.os.Build.VERSION.SDK_INT < 26) throw new NoSuchMethodError();"
+           "    return animatorsEnabled;" "  }" "  private float v0, v1, cur; private boolean cancelled;"
+           "  private final List<AnimatorUpdateListener> ul = new ArrayList<AnimatorUpdateListener>();"
+           "  private final List<AnimatorListener> ll = new ArrayList<AnimatorListener>();"
+           "  public static ValueAnimator ofFloat(float a, float b) {"
+           "    ValueAnimator va = new ValueAnimator(); va.v0 = a; va.v1 = b; va.cur = a; return va;" "  }"
+           "  public ValueAnimator setDuration(long d) { return this; }"
+           (:noop "setInterpolator(Object i)")
+           "  public void addUpdateListener(AnimatorUpdateListener l) { ul.add(l); }" "  public void addListener(AnimatorListener l) { ll.add(l); }"
+           (:get ("Object" "getAnimatedValue" "Float.valueOf(cur)"))
+           "  public void start() { cancelled = false; cur = v0; }" "  public void pulse(float f) {" "    if (cancelled) return;"
+           "    cur = v0 + (v1 - v0) * f; applyFrame(f);" "    for (AnimatorUpdateListener l : ul) l.onAnimationUpdate(this);"
+           "    if (f == 1f) for (AnimatorListener l : ll) l.onAnimationEnd(this);" "  }"
+           (:pnoop "applyFrame(float f)")
+           "  public void cancel() {" "    if (!cancelled) { cancelled = true; for (AnimatorListener l : ll) l.onAnimationCancel(this); }" "  }")
+         ("public class PropertyValuesHolder"
+           "  final String property; final float value;" "  private PropertyValuesHolder(String p, float v) { property = p; value = v; }"
+           "  public static PropertyValuesHolder ofFloat(String p, float v) { return new PropertyValuesHolder(p, v); }")
+         ("public class ObjectAnimator extends ValueAnimator"
+           (:imp "android.view.View")
+           "  final View target; final String prop; final float val;" "  ObjectAnimator(View t, String p, float v) { target = t; prop = p; val = v; }"
+           "  public static ObjectAnimator ofFloat(View t, String p, float v) { return new ObjectAnimator(t, p, v); }"
+           "  private PropertyValuesHolder[] properties; private float sx, sy;"
+           "  public static ObjectAnimator ofPropertyValuesHolder(View v, PropertyValuesHolder... props) {"
+           "    ObjectAnimator a = new ObjectAnimator(v, null, 0f); a.properties = props; return a;" "  }"
+           "  public void start() { super.start(); sx = target.getScaleX(); sy = target.getScaleY(); }" "  protected void applyFrame(float f) {"
+           "    for (PropertyValuesHolder h : properties) {" "      if (View.SCALE_X.equals(h.property)) target.setScaleX(sx + (h.value - sx) * f);"
+           "      if (View.SCALE_Y.equals(h.property)) target.setScaleY(sy + (h.value - sy) * f);" "    }" "  }"
+           "  public void apply() { if (View.TRANSLATION_Z.equals(prop)) target.setTranslationZ(val); }")
+         ("public class StateListAnimator"
+           "  private ObjectAnimator pressedAnim;" "  public void addState(int[] st, Animator a) {"
+           "    if (a instanceof ObjectAnimator) pressedAnim = (ObjectAnimator) a;" "  }"
+           "  public void onPressed(boolean p) { if (p && pressedAnim != null) pressedAnim.apply(); }"))
+       ("android.view.animation"
+         ("public class DecelerateInterpolator" "  public DecelerateInterpolator(float f) {}"))
+       ("android.os"
+         ("public final class Build" "  public static final class VERSION { public static int SDK_INT = 34; }")
+         ("public class Bundle"
+           (:imp "java.util.*")
+           "  private final Map<String, String> m = new HashMap<String, String>();" "  public void putString(String k, String v) { m.put(k, v); }"
+           "  public String getString(String k) { return m.get(k); }" "  public boolean containsKey(String k) { return m.containsKey(k); }")
+         ("public final class Looper"
+           "  private static final Looper MAIN = new Looper();" "  public static Looper myLooper() { return Handler.worker ? null : MAIN; }"
+           "  public static Looper getMainLooper() { return MAIN; }"
+           (:get ("Thread" "getThread" "Thread.currentThread()")))
+         ("public class Handler"
+           (:imp "java.util.*")
+           "  public static final List<Runnable> DELAYED = new ArrayList<Runnable>();" "  public Handler(Looper l) {}"
+           "  public static boolean worker; public static final Queue<Runnable> UI = new ArrayDeque<>();"
+           "  public boolean post(Runnable r) { if (worker) UI.add(r); else r.run(); return true; }"
+           "  public boolean postDelayed(Runnable r, long ms) { DELAYED.add(r); return true; }"
+           "  public void removeCallbacks(Runnable r) { DELAYED.remove(r); }")
+         ("public final class Process" (:int "THREAD_PRIORITY_BACKGROUND = 10")
+           "  public static void setThreadPriority(int p) {}")
+         ("public final class SystemClock"
+           "  public static long uptimeMillis() { return System.currentTimeMillis(); }" "  public static void sleep(long ms) {}"))
+       ("android.util"
+         ("public class DisplayMetrics" (:int "DENSITY_DEFAULT = 160") "  public float density = 2.0f;")
+         ("public final class Log"
+           (:imp "java.io.*")
+           "  public static String getStackTraceString(Throwable t) {"
+           "    StringWriter sw = new StringWriter(); t.printStackTrace(new PrintWriter(sw)); return sw.toString();" "  }"
+           "  public static int i(String t, String m) { return 0; }" "  public static int e(String t, String m) { return 0; }")
+         ("public class LruCache<K, V>"
+           (:imp "java.util.*")
+           "  private final int max; private final LinkedHashMap<K, V> m = new LinkedHashMap<K, V>(16, 0.75f, true);"
+           "  public LruCache(int maxSize) { max = maxSize; } public int maxSize() { return max; }" "  protected int sizeOf(K k, V v) { return 1; }"
+           "  public V get(K k) { return m.get(k); } public V put(K k, V v) { return m.put(k, v); }"
+           "  public V remove(K k) { return m.remove(k); } public int target = -1;" "  public void evictAll() { target = 0; m.clear(); }"
+           "  public void trimToSize(int s) { target = s; if (s <= 0) m.clear(); }")
+         ("public final class TypedValue" (:int "COMPLEX_UNIT_PX = 0")))))
+
+  ;; The classes of android.content, android.app, android.net, and android.window.
+  (def- content-app-stubs () -> any
+    '(("android.content.res"
+         ("public class AssetManager"
+           (:imp "java.io.*")
+           "  public String last;" "  public InputStream open(String p) throws IOException { last = p; throw new FileNotFoundException(p); }")
+         ("public class Configuration"
+           (:int "DENSITY_DPI_UNDEFINED = 0")
+           "  public float fontScale = 1.0f; public int densityDpi = 320;" "  public Configuration() {}"
+           "  public Configuration(Configuration o) { fontScale = o.fontScale; densityDpi = o.densityDpi; }")
+         ("public class ColorStateList"
+           "  private final int defColor; private final boolean stateful;"
+           "  public ColorStateList(int c, boolean sf) { defColor = c; stateful = sf; }"
+           "  public static ColorStateList valueOf(int c) { return new ColorStateList(c, false); }"
+           (:get ("int" "getDefaultColor" "defColor") ("boolean" "isStateful" "stateful")))
+         ("public class Resources"
+           (:imp "android.util.DisplayMetrics" "java.io.*")
+           "  private final DisplayMetrics dm = new DisplayMetrics();" "  private final Configuration cfg = new Configuration();"
+           (:get ("DisplayMetrics" "getDisplayMetrics" "dm") ("Configuration" "getConfiguration" "cfg"))
+           "  public int lookups;" "  public int getIdentifier(String n, String d, String p) {"
+           "    lookups++; return n.equals(\"hero\") || n.equals(\"raw/hero\") ? 101 : 0;" "  }"
+           "  public InputStream openRawResource(int id) throws IOException { throw new FileNotFoundException(); }"))
+       ("android.provider"
+         ("public class Settings"
+           "  public static class Global {" "    public static final String ANIMATOR_DURATION_SCALE = \"animator_duration_scale\";"
+           "    public static float getFloat(Object resolver, String key, float fallback) {"
+           "      return ANIMATOR_DURATION_SCALE.equals(key) && !android.animation.ValueAnimator.animatorsEnabled ? 0f : fallback;" "    }" "  }"))
+       ("android.content"
+         ("public class Context"
+           (:imp "android.content.res.*" "android.view.inputmethod.InputMethodManager")
+           "  private final Resources res = new Resources(); private final AssetManager am = new AssetManager();"
+           "  public final InputMethodManager ime = new InputMethodManager();" "  public Object getContentResolver() { return this; }"
+           "  public <T> T getSystemService(Class<T> c) { return c.cast(ime); }"
+           (:get ("Context" "getApplicationContext" "this") ("Resources" "getResources" "res")
+                 ("AssetManager" "getAssets" "am") ("String" "getPackageName" "\"com.alien.touch.sdk\"")))
+         ("public interface DialogInterface"
+           (:imp "android.view.KeyEvent")
+           "  interface OnKeyListener { boolean onKey(DialogInterface d, int kc, KeyEvent ev); }")
+         ("public class Intent"
+           "  public static final String ACTION_VIEW = \"android.intent.action.VIEW\";"
+           (:get ("String" "getAction" "null") ("android.net.Uri" "getData" "null"))
+           (:ret ("boolean" "getBooleanExtra(String n, boolean d)" "d"))))
+       ("android.net" ("public abstract class Uri"))
+       ("android.app"
+         ("public class Activity extends Context"
+           (:imp "android.content.Context" "android.content.Intent" "android.content.res.Configuration"
+                 "android.os.Bundle" "android.view.View" "android.view.Window" "android.window.OnBackInvokedDispatcher")
+           "  public static final int RESULT_OK = -1, RESULT_CANCELED = 0; private Intent intent;"
+           "  public final OnBackInvokedDispatcher back = new OnBackInvokedDispatcher();"
+           (:gs ("Intent" "Intent" "intent"))
+           (:get ("Window" "getWindow" "null") ("boolean" "isDestroyed" "false") ("boolean" "isFinishing" "false")
+                 ("OnBackInvokedDispatcher" "getOnBackInvokedDispatcher" "back"))
+           (:pnoop "onCreate(Bundle b)" "onNewIntent(Intent i)" "onStop()" "onDestroy()")
+           "  public void onBackPressed() { finish(); }"
+           (:noop "onTrimMemory(int level)" "onConfigurationChanged(Configuration c)" "setContentView(View v)" "finish()"))
+         ("public class Dialog"
+           (:imp "android.content.*" "android.view.View" "android.window.OnBackInvokedDispatcher")
+           "  public static final java.util.ArrayList<Dialog> all = new java.util.ArrayList<>(); public static boolean failShow;"
+           "  public final OnBackInvokedDispatcher back = new OnBackInvokedDispatcher();"
+           "  public DialogInterface.OnKeyListener keys; public boolean shown;" "  public Dialog(Context c, int t) {} private View root;"
+           "  public void setContentView(View v) { root = v; all.add(this); }"
+           (:get ("View" "getCurrentFocus" "root.findFocus()"))
+           (:noop "setCancelable(boolean b)")
+           "  public OnBackInvokedDispatcher getOnBackInvokedDispatcher() {"
+           "    if (android.os.Build.VERSION.SDK_INT < 33) throw new NoSuchMethodError(); return back; }"
+           "  public void setOnKeyListener(DialogInterface.OnKeyListener l) { keys = l; }"
+           "  public void show() { if (failShow) throw new IllegalStateException(\"no window\"); shown = true; }"
+           "  public void traverse() { if (shown) root.attached = true; }" "  public void dismiss() { shown = false; root.detach(); }")
+         ("public class Instrumentation"
+           (:imp "android.content.Context" "android.os.Bundle")
+           "  private final Context ctx = new Context(); public int finishCode; public Bundle finishResult;"
+           (:noop "onCreate(Bundle b)" "onStart()")
+           "  public void start() { onStart(); }"
+           (:get ("Context" "getTargetContext" "ctx"))
+           "  public void runOnMainSync(Runnable r) { r.run(); }"
+           "  public void finish(int code, Bundle res) { finishCode = code; finishResult = res; }"))
+       ("android.window"
+         ("public interface OnBackInvokedCallback" "  void onBackInvoked();")
+         ("public class OnBackInvokedDispatcher"
+           (:int "PRIORITY_DEFAULT = 0")
+           "  public final java.util.ArrayList<OnBackInvokedCallback> callbacks = new java.util.ArrayList<>();"
+           "  public void registerOnBackInvokedCallback(int p, OnBackInvokedCallback c) { callbacks.add(c); }"
+           "  public void unregisterOnBackInvokedCallback(OnBackInvokedCallback c) { callbacks.remove(c); }"))))
+
+  ;; The classes of android.graphics, android.graphics.drawable, and android.text.
+  (def- gfx-text-stubs () -> any
+    '(("android.graphics"
+         ("public class Matrix"
+           "  private final boolean identity;" "  public Matrix(boolean identity) { this.identity = identity; }"
+           "  public boolean isIdentity() { return identity; }")
+         ("public final class Color"
+           (:int "BLACK = 0xFF000000, WHITE = 0xFFFFFFFF, TRANSPARENT = 0")
+           "  public static int red(int c) { return (c >> 16) & 0xFF; }" "  public static int green(int c) { return (c >> 8) & 0xFF; }"
+           "  public static int blue(int c) { return c & 0xFF; }")
+         ("public class ColorFilter")
+         ("public class Outline" (:noop "setRoundRect(int l, int t, int r, int b, float rad)"))
+         ("public final class Insets" "  public int left, top, right, bottom;") ("public final class Rect" "  public int left, top, right, bottom;")
+         ("public class Canvas"
+           "  public Canvas() {} public Canvas(Bitmap b) {}"
+           (:get ("int" "save" "1"))
+           (:ret ("boolean" "clipRect(int l, int t, int r, int b)" "true"))
+           (:noop "restoreToCount(int s)"))
+         ("public class Bitmap"
+           "  public enum Config { ARGB_8888, RGB_565 }" "  private final int w, h; private boolean rec;"
+           "  public Bitmap(int w, int h) { this.w = w; this.h = h; }"
+           "  public static Bitmap createBitmap(int w, int h, Config c) { return new Bitmap(w, h); }"
+           "  public static Bitmap createScaledBitmap(Bitmap b, int w, int h, boolean f) { return new Bitmap(w, h); }"
+           (:get ("int" "getWidth" "w") ("int" "getHeight" "h")
+                 ("int" "getAllocationByteCount" "w * h * 4") ("boolean" "isRecycled" "rec"))
+           "  public void recycle() { rec = true; }"
+           (:noop "prepareToDraw()"))
+         ("public class BitmapFactory"
+           (:imp "java.io.InputStream")
+           "  public static class Options {" "    public boolean inJustDecodeBounds, inMutable; public int outWidth, outHeight, inSampleSize = 1;"
+           "    public Bitmap.Config inPreferredConfig;" "  }"
+           "  public static Bitmap decodeStream(InputStream is, Object pad, Options o) { return null; }"
+           "  public static Bitmap decodeByteArray(byte[] b, int off, int len, Options o) { return null; }")
+         ("public class Typeface"
+           (:int "NORMAL = 0, BOLD = 1")
+           "  public static final Typeface DEFAULT = new Typeface(0), DEFAULT_BOLD = new Typeface(1);"
+           "  public final int style; public Typeface(int s) { style = s; }")
+         ("public class Paint"
+           (:int "ANTI_ALIAS_FLAG = 1")
+           "  public static class FontMetricsInt { public int top = -16, bottom = 6; }"
+           "  private float textSize = 28f; private Typeface tf = Typeface.DEFAULT; private boolean fakeBold;"
+           "  public Paint() {} public Paint(int f) {}"
+           (:gs ("float" "TextSize" "textSize") ("Typeface" "Typeface" "tf"))
+           (:bgs ("FakeBoldText" "fakeBold"))
+           "  public int getFontMetricsInt(FontMetricsInt fm) {" "    fm.top = -(int) Math.ceil(textSize); fm.bottom = 4; return fm.bottom - fm.top;"
+           "  }" "  public float measureText(String s) {" "    float w = 0f;"
+           "    for (int i = 0; i < s.length(); i++) w += (s.charAt(i) == 'B' ? 12f : 9f) * (textSize / 28f);" "    return w;" "  }"))
+       ("android.graphics.drawable"
+         ("public class Drawable"
+           (:imp "android.content.res.ColorStateList" "android.graphics.ColorFilter")
+           (:noop "setCallback(Object c)" "setTintList(ColorStateList l)"
+                  "setColorFilter(ColorFilter f)" "setAlpha(int a)"))
+         ("public class ColorDrawable extends Drawable"
+           "  private int color; public ColorDrawable(int c) { color = c; }"
+           (:gs ("int" "Color" "color")))
+         ("public class GradientDrawable extends Drawable"
+           "  public int color, strokeW, strokeColor; public float radius;"
+           "  public void setColor(int c) { color = c; } public void setCornerRadius(float r) { radius = r; }"
+           "  public void setStroke(int w, int c) { strokeW = w; strokeColor = c; }"))
+       ("android.text"
+         ("public class TextPaint extends Paint" (:imp "android.graphics.Paint") "  public TextPaint(int f) { super(f); }")
+         ("public class Editable implements CharSequence"
+           "  private final String s; public Editable(String v) { s = v; }"
+           (:get ("int" "length" "s.length()") ("String" "toString" "s"))
+           (:ret ("char" "charAt(int i)" "s.charAt(i)")
+                 ("CharSequence" "subSequence(int a, int b)" "s.subSequence(a, b)")))
+         ("public interface Spanned extends CharSequence")
+         ("public interface InputFilter"
+           "  CharSequence filter(CharSequence src, int s, int e, Spanned d, int ds, int de);")
+         ("public interface InputType"
+           "  int TYPE_CLASS_TEXT = 1, TYPE_CLASS_NUMBER = 2, TYPE_TEXT_VARIATION_EMAIL_ADDRESS = 32,"
+           "      TYPE_TEXT_VARIATION_PASSWORD = 128, TYPE_TEXT_FLAG_MULTI_LINE = 131072;")
+         ("public interface TextWatcher"
+           "  void beforeTextChanged(CharSequence s, int a, int b, int c);"
+           "  void onTextChanged(CharSequence s, int a, int b, int c); void afterTextChanged(Editable s);")
+         ("public class Layout"
+           "  public enum Alignment { ALIGN_NORMAL }"
+           "  public static float getDesiredWidth(CharSequence s, TextPaint p) { return p.measureText(s.toString()); }")
+         ("public class StaticLayout"
+           "  private final int h; StaticLayout(int h) { this.h = h; }"
+           (:get ("int" "getHeight" "h"))
+           "  public static final class Builder {" "    private int lines = 1; private float ts = 28f;"
+           "    public static Builder obtain(CharSequence s, int st, int en, TextPaint p, int w) {"
+           "      Builder b = new Builder(); b.ts = p.getTextSize();"
+           "      b.lines = Math.max(1, (int) Math.ceil(p.measureText(s.toString()) / Math.max(1, w))); return b;" "    }"
+           "    public Builder setAlignment(Layout.Alignment a) { return this; }" "    public Builder setIncludePad(boolean i) { return this; }"
+           "    public Builder setMaxLines(int m) { if (m > 0 && lines > m) lines = m; return this; }"
+           "    public StaticLayout build() { return new StaticLayout(lines * Math.max(1, (int) Math.ceil(ts) + 4)); }" "  }"))))
+
+  ;; The classes of android.view events, insets, accessibility, and IME classes.
+  (def- view-core-stubs () -> any
+    '(("android.view"
+         ("public final class Gravity"
+           (:int "TOP = 48, BOTTOM = 80, LEFT = 3, CENTER_HORIZONTAL = 1"
+                 "CENTER_VERTICAL = 16, CENTER = 17, START = 8388611, END = 8388613"))
+         ("public class KeyEvent"
+           (:int "KEYCODE_BACK = 4, KEYCODE_ENTER = 66, ACTION_UP = 1")
+           "  private final int a, k; public KeyEvent(int a, int k) { this.a = a; this.k = k; }"
+           (:get ("int" "getKeyCode" "k") ("int" "getAction" "a")))
+         ("public class MotionEvent"
+           (:int "ACTION_DOWN = 0, ACTION_UP = 1, ACTION_MOVE = 2, ACTION_CANCEL = 3, ACTION_POINTER_DOWN = 5")
+           "  private final int act; private final long tm; private final float x, y;"
+           "  MotionEvent(int a, long t, float x, float y) { act = a; tm = t; this.x = x; this.y = y; }"
+           "  public static MotionEvent obtain(long dt, long et, int a, float x, float y, int m) {" "    return new MotionEvent(a, et, x, y);" "  }"
+           (:get ("int" "getActionMasked" "act") ("long" "getEventTime" "tm")
+                 ("float" "getRawX" "x") ("float" "getRawY" "y"))
+           (:ret ("int" "getPointerId(int i)" "0") ("int" "findPointerIndex(int id)" "id == 0 ? 0 : -1"))
+           (:noop "recycle()"))
+         ("public class ViewOutlineProvider"
+           (:imp "android.graphics.Outline")
+           "  public static final ViewOutlineProvider BACKGROUND = new ViewOutlineProvider();"
+           "  public static final ViewOutlineProvider BOUNDS = new ViewOutlineProvider();"
+           (:noop "getOutline(View v, Outline o)"))
+         ("public interface ViewParent" "  ViewParent getParent();")
+         ("public class ViewPropertyAnimator"
+           "  private final View v; private float a = 1f; private Runnable end; private boolean cancelled;"
+           "  ViewPropertyAnimator(View v) { this.v = v; }" "  public ViewPropertyAnimator alpha(float f) { a = f; return this; }"
+           "  public ViewPropertyAnimator translationY(float f) { return this; }" "  public ViewPropertyAnimator setDuration(long d) { return this; }"
+           "  public ViewPropertyAnimator withEndAction(Runnable r) { end = r; return this; }"
+           "  public void start() { cancelled = false; v.transientState = true; }" "  public void finish() {" "    if (cancelled) return;"
+           "    v.setAlpha(a); v.transientState = false;" "    Runnable action = end; end = null; if (action != null) action.run();" "  }"
+           "  public void cancel() {"
+           "    cancelled = true; end = null; v.transientState = false; Runnable h = onCancel; onCancel = null; if (h != null) h.run();" "  }"
+           "  public static Runnable onCancel;")
+         ("public interface WindowInsetsController"
+           "  int APPEARANCE_LIGHT_STATUS_BARS = 8, APPEARANCE_LIGHT_NAVIGATION_BARS = 16;" "  void setSystemBarsAppearance(int a, int m);")
+         ("public class Window" (:get ("View" "getDecorView" "null")))
+         ("public final class DisplayCutout"
+           (:get ("int" "getSafeInsetTop" "0") ("int" "getSafeInsetBottom" "0")
+                 ("int" "getSafeInsetLeft" "0") ("int" "getSafeInsetRight" "0")))
+         ("public final class WindowInsets"
+           (:imp "android.graphics.Insets")
+           "  public static final class Type {" "    public static int systemBars() { return 7; } public static int displayCutout() { return 128; }"
+           "    public static int ime() { return 8; }" "  }"
+           (:ret ("Insets" "getInsets(int t)" "new Insets()"))
+           (:get ("DisplayCutout" "getDisplayCutout" "null")
+                 ("int" "getSystemWindowInsetTop" "0") ("int" "getSystemWindowInsetBottom" "0") ("int" "getSystemWindowInsetLeft" "0")
+                 ("int" "getSystemWindowInsetRight" "0"))))
+       ("android.view.accessibility"
+         ("public final class AccessibilityEvent" (:int "TYPE_VIEW_FOCUSED = 8"))
+         ("public class AccessibilityNodeInfo"
+           (:noop "setContentDescription(CharSequence c)" "setClassName(CharSequence c)"
+                  "setHeading(boolean b)" "setSelected(boolean b)" "setEnabled(boolean b)")))
+       ("android.view.inputmethod"
+         ("public class InputMethodManager"
+           (:imp "android.view.View")
+           "  public static final int SHOW_IMPLICIT = 1; public int shows, hides; public View shown;"
+           "  public boolean showSoftInput(View v, int flags) {"
+           "    if (!v.isAttachedToWindow() || !v.hasWindowFocus() || !v.isFocused() || !v.isEnabled()"
+           "        || flags != SHOW_IMPLICIT) throw new AssertionError(\"premature IME\");"
+           "    shows++; if (refusals > 0) { refusals--; return false; } shown = v; return true;" "  }" "  public int refusals;"
+           "  public boolean hideSoftInputFromWindow(Object token, int flags) {"
+           "    if (token == null || flags != 0) throw new AssertionError(\"invalid hide\");"
+           "    if (shown == token) shown = null; hides++; return true;" "  }")
+         ("public final class EditorInfo"
+           (:int "IME_ACTION_UNSPECIFIED = 0, IME_ACTION_GO = 2, IME_ACTION_SEARCH = 3"
+                 "IME_ACTION_SEND = 4, IME_ACTION_NEXT = 5, IME_ACTION_DONE = 6")))))
+
+  ;; The class android.view.View.
+  (def- view-stubs () -> any
+    '(("android.view"
+         ("public class View"
+           (:imp "android.animation.StateListAnimator" "android.content.Context"
+                 "android.graphics.Canvas" "android.graphics.drawable.*" "android.view.accessibility.AccessibilityNodeInfo")
+           (:int "NO_ID = -1, VISIBLE = 0, GONE = 8"
+                 "IMPORTANT_FOR_ACCESSIBILITY_AUTO = 0, IMPORTANT_FOR_ACCESSIBILITY_YES = 1"
+                 "IMPORTANT_FOR_ACCESSIBILITY_NO = 2, IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS = 4")
+           "  public static final String TRANSLATION_Z = \"translationZ\", SCALE_X = \"scaleX\", SCALE_Y = \"scaleY\";"
+           "  public int layouts, recordings, layoutRequests;" "  public android.graphics.Matrix getMatrix() {"
+           "    return new android.graphics.Matrix(tx == 0f && ty == 0f && rot == 0f && sx == 1f && sy == 1f);" "  }"
+           "  private static int nextId = 1; public static int generateViewId() { return nextId++; }"
+           "  public interface OnClickListener { void onClick(View v); }"
+           "  public interface OnTouchListener { boolean onTouch(View v, MotionEvent ev); }" "  public interface OnLayoutChangeListener {"
+           "    void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob);" "  }"
+           "  public interface OnApplyWindowInsetsListener { WindowInsets onApplyWindowInsets(View v, WindowInsets i); }"
+           "  public static class AccessibilityDelegate {" "    public void onInitializeAccessibilityNodeInfo(View h, AccessibilityNodeInfo i) {}"
+           "  }" "  public static final class MeasureSpec {" "    public static final int EXACTLY = 1 << 30;"
+           "    public static int makeMeasureSpec(int s, int m) { return s | m; }" "    public static int getSize(int s) { return s & ~(3 << 30); }"
+           "  }" "  private int id = NO_ID, left, top, right, bottom, measW, measH, scrollX, scrollY, vis, a11yImp;"
+           "  private float alpha = 1f, elev, tz, tx, ty, rot, sx = 1f, sy = 1f, pivX, pivY;" "  protected boolean clickable;"
+           "  private boolean pivSet, enabled = true, pressed, focused, clipToOutline, layoutReq;"
+           "  private Object tag; private CharSequence contentDesc; protected Drawable bg; private ViewParent parent;"
+           "  private ViewGroup.LayoutParams lp; private ViewOutlineProvider outline = ViewOutlineProvider.BACKGROUND;"
+           "  private StateListAnimator sla; private OnClickListener clickL; private OnTouchListener touchL;"
+           "  private AccessibilityDelegate a11yDel; private ViewPropertyAnimator vpa;"
+           "  private final Context context; private Drawable foreground;"
+           "  public View(Context c) { context = c; } public Context getContext() { return context; }"
+           "  public Drawable getForeground() { return foreground; }" "  private int[] pad = {0, 0, 0, 0};"
+           "  public void setPadding(int l, int t, int r, int b) { pad = new int[] {l, t, r, b}; }"
+           "  private final java.util.Map<Integer, Object> keyed = new java.util.HashMap<>();"
+           "  public Object getTag(int key) { return keyed.get(key); }"
+           "  public void setTag(int key, Object x) { if (key >>> 24 < 2) throw new IllegalArgumentException(); keyed.put(key, x); }"
+           "  public void setForeground(Drawable d) { foreground = d; }" "  public boolean attached, window = true, defer;"
+           "  boolean transientState; public boolean hasTransientState() { return transientState; }"
+           "  public boolean isAttachedToWindow() { return getParent() instanceof View"
+           "      ? ((View) getParent()).isAttachedToWindow() : attached; }" "  public boolean hasWindowFocus() { return window; }"
+           "  public Object getWindowToken() { return isAttachedToWindow() ? this : null; }"
+           "  public void onWindowFocusChanged(boolean focus) { window = focus; }"
+           "  private final java.util.ArrayDeque<Runnable> pending = new java.util.ArrayDeque<>();"
+           "  protected void onFocusChanged(boolean gain, int dir, android.graphics.Rect rect) {}" "  protected void onDetachedFromWindow() {}"
+           "  public void detach() { clearFocus(); onDetachedFromWindow(); attached = false; }"
+           "  public boolean postDelayed(Runnable r, long ms) { pending.add(r); return true; }" "  public void turn() { pending.remove().run(); }"
+           "  public void drain() { for (int i = 0; !pending.isEmpty(); i++) {"
+           "    if (i > 12) throw new AssertionError(\"unbounded posts\"); turn(); } }"
+           "  public boolean post(Runnable r) { if (!isAttachedToWindow() || defer) pending.add(r); else r.run(); return true; }"
+           (:gs ("int" "Id" "id") ("Drawable" "Background" "bg") ("ViewOutlineProvider" "OutlineProvider" "outline")
+                ("boolean" "ClipToOutline" "clipToOutline") ("float" "Alpha" "alpha") ("float" "Elevation" "elev") ("float" "TranslationZ" "tz")
+                ("float" "TranslationX" "tx") ("float" "TranslationY" "ty") ("float" "Rotation" "rot") ("float" "ScaleX" "sx") ("float" "ScaleY" "sy")
+                ("StateListAnimator" "StateListAnimator" "sla") ("Object" "Tag" "tag") ("CharSequence" "ContentDescription" "contentDesc")
+                ("AccessibilityDelegate" "AccessibilityDelegate" "a11yDel") ("int" "ImportantForAccessibility" "a11yImp") ("int" "Visibility" "vis"))
+           (:bgs ("Enabled" "enabled") ("Clickable" "clickable"))
+           (:get ("ViewParent" "getParent" "parent") ("ViewGroup.LayoutParams" "getLayoutParams" "lp")
+                 ("boolean" "isLayoutRequested" "layoutReq") ("int" "getMeasuredWidth" "measW") ("int" "getMeasuredHeight" "measH")
+                 ("int" "getLeft" "left") ("int" "getTop" "top") ("int" "getRight" "right") ("int" "getBottom" "bottom")
+                 ("int" "getWidth" "right - left") ("int" "getHeight" "bottom - top") ("int" "getScrollX" "scrollX") ("int" "getScrollY" "scrollY")
+                 ("int" "getPaddingLeft" "pad[0]") ("int" "getPaddingTop" "pad[1]") ("int" "getPaddingRight" "pad[2]")
+                 ("int" "getPaddingBottom" "pad[3]") ("boolean" "hasOnClickListeners" "clickL != null") ("float" "getZ" "elev + tz")
+                 ("float" "getPivotX" "pivX") ("float" "getPivotY" "pivY") ("boolean" "isPivotSet" "pivSet") ("boolean" "isPressed" "pressed")
+                 ("boolean" "isFocused" "focused") ("boolean" "hasFocus" "focused") ("View" "findFocus" "focused ? this : null")
+                 ("WindowInsets" "getRootWindowInsets" "null") ("WindowInsetsController" "getWindowInsetsController" "null"))
+           (:noop "setMinimumWidth(int w)" "setMinimumHeight(int h)"
+                  "invalidate()" "invalidateOutline()" "setFocusable(boolean f)" "addOnLayoutChangeListener(OnLayoutChangeListener l)"
+                  "removeOnLayoutChangeListener(OnLayoutChangeListener l)" "setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l)"
+                  "requestApplyInsets()" "getWindowVisibleDisplayFrame(android.graphics.Rect r)" "sendAccessibilityEvent(int t)")
+           "  public void draw(Canvas c) { recordings++; }"
+           (:pnoop "onLayout(boolean ch, int l, int t, int r, int b)"
+                   "onScrollChanged(int l, int t, int ol, int ot)" "dispatchDraw(Canvas c)")
+           (:ret ("boolean" "removeCallbacks(Runnable r)" "true"))
+           "  void setParent(ViewParent p) { parent = p; }" "  public void setLayoutParams(ViewGroup.LayoutParams p) { lp = p; requestLayout(); }"
+           "  public void requestLayout() { layoutReq = true; layoutRequests++; }" "  public void measure(int ws, int hs) { onMeasure(ws, hs); }"
+           "  protected void onMeasure(int ws, int hs) {" "    setMeasuredDimension(MeasureSpec.getSize(ws), MeasureSpec.getSize(hs));" "  }"
+           "  protected void setMeasuredDimension(int w, int h) { measW = w; measH = h; }" "  public void layout(int l, int t, int r, int b) {"
+           "    layouts++; left = l; top = t; right = r; bottom = b; layoutReq = false; onLayout(true, l, t, r, b);" "  }"
+           "  public void offsetLeftAndRight(int dx) { left += dx; right += dx; }"
+           "  public void offsetTopAndBottom(int dy) { top += dy; bottom += dy; }" "  public void scrollTo(int x, int y) {"
+           "    int ox = scrollX, oy = scrollY; scrollX = x; scrollY = y; onScrollChanged(x, y, ox, oy);" "  }"
+           "  public void setBackgroundColor(int c) {"
+           "    if (bg instanceof ColorDrawable) ((ColorDrawable) bg).setColor(c); else bg = new ColorDrawable(c);" "  }"
+           "  public void setZ(float z) { tz = z - elev; }" "  public void setPivotX(float x) { pivX = x; pivSet = true; }"
+           "  public void setPivotY(float y) { pivY = y; pivSet = true; }" "  public void resetPivot() { pivX = 0f; pivY = 0f; pivSet = false; }"
+           "  public void setPressed(boolean p) { pressed = p; if (sla != null) sla.onPressed(p); }"
+           "  public boolean requestFocus() { focused = true; onFocusChanged(true, 0, null); return true; }"
+           "  public void clearFocus() { if (focused) { focused = false; onFocusChanged(false, 0, null); } }"
+           "  public void setOnClickListener(OnClickListener l) { clickL = l; if (l != null) clickable = true; }"
+           "  public boolean performClick() { if (clickL != null) { clickL.onClick(this); return true; } return false; }"
+           "  public void setOnTouchListener(OnTouchListener l) { touchL = l; }"
+           "  public boolean dispatchTouchEvent(MotionEvent ev) { return touchL != null && touchL.onTouch(this, ev); }"
+           "  public ViewPropertyAnimator animate() {" "    if (vpa == null) vpa = new ViewPropertyAnimator(this); return vpa;" "  }"))))
+
+  ;; The class android.view.ViewGroup.
+  (def- view-group-stubs () -> any
+    '(("android.view"
+         ("public abstract class ViewGroup extends View implements ViewParent"
+           (:imp "android.content.Context" "java.util.*")
+           "  public static class LayoutParams {" "    public static final int MATCH_PARENT = -1, WRAP_CONTENT = -2;"
+           "    public int width, height; public LayoutParams(int w, int h) { width = w; height = h; }" "  }"
+           "  public static class MarginLayoutParams extends LayoutParams {"
+           "    public int leftMargin, topMargin; public MarginLayoutParams(int w, int h) { super(w, h); }"
+           "    public void setMargins(int l, int t, int r, int b) { leftMargin = l; topMargin = t; }" "  }"
+           "  private final List<View> kids = new ArrayList<View>(); private boolean clipC = true, clipP = true;"
+           "  public int childCountCalls = 0; public Runnable onRemove;"
+           (:wctor "ViewGroup")
+           (:gs ("boolean" "ClipChildren" "clipC") ("boolean" "ClipToPadding" "clipP"))
+           "  public int getChildCount() { childCountCalls++; return kids.size(); }" "  public View getChildAt(int i) { return kids.get(i); }"
+           "  public void addView(View v) { addView(v, kids.size()); }"
+           "  public void addView(View v, LayoutParams lp) { v.setLayoutParams(lp); addView(v, kids.size()); }"
+           "  public void addView(View v, int idx) { kids.add(idx, v); v.setParent(this); }" "  public View findFocus() {"
+           "    for (View v : kids) { View f = v.findFocus(); if (f != null) return f; } return super.findFocus();" "  }"
+           "  @Override public boolean hasTransientState() {" "    for (View v : kids) if (v.hasTransientState()) return true;"
+           "    return super.hasTransientState();" "  }" "  public boolean hasFocus() { return findFocus() != null; }" "  public void clearFocus() {"
+           "    View f = findFocus(); if (f == null || f == this) super.clearFocus(); else f.clearFocus();" "  }"
+           "  public void detach() { for (View v : kids) v.detach(); super.detach(); }" "  public void removeView(View v) {"
+           "    if (!kids.remove(v)) return; v.detach(); v.setParent(null);" "    Runnable h = onRemove; onRemove = null; if (h != null) h.run();"
+           "  }" "  public void removeAllViews() { for (View v : kids) { v.detach(); v.setParent(null); } kids.clear(); }"
+           "  protected LayoutParams generateDefaultLayoutParams() { return new LayoutParams(-2, -2); }"
+           "  protected boolean checkLayoutParams(LayoutParams p) { return true; }"))))
+
+  ;; The classes of android.widget classes.
+  (def- widgets-stubs () -> any
+    '(("android.widget"
+         ("public class FrameLayout extends ViewGroup"
+           (:imp "android.content.Context" "android.view.ViewGroup")
+           "  public static class LayoutParams extends MarginLayoutParams {"
+           "    public int gravity; public LayoutParams(int w, int h) { super(w, h); }"
+           "    public LayoutParams(int w, int h, int g) { super(w, h); gravity = g; }" "  }"
+           (:wctor "FrameLayout"))
+         ("public class ScrollView extends FrameLayout"
+           (:imp "android.content.Context") (:wctor "ScrollView")
+           (:noop "setFillViewport(boolean b)" "setVerticalScrollBarEnabled(boolean b)"
+                  "smoothScrollBy(int dx, int dy)"))
+         ("public class TextView extends View"
+           (:imp "android.content.Context" "android.content.res.ColorStateList"
+                 "android.graphics.*" "android.text.*" "android.view.*")
+           "  public interface OnEditorActionListener { boolean onEditorAction(TextView v, int id, KeyEvent ev); }"
+           "  private CharSequence text = \"\"; protected ColorStateList colors = ColorStateList.valueOf(Color.BLACK);"
+           "  public static Typeface themeFace = Typeface.DEFAULT; public static int themeLines = Integer.MAX_VALUE;"
+           "  private final TextPaint paint = new TextPaint(1); private Typeface tf = themeFace;"
+           "  private int maxLines = themeLines, maxH = themeLines < 0 ? Integer.MAX_VALUE : -1;"
+           "  private int gravity = Gravity.START, ime; public OnEditorActionListener editorL;"
+           (:wctor "TextView")
+           (:gs ("int" "Gravity" "gravity") ("int" "ImeOptions" "ime"))
+           (:get ("CharSequence" "getText" "text") ("int" "length" "text.length()")
+                 ("ColorStateList" "getTextColors" "colors") ("int" "getCurrentTextColor" "colors.getDefaultColor()")
+                 ("float" "getTextSize" "paint.getTextSize()") ("Typeface" "getTypeface" "tf") ("TextPaint" "getPaint" "paint")
+                 ("int" "getMaxLines" "maxLines") ("int" "getMaxHeight" "maxH"))
+           (:noop "setIncludeFontPadding(boolean b)" "setAllCaps(boolean b)" "setMinWidth(int w)"
+                  "setMinHeight(int h)" "setSingleLine(boolean b)" "setFilters(InputFilter[] f)" "addTextChangedListener(TextWatcher w)"
+                  "setHint(CharSequence h)")
+           "  public void setText(CharSequence s) { text = (s != null) ? s : \"\"; }"
+           "  public void setTextColor(int c) { colors = ColorStateList.valueOf(c); }" "  public void setTextColor(ColorStateList l) { colors = l; }"
+           "  public void setTextSize(int u, float px) { paint.setTextSize(px); }"
+           "  public void setTypeface(Typeface t) { tf = t; paint.setTypeface(t); }" "  public void setTypeface(Typeface t, int s) {"
+           "    tf = (s == Typeface.BOLD) ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT;" "    paint.setTypeface(tf); paint.setFakeBoldText(false);"
+           "  }" "  public void setMaxLines(int l) { maxLines = l; maxH = -1; }" "  public void setMaxHeight(int h) { maxH = h; maxLines = -1; }"
+           "  public void setOnEditorActionListener(OnEditorActionListener l) { editorL = l; }")
+         ("public class Button extends TextView"
+           (:imp "android.content.Context" "android.content.res.ColorStateList" "android.graphics.drawable.*")
+           "  private final Drawable theme;"
+           ;; Like Android, take the padding that a themed background brings.
+           "  public void setBackground(Drawable d) { super.setBackground(d); if (d == theme) setPadding(9, 9, 9, 9); }"
+           "  public Button(Context c) {" "    super(c); clickable = true;"
+           "    bg = theme = new ColorDrawable(0xFF010203); colors = new ColorStateList(0xFF111111, true);" "  }")
+         ("public class EditText extends TextView"
+           (:imp "android.content.Context" "android.text.Editable")
+           "  private int inputType = 1, selS, selE;" (:wctor "EditText")
+           (:gs ("int" "InputType" "inputType"))
+           (:get ("Editable" "getText" "new Editable(super.getText().toString())")
+                 ("int" "getSelectionStart" "selS") ("int" "getSelectionEnd" "selE"))
+           "  public void setSelection(int i) { selS = selE = i; }" "  public void setSelection(int a, int b) { selS = a; selE = b; }"
+           (:noop "clearComposingText()"))
+         ("public class ImageView extends View"
+           (:imp "android.content.Context" "android.content.res.ColorStateList"
+                 "android.graphics.*" "android.graphics.drawable.Drawable" "android.view.View")
+           "  public enum ScaleType { CENTER_INSIDE, CENTER_CROP, FIT_CENTER, FIT_XY }"
+           "  private Drawable dr; private ColorStateList tint; private ColorFilter cf;"
+           "  private ScaleType st = ScaleType.FIT_CENTER;" (:wctor "ImageView")
+           (:gs ("ColorStateList" "ImageTintList" "tint") ("ScaleType" "ScaleType" "st"))
+           (:get ("Drawable" "getDrawable" "dr") ("ColorFilter" "getColorFilter" "cf"))
+           "  public void setImageDrawable(Drawable d) { dr = d; }"
+           "  public void setImageBitmap(Bitmap b) { dr = (b != null) ? new Drawable() : null; }"
+           "  public void setImageResource(int id) { dr = (id != 0) ? new Drawable() : null; }" "  public void clearColorFilter() { cf = null; }")
+         ("public class CompoundButton extends View"
+           (:imp "android.content.Context" "android.view.View")
+           "  public interface OnCheckedChangeListener { void onCheckedChanged(CompoundButton b, boolean c); }"
+           "  private boolean checked; private OnCheckedChangeListener l; public int setCheckedCalls;"
+           (:wctor "CompoundButton")
+           (:get ("boolean" "isChecked" "checked"))
+           "  public void setChecked(boolean c) {"
+           "    setCheckedCalls++; if (c != checked) { checked = c; if (l != null) l.onCheckedChanged(this, c); }" "  }"
+           "  public void setOnCheckedChangeListener(OnCheckedChangeListener l) { this.l = l; }")
+         ("public class Switch extends CompoundButton" (:imp "android.content.Context") (:wctor "Switch"))
+         ("public class ProgressBar extends View"
+           (:imp "android.content.Context" "android.view.View") (:wctor "ProgressBar")
+           "  public ProgressBar(Context c, Object a, int s) { super(c); }"
+           (:noop "setIndeterminate(boolean b)")))))
+
+  ;; Java for one argument r of a member tag. A misspelled tag is an error.
+  (def- member-line ((tag any) (r any)) -> str
+    (cond
+      ((eq tag ':int) (cat "  public static final int " r ";\n"))
+      ((eq tag ':noop) (cat "  public void " r " {}\n"))
+      ((eq tag ':pnoop) (cat "  protected void " r " {}\n"))
+      ((eq tag ':wctor) (cat "  public " r "(Context c) { super(c); }\n"))
+      ((eq tag ':get) (cat "  public " (nth 0 r) " " (nth 1 r) "() { return " (nth 2 r) "; }\n"))
+      ((eq tag ':ret) (cat "  public " (nth 0 r) " " (nth 1 r) " { return " (nth 2 r) "; }\n"))
+      ((eq tag ':gs)
+       (cat "  public " (nth 0 r) " get" (nth 1 r) "() { return " (nth 2 r) "; }\n"
+            "  public void set" (nth 1 r) "(" (nth 0 r) " v) { this." (nth 2 r) " = v; }\n"))
+      ((eq tag ':bgs)
+       (cat "  public boolean is" (nth 0 r) "() { return " (nth 1 r) "; }\n"
+            "  public void set" (nth 0 r) "(boolean v) { this." (nth 1 r) " = v; }\n"))
+      (t (error (cat "android_stubs: unknown tag " (str tag))))))
+
+  ;; Java for all arguments of a member tag.
+  (def- tag-lines ((tag any) (rows any)) -> str
+    (if (null rows) "" (cat (member-line tag (car rows)) (tag-lines tag (cdr rows)))))
+
+  ;; True for an (:imp ...) member.
+  (def- import-p ((x any)) -> bool (and (pairp x) (eq (car x) ':imp)))
+
+  ;; The import lines of a class: Java wants them above the class header.
+  (def- imports ((xs any)) -> str
+    (cond ((null xs) "")
+          ((import-p (car xs)) (cat "import " (string-join (cdr (car xs)) ";\nimport ") ";\n" (imports (cdr xs))))
+          (t (imports (cdr xs)))))
+
+  ;; The members of a class without its imports.
+  (def- members ((xs any)) -> str
+    (cond ((null xs) "")
+          ((import-p (car xs)) (members (cdr xs)))
+          ((stringp (car xs)) (cat (car xs) "\n" (members (cdr xs))))
+          (t (cat (tag-lines (car (car xs)) (cdr (car xs))) (members (cdr xs))))))
+
+  ;; The word after `class` or `interface` in a header, without type parameters.
+  (def- class-name ((words (list str))) -> str
+    (if (member (car words) (list "class" "interface")) (car (s/split-str (cadr words) "<")) (class-name (cdr words))))
+
+  ;; Write the classes of one package.
+  (def- write-classes ((dir str) (pkg str) (classes any)) -> i64 !fs
+    (if (null classes) 0
+      (let* ((c (car classes)) (hdr (car c)))
+        (write-file (sh/path-join dir (cat (class-name (s/split-ws hdr)) ".java"))
+          (cat "package " pkg ";\n" (imports (cdr c)) hdr " {\n" (members (cdr c)) "}\n"))
+        (write-classes dir pkg (cdr classes)))))
+
+  ;; Write every class of the packages below dir.
+  (def- write-packages ((dir str) (pkgs any)) -> i64 (!fs !exec)
+    (if (null pkgs) 0
+      (let* ((name (car (car pkgs))) (out (sh/path-join dir (s/replace-all name "." "/"))))
+        (sh/mkdir-p out)
+        (write-classes out name (cdr (car pkgs)))
+        (write-packages dir (cdr pkgs)))))
+
+  ;; Write all the stub classes below dir, one file each. Returns 0.
+  (def write-stubs ((dir str)) -> i64 (!fs !exec)
+    (write-packages dir
+      (append (anim-os-stubs) (append (content-app-stubs) (append (gfx-text-stubs) (append (view-core-stubs)
+        (append (view-stubs) (append (view-group-stubs) (widgets-stubs))))))))))

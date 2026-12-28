@@ -681,6 +681,33 @@
       "tests/touch/leaf_s/android_apk_fixture.aln"
       "tests/touch/leaf_s/test_apk_check.aln"
       "tests/touch/aot/test_aot_wasm32.aln"
+      "tests/touch/unit/test_android_sdk_pure.aln"
+      "tests/touch/unit/test_android_sdk_jvm.aln"
+      "tests/touch/unit/android_sdk/jvm.aln"
+      "tests/touch/unit/android_sdk/jni_build.aln"
+      "tests/touch/unit/android_sdk/guard_cases.als"
+      "tests/touch/unit/android_sdk/layout_cases.aln"
+      "tests/touch/unit/android_sdk/jni_forward.als"
+      "tests/touch/unit/android_sdk/jni_probe.als"
+      "tests/touch/unit/android_sdk/java_source.aln"
+      "tests/touch/unit/android_sdk/java_rows.aln"
+      "tests/touch/unit/android_sdk/java_style_syntax.aln"
+      "tests/touch/unit/android_sdk/batch.aln"
+      "tests/touch/unit/android_sdk/reopen.aln"
+      "tests/touch/unit/android_sdk/decoration.aln"
+      "tests/touch/unit/android_sdk/gesture.aln"
+      "tests/touch/unit/android_sdk/mutants.aln"
+      "tests/touch/unit/android_sdk/native_style_cases.aln"
+      "tests/touch/unit/android_sdk/native_faults.aln"
+      "tests/touch/unit/android_sdk/state_streams.aln"
+      "tests/touch/unit/android_sdk/motion_streams.aln"
+      "tests/touch/unit/android_sdk/stats_stream.aln"
+      "tests/touch/unit/android_sdk/object_audit.aln"
+      "tests/touch/unit/android_sdk/parity.aln"
+      "tests/touch/unit/android_sdk/parity_more.aln"
+      "tests/touch/unit/android_sdk/style.aln"
+      "tests/touch/unit/android_sdk/transform_cases.aln"
+      "tests/touch/unit/android_sdk/viewport_cases.aln"
       "tests/touch/unit/test_desktop_host.aln"
       "tests/touch/unit/test_web_bundle.aln"
       "tests/touch/unit/web_bundle_mods/support.aln"
@@ -693,6 +720,7 @@
       "tests/touch/fixtures/back_stack.aln"
       "tests/touch/fixtures/insets_effect.aln"
       "tests/touch/fixtures/insets_trap.aln"
+      "tests/touch/android_stubs.aln"
       "tests/touch/android_back_gate.aln"
       "tests/touch/android_ime_gate.aln"
       "lib/touch/am_core_leaf_s.aln"
@@ -811,37 +839,6 @@
     "tests/touch/unit/desktop_host_mods/dynamic.aln"
     "tests/touch/unit/desktop_host_mods/pins.aln"
       "tests/touch/leaf_s/test_jni_leaf_s.aln"
-      "tests/touch/leaf_s/test_android_sdk_leaf_s.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_fixtures.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_fixtures_b.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_fixtures_c.aln"
-      "tests/touch/leaf_s/android_sdk_fix_a/c11_scroll_node.aln"
-      "tests/touch/leaf_s/android_sdk_fix_a/c11_unit.aln"
-      "tests/touch/leaf_s/android_sdk_fix_a/jvm_scroll.aln"
-      "tests/touch/leaf_s/android_sdk_fix_a/jvm_asset_text.aln"
-      "tests/touch/leaf_s/android_sdk_fix_a/jvm_compositor.aln"
-      "tests/touch/leaf_s/android_sdk_fix_b/style_draw_mutants.aln"
-      "tests/touch/leaf_s/android_sdk_fix_b/chrome_tint.aln"
-      "tests/touch/leaf_s/android_sdk_fix_b/jvm_image_assets.aln"
-      "tests/touch/leaf_s/android_sdk_fix_c/stubs_probes.aln"
-      "tests/touch/leaf_s/android_sdk_fix_c/decoration_mutants.aln"
-      "tests/touch/leaf_s/sdk_fixtures_c/probes_batch.aln"
-      "tests/touch/leaf_s/sdk_fixtures_c/probes_reopen.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_fixture_src.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_gesture_image_fixtures.aln"
-      "tests/touch/leaf_s/android_sdk_gi/gesture.aln"
-      "tests/touch/leaf_s/android_sdk_gi/pool_image.aln"
-      "tests/touch/leaf_s/android_sdk_gi/image_reentry.aln"
-      "tests/touch/leaf_s/android_sdk_gi/image_faults.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_style_c11_fixtures.aln"
-      "tests/touch/leaf_s/android_sdk_leaf_s_style_jvm_fixtures.aln"
-      "tests/touch/leaf_s/android_sdk_style_jvm/motion_frame.aln"
-      "tests/touch/leaf_s/android_sdk_style_jvm/clip_rest_pool.aln"
-      "tests/touch/leaf_s/android_sdk_style_jvm/walk_bind.aln"
-      "tests/touch/leaf_s/sdk_cases/android_stubs.aln"
-      "tests/touch/leaf_s/sdk_cases/jvm.aln"
-      "tests/touch/leaf_s/sdk_cases/native.aln"
-      "tests/touch/leaf_s/sdk_cases/support.aln"
       "tests/touch/leaf_s/reconcile_cases/support.aln"
       "tests/touch/leaf_s/reconcile_cases/oracles.aln"
       "tests/touch/leaf_s/reconcile_cases/checks.aln"
@@ -2035,10 +2032,26 @@
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln"
           (cat root "/native_codegen"))))
 
-;; Shard 7 (private scratch): the Android SDK leaf with its JVM mutants.
+;; Print the SDK child's own verdict, including skips, without adding a generic PASS.
+(def- run-sdk-shard ((label str) (argv (list str))) -> i64 (!io !exec)
+  (print (cat "\n=== " label " ==="))
+  (let ((r (sh/exec-cmd argv "")))
+    (if (> (len (at r 1)) 0) (print (at r 1)) nil)
+    (if (> (len (at r 2)) 0) (print-err (at r 2)) nil)
+    (if (= (at r 0) 0) 0
+      (progn (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) ")")) 1))))
+
+;; Shard 7 (private scratch): native Android SDK leaves, ABI audits and mutants.
 (def- run-shard-7 () -> i64 (!io !exec)
-  (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln")))
+  (run-sdk-shard "Android SDK pure leaves, object audits and mutants"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+          "tests/touch/unit/test_android_sdk_pure.aln" "--full" "--mutants")))
+
+;; Shard 9 (private scratch): the SDK JVM owns its build inputs, independent of the Android host shard.
+(def- run-shard-9 () -> i64 (!io !exec)
+  (run-sdk-shard "Android SDK live JVM, sanitizers and exact-exit mutants"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+          "tests/touch/unit/test_android_sdk_jvm.aln" "--build" "--mutants")))
 
 ;; Shard 3 (disjoint scratch root/wave2a, wave2-aot, pure, r15_s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -2150,7 +2163,7 @@
          (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
     (+ f13 (+ (+ f15 f15b) (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f41 (+ f42 (+ f43 f44))))))))))))))))))))))))))
 
-;; Run all 8 shards sequentially (--inner mode) after building shared AMBC fixtures once.
+;; Run all 9 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((assets (cat root "/assets"))
          (_ (sh/mkdir-p root))
@@ -2158,27 +2171,24 @@
     (if (not (= f6 0))
       f6
       (+ (run-shard-1 root) (+ (run-shard-2 root assets) (+ (run-shard-3 root assets) (+ (run-shard-4 root)
-                                (+ (run-shard-5 root assets) (run-shard-6 root) (run-shard-7) (run-shard-8)))))))))
+                                (+ (run-shard-5 root assets) (run-shard-6 root) (run-shard-7) (run-shard-8) (run-shard-9)))))))))
 
-;; Scan lines from a shard log, printing them and collecting distinct [SKIP] lines.
-(def- collect-skips-lines ((lns (list str)) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str)) !io
+;; Print each line and keep both the shard's skip status and the global set of distinct skips.
+(def- collect-skips-lines ((lns (list str)) (seen (map str bool)) (acc (list str)) (skipped bool))
+  -> (tuple (map str bool) (list str) bool) !io
   (if (null lns)
-    (cons seen acc)
-    (let* ((ln (car lns))
-           (sk (s/trim ln)))
+    (vec seen acc skipped)
+    (let* ((ln (car lns)) (sk (s/trim ln)))
       (print ln)
-      (if (and (s/starts-with sk "[SKIP]") (not (has seen sk)))
-        (collect-skips-lines (cdr lns) (put seen sk t) (cons sk acc))
-        (collect-skips-lines (cdr lns) seen acc)))))
+      (cond ((not (s/starts-with sk "[SKIP]")) (collect-skips-lines (cdr lns) seen acc skipped))
+            ((has seen sk) (collect-skips-lines (cdr lns) seen acc t))
+            (t (collect-skips-lines (cdr lns) (put seen sk t) (cons sk acc) t))))))
 
-;; Print a shard log file and return updated (seen . skips) pair.
-(def- drain-shard-log ((path str) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str)) (!io !fs-ro)
-  (if (not (sh/file-p path))
-    (cons seen acc)
-    (let ((txt (read-file path)))
-      (if (= (len txt) 0)
-        (cons seen acc)
-        (collect-skips-lines (s/split-lines txt) seen acc)))))
+;; Report a shard's skips even if all its skip lines appeared in a previous shard.
+(def- drain-shard-log ((path str) (seen (map str bool)) (acc (list str))) -> (tuple (map str bool) (list str) bool) (!io !fs-ro)
+  (if (sh/file-p path)
+    (collect-skips-lines (s/split-lines (read-file path)) seen acc nil)
+    (vec seen acc nil)))
 
 ;; Keep shard logs live on disk while sh/run-parallel bounds the entire process.
 (def- shard-job ((bin str) (root str) (k str) (limit i64))
@@ -2215,15 +2225,15 @@
       (if (> (len (at r 2)) 0) (print (at r 2)) nil)
       (if (> (len (at r 3)) 0) (print-err (at r 3)) nil)
       (cond
-        ((= rc 0) (print (cat "[PASS] " status)))
+        ((= rc 0) (print (cat (if (at s1 2) "[PASS-WITH-SKIPS] " "[PASS] ") status)))
         ((or (= rc 124) (= rc 137))
          (let ((heading (if (sh/file-p path) (last-shard-heading (reverse (s/split-lines (read-file path)))) "(none logged)")))
            (print-err (cat "[FAIL] " status ": " (if (= rc 124) "timed out" "killed (possible timeout)")
                            "; shard limit=" (str limit) "s; last started sub-suite: " heading "; log: " path))))
         (t (print-err (cat "[FAIL] " status "; log: " path))))
-      (report-shards (cdr results) root limit (+ failed (if (= rc 0) 0 1)) (car s1) (cdr s1)))))
+      (report-shards (cdr results) root limit (+ failed (if (= rc 0) 0 1)) (at s1 0) (at s1 1)))))
 
-;; Runs shared fixture generation once, then executes all 8 disjoint test shards respecting jobs (1..4), the long
+;; Runs shared fixture generation once, then executes all 9 disjoint test shards respecting jobs (1..4), the long
 ;; ones first so that none is left running alone at the end. Prints shard log paths upfront and counts distinct [SKIP]
 ;; lines so skips are never hidden.
 (def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
@@ -2235,9 +2245,9 @@
       (progn (print-err "\n[FAIL] AlienTouch consolidated suite: fixture generation failed") 1)
       (let* ((bin (car (sys-argv)))
              (limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") 1800 360))
-             (_ (print (cat "[INFO] Running 8 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
-                            "s each); live logs: " root "/shard-{1,2,3,4,5,6,7,8}.log")))
-             (specs (list (shard-job bin root "6" limit) (shard-job bin root "5" limit)
+             (_ (print (cat "[INFO] Running 9 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
+                            "s each); live logs: " root "/shard-{1,2,3,4,5,6,7,8,9}.log")))
+             (specs (list (shard-job bin root "9" limit) (shard-job bin root "6" limit) (shard-job bin root "5" limit)
                           (shard-job bin root "2" limit) (shard-job bin root "8" limit)
                           (shard-job bin root "7" limit) (shard-job bin root "4" limit)
                           (shard-job bin root "3" limit) (shard-job bin root "1" limit)))
@@ -2252,7 +2262,7 @@
                            " failed shard(s) in " (str wall-s) "s (logs: " root "/shard-*.log)"))
            1)
           ((null skips)
-           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 8 shards passed, 0 skipped ("
+           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 9 shards passed, 0 skipped ("
                        (str wall-s) "s)"))
            0)
           (t
@@ -2277,6 +2287,7 @@
                        ((equal k "6") (run-shard-6 root))
                        ((equal k "7") (run-shard-7))
                        ((equal k "8") (run-shard-8))
+                       ((equal k "9") (run-shard-9))
                        (t 2))))
          (if (= fails 0) 0 1)))
       ((and (= (len args) 2) (equal (car args) "--inner"))

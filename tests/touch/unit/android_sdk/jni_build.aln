@@ -1,0 +1,123 @@
+;;; Relink the existing host SDK JNI build inputs with Typed Alien-S test hooks.
+(module android_sdk.jni_build
+  (import sh :as sh)
+  (import str :as s)
+  (import android_sdk.java_source :only (exec-bind! exec-ok! paths!))
+  (export build-inputs build-jni binutils host-target)
+
+  ;; Both LLVM and GNU tool names are supported. Return no tool when neither is installed.
+  (def binutils ((name str)) -> (? str) (!fs-ro !exec)
+    (or (sh/which (cat "llvm-" name)) (sh/which name)))
+
+  ;; The host OS here is Linux; both native ELF architectures use the same JNI boundary.
+  (def host-target () -> str !exec
+    (if (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64") "aarch64-linux" "x86-64-linux"))
+
+  ;; Find all verifier markers for one symbol in nm output.
+  (def- markers ((prefix str) (symbols (list str)) (acc (list str))) -> (list str)
+    (if (null symbols) acc
+      (markers prefix (cdr symbols) (if (s/starts-with (car symbols) prefix) (cons (car symbols) acc) acc))))
+
+  ;; Attach each external leaf's verifier marker to the same symbol it accompanies. The four hook
+  ;; definitions and two C entries cannot export markers; nm reports the exact compiler names.
+  (def- signature-options ((names (list str)) (symbols (list str))) -> (list str)
+    (if (null names) nil
+      (let* ((name (car names)) (hits (markers (cat "xa_leafsig_" name "_") symbols nil)))
+        (if (not (= (len hits) 1)) (error (cat "SDK JNI: missing/ambiguous signature marker for " name))
+          (cons (cat "-Wl,--defsym," (car hits) "=" name) (signature-options (cdr names) symbols))))))
+
+  ;; Never expose a leaf through the test DSO or turn its direct call into a dynamic relocation.
+  (def- clean-dso ((so str) (nm-tool str) (objdump str)) -> i64 (!io !exec)
+    (exec-bind! nm (list nm-tool "-D" "--defined-only" "-j" so) "SDK JNI dynamic symbols"
+      (exec-bind! rel (list objdump "-R" so) "SDK JNI dynamic relocations"
+        (if (and (s/contains (at nm 1) "Java_com_alien_touch_sdk_TextMeasureCache_stateOp")
+                 (not (s/contains (at nm 1) "am_sdk_s_")) (not (s/contains (at rel 1) "am_sdk_s_")))
+          (progn (print "[OK] Android SDK shared JNI: no dynamic SDK leaf symbols or relocations") 0)
+          (progn (print-err "[FAIL] Android SDK shared JNI: wrong dynamic symbols or relocations") -1)))))
+
+  ;; The compiler sees the shipped header and bridge in ordinary strict C11, including in the sanitizer run.
+  (def- c11 ((root str) (jni-dir str) (jh str)) -> (list str)
+    (list "-fPIC" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
+          (cat "-I" jh "/include") (cat "-I" jh "/include/linux") (cat "-I" jni-dir) (cat "-I" root "/ext/touch/core")))
+
+  ;; Build the same shipped leaf inputs as the Android host, without that shard's Clang-only checks.
+  (def build-inputs ((root str) (dir str)) -> i64 (!io !fs !exec)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (runner (paths! root "build/alien-run" "lib"))
+           (gen (list (car runner) "--no-cache" "--lib-dir" (cadr runner)))
+           (compile (list alien "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"))
+           (sdk (sh/path-join root "ext/touch/android/sdk")) (host (sh/path-join root "ext/touch/android")))
+      (sh/mkdir-p dir)
+      (build-steps
+        (list (cons "SDK leaf" (append compile
+                (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "am_sdk_leaf_s.h")
+                      "--file" (sh/path-join sdk "am_sdk_leaf_s.aln") "--out-obj" (sh/path-join dir "am_sdk_leaf_s.o"))))
+              (cons "SDK bridge" (append gen (list (sh/path-join sdk "gen_sdk_jni.aln") (sh/path-join dir "am_sdk_jni.c"))))
+              (cons "Android host leaf" (append compile
+                (list "--file" (sh/path-join host "am_android_leaf_s.aln") "--out-obj" (sh/path-join dir "am_android_leaf_s.o"))))
+              (cons "Android host bridge" (append gen
+                (list (sh/path-join host "gen_android_leaf_jni.aln") (sh/path-join dir "am_android_leaf_jni.c"))))))))
+
+  ;; Derive the compiler's folded name and JNI's case-sensitive name from the same method roster.
+  (def- jni-renames ((stem str) (methods (list str))) -> (list str)
+    (if (null methods) nil
+      (let ((name (cat "Java_com_alien_touch_sdk_" stem "_" (car methods))))
+        (cons "--redefine-sym" (cons (cat (bytes-ascii-downcase name) "=" name) (jni-renames stem (cdr methods)))))))
+
+  ;; Run the ordered build steps, stopping before any step that depends on a failed input.
+  (def- build-steps ((steps (list (pair str (list str))))) -> i64 (!io !exec)
+    (if (null steps) 0 (let ((step (car steps))) (exec-ok! (cdr step) (car step) (build-steps (cdr steps))))))
+
+  ;; Link typed hooks with the original SDK/host sources, optionally instrumenting both C callers with sanitizers.
+  (def build-jni ((root str) (wd str) (jni-dir str) (jh str) (cc str) (san-link (list str)))
+    -> (list str) (!io !fs !fs-ro !exec)
+    (sh/mkdir-p wd)
+    (let* ((alien (sh/path-join root "build/alien")) (src (sh/path-join root "tests/touch/unit/android_sdk"))
+           (target (host-target)) (objcopy (str (binutils "objcopy"))) (nm (str (binutils "nm")))
+           (objdump (str (binutils "objdump"))) (probe (sh/path-join wd "jni_probe.o")) (forward (sh/path-join wd "jni_forward.o"))
+           (host (sh/path-join wd "android_leaf.o")) (sdk (sh/path-join wd "sdk_bridge.o"))
+           (hooks (sh/path-join wd "hooks.o")) (entries (sh/path-join wd "entries.o"))
+           (renamed (sh/path-join wd "sdk_bridge_renamed.o"))
+           (map-path (sh/path-join wd "jni.map")) (layout (sh/path-join wd "entries.ld"))
+           (so (sh/path-join wd "libalien_touch_jni.so"))
+           (compile (list alien "--alien-s" "--target" target "-O2"))
+           (flags (if (null san-link) (list "-O2")
+                    (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")))
+           (common (cons cc (append flags (c11 root jni-dir jh))))
+           (names (list "sdk_profile_role" "sdk_profile_reject" "sdk_profile_reply" "sdk_real_role" "sdk_real_scalar"))
+           (lib (append (list cc "-shared" "-Wl,-z,defs,-z,noexecstack" (cat "-Wl,--version-script=" map-path) (cat "-Wl,-T," layout)
+                              hooks entries renamed host (sh/path-join jni-dir "am_android_leaf_s.o")) san-link))
+           (rc (progn
+                 (write-file map-path "{ local: sdk_profile_*; sdk_real_*; xa_leafsig_*; __cyg_profile_func_*; };\n")
+                 (write-file layout (cat "SECTIONS { .sdk_jni_entries : {\n"
+                                          "  HIDDEN(sdk_entries_begin = .);\n"
+                                          "  *(.text.Java_com_alien_touch_sdk_TextMeasureCache_*)\n"
+                                          "  HIDDEN(sdk_entries_end = .);\n"
+                                          "} } INSERT BEFORE .text;\n"
+                                          "ASSERT(sdk_entries_end > sdk_entries_begin, \"missing SDK JNI entries\")\n"))
+                 (build-steps
+                   (list
+                     (cons "SDK JNI counters" (append compile
+                       (list "--allow-static-mut" "--allow-extern-c" "--file" (sh/path-join src "jni_probe.als") "--out-obj" probe)))
+                     (cons "SDK JNI forwarders" (append compile
+                       (list "--verify-ir" "--allow-extern-leaf" "sdk_profile_role:0,sdk_profile_reject:3,sdk_profile_reply:0,sdk_real_role:3,sdk_real_scalar:8"
+                         "--file" (sh/path-join src "jni_forward.als") "--out-obj" forward)))
+                     (cons "SDK JNI compiler instrumentation" (append common
+                       (list "-finstrument-functions" "-ffunction-sections" "-c" (sh/path-join jni-dir "am_sdk_jni.c") "-o" sdk)))
+                     (cons "Android host JNI object" (append common (list "-c" (sh/path-join jni-dir "am_android_leaf_jni.c") "-o" host)))
+                     (cons "SDK JNI counter names"
+                       (append (list objcopy "--redefine-sym" "sdk_profile_enter=__cyg_profile_func_enter"
+                                            "--redefine-sym" "sdk_profile_exit=__cyg_profile_func_exit")
+                         (append (jni-renames "SdkLeafJniProbe" '("calls" "roleIdCalls" "themeCalls" "reject")) (list probe hooks))))
+                     (cons "SDK JNI forwarder names"
+                       (cons objcopy (append (jni-renames "TextMeasureCache" '("chromeRoleId" "scalarOp")) (list forward entries))))
+                     (cons "SDK JNI original entry names"
+                       (list objcopy "--redefine-sym" "Java_com_alien_touch_sdk_TextMeasureCache_chromeRoleId=sdk_real_role"
+                                     "--redefine-sym" "Java_com_alien_touch_sdk_TextMeasureCache_scalarOp=sdk_real_scalar" sdk renamed)))))))
+      (if (< rc 0) nil
+        (let ((out (sh/exec-cmd (list nm "-u" "-j" forward) "")))
+          (if (not (= (at out 0) 0)) (error (cat "SDK JNI signature marker read: " (at out 2)))
+            (let ((link (append lib (signature-options names (s/split-lines (at out 1))))))
+              (if (= 0 (exec-ok! (append link (list (sh/path-join jni-dir "am_sdk_leaf_s.o") "-o" so))
+                         "SDK JNI shared library" (clean-dso so nm objdump)))
+                link nil))))))))
