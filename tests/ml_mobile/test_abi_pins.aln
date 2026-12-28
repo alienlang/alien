@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml_mobile/test_abi_pins.aln -- Check every C constant and struct layout of mlm_abi_pins.aln against the
 ;;; ext/ml_mobile headers, and that each compiler judges every row.
-;;; Usage: test_abi_pins.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_abi_pins.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
+(import common.mlm_harness :as h)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import sh :as sh)
-(import str :as s)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -16,13 +16,22 @@
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
 ;; Check each compiler and target the harnesses run on.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args)))
-    (if (not (and (pairp rest) (null (cdr rest))))
-      (progn (print-err "usage: test_abi_pins.aln [--fast|--full] SCRATCH_DIR") 2)
-      (let ((r (progn (sh/mkdir-p (car rest)) (abi/check-all (car rest) (sh/dirname (input-of "mock-jni"))))))
+(def- check-targets ((jobs i64) (root str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (abi/check-specs (car (sys-argv)) root (sh/dirname (input-of "mock-jni"))))
+         (r (h/tally-workers "abi pins" root specs (h/run-workers jobs specs) (cons 0 0))))
+    (cond
+      ((fx> (car r) 0) (print-err "[FAIL] abi pins: a compiler check failed") 1)
+      ((fx> (cdr r) 0) (print "[PASS-WITH-SKIPS] abi pins: every compiled target matches") 0)
+      (t (print "[PASS] abi pins: every target matches") 0))))
+
+;; Run in fresh scratch space even if a caller reuses SCRATCH_DIR.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (fx>= (len args) 3) (equal (car args) "--worker"))
+      (abi/run-check (cadr args) (nth 2 args) (cdr (cddr args)))
+      (let* ((opts (h/parse-suite-args args 4)) (jobs (at opts 0)) (dir (at opts 1)))
         (cond
-          ((fx> (tc/fails-of r) 0) (print-err "[FAIL] abi pins: a harness literal differs from its header") 1)
-          ((fx> (tc/skips-of r) 0) (print "[PASS-WITH-SKIPS] abi pins: every compiled target matches") 0)
-          (t (print "[PASS] abi pins: every target matches") 0))))))
+          ((or (null jobs) (null dir))
+           (print-err "usage: test_abi_pins.aln [--fast|--full] [--jobs N] SCRATCH_DIR") 2)
+          ((not (sh/mkdir-p dir)) (print-err (cat "[FAIL] abi pins: cannot create " dir)) 1)
+          (t (sh/with-temp-dir-in dir "abi-pins" (lambda (root) (check-targets jobs root)))))))))
