@@ -1,0 +1,46 @@
+;;; tests/db_mobile/abi_shell_hosts/abi_r1_host.aln -- Pure-Alien host for the R1 handle fixture.
+;;; The host checks trap poisoning and detach refusal on its main thread, then token isolation, detach,
+;;; and fresh tokens after re-attach on a second thread. The fixture links with a library prefix, so
+;;; its lifecycle symbols stay distinct from any other linked Alien library.
+
+(extern-c lib-init "r1_alien_lib_init" () -> i32)
+(extern-c lib-shutdown "r1_alien_lib_shutdown" () -> i32)
+(extern-c lib-detach "r1_alien_lib_thread_detach" () -> i32)
+(extern-c r1-open "r1_open" ((v i64)) -> i64)
+(extern-c r1-valid "r1_valid" ((h i64)) -> i64)
+(extern-c r1-free "r1_free" ((h i64)) -> i64)
+(extern-c r1-trap "r1_trap_busy" ((h i64)) -> i64)
+(extern-c r1-round "r1_roundtrip" ((h i64) (nv i64)) -> i64)
+
+;; The worker thread's checks. A token from the main thread must not resolve here, detach must refuse
+;; while a handle lives, and re-attach must mint a fresh token rather than reviving the stale one.
+(def- worker ((me pid) (peer i64)) -> i64 (!actors !ffi)
+  (let* ((hb (r1-open 200))
+         (own (and (fx> hb 0) (not (fx= hb peer)) (fx= (r1-valid peer) 0) (fx= (r1-valid hb) 1)
+                   (fx= (lib-detach) -1) (fx= (r1-free hb) 1) (fx= (lib-detach) 0))))
+    (send me (if (not own) 0
+               (let ((hc (r1-open 300)))
+                 (if (and (fx> hc 0) (not (fx= hc hb)) (fx= (r1-valid hb) 0) (fx= (r1-valid hc) 1)
+                          (fx= (r1-free hc) 1) (fx= (lib-detach) 0)) 1 0))))
+    0))
+;; Fail with a named check, or continue.
+(def- need ((ok bool) (name str)) -> bool !io (if ok t (progn (print-err name) nil)))
+;; Entry: poison one busy handle while its sibling stays live, then run the worker thread.
+(def main () -> i64 (!io !ffi !actors)
+  (if (not (fx= (lib-init) 0))
+    (progn (print-err "r1 init fail") 1)
+    (let* ((h1 (r1-open 10)) (h2 (r1-open 20)))
+      (if (not (and (need (and (fx> h1 0) (fx> h2 0) (not (fx= h1 h2))) "r1 open fail")
+                    (need (fx= (r1-trap h1) -99) "r1 trap rc")
+                    (need (fx= (r1-valid h1) -1) "r1 h1 not poisoned")
+                    (need (and (fx= (r1-valid h2) 1) (fx= (r1-round h2 25) 20)) "r1 h2 damaged")))
+        1
+        (progn (spawn worker (list (self) h2))
+               (let ((ok (recv)))
+                 (if (and (need (equal ok 1) "r1 worker checks failed")
+                          (need (fx= (lib-detach) -1) "r1 main detach busy fail")
+                          (need (and (fx= (r1-free h1) 1) (fx= (r1-free h2) 1)) "r1 free fail")
+                          (need (fx= (lib-detach) 0) "r1 main detach ok fail")
+                          (need (fx= (lib-shutdown) 0) "r1 shutdown fail"))
+                   (progn (print "[PASS] native R1 C-ABI trap-poison/detach-busy/cross-thread") 0)
+                   1)))))))

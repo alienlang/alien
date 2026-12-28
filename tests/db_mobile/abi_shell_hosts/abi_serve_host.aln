@@ -1,0 +1,106 @@
+;;; tests/db_mobile/abi_shell_hosts/abi_serve_host.aln -- Pure-Alien host for a native profile's serve loop.
+;;; The host owns the same mutex and condition queue a native embedder would, runs adm_serve_loop on its
+;;; own thread, and checks that out-of-range 64-bit command words come back as range errors rather than
+;;; trapping the loop. The profile links with a library prefix, so its lifecycle symbols don't collide
+;;; with any other linked Alien library.
+;;;
+;;; Context layout: mutex at 0, request condition at 64, reply condition at 128, then i64 slots from
+;;; 192 on for has-req, has-rep, shutdown, op, handle, pointer, length, and reply, with scratch at 320.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c mu-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
+(extern-c cv-init "pthread_cond_init" ((c c-ptr) (a c-ptr)) -> i32)
+(extern-c mu-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c mu-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+(extern-c cv-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+(extern-c cv-signal "pthread_cond_signal" ((c c-ptr)) -> i32)
+(extern-c lib-init "prof_alien_lib_init" () -> i32)
+(extern-c lib-detach "prof_alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "prof_alien_lib_shutdown" () -> i32)
+(extern-c profile-level "adm_profile_level" () -> i64)
+(extern-c serve-loop "adm_serve_loop" ((c c-ptr)) -> i64)
+
+;; Context slot i, of the i64 slots after the synchronization objects.
+(def- cs ((c int) (i i64)) -> int !ffi (ffi-read-i64 c (fx+ 192 (fx* 8 i))))
+;; Store into context slot i, keeping all 64 bits of a hostile command word.
+(def- cp ((c int) (i i64) (v int)) -> i64 !ffi (ffi-write-i64 c (fx+ 192 (fx* 8 i)) v) 0)
+;; Wait, with the mutex held, until slot i is set.
+(def- await ((c int) (cv i64) (i i64)) -> i64 !ffi
+  (if (= (cs c i) 0) (progn (cv-wait (ffi-ptr-add c cv) c) (await c cv i)) 0))
+
+;; The serve loop's command source: it waits for a request, packs its three words, or reports shutdown.
+(def host-wait-cmd ((c int) (out int)) -> int !ffi
+  (mu-lock c) (await c 64 0)
+  (if (= (cs c 2) 1)
+    (progn (cp c 0 0) (mu-unlock c) 0)
+    (progn (ffi-write-i64 out 0 (cs c 3)) (ffi-write-i64 out 8 (cs c 4)) (ffi-write-i64 out 16 (cs c 6))
+           (cp c 0 0) (mu-unlock c) 1)))
+(export-c "adm_host_wait_cmd" host-wait-cmd ((c c-ptr) (out c-ptr)) -> i32)
+;; The current command's buffer.
+(def host-cmd-ptr ((c int)) -> int !ffi (ffi-read-ptr c 232))
+(export-c "adm_host_cmd_ptr" host-cmd-ptr ((c c-ptr)) -> c-ptr)
+;; The serve loop's scratch.
+(def host-cmd-scratch ((c int)) -> int !ffi (ffi-ptr-add c 320))
+(export-c "adm_host_cmd_scratch" host-cmd-scratch ((c c-ptr)) -> c-ptr)
+;; Post a reply and wake the caller.
+(def host-post-reply ((c int) (rc int)) -> int !ffi
+  (mu-lock c) (cp c 7 rc) (cp c 1 1) (cv-signal (ffi-ptr-add c 128)) (mu-unlock c) 0)
+(export-c "adm_host_post_reply" host-post-reply ((c c-ptr) (rc i64)) -> i32)
+
+;; Send one command and wait for its reply.
+(def- call-cmd ((c int) (op int) (h int) (ptr int) (len int) (shut i64)) -> int !ffi
+  (mu-lock c)
+  (cp c 3 op) (cp c 4 h) (ffi-write-ptr c 232 ptr) (cp c 6 len) (cp c 2 shut) (cp c 1 0) (cp c 0 1)
+  (cv-signal (ffi-ptr-add c 64)) (await c 128 1)
+  (let ((r (cs c 7))) (mu-unlock c) r))
+;; CRC32C of n bytes, computed here rather than borrowed from the profile under test.
+(def- crc32c ((p int) (n i64)) -> i64 !ffi (fxxor (crc-bytes p n 4294967295) 4294967295))
+;; The byte loop of the CRC.
+(def- crc-bytes ((p int) (n i64) (c i64)) -> i64 !ffi
+  (if (fx= n 0) c (crc-bytes (ffi-ptr-add p 1) (fx- n 1) (crc-bits (fxxor c (ffi-read-u8 p 0)) 8))))
+;; Eight reflected steps of one byte.
+(def- crc-bits ((c i64) (k i64)) -> i64
+  (if (fx= k 0) c (crc-bits (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 2197175160) (fxshr c 1)) (fx- k 1))))
+;; The serve-loop thread, which detaches from the library before it reports back.
+(def- db-thread ((me pid) (c int)) -> i64 (!actors !ffi)
+  (let ((r (serve-loop c))) (lib-detach) (send me r) 0))
+;; Fail with a named check, or continue.
+(def- need ((ok bool) (name str)) -> bool !io (if ok t (progn (print-err name) nil)))
+;; Every command of the check, in order, ending with a clean shutdown of the loop.
+(def- run-cmds ((c int)) -> bool (!io !ffi)
+  (let* ((h (call-cmd c 1 0 0 0 0)) (req (c-calloc 1 21)) (resp (c-calloc 1 256)))
+    (and (need (= h 1) "open")
+         (need (= (call-cmd c 2 9223372036854775807 0 21 0) -4) "oob1")
+         (need (= (call-cmd c 2 h 0 -9223372036854775808 0) -4) "oob2")
+         (need (= (call-cmd c 9223372036854775807 h 0 0 0) -4) "oob3")
+         (need (= (call-cmd c 2 -1 0 21 0) -1) "inrange1")
+         (need (= (call-cmd c 2 1152921504606846975 0 21 0) -1) "inrange2")
+         (progn (ffi-write-bytes req 4 "ADMQ") (ffi-write-i32 req 4 1) (ffi-write-i32 req 8 21)
+                (ffi-write-i32 req 12 7) (ffi-write-u8 req 16 0) (ffi-write-i32 req 17 (crc32c req 17))
+                (let ((rlen (call-cmd c 2 h req 21 0)))
+                  (and (need (>= rlen 21) "exec")
+                       (need (= (call-cmd c 3 h resp 4 0) (- 0 rlen)) "short")
+                       (need (= (call-cmd c 3 h resp 256 0) rlen) "read")
+                       (need (fx= (ffi-read-i32 resp 0) 1380795457) "admr")
+                       (need (fx= (ffi-read-i32 resp 12) 0) "status")
+                       (need (= (call-cmd c 4 h 0 0 0) 0) "close")))))))
+;; Entry: the expected profile level comes in as the one argument.
+(def main () -> i64 (!io !ffi !actors)
+  (let* ((av (sys-argv))
+         (want (if (fx>= (len av) 2) (nth 1 av) ""))
+         (c (c-calloc 1 512)))
+    (mu-init c 0)
+    (cv-init (ffi-ptr-add c 64) 0)
+    (cv-init (ffi-ptr-add c 128) 0)
+    (if (not (and (fx= (lib-init) 0) (equal (str (profile-level)) want)))
+      (progn (print-err "init or level") 1)
+      (progn
+        (spawn db-thread (list (self) c))
+        (if (not (run-cmds c))
+          1
+          (let* ((shut (need (= (call-cmd c 0 0 0 0 1) 0) "shut"))
+                 (done (recv)))
+            (lib-detach)
+            (if (and shut (need (fx= (lib-shutdown) 0) "shutdown fail"))
+              (progn (print "[PASS] native serve-loop ABI shell") 0)
+              1)))))))

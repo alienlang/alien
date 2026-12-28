@@ -4,9 +4,9 @@
 ;;;     (--wasm-strip --wasm-no-eh --wasm-compact --strict-c-abi) and drives the full section 5.4 ABI live in Node
 ;;;     (zero imports, open/exec/short-read/read/close, out-of-i61 2^62 / -2^62 -> -4, null ptr -> -2, ResponsePending
 ;;;     -> -6, Idle -> -5, post-read poison latch -> -7, double-close -> -1, plus end-to-end ADMQ OP-STATS/OP-NEW-ID).
-;;; (2) Compiles profile_core_native.aln to an x86-64 Linux --lib object, links it with a strict C11 stub host queue
-;;;     (-std=c11 -Wall -Wextra -Werror), and verifies adm_serve_loop live across open, exec, short-read, read,
-;;;     out-of-i61 64-bit host values (INT64_MAX, INT64_MIN, 2^62, -2^62 -> ADM-ABI-ERR-RANGE without trapping),
+;;; (2) Compiles profile_core_native.aln to an x86-64 Linux --lib object, links it with the Pure-Alien host queue in
+;;;     tests/db_mobile/abi_shell_hosts/abi_serve_host.aln, and verifies adm_serve_loop live across open, exec, short-read, read,
+;;;     out-of-i61 64-bit host values (INT64_MAX, INT64_MIN -> ADM-ABI-ERR-RANGE without trapping),
 ;;;     close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
 
 (import devtools.mod_path :as mp)
@@ -94,89 +94,6 @@
     "}\n"
     "console.log('[PASS] wasm32 live ABI shells (local/core/search/full)');\n"))
 
-;; Build the strict C11 host stub testing profile_core_native.aln adm_serve_loop live.
-(def- c-native-driver-src () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <string.h>\n"
-    "#include <pthread.h>\n"
-    "extern int32_t alien_lib_init(void);\n"
-    "extern int32_t alien_lib_thread_detach(void);\n"
-    "extern int32_t alien_lib_shutdown(void);\n"
-    "extern const char *alien_last_error(void);\n"
-    "extern int64_t adm_profile_level(void);\n"
-    "extern int64_t adm_serve_loop(void *ctx);\n"
-    "typedef struct {\n"
-    "  pthread_mutex_t mu; pthread_cond_t cv_req; pthread_cond_t cv_rep;\n"
-    "  int has_req; int has_rep; int shutdown;\n"
-    "  int64_t op; int64_t h; void *ptr; int64_t len; int64_t rc;\n"
-    "  uint8_t scratch[24];\n"
-    "} HostCtx;\n"
-    "static void put_le64(uint8_t *p, int64_t v) { uint64_t u=(uint64_t)v; for (int i=0;i<8;i++) p[i]=(uint8_t)(u>>(i*8)); }\n"
-    "int32_t adm_host_wait_cmd(void *vctx, void *out24) {\n"
-    "  HostCtx *c = (HostCtx *)vctx;\n"
-    "  pthread_mutex_lock(&c->mu);\n"
-    "  while (!c->has_req) pthread_cond_wait(&c->cv_req, &c->mu);\n"
-    "  if (c->shutdown) { c->has_req = 0; pthread_mutex_unlock(&c->mu); return 0; }\n"
-    "  uint8_t *b = (uint8_t *)out24;\n"
-    "  put_le64(b + 0, c->op); put_le64(b + 8, c->h); put_le64(b + 16, c->len);\n"
-    "  c->has_req = 0; pthread_mutex_unlock(&c->mu); return 1;\n"
-    "}\n"
-    "void *adm_host_cmd_ptr(void *vctx) { return ((HostCtx *)vctx)->ptr; }\n"
-    "void *adm_host_cmd_scratch(void *vctx) { return ((HostCtx *)vctx)->scratch; }\n"
-    "int32_t adm_host_post_reply(void *vctx, int64_t rc) {\n"
-    "  HostCtx *c = (HostCtx *)vctx;\n"
-    "  pthread_mutex_lock(&c->mu); c->rc = rc; c->has_rep = 1;\n"
-    "  pthread_cond_signal(&c->cv_rep); pthread_mutex_unlock(&c->mu); return 0;\n"
-    "}\n"
-    "static int64_t call_cmd(HostCtx *c, int64_t op, int64_t h, void *ptr, int64_t len, int shut) {\n"
-    "  pthread_mutex_lock(&c->mu);\n"
-    "  c->op = op; c->h = h; c->ptr = ptr; c->len = len; c->shutdown = shut; c->has_rep = 0; c->has_req = 1;\n"
-    "  pthread_cond_signal(&c->cv_req);\n"
-    "  while (!c->has_rep) pthread_cond_wait(&c->cv_rep, &c->mu);\n"
-    "  int64_t r = c->rc; pthread_mutex_unlock(&c->mu); return r;\n"
-    "}\n"
-    "static uint32_t crc32c(const uint8_t *p, size_t n) {\n"
-    "  uint32_t crc = 0xffffffffu;\n"
-    "  for (size_t i = 0; i < n; i++) { crc ^= p[i]; for (int j = 0; j < 8; j++) crc = (crc & 1u) ? ((crc >> 1) ^ 0x82f63b78u) : (crc >> 1); }\n"
-    "  return crc ^ 0xffffffffu;\n"
-    "}\n"
-    "static void put_le32(uint8_t *p, uint32_t v) { for (int i=0;i<4;i++) p[i]=(uint8_t)(v>>(i*8)); }\n"
-    "static void *db_thread(void *arg) {\n"
-    "  int64_t r = adm_serve_loop(arg); alien_lib_thread_detach(); return (void *)(intptr_t)r;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (alien_lib_init() != 0) { fprintf(stderr, \"init fail\\n\"); return 1; }\n"
-    "  if (adm_profile_level() != WANT_LEVEL) { fprintf(stderr, \"bad lvl\\n\"); return 1; }\n"
-    "  HostCtx ctx; memset(&ctx, 0, sizeof(ctx));\n"
-    "  pthread_mutex_init(&ctx.mu, NULL); pthread_cond_init(&ctx.cv_req, NULL); pthread_cond_init(&ctx.cv_rep, NULL);\n"
-    "  pthread_t th; if (pthread_create(&th, NULL, db_thread, &ctx) != 0) return 1;\n"
-    "  int64_t h = call_cmd(&ctx, 1, 0, NULL, 0, 0);\n"
-    "  if (h != 1) { fprintf(stderr, \"open=%lld\\n\", (long long)h); return 1; }\n"
-    "  /* Out-of-i61 64-bit values MUST yield -4 (ADM-ABI-ERR-RANGE) without trapping the loop! */\n"
-    "  if (call_cmd(&ctx, 2, INT64_MAX, NULL, 21, 0) != -4) { fprintf(stderr, \"oob1\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, 2, h, NULL, INT64_MIN, 0) != -4) { fprintf(stderr, \"oob2\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, INT64_MAX, h, NULL, 0, 0) != -4) { fprintf(stderr, \"oob3\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, 2, -1, NULL, 21, 0) != -1) { fprintf(stderr, \"inrange1\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, 2, (1LL << 60) - 1, NULL, 21, 0) != -1) { fprintf(stderr, \"inrange2\\n\"); return 1; }\n"
-    "  uint8_t req[21]; memcpy(req, \"ADMQ\", 4); put_le32(req+4, 1); put_le32(req+8, 21); put_le32(req+12, 7); req[16]=0;\n"
-    "  put_le32(req+17, crc32c(req, 17));\n"
-    "  int64_t rlen = call_cmd(&ctx, 2, h, req, 21, 0);\n"
-    "  if (rlen < 21) { fprintf(stderr, \"exec=%lld\\n\", (long long)rlen); return 1; }\n"
-    "  uint8_t resp[256];\n"
-    "  if (call_cmd(&ctx, 3, h, resp, 4, 0) != -rlen) { fprintf(stderr, \"short\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, 3, h, resp, 256, 0) != rlen) { fprintf(stderr, \"read\\n\"); return 1; }\n"
-    "  if (memcmp(resp, \"ADMR\", 4) != 0) { fprintf(stderr, \"admr\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, 4, h, NULL, 0, 0) != 0) { fprintf(stderr, \"close\\n\"); return 1; }\n"
-    "  if (call_cmd(&ctx, 0, 0, NULL, 0, 1) != 0) { fprintf(stderr, \"shut\\n\"); return 1; }\n"
-    "  void *ret = NULL; pthread_join(th, &ret);\n"
-    "  alien_lib_thread_detach();\n"
-    "  if (alien_lib_shutdown() != 0) { fprintf(stderr, \"shutdown fail\\n\"); return 1; }\n"
-    "  printf(\"[PASS] native serve-loop ABI shell\\n\"); return 0;\n"
-    "}\n"))
-
 ;; Compile and run the live Wasm32 profile ABI tests under Node (returns 0 on PASS or SKIP, 1 on FAIL).
 (def- run-wasm-abi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((node (sh/sys-which "node")))
@@ -210,33 +127,45 @@
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] wasm32 live ABI: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
-;; Compile and run one native serve-loop profile (local=0 or core=1) against the C11 host stub.
+;; Compile a checked-in Pure-Alien host in tests/db_mobile/abi_shell_hosts/ to an object, or return nil.
+(def- build-host ((root str) (wd str) (name str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((obj (sh/path-join wd (cat name ".o")))
+         (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "-O2"
+                                "--lib-dir" (sh/path-join root "lib")
+                                "--file" (sh/path-join root (cat "tests/db_mobile/abi_shell_hosts/" name ".aln"))
+                                "--out-obj" obj) "")))
+    (if (fx= (at rc 0) 0) obj (progn (print-err (cat "[FAIL] " name " compile: " (at rc 2))) nil))))
+
+;; Link Alien objects with cc as the linker alone, run the program, and check its banner.
+(def- link-run ((cc str) (objs (list str)) (exe str) (args (list str)) (tag str) (label str)) -> i64
+    (!io !fs-ro !exec)
+  (let ((rc (sh/exec-cmd (append (cons cc objs) (list "-pthread" "-lm" "-o" exe)) "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] " label " link: " (at rc 2))) 1)
+      (let* ((tb (sh/find-timeout)) (rr (if (null tb) (sh/exec-cmd (cons exe args) "") (sh/exec-timeout 60 nil (cons exe args) ""))))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) tag))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] " label " run: " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; Compile and run one native serve-loop profile (local=0 or core=1) against the Pure-Alien host. The
+;; profile carries a library prefix to keep its lifecycle symbols distinct from other linked Alien libraries.
 (def- run-native-profile-check ((root str) (wd str) (cc str) (prof str) (want-lvl i64)) -> i64
     (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
-         (lib-dir (sh/path-join root "lib"))
          (obj (sh/path-join wd (cat "profile_" prof "_native.o")))
-         (csrc (sh/path-join wd "host_stub.c"))
-         (exe (sh/path-join wd (cat "host_stub_" prof)))
+         (host (build-host root wd "abi_serve_host"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
-                                 "--lib" "--lib-dir" lib-dir
+                                 "--lib" "--lib-prefix" "prof_" "--lib-dir" (sh/path-join root "lib")
                                  "--file" (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln")))
                                  "--out-obj" obj) "")))
-    (if (not (fx= (at rc1 0) 0))
-      (progn (print-err (cat "[FAIL] native profile_" prof "_native compile: " (at rc1 2))) 1)
-      (progn
-        (sh/write-atomic csrc (c-native-driver-src) nil)
-        (let ((rc2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                      (cat "-DWANT_LEVEL=" (str want-lvl))
-                                      csrc obj "-pthread" "-lm" "-o" exe) "")))
-          (if (not (fx= (at rc2 0) 0))
-            (progn (print-err (cat "[FAIL] native stub link (" prof "): " (at rc2 2))) 1)
-            (let ((rr (sh/exec-cmd (list exe) "")))
-              (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] native serve-loop"))
-                (progn (print (cat (s/rstrip-nl (at rr 1)) " (" prof ")")) 0)
-                (progn (print-err (cat "[FAIL] native serve-loop run (" prof "): " (cat (at rr 1) (at rr 2)))) 1)))))))))
-
-;; Compile and run the live native serve-loop C11 stub tests for both local and core profiles.
+    (cond
+      ((null host) 1)
+      ((not (fx= (at rc1 0) 0))
+       (progn (print-err (cat "[FAIL] native profile_" prof "_native compile: " (at rc1 2))) 1))
+      (t (let ((r (link-run cc (list host obj) (sh/path-join wd (cat "host_stub_" prof)) (list (str want-lvl))
+                            "[PASS] native serve-loop" (cat "native serve-loop (" prof ")"))))
+           (if (fx= r 0) (progn (print (cat "[PASS] native serve-loop profile " prof)) 0) r))))))
+;; Compile and run the live native serve-loop host tests for both local and core profiles.
 (def- run-native-abi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/sys-which "cc"))
         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
@@ -244,73 +173,6 @@
       (progn (print "[SKIP] abi_shell_test native serve-loop: cc or x86_64 host unavailable") 0)
       (let ((r0 (run-native-profile-check root wd cc "local" 0)))
         (if (fx= r0 0) (run-native-profile-check root wd cc "core" 1) r0)))))
-
-;; Alien source for live R1 C-ABI trap-poisoning, detach-busy, and cross-thread token isolation test.
-(def- r1-cabi-aln-src () -> str
-  (cat
-    "(def r1-open ((v int)) -> i64 !ffi (ffi-handle-new (list \"val\" v)))\n"
-    "(def r1-valid ((h int)) -> i64 !ffi (ffi-handle-valid-p h))\n"
-    "(def r1-free ((h int)) -> i64 !ffi (ffi-handle-free h))\n"
-    "(def r1-trap-busy ((h int)) -> i64 !ffi\n"
-    "  (let ((x (ffi-handle-take h)))\n"
-    "    (if (null x) -8 (progn (error \"r1_boom\") (ffi-handle-put h x)))))\n"
-    "(def r1-roundtrip ((h int) (nv int)) -> i64 !ffi\n"
-    "  (let ((x (ffi-handle-take h)))\n"
-    "    (if (null x) -8\n"
-    "      (progn (ffi-handle-put h (list \"val\" nv)) (car (cdr x))))))\n"
-    "(export-c \"r1_open\" r1-open ((v i64)) -> i64 :on-error -99)\n"
-    "(export-c \"r1_valid\" r1-valid ((h i64)) -> i64 :on-error -99)\n"
-    "(export-c \"r1_free\" r1-free ((h i64)) -> i64 :on-error -99)\n"
-    "(export-c \"r1_trap_busy\" r1-trap-busy ((h i64)) -> i64 :on-error -99)\n"
-    "(export-c \"r1_roundtrip\" r1-roundtrip ((h i64) (nv i64)) -> i64 :on-error -99)\n"))
-
-;; Strict C11 pthread harness driving r1-cabi-aln-src across trap poisoning, detach busy, and 2 threads.
-(def- r1-cabi-c-src () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-    "extern int alien_lib_init(void);\nextern int alien_lib_shutdown(void);\n"
-    "extern int alien_lib_thread_detach(void);\n"
-    "extern int64_t r1_open(int64_t v);\nextern int64_t r1_valid(int64_t h);\n"
-    "extern int64_t r1_free(int64_t h);\nextern int64_t r1_trap_busy(int64_t h);\n"
-    "extern int64_t r1_roundtrip(int64_t h, int64_t nv);\n"
-    "typedef struct { int64_t peer_h; int64_t own_h; int ok; } ThrArg;\n"
-    "static void *worker_fn(void *p) {\n"
-    "  ThrArg *a = (ThrArg *)p;\n"
-    "  int64_t hb = r1_open(200);\n"
-    "  a->own_h = hb;\n"
-    "  /* Cross-thread token from Thread A MUST be rejected (0), and hb != peer_h! */\n"
-    "  if (hb <= 0 || hb == a->peer_h || r1_valid(a->peer_h) != 0 || r1_valid(hb) != 1) { a->ok = 0; return NULL; }\n"
-    "  /* Detach MUST fail (-1) while live handle hb exists! */\n"
-    "  if (alien_lib_thread_detach() != -1) { a->ok = 0; return NULL; }\n"
-    "  if (r1_free(hb) != 1) { a->ok = 0; return NULL; }\n"
-    "  /* Detach succeeds (0) once all live handles are freed! */\n"
-    "  if (alien_lib_thread_detach() != 0) { a->ok = 0; return NULL; }\n"
-    "  /* Post-detach re-attach MUST mint a strictly fresh token != hb and reject stale hb! */\n"
-    "  int64_t hc = r1_open(300);\n"
-    "  if (hc <= 0 || hc == hb || r1_valid(hb) != 0 || r1_valid(hc) != 1) { a->ok = 0; return NULL; }\n"
-    "  if (r1_free(hc) != 1 || alien_lib_thread_detach() != 0) { a->ok = 0; return NULL; }\n"
-    "  a->ok = 1; return NULL;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (alien_lib_init() != 0) { fprintf(stderr, \"r1 init fail\\n\"); return 1; }\n"
-    "  int64_t h1 = r1_open(10), h2 = r1_open(20);\n"
-    "  if (h1 <= 0 || h2 <= 0 || h1 == h2) { fprintf(stderr, \"r1 open fail\\n\"); return 1; }\n"
-    "  /* Real C-ABI trap while h1 is busy MUST auto-poison h1 (-1) while sibling h2 stays live (1)! */\n"
-    "  if (r1_trap_busy(h1) != -99) { fprintf(stderr, \"r1 trap rc\\n\"); return 1; }\n"
-    "  if (r1_valid(h1) != -1) { fprintf(stderr, \"r1 h1 not poisoned: %lld\\n\", (long long)r1_valid(h1)); return 1; }\n"
-    "  if (r1_valid(h2) != 1 || r1_roundtrip(h2, 25) != 20) { fprintf(stderr, \"r1 h2 damaged\\n\"); return 1; }\n"
-    "  /* Cross-thread isolation + detach busy check on a worker pthread! */\n"
-    "  ThrArg ta = { h2, 0, 0 }; pthread_t th;\n"
-    "  if (pthread_create(&th, NULL, worker_fn, &ta) != 0) return 1;\n"
-    "  pthread_join(th, NULL);\n"
-    "  if (!ta.ok) { fprintf(stderr, \"r1 worker checks failed\\n\"); return 1; }\n"
-    "  if (alien_lib_thread_detach() != -1) { fprintf(stderr, \"r1 main detach busy fail\\n\"); return 1; }\n"
-    "  if (r1_free(h1) != 1 || r1_free(h2) != 1) { fprintf(stderr, \"r1 free fail\\n\"); return 1; }\n"
-    "  if (alien_lib_thread_detach() != 0) { fprintf(stderr, \"r1 main detach ok fail\\n\"); return 1; }\n"
-    "  if (alien_lib_shutdown() != 0) { fprintf(stderr, \"r1 shutdown fail\\n\"); return 1; }\n"
-    "  printf(\"[PASS] native R1 C-ABI trap-poison/detach-busy/cross-thread\\n\"); return 0;\n"
-    "}\n"))
 
 ;; Alien source for Wasm32 M2/M3 (f64 x) safety + Wasm reset busy-handle trap-poisoning regression test.
 (def- wasm-diet-r1-aln-src () -> str
@@ -380,32 +242,23 @@
     "if (e.w_valid(h2) !== 1n) throw new Error(`Wasm unwind damaged sibling h2: ${e.w_valid(h2)}`);\n"
     "console.log(`[PASS] wasm32 M2/M3 (f64 x) + ${ehMode ? 'EH' : 'reset'} busy-handle trap poisoning`);\n"))
 
-;; Run the live native R1 C-ABI trap-poisoning, detach-busy, and cross-thread isolation test.
+;; Run the live native R1 trap-poisoning, detach-busy, and cross-thread isolation test, with the fixture
+;; and its host both checked in as Alien in tests/db_mobile/abi_shell_hosts/.
 (def- run-r1-cabi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/sys-which "cc"))
         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (if (or (null cc) (not (equal arch "x86_64")))
       (progn (print "[SKIP] abi_shell_test R1 C-ABI: cc or x86_64 host unavailable") 0)
-      (let* ((alien-bin (sh/path-join root "build/alien"))
-             (asrc (sh/path-join wd "r1_cabi.aln"))
-             (obj (sh/path-join wd "r1_cabi.o"))
-             (csrc (sh/path-join wd "r1_cabi.c"))
-             (exe (sh/path-join wd "r1_cabi_test")))
-        (sh/write-atomic asrc (r1-cabi-aln-src) nil)
-        (sh/write-atomic csrc (r1-cabi-c-src) nil)
-        (let ((rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-c-abi" "-O1" "--lib"
-                                      "--file" asrc "--out-obj" obj) "")))
-          (if (not (fx= (at rc1 0) 0))
-            (progn (print-err (cat "[FAIL] r1_cabi compile: " (at rc1 2))) 1)
-            (let ((rc2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                          csrc obj "-pthread" "-lm" "-o" exe) "")))
-              (if (not (fx= (at rc2 0) 0))
-                (progn (print-err (cat "[FAIL] r1_cabi link: " (at rc2 2))) 1)
-                (let ((rr (sh/exec-cmd (list exe) "")))
-                  (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] native R1 C-ABI"))
-                    (progn (print (s/rstrip-nl (at rr 1))) 0)
-                    (progn (print-err (cat "[FAIL] r1_cabi run: " (cat (at rr 1) (at rr 2)))) 1)))))))))))
-
+      (let* ((obj (sh/path-join wd "r1_cabi.o")) (host (build-host root wd "abi_r1_host"))
+             (rc1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-c-abi"
+                                     "-O1" "--lib" "--lib-prefix" "r1_"
+                                     "--file" (sh/path-join root "tests/db_mobile/abi_shell_hosts/abi_r1_lib.aln")
+                                     "--out-obj" obj) "")))
+        (cond
+          ((null host) 1)
+          ((not (fx= (at rc1 0) 0)) (progn (print-err (cat "[FAIL] r1_cabi compile: " (at rc1 2))) 1))
+          (t (link-run cc (list host obj) (sh/path-join wd "r1_cabi_test") nil
+                       "[PASS] native R1 C-ABI" "r1_cabi")))))))
 ;; Run the live Wasm32 M2/M3 (f64 x) safety and busy-handle trap-poisoning checks under both --wasm-no-eh and EH mode.
 (def- run-wasm-diet-r1-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((node (sh/sys-which "node")))

@@ -1,0 +1,23 @@
+;;; tests/db_mobile/abi_shell_hosts/abi_r1_lib.aln -- R1 handle fixture, built as a library with its own prefix.
+;;; A trap while a handle is busy must poison that handle alone, and tokens stay private to their thread.
+
+;; Mint a handle holding a value.
+(def r1-open ((v int)) -> i64 !ffi (ffi-handle-new (list "val" v)))
+;; Whether a token names a live handle on this thread.
+(def r1-valid ((h int)) -> i64 !ffi (ffi-handle-valid-p h))
+;; Free a handle.
+(def r1-free ((h int)) -> i64 !ffi (ffi-handle-free h))
+;; Trap with the handle taken out, which is the busy case the runtime must poison.
+(def r1-trap-busy ((h int)) -> i64 !ffi
+  (let ((x (ffi-handle-take h)))
+    (if (null x) -8 (progn (error "r1_boom") (ffi-handle-put h x)))))
+;; Replace the held value and return the old one.
+(def r1-roundtrip ((h int) (nv int)) -> i64 !ffi
+  (let ((x (ffi-handle-take h)))
+    (if (null x) -8
+      (progn (ffi-handle-put h (list "val" nv)) (car (cdr x))))))
+(export-c "r1_open" r1-open ((v i64)) -> i64 :on-error -99)
+(export-c "r1_valid" r1-valid ((h i64)) -> i64 :on-error -99)
+(export-c "r1_free" r1-free ((h i64)) -> i64 :on-error -99)
+(export-c "r1_trap_busy" r1-trap-busy ((h i64)) -> i64 :on-error -99)
+(export-c "r1_roundtrip" r1-roundtrip ((h i64) (nv i64)) -> i64 :on-error -99)
