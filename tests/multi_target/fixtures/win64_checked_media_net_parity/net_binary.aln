@@ -1,0 +1,232 @@
+;;; Hand-laid binary frames for DNS, HPACK, HTTP/2, WebSocket, Protobuf, IP,
+;;; classic pcap, and RTP/RTCP. No network, external files, or library encoders.
+(import cmn_show :as w)
+(import dns_checked :as dns)
+(import hpack_checked :as hp)
+(import http2_checked :as h2)
+(import ws_checked :as ws)
+(import proto_checked :as pb)
+(import net_pkt_checked :as ip)
+(import pcap_checked :as pc)
+(import rtp_rtcp_checked :as rtp)
+
+;; RFC 1035: one A question for a., and one compressed A answer (192.0.2.1).
+(def- dns-cases () -> str
+  (let* ((wire "12348180000100010000000001610000010001c00c000100010000003c0004c0000201")
+         (b (w/hex wire)) (bad (w/octets (w/patch (w/raw wire) 3 (bytes-byte 192))))
+         ;; The question, owner and CNAME target each expand to three bytes.
+         (cname (w/hex "12348180000100010000000001610000010001c00c000500010000003c0002c00c"))
+         (r (dns/dns-validate-message b 35 1 1 1 6 nil nil t))
+         (h (dns/dns-read-header b 0 35)))
+    (cat (w/check "dns header fields" (list (dns/dnshdrres-id h) (dns/dnshdrres-flags h) (dns/dnshdrres-qdcount h)
+           (dns/dnshdrres-ancount h) (dns/dnshdrres-nscount h) (dns/dnshdrres-arcount h) (dns/dnshdrres-next h))
+           (list 4660 33152 1 1 0 0 12))
+         (w/check "dns compressed answer at limits" (list (dns/dnsmsgscanres-qd r) (dns/dnsmsgscanres-an r)
+           (dns/dnsmsgscanres-ns r) (dns/dnsmsgscanres-ar r) (dns/dnsmsgscanres-used-name-bytes r)
+           (dns/dnsmsgscanres-opt-count r) (dns/dnsmsgscanres-next r) (dns/dnsmsgscanres-err r))
+           (list 1 1 0 0 6 0 35 0))
+         (w/check "dns one byte over limit" (dns/dnsmsgscanres-err (dns/dns-validate-message b 34 1 1 1 6 nil nil t)) -2)
+         (w/check "dns one question over limit" (dns/dnsmsgscanres-err (dns/dns-validate-message b 35 0 1 1 6 nil nil t)) -4)
+         (w/check "dns one record over limit" (dns/dnsmsgscanres-err (dns/dns-validate-message b 35 1 0 1 6 nil nil t)) -4)
+         (w/check "dns compressed name exceeds hop limit" (dns/dnsmsgscanres-err (dns/dns-validate-message b 35 1 1 0 6 nil nil t)) -6)
+         (w/check "dns expanded names exceed budget by one"
+           (list (dns/dnsmsgscanres-used-name-bytes (dns/dns-validate-message cname 33 1 1 1 9 nil nil t))
+             (dns/dnsmsgscanres-err (dns/dns-validate-message cname 33 1 1 1 8 nil nil t))) (list 9 -13))
+         (w/check "dns reserved header bit" (dns/dnsmsgscanres-err (dns/dns-validate-message bad 35 1 1 1 6 nil nil t)) -3))))
+
+;; RFC 7541 Appendix C.1.1 and C.1.2: five-bit prefix 10 and 1337;
+;; dynamic size updates may happen twice, before any header has been seen.
+(def- hpack-cases () -> str
+  (let* ((b (w/hex "0a1f9a0a")) (small (hp/hpack-read-int b 0 4 5)) (large (hp/hpack-read-int b 1 4 5))
+         (cut (hp/hpack-read-int b 1 3 5))
+         (edge (hp/hpack-step-dyn-state nil 1 128 256 256))
+         (too-big (hp/hpack-step-dyn-state nil 1 128 256 257))
+         (late (hp/hpack-step-dyn-state t 1 128 256 256)))
+    (cat (w/check "hpack inline integer" (list (hp/hpackintres-val small) (hp/hpackintres-next small)) (list 10 1))
+         (w/check "hpack continued integer" (list (hp/hpackintres-val large) (hp/hpackintres-next large)) (list 1337 4))
+         (w/check "hpack truncated continuation" (list (hp/hpackintres-val cut) (hp/hpackintres-next cut)) (list 0 -1))
+         (w/check "hpack second update at max size" (list (hp/hpackdynstep-ok edge) (hp/hpackdynstep-cur-size edge) (hp/hpackdynstep-n-updates edge))
+           (list t 256 2))
+         (w/check "hpack update one above max size" (list (hp/hpackdynstep-ok too-big) (hp/hpackdynstep-cur-size too-big)
+           (hp/hpackdynstep-n-updates too-big)) (list nil 128 1))
+         (w/check "hpack update after header" (list (hp/hpackdynstep-ok late) (hp/hpackdynstep-cur-size late) (hp/hpackdynstep-n-updates late))
+           (list nil 128 1)))))
+
+;; RFC 9113: stream 3 HEADERS without END_HEADERS, then CONTINUATION with it.
+;; The block is HPACK static index 2 (:method GET). DATA's padding is separate.
+(def- http2-cases () -> str
+  (let* ((wire "00000101000000000382000000090400000003") (b (w/hex wire))
+         (bad (w/octets (w/patch (w/raw wire) 18 (bytes-byte 5))))
+         (data (w/hex "0000050008000000030163617400"))
+         (hdr (hp/h2-read-frame-hdr data 0 14 16384)) (span (hp/h2-validate-frame-payload data 9 5 0 8 3))
+         (bad-pad (hp/h2-validate-frame-payload (w/hex "0563617400") 0 5 0 8 3)))
+    (cat (w/check "http2 continuation at frame limit" (h2/http2-validate-stream b 0 19 16384 2 t) 19)
+         (w/check "http2 one frame over limit" (h2/http2-validate-stream b 0 19 16384 1 t) -5)
+         (w/check "http2 wrong continuation stream" (h2/http2-validate-stream bad 0 19 16384 2 t) -3)
+         (w/check "http2 dangling continuation" (h2/http2-validate-stream b 0 10 16384 2 t) -3)
+         (w/check "http2 max frame size setting endpoints"
+           (list (h2/http2-setting-err 5 16383) (h2/http2-setting-err 5 16384)
+             (h2/http2-setting-err 5 16777215) (h2/http2-setting-err 5 16777216)) (list -3 0 0 -3))
+         (w/check "hpack frame header" (list (hp/h2framehdr-length hdr) (hp/h2framehdr-ftype hdr) (hp/h2framehdr-flags hdr)
+           (hp/h2framehdr-stream-id hdr) (hp/h2framehdr-next hdr)) (list 5 0 8 3 9))
+         (w/check "hpack padded data span" (list (hp/h2spanres-start span) (hp/h2spanres-span-len span) (hp/h2spanres-err span)) (list 10 3 0))
+         (w/check "hpack padding longer than payload" (hp/h2spanres-err bad-pad) 1))))
+
+;; A single complete frame in its own buffer, including the nine-byte header.
+(def- h2-frame ((wire str) (strict bool)) -> i64
+  (let ((b (w/hex wire))) (h2/http2-validate-frame b 0 (u8-vec-len b) 16384 0 strict)))
+
+;; RFC 7540 fixed-length frames, stream-id rules and SETTINGS value limits.
+(def- http2-frame-types () -> str
+  (cat (w/check "http2 data requires stream" (h2-frame "00000100000000000061" t) -3)
+       (w/check "http2 priority on another stream" (h2-frame "0000050200000000030000000110" t) 14)
+       (w/check "http2 priority self-dependency" (h2-frame "0000050200000000030000000310" t) -3)
+       (w/check "http2 rst stream exact length" (h2-frame "00000403000000000300000008" t) 13)
+       (w/check "http2 rst stream one extra byte" (h2-frame "0000050300000000030000000800" t) -2)
+       (w/check "http2 settings max initial window" (h2-frame "00000604000000000000047fffffff" t) 15)
+       (w/check "http2 settings initial window one over" (h2-frame "000006040000000000000480000000" t) -4)
+       (w/check "http2 settings ack empty" (h2-frame "000000040100000000" t) 9)
+       (w/check "http2 settings ack nonempty" (h2-frame "00000604010000000000047fffffff" t) -2)
+       (w/check "http2 push valid even promised stream" (h2-frame "0000050504000000030000000282" t) 14)
+       (w/check "http2 push invalid odd promised stream" (h2-frame "0000050504000000030000000582" t) -3)
+       (w/check "http2 ping exactly eight bytes" (h2-frame "0000080600000000000102030405060708" t) 17)
+       (w/check "http2 ping one extra byte" (h2-frame "000009060000000000010203040506070809" t) -2)
+       (w/check "http2 goaway minimum length" (h2-frame "0000080700000000000000000300000000" t) 17)
+       (w/check "http2 goaway one byte short" (h2-frame "00000707000000000000000003000000" t) -2)
+       (w/check "http2 window update minimum increment" (h2-frame "00000408000000000300000001" t) 13)
+       (w/check "http2 window update zero increment" (h2-frame "00000408000000000300000000" t) -3)
+       (w/check "http2 unexpected continuation" (h2-frame "000000090400000003" t) -3)
+       (w/check "http2 unknown type permissive" (h2-frame "000000ff0000000000" nil) 9)
+       (w/check "http2 unknown type strict" (h2-frame "000000ff0000000000" t) -3)))
+
+;; RFC 6455 Section 5.7 masked Hello (client to server) and a close with UTF-8 reason.
+(def- websocket () -> str
+  (let* ((b (w/hex "818537fa213d7f9f4d5158")) (r (ws/ws-validate-frame b 0 11 t nil 0 5))
+         (close (w/hex "03e8c3a9")) (c (ws/ws-validate-close-payload close 0 4)))
+    (cat (w/check "ws masked text at byte limit" (list (ws/wshdrres-fin r) (ws/wshdrres-rsv r) (ws/wshdrres-opcode r)
+           (ws/wshdrres-masked r) (ws/wshdrres-payload-len r) (ws/wshdrres-mask-off r) (ws/wshdrres-hdr-len r)
+           (ws/wshdrres-next r) (ws/wshdrres-err r)) (list t 0 1 t 5 2 6 11 0))
+         (w/check "ws one byte over limit" (ws/wshdrres-err (ws/ws-validate-frame b 0 11 t nil 0 4)) -9)
+         (w/check "ws unexpected mask" (ws/wshdrres-err (ws/ws-validate-frame b 0 11 nil t 0 5)) -6)
+         (w/check "ws 64-bit high word exceeds container"
+           (ws/wshdrres-err (ws/ws-validate-frame (w/hex "827f0000000100000000") 0 10 nil t 0 4294967295)) -9)
+         (w/check "ws close code and reason span" (list (ws/wscloseres-code c) (ws/wscloseres-reason-pos c)
+           (ws/wscloseres-reason-len c) (ws/wscloseres-err c)) (list 1000 2 2 0))
+         (w/check "ws invalid close UTF-8" (ws/wscloseres-err (ws/ws-validate-close-payload (w/hex "03e8c329") 0 4)) 1007))))
+
+;; Decode headers only, so 16-bit and 64-bit length edges need no padding data.
+(def- ws-length ((wire str) (cap i64)) -> (list i64)
+  (let* ((b (w/hex wire)) (r (ws/ws-read-frame-hdr b 0 (u8-vec-len b) nil nil 0 cap)))
+    (list (ws/wshdrres-payload-len r) (ws/wshdrres-hdr-len r) (ws/wshdrres-next r) (ws/wshdrres-err r))))
+
+;; A width change must be canonical; the 64-bit high bit may never be set.
+(def- websocket-lengths () -> str
+  (cat (w/check "ws 7-bit frame length limit" (ws-length "827d" 125) (list 125 2 2 0))
+       (w/check "ws 16-bit frame length minimum" (ws-length "827e007e" 126) (list 126 4 4 0))
+       (w/check "ws 16-bit nonminimal length" (ws-length "827e007d" 126) (list 125 4 -1 -7))
+       (w/check "ws 16-bit payload over limit" (ws-length "827e007f" 126) (list 127 4 -1 -9))
+       (w/check "ws 64-bit frame length minimum" (ws-length "827f0000000000010000" 65536) (list 65536 10 10 0))
+       (w/check "ws 64-bit nonminimal length" (ws-length "827f000000000000ffff" 65536) (list 65535 10 -1 -7))
+       (w/check "ws 64-bit payload over limit" (ws-length "827f0000000000010001" 65536) (list 65537 10 -1 -9))
+       (w/check "ws 64-bit length high bit" (ws-length "827f8000000000010000" 65536) (list 0 10 -1 -8))))
+
+;; Protobuf field 1 integer 150, field 2 string cat, and a standalone u64 max.
+(def- protobuf () -> str
+  (let* ((b (w/hex "0896011203636174")) (tag (pb/proto-scan-tag b 3 8 t t))
+         (v (pb/proto-scan-varint (w/hex "ffffffffffffffffff01") 0 10 t)))
+    (cat (w/check "proto message at limits" (pb/proto-validate-message b 0 8 2 8 0 t t nil) 8)
+         (w/check "proto bytes over limit" (pb/proto-validate-message b 0 8 2 7 0 t t nil) -9)
+         (w/check "proto fields over limit" (pb/proto-validate-message b 0 8 1 8 0 t t nil) -9)
+         (w/check "proto tag fields" (list (pb/prototagres-field tag) (pb/prototagres-wire tag) (pb/prototagres-next tag)) (list 2 2 4))
+         (w/check "proto max unsigned varint" (list (pb/protovarintres-hi v) (pb/protovarintres-lo v) (pb/protovarintres-next v))
+           (list 4294967295 4294967295 10))
+         (w/check "proto overflowing tenth byte" (pb/protovarintres-next (pb/proto-scan-varint (w/hex "ffffffffffffffffff02") 0 10 t)) -4)
+         (w/check "proto skip overflowing tenth byte" (pb/proto-scan-varint-skip (w/hex "ffffffffffffffffff02") 0 10 t) -4)
+         (w/check "proto skip canonical ten-byte varint" (pb/proto-scan-varint-skip (w/hex "ffffffffffffffffff01") 0 10 t) 10)
+         ;; Group-enabled scanning distinguishes a LEN error from a cursor overrun.
+         (w/check "proto LEN four with only three bytes left"
+           (pb/proto-validate-message (w/hex "1204636174") 0 5 1 5 1 t t t) -2)
+         (w/check "proto nonminimal integer diagnostic"
+           (w/outcome (pb/proto-validate-checked (w/hex "088000") 0 3 1 3 0 t t nil))
+           (list 'err "proto_checked: non-canonical overlong varint")))))
+
+;; RFC 791/768 IPv4 UDP. Python struct.pack and a ones' complement sum
+;; of the ten header words gave 0x3c63, without an Alien checksum function.
+(def- ipv4-wire () -> str (w/raw "4500001f1234400040113c63c0000201c633640212340035000b0000636174"))
+
+;; The one-byte-past cap and corrupted checksum do not alter UDP framing.
+(def- ip-cases () -> str
+  (let* ((wire (ipv4-wire)) (b (w/octets wire)) (bad (w/octets (w/patch wire 11 (bytes-byte 98))))
+         ;; Incrementing the total length decrements the header checksum by one.
+         (long (w/octets (w/patch (w/patch wire 3 (bytes-byte 32)) 11 (bytes-byte 98))))
+         (rc (ip/net-pkt-validate bad 0 31 34 1 1 3)))
+    (cat (w/check "ipv4 udp at payload limit" (w/fields (ip/net-pkt-validate-into b 0 31 34 1 1 3 (ip/net-pkt-meta-new)) 10)
+           (list 0 4 17 0 0 20 28 3 4660 53))
+         (w/check "ipv4 payload over limit" (ip/net-pkt-validate b 0 31 34 1 1 2) -11)
+         (w/check "ipv4 total length one past packet" (ip/net-pkt-validate long 0 31 2 1 1 3) -4)
+         (w/check "ipv4 checksum diagnostic" (list rc (ip/net-pkt-err-msg rc))
+           (list -5 "IPv4 checksum mismatch or malformed IPv4 options TLV")))))
+
+;; libpcap 2.4 little-endian, DLT_RAW (101), one captured IPv4 datagram.
+(def- pcap-cases () -> str
+  (let* ((wire (cat (w/raw "d4c3b2a10200040000000000000000001f000000650000002a0000003f420f001f0000001f000000") (ipv4-wire)))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 28 (w/raw "40420f00"))))
+         (small-snap (w/octets (w/patch wire 16 (bytes-byte 30))))
+         (packet (w/octets (ipv4-wire))) (rc (pc/pcap-validate bad 0 71 8 1 31)))
+    (cat (w/check "pcap classic record at limits" (w/fields (pc/pcap-validate-into b 0 71 8 1 31 (pc/pcap-meta-new)) 10)
+           (list 71 1 0 101 31 1 31 0 0 0))
+         (w/check "pcap snaplen over limit" (pc/pcap-validate b 0 71 8 1 30) -4)
+         (w/check "pcap captured length one over snaplen" (pc/pcap-validate small-snap 0 71 8 1 31) -6)
+         (w/check "pcap invalid usec diagnostic" (list rc (pc/pcap-err-msg rc))
+           (list -7 "pcap: invalid sub-second timestamp or PCAPNG section_length"))
+         (w/check "pcap encoder microsecond boundaries"
+           (list (pc/pcap-encode-classic-check 101 31 42 999999 packet 0 31 71 0)
+             (pc/pcap-encode-classic-check 101 31 42 1000000 packet 0 31 71 0)
+             (pc/pcap-encode-classic-check 101 31 42 1500000 packet 0 31 71 0)) (list 71 -1 -1)))))
+
+;; PCAPNG 1.0 SHB (unknown section length), one IDB, and a single EPB.
+;; The 31 captured bytes are padded by one byte, which is not captured data.
+(def- pcapng-cases () -> str
+  (let* ((wire (cat (w/raw (cat "0a0d0d0a1c0000004d3c2b1a01000000ffffffffffffffff1c000000"
+                            "0100000014000000650000001f00000014000000"
+                            "060000004000000000000000000000002a0000001f0000001f000000"))
+                 (ipv4-wire) (w/raw "0040000000")))
+         (b (w/octets wire)) (pad (w/octets (w/patch wire 107 (bytes-byte 1)))))
+    (cat (w/check "pcapng section interface and packet fields"
+           (w/fields (pc/pcap-validate-into b 0 112 1 1 31 (pc/pcap-meta-new)) 11)
+           (list 112 3 0 101 31 1 31 1 0 6 31))
+         (w/check "pcapng disallowed format" (pc/pcap-validate b 0 112 0 1 31) -2)
+         (w/check "pcapng nonzero packet padding" (pc/pcap-validate pad 0 112 1 1 31) -5))))
+
+;; RFC 8285 one-byte extension profile, ID 1 with one byte 0xaa, followed
+;; by two zero pad bytes in the extension and two RTP pad bytes at the end.
+(def- rtp-extension () -> str
+  (let* ((wire (w/raw "b06012340102030411223344bede000110aa00006361740002"))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 16 (bytes-byte 19)))))
+    (cat (w/check "rtp one-byte extension and padding at limits"
+           (w/fields (rtp/rtp-validate-into b 0 25 8 4 1 3 (rtp/rtp-meta-new)) 10)
+           (list 1 96 4660 16909060 287454020 20 20 3 1 2))
+         (w/check "rtp extension bytes over limit" (rtp/rtp-meta-rc (rtp/rtp-validate-into b 0 25 8 3 1 3 (rtp/rtp-meta-new))) -5)
+         (w/check "rtp extension elements over limit" (rtp/rtp-meta-rc (rtp/rtp-validate-into b 0 25 8 4 0 3 (rtp/rtp-meta-new))) -5)
+         (w/check "rtp extension element too long" (rtp/rtp-meta-rc (rtp/rtp-validate-into bad 0 25 8 4 1 3 (rtp/rtp-meta-new))) -5)
+         (w/check "rtp padded payload over limit" (rtp/rtp-meta-rc (rtp/rtp-validate-into b 0 25 8 4 1 2 (rtp/rtp-meta-new))) -11))))
+
+;; RFC 3550 RTP v2 packet and RTCP receiver report with an empty report list.
+(def- rtp-cases () -> str
+  (let* ((b (w/hex "80e012340102030411223344636174")) (rr (w/hex "80c9000111223344"))
+         (bad (w/hex "40e012340102030411223344636174")) (rc (rtp/rtp-rtcp-validate bad 0 15 0 4 1 1 3))
+         (pad (w/hex "a0e012340102030411223344636110")))
+    (cat (w/check "rtp payload at limit" (w/fields (rtp/rtp-rtcp-validate-into b 0 15 0 4 1 1 3 (rtp/rtp-meta-new)) 10)
+           (list 1 96 4660 16909060 287454020 12 12 3 0 0))
+         (w/check "rtp payload over limit" (rtp/rtp-rtcp-validate b 0 15 0 4 1 1 2) -11)
+         (w/check "rtp padding exceeds packet length" (rtp/rtp-rtcp-validate pad 0 15 0 4 1 1 3) -6)
+         (w/check "rtcp receiver report at limit" (w/fields (rtp/rtp-rtcp-validate-into rr 0 8 0 4 1 1 8 (rtp/rtp-meta-new)) 10)
+           (list 2 201 1 0 287454020 4 0 8 0 0))
+         (w/check "rtcp datagram over limit" (rtp/rtp-rtcp-validate rr 0 8 0 4 1 1 7) -11)
+         (w/check "rtp invalid version diagnostic" (list rc (rtp/rtp-err-msg rc))
+           (list -3 "rtp_rtcp: invalid RTP/RTCP version (!= 2)")))))
+
+;; Print only assertions that agreed with their expected fields and errors.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (dns-cases) (hpack-cases) (http2-cases) (http2-frame-types) (websocket) (websocket-lengths)
+                (protobuf) (ip-cases) (pcap-cases) (pcapng-cases) (rtp-cases) (rtp-extension))))

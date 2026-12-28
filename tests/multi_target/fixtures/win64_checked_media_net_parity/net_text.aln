@@ -1,0 +1,127 @@
+;;; RFC 9112 HTTP/1.1, RFC 7578 form-data, RFC 3986 URIs, OASIS MQTT 3.1.1
+;;; and Redis RESP3. Literals are written from the wire grammar, not emitters.
+(import cmn_show :as w)
+(import http1_checked :as h)
+(import multipart_checked :as mp)
+(import uri_checked :as uri)
+(import mqtt_checked :as mqtt)
+(import resp_checked :as resp)
+(import str :as s)
+
+;; Head validation stops before the body. Keep bytes, header count, target
+;; width and Content-Length at independent limits.
+(def- http-request () -> str
+  (let* ((head "POST /ab HTTP/1.1\r\nHost: unit.test\r\nContent-Length: 3\r\n\r\n")
+         (b (w/octets (cat head "cat")))
+         (missing (w/octets "POST /ab HTTP/1.1\r\nContent-Length: 3\r\n\r\n"))
+         (duplicate (w/octets "POST /ab HTTP/1.1\r\nHost: unit.test\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n"))
+         (te-first (w/octets "POST /ab HTTP/1.1\r\nHost: unit.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n")))
+    (cat (w/check "http1 request at limits" (w/fields (h/http1-validate-request-into b 0 60 0 3 2 57 3 (h/http1-meta-new)) 8)
+           (list 57 2 1 3 4 5 8 57))
+         (w/check "http1 request target over limit" (h/http1-validate-request b 0 60 0 2 2 57 3) -5)
+         (w/check "http1 request headers over limit" (h/http1-validate-request b 0 60 0 3 1 57 3) -13)
+         (w/check "http1 request bytes over limit" (h/http1-validate-request b 0 60 0 3 2 56 3) -13)
+         (w/check "http1 request body over limit" (h/http1-validate-request b 0 60 0 3 2 57 2) -8)
+         (w/check "http1 request missing Host diagnostic"
+           (w/outcome (h/http1-validate-request-checked missing 0 (u8-vec-len missing) 0 3 2 57 3))
+           (list 'err "http1_checked: missing, duplicate, or invalid RFC 9110 Host header"))
+         (w/check "http1 request duplicate Content-Length"
+           (h/http1-validate-request duplicate 0 (u8-vec-len duplicate) 0 3 4 128 3) -9)
+         (w/check "http1 Transfer-Encoding before Content-Length"
+           (h/http1-validate-request te-first 0 (u8-vec-len te-first) 0 3 3 128 3) -11))))
+
+;; The response status controls whether a Content-Length field is allowed.
+(def- http-response () -> str
+  (let* ((b (w/octets "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ncat"))
+         (no-body (w/octets "HTTP/1.1 204 OK\r\nContent-Length: 3\r\n\r\n")))
+    (cat (w/check "http1 response at limits" (w/fields (h/http1-validate-response-into b 0 41 0 1 38 3 (h/http1-meta-new)) 8)
+           (list 38 1 1 3 200 0 0 38))
+         (w/check "http1 response bytes over limit" (h/http1-validate-response b 0 41 0 1 37 3) -13)
+         (w/check "http1 response body over limit" (h/http1-validate-response b 0 41 0 1 38 2) -8)
+         (w/check "http1 bodyless status forbids length" (h/http1-validate-response no-body 0 38 0 1 38 3) -8))))
+
+;; Chunk and trailer limits apply independently to the same valid message.
+(def- http-chunked () -> str
+  (let ((b (w/octets "3\r\ncat\r\n0\r\nX: a\r\n\r\n"))
+        (bad (w/octets "3\r\ncat\r\n0\r\nHost: a\r\n\r\n")))
+    (cat (w/check "http1 chunked at limits" (w/fields (h/http1-validate-chunked-into b 0 19 0 3 3 1 (h/http1-meta-new)) 8)
+           (list 19 1 2 3 1 0 0 0))
+         (w/check "http1 chunk size over limit" (h/http1-validate-chunked b 0 19 0 2 3 1) -14)
+         (w/check "http1 chunk total over limit" (h/http1-validate-chunked b 0 19 0 3 2 1) -14)
+         (w/check "http1 trailer count over limit" (h/http1-validate-chunked b 0 19 0 3 3 0) -13)
+         (w/check "http1 forbidden trailer diagnostic"
+           (w/outcome (h/http1-validate-chunked-checked bad 0 (u8-vec-len bad) 0 3 3 1))
+           (list 'err "http1_checked: forbidden Content-Length, Transfer-Encoding, or Host in chunked trailer")))))
+
+;; One named form-data part, with the three data bytes starting at offset 49.
+(def- multipart () -> str
+  (let* ((raw "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\ncat\r\n--x--\r\n")
+         (b (w/octets raw)) (boundary (w/octets "x"))
+         (bad (w/octets (w/patch raw 12 " ")))
+         (traversal (w/octets "--x\r\nContent-Disposition: form-data; name=\"a\"; filename=\"../cat\"\r\n\r\ncat\r\n--x--\r\n")))
+    (cat (w/check "multipart exact part fields"
+           (w/fields (mp/mp-parse-into b 0 61 boundary 0 1 64 3 3 (mp/mp-buf-new 1)) 16)
+           (list 61 1 3 0 0 61 0 0 43 1 -1 0 -1 0 49 3))
+         (w/check "multipart part body over limit" (mp/mp-validate b 0 61 boundary 0 1 64 2 3) -12)
+         (w/check "multipart total body over limit" (mp/mp-validate b 0 61 boundary 0 1 64 3 2) -12)
+         (w/check "multipart malformed header name" (mp/mp-validate bad 0 61 boundary 0 1 64 3 3) -8)
+         (w/check "multipart filename contains parent traversal"
+           (mp/mp-validate traversal 0 (u8-vec-len traversal) boundary 0 1 128 3 3) -10))))
+
+;; Absolute URI spans exclude the separators. The max port is independent of
+;; the byte limit, and a bad percent triplet changes only one nibble.
+(def- uri-cases () -> str
+  (let* ((text "https://example.test:65535/a%20b?q=x#f")
+         (b (w/octets text)) (port (w/octets (w/patch text 25 "6")))
+         (pct (w/octets (w/patch text 30 "G"))) (pct-first (w/octets (w/patch text 29 "G"))))
+    (cat (w/check "uri at byte limit and max port" (w/fields (uri/uri-validate-into b 0 38 0 2 38 (uri/uri-meta-new)) 12)
+           (list 2 5 8 20 1 65535 26 32 33 36 37 38))
+         (w/check "uri bytes one over limit" (uri/uri-validate b 0 38 0 2 37) -15)
+         (w/check "uri port 65536" (uri/uri-validate port 0 38 0 2 38) -9)
+         (w/check "uri malformed percent triplet" (uri/uri-validate pct 0 38 0 2 38) -4)
+         (w/check "uri non-hex first percent digit" (uri/uri-validate pct-first 0 38 0 2 38) -4)
+         (w/check "uri fragment policy diagnostic" (w/outcome (uri/uri-validate-checked b 0 38 16 2 38))
+           (list 'err "uri: fragment rejected")))))
+
+;; MQTT level 4 CONNECT followed by QoS 1 PUBLISH (id 0x1234).
+(def- mqtt-cases () -> str
+  (let* ((wire "100f00044d5154540402001e000361626332080001741234636174")
+         (b (w/hex wire)) (bad (w/octets (w/patch (w/raw wire) 17 (bytes-byte 54))))
+         ;; Remaining Length 0x82 0x01 covers the three-byte topic and 127 payload bytes.
+         (long (w/octets (cat (w/raw "308201000174") (s/repeat "x" 127)))))
+    (cat (w/check "mqtt two packets at limits" (w/fields (mqtt/mqtt-validate-into b 0 27 0 27 2 4 4 (mqtt/mqtt-meta-new)) 8)
+           (list 0 2 27 3 1 4660 0 0))
+         (w/check "mqtt packet over limit" (w/fields (mqtt/mqtt-validate-into b 0 27 0 27 1 4 4 (mqtt/mqtt-meta-new)) 8)
+           (list -10 1 17 1 0 0 0 0))
+         (w/check "mqtt bytes over limit" (mqtt/mqtt-validate b 0 27 0 26 2 4 4) -2)
+         (w/check "mqtt invalid publish QoS" (mqtt/mqtt-validate bad 0 27 0 27 2 4 4) -3)
+         (w/check "mqtt two-byte remaining length 130"
+           (w/fields (mqtt/mqtt-validate-into long 0 133 0 133 1 4 4 (mqtt/mqtt-meta-new)) 8)
+           (list 0 1 133 3 0 0 0 0)))))
+
+;; RESP3 booleans and bulk strings nested in one fixed-length array. A failed
+;; second frame must not alter the fully committed first frame's metadata.
+(def- resp-cases () -> str
+  (let* ((wire "*2\r\n#t\r\n$3\r\ncat\r\n") (b (w/octets wire))
+         (two (w/octets (cat wire "#t\r\n")))
+         (bad (w/octets (cat wire "#x\r\n")))
+         (bad-child (w/octets (w/patch wire 5 "x"))))
+    (cat (w/check "resp array at limits" (w/fields (resp/resp-validate b 0 17 1 17 1 3 1) 8)
+           (list 0 1 17 42 3 1 3 0))
+         (w/check "resp bytes over limit" (resp/resp-meta-rc (resp/resp-validate b 0 17 1 16 1 3 1)) -6)
+         (w/check "resp nodes over limit" (resp/resp-meta-rc (resp/resp-validate b 0 17 1 17 1 2 1)) -8)
+         ;; Deliberately combine errors here to prove the aggregate preflights
+         ;; its node count instead of inspecting the malformed first child.
+         (w/check "resp aggregate checks node budget before descending"
+           (resp/resp-meta-rc (resp/resp-validate bad-child 0 17 1 17 1 2 1)) -8)
+         (w/check "resp depth over limit" (resp/resp-meta-rc (resp/resp-validate b 0 17 1 17 1 3 0)) -9)
+         (w/check "resp two frames at limit" (w/fields (resp/resp-validate two 0 21 1 21 2 4 1) 8)
+           (list 0 2 21 35 4 1 3 0))
+         (w/check "resp frames over limit" (w/fields (resp/resp-validate two 0 21 1 21 1 4 1) 8)
+           (list -7 1 17 42 3 1 3 0))
+         (w/check "resp bad boolean preserves committed prefix" (w/fields (resp/resp-validate bad 0 21 1 21 2 4 1) 8)
+           (list -5 1 17 42 3 1 3 0)))))
+
+;; Every printed line follows a checked value, not a diagnostic round trip.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (http-request) (http-response) (http-chunked) (multipart) (uri-cases) (mqtt-cases) (resp-cases))))

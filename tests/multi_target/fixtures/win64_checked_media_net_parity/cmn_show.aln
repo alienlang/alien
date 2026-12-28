@@ -1,0 +1,49 @@
+;;; Shared known-answer checks and byte handling for the checked media/network fixtures.
+(module cmn_show
+  (import result :as res)
+  (import str :as s)
+  (export check holds raw hex patch octets fields outcome finish)
+
+  ;; Include the actual value in the transcript only after checking it against the oracle.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Record a true predicate with the same failure format as a value assertion.
+  (def holds ((name str) (got bool)) -> str (check name got t))
+
+  ;; Decode a fixture literal, failing rather than accepting malformed hex.
+  (def raw ((text str)) -> str
+    (let ((b (s/hex-to-bytes text)))
+      (if (and (stringp b) (fx= (fx* (len b) 2) (len text))) b (error "invalid fixture hex"))))
+
+  ;; Replace one contiguous field without changing the frame's size.
+  (def patch ((b str) (off i64) (value str)) -> str
+    (let ((end (fx+ off (len value))))
+      (if (and (fx>= off 0) (fx<= end (len b))) (cat (sub b 0 off) value (sub b end (len b)))
+        (error "fixture patch exceeds frame"))))
+
+  ;; Copy raw bytes into a typed byte vector without text conversion.
+  (def- copy ((b str) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= i (len b)) out (copy b (fx+ i 1) (u8-vec-set out i (byte b i)))))
+
+  ;; The checked codecs read byte vectors, including embedded NUL and high bytes.
+  (def octets ((b str)) -> u8-vec (copy b 0 (u8-vec-make (len b) 0)))
+
+  ;; Decode hex straight into the parser's input type.
+  (def hex ((text str)) -> u8-vec (octets (raw text)))
+
+  ;; Read metadata in its public wire order, excluding any parser scratch slots.
+  (def- field-range ((m &i64-vec) (i i64) (n i64)) -> (list i64)
+    (if (fx= i n) nil (cons (i64-vec-ref m i) (field-range m (fx+ i 1) n))))
+
+  ;; Include each public slot, including the status, in a structural assertion.
+  (def fields ((m &i64-vec) (n i64)) -> (list i64) (field-range m 0 n))
+
+  ;; Distinguish success from error even when their payloads have similar representations.
+  (def outcome ((r (res/Result i64 str))) -> (list any)
+    (match r ((res/Ok v) (list 'ok v)) ((res/Err e) (list 'err e))))
+
+  ;; Write LF bytes even on Windows. The harness treats a missing terminator as failure.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))
