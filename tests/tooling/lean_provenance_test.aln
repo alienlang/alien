@@ -2243,10 +2243,14 @@
          (f7 (fx+ f6 (judge "range FAIL: PRE_PUSH_BASE := HEAD" (list (cons "Makefile" (range-makefile "PRE_PUSH_BASE := HEAD\nexport PRE_PUSH_BASE\n" ""))) nil 1 "verify-provenance or CI workflow wiring")))
          (nx (if has-lv "\n  lean-summary:\n" "\n  ci-summary:\n"))
          (on-blk (if has-lv
-                   (cat "on:\n  push:\n    branches: [main]\n    tags: ['v*']\n  pull_request:\n    branches: [main]\n    paths:\n"
+                   (cat "on:\n  push:\n"
+                        (if (s/contains lv-yml "  push:\n    branches: [main]\n") "    branches: [main]\n" "")
+                        "    tags: ['v*']\n  pull_request:\n    branches: [main]\n    paths:\n"
                         "      - '**/*.lean'\n      - 'bench/verify/**'\n      - 'tools/lean/**'\n"
                         "      - 'tools/xa_lean.aln'\n      - '.github/workflows/lean-verify.yml'\n      - 'tools/ci/lean-verify.yml'\n"
-                        "  schedule:\n    - cron: '17 */8 * * *'\n  workflow_dispatch:\n")
+                        "  schedule:\n    - cron: '"
+                        (if (s/contains lv-yml "17 */4 * * *") "17 */4 * * *" "17 */8 * * *")
+                        "'\n  workflow_dispatch:\n")
                    "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n  workflow_dispatch:\n"))
          (need-a (if has-lv "    needs: [bootstrap-lean-tools]\n    timeout-minutes: 240\n" "    needs: [bootstrap-and-crossbuild]\n    timeout-minutes: 240\n"))
          (need-b (if has-lv "    needs: [bootstrap-lean-tools, never]\n    timeout-minutes: 240\n" "    needs: [bootstrap-and-crossbuild, never]\n    timeout-minutes: 240\n"))
