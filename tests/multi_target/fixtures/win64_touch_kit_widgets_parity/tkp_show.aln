@@ -1,0 +1,79 @@
+;;; tests/multi_target/fixtures/win64_touch_kit_widgets_parity/tkp_show.aln -- strict labelled row checker for the touch-kit widgets suite.
+;;; Each program collects Rows (label, got, want), calls finish with the full expected label sequence, and
+;;; finish prints every computed value as "label = got", then verifies that the actual labels are exactly
+;;; the expected ones (no duplicate, no missing, no unknown) and that every row equals its want. Any
+;;; problem is named on the error output and makes the program exit nonzero without printing `complete`,
+;;; so the harness names the failing label. On full success it prints the row count and `complete`.
+
+(module tkp_show
+  (export Row row finish)
+
+  ;; One labelled result: what the module computed and what the spec says it must be.
+  (struct Row (label str) (got str) (want str))
+
+  ;; Build one row.
+  (def row ((label str) (got str) (want str)) -> Row (make-Row label got want))
+
+  ;; True when some row in rows carries label.
+  (def- has-label? ((rows (list Row)) (label str)) -> bool
+    (cond
+      ((null rows) nil)
+      ((equal (Row-label (car rows)) label) t)
+      (t (has-label? (cdr rows) label))))
+
+  ;; True when label appears twice in rows, tracking whether it was seen before.
+  (def- has-dup? ((rows (list Row)) (label str) (seen bool)) -> bool
+    (if (null rows) nil
+      (let* ((here (equal (Row-label (car rows)) label))
+             (seen2 (or seen here)))
+        (if (and here seen) t (has-dup? (cdr rows) label seen2)))))
+
+  ;; First label in labels that is not a member of expected, or "".
+  (def- first-unknown ((labels (list str)) (expected (list str))) -> str
+    (cond
+      ((null labels) "")
+      ((member (car labels) expected) (first-unknown (cdr labels) expected))
+      (t (car labels))))
+
+  ;; First label in expected that is not a member of labels, or "".
+  (def- first-missing ((expected (list str)) (labels (list str))) -> str
+    (cond
+      ((null expected) "")
+      ((member (car expected) labels) (first-missing (cdr expected) labels))
+      (t (car expected))))
+
+  ;; First label in rows that is duplicated, or "".
+  (def- first-dup ((rows (list Row))) -> str
+    (cond
+      ((null rows) "")
+      ((has-dup? (cdr rows) (Row-label (car rows)) t) (Row-label (car rows)))
+      (t (first-dup (cdr rows)))))
+
+  ;; Print every row and report each wrong value; returns the number of wrong ones.
+  (def- show ((rows (list Row)) (wrong i64)) -> i64 !io
+    (if (null rows) wrong
+      (let* ((r (car rows)) (ok (equal (Row-got r) (Row-want r))))
+        (print (cat (Row-label r) " = " (Row-got r)))
+        (if ok nil (print-err (cat "wrong " (Row-label r) ": got " (Row-got r) ", expected " (Row-want r))))
+        (show (cdr rows) (if ok wrong (fx+ wrong 1))))))
+
+  ;; Labels of rows in order.
+  (def- labels-of ((rows (list Row)) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (labels-of (cdr rows) (cons (Row-label (car rows)) acc))))
+
+  ;; Exit code: 0 plus the `complete` line only when labels match exactly and every value matches.
+  (def finish ((expected (list str)) (rows (list Row))) -> i64 !io
+    (let* ((actual (labels-of rows nil))
+           (unk (first-unknown actual expected))
+           (miss (first-missing expected actual))
+           (dup (first-dup rows))
+           (labels-ok (and (equal "" unk) (equal "" miss) (equal "" dup) (fx= (len actual) (len expected)))))
+      (if (not (equal "" unk)) (print-err (cat "unknown label " unk)) nil)
+      (if (not (equal "" miss)) (print-err (cat "missing label " miss)) nil)
+      (if (not (equal "" dup)) (print-err (cat "duplicate label " dup)) nil)
+      (let ((wrong (show rows 0)))
+        (cond
+          ((not labels-ok) 1)
+          ((fx= wrong 0)
+           (progn (print (cat "rows " (str (len rows)))) (print "complete") 0))
+          (t 1))))))
