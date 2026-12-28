@@ -341,6 +341,15 @@
                                               "(fx+ step 1)mid(cons"))
              "xa-umac-walker-src/walker:"))))
 
+;; The direct evaluator's step cap was a literal inside a pinned definition before it became a wave-scaled
+;; helper, so the helper itself is pinned: listing it as not pinned would let the formula change unseen.
+(def- fuel-pin-test (root) (!io !fs-ro !try)
+  (let* ((path "src/xa_comp_mod_macro.aln")
+         (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
+    (check "the wave-scaled step cap is pinned with its caller"
+      (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(/ n 512)" "(/ n 513)"))
+             "xa-umac-fast-wave-fuel:"))))
+
 ;; Decisions about the host. A failed trivial filter means blocked. Any other status is an error, not a skip.
 (def- rule-tests () (!io !try)
   (let ((fails (lambda (r) (not (eq (at r 0) 'ok)))))
@@ -400,7 +409,8 @@
 ;; Run everything. A part that this host cannot run is a skip, and a failure where the environment forbids skips.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((root (sys-getcwd)) (lean (sh/find-lean))
-         (n (fx+ (fx+ (pin-tests root) (string-test root)) (fx+ (fx+ (fx+ (manifest-tests root) (gap-tests root))
+         (n (fx+ (fx+ (fx+ (pin-tests root) (string-test root)) (fuel-pin-test root))
+               (fx+ (fx+ (fx+ (manifest-tests root) (gap-tests root))
              (registry-tests root)) (rule-tests))))
          (m (if lean (branch-tests root lean)
               (progn (print "  [SKIP] core-diff host branches: lean not found") (cons 0 t))))

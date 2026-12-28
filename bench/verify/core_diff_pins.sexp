@@ -307,7 +307,7 @@
     ("xa-rex" "674df353650ac1607568a8c5e4f331d59e815d29221bb76c2646a7d1116b7e5e"))
   (production "src/ir/xa_ir_asm_enc.aln"
     ("xa-enc-idxop-disp-raw" "e15d3dfe8332d63b999df309dc7b3428d3839a580659b4087d08ceb8db667623")
-    ("xa-enc-inst-raw" "b39c9f64dedf652ab9cb57386f4d047f2f31239b4b686b9c3b17b79bf760d53b")
+    ("xa-enc-inst-raw" "225072f74efbccaebd08faa0d3f59d0f65d19cb98f6d30ef9e59829827137ea4")
     ("xa-enc-inst-raw-high/245" "58c04e3dcab44af16ec862432a0f38e0f1c8f7987654bf732f0cd9bb039c47a4")
     ("xa-enc-inst-raw-high/246" "6d144f3dd9f63ee2f64e3cc41c4c8eaea6d057b5556220cab664de2a48a9d4a4")
     ("xa-enc-inst-raw-high/247" "ba6518c12b58f865fd77f617082b2c8bfaa95b72769a19cbd1f0afca29445182")
@@ -352,7 +352,8 @@
     ("xa-umac-compile-one" "22a72f8bc1ad7434fbca18e4641ee786c0e79817cdbec71f6f6adb5bb0488126")
     ("xa-umac-compile-ready" "02c9eee077a5903c6a7693a43736c45c695bb6bf054ace2940bf78dd2364186f")
     ("xa-umac-exec-batches" "05042bd867f0e91367a49aeec25423654d4ddbf00841d0b3dcf53c002b701c40")
-    ("xa-umac-fast-exec-wave" "bf8947950873dc42c69a2a7ff237aab19813a8931217d14cfe4c5e0c7696868b")
+    ("xa-umac-fast-exec-wave" "b4b071dafd2bde52370fab88579b6401f153adb52f3ff39dd0ff2ecd57363d51")
+    ("xa-umac-fast-wave-fuel" "966b341b3e15e1bf73fe67bafef1cd08144b81a45cb281ab5b1f069f160c49cf")
     ("xa-umac-fw-co" "50b671835d8a1d03e1c90ae9d1b05eb1eb7a930d26a9e48510860542ee5761de")
     ("xa-umac-fw-ev" "88e159b988b268a598fa0e9bcd3af3b59b465690398bce4b528b3f1845e4d19d")
     ("xa-umac-fw-ev-list" "cc4092f38edaf0f2a77a04a685a346ca0d1cb87ae1ec720a592652e46cb33fa1")
