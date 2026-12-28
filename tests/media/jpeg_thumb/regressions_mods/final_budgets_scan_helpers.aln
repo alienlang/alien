@@ -1,0 +1,55 @@
+;;; tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_helpers.aln -- Builders and multi-scale assertions for scan-work regressions.
+
+(module jpeg_thumb.regressions_mods.final_budgets_scan_helpers
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err rep-byte bytes-of
+                                             jpg-sof jpg-sos jpg-dri jpg-std-hdr))
+  (import jpeg_thumb.fixtures :only (for-vals!))
+  (export build-prog-gray-dri-ff build-base444-ff-fill build-base-dri-junk
+          check-work-err-one check-work-err-scales248 check-post-eoi-tail check-post-eoi-tail-248)
+
+  ;; Builds a progressive grayscale w x h DRI=1 JPEG with 1-byte MCU0, ff-n 0xFF fill bytes, RST0, 1-byte MCU1, and EOI.
+  (def build-prog-gray-dri-ff ((w i64) (h i64) (ff-n i64)) -> str
+    (cat (jpg-std-hdr nil) (jpg-dri 1) (jpg-sof 194 w h '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0))
+         (bytes-byte 0) (rep-byte ff-n 255) (bytes-of '(255 208 0 255 217))))
+
+  ;; Builds a baseline 8x8 4:4:4 JPEG with 1-byte entropy followed by ff-n 0xFF fill bytes before EOI.
+  (def build-base444-ff-fill ((ff-n i64)) -> str
+    (cat (jpg-std-hdr t) (jpg-sof 192 8 8 '(3 1 17 0 2 17 0 3 17 0)) (jpg-sos '(3 1 0 2 0 3 0 0 63 0))
+         (bytes-byte 0) (rep-byte ff-n 255) (bytes-of '(255 217))))
+
+  ;; Builds a baseline w x h DRI=1 JPEG with Y sampling byte yhv, initial entropy ent0, and junk-n zero bytes before RST0.
+  (def build-base-dri-junk ((w i64) (h i64) (yhv i64) (ent0 (list i64)) (junk-n i64)) -> str
+    (cat (jpg-std-hdr t) (jpg-dri 1) (jpg-sof 192 w h (list 3 1 yhv 0 2 17 0 3 17 0))
+         (jpg-sos '(3 1 0 2 0 3 0 0 63 0)) (bytes-of ent0) (rep-byte junk-n 0) (bytes-of '(255 208 0 0 255 217))))
+
+  ;; Asserts one scale fails with exact work-budget error at tight-w and matches clean bit-exact under gen-w.
+  (def check-work-err-one ((raw str) (clean str) (sc i64) (lim img/ImageLimits)
+                            (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io)
+    (check-work-err (jth/jpeg-decode-scaled-work raw sc lim tight-w) tag)
+    (let ((im-ref (car (unwrap-ok (jth/jpeg-decode-scaled-work clean sc lim gen-w) (cat tag " clean"))))
+          (im-got (car (unwrap-ok (jth/jpeg-decode-scaled-work raw sc lim gen-w) (cat tag " generous")))))
+      (check (img/image-equal? im-ref im-got) (cat tag " generous exact parity")))
+    0)
+
+  ;; Asserts raw fails with work-budget error at tight-w and decodes bit-exact to clean at gen-w across scales 2, 4, and 8.
+  (def check-work-err-scales248 ((raw str) (clean str) (lim img/ImageLimits)
+                                  (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io)
+    (for-vals! sc (2 4 8) (check-work-err-one raw clean sc lim tight-w gen-w (cat tag " s" (str sc))))
+    0)
+
+  ;; Asserts clean JPEG plus large post-EOI tail still decodes exact under a processed-bytes budget far below tail size.
+  (def check-post-eoi-tail ((clean str) (tail str) (sc i64) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+    (let* ((pr0 (unwrap-ok (jth/jpeg-decode-scaled-work clean sc lim 100000) (cat tag " clean")))
+           (budget (fx+ (fx- 100000 (cdr pr0)) 512)))
+      (check (fx< budget 50000) (cat tag " processed budget << 200k tail"))
+      (let ((pr1 (unwrap-ok (jth/jpeg-decode-scaled-work (cat clean tail) sc lim budget) (cat tag " with-tail"))))
+        (check (img/image-equal? (car pr0) (car pr1)) (cat tag " with-tail exact parity"))))
+    0)
+
+  ;; Asserts clean JPEG plus large post-EOI tail decodes exact across scales 2, 4, and 8.
+  (def check-post-eoi-tail-248 ((clean str) (tail str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+    (for-vals! sc (2 4 8) (check-post-eoi-tail clean tail sc lim (cat tag " s" (str sc))))
+    0)
+)
