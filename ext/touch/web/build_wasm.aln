@@ -395,45 +395,35 @@
   (list sha sha sha sha))
 
 ;; Linked guard witnesses for reviewed LLVM -Oz -flto code shapes, one digest per
-;; toolchain column: Clang 17.0.0 (Swift 6.1), 18.1.3 (Ubuntu 24.04), 21.1, 23.1.3.
+;; toolchain column: Clang 17.0.6, 18.1.6, 21.1, 23.1.3.
 ;; bodies() requires ONE coherent column to match every witnessed function (no
 ;; mixed-version blends). Re-audit changed instructions before updating any
 ;; compiler/core witness. Across columns, locals, block nesting and byte reloads
 ;; move; the depth guard, the depth + 1 self calls and the stack bound do not.
 (def- mode-witnesses ((dev bool)) -> (map str (list str))
   (if dev
-    (map "conf_val"
-         (list "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
-               "651e37fc2f05dee968bdffb2c4e499e98b3dee3706b4eb1be907c4cc14f58824"
-               "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142"
-               "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349")
-         "dec_direct"
-         (list "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
-               "eeca6bd38605d7ae8ddd962a4342dadf9025d9fafa5fcbf44750018dded2b7cf"
+    (map "dec_direct"
+         (list "4208a59628e73d6af60ae6f085898eff494c8666147b1bad80e4cfeed5193a41"
                "c7984ee2c8acb10645df65167afb6232fa992755ec4df695df4615e451fe4908"
-               "9904e84b37e29281ce5493650218e61e97280904b380d13ae04081de365c3694")
+               "c7984ee2c8acb10645df65167afb6232fa992755ec4df695df4615e451fe4908"
+               "4e76ad20bd440b440ff72e77670fe9e7afc6436345f3bece5caed51c71c7cba3")
          "dec_generic"
-         (list "5e5e1d1b43981a8e62dd27bf9d5c77bacd200035e17337f014bf3a2cbdba637c"
-               "14a8e20323f68d1f97420f51a500fafb2dd59e24d50c42e55f2f79fdf991678b"
+         (list "d3ef41c381b860884987adb64f5e421842895860150c12ffe432de13aa99345d"
+               "6b015d79814c0cbcacf5cef248d0853bf01e23d6c4584b9cbeb9af4cf0e444a7"
                "d36249948e708b9343cbdb06dea6059ca15ac169099d2539c58f3e6333ddaa71"
-               "d8226b281a46449462e85b6d330db410c457685f5e9ccec0a7964ab31329a50a")
+               "e4e82cf06d8e798a5c376dd014a77d8b0638f801e8d6001220e764e66b562509")
          "enc_val"
-         (list "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
-               "66d485ece7c69f2e4181b5b133c9302b1d3bd5966a63f39e05f8c578363deab0"
+         (list "984e80811e3b706157eeccc5f65139f79b583dc3c0c0daa005506fff97c51f59"
+               "984e80811e3b706157eeccc5f65139f79b583dc3c0c0daa005506fff97c51f59"
                "18bc49056145134fc86f8e98390e0972fbcffee70d5c51c2cc96e6fe8e7fc59c"
-               "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
+               "7fa642299dd7868af379fd7310db7a034a7c896518ce1b6a756810204c97847f")
          "lay_fill"
-         (list "4e0829fed6bfe68f0afbe1a2a9a8789a92ace299bd4f3052afc0e40eedd7269f"
+         (list "7f2bac081cf56000cc11a9ed36362096dafe9c4c70616af010014bf5f2a98d98"
                "7f2bac081cf56000cc11a9ed36362096dafe9c4c70616af010014bf5f2a98d98"
                "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
                "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38"))
-    (map "conf_val"
-         (list "878eee42829c765fe919db151ac86a5087fb87027b79469dfbef28bac6277d28"
-               "5f784cae7e937ec979cb544d8d35e1a6baa57cd8e15a11c5508e3250bf3db4cc"
-               "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142"
-               "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5")
-         "lay_fill"
-         (list "e8fe8dfc04dc594b6d746a548fbd1afc7c55507cf576839e0b41c83fc032b64e"
+    (map "lay_fill"
+         (list "753ede566915cf2c4f6fd6565eda6fc5fcee63cfa739363028bb8b565f1c1646"
                "753ede566915cf2c4f6fd6565eda6fc5fcee63cfa739363028bb8b565f1c1646"
                "d7f0a52aa117cdc0e43134b38c42ed72662a8d26ce9f68a8697a2b21a1b9a9fd"
                "7fae0004f110aed8e7260a9a83622a5e8faeeb3a522703c8b5c5079b80f0fdb2"))))
@@ -441,19 +431,24 @@
 ;; Functions with the same linked shape in Dev and release, added to the mode's own.
 (def- linked-witnesses ((dev bool)) -> (map str (list str))
   (map-merge (mode-witnesses dev)
-    (map "lay_intrinsic"
-         (list "69b1185d4d0b554354748adeed0acaf01265651bcb58bbbf8606c6dcf58b113a"
+    (map "conf_val"
+         (list "a4bcb60c86a8a110f943706474d549067b68e2d8434a98665975230cfe5aa7b5"
+               "a4bcb60c86a8a110f943706474d549067b68e2d8434a98665975230cfe5aa7b5"
+               "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142"
+               "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142")
+         "lay_intrinsic"
+         (list "89953bae4d5796dafbf8b4c9e8223e073489b92e39cb5704c9019e813ed60d0b"
                "e42fb1af631f1dc1fc6eb1dddc5cabcdd49282888ed210ef62cab1ecda2c1a4a"
                "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
                "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
          "rec_postorder_from" (every-column "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
          "rec_preorder_from"
-         (list "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
+         (list "824f59779981459a587bab4f21f40eb3f70f90bbd87ca00272a9260f9e730ecf"
                "824f59779981459a587bab4f21f40eb3f70f90bbd87ca00272a9260f9e730ecf"
                "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
                "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
          "val_eq_rec"
-         (list "f1b5f1443faaf62ef4ba79ecd9f4dc9d6f4746209d91ca71c541d3e0d1204adb"
+         (list "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
                "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
                "7b9086552d4d653840ba4ddf933d0b3583cd7c8218967db37a155d3f0ec5e3c0"
                "437ae9e78d2f32f01b8b11dd113174a742dd27c15de9592a8ab4bbe28bcd4391"))))

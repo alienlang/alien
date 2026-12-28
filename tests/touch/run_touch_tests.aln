@@ -2041,11 +2041,14 @@
          (f42 (desktop-suite (cat root "/desktop") assets)))
     (+ f8 (+ f8b (+ f8d (+ f23 (+ f37 f42)))))))
 
-;; Shard 6 (scratch root/native_codegen): the suite that `make test-touch-native-codegen` runs on its own.
+;; Shard 6 (scratch root/native_codegen): CI with required host compilers runs the dedicated Make target.
 (def- run-shard-6 ((root str)) -> i64 (!io !exec)
-  (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security"
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln"
-          (cat root "/native_codegen"))))
+  (if (and (equal (sh/getenv "GITHUB_ACTIONS") "true")
+           (equal (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") "1"))
+    (progn (print "[SKIP] Native codegen parity delegated to make test-touch-native-codegen") 0)
+    (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security"
+      (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln"
+            (cat root "/native_codegen")))))
 
 ;; Print the SDK child's own verdict, including skips, without adding a generic PASS.
 (def- run-sdk-shard ((label str) (argv (list str))) -> i64 (!io !exec)
