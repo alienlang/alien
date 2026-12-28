@@ -18,6 +18,10 @@
 (def- full-init-cb () -> fstep/FullState
   (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
 
+;; Adapt the step result to the native ABI callbacks.
+(def- full-step-result ((out fstep/FullStepOut)) -> (pair fstep/FullState (pair str bool))
+  (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out))))
+
 ;; Step callback bridging FullState to full-step-raw.
 (def- full-step-cb ((st fstep/FullState) (raw str)) -> (pair fstep/FullState (pair str bool))
   (let ((out (fstep/full-step-raw st raw)))
@@ -48,30 +52,23 @@
 (def adm-read-r1 ((h int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-read h dst cap))
 
+;; Replace the underlying core while preserving search indexes and vector ownership.
+(def- full-with-core ((st fstep/FullState) (c core/CoreState)) -> fstep/FullState
+  (fstep/full-state-with-search st (sstep/search-state-with-core (fstep/fullstate-search st) c)))
+
+;; Apply a cache update when the read returns one.
+(def- full-cache-result ((st fstep/FullState) (out (pair (? core/CoreState) (res/Result str i64))))
+    -> (pair (? fstep/FullState) (res/Result str i64))
+  (cons (when-some (c (car out)) (full-with-core st c)) (cdr out)))
+
 ;; Stateful direct point PK lookup callback bridging FullState to fast-get-body-vcache.
 (def- full-get-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (pair (? fstep/FullState) (res/Result str i64))
-  (let* ((ss0 (fstep/fullstate-search st))
-         (pr0 (loc/fast-get-body-vcache (sstep/searchstate-core ss0) tid pk))
-         (nc (car pr0)))
-    (cons (if (null nc)
-            nil
-            (fstep/make-fullstate (sstep/search-state-with-core ss0 nc) (fstep/fullstate-vectors st)
-                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)
-                                  (fstep/fullstate-owner-inc-id st)))
-          (cdr pr0))))
+  (full-cache-result st (loc/fast-get-body-vcache (sstep/searchstate-core (fstep/fullstate-search st)) tid pk)))
 
 ;; Stateful direct PK range scan callback bridging FullState to fast-range-body-vcache.
 (def- full-range-cb ((st fstep/FullState) (tid i64) (lo i64) (hi i64) (lim i64))
     -> (pair (? fstep/FullState) (res/Result str i64))
-  (let* ((ss0 (fstep/fullstate-search st))
-         (pr0 (loc/fast-range-body-vcache (sstep/searchstate-core ss0) tid lo hi lim))
-         (nc (car pr0)))
-    (cons (if (null nc)
-            nil
-            (fstep/make-fullstate (sstep/search-state-with-core ss0 nc) (fstep/fullstate-vectors st)
-                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)
-                                  (fstep/fullstate-owner-inc-id st)))
-          (cdr pr0))))
+  (full-cache-result st (loc/fast-range-body-vcache (sstep/searchstate-core (fstep/fullstate-search st)) tid lo hi lim)))
 
 ;; Zero-GC read-only arena fast path for `OP-VECTOR-SEARCH` (returns `rlen > 0` on hit, or `-999` to fall back).
 (def- try-fast-vec-search-into ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
@@ -115,15 +112,16 @@
                       -999
                       (progn (ffi-write-bytes dst rlen resp) rlen))))))))))))
 
+;; Lift a core step result into the enclosing full state and return the ABI callback payload.
+(def- full-core-result ((st fstep/FullState) (out core/StepOut)) -> (pair fstep/FullState (pair str bool))
+  (cons (full-with-core st (core/stepout-state out)) (cons (core/stepout-resp out) (core/stepout-poisoned out))))
+
 ;; Zero-64KiB-copy OP-OPEN-SELECT prefix callback bridging FullState to fast-step-open-select-prefix.
 (def- full-open-select-cb ((st fstep/FullState) (sl i64) (prefix str))
     -> (? (pair fstep/FullState (pair str bool)))
-  (let* ((ss0 (fstep/fullstate-search st))
-         (out (sopen/fast-step-open-select-prefix (sstep/searchstate-core ss0) sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
-    (if (null out)
-      nil
-      (cons (fstep/full-state-with-search st (sstep/search-state-with-core ss0 (core/stepout-state out)))
-            (cons (core/stepout-resp out) (core/stepout-poisoned out))))))
+  (when-some (out (sopen/fast-step-open-select-prefix (sstep/searchstate-core (fstep/fullstate-search st)) sl prefix
+                                                   (pr/ADMP-MAX-HEAP-BYTES)))
+    (full-core-result st out)))
 
 ;; Zero-GC-response OP-WRITE staging callback bridging FullState to core-fast-stage-write (when no search/vector index).
 (def- full-write-stage-cb ((st fstep/FullState) (raw str))
@@ -135,7 +133,7 @@
       (bind (nc wst tot wspec) (core/core-fast-stage-write (sstep/searchstate-core ss0) raw)
         (if (or (not (fx= wst 0)) (null nc) (null wspec))
           (values nil -1 0 nil)
-          (values (fstep/full-state-with-search st (sstep/search-state-with-core ss0 nc)) 0 tot wspec))))))
+          (values (full-with-core st nc) 0 tot wspec))))))
 
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
@@ -147,10 +145,8 @@
 
 ;; Step 1 prepare callback bridging FullState to fast-get-prepare-vcache.
 (def- full-get-prep-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (values (? fstep/FullState) i64 i64 i64)
-  (let ((ss0 (fstep/fullstate-search st)))
-    (bind (nc status o0 o1) (loc/fast-get-prepare-vcache (sstep/searchstate-core ss0) tid pk)
-      (values (if (null nc) nil (fstep/full-state-with-search st (sstep/search-state-with-core ss0 nc)))
-              status o0 o1))))
+  (bind (nc status o0 o1) (loc/fast-get-prepare-vcache (sstep/searchstate-core (fstep/fullstate-search st)) tid pk)
+    (values (if (null nc) nil (full-with-core st nc)) status o0 o1)))
 
 ;; Step 2 emit callback bridging FullState to fast-get-emit-span (runs inside with-arena).
 (def- full-get-emit-cb ((st fstep/FullState) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64))
@@ -172,20 +168,12 @@
 ;; Pure ext-bytes open-load callback bridging FullState to step-load-ext.
 (def- full-load-ext-cb ((st fstep/FullState) (nm str) (eb ext-bytes) (hm bool))
     -> (pair fstep/FullState (pair str bool))
-  (let* ((ss0 (fstep/fullstate-search st))
-         (out (sopen/step-load-ext (sstep/searchstate-core ss0) nm eb hm))
-         (ss1 (sstep/search-state-with-core ss0 (core/stepout-state out)))
-         (st1 (fstep/full-state-with-search st ss1)))
-    (cons st1 (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+  (full-core-result st (sopen/step-load-ext (sstep/searchstate-core (fstep/fullstate-search st)) nm eb hm)))
 
 ;; Pure ext-bytes checkpoint-attach callback bridging FullState to step-ckpt-attach-ext.
 (def- full-ckpt-attach-cb ((st fstep/FullState) (nm str) (eb ext-bytes) (hm bool))
     -> (pair fstep/FullState (pair str bool))
-  (let* ((ss0 (fstep/fullstate-search st))
-         (out (loc/step-ckpt-attach-ext (sstep/searchstate-core ss0) nm eb hm))
-         (ss1 (sstep/search-state-with-core ss0 (core/stepout-state out)))
-         (st1 (fstep/full-state-with-search st ss1)))
-    (cons st1 (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+  (full-core-result st (loc/step-ckpt-attach-ext (sstep/searchstate-core (fstep/fullstate-search st)) nm eb hm)))
 
 ;; Owner-incarnation + non-duplicate `import-id` predicate verified BEFORE `ffi-handle-take` or `ffi-ext-bytes-wrap`.
 (def- full-owner-inc-cb ((st fstep/FullState) (inc-id i64) (imp-id str)) -> bool
@@ -200,18 +188,15 @@
 ;; Vector reopen callback bridging `r1-adm-vec-reopen-{ext,heap}` to `full-vec-reopen-ext`.
 (def- full-vec-reopen-cb ((st fstep/FullState) (sid i64) (tid i64) (mb i64) (fl i64)
                           (imp str) (eb ext-bytes) (hm bool)) -> (pair fstep/FullState (pair str bool))
-  (let ((out (fstep/full-vec-reopen-ext st sid tid mb (not (fx= (fxand fl 2) 0)) imp eb hm)))
-    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+  (full-step-result (fstep/full-vec-reopen-ext st sid tid mb (not (fx= (fxand fl 2) 0)) imp eb hm)))
 
 ;; Vector rebuild callback bridging `r1-adm-vec-op` to `full-vec-rebuild`.
 (def- full-vec-rebuild-cb ((st fstep/FullState) (sid i64)) -> (pair fstep/FullState (pair str bool))
-  (let ((out (fstep/full-vec-rebuild st sid)))
-    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+  (full-step-result (fstep/full-vec-rebuild st sid)))
 
 ;; Vector drop callback bridging `r1-adm-vec-op` to `full-vec-drop`.
 (def- full-vec-drop-cb ((st fstep/FullState) (sid i64)) -> (pair fstep/FullState (pair str bool))
-  (let ((out (fstep/full-vec-drop st sid)))
-    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+  (full-step-result (fstep/full-vec-drop st sid)))
 
 ;; Attach a host-mapped ext-bytes segment during open on per-thread R1 handle h.
 (def adm-load-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
