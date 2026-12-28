@@ -58,23 +58,16 @@
   (def- span-ok ((off i64) (sz i64) (total i64)) -> bool
     (and (fx>= off 0) (fx>= sz 0) (fx<= off total) (fx<= sz (fx- total off))))
 
-  ;; Read unsigned 32-bit LE integer at `off` (fits cleanly in positive 61-bit fixnum).
-  (def- rd-u32 ((bs str) (off i64)) -> i64
-    (fxor (byte bs off)
-          (fxor (fxshl (byte bs (fx+ off 1)) 8)
-                (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                      (fxshl (byte bs (fx+ off 3)) 24)))))
-
   ;; Read unsigned 64-bit LE integer requiring high 32 bits == 0 (returns `-1` on overflow > 2^32 - 1).
   (def- rd-u64-u32 ((bs str) (off i64)) -> i64
-    (let ((lo (rd-u32 bs off))
-          (hi (rd-u32 bs (fx+ off 4))))
+    (let ((lo (_cu/rd-u32 bs off))
+          (hi (_cu/rd-u32 bs (fx+ off 4))))
       (if (fx= hi 0) lo -1)))
 
   ;; Read signed 64-bit LE addend requiring it to fit in signed 32-bit range; returns `(pair ok val)`.
   (def- rd-s64-s32 ((bs str) (off i64)) -> (pair bool i64)
-    (let ((lo (rd-u32 bs off))
-          (hi (rd-u32 bs (fx+ off 4))))
+    (let ((lo (_cu/rd-u32 bs off))
+          (hi (_cu/rd-u32 bs (fx+ off 4))))
       (cond
         ((and (fx= hi 0) (fx< lo 2147483648)) (cons t lo))
         ((and (fx= hi 4294967295) (fx>= lo 2147483648)) (cons t (fx- lo 4294967296)))
@@ -82,8 +75,8 @@
 
   ;; Read unsigned 64-bit LE flags allowing up to 48 bits (`hi < 65536`), or `-1` on higher bits.
   (def- rd-u64-flags ((bs str) (off i64)) -> i64
-    (let ((lo (rd-u32 bs off))
-          (hi (rd-u32 bs (fx+ off 4))))
+    (let ((lo (_cu/rd-u32 bs off))
+          (hi (_cu/rd-u32 bs (fx+ off 4))))
       (if (fx< hi 65536) (fxor lo (fxshl hi 32)) -1)))
 
   ;; Maximum cumulative newly-scanned string-table bytes across unique offsets.
@@ -160,14 +153,14 @@
     (if (fx>= i n)
       (res/Ok (reverse acc))
       (let* ((p (fx+ shoff (fx* i 64)))
-             (ni (rd-u32 bs p))
-             (st (rd-u32 bs (fx+ p 4)))
+             (ni (_cu/rd-u32 bs p))
+             (st (_cu/rd-u32 bs (fx+ p 4)))
              (fl (rd-u64-flags bs (fx+ p 8)))
              (ad (rd-u64-u32 bs (fx+ p 16)))
              (of (rd-u64-u32 bs (fx+ p 24)))
              (sz (rd-u64-u32 bs (fx+ p 32)))
-             (lk (rd-u32 bs (fx+ p 40)))
-             (inf (rd-u32 bs (fx+ p 44)))
+             (lk (_cu/rd-u32 bs (fx+ p 40)))
+             (inf (_cu/rd-u32 bs (fx+ p 44)))
              (al (rd-u64-u32 bs (fx+ p 48)))
              (es (rd-u64-u32 bs (fx+ p 56))))
         (cond
@@ -219,7 +212,7 @@
     (if (fx>= i n)
       (res/Ok (reverse acc))
       (let* ((p (fx+ off (fx* i 24)))
-             (st-nm (rd-u32 bs p))
+             (st-nm (_cu/rd-u32 bs p))
              (info (byte bs (fx+ p 4)))
              (other (byte bs (fx+ p 5)))
              (shndx (_cu/rd-u16 bs (fx+ p 6)))
@@ -259,8 +252,8 @@
       (res/Ok acc)
       (let* ((p (fx+ off (fx* i 24)))
              (roff (rd-u64-u32 bs p))
-             (rt (rd-u32 bs (fx+ p 8)))
-             (si (rd-u32 bs (fx+ p 12)))
+             (rt (_cu/rd-u32 bs (fx+ p 8)))
+             (si (_cu/rd-u32 bs (fx+ p 12)))
              (ap (rd-s64-s32 bs (fx+ p 16))))
         (cond
           ((fx< roff 0) (res/Err (cat "elf64: rela #" (str i) " offset overflow")))
@@ -335,13 +328,13 @@
          (res/Err "elf64: bad ELF magic"))
         ((or (not (fx= (byte bs 4) 2)) (not (fx= (byte bs 5) 1)) (not (fx= (byte bs 6) 1)))
          (res/Err "elf64: requires ELFCLASS64 ELFDATA2LSB EV_CURRENT"))
-        ((or (not (fx= (_cu/rd-u16 bs 16) 1)) (not (fx= (_cu/rd-u16 bs 18) 183)) (not (fx= (rd-u32 bs 20) 1)))
+        ((or (not (fx= (_cu/rd-u16 bs 16) 1)) (not (fx= (_cu/rd-u16 bs 18) 183)) (not (fx= (_cu/rd-u32 bs 20) 1)))
          (res/Err "elf64: requires ET_REL EM_AARCH64 EV_CURRENT"))
         ((or (not (fx= (_cu/rd-u16 bs 52) 64)) (not (fx= (_cu/rd-u16 bs 56) 0)) (not (fx= (_cu/rd-u16 bs 58) 64)))
          (res/Err "elf64: unexpected ELF header/phdr/shdr sizes"))
         (t
          (let* ((shoff (rd-u64-u32 bs 40))
-                (eflags (rd-u32 bs 48))
+                (eflags (_cu/rd-u32 bs 48))
                 (shnum (_cu/rd-u16 bs 60))
                 (shstrndx (_cu/rd-u16 bs 62)))
            (cond
@@ -491,11 +484,11 @@
              ((res/Ok sgnm)
               (let* ((addr (rd-u64-u32 bs (fx+ p 32)))
                      (sz (rd-u64-u32 bs (fx+ p 40)))
-                     (foff (rd-u32 bs (fx+ p 48)))
-                     (al-log (rd-u32 bs (fx+ p 52)))
-                     (reloff (rd-u32 bs (fx+ p 56)))
-                     (nrel (rd-u32 bs (fx+ p 60)))
-                     (fl (rd-u32 bs (fx+ p 64)))
+                     (foff (_cu/rd-u32 bs (fx+ p 48)))
+                     (al-log (_cu/rd-u32 bs (fx+ p 52)))
+                     (reloff (_cu/rd-u32 bs (fx+ p 56)))
+                     (nrel (_cu/rd-u32 bs (fx+ p 60)))
+                     (fl (_cu/rd-u32 bs (fx+ p 64)))
                      (stype (fxand fl 255)))
                 (cond
                   ((or (fx< addr 0) (fx< sz 0) (fx> al-log 16))
@@ -521,19 +514,13 @@
     (cond
       ((fx>= i ncmds)
        (if (fx= off cmd-end)
-         (res/Ok (make-MachLC (reverse (MachLC-lcmds st)) (MachLC-has-seg st) (MachLC-secs st)
-                              (MachLC-has-bv st) (MachLC-plat st) (MachLC-minos st) (MachLC-ntools st)
-                              (MachLC-has-sym st) (MachLC-symoff st) (MachLC-nsyms st)
-                              (MachLC-stroff st) (MachLC-strsz st)
-                              (MachLC-has-dysym st) (MachLC-iloc st) (MachLC-nloc st)
-                              (MachLC-iext st) (MachLC-next st) (MachLC-iund st)
-                              (MachLC-nund st) (MachLC-nind st) (MachLC-nextr st) (MachLC-nlocr st)))
+         (res/Ok (MachLC-with-lcmds st (reverse (MachLC-lcmds st))))
          (res/Err "macho: sizeofcmds does not match sum of load commands")))
       ((not (span-ok off 8 cmd-end))
        (res/Err "macho: load command header truncated"))
       (t
-       (let* ((cmd (rd-u32 bs off))
-              (csz (rd-u32 bs (fx+ off 4))))
+       (let* ((cmd (_cu/rd-u32 bs off))
+              (csz (_cu/rd-u32 bs (fx+ off 4))))
          (if (or (fx< csz 8) (not (fx= (fxand csz 7) 0)) (not (span-ok off csz cmd-end)))
            (res/Err (cat "macho: invalid load command size for cmd " (str cmd)))
            (let ((lcmds1 (cons cmd (MachLC-lcmds st)))
@@ -547,7 +534,7 @@
                   (t
                    (let* ((foff (rd-u64-u32 bs (fx+ off 40)))
                           (fsz (rd-u64-u32 bs (fx+ off 48)))
-                          (nsects (rd-u32 bs (fx+ off 64))))
+                          (nsects (_cu/rd-u32 bs (fx+ off 64))))
                      (cond
                        ((or (fx< foff 0) (fx< fsz 0) (not (span-ok foff fsz blen)))
                         (res/Err "macho: LC_SEGMENT_64 file span out of bounds"))
@@ -558,23 +545,16 @@
                           ((res/Err m) (res/Err m))
                           ((res/Ok secs)
                            (macho-walk-lcmds bs nxt (fx+ i 1) ncmds cmd-end blen
-                                             (make-MachLC lcmds1 t secs (MachLC-has-bv st) (MachLC-plat st)
-                                                          (MachLC-minos st) (MachLC-ntools st)
-                                                          (MachLC-has-sym st) (MachLC-symoff st) (MachLC-nsyms st)
-                                                          (MachLC-stroff st) (MachLC-strsz st)
-                                                          (MachLC-has-dysym st) (MachLC-iloc st) (MachLC-nloc st)
-                                                          (MachLC-iext st) (MachLC-next st) (MachLC-iund st)
-                                                          (MachLC-nund st) (MachLC-nind st) (MachLC-nextr st)
-                                                          (MachLC-nlocr st)))))))))))
+                                             (MachLC-with-secs (MachLC-with-has-seg (MachLC-with-lcmds st lcmds1) t) secs))))))))))
                ;; LC_BUILD_VERSION (0x32 = 50)
                ((fx= cmd 50)
                 (cond
                   ((MachLC-has-bv st) (res/Err "macho: duplicate LC_BUILD_VERSION"))
                   ((fx< csz 24) (res/Err "macho: truncated LC_BUILD_VERSION"))
                   (t
-                   (let ((plat (rd-u32 bs (fx+ off 8)))
-                         (minos (rd-u32 bs (fx+ off 12)))
-                         (nt (rd-u32 bs (fx+ off 20))))
+                   (let ((plat (_cu/rd-u32 bs (fx+ off 8)))
+                         (minos (_cu/rd-u32 bs (fx+ off 12)))
+                         (nt (_cu/rd-u32 bs (fx+ off 20))))
                      (if (not (fx= csz (fx+ 24 (fx* nt 8))))
                        (res/Err "macho: LC_BUILD_VERSION cmdsize/ntools mismatch")
                        (macho-walk-lcmds bs nxt (fx+ i 1) ncmds cmd-end blen
@@ -591,10 +571,10 @@
                   ((MachLC-has-sym st) (res/Err "macho: duplicate LC_SYMTAB"))
                   ((not (fx= csz 24)) (res/Err "macho: bad LC_SYMTAB size"))
                   (t
-                   (let ((so (rd-u32 bs (fx+ off 8)))
-                         (ns (rd-u32 bs (fx+ off 12)))
-                         (sto (rd-u32 bs (fx+ off 16)))
-                         (sts (rd-u32 bs (fx+ off 20))))
+                   (let ((so (_cu/rd-u32 bs (fx+ off 8)))
+                         (ns (_cu/rd-u32 bs (fx+ off 12)))
+                         (sto (_cu/rd-u32 bs (fx+ off 16)))
+                         (sts (_cu/rd-u32 bs (fx+ off 20))))
                      (if (or (fx> ns 65536) (not (span-ok so (fx* ns 16) blen)) (not (span-ok sto sts blen)))
                        (res/Err "macho: LC_SYMTAB out of bounds")
                        (macho-walk-lcmds bs nxt (fx+ i 1) ncmds cmd-end blen
@@ -616,22 +596,15 @@
                                                   (MachLC-has-bv st) (MachLC-plat st) (MachLC-minos st)
                                                   (MachLC-ntools st) (MachLC-has-sym st) (MachLC-symoff st)
                                                   (MachLC-nsyms st) (MachLC-stroff st) (MachLC-strsz st)
-                                                  t (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12))
-                                                  (rd-u32 bs (fx+ off 16)) (rd-u32 bs (fx+ off 20))
-                                                  (rd-u32 bs (fx+ off 24)) (rd-u32 bs (fx+ off 28))
-                                                  (rd-u32 bs (fx+ off 60)) (rd-u32 bs (fx+ off 68))
-                                                  (rd-u32 bs (fx+ off 76)))))))
+                                                  t (_cu/rd-u32 bs (fx+ off 8)) (_cu/rd-u32 bs (fx+ off 12))
+                                                  (_cu/rd-u32 bs (fx+ off 16)) (_cu/rd-u32 bs (fx+ off 20))
+                                                  (_cu/rd-u32 bs (fx+ off 24)) (_cu/rd-u32 bs (fx+ off 28))
+                                                  (_cu/rd-u32 bs (fx+ off 60)) (_cu/rd-u32 bs (fx+ off 68))
+                                                  (_cu/rd-u32 bs (fx+ off 76)))))))
                ;; Other load commands: record ID so direct vs C11 auditor can allowlist or reject.
                (t
                 (macho-walk-lcmds bs nxt (fx+ i 1) ncmds cmd-end blen
-                                  (make-MachLC lcmds1 (MachLC-has-seg st) (MachLC-secs st)
-                                               (MachLC-has-bv st) (MachLC-plat st) (MachLC-minos st)
-                                               (MachLC-ntools st) (MachLC-has-sym st) (MachLC-symoff st)
-                                               (MachLC-nsyms st) (MachLC-stroff st) (MachLC-strsz st)
-                                               (MachLC-has-dysym st) (MachLC-iloc st) (MachLC-nloc st)
-                                               (MachLC-iext st) (MachLC-next st) (MachLC-iund st)
-                                               (MachLC-nund st) (MachLC-nind st) (MachLC-nextr st)
-                                               (MachLC-nlocr st)))))))))))
+                                  (MachLC-with-lcmds st lcmds1))))))))))
 
   ;; Decode Mach-O `nlist_64` symbol table entries into `DecSym` list with cached, budget-bounded string reads.
   (def- macho-decode-syms ((bs str) (off i64) (i i64) (n i64) (sto i64) (sts i64) (svec (vec DecSec))
@@ -639,7 +612,7 @@
     (if (fx>= i n)
       (res/Ok (reverse acc))
       (let* ((p (fx+ off (fx* i 16)))
-             (strx (rd-u32 bs p))
+             (strx (_cu/rd-u32 bs p))
              (nt (byte bs (fx+ p 4)))
              (nsect (byte bs (fx+ p 5)))
              (nval (rd-u64-u32 bs (fx+ p 8)))
@@ -676,8 +649,8 @@
     (if (fx>= i n)
       (res/Ok acc)
       (let* ((p (fx+ reloff (fx* i 8)))
-             (raddr (rd-u32 bs p))
-             (w (rd-u32 bs (fx+ p 4))))
+             (raddr (_cu/rd-u32 bs p))
+             (w (_cu/rd-u32 bs (fx+ p 4))))
         (if (not (fx= (fxand raddr 2147483648) 0))
           (res/Err (cat "macho: scattered relocation forbidden in " sec-nm))
           (let* ((snum (fxand w 16777215))
@@ -722,19 +695,19 @@
       (cond
         ((or (fx< blen 32) (fx> blen (MAX-OBJ-BYTES)))
          (res/Err "macho: invalid object size"))
-        ((not (fx= (rd-u32 bs 0) 4277009103)) ;; MH_MAGIC_64 = 0xFEEDFACF
+        ((not (fx= (_cu/rd-u32 bs 0) 4277009103)) ;; MH_MAGIC_64 = 0xFEEDFACF
          (res/Err "macho: bad MH_MAGIC_64"))
-        ((not (fx= (rd-u32 bs 4) 16777228)) ;; CPU_TYPE_ARM64 = 0x0100000C
+        ((not (fx= (_cu/rd-u32 bs 4) 16777228)) ;; CPU_TYPE_ARM64 = 0x0100000C
          (res/Err "macho: requires CPU_TYPE_ARM64"))
-        ((not (fx= (rd-u32 bs 8) 0)) ;; CPU_SUBTYPE_ARM64_ALL = 0 (rejects arm64e!)
+        ((not (fx= (_cu/rd-u32 bs 8) 0)) ;; CPU_SUBTYPE_ARM64_ALL = 0 (rejects arm64e!)
          (res/Err "macho: requires CPU_SUBTYPE_ARM64_ALL (arm64e forbidden)"))
-        ((not (fx= (rd-u32 bs 12) 1)) ;; MH_OBJECT = 1
+        ((not (fx= (_cu/rd-u32 bs 12) 1)) ;; MH_OBJECT = 1
          (res/Err "macho: requires MH_OBJECT"))
         (t
-         (let ((ncmds (rd-u32 bs 16))
-               (szcmds (rd-u32 bs 20))
-               (flags (rd-u32 bs 24))
-               (resv (rd-u32 bs 28)))
+         (let ((ncmds (_cu/rd-u32 bs 16))
+               (szcmds (_cu/rd-u32 bs 20))
+               (flags (_cu/rd-u32 bs 24))
+               (resv (_cu/rd-u32 bs 28)))
            (cond
              ((or (fx> ncmds 64) (not (fx= resv 0)) (not (span-ok 32 szcmds blen)))
               (res/Err "macho: invalid ncmds/sizeofcmds/reserved"))

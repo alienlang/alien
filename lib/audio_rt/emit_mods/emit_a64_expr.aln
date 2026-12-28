@@ -151,11 +151,6 @@
              (StepCtxRec-dcur-regs ctx) (StepCtxRec-out-regs ctx) (StepCtxRec-direct-outs ctx)
              (StepCtxRec-io-ptrs ctx) (StepCtxRec-init-nn ctx) nn fv bf (StepCtxRec-safe-ins ctx) cs))
 
-  ;; Pin up to `spare = free_vregs - pk` hottest `TF32x4` splat constants of `ss` using precomputed `pk`.
-  (def- emit-pin-vconsts-for-pk ((b buf/A64Buf) (lp ra/LocPool) (vc (map i64 i64)) (ss (list ir/Stmt))
-                                 (pk i64) (min-score i64)) -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
-    (vec/emit-pin-vconsts-for-pk b lp vc ss pk min-score))
-
   ;; Pin up to `spare = free_vregs - peak_v` hottest `TF32x4` splat constants of `ss` into free NEON regs.
   (def emit-pin-vconsts-for ((b buf/A64Buf) (lp ra/LocPool) (vc (map i64 i64)) (ss (list ir/Stmt))
                              (min-score i64)) -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
@@ -250,9 +245,6 @@
            (r (ir/kernel-find-region (sc/program-kernel (StepCtxRec-prog ctx)) r2)))
       (if (null r) (error (cat "emit_a64_expr: missing region " r2)) r)))
 
-  ;; True when `ty` lives in FP/NEON register (floats or vectors), nil when in GPR.
-  (def- ty-in-vreg-p ((ty ir/Ty)) -> bool (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
-
   ;; Byte size (4, 8, or 16) for storing `ty` in a register/spill slot.
   (def- ty-slot-bytes ((ty ir/Ty)) -> i64
     (cond
@@ -263,18 +255,13 @@
   ;; Maximum of two fixnums.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-  ;; True when expression `e` is `XGuard ty inner (XF32 0)` (eligible for fused `safe-f32` under `FFlush`).
-  (def- zero-guard-f32-p ((e ir/Expr)) -> (? ir/Expr) (ec/zero-guard-f32-p e))
-
   ;; ---- Stack depth calculation (only depths >= 5 spill, conservative bound `depth` guarantees safety) ----
 
   ;; Exact maximum eval-stack depth needed by index expression `ix`.
   (def- iexpr-depth ((ix ir/IExpr)) -> i64
     (match ix
       ((ir/IAdd a b) (imax (imax (iexpr-depth a) 1) (fx+ 1 (iexpr-depth b))))
-      ((ir/IMulc _ a) (iexpr-depth a))
-      ((ir/IMask _ a) (iexpr-depth a))
-      ((ir/IClamp _ _ a) (iexpr-depth a))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-depth a))
       (_ 0)))
 
   ;; Memoized bottom-up Sethi-Ullman eval-stack depth + canonical bit-exact hash-cons ID tree parallel to `ir/Expr`, computed once per top-level expression so depths AND bit-exact equality (`DTree-id`) are read in O(1) (strict O(|expr|)).
@@ -384,7 +371,7 @@
                     d (list ta tb) (car s2) (cdr s2))))
       ((ir/XFUn op ty a)
        (let* ((ra (build-dtree-rec a tab nxt)) (ta (car ra)) (s1 (cdr ra))
-              (d (if (and (equal op (ir/FFlush)) (not (null (zero-guard-f32-p a))))
+              (d (if (and (equal op (ir/FFlush)) (not (null (ec/zero-guard-f32-p a))))
                    (DTree-d (dt-kid ta 0)) (DTree-d ta))))
          (intern-dt (cat "fu:" (str op) ":" (str ty) ":" (str (DTree-id ta))) d (list ta) (car s1) (cdr s1))))
       ((ir/XFma ty a b c)
@@ -458,13 +445,11 @@
   (def stmts-eval-depth ((ss (list ir/Stmt)) (acc i64)) -> i64
     (if (null ss) acc
       (let ((d (match (car ss)
-                 ((ir/SLet _ _ e) (expr-depth e))
-                 ((ir/SSet _ e) (expr-depth e))
+                 ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut _ e)) (expr-depth e))
                  ((ir/SStore _ _ ix v) (imax (imax (expr-depth v) 1) (fx+ 1 (iexpr-depth ix))))
                  ((ir/SIf c th el) (imax (expr-depth c) (imax (stmts-eval-depth th 0) (stmts-eval-depth el 0))))
                  ((ir/SFor _ _ body) (stmts-eval-depth body 0))
                  ((ir/SLoopExit _ _ test body) (imax (expr-depth test) (stmts-eval-depth body 0)))
-                 ((ir/SOut _ e) (expr-depth e))
                  ((ir/SDelayWrite _ v) (expr-depth v)))))
         (stmts-eval-depth (cdr ss) (imax acc d)))))
 
@@ -484,9 +469,9 @@
             (t (buf/buf-emit b (enc/enc-orr-reg 0 d (enc/REG-ZR) s)))))
         (let ((off (fx+ (StepCtxRec-loc-base ctx) (fx* idx 16))))
           (cond
-            ((and is-store (ty-in-vreg-p ty)) (buf/b-str-fp-sp b (ty-slot-bytes ty) reg off (R-TMP1)))
+            ((and is-store (ir/ty-vreg-p ty)) (buf/b-str-fp-sp b (ty-slot-bytes ty) reg off (R-TMP1)))
             (is-store (buf/b-str-sp b (if (equal ty (ir/TI64)) 1 0) reg off (R-TMP1)))
-            ((ty-in-vreg-p ty) (buf/b-ldr-fp-sp b (ty-slot-bytes ty) reg off (R-TMP1)))
+            ((ir/ty-vreg-p ty) (buf/b-ldr-fp-sp b (ty-slot-bytes ty) reg off (R-TMP1)))
             (t (buf/b-ldr-sp b (if (equal ty (ir/TI64)) 1 0) reg off (R-TMP1))))))))
 
   ;; Load `LocSlot` into target register `dst` (GPR or NEON matching `slot.ty`).
@@ -500,7 +485,7 @@
   ;; Push register `src` of type `ty` to deep-spill slot `slot-idx` (`>= 0`).
   (def- spill-push ((b buf/A64Buf) (ctx StepCtx) (ty ir/Ty) (src i64) (slot-idx i64)) -> buf/A64Buf
     (let ((off (fx+ (StepCtxRec-eval-base ctx) (fx* slot-idx 16))))
-      (if (ty-in-vreg-p ty)
+      (if (ir/ty-vreg-p ty)
         (buf/b-str-fp-sp b (ty-slot-bytes ty) src off (R-TMP1))
         (buf/b-str-sp b (if (equal ty (ir/TI64)) 1 0) src off (R-TMP1)))))
 
@@ -512,7 +497,7 @@
       (cons b tag)
       (let* ((slot (fx- -2 tag))
              (off (fx+ (StepCtxRec-eval-base ctx) (fx* slot 16)))
-             (is-v (ty-in-vreg-p ty))
+             (is-v (ir/ty-vreg-p ty))
              (rreg
                (cond
                  (is-v reload-reg)
@@ -528,11 +513,7 @@
   ;; Return register number if `e` is a register-resident `XVar` or `XIdx (IVar ...)`, else `-1`.
   (def- var-reg-of ((env (map str ra/LocSlot)) (e ir/Expr)) -> i64
     (match e
-      ((ir/XVar nm)
-       (if-some (sl (map-get env nm))
-         (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
-         -1))
-      ((ir/XIdx (ir/IVar nm))
+      ((or (ir/XVar nm) (ir/XIdx (ir/IVar nm)))
        (if-some (sl (map-get env nm))
          (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
          -1))
@@ -818,30 +799,9 @@
     (match e
       ((ir/XVar nm)
        (if-some (sl (map-get env nm))
-         (and (ra/LocSlot-is-reg sl) (ty-in-vreg-p (ra/LocSlot-ty sl)) (fx= (ra/LocSlot-idx sl) reg))
+         (and (ra/LocSlot-is-reg sl) (ir/ty-vreg-p (ra/LocSlot-ty sl)) (fx= (ra/LocSlot-idx sl) reg))
          nil))
-      ((ir/XFBin _ _ a b) (or (expr-uses-vreg-p env a reg) (expr-uses-vreg-p env b reg)))
-      ((ir/XFUn _ _ a) (expr-uses-vreg-p env a reg))
-      ((ir/XFma _ a b c)
-        (or (expr-uses-vreg-p env a reg)
-          (expr-uses-vreg-p env b reg)
-          (expr-uses-vreg-p env c reg)))
-      ((ir/XFCmp _ _ a b) (or (expr-uses-vreg-p env a reg) (expr-uses-vreg-p env b reg)))
-      ((ir/XIBin _ _ a b) (or (expr-uses-vreg-p env a reg) (expr-uses-vreg-p env b reg)))
-      ((ir/XIUn _ _ a) (expr-uses-vreg-p env a reg))
-      ((ir/XICmp _ _ a b) (or (expr-uses-vreg-p env a reg) (expr-uses-vreg-p env b reg)))
-      ((ir/XSelect _ m a b)
-        (or (expr-uses-vreg-p env m reg)
-          (expr-uses-vreg-p env a reg)
-          (expr-uses-vreg-p env b reg)))
-      ((ir/XGuard _ a r) (or (expr-uses-vreg-p env a reg) (expr-uses-vreg-p env r reg)))
-      ((ir/XCvt _ _ _ a) (expr-uses-vreg-p env a reg))
-      ((ir/XSplat _ a) (expr-uses-vreg-p env a reg))
-      ((ir/XExtract _ _ a) (expr-uses-vreg-p env a reg))
-      ((ir/XInsert _ _ a v) (or (expr-uses-vreg-p env a reg) (expr-uses-vreg-p env v reg)))
-      ((ir/XHadd _ a) (expr-uses-vreg-p env a reg))
-      ((ir/XDelayRead _ d) (expr-uses-vreg-p env d reg))
-      (_ nil)))
+      (_ (ir/any-sub-p x e (expr-uses-vreg-p env x reg)))))
 
   ;; Return register number if `e` is `XExtract (TF32x4|TF64x2) 0 (XVar r)` where lane 0 IS scalar `s[r]`/`d[r]`.
   (def- extract0-reg-of ((env (map str ra/LocSlot)) (e ir/Expr)) -> i64
@@ -879,7 +839,7 @@
       ((ir/XFUn (ir/FCanon) (ir/TF32) a)
        (if (and (ec/direct-leaf-p a) (ec/expr-non-nan-p (StepCtxRec-nn-vars ctx) a)) a e))
       ((ir/XFUn (ir/FFlush) (ir/TF32) a)
-       (let ((z (zero-guard-f32-p a)))
+       (let ((z (ec/zero-guard-f32-p a)))
          (if (and (not (null z)) (ec/direct-leaf-p z)
                   (or (vec/a64-safe-in-p (StepCtxRec-safe-ins ctx) z)
                       (ec/expr-safe32-noop-p (StepCtxRec-nn-vars ctx) z)))
@@ -914,7 +874,7 @@
         ((fx>= pr 0) (cons b (cons pr depth)))
         (t
          (let* ((ty (expr-ty env e))
-                (is-v (ty-in-vreg-p ty))
+                (is-v (ir/ty-vreg-p ty))
                 (cap (if is-v (REG-DEPTH-CAP) 2)))
            (if (fx< depth cap)
              (cons (eval-expr-dt b ctx env wrote e dt depth depth) (cons depth (fx+ depth 1)))
@@ -947,7 +907,7 @@
              (if (fx<= off 8190)
                (buf/buf-emit b1 (enc/enc-ldrsh-imm dst base off))
                (buf/buf-emit (buf/b-add-off b1 (R-TMP1) base off (R-TMP1)) (enc/enc-ldrsh-imm dst (R-TMP1) 0))))
-            ((ty-in-vreg-p ty)
+            ((ir/ty-vreg-p ty)
              (buf/b-ldr-fp-mem b1 nb dst base off (R-TMP1)))
             (t
              (buf/b-ldr-mem b1 (if (equal ty (ir/TI64)) 1 0) dst base off (R-TMP1))))))))
@@ -957,7 +917,7 @@
                          (cty ir/Ty) (ty ir/Ty) (ca ir/Expr) (tca DTree) (cb ir/Expr) (tcb DTree)
                          (a ir/Expr) (ta DTree) (rhs ir/Expr) (tb DTree)
                          (depth i64) (emit-fn (fn (buf/A64Buf i64 i64 i64 i64) buf/A64Buf))) -> buf/A64Buf
-    (let ((scr4 (if (ty-in-vreg-p ty) 28 15)))
+    (let ((scr4 (if (ir/ty-vreg-p ty) 28 15)))
       (if (fx> (DTree-d tb) (DTree-d ta))
         (let* ((pb (eval-op b ctx env wrote rhs tb depth))
                (pca (eval-op (car pb) ctx env wrote ca tca (cdr (cdr pb))))
@@ -994,7 +954,7 @@
                   (fx= (DTree-id (dt-kid tm 0)) (DTree-id (dt-kid tm 1)))
                   (fx= (DTree-id (dt-kid tm 0)) (DTree-id ta)))
              (if (or (and (equal ty (ir/TF32)) (ec/expr-non-nan-p (StepCtxRec-nn-vars ctx) ca))
-                     (match ca ((ir/XFUn (ir/FFlush) _ inner) (not (null (zero-guard-f32-p inner)))) (_ nil)))
+                     (match ca ((ir/XFUn (ir/FFlush) _ inner) (not (null (ec/zero-guard-f32-p inner)))) (_ nil)))
                (eval-expr-dt b ctx env wrote ca ta dst depth)
                (let* ((px (eval-op b ctx env wrote ca ta depth))
                       (pf (eval-op (car px) ctx env wrote rhs tb (cdr (cdr px))))
@@ -1089,9 +1049,6 @@
                 (mb (mat-op (car ma) ctx ty (car (cdr pb)) 7)))
            (ops/emit-select (car mb) ty dst (cdr mm) (cdr ma) (cdr mb)))))))
 
-  ;; True when `e` is exact IEEE `+2.0` for float/vector type `ty` (`2.0 * x === x + x` bit-exact).
-  (def- const-two-p ((ty ir/Ty) (e ir/Expr)) -> bool (ec/const-two-p ty e))
-
   ;; Re-export `collect-fin-vars` from `audio_rt.emit_a64_vec`.
   (def collect-fin-vars ((hs (list ir/Stmt)) (acc (map str bool))) -> (map str bool) (vec/collect-fin-vars hs acc))
 
@@ -1150,11 +1107,11 @@
                 (ma (mat-op (car pb) ctx ty (car (cdr pa)) 5))
                 (mb (mat-op (car ma) ctx ty (car (cdr pb)) 6)))
            (ops/emit-pmin-denan (car mb) ty dst (cdr ma) (cdr mb))))
-        ((and (equal op (ir/FMul)) (const-two-p ty a))
+        ((and (equal op (ir/FMul)) (ec/const-two-p ty a))
          (let* ((pb (eval-op b ctx env wrote rhs tb depth))
                 (mb (mat-op (car pb) ctx ty (car (cdr pb)) 5)))
            (ops/emit-fbin (car mb) (ir/FAdd) ty dst (cdr mb) (cdr mb))))
-        ((and (equal op (ir/FMul)) (const-two-p ty rhs))
+        ((and (equal op (ir/FMul)) (ec/const-two-p ty rhs))
          (let* ((pa (eval-op b ctx env wrote a ta depth))
                 (ma (mat-op (car pa) ctx ty (car (cdr pa)) 5)))
            (ops/emit-fbin (car ma) (ir/FAdd) ty dst (cdr ma) (cdr ma))))
@@ -1169,11 +1126,8 @@
            (w (if (fx= sf 1) 64 32))
            (mk (if (equal op (ir/IAnd)) (vec/pow2-mask-bits c (fx- w 1)) -1))
            (ok (match op
-                 ((ir/IAddW) (and (fx>= c 0) (fx<= c 4095)))
-                 ((ir/ISubW) (and (fx>= c 0) (fx<= c 4095)))
-                 ((ir/IShl) (and (fx>= c 1) (fx< c w)))
-                 ((ir/IShrU) (and (fx>= c 1) (fx< c w)))
-                 ((ir/IShrS) (and (fx>= c 1) (fx< c w)))
+                 ((or (ir/IAddW) (ir/ISubW)) (and (fx>= c 0) (fx<= c 4095)))
+                 ((or (ir/IShl) (ir/IShrU) (ir/IShrS)) (and (fx>= c 1) (fx< c w)))
                  ((ir/IAnd) (fx>= mk 1))
                  (_ nil))))
       (if (not ok) nil
@@ -1269,7 +1223,7 @@
   (def- eval-xfun-dt ((b buf/A64Buf) (ctx StepCtx) (env (map str ra/LocSlot)) (wrote (list str))
                       (op ir/FUn) (ty ir/Ty) (a ir/Expr) (ta DTree) (dst i64) (depth i64)) -> buf/A64Buf
     (let* ((nn (StepCtxRec-nn-vars ctx))
-           (inner-opt (if (equal op (ir/FFlush)) (zero-guard-f32-p a) nil)))
+           (inner-opt (if (equal op (ir/FFlush)) (ec/zero-guard-f32-p a) nil)))
       (cond
         ((and (equal op (ir/FCanon)) (equal ty (ir/TF32)) (ec/expr-non-nan-p nn a))
          (eval-expr-dt b ctx env wrote a ta dst depth))
@@ -1449,7 +1403,7 @@
            (b1 (if (fx>= vr 0) b (eval-expr-to b ctx env wrote v 0 0)))
            (vreg (if (fx>= vr 0) vr 0))
            ;; If `vreg` is `x0` (GPR), compute address at `depth = 1` so `x0` is untouched!
-           (adep (if (and (not (ty-in-vreg-p ty)) (fx= vreg 0)) 1 0))
+           (adep (if (and (not (ir/ty-vreg-p ty)) (fx= vreg 0)) 1 0))
            (ap (emit-region-addr b1 ctx env rn ix nb adep))
            (b2 (car ap))
            (base (car (cdr ap)))
@@ -1459,7 +1413,7 @@
          (if (fx<= off 8190)
            (buf/buf-emit b2 (enc/enc-strh-imm vreg base off))
            (buf/buf-emit (buf/b-add-off b2 (R-TMP1) base off (R-TMP1)) (enc/enc-strh-imm vreg (R-TMP1) 0))))
-        ((ty-in-vreg-p ty)
+        ((ir/ty-vreg-p ty)
          (buf/b-str-fp-mem b2 nb vreg base off (R-TMP1)))
         (t
          (buf/b-str-mem b2 (if (equal ty (ir/TI64)) 1 0) vreg base off (R-TMP1))))))
@@ -1482,7 +1436,7 @@
            (vr (if (fx>= vr0 0) vr0
                  (match v
                    ((ir/XFUn (ir/FFlush) (ir/TF32) inner)
-                    (let ((z (zero-guard-f32-p inner)))
+                    (let ((z (ec/zero-guard-f32-p inner)))
                       (if (and (not (null z))
                                (or (vec/a64-safe-in-p (StepCtxRec-safe-ins ctx) z)
                                    (ec/expr-safe32-noop-p (StepCtxRec-nn-vars ctx) z)))
@@ -1672,7 +1626,7 @@
                (hkv (vec/emit-hoist-kvecs b0k lp1k kv-ks kregs1 (vec/csestate-kvecs cs0)))
                (b0v (car hkv)) (lp1v (car (cdr hkv))) (kvecs1 (cdr (cdr hkv)))
                (pvc (if (fx>= n 2)
-                      (emit-pin-vconsts-for-pk b0v lp1v (StepCtxRec-vconsts ctx) body pk-v 4)
+                      (vec/emit-pin-vconsts-for-pk b0v lp1v (StepCtxRec-vconsts ctx) body pk-v 4)
                       (cons b0v (cons lp1v (StepCtxRec-vconsts ctx)))))
                (b0a (car pvc)) (lp2a (car (cdr pvc))) (vc2 (cdr (cdr pvc)))
                (hb (if (and (fx>= n 2) (ra/LocSlot-is-reg sl))

@@ -34,7 +34,6 @@
   (import audio_rt.internal_helpers :as ih)
   (import audio_rt.emit_shared :as es)
   (import audio_rt.emit_common :as ec)
-  (import audio_rt.opt_licm :as opt)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_regalloc :as ra)
@@ -641,10 +640,8 @@
       (match ty
         ((ir/TF32x4) (enc/x-vbroadcastss b dst ra))
         ((ir/TF64x2) (enc/x-vmovddup b dst ra))
-        ((ir/TI32x4) (enc/x-vpbroadcastd (enc/x-vmovd-xr b t0 ra) dst t0))
-        ((ir/TMask4) (enc/x-vpbroadcastd (enc/x-vmovd-xr b t0 ra) dst t0))
-        ((ir/TI16x8) (enc/x-vpbroadcastw (enc/x-vmovd-xr b t0 ra) dst t0))
-        ((ir/TMask8) (enc/x-vpbroadcastw (enc/x-vmovd-xr b t0 ra) dst t0))
+        ((or (ir/TI32x4) (ir/TMask4)) (enc/x-vpbroadcastd (enc/x-vmovd-xr b t0 ra) dst t0))
+        ((or (ir/TI16x8) (ir/TMask8)) (enc/x-vpbroadcastw (enc/x-vmovd-xr b t0 ra) dst t0))
         ((ir/TMask2) (enc/x-vpbroadcastq (enc/x-vmovq-xr b t0 ra) dst t0))
         (_ b))))
 
@@ -670,8 +667,7 @@
            (enc/x-vunpckhpd b dst ra ra)))
         ((ir/TI32x4) (enc/x-vpextrd b dst ra lane))
         ((ir/TMask4) (enc/x-movsxd (enc/x-vpextrd b g0 ra lane) dst g0))
-        ((ir/TI16x8) (enc/x-movsx-r64-r16 (enc/x-vpextrw b g0 ra lane) dst g0))
-        ((ir/TMask8) (enc/x-movsx-r64-r16 (enc/x-vpextrw b g0 ra lane) dst g0))
+        ((or (ir/TI16x8) (ir/TMask8)) (enc/x-movsx-r64-r16 (enc/x-vpextrw b g0 ra lane) dst g0))
         ((ir/TMask2) (enc/x-vpextrq b dst ra lane))
         (_ b))))
 
@@ -684,10 +680,8 @@
          (enc/x-vinsertps b dst ra rb (fxshl lane 4))))
       ((ir/TF64x2)
        (if (fx= lane 0) (enc/x-vshufpd b dst rb ra 2) (enc/x-vunpcklpd b dst ra rb)))
-      ((ir/TI32x4) (enc/x-vpinsrd b dst ra rb lane))
-      ((ir/TMask4) (enc/x-vpinsrd b dst ra rb lane))
-      ((ir/TI16x8) (enc/x-vpinsrw b dst ra rb lane))
-      ((ir/TMask8) (enc/x-vpinsrw b dst ra rb lane))
+      ((or (ir/TI32x4) (ir/TMask4)) (enc/x-vpinsrd b dst ra rb lane))
+      ((or (ir/TI16x8) (ir/TMask8)) (enc/x-vpinsrw b dst ra rb lane))
       ((ir/TMask2) (enc/x-vpinsrq b dst ra rb lane))
       (_ b)))
 
@@ -727,53 +721,38 @@
     (match ix
       ((ir/IConst _) 1) ((ir/IVar _) 1)
       ((ir/IAdd a b) (dmax (iexpr-depth a) (fx+ 1 (iexpr-depth b))))
-      ((ir/IMulc _ a) (iexpr-depth a))
-      ((ir/IMask _ a) (iexpr-depth a))
-      ((ir/IClamp _ _ a) (iexpr-depth a))))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-depth a))))
 
   ;; Max eval-stack depth needed for `Expr`.
   (def- expr-depth ((e ir/Expr)) -> i64
     (match e
       ((ir/XF32 _) 1) ((ir/XF64 _) 1) ((ir/XInt _ _) 1) ((ir/XVar _) 1) ((ir/XIn _) 1)
-      ((ir/XIdx ix) (iexpr-depth ix))
-      ((ir/XLoad _ _ ix) (iexpr-depth ix))
-      ((ir/XBlockIn _ ix) (iexpr-depth ix))
+      ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (iexpr-depth ix))
       ((ir/XDelayRead _ d) (expr-depth d))
-      ((ir/XFBin _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
-      ((ir/XFUn _ _ a) (expr-depth a))
+      ((or (ir/XFBin _ _ a b) (ir/XFCmp _ _ a b) (ir/XIBin _ _ a b) (ir/XICmp _ _ a b))
+       (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
+      ((or (ir/XFUn _ _ a) (ir/XIUn _ _ a) (ir/XCvt _ _ _ a) (ir/XSplat _ a) (ir/XExtract _ _ a) (ir/XHadd _ a))
+       (expr-depth a))
       ((ir/XFma _ a b c) (dmax (expr-depth a) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth c)))))
-      ((ir/XFCmp _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
-      ((ir/XIBin _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
-      ((ir/XIUn _ _ a) (expr-depth a))
-      ((ir/XICmp _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
       ((ir/XSelect _ m a b) (dmax (expr-depth a) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth m)))))
       ((ir/XGuard _ a r) (dmax (expr-depth a) (fx+ 1 (expr-depth r))))
-      ((ir/XCvt _ _ _ a) (expr-depth a))
-      ((ir/XSplat _ a) (expr-depth a))
-      ((ir/XExtract _ _ a) (expr-depth a))
-      ((ir/XInsert _ _ a v) (dmax (expr-depth a) (fx+ 1 (expr-depth v))))
-      ((ir/XHadd _ a) (expr-depth a))))
+      ((ir/XInsert _ _ a v) (dmax (expr-depth a) (fx+ 1 (expr-depth v))))))
 
   ;; Max eval-stack depth across statement list `ss` (`>= acc`).
   (def stmts-eval-depth ((ss (list ir/Stmt)) (acc i64)) -> i64
     (if (null ss) acc
       (let ((d1 (match (car ss)
-                  ((ir/SLet _ _ e) (expr-depth e))
-                  ((ir/SSet _ e) (expr-depth e))
+                  ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut _ e)) (expr-depth e))
                   ((ir/SStore _ _ ix v) (dmax (expr-depth v) (fx+ 1 (iexpr-depth ix))))
                   ((ir/SIf c th el) (dmax (expr-depth c) (dmax (stmts-eval-depth th 1) (stmts-eval-depth el 1))))
                   ((ir/SFor _ _ body) (stmts-eval-depth body 1))
                   ((ir/SLoopExit _ _ test body) (dmax (expr-depth test) (stmts-eval-depth body 1)))
-                  ((ir/SOut _ e) (expr-depth e))
                   ((ir/SDelayWrite _ v) (expr-depth v)))))
         (stmts-eval-depth (cdr ss) (dmax acc d1)))))
 
-  ;; True when IEEE-754 f32 bit pattern `bits` is finite (not Inf/NaN).
-  (def- f32-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
-
   ;; True when IEEE-754 f32 bit pattern `bits` is finite and non-zero.
   (def- f32-finite-nz-p ((bits i64)) -> bool
-    (and (f32-finite-p bits) (not (fx= (fxand bits 2147483647) 0))))
+    (and (ec/f32-finite-p bits) (not (fx= (fxand bits 2147483647) 0))))
 
   ;; True when IEEE-754 f64 value `v` is finite and non-zero.
   (def- f64-finite-nz-p ((v f64)) -> bool
@@ -925,11 +904,8 @@
   ;; True when `ix` evaluates cleanly into `dst` (`EV-G1`) without touching `EV-G0`.
   (def iexpr-g0-safe-p ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> bool
     (match ix
-      ((ir/IConst _) t)
-      ((ir/IVar _) t)
-      ((ir/IMulc _ a) (iexpr-g0-safe-p env a))
-      ((ir/IMask _ a) (iexpr-g0-safe-p env a))
-      ((ir/IAdd a (ir/IConst _)) (iexpr-g0-safe-p env a))
+      ((or (ir/IConst _) (ir/IVar _)) t)
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IAdd a (ir/IConst _))) (iexpr-g0-safe-p env a))
       ((ir/IAdd (ir/IConst _) b) (iexpr-g0-safe-p env b))
       (_ nil)))
 
@@ -984,13 +960,8 @@
   ;; True when evaluating `e` directly into `dst` never clobbers eval temps (`XMM0/XMM1`, `RSI/RDI`).
   (def simple-leaf-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool
     (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
-      ((ir/XInt _ _) t)
-      ((ir/XVar _) t)
-      ((ir/XIdx (ir/IConst _)) t)
-      ((ir/XIdx (ir/IVar _)) t)
-      ((ir/XIn _) t)
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XInt _ _) (ir/XVar _) (ir/XIdx (ir/IConst _)) (ir/XIdx (ir/IVar _))
+           (ir/XIn _)) t)
       ((ir/XSplat ty (ir/XF32 _)) (equal ty (ir/TF32x4)))
       ((ir/XLoad _ _ ix)
        (match ix
@@ -1009,15 +980,7 @@
       (_ nil)))
 
   ;; Peel non-negative constant element addend from `ix`.
-  (def peel-ix-rec ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
-    (match ix
-      ((ir/IConst c) (if (fx>= c 0) (cons nil c) (cons ix 0)))
-      ((ir/IAdd a b)
-       (let* ((pa (peel-ix-rec a)) (pb (peel-ix-rec b)) (s (fx+ (cdr pa) (cdr pb))))
-         (if-some (ba (car pa))
-           (if-some (bb (car pb)) (cons (ir/IAdd ba bb) s) (cons ba s))
-           (if-some (bb (car pb)) (cons bb s) (cons nil s)))))
-      (_ (cons ix 0))))
+  (def peel-ix-rec ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64) (es/peel-iexpr-const ix))
 
   ;; Emit signed 32-bit `dst = clamp(ra, lo, hi)` using `SCR-G0`/`SCR-G1`.
   (def emit-clamp-gpr ((b enc/X64Buf) (dst i64) (ra i64) (lo i64) (hi i64)) -> enc/X64Buf
@@ -1082,18 +1045,16 @@
   ;; Match `clamp-lo` (`max(inner, lo)`) returning `(inner . lo)`, or `nil`.
   (def- match-i32-max-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
     (match e
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) (ir/XInt (ir/TI32) k2) x2)
-       (if (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2)) (cons x1 k) nil))
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) x2 (ir/XInt (ir/TI32) k2))
+      ((or (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) (ir/XInt (ir/TI32) k2) x2)
+           (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) x2 (ir/XInt (ir/TI32) k2)))
        (if (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2)) (cons x1 k) nil))
       (_ nil)))
 
   ;; Match `clamp-hi` (`min(inner, hi)`) returning `(inner . hi)`, or `nil`.
   (def- match-i32-min-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
     (match e
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) (ir/XInt (ir/TI32) k2) x2)
-       (if (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2)) (cons x1 k) nil))
-      ((ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) x2 (ir/XInt (ir/TI32) k2))
+      ((or (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) (ir/XInt (ir/TI32) k2) x2)
+           (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) x2 (ir/XInt (ir/TI32) k2)))
        (if (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2)) (cons x1 k) nil))
       (_ nil)))
 
@@ -1217,25 +1178,8 @@
        (if-some (info (map-get k-map rn))
          (record-mem-ix rn ix (car info) (cdr info) (if (ir/ty-vector-p ty) 4 1) ib avail kreg-seen st)
          st))
-      ((ir/XFBin _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XFUn _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XFma _ a b c)
-       (scan-cse-expr c k-map ib avail kreg-seen
-         (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st))))
-      ((ir/XFCmp _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XIBin _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XIUn _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XICmp _ _ a b) (scan-cse-expr b k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XSelect _ m a b)
-       (scan-cse-expr b k-map ib avail kreg-seen
-         (scan-cse-expr a k-map ib avail kreg-seen (scan-cse-expr m k-map ib avail kreg-seen st))))
-      ((ir/XGuard _ a r) (scan-cse-expr r k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XCvt _ _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XSplat _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XExtract _ _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      ((ir/XInsert _ _ a v) (scan-cse-expr v k-map ib avail kreg-seen (scan-cse-expr a k-map ib avail kreg-seen st)))
-      ((ir/XHadd _ a) (scan-cse-expr a k-map ib avail kreg-seen st))
-      (_ st)))
+      ((ir/XDelayRead _ _) st)
+      (_ (ir/fold-sub (x st) e (scan-cse-expr x k-map ib avail kreg-seen st)))))
 
   ;; Scan straight-line statements of an `SFor` body (staying at current loop depth) for CSE & `KConst` candidates.
   (def- scan-cse-stmts ((ss (list ir/Stmt)) (k-map (map str (pair bool i64))) (ib (map str (pair i64 i64)))
@@ -1245,20 +1189,15 @@
     (if (null ss) st
       (let ((st1
               (match (car ss)
-                ((ir/SLet _ _ e) (scan-cse-expr e k-map ib avail kreg-seen st))
-                ((ir/SSet _ e) (scan-cse-expr e k-map ib avail kreg-seen st))
                 ((ir/SStore ty rn ix v)
                  (let ((s0 (scan-cse-expr v k-map ib avail kreg-seen st)))
                    (if-some (info (map-get k-map rn))
                      (record-mem-ix rn ix (car info) (cdr info) (if (ir/ty-vector-p ty) 4 1) ib avail kreg-seen s0)
                      s0)))
-                ((ir/SOut _ e) (scan-cse-expr e k-map ib avail kreg-seen st))
-                ((ir/SIf c th el)
-                 (let ((s0 (scan-cse-expr c k-map ib avail kreg-seen st)))
-                   (scan-cse-stmts el k-map ib (map) kreg-seen (scan-cse-stmts th k-map ib (map) kreg-seen s0))))
-                ((ir/SFor _ _ body) (scan-cse-stmts body k-map ib (map) kreg-seen st))
                 ((ir/SLoopExit _ _ _ body) (scan-cse-stmts body k-map ib (map) kreg-seen st))
-                (_ st))))
+                ((ir/SDelayWrite _ _) st)
+                (s0 (ir/fold-stmt s0 st e (scan-cse-expr e k-map ib avail kreg-seen st)
+                                  b (scan-cse-stmts b k-map ib (map) kreg-seen st))))))
         (scan-cse-stmts (cdr ss) k-map ib avail kreg-seen st1))))
 
   ;; Extract keys from `(list (pair str ir/IExpr))`.
@@ -1290,35 +1229,17 @@
        (if-some (info (map-get k-map rn))
          (if (and (car info) (null (member rn acc))) (cons rn acc) acc)
          acc))
-      ((ir/XFBin _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XFUn _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XFma _ a b c) (scan-korder-expr c k-map (scan-korder-expr b k-map (scan-korder-expr a k-map acc))))
-      ((ir/XFCmp _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XIBin _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XIUn _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XICmp _ _ a b) (scan-korder-expr b k-map (scan-korder-expr a k-map acc)))
-      ((ir/XSelect _ m a b) (scan-korder-expr b k-map (scan-korder-expr a k-map (scan-korder-expr m k-map acc))))
-      ((ir/XGuard _ a r) (scan-korder-expr r k-map (scan-korder-expr a k-map acc)))
-      ((ir/XCvt _ _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XSplat _ a) (scan-korder-expr a k-map acc))
-      ((ir/XExtract _ _ a) (scan-korder-expr a k-map acc))
-      ((ir/XInsert _ _ a v) (scan-korder-expr v k-map (scan-korder-expr a k-map acc)))
-      ((ir/XHadd _ a) (scan-korder-expr a k-map acc))
-      (_ acc)))
+      ((ir/XDelayRead _ _) acc)
+      (_ (ir/fold-sub (x acc) e (scan-korder-expr x k-map acc)))))
 
   ;; Scan statements for first-appearance order of `KConst` names.
   (def- scan-korder-stmts ((ss (list ir/Stmt)) (k-map (map str (pair bool i64))) (acc (list str))) -> (list str)
     (if (null ss) acc
-      (let ((a1 (match (car ss)
-                  ((ir/SLet _ _ e) (scan-korder-expr e k-map acc))
-                  ((ir/SSet _ e) (scan-korder-expr e k-map acc))
-                  ((ir/SStore _ _ _ v) (scan-korder-expr v k-map acc))
-                  ((ir/SOut _ e) (scan-korder-expr e k-map acc))
-                  ((ir/SIf c th el) (scan-korder-stmts el k-map (scan-korder-stmts th k-map (scan-korder-expr c k-map acc))))
-                  ((ir/SFor _ _ body) (scan-korder-stmts body k-map acc))
-                  ((ir/SLoopExit _ _ _ body) (scan-korder-stmts body k-map acc))
-                  (_ acc))))
-        (scan-korder-stmts (cdr ss) k-map a1))))
+      (scan-korder-stmts (cdr ss) k-map
+        (match (car ss)
+          ((ir/SLoopExit _ _ _ body) (scan-korder-stmts body k-map acc))
+          ((ir/SDelayWrite _ _) acc)
+          (st (ir/fold-stmt st acc e (scan-korder-expr e k-map acc) b (scan-korder-stmts b k-map acc)))))))
 
   ;; Keep only the leading prefix of `kord` whose members are in `picked` (preserves exact `uniq-order`!).
   (def- prefix-in-picked ((kord (list str)) (picked (list str)) (acc (list str))) -> (list str)
@@ -1420,10 +1341,8 @@
       (let ((st (car ss)))
         (match st
           ((ir/SLet nm _ e) (or (expr-uses-xvar-p e vn) (if (equal nm vn) nil (stmts-uses-xvar-p (cdr ss) vn))))
-          ((ir/SSet _ e) (or (expr-uses-xvar-p e vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SStore _ _ _ v) (or (expr-uses-xvar-p v vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SOut _ e) (or (expr-uses-xvar-p e vn) (stmts-uses-xvar-p (cdr ss) vn)))
-          ((ir/SDelayWrite _ v) (or (expr-uses-xvar-p v vn) (stmts-uses-xvar-p (cdr ss) vn)))
+          ((or (ir/SSet _ e) (ir/SOut _ e)) (or (expr-uses-xvar-p e vn) (stmts-uses-xvar-p (cdr ss) vn)))
+          ((or (ir/SStore _ _ _ v) (ir/SDelayWrite _ v)) (or (expr-uses-xvar-p v vn) (stmts-uses-xvar-p (cdr ss) vn)))
           ((ir/SIf c th el)
            (or (expr-uses-xvar-p c vn) (stmts-uses-xvar-p th vn) (stmts-uses-xvar-p el vn) (stmts-uses-xvar-p (cdr ss) vn)))
           ((ir/SFor lv _ body) (or (if (equal lv vn) nil (stmts-uses-xvar-p body vn)) (stmts-uses-xvar-p (cdr ss) vn)))

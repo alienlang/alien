@@ -14,9 +14,9 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.emit_shared :as es)
   (import audio_rt.emit_common :as ec)
-  (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.x64_enc :as enc)
@@ -54,8 +54,7 @@
       ((match (car ss)
          ((ir/SLet _ ty _) (ir/ty-vector-p ty))
          ((ir/SIf _ th el) (or (stmts-has-vec-p th) (stmts-has-vec-p el)))
-         ((ir/SFor _ _ body) (stmts-has-vec-p body))
-         ((ir/SLoopExit _ _ _ body) (stmts-has-vec-p body))
+         ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body)) (stmts-has-vec-p body))
          (_ nil)) t)
       (t (stmts-has-vec-p (cdr ss)))))
 
@@ -142,15 +141,6 @@
 
   ;; ---- Segment-level LICM Hoisting, `KState` Promotion & Inner Frame Step Emission ----
 
-  ;; True when statement list `ss` contains an inner `SFor` or `SLoopExit` loop.
-  (def- stmts-has-loop-p ((ss (list ir/Stmt))) -> bool
-    (if (null ss) nil
-      (match (car ss)
-        ((ir/SFor _ _ _) t)
-        ((ir/SLoopExit _ _ _ _) t)
-        ((ir/SIf _ th el) (or (stmts-has-loop-p th) (stmts-has-loop-p el) (stmts-has-loop-p (cdr ss))))
-        (_ (stmts-has-loop-p (cdr ss))))))
-
   ;; Emit segment-hoisted `SLet`s and register-resident `KState` promotions (leaving XMM/YMM headroom for inner loops).
   (def- emit-seg-hoist ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (n-fr i64) (rem-b i64)
                         (eval-base i64) (loc-base i64) (out-base i64)
@@ -179,7 +169,7 @@
                   (ctx (ex/stepctx-with-accum-v4s (ex/stepctx-with-ymm ctx0 ymm-p) av4))
                   (used-v0 (fx- vcap (ra/lp-free-vregs-cap lp vcap)))
                   (inner-pk (car (ra/stmts-peak-regs (cdr sp))))
-                  (has-loop (stmts-has-loop-p (cdr sp)))
+                  (has-loop (fx> (ih/count-stmt-loops (cdr sp) 0) 0))
                   (need-in (cond
                              (has-loop (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 10) 10) (t inner-pk)))
                              ((fx< inner-pk 2) 2)
@@ -420,18 +410,11 @@
              (b2 (enc/x-vmov-sibr b1 4 (enc/RBX) (enc/RCX) 4 (es/slab-off "emit_x64" p (car rns)) 0)))
         (emit-blk-push-chans b2 p ctx (cdr rns) (cdr ws)))))
 
-  ;; True when all wires in `ws` are read-only host inputs `(sc/WireIn ch)` (eligible for bulk YMM segment copy).
-  (def- all-wire-in-p ((ws (list sc/Wire))) -> bool
-    (cond
-      ((null ws) t)
-      ((match (car ws) ((sc/WireIn _) t) (_ nil)) (all-wire-in-p (cdr ws)))
-      (t nil)))
-
   ;; True when any `SKBlock` step in `sts`/`sws` reads a `WireOut` (requires per-frame push).
   (def- any-blk-wire-out-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
     (if (null sts) nil
       (let ((bad (match (ir/step-kind (car sts))
-                   ((ir/SKBlock _) (not (all-wire-in-p (car sws))))
+                   ((ir/SKBlock _) (not (es/ro-wires-in-p (car sws))))
                    (_ nil))))
         (or bad (any-blk-wire-out-p (cdr sts) (cdr sws))))))
 
@@ -491,7 +474,7 @@
             (soff (es/slab-off "emit_x64" p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
-           (if (all-wire-in-p (car sws))
+           (if (es/ro-wires-in-p (car sws))
              (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
                     (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                     (b1 (emit-clamp-ctr (enc/x-mov-rm b 0 (enc/RCX) (enc/RBX) coff) per))
@@ -518,7 +501,7 @@
             (soff (es/slab-off "emit_x64" p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
-           (if (all-wire-in-p (car sws))
+           (if (es/ro-wires-in-p (car sws))
              (emit-per-frame-periodic b p ctx (cdr sts) (cdr sws) (fx+ si 1) (fx+ bi 1) ci nb)
              (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
                     (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
@@ -708,10 +691,6 @@
                    (ex/emit-store-slot (enc/x-vmov-rsib b 4 0 (enc/RBX) (enc/R15) 4 base) ctx sl 0))))
         (emit-x64-load-accs b1 p (cdr accs) ctx lp1 (map-put env nm sl)))))
 
-  ;; Convert `(pair ch expr)` tail-outs to `(list (SOut ch expr))`.
-  (def- touts-to-stmts ((ts (list (pair i64 ir/Expr))) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (null ts) (reverse acc) (touts-to-stmts (cdr ts) (cons (ir/SOut (car (car ts)) (cdr (car ts))) acc))))
-
   ;; Emit exact 0-ULP interchanged x86-64 AVX2/FMA segment (`for vg { hoist; for f { acc += delta }; flush }; finalize`). Automatically widens even-trip `TF32x4` loops (e.g. W3 `synth64`) to 8-wide 256-bit YMM (`VEX.L=1`).
   (def- emit-x64-sfi-seg ((b enc/X64Buf) (p sc/Program) (hoist (list ir/Stmt)) (plan opt/SForInterPlan)
                           (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
@@ -738,7 +717,7 @@
            (fr-pk (car (ra/stmts-peak-regs fr-b)))
            (hcap0 (fx- vcap (fx+ vg-live (if (fx> fr-pk 5) 5 fr-pk))))
            (hcap (cond ((fx<= hcap0 0) 0) ((fx> hcap0 4) 4) (t hcap0)))
-           (hr (ex/emit-hoist-stmts-cap b ctx0 lp hoist (append vg-h (append fr-b (touts-to-stmts (opt/sfi-tail-outs plan) nil))) hcap))
+           (hr (ex/emit-hoist-stmts-cap b ctx0 lp hoist (append vg-h (append fr-b (es/touts-to-stmts (opt/sfi-tail-outs plan) nil))) hcap))
            (b1 (car hr))
            (lp1 (car (cdr hr)))
            (henv (cdr (cdr hr)))
@@ -807,7 +786,7 @@
            (b23 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b22 l-t) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                          7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-td))
            (la (emit-x64-load-accs b23 p (opt/sfi-accs plan) ctx-fin lp-fin henv))
-           (rt (ex/emit-step-body (car la) ctx-fin (car (cdr la)) (cdr (cdr la)) (touts-to-stmts (opt/sfi-tail-outs plan) nil)))
+           (rt (ex/emit-step-body (car la) ctx-fin (car (cdr la)) (cdr (cdr la)) (es/touts-to-stmts (opt/sfi-tail-outs plan) nil)))
            (b25 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri (car rt) 0 0 (enc/R15) 1) l-t) l-td)))
       (cons b25 (ex/lp-reset-to lp (cdr rt)))))
 
@@ -1072,10 +1051,6 @@
 
   ;; ---- Module Assembly Across All 18 Exported C ABI Symbols ----
 
-  ;; Join string list into `!strbuf`.
-  (def- join-strs ((xs (list str)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
-
   ;; Pad string to 16-byte boundary with `0x90` NOP bytes so every function starts 16-byte aligned.
   (def- nop-pad ((n i64) (sb !strbuf)) -> str
     (if (fx<= n 0) (strbuf-to-str sb) (nop-pad (fx- n 1) (strbuf-push-byte! sb 144))))
@@ -1085,7 +1060,7 @@
                   (tchunks (list str)) (syms (list oe/ObjSym)) (rels (list oe/ObjReloc)))
       -> (pair str (pair (list oe/ObjSym) (list oe/ObjReloc)))
     (if (null fns)
-      (cons (join-strs (reverse tchunks) (strbuf-new off)) (cons (reverse syms) (reverse rels)))
+      (cons (strbuf-to-str (ih/append-chunks! (strbuf-new off) (reverse tchunks))) (cons (reverse syms) (reverse rels)))
       (let* ((fn-p (car fns))
              (sym-nm (cat nm (car fn-p)))
              (fin (enc/buf-finish (cdr fn-p) off))

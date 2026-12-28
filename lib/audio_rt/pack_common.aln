@@ -1,14 +1,16 @@
 ;;; audio_rt.pack_common -- Shared internal `.rodata` / `__TEXT,__const` little-endian packing helpers
 ;;; for `audio_rt.x64_enc` and `audio_rt.a64_buf`. Pure (`--caps none --strict-types`).
-;;; Minimal leaf closure (`ir`, `layout`, `eval`, `sched` only; zero `opt_licm` dependency).
+;;; Minimal leaf closure (`ir`, `layout`, `eval`, `sched`, `obj_common` only; zero `opt_licm` dependency).
 (module audio_rt.pack_common
   (export
-    u64-halves ro-pack-vals ro-pack-u32s ro-pack-f32s ro-pack-param-meta-bytes)
+    u64-halves ro-pack-vals ro-pack-u32s ro-pack-f32s ro-pack-param-meta-bytes
+    RoTable const-init-tables bank-l2p-tables startup-tables)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
+  (import audio_rt.obj_common :as oc)
 
   ;; Split the low 64 bits of an exact integer into a `(lo32 . hi32)` fixnum pair.
   (def u64-halves ((u int)) -> (pair i64 i64)
@@ -66,4 +68,58 @@
 
   ;; Pack O(1) `.rodata` parameter metadata table (`Lparam_meta`, 32 bytes per param).
   (def ro-pack-param-meta-bytes ((tag str) (p sc/Program) (ps (list sc/ParamSpec))) -> str
-    (strbuf-to-str (push-param-meta! tag p ps (strbuf-new (fx* (len ps) 32))))))
+    (strbuf-to-str (push-param-meta! tag p ps (strbuf-new (fx* (len ps) 32)))))
+
+  ;; ---- Backend-neutral `.rodata` tables; each backend adds them to its own pool in order ----
+
+  ;; One table: `(symbol . (alignment . bytes))`.
+  (type RoTable (pair str (pair i64 str)))
+
+  ;; `KConst` tables as `Lconst_<region>`, zero-padded to the full region size.
+  (def const-init-tables ((p sc/Program) (cs (list sc/ConstInit)) (acc (list RoTable))) -> (list RoTable)
+    (if (null cs) (reverse acc)
+      (let ((rn (sc/constinit-region (car cs))))
+        (const-init-tables p (cdr cs)
+          (if-some (r (ir/kernel-find-region (sc/program-kernel p) rn))
+            (let* ((n (ir/region-bytes r))
+                   (bs (ro-pack-vals (ir/region-elem r) (sc/constinit-values (car cs))))
+                   (full (if (fx>= (len bs) n) bs
+                           (strbuf-to-str (oc/pad-to! (strbuf-push-str! (strbuf-new n) bs) n)))))
+              (cons (cons (cat "Lconst_" rn) (cons (ir/region-align r) full)) acc))
+            acc)))))
+
+  ;; `log_to_phys` maps as `Lbank_l2p_<id>`.
+  (def bank-l2p-tables ((bs (list sc/BankSpec)) (acc (list RoTable))) -> (list RoTable)
+    (if (null bs) (reverse acc)
+      (let* ((bk (car bs)) (data (ro-pack-u32s (sc/bankspec-log-to-phys bk))))
+        (bank-l2p-tables (cdr bs) (cons (cons (cat "Lbank_l2p_" (str (sc/bankspec-id bk))) (cons 16 data)) acc)))))
+
+  ;; Add the `f32` defaults `vs` of table or bank `id` to `acc`, unless empty.
+  (def- add-defaults ((pfx str) (id i64) (vs (list f64)) (acc (list RoTable))) -> (list RoTable)
+    (if (null vs) acc (cons (cons (cat pfx (str id)) (cons 16 (ro-pack-f32s vs))) acc)))
+
+  ;; Non-empty `TableSpec` defaults as `Ltbl_def_<id>`, most recent first.
+  (def- tbl-default-tables ((ts (list sc/TableSpec)) (acc (list RoTable))) -> (list RoTable)
+    (if (null ts) acc
+      (let ((tb (car ts)))
+        (tbl-default-tables (cdr ts) (add-defaults "Ltbl_def_" (sc/tablespec-id tb) (sc/tablespec-defaults tb) acc)))))
+
+  ;; Non-empty `BankSpec` defaults as `Lbk_def_<id>`, most recent first.
+  (def- bank-default-tables ((bs (list sc/BankSpec)) (acc (list RoTable))) -> (list RoTable)
+    (if (null bs) acc
+      (let ((bk (car bs)))
+        (bank-default-tables (cdr bs) (add-defaults "Lbk_def_" (sc/bankspec-id bk) (sc/bankspec-defaults bk) acc)))))
+
+  ;; Non-empty `ResetInit` images as `Lreset_<region>`, most recent first.
+  (def- reset-tables ((p sc/Program) (rs (list sc/ResetInit)) (acc (list RoTable))) -> (list RoTable)
+    (if (null rs) acc
+      (let* ((ri (car rs)) (rn (sc/resetinit-region ri)) (vs (sc/resetinit-values ri))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (reset-tables p (cdr rs)
+          (if (or (null r) (null vs)) acc
+            (cons (cons (cat "Lreset_" rn) (cons 16 (ro-pack-vals (ir/region-elem r) vs))) acc))))))
+
+  ;; Startup images of `p` in emission order: resets, table defaults, bank defaults.
+  (def startup-tables ((p sc/Program)) -> (list RoTable)
+    (reverse (bank-default-tables (sc/program-banks p)
+               (tbl-default-tables (sc/program-tables p) (reset-tables p (sc/program-resets p) nil))))))

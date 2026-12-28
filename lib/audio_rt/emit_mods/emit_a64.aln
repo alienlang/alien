@@ -11,9 +11,9 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.emit_common :as ec)
   (import audio_rt.emit_shared :as es)
-  (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.a64_enc :as enc)
@@ -351,9 +351,6 @@
                        (let ((b4 (buf/b-add-off b5 16 19 (fx+ io-off (fx* (fx* c maxf) 4)) 16)))
                          (buf/buf-emit b4 (enc/enc-str-fp-reg 4 0 16 17))))))
             (emit-out-writes b6 p (cdr ows) (fx+ c 1) ctx do-all io-ptrs nn-outs))))))
-
-  ;; True when any crossfading step references a delay line (if none do, safe to promote cursors into GPRs).
-  (def- a64-promo-delays-p ((p sc/Program) (sts (list ir/Step)) (si i64)) -> bool (ec/promo-delays-ok-p p sts si))
 
   ;; Return mask bit width `k` (`1..30`) when `mask == (1 << k) - 1`, else `-1`.
   (def- a64-mask-bits ((v i64) (k i64)) -> i64
@@ -774,11 +771,6 @@
                                     (fx+ loc-base (fx* (ra/locslot-idx sl) 16)) 16))))
         (emit-a64-load-accs b3 p (cdr accs) loc-base lp1 (map-put env nm sl)))))
 
-  ;; Convert `(pair ch expr)` tail-outs to `(list (SOut ch expr))`.
-  (def- touts-to-stmts ((ts (list (pair i64 ir/Expr))) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (null ts) (reverse acc)
-      (touts-to-stmts (cdr ts) (cons (ir/SOut (car (car ts)) (cdr (car ts))) acc))))
-
   ;; Emit exact 0-ULP interchanged AArch64 NEON segment body for `p` (`for vg { hoist; for f { acc += delta }; flush }; finalize`).
   (def- emit-a64-sfi-seg ((b buf/A64Buf) (p sc/Program) (hoist (list ir/Stmt)) (plan opt/SForInterPlan)
                           (eval-base i64) (loc-base i64) (out-base i64)
@@ -790,7 +782,7 @@
            ;; 1. Segment-level hoist (recycles dead intermediates like `gv`/`kv`!)
            (hr (ex/emit-hoist-stmts-for b ctx0 lp hoist (append (opt/sfi-vg-hoist plan)
                                                                 (append (opt/sfi-fr-body plan)
-                                                                        (touts-to-stmts (opt/sfi-tail-outs plan) nil)))))
+                                                                        (es/touts-to-stmts (opt/sfi-tail-outs plan) nil)))))
            (b1 (car hr)) (lp1 (car (cdr hr))) (henv (cdr (cdr hr)))
            ;; `w28 = seg_end = w23 + w24`
            (b2 (buf/buf-emit b1 (enc/enc-add-reg 0 28 23 24)))
@@ -833,7 +825,7 @@
            (ltd-p (buf/buf-new-lbl b22)) (l-td (car ltd-p)) (b23 (cdr ltd-p))
            (b24 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b23 l-t) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-td))
            (la (emit-a64-load-accs b24 p (opt/sfi-accs plan) loc-base lp-fin henv))
-           (rt (ex/emit-step-body (car la) ctx0 (car (cdr la)) (cdr (cdr la)) (touts-to-stmts (opt/sfi-tail-outs plan) nil)))
+           (rt (ex/emit-step-body (car la) ctx0 (car (cdr la)) (cdr (cdr la)) (es/touts-to-stmts (opt/sfi-tail-outs plan) nil)))
            (b25 (emit-out-writes (car rt) p (sc/program-out-wires p) 0 ctx-io (map) (map) (es/program-nonnan-outs p)))
            (b26 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b25 (enc/enc-add-imm 0 25 25 1 0)) l-t) l-td)))
       (cons b26 (ex/lp-reset-to lp (cdr rt)))))
@@ -1378,7 +1370,7 @@
            (b28c (car psc)) (lp-hb (car (cdr psc))) (seg-sc (cdr (cdr psc)))
            ;; Promote up to `free_gregs - max(2, pk_g)` delay cursors into GPRs (`x9..x14`) across the segment frame loop!
            (g-res (if (fx> pk-g 2) pk-g 2))
-           (d-cap (if (a64-promo-delays-p p sts 0)
+           (d-cap (if (ec/promo-delays-ok-p p sts 0)
                     (let ((fg (ra/lp-free-gregs lp-hb))) (if (fx> fg g-res) (fx- fg g-res) 0))
                     0))
            (cap-map (if (null (sc/program-delays p)) (map)
@@ -1528,7 +1520,7 @@
                   (tchunks (list str)) (syms (list oe/ObjSym)) (rels (list oe/ObjReloc)))
       -> (pair str (pair (list oe/ObjSym) (list oe/ObjReloc)))
     (if (null fns)
-      (cons (join-strs (reverse tchunks) (strbuf-new off)) (cons (reverse syms) (reverse rels)))
+      (cons (strbuf-to-str (ih/append-chunks! (strbuf-new off) (reverse tchunks))) (cons (reverse syms) (reverse rels)))
       (let* ((fn-p (car fns))
              (sym-nm (cat nm (car fn-p)))
              (fin (buf/buf-finish (cdr fn-p) off))
@@ -1538,10 +1530,6 @@
              (sym (oe/make-objsym sym-nm (oe/SEC-TEXT) off clen t)))
         (link-fns nm (cdr fns) (fx+ off clen) (cons code tchunks) (cons sym syms)
                   (append (reverse frels) rels)))))
-
-  ;; Join string list into `!strbuf`.
-  (def- join-strs ((xs (list str)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
 
   ;; Validate `p` (must be `fused` profile for direct AArch64 NEON) and assemble all 18 C ABI functions + `.rodata`.
   (def emit-a64-parts ((p sc/Program)) -> (res/Result A64Parts str)

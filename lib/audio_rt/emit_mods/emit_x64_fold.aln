@@ -34,15 +34,7 @@
                 (map) ixc)))
 
   ;; Drop all `ixc` entries mentioning `tag` via unordered `map-fold` (`O(|ixc|)`, zero sort).
-  (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64)
-    (if (fx= (len ixc) 0) ixc
-      (map-fold (lambda ((acc (map str i64)) (k str) (r i64)) -> (map str i64)
-                  (if (fx>= (string-find k tag 0) 0) acc (map-put acc k r)))
-                (map) ixc)))
-
-  ;; True when `ty` lives in an XMM/YMM register (so its destination never clobbers `RDI`).
-  (def- fp-vreg-ty-p ((ty ir/Ty)) -> bool
-    (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+  (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64) (ec/prune-ixc-tag ixc tag))
 
   ;; True when `ty` is a float vector type whose lane ops (`XSplat`/`XExtract`/`XInsert`/`XHadd`) stay in XMM/YMM.
   (def- fp-vec-ty-p ((ty ir/Ty)) -> bool
@@ -51,35 +43,31 @@
   ;; True when evaluating `e` is guaranteed never to write `RDI` (pure FP/vector ops with zero `XLoad`/`IExpr`/int/scalar-mask ops).
   (def expr-rdi-clean-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool
     (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XIn _)) t)
       ((ir/XVar nm)
-       (if-some (sl (map-get env nm)) (fp-vreg-ty-p (ra/LocSlot-ty sl)) nil))
-      ((ir/XIn _) t)
-      ((ir/XFBin _ ty a b) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env b)))
-      ((ir/XFUn _ ty a) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env a)))
+       (if-some (sl (map-get env nm)) (ir/ty-vreg-p (ra/LocSlot-ty sl)) nil))
+      ((ir/XFBin _ ty a b) (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env b)))
+      ((ir/XFUn _ ty a) (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env a)))
       ((ir/XFma ty a b c)
-       (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env b) (expr-rdi-clean-p env c)))
+       (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env b) (expr-rdi-clean-p env c)))
       ((ir/XFCmp _ ty a b) (and (fp-vec-ty-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env b)))
       ((ir/XSelect ty m a b)
        (and (fp-vec-ty-p ty) (expr-rdi-clean-p env m) (expr-rdi-clean-p env a) (expr-rdi-clean-p env b)))
-      ((ir/XGuard ty a r) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env r)))
-      ((ir/XSplat ty a) (and (fp-vec-ty-p ty) (expr-rdi-clean-p env a)))
-      ((ir/XExtract ty _ a) (and (fp-vec-ty-p ty) (expr-rdi-clean-p env a)))
+      ((ir/XGuard ty a r) (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env r)))
+      ((or (ir/XSplat ty a) (ir/XExtract ty _ a) (ir/XHadd ty a)) (and (fp-vec-ty-p ty) (expr-rdi-clean-p env a)))
       ((ir/XInsert ty _ a v) (and (fp-vec-ty-p ty) (expr-rdi-clean-p env a) (expr-rdi-clean-p env v)))
-      ((ir/XHadd ty a) (and (fp-vec-ty-p ty) (expr-rdi-clean-p env a)))
       (_ nil)))
 
   ;; Extract `(ty . (rn . ix))` when `e` is a single FP/vector `XLoad` wrapped only in `RDI`-clean FP ops, else `nil`.
   (def- expr-single-fp-load ((env (map str ra/LocSlot)) (e ir/Expr)) -> (? (pair ir/Ty (pair str ir/IExpr)))
     (match e
-      ((ir/XLoad ty rn ix) (if (fp-vreg-ty-p ty) (cons ty (cons rn ix)) nil))
-      ((ir/XFUn _ ty a) (if (fp-vreg-ty-p ty) (expr-single-fp-load env a) nil))
+      ((ir/XLoad ty rn ix) (if (ir/ty-vreg-p ty) (cons ty (cons rn ix)) nil))
+      ((ir/XFUn _ ty a) (if (ir/ty-vreg-p ty) (expr-single-fp-load env a) nil))
       ((ir/XGuard ty a r)
-       (if (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env r)) (expr-single-fp-load env a) nil))
+       (if (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env r)) (expr-single-fp-load env a) nil))
       ((ir/XFBin _ ty a b)
        (cond
-         ((not (fp-vreg-ty-p ty)) nil)
+         ((not (ir/ty-vreg-p ty)) nil)
          ((expr-rdi-clean-p env b) (expr-single-fp-load env a))
          ((expr-rdi-clean-p env a) (expr-single-fp-load env b))
          (t nil)))
@@ -131,7 +119,7 @@
     (match st
       ((ir/SLet _ ty e)
        (cond
-         ((not (fp-vreg-ty-p ty)) (drop-rdi-ixc ixc))
+         ((not (ir/ty-vreg-p ty)) (drop-rdi-ixc ixc))
          ((expr-rdi-clean-p env e) ixc)
          (t (if-some (ld (expr-single-fp-load env e))
               (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
@@ -139,14 +127,14 @@
       ((ir/SSet nm e)
        (if-some (sl (map-get env nm))
          (cond
-           ((not (fp-vreg-ty-p (ra/LocSlot-ty sl))) (drop-rdi-ixc ixc))
+           ((not (ir/ty-vreg-p (ra/LocSlot-ty sl))) (drop-rdi-ixc ixc))
            ((expr-rdi-clean-p env e) ixc)
            (t (if-some (ld (expr-single-fp-load env e))
                 (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
                 (drop-rdi-ixc ixc))))
          (drop-rdi-ixc ixc)))
       ((ir/SStore ty rn ix v)
-       (if (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env v))
+       (if (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env v))
          (update-rdi-for-mem p remap env u32 ib ixc ymm-p ty rn ix)
          (drop-rdi-ixc ixc)))
       (_ (drop-rdi-ixc ixc))))
@@ -418,7 +406,7 @@
   ;; Load `LocSlot` `sl` into register `dst` (register, stack spill `idx >= 0`, or remat slab `idx < 0`).
   (def load-slot-raw ((b enc/X64Buf) (sl ra/LocSlot) (dst i64) (loc-base i64) (stride i64) (wide bool)) -> enc/X64Buf
     (let ((ty (ra/LocSlot-ty sl)) (idx (ra/LocSlot-idx sl))
-          (vreg-p (or (ir/ty-float-p (ra/LocSlot-ty sl)) (ir/ty-vector-p (ra/LocSlot-ty sl)))))
+          (vreg-p (ir/ty-vreg-p (ra/LocSlot-ty sl))))
       (cond
         ((ra/LocSlot-is-reg sl)
          (cond
@@ -442,7 +430,7 @@
   ;; Store register `src` into `LocSlot` `sl` (fail-closed on read-only remat slab slots `idx < 0`).
   (def store-slot-raw ((b enc/X64Buf) (sl ra/LocSlot) (src i64) (loc-base i64) (stride i64) (wide bool)) -> enc/X64Buf
     (let ((ty (ra/LocSlot-ty sl)) (idx (ra/LocSlot-idx sl))
-          (vreg-p (or (ir/ty-float-p (ra/LocSlot-ty sl)) (ir/ty-vector-p (ra/LocSlot-ty sl)))))
+          (vreg-p (ir/ty-vreg-p (ra/LocSlot-ty sl))))
       (cond
         ((ra/LocSlot-is-reg sl)
          (cond
@@ -763,13 +751,10 @@
            ((ir/XFBin _ _ u v)
             (or (and (fx>= (funcall dreg u) 0) (ops/simple-leaf-p env v))
                 (and (fx>= (funcall dreg v) 0) (ops/simple-leaf-p env u))))
-           ((ir/XFUn _ _ u) (fx>= (funcall dreg u) 0))
+           ((or (ir/XFUn _ _ u) (ir/XCvt _ _ _ u) (ir/XExtract _ _ u) (ir/XHadd _ u)) (fx>= (funcall dreg u) 0))
            ((ir/XFma _ u v w)
             (and (fx>= (funcall dreg u) 0) (fx>= (funcall dreg v) 0) (fx>= (funcall dreg w) 0)))
            ((ir/XGuard _ u v) (and (fx>= (funcall dreg u) 0) (fx>= (funcall dreg v) 0)))
-           ((ir/XCvt _ _ _ u) (fx>= (funcall dreg u) 0))
-           ((ir/XExtract _ _ u) (fx>= (funcall dreg u) 0))
-           ((ir/XHadd _ u) (fx>= (funcall dreg u) 0))
            ((ir/XIBin _ _ u v)
             (or (and (fx>= (funcall dreg u) 0) (fx>= (funcall dreg v) 0))
                 (and (fx>= (funcall dreg u) 0) (match v ((ir/XInt _ _) t) (_ nil)))))

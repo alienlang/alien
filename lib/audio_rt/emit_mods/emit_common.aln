@@ -11,7 +11,7 @@
     expr-facts-mask expr-non-nan-p expr-in-s14-p expr-in-i32-range-p expr-finite-p
     expr-safe-in-p expr-safe32-noop-p nn-update-var stmts-collect-nn step-outs-non-nan expr-has-div-p
     unwrap-elided-expr direct-leaf-p copy-prop-xvar-stmts
-    reserved-ib-name-p promo-delays-ok-p prune-ixc-map build-reg-cap-map const-two-p remove-str)
+    reserved-ib-name-p promo-delays-ok-p prune-ixc-tag f32-finite-p prune-ixc-map build-reg-cap-map const-two-p remove-str)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
@@ -83,8 +83,7 @@
   ;; True when `e` is `XGuard TF32/TF32x4 inner 0.0` (eligible for fused `safe-f32` under `FFlush`).
   (def zero-guard-f32-p ((e ir/Expr)) -> (? ir/Expr)
     (match e
-      ((ir/XGuard (ir/TF32) x (ir/XF32 bits)) (if (fx= (fxand bits 4294967295) 0) x nil))
-      ((ir/XGuard (ir/TF32x4) x (ir/XSplat (ir/TF32x4) (ir/XF32 bits)))
+      ((or (ir/XGuard (ir/TF32) x (ir/XF32 bits)) (ir/XGuard (ir/TF32x4) x (ir/XSplat (ir/TF32x4) (ir/XF32 bits))))
        (if (fx= (fxand bits 4294967295) 0) x nil))
       (_ nil)))
 
@@ -105,36 +104,13 @@
   (def- scan-xf-expr ((e ir/Expr) (si i64) (acts (map str bool)) (hits (map str i64))) -> (map str i64)
     (match e
       ((ir/XLoad _ rn _) (mark-bank-hit acts rn si hits))
-      ((ir/XFBin _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
-      ((ir/XFUn _ _ a) (scan-xf-expr a si acts hits))
-      ((ir/XFma _ a b c) (scan-xf-expr c si acts (scan-xf-expr b si acts (scan-xf-expr a si acts hits))))
-      ((ir/XFCmp _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
-      ((ir/XIBin _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
-      ((ir/XIUn _ _ a) (scan-xf-expr a si acts hits))
-      ((ir/XICmp _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
-      ((ir/XSelect _ m a b) (scan-xf-expr b si acts (scan-xf-expr a si acts (scan-xf-expr m si acts hits))))
-      ((ir/XGuard _ a r) (scan-xf-expr r si acts (scan-xf-expr a si acts hits)))
-      ((ir/XCvt _ _ _ a) (scan-xf-expr a si acts hits))
-      ((ir/XSplat _ a) (scan-xf-expr a si acts hits))
-      ((ir/XExtract _ _ a) (scan-xf-expr a si acts hits))
-      ((ir/XInsert _ _ a v) (scan-xf-expr v si acts (scan-xf-expr a si acts hits)))
-      ((ir/XHadd _ a) (scan-xf-expr a si acts hits))
-      ((ir/XDelayRead _ d) (scan-xf-expr d si acts hits))
-      (_ hits)))
+      (_ (ir/fold-sub (x hits) e (scan-xf-expr x si acts hits)))))
 
   ;; Scan statements `ss` recording fading bank `XLoad` hits at step `si`.
   (def- scan-xf-stmts ((ss (list ir/Stmt)) (si i64) (acts (map str bool)) (hits (map str i64))) -> (map str i64)
     (if (null ss) hits
       (scan-xf-stmts (cdr ss) si acts
-        (match (car ss)
-          ((ir/SLet _ _ e) (scan-xf-expr e si acts hits))
-          ((ir/SSet _ e) (scan-xf-expr e si acts hits))
-          ((ir/SStore _ _ _ v) (scan-xf-expr v si acts hits))
-          ((ir/SIf c th el) (scan-xf-stmts el si acts (scan-xf-stmts th si acts (scan-xf-expr c si acts hits))))
-          ((ir/SFor _ _ body) (scan-xf-stmts body si acts hits))
-          ((ir/SLoopExit _ _ test body) (scan-xf-stmts body si acts (scan-xf-expr test si acts hits)))
-          ((ir/SOut _ e) (scan-xf-expr e si acts hits))
-          ((ir/SDelayWrite _ v) (scan-xf-expr v si acts hits))))))
+        (ir/fold-stmt (car ss) hits e (scan-xf-expr e si acts hits) b (scan-xf-stmts b si acts hits)))))
 
   ;; Walk all steps `sts` once in O(|IR|) recording fading bank references.
   (def- scan-xf-steps ((sts (list ir/Step)) (si i64) (acts (map str bool)) (hits (map str i64))) -> (map str i64)
@@ -216,6 +192,13 @@
                   (if (ixkey-mentions-map-p k wm 0) acc (map-put acc k v)))
                 (map) ixc)))
 
+  ;; Drop all `ixc` entries mentioning `tag` via unordered `map-fold` (`O(|ixc|)`, zero sort).
+  (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64)
+    (if (fx= (len ixc) 0) ixc
+      (map-fold (lambda ((acc (map str i64)) (k str) (r i64)) -> (map str i64)
+                  (if (fx>= (string-find k tag 0) 0) acc (map-put acc k r)))
+                (map) ixc)))
+
   ;; Index kernel region capacities into an O(1) `region-name -> count` map once per segment.
   (def build-reg-cap-map ((rs (list ir/Region)) (acc (map str i64))) -> (map str i64)
     (if (null rs) acc
@@ -236,21 +219,20 @@
       (remove-str (cdr xs) nm (if (equal (car xs) nm) acc (cons (car xs) acc)))))
 
   ;; True when 32-bit float bit pattern `bits` is finite (exponent != 0xFF).
-  (def- f32-bits-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
+  (def f32-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
 
   ;; True when every `ev/Val` in `vs` is a finite f32 value.
   (def- vals-f32-finite-p ((vs (list ev/Val))) -> bool
     (cond
       ((null vs) t)
       (t (match (car vs)
-           ((ev/VF x) (and (f32-bits-finite-p (fe/f32-bits x)) (vals-f32-finite-p (cdr vs))))
+           ((ev/VF x) (and (f32-finite-p (fe/f32-bits x)) (vals-f32-finite-p (cdr vs))))
            (_ nil)))))
 
   ;; True when `e` is a finite f32/f32x4 constant literal (`XF32` or splat of `XF32`).
   (def- f32-const-finite-p ((e ir/Expr)) -> bool
     (match e
-      ((ir/XF32 bits) (f32-bits-finite-p bits))
-      ((ir/XSplat _ (ir/XF32 bits)) (f32-bits-finite-p bits))
+      ((or (ir/XF32 bits) (ir/XSplat _ (ir/XF32 bits))) (f32-finite-p bits))
       (_ nil)))
 
   ;; True when `e` is `denan(x, fb)` with finite `fb` (`XSelect (XFCmp FEq x x) x fb`).
@@ -264,7 +246,7 @@
   ;; Single-pass O(|e|) bitmask summary of `TF32`/`TF32x4` finiteness: bit 0 = finite, bit 1 = clamp-lo-ok (`FPmax(denan|fin, lo)`).
   (def- expr-syn-info ((fv (map str bool)) (e ir/Expr)) -> i64
     (match e
-      ((ir/XF32 bits) (if (f32-bits-finite-p bits) 1 0))
+      ((ir/XF32 bits) (if (f32-finite-p bits) 1 0))
       ((ir/XSplat ty a) (if (and (equal ty (ir/TF32x4)) (fx= (fxand (expr-syn-info fv a) 1) 1)) 1 0))
       ((ir/XVar nm) (if (or (map-get fv nm) nil) 1 0))
       ((ir/XGuard ty _ r)
@@ -320,10 +302,7 @@
          (let* ((p1 (scan-fin-writes th mut fv bad-r bad-d))
                 (p2 (scan-fin-writes el mut fv (car p1) (cdr p1))))
            (scan-fin-writes (cdr ss) mut fv (car p2) (cdr p2))))
-        ((ir/SFor _ _ body)
-         (let ((p1 (scan-fin-writes body mut fv bad-r bad-d)))
-           (scan-fin-writes (cdr ss) mut fv (car p1) (cdr p1))))
-        ((ir/SLoopExit _ _ _ body)
+        ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body))
          (let ((p1 (scan-fin-writes body mut fv bad-r bad-d)))
            (scan-fin-writes (cdr ss) mut fv (car p1) (cdr p1))))
         (_ (scan-fin-writes (cdr ss) mut fv bad-r bad-d)))))
@@ -462,9 +441,6 @@
                   (if ok (map-put acc (cat "__safe_in_" (str pt)) t) acc))
                 nn pm)))
 
-  ;; True when IEEE-754 f32 bit pattern `bits` is finite (not Inf/NaN).
-  (def- f32-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
-
   ;; True when IEEE-754 f64 value `v` is finite (not Inf/NaN).
   (def- f64-finite-p ((v f64)) -> bool (and (f64= v v) (f64= (f64- v v) 0.0)))
 
@@ -552,8 +528,7 @@
   (def- iexpr-split ((i ir/IExpr)) -> (pair ir/Expr (list ir/Expr))
     (let ((d (ir/IConst 0)))
       (match i
-        ((ir/IConst _) (cons (ir/XIdx i) nil))
-        ((ir/IVar _) (cons (ir/XIdx i) nil))
+        ((or (ir/IConst _) (ir/IVar _)) (cons (ir/XIdx i) nil))
         ((ir/IAdd x y) (cons (ir/XIdx (ir/IAdd d d)) (list (ir/XIdx x) (ir/XIdx y))))
         ((ir/IMulc k x) (cons (ir/XIdx (ir/IMulc k d)) (list (ir/XIdx x))))
         ((ir/IMask k x) (cons (ir/XIdx (ir/IMask k d)) (list (ir/XIdx x))))
@@ -565,8 +540,7 @@
       (match e
         ((ir/XF32 u) (cons (ir/XF32 (fxand u 4294967295)) nil))
         ((ir/XF64 v) (cons (ir/XF64 0.0) (list (ir/XInt (ir/TI64) (f64->bits v)))))
-        ((ir/XInt _ _) (cons e nil))
-        ((ir/XVar _) (cons e nil))
+        ((or (ir/XInt _ _) (ir/XVar _) (ir/XIn _)) (cons e nil))
         ((ir/XLoad ty rn i) (cons (ir/XLoad ty rn z) (list (ir/XIdx i))))
         ((ir/XIdx i) (iexpr-split i))
         ((ir/XFBin op ty x y) (cons (ir/XFBin op ty d d) (list x y)))
@@ -583,7 +557,6 @@
         ((ir/XExtract ty l x) (cons (ir/XExtract ty l d) (list x)))
         ((ir/XInsert ty l x v) (cons (ir/XInsert ty l d d) (list x v)))
         ((ir/XHadd ty x) (cons (ir/XHadd ty d) (list x)))
-        ((ir/XIn _) (cons e nil))
         ((ir/XDelayRead ln x) (cons (ir/XDelayRead ln d) (list x)))
         ((ir/XBlockIn p j) (cons (ir/XBlockIn p z) (list (ir/XIdx j)))))))
 
@@ -1052,10 +1025,7 @@
       -> (pair (map str bool) (map i64 bool))
     (if (null ss) (cons nn outs)
       (match (car ss)
-        ((ir/SLet nm _ e)
-         (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
-        ((ir/SSet nm e)
-         (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
+        ((or (ir/SLet nm _ e) (ir/SSet nm e)) (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
         ((ir/SOut pt e)
          (let* ((prev (map-get outs pt))
                 (ok (and (expr-non-nan-p nn e) (if (null prev) t prev))))
@@ -1064,10 +1034,7 @@
          (let* ((rt (scan-non-nan-stmts th nn outs))
                 (re (scan-non-nan-stmts el nn (cdr rt))))
            (scan-non-nan-stmts (cdr ss) (map) (cdr re))))
-        ((ir/SFor _ _ body)
-         (let ((rb (scan-non-nan-stmts body (map) outs)))
-           (scan-non-nan-stmts (cdr ss) (map) (cdr rb))))
-        ((ir/SLoopExit _ _ _ body)
+        ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body))
          (let ((rb (scan-non-nan-stmts body (map) outs)))
            (scan-non-nan-stmts (cdr ss) (map) (cdr rb))))
         (_ (scan-non-nan-stmts (cdr ss) nn outs)))))
@@ -1085,9 +1052,8 @@
     (if (fx<= rem 0) rem
       (let ((r1 (fx- rem 1)))
         (match e
-          ((ir/XFBin (ir/FDiv) _ _ _) -1)
-          ((ir/XFUn (ir/FSqrt) _ _) -1)
-          ((ir/XFBin _ _ a b)
+          ((or (ir/XFBin (ir/FDiv) _ _ _) (ir/XFUn (ir/FSqrt) _ _)) -1)
+          ((or (ir/XFBin _ _ a b) (ir/XSelect _ _ a b))
            (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b b r2))))
           ((ir/XFUn _ _ a) (expr-has-div-b a r1))
           ((ir/XFma _ a b c)
@@ -1096,8 +1062,6 @@
                (let ((r3 (expr-has-div-b b r2))) (if (fx< r3 0) -1 (expr-has-div-b c r3))))))
           ((ir/XGuard _ a r)
            (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b r r2))))
-          ((ir/XSelect _ _ a b)
-           (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b b r2))))
           (_ r1)))))
 
   ;; True when `e` contains an expensive `FDiv` or `FSqrt` within a strict 16-total-node visit budget (strictly O(1)).
@@ -1106,12 +1070,8 @@
   ;; True when `e` is a direct zero-copy register/constant leaf (keeps elided-guard unwrapping strictly O(1)).
   (def direct-leaf-p ((e ir/Expr)) -> bool
     (match e
-      ((ir/XVar _) t)
-      ((ir/XIn _) t)
-      ((ir/XIdx (ir/IVar _)) t)
-      ((ir/XF32 _) t)
-      ((ir/XSplat _ (ir/XF32 _)) t)
-      ((ir/XExtract _ 0 (ir/XVar _)) t)
+      ((or (ir/XVar _) (ir/XIn _) (ir/XIdx (ir/IVar _)) (ir/XF32 _) (ir/XSplat _ (ir/XF32 _))
+           (ir/XExtract _ 0 (ir/XVar _))) t)
       (_ nil)))
 
   ;; Unwrap one statically elided `XGuard`/`FCanon`/`safe32` wrapper over a direct leaf in strictly O(1) time.
@@ -1127,9 +1087,6 @@
       (_ e)))
 
   ;; ---- Shared O(N log N) Float/Vector Copy Propagation (incl. Pre-First-SSet KState Copies) ----
-
-  ;; True when `ty` lives in an FP/SIMD register.
-  (def- ty-fp-vec-p ((ty ir/Ty)) -> bool (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
 
   ;; Count bindings/mutations per variable across `ss` in one O(|ss|) pass (`SLet` +1, `SSet`/`SFor`/`SLoopExit` +2).
   (def- cp-count-writes ((ss (list ir/Stmt)) (acc (map str i64))) -> (map str i64)
@@ -1148,34 +1105,15 @@
     (match ix
       ((ir/IVar v) (map-put um v idx))
       ((ir/IAdd a b) (cp-ix-uses b idx (cp-ix-uses a idx um)))
-      ((ir/IMulc _ a) (cp-ix-uses a idx um))
-      ((ir/IMask _ a) (cp-ix-uses a idx um))
-      ((ir/IClamp _ _ a) (cp-ix-uses a idx um))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (cp-ix-uses a idx um))
       (_ um)))
 
   ;; Record all variable reads in `e` at top-level index `idx` into `um`.
   (def- cp-expr-uses ((e ir/Expr) (idx i64) (um (map str i64))) -> (map str i64)
     (match e
       ((ir/XVar v) (map-put um v idx))
-      ((ir/XIdx ix) (cp-ix-uses ix idx um))
-      ((ir/XLoad _ _ ix) (cp-ix-uses ix idx um))
-      ((ir/XBlockIn _ ix) (cp-ix-uses ix idx um))
-      ((ir/XDelayRead _ d) (cp-expr-uses d idx um))
-      ((ir/XFBin _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
-      ((ir/XFUn _ _ a) (cp-expr-uses a idx um))
-      ((ir/XFma _ a b c) (cp-expr-uses c idx (cp-expr-uses b idx (cp-expr-uses a idx um))))
-      ((ir/XFCmp _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
-      ((ir/XIBin _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
-      ((ir/XIUn _ _ a) (cp-expr-uses a idx um))
-      ((ir/XICmp _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
-      ((ir/XSelect _ m a b) (cp-expr-uses b idx (cp-expr-uses a idx (cp-expr-uses m idx um))))
-      ((ir/XGuard _ a r) (cp-expr-uses r idx (cp-expr-uses a idx um)))
-      ((ir/XCvt _ _ _ a) (cp-expr-uses a idx um))
-      ((ir/XSplat _ a) (cp-expr-uses a idx um))
-      ((ir/XExtract _ _ a) (cp-expr-uses a idx um))
-      ((ir/XInsert _ _ a v) (cp-expr-uses v idx (cp-expr-uses a idx um)))
-      ((ir/XHadd _ a) (cp-expr-uses a idx um))
-      (_ um)))
+      ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (cp-ix-uses ix idx um))
+      (_ (ir/fold-sub (x um) e (cp-expr-uses x idx um)))))
 
   ;; Record all variable mentions and nested writes inside sub-block `ss` at enclosing top-level index `idx`.
   (def- cp-scan-sub ((ss (list ir/Stmt)) (idx i64) (um (map str i64)) (sp (map str i64)))
@@ -1220,8 +1158,7 @@
         ((ir/SLoopExit vn _ test b)
          (let ((p1 (cp-scan-sub b idx (cp-expr-uses test idx um) (map-put sp vn -1))))
            (cp-scan-top (cdr ss) (fx+ idx 1) (car p1) (cdr p1) lc)))
-        ((ir/SOut _ e) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses e idx um) sp lc))
-        ((ir/SDelayWrite _ v) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses v idx um) sp lc)))))
+        ((or (ir/SOut _ e) (ir/SDelayWrite _ e)) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses e idx um) sp lc)))))
 
   ;; Single-pass O(|ss| log |ss|) copy propagation applying active rename map `ren` (incl. pre-SSet KState reads). Pre-SSet renames require `nm-lu <= w-pos`, so no read after `SSet nm` can ever reference a renamed copy of `nm`.
   (def- cp-walk ((ss (list ir/Stmt)) (wc (map str i64)) (seen (map str bool)) (ren (map str str))
@@ -1237,7 +1174,7 @@
                 (nm-lu (or (map-get um nm) -1))
                 (before-w (and top-p (fx> w-pos idx) (fx<= nm-lu w-pos)
                                (or (fx= sc-lc 0) (and (fx= sc-lc 1) (or (map-get seen src1) nil)))))
-                (ok (and (ty-fp-vec-p ty) (not (equal nm src1))
+                (ok (and (ir/ty-vreg-p ty) (not (equal nm src1))
                          (fx= (or (map-get wc nm) 0) 1)
                          (or (fx= sw 0) (and (fx= sw 1) (or (map-get seen src1) nil)) before-w))))
            (if ok

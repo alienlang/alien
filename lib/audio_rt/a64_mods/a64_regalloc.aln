@@ -76,13 +76,11 @@
 
   ;; Return `lp` with updated NEON pool limit `vlim` (clamped to `20..25`).
   (def lp-with-vlim ((lp LocPool) (vlim i64)) -> LocPool
-    (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (LocPool-used-s lp)
-                  (LocPool-max-s lp) (LocPool-max-v lp) (clamp-vlim vlim) (LocPool-glim lp)))
+    (LocPool-with-vlim lp (clamp-vlim vlim)))
 
   ;; Return `lp` with updated GPR pool limit `glim` (clamped to `6..10`).
   (def lp-with-glim ((lp LocPool) (glim i64)) -> LocPool
-    (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (LocPool-used-s lp)
-                  (LocPool-max-s lp) (LocPool-max-v lp) (LocPool-vlim lp) (clamp-glim glim)))
+    (LocPool-with-glim lp (clamp-glim glim)))
 
   ;; Return `lp` with updated NEON (`vlim`) and GPR (`glim`) pool limits.
   (def lp-with-lims ((lp LocPool) (vlim i64) (glim i64)) -> LocPool
@@ -115,7 +113,7 @@
   (def lp-free-gregs ((lp LocPool)) -> i64 (rc/count-free-bits (LocPool-used-g lp) 0 (LocPool-glim lp) 0))
   ;; Allocate a register up to NEON cap `max-v` (clamped to `0..vlim`), else spill.
   (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
-    (let ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+    (let ((is-fp (ir/ty-vreg-p ty))
           (vl (LocPool-vlim lp))
           (gl (LocPool-glim lp))
           (cap-v
@@ -161,7 +159,7 @@
           (vl (LocPool-vlim lp))
           (gl (LocPool-glim lp)))
       (if (LocSlot-is-reg sl)
-        (if (or (ir/ty-float-p ty) (ir/ty-vector-p ty))
+        (if (ir/ty-vreg-p ty)
           (make-LocPool ug (fxand uv (fxxor -1 (fxshl 1 (vreg-to-bit idx)))) us ms mv vl gl)
           (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (greg-to-bit idx)))) uv us ms mv vl gl))
         (make-LocPool ug uv (_cu/remove-int us idx nil) ms mv vl gl))))
@@ -221,34 +219,12 @@
             (if (fx= (fxand b 4294967295) 0) (scan-s32-expr inner acc) (scan-s32-expr a acc)))
            (_ (scan-s32-expr a acc)))
          (scan-s32-expr a acc)))
-      ((ir/XFBin _ _ a b) (scan-s32-expr b (scan-s32-expr a acc)))
-      ((ir/XFma _ a b c) (scan-s32-expr c (scan-s32-expr b (scan-s32-expr a acc))))
-      ((ir/XFCmp _ _ a b) (scan-s32-expr b (scan-s32-expr a acc)))
-      ((ir/XIBin _ _ a b) (scan-s32-expr b (scan-s32-expr a acc)))
-      ((ir/XIUn _ _ a) (scan-s32-expr a acc))
-      ((ir/XICmp _ _ a b) (scan-s32-expr b (scan-s32-expr a acc)))
-      ((ir/XSelect _ m a b) (scan-s32-expr b (scan-s32-expr a (scan-s32-expr m acc))))
-      ((ir/XGuard _ a r) (scan-s32-expr r (scan-s32-expr a acc)))
-      ((ir/XCvt _ _ _ a) (scan-s32-expr a acc))
-      ((ir/XExtract _ _ a) (scan-s32-expr a acc))
-      ((ir/XInsert _ _ a v) (scan-s32-expr v (scan-s32-expr a acc)))
-      ((ir/XHadd _ a) (scan-s32-expr a acc))
-      ((ir/XDelayRead _ d) (scan-s32-expr d acc))
-      (_ acc)))
+      (_ (ir/fold-sub (x acc) e (scan-s32-expr x acc)))))
 
   ;; Accumulate weighted scalar `TF32` constant frequencies across statement list `ss`.
   (def- scan-s32-stmts ((ss (list ir/Stmt)) (acc (map i64 i64))) -> (map i64 i64)
     (if (null ss) acc
-      (let ((a1 (match (car ss)
-                  ((ir/SLet _ _ e) (scan-s32-expr e acc))
-                  ((ir/SSet _ e) (scan-s32-expr e acc))
-                  ((ir/SStore _ _ _ v) (scan-s32-expr v acc))
-                  ((ir/SIf c th el) (scan-s32-stmts el (scan-s32-stmts th (scan-s32-expr c acc))))
-                  ((ir/SFor _ _ body) (scan-s32-stmts body acc))
-                  ((ir/SLoopExit _ _ test body) (scan-s32-stmts body (scan-s32-expr test acc)))
-                  ((ir/SOut _ e) (scan-s32-expr e acc))
-                  ((ir/SDelayWrite _ v) (scan-s32-expr v acc)))))
-        (scan-s32-stmts (cdr ss) a1))))
+      (scan-s32-stmts (cdr ss) (ir/fold-stmt (car ss) acc e (scan-s32-expr e acc) b (scan-s32-stmts b acc)))))
 
   ;; Collect top `cap` hottest scalar `TF32` constant bit patterns in `ss` (excluding `skip-m`, score `>= min-s`).
   (def collect-s32-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
@@ -307,39 +283,18 @@
       ((ir/XLoad _ rn ix)
        (let ((sh (ix-match-sfor-var ix vn)))
          (if (fx>= sh 0) (smap-inc acc (cat rn ":" (str sh))) acc)))
-      ((ir/XFBin _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
-      ((ir/XFUn _ _ a) (scan-ap-expr a vn acc))
-      ((ir/XFma _ a b c) (scan-ap-expr c vn (scan-ap-expr b vn (scan-ap-expr a vn acc))))
-      ((ir/XFCmp _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
-      ((ir/XIBin _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
-      ((ir/XIUn _ _ a) (scan-ap-expr a vn acc))
-      ((ir/XICmp _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
-      ((ir/XSelect _ m a b) (scan-ap-expr b vn (scan-ap-expr a vn (scan-ap-expr m vn acc))))
-      ((ir/XGuard _ a r) (scan-ap-expr r vn (scan-ap-expr a vn acc)))
-      ((ir/XCvt _ _ _ a) (scan-ap-expr a vn acc))
-      ((ir/XSplat _ a) (scan-ap-expr a vn acc))
-      ((ir/XExtract _ _ a) (scan-ap-expr a vn acc))
-      ((ir/XInsert _ _ a v) (scan-ap-expr v vn (scan-ap-expr a vn acc)))
-      ((ir/XHadd _ a) (scan-ap-expr a vn acc))
-      ((ir/XDelayRead _ d) (scan-ap-expr d vn acc))
-      (_ acc)))
+      (_ (ir/fold-sub (x acc) e (scan-ap-expr x vn acc)))))
 
   ;; Scan statements `ss` for `XLoad`/`SStore` matching `vn` (respecting shadowing of `vn`).
   (def- scan-ap-stmts ((ss (list ir/Stmt)) (vn str) (acc (map str i64))) -> (map str i64)
     (if (null ss) acc
       (let ((a1 (match (car ss)
-                  ((ir/SLet nm _ e) (scan-ap-expr e vn acc))
-                  ((ir/SSet _ e) (scan-ap-expr e vn acc))
                   ((ir/SStore _ rn ix v)
                    (let* ((a0 (scan-ap-expr v vn acc))
                           (sh (ix-match-sfor-var ix vn)))
                      (if (fx>= sh 0) (smap-inc a0 (cat rn ":" (str sh))) a0)))
-                  ((ir/SIf c th el) (scan-ap-stmts el vn (scan-ap-stmts th vn (scan-ap-expr c vn acc))))
-                  ((ir/SFor v2 _ body) (if (equal v2 vn) acc (scan-ap-stmts body vn acc)))
-                  ((ir/SLoopExit v2 _ test body)
-                   (if (equal v2 vn) acc (scan-ap-stmts body vn (scan-ap-expr test vn acc))))
-                  ((ir/SOut _ e) (scan-ap-expr e vn acc))
-                  ((ir/SDelayWrite _ v) (scan-ap-expr v vn acc)))))
+                  ((or (ir/SFor v2 _ _) (ir/SLoopExit v2 _ _ _)) :when (equal v2 vn) acc)
+                  (st (ir/fold-stmt st acc e (scan-ap-expr e vn acc) b (scan-ap-stmts b vn acc))))))
         (match (car ss)
           ((ir/SLet nm _ _) (if (equal nm vn) a1 (scan-ap-stmts (cdr ss) vn a1)))
           (_ (scan-ap-stmts (cdr ss) vn a1))))))

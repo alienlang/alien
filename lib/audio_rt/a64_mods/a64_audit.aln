@@ -44,13 +44,6 @@
       ((fx= plat (om/PLAT-IOSSIM)) (om/MINOS-IOS-14))
       (t -1)))
 
-  ;; Strip leading `_` from Mach-O C symbol name; returns `""` if missing `_` when `is-elf` is nil.
-  (def- strip-sym ((nm str) (is-elf bool)) -> str
-    (cond
-      (is-elf nm)
-      ((and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)))
-      (t "")))
-
   ;; True when `n` is a positive power of two.
   (def- pow2-p ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
 
@@ -170,7 +163,7 @@
              (sn (od/decsym-sec-name s)))
         (if (equal sn ro-sec)
           (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms errs)
-          (let ((nm (strip-sym (od/decsym-name s) is-elf)))
+          (let ((nm (cfg/norm-sym (od/decsym-name s) is-elf)))
             (if (and (not (equal nm "")) (not (null (map-get ro-syms nm))))
               (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms
                                         (cons (cat "a64_audit: non-rodata symbol collides with .rodata symbol name: " nm) errs))
@@ -188,7 +181,7 @@
             (if (and is-elf (equal raw "$d") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-stype s) 0)
                      (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
               (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
-              (let* ((nm (strip-sym raw is-elf))
+              (let* ((nm (cfg/norm-sym raw is-elf))
                      (w (find-want-ro want nm))
                      (req-al (sym-req-align p nm))
                      (gal (guaranteed-align sec-al (od/decsym-offset s))))
@@ -247,7 +240,7 @@
       (let ((s (car syms)))
         (if (or (not (equal (od/decsym-sec-name s) ro-sec)) (not (fx= (od/decsym-bind s) 0)))
           (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)
-          (let ((nm (strip-sym (od/decsym-name s) is-elf)))
+          (let ((nm (cfg/norm-sym (od/decsym-name s) is-elf)))
             (if (and (fx> (len nm) 7) (equal (sub nm 0 7) "Lconst_"))
               (let ((r (ir/kernel-find-region (sc/program-kernel p) (sub nm 7 (len nm)))))
                 (if (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))
@@ -275,7 +268,7 @@
              (off (od/decreloc-offset r))
              (rt (od/decreloc-rtype r))
              (si (od/decreloc-sym-idx r))
-             (sn (strip-sym (od/decreloc-sym-name r) is-elf))
+             (sn (cfg/norm-sym (od/decreloc-sym-name r) is-elf))
              (rnm (map-get ro-idx si))
              (want-sec (if is-elf ".text" "__TEXT,__text"))
              (ok-rt (if is-elf
@@ -372,7 +365,7 @@
           ((and is-elf (equal raw "$x") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
            (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen errs))
           (t
-           (let* ((nm (strip-sym raw is-elf))
+           (let* ((nm (cfg/norm-sym raw is-elf))
                   (has-pfx (and (fx> (len nm) (len pfx)) (equal (sub nm 0 (len pfx)) pfx)))
                   (role (if has-pfx (sub nm (len pfx) (len nm)) ""))
                   (ok-role (and has-pfx (not (null (member role (abi-suffixes)))))))
@@ -600,7 +593,7 @@
       -> (list str)
     (if (null syms)
       (append (reverse errs) (check-missing-abi (abi-suffixes) pfx seen nil))
-      (let* ((s (car syms)) (raw (od/decsym-name s)) (nm (strip-sym raw is-elf)))
+      (let* ((s (car syms)) (raw (od/decsym-name s)) (nm (cfg/norm-sym raw is-elf)))
         (cond
           ((od/decsym-undef-p s)
            (audit-c11-syms (cdr syms) pfx is-elf seen (cons (cat "a64_c11_audit: undefined symbol forbidden: " raw) errs)))

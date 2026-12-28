@@ -428,11 +428,6 @@
         (we/sb-lset! (emit-wire-push! sb p wml souts l-fr (car ws)) (car in-ls))
         p wml souts l-fr (cdr ws) (cdr in-ls))))
 
-  ;; Zero-initialize step output locals `out-ls` to 0.0f.
-  (def- emit-zero-f32-locals! ((sb !strbuf) (ls (list i64))) -> !strbuf
-    (if (null ls) sb
-      (emit-zero-f32-locals! (we/sb-lset! (we/sb-f32-c! sb 0) (car ls)) (cdr ls))))
-
   ;; Emit segment-hoisted loop-invariant statements + promoted `KState` pre-loads for all `SKFrame` steps
   ;; BEFORE the inner frame loop, enforcing a function-wide remaining unroll budget `rem-b` (<= 2048).
   ;; Returns `(hoist-bytes . (updated-pool . (list (pair si (pair body (pair hoist-env flush-stmts))))))`.
@@ -507,7 +502,7 @@
                   (out-ls (car ap-out))
                   (pl1 (cdr ap-out))
                   (pre (strbuf-to-str
-                         (emit-zero-f32-locals!
+                         (ex/emit-zero-f32-locals!
                            (emit-load-step-ins! (strbuf-new 64) p wml souts l-fr (car sws) in-ls)
                            out-ls)))
                   (plan (find-step-plan plans si))
@@ -536,9 +531,6 @@
                                           (we/OP-F32-EQ)))))
              ((s4 !strbuf) (we/sb-f32-st! s3 2 addr)))
         (emit-out-writes! s4 p wml pl souts (cdr ows) (fx+ ch 1) l-fr nn-outs))))
-
-  ;; True when `p` has delay lines and zero crossfading steps (safe to promote delay cursors into Wasm locals).
-  (def- wasm-promo-delays-p ((p sc/Program) (sts (list ir/Step)) (si i64)) -> bool (ec/promo-delays-ok-p p sts si))
 
   ;; Allocate and pre-load masked delay cursors ONCE before the inner segment frame loop, sharing one local per power-of-two capacity `cap` in O(|delays|) using pre-indexed `cap-map` and `sched-base`.
   (def- emit-wasm-delay-pre ((cap-map (map str i64)) (sched-base i64) (pl ex/Pool) (ds (list sc/DelaySpec)) (di i64)
@@ -735,13 +727,6 @@
              (emit-phase2 p wml (cdr sp) (cdr sts) nd nb sbase (fx+ si 1) bi (fx+ ci 1)
                           (cons tl (cons (car sp) (cons hd acc))))))
           (_ (emit-phase2 p wml pl (cdr sts) nd nb sbase (fx+ si 1) bi ci acc))))))
-
-  ;; Allocate `n` i32 locals from `pl`, returning `(indices . pl2)`.
-  (def- pool-alloc-n ((pl ex/Pool) (wt i64) (n i64) (acc (list i64))) -> (pair (list i64) ex/Pool)
-    (if (fx<= n 0)
-      (cons (reverse acc) pl)
-      (let ((ap (ex/pool-alloc pl wt)))
-        (pool-alloc-n (cdr ap) wt (fx- n 1) (cons (car ap) acc)))))
 
   ;; Emit due event application at `seg_start` inside `process(frames)`; returns `(encoded-bytes . updated-pool)`.
   (def- emit-apply-due-events ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool)
@@ -1214,7 +1199,7 @@
                             (v4s (list (list ir/Stmt))) (henv (list (pair str i64)))
                             (l-segs i64) (l-seglen i64) (l-foff i64) (l-off i64)) -> (pair str ex/Pool)
     (let* ((c0 (car cs)) (n (opt/cc-n c0)) (g-cnt (fx/ n 4)) (g-lim (fx* g-cnt 4))
-           (p0 (pool-alloc-n pl (we/WT-I32) 6 nil))
+           (p0 (ex/pool-alloc-n pl (we/WT-I32) 6 nil))
            (ils (car p0)) (pl0 (cdr p0))
            (l-s0 (nth 0 ils)) (l-g (nth 1 ils)) (l-vn (nth 2 ils))
            (l-rd (nth 3 ils)) (l-wr (nth 4 ils)) (l-woff (nth 5 ils))
@@ -1469,7 +1454,7 @@
            (nb (wrt/cnt-step-kind sts t 0))
            (cap-map (if (null ds) (map) (ec/build-reg-cap-map (ir/kernel-regions k) (map))))
            (sched-base (wl/wasm-region-addr p wml (sc/program-sched p)))
-           (dp (if (wasm-promo-delays-p p sts 0)
+           (dp (if (ec/promo-delays-ok-p p sts 0)
                  (emit-wasm-delay-pre cap-map sched-base pl1c ds 0 (map) (map) nil "")
                  (cons "" (cons pl1c (cons (map) nil)))))
            (pl1d (car (cdr dp))) (seg-dcur (car (cdr (cdr dp)))) (seg-dgrps (cdr (cdr (cdr dp))))
@@ -1532,30 +1517,18 @@
     (match e
       ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard _ _ (ir/XSplat _ (ir/XF32 b)))) (fx= b 0))
       ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard _ _ (ir/XF32 b))) (fx= b 0))
-      ((ir/XFBin _ _ a b) (or (expr-has-v4-safe-p a) (expr-has-v4-safe-p b)))
-      ((ir/XFUn _ _ a) (expr-has-v4-safe-p a))
-      ((ir/XFma _ a b c) (or (expr-has-v4-safe-p a) (expr-has-v4-safe-p b) (expr-has-v4-safe-p c)))
-      ((ir/XFCmp _ _ a b) (or (expr-has-v4-safe-p a) (expr-has-v4-safe-p b)))
-      ((ir/XSelect _ m a b) (or (expr-has-v4-safe-p m) (expr-has-v4-safe-p a) (expr-has-v4-safe-p b)))
-      ((ir/XGuard _ a r) (or (expr-has-v4-safe-p a) (expr-has-v4-safe-p r)))
-      ((ir/XCvt _ _ _ a) (expr-has-v4-safe-p a))
-      ((ir/XExtract _ _ a) (expr-has-v4-safe-p a))
-      ((ir/XInsert _ _ a v) (or (expr-has-v4-safe-p a) (expr-has-v4-safe-p v)))
-      ((ir/XHadd _ a) (expr-has-v4-safe-p a))
-      (_ nil)))
+      ((or (ir/XIUn _ _ _) (ir/XSplat _ _) (ir/XDelayRead _ _) (ir/XIBin _ _ _ _) (ir/XICmp _ _ _ _)) nil)
+      (_ (ir/any-sub-p x e (expr-has-v4-safe-p x)))))
 
   ;; True when any statement in `ss` contains a `TF32x4` `safe32` expression.
   (def- stmts-has-v4-safe-p ((ss (list ir/Stmt))) -> bool
     (if (null ss) nil
       (or (match (car ss)
-            ((ir/SLet _ _ e) (expr-has-v4-safe-p e))
-            ((ir/SSet _ e) (expr-has-v4-safe-p e))
-            ((ir/SStore _ _ _ v) (expr-has-v4-safe-p v))
+            ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut _ e)) (expr-has-v4-safe-p e))
+            ((or (ir/SStore _ _ _ v) (ir/SDelayWrite _ v)) (expr-has-v4-safe-p v))
             ((ir/SIf c th el) (or (expr-has-v4-safe-p c) (stmts-has-v4-safe-p th) (stmts-has-v4-safe-p el)))
             ((ir/SFor _ _ body) (stmts-has-v4-safe-p body))
-            ((ir/SLoopExit _ _ test body) (or (expr-has-v4-safe-p test) (stmts-has-v4-safe-p body)))
-            ((ir/SOut _ e) (expr-has-v4-safe-p e))
-            ((ir/SDelayWrite _ v) (expr-has-v4-safe-p v)))
+            ((ir/SLoopExit _ _ test body) (or (expr-has-v4-safe-p test) (stmts-has-v4-safe-p body))))
           (stmts-has-v4-safe-p (cdr ss)))))
 
   ;; True when any step in `sts` uses a `TF32x4` `safe32` (gates pinning `vlo`/`vsp` v128 locals).
@@ -1571,18 +1544,18 @@
            (pl0 (ex/pool-new-opts 1 (or (steps-has-v4-safe-p (ir/kernel-steps k))
                                         (not (null (es/match-single-frame-cascade p))))))
            ;; allocate core scheduler i32 locals (7): pos, staged, ev_idx, seg_start, seg_len, f_off, fr
-           (p1 (pool-alloc-n pl0 (we/WT-I32) 7 nil))
+           (p1 (ex/pool-alloc-n pl0 (we/WT-I32) 7 nil))
            (core-ls (car p1))
            (l-pos (nth 0 core-ls)) (l-staged (nth 1 core-ls)) (l-evidx (nth 2 core-ls))
            (l-segs (nth 3 core-ls)) (l-seglen (nth 4 core-ls)) (l-foff (nth 5 core-ls)) (l-fr (nth 6 core-ls))
            ;; drain locals (14 i32) + cls locals (12 i32) + due-event locals (10 i32) + 2 i64 (malf, late) + 1 f64 (val)
-           (p2 (pool-alloc-n (cdr p1) (we/WT-I32) 14 nil))
+           (p2 (ex/pool-alloc-n (cdr p1) (we/WT-I32) 14 nil))
            (dls (car p2))
-           (p3 (pool-alloc-n (cdr p2) (we/WT-I32) 12 nil))
+           (p3 (ex/pool-alloc-n (cdr p2) (we/WT-I32) 12 nil))
            (cls-ls (car p3))
-           (p4 (pool-alloc-n (cdr p3) (we/WT-I32) 10 nil))
+           (p4 (ex/pool-alloc-n (cdr p3) (we/WT-I32) 10 nil))
            (els (car p4))
-           (p5 (pool-alloc-n (cdr p4) (we/WT-I64) 2 nil))
+           (p5 (ex/pool-alloc-n (cdr p4) (we/WT-I64) 2 nil))
            (l-malf (nth 0 (car p5))) (l-late (nth 1 (car p5)))
            (p6 (ex/pool-alloc (cdr p5) (we/WT-F64)))
            (l-val (car p6))

@@ -14,13 +14,14 @@
     b-ldr-sp b-str-sp b-ldr-fp-sp b-str-fp-sp
     b-sub-sp b-add-sp
     ;; Constant-pool (`.rodata` / `__TEXT,__const`) builder
-    RoPool ro-new ro-add ro-bytes ro-align ro-syms
+    RoPool ro-new ro-add ro-add-tables ro-bytes ro-align ro-syms
     ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p ro-pack-u32s ro-pack-f32s ro-pack-vals)
 
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.obj_elf :as oe)
+  (import audio_rt.obj_common :as oc)
   (import audio_rt.ir :as ir)
-  (import audio_rt.layout :as lay)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.eval :as ev)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
@@ -70,14 +71,11 @@
   ;; Allocate a fresh local label ID inside `b`, returning `(pair label-id updated-buf)`.
   (def buf-new-lbl ((b A64Buf)) -> (pair i64 A64Buf)
     (let ((id (A64Buf-next-lbl b)))
-      (cons id (make-A64Buf (A64Buf-words b) (A64Buf-off b) (A64Buf-rels b)
-                            (A64Buf-lbls b) (A64Buf-fixups b) (fx+ id 1)))))
+      (cons id (A64Buf-with-next-lbl b (fx+ id 1)))))
 
   ;; Bind local label `id` to the current byte offset of `b`.
   (def buf-def-lbl ((b A64Buf) (id i64)) -> A64Buf
-    (make-A64Buf (A64Buf-words b) (A64Buf-off b) (A64Buf-rels b)
-                 (map-put (A64Buf-lbls b) id (A64Buf-off b))
-                 (A64Buf-fixups b) (A64Buf-next-lbl b)))
+    (A64Buf-with-lbls b (map-put (A64Buf-lbls b) id (A64Buf-off b))))
 
   ;; Emit an unconditional branch `b lbl` (placeholder patched at `buf-finish`).
   (def buf-b ((b A64Buf) (lbl i64)) -> A64Buf
@@ -185,7 +183,7 @@
 
   ;; Load binary64 `f64` value `x` into FP D register `dd` using scratch GPR `xtmp`.
   (def b-mov-f64 ((b A64Buf) (dd i64) (xtmp i64) (x f64)) -> A64Buf
-    (let* ((pr (u64-halves (fe/f64-bits-u x)))
+    (let* ((pr (pc/u64-halves (fe/f64-bits-u x)))
            (lo (car pr))
            (hi (cdr pr)))
       (if (and (fx= lo 0) (fx= hi 0))
@@ -252,9 +250,7 @@
            (b1 (buf-emit (buf-emit b (enc/enc-adrp xd 0)) (enc/enc-add-imm 1 xd xd 0 0)))
            (r0 (oe/make-objreloc o0 sym (oe/R-AARCH64-ADR-PREL-PG-HI21) 0))
            (r1 (oe/make-objreloc o1 sym (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
-      (make-A64Buf (A64Buf-words b1) (A64Buf-off b1)
-                   (cons r1 (cons r0 (A64Buf-rels b1)))
-                   (A64Buf-lbls b1) (A64Buf-fixups b1) (A64Buf-next-lbl b1))))
+      (A64Buf-with-rels b1 (cons r1 (cons r0 (A64Buf-rels b1))))))
 
   ;; Load GPR `rt` (`sf`: 0=32-bit, 1=64-bit) from `[base + off]`, using `xtmp` when `off` exceeds uimm12 range.
   (def b-ldr-mem ((b A64Buf) (sf i64) (rt i64) (base i64) (off i64) (xtmp i64)) -> A64Buf
@@ -316,42 +312,33 @@
   ;; Empty `RoPool` with minimum 16-byte section alignment.
   (def ro-new () -> RoPool (make-RoPool nil 0 16 nil))
 
-  ;; Round `v` up to power-of-two `al`.
-  (def- align-up ((v i64) (al i64)) -> i64
-    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
-
-  ;; Build `n` zero bytes.
-  (def- zeros-str ((sb !strbuf) (n i64)) -> str
-    (if (fx<= n 0) (strbuf-to-str sb) (zeros-str (strbuf-push-byte! sb 0) (fx- n 1))))
-
   ;; Append a non-empty constant table `data` with alignment `al` (`>= 16`) under local symbol `sym`.
   (def ro-add ((rp RoPool) (sym str) (al i64) (data str)) -> RoPool
     (let* ((a (if (fx< al 16) 16 al))
            (cur (RoPool-off rp))
-           (ao (align-up cur a))
+           (ao (oc/align-up cur a))
            (pad (fx- ao cur))
-           (cs0 (if (fx> pad 0) (cons (zeros-str (strbuf-new pad) pad) (RoPool-chunks rp)) (RoPool-chunks rp)))
+           (cs0 (if (fx<= pad 0) (RoPool-chunks rp)
+                  (cons (strbuf-to-str (oc/push-zeros! (strbuf-new pad) pad)) (RoPool-chunks rp))))
            (cs1 (cons data cs0))
            (ma (if (fx> a (RoPool-max-align rp)) a (RoPool-max-align rp)))
            (s (oe/make-objsym sym (oe/SEC-RODATA) ao (len data) nil)))
       (make-RoPool cs1 (fx+ ao (len data)) ma (cons s (RoPool-syms rp)))))
 
-  ;; Push all chunks in order into `!strbuf`.
-  (def- join-chunks! ((sb !strbuf) (cs (list str))) -> !strbuf
-    (if (null cs) sb (join-chunks! (strbuf-push-str! sb (car cs)) (cdr cs))))
+  ;; Append each table of `ts` in order.
+  (def ro-add-tables ((rp RoPool) (ts (list pc/RoTable))) -> RoPool
+    (if (null ts) rp
+      (let ((tb (car ts))) (ro-add-tables (ro-add rp (car tb) (car (cdr tb)) (cdr (cdr tb))) (cdr ts)))))
 
   ;; Final `.rodata` byte payload.
   (def ro-bytes ((rp RoPool)) -> str
-    (strbuf-to-str (join-chunks! (strbuf-new (fx+ (RoPool-off rp) 16)) (reverse (RoPool-chunks rp)))))
+    (strbuf-to-str (ih/append-chunks! (strbuf-new (fx+ (RoPool-off rp) 16)) (reverse (RoPool-chunks rp)))))
 
   ;; Required section alignment (`>= 16`).
   (def ro-align ((rp RoPool)) -> i64 (RoPool-max-align rp))
 
   ;; Ordered list of local `.rodata` `ObjSym` entries.
   (def ro-syms ((rp RoPool)) -> (list oe/ObjSym) (reverse (RoPool-syms rp)))
-
-  ;; Split exact 64-bit unsigned `int` into `(lo32 . hi32)` fixnum pair.
-  (def u64-halves ((u int)) -> (pair i64 i64) (pc/u64-halves u))
 
   ;; Serialize a list of `ev/Val` with element type `el` into raw little-endian bytes.
   (def ro-pack-vals ((el ir/Elem) (vs (list ev/Val))) -> str (pc/ro-pack-vals el vs))
@@ -364,20 +351,7 @@
 
   ;; Pack all `KConst` tables of `p` into `rp` under symbols `Lconst_<region-name>`.
   (def ro-pack-const-inits ((p sc/Program) (cs (list sc/ConstInit)) (rp RoPool)) -> RoPool
-    (if (null cs) rp
-      (let* ((ci (car cs))
-             (rn (sc/constinit-region ci))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
-        (if (null r) (ro-pack-const-inits p (cdr cs) rp)
-          (let* ((el (ir/region-elem r))
-                 (al (ir/region-align r))
-                 (bs (ro-pack-vals el (sc/constinit-values ci)))
-                 ;; Pad to full region byte length if values list is shorter.
-                 (rbytes (ir/region-bytes r))
-                 (full (if (fx< (len bs) rbytes)
-                         (cat bs (zeros-str (strbuf-new (fx- rbytes (len bs))) (fx- rbytes (len bs))))
-                         bs)))
-            (ro-pack-const-inits p (cdr cs) (ro-add rp (cat "Lconst_" rn) al full)))))))
+    (ro-add-tables rp (pc/const-init-tables p cs nil)))
 
   ;; Pack O(1) `.rodata` parameter metadata table (`Lparam_meta`, 32 bytes per param) when `p` has params.
   (def ro-pack-param-meta ((p sc/Program) (rp RoPool)) -> RoPool
@@ -387,9 +361,4 @@
                 (pc/ro-pack-param-meta-bytes "a64_buf" p ps)))))
 
   ;; Pack every bank's `log_to_phys` mapping into `.rodata` as `Lbank_l2p_<id>`.
-  (def ro-pack-bank-l2p ((bs (list sc/BankSpec)) (rp RoPool)) -> RoPool
-    (if (null bs) rp
-      (let* ((bk (car bs))
-             (id (str (sc/bankspec-id bk)))
-             (data (ro-pack-u32s (sc/bankspec-log-to-phys bk))))
-        (ro-pack-bank-l2p (cdr bs) (ro-add rp (cat "Lbank_l2p_" id) 16 data))))))
+  (def ro-pack-bank-l2p ((bs (list sc/BankSpec)) (rp RoPool)) -> RoPool (ro-add-tables rp (pc/bank-l2p-tables bs nil))))

@@ -217,8 +217,7 @@
          (match a
            ((ir/XGuard _ inner rst)
             (let ((is-z (match rst
-                          ((ir/XF32 b) (fx= b 0))
-                          ((ir/XSplat _ (ir/XF32 b)) (fx= b 0))
+                          ((or (ir/XF32 b) (ir/XSplat _ (ir/XF32 b))) (fx= b 0))
                           (_ nil))))
               (if is-z
                 (cat (if (equal ty (ir/TF32x4)) "adsp_safe_f32x4(" "adsp_safe32(") (emit-expr p si inner) ")")

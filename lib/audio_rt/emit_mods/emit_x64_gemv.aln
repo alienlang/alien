@@ -11,7 +11,6 @@
     try-widen-sfor-vec8)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.emit_shared :as es)
   (import audio_rt.fft_common :as rfft)
@@ -268,10 +267,6 @@
                      (enc/x-vfp256-rr (enc/x-vfp256-rr ba 0 89 1 0 1) 0 88 rl rl 1)))))
         (emit-xcorr-ymm-muls b1 (cdr ps) fused))))
 
-  ;; Collect accumulator register numbers from `gs` into `acc` (ensures low and high YMM halves use disjoint XMMs).
-  (def- collect-gemv-regs ((gs (list es/GemvStep)) (acc (list i64))) -> (list i64)
-    (if (null gs) acc (collect-gemv-regs (cdr gs) (cons (es/GemvStep-reg (car gs)) acc))))
-
   ;; Try emitting 256-bit YMM paired multi-region xcorr loop (`SLet x0 (8j+c); SLet x1 (8j+c+4); k lo FMAs; k hi FMAs`).
   (def- try-emit-xcorr4-ymm-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                                  (vn str) (n i64) (body (list ir/Stmt))
@@ -297,7 +292,7 @@
                            (sp (es/split-n-stmts rest half nil))
                            (lo (parse-xcorr-steps env vn x0 (car sp) nil -1 -1 -1 nil nil))
                            (hi (if (null lo) nil
-                                 (parse-xcorr-steps env vn x1 (cdr sp) nil -1 -1 -1 (collect-gemv-regs lo nil) nil))))
+                                 (parse-xcorr-steps env vn x1 (cdr sp) nil -1 -1 -1 (es/gemv-regs lo nil) nil))))
                       (if (or (null lo) (null hi)) nil
                         (if-some (ps (pair-xcorr-ymm p lo hi nil))
                           (let* ((g0 (car lo)) (inv (es/GemvStep-inv g0)) (fused (es/GemvStep-fused g0))
@@ -573,13 +568,11 @@
           (if-some (pr (rewrite-v8-ix ix vn))
             (cons (make-V8Acc rn (car (cdr pr)) (cdr (cdr pr))) acc)
             (cons (make-V8Acc rn (ir/IConst 0) -1) acc))))
-      ((ir/XFBin _ _ a b) (v8-collect-loads b vn (v8-collect-loads a vn acc)))
-      ((ir/XFUn _ _ a) (v8-collect-loads a vn acc))
+      ((or (ir/XFBin _ _ a b) (ir/XFCmp _ _ a b)) (v8-collect-loads b vn (v8-collect-loads a vn acc)))
+      ((or (ir/XFUn _ _ a) (ir/XSplat _ a)) (v8-collect-loads a vn acc))
       ((ir/XFma _ a b c) (v8-collect-loads c vn (v8-collect-loads b vn (v8-collect-loads a vn acc))))
-      ((ir/XFCmp _ _ a b) (v8-collect-loads b vn (v8-collect-loads a vn acc)))
       ((ir/XSelect _ m a b) (v8-collect-loads b vn (v8-collect-loads a vn (v8-collect-loads m vn acc))))
       ((ir/XGuard _ a r) (v8-collect-loads r vn (v8-collect-loads a vn acc)))
-      ((ir/XSplat _ a) (v8-collect-loads a vn acc))
       (_ acc)))
 
   ;; True when write `(rn, invw, cw)` has zero loop-carried overlap with any access in `all` across `span = 4*n`.
@@ -925,7 +918,7 @@
     (if (null ks) nil
       (let* ((k (car ks)) (sl (map-get env k)))
         (if (and (not (null sl)) (ra/LocSlot-is-reg sl) (null (member k acc-nms))
-                 (let ((ty (ra/LocSlot-ty sl))) (or (ir/ty-float-p ty) (ir/ty-vector-p ty))))
+                 (ir/ty-vreg-p (ra/LocSlot-ty sl)))
           t
           (other-vreg-in-env-p (cdr ks) env acc-nms)))))
 

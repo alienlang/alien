@@ -79,9 +79,6 @@
     (let ((n (len nm)))
       (oc/push-zeros! (strbuf-push-str! sb nm) (fx- 8 n))))
 
-  ;; True when `n` is a power of two >= 1.
-  (def- pow2-p ((n i64)) -> bool (and (fx>= n 1) (fx= (fxand n (fx- n 1)) 0)))
-
   ;; Map power-of-two alignment (`1..8192`) to COFF `IMAGE_SCN_ALIGN_*` characteristic flag, or `-1`.
   (def- coff-align-flag ((al i64)) -> i64
     (cond
@@ -99,13 +96,6 @@
       ((fx= al 2048) 12582912) ;; 0x00C00000
       ((fx= al 4096) 13631488) ;; 0x00D00000
       (t -1)))
-
-  ;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
-  (def- rd-u32 ((bs str) (off i64)) -> i64
-    (fxor (byte bs off)
-          (fxor (fxshl (byte bs (fx+ off 1)) 8)
-                (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                      (fxshl (byte bs (fx+ off 3)) 24)))))
 
   ;; ---- Validation helpers ----
 
@@ -144,14 +134,6 @@
           ((or (fx< fsz min-f) (fx> fsz 4080) (not (fx= (fxand fsz 15) 0)))
            (cat "x64_obj_coff: invalid Win64 frame size " (str fsz) " for " nm))
           (t (check-unwinds (cdr uws) tlen (map-put seen nm t)))))))
-
-  ;; Partition symbols into `(locals . globals)` preserving relative order.
-  (def- split-syms ((syms (list oe/ObjSym)) (locs (list oe/ObjSym)) (glbs (list oe/ObjSym)))
-      -> (pair (list oe/ObjSym) (list oe/ObjSym))
-    (cond
-      ((null syms) (cons (reverse locs) (reverse glbs)))
-      ((oe/objsym-exported (car syms)) (split-syms (cdr syms) locs (cons (car syms) glbs)))
-      (t (split-syms (cdr syms) (cons (car syms) locs) glbs))))
 
   ;; ---- `.xdata` (`UNWIND_INFO` v1) & `.pdata` (`RUNTIME_FUNCTION`) Builders ----
 
@@ -253,7 +235,7 @@
           ((not (null (member off seen)))
            (res/Err (cat "x64_obj_coff: duplicate .text relocation at " (str off))))
           ((null sidx) (res/Err (cat "x64_obj_coff: relocation targets unknown symbol: " nm)))
-          ((not (fx= (rd-u32 text off) 0))
+          ((not (fx= (oc/read-u32-le text off) 0))
            (res/Err (cat "x64_obj_coff: non-zero in-section disp32 at " (str off) " (must be 0, never ELF -4/-5)")))
           ((fx= ad -4)
            (convert-text-relocs (cdr rels) text smap (cons off seen)
@@ -324,12 +306,12 @@
            (uw-err (if (null sym-err) (check-unwinds unwinds tlen (map)) nil)))
       (cond
         ((fx<= tlen 0) (res/Err "x64_obj_coff: empty .text section"))
-        ((or (not (pow2-p ro-al)) (fx< ro-af 0))
+        ((or (not (oc/pow2-p ro-al)) (fx< ro-af 0))
          (res/Err (cat "x64_obj_coff: unsupported .rdata alignment " (str ro-al))))
         ((not (null sym-err)) (res/Err sym-err))
         ((not (null uw-err)) (res/Err uw-err))
         (t
-         (let* ((sp (split-syms syms nil nil))
+         (let* ((sp (oe/split-syms syms nil nil))
                 (sec-syms (list (make-CoffSym ".text" 0 1 0 (IMAGE-SYM-CLASS-STATIC))
                                 (make-CoffSym ".rdata" 0 2 0 (IMAGE-SYM-CLASS-STATIC))
                                 (make-CoffSym ".pdata" 0 3 0 (IMAGE-SYM-CLASS-STATIC))

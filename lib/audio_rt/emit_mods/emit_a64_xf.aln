@@ -16,7 +16,6 @@
 
   (import audio_rt.ir :as ir)
   (import audio_rt.emit_shared :as es)
-  (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
   (import audio_rt.a64_enc :as enc)

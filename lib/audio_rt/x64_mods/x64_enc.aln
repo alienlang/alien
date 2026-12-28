@@ -48,7 +48,7 @@
     x-sse-stmxcsr-m x-sse-ldmxcsr-m x-sse-ldmxcsr-rip
     x-cpuid x-xgetbv x-mov-r32-rip x-mov-rip-r32 x-call-sym x-jmp-sym
     ;; Constant pool (`.rodata`) builder
-    RoPool ro-new ro-add ro-bytes ro-align ro-syms
+    RoPool ro-new ro-add ro-add-tables ro-bytes ro-align ro-syms
     f32-const-sym f64-const-sym ro-pack-ir-lit-consts
     ro-pack-x64-consts ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p
     ro-pack-u32s ro-pack-f32s ro-pack-vals u64-halves)
@@ -56,7 +56,7 @@
   (import audio_rt.x64_obj_elf :as oe)
   (import audio_rt.obj_common :as oc)
   (import audio_rt.ir :as ir)
-  (import audio_rt.layout :as lay)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.eval :as ev)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
@@ -115,24 +115,19 @@
   ;; Allocate a fresh local label ID inside `b`.
   (def buf-new-lbl ((b X64Buf)) -> (pair i64 X64Buf)
     (let ((id (X64Buf-next-lbl b)))
-      (cons id (make-X64Buf (X64Buf-rev-bytes b) (X64Buf-off b) (X64Buf-rels b)
-                            (X64Buf-lbls b) (X64Buf-fixups b) (fx+ id 1)))))
+      (cons id (X64Buf-with-next-lbl b (fx+ id 1)))))
 
   ;; Bind local label `id` to the current byte offset of `b`.
   (def buf-def-lbl ((b X64Buf) (id i64)) -> X64Buf
-    (make-X64Buf (X64Buf-rev-bytes b) (X64Buf-off b) (X64Buf-rels b)
-                 (map-put (X64Buf-lbls b) id (X64Buf-off b)) (X64Buf-fixups b) (X64Buf-next-lbl b)))
+    (X64Buf-with-lbls b (map-put (X64Buf-lbls b) id (X64Buf-off b))))
 
   ;; Record a relocation in `b`.
   (def- add-rel ((b X64Buf) (off i64) (sym str) (rtype i64) (addend i64)) -> X64Buf
-    (make-X64Buf (X64Buf-rev-bytes b) (X64Buf-off b)
-                 (cons (oe/make-objreloc off sym rtype addend) (X64Buf-rels b))
-                 (X64Buf-lbls b) (X64Buf-fixups b) (X64Buf-next-lbl b)))
+    (X64Buf-with-rels b (cons (oe/make-objreloc off sym rtype addend) (X64Buf-rels b))))
 
   ;; Record a rel32 branch fixup in `b`.
   (def- add-fix ((b X64Buf) (disp-off i64) (lbl i64)) -> X64Buf
-    (make-X64Buf (X64Buf-rev-bytes b) (X64Buf-off b) (X64Buf-rels b)
-                 (X64Buf-lbls b) (cons (make-Fixup disp-off lbl) (X64Buf-fixups b)) (X64Buf-next-lbl b)))
+    (X64Buf-with-fixups b (cons (make-Fixup disp-off lbl) (X64Buf-fixups b))))
 
   ;; Build `disp-off -> rel32` patch map from fixups and bound labels.
   (def- build-patch-map ((fxs (list Fixup)) (lbls (map i64 i64)) (acc (map i64 i64))) -> (map i64 i64)
@@ -937,33 +932,27 @@
   ;; Empty `RoPool` with minimum 16-byte section alignment.
   (def ro-new () -> RoPool (make-RoPool nil 0 16 nil))
 
-  ;; Round `v` up to power-of-two `al`.
-  (def- align-up ((v i64) (al i64)) -> i64
-    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
-
-  ;; Build `n` zero bytes.
-  (def- zeros-str ((sb !strbuf) (n i64)) -> str
-    (if (fx<= n 0) (strbuf-to-str sb) (zeros-str (strbuf-push-byte! sb 0) (fx- n 1))))
-
   ;; Append a non-empty constant table `data` with alignment `al` (`>= 16`) under local symbol `sym`.
   (def ro-add ((rp RoPool) (sym str) (al i64) (data str)) -> RoPool
     (let* ((a (if (fx< al 16) 16 al))
            (cur (RoPool-off rp))
-           (ao (align-up cur a))
+           (ao (oc/align-up cur a))
            (pad (fx- ao cur))
-           (cs0 (if (fx> pad 0) (cons (zeros-str (strbuf-new pad) pad) (RoPool-chunks rp)) (RoPool-chunks rp)))
+           (cs0 (if (fx<= pad 0) (RoPool-chunks rp)
+                  (cons (strbuf-to-str (oc/push-zeros! (strbuf-new pad) pad)) (RoPool-chunks rp))))
            (cs1 (cons data cs0))
            (ma (if (fx> a (RoPool-max-align rp)) a (RoPool-max-align rp)))
            (s (oe/make-objsym sym (oe/SEC-RODATA) ao (len data) nil)))
       (make-RoPool cs1 (fx+ ao (len data)) ma (cons s (RoPool-syms rp)))))
 
-  ;; Join string list into `!strbuf`.
-  (def- join-chunks! ((sb !strbuf) (cs (list str))) -> !strbuf
-    (if (null cs) sb (join-chunks! (strbuf-push-str! sb (car cs)) (cdr cs))))
+  ;; Append each table of `ts` in order.
+  (def ro-add-tables ((rp RoPool) (ts (list pc/RoTable))) -> RoPool
+    (if (null ts) rp
+      (let ((tb (car ts))) (ro-add-tables (ro-add rp (car tb) (car (cdr tb)) (cdr (cdr tb))) (cdr ts)))))
 
   ;; Final `.rodata` byte payload.
   (def ro-bytes ((rp RoPool)) -> str
-    (strbuf-to-str (join-chunks! (strbuf-new (fx+ (RoPool-off rp) 16)) (reverse (RoPool-chunks rp)))))
+    (strbuf-to-str (ih/append-chunks! (strbuf-new (fx+ (RoPool-off rp) 16)) (reverse (RoPool-chunks rp)))))
 
   ;; Required section alignment (`>= 16`).
   (def ro-align ((rp RoPool)) -> i64 (RoPool-max-align rp))
@@ -1022,88 +1011,38 @@
            (r17 (ro-add r16 "Lx64_f64_m2p31" 16 (pack-u64x2 0 3252682752)))) ;; 0xC1E0000000000000
       r17))
 
-  ;; Collect unique non-zero `XF32` and `XF64` literals from `Expr` into `(seen32 . (list32 . (seen64 . list64)))`.
-  (def- collect-lit-expr ((e ir/Expr) (s32 (map i64 i64)) (l32 (list i64))
-                           (s64 (map str i64)) (l64 (list (pair str (pair i64 i64)))))
-      -> (pair (map i64 i64) (pair (list i64) (pair (map str i64) (list (pair str (pair i64 i64))))))
+  ;; Unique non-zero literals in reverse first-use order: `f32` bit patterns and `(symbol . (lo32 . hi32))` for `f64`.
+  (struct LitAcc
+    (seen32 (map i64 bool))
+    (list32 (list i64))
+    (seen64 (map str bool))
+    (list64 (list (pair str (pair i64 i64)))))
+
+  ;; Collect unique non-zero `XF32` and `XF64` literals from `Expr`.
+  (def- collect-lit-expr ((e ir/Expr) (la LitAcc)) -> LitAcc
     (match e
       ((ir/XF32 bits)
-       (let ((u (fxand bits 4294967295)))
-         (if (or (fx= u 0) (not (null (map-get s32 u))))
-           (cons s32 (cons l32 (cons s64 l64)))
-           (cons (map-put s32 u 1) (cons (cons u l32) (cons s64 l64))))))
+       (let ((u (fxand bits 4294967295)) (seen (LitAcc-seen32 la)))
+         (if (or (fx= u 0) (map-has seen u)) la
+           (make-LitAcc (map-put seen u t) (cons u (LitAcc-list32 la)) (LitAcc-seen64 la) (LitAcc-list64 la)))))
       ((ir/XF64 v)
        (let* ((pr (u64-halves (fe/f64-bits-u v)))
-              (lo (car pr)) (hi (cdr pr)))
-         (if (and (fx= lo 0) (fx= hi 0))
-           (cons s32 (cons l32 (cons s64 l64)))
-           (let ((sym (cat "Lx64_c64_" (cat (hex32-lc hi) (hex32-lc lo)))))
-             (if (not (null (map-get s64 sym)))
-               (cons s32 (cons l32 (cons s64 l64)))
-               (cons s32 (cons l32 (cons (map-put s64 sym 1) (cons (cons sym pr) l64)))))))))
-      ((ir/XFBin _ _ a b)
-       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
-         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-      ((ir/XFUn _ _ a) (collect-lit-expr a s32 l32 s64 l64))
-      ((ir/XFma _ a b c)
-       (let* ((r1 (collect-lit-expr a s32 l32 s64 l64))
-              (r2 (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-         (collect-lit-expr c (car r2) (car (cdr r2)) (car (cdr (cdr r2))) (cdr (cdr (cdr r2))))))
-      ((ir/XFCmp _ _ a b)
-       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
-         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-      ((ir/XIBin _ _ a b)
-       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
-         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-      ((ir/XIUn _ _ a) (collect-lit-expr a s32 l32 s64 l64))
-      ((ir/XICmp _ _ a b)
-       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
-         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-      ((ir/XSelect _ m a b)
-       (let* ((r1 (collect-lit-expr m s32 l32 s64 l64))
-              (r2 (collect-lit-expr a (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-         (collect-lit-expr b (car r2) (car (cdr r2)) (car (cdr (cdr r2))) (cdr (cdr (cdr r2))))))
-      ((ir/XGuard _ a r)
-       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
-         (collect-lit-expr r (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-      ((ir/XCvt _ _ _ a) (collect-lit-expr a s32 l32 s64 l64))
-      ((ir/XSplat _ a) (collect-lit-expr a s32 l32 s64 l64))
-      ((ir/XExtract _ _ a) (collect-lit-expr a s32 l32 s64 l64))
-      ((ir/XInsert _ _ a v)
-       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
-         (collect-lit-expr v (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
-      ((ir/XHadd _ a) (collect-lit-expr a s32 l32 s64 l64))
-      ((ir/XDelayRead _ d) (collect-lit-expr d s32 l32 s64 l64))
-      (_ (cons s32 (cons l32 (cons s64 l64))))))
+              (lo (car pr)) (hi (cdr pr)) (seen (LitAcc-seen64 la))
+              (sym (cat "Lx64_c64_" (hex32-lc hi) (hex32-lc lo))))
+         (if (or (and (fx= lo 0) (fx= hi 0)) (map-has seen sym)) la
+           (make-LitAcc (LitAcc-seen32 la) (LitAcc-list32 la)
+                        (map-put seen sym t) (cons (cons sym pr) (LitAcc-list64 la))))))
+      (_ (ir/fold-sub (x la) e (collect-lit-expr x la)))))
 
   ;; Collect unique non-zero float literals across statement list `ss`.
-  (def- collect-lit-stmts ((ss (list ir/Stmt)) (s32 (map i64 i64)) (l32 (list i64))
-                            (s64 (map str i64)) (l64 (list (pair str (pair i64 i64)))))
-      -> (pair (map i64 i64) (pair (list i64) (pair (map str i64) (list (pair str (pair i64 i64))))))
-    (if (null ss) (cons s32 (cons l32 (cons s64 l64)))
-      (let ((r1 (match (car ss)
-                  ((ir/SLet _ _ e) (collect-lit-expr e s32 l32 s64 l64))
-                  ((ir/SSet _ e) (collect-lit-expr e s32 l32 s64 l64))
-                  ((ir/SStore _ _ _ v) (collect-lit-expr v s32 l32 s64 l64))
-                  ((ir/SIf c th el)
-                   (let* ((rc (collect-lit-expr c s32 l32 s64 l64))
-                          (rt (collect-lit-stmts th (car rc) (car (cdr rc)) (car (cdr (cdr rc))) (cdr (cdr (cdr rc))))))
-                     (collect-lit-stmts el (car rt) (car (cdr rt)) (car (cdr (cdr rt))) (cdr (cdr (cdr rt))))))
-                  ((ir/SFor _ _ body) (collect-lit-stmts body s32 l32 s64 l64))
-                  ((ir/SLoopExit _ _ test body)
-                   (let ((rt (collect-lit-expr test s32 l32 s64 l64)))
-                     (collect-lit-stmts body (car rt) (car (cdr rt)) (car (cdr (cdr rt))) (cdr (cdr (cdr rt))))))
-                  ((ir/SOut _ e) (collect-lit-expr e s32 l32 s64 l64))
-                  ((ir/SDelayWrite _ v) (collect-lit-expr v s32 l32 s64 l64)))))
-        (collect-lit-stmts (cdr ss) (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1)))))))
+  (def- collect-lit-stmts ((ss (list ir/Stmt)) (la LitAcc)) -> LitAcc
+    (if (null ss) la
+      (collect-lit-stmts (cdr ss)
+        (ir/fold-stmt (car ss) la e (collect-lit-expr e la) b (collect-lit-stmts b la)))))
 
   ;; Collect unique non-zero float literals across all steps of `sts`.
-  (def- collect-lit-steps ((sts (list ir/Step)) (s32 (map i64 i64)) (l32 (list i64))
-                            (s64 (map str i64)) (l64 (list (pair str (pair i64 i64)))))
-      -> (pair (map i64 i64) (pair (list i64) (pair (map str i64) (list (pair str (pair i64 i64))))))
-    (if (null sts) (cons s32 (cons l32 (cons s64 l64)))
-      (let ((r1 (collect-lit-stmts (ir/step-body (car sts)) s32 l32 s64 l64)))
-        (collect-lit-steps (cdr sts) (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1)))))))
+  (def- collect-lit-steps ((sts (list ir/Step)) (la LitAcc)) -> LitAcc
+    (if (null sts) la (collect-lit-steps (cdr sts) (collect-lit-stmts (ir/step-body (car sts)) la))))
 
   ;; Pack deduplicated 32-byte (8-lane, 32B aligned) splatted `f32` literals into `rp`.
   (def- pack-lit-f32s ((us (list i64)) (rp RoPool)) -> RoPool
@@ -1119,9 +1058,8 @@
 
   ;; Pack all unique non-zero `XF32`/`XF64` literals referenced by `p`'s steps into `.rodata` (16B aligned).
   (def ro-pack-ir-lit-consts ((p sc/Program) (rp RoPool)) -> RoPool
-    (let* ((r (collect-lit-steps (ir/kernel-steps (sc/program-kernel p)) (map) nil (map) nil))
-           (rp1 (pack-lit-f32s (reverse (car (cdr r))) rp)))
-      (pack-lit-f64s (reverse (cdr (cdr (cdr r)))) rp1)))
+    (let ((la (collect-lit-steps (ir/kernel-steps (sc/program-kernel p)) (make-LitAcc (map) nil (map) nil))))
+      (pack-lit-f64s (reverse (LitAcc-list64 la)) (pack-lit-f32s (reverse (LitAcc-list32 la)) rp))))
 
   ;; Split exact 64-bit unsigned `int` into `(lo32 . hi32)` fixnum pair.
   (def u64-halves ((u int)) -> (pair i64 i64) (pc/u64-halves u))
@@ -1137,19 +1075,7 @@
 
   ;; Pack all `KConst` tables of `p` under symbols `Lconst_<region-name>`.
   (def ro-pack-const-inits ((p sc/Program) (cs (list sc/ConstInit)) (rp RoPool)) -> RoPool
-    (if (null cs) rp
-      (let* ((ci (car cs))
-             (rn (sc/constinit-region ci))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
-        (if (null r) (ro-pack-const-inits p (cdr cs) rp)
-          (let* ((el (ir/region-elem r))
-                 (al (ir/region-align r))
-                 (bs (ro-pack-vals el (sc/constinit-values ci)))
-                 (rbytes (ir/region-bytes r))
-                 (full (if (fx< (len bs) rbytes)
-                         (cat bs (zeros-str (strbuf-new (fx- rbytes (len bs))) (fx- rbytes (len bs))))
-                         bs)))
-            (ro-pack-const-inits p (cdr cs) (ro-add rp (cat "Lconst_" rn) al full)))))))
+    (ro-add-tables rp (pc/const-init-tables p cs nil)))
 
   ;; Pack O(1) `.rodata` parameter metadata table (`Lparam_meta`, 32 bytes per param).
   (def ro-pack-param-meta ((p sc/Program) (rp RoPool)) -> RoPool
@@ -1159,9 +1085,4 @@
                 (pc/ro-pack-param-meta-bytes "x64_enc" p ps)))))
 
   ;; Pack every bank's `log_to_phys` mapping into `.rodata` as `Lbank_l2p_<id>`.
-  (def ro-pack-bank-l2p ((bs (list sc/BankSpec)) (rp RoPool)) -> RoPool
-    (if (null bs) rp
-      (let* ((bk (car bs))
-             (id (str (sc/bankspec-id bk)))
-             (data (ro-pack-u32s (sc/bankspec-log-to-phys bk))))
-        (ro-pack-bank-l2p (cdr bs) (ro-add rp (cat "Lbank_l2p_" id) 16 data))))))
+  (def ro-pack-bank-l2p ((bs (list sc/BankSpec)) (rp RoPool)) -> RoPool (ro-add-tables rp (pc/bank-l2p-tables bs nil))))

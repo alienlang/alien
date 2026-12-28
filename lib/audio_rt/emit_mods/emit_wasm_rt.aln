@@ -759,30 +759,14 @@
   ;; True when expression `e` has no per-frame side effects/inputs/loads (pure over promoted locals/constants).
   (def- expr-seg-pure-p ((e ir/Expr)) -> bool
     (match e
-      ((ir/XF32 _) t) ((ir/XF64 _) t) ((ir/XInt _ _) t) ((ir/XVar _) t) ((ir/XIdx _) t)
-      ((ir/XFBin _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
-      ((ir/XFUn _ _ a) (expr-seg-pure-p a))
-      ((ir/XFma _ a b c) (and (expr-seg-pure-p a) (expr-seg-pure-p b) (expr-seg-pure-p c)))
-      ((ir/XFCmp _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
-      ((ir/XIBin _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
-      ((ir/XIUn _ _ a) (expr-seg-pure-p a))
-      ((ir/XICmp _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
-      ((ir/XSelect _ m a b) (and (expr-seg-pure-p m) (expr-seg-pure-p a) (expr-seg-pure-p b)))
-      ((ir/XGuard _ a r) (and (expr-seg-pure-p a) (expr-seg-pure-p r)))
-      ((ir/XCvt _ _ _ a) (expr-seg-pure-p a))
-      ((ir/XSplat _ a) (expr-seg-pure-p a))
-      ((ir/XExtract _ _ a) (expr-seg-pure-p a))
-      ((ir/XInsert _ _ a v) (and (expr-seg-pure-p a) (expr-seg-pure-p v)))
-      ((ir/XHadd _ a) (expr-seg-pure-p a))
-      (_ nil)))
+      ((or (ir/XLoad _ _ _) (ir/XIn _) (ir/XBlockIn _ _) (ir/XDelayRead _ _)) nil)
+      (_ (ir/all-sub-p x e (expr-seg-pure-p x)))))
 
   ;; True when statements `ss` are pure segment-invariant computations + `SOut 0` writes (no loads/stores/delays/inputs).
   (def stmts-seg-pure-p ((ss (list ir/Stmt))) -> bool
     (if (null ss) t
       (and (match (car ss)
-             ((ir/SLet _ _ e) (expr-seg-pure-p e))
-             ((ir/SSet _ e) (expr-seg-pure-p e))
-             ((ir/SOut 0 e) (expr-seg-pure-p e))
+             ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut 0 e)) (expr-seg-pure-p e))
              (_ nil))
            (stmts-seg-pure-p (cdr ss)))))
 

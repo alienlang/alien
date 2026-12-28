@@ -18,6 +18,7 @@
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
+  (import audio_rt.pack_common :as pc)
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_buf :as buf)
 
@@ -25,44 +26,13 @@
   (def bank-sched-base ((p sc/Program)) -> i64
     (es/bank-sched-base-native p))
 
-  ;; Pack all `ResetInit` images into `rp` as `Lreset_<rn>`.
-  (def- pack-resets ((p sc/Program) (rs (list sc/ResetInit)) (rp buf/RoPool)) -> buf/RoPool
-    (if (null rs) rp
-      (let* ((ri (car rs))
-             (rn (sc/resetinit-region ri))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
-        (if (or (null r) (null (sc/resetinit-values ri)))
-          (pack-resets p (cdr rs) rp)
-          (pack-resets p (cdr rs) (buf/ro-add rp (cat "Lreset_" rn) 16
-                                              (buf/ro-pack-vals (ir/region-elem r) (sc/resetinit-values ri))))))))
-
-  ;; Pack all non-empty `TableSpec` default arrays into `rp` as `Ltbl_def_<id>`.
-  (def- pack-tbl-defs ((ts (list sc/TableSpec)) (rp buf/RoPool)) -> buf/RoPool
-    (if (null ts) rp
-      (let ((tb (car ts)))
-        (if (null (sc/tablespec-defaults tb))
-          (pack-tbl-defs (cdr ts) rp)
-          (pack-tbl-defs (cdr ts) (buf/ro-add rp (cat "Ltbl_def_" (str (sc/tablespec-id tb))) 16
-                                              (buf/ro-pack-f32s (sc/tablespec-defaults tb))))))))
-
-  ;; Pack all non-empty `BankSpec` default coefficient arrays into `rp` as `Lbk_def_<id>`.
-  (def- pack-bk-defs ((bs (list sc/BankSpec)) (rp buf/RoPool)) -> buf/RoPool
-    (if (null bs) rp
-      (let ((bk (car bs)))
-        (if (null (sc/bankspec-defaults bk))
-          (pack-bk-defs (cdr bs) rp)
-          (pack-bk-defs (cdr bs) (buf/ro-add rp (cat "Lbk_def_" (str (sc/bankspec-id bk))) 16
-                                             (buf/ro-pack-f32s (sc/bankspec-defaults bk))))))))
-
   ;; Pack all runtime `.rodata` tables (`KConst`, `Lparam_meta`, `Lbank_l2p_*`, `Lreset_*`, `Ltbl_def_*`, `Lbk_def_*`).
   (def ro-pack-runtime-tables ((p sc/Program)) -> buf/RoPool
     (let* ((rp0 (buf/ro-new))
            (rp1 (buf/ro-pack-const-inits p (sc/program-consts p) rp0))
            (rp2 (buf/ro-pack-param-meta p rp1))
-           (rp3 (buf/ro-pack-bank-l2p (sc/program-banks p) rp2))
-           (rp4 (pack-resets p (sc/program-resets p) rp3))
-           (rp5 (pack-tbl-defs (sc/program-tables p) rp4)))
-      (pack-bk-defs (sc/program-banks p) rp5)))
+           (rp3 (buf/ro-pack-bank-l2p (sc/program-banks p) rp2)))
+      (buf/ro-add-tables rp3 (pc/startup-tables p))))
 
   ;; ---- Shared inline primitives (slab check, stat bump, param apply, bank state resets) ----
 

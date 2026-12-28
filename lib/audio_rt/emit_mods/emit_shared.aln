@@ -17,6 +17,7 @@
     match-single-frame-sfi match-single-frame-cascade
     block-buffer-regions delay-regions delay-index build-delay-map count-frame-steps
     align16 xf-region-remap bank-sched-base-native layout-hash-halves
+    cas-chans-loops ro-wires-in-p touts-to-stmts gemv-regs peel-iexpr-const
     finite-float-lit best-scored-key find-region-reset)
 
   (import audio_rt.ir :as ir)
@@ -53,6 +54,11 @@
   (def split-n-stmts ((ss (list ir/Stmt)) (k i64) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
     (if (or (fx<= k 0) (null ss)) (cons (reverse acc) ss)
       (split-n-stmts (cdr ss) (fx- k 1) (cons (car ss) acc))))
+
+  ;; Turn `(port . expr)` tail outputs into `SOut` statements.
+  (def touts-to-stmts ((ts (list (pair i64 ir/Expr))) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ts) (reverse acc)
+      (touts-to-stmts (cdr ts) (cons (ir/SOut (car (car ts)) (cdr (car ts))) acc))))
 
   ;; Precompute `step-idx -> (map out-port bool)` of statically non-NaN output ports for all non-XF steps in one O(|IR|) pass.
   (def- precompute-nn-loop ((xfm (map i64 bool)) (sts (list ir/Step)) (si i64) (acc (map i64 (map i64 bool))))
@@ -211,17 +217,17 @@
   ;; Infer result type of `e` using variable-type lookup callback `var-ty`.
   (def expr-ty ((var-ty (fn (str) ir/Ty)) (e ir/Expr)) -> ir/Ty
     (match e
-      ((ir/XF32 _) (ir/TF32)) ((ir/XF64 _) (ir/TF64)) ((ir/XInt ty _) ty)
       ((ir/XVar nm) (funcall var-ty nm))
-      ((ir/XLoad ty _ _) ty) ((ir/XIdx _) (ir/TI32))
-      ((ir/XFBin _ ty _ _) ty) ((ir/XFUn _ ty _) ty) ((ir/XFma ty _ _ _) ty)
+      ((or (ir/XF32 _) (ir/XIn _) (ir/XBlockIn _ _) (ir/XDelayRead _ _)) (ir/TF32))
+      ((ir/XF64 _) (ir/TF64))
+      ((ir/XIdx _) (ir/TI32))
+      ((ir/XICmp _ _ _ _) (ir/TMask))
       ((ir/XFCmp _ ty _ _) (match ty ((ir/TF32x4) (ir/TMask4)) ((ir/TF64x2) (ir/TMask2)) (_ (ir/TMask))))
-      ((ir/XIBin op ty _ _) (match op ((ir/IMul64S) (ir/TI64)) ((ir/IMul64U) (ir/TI64)) (_ ty)))
-      ((ir/XIUn _ ty _) ty) ((ir/XICmp _ _ _ _) (ir/TMask))
-      ((ir/XSelect ty _ _ _) ty) ((ir/XGuard ty _ _) ty) ((ir/XCvt _ _ to _) to)
-      ((ir/XSplat ty _) ty) ((ir/XExtract ty _ _) (ir/ty-scalar ty)) ((ir/XInsert ty _ _ _) ty)
-      ((ir/XHadd ty _) (ir/ty-scalar ty))
-      ((ir/XIn _) (ir/TF32)) ((ir/XBlockIn _ _) (ir/TF32)) ((ir/XDelayRead _ _) (ir/TF32))))
+      ((ir/XIBin op ty _ _) (match op ((or (ir/IMul64S) (ir/IMul64U)) (ir/TI64)) (_ ty)))
+      ((or (ir/XExtract ty _ _) (ir/XHadd ty _)) (ir/ty-scalar ty))
+      ((or (ir/XInt ty _) (ir/XLoad ty _ _) (ir/XFBin _ ty _ _) (ir/XFUn _ ty _) (ir/XFma ty _ _ _) (ir/XIUn _ ty _)
+           (ir/XSelect ty _ _ _) (ir/XGuard ty _ _) (ir/XCvt _ _ ty _) (ir/XSplat ty _) (ir/XInsert ty _ _ _))
+       ty)))
 
   ;; True when exact integer `v` fits inside signed 32-bit `[-2^31, 2^31 - 1]` with no wraparound.
   (def fits-i32-p ((v int)) -> bool (and (>= v -2147483648) (<= v 2147483647)))
@@ -238,6 +244,17 @@
       ((ir/IMulc c a) (cat "(*" (str c) "," (iexpr-key a) ")"))
       ((ir/IMask k a) (cat "(&" (str k) "," (iexpr-key a) ")"))
       ((ir/IClamp lo hi a) (cat "([" (str lo) ":" (str hi) "]" (iexpr-key a) ")"))))
+
+  ;; Peel non-negative constant addend out of `ix` (unchecked recursive helper; caller verified no neg `IMulc`).
+  (def peel-iexpr-const ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
+    (match ix
+      ((ir/IConst c) (if (fx>= c 0) (cons nil c) (cons ix 0)))
+      ((ir/IAdd a b)
+       (let* ((pa (peel-iexpr-const a)) (pb (peel-iexpr-const b)) (s (fx+ (cdr pa) (cdr pb))))
+         (if-some (ba (car pa))
+           (if-some (bb (car pb)) (cons (ir/IAdd ba bb) s) (cons ba s))
+           (if-some (bb (car pb)) (cons bb s) (cons nil s)))))
+      (_ (cons ix 0))))
 
   ;; Peel constant element offset from `ix` when the sum fits in signed 32-bit.
   (def peel-add-const ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
@@ -260,9 +277,7 @@
       ((ir/IConst _) t)
       ((ir/IVar nm) (or (map-get avail nm) nil))
       ((ir/IAdd a b) (and (ix-vars-ok-p a avail) (ix-vars-ok-p b avail)))
-      ((ir/IMulc _ a) (ix-vars-ok-p a avail))
-      ((ir/IMask _ a) (ix-vars-ok-p a avail))
-      ((ir/IClamp _ _ a) (ix-vars-ok-p a avail))))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (ix-vars-ok-p a avail))))
 
   ;; True when `ix` is worth caching in a spare GPR (not a bare `IVar` or `IConst`).
   (def ix-nontrivial-p ((ix ir/IExpr)) -> bool
@@ -314,23 +329,12 @@
                   ((ir/IConst ca)
                    (match b1
                      ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
-                     ((ir/IAdd (ir/IConst c2) r)
-                      (if (fits-i32-p (+ ca c2))
-                        (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                        (ir/IAdd a1 b1)))
-                     ((ir/IAdd r (ir/IConst c2))
+                     ((or (ir/IAdd (ir/IConst c2) r) (ir/IAdd r (ir/IConst c2)))
                       (if (fits-i32-p (+ ca c2))
                         (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
                         (ir/IAdd a1 b1)))
                      (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
-                  ((ir/IAdd (ir/IConst c2) r)
-                   (match b1
-                     ((ir/IConst cb)
-                      (if (fits-i32-p (+ c2 cb))
-                        (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                        (ir/IAdd a1 b1)))
-                     (_ (ir/IAdd a1 b1))))
-                  ((ir/IAdd r (ir/IConst c2))
+                  ((or (ir/IAdd (ir/IConst c2) r) (ir/IAdd r (ir/IConst c2)))
                    (match b1
                      ((ir/IConst cb)
                       (if (fits-i32-p (+ c2 cb))
@@ -413,6 +417,10 @@
     (coff i64)
     (fused bool))
 
+  ;; Accumulator registers of `gs`, most recent first.
+  (def gemv-regs ((gs (list GemvStep)) (acc (list i64))) -> (list i64)
+    (if (null gs) acc (gemv-regs (cdr gs) (cons (GemvStep-reg (car gs)) acc))))
+
   ;; Look up region descriptor `rn` in `rs`, or `nil`.
   (def find-reg-loop ((rs (list ir/Region)) (rn str)) -> (? ir/Region)
     (cond ((null rs) nil) ((equal (ir/region-name (car rs)) rn) (car rs)) (t (find-reg-loop (cdr rs) rn))))
@@ -440,9 +448,7 @@
       ((ir/IConst _) t)
       ((ir/IVar nm) (not (equal nm vn)))
       ((ir/IAdd a b) (and (ix-free-p a vn) (ix-free-p b vn)))
-      ((ir/IMulc _ a) (ix-free-p a vn))
-      ((ir/IMask _ a) (ix-free-p a vn))
-      ((ir/IClamp _ _ a) (ix-free-p a vn))))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (ix-free-p a vn))))
 
   ;; Split `ix` into `(inv-ix . (stride . coff))` where `ix == inv-ix + stride * vn + coff`, or `nil`.
   (def split-lin-ix ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr (pair i64 i64)))
@@ -659,7 +665,7 @@
   ;; ---- Shared Bulk Readout Matchers ----
 
   ;; True when every wire in `ws` is `(sc/WireIn _)`.
-  (def- ro-wires-in-p ((ws (list sc/Wire))) -> bool
+  (def ro-wires-in-p ((ws (list sc/Wire))) -> bool
     (cond ((null ws) t) ((match (car ws) ((sc/WireIn _) t) (_ nil)) (ro-wires-in-p (cdr ws))) (t nil)))
 
   ;; True when all `SKBlock` steps in `sts`/`sws` read only `WireIn` (no `WireOut` feedback).
@@ -692,6 +698,15 @@
       (t (match (car ws)
            ((sc/WireIn c) (and (fx= c ch) (direct-inputs-p (cdr ws) (fx+ ch 1) ci)))
            (_ nil)))))
+
+  ;; Backward branches emitted for cascade channels `cs`: 6 per lockstep pair, 4 per widened channel, else 2.
+  (def cas-chans-loops ((hoist (list ir/Stmt)) (cs (list opt/CascadeChan)) (acc i64)) -> i64
+    (cond
+      ((null cs) acc)
+      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
+       (cas-chans-loops hoist (cdr (cdr cs)) (fx+ acc 6)))
+      (t (cas-chans-loops hoist (cdr cs)
+           (fx+ acc (if (not (null (opt/cas-widen-f32x4 hoist (car cs)))) 4 2))))))
 
   ;; Only the candidate bank may have an active crossfade.
   (def- other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
@@ -751,8 +766,7 @@
                            (_ t)))))
                    ((ir/SIf _ th el)
                     (or (ro-stmts-bad-cursor-p th rn idx-off bsz) (ro-stmts-bad-cursor-p el rn idx-off bsz)))
-                   ((ir/SFor _ _ body) (ro-stmts-bad-cursor-p body rn idx-off bsz))
-                   ((ir/SLoopExit _ _ _ body) (ro-stmts-bad-cursor-p body rn idx-off bsz))
+                   ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body)) (ro-stmts-bad-cursor-p body rn idx-off bsz))
                    (_ nil))))
         (or hit (ro-stmts-bad-cursor-p (cdr ss) rn idx-off bsz)))))
 
