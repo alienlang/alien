@@ -1,7 +1,7 @@
 ;;; Depth and colorspace conversions, tensor normalization, subnormal scales, and Netpbm for the image suite.
 
 (module image_mods.conversions_pnm
-  (export test-conversions test-rgbx-conversions test-normalize test-pnm test-subnormal-std)
+  (export test-conversions test-rgbx-conversions test-normalize test-pnm test-pnm-reader test-subnormal-std)
   (import result :as res)
   (import image :as img)
   (import image_pnm :as pnm)
@@ -81,6 +81,33 @@
            (near-f64? (f32-vec-ref chw 3) -0.5 0.0001)
            (near-f64? (f32-vec-ref chw16 1) 1.0 0.0001)
            bad-len bad-zero bad-lay)))
+
+  ;; Checks each raw PNM decoder result and reports the input and exact mismatch.
+  (def- check-pnm-reader ((rows (list (tuple str i64 str)))) -> bool
+    (match rows
+      (nil t)
+      ((cons row rest)
+       (let* ((input (at row 0))
+              (expected (at row 2))
+              (actual (match (pnm/pnm-parse-raw input (at row 1) 16 16 16)
+                        ((res/Err e) e)
+                        ((res/Ok im)
+                         (cat (str (at im 0)) "x" (str (at im 1)) " sample[0]="
+                              (str (u8-vec-ref (at im 5) 0)))))))
+         (if (equal actual expected)
+           (check-pnm-reader rest)
+           (error (cat "FAIL: test-pnm-reader " (str input) " expected " expected ", got " actual)))))))
+
+  ;; Covers exact digit and accumulator boundaries through the raw decoder.
+  (def test-pnm-reader () -> bool
+    (check-pnm-reader
+      (list (vec "P2\n9 1\n255\n19 2 3 4 5 6 7 8 0\n" 16 "9x1 sample[0]=19")
+            (vec "P2\n1 1\n255\n:\n" 16 "pnm: invalid or truncated ASCII sample")
+            (vec "P2\n1 1\n255\n  \n" 16 "pnm: invalid or truncated ASCII sample")
+            ;; Limits on either side pin the accepted width without allocating a large raster.
+            (vec "P2\n1000000009 1\n255\n" 1000000008 "pnm: dimensions exceed limit")
+            (vec "P2\n1000000009 1\n255\n" 1000000009 "pnm: pixel count exceeds limit")
+            (vec "P2\n1000000010 1\n255\n" 1000000010 "pnm: invalid dimensions"))))
 
   ;; Tests PPM/PGM P2/P3/P5/P6 decoding, comments, maxval scaling, encoding round-trip, and malformed rejections.
   (def test-pnm () -> bool
