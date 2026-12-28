@@ -294,6 +294,36 @@
                                    "none" "1" "1" "1" lr eps "0" "0" "1"))
     (append (down e hw) (down e ha))))
 
+;; The product rounds to 1.0 in f32; subtracting it unrounded leaves a negative residual.
+(def- check-step-rounding! ((e Env) (dt str)) -> bool (!ffi !dyn)
+  (let* ((w (up! e dt '(1.0)))
+         (acc (up! e "f32" '(0.0)))
+         (g (up! e "f32" (list (f64+ 1.0 (f64/ 1.0 8388608.0)))))
+         (edge (up! e "i32" '(0 1))))
+    (run e "TBE_BWD_ADAGRAD" (list w acc g edge (up! e "i32" '(0)) edge
+                                   "none" "1" "1" "1" "1.99999988079071044921875" "1" "0" "0" "1"))
+    (check (cat dt " step rounds product before subtraction") 0
+           (ffi-read-u16 (rt/tensorslot-host-ptr (slot-of e w)) 0))))
+
+;; Byte-exact nearest-even step across two tables with empty second bags and one untouched row.
+(def- check-nearest-step! ((e Env) (dt str) (dim i64) (lr str) (step f64)) -> bool (!ffi !dyn)
+  (let* ((row (cons 1.0 (cons -0.0 (repeat -1.0 (fx- dim 2) nil))))
+         (untouched (repeat 7.0 dim nil))
+         (neg (repeat -1.0 dim nil))
+         (pos (repeat 1.0 dim nil))
+         (w (up! e dt (append row (append untouched row))))
+         (acc (up! e "f32" '(0.0 0.0 0.0)))
+         (want (up! e dt (append (ref-step row neg step) (append untouched (ref-step row pos step)))))
+         (out (slot-of e w))
+         (expected (slot-of e want)))
+    (run e "TBE_BWD_ADAGRAD"
+         (list w acc (up! e "f32" (append neg (append pos (repeat 13.0 (fx* dim 2) nil))))
+               (up! e "i64" '(0 1 3)) (up! e "i32" '(0 1)) (up! e "i64" '(0 1 1 2 2))
+               "none" "2" "2" (str dim) lr "1" "0" "0" "1"))
+    (check (cat dt " nearest-even weight bytes") t
+           (ffi-memeq (rt/tensorslot-host-ptr out) 0 (rt/tensorslot-host-ptr expected) 0 (rt/tensorslot-nbytes out)))
+    (check (cat dt " only the touched rows accumulate") '(1.0 0.0 1.0) (down e acc))))
+
 ;; Covers deduplication, decay, and the edge cases of a single update.
 (def- test-backward! ((e Env)) -> bool (!ffi !dyn)
   (let* ((w (up! e "f32" '(1.0 2.0)))
@@ -308,6 +338,11 @@
     (check-adagrad! e nil nil 0.01)
     (check-adagrad! e '(2.0 -1.0 0.5 0.75 1.5 -0.25) nil 0.0)
     (check-adagrad! e '(2.0 -1.0 0.5 0.75 1.5 -0.25) t 0.125)
+    (check-nearest-step! e "f32" 16 "0" 0.0)
+    (check-nearest-step! e "bf16" 17 "0.0078125" 0.00390625)
+    (check-nearest-step! e "f16" 32 "0.0009765625" 0.00048828125)
+    (check-step-rounding! e "bf16")
+    (check-step-rounding! e "f16")
     (check "zero gradient leaves the row alone" '(3.0 7.0) (tiny-step! e 3.0 7.0 0.0 "1" "1"))
     (check "gradient whose square underflows still steps" (list (f32-round -1e-30) 1.0)
            (f32s (tiny-step! e 0.0 1.0 1e-30 "1" "1e-30")))
