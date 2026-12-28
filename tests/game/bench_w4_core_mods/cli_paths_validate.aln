@@ -1,0 +1,16 @@
+;;; tests/game/bench_w4_core_mods/cli_paths_validate.aln -- validate-path and excerpt checks for cli_paths.aln.
+
+(module bench_w4_core_mods.cli_paths_validate
+  (import bench_w4_core :as core)
+  (import bench_w4_core_mods.common :only (err-has? expect))
+  (export check-paths)
+
+  ;; Verifies validate-path and excerpt.
+  (def check-paths () -> bool
+    (and
+      (expect (err-has? (core/validate-path "out" "") "must not be empty") "empty path")
+      (expect (err-has? (core/validate-path "out" (cat "a" (bytes-byte 0) "b")) "control bytes") "NUL path")
+      (expect (err-has? (core/validate-path "out" (cat "a" (bytes-byte 127))) "control bytes") "DEL path")
+      (expect (err-has? (core/validate-path "out" (cat "a" (bytes-byte 9) "b")) "control bytes") "TAB path")
+      (expect (equal (core/excerpt (cat "  ok" (bytes-byte 1) "\nline\t2  ")) "ok? line 2") "excerpt sanitizes")))
+)

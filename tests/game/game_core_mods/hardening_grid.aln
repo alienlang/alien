@@ -1,0 +1,19 @@
+;;; tests/game/game_core_mods/hardening_grid.aln -- Tile, brick and path checks for hardening.aln.
+
+(module game_core_mods.hardening_grid
+  (import game.worlds :as gworld)
+  (import game.procgen :as gproc)
+  (import game.grid_path :as gpath)
+  (export check-grid-guards)
+
+  ;; Verify that short cells, negative rows and overflowing grids fail closed.
+  (def check-grid-guards () -> i64
+    (cond
+      ;; procgen.aln short cells OOB guard
+      ((gproc/procgen-tile-open? (u8-vec-make 5 0) 5 8) 619)
+      ;; worlds.aln negative row modulo
+      ((not (fx= (gworld/world-brick-color 0 -8) (gworld/world-brick-color 0 4))) 623)
+      ;; grid_path.aln 61-bit w*h overflow must fail closed to nil instead of trapping OOB
+      ((not (null (gpath/grid-bfs-next-step 1073741824 2147483648 (u8-vec-make 16 0) 0 0 1 0))) 624)
+      (t 0)))
+)

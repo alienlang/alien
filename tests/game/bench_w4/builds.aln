@@ -1,0 +1,25 @@
+;;; tests/game/bench_w4/builds.aln -- Strict native builds and the Wasm32 kernel build of bench_w4_test.aln.
+
+(module bench_w4.builds
+  (import bench_w4.support :only (StrList tool!))
+  (export build-targets)
+
+  ;; Builds the core, its checks, the runner (runner-bin) and the Wasm32 kernels (wasm-f).
+  (def build-targets ((repo str) (tmp str) (libs-core StrList) (runner-src str) (runner-bin str) (wasm-f str)) -> bool !exec
+    (let* ((core-bin (cat tmp "/w4_core_bin"))
+           (checks-bin (cat tmp "/w4_checks_bin"))
+           (alien-bin (cat repo "/build/alien"))
+           (core-src (cat repo "/bench/games/bench_w4_core.aln"))
+           (checks-src (cat repo "/tests/game/bench_w4_core_checks.aln"))
+           (libs-chk (append libs-core (list "--lib-dir" (cat repo "/tests/game")))))
+      ;; Strict builds: --caps none on core & checks; --strict-types -O2 --verify-ir on all; Wasm32 kernel build.
+      (tool! (append (list alien-bin) (append libs-core
+               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" core-src "--lib" "--out-obj" core-bin))))
+      (tool! (append (list alien-bin) (append libs-chk
+               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" checks-src "--bin" checks-bin))))
+      (tool! (append (list alien-bin) (append libs-core
+               (list "--strict-types" "-O2" "--verify-ir" "--file" runner-src "--bin" runner-bin))))
+      (tool! (list alien-bin "--target" "wasm32-web" "-O2" "--lib" "--strict-types" "--wasm-strip" "--wasm-no-eh"
+                   "--wasm-min-pages" "16" "--wasm-max-pages" "512" "--lib-dir" (cat repo "/lib")
+                   "--file" (cat repo "/bench/games/bench_kernels_wasm.aln") "--out-obj" wasm-f))))
+)
