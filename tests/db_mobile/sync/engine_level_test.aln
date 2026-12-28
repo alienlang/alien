@@ -23,6 +23,7 @@
 (import db_mobile.step_state :as ss)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as srch)
+(import sync_fixtures :as f)
 
 ;; ---------------------------------------------------------------------------
 ;; A device: files on the simulated store, plus the last ADMQ session
@@ -40,14 +41,11 @@
 
 ;; Decimal text of a number that is not negative.
 (def- num ((n i64)) -> str (cd/u60-to-dec n))
-;; Fail the test with the name of the case.
-(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
-;; Value of a result that must be Ok.
-(defmacro must (name expr) `(match ,expr ((res/Ok v#) v#) ((res/Err _) (error (cat "FAIL: " ,name)))))
 
-;; Device with another store, session, or number.
+;; Device with another store, session, or number, and the next n numbers skipped after another store.
 (def- with-fs ((d Dev) (fs st/SimFs)) -> Dev (make-dev fs (dev-cs d) (dev-prof d) (dev-n d)))
 (def- with-cs ((d Dev) (cs srch/SearchState)) -> Dev (make-dev (dev-fs d) cs (dev-prof d) (dev-n d)))
+(def- after ((d Dev) (fs st/SimFs) (n i64)) -> Dev (make-dev fs (dev-cs d) (dev-prof d) (fx+ (dev-n d) n)))
 (def- bump ((d Dev)) -> Dev (make-dev (dev-fs d) (dev-cs d) (dev-prof d) (fx+ (dev-n d) 1)))
 
 ;; Eight-byte log salt and log file name of a sequence number.
@@ -57,11 +55,11 @@
 ;; File bytes ("" when absent), and a durable write of a file.
 (def- file ((d Dev) (nm str)) -> str (st/sim-get-pending (dev-fs d) (DB) (ED) nm))
 (def- put-file ((d Dev) (nm str) (bs str)) -> Dev
-  (with-fs d (must "flush" (st/sim-flush-data (must "write" (st/sim-write (dev-fs d) (DB) (ED) nm bs))
+  (with-fs d (f/must "flush" (st/sim-flush-data (f/must "write" (st/sim-write (dev-fs d) (DB) (ED) nm bs))
                                               (DB) (ED) (sg/DUR-MODE-FULL)))))
 ;; Delete files.
 (def- drop-files ((d Dev) (xs (list str))) -> Dev
-  (if (null xs) d (drop-files (with-fs d (must "unlink" (st/sim-unlink-step (dev-fs d) (DB) (ED) (car xs)))) (cdr xs))))
+  (if (null xs) d (drop-files (with-fs d (f/must "unlink" (st/sim-unlink-step (dev-fs d) (DB) (ED) (car xs)))) (cdr xs))))
 ;; Names of all files, and the names and bytes of the files xs as one text.
 (def- names ((fs st/SimFs)) -> (list str)
   (match (st/sim-list fs (DB) (ED)) ((st/ListOk xs) xs) (_ (error "list"))))
@@ -76,8 +74,8 @@
 
 ;; Run one ADMQ operation through the binary protocol.
 (def- call ((cs srch/SearchState) (op i64) (args (vec pr/Mv))) -> Reply
-  (let* ((o (srch/search-step-raw cs (must "encode" (pr/admq-encode op (pr/MvList args)))))
-         (m (must "decode" (pr/admr-decode (srch/searchstepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))))
+  (let* ((o (srch/search-step-raw cs (f/must "encode" (pr/admq-encode op (pr/MvList args)))))
+         (m (f/must "decode" (pr/admr-decode (srch/searchstepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))))
          (xs (sc/mv-as-list (pr/msg-body m))))
     (make-reply (srch/searchstepout-state o) (pr/msg-code m) (if (null xs) (vec) xs))))
 ;; The same for an operation that must succeed.
@@ -89,7 +87,7 @@
 (def- r-int ((r Reply) (i i64)) -> i64 (match (vec-ref (reply-xs r) i) ((pr/MvInt n) n) (_ (error "r-int"))))
 (def- r-str ((r Reply) (i i64)) -> str
   (match (vec-ref (reply-xs r) i) ((pr/MvBytes b) b) ((pr/MvStr s) s) ((pr/MvNull) "") (_ (error "r-str"))))
-(def- r-strs ((r Reply) (i i64)) -> (list str) (must "r-strs" (sc/mv-to-str-list (vec-ref (reply-xs r) i))))
+(def- r-strs ((r Reply) (i i64)) -> (list str) (f/must "r-strs" (sc/mv-to-str-list (vec-ref (reply-xs r) i))))
 
 ;; Core state, engine and register store of an open device.
 (def- cst ((d Dev)) -> core/CoreState (srch/searchstate-core (dev-cs d)))
@@ -101,17 +99,15 @@
   (vec (pr/MvInt tid) (pr/MvInt 1) (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.0))))) (pr/MvBool nil)
        (pr/MvInt 0) (pr/MvBool nil)))
 
-;; Load the listed segments, then the logs.
+;; Load one file of kind 0 (segment) or 1 (log), or end the loading; load the listed segments, then the logs.
+(def- load1 ((cs srch/SearchState) (kind i64) (nm str) (bs str) (end bool)) -> srch/SearchState
+  (reply-cs (ok cs (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes bs) (pr/MvBool end)))))
 (def- load-segs ((d Dev) (cs srch/SearchState) (xs (list sg/SegEntry))) -> srch/SearchState
   (if (null xs) cs
-    (let ((nm (sg/segentry-name (car xs))))
-      (load-segs d (reply-cs (ok cs (pr/OP-LOAD) (vec (pr/MvInt 0) (pr/MvStr nm) (pr/MvBytes (file d nm)) (pr/MvBool nil))))
-                 (cdr xs)))))
+    (let ((nm (sg/segentry-name (car xs)))) (load-segs d (load1 cs 0 nm (file d nm) nil) (cdr xs)))))
 (def- load-logs ((d Dev) (cs srch/SearchState) (xs (list sg/LogEntry))) -> srch/SearchState
-  (if (null xs) (reply-cs (ok cs (pr/OP-LOAD) (vec (pr/MvInt 1) (pr/MvStr "") (pr/MvBytes "") (pr/MvBool t))))
-    (let ((nm (sg/logentry-name (car xs))))
-      (load-logs d (reply-cs (ok cs (pr/OP-LOAD) (vec (pr/MvInt 1) (pr/MvStr nm) (pr/MvBytes (file d nm)) (pr/MvBool nil))))
-                 (cdr xs)))))
+  (if (null xs) (load1 cs 1 "" "" t)
+    (let ((nm (sg/logentry-name (car xs)))) (load-logs d (load1 cs 1 nm (file d nm) nil) (cdr xs)))))
 
 ;; Show each unlisted higher log to the inspection until it asks for none.
 (def- inspect-rest ((d Dev) (r Reply)) -> srch/SearchState
@@ -119,10 +115,11 @@
     (let* ((nm (car (r-strs r 4))) (one (pr/MvList (vec (pr/MvInt (rc/parse-log-seq nm)) (pr/MvBytes (file d nm))))))
       (inspect-rest d (ok (reply-cs r) (pr/OP-INSPECT) (vec (pr/MvNull) (pr/MvList (vec one)) (pr/MvInt 64)))))))
 
-;; Newest manifest in the files.
-(def- man ((fs st/SimFs)) -> sg/Manifest
-  (sg/slotpick-manifest (must "select" (rc/open-select (st/sim-get-pending fs (DB) (ED) "manifest.0")
-                                                       (st/sim-get-pending fs (DB) (ED) "manifest.1")))))
+;; Newest manifest in the files, with its slot.
+(def- newest ((fs st/SimFs)) -> sg/SlotPick
+  (f/must "select" (rc/open-select (st/sim-get-pending fs (DB) (ED) "manifest.0")
+                                   (st/sim-get-pending fs (DB) (ED) "manifest.1"))))
+(def- man ((fs st/SimFs)) -> sg/Manifest (sg/slotpick-manifest (newest fs)))
 
 ;; Write a checkpoint, publish it and delete what it replaces.
 (def- ckpt ((d Dev)) -> Dev
@@ -197,34 +194,28 @@
     (if (fx= (reply-code r) (sc/STATUS-INDEX-UNAVAILABLE)) -1
       (match (vec-ref (reply-xs r) 2) ((pr/MvList v) (vec-len v)) (_ (error "hits"))))))
 
-;; ---------------------------------------------------------------------------
-;; Databases and their logical state
-;; ---------------------------------------------------------------------------
+;; Table with columns id and one text; synced tables 1 (cells) and 2 (whole rows), and local table 5.
+(def- table ((tid i64) (gran val/SyncGran)) -> val/MobileTable (f/not-null-table tid gran (list 'str) 256))
+(def- local ((tid i64)) -> val/MobileTable (table tid (val/SyncLocal)))
+(def- tables () -> (list val/MobileTable) (list (table 1 (val/SyncCell)) (table 2 (val/SyncRow)) (local 5)))
 
-;; Table with columns id and title.
-(def- table ((tid i64) (gran val/SyncGran)) -> val/MobileTable
-  (val/make-mobiletable
-    (dbt/make-tableschema tid (cat "t" (num tid)) 1 "id"
-      (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "title" 'str nil "")) nil
-      (match gran ((val/SyncRow) 'row) ((val/SyncCell) 'cell) ((val/SyncLocal) 'local)))
-    (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 256)) gran nil 0))
-;; Synced tables 1 (cells) and 2 (whole rows), and local table 5.
-(def- tables () -> (list val/MobileTable) (list (table 1 (val/SyncCell)) (table 2 (val/SyncRow)) (table 5 (val/SyncLocal))))
-
-;; A closed new database with replica id rid.
+;; A closed new database with replica id rid; one of the core profile with all tables, and one with local table 5 only.
 (def- new-dev ((prof i64) (rid i64) (ts (list val/MobileTable))) -> Dev
-  (make-dev (sm/simdb-fs (must "create" (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot-1") (DB) (ED) ts 1
-                                          (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 16777216 1048576 rid (salt 1) (FREE))))
+  (make-dev (sm/simdb-fs (f/must "create" (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot-1") (DB) (ED) ts 1
+                                            (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 16777216 1048576 rid (salt 1) (FREE))))
             (srch/search-state-new prof (pr/ADMP-MAX-HEAP-BYTES)) prof 2))
+(def- core-dev () -> Dev (new-dev (sc/PROFILE-CORE) 11 (tables)))
+(def- local-dev () -> Dev (new-dev (sc/PROFILE-CORE) 11 (list (local 5))))
 ;; Two live rows and a delete marker in a synced table, one row in the local table, group joined.
 (def- fill-db ((d Dev) (tid i64)) -> Dev
-  (del-row (put-row (put-row (put-row (put-row (join (open d)) tid 1 "alpha one") tid 2 "alpha two") tid 3 "beta") 5 1 "x") tid 3))
-(def- synced ((tid i64)) -> Dev (fill-db (new-dev (sc/PROFILE-CORE) 11 (tables)) tid))
+  (del-row (put-row (put-row (put-row (put-row (join (open d)) tid 1 "alpha one") tid 2 "alpha two") tid 3 "beta") 5 1 "x") tid
+           3))
+(def- synced ((tid i64)) -> Dev (fill-db (core-dev) tid))
 ;; The same with a search index of table 1.
 (def- indexed () -> Dev (index (fill-db (new-dev (sc/PROFILE-SEARCH) 11 (tables)) 1)))
 ;; Local rows only, with a search index: nothing in the files belongs to sync.
 (def- local-indexed () -> Dev
-  (index (put-row (put-row (open (new-dev (sc/PROFILE-SEARCH) 11 (list (table 1 (val/SyncLocal))))) 1 1 "alpha") 1 2 "beta")))
+  (index (put-row (put-row (open (new-dev (sc/PROFILE-SEARCH) 11 (list (local 1)))) 1 1 "alpha") 1 2 "beta")))
 
 ;; Text of a row set.
 (def- rows-text ((ks (list i64)) (m (map i64 dbt/DbRow)) (acc str)) -> str
@@ -234,13 +225,13 @@
   (if (fx>= i (vec-len vs)) acc (vals-text vs (fx+ i 1) (cat acc "," (dbt/dbval-key-str (vec-ref vs i))))))
 (def- tables-text ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc str)) -> str
   (if (null tids) acc
-    (let ((m (must "rows" (en/tablesnap-rows-checked (get tbls (car tids))))))
+    (let ((m (f/must "rows" (en/tablesnap-rows-checked (get tbls (car tids))))))
       (tables-text (cdr tids) tbls (rows-text (map-keys m) m (cat acc "|" (num (car tids))))))))
 ;; Rows, structures and complete register checkpoint (group, clock, versions, delete markers) of an open device.
 (def- state-of ((d Dev)) -> str
   (let ((tbls (en/dbsnap-tables (en/engine-pub-snap (eng d)))))
     (cat (tables-text (map-keys tbls) tbls "") "#" (num (len (sg/manifest-structs (man (dev-fs d))))) "#"
-         (must "registers" (sp/adrg-encode (rep d))))))
+         (f/must "registers" (sp/adrg-encode (rep d))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Engine-level sessions
@@ -250,35 +241,42 @@
 (def- eopen ((d Dev)) -> (res/Result sm/SimDb sm/SimFail)
   (sm/sim-db-reopen (dev-fs d) (DB) (FREE) (dev-n d) (salt (dev-n d)) 1048576 nil t))
 ;; The same, ready for writes.
-(def- ready ((d Dev)) -> sm/SimDb (must "engine finish" (sm/sim-db-finish-open (must "engine open" (eopen d)))))
+(def- ready ((d Dev)) -> sm/SimDb (f/must "engine finish" (sm/sim-db-finish-open (f/must "engine open" (eopen d)))))
 ;; Write one row of table tid in an engine-level session.
 (def- eput ((db sm/SimDb) (tid i64) (pk i64) (txt str)) -> (res/Result sm/SimDb sm/SimFail)
   (sm/sim-db-commit db (list (cd/OpPut tid (row (en/engine-pub-snap (sm/simdb-engine db)) tid pk txt))) t t -1))
-;; True when r failed because the database needs its profile.
+;; True when r failed because the database needs its profile, and all files after a failed call ("" after success).
 (def- refused-p ((r (res/Result sm/SimDb sm/SimFail))) -> bool
-  (match r ((res/Ok _) nil)
-    ((res/Err f) (match (sm/simfail-err f) ((sm/SimEngErr (en/EngProfileRequired)) t) (_ nil)))))
+  (match r ((res/Err f) (match (sm/simfail-err f) ((sm/SimEngErr (en/EngProfileRequired)) t) (_ nil))) (_ nil)))
+(def- files-after ((r (res/Result sm/SimDb sm/SimFail))) -> str
+  (match r ((res/Err f) (all-files (sm/simfail-fs f))) ((res/Ok _) "")))
+;; Code of a rotating checkpoint, and of staging these writes, in an engine.
+(def- rot-code ((e en/Engine) (n i64) (log i64)) -> i64
+  (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e n (FREE) 1 log "ROTSALT1"))))
+(def- stage-code ((e en/Engine) (ops (list cd/WriteOp))) -> i64 (ecode (en/eng-stage-write e ops (FREE))))
 ;; Error code of an engine call, 0 when it succeeded.
 (def- (ecode a) ((r (res/Result a en/EngErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e))))
 
 ;; Sizes of the listed logs, their files, and the listed row segment ("" when there is none).
+(def- log-files ((d Dev) (xs (list sg/LogEntry)) (acc (map str str))) -> (map str str)
+  (if (null xs) acc (let ((nm (sg/logentry-name (car xs)))) (log-files d (cdr xs) (put acc nm (file d nm))))))
 (def- sizes ((d Dev) (xs (list sg/LogEntry)) (acc (map i64 i64))) -> (map i64 i64)
   (if (null xs) acc (sizes d (cdr xs) (put acc (sg/logentry-seq (car xs)) (len (file d (sg/logentry-name (car xs))))))))
-(def- log-files ((d Dev) (xs (list sg/LogEntry)) (acc (map str str))) -> (map str str)
-  (if (null xs) acc (log-files d (cdr xs) (put acc (sg/logentry-name (car xs)) (file d (sg/logentry-name (car xs)))))))
 (def- row-file ((d Dev) (xs (list sg/SegEntry))) -> str
-  (cond ((null xs) "") ((fx= (sg/segentry-kind (car xs)) (sg/SEG-KIND-ROWS)) (file d (sg/segentry-name (car xs)))) (t (row-file d (cdr xs)))))
+  (cond ((null xs) "") ((fx= (sg/segentry-kind (car xs)) (sg/SEG-KIND-ROWS)) (file d (sg/segentry-name (car xs))))
+        (t (row-file d (cdr xs)))))
 ;; A scan of the first log of a new database that found frames up to LSN end.
 (def- scan-end ((end i64)) -> rc/ReplayResult
   (rc/make-replayresult nil end (list (rc/make-closedlog (sg/make-logentry 1 "log-1.adml" (salt 1) 1 0) end)) nil))
 ;; The complete scan of the logs of a closed device.
 (def- scan ((d Dev)) -> rc/ReplayResult
-  (let ((m (man (dev-fs d)))) (must "scan" (rc/replay-log-chain m (log-files d (sg/manifest-logs m) (map)) 1000))))
+  (let ((m (man (dev-fs d)))) (f/must "scan" (rc/replay-log-chain m (log-files d (sg/manifest-logs m) (map)) 1000))))
 
 ;; Code that opens the files itself: how 0 = writable, 1 = read-only, 2 = read-only with the second opener and logs still
 ;; to be streamed (no scan). The checkpoint's rows are loaded; nothing is replayed.
 (def- direct ((d Dev) (how i64) (rep (? rc/ReplayResult))) -> (res/Result en/Engine en/EngErr)
-  (let* ((m (man (dev-fs d))) (gen (file d "genesis.adms")) (lsz (sizes d (sg/manifest-logs m) (map))) (rows (row-file d (sg/manifest-segs m)))
+  (let* ((m (man (dev-fs d))) (gen (file d "genesis.adms")) (lsz (sizes d (sg/manifest-logs m) (map)))
+         (rows (row-file d (sg/manifest-segs m)))
          (r (if (fx= how 2)
               (en/eng-open-for-recovery-v2 m gen 0 0 (dev-n d) (sg/manifest-active-log-seq m) 2 (vv/vv-cache-new 0))
               (en/eng-open-for-recovery m rep gen 0 lsz 0 (dev-n d) (sg/manifest-active-log-seq m) (fx= how 1)))))
@@ -287,196 +285,190 @@
 (def- replay ((d Dev) (e en/Engine) (fs (list rc/ReplayedFrame)) (n i64)) -> en/Engine
   (if (or (null fs) (fx<= n 0)) e
     (let* ((f (rc/replayedframe-frame (car fs))))
-      (replay d (must "frame" (en/eng-apply-replay-frame-checked e (lg/frame-opcode f) (lg/frame-lsn f)
+      (replay d (f/must "frame" (en/eng-apply-replay-frame-checked e (lg/frame-opcode f) (lg/frame-lsn f)
                                 (lg/adml-frame-payload (file d (rc/replayedframe-log-name (car fs))) f) t)) (cdr fs) (fx- n 1)))))
+;; Manifest m with other structures, segments and logs.
+(def- remade ((m sg/Manifest) (structs (list sg/StructEntry)) (segs (list sg/SegEntry)) (logs (list sg/LogEntry))) -> sg/Manifest
+  (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
+    (sg/manifest-schema-fp m) (sg/manifest-schema-version m) (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+    (sg/manifest-active-log-seq m) structs segs logs (sg/manifest-feat-flags m)))
+
 ;; Make the read-only engine e of device d writable with the open-end manifest of a complete scan. `size` is the size of
 ;; the new log and `late` moves its first LSN.
 (def- promote ((d Dev) (e en/Engine) (size i64) (late i64)) -> (res/Result en/Engine en/EngErr)
   (let* ((n (dev-n d)) (m0 (man (dev-fs d)))
-         (m (rc/openendplan-manifest (must "plan" (rc/build-open-end-manifest 0 m0 (scan d) n (fx+ n 1) (salt (fx+ n 1))))))
-         (ls (reverse (sg/manifest-logs m))) (a (car ls))
-         (a1 (sg/make-logentry (sg/logentry-seq a) (sg/logentry-name a) (sg/logentry-salt a) (fx+ (sg/logentry-first-lsn a) late) 0))
-         (m1 (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m)
-               (sg/manifest-heap-budget m) (sg/manifest-schema-fp m) (sg/manifest-schema-version m) (sg/manifest-cut-lsn m)
-               (sg/manifest-durable-frontier m) (sg/manifest-active-log-seq m) (sg/manifest-structs m) (sg/manifest-segs m)
-               (reverse (cons a1 (cdr ls))) (sg/manifest-feat-flags m))))
+         (m (rc/openendplan-manifest (f/must "plan" (rc/build-open-end-manifest 0 m0 (scan d) n (fx+ n 1) (salt (fx+ n 1))))))
+         (ls (sg/manifest-logs m)) (a (f/last ls))
+         (a1 (sg/make-logentry (sg/logentry-seq a) (sg/logentry-name a) (sg/logentry-salt a) (fx+ (sg/logentry-first-lsn a) late)
+                               0))
+         (m1 (remade m (sg/manifest-structs m) (sg/manifest-segs m) (append (f/take (fx- (len ls) 1) ls) (list a1)))))
     (en/eng-promote-writable-open e m1 (put (sizes d (sg/manifest-logs m0) (map)) (fx+ n 1) size) 1 n nil)))
 ;; Codes of both checkpoints and of a rotation, and of a write to a row of table tid, as one number of two-digit groups.
 (def- refusals ((e en/Engine) (tid i64)) -> i64
   (fx+ (fx* 1000000 (ecode (en/eng-ckpt-start e 90 (FREE))))
-       (fx+ (fx* 10000 (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e 90 (FREE) 1 90 "ROTSALT1"))))
+       (fx+ (fx* 10000 (rot-code e 90 90))
             (fx+ (fx* 100 (ecode (en/eng-rotate-start e 90 "ROTSALT1")))
-                 (ecode (en/eng-stage-write e (list (cd/OpPut tid (row (en/engine-pub-snap e) tid 1 "lost"))) (FREE)))))))
+                 (stage-code e (list (cd/OpPut tid (row (en/engine-pub-snap e) tid 1 "lost"))))))))
 
 ;; Every way to write a checkpoint in the session db is refused and changes no file. `rot` tells whether a log rotation,
 ;; whose manifest would list no structures, is refused as well.
 (def- ckpt-refused ((name str) (db sm/SimDb) (n i64) (rot bool)) -> bool
   (let* ((e (sm/simdb-engine db)) (r (sm/sim-db-checkpoint db n nil nil)))
-    (and (chk (cat name ": checkpoint refused")
-              (and (refused-p r) (fx= (ecode (en/eng-ckpt-start e n (FREE))) 15)
-                   (fx= (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache e n (FREE) 2))) 15)
-                   (fx= (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e n (FREE) 1 (fx+ n 1) "ROTSALT1"))) 15)))
-         (chk (cat name ": refusal changes no file")
-              (equal (all-files (sm/simdb-fs db)) (match r ((res/Err f) (all-files (sm/simfail-fs f))) ((res/Ok _) ""))))
-         (chk (cat name ": rotation") (fx= (ecode (en/eng-rotate-start e (fx+ n 1) "ROTSALT1")) (if rot 15 0))))))
+    (and (f/chk (cat name ": checkpoint refused") (refused-p r))
+         (f/want (cat name ": checkpoint") 15 (ecode (en/eng-ckpt-start e n (FREE))))
+         (f/want (cat name ": checkpoint of format 2") 15 (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache e n (FREE) 2))))
+         (f/want (cat name ": rotating checkpoint") 15 (rot-code e n (fx+ n 1)))
+         (f/chk (cat name ": refusal changes no file") (equal (all-files (sm/simdb-fs db)) (files-after r)))
+         (f/want (cat name ": rotation") (if rot 15 0) (ecode (en/eng-rotate-start e (fx+ n 1) "ROTSALT1"))))))
+;; The same for a session on the closed device d, one number behind its last.
+(def- refused-on ((name str) (d Dev) (rot bool)) -> bool (ckpt-refused name (ready d) (fx+ (dev-n d) 1) rot))
 
 ;; Synced state in d (a closed device): an engine-level session refuses the checkpoint and synced writes, then still
 ;; writes local rows and reads. After that, or after a crash right behind the refusal with or without power loss, the
 ;; profile opens the database with its complete state and makes the checkpoint.
 (def- keeps-sync ((name str) (d Dev) (tid i64) (rot bool)) -> bool
-  (let* ((n (dev-n d)) (want (state-of (open d))) (db (ready d)) (w (eput db tid 1 "lost")) (files (all-files (sm/simdb-fs db)))
-         (dl (en/eng-stage-write (sm/simdb-engine db) (list (cd/OpPut 5 (row (en/engine-pub-snap (sm/simdb-engine db)) 5 2 "y"))
-                                                            (cd/OpDel tid 1)) (FREE)))
-         (l (must "local write" (eput db 5 7 "after")))
-         (d1 (bump (bump (with-fs d (sm/simdb-fs l))))) (o (open d1)) (z (open (ckpt o)))
-         (c1 (open (bump (with-fs d (st/sim-crash (sm/simdb-fs db) nil))))) (c2 (open (bump (with-fs d (st/sim-crash (sm/simdb-fs db) t))))))
-    (and (ckpt-refused name db (fx+ n 1) rot)
-         (chk (cat name ": synced write refused, alone and after a local one") (and (refused-p w) (fx= (ecode dl) 15)))
-         (chk (cat name ": refused write changes no file")
-              (equal files (match w ((res/Err f) (all-files (sm/simfail-fs f))) ((res/Ok _) ""))))
+  (let* ((n (dev-n d)) (want (state-of (open d))) (db (ready d)) (e (sm/simdb-engine db)) (w (eput db tid 1 "lost"))
+         (l (f/must "local write" (eput db 5 7 "after")))
+         (d1 (after d (sm/simdb-fs l) 2)) (o (open d1)) (so (state-of o))
+         (crash (lambda ((power bool)) -> str (state-of (open (after d (st/sim-crash (sm/simdb-fs db) power) 1))))))
+    (and (ckpt-refused name db (fx+ n 1) rot) (f/chk (cat name ": synced write refused") (refused-p w))
+         (f/want (cat name ": synced write refused after a local one") 15
+                 (stage-code e (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 2 "y")) (cd/OpDel tid 1))))
+         (f/chk (cat name ": refused write changes no file") (equal (all-files (sm/simdb-fs db)) (files-after w)))
          (ckpt-refused (cat name ", after a local write") l (fx+ n 1) rot)
-         (chk (cat name ": session stays usable")
-              (fx= (must "count" (en/eng-table-row-count (sm/simdb-engine l) 5)) 2))
-         (chk (cat name ": crash after the refusal") (and (equal want (state-of c1)) (equal want (state-of c2))))
-         (chk (cat name ": the profile keeps everything")
-              (and (equal (state-of (open (bump d1))) (state-of o)) (equal (state-of z) (state-of o))
-                   (not (equal (state-of o) want)) (equal (state-of (del-row o 5 7)) want))))))
-
-;; A 32-byte schema fingerprint.
-(def- salt32 () -> str "00000000000000000000000000000000")
+         (f/want (cat name ": session stays usable") 2 (f/must "count" (en/eng-table-row-count (sm/simdb-engine l) 5)))
+         (f/chk (cat name ": crash after the refusal") (and (equal want (crash nil)) (equal want (crash t))))
+         (f/chk (cat name ": the profile keeps everything")
+                (and (equal (state-of (open (bump d1))) so) (equal (state-of (open (ckpt o))) so)
+                     (not (equal so want)) (equal (state-of (del-row o 5 7)) want))))))
 ;; Code of an engine-level checkpoint after the replay of one frame on a new database.
 (def- replayed ((op i64) (pay str)) -> i64
-  (let ((e (must "recovery" (direct (new-dev (sc/PROFILE-CORE) 11 (tables)) 0 (scan-end 1)))))
-    (ecode (en/eng-ckpt-start (must "replay" (en/eng-apply-replay-frame e op 1 pay)) 9 (FREE)))))
+  (let ((e (f/must "recovery" (direct (core-dev) 0 (scan-end 1)))))
+    (ecode (en/eng-ckpt-start (f/must "replay" (en/eng-apply-replay-frame e op 1 pay)) 9 (FREE)))))
 ;; Group 1: state in the log only, in a checkpoint, in both, and with a search index.
 (def- sync-cases () -> bool
   (and (keeps-sync "log only, cells" (synced 1) 1 nil) (keeps-sync "log only, rows" (synced 2) 2 nil)
        (keeps-sync "checkpoint, cells" (ckpt (synced 1)) 1 nil) (keeps-sync "checkpoint, rows" (ckpt (synced 2)) 2 nil)
        (keeps-sync "checkpoint and log" (put-row (ckpt (synced 1)) 1 4 "new") 1 nil)
        (keeps-sync "with a search index" (ckpt (indexed)) 1 t)
-       (let ((d (join (open (new-dev (sc/PROFILE-CORE) 11 (tables))))))
-         (ckpt-refused "group without rows" (ready d) (fx+ (dev-n d) 1) nil))
-       (let ((d (put-row (open (new-dev (sc/PROFILE-CORE) 11 (tables))) 1 1 "a")))
-         (ckpt-refused "versions without a group" (ready d) (fx+ (dev-n d) 1) nil))
-       (chk "a sync frame that changes no row counts, a checkpoint marker does not"
-            (and (fx= (replayed (lg/ADML-OP-SYNC-MERGE) (must "frame" (sp/adsm-encode 0 "" nil (salt32)))) 15)
-                 (fx= (replayed (lg/ADML-OP-CHECKPOINT-MARKER) "mark") 0)))
-       (let* ((d (ckpt (synced 1))) (n (dev-n d)) (r (must "rotate" (sm/sim-db-rotate (ready d) (fx+ n 1) "ROTSALT2" nil)))
-              (e (must "segment format" (en/eng-set-seg-format (sm/simdb-engine r) 2 (FREE)))))
+       (refused-on "group without rows" (join (open (core-dev))) nil)
+       (refused-on "versions without a group" (put-row (open (core-dev)) 1 1 "a") nil)
+       (f/want "a sync frame that changes no row counts" 15
+               (replayed (lg/ADML-OP-SYNC-MERGE) (f/must "frame" (sp/adsm-encode 0 "" nil (f/copies 48 32)))))
+       (f/want "a checkpoint marker does not" 0 (replayed (lg/ADML-OP-CHECKPOINT-MARKER) "mark"))
+       (let* ((d (ckpt (synced 1))) (n (dev-n d)) (r (f/must "rotate" (sm/sim-db-rotate (ready d) (fx+ n 1) "ROTSALT2" nil)))
+              (e (f/must "segment format" (en/eng-set-seg-format (sm/simdb-engine r) 2 (FREE)))))
          (and (ckpt-refused "after a rotation" r (fx+ n 2) nil)
-              (chk "after a change of the segment format" (fx= (ecode (en/eng-ckpt-start e (fx+ n 2) (FREE))) 15))))))
+              (f/want "after a change of the segment format" 15 (ecode (en/eng-ckpt-start e (fx+ n 2) (FREE))))))))
 
-;; Manifest m with one more structure of a kind and, when seg is given, one more segment.
+;; Newest manifest of fs with one structure of a kind and, when seg is given, one more segment.
 (def- with-entry ((fs st/SimFs) (kind i64) (seg (? sg/SegEntry))) -> st/SimFs
-  (let* ((p (must "select" (rc/open-select (st/sim-get-pending fs (DB) (ED) "manifest.0")
-                                           (st/sim-get-pending fs (DB) (ED) "manifest.1"))))
-         (m (sg/slotpick-manifest p)))
+  (let* ((p (newest fs)) (m (sg/slotpick-manifest p)) (segs (sg/manifest-segs m)))
     (st/sim-put-raw fs (DB) (ED) (cat "manifest." (num (sg/slotpick-slot p)))
-      (must "manifest"
-        (sg/admn-encode
-          (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m)
-            (sg/manifest-heap-budget m) (sg/manifest-schema-fp m) (sg/manifest-schema-version m) (sg/manifest-cut-lsn m)
-            (sg/manifest-durable-frontier m) (sg/manifest-active-log-seq m) (list (sg/make-structentry 1 1 kind t))
-            (if (null seg) (sg/manifest-segs m) (append (sg/manifest-segs m) (list seg))) (sg/manifest-logs m)
-            (sg/manifest-feat-flags m)))) t)))
+      (f/must "manifest" (sg/admn-encode (remade m (list (sg/make-structentry 1 1 kind t))
+                                                 (if (null seg) segs (append segs (list seg))) (sg/manifest-logs m)))) t)))
 
 ;; Group 2: search and vector entries without sync state. Writes stay allowed; the index is rebuilt from the rows.
 (def- index-cases () -> bool
-  (let* ((d (ckpt (local-indexed))) (db (ready d)) (w (must "local write" (eput db 1 3 "alpha three")))
-         (o (index (open (bump (with-fs d (sm/simdb-fs w)))))) (n (fx+ (dev-n d) 1))
-         (plain (ckpt (put-row (open (new-dev (sc/PROFILE-CORE) 11 (list (table 1 (val/SyncLocal))))) 1 1 "a")))
+  (let* ((d (ckpt (local-indexed))) (db (ready d)) (w (f/must "local write" (eput db 1 3 "alpha three")))
+         (o (index (open (after d (sm/simdb-fs w) 1)))) (n (fx+ (dev-n d) 1))
+         (plain (ckpt (put-row (open (new-dev (sc/PROFILE-CORE) 11 (list (local 1)))) 1 1 "a")))
          (m (man (dev-fs plain))) (cut (sg/manifest-cut-lsn m))
-         (body (must "segment" (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-SEARCH) (sg/manifest-schema-fp m)
+         (body (f/must "segment" (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-SEARCH) (sg/manifest-schema-fp m)
                                                  (sg/manifest-schema-version m) 1 1 cut 4 9) "ADMF")))
          (seg (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-9-3.adms" (len body)
                                 (bytes-crc32c body 0 (fx- (len body) (sg/ADMS-TRAILER-BYTES))) cut 1 1))
          (sfs (with-entry (dev-fs (put-file plain "seg-9-3.adms" body)) (sg/STRUCT-KIND-SEARCH) seg))
          (vfs (with-entry (dev-fs plain) (sg/STRUCT-KIND-VECTOR) nil))
-         (far (make-dev sfs (dev-cs plain) (dev-prof plain) 20)) (vec1 (make-dev vfs (dev-cs plain) (dev-prof plain) 20)))
+         (at20 (lambda ((fs st/SimFs)) -> Dev (make-dev fs (dev-cs plain) (dev-prof plain) 20))))
     (and (ckpt-refused "search definition" db n t) (ckpt-refused "search definition, after a write" w n t)
-         (chk "search: the row an engine-level session wrote is found" (fx= (hits o "alpha") 2))
-         (chk "search: the definition stays listed" (fx= (len (sg/manifest-structs (man (dev-fs (ckpt o))))) 1))
-         (ckpt-refused "search segment" (ready far) 21 t)
-         (ckpt-refused "vector structure" (ready vec1) 21 t))))
+         (f/chk "search: the row an engine-level session wrote is found" (fx= (hits o "alpha") 2))
+         (f/chk "search: the definition stays listed" (fx= (len (sg/manifest-structs (man (dev-fs (ckpt o))))) 1))
+         (refused-on "search segment" (at20 sfs) t)
+         (refused-on "vector structure" (at20 vfs) t))))
 
 ;; Frames that belong to a session with sync are refused with 15, with and without rows; rows of a synced table or of a
 ;; local one with a frame that cannot carry them are a bad argument (1), also for the session that owns the registers.
 (def- sync-frames ((name str) (e en/Engine)) -> bool
   (let* ((del (list (cd/OpDel 1 1))) (loc (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 8 "x"))))
-         (merge (must "frame" (sp/adsm-encode 0 (must "admw" (cd/admw-encode del)) nil (salt32))))
-         (go (lambda ((x en/Engine) (op i64) (ops (list cd/WriteOp)) (pay str)) -> i64 (ecode (en/eng-stage-custom-frame x op ops pay t (FREE)))))
-         (o (en/eng-owning-state e)))
-    (chk (cat "sync frames " name)
-         (and (fx= (go e (lg/ADML-OP-SYNC-MERGE) del merge) 15) (fx= (go e (lg/ADML-OP-SYNC-MERGE) nil merge) 15)
-              (fx= (go e (lg/ADML-OP-GROUP) nil "group") 15) (fx= (go o (lg/ADML-OP-GROUP) nil "group") 0)
-              (fx= (go o (lg/ADML-OP-SYNC-MERGE) loc merge) 0)
-              (fx= (go e (lg/ADML-OP-GROUP) loc "group") 1) (fx= (go e (lg/ADML-OP-CHECKPOINT-MARKER) del "mark") 1)
-              (fx= (go o (lg/ADML-OP-GROUP) loc "group") 1) (fx= (go o (lg/ADML-OP-CHECKPOINT-MARKER) loc "mark") 1)))))
+         (merge (f/must "frame" (sp/adsm-encode 0 (f/must "admw" (cd/admw-encode del)) nil (f/copies 48 32))))
+         (o (en/eng-owning-state e))
+         (go (lambda ((what str) (want i64) (x en/Engine) (op i64) (ops (list cd/WriteOp)) (pay str)) -> bool
+               (f/want (cat what " " name) want (ecode (en/eng-stage-custom-frame x op ops pay t (FREE)))))))
+    (and (go "merge with rows" 15 e (lg/ADML-OP-SYNC-MERGE) del merge) (go "merge" 15 e (lg/ADML-OP-SYNC-MERGE) nil merge)
+         (go "group" 15 e (lg/ADML-OP-GROUP) nil "group") (go "owner: group" 0 o (lg/ADML-OP-GROUP) nil "group")
+         (go "owner: merge" 0 o (lg/ADML-OP-SYNC-MERGE) loc merge)
+         (go "group with rows" 1 e (lg/ADML-OP-GROUP) loc "group")
+         (go "marker with rows" 1 e (lg/ADML-OP-CHECKPOINT-MARKER) del "mark")
+         (go "owner: group with rows" 1 o (lg/ADML-OP-GROUP) loc "group")
+         (go "owner: marker with rows" 1 o (lg/ADML-OP-CHECKPOINT-MARKER) loc "mark"))))
 
 ;; Group 3: databases without such state keep every engine-level operation.
 (def- free-cases () -> bool
-  (let* ((d (new-dev (sc/PROFILE-CORE) 11 (tables))) (n (dev-n d))
-         (a (must "synced table" (eput (ready d) 1 1 "first"))) (b (must "checkpoint" (sm/sim-db-checkpoint a (fx+ n 1) nil nil)))
-         (o (open (bump (bump (with-fs d (sm/simdb-fs b))))))
-         (l (ckpt (put-row (open (new-dev (sc/PROFILE-CORE) 11 (list (table 5 (val/SyncLocal))))) 5 1 "a")))
-         (le (must "local" (eput (ready l) 5 2 "b"))) (e (sm/simdb-engine a))
-         (k (must "marker" (en/eng-stage-custom-frame e (lg/ADML-OP-CHECKPOINT-MARKER) nil "mark" t (FREE)))) (kl (en/stageresult-lsn k))
-         (ke (must "flush" (en/eng-on-flush-ok (must "append" (en/eng-on-append-ok (en/stageresult-engine k) kl)) kl))))
-    (and (chk "synced tables without sync state: rows get their first versions at the next open with sync"
-              (match (sy/sync-replica-read-row (rep o) 1 1) ((res/Ok r) (not (null r))) ((res/Err _) nil)))
-         (chk "local tables: checkpoint and rotation" (and (res/ok-p (sm/sim-db-checkpoint le (fx+ (dev-n l) 1) nil nil))
+  (let* ((d (core-dev)) (n (dev-n d))
+         (a (f/must "synced table" (eput (ready d) 1 1 "first")))
+         (b (f/must "checkpoint" (sm/sim-db-checkpoint a (fx+ n 1) nil nil)))
+         (o (open (after d (sm/simdb-fs b) 2)))
+         (l (ckpt (put-row (open (local-dev)) 5 1 "a")))
+         (le (f/must "local" (eput (ready l) 5 2 "b"))) (e (sm/simdb-engine a))
+         (k (f/must "marker" (en/eng-stage-custom-frame e (lg/ADML-OP-CHECKPOINT-MARKER) nil "mark" t (FREE))))
+         (kl (en/stageresult-lsn k))
+         (ke (f/must "flush" (en/eng-on-flush-ok (f/must "append" (en/eng-on-append-ok (en/stageresult-engine k) kl)) kl))))
+    (and (f/chk "synced tables without sync state: rows get their first versions at the next open with sync"
+                (match (sy/sync-replica-read-row (rep o) 1 1) ((res/Ok r) (not (null r))) ((res/Err _) nil)))
+         (f/chk "local tables: checkpoint and rotation" (and (res/ok-p (sm/sim-db-checkpoint le (fx+ (dev-n l) 1) nil nil))
                                                            (res/ok-p (sm/sim-db-rotate le (fx+ (dev-n l) 1) "ROTSALT1" nil))))
-         (chk "a checkpoint marker is no sync state" (fx= (ecode (en/eng-ckpt-start ke 9 (FREE))) 0))
+         (f/chk "a checkpoint marker is no sync state" (fx= (ecode (en/eng-ckpt-start ke 9 (FREE))) 0))
          (sync-frames "without sync state" e) (sync-frames "with sync state" (sm/simdb-engine (ready (synced 1))))
-         (chk "status and text of the refusal"
-              (and (fx= (sc/status-from-eng (en/EngProfileRequired)) 115)
-                   (string-eq-at (en/eng-err-msg (en/EngProfileRequired)) 6
-                                 "this database has sync, search or vector state; open it with that profile")
-                   (equal (ss/stepout-resp (ss/core-eng-fail (cst o) (en/EngProfileRequired)))
-                          (sc/mv-err-resp 115 "adms: open this database with its sync or index profile")))))))
+         (f/chk "status and text of the refusal"
+                (and (fx= (sc/status-from-eng (en/EngProfileRequired)) 115)
+                     (string-eq-at (en/eng-err-msg (en/EngProfileRequired)) 6
+                                   "this database has sync, search or vector state; open it with that profile")
+                     (equal (ss/stepout-resp (ss/core-eng-fail (cst o) (en/EngProfileRequired)))
+                            (sc/mv-err-resp 115 "adms: open this database with its sync or index profile")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 4: migrations
 ;; ---------------------------------------------------------------------------
 
 ;; One step that adds two nullable text columns to table tid.
+(def- new-col ((nm str)) -> dbt/ColDef (dbt/make-coldef nm 'str t ""))
 (def- plan ((tid i64)) -> (list mig/MigrationStep)
   (list (mig/make-migrationstep 3 "two columns"
-          (list (mig/MigAddNullableCol tid (dbt/make-coldef "c4" 'str t "") 4 (val/col-limit-bytes 64))
-                (mig/MigAddNullableCol tid (dbt/make-coldef "c5" 'str t "") 5 (val/col-limit-bytes 64))))))
+          (list (mig/MigAddNullableCol tid (new-col "c4") 4 (val/col-limit-bytes 64))
+                (mig/MigAddNullableCol tid (new-col "c5") 5 (val/col-limit-bytes 64))))))
 ;; Append frames to a log.
 (def- append-frames ((d Dev) (nm str) (fs (list str))) -> Dev
   (if (null fs) d (append-frames (put-file d nm (cat (file d nm) (car fs))) nm (cdr fs))))
 
-;; Whether the plan on table tid needs a checkpoint to continue, and its new log frames.
-(def- run-plan ((name str) (db sm/SimDb) (tid i64)) -> (pair bool (list str))
-  (match (must name (mig/migrate-apply-plan-resumable (sm/simdb-engine db) (plan tid) (FREE)))
-    ((mig/MigPlanComplete r) (cons nil (mig/migplanresult-frames r)))
-    ((mig/MigPlanCheckpointNeeded _ _ _ fs) (cons t fs))))
+;; Whether the plan on table tid needs a checkpoint to continue, and the closed device with its new log frames.
+(def- run-plan ((name str) (d Dev) (tid i64)) -> (pair bool Dev)
+  (let* ((db (f/must "engine open" (eopen d))) (e (sm/simdb-engine db))
+         (add (lambda ((fs (list str))) -> Dev
+                (append-frames (after d (sm/simdb-fs db) 1) (log-name (en/engine-active-log-seq e)) fs))))
+    (match (f/must name (mig/migrate-apply-plan-resumable e (plan tid) (FREE)))
+      ((mig/MigPlanComplete r) (cons nil (add (mig/migplanresult-frames r))))
+      ((mig/MigPlanCheckpointNeeded _ _ _ fs) (cons t (add fs))))))
 
 ;; Run the plan on table tid: an engine-level session per part, and an ADMQ session for the checkpoint after each. A
 ;; second engine-level open in place of the ADMQ session must be refused and change no file.
 ;; Returns the number of parts and the open device.
 (def- migrate ((name str) (d Dev) (tid i64) (parts i64)) -> (pair i64 Dev)
-  (let* ((db (must "engine open" (eopen d))) (r (run-plan (cat name ": plan") db tid)) (d1 (append-frames (bump (with-fs d (sm/simdb-fs db))) (log-name (en/engine-active-log-seq (sm/simdb-engine db))) (cdr r)))
-         (again (eopen d1)))
-    (chk (cat name ": the fence checkpoint of an engine-level session is refused at open")
-         (and (refused-p again)
-              (equal (all-files (dev-fs d1)) (match again ((res/Err f) (all-files (sm/simfail-fs f))) ((res/Ok _) "")))))
-    (let ((o (open d1)))
-      (if (car r) (migrate name o tid (fx+ parts 1)) (cons (fx+ parts 1) o)))))
+  (let* ((r (run-plan (cat name ": plan") d tid)) (d1 (cdr r)) (again (eopen d1)))
+    (f/chk (cat name ": the fence checkpoint of an engine-level session is refused at open")
+           (and (refused-p again) (equal (all-files (dev-fs d1)) (files-after again))))
+    (let ((o (open d1))) (if (car r) (migrate name o tid (fx+ parts 1)) (cons (fx+ parts 1) o)))))
 
-;; One complete sync pass from a to b; both devices when it finished.
+;; Answer of d to a step of role 0 (request) or 1 (answer) from a peer, and one complete sync pass from a to b: both devices
+;; when it finished.
+(def- sync-step ((d Dev) (role i64) (from str) (wire str)) -> Reply
+  (ok (dev-cs d) (pr/OP-SYNC-STEP) (vec (pr/MvInt role) (pr/MvStr from) (pr/MvBytes wire) (pr/MvInt 9000) (pr/MvInt 100)
+                                        (pr/MvInt (FREE)))))
 (def- pass ((a Dev) (b Dev) (r Reply) (n i64)) -> (pair Dev Dev)
   (let ((a1 (staged a r)))
     (cond ((fx= (r-int r 0) 2) (cons a1 b))
           ((fx<= n 0) (error "sync does not finish"))
-          (t (let ((q (ok (dev-cs b) (pr/OP-SYNC-STEP) (vec (pr/MvInt 0) (pr/MvStr "a") (pr/MvBytes (r-str r 1)) (pr/MvInt 9000)
-                                                            (pr/MvInt 100) (pr/MvInt (FREE))))))
-               (pass a1 (staged b q)
-                     (ok (dev-cs a1) (pr/OP-SYNC-STEP) (vec (pr/MvInt 1) (pr/MvStr "b") (pr/MvBytes (r-str q 0)) (pr/MvInt 9000)
-                                                            (pr/MvInt 100) (pr/MvInt (FREE))))
-                     (fx- n 1)))))))
+          (t (let ((q (sync-step b 0 "a" (r-str r 1)))) (pass a1 (staged b q) (sync-step a1 1 "b" (r-str q 0)) (fx- n 1)))))))
 ;; Commit the frame a sync step staged, if any.
 (def- staged ((d Dev) (r Reply)) -> Dev
   (if (fx<= (r-int r 3) 0) (with-cs d (reply-cs r)) (commit d r (r-int r 3) (r-str r 4))))
@@ -488,32 +480,31 @@
   (tables-text (list tid) (en/dbsnap-tables (en/engine-pub-snap (eng d))) ""))
 ;; Number of register rows of table tid, delete markers included.
 (def- keys ((d Dev) (tid i64)) -> i64
-  (let ((s (get (sy/syncreplica-tables (rep d)) tid))) (fx+ (map-len (sy/synctable-cell-rows s)) (map-len (sy/synctable-row-rows s)))))
+  (let ((s (get (sy/syncreplica-tables (rep d)) tid)))
+    (fx+ (map-len (sy/synctable-cell-rows s)) (map-len (sy/synctable-row-rows s)))))
 
 ;; Migrate a filled device a and an empty peer that joined the group, fill a new column and sync: the peer must get every
 ;; row, the new values and the delete marker, and give its own row back.
 (def- migrates ((name str) (a0 Dev) (tid i64) (idx bool)) -> bool
   (let* ((ma (migrate name a0 tid 0)) (a1 (if idx (index (cdr ma)) (cdr ma))) (a2 (put-row a1 tid 4 "alpha four"))
-         (b0 (put-row (open (cdr (migrate-empty (join (open (new-dev (sc/PROFILE-CORE) 12 (tables)))) tid))) tid 9 "peer"))
+         (b0 (put-row (open (migrate-empty (join (open (new-dev (sc/PROFILE-CORE) 12 (tables)))) tid)) tid 9 "peer"))
          (s (sync a2 b0)) (a3 (open (ckpt (car s)))))
-    (and (chk (cat name ": one checkpoint per added column") (fx= (car ma) 2))
-         (chk (cat name ": both devices have the same rows and delete marker")
-              (and (equal (table-rows (car s) tid) (table-rows (cdr s) tid)) (fx= (keys (car s) tid) 5) (fx= (keys (cdr s) tid) 5)
-                   (equal (table-rows (cdr s) tid)
-                          (cat "|" (num tid) ";,I:1,T:alpha one,N:,N:;,I:2,T:alpha two,N:,N:"
-                               ";,I:4,T:alpha four,T:alpha four,T:alpha four;,I:9,T:peer,T:peer,T:peer"))))
-         (chk (cat name ": state survives a checkpoint and a reopen") (equal (state-of (car s)) (state-of a3)))
+    (and (f/chk (cat name ": one checkpoint per added column") (fx= (car ma) 2))
+         (f/chk (cat name ": both devices have the same rows and delete marker")
+                (and (equal (table-rows (car s) tid) (table-rows (cdr s) tid)) (fx= (keys (car s) tid) 5)
+                     (fx= (keys (cdr s) tid) 5)
+                     (equal (table-rows (cdr s) tid)
+                            (cat "|" (num tid) ";,I:1,T:alpha one,N:,N:;,I:2,T:alpha two,N:,N:"
+                                 ";,I:4,T:alpha four,T:alpha four,T:alpha four;,I:9,T:peer,T:peer,T:peer"))))
+         (f/chk (cat name ": state survives a checkpoint and a reopen") (equal (state-of (car s)) (state-of a3)))
          (or (not idx)
-             (chk (cat name ": index listed through all sessions and built again")
-                  (and (fx= (hits a2 "alpha") 3) (fx= (len (sg/manifest-structs (man (dev-fs a3)))) 1)
-                       (fx= (hits (index a3) "alpha") 3)))))))
+             (f/chk (cat name ": index listed through all sessions and built again")
+                    (and (fx= (hits a2 "alpha") 3) (fx= (len (sg/manifest-structs (man (dev-fs a3)))) 1)
+                         (fx= (hits (index a3) "alpha") 3)))))))
 
 ;; Migrate a database without rows, which needs no checkpoint between the parts.
-(def- migrate-empty ((d Dev) (tid i64)) -> (pair i64 Dev)
-  (let* ((db (must "engine open" (eopen d))) (r (run-plan "empty plan" db tid)))
-    (chk "no checkpoint between the parts of an empty table" (not (car r)))
-    (cons 1 (append-frames (bump (with-fs d (sm/simdb-fs db))) (log-name (en/engine-active-log-seq (sm/simdb-engine db)))
-                           (cdr r)))))
+(def- migrate-empty ((d Dev) (tid i64)) -> Dev
+  (let ((r (run-plan "empty plan" d tid))) (f/chk "no checkpoint between the parts of an empty table" (not (car r))) (cdr r)))
 
 ;; Cells, whole rows, a checkpoint before the migration, and a search index (listed from its first checkpoint on).
 (def- migrate-cases () -> bool
@@ -526,148 +517,173 @@
 ;; Group 5: code that opens the files itself
 ;; ---------------------------------------------------------------------------
 
-;; Each way to a writable engine over the files of d: opened writable, or opened read-only and promoted (both openers).
+;; Engine of a complete scan of d, opened directly, with its first n frames replayed.
+(def- opened ((d Dev) (how i64) (n i64)) -> en/Engine
+  (let ((s (scan d))) (replay d (f/must "direct open" (direct d how s)) (rc/replayresult-frames s) n)))
+
+;; Each way to a writable engine over the files of d: opened writable, or opened read-only and promoted (both openers); and
+;; whether code-of gives n for all three.
 (def- writable ((d Dev) (how i64)) -> en/Engine
-  (let* ((sc1 (scan d)) (e (replay d (must "direct open" (direct d how sc1)) (rc/replayresult-frames sc1) 1000)))
-    (if (fx= how 0) (must "finish" (en/eng-finish-open-phase e)) (must "promote" (promote d e 36 0)))))
+  (let ((e (opened d how 1000))) (if (fx= how 0) (f/must "finish" (en/eng-finish-open-phase e))
+                                     (f/must "promote" (promote d e 36 0)))))
+(def- each-way ((name str) (d Dev) (n i64) (code-of (fn (en/Engine) i64))) -> bool
+  (and (f/want (cat name ", writable") n (code-of (writable d 0))) (f/want (cat name ", promoted") n (code-of (writable d 1)))
+       (f/want (cat name ", promoted by the second opener") n (code-of (writable d 2)))))
 ;; The state in the manifest is known on each of them: `want` holds the refusals for a write to table tid.
 (def- direct-knows ((name str) (d Dev) (tid i64) (want i64)) -> bool
-  (chk (cat "direct open knows the manifest: " name)
-       (and (fx= (refusals (writable d 0) tid) want) (fx= (refusals (writable d 1) tid) want) (fx= (refusals (writable d 2) tid) want))))
+  (each-way (cat "direct open knows the manifest: " name) d want (lambda ((e en/Engine)) -> i64 (refusals e tid))))
 
 ;; An engine whose replay stopped after n frames of d refuses everything that would lose the rest: finishing the open,
 ;; both checkpoints, a rotation (`codes`), a migration and the promotion, also with an end of the new log that fits.
 (def- unreplayed ((name str) (d Dev) (n i64) (codes i64)) -> bool
-  (let* ((sc1 (scan d)) (e (replay d (must "direct open" (direct d 0 sc1)) (rc/replayresult-frames sc1) n))
-         (r (replay d (must "direct open" (direct d 1 sc1)) (rc/replayresult-frames sc1) n)) (c (refusals e 5)))
-    (chk (cat "incomplete replay: " name)
-         (and (fx= (ecode (en/eng-finish-open-phase e)) 6) (fx= (fx/ c 100) codes)
-              (fx= (ecode (en/eng-migrate-add-nullable-col e 5 (dbt/make-coldef "c4" 'str t "") 4 (val/col-limit-bytes 64) (FREE))) 6)
-              (fx= (ecode (promote d r 36 0)) 6)
-              (fx= (ecode (promote d r 36 (fx- (en/engine-published-lsn r) (rc/replayresult-final-lsn sc1)))) 6)))))
+  (let* ((e (opened d 0 n)) (r (opened d 1 n)) (late (fx- (en/engine-published-lsn r) (rc/replayresult-final-lsn (scan d))))
+         (is (lambda ((what str) (want i64) (got i64)) -> bool (f/want (cat "incomplete replay, " name ": " what) want got))))
+    (and (is "finish" 6 (ecode (en/eng-finish-open-phase e))) (is "checkpoints and rotation" codes (fx/ (refusals e 5) 100))
+         (is "migration" 6 (ecode (en/eng-migrate-add-nullable-col e 5 (new-col "c4") 4 (val/col-limit-bytes 64) (FREE))))
+         (is "promotion" 6 (ecode (promote d r 36 0))) (is "promotion that fits" 6 (ecode (promote d r 36 late))))))
+
+;; Log 4 starts at LSN 1 and the later ones at LSN 9. Scan up to LSN end that read these logs up to these ends.
+(def- fact-log ((sq i64)) -> sg/LogEntry (sg/make-logentry sq (log-name sq) (salt sq) (if (fx= sq 4) 1 9) 0))
+(def- fact-scan ((end i64) (torn bool) (ends (list (pair i64 i64)))) -> rc/ReplayResult
+  (rc/make-replayresult nil end
+    (f/map-list (lambda ((x (pair i64 i64))) -> rc/ClosedLog (rc/make-closedlog (fact-log (car x)) (cdr x))) ends) torn))
 
 ;; What recover.aln reads from a manifest that lists segs and logs, for combinations that no checkpoint writes.
 (def- fact-cases () -> bool
   (let* ((seg (lambda ((k i64) (nm str)) -> sg/SegEntry (sg/make-segentry k nm 200 7 5 1 1)))
-         (log (lambda ((sq i64) (first i64)) -> sg/LogEntry (sg/make-logentry sq (log-name sq) (salt sq) first 0)))
+         (two (list (fact-log 4) (fact-log 5)))
          (mk (lambda ((segs (list sg/SegEntry)) (logs (list sg/LogEntry)) (fr i64) (aseq i64)) -> sg/Manifest
-               (sg/make-manifest 3 2 1 9999 (salt32) 1 fr fr aseq nil segs logs)))
+               (sg/make-manifest 3 2 1 9999 (f/copies 48 32) 1 fr fr aseq nil segs logs)))
          ;; The register segment of a session with sync that found no sync state, at LSN 2 and checkpoint 3.
-         (empty-b (must "segment" (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-REGISTERS) (salt32) 1 0 0 2 32 3)
-                                                  (cat "ADRG" (bytes-byte 1) (zeros 27)))))
-         (no-regs (sg/make-segentry (sg/SEG-KIND-REGISTERS) "seg-3-2.adms" (len empty-b) (bytes-crc32c empty-b 0 (fx- (len empty-b) 4)) 2 0 0))
-         (two (list (log 4 1) (log 5 9))) (lsz (put (put (map) 4 100) 5 36))
-         (rep (rc/make-replayresult nil 8 (list (rc/make-closedlog (log 4 1) 8)) nil))
+         (empty-b (f/must "segment" (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-REGISTERS) (f/copies 48 32) 1 0 0 2 32 3)
+                                                    (cat "ADRG" (bytes-byte 1) (zeros 27)))))
+         (no-regs (sg/make-segentry (sg/SEG-KIND-REGISTERS) "seg-3-2.adms" (len empty-b)
+                                    (bytes-crc32c empty-b 0 (fx- (len empty-b) 4)) 2 0 0))
+         (rows (seg 2 "seg-3-0.adms")) (regs (seg 3 "seg-3-2.adms")) (regs4 (seg 3 "seg-4-2.adms")) (index (vv/KEPT-INDEX))
+         (sync (vv/KEPT-SYNC))
+         (kept (lambda ((name str) (want i64) (segs (list sg/SegEntry))) -> bool
+                 (f/want (cat "kept state: " name) want (rc/manifest-kept (mk (cons (seg 1 "genesis.adms") segs) two 2 5)))))
+         ;; End of logs 4 and 5 with a durable end, the sizes of both logs, and their scan.
+         (end2 (lambda ((name str) (want i64) (fr i64) (s4 i64) (s5 i64) (r rc/ReplayResult)) -> bool
+                 (f/want (cat "end of two logs: " name) want
+                         (rc/manifest-replay-end (mk nil two fr 5) r (put (put (map) 4 s4) 5 s5)))))
          ;; Logs 4, 5 and 6, where 5 and 6 start at LSN 9: scanned ends (-1 = not read) and the sizes of 5 and 6.
-         (end3 (lambda ((e4 i64) (e5 i64) (e6 i64) (s5 i64) (s6 i64)) -> i64
-                 (let ((c5 (if (fx< e5 0) nil (list (rc/make-closedlog (log 5 9) e5)))))
-                   (rc/manifest-replay-end (mk nil (list (log 4 1) (log 5 9) (log 6 9)) 2 6)
-                     (rc/make-replayresult nil 8 (append (list (rc/make-closedlog (log 4 1) e4) (rc/make-closedlog (log 6 9) e6)) c5) nil)
-                     (put (put (put (map) 4 100) 5 s5) 6 s6)))))
-         (none (list (rc/make-closedlog (log 4 1) 0) (rc/make-closedlog (log 5 9) 0)))
-         (torn4 (rc/make-replayresult nil 0 (list (rc/make-closedlog (log 4 1) 0)) t))
-         (no5 (rc/make-replayresult nil 8 (list (rc/make-closedlog (log 4 1) 8) (rc/make-closedlog (log 5 9) 8)) nil))
-         (rep5 (rc/make-replayresult nil 8 (list (rc/make-closedlog (log 4 1) 8) (rc/make-closedlog (log 5 9) 12)) nil)))
-    (and (chk "kept state by segment kind"
-              (and (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 2 "seg-3-0.adms")) two 2 5)) 0)
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 4 "seg-3-3.adms")) two 2 5)) (vv/KEPT-INDEX))
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 2 "seg-3-0.adms") (seg 6 "seg-3-3.adms")) two 2 5)) (vv/KEPT-INDEX))
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 2 "seg-3-0.adms") (seg 3 "seg-3-2.adms")) two 2 5)) (vv/KEPT-SYNC))
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 3 "seg-3-2.adms") (seg 3 "seg-4-2.adms")) two 2 5)) (vv/KEPT-SYNC))
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 2 "seg-3-0.adms") (seg 2 "seg-4-0.adms")) two 2 5)) 0)
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") no-regs) two 2 5)) 0)
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") no-regs (seg 3 "seg-4-2.adms")) two 2 5)) (vv/KEPT-SYNC))
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 3 "seg-4-2.adms") no-regs) two 2 5)) (vv/KEPT-SYNC))
-                   (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 3 "seg-3-2.adms") (seg 5 "seg-3-4.adms")) two 2 5)) 3)))
-         (chk "end of the logs"
-              (and (fx= (rc/manifest-replay-end (mk nil two 2 5) rep lsz) 8) (fx= (rc/manifest-replay-end (mk nil two 20 5) rep lsz) 20)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) rep5 lsz) 12) (fx= (rc/manifest-replay-end (mk nil two 2 5) rep5 (map)) 12)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) (rc/make-replayresult nil 0 none t) lsz) 8)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) (rc/make-replayresult nil 15 none t) lsz) 15)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) (rc/make-replayresult nil 0 none nil) lsz) -1)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) (rc/make-replayresult nil 0 none nil) (put lsz 4 36)) 8)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) rep (put lsz 5 37)) -1)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) torn4 (put lsz 5 37)) -1)
-                   ;; A file shorter than a header is not a bare header either, even an empty one.
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 lsz) 8) (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 (put lsz 5 35)) -1)
-                   (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 (put lsz 5 1)) -1) (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 (put lsz 5 0)) -1)
-                   ;; Log 6 starts where log 5 starts, so 5 is empty. That says nothing about 4, about 6 itself, about a log
-                   ;; the scan did not read, or about an end before the start.
-                   (fx= (end3 8 8 8 100 36) 8) (fx= (end3 0 8 8 100 36) -1) (fx= (end3 8 8 8 100 100) -1) (fx= (end3 8 -1 8 100 36) -1)
-                   (fx= (end3 8 7 8 100 36) -1) (fx= (rc/manifest-replay-end (mk nil two 2 5) rep (map)) -1)))
-         (chk "active log" (and (null (rc/active-log two 4)) (null (rc/active-log nil 5)) (not (null (rc/active-log two 5))))))))
+         (end3 (lambda ((name str) (want i64) (e4 i64) (e5 i64) (e6 i64) (s6 i64)) -> bool
+                 (f/want (cat "end of three logs: " name) want
+                         (rc/manifest-replay-end (mk nil (append two (list (fact-log 6))) 2 6)
+                                                 (fact-scan 8 nil
+                                                            (cons (cons 4 e4)
+                                                                  (cons (cons 6 e6) (if (fx< e5 0) nil (list (cons 5 e5))))))
+                                                 (put (put (put (map) 4 100) 5 100) 6 s6)))))
+         (four (fact-scan 8 nil (list (cons 4 8)))) (both (fact-scan 8 nil (list (cons 4 8) (cons 5 12))))
+         (bare (fact-scan 8 nil (list (cons 4 8) (cons 5 8))))
+         (none (list (cons 4 0) (cons 5 0))))
+    (and (kept "rows" 0 (list rows)) (kept "search only" index (list (seg 4 "seg-3-3.adms")))
+         (kept "rows and vectors" index (list rows (seg 6 "seg-3-3.adms")))
+         (kept "rows and registers" sync (list rows regs)) (kept "two register segments" sync (list regs regs4))
+         (kept "two row segments" 0 (list rows (seg 2 "seg-4-0.adms")))
+         (kept "empty registers" 0 (list no-regs)) (kept "empty registers first" sync (list no-regs regs4))
+         (kept "empty registers last" sync (list regs4 no-regs))
+         (kept "registers and index" 3 (list regs (seg 5 "seg-3-4.adms")))
+         (end2 "4 read, 5 bare" 8 2 100 36 four) (end2 "later durable end" 20 20 100 36 four) (end2 "both read" 12 2 100 36 both)
+         (f/want "end of two logs: no sizes, both read" 12 (rc/manifest-replay-end (mk nil two 2 5) both (map)))
+         (f/want "end of two logs: no sizes, 5 not read" -1 (rc/manifest-replay-end (mk nil two 2 5) four (map)))
+         (end2 "nothing but a torn tail" 8 2 100 36 (fact-scan 0 t none))
+         (end2 "torn tail behind frames" 15 2 100 36 (fact-scan 15 t none))
+         (end2 "nothing in a log with bytes" -1 2 100 36 (fact-scan 0 nil none))
+         (end2 "nothing in bare logs" 8 2 36 36 (fact-scan 0 nil none))
+         (end2 "5 has bytes and is not read" -1 2 100 37 four)
+         (end2 "the same after a torn tail" -1 2 100 37 (fact-scan 0 t (list (cons 4 0))))
+         ;; A file shorter than a header is not a bare header either, even an empty one.
+         (end2 "5 is bare" 8 2 100 36 bare) (end2 "5 is short" -1 2 100 35 bare) (end2 "5 has one byte" -1 2 100 1 bare)
+         (end2 "5 is empty" -1 2 100 0 bare)
+         ;; Log 6 starts where log 5 starts, so 5 is empty. That says nothing about 4, about 6 itself, about a log
+         ;; the scan did not read, or about an end before the start.
+         (end3 "5 is empty" 8 8 8 8 36) (end3 "nothing in 4" -1 0 8 8 36) (end3 "6 has bytes" -1 8 8 8 100)
+         (end3 "5 not read" -1 8 -1 8 36)
+         (end3 "5 ends before its start" -1 8 7 8 36)
+         (f/chk "active log" (and (null (rc/active-log two 4)) (null (rc/active-log nil 5))
+                                  (not (null (rc/active-log two 5))))))))
 
 ;; Logs must be scanned and replayed to the end before a session may write or drop a file.
 (def- replay-cases () -> bool
-  (let* ((d (put-row (put-row (open (new-dev (sc/PROFILE-CORE) 11 (list (table 5 (val/SyncLocal))))) 5 1 "a") 5 2 "b"))
-         (c (put-row (ckpt d) 5 3 "c")) (sc1 (scan d)) (r (replay d (must "ro" (direct d 1 sc1)) (rc/replayresult-frames sc1) 1000))
-         (ro (must "ro" (direct d 1 nil)))
-         (rot (must "rotate" (sm/sim-db-rotate (ready c) (fx+ (dev-n c) 1) "ROTSALT3" nil)))
-         (q (bump (bump (with-fs c (sm/simdb-fs (must "write" (eput rot 5 4 "d"))))))))
-    (and (unreplayed "none of the log" d 0 60606) (unreplayed "one frame missing" d 1 60606) (unreplayed "after a checkpoint" c 0 60606)
-         (unreplayed "sync frames replayed, one missing" (put-row (put-row (join (open (new-dev (sc/PROFILE-CORE) 11 (tables)))) 1 1 "a") 1 2 "b") 2 151506)
+  (let* ((d (put-row (put-row (open (local-dev)) 5 1 "a") 5 2 "b")) (c (put-row (ckpt d) 5 3 "c")) (r (opened d 1 1000))
+         (rot (f/must "rotate" (sm/sim-db-rotate (ready c) (fx+ (dev-n c) 1) "ROTSALT3" nil)))
+         (q (after c (sm/simdb-fs (f/must "write" (eput rot 5 4 "d"))) 2)) (mq (man (dev-fs q)))
+         (short (f/must "short scan" (direct q 0 (short-scan q t))))
+         (scanned (lambda ((name str) (want i64) (x Dev) (s (? rc/ReplayResult))) -> bool
+                    (f/want name want (ecode (direct x 0 s)))))
+         (end (lambda ((name str) (want i64) (x Dev) (fs (list rc/ReplayedFrame))) -> bool
+                (let* ((m (man (dev-fs x))) (logs (sg/manifest-logs m)))
+                  (f/want name want (rc/manifest-replay-end m (rc/make-replayresult fs 0 (claim logs) t) (sizes x logs (map)))))))
+         (promoted (lambda ((name str) (want i64) (size i64) (late i64)) -> bool
+                     (f/want name want (ecode (promote d r size late))))))
+    (and (unreplayed "none of the log" d 0 60606) (unreplayed "one frame missing" d 1 60606)
+         (unreplayed "after a checkpoint" c 0 60606)
+         (unreplayed "sync frames replayed, one missing" (put-row (put-row (join (open (core-dev))) 1 1 "a") 1 2 "b") 2 151506)
          (direct-knows "complete replay of local rows" d 5 0) (direct-knows "complete replay after a checkpoint" c 5 0)
-         (chk "a writable open needs a scan of every log that holds more than its header"
-              (and (fx= (ecode (direct d 0 nil)) 1) (fx= (ecode (direct d 0 (scan-end 0))) 1)
-                   (fx= (ecode (direct d 0 (rc/make-replayresult nil 9 nil nil))) 1)
-                   (fx= (ecode (direct (new-dev (sc/PROFILE-CORE) 11 (tables)) 0 (rc/make-replayresult nil 0 nil nil))) 0)))
-         (chk "the case has a checkpoint and a later durable end in its manifest"
-              (let ((m (man (dev-fs q)))) (and (fx> (sg/manifest-cut-lsn m) 0) (fx> (sg/manifest-durable-frontier m) (sg/manifest-cut-lsn m)))))
-         (chk "a scan that finds less than the manifest promises does not lower the bar, also with the checkpoint loaded"
-              (and (fx= (ecode (en/eng-finish-open-phase (must "short scan" (direct q 0 (short-scan q t))))) 6)
-                   (fx= (ecode (en/eng-ckpt-start (must "short scan" (direct q 0 (short-scan q t))) 90 (FREE))) 6)))
-         (chk "the frames of a scan raise the bar, whatever else it reports"
-              (let ((end (lambda ((x Dev) (fs (list rc/ReplayedFrame))) -> i64
-                           (let* ((m (man (dev-fs x))) (logs (sg/manifest-logs m)))
-                             (rc/manifest-replay-end m (rc/make-replayresult fs 0 (claim logs nil) t) (sizes x logs (map)))))))
-                (and (fx= (end c nil) 2) (fx= (end c (rc/replayresult-frames (scan c))) 3)
-                     (fx= (end d nil) 0) (fx= (end d (rc/replayresult-frames (scan d))) 2))))
-         (chk "a scan that finds nothing in a log with frames, and no torn tail, is no scan"
-              (and (fx= (ecode (direct q 0 (short-scan q nil))) 1) (fx= (ecode (direct c 0 (short-scan c nil))) 1)))
-         (chk "promotion needs a new log that holds nothing and starts at the next LSN"
-              (and (fx= (ecode (promote d r 37 0)) 6) (fx= (ecode (promote d r 36 1)) 6) (fx= (ecode (promote d r 36 -1)) 6)
-                   (fx= (ecode (promote d r 36 0)) 0)))
-         (chk "read-only handles may stop early" (fx= (ecode (en/eng-finish-open-phase ro)) 0)))))
+         ;; A writable open needs a scan of every log that holds more than its header.
+         (scanned "no scan" 1 d nil) (scanned "scan that ends early" 1 d (scan-end 0))
+         (scanned "scan of no log" 1 d (rc/make-replayresult nil 9 nil nil))
+         (scanned "scan of no log of a new database" 0 (core-dev) (rc/make-replayresult nil 0 nil nil))
+         (f/chk "the case has a checkpoint and a later durable end in its manifest"
+                (and (fx> (sg/manifest-cut-lsn mq) 0) (fx> (sg/manifest-durable-frontier mq) (sg/manifest-cut-lsn mq))))
+         (f/want "a scan that finds less than the manifest promises does not lower the bar" 6
+                 (ecode (en/eng-finish-open-phase short)))
+         (f/want "also with the checkpoint loaded" 6 (ecode (en/eng-ckpt-start short 90 (FREE))))
+         ;; The frames of a scan raise the bar, whatever else it reports.
+         (end "checkpoint, no frames" 2 c nil) (end "checkpoint and frames" 3 c (rc/replayresult-frames (scan c)))
+         (end "no checkpoint, no frames" 0 d nil) (end "no checkpoint, frames" 2 d (rc/replayresult-frames (scan d)))
+         (scanned "a scan that finds nothing in a log with frames, and no torn tail, is no scan" 1 q (short-scan q nil))
+         (scanned "the same after a checkpoint" 1 c (short-scan c nil))
+         ;; Promotion needs a new log that holds nothing and starts at the next LSN.
+         (promoted "new log with a byte" 6 37 0) (promoted "new log that starts late" 6 36 1)
+         (promoted "new log that starts early" 6 36 -1)
+         (promoted "new log" 0 36 0)
+         (f/want "read-only handles may stop early" 0 (ecode (en/eng-finish-open-phase (f/must "read-only" (direct d 1 nil))))))))
 ;; A scan of the logs of d that claims to have found nothing, or nothing but a torn tail.
 (def- short-scan ((d Dev) (torn bool)) -> rc/ReplayResult
-  (rc/make-replayresult nil 0 (claim (sg/manifest-logs (man (dev-fs d))) nil) torn))
-(def- claim ((xs (list sg/LogEntry)) (acc (list rc/ClosedLog))) -> (list rc/ClosedLog)
-  (if (null xs) (reverse acc) (claim (cdr xs) (cons (rc/make-closedlog (car xs) 0) acc))))
+  (rc/make-replayresult nil 0 (claim (sg/manifest-logs (man (dev-fs d)))) torn))
+(def- claim ((xs (list sg/LogEntry))) -> (list rc/ClosedLog)
+  (f/map-list (lambda ((x sg/LogEntry)) -> rc/ClosedLog (rc/make-closedlog x 0)) xs))
 
 ;; Row segments of format 2, and only those, stay marked in the manifest of an engine-level rotation, also a second one
 ;; and one after a promotion, so that every session can open the database again.
 (def- format-cases () -> bool
-  (let* ((d (put-row (open (new-dev (sc/PROFILE-CORE) 11 (list (table 5 (val/SyncLocal))))) 5 1 "a"))
-         (v (ckpt (with-cs d (reply-cs (ok (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt (FREE)))))))) (n (dev-n v))
-         (r1 (must "rotate" (sm/sim-db-rotate (ready v) (fx+ n 1) "ROTSALT1" nil))) (r2 (must "rotate" (sm/sim-db-rotate r1 (fx+ n 2) "ROTSALT2" nil)))
-         (d2 (bump (bump (bump (with-fs v (sm/simdb-fs r2)))))) (w (must "write" (eput (ready d2) 5 2 "b")))
-         (o (open (bump (with-fs d2 (sm/simdb-fs w)))))
+  (let* ((d (put-row (open (local-dev)) 5 1 "a"))
+         (v (ckpt (with-cs d (reply-cs (ok (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt (FREE))))))))
+         (n (dev-n v))
+         (r1 (f/must "rotate" (sm/sim-db-rotate (ready v) (fx+ n 1) "ROTSALT1" nil)))
+         (r2 (f/must "rotate" (sm/sim-db-rotate r1 (fx+ n 2) "ROTSALT2" nil)))
+         (d2 (after v (sm/simdb-fs r2) 3)) (w (f/must "write" (eput (ready d2) 5 2 "b")))
+         (o (open (after d2 (sm/simdb-fs w) 1)))
          (flag (lambda ((e en/Engine)) -> i64
-                 (sg/manifest-feat-flags (must "manifest" (sg/admn-decode (en/rotatestartresult-manifest-bytes
-                                                                            (must "rotate" (en/eng-rotate-start e 90 "ROTSALT1")))))))))
-    (and (chk "format 2 before and after two rotations"
-              (and (fx= (sg/manifest-feat-flags (man (dev-fs v))) 1) (fx= (sg/manifest-feat-flags (man (sm/simdb-fs r2))) 1)))
-         (chk "format 2 on every way to a writable engine" (and (fx= (flag (writable v 0)) 1) (fx= (flag (writable v 1)) 1) (fx= (flag (writable v 2)) 1)))
-         (chk "format 1 gets no mark" (let ((f1 (ckpt d))) (and (fx= (flag (writable f1 0)) 0) (fx= (flag (writable f1 1)) 0) (fx= (flag (writable f1 2)) 0))))
-         (chk "format 2 database opens again with all rows" (fx= (must "count" (en/eng-table-row-count (eng o) 5)) 2)))))
+                 (sg/manifest-feat-flags (f/must "manifest" (sg/admn-decode (en/rotatestartresult-manifest-bytes
+                                                                            (f/must "rotate"
+                                                                                    (en/eng-rotate-start e 90 "ROTSALT1")))))))))
+    (and (f/chk "format 2 before and after two rotations"
+                (and (fx= (sg/manifest-feat-flags (man (dev-fs v))) 1) (fx= (sg/manifest-feat-flags (man (sm/simdb-fs r2))) 1)))
+         (each-way "format 2 is marked" v 1 flag) (each-way "format 1 gets no mark" (ckpt d) 0 flag)
+         (f/chk "format 2 database opens again with all rows" (fx= (f/must "count" (en/eng-table-row-count (eng o) 5)) 2)))))
 
 ;; A checkpoint by a session with sync lists a register segment even when there is no sync state. The first filling by an
 ;; engine-level session stays allowed then, and its rows sync. A group without rows is sync state.
 (def- empty-cases () -> bool
-  (let* ((c0 (ckpt (open (new-dev (sc/PROFILE-CORE) 11 (tables))))) (n (dev-n c0)) (ms (sg/manifest-segs (man (dev-fs c0))))
-         (a (must "first filling" (eput (ready c0) 1 1 "first"))) (b (must "checkpoint" (sm/sim-db-checkpoint a (fx+ n 1) nil nil)))
-         (o1 (join-late (bump (with-fs c0 (sm/simdb-fs a))))) (o2 (join-late (bump (bump (with-fs c0 (sm/simdb-fs b))))))
-         (lo (ckpt (put-row (open (new-dev (sc/PROFILE-CORE) 11 (tables))) 5 1 "local")))
-         (g (ckpt (join (open (new-dev (sc/PROFILE-CORE) 11 (tables)))))) (gs (sg/manifest-segs (man (dev-fs g))))
-         (mg (ckpt (open (cdr (migrate-empty c0 1))))))
-    (and (chk "the case has a register segment" (and (fx= (len ms) 3) (fx= (len gs) 3)
+  (let* ((c0 (ckpt (open (core-dev)))) (n (dev-n c0)) (ms (sg/manifest-segs (man (dev-fs c0))))
+         (a (f/must "first filling" (eput (ready c0) 1 1 "first")))
+         (b (f/must "checkpoint" (sm/sim-db-checkpoint a (fx+ n 1) nil nil)))
+         (o1 (join-late (after c0 (sm/simdb-fs a) 1))) (o2 (join-late (after c0 (sm/simdb-fs b) 2)))
+         (lo (ckpt (put-row (open (core-dev)) 5 1 "local")))
+         (g (ckpt (join (open (core-dev))))) (gs (sg/manifest-segs (man (dev-fs g))))
+         (mg (ckpt (open (migrate-empty c0 1)))))
+    (and (f/chk "the case has a register segment" (and (fx= (len ms) 3) (fx= (len gs) 3)
                 (fx= (sg/segentry-length (car (reverse ms))) 116) (fx= (sg/segentry-length (car (reverse gs))) 116)))
-         (chk "first filling keeps its rows" (and (fx= o1 1) (fx= o2 1)))
-         (chk "first filling after local rows and after a migration"
-              (and (res/ok-p (eput (ready lo) 1 1 "x")) (res/ok-p (eput (ready mg) 1 1 "x"))
-                   (res/ok-p (sm/sim-db-checkpoint (ready mg) (fx+ (dev-n mg) 1) nil nil))))
-         (ckpt-refused "checkpointed group without rows" (ready g) (fx+ (dev-n g) 1) nil)
-         (chk "checkpointed group without rows: synced write" (refused-p (eput (ready g) 1 1 "x"))))))
+         (f/chk "first filling keeps its rows" (and (fx= o1 1) (fx= o2 1)))
+         (f/chk "first filling after local rows and after a migration"
+                (and (res/ok-p (eput (ready lo) 1 1 "x")) (res/ok-p (eput (ready mg) 1 1 "x"))
+                     (res/ok-p (sm/sim-db-checkpoint (ready mg) (fx+ (dev-n mg) 1) nil nil))))
+         (refused-on "checkpointed group without rows" g nil)
+         (f/chk "checkpointed group without rows: synced write" (refused-p (eput (ready g) 1 1 "x"))))))
 ;; Number of rows of table 1 that have a version after the next open with sync.
 (def- join-late ((d Dev)) -> i64 (keys (open d) 1))
 
@@ -675,7 +691,8 @@
 (def- direct-cases () -> bool
   (and (direct-knows "registers" (ckpt (synced 1)) 1 15150015) (direct-knows "sync frames" (synced 1) 1 15150015)
        (direct-knows "registers, local write" (ckpt (synced 1)) 5 15150000)
-       (direct-knows "registers and index" (ckpt (indexed)) 1 15151515) (direct-knows "index of local rows" (ckpt (local-indexed)) 1 15151500)
+       (direct-knows "registers and index" (ckpt (indexed)) 1 15151515)
+       (direct-knows "index of local rows" (ckpt (local-indexed)) 1 15151500)
        (fact-cases) (replay-cases) (format-cases) (empty-cases)))
 
 ;; ---------------------------------------------------------------------------
@@ -700,13 +717,15 @@
   (let* ((want (want-text (map-keys rows) rows "|5")) (m (man (dev-fs d))) (sc1 (scan d)) (fs (rc/replayresult-frames sc1))
          (bare (en/eng-open-for-recovery m sc1 (file d "genesis.adms") 0 (map) 0 (dev-n d) (sg/manifest-active-log-seq m) t))
          (ro (sm/sim-db-reopen (dev-fs d) (DB) (FREE) (dev-n d) (salt (dev-n d)) 1048576 t nil)))
-    (and (chk (cat name ": writable") (fx= (ecode (direct d 0 sc1)) 0))
-         (chk (cat name ": read-only") (fx= (ecode (direct d 1 sc1)) 0))
-         (chk (cat name ": read-only without log sizes") (fx= (ecode bare) 0))
-         (chk (cat name ": db_mobile.sim read-only") (match ro ((res/Ok ses) (equal (have-text (sm/simdb-engine ses)) want)) ((res/Err _) nil)))
-         (chk (cat name ": rows")
-              (and (equal (have-text (writable d 0)) want) (equal (have-text (writable d 1)) want) (equal (have-text (writable d 2)) want)
-                   (equal (have-text (sm/simdb-engine (ready d))) want) (equal (have-text (eng (open d))) want))))))
+    (and (f/chk (cat name ": writable") (fx= (ecode (direct d 0 sc1)) 0))
+         (f/chk (cat name ": read-only") (fx= (ecode (direct d 1 sc1)) 0))
+         (f/chk (cat name ": read-only without log sizes") (fx= (ecode bare) 0))
+         (f/chk (cat name ": db_mobile.sim read-only")
+                (match ro ((res/Ok ses) (equal (have-text (sm/simdb-engine ses)) want)) ((res/Err _) nil)))
+         (f/chk (cat name ": rows")
+                (and (equal (have-text (writable d 0)) want) (equal (have-text (writable d 1)) want)
+                     (equal (have-text (writable d 2)) want)
+                     (equal (have-text (sm/simdb-engine (ready d))) want) (equal (have-text (eng (open d))) want))))))
 
 ;; Number of listed logs in which the scan of d found no frame and that another log follows.
 (def- empty-logs ((ls (list sg/LogEntry)) (n i64)) -> i64
@@ -715,32 +734,39 @@
 
 ;; A checkpoint that also starts log n, in row format fmt.
 (def- rot-ckpt ((ses sm/SimDb) (n i64) (fmt i64)) -> sm/SimDb
-  (let* ((c (must "rotating checkpoint" (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot (sm/simdb-engine ses) n (FREE) fmt n (salt n)))))
+  (let* ((c (f/must "rotating checkpoint"
+                    (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot (sm/simdb-engine ses) n (FREE) fmt n (salt n)))))
          (d (make-dev (sm/simdb-fs ses) (srch/search-state-new (sc/PROFILE-CORE) 65536) (sc/PROFILE-CORE) n))
-         (d1 (put-file d (en/ckptstartresult-seg-name c) (en/ckptstartresult-seg-bytes c))) (ln (en/ckptstartresult-new-log-name c))
+         (d1 (put-file d (en/ckptstartresult-seg-name c) (en/ckptstartresult-seg-bytes c)))
+         (ln (en/ckptstartresult-new-log-name c))
          (d2 (if (equal ln "") d1 (put-file d1 ln (en/ckptstartresult-new-log-header c))))
          (d3 (put-file d2 (cat "manifest." (num (en/ckptstartresult-target-slot c))) (en/ckptstartresult-manifest-bytes c)))
-         (e (must "segment written" (en/eng-ckpt-seg-written (en/ckptstartresult-engine c))))
-         (p (must "published" (en/eng-on-manifest-published e (en/ckptstartresult-manifest-gen c)))))
-    (sm/make-simdb (dev-fs (drop-files d3 (en/manifestpubresult-obsolete-files p))) (DB) (ED) (en/manifestpubresult-engine p) (FREE) nil)))
+         (e (f/must "segment written" (en/eng-ckpt-seg-written (en/ckptstartresult-engine c))))
+         (p (f/must "published" (en/eng-on-manifest-published e (en/ckptstartresult-manifest-gen c)))))
+    (sm/make-simdb (dev-fs (drop-files d3 (en/manifestpubresult-obsolete-files p))) (DB) (ED) (en/manifestpubresult-engine p)
+                   (FREE) nil)))
 
 ;; Up to k actions of an engine-level session, then its end. An append that breaks off ends it at once: a part of a frame,
 ;; a whole frame nobody acknowledged, or zeros behind the log.
 (def- act ((h Hist) (ses sm/SimDb) (k i64)) -> Hist
-  (let* ((s (next-seed (hist-seed h))) (n (dev-n (hist-d h))) (d1 (bump (hist-d h))) (pk (fx+ 1 (pick (next-seed s) 6))) (txt (cat "v" (num n)))
+  (let* ((s (next-seed (hist-seed h))) (n (dev-n (hist-d h))) (d1 (bump (hist-d h))) (pk (fx+ 1 (pick (next-seed s) 6)))
+         (txt (cat "v" (num n)))
          (rows (hist-rows h)) (e (sm/simdb-engine ses)) (a (pick s 9)) (logs (len (en/engine-listed-logs e)))
          (op (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 pk txt))))
-         (go (lambda ((x sm/SimDb) (r (map i64 str))) -> Hist (act (make-hist (with-fs d1 (sm/simdb-fs x)) r s (hist-empty h)) x (fx- k 1))))
+         (go (lambda ((x sm/SimDb) (r (map i64 str))) -> Hist
+               (act (make-hist (with-fs d1 (sm/simdb-fs x)) r s (hist-empty h)) x (fx- k 1))))
          (stop (lambda ((x sm/SimDb) (r (map i64 str))) -> Hist (make-hist (with-fs d1 (sm/simdb-fs x)) r s (hist-empty h)))))
     (cond
       ((fx<= k 0) (stop ses rows))
-      ((fx< a 3) (go (must "write" (sm/sim-db-commit ses op t t -1)) (put rows pk txt)))
-      ((fx= a 3) (stop (must "torn write" (sm/sim-db-commit ses op nil t (fx+ 1 (pick (next-seed s) 40)))) rows))
-      ((fx= a 4) (stop (must "whole write" (sm/sim-db-commit ses op nil t 1000)) (put rows pk txt)))
+      ((fx< a 3) (go (f/must "write" (sm/sim-db-commit ses op t t -1)) (put rows pk txt)))
+      ((fx= a 3) (stop (f/must "torn write" (sm/sim-db-commit ses op nil t (fx+ 1 (pick (next-seed s) 40)))) rows))
+      ((fx= a 4) (stop (f/must "whole write" (sm/sim-db-commit ses op nil t 1000)) (put rows pk txt)))
       ((fx= a 5) (let ((ln (log-name (en/engine-active-log-seq e))))
-                   (make-hist (put-file d1 ln (cat (file (with-fs d1 (sm/simdb-fs ses)) ln) (zeros (fx+ 1 (pick (next-seed s) 40))))) rows s (hist-empty h))))
-      ((and (fx= a 6) (fx< logs 11)) (go (must "rotate" (sm/sim-db-rotate ses n (salt n) nil)) rows))
-      ((fx= a 7) (go (must "checkpoint" (sm/sim-db-checkpoint ses n nil nil)) rows))
+                   (make-hist (put-file d1 ln
+                                        (cat (file (with-fs d1 (sm/simdb-fs ses)) ln) (zeros (fx+ 1 (pick (next-seed s) 40)))))
+                                        rows s (hist-empty h))))
+      ((and (fx= a 6) (fx< logs 11)) (go (f/must "rotate" (sm/sim-db-rotate ses n (salt n) nil)) rows))
+      ((fx= a 7) (go (f/must "checkpoint" (sm/sim-db-checkpoint ses n nil nil)) rows))
       (t (go (rot-ckpt ses n (fx+ 1 (pick (next-seed s) 2))) rows)))))
 ;; n zero bytes.
 (def- zeros ((n i64)) -> str (strbuf-to-str (sg/push-zeros! (strbuf-new n) n)))
@@ -750,42 +776,51 @@
 (def- session ((h Hist)) -> Hist
   (let* ((s (next-seed (hist-seed h))) (d (hist-d h)) (k (fx+ 1 (pick (next-seed s) 4))) (kind (pick s 6)) (n (dev-n d)))
     (cond
-      ((fx= kind 0) (let ((o (put-row (open d) 5 1 "p"))) (make-hist (if (fx= k 1) (ckpt o) o) (put (hist-rows h) 1 "p") s (hist-empty h))))
+      ((fx= kind 0) (let ((o (put-row (open d) 5 1 "p")))
+                      (make-hist (if (fx= k 1) (ckpt o) o) (put (hist-rows h) 1 "p") s (hist-empty h))))
       ((fx= kind 1) (act (make-hist (bump d) (hist-rows h) s (hist-empty h)) (ready d) k))
       (t (let ((ses (sm/make-simdb (dev-fs d) (DB) (ED) (writable d 0) (FREE) nil)))
            (act (make-hist (bump (bump d)) (hist-rows h) s (hist-empty h))
-                (if (rc/replayresult-any-tail-ended (scan d)) (must "rotate away" (sm/sim-db-rotate ses (fx+ n 1) (salt (fx+ n 1)) nil)) ses) k))))))
+                (if (rc/replayresult-any-tail-ended (scan d))
+                    (f/must "rotate away" (sm/sim-db-rotate ses (fx+ n 1) (salt (fx+ n 1)) nil)) ses) k))))))
 
 ;; Run `left` sessions and check the database after each. Returns how often a log without a frame was listed before another.
 (def- history ((h Hist) (left i64) (first i64)) -> i64
   (if (fx<= left 0) (hist-empty h)
     (let* ((h1 (session h)) (d (hist-d h1)))
       (healthy (cat "history " (num first) ", " (num left) " sessions left") d (hist-rows h1))
-      (history (make-hist d (hist-rows h1) (next-seed (hist-seed h1)) (fx+ (hist-empty h1) (empty-logs (sg/manifest-logs (man (dev-fs d))) 0))) (fx- left 1) first))))
+      (history (make-hist d (hist-rows h1) (next-seed (hist-seed h1))
+                          (fx+ (hist-empty h1) (empty-logs (sg/manifest-logs (man (dev-fs d))) 0))) (fx- left 1) first))))
 (def- histories ((i i64) (n i64) (empty i64)) -> i64
   (if (fx>= i n) empty
     (histories (fx+ i 1) n
-      (fx+ empty (history (make-hist (new-dev (sc/PROFILE-CORE) 11 (list (table 5 (val/SyncLocal)))) (map) (fx+ 1 (fx* i 7919)) 0) 8 i)))))
+      (fx+ empty (history (make-hist (local-dev) (map) (fx+ 1 (fx* i 7919)) 0) 8 i)))))
 
 ;; A first append that broke off after ten bytes, and what follows from it: the engine recovers on the same log,
 ;; rotates away from it, and writes one row. The old log stays listed with bytes that no scan reports.
 (def- torn-first () -> bool
-  (let* ((d (new-dev (sc/PROFILE-CORE) 11 (list (table 5 (val/SyncLocal))))) (o (ready d)) (op (lambda ((e en/Engine)) -> (list cd/WriteOp) (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 1 "a")))))
-         (t1 (bump (with-fs d (sm/simdb-fs (must "torn" (sm/sim-db-commit o (op (sm/simdb-engine o)) nil t 10)))))) (sc1 (scan t1))
-         (r (must "rotate" (sm/sim-db-rotate (sm/make-simdb (dev-fs t1) (DB) (ED) (writable t1 0) (FREE) nil) 3 (salt 3) nil)))
-         (w (bump (with-fs t1 (sm/simdb-fs (must "write" (eput r 5 1 "a")))))) (m (man (dev-fs w))) (ls (sg/manifest-logs m)) (a (car ls)) (b (car (cdr ls)))
-         (sc2 (scan w)) (rows (put (map) 1 "a")) (none (rc/make-replayresult nil 0 (claim ls nil) nil)))
-    (and (chk "torn first append: the scan sees it while the log is the last one" (rc/replayresult-any-tail-ended sc1))
-         (chk "torn first append: two logs start at LSN 1"
-              (and (fx= (len ls) 2) (fx= (sg/logentry-first-lsn a) 1) (fx= (sg/logentry-first-lsn b) 1) (fx= (sg/logentry-replay-end-lsn a) 0)
-                   (fx= (len (file w (sg/logentry-name a))) 46) (not (rc/replayresult-any-tail-ended sc2)) (fx= (rc/replayresult-final-lsn sc2) 1)))
+  (let* ((d (local-dev)) (o (ready d)) (op (lambda ((e en/Engine)) -> (list cd/WriteOp)
+                                             (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 1 "a")))))
+         (t1 (bump (with-fs d (sm/simdb-fs (f/must "torn" (sm/sim-db-commit o (op (sm/simdb-engine o)) nil t 10))))))
+         (sc1 (scan t1))
+         (r (f/must "rotate" (sm/sim-db-rotate (sm/make-simdb (dev-fs t1) (DB) (ED) (writable t1 0) (FREE) nil) 3 (salt 3) nil)))
+         (w (bump (with-fs t1 (sm/simdb-fs (f/must "write" (eput r 5 1 "a")))))) (m (man (dev-fs w))) (ls (sg/manifest-logs m))
+         (a (car ls)) (b (car (cdr ls)))
+         (sc2 (scan w)) (rows (put (map) 1 "a")) (none (rc/make-replayresult nil 0 (claim ls) nil)))
+    (and (f/chk "torn first append: the scan sees it while the log is the last one" (rc/replayresult-any-tail-ended sc1))
+         (f/chk "torn first append: two logs start at LSN 1"
+                (and (fx= (len ls) 2) (fx= (sg/logentry-first-lsn a) 1) (fx= (sg/logentry-first-lsn b) 1)
+                     (fx= (sg/logentry-replay-end-lsn a) 0)
+                     (fx= (len (file w (sg/logentry-name a))) 46) (not (rc/replayresult-any-tail-ended sc2))
+                     (fx= (rc/replayresult-final-lsn sc2) 1)))
          (healthy "torn first append" w rows)
-         (chk "torn first append: an empty scan of the last log is still refused" (fx= (ecode (direct w 0 none)) 1)))))
+         (f/chk "torn first append: an empty scan of the last log is still refused" (fx= (ecode (direct w 0 none)) 1)))))
 
 ;; The sequence above, and random histories. They must list a log without a frame before another often enough to matter.
 (def- healthy-cases () -> bool
-  (and (torn-first) (chk "histories: many list an empty log before another" (fx> (histories 0 24 0) 20))))
+  (and (torn-first) (f/chk "histories: many list an empty log before another" (fx> (histories 0 24 0) 20))))
 
 ;; Run every group.
 (def main () -> i64
-  (cond ((not (sync-cases)) 1) ((not (index-cases)) 2) ((not (free-cases)) 3) ((not (migrate-cases)) 4) ((not (direct-cases)) 5) ((not (healthy-cases)) 6) (t 0)))
+  (cond ((not (sync-cases)) 1) ((not (index-cases)) 2) ((not (free-cases)) 3) ((not (migrate-cases)) 4) ((not (direct-cases)) 5)
+        ((not (healthy-cases)) 6) (t 0)))

@@ -1,0 +1,132 @@
+;;; Shared fixtures for the sync suites of this folder: labeled checks, small list tools, tables, register rows, replicas,
+;;; key order, and ADMQ values. Pure; every failure stops the suite with the name of the case.
+(module sync_fixtures
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.step_codec :as sc)
+  (export chk want must map-list tabulate take drop last copies text-of next-rand pick table not-null-table replica
+          version val-reg text-reg cell-row gran-row gran-dead visit-order
+          item item-int item-bytes ok-p mvl col-mv)
+
+  ;; Fail the suite with a label unless ok.
+  (def chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+
+  ;; Fail the suite unless a code or count is the expected one, and show both.
+  (def want ((name str) (expected i64) (got i64)) -> bool
+    (if (fx= got expected) t (error (cat "FAIL: " name ": got " (str got) ", expected " (str expected)))))
+
+  ;; Value of a result that has to be Ok.
+  (def (must a e) ((name str) (r (res/Result a e))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (error (cat "FAIL: " name)))))
+
+  ;; f of every element, in order; long lists need no stack.
+  (def (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (map-onto f xs nil))
+  (def- (map-onto a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (map-onto f (cdr xs) (cons (f (car xs)) acc))))
+
+  ;; f of lo..hi, in order.
+  (def (tabulate a) ((lo i64) (hi i64) (f (fn (i64) a))) -> (list a) (tabulate-onto lo hi f nil))
+
+  ;; tabulate in front of acc, built from the end.
+  (def- (tabulate-onto a) ((lo i64) (hi i64) (f (fn (i64) a)) (acc (list a))) -> (list a)
+    (if (fx> lo hi) acc (tabulate-onto lo (fx- hi 1) f (cons (f hi) acc))))
+
+  ;; First n elements.
+  (def (take a) ((n i64) (xs (list a))) -> (list a)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+
+  ;; All but the first n elements.
+  (def (drop a) ((n i64) (xs (list a))) -> (list a) (if (or (null xs) (fx<= n 0)) xs (drop (fx- n 1) (cdr xs))))
+
+  ;; Last element of a list that has one.
+  (def (last a) ((xs (list a))) -> a (if (null (cdr xs)) (car xs) (last (cdr xs))))
+
+  ;; n copies of byte b.
+  (def copies ((b i64) (n i64)) -> str
+    (if (fx<= n 0) "" (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1)))))
+
+  ;; n copies of a letter chosen by seed.
+  (def text-of ((n i64) (seed i64)) -> str (copies (fx+ 97 (fxmod seed 26)) n))
+
+  ;; Deterministic pseudo-random successor of x, and a value 0..n-1 from its bits.
+  (def next-rand ((x i64)) -> i64 (fxmod (fx+ (fx* x 48271) 11) 2147483647))
+  (def pick ((x i64) (n i64)) -> i64 (fxmod (fx/ x 13) n))
+
+  ;; Table tid: key column 1 plus one column per type in tys, nullable or not, with text and bytes limited to mb bytes.
+  (def table ((tid i64) (gran val/SyncGran) (tys (list sym)) (mb i64)) -> val/MobileTable (any-table tid gran tys mb t))
+  (def not-null-table ((tid i64) (gran val/SyncGran) (tys (list sym)) (mb i64)) -> val/MobileTable
+    (any-table tid gran tys mb nil))
+  (def- any-table ((tid i64) (gran val/SyncGran) (tys (list sym)) (mb i64) (null? bool)) -> val/MobileTable
+    (let ((n (fx+ (len tys) 1)))
+      (val/make-mobiletable
+        (dbt/make-tableschema tid (cat "t" (str tid)) 1 "id" (cons (dbt/make-coldef "id" 'i64 nil "") (cols tys 2 null?)) nil
+                              (match gran ((val/SyncRow) 'row) ((val/SyncCell) 'cell) ((val/SyncLocal) 'local)))
+        (ids 0 (vec-make n 1)) (limits tys mb 1 (vec-make n (val/col-limit-none))) gran nil 0)))
+
+  ;; Column definitions for tys, numbered from i.
+  (def- cols ((tys (list sym)) (i i64) (null? bool)) -> (list dbt/ColDef)
+    (if (null tys) nil (cons (dbt/make-coldef (cat "c" (str i)) (car tys) null? "") (cols (cdr tys) (fx+ i 1) null?))))
+
+  ;; Column ids 1..n.
+  (def- ids ((i i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i (vec-len out)) out (ids (fx+ i 1) (vec-set out i (fx+ i 1)))))
+
+  ;; Column limits: mb bytes for text and bytes columns.
+  (def- limits ((tys (list sym)) (mb i64) (i i64) (out (!vec val/ColLimit))) -> (vec val/ColLimit)
+    (cond
+      ((null tys) out)
+      ((or (eq (car tys) 'str) (eq (car tys) 'bytes)) (limits (cdr tys) mb (fx+ i 1) (vec-set out i (val/col-limit-bytes mb))))
+      (t (limits (cdr tys) mb (fx+ i 1) out))))
+
+  ;; Confirmed empty replica rid of group gid.
+  (def replica ((rid i64) (gid i64) (tbls (list val/MobileTable)) (strict bool)) -> sy/SyncReplica
+    (must "confirm" (sy/sync-confirm-group (must "join" (sy/sync-join-group
+      (must "replica" (sy/sync-replica-new rid tbls nil strict (rg/HLC-DEFAULT-MAX-SKEW-MS))) gid)))))
+
+  ;; Version written by replica rid at wall clock ms.
+  (def version ((ms i64) (rid i64)) -> rg/RegVer (rg/make-regver (must "clock" (rg/hlc-pack (rg/make-hlc ms 0))) rid))
+
+  ;; Cell registers holding a value, and text.
+  (def val-reg ((v rg/RegVer) (x dbt/DbVal)) -> rg/CellReg (rg/make-cellreg v (rg/CellValVal x)))
+  (def text-reg ((ms i64) (rid i64) (s str)) -> rg/CellReg (val-reg (version ms rid) (dbt/DbText s)))
+
+  ;; Cell row, live or deleted at v; row-granularity row with values vs; and its delete marker.
+  (def cell-row ((pk i64) (v rg/RegVer) (live rg/Liveness) (cols (map i64 rg/CellReg))) -> sy/SyncRow
+    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg v live) cols)))
+  (def gran-row ((pk i64) (v rg/RegVer) (vs (vec dbt/DbVal))) -> sy/SyncRow
+    (sy/SyncRowGran (rg/make-rowgranrow pk v (rg/RowRegAlive vs))))
+  (def gran-dead ((pk i64) (v rg/RegVer)) -> sy/SyncRow (sy/SyncRowGran (rg/make-rowgranrow pk v (rg/RowRegDeleted))))
+
+  ;; Keys lo..n in the order in which a pass visits them, which is that of their mixed keys.
+  (def visit-order ((lo i64) (n i64)) -> (list i64) (sorted-keys lo n nil))
+  (def- sorted-keys ((lo i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx> lo n) acc (sorted-keys (fx+ lo 1) n (insert-key lo acc))))
+
+  ;; Insert pk into keys sorted by mixed key.
+  (def- insert-key ((pk i64) (ks (list i64))) -> (list i64)
+    (if (or (null ks) (fx< (rg/mixedkey-cmp (rg/mix-pk pk) (rg/mix-pk (car ks))) 0))
+      (cons pk ks)
+      (cons (car ks) (insert-key pk (cdr ks)))))
+
+  ;; Element idx of a list response: null, -1 or "" when it is missing or of another kind.
+  (def item ((m pr/Msg) (idx i64)) -> pr/Mv
+    (let ((xs (sc/mv-as-list (pr/msg-body m)))) (if (or (null xs) (fx>= idx (vec-len xs))) (pr/MvNull) (vec-ref xs idx))))
+  (def item-int ((m pr/Msg) (idx i64)) -> i64 (match (item m idx) ((pr/MvInt n) n) (_ -1)))
+  (def item-bytes ((m pr/Msg) (idx i64)) -> str (match (item m idx) ((pr/MvBytes b) b) (_ "")))
+
+  ;; True iff a response reports success.
+  (def ok-p ((m pr/Msg)) -> bool (fx= (pr/msg-code m) (sc/STATUS-OK)))
+
+  ;; Shorthand for a list value.
+  (def mvl ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
+
+  ;; Column descriptor; a positive mb declares the byte limit that text and bytes columns need.
+  (def col-mv ((cid i64) (nm str) (tag i64) (nullable bool) (mb i64)) -> pr/Mv
+    (mvl (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tag) (pr/MvBool nullable)
+              (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+)
