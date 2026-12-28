@@ -2216,22 +2216,19 @@ static long rt_pool_affinity_count(void) {
     return sysconf(_SC_NPROCESSORS_ONLN);
 }
 
-static bool rt_pool_read_quota(const char *dir, const char *name,
-                               uint64_t *quota, uint64_t *period) {
+static bool rt_pool_read_quota(const char *dir, const char *name, uint64_t *quota, uint64_t *period) {
+    int se = errno;
     char file[PATH_MAX], a[32], b[32];
     int len = snprintf(file, sizeof(file), "%s/%s", dir, name);
-    if (len < 0 || (size_t)len >= sizeof(file)) return false;
-    FILE *f = fopen(file, "r");
-    if (!f) return false;
+    FILE *f = (len >= 0 && (size_t)len < sizeof(file)) ? fopen(file, "r") : NULL;
+    if (!f) { errno = se; return false; }
     int fields = period ? fscanf(f, "%31s %31s", a, b) : fscanf(f, "%31s", a);
     fclose(f);
-    return fields == (period ? 2 : 1) && rt_parse_u64(a, quota) &&
-           (!period || rt_parse_u64(b, period));
+    errno = se;
+    return fields == (period ? 2 : 1) && rt_parse_u64(a, quota) && (!period || rt_parse_u64(b, period));
 }
 
-/* A child may say "max" while a parent still has a quota. Check the membership
- * path and its ancestors on the usual Linux cgroup mounts. Missing/unlimited
- * files don't constrain the affinity count. */
+/* Walk cgroup member and ancestors; missing/unlimited files do not lower n. */
 static int rt_pool_limit_cgroup(const char *root, const char *member, bool v2, int n) {
     char dir[PATH_MAX];
     size_t rootlen = strlen(root);
@@ -2251,6 +2248,7 @@ static int rt_pool_limit_cgroup(const char *root, const char *member, bool v2, i
 
 static int rt_pool_cpu_budget(RtPool *p) {
     if (p->cpu_budget) return p->cpu_budget;
+    int se = errno;
     long allowed = rt_pool_affinity_count();
     int n = allowed < 1 ? 1 : (allowed > RT_POOL_MAX_THREADS ? RT_POOL_MAX_THREADS : (int)allowed);
     n = rt_pool_limit_cgroup("/sys/fs/cgroup", "", true, n);
@@ -2262,17 +2260,17 @@ static int rt_pool_cpu_budget(RtPool *p) {
             int64_t kind = cmn_as_cgroup_parse_line((const uint8_t *)line, (int64_t)strlen(line), (uint8_t *)ml, 16);
             if (kind == 0) continue;
             line[ml[0] + ml[1]] = '\0';
-            const char *member = line + ml[0];
-            if (kind == 1) {
-                n = rt_pool_limit_cgroup("/sys/fs/cgroup", member, true, n);
-            } else {
-                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu", member, false, n);
-                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu,cpuacct", member, false, n);
-                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpuacct,cpu", member, false, n);
+            const char *m = line + ml[0];
+            if (kind == 1) n = rt_pool_limit_cgroup("/sys/fs/cgroup", m, true, n);
+            else {
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu", m, false, n);
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu,cpuacct", m, false, n);
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpuacct,cpu", m, false, n);
             }
         }
         fclose(groups);
     }
+    errno = se;
     p->cpu_budget = n;
     return n;
 }
