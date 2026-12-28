@@ -1026,16 +1026,47 @@
          "int64_t w64_inj_mode(int64_t m) { g_want_arm = (int)m; g_armed = 0; return 0; }\n"
          "int64_t w64_spoof_get(void) { return g_sp_cnt; }\n"))
 
-;; Pure-Alien Win64 COFF loader driver pinning static quote survival + alien_last_error + non-spoofable perm latch.
+;; Pure-Alien Win64 COFF loader driver pinning bridge standard slots, static quote survival, alien_last_error
+;; and the non-spoofable perm latch.
 (def- src-host-win64-aln () -> str
   (sjoin "(import win64_coff_loader :as w)\n"
          "(extern-c inj-install \"w64_inj_install\" () -> i64)\n"
          "(extern-c inj-mode \"w64_inj_mode\" ((m i64)) -> i64)\n"
          "(extern-c spoof-get \"w64_spoof_get\" () -> i64)\n"
+         "(extern-c lookup-import \"w64_lookup_import\" ((nm c-ptr)) -> c-ptr)\n"
+         "(def- bridge-imp ((nm str)) -> int !ffi (lookup-import (w/w64-alloc-str nm)))\n"
+         "(def- chk-std-slots () -> i64 (!io !ffi)\n"
+         "  (let* ((get-std (bridge-imp \"GetStdHandle\")) (set-std (bridge-imp \"SetStdHandle\"))\n"
+         "         (rd (bridge-imp \"ReadFile\")) (wr (bridge-imp \"WriteFile\")) (buf (w/w64-alloc-str \"x\")) (cnt (ffi-alloc-buf 8))\n"
+         "         (_p (w/w64-chk (and (not (= get-std 0)) (not (= set-std 0)) (not (= rd 0)) (not (= wr 0))) \"win64 std handle imports\"))\n"
+         "         (inp (w/w64-call1 get-std (w/w64-s64->u64 -10))) (out (w/w64-call1 get-std (w/w64-s64->u64 -11)))\n"
+         "         (err (w/w64-call1 get-std (w/w64-s64->u64 -12))))\n"
+         "    (w/w64-chk (not (= out 0)) \"win64 stdout slot starts populated\")\n"
+         "    (w/w64-chk-eq (w/w64-call2 set-std (w/w64-s64->u64 -11) 0) 1 \"win64 SetStdHandle clears stdout\")\n"
+         "    (w/w64-chk-eq (w/w64-call1 get-std (w/w64-s64->u64 -11)) 0 \"win64 cleared stdout stays cleared\")\n"
+         "    (w/w64-chk-eq (w/w64-call1 get-std (w/w64-s64->u64 -12)) err \"win64 stderr slot untouched\")\n"
+         "    (w/w64-chk-eq (w/w64-call2 set-std (w/w64-s64->u64 -11) out) 1 \"win64 SetStdHandle restores stdout\")\n"
+         "    (w/w64-chk-eq (w/w64-call1 get-std (w/w64-s64->u64 -11)) out \"win64 stdout restored\")\n"
+         "    (w/w64-chk-eq (w/w64-call2 set-std (w/w64-s64->u64 -9) 0) 0 \"win64 SetStdHandle rejects bad id\")\n"
+         "    (w/w64-chk-eq (w/w64-get-last-err) 87 \"win64 bad std id sets ERROR_INVALID_PARAMETER\")\n"
+         "    (w/w64-set-last-err 0)\n"
+         "    (w/w64-chk-eq (w/w64-call1 get-std (w/w64-s64->u64 -9)) (w/w64-s64->u64 -1)\n"
+         "      \"win64 GetStdHandle bad id is INVALID_HANDLE_VALUE\")\n"
+         "    (w/w64-chk-eq (w/w64-get-last-err) 87 \"win64 bad GetStdHandle id sets ERROR_INVALID_PARAMETER\")\n"
+         "    (w/w64-chk-eq (w/w64-call5 wr out buf 0 cnt 0) 1 \"win64 WriteFile still takes stdout\")\n"
+         "    (w/w64-chk-eq (w/w64-call5 rd inp buf 1 cnt 0) 1 \"win64 ReadFile still takes stdin\")\n"
+         "    (w/w64-set-last-err 0)\n"
+         "    (w/w64-chk-eq (w/w64-call5 wr 0 buf 1 cnt 0) 0 \"win64 WriteFile on a cleared handle fails\")\n"
+         "    (w/w64-chk-eq (w/w64-get-last-err) 6 \"win64 cleared WriteFile sets ERROR_INVALID_HANDLE\")\n"
+         "    (w/w64-set-last-err 0)\n"
+         "    (w/w64-chk-eq (w/w64-call5 rd 0 buf 1 cnt 0) 0 \"win64 ReadFile on a cleared handle fails\")\n"
+         "    (w/w64-chk-eq (w/w64-get-last-err) 6 \"win64 cleared ReadFile sets ERROR_INVALID_HANDLE\")\n"
+         "    (w/w64-set-last-err 0)))\n"
          "(def main () -> i64 (!io !fs-ro !ffi)\n"
          "  (let* ((argv (sys-argv))\n"
          "         (_a (w/w64-chk (fx= (len argv) 3) \"usage: host_w64 <wq.obj> <werr.obj>\"))\n"
          "         (_in (inj-install))\n"
+         "         (_std (chk-std-slots))\n"
          "         (img (w/coff-load (nth 1 argv)))\n"
          "         (f-init (w/coff-find img \"wq_alien_lib_init\"))\n"
          "         (f-err (w/coff-find img \"wq_alien_last_error\"))\n"
@@ -1597,7 +1628,8 @@
           (:call run-x64-shared-rt-suite wd gcc objcp "gs" "%gs:" "" c-srt srt-specs f-mw)
           (:call run-x64-shared-rt-suite wd gcc objcp "r15" "--lib-tc=r15" "--lib-tc=r15" c-srt srt-specs f-mw))))))
 
-;; Part B2: Live Win64 COFF --lib OOM retry (static quote survival + alien_last_error + xa_qs_state reset + spoof latch).
+;; Part B2: Live Win64 COFF --lib OOM retry (bridge standard slots + static quote survival + alien_last_error
+;; + xa_qs_state reset + spoof latch).
 (def- run-part-win64 ((wd str) (gcc (? str)) (lod (? str)) (no-skip bool) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (if (or (null gcc) (null lod))
     (opt-skip "Win64 COFF --lib live OOM retry (static quotes + last_error)" "gcc or objdump not found" no-skip fail)
@@ -1623,7 +1655,7 @@
           (chk (and (fx= (at dw 0) 0) (s/contains init-dis "IMAGE_REL_AMD64_REL32\t.data")
                     (s/contains init-dis "movq\t%rcx, (%rax)")
                     (fx= (at rx 0) 0) (s/contains (at rx 1) "WIN64_COFF_RETRY_OK"))
-            "Win64 COFF --lib live VirtualAlloc OOM retry (xa_qs_state reset, >= 4-cell static quotes, last_error, spoof latch)"
+            "Win64 COFF --lib live VirtualAlloc OOM retry (std slots, xa_qs_state reset, >= 4-cell static quotes, last_error, spoof latch)"
             (cat "dw=" (str (at dw 0)) " rc=" (str (at rx 0)) " " (at cw1 2) " " (at ch 2) " " (at cl 2) " " (at rx 1) " " (at rx 2)) fail))))))
 
 ;; Part B3: Live AArch64-linux (--lib & --lib-shared-rt under qemu-aarch64 -R 512M) and AArch64-alienos OOM retry.
