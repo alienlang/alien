@@ -1,0 +1,37 @@
+;;; Named exact checks shared by the data, encoding and trie fixtures.
+(module w
+  (export check holds must hex unhex ints finish)
+  (import result :as res)
+  (import str :as s)
+
+  ;; A failure names the assertion, not merely the last library error.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Check a predicate while retaining its exact observed value in the transcript.
+  (def holds ((name str) (ok bool) (value any)) -> str
+    (if ok (cat name " = " (str value) "\n") (error (cat "wrong " name ": " (str value)))))
+
+  ;; Unwrap fixture setup with a named failure on unexpected rejection.
+  (def (must a) ((name str) (value (res/Result a str))) -> a
+    (match value ((res/Ok x) x) ((res/Err e) (error (cat "wrong " name ": " e)))))
+
+  ;; Hex encodes opaque bytes without locale or newline conversion.
+  (def hex ((value str)) -> str (s/bytes-to-hex value))
+
+  ;; Invalid reference literals fail closed.
+  (def unhex ((value str)) -> str
+    (let ((x (s/hex-to-bytes value))) (if (stringp x) x (error "wrong reference hex"))))
+
+  ;; Collect packed integer lanes without narrowing full-width signed values.
+  (def- ints-loop ((value i64-vec) (i i64) (out (list int))) -> (list int)
+    (if (fx= i (len value)) (reverse out)
+      (ints-loop value (fx+ i 1) (cons (i64-vec-ref value i) out))))
+
+  ;; Lossless generic list for checking every packed integer lane.
+  (def ints ((value i64-vec)) -> (list int) (ints-loop value 0 nil))
+
+  ;; Only checked lines and the harness completion marker are emitted.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (progn (write-stdout text) (write-stdout "complete\n") 0)))

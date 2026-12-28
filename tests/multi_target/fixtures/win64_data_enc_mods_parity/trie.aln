@@ -1,0 +1,137 @@
+;;; Direct trie layout, unsigned-byte traversal and forged-input guards, not FST/AC output summaries.
+(import text.automata_trie :as tr)
+(import text.automata_limits :as lim)
+(import result :as r)
+(import vectors :as v)
+(import w :as w)
+
+;; Values are payload only; the reference shape depends exclusively on key bytes.
+(def- keys ((xs (list str)) (i i64)) -> (list (pair str i64))
+  (if (null xs) nil (cons (cons (w/unhex (car xs)) i) (keys (cdr xs) (fx+ i 1)))))
+
+;; Expose every lane through the public query API, including nonterminal sentinels.
+(def- row ((t tr/Trie) (i i64)) -> (list i64)
+  (list (tr/first-child t i) (tr/end-child t i) (tr/parent t i) (tr/label t i)
+    (tr/lower t i) (tr/upper t i) (tr/terminal t i)))
+
+;; Check every BFS node against independently enumerated prefix intervals.
+(def- rows ((t tr/Trie) (i i64) (want (list (list i64)))) -> str
+  (if (null want) ""
+    (cat (w/check (cat "trie row " (str i)) (row t i) (car want)) (rows t (fx+ i 1) (cdr want)))))
+
+;; Convert the raw packed shape without dropping any lane.
+(def- shape ((v i32-vec) (i i64) (out (list i64))) -> (list i64)
+  (if (fx= i (len v)) (reverse out) (shape v (fx+ i 1) (cons (i32-vec-ref v i) out))))
+
+;; Test dictionaries admitted at exact byte and node-lane limits.
+(def- budget ((name str) (xs (vec (pair str i64))) (text i64) (lanes i64) (bytes i64) (want any)) -> str
+  (let ((l (w/must (cat name " limits") (lim/automata-limits text lanes 0 bytes))))
+    (cat (w/check name (tr/preflight-count xs l) want)
+      (match want
+        ((r/Err e) (w/check (cat name " build error") (tr/build xs l) (r/Err e)))
+        (_ "")))))
+
+;; Resource edges and malformed ordering each carry an exact public error string.
+(def- boundaries () -> str
+  (let ((one (vec (cons "abc" 0))) (two (vec (cons "ab" 0) (cons "ac" 1))))
+    (cat (budget "text N" one 3 257 20 (r/Ok 4))
+      (budget "text N+1" one 2 257 20 (r/Err "trie: key byte limit"))
+      (budget "bytes N" two 3 257 4 (r/Ok 4))
+      (budget "bytes N+1" two 3 257 3 (r/Err "trie: key byte limit"))
+      (budget "lanes N" (vec (cons "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxy" 0)) 60 260 60 (r/Ok 52))
+      (budget "lanes N+1" (vec (cons "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" 0)) 60 260 60 (r/Err "trie: node limit"))
+      (budget "duplicate" (vec (cons "a" 0) (cons "a" 1)) 3 257 20 (r/Err "trie: keys not strictly ascending"))
+      (budget "descending" (vec (cons "b" 0) (cons "a" 1)) 3 257 20 (r/Err "trie: keys not strictly ascending"))
+      (budget "prefix descending" (vec (cons "ab" 0) (cons "a" 1)) 3 257 20 (r/Err "trie: keys not strictly ascending"))
+      (budget "empty dictionary" (vec) 0 257 0 (r/Ok 1)))))
+
+;; Deliberately forge boxed records to test the library's runtime validation, not static types.
+(def- (cast a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+;; Preserve the library constructor's record tag and layout while changing only the result budget.
+(def- limits-record ((results i64)) -> lim/AutomataLimits
+  (let* ((l (w/must "record constructor" (lim/automata-limits 3 257 0 20)))
+         ((v (vec any)) (cast l)))
+    (cast (vec-set v 3 results))))
+
+;; Invalid result budget reaches the library guard, not a forged-record runtime type refusal.
+(def- limits-guards () -> str
+  (let ((xs (vec (cons "abc" 0))) (valid (limits-record 257)) (invalid (limits-record 258)))
+    (cat (w/check "valid limits record" (lim/automata-limits-valid? valid) t)
+      (w/check "valid limits preflight" (tr/preflight-count xs valid) (r/Ok 4))
+      (w/check "valid limits build" (tr/node-count (w/must "valid record build" (tr/build xs valid))) 4)
+      (w/check "invalid limits record" (lim/automata-limits-valid? invalid) nil)
+      (w/check "invalid limits" (tr/preflight-count xs invalid) (r/Err "trie: invalid limits"))
+      (w/check "invalid limits build" (tr/build xs invalid) (r/Err "trie: invalid limits")))))
+
+;; Repeated empty keys isolate count admission without exceeding the node-lane budget first.
+(def- empty-keys ((n i64)) -> (list (pair str i64))
+  (if (fx= n 0) nil (cons (cons "" 0) (empty-keys (fx- n 1)))))
+
+;; Key count N passes that guard and reaches ordering; N+1 fails before ordering or node budget.
+;; A fully valid N-key trie cannot fit N lanes because every key needs a five-lane terminal node.
+(def- key-count-guards () -> str
+  (let ((l (w/must "key count limits" (lim/automata-limits 0 257 0 0)))
+        (n (apply vec (empty-keys 257))) (above (apply vec (empty-keys 258))))
+    (cat (w/check "key count N passes guard" (tr/preflight-count n l) (r/Err "trie: keys not strictly ascending"))
+      (w/check "key count N+1" (tr/preflight-count above l) (r/Err "trie: key count limit"))
+      (w/check "key count N+1 build" (tr/build above l) (r/Err "trie: key count limit")))))
+
+;; Normalize only the runtime's explicit typed-argument refusal; unexpected errors still fail exact checks.
+(def- attempted ((f (fn () any))) -> any !try
+  (let ((v (xa-try f))) (if (eq (at v 0) 'ok) (at v 1) (r/Err (str (at v 1))))))
+
+;; The guard API safely rejects forged shapes, either at its typed boundary or through its sentinels.
+(def- forged ((name str) (x any) (typed bool)) -> str !try
+  (let* (((t tr/Trie) (cast x)) (err (r/Err "Runtime type error\n")))
+    (cat (w/check (cat name " count") (attempted (lambda () -> any (tr/node-count t))) (if typed err 0))
+      (w/check (cat name " row") (attempted (lambda () -> any (row t 0))) (if typed err (list 0 0 0 0 0 0 -1)))
+      (w/check (cat name " child") (attempted (lambda () -> any (tr/child t 0 97))) (if typed err 0))
+      (w/check (cat name " walk") (attempted (lambda () -> any (tr/walk t 0 "a" 0))) (if typed err -1)))))
+
+;; Valid record shape with a single forged child-span bound must not read out of bounds.
+(def- span ((name str) (tag any) (lo i64) (hi i64)) -> str
+  (let (((t tr/Trie) (cast (vec tag (i32-vec-from-list (list lo hi 0 0 0 2 2 97 -1 1)) 1))))
+    (cat (w/check (cat name " child") (tr/child t 0 97) 0)
+      (w/check (cat name " walk") (tr/walk t 0 "a" 0) -1))))
+
+;; Named traversal tests hit empty, singleton and binary-search spans on both sides of a midpoint.
+(def- queries ((t tr/Trie)) -> str !try
+  (cat (w/check "root byte children" (list (tr/child t 0 0) (tr/child t 0 97) (tr/child t 0 98)
+          (tr/child t 0 128) (tr/child t 0 255)) (list 1 2 3 4 5))
+    (w/check "absent root children" (list (tr/child t 0 -1) (tr/child t 0 1) (tr/child t 0 99) (tr/child t 0 256)) (list 0 0 0 0))
+    (w/check "singleton and binary children" (list (tr/child t 2 98) (tr/child t 2 99) (tr/child t 3 97)
+          (tr/child t 3 98) (tr/child t 1 0)) (list 6 7 8 0 0))
+    (w/check "walk paths" (list (tr/walk t 0 "" 0) (tr/walk t 0 "a" 0) (tr/walk t 0 "ab" 0)
+          (tr/walk t 0 "ac" 0) (tr/walk t 0 "ba" 0) (tr/walk t 2 "xab" 2)) (list 0 2 6 7 8 6))
+    (w/check "walk missing" (list (tr/walk t 0 "ad" 0) (tr/walk t 0 "aaa" 0)) (list -1 -1))
+    (w/check "walk offset edges" (list (tr/walk t 2 "a" 1) (tr/walk t 2 "a" 2) (tr/walk t 2 "a" -1)) (list 2 -1 -1))
+    (w/check "node N" (row t 8) (list 9 9 3 97 6 7 6))
+    (w/check "node N+1" (attempted (lambda () -> any (row t 9))) (list 0 0 0 0 0 0 -1))
+    (w/check "negative node" (row t -1) (list 0 0 0 0 0 0 -1))
+    (w/check "invalid traversal nodes" (list (tr/child t -1 97) (tr/child t 9 97) (tr/walk t 9 "" 0)) (list 0 0 -1))))
+
+;; Every shape lane and derived query is checked, including empty-root semantics and forged records.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let* ((xs (apply vec (keys (v/trie-keys) 0))) (l (lim/default-automata-limits))
+         (preflight (w/check "preflight count" (tr/preflight-count xs l) (r/Ok 9)))
+         (built (w/must "trie build" (tr/build xs l))) (tag (at built 0))
+         (empty (w/must "empty build" (tr/build (vec) l)))
+         (prefix (w/must "nonterminal build" (tr/build (vec (cons "a" 0) (cons "xy" 1) (cons "xz" 2)) l))))
+    (w/finish (cat
+      preflight
+      (w/check "shape every lane" (shape (tr/trie-shape built) 0 nil) (v/trie-shape))
+      (w/check "node count" (tr/node-count built) 9)
+      (w/check "max depth" (tr/trie-max-depth built) 2)
+      (rows built 0 (v/trie-rows)) (queries built) (boundaries)
+      (w/check "empty row" (row empty 0) (list 1 1 0 0 0 0 -1))
+      (w/check "empty depth" (tr/trie-max-depth empty) 0)
+      (w/check "nonterminal interval" (row prefix 2) (list 3 5 0 120 1 3 -1))
+      (w/check "nonterminal walk" (tr/walk prefix 0 "x" 0) 2)
+      (forged "scalar" 7 t) (forged "short record" (vec tag (i32-vec-make 5 0)) t)
+      (forged "wrong tag" (vec 'not-trie (i32-vec-make 5 0) 0) t)
+      (forged "wrong shape type" (vec tag (vec 0 0 0 0 0) 0) nil)
+      (forged "wrong depth type" (vec tag (i32-vec-make 5 0) "0") nil)
+      (forged "unaligned shape" (vec tag (i32-vec-make 6 0) 0) nil)
+      (span "negative span" tag -1 2) (span "high span" tag 0 3)
+      (limits-guards) (key-count-guards)))))

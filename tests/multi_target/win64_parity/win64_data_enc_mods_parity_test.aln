@@ -1,0 +1,53 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Direct leaf-API parity for Parquet delta streams, LZMA probability models and byte tries.
+;;; Independent references enumerate format bytes, signed values, property codes and complete BFS shapes.
+;;; Existing suites exercise top-level codecs and automata; these fixtures target their uncovered leaf guards.
+;;; The landed harness enforces the exact Windows DLL allowlist, a private Wine prefix, fail-closed skips,
+;;; bounded commands and signal-safe cleanup. Linux -O1/-O2 and Win64 -O1/-O2 must print identical bytes.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity/win64_data_enc_mods_parity_test.aln --no-skip
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Three small programs keep compilation bounded even with one compiler at ALIEN_MT_JOBS=4.
+(def- programs () -> (list str) (list "delta" "trie" "model"))
+
+;; The suite owns its fixture directory; library sources remain unchanged.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_data_enc_mods_parity")
+
+;; Each run has a unique output base and the harness's process-group and deadline supervision.
+(def- jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (if (h/build-win b) (h/wine-vars env tools) nil) 45 (h/file-of env b ".run")
+              (append (if (h/build-win b) (list (h/tools-runner tools)) nil) (list (h/file-of env b ".exe"))))
+        (jobs env tools (cdr bs))))))
+
+;; Refuse wrong exit codes, stderr, incomplete output and five independently damaged copies of every transcript.
+;; Linux -O1 establishes a reference only after all its named, independently known checks have passed.
+(def- outputs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (out (at r 1)) (name (h/label b))
+           (st1 (h/check-run st (cat name " all named checks") r))
+           (st2 (tally3-check st1 (cat name " no stderr") (equal (at r 2) "")))
+           (reference (and (not (h/build-win b)) (equal (h/build-opt b) "-O1")))
+           (want (if reference out (get-or refs (h/title b) "")))
+           (st3 (tally3-check st2 (cat name " exact complete bytes") (h/same? want out)))
+           (st4 (tally3-check st3 (cat name " rejects planted transcript damage") (h/tampering-refused? out))))
+      (outputs st4 (cdr bs) (cdr rs) (if reference (put refs (h/title b) out) refs)))))
+
+;; Compile all four target/optimization combinations and run only those supported by discovered tools.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t)) (wins (append w1 w2))
+         (all (append w1 w2 l1 l2))
+         (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (linked (if (equal (h/tools-no-linker tools) "") (h/link-all st1 env wins tools) st1))
+         (runnable (append l1 l2 (if (and (equal (h/tools-no-linker tools) "") (equal (h/tools-no-runner tools) "")) wins nil))))
+    (outputs linked runnable (h/run-files env (h/compilers) (jobs env tools runnable)) (map))))
+
+;; Match the other parity suites' 520-second internal budget; --no-skip remains fail-closed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_data_enc_mods_parity" (cdr (sys-argv)) 520 suite))

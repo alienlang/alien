@@ -1,0 +1,57 @@
+;;; LZMA property-byte and finite-state vectors, independent of full codec round trips.
+(import compress.lzma_model :as m)
+(import result :as r)
+(import w :as w)
+
+;; Preserve the absence tag and all four decoded property fields.
+(def- props ((code i64)) -> (list i64)
+  (match (m/properties code)
+    ((r/None) (list -1))
+    ((r/Some p) (list (m/props-lc p) (m/props-lp p) (m/props-pb p) (m/props-code p)))))
+
+;; Decode all property bytes, comparing with independently generated spec rows.
+(def- properties-loop ((codes (list i64)) (rows (list (list i64)))) -> str
+  (if (null codes) ""
+    (cat (w/check (cat "properties " (str (car codes))) (props (car codes)) (car rows))
+      (properties-loop (cdr codes) (cdr rows)))))
+
+;; Every probability lane must start at the 11-bit midpoint, not just the first literal context.
+(def- midpoint? ((v i32-vec) (i i64)) -> bool
+  (or (fx= i (len v)) (and (fx= (i32-vec-ref v i) 1024) (midpoint? v (fx+ i 1)))))
+
+;; Test forged context clamping as well as valid literal/position context addressing.
+(def- layout ((name str) (lc i64) (lp i64) (pb i64) (size i64) (position i64) (base i64)) -> str
+  (let* ((p (m/make-props lc lp pb 0)) (v (m/new-model p)))
+    (cat (w/check (cat name " size") (len v) size)
+      (w/holds (cat name " every probability") (midpoint? v 0) size)
+      (w/check (cat name " pos-state") (m/pos-state p 123) position)
+      (w/check (cat name " literal-base") (m/literal-base p 123 171) base))))
+
+;; The twelve LZMA states have four distinct transition functions.
+(def- transitions ((i i64) (rows (list (list i64)))) -> str
+  (if (null rows) ""
+    (cat (w/check (cat "state " (str i))
+           (list (m/literal-state i) (m/match-state i) (m/rep-state i) (m/short-state i)) (car rows))
+      (transitions (fx+ i 1) (cdr rows)))))
+
+(import model_vectors :as v)
+
+;; Property range N and N+1, context clamping, word conversion and finite-state branches.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat
+    (properties-loop (v/codes) (v/rows))
+    (layout "zero" 0 0 0 2630 0 1862)
+    (layout "normal" 3 0 2 8006 3 5702)
+    (layout "joint" 2 2 3 14150 3 12614)
+    (layout "lc lower clamp" -1 1 2 3398 3 2630)
+    (layout "lc upper clamp" 5 0 2 14150 3 9542)
+    (layout "lp lower clamp" 1 -1 2 3398 3 2630)
+    (layout "lp upper clamp" 3 2 2 14150 3 11846)
+    (layout "pb lower clamp" 0 0 -1 2630 0 1862)
+    (layout "pb upper clamp" 0 0 5 2630 11 1862)
+    (transitions 0 (v/states))
+    (w/check "length states" (list (m/len-state 2) (m/len-state 3) (m/len-state 4) (m/len-state 5) (m/len-state 6)) (list 0 1 2 3 3))
+    (w/check "u32 wrap" (list (m/as-u32 -1) (m/as-u32 0) (m/as-u32 4294967295) (m/as-u32 4294967296))
+      (list 4294967295 0 4294967295 0))
+    (w/check "s32 sign edge" (list (m/as-s32 2147483647) (m/as-s32 2147483648) (m/as-s32 4294967295))
+      (list 2147483647 -2147483648 -1)))))
