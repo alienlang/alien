@@ -2556,11 +2556,13 @@
   (def- indent-of ((ln str) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) -1) ((fx= (byte ln i) 32) (indent-of ln (fx+ i 1) n)) (t i)))
 
-  ;; Collect a step's lines up to the next step or the end of the job.
+  ;; True iff ln ends the step before it: the next step, or a key outside the steps. A comment never does, at any indent.
+  (def- step-end-p ((ln str)) -> bool
+    (or (s/starts-with ln "      - ") (and (fx< (indent-of ln 0 (len ln)) 6) (not (ci-blank-p ln)))))
+
+  ;; Collect a step's lines up to the line that ends it.
   (def- take-step ((lines (list str)) (acc (list str))) -> str
-    (if (or (null lines)
-            (s/starts-with (car lines) "      - ")
-            (let ((d (indent-of (car lines) 0 (len (car lines))))) (and (fx>= d 0) (fx< d 6))))
+    (if (or (null lines) (step-end-p (car lines)))
       (string-join (reverse acc) "\n")
       (take-step (cdr lines) (cons (car lines) acc))))
 
@@ -2581,10 +2583,10 @@
     (list "    name: Linux x86-64 bootstrap (Stage-2 == Stage-3), tools & cross-target artifacts" "    runs-on: ubuntu-*"
           "    needs: [changes]" "    if: needs.changes.outputs.code == 'true'" "    timeout-minutes: *" "    steps:"))
 
-  ;; Accepted SHA-256 digests of the `changes` job without blank and comment lines. It decides whether the other two jobs
-  ;; run at all. Rotate like `ci-step-digests`.
+  ;; Accepted SHA-256 digests of the `changes` job without the blank and comment lines outside its scripts. It decides
+  ;; whether the other two jobs run at all. Rotate like `ci-step-digests`.
   (def- ci-changes-digests () -> (list str)
-    (list "78e8fb3c1fcc95fce4e1a673316a5e50e4a448492ddfe77e0497f5bb470cef5a"))
+    (list "663b59fc4f08760954862608a235d0de020a017ba9009d5fa70fd2c32a06ee80"))
 
   ;; True iff every byte of x from i is a lowercase letter, a digit, `.` or `-`.
   (def- plain-value-p ((x str) (i i64)) -> bool
@@ -2643,10 +2645,6 @@
   (def- ci-job-key-p ((ln str)) -> bool
     (let ((n (len ln))) (and (fx> n 3) (s/starts-with ln "  ") (s/ends-with ln ":") (plain-value-p (sub ln 2 (fx- n 1)) 0))))
 
-  ;; Lines up to the last one with content.
-  (def- drop-blank-tail ((rev (list str))) -> (list str)
-    (if (and (pairp rev) (ci-blank-p (car rev))) (drop-blank-tail (cdr rev)) (reverse rev)))
-
   ;; True iff a line carries no YAML content.
   (def- ci-blank-p ((ln str)) -> bool
     (or (fx< (indent-of ln 0 (len ln)) 0) (s/starts-with (s/trim ln) "#")))
@@ -2671,6 +2669,50 @@
       ((s/starts-with (car lines) want) (cons (reverse acc) lines))
       (t (split-lines-at (cdr lines) want (cons (car lines) acc)))))
 
+  ;; Column of the key in ln whose value is a block scalar such as `run: |`, -1 without one, or -2 for a line that this
+  ;; scanner can't read or below which it can't tell text from comments: a block scalar whose header has no key on its line, a
+  ;; value that goes on in the next line, or a list inside a list item.
+  (def- scalar-col ((ln str)) -> i64
+    (let* ((e (yaml-entry ln)) (v (if (null e) "- " (at e 3))) (block (or (s/starts-with v "|") (s/starts-with v ">"))))
+      (cond ((or (s/starts-with v "- ") (equal v "-") (and block (equal (at e 2) ""))) -2) (block (at e 0)) (t -1))))
+
+  ;; The lines a digest covers. Inside a block scalar every line is text, `#` and blank ones too; outside, comments and blank
+  ;; lines count only when notes is true. Left out in any case are empty lines and YAML comments after the last such line.
+  ;; skip is the column from `scalar-col`, tail holds lines that count only if another one follows, both newest first. A line
+  ;; the scanner can't read refuses the whole text: the result is that line behind `unread-mark`, which no digest matches.
+  (def- pin-lines ((lines (list str)) (skip i64) (notes bool) (tail (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let* ((ln (car lines)) (d (indent-of ln 0 (len ln))) (text (and (fx>= skip 0) (or (fx< d 0) (fx> d skip)))))
+        (cond
+          ((and text (fx> (len ln) 0)) (pin-lines (cdr lines) skip notes nil (cons ln (append tail acc))))
+          (text (pin-lines (cdr lines) skip notes (cons ln tail) acc))
+          ((ci-blank-p ln) (pin-lines (cdr lines) -1 notes (if notes (cons ln tail) tail) acc))
+          (t
+           (let ((col (scalar-col ln)))
+             (if (fx= col -2) (list (cat (unread-mark) (s/trim ln))) (pin-lines (cdr lines) col notes nil (cons ln (append tail acc))))))))))
+
+  ;; First word of the one line `pin-lines` returns for a text it refuses.
+  (def- unread-mark () -> str "unreadable: ")
+
+  ;; Why the jobs of a workflow can't be pinned, or "" when every line in them can be read.
+  (def- ci-unread ((raw str)) -> str
+    (let* ((sp (split-lines-at (s/split-char raw 10) "jobs:" nil)) (ls (if (null sp) nil (pin-lines (cdr sp) -1 t nil nil))))
+      (if (and (pairp ls) (s/starts-with (car ls) (unread-mark)))
+        (cat "a job holds a line this check can't read, so no digest covers it (" (car ls) ")")
+        "")))
+
+  ;; Print why each workflow at paths can't be pinned, if that is so.
+  (def- print-unread ((snap str) (paths (list str))) -> i64 (!io !fs-ro)
+    (if (null paths)
+      0
+      (let ((why (if (pv/regular-no-symlink-p snap (car paths)) (ci-unread (read-file (sh/path-join snap (car paths)))) "")))
+        (progn (if (equal why "") nil (print-err (cat "[FAIL] " (car paths) ": " why))) (print-unread snap (cdr paths))))))
+
+  ;; SHA-256 digest of a pinned job or step.
+  (def- pin-digest ((lines (list str)) (notes bool)) -> str
+    (crypto/sha256-hex (string-join (pin-lines lines -1 notes nil nil) "\n")))
+
   ;; Drop blank lines only, keeping `#`-prefixed lines intact (needed for YAML block scalars like `group: >-`).
   (def- nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
     (cond
@@ -2687,10 +2729,10 @@
           ;; names that a shell would split, wants a receipt of the planned suite from every slice, and none from a whole target.
           "15e9316694ffc804e1f1349f122a684b92f9f362451b355a8d6ba8f3b2b1715a"))
 
-  ;; Lines after the step whose lines come first.
+  ;; Lines after the step whose lines come first, from the line that ends it.
   (def- after-step ((lines (list str))) -> (list str)
     (cond
-      ((or (null lines) (s/starts-with (car lines) "      - ")) lines)
+      ((or (null lines) (step-end-p (car lines))) lines)
       (t (after-step (cdr lines)))))
 
   ;; Judge the body of `lean-verify:` against `want-hdr` and `want-step-digests`: exact header, one `steps:` key,
@@ -2703,7 +2745,7 @@
              (and cs (null (content-lines (cdr blk) nil))
                   (not (null (member (crypto/sha256-hex (string-join (car cs) "\n")) (ci-prefix-digests))))
                   (not (null (member (crypto/sha256-hex (take-step (cddr cs) (list (cadr cs)))) want-step-digests)))
-                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse (after-step (cddr cs)))) "\n")) (ci-suite-digests)))))))))
+                  (not (null (member (pin-digest (after-step (cddr cs)) t) (ci-suite-digests)))))))))
 
   ;; Judge the pre-split `lean-verify:` body inside `multi-target.yml`.
   (def- ci-job-ok-p ((body (list str))) -> bool (ci-lean-job-ok-p body (ci-job-header) (ci-step-digests)))
@@ -2723,7 +2765,8 @@
   ;; True iff every byte of x from i belongs to a flat list of plain words, such as `0, 1` or `changes`.
   (def- flat-list-p ((x str) (i i64)) -> bool
     (or (fx>= i (len x))
-        (and (or (fx> (key-end x i (len x)) i) (not (null (member (byte x i) '(32 44 46))))) (flat-list-p x (fx+ i 1)))))
+        (let ((e (key-end x i (len x))))
+          (if (fx> e i) (flat-list-p x e) (and (not (null (member (byte x i) '(32 44 46)))) (flat-list-p x (fx+ i 1)))))))
 
   ;; True iff YAML reads the value v exactly as it is written: plain text, a quoted string without escapes that ends on
   ;; its line, a flat list, or the header of a block scalar.
@@ -2880,8 +2923,8 @@
       ((and (at (car es) 1) (fx= (at (car es) 0) 8)) (and (step-ok-p cur cur) (steps-ok-p (cdr es) (list (car es)))))
       (t (steps-ok-p (cdr es) (cons (car es) cur)))))
 
-  ;; Accepted SHA-256 digests of the two steps of `cold-bootstrap-x64` that look up and save its own cache, without blank and
-  ;; comment lines. The save step takes its key from the output of the lookup, so nothing but the text of both shows that
+  ;; Accepted SHA-256 digests of the two steps of `cold-bootstrap-x64` that look up and save its own cache, comments
+  ;; included. The save step takes its key from the output of the lookup, so nothing but the text of both shows that
   ;; the key is harmless. Rotate like `ci-step-digests`.
   (def- ci-cold-cache-digests () -> (list str)
     (list "d6814fa2506b71f76df6b84a414231fea21996c2154eacdf29d706da486acc10"
@@ -2890,18 +2933,21 @@
   ;; Digest of the step of body whose first line starts with want, or "".
   (def- step-digest ((body (list str)) (want str)) -> str
     (let ((sp (split-lines-at body want nil)))
-      (if (null sp) "" (crypto/sha256-hex (string-join (content-lines (s/split-char (take-step (cddr sp) (list (cadr sp))) 10) nil) "\n")))))
+      (if (null sp) "" (pin-digest (s/split-char (take-step (cddr sp) (list (cadr sp))) 10) t))))
 
   ;; Number of lines that contain x.
   (def- lines-with ((lines (list str)) (x str) (n i64)) -> i64
     (if (null lines) n (lines-with (cdr lines) x (if (s/contains (car lines) x) (fx+ n 1) n))))
 
   ;; Body of `cold-bootstrap-x64` without its pinned save step, or all of it when that step, the lookup its key comes from or
-  ;; the name that ties them together is not the known one. A computed key is then rejected like in any other job.
+  ;; the name that ties them together is not the known one. A computed key is then rejected like in any other job. A key
+  ;; outside the steps right after the save step gives nil, which is rejected too, even a harmless one such as
+  ;; `timeout-minutes`: put it before the steps.
   (def- drop-cold-save ((body (list str))) -> (list str)
     (let ((look "      - name: Check whether exact-hash cold docs-toolchain cache entry") (save "      - name: Publish exact-hash cold-bootstrapped docs toolchain"))
       (if (and (equal (list (step-digest body look) (step-digest body save)) (ci-cold-cache-digests)) (fx= (lines-with body "cold-docs-lookup" 0) 3))
-        (let ((sp (split-lines-at body save nil))) (append (car sp) (after-step (cddr sp))))
+        (let* ((sp (split-lines-at body save nil)) (rest (after-step (cddr sp))))
+          (if (or (null rest) (s/starts-with (car rest) "      - ")) (append (car sp) rest) nil))
         body)))
 
   ;; True iff the job with key line ln, which is outside the pins, starts at exact column 4 and cannot touch the packed tools, poison pinned caches, or forge a pinned job name.
@@ -2935,7 +2981,7 @@
                   (cs (split-lines-at (car blk) (ci-prov-gate-head) nil)))
              (and cs (null (content-lines (cdr blk) nil))
                   (not (null (member (crypto/sha256-hex (string-join (car cs) "\n")) (ci-prov-gate-prefix-digests))))
-                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse (cdr cs))) "\n"))
+                  (not (null (member (pin-digest (cdr cs) t)
                                      (ci-prov-gate-tail-digests)))))))))
 
   ;; Accepted SHA-256 digests of the entire post-split `ci-summary:` job body (full fail-closed pin; zero substring matching).
@@ -2966,15 +3012,15 @@
         ((s/contains ln "lean-verify") (if (and (not split) (equal ln "  lean-verify:") (ci-job-ok-p body)) 1 -1))
         ((s/contains ln "bootstrap-and-crossbuild")
          (if (and (equal ln "  bootstrap-and-crossbuild:") (lines-match-p (job-keys lines nil) (ci-bootstrap-header))
-                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-bootstrap-digests)))))
+                  (not (null (member (pin-digest body t) (ci-bootstrap-digests)))))
            10
            -1))
         ((equal ln "  changes:")
-         (if (null (member (crypto/sha256-hex (string-join lines "\n")) (ci-changes-digests))) -1 100))
+         (if (null (member (pin-digest body nil) (ci-changes-digests))) -1 100))
         ((and split (s/contains ln "lean-provenance-gate"))
          (if (and (equal ln "  lean-provenance-gate:") (ci-prov-gate-ok-p body)) 1 -1))
         ((and split (equal ln "  ci-summary:"))
-         (if (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-summary-digests)))) 1000 -1))
+         (if (not (null (member (pin-digest body t) (ci-summary-digests)))) 1000 -1))
         ((ci-foreign-job-ok-p ln body) 0)
         (t -1))))
 
@@ -3109,19 +3155,19 @@
       (cond
         ((equal ln "  bootstrap-lean-tools:")
          (if (and (lines-match-p (job-keys lines nil) (ci-lv-bootstrap-header))
-                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-bootstrap-digests)))))
+                  (not (null (member (pin-digest body t) (ci-lv-bootstrap-digests)))))
            10
            -1))
         ((equal ln "  cold-bootstrap-lean:")
          (if (and (lines-match-p (job-keys lines nil) (ci-lv-cold-header))
-                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-cold-digests)))))
+                  (not (null (member (pin-digest body t) (ci-lv-cold-digests)))))
            1000
            -1))
         ((equal ln "  lean-verify:")
          (cond ((not (ci-lean-job-ok-p body (ci-lv-job-header) (ci-lv-step-digests))) -1)
                ((fx> (lines-with lines "tools/ci/plan_lean_shards.aln" 0) 0) 2)
                (t 1)))
-        ((equal ln "  lean-summary:") (ci-lv-summary-weight (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n"))))
+        ((equal ln "  lean-summary:") (ci-lv-summary-weight (pin-digest body t)))
         (t -1))))
 
   ;; Sum of weights of all jobs in `lean-verify.yml` `jobs:`, rejecting duplicate, unknown, or unpinned jobs in O(N).
@@ -3994,7 +4040,8 @@
              ((not (fx= (at bl-r 0) 0))
               (progn (print-err "[FAIL] cannot read trusted base proof_value.lock") 1))
              ((not (gate-wired-p snap lines base-split))
-              (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring") 1))
+              (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring")
+                (print-unread snap (list ".github/workflows/multi-target.yml" ".github/workflows/lean-verify.yml")) 1))
              ((not (fx= (pv/audit snap nil) 0)) 1)
              (t
               (let ((base-reg (pv/parse-lock-text (at bl-r 1)))
@@ -4015,7 +4062,8 @@
                 (pairp modded))
             (progn (print-err "[FAIL] bootstrap commit installing proof_value.lock may not change .lean files") 1))
            ((not (gate-wired-p snap lines base-split))
-            (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring") 1))
+            (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring")
+                (print-unread snap (list ".github/workflows/multi-target.yml" ".github/workflows/lean-verify.yml")) 1))
            ((not (fx= (pv/audit snap nil) 0)) 1)
            (t
             (let ((head-reg (pv/parse-lock-text (read-file (sh/path-join snap (pv/lock-path))))))
@@ -6295,6 +6343,80 @@
                  (or (if planned (mixed lv-v1 both own) (mixed lv-v1 own both)) (if planned (mixed lv-v2 both own) (mixed lv-v2 own both))
                      (and planned (mixed split-lv sum (st-lv-summary-job)))) nil))))
 
+  ;; Pinned scripts are judged with every line of their text, while YAML comments between keys and after a job stay free.
+  (def- ci-script-controls ((split-mt str) (split-lv str)) -> i64 !io
+    (let* ((x "          # ${{ github.event_name }}\n") (set "          set -euo pipefail\n") (id "        id: filter\n")
+           (suites "      - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification\n")
+           (with (lambda ((pred any) (label str) (yml str) (job str) (next str) (want bool)) -> i64
+                   (let ((b (slice-between yml job next))) (ci-pred-case pred (cat "ci-script " label) yml b (cat b x) want))))
+           (in (lambda ((label str) (add str)) -> i64
+                 (let ((b (slice-between split-mt "  changes:\n" "\n  docs-fast:\n")))
+                   (ci-pred-case ci-split-mt-accepts-p (cat "ci-script negative: " label) split-mt b (s/replace-all b set (cat set add)) nil))))
+           (f0 (with ci-split-mt-accepts-p "negative: comment line ends the script of changes" split-mt "  changes:\n" "\n  docs-fast:\n" nil))
+           (f1 (fx+ f0 (in "comment line inside the script of changes" x)))
+           (f2 (fx+ f1 (in "blank line inside the script of changes" "\n")))
+           (f3 (fx+ f2 (in "line of blanks inside the script of changes" "            \n")))
+           (f4 (fx+ f3 (with ci-split-mt-accepts-p "negative: comment line ends the script of lean-provenance-gate" split-mt "  lean-provenance-gate:\n" "\n  ci-summary:\n" nil)))
+           (f5 (fx+ f4 (with ci-split-mt-accepts-p "negative: comment line ends the script of ci-summary" split-mt "  ci-summary:\n" "" nil)))
+           (f6 (fx+ f5 (with ci-split-lv-accepts-p "negative: comment line ends the suite script of lean-verify" split-lv suites (if (s/contains (slice-between split-lv suites "\n  lean-summary:\n") "\n      - ") "\n      - " "\n  lean-summary:\n") nil)))
+           (f7 (fx+ f6 (with ci-split-lv-accepts-p "negative: comment line ends the script of lean-summary" split-lv "  lean-summary:\n" "" nil)))
+           (f8 (fx+ f7 (with ci-split-mt-accepts-p "positive: comment after the last key of bootstrap-and-crossbuild" split-mt "  bootstrap-and-crossbuild:\n" "\n  cold-bootstrap-x64:\n" t))))
+      (fx+ (fx+ (fx+ f8 (fx+ (ci-blank-end-control split-mt) (ci-read-controls split-mt split-lv))) (ci-pred-case ci-split-mt-accepts-p "ci-script positive: comment and blank line between keys of changes" split-mt id (cat "\n        # note\n" id) t))
+           (ci-step-end-controls split-mt split-lv))))
+
+  ;; A line of blanks after the last command is text of the script as well, unlike an empty one.
+  (def- ci-blank-end-control ((split-mt str)) -> i64 !io
+    (let ((b (slice-between split-mt "  changes:\n" "\n  docs-fast:\n")))
+      (ci-pred-case ci-split-mt-accepts-p "ci-script negative: line of blanks ends the script of changes" split-mt b (cat b "            \n") nil)))
+
+  ;; Every line of the jobs can be read today, and a pinned text in a form the scanner can't delimit is refused by name.
+  (def- ci-read-controls ((split-mt str) (split-lv str)) -> i64 !io
+    (let* ((no (lambda ((label str) (ls (list str)) (bad str)) -> i64
+                 (assert-bool (cat "ci-read negative: " label) (equal (pin-lines ls -1 nil nil nil) (list (cat (unread-mark) bad))) t)))
+           (f0 (assert-bool "ci-read positive: jobs of multi-target.yml" (equal (ci-unread split-mt) "") t))
+           (f1 (fx+ f0 (assert-bool "ci-read positive: jobs of lean-verify.yml" (equal (ci-unread split-lv) "") t)))
+           (f2 (fx+ f1 (no "block scalar header on a line of its own" (list "        run:" "          |" "         # x") "|")))
+           (f3 (fx+ f2 (no "block scalar as a list item" (list "      - |" "       # x") "- |")))
+           (f4 (fx+ f3 (no "folded scalar as a list item" (list "      - >-" "       # x") "- >-")))
+           (f5 (fx+ f4 (no "block scalar in a nested list" (list "      - - |" "         # x") "- - |")))
+           (f6 (fx+ f5 (no "nested list on its own line" (list "      - -" "         # x") "- -")))
+           (f7 (fx+ f6 (no "block scalar with its indent given" (list "        run: |2" "          # x") "run: |2")))
+           (f8 (fx+ f7 (no "quoted value over several lines" (list "        run: \"a" "          # x" "          b\"") "run: \"a")))
+           (f9 (fx+ f8 (no "quoted value that starts on the next line" (list "        run:" "          'a" "          # x'") "'a")))
+           (f10 (fx+ f9 (no "plain value over several lines" (list "        run: a" "          b") "b"))))
+      (fx+ f10 (assert-bool "ci-read negative: the message names the line"
+                 (equal (ci-unread (s/replace-all split-mt "        id: filter\n" "        id: filter\n        if: |2\n"))
+                        "a job holds a line this check can't read, so no digest covers it (unreadable: if: |2)") t))))
+
+  ;; Whatever stands between a pinned step and the next one is judged, so no line may end the scan of that step early.
+  (def- ci-step-end-controls ((split-mt str) (split-lv str)) -> i64 !io
+    (let* ((next "\n      - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification\n") (up "\n      - name: Upload cold bootstrap toolchain SHA-256")
+           (off "        if: false\n") (seed "        uses: actions/cache/save@v6\n        with:\n          path: .ci-seed-cache\n          key: alien-seed-linux-x64-0\n")
+           (cold (slice-between split-mt "  cold-bootstrap-x64:\n" "\n  core-and-mt:\n")) (save (slice-between cold "\n      - name: Publish exact-hash" up)) (last (cat (s/replace-all cold save "") save)) (bare (s/replace-all cold (slice-between cold up "") "\n"))
+           (lv (lambda ((label str) (x str)) -> i64
+                 (ci-pred-case ci-split-lv-accepts-p (cat "ci-step-end negative: comparison step and " label) split-lv next (cat "\n" x next) nil)))
+           (mt (lambda ((label str) (x str) (want bool)) -> i64 (ci-pred-case ci-split-mt-accepts-p (cat "ci-step-end " label) split-mt cold x want)))
+           (f0 (lv "a condition after a comment at column 0" (cat "# x\n" off)))
+           (f1 (fx+ f0 (lv "a condition after a comment at column 5" (cat "     # x\n" off))))
+           (f2 (fx+ f1 (lv "a condition after a comment behind a tab" (cat "\t# x\n" off))))
+           (f3 (fx+ f2 (lv "a condition after blank lines" (cat "   \n\n" off))))
+           (f4 (fx+ f3 (lv "a key at column 5" "     if: false\n")))
+           (f5 (fx+ f4 (lv "a tab before a key" "\tif: false\n")))
+           (f6 (fx+ f5 (lv "a document end" (cat "...\n" off))))
+           (f7 (fx+ f6 (lv "a document start" (cat "---\n" off))))
+           (f8 (fx+ f7 (lv "a merge key" "        <<: *x\n")))
+           (f9 (fx+ f8 (lv "a quoted key" "        \"if\": false\n")))
+           (f10 (fx+ f9 (lv "a second run key" "        run: 'true'\n")))
+           (f11 (fx+ f10 (lv "a flow-style step" "      - {run: 'true'}\n")))
+           (f12 (fx+ f11 (mt "negative: step that saves a seed cache after a comment at column 0" (s/replace-all cold up (cat "\n# x\n      -\n" seed up)) nil)))
+           (f13 (fx+ f12 (mt "positive: pinned save step last in cold-bootstrap-x64" last t)))
+           (f14 (fx+ f13 (mt "negative: permissions after the pinned save step" (cat last "    permissions: write-all\n") nil)))
+           (f14 (fx+ f14 (mt "positive: pinned save step after a script, without the upload step" bare t)))
+           (f14 (fx+ f14 (mt "negative: another job key after the pinned save step" (cat bare "    continue-on-error: true\n") nil)))
+           (f14 (fx+ f14 (mt "positive: comment at column 0 after the pinned save step" (s/replace-all cold up (cat "\n# x\n" up)) t)))
+           (f15 (fx+ f14 (mt "negative: name of the gate after the pinned save step" (cat last "    name: Lean Provenance Ratchet & Extraction Gate\n") nil))))
+      (fx+ f15 (mt "negative: comment at column 0 inside the pinned save step" (s/replace-all cold "          path: .ci-docs-tools\n          key: ${{ steps" "          path: .ci-docs-tools\n# x\n          key: ${{ steps") nil))))
+
   ;; Positive and negative mutant controls for post-split `multi-target.yml` (`lean-provenance-gate`, anti-forgery, dispatch concurrency & pinned `ci-summary`).
   (def- ci-split-mt-controls ((pre-mt str) (split-mt str)) -> i64 !io
     (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-mt-accepts-p (cat "ci-split-mt negative: " label) split-mt a b nil)))
@@ -6390,7 +6512,7 @@
            (f13 (fx+ f12 (ci-case "ci-step negative: shard 0 dropped from the matrix" yml "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " "        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " nil)))
            (f14 (fx+ f13 (ci-case "ci-step negative: workflow default shell" yml "\njobs:\n" "\ndefaults:\n  run:\n    shell: true {0}\njobs:\n" nil)))
            (f15 (fx+ f14 (ci-case "ci-step negative: step commented out" yml nm (cat "#" nm) nil))))
-      (fx+ f15 (fx+ (ci-route-controls yml) (fx+ (ci-split-lv-controls split-lv) (ci-split-mt-controls yml split-mt))))))
+      (fx+ f15 (fx+ (ci-route-controls yml) (fx+ (ci-script-controls split-mt split-lv) (fx+ (ci-split-lv-controls split-lv) (ci-split-mt-controls yml split-mt)))))))
 
   ;; Attacks on what surrounds the comparison step: keys after `steps:`, triggers, job dependencies and earlier steps.
   (def- ci-route-controls ((yml str)) -> i64 !io
@@ -7075,5 +7197,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 815/815 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 858/858 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
