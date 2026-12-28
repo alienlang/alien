@@ -239,23 +239,58 @@
     (if (fx< j 0) (bytes-to-f32-vec (bytes-concat acc) 0 (fx* (fx* (km-m km) (km-kc km)) (km-srw km)))
       (init-cents tr km (fx- j 1) (cons (bytes-concat (init-rows tr j km (fx- (km-kc km) 1) nil)) acc))))
 
-  ;; Encode vectors i.. of vs (subspace j.. of vector i next) into code row i at byte i*m (zero scratch allocs).
-  (def- km-codes-loop ((s !f64-vec) (cents f32-vec) (vs (vec f32-vec)) (km Km) (i i64) (j i64)
-                       (ei i32-vec) (eu u8-vec) (out !u8-vec)) -> u8-vec
+  ;; True when lane i of a and b is in range in both and the values differ.
+  (def- differs ((a f32-vec) (b f32-vec) (na i64) (nb i64) (i i64)) -> bool
+    (and (fx< i na) (fx< i nb) (not (f64= (f32-vec-ref a i) (f32-vec-ref b i)))))
+
+  ;; True when v repeats prev for code reuse: identity first, then tail, head and middle lanes, then full equal.
+  (def- same-vec? ((v f32-vec) (prev f32-vec)) -> bool
+    (or (eq v prev)
+        (let ((nv (f32-vec-len v)) (np (f32-vec-len prev)))
+          (and (fx= nv np)
+               (or (fx= nv 0)
+                   (and (not (differs v prev nv np (fx- nv 1)))
+                        (not (differs v prev nv np 0))
+                        (not (differs v prev nv np (fx/ nv 2)))
+                        (equal v prev)))))))
+
+  ;; Copy n bytes within out from [soff..soff+n) to [doff..doff+n).
+  (def- copy-row ((out !u8-vec) (soff i64) (doff i64) (n i64) (k i64)) -> !u8-vec
+    (if (fx>= k n) out
+      (copy-row (u8-vec-set out (fx+ doff k) (u8-vec-ref out (fx+ soff k))) soff doff n (fx+ k 1))))
+
+  ;; Encode vectors i.. of vs (subspace j.. of vector i next) into code row i at byte i*m, reusing one qf scratch
+  ;; and the previous row in out when the vector repeats the last one.
+  (def- km-codes-loop ((s !f64-vec) (qf !f32-vec) (cents f32-vec) (vs (vec f32-vec))
+                       (m i64) (kc i64) (srw i64) (ds i64) (nv i64) (i i64) (j i64)
+                       (prev f32-vec) (ei i32-vec) (eu u8-vec) (out !u8-vec)) -> u8-vec
     (cond
-      ((fx>= i (len vs)) out)
-      ((fx>= j (km-m km)) (km-codes-loop s cents vs km (fx+ i 1) 0 ei eu out))
+      ((fx>= i nv) out)
+      ((fx>= j m) (km-codes-loop s qf cents vs m kc srw ds nv (fx+ i 1) 0 (vec-ref vs i) ei eu out))
+      ((fx= j 0)
+       (let ((v (vec-ref vs i)))
+         (if (and (fx> i 0) (same-vec? v prev))
+           (km-codes-loop s qf cents vs m kc srw ds nv (fx+ i 1) 0 v ei eu
+             (copy-row out (fx* (fx- i 1) m) (fx* i m) m 0))
+           (let* (((qf1 !f32-vec) (qform-into v 0 (f32-vec-len v) ds 1.0 -2.0 0 srw qf))
+                  ((s1 !f64-vec) (f32-vec-dot-rows qf1 cents srw srw 0 kc s))
+                  ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 520 1 0) 0 ei 0 kc 520 eu))
+                  (code (f64->int (f64-vec-ref s2 525))))
+             (km-codes-loop s2 qf1 cents vs m kc srw ds nv i 1 prev ei eu
+               (u8-vec-set out (fx* i m) code))))))
       (t
-       (let* ((kc (km-kc km)) (srw (km-srw km)) (ds (km-dsub km)) (v (vec-ref vs i))
-              (qf (qform-into v (fx* j ds) (f32-vec-len v) ds 1.0 -2.0 0 srw (f32-vec-make srw 0.0)))
-              ((s1 !f64-vec) (f32-vec-dot-rows qf cents srw srw (fx* j kc) kc s))
+       (let* ((v (vec-ref vs i))
+              ((qf1 !f32-vec) (qform-into v (fx* j ds) (f32-vec-len v) ds 1.0 -2.0 0 srw qf))
+              ((s1 !f64-vec) (f32-vec-dot-rows qf1 cents srw srw (fx* j kc) kc s))
               ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 520 1 0) 0 ei 0 kc 520 eu))
               (code (f64->int (f64-vec-ref s2 525))))
-         (km-codes-loop s2 cents vs km i (fx+ j 1) ei eu (u8-vec-set out (fx+ (fx* i (km-m km)) j) code))))))
+         (km-codes-loop s2 qf1 cents vs m kc srw ds nv i (fx+ j 1) prev ei eu
+           (u8-vec-set out (fx+ (fx* i m) j) code))))))
 
   ;; Encode all vectors of vs against codebook cents into an n*m u8-vec.
   (def- km-codes ((cents f32-vec) (vs (vec f32-vec)) (km Km)) -> u8-vec
-    (km-codes-loop (f64-zeros 532) cents vs km 0 0
+    (km-codes-loop (f64-zeros 532) (f32-vec-make (km-srw km) 0.0) cents vs
+      (km-m km) (km-kc km) (km-srw km) (km-dsub km) (len vs) 0 0 (f32-vec-make 0 0.0)
       (i32-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make (fx* (len vs) (km-m km)) 0)))
 
   ;; Add subvector j of v into the f64 sums of centroid slot (lanes slot*dsub ..).
