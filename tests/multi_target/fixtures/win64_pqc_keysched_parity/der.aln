@@ -1,0 +1,214 @@
+;;; ASN.1 DER leaf parity with X.690 canonical lengths and values.
+;;; Integers and lengths follow the minimal definite form; every refusal is None.
+;;; Covered exports: asn1-opts, asn1opts-p, asn1opts-max-bytes, asn1opts-max-depth,
+;;;   asn1opts-max-nodes, asn1opts-with-max-bytes, asn1opts-with-max-depth,
+;;;   asn1opts-with-max-nodes, asn1opts-with-set-order, asn1-class, asn1-tag,
+;;;   asn1-content, asn1-children, asn1-primitive, der-decode, der-decode-opts,
+;;;   der-encode, der-encode-opts, der-integer, der-integer-value, der-oid,
+;;;   der-oid-value, oid-encode, oid-decode, pem-decode, pem-encode, pem-label,
+;;;   pem-bytes, base64-encode.
+;;; Omitted exports: asn1-node-p, asn1-constructed, pem-decode-all,
+;;;   spki-parse, spki-alg-oid, spki-key-bytes, and the x509 family.
+(import asn1 :as a)
+(import base64 :as b64)
+(import result :as r)
+(import w :as w)
+
+;; Decode hex and report class, tag, content, children count and re-encoding.
+(def- fields ((hexstr str)) -> (list any)
+  (match (a/der-decode (w/unhex hexstr))
+    ((r/None) (list -1))
+    ((r/Some v) (list (a/asn1-class v) (a/asn1-tag v) (a/asn1-content v) (a/asn1-children v) (a/der-encode v)))))
+
+;; Integer value of a decoded node.
+(def- int-of ((hexstr str)) -> any
+  (match (a/der-decode (w/unhex hexstr))
+    ((r/None) (r/None))
+    ((r/Some v) (a/der-integer-value v))))
+
+;; OID value of a decoded node.
+(def- oid-of ((hexstr str)) -> any
+  (match (a/der-decode (w/unhex hexstr))
+    ((r/None) (r/None))
+    ((r/Some v) (a/der-oid-value v))))
+
+;; Encode an exact integer and return its wire hex.
+(def- enc-int ((n i64)) -> str
+  (match (a/der-integer n)
+    ((r/None) "none")
+    ((r/Some d) (match (a/der-encode d) ((r/Some s) (w/hex s)) ((r/None) "enc-none")))))
+
+;; Encode an OID string and return its wire hex.
+(def- enc-oid ((dotted str)) -> str
+  (match (a/der-oid dotted)
+    ((r/None) "none")
+    ((r/Some d) (match (a/der-encode d) ((r/Some s) (w/hex s)) ((r/None) "enc-none")))))
+
+;; A primitive node built from Python-derived wire bytes round trips.
+(def- tlv ((name str) (hexstr str)) -> str
+  (let* ((raw (w/unhex hexstr))
+         (d (match (a/der-decode raw) ((r/Some v) v) ((r/None) (error "wrong decode"))))
+         (enc (match (a/der-encode d) ((r/Some s) s) ((r/None) (error "wrong encode")))))
+    (w/check (cat name " bytes") (w/hex enc) hexstr)))
+
+;; Limits admit N and refuse N+1 on every axis with None.
+(def- limits () -> str
+  (let* ((o (a/asn1-opts))
+         (ob1 (match (a/asn1opts-with-max-bytes o 67108864) ((r/Some v) v) ((r/None) (error "wrong bytes max"))))
+         (od (match (a/asn1opts-with-max-depth o 128) ((r/Some v) v) ((r/None) (error "wrong depth max"))))
+         (on (match (a/asn1opts-with-max-nodes o 200000) ((r/Some v) v) ((r/None) (error "wrong nodes max"))))
+         (ob3 (match (a/asn1opts-with-max-bytes o 3) ((r/Some v) v) ((r/None) (error "wrong bytes 3"))))
+         (ob2 (match (a/asn1opts-with-max-bytes o 2) ((r/Some v) v) ((r/None) (error "wrong bytes 2"))))
+         (od3 (match (a/asn1opts-with-max-depth o 3) ((r/Some v) v) ((r/None) (error "wrong depth 3"))))
+         (od2 (match (a/asn1opts-with-max-depth o 2) ((r/Some v) v) ((r/None) (error "wrong depth 2"))))
+         (on3 (match (a/asn1opts-with-max-nodes o 3) ((r/Some v) v) ((r/None) (error "wrong nodes 3"))))
+         (on2 (match (a/asn1opts-with-max-nodes o 2) ((r/Some v) v) ((r/None) (error "wrong nodes 2"))))
+         (of (match (a/asn1opts-with-set-order o 'fields) ((r/Some v) v) ((r/None) (error "wrong fields"))))
+         (of2 (match (a/asn1opts-with-set-order o 'of) ((r/Some v) v) ((r/None) (error "wrong of"))))
+         (tlv3 (w/unhex "02012a"))
+         (tlv4 (w/unhex "02020100"))
+         (deep (w/unhex "30053003020101"))
+         (seq (w/unhex "3006020101020102"))
+         (d (match (a/der-decode deep) ((r/Some v) v) ((r/None) (error "wrong deep"))))
+         (s (match (a/der-decode seq) ((r/Some v) v) ((r/None) (error "wrong seq"))))
+         (i (match (a/der-decode tlv3) ((r/Some v) v) ((r/None) (error "wrong int")))))
+    (cat (w/check "opts max bytes" (a/asn1opts-max-bytes o) (r/Some 16777216))
+      (w/check "opts max depth" (a/asn1opts-max-depth o) (r/Some 128))
+      (w/check "opts max nodes" (a/asn1opts-max-nodes o) (r/Some 200000))
+      (w/check "opts p valid" (a/asn1opts-p o) t)
+      (w/check "opts p forged tag" (a/asn1opts-p (vec 'nope 1 2 3 'of)) nil)
+      (w/check "opts p forged len" (a/asn1opts-p (vec 'asn1-options 1 2)) nil)
+      (w/check "bytes ceiling ok" (a/asn1opts-max-bytes ob1) (r/Some 67108864))
+      (w/check "bytes over" (a/asn1opts-with-max-bytes o 67108865) (r/None))
+      (w/check "bytes negative" (a/asn1opts-with-max-bytes o -1) (r/None))
+      (w/check "depth max ok" (a/asn1opts-max-depth od) (r/Some 128))
+      (w/check "depth over" (a/asn1opts-with-max-depth o 129) (r/None))
+      (w/check "depth negative" (a/asn1opts-with-max-depth o -1) (r/None))
+      (w/check "nodes max ok" (a/asn1opts-max-nodes on) (r/Some 200000))
+      (w/check "nodes over" (a/asn1opts-with-max-nodes o 200001) (r/None))
+      (w/check "nodes negative" (a/asn1opts-with-max-nodes o -1) (r/None))
+      (w/check "set order bad" (a/asn1opts-with-set-order o 'bad) (r/None))
+      (w/check "set order fields" (vec-ref of 4) 'fields)
+      (w/check "set order of" (vec-ref of2 4) 'of)
+      (w/check "bytes decode N pass" (match (a/der-decode-opts tlv3 ob3) ((r/Some _) "some") ((r/None) "none")) "some")
+      (w/check "bytes decode N+1 fail" (match (a/der-decode-opts tlv3 ob2) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "bytes decode long fail" (match (a/der-decode-opts tlv4 ob3) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "bytes encode N pass" (match (a/der-encode-opts i ob3) ((r/Some s) (w/hex s)) ((r/None) "none")) "02012a")
+      (w/check "bytes encode N+1 fail" (match (a/der-encode-opts i ob2) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "depth decode N pass" (match (a/der-decode-opts deep od3) ((r/Some _) "some") ((r/None) "none")) "some")
+      (w/check "depth decode N+1 fail" (match (a/der-decode-opts deep od2) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "depth encode N pass" (match (a/der-encode-opts d od3) ((r/Some _) "some") ((r/None) "none")) "some")
+      (w/check "depth encode N+1 fail" (match (a/der-encode-opts d od2) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "nodes decode N pass" (match (a/der-decode-opts seq on3) ((r/Some _) "some") ((r/None) "none")) "some")
+      (w/check "nodes decode N+1 fail" (match (a/der-decode-opts seq on2) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "nodes encode N pass" (match (a/der-encode-opts s on3) ((r/Some _) "some") ((r/None) "none")) "some")
+      (w/check "nodes encode N+1 fail" (match (a/der-encode-opts s on2) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "set of order" (match (a/der-decode-opts (w/unhex "3106020101020102") of2) ((r/Some _) "some") ((r/None) "none")) "some")
+      (w/check "set fields same-tag" (match (a/der-decode-opts (w/unhex "3106020101020102") of) ((r/Some _) "some") ((r/None) "none")) "none")
+      (w/check "set reversed of" (match (a/der-decode-opts (w/unhex "3106020102020101") of2) ((r/Some _) "some") ((r/None) "none")) "none"))))
+
+;; Canonical INTEGER encodings from X.690 minimal two's complement.
+(def- integers () -> str
+  (cat (w/check "int 0" (enc-int 0) "020100")
+    (w/check "int 1" (enc-int 1) "020101")
+    (w/check "int 127" (enc-int 127) "02017f")
+    (w/check "int 128" (enc-int 128) "02020080")
+    (w/check "int 255" (enc-int 255) "020200ff")
+    (w/check "int 256" (enc-int 256) "02020100")
+    (w/check "int -1" (enc-int -1) "0201ff")
+    (w/check "int -128" (enc-int -128) "020180")
+    (w/check "int -129" (enc-int -129) "0202ff7f")
+    (w/check "int 42 value" (int-of "02012a") (r/Some 42))
+    (w/check "int 128 value" (int-of "02020080") (r/Some 128))
+    (w/check "int neg value" (int-of "0201ff") (r/Some -1))
+    (w/check "int -128 value" (int-of "020180") (r/Some -128))
+    (w/check "int nonminimal 0001" (a/der-decode (w/unhex "02020001")) (r/None))
+    (w/check "int nonminimal ffff" (a/der-decode (w/unhex "0202ffff")) (r/None))
+    (w/check "int empty" (a/der-decode (w/unhex "0200")) (r/None))
+    (w/check "int bad tag" (int-of "04012a") (r/None))
+    (w/check "int trailing" (a/der-decode (w/unhex "02012a00")) (r/None))))
+
+;; OID arcs and fused first arcs only; length forms are in lengths.
+(def- oids-lens () -> str
+  (cat (w/check "oid 1.2.3 bytes" (enc-oid "1.2.3") "06022a03")
+    (w/check "oid 2.999 bytes" (enc-oid "2.999") "06028837")
+    (w/check "oid 0.39 bytes" (enc-oid "0.39") "060127")
+    (w/check "oid 0.40 refused" (enc-oid "0.40") "none")
+    (w/check "oid 1.39 bytes" (enc-oid "1.39") "06014f")
+    (w/check "oid 1.40 refused" (enc-oid "1.40") "none")
+    (w/check "oid 2.40 bytes" (enc-oid "2.40") "060178")
+    (w/check "oid 3.0 refused" (enc-oid "3.0") "none")
+    (w/check "oid decode 1.2.3" (oid-of "06022a03") (r/Some "1.2.3"))
+    (w/check "oid leading zero" (enc-oid "01.2.3") "none")
+    (w/check "oid empty arc" (enc-oid "1..3") "none")
+    (w/check "oid raw decode" (a/oid-decode (w/unhex "2a03")) (r/Some "1.2.3"))
+    (w/check "oid encode raw" (a/oid-encode "1.2.3") (r/Some (w/unhex "2a03")))
+    (w/check "oid raw truncated single" (a/oid-decode (w/unhex "81")) (r/None))
+    (w/check "oid raw truncated tail" (a/oid-decode (w/unhex "2a81")) (r/None))
+    (w/check "oid raw padded start" (a/oid-decode (w/unhex "80")) (r/None))
+    (w/check "oid raw padded second arc" (a/oid-decode (w/unhex "2a8001")) (r/None))
+    (w/check "oid constructed refused" (a/der-decode (w/unhex "26022a03")) (r/None))
+    (w/check "octet constructed refused" (a/der-decode (w/unhex "240355c8d0")) (r/None))
+    (w/check "int fields" (fields "02012a") (list (r/Some 0) (r/Some 2) (r/Some (w/unhex "2a")) (r/None) (r/Some (w/unhex "02012a"))))))
+
+;; Length edges 127/128 and single-rule DER negatives.
+(def- lengths () -> str
+  (let* ((p127 (cat (w/unhex "047f") (w/rep 97 127)))
+         (p128 (cat (w/unhex "048180") (w/rep 97 128)))
+         (p300 (cat (w/unhex "0482012c") (w/rep 97 300)))
+         (d127 (match (a/der-decode p127) ((r/Some v) v) ((r/None) (error "wrong 127"))))
+         (d128 (match (a/der-decode p128) ((r/Some v) v) ((r/None) (error "wrong 128"))))
+         (d300 (match (a/der-decode p300) ((r/Some v) v) ((r/None) (error "wrong 300"))))
+         (c127 (match (a/asn1-content d127) ((r/Some s) s) ((r/None) (error "wrong c127"))))
+         (c128 (match (a/asn1-content d128) ((r/Some s) s) ((r/None) (error "wrong c128"))))
+         (c300 (match (a/asn1-content d300) ((r/Some s) s) ((r/None) (error "wrong c300"))))
+         (e128 (match (a/der-encode d128) ((r/Some s) s) ((r/None) (error "wrong e128"))))
+         (e300 (match (a/der-encode d300) ((r/Some s) s) ((r/None) (error "wrong e300"))))
+         (fresh128 (match (a/asn1-primitive 0 4 (w/rep 97 128)) ((r/Some v) v) ((r/None) (error "wrong fresh128"))))
+         (fresh300 (match (a/asn1-primitive 0 4 (w/rep 97 300)) ((r/Some v) v) ((r/None) (error "wrong fresh300"))))
+         (fe128 (match (a/der-encode fresh128) ((r/Some s) s) ((r/None) (error "wrong fe128"))))
+         (fe300 (match (a/der-encode fresh300) ((r/Some s) s) ((r/None) (error "wrong fe300")))))
+    (cat (w/check "len 127 class" (a/asn1-class d127) (r/Some 0))
+      (w/check "len 127 tag" (a/asn1-tag d127) (r/Some 4))
+      (w/check "len 127 children" (a/asn1-children d127) (r/None))
+      (w/check "len 127 content len" (len c127) 127)
+      (w/check "len 127 content head" (w/hex (sub c127 0 4)) "61616161")
+      (w/check "len 128 content len" (len c128) 128)
+      (w/check "len 128 content head" (w/hex (sub c128 0 4)) "61616161")
+      (w/check "len 128 class" (a/asn1-class d128) (r/Some 0))
+      (w/check "len 128 tag" (a/asn1-tag d128) (r/Some 4))
+      (w/check "len 300 content len" (len c300) 300)
+      (w/check "len 300 content head" (w/hex (sub c300 0 4)) "61616161")
+      (w/check "encode 128 head" (w/hex (sub e128 0 7)) "04818061616161")
+      (w/check "encode 128 len" (len e128) 131)
+      (w/check "encode 300 head" (w/hex (sub e300 0 8)) "0482012c61616161")
+      (w/check "encode 300 len" (len e300) 304)
+      (w/check "fresh 128 head" (w/hex (sub fe128 0 7)) "04818061616161")
+      (w/check "fresh 128 len" (len fe128) 131)
+      (w/check "fresh 300 head" (w/hex (sub fe300 0 8)) "0482012c61616161")
+      (w/check "fresh 300 len" (len fe300) 304)
+      (w/check "truncated content" (a/der-decode (w/unhex "0202aa")) (r/None))
+      (w/check "indefinite" (a/der-decode (w/unhex "30800201010000")) (r/None))
+      (w/check "nonminimal 04817f" (a/der-decode (cat (w/unhex "04817f") (w/rep 97 127))) (r/None))
+      (w/check "nonminimal 048200ff" (a/der-decode (cat (w/unhex "048200ff") (w/rep 97 255))) (r/None))
+      (w/check "empty input" (a/der-decode "") (r/None))
+      (w/check "length overrun" (a/der-decode (w/unhex "04818061")) (r/None))
+      (w/check "pem bad" (a/pem-decode "no pem here") (r/None)))))
+
+;; PEM round trip with the exact base64 of four zero bytes.
+(def- pem () -> str
+  (let* ((enc (match (a/pem-encode "TEST" (w/unhex "00000000")) ((r/Some s) s) ((r/None) (error "wrong pem"))))
+         (dec (a/pem-decode enc)))
+    (cat (w/check "pem label" (a/pem-label (match dec ((r/Some v) v) ((r/None) (error "wrong pem decode")))) (r/Some "TEST"))
+      (w/check "pem bytes" (a/pem-bytes (match dec ((r/Some v) v) ((r/None) (error "wrong pem decode")))) (r/Some (w/unhex "00000000")))
+      (w/check "base64 zeros" (b64/base64-encode (w/unhex "00000000")) "AAAAAA=="))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat
+    (limits)
+    (integers)
+    (oids-lens)
+    (lengths)
+    (pem)
+    (tlv "int 42 tlv" "02012a")
+    (tlv "octet tlv" "040355c8d0"))))
