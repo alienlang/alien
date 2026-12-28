@@ -723,6 +723,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and builds the ordered Ready list directly when a follower catches up on commits.
 
 - Shell timeouts accept Homebrew's `gtimeout` from a checked PATH after the usual `timeout` lookup and still refuse to run without a timer.
+- **Appending to pipes on Windows:** stock Windows programs can append to a named pipe or a mailslot with `fd-open` or
+  `append-file`, as Linux programs do with a FIFO. The open used to succeed and then every write failed. A local disk
+  file still gets atomic appends, now also when the open truncates it. The runtime reopens the file it already has and
+  not the path, so a log that is renamed during the open keeps its writer and no empty file appears at the old name. If
+  Windows refuses that or cannot tell which file or what kind of file it opened, `fd-open` returns the error and never
+  falls back to a seek before each write. An existing file is emptied last, after the open has the append access and a descriptor, so a
+  failure before that leaves the old text alone. An append, a read-only open or a no-follow open never empties a file
+  that it created itself, because another process may have written to that one already. `fd-ftruncate` now works on
+  append descriptors too, also after the file was deleted.
 - **Windows descriptors and actor backtraces match Linux:** Stock Windows programs can now use every `fd-open` flag.
   Opening with `O_NOFOLLOW`, `O_NONBLOCK`, the regular-file check or `O_DIRECTORY` used to fail with `ENOSYS`, which
   stopped `alien-pkg` manifests and the write-ahead log. Links report `ELOOP`, and directories open for reading and

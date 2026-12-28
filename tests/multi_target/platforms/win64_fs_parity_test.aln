@@ -340,8 +340,9 @@
     "  t_close(fd); SetStdHandle(-11, o); SetStdHandle(-12, e);\n"
     "\n"
     "  /* The host still owns its descriptor after shutdown, but not the HANDLEs behind it. */\n"
-    "  before = disks(); fd = t_open(0, RDWR); t_pread(fd, 0); t_pwrite(fd, 'S', 0); alien_lib_thread_detach();\n"
-    "  check(\"shutdown closes positional handles\", disks() == before + 3 && alien_lib_shutdown() == 0 && disks() == before + 1);\n"
+    "  before = disks(); fd = t_open(0, RDWR); t_pread(fd, 0); t_pwrite(fd, 'S', 0);\n"
+    "  check(\"an append descriptor keeps a second handle\", t_open(0, 33) > fd && t_open(0, 50) > fd && disks() == before + 7); alien_lib_thread_detach();\n"
+    "  check(\"shutdown closes positional handles and those that set a length\", alien_lib_shutdown() == 0 && disks() == before + 3);\n"
     "  ExitProcess(failures ? 1 : 0); return 0;\n"
     "}\n"))
 
@@ -358,7 +359,7 @@
              (l (exec-argv (list link lib exe host)))
              (h (run-sh dir (cat "mkdir " (sh-single-quote d) " && cd " (sh-single-quote d) " && " run " " (sh-single-quote exe))))
              (ok (and (fx= (nth 0 r) 0) (fx= (nth 0 c) 0) (fx= (nth 0 l) 0) (fx= (nth 0 h) 0)
-                      (s/contains (nth 1 h) "ok shutdown closes positional handles"))))
+                      (s/contains (nth 1 h) "ok shutdown closes positional handles and those that set a length"))))
         (if ok nil (print (cat "    " (nth 2 r) (nth 2 c) (nth 2 l) (nth 1 h) (nth 2 h))))
         (tally3-check st name ok)))))
 
