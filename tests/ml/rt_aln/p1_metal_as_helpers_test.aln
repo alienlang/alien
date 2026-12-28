@@ -1,0 +1,319 @@
+;;; Builds the freestanding Metal helpers for both Linux targets, links the native
+;;; object without a runtime, and exercises the seven exports through their C ABI.
+(import sh :as sh)
+(import str :as s)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-close "dlclose" ((lib c-ptr)) -> i32)
+
+;; Runs a build/audit command, including its diagnostics on failure.
+(def- run! ((argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0)
+      (at r 1)
+      (error (cat (string-join argv " ") ": " (at r 1) "\n" (at r 2))))))
+
+;; Runs fixture assertions in order, stopping at the first failed row.
+(def (for-each a !e) ((check (fn (a) any !e)) (rows (list a))) -> any !e
+  (if (null rows) nil (progn (funcall check (car rows)) (for-each check (cdr rows)))))
+
+;; Counts each completed assertion; an unexpected result fails the executable.
+(def- expect! ((checks int) (label str) (expected any) (actual any)) -> any (!io !ffi)
+  (if (equal actual expected)
+    (ffi-write-i64 checks 0 (+ (ffi-read-i64 checks 0) 1))
+    (error (cat label ": expected " (str expected) ", got " (str actual)))))
+
+;; Keeps the symbol name and type, discarding the build-dependent address and size.
+(def- parse-symbols ((rows (list str))) -> (list (list str))
+  (if (null rows) nil
+    (let ((fields (s/split-ws (car rows))))
+      (cons (list (at fields 0) (at fields 1)) (parse-symbols (cdr rows))))))
+
+;; Verifies IR and undefined symbols for both objects, then audits the native DSO.
+(def- build! ((checks int) (dir str) (native str) (ld str) (nm str)) -> str (!io !exec !ffi)
+  (let ((so (sh/path-join dir "metal_as_helpers.so")))
+    (for-each (lambda ((target str))
+      (let ((obj (sh/path-join dir (cat target ".o"))))
+        (run! (list "build/alien" "--alien-s" "--target" target "--verify-ir" "--file"
+                    "ext/ml/rt_aln/core/metal_as_helpers.als" "--out-obj" obj))
+        (expect! checks (cat target " object undefined symbols") "" (run! (list nm "-u" obj)))
+        (if (equal target native) (run! (list ld "-shared" "--no-undefined" "-o" so obj)) nil)))
+      '("x86_64-linux" "aarch64-linux"))
+    (let ((rows (parse-symbols (s/split-lines (s/trim (run! (list nm "-D" "--defined-only" "-P" so)))))))
+      (expect! checks "dynamic export names and types"
+        '(("mtl_as_alloc_slot" "T") ("mtl_as_make_handle" "T") ("mtl_as_plan_op" "T")
+          ("mtl_as_pool_can_admit" "T") ("mtl_as_pool_find" "T") ("mtl_as_resolve_slot" "T")
+          ("mtl_as_round_alloc" "T")) rows))
+    (expect! checks "DSO undefined symbols" "" (run! (list nm "-D" "-u" so)))
+    so))
+
+;; Checks the exact bit patterns for unsigned rounding and generation wrap.
+(def- scalar-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((round (dl-sym lib "mtl_as_round_alloc"))
+        (make-handle (dl-sym lib "mtl_as_make_handle"))
+        (admit (dl-sym lib "mtl_as_pool_can_admit")))
+    (for-each (lambda (v)
+      (expect! checks (cat "round " (str (at v 0))) (at v 1)
+        (call-c-fn (c-fn (i64) -> i64) round (at v 0))))
+      '((0 16) (1 16) (15 16) (16 16) (17 32) (33 64) (2049 4096)
+        (4095 4096) (4096 4096) (4097 8192) (8191 8192) (8192 8192) (8193 12288)
+        (9223372036854775807 -9223372036854775808)
+        (-9223372036854775807 -9223372036854771712) (-4097 -4096) (-4096 -4096) (-4095 -4095) (-1 -1)))
+    (for-each (lambda (v)
+      (expect! checks (cat "make handle " (str v)) (at v 2)
+        (call-c-fn (c-fn (i64 i64) -> i64) make-handle (at v 0) (at v 1))))
+      '((0 0 4096) (7 2 12295) (4095 281474976710654 1152921504606846975)
+        (4096 281474976710655 4096) (-1 -1 8191) (1 281474976710656 4097)
+        (-2 9223372036854775807 8190)))
+    (for-each (lambda (v)
+      (expect! checks (cat "pool admit " (str v)) (at v 3)
+        (call-c-fn (c-fn (i64 i64 i64) -> i64) admit (at v 0) (at v 1) (at v 2))))
+      '((0 0 0 1) (67108864 127 201326592 1) (67108865 0 0 0) (-1 0 0 0)
+        (1 128 0 0) (1 -1 0 0) (67108864 127 201326593 0)
+        (0 127 268435456 1) (1 0 268435456 0) (1 0 -1 0) (0 0 -1 0)))))
+
+;; Checks whole-slot bounds, first-free selection and the 12-bit slot index cap.
+(def- alloc-cases! ((checks int) (lib int) (slots int)) -> any (!io !ffi)
+  (let ((alloc (dl-sym lib "mtl_as_alloc_slot")))
+    (ffi-write-i64 slots 0 1099511693312) ; marks bytes 2 and 5
+    (for-each (lambda (v)
+      (expect! checks (cat "alloc slot " (str v)) (at v 3)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc slots (at v 0) (at v 1) (at v 2))))
+      '((9 3 2 2) (8 3 2 -1) (9 3 0 0) (0 3 2 -1) (-1 3 2 -1)
+        (9 0 2 -1) (9 -1 2 -1) (9 3 -1 -1) (9 3 3 -1) (9 9223372036854775807 0 -1)))
+    (ffi-write-i64 slots 0 0)
+    (expect! checks "zero slot is first" 0 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc slots 1 1 0))
+    (fill-words! slots 0 4096 -1)
+    (ffi-write-i64 slots 4096 0)
+    (expect! checks "does not hand out slot 4096" -1
+      (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc slots 4097 1 0))
+    (ffi-write-i64 slots 4095 0)
+    (expect! checks "last slot is usable" 4095
+      (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc slots 4096 1 0))))
+
+;; Uses an odd stride and unaligned fields to verify the packed layout ABI.
+(def- resolve-cases! ((checks int) (lib int) (slots int)) -> any (!io !ffi)
+  (let ((resolve (dl-sym lib "mtl_as_resolve_slot"))
+        (layout 4447141907)) ; stride=19, in_use=18, generation=9, pointer=1
+    (ffi-write-i64 slots 20 -1)
+    (ffi-write-i64 slots 28 7)
+    (ffi-write-i64 slots 37 1)
+    (for-each (lambda (v)
+      (expect! checks (cat "resolve " (str v)) (at v 3)
+        (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve (at v 0) slots (at v 1) (at v 2))))
+      (list (list 28673 38 layout 1) (list 28673 39 layout 1) (list 28673 37 layout -1)
+            (list 28673 -1 layout -1) (list 24577 38 layout -1) (list 0 38 layout -1)
+            (list -1 38 layout -1) (list 1152921504606875649 38 layout -1)
+            (list 28673 38 0 -1) (list 28673 38 4447207443 -1)
+            (list 28673 38 4497473555 -1) (list 28673 38 51691782163 -1)))
+    (ffi-write-i64 slots 37 0)
+    (expect! checks "inactive slot" -1
+      (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 28673 slots 38 layout))
+    (ffi-write-i64 slots 37 1)
+    (ffi-write-i64 slots 20 0)
+    (expect! checks "null buffer in live slot" -1
+      (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 28673 slots 38 layout))
+    ;; RtMetalSlot on LP64: stride 40, pointer at 0, generation at 24, in_use at 32.
+    (ffi-write-i64 slots 40 1)
+    (ffi-write-i64 slots 64 281474976710655)
+    (ffi-write-i64 slots 72 1)
+    (expect! checks "adapter layout with maximum generation" 1
+      (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 1152921504606842881 slots 80 404750376))
+    (ffi-write-i64 slots 64 0)
+    (expect! checks "nonzero handle with matching zero generation" 1
+      (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 1 slots 80 404750376))))
+
+;; Checks exact pool matches, duplicate order, and length and count independently.
+(def- pool-cases! ((checks int) (lib int) (pool int)) -> any (!io !ffi)
+  (let ((find (dl-sym lib "mtl_as_pool_find")))
+    (ffi-write-i64 pool 9 4096)
+    (ffi-write-i64 pool 26 -1)
+    (ffi-write-i64 pool 43 -1)
+    (for-each (lambda (v)
+      (expect! checks (cat "pool find " (str v)) (at v 4)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) find pool (at v 0) (at v 1) (at v 2) (at v 3))))
+      '((51 3 589841 -1 1) (52 3 589841 4096 0) (33 3 589841 -1 -1)
+        (34 3 589841 -1 1) (51 1 589841 -1 -1) (51 0 589841 4096 -1)
+        (51 -1 589841 4096 -1) (-1 3 589841 4096 -1) (0 3 589841 4096 -1)
+        (51 3 589841 2048 -1) (51 3 655377 4096 -1) (51 3 0 4096 -1)))))
+
+;; Writes raw 64-bit request words without floating-point conversion.
+(def- write-words! ((p int) (offset i64) (words (list int))) -> any !ffi
+  (if (null words) nil
+    (progn (ffi-write-i64 p offset (car words)) (write-words! p (+ offset 8) (cdr words)))))
+
+;; Fills a word-aligned fixture span with the given byte pattern or zero.
+(def- fill-words! ((p int) (i i64) (end i64) (word int)) -> any !ffi
+  (if (= i end) nil
+    (progn (ffi-write-i64 p i word) (fill-words! p (+ i 8) end word))))
+
+;; Returns the complete 88-byte output as u32 words, including the 8-byte guard.
+(def- read-out ((out int) (i i64)) -> (list int) !ffi
+  (if (= i 88) nil (cons (ffi-read-u32 out i) (read-out out (+ i 4)))))
+
+;; Builds expected output from the parameter prefix and optional metadata words.
+(def- out-words ((params (list int)) (meta (list int)) (i i64)) -> (list int)
+  (cond
+    ((= i 22) nil)
+    ((< i (len params)) (cons (at params i) (out-words params meta (+ i 1))))
+    ((and (>= i 16) (< (- i 16) (len meta)))
+     (cons (at meta (- i 16)) (out-words params meta (+ i 1))))
+    (t (cons 2779096485 (out-words params meta (+ i 1)))))) ; 0xa5a5a5a5
+
+;; Checks status plus every output byte. The caller, not the planner, initializes output.
+(def- plan-case! ((checks int) (plan int) (req int) (out int) (v any)) -> any (!io !ffi)
+  (let ((label (at v 0)))
+    (fill-words! req 0 200 0)
+    (write-words! req 8 (at v 2))
+    (write-words! req 40 (at v 3))
+    (write-words! req 96 (at v 4))
+    (fill-words! out 0 88 -6510615555426900571) ; 0xa5a5a5a5a5a5a5a5
+    (ffi-write-i64 req 0 (at v 1))
+    (expect! checks (cat label " status") (at v 5)
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) plan req (at v 8) out (at v 9)))
+    (expect! checks (cat label " output") (out-words (at v 6) (at v 7) 0) (read-out out 0))))
+
+;; Rows are (label kind lengths params status output-params output-meta [handles]).
+;; Unspecified words are zero; unspecified handles are distinct.
+(def- plan-cases! ((checks int) (plan int) (req int) (out int) (cases any)) -> any (!io !ffi)
+  (for-each (lambda (v)
+    (plan-case! checks plan req out
+      (list (at v 0) (at v 1) (if (> (len v) 7) (at v 7) '(1 2 3 4))
+            (at v 2) (at v 3)
+            (at v 4) (at v 5) (at v 6) 192 80))) cases))
+
+;; GEMM, GEMV and quantized GEMV cover both widths, odd shapes and zero-fill metadata.
+(def- gemm-cases () -> any
+  '(("GEMM f32" 0 (84 140 60) (3 5 7 2 0) 0 (3 5 7 1 0) ())
+    ("GEMM f16" 1 (42 70 30) (3 5 7 0 -1) 0 (3 5 7 0 1) ())
+    ("GEMM no-op before invalid K" 0 () (0 5 -1) 1 () ())
+    ("GEMM zero K, fill exceeds u32" 0 (0 0 4294967300) (1073741825 1 0) 2 () (4 1))
+    ("GEMM zero K with short output" 1 (0 0 29) (3 5 0) -2 () ())
+    ("GEMM byte multiplication overflow" 0 () (4294966783 4294966783 1) -7 () ())
+    ("GEMM unsigned spans above INT64_MAX" 0 (-9223372036854775808 8589934592 4294967296)
+      (1073741824 1 2147483648) 0 (1073741824 1 2147483648 0 0) ())
+    ("GEMV f32" 2 (20 60 12) (3 5 -1) 0 (3 5 1 0) ())
+    ("GEMV f16" 3 (10 30 6) (3 5 0) 0 (3 5 0 0) ())
+    ("GEMV f16 zero K" 3 (0 0 6) (3 0) 2 () (6 0))
+    ("GEMV undersized odd matrix" 3 (10 29 6) (3 5) -2 () ())
+    ("GEMV f32 byte overflow" 2 () (4294966783 4294966783) -7 () ())
+    ("Q8 odd K" 4 (20 15 12 12) (3 5) 0 (3 5 1 0) ())
+    ("Q8 zero K" 4 (0 0 12 12) (3 0) 2 () (12 0))
+    ("Q8 short scales" 4 (20 15 11 12) (3 5) -2 () ())
+    ("Q4 even group" 5 (48 18 24 12) (3 12 6) 0 (3 12 1 6) ())
+    ("Q4 zero K" 5 (0 0 0 12) (3 0 6) 2 () (12 0))
+    ("Q4 zero rows before invalid group" 5 () (0 3 0) 1 () ())
+    ("Q4 zero group" 5 () (3 12 0) -2 () ())
+    ("Q4 odd group" 5 (48 18 48 12) (3 12 3) -2 () ())
+    ("Q4 remainder before N overflow" 5 () (-1 13 6) -2 () ())
+    ("Q4 K outside u32" 5 () (3 4294967296 6) -7 () ())
+    ("Q4 scale multiplication overflow" 5 () (4294966783 4294966782 2) -7 () ())
+    ("Q4 short packed weights" 5 (48 17 24 12) (3 12 6) -2 () ())))
+
+;; Tests optional weights, opaque IEEE f32 payloads, RoPE table bounds and SDPA capacity.
+(def- norm-cases () -> any
+  '(("RMSNorm NaN payload without weights" 6 (60 0 60) (3 5 2143363909)
+      0 (3 5 2143363909 0) () (1 0 3 4)) ; 0x7fc12345
+    ("RMSNorm negative infinity with weights" 6 (60 20 60) (3 5 4286578688) 0 (3 5 4286578688 1) ())
+    ("RMSNorm epsilon exceeds u32" 6 (60 20 60) (3 5 4294967296) -2 () ())
+    ("RMSNorm short weights" 6 (60 19 60) (3 5 0) -2 () ())
+    ("RMSNorm zero D" 6 () (3 0) 1 () ())
+    ("RoPE forward" 7 (72 84 84 72) (3 5 6 2 0) 0 (3 5 6 0 2) (2779096485 2779096485 9 0))
+    ("RoPE backward" 7 (72 84 84 72) (3 5 6 2 -1)
+      0 (3 5 6 1 2) (2779096485 2779096485 9 0))
+    ("RoPE one element no-op" 7 () (3 0 1) 1 () ())
+    ("RoPE odd D" 7 (84 60 60 84) (3 5 7) -2 () ())
+    ("RoPE zero sequence" 7 (72 24 24 72) (3 0 6 2) -2 () ())
+    ("RoPE short sine table" 7 (72 84 83 72) (3 5 6 2) -2 () ())
+    ("RoPE position overflow" 7 () (3 1 6 4294966783) -7 () ())
+    ("RoPE pair count overflow" 7 () (2147483392 1 4) -7 () ())
+    ("Softmax odd row width" 8 (60 60) (3 5) 0 (3 5) ())
+    ("Softmax byte overflow" 8 () (4294966783 4294966783) -7 () ())
+    ("SDPA strided, positive infinity" 9 (576 448 448 576) (2 6 2 3 5 7 4 2139095040 0)
+      0 (2 6 2 3 5 4 2139095040 0 7) (4 0 9 0))
+    ("SDPA causal" 9 (576 448 448 576) (2 6 2 3 5 7 4 2139095040 -1)
+      0 (2 6 2 3 5 4 2139095040 1 7) (4 0 9 0))
+    ("SDPA scale exceeds u32" 9 (576 448 448 576) (2 6 2 3 5 7 4 4294967296) -2 () ())
+    ("SDPA empty active cache" 9 (576 448 448 576) (2 6 2 3 0 7 4) 2 () (576 0))
+    ("SDPA short V even with empty active cache" 9 (576 448 447 576) (2 6 2 3 0 7 4) -2 () ())
+    ("SDPA empty query" 9 () (2 6 0 0 5 7 4) 1 () ())
+    ("SDPA zero KV heads" 9 () (2 6 0 3 5 7 4) -2 () ())
+    ("SDPA nondivisible heads precede B overflow" 9 () (-1 6 4 3 5 7 4) -2 () ())
+    ("SDPA Sk exceeds capacity" 9 (576 448 448 576) (2 6 2 3 8 7 4) -2 () ())
+    ("SDPA B*H dimension overflow" 9 () (65536 65536 1 1 1 1 1) -7 () ())
+    ("SDPA element multiplication overflow" 9 () (1 4294966783 4294966783 4294966783 1 1 2) -7 () ())
+    ("SDPA grid row overflow" 9 () (1 65536 1 65536 1 1 1) -7 () ())))
+
+;; Tests elementwise and embedding bounds/alias rules and both cast directions.
+(def- elem-cases () -> any
+  '(("SwiGLU" 10 (12 12 13) (3) 0 (3) ())
+    ("Add" 11 (12 13 12) (3) 0 (3) ())
+    ("Add output may alias input" 11 (12 12 12) (3) 0 (3) () (1 2 1 4))
+    ("Add short odd byte span" 11 (12 11 12) (3) -2 () ())
+    ("Add limit inclusive" 11 (17179867132 17179867132 17179867132) (4294966783) 0 (4294966783) ())
+    ("Add above limit" 11 () (4294966784) -7 () ())
+    ("Add negative count word" 11 () (-1) -7 () ())
+    ("Embed u32" 12 (140 12 60) (3 5 7 0) 0 (3 5 7 0) (2779096485 2779096485 15 0))
+    ("Embed i32" 12 (140 12 60) (3 5 7 1) 0 (3 5 7 1) (2779096485 2779096485 15 0))
+    ("Embed i64" 12 (140 24 60) (3 5 7 2) 0 (3 5 7 2) (2779096485 2779096485 15 0))
+    ("Embed short i64 IDs" 12 (140 23 60) (3 5 7 2) -2 () ())
+    ("Embed output aliases table" 12 (140 12 60) (3 5 7) -2 () () (1 2 1 4))
+    ("Embed output aliases IDs" 12 (140 12 60) (3 5 7) -2 () () (1 2 2 4))
+    ("Embed invalid ID kind before zero tokens" 12 () (0 5 7 3) -2 () ())
+    ("Embed zero tokens" 12 () (0 5 7) 1 () ())
+    ("Embed output grid overflow" 12 () (65536 65536 0) -7 () ())
+    ("Embed vocabulary byte overflow" 12 () (1 4294966783 4294966783) -7 () ())
+    ("Cast f32 to f16" 13 (12 6) (3) 0 (3) ())
+    ("Cast f16 to f32" 14 (6 12) (3) 0 (3) ())
+    ("Cast zero length" 14 () (0) 1 () ())
+    ("Cast short destination" 14 (6 11) (3) -2 () ())
+    ("Cast alias" 13 (12 6) (3) -2 () () (1 1 3 4))
+    ("Copy is not a planner op" 15 () () -2 () ())
+    ("Negative kernel ID" -1 () () -2 () ())))
+
+;; Checks all planner operations and minimum spans, with sentinels beyond valid output.
+(def- planner! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((req (ffi-alloc-buf 200)) (out (ffi-alloc-buf 88)) (plan (dl-sym lib "mtl_as_plan_op")))
+    (plan-cases! checks plan req out (gemm-cases))
+    (plan-cases! checks plan req out (norm-cases))
+    (plan-cases! checks plan req out (elem-cases))
+    (for-each (lambda (v)
+      (let ((rlen (at v 0)) (olen (at v 1)))
+        (plan-case! checks plan req out
+          (list (cat "plan span " (str v)) 11 '(1 2 3 4) '(12 12 12 0) '(3) (at v 2) (at v 3) nil rlen olen))))
+      '((191 80 -2 ()) (192 79 -2 ()) (-1 80 -2 ()) (192 -1 -2 ())
+        (0 80 -2 ()) (192 0 -2 ()) (193 81 0 (3))))
+    (ffi-free-buf req 200)
+    (ffi-free-buf out 88)))
+
+;; Loads the audited DSO and calls each export via its exact native C signature.
+(def- exercise! ((checks int) (so str)) -> any (!io !ffi)
+  (let ((lib (dl-open so 2)) (buf (ffi-alloc-buf 4104)))
+    (if (= lib 0) (error (cat "dlopen failed: " so)) nil)
+    (scalar-cases! checks lib)
+    (alloc-cases! checks lib buf)
+    (resolve-cases! checks lib buf)
+    (pool-cases! checks lib buf)
+    (planner! checks lib)
+    (ffi-free-buf buf 4104)
+    (expect! checks "dlclose" 0 (dl-close lib))))
+
+;; Default entrypoint used by the rt_aln suite runner; GNU nm's -D audit is ELF-only.
+(def main () -> i64 (!io !ffi !fs-ro !exec !try)
+  (let* ((platform (s/trim (run! '("uname" "-s"))))
+         (arch (s/trim (run! '("uname" "-m"))))
+         (ld (sh/which "ld")) (nm (sh/which "nm")))
+    (cond
+      ((or (not (equal platform "Linux")) (not (or (equal arch "x86_64") (equal arch "aarch64"))))
+       (print "[SKIP-SUITE] Metal helpers: requires x86-64 or AArch64 Linux") 0)
+      ((or (null ld) (null nm)) (print "[SKIP-SUITE] Metal helpers: ld or nm not found") 0)
+      (t
+       (sh/with-temp-dir "metal-as-helpers"
+         (lambda ((dir str))
+           (let ((checks (ffi-alloc-buf 8)))
+             (ffi-write-i64 checks 0 0)
+             (exercise! checks (build! checks dir (cat arch "-linux") ld nm))
+             (print (cat "[PASS] Metal helpers: " (str (ffi-read-i64 checks 0)) " checks; 7 exports; 0 undefined symbols"))
+             (ffi-free-buf checks 8)
+             0)))))))
