@@ -1,0 +1,234 @@
+
+;;; Driver appended verbatim to lib/db_mobile/profile_search_native.aln for Win64/Linux parity.
+;;; Exercises all 11 exports and EVERY comparison/branch in try-fast-search-into,
+;;; search-get-prep-cb, search-write-stage-cb, adm-exec-into-r1, and search-attach-ext.
+(import db_mobile.segment :as drv-sg)
+(import wire_help :as wh)
+
+(extern-c host-init "host_alien_lib_init" () -> i32)
+(extern-c host-detach "host_alien_lib_thread_detach" () -> i32)
+(extern-c host-shutdown "host_alien_lib_shutdown" () -> i32)
+
+;; Execute one ADMQ request via adm-step-r1 + adm-read-r1 and return raw ADMR bytes.
+(def- sr-call ((h i64) (raw str) (dst int) (cap i64)) -> str !ffi
+  (let* ((p (wh/buf-of-str raw 24))
+         (n (adm-step-r1 h p (len raw))))
+    (if (fx< n 0)
+      (error (cat "search_native adm-step-r1 failed: " (str n)))
+      (let ((rn (adm-read-r1 h dst cap)))
+        (if (not (fx= rn n))
+          (error (cat "search_native adm-read-r1 mismatch: " (str rn) " vs " (str n)))
+          (wh/admr-bytes-of dst rn))))))
+
+;; Call adm-exec-into-r1 on raw and return (n . raw-bytes-or-empty).
+(def- sr-exec-into ((h i64) (raw str) (dst int) (cap i64)) -> (pair i64 str) !ffi
+  (let* ((p (wh/buf-of-str raw 24))
+         (n (adm-exec-into-r1 h p (len raw) dst cap)))
+    (cons n (if (fx> n 0) (wh/admr-bytes-of dst n) ""))))
+
+;; Emit every check result for profile_search_native.aln (all 11 exports + every comparison).
+(def main () -> i64 (!io !ffi)
+  (let* ((hi (host-init))
+         (dst (ffi-alloc-buf 131072))
+         (stats-raw (wh/req-stats))
+         (stats-p (wh/buf-of-str stats-raw 24)))
+    (wh/emit-i "sn.host_init" hi)
+    (wh/emit-i "sn.profile_level" (adm-profile-level))
+    (let ((h (adm-open-r1)))
+      (wh/emit-i "sn.open_h" h)
+      ;; Verify profile field in uninit OP-STATS reply
+      (let ((r-st (sr-call h stats-raw dst 1024)))
+        (wh/emit-i "sn.stats_profile" (wh/admr-list-int r-st 1)))
+      ;; 1. try-fast-search-into entry guards: oob h/req-len/cap, req-len 19 vs 20, ADMQ-MAX+1, cap 19 vs 20, null ptrs
+      (let* ((s20-raw (wh/raw-short-op-search))
+             (s20p (wh/buf-of-str s20-raw 32))
+             (q-raw (wh/req-search "alp" 10 nil))
+             (qp (wh/buf-of-str q-raw 64)))
+        (wh/emit "sn.fast_guards"
+                 (cat (str (adm-exec-into-r1 (wh/oob-pos) qp (len q-raw) dst 1024)) ","
+                      (str (adm-exec-into-r1 h qp (wh/oob-pos) dst 1024)) ","
+                      (str (adm-exec-into-r1 h qp (len q-raw) dst (wh/oob-neg))) ","
+                      (str (adm-exec-into-r1 h s20p 19 dst 1024)) ","
+                      (str (adm-exec-into-r1 h s20p 20 dst 1024)) ","
+                      (str (adm-exec-into-r1 h qp 16777217 dst 1024)) ","
+                      (str (adm-exec-into-r1 h 0 (len q-raw) dst 1024)) ","
+                      (str (adm-exec-into-r1 h qp (len q-raw) 0 1024))))
+        ;; Drain pending response left by null dst above (adm-exec-into-r1 falls back and leaves response pending)
+        (let ((dr (adm-read-r1 h dst 1024)))
+          (wh/emit-i "sn.drain_null_dst" dr))
+        ;; UNINIT phase-readable-p false bailout on OP-SEARCH
+        (let* ((uninit-q (sr-exec-into h q-raw dst 1024))
+               ;; Bad magic and non-OP-SEARCH bailouts
+               (bm (sr-exec-into h (wh/raw-bad-magic) dst 1024))
+               (ns (sr-exec-into h stats-raw dst 1024)))
+          (wh/emit "sn.pre_open_bailouts"
+                   (cat (str (wh/admr-code (cdr uninit-q))) ","
+                        (str (wh/admr-code (cdr bm))) ","
+                        (str (wh/admr-code (cdr ns))))))
+        ;; Create DB (UNINIT -> READY)
+        (let* ((r-cr (sr-call h (wh/req-create-notes 0 (drv-sg/DUR-MODE-FULL) (drv-sg/DUR-CLASS-POWER) 1 "saltSN01" 41) dst 131072))
+               (man0 (wh/admr-list-bytes r-cr 2))
+               ;; 2. search-write-stage-cb WITH map-len(indexes) == 0 -> fast write stage path!
+               (wf-raw (wh/req-write (vec (wh/mv-note-insert 1 "alpine lake" 100) (wh/mv-note-insert 2 "alpha peak" 50))))
+               (wf-res (sr-exec-into h wf-raw dst 1024))
+               ;; search-write-stage-cb with wst != 0 (empty batch fails fast stage -> fallback returns BAD-REQUEST)
+               (wb-res (sr-exec-into h (wh/req-write (vec)) dst 1024))
+               ;; try-fast-search-into bailout when last-staged-lsn != 0
+               (q-staged (sr-exec-into h q-raw dst 1024))
+               ;; Persist + flush -> quiescent; last-published-ops non-null -> bailout
+               (r-p1 (sr-call h (wh/req-persisted 1) dst 65536))
+               (r-fl1 (sr-call h (wh/req-flushed 1) dst 65536))
+               (q-pub (sr-exec-into h q-raw dst 1024))
+               ;; Register search index (map-len(indexes) becomes 1)
+               (r-reg (sr-call h (wh/req-register-search 2.0 t 2 t) dst 65536))
+               ;; First OP-SEARCH: indexes & caches mutate -> fallback
+               (q1 (sr-exec-into h q-raw dst 1024))
+               ;; Second identical OP-SEARCH: cap = 19 (refused by fx< cap 20) vs cap = 20 (passes fx< cap 20, refused by fx< cap rlen) vs cap = rlen - 1
+               (q1-len (car q1))
+               (c19 (adm-exec-into-r1 h qp (len q-raw) dst 19))
+               (c19-rd (adm-read-r1 h dst 1024))
+               (c20 (adm-exec-into-r1 h qp (len q-raw) dst 20))
+               (c20-rd (adm-read-r1 h dst 1024))
+               (cshort (adm-exec-into-r1 h qp (len q-raw) dst (fx- q1-len 1)))
+               (cshort-rd (adm-read-r1 h dst 1024))
+               ;; Third identical OP-SEARCH: cap == q1-len -> cached query (cache=1)
+               (q2 (sr-exec-into h q-raw dst q1-len))
+               ;; matches-only=t returns original st unchanged -> try-fast-search-into genuine HIT!
+               (qm-raw (wh/req-search "alp" 10 t))
+               (qmp (wh/buf-of-str qm-raw 64))
+               (qm1 (sr-exec-into h qm-raw dst 1024))
+               (qm-len (car qm1))
+               (qm-c20 (adm-exec-into-r1 h qmp (len qm-raw) dst 20))
+               (qm-c20-rd (adm-read-r1 h dst 1024))
+               (qm-short (adm-exec-into-r1 h qmp (len qm-raw) dst (fx- qm-len 1)))
+               (qm-short-rd (adm-read-r1 h dst 1024))
+               (qm2 (sr-exec-into h qm-raw dst qm-len))
+               ;; Confirm handle stayed IDLE (no pending response) after fast hit
+               (idle-after-hit (adm-read-r1 h dst 1024))
+               ;; 3. search-write-stage-cb WITH map-len(indexes) == 1 -> MUST fall back so index updates!
+               (w3-res (sr-exec-into h (wh/req-write-op (wh/mv-note-insert 3 "alpine ridge" 75)) dst 1024))
+               (r-p2 (sr-call h (wh/req-persisted 2) dst 65536))
+               (r-fl2 (sr-call h (wh/req-flushed 2) dst 65536))
+               ;; Search again: MUST find 3 rows (row 3 included!)
+               (q3 (sr-exec-into h q-raw dst 4096))
+               ;; Delete row 2 + persist + flush -> last-dropped-pks non-null -> bailout
+               (r-d2 (sr-call h (wh/req-write-op (wh/mv-note-delete 2)) dst 65536))
+               (r-p3 (sr-call h (wh/req-persisted 3) dst 65536))
+               (r-fl3 (sr-call h (wh/req-flushed 3) dst 65536))
+               (q4 (sr-exec-into h q-raw dst 4096))
+               ;; Start checkpoint (ckpt-active = true) -> try-fast-search-into bailout
+               (r-ck (sr-call h (wh/req-checkpoint 1) dst 131072))
+               (q-ck (sr-exec-into h q-raw dst 4096))
+               (r-wr (sr-call h (wh/req-written) dst 65536))
+               (r-mp (sr-call h (wh/req-publish 2) dst 65536))
+               ;; Direct point get (cold then warm -> search-get-prep-cb nc!=nil and nc=nil) & range
+               (g1 (adm-get-r1 h 1 1 dst 1024))
+               (g1-hex (wh/hex-of-bytes (wh/admr-bytes-of dst g1)))
+               (g1w (adm-get-r1 h 1 1 dst 1024))
+               (g2-miss (adm-get-r1 h 1 2 dst 1024))
+               (rng (adm-range-r1 h 1 0 10 5 dst 1024))
+               (rng-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng))))
+          (wh/emit "sn.write_idx0" (cat (str (wh/admr-code r-cr)) "," (str (car wf-res)) "," (wh/admr-info (cdr wf-res)) ","
+                                        (str (wh/admr-code (cdr wb-res)))))
+          (wh/emit "sn.fast_search_flow"
+                   (cat (str (wh/admr-code (cdr q-staged))) "," (str (wh/admr-code r-p1)) ","
+                        (str (wh/admr-code r-fl1)) "," (str (wh/admr-code (cdr q-pub))) ","
+                        (str (wh/admr-code r-reg)) ","
+                        (str (wh/admr-sublen (cdr q1) 2)) "," (if (wh/admr-list-bool (cdr q1) 3) "1" "0") ","
+                        (str c19) "," (str c19-rd) "," (str cshort) "," (str cshort-rd) ","
+                        (str (car q2)) "," (if (wh/admr-list-bool (cdr q2) 3) "1" "0") ","
+                        (str qm-len) "," (str qm-short) "," (str qm-short-rd) "," (str (car qm2)) ","
+                        (str idle-after-hit)))
+          (wh/emit "sn.fast_cap20" (cat (str c20) "," (str c20-rd) "," (str qm-c20) "," (str qm-c20-rd)))
+          (wh/emit "sn.write_idx1"
+                   (cat (str (wh/admr-code (cdr w3-res))) "," (str (wh/admr-code r-p2)) ","
+                        (str (wh/admr-code r-fl2)) "," (str (wh/admr-sublen (cdr q3) 2)) ","
+                        (str (wh/admr-code r-d2)) "," (str (wh/admr-code r-p3)) ","
+                        (str (wh/admr-code r-fl3)) "," (str (wh/admr-sublen (cdr q4) 2)) ","
+                        (str (wh/admr-code r-ck)) "," (str (wh/admr-sublen (cdr q-ck) 2)) ","
+                        (str (wh/admr-code r-wr)) "," (str (wh/admr-code r-mp))))
+          (wh/emit "sn.get_range"
+                   (cat (str g1) "," g1-hex "," (str g1w) "," (str g2-miss) "," (str rng) "," rng-hex))
+          ;; Add rows 10, 20, 30, 40 so range lo, hi, and lim each exclude at least one real row; also check short-buffer capacity 4.
+          (let* ((r-w4 (sr-call h (wh/req-write (vec (wh/mv-note-insert 10 "maple" 11)
+                                                     (wh/mv-note-insert 20 "birch" 22)
+                                                     (wh/mv-note-insert 30 "cedar" 33)
+                                                     (wh/mv-note-insert 40 "oak" 44))) dst 65536))
+                 (r-p4 (sr-call h (wh/req-persisted 4) dst 65536))
+                 (r-fl4 (sr-call h (wh/req-flushed 4) dst 65536))
+                 (g1-sh (adm-get-r1 h 1 1 dst 4))
+                 (g1-ok (adm-get-r1 h 1 1 dst 1024))
+                 (rng-sh (adm-range-r1 h 1 10 40 10 dst 4))
+                 (rng-ok (adm-range-r1 h 1 10 40 10 dst 1024))
+                 (rng-lo (adm-range-r1 h 1 20 40 10 dst 1024))
+                 (rng-lo-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng-lo)))
+                 (rng-hi (adm-range-r1 h 1 10 30 10 dst 1024))
+                 (rng-hi-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng-hi)))
+                 (rng-lim (adm-range-r1 h 1 10 40 2 dst 1024))
+                 (rng-lim-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng-lim))))
+            (wh/emit "sn.short_cap"
+                     (cat (str (wh/admr-code r-w4)) "," (str (wh/admr-code r-p4)) "," (str (wh/admr-code r-fl4)) ","
+                          (str g1-sh) "," (str g1-ok) "," (str rng-sh) "," (str rng-ok)))
+            (wh/emit "sn.range_bounds"
+                     (cat (str rng-lo) "," rng-lo-hex "," (str rng-hi) "," rng-hi-hex "," (str rng-lim) "," rng-lim-hex)))
+          ;; Pending handle guard for try-fast-search-into
+          (let* ((st-n (adm-step-r1 h stats-p (len stats-raw)))
+                 (q-pend (adm-exec-into-r1 h qp (len q-raw) dst 1024))
+                 (dr2 (adm-read-r1 h dst 1024)))
+            (wh/emit "sn.pending_guard" (cat (str st-n) "," (str q-pend) "," (str dr2))))
+          ;; Open-select fast path (already open -> nil fallback; fresh handle slot 0 and slot 1)
+          (let* ((os0-raw (wh/req-open-select man0 ""))
+                 (os0p (wh/buf-of-str os0-raw 65600))
+                 (os0-open (adm-exec-into-r1 h os0p (len os0-raw) dst 4096))
+                 (os0-open-raw (wh/admr-bytes-of dst os0-open))
+                 (h0 (adm-open-r1))
+                 (h0n (adm-exec-into-r1 h0 os0p (len os0-raw) dst 4096))
+                 (h0raw (wh/admr-bytes-of dst h0n))
+                 (os1-raw (wh/req-open-select "" man0))
+                 (os1p (wh/buf-of-str os1-raw 65600))
+                 (h1 (adm-open-r1))
+                 (h1n (adm-exec-into-r1 h1 os1p (len os1-raw) dst 4096))
+                 (h1raw (wh/admr-bytes-of dst h1n))
+                 (nm (wh/buf-of-str "genesis.adms" 32)))
+            (wh/emit "sn.os_paths"
+                     (cat (str (wh/admr-code os0-open-raw)) ","
+                          (str (wh/admr-code h0raw)) "," (str (wh/admr-sublen h0raw 0)) ","
+                          (str (wh/admr-sublen h0raw 4)) "," (str (wh/admr-sublen h0raw 5)) ","
+                          (str (wh/admr-code h1raw)) "," (str (wh/admr-sublen h1raw 0))))
+            ;; Check both checkpoint?=nil (load-ext) and checkpoint?=t (ckpt-attach-ext)
+            (wh/emit "sn.ext_preflight"
+                     (cat (str (adm-load-ext-r1 h0 nm 0 1 dst 1024)) ","
+                          (str (adm-load-ext-r1 h0 nm 12 0 dst 1024)) ","
+                          (str (adm-load-ext-r1 h0 nm 12 1 dst -1)) ","
+                          (str (adm-ckpt-attach-ext-r1 h0 nm 257 1 dst 1024)) ","
+                          (str (adm-ckpt-attach-ext-r1 h0 nm 12 -1 dst 1024)) ","
+                          (str (adm-ckpt-attach-ext-r1 99999 nm 12 1 dst 1024))))
+            (wh/emit "sn.close_extra" (cat (str (adm-close-r1 h0)) "," (str (adm-close-r1 h1)))))
+          ;; Poison handle guard for try-fast-search-into
+          (let* ((pf-raw (sr-call h (wh/req-persist-failed) dst 65536))
+                 (q-pois (adm-exec-into-r1 h qp (len q-raw) dst 1024))
+                 (cl1 (adm-close-r1 h))
+                 (cl2 (adm-close-r1 h)))
+            (wh/emit "sn.poison_close"
+                     (cat (str (wh/admr-code pf-raw)) "," (str q-pois) "," (str cl1) "," (str cl2))))))
+      ;; Serve loop test via pure-Alien synchronous mock host (buffer >= 256 bytes for READ command).
+      (wh/emit-i "sn.serve_null_ctx" (adm-serve-loop 0))
+      (let* ((ctx (ffi-alloc-buf 1024))
+             (sreq (wh/buf-of-str (wh/raw-admq-stats) 256)))
+        (ffi-write-i64 ctx 0 0)
+        (ffi-write-i64 ctx 8 6)
+        (ffi-write-i64 ctx 16 sreq)
+        (ffi-write-i64 ctx 24 0)
+        (wh/put-cmd ctx 0 1 0 0)
+        (wh/put-cmd ctx 1 2 1 21)
+        (wh/put-cmd ctx 2 2 1 21)
+        (wh/put-cmd ctx 3 3 1 4)
+        (wh/put-cmd ctx 4 3 1 256)
+        (wh/put-cmd ctx 5 4 1 0)
+        (let ((sl (adm-serve-loop ctx)))
+          (wh/emit "sn.serve_replies" (cat (str sl) "|" (wh/read-replies ctx)))
+          (wh/emit "sn.serve_read_admr" (wh/admr-info (wh/admr-bytes-of sreq 63))))))
+    (host-detach)
+    (wh/emit-i "sn.host_shutdown" (host-shutdown))
+    (print "complete")
+    0))
