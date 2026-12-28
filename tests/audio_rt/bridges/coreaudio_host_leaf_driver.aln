@@ -1,0 +1,160 @@
+;;; Differential driver for the CoreAudio host leaves. The reference decisions restate the
+;;; C predicates that the leaves replaced, over the same numbered cases.
+
+(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
+(extern-c pcm-format "adsp_s_cah_pcm_format" ((dst c-ptr) (n i64) (rate i64) (channels i64)) -> i64)
+(extern-c format-ok "adsp_s_cah_format_ok" ((channels i64) (bits i64) (flags i64) (speakers i64)) -> i64)
+(extern-c readback "adsp_s_cah_readback"
+  ((client f64) (device f64) (status i64) (rate i64) (frames i64) (limit i64) (out-rate c-ptr) (out-frames c-ptr)) -> i64)
+(extern-c create-ok "adsp_s_cah_create_ok" ((host c-ptr) (context c-ptr) (out c-ptr)) -> i64)
+(extern-c init-ok "adsp_s_cah_init_ok" ((ops c-ptr) (out c-ptr)) -> i64)
+(extern-c live-mode "adsp_s_cah_live" ((manual i64)) -> i64)
+(extern-c stop-action "adsp_s_cah_stop_action" ((unit c-ptr) (live c-ptr)) -> i64)
+(extern-c cleanup-error "adsp_s_cah_cleanup_error" ((status i64) (error i64)) -> i64)
+
+;; AudioStreamBasicDescription is 40 bytes. The 8 bytes after it must stay poisoned.
+(defmacro format-bytes () 40)
+(defmacro guarded-bytes () 48)
+
+;; Name the section and the global case number of the first disagreement.
+(def- agree ((ok bool) (section str) (n i64)) -> bool !io
+  (if ok t (progn (print (cat "MISMATCH " section " case " (str n))) nil)))
+
+;; A destination one byte short of the struct must be refused and left untouched.
+(def- short-format? ((dst int) (ref int)) -> bool !ffi
+  (ffi-memset dst 165 (guarded-bytes))
+  (ffi-memset ref 165 (guarded-bytes))
+  (and (= (pcm-format dst (- (format-bytes) 1) 48000 2) -1)
+       (= (compare dst ref (guarded-bytes)) 0)))
+
+;; Read every field at its SDK offset: packed, non-interleaved float32 PCM, one frame per packet.
+(def- requested? ((dst int) (ref int) (rate i64) (channels i64)) -> bool !ffi
+  (ffi-memset dst 165 (guarded-bytes))
+  (and (= (pcm-format dst (format-bytes) rate channels) 0)
+       (f64= (ffi-read-f64 dst 0) (f64 rate))
+       (= (ffi-read-u32 dst 8) 1819304813)
+       (= (ffi-read-u32 dst 12) (+ 1 8 32))
+       (= (ffi-read-u32 dst 16) 4)
+       (= (ffi-read-u32 dst 20) 1)
+       (= (ffi-read-u32 dst 24) 4)
+       (= (ffi-read-u32 dst 28) channels)
+       (= (ffi-read-u32 dst 32) 32)
+       (= (ffi-read-u32 dst 36) 0)
+       (= (compare (+ dst (format-bytes)) (+ ref (format-bytes)) 8) 0)))
+
+;; Cases 2 to 65 pair eight sample rates with eight channel counts, up to the u32 maximum.
+(def- requests ((dst int) (ref int) (values (vec i64)) (i i64)) -> bool (!ffi !io)
+  (cond ((= i 64) t)
+        ((agree (requested? dst ref (at values (fx/ i 8)) (at values (mod i 8))) "requested format" (+ i 2))
+         (requests dst ref values (+ i 1)))
+        (t nil)))
+
+;; Test the packed (1) and non-interleaved (32) bits one at a time, unlike the leaf's mask.
+(def- effective? ((channels i64) (want i64) (bits i64) (low i64)) -> bool !ffi
+  (let ((flags (if (= (fxand low 2) 0) low (+ low 2147483648))))
+    (= (format-ok channels bits flags want)
+       (if (or (not (= channels want)) (not (= bits 32)) (= (fxand flags 1) 0) (= (fxand flags 32) 0)) 0 1))))
+
+;; Cases 66 to 5185 cross channels, wanted channels, widths 30 to 34 and all six low flag bits.
+(def- effectives ((i i64)) -> bool (!ffi !io)
+  (cond ((= i 5120) t)
+        ((agree (effective? (fx/ i 1280) (mod (fx/ i 320) 4) (+ 30 (mod (fx/ i 64) 5)) (mod i 64))
+                "effective format" (+ i 66))
+         (effectives (+ i 1)))
+        (t nil)))
+
+;; Signed zero, the least subnormal, rounding ties, the u32 ceiling, infinities and NaN.
+(def- rate-values () -> (vec f64)
+  (vec (f64 "-inf") -1.0 -0.0 0.0 (bits->f64 1) 0.499 0.5 0.501
+       47999.499 47999.5 48000.0 48000.499 48000.5 96000.0
+       4294967294.5 4294967295.0 4294967295.000001 (f64 "inf") (f64 "nan")))
+
+;; Only finite rates cancel to zero. The old shell also bounded them to (0, UINT32_MAX].
+(def- valid-rate? ((rate f64)) -> bool
+  (and (f64= (f64- rate rate) 0.0) (f64> rate 0.0) (not (f64> rate 4294967295.0))))
+
+;; Valid readbacks publish both values even on -12, and invalid ones leave the outputs alone.
+;; Shape 1 drops the rate output, 2 drops frames, 3 drops both and 4 aliases them.
+(def- readback? ((out int) (client f64) (device f64) (status i64) (requested i64)
+                 (frames i64) (limit i64) (shape i64)) -> bool !ffi
+  (let* ((rate (if (and (= status 0) (f64> device 0.0)) device client))
+         (valid (valid-rate? rate))
+         (rounded (if valid (f64->int (f64+ rate 0.5)) 0))
+         (rate-out (if (= (fxand shape 1) 0) out 0))
+         (frames-out (cond ((not (= (fxand shape 2) 0)) 0) ((= shape 4) out) (t (+ out 4)))))
+    (ffi-write-i32 out 0 123)
+    (ffi-write-i32 out 4 456)
+    (and (= (readback client device status requested frames limit rate-out frames-out)
+            (cond ((not valid) -10) ((or (not (= rounded requested)) (> frames limit)) -12) (t 0)))
+         (= (ffi-read-u32 out 0)
+            (cond ((not valid) 123) ((= shape 4) frames) ((= rate-out 0) 123) (t rounded)))
+         (= (ffi-read-u32 out 4)
+            (if (and valid (not (= frames-out 0)) (not (= shape 4))) frames 456)))))
+
+;; Cases 5186 to 14210 cross 19 client rates, 19 device rates, 5 requests and 5 output shapes.
+(def- readbacks ((out int) (rates (vec f64)) (i i64)) -> bool (!ffi !io)
+  (if (= i 9025)
+    t
+    (let* ((c (fx/ i 475)) (d (mod (fx/ i 25) 19)) (k (mod (fx/ i 5) 5))
+           (status (if (= (mod (+ c d k) 2) 0) -1 0))
+           (requested (at (vec 0 1 48000 96000 4294967295) k))
+           (frames (at (vec 0 255 256 257 4294967295) k))
+           (limit (at (vec 0 256 256 256 4294967294) k)))
+      (if (agree (readback? out (at rates c) (at rates d) status requested frames limit (mod i 5))
+                 "readback" (+ i 5186))
+        (readbacks out rates (+ i 1))
+        nil))))
+
+;; Creation needs all three pointers. Initialization needs only the ops table and its output.
+(def- admission? ((host int) (context int) (out int)) -> bool !ffi
+  (and (= (create-ok host context out) (if (or (= host 0) (= context 0) (= out 0)) 0 1))
+       (= (init-ok host out) (if (or (= host 0) (= out 0)) 0 1))))
+
+;; Only mode 0 is live, and a unit without host state still stops as a live unit.
+(def- lifecycle? ((p int) (host int) (unit int) (mode i64)) -> bool !ffi
+  (let ((live (if (= mode 0) 1 0)))
+    (ffi-write-i64 p 0 live)
+    (and (= (live-mode mode) live)
+         (= (stop-action unit (if (= host 0) 0 p))
+            (cond ((= unit 0) 0) ((or (= host 0) (= mode 0)) 2) (t 1))))))
+
+;; Cases 14211 to 14258 follow each pointer mask with modes 0, 1, -1, INT_MAX and INT_MIN.
+(def- lifecycles ((p int) (i i64)) -> bool (!ffi !io)
+  (if (= i 48)
+    t
+    (let* ((mask (fx/ i 6)) (step (mod i 6))
+           (host (if (= (fxand mask 1) 0) 0 p))
+           (context (if (= (fxand mask 2) 0) 0 p))
+           (out (if (= (fxand mask 4) 0) 0 p)))
+      (if (if (= step 0)
+            (agree (admission? host context out) "argument admission" (+ i 14211))
+            (agree (lifecycle? p host out (at (vec 0 1 -1 2147483647 -2147483648) (- step 1)))
+                   "lifecycle action" (+ i 14211)))
+        (lifecycles p (+ i 1))
+        nil))))
+
+;; Cases 14259 to 14285 pair errors -12 to -4 with negative, zero and positive disposal status.
+(def- cleanups ((i i64)) -> bool (!ffi !io)
+  (if (= i 27)
+    t
+    (let ((error (- (fx/ i 3) 12)) (status (- (mod i 3) 1)))
+      (if (agree (= (cleanup-error status error) (if (= status 0) error -100)) "cleanup precedence" (+ i 14259))
+        (cleanups (+ i 1))
+        nil))))
+
+;; Exit 42 marks a semantic mismatch, so a crash or a runtime error can't pass for a kill.
+(def main () -> i64 (!ffi !io)
+  (let ((p (alloc 1 128)))
+    (if (= p 0)
+      (progn (print "coreaudio host leaf allocation failed") 1)
+      (let* ((ref (+ p 64))
+             (ok (and (agree (short-format? p ref) "short format destination" 1)
+                      (requests p ref (vec 0 1 2 31 32 44100 48000 4294967295) 0)
+                      (effectives 0)
+                      (readbacks p (rate-values) 0)
+                      (lifecycles p 0)
+                      (cleanups 0))))
+        (release p)
+        (if ok (progn (print "14285 parity cases") 0) 42)))))
