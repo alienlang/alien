@@ -6,7 +6,8 @@
 ;;; streaming sorted-run leaf builder (append runs streamed into leaf tails, append splits) in WAL-logged and no-WAL
 ;;; bulk mode (pager-nowal: a crash recovers the last checkpoint, and a crash inside a checkpoint, injected with strace,
 ;;; replays its WAL group whole), with pager_mmap reopen checksum parity, db.pager_schema inline rows at the 63 / 64
-;;; / 65 byte inline-overflow boundary and the type-checked fresh-batch fast path.
+;;; / 65 byte inline-overflow boundary, the type-checked fresh-batch fast path, and index queries whose candidates share a
+;;; prefix (stored values compared in every layout, damaged and forged records left out).
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/storage/w13_pager_ceilings_test.aln --run main
 
 (import db.pager :as pg)
@@ -592,7 +593,191 @@
     (chk "wb-stage-scan-bigint-reject" (and (fx>= fd1 0) (null r1) (fx>= fd2 0) (null r2)))))
 
 ;; ---------------------------------------------------------------------------
-;; 7. Driver
+;; 7. pager_schema queries that must read the row: many values share one index prefix, so the candidates are told apart by
+;;    their stored values (the byte prefilter, the kept heap page, the copied candidates of an inline table)
+;; ---------------------------------------------------------------------------
+
+;; Both indexed columns follow variable-width jsonb and fixed-width f64 and i64 values.
+(def- qcols () -> (list ps/PCol)
+  (list (ps/make-pcol "doc" 'jsonb) (ps/make-pcol "r" 'f64) (ps/make-pcol "u" 'i64)
+        (ps/make-pcol "s" 'str) (ps/make-pcol "v" 'i64)))
+
+;; Text of pk's row at generation g: 23 values that share their first 4 bytes (another prefix at every 5th generation, so
+;; an overwrite can move the index key), 5,000 bytes for every 97th pk.
+(def- qtext ((pk i64) (g i64)) -> str
+  (let ((t0 (cat (if (fx= (fxmod (fx+ pk g) 5) 0) "qref" "pref") (str (fxmod (fx+ (fx* pk 7) g) 23)))))
+    (if (fx= (fxmod pk 97) 5) (cat t0 (bytes-from-tvec (u8-vec-make 5000 46) 0 5000)) t0)))
+
+;; All three values share the first integer bucket and need a row read.
+(def- qnegatives () -> (vec i64) (vec -33554433 -100000000 -1000000000000))
+
+;; Use integers in both inexact prefix buckets as well as small ones in exact buckets.
+(def- qint ((pk i64) (g i64)) -> i64
+  (let* ((n (fx+ pk g)) (k (fxmod (fx+ (fx* pk 5) g) 31)))
+    (cond
+      ((fx= (fxmod n 4) 0) k)
+      ((fx= (fxmod n 4) 1) (at (qnegatives) (fxmod (fx/ n 4) 3)))
+      (t (fx+ 1700000000000 k)))))
+
+;; Shared query fixture; pager_schema stores the jsonb column as opaque bytes.
+(def- qvals ((g i64) (s dbt/DbVal) (v i64)) -> (vec dbt/DbVal)
+  (vec (dbt/DbBytes (str g)) (dbt/DbReal 1.25) (dbt/DbInt g) s (dbt/DbInt v)))
+
+;; Row of pk at generation g; s is null for every 13th pk.
+(def- qrow ((pk i64) (g i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (qvals g (if (fx= (fxmod pk 13) 0) (dbt/DbNull) (dbt/DbText (qtext pk g))) (qint pk g))))
+
+;; Pk j of batch b (mode 0 ascending from b * m, mode 1 random with repeats) over np pks.
+(def- qpk ((mode i64) (b i64) (j i64) (m i64) (np i64)) -> i64
+  (if (fx= mode 0) (fxmod (fx+ (fx* b m) j) np) (rnd (fx+ (fx* b 7919) j) np)))
+
+;; The m rows of batch b from row j on, stored in out.
+(def- qbatch ((mode i64) (b i64) (j i64) (m i64) (np i64) (out (!vec dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx>= j m) out (qbatch mode b (fx+ j 1) m np (put out j (qrow (qpk mode b j m np) (fx+ b j))))))
+
+;; Generation model after batch b: gens[pk] of every row written.
+(def- qmodel ((mode i64) (b i64) (j i64) (m i64) (np i64) (gens !i64-vec)) -> !i64-vec
+  (if (fx>= j m) gens (qmodel mode b (fx+ j 1) m np (i64-vec-set gens (qpk mode b j m np) (fx+ b j)))))
+
+;; (count * 2^40 + pk sum) of the model rows whose column c lies in [lo, hi].
+(def- qwant ((gens i64-vec) (c i64) (lo dbt/DbVal) (hi dbt/DbVal) (pk i64) (acc i64)) -> i64
+  (if (fx>= pk (i64-vec-len gens))
+    acc
+    (let* ((g (i64-vec-ref gens pk)) (v (if (fx< g 0) (dbt/DbNull) (at (dbt/dbrow-vals (qrow pk g)) c)))
+           (in (match v (dbt/DbNull nil) (_ (and (fx>= (dbt/dbval-compare v lo) 0) (fx<= (dbt/dbval-compare v hi) 0))))))
+      (qwant gens c lo hi (fx+ pk 1) (if in (fx+ acc (fx+ 1099511627776 pk)) acc)))))
+
+;; Sum of the first n result pks, left in the loc register.
+(def- qsum ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec
+  (if (fx>= i n)
+    (i64-vec-set st (ps/pschema-ix-loc) acc)
+    (let ((k (i64-vec-ref st (pg/pager-ix-scan-key i)))) (qsum st (fx+ i 1) n (fx+ acc k)))))
+
+;; qwant's signature of the paged query on column c (limit lim per call), left in the count register; -1 on an error.
+(def- qgot ((st !i64-vec) (c i64) (lo dbt/DbVal) (hi dbt/DbVal) (lim i64) (from i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (let* (((s1 !i64-vec) (ps/pschema-idx-range st c lo hi lim from)) (n (i64-vec-ref s1 (ps/pschema-ix-count)))
+         (nx (i64-vec-ref s1 (ps/pschema-ix-next))) (e (i64-vec-ref s1 (ps/pschema-ix-err)))
+         ((s2 !i64-vec) (qsum s1 0 n 0)) (a (fx+ acc (fx+ (fx* n 1099511627776) (i64-vec-ref s2 (ps/pschema-ix-loc))))))
+    (cond
+      ((not (fx= e 0)) (i64-vec-set s2 (ps/pschema-ix-count) -1))
+      ((fx< nx 0) (i64-vec-set s2 (ps/pschema-ix-count) a))
+      (t (qgot s2 c lo hi lim nx a)))))
+
+;; The first n (pk, loc) result pairs consed onto acc.
+(def- qpairs ((st &i64-vec) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx< i 0)
+    acc
+    (qpairs st (fx- i 1) (cons (cons (i64-vec-ref st (pg/pager-ix-scan-key i)) (i64-vec-ref st (pg/pager-ix-scan-val i))) acc))))
+
+;; Pairs whose loc is not the one pschema-get returns for the pk, counted into the count register.
+(def- qlocs ((st !i64-vec) (ps (list (pair i64 i64))) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (null ps)
+    (i64-vec-set st (ps/pschema-ix-count) bad)
+    (let* (((s1 !i64-vec) (ps/pschema-get st (car (car ps))))
+           (ok (fx= (i64-vec-ref s1 (ps/pschema-ix-loc)) (cdr (car ps)))))
+      (qlocs s1 (cdr ps) (if ok bad (fx+ bad 1))))))
+
+;; Count equality and range queries that differ from the model or return a loc that is not the row's.
+(def- qcheck ((st !i64-vec) (gens i64-vec) (q i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= q (fx+ 96 (len (qnegatives))))
+    (i64-vec-set st (ps/pschema-ix-count) bad)
+    (let* ((neg (fx>= q 96)) (text (and (not neg) (fx= (fxmod q 2) 0))) (c (if text 3 4)) (k (fxmod q 24))
+           (w (if (or neg (fx< (fxmod q 48) 24)) 0 6)) (far (fx< q 48)) (p (if far "pref" "qref")) (b (if far 1700000000000 0))
+           (lo (cond (neg (dbt/DbInt (at (qnegatives) (fx- q 96)))) (text (dbt/DbText (cat p (str k)))) (t (dbt/DbInt (fx+ b k)))))
+           (hi (cond ((fx= w 0) lo) (text (dbt/DbText (cat p (str k) "z"))) (t (dbt/DbInt (fx+ b (fx+ k w))))))
+           ((s1 !i64-vec) (qgot st c lo hi (if (fx= (fxmod q 5) 0) 7 512) -1 0)) (got (i64-vec-ref s1 (ps/pschema-ix-count)))
+           ((s2 !i64-vec) (ps/pschema-idx-range s1 c lo hi 40 -1)) (pairs (qpairs s2 (fx- (i64-vec-ref s2 (ps/pschema-ix-count)) 1) nil))
+           ((s3 !i64-vec) (qlocs s2 pairs 0))
+           (ok (and (fx= got (qwant gens c lo hi 0 0)) (fx= (i64-vec-ref s3 (ps/pschema-ix-count)) 0))))
+      (qcheck s3 gens (fx+ q 1) (if ok bad (fx+ bad 1))))))
+
+;; Open the shared-prefix table: layout 0 heap in the pool, 1 heap mapped, 2 inline in the pool, 3 inline mapped.
+(def- qopen ((d str) (layout i64)) -> !i64-vec (!fs !fs-ro !try)
+  (cond
+    ((fx= layout 0) (ps/pschema-open d (qcols) 64 0))
+    ((fx= layout 1) (ps/pschema-open-mmap d (qcols) 64 0))
+    (t (ps/pschema-open-inline d (qcols) 64 0 (fx= layout 3)))))
+
+;; Write batches b .. e - 1 of mode (300 rows each), committing each.
+(def- qload ((st !i64-vec) (mode i64) (b i64) (e i64) (np i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= b e)
+    st
+    (qload (ps/pschema-commit (ps/pschema-put-batch st (qbatch mode b 0 300 np (vec-make 300 (qrow 0 0))))) mode (fx+ b 1) e np)))
+
+;; qmodel over batches b .. e - 1.
+(def- qloaded ((gens !i64-vec) (mode i64) (b i64) (e i64) (np i64)) -> !i64-vec
+  (if (fx>= b e) gens (qloaded (qmodel mode b 0 300 np gens) mode (fx+ b 1) e np)))
+
+;; Single-row puts (generation 1000 + pk) of pks i, i + 11, .. and deletes of the pk after each.
+(def- qsingles ((st !i64-vec) (i i64) (np i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i np) st (qsingles (ps/pschema-del (ps/pschema-put st (qrow i (fx+ 1000 i))) (fxmod (fx+ i 1) np)) (fx+ i 11) np)))
+
+;; Model of qsingles.
+(def- qsingled ((gens !i64-vec) (i i64) (np i64)) -> !i64-vec
+  (if (fx>= i np) gens (qsingled (i64-vec-set (i64-vec-set gens i (fx+ 1000 i)) (fxmod (fx+ i 1) np) -1) (fx+ i 11) np)))
+
+;; Rows of pks pk .. that do not read back as the model has them, counted into the count register.
+(def- qrows ((st !i64-vec) (gens i64-vec) (pk i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= pk (i64-vec-len gens))
+    (i64-vec-set st (ps/pschema-ix-count) bad)
+    (let* (((s1 !i64-vec) (ps/pschema-get st pk)) (row (ps/pschema-cur-row s1 pk)) (g (i64-vec-ref gens pk)))
+      (qrows s1 gens (fx+ pk 1) (if (if (fx< g 0) (null row) (equal row (qrow pk g))) bad (fx+ bad 1))))))
+
+;; One layout: rows loaded in order, indexes built on s and v (v covering except in layout 0, whose batches therefore
+;; leave stale entries), queries checked, then batches of repeated pks and ascending batches over stored pks, single
+;; puts and deletes, queries and rows checked before and after a reopen.
+(def- shared-prefix-case ((dir str) (layout i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((np 1500) (d (cat dir "/q" (str layout)))
+         (g1 (qloaded (i64-vec-make np -1) 0 0 5 np)) (g2 (qsingled (qloaded (qloaded (qloaded (i64-vec-make np -1) 0 0 5 np) 1 5 9 np) 0 11 13 np) 3 np))
+         ((i0 !i64-vec) (ps/pschema-idx-create (qload (qopen d layout) 0 0 5 np) 3))
+         ((s0 !i64-vec) (if (fx= layout 0) (ps/pschema-idx-create i0 4) (ps/pschema-add-covering-index i0 4)))
+         ((s1 !i64-vec) (qcheck s0 g1 0 0)) (b1 (i64-vec-ref s1 (ps/pschema-ix-count)))
+         ((s2 !i64-vec) (qcheck (ps/pschema-commit (qsingles (qload (qload s1 1 5 9 np) 0 11 13 np) 3 np)) g2 0 0)) (b2 (i64-vec-ref s2 (ps/pschema-ix-count)))
+         ((s3 !i64-vec) (qrows s2 g2 0 0)) (b3 (i64-vec-ref s3 (ps/pschema-ix-count))) (rc1 (ps/pschema-close s3))
+         ((r1 !i64-vec) (qcheck (qopen d layout) g2 0 0)) (b4 (i64-vec-ref r1 (ps/pschema-ix-count))) (rc2 (ps/pschema-close r1)))
+    (chk (cat "shared-prefix-queries layout " (str layout) " (bad " (str (list b1 b2 b3 b4)) ")")
+         (and (fx= b1 0) (fx= b2 0) (fx= b3 0) (fx= b4 0) (fx= rc1 0) (fx= rc2 0)))))
+
+;; Overwrite byte o of the record at loc in heap file path with b, refreshing its CRC32C when fix.
+(def- rec-poke ((path str) (loc i64) (o i64) (b i64) (fix bool)) -> i64 (!fs !fs-ro)
+  (let* ((fd (fd-open path 2 0)) (n (fx+ (fxand loc 65535) 8)) (s (fd-pread fd n (fxshr loc 16)))
+         (p (cat (sub s 8 o) (bytes-byte b) (sub s (fx+ o 1) n))) (crc (if fix (crc32c-str 0 p 0 (len p)) (bytes-u32-at s 4)))
+         (rc (fd-pwrite fd (cat (sub s 0 4) (bytes-u32 crc) p) (fxshr loc 16))) (_c (fd-close fd)))
+    rc))
+
+;; Count of pks whose s equals "pref8" (left in the count register).
+(def- pref8 ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try) (ps/pschema-idx-lookup st 3 (dbt/DbText "pref8") 512 -1))
+
+;; Reject a short jsonb header, other forged locs, and records with bad CRC, tag or pk.
+(def- forged-candidates ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/forge")) (hp (cat d "/heap.dat")) (v (dbt/DbText "pref8"))
+         (rows (map8 (vec-make 12 (dbt/make-dbrow 0 (qvals 7 v 1))) 0))
+         ((s0 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch (ps/pschema-add-covering-index (ps/pschema-open d (qcols) 64 0) 3) rows)))
+         ((s1 !i64-vec) (pref8 s0)) (n0 (i64-vec-ref s1 (ps/pschema-ix-count)))
+         (l3 (i64-vec-ref s1 (pg/pager-ix-scan-val 2))) (l5 (i64-vec-ref s1 (pg/pager-ix-scan-val 4))) (l7 (i64-vec-ref s1 (pg/pager-ix-scan-val 6)))
+         (k (fx+ (fxshl 1 57) (fxshl (fxshr (bytes-u32-at (bytes-reverse4 "pref") 0) 6) 31)))
+         ;; A 14-byte payload ends one byte before the end of the first jsonb length word.
+         (short (fx+ (fxand l3 -65536) 14)) (short-k (fx+ k 25))
+         ((s2 !i64-vec) (ps/pschema-idx-lookup (pg/pager-put s1 short-k short) 3 v 512 short-k))
+         (ns (i64-vec-ref s2 (ps/pschema-ix-count))) (es (i64-vec-ref s2 (ps/pschema-ix-err)))
+         ;; The final i64 is nine bytes, including its tag.
+         (_a (rec-poke hp l3 (fx+ (fxand l3 65535) 7) 7 nil))
+         (_b (rec-poke hp l5 (fx- (fxand l5 65535) 1) 9 t)) (_c (rec-poke hp l7 8 99 t))
+         ((s3 !i64-vec) (pg/pager-put (pg/pager-put (pg/pager-put (pg/pager-put s2 (fx+ k 21) 0) (fx+ k 22) (fx- 0 l3)) (fx+ k 23) (fx+ l3 281474976710656)) (fx+ k 24) (fx+ l3 65536)))
+         ((s4 !i64-vec) (pref8 s3)) (n1 (i64-vec-ref s4 (ps/pschema-ix-count))) (e1 (i64-vec-ref s4 (ps/pschema-ix-err)))
+         ((s5 !i64-vec) (qsum s4 0 n1 0)) (sm (i64-vec-ref s5 (ps/pschema-ix-loc))) (_x (ps/pschema-crash-close s5)))
+    (and (chk "truncated-jsonb-candidate-ignored" (and (fx= n0 12) (fx= ns 0) (fx= es 0)))
+         (chk (cat "forged-candidates (" (str (list n1 sm e1)) ")") (and (fx= n1 9) (fx= sm 63) (fx= e1 0))))))
+
+;; The rows of forged-candidates: pks 1 .. 12.
+(def- map8 ((v (vec dbt/DbRow)) (i i64)) -> (vec dbt/DbRow)
+  (if (fx>= i 12) v (map8 (put v i (dbt/make-dbrow (fx+ i 1) (dbt/dbrow-vals (at v i)))) (fx+ i 1))))
+
+;; The first 4 bytes of s in reverse order (so a little-endian load of them is big-endian).
+(def- bytes-reverse4 ((s str)) -> str (cat (bytes-byte (byte s 3)) (bytes-byte (byte s 2)) (bytes-byte (byte s 1)) (bytes-byte (byte s 0))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Driver
 ;; ---------------------------------------------------------------------------
 
 ;; Run every case in a fresh scratch directory (removed afterwards) and report; --w13-child / --w13-sync-child / --w13-stage-eio run a strace child.
@@ -625,9 +810,11 @@
                       (e (and (nowal-crash dir) (nowal-group-crash dir)))
                       (f (and (schema-boundary dir) (schema-type-reject dir)))
                       (g (and (mins-short-reject dir) (wb-cap-bounds dir) (wb-stage-scan-eio dir)
-                              (wb-stage-scan-bigint-reject dir))))
-                 (and a b c d e f g))))
+                              (wb-stage-scan-bigint-reject dir)))
+                      (h (and (shared-prefix-case dir 0) (shared-prefix-case dir 1) (shared-prefix-case dir 2)
+                              (shared-prefix-case dir 3) (forged-candidates dir))))
+                 (and a b c d e f g h))))
          (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil)))
     (if ok
-      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail, stage-scan EIO), streaming builder WAL / no-WAL, mins bounds, mmap parity, inline boundary"))) 0)
+      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail, stage-scan EIO), streaming builder WAL / no-WAL, mins bounds, mmap parity, inline boundary, shared-prefix index queries"))) 0)
       (error "w13_pager_ceilings_test failed"))))
