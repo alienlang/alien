@@ -11,7 +11,7 @@
     CC-O CC-NO CC-B CC-AE CC-E CC-NE CC-BE CC-A CC-S CC-NS CC-P CC-NP CC-L CC-GE CC-LE CC-G
     CMP-EQ-OQ CMP-LT-OQ CMP-LE-OQ
     ;; Buffer operations
-    X64Buf buf-new buf-off buf-new-lbl buf-def-lbl buf-finish buf-emit-bytes
+    X64Buf buf-new buf-off buf-new-lbl buf-def-lbl buf-finish buf-emit-bytes buf-join
     ;; GPR instructions
     x-nop x-ret x-push x-pop x-cdq
     x-mov-rr x-mov-ri32 x-movabs x-mov-rm x-mov-mr x-mov-rsib x-mov-sibr
@@ -47,7 +47,7 @@
     RoPool ro-new ro-add ro-add-tables ro-bytes ro-align ro-syms
     f32-const-sym f64-const-sym ro-pack-ir-lit-consts
     ro-pack-x64-consts ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p
-    ro-pack-u32s ro-pack-f32s ro-pack-vals u64-halves)
+    ro-pack-u32s u64-halves)
 
   (import audio_rt.x64_obj_elf :as oe)
   (import audio_rt.obj_common :as oc)
@@ -75,66 +75,63 @@
   (def CMP-LT-OQ () -> i64 17)
   (def CMP-LE-OQ () -> i64 18)
 
-  ;; ---- Functional byte buffer with label/fixup & relocation tracking ----
+  ;; ---- Functional code buffer with label/fixup & relocation tracking ----
 
-  ;; Pending 32-bit PC-relative jump fixup (`disp_off` points to 4-byte rel32 field).
-  (struct Fixup (disp-off i64) (lbl i64))
+  ;; Label `lbl` bound to offset `off` (`def`), or a pending branch to it whose 4-byte rel32 field is at `off`.
+  (struct Mark (off i64) (lbl i64) (def bool))
 
-  ;; Functional code buffer for one x86-64 function (`rev-bytes` stores bytes in reverse order).
-  (struct X64Buf (rev-bytes (list i64)) (off i64) (rels (list oe/ObjReloc))
-    (lbls (map i64 i64)) (fixups (list Fixup)) (next-lbl i64))
+  ;; Label marks and relocations of one function, newest first.
+  (struct Marks (rels (list oe/ObjReloc)) (marks (list Mark)) (next-lbl i64))
+
+  ;; Functional code buffer for one x86-64 function. `chunks` is newest first; one chunk packs `n <= 7` bytes as
+  ;; `n | bytes << 3` with the first byte lowest, so a whole instruction costs one or two list cells.
+  (struct X64Buf (chunks (list i64)) (off i64) (marks Marks))
 
   ;; Empty `X64Buf`.
-  (def buf-new () -> X64Buf (make-X64Buf nil 0 nil (map) nil 0))
+  (def buf-new () -> X64Buf (make-X64Buf nil 0 (make-Marks nil nil 0)))
 
   ;; Current byte offset inside `b`.
   (def buf-off ((b X64Buf)) -> i64 (X64Buf-off b))
 
-  ;; Append one byte `v` (`0..255`) to `b`.
-  (def- b1 ((b X64Buf) (v i64)) -> X64Buf
-    (make-X64Buf (cons (fxand v 255) (X64Buf-rev-bytes b)) (fx+ (X64Buf-off b) 1)
-                 (X64Buf-rels b) (X64Buf-lbls b) (X64Buf-fixups b) (X64Buf-next-lbl b)))
+  ;; Number of bytes in chunk `c`.
+  (def- clen ((c i64)) -> i64 (fxand c 7))
+
+  ;; Append byte `v` to chunk `c` (at most 6 bytes long).
+  (def- c8 ((c i64) (v i64)) -> i64
+    (fx+ (fx+ c 1) (fxshl (fxand v 255) (fx+ 3 (fxshl (clen c) 3)))))
+
+  ;; Append 32-bit LE integer `v` to chunk `c` (at most 3 bytes long).
+  (def- c32 ((c i64) (v i64)) -> i64
+    (fx+ (fx+ c 4) (fxshl (fxand v 4294967295) (fx+ 3 (fxshl (clen c) 3)))))
+
+  ;; Append chunk `c` to `b`.
+  (def- put ((b X64Buf) (c i64)) -> X64Buf
+    (make-X64Buf (cons c (X64Buf-chunks b)) (fx+ (X64Buf-off b) (clen c)) (X64Buf-marks b)))
+
+  ;; Append chunks `c` and `d` to `b`, as one chunk when they fit in 7 bytes.
+  (def- put2 ((b X64Buf) (c i64) (d i64)) -> X64Buf
+    (let ((n (fx+ (clen c) (clen d))))
+      (if (fx<= n 7) (put b (fx+ (fx+ c (clen d)) (fxshl (fxshr d 3) (fx+ 3 (fxshl (clen c) 3)))))
+        (make-X64Buf (cons d (cons c (X64Buf-chunks b))) (fx+ (X64Buf-off b) n) (X64Buf-marks b)))))
 
   ;; Append a list of bytes in forward order.
   (def buf-emit-bytes ((b X64Buf) (bs (list i64))) -> X64Buf
-    (if (null bs) b (buf-emit-bytes (b1 b (car bs)) (cdr bs))))
-
-  ;; Append a 32-bit LE integer to `b`.
-  (def- b32 ((b X64Buf) (v i64)) -> X64Buf
-    (b1 (b1 (b1 (b1 b (fxand v 255)) (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
+    (if (null bs) b (buf-emit-bytes (put b (c8 0 (car bs))) (cdr bs))))
 
   ;; Allocate a fresh local label ID inside `b`.
-  (def buf-new-lbl ((b X64Buf)) -> (pair i64 X64Buf) (let ((id (X64Buf-next-lbl b)))
-      (cons id (X64Buf-with-next-lbl b (fx+ id 1)))))
+  (def buf-new-lbl ((b X64Buf)) -> (pair i64 X64Buf) (let* ((m (X64Buf-marks b)) (id (Marks-next-lbl m)))
+      (cons id (X64Buf-with-marks b (Marks-with-next-lbl m (fx+ id 1))))))
+
+  ;; Record mark `k` in `m`.
+  (def- add-mark ((m Marks) (k Mark)) -> Marks (Marks-with-marks m (cons k (Marks-marks m))))
 
   ;; Bind local label `id` to the current byte offset of `b`.
   (def buf-def-lbl ((b X64Buf) (id i64)) -> X64Buf
-    (X64Buf-with-lbls b (map-put (X64Buf-lbls b) id (X64Buf-off b))))
+    (X64Buf-with-marks b (add-mark (X64Buf-marks b) (make-Mark (X64Buf-off b) id t))))
 
   ;; Record a relocation in `b`.
-  (def- add-rel ((b X64Buf) (off i64) (sym str) (rtype i64) (addend i64)) -> X64Buf
-    (X64Buf-with-rels b (cons (oe/make-objreloc off sym rtype addend) (X64Buf-rels b))))
-
-  ;; Record a rel32 branch fixup in `b`.
-  (def- add-fix ((b X64Buf) (disp-off i64) (lbl i64)) -> X64Buf
-    (X64Buf-with-fixups b (cons (make-Fixup disp-off lbl) (X64Buf-fixups b))))
-
-  ;; Build `disp-off -> rel32` patch map from fixups and bound labels.
-  (def- build-patch-map ((fxs (list Fixup)) (lbls (map i64 i64)) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null fxs) acc (let* ((fx (car fxs)) (doff (Fixup-disp-off fx))
-             (tgt (map-get lbls (Fixup-lbl fx)))) (if (null tgt)
-          (error (cat "x64_enc: undefined branch label " (str (Fixup-lbl fx))))
-          (build-patch-map (cdr fxs) lbls (map-put acc doff (fx- tgt (fx+ doff 4))))))))
-
-  ;; Serialize forward byte list applying any rel32 patches at `pos`.
-  (def- finish-bytes! ((bs (list i64)) (pos i64) (pm (map i64 i64)) (sb !strbuf)) -> !strbuf
-    (if (null bs) sb (if-some (rel (map-get pm pos))
-        (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand rel 255)))
-               ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr rel 8) 255)))
-               ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr rel 16) 255)))
-               ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr rel 24) 255))))
-          (finish-bytes! (cdr (cdr (cdr (cdr bs)))) (fx+ pos 4) pm s4))
-        (finish-bytes! (cdr bs) (fx+ pos 1) pm (strbuf-push-byte! sb (car bs))))))
+  (def- add-rel ((b X64Buf) (off i64) (sym str) (rtype i64) (addend i64)) -> X64Buf (let ((m (X64Buf-marks b)))
+      (X64Buf-with-marks b (Marks-with-rels m (cons (oe/make-objreloc off sym rtype addend) (Marks-rels m))))))
 
   ;; Shift relocation offsets by `base-off`.
   (def- shift-rels ((rs (list oe/ObjReloc)) (base-off i64) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
@@ -143,174 +140,205 @@
                                             (oe/objreloc-sym r) (oe/objreloc-rtype r) (oe/objreloc-addend r))
                           acc)))))
 
+  ;; Prepend `ms` to `tail` in reverse, moving labels up by `k` and offsets by `d`.
+  (def- join-marks ((ms (list Mark)) (k i64) (d i64) (tail (list Mark))) -> (list Mark)
+    (if (null ms) tail (let ((m (car ms)))
+        (join-marks (cdr ms) k d (cons (make-Mark (fx+ d (Mark-off m)) (fx+ k (Mark-lbl m)) (Mark-def m)) tail)))))
+
+  ;; Append self-contained buffer `c` (its labels start at 0 and never leave it) to `b`, renumbering its labels.
+  (def buf-join ((b X64Buf) (c X64Buf)) -> X64Buf
+    (let* ((d (X64Buf-off b)) (m (X64Buf-marks b)) (n (X64Buf-marks c)) (k (Marks-next-lbl m)))
+      (make-X64Buf (append (X64Buf-chunks c) (X64Buf-chunks b)) (fx+ d (X64Buf-off c))
+        (make-Marks (append (shift-rels (Marks-rels n) d nil) (Marks-rels m))
+                    (join-marks (reverse (Marks-marks n)) k d (Marks-marks m))
+                    (fx+ k (Marks-next-lbl n))))))
+
+  ;; Index the bound labels of `ms` by ID; the newest binding of a label wins.
+  (def- index-lbls ((ms (list Mark)) (acc (!map i64 i64))) -> (map i64 i64)
+    (if (null ms) acc (let ((m (car ms)))
+        (index-lbls (cdr ms) (if (or (not (Mark-def m)) (map-has acc (Mark-lbl m))) acc (map-put acc (Mark-lbl m) (Mark-off m)))))))
+
+  ;; Resolve the branches of newest-first `ms` to ascending `(disp-off . rel32)` patches.
+  (def- resolve-marks ((ms (list Mark)) (lbls (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ms) acc (let* ((m (car ms)) (doff (Mark-off m)) (tgt (map-get lbls (Mark-lbl m)))) (cond
+          ((Mark-def m) (resolve-marks (cdr ms) lbls acc))
+          ((null tgt) (error (cat "x64_enc: undefined branch label " (str (Mark-lbl m)))))
+          (t (resolve-marks (cdr ms) lbls (cons (cons doff (fx- tgt (fx+ doff 4))) acc)))))))
+
+  ;; Push the low `n` bytes of `v`.
+  (def- push-bytes! ((sb !strbuf) (v i64) (n i64)) -> !strbuf
+    (cond ((fx>= n 4) (push-bytes! (strbuf-push-u32! sb (fxand v 4294967295)) (fxshr v 32) (fx- n 4)))
+          ((fx> n 0) (push-bytes! (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx- n 1)))
+          (t sb)))
+
+  ;; Serialize forward chunk list `cs`; every rel32 field is a 4-byte chunk of its own, replaced by its patch.
+  (def- finish-chunks! ((cs (list i64)) (pos i64) (ps (list (pair i64 i64))) (sb !strbuf)) -> !strbuf
+    (cond ((null cs) sb)
+          ((and (not (null ps)) (fx= (car (car ps)) pos))
+           (finish-chunks! (cdr cs) (fx+ pos 4) (cdr ps) (push-bytes! sb (cdr (car ps)) 4)))
+          (t (finish-chunks! (cdr cs) (fx+ pos (clen (car cs))) ps (push-bytes! sb (fxshr (car cs) 3) (clen (car cs)))))))
+
   ;; Finalize `b` at `.text` byte offset `base-off`, returning `(code-bytes . shifted-relocs)`.
   (def buf-finish ((b X64Buf) (base-off i64)) -> (pair str (list oe/ObjReloc))
-    (let* ((pm (build-patch-map (X64Buf-fixups b) (X64Buf-lbls b) (map)))
-           (code (strbuf-to-str (finish-bytes! (reverse (X64Buf-rev-bytes b)) 0 pm (strbuf-new (X64Buf-off b)))))
-           (rels (shift-rels (reverse (X64Buf-rels b)) base-off nil)))
-      (cons code rels)))
+    (let* ((m (X64Buf-marks b)) (ps (resolve-marks (Marks-marks m) (index-lbls (Marks-marks m) (map)) nil)))
+      (cons (strbuf-to-str (finish-chunks! (reverse (X64Buf-chunks b)) 0 ps (strbuf-new (X64Buf-off b))))
+            (shift-rels (reverse (Marks-rels m)) base-off nil))))
 
   ;; ---- REX, ModRM, SIB, and 2/3-byte VEX primitive helpers ----
+  ;; Prefix, opcode and ModRM helpers extend a header chunk `c`; `tail` is the chunk of trailing immediate bytes, 0 if none.
 
-  ;; Emit REX prefix if any bit `(w, r>=8, x>=8, b>=8)` is set, or unconditionally if `force` is true.
-  (def- emit-rex ((b X64Buf) (w i64) (r i64) (x i64) (bm i64) (force bool)) -> X64Buf
+  ;; Append REX if any bit `(w, r>=8, x>=8, b>=8)` is set, or unconditionally if `force` is true.
+  (def- c-rex ((c i64) (w i64) (r i64) (x i64) (bm i64) (force bool)) -> i64
     (let* ((rb (if (fx>= r 8) 4 0)) (xb (if (fx>= x 8) 2 0)) (bb (if (fx>= bm 8) 1 0))
            (wb (if (not (fx= w 0)) 8 0)) (bits (fxor wb (fxor rb (fxor xb bb)))))
-      (if (or force (not (fx= bits 0))) (b1 b (fxor 64 bits)) b)))
+      (if (or force (not (fx= bits 0))) (c8 c (fxor 64 bits)) c)))
 
-  ;; Emit ModRM byte for register-register addressing (`mod=3`).
-  (def- modrm-rr ((b X64Buf) (reg i64) (rm i64)) -> X64Buf
-    (b1 b (fxor 192 (fxor (fxshl (fxand reg 7) 3) (fxand rm 7)))))
+  ;; Append ModRM byte for register-register addressing (`mod=3`).
+  (def- modrm-rr ((c i64) (reg i64) (rm i64)) -> i64
+    (c8 c (fxor 192 (fxor (fxshl (fxand reg 7) 3) (fxand rm 7)))))
 
-  ;; Emit ModRM (+ SIB for `RSP`/`R12`, + disp8=0 for `RBP`/`R13`) for `[base + disp]`.
-  (def- modrm-disp ((b X64Buf) (reg i64) (base i64) (disp i64)) -> X64Buf
-    (let* ((r7 (fxand reg 7)) (b7 (fxand base 7)) (need-sib (fx= b7 4)) (md (cond
-                 ((and (fx= disp 0) (not (fx= b7 5))) 0)
-                 ((and (fx>= disp -128) (fx<= disp 127)) 1)
-                 (t 2))) (b1a (b1 b (fxor (fxshl md 6) (fxor (fxshl r7 3) b7))))
-           (b2 (if need-sib (b1 b1a 36) b1a))) ;; SIB 0x24 = [scale=0, idx=4(none), base=4]
-      (cond
-        ((fx= md 0) b2)
-        ((fx= md 1) (b1 b2 (fxand disp 255)))
-        (t (b32 b2 disp)))))
+  ;; ModRM `mod` field for `[base + disp]` (`RBP`/`R13` always need a displacement).
+  (def- disp-mod ((b7 i64) (disp i64)) -> i64 (cond
+      ((and (fx= disp 0) (not (fx= b7 5))) 0)
+      ((and (fx>= disp -128) (fx<= disp 127)) 1)
+      (t 2)))
+
+  ;; Emit header `c`, the displacement selected by `md`, and `tail`.
+  (def- put-disp ((b X64Buf) (c i64) (md i64) (disp i64) (tail i64)) -> X64Buf (cond
+      ((fx= md 0) (put2 b c tail))
+      ((fx= md 1) (put2 b (c8 c disp) tail))
+      ((fx= tail 0) (put2 b c (c32 0 disp)))
+      (t (put2 b c (c8 (c32 0 disp) (fxshr tail 3))))))
+
+  ;; Emit `c` + ModRM (+ SIB for `RSP`/`R12`, + disp8=0 for `RBP`/`R13`) for `[base + disp]`.
+  (def- put-mem ((b X64Buf) (c i64) (reg i64) (base i64) (disp i64) (tail i64)) -> X64Buf
+    (let* ((b7 (fxand base 7)) (md (disp-mod b7 disp))
+           (c1 (c8 c (fxor (fxshl md 6) (fxor (fxshl (fxand reg 7) 3) b7)))))
+      (put-disp b (if (fx= b7 4) (c8 c1 36) c1) md disp tail))) ;; SIB 0x24 = [scale=0, idx=4(none), base=4]
 
   ;; Convert scale `{1,2,4,8}` to 2-bit SIB shift `{0,1,2,3}`.
   (def- scale-bits ((sc i64)) -> i64 (cond
       ((fx= sc 1) 0) ((fx= sc 2) 1) ((fx= sc 4) 2) ((fx= sc 8) 3)
       (t (error (cat "x64_enc: invalid SIB scale " (str sc))))))
 
-  ;; Emit ModRM + SIB (+ disp) for `[base + idx*scale + disp]`. Rejects `idx == RSP (4)`.
-  (def- modrm-sib ((b X64Buf) (reg i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+  ;; Emit `c` + ModRM + SIB (+ disp) for `[base + idx*scale + disp]`. Rejects `idx == RSP (4)`.
+  (def- put-sib ((b X64Buf) (c i64) (reg i64) (base i64) (idx i64) (sc i64) (disp i64) (tail i64)) -> X64Buf
     (if (fx= idx 4) (error "x64_enc: RSP cannot be a SIB index register")
-      (let* ((r7 (fxand reg 7)) (b7 (fxand base 7)) (i7 (fxand idx 7))
-             (ss (scale-bits sc)) (md (cond
-                   ((and (fx= disp 0) (not (fx= b7 5))) 0)
-                   ((and (fx>= disp -128) (fx<= disp 127)) 1)
-                   (t 2))) (b1a (b1 b (fxor (fxshl md 6) (fxor (fxshl r7 3) 4))))
-             (b2 (b1 b1a (fxor (fxshl ss 6) (fxor (fxshl i7 3) b7))))) (cond
-          ((fx= md 0) b2)
-          ((fx= md 1) (b1 b2 (fxand disp 255)))
-          (t (b32 b2 disp))))))
+      (let* ((b7 (fxand base 7)) (ss (scale-bits sc)) (md (disp-mod b7 disp))
+             (c1 (c8 c (fxor (fxshl md 6) (fxor (fxshl (fxand reg 7) 3) 4)))))
+        (put-disp b (c8 c1 (fxor (fxshl ss 6) (fxor (fxshl (fxand idx 7) 3) b7))) md disp tail))))
 
-  ;; Emit ModRM + zeroed disp32 for `[rip + sym]`, returning `(disp-off . updated-buf)`.
-  (def- modrm-rip ((b X64Buf) (reg i64)) -> (pair i64 X64Buf)
-    (let* ((b1a (b1 b (fxor (fxshl (fxand reg 7) 3) 5))) (doff (X64Buf-off b1a)))
-      (cons doff (b32 b1a 0))))
+  ;; Emit `c` + ModRM + zeroed disp32 for `[rip + sym]` + `tail`, and record its `R_X86_64_PC32` relocation.
+  (def- put-rip ((b X64Buf) (c i64) (reg i64) (sym str) (tail i64)) -> X64Buf
+    (let ((c1 (c8 c (fxor (fxshl (fxand reg 7) 3) 5))))
+      (add-rel (put-disp b c1 2 0 tail) (fx+ (X64Buf-off b) (clen c1)) sym (oe/R-X86-64-PC32) (fx- -4 (clen tail)))))
 
-  ;; Emit ModRM + zeroed disp32 for `[rip + sym]` and record `R_X86_64_PC32` relocation.
-  (def- rip-rel ((b X64Buf) (reg i64) (sym str)) -> X64Buf
-    (let* ((pr (modrm-rip b reg)) (doff (car pr)) (b1a (cdr pr)))
-      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
-
-  ;; Emit ModRM + zeroed disp32 + trailing `imm8` for `[rip + sym]` and record `R_X86_64_PC32` relocation.
-  (def- rip-rel-i8 ((b X64Buf) (reg i64) (sym str) (imm8 i64)) -> X64Buf
-    (let* ((pr (modrm-rip b reg)) (doff (car pr)) (b1a (b1 (cdr pr) imm8)))
-      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
-
-  ;; Emit compact 2-byte VEX (`0xC5`) when eligible, else 3-byte VEX (`0xC4`), with explicit length `vl` (`0=128b, 1=256b`). `mp`: `1=0F, 2=0F38, 3=0F3A`; `pp`: `0=none, 1=66, 2=F3, 3=F2`; `w`: `0/1`.
-  (def- emit-vex-l ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vvvv i64) (idx i64) (rm i64)) -> X64Buf
+  ;; Compact 2-byte VEX (`0xC5`) when eligible, else 3-byte VEX (`0xC4`), of length `vl` (`0=128b, 1=256b`), then opcode `opc`. `mp`: `1=0F, 2=0F38, 3=0F3A`; `pp`: `0=none, 1=66, 2=F3, 3=F2`; `w`: `0/1`.
+  (def- vex-op ((mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vvvv i64) (idx i64) (rm i64) (opc i64)) -> i64
     (let ((r-bit (if (fx>= reg 8) 0 1)) (x-bit (if (fx>= idx 8) 0 1))
           (b-bit (if (fx>= rm 8) 0 1)) (vn (fxand (fxxor vvvv 15) 15))
           (lb (fxshl (fxand vl 1) 2)))
       (if (and (fx= mp 1) (fx= w 0) (fx= x-bit 1) (fx= b-bit 1))
-        (b1 (b1 b 197) (fxor (fxshl r-bit 7) (fxor (fxshl vn 3) (fxor lb pp))))
+        (c8 (c8 (c8 0 197) (fxor (fxshl r-bit 7) (fxor (fxshl vn 3) (fxor lb pp)))) opc)
         (let ((v1 (fxor (fxshl r-bit 7) (fxor (fxshl x-bit 6) (fxor (fxshl b-bit 5) mp))))
               (v2 (fxor (fxshl w 7) (fxor (fxshl vn 3) (fxor lb pp)))))
-          (b1 (b1 (b1 b 196) v1) v2)))))
+          (c8 (c8 (c8 (c8 0 196) v1) v2) opc)))))
 
-  ;; REX prefix (never forced), optional `0F` escape, and opcode `opc`.
-  (def- rex-op ((b X64Buf) (w i64) (reg i64) (idx i64) (rm i64) (esc bool) (opc i64)) -> X64Buf
-    (let ((r (emit-rex b w reg idx rm nil))) (b1 (if esc (b1 r 15) r) opc)))
+  ;; Append REX prefix (never forced), optional `0F` escape, and opcode `opc`.
+  (def- rex-op ((c i64) (w i64) (reg i64) (idx i64) (rm i64) (esc bool) (opc i64)) -> i64
+    (let ((r (c-rex c w reg idx rm nil))) (c8 (if esc (c8 r 15) r) opc)))
 
-  ;; GPR register-register instruction: REX, optional `0F`, `opc`, then ModRM `reg`/`rm`.
-  (def- g-rr ((b X64Buf) (w i64) (reg i64) (rm i64) (esc bool) (opc i64)) -> X64Buf
-    (modrm-rr (rex-op b w reg 0 rm esc opc) reg rm))
+  ;; GPR register-register header: REX, optional `0F`, `opc`, then ModRM `reg`/`rm`.
+  (def- c-rr ((w i64) (reg i64) (rm i64) (esc bool) (opc i64)) -> i64
+    (modrm-rr (rex-op 0 w reg 0 rm esc opc) reg rm))
+
+  ;; GPR group header whose ModRM `reg` field holds subopcode `sub`: REX, `opc`, then ModRM.
+  (def- c-sub ((w i64) (sub i64) (rm i64) (opc i64)) -> i64 (modrm-rr (rex-op 0 w 0 0 rm nil opc) sub rm))
+
+  ;; GPR register-register instruction.
+  (def- g-rr ((b X64Buf) (w i64) (reg i64) (rm i64) (esc bool) (opc i64)) -> X64Buf (put b (c-rr w reg rm esc opc)))
 
   ;; GPR `[base + disp]` instruction: REX, optional `0F`, `opc`, then ModRM and any displacement.
   (def- g-rm ((b X64Buf) (w i64) (reg i64) (base i64) (disp i64) (esc bool) (opc i64)) -> X64Buf
-    (modrm-disp (rex-op b w reg 0 base esc opc) reg base disp))
+    (put-mem b (rex-op 0 w reg 0 base esc opc) reg base disp 0))
 
   ;; GPR `[base + idx*sc + disp]` instruction: REX, optional `0F`, `opc`, then ModRM, SIB and displacement.
   (def- g-sib ((b X64Buf) (w i64) (reg i64) (base i64) (idx i64) (sc i64) (disp i64) (esc bool) (opc i64)) -> X64Buf
-    (modrm-sib (rex-op b w reg idx base esc opc) reg base idx sc disp))
+    (put-sib b (rex-op 0 w reg idx base esc opc) reg base idx sc disp 0))
 
   ;; GPR `[rip + sym]` instruction with its `R_X86_64_PC32` relocation.
   (def- g-rip ((b X64Buf) (w i64) (reg i64) (sym str) (opc i64)) -> X64Buf
-    (rip-rel (rex-op b w reg 0 0 nil opc) reg sym))
-
-  ;; VEX prefix of length `vl` and opcode `opc`; the 128-bit and 256-bit encoders differ only in `vl`.
-  (def- vex-op ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64) (idx i64) (rm i64) (opc i64)) -> X64Buf
-    (b1 (emit-vex-l b mp w vl pp reg vv idx rm) opc))
+    (put-rip b (rex-op 0 w reg 0 0 nil opc) reg sym 0))
 
   ;; VEX register-register instruction.
   (def- v-rr ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64) (rm i64) (opc i64)) -> X64Buf
-    (modrm-rr (vex-op b mp w vl pp reg vv 0 rm opc) reg rm))
+    (put b (modrm-rr (vex-op mp w vl pp reg vv 0 rm opc) reg rm)))
 
   ;; VEX `[base + disp]` instruction.
   (def- v-rm ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64)
               (base i64) (disp i64) (opc i64)) -> X64Buf
-    (modrm-disp (vex-op b mp w vl pp reg vv 0 base opc) reg base disp))
+    (put-mem b (vex-op mp w vl pp reg vv 0 base opc) reg base disp 0))
 
   ;; VEX `[base + idx*sc + disp]` instruction.
   (def- v-sib ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64)
               (base i64) (idx i64) (sc i64) (disp i64) (opc i64)) -> X64Buf
-    (modrm-sib (vex-op b mp w vl pp reg vv idx base opc) reg base idx sc disp))
+    (put-sib b (vex-op mp w vl pp reg vv idx base opc) reg base idx sc disp 0))
 
   ;; VEX `[rip + sym]` instruction with its `R_X86_64_PC32` relocation (addend `-4`).
   (def- v-rip ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64) (sym str) (opc i64)) -> X64Buf
-    (rip-rel (vex-op b mp w vl pp reg vv 0 0 opc) reg sym))
+    (put-rip b (vex-op mp w vl pp reg vv 0 0 opc) reg sym 0))
 
   ;; VEX register-register instruction with a trailing immediate byte.
   (def- v-rr-i8 ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64)
                 (rm i64) (opc i64) (imm i64)) -> X64Buf
-    (b1 (v-rr b mp w vl pp reg vv rm opc) imm))
+    (put b (c8 (modrm-rr (vex-op mp w vl pp reg vv 0 rm opc) reg rm) imm)))
 
   ;; VEX `[base + disp]` instruction with a trailing immediate byte.
   (def- v-rm-i8 ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64)
                 (base i64) (disp i64) (opc i64) (imm i64)) -> X64Buf
-    (b1 (v-rm b mp w vl pp reg vv base disp opc) imm))
+    (put-mem b (vex-op mp w vl pp reg vv 0 base opc) reg base disp (c8 0 imm)))
 
   ;; VEX `[base + idx*sc + disp]` instruction with a trailing immediate byte.
   (def- v-sib-i8 ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64)
                 (base i64) (idx i64) (sc i64) (disp i64) (opc i64) (imm i64)) -> X64Buf
-    (b1 (v-sib b mp w vl pp reg vv base idx sc disp opc) imm))
+    (put-sib b (vex-op mp w vl pp reg vv idx base opc) reg base idx sc disp (c8 0 imm)))
 
   ;; VEX `[rip + sym]` instruction with a trailing immediate byte, so the relocation addend is `-5`.
   (def- v-rip-i8 ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vv i64)
                 (sym str) (opc i64) (imm i64)) -> X64Buf
-    (rip-rel-i8 (vex-op b mp w vl pp reg vv 0 0 opc) reg sym imm))
+    (put-rip b (vex-op mp w vl pp reg vv 0 0 opc) reg sym (c8 0 imm)))
 
   ;; ---- GPR Instruction Encoders ----
 
   ;; Emit 1-byte `nop` (`0x90`).
-  (def x-nop ((b X64Buf)) -> X64Buf (b1 b 144))
+  (def x-nop ((b X64Buf)) -> X64Buf (put b (c8 0 144)))
 
   ;; Emit `ret` (`0xC3`).
-  (def x-ret ((b X64Buf)) -> X64Buf (b1 b 195))
+  (def x-ret ((b X64Buf)) -> X64Buf (put b (c8 0 195)))
 
   ;; Emit `cdq` (`0x99`, sign-extend `eax` into `edx:eax`).
-  (def x-cdq ((b X64Buf)) -> X64Buf (b1 b 153))
+  (def x-cdq ((b X64Buf)) -> X64Buf (put b (c8 0 153)))
 
   ;; Emit `push r64`.
   (def x-push ((b X64Buf) (r i64)) -> X64Buf
-    (b1 (emit-rex b 0 0 0 r nil) (fx+ 80 (fxand r 7))))
+    (put b (c8 (c-rex 0 0 0 0 r nil) (fx+ 80 (fxand r 7)))))
 
   ;; Emit `pop r64`.
   (def x-pop ((b X64Buf) (r i64)) -> X64Buf
-    (b1 (emit-rex b 0 0 0 r nil) (fx+ 88 (fxand r 7))))
+    (put b (c8 (c-rex 0 0 0 0 r nil) (fx+ 88 (fxand r 7)))))
 
   ;; Emit `mov dst, src` (`w`: `0` = 32-bit zero-extended, `1` = 64-bit).
   (def x-mov-rr ((b X64Buf) (w i64) (dst i64) (src i64)) -> X64Buf
     (g-rr b w src dst nil 137))
 
   ;; Emit `mov dst, imm32` (`w=0`: 32-bit zero-extended `B8+rd`; `w=1`: 64-bit sign-extended `C7 /0`).
-  (def x-mov-ri32 ((b X64Buf) (w i64) (dst i64) (imm i64)) -> X64Buf (if (fx= w 0)
-      (b32 (b1 (emit-rex b 0 0 0 dst nil) (fx+ 184 (fxand dst 7))) imm)
-      (b32 (g-rr b 1 0 dst nil 199) imm)))
+  (def x-mov-ri32 ((b X64Buf) (w i64) (dst i64) (imm i64)) -> X64Buf (put b (c32 (if (fx= w 0)
+      (c8 (c-rex 0 0 0 0 dst nil) (fx+ 184 (fxand dst 7)))
+      (c-rr 1 0 dst nil 199)) imm)))
 
   ;; Emit `movabs dst, imm64` from `(lo32, hi32)` halves (`REX.W + B8+rd + imm64`).
   (def x-movabs ((b X64Buf) (dst i64) (lo32 i64) (hi32 i64)) -> X64Buf
-    (b32 (b32 (b1 (emit-rex b 1 0 0 dst nil) (fx+ 184 (fxand dst 7))) lo32) hi32))
+    (put2 b (c32 (c8 (c-rex 0 1 0 0 dst nil) (fx+ 184 (fxand dst 7))) lo32) (c32 0 hi32)))
 
   ;; Emit `mov dst, [base + disp]` (`w=0` 32-bit, `w=1` 64-bit).
   (def x-mov-rm ((b X64Buf) (w i64) (dst i64) (base i64) (disp i64)) -> X64Buf
@@ -345,7 +373,7 @@
 
   ;; Emit `movzx dst_64, src_8` (`REX.W 0F B6`, forces REX when `src >= 4`).
   (def x-movzx-r64-r8 ((b X64Buf) (dst i64) (src i64)) -> X64Buf
-    (modrm-rr (b1 (b1 (emit-rex b 1 dst 0 src t) 15) 182) dst src))
+    (put b (modrm-rr (c8 (c8 (c-rex 0 1 dst 0 src t) 15) 182) dst src)))
 
   ;; Emit `movzx dst_32, src_16` (`0F B7`).
   (def x-movzx-r32-r16 ((b X64Buf) (dst i64) (src i64)) -> X64Buf
@@ -353,11 +381,11 @@
 
   ;; Emit `mov word [base + disp], src_16` (`66 89`).
   (def x-mov-mr16 ((b X64Buf) (base i64) (disp i64) (src i64)) -> X64Buf
-    (g-rm (b1 b 102) 0 src base disp nil 137))
+    (put-mem b (rex-op (c8 0 102) 0 src 0 base nil 137) src base disp 0))
 
   ;; Emit `mov word [base + idx*sc + disp], src_16` (`66 89`).
   (def x-mov-sibr16 ((b X64Buf) (base i64) (idx i64) (sc i64) (disp i64) (src i64)) -> X64Buf
-    (g-sib (b1 b 102) 0 src base idx sc disp nil 137))
+    (put-sib b (rex-op (c8 0 102) 0 src idx base nil 137) src base idx sc disp 0))
 
   ;; Emit `lea dst_64, [base + disp]` (`REX.W 8D`).
   (def x-lea-rm ((b X64Buf) (dst i64) (base i64) (disp i64)) -> X64Buf
@@ -381,15 +409,15 @@
   ;; Emit GPR ALU reg-imm (`alu`: `0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp`; `w`: `0=32, 1=64`).
   (def x-alu-ri ((b X64Buf) (alu i64) (w i64) (dst i64) (imm i64)) -> X64Buf
     (if (and (fx>= imm -128) (fx<= imm 127))
-      (b1 (modrm-rr (b1 (emit-rex b w 0 0 dst nil) 131) alu dst) (fxand imm 255))
-      (b32 (modrm-rr (b1 (emit-rex b w 0 0 dst nil) 129) alu dst) imm)))
+      (put b (c8 (c-sub w alu dst 131) imm))
+      (put b (c32 (c-sub w alu dst 129) imm))))
 
   ;; Emit `test a, b` (`w`: `0=32, 1=64`).
   (def x-test-rr ((b X64Buf) (w i64) (a i64) (r i64)) -> X64Buf (g-rr b w r a nil 133))
 
   ;; Emit `test dst, imm32` (`F7 /0`, `w`: `0=32, 1=64`).
   (def x-test-ri ((b X64Buf) (w i64) (dst i64) (imm i64)) -> X64Buf
-    (b32 (g-rr b w 0 dst nil 247) imm))
+    (put b (c32 (c-sub w 0 dst 247) imm)))
 
   ;; Emit `imul dst, src` (`0F AF`, `w`: `0=32, 1=64`).
   (def x-imul-rr ((b X64Buf) (w i64) (dst i64) (src i64)) -> X64Buf
@@ -398,32 +426,32 @@
   ;; Emit `imul dst, src, imm` (`6B` for imm8, `69` for imm32).
   (def x-imul-rri ((b X64Buf) (w i64) (dst i64) (src i64) (imm i64)) -> X64Buf
     (if (and (fx>= imm -128) (fx<= imm 127))
-      (b1 (g-rr b w dst src nil 107) (fxand imm 255))
-      (b32 (g-rr b w dst src nil 105) imm)))
+      (put b (c8 (c-rr w dst src nil 107) imm))
+      (put b (c32 (c-rr w dst src nil 105) imm))))
 
   ;; Emit `idiv r32` (`F7 /7`).
   (def x-idiv ((b X64Buf) (r i64)) -> X64Buf
-    (modrm-rr (b1 (emit-rex b 0 0 0 r nil) 247) 7 r))
+    (put b (c-sub 0 7 r 247)))
 
   ;; Emit `div r32` (`F7 /6`, unsigned 32-bit divide `edx:eax / r`).
   (def x-div ((b X64Buf) (r i64)) -> X64Buf
-    (modrm-rr (b1 (emit-rex b 0 0 0 r nil) 247) 6 r))
+    (put b (c-sub 0 6 r 247)))
 
   ;; Emit shift by immediate (`subop`: `4=shl, 5=shr, 7=sar`; `w`: `0=32, 1=64`).
   (def x-shift-ri ((b X64Buf) (subop i64) (w i64) (dst i64) (cnt i64)) -> X64Buf
-    (b1 (modrm-rr (b1 (emit-rex b w 0 0 dst nil) 193) subop dst) (fxand cnt 63)))
+    (put b (c8 (c-sub w subop dst 193) (fxand cnt 63))))
 
   ;; Emit shift by `cl` (`subop`: `4=shl, 5=shr, 7=sar`; `w`: `0=32, 1=64`).
   (def x-shift-cl ((b X64Buf) (subop i64) (w i64) (dst i64)) -> X64Buf
-    (modrm-rr (b1 (emit-rex b w 0 0 dst nil) 211) subop dst))
+    (put b (c-sub w subop dst 211)))
 
   ;; Emit `not dst` (`F7 /2`, `w`: `0=32, 1=64`).
   (def x-not ((b X64Buf) (w i64) (dst i64)) -> X64Buf
-    (modrm-rr (b1 (emit-rex b w 0 0 dst nil) 247) 2 dst))
+    (put b (c-sub w 2 dst 247)))
 
   ;; Emit `neg dst` (`F7 /3`, `w`: `0=32, 1=64`).
   (def x-neg ((b X64Buf) (w i64) (dst i64)) -> X64Buf
-    (modrm-rr (b1 (emit-rex b w 0 0 dst nil) 247) 3 dst))
+    (put b (c-sub w 3 dst 247)))
 
   ;; Emit `bsr dst, src` (`0F BD`, `w`: `0=32, 1=64`).
   (def x-bsr ((b X64Buf) (w i64) (dst i64) (src i64)) -> X64Buf
@@ -431,37 +459,39 @@
 
   ;; Emit `set<cc> r8` (`0F 90+cc /0`, forces REX for `r >= 4`).
   (def x-setcc ((b X64Buf) (cc i64) (r i64)) -> X64Buf
-    (modrm-rr (b1 (b1 (emit-rex b 0 0 0 r (fx>= r 4)) 15) (fx+ 144 (fxand cc 15))) 0 r))
+    (put b (modrm-rr (c8 (c8 (c-rex 0 0 0 0 r (fx>= r 4)) 15) (fx+ 144 (fxand cc 15))) 0 r)))
 
   ;; Emit `cmov<cc> dst, src` (`0F 40+cc`, `w`: `0=32, 1=64`).
   (def x-cmovcc ((b X64Buf) (cc i64) (w i64) (dst i64) (src i64)) -> X64Buf
     (g-rr b w dst src t (fx+ 64 (fxand cc 15))))
 
-  ;; Record a rel32 fixup to `lbl` after the branch opcode already emitted into `b`.
-  (def- branch-lbl ((b X64Buf) (lbl i64)) -> X64Buf (add-fix (b32 b 0) (X64Buf-off b) lbl))
+  ;; Emit branch opcode chunk `c`, then a separate zeroed rel32 chunk with a fixup to `lbl`.
+  (def- branch-lbl ((b X64Buf) (c i64) (lbl i64)) -> X64Buf
+    (let ((o (fx+ (X64Buf-off b) (clen c))))
+      (make-X64Buf (cons (c32 0 0) (cons c (X64Buf-chunks b))) (fx+ o 4) (add-mark (X64Buf-marks b) (make-Mark o lbl nil)))))
 
   ;; Emit unconditional `jmp rel32` to local label `lbl`.
-  (def x-jmp ((b X64Buf) (lbl i64)) -> X64Buf (branch-lbl (b1 b 233) lbl))
+  (def x-jmp ((b X64Buf) (lbl i64)) -> X64Buf (branch-lbl b (c8 0 233) lbl))
 
   ;; Emit conditional `j<cc> rel32` to local label `lbl`.
-  (def x-jcc ((b X64Buf) (cc i64) (lbl i64)) -> X64Buf (branch-lbl (b1 (b1 b 15) (fx+ 128 (fxand cc 15))) lbl))
+  (def x-jcc ((b X64Buf) (cc i64) (lbl i64)) -> X64Buf (branch-lbl b (c8 (c8 0 15) (fx+ 128 (fxand cc 15))) lbl))
 
   ;; ---- VEX (AVX / AVX2 / FMA3, 128-bit `L=0`) Encoders ----
 
   ;; Emit `vzeroupper` (`C5 F8 77`).
-  (def x-vzeroupper ((b X64Buf)) -> X64Buf (b1 (b1 (b1 b 197) 248) 119))
+  (def x-vzeroupper ((b X64Buf)) -> X64Buf (put b (c8 (c8 (c8 0 197) 248) 119)))
 
   ;; Emit `vstmxcsr [base + disp]` (`VEX.LZ.0F.WIG AE /3`).
   (def x-vstmxcsr-m ((b X64Buf) (base i64) (disp i64)) -> X64Buf
-    (modrm-disp (vex-op b 1 0 0 0 0 0 0 base 174) 3 base disp))
+    (put-mem b (vex-op 1 0 0 0 0 0 0 base 174) 3 base disp 0))
 
   ;; Emit `vldmxcsr [base + disp]` (`VEX.LZ.0F.WIG AE /2`).
   (def x-vldmxcsr-m ((b X64Buf) (base i64) (disp i64)) -> X64Buf
-    (modrm-disp (vex-op b 1 0 0 0 0 0 0 base 174) 2 base disp))
+    (put-mem b (vex-op 1 0 0 0 0 0 0 base 174) 2 base disp 0))
 
   ;; Emit `vldmxcsr [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vldmxcsr-rip ((b X64Buf) (sym str)) -> X64Buf
-    (rip-rel (vex-op b 1 0 0 0 0 0 0 0 174) 2 sym))
+    (put-rip b (vex-op 1 0 0 0 0 0 0 0 174) 2 sym 0))
 
   ;; VEX move prefix/opcode selector by width: `4=vmovss(F3,10/11)`, `8=vmovsd(F2,10/11)`, `16=vmovups(none,10/11)`, `17=vmovaps(none,28/29)`, `18=vmovdqa(66,6F/7F)`, `19=vmovdqu(F3,6F/7F)`.
   (def- vmov-pp ((kind i64)) -> i64
@@ -621,7 +651,7 @@
 
   ;; Emit `vpsrad dst, src, imm8` (`VEX.128.66.0F.WIG 72 /4 ib`; `dst` goes in `vvvv`!).
   (def x-vpsrad-ri ((b X64Buf) (dst i64) (src i64) (cnt i64)) -> X64Buf
-    (b1 (modrm-rr (vex-op b 1 0 0 1 0 dst 0 src 114) 4 src) (fxand cnt 31)))
+    (put b (c8 (modrm-rr (vex-op 1 0 0 1 0 dst 0 src 114) 4 src) (fxand cnt 31))))
 
   ;; Emit `vpmaddwd dst, s1, [rip + sym]` (`VEX.128.66.0F.WIG F5`, addend `-4`).
   (def x-vpmaddwd-rip ((b X64Buf) (dst i64) (s1 i64) (sym str)) -> X64Buf
@@ -807,11 +837,11 @@
 
   ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [base + disp], pred`.
   (def x-vcmp256-rm ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (disp i64) (pred i64)) -> X64Buf
-    (b1 (modrm-disp (b1 (emit-vex-l b 1 0 1 pp dst s1 0 base) 194) dst base disp) (fxand pred 31)))
+    (v-rm-i8 b 1 0 1 pp dst s1 base disp 194 (fxand pred 31)))
 
   ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [base + idx*sc + disp], pred`.
   (def x-vcmp256-rsib ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64) (pred i64)) -> X64Buf
-    (b1 (modrm-sib (b1 (emit-vex-l b 1 0 1 pp dst s1 idx base) 194) dst base idx sc disp) (fxand pred 31)))
+    (v-sib-i8 b 1 0 1 pp dst s1 base idx sc disp 194 (fxand pred 31)))
 
   ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [rip + sym], pred` (`R_X86_64_PC32`, exact addend `-5`).
   (def x-vcmp256-rip ((b X64Buf) (pp i64) (dst i64) (s1 i64) (sym str) (pred i64)) -> X64Buf
@@ -897,21 +927,21 @@
 
   ;; Emit baseline SSE `stmxcsr [base + disp]` (`0F AE /3`).
   (def x-sse-stmxcsr-m ((b X64Buf) (base i64) (disp i64)) -> X64Buf
-    (modrm-disp (b1 (b1 (emit-rex b 0 0 0 base nil) 15) 174) 3 base disp))
+    (put-mem b (rex-op 0 0 0 0 base t 174) 3 base disp 0))
 
   ;; Emit baseline SSE `ldmxcsr [base + disp]` (`0F AE /2`).
   (def x-sse-ldmxcsr-m ((b X64Buf) (base i64) (disp i64)) -> X64Buf
-    (modrm-disp (b1 (b1 (emit-rex b 0 0 0 base nil) 15) 174) 2 base disp))
+    (put-mem b (rex-op 0 0 0 0 base t 174) 2 base disp 0))
 
   ;; Emit baseline SSE `ldmxcsr [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-sse-ldmxcsr-rip ((b X64Buf) (sym str)) -> X64Buf
-    (rip-rel (b1 (b1 b 15) 174) 2 sym))
+    (put-rip b (c8 (c8 0 15) 174) 2 sym 0))
 
   ;; Emit `cpuid` (`0F A2`, cached dispatcher probe ONLY).
-  (def x-cpuid ((b X64Buf)) -> X64Buf (b1 (b1 b 15) 162))
+  (def x-cpuid ((b X64Buf)) -> X64Buf (put b (c8 (c8 0 15) 162)))
 
   ;; Emit `xgetbv` (`0F 01 D0`, cached dispatcher probe ONLY).
-  (def x-xgetbv ((b X64Buf)) -> X64Buf (b1 (b1 (b1 b 15) 1) 208))
+  (def x-xgetbv ((b X64Buf)) -> X64Buf (put b (c8 (c8 (c8 0 15) 1) 208)))
 
   ;; Emit 32-bit naturally aligned `mov dst_32, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-mov-r32-rip ((b X64Buf) (dst i64) (sym str)) -> X64Buf (g-rip b 0 dst sym 139))
@@ -921,7 +951,7 @@
 
   ;; Emit `opc rel32` to `sym` with an `R_X86_64_PLT32` relocation (addend `-4`).
   (def- branch-sym ((b X64Buf) (opc i64) (sym str)) -> X64Buf
-    (let* ((b1a (b1 b opc)) (doff (X64Buf-off b1a))) (add-rel (b32 b1a 0) doff sym (oe/R-X86-64-PLT32) -4)))
+    (add-rel (put b (c32 (c8 0 opc) 0)) (fx+ (X64Buf-off b) 1) sym (oe/R-X86-64-PLT32) -4))
 
   ;; Emit `call sym` (`E8 rel32`, dispatcher/wrapper ONLY).
   (def x-call-sym ((b X64Buf) (sym str)) -> X64Buf (branch-sym b 232 sym))
@@ -1053,14 +1083,8 @@
   ;; Split exact 64-bit unsigned `int` into `(lo32 . hi32)` fixnum pair.
   (def u64-halves ((u int)) -> (pair i64 i64) (pc/u64-halves u))
 
-  ;; Serialize a list of `ev/Val` with element type `el` into raw little-endian bytes.
-  (def ro-pack-vals ((el ir/Elem) (vs (list ev/Val))) -> str (pc/ro-pack-vals el vs))
-
   ;; Pack `u32` list into LE bytes.
   (def ro-pack-u32s ((xs (list i64))) -> str (pc/ro-pack-u32s xs))
-
-  ;; Pack `f64` list into LE `f32` bytes.
-  (def ro-pack-f32s ((xs (list f64))) -> str (pc/ro-pack-f32s xs))
 
   ;; Pack all `KConst` tables of `p` under symbols `Lconst_<region-name>`.
   (def ro-pack-const-inits ((p sc/Program) (cs (list sc/ConstInit)) (rp RoPool)) -> RoPool

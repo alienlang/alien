@@ -226,13 +226,15 @@
   ;; Instruction window by offset: previous instruction and the next three, for exact binding checks.
   (type WinMap (map i64 (pair (? dec/DecInsn) (pair (? dec/DecInsn) (pair (? dec/DecInsn) (? dec/DecInsn))))))
 
-  ;; Build `off -> (prev . (n1 . (n2 . n3)))` instruction-window map for exact semantic relocation binding.
+  ;; Build `off -> (prev . (n1 . (n2 . n3)))` instruction-window map over RIP-relative instructions, the only ones a
+  ;; relocation can bind.
   (def- build-win-map ((insns (list dec/DecInsn)) (prev (? dec/DecInsn)) (acc WinMap))
       -> WinMap (if (null insns) acc (let* ((cur (car insns)) (r1 (cdr insns))
              (n1 (if (null r1) nil (car r1))) (r2 (if (null r1) nil (cdr r1)))
              (n2 (if (null r2) nil (car r2))) (r3 (if (null r2) nil (cdr r2)))
              (n3 (if (null r3) nil (car r3))))
-        (build-win-map r1 cur (map-put acc (dec/decinsn-off cur) (cons prev (cons n1 (cons n2 n3))))))))
+        (build-win-map r1 cur
+          (if (ac/rip-insn-p cur) (map-put acc (dec/decinsn-off cur) (cons prev (cons n1 (cons n2 n3)))) acc)))))
 
   ;; Verify read-only VEX load binding and exact canonical symbol length for `Lx64_c32_*` / `Lx64_c64_*`.
   (def- check-lit-reloc-binding ((ins dec/DecInsn) (snm str) (is64 bool)) -> str
@@ -644,7 +646,7 @@
         (build-vucomi-ok iv (fx+ i 1) n nxt (u8-vec-set out i cur)))))
 
   ;; Audit CFG targets, loop back-edges (including certified IR count bound!), EFLAGS provenance on `vucomis*`, and dominating `#DE` guards with strictly-forward targets on every `OP-IDIV` (H5, M2).
-  (def- audit-cfg-and-idiv ((nm str) (iv (vec dec/DecInsn)) (off-idx (map i64 i64)) (tgts (map i64 i64))
+  (def- audit-cfg-and-idiv ((nm str) (iv (vec dec/DecInsn)) (tgts (map i64 i64))
                             (ps i32-vec) (pc i32-vec) (vok u8-vec) (idx i64) (n i64)
                             (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
     (if (fx>= idx n) (cond
@@ -654,10 +656,10 @@
          (cons (cat "x64_audit: back-edge count " (str be-cnt) " exceeds non-process cap 256 in " nm) errs))
         (t errs)) (let* ((ins (at iv idx)) (op (dec/decinsn-op ins))
              (is-br (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC))))
-             (tidx (if is-br (map-get off-idx (dec/decinsn-target ins)) nil))
-             (is-be (and is-br (not (null tidx)) (fx<= tidx idx)))
+             (tidx (if is-br (or (ac/off-idx iv (dec/decinsn-target ins)) -1) -1))
+             (is-be (and (fx>= tidx 0) (fx<= tidx idx)))
              (be-cap (if (fx>= max-be 0) (fx+ max-be 64) 256)) (e (cond (is-br (cond
-                     ((null tidx) (diag "branch target off-boundary or cross-function" nm ins))
+                     ((fx< tidx 0) (diag "branch target off-boundary or cross-function" nm ins))
                      (is-be
                       (if (or (fx>= be-cnt be-cap) (ac/loop-has-progress-p iv ps pc tidx idx (dec/decinsn-off ins))) ""
                         (diag "unguarded or non-advancing loop back-edge" nm ins)))
@@ -668,7 +670,7 @@
                   ((fx= op (dec/OP-IDIV)) (audit-idiv-guard nm iv idx (dec/decinsn-src1 ins)))
                   ((fx= op (dec/OP-DIV)) (ac/audit-div-guard "x64_audit: " nm iv tgts idx (dec/decinsn-src1 ins)))
                   (t ""))))
-        (audit-cfg-and-idiv nm iv off-idx tgts ps pc vok (fx+ idx 1) n max-be
+        (audit-cfg-and-idiv nm iv tgts ps pc vok (fx+ idx 1) n max-be
                             (if is-be (fx+ be-cnt 1) be-cnt) (ac/add-err errs e)))))
 
   ;; Verify `OP-IDIV` at `idx` (`divisor` in `r-div`) is preceded by `cdq`, dominated by zero & `INT32_MIN/-1` guards, AND BOTH guard `je` branches jump strictly FORWARD past `idiv` (M2!).
@@ -737,8 +739,7 @@
            (co (ir/kernel-chans-out (sc/program-kernel p)))
            (esoff (if-some (pl (lay/layout-find (sc/program-layout p) (sc/program-event-stage p)))
                     (lay/placed-offset pl) -1))
-           (rm0 (map-put (map-put (map-put (map) 7 (ac/ROLE-SLAB)) 6 (ac/ROLE-HOST-IN))
-                         2 (if interleaved (ac/ROLE-HOST-OUT) (ac/ROLE-UNK))))
+           (rm0 (ac/entry-roles 7 6 2 interleaved))
            (e-abi (append (check-proc-abi-bind nm insns) (check-proc-abi-const nm insns 0 ret-set nil)))
            (be-tg (ac/collect-be-targets insns (map))) (be (if (fx= (len be-tg) 0) (map)
                  (ac/role-fix insns rel-map ro-spans slab-sz esoff interleaved rm0 (map) 0))))
@@ -861,7 +862,7 @@
                  (tgts (ac/collect-br-targets insns (map)))
                  (lp (ac/build-loop-prefs iv 0 ni (i32-vec-make (fx+ ni 1) 0) (i32-vec-make (fx+ ni 1) 0)))
                  (vok (build-vucomi-ok iv 0 ni 0 (u8-vec-make ni 0)))
-                 (e3 (audit-cfg-and-idiv nm iv (ac/build-off-idx insns 0 (map)) tgts (car lp) (cdr lp) vok 0 ni max-be 0 nil))
+                 (e3 (audit-cfg-and-idiv nm iv tgts (car lp) (cdr lp) vok 0 ni max-be 0 nil))
                  (e4 (cond ((equal sfx "_position") (audit-position-stores insns 0 nil))
                            ((equal sfx "_prefault") (audit-prefault-ro insns))
                            ((equal sfx "_ring_push_n")

@@ -12,6 +12,7 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -36,17 +37,27 @@
   ;; Format an exact binary64 value from its exact 64-bit IEEE pattern.
   (def- c-f64 ((x f64)) -> str (cat "adsp_u64_to_f64(" (str (fe/f64-bits-u x)) "ull)"))
 
-  ;; Format an IR local or loop variable name as a collision-free C identifier (`v_...`).
-  (def- c-var ((name str)) -> str (cat "v_" (c-ident-safe name 0 "")))
+  ;; True for the bytes that a C identifier can keep (`0-9A-Za-z`).
+  (def- alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))))
 
-  ;; Sanitize bytes i.. of `s` into C identifier characters (`_` and decimal byte tag for non-alnum).
-  (def- c-ident-safe ((s str) (i i64) (acc str)) -> str
-    (if (fx>= i (len s)) acc
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
-                (and (fx>= b 48) (fx<= b 57)))
-          (c-ident-safe s (fx+ i 1) (cat acc (sub s i (fx+ i 1))))
-          (c-ident-safe s (fx+ i 1) (cat acc "_" (str b) "_"))))))
+  ;; Index of the first byte of `s` at or after `i` that is not alphanumeric, or its length.
+  (def- alnum-end ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (alnum-p (byte s i))) (alnum-end s (fx+ i 1)) i))
+
+  ;; Append bytes i.. of `s` as C identifier characters (`_` and decimal byte tag for non-alnum).
+  (def- push-ident! ((sb !strbuf) (s str) (i i64)) -> !strbuf
+    (let* ((j (alnum-end s i)) ((run !strbuf) (strbuf-push-slice! sb s i j)))
+      (if (fx>= j (len s)) run
+        (push-ident! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! run "_") (byte s j)) "_") s (fx+ j 1)))))
+
+  ;; Format an IR local or loop variable name as a collision-free C identifier (`v_...`).
+  (def- c-var ((name str)) -> str
+    (if (fx= (alnum-end name 0) (len name)) (cat "v_" name)
+      (strbuf-to-str (push-ident! (strbuf-push-str! (strbuf-new (fx+ 16 (len name))) "v_") name 0))))
+
+  ;; Join output pieces collected most recent first.
+  (def- join-rev ((acc (list str))) -> str
+    (if (null acc) "" (strbuf-to-str (ih/append-chunks! (strbuf-new 256) (reverse acc)))))
 
   ;; The C11 type name for an IR value type.
   (def- c-ty ((ty ir/Ty)) -> str
@@ -432,8 +443,8 @@
            (emit-stmts p si bd "  ") (if has-k (emit-hoist-stores kpre "") "") "}\n\n")))
 
   ;; Emit all step functions in order (plus `_xf` Instance B clones for crossfading banks).
-  (def- emit-all-steps ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
-    (if (null sts) acc
+  (def- emit-all-steps ((p sc/Program) (sts (list ir/Step)) (si i64) (acc (list str))) -> str
+    (if (null sts) (join-rev acc)
       (let* ((st (car sts))
              (s1 (emit-one-step p st si ""))
              (s2 (if-some (b (sc/step-xf-bank p si))
@@ -442,21 +453,21 @@
                                             (sc/bank-xf-active-state b) (sc/bank-xf-target-state b))
                      si "_xf")
                    "")))
-        (emit-all-steps p (cdr sts) (fx+ si 1) (cat acc s1 s2)))))
+        (emit-all-steps p (cdr sts) (fx+ si 1) (cons s2 (cons s1 acc))))))
 
-  ;; Format one constant-table element literal for element type `el`.
-  (def- const-elem-lit ((el ir/Elem) (v ev/Val)) -> str
+  ;; Append one constant-table element literal for element type `el`.
+  (def- const-elem-lit! ((sb !strbuf) (el ir/Elem) (v ev/Val)) -> !strbuf
     (match el
-      ((ir/EF32) (cat (str (fe/f32-bits (if-match (ev/VF x) v x 0.0))) "u"))
-      ((ir/EF64) (cat (str (fe/f64-bits-u (if-match (ev/VF x) v x 0.0))) "ull"))
-      ((ir/EI32) (c-i32 (if-match (ev/VI i) v i 0)))
-      ((ir/EI64) (c-i64 (if-match (ev/VI i) v i 0)))
-      ((ir/EI16) (str (if-match (ev/VI i) v i 0)))))
+      ((ir/EF32) (strbuf-push-str! (strbuf-push-i64! sb (fe/f32-bits (if-match (ev/VF x) v x 0.0))) "u"))
+      ((ir/EF64) (strbuf-push-str! (strbuf-push-str! sb (str (fe/f64-bits-u (if-match (ev/VF x) v x 0.0)))) "ull"))
+      ((ir/EI32) (strbuf-push-str! sb (c-i32 (if-match (ev/VI i) v i 0))))
+      ((ir/EI64) (strbuf-push-str! sb (c-i64 (if-match (ev/VI i) v i 0))))
+      ((ir/EI16) (strbuf-push-str! sb (str (if-match (ev/VI i) v i 0))))))
 
   ;; Append a comma-separated literal table without copying its accumulated prefix.
   (def- emit-const-elems! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
     (if (null vs) sb
-      (let (((lit !strbuf) (strbuf-push-str! sb (const-elem-lit el (car vs)))))
+      (let (((lit !strbuf) (const-elem-lit! sb el (car vs))))
         (if (null (cdr vs)) lit
           (emit-const-elems! (strbuf-push-str! lit ", ") el (cdr vs))))))
 
@@ -576,13 +587,13 @@
     (cat "static int32_t _adsp_i_apply_param(uint8_t *slab, uint32_t id, double value) {\n"
          "  (void)slab; (void)value;\n"
          "  switch (id) {\n"
-         (emit-param-cases p (sc/program-params p) "")
+         (emit-param-cases p (sc/program-params p) nil)
          "  default: return -2;\n"
          "  }\n}\n\n"))
 
   ;; Emit switch cases for each ParamSpec.
-  (def- emit-param-cases ((p sc/Program) (ps (list sc/ParamSpec)) (acc str)) -> str
-    (if (null ps) acc
+  (def- emit-param-cases ((p sc/Program) (ps (list sc/ParamSpec)) (acc (list str))) -> str
+    (if (null ps) (join-rev acc)
       (let* ((pr (car ps))
              (eb (if (sc/paramspec-f32-p pr) 4 8))
              (off (fx+ (es/slab-off-or0 p (sc/paramspec-region pr)) (fx* (sc/paramspec-index pr) eb)))
@@ -590,43 +601,43 @@
                    (cat "adsp_wr_f32(slab, " (str off) "u, (float)v);")
                    (cat "adsp_wr_f64(slab, " (str off) "u, v);"))))
         (emit-param-cases p (cdr ps)
-          (cat acc "  case " (str (sc/paramspec-id pr)) "u: {\n"
+          (cons (cat "  case " (str (sc/paramspec-id pr)) "u: {\n"
                "    double lo = " (c-f64 (sc/paramspec-lo pr)) "; double hi = " (c-f64 (sc/paramspec-hi pr))
                "; double df = " (c-f64 (sc/paramspec-def pr)) ";\n"
                "    double v = (value != value) ? df : (value < lo) ? lo : (value > hi) ? hi : value;\n"
-               "    " wr " return 0;\n  }\n")))))
+               "    " wr " return 0;\n  }\n") acc)))))
 
   ;; Emit default writes for parameters in `init`.
-  (def- emit-init-params ((ps (list sc/ParamSpec)) (acc str)) -> str
-    (if (null ps) acc
+  (def- emit-init-params ((ps (list sc/ParamSpec)) (acc (list str))) -> str
+    (if (null ps) (join-rev acc)
       (let ((pr (car ps)))
         (emit-init-params (cdr ps)
-          (cat acc "  (void)_adsp_i_apply_param(b, " (str (sc/paramspec-id pr)) "u, " (c-f64 (sc/paramspec-def pr)) ");\n")))))
+          (cons (cat "  (void)_adsp_i_apply_param(b, " (str (sc/paramspec-id pr)) "u, " (c-f64 (sc/paramspec-def pr)) ");\n") acc)))))
 
   ;; Emit default writes for tables in `init`.
-  (def- emit-init-tables ((p sc/Program) (ts (list sc/TableSpec)) (acc str)) -> str
-    (if (null ts) acc
+  (def- emit-init-tables ((p sc/Program) (ts (list sc/TableSpec)) (acc (list str))) -> str
+    (if (null ts) (join-rev acc)
       (let ((tb (car ts)))
         (if (null (sc/tablespec-defaults tb)) (emit-init-tables p (cdr ts) acc)
           (emit-init-tables p (cdr ts)
-            (cat acc (emit-table-def-writes (es/slab-off-or0 p (sc/tablespec-region tb)) (sc/tablespec-defaults tb) 0 "")
+            (cons (cat (emit-table-def-writes (es/slab-off-or0 p (sc/tablespec-region tb)) (sc/tablespec-defaults tb) 0 nil)
                  (if (fx> (sc/tablespec-mirror tb) 0)
                    (cat "  for (uint32_t _m = 0; _m < " (str (sc/tablespec-mirror tb)) "u; _m++) { adsp_wr_f32(b, "
                         (str (es/slab-off-or0 p (sc/tablespec-region tb))) "u + (size_t)(" (str (sc/tablespec-length tb))
                         "u + _m) * 4u, adsp_rd_f32(b, " (str (es/slab-off-or0 p (sc/tablespec-region tb)))
                         "u + (size_t)_m * 4u)); __asm__ volatile(\"\" : \"+m\"(b[0])); }\n")
-                   "")))))))
+                   "")) acc))))))
 
   ;; Emit default floats for one table.
-  (def- emit-table-def-writes ((base i64) (ds (list f64)) (i i64) (acc str)) -> str
-    (if (null ds) acc
+  (def- emit-table-def-writes ((base i64) (ds (list f64)) (i i64) (acc (list str))) -> str
+    (if (null ds) (join-rev acc)
       (emit-table-def-writes base (cdr ds) (fx+ i 1)
-        (cat acc "  adsp_wr_f32(b, " (str (fx+ base (fx* i 4))) "u, " (c-f32 (car ds)) ");\n"))))
+        (cons (cat "  adsp_wr_f32(b, " (str (fx+ base (fx* i 4))) "u, " (c-f32 (car ds)) ");\n") acc))))
 
   ;; Emit static logical-to-physical map tables and bank helpers (including crossfade starters).
   (def- emit-bank-helpers ((p sc/Program)) -> str
     (let* ((bs (sc/program-banks p))
-           (maps (emit-bank-l2p bs ""))
+           (maps (emit-bank-l2p bs nil))
            (vals (emit-bank-validators p bs ""))
            (xfs (emit-bank-xf-starters p bs (bank-sched-base p) ""))
            (set-fn (emit-bank-set-helper p bs))
@@ -681,16 +692,16 @@
                    "}\n\n")))))))
 
   ;; Emit `static const uint32_t _adsp_i_bank_l2p_<id>[]`.
-  (def- emit-bank-l2p ((bs (list sc/BankSpec)) (acc str)) -> str
-    (if (null bs) acc
+  (def- emit-bank-l2p ((bs (list sc/BankSpec)) (acc (list str))) -> str
+    (if (null bs) (join-rev acc)
       (let ((b (car bs)))
         (emit-bank-l2p (cdr bs)
-          (cat acc "static const uint32_t _adsp_i_bank_l2p_" (str (sc/bankspec-id b)) "[" (str (sc/bankspec-size b))
-               "] = { " (u32-list (sc/bankspec-log-to-phys b) t "") " };\n")))))
+          (cons (cat "static const uint32_t _adsp_i_bank_l2p_" (str (sc/bankspec-id b)) "[" (str (sc/bankspec-size b))
+               "] = { " (u32-list (sc/bankspec-log-to-phys b) t nil) " };\n") acc)))))
 
   ;; Join i64 list as C uint32_t literals.
-  (def- u32-list ((xs (list i64)) (first bool) (acc str)) -> str
-    (if (null xs) acc (u32-list (cdr xs) nil (cat acc (if first "" ", ") (str (car xs)) "u"))))
+  (def- u32-list ((xs (list i64)) (first bool) (acc (list str))) -> str
+    (if (null xs) (join-rev acc) (u32-list (cdr xs) nil (cons (cat (if first "" ", ") (str (car xs)) "u") acc))))
 
   ;; Emit validators for each bank: both from `const double *` (for `bank_set`) and from slab stage (for groups).
   (def- emit-bank-validators ((p sc/Program) (bs (list sc/BankSpec)) (acc str)) -> str
@@ -813,13 +824,13 @@
     (if (null bs) acc
       (let* ((bk (car bs)) (id (str (sc/bankspec-id bk)))
              (aoff (str (es/slab-off-or0 p (sc/bankspec-active bk)))))
-        (emit-init-banks p (cdr bs) (cat acc (emit-bank-def-writes id aoff (sc/bankspec-defaults bk) 0 ""))))))
+        (emit-init-banks p (cdr bs) (cat acc (emit-bank-def-writes id aoff (sc/bankspec-defaults bk) 0 nil))))))
 
   ;; Emit default coefficients for one bank in `init`.
-  (def- emit-bank-def-writes ((id str) (aoff str) (ds (list f64)) (i i64) (acc str)) -> str
-    (if (null ds) acc
+  (def- emit-bank-def-writes ((id str) (aoff str) (ds (list f64)) (i i64) (acc (list str))) -> str
+    (if (null ds) (join-rev acc)
       (emit-bank-def-writes id aoff (cdr ds) (fx+ i 1)
-        (cat acc "  adsp_wr_f32(b, " aoff "u + (size_t)_adsp_i_bank_l2p_" id "[" (str i) "] * 4u, " (c-f32 (car ds)) ");\n"))))
+        (cons (cat "  adsp_wr_f32(b, " aoff "u + (size_t)_adsp_i_bank_l2p_" id "[" (str i) "] * 4u, " (c-f32 (car ds)) ");\n") acc))))
 
   ;; Emit custom-event validation condition for single events.
   (def- emit-custom-ev-cond ((cs (list (pair i64 i64))) (first bool) (acc str)) -> str
@@ -1629,8 +1640,8 @@
         "  uint8_t *b = (uint8_t *)slab;\n"
         "  adsp_zero_bytes(b, (size_t)ADSP_SLAB_BYTES);\n"
         (strbuf-to-str (emit-all-resets! (strbuf-new 64) p (sc/program-resets p)))
-        (emit-init-params (sc/program-params p) "")
-        (emit-init-tables p (sc/program-tables p) "")
+        (emit-init-params (sc/program-params p) nil)
+        (emit-init-tables p (sc/program-tables p) nil)
         (emit-init-banks p (sc/program-banks p) "")
         "  adsp_wr_i32(b, (size_t)ADSP_OFF_SCHED, (int32_t)sample_rate);\n"
         "  adsp_wr_u32(b, 0u, ADSP_HDR_MAGIC);\n"
@@ -1731,7 +1742,7 @@
                (emit-constants p)
                (strbuf-to-str (emit-const-tables! (strbuf-new 256) p (sc/program-consts p)))
                "\n"
-               (emit-all-steps p (ir/kernel-steps (sc/program-kernel p)) 0 "")
+               (emit-all-steps p (ir/kernel-steps (sc/program-kernel p)) 0 nil)
                (emit-param-helper p)
                (emit-bank-helpers p)
                (emit-ring-and-drain p)

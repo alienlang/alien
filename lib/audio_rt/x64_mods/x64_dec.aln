@@ -236,96 +236,100 @@
   ;; True for the packed or scalar FP arithmetic opcodes add/sub/mul/div/min/max/sqrt/and/xor.
   (def- fp-arith-p ((opc i64)) -> bool (in? opc 88 92 89 94 93 95 81 84 87))
 
-  ;; Classify VEX `map=1 (0F)` opcode into `(op width has-imm8 is-store)`, or `nil` if forbidden.
-  (def- vex-map1-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+  ;; Class word of a VEX opcode: `op`, operand width `w`, `ib` = 1 with a trailing imm8, `st` = 1 for a store.
+  (def- vcls ((op i64) (w i64) (ib i64) (st i64)) -> i64
+    (fxor op (fxor (fxshl w 8) (fxor (fxshl ib 16) (fxshl st 17)))))
+
+  ;; Classify VEX `map=1 (0F)` opcode into a `vcls` word, or `-1` if forbidden.
+  (def- vex-map1-class ((pp i64) (opc i64) (w i64)) -> i64
     (let ((pp01 (in? pp 0 1)) (pp12 (in? pp 1 2)))
       (cond
-        ((and (fx= opc 119) (fx= pp 0)) (list (OP-VZEROUPPER) 0 0 0))
-        ((and (fx= opc 174) (fx= pp 0)) (list (OP-VLDMXCSR) 4 0 0))   ;; vstmxcsr/vldmxcsr (split on reg-field)
+        ((and (fx= opc 119) (fx= pp 0)) (vcls (OP-VZEROUPPER) 0 0 0))
+        ((and (fx= opc 174) (fx= pp 0)) (vcls (OP-VLDMXCSR) 4 0 0))   ;; vstmxcsr/vldmxcsr (split on reg-field)
         ;; Load and store pairs of vmovups/ss/sd, vmovaps/apd, vmovdqa/dqu, then vmovd/q xmm, r and r, xmm
-        ((and (in? opc 16 17) (in? pp 0 2 3)) (list (OP-VMOV) (pp-width pp) 0 (fx- opc 16)))
-        ((and (in? opc 40 41) pp01) (list (OP-VMOV) 16 0 (fx- opc 40)))
-        ((and (in? opc 111 127) pp12) (list (OP-VMOV) 16 0 (if (fx= opc 127) 1 0)))
-        ((and (in? opc 110 126) (fx= pp 1)) (list (OP-VMOV) (if (fx= w 1) 8 4) 0 (if (fx= opc 126) 1 0)))
-        ((fp-arith-p opc) (list (OP-VFP) (pp-width pp) 0 0))
+        ((and (in? opc 16 17) (in? pp 0 2 3)) (vcls (OP-VMOV) (pp-width pp) 0 (fx- opc 16)))
+        ((and (in? opc 40 41) pp01) (vcls (OP-VMOV) 16 0 (fx- opc 40)))
+        ((and (in? opc 111 127) pp12) (vcls (OP-VMOV) 16 0 (if (fx= opc 127) 1 0)))
+        ((and (in? opc 110 126) (fx= pp 1)) (vcls (OP-VMOV) (if (fx= w 1) 8 4) 0 (if (fx= opc 126) 1 0)))
+        ((fp-arith-p opc) (vcls (OP-VFP) (pp-width pp) 0 0))
         ;; vcmp* / vucomi*
-        ((fx= opc 194) (list (OP-VCMP) (pp-width pp) 1 0))
-        ((and (fx= opc 46) pp01) (list (OP-VUCOMI) (if (fx= pp 0) 4 8) 0 0))
+        ((fx= opc 194) (vcls (OP-VCMP) (pp-width pp) 1 0))
+        ((and (fx= opc 46) pp01) (vcls (OP-VUCOMI) (if (fx= pp 0) 4 8) 0 0))
         ;; Conversions: vcvtss2sd/sd2ss/ttss2si/ttsd2si/si2ss/si2sd
-        ((and (in? opc 90 44 42) (in? pp 2 3)) (list (OP-VCVT) (pp-width pp) 0 0))
-        ((and (fx= opc 18) (fx= pp 3)) (list (OP-VSHUF) 16 0 0)) ;; vmovddup
-        ((and (fx= opc 198) pp01) (list (OP-VSHUF) 16 1 0)) ;; vshufps/pd
-        ((not (fx= pp 1)) nil)
+        ((and (in? opc 90 44 42) (in? pp 2 3)) (vcls (OP-VCVT) (pp-width pp) 0 0))
+        ((and (fx= opc 18) (fx= pp 3)) (vcls (OP-VSHUF) 16 0 0)) ;; vmovddup
+        ((and (fx= opc 198) pp01) (vcls (OP-VSHUF) 16 1 0)) ;; vshufps/pd
+        ((not (fx= pp 1)) -1)
         ;; Packed integer ALU: vpand/n/or/xor, 16-bit add/sub/sat/mul, 32-bit add/sub/cmp/maddwd; then vpsrad
-        ((in? opc 219 223 235 239 253 249 237 233 213 254 250 118 102 245) (list (OP-VINT) 16 0 0))
-        ((fx= opc 114) (list (OP-VINT) 16 1 0))
+        ((in? opc 219 223 235 239 253 249 237 233 213 254 250 118 102 245) (vcls (OP-VINT) 16 0 0))
+        ((fx= opc 114) (vcls (OP-VINT) 16 1 0))
         ;; Shuffles: vunpcklpd/hpd, then vpshufd/vpinsrw/vpextrw
-        ((in? opc 20 21) (list (OP-VSHUF) 16 0 0))
-        ((in? opc 112 196 197) (list (OP-VSHUF) 16 1 0))
-        (t nil))))
+        ((in? opc 20 21) (vcls (OP-VSHUF) 16 0 0))
+        ((in? opc 112 196 197) (vcls (OP-VSHUF) 16 1 0))
+        (t -1))))
 
   ;; Classify VEX `map=2 (0F38)` opcode.
-  (def- vex-map2-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+  (def- vex-map2-class ((pp i64) (opc i64) (w i64)) -> i64
     (cond
-      ((not (fx= pp 1)) nil)
-      ((in? opc 64 41) (list (OP-VINT) 16 0 0)) ;; vpmulld / vpcmpeqq
-      ((not (fx= w 0)) nil)
-      ((in? opc 152 168 184 156 172 188) (list (OP-VFMA) 16 0 0)) ;; vfmadd/vfnmadd*ps
-      ((in? opc 153 169 185 157 173 189) (list (OP-VFMA) 4 0 0)) ;; vfmadd/vfnmadd*ss
-      ((in? opc 24 88 89 121) (list (OP-VSHUF) 16 0 0)) ;; vbroadcastss / vpbroadcastd/q/w
-      (t nil)))
+      ((not (fx= pp 1)) -1)
+      ((in? opc 64 41) (vcls (OP-VINT) 16 0 0)) ;; vpmulld / vpcmpeqq
+      ((not (fx= w 0)) -1)
+      ((in? opc 152 168 184 156 172 188) (vcls (OP-VFMA) 16 0 0)) ;; vfmadd/vfnmadd*ps
+      ((in? opc 153 169 185 157 173 189) (vcls (OP-VFMA) 4 0 0)) ;; vfmadd/vfnmadd*ss
+      ((in? opc 24 88 89 121) (vcls (OP-VSHUF) 16 0 0)) ;; vbroadcastss / vpbroadcastd/q/w
+      (t -1)))
 
   ;; Classify VEX `map=3 (0F3A)` opcode (all take imm8 or is4).
-  (def- vex-map3-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+  (def- vex-map3-class ((pp i64) (opc i64) (w i64)) -> i64
     (cond
-      ((not (fx= pp 1)) nil)
+      ((not (fx= pp 1)) -1)
       ;; vpextrd/q (store when mem) and vpinsrd/q
-      ((in? opc 22 34) (list (OP-VSHUF) (if (fx= w 1) 8 4) 1 (if (fx= opc 22) 1 0)))
-      ((not (fx= w 0)) nil)
-      ((in? opc 74 75 76) (list (OP-VBLEND) 16 1 0)) ;; vblendvps/pd/vpblendvb
-      ((in? opc 4 33) (list (OP-VSHUF) 16 1 0)) ;; vpermilps / vinsertps
-      ((fx= opc 10) (list (OP-VFP) 4 1 0)) ;; vroundss
-      (t nil)))
+      ((in? opc 22 34) (vcls (OP-VSHUF) (if (fx= w 1) 8 4) 1 (if (fx= opc 22) 1 0)))
+      ((not (fx= w 0)) -1)
+      ((in? opc 74 75 76) (vcls (OP-VBLEND) 16 1 0)) ;; vblendvps/pd/vpblendvb
+      ((in? opc 4 33) (vcls (OP-VSHUF) 16 1 0)) ;; vpermilps / vinsertps
+      ((fx= opc 10) (vcls (OP-VFP) 4 1 0)) ;; vroundss
+      (t -1)))
 
   ;; Classify 256-bit (`VEX.L=1`) `map=1 (0F)` opcode (closed packed AVX/AVX2 whitelist; rejects scalar/MXCSR/vzeroupper).
-  (def- vex256-map1-class ((pp i64) (opc i64)) -> (list i64)
+  (def- vex256-map1-class ((pp i64) (opc i64)) -> i64
     (let ((pp01 (in? pp 0 1)))
       (cond
         ;; Load and store pairs of vmovups, vmovaps/apd, vmovdqa/dqu ymm
-        ((and (in? opc 16 17) (fx= pp 0)) (list (OP-VMOV) 32 0 (fx- opc 16)))
-        ((and (in? opc 40 41) pp01) (list (OP-VMOV) 32 0 (fx- opc 40)))
-        ((and (in? opc 111 127) (in? pp 1 2)) (list (OP-VMOV) 32 0 (if (fx= opc 127) 1 0)))
-        ((and pp01 (fp-arith-p opc)) (list (OP-VFP) 32 0 0)) ;; scalar `pp=2,3` rejected fail-closed
-        ((and (fx= opc 194) pp01) (list (OP-VCMP) 32 1 0)) ;; vcmpps/pd ymm
-        ((and (fx= opc 198) pp01) (list (OP-VSHUF) 32 1 0)) ;; vshufps/pd ymm
-        ((and (fx= opc 91) (in? pp 0 2)) (list (OP-VCVT) 32 0 0)) ;; vcvtdq2ps / vcvttps2dq ymm
-        ((and (fx= pp 1) (in? opc 219 223 235 239 254 250 118 102)) (list (OP-VINT) 32 0 0)) ;; AVX2 integer ALU
-        (t nil))))
+        ((and (in? opc 16 17) (fx= pp 0)) (vcls (OP-VMOV) 32 0 (fx- opc 16)))
+        ((and (in? opc 40 41) pp01) (vcls (OP-VMOV) 32 0 (fx- opc 40)))
+        ((and (in? opc 111 127) (in? pp 1 2)) (vcls (OP-VMOV) 32 0 (if (fx= opc 127) 1 0)))
+        ((and pp01 (fp-arith-p opc)) (vcls (OP-VFP) 32 0 0)) ;; scalar `pp=2,3` rejected fail-closed
+        ((and (fx= opc 194) pp01) (vcls (OP-VCMP) 32 1 0)) ;; vcmpps/pd ymm
+        ((and (fx= opc 198) pp01) (vcls (OP-VSHUF) 32 1 0)) ;; vshufps/pd ymm
+        ((and (fx= opc 91) (in? pp 0 2)) (vcls (OP-VCVT) 32 0 0)) ;; vcvtdq2ps / vcvttps2dq ymm
+        ((and (fx= pp 1) (in? opc 219 223 235 239 254 250 118 102)) (vcls (OP-VINT) 32 0 0)) ;; AVX2 integer ALU
+        (t -1))))
 
   ;; Classify 256-bit (`VEX.L=1`) `map=2 (0F38)` opcode (packed FMA3 + broadcastss/d only).
-  (def- vex256-map2-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+  (def- vex256-map2-class ((pp i64) (opc i64) (w i64)) -> i64
     (cond
-      ((or (not (fx= pp 1)) (not (fx= w 0))) nil)
-      ((in? opc 152 168 184 156 172 188) (list (OP-VFMA) 32 0 0)) ;; vfmadd/vfnmadd{132,213,231}ps ymm
-      ((in? opc 24 88) (list (OP-VSHUF) 4 0 0)) ;; vbroadcastss / vpbroadcastd ymm
-      (t nil)))
+      ((or (not (fx= pp 1)) (not (fx= w 0))) -1)
+      ((in? opc 152 168 184 156 172 188) (vcls (OP-VFMA) 32 0 0)) ;; vfmadd/vfnmadd{132,213,231}ps ymm
+      ((in? opc 24 88) (vcls (OP-VSHUF) 4 0 0)) ;; vbroadcastss / vpbroadcastd ymm
+      (t -1)))
 
   ;; Classify 256-bit (`VEX.L=1`) `map=3 (0F3A)` opcode (packed vblendv/vpermilps/vperm2f128/vpalignr/vblendps/vinsert/vextract).
-  (def- vex256-map3-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+  (def- vex256-map3-class ((pp i64) (opc i64) (w i64)) -> i64
     (cond
-      ((or (not (fx= pp 1)) (not (fx= w 0))) nil)
-      ((in? opc 74 75) (list (OP-VBLEND) 32 1 0)) ;; vblendvps/pd ymm
-      ((in? opc 4 6 12 15) (list (OP-VSHUF) 32 1 0)) ;; vpermilps/vperm2f128/vblendps/vpalignr
-      ((in? opc 24 25) (list (OP-VSHUF) 16 1 (fx- opc 24))) ;; vinsertf128 (m128 source), vextractf128 (m128 store)
-      (t nil)))
+      ((or (not (fx= pp 1)) (not (fx= w 0))) -1)
+      ((in? opc 74 75) (vcls (OP-VBLEND) 32 1 0)) ;; vblendvps/pd ymm
+      ((in? opc 4 6 12 15) (vcls (OP-VSHUF) 32 1 0)) ;; vpermilps/vperm2f128/vblendps/vpalignr
+      ((in? opc 24 25) (vcls (OP-VSHUF) 16 1 (fx- opc 24))) ;; vinsertf128 (m128 source), vextractf128 (m128 store)
+      (t -1)))
 
   ;; Classify a VEX opcode by vector length `vl` and opcode map `mp`.
-  (def- vex-class ((vl i64) (mp i64) (pp i64) (opc i64) (w i64)) -> (list i64)
+  (def- vex-class ((vl i64) (mp i64) (pp i64) (opc i64) (w i64)) -> i64
     (cond
       ((fx= mp 1) (if (fx= vl 0) (vex-map1-class pp opc w) (vex256-map1-class pp opc)))
       ((fx= mp 2) (if (fx= vl 0) (vex-map2-class pp opc w) (vex256-map2-class pp opc w)))
       ((fx= mp 3) (if (fx= vl 0) (vex-map3-class pp opc w) (vex256-map3-class pp opc w)))
-      (t nil)))
+      (t -1)))
 
   ;; Decode a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX instruction starting at `off`.
   (def- decode-vex ((bs str) (off i64) (lim i64) (mode i64)) -> (res/Result DecInsn str)
@@ -349,10 +353,10 @@
                 (opc (byte bs (fx- p1 1)))
                 (cls (vex-class vl mp pp opc w)))
            (cond
-             ((null cls)
+             ((fx< cls 0)
               (res/Err (cat "x64_dec: disallowed VEX opcode map=" (str mp) " L=" (str vl) " pp=" (str pp)
                             " opc=" (str opc) " at " (str off))))
-             ((fx= (car cls) (OP-VZEROUPPER))
+             ((fx= (fxand cls 255) (OP-VZEROUPPER))
               (if (and (fx= vvvv 0) (fx= rx 0) (fx= w 0))
                 (res/Ok (make-DecInsn off (fx- p1 off) (OP-VZEROUPPER) t t -1 -1 -1 0 -1 nil nil -1 -1 1 0 -1
                                        0 0 -1 opc))
@@ -365,12 +369,12 @@
               (res/Err (cat "x64_dec: non-zero vvvv (#UD) on 256-bit VEX op at " (str off))))
              (t
               (modrm m
-                (let* ((op0 (nth 0 cls))
+                (let* ((op0 (fxand cls 255))
                        (mem (MemOp-mem m))
                        ;; xmm op with m32 source
                        (m32 (and mem (or (and (fx= mp 2) (fx= opc 24)) (and (fx= mp 3) (fx= opc 33)))))
-                       (has-ib (fx= (nth 2 cls) 1))
-                       (st-p (fx= (nth 3 cls) 1))
+                       (has-ib (not (fx= (fxand cls 65536) 0)))
+                       (st-p (not (fx= (fxand cls 131072) 0)))
                        (end (if has-ib (fx+ (MemOp-next m) 1) (MemOp-next m))))
                   (cond
                     ((fx> end lim) (res/Err "x64_dec: truncated VEX imm8"))
@@ -389,7 +393,7 @@
                                     (MemOp-rm m))
                                    (t (MemOp-reg m)))))
                        (check-redzone
-                         (mk-mem-insn off end op t t dst vvvv (MemOp-rm m) (if m32 4 (nth 1 cls)) pp m
+                         (mk-mem-insn off end op t t dst vvvv (MemOp-rm m) (if m32 4 (fxand (fxshr cls 8) 255)) pp m
                                       (and mem (or st-p (fx= op (OP-VSTMXCSR))))
                                       (if has-ib (byte bs (MemOp-next m)) 0) opc)
                          (MODE-DIRECT))))))))))))))

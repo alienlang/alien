@@ -260,26 +260,26 @@
           (collect-branch-targets (cdr insns) acc)))))
 
   ;; BFS CFG reachability inside `iv` from worklist `wl` while blocking `avoid` (`-1` = block none) in O(N log N).
-  (def- cfg-reach-avoid ((iv (vec dec/DecInsn)) (off-idx (map i64 i64)) (n i64)
+  (def- cfg-reach-avoid ((iv (vec dec/DecInsn)) (n i64)
                          (wl (list i64)) (vis (map i64 bool)) (avoid i64)) -> (map i64 bool)
     (if (null wl) vis (let ((cur (car wl)) (rest (cdr wl)))
         (if (or (fx< cur 0) (fx>= cur n) (fx= cur avoid) (not (null (map-get vis cur))))
-          (cfg-reach-avoid iv off-idx n rest vis avoid) (let* ((ins (at iv cur))
+          (cfg-reach-avoid iv n rest vis avoid) (let* ((ins (at iv cur))
                  (op (dec/decinsn-op ins)) (nxt (cond
                      ((fx= op (dec/OP-RET)) rest)
                      ((fx= op (dec/OP-JMP)) (if-some
-                        (ti (map-get off-idx (dec/decinsn-target ins))) (cons ti rest)
+                        (ti (ac/off-idx iv (dec/decinsn-target ins))) (cons ti rest)
                         rest))
                      ((fx= op (dec/OP-JCC)) (let ((r1 (cons (fx+ cur 1) rest))) (if-some
-                          (ti (map-get off-idx (dec/decinsn-target ins))) (cons ti r1)
+                          (ti (ac/off-idx iv (dec/decinsn-target ins))) (cons ti r1)
                           r1)))
                      (t (cons (fx+ cur 1) rest)))))
-            (cfg-reach-avoid iv off-idx n nxt (map-put vis cur t) avoid))))))
+            (cfg-reach-avoid iv n nxt (map-put vis cur t) avoid))))))
 
   ;; BFS CFG reachability inside `iv` from worklist `wl`, returning visited instruction-index map.
-  (def- cfg-reach ((iv (vec dec/DecInsn)) (off-idx (map i64 i64)) (n i64)
+  (def- cfg-reach ((iv (vec dec/DecInsn)) (n i64)
                    (wl (list i64)) (vis (map i64 bool))) -> (map i64 bool)
-    (cfg-reach-avoid iv off-idx n wl vis -1))
+    (cfg-reach-avoid iv n wl vis -1))
 
   ;; True when `ins` zeroes all of GPR `reg` via 32/64-bit `xor reg, reg` or `mov reg, 0` (8/16-bit forms keep upper bits).
   (def- is-zero-reg-p ((ins dec/DecInsn) (reg i64)) -> bool
@@ -330,7 +330,6 @@
   ;; Verify all 4 CPUID/XGETBV predicates, exact branch polarities (`jb`, `jne`, `jne`, `je`), and CFG dominance inside `__<pfx>_x64_probe_isa` (H3).
   (def- audit-probe-cfg ((insns (list dec/DecInsn)) (rel-map (map i64 od/DecReloc)) (bss-idx i64)) -> (list str)
     (let* ((iv (ac/insns-to-vec insns)) (n (len iv))
-           (off-idx (ac/build-off-idx insns 0 (map)))
            (targets (collect-branch-targets insns (map)))
            ;; 1. Leaf 0: `xor eax, eax; [xor ecx, ecx;] cpuid` -> `cmp eax, 7` -> `jb fail`
            (c0 (find-idx-from iv 0 n (lambda ((x dec/DecInsn)) -> bool (op-p x (dec/OP-CPUID)))))
@@ -385,11 +384,11 @@
                ;; Must have exact store-2 immediately at `pass-idx + 1`, with `pass-idx` NOT a branch target, AND strictly dominated from entry `0` by all 4 checks (`c0`, `c1`, `xg`, `c7`)!
                (s2s (filter-store-val sts 2 nil)) (dom-ok (and (fx< s2-idx n)
                             (null (map-get targets (dec/decinsn-off (at iv pass-idx))))
-                            (not (null (map-get (cfg-reach iv off-idx n (list 0) (map)) s2-idx)))
-                            (null (map-get (cfg-reach-avoid iv off-idx n (list 0) (map) c0) s2-idx))
-                            (null (map-get (cfg-reach-avoid iv off-idx n (list 0) (map) c1) s2-idx))
-                            (null (map-get (cfg-reach-avoid iv off-idx n (list 0) (map) xg) s2-idx))
-                            (null (map-get (cfg-reach-avoid iv off-idx n (list 0) (map) c7) s2-idx))))
+                            (not (null (map-get (cfg-reach iv n (list 0) (map)) s2-idx)))
+                            (null (map-get (cfg-reach-avoid iv n (list 0) (map) c0) s2-idx))
+                            (null (map-get (cfg-reach-avoid iv n (list 0) (map) c1) s2-idx))
+                            (null (map-get (cfg-reach-avoid iv n (list 0) (map) xg) s2-idx))
+                            (null (map-get (cfg-reach-avoid iv n (list 0) (map) c7) s2-idx))))
                (e-s2 (cond
                        ((not (and (fx= (len s2s) 1) (fx= (car s2s) s2-idx)))
                         (list "x64_audit_c11: probe must have exactly one store-2 immediately after passing AVX2 EBX[5] check"))
@@ -397,16 +396,16 @@
                         (list "x64_audit_c11: probe store-2 is not strictly dominated from entry by all 4 CPUID/XGETBV checks"))
                        (t nil)))
                ;; Check ALL 4 fail targets cannot reach store-2 and DO reach store-1!
-               (f1 (map-get off-idx (dec/decinsn-target (at iv (fx+ c0 2)))))
-               (f2 (map-get off-idx (dec/decinsn-target (at iv (fx+ c1 3)))))
-               (f3 (map-get off-idx (dec/decinsn-target (at iv (fx+ xg 3)))))
-               (f4 (map-get off-idx (dec/decinsn-target (at iv (fx+ c7 2)))))
+               (f1 (ac/off-idx iv (dec/decinsn-target (at iv (fx+ c0 2)))))
+               (f2 (ac/off-idx iv (dec/decinsn-target (at iv (fx+ c1 3)))))
+               (f3 (ac/off-idx iv (dec/decinsn-target (at iv (fx+ xg 3)))))
+               (f4 (ac/off-idx iv (dec/decinsn-target (at iv (fx+ c7 2)))))
                (e-f (if (or (null f1) (null f2) (null f3) (null f4))
                       (list "x64_audit_c11: probe failing branch target off-boundary")
-                      (let* ((ef1 (check-fail-reach sts (cfg-reach iv off-idx n (list f1) (map)) nil))
-                             (ef2 (check-fail-reach sts (cfg-reach iv off-idx n (list f2) (map)) nil))
-                             (ef3 (check-fail-reach sts (cfg-reach iv off-idx n (list f3) (map)) nil))
-                             (ef4 (check-fail-reach sts (cfg-reach iv off-idx n (list f4) (map)) nil)))
+                      (let* ((ef1 (check-fail-reach sts (cfg-reach iv n (list f1) (map)) nil))
+                             (ef2 (check-fail-reach sts (cfg-reach iv n (list f2) (map)) nil))
+                             (ef3 (check-fail-reach sts (cfg-reach iv n (list f3) (map)) nil))
+                             (ef4 (check-fail-reach sts (cfg-reach iv n (list f4) (map)) nil)))
                         (ac/add-err (ac/add-err (ac/add-err (ac/add-err nil ef1) ef2) ef3) ef4)))))
           (append e-st (append e-s2 e-f))))))
 

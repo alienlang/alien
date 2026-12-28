@@ -9,32 +9,26 @@
     ;; Host pointer roles
     H-POS H-DATA H-COEFFS H-EVS H-IN-ARR H-OUT-ARR H-IN-CH H-OUT-CH
     ;; Symbolic provenance tags
-    S-FRAMES S-PROD S-PROD-N S-CONS S-DRAIN-CUR S-POS S-POS-F S-SEG-START S-SEG-LEN
-    S-FR S-STAGED S-EV-IDX S-N S-PARAM-OFF S-VEC-IDX
+    S-FRAMES S-PROD S-PROD-N S-DRAIN-CUR S-POS S-POS-F S-SEG-LEN
+    S-EV-IDX S-PARAM-OFF
     S-EV-MEM S-FPCR S-FPCR-CLEAN S-FPCR-MASK S-FPSR S-EV-HEAD
     ;; ADTs & structs
     AVal AVBot AVDirty32 AVU32 AVRange32 AVConst AVRange AVSlab AVSlabDyn AVRo AVRoDyn AVHost AVSym AVTop
-    NZState NZNone NZCmp NZFcmp NZOther SlotVal make-slotval slotval-width slotval-val
-    BState make-bstate bstate-regs bstate-slots bstate-reg-src bstate-nz bstate-nz-used bstate-nz-pure
-    bstate-fr-adm bstate-vec-rem bstate-seg-ok bstate-ev-ok bstate-ge-lhs bstate-ge-rhs bstate-bud-st bstate-fpcr-dirty
-    bstate-saw-ring-wr bstate-saw-prod-pub bstate-saw-evs-wr bstate-saw-cons-pub bstate-saw-pos-pub
-    bstate-saw-init-pub
-    bstate-with-regs bstate-with-slots bstate-with-reg-src bstate-with-nz-used bstate-with-vec-rem bstate-with-bud-st
-    bstate-with-fpcr-dirty bstate-with-saw-ring-wr bstate-with-saw-prod-pub bstate-with-saw-evs-wr
-    bstate-with-saw-cons-pub bstate-with-saw-pos-pub bstate-with-saw-init-pub
-    A64FlowRes make-a64flowres a64flowres-errs a64flowres-saw-hdr-check
-    a64flowres-prod-ld a64flowres-prod-st a64flowres-cons-ld a64flowres-cons-st
-    a64flowres-pos-ld a64flowres-pos-st a64flowres-saw-magic a64flowres-saw-init
-    a64flowres-saw-pm a64flowres-saw-l2p a64flowres-saw-ro-read
-    a64flowres-host-in-ptr a64flowres-host-out-ptr a64flowres-host-in-dir a64flowres-host-out-dir
-    a64flowres-host-pos-wr a64flowres-host-data-rd a64flowres-host-coeffs-rd a64flowres-host-evs-rd
-    a64flowres-saw-tbl-wr a64flowres-saw-bk-wr a64flowres-saw-param-wr
+    NZState NZNone NZCmp NZFcmp NZOther SlotVal make-slotval slotval-off slotval-width slotval-val
+    ST-NZ-USED ST-NZ-PURE ST-FR-ADM ST-VEC-REM ST-SEG-OK ST-EV-OK ST-FPCR-DIRTY
+    ST-RING-WR ST-PROD-PUB ST-EVS-WR ST-CONS-PUB ST-POS-PUB ST-INIT-PUB
+    BState make-bstate bstate-regs bstate-slots bstate-reg-src bstate-nz bstate-flags bstate-ge-lhs bstate-ge-rhs
+    bstate-bud-st bstate-with-bud-st bstate-has bstate-put-flags
+    OB-HDR OB-HDR-MAGIC OB-HDR-INIT OB-HDR-HASH OB-HDR-SIZE OB-PROD-LD OB-PROD-ST OB-CONS-LD OB-CONS-ST OB-POS-LD
+    OB-POS-ST OB-MAGIC-WR OB-INIT-WR OB-PM OB-L2P OB-RO-RD OB-IN-PTR OB-OUT-PTR OB-IN-DIR OB-OUT-DIR OB-POS-WR
+    OB-DATA-RD OB-COEFFS-RD OB-EVS-RD OB-TBL-WR OB-BK-WR OB-PARAM-WR
+    A64FlowRes make-a64flowres a64flowres-errs a64flowres-flags a64flowres-with-errs a64flowres-with-flags flow-saw-p
     AuditCtx make-auditctx auditctx-nm auditctx-role auditctx-prog auditctx-frame-sz auditctx-prol-end
     auditctx-slab-bytes auditctx-write-ivs auditctx-ro-syms auditctx-ro-i32-ranges auditctx-bank-sizes
     auditctx-ring-iv auditctx-evs-iv auditctx-delay-ivs auditctx-hist-ivs
     ;; Lattice, register, stack-slot & permission helpers
-    gcd-pos aval-join bstate-join bstate-eq reg-get reg-set
-    slot-get slot-write iv-overlaps iv-in-any build-audit-ctx
+    gcd-pos aval-join sym-p const-p nz-none-p bstate-join reg-get reg-set copy-regs
+    slot-get slot-write src-get src-kill iv-overlaps iv-in-any build-audit-ctx
     check-mem-access check-atomic-access)
 
   (import audio_rt.ir :as ir)
@@ -56,18 +50,12 @@
   (def S-FRAMES () -> i64 1)
   (def S-PROD () -> i64 2)
   (def S-PROD-N () -> i64 3)
-  (def S-CONS () -> i64 4)
   (def S-DRAIN-CUR () -> i64 5)
   (def S-POS () -> i64 6)
   (def S-POS-F () -> i64 7)
-  (def S-SEG-START () -> i64 8)
   (def S-SEG-LEN () -> i64 9)
-  (def S-FR () -> i64 10)
-  (def S-STAGED () -> i64 11)
   (def S-EV-IDX () -> i64 12)
-  (def S-N () -> i64 13)
   (def S-PARAM-OFF () -> i64 14)
-  (def S-VEC-IDX () -> i64 15)
   (def S-EV-MEM () -> i64 16)
   (def S-FPCR () -> i64 17)
   (def S-FPCR-CLEAN () -> i64 18)
@@ -89,23 +77,45 @@
   (data NZState (NZNone) (NZCmp (sf i64) (lreg i64) (lval AVal) (rreg i64) (rval AVal))
     (NZFcmp (is-d bool)) (NZOther))
 
-  ;; Width-tagged stack spill slot entry preventing mismatched-width or overlapping-store reloads.
-  (struct SlotVal (width i64) (val AVal))
+  ;; Stack spill slot `[off, off + width)`; the width guards against mismatched-width reloads.
+  (struct SlotVal (off i64) (width i64) (val AVal))
 
-  ;; Per-point abstract dataflow state carried across basic blocks. `reg-src` tracks intra-block copy/reload origins (`>= 0`: GPR `r`; `< -1`: stack slot `-(v + 2)`) for alias refinement.
-  (struct BState (regs (vec AVal)) (slots (map i64 SlotVal)) (reg-src (map i64 i64))
-    (nz NZState) (nz-used bool) (nz-pure bool) (fr-adm bool) (vec-rem bool)
-    (seg-ok bool) (ev-ok bool) (ge-lhs i64) (ge-rhs i64) (bud-st i64) (fpcr-dirty bool)
-    (saw-ring-wr bool) (saw-prod-pub bool) (saw-evs-wr bool) (saw-cons-pub bool)
-    (saw-pos-pub bool) (saw-init-pub bool))
+  ;; Block-local compare flags (bits 0 and 1), safety facts that a merge intersects (`FR-ADM` .. `EV-OK`), and
+  ;; publication facts that a merge unites (`FPCR-DIRTY` .. `INIT-PUB`).
+  (def ST-NZ-USED () -> i64 1) (def ST-NZ-PURE () -> i64 2) (def ST-FR-ADM () -> i64 4) (def ST-VEC-REM () -> i64 8)
+  (def ST-SEG-OK () -> i64 16) (def ST-EV-OK () -> i64 32) (def ST-FPCR-DIRTY () -> i64 64)
+  (def ST-RING-WR () -> i64 128) (def ST-PROD-PUB () -> i64 256) (def ST-EVS-WR () -> i64 512)
+  (def ST-CONS-PUB () -> i64 1024) (def ST-POS-PUB () -> i64 2048) (def ST-INIT-PUB () -> i64 4096)
 
-  ;; Summary of entry-role binding facts and diagnostics returned by `audit-fn-flow`.
-  (struct A64FlowRes (errs (list str)) (saw-hdr-check bool)
-    (prod-ld bool) (prod-st bool) (cons-ld bool) (cons-st bool) (pos-ld bool) (pos-st bool)
-    (saw-magic bool) (saw-init bool) (saw-pm bool) (saw-l2p bool) (saw-ro-read bool)
-    (host-in-ptr bool) (host-out-ptr bool) (host-in-dir bool) (host-out-dir bool)
-    (host-pos-wr bool) (host-data-rd bool) (host-coeffs-rd bool) (host-evs-rd bool)
-    (saw-tbl-wr bool) (saw-bk-wr bool) (saw-param-wr bool))
+  ;; Per-point abstract dataflow state carried across basic blocks. `slots` holds disjoint slots in ascending offset
+  ;; order. `reg-src` holds `tag * 64 + r` for each GPR `r` copied or reloaded in this block from `tag` (`>= 0`: GPR;
+  ;; `< -1`: stack slot `-(tag + 2)`), for alias refinement. `flags` is a set of `ST-*` bits.
+  (struct BState (regs (vec AVal)) (slots (list SlotVal)) (reg-src (list i64)) (nz NZState) (flags i64)
+    (ge-lhs i64) (ge-rhs i64) (bud-st i64))
+
+  ;; True when `st` has flag `bit`.
+  (def bstate-has ((st BState) (bit i64)) -> bool (not (fx= (fxand (BState-flags st) bit) 0)))
+
+  ;; `st` with flag set `fl`, reusing `st` when nothing changes.
+  (def bstate-put-flags ((st BState) (fl i64)) -> BState (if (fx= fl (BState-flags st)) st (BState-with-flags st fl)))
+
+  ;; Facts observed over all reachable instructions of a function; `OB-HDR` is the four header field checks together.
+  (def OB-HDR-MAGIC () -> i64 1) (def OB-HDR-INIT () -> i64 2) (def OB-HDR-HASH () -> i64 4)
+  (def OB-HDR-SIZE () -> i64 8) (def OB-PROD-LD () -> i64 16) (def OB-PROD-ST () -> i64 32)
+  (def OB-CONS-LD () -> i64 64) (def OB-CONS-ST () -> i64 128) (def OB-POS-LD () -> i64 256)
+  (def OB-POS-ST () -> i64 512) (def OB-MAGIC-WR () -> i64 1024) (def OB-INIT-WR () -> i64 2048)
+  (def OB-PM () -> i64 4096) (def OB-L2P () -> i64 8192) (def OB-RO-RD () -> i64 16384)
+  (def OB-IN-PTR () -> i64 32768) (def OB-OUT-PTR () -> i64 65536) (def OB-IN-DIR () -> i64 131072)
+  (def OB-OUT-DIR () -> i64 262144) (def OB-POS-WR () -> i64 524288) (def OB-DATA-RD () -> i64 1048576)
+  (def OB-COEFFS-RD () -> i64 2097152) (def OB-EVS-RD () -> i64 4194304) (def OB-TBL-WR () -> i64 8388608)
+  (def OB-BK-WR () -> i64 16777216) (def OB-PARAM-WR () -> i64 33554432)
+  (def OB-HDR () -> i64 15)
+
+  ;; Diagnostics and observed `OB-*` facts of one function.
+  (struct A64FlowRes (errs (list str)) (flags i64))
+
+  ;; True when `fr` observed every fact in `bits`.
+  (def flow-saw-p ((fr A64FlowRes) (bits i64)) -> bool (fx= (fxand (A64FlowRes-flags fr) bits) bits))
 
   ;; Immutable per-function audit context (regions, permitted write intervals, rodata sizes & verified EI32 ranges).
   (struct AuditCtx
@@ -159,12 +169,24 @@
   ;; Diagnostic for function `nm` at instruction `pc`.
   (def- diag ((nm str) (msg str) (pc i64)) -> str (cat nm ": " msg " at #" (str pc)))
 
+  ;; True when `v` is unknown.
+  (def top-p ((v AVal)) -> bool (match v ((AVTop) t) (_ nil)))
+
+  ;; True when `v` is the symbolic value `tag`.
+  (def sym-p ((v AVal) (tag i64)) -> bool (match v ((AVSym u) (fx= u tag)) (_ nil)))
+
+  ;; True when `v` is the constant `c`.
+  (def const-p ((v AVal) (c i64)) -> bool (match v ((AVConst k) (fx= k c)) (_ nil)))
+
+  ;; True when `nz` records no compare.
+  (def nz-none-p ((nz NZState)) -> bool (match nz ((NZNone) t) (_ nil)))
+
   ;; Join two `AVal`s soundly (with `widen` widening expanding ranges at loop headers for guaranteed termination).
   (def aval-join ((a AVal) (b AVal) (widen bool)) -> AVal (cond
-      ((equal a b) a)
-      ((equal a (AVBot)) b)
-      ((equal b (AVBot)) a)
-      ((or (equal a (AVTop)) (equal b (AVTop))) (AVTop))
+      ((or (eq a b) (top-p a) (equal a b)) a)
+      ((match a ((AVBot) t) (_ nil)) b)
+      ((match b ((AVBot) t) (_ nil)) a)
+      ((top-p b) b)
       (t (match a
          ((AVU32) (match b
             ((AVConst vb) (if (and (fx>= vb 0) (fx<= vb 4294967295)) (AVU32) (AVTop)))
@@ -224,19 +246,44 @@
             (_ (AVTop))))
          (_ (AVTop))))))
 
-  ;; Elementwise join of two 31-element GPR `AVal` vectors.
-  (def- join-regs ((a (vec AVal)) (b (vec AVal)) (i i64) (widen bool)) -> (vec AVal)
-    (if (fx>= i 31) a (let* ((va (at a i)) (vb (at b i)) (jn (aval-join va vb widen)))
-        (join-regs (if (equal jn va) a (vec-set a i jn)) b (fx+ i 1) widen))))
+  ;; First register at or after `i` that joining `b` into `a` changes, or 31.
+  (def- join-diff ((a (vec AVal)) (b (vec AVal)) (i i64) (widen bool)) -> i64
+    (if (fx>= i 31) i
+      (let ((va (at a i)) (vb (at b i)))
+        (if (or (eq va vb) (top-p va) (equal (aval-join va vb widen) va)) (join-diff a b (fx+ i 1) widen) i))))
 
-  ;; Join two stack-slot maps (intersection of matching-width keys, joining `AVal` values).
-  (def- join-slots-loop ((ks (list i64)) (a (map i64 SlotVal)) (b (map i64 SlotVal))
-                         (widen bool) (acc (map i64 SlotVal))) -> (map i64 SlotVal)
-    (if (null ks) acc (let* ((k (car ks)) (sa (map-get a k)) (sb (map-get b k)))
-        (if (or (null sa) (null sb) (not (fx= (SlotVal-width sa) (SlotVal-width sb))))
-          (join-slots-loop (cdr ks) a b widen acc) (join-slots-loop (cdr ks) a b widen
-                           (map-put acc k (make-SlotVal (SlotVal-width sa)
-                                                        (aval-join (SlotVal-val sa) (SlotVal-val sb) widen))))))))
+  ;; Set register `i` of `v`, where it is still unknown, to `x`.
+  (def- fill-reg ((v (!vec AVal)) (i i64) (x AVal)) -> (!vec AVal) (if (top-p x) v (vec-set v i x)))
+
+  ;; Fill `v`, which starts out unknown, with the elementwise join of two 31-element GPR `AVal` vectors.
+  (def- join-regs ((v (!vec AVal)) (a (vec AVal)) (b (vec AVal)) (i i64) (widen bool)) -> (vec AVal)
+    (if (fx>= i 31) v (join-regs (fill-reg v i (aval-join (at a i) (at b i) widen)) a b (fx+ i 1) widen)))
+
+  ;; Fill `v`, which starts out unknown, with registers `src`.
+  (def copy-regs ((v (!vec AVal)) (src (vec AVal)) (i i64)) -> (!vec AVal)
+    (if (fx>= i 31) v (copy-regs (fill-reg v i (at src i)) src (fx+ i 1))))
+
+  ;; Slots of `xs` from offset `off` on.
+  (def- slots-from ((xs (list SlotVal)) (off i64)) -> (list SlotVal)
+    (if (or (null xs) (fx>= (SlotVal-off (car xs)) off)) xs (slots-from (cdr xs) off)))
+
+  ;; Join of slot `a` with the slot of the same offset and width at the head of `bs`, or nil without one.
+  (def- join-slot ((a SlotVal) (bs (list SlotVal)) (widen bool)) -> (? AVal)
+    (if (or (null bs) (not (fx= (SlotVal-off (car bs)) (SlotVal-off a))) (not (fx= (SlotVal-width (car bs)) (SlotVal-width a))))
+      nil (aval-join (SlotVal-val a) (SlotVal-val (car bs)) widen)))
+
+  ;; True when joining slots `bs` leaves every slot of `as` as it is.
+  (def- join-slots-same-p ((as (list SlotVal)) (bs (list SlotVal)) (widen bool)) -> bool
+    (if (or (eq as bs) (null as)) t
+      (let ((b1 (slots-from bs (SlotVal-off (car as)))))
+        (and (equal (join-slot (car as) b1 widen) (SlotVal-val (car as))) (join-slots-same-p (cdr as) b1 widen)))))
+
+  ;; Join two slot lists (intersection of equal offsets and widths, joining `AVal` values).
+  (def- join-slots ((as (list SlotVal)) (bs (list SlotVal)) (widen bool) (acc (list SlotVal))) -> (list SlotVal)
+    (if (null as) (reverse acc)
+      (let* ((a (car as)) (b1 (slots-from bs (SlotVal-off a))))
+        (join-slots (cdr as) b1 widen
+          (if-some (v (join-slot a b1 widen)) (cons (make-SlotVal (SlotVal-off a) (SlotVal-width a) v) acc) acc)))))
 
   ;; True when `bud-st` establishes the `w26 (staged) + slot[168] (budget) <= E` drain invariant.
   (def- bud-inv-p ((bs i64)) -> bool
@@ -248,67 +295,64 @@
       ((and (bud-inv-p a) (bud-inv-p b)) 1)
       (t 0)))
 
-  ;; Join two `BState`s at a basic-block entry (resets intra-block NZCV flags). Note: safety-fact booleans (`fr-adm`, `vec-rem`) intersect (`and`); monotone publication flags (`saw-*-pub`) union (`or`).
+  ;; Join two `BState`s at a basic-block entry (resets intra-block NZCV flags and copy origins), returning `a` itself
+  ;; when `b` adds nothing new.
   (def bstate-join ((a BState) (b BState) (widen bool)) -> BState
-    (let ((same-ge (and (fx= (BState-ge-lhs a) (BState-ge-lhs b)) (fx= (BState-ge-rhs a) (BState-ge-rhs b)))))
-      (make-BState (join-regs (BState-regs a) (BState-regs b) 0 widen)
-                   (join-slots-loop (map-keys (BState-slots a)) (BState-slots a) (BState-slots b) widen (map))
-                   (map) (NZNone) t nil (and (BState-fr-adm a) (BState-fr-adm b))
-                   (and (BState-vec-rem a) (BState-vec-rem b))
-                   (and (BState-seg-ok a) (BState-seg-ok b))
-                   (and (BState-ev-ok a) (BState-ev-ok b))
-                   (if same-ge (BState-ge-lhs a) -1) (if same-ge (BState-ge-rhs a) -1)
-                   (join-bud-st (BState-bud-st a) (BState-bud-st b))
-                   (or (BState-fpcr-dirty a) (BState-fpcr-dirty b))
-                   (or (BState-saw-ring-wr a) (BState-saw-ring-wr b))
-                   (or (BState-saw-prod-pub a) (BState-saw-prod-pub b))
-                   (or (BState-saw-evs-wr a) (BState-saw-evs-wr b))
-                   (or (BState-saw-cons-pub a) (BState-saw-cons-pub b))
-                   (or (BState-saw-pos-pub a) (BState-saw-pos-pub b))
-                   (or (BState-saw-init-pub a) (BState-saw-init-pub b)))))
-
-  ;; True when two `BState`s are equal (ignoring intra-block NZCV).
-  (def bstate-eq ((a BState) (b BState)) -> bool
-    (and (equal (BState-regs a) (BState-regs b))
-         (equal (BState-slots a) (BState-slots b))
-         (eq (BState-fr-adm a) (BState-fr-adm b))
-         (eq (BState-vec-rem a) (BState-vec-rem b))
-         (eq (BState-seg-ok a) (BState-seg-ok b)) (eq (BState-ev-ok a) (BState-ev-ok b))
-         (fx= (BState-ge-lhs a) (BState-ge-lhs b))
-         (fx= (BState-ge-rhs a) (BState-ge-rhs b))
-         (fx= (BState-bud-st a) (BState-bud-st b))
-         (eq (BState-fpcr-dirty a) (BState-fpcr-dirty b))
-         (eq (BState-saw-ring-wr a) (BState-saw-ring-wr b))
-         (eq (BState-saw-prod-pub a) (BState-saw-prod-pub b))
-         (eq (BState-saw-evs-wr a) (BState-saw-evs-wr b))
-         (eq (BState-saw-cons-pub a) (BState-saw-cons-pub b))
-         (eq (BState-saw-pos-pub a) (BState-saw-pos-pub b))
-         (eq (BState-saw-init-pub a) (BState-saw-init-pub b))))
+    (let* ((ra (BState-regs a)) (rb (BState-regs b)) (sa (BState-slots a)) (sb (BState-slots b))
+           (fa (BState-flags a)) (fb (BState-flags b))
+           (fl (fxor 1 (fxor (fxand (fxand fa fb) 60) (fxand (fxor fa fb) 8128))))
+           (same-ge (and (fx= (BState-ge-lhs a) (BState-ge-lhs b)) (fx= (BState-ge-rhs a) (BState-ge-rhs b))))
+           (gl (if same-ge (BState-ge-lhs a) -1)) (gr (if same-ge (BState-ge-rhs a) -1))
+           (bs (join-bud-st (BState-bud-st a) (BState-bud-st b)))
+           (same-r (or (eq ra rb) (fx= (join-diff ra rb 0 widen) 31))) (same-s (join-slots-same-p sa sb widen)))
+      (if (and same-r same-s (fx= (fxshr fl 2) (fxshr fa 2)) (fx= gl (BState-ge-lhs a)) (fx= gr (BState-ge-rhs a))
+               (fx= bs (BState-bud-st a))) a
+        (make-BState (if same-r ra (join-regs (vec-make 31 (AVTop)) ra rb 0 widen))
+                     (if same-s sa (join-slots sa sb widen nil)) nil (NZNone) fl gl gr bs))))
 
   ;; Read GPR `r` from `regs` (`REG-ZR = 31` always returns `AVConst(0)`).
-  (def reg-get ((regs (vec AVal)) (r i64)) -> AVal
+  (def reg-get ((regs (&vec AVal)) (r i64)) -> AVal
     (cond ((fx= r (enc/REG-ZR)) (AVConst 0)) ((or (fx< r 0) (fx>= r 31)) (AVTop)) (t (at regs r))))
 
   ;; Write GPR `r` in `regs` (writes to `REG-ZR` are architectural no-ops).
   (def reg-set ((regs (vec AVal)) (r i64) (v AVal)) -> (vec AVal)
-    (if (or (fx< r 0) (fx>= r 31)) regs (vec-set regs r v)))
+    (if (or (fx< r 0) (fx>= r 31) (equal (at regs r) v)) regs (vec-set regs r v)))
 
   ;; Read stack slot at `off` requiring exact matching width `w`, else `AVTop`.
-  (def slot-get ((slots (map i64 SlotVal)) (off i64) (w i64)) -> AVal
-    (if-some (sv (map-get slots off))
-      (if (fx= (SlotVal-width sv) w) (SlotVal-val sv) (AVTop)) (AVTop)))
+  (def slot-get ((slots (list SlotVal)) (off i64) (w i64)) -> AVal
+    (let ((xs (slots-from slots off)))
+      (if (and (not (null xs)) (fx= (SlotVal-off (car xs)) off) (fx= (SlotVal-width (car xs)) w)) (SlotVal-val (car xs)) (AVTop))))
 
-  ;; Remove any stack slot in `slots` overlapping `[off, off + w)` and write `(w, val)` at `off`.
-  (def- kill-ov-slots ((ks (list i64)) (slots (map i64 SlotVal)) (off i64) (w i64)
-                       (acc (map i64 SlotVal))) -> (map i64 SlotVal) (if (null ks) acc
-      (let* ((k (car ks)) (sv (map-get slots k)))
-        (if (or (null sv) (iv-overlaps k (fx+ k (SlotVal-width sv)) off (fx+ off w)))
-          (kill-ov-slots (cdr ks) slots off w acc)
-          (kill-ov-slots (cdr ks) slots off w (map-put acc k sv))))))
+  ;; Prepend reversed slots `pre` to `tail`.
+  (def- rev-app-slots ((pre (list SlotVal)) (tail (list SlotVal))) -> (list SlotVal)
+    (if (null pre) tail (rev-app-slots (cdr pre) (cons (car pre) tail))))
+
+  ;; Store width-tagged `val` at stack slot `off` of `xs`, killing any overlapping prior slot; `pre` holds the skipped
+  ;; slots reversed, and `all` is the whole list, returned when it already has this slot and value.
+  (def- slot-write-at ((xs (list SlotVal)) (off i64) (w i64) (val AVal) (pre (list SlotVal)) (all (list SlotVal))) -> (list SlotVal)
+    (if (or (null xs) (fx>= (SlotVal-off (car xs)) (fx+ off w))) (rev-app-slots pre (cons (make-SlotVal off w val) xs))
+      (let* ((s (car xs)) (k (SlotVal-off s)) (kw (SlotVal-width s)))
+        (cond ((and (fx= k off) (fx= kw w) (equal (SlotVal-val s) val)) all)
+              ((fx< off (fx+ k kw)) (slot-write-at (cdr xs) off w val pre all))
+              (t (slot-write-at (cdr xs) off w val (cons s pre) all))))))
 
   ;; Store width-tagged `val` at stack slot `off`, killing any partially overlapping prior slots.
-  (def slot-write ((slots (map i64 SlotVal)) (off i64) (w i64) (val AVal)) -> (map i64 SlotVal)
-    (map-put (kill-ov-slots (map-keys slots) slots off w (map)) off (make-SlotVal w val)))
+  (def slot-write ((slots (list SlotVal)) (off i64) (w i64) (val AVal)) -> (list SlotVal)
+    (slot-write-at slots off w val nil slots))
+
+  ;; Copy origin of GPR `r` in `reg-src` list `xs`, or nil.
+  (def src-get ((xs (list i64)) (r i64)) -> (? i64)
+    (cond ((null xs) nil) ((fx= (fxand (car xs) 63) r) (fxshr (car xs) 6)) (t (src-get (cdr xs) r))))
+
+  ;; True when origin entry `e` belongs to `dst` or comes from `src-tag` (`-1`: no source).
+  (def- src-hit-p ((e i64) (dst i64) (src-tag i64)) -> bool
+    (or (fx= (fxand e 63) dst) (and (not (fx= src-tag -1)) (fx= (fxshr e 6) src-tag))))
+
+  ;; Drop any `reg-src` alias targeting `dst` or sourced from `src-tag`, reusing the list below the last hit.
+  (def src-kill ((xs (list i64)) (dst i64) (src-tag i64)) -> (list i64)
+    (cond ((null xs) xs)
+          ((src-hit-p (car xs) dst src-tag) (src-kill (cdr xs) dst src-tag))
+          (t (let ((r (src-kill (cdr xs) dst src-tag))) (if (eq r (cdr xs)) xs (cons (car xs) r))))))
 
   ;; ---- Audit Context & Region Permission Builders ----
 
@@ -445,13 +489,13 @@
                  (cat nm ": slab write outside permitted entry regions [" (str lo) "," (str hi) ") at #" (str pc)))
                 ((and (not is-ld) (not (equal role "_init")) (overlaps-atomic-hdr lo hi))
                  (diag nm "plain non-atomic write overlaps header atomic word" pc))
-                ((and (not is-ld) (equal role "_init") (BState-saw-init-pub st))
+                ((and (not is-ld) (equal role "_init") (bstate-has st (ST-INIT-PUB)))
                  (diag nm "slab write after HDR_INIT publication in init" pc))
-                ((and (not is-ld) (equal role "_ring_push_n") (BState-saw-prod-pub st))
+                ((and (not is-ld) (equal role "_ring_push_n") (bstate-has st (ST-PROD-PUB)))
                  (diag nm "ring payload write after prod release in ring_push_n" pc))
-                ((and (not is-ld) (BState-saw-cons-pub st) (iv-overlaps lo hi (car (AuditCtx-evs-iv ctx)) (cdr (AuditCtx-evs-iv ctx))))
+                ((and (not is-ld) (bstate-has st (ST-CONS-PUB)) (iv-overlaps lo hi (car (AuditCtx-evs-iv ctx)) (cdr (AuditCtx-evs-iv ctx))))
                  (diag nm "event_stage write after cons release" pc))
-                ((and (not is-ld) (not (equal role "_init")) (BState-saw-pos-pub st))
+                ((and (not is-ld) (not (equal role "_init")) (bstate-has st (ST-POS-PUB)))
                  (diag nm "slab write after pos release" pc))
                 (t ""))))
            ;; Dynamic bounded slab span (`kind == 99` marks certified `Lparam_meta.slab_off`, alignment verified by table)
@@ -468,13 +512,13 @@
                  (cat nm ": dynamic slab write outside permitted entry regions [" (str lo) "," (str hi) ") at #" (str pc)))
                 ((and (not is-ld) (not (equal role "_init")) (overlaps-atomic-hdr lo hi))
                  (diag nm "dynamic non-atomic write overlaps header atomic word" pc))
-                ((and (not is-ld) (equal role "_init") (BState-saw-init-pub st))
+                ((and (not is-ld) (equal role "_init") (bstate-has st (ST-INIT-PUB)))
                  (diag nm "dynamic slab write after HDR_INIT publication" pc))
-                ((and (not is-ld) (equal role "_ring_push_n") (BState-saw-prod-pub st))
+                ((and (not is-ld) (equal role "_ring_push_n") (bstate-has st (ST-PROD-PUB)))
                  (diag nm "ring payload write after prod release" pc))
-                ((and (not is-ld) (BState-saw-cons-pub st) (iv-overlaps lo hi (car (AuditCtx-evs-iv ctx)) (cdr (AuditCtx-evs-iv ctx))))
+                ((and (not is-ld) (bstate-has st (ST-CONS-PUB)) (iv-overlaps lo hi (car (AuditCtx-evs-iv ctx)) (cdr (AuditCtx-evs-iv ctx))))
                  (diag nm "event_stage write after cons release" pc))
-                ((and (not is-ld) (not (equal role "_init")) (BState-saw-pos-pub st))
+                ((and (not is-ld) (not (equal role "_init")) (bstate-has st (ST-POS-PUB)))
                  (diag nm "dynamic slab write after pos release" pc))
                 (t (check-delay-hist-dyn ctx lo hi step w pc)))))
            ;; Constant `.rodata` access
@@ -514,26 +558,26 @@
               ((fx= hr (H-IN-ARR))
                (let ((ci (ir/kernel-chans-in (sc/program-kernel (AuditCtx-prog ctx)))))
                  (cond
-                   ((and (equal role "_process") is-ld (fx= w 8) (BState-fr-adm st) (not bnd)
+                   ((and (equal role "_process") is-ld (fx= w 8) (bstate-has st (ST-FR-ADM)) (not bnd)
                          (fx>= off 0) (fx= (fxand off 7) 0) (fx<= (fx+ off 8) (fx* ci 8)))
                     "")
-                   ((and (equal role "_process_interleaved") is-ld (fx= w 4) bnd (BState-fr-adm st)) "")
+                   ((and (equal role "_process_interleaved") is-ld (fx= w 4) bnd (bstate-has st (ST-FR-ADM))) "")
                    (t (diag nm "invalid host in-array access" pc)))))
               ((fx= hr (H-OUT-ARR))
                (let ((co (ir/kernel-chans-out (sc/program-kernel (AuditCtx-prog ctx)))))
                  (cond
-                   ((and (equal role "_process") is-ld (fx= w 8) (BState-fr-adm st) (not bnd)
+                   ((and (equal role "_process") is-ld (fx= w 8) (bstate-has st (ST-FR-ADM)) (not bnd)
                          (fx>= off 0) (fx= (fxand off 7) 0) (fx<= (fx+ off 8) (fx* co 8)))
                     "")
-                   ((and (equal role "_process_interleaved") (not is-ld) (fx= w 4) bnd (BState-fr-adm st)
-                         (not (BState-saw-pos-pub st))) "")
+                   ((and (equal role "_process_interleaved") (not is-ld) (fx= w 4) bnd (bstate-has st (ST-FR-ADM))
+                         (not (bstate-has st (ST-POS-PUB)))) "")
                    (t (diag nm "invalid host out-array access" pc)))))
               ((fx= hr (H-IN-CH))
-               (if (and (equal role "_process") is-ld (or (fx= w 4) (fx= w 16)) bnd (BState-fr-adm st)) ""
+               (if (and (equal role "_process") is-ld (or (fx= w 4) (fx= w 16)) bnd (bstate-has st (ST-FR-ADM))) ""
                  (diag nm "invalid host planar in-channel access" pc)))
               ((fx= hr (H-OUT-CH))
-               (if (and (equal role "_process") (not is-ld) (or (fx= w 4) (fx= w 16)) bnd (BState-fr-adm st)
-                        (not (BState-saw-pos-pub st))) ""
+               (if (and (equal role "_process") (not is-ld) (or (fx= w 4) (fx= w 16)) bnd (bstate-has st (ST-FR-ADM))
+                        (not (bstate-has st (ST-POS-PUB)))) ""
                  (diag nm "invalid host planar out-channel access" pc)))
               (t (diag nm "unknown host pointer role" pc))))
            ;; Unproven / unverified memory address!
@@ -545,24 +589,24 @@
         ((AVSlab off) (cond
             ((fx= off (lay/HDR-PROD-OFF)) (cond (is-st (cond
                   ((equal role "_init")
-                   (if (equal src-val (AVConst 0)) "" (diag nm "init stlr prod must store 0" pc)))
-                  ((equal role "_ring_push_n") (if (equal src-val (AVSym (S-PROD-N))) ""
+                   (if (const-p src-val 0) "" (diag nm "init stlr prod must store 0" pc)))
+                  ((equal role "_ring_push_n") (if (sym-p src-val (S-PROD-N)) ""
                      (diag nm "ring_push_n stlr prod source operand is not prod+n" pc)))
                   (t (cat nm ": unauthorized stlr prod in " role " at #" (str pc)))))
                ((process-p role) "")
                (t (cat nm ": unauthorized ldar prod in " role " at #" (str pc)))))
             ((fx= off (lay/HDR-CONS-OFF)) (cond (is-st (cond
                   ((equal role "_init")
-                   (if (equal src-val (AVConst 0)) "" (diag nm "init stlr cons must store 0" pc)))
-                  ((process-p role) (if (equal src-val (AVSym (S-DRAIN-CUR))) ""
+                   (if (const-p src-val 0) "" (diag nm "init stlr cons must store 0" pc)))
+                  ((process-p role) (if (sym-p src-val (S-DRAIN-CUR)) ""
                      (diag nm "process stlr cons source operand is not drain cur" pc)))
                   (t (cat nm ": unauthorized stlr cons in " role " at #" (str pc)))))
                ((equal role "_ring_push_n") "")
                (t (cat nm ": unauthorized ldar cons in " role " at #" (str pc)))))
             ((fx= off (lay/HDR-POS-OFF)) (cond (is-st (cond
                   ((equal role "_init")
-                   (if (equal src-val (AVConst 0)) "" (diag nm "init stlr pos must store 0" pc)))
-                  ((process-p role) (if (equal src-val (AVSym (S-POS-F))) ""
+                   (if (const-p src-val 0) "" (diag nm "init stlr pos must store 0" pc)))
+                  ((process-p role) (if (sym-p src-val (S-POS-F)) ""
                      (diag nm "process stlr pos source operand is not pos+frames" pc)))
                   (t (cat nm ": unauthorized stlr pos in " role " at #" (str pc)))))
                ((equal role "_position") "")

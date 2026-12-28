@@ -11,7 +11,7 @@
     match-pack4-load
     ;; Mutation hygiene and loop-local CSE / constant-vector hoisting planners
     CseState make-csestate csestate-ib csestate-kregs csestate-ixc csestate-kvecs csestate-kranges
-    cse-new cse-drop-muts cse-drop-var-map cse-after-slet cse-for-enter cse-for-enter-map
+    cse-new cse-drop-var-map cse-after-slet cse-for-enter cse-for-enter-map
     emit-hoist-kconsts emit-hoist-kvecs emit-cache-iexprs
     prune-ixc prune-ixc-tag
     build-reg-info collect-for-cse collect-for-kvecs
@@ -429,10 +429,6 @@
                                  ib0 wm))))
              (ixc1 (ec/prune-ixc-map ixc0 wm)))
         (make-CseState ib1 (CseState-kregs cs) ixc1 (CseState-kvecs cs) (CseState-kranges cs)))))
-
-  ;; Drop all `SSet`-mutated variables in `ss` from `ib` and `ixc` in a single batch pass (zero sort).
-  (def cse-drop-muts ((cs CseState) (ss (list ir/Stmt))) -> CseState
-    (cse-drop-var-map cs (opt/mutated-vars-map ss (map))))
 
   ;; Update `CseState` after `(SLet nm ty e)`, recording static `[lo, hi]` bounds and pruning shadowed `ixc` keys.
   (def cse-after-slet ((cs CseState) (nm str) (ty ir/Ty) (e ir/Expr)) -> CseState

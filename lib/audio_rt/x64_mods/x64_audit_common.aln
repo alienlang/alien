@@ -6,10 +6,10 @@
   (export
     abi-suffixes fp-suffixes starts-with-p add-err rd-u32 insert-span check-ro-u32x4
     check-ro-u32x8 check-ro-u64x2 parse-hex8 check-nop-gap ends-with-term-p rev-prepend-insns
-    build-rip-map build-ro-map audit-rip-have-relocs is-gpr-save-p is-gpr-rest-p insns-to-vec
+    rip-insn-p build-rip-map build-ro-map audit-rip-have-relocs is-gpr-save-p is-gpr-rest-p insns-to-vec
     build-ret-set find-ret-indices collect-ep-spans hits-open-closed-p writes-gpr-p reads-sp-bp-p
-    audit-all-getters audit-ring-push-order ROLE-UNK ROLE-SLAB ROLE-HOST-IN ROLE-HOST-OUT
-    ro-slab-spans br-target collect-be-targets role-fix audit-proc-mem-loop build-off-idx
+    audit-all-getters audit-ring-push-order
+    ro-slab-spans br-target collect-be-targets role-fix audit-proc-mem-loop entry-roles off-idx
     build-loop-prefs loop-has-progress-p clobbers-eflags-p proc-max-back-edges collect-br-targets audit-div-guard
     scan-io-accesses)
 
@@ -28,15 +28,31 @@
   ;; True when decoded instruction `i` has opcode `op`.
   (defmacro op-p (i op) `(fx= (dec/decinsn-op ,i) ,op))
 
-  ;; Role of register `r` in `rm`, unknown when unrecorded.
-  (def- role-of ((rm (map i64 i64)) (r i64)) -> i64 (or (map-get rm r) (ROLE-UNK)))
+  ;; Role word of register `r` in the 16-register role table `rm`: `role | offset << 4`, where only slab pointer roles
+  ;; carry an offset. Anything that is not a GPR is unknown.
+  (def- role-word ((rm i64-vec) (r i64)) -> i64 (if (and (fx>= r 0) (fx< r 16)) (i64-vec-ref rm r) (ROLE-UNK)))
 
-  ;; True when role `r` is a derived slab pointer carrying an offset at `reg + 64`.
+  ;; `rm` with role word `w` for register `r`.
+  (def- set-role ((rm i64-vec) (r i64) (w i64)) -> i64-vec
+    (if (or (fx< r 0) (fx>= r 16) (fx= (i64-vec-ref rm r) w)) rm (i64-vec-set rm r w)))
+
+  ;; Role of register `r` in `rm`.
+  (def- role-of ((rm i64-vec) (r i64)) -> i64 (fxand (role-word rm r) 15))
+
+  ;; Slab byte offset of register `r` in `rm`, 0 unless it is a slab pointer.
+  (def- role-off ((rm i64-vec) (r i64)) -> i64 (fxshr (role-word rm r) 4))
+
+  ;; Entry role table of a process function from its argument registers.
+  (def entry-roles ((slab i64) (in i64) (out i64) (interleaved bool)) -> i64-vec
+    (set-role (set-role (set-role (i64-vec-make 16 (ROLE-UNK)) slab (ROLE-SLAB)) in (ROLE-HOST-IN))
+              out (if interleaved (ROLE-HOST-OUT) (ROLE-UNK))))
+
+  ;; True when role `r` is a derived slab pointer carrying an offset.
   (def- slab-role-p ((r i64)) -> bool (or (fx= r (ROLE-SLAB-WR)) (fx= r (ROLE-SLAB-ES))))
 
   ;; Record slab role `role` and its byte offset `off` for register `r`.
-  (def- set-role-off ((rm (map i64 i64)) (r i64) (role i64) (off i64)) -> (map i64 i64)
-    (map-put (map-put rm r role) (fx+ r 64) off))
+  (def- set-role-off ((rm i64-vec) (r i64) (role i64) (off i64)) -> i64-vec
+    (set-role rm r (fx+ role (fxshl off 4))))
 
   ;; Exact ordered list of the 18 C ABI function suffixes.
   (def abi-suffixes () -> (list str)
@@ -51,7 +67,7 @@
 
   ;; Prefix helper.
   (def starts-with-p ((s str) (pfx str)) -> bool
-    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+    (and (fx>= (len s) (len pfx)) (string-eq-at s 0 pfx)))
 
   ;; Append non-empty error string `e` onto `errs`.
   (def add-err ((errs (list str)) (e str)) -> (list str)
@@ -117,10 +133,14 @@
   (def rev-prepend-insns ((xs (list dec/DecInsn)) (acc (list dec/DecInsn))) -> (list dec/DecInsn)
     (if (null xs) acc (rev-prepend-insns (cdr xs) (cons (car xs) acc))))
 
+  ;; True when `ins` has a RIP-relative memory operand with a known displacement offset.
+  (def rip-insn-p ((ins dec/DecInsn)) -> bool
+    (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2) (fx>= (dec/decinsn-disp-off ins) 0)))
+
   ;; Build `disp-off -> DecInsn` map for RIP-relative instructions.
   (def build-rip-map ((insns (list dec/DecInsn)) (acc (map i64 dec/DecInsn))) -> (map i64 dec/DecInsn)
     (if (null insns) acc (let ((ins (car insns)))
-        (if (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2) (fx>= (dec/decinsn-disp-off ins) 0))
+        (if (rip-insn-p ins)
           (build-rip-map (cdr insns) (map-put acc (dec/decinsn-disp-off ins) ins))
           (build-rip-map (cdr insns) acc)))))
 
@@ -286,10 +306,10 @@
   ;; Pointer role lattice value: dereferenced planar host output channel pointer.
   (def- ROLE-HOST-OUT-CH () -> i64 4)
 
-  ;; Pointer role lattice value: derived writable slab pointer (base offset tracked in `r + 64`).
+  ;; Pointer role lattice value: derived writable slab pointer (with its base offset).
   (def- ROLE-SLAB-WR () -> i64 5)
 
-  ;; Pointer role lattice value: derived event-stage slab pointer (base offset tracked in `r + 64`).
+  ;; Pointer role lattice value: derived event-stage slab pointer (with its base offset).
   (def- ROLE-SLAB-ES () -> i64 6)
 
   ;; Pointer role lattice value: pointer into certified `.rodata` parameter metadata table.
@@ -316,62 +336,57 @@
           (t (hits-ro-span-p off w (cdr spans)))))
 
   ;; Update abstract GPR base-register role map `rm` for one decoded instruction `i`.
-  (def- step-role-map ((i dec/DecInsn) (rm (map i64 i64)) (rel-syms (map i64 str))
-                      (ro-spans (list (pair i64 i64))) (slab-sz i64) (esoff i64) (interleaved bool)) -> (map i64 i64)
+  (def- step-role-map ((i dec/DecInsn) (rm i64-vec) (rel-syms (map i64 str))
+                      (ro-spans (list (pair i64 i64))) (slab-sz i64) (esoff i64) (interleaved bool)) -> i64-vec
     (let ((op (dec/decinsn-op i)) (dst (dec/decinsn-dst i))) (cond
         ((or (not (writes-gpr-p i)) (fx= dst 4) (fx= dst 5)) rm)
         ((and (fx= op (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) -2))
          (let ((is-pm (equal (map-get rel-syms (dec/decinsn-disp-off i)) "Lparam_meta")))
-           (map-put rm dst (if is-pm (ROLE-PARAM-META) (ROLE-RODATA)))))
+           (set-role rm dst (if is-pm (ROLE-PARAM-META) (ROLE-RODATA)))))
         ((and (fx= op (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-idx i) -1)
               (fx= (dec/decinsn-width i) 8)) (let ((d (dec/decinsn-mem-disp i))) (cond
              ((and (fx>= esoff 0) (fx= d esoff)) (set-role-off rm dst (ROLE-SLAB-ES) d))
              ((and (fx>= d 0) (fx< d slab-sz) (not (hits-ro-span-p d 1 ro-spans)))
               (set-role-off rm dst (ROLE-SLAB-WR) d))
-             (t (map-put rm dst (ROLE-UNK))))))
+             (t (set-role rm dst (ROLE-UNK))))))
         ((and (fx= op (dec/OP-LEA)) (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-idx i) -1)
               (fx= (dec/decinsn-width i) 8)) (let* ((b (dec/decinsn-mem-base i))
                 (br (role-of rm b))) (if (slab-role-p br)
-             (set-role-off rm dst br (fx+ (or (map-get rm (fx+ b 64)) 0) (dec/decinsn-mem-disp i)))
-             (map-put rm dst (ROLE-UNK)))))
+             (set-role-off rm dst br (fx+ (role-off rm b) (dec/decinsn-mem-disp i)))
+             (set-role rm dst (ROLE-UNK)))))
         ((and (not interleaved) (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-base i) 13)
-              (fx= (dec/decinsn-width i) 8)) (map-put rm dst (ROLE-HOST-OUT-CH)))
+              (fx= (dec/decinsn-width i) 8)) (set-role rm dst (ROLE-HOST-OUT-CH)))
         ((and (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i)
               (fx= (role-of rm (dec/decinsn-mem-base i)) (ROLE-PARAM-META))
               (fx= (dec/decinsn-mem-disp i) 24) (fx= (dec/decinsn-width i) 4))
-         (map-put rm dst (ROLE-PARAM-OFF)))
+         (set-role rm dst (ROLE-PARAM-OFF)))
         ((and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i)))
          (let ((rd (role-of rm dst)) (rs (role-of rm (dec/decinsn-src1 i)))) (cond
-             ((or (fx= rd (ROLE-PARAM-META)) (fx= rs (ROLE-PARAM-META))) (map-put rm dst (ROLE-PARAM-META)))
+             ((or (fx= rd (ROLE-PARAM-META)) (fx= rs (ROLE-PARAM-META))) (set-role rm dst (ROLE-PARAM-META)))
              ((and (fx= rs (ROLE-SLAB-ES)) (fx= rd (ROLE-UNK)))
-              (set-role-off rm dst (ROLE-SLAB-ES) (or (map-get rm (fx+ (dec/decinsn-src1 i) 64)) 0)))
-             (t (map-put rm dst (ROLE-UNK))))))
+              (set-role-off rm dst (ROLE-SLAB-ES) (role-off rm (dec/decinsn-src1 i))))
+             (t (set-role rm dst (ROLE-UNK))))))
         ((and (fx= op (dec/OP-MOV)) (not (dec/decinsn-has-mem i)) (fx>= (dec/decinsn-src1 i) 0) (fx= (dec/decinsn-width i) 8))
-         (let ((s (dec/decinsn-src1 i)))
-           (set-role-off rm dst (role-of rm s) (or (map-get rm (fx+ s 64)) 0))))
-        (t (let ((r1 (map-put rm dst (ROLE-UNK))))
-             (if (or (fx= op (dec/OP-DIV)) (fx= op (dec/OP-IDIV))) (map-put r1 2 (ROLE-UNK)) r1))))))
+         (set-role rm dst (role-word rm (dec/decinsn-src1 i))))
+        (t (let ((r1 (set-role rm dst (ROLE-UNK))))
+             (if (or (fx= op (dec/OP-DIV)) (fx= op (dec/OP-IDIV))) (set-role r1 2 (ROLE-UNK)) r1))))))
 
-  ;; Role-map meet at a control-flow join: keep a register role and slab offset only where both maps agree.
-  (def- role-meet ((a (map i64 i64)) (b (map i64 i64)) (r i64) (acc (map i64 i64))) -> (map i64 i64)
-    (if (fx>= r 16) acc (let* ((ra (role-of a r)) (oa (or (map-get a (fx+ r 64)) 0))
-             (ok (and (fx= ra (role-of b r))
-                      (or (not (slab-role-p ra)) (fx= oa (or (map-get b (fx+ r 64)) 0))))))
-        (role-meet a b (fx+ r 1) (if ok (set-role-off acc r ra oa) acc)))))
+  ;; Role-table meet at a control-flow join: keep a register role and slab offset only where both tables agree.
+  (def- role-meet ((a i64-vec) (b i64-vec) (r i64)) -> i64-vec
+    (if (fx>= r 16) a
+      (role-meet (if (fx= (i64-vec-ref a r) (i64-vec-ref b r)) a (set-role a r (ROLE-UNK))) b (fx+ r 1))))
 
   ;; True when every role (and slab offset) of `h` also holds in `c`.
-  (def- role-sub-p ((h (map i64 i64)) (c (map i64 i64)) (r i64)) -> bool
-    (if (fx>= r 16) t (let ((rh (role-of h r))) (and (or (fx= rh (ROLE-UNK))
-                 (and (fx= rh (role-of c r)) (or (not (slab-role-p rh))
-                          (fx= (or (map-get h (fx+ r 64)) 0) (or (map-get c (fx+ r 64)) 0)))))
-             (role-sub-p h c (fx+ r 1))))))
+  (def- role-sub-p ((h i64-vec) (c i64-vec) (r i64)) -> bool
+    (or (fx>= r 16)
+        (and (or (fx= (i64-vec-ref h r) (ROLE-UNK)) (fx= (i64-vec-ref h r) (i64-vec-ref c r))) (role-sub-p h c (fx+ r 1)))))
 
   ;; Role map holding at offset `o`, meeting fallthrough, forward-branch, and back-edge fixpoint states.
-  (def- role-join-at ((o i64) (rl (map i64 i64)) (live bool) (jt (map i64 (map i64 i64)))
-                     (be (map i64 (map i64 i64)))) -> (map i64 i64)
+  (def- role-join-at ((o i64) (rl i64-vec) (live bool) (jt (map i64 i64-vec))
+                     (be (map i64 i64-vec))) -> i64-vec
     (let* ((js (map-get jt o)) (bs (map-get be o))
-           (r0 (cond ((null js) rl) (live (role-meet rl js 0 (map))) (t js))))
-      (cond ((null bs) r0) ((and (null js) (not live)) bs) (t (role-meet r0 bs 0 (map))))))
+           (r0 (cond ((null js) rl) (live (role-meet rl js 0)) (t js))))
+      (cond ((null bs) r0) ((and (null js) (not live)) bs) (t (role-meet r0 bs 0)))))
 
   ;; Branch target offset of `i`, or -1 when not `jmp`/`jcc`.
   (def br-target ((i dec/DecInsn)) -> i64
@@ -379,21 +394,21 @@
 
   ;; Role-only pass returning the meet of every back-edge state per loop-head offset.
   (def- role-pass ((insns (list dec/DecInsn)) (rel-syms (map i64 str)) (ro-spans (list (pair i64 i64)))
-                  (slab-sz i64) (esoff i64) (interleaved bool) (be (map i64 (map i64 i64))) (rl (map i64 i64))
-                  (live bool) (jt (map i64 (map i64 i64))) (bk (map i64 (map i64 i64)))) -> (map i64 (map i64 i64))
+                  (slab-sz i64) (esoff i64) (interleaved bool) (be (map i64 i64-vec)) (rl i64-vec)
+                  (live bool) (jt (map i64 i64-vec)) (bk (map i64 i64-vec))) -> (map i64 i64-vec)
     (if (null insns) bk
       (let* ((i (car insns)) (o (dec/decinsn-off i)) (tgt (br-target i))
              (rm1 (step-role-map i (role-join-at o rl live jt be) rel-syms ro-spans slab-sz esoff interleaved))
              (fwd (fx> tgt o)) (pv (map-get (if fwd jt bk) tgt))
-             (nv (if (null pv) rm1 (role-meet pv rm1 0 (map)))))
+             (nv (if (null pv) rm1 (role-meet pv rm1 0))))
         (role-pass (cdr insns) rel-syms ro-spans slab-sz esoff interleaved be rm1
                    (not (or (op-p i (dec/OP-JMP)) (op-p i (dec/OP-RET))))
                    (if fwd (map-put jt tgt nv) jt) (if (and (fx>= tgt 0) (not fwd)) (map-put bk tgt nv) bk)))))
 
   ;; Merge back-edge states `bk` into loop-head map `be` via meet.
-  (def- be-merge ((ks (list i64)) (bk (map i64 (map i64 i64))) (be (map i64 (map i64 i64))) (chg bool))
-      -> (pair (map i64 (map i64 i64)) bool) (if (null ks) (cons be chg)
-      (let* ((k (car ks)) (n (map-get bk k)) (p (map-get be k)) (m (if (null p) n (role-meet p n 0 (map)))))
+  (def- be-merge ((ks (list i64)) (bk (map i64 i64-vec)) (be (map i64 i64-vec)) (chg bool))
+      -> (pair (map i64 i64-vec) bool) (if (null ks) (cons be chg)
+      (let* ((k (car ks)) (n (map-get bk k)) (p (map-get be k)) (m (if (null p) n (role-meet p n 0))))
         (be-merge (cdr ks) bk (map-put be k m) (or chg (null p) (not (role-sub-p p m 0)))))))
 
   ;; Collect every back-edge (`tgt <= off`) target offset into a map.
@@ -404,8 +419,8 @@
 
   ;; Bounded fixpoint of loop-head role maps (fail closed).
   (def role-fix ((insns (list dec/DecInsn)) (rel-syms (map i64 str)) (ro-spans (list (pair i64 i64)))
-                 (slab-sz i64) (esoff i64) (interleaved bool) (rm0 (map i64 i64)) (be (map i64 (map i64 i64)))
-                 (n i64)) -> (map i64 (map i64 i64))
+                 (slab-sz i64) (esoff i64) (interleaved bool) (rm0 i64-vec) (be (map i64 i64-vec))
+                 (n i64)) -> (map i64 i64-vec)
     (let* ((bk (role-pass insns rel-syms ro-spans slab-sz esoff interleaved be rm0 t (map) (map)))
            (pr (be-merge (map-keys bk) bk be nil)))
       (if (or (not (cdr pr)) (fx>= n 64)) (car pr)
@@ -414,11 +429,11 @@
   ;; Forward scan tracking base-register roles, rejecting unauthorized slab/host/arbitrary stores, and checking publications.
   (def audit-proc-mem-loop ((tag str) (be-role-msg str) (chk-sib0 bool) (nm str) (insns (list dec/DecInsn)) (rel-syms (map i64 str))
                             (ro-spans (list (pair i64 i64))) (slab-sz i64) (esoff i64) (co i64)
-                            (interleaved bool) (rl (map i64 i64))
+                            (interleaved bool) (rl i64-vec)
                             (first-cons i64) (n-cons i64) (first-pos i64) (n-pos i64)
                             (last-es-wr i64) (last-out-wr i64) (errs (list str))
-                            (tg (map i64 i64)) (live bool) (jt (map i64 (map i64 i64))) (hd (map i64 (map i64 i64)))
-                            (be (map i64 (map i64 i64)))) -> (list str) (if (null insns)
+                            (tg (map i64 i64)) (live bool) (jt (map i64 i64-vec)) (hd (map i64 i64-vec))
+                            (be (map i64 i64-vec))) -> (list str) (if (null insns)
       (let* ((e1 (cond ((fx= n-cons 0) (cons (cat tag "missing cons @ 256 publication in " nm) errs))
                        ((fx> n-cons 1) (cons (cat tag "duplicate/early cons @ 256 store in " nm) errs))
                        (t errs)))
@@ -445,7 +460,7 @@
                           (and (fx>= md 0) (fx< md slab-sz) (not (hits-ro-span-p md mw ro-spans))))
                     ""
                     (cat tag "unvalidated SIB slab store [rbx+idx*s+" (str md) "] in " nm " at " (str o))))
-                 ((slab-role-p br) (let ((ao (fx+ (or (map-get rm (fx+ mb 64)) 0) md)))
+                 ((slab-role-p br) (let ((ao (fx+ (role-off rm mb) md)))
                     (if (and (or (not chk-sib0) (fx= mi -1) (fx= md 0)) (fx>= md 0) (fx>= ao 0) (fx<= (fx+ ao mw) slab-sz)
                              (not (hits-ro-span-p ao mw ro-spans))) ""
                       (cat tag "slab-pointer store [slab+" (str ao) "] outside writable slab in " nm " at " (str o)))))
@@ -464,7 +479,7 @@
              (op (dec/decinsn-op i)) (tgt (br-target i))
              (hd1 (if (null (map-get tg o)) hd (map-put hd o rm)))
              (jt1 (if (fx<= tgt o) jt
-                    (map-put jt tgt (let ((pj (map-get jt tgt))) (if (null pj) rm1 (role-meet pj rm1 0 (map)))))))
+                    (map-put jt tgt (let ((pj (map-get jt tgt))) (if (null pj) rm1 (role-meet pj rm1 0))))))
              (e-be (if (and (fx>= tgt 0) (fx<= tgt o)
                             (let ((h (map-get hd1 tgt))) (or (null h) (not (role-sub-p h rm1 0)))))
                      (cat tag be-role-msg nm " at " (str o)) "")))
@@ -472,9 +487,14 @@
                              fc1 nc1 fp1 np1 es1 out1 (add-err (add-err errs e-wr) e-be)
                              tg (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET)))) jt1 hd1 be))))
 
-  ;; Build `off -> idx` map for CFG checks.
-  (def build-off-idx ((insns (list dec/DecInsn)) (i i64) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null insns) acc (build-off-idx (cdr insns) (fx+ i 1) (map-put acc (dec/decinsn-off (car insns)) i))))
+  ;; Index in `iv[lo..hi)` of the instruction that starts at offset `off`, or nil (binary search; offsets ascend).
+  (def- off-idx-in ((iv (vec dec/DecInsn)) (off i64) (lo i64) (hi i64)) -> (? i64)
+    (if (fx>= lo hi) nil
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (o (dec/decinsn-off (at iv mid))))
+        (cond ((fx= o off) mid) ((fx< o off) (off-idx-in iv off (fx+ mid 1) hi)) (t (off-idx-in iv off lo mid))))))
+
+  ;; Index of the instruction of function `iv` that starts at offset `off`, or nil.
+  (def off-idx ((iv (vec dec/DecInsn)) (off i64)) -> (? i64) (off-idx-in iv off 0 (len iv)))
 
   ;; Precompute prefix sums of non-`rsp` `add`/`sub` steps and `cmp`/`test` instructions over `iv[0..n)`.
   (def build-loop-prefs ((iv (vec dec/DecInsn)) (i i64) (n i64) (ps !i32-vec) (pc !i32-vec))

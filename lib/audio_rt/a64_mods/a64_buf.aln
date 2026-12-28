@@ -6,15 +6,15 @@
     ;; Branch fixup kinds
     FX-B FX-BCOND FX-CBZ FX-CBNZ
     ;; Code buffer constructors & label/branch emitters
-    A64Buf buf-new buf-off buf-emit buf-emit-all buf-new-lbl buf-def-lbl
-    buf-b buf-bcond buf-cbz buf-cbnz buf-finish
+    A64Buf buf-new buf-off buf-emit buf-new-lbl buf-def-lbl
+    buf-b buf-bcond buf-cbz buf-cbnz buf-join buf-finish
     ;; High-level AArch64 macro-instructions
     b-mov-u32 b-mov-u64 b-mov-f32 b-mov-f64 b-add-off b-load-sym
     b-ldr-mem b-str-mem b-ldr-fp-mem b-str-fp-mem
     b-ldr-sp b-str-sp b-ldr-fp-sp b-str-fp-sp b-sub-sp b-add-sp
     ;; Constant-pool (`.rodata` / `__TEXT,__const`) builder
     RoPool ro-new ro-add ro-add-tables ro-bytes ro-align ro-syms
-    ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p ro-pack-u32s ro-pack-f32s ro-pack-vals)
+    ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p )
 
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.obj_elf :as oe)
@@ -35,41 +35,42 @@
   ;; Branch fixup kind: `cbnz`.
   (def FX-CBNZ () -> i64 3)
 
-  ;; Pending PC-relative branch fixup within a single function.
-  (struct Fixup (off i64) (kind i64) (arg1 i64) (arg2 i64) (lbl i64))
+  ;; Mark kind of a label bound to its offset, next to the four branch kinds.
+  (def- FX-DEF () -> i64 4)
 
-  ;; Functional code buffer for emitting one AArch64 leaf function.
-  (struct A64Buf (words (list i64)) (off i64) (rels (list oe/ObjReloc))
-    (lbls (map i64 i64)) (fixups (list Fixup)) (next-lbl i64))
+  ;; Label `lbl` bound to offset `off` (`FX-DEF`), or a pending PC-relative branch at `off` to it.
+  (struct Mark (off i64) (kind i64) (arg1 i64) (arg2 i64) (lbl i64))
+
+  ;; Label marks and relocations of one function, newest first.
+  (struct Marks (rels (list oe/ObjReloc)) (marks (list Mark)) (next-lbl i64))
+
+  ;; Functional code buffer for emitting one AArch64 leaf function (`words` newest first).
+  (struct A64Buf (words (list i64)) (off i64) (marks Marks))
 
   ;; Create an empty `A64Buf`.
-  (def buf-new () -> A64Buf (make-A64Buf nil 0 nil (map) nil 0))
+  (def buf-new () -> A64Buf (make-A64Buf nil 0 (make-Marks nil nil 0)))
 
   ;; Current byte offset within the function.
   (def buf-off ((b A64Buf)) -> i64 (A64Buf-off b))
 
   ;; Emit one 32-bit AArch64 instruction word.
   (def buf-emit ((b A64Buf) (w i64)) -> A64Buf
-    (make-A64Buf (cons w (A64Buf-words b)) (fx+ (A64Buf-off b) 4)
-                 (A64Buf-rels b) (A64Buf-lbls b) (A64Buf-fixups b) (A64Buf-next-lbl b)))
-
-  ;; Emit a list of instruction words in order.
-  (def buf-emit-all ((b A64Buf) (ws (list i64))) -> A64Buf
-    (if (null ws) b (buf-emit-all (buf-emit b (car ws)) (cdr ws))))
+    (make-A64Buf (cons w (A64Buf-words b)) (fx+ (A64Buf-off b) 4) (A64Buf-marks b)))
 
   ;; Allocate a fresh local label ID inside `b`, returning `(pair label-id updated-buf)`.
-  (def buf-new-lbl ((b A64Buf)) -> (pair i64 A64Buf) (let ((id (A64Buf-next-lbl b)))
-      (cons id (A64Buf-with-next-lbl b (fx+ id 1)))))
+  (def buf-new-lbl ((b A64Buf)) -> (pair i64 A64Buf) (let* ((m (A64Buf-marks b)) (id (Marks-next-lbl m)))
+      (cons id (A64Buf-with-marks b (Marks-with-next-lbl m (fx+ id 1))))))
+
+  ;; `b` marks with one more of kind `k` at the current byte offset.
+  (def- add-mark ((b A64Buf) (k i64) (a1 i64) (a2 i64) (lbl i64)) -> Marks (let ((m (A64Buf-marks b)))
+      (Marks-with-marks m (cons (make-Mark (A64Buf-off b) k a1 a2 lbl) (Marks-marks m)))))
 
   ;; Bind local label `id` to the current byte offset of `b`.
-  (def buf-def-lbl ((b A64Buf) (id i64)) -> A64Buf
-    (A64Buf-with-lbls b (map-put (A64Buf-lbls b) id (A64Buf-off b))))
+  (def buf-def-lbl ((b A64Buf) (id i64)) -> A64Buf (A64Buf-with-marks b (add-mark b (FX-DEF) 0 0 id)))
 
   ;; Emit placeholder `w` and record a branch fixup of kind `k`, patched once `buf-finish` resolves `lbl`.
   (def- buf-branch ((b A64Buf) (w i64) (k i64) (a1 i64) (a2 i64) (lbl i64)) -> A64Buf
-    (let ((o (A64Buf-off b)))
-      (make-A64Buf (cons w (A64Buf-words b)) (fx+ o 4) (A64Buf-rels b) (A64Buf-lbls b)
-                   (cons (make-Fixup o k a1 a2 lbl) (A64Buf-fixups b)) (A64Buf-next-lbl b))))
+    (make-A64Buf (cons w (A64Buf-words b)) (fx+ (A64Buf-off b) 4) (add-mark b k a1 a2 lbl)))
 
   ;; Emit an unconditional branch `b lbl` (placeholder patched at `buf-finish`).
   (def buf-b ((b A64Buf) (lbl i64)) -> A64Buf (buf-branch b (enc/enc-b 0) (FX-B) 0 0 lbl))
@@ -86,21 +87,32 @@
   (def buf-cbnz ((b A64Buf) (sf i64) (rt i64) (lbl i64)) -> A64Buf
     (buf-branch b (enc/enc-cbnz sf rt 0) (FX-CBNZ) sf rt lbl))
 
-  ;; Build map `byte-off -> patched-word` from all pending branch fixups.
-  (def- resolve-fixups ((fs (list Fixup)) (lbls (map i64 i64)) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null fs) acc (let* ((f (car fs)) (fo (Fixup-off f))
-             (to (or (map-get lbls (Fixup-lbl f)) (error (cat "a64_buf: undefined label " (str (Fixup-lbl f))))))
-             (wd (fx/ (fx- to fo) 4)) (k (Fixup-kind f)) (w (cond
-                  ((fx= k (FX-B)) (enc/enc-b wd))
-                  ((fx= k (FX-BCOND)) (enc/enc-bcond (Fixup-arg1 f) wd))
-                  ((fx= k (FX-CBZ)) (enc/enc-cbz (Fixup-arg1 f) (Fixup-arg2 f) wd))
-                  (t (enc/enc-cbnz (Fixup-arg1 f) (Fixup-arg2 f) wd)))))
-        (resolve-fixups (cdr fs) lbls (map-put acc fo w)))))
+  ;; Index the bound labels of `ms` by ID; the newest binding of a label wins.
+  (def- index-lbls ((ms (list Mark)) (acc (!map i64 i64))) -> (map i64 i64)
+    (if (null ms) acc (let ((m (car ms)))
+        (index-lbls (cdr ms) (if (or (not (fx= (Mark-kind m) (FX-DEF))) (map-has acc (Mark-lbl m))) acc
+                               (map-put acc (Mark-lbl m) (Mark-off m)))))))
 
-  ;; Serialize ordered instruction list `ws` applying fixup overrides `pmap` into `!strbuf`.
-  (def- emit-words-patched! ((sb !strbuf) (ws (list i64)) (off i64) (pmap (map i64 i64))) -> !strbuf
-    (if (null ws) sb (let ((w (or (map-get pmap off) (car ws))))
-        (emit-words-patched! (enc/emit-u32! sb w) (cdr ws) (fx+ off 4) pmap))))
+  ;; Instruction word of branch mark `m` over `wd` words.
+  (def- branch-word ((m Mark) (wd i64)) -> i64 (let ((k (Mark-kind m))) (cond
+        ((fx= k (FX-B)) (enc/enc-b wd))
+        ((fx= k (FX-BCOND)) (enc/enc-bcond (Mark-arg1 m) wd))
+        ((fx= k (FX-CBZ)) (enc/enc-cbz (Mark-arg1 m) (Mark-arg2 m) wd))
+        (t (enc/enc-cbnz (Mark-arg1 m) (Mark-arg2 m) wd)))))
+
+  ;; Resolve the branches of newest-first `ms` to ascending `(byte-off . patched-word)` patches.
+  (def- resolve-marks ((ms (list Mark)) (lbls (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ms) acc (let* ((m (car ms)) (fo (Mark-off m)) (to (map-get lbls (Mark-lbl m)))) (cond
+          ((fx= (Mark-kind m) (FX-DEF)) (resolve-marks (cdr ms) lbls acc))
+          ((null to) (error (cat "a64_buf: undefined label " (str (Mark-lbl m)))))
+          (t (resolve-marks (cdr ms) lbls (cons (cons fo (branch-word m (fx/ (fx- to fo) 4))) acc)))))))
+
+  ;; Serialize ordered instruction list `ws`, replacing the words named by ascending patches `ps`.
+  (def- emit-words-patched! ((sb !strbuf) (ws (list i64)) (off i64) (ps (list (pair i64 i64)))) -> !strbuf
+    (cond ((null ws) sb)
+          ((and (not (null ps)) (fx= (car (car ps)) off))
+           (emit-words-patched! (enc/emit-u32! sb (cdr (car ps))) (cdr ws) (fx+ off 4) (cdr ps)))
+          (t (emit-words-patched! (enc/emit-u32! sb (car ws)) (cdr ws) (fx+ off 4) ps))))
 
   ;; Shift relocation offsets by `base-off` (function's start inside module `.text`).
   (def- shift-rels ((rs (list oe/ObjReloc)) (base-off i64) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
@@ -109,13 +121,25 @@
                                             (oe/objreloc-sym r) (oe/objreloc-rtype r) (oe/objreloc-addend r))
                           acc)))))
 
+  ;; Prepend `ms` to `tail` in reverse, moving labels up by `k` and offsets by `d`.
+  (def- join-marks ((ms (list Mark)) (k i64) (d i64) (tail (list Mark))) -> (list Mark)
+    (if (null ms) tail (let ((m (car ms)))
+        (join-marks (cdr ms) k d
+          (cons (make-Mark (fx+ d (Mark-off m)) (Mark-kind m) (Mark-arg1 m) (Mark-arg2 m) (fx+ k (Mark-lbl m))) tail)))))
+
+  ;; Append self-contained buffer `c` (its labels start at 0 and never leave it) to `b`, renumbering its labels.
+  (def buf-join ((b A64Buf) (c A64Buf)) -> A64Buf
+    (let* ((d (A64Buf-off b)) (m (A64Buf-marks b)) (n (A64Buf-marks c)) (k (Marks-next-lbl m)))
+      (make-A64Buf (append (A64Buf-words c) (A64Buf-words b)) (fx+ d (A64Buf-off c))
+        (make-Marks (append (shift-rels (Marks-rels n) d nil) (Marks-rels m))
+                    (join-marks (reverse (Marks-marks n)) k d (Marks-marks m))
+                    (fx+ k (Marks-next-lbl n))))))
+
   ;; Finalize `b` placed at `.text` byte offset `base-off`, returning `(pair code-bytes shifted-relocs)`.
   (def buf-finish ((b A64Buf) (base-off i64)) -> (pair str (list oe/ObjReloc))
-    (let* ((pmap (resolve-fixups (A64Buf-fixups b) (A64Buf-lbls b) (map)))
-           (ws (reverse (A64Buf-words b)))
-           ((sb !strbuf) (strbuf-new (A64Buf-off b)))
-           (bs (strbuf-to-str (emit-words-patched! sb ws 0 pmap))))
-      (cons bs (shift-rels (reverse (A64Buf-rels b)) base-off nil))))
+    (let* ((m (A64Buf-marks b)) (ps (resolve-marks (Marks-marks m) (index-lbls (Marks-marks m) (map)) nil)))
+      (cons (strbuf-to-str (emit-words-patched! (strbuf-new (A64Buf-off b)) (reverse (A64Buf-words b)) 0 ps))
+            (shift-rels (reverse (Marks-rels m)) base-off nil))))
 
   ;; ---- High-level AArch64 macro-instructions ----
 
@@ -203,10 +227,10 @@
   ;; Emit adjacent `adrp xd, #0; add xd, xd, #0` + matching ELF/Mach-O zero-addend relocations targeting `sym`.
   (def b-load-sym ((b A64Buf) (xd i64) (sym str)) -> A64Buf (let* ((o0 (A64Buf-off b))
            (o1 (fx+ o0 4))
-           (b1 (buf-emit (buf-emit b (enc/enc-adrp xd 0)) (enc/enc-add-imm 1 xd xd 0 0)))
+           (b1 (buf-emit (buf-emit b (enc/enc-adrp xd 0)) (enc/enc-add-imm 1 xd xd 0 0))) (m (A64Buf-marks b))
            (r0 (oe/make-objreloc o0 sym (oe/R-AARCH64-ADR-PREL-PG-HI21) 0))
            (r1 (oe/make-objreloc o1 sym (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
-      (A64Buf-with-rels b1 (cons r1 (cons r0 (A64Buf-rels b1))))))
+      (A64Buf-with-marks b1 (Marks-with-rels m (cons r1 (cons r0 (Marks-rels m)))))))
 
   ;; Load GPR `rt` (`sf`: 0=32-bit, 1=64-bit) from `[base + off]`, using `xtmp` when `off` exceeds uimm12 range.
   (def b-ldr-mem ((b A64Buf) (sf i64) (rt i64) (base i64) (off i64) (xtmp i64)) -> A64Buf
@@ -283,15 +307,6 @@
 
   ;; Ordered list of local `.rodata` `ObjSym` entries.
   (def ro-syms ((rp RoPool)) -> (list oe/ObjSym) (reverse (RoPool-syms rp)))
-
-  ;; Serialize a list of `ev/Val` with element type `el` into raw little-endian bytes.
-  (def ro-pack-vals ((el ir/Elem) (vs (list ev/Val))) -> str (pc/ro-pack-vals el vs))
-
-  ;; Pack `u32` list into LE bytes.
-  (def ro-pack-u32s ((xs (list i64))) -> str (pc/ro-pack-u32s xs))
-
-  ;; Pack `f64` list into LE `f32` bytes.
-  (def ro-pack-f32s ((xs (list f64))) -> str (pc/ro-pack-f32s xs))
 
   ;; Pack all `KConst` tables of `p` into `rp` under symbols `Lconst_<region-name>`.
   (def ro-pack-const-inits ((p sc/Program) (cs (list sc/ConstInit)) (rp RoPool)) -> RoPool

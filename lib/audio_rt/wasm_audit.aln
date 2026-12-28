@@ -3,7 +3,7 @@
 ;;; Flow checks cover address provenance, per-entry access, shared header atomics, unconditional releases and loop exit;
 ;;; div/rem guards must dominate use. Per-site IR tagging, release operands and event_stage/cons order are outside this audit.
 (module audio_rt.wasm_audit
-  (export audit-wasm)
+  (export audit-wasm audit-wasm-valid)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -341,9 +341,13 @@
          (let* ((wml (wl/wasm-layout-of p)) (wvs (wl/wasm-layout-violations p wml)))
            (if (not (null wvs))
              (list (cat "wasm_audit: invalid wasm layout: " (car wvs)))
-             (match (wd/decode-module bytes)
-               ((res/Err m) (list (cat "wasm_audit: decode failed: " m)))
-               ((res/Ok dm)
-                (let ((expected (expected-fn-exports)))
-                  (append (audit-module-shell p wml shared dm) (audit-exports dm expected)
-                          (audit-all-fns dm expected p wml shared))))))))))))
+             (audit-wasm-valid p wml shared bytes)))))))
+
+  ;; `audit-wasm` for a caller that already holds a valid unfused `p` and its valid layout `wml`.
+  (def audit-wasm-valid ((p sc/Program) (wml wl/WasmMemLayout) (shared bool) (bytes str)) -> (list str)
+    (match (wd/decode-module bytes)
+      ((res/Err m) (list (cat "wasm_audit: decode failed: " m)))
+      ((res/Ok dm)
+       (let ((expected (expected-fn-exports)))
+         (append (audit-module-shell p wml shared dm) (audit-exports dm expected)
+                 (audit-all-fns dm expected p wml shared)))))))

@@ -1699,7 +1699,7 @@
                  (res/Err (cat "audio_rt.emit_wasm: " ferr))
                  (let* ((bin (we/encode-module (module-types) funcs (wl/wasmmemlayout-pages wml) shared
                                                (module-exports) datas))
-                        (avs (wa/audit-wasm p shared bin)))
+                        (avs (wa/audit-wasm-valid p wml shared bin)))
                    (if (not (null avs))
                      (res/Err (cat "audio_rt.emit_wasm: post-emit audit failed: " (car avs)))
                      (res/Ok bin))))))))))))
