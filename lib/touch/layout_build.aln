@@ -1,7 +1,15 @@
 ;;; Shared argument construction for callers compiling a Typed Alien-S file that uses the engine's records.
 
 (module touch.layout_build
-  (export args opt-flag with-layouts)
+  (export args opt-flag with-layouts reload-size-abi)
+
+  ;; extern-c does not yet accept usize, and size_t is not a pointer.
+  (def reload-size-abi ((source str) (target str)) -> str
+    (fill-size source (if (equal target "wasm32-none") "u32" "u64") 0))
+  (def- fill-size ((source str) (type str) (from i64)) -> str
+    (let ((i (string-find source "@SIZE_T@" from)))
+      (if (< i 0) source
+        (fill-size (cat (sub source 0 i) type (sub source (+ i 8) (len source))) type i))))
 
   ;; Join a source to the ABI layouts, including scratch copies used by fault tests.
   (def with-layouts ((root str) (args (list str))) -> (list str)
@@ -9,9 +17,11 @@
       (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
                     (cat core "compile_layout.aln") (cat core "am_layouts.als")) args)))
 
-  ;; Wrap mixed leaf build lists only when they compile a file that uses the layouts.
+  ;; Complete a command that compiles one file of a mixed list. The reload calls the C runtime, which needs
+  ;; --allow-extern-c, and a file that uses the layouts is joined to them.
   (def args ((root str) (cmd (list str))) -> (list str)
-    (if (layout-source? cmd) (with-layouts root cmd) cmd))
+    (let* ((src (source cmd)) (full (if (reload? src) (append cmd (list "--allow-extern-c")) cmd)))
+      (if (layout-source? src) (with-layouts root full) full)))
 
   ;; The faster or smaller optimization level for a leaf that ships in native code. At -O2 the compiler inlines a helper only into code
   ;; with vectors, so the codec would make a call for each of its typed views, which takes up to twice as long as -Os.
@@ -20,10 +30,16 @@
     (if (or (names? src "am_codec_leaf_s.als") (names? src "am_rt_leaf_s.als")) "-Os" "-O2"))
 
   ;; Find the --file operand, not a similarly named output or unrelated option.
-  (def- layout-source? ((args (list str))) -> bool
-    (cond ((or (null args) (null (cdr args))) nil)
-          ((equal (car args) "--file") (names? (car (cdr args)) "am_codec_leaf_s.als"))
-          (t (layout-source? (cdr args)))))
+  (def- source ((args (list str))) -> str
+    (cond ((or (null args) (null (cdr args))) "")
+          ((equal (car args) "--file") (car (cdr args)))
+          (t (source (cdr args)))))
+
+  ;; Whether the file is one of the reload's two, which call the C runtime.
+  (def- reload? ((src str)) -> bool (or (names? src "am_reload_s.als") (names? src "am_reload_auth_s.als")))
+
+  ;; Whether the file uses the layouts.
+  (def- layout-source? ((src str)) -> bool (or (names? src "am_codec_leaf_s.als") (reload? src)))
 
   ;; Whether the path names this file, in any directory. The str module would keep strict callers from using this one.
   (def- names? ((path str) (file str)) -> bool

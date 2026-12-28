@@ -9,10 +9,11 @@
 
 ;; Independent inventory: deleting a whole layout must not shrink the test.
 (def- records () -> (list str)
-  (list "amarena" "amexecctx" "amaotvtable" "amevrec" "amasyncreceipt" "amtextrevreceipt"
-        "amscrollackreceipt" "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
-        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn"
-        "amappstats" "amapp" "ambpop"))
+  (list "amobjhdr" "ampairobj" "amarena" "amexecctx" "amaotvtable" "amevhdr" "amevrec"
+        "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "ampatchenvelope" "ammeasureenvelope"
+        "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
+        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats"
+        "amapp" "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "ambpop"))
 
 ;; Take the text between a key and the next delimiter, or empty when absent.
 (def- part ((line str) (key str) (end str)) -> str
