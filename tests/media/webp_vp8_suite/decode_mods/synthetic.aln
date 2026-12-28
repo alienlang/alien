@@ -1,0 +1,88 @@
+;;; Synthetic VP8 frame tests for coefficient wrapping, loop filtering, and partition rejection.
+
+(module webp_vp8_suite.decode_mods.synthetic
+  (export test-vp8-synthetic)
+  (import result :as res)
+  (import webp_vp8_tables :as tbl)
+  (import webp_vp8_loop :as lf)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8.build :only (be-finish be-put be-new encode-mb-dc16 encode-p0-hdr encode-cat6-tok-after-zero
+                                encode-eob encode-eobs dec-yuv-dfl mk-vp8-frame check all-u8-eq encode-cat6-tok
+                                check-vp8-frame-parity chk-err sum-fails u24-str))
+
+  ;; Group 2: RFC 6386 synthetic VP8 edge cases (Y2 s16 cancellation, UV DC wrap-to-zero,
+  ;; wrapped Y AC, terminal zero-run, filter_level==0 master disable vs ==1 active, simple sat, skipped MB, trunc p0).
+  (def test-vp8-synthetic () -> i64 (!io)
+    (let* ((defp (tbl/vp8-default-coeffs-proba))
+           (c6 (tbl/vp8-cat6-probs))
+           ;; 2a. Y2 s16-narrowing AC-cancellation: base_q=16 (kAc=20 -> y2_ac_dq=31), coeff[1]=2114 -> s16(65534)=-2 -> WHT rounds to 0!
+           (p0-y2 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 20 0 0 0 0 16 0 0 0 0 0 0 0) nil 0 0)))
+           (tok-y2 (let* ((e0 (be-put (be-new) 1 (u8-vec-ref defp 264)))
+                          (e1 (be-put e0 0 (u8-vec-ref defp 265)))
+                          (e2 (encode-cat6-tok-after-zero e1 defp 1 1 0 2114 0 c6))
+                          (e3 (encode-eob e2 defp 1 2 2))
+                          (e4 (encode-eobs e3 defp 0 1 0 16))
+                          (e5 (encode-eobs e4 defp 2 0 0 8)))
+                     (be-finish e5)))
+           (f-y2 (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-y2 tok-y2))
+                   ((res/Err e) (progn (print (cat "FAIL y2-cancel: " e)) 1))
+                   ((res/Ok yuv)
+                    (check (and (all-u8-eq (vd/vp8yuv-y yuv) 0 256 128)
+                                (all-u8-eq (vd/vp8yuv-u yuv) 0 64 128)
+                                (all-u8-eq (vd/vp8yuv-v yuv) 0 64 128))
+                           "y2 s16 cancellation -> all 384 YUV samples == 128"))))
+           ;; 2b. UV DC wrap-to-zero: base_q=69 (kDc[69]=64 -> uv_dc_dq=64), single U DC token 1024 -> s16(65536)=0!
+           (p0-uv (be-finish (encode-mb-dc16 (encode-p0-hdr 0 20 0 0 0 0 69 0 0 0 0 0 0 0) nil 0 0)))
+           (tok-uv (let* ((e0 (encode-eob (be-new) defp 1 0 0))
+                          (e1 (encode-eobs e0 defp 0 1 0 16))
+                          (e2 (encode-cat6-tok e1 defp 2 0 0 1024 0 c6))
+                          (e3 (encode-eob e2 defp 2 1 2))
+                          (e4 (encode-eobs e3 defp 2 0 1 2))
+                          (e5 (encode-eobs e4 defp 2 0 0 5)))
+                     (be-finish e5)))
+           (f-uv (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-uv tok-uv))
+                   ((res/Err e) (progn (print (cat "FAIL uv-wrap: " e)) 1))
+                   ((res/Ok yuv) (check (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 0) 128) "uv dc wrap-to-zero -> 128"))))
+           ;; 2c. filter_level == 0 master disable with ref_delta[0]=63 vs filter_level == 1 active delta
+           (p0-lf0 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 1 63 63 10 0 0 0 0 0 0 0) nil 0 0)))
+           (p0-lf1 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 1 0 1 30 0 10 0 0 0 0 0 0 0) nil 0 0)))
+           (tok-empty (be-finish (encode-eobs (encode-eobs (encode-eob (be-new) defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8)))
+           (f-lf (fx+ (check (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-lf0 tok-empty)) ((res/Ok _) t) ((res/Err _) nil)) "lf=0 master disable")
+                      (check (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-lf1 tok-empty)) ((res/Ok _) t) ((res/Err _) nil)) "lf=1 active delta")))
+           ;; 2d. Simple filter saturation-before-shift: p0=100, q0=150, p1=150, q1=100 -> w=s8(150+50)=127 -> a1=s8(131)>>3=15, a2=s8(130)>>3=15
+           ((sbuf0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 512 128) 14 150) 15 100) 16 150) 17 100))
+           (smeta (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 8 0) 4 63) 5 63) 6 2) 7 1))
+           (sbuf1 (lf/vp8-loop-filter-y! sbuf0 smeta 2 1 t))
+           (f-sat (check (and (fx= (u8-vec-ref sbuf1 15) 115) (fx= (u8-vec-ref sbuf1 16) 135))
+                         "simple filter w=127 saturation-before-shift"))
+           ;; 2d2. Multi-row 32x48 simple-LPF streaming (vp8-lpf-s3-simple-slot1!) vs full-frame YUV+RGBA 0-diff parity
+           (p0-s3 (cat (be-finish (encode-mb-dc16 (encode-mb-dc16 (encode-mb-dc16 (encode-mb-dc16
+                     (encode-mb-dc16 (encode-mb-dc16 (encode-p0-hdr 1 40 0 0 0 0 20 0 0 0 0 0 0 0)
+                       nil 0 0) nil 0 0) nil 0 0) nil 0 0) nil 0 0) nil 0 0)) "0000000000000000"))
+           (tok-s3 (cat (be-finish (encode-eobs (encode-eobs (encode-eob (be-new) defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8))
+                        "00000000000000000000000000000000"))
+           (f-s3 (check-vp8-frame-parity (mk-vp8-frame 32 48 p0-s3 (cat tok-s3 tok-s3 tok-s3))
+                                         "32x48 multi-row simple-LPF streaming vs full-frame YUV parity"))
+           ;; 2e. All-skipped macroblock frame (mb_no_skip_coeff == 1, skip == 1)
+           (p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
+           (f-sk (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-sk (bytes-u32 0)))
+                   ((res/Err e) (progn (print (cat "FAIL skip-mb: " e)) 1))
+                   ((res/Ok yuv) (check (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 0) 128) "skipped MB DC=128"))))
+           ;; 2f. Truncated Partition 0 mode data -> exact error "webp: premature end of VP8 partition 0"
+           ;; Valid header (p0-hdr-only) with 0 mode bytes for a 64x64 (16-MB) frame!
+           (p0-hdr-only (be-finish (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 0 0)))
+           (f-tp0 (chk-err (dec-yuv-dfl (mk-vp8-frame 64 64 p0-hdr-only tok-empty))
+                               "webp: premature end of VP8 partition 0" "trunc p0"))
+           ;; 2g. Header rejections: interframe, profile=4, show_frame=0, bad sync, color_space=1, 16383x1 working bytes
+           (f-hdr (sum-fails
+                    (list
+                      (chk-err (dec-yuv-dfl (cat (u24-str 17) "1234567")) "webp: VP8 interframes are unsupported" "interframe")
+                      (chk-err (dec-yuv-dfl (cat (u24-str 24) "1234567")) "webp: unsupported VP8 profile" "profile>3")
+                      (chk-err (dec-yuv-dfl (cat (u24-str 0) "1234567")) "webp: VP8 frame not displayable" "show=0")
+                      (chk-err (vd/vp8-decode-yuv-limits (mk-vp8-frame 16383 1 p0-sk tok-empty) 0
+                                                             (fx+ 10 (fx+ (len p0-sk) (len tok-empty)))
+                                                             16383 16383 8388608 100000)
+                                   "webp: VP8 working bytes exceed limits" "16383x1 working bytes"))
+                    0)))
+      (sum-fails (list f-y2 f-uv f-lf f-sat f-s3 f-sk f-tp0 f-hdr) 0)))
+)

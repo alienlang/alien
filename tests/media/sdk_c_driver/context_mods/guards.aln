@@ -1,0 +1,64 @@
+;;; DriverCtx canaries, trailing redzone, and ASan guard handling.
+
+(module sdk_c_driver.context_mods.guards
+  (export redzone-off redzone-bytes redzone-byte asan-addr-poisoned-p write-canary canary-ok-p check-canary
+          redzone-ok-p poison-all-guards)
+  (import sdk_c_driver.support :only (chk ptr@ u8@))
+
+  ;; Non-zero 16-byte canary guard pattern placed between DriverCtx header and Slot[0..3], plus a 64-byte 0xA5
+  ;; trailing redzone at offset 2648..2711 (all poisoned under ASan and verified on teardown).
+  (def- canary-w0 () -> i64 745976197794407770)
+  (def- canary-w1 () -> i64 970311681834555244)
+  (def redzone-off () -> i64 2648)
+  (def redzone-bytes () -> i64 64)
+  (def redzone-byte () -> i64 165)
+
+  ;; Optional ASan manual redzone poisoning/unpoisoning and address-poison query helpers (no-op / false outside ASan).
+  (def- asan-poison ((ctx int) (p int) (n i64)) -> i64 !ffi
+    (let ((fn (ptr@ ctx 296)))
+      (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (c-ptr u64) -> void) fn p n) 0))))
+
+  (def- asan-unpoison ((ctx int) (p int) (n i64)) -> i64 !ffi
+    (let ((fn (ptr@ ctx 304)))
+      (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (c-ptr u64) -> void) fn p n) 0))))
+
+  (def asan-addr-poisoned-p ((ctx int) (p int)) -> bool !ffi
+    (let ((fn (ptr@ ctx 312)))
+      (and (not (ffi-ptr-null? fn)) (not (= (call-c-fn (c-fn (c-ptr) -> i32) fn p) 0)))))
+
+  ;; Writes the 16-byte canary guard at ctx + off.
+  (def write-canary ((ctx int) (off i64)) -> i64 !ffi
+    (progn (ffi-write-i64 ctx off (canary-w0)) (ffi-write-i64 ctx (fx+ off 8) (canary-w1)) 0))
+
+  ;; True when the 16-byte canary guard at ctx + off is intact.
+  (def canary-ok-p ((ctx int) (off i64)) -> bool !ffi
+    (and (= (ffi-read-i64 ctx off) (canary-w0)) (= (ffi-read-i64 ctx (fx+ off 8)) (canary-w1))))
+
+  ;; Verifies the 16-byte canary guard at ctx + off (aborts on corruption).
+  (def check-canary ((ctx int) (off i64) (tag str)) -> i64 (!io !ffi)
+    (chk (canary-ok-p ctx off) (cat "DriverCtx canary " tag)))
+
+  ;; True when every byte in ctx[off+i .. off+n) equals the 0xA5 trailing redzone canary.
+  (def redzone-ok-p ((ctx int) (off i64) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (u8@ ctx (fx+ off i)) (redzone-byte))
+       (redzone-ok-p ctx off (fx+ i 1) n))
+      (t nil)))
+
+  ;; Poisons (when mode=1) or unpoisons (when mode=0) all 5 internal 16-byte guards and the 64-byte trailing redzone.
+  (def poison-all-guards ((ctx int) (mode i64)) -> i64 !ffi
+    (if (fx= mode 1)
+      (progn (asan-poison ctx (ffi-ptr-add ctx 328) 16)
+             (asan-poison ctx (ffi-ptr-add ctx 904) 16)
+             (asan-poison ctx (ffi-ptr-add ctx 1480) 16)
+             (asan-poison ctx (ffi-ptr-add ctx 2056) 16)
+             (asan-poison ctx (ffi-ptr-add ctx 2632) 16)
+             (asan-poison ctx (ffi-ptr-add ctx (redzone-off)) (redzone-bytes)))
+      (progn (asan-unpoison ctx (ffi-ptr-add ctx 328) 16)
+             (asan-unpoison ctx (ffi-ptr-add ctx 904) 16)
+             (asan-unpoison ctx (ffi-ptr-add ctx 1480) 16)
+             (asan-unpoison ctx (ffi-ptr-add ctx 2056) 16)
+             (asan-unpoison ctx (ffi-ptr-add ctx 2632) 16)
+             (asan-unpoison ctx (ffi-ptr-add ctx (redzone-off)) (redzone-bytes)))))
+)
