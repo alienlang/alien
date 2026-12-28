@@ -370,16 +370,16 @@ i64 tp2 120 0)(ret(call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry
 
 ;; Emit receiver handoff and local monitor delivery routines.
 (def- xa-acr-rt-sched-handoff ()
-  (xa-std-parse-lisp
+  (xa-air-rt-tmpl-subst (xa-std-parse-lisp
 "(routine\"rt_acr_finish_handoff\"()->()(attrs noguard)($x9(w(@l(+(tc-load base)122896)0))($x12 w($x9(
 prev(@l w 96))($x11(!= prev 0)(@s w 96 0)(@sr prev 64 0))))))(routine\"rt_acr_try_recv_handoff\"((act i64)
 )i64($x8(tc(tc-load base)w(@l(+ tc 122896)0)mlk(+ act 64))($x11(== w 0)(call-void\"rt_spin_unlock\"mlk)(
 ret 0))($x9(streak(@l w 120))($x11(or(>= streak 64)(==(@la w 80)0)(==(@la act 192)2)(!=(shr(@la act 152)48
-)0)(>(@gl\"acr_tc_attached\")(@gl\"acr_tc_eff_cap\")))(@unspin mlk)(ret 0))($x9(next(xchg i64(i64->ptr w)
+)0)(>(@gl\"acr_tc_attached\")(@gl\"acr_tc_eff_cap\")))(@unspin mlk)(ret 0))$l($x9(next(xchg i64(i64->ptr w)
 80 0))($x11(== next 0)(@unspin mlk)(ret 0))($x8(ntc(@l next 32)pw($x12 ntc(@l(+ ntc 122896)0)0))($x11(or(==(@l next 24)0)(== ntc 0)(and(!= pw w)(!= pw 0)))(@sr w 80 next)(
 @unspin mlk)(ret 0))($x13(@la act 152)(@sr act 16 4)(progn(xchg i64(i64->ptr act)16 4)($x12(shr(@la act
 152)48)(progn(@s act 16 1)(@sr w 80 next)(@unspin mlk)(ret 0)))))(if(== pw 0)(@s(+ ntc 122896)0 w))(@s act 120(+(@l act 120)1))(@s act 128 0)(@s next 16 1)(@s(+ ntc 122912)0 0)(@s(+ ntc 122928)0 0)(if(==(
-@la next 192)2)(@s(+ ntc 122880)0 0))(@s w 88 next)(@s w 96 act)(@sr w 120(+ streak 1))(call-void
+@la next 192)2)(@s(+ ntc 122880)0 0))(@s w 88 next)(@s w 96 act)(@sr w 120(+ streak 1))$l(call-void
 \"rt_acr_ctx_switch\"(+ act 24)(@l next 24)ntc)($x9(w2(@l(+(tc-load base)122896)0))($x12 w2($x9(prev(@l w2
 96))($x11(!= prev 0)(@s w2 96 0)(@sr prev 64 0)))))(ret 1))))))(routine\"rt_acr_decode_local_down\"((word
 i64))->(val)($x8(lid(shr word 4)err_bit($x21 word 3 1)p(call\"rt_alloc\"16))(if(== p 0)(progn(call-void
@@ -399,7 +399,8 @@ raw_pid 4(or(if(== is_err 0)0 8)2)))(call\"rt_acr_deliver_msg\"wact packed 5))($
 \"rt_acr_msg_alloc\"))(if(!= enc 0)(let((p ptr(i64->ptr(+ enc 24)))(msg i64(val->i64(if(== is_err 0)(data
 \"acr_d_down_normal\")(data\"acr_d_down_error\")))))(memcpy p(i64->ptr msg)32)(store i64 p 12 raw_pid)(if(
 == is_err 0)($x4 p 32 0))(@s enc 16(if(== is_err 0)33 32))(if(<=(call\"rt_acr_deliver_msg\"wact enc 4)0)(
-call-void\"rt_acr_msg_free\"enc))))))))"))
+call-void\"rt_acr_msg_free\"enc))))))))")
+    '($l) (list (xa-acr-cl-last-look-form 'w))))
 
 ;; Emit off-stack actor cleanup and descriptor retirement.
 (def- xa-acr-rt-sched-reap ()
@@ -516,7 +517,8 @@ w act 1)))"))
                                (set! unlocked 1)))))))))))))
        (if (== unlocked 0) (@unspin w))
        (if (and (== act 0) (== sim 0) (!= (@la (+ tc 130304) 0) 0)) (set! act (call "rt_acr_inbox_drain" w tc)))
-       (if (and (!= pushed_timer 0) (or (!= (@la w 8) 0) (> (@l (+ tc 130432) 0) (@l (+ tc 130440) 0))))
+       (if (and (!= pushed_timer 0) (or (!= (@la w 8) 0) (> (@l (+ tc 130432) 0) (@l (+ tc 130440) 0))
+                                        (!= (@la (+ tc 130304) 0) 0)))
          (set! wake_peer_t 1))
        (if (!= wake_peer_t 0) (call-void "rt_acr_wake_sleeping_peer" w)))))
 
@@ -702,13 +704,21 @@ w act 1)))"))
                     (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
               ,(xa-acr-rt-sched-worker-sleep))))))))
 
+;; Build the wake decision of every commit that has just requeued its actor (preemption, finished I/O, received message): when
+;; another actor is ready in any of the four queues of worker w (overflow list, deque, runnext slot, inbox), one of the two
+;; needs another worker. Thieves may have emptied the deque, so its depth comes from a fresh top, not from the cached one.
+(def- xa-acr-rt-sched-worker-requeue-wake ()
+  `(let ((n_dq i64 0))
+     ,(xa-acr-cl-owner-depth-form 'w 'n_dq)
+     (if (> (+ (+ (@la w 152) n_dq) (+ (if (!= (@la w 80) 0) 1 0) (if (!= (@la (+ tc 130304) 0) 0) 1 0))) 1) (set! wake_p 1))))
+
 ;; Build the YIELD_PARK / YIELD_PARK_RECV commit, TC/stack detachment, and Dekker lane recheck.
 (def- xa-acr-rt-sched-worker-park ()
   (xa-air-rt-tmpl-p
-    "(let* ((park_dl i64 (@l (+ atc 122936) 0)) (stk_c i64 (@l act 40)) (ssz_c i64 (@l act 48)) (detach i64 (if (and (== yk 6) (!= (@gla \"acr_slab_enabled\") 0) (!= stk_c 0)) (if (and (> (@gl \"acr_tc_attached\") (@gl \"acr_tc_eff_cap\")) (== (@la act 168) 0) (== (shr (@la act 152) 48) 0) (!= (@la act 192) 2) (!= (call \"rt_acr_tc_clean\" atc) 0)) 1 0) 0)) (b i64 (+ (+ stk_c (@l act 48)) 2560)) (blk_c i64 (@l act 248)) (sdet i64 0) (otel_sc i64 0) (otel_kind i64 0)) (impl (otel (if (!= detach 0) (if (or (!= (@l (+ atc 77344) 0) 0) (!= (@l (+ atc 77352) 0) 0)) (progn (set! otel_kind 2) (if (!= (call \"rt_otel_sidecar_reserve\" act) 0) (set! otel_sc 1) (set! detach 0))) (if (!= (and (@l (+ atc 77336) 0) 512) 0) (set! otel_kind 1))))) (portable (progn))) (if (!= detach 0) (let ((sc_act i64 (@l (+ atc 122944) 0)) (sc_lid i64 (@l (+ atc 122952) 0))) (if (!= sc_act 0) (progn (@s (+ atc 122944) 0 0) (@s (+ atc 122952) 0 0) (if (and (!= sc_act act) (!= (@la sc_act 88) 0)) (call-void \"rt_acr_wsc_set\" w sc_act sc_lid) (call-void \"rt_acr_desc_release\" sc_act)))))) (if (and (!= detach 0) (== blk_c 0)) (set! blk_c (call \"rt_acr_park_evac_direct\" act atc))) (if (and (!= detach 0) (!= blk_c 0)) (set! sdet (call \"rt_acr_stk_detach\" act atc blk_c))) (impl (otel (if (and (!= detach 0) (== otel_kind 1) (== sdet 0)) (if (!= (call \"rt_otel_sidecar_reserve\" act) 0) (set! otel_sc 1) (set! detach 0)))) (portable (progn))) (if (and (!= detach 0) (== sdet 0)) (call-void \"rt_acr_tc_snapshot\" atc b 0)) (impl (otel (if (!= otel_sc 0) (if (!= detach 0) (progn (if (!= sdet 0) (let ((bk_o i64 (@l act 248))) (if (!= bk_o 0) (@s bk_o 24 (or (@l bk_o 24) 8))))) (call-void \"rt_otel_sidecar_commit\" act atc) (call-void \"rt_otel_scrub_tc\" atc)) (call-void \"rt_otel_sidecar_cancel\" act)) (if (and (!= detach 0) (== otel_kind 1) (!= sdet 0)) (call-void \"rt_otel_scrub_tc\" atc)))) (portable (progn))) (let ((mlk i64 (+ act 64)) (wake_p i64 0)) (@spin mlk) (if (!= detach 0) (@s act 32 0)) (if (!= sdet 0) (@s act 40 0)) (let* ((gh i64 (@la act 152)) (ready i64 (if (or (!= (@l act 168) 0) (!= (shr gh 48) 0) (== (@la act 192) 2)) 1 0))) (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (@l act 144) 0)) (progn (@s act 128 0) (@s act 120 (+ (@l act 120) 1)) (if (== gh 0) (@sr act 16 4) (progn (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (if (== sim 0) (progn (@s act 16 0) $p0 (set! wake_p 1)) (progn (@spin w) (@s act 16 0) (call-void \"rt_acr_runq_push_locked\" w act) (if (!= (@l w 8) (@l w 16)) (set! wake_p 1)) (@unspin w))))))) (if (and (!= ready 0) (== (@l act 144) 0) (== sim 0)) (progn (@s act 16 0) (@s act 128 0) $p0 (set! wake_p 1)) (progn (@spin w) (if (!= ready 0) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 16 0) (@s act 128 0) (if (== sim 0) $p1 (call-void \"rt_acr_runq_push_locked\" w act)) (let ((wp_cl i64 0)) $l1 (if (or (!= (@l w 8) (@l w 16)) (> wp_cl 1)) (set! wake_p 1)))) (progn (@s act 120 (+ (@l act 120) 1)) (let ((gl_hit i64 0)) (if (== gh 0) (@sr act 16 4) (progn (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (set! gl_hit 1)))) (if (or (!= gl_hit 0) (== (call \"rt_acr_park_timer_locked\" w act park_dl) 0)) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 16 0) (@s act 128 0) (if (== sim 0) $p1 (call-void \"rt_acr_runq_push_locked\" w act)) (let ((wp_cl2 i64 0)) $l2 (if (or (!= (@l w 8) (@l w 16)) (> wp_cl2 1)) (set! wake_p 1)))))))) (@unspin w))))) (@unspin mlk) (if (!= detach 0) (call-void \"rt_acr_tc_put\" atc)) (if (!= sdet 0) (let ((cn i64 (+ b 896))) (call-void \"rt_acr_free_actor_region\" stk_c 0 cn (+ cn (@gla \"acr_nursery_bytes\")) ssz_c))) (if (!= wake_p 0) (call-void \"rt_acr_wake_sleeping_peer\" w))))"
-    "$p0 $p1 $l1 $l2"
+    "(let* ((park_dl i64 (@l (+ atc 122936) 0)) (stk_c i64 (@l act 40)) (ssz_c i64 (@l act 48)) (detach i64 (if (and (== yk 6) (!= (@gla \"acr_slab_enabled\") 0) (!= stk_c 0)) (if (and (> (@gl \"acr_tc_attached\") (@gl \"acr_tc_eff_cap\")) (== (@la act 168) 0) (== (shr (@la act 152) 48) 0) (!= (@la act 192) 2) (!= (call \"rt_acr_tc_clean\" atc) 0)) 1 0) 0)) (b i64 (+ (+ stk_c (@l act 48)) 2560)) (blk_c i64 (@l act 248)) (sdet i64 0) (otel_sc i64 0) (otel_kind i64 0)) (impl (otel (if (!= detach 0) (if (or (!= (@l (+ atc 77344) 0) 0) (!= (@l (+ atc 77352) 0) 0)) (progn (set! otel_kind 2) (if (!= (call \"rt_otel_sidecar_reserve\" act) 0) (set! otel_sc 1) (set! detach 0))) (if (!= (and (@l (+ atc 77336) 0) 512) 0) (set! otel_kind 1))))) (portable (progn))) (if (!= detach 0) (let ((sc_act i64 (@l (+ atc 122944) 0)) (sc_lid i64 (@l (+ atc 122952) 0))) (if (!= sc_act 0) (progn (@s (+ atc 122944) 0 0) (@s (+ atc 122952) 0 0) (if (and (!= sc_act act) (!= (@la sc_act 88) 0)) (call-void \"rt_acr_wsc_set\" w sc_act sc_lid) (call-void \"rt_acr_desc_release\" sc_act)))))) (if (and (!= detach 0) (== blk_c 0)) (set! blk_c (call \"rt_acr_park_evac_direct\" act atc))) (if (and (!= detach 0) (!= blk_c 0)) (set! sdet (call \"rt_acr_stk_detach\" act atc blk_c))) (impl (otel (if (and (!= detach 0) (== otel_kind 1) (== sdet 0)) (if (!= (call \"rt_otel_sidecar_reserve\" act) 0) (set! otel_sc 1) (set! detach 0)))) (portable (progn))) (if (and (!= detach 0) (== sdet 0)) (call-void \"rt_acr_tc_snapshot\" atc b 0)) (impl (otel (if (!= otel_sc 0) (if (!= detach 0) (progn (if (!= sdet 0) (let ((bk_o i64 (@l act 248))) (if (!= bk_o 0) (@s bk_o 24 (or (@l bk_o 24) 8))))) (call-void \"rt_otel_sidecar_commit\" act atc) (call-void \"rt_otel_scrub_tc\" atc)) (call-void \"rt_otel_sidecar_cancel\" act)) (if (and (!= detach 0) (== otel_kind 1) (!= sdet 0)) (call-void \"rt_otel_scrub_tc\" atc)))) (portable (progn))) (let ((mlk i64 (+ act 64)) (wake_p i64 0)) (@spin mlk) (if (!= detach 0) (@s act 32 0)) (if (!= sdet 0) (@s act 40 0)) (let* ((gh i64 (@la act 152)) (ready i64 (if (or (!= (@l act 168) 0) (!= (shr gh 48) 0) (== (@la act 192) 2)) 1 0))) (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (@l act 144) 0)) (progn (@s act 128 0) (@s act 120 (+ (@l act 120) 1)) (if (== gh 0) (@sr act 16 4) (progn (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (if (== sim 0) (progn (@s act 16 0) $p0 (set! wake_p 1)) (progn (@spin w) (@s act 16 0) (call-void \"rt_acr_runq_push_locked\" w act) (if (!= (@l w 8) (@l w 16)) (set! wake_p 1)) (@unspin w))))))) (if (and (!= ready 0) (== (@l act 144) 0) (== sim 0)) (progn (@s act 16 0) (@s act 128 0) $p0 (set! wake_p 1)) (progn (@spin w) (if (!= ready 0) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 16 0) (@s act 128 0) (if (== sim 0) $p1 (call-void \"rt_acr_runq_push_locked\" w act)) $o) (progn (@s act 120 (+ (@l act 120) 1)) (let ((gl_hit i64 0)) (if (== gh 0) (@sr act 16 4) (progn (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (set! gl_hit 1)))) (if (or (!= gl_hit 0) (== (call \"rt_acr_park_timer_locked\" w act park_dl) 0)) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 16 0) (@s act 128 0) (if (== sim 0) $p1 (call-void \"rt_acr_runq_push_locked\" w act)) $o))))) (@unspin w))))) (@unspin mlk) (if (!= detach 0) (call-void \"rt_acr_tc_put\" atc)) (if (!= sdet 0) (let ((cn i64 (+ b 896))) (call-void \"rt_acr_free_actor_region\" stk_c 0 cn (+ cn (@gla \"acr_nursery_bytes\")) ssz_c))) (if (!= wake_p 0) (call-void \"rt_acr_wake_sleeping_peer\" w))))"
+    "$p0 $p1 $o"
     (list (xa-acr-cl-push-form 'w 'act nil) (xa-acr-cl-push-form 'w 'act t)
-          (xa-acr-cl-len-set-form 'w 'wp_cl) (xa-acr-cl-len-set-form 'w 'wp_cl2))))
+          (xa-acr-rt-sched-worker-requeue-wake))))
 
 ;; Build the context switch and post-switch yield handling.
 (def- xa-acr-rt-sched-worker-dispatch ()
@@ -724,7 +734,9 @@ w act 1)))"))
           (@s (+ atc 122896) 0 w))))
     (@s (+ atc 122880) 0 slice)
     (@s (+ atc 122912) 0 0) (@s (+ atc 122928) 0 0)
-    (@s w 88 act) (call-void "rt_acr_ctx_switch" (+ w 40) (@l act 24) atc)
+    (@s w 88 act)
+    ,(xa-acr-cl-last-look-form 'w)
+    (call-void "rt_acr_ctx_switch" (+ w 40) (@l act 24) atc)
     ;; Complete any pending handoff lock release if an actor returned immediately after handoff.
     (let ((hprev i64 (@l w 96)))
       (if (!= hprev 0) (progn (@s w 96 0) (call-void "rt_spin_unlock" (+ hprev 64)))))
@@ -738,10 +750,7 @@ w act 1)))"))
             (if (> cl_pb (@l (+ tc 128000) 0)) (@sr (+ tc 128000) 0 cl_pb)))
           (call-void "rt_spin_lock" w) (@s act 16 0)
           (call-void "rt_acr_runq_push_locked" w act)
-          (if (or (!= (@l w 8) (@l w 16))
-                  (> (@l (+ tc 130432) 0) (@l (+ tc 130440) 0))
-                  (!= (@la (+ tc 130304) 0) 0))
-            (set! wake_p 1))
+          ,(xa-acr-rt-sched-worker-requeue-wake)
           (if (!= wake_p 0)
             (progn (call-void "rt_spin_unlock" w) (call-void "rt_acr_wake_sleeping_peer" w))
             (set! w_locked 2)))
@@ -758,9 +767,12 @@ w act 1)))"))
                 (if (!= (@l act 144) 0) (call-void "rt_acr_timer_remove_locked" w act))
                 (if (!= (@la act 216) 0)
                   (progn
+                    ;; The wait is over, so act is ready again: show and count everything else, as after a preemption.
+                    (let ((cl_pb i64 (@l (+ tc 130432) 0)))
+                      (if (> cl_pb (@l (+ tc 128000) 0)) (@sr (+ tc 128000) 0 cl_pb)))
                     (@s act 16 0) (@s act 128 0)
                     (call-void "rt_acr_runq_push_locked" w act)
-                    (if (!= (@l w 8) (@l w 16)) (set! wake_p 1)))
+                    ,(xa-acr-rt-sched-worker-requeue-wake))
                   (progn (@s act 16 5) (@s act 120 (+ (@l act 120) 1)) (@s act 128 0))) (if (!= wake_p 0)
                   (progn (call-void "rt_spin_unlock" w) (call-void "rt_acr_wake_sleeping_peer" w))
                   (set! w_locked 1)))
@@ -817,29 +829,33 @@ w act 1)))"))
             ;; serializes unlinking/recycling. Attaching replaces only a null link, not a live TC.
             ;; A stack-detached receiver (no slot, image in its compact block) gets a fresh TC and slot here; on OOM it
             ;; holds nothing that needs its own stack, so it is reaped directly as an error exit.
-            (if (and (== (@l act 32) 0) (== (@l act 40) 0) (!= (@l act 24) 0) (!= (@l act 248) 0))
-              (if (== (call "rt_acr_stk_attach" act) 0)
-                (progn (call-void "rt_acr_reap_actor" w act 1) (continue))))
+            ;; Attaching can take long (a map, a copy), so what is private is published before it as well.
             (if (== (@l act 32) 0)
-              (let* ((started i64 (@l act 24))
-                     (ntc i64 (if (== started 0) (call "rt_acr_tc_fresh")
-                                (if (== (@gl "acr_sim_tc_oom") 0) (call "rt_acr_tc_alloc") 0))))
-                (if (== ntc 0)
-                  (progn
-                    ;; The worker's reserved TC is loaned only for forced teardown. Init or recv observes the
-                    ;; kill flag before user code; teardown never parks, and reap leaves the reservation here.
-                    (set! ntc (@l (@l w 48) 124104)) (call-void "rt_acr_clear_tc" ntc)
-                    (@s (+ ntc 77384) 0 (+ (@l (+ ntc 77384) 0) 1)) (@s ntc 0 ntc)
-                    (store val (i64->ptr ntc) 65480 (nil))
-                    (@sr act 192 2)))
-                (if (!= started 0)
-                  (progn
-                    (call-void "rt_acr_tc_snapshot" ntc (+ (+ (@l act 40) (@l act 48)) 2560) 1)
-                    (let ((pol i64 (@gla "acr_nursery_max")))
-                      (@s (+ ntc 122992) 0 (if (< pol 0) (- 0 pol) pol)))
-                    (@s (+ ntc 123000) 0 0)
-                    (impl (otel (call-void "rt_otel_sidecar_restore" act ntc)) (portable (progn)))))
-                (@sr act 32 ntc)))
+              (progn
+                ,(xa-acr-cl-last-look-form 'w)
+                (if (and (== (@l act 40) 0) (!= (@l act 24) 0) (!= (@l act 248) 0))
+                  (if (== (call "rt_acr_stk_attach" act) 0)
+                    (progn (call-void "rt_acr_reap_actor" w act 1) (continue))))
+                (if (== (@l act 32) 0)
+                  (let* ((started i64 (@l act 24))
+                         (ntc i64 (if (== started 0) (call "rt_acr_tc_fresh")
+                                    (if (== (@gl "acr_sim_tc_oom") 0) (call "rt_acr_tc_alloc") 0))))
+                    (if (== ntc 0)
+                      (progn
+                        ;; The worker's reserved TC is loaned only for forced teardown. Init or recv observes the
+                        ;; kill flag before user code; teardown never parks, and reap leaves the reservation here.
+                        (set! ntc (@l (@l w 48) 124104)) (call-void "rt_acr_clear_tc" ntc)
+                        (@s (+ ntc 77384) 0 (+ (@l (+ ntc 77384) 0) 1)) (@s ntc 0 ntc)
+                        (store val (i64->ptr ntc) 65480 (nil))
+                        (@sr act 192 2)))
+                    (if (!= started 0)
+                      (progn
+                        (call-void "rt_acr_tc_snapshot" ntc (+ (+ (@l act 40) (@l act 48)) 2560) 1)
+                        (let ((pol i64 (@gla "acr_nursery_max")))
+                          (@s (+ ntc 122992) 0 (if (< pol 0) (- 0 pol) pol)))
+                        (@s (+ ntc 123000) 0 0)
+                        (impl (otel (call-void "rt_otel_sidecar_restore" act ntc)) (portable (progn)))))
+                    (@sr act 32 ntc)))))
             (if (and (== (@l act 24) 0) (== (@l act 40) 0))
               (let-mv ((fstk i64) (_ftc i64) (_fns i64) (_frb i64)) (call "rt_acr_alloc_actor_region")
                 (if (== fstk 0) (progn (call-void "rt_acr_slot_oom" w act) (continue)))
