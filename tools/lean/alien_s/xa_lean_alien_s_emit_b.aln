@@ -365,7 +365,7 @@
                       (cat "(if (" lo " <= (" (at rv 0) ").toInt && (" (at rv 0) ").toInt < " hi ") then "
                            "Slice.fieldStore " (str (at frec 1)) " " (str fw) " " svar " (" (at ri 0) ") "
                            "((" (at rv 0) ") &&& (BitVec.ofNat 64 " mk ")) else none)"))
-                    (cat "Slice.fieldStore " (str (at frec 1)) " " (str fw) " " svar " (" (at ri 0) ") (" (at rv 0) ")")))
+                    (cat "Slice.fieldStore " (str (at frec 1)) " " (str fw) " " svar " " (at ri 0) " " (at rv 0))))
             (step (vec 'opt-val (car ns) expr ms)))
        (cons e2 (cons step (at rv 2)))))
     ((eq op 'field-at-put!)

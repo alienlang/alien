@@ -644,7 +644,7 @@
             (svar (xal-as-slice-cur-var snm ectx e1))
             (rv (xal-as-fresh-var "fld" e1))
             (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
-            (raw (cat "Slice.fieldLoad " (str (at frec 1)) " " (str fw) " " svar " (" (at ri 0) ")"))
+            (raw (cat "Slice.fieldLoad " (str (at frec 1)) " " (str fw) " " svar " " (at ri 0)))
             (expr (if sn-p (cat "((" raw ").map (fun x => (x.setWidth " (str (fx* fw 8)) ").signExtend 64))") raw))
             (step (vec 'opt-val (car rv) expr ms)))
        (vec (car rv) (cdr rv) (cons step (at ri 2)))))
