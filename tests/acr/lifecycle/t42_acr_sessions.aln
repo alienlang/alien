@@ -1073,16 +1073,111 @@
     (join-owner owner free0 "owner exit with a live consumer")
     (check (null (recv-timeout 0)) "zero stale mail after owner exit with a live consumer")))
 
+;; Fail with label unless the next note is want, within ten seconds. What is tested below runs in an actor of its own, so
+;; an operation that never returns fails here instead of stopping the whole test.
+(def- noted ((want sym) (label str)) -> bool !actors
+  (check (eq (recv-match (s :when (symbolp s) s) ((:after 10000) 'nothing)) want) label))
+
+;; A worker has the credit of its lane and no more: with a capacity of two, its third send waits until the owner has read.
+;; The owner is an actor of its own, since a mailbox of four has no room for the notes beside two items.
+(def- test-worker-credit () -> bool !actors
+  (let* (((me (pid sym)) (self))
+         (owner (spawn (lambda ()
+                         (let ((peer (s/session-spawn-bounded 2
+                                       (lambda ((p (s/SessionPeer i64 i64))) -> bool
+                                         (s/session-send p 1) (send me 'one) (s/session-send p 2) (send me 'two)
+                                         (s/session-send p 3) (send me 'three) t))))
+                           (recv-match ('go t))
+                           (check (and (fx= (reply (s/session-recv peer)) 1) (fx= (reply (s/session-recv peer)) 2)
+                                       (fx= (reply (s/session-recv peer)) 3)) "items of a worker")
+                           (check (eq (s/session-close peer) t) "close after the credit of a worker")
+                           (send me 'closed))) nil)))
+    (noted 'one "first send of a worker")
+    (noted 'two "second send of a worker")
+    (check (eq (recv-match ('three 'three) ((:after 200) 'waits)) 'waits) "a worker sends no more than its credit")
+    (send owner 'go)
+    (noted 'three "third send of a worker")
+    (noted 'closed "a session closes after its worker")))
+
+;; A call returns when its worker ends without an answer, with the reason of that end, and after an answer.
+(def- test-call-returns ((want sym)) -> bool !actors
+  (let* (((me (pid sym)) (self))
+         (caller (spawn (lambda ()
+                          (let ((r (cond ((eq want 'normal) (s/session-call drop-request 21))
+                                         ((eq want 'error) (s/session-call crash-request 21))
+                                         (t (s/session-call double-request 21)))))
+                            (send me (if (s/sessionreply-p r) 'reply (s/sessionclosed-reason r))))) nil)))
+    (monitor caller)
+    (noted want "a call returns after its worker")
+    (eq (ended caller "caller of a session call") 'normal)))
+
+;; A channel watches its consumer from the start: when the consumer crashes at once, the owner's sends end with that reason.
+(def- test-consumer-watched () -> bool (!actors !io !try)
+  (let* ((free0 (free-slots)) ((me (pid sym)) (self))
+         (owner (spawn (lambda ()
+                         (let ((ch (s/bounded-chan-new 2 (lambda ((_r (s/BoundedReceiver i64))) -> bool (error "intentional crash at the start")))))
+                           (send me (send-until-closed ch)))) nil)))
+    (monitor owner)
+    (noted 'error "a crash at the start reaches the owner")
+    (join-owner owner free0 "owner exit after a crash at the start")))
+;; Reason of the first send that is refused.
+(def- send-until-closed ((ch (s/BoundedChan i64))) -> sym !actors
+  (let ((r (s/bounded-chan-send ch 1))) (if (s/sessionclosed-p r) (s/sessionclosed-reason r) (send-until-closed ch))))
+
+;; An owner that crashes right behind an item, with credit left: the consumer reads the item first and the reason after it.
+(def- test-crash-behind-item () -> bool (!actors !io)
+  (let* (((me (pid sym)) (self)) (release (fx+ (sys-time-ns) 80000000))
+         (owner (spawn (lambda ()
+                         (let ((ch (s/bounded-chan-new 2
+                                     (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                       (wait-until release)
+                                       (drain-until-closed r 0 1 'error me) t))))
+                           (s/bounded-chan-send ch 0)
+                           (error "intentional crash behind an item"))) nil)))
+    (monitor owner)
+    (noted 'abort-ok "an item sent before a crash is read before its reason")
+    (eq (ended owner "owner that crashed behind an item") 'error)))
+
+;; An owner that ends while it waits in a close releases the coordinator at once, although the consumer still works. The
+;; consumer sees the end of the stream only after the coordinator has taken the close, so its note says that the owner waits.
+(def- test-owner-exit-in-close () -> bool (!actors !io !try)
+  (let* ((free0 (free-slots)) ((me (pid sym)) (self)) ((to (pid (pid sym))) (self))
+         (owner (spawn (lambda ()
+                         (let ((ch (s/bounded-chan-new 2
+                                     (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                       (let (((c (pid sym)) (self))) (send to c))
+                                       (send me (if (closed (s/bounded-chan-recv r) 'closed) 'end 'item))
+                                       (recv-match ('stop t))))))
+                           (s/bounded-chan-close ch))) nil))
+         (consumer (recv-match (c :when (pidp c) c) ((:after 10000) (error "t42: no consumer within ten seconds")))))
+    (monitor consumer)
+    (monitor owner)
+    (noted 'end "the close of an owner reaches its consumer")
+    (sup/exit-actor owner 'kill)
+    (ended owner "owner killed in a close")
+    (or (fx< free0 0)
+        (check (slots-back (fx- free0 1) (fx+ (sys-time-ns) 10000000000)) "only the consumer is left after an owner that ended in a close"))
+    (send consumer 'stop)
+    (check (eq (ended consumer "consumer of an owner killed in a close") 'normal) "the consumer ends normally")))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)
   (test-protocols)
   (test-protocol-sweep)
   (test-capacity)
+  (test-consumer-watched)
   ;; Slot-counting regressions run first, while no other test actor can still be exiting.
   (test-long-lived-owner-close-releases)
   (test-failed-start-no-orphan)
   (test-owner-exit-after-crash)
   (test-owner-exit-live-consumer)
+  (test-owner-exit-in-close)
+  (test-worker-credit)
+  (test-call-returns 'normal)
+  (test-call-returns 'error)
+  (test-call-returns 'reply)
+  (check-producer-abort 2 "intentional crash without credit" t "a crash without credit reaches the consumer")
+  (test-crash-behind-item)
   (test-session-close-race-stress)
   (test-calls)
   (test-choices)

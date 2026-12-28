@@ -586,6 +586,10 @@
     (let ((r (xa-try (lambda () (sup/exit-actor unconn 'kill)))))
       (assert-ok "dist-exit-unconnected-raises"
         (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) "no node-connect connection" 0) 0))))
+    ;; A send raises too. Otherwise the message would be lost without a word.
+    (let ((r (xa-try (lambda () (send unconn 'lost)))))
+      (assert-ok "dist-send-unconnected-raises"
+        (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) "send: no node-connect connection" 0) 0))))
     (let* ((g1 (start-node2 exe p1 sig))
            (n2 (at g1 1))
            (w-sat (at n2 1))
