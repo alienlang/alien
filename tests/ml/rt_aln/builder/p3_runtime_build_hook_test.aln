@@ -2,6 +2,10 @@
 ;;; The Phase 1 daemon and bridge need not be present: isolated Alien fixtures exercise the real compiler and linker.
 
 (import builder.runtime_build_pure :as rb)
+(import builder.runtime_build_elf :as audit)
+(import binfmt_wire :as w)
+(import elf :as elf)
+(import result :as r)
 (import sh :as sh)
 (import str :as s)
 
@@ -100,6 +104,12 @@
     "alien_ml_test_shampoo_reg_stats rt_dw_dense_ref rt_dw_hash_ref rt_dw_source_fd_open rt_dw_source_file_open "
     "rt_dw_source_mem_open rt_dw_stream_acquire_gpu_batch rt_dw_stream_create rt_dw_stream_destroy "
     "rt_dw_stream_release_gpu_batch rt_dw_stream_start rt_dw_uhm_ref")))
+
+;; Read the complete output contract: the linker adds the legacy DW names beside the compiler spellings.
+(def- published-names ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (let* ((name (car names)) (source (fixture-export-name name)))
+      (published-names (cdr names) (if (equal name source) (cons name acc) (cons name (cons source acc)))))))
 
 ;; Write bridge names the real compiler accepts; only the builder may supply the legacy aliases.
 (def- fixture-export-name ((name str)) -> str
@@ -245,10 +255,143 @@
       (and (s/contains dynamic "NODELETE") (s/contains dynamic "[libalien_ml_rt.so]"))))
   (check "DSO exports the complete public ABI and no private or lifecycle symbols"
     (equal (defined-symbols (s/split-lines (run! (list readelf "--wide" "--dyn-syms" so))) nil)
-      (s/sort-strings (abi-names))))
+      (s/sort-strings (published-names (abi-names) nil))))
   (check "both artifacts were stripped"
     (and (not (s/contains (run! (list readelf "-S" daemon)) ".symtab"))
          (not (s/contains (run! (list readelf "-S" so)) ".symtab")))))
+
+;; Read actual program header locations from the native fixture before changing a field.
+(def- ph-field ((bytes str) (kind i64) (flags i64) (i i64)) -> i64
+  (let* ((base (w/u64-fit-at bytes 32 nil)) (width (w/u16-at bytes 54 nil)) (at (fx+ base (fx* width i))))
+    (cond ((fx>= i (w/u16-at bytes 56 nil)) (error "fixture program header not found"))
+          ((and (fx= (w/u32-at bytes at nil) kind) (fx= (fxand (w/u32-at bytes (fx+ at 4) nil) flags) flags)) at)
+          (t (ph-field bytes kind flags (fx+ i 1))))))
+
+;; Make one same-width raw ELF edit without sharing verifier logic.
+(def- patch-at ((bytes str) (off i64) (new str)) -> str
+  (cat (sub bytes 0 off) new (sub bytes (fx+ off (len new)) (len bytes))))
+
+;; Small integer edits are encoded in little-endian ELF field widths.
+(def- patch-int ((b str) (off i64) (width i64) (n i64)) -> str
+  (patch-at b off (sub (bytes-u64 n) 0 width)))
+
+;; Stage a raw fixture as executable before asserting the precise verifier reason.
+(def- reject-bytes ((tmp str) (b str) (shared bool) (why str)) -> nil (!fs !fs-ro !exec !try !io)
+  (let ((path (put-file tmp "verify-fixtures/mutated" b)))
+    (if shared nil (run! (list "chmod" "700" path)))
+    (let ((verdict (if shared (rb/verify-shared path) (rb/verify-daemon path))))
+      (check (cat (if shared "shared" "daemon") " rejects " why " (" (cdr verdict) ")")
+        (and (eq (car verdict) 'err) (s/contains (cdr verdict) why))))))
+
+;; Change the interpreter, machine, class, data, type, executable bytes and entry point independently.
+(def- daemon-faults ((tmp str) (b str) (so str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((p (ph-field b 3 0 0)) (interp (w/u64-fit-at b (fx+ p 8) nil))
+         (code (ph-field b 1 1 0)) (foreign (if (fx= (w/u16-at b 18 nil) 62) 183 62))
+         (wrong (patch-int b 18 2 foreign)) (path (put-file tmp "verify-fixtures/foreign" wrong)))
+    (run! (list "chmod" "700" path))
+    (let ((verdict (rb/verify-pair path so)))
+      (check "native shared object cannot verify with a foreign daemon"
+        (and (eq (car verdict) 'err) (s/contains (cdr verdict) "e_machine does not match host"))))
+    (reject-bytes tmp (patch-int b 0 1 0) nil "invalid magic")
+    (reject-bytes tmp (patch-int b 4 1 0) nil "unsupported ELF class")
+    (reject-bytes tmp (patch-int b 5 1 0) nil "unsupported ELF endianness")
+    (reject-bytes tmp (patch-int b 16 2 1) nil "daemon must be ET_EXEC or ET_DYN")
+    (reject-bytes tmp (patch-int b (fx+ code 32) 8 0) nil "missing file-backed executable PT_LOAD")
+    (reject-bytes tmp (patch-int b 24 8 0) nil "entry point is outside file-backed executable PT_LOAD")
+    (reject-bytes tmp (patch-int b (fx+ interp 1) 1 64) nil "missing or non-executable interpreter")
+    (reject-bytes tmp (patch-int b interp 1 64) nil "invalid PT_INTERP path")
+    (reject-bytes tmp (patch-int b 54 2 64) nil "invalid ELF64 header layout")))
+
+;; Find the section entry for an exact symbol name in a native test image.
+(def- sym-index ((syms (vec elf/ElfSym)) (name str) (i i64)) -> i64
+  (cond ((fx>= i (len syms)) (error (cat "fixture dynamic symbol not found: " name)))
+        ((equal name (elf/elfsym-name (at syms i))) i)
+        (t (sym-index syms name (fx+ i 1)))))
+
+;; Read ELF fixtures through the public parser; malformed mutations are made only after finding fields.
+(def- elf! ((bytes str)) -> elf/ElfFile
+  (match (elf/elf-parse bytes) ((r/Ok f) f) ((r/Err why) (error why))))
+
+;; Compute the physical Elf64_Sym entry offset from its standard section metadata.
+(def- sym-field ((b str) (name str)) -> i64
+  (let ((f (elf! b)))
+    (match (elf/elf-section-by-name f ".dynsym")
+      ((r/Some sh) (fx+ (elf/elfshdr-offset sh) (fx* 24 (sym-index (elf/elffile-dynsym f) name 0))))
+      ((r/None) (error "fixture missing .dynsym")))))
+
+;; Find the original test image's dynamic version table address.
+(def- dyn-value ((ds (vec elf/ElfDyn)) (tag i64) (i i64)) -> int
+  (cond ((fx>= i (len ds)) (error "fixture dynamic tag not found"))
+        ((= tag (elf/elfdyn-tag (at ds i))) (elf/elfdyn-val (at ds i)))
+        (t (dyn-value ds tag (fx+ i 1)))))
+
+;; Exercise the loader-visible table, not just the section-header metadata that readelf displays.
+(def- shared-faults ((tmp str) (b str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((p (ph-field b 2 0 0)) (code (ph-field b 1 1 0)) (name "alien_ml_ffi_abi_version")
+         (o (sym-field b name)) (f (elf! b)) (syms (elf/elffile-dynsym f))
+         (i (sym-index syms "getenv" 0))
+         (vers (elf/elf-vaddr-to-offset (elf/elffile-phdrs f) (dyn-value (elf/elffile-dynamic f) 1879048176 0)))
+         (stripped (patch-int (patch-int b 40 8 0) 60 4 0))
+         (foreign (if (fx= (w/u16-at b 18 nil) 62) 183 62)))
+    (reject-bytes tmp (patch-int b 16 2 2) t "shared library must be ET_DYN")
+    (reject-bytes tmp (patch-int b 18 2 foreign) t "e_machine does not match host")
+    (reject-bytes tmp (patch-int b (fx+ code 32) 8 0) t "missing file-backed executable PT_LOAD")
+    (reject-bytes tmp (patch-int b p 4 0) t "missing or ambiguous PT_DYNAMIC")
+    (reject-bytes tmp (patch-int b (fx+ p 32) 8 15) t "invalid PT_DYNAMIC span")
+    (reject-bytes tmp (patch-int b (fx+ o 4) 1 34) t "invalid required function export")
+    (reject-bytes tmp (patch-int b (fx+ o 4) 1 17) t "invalid required function export")
+    (reject-bytes tmp (patch-int b (fx+ o 5) 1 3) t "invalid required function export")
+    (reject-bytes tmp (patch-int b (fx+ o 8) 8 0) t "invalid required function export")
+    (reject-bytes tmp (patch-int b (fx+ o 6) 2 0) t (cat "missing required exports: " name))
+    (reject-bytes tmp (patch-int b (fx+ vers (fx* 2 i)) 2 32766) t "unexpected undefined strong symbol: getenv")
+    (check "sectionless shared library still verifies from PT_DYNAMIC and the loader symbol table"
+      (eq (car (rb/verify-shared (put-file tmp "verify-fixtures/sectionless.so" stripped))) 'ok))))
+
+;; Run the actual launcher, not a second implementation of its argument handling.
+(def- builder-cli ((args (list str))) -> (list str)
+  (append '("build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+            "ext/ml/rt_aln/builder/runtime_build.aln") args))
+
+;; Drive the public command against the edited daemon without executing it.
+(def- reject-daemon-import ((tmp str) (b str) (so str) (label str) (why str)) -> nil (!io !fs !exec)
+  (let ((path (put-file tmp "verify-fixtures/daemon-import" b)))
+    (run! (list "chmod" "700" path))
+    (let ((r (sh/exec-cmd (builder-cli (list "--verify" "--daemon" path "--lib" so)) "")))
+      (check (cat "--verify refuses daemon with " label)
+        (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) (cat "daemon ELF audit: " why)))))))
+
+;; Preserve the layout and alter only the needed, symbol, or version string of a real daemon.
+(def- daemon-import-faults ((tmp str) (b str) (so str)) -> nil (!io !fs !exec)
+  (let ((nul (sub (bytes-u32 0) 0 1)))
+    (reject-daemon-import tmp (s/replace-all b (cat "libc.so.6" nul) (cat "libx.so.6" nul)) so
+      "a missing DT_NEEDED library" "unexpected DT_NEEDED: libx.so.6")
+    (reject-daemon-import tmp (s/replace-all b (cat "getenv" nul) (cat "badenv" nul)) so
+      "an unknown strong import" "unexpected undefined strong symbol: badenv")
+    (reject-daemon-import tmp (s/replace-all b "GLIBC_2." "GLIBC_9.") so
+      "an unsupported glibc version" "unexpected undefined strong symbol:")))
+
+;; Exercise read-only CLI success and failure, and verify a static ET_EXEC in addition to the hosted fixture.
+(def- verify-faults ((tmp str) (daemon str) (so str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((cmd (builder-cli (list "--verify" "--daemon" daemon "--lib")))
+         (dir (sh/dirname daemon)) (entries (s/sort-strings (sys-readdir dir))) (a (ino daemon)) (b (ino so))
+         (static (sh/path-join tmp "verify-static")))
+    (check "daemon, shared and pair verification accept the linked artifacts"
+      (and (eq (car (rb/verify-daemon daemon)) 'ok) (eq (car (rb/verify-shared so)) 'ok)
+           (eq (car (rb/verify-pair daemon so)) 'ok)))
+    (check "--verify returns exact success and does not change artifacts or create sidecars"
+      (and (equal (run! (append cmd (list so))) (cat "[PASS] runtime build: " so "\n"))
+           (equal entries (s/sort-strings (sys-readdir dir))) (equal a (ino daemon)) (equal b (ino so))))
+    (let* ((bad (put-file tmp "bad.so" "not a shared library")) (res (sh/exec-cmd (append cmd (list bad)) "")))
+      (check "--verify exits 1 and gives the ELF diagnostic for malformed input"
+        (and (fx= (at res 0) 1) (equal (at res 1) "") (s/contains (at res 2) "shared ELF audit: elf: invalid magic"))))
+    (run! (list (fixture-tool "ALIEN_BIN" "alien") "--out-elf" static "--file"
+                (put-file tmp "static_fixture.aln" "(def main () -> i64 !io (print \"static OK\") 0)\n")))
+    (check "static ET_EXEC without PT_INTERP verifies and prints the expected result"
+      (and (fx= (w/u16-at (read-file static) 16 nil) 2) (eq (car (rb/verify-daemon static)) 'ok)
+           (equal (run! (list static "--call" "main")) "static OK\n0\n")))
+    (daemon-faults tmp (read-file daemon) so)
+    (daemon-import-faults tmp (read-file daemon) so)
+    (shared-faults tmp (read-file so))))
 
 ;; A legacy-only tree is refused, and a build failure cannot overwrite a previous good artifact or stamp.
 (def- check-rejected-build ((root str) (daemon str)) -> nil (!io !fs !fs-ro !exec !try)
@@ -352,6 +495,7 @@
       (and (equal daemon (sh/path-join build-dir "alien-ml-rt")) (equal so (sh/path-join build-dir "libalien_ml_rt.so"))))
     (inspect-elf readelf so daemon)
     (call-bridge root so)
+    (verify-faults (sh/dirname root) daemon so)
     (check-cache-envs self root nil)
     (check-cache-envs self root t)
     (append-file (sh/path-join root "lib/browser/a11y.aln") ";; unrelated edit\n")
@@ -377,6 +521,11 @@
     (let ((expected (read-file (cat so ".pure.sha256"))))
       (write-file so "replaced by another build")
       (check "stale stamp cannot hide an overwritten artifact"
+        (and (equal (path! (rb/build-shared root)) so) (equal (read-file (cat so ".pure.sha256")) expected)))
+      (let ((bad "replaced by another build"))
+        (write-file so bad)
+        (write-file (cat so ".pure.sha256") (cat (sub expected 0 65) (s/bytes-to-hex (sha256 bad)) "\n")))
+      (check "a matching digest cannot hide a structurally invalid cache artifact"
         (and (equal (path! (rb/build-shared root)) so)
              (s/contains (run! (list readelf "-d" so)) "NODELETE")
              (equal (read-file (cat so ".pure.sha256"))
@@ -413,12 +562,17 @@
 (def- linker-arg ((args (list str)) (flag str)) -> (? str)
   (cond ((null args) nil) ((equal (car args) flag) (cadr args)) (t (linker-arg (cdr args) flag))))
 
-;; Drop the requested pinning flag without changing any other linker arguments.
-(def- unpin-args ((args (list str)) (acc (list str))) -> (list str)
+;; Change exactly one linker option while leaving the real linking and its ELF format intact.
+(def- fault-args ((args (list str)) (fault str) (acc (list str))) -> (list str)
   (cond
     ((null args) (reverse acc))
-    ((and (equal (car args) "-z") (equal (cadr args) "nodelete")) (unpin-args (cddr args) acc))
-    (t (unpin-args (cdr args) (cons (car args) acc)))))
+    ((and (equal (car args) "-z")
+          (or (and (equal fault "unpin") (equal (cadr args) "nodelete"))
+              (and (equal fault "undef") (equal (cadr args) "defs"))))
+     (fault-args (cddr args) fault acc))
+    ((and (equal fault "alias") (s/starts-with (car args) "--defsym=rt_dw_uhm_ref="))
+     (fault-args (cdr args) fault (cons "--defsym=rt_dw_uhm_ref=alien_ml_ffi_abi_version" acc)))
+    (t (fault-args (cdr args) fault (cons (car args) acc)))))
 
 ;; Invoked as ld through the native driver's COMPILER_PATH. Keep a separate witness from the real linker.
 (def- fault-linker ((args (list str))) -> i64 (!exec !fs !fs-ro)
@@ -434,9 +588,12 @@
              (write-file script (s/replace-all (s/replace-all original "alien_ml_bridge_dispose; " "")
                                    "rt_dw_uhm_ref; " "")))
             (t nil)))
-        (run! (cons ld (if (equal fault "unpin") (unpin-args args nil) args)))
+        (run! (cons ld (fault-args args fault nil)))
         (write-file (sh/getenv-or "RT_BUILD_TEST_WITNESS" "") (read-file output)))
-      (run! (cons ld args)))
+      (progn
+        (run! (cons ld args))
+        (if (and (equal fault "edit-source") (stringp output) (equal (sh/basename output) "alien-ml-rt"))
+          (write-file (sh/getenv-or "RT_BUILD_TEST_SOURCE" "") (lib-version "C")) nil)))
     0))
 
 ;; Let the parent assert the public builder's result and its distinct audit diagnostic.
@@ -452,44 +609,136 @@
       (without-missing (cdr names)
         (if (or (equal name "alien_ml_bridge_dispose") (equal name "rt_dw_uhm_ref")) acc (cons name acc))))))
 
+;; The normal -z defs link must fail; the test linker alone is allowed to produce the unresolved .so.
+(def- inject-undefined ((root str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((rel "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln") (src (read-file (sh/path-join root rel))))
+    (put-file root rel (cat "(extern-c missing-import \"fixture_undefined_strong\" () -> i64)\n"
+                           (s/replace-all src "(load-cell))" "(missing-import))")))
+    (let ((built (rb/build-shared root)))
+      (check "real -z defs link independently rejects an unresolved strong symbol"
+        (and (eq (car built) 'err) (s/contains (cdr built) "undefined reference")
+             (s/contains (cdr built) "fixture_undefined_strong"))))))
+
+;; Prove readelf sees the genuine unresolved GLOBAL and that weakening just its binding changes the verdict.
+(def- check-unresolved ((root str) (witness str) (readelf str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((name "fixture_undefined_strong") (b (read-file witness)) (o (sym-field b name))
+         (weak (patch-int b (fx+ o 4) 1 (fx+ 32 (fxand (byte b (fx+ o 4)) 15))))
+         (raw (run! (list readelf "--wide" "--dyn-syms" witness))))
+    (check "native linker emitted an undefined STB_GLOBAL symbol, not a failed or mocked link"
+      (s/contains raw "GLOBAL DEFAULT  UND fixture_undefined_strong"))
+    (check "public verifier permits the same undefined symbol when its binding is STB_WEAK"
+      (eq (car (rb/verify-shared (put-file root "weak.so" weak))) 'ok))))
+
 ;; A successful native link must produce exactly the requested fault, and no cache or staging entry may survive.
-(def- check-link-fault ((self str) (tmp str) (readelf str) (ld str) (fault str)) -> nil (!io !fs !fs-ro !exec)
+(def- check-link-fault ((self str) (tmp str) (readelf str) (ld str) (fault str)) -> nil (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/path-join tmp fault)) (ld-dir (sh/path-join tmp "linker"))
          (witness (sh/path-join root "witness.so"))
          (env (list (cons "COMPILER_PATH" ld-dir) (cons "RT_BUILD_TEST_LD" ld)
                     (cons "RT_BUILD_TEST_FAULT" fault) (cons "RT_BUILD_TEST_WITNESS" witness))))
     (build-fixtures root)
+    (if (equal fault "undef") (inject-undefined root) nil)
     (let* ((r (sh/exec-env env (list self "--call" "main" "--" "--link-fault" root) ""))
            (why (cond
                   ((equal fault "leak") "unexpected defined dynamic symbol: alien_ml_internal_fixture")
                   ((equal fault "missing") "missing required exports: alien_ml_bridge_dispose, rt_dw_uhm_ref")
+                  ((equal fault "alias") "alias address mismatch: rt_dw_uhm_ref != alien_ml_dw_uhm_ref")
+                  ((equal fault "undef") "unexpected undefined strong symbol: fixture_undefined_strong")
                   (t "missing NODELETE in FLAGS_1")))
+           (all (published-names (abi-names) nil))
            (names (cond
-                    ((equal fault "leak") (cons "alien_ml_internal_fixture" (abi-names)))
-                    ((equal fault "missing") (without-missing (abi-names) nil))
-                    (t (abi-names)))))
+                    ((equal fault "leak") (cons "alien_ml_internal_fixture" all))
+                    ((equal fault "missing") (without-missing all nil))
+                    (t all))))
       (check (cat fault ": native linker produced the intended faulty shared object")
         (and (sh/file-p witness)
              (equal (not (equal fault "unpin")) (s/contains (run! (list readelf "-d" witness)) "NODELETE"))
              (equal (defined-symbols (s/split-lines (run! (list readelf "--wide" "--dyn-syms" witness))) nil)
                (s/sort-strings names))))
+      (if (equal fault "undef") (check-unresolved root witness readelf) nil)
       (check (cat fault ": builder refused the linked output: " (s/trim (cat (at r 1) (at r 2))))
         (and (fx= (at r 0) 0) (equal (at r 1) (cat "err: runtime build: shared ELF audit: " why "\n"))))
       (check (cat fault ": neither shared library nor cache stamp nor staging directory was left behind")
         (equal (sys-readdir (sh/path-join root "ext/ml/build")) (list "libalien_ml_rt.so.pure.lock"))))))
 
 ;; Redirect only the fault-injection child links, leaving normal builds on the installed driver and linker.
-(def- link-fault-tests ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !fs !fs-ro !exec)
+(def- link-fault-tests ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !fs !fs-ro !exec !try)
   (let ((dir (sh/path-join tmp "linker")))
     (sh/mkdir-p dir)
     (run! (list "ln" "-s" "--" (sh/realpath self) (sh/path-join dir "ld")))
     (check-link-fault self tmp readelf ld "unpin")
     (check-link-fault self tmp readelf ld "leak")
-    (check-link-fault self tmp readelf ld "missing")))
+    (check-link-fault self tmp readelf ld "missing")
+    (check-link-fault self tmp readelf ld "alias")
+    (check-link-fault self tmp readelf ld "undef")))
+
+;; Fill a synthetic export table in reverse manifest order to expose quadratic list membership scans.
+(def- abi-fixture ((i i64) (out (!vec elf/ElfSym)) (names (list str))) -> (tuple (vec elf/ElfSym) (list str))
+  (if (fx>= i (len out)) (vec out names)
+    (let ((name (cat "runtime_abi_fixture_" (str i))))
+      (abi-fixture (fx+ i 1) (vec-set out i (elf/make-elfsym i 0 name 18 1 2 0 1 nil (fx+ i 1) 1)) (cons name names)))))
+
+;; Return the fastest of independent production-index sweeps to reduce scheduler and GC noise.
+(def- abi-time ((fixture (tuple (vec elf/ElfSym) (list str))) (n i64) (best i64)) -> i64 !io
+  (if (fx= n 0) best
+    (let* ((start (sys-time-ns)) (err (audit/abi-error (at fixture 0) (at fixture 1) nil)) (ns (fx- (sys-time-ns) start)))
+      (if err (error err) (abi-time fixture (fx- n 1) (if (or (fx= best 0) (fx< ns best)) ns best))))))
+
+;; An 8x larger ABI should not approach the 64x work of a quadratic implementation.
+(def- large-abi-test () -> nil !io
+  (let* ((dummy (elf/make-elfsym 0 0 "" 0 0 0 0 0 nil 0 0))
+         (small (abi-fixture 0 (vec-make 2048 dummy) nil)) (large (abi-fixture 0 (vec-make 16384 dummy) nil))
+         (base (abi-time small 4 0)) (high (abi-time large 4 0)))
+    (check (cat "2048/16384-export ABI audit best ns: " (str base) "/" (str high))
+      (and (fx> base 0) (fx> high 0) (fx< high (fx* base 32))))))
+
+;; A verified pair replaces one directory inode; even late build failures preserve the complete prior pair.
+(def- pair-publication-test ((tmp str) (ld str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/path-join tmp "pair-src")) (parent (sh/path-join tmp "pair-out")) (out (sh/path-join parent "current"))
+         (a (sh/path-join out "alien-ml-rt")) (b (sh/path-join out "libalien_ml_rt.so"))
+         (cmd (builder-cli (list "--build" root parent)))
+         (src "lib/ptx_mods/build_fixture_lib.aln")
+         (env (list (cons "COMPILER_PATH" (sh/path-join tmp "linker")) (cons "RT_BUILD_TEST_LD" ld)
+                    (cons "RT_BUILD_TEST_WITNESS" (sh/path-join tmp "pair-fault.so"))
+                    (cons "RT_BUILD_TEST_SOURCE" (sh/path-join root src))))
+         (user (put-file parent "current/user-file" "keep")) (decoy (put-file parent "cutover.user/sentinel" "keep"))
+         (other (put-file parent ".ml-rt-pair.user/sentinel" "keep")))
+    (build-fixtures root)
+    (let ((r (rb/build-pair root parent)))
+      (check "pair build refuses an unowned current directory without deleting its contents"
+        (and (eq (car r) 'err) (s/contains (cdr r) "unowned pair") (equal (read-file user) "keep"))))
+    (run! (list "mv" "--" out (sh/path-join parent "saved-user-directory")))
+    (check "pair is published complete on its first build"
+      (and (equal (run! cmd) (cat "[PASS] runtime build: " out "\n")) (equal (run! (list a)) "A!\n")
+           (eq (car (rb/verify-pair a b)) 'ok)))
+    (let ((old (ino out)) (da (ino a)) (so (ino b)) (bytes (read-file b)))
+      (put-file root src (lib-version "B"))
+      (let ((r (sh/exec-env (cons (cons "RT_BUILD_TEST_FAULT" "alias") env) cmd "")))
+        (check "a late shared ELF audit failure leaves the prior pair and directory intact"
+          (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) "alias address mismatch")
+               (sh/file-p (sh/path-join tmp "pair-fault.so")) (equal old (ino out)) (equal da (ino a))
+               (equal so (ino b)) (equal bytes (read-file b)) (equal (run! (list a)) "A!\n"))))
+      (let ((r (sh/exec-env (cons (cons "RT_BUILD_TEST_FAULT" "edit-source") env) cmd "")))
+        (check "an edit during daemon linking is refused without publishing a mixed pair"
+          (and (equal (read-file (sh/path-join root src)) (lib-version "C"))
+               (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) "sources changed during build")
+               (equal old (ino out)) (equal da (ino a)) (equal so (ino b)) (equal bytes (read-file b))
+               (equal (run! (list a)) "A!\n"))))
+      (put-file root src (lib-version "B"))
+      (check "the next success replaces the directory and both verified files"
+        (and (equal (path! (rb/build-pair root parent)) out) (not (equal old (ino out))) (not (equal da (ino a)))
+             (not (equal so (ino b))) (equal (run! (list a)) "B!\n") (eq (car (rb/verify-pair a b)) 'ok))))
+    (check "only owned staging was cleaned, never the caller's other directories"
+      (and (equal (read-file decoy) "keep") (equal (read-file other) "keep")
+           (equal (read-file (sh/path-join parent "saved-user-directory/user-file")) "keep")
+           (equal (s/sort-strings (sys-readdir parent))
+             '(".ml-rt-pair.user" ".pure-pair.lock" "current" "cutover.user" "saved-user-directory"))))))
 
 ;; Start with ALIEN_CC unset so the integration tests exercise the default, real C driver.
 (def- run-integration ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !exec)
-  (let ((r (sh/exec-cmd (list "/usr/bin/env" "-u" "ALIEN_CC" self "--call" "main" "--" "--integration" tmp readelf ld) "")))
+  (let* ((gc (linker-arg (cdr (sys-argv)) "--gc-size"))
+         (cmd (append (list "/usr/bin/env" "-u" "ALIEN_CC" self "--call" "main")
+                      (if gc (list "--gc-size" gc) nil) (list "--" "--integration" tmp readelf ld)))
+         (r (sh/exec-cmd cmd "")))
     (print (s/trim (at r 1)))
     (if (fx= (at r 0) 0) nil (error (at r 2)))))
 
@@ -498,7 +747,7 @@
   (sh/with-temp-dir "p3_ml_rt" (lambda ((tmp str))
     (fingerprint-test self tmp)
     (let* ((uname (sh/which "uname")) (host (if (stringp uname) (s/trim (run! (list uname "-sm"))) ""))
-           (cc (sh/which "cc")) (readelf (sh/which "readelf")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy")))
+           (cc (sh/which "cc")) (readelf (sh/which "readelf")) (ld (sh/which "ld")))
       (cond
         ((not (or (equal host "Linux x86_64") (equal host "Linux aarch64")))
          (print "[SKIP] build integration: requires x86-64 or AArch64 Linux"))
@@ -506,8 +755,8 @@
         ((null (sh/which "strip")) (print "[SKIP] build integration: strip not found"))
         ((not (stringp readelf)) (print "[SKIP] build integration: readelf not found"))
         ((not (stringp ld)) (print "[SKIP] build integration: ld not found"))
-        ((not (stringp objcopy)) (print "[SKIP] build integration: objcopy not found"))
         (t (run-integration self tmp readelf ld)
+           (large-abi-test)
            (print "[PASS] P3_RUNTIME_BUILD_HOOK"))))
     0)))
 
@@ -527,6 +776,7 @@
          (integration-test (car argv) (sh/path-join tmp "checkout") readelf)
          (check-dash-paths (car argv) tmp)
          (link-fault-tests (car argv) tmp readelf (nth 3 args))
+         (pair-publication-test tmp (nth 3 args))
          0))
       ((equal (car args) "--key") (print (key (cadr args))) 0)
       ((equal (car args) "--dash") (dash-worker (equal (cadr args) "explicit")))

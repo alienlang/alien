@@ -1,0 +1,7 @@
+;;; Standalone entry point for the one Pure Alien runtime builder.
+
+(import builder.runtime_build_pure :as builder)
+
+;; alien-run requires a top-level entry point; all build and verify logic is in the module.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (builder/run-cli (cdr (sys-argv))))

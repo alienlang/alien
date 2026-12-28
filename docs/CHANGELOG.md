@@ -96,6 +96,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   streams of more than 190 KiB at once, exit codes, start failures, inheritance and children that run at the same time.
 - Added a size check for stripped ML runtime artifacts that does not scan legacy sources.
   The gate rejects empty files and repeated path flags instead of silently replacing earlier inputs.
+- The [Pure Alien ML runtime builder](../ext/ml/rt_aln/builder/runtime_build.aln) checks native ELF headers,
+  the daemon's entry point and interpreter, the shared library's ABI, and both files' dynamic imports before publishing.
+  The legacy DW names and their `alien_ml_dw_*` spellings must resolve to the same addresses. `--verify --daemon PATH
+  --lib PATH` runs the check without loading either file. `--build REPO_ROOT OUT_DIR` replaces `OUT_DIR/current`
+  in one rename only if both builds used the same source bytes. Individual builds keep their existing output paths.
 
 - **Rescue open for AlienDB Mobile:** a database that no longer opens because a power cut took the end of a log can now be
   opened for reading, so that an app can copy its rows into a new one. The app must ask for it with the new open-verify
