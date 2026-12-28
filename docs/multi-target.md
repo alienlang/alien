@@ -1186,6 +1186,7 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
 - **Test layout:** Suites live in one topic folder each under `tests/multi_target/` (`aarch64`, `codegen`, `ffi`, `freestanding`, `leaf_cabi`, `lib_objects`, `optimizer`, `platforms`, `runtime`, `toolchain`, `wasm32`), and `tests/compiler/` is split the same way. Helpers shared by several folders stay in the parent.
   - A suite that imports a shared helper starts with `#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target` (or `tests/compiler`), so run it from the repository root. The test runners and Makefile recipes pass the same two `--lib-dir` flags.
   - `tools/scripts/run-mt-ci.aln` runs every executable `*_test.aln` at any depth and fails when it finds none.
+  - `--shard I/N` runs one part of them. Linux CI runs four parts in the job `linux-mt-suites`, each exactly once.
   - After its options and a `--` it takes a list of suites and runs only those: `[SECONDSs] SUITE [--ARG ...] ...`. macOS `make test-mt`
     runs its independent suites this way, one per processor (`MT_JOBS=N` changes that), and the rest one after another.
     Listed suite paths must not pass through symlinks, except verified macOS `/tmp` and `/var` OS links. Device and inode
