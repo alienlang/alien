@@ -130,10 +130,10 @@
                     "window property set 0.0 0.0 390.0 844.0" "hostController property set"))
        (alienpic-properties)))
 
-;; A missing Swift bridge fails before creating the window or loading the app.
-(def- no-native-bridge () -> str
+;; A missing linked class fails before creating the window or loading the app.
+(def- alienpic-missing-class ((class str)) -> str
   (cat (alienpic-delegate)
-       (lines (list "log: AlienTouch launch failed: class AlienPicNativeBridge is not linked into the app"
+       (lines (list (cat "log: AlienTouch launch failed: class " class " is not linked into the app")
                     "launch returned 0" "window property missing" "hostController property missing"))
        (alienpic-properties)))
 
@@ -171,7 +171,10 @@
     (make-Case "alienpic bundle" "alienpic_main" "bundle-alienpic" "" (alienpic-run (list "load /app/alienpic.ambc")))
     (make-Case "alienpic unknown protocol" "alienpic_main" "bundle-alienpic no-protocol" ""
       (cat "protocol UIApplicationDelegate registered\n" (alienpic-run (list "load /app/alienpic.ambc"))))
-    (make-Case "alienpic no native bridge" "alienpic_main" "bundle-alienpic no-native-bridge" "" (no-native-bridge))
+    (make-Case "alienpic no native bridge" "alienpic_main" "bundle-alienpic no-native-bridge" ""
+      (alienpic-missing-class "AlienPicNativeBridge"))
+    (make-Case "alienpic no host class" "alienpic_main" "bundle-alienpic no-host-class" ""
+      (alienpic-missing-class "AMUIKitViewController"))
     (make-Case "alienpic no bundle" "alienpic_main" "" ""
       (alienpic-run (list "log: AlienPic: module load failed with status -1")))
     (make-Case "alienpic unreadable" "alienpic_main" "bundle-alienpic unreadable" ""
@@ -244,6 +247,9 @@
     (vec "alienpic bundle" "alienpic_launch.aln" "\"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 0) 0" "\"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 1) 0")
     (vec "alienpic bundle" "alienpic_launch.aln" "\"AlienPicNativeBridge\"" "\"AlienPic.AlienPicNativeBridge\"")
     (vec "alienpic no native bridge" "alienpic_launch.aln" "(o/linked-cls \"AlienPicNativeBridge\")" "(o/cls \"AlienPicNativeBridge\")")
+    (vec "alienpic no host class" "alienpic_launch.aln"
+         "(controller (o/msg-4 (o/alloc \"AMUIKitViewController\")\n                         \"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 0) 0))\n           (window (bounds-window))"
+         "(window (bounds-window))\n           (controller (o/msg-4 (o/alloc \"AMUIKitViewController\")\n                         \"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 0) 0))")
     (vec "alienpic bundle" "alienpic_launch.aln" "(o/msg bridge \"registerOn:\" controller)\n      (let ((rc (if use-aot\n                  (c-register-aot (o/msg controller \"alienHost\" 0) aot)\n                  (load-bytecode controller))))" "(let ((rc (if use-aot\n                  (c-register-aot (o/msg controller \"alienHost\" 0) aot)\n                  (load-bytecode controller))))\n      (o/msg bridge \"registerOn:\" controller)")
     (vec "alienpic bundle" "alienpic_launch.aln" "(o/set-ref! self \"window\" w)" "t")
     (vec "alienpic bundle" "alienpic_launch.aln" "(o/set-ref! self \"window\" w)" "(if (= w 0) t (o/set-ref! self \"window\" w))")
@@ -299,6 +305,13 @@
 (def- goes-on ((text str) (want (list str))) -> bool
   (let ((i (s/index-of text (car want)))) (and (not (null i)) (>= i 0) (equal (words (sub text i (+ i 200)) 0 0 (len want)) want))))
 
+;; Both Debug and Release must compile the host in release mode, so pin the define in target base settings.
+(def- alienpic-release-base-p ((yml str)) -> bool
+  (let ((a (s/index-of yml "    settings:\n      base:\n"))
+        (b (s/index-of yml "\n      configs:\n")))
+    (and (>= a 0) (< a b)
+         (s/contains (sub yml a b) "\n        GCC_PREPROCESSOR_DEFINITIONS:\n          - \"ALIEN_TOUCH_RELEASE=1\"\n          - \"$(inherited)\"\n"))))
+
 ;; sim_host.aln reads the host's operations by slot number from byte 592: 144 words of 4 bytes, a pointer and a padded word come
 ;; first. UIKit and Alien find the scene delegate and the AlienPic bridge by name.
 (def- pins () -> i64 (!fs-ro !io)
@@ -313,6 +326,7 @@
                   (s/contains (read-file "ext/touch/ios/sdk/Info.plist") "<string>AMSceneDelegate</string>")
                   (s/contains swift "@objc(AlienPicNativeBridge)\npublic final class AlienPicNativeBridge: NSObject")
                   (s/contains swift "@MainActor @objc public static func register(on hostController: AMUIKitViewController)")
+                  (alienpic-release-base-p yml)
                   (s/contains yml "        SWIFT_VERSION: \"5\"\n        ENABLE_DEBUG_DYLIB: NO\n")
                   (s/contains yml "-Wl,-e,_alienpic_ios_main")
                   (s/contains yml "$(ALIENPIC_AOT_OBJECT)")

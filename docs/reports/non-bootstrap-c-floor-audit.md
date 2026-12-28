@@ -3,7 +3,7 @@
 Point-in-time file-by-file inventory of all non-`.aln` source files outside `bench/`, `docs/`, `proofs/`, and `fuzz/` in `github.com/alienlang/alien` at commit `a6e83fc9edae8b57a9ce0904186ef87a07eb0a5f` (2026-12-23 UTC). Tracks progress toward the bootstrap-only C North Star (`tools/bootstrap/stage0_vm.c`, 13,556 LOC) and ranks Typed Alien-S Phase 3 compiler feature unlockers by exact LOC unlocked.
 
 ```text
-REPO-WIDE NON-.ALN FLOOR INVENTORY AT LIVE HEAD (excl. bench/, docs/, proofs/, fuzz/)
+NON-.ALN FLOOR SNAPSHOT, 2026-12-23 UTC (excl. bench/, docs/, proofs/, fuzz/)
 --------------------------------------------------------------------------------
   1. Typed Alien-S C-logic inventory (.c/.h/.s, excl. ext_ml_root_h):  296 files /    82,442 LOC
   2. Irreducible Exempt C (stage0_vm.c, C-ABI headers, tiny shims)  :   44 files /    19,648 LOC
