@@ -198,9 +198,28 @@
 ;; M4: a query whose only candidate (the last element) exhausts the work budget reports Err instead of a silent
 ;; empty Ok; nested :nth-child(n of ...) costs about n^4 matching steps there.
 (def- m4 ((fails (list str))) -> (list str) !try
-  (let ((doc (doc-of (h/html-parse (cat (rep "<i></i>" 300) "<b></b>")))))
-    (probe "M4 budget on the last candidate"
-      (lambda () -> bool (is-err? (css/css-query-all doc "b:nth-child(n of :nth-child(n of :nth-child(n of :nth-child(n of *))))")))
+  (let ((doc (doc-of (h/html-parse (cat (rep "<i></i>" 300) "<b></b>"))))
+        (under (doc-of (h/html-parse (cat (rep "<i></i>" 259) "<b></b>"))))
+        (sel "b:nth-child(n of :nth-child(n of :nth-child(n of :nth-child(n of *))))"))
+    (->> fails
+      (probe "M4 budget on the last candidate"
+        (lambda () -> bool (equal (css/css-query-all doc sel) (res/Err "css: query exceeded its work budget"))))
+      (probe "M4 last candidate just under the budget still matches"
+        (lambda () -> bool
+          (match (css/css-query-all under sel)
+            ((res/Ok xs) (and (fx= (len xs) 1) (equal (h/html-tag-name under (car xs)) "b")))
+            (_ nil)))))))
+
+;; Universal nth filters use element ranks in either direction, not raw sibling offsets or a query-local rank.
+(def- nth-universal ((fails (list str))) -> (list str) !try
+  (let ((doc (doc-of (h/html-parse "<ul><li id=a></li>text<!--c--><li id=b></li><i></i><li id=d></li><li id=e></li></ul>"))))
+    (probe "universal nth filters count all and only element siblings"
+      (lambda () -> bool
+        (and (equal (css/css-query-all doc "li:nth-child(-n+2 of *)") (css/css-query-all doc "#a, #b"))
+             (equal (css/css-query-all doc "li:nth-last-child(-n+2 of *)") (css/css-query-all doc "#d, #e"))
+             (equal (css/css-query-all doc "li:nth-child(4 of *)") (css/css-query-all doc "#d"))
+             (equal (css/css-query-all doc "li:nth-last-child(4 of *)") (css/css-query-all doc "#b"))
+             (equal (css/css-query-all doc "li:nth-child(3 of li, b)") (css/css-query-all doc "#d"))))
       fails)))
 
 ;; R361: small max-output cap in html-serialize-opts stops immediately inside push-escaped, raw text, and comments.
@@ -1808,7 +1827,7 @@ vsubnE:10955+65024 yucy:1102")
 
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
-  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (nth-universal) (r361) (m5) (stack-safety)
                              (custom-tag-scans) (fastpath-regress) (long-run-regress)
                              (fp-parser-regress) (ent-utf8-regress) (stream-san-regress) (swing113-review-regress)
                              (mxss-swar-boundary-regress) (swing144-review-regress)
