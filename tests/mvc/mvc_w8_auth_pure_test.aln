@@ -455,6 +455,10 @@
     (chk "row 4: no login record limits to a1" (and (fx= (asr (ac/auth-transition p au (ac/EvStepUp nil to))) 1) (fx= (asr (ac/auth-transition p au (ac/EvStepUp nil uv1))) 2)))
     (chk "row 4: regressed step-up refused" (fx= (asr (ac/auth-transition p au (ac/EvStepUp pw reg1))) -1))
     (chk "row 4: OIDC is never a step-up factor" (fx= (asr (ac/auth-transition p au (ac/EvStepUp pw oi))) -1))
+    (chk "two verified factors of one class are no pair unless both are passkeys"
+      (and (not (ac/auth-pair-ok-p (ac/make-factor 'totp "a" t nil) (ac/make-factor 'totp "b" t nil)))
+           (not (ac/auth-pair-ok-p (ac/make-factor 'recovery "a" t nil) (ac/make-factor 'recovery "b" t nil)))
+           (ac/auth-pair-ok-p (ac/make-factor 'passkey "a" t nil) (ac/make-factor 'passkey "b" t nil))))
     (chk "pair-ok matrix" (and (ac/auth-pair-ok-p pw to) (ac/auth-pair-ok-p oi rc) (ac/auth-pair-ok-p to uv1) (not (ac/auth-pair-ok-p to to))
                                (not (ac/auth-pair-ok-p pw oi)) (not (ac/auth-pair-ok-p pw reg1)) (ac/auth-pair-ok-p nv1 uv2)))
     (chk "factor record round trip" (match (ac/auth-factor-decode (ac/auth-factor-encode reg1 2))

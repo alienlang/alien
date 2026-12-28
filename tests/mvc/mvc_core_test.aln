@@ -287,7 +287,9 @@
     (c/render-status 200 (cat (mt/mvcctx-effective-method ctx) ":" (or (mt/ctx-path-param ctx "id") "") ":"
                            (or (ok (p/ctx-query-param ctx "id")) "") ":" (or (ok (p/ctx-body-param ctx "id")) ""))))
   (:action destroy ((ctx mt/MvcCtx)) -> mt/MvcResp (c/redirect-to "/posts"))
-  (:action guarded ((ctx mt/MvcCtx)) -> mt/MvcResp (c/render-status 200 (str (or (mt/ctx-user-id ctx) 0))))
+  ;; Its first hook halts without a user, so the action always finds one.
+  (:action guarded ((ctx mt/MvcCtx)) -> mt/MvcResp
+    (c/render-status 200 (str (or (mt/ctx-user-id ctx) (error "FAIL: the action ran after a halt")))))
   (:action login ((ctx mt/MvcCtx)) -> mt/MvcResp
     (match (s/session-rotate-id (make-cfg t) ctx 7 9)
       ((res/Ok rotated)

@@ -255,7 +255,8 @@
          ((res/Err _) nil))))
 
 ;; Stream 5, then each stream of sids: only an odd one above it is served. The second request comes by itself, together
-;; with the first, or with a time limit, since the server reads each of these in a place of its own.
+;; with the first, or with a time limit, since the server reads each of these in a place of its own. After a goodbye a good
+;; stream is not served either.
 (def- second-streams ((port i64) (svc-id i64) (hash i64) (sids (list i64))) -> bool !io
   (or (null sids)
       (let* ((sid (car sids)) (good (and (fx> sid 5) (fx= (fxand sid 1) 1) (fx< sid 2147483647)))
@@ -266,7 +267,10 @@
                         (net/acr-tcp-write-opt fd a 2000)
                         (let* ((f1 (next-frame fd "" 3000)) (ok1 (answers-p f1 5)))
                           (net/acr-tcp-write-opt fd (ident-frame svc-id hash sid timed) 2000)
-                          (let ((ok2 (right (next-frame fd "" 3000)))) (net/acr-tcp-close fd) (and ok1 ok2))))))
+                          (let* ((ok2 (right (next-frame fd "" 3000)))
+                                 (ok3 (or good (progn (net/acr-tcp-write-opt fd (ident-frame svc-id hash 101 nil) 2000)
+                                                      (null (next-frame fd "" 1000))))))
+                            (net/acr-tcp-close fd) (and ok1 ok2 ok3))))))
              (joined (lambda ((timed bool)) -> bool
                        (let ((fd (dial port)))
                          (net/acr-tcp-write-opt fd (cat a (ident-frame svc-id hash sid timed)) 2000)

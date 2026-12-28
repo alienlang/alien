@@ -161,6 +161,11 @@
          (b (th/ok-or-err (win/dw-hll-fast-build-range (key-vec (list 4 5 6 7)) 0 4 10 42)))
          (ab (th/ok-or-err (win/dw-hll-fast-build-range (key-vec (list 1 2 3 4 5 6 7)) 0 7 10 42))))
     (and (chk "bitset exact" (equal (sel-str (win/dw-bitset-filter-sel-i64 flt probe) 0 "") "1,3,4,6,"))
+         ;; Built from the two largest numbers that are 2 apart, and from the two smallest.
+         (chk "bitset at both ends of the range"
+              (let* ((mx (s/DW-I61-MAX)) (mn (s/DW-I61-MIN)) (keys (key-vec (list mn (fx+ mn 1) (fx+ mn 2) 0 (fx- mx 2) (fx- mx 1) mx)))
+                     (sel (lambda ((ks (list i64))) -> str (sel-str (win/dw-bitset-filter-sel-i64 (th/ok-or-err (win/dw-bitset-build-i64 (key-vec ks) 4194304)) keys) 0 ""))))
+                (and (equal (sel (list (fx- mx 2) mx)) "4,6,") (equal (sel (list mn (fx+ mn 2))) "0,2,"))))
          (chk "bitset span cap"
               (and (match (win/dw-bitset-build-i64 (key-vec (list 0 4194304)) 4194304) ((res/Err _) t) (_ nil))
                    (match (win/dw-bitset-build-i64 (key-vec (list 0 4194303)) 4194304) ((res/Ok _) t) (_ nil))))

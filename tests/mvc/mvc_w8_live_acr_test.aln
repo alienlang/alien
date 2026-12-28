@@ -162,6 +162,14 @@
 (def- proj-handle ((_rc lc/LiveReqCtx) (s ProjSt) (_ev ProjLiveEv)) -> (res/Result ProjSt str)
   (res/Ok (make-projst (projst-pid s) (fx+ (projst-n s) 1))))
 
+;; :commit leaves one row for each event that ran: the role of a user of its own.
+(def- proj-commit ((svc app/MvcServices) (_ctx mvc/MvcCtx) (_old ProjSt) (new ProjSt)) -> (res/Result ProjSt str) (!io !actors !try !fs-ro !fs)
+  (match (mdl/repo-set-user-role! (app/mvcservices-repo svc) (fx+ (fx* 1000 (or (wt/parse-nonneg-i64-strict (projst-pid new)) 9)) (projst-n new)) "bumped") ((res/Ok _) (res/Ok new)) ((res/Err _) (res/Err "commit"))))
+;; Rows that the commits left, beside those of the logins.
+(def- role-rows ((h app/MvcAppHandle)) -> i64 (!io !actors)
+  (match (mdl/repo-compound-read-writer (app/mvc-app-repo h) (list (mdl/SubCount (mig/MVC-TBL-USER-EPOCHS))))
+    ((res/Ok vs) (match (car vs) ((mdl/ValCount n) n) (_ -1))) ((res/Err _) -1)))
+
 ;; :render displaying the captured project id and counter.
 (def- proj-render ((s ProjSt)) -> lc/LiveTree
   (lc/make-livetree (list (lc/make-liveregion "proj" 'div nil
@@ -173,10 +181,12 @@
   (:services appdeps-svc)
   (:registry appdeps-live)
   (:before require-login)
+  (:guard deny-guard)
   (:state ProjSt)
   (:init proj-init)
   (:events (bump ()))
   (:handle proj-handle)
+  (:commit proj-commit)
   (:render proj-render))
 
 ;; Routes: home, login, scoped :live mounts, and parameterized /projects/:id :live mount.
@@ -286,6 +296,7 @@
     (test-tabs-and-prune port (lr/liveregistry-lane (cdr hr)))
     (test-render-raise port)
     (test-r3-param-isolation port)
+    (test-halted-event h)
     (test-r3-http-init-fence port (cdr hr))
     (test-init-raise-and-params port)
     (live/boot-cell-stop cell)
@@ -306,7 +317,7 @@
          (gone (event c base inst3 (aid 9) 1 "add" (list (cons "title" "x")) nil)))
     (chk ":handle Err is 422" (fx= (http/httpreply-status fail) 422))
     (chk "unknown action is 422" (fx= (http/httpreply-status bad) 422))
-    (chk ":guard halt answers 403 after the fence" (fx= (http/httpreply-status guard) 403))
+    (chk ":guard halt answers 403 after the fence" (and (fx= (http/httpreply-status guard) 403) (equal (http/httpreply-body guard) "guard")))
     (chk "the fenced incarnation is gone (404)" (fx= (http/httpreply-status after-guard) 404))
     (chk "remount under a new incarnation" (and (fx= (http/httpreply-status pg2) 200) (not (equal inst2 inst))))
     (chk "a nil tenant answers 403 after the fence" (fx= (http/httpreply-status lost) 403))
@@ -964,6 +975,14 @@
   (let* ((c0 (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
          (c1 (http/httpreply-client (http/http-post-form c0 "/login" (list (cons "uid" (str uid)))))))
     (http/httpreply-client (http/http-request c1 "GET" "/" nil ""))))
+
+;; An event whose guard halts isn't run: its :commit leaves nothing. The event before it does, so the row can be seen.
+(def- test-halted-event ((h app/MvcAppHandle)) -> bool (!io !actors)
+  (let* ((c (login-client (app/mvc-app-port h) 94)) (m (http/http-request c "GET" "/projects/3/view" nil "")) (c1 (http/httpreply-client m)) (pc (page-cfg (http/httpreply-body m)))
+         (base (car pc)) (inst (car (cdr pc))) (n0 (role-rows h)) (ran (event c1 base inst (aid 941) 1 "bump" nil nil)) (n1 (role-rows h))
+         (halted (event c1 base inst (aid 942) 2 "bump" nil (list (cons "x-guard" "deny")))) (n2 (role-rows h)))
+    (chk "an event runs its :commit" (and (fx= (http/httpreply-status ran) 200) (fx> n0 0) (fx= n1 (fx+ n0 1))))
+    (chk "a halted event does not run its :commit" (and (fx= (http/httpreply-status halted) 403) (equal (http/httpreply-body halted) "guard") (fx= n2 n1)))))
 
 ;; A3-M3 regression: mounting parameterized /projects/:id/view for id=1 and id=2 isolates registry sessions,
 ;; state, renders, and events completely (cross-project incarnation rejected 404, reload reuses own session).
