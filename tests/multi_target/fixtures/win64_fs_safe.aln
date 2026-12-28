@@ -1,0 +1,276 @@
+;;; tests/multi_target/fixtures/win64_fs_safe.aln -- fs_safe confinement on Win64
+;;;
+;;; Run by win64_fs_parity_test.aln in a scratch directory holding `ws` (with `in.txt` and
+;;; `sub/file.txt`), `outside/secret.txt`, `linkws/junc`, a junction to `outside`, and
+;;; `linkws/injunc`, a junction to `ws/sub`. The
+;;; program only ever reads or writes a path fs_safe approved, so a wrong approval shows up
+;;; twice: as the approval itself, and as a file created or a secret read outside `ws`. The
+;;; tree also holds a sibling `ws-evil`, a hidden `ws/.git` whose 8.3 short name the harness
+;;; writes to `short.txt`, links of every shape under `links`, and `case/ws/l`, a link to
+;;; `j\\..\\..\\x.txt` through a junction `j` into `d1/d2/d3`. The first argument names
+;;; the runtime (`stock` or `acr`), because only ACR can read a link target and approve the
+;;; links that really land inside. A folder that can be searched but not listed guards
+;;; `locked/ws`, another one sits inside `walktree`, and `sharews` holds links to a share, a
+;;; device, a reserved name and a drive that isn't there. A first argument of `gone` instead
+;;; runs the program in a directory the harness removes underneath it, with the tree's own
+;;; path as the second argument.
+
+(import fs_safe :as fs)
+(import str :as s)
+
+;; Require `got` to equal `want`, naming the check either way.
+(def- same ((label str) (got any) (want any)) -> bool !io
+  (if (equal got want)
+    (progn (print (cat "ok " label)) t)
+    (error (cat "win64_fs_safe FAIL: " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Require a resolution to fail, whatever its message.
+(def- rejected ((label str) (r any)) -> bool !io
+  (same label (and (pairp r) (null (car r)) (stringp (cdr r))) t))
+
+;; Every candidate in the list must be rejected against ws.
+(def- all-rejected ((ws str) (paths (list str))) -> bool (!io !fs-ro !try)
+  (or (null paths)
+      (progn
+        (rejected (cat "rejects " (car paths)) (fs/resolve-canonical ws (car paths)))
+        (all-rejected ws (cdr paths)))))
+
+;; Read p only when fs_safe approves it inside ws; a rejection reads nothing.
+(def- guarded-read ((ws str) (p str)) -> str (!fs-ro !try)
+  (let ((r (fs/resolve-canonical ws p)))
+    (if (car r) (read-file (cdr r)) "<rejected>")))
+
+;; Write p only when fs_safe approves it inside ws; a rejection creates nothing.
+(def- guarded-write ((ws str) (p str)) -> str (!fs !fs-ro !try)
+  (let ((r (fs/resolve-canonical ws p)))
+    (if (car r)
+      (progn (write-file (cdr r) "escaped") "<wrote>")
+      "<rejected>")))
+
+;; Guarded reads of every path in the list, in order.
+(def- guarded-reads ((ws str) (paths (list str))) -> (list str) (!fs-ro !try)
+  (if (null paths) nil (cons (guarded-read ws (car paths)) (guarded-reads ws (cdr paths)))))
+
+;; Guarded writes of every path in the list, in order.
+(def- guarded-writes ((ws str) (paths (list str))) -> (list str) (!fs !fs-ro !try)
+  (if (null paths) nil (cons (guarded-write ws (car paths)) (guarded-writes ws (cdr paths)))))
+
+;; True when every walk answer lies under ws.
+(def- all-under ((ws str) (paths any)) -> bool
+  (or (null paths) (and (s/starts-with (car paths) (cat ws "/")) (all-under ws (cdr paths)))))
+
+;; Require a resolution to fail with a message holding needle.
+(def- rejected-msg ((label str) (r any) (needle str)) -> bool !io
+  (same label (and (pairp r) (null (car r)) (stringp (cdr r)) (s/contains (cdr r) needle)) t))
+
+;; A link that lands inside: ACR reads its target and approves exactly the file it names,
+;; while stock can't read the target at all and has to refuse.
+(def- link-inside ((acr bool) (label str) (ws str) (p str) (want str)) -> bool (!io !fs-ro !try)
+  (if acr
+    (same label (fs/resolve-canonical ws p) (cons t want))
+    (rejected-msg label (fs/resolve-canonical ws p) "cannot readlink")))
+
+;; Sibling prefixes, the drive root as a workspace, short names, UTF-16 limits, and links
+;; of every shape, the junction-plus-`..` case included.
+(def- check-edges ((here str) (ws str) (acr bool)) -> bool (!io !fs !fs-ro !try)
+  (let* ((links (cat here "/links"))
+         (jp (s/repeat (cat (bytes-byte 227) (bytes-byte 129) (bytes-byte 130)) 90))
+         (short (s/trim (read-file "short.txt"))))
+    (rejected-msg "sibling prefix escape" (fs/resolve-canonical ws "..\\ws-evil\\f") "escapes workspace")
+    (rejected-msg "sibling prefix absolute" (fs/resolve-canonical ws (cat here "/ws-evil/f")) "escapes workspace")
+    ;; The drive itself as a workspace holds the tree, `..` can't climb past it, and another
+    ;; drive stays outside it.
+    (same "drive root workspace" (fs/resolve-canonical "C:\\" (cat (sub here 3 (len here)) "/ws/in.txt"))
+          (cons t (cat ws "/in.txt")))
+    (same "drive root dotdot" (fs/resolve-canonical "C:\\" "..") (cons t "C:/"))
+    (rejected "drive root holds no other drive" (fs/resolve-canonical "C:\\" "Q:\\ws\\in.txt"))
+    ;; 90 Japanese characters are 270 UTF-8 bytes but 90 UTF-16 units, so the name is legal.
+    ;; It stays a missing component here, because the filesystem under a Wine prefix counts
+    ;; bytes and can't store it; an 80-character file covers the real listing.
+    (same "long Japanese name" (fs/resolve-canonical ws (cat "sub/" jp)) (cons t (cat ws "/sub/" jp)))
+    (write-file (cat "ws/sub/" (sub jp 0 240)) "jp")
+    (rejected "invalid UTF-8 candidate" (fs/resolve-canonical ws (cat "a" (bytes-byte 128) "b")))
+    (rejected "lone surrogate candidate"
+              (fs/resolve-canonical ws (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+    ;; The hidden directory answers to its 8.3 short name, which its parent's listing
+    ;; doesn't show, so confinement refuses the short spelling outright.
+    (if (equal short "")
+      (print "ok no 8.3 short name on this volume")
+      (progn
+        (same "short name really opens the hidden file" (read-file (cat "ws/" short "/config")) "cfg")
+        (rejected-msg "short name refused" (fs/resolve-canonical ws (cat short "\\config"))
+                      "not in its parent directory listing")
+        (same "short name ancestor probe fails closed"
+              (fs/symlink-ancestor-p (cat ws "/" short "/config") nil) t)))
+    ;; Links inside, in each spelling.
+    (link-inside acr "relative link inside" links "relin" (cat links "/sub/file.txt"))
+    (link-inside acr "relative link up and back inside" links "relup" (cat links "/in.txt"))
+    (link-inside acr "rooted link inside" links "rootedin" (cat links "/in.txt"))
+    (link-inside acr "absolute link inside" links "absin" (cat links "/in.txt"))
+    ;; Links outside or in a spelling confinement won't guess at.
+    (all-rejected links (list "relout" "rootedout" "absout" "uncout" "driverel"))
+    ;; Windows collapses `j\\..\\..\\x.txt` lexically, so the link really opens the
+    ;; file above the workspace. A physical walk would follow the junction down first and
+    ;; land inside, which is why this has to be a refusal and not an approval.
+    (same "Windows opens the parent file through the junction link" (read-file "case/ws/l") "parentx")
+    (if acr
+      (rejected-msg "junction plus dotdot link refused" (fs/resolve-canonical (cat here "/case/ws") "l")
+                    "climbs with .. after a named component")
+      (rejected-msg "junction plus dotdot link refused" (fs/resolve-canonical (cat here "/case/ws") "l")
+                    "cannot readlink"))
+    (same "guarded read of the junction link reads nothing"
+          (guarded-read (cat here "/case/ws") "l") "<rejected>")
+    ;; An empty folder walks to nothing, which only an actual empty listing may say.
+    (sys-mkdir "empty")
+    (same "empty walk" (fs/walk-files-safe (cat here "/empty") (cat here "/empty")) (cons t nil))))
+
+;; Folders that can't be listed, a drive that isn't there, and links a walk has to skip.
+;; The locked folders can be searched, so Windows itself would open the files below them;
+;; it's the listing that confinement needs and doesn't get.
+(def- check-fail-closed ((here str) (ws str) (acr bool) (other str)) -> bool (!io !fs !fs-ro !try)
+  (let ((sharews (cat here "/sharews")))
+    (rejected-msg "unlistable ancestor refuses the workspace"
+                  (fs/resolve-canonical (cat here "/locked/ws") "in.txt") "cannot read directory")
+    (rejected-msg "unlistable subfolder fails the walk"
+                  (fs/walk-files-safe (cat here "/walktree") (cat here "/walktree")) "cannot read directory")
+    (same "unlistable ancestor probe fails closed"
+          (fs/symlink-ancestor-p (cat here "/locked/ws/in.txt") nil) t)
+    ;; A drive that isn't there answers "not found" for its root and for everything below
+    ;; it, so the root has to be checked before a segment counts as missing.
+    (rejected-msg "missing drive workspace" (fs/resolve-canonical (cat other "\\ws") "in.txt")
+                  "drive root is not a directory")
+    (rejected-msg "missing drive candidate" (fs/resolve-canonical ws (cat other "\\ws\\in.txt"))
+                  "drive root is not a directory")
+    (rejected-msg "missing drive root itself" (fs/realpath-m (cat other "\\"))
+                  "drive root is not a directory")
+    (same "missing drive ancestor probe fails closed" (fs/symlink-ancestor-p (cat other "\\ws\\in.txt") nil) t)
+    (if acr
+      (progn
+        (rejected-msg "link to a missing drive" (fs/resolve-canonical sharews "qlink")
+                      "drive root is not a directory")
+        ;; One link to a share, a device or a reserved name doesn't fail a tree the walk
+        ;; can otherwise walk. It simply isn't reported.
+        (same "walk skips share, device and missing-drive links"
+              (fs/walk-files-safe sharews sharews) (cons t (list (cat sharews "/in.txt")))))
+      (progn
+        (rejected-msg "link to a missing drive" (fs/resolve-canonical sharews "qlink") "cannot readlink")
+        (rejected-msg "stock walk still can't read a link" (fs/walk-files-safe sharews sharews) "cannot readlink")))
+    ;; Missing components end the ancestor probe without inventing a link below them.
+    (same "rooted ancestor probe" (fs/symlink-ancestor-p (cat (sub here 2 (len here)) "/ws/in.txt") nil) nil)
+    (same "missing ancestor probe" (fs/symlink-ancestor-p (cat ws "/nope/deeper.txt") nil) nil)
+    (same "relative missing ancestor probe" (fs/symlink-ancestor-p "ws\\nope\\deeper.txt" nil) nil)))
+
+;; Wait for the harness to write p, for at most a minute.
+(def- wait-for ((p str) (t0 i64)) -> bool (!io !fs-ro)
+  (cond ((not (null (sys-stat p))) t)
+        ((fx> (fx- (sys-time-ns) t0) 60000000000) nil)
+        (t (wait-for p t0))))
+
+;; Run in a directory the harness removes underneath the program. Wine keeps the spelling
+;; of a directory that went away where real Windows may refuse the question outright, and
+;; either way absolute paths have to keep their Windows rules: the backslash escape is
+;; still an escape, never a name inside the workspace.
+(def- check-gone ((base str)) -> i64 (!io !fs !fs-ro !try)
+  (write-file (cat base "/ready") "ready")
+  (same "harness removed the working directory" (wait-for (cat base "/go") (sys-time-ns)) t)
+  (let* ((r (xa-try (lambda () -> str (sys-getcwd))))
+         (cwd (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) ""))
+         (ws (cat base "/ws")))
+    (same "working directory is really gone" (or (equal cwd "") (null (sys-stat cwd))) t)
+    (same "absolute path still resolves" (fs/resolve-canonical ws "sub\\file.txt")
+          (cons t (cat ws "/sub/file.txt")))
+    (rejected "backslash escape is still an escape" (fs/resolve-canonical ws "..\\outside\\secret.txt"))
+    (rejected "share is still a share" (fs/resolve-canonical ws "\\\\server\\share\\secret.txt"))
+    (rejected "device name is still a device" (fs/resolve-canonical ws "CON"))
+    (same "walk still stays inside" (let ((w (fs/walk-files-safe ws ws))) (and (car w) (all-under ws (cdr w)))) t)
+    (print "PASS win64_fs_safe_gone")
+    0))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (if (and (pairp (cdr (sys-argv))) (equal (car (cdr (sys-argv))) "gone"))
+    (check-gone (car (cdr (cdr (sys-argv)))))
+  (let* ((cwd (sys-getcwd))
+         (here (s/replace-all cwd "\\" "/"))
+         (drive (sub here 0 2))
+         (other (if (equal drive "Q:") "R:" "Q:"))
+         (ws (cat here "/ws"))
+         (rooted (sub here 2 (len here)))
+         (acr (and (pairp (cdr (sys-argv))) (equal (car (cdr (sys-argv))) "acr"))))
+    (same "working directory has a drive" (fx= (byte cwd 1) 58) t)
+    ;; Either separator separates, and the answer is one canonical spelling.
+    (same "backslash candidate" (fs/resolve-canonical ws "sub\\file.txt") (cons t (cat ws "/sub/file.txt")))
+    (same "backslash workspace" (fs/resolve-canonical (cat cwd "\\ws") "in.txt") (cons t (cat ws "/in.txt")))
+    (same "mixed separators" (fs/resolve-canonical ws "sub/..\\in.txt") (cons t (cat ws "/in.txt")))
+    (same "lowercase drive" (fs/resolve-canonical (cat (bytes-byte (fx+ (byte here 0) 32)) (sub here 1 (len here)) "/ws") "in.txt")
+          (cons t (cat ws "/in.txt")))
+    (same "relative realpath" (fs/realpath-m "ws\\sub\\..\\in.txt") (cons t (cat ws "/in.txt")))
+    (same "rooted realpath" (fs/realpath-m (cat rooted "\\ws\\in.txt")) (cons t (cat ws "/in.txt")))
+    (same "rooted candidate inside" (fs/resolve-canonical ws (cat rooted "/ws/in.txt")) (cons t (cat ws "/in.txt")))
+    (same "dotdot back to the workspace" (fs/resolve-canonical ws "sub\\..") (cons t ws))
+    (same "drive root" (fs/realpath-m (cat drive "\\..\\..")) (cons t (cat drive "/")))
+    (same "approved file reads its contents" (guarded-read ws "sub\\file.txt") "deep")
+    (same "missing component then backslash dotdot" (fs/resolve-canonical ws "missing\\..\\in.txt")
+          (cons t (cat ws "/in.txt")))
+    (rejected "trailing backslash on a file" (fs/resolve-canonical ws "in.txt\\"))
+    (rejected "differently cased workspace" (fs/resolve-canonical ws (cat here "/WS/in.txt")))
+    (same "no link among normal backslash ancestors" (fs/symlink-ancestor-p (cat cwd "\\ws\\sub\\file.txt") nil) nil)
+    ;; Escapes are refusals, not spellings to approve and hope about.
+    (all-rejected ws
+      (list "..\\outside\\secret.txt" "..\\outside.txt" "../outside/secret.txt"
+            "sub\\..\\..\\outside\\secret.txt" "sub/../../outside/secret.txt"
+            (cat here "/outside/secret.txt") (cat rooted "/outside/secret.txt")
+            (cat other "\\outside\\secret.txt") (cat other "/ws/in.txt")))
+    ;; Spellings this module won't confine, as candidates.
+    (all-rejected ws
+      (list "C:foo" (cat drive "foo") "C:" "foo:bar" "in.txt:stream" "sub\\file.txt:$DATA"
+            "\\\\server\\share\\secret.txt" "//server/share/secret.txt" "/\\server/share/secret.txt"
+            "\\\\?\\C:\\work\\x.txt" "\\\\.\\NUL" "CON" "con.txt" "sub\\NUL" "COM1" "com9.txt"
+            "LPT1" "LPT9" "AUX" "PRN" "CLOCK$" "CONIN$" "CONOUT$" "CON .txt"
+            "in.txt." "in.txt " "..." "sub\\.. \\outside\\secret.txt" "a*b"))
+    ;; The same spellings as the workspace, and to realpath-m.
+    (rejected "share workspace" (fs/resolve-canonical "\\\\server\\share" "x.txt"))
+    (rejected "drive-relative workspace" (fs/resolve-canonical "C:ws" "x.txt"))
+    (rejected "device workspace" (fs/resolve-canonical (cat here "/CON") "x.txt"))
+    (rejected "realpath share" (fs/realpath-m "\\\\server\\share\\x.txt"))
+    (rejected "realpath drive-relative" (fs/realpath-m "C:foo"))
+    (rejected "realpath stream" (fs/realpath-m "ws\\in.txt:stream"))
+    (rejected "realpath device" (fs/realpath-m "ws\\NUL"))
+    (rejected "walk with a backslash escape" (fs/walk-files-safe "..\\outside" ws))
+    ;; A junction out of the workspace proves nothing this module will approve. Stock can't
+    ;; read its target, so resolution fails closed; either way no file comes back.
+    (rejected "junction escape" (fs/resolve-canonical (cat here "/linkws") "junc\\secret.txt"))
+    (same "junction is a link ancestor" (fs/symlink-ancestor-p (cat cwd "\\linkws\\junc\\secret.txt") nil) t)
+    (same "share ancestor probe fails closed" (fs/symlink-ancestor-p "\\\\server\\share\\x.txt" nil) t)
+    ;; Stock can't read this target either, so a refusal is honest there. What no runtime may
+    ;; do is approve some other path for it.
+    (let ((r (fs/resolve-canonical here "linkws\\injunc\\file.txt")))
+      (same "in-tree junction refuses or lands exactly inside"
+            (or (null (car r)) (equal r (cons t (cat ws "/sub/file.txt")))) t))
+    (let ((w (fs/walk-files-safe (cat here "/linkws") (cat here "/linkws"))))
+      (same "junction walk yields no outside file" (or (null (car w)) (null (cdr w))) t))
+    (check-edges here ws acr)
+    (check-fail-closed here ws acr other)
+    ;; Only an approval may touch the disk, so outside must be exactly as it started.
+    (same "guarded reads read no secret"
+          (guarded-reads ws (list "..\\outside\\secret.txt" (cat here "/outside/secret.txt")
+                                  "\\\\server\\share\\secret.txt" "in.txt:stream" "CON"))
+          (list "<rejected>" "<rejected>" "<rejected>" "<rejected>" "<rejected>"))
+    (same "guarded writes write nothing outside"
+          (guarded-writes ws (list "..\\outside\\new1.txt" "sub\\..\\..\\outside\\new2.txt"
+                                   (cat here "/outside/new3.txt") (cat rooted "/outside/new4.txt")
+                                   (cat other "\\outside\\new5.txt")))
+          (list "<rejected>" "<rejected>" "<rejected>" "<rejected>" "<rejected>"))
+    (same "outside is untouched" (sys-readdir "outside") (list "secret.txt"))
+    (same "secret is untouched" (read-file "outside/secret.txt") "secret")
+    ;; The walk stays inside, and an approved new file lands inside.
+    (let ((w (fs/walk-files-safe (cat cwd "\\ws") ws)))
+      (same "walk ok" (car w) t)
+      (same "walk stays inside" (all-under ws (cdr w)) t)
+      (same "walk finds the files and skips the hidden one" (len (if (stringp (cdr w)) nil (cdr w))) 3)
+      (same "walk finds both named files"
+            (and (not (null (member (cat ws "/in.txt") (cdr w)))) (not (null (member (cat ws "/sub/file.txt") (cdr w))))
+                 (null (member (cat ws "/.git/config") (cdr w)))) t))
+    (same "approved write lands inside" (guarded-write ws "sub\\new.txt") "<wrote>")
+    (same "the new file is in the workspace" (read-file "ws/sub/new.txt") "escaped")
+    (print "PASS win64_fs_safe")
+    0)))

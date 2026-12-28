@@ -3263,36 +3263,92 @@ Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends 
 
 ### `fs_safe` ([`lib/fs_safe.aln`](../lib/fs_safe.aln))
 
-Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro !try`, live & verified; uses `xa-try` stat probes and enforces POSIX trailing-`/` `ENOTDIR` checks). The answers are advisory: another process can change the tree before the path is used, and on Win64 [path calls themselves](#file-descriptor--read-only-mmap-io-32) have such a window.
+Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro !try`, live & verified; uses `xa-try` stat probes, enforces trailing-separator `ENOTDIR` checks, and follows the host's own path rules, so a drive root bounds resolution on Windows while a POSIX name keeps its POSIX meaning). The answers are advisory: another process can change the tree before the path is used, and on Win64 [path calls themselves](#file-descriptor--read-only-mmap-io-32) have such a window.
 
-- **[`symlink-p`](../lib/fs_safe.aln#L324):**
+- **[`symlink-p`](../lib/fs_safe.aln#L1138):**
   - **Signature:** `(symlink-p p)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Query file metadata via `sys-lstat` and check `S_IFLNK` bitmask (`40960`) to test if path `p` is a symlink.
-- **[`has-descendant-after-p`](../lib/fs_safe.aln#L347):**
+- **[`has-descendant-after-p`](../lib/fs_safe.aln#L1161):**
   - **Signature:** `(has-descendant-after-p p i n)`
   - **Cap:** `pure`
   - **Description:** Return `t` when the first non-empty component in `p[i..n)` after skipping leading `'/'` and `.` segments exists and is not `..` (so `/tmp/.`, `/var//./.`, and `/tmp/../child` return `nil`, while `/tmp//a`, `/tmp/./sub`, and `/tmp/.hidden` return `t`).
-- **[`apple-sys-link-policy-p`](../lib/fs_safe.aln#L361):**
+- **[`apple-sys-link-policy-p`](../lib/fs_safe.aln#L1175):**
   - **Signature:** `(apple-sys-link-policy-p darwin pfx has-child tgt priv-dir-p target-dir-p)`
   - **Cap:** `pure`
   - **Description:** Host-OS-gated pure policy permitting only macOS's `/tmp` -> `private/tmp` and `/var` -> `private/var` strict ancestors when `/private` and `/private<pfx>` are real directories.
-- **[`symlink-ancestor-p`](../lib/fs_safe.aln#L422):**
+- **[`windows-path-problem`](../lib/fs_safe.aln#L302):**
+  - **Signature:** `(windows-path-problem p)`
+  - **Cap:** `pure`
+  - **Description:** Return the reason `p` won't be confined on Windows, or `nil`. The list covers a share, device or verbatim path, a drive-relative path, an alternate data stream, a reserved device name in any component, a component ending in a dot or a space, a byte Windows won't take in a name, bytes that aren't valid UTF-8 (a lone surrogate included), and a component past 255 UTF-16 code units. It's pure and answers the same everywhere, which lets a Linux suite pin it. The resolvers ask it only on Windows.
+- **[`HOST-PROBE`](../lib/fs_safe.aln#L334):**
+  - **Signature:** `(HOST-PROBE)`
+  - **Cap:** `pure`
+  - **Description:** Return the constant probe path behind host detection, a slash and then 2,048 dot-backslash pairs. Windows collapses it to the root of the current drive, while POSIX reads one name past every path limit. It's exported so a suite can check that `windows-path-problem` accepts it.
+- **[`host-kind-policy`](../lib/fs_safe.aln#L383):**
+  - **Signature:** `(host-kind-policy cwd probe control root)`
+  - **Cap:** `pure`
+  - **Description:** Decide `'windows`, `'posix` or `'unknown` from the working directory's spelling and what a stat settled for the probe, the short control and the root. POSIX needs the probe and the control both missing beside a real root, so a current drive that went away can't be mistaken for it, and anything unclear is `'unknown`. A POSIX root holding an entry really named `.\` is one of those unclear cases when the working directory is unreachable.
+- **[`windows-lstat-policy`](../lib/fs_safe.aln#L513):**
+  - **Signature:** `(windows-lstat-policy path-len mode folder-mode retry-mode)`
+  - **Cap:** `pure`
+  - **Description:** Decide what a Windows lstat settled: the entry's mode, `-2` for an entry that genuinely isn't there, `-36` past the path limit, or `-1` for a refusal. A nil under a folder that's no longer a real directory is a refusal, which covers a replaced folder and a drive that went away.
+- **[`windows-root-policy`](../lib/fs_safe.aln#L550):**
+  - **Signature:** `(windows-root-policy root mode)`
+  - **Cap:** `pure`
+  - **Description:** Return why a drive root can't be resolved under, or `nil` when its lstat mode names a real directory. A disconnected mapped drive reports "not found" for the root and for everything below it, so this check comes before any segment counts as missing.
+- **[`windows-folded-names`](../lib/fs_safe.aln#L588):**
+  - **Signature:** `(windows-folded-names ents)`
+  - **Cap:** `pure`
+  - **Description:** Return a listing's entry names as a set with ASCII case folded, which is what a component check looks up instead of listing and scanning the folder again.
+- **[`windows-listing-policy`](../lib/fs_safe.aln#L600):**
+  - **Signature:** `(windows-listing-policy dir seg full errno names)`
+  - **Cap:** `pure`
+  - **Description:** Return why an existing component can't be trusted, or `nil`, from the listing answer itself. A listing error never reads as an empty folder, and a short 8.3 name isn't in the listing at all.
+- **[`windows-lstat-step`](../lib/fs_safe.aln#L530):**
+  - **Signature:** `(windows-lstat-step full dir statter)`
+  - **Cap:** `!e` *(pure when `statter` is pure)*
+  - **Description:** Run one checked Windows lstat, where `statter` is the kernel call itself. The length is settled before anything is stat'ed, so a path past the limit stats nothing, and an ambiguous nil stats the folder and then the entry again. A recording `statter` therefore sees those calls and can answer the second one differently.
+- **[`windows-root-step`](../lib/fs_safe.aln#L558):**
+  - **Signature:** `(windows-root-step root statter)`
+  - **Cap:** `!e` *(pure when `statter` is pure)*
+  - **Description:** Run the drive-root check, with `statter` as the kernel call, so a recording `statter` sees the root get stat'ed.
+- **[`windows-listing-cache-new`](../lib/fs_safe.aln#L625):**
+  - **Signature:** `(windows-listing-cache-new)`
+  - **Cap:** `pure`
+  - **Description:** Return an empty Windows listing memo for `windows-listing-step` to fill and carry onward. A memo is one call's snapshot, so a caller that wants fresh listings starts with one of these rather than clearing anything shared.
+- **[`windows-listing-step`](../lib/fs_safe.aln#L756):**
+  - **Signature:** `(windows-listing-step cache dir lister)`
+  - **Cap:** `!e` *(pure when `lister` is pure)*
+  - **Description:** Return `(values listing memo)`, taking the listing from the memo when it holds one and from `lister` when it doesn't. Errors stay errors in the memo beside successes. Each listed folder takes a small integer ID, the key below it is that ID plus this one name, and the parent's listing settles the name: folded case where the listing has no folding collision and holds the name, exact otherwise, such as any name below a folder holding `A` beside `a` or a name the parent doesn't list. The exact marking isn't handed down, because `A` and `a` already hold different IDs, so an ordinary folder below `A` still shares one listing across its spellings without ever reaching the folder of that name below `a`. Only the single last folder asked for is kept as a raw path, and every entry is a short key, so the memo stays proportional to the folders listed however many ways links spell them. `lister` is the kernel call itself, so a recording one lets a suite count the listings and the entries a walk really made.
+- **[`windows-listing-problem-step`](../lib/fs_safe.aln#L764):**
+  - **Signature:** `(windows-listing-problem-step dir seg full cache lister)`
+  - **Cap:** `!e` *(pure when `lister` is pure)*
+  - **Description:** Return `(values problem memo)` for one existing component, checking it against the memoized listing of `dir` and carrying on the memo that listing filled. This is the caller the resolver and the walk's link resolutions come through, so counting `lister` calls across a walk sees a dropped memo here too.
+- **[`link-start-step`](../lib/fs_safe.aln#L906):**
+  - **Signature:** `(link-start-step tgt stk win statter)`
+  - **Cap:** `!e` *(pure when `statter` is pure)*
+  - **Description:** Return `(values start root-problem)` for a link target, verifying the drive root it restarts at before any segment below that root is trusted. A relative target keeps its stack and stats no root, and POSIX never stats one.
+- **[`windows-canon-step`](../lib/fs_safe.aln#L1061):**
+  - **Signature:** `(windows-canon-step p cwd statter)`
+  - **Cap:** `!e` *(pure when `statter` is pure)*
+  - **Description:** Return how a Windows resolution starts, given the working directory as the kernel spelled it. The spelling rules run before anything is stat'ed, an unusable working directory stats nothing either, and then the drive root has to be a real directory.
+- **[`symlink-ancestor-p`](../lib/fs_safe.aln#L1282):**
   - **Signature:** `(symlink-ancestor-p p darwin)`
   - **Cap:** `!fs-ro !try`
-  - **Description:** Probe each path component of `p` once via `sys-lstat` (skipping consecutive `'/'` runs; bounded by OS `PATH_MAX` because no `fstatat` primitive exists yet), returning `t` if any component is a symlink (other than a detected-Darwin `/tmp` or `/var` ancestor whose first non-`.` component exists and is not `..`) or fails `lstat`. Callers must pass detected host OS state for `darwin` and pre-reject `..` traversal.
-- **[`realpath-m`](../lib/fs_safe.aln#L433):**
+  - **Description:** Probe each path component of `p` once via `sys-lstat` (skipping consecutive `'/'` runs; bounded by OS `PATH_MAX`), returning `t` if any component is a symlink (other than a detected-Darwin `/tmp` or `/var` ancestor whose first non-`.` component exists and is not `..`) or fails `lstat`. Callers must pass detected host OS state for `darwin` and pre-reject `..` traversal. On Windows either separator separates, a drive root stays in every prefix, a spelling `windows-path-problem` rejects returns `t`, a nil answer is missing only when it's repeated under a folder that's still a real directory, and an existing component has to appear in its parent's listing.
+- **[`realpath-m`](../lib/fs_safe.aln#L1298):**
   - **Signature:** `(realpath-m p)`
   - **Cap:** `!fs-ro !try`
-  - **Description:** Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles; rejects non-directory targets ending with `/`), returning `(cons t canonical-path)` or `(cons nil err-msg)`.
-- **[`resolve-canonical`](../lib/fs_safe.aln#L442):**
+  - **Description:** Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to its root (bounded to 40 hops to detect cycles; rejects non-directory targets ending with a separator), returning `(cons t canonical-path)` or `(cons nil err-msg)`. A Windows answer uses `/` and an uppercase drive letter, and a rooted path takes the working directory's drive.
+- **[`resolve-canonical`](../lib/fs_safe.aln#L1310):**
   - **Signature:** `(resolve-canonical workspace raw-path)`
   - **Cap:** `!fs-ro !try`
-  - **Description:** Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`.
-- **[`walk-files-safe`](../lib/fs_safe.aln#L547):**
+  - **Description:** Validate path confinement against `workspace`, resolving all links to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`. On Windows a backslash `..` climbs just as a slash one does, another drive can't be inside the workspace, and containment compares canonical spellings as written, so different letter case is a refusal. Any Windows answer other than found or not found refuses the path, the drive root has to be a real directory before a segment below it counts, an 8.3 short name isn't in its parent's listing and so can't stand in for a hidden name (an unlistable parent therefore refuses the existing parts below it up to the root, while a missing name below one stays missing), and a link target that climbs with `..` after a named component is refused, because Windows collapses it lexically.
+- **[`walk-files-safe`](../lib/fs_safe.aln#L1461):**
   - **Signature:** `(walk-files-safe dir workspace)`
   - **Cap:** `!fs-ro !try`
-  - **Description:** Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops.
+  - **Description:** Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, directory loops and links to a share or a device. One call lists a Windows folder at most once, since confinement and the walk share a memo of listings. The memo folds case only where a parent's listing proves one folder has the name, so a case-sensitive folder's `A` and `a` never share an entry.
 
 <a id="sse-libssealn"></a>
 ### `http.sse` ([`lib/http/sse.aln`](../lib/http/sse.aln))
