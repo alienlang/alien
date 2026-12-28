@@ -32,7 +32,7 @@
 (def- xa-acr-dio-bclo-specs ()
   '(("read_file" . 1) ("write_file" . 2) ("append_file" . 2) ("bytes_write_file" . 3)
     ("sys_stat" . 1) ("sys_mkdir" . 1) ("sys_rename" . 2) ("sys_unlink" . 1)
-    ("read_line" . 0) ("sys_exec" . 2) ("proc_spawn" . 1) ("proc_write" . 2)
+    ("read_line" . 0) ("sys_exec" . 2) ("proc_spawn" . 1) ("proc_spawn_pgrp" . 1) ("proc_kill_pgrp" . 1) ("proc_write" . 2)
     ("proc_read_line" . 1) ("proc_wait" . 1) ("sys_lstat" . 1) ("sys_readlink" . 1)
     ("sys_getcwd" . 0) ("sys_readdir" . 1) ("shm_ring_call" . 3)
     ("fd_flock" . 2) ("fd_fdatasync" . 1) ("fd_fsync_dir" . 1)))
@@ -400,13 +400,13 @@ call\"rt_b_cons\"err_s(nil)))(l2 val(call\"rt_b_cons\"out_s l1)))(tailcall\"rt_b
 ;; Emit the proc-spawn and proc-write wrappers.
 (def- xa-acr-dio-abi-proc-input ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_io_proc_spawn\"((argv val))->(val)(call-void\"rt_w1s_chk_cap\"16)($x8(act(call
+"(routine\"rt_acr_io_proc_spawn_ex\"((argv val)(pgrp i64))->(val)(call-void\"rt_w1s_chk_cap\"16)($x8(act(call
 \"rt_acr_current_actor\")avstack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((av_buf i64)(
 av_cap i64))(call\"rt_acr_dio_detach_argv\"argv avstack)($x13 av_buf(progn(call-void\"rt_w1s_io_err\")(ret
-(nil))))($x3(i64->ptr job)16 16 24 av_buf 32 0 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(
+(nil))))($x3(i64->ptr job)16 16 24 av_buf 32 pgrp 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(
 call-void\"rt_acr_dio_free_buf\"av_buf av_cap)($x9(err($x6 job 88))($x11(== err 4)(call-void
 \"rt_fatal_str\"(data\"acr_d_dio_proc_full\"))(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(
-ret(nil))))(ret(fix-word(shl($x6 job 56)3)))))))(routine\"rt_acr_io_proc_write\"((h val)(data val))->(val)
+ret(nil))))(ret(fix-word(shl($x6 job 56)3)))))))(routine\"rt_acr_io_proc_spawn\"((argv val))->(val)(tailcall\"rt_acr_io_proc_spawn_ex\"argv 0))(routine\"rt_acr_io_proc_spawn_pgrp\"((argv val))->(val)(tailcall\"rt_acr_io_proc_spawn_ex\"argv 1))(routine\"rt_acr_io_proc_kill_pgrp\"((h val))->(val)(tailcall\"rt_b_proc_kill_pgrp\"h))(routine\"rt_acr_io_proc_write\"((h val)(data val))->(val)
 (call-void\"rt_w1s_chk_cap\"16)($x9(hw(val->i64 h)dw(val->i64 data))($x11(!=(and hw 7)0)(call-void
 \"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(let((hi i64(sar hw 3)))($x11(< hi 64)(
 call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))($x8(act(call\"rt_acr_current_actor\")
@@ -499,7 +499,7 @@ call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 (def xa-acr-dio-expected-sigs ()
-  (let ((s "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v"))
+  (let ((s "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_pgrp_exited_p:i:i dio_wait_fd_pgrp:iii:i dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn_ex:vi:v io_proc_spawn:v:v io_proc_spawn_pgrp:v:v io_proc_kill_pgrp:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v"))
     (xa-acr-dio-sigs-unpack s 0 (len s) nil)))
 
 ;;; ============================================================================
@@ -953,7 +953,7 @@ routine \"rt_acr_io_proc_spawn\" ((argv val)) -> (val) (call-void \"rt_w1s_chk_c
 (call \"rt_acr_win_dio_argv_cmd\" r argv) 0) (progn (call-void \"rt_acr_win_dio_drop\" r) (call-void
 \"rt_w1s_io_err\") (ret (nil)))) (let* ((job i64 (ptr->i64 (alloca 128))) (rc i64 (call
 \"rt_acr_win_dio_submit\" act job r))) (if (!= rc 0) (progn (call-void \"rt_acr_win_dio_proc_fail\" rc 0)
-(ret (nil)))) (ret (fix-word (shl (load i64 (i64->ptr job) 56) 3)))))) (routine \"rt_acr_io_proc_write\" (
+(ret (nil)))) (ret (fix-word (shl (load i64 (i64->ptr job) 56) 3)))))) (routine \"rt_acr_io_proc_spawn_pgrp\" ((argv val)) -> (val) (call-void \"rt_w1s_chk_cap\" 16) (call-void \"rt_w1s_io_err\") (ret (nil))) (routine \"rt_acr_io_proc_kill_pgrp\" ((h val)) -> (val) (call-void \"rt_w1s_chk_cap\" 16) (if (!= (and (val->i64 h) 7) 0) (progn (call-void \"rt_fatal_str\" (data \"acr_win_proc_handle\")) (ret (nil)))) (ret (nil))) (routine \"rt_acr_io_proc_write\" (
 (h val) (data val)) -> (val) (call-void \"rt_w1s_chk_cap\" 16) (let ((hi i64 (call
 \"rt_acr_win_dio_proc_h\" h))) (if (< hi 0) (ret (nil))) (let ((dw i64 (val->i64 data))) (if (== dw 7) (
 let ((rc i64 (call \"rt_acr_win_dio_proc_close_in\" hi))) (if (!= rc 0) (progn (call-void
@@ -1148,7 +1148,7 @@ i64 (i64->ptr job) 56)))))))"))
   '(("read_file" . 1) ("write_file" . 2) ("append_file" . 2) ("bytes_write_file" . 3)
     ("sys_stat" . 1) ("sys_mkdir" . 1) ("sys_rename" . 2) ("sys_unlink" . 1)
     ("sys_lstat" . 1) ("sys_readlink" . 1) ("sys_getcwd" . 0) ("sys_readdir" . 1) ("sys_exec" . 2)
-    ("proc_spawn" . 1) ("proc_write" . 2) ("proc_read_line" . 1) ("proc_wait" . 1) ("fd_fdatasync" . 1)
+    ("proc_spawn" . 1) ("proc_spawn_pgrp" . 1) ("proc_kill_pgrp" . 1) ("proc_write" . 2) ("proc_read_line" . 1) ("proc_wait" . 1) ("fd_fdatasync" . 1)
     ("fd_open" . 3) ("fd_close" . 1) ("sys_fd_read_bytes" . 2) ("sys_fd_write_bytes" . 4)
     ("write_stdout" . 1) ("read_line" . 0)
     ("sys_readdir_result" . 1) ("sys_rename_noreplace" . 2) ("fd_fsync" . 1)
@@ -1251,7 +1251,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_proc_spawn:i:i rt_acr_win_dio_proc_write:i:i rt_acr_win_dio_proc_rl_grow:ii:i "
       "rt_acr_win_dio_proc_read_line:i:i rt_acr_win_dio_proc_wait:i:i rt_acr_win_dio_argv_chk:v:i "
       "rt_acr_win_dio_argv_app:iv:i rt_acr_win_dio_argv_cmd:iv:i rt_acr_win_dio_exec_res:i:v "
-      "rt_acr_io_sys_exec:vv:v rt_acr_win_dio_proc_h:v:i rt_acr_win_dio_proc_rl_res:i:v rt_acr_io_proc_spawn:v:v "
+      "rt_acr_io_sys_exec:vv:v rt_acr_win_dio_proc_h:v:i rt_acr_win_dio_proc_rl_res:i:v rt_acr_io_proc_spawn:v:v rt_acr_io_proc_spawn_pgrp:v:v rt_acr_io_proc_kill_pgrp:v:v "
       "rt_acr_io_proc_write:vv:v rt_acr_io_proc_read_line:v:v rt_acr_io_proc_wait:v:v rt_acr_win_dio_ch:ii:i "
       "rt_acr_win_dio_end:ii:i rt_acr_win_dio_dirname:i:i rt_acr_win_dio_up:ii:i rt_acr_win_dio_walk:i:i "
       "rt_acr_win_dio_proc_fail:ii: "

@@ -450,7 +450,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
     ([`tools/eval/xa_eval_types.aln`](../tools/eval/xa_eval_types.aln)). Closed-world `def-` functions drop
     guards that every call site provably satisfies.
 - **`--no-typecheck` (`cflags` slot 6) & `--strict-types` (`cflags` slot 8)**:
-  - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L446) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
+  - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L450) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
     rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L1019)), `XIF1` type merges, static
     typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1429), the `xa-gtyp-*` checker,
@@ -884,7 +884,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L438)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
   via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
-  (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L639)) starts with
+  (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L643)) starts with
   the whole nursery, since it allocates tens of MiB anyway, and a Tier-1 sandbox lifts the soft limit on
   entry.
 - **Fork-join pool workers**: **`16 MiB`** `MAP_NORESERVE` nursery (capped by `--gc-size`) starting at a

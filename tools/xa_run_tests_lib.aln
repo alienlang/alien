@@ -728,6 +728,8 @@
       "tests/test_diag_json.aln"
       "tests/test_proc_group.aln"
       "tests/test_image_qa.aln"
+      "tests/test_fd_fchmod.aln"
+      "tests/test_proc_pgrp.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_d.aln"
       "tests/touch/leaf_s/uikit_cases/driver_refs.aln"
       "tests/touch/leaf_s/uikit_cases/driver_checks.aln"
@@ -1536,7 +1538,9 @@
       (pkg-job "lib-textidx-test" (list "textidx"))
       (vec "lib-diag-json-test" "tests/test_diag_json.aln" nil)
       (vec "lib-proc-group-test" "tests/test_proc_group.aln" nil)
-      (vec "lib-image-qa-test" "tests/test_image_qa.aln" nil)))
+      (vec "lib-image-qa-test" "tests/test_image_qa.aln" nil)
+      (vec "rt-fd-fchmod-test" "tests/test_fd_fchmod.aln" nil)
+      (vec "rt-proc-pgrp-test" "tests/test_proc_pgrp.aln" nil)))
 
   ;; Preserve the order of the library package, scripting, and library jobs in Wave 1.
   (def xrt-wave1-lib-jobs () -> (list XrtLibJobSpec)

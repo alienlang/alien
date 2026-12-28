@@ -53,7 +53,7 @@ ret 0)))"))
                       ($x9 (job (load-acq i64 (i64->ptr (+ tc 122984)) 0))
                         ($x12 job
                           ($x9 (child_pid (load-acq i64 (i64->ptr job) 120))
-                            (if (> child_pid 1) (sys-void kill child_pid 9))))))))
+                            (if (or (> child_pid 1) (< child_pid -1)) (sys-void kill child_pid 9))))))))
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)
                   (while (== 1 1)

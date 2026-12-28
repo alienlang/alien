@@ -1772,7 +1772,7 @@
 
 ;; Table-driven AIR-L runtime builtin lookup for `fd-*` builtins, else nil.
 (def- xa-air-l-rt-builtin-fd (hn)
-  (xa-air-l-rt-bi-tbl hn " fd-open:3:3::fs-rw fd-openat:4:4::fs-rw fd-unlinkat:3:3::fs-rw fd-fstat:1:1::fs-ro fd-fstatat:3:3::fs-ro fd-fsync:1:1::fs-rw fd-readdir:1:1::fs-ro fd-mkdirat:3:3::fs-rw fd-renameat2:5:5::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro "))
+  (xa-air-l-rt-bi-tbl hn " fd-open:3:3::fs-rw fd-openat:4:4::fs-rw fd-unlinkat:3:3::fs-rw fd-fstat:1:1::fs-ro fd-fstatat:3:3::fs-ro fd-fsync:1:1::fs-rw fd-readdir:1:1::fs-ro fd-mkdirat:3:3::fs-rw fd-renameat2:5:5::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fchmod:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro "))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` builtins, else nil.
 (def- xa-air-l-rt-builtin-eb (hn)
@@ -1812,7 +1812,7 @@
            (xa-air-l-rt-builtin-mb hn)
            (xa-air-l-rt-bi-tbl hn " member:2 make-map:0 map-has:2 map-del:2 map-len:1 map-keys:1 map-from-pairs:1 map-merge:2 map-fold:3 ")))
     (110 (xa-air-l-rt-bi-tbl hn " nth:2 number-to-string:1 numberp:1 "))
-    (112 (xa-air-l-rt-bi-tbl hn " put:3 parse-lisp:1 print:0:-1::io print-err:0:-1::io proc-spawn:1:1::exec proc-write:2:2::exec proc-read-line:1:1::exec proc-wait:1:1::exec "))
+    (112 (xa-air-l-rt-bi-tbl hn " put:3 parse-lisp:1 print:0:-1::io print-err:0:-1::io proc-spawn:1:1::exec proc-spawn-pgrp:1:1::exec proc-kill-pgrp:1:1::exec proc-write:2:2::exec proc-read-line:1:1::exec proc-wait:1:1::exec "))
     (114 (xa-air-l-rt-bi-tbl hn " reverse:1 read-line:0:0::io read-file:1:1::fs-ro "))
     (else nil)))
 

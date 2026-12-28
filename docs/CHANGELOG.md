@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Open-FD permissions (`fd-fchmod`) and opt-in process-group subprocess lifecycle (`proc-spawn-pgrp`, `proc-kill-pgrp`):**
+  Added `(fd-fchmod fd mode) -> i64 !fs` for TOCTOU-free permission updates on already-open descriptors (`-EBADF`/`-EINVAL`
+  range validation, `EINTR` retry, `-ENOSYS` on Win64, compile-time rejection on Wasm), plus POSIX opt-in process-group spawning `(proc-spawn-pgrp argv)`
+  and lock-held `(proc-kill-pgrp h)` (`!exec`). Grouped handles establish `PGID == child PID` (`setpgid` on Linux,
+  `POSIX_SPAWN_SETPGROUP` on macOS, fail-closed on Win64), sweep `-pgid` in both stock and ACR `proc-wait` after proving
+  leader exit via `waitid(WNOWAIT)` (including when a grandchild inherits stdout), and kill `-pgid` on forced ACR actor exit
+  during active subprocess I/O. Covered in both stock and ACR by `tests/test_fd_fchmod.aln` and `tests/test_proc_pgrp.aln`.
 - Touch benchmark drivers use Alien slab-address objects instead of generated C adapters. The live-edit host checks
   exact header prototypes and poisons active output bytes before timing, with full-capacity poisoning in live checks.
 

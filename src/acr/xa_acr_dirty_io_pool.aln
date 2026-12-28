@@ -572,19 +572,18 @@ jp ptr(i64->ptr job)))($x3 jp 56 127 64 ob 72 0 80 65536 96 eb 104 el 112 65536 
   (xa-std-parse-lisp
 "(routine\"rt_acr_dio_publish_child\"(($x7 job pid))i64($x8(act($x6 job 8)mlk(+ act 64)marked 0)(
 call-void\"rt_spin_lock\"mlk)($x48 job 120 pid)($x15(==(load-acq i64(i64->ptr act)192)2)marked 1)(
-call-void\"rt_spin_unlock\"mlk)(if(!= marked 0)(sys-void kill pid 9))(ret marked)))(routine
+call-void\"rt_spin_unlock\"mlk)(if(!= marked 0)(if(or(> pid 1)(< pid -1))(sys-void kill pid 9)))(ret marked)))(routine
 \"rt_acr_dio_cancelled\"((job i64))i64($x9(act($x6 job 8))($x14(== act 0)0)(ret(if(==(load-acq i64(
 i64->ptr act)192)2)1 0))))(routine\"rt_acr_dio_unpublish_child\"((job i64))->()(attrs noguard)($x48 job
 120 -1)($x9(act($x6 job 8))(if(!= act 0)(let((mlk i64(+ act 64)))(call-void\"rt_spin_lock\"mlk)(call-void
-\"rt_spin_unlock\"mlk)))))(routine\"rt_acr_dio_reap_child\"(($x7 job pid wst slot))i64($x9(si(ptr->i64(
-alloca 128))wrc 0)(impl(apple($x51 si 0(trunc i32 0))($x51 si 12(trunc i32 0))($x9(nh(call
-\"rt_pal_waitid_exited_nowait_nohang\"pid si))(if(or(== nh -4)(and(== nh 0)(==(load i32(i64->ptr si)12)(
-trunc i32 0))))($x9(scnt(sym-addr\"acr_dio_slow\"))(xadd i64(i64->ptr scnt)0 1)(call-void
-\"rt_acr_dio_blocked_maybe_grow\")(while(==(call\"rt_pal_waitid_exited_nowait\"pid si)-4)(set! pid pid))(
-xadd i64(i64->ptr scnt)0 -1)))))(portable($x51 si 0(trunc i32 0))($x9(nh(sys waitid 1 pid si 16777221 0))(
-if(or(== nh -4)(and(== nh 0)(==(load i32(i64->ptr si)0)(trunc i32 0))))($x9(scnt(sym-addr\"acr_dio_slow\")
-)(xadd i64(i64->ptr scnt)0 1)(call-void\"rt_acr_dio_blocked_maybe_grow\")(while(==(sys waitid 1 pid si
-16777220 0)-4)(set! pid pid))(xadd i64(i64->ptr scnt)0 -1))))))(call-void\"rt_acr_dio_unpublish_child\"job
+\"rt_spin_unlock\"mlk)))))(routine\"rt_acr_dio_pgrp_exited_p\"((raw_pid i64))i64(if(>= raw_pid -1)(ret 0))(let((pid i64(- 0 raw_pid))(si i64(ptr->i64(alloca 128)))(nh i64 0))($x51 si 0(trunc i32 0))($x51 si 12(trunc i32 0))(impl(apple(set! nh(call\"rt_pal_waitid_exited_nowait_nohang\"pid si)))(portable(set! nh(sys waitid 1 pid si 16777221 0))))(if(and(== nh 0)(or(!=(load i32(i64->ptr si)0)(trunc i32 0))(!=(load i32(i64->ptr si)12)(trunc i32 0))))(ret 1))(ret 0)))(routine\"rt_acr_dio_wait_fd_pgrp\"(($x7 fd job raw_pid))i64($x9(pfd(ptr->i64(alloca 8))ts(ptr->i64(alloca 16))scnt(sym-addr\"acr_dio_slow\")blocked 0 rc 1)(while(== 1 1)(if(!=(call\"rt_acr_dio_cancelled\"job)0)(progn(set! rc 0)(break)))(if(!=(call\"rt_acr_dio_pgrp_exited_p\"raw_pid)0)(progn(set! rc 0)(break)))($x51 pfd 0(trunc i32 fd))(store i16(i64->ptr pfd)4(trunc i16 1))(store i16(i64->ptr pfd)6(trunc i16 0))($x3(i64->ptr ts)0 0 8 20000000)(let((prc i64(sys ppoll pfd 1 ts 0 8)))(if(> prc 0)(break))(if(and(< prc 0)(!= prc -4))(break))($x13 prc(progn($x13 blocked(progn(set! blocked 1)(xadd i64(i64->ptr scnt)0 1)))(call-void\"rt_acr_dio_blocked_maybe_grow\")))))($x12 blocked(xadd i64(i64->ptr scnt)0 -1))(ret rc)))(routine\"rt_acr_dio_reap_child\"(($x7 job raw_pid wst slot))i64($x9(pid(if(< raw_pid 0)(- 0 raw_pid)raw_pid)si(ptr->i64(
+alloca 128))wrc 0 obs 0)(impl(apple($x51 si 0(trunc i32 0))($x51 si 12(trunc i32 0))($x9(nh(call
+\"rt_pal_waitid_exited_nowait_nohang\"pid si))(if(and(== nh 0)(!=(load i32(i64->ptr si)12)(trunc i32 0)))(set! obs 1)(if(or(== nh -4)(== nh 0))($x9(scnt(sym-addr\"acr_dio_slow\")bw -4)(xadd i64(i64->ptr scnt)0 1)(call-void
+\"rt_acr_dio_blocked_maybe_grow\")(while(== bw -4)(set! bw(call\"rt_pal_waitid_exited_nowait\"pid si)))(
+xadd i64(i64->ptr scnt)0 -1)(if(and(== bw 0)(!=(load i32(i64->ptr si)12)(trunc i32 0)))(set! obs 1)))))))(portable($x51 si 0(trunc i32 0))($x9(nh(sys waitid 1 pid si 16777221 0))(
+if(and(== nh 0)(!=(load i32(i64->ptr si)0)(trunc i32 0)))(set! obs 1)(if(or(== nh -4)(== nh 0))($x9(scnt(sym-addr\"acr_dio_slow\")bw -4
+)(xadd i64(i64->ptr scnt)0 1)(call-void\"rt_acr_dio_blocked_maybe_grow\")(while(== bw -4)(set! bw(sys waitid 1 pid si
+16777220 0)))(xadd i64(i64->ptr scnt)0 -1)(if(and(== bw 0)(!=(load i32(i64->ptr si)0)(trunc i32 0)))(set! obs 1))))))))(if(and(< raw_pid -1)(!= obs 0))(sys-void kill raw_pid 9))(call-void\"rt_acr_dio_unpublish_child\"job
 )(if(>= slot 0)($x9(ref_addr(+(sym-addr\"acr_dio_proc_refs\")(shl slot 3))ts(ptr->i64(alloca 16)))($x3(
 i64->ptr ts)0 0 8 1000000)(while(>(load-acq i64(i64->ptr ref_addr)0)0)(sys-void nanosleep ts 0))))(while(
 == 1 1)(set! wrc(sys wait4 pid wst 0 0))(if(!= wrc -4)(break)))(ret wrc)))"))
@@ -595,7 +594,8 @@ i64->ptr ts)0 0 8 1000000)(while(>(load-acq i64(i64->ptr ref_addr)0)0)(sys-void 
                   ;; Execute OP 16 (proc-spawn) on a dirty worker: allocate rt_proc_tab slot, create pipes, fork+exec.
                   (routine "rt_acr_dio_exec_proc_spawn" ((job i64)) -> () (attrs noguard)
                     (let
-                      ((av_buf i64 (load i64 (i64->ptr job) 24)) (slot_idx i64 -1) (handle_i i64 0)
+                      ((av_buf i64 (load i64 (i64->ptr job) 24)) (pgrp i64 (load i64 (i64->ptr job) 32))
+                        (slot_idx i64 -1) (handle_i i64 0)
                         (tab i64 (sym-addr "rt_proc_tab")))
                       (call-void "rt_w1s_proc_lock")
                       (let ((i i64 0))
@@ -634,10 +634,10 @@ i64->ptr ts)0 0 8 1000000)(while(>(load-acq i64(i64->ptr ref_addr)0)0)(sys-void 
                  (out_rd i64 (sext i64 (load i32 (i64->ptr p_out) 0)))
                  (out_wr i64 (sext i64 (load i32 (i64->ptr p_out) 4)))
                  (pid i64 (sys clone 17 0 0 0 0)))
-                          ;; macOS: posix_spawn the child (stderr inherited) instead of clone, as the stock proc-spawn does.
+                          ;; macOS: posix_spawn the child (stderr inherited; err_fd=-2 requests POSIX_SPAWN_SETPGROUP).
                           (impl
               (darwin
-                (set! pid (call "rt_pal_spawn_exec_search" (load i64 (i64->ptr av_buf) 0) av_buf 0 in_rd out_wr -1)))
+                (set! pid (call "rt_pal_spawn_exec_search" (load i64 (i64->ptr av_buf) 0) av_buf 0 in_rd out_wr (if (!= pgrp 0) -2 -1))))
               (portable))
                           (if (< pid 0)
                             (progn (sys-void close in_rd) (sys-void close in_wr) (sys-void close out_rd)
@@ -650,28 +650,44 @@ i64->ptr ts)0 0 8 1000000)(while(>(load-acq i64(i64->ptr ref_addr)0)0)(sys-void 
                     (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
                     (pbuf i64 (ptr->i64 (alloca 512))))
                               (call-void "rt_w1s_sig_dfl_child")
+                              (if (!= pgrp 0) (if (< (sys setpgid 0 0) 0) (sys-void exit_group 127)))
                               (if (== in_rd 0) (sys-void fcntl 0 2 0) (sys-void dup3 in_rd 0 0))
                               (if (== out_wr 1) (sys-void fcntl 1 2 0) (sys-void dup3 out_wr 1 0))
                               (call-void "rt_w1s_close_gt2" in_rd) (call-void "rt_w1s_close_gt2" in_wr)
                               (call-void "rt_w1s_close_gt2" out_rd) (call-void "rt_w1s_close_gt2" out_wr)
                               $__0))
-                          ;; The child keeps the caller's process group (terminal job control and group signals reach it).
-                          ;; Only dirty workers touch these pipe ends: nonblocking lets a forced exit abandon a wait on a pipe
-                          ;; that a surviving grandchild still holds once the direct child is killed.
-                          (sys-void close in_rd) (sys-void close out_wr) (sys-void fcntl in_wr 4 2048)
-                          (sys-void fcntl out_rd 4 2048) (call-void "rt_w1s_proc_lock")
-                          (let ((sp ptr (i64->ptr (+ tab (shl slot_idx 5)))))
-              (store i64 sp 8 pid) (store i64 sp 16 in_wr) (store i64 sp 24 out_rd) (store i64 sp 0 handle_i)
-              (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 1))
-                          (call-void "rt_w1s_proc_unlock") (call "rt_acr_dio_publish_child" job pid)
-                          (call-void "rt_acr_dio_unpublish_child" job)
-                          (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 -1)
-                          (store i64 (i64->ptr job) 56 handle_i) (store i64 (i64->ptr job) 88 0)
-                          ;; A force-exited spawner gets err=6 (cancelled) after reaping, never a retired handle or exit code.
-                          (if (!= (call "rt_acr_dio_cancelled" job) 0)
-              (progn
-                (call-void "rt_acr_dio_cancel_proc" job handle_i) (store i64 (i64->ptr job) 56 0)
-                (store i64 (i64->ptr job) 88 6))))
+                          ;; When pgrp != 0 (proc-spawn-pgrp), establish PGID == pid in both child and parent
+                          ;; and encode -pid in sp+8 so forced exit, proc-kill-pgrp, and reap kill the whole group.
+                          (impl (darwin)
+                            (portable
+                              (if (!= pgrp 0)
+                                (let ((pg_rc i64 (sys setpgid pid pid)))
+                                  (if (and (< pg_rc 0) (!= pg_rc -13) (!= pg_rc -3))
+                                    (progn
+                                      (sys-void kill pid 9)
+                                      (sys-void close in_rd) (sys-void close in_wr)
+                                      (sys-void close out_rd) (sys-void close out_wr)
+                                      (let ((w0 i64 (ptr->i64 (alloca 8))))
+                                        (while (== (sys wait4 pid w0 0 0) -4) (set! pid pid)))
+                                      (call-void "rt_w1s_proc_lock")
+                                      (store i64 (i64->ptr (+ tab (shl slot_idx 5))) 0 0)
+                                      (call-void "rt_w1s_proc_unlock")
+                                      (store i64 (i64->ptr job) 88 1) (ret)))))))
+                          (let ((raw_pid i64 (if (!= pgrp 0) (- 0 pid) pid)))
+                            (sys-void close in_rd) (sys-void close out_wr) (sys-void fcntl in_wr 4 2048)
+                            (sys-void fcntl out_rd 4 2048) (call-void "rt_w1s_proc_lock")
+                            (let ((sp ptr (i64->ptr (+ tab (shl slot_idx 5)))))
+                              (store i64 sp 8 raw_pid) (store i64 sp 16 in_wr) (store i64 sp 24 out_rd) (store i64 sp 0 handle_i)
+                              (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 1))
+                            (call-void "rt_w1s_proc_unlock") (call "rt_acr_dio_publish_child" job raw_pid)
+                            (call-void "rt_acr_dio_unpublish_child" job)
+                            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 -1)
+                            (store i64 (i64->ptr job) 56 handle_i) (store i64 (i64->ptr job) 88 0)
+                            ;; A force-exited spawner gets err=6 (cancelled) after reaping, never a retired handle or exit code.
+                            (if (!= (call "rt_acr_dio_cancelled" job) 0)
+                              (progn
+                                (call-void "rt_acr_dio_cancel_proc" job handle_i) (store i64 (i64->ptr job) 56 0)
+                                (store i64 (i64->ptr job) 88 6)))))
                         )
                       )
                     )
@@ -722,8 +738,9 @@ sym-addr\"rt_proc_tab\")(shl slot 5)))(call-void\"rt_w1s_proc_lock\")($x11(!=($x
 (if(< out_raw 0)-1(and out_raw 2147483647)))($x3(i64->ptr sp_i)0 -1 8 0 16 -1 24 -1)(call-void
 \"rt_w1s_proc_unlock\")(call\"rt_acr_dio_publish_child\"job pid)(if(>= in_w 0)(sys-void close in_w))(if(>=
 out_r 0)(let((dbuf i64(ptr->i64(alloca 2048))))(while(== 1 1)(if(!=(call\"rt_acr_dio_cancelled\"job)0)(
-break))(let((rc i64(sys read out_r dbuf 2048)))(if(== rc -4)(continue))($x11(== rc -11)($x13(call
-\"rt_acr_dio_wait_fd\"out_r 1 job)(break))(continue))(if(<= rc 0)(break))))))($x9(wst(ptr->i64(alloca 8))
+break))(if(!=(call\"rt_acr_dio_pgrp_exited_p\"pid)0)(break))(let((rc i64(sys read out_r dbuf 2048)))(if(== rc -4)(continue))($x11(== rc -11)($x13(if(< pid -1)(call
+\"rt_acr_dio_wait_fd_pgrp\"out_r job pid)(call
+\"rt_acr_dio_wait_fd\"out_r 1 job))(break))(continue))(if(<= rc 0)(break))))))($x9(wst(ptr->i64(alloca 8))
 wrc 0)($x45 wst 0 0)(set! wrc(call\"rt_acr_dio_reap_child\"job pid wst slot))(if(>= out_r 0)(sys-void
 close out_r))(call-void\"rt_w1s_proc_lock\")($x45 sp_i 0 0)(call-void\"rt_w1s_proc_unlock\")($x11(< wrc 0)
 ($x45 job 88 1)(ret))($x8(status(and(sext i64(load i32(i64->ptr wst)0))65535)sig(and status 127)code(if(==

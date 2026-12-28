@@ -1150,6 +1150,7 @@
          ((and (equal argc 2) (equal hn "f64-vec-ref")) (if (equal idx 0) "f64-vec" 1))
          ((and (equal argc 2) (equal hn "f64-vec-make")) (if (equal idx 0) 1 0))
          ((and (equal argc 1) (equal hn "force")) "future")
+         ((and (equal argc 2) (equal hn "fd-fchmod")) 1)
          (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) (xa-word-arg-type hn argc idx) ty)))))
       (105
        (cond

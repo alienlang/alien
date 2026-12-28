@@ -273,8 +273,8 @@
 ;; Part 2 of the xa-air-rt-w1s-proc-routines Alien-S routine bundle: 1 routines.
 (def- xa-air-rt-w1s-proc-routines-part-02 ()
   '(
-    (parse-s "rt_b_proc_spawn" ((argv val)) (val) nil
-      "(routine\"rt_b_proc_spawn\"((argv val))->(val)(call-void\"rt_w1s_chk_cap\"16)(if(!=(and(val->i64 argv
+    (parse-s "rt_w1s_proc_spawn" ((argv val) (pgrp i64)) (val) nil
+      "(routine\"rt_w1s_proc_spawn\"((argv val)(pgrp i64))->(val)(call-void\"rt_w1s_chk_cap\"16)(if(!=(and(val->i64 argv
  )7)1)(progn(call-void\"rt_err_pair\")(ret(nil))))($x8(av_stk(ptr->i64(alloca 2064))av_buf(call
  \"rt_w1s_argv_build\"argv av_stk))($x9(slot_idx -1 handle_i 0 tab(sym-addr\"rt_proc_tab\"))(call-void
  \"rt_w1s_proc_lock\")(let((i i64 0))(while(< i 64)(if(==($x6(+ tab(shl i 5))0)0)(progn(set! slot_idx i)(
@@ -291,11 +291,11 @@
  \"rt_w1s_proc_unlock\")(call-void\"rt_w1s_io_err\")(ret(nil))))($x8(in_rd(sext i64(load i32(i64->ptr p_in)
  0))in_wr(sext i64(load i32(i64->ptr p_in)4))out_rd(sext i64(load i32(i64->ptr p_out)0))out_wr(sext i64(
  load i32(i64->ptr p_out)4))pid(sys clone 17 0 0 0 0))(impl(darwin(set! pid(call
- \"rt_pal_spawn_exec_search\"($x6 av_buf 0)av_buf(call\"rt_pal_envp\")in_rd out_wr -1)))(portable
+ \"rt_pal_spawn_exec_search\"($x6 av_buf 0)av_buf(call\"rt_pal_envp\")in_rd out_wr(if(!= pgrp 0)-2 -1))))(portable
  ))($x11(< pid 0)(sys-void close in_rd)(sys-void close in_wr)(sys-void close out_rd)(sys-void close out_wr)
  (call-void\"rt_w1s_proc_lock\")($x45(+ tab(shl slot_idx 5))0 0)(call-void\"rt_w1s_proc_unlock\")(call-void
  \"rt_w1s_io_err\")(ret(nil)))(if(== pid 0)($x9(cmd0($x6 av_buf 0)envp(call\"rt_pal_envp\")pbuf(
- ptr->i64(alloca 512)))(call-void\"rt_w1s_sig_dfl_child\")(if(== in_rd 0)(sys-void fcntl 0 2 0)(sys-void
+ ptr->i64(alloca 512)))(call-void\"rt_w1s_sig_dfl_child\")(if(!= pgrp 0)(if(<(sys setpgid 0 0)0)(sys-void exit_group 127)))(if(== in_rd 0)(sys-void fcntl 0 2 0)(sys-void
  dup3 in_rd 0 0))(if(== out_wr 1)(sys-void fcntl 1 2 0)(sys-void dup3 out_wr 1 0))(call-void
  \"rt_w1s_close_gt2\"in_rd)(call-void\"rt_w1s_close_gt2\"in_wr)(call-void\"rt_w1s_close_gt2\"out_rd)(
  call-void\"rt_w1s_close_gt2\"out_wr)($x9(has_slash 0 clen 0)(while(and(< clen 480)(!=($x5(i64->ptr cmd0)
@@ -305,10 +305,14 @@
  \"rt_w1s_exec_try_pfx\"(data\"rt_d_w1s_usrlocbin\")cmd0 pbuf av_buf envp)))(call-void\"rt_write_cstr\"2(
  data\"rt_d_w1s_pspawn_pre\"))(call-void\"rt_write_all\"2 cmd0 clen)(if(!= has_slash 0)(call-void
  \"rt_write_cstr\"2(data\"rt_d_w1s_sexec_post2\"))(call-void\"rt_write_cstr\"2(data\"rt_d_w1s_sexec_post\")
- ))(call-void\"rt_write_cstr\"2(data\"rt_d_nl\"))(sys-void exit_group 127))))(sys-void close in_rd)(
- sys-void close out_wr)(call-void\"rt_w1s_proc_lock\")(let((sp ptr(i64->ptr(+ tab(shl slot_idx 5)))))($x3
- sp 8 pid 16 in_wr 24 out_rd 0 handle_i))(call-void\"rt_w1s_proc_unlock\")(ret(fix-word(shl handle_i 3)))))
- )))")))
+ ))(call-void\"rt_write_cstr\"2(data\"rt_d_nl\"))(sys-void exit_group 127))))(impl(darwin)(portable(if(!= pgrp 0)(let((pg_rc i64(sys setpgid pid pid)))(if(and(< pg_rc 0)(!= pg_rc -13)(!= pg_rc -3))(progn(sys-void kill pid 9)(sys-void close in_rd)(sys-void close in_wr)(sys-void close out_rd)(sys-void close out_wr)(let((w0 i64(ptr->i64(alloca 8))))(while(==(sys wait4 pid w0 0 0)-4)(set! pid pid)))(call-void\"rt_w1s_proc_lock\")($x45(+ tab(shl slot_idx 5))0 0)(call-void\"rt_w1s_proc_unlock\")(call-void\"rt_w1s_io_err\")(ret(nil))))))))(sys-void close in_rd)(
+ sys-void close out_wr)(call-void\"rt_w1s_proc_lock\")(let((sp ptr(i64->ptr(+ tab(shl slot_idx 5)))))(let((raw_pid i64(if(!= pgrp 0)(- 0 pid)pid)))($x3
+ sp 8 raw_pid 16 in_wr 24 out_rd 0 handle_i)))(call-void\"rt_w1s_proc_unlock\")(ret(fix-word(shl handle_i 3)))))
+ )))")
+    (parse-s "rt_b_proc_spawn" ((argv val)) (val) nil "(routine\"rt_b_proc_spawn\"((argv val))->(val)(tailcall\"rt_w1s_proc_spawn\"argv 0))")
+    (parse-s "rt_b_proc_spawn_pgrp" ((argv val)) (val) nil "(routine\"rt_b_proc_spawn_pgrp\"((argv val))->(val)(tailcall\"rt_w1s_proc_spawn\"argv 1))")
+    (parse-s "rt_b_proc_kill_pgrp" ((h val)) (val) nil
+      "(routine\"rt_b_proc_kill_pgrp\"((h val))->(val)(call-void\"rt_w1s_chk_cap\"16)(let((hw i64(val->i64 h)))($x11(!=(and hw 7)0)(call-void\"rt_fatal_str\"(data\"rt_d_w1s_proc_handle\"))(ret(nil)))(let((hi i64(sar hw 3)))($x11(< hi 64)(ret(nil)))(let((sp ptr(i64->ptr(+(sym-addr\"rt_proc_tab\")(shl(and hi 63)5))))(ok i64 0))(call-void\"rt_w1s_proc_lock\")(if(==(load i64 sp 0)hi)(let((rp i64(load i64 sp 8)))(if(< rp -1)(if(==(sys kill rp 9)0)(set! ok 1)))))(call-void\"rt_w1s_proc_unlock\")(ret(if(!= ok 0)(true)(nil)))))))")))
 
 ;; Part 3 of the xa-air-rt-w1s-proc-routines Alien-S routine bundle: 2 routines.
 (def- xa-air-rt-w1s-proc-routines-part-03 ()
@@ -349,17 +353,17 @@
   3)))($x11(< hi 64)(call-void\"rt_fatal_str\"(data\"rt_d_w1s_proc_handle\"))(ret(nil)))(let((sp ptr(
   i64->ptr(+(sym-addr\"rt_proc_tab\")(shl(and hi 63)5)))))(call-void\"rt_w1s_proc_lock\")($x11(!=(load i64
   sp 0)hi)(call-void\"rt_w1s_proc_unlock\")(call-void\"rt_fatal_str\"(data\"rt_d_w1s_proc_handle\"))(ret(nil
-  )))($x8(pid(load i64 sp 8)in_w(load i64 sp 16)out_raw(load i64 sp 24)out_r(if(< out_raw 0)-1(and out_raw
+  )))($x8(raw_pid(load i64 sp 8)pid(if(< raw_pid 0)(- 0 raw_pid)raw_pid)in_w(load i64 sp 16)out_raw(load i64 sp 24)out_r(if(< out_raw 0)-1(and out_raw
   2147483647)))($x3 sp 0 -1 8 0 16 -1 24 -1)(call-void\"rt_w1s_proc_unlock\")(if(>= in_w 0)(sys-void close
-  in_w))($x9(wst(ptr->i64(alloca 8))wrc 0 reaped 0)($x45 wst 0 0)(if(>= out_r 0)(let((dbuf i64(ptr->i64(
-  alloca 2048)))(pfd ptr(alloca 8))(ts ptr(alloca 16))(poll_ms i64 5))(while(== 1 1)(set! wrc(sys wait4 pid
-  wst 1 0))(if(== wrc -4)(continue))($x12 wrc(progn(set! reaped 1)(break)))(store i32 pfd 0(trunc i32 out_r)
+  in_w))($x9(wst(ptr->i64(alloca 8))si(ptr->i64(alloca 128))wrc 0 reaped 0 swept 0)($x45 wst 0 0)(if(>= out_r 0)(let((dbuf i64(ptr->i64(
+  alloca 2048)))(pfd ptr(alloca 8))(ts ptr(alloca 16))(poll_ms i64 5))(while(== 1 1)(if(< raw_pid -1)(progn($x51 si 0(trunc i32 0))($x51 si 12(trunc i32 0))(let((nh i64 0))(impl(apple(set! nh(call\"rt_pal_waitid_exited_nowait_nohang\"pid si)))(portable(set! nh(sys waitid 1 pid si 16777221 0))))(if(and(== nh 0)(or(!=(load i32(i64->ptr si)0)(trunc i32 0))(!=(load i32(i64->ptr si)12)(trunc i32 0))))(progn(sys-void kill raw_pid 9)(set! swept 1)(break)))))(progn(set! wrc(sys wait4 pid
+  wst 1 0))(if(== wrc -4)(continue))($x12 wrc(progn(set! reaped 1)(break)))))(store i32 pfd 0(trunc i32 out_r)
   )(store i16 pfd 4(trunc i16 1))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8(* poll_ms 1000000))(let((prc
   i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(== prc -4)(continue))(if(< prc 0)(break))($x13 prc(
   progn($x11(< poll_ms 50)($x23 poll_ms poll_ms)($x15(> poll_ms 50)poll_ms 50))(continue)))($x9(rev(and(sext
   i64(load i16 pfd 6))65535))(if(==(and rev 1)0)(break))(set! poll_ms 5)(let((rc i64(sys read out_r dbuf
-  2048)))(if(== rc -4)(continue))(if(<= rc 0)(break))))))(sys-void close out_r)))($x13 reaped(while(== 1 1)(
-  set! wrc(sys wait4 pid wst 0 0))(if(!= wrc -4)(break))))(call-void\"rt_w1s_proc_lock\")(store i64 sp 0 0)(
+  2048)))(if(== rc -4)(continue))(if(<= rc 0)(break))))))(sys-void close out_r)))($x13 reaped(progn(if(and(< raw_pid -1)(== swept 0))(let((bw i64 -4))($x51 si 0(trunc i32 0))($x51 si 12(trunc i32 0))(impl(apple(while(== bw -4)(set! bw(call\"rt_pal_waitid_exited_nowait\"pid si))))(portable(while(== bw -4)(set! bw(sys waitid 1 pid si 16777220 0)))))(if(and(== bw 0)(or(!=(load i32(i64->ptr si)0)(trunc i32 0))(!=(load i32(i64->ptr si)12)(trunc i32 0))))(sys-void kill raw_pid 9))))(while(== 1 1)(
+  set! wrc(sys wait4 pid wst 0 0))(if(!= wrc -4)(break)))))(call-void\"rt_w1s_proc_lock\")(store i64 sp 0 0)(
   call-void\"rt_w1s_proc_unlock\")(if(< wrc 0)(progn(call-void\"rt_w1s_io_err\")(ret(nil))))($x8(status(and(
   sext i64(load i32(i64->ptr wst)0))65535)sig(and status 127)code(if(== sig 0)(and(shr status 8)255)(+ 128
   sig)))(ret(fix-word(shl code 3))))))))))")))
