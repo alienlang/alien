@@ -1591,7 +1591,41 @@
       (th/ckb "history with first pair descending"
         (and (equal (rga/rga-text early) "cab") (equal (rga/rga-ops early) (list a b-after-a c)))))))
 
+;; Builds n blocks of 40 chars with 8 slots headroom for multi-block replay coverage.
+(def- mk-40-blocks ((d rga/RgaText) (i i64) (n i64)) -> rga/RgaText
+  (if (fx>= i n) d
+    (mk-40-blocks (car (insp d (rga/rga-len d) "0123456789abcdefghij0123456789abcdefghij"))
+      (fx+ i 1) n)))
+
+;; True when replaying ops one by one passes rga-check after every step.
+(def- replay-ok-p ((d rga/RgaText) (ops (list rga/RgaOp))) -> bool
+  (if (null ops) t
+    (match (rga/rga-apply-op d (car ops))
+      ((r/Ok d2) (if (null (rga/rga-check d2))
+                     (replay-ok-p d2 (cdr ops))
+                     nil))
+      ((r/Err _e) nil))))
+
+;; Applies n local edits spreading across the doc (tail) and collects ops for replay.
+(def- l1-burst ((d rga/RgaText) (i i64) (n i64) (ops (list rga/RgaOp))) -> (pair rga/RgaText (list rga/RgaOp))
+  (if (fx>= i n)
+    (cons d (reverse ops))
+    (let* ((ln (rga/rga-len d))
+           (p (if (fx= (fxand i 3) 0) ln (fxmod (fx* i 211) (fx+ ln 1))))
+           (ins (match (rga/rga-insert d p (if (fx= (fxand i 1) 0) "K" "LM"))
+                  ((r/Ok v) v)
+                  ((r/Err e) (error e))))
+           (d1 (car ins))
+           (o1 (cdr ins)))
+      (if (and (fx= (fxand i 7) 3) (fx> (rga/rga-len d1) 8))
+        (let ((dl (match (rga/rga-delete d1 (fxmod (fx* i 113) (rga/rga-len d1)) 1)
+                    ((r/Ok v) v)
+                    ((r/Err e) (error e)))))
+          (l1-burst (car dl) (fx+ i 1) n (cons (car (cdr dl)) (cons o1 ops))))
+        (l1-burst d1 (fx+ i 1) n (cons o1 ops))))))
+
 ;; Replay local inserts against a persistent snapshot, then accept a local stamp below a remote clock.
+;; Multi-block replay over 200 blocks guards the sequential fast-path on bi>0, high stamps and stale visibility.
 (def- t-replay-local-inserts ((tl th/Tally)) -> th/Tally
   (let* ((base (appends (doc 1) 0 96))
          (a (rga/RgaIns 1 97 97 (pid 1 96) "é"))
@@ -1602,7 +1636,26 @@
          (local (ins (ins base 96 "é") 97 "😀"))
          (expected (okd (rga/rga-apply-ops local (list late remote))))
          (roundtrip (okd (let-result ((wire (cw/crdt-encode-rga applied)))
-                          (cw/crdt-decode-rga wire (rga/crdt-default-limits))))))
+                          (cw/crdt-decode-rga wire (rga/crdt-default-limits)))))
+         (bigbase (mk-40-blocks (doc 1) 0 200))
+         (burst (l1-burst bigbase 0 64 nil))
+         (ref (car burst))
+         (ops (cdr burst))
+         (replay (apply-seq bigbase ops))
+         (rep-ok (replay-ok-p bigbase ops))
+         (peer (okd (rga/rga-merge (doc 2) ref)))
+         (s0 (rga/rga-element-count bigbase))
+         (l0 (rga/rga-clock bigbase))
+         (hi-op (rga/RgaIns 1 (fx+ s0 1) (fx+ l0 7) (pid 1 s0) "H"))
+         (hi-doc (okd (rga/rga-apply-op bigbase hi-op)))
+         (v-op (rga/RgaIns 1 (fx+ s0 1) (fx+ l0 1) (pid 1 s0) "V"))
+         (v1 (okd (rga/rga-apply-op bigbase v-op)))
+         (vd-op (rga/RgaDel 1 (fx+ s0 2) (fx+ l0 2) (pid 1 (fx+ s0 1))))
+         (v2 (okd (rga/rga-apply-op v1 vd-op)))
+         (w-op (rga/RgaIns 1 (fx+ s0 3) (fx+ l0 3) (pid 1 (fx+ s0 1)) "W"))
+         (v3 (okd (rga/rga-apply-op v2 w-op)))
+         (big-op (rga/RgaIns 1 (fx+ s0 4) (fx+ l0 4) (pid 1 (fx+ s0 3)) "0123456789abcdefghij"))
+         (v4 (okd (rga/rga-apply-op v3 big-op))))
     (->> tl
       (th/ck "local replay preserves the snapshot" (th/rep "q" 96) (rga/rga-text base))
       (th/ck "local replay keeps the remote clock" "200" (str (rga/rga-clock applied)))
@@ -1610,7 +1663,26 @@
         (and (equal (rga/rga-text applied) (cat "r" (th/rep "q" 96) "é😀z"))
              (equal (rga/rga-ops applied) (rga/rga-ops expected))
              (rga/rga-equal applied roundtrip) (null (rga/rga-check applied))
-             (null (rga/rga-check roundtrip)))))))
+             (null (rga/rga-check roundtrip))))
+      (th/ckb "multi-block replay over 200 blocks passes rga-check after each step and matches local history"
+        (and rep-ok (fx= (rga/rga-clock replay) (rga/rga-clock ref))
+             (equal (rga/rga-text replay) (rga/rga-text ref))
+             (fx= (rga/rga-len replay) (rga/rga-len ref))
+             (rga/rga-equal replay ref) (rga/rga-equal ref peer)
+             (null (rga/rga-check replay)) (null (rga/rga-check ref))))
+      (th/ckb "high stamp above next clock jumps the clock and passes rga-check"
+        (and (fx= (rga/rga-clock hi-doc) (fx+ l0 7))
+             (equal (rga/rga-text hi-doc) (cat (rga/rga-text bigbase) "H"))
+             (fx= (rga/rga-len hi-doc) (fx+ (rga/rga-len bigbase) 1))
+             (null (rga/rga-check hi-doc))))
+      (th/ckb "tombstone insert delete reinsert split keeps chunk visibility and rga-check"
+        (and (null (rga/rga-check v1)) (null (rga/rga-check v2))
+             (null (rga/rga-check v3)) (null (rga/rga-check v4))
+             (equal (rga/rga-text v1) (cat (rga/rga-text bigbase) "V"))
+             (equal (rga/rga-text v2) (rga/rga-text bigbase))
+             (equal (rga/rga-text v3) (cat (rga/rga-text bigbase) "W"))
+             (equal (rga/rga-text v4) (cat (cat (rga/rga-text bigbase) "W") "0123456789abcdefghij"))
+             (fx= (rga/rga-clock v4) (fx+ l0 23)))))))
 
 ;; Runs every regression group.
 (def main () -> str
