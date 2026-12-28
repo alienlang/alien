@@ -15,6 +15,7 @@
 ;;; tests/ml/w31_pure_drivers/dwarf_reader.aln finds them in the program that was linked, so --lib-dir must name its directory.
 
 (import dwarf_reader :as dwarf)
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import valgrind_support :as vgs)
@@ -77,6 +78,16 @@
          (cons (car flags) (code-flags (cdr flags))))
         (t (code-flags (cdr flags)))))
 
+;; Drops `-include FILE` pairs so the Clang -femit-all-decls probe tests <immintrin.h> alone.
+(def- strip-includes ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (car xs) "-include") (if (null (cdr xs)) nil (strip-includes (cdr (cdr xs)))))
+        (t (cons (car xs) (strip-includes (cdr xs))))))
+
+;; Drops a leading -O0 so Clang's -emit-llvm -disable-llvm-passes IR stays free of optnone.
+(def- drop-o0 ((xs (list str))) -> (list str)
+  (if (and (not (null xs)) (equal (car xs) "-O0")) (cdr xs) xs))
+
 ;; Compiles the headers in flags to base.o, where each static function or variable of names is also a global symbol
 ;; c_NAME. GCC keeps static functions on request, and the assembler can name them again. Clang drops them from
 ;; optimized code, so the names go into its IR, before it optimizes.
@@ -85,7 +96,9 @@
          (debug (list "-gdwarf-4" "-fno-eliminate-unused-debug-types"))
          (mid (cat base (if clang ".ll" ".s")))
          (obj (cat base ".o")) (us (if (s/ends-with (host-target) "-darwin") "_" ""))
-         (keep (if clang (list "-femit-all-decls" "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm")
+         (keep (if clang
+                 (append (drop-o0 (ch/clang-emit-all-decls-flags (list cc) (strip-includes flags)))
+                         (list "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm"))
                  (list "-fkeep-static-functions" "-fkeep-inline-functions")))
          (second-name (if clang (lambda ((nm str)) -> str (cat "@c_" nm " = alias i8, ptr @" nm "\n"))
                         (lambda ((nm str)) -> str (cat "\t.globl " us "c_" nm "\n\t.set " us "c_" nm ", " us nm
