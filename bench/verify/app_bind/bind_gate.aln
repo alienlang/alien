@@ -138,14 +138,15 @@
   ;; and that some claim reaches: GateEdited holds the edited extraction under that name, next to the committed one.
   ;; A bridge is a theorem `f (c1 x1) .. (cn xn) = c (AlienNative.f x1 .. xn)` over distinct variables, where each c is
   ;; built from the representation functions `aOf..` of the prelude and the extraction, and whose hypotheses
-  ;; only say that a variable is a fixnum, is not zero, or has a size below a number that is written out and at least 2^30.
-  ;; A smaller number would let a bridge hold for short arrays only, or just for the empty one.
+  ;; only say that a variable is a fixnum, has a size below a number that is written out and at least 2^30, or is not zero.
+  ;; A smaller number would let a bridge hold for short arrays only, or just for the empty one. "Is not zero" is for divisors:
+  ;; the list `divisors` names each argument that may have it.
   ;; Only a definition of the extraction itself needs no bridge for its fuel, and only when `fuel : Nat` is its first
   ;; parameter after the value model. The compiled extraction decides this: some proof files hold a copy of its text.
   ;; Every type class instance in a bridge, in a claim and in the definitions of the proof file that a claim reaches has to be
   ;; in the list `instances`.
   (def- audit-text () -> str
-    (cat "import Lean\nopen Lean\ndef allowed : List String := \"" (instances) "\".splitOn \"; \"\n" (audit-helpers) (audit-main)))
+    (cat "import Lean\nopen Lean\ndef allowed : List String := \"" (instances) "\".splitOn \"; \"\n" "def divisors : List (Prod Name Nat) := [" (divisors) "]\n" (audit-helpers) (audit-main)))
   ;; The instances that a statement may use. An operator or a number means what its instance says, so an unknown one could make
   ;; `<` false or 0 one. The audit takes every term whose type is a class, by the class table of Lean and with all definitions
   ;; unfolded, and writes it as here: the constant and its types, with `_` for values, propositions and other instances, which
@@ -161,6 +162,9 @@
          "Int.instDiv; Int.instLEInt; Int.instLTInt; Int.instMax; Int.instMin; Int.instMod; Int.instMul; Int.instNegInt; Int.instSub; "
          "Nat.instDiv; Nat.instMod; String.instLinearOrderPackage; instAddNat; instDecidableEqUInt8; instDecidableFalse; instLENat; "
          "instLTNat; instMulNat; instNatCastInt; instNatPowNat; instSubNat; variable (Decidable _); variable AlienPrelude.AValModel"))
+  ;; The arguments that a bridge may assume to be not zero, as extracted function and position from 0. Elsewhere this would leave
+  ;; out a case that the code handles. Add one only if the code divides by this argument without testing it first.
+  (def- divisors () -> str "(`AcrQuicRulesExtracted.mul_ratio, 2)")
   ;; Definitions of the audit: loading, comparing and reading constants, and the shape of a representation bridge.
   (def- audit-helpers () -> str
     (string-join (list
@@ -225,11 +229,12 @@
       "    | f => mkAppN f args"
       "partial def binders (e : Expr) (acc : List Expr) : Prod (List Expr) Expr :="
       "  match e with | .forallE _ t b _ => binders b (t :: acc) | b => (acc, b)"
-      "def plainHyp (t : Expr) : Bool :="
+      "def plainHyp (divisor : Nat -> Bool) (t : Expr) : Bool :="
       "  let isVar (e : Expr) : Bool := e matches .bvar _"
       "  match t with"
       "  | .forallE _ a (.const ``False _) _ =>"
-      "    a.isAppOfArity ``Eq 3 && a.appArg!.int?.isEqSome 0 && a.appFn!.appArg!.isAppOfArity ``Int64.toInt 1 && isVar a.appFn!.appArg!.appArg!"
+      "    a.isAppOfArity ``Eq 3 && a.appArg!.int?.isEqSome 0 && a.appFn!.appArg!.isAppOfArity ``Int64.toInt 1 &&"
+      "      (match a.appFn!.appArg!.appArg! with | .bvar k => divisor k | _ => false)"
       "  | _ =>"
       "    (t.isAppOfArity `AlienTypedPrelude.alienInFix61I64 1 && isVar t.appArg!) ||"
       "    (t.isAppOfArity ``LT.lt 4 && (t.appArg!.nat?.any (1073741824 <= .)) && t.appFn!.appArg!.isAppOfArity ``Array.size 2 && isVar t.appFn!.appArg!.appArg!)"
@@ -254,7 +259,7 @@
       "      | _ => []"
       "    let hyps := (List.range rev.length).filter fun i => !ls.contains (some i) && !(rev[i]?).any isModel"
       "    l.getAppFn.isConstOf f && !ls.isEmpty && !ls.contains none && ls.eraseDups.length == ls.length && ls == rs &&"
-      "      hyps.all fun i => (rev[i]?).any plainHyp"
+      "      hyps.all fun i => (rev[i]?).any (plainHyp fun k => divisors.any fun d => d.1 == f && ls[d.2]? == some (some (i + 1 + k)))"
       "def fuelFirst : Expr -> Bool"
       "  | .mdata _ e => fuelFirst e"
       "  | .forallE n t b _ => if t.isConstOf `AlienPrelude.AValModel then fuelFirst b else n == `fuel && t.isConstOf ``Nat"

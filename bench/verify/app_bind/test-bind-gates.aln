@@ -133,6 +133,19 @@
     (size-premise "bridge-size-computed" "name.size < 2 ^ 30 - 1")
     (make-Probe "control-size-at-limit" (acr "AcrH2FlowExtracted") (h2-premise "name.size < 1073741824") nil)))
 
+;; "Is not zero" where it does not belong: for an argument that nothing divides by, and for the factor of `mul_ratio` instead of
+;; its divisor. The control lists the variables of that bridge in another order, which must not matter.
+(def- nonzero-probes () -> (list Probe)
+  (let ((quic "bench/verify/acr/AcrQuicRulesProof.lean") (vars "ratio_bridge (c n d : Int64)") (nz "(nz : d.toInt = 0 -> False) :") (use "(by rw [lit (by omega) (by omega)]; omega),\n    AlienNative.imax_aval_bridge _ _ f24"))
+    (list
+      (make-Probe "bridge-nonzero-no-division" (acr "AcrH3FrameExtracted")
+        (list (vec (h3-proof) "frame_error_bridge (ft : Int64)" "frame_error_bridge (ft : Int64) (_no : ft.toInt = 0 -> False)"))
+        (list "clean control" "no compiled representation bridge for message_frame_error"))
+      (make-Probe "bridge-nonzero-other-argument" (acr "AcrQuicRulesExtracted")
+        (list (vec quic nz (cat "(_no : n.toInt = 0 -> False) " nz)) (vec quic use (cat "(by rw [lit (by omega) (by omega)]; omega) " use)))
+        (list "clean control" "no compiled representation bridge for mul_ratio"))
+      (make-Probe "control-nonzero-divisor" (acr "AcrQuicRulesExtracted") (list (vec quic vars "ratio_bridge (d n c : Int64)")) nil))))
+
 ;; Attacks that the static checks stop before Lean runs.
 (def- static-probes () -> (list Probe)
   (list
@@ -660,7 +673,7 @@
 ;; Run from the repository root. Fails closed without Lean.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (only (bg/flag args "--only")) (jn (s/parse-pos-int (bg/flag args "--jobs"))) (asked (bg/flag args "--lean"))
-         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (instance-probes) (append (size-probes) (append (source-probes) (lean-probes lean))))) only nil)))
+         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (instance-probes) (append (size-probes) (append (nonzero-probes) (append (source-probes) (lean-probes lean)))))) only nil)))
     (cond
       ((member "--callers" args) (run-callers))
       ((member "--requests" args) (check-requests))
