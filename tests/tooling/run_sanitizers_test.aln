@@ -536,7 +536,7 @@
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
                (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c"
-                   "ext/ml_mobile/ampk_tier_dotprod.c"
+                   "ext/ml_mobile/ampk_tier_neon.c"
                                   "-o" (art wd t0 "ampk_tier_dotprod.o")))))
                nil nil 300)
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_leaf_s.o") "lib/touch/am_core_leaf_s.aln"

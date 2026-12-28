@@ -419,7 +419,7 @@
                  c0))
            (c2 (if (fx= (at c1 0) 0)
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
-                                               (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
+                                               (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp-o)))))) "")
                  c1))
            (c3 (if (fx= (at c2 0) 0)
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra

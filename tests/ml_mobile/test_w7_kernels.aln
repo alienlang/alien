@@ -445,7 +445,7 @@
               (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
               (cf (+ (compile-w7-aln "aarch64-linux" o-al)
                      (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_neon.c" "-march=armv8-a" nil o-ne)
-                        (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_dotprod.c" "-march=armv8.2-a+dotprod" nil o-dp)
+                        (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_neon.c" "-march=armv8.2-a+dotprod" nil o-dp)
                            (cc-a64-obj cl "ext/ml_mobile/ampk_tier_i8mm.c" "-march=armv8.2-a+dotprod+i8mm" nil o-i8)))))
               (cf2 (+ cf (cc-a64-obj cl "ext/ml_mobile/ampk_cpu.c" "-march=armv8-a" nil o-cp)
                      (cc-a64-obj cl "ext/ml_mobile/ampk_fenv.c" "-march=armv8-a" (list "-frounding-math") o-fe))))

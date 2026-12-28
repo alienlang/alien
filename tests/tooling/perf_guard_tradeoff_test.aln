@@ -1095,7 +1095,7 @@
         "ext/ml/kernels/emit_metal_msl.aln" "ext/ml/diffusion/ad_malloc_interpose.c" "ext/ml/diffusion/ad_cupti_gate.cpp" "ext/ml/dw_gpu/dw_gate_z_preload.c"
         "ext/ml/diffusion/gen_unicode_tables.aln" "ext/ml/moe/moe_deps.aln" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"
         "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c"
-        "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_wasm.c" "ext/ml_mobile/ampk_wasi.c" "ext/ml_mobile/ampk_ffi.c" "ext/media_mobile/core/amm_core.c"
+        "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_wasm.c" "ext/ml_mobile/ampk_ffi.c" "ext/media_mobile/core/amm_core.c"
         "ext/audio_rt/adsp_abi.h" "ext/audio_rt/linux/adsp_rt_interpose.c" "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "ext/audio_rt/native/adsp_interpose_s.aln"
         "ext/audio_rt/native/adsp_gate.c" "ext/audio_rt/native/adsp_os_media_gate.c" "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln" "ext/game/native/alien_game_abi.h"
         "ext/db_mobile/ios/gen_swift_admp.aln" "ext/db_mobile/ios/build_xcframework.aln"
