@@ -1,0 +1,165 @@
+;;; tests/ml/cpu/suite/session.aln -- Runs each worker and each suite of run_ml_tests.aln in a session of its own, ends that
+;;; session as a whole, and keeps what it prints in files.
+;;;
+;;; An Alien program catches no signal, alien-run passes none on, and `timeout` ends only its command and the process group
+;;; that this is in, not what has been put into further groups below. All of these stay in one session, though. So a small
+;;; shell beside each session, the watcher, looks five times a second whether the first process of the session, the runner that
+;;; started it and the alien-run above that still live. When one is gone, it ends every process of the session.
+;;;
+;;; A process can still leave the session, or lose its watcher, and the runner must not wait for that one. So what a job prints goes
+;;; through two pipes of its own to two readers, which copy it to files. They come to the end when the last process or thread that
+;;; can write has closed the pipes, which the kernel knows in every case. When that is not so 3 s after the end of the session, the
+;;; job has failed. Then the readers are stopped, but nobody else, because an open pipe does not tell whose process it is.
+
+(module cpu.suite.session
+  (import sh :as sh)
+  (import str :as s)
+  (export env-problem Place origin worker-place run-one run-jobs)
+
+  ;; What is wrong with the environment, or "". Many suites could not work with such a folder for temporary files.
+  (def env-problem () -> str !exec
+    (if (control-char-p (sh/getenv-or "TMPDIR" "") 0) "TMPDIR holds a control character" ""))
+
+  ;; True when a byte of s from i on is a control character, such as a newline.
+  (def- control-char-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) nil (or (fx< (at s i) 32) (fx= (at s i) 127) (control-char-p s (fx+ i 1)))))
+
+  ;; Shell functions. `look` reads the parent and the start time of process $1 and fails when that has ended, which it has not
+  ;; while another thread outlives its first one. `lives` is true while the process $1, written as "<pid>:<start time>", runs.
+  ;; `halt` ends the readers $1, a session with nobody else in it.
+  (def- process-functions () -> str
+    (cat "unset IFS; look() { read -r s <\"/proc/$1/stat\" || return 1; set -- ${s##*) }; up=$2 born=${20}\n"
+         "  case $1 in [ZX]) [ \"${18}\" -gt 1 ] ;; esac; } 2>/dev/null\n"
+         "lives() { [ -n \"$1\" ] && look \"${1%:*}\" && [ \"$born\" = \"${1#*:}\" ]; }\n"
+         "halt() { ! lives \"$1\" || kill -KILL \"-${1%:*}\" \"${1%:*}\" 2>/dev/null; }\n"))
+
+  ;; Who starts jobs, and where their files are: #(run caller home top). run is this process and caller the alien-run that
+  ;; started it, each as "<pid>:<start time>". home is the folder of this process, and top that of the whole run.
+  (type Place (tuple str str str str))
+
+  ;; run and caller of this process, the program of the file script. It must ask at its very start: once alien-run is gone, its
+  ;; child has another parent. caller is only a parent named alien-run that is no younger than this process and that runs script:
+  ;; that is what the first .aln file on its command line names. An alien-run that runs another program may have taken over.
+  ;; alien-run sets ALIEN_SCRIPT_PATH, so when that names script but the parent is not that alien-run, it has ended already, and
+  ;; caller is "gone", which never lives. caller is "" without alien-run, and both are without /proc.
+  (def origin ((script str)) -> (pair str str) !exec
+    (let ((ls (s/split-lines (at (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat (process-functions)
+                     "look $PPID || exit; run=$PPID:$born p=$up by= name=; case ${ALIEN_SCRIPT_PATH-} in */\"$1\") by=gone ;; esac\n"
+                     "if look \"$p\" && [ \"$born\" -le \"${run#*:}\" ] && read -r name <\"/proc/$p/comm\" && [ \"$name\" = alien-run ]; then\n"
+                     "  case /$(tr '\\0' '\\n' <\"/proc/$p/cmdline\" | grep '\\.aln$' | head -n 1) in */\"$1\") by=$p:$born ;; esac; fi 2>/dev/null\n"
+                     "printf '%s\\n%s\\n' \"$run\" \"$by\"\n")
+                "sh" script) "") 1))))
+      (if (fx< (len ls) 2) (cons "" "") (cons (nth 0 ls) (nth 1 ls)))))
+
+  ;; The Place of a worker with the folder dir, which is in the folder of the whole run. The watcher of the worker itself looks
+  ;; after what is above it.
+  (def worker-place ((dir str)) -> Place !exec (vec (car (origin "")) "" dir (sh/dirname dir)))
+
+  ;; Shell program of the watcher: the first process of the session, then the run, caller, home and top of a Place, a folder to
+  ;; remove at the end or "", the name of the files, and the program of the readers, which it starts. A process is gone when two
+  ;; looks in a row miss it. The session of a process is the fourth field after its name in /proc/<pid>/stat, and has the id of
+  ;; the first process, which is not used again while the session has a process. The watcher ends all of them with SIGTERM, after
+  ;; a second with SIGKILL, until two looks in a row find none. A process in state Z still runs when it has more than one thread,
+  ;; which is the 18th field. After that, the readers have 3 s to come to their end. Then the watcher stops them and writes "open"
+  ;; to $7.r. On a busy machine all of this may take much longer, so the time only starts when the session has ended. The runner
+  ;; is killed when alien-run is gone, because it would go on and start more. When the runner is gone, home goes too. Each watcher
+  ;; removes it at its own end, because other sessions may still write to it until theirs.
+  (def- watch-script () -> str
+    (cat (process-functions)
+         "all_live() { lives \"$job\" && lives \"$run\" && { [ -z \"$caller\" ] || lives \"$caller\"; }; }\n"
+         "trap '' HUP INT TERM PIPE; job=$1 run=$2 caller=$3 home=$4 top=$5 dir=$6 id=${1%:*}\n"
+         "look $$; echo \"$$:$born\" >\"$7.w\"; setsid /bin/sh -c \"$8\" readers \"$7\" & born=; look $!; readers=$!:$born\n"
+         "while all_live || { sleep 0.05; all_live; }; do sleep 0.2; done\n"
+         "[ -z \"$caller\" ] || lives \"$caller\" || ! lives \"$run\" || kill -s KILL \"${run%:*}\"\n"
+         "n=0 none=0 sig=TERM\n"
+         "while [ $none -lt 2 ] && [ $n -lt 100 ]; do\n"
+         "  born=; if look \"$id\" && [ \"$born\" != \"${job#*:}\" ]; then break; fi\n"
+         "  all=$(grep -ls -e \") [^XZ] [0-9]* [0-9]* $id \" -e \") Z [0-9]* [0-9]* $id \\([-0-9]* \\)\\{13\\}[2-9]\" \\\n"
+         "    -e \") Z [0-9]* [0-9]* $id \\([-0-9]* \\)\\{13\\}[1-9][0-9]\" /proc/[0-9]*/stat | sed 's/[^0-9]//g'); ! lives \"$job\" || all=\"$all $id\"\n"
+         "  if [ -z \"$all\" ]; then none=$((none+1)); sleep 0.05\n"
+         "  else none=0 n=$((n+1)); kill -s $sig $all; [ $n -lt 5 ] || sig=KILL; sleep 0.2; fi\n"
+         "done\n"
+         "[ -z \"$dir\" ] || rm -rf -- \"$dir\"\n"
+         "n=60; while lives \"$readers\" && lives \"$run\" && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done\n"
+         "! lives \"$readers\" || { echo open >\"$7.r\"; halt \"$readers\"; }\n"
+         "lives \"$run\" || { rm -rf -- \"$home\"; [ \"$home\" = \"$top\" ] || rmdir -- \"$top\"; }\n"))
+
+  ;; Shell program of the readers: open the pipes $1.out.p and $1.err.p, note who they are in $1.r, and copy the pipes to $1.out and
+  ;; $1.err. Each `cat` has just its own pipe open, and the shell none, so a job gets an error instead of waiting when a `cat` could
+  ;; not start. When both came to their end, remove the pipes, as a sign that the files are complete.
+  (def- read-script () -> str
+    (cat (process-functions)
+         "look $$; exec 3<\"$1.out.p\" 4<\"$1.err.p\"; echo \"$$:$born\" >\"$1.r\"\n"
+         "cat <&3 3<&- 4<&- >\"$1.out\" & out=$!; cat <&4 3<&- 4<&- >\"$1.err\" & err=$!; exec 3<&- 4<&-\n"
+         "wait $out; ok=$?; wait $err && [ $ok = 0 ] && rm -- \"$1.out.p\" \"$1.err.p\"\n"))
+
+  ;; Shell program that starts the watcher $1 with $2 to $8, and then becomes the command that follows, as the first process of a
+  ;; new session with its output to the pipes of the files $7. Opening a pipe waits for its other side, and there is none when the
+  ;; watcher or the readers could not start. So this shell first opens the pipes for both reading and writing, which never waits,
+  ;; and gives the readers about 2.5 s to write $7.r. Without that file, the job fails and does not start. With it, the readers have
+  ;; the pipes open, and this shell keeps only its output, so nobody but the job can write. A program may wait for all of its
+  ;; children, so the watcher is none of them. Without setsid or /proc there are no pipes, and the output goes to the files directly.
+  (def- launch-script () -> str
+    (cat "[ -n \"$2\" ] && command -v setsid >/dev/null || { exec >\"$7.out\" 2>\"$7.err\"; shift 8; exec \"$@\"; }\n"
+         "mkfifo -m 600 \"$7.out.p\" \"$7.err.p\" || exit\n"
+         (process-functions)
+         "( look $$; setsid /bin/sh -c \"$1\" watch \"$$:$born\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" \"$8\" </dev/null >/dev/null 2>&1 & )\n"
+         "exec 3<>\"$7.out.p\" 4<>\"$7.err.p\"; n=125\n"
+         "while [ ! -s \"$7.r\" ]; do\n"
+         "  [ $n -gt 0 ] || { exec 3>&- 4>&-; echo '[FAIL] nobody reads the output, so the job did not start' >&2; exit 1; }\n"
+         "  n=$((n-1)); sleep 0.02; done\n"
+         "exec >\"$7.out.p\" 2>\"$7.err.p\" 3>&- 4>&-; shift 8; exec setsid \"$@\"\n"))
+
+  ;; Shell program that prints $1.out and $1.err and removes all files of the job. Before that, it waits until the readers have
+  ;; ended. The watcher in $1.w stops them in time, but when that is gone, this does so after 3 s. It says so and fails when they
+  ;; were stopped, and also when they did not come to the end of both pipes or a file is gone, because output is missing then.
+  (def- collect-script () -> str
+    (cat (process-functions)
+         "w= r= why= n=60; { read -r w <\"$1.w\"; read -r r <\"$1.r\"; } 2>/dev/null\n"
+         "while lives \"$r\"; do\n"
+         "  lives \"$w\" || n=$((n-1)); [ $n -gt 0 ] || { echo open >\"$1.r\"; halt \"$r\"; }; sleep 0.05; done\n"
+         "{ read -r r <\"$1.r\"; } 2>/dev/null\n"
+         "if [ \"$r\" = open ]; then why='was still open 3 s after the end, in a process that this run leaves alone'\n"
+         "elif [ -e \"$1.out.p\" ] || [ ! -f \"$1.out\" ] || [ ! -f \"$1.err\" ]; then why='is not there, or was not read to its end'; fi\n"
+         "cat -- \"$1.out\"; cat -- \"$1.err\" >&2; rm -f -- \"$1.out\" \"$1.err\" \"$1.out.p\" \"$1.err.p\" \"$1.r\" \"$1.w\"\n"
+         "[ -z \"$why\" ] || { echo \"[FAIL] the output $why\" >&2; exit 1; }\n"))
+
+  ;; The command that runs argv in a session of its own, started from p, with its output in log.out and log.err. The watcher
+  ;; removes the folder dir at the end, unless that is "".
+  (def- own ((p Place) (log str) (dir str) (argv (list str))) -> (list str)
+    (append (list "/bin/sh" "-c" (launch-script) "own-session" (watch-script) (at p 0) (at p 1) (at p 2) (at p 3) dir log (read-script)) argv))
+
+  ;; Status, output and errors of the job with these files, which has ended with status rc. out and err are what the shells and
+  ;; `timeout` around it said. When the output stays open or is missing, the status is not 0.
+  (def- collect ((log str) (rc i64) (out str) (err str)) -> (tuple i64 str str) !exec
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (collect-script) "collect" log) "")))
+      (vec (if (and (fx= rc 0) (not (fx= (at r 0) 0))) 1 rc) (cat out (at r 1)) (cat (at r 2) err))))
+
+  ;; Run argv in the folder cwd with env, started from p and without a time limit, and return #(status output errors).
+  (def run-one ((p Place) (cwd str) (env (? (list (pair str (? str))))) (argv (list str))) -> (tuple i64 str str) (!io !exec)
+    (let* ((log (sh/path-join (at p 2) (cat "s" (str (sys-time-ns))))) (r (sh/exec-in-dir cwd env (own p log "" argv) "")))
+      (collect log (at r 0) (at r 1) (at r 2))))
+
+  ;; Run jobs like sh/run-parallel, width at a time, each as #(label argv env cwd limit), started from p. The output of a job goes
+  ;; to files in the home of p with its one of names, which differ. With folders, the watcher of a job removes the folder with that
+  ;; name there. Nothing starts when alien-run has ended.
+  (def run-jobs ((p Place) (width i64) (names (list str)) (folders bool) (jobs (list any))) -> (list any)
+    (!io !fs-ro !exec !actors !try)
+    (if (or (equal (at p 1) "")
+            (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" (cat (process-functions) "lives \"$1\"") "sh" (at p 1)) "") 0) 0))
+      (collect-each p names (sh/run-parallel width (own-each p names folders jobs)))
+      (error "alien-run, which started this run, has ended")))
+
+  ;; The jobs with every argv in a session of its own; see run-jobs.
+  (def- own-each ((p Place) (names (list str)) (folders bool) (jobs (list any))) -> (list any)
+    (if (null jobs) nil
+      (let* ((j (car jobs)) (log (sh/path-join (at p 2) (car names))))
+        (cons (vec (at j 0) (own p log (if folders log "") (at j 1)) (at j 2) (at j 3) (at j 4))
+              (own-each p (cdr names) folders (cdr jobs))))))
+
+  ;; The results rs of sh/run-parallel, each as #(label status output errors ms), with the output of each job from its files.
+  (def- collect-each ((p Place) (names (list str)) (rs (list any))) -> (list any) !exec
+    (if (null rs) nil
+      (let* ((r (car rs)) (c (collect (sh/path-join (at p 2) (car names)) (at r 1) (at r 2) (at r 3))))
+        (cons (vec (at r 0) (at c 0) (at c 1) (at c 2) (at r 4)) (collect-each p (cdr names) (cdr rs)))))))

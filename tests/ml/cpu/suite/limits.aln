@@ -1,0 +1,124 @@
+;;; tests/ml/cpu/suite/limits.aln -- How many CPUs and how much memory this process may use: what the machine has, or less
+;;; when a control group of version 2 or 1, such as that of a container, sets a limit. Without /proc only nproc counts.
+
+(module cpu.suite.limits
+  (import sh :as sh)
+  (import str :as s)
+  (export quota-cpus cgroup-dirs room available-mib cpu-count free-mib)
+
+  ;; The number that text holds, or -1 when it holds none, such as "max", or one below 0 or too large to calculate with.
+  (def- number ((text str)) -> i64
+    (let ((n (s/parse-int-strict (s/trim text)))) (if (and (fixnump n) (fx>= n 0) (fx< n 1000000000000000)) n -1)))
+
+  ;; Whole CPUs that a quota of q microseconds in every p allows, at least 1, or 0 when there is none.
+  (def quota-cpus ((q str) (p str)) -> i64
+    (let ((qn (number q)) (pn (number p))) (cond ((or (fx< qn 0) (fx<= pn 0)) 0) ((fx< qn pn) 1) (t (fx/ qn pn)))))
+
+  ;; Path of this process in the hierarchy of a control group controller, from the lines of /proc/self/cgroup, or nil. The
+  ;; controller "" is version 2, whose line starts with 0::.
+  (def- own-path ((lines (list str)) (controller str)) -> (? str)
+    (if (null lines) nil
+      (let ((f (s/split-str (car lines) ":")))
+        (if (and (fx>= (len f) 3) (not (null (member controller (s/split-str (nth 1 f) ",")))))
+          (string-join (cdr (cdr f)) ":")
+          (own-path (cdr lines) controller)))))
+
+  ;; Folders of the control groups that limit this process, its own first and then all above, for controller as in own-path.
+  ;; mounts are the lines of /proc/self/mountinfo, which tell where which part of a hierarchy is.
+  (def cgroup-dirs ((mounts (list str)) (groups (list str)) (controller str)) -> (list str)
+    (let ((path (own-path groups controller)))
+      (if (or (null mounts) (null path)) nil
+        (let* ((line (car mounts)) (cut (string-find line " - " 0)) (a (s/split-str line " "))
+               (b (if (fx< cut 0) nil (s/split-str (sub line (fx+ cut 3) (len line)) " ")))
+               (rest (cgroup-dirs (cdr mounts) groups controller)))
+          (if (and (fx>= (len a) 5) (fx>= (len b) 3) (holds-p (nth 0 b) (nth 2 b) controller))
+            (let ((top (unescape (nth 4 a)))) (append (upwards top (below (unescape (nth 3 a)) path)) rest))
+            rest)))))
+
+  ;; True for the hierarchy of controller, given the type of a file system and its options.
+  (def- holds-p ((fstype str) (options str) (controller str)) -> bool
+    (if (equal controller "") (equal fstype "cgroup2")
+      (and (equal fstype "cgroup") (not (null (member controller (s/split-str options ",")))))))
+
+  ;; path without the part root in front that is not mounted, as "" or "/...". A path outside of root gives "".
+  (def- below ((root str) (path str)) -> str
+    (let ((r (if (equal root "/") "" root)))
+      (cond
+        ((or (equal path "/") (equal path r) (s/contains (cat path "/") "/../")) "")
+        ((s/starts-with path (cat r "/")) (sub path (len r) (len path)))
+        (t ""))))
+
+  ;; The folder path below top and all above it, down to top itself.
+  (def- upwards ((top str) (path str)) -> (list str)
+    (let ((cut (s/last-index-of path "/")))
+      (if (fx< cut 0) (list top) (cons (cat top path) (upwards top (sub path 0 cut))))))
+
+  ;; A path as mountinfo writes it, with each \ooo in place of the byte that it stands for, such as a blank.
+  (def- unescape ((p str)) -> str
+    (let ((i (string-find p "\\" 0)))
+      (if (or (fx< i 0) (fx> (fx+ i 4) (len p))) p
+        (cat (sub p 0 i) (bytes-byte (fx+ (fx* 64 (digit p (fx+ i 1))) (fx+ (fx* 8 (digit p (fx+ i 2))) (digit p (fx+ i 3)))))
+             (unescape (sub p (fx+ i 4) (len p)))))))
+
+  ;; Value of the octal digit p[i].
+  (def- digit ((p str) (i i64)) -> i64 (fxand (at p i) 7))
+
+  ;; Number after key in the first line of text that starts with key and a blank, or -1 when there is none.
+  (def- field ((lines (list str)) (key str)) -> i64
+    (cond
+      ((null lines) -1)
+      ((s/starts-with (car lines) (cat key " "))
+       (number (car (append (s/split-ws (sub (car lines) (len key) (len (car lines)))) (list "")))))
+      (t (field (cdr lines) key))))
+
+  ;; Bytes left below a memory limit, or -1 when limit is none. File pages that nobody used lately (inactive in the text of
+  ;; memory.stat) count as free, because the kernel gives them up first.
+  (def room ((limit str) (used str) (stat str)) -> i64
+    (let* ((lim (number limit)) (lines (s/split-lines stat))
+           (idle (let ((v1 (field lines "total_inactive_file"))) (if (fx>= v1 0) v1 (field lines "inactive_file"))))
+           (left (fx- lim (fx- (number used) (if (fx< idle 0) 0 idle)))))
+      (cond ((fx< lim 0) -1) ((fx< left 0) 0) (t left))))
+
+  ;; Contents of a control group file, or "".
+  (def- cg-file ((dir str) (name str)) -> str (!fs-ro !try) (sh/read-file-or (cat dir "/" name) ""))
+
+  ;; CPUs that the quota in dir allows, or 0 for none.
+  (def- dir-cpus ((dir str)) -> i64 (!fs-ro !try)
+    (let ((w (s/split-ws (cg-file dir "cpu.max"))))
+      (if (fx= (len w) 2) (quota-cpus (nth 0 w) (nth 1 w)) (quota-cpus (cg-file dir "cpu.cfs_quota_us") (cg-file dir "cpu.cfs_period_us")))))
+
+  ;; Bytes left below the memory limit in dir, or -1 for none.
+  (def- dir-room ((dir str)) -> i64 (!fs-ro !try)
+    (let ((v2 (cg-file dir "memory.max")))
+      (if (equal v2 "") (room (cg-file dir "memory.limit_in_bytes") (cg-file dir "memory.usage_in_bytes") (cg-file dir "memory.stat"))
+        (room v2 (cg-file dir "memory.current") (cg-file dir "memory.stat")))))
+
+  ;; Smallest limit in dirs, of CPUs when cpu, else of bytes, or best when that is smaller. none stands for no limit, which is 0
+  ;; for CPUs and -1 for bytes.
+  (def- lowest ((cpu bool) (dirs (list str)) (best i64) (none i64)) -> i64 (!fs-ro !try)
+    (if (null dirs) best
+      (let ((v (if cpu (dir-cpus (car dirs)) (dir-room (car dirs)))))
+        (lowest cpu (cdr dirs) (if (and (not (fx= v none)) (or (fx= best none) (fx< v best))) v best) none))))
+
+  ;; The smallest limit of either version of control groups, or none. controller is the name that version 1 has for it.
+  (def- cgroup-limit ((cpu bool) (controller str) (none i64)) -> i64 (!fs-ro !try)
+    (let ((mounts (s/split-lines (sh/read-file-or "/proc/self/mountinfo" ""))) (groups (s/split-lines (sh/read-file-or "/proc/self/cgroup" ""))))
+      (lowest cpu (append (cgroup-dirs mounts groups "") (cgroup-dirs mounts groups controller)) none none)))
+
+  ;; CPUs this process may use: those of its affinity mask, or fewer under a quota. OMP_NUM_THREADS and OMP_THREAD_LIMIT are
+  ;; for OpenMP programs, but nproc obeys them too, so it gets neither.
+  (def cpu-count () -> i64 (!fs-ro !exec !try)
+    (let* ((r (sh/exec-env (list (cons "OMP_NUM_THREADS" nil) (cons "OMP_THREAD_LIMIT" nil)) (list "nproc") ""))
+           (n (if (fx= (at r 0) 0) (number (at r 1)) -1))
+           (cpus (if (fx> n 0) n (sh/nproc)))
+           (q (cgroup-limit t "cpu" 0)))
+      (if (and (fx> q 0) (fx< q cpus)) q cpus)))
+
+  ;; MiB of memory that the text of /proc/meminfo calls available, or -1 when it does not tell.
+  (def available-mib ((meminfo str)) -> i64
+    (let ((kb (field (s/split-lines meminfo) "MemAvailable:"))) (if (fx< kb 0) -1 (fx/ kb 1024))))
+
+  ;; MiB of memory that new processes can take without swapping or reaching a limit, or -1 when nothing tells.
+  (def free-mib () -> i64 (!fs-ro !try)
+    (let ((host (available-mib (sh/read-file-or "/proc/meminfo" ""))) (left (cgroup-limit nil "memory" -1)))
+      (if (and (fx>= left 0) (or (fx< host 0) (fx< (fx/ left 1048576) host))) (fx/ left 1048576) host))))
