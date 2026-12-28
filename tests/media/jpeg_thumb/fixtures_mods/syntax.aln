@@ -1,0 +1,53 @@
+;;; tests/media/jpeg_thumb/fixtures_mods/syntax.aln -- JPEG fixture macros and specific error assertions.
+
+(module jpeg_thumb.fixtures_mods.syntax
+  (import result :as res)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check check-err check-work-err bytes-of))
+  (import jpeg_thumb.fixtures_mods.pixels :only (b64-decode-chunks))
+  (export check-all! check-errs! check-work-errs! run-cases! for-vals!
+          jpg-stream def-fx check-err-sub-no-work)
+
+  ;; ===========================================================================
+  ;; Hygienic Macros & Core Assertion / Fixture Helpers
+  ;; ===========================================================================
+
+  ;; Runs a sequence of (cond msg) assertions via check.
+  (defmacro check-all! (&rest rows) `(run-cases! check ,@rows))
+
+  ;; Runs a sequence of (result-expr msg) Err assertions via check-err.
+  (defmacro check-errs! (&rest rows) `(run-cases! check-err ,@rows))
+
+  ;; Runs a sequence of (result-expr msg) work-budget Err assertions via check-work-err.
+  (defmacro check-work-errs! (&rest rows) `(run-cases! check-work-err ,@rows))
+
+  ;; Applies fn to each argument-list row in rows sequentially.
+  (defmacro run-cases! (fn &rest rows)
+    (let* ((go (lambda (self xs)
+                 (if (null xs) nil
+                   (cons `(,fn ,@(car xs)) (self self (cdr xs)))))))
+      `(progn ,@(go go rows))))
+
+  ;; Unrolls body once per compile-time value in vals bound to var.
+  (defmacro for-vals! (var vals &rest body)
+    (let* ((go (lambda (self xs)
+                 (if (null xs) nil
+                   (cons `(let ((,var ,(car xs))) ,@body) (self self (cdr xs)))))))
+      `(progn ,@(go go vals))))
+
+  ;; Wraps JPEG segments and entropy payloads between SOI (0xFFD8) and EOI (0xFFD9).
+  (defmacro jpg-stream (&rest parts)
+    `(cat (bytes-of '(255 216)) ,@parts (bytes-of '(255 217))))
+
+  ;; Defines an embedded Base64-encoded binary JPEG fixture (zero !fs-ro for Wasm32 compatibility).
+  (defmacro def-fx (name &rest chunks)
+    `(def- ,name () -> str (b64-decode-chunks (list ,@chunks))))
+
+  ;; Asserts r failed with an error containing want-sub and NOT "work budget".
+  (def (check-err-sub-no-work a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
+      ((res/Err e)
+       (check (and (fx>= (string-find e want 0) 0) (fx< (string-find e "work budget" 0) 0))
+              (cat msg ", got: " e)))))
+
+)

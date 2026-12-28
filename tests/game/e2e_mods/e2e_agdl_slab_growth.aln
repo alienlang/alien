@@ -1,0 +1,52 @@
+;;; tests/game/e2e_mods/e2e_agdl_slab_growth.aln -- Node fixtures for Canvas2D and WebGL2 aliased Wasm memory growth.
+
+(module e2e_mods.e2e_agdl_slab_growth
+  (export growth-script)
+
+  ;; The same script runs in a fresh Node process for each renderer mode.
+  (def growth-script () -> str
+    (cat
+      "import assert from 'node:assert/strict';\n"
+      "import { webCore } from './ext/game/web/game_share.mjs';\n"
+      "import { AlienCompositeRenderer, renderAgdlToCanvas2D } from './ext/game/web/game_render_gl.mjs';\n"
+      "assert.ok(webCore, 'webCore required for growth alias test');\n"
+      "const mode = process.env.R12_GROW_MODE;\n"
+      "const mkAliased = (x0, ptr) => {\n"
+      "  const txt = new TextEncoder().encode('HI'), tot = 40 + 8 + 32 + 28 + 20, b = new Uint8Array(tot), d = new DataView(b.buffer);\n"
+      "  d.setUint32(0, 0x4c444741, true); d.setUint16(4, 1, true); d.setUint32(8, 4, true); d.setUint32(12, tot, true); d.setUint32(16, 360, true); d.setUint32(20, 640, true);\n"
+      "  d.setUint32(40, 1, true); d.setUint32(44, 0x010203ff, true);\n"
+      "  d.setUint32(48, (5 | (100 << 16)) >>> 0, true); d.setFloat32(52, x0, true); d.setFloat32(60, x0 + 10, true); d.setFloat32(72, 17, true); d.setUint32(76, 0xffffffff, true);\n"
+      "  d.setUint32(80, (6 | (2 << 16)) >>> 0, true); d.setFloat32(84, 10, true); d.setFloat32(88, 20, true); d.setFloat32(92, 14, true); d.setUint32(96, 0xffffffff, true); b.set(txt, 104);\n"
+      "  d.setUint32(108, (10 | (3 << 8)) >>> 0, true); d.setFloat32(112, 0.5, true); d.setFloat32(116, 0.8, true); d.setFloat32(120, 0, true);\n"
+      "  const p = ptr ?? webCore.bufPtr, mem = webCore.ex.memory.buffer;\n"
+      "  new Uint8Array(mem, p, tot).set(b);\n"
+      "  return { dv: new DataView(mem, p, tot), bytes: new Uint8Array(mem, p, tot), cmdCount: 4, totalBytes: tot, vw: 360, vh: 640, tick: 1, commitSeq: 9 };\n"
+      "};\n"
+      "if (mode === 'c2d') {\n"
+      "  webCore.ex.alien_wasm_alloc(131072); webCore.ex.alien_wasm_alloc(131072);\n"
+      "  const gPtr = webCore.ex.alien_wasm_alloc(256) >>> 0, m0 = webCore.ex.memory.buffer.byteLength;\n"
+      "  const f = mkAliased(99, webCore.bufPtr), g = mkAliased(7, gPtr), seen = { mv: [], tx: [], sfx: 0 };\n"
+      "  const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'moveTo' ? (x) => { seen.mv.push(x); } : k === 'fillText' ? (s) => { seen.tx.push(s); } : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
+      "  const comp = new AlienCompositeRenderer({ width: 360, height: 640, style: {}, getContext: () => ctx }, { webgl2: false });\n"
+      "  comp.render(f, renderAgdlToCanvas2D, { trigger: () => { seen.sfx++; } }, false, { seq: -1 }, g);\n"
+      "  assert.ok(webCore.ex.memory.buffer.byteLength > m0, 'C2D scratch alloc must actually grow memory');\n"
+      "  assert.deepEqual(seen.mv, [99, 7], 'live frame and ghost must both render without detach or clobber');\n"
+      "  assert.deepEqual(seen.tx, ['HI']); assert.equal(seen.sfx, 1);\n"
+      "} else {\n"
+      "  const fPtr = webCore.ex.alien_wasm_alloc(256) >>> 0, m0 = webCore.ex.memory.buffer.byteLength;\n"
+      "  const f = mkAliased(99, fPtr), g = mkAliased(7, webCore.bufPtr), seen = { tx: [], sfx: 0, ghostX: [] };\n"
+      "  const gl = new Proxy({}, { get: (_, k) => (/^[A-Z_0-9]+$/.test(k) ? k : () => (k === 'checkFramebufferStatus' ? 'FRAMEBUFFER_COMPLETE' : (k.startsWith('get') && k.endsWith('Parameter')) ? true : {})) });\n"
+      "  const hudCtx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'fillText' ? (s) => { seen.tx.push(s); } : k === 'moveTo' ? (x) => { seen.ghostX.push(x); } : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
+      "  const parent = { style: {}, insertBefore() {} };\n"
+      "  const hudCanvas = { width: 360, height: 640, style: {}, parentElement: parent, getContext: () => hudCtx };\n"
+      "  globalThis.getComputedStyle = () => ({ position: 'relative' });\n"
+      "  globalThis.document = { createElement: () => ({ width: 0, height: 0, style: {}, getContext: () => gl, addEventListener() {}, remove() {} }) };\n"
+      "  const comp = new AlienCompositeRenderer(hudCanvas, { bloom: false });\n"
+      "  assert.equal(comp.usingWebGL2, true);\n"
+      "  comp.render(f, () => { throw new Error('unexpected fallback'); }, { trigger: () => { seen.sfx++; } }, false, { seq: -1 }, g);\n"
+      "  assert.ok(webCore.ex.memory.buffer.byteLength > m0, 'GL scratch alloc must actually grow memory');\n"
+      "  assert.ok(seen.tx.includes('HI'), 'HUD text rendered after GL memory.grow');\n"
+      "  assert.equal(seen.sfx, 1); assert.deepEqual(seen.ghostX, [7], 'ghost at bufPtr must not be overwritten by live frame x=99');\n"
+      "}\n"
+      "console.log('OK_R12_GROW_' + mode);\n"))
+)

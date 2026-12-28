@@ -1,0 +1,79 @@
+;;; tests/media/jni_fault_mods/sdk_records.aln -- JNI heap ownership, SDK call admission, and ABI record lifecycles.
+
+(module jni_fault_mods.sdk_records
+  (import jni_paths :only (g tr bad pick))
+  (import jni_fault_mods.support :only (o-blocks o-profile span-sum fill-seq small k-image k-buffer
+                                        k-meta k-heap block-size track block-of span-live-p release))
+  (export jm-malloc jm-free own! need-record sdk-call lim-text jm-image-init jm-probe-init
+          jm-meta-init jm-image-free jm-buffer-free jm-meta-free jm-last-error jm-abi jm-profile jm-shutdown)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c ctx-get "sdkb_ctx_ptr_get" () -> i64)
+
+  ;; malloc and free for media_jni.aln (jni_fault_test.aln renames its imports). A bad free is recorded and not carried out.
+  (def jm-malloc ((n int)) -> int !ffi
+    (let* ((c (ctx-get)) (k (pick c 2)))
+      (tr c (cat " malloc " (str n) (if (fx= k 0) ";" "->NULL;")))
+      (if (fx= k 0) (track c (c-malloc n) (small n) (k-heap)) 0)))
+  (def jm-free ((p int)) -> i64 !ffi
+    (if (ffi-ptr-null? p) 0 (progn (if (fx= (release (ctx-get) "free" p (k-heap)) 0) (c-free p) nil) 0)))
+
+  ;; An SDK result of n bytes with contents of its own. Buffers are 64 bytes apart, so no two of them touch.
+  (def own! ((c int) (n i64) (kind i64)) -> int !ffi
+    (let* ((k (g c (o-blocks))) (p (ffi-ptr-add c (fx+ 12288 (fx* 64 k)))))
+      (fill-seq p 0 n (fx* 16 (fx+ k 1)))
+      (track c p n kind)))
+
+  ;; Frees an SDK result and overwrites it. Freeing NULL does nothing, so it is not traced.
+  (def- disown ((c int) (what str) (p int) (kind i64)) -> i64 !ffi
+    (if (ffi-ptr-null? p) 0
+      (let ((n (block-size c (block-of c p (fx- (g c (o-blocks)) 1)))))
+        (if (fx= (release c what p kind) 0) (progn (ffi-memset p 238 n) 0) 0))))
+
+  ;; Applies the SDK's own admission rule to an output record of `size` bytes: struct_size is set, and each of the `owned`
+  ;; pointers at +8, +24 and +40 is NULL.
+  (def need-record ((c int) (p int) (size i64) (owned i64)) -> i64 !ffi
+    (progn
+      (if (fx= (ffi-read-i32 p 0) size) nil (bad c "output record not initialized"))
+      (if (or (and (fx>= owned 1) (not (ffi-ptr-null? (ffi-read-ptr p 8))))
+              (and (fx>= owned 3) (or (not (ffi-ptr-null? (ffi-read-ptr p 24))) (not (ffi-ptr-null? (ffi-read-ptr p 40))))))
+        (bad c "output record already owns a buffer")
+        0)))
+
+  ;; Logs an SDK call with its input and scalar arguments, then picks success (0..oks-1) or an error code. Calls that the
+  ;; decode-only profile disables can only fail. Returns the success variant, or -code.
+  (def sdk-call ((c int) (name str) (in int) (n int) (args str) (oks i64) (full-only bool)) -> i64 !ffi
+    (let* ((none (ffi-ptr-null? in))
+           (good (and (not none) (fixnump n) (span-live-p c in (small n) (k-heap))))
+           (disabled (and full-only (fx= (g c (o-profile)) 0))))
+      (if (or good (and none disabled)) nil (bad c (cat name " input is not a live copy")))
+      (tr c (cat " " name "(" (str n) ",sum=" (if good (str (span-sum in 0 (small n) 0)) "-1") args ")"))
+      (let* ((k (pick c (fx+ (if disabled 0 oks) 3)))
+             (e (if disabled k (fx- k oks)))
+             (r (cond ((fx< e 0) k) ((fx= e 0) -7) ((fx= e 1) -4) (t -8))))
+        (tr c (cat "=" (str r) ";"))
+        r)))
+
+  ;; Shared scalar text for the limits record: default size, or a marker for NULL, and the auto_orient byte.
+  (def lim-text ((lim int)) -> str !ffi
+    (if (ffi-ptr-null? lim) ",lim=NULL"
+      (cat ",lim=" (str (ffi-read-u32 lim 0)) "/" (str (ffi-read-u32 lim 40)) "/ao" (str (ffi-read-u8 lim 44)))))
+
+  ;; Clears an ABI record and stores its size word.
+  (def- init-rec ((p int) (n i64)) -> i64 !ffi (progn (ffi-memset p 0 n) (ffi-write-i32 p 0 n) 0))
+
+  ;; Record initializers, releases, the diagnostic, and the two argument-free entry points.
+  (def jm-image-init ((p int)) -> i64 !ffi (init-rec p 48))
+  (def jm-probe-init ((p int)) -> i64 !ffi (init-rec p 24))
+  (def jm-meta-init ((p int)) -> i64 !ffi (init-rec p 56))
+  (def jm-image-free ((p int)) -> i64 !ffi (progn (disown (ctx-get) "image_free" (ffi-read-ptr p 8) (k-image)) (init-rec p 48)))
+  (def jm-buffer-free ((p int)) -> i64 !ffi (disown (ctx-get) "buffer_free" p (k-buffer)))
+  (def jm-meta-free ((p int)) -> i64 !ffi
+    (let ((c (ctx-get)))
+      (disown c "meta_free icc" (ffi-read-ptr p 8) (k-meta)) (disown c "meta_free exif" (ffi-read-ptr p 24) (k-meta))
+      (disown c "meta_free xmp" (ffi-read-ptr p 40) (k-meta)) (init-rec p 56)))
+  (def jm-last-error () -> int !ffi (progn (tr (ctx-get) " last_error;") (ffi-ptr-add (ctx-get) 12800)))
+  (def jm-abi () -> i64 1)
+  (def jm-profile () -> i64 !ffi (g (ctx-get) (o-profile)))
+  (def jm-shutdown () -> i64 !ffi (let* ((c (ctx-get)) (k (pick c 2))) (tr c " shutdown;") (fx* k 8))))

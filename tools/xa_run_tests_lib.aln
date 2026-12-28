@@ -1345,7 +1345,15 @@
       "tests/media/r5_simd/pixel_rows_mods/decode_resize_vp8.aln"
       "tests/media/r5_simd/pixel_rows_mods/decode_resize_vp8l.aln"
       "tests/stdlib/media/vision_regress/fastpaths_mods/path_hashes.aln"
-      "tests/stdlib/media/vision_regress/fastpaths_mods/template_matching.aln"))
+      "tests/stdlib/media/vision_regress/fastpaths_mods/template_matching.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_decode.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_free.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_growth.aln"
+      "tests/media/jni_fault_mods/sdk_operations.aln"
+      "tests/media/jni_fault_mods/sdk_records.aln"
+      "tests/media/jpeg_thumb/fixtures_mods/pixels.aln"
+      "tests/media/jpeg_thumb/fixtures_mods/segments.aln"
+      "tests/media/jpeg_thumb/fixtures_mods/syntax.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

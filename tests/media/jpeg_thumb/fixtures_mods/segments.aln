@@ -1,0 +1,44 @@
+;;; tests/media/jpeg_thumb/fixtures_mods/segments.aln -- Synthetic JPEGs with configurable SOF markers and scan layouts.
+
+(module jpeg_thumb.fixtures_mods.segments
+  (import jpeg_thumb.jpeg_seg_helpers :only (rep-byte bytes-of jpg-seg jpg-dht-1
+                                             jpg-sof jpg-sos jpg-std-hdr))
+  (export jpg-dht-list build-custom-sof-jpeg build-3scan-jpeg build-444-scans-jpeg)
+
+  ;; Concatenates minimal 1-symbol DHT segments for every class/id in ids.
+  (def jpg-dht-list ((ids (list i64)) (sb !strbuf)) -> str
+    (if (null ids) (strbuf-to-str sb) (jpg-dht-list (cdr ids) (strbuf-push-str! sb (jpg-dht-1 (car ids))))))
+
+  ;; Builds a minimal valid JPEG with arbitrary SOF marker (192=SOF0, 194=SOF2), per-comp sampling factors, and scan spec.
+  (def build-custom-sof-jpeg ((sof-mk i64) (w i64) (h i64) (nf i64)
+                               (h0 i64) (v0 i64) (h1 i64) (v1 i64) (h2 i64) (v2 i64)) -> str
+    (let* ((comps (cond
+                    ((fx= nf 1) (list 1 1 (fxor (fxshl h0 4) v0) 0))
+                    ((fx= nf 3) (list 3 1 (fxor (fxshl h0 4) v0) 0 2 (fxor (fxshl h1 4) v1) 0 3 (fxor (fxshl h2 4) v2) 0))
+                    (t '(4 1 17 0 2 17 0 3 17 0 4 17 0))))
+           (sof (jpg-sof sof-mk w h comps))
+           (mh (if (fx> h0 h1) h0 h1)) (mv (if (fx> v0 v1) v0 v1))
+           (mcols (fx/ (fx+ w (fx- (fxshl mh 3) 1)) (fxshl mh 3)))
+           (mrows (fx/ (fx+ h (fx- (fxshl mv 3) 1)) (fxshl mv 3)))
+           (blks-per-mcu (cond ((fx= nf 1) (fx* h0 v0)) ((fx= nf 3) (fx+ (fx* h0 v0) (fx+ (fx* h1 v1) (fx* h2 v2)))) (t 4)))
+           (tot-bits (fx* (fx* mcols mrows) (fx* blks-per-mcu (if (fx= sof-mk 194) 1 2))))
+           (nb (fx+ (fx/ (fx+ tot-bits 7) 8) 2))
+           (sos-comps (cond ((fx= nf 1) (bytes-of '(1 0))) ((fx= nf 3) (bytes-of '(1 0 2 0 3 0))) (t (bytes-of '(1 0 2 0 3 0 4 0)))))
+           (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0)
+                                  (bytes-byte (if (fx= sof-mk 194) 0 63)) (bytes-byte 0)))))
+      (cat (jpg-std-hdr t) sof sos (rep-byte nb 0) (bytes-of '(255 217)))))
+
+  ;; Builds a valid 3-scan non-interleaved SOF0 JPEG with Y sampling byte yhv (68=4x4, 17=1x1) and 1x1 chroma.
+  (def build-3scan-jpeg ((w i64) (h i64) (yhv i64)) -> str
+    (let ((sof (jpg-sof 192 w h (list 3 1 yhv 0 2 17 0 3 17 0)))
+          (ent (rep-byte 32 0)))
+      (cat (jpg-std-hdr t) sof (jpg-sos '(1 1 0 0 63 0)) ent (jpg-sos '(1 2 0 0 63 0)) ent
+           (jpg-sos '(1 3 0 0 63 0)) ent (bytes-of '(255 217)))))
+
+  ;; Builds a valid baseline 4:4:4 JPEG with 1 or 2 custom SOS scans and zeroed entropy payloads.
+  (def build-444-scans-jpeg ((w i64) (h i64) (s1 (list i64)) (e1-mult i64) (s2 (list i64))) -> str
+    (let* ((sof (jpg-sof 192 w h '(3 1 17 0 2 17 0 3 17 0)))
+           (blks (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)))
+           (ent1 (rep-byte (fx+ (fx* blks e1-mult) 4) 0))
+           (scan2 (if (null s2) "" (cat (jpg-sos s2) (rep-byte (fx+ blks 4) 0)))))
+      (cat (jpg-std-hdr t) sof (jpg-sos s1) ent1 scan2 (bytes-of '(255 217))))))
