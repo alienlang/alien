@@ -1,5 +1,7 @@
 ;;; Shipping leaf object audits and Whisper/tokenizer C-ABI differential probes.
 (module mlm_wt
+  (import elf :as elf)
+  (import result :as r)
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
@@ -372,25 +374,35 @@
                                   (car (s/split-char (s/trim elf) 58)))))))
            (trap-free-p normalized (list "ud2" "int" "hlt" "udf" "brk")))))
 
-  ;; Overwrite the first entry of a copy of the actual FP object, keeping its real guard intact.
-  (def- patched-traps-ok ((oc str) (od str) (dir str) (target str) (insn str)) -> bool (!fs !fs-ro !exec)
-    (let* ((obj (cat dir "/whisper-" target ".o")) (raw (cat dir "/" target "-text"))
-           (mutant (cat dir "/" target "-trap.o"))
-           (_extract (checked (list oc "--dump-section" (cat ".text=" raw) obj)))
-           (code (read-file raw)))
-      (write-file raw (cat insn (sub code (len insn) (len code))))
-      (checked (list oc "--update-section" (cat ".text=" raw) obj mutant))
-      (native-traps-ok od mutant "")))
+  ;; Overwrite the first bytes of .text in a copy of the shipping FP object by editing its file image directly.
+  ;; llvm-objcopy --update-section mis-rewrites the empty relocation sections emitted for these leaves on LLVM 18
+  ;; (sh_info becomes garbage and objdump dies with "failed to get a relocated section"), so the mutant is built
+  ;; here and every section header byte survives. The audit still runs on bytes derived from the shipped object.
+  (def- patched-traps-ok ((od str) (dir str) (target str) (insn str)) -> bool (!fs !fs-ro !exec)
+    (let* ((obj (cat dir "/whisper-" target ".o")) (mutant (cat dir "/" target "-trap.o")) (img (read-file obj)))
+      (match (elf/elf-parse img)
+        ((r/Ok f)
+         (match (elf/elf-section-by-name f ".text")
+           ((r/Some sh)
+            (let ((off (elf/elfshdr-offset sh)) (sz (elf/elfshdr-size sh)))
+              (if (or (< off 0) (< sz (len insn)) (> (+ off (len insn)) (len img)))
+                (error (cat "patched-traps-ok: bad .text span in " obj))
+                (progn
+                  (write-file mutant
+                    (bytes-concat (list (sub img 0 off) insn (sub img (+ off (len insn)) (len img)))))
+                  (native-traps-ok od mutant "")))))
+           ((r/None) (error (cat "patched-traps-ok: no .text section in " obj)))))
+        ((r/Err e) (error (cat "patched-traps-ok: " e))))))
 
   ;; Reject each planted (name target trap nop). A nop of the same length must pass, so only the trap can fail the audit.
-  (def- shipped-trap-canaries ((oc str) (od str) (dir str) (xs (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+  (def- shipped-trap-canaries ((od str) (dir str) (xs (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
     (if (null xs) 0
       (let* ((x (car xs)) (tgt (nth 1 x)) (what (cat (car x) " in shipped Whisper " tgt)))
         (fx+ (cond
-               ((not (patched-traps-ok oc od dir tgt (nth 3 x))) (fail (cat "trap audit rejected the nop control for " what)))
-               ((patched-traps-ok oc od dir tgt (nth 2 x)) (fail (cat "trap audit accepted planted " what)))
+               ((not (patched-traps-ok od dir tgt (nth 3 x))) (fail (cat "trap audit rejected the nop control for " what)))
+               ((patched-traps-ok od dir tgt (nth 2 x)) (fail (cat "trap audit accepted planted " what)))
                (t (pass (cat "trap audit rejected planted " what))))
-             (shipped-trap-canaries oc od dir (cdr xs))))))
+             (shipped-trap-canaries od dir (cdr xs))))))
 
   ;; Trap encodings, with the equally long nop that replaces each one in its control.
   (def- planted-traps () -> (list (list str))
@@ -685,7 +697,7 @@
            (mac (llvm "LD64_LLD" "ld64.lld")) (nm (llvm "LLVM_NM" "llvm-nm"))
            (ar (let ((a (llvm "LLVM_AR" "llvm-ar"))) (if a a (sh/which "ar"))))
            (od (llvm "LLVM_OBJDUMP" "llvm-objdump")) (ro (llvm "LLVM_READOBJ" "llvm-readobj"))
-           (sz (llvm "LLVM_SIZE" "llvm-size")) (oc (llvm "LLVM_OBJCOPY" "llvm-objcopy")))
+           (sz (llvm "LLVM_SIZE" "llvm-size")))
       (if (not (and cc nm od ro sz))
         (skip "Whisper + tokenizer audits: need clang, llvm-nm, llvm-objdump, llvm-readobj and llvm-size")
         (let* ((src (read-file "ext/ml_mobile/ampk_whisper_s.als"))
@@ -699,8 +711,7 @@
                (b (fx+ (archive cc nm (cat root "/shipped") bridge) (darwin-x64-archive ar nm dir)))
                (c (fx+ (fx+ (canaries cc od sz dir) (audit-wasm-opcode-canary cc od dir))
                        (macho-vis-canary cc nm dir)))
-               (traps (fx+ (if oc (shipped-trap-canaries oc od dir (planted-traps))
-                             (skip "shipped Whisper trap canaries: llvm-objcopy not found"))
+               (traps (fx+ (shipped-trap-canaries od dir (planted-traps))
                            (wasm-trap-canary od dir)))
                (minos (ios-minos ro dir '(("aarch64-apple-ios" . "ios") ("aarch64-apple-ios-sim" . "iossimulator")))))
           (wrappers cc nil (cat dir "/host"))
