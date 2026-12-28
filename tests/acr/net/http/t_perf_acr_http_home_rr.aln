@@ -49,7 +49,8 @@
 (def- int-member-p ((x i64) (xs (list i64))) -> bool
   (and (not (null xs)) (or (fx= x (car xs)) (int-member-p x (cdr xs)))))
 
-;; Inodes of the established TCP sockets bound locally to port, from the lines of /proc/net/tcp.
+;; Inodes of the established TCP sockets bound locally to port, from the lines of /proc/net/tcp. Each counts once: the
+;; kernel makes the table while it is read, and repeats rows when sockets come and go anywhere on the machine.
 (def- server-inodes ((lines (list str)) (port i64) (acc (list i64))) -> (list i64)
   (if (null lines)
     acc
@@ -57,7 +58,8 @@
            (local (if (fx>= (len f) 10) (nth 1 f) ""))
            (colon (string-find local ":" 0)))
       (server-inodes (cdr lines) port
-        (if (and (fx> colon 0) (equal (nth 3 f) "01") (fx= (hex-loop local (fx+ colon 1) (len local) 0) port))
+        (if (and (fx> colon 0) (equal (nth 3 f) "01") (fx= (hex-loop local (fx+ colon 1) (len local) 0) port)
+                 (not (int-member-p (int (nth 9 f)) acc)))
           (cons (int (nth 9 f)) acc)
           acc)))))
 

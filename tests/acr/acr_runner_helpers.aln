@@ -8,7 +8,7 @@
   (import sh :as sh)
   (export mk-tally record-pass record-fail record-skip record-subskip record-subskips shard-own-p shard-next
           parse-shard-spec shard-filter resolve-tool short-diag head-diag timed-exec script-args hook-negative-cases
-          hook-negative-one fixture-lib-dirs Tally)
+          hook-negative-one fixture-lib-dirs add-counts Tally)
 
   ;; #(pass fail skip sub-skip seq shard-i shard-n index); index is the (map str bool) reg/preflight returns.
   (type Tally (tuple i64 i64 i64 i64 i64 i64 i64 (map str bool)))
@@ -141,6 +141,13 @@
   ;; Return the disjoint shard slice `si/sn` of fixture list `xs` (full list when `sn == 1`).
   (def shard-filter ((xs (list str)) (si i64) (sn i64)) -> (list str)
     (if (fx<= sn 1) xs (shard-filter-loop xs 0 si sn nil)))
+
+  ;; tly with the four counts of a child added to its own.
+  (def add-counts ((tly Tally) (c (list i64))) -> Tally
+    (let* ((t0 (put tly 0 (fx+ (at tly 0) (nth 0 c))))
+           (t1 (put t0 1 (fx+ (at t0 1) (nth 1 c))))
+           (t2 (put t1 2 (fx+ (at t1 2) (nth 2 c)))))
+      (put t2 3 (fx+ (at t2 3) (nth 3 c)))))
 
   ;; An explicit non-empty tool path wins; otherwise build/<name> when it is an executable file, else nil.
   (def resolve-tool ((explicit (? str)) (name str)) -> (? str) !fs-ro

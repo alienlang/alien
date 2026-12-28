@@ -15,7 +15,7 @@
   (import str :as s)
   (export x64-core-fixtures x64-parity-fixtures x64-neg-fixtures x64-lib-fixtures x64-strict-fixtures
           x64-direct-fixtures a64-only-fixtures fixture-dirs support-files layout-problems any-aln-p entry-why
-          parent-dir win64-fixtures FixtureIndex preflight fixture-src-in)
+          parent-dir win64-fixtures FixtureIndex preflight stem-index fixture-src-in)
 
   (type StrList (list str))
 
@@ -64,6 +64,7 @@
           "acr_raft_checks"
           "acr_runner_helpers"
           "acr_test_helpers"
+          "acr_unit_pool"
           "run-acr-a64-tests"
           "run-acr-darwin-tests"
           "run-acr-tests"
@@ -528,6 +529,11 @@
   (def- top-problems () -> StrList (!fs-ro !try)
     (let ((a (root-problem "tests")) (b (root-problem "tests/acr")))
       (cond ((not (equal a "")) (list a)) ((not (equal b "")) (list b)) (t nil))))
+
+  ;; The index that preflight returns when all is well, without a look at the folders: for a child process of a runner that
+  ;; has just checked them.
+  (def stem-index () -> FixtureIndex
+    (mark-all (registered-stems) "" "" (make-map)))
 
   ;; Validate both lists and the two top folders, then every fixture folder, every entry in it and every registered
   ;; fixture once, before a runner does any work. Returns #(problems index stems): problems is nil when all is well (else

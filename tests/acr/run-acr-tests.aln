@@ -11,7 +11,8 @@
 (import acr_fixture_registry :as reg)
 (import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskip record-subskips
                                   parse-shard-spec shard-filter resolve-tool short-diag timed-exec script-args
-                                  hook-negative-cases hook-negative-one fixture-lib-dirs))
+                                  hook-negative-cases hook-negative-one fixture-lib-dirs add-counts))
+(import acr_unit_pool :as up)
 
 (type StrList (list str))
 (type Tally (tuple i64 i64 i64 i64 i64 i64 i64 (map str bool)))
@@ -64,53 +65,50 @@
           (record-pass tly label)
           (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))))
 
-;; Stage 1: Verify the CLI, runtime/verifier self-tests, the module-importing jump-table regression and the x86-64
-;; Android object build of the jump-table restore fixture.
-(def- run-stage-selftests ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str) (verbose bool))
-  -> Tally (!io !fs-ro !exec)
-  (let* ((tly1 (cond
-                 ((or (null alien-cli) (not (sh/exec-p alien-cli)))
-                  (record-skip tly "alien --acr CLI: build/alien not found"))
-                 (t
-                  (let* ((hr (sh/exec-timeout 60 nil (list alien-cli "--help") ""))
-                         (t-h (if (and (fx= (at hr 0) 0) (s/contains (at hr 1) "--acr"))
-                                (record-pass tly (cat "alien CLI --help documents --acr (" alien-cli ")"))
-                                (record-fail tly (cat "alien CLI --help (" alien-cli ")")
-                                  (cat "rc=" (str (at hr 0)) " " (short-diag (at hr 1) (at hr 2))))))
-                         (cli-elf (sh/path-join work-dir "t01_via_cli"))
-                         (er (sh/exec-timeout 90 nil
-                               (list alien-cli "--acr" "--compiler" acr-comp
-                                     "--file" (fixture-src tly "t01_basic_ping_pong")
-                                     "--bin" cli-elf)
-                               ""))
-                         (rr (if (and (fx= (at er 0) 0) (sh/exec-p cli-elf))
-                               (sh/exec-timeout 90 nil
-                                 (list alien-cli "--acr" "--compiler" acr-comp
-                                       "--acr-workers" "2"
-                                       "--file" (fixture-src tly "t01_basic_ping_pong"))
-                                 "")
-                               (vec 1 "" "build failed"))))
-                    (if (and (fx= (at er 0) 0)
-                             (sh/exec-p cli-elf)
-                             (fx= (at rr 0) 0)
-                             (s/contains (at rr 1) "PASS t01_basic_ping_pong"))
-                      (record-pass t-h "alien --acr end-to-end (--bin + direct run with --acr-workers 2)")
-                      (record-fail t-h "alien --acr end-to-end (--bin + direct run)"
-                        (cat "build-rc=" (str (at er 0)) " run-rc=" (str (at rr 0)) " "
-                             (short-diag (at rr 1) (at rr 2)))))))))
-         (t0 (sys-time-ns))
+;; Stage 1: Verify the alien --acr CLI: its help text, a build to a file and a direct run with --acr-workers.
+(def- run-stage-cli ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
+    (record-skip tly "alien --acr CLI: build/alien not found")
+    (let* ((hr (sh/exec-timeout 60 nil (list alien-cli "--help") ""))
+           (t-h (if (and (fx= (at hr 0) 0) (s/contains (at hr 1) "--acr"))
+                  (record-pass tly (cat "alien CLI --help documents --acr (" alien-cli ")"))
+                  (record-fail tly (cat "alien CLI --help (" alien-cli ")")
+                    (cat "rc=" (str (at hr 0)) " " (short-diag (at hr 1) (at hr 2))))))
+           (cli-elf (sh/path-join work-dir "t01_via_cli"))
+           (er (sh/exec-timeout 90 nil
+                 (list alien-cli "--acr" "--compiler" acr-comp
+                       "--file" (fixture-src tly "t01_basic_ping_pong")
+                       "--bin" cli-elf)
+                 ""))
+           (rr (if (and (fx= (at er 0) 0) (sh/exec-p cli-elf))
+                 (sh/exec-timeout 90 nil
+                   (list alien-cli "--acr" "--compiler" acr-comp
+                         "--acr-workers" "2"
+                         "--file" (fixture-src tly "t01_basic_ping_pong"))
+                   "")
+                 (vec 1 "" "build failed"))))
+      (if (and (fx= (at er 0) 0)
+               (sh/exec-p cli-elf)
+               (fx= (at rr 0) 0)
+               (s/contains (at rr 1) "PASS t01_basic_ping_pong"))
+        (record-pass t-h "alien --acr end-to-end (--bin + direct run with --acr-workers 2)")
+        (record-fail t-h "alien --acr end-to-end (--bin + direct run)"
+          (cat "build-rc=" (str (at er 0)) " run-rc=" (str (at rr 0)) " "
+               (short-diag (at rr 1) (at rr 2))))))))
+
+;; Stage 1b: Run the runtime and verifier self-tests that the compiler carries (xa-acr-selftest-all).
+(def- run-stage-selftests ((tly Tally) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
          (st-comp (tk/resolve-selftest-compiler))
          (sr (sh/exec-timeout 90 nil (list st-comp "--call" "xa-acr-selftest-all") ""))
          (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
-         (tly2 (if (fx= (at sr 0) 0)
-                 (progn
-                   (if verbose (print (cat "       selftest stdout: " (s/rstrip-nl (at sr 1)))) nil)
-                   (record-pass tly1 (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
-                 (record-fail tly1 "ACR selftest (xa-acr-selftest-all)"
-                   (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
-    (run-jtbl-android-obj (run-one-lib-fixture-matrix tly2 acr-comp alien-cli work-dir "t_w11a_cfg_http_tls" verbose t)
-      acr-comp alien-cli work-dir)))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (if (fx= (at sr 0) 0)
+      (progn
+        (if verbose (print (cat "       selftest stdout: " (s/rstrip-nl (at sr 1)))) nil)
+        (record-pass tly (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
+      (record-fail tly "ACR selftest (xa-acr-selftest-all)"
+        (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
 
 ;; Run scheduler-model-test.aln under alien-run for one optimization tier (O1 or O2).
 (def- run-one-model-tier ((tly Tally) (alien-run str) (stock-comp str) (stock-cli str) (o2-p bool)) -> Tally (!io !fs-ro !exec)
@@ -539,23 +537,6 @@
               (list "-O1" nil env-rt "t46_acr_rt_qos [O1 strict env]" "t46_rt_qos_env_o1")
               (list "-O2" nil env-rt "t46_acr_rt_qos [O2 strict env]" "t46_rt_qos_env_o2"))))))
 
-;; Run a list of module-importing ACR fixtures (t12, t13, ...) across O1/O2 and W=1/W=4, compiling each with
-;; --strict-types when strict-p.
-(def- run-stage-lib-loop ((tly Tally) (acr-comp str) (alien-cli (? str))
-                          (work-dir str) (names StrList) (verbose bool) (strict-p bool)) -> Tally (!io !fs-ro !exec)
-  (if (null names)
-    tly
-    (run-stage-lib-loop
-      (run-one-lib-fixture-matrix tly acr-comp alien-cli work-dir (car names) verbose strict-p)
-      acr-comp alien-cli work-dir (cdr names) verbose strict-p)))
-
-;; Stage 3: Compile and run fixtures t01..t11 across O1/O2 and ALIEN_ACR_WORKERS=1/4.
-(def- run-stage-core-loop ((tly Tally) (acr-comp str) (work-dir str) (names StrList) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
-  (if (null names)
-    (cons tly outputs)
-    (let ((st (run-one-fixture-matrix tly acr-comp work-dir (car names) verbose outputs)))
-      (run-stage-core-loop (car st) acr-comp work-dir (cdr names) verbose (cdr st)))))
-
 ;; Stage 4: Fairness ablation proof on t02 comparing preemptive vs --coop under ALIEN_ACR_WORKERS=1.
 (def- run-stage-fairness-ablation ((tly Tally) (acr-comp str) (work-dir str)) -> Tally (!io !fs-ro !exec)
   (let* ((src (fixture-src tly "t02_cpu_hog_fairness"))
@@ -603,26 +584,22 @@
                 " acr=" (format-sexp (get outputs k)))))
         (t (check-parity-cells tly name stock-out outputs (cdr keys)))))))
 
-;; Stage 5: Compile t01, t03, t04, t05, t06 with stock air-m4b and assert exact stdout/exit parity.
-(def- run-stage-parity-loop ((tly Tally) (stock-comp str) (work-dir str) (names StrList) (outputs (map str str))) -> Tally (!io !fs-ro !exec)
-  (if (null names)
-    tly
-    (let* ((name (car names))
-           (src (fixture-src tly name))
-           (bin-s (sh/path-join work-dir (cat name "_stock_m4b")))
-           (is-t03 (equal name "t03_forced_budget1_stress"))
-           (cs (tk/compile-aln stock-comp "x86-64" nil src bin-s))
-           (tly2 (if (not (fx= (at cs 0) 0))
-                   (record-fail tly (cat "stock air-m4b compile: " name)
-                     (cat "rc=" (str (at cs 0)) " " (short-diag (at cs 1) (at cs 2))))
-                   (let ((rs (run-fixture-bin bin-s (if is-t03 (list "--gc-size" "65536") nil) nil 60)))
-                     (if (not (fx= (at rs 0) 0))
-                       (record-fail tly (cat "stock air-m4b run: " name)
-                         (cat "rc=" (str (at rs 0)) " " (short-diag (at rs 1) (at rs 2))))
-                       (check-parity-cells tly name (at rs 1) outputs
-                         (list (cat name ":O1:1") (cat name ":O1:4")
-                               (cat name ":O2:1") (cat name ":O2:4"))))))))
-      (run-stage-parity-loop tly2 stock-comp work-dir (cdr names) outputs))))
+;; Stage 5: Compile parity fixture name with stock air-m4b and assert exact stdout/exit parity with its ACR outputs.
+(def- run-stage-parity ((tly Tally) (stock-comp str) (work-dir str) (name str) (outputs (map str str))) -> Tally (!io !fs-ro !exec)
+  (let* ((src (fixture-src tly name))
+         (bin-s (sh/path-join work-dir (cat name "_stock_m4b")))
+         (is-t03 (equal name "t03_forced_budget1_stress"))
+         (cs (tk/compile-aln stock-comp "x86-64" nil src bin-s)))
+    (if (not (fx= (at cs 0) 0))
+      (record-fail tly (cat "stock air-m4b compile: " name)
+        (cat "rc=" (str (at cs 0)) " " (short-diag (at cs 1) (at cs 2))))
+      (let ((rs (run-fixture-bin bin-s (if is-t03 (list "--gc-size" "65536") nil) nil 60)))
+        (if (not (fx= (at rs 0) 0))
+          (record-fail tly (cat "stock air-m4b run: " name)
+            (cat "rc=" (str (at rs 0)) " " (short-diag (at rs 1) (at rs 2))))
+          (check-parity-cells tly name (at rs 1) outputs
+            (list (cat name ":O1:1") (cat name ":O1:4")
+                  (cat name ":O2:1") (cat name ":O2:4"))))))))
 
 ;; Stage 6: Verify negative fixtures t08_reject_* fail closed at compile time and emit no output ELF.
 (def- run-stage-negatives ((tly Tally) (acr-comp str) (work-dir str) (names StrList)) -> Tally (!io !fs !exec)
@@ -843,94 +820,338 @@
                (record-pass tly label)
                (record-fail tly label (cat (format-sexp retained) " " (at result 2)))))))))))
 
-;; Execute all ACR test stages inside work-dir and return 0 iff zero failures occurred.
-(def- run-suite ((opts (map str any)) (work-dir str) (idx reg/FixtureIndex)) -> i64 (!io !fs !exec !try)
-  (let* ((stock-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
-         (stock-cli (resolve-tool (or (get opts "acr-cli") (get opts "stock-cli")) "alien"))
-         (alien-run (resolve-tool (get opts "alien-run") "alien-run"))
-         (verbose (get opts "verbose"))
-         (scale-n (if (get opts "scale-100k") 100000 (get opts "scale-n"))))
-    (if (or (null stock-comp) (not (sh/exec-p stock-comp)))
-      (progn
-        (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler / --acr-compiler)")
-        1)
-      (let* ((acr-comp stock-comp)
-             (core-fixtures (reg/x64-core-fixtures))
-             (parity-fixtures (reg/x64-parity-fixtures))
-             (neg-fixtures (reg/x64-neg-fixtures))
-             (lib-fixtures (reg/x64-lib-fixtures))
-             ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
-             (strict-fixtures (reg/x64-strict-fixtures))
-             (strict-p (get opts "strict"))
-             (sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
-             (si (car sh-pair))
-             (sn (cdr sh-pair))
-             (run-core-p (fx= si (fxmod 0 sn)))
-             (run-meta-p (fx= si (fxmod 1 sn)))
-             (run-qos-p (fx= si (fxmod 2 sn)))
-             (lib-slice (shard-filter lib-fixtures si sn))
-             (strict-slice (shard-filter strict-fixtures si sn))
-             (_sh-msg (if (fx> sn 1)
-                        (print (cat "=== ACR x86-64 shard " (str si) "/" (str sn)
-                                    " (core=" (if run-core-p "yes" "no")
-                                    " meta=" (if run-meta-p "yes" "no")
-                                    " qos=" (if run-qos-p "yes" "no")
-                                    " lib=" (str (len lib-slice)) "/" (str (len lib-fixtures))
-                                    " strict=" (str (len strict-slice)) "/" (str (len strict-fixtures)) ") ==="))
-                        nil))
-             (t0 (mk-tally 0 1 idx))
-             (t1 (if run-meta-p (run-stage-selftests t0 acr-comp stock-cli work-dir verbose) t0))
-             (t2 (if run-meta-p (run-stage-model t1 alien-run stock-comp stock-cli (get opts "skip-model")) t1))
-             (st3 (if run-core-p
-                    (run-stage-core-loop t2 acr-comp work-dir core-fixtures verbose (make-map))
-                    (cons t2 (make-map))))
-             (t3a (car st3))
-             (outputs (cdr st3))
-             (t3b (run-stage-lib-loop t3a acr-comp stock-cli work-dir lib-slice verbose nil))
-             (t3c (run-stage-lib-loop t3b acr-comp stock-cli work-dir strict-slice verbose t))
-             (t3 (if run-qos-p (run-stage-rt-qos t3c acr-comp stock-cli work-dir verbose) t3c))
-             (t4 (if run-core-p (run-stage-fairness-ablation t3 acr-comp work-dir) t3))
-             (t5 (cond
-                   ((not run-core-p) t4)
-                   ((get opts "skip-parity")
-                    (record-skip t4 "stock air-m4b parity: skipped via --skip-parity"))
-                   ((null stock-comp)
-                    (record-skip t4 "stock air-m4b parity: build/alien-compiler not found"))
-                   (t (run-stage-parity-loop t4 stock-comp work-dir parity-fixtures outputs))))
-             (t6a (if run-meta-p (run-stage-negatives t5 acr-comp work-dir neg-fixtures) t5))
-             (t6h (if run-meta-p (run-stage-hook-negatives t6a acr-comp work-dir (hook-negative-cases)) t6a))
-             (t6b (if run-meta-p (run-stage-cli-fail-closed t6h acr-comp stock-cli work-dir) t6h))
-             (t6d (if run-meta-p (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli) t6b))
-             (t6s (if run-meta-p (run-stage-tree-shake t6d alien-run acr-comp stock-cli) t6d))
-             (t6w (if run-meta-p (run-stage-node-wire t6s acr-comp stock-comp stock-cli work-dir) t6s))
-             (t6v (if run-meta-p (run-preempt-verify-case t6w alien-run stock-cli acr-comp) t6w))
-             (t6r (if run-meta-p (run-module-copy-case t6v "t95_acr_raft_sim" alien-run stock-cli acr-comp) t6v))
-             (t6p (if run-meta-p (run-module-copy-case t6r "t106_acr_pool_coord" alien-run stock-cli acr-comp) t6r))
-             (t6 (if run-meta-p (test-bench-cleanup t6p alien-run stock-comp stock-cli) t6p))
-             (t7 (if run-core-p (run-stage-scale t6 work-dir scale-n (get opts "skip-scale")) t6)))
-        (finish-suite t7 strict-p (get opts "strict-stages"))))))
+;; Each pair of xs whose two values differ, as text.
+(def- unequal ((xs (list (pair any any)))) -> str
+  (cond
+    ((null xs) "")
+    ((equal (car (car xs)) (cdr (car xs))) (unequal (cdr xs)))
+    (t (cat " " (format-sexp (car (car xs))) " is not " (format-sexp (cdr (car xs))) ";" (unequal (cdr xs))))))
 
-;; Run the suite in the --work-dir or an auto-created scratch directory, removing an auto-created one (unless
-;; --keep-tmp) even when the suite raises, so no failure leaks a scratch directory.
-(def- run-in-work-dir ((opts (map str any)) (idx reg/FixtureIndex)) -> i64 (!io !fs !exec !try)
-  (let* ((user-wd (get opts "work-dir"))
-         (auto-wd (not (and (stringp user-wd) (fx> (len user-wd) 0))))
-         (work-dir (if auto-wd (sh/mktemp-dir "acr-tests") user-wd)))
+;; Check what this runner makes of a child that crashes, hangs or leaves counts that are not its own, of wrong unit names, and
+;; of a CPU quota.
+(def- test-unit-pool ((tly Tally)) -> Tally !io
+  (let* ((u "lib/t16_acr_http") (good (list 3 0 1 2)) (known (up/name-set (list u "qos/t46_acr_rt_qos") (make-map)))
+         (bad (unequal
+                (list (cons (up/read-counts u (up/counts-text u good)) good)
+                      (cons (up/read-counts u (up/counts-text "lib/t27_acr_uds" good)) nil)
+                      (cons (up/read-counts u (cat (up/counts-text u good) "9 0 0 0\n")) nil)
+                      (cons (up/read-counts u (cat u "\n3 0 1\n")) nil)
+                      (cons (up/read-counts u (cat u "\n3 -1 1 2\n")) nil)
+                      (cons (up/read-counts u "") nil)
+                      (cons (up/child-problem 0 good) "")
+                      (cons (up/child-problem 1 (list 3 1 0 0)) "")
+                      (cons (up/child-problem 139 good) "crashed")
+                      (cons (up/child-problem 139 (list 3 1 0 0)) "crashed")
+                      (cons (up/child-problem 124 good) "ran out of time or was killed")
+                      (cons (up/child-problem 137 (list 3 1 0 0)) "ran out of time or was killed")
+                      (cons (up/child-problem 2 good) "did not come to its end")
+                      (cons (up/child-problem 3 good) "stopped with an error")
+                      (cons (up/child-problem 0 nil) "left no valid counts")
+                      (cons (up/child-problem 0 (list 0 0 0 2)) "checked nothing")
+                      (cons (up/child-problem 0 (list 3 1 0 0)) "has an exit status that contradicts its counts")
+                      (cons (up/child-problem 1 good) "has an exit status that contradicts its counts")
+                      (cons (up/name-problem (list u) known (make-map)) "")
+                      (cons (up/name-problem (list u "qos/anything") known (make-map)) "unknown unit: qos/anything")
+                      (cons (up/name-problem (list u u) known (make-map)) (cat "unit named twice: " u))
+                      (cons (up/quota-cpus "250000" "100000") 2)
+                      (cons (up/quota-cpus "50000" "100000") 1)
+                      (cons (up/quota-cpus "0" "100000") 1)
+                      (cons (up/quota-cpus "50000" "0") 0)
+                      (cons (up/quota-cpus "max" "100000") 0)
+                      (cons (up/quota-cpus "-1" "100000") 0)
+                      (cons (up/cgroup-path (list "3:cpu,cpuacct:/a/b" "0::/c") "cpu") "/a/b")
+                      (cons (up/cgroup-path (list "3:cpu,cpuacct:/a/b" "0::/c") "") "/c")))))
+    (if (equal bad "") (record-pass tly "unit children: crashes, time limits, forged counts, unit names and CPU quotas")
+      (record-fail tly "unit children: crashes, time limits, forged counts, unit names and CPU quotas" bad))))
+
+;; How many of the processes pids, names in the folder /proc, carry the marks mark.
+(def- marked-processes ((pids StrList) (mark str)) -> i64 (!fs-ro !try)
+  (if (null pids) 0
+    (let ((env (sh/read-file-or (cat "/proc/" (car pids) "/environ") "")))
+      (fx+ (if (fx< (string-find env (cat "ALIEN_TEST_RUN=" mark) 0) 0) 0 1) (marked-processes (cdr pids) mark)))))
+
+;; Run a child that comes to a normal end but leaves a process behind, one that ignores SIGTERM and soon writes other counts.
+;; That process must be gone before the pool reports the child, and the counts must stay those of the child.
+(def- test-unit-leftover ((tly Tally) (work-dir str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (let* ((files (sh/path-join work-dir "left"))
+         (counts-file (cat files ".counts"))
+         (mark (cat (sh/getenv-or "ALIEN_TEST_RUN" "") "left/"))
+         (child (vec "a/b" files
+                  (list "/bin/sh" "-c"
+                    "printf 'a/b\\n3 0 1 2\\n' >\"$1\"; (trap '' TERM; sleep 0.5; printf 'a/b\\n9 0 0 0\\n' >\"$1\"; sleep 60) & exit 0" "sh" counts-file)))
+         (got (up/run-pool 1 (list child) mark 60
+                (lambda (acc c rc ms note) (list rc (marked-processes (sys-readdir "/proc") mark) (up/read-counts "a/b" (sh/read-file-or counts-file "")))) nil))
+         (_ (sh/exec-cmd (list "sleep" "1") ""))
+         (bad (unequal (list (cons got (list 0 0 (list 3 0 1 2)))
+                             (cons (up/read-counts "a/b" (sh/read-file-or counts-file "")) (list 3 0 1 2)))))
+         (label "unit children: a process that a unit leaves behind ends before its counts are read"))
+    (if (equal bad "") (record-pass tly label) (record-fail tly label bad))))
+
+;; Exit status of this program, started with env and args for one short unit.
+(def- status-with ((env (list (pair str str))) (args StrList)) -> i64 (!io !fs-ro !exec)
+  (at (sh/exec-timeout 120 env (cons (car (sys-argv)) (append args (list "--unit" "step/cli"))) "") 0))
+
+;; Start this program with a newline in TMPDIR, whose first line names a folder, and with a number of units that is too large.
+;; It must refuse both, and the folder must stay.
+(def- test-unit-refusals ((tly Tally) (work-dir str)) -> Tally (!io !fs !fs-ro !exec !try)
+  (let* ((victim (sh/path-join work-dir "victim"))
+         (_1 (sh/mkdir-p (cat victim "\nx")))
+         (_2 (sh/mkdir-p victim))
+         (_3 (write-file (sh/path-join victim "data") "kept"))
+         (bad (unequal (list (cons (str (status-with (list (cons "TMPDIR" (cat victim "\nx"))) nil)) "2")
+                             (cons (sh/read-file-or (sh/path-join victim "data") "") "kept")
+                             (cons (str (len (sys-readdir (cat victim "\nx")))) "0")
+                             (cons (str (status-with nil (list "--jobs" "99999999999999999999"))) "2"))))
+         (label "unit children: a newline in TMPDIR and a too large --jobs are refused"))
+    (if (equal bad "") (record-pass tly label) (record-fail tly label bad))))
+
+;; Start this program with two units and its temporary files in a folder of its own, send it SIGTERM while the programs of both
+;; run, and check that after some 10 s none of its processes is left, and no scratch folder. Alone, the first program would
+;; run for 25 s.
+(def- test-unit-stop ((tly Tally) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 240 nil
+              (list "/bin/sh" "-c"
+                (cat "t=$1; shift; mkdir -p \"$t\" || exit 1; TMPDIR=$t \"$@\" >\"$t.log\" 2>&1 & p=$!\n"
+                     "runs() { ls -l /proc/[0-9]*/exe 2>/dev/null | grep -q \"$t/acr-tests.*/$1\"; }\n"
+                     "left() { grep -lszF \"TMPDIR=$t\" /proc/[0-9]*/environ | wc -l; }\n"
+                     "n=0; until runs t_quic_fc_waiting_read && runs t31_acr_slab_sim; do\n"
+                     "  n=$((n+1)); [ $n -lt 1200 ] || { echo 'the units did not start'; kill $p; exit 1; }; sleep 0.1; done\n"
+                     "kill -s TERM $p; wait $p; rc=$?; n=0; while [ \"$(left)\" -gt 0 ] || ls -d \"$t\"/acr-tests.* >/dev/null; do\n"
+                     "  n=$((n+1)); [ $n -lt 100 ] || { echo \"left after SIGTERM: $(left) processes, files: $(ls \"$t\")\"; exit 1; }; sleep 0.1; done 2>/dev/null\n"
+                     "[ $rc -eq 143 ] || { echo \"exit status $rc\"; exit 1; }\n")
+                "sh" (sh/path-join work-dir "stop") (car (sys-argv)) "--jobs" "2" "--unit" "strict/t_quic_fc_waiting_read"
+                "--unit" "lib/t31_acr_slab_sim")
+              ""))
+         (label "unit children: SIGTERM leaves no process and no scratch folder"))
+    (if (fx= (at r 0) 0) (record-pass tly label)
+      (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))
+
+;;; ---- Units: the independent pieces of the suite, "<stage>/<fixture or step>", each run by a child process ----
+
+;; What every unit needs: #(compiler alien-cli alien-run work-dir opts parity-fixtures).
+(type Suite (tuple str (? str) (? str) str (map str any) StrList))
+
+;; Run core fixture name in the matrix and then every check that reads its binaries or its output: the fairness ablation
+;; of t02, stock parity and the scale run of t07.
+(def- run-core-unit ((tly Tally) (su Suite) (name str)) -> Tally (!io !fs-ro !exec)
+  (let* ((comp (at su 0))
+         (work-dir (at su 3))
+         (opts (at su 4))
+         (st (run-one-fixture-matrix tly comp work-dir name (get opts "verbose") (make-map)))
+         (t1 (if (equal name "t02_cpu_hog_fairness") (run-stage-fairness-ablation (car st) comp work-dir) (car st)))
+         (t2 (cond
+               ((null (member name (at su 5))) t1)
+               ((get opts "skip-parity")
+                (if (equal name (car (at su 5))) (record-skip t1 "stock air-m4b parity: skipped via --skip-parity") t1))
+               (t (run-stage-parity t1 comp work-dir name (cdr st))))))
+    (if (equal name "t07_multicore_mn_scale")
+      (run-stage-scale t2 work-dir (if (get opts "scale-100k") 100000 (get opts "scale-n")) (get opts "skip-scale"))
+      t2)))
+
+;; The checks outside the fixture matrix, in schedule order; run-step runs each by its name.
+(def- step-names () -> StrList
+  (list "cli" "selftests" "cfg-http-tls" "jtbl-android" "model" "hook-negatives" "cli-fail-closed" "dwarf-caps"
+        "tree-shake" "node-wire" "preempt-verify" "raft-sim" "pool-coord" "bench-cleanup" "unit-pool"))
+
+;; Run one check of step-names. Any other name is a failure, so that a misspelled unit cannot pass without a check.
+(def- run-step ((tly Tally) (su Suite) (step str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (let* ((comp (at su 0))
+         (cli (at su 1))
+         (runner (at su 2))
+         (work-dir (at su 3))
+         (opts (at su 4))
+         (verbose (get opts "verbose")))
     (cond
-      ((null work-dir)
-       (print-err "ERROR: could not create temporary scratch directory")
+      ((equal step "cli") (run-stage-cli tly comp cli work-dir))
+      ((equal step "selftests") (run-stage-selftests tly verbose))
+      ((equal step "cfg-http-tls") (run-one-lib-fixture-matrix tly comp cli work-dir "t_w11a_cfg_http_tls" verbose t))
+      ((equal step "jtbl-android") (run-jtbl-android-obj tly comp cli work-dir))
+      ((equal step "model") (run-stage-model tly runner comp cli (get opts "skip-model")))
+      ((equal step "hook-negatives") (run-stage-hook-negatives tly comp work-dir (hook-negative-cases)))
+      ((equal step "cli-fail-closed") (run-stage-cli-fail-closed tly comp cli work-dir))
+      ((equal step "dwarf-caps") (run-stage-dwarf-caps tly runner comp cli))
+      ((equal step "tree-shake") (run-stage-tree-shake tly runner comp cli))
+      ((equal step "node-wire") (run-stage-node-wire tly comp comp cli work-dir))
+      ((equal step "preempt-verify") (run-preempt-verify-case tly runner cli comp))
+      ((equal step "raft-sim") (run-module-copy-case tly "t95_acr_raft_sim" runner cli comp))
+      ((equal step "pool-coord") (run-module-copy-case tly "t106_acr_pool_coord" runner cli comp))
+      ((equal step "bench-cleanup") (test-bench-cleanup tly runner comp cli))
+      ((equal step "unit-pool")
+       (test-unit-stop (test-unit-refusals (test-unit-leftover (test-unit-pool tly) work-dir) work-dir) work-dir))
+      (t (record-fail tly (cat "unknown step: " step) "")))))
+
+;; Run one unit in this process.
+(def- run-unit ((tly Tally) (su Suite) (unit str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cut (string-find unit "/" 0))
+         (stage (if (fx< cut 0) "" (sub unit 0 cut)))
+         (name (sub unit (fx+ cut 1) (len unit)))
+         (comp (at su 0))
+         (cli (at su 1))
+         (work-dir (at su 3))
+         (verbose (get (at su 4) "verbose")))
+    (cond
+      ((equal stage "core") (run-core-unit tly su name))
+      ((equal stage "lib") (run-one-lib-fixture-matrix tly comp cli work-dir name verbose nil))
+      ((equal stage "strict") (run-one-lib-fixture-matrix tly comp cli work-dir name verbose t))
+      ((equal stage "qos") (run-stage-rt-qos tly comp cli work-dir verbose))
+      ((equal stage "negative") (run-stage-negatives tly comp work-dir (list name)))
+      ((equal stage "step") (run-step tly su name))
+      (t (record-fail tly (cat "unknown unit: " unit) "")))))
+
+;; The unit of each fixture or step of xs in stage, in front of rest.
+(def- units-of ((stage str) (xs StrList) (rest StrList)) -> StrList
+  (if (null xs) rest (cons (cat stage "/" (car xs)) (units-of stage (cdr xs) rest))))
+
+;; The units that take over a minute, longest first. They start first, so that none is left to run alone at the end. This
+;; only saves time: a unit that is not listed here still runs, and a name here that is no unit ends the run at once.
+(def- slow-units () -> StrList
+  (list "strict/t_r15_acr_h2_tls_https_sec" "strict/t38_acr_quic_h3" "strict/t_w11d_quic_gso_qpack_ku"
+        "strict/t_quic_fc_waiting_read" "lib/t78_acr_ets_failure_isolation" "strict/t_m4_tls_hardening"
+        "strict/t64_acr_quic_pq_hw_aead" "strict/t_hunt2b_tls_empty_ca" "strict/t47_acr_grpc_h2_tls"
+        "strict/t63_acr_quic_rfc9001" "lib/t31_acr_slab_sim" "qos/t46_acr_rt_qos" "strict/t45_acr_hot_reload"
+        "strict/t_hunt4c_x509_usage" "strict/t_w11e_raft_wal_membership"))
+
+;; The members of xs that are (want t) or are not (want nil) in ys, in the order of xs.
+(def- pick ((xs StrList) (ys StrList) (want bool) (acc StrList)) -> StrList
+  (if (null xs)
+    (reverse acc)
+    (pick (cdr xs) ys want (if (eq want (not (null (member (car xs) ys)))) (cons (car xs) acc) acc))))
+
+;; The units of shard si of sn: every shard has its share of the lib and strict fixtures, and one of the first three also the
+;; core fixtures, the steps with the negative fixtures, or the QoS cells. Shard 0 of 1 has every unit of the suite.
+(def- suite-units ((core StrList) (neg StrList) (lib StrList) (strict StrList) (si i64) (sn i64)) -> StrList
+  (let ((step-p (fx= si (fxmod 1 sn))))
+    (units-of "step" (if step-p (step-names) nil)
+      (units-of "negative" (if step-p neg nil)
+        (units-of "core" (if (fx= si (fxmod 0 sn)) core nil)
+          (units-of "lib" (shard-filter lib si sn)
+            (units-of "strict" (shard-filter strict si sn)
+              (units-of "qos" (if (fx= si (fxmod 2 sn)) (list "t46_acr_rt_qos") nil) nil))))))))
+
+;; Seconds a child may take for its unit: more than any unit needs on a loaded machine.
+(def- unit-limit-s () -> i64 1500)
+
+;; The options in names that this run was given, as arguments for a child.
+(def- options-again ((opts (map str any)) (names StrList)) -> StrList
+  (if (null names) nil
+    (let ((v (get opts (car names))) (rest (options-again opts (cdr names))))
+      (cond
+        ((or (null v) (equal v "")) rest)
+        ((eq v t) (cons (cat "--" (car names)) rest))
+        (t (cons (cat "--" (car names) "=" (str v)) rest))))))
+
+;; One child per unit, with its files under work-dir: this program with the options that change what a unit does. Nothing else
+;; of the command line reaches it, such as a shard or a last "--".
+(def- unit-children ((units StrList) (again StrList) (work-dir str) (i i64)) -> (list up/Child) !io
+  (if (null units) nil
+    (let ((files (sh/path-join work-dir (cat "unit" (str i)))))
+      (cons (vec (car units) files
+              (append (list (car (sys-argv)) "--unit" (car units) "--counts" (cat files ".counts") "--work-dir" files) again))
+            (unit-children (cdr units) again work-dir (fx+ i 1))))))
+
+;; Show what child c printed and add its counts to tly, as soon as it has ended. The child is one more failure when it did
+;; not end with status 0 or 1, or did not leave counts that fit.
+(def- add-child ((tly Tally) (c up/Child) (rc i64) (ms i64) (note str)) -> Tally (!io !fs !fs-ro !try)
+  (let* ((files (at c 1))
+         (counts (up/read-counts (at c 0) (sh/read-file-or (cat files ".counts") "")))
+         (why (up/child-problem rc counts))
+         (_o (up/replay (cat files ".out") 1))
+         (_e (up/replay (cat files ".err") 2))
+         (t1 (if (null counts) tly (add-counts tly counts))))
+    (if (equal why "") t1
+      (record-fail t1 (cat "unit " (at c 0))
+        (cat why " (status " (str rc) " after " (str ms) " ms)" (if (equal note "") "" (cat ": " (s/rstrip-nl note))))))))
+
+;; Run units in child processes, up to want at a time, slow units first. More than 16 at a time, the most that sh/run-parallel
+;; takes too, would only add load.
+(def- run-children ((tly Tally) (units StrList) (opts (map str any)) (work-dir str) (mark str) (want i64)) -> Tally
+  (!io !fs !fs-ro !exec !actors !try)
+  (let* ((order (append (pick (slow-units) units t nil) (pick units (slow-units) nil nil)))
+         (n (len order))
+         (most (if (fx< n 16) n 16))
+         (jobs (cond ((fx< want 1) 1) ((fx> want most) most) (t want)))
+         (again (options-again opts (list "acr-compiler" "acr-cli" "stock-compiler" "stock-cli" "alien-run" "scale-n"
+                                          "scale-100k" "skip-model" "skip-parity" "skip-scale" "verbose"))))
+    (print (cat "[INFO] Running " (str n) " units in child processes, " (str jobs) " at a time"))
+    (up/run-pool jobs (unit-children order again work-dir 0) mark (unit-limit-s) add-child tly)))
+
+;; What is wrong with the names of units: one in the suite or in slow-units that is there twice, or one in slow-units or among
+;; the chosen that is no unit. "" when nothing is.
+(def- unit-names-problem ((all StrList) (chosen StrList)) -> str
+  (let* ((known (up/name-set all (make-map)))
+         (a (up/name-problem all known (make-map)))
+         (b (if (equal a "") (up/name-problem (slow-units) known (make-map)) a)))
+    (if (equal b "") (up/name-problem chosen known (make-map)) b)))
+
+;; As a child process, run its unit in this process, leave the counts in their file and return 1 when a check failed, else 0.
+(def- run-as-child ((t0 Tally) (su Suite) (unit str) (counts-file str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tly (run-unit t0 su unit)))
+    (write-file counts-file (up/counts-text unit (list (at tly 0) (at tly 1) (at tly 2) (at tly 3))))
+    (if (fx= (at tly 1) 0) 0 1)))
+
+;; Run the chosen units, or those of the shard, inside work-dir and return 0 iff no check failed. A child process runs its
+;; one unit instead.
+(def- run-suite ((opts (map str any)) (work-dir str) (mark str) (idx reg/FixtureIndex)) -> i64
+  (!io !fs !fs-ro !exec !actors !try)
+  (let* ((comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
+         (core (reg/x64-core-fixtures))
+         (neg (reg/x64-neg-fixtures))
+         (lib (reg/x64-lib-fixtures))
+         ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
+         (strict (reg/x64-strict-fixtures))
+         (chosen (get opts "unit"))
+         (counts-file (get opts "counts"))
+         (wrong (unit-names-problem (suite-units core neg lib strict 0 1) chosen)))
+    (cond
+      ((or (null comp) (not (sh/exec-p comp)))
+       (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler / --acr-compiler)")
        1)
+      ((not (equal wrong "")) (print-err (cat "run-acr-tests.aln: " wrong)) 2)
+      (t
+       (let* (((su Suite) (vec comp (resolve-tool (or (get opts "acr-cli") (get opts "stock-cli")) "alien")
+                               (resolve-tool (get opts "alien-run") "alien-run") work-dir opts (reg/x64-parity-fixtures)))
+              (t0 (mk-tally 0 1 idx))
+              (sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
+              (si (car sh-pair))
+              (sn (cdr sh-pair)))
+         (cond
+           ((stringp counts-file) (run-as-child t0 su (car chosen) counts-file))
+           (t
+            (if (fx> sn 1)
+              (print (cat "=== ACR x86-64 shard " (str si) "/" (str sn)
+                          " (core=" (if (fx= si (fxmod 0 sn)) "yes" "no")
+                          " meta=" (if (fx= si (fxmod 1 sn)) "yes" "no")
+                          " qos=" (if (fx= si (fxmod 2 sn)) "yes" "no")
+                          " lib=" (str (len (shard-filter lib si sn))) "/" (str (len lib))
+                          " strict=" (str (len (shard-filter strict si sn))) "/" (str (len strict)) ") ==="))
+              nil)
+            ;; One unit per four CPUs unless told otherwise, because most cells run four schedulers and then mostly wait.
+            (finish-suite (run-children t0 (if (null chosen) (suite-units core neg lib strict si sn) chosen) opts work-dir mark
+                            (or (get opts "jobs") (fx/ (up/cpu-count) 4)))
+                          (get opts "strict") (get opts "strict-stages")))))))))
+
+;; Run the suite in the --work-dir or a scratch folder of its own, and remove the latter (unless --keep-tmp) even when the
+;; suite raises. The watcher of up/start-watcher does the same, and ends all children, when this process is ended by a signal.
+;; An error gives 1, but 3 in a child process, where 1 means that a check has failed.
+(def- run-in-work-dir ((opts (map str any)) (idx reg/FixtureIndex)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((child-p (stringp (get opts "counts")))
+         (user-wd (get opts "work-dir"))
+         (auto-wd (not (and (stringp user-wd) (fx> (len user-wd) 0))))
+         (w (if child-p (vec "" "")
+              (up/start-watcher (if auto-wd "acr-tests" "") (get opts "keep-tmp"))))
+         (work-dir (if auto-wd (at w 1) user-wd)))
+    (cond
       ((not (sh/mkdir-p work-dir))
        (print-err (cat "ERROR: could not create work directory: " work-dir))
        1)
       (t
-       (let ((r (xa-try (lambda () -> i64 (run-suite opts work-dir idx)))))
-         (if (and auto-wd (not (get opts "keep-tmp"))) (sh/rm-rf work-dir) nil)
+       (let ((r (xa-try (lambda () -> i64 (run-suite opts work-dir (at w 0) idx)))))
+         (if (and auto-wd (not (get opts "keep-tmp"))) (up/remove-scratch work-dir "acr-tests" (at w 0)) nil)
          (if (eq (at r 0) 'ok)
            (at r 1)
            (progn
              (print-err (cat "run-acr-tests.aln: suite aborted: " (str (at r 1))))
-             1)))))))
+             (if child-p 3 1))))))))
 
 ;; Build declarative CLI option specs for run-acr-tests.aln.
 (def- cli-specs () -> (list any)
@@ -948,12 +1169,15 @@
     (list "skip-parity" 'flag nil nil "Skip stock air-m4b stdout/exit parity checks")
     (list "skip-scale" 'flag nil nil "Skip t07 scale & resource benchmark")
     (list "shard" 'str nil nil "Run disjoint shard I/N (0 <= I < N; union of 0/N..(N-1)/N covers 100% of suite)")
+    (list "jobs" 'pos-int "-j" nil "Units (fixtures and steps) to run side by side, at most 16 (default: one per four CPUs)")
+    (list "unit" 'multi-str nil nil "Run only this unit, such as lib/t16_acr_http or qos/t46_acr_rt_qos; may be given several times")
+    (list "counts" 'str nil nil "For child processes: run the one --unit here, in --work-dir, and leave its counts in this file")
     (list "strict" 'flag nil nil "Exit non-zero if any stage or optional sub-check is [SKIP] in addition to [FAIL]")
     (list "strict-stages" 'flag nil nil "Exit non-zero if any stage/fixture is [SKIP] (allows optional host-tool sub-skips inside passing fixtures)")
     (list "verbose" 'flag "-v" nil "Print fixture stdout on pass")))
 
 ;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the ACR suite.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (cli-specs))
          (pr (cli/parse-args (script-args) specs)))
     (if (not (cli/ok-p pr))
@@ -977,6 +1201,20 @@
           ((null (parse-shard-spec (get opts "shard")))
            (print-err (cat "run-acr-tests.aln: invalid --shard (expected I/N with 0 <= I < N): "
                            (str (get opts "shard"))))
+           2)
+          ((and (stringp (get opts "shard")) (not (null (get opts "unit"))))
+           (print-err "run-acr-tests.aln: --unit and --shard both choose units; use one of them")
+           2)
+          ((and (stringp (get opts "counts")) (not (and (fx= (len (get opts "unit")) 1) (stringp (get opts "work-dir")))))
+           (print-err "run-acr-tests.aln: --counts needs one --unit and --work-dir")
+           2)
+          ((not (and (fixnump (or (get opts "jobs") 1)) (fixnump (get opts "scale-n"))))
+           (print-err "run-acr-tests.aln: the number for --jobs or --scale-n is too large")
+           2)
+          ;; The parent of a child process has just checked the fixture folders.
+          ((stringp (get opts "counts")) (run-in-work-dir opts (reg/stem-index)))
+          ((not (equal (up/env-problem) ""))
+           (print-err (cat "run-acr-tests.aln: " (up/env-problem)))
            2)
           (t
            (let ((pf (reg/preflight)))
