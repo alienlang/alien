@@ -164,10 +164,11 @@
   (def- trim-spaces ((s str)) -> str
     (let* ((n (len s)) (lo (trim-left-idx s 0 n)) (hi (trim-right-idx s lo n)))
       (if (fx>= lo hi) "" (sub s lo hi))))
+  ;; The raw length already bounds the trimmed length.
   (def comms-valid-text? ((s str) (min-len i64) (max-len i64)) -> bool
     (let ((n (len s)))
       (and (fx<= n max-len) (printable-loop s 0 n)
-           (let ((tr (trim-spaces s))) (and (fx>= (len tr) min-len) (fx<= (len tr) max-len))))))
+           (fx>= (len (trim-spaces s)) min-len))))
   (def- lower-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (lower-str-loop s (fx+ i 1) n (strbuf-push-byte! sb (lower-byte (byte s i))))))
