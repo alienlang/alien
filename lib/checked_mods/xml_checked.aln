@@ -1,0 +1,795 @@
+;;; Pure XML 1.0 (Fifth Edition) well-formedness validator with hard resource limits, and a
+;;; canonical escaping, attribute and tag encoder (`--caps none --strict-types`, ZERO imports,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;; Honest scope: this checks one complete UTF-8 document held in memory. It proves that the
+;;; bytes are well formed; it builds no tree, expands nothing and does not check namespaces.
+;;; lib/data/xml.aln builds the DOM. Both accept the same documents under equal limits, except
+;;; that this module also caps name length and data.xml also caps input bytes.
+;;; Every document type or entity declaration is refused, so there is no external entity to
+;;; fetch and no internal entity to expand. References never grow the output.
+;;; Work is O(bytes * log max-attrs) for every input: each element's attribute names are sorted
+;;; in place to find duplicates, with no hash to attack. No call allocates except xml-work-new
+;;; and xml-validate-doc.
+;;; Limits: max-depth 1..256, max-attrs 0..256, max-nodes 1..500000, max-name-len 1..65536 bytes.
+;;; An element, attribute, text run, comment, CDATA section or processing instruction is one node.
+;;; Error codes (-1..-19):
+;;;   -1 bad bounds, bad limit or undersized work vector
+;;;   -2 malformed UTF-8 or a scalar outside the XML 1.0 Char production
+;;;   -3 malformed XML declaration (needs version 1.x and UTF-8)
+;;;   -4 <!DOCTYPE or <!ENTITY declaration
+;;;   -5 malformed name, start tag or other markup
+;;;   -6 malformed attribute: missing '=' or quote, raw '<', or unterminated value
+;;;   -7 duplicate attribute name in one element
+;;;   -8 end tag that is malformed, unopened or does not match the open element
+;;;   -9 input ends inside a tag or before the open elements are closed
+;;;  -10 unknown, unterminated or out-of-range reference, including a bare '&'
+;;;  -11 unterminated comment or '--' inside a comment
+;;;  -12 unterminated CDATA section or ']]>' in character data
+;;;  -13 malformed, unterminated or reserved processing instruction
+;;;  -14 no root element, a second root element, or text or CDATA outside the root
+;;;  -15 max-depth, -16 max-attrs, -17 max-nodes or -18 max-name-len exceeded
+;;;  -19 destination too small (xml-emit-check only)
+;;; Work !i64-vec, xml-work-len slots, reusable without clearing:
+;;;   [0]=rc (bytes checked, or -1..-18), [1]=end offset, or start of the construct that failed
+;;;   (for -9, usually the end of the input),
+;;;   [2]=nodes, [3]=deepest level, [4]=elements, [5]=attributes, [6]=root name start,
+;;;   [7]=root name end (2..7 are -1 on error), then one (start, end) name span per open element
+;;;   and one (start, end) name span per attribute of the current element.
+;;; The first malformed construct is reported, but duplicate names are only looked for once a tag's
+;;; attributes have all been read. Then the first attribute to repeat an earlier name is reported.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module xml_checked
+  (export xml-char? xml-name-start-char? xml-name-char? xml-name-valid?
+          xml-work-len xml-work-new xml-work-rc
+          xml-validate-doc-into xml-validate-doc xml-doc-valid? xml-err-msg
+          xml-escaped-size xml-emit-escaped xml-attr-size xml-emit-attr-checked
+          xml-open-size xml-emit-open-checked xml-emit-open-end-checked
+          xml-close-size xml-emit-close-checked xml-emit-check)
+
+  ;; 1. Bounded Bytes, Literal Matching & the XML 1.0 Character Classes
+
+  ;; Read a byte below end; zero stands for the end because NUL is never legal in XML.
+  (def- peek ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Leave the destination untouched on an invalid index or byte.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Return the unset sentinel for a missing work slot.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Update an existing slot without extending the caller's work vector.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Fold ASCII capitals for the two case-insensitive tokens, `xml` and `UTF-8`.
+  (def- lower ((b i64)) -> i64
+    (if (and (>= b 65) (<= b 90)) (+ b 32) b))
+
+  ;; Compare the bytes at p with an ASCII literal, unrolled at expansion time.
+  (defmacro lit? (buf p end s)
+    (let ((go (lambda (self i acc)
+                (if (< i 0) acc
+                  (self self (- i 1) (cons `(= (peek ,buf (+ ,p ,i) ,end) ,(byte s i)) acc))))))
+      `(and ,@(go go (- (len s) 1) nil))))
+
+  ;; Compare the bytes at p with a lowercase ASCII literal, ignoring input case.
+  (defmacro lit-ci? (buf p end s)
+    (let ((go (lambda (self i acc)
+                (if (< i 0) acc
+                  (self self (- i 1) (cons `(= (lower (peek ,buf (+ ,p ,i) ,end)) ,(byte s i)) acc))))))
+      `(and ,@(go go (- (len s) 1) nil))))
+
+  ;; Store an ASCII literal at wp as a chain of single-byte writes.
+  (defmacro put-lit (out wp s)
+    (let ((go (lambda (self i acc)
+                (if (= i (len s)) acc
+                  (self self (+ i 1) `(put-u8 ,acc (+ ,wp ,i) ,(byte s i)))))))
+      (go go 0 out)))
+
+  ;; XML S is exactly space, tab, LF and CR.
+  (def- ws? ((b i64)) -> bool
+    (or (= b 32) (= b 10) (= b 9) (= b 13)))
+
+  ;; True iff cp is an XML 1.0 Char: no NUL, other C0 control, surrogate, U+FFFE or U+FFFF.
+  (def xml-char? ((cp i64)) -> bool
+    (or (= cp 9) (= cp 10) (= cp 13)
+        (and (>= cp 32) (<= cp 55295))
+        (and (>= cp 57344) (<= cp 65533))
+        (and (>= cp 65536) (<= cp 1114111))))
+
+  ;; True iff cp is a Fifth Edition NameStartChar.
+  (def xml-name-start-char? ((cp i64)) -> bool
+    (or (and (>= cp 97) (<= cp 122)) (and (>= cp 65) (<= cp 90)) (= cp 95) (= cp 58)
+        (and (>= cp 192) (<= cp 214)) (and (>= cp 216) (<= cp 246)) (and (>= cp 248) (<= cp 767))
+        (and (>= cp 880) (<= cp 893)) (and (>= cp 895) (<= cp 8191)) (and (>= cp 8204) (<= cp 8205))
+        (and (>= cp 8304) (<= cp 8591)) (and (>= cp 11264) (<= cp 12271))
+        (and (>= cp 12289) (<= cp 55295)) (and (>= cp 63744) (<= cp 64975))
+        (and (>= cp 65008) (<= cp 65533)) (and (>= cp 65536) (<= cp 983039))))
+
+  ;; True iff cp is a Fifth Edition NameChar.
+  (def xml-name-char? ((cp i64)) -> bool
+    (or (xml-name-start-char? cp) (and (>= cp 48) (<= cp 57)) (= cp 45) (= cp 46) (= cp 183)
+        (and (>= cp 768) (<= cp 879)) (and (>= cp 8255) (<= cp 8256))))
+
+  ;; Test one UTF-8 continuation byte against the range its lead byte allows.
+  (def- cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (let ((b (peek buf i end))) (and (>= b lo) (<= b hi))))
+
+  ;; Width (1..4) of the UTF-8 encoded XML Char at p, or 0 if it is malformed, cut off or forbidden.
+  (def- char-size ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((b (peek buf p end)))
+      (cond
+        ((< b 32) (if (or (= b 10) (= b 9) (= b 13)) 1 0))
+        ((< b 128) 1)
+        ((< b 194) 0)
+        ((< b 224) (if (cont? buf (+ p 1) end 128 191) 2 0))
+        ((< b 240)
+         (if (and (cont? buf (+ p 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                  (cont? buf (+ p 2) end 128 191)
+                  ;; EF BF BE and EF BF BF encode U+FFFE and U+FFFF.
+                  (not (and (= b 239) (= (peek buf (+ p 1) end) 191) (>= (peek buf (+ p 2) end) 190))))
+           3
+           0))
+        ((< b 245)
+         (if (and (cont? buf (+ p 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                  (cont? buf (+ p 2) end 128 191)
+                  (cont? buf (+ p 3) end 128 191))
+           4
+           0))
+        (t 0))))
+
+  ;; Decode the scalar at p after char-size has accepted its width w.
+  (def- scalar-at ((buf &u8-vec) (p i64) (end i64) (w i64)) -> i64
+    (let ((b0 (peek buf p end))
+          (b1 (- (peek buf (+ p 1) end) 128))
+          (b2 (- (peek buf (+ p 2) end) 128))
+          (b3 (- (peek buf (+ p 3) end) 128)))
+      (case w
+        (1 b0)
+        (2 (+ (* (- b0 192) 64) b1))
+        (3 (+ (* (- b0 224) 4096) (+ (* b1 64) b2)))
+        (4 (+ (* (- b0 240) 262144) (+ (* b1 4096) (+ (* b2 64) b3))))
+        (else -1))))
+
+  ;; Skip XML whitespace while input and fuel remain.
+  (def- skip-ws-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((ws? (peek buf p end)) (skip-ws-loop buf (+ p 1) end (- rem 1)))
+      (t p)))
+
+  ;; Locate the next byte that is not whitespace, or end.
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((rem (- end p))) (if (<= rem 0) p (skip-ws-loop buf p end rem))))
+
+  ;; 2. Names, References, Character Data & Delimited Sections
+
+  ;; Stop at the first scalar that is not a NameChar. Fail with -18 as soon as the name passes byte
+  ;; offset lim, before reading what follows, or with -2 on malformed UTF-8 within the limit.
+  (def- name-end-loop ((buf &u8-vec) (p i64) (end i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (> p lim) (<= rem 0)) -18)
+      ((>= p end) p)
+      (t
+       (let ((w (char-size buf p end)))
+         (cond
+           ;; A control byte ends the name; the caller reports it as malformed markup.
+           ((<= w 0) (if (< (peek buf p end) 128) p -2))
+           ((xml-name-char? (scalar-at buf p end w)) (name-end-loop buf (+ p w) end lim (- rem 1)))
+           (t p))))))
+
+  ;; End of the Name at p, or -2, -5, -9 or -18. The limit counts bytes, not characters.
+  (def- name-end ((buf &u8-vec) (p i64) (end i64) (max-name i64)) -> i64
+    (if (>= p end)
+      -9
+      (let ((w (char-size buf p end)))
+        (cond
+          ((<= w 0) -2)
+          ((not (xml-name-start-char? (scalar-at buf p end w))) -5)
+          ((< max-name 0) -18)
+          (t (name-end-loop buf (+ p w) end (+ p max-name) max-name))))))
+
+  ;; True iff buf[pos..end) is exactly one XML Name.
+  (def xml-name-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (>= pos 0) (< pos end) (<= end (u8-vec-len buf))
+         (= (name-end buf pos end (- end pos)) end)))
+
+  ;; Value of a digit in base 10 or 16, or -1.
+  (def- digit-val ((b i64) (base i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (= base 16) (>= (lower b) 97) (<= (lower b) 102)) (- (lower b) 87))
+      (t -1)))
+
+  ;; Accumulate a character reference. Leading zeros are legal, so bound the value, not the digits.
+  (def- char-ref-loop ((buf &u8-vec) (p i64) (end i64) (base i64) (start i64) (cp i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (> cp 1114111))
+      -10
+      (let* ((b (peek buf p end)) (d (digit-val b base)))
+        (cond
+          ((>= d 0) (char-ref-loop buf (+ p 1) end base start (+ (* cp base) d) (- rem 1)))
+          ((and (= b 59) (> p start) (xml-char? cp)) (+ p 1))
+          (t -10)))))
+
+  ;; Validate a character reference whose digits start at p.
+  (def- char-ref-end ((buf &u8-vec) (p i64) (end i64) (base i64)) -> i64
+    (let ((rem (- end p))) (if (<= rem 0) -10 (char-ref-loop buf p end base p 0 rem))))
+
+  ;; Offset after the reference whose '&' precedes p, or -10. Only the five predefined names exist.
+  (def- ref-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (case (peek buf p end)
+      (35 (if (= (peek buf (+ p 1) end) 120)
+            (char-ref-end buf (+ p 2) end 16)
+            (char-ref-end buf (+ p 1) end 10)))
+      (97 (cond ((lit? buf p end "amp;") (+ p 4)) ((lit? buf p end "apos;") (+ p 5)) (t -10)))
+      (103 (if (lit? buf p end "gt;") (+ p 3) -10))
+      (108 (if (lit? buf p end "lt;") (+ p 3) -10))
+      (113 (if (lit? buf p end "quot;") (+ p 5) -10))
+      (else -10)))
+
+  ;; Scan character data to the next '<' or the end, or fail with -2, -10 or -12.
+  (def- text-end-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= p end))
+      p
+      (let ((b (peek buf p end)))
+        (cond
+          ((and (> b 93) (< b 128)) (text-end-loop buf (+ p 1) end (- rem 1)))
+          ((= b 60) p)
+          ((= b 38)
+           (let ((n (ref-end buf (+ p 1) end)))
+             (if (< n 0) n (text-end-loop buf n end (- rem 1)))))
+          ((and (= b 93) (lit? buf p end "]]>")) -12)
+          (t
+           (let ((w (char-size buf p end)))
+             (if (<= w 0) -2 (text-end-loop buf (+ p w) end (- rem 1)))))))))
+
+  ;; Offset after the closing quote q, or -2, -6 or -10.
+  (def- value-end-loop ((buf &u8-vec) (p i64) (end i64) (q i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= p end))
+      -6
+      (let ((b (peek buf p end)))
+        (cond
+          ((= b q) (+ p 1))
+          ((= b 60) -6)
+          ((= b 38)
+           (let ((n (ref-end buf (+ p 1) end)))
+             (if (< n 0) n (value-end-loop buf n end q (- rem 1)))))
+          (t
+           (let ((w (char-size buf p end)))
+             (if (<= w 0) -2 (value-end-loop buf (+ p w) end q (- rem 1)))))))))
+
+  ;; Offset after `Eq` and an opening quote, or -1.
+  (def- eq-quote-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((e (skip-ws buf p end)))
+      (if (not (= (peek buf e end) 61))
+        -1
+        (let* ((q-at (skip-ws buf (+ e 1) end)) (q (peek buf q-at end)))
+          (if (or (= q 34) (= q 39)) (+ q-at 1) -1)))))
+
+  ;; Validate `Eq AttValue` after an attribute name.
+  (def- attr-value-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let* ((s (eq-quote-end buf p end)) (rem (- end s)))
+      (if (or (< s 0) (<= rem 0)) -6 (value-end-loop buf s end (peek buf (- s 1) end) rem))))
+
+  ;; Error for a delimited section of the given kind.
+  (def- raw-err ((kind i64)) -> i64
+    (case kind (45 -11) (93 -12) (else -13)))
+
+  ;; Match the terminator of a comment ('-'), CDATA section (']') or processing instruction ('?').
+  (def- raw-close? ((buf &u8-vec) (p i64) (end i64) (kind i64)) -> bool
+    (case kind
+      (45 (lit? buf p end "-->"))
+      (93 (lit? buf p end "]]>"))
+      (else (lit? buf p end "?>"))))
+
+  ;; Offset after the section's terminator. A comment may hold '--' only as part of that terminator.
+  (def- raw-end-loop ((buf &u8-vec) (p i64) (end i64) (kind i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= p end))
+      (raw-err kind)
+      (let ((b (peek buf p end)))
+        (cond
+          ((and (= b kind) (raw-close? buf p end kind)) (+ p (if (= kind 63) 2 3)))
+          ((and (= b 45) (= kind 45) (= (peek buf (+ p 1) end) 45)) -11)
+          (t
+           (let ((w (char-size buf p end)))
+             (if (<= w 0) -2 (raw-end-loop buf (+ p w) end kind (- rem 1)))))))))
+
+  ;; Bound a section scan by the remaining input.
+  (def- raw-end ((buf &u8-vec) (p i64) (end i64) (kind i64)) -> i64
+    (let ((rem (- end p))) (if (<= rem 0) (raw-err kind) (raw-end-loop buf p end kind rem))))
+
+  ;; Offset after the processing instruction at p. Any case of the target `xml` is reserved.
+  (def- pi-end ((buf &u8-vec) (p i64) (end i64) (max-name i64)) -> i64
+    (let* ((s (+ p 2)) (e (name-end buf s end max-name)))
+      (cond
+        ((< e 0) (if (or (= e -5) (= e -9)) -13 e))
+        ((and (= (- e s) 3) (lit-ci? buf s end "xml")) -13)
+        ((lit? buf e end "?>") (+ e 2))
+        ((ws? (peek buf e end)) (raw-end buf e end 63))
+        (t -13))))
+
+  ;; Offset after the comment or CDATA section at p. Refuse every declaration, and any section once
+  ;; the node budget is spent, before reading its body.
+  (def- bang-end ((buf &u8-vec) (p i64) (end i64) (depth i64) (full? bool)) -> i64
+    (cond
+      ((lit? buf p end "<!--") (if full? -17 (raw-end buf (+ p 4) end 45)))
+      ((lit? buf p end "<![CDATA[") (cond ((<= depth 0) -14) (full? -17) (t (raw-end buf (+ p 9) end 93))))
+      ((or (lit? buf p end "<!DOCTYPE") (lit? buf p end "<!ENTITY")) -4)
+      (t -5)))
+
+  ;; 3. Optional Byte Order Mark & XML Declaration
+
+  ;; Skip a run of ASCII decimal digits.
+  (def- digits-end-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= (digit-val (peek buf p end) 10) 0) (digits-end-loop buf (+ p 1) end (- rem 1)))
+      (t p)))
+
+  ;; Require the quote that opened the value at s to close it at e; pass on -3 for a bad value.
+  (def- decl-close ((buf &u8-vec) (s i64) (e i64) (end i64)) -> i64
+    (if (and (> s 0) (>= e s) (< e end) (= (peek buf e end) (peek buf (- s 1) end))) (+ e 1) -3))
+
+  ;; Fifth Edition processors read every `1.` minor version as 1.0.
+  (def- version-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (not (lit? buf p end "version"))
+      -3
+      (let* ((s (eq-quote-end buf (+ p 7) end)) (d (+ s 2)) (rem (- end d)))
+        (if (or (< s 0) (<= rem 0) (not (lit? buf s end "1.")))
+          -3
+          (let ((e (digits-end-loop buf d end rem)))
+            (if (<= e d) -3 (decl-close buf s e end)))))))
+
+  ;; UTF-8 is the only encoding this validator reads, so no other declared name can be right.
+  (def- encoding-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((s (eq-quote-end buf (+ p 8) end)))
+      (if (and (>= s 0) (lit-ci? buf s end "utf-8")) (decl-close buf s (+ s 5) end) -3)))
+
+  ;; Accept only `yes` or `no`.
+  (def- standalone-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((s (eq-quote-end buf (+ p 10) end)))
+      (cond
+        ((< s 0) -3)
+        ((lit? buf s end "yes") (decl-close buf s (+ s 3) end))
+        ((lit? buf s end "no") (decl-close buf s (+ s 2) end))
+        (t -3))))
+
+  ;; Validate the declaration at p: version, then optional encoding, then optional standalone.
+  (def- decl-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((v (version-end buf (skip-ws buf (+ p 5) end) end)))
+      (if (< v 0)
+        -3
+        (let* ((q (skip-ws buf v end))
+               (e (if (and (> q v) (lit? buf q end "encoding")) (encoding-end buf q end) v)))
+          (if (< e 0)
+            -3
+            (let* ((r (skip-ws buf e end))
+                   (s (if (and (> r e) (lit? buf r end "standalone")) (standalone-end buf r end) e)))
+              (if (< s 0)
+                -3
+                (let ((z (skip-ws buf s end)))
+                  (if (lit? buf z end "?>") (+ z 2) -3)))))))))
+
+  ;; Skip a UTF-8 byte order mark, legal only as the first three bytes.
+  (def- bom-end ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (and (= (peek buf pos end) 239) (= (peek buf (+ pos 1) end) 187) (= (peek buf (+ pos 2) end) 191))
+      (+ pos 3)
+      pos))
+
+  ;; Offset of the prolog after an optional declaration. `<?xml-stylesheet` is an ordinary instruction.
+  (def- prolog-start ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (lit? buf p end "<?xml") (ws? (peek buf (+ p 5) end))) (decl-end buf p end) p))
+
+  ;; 4. Reusable Work Vector & Tag Names
+
+  ;; Work slots needed for the two limits that need storage, or -1 if either is out of range.
+  (def xml-work-len ((max-depth i64) (max-attrs i64)) -> i64
+    (if (and (>= max-depth 1) (<= max-depth 256) (>= max-attrs 0) (<= max-attrs 256))
+      (+ 8 (* (+ max-depth max-attrs) 2))
+      -1))
+
+  ;; Allocate a reusable work vector; out-of-range limits give one that every call refuses.
+  (def xml-work-new ((max-depth i64) (max-attrs i64)) -> !i64-vec
+    (let ((n (xml-work-len max-depth max-attrs)))
+      (if (or (< n 0) (> n 1032)) (i64-vec-make 0 -1) (i64-vec-make n -1))))
+
+  ;; Read the result without consuming the work vector (-1 if it is too short to hold one).
+  (def xml-work-rc ((work &i64-vec)) -> i64
+    (if (< (i64-vec-len work) 8) -1 (get-i64 work 0)))
+
+  ;; Store a failure at p and invalidate every success field.
+  (def- fail ((work !i64-vec) (err i64) (p i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+      work 0 err) 1 p) 2 -1) 3 -1) 4 -1) 5 -1) 6 -1) 7 -1))
+
+  ;; Reset the counters without touching stale frames, which are always written before being read.
+  (def- start ((work !i64-vec) (p i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+      work 0 0) 1 p) 2 0) 3 0) 4 0) 5 0) 6 -1) 7 -1))
+
+  ;; Difference at the first unequal byte of two spans of rem bytes, or 0 if they are equal.
+  (def- span-diff ((buf &u8-vec) (a i64) (b i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      0
+      (let ((d (- (peek buf a end) (peek buf b end))))
+        (if (= d 0) (span-diff buf (+ a 1) (+ b 1) end (- rem 1)) d))))
+
+  ;; Difference of the names in attribute records i and j, by length and then by bytes; 0 if equal.
+  (def- name-diff ((buf &u8-vec) (work &i64-vec) (end i64) (base i64) (i i64) (j i64)) -> i64
+    (let* ((a (get-i64 work (+ base (* i 2)))) (b (get-i64 work (+ base (* j 2))))
+           (n (- (get-i64 work (+ (+ base (* i 2)) 1)) a)) (d (- n (- (get-i64 work (+ (+ base (* j 2)) 1)) b))))
+      (if (or (not (= d 0)) (< n 0)) d (span-diff buf a b end n))))
+
+  ;; Order records by name and equal names by position, so sorting leaves each repeat after its original.
+  (def- attr-before? ((buf &u8-vec) (work &i64-vec) (end i64) (base i64) (i i64) (j i64)) -> bool
+    (let ((d (name-diff buf work end base i j)))
+      (or (< d 0) (and (= d 0) (< (get-i64 work (+ base (* i 2))) (get-i64 work (+ base (* j 2))))))))
+
+  ;; Overwrite the records at slots a and b with the given spans.
+  (def- put-spans ((work !i64-vec) (a i64) (as i64) (ae i64) (b i64) (bs i64) (be i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 (put-i64 work a as) (+ a 1) ae) b bs) (+ b 1) be))
+
+  ;; Exchange attribute records i and j.
+  (def- swap-attrs ((work !i64-vec) (base i64) (i i64) (j i64)) -> !i64-vec
+    (let* ((a (+ base (* i 2))) (b (+ base (* j 2)))
+           (as (get-i64 work a)) (ae (get-i64 work (+ a 1))) (bs (get-i64 work b)) (be (get-i64 work (+ b 1))))
+      (put-spans work a bs be b as ae)))
+
+  ;; Move record i down the max-heap of n records until neither child sorts after it.
+  (def- sift-down ((buf &u8-vec) (end i64) (base i64) (i i64) (n i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((l (+ (* i 2) 1)))
+      (if (or (<= rem 0) (>= l n))
+        work
+        (let ((c (if (and (< (+ l 1) n) (attr-before? buf work end base l (+ l 1))) (+ l 1) l)))
+          (if (attr-before? buf work end base i c)
+            (sift-down buf end base c n (swap-attrs work base i c) (- rem 1))
+            work)))))
+
+  ;; Build the heap from the last parent back to the root.
+  (def- heapify-loop ((buf &u8-vec) (end i64) (base i64) (n i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (< n 0))
+      work
+      (heapify-loop buf end base n (sift-down buf end base (- rem 1) n work n) (- rem 1))))
+
+  ;; Move the largest of the first rem records behind the shrinking heap until one is left.
+  (def- heapsort-loop ((buf &u8-vec) (end i64) (base i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 1)
+      work
+      (heapsort-loop buf end base (sift-down buf end base 0 (- rem 1) (swap-attrs work base 0 (- rem 1)) rem) (- rem 1))))
+
+  ;; Smallest offset at which a sorted record repeats the name before it, or -1.
+  (def- first-dup-loop ((buf &u8-vec) (work &i64-vec) (end i64) (base i64) (best i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      best
+      (let ((s (get-i64 work (+ base (* rem 2)))))
+        (first-dup-loop buf work end base
+                        (if (and (or (< best 0) (< s best)) (= (name-diff buf work end base (- rem 1) rem) 0)) s best)
+                        (- rem 1)))))
+
+  ;; Finish the attributes of a tag whose '>' or '/' is at j: reject a repeated name, else store the counts.
+  (def- attrs-done ((buf &u8-vec) (j i64) (end i64) (base i64) (cnt i64) (nodes i64) (work !i64-vec)) -> !i64-vec
+    (if (<= cnt 1)
+      (put-i64 (put-i64 work 1 j) 2 nodes)
+      (let* (((w1 !i64-vec) (heapsort-loop buf end base (heapify-loop buf end base cnt work (/ cnt 2)) cnt))
+             (d (first-dup-loop buf w1 end base -1 (- cnt 1))))
+        (if (>= d 0) (fail w1 -7 d) (put-i64 (put-i64 w1 1 j) 2 nodes)))))
+
+  ;; Validate attribute number cnt at j. Slot 1 returns the offset after its value.
+  (def- attr-step ((buf &u8-vec) (j i64) (end i64) (base i64) (max-name i64) (cnt i64) (work !i64-vec)) -> !i64-vec
+    (let* ((e (name-end buf j end max-name)) (v (if (< e 0) e (attr-value-end buf e end))) (rec (+ base (* cnt 2))))
+      (if (< v 0)
+        (fail work v j)
+        (let ((tot (+ (get-i64 work 5) 1)))
+          (put-i64 (put-i64 (put-i64 (put-i64 work rec j) (+ rec 1) e) 1 v) 5 tot)))))
+
+  ;; Validate `(S Attribute)* S?` from p. On success slot 1 holds the offset of the '>' or '/' that ends it.
+  (def- attrs-loop ((buf &u8-vec) (p i64) (end i64) (base i64) (max-attrs i64) (max-nodes i64) (max-name i64)
+                    (cnt i64) (nodes i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let* ((j (skip-ws buf p end)) (b (peek buf j end)))
+      (cond
+        ((or (<= rem 0) (>= j end)) (fail work -9 j))
+        ((or (= b 62) (= b 47)) (attrs-done buf j end base cnt nodes work))
+        ((= j p) (fail work -5 j))
+        ((>= cnt max-attrs) (fail work -16 j))
+        ((>= nodes max-nodes) (fail work -17 j))
+        (t
+         (let* (((w1 !i64-vec) (attr-step buf j end base max-name cnt work)) (st (get-i64 w1 0)) (next (get-i64 w1 1)))
+           (if (< st 0)
+             w1
+             (attrs-loop buf next end base max-attrs max-nodes max-name (+ cnt 1) (+ nodes 1) w1 (- rem 1))))))))
+
+  ;; Record an element whose name is buf[s..e): push its frame, count it and resume at next.
+  (def- enter ((work !i64-vec) (s i64) (e i64) (depth i64) (next i64)) -> !i64-vec
+    (let* ((elems (get-i64 work 4)) (deep (get-i64 work 3)) (lvl (+ depth 1)) (f (+ 8 (* depth 2)))
+           (root? (= elems 0))
+           ((w0 !i64-vec) (put-i64 (put-i64 work f s) (+ f 1) e))
+           ((w1 !i64-vec) (put-i64 (put-i64 w0 1 next) 3 (if (> lvl deep) lvl deep)))
+           ((w2 !i64-vec) (put-i64 w1 4 (+ elems 1))))
+      (if root? (put-i64 (put-i64 w2 6 s) 7 e) w2)))
+
+  ;; Validate the start or empty-element tag at p. Slots 1 and 2 return the next offset and node count.
+  (def- open-tag ((buf &u8-vec) (p i64) (end i64) (max-depth i64) (max-attrs i64) (max-nodes i64)
+                  (max-name i64) (depth i64) (nodes i64) (work !i64-vec)) -> !i64-vec
+    (cond
+      ((>= nodes max-nodes) (fail work -17 p))
+      ((>= depth max-depth) (fail work -15 p))
+      (t
+       (let* ((s (+ p 1)) (e (name-end buf s end max-name)) (rem (- end p)))
+         (if (or (< e 0) (<= rem 0))
+           (fail work e p)
+           (let* (((w1 !i64-vec) (attrs-loop buf e end (+ 8 (* max-depth 2)) max-attrs max-nodes max-name 0
+                                             (+ nodes 1) work rem))
+                  (st (get-i64 w1 0))
+                  (j (get-i64 w1 1)))
+             (cond
+               ((< st 0) w1)
+               ((= (peek buf j end) 62) (enter w1 s e depth (+ j 1)))
+               ((lit? buf j end "/>") (enter w1 s e depth (+ j 2)))
+               (t (fail w1 (if (>= (+ j 1) end) -9 -5) j)))))))))
+
+  ;; Offset after the end tag at p, whose name must repeat the innermost open element's name exactly.
+  (def- close-end ((buf &u8-vec) (p i64) (end i64) (depth i64) (work &i64-vec)) -> i64
+    (let* ((s (+ p 2)) (f (+ 6 (* depth 2))) (ns (get-i64 work f)) (n (- (get-i64 work (+ f 1)) ns)))
+      (cond
+        ((<= depth 0) -8)
+        ((>= s end) -9)
+        ((or (<= n 0) (> n (- end s)) (not (= (span-diff buf ns s end n) 0))) -8)
+        (t
+         (let ((j (skip-ws buf (+ s n) end)))
+           (cond ((>= j end) -9) ((= (peek buf j end) 62) (+ j 1)) (t -8)))))))
+
+  ;; 5. Iterative Document Validator
+
+  ;; Finish only at depth zero with exactly one root behind us.
+  (def- finish ((work !i64-vec) (p i64) (avail i64) (depth i64) (nodes i64)) -> !i64-vec
+    (let ((elems (get-i64 work 4)))
+      (cond
+        ((> depth 0) (fail work -9 p))
+        ((<= elems 0) (fail work -14 p))
+        (t (put-i64 (put-i64 (put-i64 work 0 avail) 1 p) 2 nodes)))))
+
+  ;; Consume one construct per step: text, a tag, a comment, a CDATA section or an instruction.
+  (def- doc-loop ((buf &u8-vec) (p i64) (end i64) (avail i64) (max-depth i64) (max-attrs i64) (max-nodes i64)
+                  (max-name i64) (depth i64) (nodes i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) (finish work p avail depth nodes))
+      ((<= rem 0) (fail work -9 p))
+      ((not (= (peek buf p end) 60))
+       (if (<= depth 0)
+         (if (ws? (peek buf p end))
+           (doc-loop buf (skip-ws buf p end) end avail max-depth max-attrs max-nodes max-name depth nodes work (- rem 1))
+           (fail work -14 p))
+         (let ((e (if (>= nodes max-nodes) -17 (text-end-loop buf p end rem))))
+           (if (< e 0)
+             (fail work e p)
+             (doc-loop buf e end avail max-depth max-attrs max-nodes max-name depth (+ nodes 1) work (- rem 1))))))
+      (t
+       (let ((nb (peek buf (+ p 1) end)))
+         (cond
+           ((= nb 47)
+            (let ((e (close-end buf p end depth work)))
+              (if (< e 0)
+                (fail work e p)
+                (doc-loop buf e end avail max-depth max-attrs max-nodes max-name (- depth 1) nodes work (- rem 1)))))
+           ((or (= nb 33) (= nb 63))
+            (let* ((full? (>= nodes max-nodes))
+                   (e (cond ((= nb 33) (bang-end buf p end depth full?)) (full? -17) (t (pi-end buf p end max-name)))))
+              (if (< e 0)
+                (fail work e p)
+                (doc-loop buf e end avail max-depth max-attrs max-nodes max-name depth (+ nodes 1) work (- rem 1)))))
+           ((and (<= depth 0) (> (get-i64 work 4) 0)) (fail work -14 p))
+           (t
+            (let* (((w1 !i64-vec) (open-tag buf p end max-depth max-attrs max-nodes max-name depth nodes work))
+                   (st (get-i64 w1 0))
+                   (next (get-i64 w1 1))
+                   (cnt (get-i64 w1 2)))
+              (if (< st 0)
+                w1
+                ;; Values end in a quote and names hold no '/', so '/' before '>' means an empty element.
+                (doc-loop buf next end avail max-depth max-attrs max-nodes max-name
+                          (if (= (peek buf (- next 2) end) 47) depth (+ depth 1)) cnt w1 (- rem 1))))))))))
+
+  ;; Validate the document buf[pos..end) without allocating. xml-work-rc of the returned work vector is
+  ;; the byte count on success (always positive) or -1..-18. See the header for the other slots.
+  (def xml-validate-doc-into ((buf &u8-vec) (pos i64) (end i64) (max-depth i64) (max-attrs i64)
+                              (max-nodes i64) (max-name-len i64) (work !i64-vec)) -> !i64-vec
+    (let ((need (xml-work-len max-depth max-attrs)))
+      (if (or (< pos 0) (> pos end) (> end (u8-vec-len buf))
+              (< need 0) (< (i64-vec-len work) need)
+              (< max-nodes 1) (> max-nodes 500000) (< max-name-len 1) (> max-name-len 65536))
+        (fail work -1 pos)
+        (let* ((b (bom-end buf pos end)) (p (prolog-start buf b end)) (avail (- end pos)))
+          (if (< p 0)
+            (fail work -3 b)
+            (doc-loop buf p end avail max-depth max-attrs max-nodes max-name-len 0 0 (start work pos) avail))))))
+
+  ;; Validate one document with a fresh work vector: bytes checked on success, else -1..-18.
+  (def xml-validate-doc ((buf &u8-vec) (pos i64) (end i64) (max-depth i64) (max-attrs i64)
+                         (max-nodes i64) (max-name-len i64)) -> i64
+    (xml-work-rc (xml-validate-doc-into buf pos end max-depth max-attrs max-nodes max-name-len
+                                        (xml-work-new max-depth max-attrs))))
+
+  ;; True iff buf[pos..end) is one well-formed document within the limits.
+  (def xml-doc-valid? ((buf &u8-vec) (pos i64) (end i64) (max-depth i64) (max-attrs i64)
+                       (max-nodes i64) (max-name-len i64)) -> bool
+    (> (xml-validate-doc buf pos end max-depth max-attrs max-nodes max-name-len) 0))
+
+  ;; Human-readable diagnostic for error codes -1..-19.
+  (def xml-err-msg ((r i64)) -> str
+    (case r
+      (-1 "xml: bad bounds, limits or undersized work vector")
+      (-2 "xml: invalid UTF-8 or XML character")
+      (-3 "xml: invalid XML declaration (expected version 1.x and UTF-8)")
+      (-4 "xml: DOCTYPE and ENTITY declarations are disallowed")
+      (-5 "xml: malformed name or markup")
+      (-6 "xml: malformed or unterminated attribute")
+      (-7 "xml: duplicate attribute")
+      (-8 "xml: mismatched or malformed end tag")
+      (-9 "xml: input ends before the open element or tag is closed")
+      (-10 "xml: unknown, unterminated or invalid reference")
+      (-11 "xml: invalid or unterminated comment")
+      (-12 "xml: unterminated CDATA or literal ]]> in text")
+      (-13 "xml: invalid, unterminated or reserved processing instruction")
+      (-14 "xml: expected exactly one root element")
+      (-15 "xml: input exceeds max-depth")
+      (-16 "xml: element exceeds max-attrs")
+      (-17 "xml: input exceeds max-nodes")
+      (-18 "xml: name exceeds max-name-len")
+      (-19 "xml: destination buffer too small")
+      (else "xml: malformed")))
+
+  ;; 6. Canonical Escaping & Element Encoders (same spelling as data.xml's xml-format)
+  ;; Every emitter leaves out untouched when its input is invalid or does not fit. To tell the two
+  ;; apart, pass the matching size through xml-emit-check first; that result also advances wp.
+
+  ;; Bytes needed for b. Escape CR everywhere, and TAB and LF in attributes, or parsing would change them.
+  (def- escape-size ((b i64) (attr? bool)) -> i64
+    (case b
+      (38 5) (60 4) (62 4) (34 6) (39 6) (13 5)
+      (9 (if attr? 5 1))
+      (10 (if attr? 5 1))
+      (else 1)))
+
+  ;; Sum escaped widths while checking that every scalar is an XML Char.
+  (def- escaped-size-loop ((src &u8-vec) (p i64) (end i64) (attr? bool) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= p end))
+      acc
+      (let ((w (char-size src p end)))
+        (cond
+          ((<= w 0) -2)
+          ((= w 1) (escaped-size-loop src (+ p 1) end attr? (+ acc (escape-size (peek src p end) attr?)) (- rem 1)))
+          (t (escaped-size-loop src (+ p w) end attr? (+ acc w) (- rem 1)))))))
+
+  ;; Escaped length of src[pos..end) as text or as an attribute value: -1 bad bounds, -2 not XML text.
+  (def xml-escaped-size ((src &u8-vec) (pos i64) (end i64) (attr? bool)) -> i64
+    (let ((rem (- end pos)))
+      (if (or (< pos 0) (< rem 0) (> end (u8-vec-len src))) -1 (escaped-size-loop src pos end attr? 0 rem))))
+
+  ;; Preflight a write of size bytes at wp: size on success, -1 for a bad offset, -19 if it does not
+  ;; fit. A negative size is an earlier error and passes through.
+  (def xml-emit-check ((dst-len i64) (wp i64) (size i64)) -> i64
+    (cond
+      ((< size 0) size)
+      ((or (< wp 0) (> wp dst-len)) -1)
+      ((> size (- dst-len wp)) -19)
+      (t size)))
+
+  ;; Write the canonical escape for b, or b itself.
+  (def- put-escaped ((out !u8-vec) (wp i64) (b i64) (attr? bool)) -> !u8-vec
+    (cond
+      ((<= (escape-size b attr?) 1) (put-u8 out wp b))
+      ((= b 38) (put-lit out wp "&amp;"))
+      ((= b 60) (put-lit out wp "&lt;"))
+      ((= b 62) (put-lit out wp "&gt;"))
+      ((= b 34) (put-lit out wp "&quot;"))
+      ((= b 39) (put-lit out wp "&apos;"))
+      ((= b 13) (put-lit out wp "&#xD;"))
+      ((= b 10) (put-lit out wp "&#xA;"))
+      (t (put-lit out wp "&#x9;"))))
+
+  ;; Escape a checked span bytewise; UTF-8 continuation bytes never need escaping.
+  (def- escape-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (attr? bool) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (let ((b (peek src p end)))
+        (escape-loop (put-escaped out wp b attr?) (+ wp (escape-size b attr?)) src (+ p 1) end attr? (- rem 1)))))
+
+  ;; Write src[pos..end) escaped as text or as an attribute value: xml-escaped-size bytes.
+  (def xml-emit-escaped ((out !u8-vec) (wp i64) (src &u8-vec) (pos i64) (end i64) (attr? bool)) -> !u8-vec
+    (let ((rem (- end pos))
+          (size (xml-emit-check (u8-vec-len out) wp (xml-escaped-size src pos end attr?))))
+      (if (or (< size 0) (< rem 0)) out (escape-loop out wp src pos end attr? rem))))
+
+  ;; Copy a checked span verbatim.
+  (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) out (copy-loop (put-u8 out wp (peek src p end)) (+ wp 1) src (+ p 1) end (- rem 1))))
+
+  ;; Length plus extra bytes of markup for the name src[pos..end): -1 bad bounds, -5 not a Name.
+  (def- name-size ((src &u8-vec) (pos i64) (end i64) (extra i64)) -> i64
+    (cond
+      ((or (< pos 0) (> pos end) (> end (u8-vec-len src))) -1)
+      ((xml-name-valid? src pos end) (+ (- end pos) extra))
+      (t -5)))
+
+  ;; Encoded length of ` name="value"`: -1 bad bounds, -5 bad name, -2 value not XML text.
+  (def xml-attr-size ((name &u8-vec) (ns i64) (ne i64) (val &u8-vec) (vs i64) (ve i64)) -> i64
+    (let ((n (name-size name ns ne 4)) (v (xml-escaped-size val vs ve t)))
+      (cond ((< n 0) n) ((< v 0) v) (t (+ n v)))))
+
+  ;; Write ` name="value"` with the value escaped: xml-attr-size bytes. The caller keeps names unique.
+  (def xml-emit-attr-checked ((out !u8-vec) (wp i64) (name &u8-vec) (ns i64) (ne i64)
+                              (val &u8-vec) (vs i64) (ve i64)) -> !u8-vec
+    (let ((size (xml-emit-check (u8-vec-len out) wp (xml-attr-size name ns ne val vs ve)))
+          (n (- ne ns))
+          (v (- ve vs)))
+      (if (or (< size 0) (< n 0) (< v 0))
+        out
+        (let* (((o1 !u8-vec) (copy-loop (put-u8 out wp 32) (+ wp 1) name ns ne n))
+               ((o2 !u8-vec) (put-lit o1 (+ (+ wp 1) n) "=\""))
+               ((o3 !u8-vec) (escape-loop o2 (+ (+ wp 3) n) val vs ve t v)))
+          (put-u8 o3 (- (+ wp size) 1) 34)))))
+
+  ;; Encoded length of `<name`: -1 bad bounds, -5 bad name.
+  (def xml-open-size ((name &u8-vec) (ns i64) (ne i64)) -> i64
+    (name-size name ns ne 1))
+
+  ;; Write `<name`: xml-open-size bytes. Attributes and xml-emit-open-end-checked follow.
+  (def xml-emit-open-checked ((out !u8-vec) (wp i64) (name &u8-vec) (ns i64) (ne i64)) -> !u8-vec
+    (let ((size (xml-emit-check (u8-vec-len out) wp (xml-open-size name ns ne))) (n (- ne ns)))
+      (if (or (< size 0) (< n 0)) out (copy-loop (put-u8 out wp 60) (+ wp 1) name ns ne n))))
+
+  ;; End a start tag with `>` (1 byte), or an empty element with `/>` (2 bytes).
+  (def xml-emit-open-end-checked ((out !u8-vec) (wp i64) (empty? bool)) -> !u8-vec
+    (cond
+      ((< (xml-emit-check (u8-vec-len out) wp (if empty? 2 1)) 0) out)
+      (empty? (put-lit out wp "/>"))
+      (t (put-u8 out wp 62))))
+
+  ;; Encoded length of `</name>`: -1 bad bounds, -5 bad name.
+  (def xml-close-size ((name &u8-vec) (ns i64) (ne i64)) -> i64
+    (name-size name ns ne 3))
+
+  ;; Write `</name>`: xml-close-size bytes.
+  (def xml-emit-close-checked ((out !u8-vec) (wp i64) (name &u8-vec) (ns i64) (ne i64)) -> !u8-vec
+    (let ((size (xml-emit-check (u8-vec-len out) wp (xml-close-size name ns ne))) (n (- ne ns)))
+      (if (or (< size 0) (< n 0))
+        out
+        (put-u8 (copy-loop (put-lit out wp "</") (+ wp 2) name ns ne n) (- (+ wp size) 1) 62)))))

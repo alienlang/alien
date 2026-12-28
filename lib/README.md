@@ -530,6 +530,15 @@ Pure UTF-8 XML 1.0 Fifth Edition parser and DOM (`--caps none --strict-types`). 
 
 Run `./tests/run_pkg_test.aln xml` for zero-caps conformance, AArch64, hard size limits and the 100,000-element timing guard.
 
+### `xml_checked` ([`xml_checked.aln`](checked_mods/xml_checked.aln))
+
+Pure XML 1.0 well-formedness check and canonical encoder over byte vectors (`--caps none --strict-types`, no imports). Use it to vet untrusted bytes without building a DOM. It accepts the same documents as `data.xml` under equal limits, but does not check namespaces.
+
+- **Validate:** `xml-validate-doc buf pos end max-depth max-attrs max-nodes max-name-len` returns the byte count, or an error code from `-1` to `-18` that `xml-err-msg` describes. `xml-validate-doc-into` reuses a work vector from `xml-work-new`, allocates nothing, and also reports node, depth, element and attribute counts, or where the bad construct starts. Any `<!DOCTYPE` or `<!ENTITY` fails before its body is read. Repeated attribute names are found by an in-place sort, so hostile names cannot force quadratic work.
+- **Encode:** `xml-emit-escaped`, `xml-emit-attr-checked` and the tag emitters write the same spelling as `xml-format` into a `!u8-vec`. They leave the buffer untouched if the input is invalid or does not fit, so check `xml-emit-check` with the matching size function first.
+
+Run `./tests/run_pkg_test.aln xml_checked` for exact error codes, limits, hostile input and mutation parity with `data.xml`.
+
 ### `cidr` ([`cidr.aln`](net_mods/cidr.aln))
 
 - Pure IPv4/IPv6 parsing and RFC 5952 formatting, including dotted IPv4-mapped addresses. No zone IDs, whitespace, or leading-zero IPv4 octets. `ipv4` and `ipv6` construct addresses from unsigned 32-bit words in network order.
