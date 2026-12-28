@@ -1,0 +1,197 @@
+;;; Sfnt and compound-glyph DAG builders, seed fonts and no-raise helpers for the hostile raster suite.
+
+(module raster_hostile.fixtures
+  (export assert! build-sfnt valid-head valid-hhea valid-cmap seed-ttf seed-ttf-upem cyclic-compound-ttf no-raise!
+    is-err? dag-hmtx-loop build-dag-ttf adv-parity-range?)
+  (import result :as res)
+  (import ttf :as ttf)
+  (import media_stdlib_helpers :only (pad4 push-be16 push-be16s push-be32))
+
+  ;; Asserts cond is true or raises with failure message.
+  (def assert! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "HOSTILE ASSERT FAILED: " msg))))
+
+  ;; Packs SFNT table records.
+  (def- pack-recs ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf
+    (if (null tabs) sb
+      (let* ((tlen (len (cdr (car tabs))))
+             (plen (len (pad4 (cdr (car tabs)))))
+             ((sb !strbuf) (strbuf-push-str! sb (car (car tabs))))
+             ((sb !strbuf) (push-be32 sb 0))
+             ((sb !strbuf) (push-be32 sb off))
+             ((sb !strbuf) (push-be32 sb tlen)))
+        (pack-recs (cdr tabs) (fx+ off plen) sb))))
+
+  ;; Packs SFNT table payloads.
+  (def- pack-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str
+    (if (null tabs) (strbuf-to-str sb) (pack-bodies (cdr tabs) (strbuf-push-str! sb (pad4 (cdr (car tabs)))))))
+
+  ;; Assembles an SFNT font binary from named table payloads.
+  (def build-sfnt ((tabs (list (pair str str)))) -> str
+    (let* ((nt (length tabs))
+           (off (fx+ 12 (fxshl nt 4)))
+           ((sb !strbuf) (strbuf-new 512))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be16 sb nt))
+           ((sb !strbuf) (push-be16 sb 128)) ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (pack-recs tabs off sb)))
+      (pack-bodies tabs sb)))
+
+  ;; Minimal valid head table (loca-fmt 0 or 1, unitsPerEm 1000).
+  (def valid-head ((lfmt i64)) -> str (valid-head-upem lfmt 1000))
+
+  ;; Minimal valid head table with loca-fmt lfmt and unitsPerEm upem.
+  (def- valid-head-upem ((lfmt i64) (upem i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 56))
+           ((sb !strbuf) (push-be32 sb 65536)) ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 1594834165))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb upem))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 65336))
+           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 800))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 8))
+           ((sb !strbuf) (push-be16 sb 2)) ((sb !strbuf) (push-be16 sb lfmt)) ((sb !strbuf) (push-be16 sb 0)))
+      (pad4 (strbuf-to-str sb))))
+
+  ;; Minimal valid hhea table for nhm metrics.
+  (def valid-hhea ((nhm i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 36))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 65336))
+           ((sb !strbuf) (push-be16 sb 100)) ((sb !strbuf) (push-be16 sb 700))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb nhm)))
+      (strbuf-to-str sb)))
+
+  ;; Minimal valid cmap Format 4 mapping 'A'->1, 'B'->2.
+  (def valid-cmap () -> str
+    (let* (((sb !strbuf) (strbuf-new 64))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 1))
+           ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 1)) ((sb !strbuf) (push-be32 sb 12))
+           ((sb !strbuf) (push-be16 sb 4)) ((sb !strbuf) (push-be16 sb 40)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 6)) ((sb !strbuf) (push-be16 sb 4)) ((sb !strbuf) (push-be16 sb 1))
+           ((sb !strbuf) (push-be16 sb 2))
+           ((sb !strbuf) (push-be16s sb (list 65 66 65535))) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16s sb (list 65 66 65535)))
+           ((sb !strbuf) (push-be16s sb (list -64 -64 1)))
+           ((sb !strbuf) (push-be16s sb (list 0 0 0))))
+      (pad4 (strbuf-to-str sb))))
+
+  ;; Builds a compound glyph referencing cgid with zero offset.
+  (def- comp-glyph ((cgid i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 20))
+           ((sb !strbuf) (push-be16 sb 65535))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 500)) ((sb !strbuf) (push-be16 sb 500))
+           ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb cgid))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 0)))
+      (pad4 (strbuf-to-str sb))))
+
+  ;; Builds a valid seed TTF containing one simple glyph (gid 1) and one compound glyph (gid 2 -> gid 1).
+  (def seed-ttf () -> str (seed-ttf-upem 1000 3 (list 500 0 600 20 650 20)))
+
+  ;; Builds the seed TTF glyph set with unitsPerEm upem, nhm long hmtx metrics, and raw hmtx words hm.
+  (def seed-ttf-upem ((upem i64) (nhm i64) (hm (list i64))) -> str
+    (let* (((g1b !strbuf) (strbuf-new 32))
+           ((g1b !strbuf) (push-be16 g1b 1)) ((g1b !strbuf) (push-be16 g1b 0)) ((g1b !strbuf) (push-be16 g1b 0))
+           ((g1b !strbuf) (push-be16 g1b 500)) ((g1b !strbuf) (push-be16 g1b 700))
+           ((g1b !strbuf) (push-be16 g1b 2)) ((g1b !strbuf) (push-be16 g1b 0))
+           ((g1b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! g1b 1) 1) 1))
+           ((g1b !strbuf) (push-be16s g1b (list 0 500 -250)))
+           ((g1b !strbuf) (push-be16s g1b (list 0 0 700)))
+           (g1 (pad4 (strbuf-to-str g1b)))
+           (g2 (comp-glyph 1))
+           (glyf (cat g1 g2))
+           (loca (strbuf-to-str (push-be16s (strbuf-new 12) (list 0 0 (fxshr (len g1) 1) (fxshr (len glyf) 1)))))
+           (maxp (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 3)))
+           (hmtx (strbuf-to-str (push-be16s (strbuf-new 16) hm))))
+      (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" glyf) (cons "head" (valid-head-upem 0 upem))
+                        (cons "hhea" (valid-hhea nhm)) (cons "hmtx" hmtx) (cons "loca" loca) (cons "maxp" maxp)))))
+
+  ;; Builds a hostile TTF with cyclic compound glyphs: gid 1 -> gid 2 -> gid 1.
+  (def cyclic-compound-ttf () -> str
+    (let* ((g1 (comp-glyph 2))
+           (g2 (comp-glyph 1))
+           (glyf (cat g1 g2))
+           (loca (strbuf-to-str (push-be16s (strbuf-new 12) (list 0 0 (fxshr (len g1) 1) (fxshr (len glyf) 1)))))
+           (maxp (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 3)))
+           (hmtx (strbuf-to-str (push-be16s (strbuf-new 16) (list 500 0 600 0 600 0)))))
+      (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" glyf) (cons "head" (valid-head 0))
+                        (cons "hhea" (valid-hhea 3)) (cons "hmtx" hmtx) (cons "loca" loca) (cons "maxp" maxp)))))
+
+  ;; Runs a thunk inside xa-try and asserts it never raises.
+  (def no-raise! ((tag str) (th (fn () bool))) -> bool !try
+    (let ((rv (xa-try th)))
+      (if (eq (at rv 0) 'ok)
+        (assert! (at rv 1) (cat tag ": predicate returned false"))
+        (error (cat "UNEXPECTED RAISE in " (cat tag (cat ": " (str (at rv 1)))))))))
+
+  ;; True iff Result is Err.
+  (def (is-err? a) ((x (res/Result a str))) -> bool
+    (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; Builds one compound glyph with k component references to target glyph ID.
+  (def- dag-comp-loop ((i i64) (k i64) (target i64) (sb !strbuf)) -> str
+    (if (fx>= i k)
+      (pad4 (strbuf-to-str sb))
+      (let* ((fl (if (fx< (fx+ i 1) k) 34 2))
+             ((sb !strbuf) (push-be16 sb fl))
+             ((sb !strbuf) (push-be16 sb target))
+             ((sb !strbuf) (strbuf-push-byte! sb 0))
+             ((sb !strbuf) (strbuf-push-byte! sb 0)))
+        (dag-comp-loop (fx+ i 1) k target sb))))
+
+  ;; Builds compound glyph record with k references to target.
+  (def- make-dag-comp ((k i64) (target i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ 16 (fx* k 6))))
+           ((sb !strbuf) (push-be16 sb 65535))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 100)) ((sb !strbuf) (push-be16 sb 100)))
+      (dag-comp-loop 0 k target sb)))
+
+  ;; Packs glyphs 0..ng-1 (glyphs 1..d compound with k refs to i+1, glyph d+1 simple triangle) into (glyf . loca).
+  (def- dag-glyf-loop ((i i64) (ng i64) (k i64) (d i64) (tri str) (gsb !strbuf) (lsb !strbuf)) -> (pair str str)
+    (if (fx>= i ng)
+      (let (((lsb !strbuf) (push-be32 lsb (strbuf-len gsb))))
+        (cons (strbuf-to-str gsb) (strbuf-to-str lsb)))
+      (let* (((lsb !strbuf) (push-be32 lsb (strbuf-len gsb)))
+             (chunk (cond ((fx= i 0) "") ((fx<= i d) (make-dag-comp k (fx+ i 1))) (t tri)))
+             ((gsb !strbuf) (strbuf-push-str! gsb chunk)))
+        (dag-glyf-loop (fx+ i 1) ng k d tri gsb lsb))))
+
+  ;; Builds an hmtx table of ng glyphs with advance 600.
+  (def dag-hmtx-loop ((i i64) (ng i64) (sb !strbuf)) -> str
+    (if (fx>= i ng)
+      (strbuf-to-str sb)
+      (dag-hmtx-loop (fx+ i 1) ng (push-be16 (push-be16 sb 600) 0))))
+
+  ;; Builds a hostile compound-glyph DAG TTF (k fan-out, depth d) that expands to k^d triangles without a total budget.
+  (def build-dag-ttf ((k i64) (d i64)) -> str
+    (let* ((ng (fx+ d 2))
+           (tri (let* (((sb !strbuf) (strbuf-new 32))
+                       ((sb !strbuf) (push-be16 sb 1))
+                       ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 0))
+                       ((sb !strbuf) (push-be16 sb 100)) ((sb !strbuf) (push-be16 sb 100))
+                       ((sb !strbuf) (push-be16 sb 2)) ((sb !strbuf) (push-be16 sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 55)) ((sb !strbuf) (strbuf-push-byte! sb 55))
+                       ((sb !strbuf) (strbuf-push-byte! sb 55)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 100)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 0)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 100)))
+                  (pad4 (strbuf-to-str sb))))
+           (gl (dag-glyf-loop 0 ng k d tri (strbuf-new 4096) (strbuf-new 128)))
+           (maxp (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) ng))))
+      (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" (car gl))
+                        (cons "head" (valid-head 1)) (cons "hhea" (valid-hhea ng))
+                        (cons "hmtx" (dag-hmtx-loop 0 ng (strbuf-new (fx* ng 4))))
+                        (cons "loca" (cdr gl)) (cons "maxp" maxp)))))
+
+  ;; True iff ttf-glyph-advance equals the advance of the full GlyphMetrics lookup for gid.
+  (def- adv-parity? ((f ttf/TtfFont) (gid i64)) -> bool
+    (fx= (ttf/ttf-glyph-advance f gid) (ttf/glyphmetrics-advance-width (ttf/ttf-glyph-metrics f gid))))
+
+  ;; True iff adv-parity? holds for every glyph ID in [gid, hi].
+  (def adv-parity-range? ((f ttf/TtfFont) (gid i64) (hi i64)) -> bool
+    (cond ((fx> gid hi) t) ((adv-parity? f gid) (adv-parity-range? f (fx+ gid 1) hi)) (t nil))))

@@ -1,0 +1,157 @@
+;;; The audio facade: conversion, inspection, meters, mixdown lanes and LPC bounds.
+
+(module audio.facade
+  (export test-facade-convert test-inspect-long test-facade-dsp test-mixdown-wide-lanes test-lpc-bounds)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import wav :as wav)
+  (import flac_meta :as fm)
+  (import flac_lpc :as m)
+  (import audio :as audio)
+  (import media_stdlib_helpers :only (chunk))
+  (import audio.fixtures :only (gen fpcm fmt-body riff))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Facade
+  ;; ---------------------------------------------------------------------------
+
+  ;; f64 within tol of want.
+  (def- near ((x f64) (want f64) (tol f64)) -> bool
+    (let ((d (f64- x want))) (and (f64< d tol) (f64> d (f64* tol -1.0)))))
+
+  ;; Detection, inspection, WAV <-> FLAC conversion and decode through the facade.
+  (def test-facade-convert () -> bool
+    (let ((p (pcm/pcm-with-mask (gen 5 4000 4 24 48000) 1539)))
+      (match (wav/wav-encode p)
+        ((res/Err _) nil)
+        ((res/Ok w)
+         (match (audio/wav-to-flac w 5)
+           ((res/Err _) nil)
+           ((res/Ok f)
+            (and (eq (audio/audio-detect w) 'wav) (eq (audio/audio-detect f) 'flac) (eq (audio/audio-detect "xyz") 'unknown)
+                 (match (audio/audio-inspect f) ((res/Ok i) (and (fx= (audio/audioinfo-frames i) 4000) (fx= (audio/audioinfo-channels i) 4)
+                                                                 (fx= (audio/audioinfo-bits i) 24) (fx= (audio/audioinfo-duration-ms i) 83)
+                                                                 (fx= (len (audio/audioinfo-md5 i)) 32)))
+                                                ((res/Err _) nil))
+                 (match (audio/audio-inspect w) ((res/Ok i) (eq (audio/audioinfo-format i) 'wav)) ((res/Err _) nil))
+                 (match (audio/flac-to-wav f) ((res/Ok w2) (equal w w2)) ((res/Err _) nil))
+                 (match (audio/audio-decode f) ((res/Ok q) (and (pcm/pcm-equal p q) (fx= (pcm/pcm-mask q) 1539))) ((res/Err _) nil))
+                 (res/err-p (audio/audio-decode "garbage"))
+                 (res/err-p (audio/wav-to-flac "RIFF" 5)))))))))
+
+  ;; s doubled until it holds at least n bytes, then cut to n.
+  (def- fill-str ((s str) (n i64)) -> str
+    (if (fx>= (len s) n) (sub s 0 n) (fill-str (cat s s) n)))
+
+  ;; A 70-minute 8 kHz recording holds more samples than one vector: audio-inspect still reports its length, and decoding
+  ;; or inspecting it under decoder limits is an error.
+  (def test-inspect-long () -> bool
+    (let ((w (riff (cat (chunk "fmt " (fmt-body 1 8000 8)) (chunk "data" (fill-str (bytes-byte 128) 33600000))))))
+      (and (match (audio/audio-inspect w)
+             ((res/Ok i) (and (fx= (audio/audioinfo-frames i) 33600000) (fx= (audio/audioinfo-duration-ms i) 4200000)))
+             ((res/Err _) nil))
+           (res/err-p (wav/wav-inspect w)) (res/err-p (audio/audio-decode w)))))
+
+  ;; Meters, channel split/merge/mixdown, float and depth conversion, linear and sinc resampling.
+  (def test-facade-dsp () -> bool
+    (let* ((sq (gen 7 1000 2 16 8000))
+           (half (match (audio/convert-bits sq 15) ((res/Ok q) (pcm/make-pcm 8000 2 16 16 1000 nil (pcm/pcm-samples q) (pcm/empty-f64) 0)) ((res/Err _) sq)))
+           (st (gen 2 2000 2 16 44100))
+           (parts (audio/split-channels st))
+           (just (bits->f64 4602678819172646911)))
+      (and (near (audio/peak-dbfs sq) 0.0 0.001)
+        (near (audio/rms-dbfs sq) 0.0 0.001)
+        (near (audio/peak-dbfs half) -6.0206 0.01)
+        (f64< (audio/peak-dbfs (gen 0 100 1 16 8000)) -1.0e300)
+        (near (audio/channel-peak-dbfs st 1) (audio/channel-peak-dbfs st 1) 0.0001)
+        (fx= (len parts) 2)
+        (fx= (pcm/pcm-sample (car (cdr parts)) 7 0) (pcm/pcm-sample st 7 1))
+        (match (audio/merge-channels parts) ((res/Ok q) (pcm/pcm-equal q st)) ((res/Err _) nil))
+        (res/err-p (audio/merge-channels (list (gen 2 10 1 16 8000) (gen 2 11 1 16 8000))))
+        (fx= (pcm/pcm-sample (audio/mixdown st) 5 0)
+             (let ((s (fx+ (pcm/pcm-sample st 5 0) (pcm/pcm-sample st 5 1)))) (if (fx< s 0) (fx- (fx/ (fx+ (fx- s) 1) 2)) (fx/ (fx+ s 1) 2))))
+        (match (audio/to-float st 32) ((res/Ok fq) (match (audio/to-int fq 16) ((res/Ok q) (pcm/pcm-equal q st)) ((res/Err _) nil))) ((res/Err _) nil))
+        (fx= (m/f64-round-int just) 0)
+        (fx= (m/f64-round-int (f64* just -1.0)) 0)
+        (fx= (m/f64-round-int 0.5) 1)
+        (fx= (m/f64-round-int -0.5) -1)
+        (fx= (m/f64-round-int 1.4999999999999998) 1)
+        (fx= (m/f64-round-int -2251799813685248.5) -2251799813685249)
+        (fx= (m/f64-round-int 4503599627370494.5) 4503599627370495)
+        (fx= (m/f64-round-int 4503599627370495.0) 4503599627370495)
+        (match (audio/to-int (fpcm 1 64 (list (f64/ just 32768.0) (f64/ (f64* just -1.0) 32768.0) (f64/ 0.5 32768.0) (f64/ -0.5 32768.0) 1.0 -1.0)) 16)
+          ((res/Ok q) (equal (pcm/pcm-samples q) (i64-vec-from-list (list 0 0 1 -1 32767 -32768)))) ((res/Err _) nil))
+        (match (audio/convert-bits st 24) ((res/Ok q) (match (audio/convert-bits q 16) ((res/Ok r) (pcm/pcm-equal r st)) ((res/Err _) nil))) ((res/Err _) nil))
+        (match (audio/resample-linear st 48000) ((res/Ok q) (and (fx= (pcm/pcm-rate q) 48000) (fx= (pcm/pcm-frames q) 2177))) ((res/Err _) nil))
+        (match (audio/resample-sinc (gen 1 3000 1 16 48000) 16000)
+          ((res/Ok q) (and (fx= (pcm/pcm-frames q) 1000) (fx< (fx- (pcm/pcm-sample q 500 0) (pcm/pcm-sample (gen 1 3000 1 16 48000) 1500 0)) 300)))
+          ((res/Err _) nil))
+        (match (audio/resample-sinc st 32000) ((res/Ok q) (near (audio/rms-dbfs q) (audio/rms-dbfs st) 0.5)) ((res/Err _) nil))
+        (res/err-p (audio/resample-linear st 0)))))
+
+  ;; A wide final lane must keep the preceding channels in the rounded mean.
+  (def test-mixdown-wide-lanes () -> bool
+    (match (pcm/pcm-int 48000 3 32 (i64-vec-from-list (list 10 20 2147483648 -10 -20 -2147483649)))
+      ((res/Err _) nil)
+      ((res/Ok p)
+       (let ((mono (audio/mixdown p)))
+         (and (fx= (pcm/pcm-sample mono 0 0) 715827893)
+              (fx= (pcm/pcm-sample mono 1 0) -715827893))))))
+
+  ;; Tests flac_lpc math, Tukey window, and quantizer safety on NaN/Inf and out-of-range parameters.
+  (def test-lpc-bounds () -> bool
+    (let* ((nan (f64/ 0.0 0.0))
+           (pinf (f64/ 1.0 0.0))
+           (ninf (f64/ -1.0 0.0))
+           (c-nan (m/f64-cos nan))
+           (c-inf (m/f64-cos pinf))
+           (s-inf (m/f64-sin ninf))
+           (tw-big (m/tukey 16 4.0))
+           (tw-neg (m/tukey 16 -2.0))
+           (tw-nan (m/tukey 16 nan))
+           (tw-zero (m/tukey 0 0.5))
+           (tw-nneg (m/tukey -4 0.5))
+           (tw-one (m/tukey 1 1.0))
+           (q-nan1 (m/quantize (f64-vec-from-list (list 1.0 nan)) 2 12))
+           (q-nan2 (m/quantize (f64-vec-from-list (list nan 1.0)) 2 12))
+           (q-inf (m/quantize (f64-vec-from-list (list 1.0 pinf)) 2 12))
+           (q-bad-ord (m/quantize (f64-vec-from-list (list 1.0)) 4 12))
+           (q-bad-prec (m/quantize (f64-vec-from-list (list 1.0)) 1 1))
+           (tw-over (m/tukey 33554433 0.5))
+           (ax (i64-vec-make 16 100))
+           (aw (f64-vec-make 16 1.0))
+           (aw-short (f64-vec-make 4 1.0))
+           (aw-inf (f64-vec-make 16 pinf)))
+      (and (fx= (m/f64-floor-int nan) 0)
+           (fx= (m/f64-floor-int pinf) 0)
+           (fx= (m/f64-floor-int ninf) 0)
+           (fx= (m/f64-floor-int 1.0e300) 4503599627370496)
+           (fx= (m/f64-floor-int -1.0e300) -4503599627370496)
+           (fx= (m/f64-round-int nan) 0)
+           (not (f64= c-nan c-nan))
+           (not (f64= c-inf c-inf))
+           (not (f64= s-inf s-inf))
+           (fx= (f64-vec-len tw-big) 16)
+           (fx= (f64-vec-len tw-neg) 16)
+           (fx= (f64-vec-len tw-nan) 16)
+           (fx= (f64-vec-len tw-zero) 0)
+           (fx= (f64-vec-len tw-nneg) 0)
+           (fx= (f64-vec-len tw-over) 0)
+           (fx= (f64-vec-len tw-one) 1)
+           (fx= (car q-nan1) -1)
+           (fx= (car q-nan2) -1)
+           (fx= (car q-inf) -1)
+           (fx= (car q-bad-ord) -1)
+           (fx= (car q-bad-prec) -1)
+           ;; flac_lpc/analyze bounds and non-finite autocorrelation guards
+           (fx= (m/lpcset-order (m/analyze ax 0 16 aw -1)) 0)
+           (fx= (m/lpcset-order (m/analyze ax 0 -5 aw 4)) 0)
+           (fx= (m/lpcset-order (m/analyze ax -1 16 aw 4)) 0)
+           (fx= (m/lpcset-order (m/analyze ax 10 16 aw 4)) 0)
+           (fx= (m/lpcset-order (m/analyze ax 0 16 aw-short 4)) 0)
+           (fx= (m/lpcset-order (m/analyze ax 0 16 aw-inf 4)) 0)
+           (fx<= (m/lpcset-order (m/analyze ax 0 16 aw 32)) 15)
+           ;; flac_meta/u64be-at bounds guards
+           (fx= (fm/u64be-at "abc" 0) -1)
+           (fx= (fm/u64be-at "01234567" -1) -1)
+           (fx= (fm/u64be-at "01234567" 1) -1)))))

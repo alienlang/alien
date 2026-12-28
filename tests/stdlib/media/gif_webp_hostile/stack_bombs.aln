@@ -1,0 +1,135 @@
+;;; O(1)-stack VP8L, BMP RLE and GIF extension cases and RLE wraparound checks.
+
+(module gif_webp_hostile.stack_bombs
+  (export crafted-vp8l-o1-stack crafted-bmp-gif-o1-stack crafted-vp8l-meta-huff-o1-stack crafted-bmp-rle-wrap
+    crafted-bmp-rle-prealloc-bomb crafted-vp8l-enc-o1-stack)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import webp_lossless :as webp)
+  (import webp_encode_huff :as weh)
+  (import bmp :as bmp)
+  (import bmp_rle :as rle)
+  (import gif_webp_hostile.fixtures :only (ok u16 make-bmp))
+  (import gif_webp_hostile.vp8l_w9 :only (w9-noise-img))
+
+  ;; Writes n low bits of val into affine u8-vec dst starting at bit position pos.
+  (def- vp8l-put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) dst
+      (let* ((bi (fxshr pos 3)) (sh (fxand pos 7)))
+        (vp8l-put-bits (u8-vec-set dst bi (fxor (u8-vec-ref dst bi) (fxshl (fxand val 1) sh)))
+                       (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
+
+  ;; Sets n consecutive 1 bits in affine u8-vec dst starting at bit position pos.
+  (def- vp8l-put-ones ((dst !u8-vec) (pos i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) dst
+      (let* ((bi (fxshr pos 3)) (sh (fxand pos 7)))
+        (vp8l-put-ones (u8-vec-set dst bi (fxor (u8-vec-ref dst bi) (fxshl 1 sh))) (fx+ pos 1) (fx- n 1)))))
+
+  ;; Regression: 128x96 VP8L with 12,287 1-bit LZ77 matches (len=1, dist=1) must decode in O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def crafted-vp8l-o1-stack () -> bool
+    (let* (((b0 !u8-vec) (u8-vec-make 1600 0))
+           ((b1 !u8-vec) (vp8l-put-bits b0 0 0 3))
+           ((b2 !u8-vec) (vp8l-put-bits b1 3 0 1))
+           ((b3 !u8-vec) (vp8l-put-bits b2 4 0 4))
+           ((b4 !u8-vec) (vp8l-put-bits b3 8 0 3))
+           ((b5 !u8-vec) (vp8l-put-bits b4 11 1 3))
+           ((b6 !u8-vec) (vp8l-put-bits b5 14 0 3))
+           ((b7 !u8-vec) (vp8l-put-bits b6 17 1 3))
+           ((b8 !u8-vec) (vp8l-put-bits b7 20 0 1))
+           ((b9 !u8-vec) (vp8l-put-bits b8 21 0 1))
+           ((b10 !u8-vec) (vp8l-put-bits b9 22 1 1))
+           ((b11 !u8-vec) (vp8l-put-bits b10 23 127 7))
+           ((b12 !u8-vec) (vp8l-put-bits b11 30 1 1))
+           ((b13 !u8-vec) (vp8l-put-bits b12 31 106 7))
+           ((b14 !u8-vec) (vp8l-put-bits b13 38 0 1))
+           ((b15 !u8-vec) (vp8l-put-bits b14 39 1 1))
+           ((b16 !u8-vec) (vp8l-put-bits b15 40 12 7))
+           ((b17 !u8-vec) (vp8l-put-bits b16 47 1 4))
+           ((b18 !u8-vec) (vp8l-put-bits b17 51 1 4))
+           ((b19 !u8-vec) (vp8l-put-bits b18 55 5 3))
+           ((b20 !u8-vec) (vp8l-put-bits b19 58 255 8))
+           ((b21 !u8-vec) (vp8l-put-bits b20 66 9 4))
+           ((b22 !u8-vec) (vp8l-put-ones b21 71 12287))
+           (payload (bytes-from-tvec b22 0 1560))
+           (hdr (fxor 127 (fxshl 95 14)))
+           (n (fx+ (len payload) 5))
+           (pad (fxand n 1))
+           (raw (cat "RIFF" (bytes-u32 (fx+ (fx+ n pad) 12)) "WEBPVP8L" (bytes-u32 n)
+                     (bytes-byte 47) (bytes-u32 hdr) payload (if (fx= pad 0) "" (bytes-byte 0)))))
+      (match (webp/webp-lossless-decode raw)
+        ((res/Ok im) (and (fx= (img/image-width im) 128) (fx= (img/image-height im) 96)))
+        ((res/Err _) nil))))
+
+  ;; Repeats byte string s n times using an affine strbuf.
+  (def- rep-strbuf ((sb !strbuf) (s str) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-strbuf (strbuf-push-str! sb s) s (fx- n 1))))
+
+  ;; Regressions: 4,000 RLE8 EOL escapes (bmp_rle) and 4,000 GIF comment extensions (gif_decode)
+  ;; must decode in O(1) stack on Wasm32 --wasm-no-tail-call without RangeError.
+  (def crafted-bmp-gif-o1-stack () -> bool
+    (let* ((rle-s (cat (rep-strbuf (strbuf-new 8192) (cat (bytes-byte 0) (bytes-byte 0)) 4000)
+                       (bytes-byte 0) (bytes-byte 1)))
+           (bmp-ok (match (rle/decode-rle rle-s 0 (len rle-s) 1 4001 nil 8192)
+                     ((res/Ok v) (fx= (u8-vec-len v) 4001))
+                     ((res/Err _) nil)))
+           (gif-hdr (cat "GIF89a" (u16 1) (u16 1) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+           (gif-ext (cat (bytes-byte 33) (bytes-byte 254) (bytes-byte 0)))
+           (gif-raw (cat gif-hdr (rep-strbuf (strbuf-new 16384) gif-ext 4000) (bytes-byte 59)))
+           (gif-ok (match (gif/gif-decode-frames gif-raw)
+                     ((res/Ok _) nil)
+                     ((res/Err e) (equal e "gif: no images")))))
+      (and bmp-ok gif-ok)))
+
+  ;; Populates synthetic literal token stream for Meta-Huffman O(1)-stack regression.
+  (def- fill-meta-toks ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) v
+      (fill-meta-toks (i32-vec-set v i (fxor (fxshl (fxand i 255) 8) (fxand (fx* i 7) 255))) (fx+ i 1) n)))
+
+  ;; Regression: 4,096 tile-rows in webp_encode_huff/build-meta-huff-opts must stay O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def crafted-vp8l-meta-huff-o1-stack () -> bool
+    (let* ((w 16) (h 16384) (n (fx* w h))
+           (ta (fill-meta-toks (i32-vec-make n 0) 0 n))
+           (tb (i32-vec-make n 0))
+           (mr (weh/build-meta-huff-opts (weh/log2-mant-lut) ta tb n w h 0 2 524288 1000000000)))
+      (fx>= (weh/metares-k mr) 1)))
+
+  ;; Regression: bmp_rle/decode-rle must reject 61-bit p+2 wraparound without raising.
+  (def crafted-bmp-rle-wrap () -> bool
+    (let ((fxmax 1152921504606846975))
+      (and (res/err-p (rle/decode-rle "abcd" (fx- fxmax 1) 4 1 1 nil 10))
+           (res/err-p (rle/decode-rle "abcd" fxmax 4 1 1 nil 10))
+           (res/err-p (rle/decode-rle "abcd" -1 4 1 1 nil 10))
+           (res/err-p (rle/decode-rle "abcd" 0 10 1 1 nil 10)))))
+
+  ;; Regression: malformed/truncated 4096x2048 RLE8/RLE4 streams must reject in validate-rle BEFORE allocating the
+  ;; 8 MiB index vector (otherwise a 60-byte truncated BMP OOM-crashes a 4 MiB Wasm32 sandbox).
+  (def crafted-bmp-rle-prealloc-bomb () -> bool
+    (let* ((pal (bytes-u32 0))
+           (trunc-rle8 (make-bmp 4096 2048 8 1 1 pal (cat (bytes-byte 0) (bytes-byte 0))))
+           (oob-rle4 (make-bmp 4096 2048 4 2 1 pal (cat (bytes-byte 0) (bytes-byte 2) (bytes-byte 1))))
+           (bad-abs (cat (bytes-byte 0) (bytes-byte 10) (bytes-byte 1) (bytes-byte 2))))
+      (and (match (bmp/bmp-decode trunc-rle8)
+             ((res/Err e) (equal e "bmp: truncated or oversized RLE stream"))
+             (_ nil))
+           (match (bmp/bmp-decode oob-rle4)
+             ((res/Err e) (equal e "bmp: truncated RLE delta"))
+             (_ nil))
+           (match (rle/decode-rle bad-abs 0 (len bad-abs) 4096 2048 nil 100)
+             ((res/Err e) (equal e "bmp: invalid RLE absolute run"))
+             (_ nil)))))
+
+  ;; Regression: VP8L encoder presets 1..6 on 32x32 noise exercise all 6 single-loop tile scorers
+  ;; (pred-sad7, pred-sad1, pred-lut7a, pred-lut7b, cc-stats, cc-tile-gain) in O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def crafted-vp8l-enc-o1-stack () -> bool
+    (let* ((lim (c/codec-default-limits))
+           (im (w9-noise-img 32 32 0 1024 424242 (u8-vec-make 4096 0)))
+           (p1 (img/image-equal? im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 1 nil t 0 0) lim))))))
+           (p2 (img/image-equal? im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 2 nil t 0 0) lim))))))
+           (p3 (img/image-equal? im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 3 nil t 0 0) lim))))))
+           (p4 (img/image-equal? im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 4 nil t 0 0) lim))))))
+           (p5 (img/image-equal? im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 5 nil t 0 0) lim))))))
+           (p6 (img/image-equal? im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 6 nil t 0 0) lim)))))))
+      (and p1 p2 p3 p4 p5 p6))))

@@ -1,0 +1,114 @@
+;;; Result unwrappers, test signals, the output digest and four-section SOS fixtures for the dsp suite.
+
+(module dsp.fixtures
+  (export near? okv okf oks okm err? noise tone max-diff digest mk-sos4 fill-range! affine-vec! hash-par64!
+    set-p7-clicks! set-bend-clicks!)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (gen-loop))
+
+  ;; |a - b| <= tol.
+  (def near? ((a f64) (b f64) (tol f64)) -> bool
+    (not (f64> (dc/dsp-fabs (f64- a b)) tol)))
+
+  ;; Unwraps an Ok vector.
+  (def okv ((x (res/Result f64-vec str)) (tag str)) -> f64-vec
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps an Ok scalar.
+  (def okf ((x (res/Result f64 str)) (tag str)) -> f64
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps an Ok cascade.
+  (def oks ((x (res/Result dsp/Sos str)) (tag str)) -> dsp/Sos
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok frames.
+  (def okm ((x (res/Result dsp/DspFrames str)) (tag str)) -> dsp/DspFrames
+    (match x ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; t iff x is an Err.
+  (def err? ((x (res/Result f64-vec str))) -> bool
+    (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; n deterministic noise samples from seed.
+  (def noise ((n i64) (seed i64)) -> f64-vec
+    (gen-loop (f64-vec-make n 0.0) 0 n seed))
+
+  ;; Sum of harmonics 1..nh with amplitudes 1/h at f Hz (phase offset h radians).
+  (def- tone-at ((i i64) (f f64) (sr f64) (h i64) (nh i64) (acc f64)) -> f64
+    (if (fx> h nh)
+      acc
+      (tone-at i f sr (fx+ h 1) nh
+               (f64+ acc (f64* (f64/ 1.0 (f64 h)) (mp/sin (f64+ (f64/ (f64* (f64* (dc/dsp-two-pi) (f64* (f64 h) f)) (f64 i)) sr) (f64 h))))))))
+
+  ;; Fills dst with a harmonic tone.
+  (def- tone-loop ((dst !f64-vec) (i i64) (n i64) (f f64) (sr f64) (nh i64)) -> !f64-vec
+    (if (fx>= i n) dst (tone-loop (f64-vec-set dst i (tone-at i f sr 1 nh 0.0)) (fx+ i 1) n f sr nh)))
+
+  ;; n samples of a harmonic tone.
+  (def tone ((n i64) (f f64) (sr f64) (nh i64)) -> f64-vec
+    (tone-loop (f64-vec-make n 0.0) 0 n f sr nh))
+
+  ;; Largest |a[i] - b[i]| over i in [lo, hi).
+  (def max-diff ((a f64-vec) (b f64-vec) (i i64) (hi i64) (m f64)) -> f64
+    (if (fx>= i hi) m (max-diff a b (fx+ i 1) hi (dc/dsp-fmax m (dc/dsp-fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))))
+
+  ;; Appends every lane's IEEE bits to the digest builder.
+  (def- push-vec ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-vec (strbuf-push-f64! sb (f64-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Lowercase hex digit for a nibble.
+  (def- hex-ch ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Lowercase hex of a raw digest.
+  (def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i)) ((s1 !strbuf) (strbuf-push-byte! sb (hex-ch (fxshr b 4)))))
+        (hex-loop s (fx+ i 1) n (strbuf-push-byte! s1 (hex-ch (fxand b 15)))))))
+
+  ;; SHA-256 hex over the exact bits of every vector in vs.
+  (def digest ((vs (list f64-vec)) (sb !strbuf)) -> str
+    (if (null vs)
+      (let ((d (sha256 (strbuf-to-str sb)))) (hex-loop d 0 (len d) (strbuf-new 64)))
+      (digest (cdr vs) (push-vec sb (car vs) 0 (f64-vec-len (car vs))))))
+
+  ;; Builds a 4-section Sos from a flat 24-element coefficient list.
+  (def mk-sos4 ((l (list f64))) -> dsp/Sos
+    (oks (dsp/dsp-sos-new (f64-vec-from-list l)) "s4"))
+
+  ;; Fills dst[i..end) with constant v in place.
+  (def fill-range! ((dst !f64-vec) (i i64) (end i64) (v f64)) -> !f64-vec
+    (if (fx>= i end) dst (fill-range! (f64-vec-set dst i v) (fx+ i 1) end v)))
+
+  ;; Applies affine transform a*dst[i] + b across dst[i..n) in place.
+  (def affine-vec! ((dst !f64-vec) (i i64) (n i64) (a f64) (b f64)) -> !f64-vec
+    (if (fx>= i n) dst (affine-vec! (f64-vec-set dst i (f64+ (f64* a (f64-vec-ref dst i)) b)) (fx+ i 1) n a b)))
+
+  ;; Filters x through s via dsp-sos-filter and appends the 32-byte SHA-256 of its exact IEEE-754 output bits to sb.
+  (def hash-par64! ((sb !strbuf) (s dsp/Sos) (x f64-vec) (tag str)) -> !strbuf
+    (let* ((y (okv (dsp/dsp-sos-filter s x) tag))
+           (n (f64-vec-len y))
+           (d (sha256 (strbuf-to-str (push-vec (strbuf-new (fx* 8 n)) y 0 n)))))
+      (strbuf-push-str! sb d)))
+
+  ;; Populates periodic cancelled 1e16 clicks at off+17+8j (j=0..39) for the 14-sample quiet-gap witness P7.
+  (def set-p7-clicks! ((x !f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j 40)
+      x
+      (let* ((idx (fx+ 2046 (fx+ 17 (fx* 8 j))))
+             ((x1 !f64-vec) (f64-vec-set x idx 1.0e16))
+             ((x2 !f64-vec) (f64-vec-set x1 (fx+ idx 1) -1.0e14)))
+        (set-p7-clicks! x2 (fx+ j 1)))))
+
+  ;; Populates cancelled 1e18 clicks every 7 samples starting at base (j=0..n-1) for bend-edge pole 0.8492 witnesses.
+  (def set-bend-clicks! ((x !f64-vec) (base i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n)
+      x
+      (let* ((idx (fx+ base (fx* 7 j)))
+             ((x1 !f64-vec) (f64-vec-set x idx 1.0e18))
+             ((x2 !f64-vec) (f64-vec-set x1 (fx+ idx 1) -8.492e17)))
+        (set-bend-clicks! x2 base (fx+ j 1) n)))))
