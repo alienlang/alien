@@ -303,7 +303,12 @@
           (print (s/trim (at jr 1)))
           (run-jvm-classes wd java jdir args (cdr classes)))))))
 
-;; Compile and run the live -Xcheck:jni JVM E2E and handle-churn suites.
+;; Write each named request into wd and return the paths in order.
+(def- write-reqs ((wd str) (xs (list (pair str str)))) -> (list str) !fs
+  (if (null xs) nil
+    (let* ((p (sh/path-join wd (car (car xs)))) (_ (write-file p (cdr (car xs))))) (cons p (write-reqs wd (cdr xs))))))
+
+;; Compile and run the live -Xcheck:jni JVM E2E, rescue and handle-churn suites.
 (def- run-jvm-e2e ((wd str) (java str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((jdir (sh/path-join wd "java"))
          (cdir (sh/path-join jdir "com/alien/dbmobile"))
@@ -311,16 +316,19 @@
          (creq (sh/path-join wd "create.admq"))
          (_ (sh/mkdir-p cdir)) (_ (sh/mkdir-p dbdir))
          (_ (write-file creq (jf/build-create-admq)))
+         (reqs (write-reqs wd (jf/build-row-admqs)))
          (fn1 (sh/path-join cdir "AlienDBNative.java"))
          (fn2 (sh/path-join cdir "JniLeafSmoke.java"))
          (fn3 (sh/path-join cdir "JniHandleChurn.java"))
          (_ (write-file fn1 (jf/java-native-src)))
          (_ (write-file fn2 (jf/java-smoke-src)))
+         (fn4 (sh/path-join cdir "JniRescue.java"))
          (_ (write-file fn3 (jf/java-churn-src)))
-         (jc (sh/exec-cmd (list javac "-d" jdir fn1 fn2 fn3) "")))
+         (_ (write-file fn4 (jf/java-rescue-src)))
+         (jc (sh/exec-cmd (list javac "-d" jdir fn1 fn2 fn3 fn4) "")))
     (if (not (fx= (at jc 0) 0))
       (progn (print-err (cat "[FAIL] JVM javac:\n" (at jc 1) (at jc 2))) -1)
-      (run-jvm-classes wd java jdir (list dbdir creq) (list "JniLeafSmoke" "JniHandleChurn")))))
+      (run-jvm-classes wd java jdir (cons dbdir (cons creq reqs)) (list "JniLeafSmoke" "JniRescue" "JniHandleChurn")))))
 
 ;; One run of build_android_so.aln with the stand-in NDK under wd, whose linker's result is a copy of so.
 (def- stand-in-build ((root str) (wd str) (so str) (map-p str) (log-p str) (objs str)) -> (tuple i64 str str) !exec

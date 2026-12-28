@@ -505,7 +505,8 @@
                 (if term (fx= last 1) (not (and (fx= last 1) (fx= op 1) (fx= pass 1))))))))))
 
   ;; Emit one unseal argument tail per validated [firstLsn, replayEndLsn] pair. Each pair spans 23 bytes;
-  ;; the next pair's firstLsn is the only lookahead. Salts and log payloads never cross this boundary.
+  ;; the next pair's firstLsn is the only lookahead. Salts and log payloads never cross this boundary. dur is -1 for
+  ;; a rescue, which goes on as a required LSN of -1: every log may end early, and a recorded end still bounds it.
   (def- replay-tails ((in int) (cur i64) (rem i64) (cut i64) (dur i64) (sc int)
                       (out int) (cap i64) (p i64)) -> i64 !ffi
     (if (or (fx< p 0) (fx= rem 0))
@@ -513,10 +514,10 @@
       (let* ((next (fx+ cur 23)) (more (fx> rem 1))
              (first (read-i64 in (fx+ cur 6))) (end (read-i64 in (fx+ cur 15)))
              (nf (if more (read-i64 in (fx+ next 6)) 0)))
-        (if (not (fx= (ws/web-plan-seal-log-window (if more 1 0) end nf dur sc 20) 0))
+        (if (not (fx= (ws/web-plan-seal-log-window (if more 1 0) end nf (if (fx< dur 0) 0 dur) sc 20) 0))
           -1
           (let* ((p (mw-i64 out cap (mw-i64 out cap (mw-list out cap p 6) first) cut))
-                 (p (mw-i64 out cap (mw-i64 out cap p (read-u64 sc 0)) (read-i64 sc 8)))
+                 (p (mw-i64 out cap (mw-i64 out cap p (if (fx< dur 0) -1 (read-u64 sc 0))) (read-i64 sc 8)))
                  (p (mw-bool out cap p (fx= (read-u32 sc 16) 1))))
             (replay-tails in next (fx- rem 1) cut dur sc out cap (mw-num out cap p 1000000)))))))
 
@@ -528,16 +529,17 @@
            (fx< (mv-i64 in n (fx+ cur 5) -1) 0) (fx< (mv-i64 in n (fx+ cur 14) -1) 0)) nil)
       (t (replay-ring-p in n (fx+ cur 23) (fx- rem 1)))))
 
-  ;; Op 39: plan [cut, durable, pairs] once per OPEN, with at most 16 pairs (empty ring is valid).
-  (def- ctl-replay ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
-    (let ((cut (mv-i64 in n 5 -1)) (dur (mv-i64 in n 14 -1)))
-      (if (or (fx< cut 0) (fx< dur 0) (not (list-eq-p in n 0 3))
+  ;; Op 39: plan [cut, durable, pairs, rescue?] once per OPEN, with at most 16 pairs (empty ring is valid).
+  (def- ctl-replay ((in int) (n0 i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (let* ((four (list-eq-p in n0 0 4)) (n (if four (fx- n0 1) n0))
+           (flag (if four (read-u8 in n) 1)) (cut (mv-i64 in n 5 -1)) (dur (mv-i64 in n 14 -1)))
+      (if (or (fx< cut 0) (fx< dur 0) (not (list-ge-p in n0 0 3)) (fx> (read-u32 in 1) 4) (fx< flag 1) (fx> flag 2)
               (not (list-ge-p in n 23 0)))
         -1
         (let ((cnt (read-u32 in 24)))
           (if (or (fx> cnt 16) (not (replay-ring-p in n 28 cnt)))
             -1
-            (replay-tails in 28 cnt cut dur sc out cap (mw-list out cap 0 cnt)))))))
+            (replay-tails in 28 cnt cut (if (fx= flag 2) -1 dur) sc out cap (mw-list out cap 0 cnt)))))))
 
   ;; Handle op 10: [hdr24, frameLen, expLsn] -> {opcode, plen, flsn} MvRec or MvInt rc; MvNull when expLsn is
   ;; not null/absent, a u60 MvInt, or a non-negative safe-integer JS Number (checked before the frame).
@@ -943,23 +945,31 @@
           (wc/copy-b! sc 16 sc 8 0 16) (write-u8 sc 32 1) (write-u8 sc 64 2)
           (mw-span out cap 0 6 sc 72)))))
 
-  ;; Encode a seal prefix: Q = u60, I = u32, L = slot length, M = replay mode, S = salt24, N = counted name.
+  ;; Encode a seal prefix: Q = u60, R = a required LSN (a u60, or -1 for a rescue), I = u32, L = slot length,
+  ;; M = replay mode, S = salt24, N = counted name.
   ;; E is an inclusive bigint end: negative means unbounded (also accepts negative safe Numbers), else add one.
   ;; Only fixed layouts reach this cursor. The longest is 24 + 4 + 16 * 32 = 540 bytes.
   (def- seal-fields ((in int) (n i64) (cur i64) (fmt str) (i i64) (cnt i64) (sc int) (p i64)) -> i64 !ffi
     (if (fx= i cnt)
       (if (fx= cur n) p -1)
-      (let* ((k (byte fmt i)) (end (fx= k 69)) (q (or end (fx= k 81))) (name (fx= k 78)))
+      (let* ((k (byte fmt i))
+             (end (fx= k 69))
+             (req (fx= k 82))
+             (q (or end req (fx= k 81)))
+             (name (fx= k 78)))
         (if (not (or name (fx= k 83)))
           (let ((v (cond (end (let ((e (mv-int in n cur 0)))
                                 (cond ((fx< e 0) 0)
                                       ((or (not (mv-int-p in n cur)) (fx= e (dbt/DB-U60-MAX))) -1)
                                       (t (fx+ e 1)))))
-                         (q (mv-int in n cur -1)) (t (mv-f64-int in n cur nil -1))))
+                         (req (mv-int in n cur -2)) (q (mv-int in n cur -1)) (t (mv-f64-int in n cur nil -1))))
                 (mx (cond (q (dbt/DB-U60-MAX)) ((fx= k 76) 65536) ((fx= k 77) 2) (t 4294967295))))
-            (if (or (not (within-p v mx))) -1
+            (if (not (between-p v (if req -1 0) mx)) -1
               (progn
-                (if q (write-u64 sc p v) (write-u32-le! sc p v))
+                (cond
+                  ((fx< v 0) (write-i64 sc p v))
+                  (q (write-u64 sc p v))
+                  (t (write-u32-le! sc p v)))
                 (seal-fields in n (fx+ cur 9) fmt (fx+ i 1) cnt sc (fx+ p (if q 8 4))))))
           (let* ((l (mv-sp-len in n cur)) (dst (if name (fx+ p 4) p)))
             (if (or (fx< l 0) (not (fx= (read-u8 in cur) (if name 5 6)))
@@ -974,7 +984,7 @@
   (def- seal-prefix ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let* ((fmt (case op
                   (40 "SIQSQSQSQSQSQSQSQSQSQSQSQSQSQSQSQS") (41 "LL") (42 "SIN") (43 "N")
-                  (45 "QSQQI") (50 "QSQQQEMI") (else "S")))
+                  (45 "QSQQI") (50 "QSQQREMI") (else "S")))
            (cnt (wire-word in n 0 7)))
       (if (or (fx<= cnt 0) (fx> cnt (len fmt))
               (not (fx= cnt (if (fx= op 40) (fx+ 2 (fx* 2 (mv-f64-int in n 34 nil -1))) (len fmt)))))

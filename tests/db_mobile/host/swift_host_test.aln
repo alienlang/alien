@@ -305,6 +305,7 @@ func opens() async throws {
     (\"0\", { try await $0.open(name: $1, requireWritable: false) }), (\"1\", { try await $0.open(name: $1) }),
     (\"0 2 1 2 \" + hex(try AlienDBSearchDef.encodeOpenDefs(defs)), { try await $0.open(name: $1, options: options) }),
     (\"1 0 0 0 nil\", { try await $0.open(name: $1, options: AlienDBOpenOptions()) }),
+    (\"0 0 3 0 nil\", { try await $0.open(name: $1, options: AlienDBOpenOptions(requireWritable: false, openVerify: .rescue)) }),
     (\"0 \\(keys) 77 \\(hex(bytes(100))) 88\", { try await $0.openSealed(name: $1, seal: key, requireWritable: false) }),
     (\"1 \\(keys) 0 nil 0\", { try await $0.openSealed(name: $1, seal: plain) }),
   ]

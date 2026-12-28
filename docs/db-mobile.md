@@ -266,6 +266,27 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
 
 ## 3. Platform Quickstarts
 
+### 3.0 My Database Does Not Open
+
+An open that fails with `database-corrupt` (`CORRUPT` in Kotlin, `.corrupt` in Swift, status
+-6 in C) changes nothing. One cause is a log that lost its last writes in a power cut. A rescue open can then show the
+state before the first lost write. It is never automatic, and it is always read-only.
+
+1. Do not delete or recreate the database. Close it, and copy all its files, with the keys if it is sealed.
+2. Open it with `openVerify: 'rescue'` on the Web, `OpenOptions(requireWritable = false, openVerify = OpenVerify.RESCUE)` in
+   Kotlin, `AlienDBOpenOptions(requireWritable: false, openVerify: .rescue)` in Swift, or `ADM_OPEN_VERIFY_RESCUE` in C.
+3. Call `stats()`. When `publishedLsn` is below `durableFrontier`, the writes with the log numbers from
+   `publishedLsn + 1` to `durableFrontier` are missing, and at least one of them is lost. Writes after `durableFrontier`
+   are not shown either, although some may still be in the files. Tell the user that the newest changes are missing.
+4. Read the rows with queries and write them to a new database with another name. Check it before you delete the old one.
+5. Create search and vector indexes again in the new database. The sync state of a rescued database cannot be used: let
+   the new one join the group with an empty database and sync first, then add the rows that the group does not have.
+
+- What a rescue shows is a state that the database really had. Up to the gap, checksums, seals and limits are as strict as in every open. After the gap the engine does not check the contents of plain logs, because it shows none of them. Their size limits still apply when the host loads them. Sealed hosts still unseal every listed log first, so a sealed log that does not authenticate can still refuse the open.
+- It refuses a database when a checkpoint file is damaged, because then it cannot tell what is missing. A damaged last manifest is not always fatal: the older manifest can still be used when no newer log holds a frame. If one does, the open refuses rather than silently showing the older state.
+- `openSealed` in Kotlin and Swift has no such option yet. In C use `adm_db_open_sealed_with_opts2`; on the Web pass `seal`
+  as usual.
+
 ### 3.1 Web (Zero-Dependency ESM + Dedicated Worker + OPFS)
 
 Package directory: [`ext/db_mobile/web/`](../ext/db_mobile/web/) (`package.json`, `index.mjs`, `index.d.ts`, [`worker.mjs`](../ext/db_mobile/web/worker.mjs), [`opfs_adapter.mjs`](../ext/db_mobile/web/opfs_adapter.mjs), `wasm_bridge.mjs`, [`admp_codec.mjs`](../ext/db_mobile/web/admp_codec.mjs)).

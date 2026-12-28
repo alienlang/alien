@@ -314,7 +314,7 @@ export class AlienDBWorkerHost {
       return fallback();
     }
   }
-  async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, state = {}) {
+  async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, state = {}, verify) {
     const slots = [ctx.slot0Bytes, ctx.slot1Bytes], valid = slots.filter(C.isAdmnStructurallyValid);
     C.need(!valid.length || valid.some(C.isSealedManifestSlotBytes) === !!sealSnap || null,
       'unsupported-profile', 'only a sealed db has a seal key');
@@ -323,7 +323,7 @@ export class AlienDBWorkerHost {
     state.sealKr = sb.openKeyring(sealSnap);
     const pk = sb.selectAndOpenManifest(state.sealKr, sealSnap.minGeneration ?? 0n, slots[0], slots[1]);
     state.sealLogs = pk.logs;
-    const tails = C.wcCtl(39, [pk.cutLsn, pk.durableFrontier, pk.logs.map((l) => [l.firstLsn, l.replayEndLsn])]);
+    const tails = C.wcCtl(39, [pk.cutLsn, pk.durableFrontier, pk.logs.map((l) => [l.firstLsn, l.replayEndLsn]), verify === 3n]);
     if (!Array.isArray(tails) || tails.length !== pk.logs.length) throw dbErr('database-corrupt', 'seal ring');
     const windows = new Map();
     // First entry wins on duplicate seqs.
@@ -349,7 +349,7 @@ export class AlienDBWorkerHost {
         const { mode: dm, cls: dc, heapBudget: hb } = ctx.rec, aCls = this._probeCls(dm);
         const pol0 = C.planOpenPolicy((ctx.quarantined ? 1 : 0) | (ctx.isUnstable ? 2 : 0), dm, dc, aCls);
         if (pol0 === -2) throw dbErr('durability-unavailable', 'unstable requires writable');
-        const { slots, windows } = await this._openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, sealSt);
+        const { slots, windows } = await this._openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, sealSt, obTail[0]);
         const mod = await this._resolveWasm(profile, wasmSrc, wasmUrl);
         let freeBytes, inc;
         const replay = async (retry) => {
@@ -451,8 +451,7 @@ export class AlienDBWorkerHost {
         const seq = C.parseLogSeq(sn); if (seq === null) throw dbErr('database-corrupt', `suspect ${sn}`);
         const rv = await this.adapter._readFileVal(ctx.ed.edDir, sn);
         let raw = C.need(rv.kind === 'ok' ? rv.bytes : null, 'persist-failed', `read ${sn}`);
-        if (sb && raw.byteLength >= 100 && sb.isSealedMagic(raw))
-          try { raw = sb.checkHigherUnlistedLog(kr, seq, raw); } catch {}
+        if (sb) raw = sb.checkHigherUnlistedLog(kr, seq, raw); // Every error refuses the open; a torn header is an empty log.
         samps.push([seq, raw]);
       }
       [maxSeq, maxCk, , , suspects, moreObs] = execOk(br, OP.INSPECT, [null, samps, 64n]);

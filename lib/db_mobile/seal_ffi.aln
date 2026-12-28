@@ -424,6 +424,8 @@
 
   ;; Core full sealed log unseal via scan-sealed-log, emitting unsealed ADML bytes for OP-LOAD.
   ;; req = LE64(seq) || salt[24] || LE64(first) || LE64(cut) || LE64(req_lsn) || LE64(end_p1) || LE32(end_rec) || LE32(max_f) || raw.
+  ;; A req_lsn lane of all ones is -1, the rescue of the hosts: no frame must be present. Any other lane that is not
+  ;; a u60 keeps its old meaning.
   ;; Special mode end_rec == 2: run strict check-sealed-higher-unlisted-log against seq and raw, returning a
   ;; 36-byte empty unsealed ADML header iff the unlisted higher log contains ZERO authentic frames.
   (def- do-log-unseal ((kr sl/SealKeyRing) (req str)) -> (pair sl/SealKeyRing (pair i64 str))
@@ -448,7 +450,7 @@
                  ((res/Ok hdr36) (cons kr (cons (len hdr36) hdr36)))))))
           (let ((end-rec (not (fx= end-rec-raw 0)))
                 (end-lsn (if (fx<= end-p1 0) -1 (fx- end-p1 1)))
-                (eff-req (if (fx> req-lsn cut-lsn) req-lsn 0)))
+                (eff-req (cond ((and (fx= req-lsn -1) (fx= (bytes-u32-at req 48) 4294967295) (fx= (bytes-u32-at req 52) 4294967295)) -1) ((fx> req-lsn cut-lsn) req-lsn) (t 0))))
             (match (sl/scan-sealed-log kr raw seq salt first-lsn 0 eff-req end-lsn end-rec max-f)
               ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
               ((res/Ok sc)

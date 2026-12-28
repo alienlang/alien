@@ -88,9 +88,9 @@
           (vec "  (field-put! AdmJniOpenOpts defs u 0 0)\n" "" "91" "")
           (vec "  (field-put! AdmJniOpenOpts defs_len u 0 0)\n" "" "91" "")
           (vec "(or (u> mmap 2)" "(or (u> mmap 3)" "121" "OPEN PRE m=1 ol=0 mm=3 ve=0 fm=0 got=0,0 want=-1,0 same=0")
-          (vec "(u> verify 2) (u> fmt 2)" "(u> verify 3) (u> fmt 2)" "121"
-               "OPEN PRE m=1 ol=0 mm=0 ve=3 fm=0 got=0,0 want=-1,0 same=0")
-          (vec "(u> verify 2) (u> fmt 2)" "(u> verify 2) (u> fmt 3)" "121"
+          (vec "(u> verify 3) (u> fmt 2)" "(u> verify 4) (u> fmt 2)" "121"
+               "OPEN PRE m=1 ol=0 mm=0 ve=4 fm=0 got=0,0 want=-1,0 same=0")
+          (vec "(u> verify 3) (u> fmt 2)" "(u> verify 3) (u> fmt 3)" "121"
                "OPEN PRE m=1 ol=0 mm=0 ve=0 fm=3 got=0,0 want=-1,0 same=0")
           (vec "(if (!= mode 1)" "(if (!= mode 0)" "92" "")
           (vec "(if (!= mode 1)" "(if (and (!= mode 1) (< out_len 2))" "217" "")
@@ -421,7 +421,7 @@
           (vec "require_writable, mmap_override, open_verify, seg_format, io)"
                "require_writable & 0, mmap_override, open_verify, seg_format, io)" "6")
           (vec "ADM_OPEN(nativeDbOpen, PLAIN," "ADM_OPEN(nativeDbOpen, OPTS," "69")
-          (vec "nativeOpenWithOpts2, OPTS, mm, verify, fmt," "nativeOpenWithOpts2, OPTS, mm, fmt, verify," "64")
+          (vec "nativeOpenWithOpts2, OPTS, mm, verify, fmt," "nativeOpenWithOpts2, OPTS, mm, fmt, verify," "63")
           (vec "c.name, opts.require_writable, &c.keys.cfg" "c.name, opts.mmap_override + 1, &c.keys.cfg" "47")
           (vec "rc = (io[1] & ADM_JNI_PLAN_SEAL)" "rc = !(io[1] & ADM_JNI_PLAN_SEAL)" "6")
           (vec "c->name, x, y, DB_RESP" "c->name, y, x, DB_RESP" "58")

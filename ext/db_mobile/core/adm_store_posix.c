@@ -240,7 +240,7 @@ AdmStatus adm_store_init(AdmStore *store, const char *root_path, const char *con
         return ADM_ERR_BAD_ARG;
     }
     if (pthread_mutex_init(&store->mu, NULL) != 0) return ADM_ERR_IO;
-    store->slot_scratch = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+    store->slot_scratch = calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
     store->boot_known = read_linux_boot_id(store->boot_id, sizeof(store->boot_id));
     adm_store_reset_faults(store);
     return ADM_OK;
@@ -258,7 +258,7 @@ uint8_t *adm_store_borrow_slot_buf(AdmStore *store) {
         pthread_mutex_unlock(&store->mu);
         if (p != NULL) return p;
     }
-    return (uint8_t *)malloc(ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+    return malloc(ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
 }
 
 __attribute__((noinline)) void adm_store_release_slot_buf(AdmStore *store, uint8_t *buf) {

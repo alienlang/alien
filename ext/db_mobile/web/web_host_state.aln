@@ -211,7 +211,7 @@
   (def web-open-opts-validate ((is-sealed i64) (ov i64) (sf i64) (quar i64) (unst i64)
                                (dm i64) (dc i64) (a-cls i64)) -> i64
     (cond
-      ((or (fx< ov 0) (fx> ov 2) (fx< sf 0) (fx> sf 2)) -3)
+      ((or (fx< ov 0) (fx> ov 3) (fx< sf 0) (fx> sf 2)) -3)
       ((and (not (fx= is-sealed 0)) (or (fx= sf 2) (fx= ov 2))) -4)
       (t (web-plan-open-policy (fxor (if (not (fx= quar 0)) 1 0) (if (not (fx= unst 0)) 2 0))
                                dm dc a-cls 0 0 0 0)))))

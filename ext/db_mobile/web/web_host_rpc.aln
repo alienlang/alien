@@ -40,7 +40,7 @@
           (0 (vocabulary (0 "i64" "f64" "bool" "str" "bytes"))) (1 (vocabulary (0 "local" "cell" "row")))
           (2 (vocabulary (1 "insert" "upsert" "update" "delete"))) (3 (vocabulary (0 "pk" "pk-range" "scan")))
           (4 (vocabulary (0 "all" "pk-cursor" "offset"))) (5 (vocabulary (0 "none" "normal" "full")))
-          (6 (vocabulary (0 "local" "core" "search" "full"))) (7 (vocabulary (1 "full" "lazy-block")))
+          (6 (vocabulary (0 "local" "core" "search" "full"))) (7 (vocabulary (1 "full" "lazy-block" "rescue")))
           (8
            (vocabulary (1 "checkCapabilities" "setPersisted" "initCodec" "create" "open" "destroy" "newId" "write"
                           "flush" "get" "query" "search" "vectorSearch" "maintain" "setSegFormat" "maintainCheckpoint"

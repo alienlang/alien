@@ -314,6 +314,10 @@ suspend fun allOpens() {
   opens(\"open by default\", listOf(true)) { db, name -> db.open(name) }
   Fake.reset()
   opens(\"open with default options\", listOf(true, 0, 0, 0, null)) { db, name -> db.open(name, OpenOptions()) }
+  Fake.reset()
+  opens(\"open for a rescue\", listOf(false, 0, 3, 0, null)) { db, name ->
+    db.open(name, OpenOptions(requireWritable = false, openVerify = OpenVerify.RESCUE))
+  }
 }
 
 /** What the C core says about an open, from -1 on. Only one of them says that the files are damaged. */

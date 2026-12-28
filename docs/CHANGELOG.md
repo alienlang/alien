@@ -28,6 +28,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added a size check for stripped ML runtime artifacts that does not scan legacy sources.
   The gate rejects empty files and repeated path flags instead of silently replacing earlier inputs.
 
+- **Rescue open for AlienDB Mobile:** a database that no longer opens because a power cut took the end of a log can now be
+  opened for reading, so that an app can copy its rows into a new one. The app must ask for it with the new open-verify
+  option `rescue`, on Android, iOS, the Web and in C. It shows the state before the first lost write, and `stats()` tells
+  which log numbers are missing. It never changes the damaged files. Its sync state cannot be used: join the group again
+  with a new database. Sealed databases can be rescued on the Web and in C, not yet from Kotlin and Swift. On the Web,
+  every open of a sealed database now also refuses a newer log with a frame that its manifest does not name, as native apps
+  and plain databases do. Before, it silently showed an older state when the newest manifest was damaged and such a log
+  held rows. See
+  [the recipe](db-mobile.md#30-my-database-does-not-open).
 - **A sealed AlienDB Mobile database opens again after a power cut in the middle of an open:** when the power failed while a
   native app was creating a new log, a log with a damaged header could stay behind, and then every later open of a sealed
   database failed, mostly with `database-corrupt`. Such a log holds no data yet, and the open now treats it as empty. An

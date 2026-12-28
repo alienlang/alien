@@ -1012,6 +1012,8 @@
         (return cnt)))))
 
 ;; Pack 72-byte ADME log_unseal request header into lreq[0..72) (log_cnt=-1 for suspect log, 0..16 for open replay).
+;; vals = {sequence, cut, durable frontier}; a frontier of -1 is a rescue. It goes on as a required LSN of -1, where every
+;; log may end early, and a recorded end still bounds the log.
 (def adm_s_seal_pack_unseal_log_req ((logs (slice u8)) (log_cnt i64) (vals (ptr i64)) (lreq (slice u8 mut))) -> i64
   (if (or (ptr-null? vals) (< (len lreq) 72)) (return 0))
   (let ((lseq i64 (ptr-load-i64 vals 0)))
@@ -1045,6 +1047,7 @@
             (set! end_rec (if (and (= rep_end we) (u> rep_end 0)) 1 0)))
           (if (u> rep_end 0)
             (progn (set! end_p1 (+ rep_end 1)) (set! end_rec 1))))
+        (if (= (ptr-load-i64 vals 2) -1) (set! req_lsn -1))
         (put-u64! lreq 0 lseq)
         (put-u64! lreq 8 (load-u64 logs (+ fb 8))) (put-u64! lreq 16 (load-u64 logs (+ fb 16)))
         (put-u64! lreq 24 (load-u64 logs (+ fb 24))) (put-u64! lreq 32 first_lsn)
@@ -1701,7 +1704,7 @@
     (let ((ov i64 (ptr-load-i64 vals 0)) (sf i64 (ptr-load-i64 vals 1)) (sl i64 (ptr-load-i64 vals 2))
           (r1 i64 (ptr-load-i64 vals 3)) (mo i64 (ptr-load-i64 vals 4)) (sm i64 (ptr-load-i64 vals 5))
           (rt i64 (ptr-load-i64 vals 6)) (bt i64 (ptr-load-i64 vals 7)))
-      (if (or (ptr-null? out) (< ov 0) (> ov 2) (< sf 0) (> sf 2) (and (!= sl 0) (or (= ov 2) (= sf 2)))) (return -1))
+      (if (or (ptr-null? out) (< ov 0) (> ov 3) (< sf 0) (> sf 2) (and (!= sl 0) (or (= ov 2) (= sf 2)))) (return -1))
       (if (u> rt (- -1 bt)) (return -11))
       (ptr-put-i64! out 0 (+ rt bt)) (ptr-put-i64! out 1 (if (= sf 2) 2 1))
       (ptr-put-i64! out 2 (if (and (!= r1 0) (= sl 0) (or (= mo 1) (and (!= mo 2) (!= sm 0)))) 1 0))

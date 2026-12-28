@@ -149,7 +149,8 @@
       ((not (null logs)) (manifest-file-names nil (cdr logs) (cons (sg/logentry-name (car logs)) acc)))
       (t (reverse acc))))
 
-  ;; OP-OPEN-BEGIN body: 7-element legacy list OR 9-element list [..., open-verify, seg-format].
+  ;; OP-OPEN-BEGIN body: 7-element legacy list OR 9-element list [..., open-verify, seg-format]. Open-verify 3 is a rescue
+  ;; open: read-only, with full verification, and it stops at the first gap in the logs instead of refusing the database.
   ;; Enforces section 15.2 profile gate, schema-too-new, durability class, quarantine, and ADMS v2 open policy.
   (def (handle-open-begin r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((m0 (ss/corestate-sel-manifest st)))
@@ -166,11 +167,11 @@
                    (sf (if (fx= (vec-len xs) 9) (sc/mv-as-int (vec-ref xs 8)) 0)))
               (if (or (null exp-sv) (fx< req-w 0) (fx< adp-w 0) (null adp-cls) (null free-b) (null gch) (null hid)
                       (null ov) (null sf) (fx< exp-sv 1) (fx< free-b 0) (fx< gch 0) (fx< hid 1)
-                      (fx< ov 0) (fx> ov 2) (fx< sf 0) (fx> sf 2))
+                      (fx< ov 0) (fx> ov 3) (fx< sf 0) (fx> sf 2) (and (fx= ov 3) (fx= req-w 1)))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((prof (ss/corestate-profile st)) (mode (sg/manifest-dur-mode m0))
                        (sv (sg/manifest-schema-version m0))
-                       (writable (and (fx= adp-w 1) (or (fx= mode (sg/DUR-MODE-NONE)) (fx>= adp-cls (sg/manifest-dur-class m0)))))
+                       (writable (and (fx= adp-w 1) (not (fx= ov 3)) (or (fx= mode (sg/DUR-MODE-NONE)) (fx>= adp-cls (sg/manifest-dur-class m0)))))
                        (degraded (not writable)))
                   (cond
                     ((or (not (ss/core-structs-supported-p prof (sg/manifest-structs m0)))
@@ -321,9 +322,11 @@
                   (cons (cons (car ls) (cons (car (cdr ls)) iv)) (cons cparts (cons lmap lbytes))))))
 
   ;; Streaming WAL cursor: ((next-logs . rev-closed) . (log-sizes . iv)), where iv = [prev-seq, prev-lsn, chain-meta,
-  ;; cur-exp, cur-rem, cur-hn, cur-pc] (cur-exp: -2=idle, 0=hdr, >0=exp, -1=stopped; cur-hn packs have|need<<25).
+  ;; cur-exp, cur-rem, cur-hn, cur-pc] (cur-exp: -3=past a gap, -2=idle, 0=hdr, >0=exp, -1=stopped; cur-hn packs have|need<<25).
+  ;; With `rescue` a log may end before the LSN that the manifest requires. When frames above the cut are missing before the
+  ;; next log, that is a gap, and all later logs are read past: the rows are those of the last LSN before it.
   ;; Single monomorphic self-tail-recursive WAL feeder + frame-applier + out-of-order drainer (1 def, 0 closures!).
-  (def- stream-and-drain ((profile i64) (m0 sg/Manifest) (eng en/Engine) (want-sync bool) (allow-cmp bool)
+  (def- stream-and-drain ((profile i64) (m0 sg/Manifest) (eng en/Engine) (want-sync bool) (allow-cmp bool) (rescue bool)
                           (sfrs (list (pair i64 (pair i64 str)))) (pend-frs (list lg/Frame)) (pend-raw str)
                           (pend-tag i64) (pend-last i64) (pend-off i64) (pend-te bool)
                           (ls (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64))))
@@ -359,7 +362,7 @@
                                                        (fxshl (fx- (fxshr cm0 25) 1) 25))))
                         (ls1 (cons (car ls) (cons (car (cdr ls))
                                                   (vec (vec-ref iv0 0) lsn cm1 (vec-ref iv0 3) (vec-ref iv0 4) 0 0)))))
-                   (stream-and-drain profile m0 eng1 want-sync allow-cmp sfrs1 (cdr pend-frs) pend-raw pend-tag pend-last
+                   (stream-and-drain profile m0 eng1 want-sync allow-cmp rescue sfrs1 (cdr pend-frs) pend-raw pend-tag pend-last
                                      pend-off pend-te ls1 cparts ch tot is-eof has-ch lmap lbytes))))))))
         ((not (fx= pend-tag -9))
          (let* ((cur (car logs))
@@ -371,11 +374,11 @@
                 (cm1 (if pend-te (fxor (vec-ref iv0 2) 1) (vec-ref iv0 2))))
            (cond
              ((and (fx= pend-tag -1) is-eof)
-              (if (and (not is-last) (not (fx= pend-last req-end)))
+              (if (and (not is-last) (not rescue) (not (fx= pend-last req-end)))
                 (res/Err (sc/status-from-rec (rc/RecLogTruncated)))
-                (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -9 0 0 nil
+                (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -9 0 0 nil
                                   (cons (cons rest (cons (rc/make-closedlog cur pend-last) (cdr (car ls))))
-                                        (cons (put (car (cdr ls)) sq tot) (vec sq pl1 cm1 -2 0 0 0)))
+                                        (cons (put (car (cdr ls)) sq tot) (vec sq pl1 cm1 (if (fx< pl1 req-end) -3 -2) 0 0 0)))
                                   nil "" 0 t nil lmap lbytes)))
              ((or (fx= pend-tag -1) (fx> pend-tag 0) (fx<= (fx- (len pend-raw) pend-off) 0))
               (let ((ne (if (fx= pend-tag -1) -1 pend-last))
@@ -400,10 +403,10 @@
                                    (list (if (fx= pend-off 0) pend-raw (sub pend-raw pend-off blen)))
                                    lmap lbytes))))))))
         ((not has-ch)
-         (if (or (null logs) (not (fx= (vec-ref iv0 3) -2)) (not (has lmap (sg/logentry-name (car logs)))))
+         (if (or (null logs) (fx> (vec-ref iv0 3) -2) (not (has lmap (sg/logentry-name (car logs)))))
            (stream-suspend eng sfrs ls iv0 cparts lmap lbytes)
            (let* ((nm (sg/logentry-name (car logs))) (bs (get lmap nm)) (blen (len bs)))
-             (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -9 0 0 nil ls nil bs blen t t (del lmap nm)
+             (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -9 0 0 nil ls nil bs blen t t (del lmap nm)
                                (if (fx>= lbytes blen) (fx- lbytes blen) 0)))))
         ((null logs) (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
         (t
@@ -412,8 +415,14 @@
                 (re (sg/logentry-replay-end-lsn cur)) (cut (sg/manifest-cut-lsn m0))
                 (fr (sg/manifest-durable-frontier m0)) (pl0 (vec-ref iv0 1)) (cm0 (vec-ref iv0 2))
                 (req-end (if is-last (if (fx> fr cut) fr 0) (fx- (sg/logentry-first-lsn (car rest)) 1)))
-                (end-lsn (if is-last -1 req-end)) (end-rec (and (not is-last) (fx> re 0))) (exp-in (fx+ (vec-ref iv0 3) 0)))
+                (end-lsn (if is-last -1 req-end)) (end-rec (and (not is-last) (fx> re 0)))
+                (need-lsn (if rescue -1 req-end)) (exp-in (fx+ (vec-ref iv0 3) 0)))
            (cond
+             ((fx= exp-in -3)
+              (if (not is-eof) (stream-suspend eng sfrs ls iv0 nil lmap lbytes)
+                (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -9 0 0 nil
+                                  (cons (cons rest (cdr (car ls))) (cons (put (car (cdr ls)) sq tot) (vec sq pl0 cm0 -3 0 0 0)))
+                                  nil "" 0 t nil lmap lbytes)))
              ((and (fx= exp-in -2)
                    (or (fx<= sq (vec-ref iv0 0)) (fx< fl 1) (fx< re 0)
                        (if is-last (not (fx= sq (sg/manifest-active-log-seq m0))) (fx>= sq (sg/manifest-active-log-seq m0)))
@@ -423,7 +432,7 @@
               (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
              ((and (fx= exp-in -2) (fx> tot (lg/ADML-MAX-LOG-BYTES))) (res/Err (sc/status-from-rec (rc/RecLogCorrupt))))
              ((fx= exp-in -1)
-              (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -1 (fx+ (vec-ref iv0 4) 0) 0 nil ls nil "" tot is-eof nil lmap lbytes))
+              (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -1 (fx+ (vec-ref iv0 4) 0) 0 nil ls nil "" tot is-eof nil lmap lbytes))
              (t
               (let* ((exp0 (if (fx= exp-in -2) 0 exp-in)) (rem0 (if (fx= exp-in -2) 0 (vec-ref iv0 4)))
                      (hn0 (if (fx= exp-in -2) (fxshl 36 25) (vec-ref iv0 5)))
@@ -432,9 +441,9 @@
                   ((and (fx> exp0 0) (fx> rem0 0) (fx< clen rem0))
                    (if (not is-eof)
                      (stream-suspend eng sfrs ls (vec (vec-ref iv0 0) pl0 cm0 exp0 (fx- rem0 clen) 0 0) nil lmap lbytes)
-                     (let ((eff-req (cond ((and end-rec (fx>= end-lsn 0)) end-lsn) ((fx> req-end cut) req-end) (t (fx- fl 1)))))
+                     (let ((eff-req (cond ((fx= need-lsn -1) (fx- fl 1)) ((and end-rec (fx>= end-lsn 0)) end-lsn) ((fx> need-lsn cut) need-lsn) (t (fx- fl 1)))))
                        (if (fx<= exp0 eff-req) (res/Err (sc/status-from-rec (rc/RecLogTruncated)))
-                         (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -1 (fx- exp0 1) 0 t ls nil "" tot t nil lmap lbytes)))))
+                         (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -1 (fx- exp0 1) 0 t ls nil "" tot t nil lmap lbytes)))))
                   ((and (not (null cparts)) (not is-eof) (fx< (fx+ have0 clen) need0))
                    (let* ((have (fx+ have0 clen)) (pc1 (fx+ (vec-ref iv0 6) 1))
                           (c0 (cd/add-u60 (ad/heapledger-live-bytes (en/engine-heap-ledger eng)) (if (fx> need0 24) (fx- need0 24) 0)))
@@ -448,16 +457,16 @@
                    (let* ((buf (if (null cparts) ch (push-chunks! (reverse (cons ch cparts)) (strbuf-new (fx+ have0 clen)))))
                           (skip-done (and (fx> exp0 0) (fx> rem0 0))) (at-max0 (and skip-done (fx= exp0 (sl/DBM-U60-MAX)))))
                      (if at-max0
-                       (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -1 exp0 0
+                       (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -1 exp0 0
                                          (and is-last (or (not is-eof) (fx< rem0 (len buf)))) ls nil "" tot is-eof nil lmap lbytes)
                        (match (lg/adml-scan-chunk buf (if skip-done rem0 0) sq salt fl (if skip-done (fx+ exp0 1) exp0)
-                                                  cut req-end end-lsn end-rec (fxshr cm0 25) is-eof)
+                                                  cut need-lsn end-lsn end-rec (fxshr cm0 25) is-eof)
                          ((res/Err le)
                           (res/Err (sc/status-from-rec (match le ((lg/LogTruncated) (rc/RecLogTruncated))
                                                               ((lg/LogOverBudget) (rc/RecOverBudget)) (_ (rc/RecLogCorrupt))))))
                          ((res/Ok spr)
                           (let ((sc (car spr)))
-                            (stream-and-drain profile m0 eng want-sync allow-cmp sfrs (lg/scan-frames sc) buf (fx+ (cdr spr) 0)
+                            (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs (lg/scan-frames sc) buf (fx+ (cdr spr) 0)
                                               (fx+ (lg/scan-last-lsn sc) 0) (lg/scan-end-offset sc) (lg/scan-tail-ended sc)
                                               ls nil "" tot is-eof nil lmap lbytes))))))))))))))))
 
@@ -471,7 +480,7 @@
                            (pair (pair (map str str) i64) (pair (map i64 en/TableSnap) (pair ss/R2ExtState pr/Mv)))) i64)
     (if (fx< mode -1)
       (advance-open-logs-core prof gch sel-slot max-ckpt max-log m0 e-cur smap lmap lbytes ct-cur r2 ch tot eof next-cn next-cb mode)
-      (let* ((ls-cur (ss/r2extstate-log-stream r2))
+      (let* ((ls-cur (ss/r2extstate-log-stream r2)) (rescue (fx= (ss/r2extstate-open-verify r2) 3))
              (init-res
                (if (and (not (null ls-cur)) (not (null e-cur)))
                  (res/Ok (cons e-cur (cons ls-cur (cons smap ct-cur))))
@@ -516,7 +525,7 @@
                   (ct1 (cdr (cdr (cdr ir))))
                   (ws (fx= (fxand (vec-ref (cdr (cdr ls0)) 2) 2) 2))
                   (allow-cmp (not (tbls-has-rsv-p (map-keys ct1) ct1))))
-             (match (stream-and-drain prof m0 e0 ws allow-cmp nil nil "" -9 0 0 nil ls0 (ss/r2extstate-chunk-parts r2) ch tot eof
+             (match (stream-and-drain prof m0 e0 ws allow-cmp rescue nil nil "" -9 0 0 nil ls0 (ss/r2extstate-chunk-parts r2) ch tot eof
                                       (not (fx= mode 3)) lmap lbytes)
                ((res/Err ec) (res/Err ec))
                ((res/Ok dr)
@@ -524,9 +533,9 @@
                        (cp1 (car (cdr (cdr dr)))) (lmap1 (car (cdr (cdr (cdr dr)))))
                        (lb1 (cdr (cdr (cdr (cdr dr))))) (iv1 (cdr (cdr ls1))) (fin? (fx>= mode 2)))
                   (cond
-                    ((and fin? (or (not (null (car (car ls1)))) (not (fx= (vec-ref iv1 3) -2))))
+                    ((and fin? (or (not (null (car (car ls1)))) (fx> (vec-ref iv1 3) -2)))
                      (res/Err (sc/status-from-rec (rc/RecMissingFile))))
-                    ((and fin? (fx< (vec-ref iv1 1) (sg/manifest-durable-frontier m0)))
+                    ((and fin? (not rescue) (fx< (vec-ref iv1 1) (sg/manifest-durable-frontier m0)))
                      (res/Err (sc/status-from-rec (rc/RecLogTruncated))))
                     ((and fin? (fx< prof (sc/PROFILE-CORE))
                           (not (tables-supported-for-profile-p

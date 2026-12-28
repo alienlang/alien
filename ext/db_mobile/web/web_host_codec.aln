@@ -236,10 +236,10 @@
       (0 (pr/admq-wasm-budget a b)) (1 (bit (pr/admq-op-valid-p a) 1))
       (2 (bit (pr/admr-status-valid-p a) 1)) (3 (bit (sg/durability-valid-p a b) 1)) (else -1)))
 
-  ;; Small SDK scalar options: 0=openVerify, 1=segFormat (0..2 or -1), 2=disallowed maintain act (1 or 0).
+  ;; Small SDK scalar options: 0=openVerify (0..3 or -1), 1=segFormat (0..2 or -1), 2=disallowed maintain act (1 or 0).
   (def web-parse-opt ((kind i64) (val i64)) -> i64
     (case kind
-      ((0 1) (if (within-p val 2) val -1))
+      ((0 1) (if (within-p val (fx- 3 kind)) val -1))
       (2 (case val ((1 2 30) 1) (else 0))) (else -1)))
 
   ;; ADMQ and ADMR differ only in their size limit, magic and code vocabulary.

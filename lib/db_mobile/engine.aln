@@ -602,7 +602,8 @@
                                   nil nil nseq (sg/logentry-salt ale) listed-logs listed-segs log-sizes sl (ad/make-stagestate 0 0 0 0 nil)
                                   hl1 v2n))))))))
 
-  ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub).
+  ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub). Only a
+  ;; rescue open, which is read-only, may end before the active log starts.
   (def eng-finish-open-phase ((eng Engine)) -> (res/Result Engine EngErr)
     (let* ((logs (engine-listed-logs eng)) (ale (rc/active-log logs (engine-active-log-seq eng))))
       (cond
@@ -610,8 +611,8 @@
         ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
              (match (engine-pending-pub eng) ((PubNone) nil) (_ t))
              (null ale) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) (engine-cut-lsn eng))
-             (fx< (engine-next-lsn eng) (sg/logentry-first-lsn ale))
-             (and (not (engine-read-only eng)) (not (engine-replayed-p eng))))
+             (and (not (engine-read-only eng))
+                  (or (fx< (engine-next-lsn eng) (sg/logentry-first-lsn ale)) (not (engine-replayed-p eng)))))
          (eng-err (EngInvalidState)))
         (t (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
                                 (engine-replica-id eng) (engine-read-only eng) nil nil

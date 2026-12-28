@@ -186,6 +186,7 @@ public enum AlienDBOpenVerify: Int32, Sendable, Equatable, Hashable {
     case defaultPolicy = 0
     case full = 1
     case lazyBlock = 2
+    case rescue = 3
 }
 
 /// Per-open or runtime ADMS segment format matching AdmOpenOptsV2.seg_format_override / adm_db_set_seg_format.

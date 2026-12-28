@@ -26,8 +26,7 @@ typedef AdmDbHandle AdmDb;
 typedef void (*AdmDurabilityLostFn)(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn);
 
 /* Callback invoked by AlienTouch touch.bridge.db.v1 hint emission (section 10). */
-typedef void (*AdmLiveHintFn)(void *user_ctx, const char *store_id, const char *query_tag,
-                              uint64_t generation);
+typedef void (*AdmLiveHintFn)(void *user_ctx, const char *store_id, const char *query_tag, uint64_t generation);
 
 /* Shell configuration (zero-initialized numeric fields take safe defaults). */
 typedef struct AdmConfig {
@@ -74,12 +73,9 @@ typedef struct AdmSealOps {
     int64_t (*manifest_seal)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
     int64_t (*manifest_select_open)(int64_t h, int64_t min_gen, const void *req, int64_t req_len,
                                     void *dst, int64_t cap);
-    int64_t (*segment_seal)(int64_t h, int64_t seg_kind, const void *req, int64_t req_len,
-                            void *dst, int64_t cap);
-    int64_t (*segment_open)(int64_t h, int64_t exp_kind, const void *req, int64_t req_len,
-                            void *dst, int64_t cap);
-    int64_t (*log_header_seal)(int64_t h, int64_t seq, int64_t first_lsn, const void *salt,
-                               void *dst, int64_t cap);
+    int64_t (*segment_seal)(int64_t h, int64_t seg_kind, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*segment_open)(int64_t h, int64_t exp_kind, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*log_header_seal)(int64_t h, int64_t seq, int64_t first_lsn, const void *salt, void *dst, int64_t cap);
     int64_t (*log_header_open)(int64_t h, const void *raw, int64_t raw_len, void *dst, int64_t cap);
     int64_t (*log_frame_seal)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
     int64_t (*log_frame_open)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
@@ -101,6 +97,7 @@ typedef struct AdmOpenOpts {
 #define ADM_OPEN_VERIFY_DEFAULT     0
 #define ADM_OPEN_VERIFY_FULL        1
 #define ADM_OPEN_VERIFY_LAZY_BLOCK  2
+#define ADM_OPEN_VERIFY_RESCUE      3 /* read-only up to the first gap in the logs, see docs/db-mobile.md */
 
 typedef struct AdmOpenOptsV2 {
     uint32_t struct_size;          /* MUST equal sizeof(AdmOpenOptsV2) */
@@ -109,7 +106,7 @@ typedef struct AdmOpenOptsV2 {
     int32_t mmap_override;         /* 0 (or -1) = shell default, 1 = force on, 2 = force off (R1 direct only) */
     const uint8_t *open_defs_mv;   /* optional encoded ADMP MvList of SearchDefs for OP-OPEN-DEFS */
     size_t open_defs_mv_len;
-    int32_t open_verify;           /* 0=default(full), 1=full, 2=lazy-block (ADMS v2 ROWS only) */
+    int32_t open_verify;           /* 0=default(full), 1=full, 2=lazy-block (ADMS v2 ROWS only), 3=rescue */
     int32_t seg_format_override;   /* 0=default(v1), 1=v1, 2=opt-in ADMS v2 ROWS */
 } AdmOpenOptsV2;
 
@@ -148,6 +145,9 @@ int32_t adm_db_open_with_opts(AdmShell *shell, const char *db_name, const AdmOpe
                               AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
 int32_t adm_db_open_with_opts2(AdmShell *shell, const char *db_name, const AdmOpenOptsV2 *opts,
                                AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_open_sealed_with_opts2(AdmShell *shell, const char *db_name, const AdmOpenOptsV2 *opts,
+                                      const AdmSealKeyConfig *seal_cfg /* or NULL */, AdmDbHandle **out_handle,
+                                      int32_t *out_writable, int32_t *out_dur_degraded);
 int32_t adm_db_set_seg_format(AdmDbHandle *h, int32_t seg_format);
 int32_t adm_db_open_sealed(AdmShell *shell, const char *db_name, int32_t require_writable,
                            const AdmSealKeyConfig *seal_cfg, AdmDbHandle **out_handle,
@@ -169,16 +169,14 @@ int32_t adm_db_sync_pass_sealed(AdmDbHandle *h, const char *peer_id, int64_t pas
                                 int32_t *out_kind, int32_t *out_skew);
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len);
-int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf, size_t out_cap,
-                      size_t *out_len);
+int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf, size_t out_cap, size_t *out_len);
 int32_t adm_db_range_pk(AdmDbHandle *h, int64_t tid, int64_t lo, int64_t hi, int64_t limit,
                         uint8_t *out_buf, size_t out_cap, size_t *out_len);
 int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t write_req_len,
                          int32_t explicit_flush, uint8_t *resp_buf, size_t resp_cap,
                          size_t *out_resp_len);
 int32_t adm_db_flush(AdmDbHandle *h, uint64_t *out_flushed_lsn);
-int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
-                                   size_t *out_resp_len);
+int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len,
                                  uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
@@ -216,8 +214,7 @@ int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid);
 int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path);
 
 int32_t adm_db_close(AdmDbHandle *h);
-int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn,
-                               int32_t *out_had_loss);
+int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn, int32_t *out_had_loss);
 int32_t adm_db_destroy(AdmShell *shell, const char *db_name);
 /* Return compiled profile level (0=local, 1=core, 2=search, 3=full), or -1 on invalid shell. */
 int32_t adm_db_profile_level(const AdmShell *shell);
@@ -234,8 +231,7 @@ int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b);
 void *adm_host_cmd_ptr(void *vctx);
 void *adm_host_cmd_scratch(void *vctx);
 int32_t adm_host_post_reply(void *vctx, int64_t rc);
-int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id,
-                                          const void *meta_ptr, int64_t meta_len);
+int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id, const void *meta_ptr, int64_t meta_len);
 
 #ifdef ADM_ENABLE_TEST_HOOKS
 typedef void (*AdmCkptTestHookFn)(AdmDbHandle *h, const char *seg_name, void *ctx);

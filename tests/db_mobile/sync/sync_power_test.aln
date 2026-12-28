@@ -183,14 +183,16 @@
   (let ((m (core/corestate-sel-manifest (dev-cs d))))
     (if (null m) (error "no manifest") (try-ok d1 (load-segs d (sg/manifest-segs m)) (load-logs d1 (sg/manifest-logs m))))))
 ;; Select and inspect the database, for writing or only for reading.
-(def- inspected ((d0 Dev) (writable bool)) -> DevR
+(def- inspected ((d Dev) (writable bool)) -> DevR (inspected-as d writable 0))
+;; The same with an open-verify option. For a rescue (3) the host could write, and must be told that it may not.
+(def- inspected-as ((d0 Dev) (writable bool) (verify i64)) -> DevR
   (let ((d (with-tail (with-cs d0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))) 0)))
     (step-ok s d (call d (pr/OP-OPEN-SELECT) (vec (pr/MvBytes (file d "manifest.0")) (pr/MvBytes (file d "manifest.1"))))
       (let ((d1 (with-cs d (reply-cs s))))
         (step-ok b d1 (call d1 (pr/OP-OPEN-BEGIN)
-                            (vec (pr/MvInt 99) (pr/MvBool writable) (pr/MvBool writable) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt (FREE))
-                                 (pr/MvInt 1048576) (pr/MvInt 7)))
-          (let ((d2 (with-cs d1 (reply-cs b)))
+                            (vec (pr/MvInt 99) (pr/MvBool writable) (pr/MvBool (or writable (fx= verify 3))) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt (FREE))
+                                 (pr/MvInt 1048576) (pr/MvInt 7) (pr/MvInt verify) (pr/MvInt 0)))
+          (let ((d2 (if (and (fx= verify 3) (r-bool b 0)) (error "a rescue may write") (with-cs d1 (reply-cs b))))
                 (files (match (st/sim-list (dev-fs d) (DB) (ED)) ((st/ListOk xs) xs) (_ (error "list")))))
             (inspect-higher d2 (call d2 (pr/OP-INSPECT) (vec (sc/str-list-to-mv files) (sc/mv-list-0) (pr/MvInt 64))))))))))
 ;; End an open for writing. First flush what it builds on: the log if it has frames that the manifest does not call durable,
@@ -634,6 +636,116 @@
     (and (fx= (core/corestate-phase (dev-cs d)) (core/PHASE-READY)) (fx= (writer d) 11)
          (refuses d (pr/OP-WRITE) 0 (list (vec (pr/MvList (vec (pr/MvList (put-item 1 1 "no" 1)))) (pr/MvInt (FREE)) (pr/MvInt 200000)))))))
 
+;; ---------------------------------------------------------------------------
+;; A rescue open
+;; ---------------------------------------------------------------------------
+
+;; What a device shows after its write with log number lsn: all rows, and the digests of its registers.
+(struct Moment (lsn i64) (rows str) (regs str))
+(def- all-rows ((d Dev) (tid i64) (pk i64) (acc str)) -> str
+  (cond ((fx> tid 2) acc) ((fx> pk 3) (all-rows d (fx+ tid 1) 1 acc)) (t (all-rows d tid (fx+ pk 1) (cat acc "|" (row-text tid (row-vals d tid pk)))))))
+(def- moment ((d Dev)) -> Moment (make-moment (en/engine-published-lsn (eng d)) (all-rows d 1 1 "") (roots d (list 1 2) "")))
+(def- same-moment ((a Moment) (b Moment)) -> bool
+  (and (fx= (moment-lsn a) (moment-lsn b)) (equal (moment-rows a) (moment-rows b)) (equal (moment-regs a) (moment-regs b))))
+;; The moment of ms with number lsn.
+(def- at-lsn ((ms (list Moment)) (lsn i64)) -> (? Moment) (cond ((null ms) nil) ((fx= (moment-lsn (car ms)) lsn) (car ms)) (t (at-lsn (cdr ms) lsn))))
+;; Make writes of every kind, and note each moment, newest first.
+(struct Noted (w World) (ms (list Moment)))
+(def- note-writes ((n Noted) (xs (list (vec i64)))) -> Noted
+  (if (null xs) n
+    (let ((w (done (write (noted-w n) t (vec-ref (car xs) 0) (vec-ref (car xs) 1) (vec-ref (car xs) 2)))))
+      (note-writes (make-noted w (cons (moment (world-x w)) (noted-ms n))) (cdr xs)))))
+;; Close the log of x and start another one.
+(def- next-session ((n Noted)) -> Noted (let ((w (noted-w n))) (make-noted (with-devs w (must (open (world-x w))) (world-y w)) (noted-ms n))))
+
+;; Load log nm in pieces of `size` bytes, 0 for whole.
+(def- load-pieces ((d Dev) (nm str) (size i64)) -> DevR
+  (let ((b (file d nm))) (if (or (fx= size 0) (fx= (len b) 0)) (load d 1 nm) (pieces d nm b size 0))))
+(def- pieces ((d Dev) (nm str) (b str) (size i64) (off i64)) -> DevR
+  (if (fx>= off (len b)) (res/Ok d)
+    (let ((end (if (fx< (fx+ off size) (len b)) (fx+ off size) (len b))))
+      (step-ok r d (call d (pr/OP-LOAD-CHUNK) (vec (pr/MvStr nm) (pr/MvInt off) (pr/MvInt (len b)) (pr/MvBytes (sub b off end)) (pr/MvBool nil)))
+        (pieces (with-cs d (reply-cs r)) nm b size end)))))
+(def- load-logs-in ((d Dev) (xs (list sg/LogEntry)) (size i64)) -> DevR
+  (if (null xs) (load d 1 "") (try-ok d1 (load-pieces d (sg/logentry-name (car xs)) size) (load-logs-in d1 (cdr xs) size))))
+;; Load whole logs that wait for their segments.
+(def- load-early ((d Dev) (xs (list sg/LogEntry))) -> DevR
+  (if (null xs) (res/Ok d) (try-ok d1 (load d 1 (sg/logentry-name (car xs))) (load-early d1 (cdr xs)))))
+;; Load all files for reading, with the logs in pieces of `size` bytes, or before the segments for -1.
+(def- load-read ((d Dev) (m sg/Manifest) (size i64)) -> DevR
+  (if (fx< size 0)
+    (try-ok a (load-early d (sg/manifest-logs m)) (try-ok b (load-segs a (sg/manifest-segs m)) (load b 1 "")))
+    (try-ok a (load-segs d (sg/manifest-segs m)) (load-logs-in a (sg/manifest-logs m) size))))
+;; Open for reading: for a rescue (verify 3) or as usual (0 to 2), with the logs loaded as `size` says.
+(def- open-read ((d Dev) (verify i64) (size i64)) -> DevR
+  (try-ok i (inspected-as d nil verify)
+    (let ((m (core/corestate-sel-manifest (dev-cs i))))
+      (if (null m) (error "no manifest")
+        (try-ok l (load-read i m size) (step-ok e l (call l (pr/OP-OPEN-END) (now-args l)) (res/Ok (with-cs l (reply-cs e)))))))))
+;; Number i of the first part of the statistics: 6 is the last one shown, 7 the last one that the manifest calls durable.
+(def- stat ((d Dev) (i i64)) -> i64 (match (vec-ref (reply-xs (call d (pr/OP-STATS) (vec))) 0) ((pr/MvList xs) (match (vec-ref xs i) ((pr/MvInt n) n) (_ -1))) (_ -1)))
+
+;; Open the files of d with bytes b in log nm for a rescue. It must show a moment of ms that is not earlier than number `low`,
+;; and call `frontier` durable. Returns the number of that moment, -1 when a rule is broken.
+(def- rescue-at ((d Dev) (nm str) (b str) (ms (list Moment)) (low i64) (frontier i64) (size i64)) -> i64
+  (match (open-read (with-fs d (st/sim-put-raw (dev-fs d) (DB) (ED) nm b t) 0) 3 size)
+    ((res/Err _) -1)
+    ((res/Ok r)
+     (let* ((now (moment r)) (lsn (moment-lsn now)) (was (at-lsn ms lsn)))
+       (if (and (fx>= lsn low) (not (null was)) (same-moment now was) (fx= (stat r 6) lsn) (fx= (stat r 7) frontier)
+                (refuses r (pr/OP-WRITE) 0 (list (vec (pr/MvList (vec (pr/MvList (put-item 1 1 "no" 1)))) (pr/MvInt (FREE)) (pr/MvInt 200000)))))
+         lsn -1)))))
+;; Cut log nm at every length from k on, with nothing or zeros behind, or with byte k damaged. Each longer part shows the same
+;; moment or a later one. So do zeros, which can happen to be the bytes that were cut, and a damaged byte, which does not
+;; matter in a frame that the checkpoint covers. Every other open-verify option refuses the database as long as a number is
+;; missing. Returns the last number, or -1.
+(def- rescue-cuts ((d Dev) (nm str) (b str) (ms (list Moment)) (k i64) (low i64) (frontier i64)) -> i64
+  (let* ((n (len b)) (size (at (vec 0 1 13 40 1000 -1) (fxmod k 6))) (a (rescue-at d nm (sub b 0 k) ms low frontier size)))
+    (cond
+      ((fx< a 0) -1)
+      ((fx< (rescue-at d nm (cat (sub b 0 k) (strbuf-to-str (zeros! (strbuf-new 64) (fx- n k)))) ms a frontier 0) 0) -1)
+      ((and (fx< k n) (fx< (rescue-at d nm (cat (sub b 0 k) (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) (fxxor (char-code-at b k) 16))) (sub b (fx+ k 1) n)) ms a frontier size) 0)) -1)
+      ((not (eq (fx< k n) (match (open-read (with-fs d (st/sim-put-raw (dev-fs d) (DB) (ED) nm (sub b 0 k) t) 0) (fxmod k 3) 0) ((res/Err _) t) ((res/Ok _) nil)))) -1)
+      ((fx>= k n) a)
+      (t (rescue-cuts d nm b ms (fx+ k 1) a frontier)))))
+(def- zeros! ((sb !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) sb (zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+;; Three logs, the first two closed, all behind a checkpoint. A gap in the first or the second one hides everything after it.
+(def- rescue-ok () -> bool
+  (let* ((d0 (must (ckpt (new-dev 11 nil 0)))) (n0 (make-noted (make-world d0 d0 nil 0 "" 0 1 1 (map) (map) "") (list (moment d0))))
+         (n1 (note-writes n0 (list (vec 1 1 0) (vec 2 1 0) (vec 1 1 2) (vec 1 2 0)))) (n2 (note-writes (next-session n1) (list (vec 1 1 3) (vec 2 2 0))))
+         (n3 (note-writes (next-session n2) (list (vec 1 3 0) (vec 2 1 3)))) (d (world-x (noted-w n3))) (ms (noted-ms n3)) (l0 (moment-lsn (moment d0)))
+         (log1 (log-name (en/engine-active-log-seq (eng (world-x (noted-w n1)))))) (log2 (log-name (en/engine-active-log-seq (eng (world-x (noted-w n2)))))))
+    (and (fx= (moment-lsn (car ms)) (fx+ l0 8)) (not (equal log1 log2))
+         (fx= (rescue-cuts d log1 (file d log1) ms 36 l0 (fx+ l0 6)) (fx+ l0 8)) (fx= (rescue-at d log1 (sub (file d log1) 0 36) ms l0 (fx+ l0 6) 0) l0)
+         (fx= (rescue-cuts d log2 (file d log2) ms 36 (fx+ l0 4) (fx+ l0 6)) (fx+ l0 8))
+         (fx= (rescue-at d log2 (sub (file d log2) 0 36) ms l0 (fx+ l0 6) 0) (fx+ l0 4))
+         ;; Never for writing.
+         (match (inspected-as d t 3) ((res/Err b) (fx= (bad-code b) (sc/STATUS-BAD-REQUEST))) ((res/Ok _) nil)))))
+
+;; Open d with verify and logs loaded as `size` says. It must show the row of the newest log, and not the whole
+;; frame that lies behind the recorded end of the closed one.
+(def- trailing-open ((d Dev) (verify i64) (size i64)) -> bool
+  (match (open-read d verify size)
+    ((res/Err _) nil)
+    ((res/Ok r) (and (fx= (stat r 6) 3) (fx= (stat r 7) 2) (equal (row-text 1 (row-vals r 1 1)) "1,1,'w1,1")
+                     (equal (row-text 1 (row-vals r 1 2)) "") (equal (row-text 1 (row-vals r 1 3)) "1,3,'w3,3")))))
+;; A power cut kept a whole frame 3 in a log that a later open, which had seen only frames up to 2, closed at 2. The
+;; newest log then holds another frame 3. A rescue opens that healthy database like the usual open does, also with
+;; the logs in pieces and before their segments: the recorded end bounds the closed log, and the frame behind it is
+;; not an overlap with the log after it.
+(def- rescue-trailing () -> bool
+  (let* ((d0 (new-dev 11 nil 0)) (w0 (make-world d0 d0 nil 0 "" 0 1 1 (map) (map) ""))
+         (w1 (done (write w0 t 1 1 0))) (log (log-name (en/engine-active-log-seq (eng (world-x w1)))))
+         (cut (len (file (world-x w1) log))) (w2 (done (write w1 t 1 2 0))) (whole (file (world-x w2) log))
+         (short (with-fs (world-x w2) (st/sim-put-raw (dev-fs (world-x w2)) (DB) (ED) log (sub whole 0 cut) t) 0))
+         (w3 (done (write (with-devs w2 (must (open short)) (world-y w2)) t 1 3 0)))
+         (d (with-fs (world-x w3) (st/sim-put-raw (dev-fs (world-x w3)) (DB) (ED) log whole t) 0))
+         (m (core/corestate-sel-manifest (dev-cs (must (inspected-as d nil 3))))) (logs (if (null m) nil (sg/manifest-logs m))))
+    (and (fx= (moment-lsn (moment d0)) 1) (fx= (moment-lsn (moment (world-x w2))) 3) (fx< cut (len whole))
+         (fx= (len logs) 2) (equal (sg/logentry-name (car logs)) log) (fx= (sg/logentry-first-lsn (car logs)) 1)
+         (fx= (sg/logentry-replay-end-lsn (car logs)) 2) (fx= (sg/logentry-first-lsn (car (cdr logs))) 3)
+         (trailing-open d 0 0) (trailing-open d 3 0) (trailing-open d 3 13) (trailing-open d 3 -1))))
+
 ;; Group g passes when nothing broke in at least `cuts` cuts.
 (def- group-ok ((s Sum) (cuts i64)) -> bool (and (equal (sum-why s) "") (fx>= (sum-cuts s) cuts)))
 
@@ -647,6 +759,7 @@
         ((not (quiet-ok)) 6)
         ((not (and (copies-ok 1) (copies-ok 2))) 7)
         ((not (reader-ok)) 8)
+        ((not (and (rescue-ok) (rescue-trailing))) 11)
         ((not (group-ok (run-seeds 0 60 t 14 (make-sum 0 0 "")) 2200)) 9)
         ((not (group-ok (run-seeds 1000 1030 nil 14 (make-sum 0 0 "")) 1000)) 10)
         (t 0)))

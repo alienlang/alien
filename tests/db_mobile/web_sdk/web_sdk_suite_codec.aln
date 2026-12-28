@@ -313,6 +313,10 @@
       "      `bad replay LSN poisoned codec: ${cut}/${dur}/${ring}`);\n"
       "  }\n"
       "}\n"
+      "const win = (...more) => JSON.stringify(C.wcCtl(39, [2n, 9n, [[1n, 4n], [5n, 0n]], ...more]), (k, v) => String(v) === v ? v : typeof v === 'object' ? v : String(v));\n"
+      "chk(win() === win(false) && win().includes('true') && win(true) !== win() && win(true).includes('true') && win(true).includes('\"-1\"')\n"
+      "  && C.wcCtl(39, [2n, 9n, [], 1n]) === undefined && C.wcCtl(39, [2n, -1n, [], true]) === undefined\n"
+      "  && C.wcCtl(39, [2n, 9n, [], true, true]) === undefined, 'rescue windows');\n"
       "const r0 = ctl(0, mvL()), v0 = wm().slice(outP, outP + 5).join();\n"
       (seal/seal-window-probe-js)
       "const r20 = ctl(20, mvL(mvI(2), mvI(1), mvL(ed(2, 0, 0, 1, 0, 0, 0, 1, 0, 0)), [0], mvI(1))), w20 = scWiped(32);\n"

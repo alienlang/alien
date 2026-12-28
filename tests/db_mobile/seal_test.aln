@@ -679,6 +679,14 @@
            ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (fx= (len (sl/sealedlogscan-frames sc)) 2)))
            ((res/Err _) nil))
          (fx= (err-code (sl/scan-sealed-log kr log3 2 (fx-log-salt) 11 10 12 12 nil 16)) 22)
+         ;; A rescue (required -1) drops the floor only: the recorded end=12 still stops a whole frame 13 behind
+         ;; it without calling it an overlap, and a log that ends at 11 is short rather than truncated.
+         (match (sl/scan-sealed-log kr log3 2 (fx-log-salt) 11 10 -1 12 t 16)
+           ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (fx= (len (sl/sealedlogscan-frames sc)) 2)))
+           ((res/Err _) nil))
+         (match (sl/scan-sealed-log kr (cat lhdr fr1) 2 (fx-log-salt) 11 10 -1 12 t 16)
+           ((res/Ok sc) (fx= (sl/sealedlogscan-last-lsn sc) 11)) ((res/Err _) nil))
+         (fx= (err-code (sl/scan-sealed-log kr (cat lhdr fr1) 2 (fx-log-salt) 11 10 12 12 t 16)) 21)
          ;; Corrupt frame at end+1 (lsn 13): ignored past recorded end=12; dual-CRC-valid AEAD tamper fails
          ;; closed with SealAuthFailed (7) even when optional; raw bad-CRC torn frame cleanly truncates!
          (match (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 12 12 t 16)
