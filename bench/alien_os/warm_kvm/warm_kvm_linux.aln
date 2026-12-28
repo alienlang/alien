@@ -66,7 +66,7 @@
   (static-set! launchTime (call-leaf now))
   (return (linux-syscall 293 (call-leaf addr 512) 0x80000)))
 
-;; Linux SYS_fork, dup2 and execve. The child cannot return through the C adapter.
+;; Linux SYS_fork, dup2 and execve. The child cannot return to the hosted entry.
 (def- fork_exec () -> i64
   (if (!= (call-leaf begin_child) 0) (return -1))
   (let ((pid i64 (linux-syscall 57)) (rd i64 (load-u32 wk_io 512)) (wr i64 (load-u32 wk_io 516)))

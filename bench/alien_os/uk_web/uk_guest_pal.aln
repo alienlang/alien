@@ -76,7 +76,7 @@
           (x64-hlt))
         (return code)))
 
-    ;; Zero-spill fatal return landing pad placed at initial stack top by uk_vmm.c.
+    ;; Zero-spill fatal return landing pad placed at initial stack top by the VMM.
     (def uk_fatal_ret () -> i64
       (x64-out32! K-EVPORT K-EV-FATAL)
       (while (= 1 1)

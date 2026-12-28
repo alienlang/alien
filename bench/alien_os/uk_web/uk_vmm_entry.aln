@@ -1,0 +1,102 @@
+;;; Process boundary of the AlienOS KVM VMM; all logic is Typed Alien-S (uk_vmm_main.aln). This hosted module does only
+;;; what a leaf cannot yet: it holds main and the thread entry, gives pthread_create and sigaction their function
+;;; addresses, and passes mapped memory to the steps as slices. The signal handler is itself a leaf, so no Alien code
+;;; runs in a signal context, and a vCPU stays inside its step vmm_x_vrun while the guest runs. A thread that cannot
+;;; attach to the Alien runtime returns without running its role; step 5 (vmm_x_memory) detects that.
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c c-win "vmm_x_win" ((id i64) (which i64)) -> u64)
+(extern-c c-cpuid "uk_vmm_cpuid" () -> i64)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+
+;; Number of the last step, and the block that all threads share: the step table (one word per step), then the address
+;; of the four arenas, which lie back to back. Their sizes are part of the uk_vmm_main.aln contract.
+(def- last-step () -> i64 20)
+(def- arena-word () -> i64 168)
+
+;; Steps 1..20 in the order of uk_vmm_main.aln.
+(def- step-names () -> (list str)
+  '("enter" "exit" "boot" "spawn" "memory" "meet" "ready" "kick" "finish" "vcreate" "vsetup" "vrun" "vhost" "tap_open"
+    "tap_finish" "image_open" "image_load" "image_whole" "vwait" "prepare"))
+
+(def- put-err ((m str)) -> i64 !ffi ; Writes all of m to stderr past short writes and EINTR. Returns 0.
+  (let* ((k (len m)) (n (c-write 2 m k)) (e (ffi-read-i32 (c-errno-loc) 0)))
+    (if (or (and (> n 0) (< n k)) (and (< n 0) (= e 4))) (put-err (if (> n 0) (sub m n k) m)) 0)))
+(def- report ((what str) (name str)) -> int !ffi ; Reports the failed step what on name with errno. Returns 0.
+  (put-err (cat "uk_vmm: cannot " what " " name " (errno " (str (ffi-read-i32 (c-errno-loc) 0)) ")\n")))
+
+;; Address of the exported leaf name, or 0 after a report.
+(def- sym ((name str)) -> int !ffi
+  (let ((p (c-dlsym 0 name))) (if (= p 0) (report "find symbol" name) p)))
+
+;; n zeroed bytes on their own pages, or 0 after a report.
+(def- pages ((name str) (n i64)) -> int !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (if (= p 18446744073709551615) (report "map" name) p)))
+
+;; Stores the addresses of the leaves vmm_x_<name> into the table from step i on. Returns true if all exist.
+(def- link-steps ((tab int) (names (list str)) (i i64)) -> bool !ffi
+  (or (null names)
+      (let ((p (sym (cat "vmm_x_" (car names)))))
+        (ffi-write-u64 tab (fx* i 8) p)
+        (and (not (= p 0)) (link-steps tab (cdr names) (fx+ i 1))))))
+
+;; Runs step i of role id with the role's memory windows of this moment. All steps have the same signature. Results are
+;; full 64-bit words, which an Alien i64 cannot hold: the CPUID words may set the sign bit.
+(def- call-step ((tab int) (i int) (id int) (r int)) -> int !ffi
+  (let ((io (ffi-read-u64 tab (arena-word))))
+    (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr c-ptr u64 c-ptr u64 i64 i64) -> i64)
+      (ffi-read-u64 (ffi-ptr-add tab (* i 8)) 0) io 454656 (ffi-ptr-add io 454656) 450560 (ffi-ptr-add io 905216) 16384
+      (ffi-ptr-add io 921600) 4096 io (c-win id 0) (c-win id 1) (c-win id 2) (c-win id 3) id r)))
+
+;; Installs the leaf vmm_x_on_signal for SIGINT, SIGTERM and SIGUSR1, without flags. Returns 0, or -1.
+(def- install-signals () -> i64 !ffi
+  (let ((sa (ffi-alloc-buf 152)) (fn (sym "vmm_x_on_signal")))
+    (if (or (= sa 0) (= fn 0)) -1
+      (progn
+        (ffi-memset sa 0 152)
+        (ffi-write-u64 sa 0 fn)
+        (let ((bad (or (not (= (c-sigaction 2 sa 0) 0)) (not (= (c-sigaction 15 sa 0) 0))
+                       (not (= (c-sigaction 10 sa 0) 0)))))
+          (ffi-free-buf sa 152)
+          (if bad -1 0))))))
+
+;; Starts a thread for role id. Returns 0 or the errno. Nobody joins it: a role publishes its own completion.
+(def- start-role ((tab int) (id int)) -> i64 !ffi
+  (let ((arg (ffi-alloc-buf 24)))
+    (if (= arg 0) 12
+      (progn
+        (ffi-write-u64 arg 0 tab)
+        (ffi-write-u64 arg 8 id)
+        (c-create (ffi-ptr-add arg 16) 0 (ffi-callback role-main ((arg c-ptr)) -> c-ptr) arg)))))
+
+;; Serves request req of a step: 1 the CPUID words, 2 signal handlers, 3 + id a new thread, else none. Returns the
+;; result that the next step receives.
+(def- request ((tab int) (req int) (r int)) -> int !ffi
+  (cond ((= req 0) r) ((= req 1) (c-cpuid)) ((= req 2) (install-signals)) (t (start-role tab (- req 3)))))
+
+;; Runs role id from step i until a step returns 0. A negative result, or a step that does not exist (EINVAL), continues
+;; with step 2, which reports it.
+(def- role ((tab int) (id int) (i int) (r int)) -> i64 !ffi
+  (if (= i 0) 0
+    (let ((q (if (> i (last-step)) -22 (call-step tab i id r))))
+      (if (< q 0) (role tab id 2 q)
+        (role tab id (mod q 256) (request tab (/ q 256) r))))))
+
+;; Thread entry: arg holds the shared block and the role id.
+(def- role-main ((arg int)) -> int !ffi
+  (role (ffi-read-u64 arg 0) (ffi-read-i64 arg 8) 1 0)
+  0)
+
+;; Process entry: role 18 is main. The arguments are read from /proc/self/cmdline by step 3.
+(def vmm-main ((argc i64) (argv int)) -> i64 !ffi
+  (let ((tab (pages "the step table" 4096)) (io (pages "the VMM arenas" 925696)))
+    (if (or (= tab 0) (= io 0) (not (link-steps tab (step-names) 1))) 1
+      (progn
+        (ffi-write-u64 tab (arena-word) io)
+        (role tab 18 1 0)))))
+
+(export-c "uk_vmm_main" vmm-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

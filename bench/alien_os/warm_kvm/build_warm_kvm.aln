@@ -49,6 +49,10 @@
          (checked (append (list "./build/alien-ir-verify" "--strict-unpriv")
                     (append flags (list "--air-file" mir "--obj-file" obj)))))))
 
+;; One relocated word: the address of the arena, which no leaf can take and whose own symbol is hidden.
+(def- arena-word () -> str
+  ".section .data.rel.ro,\"aw\"\n.balign 8\n.globl wk_io_at\nwk_io_at: .quad wk_io\n.section .note.GNU-stack,\"\",@progbits\n")
+
 ;; x as one word of sh.
 (def- quoted-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
 
@@ -63,11 +67,9 @@
 ;; both with usage and exit 2. Restore and audit code is identical.
 (def- build ((work str) (tests bool)) -> bool (!fs-ro !fs !exec !io)
   (let* ((dir "bench/alien_os/warm_kvm/") (base (cat work "/warm_kvm"))
-         (shim (cat dir "warm_kvm_bench.c")) (cc (sh/which "cc"))
-         (lines (s/split-lines (read-file shim))))
-    (if (or (not cc) (not (sh/exec-p "build/alien")) (not (sh/exec-p "build/alien-ir-verify"))
-            (> (length lines) 46))
-      (progn (print-err "FAIL: missing warm KVM build tool or entry shim exceeds 46 LOC") nil)
+         (cc (sh/which "cc")))
+    (if (or (not cc) (not (sh/exec-p "build/alien")) (not (sh/exec-p "build/alien-ir-verify")))
+      (progn (print-err "FAIL: missing warm KVM build tool") nil)
       (and
         (compile-unit base
           (cat (shared-src) "\n(static-i64 testBuild " (if tests "1" "0") ")\n"
@@ -75,8 +77,11 @@
                (read-file (cat dir "warm_kvm_vmm.aln")) "\n" (read-file (cat dir "warm_kvm_com1.aln")) "\n"
                (read-file (cat dir "warm_kvm_restore.aln")) "\n" (read-file (cat dir "warm_kvm_linux.aln")) "\n"
                (read-file (cat dir "warm_kvm_main.aln"))))
-        (checked (list cc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-iquote" work shim
-                       (cat base ".o") "-o" (cat base "_bench")))
+        (checked (list "./build/alien" "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--verify-ir"
+                       "--file" (cat dir "warm_kvm_entry.aln") "--out-obj" (cat base "_entry.o")))
+        (progn (write-file (cat base "_io.s") (arena-word)) t)
+        (checked (list cc "-pthread" "-rdynamic" "-Wl,--defsym=main=warm_kvm_main" (cat base "_entry.o") (cat base ".o")
+                       (cat base "_io.s") "-ldl" "-o" (cat base "_bench")))
         (progn (write-file (cat work "/warm_kvm_run") (launcher work (or (sh/cwd) ".")))
                (sh/chmod "755" (cat work "/warm_kvm_run")))))))
 

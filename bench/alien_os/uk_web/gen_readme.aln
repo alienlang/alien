@@ -410,11 +410,10 @@
          (al8 (req-cell! cells "alienweb-8" "w1"))
          (c1 (req-cell! cells "c-1" "w1"))
          (n4 (req-cell! cells "node-4" "w1"))
-         (vmm-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm.c"))))
+         (entry-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_entry.aln"))))
          (leaves-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln"))))
          (sys-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln"))))
-         (main-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_main.aln"))))
-         (delta-loc (- vmm-loc 2100)))
+         (main-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_main.aln")))))
     (string-join
       (list
         "## Footprint, GC heap telemetry, and non-.aln LOC"
@@ -451,9 +450,9 @@
         ""
         "### Current source (not measured by the Wave 7A-7D run)"
         ""
-        (cat "- **VMM and probes:** " (f0 (f64 vmm-loc)) " lines of C and 0 lines of Go vs 2,100 lines of C and Go in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
-        (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the syscall split and 212 before the move to Typed Alien-S in [`99e61e29e6`](https://github.com/alienlang/alien/commit/99e61e29e6ad3fdbdf9454f3b62f7f7c57d5af9b).")
-        "  - The linked `uk_vmm` imports 3 strong glibc symbols: `__libc_start_main`, `pthread_create`, and `sigaction`. The C shim also reads CPUID and turns mapped addresses into slices."
+        "- **VMM and probes:** 0 lines of C and Go vs 2,100 lines in Wave 3. The guest contains no C or hand-written assembly."
+        (cat "  - `uk_vmm_entry.aln`: " (f0 (f64 entry-loc)) " lines of hosted Alien that replace the C boundary (45 lines, 864 before the syscall split). The recorded runs used the C boundary.")
+        "  - It calls `pthread_create`, `sigaction`, `mmap` and `dlsym`, reads CPUID through a leaf, and passes mapped addresses as slices. With a scripted KVM, the Alien runtime adds up to 0.5 MiB to the VMM's resident memory."
         "  - `uk_wire_probe.aln` (`--strict-types`) checks raw frames. `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes. The separate load generator still uses Go."
         (cat "- **Host Typed Alien-S source:** `uk_vmm_leaves.aln` handles pure operations (" (f0 (f64 leaves-loc))
              " lines). `uk_vmm_sys.aln` handles Linux system calls and VMM setup (" (f0 (f64 sys-loc))
@@ -552,7 +551,7 @@
         "  - A response larger than half the budget gets a 500 even if `max-resp-bytes` is higher. A body that can never fit gets a 413. If a timeout cuts a response short, TCP sends a reset instead of a clean FIN, even with a zero window."
         "  - The 821 KB header cache fits about 280 small-header connections per I/O vCPU. Beyond that, the engine parses each request in full, which can lower throughput when one vCPU polls several queues."
         "- **Freestanding Ring-0 kernel and static W^X ELF64 linking:** `uk_os.o` (`uk_guest_{layout,pal,virtio,l3,tcp,os}.aln`, strict-unpriv MIR verified) provides the 13 `alienos_pal_*` leaves (RFC 8439 ChaCha20 fast-key-erasure DRBG, per-vCPU 64 MiB lossless O(log P) segment-tree bitmap heap shard, atomic monotonic/realtime TSC clocks) and decoupled circular-ring multi-queue `aos_*` TCP/VirtIO leaves. `uk_elf_link.aln` statically links `uk_os.o` + `uk_alienweb.o` into 3 disjoint 4 KiB-aligned W^X `PT_LOAD` segments (`R E` `.text` at `0x400000`, `R` `.rodata` at `0x700000`, `RW` `.data/.bss` at `0x800000`, unmapped Page 0 and per-vCPU 4 KiB stack guard pages)."
-        "- **VMM boundary:** `run_uk_web_bench.aln` parses the options and plans queues and vhost workers before the VMM starts (`--vmm-args`, used by the launcher `uk_vmm_run`). `uk_vmm_leaves.aln` handles ELF64 validation, W^X page tables, prefault planning and `NETLINK_ROUTE` messages. `uk_vmm_main.aln` holds the control flow: boot order, thread roles, shutdown and errors. `uk_vmm.c` only makes the calls that Typed Alien-S cannot express yet. The `vmm_sys_tap_claim` helper in `uk_vmm_sys.aln` locks the TAP interface by index, so alternate names cannot bypass the lock. Both active and disabled queue counts must be zero."
+        "- **VMM boundary:** `run_uk_web_bench.aln` parses the options and plans queues and vhost workers before the VMM starts (`--vmm-args`, used by the launcher `uk_vmm_run`). `uk_vmm_leaves.aln` handles ELF64 validation, W^X page tables, prefault planning and `NETLINK_ROUTE` messages. `uk_vmm_main.aln` holds the control flow: boot order, thread roles, shutdown and errors. `uk_vmm_entry.aln` only makes the calls that a Typed Alien-S leaf cannot express yet. The `vmm_sys_tap_claim` helper in `uk_vmm_sys.aln` locks the TAP interface by index, so alternate names cannot bypass the lock. Both active and disabled queue counts must be zero."
         ""
         "## Results (median of rounds, req/s, `[p25..p75]`, p50 / p99 us, server CPU us/req)"
         ""

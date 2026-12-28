@@ -2,7 +2,7 @@
 ;;; tests/os/run_os_kvm_test.aln -- End-to-end hardening and functional test suite for the AlienOS K1 /dev/kvm benchmark.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_kvm_test.aln [--require-kvm] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches compile-probe field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
+(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit compile-probe field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
 (import os_test_util :only (tcase))
@@ -636,55 +636,21 @@
       (report b-ok "live KVM bench round (all KVM arms sampled, final SREGS/MSR attestation)"
               (if b-ok "1 round x 1000 iterations, rc=0" (cat "rc=" (str (at rb 0)) " " (s/trim (at rb 2))))))))
 
-;; C ABI between kvm_policy_probe.aln and the production leaves in kvm_vmm.o, through kvm_policy.h. The layout digest and
-;; matcher that the probe also names belong to K3 and are never called here.
-(def- policy-abi () -> str
-  (cat "#ifdef NDEBUG\n#error policy probe must not be built with NDEBUG\n#endif\n#include \"kvm/kvm_policy.h\"\n"
-       "#define BIND(sym,fn) extern __typeof__(fn) probe_##sym __attribute__((alias(#fn)));\n"
-       "BIND(path,k1_path_arg_valid) BIND(null_path,k1_path_arg_valid) BIND(parse,k1_parse_u64_range)\n"
-       "BIND(null_parse,k1_parse_u64_range) BIND(reason,k1_io_reason) BIND(floor,k1_page_floor) BIND(ceil,k1_page_ceil)\n"
-       "int probe_class(unsigned p,unsigned d,unsigned s,unsigned n){return k1_io_classify(p,d,s,n);}\n"
-       "int probe_allowed(unsigned p,unsigned d,unsigned s,unsigned n){return k1_io_allowed(p,d,s,n);}\n"
-       "size_t probe_size(void){return sizeof(struct kvm_run);}\n"
-       "int probe_payload(struct kvm_run *r,size_t len,uint64_t off,unsigned s,unsigned n){\n"
-       "  if(r){r->io.data_offset=off; r->io.size=s; r->io.count=n;}\n  return k1_io_payload_valid(r,len);\n}\n"
-       "uint64_t probe_hash(const char *s,uint64_t n){(void)s,(void)n; __builtin_trap();}\n"
-       "int probe_matches(const void *l,const void *e){(void)l,(void)e; __builtin_trap();}\n"))
-
-;; Run the strict policy probe against the VMM object that kvm_build.aln linked, and require the NDEBUG rejection.
-(def- check-policy ((work str) (gcc str)) -> sym (!fs-ro !exec !io)
-  (let ((name "K1 host policy and NDEBUG guard") (obj (cat work "/policy.o")) (bin (cat work "/policy-test"))
-        (flags (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os" "-x" "c" "-")))
-    (if (not (compile-probe "kvm_policy_probe" obj)) (report nil name "probe compilation failed")
-      (let ((nd (sh/exec-timeout 60 nil (append flags (list "-DNDEBUG" "-fsyntax-only")) (policy-abi)))
-            (b (sh/exec-timeout 60 nil
-                 (append flags (list "-x" "none" obj (cat work "/kvm_vmm.o") "-lm" "-ldl" "-lpthread" "-o" bin))
-                 (policy-abi))))
-        (cond
-          ((not (and (fx= (at nd 0) 1) (s/contains (at nd 2) "policy probe must not be built with NDEBUG")))
-           (report nil name (cat "missing NDEBUG rejection: " (at nd 2))))
-          ((not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2))))
-          (t
-           (let ((r (sh/exec-timeout 20 nil (list bin "K1") nil)))
-             (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "K1-POLICY-UNIT PASS ports=65536")) name
-                     (cat "rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))))))
-
-;; kvm_policy.h must declare the policy leaves exactly like the generated kvm_vmm.h, in GCC and Clang.
-(def- check-policy-header ((work str) (cc str)) -> sym (!fs-ro !exec !io)
-  (let ((name (cat "kvm_policy.h agrees with the generated kvm_vmm.h (" cc ")")))
-    (if (null (sh/which cc)) (skip name (cat cc " not found"))
-      (let ((r (sh/exec-timeout 60 nil
-                 (list cc "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" (cat work "/kvm_vmm.h")
-                       "-include" "bench/alien_os/kvm/kvm_policy.h" "-x" "c" "/dev/null") nil)))
-        (report (fx= (at r 0) 0) name (s/trim (at r 2)))))))
+;; Test the production policy leaves in the VMM object that kvm_build.aln linked.
+(def- check-policy ((work str)) -> sym (!fs-ro !exec !io)
+  (check-policy-unit work "1" "kvm_vmm.o" "kvm_vmm.h"
+    '("k1_classify(int64_t port, int64_t dir, int64_t size, int64_t count)"
+      "k1_reason(uint8_t *out_base, int64_t out_len, int64_t pos, int64_t cls)"
+      "k1_payload(const uint8_t *run_base, int64_t run_len)" "k1_path_arg(const uint8_t *s_base, int64_t s_len)"
+      "k1_parse_u64(const uint8_t *s_base, int64_t s_len, int64_t lo, int64_t hi, uint8_t *out_base, int64_t out_len, int64_t pos)"
+      "k1_page_down(int64_t a)" "k1_page_up(int64_t a)")))
 
 ;; Run the host-only checks that need gcc, returning their statuses.
 (def- gcc-checks ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let ((gcc (sh/which "gcc")))
     (if (null gcc)
       (list (skip "K1 host policy unit tests and aos.S link test" "gcc not found"))
-      (append (list (check-policy work gcc) (check-policy-header work "gcc") (check-policy-header work "clang"))
-              (check-aos-link work gcc)))))
+      (cons (check-policy work) (check-aos-link work gcc)))))
 
 ;; Run the post-opt soundness guard selftest inside the already-built kvm_emit binary.
 (def- check-post-opt-guards ((work str)) -> sym (!fs-ro !exec !io)

@@ -1,0 +1,71 @@
+;;; Strict native test of the K1 host policy (kvm_policy.aln): links the VMM's own Typed Alien-S object kvm_vmm.o.
+(import kvm_policy_cases :as c)
+
+(extern-c k1-classify "k1_classify" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
+(extern-c k1-reason "k1_reason" ((out c-ptr) (n i64) (pos i64) (cls i64)) -> i64)
+(extern-c k1-payload "k1_payload" ((run c-ptr) (n i64)) -> i64)
+(extern-c k1-path "k1_path_arg" ((s c-ptr) (n i64)) -> i64)
+(extern-c k1-parse "k1_parse_u64" ((s c-ptr) (n i64) (lo u64) (hi u64) (out c-ptr) (on i64) (pos i64)) -> i64)
+(extern-c page-floor "k1_page_down" ((a u64)) -> u64)
+(extern-c page-ceil "k1_page_up" ((a u64)) -> u64)
+
+(def- classify ((p i64) (d i64) (sz i64) (n i64)) -> i64 !ffi (k1-classify p d sz n))
+
+;; Diagnostic of class cls, written at out[1..].
+(def- reason ((out int) (cls i64)) -> str !ffi (ffi-read-str (ffi-ptr-add out 1) (k1-reason out 80 1 cls)))
+
+(def- reasons ((out int)) -> bool !ffi
+  (and (equal (reason out 1) "access to an unmodeled I/O port") (equal (reason out 2) "disallowed I/O port direction")
+       (equal (reason out 3) "disallowed I/O access width or count")))
+
+;; k1_payload reads size, count and data offset from struct kvm_run at run and returns the offset, or -1.
+(def- payload ((run int) (size int) (off int) (w int) (n int)) -> bool (!ffi !io)
+  (ffi-write-u64 run 32 (+ (* w 256) (* n 4294967296)))
+  (ffi-write-u64 run 40 off)
+  (let ((r (k1-payload run size)))
+    (if (and (>= r 0) (not (= r off))) (error "payload offset changed") (>= r 0))))
+
+;; Address of a copy of word s in the 4 KiB behind buffer p.
+(def- word ((p int) (s str)) -> int !ffi
+  (let ((w (ffi-ptr-add p 4096))) (ffi-write-bytes w (len s) s) w))
+
+(def- path ((p int) (s str)) -> bool !ffi (= (k1-path (word p s) (len s)) 1))
+
+;; A rejected word must leave the destination untouched, even on overflow after a long valid prefix.
+(def- number ((out int) (s str) (lo int) (hi int)) -> (? int) (!ffi !io)
+  (ffi-write-u64 out 0 7)
+  (let ((r (k1-parse (word out s) (len s) lo hi out 8 0)) (v (ffi-read-u64 out 0)))
+    (cond ((= r 1) v) ((not (= v 7)) (error "rejected word changed the destination")) (t nil))))
+
+;; Null words and destinations, and a reversed range.
+(def- null-numbers ((out int)) -> bool (!ffi !io)
+  (ffi-write-u64 out 0 7)
+  (and (= (k1-parse 0 0 0 3 out 8 0) 0) (= (k1-parse (word out "1") 1 0 3 0 8 0) 0)
+       (= (k1-parse (word out "1") 1 3 0 out 8 0) 0)
+       (= (ffi-read-u64 out 0) 7)))
+
+;; Ceiling saturates rather than wrapping past the last page.
+(def- pages () -> bool !ffi
+  (let ((last (- (c/umax) 4095)))
+    (and (= (page-floor 0) 0) (= (page-floor 4095) 0) (= (page-floor 4096) 4096)
+         (= (page-floor 4235372) 4235264) (= (page-floor (c/umax)) last)
+         (= (page-ceil 0) 0) (= (page-ceil 1) 4096) (= (page-ceil 4096) 4096)
+         (= (page-ceil 4235373) 4239360) (= (page-ceil last) last)
+         (= (page-ceil (+ last 1)) (c/umax)) (= (page-ceil (c/umax)) (c/umax)))))
+
+;; Never rely on assertions that a release build could remove.
+(def xa-cli-main () -> i64 (!ffi !io !dyn)
+  (let ((p (ffi-alloc-buf 8192)))
+    (if (= p 0) 1
+      (progn
+        (ffi-memset p 0 8192)
+        (c/verdict "K1"
+          (list (cons (c/io-policy classify 233) "I/O policy") (cons (reasons p) "I/O diagnostics")
+                (cons (c/payloads (lambda ((size int) (off int) (w int) (n int)) -> bool (payload p size off w n)))
+                      "kvm_run payload bounds")
+                (cons (= (k1-payload 0 4096) -1) "null kvm_run")
+                (cons (and (c/paths (lambda ((s str)) -> bool (path p s)) t) (= (k1-path 0 0) 0)) "path policy")
+                (cons (c/numbers (lambda ((s str) (lo int) (hi int)) -> (? int) (number p s lo hi))
+                        (list (cons 0 3) (cons 1 3600) (cons 1000 50000000) (cons 0 (c/umax)) (cons (c/umax) (c/umax))))
+                      "decimal parser")
+                (cons (null-numbers p) "null words") (cons (pages) "page rounding")))))))

@@ -314,10 +314,10 @@
 (const $pf-rw 6 "PF_R | PF_W")
 (const $elf-ident 0x10102464c457f
   "0x7f | 'E' << 8 | 'L' << 16 | 'F' << 24 | (ELFCLASS64 | ELFDATA2LSB << 8 | EV_CURRENT << 16) * (1ll << 32)")
-(const KMD_LAYOUT_MAGIC 0x4b334c41594f5554)
-(const KMD_LAYOUT_VERSION 1)
-(const KMD_ROUTINES_COUNT 20)
-(const KMD_EXIT_NO_KVM 77)
+(const $layout-magic 0x4b334c41594f5554)
+(const $layout-version 1)
+(const $routines 20)
+(const $exit-no-kvm 77)
 
 ;; Switches of a run (bits of K3 env); benchmark modes; implementations; handlers; workloads; untimed probe
 ;; fixtures.
@@ -467,7 +467,7 @@
 
 ;; ---- Host records ----
 
-;; struct kmd_aos_layout (kvm_md_policy.h).
+;; Build metadata of aos.elf, written by kvm_md_build.aln (aos_layout.bin).
 (struct-layout AosLayout
   (magic u64) (version u64) (entry u64) (rx_lo u64) (rx_filesz u64) (rx_pg_hi u64) (rw_lo u64) (file_size u64)
   (trap_off u64) (fn_count u64) (elf_hash u64) (offsets_hash u64))

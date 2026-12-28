@@ -1,0 +1,90 @@
+;;; Process boundary of the warm-start VMM on Linux/x86-64; all policy and timing is Typed Alien-S (warm_kvm_main.aln).
+;;; A leaf cannot yet turn a mapped address into a slice or call libc, so this hosted module lends each step its current
+;;; memory windows, and runs libc's posix_spawn for the Linux arm that measures it.
+
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+(extern-c c-actions-init "posix_spawn_file_actions_init" ((fa c-ptr)) -> i32)
+(extern-c c-actions-dup2 "posix_spawn_file_actions_adddup2" ((fa c-ptr) (fd i32) (to i32)) -> i32)
+(extern-c c-actions-destroy "posix_spawn_file_actions_destroy" ((fa c-ptr)) -> i32)
+(extern-c c-spawn "posix_spawn"
+  ((pid c-ptr) (path c-ptr) (fa c-ptr) (attr c-ptr) (argv c-ptr) (envp c-ptr)) -> i32)
+
+(extern-c c-arg "warm_arg" ((i i64) (s c-ptr)) -> i64)
+(extern-c c-start "warm_start" ((argc i64) (addr c-ptr) (io c-ptr) (n i64)) -> i64)
+(extern-c c-window "warm_window" ((id i64)) -> u64)
+(extern-c c-spawn-done "warm_spawn_done" ((pid i64)) -> i64)
+
+;; Declare one step leaf: the arena, virtio device state and scratch buffer, then guest RAM, kvm_run, the clean
+;; checkpoint and the disk image, each as address and length.
+(defmacro step-leaf (name sym)
+  `(extern-c ,name ,sym
+     ((io c-ptr) (io-n i64) (dev c-ptr) (dev-n i64) (scratch c-ptr) (scratch-n i64) (ram c-ptr) (ram-n u64)
+      (run c-ptr) (run-n u64) (clean c-ptr) (clean-n u64) (disk c-ptr) (disk-n u64)) -> i64))
+
+(step-leaf c-step "warm_step")
+(step-leaf c-drive "warm_drive")
+(step-leaf c-capture "warm_capture")
+(step-leaf c-reset "warm_reset")
+(step-leaf c-record "warm_record")
+(step-leaf c-audit "warm_audit")
+(step-leaf c-report "warm_report")
+(step-leaf c-open "warm_open")
+
+;; Size of the arena wk_io, and offsets in the zeroed buffer b: device state, scratch, then the spawn's file actions,
+;; pid and empty environment.
+(def- io-n () -> i64 11534336)
+
+;; Keep the rival's actual libc file actions and spawn, including setup inside the timed interval.
+(def- spawn-probe ((b int)) -> i64 !ffi
+  (let ((fa (ffi-ptr-add b 1024)) (pid (ffi-ptr-add b 1536)) (envp (ffi-ptr-add b 1544)) (args (c-window 8))
+        (out (c-window 9)))
+    (if (not (= (c-actions-init fa) 0)) (c-spawn-done -1)
+      (let* ((ok (and (or (= out 1) (= (c-actions-dup2 fa out 1) 0))
+                      (= (c-spawn pid (ffi-read-u64 args 0) fa 0 args envp) 0)))
+             (rc (c-spawn-done (if ok (ffi-read-i32 pid 0) -1))))
+        (c-actions-destroy fa)
+        rc))))
+
+;; Run one step leaf on the windows of this moment.
+(defmacro run-step (leaf)
+  `(,leaf io (io-n) b 128 (ffi-ptr-add b 128) 640 (c-window 0) (c-window 1) (c-window 2) (c-window 3) (c-window 4)
+     (c-window 5) (c-window 6) (c-window 7)))
+
+;; Separate step leaves keep the strict verifier's per-entry context graph bounded. A result below 100 is the exit code.
+(def- drive ((io int) (b int) (rc i64)) -> i64 !ffi
+  (if (fx< rc 100) rc
+    (drive io b
+      (case rc
+        (100 (run-step c-step))
+        (101 (spawn-probe b))
+        (102 (run-step c-drive))
+        (103 (run-step c-capture))
+        (104 (run-step c-reset))
+        (105 (run-step c-record))
+        (106 (run-step c-audit))
+        (107 (run-step c-report))
+        (108 (run-step c-open))
+        (else 1)))))
+
+;; Hand the argv strings from i on to the command line parser.
+(def- args ((argv int) (i i64) (argc i64)) -> i64 !ffi
+  (if (fx>= i argc) 0 (progn (c-arg i (ffi-read-u64 argv (fx* i 8))) (args argv (fx+ i 1) argc))))
+
+(def- put-err ((m str)) -> i64 !ffi ; Writes all of m to stderr past short writes and EINTR. Returns 1.
+  (let* ((k (len m)) (n (c-write 2 m k)) (e (ffi-read-i32 (c-errno-loc) 0)))
+    (if (or (and (> n 0) (< n k)) (and (< n 0) (= e 4))) (put-err (if (> n 0) (sub m n k) m)) 1)))
+(def- fail ((what str)) -> i64 !ffi ; Reports the failed step what with errno and returns the exit code 1.
+  (put-err (cat "warm_kvm_bench: cannot " what " (errno " (str (ffi-read-i32 (c-errno-loc) 0)) ")\n")))
+
+;; Process entry. build_warm_kvm.aln links wk_io_at, a word that holds the address of the arena.
+(def warm-main ((argc i64) (argv int)) -> i64 !ffi
+  (let ((b (ffi-alloc-buf 2048)) (at-io (c-dlsym 0 "wk_io_at")))
+    (if (or (= b 0) (= at-io 0)) (fail (if (= b 0) "allocate the step buffer" "find symbol wk_io_at"))
+      (let ((io (ffi-read-u64 at-io 0)))
+        (ffi-memset b 0 2048)
+        (args argv 0 argc)
+        (drive io b (c-start argc io io (io-n)))))))
+
+(export-c "warm_kvm_main" warm-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -30,8 +30,7 @@ If KVM is unavailable, or with `ALIEN_KVM_MD_NO_KVM=1`, the guest arms print `[S
   - **[`kvm_md_host_sys.aln`](kvm_md_host_sys.aln):** Exits, teardown, watchdog, pre-`/dev/kvm` image loader, guest page and descriptor tables, VM and vCPU setup, `KVM_RUN`, vCPU 1's thread
   - **[`kvm_md_host_guest.aln`](kvm_md_host_guest.aln):** Guest state for each run, timed runs, table audits, witnesses, isolation and hardening probes
   - **[`kvm_md_host_main.aln`](kvm_md_host_main.aln):** Arguments, the step machine (modes, direct-call probes, fuzz, arms, Linux arms) and the samples
-- **[`kvm_md_policy.h`](kvm_md_policy.h):** C oracle of the port, payload, layout and command line rules. The suite compares the exported leaves of the VMM with it.
-- **[`kvm_policy_probe.aln`](../../../tests/os/kvm_policy_probe.aln):** Strict Alien tests for `kvm_md_policy.h`, including all 65,536 ports and single-field mutations of all 12 layout words. The header adapter rejects `-DNDEBUG`.
+- **[`kvm_policy_k3.aln`](../../../tests/os/kvm_policy_k3.aln):** Strict Alien tests of the VMM's own policy leaves: all 65,536 ports, payload bounds, decimal words, the FNV-1a digest, and single-field mutations of all 12 layout words.
 - **[`kvm_md_c_kernel.h`](kvm_md_c_kernel.h):** Bare-metal C twin of every handler (same checks; a failed check traps with `ud2`)
 - **[`kvm_md_bench.c`](kvm_md_bench.c):** Process boundary in C (158 lines): `main` and its strings, the two state arenas, signal and thread entry points, slices from mapped addresses, `RDTSC`, the vDSO clock, exactly typed calls of the handlers, and the timed direct-call loop
 - **[`kvm_md_linux.c`](kvm_md_linux.c):** Host Linux arms, each in a freshly spawned measurement process

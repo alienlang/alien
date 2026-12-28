@@ -2,6 +2,7 @@
 ;;; Build the isolated x86-64 benchmark guest and embed it in a standalone Linux VMM.
 ;;; Usage: kvm_build.aln ABS_SCRATCH_WORKDIR | kvm_build.aln --check-mir WORKDIR [VERIFIER]
 (import elf :as elf)
+(import kvm_abi :as abi)
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
@@ -9,10 +10,11 @@
 ;; Every file written into the scratch build directory so failed or reused builds leave no stale outputs.
 (def- k4-outputs () -> (list str)
   (list "kvm_emit.aln" "kvm_emit" "kvm_leaves_x64.mir" "kvm_leaves_a64.mir" "kvm_leaves.elf"
-        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_caps.aln" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_guest_user.aln"
+        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_caps.aln" "kvm_abi.opts" "kvm_guest_start.o" "kvm_guest_c.o"
+        "kvm_guest_user.aln"
         "kvm_guest_user.mir" "kvm_guest_user.o" "kvm_guest_user.h" "kvm_guest_sup.aln" "kvm_guest_sup.mir"
         "kvm_guest_sup.o" "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm_host.aln" "kvm_host.mir" "kvm_host.o"
-        "kvm_host.h" "kvm-density"))
+        "kvm_host.h" "kvm_host_entry.o" "kvm-density"))
 
 ;; Exact sorted inventory of the 9 Verified-MIR K4 leaves emitted for both x86-64 and AArch64.
 (def- expected-leaves () -> (list str)
@@ -256,9 +258,10 @@
                                (cat src "/kvm_guest_mem.aln") (cat src "/kvm_guest_main.aln"))
                          '("--target" "x86-64-none" "--allow-priv-isa" "--allow-static-mut")
                          '("-Os" "--leaf-align" "16" "--section" ".k4_typed"))
-         (run-ok work (list gcc "-m64" "-Wall" "-Wextra" "-Werror" "-c" (cat src "/kvm_guest.S") "-o" "kvm_guest_start.o"))
-         (run-ok work (list gcc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c" (cat src "/kvm_guest.c")
-                            "-o" "kvm_guest_c.o"))
+         (run-ok work (list gcc "-m64" "-Wall" "-Wextra" "-Werror" "@kvm_abi.opts" "-c" (cat src "/kvm_guest.S")
+                            "-o" "kvm_guest_start.o"))
+         (run-ok work (list gcc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "@kvm_abi.opts" "-c"
+                            (cat src "/kvm_guest.c") "-o" "kvm_guest_c.o"))
          (run-ok work (list ld "-m" "elf_x86_64" "--build-id=none" "--orphan-handling=error" "-T"
                             (cat src "/kvm_guest.ld") "-o" "kvm_guest.elf"
                             "kvm_guest_c.o" "kvm_guest_start.o" "kvm_guest_user.o" "kvm_guest_sup.o"))
@@ -273,16 +276,26 @@
                   (list (cat src "/kvm_host_leaves.aln") (cat src "/kvm_host_sys.aln") (cat src "/kvm_host_main.aln"))
                   '("--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut") '("--emit-header" "kvm_host.h")))
 
-;; Bundle the validated guest ELF64 and linker layout metadata in host .rodata with zero extra runtime files.
-(def- host ((work str) (src str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
+;; Check the constants shared by host and guest, and write them as definitions for the assembler (and the C tests).
+(def- abi-options ((work str)) -> bool (!fs !io)
+  (let ((why (abi/k4-abi-errors (abi/k4-abi))))
+    (if (equal why "")
+      (progn (write-file (cat work "/kvm_abi.opts") (cat (string-join (abi/k4-abi-defines (abi/k4-abi)) "\n") "\n")) t)
+      (progn (print-err (cat "FAIL: kvm_abi.aln: " why)) nil))))
+
+;; Bundle the validated guest ELF64 and linker layout metadata in host .rodata with zero extra runtime files, and link it
+;; with the leaves and the hosted process entry, which looks up its handler and the image by name (-rdynamic).
+(def- host ((work str) (src str) (alien str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
   (write-file (cat work "/kvm_embedded_guest.S")
     (cat ".section .rodata.kvm_guest,\"a\",@progbits\n.balign 16\n"
          ".globl k4_guest_elf_start, k4_guest_elf_end, k4_guest_layout, k4_guest_layout_end\n"
          "k4_guest_elf_start:\n.incbin \"kvm_guest.elf\"\nk4_guest_elf_end:\n"
          ".balign 8\nk4_guest_layout:\n.incbin \"kvm_layout.bin\"\nk4_guest_layout_end:\n"
          ".section .note.GNU-stack,\"\",@progbits\n"))
-  (run-ok work (list gcc "-m64" "-O2" "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-pthread" "-I" src "-I" work
-                     (cat src "/kvm_host.c") "kvm_host.o" "kvm_embedded_guest.S" "-o" "kvm-density")))
+  (and (run-ok work (list alien "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--verify-ir" "--out-obj" "kvm_host_entry.o"
+                          "--file" (cat src "/kvm_host_entry.aln")))
+       (run-ok work (list gcc "-m64" "-pthread" "-rdynamic" "-Wl,--defsym=main=k4_host_main" "kvm_host_entry.o" "kvm_host.o"
+                          "kvm_embedded_guest.S" "-ldl" "-o" "kvm-density"))))
 
 ;; Resolve a work directory argument to an absolute path.
 (def- abs-work ((path str)) -> str !fs-ro
@@ -301,8 +314,8 @@
        (print-err "[SKIP] KVM build: gcc, ld, objcopy, alien-compiler or alien not found") 2)
       ((not (and verifier (sh/exec-p verifier)))
        (print-err "FAIL: MIR gate: K4 KVM build requires executable ./build/alien-ir-verify") 1)
-      ((and (emitter work compiler verifier src) (guest work src alien verifier gcc ld objcopy)
-            (host-leaves work src alien verifier) (host work src gcc))
+      ((and (abi-options work) (emitter work compiler verifier src) (guest work src alien verifier gcc ld objcopy)
+            (host-leaves work src alien verifier) (host work src alien gcc))
        0)
       (t (rm-stale work (k4-outputs) t) 1))))
 

@@ -1,0 +1,118 @@
+;;; Memory layout, port protocol and architectural constants shared by the K4 host and its guest: one table of values.
+;;; kvm_build.aln checks the table, then passes it to the assembler as definitions for kvm_guest.{S,c}, and
+;;; tests/os/run_os_density_test.aln pins the literals of the Typed Alien-S sources to it.
+(module kvm_abi
+  (export k4-abi k4-abi-ref k4-abi-errors k4-abi-defines)
+
+  ;; (name . value) of every constant, in decimal or 0x-prefixed hexadecimal. Addresses are guest-physical.
+  (def k4-abi () -> (list (pair str str))
+    '(("K4_PAGE" . "4096") ("K4_RAM" . "33554432")
+      ;; Control pages: request record, boot PML4, PDPT and PD, GDT, domain root manifest (two pages), and the 4 KiB
+      ;; supervisor PT for PDE 0, which unmaps page 0 and enforces W^X.
+      ("K4_SHARED" . "0x1000") ("K4_PML4" . "0x2000") ("K4_PDPT" . "0x3000") ("K4_PD" . "0x4000")
+      ("K4_GDT" . "0x5000") ("K4_DOMAIN_ROOTS" . "0x6000") ("K4_DOMAIN_ROOTS_BYTES" . "0x2000")
+      ("K4_PT0" . "0x8000")
+      ;; Image: entry, address table and Ring-3 page, all fixed by kvm_guest.ld.
+      ("K4_ENTRY" . "0x10000") ("K4_LINK" . "0x10800") ("K4_USER_CODE_PAGE" . "0x11000")
+      ;; RPC buffers, stacks and heap.
+      ("K4_SAMPLES" . "0x200000") ("K4_RESPONSES" . "0x280000") ("K4_RPC_BUF_BYTES" . "0x62000")
+      ("K4_STACK_BYTES" . "0x10000") ("K4_IRQ_TOP" . "0x3e0000") ("K4_STACK_TOP" . "0x400000")
+      ("K4_FIRST_FREE" . "0x410000") ("K4_HEAP_MAX_DENSITY_BYTES" . "0x1770000")
+      ("K4_HEAP_MAX_RPC_BYTES" . "0x18000")
+      ;; Offset of K4Shared cr3_loads, which kvm_guest.S increments, and the Ring-3 alias of the user page and stack.
+      ("K4_CR3_LOADS_OFFSET" . "64") ("K4_USER_BASE" . "0x8000000000") ("K4_USER_BASE_PFN" . "0x8000000")
+      ("K4_USER_STACK_PFN" . "0x8000002")
+      ;; Status port and its bytes, then the workload sizes.
+      ("K4_PORT" . "0xe9") ("K4_READY" . "1") ("K4_DONE" . "2") ("K4_FAIL" . "3") ("K4_WARM_DONE" . "4")
+      ("K4_MAP_RANGES" . "5") ("K4_MAX_MAP_RANGES" . "4") ("K4_NRPC" . "50000") ("K4_NDOMAIN" . "1000")
+      ("K4_NFAULT" . "100") ("K4_DOMAIN_PAGES" . "6") ("K4_RPC_DOMAINS" . "4")
+      ;; Modes.
+      ("K4_PROBE" . "0") ("K4_DENSITY" . "1") ("K4_RPC" . "2") ("K4_STORM" . "3") ("K4_WITNESS" . "4")
+      ("K4_IO_TEST" . "5")
+      ;; System call MSRs, control register bits and the feature flags that the guest reports. FMASK clears TF, IF, DF,
+      ;; IOPL, NT, RF and AC.
+      ("K4_MSR_SYSENTER_CS" . "0x174") ("K4_MSR_SYSENTER_ESP" . "0x175") ("K4_MSR_SYSENTER_EIP" . "0x176")
+      ("K4_MSR_STAR" . "0xc0000081") ("K4_MSR_LSTAR" . "0xc0000082") ("K4_MSR_CSTAR" . "0xc0000083")
+      ("K4_MSR_FMASK" . "0xc0000084") ("K4_STAR_VALUE" . "0x0010000800000000") ("K4_FMASK_VALUE" . "0x57700")
+      ("K4_CR4_UMIP" . "0x800") ("K4_CR4_SMEP" . "0x100000") ("K4_CR4_SMAP" . "0x200000") ("K4_FEAT_SMEP" . "1")
+      ("K4_FEAT_SMAP" . "2") ("K4_FEAT_UMIP" . "4")
+      ;; Build metadata record: "K4LAYOUT" and its version.
+      ("K4_LAYOUT_MAGIC" . "0x4b344c41594f5554") ("K4_LAYOUT_VERSION" . "3")))
+
+  ;; Value of the lower-case hexadecimal digits of s from i on, continued from acc.
+  (def- hex ((s str) (i i64) (acc int)) -> int
+    (if (fx= i (len s)) acc
+      (let ((d (string-find "0123456789abcdef" (sub s i (fx+ i 1)) 0)))
+        (if (fx< d 0) (error (cat "bad K4 ABI value " s)) (hex s (fx+ i 1) (+ (* acc 16) d))))))
+
+  ;; Value of constant name in table tab.
+  (def k4-abi-ref ((tab (list (pair str str))) (name str)) -> int
+    (cond
+      ((null tab) (error (cat "no K4 ABI constant " name)))
+      ((not (equal (car (car tab)) name)) (k4-abi-ref (cdr tab) name))
+      ((fx= (string-find (cdr (car tab)) "0x" 0) 0) (hex (cdr (car tab)) 2 0))
+      (t (string-to-number (cdr (car tab))))))
+
+  ;; Names of the constants in names that are not multiples of a page, each followed by a space.
+  (def- unaligned ((tab (list (pair str str))) (names (list str)) (acc str)) -> str
+    (if (null names) acc
+      (unaligned tab (cdr names)
+        (if (= (mod (k4-abi-ref tab (car names)) (k4-abi-ref tab "K4_PAGE")) 0) acc (cat acc (car names) " ")))))
+
+  ;; First index i for which end(i) > start(i + 1) in a list of (start . end), or -1 if the regions ascend.
+  (def- overlap ((rs (list (pair int int))) (i i64)) -> i64
+    (cond
+      ((or (null rs) (null (cdr rs))) -1)
+      ((or (> (car (car rs)) (cdr (car rs))) (> (cdr (car rs)) (car (cadr rs)))) i)
+      (t (overlap (cdr rs) (fx+ i 1)))))
+
+  ;; Memory map as ascending (start . end) regions, with 64 KiB around both stacks.
+  (def- regions ((tab (list (pair str str)))) -> (list (pair int int))
+    (let* ((v (lambda ((name str)) -> int (k4-abi-ref tab name))) (page (v "K4_PAGE")) (stack (v "K4_STACK_BYTES"))
+           (rpc (v "K4_RPC_BUF_BYTES")))
+      (list (cons (v "K4_SHARED") (+ (v "K4_SHARED") 200)) (cons (v "K4_PML4") (+ (v "K4_PML4") page))
+            (cons (v "K4_PDPT") (+ (v "K4_PDPT") page)) (cons (v "K4_PD") (+ (v "K4_PD") page))
+            (cons (v "K4_GDT") (+ (v "K4_GDT") page))
+            (cons (v "K4_DOMAIN_ROOTS") (+ (v "K4_DOMAIN_ROOTS") (v "K4_DOMAIN_ROOTS_BYTES")))
+            (cons (v "K4_PT0") (+ (v "K4_PT0") page)) (cons (v "K4_ENTRY") (v "K4_LINK"))
+            (cons (v "K4_LINK") (v "K4_USER_CODE_PAGE"))
+            (cons (v "K4_USER_CODE_PAGE") (+ (v "K4_USER_CODE_PAGE") page))
+            (cons (v "K4_SAMPLES") (+ (v "K4_SAMPLES") rpc)) (cons (v "K4_RESPONSES") (+ (v "K4_RESPONSES") rpc))
+            (cons (- (v "K4_IRQ_TOP") stack) (+ (v "K4_IRQ_TOP") stack))
+            (cons (- (v "K4_STACK_TOP") stack) (+ (v "K4_STACK_TOP") stack))
+            (cons (v "K4_FIRST_FREE") (+ (v "K4_FIRST_FREE") (v "K4_HEAP_MAX_DENSITY_BYTES")))
+            (cons (v "K4_RAM") (v "K4_RAM")))))
+
+  ;; n rounded up to a page of size p.
+  (def- page-up ((n int) (p int)) -> int (* (/ (+ n (- p 1)) p) p))
+
+  ;; Violated rules of table tab, one per line, or "". The selectors in STAR must match the GDT: Ring-0 CS 0x08 and SS 0x10,
+  ;; Ring-3 SS 0x18 and CS 0x20 without RPL.
+  (def k4-abi-errors ((tab (list (pair str str)))) -> str
+    (let* ((v (lambda ((name str)) -> int (k4-abi-ref tab name))) (page (v "K4_PAGE")) (star (v "K4_STAR_VALUE"))
+           (low (unaligned tab '("K4_SHARED" "K4_PML4" "K4_PDPT" "K4_PD" "K4_GDT" "K4_DOMAIN_ROOTS" "K4_PT0" "K4_ENTRY"
+                               "K4_USER_CODE_PAGE" "K4_SAMPLES" "K4_RESPONSES" "K4_STACK_BYTES" "K4_IRQ_TOP"
+                               "K4_STACK_TOP" "K4_FIRST_FREE" "K4_RAM") ""))
+           (bad (overlap (regions tab) 0)) (size (lambda ((n int)) -> int (page-up n page))))
+      (cat (if (= page 4096) "" "K4_PAGE is not 4096\n")
+           (if (equal low "") "" (cat "not page-aligned: " low "\n"))
+           (if (fx< bad 0) "" (cat "memory map overlaps after region " (str bad) "\n"))
+           (if (<= (+ (v "K4_RESPONSES") (v "K4_RPC_BUF_BYTES") (v "K4_STACK_BYTES"))
+                   (- (v "K4_IRQ_TOP") (v "K4_STACK_BYTES"))) "" "K4_RESPONSES ends within 64 KiB of the IRQ stack\n")
+           (if (= (v "K4_DOMAIN_ROOTS_BYTES") (size (* (v "K4_NDOMAIN") 8))) "" "K4_DOMAIN_ROOTS_BYTES\n")
+           (if (= (v "K4_RPC_BUF_BYTES") (size (* (v "K4_NRPC") 8))) "" "K4_RPC_BUF_BYTES\n")
+           (if (= (v "K4_HEAP_MAX_DENSITY_BYTES") (* (* (v "K4_NDOMAIN") (v "K4_DOMAIN_PAGES")) page)) ""
+             "K4_HEAP_MAX_DENSITY_BYTES\n")
+           (if (= (v "K4_HEAP_MAX_RPC_BYTES") (* (* (v "K4_RPC_DOMAINS") (v "K4_DOMAIN_PAGES")) page)) ""
+             "K4_HEAP_MAX_RPC_BYTES\n")
+           (if (<= (v "K4_HEAP_MAX_RPC_BYTES") (v "K4_HEAP_MAX_DENSITY_BYTES")) ""
+             "K4_HEAP_MAX_RPC_BYTES exceeds the density heap\n")
+           (if (and (= (v "K4_USER_BASE") (* (v "K4_USER_BASE_PFN") page))
+                    (= (v "K4_USER_STACK_PFN") (+ (v "K4_USER_BASE_PFN") 2))) "" "Ring-3 page frame numbers\n")
+           (if (>= (v "K4_MAX_MAP_RANGES") 4) "" "K4_MAX_MAP_RANGES\n")
+           (if (= star (+ (* 16 281474976710656) (* 8 4294967296))) "" "K4_STAR_VALUE selectors\n"))))
+
+  ;; "-DNAME=VALUE" for every constant of tab: definitions for a compiler or assembler command.
+  (def k4-abi-defines ((tab (list (pair str str)))) -> (list str)
+    (if (null tab) nil
+      (cons (cat "-D" (car (car tab)) "=" (cdr (car tab))) (k4-abi-defines (cdr tab))))))

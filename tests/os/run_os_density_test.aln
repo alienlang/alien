@@ -2,7 +2,7 @@
 ;;; tests/os/run_os_density_test.aln -- End-to-end hardening and functional test suite for AlienOS K4 density KVM.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_density_test.aln [--require-kvm] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
+(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit fault-errs field find-phdr host-cpu-flag-p ifield kvm-available-p line-with missing-protos parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
 (import sh :as sh)
 (import str :as s)
 (import os_test_check :only (check-rc77-loop run-bad-cli))
@@ -140,7 +140,31 @@
 (def- max-col ((lines (list str)) (m i64)) -> i64
   (if (null lines) m (max-col (cdr lines) (if (fx> (len (car lines)) m) (len (car lines)) m))))
 
-;; Verify the Typed Alien-S VMM object again (strict-unpriv, no undefined symbols) and the size of its C boundary.
+;; Test the constants shared by host and guest, and that their rules reject planted faults.
+(def- check-abi-unit () -> sym (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 60 nil (list "./build/alien-run" "--lib-dir" "bench/alien_os/density" "tests/os/kvm_abi_unit.aln") nil))
+         (out (s/trim (at r 1))))
+    (report (and (fx= (at r 0) 0) (s/starts-with out "K4-ABI-UNIT PASS ")) "K4 constants (kvm_abi.aln)"
+            (cat out (s/trim (at r 2))))))
+
+;; Test the production policy leaves in the VMM object that kvm_build.aln linked.
+(def- check-policy ((work str)) -> sym (!fs-ro !exec !io)
+  (check-policy-unit work "4" "kvm_host.o" "kvm_host.h"
+    '("k4h_io_policy(int64_t port, int64_t dir, int64_t size, int64_t count)"
+      "k4h_io_payload_ok(int64_t map_size, int64_t off, int64_t size, int64_t count)"
+      "k4h_path_ok(const uint8_t *s_base, int64_t s_len)"
+      "k4h_parse_dec(const uint8_t *s_base, int64_t s_len, int64_t lo, int64_t hi)")))
+
+;; Declarations in the generated kvm_host.h of the leaves that kvm_host_entry.aln calls, without parameter names.
+(def- entry-protos () -> (list str)
+  '("k4h_init(uint8_t *io_base, int64_t io_len, int64_t io_addr, int64_t ram_addr, int64_t run_addr, int64_t elf_addr)"
+    "k4h_arg(uint8_t *io_base, int64_t io_len, int64_t i, const uint8_t *s_base, int64_t s_len, int64_t addr)"
+    "k4h_args_end(uint8_t *io_base, int64_t io_len)" "k4h_signals(uint8_t *io_base, int64_t io_len, int64_t e)"
+    "k4h_watchdog(uint8_t *io_base, int64_t io_len, uint8_t *run_base, int64_t run_len)" "k4h_on_kick(int64_t sig)"
+    "k4h_main(uint8_t *io_base, int64_t io_len, uint8_t *ram_base, int64_t ram_len, uint8_t *run_base, int64_t run_len, uint8_t *elf_base, int64_t elf_len, const uint8_t *emb_base, int64_t emb_len, const uint8_t *layout_base, int64_t layout_len, int64_t thread_err)"))
+
+;; Verify the Typed Alien-S VMM object again (strict-unpriv, no undefined symbols). The hosted process entry must stay
+;; small and call the leaves with the types that the generated header declares.
 (def- check-host-boundary ((work str)) -> sym (!fs-ro !exec !io)
   (let* ((obj (cat work "/kvm_host.o"))
          (v (sh/exec-timeout 60 nil
@@ -148,12 +172,13 @@
                     "x86-64-linux" "--air-file" (cat work "/kvm_host.mir") "--obj-file" obj) nil))
          (nm (sh/exec-timeout 30 nil (list "nm" "-u" obj) nil))
          (out (s/trim (cat (at v 1) (at v 2))))
-         (c (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_host.c"))))
-         (loc (length c)) (col (max-col c 0)))
+         (c (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_host_entry.aln"))))
+         (loc (length c)) (col (max-col c 0)) (bad (missing-protos (read-file (cat work "/kvm_host.h")) (entry-protos) "")))
     (report (and (fx= (at v 0) 0) (s/starts-with out "IR-VERIFY PASS (") (fx>= (ifield out "mir_fns") 100)
-                 (fx= (at nm 0) 0) (equal (s/trim (at nm 1)) "") (fx<= loc 65) (fx<= col 120))
-            "K4 Typed Alien-S host (--strict-unpriv MIR + object, 0 undefined symbols, C boundary <= 65 lines)"
-            (cat "kvm_host.c " (str loc) " lines, max column " (str col) ", undefined [" (s/trim (at nm 1)) "], " out))))
+                 (fx= (at nm 0) 0) (equal (s/trim (at nm 1)) "") (fx<= loc 80) (fx<= col 120) (equal bad ""))
+            "K4 Typed Alien-S host (--strict-unpriv MIR + object, 0 undefined symbols, hosted entry <= 80 lines, 7 matching prototypes)"
+            (cat "kvm_host_entry.aln " (str loc) " lines, max column " (str col) ", undefined [" (s/trim (at nm 1)) "], mismatched ["
+                 bad "], " out))))
 
 ;; Run the verifier on module name.mir and name.o in work with flags, returning #(exit-code output).
 (def- verify-module ((work str) (name str) (flags (list str))) -> (vec any) (!fs-ro !exec)
@@ -177,7 +202,8 @@
 ;; assembly symbols below, or the problem.
 (def- guest-asm-errs ((work str) (cc str)) -> str (!fs-ro !exec)
   (let* ((obj (cat work "/guest-asm-check.o"))
-         (b (sh/exec-timeout 30 nil (list cc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c"
+         (b (sh/exec-timeout 30 nil (list cc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror"
+                                          (cat "@" work "/kvm_abi.opts") "-c"
                                           "bench/alien_os/density/kvm_guest.c" "-o" obj) nil)))
     (if (not (fx= (at b 0) 0)) (cat cc ": " (s/trim (at b 2)))
       (let* ((nm (sh/exec-timeout 30 nil (list "nm" "--defined-only" obj) nil))
@@ -253,7 +279,7 @@
             (cat "table " (if (equal why "") "ok" why) ", user addresses " (if (equal rips "") "ok" rips) ", stubs "
                  (str stubs) "/32"))))
 
-;; kvm_abi.h values in the Typed Alien-S guest, marked like host-marked.
+;; kvm_abi.aln values in the Typed Alien-S guest, marked like host-marked.
 (def- guest-marked () -> (list str)
   '("RAM {K4_RAM=0x2000000}, SHARED {K4_SHARED=0x1000}, PML4 {K4_PML4=0x2000}, PDPT {K4_PDPT=0x3000}, GDT {K4_GDT=0x5000}, "
     "DOMAIN_ROOTS {K4_DOMAIN_ROOTS=0x6000} ({K4_DOMAIN_ROOTS_BYTES=0x2000} bytes)," "LINK {K4_LINK=0x10800}, "
@@ -301,7 +327,7 @@
 ;; C side of the guest test: a C model of the Ring-3 domain code with the records of its pages, compared with
 ;; k4_user_main on whole pages over random messages near the legal ones.
 (def- guest-unit-c () -> str
-  (cat "#include <stdio.h>\n#include <string.h>\n#include \"kvm_abi.h\"\n#include \"kvm_guest_user.h\"\n"
+  (cat "#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n#include \"kvm_guest_user.h\"\n"
        "struct msg { uint64_t op, src, dst, seq, cap, key, value; };\n"
        "struct slot { uint64_t object, epoch; uint32_t rights, slot_epoch; uint16_t kind, flags; };\n"
        "struct user { uint64_t id, epoch, turns, observed_id, observed_epoch, ok; struct msg m; uint32_t kv[256];\n"
@@ -388,7 +414,7 @@
 (def- host-syscalls () -> (list pair)
   '(("read" . "0") ("write" . "1") ("close" . "3") ("fstat" . "5") ("mmap" . "9") ("munmap" . "11") ("ioctl" . "16")
     ("rt_sigprocmask" . "14") ("writev" . "20") ("sched_yield" . "24") ("mincore" . "27") ("madvise" . "28")
-    ("getpid" . "39") ("rt_sigtimedwait" . "128") ("gettid" . "186") ("clock_gettime" . "228")
+    ("getpid" . "39") ("rt_sigtimedwait" . "128") ("gettid" . "186") ("futex" . "202") ("clock_gettime" . "228")
     ("clock_nanosleep" . "230") ("exit_group" . "231") ("tgkill" . "234") ("openat" . "257")))
 
 ;; Source fragments of kvm_host_*.aln with every constant whose literal is too short to be found on its own, marked as
@@ -419,6 +445,9 @@
     "(linux-syscall 9 (field-get K4Host run_addr io 0) n {PROT_READ | PROT_WRITE=3} 0x11 vcpu 0)"
     "(linux-syscall 228 {CLOCK_MONOTONIC_RAW=4} (call-leaf k4h_addr io ts))" "(linux-syscall 228 {CLOCK_MONOTONIC=1} addr)"
     "(linux-syscall 230 {CLOCK_MONOTONIC=1} {TIMER_ABSTIME=1} addr 0)"
+    "(offsetof K4Host wd_started)) {FUTEX_WAKE | FUTEX_PRIVATE_FLAG=129} 1 0 0 0)" "(if (= r {-ETIMEDOUT=-110}) (call-leaf k4h_stop "
+    "(linux-syscall 202 word {FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG=137} 0 addr 0 {FUTEX_BITSET_MATCH_ANY=0xffffffff})"
+    "(and (!= r 0) (!= r {-EINTR=-4}) (!= r {-EAGAIN=-11}) (!= r {-ETIMEDOUT=-110}))"
     "(linux-syscall 257 {AT_FDCWD=-100} (field-get K4Host kernel io 0) 0x80800 0)"
     "(linux-syscall 257 {AT_FDCWD=-100} addr 0x80902 0)"
     "(linux-syscall 257 {AT_FDCWD=-100} (call-leaf k4h_addr io (offsetof K4Host path0)) {O_RDONLY | O_CLOEXEC=0x80000} 0)"
@@ -461,17 +490,18 @@
     "(call-leaf k4h_run_guest io ram run {K4_DONE=2} 1)" "(= status {K4_FAIL=3})" "(!= status {K4_MAP_RANGES=5})"
     "(> count {K4_MAX_MAP_RANGES=4})) (return -421)"))
 
-;; Kernel and K4 records behind the struct-layouts: (C type, prefix of the generated macros, fields). "=" pins the size,
+;; The request record, whose layout host and guest must share. kvm_guest.S increments cr3_loads at K4_CR3_LOADS_OFFSET.
+(def- shared-asserts () -> str
+  (cat (word-asserts "k4shared"
+         '("mode" "error" "detail" "allocated_kib" "elapsed_cycles" "checksum" "recovered" "healthy" "cr3_loads" "map_count"
+           "gpa0" "size0" "gpa1" "size1" "gpa2" "size2" "gpa3" "size3" "io_case" "idt_vectors" "dirty_traps" "flag_leaks"
+           "cr4_features" "umip_gp" "umip_vec") 0)
+       "_Static_assert(k4shared_OFF_cr3_loads == K4_CR3_LOADS_OFFSET, \"kvm_guest.S\");\n"))
+
+;; Kernel records behind the struct-layouts: (C type, prefix of the generated macros, fields). "=" pins the size,
 ;; and a field named differently in C is given as c-name:name.
 (def- host-layouts () -> (list (list str))
-  '(("struct k4_shared" "k4shared"
-     "= mode error detail allocated_kib elapsed_cycles checksum recovered healthy cr3_domain_loads:cr3_loads map_count
-      map_ranges[0].gpa:gpa0 map_ranges[0].size:size0 map_ranges[1].gpa:gpa1 map_ranges[1].size:size1 map_ranges[2].gpa:gpa2
-      map_ranges[2].size:size2 map_ranges[3].gpa:gpa3 map_ranges[3].size:size3 io_case idt_vectors dirty_traps flag_leaks
-      cr4_features umip_gp umip_vec")
-    ("struct k4_guest_layout" "k4layout"
-     "= magic version entry user_page user_end text_end image_end bss_start bss_end bss_page_end syscall_entry")
-    ("struct kvm_run" "kvmrun"
+  '(("struct kvm_run" "kvmrun"
      "immediate_exit exit_reason cr8 apic_base io.direction:io_dir io.size:io_size io.port:io_port io.count:io_count
       io.data_offset:io_offset")
     ("struct kvm_segment" "kvmsegment" "= base limit selector type present dpl db s l g avl unusable")
@@ -535,36 +565,19 @@
              "_Static_assert((uint64_t)(" c-pre (car (car pins)) ") == " lit ", \"" (car (car pins)) "\");\n")))))
 
 ;; C side of the host leaf test: union members of kvm_run and table entries read at literal offsets, then the exported
-;; leaves against kvm_policy.h, strerror, 128-bit arithmetic and a sorted copy.
+;; leaves against strerror, 128-bit arithmetic and a sorted copy.
 (def- host-unit-c () -> str
   (cat "#define AT(t, f, m) _Static_assert(offsetof(struct t, f) == m, #m);\n"
        "#define SZ(t, m) _Static_assert(sizeof(struct t) == m, #m);\n"
        "AT(kvm_run, mmio.phys_addr, 32) AT(kvm_run, fail_entry.hardware_entry_failure_reason, 32)\n"
        "AT(kvm_run, internal.suberror, 32) SZ(kvm_msr_entry, 16) AT(kvm_msr_entry, data, 8) AT(kvm_cpuid2, entries, 8)\n"
        "SZ(kvm_cpuid_entry2, 40) AT(kvm_cpuid_entry2, function, 0) AT(kvm_cpuid_entry2, index, 4)\n"
-       "AT(kvm_cpuid_entry2, ebx, 16) AT(kvm_cpuid_entry2, ecx, 20) SZ(k4_map_range, 16)\n"
+       "AT(kvm_cpuid_entry2, ebx, 16) AT(kvm_cpuid_entry2, ecx, 20)\n"
        "#define CHECK(c) do { if (!(c)) { printf(\"line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)\n"
        "#define S(x) (const uint8_t *)(x), (int64_t)strlen(x)\n"
        "static int cmp(const void *a, const void *b) {\n"
        "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y); }\n"
-       "int main(void) {\n  static struct kvm_run run; static uint64_t xs[999], sorted[999]; uint8_t out[128]; char want[128];\n"
-       "  for (unsigned p = 0; p < 65536; ++p)\n    for (unsigned k = 0; k < 36; ++k) {\n"
-       "      unsigned d = k % 3, z = k / 3 % 3, n = k / 9;\n"
-       "      CHECK((k4h_io_policy(p, d, z, n) == 0) == k4_io_allowed((uint16_t)p, (uint8_t)d, (uint8_t)z, n)); }\n"
-       "  CHECK(k4h_io_policy(K4_PORT, KVM_EXIT_IO_OUT, 1, 1) == 0 && k4h_io_policy(K4_PORT, KVM_EXIT_IO_OUT, 1, 2) == 403);\n"
-       "  const uint64_t offs[] = {0, 2351, 2352, 2353, 2415, 2416, 4096, 8191, 8192, 1ull << 63, ~0ull};\n"
-       "  const uint32_t cnt[] = {0, 1, 2, 16, 64, 1u << 31, ~0u};\n"
-       "  for (unsigned i = 0; i < 11 * 7 * 5 * 11; ++i) {\n"
-       "    run.io.data_offset = offs[i % 11]; run.io.count = cnt[i / 11 % 7]; run.io.size = \"\\0\\1\\2\\4\\377\"[i / 77 % 5];\n"
-       "    uint64_t size = offs[i / 385]; if (size > 8192) continue;\n"
-       "    CHECK(k4h_io_payload_ok((int64_t)size, (int64_t)run.io.data_offset, run.io.size, run.io.count) ==\n"
-       "          k4_io_payload_valid(&run, size)); }\n"
-       "  const char *const text[] = {\"\", \"0\", \"3\", \"4\", \"007\", \"3600\", \"3601\", \"-1\", \"+1\", \" 1\", \"1 \", \"1x\", \"/\", \":\",\n"
-       "    \"18446744073709551617\", \"99999999999999999999999\", \"-\", \"--\", \"--kernel\", \"-x\", \"a\"};\n"
-       "  for (unsigned i = 0; i < 21; ++i) {\n    uint64_t v; const char *s = text[i];\n"
-       "    CHECK(k4h_path_ok(S(s)) == k4_path_arg_valid(s));\n"
-       "    CHECK(k4h_parse_dec(S(s), 0, 3) == (k4_parse_u64_range(s, 0, 3, &v) ? (int64_t)v : -1));\n"
-       "    CHECK(k4h_parse_dec(S(s), 1, 3600) == (k4_parse_u64_range(s, 1, 3600, &v) ? (int64_t)v : -1)); }\n"
+       "int main(void) {\n  static uint64_t xs[999], sorted[999]; uint8_t out[128]; char want[128];\n"
        "#define MAP(m, n) k4h_map_policy(m, (uint8_t *)r, sizeof r, n, (uint8_t *)st, sizeof st)\n"
        "  uint64_t st[5] = {0, 0, 0x410000, 0x17000, 0x1f000}, r[8] = {0x410000, 0x18000};\n"
        "  CHECK(MAP(2, 1) == 0x428000 && MAP(0, 1) == -420 && MAP(4, 1) == -420 && MAP(1, 0) == -421 && MAP(1, 5) == -421);\n"
@@ -594,7 +607,7 @@
   (cat "#define _GNU_SOURCE\n#include <elf.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <signal.h>\n"
        "#include <stdio.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n"
        "#include <sys/uio.h>\n#include <time.h>\n#include <asm/processor-flags.h>\n"
-       "#include \"kvm_policy.h\"\n#include \"kvm_host.h\"\n"
+       "#include <linux/futex.h>\n#include <linux/kvm.h>\n#include <stddef.h>\n#include <string.h>\n#include \"kvm_host.h\"\n"
        "#ifndef KVM_CAP_PRE_FAULT_MEMORY\n#define KVM_CAP_PRE_FAULT_MEMORY 236\n#endif\n"
        "#ifndef KVM_PRE_FAULT_MEMORY\nstruct kvm_pre_fault_memory { __u64 gpa, size, flags, padding[5]; };\n"
        "#define KVM_PRE_FAULT_MEMORY _IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)\n#endif\n"
@@ -604,27 +617,30 @@
 (def- run-c-test ((work str) (name str) (exe str) (obj str) (c str) (args (list str)) (want str)) -> sym (!fs-ro !exec !io)
   (let* ((bin (cat work "/" exe))
          (b (sh/exec-timeout 60 nil
-              (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/density" (cat "-I" work)
+              (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "@" work "/kvm_abi.opts") (cat "-I" work)
                     "-x" "c" "-" "-x" "none" (cat work "/" obj) "-o" bin) c)))
     (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
       (let ((r (sh/exec-timeout 60 nil (cons bin args) nil)))
         (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) name (s/trim (cat (at r 1) (at r 2))))))))
 
-;; Pin constants and layouts to the kernel headers and kvm_abi.h, and compare the exported leaves with their C models.
+;; Pin constants and layouts to the kernel headers and kvm_abi.aln, and compare the exported leaves with their C models.
 (def- check-host-unit ((work str)) -> sym (!fs-ro !exec !io)
   (let* ((src (read-file (cat work "/kvm_host.aln"))) (flat (string-join (s/split-ws src) " ")))
-    (run-c-test work "K4 host leaves vs UAPI and kvm_abi.h pins, kvm_policy.h, strerror" "host-unit" "kvm_host.o"
+    (run-c-test work "K4 host leaves vs UAPI and kvm_abi.aln pins, strerror" "host-unit" "kvm_host.o"
                 (cat (host-c-prelude) (pin-asserts (host-literals) src " " "" "")
                      (pin-asserts (host-syscalls) src "(linux-syscall " "SYS_" "") (marked-asserts (host-marked) flat "")
-                     (layout-asserts (host-layouts) "") (host-unit-c))
+                     (layout-asserts (host-layouts) "") (shared-asserts)
+                     (word-asserts "k4layout" '("magic" "version" "entry" "user_page" "user_end" "text_end" "image_end"
+                                                "bss_start" "bss_end" "bss_page_end" "syscall_entry") 0)
+                     (host-unit-c))
                 nil "K4-HOST-UNIT PASS")))
 
-;; Pin the guest's constants and shared record to kvm_abi.h, and compare the Ring-3 domain code with its C model.
+;; Pin the guest's constants to kvm_abi.aln and its request record to the host's, and compare the Ring-3 domain code with its C model.
 (def- check-guest-unit ((work str)) -> sym (!fs-ro !exec !io)
   (let ((flat (string-join (s/split-ws (cat (read-file (cat work "/kvm_guest_sup.aln")) (read-file (cat work "/kvm_guest_user.aln")))) " ")))
-    (run-c-test work "K4 guest vs kvm_abi.h pins, and Ring-3 domain code vs its C model (400,000 messages)" "guest-unit"
+    (run-c-test work "K4 guest vs kvm_abi.aln pins, and Ring-3 domain code vs its C model (400,000 messages)" "guest-unit"
                 "kvm_guest_user.o"
-                (cat (guest-unit-c) (marked-asserts (guest-marked) flat "") (layout-asserts (list (car (host-layouts))) ""))
+                (cat (guest-unit-c) (marked-asserts (guest-marked) flat "") (shared-asserts))
                 nil "K4-GUEST-UNIT PASS")))
 
 ;; C test that runs the exported entry points in child processes under a seccomp filter. Every ioctl traps into a scripted
@@ -708,6 +724,25 @@
 (def- check-host-exits ((work str)) -> sym (!fs-ro !exec !io)
   (run-c-test work "K4 host exits under a scripted KVM (watchdog clock errors, descriptor cleanup, io_count > 1)" "host-exit"
               "kvm_host.o" (cat (host-c-prelude) (host-exit-c)) (list (cat work "/kvm_guest.elf")) "K4-HOST-EXIT PASS"))
+
+;; Faults of the hosted entry, with the message that must end the process with exit code 1. Each one occurs before the
+;; device is opened, and without a fault the same command line exits with 77.
+(def- entry-faults () -> (list (pair str str))
+  '(("F_THREAD=1" . "kvm_host: watchdog thread did not start within 10 seconds")
+    ("F_MMAP=200704" . "kvm_host: cannot map host state (errno 12)")
+    ("F_MMAP=33554432" . "kvm_host: cannot map guest RAM (errno 12)")
+    ("F_MMAP=65536" . "kvm_host: cannot map kvm_run (errno 12)")
+    ("F_MMAP=34603008" . "kvm_host: cannot map the kernel file buffer (errno 12)")
+    ("F_SYM=k4h_on_kick" . "kvm_host: cannot find symbol k4h_on_kick (errno 0)")
+    ("F_SYM=k4_guest_elf_start" . "kvm_host: cannot find symbol k4_guest_elf_start (errno 0)")))
+
+;; A watchdog thread that cannot attach to the Alien runtime must stop the VMM, not leave it without a timeout, and a
+;; failed mapping or symbol lookup must name what failed.
+(def- check-entry-faults ((work str)) -> sym (!fs-ro !exec !io)
+  (let ((why (fault-errs work (list (cat work "/kvm-density") "--timeout" "1" "--kvm-dev" "/nonexistent/w17-no-kvm" "witness")
+                         (entry-faults))) (n (str (length (entry-faults)))))
+    (report (equal why "") "K4 hosted entry under planted faults (watchdog thread, mappings, symbols)"
+            (if (equal why "") (cat n "/" n " end with exit 1 and their own message") why))))
 
 ;; Emit, compile, and run the Typed Alien-S C ABI negative security test against the emitted K4 leaves.
 (def- check-leaves-c-abi ((work str)) -> sym (!fs-ro !exec !io)
@@ -881,6 +916,7 @@
                   (list
                     (list "--kvm-dev" "/nonexistent/w17-no-kvm" "witness")
                     (list "--kvm-dev" "/nonexistent/w17-no-kvm" "density_1000")
+                    (list "--timeout" "60" "--kvm-dev" "/nonexistent/w17-no-kvm" "witness")
                     (list "--kvm-dev" "/nonexistent/w17-no-kvm" "rpc_pipeline")
                     (list "--kvm-dev" "/nonexistent/w17-no-kvm" "fault_storm_100")
                     (list "--kvm-dev" "/dev/null" "witness")
@@ -1032,13 +1068,15 @@
                      (check-direct-mir work)
                      (list (check-mir-gate work b-out)
                            (check-stale-cleanup work)
-                           (check-policy-unit work "K4")
+                           (check-abi-unit)
+                           (check-policy work)
                            (check-host-boundary work)
                            (check-guest-modules work)
                            (check-guest-image work)
                            (check-guest-unit work)
                            (check-host-unit work)
                            (check-host-exits work)
+                           (check-entry-faults work)
                            (check-leaves-c-abi work)
                            (check-malformed-elfs work)
                            (check-cli-args work))

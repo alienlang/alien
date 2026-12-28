@@ -2095,9 +2095,9 @@
 ;; Build one standalone variant into its own directory, then prove its object again.
 (def- standalone-build-p ((dir str) (flags (list str))) -> bool (!fs-ro !fs !io !exec)
   (let ((arun (find-alien-run))
-        (loc (length (s/split-lines (read-file "bench/alien_os/warm_kvm/warm_kvm_bench.c")))))
-    (if (or (null arun) (> loc 46) (not (sh/mkdir-p dir)))
-      (fail! "missing alien-run, no build directory or warm KVM shim exceeds 46 LOC")
+        (loc (length (s/split-lines (read-file "bench/alien_os/warm_kvm/warm_kvm_entry.aln")))))
+    (if (or (null arun) (> loc 90) (not (sh/mkdir-p dir)))
+      (fail! "missing alien-run, no build directory or the warm KVM entry module exceeds 90 lines")
       (let ((build (sh/exec-timeout 240 nil
                      (append (list arun "--lib-dir" "lib" "bench/alien_os/warm_kvm/build_warm_kvm.aln" dir) flags) "")))
         (if (rc= build 0)

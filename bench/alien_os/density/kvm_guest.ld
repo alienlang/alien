@@ -19,7 +19,7 @@ SECTIONS {
     } :text
 
     /* Fixed guest-physical address so the host can verify the target without
-     * relying on guest metadata (K4_USER_CODE_PAGE in kvm_abi.h). */
+     * relying on guest metadata (K4_USER_CODE_PAGE in kvm_abi.aln). */
     .k4_user 0x11000 : ALIGN(4096) {
         k4_user_page = .;
         KEEP(*(.k4_user.start))

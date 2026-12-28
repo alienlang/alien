@@ -1,0 +1,80 @@
+;;; Process boundary of the K4 density VMM on Linux/x86-64; all logic is Typed Alien-S (kvm_host_main.aln). This hosted
+;;; module does only what a leaf cannot: it holds main, maps the buffers whose addresses the kernel needs, and gives
+;;; sigaction and pthread_create their function addresses. No Alien code runs in a signal handler, and the main thread
+;;; stays inside k4h_main from the start of the measurement until the process exits. A thread that cannot attach to the
+;;; Alien runtime returns without running watchdog, so k4h_main waits for the start signal of k4h_watchdog.
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-strlen "strlen" ((s c-ptr)) -> i64)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+
+(extern-c c-init "k4h_init" ((io c-ptr) (n i64) (io-addr c-ptr) (ram c-ptr) (run c-ptr) (elf c-ptr)) -> i64)
+(extern-c c-arg "k4h_arg" ((io c-ptr) (n i64) (i i64) (s c-ptr) (len i64) (addr c-ptr)) -> i64)
+(extern-c c-args-end "k4h_args_end" ((io c-ptr) (n i64)) -> i64)
+(extern-c c-signals "k4h_signals" ((io c-ptr) (n i64) (e i64)) -> i64)
+(extern-c c-watchdog "k4h_watchdog" ((io c-ptr) (n i64) (run c-ptr) (rn i64)) -> i64)
+(extern-c c-main "k4h_main"
+  ((io c-ptr) (n i64) (ram c-ptr) (mn i64) (run c-ptr) (rn i64) (elf c-ptr) (en i64) (emb c-ptr) (bn i64) (layout c-ptr)
+   (ln i64) (thread-err i64)) -> i64)
+
+;; Sizes of host state, guest RAM, kvm_run and the --kernel file. Guest RAM and kvm_run are mapped over their buffers.
+(def- io-n () -> i64 200704)
+(def- ram-n () -> i64 33554432)
+(def- run-n () -> i64 65536)
+(def- elf-n () -> i64 34603008)
+
+(def- put-err ((m str)) -> i64 !ffi ; Writes all of m to stderr past short writes and EINTR. Returns 0.
+  (let* ((k (len m)) (n (c-write 2 m k)) (e (ffi-read-i32 (c-errno-loc) 0)))
+    (if (or (and (> n 0) (< n k)) (and (< n 0) (= e 4))) (put-err (if (> n 0) (sub m n k) m)) 0)))
+;; Reports the failed step what on name with errno, then raises the error that ends the process with exit code 1.
+(def- fail ((what str) (name str)) -> int !ffi
+  (let* ((e (ffi-read-i32 (c-errno-loc) 0)) (m (cat "kvm_host: cannot " what " " name " (errno " (str e) ")\n")))
+    (put-err m)
+    (error m)))
+
+;; n zeroed bytes on their own pages, unbacked until touched.
+(def- pages ((name str) (n i64)) -> int !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (if (= p 18446744073709551615) (fail "map" name) p)))
+
+;; Address of an exported leaf or data symbol of this executable.
+(def- sym ((name str)) -> int !ffi
+  (let ((p (c-dlsym 0 name))) (if (= p 0) (fail "find symbol" name) p)))
+
+;; Thread body: b holds the addresses of io and kvm_run.
+(def- watchdog ((b int)) -> int !ffi
+  (c-watchdog (ffi-read-u64 b 0) (io-n) (ffi-read-u64 b 8) (run-n))
+  0)
+
+;; Hands the argv strings from i on to the command line parser.
+(def- args ((io int) (argv int) (i i64) (argc i64)) -> i64 !ffi
+  (if (fx>= i argc) 0
+    (let ((s (ffi-read-u64 argv (fx* i 8))))
+      (c-arg io (io-n) i s (c-strlen s) s)
+      (args io argv (fx+ i 1) argc))))
+
+;; Installs the leaf that ignores SIGUSR1, which only interrupts KVM_RUN. Returns 0 or the errno. sa is a zeroed struct
+;; sigaction: no flags, so that KVM_RUN is not restarted.
+(def- install-kick ((sa int)) -> int !ffi
+  (ffi-write-u64 sa 0 (sym "k4h_on_kick"))
+  (if (= (c-sigaction 10 sa 0) 0) 0 (ffi-read-i32 (c-errno-loc) 0)))
+
+;; Process entry. k4h_args_end and k4h_main end the process themselves on every error.
+(def host-main ((argc i64) (argv int)) -> i64 !ffi
+  (let* ((io (pages "host state" (io-n))) (ram (pages "guest RAM" (ram-n))) (run (pages "kvm_run" (run-n)))
+         (elf (pages "the kernel file buffer" (elf-n))) (b (pages "the thread block" 4096))
+         (img (sym "k4_guest_elf_start")) (layout (sym "k4_guest_layout")))
+    (ffi-write-u64 b 0 io)
+    (ffi-write-u64 b 8 run)
+    (c-init io (io-n) io ram run elf)
+    (args io argv 0 argc)
+    (let ((timeout (c-args-end io (io-n))))
+      (c-signals io (io-n) (install-kick (ffi-ptr-add b 64)))
+      (c-main io (io-n) ram (ram-n) run (run-n) elf (elf-n) img (- (sym "k4_guest_elf_end") img) layout
+              (- (sym "k4_guest_layout_end") layout)
+              (if (> timeout 0) (c-create (ffi-ptr-add b 16) 0 (ffi-callback watchdog ((b c-ptr)) -> c-ptr) b) 0)))))
+
+(export-c "k4_host_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

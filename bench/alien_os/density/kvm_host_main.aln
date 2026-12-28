@@ -1,6 +1,6 @@
 ;;; Typed Alien-S control flow of the K4 host: command line, run loop, READY audit, workloads and entry points.
 ;;; Concatenated after kvm_host_leaves.aln and kvm_host_sys.aln by kvm_build.aln (same flags and verification).
-;;; kvm_host.c calls k4h_init, k4h_arg for each argument, k4h_args_end, k4h_signals and k4h_main, which exits.
+;;; kvm_host_entry.aln calls k4h_init, k4h_arg for each argument, k4h_args_end, k4h_signals and k4h_main, which exits.
 
 ;; ---- Command line ----
 
@@ -526,6 +526,9 @@
   (field-put! K4Host vcpu io 0 -1)
   (return 0))
 
+;; Handler of SIGUSR1, which only interrupts KVM_RUN.
+(def k4h_on_kick ((sig i64)) -> i64 (return 0))
+
 ;; Continues after sigaction for SIGUSR1 returned errno e: blocks the signal and records the thread to kick.
 (def k4h_signals ((io (slice u8 mut)) (e i64)) -> i64
   (if (!= e 0) (call-leaf k4h_stop io 101 e 1))
@@ -563,7 +566,8 @@
 ;; pthread_create for the watchdog. Never returns.
 (def k4h_main ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut)) (elf (slice u8 mut)) (emb (slice u8))
                (layout (slice u8)) (thread_err i64)) -> i64
-  (if (!= thread_err 0) (call-leaf k4h_stop io 103 0 1))
+  (if (!= thread_err 0) (call-leaf k4h_stop io 103 thread_err 1))
+  (if (> (field-get K4Host timeout io 0) 0) (call-leaf k4h_wd_await io))
   (if (or (!= (len ram) 0x2000000) (!= (len elf) 0x2100000) (< (len run) 4096)) (call-leaf k4h_stop io 110 0 1))
   (if (= (field-get K4Host mode io 0) 1) (field-put! K4Host launch_ns io 0 (call-leaf k4h_now_ns io)))
   (if (!= (field-get K4Host kernel io 0) 0)

@@ -25,6 +25,7 @@
 ;;;   9. Live Linux-user AArch64 AlienWeb wire parity and GC when qemu-aarch64 is available.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln [--require-kvm]
 
+(import os_kvm_test_helpers :only (fault-errs))
 (import sh :as sh)
 (import str :as s)
 
@@ -618,6 +619,7 @@
          (check-w7r-write-shared work)
          (check-w7r-vmm-unit work)
          (check-local-w4-fallback-guards work)
+         (check-vmm-entry work)
          (check-vmm-sys-zero-libc work)
          (check-vmm-uapi-static-asserts work)
          (check-vmm-sys-unit work)
@@ -1090,7 +1092,7 @@
     ";; Offers a CLOCK_MONOTONIC [m0, m1] bracket around TSC value v (realtime [r0, r1]) to the record at ts."
     "(def offer ((ts i64) (w i64) (sm i64) (m0 i64) (m1 i64) (r0 i64) (r1 i64) (v i64) (first i64)) -> i64 !ffi"
     "  (progn (w64 sm 0 m0) (w64 sm 8 m1) (w64 sm 16 r0) (w64 sm 24 r1) (w64 sm 32 v) (tsc-bracket ts 32 w 8 sm 40 first)))"
-    ";; 64 tries (the uk_vmm.c budget) of a bracket of width wd stalled after a skew-free read; counts done replies."
+    ";; 64 tries (the budget in uk_vmm_sys.aln) of a bracket of width wd stalled after a skew-free read; counts done replies."
     "(def stalls ((ts i64) (w i64) (sm i64) (wd i64) (k i64) (acc i64)) -> i64 !ffi"
     "  (if (fx>= k 64) acc"
     "    (let ((m0 (fx+ 6000000 (fx* k 1000000))))"
@@ -2862,7 +2864,7 @@
 
 ;; Wave 7E/7H: Verify uk_vmm_leaves.o (--alien-s --allow-syscall --allow-static-mut) has ZERO undefined symbols,
 ;; passes independent alien-ir-verify --strict-unpriv --allow-syscall --allow-static-mut --obj-file, and
-;; uk_vmm imports ONLY the 3 strong glibc symbols its C boundary needs (+ standard weak CRT hooks).
+;; uk_vmm imports ONLY the 6 glibc functions its hosted entry calls and those of the Alien runtime (+ the CRT hooks).
 (def- str-in-list ((s str) (xs (list str))) -> bool
   (and (not (null xs)) (or (equal s (car xs)) (str-in-list s (cdr xs)))))
 
@@ -2884,18 +2886,49 @@
             ((and (not (equal kind "U")) (not (equal kind "w"))) ln)
             (t (nm-disallowed-sym (cdr lines) strong-ok weak-ok))))))))
 
+;; Names of the steps in uk_vmm_entry.aln that the generated header does not declare with the signature of vmm_x_enter.
+(def- odd-steps ((hdr str) (names (list str)) (params str) (acc str)) -> str
+  (if (null names) acc
+    (odd-steps hdr (cdr names) params
+      (if (s/contains hdr (cat "\nint64_t vmm_x_" (car names) params)) acc (cat acc " " (car names))))))
+
+;; The hosted entry calls every step through one untyped address table, so the signatures are compared here, and its
+;; requests, windows, threads, signals and error routing run against scripted steps.
+(def- check-vmm-entry ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((hdr (read-file (cat work "/uk_vmm_leaves.h"))) (i (string-find hdr "\nint64_t vmm_x_enter(" 0))
+         (params (if (fx< i 0) "?" (sub hdr (fx+ i 20) (fx+ (string-find hdr ";" i) 1))))
+         (src (read-file "bench/alien_os/uk_web/uk_vmm_entry.aln")) (a (string-find src "'(\"enter\"" 0))
+         (names (s/split-ws (s/replace-all (sub src (fx+ a 2) (string-find src "))" a)) "\"" "")))
+         (odd (odd-steps hdr names params "")) (stub (cat work "/uk_vmm_entry_stub.o")) (bin (cat work "/uk_vmm_entry_test"))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-syscall"
+                                          "--allow-static-mut" "-O2" "--verify-ir" "--file" "tests/os/uk_vmm_entry_stub.als"
+                                          "--out-obj" stub) nil))
+         (l (sh/exec-timeout 60 nil (list "gcc" "-pthread" "-rdynamic" "-Wl,--defsym=main=uk_vmm_main"
+                                          (cat work "/uk_vmm_entry.o") stub "-ldl" "-o" bin) nil))
+         (r (sh/exec-timeout 20 nil (list bin) nil))
+         (faults (fault-errs work (list (cat work "/uk_vmm"))
+                   '(("F_MMAP=4096" . "uk_vmm: cannot map the step table (errno 12)")
+                     ("F_MMAP=925696" . "uk_vmm: cannot map the VMM arenas (errno 12)")
+                     ("F_SYM=vmm_x_prepare" . "uk_vmm: cannot find symbol vmm_x_prepare (errno 0)")))))
+    (and (check "w7n/vmm-entry-signatures" (and (= (length names) 20) (equal odd "")) (cat "steps with another signature:" odd))
+         (check "w7n/vmm-entry-unit" (and (= (at r 0) 0) (equal (at r 1) "UK-ENTRY PASS\n"))
+                (cat (at c 2) (at l 2) "rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+         (check "w7n/vmm-entry-faults" (equal faults "") faults))))
+
 (def- check-vmm-sys-zero-libc ((work str)) -> bool (!fs-ro !exec !io)
   (let* ((obj (cat work "/uk_vmm_leaves.o"))
          (mir (cat work "/uk_vmm_leaves.mir"))
          (bin (cat work "/uk_vmm"))
          (nm-obj (sh/exec-timeout 30 nil (list "nm" "-u" obj) nil))
          (nm-bin (sh/exec-timeout 30 nil (list "nm" "-u" bin) nil))
-         (c-loc (len (s/split-lines (s/trim (read-file "bench/alien_os/uk_web/uk_vmm.c")))))
+         (loc (len (s/split-lines (s/trim (read-file "bench/alien_os/uk_web/uk_vmm_entry.aln")))))
          (irv (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-syscall"
                                              "--allow-static-mut" "--target" "x86-64-linux"
                                              "--air-file" mir "--obj-file" obj) nil))
          (bad-sys (nm-disallowed-sym (s/split-lines (at nm-bin 1))
-                    '("__libc_start_main" "pthread_create" "sigaction")
+                    '("__libc_start_main" "__errno_location" "dlsym" "mmap" "pthread_create" "sigaction" "write"
+                      "getauxval" "getenv" "pthread_attr_destroy" "pthread_attr_getstack" "pthread_getattr_np"
+                      "pthread_getspecific" "pthread_key_create" "pthread_key_delete" "pthread_self" "pthread_setspecific")
                     '("__gmon_start__" "_ITM_deregisterTMCloneTable" "_ITM_registerTMCloneTable"
                       "__cxa_finalize"))))
     (and (check "w7e/vmm-sys-zero-undef-syms"
@@ -2908,13 +2941,13 @@
          (check "w7e/vmm-zero-libc-syscalls"
                 (and (= (at nm-bin 0) 0) (= (len bad-sys) 0))
                 (cat "uk_vmm imports non-allowlisted libc symbol: " bad-sys))
-         ;; Everything Typed Alien-S can express stays out of uk_vmm.c. Shrink the cap when a compiler gap closes.
-         (check "w7n/vmm-c-boundary-loc"
-                (<= c-loc 45)
-                (cat "uk_vmm.c has " (str c-loc) " lines (cap 45)")))))
+         ;; Everything Typed Alien-S can express stays out of uk_vmm_entry.aln. Shrink the cap when a compiler gap closes.
+         (check "w7n/vmm-entry-loc"
+                (<= loc 105)
+                (cat "uk_vmm_entry.aln has " (str loc) " lines (cap 105)")))))
 
 ;; Wave 7H: Compile-time Linux UAPI struct layout, syscall, ioctl, futex, and errno _Static_assert pin gate
-;; (kept out of production uk_vmm.c, which carries only the thread, signal and CPUID headers).
+;; (the production VMM has no C to carry it).
 (def- check-vmm-uapi-static-asserts ((work str)) -> bool (!fs-ro !fs !exec !io)
   (uk-c-unit "w7h/vmm-uapi-static-asserts" work "w7h_uapi_pins" '("-fsyntax-only") none nil
                (cat "#define _GNU_SOURCE\n"
@@ -3121,6 +3154,7 @@
                     "  if (vmm_x_join(IO0, 16) == 0 && g_seen == 1) __atomic_fetch_add(&g_seen, 1, __ATOMIC_SEQ_CST);\n"
                     "  return NULL;\n"
                     "}\n"
+                    "static void *starter(void *arg) { usleep(20000); (void)step(vmm_x_enter, (intptr_t)arg, 0); return NULL; }\n"
                     "static void *quitter(void *arg) { (void)step(vmm_x_exit, (intptr_t)arg, -281474976710656 - 40 - (intptr_t)arg); return NULL; }\n"
                     "/* Exit status and stderr text of step 2 in a child. */\n"
                     "static int exit_case(int64_t id, int64_t r, int racers, char *msg, size_t cap) {\n"
@@ -3181,11 +3215,27 @@
                     "  if (vmm_x_done(IO0, 16) != 0 || vmm_x_done(IO0, 19) >= 0 || vmm_x_join(IO0, -1) >= 0) return 33;\n"
                     "  for (int i = 0; i < 4; i++) if (pthread_join(th[i], NULL) != 0) return 34;\n"
                     "  if (g_seen < 2 || vmm_x_join(IO0, 16) != 0) return 35;\n"
+                    "  /* 5b) a role whose thread never ran a step ends the wait with its own error, a late one does not */\n"
+                    "  static const struct { int8_t id; const char *msg; } role[] = {{16, \"uk_vmm: TAP thread did not start\\n\"},\n"
+                    "    {17, \"uk_vmm: ELF thread did not start\\n\"}, {8, \"uk_vmm: prepare thread did not start\\n\"},\n"
+                    "    {9, \"uk_vmm: prepare thread did not start\\n\"}, {0, \"uk_vmm: vcpu thread did not start\\n\"},\n"
+                    "    {1, \"uk_vmm: vcpu thread did not start\\n\"}};\n"
+                    "  for (int i = 0; i < 6; i++) {\n"
+                    "    if (vmm_g_init(IO0) != 0) return 36;\n"
+                    "    for (int j = 0; j < 6; j++) if (j != i) (void)step(vmm_x_enter, role[j].id, 0);\n"
+                    "    if (!line_is(vmm_x_all_started(IO0, 2, 2, 0), -1, role[i].msg)) return 37;\n"
+                    "    if (pthread_create(&th[0], NULL, starter, (void *)(intptr_t)role[i].id) != 0) return 38;\n"
+                    "    if (vmm_x_all_started(IO0, 2, 2, 60) != 0 || pthread_join(th[0], NULL) != 0) return 39;\n"
+                    "  }\n"
+                    "  if (vmm_x_all_started(IO0, 0, 2, 0) >= 0 || vmm_x_all_started(IO0, 9, 2, 0) >= 0 || vmm_x_all_started(IO0, 2, 9, 0) >= 0) return 43;\n"
+                    "  /* step 5 makes that check before it waits for any role */\n"
+                    "  if (CLI(\"vmm\\0/k\\0tap0\\0\" CFG) != 0 || !line_is(step(vmm_x_memory, 18, 0), -1, role[4].msg)) return 44;\n"
+                    "  if (vmm_g_init(IO0) != 0) return 45;\n"
                     "  /* 6) windows are empty until their owner published them; the signal handler tolerates that */\n"
                     "  for (int i = 0; i < 20; i++) for (int w = 0; w < 4; w++) if (vmm_x_win(i, w) != 0) return 40;\n"
                     "  uint8_t run[64] = {0};\n"
-                    "  if (vmm_x_signal(15, NULL, 0) != 0 || vmm_x_signal(10, run, 64) != 0 || run[1] != 0) return 41;\n"
-                    "  if (vmm_x_signal(2, run, 64) != 0 || run[1] != 1 || run[0] != 0 || run[2] != 0) return 42;\n"
+                    "  if (vmm_x_on_signal(15) != 0 || vmm_x_signal(10, (int64_t)run, 64) != 0 || run[1] != 0) return 41;\n"
+                    "  if (vmm_x_signal(2, (int64_t)run, 64) != 0 || run[1] != 1 || run[0] != 0 || run[2] != 0) return 42;\n"
                     "  /* 7) exit step: message and code, silent exits, plan errors of a queue, one winner among threads */\n"
                     "  if (exit_case(18, -((1LL << 12) | 13), 0, b, 256) != 1 || strcmp(b, \"uk_vmm: open kernel: Permission denied\\n\") != 0) return 50;\n"
                     "  if (exit_case(18, -281474976710656 - 77, 0, b, 256) != 77 || b[0] != 0) return 51;\n"

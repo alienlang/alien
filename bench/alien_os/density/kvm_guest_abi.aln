@@ -1,6 +1,6 @@
 ;;; Records of the K4 guest, shared by its supervisor (kvm_guest_{run,mem,main}.aln) and its Ring-3 domain code
 ;;; (kvm_guest_user.aln). kvm_build.aln prepends this file to both freestanding modules, and
-;;; tests/os/run_os_density_test.aln pins K4Shared and the constants below to kvm_abi.h where the guest uses them.
+;;; tests/os/run_os_density_test.aln pins K4Shared and the constants below to kvm_abi.aln where the guest uses them.
 ;;;
 ;;;   RAM 0x2000000, SHARED 0x1000, PML4 0x2000, PDPT 0x3000, GDT 0x5000, DOMAIN_ROOTS 0x6000 (0x2000 bytes),
 ;;;   LINK 0x10800, USER_CODE_PAGE 0x11000, SAMPLES 0x200000 and RESPONSES 0x280000 (0x62000 bytes each),

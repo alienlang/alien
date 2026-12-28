@@ -75,11 +75,12 @@ EL1/EL0 AArch64 capstone design see
 
 ## 2. Pure-`.aln` VMM Boundary & VirtIO Data-Plane Invariants
 
-- **C boundary (at most `45` lines) + `--strict-unpriv` Alien-S functions:**
-  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) runs the step leaves of
+- **Hosted Alien boundary (at most `105` lines) + `--strict-unpriv` Alien-S functions:**
+  [`uk_vmm_entry.aln`](../../../bench/alien_os/uk_web/uk_vmm_entry.aln) runs the step leaves of
   [`uk_vmm_main.aln`](../../../bench/alien_os/uk_web/uk_vmm_main.aln) and performs their requests:
   `pthread_create`, `sigaction`, CPUID, and slices over mapped memory. Those are the only operations
-  Typed Alien-S cannot express yet. The runner parses options and plans queues before the
+  a hosted Typed Alien-S leaf cannot express yet. The signal handler is a leaf. Main reports a thread that
+  never runs its first step within 10 seconds and restores the TAP link. The runner parses options and plans queues before the
   VMM starts, so `boot_us` and `first200_ms` of captures taken since then exclude that work. The step leaves own boot order, thread roles,
   shutdown, and error exits. Linux system calls live in
   [`uk_vmm_sys.aln`](../../../bench/alien_os/uk_web/uk_vmm_sys.aln), and the test suite pins their

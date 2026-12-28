@@ -3,7 +3,8 @@
 (module os_kvm_test_helpers
   (export report skip skip-host tally line-with field ifield u16-le u32-le u64-le
           patch-bytes patch-all find-phdr kvm-available-p host-cpu-flag-p stale-files-p
-          parse-cli-args apply-elf-patches check-policy-unit compile-probe)
+          parse-cli-args apply-elf-patches check-policy-unit missing-protos word-asserts
+          compile-probe fault-errs)
   (import sh :as sh)
   (import str :as s)
 
@@ -95,46 +96,65 @@
                                          "--file" (cat "tests/os/" name ".aln") "--out-obj" obj) nil)))
       (or (fx= (at r 0) 0) (progn (print-err (cat (at r 1) (at r 2))) nil))))
 
-  ;; Expose only the header-local functions and Linux struct layout at the FFI boundary. No test cases or
-  ;; expected decisions live here. Narrow port/byte arguments in C since extern-c takes 32-bit words.
-  (def- policy-abi ((id str)) -> str
-    (let ((prefix (if (equal id "K3") "kmd" "k4")))
-      (cat "#ifdef NDEBUG\n#error policy probe must not be built with NDEBUG\n#endif\n"
-           "#include \"kvm/kvm_policy.h\"\n#include \"kvm_md/kvm_md_policy.h\"\n#include \"density/kvm_policy.h\"\n"
-           "#define BIND(sym,fn) extern __typeof__(fn) probe_##sym __attribute__((alias(#fn)));\n"
-           "BIND(path," prefix "_path_arg_valid) BIND(null_path," prefix "_path_arg_valid)\n"
-           "BIND(parse," prefix "_parse_u64_range) BIND(null_parse," prefix "_parse_u64_range)\n"
-           "BIND(reason,k1_io_reason) BIND(floor,k1_page_floor) BIND(ceil,k1_page_ceil) BIND(hash,kmd_fnv1a64)\n"
-           "int probe_class(unsigned p,unsigned d,unsigned s,unsigned n){return k1_io_classify(p,d,s,n);}\n"
-           "int probe_allowed(unsigned p,unsigned d,unsigned s,unsigned n){return " prefix "_io_allowed(p,d,s,n);}\n"
-           "size_t probe_size(void){return sizeof(struct kvm_run);}\n"
-           "int probe_payload(struct kvm_run *r,size_t len,uint64_t off,unsigned s,unsigned n){\n"
-           "  if(r){r->io.data_offset=off; r->io.size=s; r->io.count=n;}\n"
-           "  return " prefix "_io_payload_valid(r,len);\n}\n"
-           "int probe_matches(const struct kmd_aos_layout *l,const struct kmd_aos_layout *e){\n"
-           "  return kmd_layout_matches(l,e->entry,e->rx_lo,e->rx_filesz,e->rx_pg_hi,e->rw_lo,\n"
-           "                            e->file_size,e->trap_off,e->elf_hash,e->offsets_hash);\n}\n")))
+  ;; C assertions that the generated macros of record pre describe exactly the u64 words fields, from word i on.
+  (def word-asserts ((pre str) (fields (list str)) (i i64)) -> str
+    (if (null fields) (cat "_Static_assert(" pre "_SIZEOF == " (str (fx* i 8)) ", \"" pre "\");\n")
+      (cat "_Static_assert(" pre "_OFF_" (car fields) " == " (str (fx* i 8)) ", \"" pre " " (car fields) "\");\n"
+           (word-asserts pre (cdr fields) (fx+ i 1)))))
 
-  ;; Require the specific NDEBUG rejection, a working normal link, and the selected profile's exact success line.
-  (def check-policy-unit ((work str) (id str)) -> sym (!fs-ro !exec !io)
-    (let* ((name (cat id " host policy and NDEBUG guard")) (gcc (sh/which "gcc"))
-           (obj (cat work "/policy.o")) (bin (cat work "/policy-test")))
+  ;; Lines of protos that the generated C header text lacks. An extern-c call is only as sound as its declared type.
+  (def missing-protos ((text str) (protos (list str)) (acc str)) -> str
+    (if (null protos) acc
+      (missing-protos text (cdr protos)
+        (if (s/contains text (cat "\nint64_t " (car protos) ";\n")) acc (cat acc " " (car protos))))))
+
+  ;; Build kvm_policy_k<n>.aln, link it with the VMM's own object obj, and require its exact success line. The generated
+  ;; header must declare every leaf that the probe calls as in protos.
+  (def check-policy-unit ((work str) (n str) (obj str) (header str) (protos (list str))) -> sym (!fs-ro !exec !io)
+    (let* ((name (cat "K" n " host policy, linked with the VMM's own leaves")) (cc (sh/which "gcc"))
+           (probe (cat work "/policy.o")) (bin (cat work "/policy-test"))
+           (bad (missing-protos (read-file (cat work "/" header)) protos "")))
       (cond
-        ((null gcc) (skip name "gcc not found"))
-        ((not (compile-probe "kvm_policy_probe" obj)) (report nil name "probe compilation failed"))
+        ((null cc) (skip name "gcc not found"))
+        ((not (equal bad "")) (report nil name (cat header " does not declare:" bad)))
+        ((not (compile-probe (cat "kvm_policy_k" n) probe)) (report nil name "probe compilation failed"))
         (t
-         (let* ((abi (policy-abi id))
-                (flags (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os" "-x" "c" "-"))
-                (nd (sh/exec-timeout 60 nil (append flags (list "-DNDEBUG" "-fsyntax-only")) abi))
-                (b (sh/exec-timeout 60 nil (append flags (list "-x" "none" obj "-lm" "-ldl" "-lpthread" "-o" bin)) abi)))
-           (cond
-             ((not (and (fx= (at nd 0) 1) (s/contains (at nd 2) "policy probe must not be built with NDEBUG")))
-              (report nil name (cat "missing NDEBUG rejection: " (at nd 2))))
-             ((not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2))))
-             (t
-              (let ((r (sh/exec-timeout 20 nil (list bin id) nil)))
-                (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat id "-POLICY-UNIT PASS ports=65536")))
-                        name (cat "rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2)))))))))))))
+         (let ((b (sh/exec-timeout 60 nil (list cc probe (cat work "/" obj) "-lm" "-ldl" "-lpthread" "-o" bin) nil)))
+           (if (not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2)))
+             (let ((r (sh/exec-timeout 20 nil (list bin) nil)))
+               (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "K" n "-POLICY-UNIT PASS ports=65536")))
+                       name (cat "rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))))))
+
+  ;; Preloaded library that makes one libc call fail. F_THREAD=1: pthread_setspecific in every thread but the main one, so
+  ;; that a started thread cannot attach to the Alien runtime. F_MMAP=n: mapping n bytes. F_SYM=name: finding that symbol.
+  (def- fault-lib-c () -> str
+    (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <errno.h>\n#include <pthread.h>\n#include <stdlib.h>\n"
+         "#include <string.h>\n#include <sys/mman.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n"
+         "#define NEXT(f) ((__typeof__(&f))dlvsym(RTLD_NEXT, #f, \"GLIBC_2.2.5\"))\n"
+         "void *dlsym(void *restrict h, const char *restrict name) {\n  const char *f = getenv(\"F_SYM\");\n"
+         "  return f && strcmp(f, name) == 0 ? NULL : NEXT(dlsym)(h, name); }\n"
+         "int pthread_setspecific(pthread_key_t key, const void *v) {\n"
+         "  return getenv(\"F_THREAD\") && getpid() != (pid_t)syscall(SYS_gettid) ? ENOMEM : NEXT(pthread_setspecific)(key, v); }\n"
+         "void *mmap(void *a, size_t n, int prot, int flags, int fd, off_t off) {\n  const char *f = getenv(\"F_MMAP\");\n"
+         "  if (f && strtoul(f, NULL, 10) == n) { errno = ENOMEM; return MAP_FAILED; }\n"
+         "  return NEXT(mmap)(a, n, prot, flags, fd, off); }\n"))
+
+  ;; Run argv once per (fault . message) case and return "" or the first case that does not end within 20 seconds with exit
+  ;; code 1 and exactly that message.
+  (def- fault-run ((lib str) (argv (list str)) (cases (list (pair str str)))) -> str (!fs-ro !exec)
+    (if (null cases) ""
+      (let* ((c (car cases)) (w (s/split-char (car c) "="))
+             (r (sh/exec-timeout 20 (list (cons "LD_PRELOAD" lib) (cons (car w) (cadr w))) argv nil)))
+        (if (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) (cat (cdr c) "\n"))) (fault-run lib argv (cdr cases))
+          (cat (car c) ": rc=" (str (at r 0)) " stdout=" (at r 1) " stderr=" (at r 2))))))
+
+  ;; Same as fault-run, after building the library in work.
+  (def fault-errs ((work str) (argv (list str)) (cases (list (pair str str)))) -> str (!fs-ro !exec)
+    (let* ((lib (cat work "/fault.so"))
+           (b (sh/exec-timeout 60 nil
+                (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-shared" "-fPIC" "-x" "c" "-" "-ldl" "-lpthread"
+                      "-o" lib) (fault-lib-c))))
+      (if (fx= (at b 0) 0) (fault-run lib argv cases) (cat "build failed: " (at b 2)))))
 
   ;; Check whether /dev/kvm exists and can be opened read-write on this host.
   (def kvm-available-p () -> bool (!fs-ro !exec)

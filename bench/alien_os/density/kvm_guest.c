@@ -1,13 +1,13 @@
 /* Assembly of the K4 guest that belongs to its Typed Alien-S modules (kvm_guest_{user,run,mem,main}.aln): the Ring-3
  * entry stub and probe instructions, the loop that runs supervisor steps, and the table of image addresses. This file
- * has no C code. kvm_guest.S holds the entry point, the SYSCALL path and the exception stubs. */
-#include "kvm_abi.h"
+ * has no C code. kvm_guest.S holds the entry point, the SYSCALL path and the exception stubs. kvm_build.aln defines the
+ * K4_* constants of both files from the table in kvm_abi.aln. */
 
 #define STR(x) #x
 #define VALUE(x) STR(x)
 #define CONST(name) ".set " #name ", " VALUE(name) "\n"
 
-/* Constants of kvm_abi.h for the assembly below. */
+/* Constants of kvm_abi.aln for the assembly below. */
 __asm__(CONST(K4_PAGE) CONST(K4_RAM) CONST(K4_GDT) CONST(K4_DOMAIN_PAGES) CONST(K4_USER_BASE_PFN)
         CONST(K4_USER_STACK_PFN)
 

@@ -342,8 +342,8 @@
 ;; Stops unless the layout metadata names exactly the loaded image: its geometry, trap offset and digests.
 (def- check_layout ((io (slice u8 mut)) (size i64)) -> i64
   (slice-sub want io $seen (sizeof AosLayout))
-  (field-put! AosLayout magic want 0 KMD_LAYOUT_MAGIC)
-  (field-put! AosLayout version want 0 KMD_LAYOUT_VERSION)
+  (field-put! AosLayout magic want 0 $layout-magic)
+  (field-put! AosLayout version want 0 $layout-version)
   (field-put! AosLayout entry want 0 (field-get K3 entry io 0))
   (field-put! AosLayout rx_lo want 0 (field-get K3 rx_lo io 0))
   (field-put! AosLayout rx_filesz want 0 size)
@@ -351,7 +351,7 @@
   (field-put! AosLayout rw_lo want 0 (field-get K3 rw_lo io 0))
   (field-put! AosLayout file_size want 0 (field-get K3 file_size io 0))
   (field-put! AosLayout trap_off want 0 (field-get K3 trap_off io 0))
-  (field-put! AosLayout fn_count want 0 KMD_ROUTINES_COUNT)
+  (field-put! AosLayout fn_count want 0 $routines)
   (field-put! AosLayout elf_hash want 0 (field-get K3 elf_hash io 0))
   (field-put! AosLayout offsets_hash want 0 (field-get K3 offsets_hash io 0))
   (slice-sub have io $lay (sizeof AosLayout))

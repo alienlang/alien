@@ -87,7 +87,11 @@ pthread_create ELF
 pthread_create prepare
 pthread_create vcpu
 sigaction failed
-TAP MTU below 128 is not supported")
+TAP MTU below 128 is not supported
+TAP thread did not start
+ELF thread did not start
+prepare thread did not start
+vcpu thread did not start")
 
 ;; Encodes error id (>= 1) and positive errno (0..4095, 0 = no strerror) as a negative return code.
 (def- vmm_err ((id i64) (e i64)) -> i64

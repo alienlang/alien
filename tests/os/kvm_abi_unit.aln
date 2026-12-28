@@ -1,0 +1,36 @@
+;;; Unit test of bench/alien_os/density/kvm_abi.aln: the shipped table is consistent, and every rule rejects a planted
+;;; fault. run_os_density_test.aln runs it with --lib-dir bench/alien_os/density.
+(import kvm_abi :as abi)
+
+;; Table tab with the value of constant name replaced by v.
+(def- with ((tab (list (pair str str))) (name str) (v str)) -> (list (pair str str))
+  (cond
+    ((null tab) (error (cat "no constant " name)))
+    ((equal (car (car tab)) name) (cons (cons name v) (cdr tab)))
+    (t (cons (car tab) (with (cdr tab) name v)))))
+
+;; Names of the faults (name . value) that the rules accept.
+(def- accepted ((faults (list (pair str str))) (acc str)) -> str
+  (if (null faults) acc
+    (let ((f (car faults)))
+      (accepted (cdr faults)
+        (if (equal (abi/k4-abi-errors (with (abi/k4-abi) (car f) (cdr f))) "") (cat acc " " (car f) "=" (cdr f)) acc)))))
+
+;; One fault per rule: a page size, an unaligned page, overlapping or swapped regions, stacks without their gap (also to
+;; the RPC buffers), wrong buffer and heap sizes, Ring-3 frame numbers, map capacity, and SYSCALL selectors.
+(def- faults () -> (list (pair str str))
+  '(("K4_PAGE" . "8192") ("K4_PDPT" . "0x3008") ("K4_PDPT" . "0x2000") ("K4_PT0" . "0x7000") ("K4_ENTRY" . "0x8000")
+    ("K4_LINK" . "0x11800") ("K4_SAMPLES" . "0x220000") ("K4_RESPONSES" . "0x261000") ("K4_RESPONSES" . "0x360000")
+    ("K4_IRQ_TOP" . "0x3f0000")
+    ("K4_STACK_TOP" . "0x401000") ("K4_FIRST_FREE" . "0x40f000") ("K4_RAM" . "0x1b7f000")
+    ("K4_DOMAIN_ROOTS_BYTES" . "0x1000") ("K4_RPC_BUF_BYTES" . "0x61000") ("K4_HEAP_MAX_DENSITY_BYTES" . "0x1760000")
+    ("K4_HEAP_MAX_RPC_BYTES" . "0x17000") ("K4_USER_BASE" . "0x8000001000") ("K4_USER_STACK_PFN" . "0x8000001")
+    ("K4_MAX_MAP_RANGES" . "3") ("K4_STAR_VALUE" . "0x0018000800000000")))
+
+(def xa-cli-main () -> i64 !io
+  (let ((bad (abi/k4-abi-errors (abi/k4-abi))) (ok (accepted (faults) "")))
+    (cond
+      ((not (equal bad "")) (print-err bad) 1)
+      ((not (equal ok "")) (print-err (cat "accepted:" ok)) 1)
+      ((not (= (abi/k4-abi-ref (abi/k4-abi) "K4_LAYOUT_MAGIC") 5419040095188505940)) (print-err "K4_LAYOUT_MAGIC") 1)
+      (t (print (cat "K4-ABI-UNIT PASS " (str (length (abi/k4-abi))) " constants, " (str (length (faults))) " faults")) 0))))
