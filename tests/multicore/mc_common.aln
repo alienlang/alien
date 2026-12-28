@@ -3,7 +3,7 @@
 ;; Worker closures share the pure helpers. Only the cell lifecycle below has effects.
 (module mc_common
   (export step burn mix digest indices same check blend pool-limit acr-limit skip-line witness
-          acr-suite-p participant participation
+          acr-suite-p participant participation participation-with-witness
           Cell cell-width cell-seed cell-stress cell-fault mark run)
   (import sh)
   (import str :as s)
@@ -89,15 +89,72 @@
         (check (and (fx= rc 0) (fx> end 0)) "read worker stat")
         (send parent (list 'participant (int (sub text 0 end)))))))
 
-  ;; Join left reports. A run wider than one thread must have used at least two schedulers.
-  (def participation ((c Cell) (left i64) (seen (map i64 bool))) -> bool (!actors !io !fs)
-    (if (fx= left 0)
-      (let ((n (len seen)) (w (cell-width c)))
-        (mark c (cat "participants-" (str n)))
-        (check (and (fx<= n w) (fx>= n (if (fx= w 1) 1 2))) "worker participation"))
+  ;; Join left reports into the set of scheduler threads seen so far.
+  (def- samples ((left i64) (seen (map i64 bool))) -> (map i64 bool) !actors
+    (if (fx= left 0) seen
       (let ((tid (recv-match ((list 'participant id) id) ((:after 5000) -1))))
         (check (fx> tid 0) "missing participant")
-        (participation c (fx- left 1) (put seen tid t)))))
+        (samples (fx- left 1) (put seen tid t)))))
+
+  ;; Checkpoint the count, then require one scheduler at T=1 and at least two above it.
+  (def- participation-check ((c Cell) (seen (map i64 bool))) -> bool (!io !fs)
+    (let ((n (len seen)) (w (cell-width c)))
+      (mark c (cat "participants-" (str n)))
+      (check (and (fx<= n w) (fx>= n (if (fx= w 1) 1 2))) "worker participation")))
+
+  ;; Join left reports. A run wider than one thread must have used at least two schedulers for
+  ;; the workload itself. Suites with long runnable phases keep this strict check, because a
+  ;; later witness cohort could wake a second scheduler and hide a pinned workload phase.
+  (def participation ((c Cell) (left i64) (seen (map i64 bool))) -> bool (!actors !io !fs)
+    (participation-check c (samples left seen)))
+
+  ;; Report the scheduler, then burn one CPU chunk and repeat. Unlike a worker that blocks on a
+  ;; reply, this actor stays runnable for the whole round.
+  (def- sched-work ((me pid) (round i64) (seed i64) (k i64)) -> bool (!actors !fs !fs-ro)
+    (if (fx= k 0) (send me (list 'sched-witnessed round))
+      (progn
+        (participant me)
+        (sched-work me round (fx+ 1 (fxand (burn seed 50000) 1023)) (fx- k 1)))))
+
+  ;; Spawn one cohort of runnable CPU actors for the scheduler rendezvous below.
+  (def- sched-spawn ((round i64) (n i64)) -> bool (!actors !fs !fs-ro)
+    (if (fx= n 0) t
+      (progn (spawn sched-work (list (self) round n 8)) (sched-spawn round (fx- n 1)))))
+
+  ;; Every witness actor must finish, so no round can hide a crashed or wedged actor. The round
+  ;; tag keeps these joins apart from any other message the caller's mailbox may hold.
+  (def- sched-joins ((round i64) (n i64)) -> bool !actors
+    (if (fx= n 0) t
+      (progn
+        (recv-match
+          ((list 'sched-witnessed r) :when (fx= r round) t)
+          ((:after 5000) (error "multicore: missing witness")))
+        (sched-joins round (fx- n 1)))))
+
+  ;; Prove a second scheduler can run fresh actors, not that a short scheduling window happened
+  ;; to catch one. The chaos writers can overlap, but their runnable bursts are short: each one
+  ;; blocks on its commit ack again almost at once, so a busy host can legitimately run the whole
+  ;; phase on one scheduler. Each round here keeps eight CPU actors runnable and reporting. They
+  ;; may spread over workers on spawn, so the rounds do not test work stealing. The round bound
+  ;; is in work units because the rounds can only run out after this process received all of that
+  ;; CPU time, although each receive still keeps its five-second wall-clock cap. A serial fallback
+  ;; or a scheduler that never runs the cohort still never produces a second thread id.
+  (def- sched-witness ((c Cell) (round i64) (seen (map i64 bool)))
+      -> (map i64 bool) (!actors !io !fs !fs-ro)
+    (if (or (fx>= (len seen) 2) (fx> round 32)) seen
+      (progn
+        (mark c (cat "sched-witness-" (str round)))
+        (sched-spawn round 8)
+        (let ((next (samples 64 seen)))
+          (sched-joins round 8)
+          (sched-witness c (fx+ round 1) next)))))
+
+  ;; Join left reports, then let the rendezvous above supply the second-scheduler proof when the
+  ;; workload's short runnable bursts did not. Only chaos_contention uses this version.
+  (def participation-with-witness ((c Cell) (left i64) (seen (map i64 bool)))
+      -> bool (!actors !io !fs !fs-ro)
+    (let ((work (samples left seen)))
+      (participation-check c (if (fx= (cell-width c) 1) work (sched-witness c 1 work)))))
 
   ;; Suites built with --acr. Their width is ALIEN_ACR_WORKERS and they own fixed I/O threads.
   (def acr-suite-p ((suite str)) -> bool
