@@ -4,9 +4,11 @@
 ;;; 8-byte SWAR key scanning (raw control bytes 0x09..0x1F, lone 0x80..0x9F, invalid UTF-8), zero-alloc obj-scan-kids and
 ;;; lazy DfArr descendant traversal (depth 15 multi-frame append-stk exact pre-order + depth 420 O(1) Wasm stack),
 ;;; no-restart mixed JArr+JObj child-seg-fast-filt, exact scalar step caps, and jval-array/jval-stringify round-trips.
+;;; Also walks pointers 100 levels deep and runs json-diff 500 and json-merge-diff 1,000 levels deep on the compact stack.
 ;;; Run with `--strict-types --caps none`; prints ALL_TESTS_PASSED.
 
 (import jtools.jsonpath :as jp)
+(import jtools.jsonpatch :as jpt)
 (import result :as r)
 
 ;; Builds a JSON array of n catalog-like objects with nested meta and variants arrays to exercise sibling key caching.
@@ -259,6 +261,30 @@
           (selects? (cat "$[?@" (rep "[?@" 200) "]" (rep "]" 200)) (mk-deep-jarr 210 (jp/JInt 1)) 1)
           (selects? (cat "$[?@" (rep "[?@" 200) "]" (rep "]" 200)) (mk-deep-jarr 200 (jp/JInt 1)) 0)))))
 
+;; v inside k levels of [0, v] arrays or, when obj, {"q": 0, "w": v} objects.
+(def- shell ((k i64) (obj bool) (v jp/JVal)) -> jp/JVal
+  (if (fx<= k 0) v (shell (fx- k 1) obj (if obj (jp/JObj (map "q" (jp/JInt 0) "w" v)) (jp/JArr (vec (jp/JInt 0) v))))))
+
+;; True when json-diff turns a into b with exactly n operations that reproduce it.
+(def- diff-n? ((a jp/JVal) (b jp/JVal) (n i64)) -> bool
+  (match (jpt/json-diff-ops a b)
+    ((r/Err _) nil)
+    ((r/Ok ops) (and (fx= (length ops) n) (match (jp/jpatch-apply a ops) ((r/Ok v) (jp/jval-identical? v b)) (_ nil))))))
+
+;; Pointer walks, the diff loop at 500 levels and under a long member name, and merge diffs at 1,000 levels run on the compact stack.
+(def- test-pointer-and-diff-loops () -> bool
+  (let* ((one (jp/JInt 1)) (two (jp/JInt 2)) (d (shell 100 t one)) (name (cat "/" (rep "w" 300))) (x (jp/JArr (vec one one two))) (y (jp/JArr (vec one two))))
+    (and (match (jp/jptr-get d (rep "/w" 100)) ((r/Ok (jp/JInt n)) (fx= n 1)) (_ nil))
+         (not (jp/jptr-has? d (cat (rep "/w" 99) "/~2")))
+         (not (jp/jptr-has? (shell 100 nil one) (cat (rep "/1" 99) "/01")))
+         (diff-n? (shell 500 nil x) (shell 500 nil y) 1)
+         (diff-n? (shell 500 t x) (shell 500 t y) 1)
+         (diff-n? (shell 30 nil x) (shell 30 nil x) 0)
+         (diff-n? (jp/JObj (map name x)) (jp/JObj (map name (jp/JArr (vec two two two)))) 2)
+         (match (jpt/json-merge-diff (shell 1000 t one) (shell 1000 t two))
+           ((r/Ok p) (match (jpt/json-merge-patch (shell 1000 t one) p) ((r/Ok v) (jp/jval-identical? v (shell 1000 t two))) (_ nil)))
+           (_ nil)))))
+
 ;; Runs all JSONPath Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
 (def main () -> str
   (cond
@@ -266,4 +292,5 @@
     ((not (test-desc-and-filters)) "FAIL: descendant single-pass, fast-filt, deep stack, and caps")
     ((not (test-mutant-killers)) "FAIL: mutant-killing utf8/kcache/deep-preorder/multifilt regressions")
     ((not (test-nested-logic)) "FAIL: filter logic nested past the call-stack bound")
+    ((not (test-pointer-and-diff-loops)) "FAIL: pointer walk, diff loop and merge diff at depth")
     (t "ALL_TESTS_PASSED")))
