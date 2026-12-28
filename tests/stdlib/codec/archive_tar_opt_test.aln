@@ -722,6 +722,113 @@
                   (fx= (arc/archiveentry-mtime (car xs)) 1700000777)))
             ((res/Err _) nil))))))
 
+;; Path pieces with the expected archive-safe-path? result of "<filler><piece>" (one component break or one bad byte each).
+(def- scan-pieces () -> (list (pair str bool))
+  (list (cons "/x" t) (cons "//x" nil) (cons "/." nil) (cons "/.." nil) (cons "/.x" t) (cons "/..x" t) (cons "/..." t)
+        (cons "/con" nil) (cons "/CoN.txt" nil) (cons "/cons" t) (cons "/aux" nil) (cons "/auxi" t) (cons "/prn:s" nil)
+        (cons "/pr" t) (cons "/nul " nil) (cons "/null" t) (cons "/com1" nil) (cons "/com" t) (cons "/common.js" t)
+        (cons "/LPT9.x" nil) (cons "/lpt" t) (cons "/clock$" nil) (cons "/clock" t) (cons "/a" t) (cons "/a/b/c" t)
+        (cons "/a/c/con" nil) (cons " " t) (cons "~" t) (cons "!0" t)
+        (cons (bytes-byte 31) nil) (cons (bytes-byte 127) nil) (cons (bytes-byte 92) nil) (cons (bytes-byte 255) nil)))
+
+;; Checks that archive-safe-path? and tar-unpack both give want for path p.
+(def- check-scan-path ((p str) (want bool)) -> bool
+  (and (eq (arc/archive-safe-path? p) want)
+       (or (fx> (len p) 100)
+           (eq want
+               (match (arc/tar-unpack (cat (raw-tar-hdr p 0 48) (zeros 1024)))
+                 ((res/Ok xs) (equal (arc/archiveentry-path (car xs)) p))
+                 ((res/Err _) nil))))))
+
+;; Checks every piece after k filler bytes for k in k..hi, alone and before a longer tail, returning the first bad path or "".
+(def- check-scan-pieces ((k i64) (hi i64) (ps (list (pair str bool)))) -> str
+  (cond
+    ((fx> k hi) "")
+    ((null ps) (check-scan-pieces (fx+ k 1) hi (scan-pieces)))
+    (t (let ((p (cat (sub "bdefghijkbdefghijkbdefghijkbdefghijkbdefghijkbdefghijkbdefghijkbdefghijkbdefghijkbdefghijkbdefghijk" 0 k) (car (car ps))))
+             (want (cdr (car ps))))
+         (if (and (check-scan-path p want) (check-scan-path (cat p "/tail-0123456789") want))
+           (check-scan-pieces k hi (cdr ps))
+           p)))))
+
+;; Changes one byte of a valid header at a time (xor m, checksum field excluded) and requires tar-unpack to reject each.
+(def- check-hdr-flips ((h str) (i i64) (m i64)) -> bool
+  (cond
+    ((fx>= i 512) t)
+    ((and (fx>= i 148) (fx< i 156)) (check-hdr-flips h 156 m))
+    (t (match (arc/tar-unpack (cat (patch-str h i (bytes-byte (fxxor (byte h i) m))) (zeros 1024)))
+         ((res/Ok _) nil)
+         ((res/Err _) (check-hdr-flips h (fx+ i 1) m))))))
+
+;; Byte sum of h over the bytes i with (i mod 64) >> sh = w and i mod 2 = odd: one lane of the 64-byte sum step, for one
+;; word (sh = 3) or one pair of words (sh = 4).
+(def- lane-sum ((h str) (i i64) (sh i64) (w i64) (odd i64) (acc i64)) -> i64
+  (if (fx>= i 512) acc
+    (lane-sum h (fx+ i 1) sh w odd
+      (if (and (fx= (fxshr (fxand i 63) sh) w) (fx= (fxand i 1) odd)) (fx+ acc (byte h i)) acc))))
+
+;; Requires tar-unpack to reject checksums that leave out any one lane of header h0, whose checksum field is blank.
+(def- check-lane-forgeries ((h0 str) (sh i64) (k i64)) -> bool
+  (if (fx>= k (fxshr 128 sh)) t
+    (let ((cs (fx- (sum-u8 h0 0 512 0) (lane-sum h0 0 sh (fxshr k 1) (fxand k 1) 0))))
+      (match (arc/tar-unpack (cat (patch-str h0 148 (cat (oct-str cs 6 nil) (bytes-byte 0) " ")) (zeros 1024)))
+        ((res/Ok _) nil)
+        ((res/Err _) (check-lane-forgeries h0 sh (fx+ k 1)))))))
+
+;; Rewrites a header checksum from the USTAR form (6 digits, NUL, space) to the git-archive form ('0', 6 digits, NUL).
+(def- git-cs ((h str)) -> str (patch-str h 148 (cat "0" (sub h 148 154) (bytes-byte 0))))
+
+;; Regular-file entries e<i> for i in i..n, in descending order of i.
+(def- mk-flat-entries ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) acc (mk-flat-entries (fx+ i 1) n (cons (arc/archive-file (cat "e" (str i)) "") acc))))
+
+;; Path-scan offsets, git-archive headers, header checksum bytes, and duplicate-table growth.
+(def- t-path-scan-and-git-pins ((tl th/Tally)) -> th/Tally
+  (let* ((z2 (zeros 1024)) (nul (bytes-byte 0))
+         (g-rec "52 comment=0123456789abcdef0123456789abcdef01234567\n")
+         (g-hdr (cat (git-cs (raw-tar-hdr "pax_global_header" 52 103)) g-rec (zeros 460)))
+         (body (cat "hello" (zeros 507)))
+         (h1 (raw-tar-hdr "src/config/main.c" 5 48)) (g1 (git-cs h1))
+         (g2 (git-cs (raw-tar-hdr "src/config/util.c" 5 48)))
+         (gnu (patch-str (raw-tar-hdr "gnu.txt" 0 48) 257 (cat "ustar  " nul)))
+         (bad-at (check-scan-pieces 1 99 (scan-pieces))))
+    (->> tl
+      (th/ck (cat "opt-scan: component and byte checks at every offset (bad path: " bad-at ")") (fx= (len bad-at) 0))
+      (th/ck "opt-git: global comment header and 7-digit checksums keep every entry"
+        (match (arc/tar-unpack (cat g-hdr g1 body g2 body z2))
+          ((res/Ok xs) (and (fx= (length xs) 2) (equal (arc/archiveentry-path (nth 1 xs)) "src/config/util.c")
+                            (equal (arc/archiveentry-data (nth 1 xs)) "hello")))
+          ((res/Err _) nil)))
+      (ck-err "opt-git: duplicate path after a global header" "duplicate path: src/config/main.c"
+        (arc/tar-unpack (cat g-hdr g1 body g2 body g1 body z2)))
+      (th/ck "opt-git: global mtime applies to 7-digit checksum entries"
+        (match (arc/tar-unpack (cat (mk-pax-global-mtime "1700000123") g1 body z2))
+          ((res/Ok xs) (fx= (arc/archiveentry-mtime (car xs)) 1700000123))
+          ((res/Err _) nil)))
+      (ck-ok1 "opt-git: 7 digits and a space" "src/config/main.c" "hello" (arc/tar-unpack (cat (patch-str g1 155 " ") body z2)))
+      (ck-err "opt-git: leading checksum digit counts" "checksum mismatch" (arc/tar-unpack (cat (patch-str g1 148 "1") body z2)))
+      (ck-err "opt-git: 8 checksum digits" "checksum mismatch" (arc/tar-unpack (cat (patch-str g1 155 "0") body z2)))
+      (th/ck "opt-chksum: every changed header byte is rejected"
+        (and (check-hdr-flips (raw-tar-hdr "a.txt" 0 48) 0 1) (check-hdr-flips (raw-tar-hdr "a.txt" 0 48) 0 128)
+             (check-hdr-flips (git-cs (raw-tar-hdr "a.txt" 0 48)) 0 1)))
+      (th/ck "opt-chksum: a checksum that skips one lane is rejected"
+        (let ((h0 (patch-str (raw-tar-hdr "src/config/main.c" 0 48) 148 "        ")))
+          (and (check-lane-forgeries h0 3 0) (check-lane-forgeries h0 4 0))))
+      (ck-err "opt-chksum: digits after the sixth digit count" "checksum mismatch"
+        (arc/tar-unpack (cat (patch-str h1 154 (cat "7" nul)) body z2)))
+      (ck-ok1 "opt-chksum: largest ASCII byte sums" "gnu.txt" ""
+        (arc/tar-unpack (cat (recompute-cs (patch-str gnu 265 (rep (bytes-byte 127) 247))) z2)))
+      (ck-ok1 "opt-chksum: one high byte among ASCII bytes" "gnu.txt" ""
+        (arc/tar-unpack (cat (recompute-cs (patch-str gnu 265 (cat (rep (bytes-byte 127) 200) (bytes-byte 128)))) z2)))
+      (th/ck "opt-growth: 9000 paths stay distinct and an early duplicate is found"
+        (let ((es (mk-flat-entries 0 9000 nil)))
+          (and (match (arc/tar-unpack (unwrap-str (arc/tar-pack es)))
+                 ((res/Ok xs) (and (fx= (length xs) 9000) (equal (arc/archiveentry-path (nth 8999 xs)) "e0")))
+                 ((res/Err _) nil))
+               (match (arc/tar-unpack (unwrap-str (arc/tar-pack (cons (arc/archive-file "e3" "") es))))
+                 ((res/Ok _) nil)
+                 ((res/Err m) (equal m "archive: duplicate path: e3")))))))))
+
 ;; Runs all TAR fast-path regression and mutant-kill checks, returning "ALL_TESTS_PASSED <count>" or "FAIL: ...".
 (def main () -> str
   (let* ((t0 (th/make-tally 0 nil))
@@ -730,7 +837,8 @@
                (t-swar-raw-tar-security)
                (t-chksum-and-octal-pins)
                (t-dir-and-tarnum-pins)
-               (t-parity-and-fallback-ext-pins))))
+               (t-parity-and-fallback-ext-pins)
+               (t-path-scan-and-git-pins))))
     (if (null (th/tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n t1)))
       (cat "FAIL (" (str (length (th/tally-fails t1))) "/" (str (th/tally-n t1)) "): "
