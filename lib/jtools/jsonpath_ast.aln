@@ -12,17 +12,17 @@
           ExExists ExFn ExCmp PrLit PrQuery
           APrim AExpr parse-slice-rest
           rel-field-name FastPred make-fastpred fastpred-op fastpred-key fastpred-kcost fastpred-lit
-          FastFilt make-fastfilt fastfilt-stop-on fastfilt-ps compile-fast-filter
+          FastFilt make-fastfilt fastfilt-stop-on fastfilt-ps filter-sel
           single-nonamp-child?)
   (import jtools.jsonpath_lex :as lex)
 
-  ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter, or a constant-false filter (SelNone; constant-true filters compile to SelWild).
+  ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter (with its precompiled field predicates, or nil when it needs general evaluation), or a constant-false filter (SelNone; constant-true filters compile to SelWild).
   (data (JpSel a)
     (SelName (name str))
     (SelWild)
     (SelIndex (i i64))
     (SelSlice (start i64) (end i64) (step i64))
-    (SelFilter (expr (JpExpr a)))
+    (SelFilter (expr (JpExpr a)) (fast (? (FastFilt a))))
     (SelNone))
 
   ;; Child segment (selectors applied to each input node) or descendant segment (to each node and its descendants).
@@ -205,7 +205,7 @@
   (def- (countable? a) ((sels (list (JpSel a)))) -> bool
     (cond
       ((null sels) t)
-      ((match (car sels) ((SelFilter _) nil) (_ t)) (countable? (cdr sels)))
+      ((match (car sels) ((SelFilter _ _) nil) (_ t)) (countable? (cdr sels)))
       (t nil)))
 
   ;; Extracts the field name when c is a 1-segment relative singular field query @.k, else nil.
@@ -251,12 +251,16 @@
       (let ((p (extract-pred (car xs) none)))
         (if p (extract-preds (cdr xs) none (cons p acc)) nil))))
 
-  ;; Compiles a filter expression once per array into FastFilt when every term is a simple field predicate, else nil.
+  ;; Compiles a filter expression once per query into FastFilt when every term is a simple field predicate, else nil.
   (def- (compile-fast-filter a) ((e (JpExpr a)) (none a)) -> (? (FastFilt a))
     (match e
       ((ExAnd xs) (if (null xs) nil (let ((ps (extract-preds xs none nil))) (if (pairp ps) (make-fastfilt nil ps) nil))))
       ((ExOr xs) (if (null xs) nil (let ((ps (extract-preds xs none nil))) (if (pairp ps) (make-fastfilt t ps) nil))))
       (_ (let ((p (extract-pred e none))) (if p (make-fastfilt nil (list p)) nil)))))
+
+  ;; Filter selector of e, with its field predicates when every term is one.
+  (def- (filter-sel a) ((e (JpExpr a)) (none a)) -> (JpSel a)
+    (SelFilter e (compile-fast-filter e none)))
 
   ;; True when a child segment has a single non-amplifying selector (SelName or SelIndex, output <= input).
   (def- (single-nonamp-child? a) ((desc bool) (sels (list (JpSel a)))) -> bool

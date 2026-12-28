@@ -1139,6 +1139,9 @@
       (ck-cost "$[?1 == @.a || count(@.*) == 1]" arr 37 "[{'a':1,'b':{'a':0}},{'b':2},[1]]" "$[0] $[1] $[4]")
       (ck-cost "$..[?(@.a || @.b) && !(@.a < 1)]" obj 49 "[{'b':{'a':2}},{'a':1},{'a':2}]" "$['i'] $['k'] $['i']['b']"))))
 
+;; Filter query for x under k levels of "!(1==1&&": each level negates and takes two nesting levels, and the parser cannot fold it as it folds "!(!(x))".
+(def- negs ((k i64) (x str)) -> str (cat "$[?" (th/rep "!(1==1&&" k) x (th/rep ")" k) "]"))
+
 ;; Filter logic on and past the call-stack bound: Nothing under every operator, array operands, functions, sub-queries and several selectors at their exact costs, then nested 12 to 18 levels deep.
 (def- t-nested-logic ((tl Tally)) -> Tally
   (let ((arr (pj "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}},{'b':[1,2],'c':[]},'xy',[1,[2,3]]]")) (deep (pj (cat (th/rep "[" 21) "1" (th/rep "]" 20) ",1]"))))
@@ -1170,7 +1173,12 @@
       (ck-cost (cat "$[?" (th/rep "!(" 16) "length(length(count(@.b[*]))) == @.a" (th/rep ")" 16) "]") arr 35 "[{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[2] $[3] $[4]")
       (ck-cost (cat "$[?@" (th/rep "[?@" 17) "[0]" (th/rep "]" 18)) deep 76 (cat "[" (th/rep "[" 20) "1" (th/rep "]" 21)) "$[0]")
       (ck-cost (cat "$[?@" (th/rep "[?!(@" 12) "[0] == 1" (th/rep ")]" 12) "]") deep 50 "[]" "")
-      (ck-cost (cat "$[?" (th/rep "!(" 14) "@[?@[?@[?length(@) == 1]]]" (th/rep ")" 14) "]") deep 20 (cat "[" (th/rep "[" 20) "1" (th/rep "]" 21)) "$[0]"))))
+      (ck-cost (cat "$[?" (th/rep "!(" 14) "@[?@[?@[?length(@) == 1]]]" (th/rep ")" 14) "]") deep 20 (cat "[" (th/rep "[" 20) "1" (th/rep "]" 21)) "$[0]")
+      (ck-cost (negs 8 "@.*.a") arr 116 "[{'a':2,'b':{'a':2}}]" "$[1]")
+      (ck-cost (negs 9 "@.a") arr 109 "[{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[2] $[3] $[4]")
+      (ck-cost (negs 8 "(@.b == 2 || @[1])") arr 110 "[[1,[2,3]]]" "$[4]")
+      (ck-cost (negs 8 "length(length(count(@.b[*]))) == @.a") arr 115 "[{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[2] $[3] $[4]")
+      (ck-cost (negs 7 "@[?@[?@[?length(@) == 1]]]") deep 48 "[1]" "$[1]"))))
 
 ;; Caps with one budget tight: 0 limits steps, 1 inserted nodes and 2 nesting.
 (def- tight ((which i64) (cap i64)) -> jp/JPatchOpts
@@ -1444,6 +1452,221 @@
       (ck "jpatch-format of no operations" (equal (jp/jpatch-format nil) (res/Ok "[]")))
       (ck-patch "remove the only array element" "[5]" "[{'op':'remove','path':'/0'}]" "[]"))))
 
+;; Asserts both pointer readers and both existence tests reject ptr with the same text after the module prefix.
+(def- ck-ptr-msg ((doc jp/JVal) (ptr str) (msg str) (tl Tally)) -> Tally
+  (let ((e (th/swap-json-quotes msg)))
+    (ck (cat "pointer " ptr " fails with " e)
+        (and (equal (jp/jptr-get doc ptr) (res/Err (cat "jsonpath: pointer: " e)))
+             (equal (jpt/jptr-get doc ptr) (res/Err (cat "jsonpatch: pointer: " e)))
+             (not (jp/jptr-has? doc ptr))
+             (not (jpt/jptr-has? doc ptr)))
+        tl)))
+
+;; Asserts both pointer readers resolve ptr to expected and both existence tests agree.
+(def- ck-ptr-hit ((doc jp/JVal) (ptr str) (expected str) (tl Tally)) -> Tally
+  (->> tl
+    (ck-ptr (cat "pointer " ptr) doc ptr expected)
+    (ck (cat "pointer " ptr " exists")
+        (and (jp/jptr-has? doc ptr) (jpt/jptr-has? doc ptr) (equal (jpt/jptr-get doc ptr) (jp/jptr-get doc ptr))))))
+
+;; The pointer walk: members named like bad escapes stay unreachable, a malformed escape outranks a failed step, and
+;; array tokens are checked at every digit boundary.
+(def- t-pointer-walk ((tl Tally)) -> Tally
+  (let ((d (pj "{'~2':1,'~':2,'':{'':3},'a':[10,11,[20,21]],'e':[],'x~1y':4,'x/y':{'~':5}}")) (ten (copies (jp/JInt 7) 11 nil)))
+    (->> tl
+      (ck-ptr-msg d "/~2" "invalid escape in token '~2' (use ~0 or ~1)")
+      (ck-ptr-msg d "/~" "invalid escape in token '~' (use ~0 or ~1)")
+      (ck-ptr-msg d "/a/1/~" "invalid escape in token '~' (use ~0 or ~1)")
+      (ck-ptr-msg d "/nope/x~3" "invalid escape in token 'x~3' (use ~0 or ~1)")
+      (ck-ptr-msg d "/a/~0" "invalid array index '~'")
+      (ck-ptr-msg d "/x~1z" "member 'x/z' not found")
+      (ck-ptr-msg d "/a/0/k" "token 'k' applied to a value that is not an object or array")
+      (ck "pointers without a leading / name nothing" (and (not (jp/jptr-has? d "~")) (not (jp/jptr-has? d "a")) (not (jp/jptr-has? d "xa"))
+                                                            (equal (jp/jptr-get d "xa") (res/Err "jsonpath: pointer: must be empty or start with '/'"))))
+      (ck-ptr-hit d "/~02" "1")
+      (ck-ptr-hit d "/~0" "2")
+      (ck-ptr-hit d "/" "{'':3}")
+      (ck-ptr-hit d "//" "3")
+      (ck-ptr-hit d "/x~01y" "4")
+      (ck-ptr-hit d "/x~1y/~0" "5")
+      (ck-ptr-hit d "/a/2/1" "21")
+      (ck-ptr-hit ten "/10" "7")
+      (ck-ptr-hit ten "/0" "7")
+      (ck-ptr-msg ten "/11" "array index '11' out of range")
+      (ck-ptr-msg ten "/00" "invalid array index '00'")
+      (ck-ptr-msg ten "/010" "invalid array index '010'")
+      (ck-ptr-msg ten "/1/" "token '' applied to a value that is not an object or array")
+      (ck-ptr-msg ten "/" "invalid array index ''")
+      (ck-ptr-msg ten "/:" "invalid array index ':'")
+      (ck-ptr-msg ten "/1:" "invalid array index '1:'")
+      (ck-ptr-msg ten "/1." "invalid array index '1.'")
+      (ck-ptr-msg ten "/-" "array index '-' refers to a nonexistent element")
+      (ck-ptr-msg ten "/-0" "invalid array index '-0'")
+      (ck-ptr-msg ten "/999999999999999999" "array index '999999999999999999' out of range")
+      (ck-ptr-msg ten "/9999999999999999999" "array index '9999999999999999999' out of range")
+      (ck-ptr-msg ten "/18446744073709551616" "array index '18446744073709551616' out of range")
+      (ck-ptr-msg ten "/1844674407370955161x" "invalid array index '1844674407370955161x'")
+      (ck-ptr-msg d "/e/0" "array index '0' out of range")
+      (ck-ptr-msg d "/e/-" "array index '-' refers to a nonexistent element")
+      (ck-both "add at index 0 of an empty array" d "[{'op':'remove','path':'/a'},{'op':'remove','path':'/x~1y'},{'op':'add','path':'/e/0','value':1}]"
+               "{'':{'':3},'e':[1],'x~1y':4,'~':2,'~2':1}")
+      (ck-both "add one past the end" ten "[{'op':'add','path':'/11','value':1},{'op':'add','path':'/12','value':2}]" "[7,7,7,7,7,7,7,7,7,7,7,1,2]")
+      (ck-both "add two past the end" ten "[{'op':'add','path':'/12','value':1}]" "patch op 0 (add): array index '12' out of range")
+      (ck-both "add at a 19-digit index" ten "[{'op':'add','path':'/9999999999999999999','value':1}]" "patch op 0 (add): array index '9999999999999999999' out of range")
+      (ck-both "add at a leading-zero index" ten "[{'op':'add','path':'/01','value':1}]" "patch op 0 (add): invalid array index '01'")
+      (ck-both "add through -" ten "[{'op':'add','path':'/-/x','value':1}]" "patch op 0 (add): array index '-' refers to a nonexistent element")
+      (ck-both "remove -" ten "[{'op':'remove','path':'/-'}]" "patch op 0 (remove): array index '-' refers to a nonexistent element")
+      (ck-both "replace -" ten "[{'op':'replace','path':'/-','value':1}]" "patch op 0 (replace): array index '-' refers to a nonexistent element")
+      (ck-both "test -" ten "[{'op':'test','path':'/-','value':7}]" "patch op 0 (test): array index '-' refers to a nonexistent element")
+      (ck-both "remove one past the end of a member's array" d "[{'op':'remove','path':'/a/3'}]" "patch op 0 (remove): array index '3' out of range")
+      (ck-both "replace one past the end of a member's array" d "[{'op':'replace','path':'/a/3','value':0}]" "patch op 0 (replace): array index '3' out of range")
+      (ck-both "remove - of a member's array" d "[{'op':'remove','path':'/a/-'}]" "patch op 0 (remove): array index '-' refers to a nonexistent element")
+      (ck-both-opts "a missing member outranks the step budget" (pj "{'c':{'d':{'e':{'f':1}}}}") "[{'op':'replace','path':'/c/d/e/zz/q','value':0}]" (tight 0 4) "patch op 0 (replace): member 'zz' not found")
+      (ck-both-opts "the step budget stops a valid path" (pj "{'c':{'d':{'e':{'f':1}}}}") "[{'op':'replace','path':'/c/d/e/f','value':0}]" (tight 0 4) "patch op 0 (replace): patch exceeds max-steps (4)")
+      (ck-both-opts "a missing element outranks the step budget" (pj "[[[[1]]]]") "[{'op':'replace','path':'/0/0/9/1','value':0}]" (tight 0 5) "patch op 0 (replace): array index '9' out of range")
+      (ck-both-opts "the step budget stops a valid array path" (pj "[[[[1]]]]") "[{'op':'replace','path':'/0/0/0/0','value':0}]" (tight 0 5) "patch op 0 (replace): patch exceeds max-steps (5)")
+      (ck-both "remove below a member's array" d "[{'op':'remove','path':'/a/2/2'}]" "patch op 0 (remove): array index '2' out of range")
+      (ck "patches cannot reach a member named like a bad escape"
+          (equal (jpt/json-patch-apply d (pj "[{'op':'remove','path':'/~2'}]"))
+                 (res/Err "jsonpatch: patch op 0: \"path\" pointer invalid escape in token \"~2\" (use ~0 or ~1)"))))))
+
+;; Edits the end of a path of n one-element arrays through every applier.
+(def- ck-deep-edit ((n i64) (tl Tally)) -> Tally
+  (let ((doc (pj (nest-text n "1"))) (p (th/rep "/0" n)))
+    (ck-both (cat "edits " (str n) " arrays deep") doc
+             (cat "[{'op':'replace','path':'" p "','value':2},{'op':'add','path':'" p "','value':3},{'op':'remove','path':'" p "'}]")
+             (nest-text n "2") tl)))
+
+;; Object of n levels under names "k0", "k1" and so on in turn, beside enough siblings that the members of each level come in many hash orders.
+(def- bushy ((n i64) (v jp/JVal)) -> jp/JVal
+  (if (fx<= n 0) v
+    (bushy (fx- n 1) (jp/JObj (map "a" (jp/JArr (vec v)) (cat "k" (str n)) v "c" (jp/JArr (vec (jp/JInt n) (jp/JInt n))) (cat "z" (str n)) (jp/JInt 1))))))
+
+;; True when inserting bushy values of n and fewer levels, too deep and too large at once, always reports the size.
+(def- size-first? ((n i64)) -> bool
+  (or (fx< n 5)
+      (and (equal (jp/jpatch-apply-opts (jp/JObj (map)) (list (jp/PAdd "/x" (bushy n (jp/JInt 0)))) (po 20 4 1000000))
+                  (res/Err "jsonpath: patch op 0 (add): patch inserts more than max-nodes (20) nodes"))
+           (size-first? (fx- n 1)))))
+
+;; Filters compiled once with the query, double negation and dead segments keep every result and step cost.
+(def- t-compiled-filters ((tl Tally)) -> Tally
+  (let ((d (pj "[{'a':1,'b':[]},{'b':2},[],[{'a':3}],7]")))
+    (->> tl
+      (ck-q "double negation" "$[?!(!(@.a))]" d "[{'a':1,'b':[]}]")
+      (ck-q "triple negation" "$[?!(!(!(@.a)))]" d "[{'b':2},[],[{'a':3}],7]")
+      (ck-q "negated comparison twice" "$[?!(!(@.a == 1))]" d "[{'a':1,'b':[]}]")
+      (ck "double negation is free" (fx= (min-steps "$[?!(!(@.a))]" d 1) (min-steps "$[?@.a]" d 1)))
+      (ck-q "one filter in a union and below" "$..[?@.a, ?@.b]" d "[{'a':1,'b':[]},{'a':1,'b':[]},{'b':2},{'a':3}]")
+      (ck-q "filter over arrays and objects" "$[*][?@ == 1 || @ == 2]" d "[1,2]")
+      (ck-q "segments after an empty nodelist" "$.zz.a.b[*]..c[?@.a]" d "[]")
+      (ck-q "empty nodelist inside a filter" "$[?!@..zz.a.b[*]..c[?@.a]]" d "[{'a':1,'b':[]},{'b':2},[],[{'a':3}],7]")
+      (ck "segments after an empty nodelist are free" (fx= (min-steps "$[?@..zz.a..b[*]]" d 1) (min-steps "$[?@..zz]" d 1)))
+      (ck "count of a dead query" (fx= (min-steps "$[?count(@..zz.a..b) == 0]" d 1) (min-steps "$[?count(@..zz) == 0]" d 1)))
+      (ck "too deep and too large reports the size" (size-first? 40))
+      (ck-deep-edit 23) (ck-deep-edit 24) (ck-deep-edit 25) (ck-deep-edit 32) (ck-deep-edit 33))))
+
+;; Number of operations json-diff turns a into b with, or -1 unless they reproduce b exactly.
+(def- jd-ops ((a jp/JVal) (b jp/JVal)) -> i64
+  (match (jpt/json-diff-ops a b)
+    ((res/Err _) -1)
+    ((res/Ok ops) (match (jp/jpatch-apply-opts a ops (po 10000000 2000 1000000000))
+                    ((res/Ok v) (if (jp/jval-identical? v b) (len ops) -1))
+                    ((res/Err _) -1)))))
+
+;; Asserts json-diff reproduces b from a in exactly n operations.
+(def- ck-jd ((label str) (a jp/JVal) (b jp/JVal) (n i64) (tl Tally)) -> Tally
+  (let ((got (jd-ops a b))) (ck (cat label " (" (str got) " operations)") (fx= got n) tl)))
+
+;; The operations json-diff turns a into b with, each as a sign and its pointer past the first k bytes.
+(def- cut-ops ((a jp/JVal) (b jp/JVal) (k i64)) -> str
+  (match (jpt/json-diff-ops a b) ((res/Ok ops) (cut-list ops k "")) ((res/Err e) e)))
+
+;; Text of ops for cut-ops, appended to out.
+(def- cut-list ((ops (list jp/JPatchOp)) (k i64) (out str)) -> str
+  (if (null ops) out
+    (cut-list (cdr ops) k
+      (cat out (match (car ops) ((jp/PAdd p _) (cat "+" (sub p k (len p)))) ((jp/PRemove p) (cat "-" (sub p k (len p)))) ((jp/PReplace p _) (cat "=" (sub p k (len p)))) (_ "?")) " "))))
+
+;; Object holding v under one member name of k bytes.
+(def- long-obj ((k i64) (v jp/JVal)) -> jp/JVal (jp/JObj (map (th/rep "n" k) v)))
+
+;; Object with members m10, m11 and so on, k of them, holding v.
+(def- many ((k i64) (v jp/JVal) (acc (map str jp/JVal))) -> jp/JVal
+  (if (fx<= k 0) (jp/JObj acc) (many (fx- k 1) v (put acc (cat "m" (str (fx+ 9 k))) v))))
+
+;; v inside k levels of [0, v] (kind 0), {"q": 0, "w": v} (1) or both in turn (2).
+(def- shell ((k i64) (kind i64) (v jp/JVal)) -> jp/JVal
+  (if (fx<= k 0) v
+    (shell (fx- k 1) kind (if (or (fx= kind 0) (and (fx= kind 2) (fx= (fxand k 1) 0))) (jp/JArr (vec (jp/JInt 0) v)) (jp/JObj (map "q" (jp/JInt 0) "w" v))))))
+
+;; json-diff in the direct walk and the loop past depth 16 or 256 pointer bytes, and its budget of repeated pointer bytes.
+(def- t-diff-loop ((tl Tally)) -> Tally
+  (let ((zero (jp/JInt 0)) (one (jp/JInt 1)) (none (jp/JObj (map))) (x (pj "[1,2,{'k':[1,2,3],'l':5},4,'s']")) (y (pj "[1,9,{'k':[1,3],'m':5},4,'t']")))
+    (->> tl
+      (ck-jd "mixed edits" x y 5)
+      (ck-jd "mixed edits 15 levels deep" (shell 15 2 x) (shell 15 2 y) 5)
+      (ck-jd "mixed edits 16 levels deep" (shell 16 2 x) (shell 16 2 y) 5)
+      (ck-jd "mixed edits 17 levels deep" (shell 17 2 x) (shell 17 2 y) 5)
+      (ck-jd "mixed edits 100 arrays deep" (shell 100 0 x) (shell 100 0 y) 5)
+      (ck-jd "mixed edits 100 objects deep" (shell 100 1 x) (shell 100 1 y) 5)
+      (ck-jd "past 512 levels the container is replaced" (shell 520 2 x) (shell 520 2 y) 1)
+      (ck-jd "array grown 20 levels deep" (shell 20 0 (pj "[1,2,3]")) (shell 20 0 (pj "[1,2,7,8,3]")) 2)
+      (ck-jd "array shrunk 20 levels deep" (shell 20 0 (pj "[1,2,7,8,3]")) (shell 20 0 (pj "[1,2,3]")) 2)
+      (ck-jd "array edited and grown past a common prefix 20 levels deep" (shell 20 0 (pj "[5,1,2,3]")) (shell 20 0 (pj "[5,1,8,9,7,3]")) 3)
+      (ck-jd "five changed members" (pj "{'a':1,'b':{'x':1,'y':2},'c':[1],'d':4,'z':0}") (pj "{'a':2,'b':{'x':1,'y':3},'c':[2],'d':5,'e':6}") 6)
+      (ck-jd "identical 20 levels deep" (shell 20 2 x) (shell 20 2 (pj (sj x))) 0)
+      (ck-jd "mixed edits under a 254-byte name" (long-obj 254 x) (long-obj 254 y) 5)
+      (ck-jd "mixed edits under a 256-byte name" (long-obj 256 x) (long-obj 256 y) 5)
+      (ck "both walks emit the same operations in order"
+          (and (equal (cut-ops (long-obj 255 x) (long-obj 255 y) 256) (cut-ops (long-obj 256 x) (long-obj 256 y) 257))
+               (equal (cut-ops (long-obj 255 x) (long-obj 255 y) 256) "=/1 -/2/k/1 +/2/m -/2/l =/4 ")))
+      (ck-jd "11 changes under a 100 kB name" (long-obj 100000 (copies zero 11 nil)) (long-obj 100000 (copies one 11 nil)) 11)
+      (ck-jd "12 changes under a 100 kB name" (long-obj 100000 (copies zero 12 nil)) (long-obj 100000 (copies one 12 nil)) 1)
+      (ck-jd "11 additions under a 100 kB name" (long-obj 100000 none) (long-obj 100000 (many 11 one (map))) 11)
+      (ck-jd "12 additions under a 100 kB name" (long-obj 100000 none) (long-obj 100000 (many 12 one (map))) 1)
+      (ck-jd "11 removals under a 100 kB name" (long-obj 100000 (many 11 one (map))) (long-obj 100000 none) 11)
+      (ck-jd "12 removals under a 100 kB name" (long-obj 100000 (many 12 one (map))) (long-obj 100000 none) 1)
+      (ck-jd "11 elements appended under a 100 kB name" (long-obj 100000 (copies one 1 nil)) (long-obj 100000 (copies one 12 nil)) 11)
+      (ck-jd "12 elements appended under a 100 kB name" (long-obj 100000 (copies one 1 nil)) (long-obj 100000 (copies one 13 nil)) 1)
+      (ck-jd "12 elements dropped under a 100 kB name" (long-obj 100000 (copies one 13 nil)) (long-obj 100000 (copies one 1 nil)) 1)
+      (ck-jd "one change under a 2 MB name" (long-obj 2000000 (pj "[1,2,3]")) (long-obj 2000000 (pj "[1,2,4]")) 1)
+      (ck-jd "identical values under a 100 kB name" (long-obj 100000 (copies one 5000 nil)) (long-obj 100000 (copies one 5000 nil)) 0))))
+
+;; Asserts json-merge-diff turns a into b with exactly this patch, and that merging it gives b.
+(def- ck-md ((label str) (a jp/JVal) (b jp/JVal) (expected jp/JVal) (tl Tally)) -> Tally
+  (match (jpt/json-merge-diff a b)
+    ((res/Err e) (ck (cat label " (Err " e ")") nil tl))
+    ((res/Ok p) (ck (cat label " (got " (sj p) ")")
+                    (and (jp/jval-identical? p expected) (match (jpt/json-merge-patch a p) ((res/Ok v) (jp/jval-identical? v b)) (_ nil))) tl))))
+
+;; v under k members "w", beside a "q" that never changes when both.
+(def- under ((k i64) (both bool) (v jp/JVal)) -> jp/JVal
+  (if (fx<= k 0) v (under (fx- k 1) both (jp/JObj (if both (map "q" (pj "{'n':null,'r':[1]}") "w" v) (map "w" v))))))
+
+;; json-merge-diff at every depth around the levels where it stops comparing whole members.
+(def- md-levels ((k i64) (tl Tally)) -> Tally
+  (if (fx< k 0) tl
+    (let ((at-k (cat " " (str k) " levels deep")))
+      (md-levels (fx- k 1)
+        (->> tl
+          (ck-md (cat "changed member" at-k) (under k t (pj "{'a':1,'b':{'c':{}},'d':{}}")) (under k t (pj "{'a':2,'b':{'c':{}},'d':{}}")) (under k nil (pj "{'a':2}")))
+          (ck-md (cat "scalar turned into {}" at-k) (under k t (pj "{'a':1}")) (under k t (pj "{'a':{}}")) (under k nil (pj "{'a':{}}")))
+          (ck-md (cat "array turned into {}" at-k) (under k t (pj "{'a':[]}")) (under k t (pj "{'a':{}}")) (under k nil (pj "{'a':{}}")))
+          (ck-md (cat "new member {}" at-k) (under k t (pj "{'a':1}")) (under k t (pj "{'a':1,'b':{}}")) (under k nil (pj "{'b':{}}")))
+          (ck-md (cat "emptied object" at-k) (under k t (pj "{'a':{'b':1}}")) (under k t (pj "{'a':{}}")) (under k nil (pj "{'a':{'b':null}}")))
+          (ck-md (cat "no change" at-k) (under k t (pj "{'a':{'b':null}}")) (under k t (pj "{'a':{'b':null}}")) (jp/JObj (map))))))))
+
+;; Merge diffs of deep members: exact patches, and nesting past 1,024 levels only matters where something changed.
+(def- t-merge-deep ((tl Tally)) -> Tally
+  (let ((deep (nest-obj 2000)))
+    (->> (md-levels 7 tl)
+      (ck-md "identical members nested past the cap" (jp/JObj (map "a" deep "b" (jp/JInt 1))) (jp/JObj (map "a" (nest-obj 2000) "b" (jp/JInt 2))) (pj "{'b':2}"))
+      (ck-md "identical members past the cap below a walked level" (under 9 nil (jp/JObj (map "a" deep "b" (jp/JInt 1)))) (under 9 nil (jp/JObj (map "a" (nest-obj 2000) "b" (jp/JInt 2)))) (under 9 nil (pj "{'b':2}")))
+      (ck-md "change at the last level" (under 1023 nil (pj "{'a':1}")) (under 1023 nil (pj "{'a':2}")) (under 1023 nil (pj "{'a':2}")))
+      (ck "change past the last level is an error"
+          (equal (jpt/json-merge-diff (under 1024 nil (pj "{'a':1}")) (under 1024 nil (pj "{'a':2}"))) (res/Err "jsonpatch: merge diff nesting exceeds 1024 levels"))))))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1473,7 +1696,11 @@
               (t-direct-text)
               (t-lcs-words)
               (t-escapes)
-              (t-op-names))))
+              (t-op-names)
+              (t-pointer-walk)
+              (t-compiled-filters)
+              (t-diff-loop)
+              (t-merge-deep))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

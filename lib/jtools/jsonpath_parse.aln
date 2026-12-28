@@ -232,7 +232,7 @@
         ((KFilter desc d acc) (values (PAfterSel (funcall (pctx-fold ctx) e) p desc d acc) rest))
         ((KOr d acc) (logic-step ctx 124 e p d acc rest))
         ((KAnd d acc) (logic-step ctx 38 e p d acc rest))
-        ((KNot) (values (PRetExpr (ast/ExNot e) p) rest))
+        ((KNot) (values (PRetExpr (match e ((ast/ExNot x) x) (_ (ast/ExNot e))) p) rest))
         ((KParen)
          (let* ((s (pctx-s ctx))
                 (q (bytes-skip-ws s p)))

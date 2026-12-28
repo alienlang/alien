@@ -448,23 +448,35 @@
   ;; Joins reference tokens into an RFC 6901 pointer string, or Err when it would pass 64 MiB.
   (def jptr-format ((toks (list str))) -> (res/Result str str)
     (if (fx> (text/loc-len toks 0 (text/max-text-bytes)) (text/max-text-bytes)) (res/Err "jsonpath: pointer exceeds 64 MiB") (res/Ok (text/ptr-join toks))))
-  ;; Resolves an RFC 6901 pointer against doc.
+  ;; Resolves an RFC 6901 pointer against doc. A malformed pointer never resolves, so only a failed walk checks it, and that error outranks the failed step.
   (def jptr-get ((doc JVal) (ptr str)) -> (res/Result JVal str)
-    (match (text/ptr-toks ptr) ((res/Err e) (res/Err (cat "jsonpath: pointer: " e)))
-      ((res/Ok ts) (match (ptr-walk doc ts) ((res/Err e) (res/Err (cat "jsonpath: pointer: " e))) ((res/Ok v) (res/Ok v))))))
+    (match (ptr-walk doc ptr) ((res/Ok v) (res/Ok v))
+      ((res/Err e) (res/Err (cat "jsonpath: pointer: " (match (text/ptr-valid? ptr) ((res/Err e2) e2) ((res/Ok _) e)))))))
   ;; Error texts of a failed pointer step.
   (def- no-member ((tok str)) -> str (cat "member " (text/qtok tok) " not found"))
   (def- no-container ((tok str)) -> str (cat "token " (text/qtok tok) " applied to a value that is not an object or array"))
-  ;; True when ptr is a valid pointer naming an existing location of doc.
-  (def jptr-has? ((doc JVal) (ptr str)) -> bool (match (jptr-get doc ptr) ((res/Ok _) t) ((res/Err _) nil)))
-  ;; Follows parsed reference tokens from v; errors name the failing token.
-  (def- ptr-walk ((v JVal) (toks (list str))) -> (res/Result JVal str)
-    (if (null toks) (res/Ok v)
-      (let ((tok (car toks)))
-        (match v
-          ((JObj m) (let (((c (? JVal)) (get m tok))) (if (not (null c)) (ptr-walk c (cdr toks)) (res/Err (no-member tok)))))
-          ((JArr xs) (let ((i (text/arr-index tok (len xs) nil))) (if (fx< i 0) (res/Err (text/index-msg tok i)) (ptr-walk (at xs i) (cdr toks)))))
-          (_ (res/Err (no-container tok)))))))
+  ;; True when ptr is a valid pointer naming an existing location of doc (builds no error text).
+  (def jptr-has? ((doc JVal) (ptr str)) -> bool (bind ((ok bool) (_v JVal) (_st i64)) (ptr-find doc ptr) ok))
+  ;; The value of doc at ptr; errors name the failing token (see jptr-get for malformed pointers).
+  (def- ptr-walk ((doc JVal) (ptr str)) -> (res/Result JVal str)
+    (bind ((ok bool) (v JVal) (st i64)) (ptr-find doc ptr) (if ok (res/Ok v) (res/Err (step-msg v ptr st)))))
+  ;; Walks ptr from the root of doc as ptr-scan does; a pointer that does not start with "/" names nothing.
+  (def- ptr-find ((doc JVal) (ptr str)) -> (values bool JVal i64)
+    (let ((n (len ptr))) (if (and (fx> n 0) (not (fx= (byte ptr 0) 47))) (values nil doc 0) (ptr-scan doc ptr 1 n (fx>= (bytes-find-byte ptr 0 126) 0)))))
+  ;; Follows the tokens of ptr from byte st (just past a "/") through v without splitting it: (values t value _), or (values nil container st) at the token that is malformed or names nothing in container. Without escapes (esc nil) members are looked up by slice, copying no token.
+  ;; @opt-hot
+  (def- ptr-scan ((v JVal) (ptr str) (st i64) (n i64) (esc bool)) -> (values bool JVal i64)
+    (if (fx> st n) (values t v st)
+      (let* ((k (bytes-find-byte ptr st 47)) (en (if (fx< k 0) n k))
+             ((c (? JVal)) (match v
+                             ((JObj m) (if esc (let ((tok (text/ptr-unescape (sub ptr st en)))) (if (null tok) nil (get m tok))) (get m (sub ptr st en))))
+                             ((JArr xs) (let ((i (text/arr-index-span ptr st en (len xs) nil))) (if (fx< i 0) nil (at xs i))))
+                             (_ nil))))
+        (if (null c) (values nil v st) (ptr-scan c ptr (fx+ en 1) n esc)))))
+  ;; Error text for the token of ptr at st, which names nothing in v.
+  (def- step-msg ((v JVal) (ptr str) (st i64)) -> str
+    (let* ((k (bytes-find-byte ptr st 47)) (raw (sub ptr st (if (fx< k 0) (len ptr) k))) (dec (text/ptr-unescape raw)) (tok (if (null dec) raw dec)))
+      (match v ((JObj _) (no-member tok)) ((JArr xs) (text/index-msg tok (text/arr-index tok (len xs) nil))) (_ (no-container tok)))))
   ;; ---- RFC 6902 JSON Patch ----
   ;; One RFC 6902 operation; path and from are JSON Pointer strings, checked again whenever the patch is applied.
   (data JPatchOp (PAdd (path str) (value JVal)) (PRemove (path str)) (PReplace (path str) (value JVal))
@@ -565,7 +577,7 @@
       ((PTest p v)
        (match (op-toks "path" p) ((res/Err e) (res/Err e))
          ((res/Ok ts)
-          (match (walk-op doc ts st) ((res/Err e) (res/Err e))
+          (match (walk-op doc p ts st) ((res/Err e) (res/Err e))
             ((res/Ok r)
              (let ((s1 (cdr r)))
                (bind ((verdict i64) (used i64)) (eq-walk (list (EqPair (car r) v)) nil 0 (pstate-steps s1))
@@ -573,17 +585,17 @@
                        (t (match (charge s1 used) ((res/Err e) (res/Err e)) ((res/Ok s2) (res/Ok (cons doc s2)))))))))))))
       ((PMove f p)
        (match (op-toks "from" f) ((res/Err e) (res/Err e))
-         ((res/Ok fts) (match (op-toks "path" p) ((res/Err e) (res/Err e)) ((res/Ok pts) (move-op doc fts pts st))))))
+         ((res/Ok fts) (match (op-toks "path" p) ((res/Err e) (res/Err e)) ((res/Ok pts) (move-op doc f fts pts st))))))
       ((PCopy f p)
        (match (op-toks "from" f) ((res/Err e) (res/Err e))
          ((res/Ok fts)
           (match (op-toks "path" p) ((res/Err e) (res/Err e))
             ((res/Ok pts)
-             (match (walk-op doc fts st) ((res/Err e) (res/Err (cat "from: " e))) ((res/Ok r) (insert-op doc pts 0 (car r) (cdr r)))))))))))
-  ;; Resolves toks for reading, charging one step per token.
-  (def- walk-op ((doc JVal) (toks (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
+             (match (walk-op doc f fts st) ((res/Err e) (res/Err (cat "from: " e))) ((res/Ok r) (insert-op doc pts 0 (car r) (cdr r)))))))))))
+  ;; Resolves ptr, already split into toks, for reading, charging one step per token.
+  (def- walk-op ((doc JVal) (ptr str) (toks (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (charge st (fx+ 1 (len toks))) ((res/Err e) (res/Err e))
-      ((res/Ok s1) (match (ptr-walk doc toks) ((res/Err e) (res/Err e)) ((res/Ok v) (res/Ok (cons v s1)))))))
+      ((res/Ok s1) (match (ptr-walk doc ptr) ((res/Err e) (res/Err e)) ((res/Ok v) (res/Ok (cons v s1)))))))
   ;; Inserts v at toks (mode 0 add, 2 replace) after checking node/depth budgets, or applies a pointer edit.
   (def- insert-op ((doc JVal) (toks (list str)) (mode i64) (v JVal) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (size-check v (len toks) t st) ((res/Err e) (res/Err e)) ((res/Ok s1) (edit-op doc toks mode v s1))))
@@ -616,13 +628,13 @@
   (def- prepend-count ((kids (list (pair JVal i64))) (rest (list (pair JVal i64))) (cnt i64)) -> (values (list (pair JVal i64)) i64)
     (if (null kids) (values rest cnt) (prepend-count (cdr kids) (cons (car kids) rest) (fx+ cnt 1))))
   ;; Counts logical nodes of pending (value . level) items: (values size depth visited), size -1 past room and depth -1 past droom.
+  ;; Members come in hash order, so a value past both caps always fails on its size; stopping at the first deep member made the error depend on the order.
   ;; Counts scalar children of arrays and objects inline in strictly O(n) per container (never calls length on rest).
   (def- count-val ((work (list (pair JVal i64))) (cache (list Sized)) (size i64) (depth i64) (visited i64) (room i64)
                    (droom i64)) -> (values i64 i64 i64)
     (cond
       ((fx> size room) (values -1 depth visited))
-      ((fx> depth droom) (values size -1 visited))
-      ((null work) (values size depth visited))
+      ((null work) (values size (if (fx> depth droom) -1 depth) visited))
       (t
        (let* ((v (car (car work))) (lv (cdr (car work))) (rest (cdr work))
               (hit (if (jval-container? v) (cache-find cache v) nil)) (vis (fx+ visited 1)))
@@ -651,9 +663,9 @@
                            (let ((sc (fx- n ck)))
                              (count-val w2 cache (fx+ (fx+ size 1) sc) (if (fx> depth d1) depth d1) (fx+ vis sc) room droom)))))))))
              (_ (count-val rest cache (fx+ size 1) depth vis room droom))))))))
-  ;; Moves the value at fts to pts (no-op when equal; Err when fts is a proper prefix of pts), checking nesting at pts.
-  (def- move-op ((doc JVal) (fts (list str)) (pts (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
-    (match (walk-op doc fts st)
+  ;; Moves the value at from, split into fts, to pts (no-op when equal; Err when fts is a proper prefix of pts), checking nesting at pts.
+  (def- move-op ((doc JVal) (from str) (fts (list str)) (pts (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
+    (match (walk-op doc from fts st)
       ((res/Err e) (res/Err (cat "from: " e)))
       ((res/Ok r)
        (cond ((text/toks-equal? fts pts) (res/Ok (cons doc (cdr r))))
@@ -844,12 +856,10 @@
     (make-jpathopts (lex/clamp-opt (jpathopts-max-query-bytes o) 16777216) (lex/clamp-opt (jpathopts-max-depth o) 1024)
                     (lex/clamp-opt (jpathopts-max-nodes o) 10000000) (lex/clamp-opt (jpathopts-max-steps o) 1000000000)))
   ;; RFC 9535 parser bridge
-  ;; Compiles a filter whose expression reads no query to SelWild or SelNone; other filters stay SelFilter.
+  ;; Compiles a filter whose expression reads no query to SelWild or SelNone; other filters stay SelFilter, holding the field predicates compiled here once instead of at every filtered node.
   (def- fold-filter ((e (ast/JpExpr JVal))) -> (ast/JpSel JVal)
-    (if (ast/const-expr? e)
-      (bind ((b (? JVal)) (st i64)) (run-task (ETLogic e (make-jpnode (JNull) nil 0)) (make-ctx (JNull) 1000000 1 1 nil 0) 0)
-        (cond ((fx< st 0) (ast/SelFilter e)) ((null b) (ast/SelNone)) (t (ast/SelWild))))
-      (ast/SelFilter e)))
+    (bind ((b (? JVal)) (st i64)) (if (ast/const-expr? e) (run-task (ETLogic e (make-jpnode (JNull) nil 0)) (make-ctx (JNull) 1000000 1 1 nil 0) 0) (values nil -1))
+      (cond ((fx< st 0) (ast/filter-sel e (exists-lit))) ((null b) (ast/SelNone)) (t (ast/SelWild)))))
   ;; Parses a whole RFC 9535 query using the shared jsonpath_parse module.
   (def- parse-root ((s str) (n i64) (md i64)) -> (lex/Pr (ast/JpQuery JVal)) (jparse/parse-root (jval-codec) fold-filter s n md))
   ;; RFC 9535 evaluator
@@ -1369,7 +1379,7 @@
               ((fx> step 0) (if (fx>= from to) 0 (fx/ (fx+ (fx- to from) (fx- step 1)) step)))
               (t (if (fx<= from to) 0 (fx/ (fx- (fx- from to) (fx+ step 1)) (fx- 0 step)))))))
          (_ 0)))
-      ((ast/SelFilter _) 0)
+      ((ast/SelFilter _ _) 0)
       ((ast/SelNone) 0)))
   ;; Applies a child segment's selectors to each input node. Runs one non-filter selector once its dispatch step is paid (pure, non-recursive).
   (def- apply-nonfilter-sel ((sel (ast/JpSel JVal)) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64)
@@ -1605,19 +1615,18 @@
           (t (values (ETSegs rest (reverse a1) c1) ks st1))))
   ;; Stands for "no literal" in an existence predicate: a query literal is never an array.
   (def- exists-lit () -> JVal (JArr (vec)))
-  ;; Flattens filter e and the caps of cx into one FiltCtx, or nil when e has to run on the trampoline.
-  (def- mk-filtctx ((e (ast/JpExpr JVal)) (cx Ctx)) -> (? FiltCtx)
-    (let ((ff (ast/compile-fast-filter e (exists-lit))))
-      (if (and (null ff) (fx= (ctx-levels cx) 0)) nil
-        (make-filtctx (if (null ff) nil (ast/fastfilt-stop-on ff)) (if (null ff) nil (ast/fastfilt-ps ff))
-                      (ctx-max-steps cx) (ctx-max-nodes cx) (ctx-max-depth cx) (ctx-paths cx) e cx))))
+  ;; Flattens filter e, precompiled as ff when it can be, and the caps of cx into one FiltCtx, or nil when e has to run on the trampoline.
+  (def- mk-filtctx ((e (ast/JpExpr JVal)) (ff (? (ast/FastFilt JVal))) (cx Ctx)) -> (? FiltCtx)
+    (if (and (null ff) (fx= (ctx-levels cx) 0)) nil
+      (make-filtctx (if (null ff) nil (ast/fastfilt-stop-on ff)) (if (null ff) nil (ast/fastfilt-ps ff))
+                    (ctx-max-steps cx) (ctx-max-nodes cx) (ctx-max-depth cx) (ctx-paths cx) e cx)))
   ;; Starts the general evaluation of selectors sels on nodes (and on their descendants when desc), continuing with segments rest.
   (def- run-sels ((desc bool) (sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (rest (list (ast/JpSeg JVal))) (ks (list EvalK)) (steps i64)) -> (values EvalTask (list EvalK) i64)
     (values (if desc (ETDesc sels nodes nil nil 0) (ETChild sels nodes nil 0)) (cons (EKSegs rest) ks) steps))
-  ;; Advances ETSegs by one segment, using fast filter-free loops when applicable.
+  ;; Advances ETSegs by one segment, using fast filter-free loops when applicable. An empty nodelist ends the query: the segments left select nothing and charge no steps, so walking them would be unmetered work.
   (def- jp-step-segs ((segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64) (ks (list EvalK))
                       (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
-    (if (null segs)
+    (if (or (null segs) (null nodes))
       (values (ETRetNodes nodes cnt) ks steps)
       (let* ((seg (car segs))
              (rest (cdr segs))
@@ -1641,17 +1650,12 @@
                     (cond ((fx< c1 0) (et-err c1 st1))
                           ((and (null rest) (null ks)) (values (ETDone nil a1 c1) nil st1))
                           (t (values (ETSegs rest (rev-sel-nodes a1 nil) c1) ks st1))))))
-               ((ast/SelFilter e)
-                 (cond
-                   ((or desc (and (pairp nodes) (not (match (jpnode-val (car nodes)) ((JArr _) t) (_ nil)))))
-                    (run-sels desc sels nodes rest ks steps))
-                   ((null nodes) (finish-seg nil 0 steps rest ks))
-                   (t
-                    (let ((fc (mk-filtctx e cx)))
-                      (if (null fc) (run-sels nil sels nodes rest ks steps)
-                        (bind ((acc (list JpNode)) (c2 i64) (s2 i64) (rem (list JpNode)))
-                              (child-seg-fast-filt fc nodes nil 0 steps)
-                          (if (pairp rem) (values (ETChild sels rem acc c2) (cons (EKSegs rest) ks) s2) (finish-seg acc c2 s2 rest ks))))))))
+               ((ast/SelFilter e ff)
+                (let ((fc (if (and (not desc) (match (jpnode-val (car nodes)) ((JArr _) t) (_ nil))) (mk-filtctx e ff cx) nil)))
+                  (if (null fc) (run-sels desc sels nodes rest ks steps)
+                    (bind ((acc (list JpNode)) (c2 i64) (s2 i64) (rem (list JpNode)))
+                          (child-seg-fast-filt fc nodes nil 0 steps)
+                      (if (pairp rem) (values (ETChild sels rem acc c2) (cons (EKSegs rest) ks) s2) (finish-seg acc c2 s2 rest ks))))))
                ((ast/SelNone) (run-sels desc sels nodes rest ks steps))
                (sel
                 (if (and desc (match sel ((ast/SelWild) nil) (_ t))) (run-sels t sels nodes rest ks steps)
@@ -1731,8 +1735,8 @@
       ((fx>= steps (ctx-max-steps cx)) (values acc -1 steps))
       (t (bind ((a2 (list JpNode)) (c2 i64) (s2 i64))
                (match (car sels)
-                 ((ast/SelFilter e)
-                  (let ((fc (mk-filtctx e cx))) (if (null fc) (values acc -4 steps) (apply-filter fc v path depth acc cnt (fx+ steps 1)))))
+                 ((ast/SelFilter e ff)
+                  (let ((fc (mk-filtctx e ff cx))) (if (null fc) (values acc -4 steps) (apply-filter fc v path depth acc cnt (fx+ steps 1)))))
                  (_ (apply-nonfilter-sel (car sels) v path depth acc cnt (fx+ steps 1) cx)))
            (if (fx< c2 0) (values a2 c2 s2) (apply-sels (cdr sels) v path depth a2 c2 s2 cx))))))
   ;; Applies every selector to each node of nodes, as apply-sels.
@@ -1752,7 +1756,7 @@
           (t
            (let* ((names (match v ((JObj m) (map-keys m)) (_ nil))) (s3 (fx+ (fx+ s2 1) (text/text-cost (text/key-bytes names 0)))))
              (match (car sels)
-               ((ast/SelFilter e)
+               ((ast/SelFilter e _)
                 (if (fx> s3 (ctx-max-steps cx)) (et-err -1 s3)
                   (values (ETFilt e v path depth names 0 (kid-count v) acc cnt) (cons (EKSels (cdr sels) v path depth) ks) s3)))
                (_ (et-err c2 s2)))))))))

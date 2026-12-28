@@ -2,7 +2,7 @@
 
 (module jtools.jsonpath_text
   (export text-cost key-bytes max-text-bytes str-size emit-str
-          str-cmp ptr-toks ptr-valid? escape-tok ptr-join qtok
+          str-cmp ptr-toks ptr-unescape ptr-valid? escape-tok ptr-join qtok
           arr-index arr-index-span index-msg toks-equal? toks-prefix? esc-len
           loc-len loc-ptr max-path-bytes steps-bytes path-join-n
           emit-fail plain-keys? emit-jstr stringify-err sort-kv-pairs jpath-code-msg escape-checked
@@ -195,14 +195,18 @@
 
   ;; Decodes an array token in s[st..en) against length n without allocating a substring.
   (def- arr-index-span ((s str) (st i64) (en i64) (n i64) (end bool)) -> i64
-    (let ((k (fx- en st)))
+    (let ((k (fx- en st)) (b0 (if (fx< st en) (byte s st) 0)))
       (cond
-        ((and (fx= k 1) (fx= (byte s st) 45)) (if end n -3))
-        ((or (fx= k 0) (not (lex/all-digits? s st en)) (and (fx> k 1) (fx= (byte s st) 48))) -1)
-        ((fx> k 18) -2)
-        (t
-         (let ((i (lex/digits-val s st en 0)))
-           (if (if end (fx> i n) (fx>= i n)) -2 i))))))
+        ((and (fx> b0 48) (fx<= k 18)) (let ((i (index-digits s st en 0))) (if (if end (fx> i n) (fx>= i n)) -2 i)))
+        ((fx= k 1) (cond ((fx= b0 45) (if end n -3)) ((not (fx= b0 48)) -1) ((or end (fx> n 0)) 0) (t -2)))
+        ((and (fx> b0 48) (lex/all-digits? s st en)) -2)
+        (t -1))))
+
+  ;; Decimal value of s[i, en) added to acc, or -1 at a byte that is not a digit (at most 18 digits, so no overflow).
+  (def- index-digits ((s str) (i i64) (en i64) (acc i64)) -> i64
+    (if (fx>= i en) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1 (index-digits s (fx+ i 1) en (fx+ (fx* acc 10) d))))))
 
   ;; Decodes an array token against length n: the index, n for "-" when end is allowed (add), or -1 (not an index: leading zeros, signs or other bytes), -2 (out of range) or -3 ("-" names no existing element).
   (def- arr-index ((tok str) (n i64) (end bool)) -> i64

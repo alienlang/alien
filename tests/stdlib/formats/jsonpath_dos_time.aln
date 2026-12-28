@@ -2,7 +2,10 @@
 ;;;
 ;;; Descendant-wildcard bombs over a 21,845-node array tree and constant-filter bombs must end in a clean max-nodes Err
 ;;; in under 10 ms, a 30-op copy bomb must be rejected in under 2 ms, and filter, union-selector, equality and JBig
-;;; bombs must stop at max-steps in under 1 s (best of 3 after a warm-up run). Run with `--strict-types --caps io`.
+;;; bombs must stop at max-steps in under 1 s (best of 3 after a warm-up run). Queries whose length used to multiply the
+;;; work without being charged must finish in under 1 s too: a filter of 10,000 terms over 20,000 small arrays was
+;;; compiled again at each of them (about 5 s), and 30,000 segments after an empty nodelist were walked for each of
+;;; 20,000 elements (about 14 s). Run with `--strict-types --caps io`.
 
 (import jtools.jsonpath :as jp)
 (import result :as res)
@@ -71,10 +74,17 @@
      (compiled-rejects-100? q doc needle (fx- k 1)))
     (t nil)))
 
-;; Runs bomb kind (0 query, 1 copy patch) once, returning whether it was rejected as expected.
+;; True when q over doc selects nothing.
+(def- selects-none? ((q str) (doc jp/JVal)) -> bool
+  (match (jp/jpath-query q doc)
+    ((res/Ok vs) (null vs))
+    ((res/Err _) nil)))
+
+;; Runs bomb kind (0 query, 1 copy patch, 2 step-capped compiled query, 3 query selecting nothing) once, returning whether it was rejected as expected.
 (def- run-once ((kind i64) (q str) (doc jp/JVal) (needle str)) -> bool
   (cond
     ((fx= kind 1) (copy-rejected?))
+    ((fx= kind 3) (selects-none? q doc))
     ((fx= kind 2)
      (match (jp/jpath-opts 65536 3 100000 4)
        ((res/Err _) nil)
@@ -111,6 +121,7 @@
          (bigs (jp/jval-array (copies (jp/JBig (cat "1" (rep "7" 3999))) 2000 nil)))
          (pfx4m (wide-pfx-obj 0 (map) (rep "a" 4194304)))
          (pfxdoc (jp/jval-array (copies pfx4m 4 nil)))
+         (ones (jp/jval-array (copies (jp/JArr (vec (jp/JInt 1))) 20000 nil)))
          (r (->> (cons "" "")
               (check "desc3" 0 "$..*..*..*" doc "max-nodes" 10000)
               (check "desc5" 0 "$..*..*..*..*..*" doc "max-nodes" 10000)
@@ -121,5 +132,7 @@
               (check "unions" 0 (cat "$[*][" (rep "1," 30000) "1]") (jp/jval-array (copies (jp/JInt 1) 20000 nil)) "max-steps" 1000000)
               (check "equality" 0 "$[?@ == $[0]]" eqdoc "max-steps" 1000000)
               (check "jbig" 0 "$[?@ == $[0]]" bigs "max-steps" 1000000)
-              (check "hintkey4m" 2 "$..x" pfxdoc "max-steps" 50000))))
+              (check "hintkey4m" 2 "$..x" pfxdoc "max-steps" 50000)
+              (check "filterterms" 3 (cat "$..[?@.a" (rep "&&@.a" 10000) "]") ones "" 1000000)
+              (check "deadsegments" 3 (cat "$[?@..a" (rep ".b" 30000) "]") ones "" 1000000))))
     (if (equal (cdr r) "") (cat "JPATH_DOS_OK best_us:" (car r)) (cdr r))))
