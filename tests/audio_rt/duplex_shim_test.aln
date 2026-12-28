@@ -363,7 +363,7 @@
 
 ;; Link the RT interposer from its C source and leaves, or report why it can't be built.
 (def- build-interposer ((clang str) (root str) (tmp str) (so str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list clang "-std=c11" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-shared" "-fPIC"
+  (let ((r (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC"
                               (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
                               (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                               (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")

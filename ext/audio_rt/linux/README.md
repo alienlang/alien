@@ -19,8 +19,7 @@ harness for development and CI, not as a stream host.
 The interposer uses `../native/adsp_interpose_s.aln` for the bootstrap arena, init gate, callback depth,
 bounds checks and violation text. It uses `adsp_rt_interpose_leaf_s.aln` for allocator precedence,
 fortified abort or forward decisions, and fallback routes. The C wrappers look up symbols and check
-their presence. The linked build (`ADSP_INTERPOSE_USE_S=1`) needs both generated headers and objects.
-See the command at the top of `adsp_rt_interpose.c`. The standalone build uses the inline copies
-below that file's `_FORTIFY_SOURCE` undef.
+their presence. Every build needs both generated headers and objects.
+See the command at the top of `adsp_rt_interpose.c`.
 
 Linux numbers from this harness are development indicators only and are never published as headlines.

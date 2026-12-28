@@ -1,8 +1,7 @@
 ;;; tests/audio_rt/linux/ip_leaf_driver.aln -- unit oracle over all 13 `adsp_s_ip_*` leaves of the interposer. The
-;;; test links this one program with the Typed Alien-S object, with the C copies that a standalone
-;;; adsp_rt_interpose.c compiles, and with a mutated copy of those. Every check has its own exit code. Code 25 is
-;;; `adsp_s_ip_fmt_violation` at a capacity of 64, which the mutated copy has to fail. The arguments are the
-;;; host's O_CREAT, O_RDWR, O_DIRECTORY and O_TMPFILE, as the test reads them from <fcntl.h>.
+;;; test links this one program with the Typed Alien-S object, then with one faulty copy of it per leaf. Every check has
+;;; its own exit code, so a fault has to fail the check on its own leaf. The arguments are the host's O_CREAT, O_RDWR,
+;;; O_DIRECTORY and O_TMPFILE, as the test reads them from <fcntl.h>.
 
 (import bridges.leaf_abi :as abi)
 
@@ -54,13 +53,14 @@
     ((and (= (mul-ovf 4 16) 0) (= (mul-ovf -1 2) 1)) 7)
     ((and (= (mul-ovf 4294967296 4294967296) 1) (= (mul-ovf 4294967296 4294967295) 0)) 20)
     ((and (= (mul-ovf -1 1) 0) (= (mul-ovf 0 -1) 0)) 21)
-    ((and (= (chk-bounds 4 8 32) 1) (= (chk-bounds 5 8 32) 0) (= (chk-bounds -1 2 100) 0)) 8)))
+    ((and (= (chk-bounds 4 8 32) 1) (= (chk-bounds 5 8 32) 0) (= (chk-bounds -1 2 100) 0)
+          (= (chk-bounds 4294967296 4294967296 100) 0)) 8)))
 
 ;; The three-state init gate, the saturating callback depth, and the trap decision.
 (def- check-state ((st int)) -> i64 !ffi
   (first-failure
     ((and (= (init-ready st 8) 0) (= (init-try st 8) 0)) 9)
-    ((and (= (init-try st 8) 1) (= (init-finish st 8) 0)) 10)
+    ((and (= (init-try st 8) 1) (= (init-ready st 8) 0) (= (init-finish st 8) 0)) 10)
     ((and (= (init-ready st 8) 1) (= (init-try st 8) 2)) 11)
     ((and (= (depth-step 0 1) 1) (= (depth-step 0 -1) 0) (= (depth-step 2 0) 1)) 12)
     ((and (= (depth-step 2147483647 1) 2147483647) (= (depth-step 2147483646 1) 2147483647)) 22)

@@ -5,12 +5,12 @@
  * and fallback routes. C handles symbol lookup and presence checks, intercepted signatures and varargs,
  * initial-exec TLS, raw syscall fallbacks and arena pointer translation.
  *
- * Build (with the Typed Alien-S leaves):
+ * Build (both Typed Alien-S objects are required):
  *   build/alien --alien-s --hidden -O2 --verify-ir --file ext/audio_rt/native/adsp_interpose_s.aln \
  *     --out-obj adsp_interpose_s.o --emit-header adsp_interpose_s.h
  *   build/alien --alien-s --hidden -O2 --verify-ir --file ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln \
  *     --out-obj adsp_rt_interpose_leaf_s.o --emit-header adsp_rt_interpose_leaf_s.h
- *   clang -O2 -D_FORTIFY_SOURCE=2 -DADSP_INTERPOSE_USE_S=1 -shared -fPIC -Wall -Wextra -Werror -I. \
+ *   clang -O2 -D_FORTIFY_SOURCE=2 -shared -fPIC -Wall -Wextra -Werror -I. \
  *     ext/audio_rt/linux/adsp_rt_interpose.c adsp_interpose_s.o adsp_rt_interpose_leaf_s.o -ldl -pthread -o libadsp_rt_interpose.so
  */
 #define _GNU_SOURCE
@@ -54,9 +54,8 @@ struct adsp_ip_cursor_t { uint64_t used; };
 struct adsp_ip_gate_t { uint64_t state; };
 struct adsp_ip_report_t { uint8_t prefix[20], name[14], suffix[30]; };
 
-/* USE_S selects the linked leaves even with STANDALONE set. The public header can be force-included
- * because it holds no copies and no libc headers: those stay here, after the fortify undef. */
-#if defined(ADSP_INTERPOSE_USE_S) && (ADSP_INTERPOSE_USE_S)
+/* Generated beside the two leaf objects. The public header can be force-included because it holds no
+ * libc headers: those stay here, after the fortify undef. */
 #include <adsp_interpose_s.h>
 #include <adsp_rt_interpose_leaf_s.h>
 /* Pin every layout constant the generated arena header carries. The dispatch header carries none, and the
@@ -69,57 +68,6 @@ _Static_assert(IP_SIZE(adsp_ip_cursor_t) && IP_OFF(adsp_ip_cursor_t, used), "ads
 _Static_assert(IP_SIZE(adsp_ip_gate_t) && IP_OFF(adsp_ip_gate_t, state), "adsp_ip_gate_t layout mismatch");
 _Static_assert(IP_SIZE(adsp_ip_report_t) && IP_OFF(adsp_ip_report_t, prefix) && IP_OFF(adsp_ip_report_t, name) &&
                IP_OFF(adsp_ip_report_t, suffix), "adsp_ip_report_t layout mismatch");
-#else
-/* The unit oracle compiles these standalone copies in this translation unit. */
-static inline int64_t adsp_s_ip_boot_in_range(int64_t p, int64_t lo, int64_t cap) { return (cap > 0 && (uint64_t)p >= (uint64_t)lo && (uint64_t)p - (uint64_t)lo < (uint64_t)cap) ? 1 : 0; }
-static inline int64_t adsp_s_ip_boot_alloc(uint8_t *a, int64_t cap, uint8_t *os, int64_t ol, int64_t sz, int64_t z) {
-  if (cap < 32 || ol < 8 || (uint64_t)sz > (uint64_t)(cap - 32)) return -1;
-  uint64_t req = sz ? (uint64_t)sz : 16u, tot = 16u + ((req + 15u) & ~15ull), cur = __atomic_load_n((uint64_t *)os, __ATOMIC_ACQUIRE);
-  while (tot <= (uint64_t)cap && cur <= (uint64_t)cap - tot) {
-    if (__atomic_compare_exchange_n((uint64_t *)os, &cur, cur + tot, 1, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
-      memcpy(a + cur, &sz, 8); if (z) memset(a + cur + 16, 0, (size_t)req); return (int64_t)(cur + 16);
-    }
-  }
-  return -1;
-}
-static inline int64_t adsp_s_ip_boot_size(const uint8_t *a, int64_t cap, int64_t p, int64_t lo) {
-  if (cap < 16 || (uint64_t)p < (uint64_t)lo) return 0;
-  uint64_t r = (uint64_t)p - (uint64_t)lo; int64_t sz = 0;
-  if (r < 16 || r >= (uint64_t)cap) return 0;
-  memcpy(&sz, a + r - 16, 8); return sz;
-}
-static inline int64_t adsp_s_ip_copy_u8(uint8_t *d, const uint8_t *s, int64_t n) { if (!d || !s || n <= 0) return 0; memcpy(d, s, (size_t)n); return n; }
-static inline int64_t adsp_s_ip_mul_ovf(int64_t a, int64_t b) { return (a != 0 && (uint64_t)b > UINT64_MAX / (uint64_t)a) ? 1 : 0; }
-static inline int64_t adsp_s_ip_chk_bounds(int64_t c, int64_t e, int64_t b) { return (!adsp_s_ip_mul_ovf(c, e) && (uint64_t)c * (uint64_t)e <= (uint64_t)b) ? 1 : 0; }
-static inline int64_t adsp_s_ip_init_try(uint8_t *st, int64_t l) {
-  if (l < 8) return 1;
-  uint64_t cur = __atomic_load_n((uint64_t *)st, __ATOMIC_ACQUIRE), exp = 0;
-  if (cur == 2) return 2;
-  return (cur == 0 && __atomic_compare_exchange_n((uint64_t *)st, &exp, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) ? 0 : 1;
-}
-static inline int64_t adsp_s_ip_init_finish(uint8_t *st, int64_t l) { if (l < 8) return -1; __atomic_store_n((uint64_t *)st, 2, __ATOMIC_RELEASE); return 0; }
-static inline int64_t adsp_s_ip_init_is_ready(const uint8_t *st, int64_t l) { return (l >= 8 && __atomic_load_n((const uint64_t *)st, __ATOMIC_ACQUIRE) == 2) ? 1 : 0; }
-static inline int64_t adsp_s_ip_depth_step(int64_t d, int64_t dl) { return dl > 0 ? (d < 2147483647 ? d + 1 : 2147483647) : (dl < 0 ? (d > 0 ? d - 1 : 0) : (d > 0 ? 1 : 0)); }
-static inline int64_t adsp_s_ip_should_trap(int64_t d, int64_t r) { return (d > 0 && r == 0) ? 1 : 0; }
-static inline int64_t adsp_s_ip_open_needs_mode(int64_t f, int64_t oc, int64_t ot) { return ((f & oc) != 0 || (ot != 0 && (f & ot) == ot)) ? 1 : 0; }
-static inline int64_t adsp_s_ip_fmt_violation(uint8_t *o, int64_t cap, const uint8_t *fn) {
-  if (cap < 64) return 0;
-  static const char p[] = "[ADSP_RT_VIOLATION] ", s[] = " called inside audio callback\n";
-  memcpy(o, p, 20); int64_t pos = 20, lim = cap - 30;
-  if (fn) for (int64_t i = 0; pos < lim && fn[i]; i++) o[pos++] = fn[i];
-  memcpy(o + pos, s, 30); return pos + 30;
-}
-static inline int64_t adsp_rt_ip_alloc_route(int64_t r, int64_t h) { return (r || !h) ? IP_BOOT : IP_REAL; }
-static inline int64_t adsp_rt_ip_calloc_route(int64_t r, int64_t h, int64_t ov) { return (!r && h) ? IP_REAL : (ov ? IP_NONE : IP_BOOT); }
-static inline int64_t adsp_rt_ip_realloc_route(int64_t b, int64_t r, int64_t h, int64_t p) { return b ? IP_BOOT_PTR : ((!r && h) ? IP_REAL : (p ? IP_NONE : IP_BOOT)); }
-static inline int64_t adsp_rt_ip_reallocarray_route(int64_t ov, int64_t b, int64_t r, int64_t p, int64_t a, int64_t re) { return ov ? IP_ENOMEM : (b ? IP_BOOT_PTR : (r ? (p ? IP_NONE : IP_BOOT) : (a ? IP_REAL : (re ? IP_ALT : IP_NONE)))); }
-static inline int64_t adsp_rt_ip_free_early(int64_t p, int64_t b) { return (!p || b) ? 1 : 0; }
-static inline int64_t adsp_rt_ip_copy_len(int64_t n, int64_t o) { return (uint64_t)n < (uint64_t)o ? n : o; }
-static inline int64_t adsp_rt_ip_chk_route(int64_t c, int64_t ok) { return c ? IP_REAL : (ok ? IP_FALLBACK : IP_ABORT); }
-static inline int64_t adsp_rt_ip_chain_route(int64_t a, int64_t b) { return a ? IP_REAL : (b ? IP_ALT : IP_NONE); }
-static inline int64_t adsp_rt_ip_mremap_fixed(int64_t f, int64_t m) { return (f & m) ? 1 : 0; }
-static inline int64_t adsp_rt_ip_clock_nanosleep_result(int64_t rc, int64_t e, int64_t en) { return !rc ? 0 : (e ? e : en); }
-#endif
 
 #define BOOT_ARENA_BYTES 65536
 _Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(uint64_t) == 8,

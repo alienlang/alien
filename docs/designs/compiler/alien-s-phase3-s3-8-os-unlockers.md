@@ -1147,12 +1147,11 @@ Each shim header holds C copies of the Alien-S leaves its C file calls on `_WIN3
 S3-8a covers everything else these files need, so POSIX builds can switch first. The C must stay until Windows objects
 exist.
 
-**Stays C, 2 files and `465` lines:**
+**Stays C, 2 files and `360` lines:**
 
-- `linux/adsp_rt_interpose.c` (442) and `linux/adsp_rt_interpose.h` (23). The interposer must define variadic
-  functions such as `open` and `printf`, and it uses initial-exec thread-local storage in a shared library. The
-  C file also holds the inline leaf copies for builds that do not link the Typed Alien-S object, below its
-  `_FORTIFY_SOURCE` undef, so those copies go when that mode does.
+- `linux/adsp_rt_interpose.c` (337) and `linux/adsp_rt_interpose.h` (23). The interposer must define variadic
+  functions such as `open` and `printf`, and it uses initial-exec thread-local storage in a shared library.
+  Its leaves have no C copies: every build links both Typed Alien-S objects.
 
 **S3-8e deletes none of these files,** because none of them converts `i16` samples.
 
