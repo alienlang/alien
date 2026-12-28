@@ -1228,7 +1228,7 @@
       "tests/stdlib/media/vision_hostile_mods/crafted_hostile.aln"
     ))
 
-  (def- xrt-fmt-check-test-files-13 () -> (list str)
+  (def- xrt-fmt-check-test-files-17 () -> (list str)
     (list
       "tests/stdlib/media/image_mods/core_limits.aln"
       "tests/stdlib/media/image_mods/crop_resize.aln"
@@ -1362,7 +1362,7 @@
       "tests/media/runner/suites_mods/native_modes_suite.aln"
     ))
 
-  (def- xrt-fmt-check-test-files-14 () -> (list str)
+  (def- xrt-fmt-check-test-files-18 () -> (list str)
     (list
       "tests/game/bench_g4_test_mods/builds.aln"
       "tests/game/bench_g4_test_mods/cli.aln"
@@ -1501,7 +1501,7 @@
       "tests/game/v10_wasm_simd/runtime_mods/shim.aln"
     ))
 
-  (def- xrt-fmt-check-test-files-15 () -> (list str)
+  (def- xrt-fmt-check-test-files-19 () -> (list str)
     (list
       "tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_cases.aln"
       "tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_helpers.aln"
@@ -1635,7 +1635,7 @@
       "tests/game/native_host/leaf_driver_mods/support.aln"
     ))
 
-  (def- xrt-fmt-check-test-files-16 () -> (list str)
+  (def- xrt-fmt-check-test-files-20 () -> (list str)
     (list
       "tests/game/bench_g4/stdio_mods/limits_fsize_accept.aln"
       "tests/game/bench_g4/stdio_mods/limits_fsize_parse.aln"
@@ -2230,7 +2230,28 @@
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
-    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (append (xrt-fmt-check-test-files-12) (append (xrt-fmt-check-test-files-12b) (xrt-fmt-check-test-files-13))) (append (append (append (xrt-fmt-check-test-files-13) (xrt-fmt-check-test-files-14)) (append (append (xrt-fmt-check-test-files-14) (xrt-fmt-check-test-files-15)) (append (append (xrt-fmt-check-test-files-15) (xrt-fmt-check-test-files-16)) (xrt-fmt-check-test-files-16)))) (xrt-fmt-check-test-files-native-aux)))))))))))))))
+    (append (xrt-fmt-check-test-files-01)
+    (append (xrt-fmt-check-test-files-02)
+    (append (xrt-fmt-check-test-files-03)
+    (append (xrt-fmt-check-test-files-04)
+    (append (xrt-fmt-check-test-files-05)
+    (append (xrt-fmt-check-test-files-06)
+    (append (xrt-fmt-check-test-files-07)
+    (append (xrt-fmt-check-test-files-08)
+    (append (xrt-fmt-check-test-files-09)
+    (append (xrt-fmt-check-test-files-10)
+    (append (xrt-fmt-check-test-files-11)
+    (append (xrt-fmt-check-test-files-12)
+    (append (xrt-fmt-check-test-files-13)
+    (append (xrt-fmt-check-test-files-14)
+    (append (xrt-fmt-check-test-files-15)
+    (append (xrt-fmt-check-test-files-16)
+    (append (xrt-fmt-check-test-files-17)
+    (append (xrt-fmt-check-test-files-18)
+    (append (xrt-fmt-check-test-files-19)
+    (append (xrt-fmt-check-test-files-20)
+    (append (xrt-fmt-check-test-files-12b)
+    (xrt-fmt-check-test-files-native-aux)))))))))))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec
