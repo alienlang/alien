@@ -1277,9 +1277,6 @@ jobs:
               echo "::group::make test-ml-train"
               if ! make test-ml-train; then FAILED+=("test-ml-train"); fi
               echo "::endgroup::"
-              echo "::group::make test-ml-serve"
-              if ! make test-ml-serve; then FAILED+=("test-ml-serve"); fi
-              echo "::endgroup::"
               echo "::group::make test-ml-diffusion-synth"
               if ! make test-ml-diffusion-synth; then FAILED+=("test-ml-diffusion-synth"); fi
               echo "::endgroup::"
@@ -1311,9 +1308,6 @@ jobs:
               echo "::group::make test-tv-x86"
               if ! make test-tv-x86; then FAILED+=("test-tv-x86"); fi
               echo "::endgroup::"
-              echo "::group::make test-mvc"
-              if ! make test-mvc MVC_TEST_JOBS=4; then FAILED+=("test-mvc"); fi
-              echo "::endgroup::"
               ;;
             13)
               echo "::group::make test-alienfs"
@@ -1339,6 +1333,9 @@ jobs:
               echo "::endgroup::"
               echo "::group::make test-os-whole-access"
               if ! make test-os-whole-access; then FAILED+=("test-os-whole-access"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-serve"
+              if ! make test-ml-serve; then FAILED+=("test-ml-serve"); fi
               echo "::endgroup::"
               ;;
             14)
@@ -1387,6 +1384,9 @@ jobs:
             19)
               echo "::group::make test-lib (shard 5/6)"
               if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-5"); fi
+              echo "::endgroup::"
+              echo "::group::make test-mvc"
+              if ! make test-mvc MVC_TEST_JOBS=4; then FAILED+=("test-mvc"); fi
               echo "::endgroup::"
               ;;
             20)
