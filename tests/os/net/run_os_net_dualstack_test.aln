@@ -627,6 +627,21 @@
            (res/ok-p (url/os-net-url-parse (cat "https://a.co" p "/.a?q=1234567890123456/../?#f")))
            (dot-lanes-refused-p (fx+ n 1))))))
 
+;; Flip bit b of 16-byte address a, counting from the most significant bit.
+(def- v6-flip-bit ((a str) (b i64)) -> str
+  (let ((k (fxshr b 3)))
+    (cat (sub a 0 k) (bytes-byte (fxxor (byte a k) (fxshr 128 (fxand b 7)))) (sub a (fx+ k 1) 16))))
+
+;; Check every prefix length against every single-bit difference: only prefix bits may break on-link
+;; membership, and only host bits may break the all-zero subnet-router anycast form.
+(def- v6-prefix-bits-p ((own str) (zero str) (plen i64) (b i64)) -> bool
+  (cond
+    ((fx> plen 128) t)
+    ((fx= b 128) (v6-prefix-bits-p own zero (fx+ plen 1) 0))
+    (t (and (equal (rt/os-net-ipv6-on-link-p (v6-flip-bit own b) own plen) (fx>= b plen))
+            (equal (rt/os-net-ipv6-subnet-anycast-p (v6-flip-bit zero b) plen) (and (fx< plen 128) (fx< b plen)))
+            (v6-prefix-bits-p own zero plen (fx+ b 1))))))
+
 ;; Verify zero-run selection in IPv6 text, dot segments across word lanes, and fused UDP, TCP and multicast-match edges.
 (def- test-d8-text-and-frame-fast-paths () -> (list (pair str bool))
   (let* ((own6 (mk-v6 8193 3512 0 0 0 0 0 1))
@@ -650,6 +665,12 @@
           (and (v6-text-all-p (list "::" "::1" "1::" "2001:db8::1" "1::2:0:0:3:4" "1:0:0:2::3" "1:2:3:4:5:6:7:8" "::ffff:1.2.3.4") t)
                (v6-text-all-p (list "1:0:0:2::3:4" "1:0:0:2:3::4" "1:2:3::5:6:7:8" "0:0:0:0:1::" "1:2:3:4:5:6:7::" "01::" "::00" "::A" ":::"
                                     "1::2::3" ":1:2:3:4:5:6:7" "1:2:3:4:5:6:7:" "::ffff:102:304" "::12345" "1:2" "::1%25") nil)))
+      (ck "D8: on-link and subnet-router anycast match a bit-by-bit reference at all 128 prefix lengths"
+          (and (v6-prefix-bits-p own6 (rep-byte 0 0 16 (strbuf-new 16)) 1 0)
+               (rt/os-net-ipv6-on-link-p own6 own6 128)
+               (not (rt/os-net-ipv6-on-link-p own6 own6 0)) (not (rt/os-net-ipv6-on-link-p own6 own6 129))
+               (not (rt/os-net-ipv6-on-link-p (sub own6 0 15) own6 64))
+               (not (rt/os-net-ipv6-subnet-anycast-p (sub own6 0 15) 64))))
       (ck "D8: dot segments are refused at every 8-byte lane" (dot-lanes-refused-p 1))
       (ck "D8: fused UDP frame sends a zero checksum as 0xffff and still verifies"
           (and (equal (sub frm 60 62) (cat (bytes-byte 255) (bytes-byte 255)))

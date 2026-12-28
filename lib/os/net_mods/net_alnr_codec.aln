@@ -148,8 +148,7 @@
   ;; Flatten a reversed chunk list in one exact-sized O(N) allocation, returning Err if total exceeds 64 MiB.
   (def- flatten-rev-chunks-checked ((rev-chunks (list str))) -> (res/Result str str)
     (cond
-      ((null rev-chunks) (res/Ok ""))
-      ((null (cdr rev-chunks)) (res/Ok (car rev-chunks)))
+      ((and (not (null rev-chunks)) (null (cdr rev-chunks))) (res/Ok (car rev-chunks)))
       (t
        (let ((actual (sum-chunks-len-capped rev-chunks 0 (max-flatten-bytes))))
          (cond
@@ -206,9 +205,14 @@
       (if (or (fx< need 0) (fx> need (ALNR-MAX-FRAME-BYTES)))
         (res/Err (abi/net-err-proto))
         (let* ((blen (if (fx< prev-len 0) n (fx+ prev-len n)))
-               (chunks1 (if (fx= n 0) (alnrdecoder-chunks dec) (cons bytes (alnrdecoder-chunks dec)))))
-          (if (and (fx>= prev-len 0) (fx< blen need))
-            (res/Ok (make-alnrdecodestep (make-alnrdecoder chunks1 blen need) nil))
-            (match (flatten-rev-chunks-checked chunks1)
-              ((res/Err e) (res/Err e))
-              ((res/Ok buf) (decode-stream-loop buf 0 (len buf) nil)))))))))
+               (chunks (alnrdecoder-chunks dec)))
+          (cond
+            ((and (fx>= prev-len 0) (fx< blen need))
+             (let ((pending (if (fx= n 0) chunks (cons bytes chunks))))
+               (res/Ok (make-alnrdecodestep (make-alnrdecoder pending blen need) nil))))
+            ;; With nothing buffered, decode the input in place instead of listing and flattening it.
+            ((null chunks) (decode-stream-loop bytes 0 n nil))
+            (t
+             (match (flatten-rev-chunks-checked (cons bytes chunks))
+               ((res/Err e) (res/Err e))
+               ((res/Ok buf) (decode-stream-loop buf 0 (len buf) nil))))))))))

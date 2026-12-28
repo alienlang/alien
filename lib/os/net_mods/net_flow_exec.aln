@@ -397,22 +397,19 @@
                                                 (fsw/objectmeta-origin-foreign om)
                                                 (fsw/objectmeta-allowed-sinks om)))))))))))))))))
 
-  ;; Resolve the FlowExportCursor strictly bound to (op-id, op-gen, stream-id); zero cross-op fallback.
-  (def- cursor-for-op-stream ((fex FlowExecState) (op-id i64) (op-gen i64) (stream-id i64))
+  ;; Resolve a cursor only when both indexes agree on the operation key and stream.
+  (def- cursor-for-op-stream ((fex FlowExecState) (k str) (stream-id i64))
       -> (? FlowExportCursor)
-    (let ((k (os-net-flow-exec-op-key op-id op-gen))
-          (cm (flowexecstate-cursors fex))
-          (rm (flowexecstate-resv-op-keys fex)))
-      (if (and (has rm stream-id) (equal (get rm stream-id) k) (has cm k))
-        (let ((cur (get cm k)))
-          (if (fx= (flowexportcursor-resv-id cur) stream-id) cur nil))
-        nil)))
+    (if (equal (get-or (flowexecstate-resv-op-keys fex) stream-id "") k)
+      (let ((cur (get-or (flowexecstate-cursors fex) k nil)))
+        (if (and (not (null cur)) (fx= (flowexportcursor-resv-id cur) stream-id)) cur nil))
+      nil))
 
   ;; F5b / F4: non-waiting reservation liveness check strictly bound to (op-id, op-gen, stream-id)
   ;; and requiring held SpaceCommitBarrier[sid] + DomainProvLock[cdom] in st.
   (def- exec-chunk-check ((st fss/FsStore) (fex FlowExecState) (op-id i64) (op-gen i64)
                           (stream-id i64)) -> (list any)
-    (let ((cur (cursor-for-op-stream fex op-id op-gen stream-id)))
+    (let ((cur (cursor-for-op-stream fex (os-net-flow-exec-op-key op-id op-gen) stream-id)))
       (if (null cur)
         (list st fex (abi/FsChunkDenied "ERR_STATE"))
         (let ((gb (os-net-flow-exec-guard-binding fex (flowexportcursor-picker-slot cur))))
@@ -427,15 +424,17 @@
   ;; F5a: read next verified chunk via os-fs-broker-begin-chunk + os-fs-broker-release-gates-id.
   (def- exec-read ((st fss/FsStore) (fex FlowExecState) (op-id i64) (op-gen i64)
                    (stream-id i64) (max-bytes i64)) -> (list any)
-    (let ((now (flowexecstate-now-ms fex))
-          (cur (cursor-for-op-stream fex op-id op-gen stream-id)))
+    (let* ((now (flowexecstate-now-ms fex))
+           (k (os-net-flow-exec-op-key op-id op-gen))
+           (cur (cursor-for-op-stream fex k stream-id)))
       (cond
         ((or (null cur) (fx<= max-bytes 0))
          (list st fex (abi/FsFailed "ERR_STATE")))
-        ((not (fsc/os-fs-broker-resv-live-p st stream-id now))
-         (list st fex (abi/FsFailed "ERR_REVOKED")))
         ((fx>= (flowexportcursor-read-offset cur) (flowexportcursor-obj-size cur))
-         (list st fex (abi/FsEnd)))
+         ;; EOF skips begin-chunk, so check its reservation here.
+         (if (fsc/os-fs-broker-resv-live-p st stream-id now)
+           (list st fex (abi/FsEnd))
+           (list st fex (abi/FsFailed "ERR_REVOKED"))))
         ((not (has (fss/fsstore-spaces st) (flowexportcursor-space-id cur)))
          (list st fex (abi/FsFailed "ERR_REVOKED")))
         (t
@@ -446,6 +445,7 @@
                 (rem (fx- osize off))
                 (w1 (if (fx< max-bytes rem) max-bytes rem))
                 (want (if (fx< w1 csz) w1 csz)))
+           ;; Begin-chunk validates liveness before and after acquiring its guards.
            (match (fsc/os-fs-broker-begin-chunk st (flowexecstate-broker-auth fex) stream-id now off want)
              ((res/Err _e) (list st fex (abi/FsFailed "ERR_REVOKED")))
              ((res/Ok bv)
@@ -454,7 +454,6 @@
                      (hid (at bv 2))
                      (rel-out (fss/os-fs-broker-release-gates-id st-held hid))
                      (st2 (fsw/fsoutcome-store rel-out))
-                     (k (os-net-flow-exec-op-key op-id op-gen))
                      (cur2 (make-flowexportcursor
                              op-id op-gen
                              (flowexportcursor-space-id cur) (flowexportcursor-obj-id cur)
@@ -469,14 +468,14 @@
   ;; picker-slot GuardBinding; on mismatch or Err leave store and maps untouched.
   (def- exec-close ((st fss/FsStore) (fex FlowExecState) (op-id i64) (op-gen i64)
                     (stream-id i64)) -> (list any)
-    (let ((cur (cursor-for-op-stream fex op-id op-gen stream-id)))
+    (let* ((k (os-net-flow-exec-op-key op-id op-gen))
+           (cur (cursor-for-op-stream fex k stream-id)))
       (if (null cur)
         (list st fex (abi/FsFailed "ERR_STATE"))
         (match (fsc/os-fs-broker-close-export st (flowexecstate-broker-auth fex) stream-id)
           ((res/Err _e) (list st fex (abi/FsFailed "ERR_STATE")))
           ((res/Ok st1)
-           (let* ((k (os-net-flow-exec-op-key op-id op-gen))
-                  (cm1 (del (flowexecstate-cursors fex) k))
+           (let* ((cm1 (del (flowexecstate-cursors fex) k))
                   (rm1 (del (flowexecstate-resv-op-keys fex) stream-id))
                   (pslot (flowexportcursor-picker-slot cur))
                   (slm (flowexecstate-slot-locators fex))
