@@ -31,7 +31,8 @@
   (import json_scan :as js)
   (import str :as s)
   (export register-safetensors-verbs! register-safetensors-context! safetensors-verb-names safetensors-teardown!
-          parse-st-header parse-st-index
+          safetensors-context-new! st-open! st-close! st-list! st-load! st-load-into!
+          st-save-begin! st-save-add! st-save-commit! parse-st-header parse-st-index
           StTensor make-sttensor sttensor-name sttensor-dtype sttensor-shape sttensor-numel sttensor-nbytes
           sttensor-begin sttensor-shard)
 
@@ -893,12 +894,13 @@
                (rt/ok-val (string-join (list (str id) (str (len (stfile-tensors f))) (str (stfile-data-len f))
                                              (str (stfile-header-len f))) " ")))))))))
 
-  (def- st-open! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args nil))
+  ;; Opens and validates one file in the calling thread's context.
+  (def st-open! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args nil))
 
   (def- st-open-index! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args t))
 
   ;; Closes a file id. Tensors loaded from it stay valid.
-  (def- st-close! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-close! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 1 "ST_CLOSE"))
              ((ss StSession) (session-get ctx st))
              ((f StFile) (file-arg ss args))
@@ -917,7 +919,7 @@
         (if (fx< left 0) (cons i acc) (list-page v (fx+ i 1) end left (cons e acc))))))
 
   ;; Lists up to `limit` tensors from `start`. `next` tells the caller where to resume.
-  (def- st-list! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-list! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 3 "ST_LIST"))
              ((ss StSession) (session-get ctx st))
              ((f StFile) (file-arg ss args))
@@ -939,7 +941,7 @@
                                       (str (file-off sh x))) " ")))))
 
   ;; Loads a tensor into a new slot with the file's shape. The slot is freed again if the read fails.
-  (def- st-load! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-load! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 3 "ST_LOAD"))
              ((ss StSession) (session-get ctx st))
              ((f StFile) (file-arg ss args))
@@ -960,7 +962,7 @@
                 (read-err))))))))
 
   ;; Loads a tensor into a live slot of the same dtype, starting at an element offset.
-  (def- st-load-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-load-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 4 "ST_LOAD_INTO"))
              ((ss StSession) (session-get ctx st))
              ((f StFile) (file-arg ss args))
@@ -1002,7 +1004,7 @@
                 (note-load! ctx st ss n t0))))))))
 
   ;; Starts a writer. The path is checked now and again at commit.
-  (def- st-save-begin! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-save-begin! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 1 "ST_SAVE_BEGIN")) ((ss StSession) (session-get ctx st)))
       (let ((path (decode-token (car args))) (ws (stsession-writers ss)))
         (cond
@@ -1024,7 +1026,7 @@
           (rt/ok-val (make-stentry name shape handle))))))
 
   ;; Adds a live slot to a writer. Its bytes are read at commit time.
-  (def- st-save-add! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-save-add! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 3 "ST_SAVE_ADD"))
              ((ss StSession) (session-get ctx st))
              ((iw (pair i64 StWriter)) (writer-arg ss args))
@@ -1042,7 +1044,7 @@
              0))))))
 
   ;; Writes the file atomically. The writer is gone afterwards, whether or not the save worked.
-  (def- st-save-commit! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+  (def st-save-commit! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 1 "ST_SAVE_COMMIT"))
              ((ss StSession) (session-get ctx st))
              ((iw (pair i64 StWriter)) (writer-arg ss args)))
@@ -1127,13 +1129,18 @@
   (def- check-names ((names (list str)) (reg rt/VerbRegistry)) -> rt/VerbRegistry
     (if (null names) reg (check-names (cdr names) (rt/verb-register! reg (car names) nil))))
 
+  ;; Creates a thread-local context for direct handlers or for a verb registry.
+  ;; After tearing down all states, its owner releases the context with ffi-handle-free.
+  (def safetensors-context-new! () -> int !ffi
+    (let ((ctx (ffi-handle-new (make-stroot 1 (map)))))
+      (if (fx= ctx 0) (error "safetensors registry handle table full") ctx)))
+
   ;; Registers the verbs and returns (context . registry); safetensors-teardown! takes the context.
   ;; State lives on the calling thread, which must also dispatch the verbs.
   (def register-safetensors-context! ((reg rt/VerbRegistry)) -> (pair int rt/VerbRegistry) (!ffi !dyn)
     (check-names (safetensors-verb-names) reg)
-    (let ((ctx (ffi-handle-new (make-stroot 1 (map)))))
-      (if (fx= ctx 0) (error "safetensors registry handle table full")
-        (cons ctx (bind-verbs! reg ctx (verb-specs))))))
+    (let ((ctx (safetensors-context-new!)))
+      (cons ctx (bind-verbs! reg ctx (verb-specs)))))
 
   ;; Registers the verbs for callers that tear down through ST_TEARDOWN alone.
   (def register-safetensors-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
