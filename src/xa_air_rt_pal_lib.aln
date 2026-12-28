@@ -34,8 +34,8 @@
   (portable(if(== act 0)(ret))(let*((ap ptr(i64->ptr act))(lid i64(and(load i64 ap 0)
   4294967295))(alp ptr(i64->ptr(sym-addr\"rt_actor_lock\")))(slot ptr(i64->ptr(+
   (sym-addr\"rt_actor_buckets\")(shl(and lid 1023)3)))))(while(!=(xchg i64 alp 0 1)0)
-  (spin-hint))(let((cur i64(load i64 slot 0))(prev i64 0))(while(!= cur 0)(let((nxt i64($x6
-  cur 8)))(if(== cur act)(progn(if(== prev 0)(store-rel i64 slot 0 nxt)($x48 prev 8 nxt))
+  (spin-hint))(let((cur i64(and(load-acq i64 slot 0)281474976710655))(prev i64 0))(while(!= cur 0)(let((nxt i64($x6
+  cur 8)))(if(== cur act)(progn(if(== prev 0)(xadd i64 slot 0(- nxt act))($x48 prev 8 nxt))
   (break)))(set! prev cur)(set! cur nxt))))(store-rel i64 alp 0 0)($x9(mons
   (call\"rt_w2p_actor_pop_mons\"act)stash($x6 act 24))($x45 act 24 0)
   (call-void\"rt_lib_release_msgs\"stash)(call-void\"rt_lib_release_msgs\"(xchg i64(i64->ptr
@@ -93,7 +93,7 @@
     (parse-s "rt_lib_stop_check" nil nil (attrs noguard)
       "(routine\"rt_lib_stop_check\"()->()(attrs noguard)(impl(static(ret))(windows(ret))(wasm32(ret))(alienos(ret))(freestanding(ret))(portable($x12(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)(call-void\"rt_fatal_str\"(data\"rt_d_lib_stopping_msg\")))(ret))))")
     (parse-s "rt_lib_wake_actors" nil nil (attrs noguard no-tc)
-      "(routine\"rt_lib_wake_actors\"()->()(attrs noguard no-tc)(impl(static(ret))(windows(ret))(wasm32(ret))(alienos(ret))(freestanding(ret))(portable($x9(alp(sym-addr\"rt_actor_lock\")bkts(sym-addr\"rt_actor_buckets\")b 0)(while(!=(xchg i64(i64->ptr alp)0 1)0)(spin-hint))(while(< b 1024)($x9(cur(load-acq i64(i64->ptr(+ bkts(shl b 3)))0))(while(!= cur 0)(xadd i64(i64->ptr cur)32 2)(impl(apple(call-void\"rt_pal_futex_wake\"(+ cur 32)2147483647))(portable(sys-void futex(+ cur 32)129 2147483647 0 0 0)))(set! cur(load-acq i64(i64->ptr cur)8))))($x23 b 1))($x48 alp 0 0))(ret))))")
+      "(routine\"rt_lib_wake_actors\"()->()(attrs noguard no-tc)(impl(static(ret))(windows(ret))(wasm32(ret))(alienos(ret))(freestanding(ret))(portable($x9(alp(sym-addr\"rt_actor_lock\")bkts(sym-addr\"rt_actor_buckets\")b 0)(while(!=(xchg i64(i64->ptr alp)0 1)0)(spin-hint))(while(< b 1024)($x9(cur(and(load-acq i64(i64->ptr(+ bkts(shl b 3)))0)281474976710655))(while(!= cur 0)(xadd i64(i64->ptr cur)32 2)(impl(apple(call-void\"rt_pal_futex_wake\"(+ cur 32)2147483647))(portable(sys-void futex(+ cur 32)129 2147483647 0 0 0)))(set! cur(load-acq i64(i64->ptr cur)8))))($x23 b 1))($x48 alp 0 0))(ret))))")
     (parse-s "rt_lib_evict_handshakes" nil nil (attrs noguard no-tc)
       "(routine\"rt_lib_evict_handshakes\"()->()(attrs noguard no-tc)(impl(static(ret))(windows(ret))(wasm32(ret))(alienos(ret))(freestanding(ret))(portable($x9(slots(sym-addr\"rt_hs_slots\")e_bit(shl 1 40)i 0)(while(< i 32)($x8(sp(+ slots(shl i 3))cur(load-acq i64(i64->ptr sp)0))(if(and(!= cur 0)(u< cur e_bit))(let-mv((old i64)(ok b1))(cas i64(i64->ptr sp)0 cur(or cur e_bit))($x11 ok(sys-void shutdown(- cur 1)2)($x48 sp 0(or cur(shl 1 41)))))))($x23 i 1)))(ret))))")
     (parse-s "rt_lib_reap_all" nil nil (attrs noguard no-tc)

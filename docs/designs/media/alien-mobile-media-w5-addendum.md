@@ -197,7 +197,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
   - `rt_w2p_xf_small_msg` (`totb <= 4048`), backed by `rt_w2p_poa_alloc` (cold 1 MiB or warm 4 MiB output arena chunk), `rt_w2p_smsg_alloc` (16 KiB slab), or `rt_w2p_msg_alloc` (4 KiB nodes on x86-64 / 16 KiB on AArch64, refilled from 64 KiB mappings); or
   - `rt_w2p_xf_pack_medium` (`4048 < totb < 1,048,576`), backed by `rt_w2p_poa_alloc` (`<= 4 MiB`) or `rt_w2p_xf_map_bytes` (`<= 4 MiB`); or
   - one LOS slab (`64 KiB <= totb < 1,048,576`, when the caller adopts leaves of that size), backed by a mapping of at most `1,064,960` bytes.
-- So the worker-count-independent bound is `xfer_cap(totb) = 4,194,304` (4 MiB per band, covering cold/warm arenas, 16 KiB/64 KiB slabs, fallback blocks and LOS slabs). It excludes the caller's slab hold table ([`rt_w2p_sbin_grow`](../../../src/air/rt/xa_air_rt_w2_par_lock.aln#L86)), which takes 24 bytes per entry and doubles when full.
+- So the worker-count-independent bound is `xfer_cap(totb) = 4,194,304` (4 MiB per band, covering cold/warm arenas, 16 KiB/64 KiB slabs, fallback blocks and LOS slabs). It excludes the caller's slab hold table ([`rt_w2p_sbin_grow`](../../../src/air/rt/xa_air_rt_w2_par_lock.aln#L95)), which takes 24 bytes per entry and doubles when full.
 
 ### 6.3 Per-stage memory, representation limits, and work bounds
 

@@ -1,0 +1,133 @@
+;; regress: modes=o1,o2,gc64k
+;; Every exiting OS-thread actor used to strand a 32 KiB permanent slab (4 KiB of it resident) plus its 120-byte actor
+;; record, so 2,000 actors leaked about 8 MiB of memory and 64 MiB of address space. Checks that resident memory, mapped
+;; address space and the mapping count stay flat across thousands of exits, and that a recycled record never receives
+;; a message sent to its previous owner.
+
+;; Value of ASCII hex digit b, or -1.
+(def- hex-digit ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t -1)))
+
+;; Parse hex digits of s from i, returning (value . index after them).
+(def- parse-hex ((s str) (i i64) (acc i64)) -> (pair i64 i64)
+  (let ((d (hex-digit (char-code-at s i))))
+    (if (fx< d 0) (cons acc i) (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) d)))))
+
+;; Sum the user mappings in /proc/self/maps text s from i, returning (KiB . count). The kernel-half vsyscall line,
+;; whose address does not fit a fixnum, starts with "ffffffff".
+(def- sum-maps ((s str) (i i64) (kib i64) (n i64)) -> (pair i64 i64)
+  (let ((eol (string-find s "\n" i)))
+    (cond ((fx< eol 0) (cons kib n))
+          ((fx= (string-find s "ffffffff" i) i) (sum-maps s (fx+ eol 1) kib n))
+          (t (let* ((lo (parse-hex s i 0))
+                    (hi (parse-hex s (fx+ (cdr lo) 1) 0)))
+               (sum-maps s (fx+ eol 1) (fx+ kib (fx/ (fx- (car hi) (car lo)) 1024)) (fx+ n 1)))))))
+
+;; Index of the first byte of s from i on that is neither a space nor a control character.
+(def- skip-blanks ((s str) (i i64)) -> i64 (if (fx<= (char-code-at s i) 32) (skip-blanks s (fx+ i 1)) i))
+
+;; Resident set in KiB, or 0 under QEMU user mode, where the process is the emulator and its own memory dominates.
+(def- rss-kib () -> i64 !fs-ro
+  (let ((s (read-file "/proc/self/status")))
+    (if (fx>= (string-find s "qemu-" 0) 0)
+      0
+      (let ((a (skip-blanks s (fx+ (string-find s "VmRSS:" 0) 6))))
+        (string-to-number (sub s a (string-find s " " a)))))))
+
+;; Current (resident KiB, mapped KiB, mapping count) with this thread's idle heap pages returned.
+(def- usage () -> (vec i64) !fs-ro
+  (let* ((_g (gc-trim!))
+         (m (sum-maps (read-file "/proc/self/maps") 0 0 0)))
+    (vec (rss-kib) (car m) (cdr m))))
+
+;; Actor that reports and exits.
+(def- plain ((p pid) (_k i64)) !actors (send p 1))
+
+;; Actor that makes permanent allocations: interns a new name, then spawns and monitors an actor of its own.
+(def- nested ((p pid) (k i64)) !actors
+  (let* ((s (sym (cat "actor-exit-reclaim-" (str k))))
+         (_m (monitor (spawn plain (list (self) k))))
+         (_a (recv))
+         (_b (recv)))
+    (send p (if (null s) 0 1))))
+
+;; Spawn n actors, nested ones when deep.
+(def- start ((p pid) (n i64) (k i64) (deep bool)) -> i64 !actors
+  (if (fx= n 0)
+    0
+    (let ((_s (if deep (spawn nested (list p (fx+ k n))) (spawn plain (list p n)))))
+      (start p (fx- n 1) k deep))))
+
+;; Sum n numeric replies.
+(def- collect ((n i64) (acc i64)) -> i64 !actors
+  (if (fx= n 0) acc (collect (fx- n 1) (fx+ acc (recv)))))
+
+;; Run w waves of 20 actors, returning how many replied.
+(def- waves ((p pid) (w i64) (deep bool) (acc i64)) -> i64 !actors
+  (if (fx= w 0)
+    acc
+    (let* ((_s (start p 20 (fx* w 20) deep))
+           (r (collect 20 0)))
+      (waves p (fx- w 1) deep (fx+ acc r)))))
+
+;; True once usage is within rss/va KiB and 8 mappings of base, checked every 10 ms for up to `tries` retries. Spawning
+;; runs the reaper, so an attempt spawns one actor only while exited threads still hold mappings: more spawns than that
+;; would grow the resident set under test.
+(def- settled ((p pid) (base (vec i64)) (rss i64) (va i64) (tries i64)) -> bool (!actors !fs-ro)
+  (let* ((_w (recv-timeout 10))
+         (u (usage))
+         (mapped (or (fx> (fx- (at u 1) (at base 1)) va) (fx> (fx- (at u 2) (at base 2)) 8))))
+    (cond ((and (not mapped) (fx<= (fx- (at u 0) (at base 0)) rss)) t)
+          ((fx= tries 0) nil)
+          (t (let ((_r (if mapped (progn (start p 1 0 nil) (collect 1 0)) 0)))
+               (settled p base rss va (fx- tries 1)))))))
+
+;; Send each pid in ps a message naming that pid.
+(def- send-each ((ps list)) -> i64 !actors
+  (if (null ps)
+    0
+    (let ((_s (send (car ps) (cons (car ps) 1)))) (send-each (cdr ps)))))
+
+;; Send to every pid in ps `rounds` times, most of them after the owner has exited, then report.
+(def- pester ((p pid) (ps list) (rounds i64)) !actors
+  (if (fx= rounds 0)
+    (send p 0)
+    (let ((_s (send-each ps))) (pester p ps (fx- rounds 1)))))
+
+;; Count this actor's next n messages addressed to somebody else and report the count.
+(def- strict ((p pid) (n i64) (bad i64)) !actors
+  (if (fx= n 0)
+    (send p bad)
+    (let ((m (recv))) (strict p (fx- n 1) (if (equal (car m) (self)) bad (fx+ bad 1))))))
+
+;; Spawn n strict actors onto the pids in acc.
+(def- start-strict ((p pid) (n i64) (acc list)) -> list !actors
+  (if (fx= n 0) acc (start-strict p (fx- n 1) (cons (spawn strict (list p 2 0)) acc))))
+
+;; Each round replaces 8 receivers while senders of this and earlier rounds still target exited ones.
+(def- misdelivered ((p pid) (rounds i64) (acc i64)) -> i64 !actors
+  (if (fx= rounds 0)
+    acc
+    (let* ((ps (start-strict p 8 nil))
+           (_a (spawn pester (list p ps 200)))
+           (_b (spawn pester (list p ps 200)))
+           (bad (collect 10 0)))
+      (misdelivered p (fx- rounds 1) (fx+ acc bad)))))
+
+;; Warm up, then check 2,000 plain exits, 500 nested ones (1,000 exits), and 100 rounds of late senders.
+;; Unfixed, the plain exits alone add about 8.1 MiB resident and 62 MiB mapped, so every mode fails. The 6 MiB resident
+;; limit is below that, and leaves room for the main thread's nursery to vary by a few hundred KiB and for the kernel to
+;; back part of it with a transparent huge page: one is 2 MiB, so it can add 2,048 KiB after the first reading. The first
+;; usage call is a warm-up, so the baseline already includes the memory that a reading itself needs.
+(def main () -> list (!actors !fs-ro)
+  (let* ((me (self))
+         (w0 (waves me 10 nil 0))
+         (_u (usage))
+         (b0 (usage))
+         (w1 (waves me 100 nil 0))
+         (ok1 (settled me b0 6144 4096 300))
+         (w2 (waves me 25 t 0))
+         (ok2 (settled me b0 6144 4096 300)))
+    (list w0 w1 ok1 w2 ok2 (misdelivered me 100 0))))

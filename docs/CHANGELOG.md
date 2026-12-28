@@ -16,6 +16,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   caller passes a vector constructor's result and no store or call that the checks follow may write the vector's header
   or length word in between. Only calls of allowlisted runtime routines keep the proof. `num.sparse` verifies at x86-64
   `-O2` again.
+- Fixed a memory leak in every exiting OS-thread actor. Each exit left about 4 KiB of resident memory and 32 KiB of
+  address space behind, because the runtime took a new 32 KiB permanent slab for one 40-byte list node. That node now
+  lives in the exiting thread's own context, short-lived actors no longer reserve a slab for small permanent
+  allocations, and actor records are reused once no sender can still reach them. With a 64 KiB nursery, resident
+  memory holds at 600 KiB from 2,500 to 100,000 actors. `send` gains two atomic operations, about 3 ns on an
+  uncontended self-send.
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
 - `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every

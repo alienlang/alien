@@ -1085,10 +1085,10 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex wait/wake → RMW + `fence.sc`
   8. symbol interning: inserts run under [`rt_sym_lock`](../src/be/a64/xa_be_a64_prog_a.aln#L178) while lookups read the table lock-free -> `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
-  9. perm-heap objects ([`rt_perm_alloc`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L30), frozen
+  9. perm-heap objects ([`rt_perm_alloc`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L34), frozen
      [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments, a top-level `--jit-aln`
      unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L705) on first
-     [`rt_w2p_enter_multicore`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L55) or via
+     [`rt_w2p_enter_multicore`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L59) or via
      [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L715) when already multicore) published to other
      threads -> release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
