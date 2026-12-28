@@ -80,6 +80,9 @@
 ;;;         table and nesting scale guard (tests/stdlib/codec/wasm_scale_test.aln, --caps io, -O1/-O2), the round-50 local-run
 ;;;         regressions (tests/stdlib/codec/wasm_r50_regress_test.aln, --caps io, -O1/-O2) and the pathological-module heap bound
 ;;;         (tests/stdlib/codec/wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;   wasm_checked Pure checked Wasm32 LEB128, UTF-8 and section-envelope adversarial/parity suite,
+;;;         strict zero-caps module check, all native modes, AArch64 and compact Wasm32 (512 MiB
+;;;         memory ceiling for the isolated >64 MiB payload-cap rejection with valid source/destination spans).
 ;;;   archive archive pure tar/tar.gz/zip codec suite (--strict-types --caps none), zero-caps module compile check,
 ;;;         tar hot-kernel -O2 --fail-on-opt-fallback gate, 1024-slot dup-table no-rehash --gc-stats allocation gate,
 ;;;         AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 100 MiB bomb timing check (tests/stdlib/codec/archive_bomb_time.aln, < 5 ms).
@@ -4854,6 +4857,11 @@
         ("--strict-types" "--caps" "io") "R50_LOCALS_OK" (o1 o2))
       (rat run-peak-live-cases "wasm_mem" "tests/stdlib/codec/wasm_mem_test.aln" strict ("case-cexpr" "case-elems" "case-body" "case-blocks" "case-brs")
         "WASM_MEM_OK" (mem 100663296 12884901888 0) (o1 o2))))
+    (sec "wasm_checked" '((r run-marker-check "wasm_checked --caps none --strict-types"
+      (alien "-O2" "--check-only" "--lib" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+        "lib/checked_mods/wasm_checked.aln") nil nil)
+      (rat run-checked-codec-wasm "wasm_checked" "tests/stdlib/codec/wasm_checked_test.aln" "WASM_CHECKED_OK ALL_TESTS_PASSED"
+        ("--wasm-max-pages" "8192"))))
     ;; Section archive: zero-caps compile check of archive, tar hot-kernel --fail-on-opt-fallback + 1024-slot dup-table
     ;; ALLOC_BYTES gates, pure tar/tar.gz/zip suite in every mode and on AArch64, and 100 MiB bomb timing check (< 5 ms).
     (sec "archive" '((rat run-pdf-compiles ("compress.archive" "compress.tar_num"))
@@ -6813,7 +6821,7 @@
    (append (crypto-sections)
    (append
    (list "cryptoproto"
-    "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown"
+    "wasm" "wasm_checked" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown"
     "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath"
     "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime"
     "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec" "png" "png_checked" "jpeg"
@@ -6906,7 +6914,7 @@
    (list "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "mcp" "prop" "regex" "deflate")
    (append (crypto-sections)
    (append
-   (list "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime"
+   (list "wasm" "wasm_checked" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime"
     "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr"
     "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch"
     "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet"
@@ -7486,7 +7494,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
