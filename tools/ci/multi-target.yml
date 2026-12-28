@@ -530,11 +530,153 @@ jobs:
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 45
     steps:
+      # Full history is 2 GB, almost all of it old file versions. A push to main starts from a copy that an earlier push to
+      # main saved this week and fetches only what is newer. The clone is as complete as a new one, so every test that reads
+      # history works as before.
+      #
+      # Every other run makes a new clone. A pull request can save a forged copy for its own later runs, and the content of
+      # old commits is not checked. No such copy reaches a push to main. A cache made by a pull request belongs to its merge
+      # ref and "cannot be restored by the base branch", and in the search by restore-keys "the scope restrictions apply" too:
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching
+      - name: Name this week's copies of the git history
+        id: week
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      # The newest copy of the week wins, so a push to main can replace a bad one.
+      - name: Restore the newest copy of the git history
+        id: history
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: ~/.cache/alien-git-history
+          key: git-history-v2-${{ steps.week.outputs.week }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            git-history-v2-${{ steps.week.outputs.week }}-
+
+      # The copy holds one pack and the branch tips, never settings, hooks, HEAD or replacement refs. Its checksums catch
+      # damage, and the whole commit under test is hashed again. The content of older commits is trusted, because only a
+      # push to main saves a copy that this step can see. The clone is built in a folder of its own and becomes .git in one
+      # rename at the end, so after any failure there is no .git and the checkout makes a new clone.
+      #
+      # Commits of a branch that was deleted after the copy was saved have no ref here, but they stay readable by their id
+      # until the next week's copy. No test in this job depends on such commits.
+      - name: Start the clone from the copy
+        id: copy
+        if: steps.history.outputs.cache-matched-key != ''
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          set +e
+          copy=~/.cache/alien-git-history
+          new=$(mktemp -d "$PWD/.new-clone.XXXXXX")
+          (
+            set -euo pipefail
+            test -d "$new" || exit 75
+
+            # The folder holds exactly these four regular files, each with one name on the disk. find also lists hidden names
+            # and opens no file. A link would lead nowhere once the copy is gone, and a pipe would block its reader.
+            packs=("$copy"/pack-*)
+            pack=$(basename "${packs[0]}" .idx)
+            find "$copy" -mindepth 1 -printf '%y %n %f\n' | LC_ALL=C sort > "$new/found"
+            printf 'f 1 %s\n' SHA256SUMS "$pack.idx" "$pack.pack" tips | cmp - "$new/found"
+            (cd "$copy" && sha256sum pack-* tips) | cmp - "$copy/SHA256SUMS"
+
+            cd "$new"
+            git init -q
+            git config gc.auto 0
+            git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            mv "${packs[@]}" .git/objects/pack/
+            awk 'NF != 2 || length($1) != 40 || $1 ~ /[^0-9a-f]/ || $2 !~ /^refs\/remotes\/origin\/./ || $2 == "refs/remotes/origin/HEAD" { exit 1 }
+              { print "create", $2, $1 }' "$copy/tips" | git update-ref --stdin
+            types=$(git for-each-ref --format='%(objecttype)' | sort -u)
+            test "$types" = commit
+            git rev-list --objects --quiet --all
+
+            # The copy is whole, so a fetch that fails now says nothing about it: status 75 is no refusal. A fetch that works
+            # has walked everything new down to the tips of the copy.
+            timeout 300 git fetch -q --no-tags --no-auto-maintenance --prune origin '+refs/heads/*:refs/remotes/origin/*' "$GITHUB_SHA" || exit 75
+
+            # Give a second repository the stored bytes of the commit, its folders and its files. index-pack names each
+            # object there by its content, so an id that returns the same bytes in both repositories is the right one.
+            check=$(mktemp -d)
+            trap 'rm -rf -- "$check"' EXIT
+            git init -q --bare "$check/git"
+            git rev-list --objects --no-object-names -1 "$GITHUB_SHA^{commit}" > "$check/want"
+            git -c pack.compression=0 pack-objects -q --window=0 --stdout < "$check/want" |
+              git -C "$check/git" index-pack --stdin > /dev/null
+            cmp <(git cat-file --batch --buffer < "$check/want") <(git -C "$check/git" cat-file --batch --buffer < "$check/want")
+
+            # That cmp sees neither a reader that fails nor an id that both repositories lack. Here both count.
+            for repo in .git "$check/git"; do
+              git --git-dir="$repo" cat-file --batch-check='%(objectname)' < "$check/want" | cmp - "$check/want"
+              git --git-dir="$repo" cat-file --batch --buffer < "$check/want" | sha256sum
+            done > "$check/sums"
+            test "$(uniq "$check/sums" | wc -l)" = 1
+
+            git update-ref --no-deref HEAD "$GITHUB_SHA"
+            mv -T .git ../.git || exit 75
+          )
+          case $? in
+            0) ;;
+            75) echo "::warning::The copy of the git history could not be used this time. The checkout makes a new clone." ;;
+            *)
+              echo "::warning::The copy of the git history was refused. The checkout makes a new clone."
+              echo "refused=true" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+          # A locked folder can't be emptied. Unlock folders only: a file can have a second name outside the copy.
+          find "$copy" -type d -exec chmod u+rwx {} \; 2> /dev/null
+          rm -rf -- "$new" "$copy" || echo "::warning::Could not remove what is left of the copy of the git history."
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Only a push to main saves a copy, before any other step can touch the clone, and only when it had no good one. The
+      # job goes on without one if anything fails here. The save action turns its own errors into warnings. Hard links
+      # keep the disk use at two times the pack, the clone and the archive that the save action uploads.
+      - name: Collect a new copy of the git history
+        id: collect
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (steps.history.outputs.cache-matched-key == '' || steps.copy.outputs.refused == 'true')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          copy=~/.cache/alien-git-history
+          rm -rf -- "$copy"
+          # A second fetch in the checkout can leave objects outside the first pack. Such a clone makes no copy.
+          if [ "$(git count-objects -v | grep -cx -e 'count: 0' -e 'packs: 1')" != 2 ]; then
+            echo "The clone is not one single pack, so this run saves no copy."
+            exit 0
+          fi
+          mkdir -p "$copy"
+          for file in .git/objects/pack/pack-*.pack .git/objects/pack/pack-*.idx; do
+            ln "$file" "$copy/" || cp "$file" "$copy/"
+          done
+          git for-each-ref --format='%(objectname) %(refname)' refs/remotes/origin | grep -v ' refs/remotes/origin/HEAD$' > "$copy/tips"
+          cd "$copy"
+          sha256sum pack-* tips > SHA256SUMS
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the new copy of the git history
+        if: steps.collect.outputs.ready == 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: ~/.cache/alien-git-history
+          key: git-history-v2-${{ steps.week.outputs.week }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove the new copy of the git history
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        shell: bash
+        run: rm -rf -- ~/.cache/alien-git-history
 
       - name: Install host tools (clang/LLVM/lld, qemu-aarch64, arm64 cross-gcc)
         shell: bash
@@ -948,6 +1090,107 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
     steps:
+      # Full history is 2 GB, almost all of it old file versions. A push to main starts from a copy that an earlier push to
+      # main saved this week and fetches only what is newer. The clone is as complete as a new one, so every test that reads
+      # history works as before.
+      #
+      # Every other run makes a new clone. A pull request can save a forged copy for its own later runs, and the content of
+      # old commits is not checked. No such copy reaches a push to main. A cache made by a pull request belongs to its merge
+      # ref and "cannot be restored by the base branch", and in the search by restore-keys "the scope restrictions apply" too:
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching
+      - name: Name this week's copies of the git history
+        id: week
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      # The newest copy of the week wins, so a push to main can replace a bad one.
+      - name: Restore the newest copy of the git history
+        id: history
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: ~/.cache/alien-git-history
+          key: git-history-v2-${{ steps.week.outputs.week }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            git-history-v2-${{ steps.week.outputs.week }}-
+
+      # The copy holds one pack and the branch tips, never settings, hooks, HEAD or replacement refs. Its checksums catch
+      # damage, and the whole commit under test is hashed again. The content of older commits is trusted, because only a
+      # push to main saves a copy that this step can see. The clone is built in a folder of its own and becomes .git in one
+      # rename at the end, so after any failure there is no .git and the checkout makes a new clone.
+      #
+      # Commits of a branch that was deleted after the copy was saved have no ref here, but they stay readable by their id
+      # until the next week's copy. No test in this job depends on such commits.
+      - name: Start the clone from the copy
+        id: copy
+        if: steps.history.outputs.cache-matched-key != ''
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          set +e
+          copy=~/.cache/alien-git-history
+          new=$(mktemp -d "$PWD/.new-clone.XXXXXX")
+          (
+            set -euo pipefail
+            test -d "$new" || exit 75
+
+            # The folder holds exactly these four regular files, each with one name on the disk. find also lists hidden names
+            # and opens no file. A link would lead nowhere once the copy is gone, and a pipe would block its reader.
+            packs=("$copy"/pack-*)
+            pack=$(basename "${packs[0]}" .idx)
+            find "$copy" -mindepth 1 -printf '%y %n %f\n' | LC_ALL=C sort > "$new/found"
+            printf 'f 1 %s\n' SHA256SUMS "$pack.idx" "$pack.pack" tips | cmp - "$new/found"
+            (cd "$copy" && sha256sum pack-* tips) | cmp - "$copy/SHA256SUMS"
+
+            cd "$new"
+            git init -q
+            git config gc.auto 0
+            git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            mv "${packs[@]}" .git/objects/pack/
+            awk 'NF != 2 || length($1) != 40 || $1 ~ /[^0-9a-f]/ || $2 !~ /^refs\/remotes\/origin\/./ || $2 == "refs/remotes/origin/HEAD" { exit 1 }
+              { print "create", $2, $1 }' "$copy/tips" | git update-ref --stdin
+            types=$(git for-each-ref --format='%(objecttype)' | sort -u)
+            test "$types" = commit
+            git rev-list --objects --quiet --all
+
+            # The copy is whole, so a fetch that fails now says nothing about it: status 75 is no refusal. A fetch that works
+            # has walked everything new down to the tips of the copy.
+            timeout 300 git fetch -q --no-tags --no-auto-maintenance --prune origin '+refs/heads/*:refs/remotes/origin/*' "$GITHUB_SHA" || exit 75
+
+            # Give a second repository the stored bytes of the commit, its folders and its files. index-pack names each
+            # object there by its content, so an id that returns the same bytes in both repositories is the right one.
+            check=$(mktemp -d)
+            trap 'rm -rf -- "$check"' EXIT
+            git init -q --bare "$check/git"
+            git rev-list --objects --no-object-names -1 "$GITHUB_SHA^{commit}" > "$check/want"
+            git -c pack.compression=0 pack-objects -q --window=0 --stdout < "$check/want" |
+              git -C "$check/git" index-pack --stdin > /dev/null
+            cmp <(git cat-file --batch --buffer < "$check/want") <(git -C "$check/git" cat-file --batch --buffer < "$check/want")
+
+            # That cmp sees neither a reader that fails nor an id that both repositories lack. Here both count.
+            for repo in .git "$check/git"; do
+              git --git-dir="$repo" cat-file --batch-check='%(objectname)' < "$check/want" | cmp - "$check/want"
+              git --git-dir="$repo" cat-file --batch --buffer < "$check/want" | sha256sum
+            done > "$check/sums"
+            test "$(uniq "$check/sums" | wc -l)" = 1
+
+            git update-ref --no-deref HEAD "$GITHUB_SHA"
+            mv -T .git ../.git || exit 75
+          )
+          case $? in
+            0) ;;
+            75) echo "::warning::The copy of the git history could not be used this time. The checkout makes a new clone." ;;
+            *)
+              echo "::warning::The copy of the git history was refused. The checkout makes a new clone."
+              echo "refused=true" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+          # A locked folder can't be emptied. Unlock folders only: a file can have a second name outside the copy.
+          find "$copy" -type d -exec chmod u+rwx {} \; 2> /dev/null
+          rm -rf -- "$new" "$copy" || echo "::warning::Could not remove what is left of the copy of the git history."
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
