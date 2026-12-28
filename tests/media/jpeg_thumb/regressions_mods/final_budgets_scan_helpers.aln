@@ -7,7 +7,7 @@
                                              jpg-sof jpg-sos jpg-dri jpg-std-hdr))
   (import jpeg_thumb.fixtures :only (for-vals!))
   (export build-prog-gray-dri-ff build-base444-ff-fill build-base-dri-junk
-          check-work-err-one check-work-err-scales248 check-post-eoi-tail check-post-eoi-tail-248)
+          check-work-err-one check-added-work-err check-work-err-scales248 check-post-eoi-tail check-post-eoi-tail-248)
 
   ;; Builds a progressive grayscale w x h DRI=1 JPEG with 1-byte MCU0, ff-n 0xFF fill bytes, RST0, 1-byte MCU1, and EOI.
   (def build-prog-gray-dri-ff ((w i64) (h i64) (ff-n i64)) -> str
@@ -33,10 +33,16 @@
       (check (img/image-equal? im-ref im-got) (cat tag " generous exact parity")))
     0)
 
-  ;; Asserts raw fails with work-budget error at tight-w and decodes bit-exact to clean at gen-w across scales 2, 4, and 8.
+  ;; Asserts clean still decodes at tight-w before check-work-err-one, so only the bytes added in raw can exceed tight-w.
+  (def check-added-work-err ((raw str) (clean str) (sc i64) (lim img/ImageLimits)
+                              (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io)
+    (unwrap-ok (jth/jpeg-decode-scaled-work clean sc lim tight-w) (cat tag " clean at tight budget"))
+    (check-work-err-one raw clean sc lim tight-w gen-w tag))
+
+  ;; Runs check-added-work-err at scales 2, 4, and 8.
   (def check-work-err-scales248 ((raw str) (clean str) (lim img/ImageLimits)
                                   (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io)
-    (for-vals! sc (2 4 8) (check-work-err-one raw clean sc lim tight-w gen-w (cat tag " s" (str sc))))
+    (for-vals! sc (2 4 8) (check-added-work-err raw clean sc lim tight-w gen-w (cat tag " s" (str sc))))
     0)
 
   ;; Asserts clean JPEG plus large post-EOI tail still decodes exact under a processed-bytes budget far below tail size.
