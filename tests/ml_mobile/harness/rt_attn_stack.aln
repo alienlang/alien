@@ -14,9 +14,13 @@
     (let* ((r (car runs)) (d (depth (car r) (nth 1 r) (nth 2 r) (nth 3 r))))
       (if (fx< d (scratch)) -1 (deepest (cdr runs) (if (fx> d acc) d acc))))))
 
-;; Full and single query rows, an odd key, the smallest and the largest head, and both stack alignments.
+;; Full and single query rows, the 64-key tile cap and its 65-key spill, 128 keys, an odd key, the smallest and the
+;; largest head, and both stack alignments. The 65-key runs cross the packed 64-key tile cap under sanitizers, on
+;; AArch64 under qemu-aarch64 -cpu max as an untagged AArch64 stack-depth check (static/stack storage, not tagged
+;; heap addresses).
 (def main () -> i64 (!io !ffi)
-  (let ((d (deepest (list (list 4 16 1 0) (list 1 64 8 1) (list 5 96 7 0) (list 16 256 16 0) (list 16 256 16 1)) 0)))
+  (let ((d (deepest (list (list 4 16 1 0) (list 4 16 64 0) (list 4 16 65 0) (list 4 16 65 1) (list 4 16 128 0) (list 1 64 8 1)
+                           (list 5 96 7 0) (list 16 256 16 0) (list 16 256 16 1)) 0)))
     (cond ((fx< d 0) (print-err "[FAIL] attention stack: a call failed or left its scratch untouched") 1)
           ((fx>= d (bound)) (print-err (cat "[FAIL] attention stack: " (str d) " B reach the bound of " (str (bound)) " B")) 1)
           (t (print (cat "[PASS] attention stack: " (str d) " B below the caller, under the bound of " (str (bound)) " B")) 0))))

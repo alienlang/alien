@@ -456,6 +456,41 @@
 ;; Space-separated decimal list.
 (def- ints->dec2 ((xs (list i64))) -> str (string-join (dec-loop xs nil) " "))
 
+;; An r by c matrix of zeros.
+(def- vzero-mat ((r i64) (c i64) (acc (list (list f64)))) -> (list (list f64))
+  (if (fx<= r 0) (reverse acc) (vzero-mat (fx- r 1) c (cons (rep-f c 0.0) acc))))
+
+;; An r by c matrix whose row i carries i in column 0, so the mean drops the last row when a tile is off by one.
+(def- vindex-mat ((r i64) (c i64) (i i64) (acc (list (list f64)))) -> (list (list f64))
+  (if (fx<= r 0) (reverse acc)
+    (vindex-mat (fx- r 1) c (fx+ i 1) (cons (cons (f64 i) (rep-f (fx- c 1) 0.0)) acc))))
+
+;; One POOL mode-2 64/65/128-key tile-boundary case: zero query and keys average the key indices.
+;; The 65th key moves the mean from 31.5 to 32.0, and the 128-key mean is 63.5.
+(def- pool-boundary-case ((n i64)) -> str
+  (let* ((q (rep-f 64 0.0)) (k (vzero-mat n 64 nil)) (v (vindex-mat n 64 0 nil))
+         (r (rs/ref-full-attn (list q) k v 2 2 32 1.0)))
+    (if (not (fx= (car r) 0)) (error (cat "ref-full-attn pool boundary " (str n) " failed")) nil)
+    (bytes-concat (list "POOL 2 " (str n) " 2 32 0 3f800000\n" (vv/f32s->hex q nil) "\n" (vv/mat->hex k) "\n"
+                        (vv/mat->hex v) "\n" (vv/mat->hex (cdr r))))))
+
+;; An r by c matrix whose rows 0..63 are zero and rows 64..127 carry x at column 0.
+(def- vtile-mat ((r i64) (c i64) (i i64) (x f64) (acc (list (list f64)))) -> (list (list f64))
+  (if (fx<= r 0) (reverse acc)
+    (vtile-mat (fx- r 1) c (fx+ i 1) x
+               (cons (if (fx< i 64) (rep-f c 0.0) (cons x (rep-f (fx- c 1) 0.0))) acc))))
+
+;; One non-uniform POOL mode-2 128-key case: the query carries 1 at column 0, keys score 0 in tile 0 and 128 in
+;; tile 1, and values are 0 in tile 0 and 1 in tile 1, so the exact output is 1.0 (a tile-1 wrong-K offset gives 0.5).
+(def- pool-nonuniform-128-case () -> str
+  (let* ((q (cons 1.0 (rep-f 63 0.0))) (k (vtile-mat 128 64 0 128.0 nil)) (v (vtile-mat 128 64 0 1.0 nil))
+         (r (rs/ref-full-attn (list q) k v 2 2 32 1.0)))
+    (if (not (and (fx= (car r) 0) (fx= (rn/f32-bits (nth 0 (car (cdr r)))) 1065353216)
+                  (fx= (rn/f32-bits (nth 1 (car (cdr r)))) 0)))
+      (error "ref-full-attn pool nonuniform 128 moved") nil)
+    (bytes-concat (list "POOL 2 128 2 32 0 3f800000\n" (vv/f32s->hex q nil) "\n" (vv/mat->hex k) "\n"
+                        (vv/mat->hex v) "\n" (vv/mat->hex (cdr r))))))
+
 ;; IMAGE_NORM, PATCH_EMBED, CLS_PREPEND and POOL cases.
 (def- op-vectors-a () -> (list str)
   (let* ((rgb (vv/det-rgb 8 8 24 21)) (img (rv/ref-image-norm 7 8 rgb)) (img8 (rv/ref-image-norm 8 8 rgb))
@@ -493,7 +528,11 @@
           (bytes-concat (list "POOL 1 23 1 35 0 0\n" (vv/mat->hex lr) "\n" (vv/f32s->hex (cdr pm23) nil)))
           (bytes-concat (list "POOL 1 2 1 32 5 0\n" (vv/mat->hex ovf)))
           (bytes-concat (list "POOL 2 70 2 32 0 " (vv/hexn sc 8 nil) "\n" (vv/f32s->hex q nil) "\n" (vv/mat->hex k) "\n"
-              (vv/mat->hex v) "\n" (vv/mat->hex (cdr pr)))))))
+              (vv/mat->hex v) "\n" (vv/mat->hex (cdr pr))))
+          (pool-boundary-case 64)
+          (pool-boundary-case 65)
+          (pool-boundary-case 128)
+          (pool-nonuniform-128-case))))
 
 ;; n copies of x.
 (def- rep-f ((n i64) (x f64)) -> (list f64) (if (fx<= n 0) nil (cons x (rep-f (fx- n 1) x))))

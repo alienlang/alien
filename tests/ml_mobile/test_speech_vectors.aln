@@ -289,6 +289,49 @@
   (def- unit-row ((i i64) (x f64) (j i64) (acc (list f64))) -> (list f64)
     (if (fx< j 0) acc (unit-row i x (fx- j 1) (cons (if (fx= i j) x 0.0) acc))))
 
+  ;; A row of c zeros.
+  (def- zero-row ((c i64) (acc (list f64))) -> (list f64)
+    (if (fx<= c 0) acc (zero-row (fx- c 1) (cons 0.0 acc))))
+
+  ;; An r by c matrix of zeros.
+  (def- zero-mat ((r i64) (c i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= r 0) (reverse acc) (zero-mat (fx- r 1) c (cons (zero-row c nil) acc))))
+
+  ;; An r by c matrix whose row i carries i in column 0, so the mean drops the last row when a tile is off by one.
+  (def- index-mat ((r i64) (c i64) (i i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= r 0) (reverse acc)
+      (index-mat (fx- r 1) c (fx+ i 1) (cons (unit-row 0 (f64 i) (fx- c 1) nil) acc))))
+
+  ;; One FULL_ATTN 64/65/128-key tile-boundary case: zero queries and keys average the key indices.
+  ;; The 65th key moves the mean from 31.5 to 32.0, and the 128-key mean is 63.5.
+  (def- boundary-case ((n i64)) -> str
+    (let* ((q (zero-mat n 16 nil)) (k (zero-mat n 16 nil)) (v (index-mat n 16 0 nil))
+           (r (rs/ref-full-attn q k v 1 1 16 1.0)))
+      (if (not (fx= (car r) 0)) (error (cat "ref-full-attn boundary " (str n) " failed")) nil)
+      (bytes-concat (list "FULL_ATTN " (str n) " 1 1 16 3f800000 0\n" (mat->hex q nil) "\n" (mat->hex k nil)
+                          "\n" (mat->hex v nil) "\n" (mat->hex (cdr r) nil)))))
+
+  ;; An r by c matrix whose every row carries 1 at column 0.
+  (def- one-mat ((r i64) (c i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= r 0) (reverse acc) (one-mat (fx- r 1) c (cons (unit-row 0 1.0 (fx- c 1) nil) acc))))
+
+  ;; An r by c matrix whose rows 0..63 are zero and rows 64..127 carry x at column 0.
+  (def- tile-mat ((r i64) (c i64) (i i64) (x f64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= r 0) (reverse acc)
+      (tile-mat (fx- r 1) c (fx+ i 1) x
+                (cons (if (fx< i 64) (zero-row c nil) (unit-row 0 x (fx- c 1) nil)) acc))))
+
+  ;; One non-uniform 128-key case: queries carry 1 at column 0, keys score 0 in tile 0 and 128 in tile 1, and values
+  ;; are 0 in tile 0 and 1 in tile 1, so the exact output is 1.0 (a tile-1 wrong-K offset gives 0.5).
+  (def- nonuniform-128-case () -> str
+    (let* ((q (one-mat 128 16 nil)) (k (tile-mat 128 16 0 128.0 nil)) (v (tile-mat 128 16 0 1.0 nil))
+           (r (rs/ref-full-attn q k v 1 1 16 1.0)))
+      (if (not (and (fx= (car r) 0) (fx= (rn/f32-bits (nth 0 (car (cdr r)))) 1065353216)
+                    (fx= (rn/f32-bits (nth 1 (car (cdr r)))) 0)))
+        (error "ref-full-attn nonuniform 128 moved") nil)
+      (bytes-concat (list "FULL_ATTN 128 1 1 16 3f800000 0\n" (mat->hex q nil) "\n" (mat->hex k nil)
+                          "\n" (mat->hex v nil) "\n" (mat->hex (cdr r) nil)))))
+
   ;; Row i of the queries, keys and values of cutoff-case: 1 at column 0, the score at column 0, and 1 at column i.
   (def- cutoff-rows ((bits (list i64)) (i i64) (q (list (list f64))) (k (list (list f64))) (v (list (list f64))))
     -> (values (list (list f64)) (list (list f64)) (list (list f64)))
@@ -350,6 +393,10 @@
                             (mat->hex wq nil) "\n" (mat->hex wk nil) "\n" (mat->hex wv nil) "\n" (mat->hex wo nil)))
         (lone-row-case 32 831)
         (lone-row-case 80 841)
+        (boundary-case 64)
+        (boundary-case 65)
+        (boundary-case 128)
+        (nonuniform-128-case)
         (cancel-case)
         (cutoff-case)
         (bytes-concat (list "CROSS_KV_ATTN 3 67 2 1 32 1 " (hex32 (rn/f32-bits sc-ca)) "\n"
