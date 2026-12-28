@@ -665,7 +665,7 @@
 
 ;; Regression (R30): a crashing producer must wake its consumer cleanly (never orphan it),
 ;; both on an empty channel and when the consumer mailbox is full (capacity=4 under MAX_MBOX=4).
-(def- test-producer-crash-wakes-consumer () -> bool (!actors !io)
+(def- test-producer-crash-wakes-consumer ((free0 i64)) -> bool (!actors !io !try)
   (let* (((report (pid sym)) (self))
          (p1 (spawn (lambda ()
                       (let ((_ch (s/bounded-chan-new 2
@@ -679,13 +679,15 @@
     (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
            "empty producer crash wakes consumer")
     (recv-match ((list 'down from _) :when (equal from p1) t)))
-  (check-producer-abort 4 "intentional full-mbox producer crash" nil
+  (check-producer-abort free0 4 "intentional full-mbox producer crash" nil
     "full-mbox producer crash drains 4 items then wakes consumer")
-  (check (null (recv-timeout 0)) "no stale mail after producer crash tests"))
+  (check (null (recv-timeout 0)) "no stale mail after producer crash tests")
+  (or (fx< free0 0)
+      (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) "producer crash wakes leave zero actors")))
 
 ;; Regression (MED-1, rev-2 R53): capacity-1 BoundedChan handoff never leaks credits or orphans the consumer when
 ;; the producer crashes on an unserializable payload or a full slot, recovers via xa-try, or is killed mid-close.
-(def- test-cap1-atomic-handoff () -> bool (!actors !io !try)
+(def- test-cap1-atomic-handoff ((free0 i64)) -> bool (!actors !io !try)
   ;; 1. rev-2 R53 probe: cap=1 send nil, then unserializable payload raises in producer.
   (let* (((report (pid sym)) (self))
          (p1 (spawn (lambda ()
@@ -702,7 +704,7 @@
            "cap=1 unserializable send crash wakes consumer cleanly")
     (recv-match ((list 'down from _) :when (equal from p1) t)))
   ;; 2. cap=1 full slot (credits=0) producer crash while consumer is stalled.
-  (check-producer-abort 1 "cap=1 crash with full single slot" t
+  (check-producer-abort free0 1 "cap=1 crash with full single slot" t
     "cap=1 full-slot producer crash drains item then wakes consumer")
   ;; 3. cap=1 producer catches unserializable send via xa-try -> zero credit leak, channel stays usable.
   (let* (((report (pid sym)) (self))
@@ -748,7 +750,9 @@
     (check (eq (recv-match ('close-kill-ok 'close-kill-ok) ('close-kill-bad 'close-kill-bad) ((:after 3000) 'orphaned))
                'close-kill-ok)
            "cap=1 producer killed mid-close never orphans consumer")
-    (check (null (recv-timeout 0)) "no stale mail after cap=1 atomic handoff tests")))
+    (check (null (recv-timeout 0)) "no stale mail after cap=1 atomic handoff tests")
+    (or (fx< free0 0)
+        (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) "cap=1 atomic handoff leaves zero actors"))))
 
 ;; Parse the local actor id from `#<pid:NODE.LOCAL>` for zero-PID-burn regression checks.
 (def- parse-uint-range ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -809,7 +813,7 @@
 
 ;; Regression: send/close after a finished bounded-chan-close returns SessionClosed immediately, burns zero PIDs,
 ;; fits ALIEN_ACR_MAX_MBOX=4 with 2 unrelated messages queued, and leaves zero stale DOWN notices or leaked actors.
-(def- test-post-close-nonblocking () -> bool (!actors !io)
+(def- test-post-close-nonblocking ((free0 i64)) -> bool (!actors !io !try)
   ;; 1. Double bounded-chan-close after normal close, preserving 2 unrelated queued messages.
   (let* (((me (pid sym)) (self))
          (ch (s/bounded-chan-new 2 drain-chan)))
@@ -878,14 +882,15 @@
     (sup/trap-exit prev-trap)
     (check (null (recv-timeout 0)) "zero stale exit or DOWN with trap-exit owner"))
   ;; 8. Producer killed mid-send while blocked on credits=0 (cap=1 and cap=4): consumer drains and aborts cleanly.
-  (check-producer-abort 1 nil t "cap=1 producer killed mid-send wakes consumer cleanly")
-  (check-producer-abort 4 nil t "cap=4 producer killed mid-send wakes consumer cleanly")
+  (check-producer-abort free0 1 nil t "cap=1 producer killed mid-send wakes consumer cleanly")
+  (check-producer-abort free0 4 nil t "cap=4 producer killed mid-send wakes consumer cleanly")
   (check (null (recv-timeout 0)) "zero stale mail after producer-kill mid-send tests"))
 
 ;; A producer fills a capacity-cap channel to a consumer stalled for 80 ms, then raises crash or, when crash is nil,
 ;; blocks on one more send at credits=0 until killed 25 ms in; the consumer must drain cap items and report the abort
-;; (within 3 s when bounded, else with no deadline).
-(def- check-producer-abort ((cap i64) (crash (? str)) (bounded bool) (label str)) -> bool (!actors !io)
+;; (within 3 s when bounded, else with no deadline). The producer DOWN is not enough: the coordinator exits only
+;; after the consumer aborts, so slots-back waits for all three actors before a later slot check measures free0.
+(def- check-producer-abort ((free0 i64) (cap i64) (crash (? str)) (bounded bool) (label str)) -> bool (!actors !io !try)
   (let* (((report (pid sym)) (self))
          (release (fx+ (sys-time-ns) 80000000))
          (kill (null crash))
@@ -910,7 +915,9 @@
                  (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)))
                'abort-ok)
            label)
-    (if kill t (recv-match ((list 'down from _) :when (equal from p) t)))))
+    (if kill t (recv-match ((list 'down from _) :when (equal from p) t)))
+    (or (fx< free0 0)
+        (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) (cat label " leaves zero actors")))))
 
 ;; Park a filler actor until it is told to stop, so it holds exactly one live-actor slot.
 (def- parked-filler () -> bool !actors
@@ -964,9 +971,8 @@
 
 ;; Regression: a finished close must release the coordinator while the producer lives on, so a long-lived
 ;; native or green producer can open and close more channels than ALIEN_ACR_MAX_LIVE without leaking actors.
-(def- test-long-lived-owner-close-releases () -> bool (!actors !io !try)
-  (let* ((free0 (free-slots))
-         (n (if (fx< free0 0) 64 (fx+ (fx* 2 free0) 8))))
+(def- test-long-lived-owner-close-releases ((free0 i64)) -> bool (!actors !io !try)
+  (let ((n (if (fx< free0 0) 64 (fx+ (fx* 2 free0) 8))))
     (chan-cycles 0 n)
     (if (fx>= free0 0)
       (check (fx= (free-slots) free0) "closed channels of a long-lived native owner hold zero actors")
@@ -989,17 +995,16 @@
 
 ;; Regression: when the consumer spawn hits ALIEN_ACR_MAX_LIVE, bounded-chan-new must raise without leaving its
 ;; coordinator parked forever beside a producer that survives the error.
-(def- test-failed-start-no-orphan () -> bool (!actors !io !try)
-  (let ((free0 (free-slots)))
-    (if (fx< free0 2)
-      t
-      (let* ((fillers (fill-slots (fx- free0 1) 0 nil))
-             (r (xa-try (lambda () (s/bounded-chan-new 2 drain-chan)))))
-        (check (fx= (len fillers) (fx- free0 1)) "fill all but one live-actor slot")
-        (check (eq (at r 0) 'err) "bounded-chan-new raises when its consumer cannot be spawned")
-        (stop-fillers fillers)
-        (check (fx= (free-slots) free0) "failed bounded-chan-new leaves no orphaned coordinator")
-        (check (null (recv-timeout 0)) "zero stale mail after a failed bounded-chan-new")))))
+(def- test-failed-start-no-orphan ((free0 i64)) -> bool (!actors !io !try)
+  (if (fx< free0 2)
+    t
+    (let* ((fillers (fill-slots (fx- free0 1) 0 nil))
+           (r (xa-try (lambda () (s/bounded-chan-new 2 drain-chan)))))
+      (check (fx= (len fillers) (fx- free0 1)) "fill all but one live-actor slot")
+      (check (eq (at r 0) 'err) "bounded-chan-new raises when its consumer cannot be spawned")
+      (stop-fillers fillers)
+      (check (fx= (free-slots) free0) "failed bounded-chan-new leaves no orphaned coordinator")
+      (check (null (recv-timeout 0)) "zero stale mail after a failed bounded-chan-new"))))
 
 ;; Repeat send-and-close and final-data-then-exit session cycles to stress the reap/DOWN ordering invariant.
 (def- session-close-race-loop ((i i64) (n i64)) -> bool !actors
@@ -1023,12 +1028,14 @@
       (session-close-race-loop (fx+ i 1) n))))
 
 ;; Regression: closing or receiving on a finishing session must never lose in-flight DOWN or final
-;; frames to a peer-liveness race, nor leak sentinel gate actors under ALIEN_ACR_MAX_LIVE.
-(def- test-session-close-race-stress () -> bool (!actors !io !try)
-  (let ((free0 (free-slots)))
+;; frames to a peer-liveness race, nor leak sentinel gate actors under ALIEN_ACR_MAX_LIVE. slots-back
+;; polls for the baseline instead of comparing two counts: a permanent leak of one actor never reaches
+;; free0 and fails loudly, while a late exit still reaches it and never corrupts the baseline.
+(def- test-session-close-race-stress ((free0 i64)) -> bool (!actors !io !try)
+  (progn
     (session-close-race-loop 0 40)
     (if (fx>= free0 0)
-      (check (fx= (free-slots) free0) "closed sessions hold zero live actor slots")
+      (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) "closed sessions hold zero live actor slots")
       nil)
     (check (null (recv-timeout 0)) "zero stale mail after session-close race stress")))
 
@@ -1051,25 +1058,27 @@
       (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) (cat label " leaves zero actors"))))
 
 ;; An owner that sees its consumer crash and exits without closing still releases the coordinator.
-(def- test-owner-exit-after-crash () -> bool (!actors !io !try)
-  (let* ((free0 (free-slots))
-         (owner (spawn (lambda ()
+(def- test-owner-exit-after-crash ((free0 i64)) -> bool (!actors !io !try)
+  (let ((owner (spawn (lambda ()
+                         (recv-match ('go t))
                          (let ((ch (s/bounded-chan-new 1 crash-stream)))
                            (s/bounded-chan-send ch 1)
                            (check (or (s/sessionclosed-p (s/bounded-chan-send ch 2)) (s/sessionclosed-p (s/bounded-chan-send ch 3)))
                                   "owner sees the consumer crash")))
                        nil)))
     (monitor owner)
+    (send owner 'go)
     (join-owner owner free0 "owner exit after a consumer crash")
     (check (null (recv-timeout 0)) "zero stale mail after owner exit")))
 
 ;; An owner that exits without closing, while its consumer lives, releases the coordinator once the consumer ends.
-(def- test-owner-exit-live-consumer () -> bool (!actors !io !try)
-  (let* ((free0 (free-slots))
-         (owner (spawn (lambda ()
+(def- test-owner-exit-live-consumer ((free0 i64)) -> bool (!actors !io !try)
+  (let ((owner (spawn (lambda ()
+                         (recv-match ('go t))
                          (check (eq (s/bounded-chan-send (s/bounded-chan-new 2 drain-chan) 1) t) "live consumer takes an item"))
                        nil)))
     (monitor owner)
+    (send owner 'go)
     (join-owner owner free0 "owner exit with a live consumer")
     (check (null (recv-timeout 0)) "zero stale mail after owner exit with a live consumer")))
 
@@ -1092,32 +1101,38 @@
                                        (fx= (reply (s/session-recv peer)) 3)) "items of a worker")
                            (check (eq (s/session-close peer) t) "close after the credit of a worker")
                            (send me 'closed))) nil)))
+    (monitor owner)
     (noted 'one "first send of a worker")
     (noted 'two "second send of a worker")
     (check (eq (recv-match ('three 'three) ((:after 200) 'waits)) 'waits) "a worker sends no more than its credit")
     (send owner 'go)
     (noted 'three "third send of a worker")
-    (noted 'closed "a session closes after its worker")))
+    (noted 'closed "a session closes after its worker")
+    (check (eq (ended owner "worker-credit owner") 'normal) "worker-credit owner ends normally")))
 
 ;; A call returns when its worker ends without an answer, with the reason of that end, and after an answer.
 (def- test-call-returns ((want sym)) -> bool !actors
   (let* (((me (pid sym)) (self))
          (caller (spawn (lambda ()
+                          (recv-match ('go t))
                           (let ((r (cond ((eq want 'normal) (s/session-call drop-request 21))
                                          ((eq want 'error) (s/session-call crash-request 21))
                                          (t (s/session-call double-request 21)))))
                             (send me (if (s/sessionreply-p r) 'reply (s/sessionclosed-reason r))))) nil)))
     (monitor caller)
+    (send caller 'go)
     (noted want "a call returns after its worker")
     (eq (ended caller "caller of a session call") 'normal)))
 
 ;; A channel watches its consumer from the start: when the consumer crashes at once, the owner's sends end with that reason.
-(def- test-consumer-watched () -> bool (!actors !io !try)
-  (let* ((free0 (free-slots)) ((me (pid sym)) (self))
+(def- test-consumer-watched ((free0 i64)) -> bool (!actors !io !try)
+  (let* (((me (pid sym)) (self))
          (owner (spawn (lambda ()
+                         (recv-match ('go t))
                          (let ((ch (s/bounded-chan-new 2 (lambda ((_r (s/BoundedReceiver i64))) -> bool (error "intentional crash at the start")))))
                            (send me (send-until-closed ch)))) nil)))
     (monitor owner)
+    (send owner 'go)
     (noted 'error "a crash at the start reaches the owner")
     (join-owner owner free0 "owner exit after a crash at the start")))
 ;; Reason of the first send that is refused.
@@ -1125,9 +1140,10 @@
   (let ((r (s/bounded-chan-send ch 1))) (if (s/sessionclosed-p r) (s/sessionclosed-reason r) (send-until-closed ch))))
 
 ;; An owner that crashes right behind an item, with credit left: the consumer reads the item first and the reason after it.
-(def- test-crash-behind-item () -> bool (!actors !io)
+(def- test-crash-behind-item ((free0 i64)) -> bool (!actors !io !try)
   (let* (((me (pid sym)) (self)) (release (fx+ (sys-time-ns) 80000000))
          (owner (spawn (lambda ()
+                         (recv-match ('go t))
                          (let ((ch (s/bounded-chan-new 2
                                      (lambda ((r (s/BoundedReceiver i64))) -> bool
                                        (wait-until release)
@@ -1135,13 +1151,16 @@
                            (s/bounded-chan-send ch 0)
                            (error "intentional crash behind an item"))) nil)))
     (monitor owner)
+    (send owner 'go)
     (noted 'abort-ok "an item sent before a crash is read before its reason")
-    (eq (ended owner "owner that crashed behind an item") 'error)))
+    (check (eq (ended owner "owner that crashed behind an item") 'error) "owner that crashed behind an item ends with error")
+    (or (fx< free0 0)
+        (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) "a crash behind an item leaves zero actors"))))
 
 ;; An owner that ends while it waits in a close releases the coordinator at once, although the consumer still works. The
 ;; consumer sees the end of the stream only after the coordinator has taken the close, so its note says that the owner waits.
-(def- test-owner-exit-in-close () -> bool (!actors !io !try)
-  (let* ((free0 (free-slots)) ((me (pid sym)) (self)) ((to (pid (pid sym))) (self))
+(def- test-owner-exit-in-close ((free0 i64)) -> bool (!actors !io !try)
+  (let* (((me (pid sym)) (self)) ((to (pid (pid sym))) (self))
          (owner (spawn (lambda ()
                          (let ((ch (s/bounded-chan-new 2
                                      (lambda ((r (s/BoundedReceiver i64))) -> bool
@@ -1160,48 +1179,85 @@
     (send consumer 'stop)
     (check (eq (ended consumer "consumer of an owner killed in a close") 'normal) "the consumer ends normally")))
 
+;; An owner killed while it waits in bounded-chan-close takes its coordinator down with it, but the consumer must
+;; never observe a leaked (down <coordinator> ...) notice: the consumer waits for BoundedStart and never monitors
+;; the coordinator, so after draining to EOF its mailbox holds only its own 'answer and then nil. A monitor kept
+;; inside the consumer would leave that DOWN parked in user mail and fail the nil check below.
+(def- test-owner-kill-in-close-no-stray-down ((free0 i64)) -> bool (!actors !io !try)
+  (let* (((me (pid sym)) (self)) ((to (pid (pid sym))) (self))
+         (owner (spawn (lambda ()
+                         (let ((ch (s/bounded-chan-new 2
+                                     (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                       (check (fx= (reply (s/bounded-chan-recv r)) 0) "consumer reads the queued item")
+                                       (check (closed (s/bounded-chan-recv r) 'closed) "consumer drains to EOF")
+                                       (send me 'eof-drained)
+                                       (send to (self))
+                                       (recv-match ('go t))
+                                       (send (self) 'answer)
+                                       (check (eq (recv) 'answer) "consumer receives its own answer")
+                                       (check (null (recv-timeout 0)) "consumer mailbox holds zero stray DOWN notices")
+                                       (send me 'answer)
+                                       t))))
+                           (s/bounded-chan-send ch 0)
+                           (s/bounded-chan-close ch)))
+                       nil)))
+    (monitor owner)
+    (noted 'eof-drained "consumer drained to EOF while the owner waits in close")
+    (let ((consumer (recv-match (c :when (pidp c) c) ((:after 10000) (error "t42: no consumer within ten seconds")))))
+      (monitor consumer)
+      (sup/exit-actor owner 'kill)
+      (check (eq (ended owner "owner killed in a close") 'error) "owner killed in a close ends with error")
+      (send consumer 'go)
+      (noted 'answer "consumer mailbox is clean after the owner was killed in close")
+      (check (eq (ended consumer "consumer after owner kill in close") 'normal) "consumer ends normally")
+      (check (null (recv-timeout 0)) "zero stale mail after owner kill in close"))
+    (or (fx< free0 0)
+        (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) "owner kill in close leaves zero actors"))))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)
-  (test-protocols)
-  (test-protocol-sweep)
-  (test-capacity)
-  (test-consumer-watched)
-  ;; Slot-counting regressions run first, while no other test actor can still be exiting.
-  (test-long-lived-owner-close-releases)
-  (test-failed-start-no-orphan)
-  (test-owner-exit-after-crash)
-  (test-owner-exit-live-consumer)
-  (test-owner-exit-in-close)
-  (test-worker-credit)
-  (test-call-returns 'normal)
-  (test-call-returns 'error)
-  (test-call-returns 'reply)
-  (check-producer-abort 2 "intentional crash without credit" t "a crash without credit reaches the consumer")
-  (test-crash-behind-item)
-  (test-session-close-race-stress)
-  (test-calls)
-  (test-choices)
-  (test-wrong-step)
-  (test-session-close-clean)
-  (test-session-credit-backpressure)
-  (test-session-exact-credit nil)
-  (test-session-exact-credit t)
-  (test-session-half-duplex-mbox4)
-  (test-session-credit-batch-mbox4)
-  (test-wrong-data-step)
-  (test-close-joins)
-  (test-worker-sees-owner-crash)
-  (test-non-owner)
-  (test-credit 1)
-  (test-credit 4)
-  (test-credit-after-waits 1)
-  (test-credit-after-waits 4)
-  (test-early-exit)
-  (test-credit-crash)
-  (test-crash-while-waiting)
-  (test-full-mbox-crash)
-  (test-producer-crash-wakes-consumer)
-  (test-cap1-atomic-handoff)
-  (test-post-close-nonblocking)
-  (print "PASS t42_acr_sessions")
-  0)
+  (let ((free0 (free-slots)))
+    (test-protocols)
+    (test-protocol-sweep)
+    (test-capacity)
+    (test-consumer-watched free0)
+    ;; Slot-counting regressions run first, while no other test actor can still be exiting.
+    (test-long-lived-owner-close-releases free0)
+    (test-failed-start-no-orphan free0)
+    (test-owner-exit-after-crash free0)
+    (test-owner-exit-live-consumer free0)
+    (test-owner-exit-in-close free0)
+    (test-owner-kill-in-close-no-stray-down free0)
+    (test-worker-credit)
+    (test-call-returns 'normal)
+    (test-call-returns 'error)
+    (test-call-returns 'reply)
+    (check-producer-abort free0 2 "intentional crash without credit" t "a crash without credit reaches the consumer")
+    (test-crash-behind-item free0)
+    (test-session-close-race-stress free0)
+    (test-calls)
+    (test-choices)
+    (test-wrong-step)
+    (test-session-close-clean)
+    (test-session-credit-backpressure)
+    (test-session-exact-credit nil)
+    (test-session-exact-credit t)
+    (test-session-half-duplex-mbox4)
+    (test-session-credit-batch-mbox4)
+    (test-wrong-data-step)
+    (test-close-joins)
+    (test-worker-sees-owner-crash)
+    (test-non-owner)
+    (test-credit 1)
+    (test-credit 4)
+    (test-credit-after-waits 1)
+    (test-credit-after-waits 4)
+    (test-early-exit)
+    (test-credit-crash)
+    (test-crash-while-waiting)
+    (test-full-mbox-crash)
+    (test-producer-crash-wakes-consumer free0)
+    (test-cap1-atomic-handoff free0)
+    (test-post-close-nonblocking free0)
+    (print "PASS t42_acr_sessions")
+    0))
